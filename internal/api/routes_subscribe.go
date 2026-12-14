@@ -826,6 +826,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 			"actor", actorFromContext(r.Context()),
 		)
 	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(merged.ID)
+	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{&merged})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: merged})
@@ -869,6 +872,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Bus != nil {
@@ -944,6 +948,9 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 			"state", state,
 			"actor", actorFromContext(ctx),
 		)
+	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
@@ -1300,6 +1307,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已清空订阅已完成进度",
@@ -1377,6 +1385,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 			"actor", actorFromContext(r.Context()),
 		)
 	}
+	s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅进度重算完成", Data: sub})

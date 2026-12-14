@@ -33,9 +33,15 @@ type RefreshDebouncer struct {
 	mu          sync.Mutex
 	pending     map[string]map[string]string // serverName -> (path -> UpdateType)
 	timers      map[string]*time.Timer
+	timerGen    map[string]uint64
 	firstAdded  map[string]time.Time
 	timerTarget map[string]time.Time
+	flushLocks  map[string]*sync.Mutex
 	closed      bool
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	inFlightWG sync.WaitGroup
 }
 
 func newRefreshDebouncerBase(window time.Duration, onFlush RefreshBatchFunc, onFlushUpdate RefreshUpdateBatchFunc) *RefreshDebouncer {
@@ -46,6 +52,7 @@ func newRefreshDebouncerBase(window time.Duration, onFlush RefreshBatchFunc, onF
 	if maxWait < window {
 		maxWait = window
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &RefreshDebouncer{
 		window:        window,
 		maxWait:       maxWait,
@@ -54,8 +61,12 @@ func newRefreshDebouncerBase(window time.Duration, onFlush RefreshBatchFunc, onF
 		onFlushUpdate: onFlushUpdate,
 		pending:       make(map[string]map[string]string),
 		timers:        make(map[string]*time.Timer),
+		timerGen:      make(map[string]uint64),
 		firstAdded:    make(map[string]time.Time),
 		timerTarget:   make(map[string]time.Time),
+		flushLocks:    make(map[string]*sync.Mutex),
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 	}
 }
 
@@ -66,6 +77,20 @@ func NewRefreshDebouncer(window time.Duration, onFlush RefreshBatchFunc) *Refres
 // NewRefreshUpdateDebouncer 创建支持区分 Created/Modified/Deleted 语义的防抖刷新器。
 func NewRefreshUpdateDebouncer(window time.Duration, onFlushUpdate RefreshUpdateBatchFunc) *RefreshDebouncer {
 	return newRefreshDebouncerBase(window, nil, onFlushUpdate)
+}
+
+func (d *RefreshDebouncer) serverFlushMutex(serverName string) *sync.Mutex {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.flushLocks == nil {
+		d.flushLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := d.flushLocks[serverName]
+	if !ok {
+		m = &sync.Mutex{}
+		d.flushLocks[serverName] = m
+	}
+	return m
 }
 
 // SetMaxWait 设置最大等待封顶时长（防止持续写入导致防抖计时器被无限重置饿死）。
@@ -138,11 +163,14 @@ func (d *RefreshDebouncer) AddWithType(serverName, targetPath, updateType string
 			delete(d.pending, serverName)
 			old.Stop()
 			delete(d.timers, serverName)
+			d.timerGen[serverName]++
 			delete(d.firstAdded, serverName)
 			delete(d.timerTarget, serverName)
+			d.inFlightWG.Add(1)
 			d.mu.Unlock()
 			srv := serverName
 			go func() {
+				defer d.inFlightWG.Done()
 				_ = d.flushPathMapWithDefaultTimeout(srv, flushNow)
 			}()
 			return
@@ -156,8 +184,20 @@ func (d *RefreshDebouncer) AddWithType(serverName, targetPath, updateType string
 		if delay < time.Millisecond {
 			delay = time.Millisecond
 		}
-		old.Reset(delay)
-		d.timerTarget[serverName] = nextTarget
+		if old.Stop() {
+			old.Reset(delay)
+			d.timerTarget[serverName] = nextTarget
+			d.mu.Unlock()
+			return
+		}
+		// 旧定时器回调已触发但尚未拿锁：递增代际使其自动失效并重建定时器，避免旧回调劫持新批次
+		d.timerGen[serverName]++
+		gen := d.timerGen[serverName]
+		srv := serverName
+		d.timerTarget[srv] = nextTarget
+		d.timers[srv] = time.AfterFunc(delay, func() {
+			_ = d.flushServerAuto(srv, gen)
+		})
 		d.mu.Unlock()
 		return
 	}
@@ -166,25 +206,38 @@ func (d *RefreshDebouncer) AddWithType(serverName, targetPath, updateType string
 	if delay < time.Millisecond {
 		delay = time.Millisecond
 	}
+	d.timerGen[serverName]++
+	gen := d.timerGen[serverName]
 	srv := serverName
 	d.timerTarget[srv] = nextTarget
 	d.timers[srv] = time.AfterFunc(delay, func() {
-		_ = d.flushServerAuto(srv)
+		_ = d.flushServerAuto(srv, gen)
 	})
 	d.mu.Unlock()
 }
 
-func (d *RefreshDebouncer) flushServerAuto(serverName string) error {
+func (d *RefreshDebouncer) flushServerAuto(serverName string, expectedGen uint64) error {
 	d.mu.Lock()
+	if d.closed || d.timerGen[serverName] != expectedGen {
+		d.mu.Unlock()
+		return nil
+	}
 	pathMap := d.pending[serverName]
 	delete(d.pending, serverName)
 	if t := d.timers[serverName]; t != nil {
 		t.Stop()
 		delete(d.timers, serverName)
 	}
+	d.timerGen[serverName]++
 	delete(d.firstAdded, serverName)
 	delete(d.timerTarget, serverName)
+	if len(pathMap) == 0 || (d.onFlush == nil && d.onFlushUpdate == nil) {
+		d.mu.Unlock()
+		return nil
+	}
+	d.inFlightWG.Add(1)
 	d.mu.Unlock()
+	defer d.inFlightWG.Done()
 	return d.flushPathMapWithDefaultTimeout(serverName, pathMap)
 }
 
@@ -193,7 +246,11 @@ func (d *RefreshDebouncer) flushPathMapWithDefaultTimeout(serverName string, pat
 		return nil
 	}
 	updates := compactRefreshUpdates(pathMap)
-	return d.dispatchUpdateChunks(context.Background(), serverName, updates, true)
+	parent := d.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	return d.dispatchUpdateChunks(parent, serverName, updates, true)
 }
 
 // FlushServer 立刻排空并批量提交指定服务器的全部挂起刷新路径。
@@ -205,6 +262,7 @@ func (d *RefreshDebouncer) FlushServer(ctx context.Context, serverName string) e
 		t.Stop()
 		delete(d.timers, serverName)
 	}
+	d.timerGen[serverName]++
 	delete(d.firstAdded, serverName)
 	delete(d.timerTarget, serverName)
 	d.mu.Unlock()
@@ -220,11 +278,24 @@ func (d *RefreshDebouncer) dispatchUpdateChunks(ctx context.Context, serverName 
 	if len(updates) == 0 || (d.onFlush == nil && d.onFlushUpdate == nil) {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	chunkSize := d.maxBatchSize
 	d.mu.Unlock()
 
+	srvMu := d.serverFlushMutex(serverName)
+	srvMu.Lock()
+	defer srvMu.Unlock()
+
 	call := func(chunk []RefreshUpdate) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		runCtx := ctx
 		var cancel context.CancelFunc
 		if perChunkTimeout {
@@ -246,6 +317,12 @@ func (d *RefreshDebouncer) dispatchUpdateChunks(ctx context.Context, serverName 
 	}
 	var firstErr error
 	for start := 0; start < len(updates); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
 		end := start + chunkSize
 		if end > len(updates) {
 			end = len(updates)
@@ -259,6 +336,9 @@ func (d *RefreshDebouncer) dispatchUpdateChunks(ctx context.Context, serverName 
 
 // FlushAll 排空所有服务器的待刷新批次（供优雅停机调用）。
 func (d *RefreshDebouncer) FlushAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.mu.Lock()
 	servers := make([]string, 0, len(d.pending))
 	for s := range d.pending {
@@ -268,6 +348,12 @@ func (d *RefreshDebouncer) FlushAll(ctx context.Context) error {
 
 	var firstErr error
 	for _, s := range servers {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
 		if err := d.FlushServer(ctx, s); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -275,12 +361,66 @@ func (d *RefreshDebouncer) FlushAll(ctx context.Context) error {
 	return firstErr
 }
 
-// Close 停止新防抖计时并排空残留刷新批次。
+// Close 停止新防抖计时、排空残留刷新批次并等待在途异步刷新协程收敛。
 func (d *RefreshDebouncer) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.mu.Lock()
 	d.closed = true
+	for s, t := range d.timers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(d.timers, s)
+		d.timerGen[s]++
+	}
 	d.mu.Unlock()
-	return d.FlushAll(ctx)
+
+	flushErr := d.FlushAll(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		d.inFlightWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		if d.baseCancel != nil {
+			d.baseCancel()
+		}
+	case <-ctx.Done():
+		if d.baseCancel != nil {
+			d.baseCancel()
+		}
+		<-done
+		if flushErr == nil {
+			flushErr = ctx.Err()
+		}
+	}
+	return flushErr
+}
+
+var knownMediaFileExts = map[string]struct{}{
+	".strm": {}, ".mkv": {}, ".mp4": {}, ".avi": {}, ".ts": {}, ".m2ts": {}, ".mts": {},
+	".mov": {}, ".wmv": {}, ".flv": {}, ".rmvb": {}, ".rm": {}, ".webm": {}, ".m4v": {},
+	".mpg": {}, ".mpeg": {}, ".vob": {}, ".iso": {}, ".bdmv": {}, ".ifo": {}, ".3gp": {},
+	".ogm": {}, ".ogv": {}, ".divx": {}, ".f4v": {}, ".asf": {},
+	".srt": {}, ".ass": {}, ".ssa": {}, ".sub": {}, ".idx": {}, ".vtt": {}, ".sup": {}, ".smi": {}, ".lrc": {},
+	".nfo": {}, ".jpg": {}, ".jpeg": {}, ".png": {}, ".webp": {}, ".tbn": {}, ".gif": {}, ".bmp": {}, ".svg": {},
+	".json": {}, ".xml": {}, ".txt": {}, ".mka": {}, ".flac": {}, ".mp3": {}, ".aac": {}, ".ac3": {}, ".dts": {},
+	".wav": {}, ".ogg": {}, ".opus": {}, ".m4a": {},
+}
+
+// hasKnownMediaFileExt 仅基于已知视频/STRM/字幕/元数据扩展名判定路径是否为文件，
+// 避免将 "Mr. Robot (2015)"、"Spider-Man 2.1 (2004)"、"F.1 (2025)" 等含小数点的剧集/电影目录误判为文件并折叠到媒体库根目录。
+func hasKnownMediaFileExt(p string) bool {
+	ext := strings.ToLower(path.Ext(path.Base(p)))
+	if ext == "" {
+		return false
+	}
+	_, ok := knownMediaFileExts[ext]
+	return ok
 }
 
 // comparePathSlashFirst 按 '/' 优先于所有其他字符的字典序比较两条 POSIX 路径，
@@ -317,8 +457,8 @@ func isDirAncestorOf(dir, cand string) bool {
 }
 
 // compactRefreshUpdates 对同批次路径做 O(N log N) 去重与父目录前缀收敛：
-// - 大批量扫盘（>64 条）先将带扩展名的文件路径折叠至父目录，避免数万条 .strm 文件零折叠轰炸媒体服务器；
-// - 再按 '/' 优先序排序单遍折叠被已存在无扩展名目录覆盖的子路径，保留 UpdateType（多态收敛为 Modified）。
+// - 大批量扫盘（>64 条）先将已知媒体/STRM 文件路径折叠至父目录，避免数万条 .strm 文件零折叠轰炸媒体服务器；
+// - 再按 '/' 优先序排序单遍折叠被已存在目录覆盖的子路径，保留 UpdateType（多态收敛为 Modified）。
 func compactRefreshUpdates(set map[string]string) []RefreshUpdate {
 	if len(set) == 0 {
 		return nil
@@ -337,7 +477,7 @@ func compactRefreshUpdates(set map[string]string) []RefreshUpdate {
 			}
 		}
 		for p, ut := range set {
-			if path.Ext(path.Base(p)) != "" {
+			if hasKnownMediaFileExt(p) {
 				dir := path.Dir(p)
 				if dir != "" && dir != "." {
 					mergeKey(dir, ut)
@@ -368,7 +508,7 @@ func compactRefreshUpdates(set map[string]string) []RefreshUpdate {
 			ut = "Created"
 		}
 		out = append(out, RefreshUpdate{Path: cand, UpdateType: ut})
-		if cand == "/" || path.Ext(path.Base(cand)) == "" {
+		if cand == "/" || !hasKnownMediaFileExt(cand) {
 			lastDir = cand
 		}
 	}

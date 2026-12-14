@@ -861,11 +861,12 @@ func isContextCancelTransferError(errMsg string) bool {
 type TransferHashState struct {
 	Handled                bool
 	Succeeded              bool
-	HasPendingCloudGuard   bool               // 是否存在未成功、无致命失败、仅因 115 风控/限流失败待自动重整的文件
-	MaxCloudGuardFailCount int                // 待重整文件累计风控失败最大次数（防极端异常死循环封顶）
-	CloudGuardLogIDsBySrc  map[string][]int64 // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
-	SucceededSrcs          map[string]bool    // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
-	FatalFailedSrcs        map[string]bool    // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
+	HandledSrcs            map[string]struct{} // 规范化 src -> 已终结处理（成功或致命失败，不含取消/待风控重整）
+	HasPendingCloudGuard   bool                // 是否存在未成功、无致命失败、仅因 115 风控/限流失败待自动重整的文件
+	MaxCloudGuardFailCount int                 // 待重整文件累计风控失败最大次数（防极端异常死循环封顶）
+	CloudGuardLogIDsBySrc  map[string][]int64  // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
+	SucceededSrcs          map[string]bool     // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
+	FatalFailedSrcs        map[string]bool     // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
 }
 
 // NormalizeTransferSrcKey 规范化本地源路径作为同种子内文件匹配键。
@@ -942,10 +943,12 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			}
 
 			st := out[key]
+			rowHandled := false
 			if status {
 				st.Succeeded = true
 				st.Handled = true
 				agg.succeeded = true
+				rowHandled = true
 			} else if isContextCancelTransferError(errMsg) {
 				// 重启/上下文取消：不置 Handled，允许下轮恢复整理
 			} else if IsCloudGuardTransferError(errMsg) {
@@ -957,6 +960,13 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			} else {
 				st.Handled = true
 				agg.fatalFailed = true
+				rowHandled = true
+			}
+			if rowHandled && srcKey != "" {
+				if st.HandledSrcs == nil {
+					st.HandledSrcs = make(map[string]struct{})
+				}
+				st.HandledSrcs[srcKey] = struct{}{}
 			}
 			out[key] = st
 		}

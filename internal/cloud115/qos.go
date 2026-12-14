@@ -124,11 +124,13 @@ type QoSScheduler struct {
 	recoverGrace  time.Duration
 
 	// 非阻塞告警与异步防抖快照落盘，避免阻塞 P0 /redirect 热切路径
-	notifSem  chan struct{}
-	snapCh    chan struct{}
-	snapDirty atomic.Bool
-	snapOnce  sync.Once
-	snapWG    sync.WaitGroup
+	notifSem    chan struct{}
+	snapCh      chan struct{}
+	snapDirty   atomic.Bool
+	snapMu      sync.Mutex
+	snapStarted bool
+	snapClosed  bool
+	snapWG      sync.WaitGroup
 
 	// 可观测统计
 	p0Count atomic.Int64
@@ -247,37 +249,39 @@ func (s *QoSScheduler) sendNotificationAsync(msg domain.NotificationMessage) {
 	}
 }
 
-func (s *QoSScheduler) startSnapshotWorker() {
-	s.snapOnce.Do(func() {
-		s.snapWG.Add(1)
-		go func() {
-			defer s.snapWG.Done()
-			const debounce = 150 * time.Millisecond
-			for {
+func (s *QoSScheduler) startSnapshotWorkerLocked() {
+	if s.snapStarted || s.snapClosed {
+		return
+	}
+	s.snapStarted = true
+	s.snapWG.Add(1)
+	go func() {
+		defer s.snapWG.Done()
+		const debounce = 150 * time.Millisecond
+		for {
+			select {
+			case <-s.closed:
+				if s.snapDirty.Swap(false) {
+					s.flushGuardSnapshotNow()
+				}
+				return
+			case <-s.snapCh:
+				timer := time.NewTimer(debounce)
 				select {
 				case <-s.closed:
+					timer.Stop()
 					if s.snapDirty.Swap(false) {
 						s.flushGuardSnapshotNow()
 					}
 					return
-				case <-s.snapCh:
-					timer := time.NewTimer(debounce)
-					select {
-					case <-s.closed:
-						timer.Stop()
-						if s.snapDirty.Swap(false) {
-							s.flushGuardSnapshotNow()
-						}
-						return
-					case <-timer.C:
-					}
-					if s.snapDirty.Swap(false) {
-						s.flushGuardSnapshotNow()
-					}
+				case <-timer.C:
+				}
+				if s.snapDirty.Swap(false) {
+					s.flushGuardSnapshotNow()
 				}
 			}
-		}()
-	})
+		}
+	}()
 }
 
 func (s *QoSScheduler) flushGuardSnapshotNow() {
@@ -307,8 +311,14 @@ func (s *QoSScheduler) emitGuardSnapshot() {
 	if !hasCallback {
 		return
 	}
+	s.snapMu.Lock()
+	if s.snapClosed {
+		s.snapMu.Unlock()
+		return
+	}
 	s.snapDirty.Store(true)
-	s.startSnapshotWorker()
+	s.startSnapshotWorkerLocked()
+	s.snapMu.Unlock()
 	select {
 	case s.snapCh <- struct{}{}:
 	default:
@@ -404,7 +414,10 @@ func (s *QoSScheduler) Close() {
 		}
 		s.recoverTarget = time.Time{}
 		s.recoverMu.Unlock()
+		s.snapMu.Lock()
+		s.snapClosed = true
 		close(s.closed)
+		s.snapMu.Unlock()
 		s.snapWG.Wait()
 		if s.snapDirty.Swap(false) {
 			s.flushGuardSnapshotNow()
