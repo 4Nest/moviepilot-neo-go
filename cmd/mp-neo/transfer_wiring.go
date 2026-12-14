@@ -1939,6 +1939,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				VersionID:         versionID,
 				FileSize:          fileSize,
 				TransferSource:    "organize",
+				AsyncUpload:       true,
 				ReplaceOldTargets: replaceOldTargets,
 				ReplaceReason:     replaceReason,
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
