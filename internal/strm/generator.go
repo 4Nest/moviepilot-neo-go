@@ -53,6 +53,9 @@ type CloudPathResolver func(ctx context.Context, storageSlug, cloudPath string) 
 // CloudCacheRecorder 将扫描到的云端目录树节点回写至本地 cloud_file_cache。
 type CloudCacheRecorder func(ctx context.Context, storageSlug string, entry CloudEntry)
 
+// CloudCacheBatchRecorder 将整目录的云端节点单事务批量回写至 cloud_file_cache，消除 3 万文件逐行写事务风暴。
+type CloudCacheBatchRecorder func(ctx context.Context, storageSlug string, entries []CloudEntry)
+
 // GenerateMode 定义 STRM 扫描生成器的覆盖与清理行为。
 type GenerateMode string
 
@@ -189,12 +192,13 @@ func MatchMappingForCloudPath(cloudPath string, mappings []SyncMapping, fallback
 
 // Generator 负责对 115 等云端目录执行 P2 限速 BFS 扫描生成与同步清理 STRM，支持实时进度查询与取消。
 type Generator struct {
-	writer        *Writer
-	store         domain.StrmMetaStore
-	lister        CloudDirLister
-	resolver      CloudPathResolver
-	cacheRecorder CloudCacheRecorder
-	logger        *slog.Logger
+	writer             *Writer
+	store              domain.StrmMetaStore
+	lister             CloudDirLister
+	resolver           CloudPathResolver
+	cacheRecorder      CloudCacheRecorder
+	batchCacheRecorder CloudCacheBatchRecorder
+	logger             *slog.Logger
 
 	mu     sync.RWMutex
 	status GenerateStatus
@@ -210,6 +214,16 @@ func NewGenerator(writer *Writer, store domain.StrmMetaStore, lister CloudDirLis
 		cacheRecorder: cacheRecorder,
 		logger:        logger,
 	}
+}
+
+// SetBatchCacheRecorder 注册整目录批量写入 cloud_file_cache 回调（优先级高于逐条 cacheRecorder）。
+func (g *Generator) SetBatchCacheRecorder(fn CloudCacheBatchRecorder) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.batchCacheRecorder = fn
+	g.mu.Unlock()
 }
 
 // Status 返回当前或最近一次 STRM 生成任务的实时进度快照。
@@ -510,6 +524,14 @@ func (g *Generator) recordError(err error) {
 	}
 }
 
+type strmRecordBatchUpserter interface {
+	UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error
+}
+
+type strmMediaInfoPendingBatcher interface {
+	EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domain.StrmMediaInfo) error
+}
+
 func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string) (string, map[string]bool, bool, error) {
 	slug := strings.TrimSpace(m.StorageSlug)
 	if slug == "" {
@@ -550,8 +572,32 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	proj := g.writer.Projector()
 	hadListErr := false
 
+	strmBatcher, canBatchStrm := any(g.store).(strmRecordBatchUpserter)
+	miBatcher, canBatchMI := any(g.store).(strmMediaInfoPendingBatcher)
+	const dbFlushBatch = 500
+	pendingStrms := make([]*domain.StrmRecord, 0, dbFlushBatch)
+	pendingMIs := make([]*domain.StrmMediaInfo, 0, dbFlushBatch)
+	flushDBBatches := func() {
+		if len(pendingStrms) > 0 && canBatchStrm {
+			if err := strmBatcher.UpsertStrmRecordsBatch(ctx, pendingStrms); err != nil {
+				g.recordError(err)
+			}
+			pendingStrms = pendingStrms[:0]
+		}
+		if len(pendingMIs) > 0 && canBatchMI {
+			_ = miBatcher.EnsurePendingStrmMediaInfoBatch(ctx, pendingMIs)
+			pendingMIs = pendingMIs[:0]
+		}
+	}
+
+	g.mu.RLock()
+	batchCacheRec := g.batchCacheRecorder
+	singleCacheRec := g.cacheRecorder
+	g.mu.RUnlock()
+
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
+			flushDBBatches()
 			return strmRoot, generatedStrms, true, err
 		}
 		cur := queue[0]
@@ -583,11 +629,15 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			if ch.Path == "" {
 				ch.Path = path.Join(cur.cloudPath, ch.Name)
 			}
-			if g.cacheRecorder != nil {
-				g.cacheRecorder(ctx, slug, *ch)
-			}
 			if ch.IsDir && strings.EqualFold(ch.Name, "BDMV") {
 				bdmvEntry = ch
+			}
+		}
+		if batchCacheRec != nil && len(children) > 0 {
+			batchCacheRec(ctx, slug, children)
+		} else if singleCacheRec != nil {
+			for i := range children {
+				singleCacheRec(ctx, slug, children[i])
 			}
 		}
 
@@ -614,14 +664,24 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			if strings.HasPrefix(ch.Name, ".") || !IsSupportedStrmVideoExt(ch.Name) {
 				continue
 			}
-			strmOut, werr := g.writeEntryStrm(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "")
+			strmOut, strmRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI)
 			if werr != nil {
 				g.recordError(werr)
 				continue
 			}
 			generatedStrms[filepath.Clean(strmOut)] = true
+			if strmRec != nil {
+				pendingStrms = append(pendingStrms, strmRec)
+			}
+			if miPending != nil {
+				pendingMIs = append(pendingMIs, miPending)
+			}
+			if len(pendingStrms) >= dbFlushBatch || len(pendingMIs) >= dbFlushBatch {
+				flushDBBatches()
+			}
 		}
 	}
+	flushDBBatches()
 
 	return strmRoot, generatedStrms, hadListErr, nil
 }
@@ -635,6 +695,21 @@ func (g *Generator) writeEntryStrm(
 	mode GenerateMode,
 	overrideSubRel string,
 ) (string, error) {
+	out, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false)
+	return out, err
+}
+
+func (g *Generator) writeEntryStrmBatched(
+	ctx context.Context,
+	slug string,
+	ch CloudEntry,
+	cloudRoot, strmRoot string,
+	proj domain.PathProjector,
+	mode GenerateMode,
+	overrideSubRel string,
+	batchStrm bool,
+	batchMI bool,
+) (string, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
 	subRel := overrideSubRel
 	if subRel == "" {
 		if cloudRoot == "/" {
@@ -645,7 +720,7 @@ func (g *Generator) writeEntryStrm(
 	}
 	subMediaRel, err := domain.NewMediaRelPath(subRel)
 	if err != nil {
-		return "", err
+		return "", nil, nil, err
 	}
 	mediaRelStr := subMediaRel.String()
 	if overrideSubRel == "" {
@@ -655,7 +730,7 @@ func (g *Generator) writeEntryStrm(
 	}
 	mediaRel, err := domain.NewMediaRelPath(mediaRelStr)
 	if err != nil {
-		return "", err
+		return "", nil, nil, err
 	}
 	targetStrm := filepath.Join(strmRoot, filepath.FromSlash(subMediaRel.WithStrmExt().String()))
 	_, existedBefore := os.Stat(targetStrm)
@@ -672,9 +747,11 @@ func (g *Generator) writeEntryStrm(
 		Source:         "full_scan",
 		CloudUploaded:  true,
 		ForceOverwrite: mode == GenerateModeOverwrite,
+		SkipFsync:      true,
+		SkipDBWrite:    batchStrm,
 	})
 	if err != nil {
-		return "", err
+		return "", nil, nil, err
 	}
 
 	g.mu.Lock()
@@ -687,7 +764,13 @@ func (g *Generator) writeEntryStrm(
 	}
 	g.mu.Unlock()
 
+	var pendingRec *domain.StrmRecord
+	if batchStrm {
+		pendingRec = res.Record
+	}
+
 	// 若尚未存在 ready MediaInfo 缓存，标记 pending 待 P2 后台探测队列补全
+	var pendingMI *domain.StrmMediaInfo
 	if g.store != nil {
 		mediaKey := MediaKeyForRecord(&domain.StrmRecord{
 			StorageSlug:  slug,
@@ -696,19 +779,24 @@ func (g *Generator) writeEntryStrm(
 			CloudPath:    ch.Path,
 			MediaRelPath: mediaRel.String(),
 		})
-		existingMI, _ := g.store.GetStrmMediaInfo(ctx, slug, mediaKey)
-		if existingMI == nil || existingMI.ProbeStatus != "ready" {
-			_ = g.store.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
-				StorageSlug:  slug,
-				MediaKey:     mediaKey,
-				MediaRelPath: mediaRel.String(),
-				PickCode:     ch.PickCode,
-				FileSize:     ch.Size,
-				ProbedSource: "cloud_head",
-				ProbeStatus:  "pending",
-				UpdatedAt:    time.Now(),
-			})
+		mi := &domain.StrmMediaInfo{
+			StorageSlug:  slug,
+			MediaKey:     mediaKey,
+			MediaRelPath: mediaRel.String(),
+			PickCode:     ch.PickCode,
+			FileSize:     ch.Size,
+			ProbedSource: "cloud_head",
+			ProbeStatus:  "pending",
+			UpdatedAt:    time.Now(),
+		}
+		if batchMI {
+			pendingMI = mi
+		} else {
+			existingMI, _ := g.store.GetStrmMediaInfo(ctx, slug, mediaKey)
+			if existingMI == nil || existingMI.ProbeStatus != "ready" {
+				_ = g.store.UpsertStrmMediaInfo(ctx, mi)
+			}
 		}
 	}
-	return res.StrmPath, nil
+	return res.StrmPath, pendingRec, pendingMI, nil
 }
