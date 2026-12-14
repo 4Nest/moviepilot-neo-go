@@ -207,8 +207,7 @@ func (m *Manager) ListUsers(ctx context.Context, serverName string) ([]domain.Me
 }
 
 // ScheduleRefresh 实现 domain.MediaServerRefresher.ScheduleRefresh：
-// - Emby / Jellyfin：进入短窗口路径防抖批量局部刷新队列（UpdateType=Created）；
-// - Plex：直接触发最长前缀匹配 /library/sections/{id}/refresh?path=... 精准局部刷新；
+// - Emby / Jellyfin / Plex 统一进入异步路径防抖批量局部刷新队列（UpdateType=Created；Plex 刷盘时执行最长前缀匹配），绝不在整理/写 STRM 主路径上同步阻塞发 HTTP；
 // - 若 serverName 为空，则向全部已注册媒体服分别调度。
 func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, targetPath string, mediaType domain.MediaType) error {
 	return m.scheduleRefreshWithType(ctx, serverName, targetPath, mediaType, "Created")
@@ -216,7 +215,7 @@ func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, target
 
 // ScheduleDeleteRefresh 通知媒体服务器指定路径已被删除：
 // - Emby / Jellyfin：使用 UpdateType="Deleted" 进入防抖队列，触发媒体库移除已删条目/版本；
-// - Plex：按已删文件的父目录发起精准局部扫描。
+// - Plex：按已删文件的父目录进入防抖队列发起精准局部扫描。
 func (m *Manager) ScheduleDeleteRefresh(ctx context.Context, serverName string, targetPath string, mediaType domain.MediaType) error {
 	return m.scheduleRefreshWithType(ctx, serverName, targetPath, mediaType, "Deleted")
 }
@@ -244,46 +243,25 @@ func (m *Manager) scheduleRefreshWithType(ctx context.Context, serverName string
 		return ErrServerNotFound
 	}
 
-	var firstErr error
 	for _, cli := range targets {
 		cfg := cli.Config()
 		mappedPath := MapLocalPathToServer(targetPath, cfg.PathMappings)
-		if cfg.Type == ServerTypePlex {
-			plexPath := mappedPath
-			if updateType == "Deleted" {
-				if dir := path.Dir(normalizePosixPath(mappedPath)); dir != "" && dir != "." && dir != "/" {
-					plexPath = dir
-				}
+		effectivePath := mappedPath
+		if cfg.Type == ServerTypePlex && updateType == "Deleted" {
+			if dir := path.Dir(normalizePosixPath(mappedPath)); dir != "" && dir != "." && dir != "/" {
+				effectivePath = dir
 			}
-			startAt := time.Now()
-			err := cli.RefreshByPaths(ctx, []string{plexPath})
-			elapsedMs := time.Since(startAt).Milliseconds()
-			if err != nil {
-				if logger != nil {
-					logger.WarnContext(ctx, fmt.Sprintf("Plex[%s]局部刷新失败（刷新 1 条路径）", cfg.Name),
-						"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{plexPath},
-						"span_ms", elapsedMs, "error", err.Error())
-				}
-				if firstErr == nil {
-					firstErr = err
-				}
-			} else if logger != nil {
-				logger.InfoContext(ctx, fmt.Sprintf("Plex[%s]精准局部刷新完成（刷新 1 条路径）", cfg.Name),
-					"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{plexPath},
-					"span_ms", elapsedMs)
-			}
-			continue
 		}
-		m.debouncer.AddWithType(cfg.Name, mappedPath, updateType)
+		m.debouncer.AddWithType(cfg.Name, effectivePath, updateType)
 		if logger != nil {
 			logger.DebugContext(ctx, fmt.Sprintf("媒体服[%s]路径已进入防抖局部刷新队列", cfg.Name),
-				"server", cfg.Name, "type", cfg.Type, "path", mappedPath, "update_type", updateType)
+				"server", cfg.Name, "type", cfg.Type, "path", effectivePath, "update_type", updateType)
 		}
 	}
-	return firstErr
+	return nil
 }
 
-// FlushRefreshes 立即排空所有 Emby/Jellyfin 防抖待刷队列。
+// FlushRefreshes 立即排空所有媒体服防抖待刷队列。
 func (m *Manager) FlushRefreshes(ctx context.Context) error {
 	return m.debouncer.FlushAll(ctx)
 }
