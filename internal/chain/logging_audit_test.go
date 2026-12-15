@@ -185,7 +185,8 @@ func TestSiteChainCookieCloudRSSAndUserDataLogging(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentinel := indexer.NewSiteHealthSentinel(nil)
-	sentinel.Configure(true, 1, 5*time.Minute)
+	sentinel.Configure(true, 2, 5*time.Minute)
+	sentinel.RecordFailure(ctx, "broken.test", "502", false)
 	sentinel.RecordFailure(ctx, "broken.test", "502", false)
 
 	udEng := indexer.NewUserDataEngine(srv.Client())
