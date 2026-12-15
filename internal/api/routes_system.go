@@ -49,6 +49,7 @@ func actorFromContext(ctx context.Context) string {
 
 func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/ping", s.RequireUser(s.handleSystemPing))
+	s.mux.HandleFunc("POST /api/v1/system/restart", s.RequireInteractiveAdmin(s.handleSystemRestart))
 	s.mux.HandleFunc("GET /api/v1/system/global", s.handleSystemGlobal)
 	s.mux.HandleFunc("GET /api/v1/system/global/user", s.RequireUser(s.handleSystemGlobalUser))
 
@@ -94,6 +95,48 @@ func (s *Server) registerSystemRoutes() {
 
 func (s *Server) handleSystemPing(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+func (s *Server) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
+	onRestart := s.onRestartFunc()
+	if onRestart == nil {
+		writeDetailError(w, http.StatusNotImplemented, "当前运行模式未启用在线重启")
+		return
+	}
+	if !s.restartInFlight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: "系统正在重启中，请稍候...",
+		})
+		return
+	}
+
+	actor := actorFromContext(r.Context())
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).Warn("收到系统重启指令，准备执行优雅重启", "actor", actor)
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "系统正在重启，请稍候...",
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	delay := s.restartDelay
+	if delay <= 0 {
+		delay = 250 * time.Millisecond
+	}
+	go func() {
+		time.Sleep(delay)
+		if err := onRestart(); err != nil {
+			s.restartInFlight.Store(false)
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).Error("触发系统重启失败", "actor", actor, "error", err)
+			}
+		}
+	}()
 }
 
 func (s *Server) handleSystemGlobal(w http.ResponseWriter, r *http.Request) {

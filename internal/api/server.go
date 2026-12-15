@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
@@ -123,6 +124,7 @@ type Dependencies struct {
 	DashboardProvider DashboardProvider
 	ExtraRegistrars   []RouteRegistrar
 	OnConfigSaved     func(ctx context.Context, key string)
+	OnRestart         func() error
 }
 
 // Server 封装 L4 HTTP 路由树、中间件链与最近搜索结果缓存。
@@ -140,10 +142,12 @@ type Server struct {
 	subCalItems     []map[string]any
 	subCalExpiresAt time.Time
 
-	tplSaveMu      sync.Mutex
-	tplImgMu       sync.Mutex
-	tplLastImg     map[string]string
-	imgProxyClient *http.Client
+	tplSaveMu       sync.Mutex
+	tplImgMu        sync.Mutex
+	tplLastImg      map[string]string
+	imgProxyClient  *http.Client
+	restartInFlight atomic.Bool
+	restartDelay    time.Duration
 }
 
 // NewServer 构造并装配完整 HTTP 服务处理器。
@@ -162,6 +166,7 @@ func NewServer(deps Dependencies) *Server {
 		deps:           deps,
 		mux:            http.NewServeMux(),
 		imgProxyClient: notify.NewSSRFSafeHTTPClient(10*time.Second, false),
+		restartDelay:   250 * time.Millisecond,
 	}
 	s.registerCoreRoutes()
 	for _, reg := range deps.ExtraRegistrars {
@@ -218,6 +223,20 @@ func (s *Server) invokeOnConfigSaved(ctx context.Context, key string) {
 	if fn != nil {
 		fn(ctx, key)
 	}
+}
+
+// SetOnRestart 注册交互式管理员触发系统重启时的优雅重启回调。
+func (s *Server) SetOnRestart(fn func() error) {
+	s.tgMu.Lock()
+	s.deps.OnRestart = fn
+	s.tgMu.Unlock()
+}
+
+func (s *Server) onRestartFunc() func() error {
+	s.tgMu.RLock()
+	fn := s.deps.OnRestart
+	s.tgMu.RUnlock()
+	return fn
 }
 
 func (s *Server) registerCoreRoutes() {

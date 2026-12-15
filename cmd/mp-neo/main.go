@@ -1,6 +1,6 @@
 // Command mp-neo 是 MoviePilot-Neo-Go 的单静态二进制主入口，
 // 负责引导配置收敛、数据库双池初始化与存量自动备份、NeoLog v2、全量 L1~L4 业务引擎总装配、
-// 独立端口 Neo-Warp 302 反代与 6 步确定性 SIGTERM 优雅停机。
+// 独立端口 Neo-Warp 302 反代与 6 步确定性 SIGTERM 优雅停机/在线原地重启。
 package main
 
 import (
@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -59,6 +61,15 @@ func run(explicitConfigDir string) error {
 	}
 	sysLog := app.Logs.Logger(domain.ScopeSystem)
 
+	restartCh := make(chan struct{}, 1)
+	app.APIServer.SetOnRestart(func() error {
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+
 	addr := fmt.Sprintf("%s:%d", app.Bootstrap.Host, app.Bootstrap.Port)
 	httpServer := &http.Server{
 		Addr:              addr,
@@ -83,7 +94,9 @@ func run(explicitConfigDir string) error {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
 
+	shouldRestart := false
 	select {
 	case err := <-errCh:
 		if err != nil {
@@ -92,11 +105,60 @@ func run(explicitConfigDir string) error {
 		return nil
 	case sig := <-sigCh:
 		sysLog.Info("收到系统退出信号，开始执行 6 步确定性优雅停机", "signal", sig.String())
+	case <-restartCh:
+		shouldRestart = true
+		sysLog.Info("收到在线重启指令，开始执行 6 步确定性优雅停机并原地拉起新进程")
 	}
 
 	shutdownErrs := RunDeterministicShutdown(app.ShutdownStepsFor(httpServer))
+	if shouldRestart {
+		if len(shutdownErrs) > 0 {
+			_, _ = fmt.Fprintf(os.Stderr, "[mp-neo] 在线重启前停机存在非致命告警: %v\n", errors.Join(shutdownErrs...))
+		}
+		signal.Stop(sigCh)
+		exePath, execErr := resolveRestartExecutable(os.Executable, os.Args)
+		if execErr != nil {
+			return fmt.Errorf("在线重启解析可执行文件路径失败: %w", execErr)
+		}
+		// 通过 execve 原地替换进程映像，兼容 RestartPolicy=no 的 Docker/Unraid 容器与裸机部署。
+		if err := syscall.Exec(exePath, os.Args, os.Environ()); err != nil {
+			return fmt.Errorf("在线重启执行 exec(%s) 失败: %w", exePath, err)
+		}
+		return nil
+	}
 	if len(shutdownErrs) > 0 {
 		return errors.Join(shutdownErrs...)
 	}
 	return nil
+}
+
+// resolveRestartExecutable 解析当前二进制的可执行绝对路径，兼容 Linux 热覆盖二进制后的 " (deleted)" 后缀。
+func resolveRestartExecutable(osExecutable func() (string, error), args []string) (string, error) {
+	var candidates []string
+	if osExecutable != nil {
+		if exe, err := osExecutable(); err == nil {
+			exe = strings.TrimSpace(exe)
+			if trimmed := strings.TrimSuffix(exe, " (deleted)"); trimmed != "" && trimmed != exe {
+				candidates = append(candidates, trimmed)
+			}
+			if exe != "" {
+				candidates = append(candidates, exe)
+			}
+		}
+	}
+	if len(args) > 0 {
+		if arg0 := strings.TrimSpace(args[0]); arg0 != "" {
+			if looked, err := exec.LookPath(arg0); err == nil {
+				candidates = append(candidates, looked)
+			}
+			candidates = append(candidates, arg0)
+		}
+	}
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", errors.New("未找到可用的可执行文件")
 }
