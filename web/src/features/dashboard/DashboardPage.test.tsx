@@ -210,14 +210,14 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(screen.getByRole('link', { name: /异常告警/ })).toHaveAttribute('href', '/cloud')
   })
 
-  it('DashboardPage 固定挂载 OpsStatusStrip、默认首屏收敛为 6 张核心卡、适配 md:grid-cols-6 且绝不覆盖已保存自定义顺序', async () => {
+  it('DashboardPage 将「运行态势」纳入可自定义组件体系（支持显隐、调宽与重新添加），默认置顶且绝不覆盖已保存自定义顺序', async () => {
     mockHealthyDashboardApis()
 
     const firstRender = render(wrapQuery(<DashboardPage />))
     expect(await screen.findByRole('heading', { name: '仪表板' })).toBeInTheDocument()
     expect(screen.getByTestId('dashboard-last-refreshed')).toBeInTheDocument()
 
-    // 1. 固定挂载运行态势带并真实聚合订阅/下载/站点异常
+    // 1. 默认启用的「运行态势」组件正常聚合订阅/下载/站点异常
     expect(screen.getByLabelText('运行态势')).toBeInTheDocument()
     await waitFor(() => {
       expect(screen.getByText('1 活跃订阅')).toBeInTheDocument()
@@ -225,14 +225,26 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
       expect(screen.getByText('1 站点异常')).toBeInTheDocument()
     })
 
-    // 2. 默认首屏收敛为 6 张核心卡且主网格含 md:grid-cols-6 平板断点
+    // 2. 默认核心业务卡标题及 md:grid-cols-6 断点
     const headings = Array.from(firstRender.container.querySelectorAll('h2')).map(el => el.textContent)
     expect(headings).toEqual(['存储空间', '媒体统计', '115 网盘', '302 直链反代', '整理入库记录', '今日播出 / 追更'])
     const mainGrid = firstRender.container.querySelector('.grid.md\\:grid-cols-6.lg\\:grid-cols-12')
     expect(mainGrid).toBeTruthy()
+
+    // 3. 进入编辑态后可像普通卡片一样隐藏「运行态势」，并从「添加卡片」重新加回
+    fireEvent.click(screen.getByRole('button', { name: /自定义/ }))
+    const hideOpsBtn = await screen.findByRole('button', { name: '隐藏 运行态势' })
+    fireEvent.click(hideOpsBtn)
+    await waitFor(() => {
+      expect(screen.queryByLabelText('运行态势')).toBeNull()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /添加卡片/ }))
+    const addOpsBtn = await screen.findByRole('button', { name: /运行态势/ })
+    fireEvent.click(addOpsBtn)
+    expect(await screen.findByLabelText('运行态势')).toBeInTheDocument()
     firstRender.unmount()
 
-    // 3. 预设用户已保存顺序（cloud115 排第一）不被默认顺序覆盖
+    // 4. 预设用户已保存顺序（cloud115 排第一）不被默认顺序覆盖
     localStorage.setItem(
       'mp-neo-dashboard-grid-layout',
       JSON.stringify({

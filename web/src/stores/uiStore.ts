@@ -59,6 +59,7 @@ export const ACCENT_PRESETS: Array<{ hex: string; name: string }> = [
 ]
 
 export type BentoWidgetId =
+  | 'opsStatus'
   | 'storage'
   | 'cloud115'
   | 'mediaStatistic'
@@ -87,8 +88,9 @@ export interface BentoWidgetPref {
   visible: boolean
 }
 
-// 默认首屏收敛为 6 张高信噪比核心卡（4+8 / 4+8 / 6+6 严密对齐 12 列网格），其余卡片在编辑模式或预设中一键加入
+// 默认首屏包含「运行态势」满宽态势带 + 6 张核心业务卡（12 / 4+8 / 4+8 / 6+6 严密对齐 12 列网格），均可自由显隐、调宽与排序
 export const DEFAULT_BENTO_WIDGETS: BentoWidgetPref[] = [
+  { id: 'opsStatus', label: '运行态势', visible: true },
   { id: 'storage', label: '存储空间', visible: true },
   { id: 'mediaStatistic', label: '媒体统计', visible: true },
   { id: 'cloud115', label: '115 网盘', visible: true },
@@ -510,7 +512,13 @@ export const useUIStore = create<UIState>()(
             const validIds = new Set(DEFAULT_BENTO_WIDGETS.map(w => w.id))
             const cleaned = state.bentoWidgets.filter(w => validIds.has(w.id))
             for (const def of DEFAULT_BENTO_WIDGETS) {
-              if (!existing.has(def.id)) cleaned.push(def)
+              if (!existing.has(def.id)) {
+                if (def.id === 'opsStatus') {
+                  cleaned.unshift(def)
+                } else {
+                  cleaned.push(def)
+                }
+              }
             }
             if (cleaned.length !== state.bentoWidgets.length) {
               state.bentoWidgets = cleaned

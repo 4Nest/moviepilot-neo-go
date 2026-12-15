@@ -256,9 +256,11 @@ export interface OpsStatusStripProps {
   cloud115?: { total?: number; available?: number; used?: number } | null
   cloud139?: { configured?: boolean; total?: number; available?: number; used?: number } | null
   loading?: boolean
+  /** 所在仪表板卡片列宽（12=单行四格，6/8=2×2 四宫格，4=单列纵向堆栈） */
+  colSpan?: 4 | 6 | 8 | 12
 }
 
-/** 仪表板首屏顶部的单行紧凑运行态势带：速率 · 活跃任务 · 异常告警 · 存储水位 */
+/** 仪表板可自定义运行态势组件：速率 · 活跃任务 · 异常告警 · 存储水位 */
 export function OpsStatusStrip({
   dl,
   activeSubCount,
@@ -270,6 +272,7 @@ export function OpsStatusStrip({
   cloud115,
   cloud139,
   loading = false,
+  colSpan = 12,
 }: OpsStatusStripProps) {
   const upSpeed = dl?.upload_speed ?? 0
   const downSpeed = dl?.download_speed ?? 0
@@ -309,15 +312,26 @@ export function OpsStatusStrip({
     return parts.join(' · ')
   }, [alertCount, failedSiteCount, cloud115IssueLabel])
 
+  const isFullRow = colSpan === 12
+  const gridLayoutClass =
+    colSpan === 4
+      ? 'grid-cols-1 gap-1.5'
+      : colSpan === 6 || colSpan === 8
+        ? 'grid-cols-1 sm:grid-cols-2 gap-2'
+        : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 sm:gap-2 lg:gap-0 lg:divide-x lg:divide-[var(--mp-hairline)]'
+
   return (
     <section
       aria-label="运行态势"
-      className="mp-card px-3 py-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 sm:gap-2 lg:gap-0 lg:divide-x lg:divide-[var(--mp-hairline)]"
+      className={cn('mp-card h-full px-3 py-2 grid items-center', gridLayoutClass)}
     >
       {/* 1. 实时上下行速率 */}
       <Link
         to="/downloads"
-        className="group flex items-center gap-2.5 px-1.5 lg:pr-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0"
+        className={cn(
+          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          isFullRow && 'lg:pr-3 lg:rounded-none lg:hover:bg-transparent',
+        )}
       >
         <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
           <Activity className="h-4 w-4" />
@@ -339,7 +353,7 @@ export function OpsStatusStrip({
       </Link>
 
       {/* 2. 活跃订阅 / 在途下载 */}
-      <div className="flex items-center gap-2.5 px-1.5 lg:px-3 py-1 rounded-[8px] lg:rounded-none min-w-0">
+      <div className={cn('flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] min-w-0', isFullRow && 'lg:px-3 lg:rounded-none')}>
         <span className="h-8 w-8 rounded-[8px] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
           <Download className="h-4 w-4" />
         </span>
@@ -367,7 +381,10 @@ export function OpsStatusStrip({
       {/* 3. 异常告警计数 */}
       <Link
         to={alertTarget}
-        className="group flex items-center gap-2.5 px-1.5 lg:px-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0"
+        className={cn(
+          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          isFullRow && 'lg:px-3 lg:rounded-none lg:hover:bg-transparent',
+        )}
       >
         <span
           className={cn(
@@ -393,7 +410,10 @@ export function OpsStatusStrip({
       {/* 4. 存储水位 */}
       <Link
         to="/files"
-        className="group flex items-center gap-2.5 px-1.5 lg:pl-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0"
+        className={cn(
+          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          isFullRow && 'lg:pl-3 lg:rounded-none lg:hover:bg-transparent',
+        )}
       >
         <span
           className={cn(

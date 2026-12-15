@@ -172,6 +172,7 @@ interface LayoutSnapshot {
 }
 
 const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
+  opsStatus: 12,
   storage: 4,
   mediaStatistic: 8,
   cloud115: 4,
@@ -193,6 +194,7 @@ const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
 }
 
 const DEFAULT_LAYOUT_ORDER: BentoWidgetId[] = [
+  'opsStatus',
   'storage',
   'mediaStatistic',
   'cloud115',
@@ -222,13 +224,14 @@ const LAYOUT_PRESETS: Array<{
   {
     id: 'default',
     label: '默认精简',
-    visible: ['storage', 'mediaStatistic', 'cloud115', 'neowarp', 'recentImports', 'airingToday'],
+    visible: ['opsStatus', 'storage', 'mediaStatistic', 'cloud115', 'neowarp', 'recentImports', 'airingToday'],
     spans: DEFAULT_WIDGET_SPANS,
   },
   {
     id: 'cloud_media',
     label: '云盘影音',
     visible: [
+      'opsStatus',
       'cloud115',
       'neowarp',
       'airingToday',
@@ -240,6 +243,7 @@ const LAYOUT_PRESETS: Array<{
     ],
     spans: {
       ...DEFAULT_WIDGET_SPANS,
+      opsStatus: 12,
       cloud115: 4,
       neowarp: 8,
       airingToday: 6,
@@ -254,6 +258,7 @@ const LAYOUT_PRESETS: Array<{
     id: 'ops',
     label: '运维监控',
     visible: [
+      'opsStatus',
       'storage',
       'cloud115',
       'systemInfo',
@@ -268,6 +273,7 @@ const LAYOUT_PRESETS: Array<{
     ],
     spans: {
       ...DEFAULT_WIDGET_SPANS,
+      opsStatus: 12,
       storage: 4,
       cloud115: 4,
       systemInfo: 4,
@@ -314,7 +320,13 @@ function autoArrangeWidgets(
   const rows: Array<Array<{ id: BentoWidgetId; span: WidgetColSpan }>> = []
   const pinnedTop = new Set<BentoWidgetId>()
 
-  // 顶行核心概览约定：若「存储空间」与「媒体统计」均可见，自动排版优先将两者配对置顶（4 + 8 = 12 列）
+  // 顶行态势带约定：若「运行态势」可见，自动排版优先以满宽 12 列置顶
+  if (visibleIds.includes('opsStatus')) {
+    rows.push([{ id: 'opsStatus', span: 12 }])
+    pinnedTop.add('opsStatus')
+  }
+
+  // 核心概览约定：若「存储空间」与「媒体统计」均可见，自动排版优先将两者配对置顶（4 + 8 = 12 列）
   if (visibleIds.includes('storage') && visibleIds.includes('mediaStatistic')) {
     rows.push([
       { id: 'storage', span: 4 },
@@ -481,7 +493,13 @@ export default function DashboardPage() {
     if (saved?.order && Array.isArray(saved.order) && saved.order.length > 0) {
       const valid = saved.order.filter(id => baseIds.includes(id))
       for (const id of baseIds) {
-        if (!valid.includes(id)) valid.push(id)
+        if (!valid.includes(id)) {
+          if (id === 'opsStatus') {
+            valid.unshift(id)
+          } else {
+            valid.push(id)
+          }
+        }
       }
       return valid
     }
@@ -586,7 +604,13 @@ export default function DashboardPage() {
         if (Array.isArray(remote.order) && remote.order.length > 0) {
           const valid = remote.order.filter(id => baseIds.includes(id))
           for (const id of baseIds) {
-            if (!valid.includes(id)) valid.push(id)
+            if (!valid.includes(id)) {
+              if (id === 'opsStatus') {
+                valid.unshift(id)
+              } else {
+                valid.push(id)
+              }
+            }
           }
           setLayoutOrder(valid)
         }
@@ -908,6 +932,7 @@ export default function DashboardPage() {
   const subscribesQ = useQuery({
     queryKey: ['subscribes'],
     queryFn: async () => unwrapArray<SubscribeItem>(await api.get('subscribe/')),
+    enabled: visibleSet.has('opsStatus') || visibleSet.has('airingToday'),
     staleTime: 30_000,
     retry: false,
   })
@@ -923,6 +948,7 @@ export default function DashboardPage() {
   const activeDownloadsQ = useQuery({
     queryKey: ['dashboard', 'activeDownloads'],
     queryFn: async () => unwrapArray<DownloadingTask>(await api.get('download/', { status: 'active' })),
+    enabled: visibleSet.has('opsStatus'),
     refetchInterval: 15_000,
     retry: false,
   })
@@ -930,6 +956,7 @@ export default function DashboardPage() {
   const siteStatsQ = useQuery({
     queryKey: ['dashboard', 'siteStats'],
     queryFn: async () => unwrapArray<SiteStatisticItem>(await api.get('site/statistic')),
+    enabled: visibleSet.has('opsStatus'),
     staleTime: 60_000,
     retry: false,
   })
@@ -964,6 +991,7 @@ export default function DashboardPage() {
   const dlQ = useQuery({
     queryKey: ['dashboard', 'downloader'],
     queryFn: () => api.get<DownloaderInfo>('dashboard/downloader'),
+    enabled: visibleSet.has('opsStatus') || visibleSet.has('speed'),
     refetchInterval: 5000,
   })
 
@@ -1169,8 +1197,24 @@ export default function DashboardPage() {
     void queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] })
   }
 
-  const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean): React.ReactNode => {
+  const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean, span: WidgetColSpan): React.ReactNode => {
     switch (id) {
+      case 'opsStatus':
+        return (
+          <OpsStatusStrip
+            dl={dlQ.data}
+            activeSubCount={activeSubCount}
+            totalSubCount={totalSubCount}
+            activeDownloadCount={activeDownloadCount}
+            failedSiteCount={failedSiteCount}
+            cloud115IssueLabel={cloud115IssueLabel}
+            storage={storageQ.data}
+            cloud115={cloud115UsageQ.data}
+            cloud139={cloud139UsageQ.data}
+            loading={subscribesQ.isLoading && activeDownloadsQ.isLoading}
+            colSpan={span}
+          />
+        )
       case 'storage':
         return (
           <StorageWidget
@@ -1408,20 +1452,6 @@ export default function DashboardPage() {
             </Button>
           </>
         }
-      />
-
-      {/* 首屏顶部固定挂载运行态势带：速率 · 活跃任务 · 异常告警 · 存储水位 */}
-      <OpsStatusStrip
-        dl={dlQ.data}
-        activeSubCount={activeSubCount}
-        totalSubCount={totalSubCount}
-        activeDownloadCount={activeDownloadCount}
-        failedSiteCount={failedSiteCount}
-        cloud115IssueLabel={cloud115IssueLabel}
-        storage={storageQ.data}
-        cloud115={cloud115UsageQ.data}
-        cloud139={cloud139UsageQ.data}
-        loading={subscribesQ.isLoading && activeDownloadsQ.isLoading}
       />
 
       {/* 布局变更撤销浮动 Toast（支持一键回滚预设 / 自动排版 / 恢复默认） */}
@@ -1696,7 +1726,7 @@ export default function DashboardPage() {
                   )}
                 >
                   <WidgetErrorBoundary widgetTitle={w.label}>
-                    {renderWidgetContent(w.id, hasCustomHeight)}
+                    {renderWidgetContent(w.id, hasCustomHeight, span)}
                   </WidgetErrorBoundary>
                 </div>
 
