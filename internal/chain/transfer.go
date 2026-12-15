@@ -31,8 +31,41 @@ const (
 	TransferModeLocalMove      TransferMode = "move"
 	TransferModeLocalRapid115  TransferMode = "rapid_115"         // 本地文件命中 115 秒传 + 5ms MediaInfo 缓存 + 原子 STRM
 	TransferModeLocalUpload115 TransferMode = "upload_115"        // 本地文件 OSS 分片上传 115 + 5ms MediaInfo 缓存 + 原子 STRM
-	TransferModeCloud115Move   TransferMode = "cloud_rename_move" // 115 离线/分享中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
+	TransferModeLocalRapid139  TransferMode = "rapid_139"         // 本地文件命中移动云盘秒传 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeLocalUpload139 TransferMode = "upload_139"        // 本地文件分片上传移动云盘 + 5ms MediaInfo 缓存 + 原子 STRM
+	TransferModeCloud115Move   TransferMode = "cloud_rename_move" // 云端中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
 )
+
+func cloudUploadModesForStorage(storageSlug string) (uploadMode, rapidMode TransferMode) {
+	if normalizeCloudStorageName(storageSlug) == "u139" {
+		return TransferModeLocalUpload139, TransferModeLocalRapid139
+	}
+	return TransferModeLocalUpload115, TransferModeLocalRapid115
+}
+
+func isCloudUploadOrRapidMode(mode TransferMode) bool {
+	switch mode {
+	case TransferModeLocalUpload115, TransferModeLocalRapid115, TransferModeLocalUpload139, TransferModeLocalRapid139:
+		return true
+	default:
+		return false
+	}
+}
+
+func isCloudRapidMode(mode TransferMode) bool {
+	return mode == TransferModeLocalRapid115 || mode == TransferModeLocalRapid139
+}
+
+func normalizeCloudTransferMode(mode TransferMode, storageSlug string) TransferMode {
+	if !isCloudUploadOrRapidMode(mode) {
+		return mode
+	}
+	upMode, rapidMode := cloudUploadModesForStorage(storageSlug)
+	if isCloudRapidMode(mode) {
+		return rapidMode
+	}
+	return upMode
+}
 
 // ErrRapidOnlyMiss 表示策略限定「仅允许秒传」且本次未命中云盘秒传。
 var ErrRapidOnlyMiss = errors.New("未命中云盘秒传（当前策略：仅允许秒传，已跳过上传）")
@@ -183,6 +216,12 @@ type TransferHistoryRecord struct {
 // LocalTransferExecutor 抽象本地文件硬链/复制/移动操作。
 type LocalTransferExecutor interface {
 	TransferLocal(ctx context.Context, srcPath, destPath string, mode TransferMode) error
+}
+
+// LocalTransferModeAwareExecutor 是 LocalTransferExecutor 的可选增强接口，
+// 返回实际生效的传输模式（例如跨挂载点硬链接 EXDEV 自动降级为复制）与降级提示。
+type LocalTransferModeAwareExecutor interface {
+	TransferLocalWithOutcome(ctx context.Context, srcPath, destPath string, mode TransferMode) (actualMode TransferMode, fallbackWarning string, err error)
 }
 
 // CloudUploadResult 描述本地文件上传/秒传 115 后的远端身份。
@@ -812,12 +851,17 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: firstNonEmptyStr(task.DestStorage, "local")}
 	storageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115"))
+	if normalizedMode := normalizeCloudTransferMode(task.Mode, storageSlug); normalizedMode != task.Mode {
+		task.Mode = normalizedMode
+		c.updateActive(trackKey, func(at *ActiveTransferTask) {
+			at.Mode = string(normalizedMode)
+		})
+	}
 	transferSource := firstNonEmptyStr(task.TransferSource, "organize")
 	proj := c.Projector()
 	if destRoot := strings.TrimSpace(task.DestRoot); destRoot != "" {
 		isCloudDest := isCloudStorageName(task.DestStorage) ||
-			task.Mode == TransferModeLocalUpload115 ||
-			task.Mode == TransferModeLocalRapid115 ||
+			isCloudUploadOrRapidMode(task.Mode) ||
 			task.Mode == TransferModeCloud115Move
 		if isCloudDest {
 			proj.CloudRoot = destRoot
@@ -844,7 +888,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	isBlurayDir := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local") && IsLocalBlurayDir(task.SrcPath)
 
 	switch task.Mode {
-	case TransferModeLocalUpload115, TransferModeLocalRapid115:
+	case TransferModeLocalUpload115, TransferModeLocalRapid115, TransferModeLocalUpload139, TransferModeLocalRapid139:
 		cloudPath, cerr := proj.CloudPath(rel)
 		if cerr != nil {
 			return c.failTask(ctx, task, outcome, cerr, startedAt)
@@ -937,7 +981,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if task.NonRapidStrategyOverride != "" {
 			policy.NonRapidStrategy = domain.NormalizeNonRapidStrategy(string(task.NonRapidStrategyOverride))
 		}
-		if task.Mode == TransferModeLocalRapid115 && task.NonRapidStrategyOverride == "" {
+		if isCloudRapidMode(task.Mode) && task.NonRapidStrategyOverride == "" {
 			policy.NonRapidStrategy = domain.NonRapidRapidOnly
 		}
 
@@ -1031,8 +1075,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					initLabel = "未命中秒传，等待重试秒传"
 					uploadDeadline = time.Now().Add(time.Duration(policy.DelayUploadSeconds) * time.Second)
 				}
+				upModeForStorage, _ := cloudUploadModesForStorage(storageSlug)
 				c.updateActive(trackKey, func(at *ActiveTransferTask) {
-					at.Mode = string(TransferModeLocalUpload115)
+					at.Mode = string(upModeForStorage)
 					at.State = initState
 					at.StageLabel = initLabel
 					at.TotalBytes = fileSize
@@ -1070,7 +1115,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				outcome.DestPath = cloudPath
 				outcome.DestStorage = storageSlug
 				outcome.CloudPath = cloudPath
-				outcome.ActualMode = TransferModeLocalUpload115
+				outcome.ActualMode = upModeForStorage
 				if localStrmReady {
 					outcome.StrmPath = c.resolveStrmPath(cloudPath, rel, proj)
 				}
@@ -1258,6 +1303,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				break
 			}
 		}
+		outcome.ActualMode = task.Mode
 		if c.deps.LocalExec != nil && !sameLocalDest {
 			// BDMV 原盘整目录覆盖前安全清理旧目标目录，防止新旧版本的 m2ts/mpls 混杂导致播放异常
 			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
@@ -1269,8 +1315,37 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					}
 				}
 			}
-			if err := c.deps.LocalExec.TransferLocal(ctx, task.SrcPath, destPath, task.Mode); err != nil {
-				return c.failTask(ctx, task, outcome, err, startedAt)
+			requestedMode := task.Mode
+			if awareExec, ok := c.deps.LocalExec.(LocalTransferModeAwareExecutor); ok {
+				actualMode, fallbackWarn, err := awareExec.TransferLocalWithOutcome(ctx, task.SrcPath, destPath, task.Mode)
+				if err != nil {
+					return c.failTask(ctx, task, outcome, err, startedAt)
+				}
+				if actualMode != "" {
+					if actualMode != requestedMode && c.deps.Logger != nil {
+						warnMsg := strings.TrimSpace(fallbackWarn)
+						if warnMsg == "" {
+							warnMsg = fmt.Sprintf("本地整理模式已由 %s 自动降级为 %s", requestedMode, actualMode)
+						}
+						c.deps.Logger.WarnContext(ctx, fmt.Sprintf("本地整理模式降级（%s → %s）：%s", requestedMode, actualMode, warnMsg),
+							"requested_mode", string(requestedMode),
+							"actual_mode", string(actualMode),
+							"src", task.SrcPath,
+							"dest", destPath,
+						)
+					}
+					task.Mode = actualMode
+					outcome.ActualMode = actualMode
+					c.updateActive(trackKey, func(at *ActiveTransferTask) {
+						at.Mode = string(actualMode)
+					})
+				} else if strings.TrimSpace(fallbackWarn) != "" && c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, fallbackWarn, "src", task.SrcPath, "dest", destPath)
+				}
+			} else {
+				if err := c.deps.LocalExec.TransferLocal(ctx, task.SrcPath, destPath, task.Mode); err != nil {
+					return c.failTask(ctx, task, outcome, err, startedAt)
+				}
 			}
 			if isBlurayDir {
 				// 整理落盘后强制补齐全部 15 个 Blu-ray 标准目录，防止蓝光播放器因缺失空目录无法起播
@@ -1570,6 +1645,9 @@ func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferT
 		msg = "元数据识别失败或超时，已阻止未识别文件名入库"
 	}
 	destStorage := firstNonEmptyStr(task.DestStorage, "local")
+	if isCloudStorageName(destStorage) {
+		task.Mode = normalizeCloudTransferMode(task.Mode, destStorage)
+	}
 	tid, _ := c.recordHistory(ctx, task, "", destStorage, false, msg)
 	if c.deps.Logger != nil {
 		srcBase := filepath.Base(strings.TrimSpace(task.SrcPath))
@@ -1630,6 +1708,10 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 		return "移动"
 	case TransferModeLocalCopy:
 		return "复制"
+	case TransferModeLocalRapid139:
+		return "移动云盘秒传"
+	case TransferModeLocalUpload139:
+		return "移动云盘上传"
 	case TransferModeLocalRapid115:
 		if is139 {
 			return "移动云盘秒传"
@@ -1652,6 +1734,7 @@ func formatTransferModeCN(mode TransferMode, storage ...string) string {
 
 func (c *TransferChain) makeUploadProgressCallback(trackKey, storageSlug string) func(UploadProgressSnapshot) {
 	is139 := normalizeCloudStorageName(storageSlug) == "u139"
+	upMode, rapidMode := cloudUploadModesForStorage(storageSlug)
 	cloudName := cloudStorageDisplayName(storageSlug)
 	return func(ev UploadProgressSnapshot) {
 		c.updateActive(trackKey, func(at *ActiveTransferTask) {
@@ -1678,7 +1761,7 @@ func (c *TransferChain) makeUploadProgressCallback(trackKey, storageSlug string)
 					at.StageLabel = "115 秒传命中"
 				}
 				at.IsRapid = true
-				at.Mode = string(TransferModeLocalRapid115)
+				at.Mode = string(rapidMode)
 			case "uploading":
 				at.State = "uploading"
 				if is139 {
@@ -1686,7 +1769,7 @@ func (c *TransferChain) makeUploadProgressCallback(trackKey, storageSlug string)
 				} else {
 					at.StageLabel = "正在上传至 115"
 				}
-				at.Mode = string(TransferModeLocalUpload115)
+				at.Mode = string(upMode)
 				at.CanForceUpload = false
 			case "completing":
 				at.State = "completing"
@@ -1726,9 +1809,9 @@ func (c *TransferChain) finalizeCloud115Upload(
 		return c.failTask(ctx, task, outcome, err, startedAt)
 	}
 
-	actualMode := TransferModeLocalUpload115
+	actualMode, rapidModeForStorage := cloudUploadModesForStorage(storageSlug)
 	if upRes.Rapid {
-		actualMode = TransferModeLocalRapid115
+		actualMode = rapidModeForStorage
 	}
 	task.Mode = actualMode
 
@@ -2233,7 +2316,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	if task.NonRapidStrategyOverride != "" {
 		policy.NonRapidStrategy = domain.NormalizeNonRapidStrategy(string(task.NonRapidStrategyOverride))
 	}
-	if task.Mode == TransferModeLocalRapid115 && task.NonRapidStrategyOverride == "" {
+	if isCloudRapidMode(task.Mode) && task.NonRapidStrategyOverride == "" {
 		policy.NonRapidStrategy = domain.NonRapidRapidOnly
 	}
 	rapidOnly := policy.NonRapidStrategy == domain.NonRapidRapidOnly
@@ -2328,9 +2411,9 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		})
 	}
 
-	actualMode := TransferModeLocalUpload115
+	actualMode, rapidModeForBluray := cloudUploadModesForStorage(storageSlug)
 	if allRapid {
-		actualMode = TransferModeLocalRapid115
+		actualMode = rapidModeForBluray
 	}
 	task.Mode = actualMode
 

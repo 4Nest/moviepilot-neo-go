@@ -255,8 +255,9 @@ func (s *Server) registerCoreRoutes() {
 	s.registerSystemRoutes()    // /system (+ NeoLog v2 全量端点)
 	s.registerDashboardRoutes() // /dashboard
 
-	// Phase 2~5 全量业务路由（补齐至完整 30 组 + /redirect，零 Cirvel / 零 Plex 反代）
+	// Phase 2~5 全量业务路由（补齐至完整 30 组 + /redirect + 内置本地 /cookiecloud，零 Cirvel / 零 Plex 反代）
 	s.registerSiteAndSearchRoutes()      // /site, /search, /torrent
+	s.registerLocalCookieCloudRoutes()   // /cookiecloud, /api/v1/cookiecloud 内置本地 CookieCloud 服务器
 	s.registerMediaAndDiscoverRoutes()   // /media, /tmdb, /douban, /bangumi, /anilist, /discover, /recommend
 	s.registerSubscribeRoutes()          // /subscribe
 	s.registerTransferAndDownloadRoutes() // /download, /transfer, /history, /storage, /mediaserver

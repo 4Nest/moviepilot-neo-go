@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -18,7 +20,8 @@ import (
 
 var (
 	ErrPlexProxyForbidden = errors.New("mediaproxy: 架构红线禁止对 Plex 启用 302 反代（Plex 仅支持精准局部刷新）")
-	ErrInvalidUpstreamURL = errors.New("mediaproxy: 上游 Emby/Jellyfin 地址无效")
+	ErrInvalidUpstreamURL = errors.New("mediaproxy: 上游 Emby/Jellyfin 地址无效（仅允许 http/https 且必须包含主机名）")
+	ErrInvalidListenAddr  = errors.New("mediaproxy: 监听地址格式无效")
 	ErrInvalidNeoSig      = errors.New("mediaproxy: 无效或已过期的 neo_sig 直通令牌")
 )
 
@@ -92,6 +95,65 @@ type Config struct {
 	Logger        *slog.Logger             `json:"-"`
 }
 
+// ValidateListenAddr 严格校验 TCP 监听地址格式（host:port 或 :port，allowZeroPort 允许测试用 :0 随机端口）。
+func ValidateListenAddr(addr string, allowZeroPort bool) error {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return fmt.Errorf("%w: 监听地址不能为空", ErrInvalidListenAddr)
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidListenAddr, err)
+	}
+	if strings.ContainsAny(host, " \t\r\n/") {
+		return fmt.Errorf("%w: 主机名包含非法字符", ErrInvalidListenAddr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 || (!allowZeroPort && port == 0) {
+		return fmt.Errorf("%w: 端口 %q 超出有效范围 (1..65535)", ErrInvalidListenAddr, portStr)
+	}
+	return nil
+}
+
+// ValidateUpstreamURL 严格校验上游媒体服务器 URL（必须为 http 或 https 且 Host 非空）。
+func ValidateUpstreamURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, ErrInvalidUpstreamURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil, ErrInvalidUpstreamURL
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return nil, ErrInvalidUpstreamURL
+	}
+	return u, nil
+}
+
+// ValidateConfig 校验 Neo-Warp 配置合法性；requireEndpoints 为 true 时强制要求 listen_addr 与 upstream_url 非空。
+func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error {
+	st := strings.ToLower(strings.TrimSpace(cfg.ServerType))
+	if st == "plex" {
+		return ErrPlexProxyForbidden
+	}
+	if st != "" && st != "emby" && st != "jellyfin" {
+		return fmt.Errorf("mediaproxy: 不支持的媒体服务器类型 %q（仅支持 emby / jellyfin）", cfg.ServerType)
+	}
+	if strings.TrimSpace(cfg.ListenAddr) != "" || requireEndpoints {
+		if err := ValidateListenAddr(cfg.ListenAddr, allowZeroPort); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(cfg.UpstreamURL) != "" || requireEndpoints {
+		if _, err := ValidateUpstreamURL(cfg.UpstreamURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 	st := strings.ToLower(strings.TrimSpace(c.ServerType))
 	if st == "plex" {
@@ -105,9 +167,9 @@ func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 	}
 	c.ServerType = st
 
-	u, err := url.Parse(strings.TrimSpace(c.UpstreamURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, nil, ErrInvalidUpstreamURL
+	u, err := ValidateUpstreamURL(c.UpstreamURL)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	if c.DefaultStorage == "" {

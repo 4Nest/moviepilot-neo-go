@@ -199,7 +199,11 @@ func (p *SeedCleanerPlugin) HandleAction(ctx context.Context, req *pluginsdk.Act
 func (p *SeedCleanerPlugin) apiSaveConfig(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
 	var raw map[string]any
 	if err := req.DecodeJSON(&raw); err != nil || raw == nil {
-		return pluginsdk.Fail("配置格式不正确")
+		return pluginsdk.JSON(http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "配置格式不正确"})
+	}
+	cur := p.getConfig()
+	if err := ValidateRawConfigPayload(raw, cur); err != nil {
+		return pluginsdk.JSON(http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 	}
 	next := mergeConfigFromMap(DefaultConfig(), raw)
 	p.mu.Lock()
@@ -830,6 +834,12 @@ func mergeConfigFromMap(base Config, raw map[string]any) Config {
 					}
 				default:
 					clean[rk] = rv
+				}
+			}
+			if altPat, ok := rm["regex"].(string); ok && strings.TrimSpace(altPat) != "" {
+				curNamePat, _ := clean["name_regex"].(string)
+				if strings.TrimSpace(curNamePat) == "" {
+					clean["name_regex"] = strings.TrimSpace(altPat)
 				}
 			}
 			cleanRules = append(cleanRules, clean)

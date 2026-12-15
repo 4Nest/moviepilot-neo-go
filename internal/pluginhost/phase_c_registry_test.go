@@ -461,12 +461,13 @@ permissions:
 	pluginsDir := filepath.Join(configDir, "plugins")
 	var lifecycleEvents []string
 	mgr, err := pluginhost.NewManager(pluginhost.Config{
-		PluginsDir:          pluginsDir,
-		ConfigDir:           configDir,
-		CoreVersion:         "v2.0.0-go",
-		OfficialRegistryURL: srvURL + "/official/registry.json",
-		OfficialPublicKey:   hex.EncodeToString(offPub),
-		StartTimeout:        2 * time.Second,
+		PluginsDir:                pluginsDir,
+		ConfigDir:                 configDir,
+		CoreVersion:               "v2.0.0-go",
+		OfficialRegistryURL:       srvURL + "/official/registry.json",
+		OfficialPublicKey:         hex.EncodeToString(offPub),
+		StartTimeout:              2 * time.Second,
+		AllowLocalRegistryForTest: true,
 	}, pluginhost.Capabilities{
 		Sites: mockSites{},
 		WorkflowRefs: mockWFRefFinder{refs: []pluginhost.WorkflowReference{

@@ -70,58 +70,131 @@ func NewCategoryMatcherFromFile(filePath string, defaultYAML string) (*CategoryM
 	return m, nil
 }
 
-// ParseCategoryYAML 使用 yaml.Node 严格保序解析 movie / tv 二级分类定义。
+// ParseCategoryYAML 使用 yaml.Node 严格保序解析并深度校验 movie / tv 二级分类定义。
 func ParseCategoryYAML(raw string) (CategoryConfig, error) {
+	if strings.TrimSpace(raw) == "" {
+		return CategoryConfig{}, fmt.Errorf("category.yaml 内容不能为空")
+	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
 		return CategoryConfig{}, fmt.Errorf("解析 category.yaml 失败: %w", err)
 	}
-	var cfg CategoryConfig
 	if len(doc.Content) == 0 {
-		return cfg, nil
+		return CategoryConfig{}, fmt.Errorf("category.yaml 内容为空或不包含有效映射")
 	}
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode {
 		return CategoryConfig{}, fmt.Errorf("category.yaml 顶层必须为 YAML 映射")
 	}
+	var cfg CategoryConfig
+	hasMovieOrTV := false
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		key := strings.TrimSpace(root.Content[i].Value)
+		keyNode := root.Content[i]
 		val := root.Content[i+1]
+		if keyNode.Kind != yaml.ScalarNode {
+			return CategoryConfig{}, fmt.Errorf("category.yaml 顶层键必须为标量字符串")
+		}
+		key := strings.TrimSpace(keyNode.Value)
 		switch key {
 		case "movie":
-			cfg.Movie = parseOrderedCategorySection(val)
+			hasMovieOrTV = true
+			rules, err := parseOrderedCategorySectionStrict("movie", val)
+			if err != nil {
+				return CategoryConfig{}, err
+			}
+			cfg.Movie = rules
 		case "tv":
-			cfg.TV = parseOrderedCategorySection(val)
+			hasMovieOrTV = true
+			rules, err := parseOrderedCategorySectionStrict("tv", val)
+			if err != nil {
+				return CategoryConfig{}, err
+			}
+			cfg.TV = rules
+		default:
+			return CategoryConfig{}, fmt.Errorf("category.yaml 包含不支持的顶层键 %q（仅允许 movie 和 tv）", key)
 		}
+	}
+	if !hasMovieOrTV {
+		return CategoryConfig{}, fmt.Errorf("category.yaml 顶层必须至少包含 movie 或 tv 节点")
+	}
+	if len(cfg.Movie)+len(cfg.TV) == 0 {
+		return CategoryConfig{}, fmt.Errorf("category.yaml 至少需要定义 1 个二级分类")
 	}
 	return cfg, nil
 }
 
-func parseOrderedCategorySection(node *yaml.Node) []CategoryRule {
+func isValidCategoryConditionKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOrderedCategorySectionStrict(section string, node *yaml.Node) ([]CategoryRule, error) {
 	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
+		return nil, fmt.Errorf("category.yaml 中 %q 节点值必须为 YAML 映射", section)
 	}
 	rules := make([]CategoryRule, 0, len(node.Content)/2)
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		name := strings.TrimSpace(node.Content[i].Value)
+		nameNode := node.Content[i]
 		condNode := node.Content[i+1]
+		if nameNode.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("category.yaml 中 %s 下的二级分类名称必须为字符串", section)
+		}
+		name := strings.TrimSpace(nameNode.Value)
 		if name == "" {
-			continue
+			return nil, fmt.Errorf("category.yaml 中 %s 下的二级分类名称不能为空", section)
+		}
+		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			return nil, fmt.Errorf("category.yaml 中二级分类名称 %q 包含非法路径字符", name)
 		}
 		rule := CategoryRule{Name: name}
-		if condNode != nil && condNode.Kind == yaml.MappingNode {
-			rule.Conditions = make(map[string]string, len(condNode.Content)/2)
-			for j := 0; j+1 < len(condNode.Content); j += 2 {
-				ck := strings.TrimSpace(condNode.Content[j].Value)
-				cv := formatYAMLValue(condNode.Content[j+1])
-				if ck != "" {
-					rule.Conditions[ck] = cv
+		switch {
+		case condNode == nil || (condNode.Kind == yaml.ScalarNode && condNode.Tag == "!!null" && strings.TrimSpace(condNode.Value) == ""):
+			// 空条件兜底分类（如 外语电影: / 欧美剧:）
+		case condNode.Kind == yaml.MappingNode:
+			if len(condNode.Content) > 0 {
+				rule.Conditions = make(map[string]string, len(condNode.Content)/2)
+				for j := 0; j+1 < len(condNode.Content); j += 2 {
+					ckNode := condNode.Content[j]
+					cvNode := condNode.Content[j+1]
+					if ckNode.Kind != yaml.ScalarNode {
+						return nil, fmt.Errorf("二级分类 %q 的条件键必须为字符串", name)
+					}
+					ck := strings.TrimSpace(ckNode.Value)
+					if !isValidCategoryConditionKey(ck) {
+						return nil, fmt.Errorf("二级分类 %q 包含非法的条件键 %q", name, ck)
+					}
+					if cvNode == nil || (cvNode.Kind != yaml.ScalarNode && cvNode.Kind != yaml.SequenceNode) {
+						return nil, fmt.Errorf("二级分类 %q 条件 %q 的值必须为字符串/标量或列表", name, ck)
+					}
+					if cvNode.Kind == yaml.SequenceNode {
+						for _, ch := range cvNode.Content {
+							if ch.Kind != yaml.ScalarNode {
+								return nil, fmt.Errorf("二级分类 %q 条件 %q 的列表元素必须为标量", name, ck)
+							}
+						}
+					}
+					rule.Conditions[ck] = formatYAMLValue(cvNode)
 				}
 			}
+		default:
+			return nil, fmt.Errorf("二级分类 %q 的条件定义必须为 YAML 映射（或留空作为兜底分类）", name)
 		}
 		rules = append(rules, rule)
 	}
-	return rules
+	return rules, nil
 }
 
 func formatYAMLValue(node *yaml.Node) string {

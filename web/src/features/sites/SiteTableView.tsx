@@ -23,6 +23,7 @@ import {
   formatSiteLatency,
   getConnectionStatus,
   getConnectionStatusLabel,
+  getSafeSiteHttpUrl,
 } from './siteHelpers'
 
 type SortKey = 'pri' | 'name' | 'latency' | 'upload' | 'download' | 'ratio' | 'seeding'
@@ -194,6 +195,7 @@ export function SiteTableView({
                       ? 'bg-[var(--status-err)]'
                       : 'bg-[var(--fg-muted)]'
               const isPublic = Boolean(site.public)
+              const safeSiteUrl = getSafeSiteHttpUrl(site.url)
               const selected = selectedIds.has(site.id)
               const displayHost = (site.domain || site.url || '').replace(/^https?:\/\//i, '').replace(/\/$/, '')
               const ratioVal = typeof ud?.ratio === 'number' && Number.isFinite(ud.ratio) ? ud.ratio : null
@@ -376,16 +378,28 @@ export function SiteTableView({
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </Button>
-                      <a
-                        href={site.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        title="打开站点"
-                        aria-label={`在新标签页打开 ${site.name}`}
-                        className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
+                      {safeSiteUrl ? (
+                        <a
+                          href={safeSiteUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="打开站点"
+                          aria-label={`在新标签页打开 ${site.name}`}
+                          className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          title="站点地址无效，已禁用外链跳转"
+                          aria-label={`在新标签页打开 ${site.name}`}
+                          className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] opacity-40 cursor-not-allowed"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <Button
                         size="icon-sm"
                         variant="ghost"

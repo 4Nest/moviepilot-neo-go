@@ -128,6 +128,9 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 		items := make([]MediaItem, 0, len(resp.Items))
 		for _, it := range resp.Items {
 			tid, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+			if tid <= 0 {
+				tid = extractTMDBIDFromMediaPath(it.Path)
+			}
 			iid := lookupProviderID(it.ProviderIds, "Imdb")
 			tvid := lookupProviderID(it.ProviderIds, "Tvdb")
 			yr := ""
@@ -175,22 +178,48 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 			}
 		}
 	}
-	if len(matched) == 0 && tmdbID <= 0 && strings.TrimSpace(title) != "" {
+	if len(matched) == 0 && strings.TrimSpace(title) != "" {
 		items, qerr := queryItems("", strings.TrimSpace(title))
-		if qerr != nil {
+		if qerr != nil && tmdbID <= 0 && strings.TrimSpace(imdbID) == "" {
 			return MediaPresence{}, qerr
 		}
-		wantTitle := strings.ToLower(strings.TrimSpace(title))
+		wantBaseTitle, wantExtractedYear := splitTrailingYearFromTitle(title)
 		wantYear := strings.TrimSpace(year)
 		if len(wantYear) > 4 {
 			wantYear = wantYear[:4]
 		}
+		if wantYear == "" {
+			wantYear = wantExtractedYear
+		}
+		wantIMDB := strings.TrimSpace(imdbID)
 		for _, it := range items {
-			if strings.ToLower(strings.TrimSpace(it.Title)) != wantTitle &&
-				strings.ToLower(strings.TrimSpace(it.OriginalTitle)) != wantTitle {
+			// 防止同名异片串台：若媒体服条目自身已刮削出明确的 ProviderIds 且与当前请求不一致，直接跳过
+			if tmdbID > 0 && it.TMDBID > 0 && it.TMDBID != tmdbID {
 				continue
 			}
-			if wantYear != "" && it.Year != "" && it.Year != wantYear {
+			if wantIMDB != "" && strings.TrimSpace(it.IMDBID) != "" && !strings.EqualFold(strings.TrimSpace(it.IMDBID), wantIMDB) {
+				continue
+			}
+			itTitleBase, itTitleYear := splitTrailingYearFromTitle(it.Title)
+			itOrigBase, itOrigYear := splitTrailingYearFromTitle(it.OriginalTitle)
+			titleMatched := (wantBaseTitle != "" && (strings.EqualFold(itTitleBase, wantBaseTitle) || strings.EqualFold(itOrigBase, wantBaseTitle))) ||
+				strings.EqualFold(strings.TrimSpace(it.Title), strings.TrimSpace(title)) ||
+				strings.EqualFold(strings.TrimSpace(it.OriginalTitle), strings.TrimSpace(title))
+			if !titleMatched {
+				continue
+			}
+			itemYear := strings.TrimSpace(it.Year)
+			if len(itemYear) > 4 {
+				itemYear = itemYear[:4]
+			}
+			if itemYear == "" {
+				if itTitleYear != "" {
+					itemYear = itTitleYear
+				} else {
+					itemYear = itOrigYear
+				}
+			}
+			if wantYear != "" && itemYear != "" && itemYear != wantYear {
 				continue
 			}
 			matched = append(matched, it)
@@ -398,4 +427,28 @@ func mergeSeasonEpisodesMap(dst, src map[int][]int) {
 		sort.Ints(merged)
 		dst[s] = merged
 	}
+}
+
+// splitTrailingYearFromTitle 剥离未刮削条目名称末尾可能附带的括号年份（如 "Fight Club (1999)" 或 "搏击俱乐部（1999）"），
+// 返回剥离后的标题主干与 4 位年份字符串。
+func splitTrailingYearFromTitle(raw string) (baseTitle string, extractedYear string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	for _, pair := range [][2]string{{"(", ")"}, {"（", "）"}} {
+		if strings.HasSuffix(s, pair[1]) {
+			openIdx := strings.LastIndex(s, pair[0])
+			if openIdx > 0 {
+				inner := strings.TrimSpace(s[openIdx+len(pair[0]) : len(s)-len(pair[1])])
+				if len(inner) == 4 && inner[0] >= '1' && inner[0] <= '2' &&
+					inner[1] >= '0' && inner[1] <= '9' &&
+					inner[2] >= '0' && inner[2] <= '9' &&
+					inner[3] >= '0' && inner[3] <= '9' {
+					return strings.TrimSpace(s[:openIdx]), inner
+				}
+			}
+		}
+	}
+	return s, ""
 }

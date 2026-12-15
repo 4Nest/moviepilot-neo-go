@@ -77,6 +77,7 @@ beforeEach(() => {
           key_id: 'k-active',
           name: 'Cursor',
           key_prefix: 'mpm_abc',
+          scopes: ['read', 'subscribe'],
           is_expired: false,
           created_at: '2026-01-01T00:00:00Z',
           last_used_at: '2026-01-02T00:00:00Z',
@@ -229,5 +230,83 @@ describe('ProfilePage', () => {
     expect(screen.getByText('Passkey 服务异常')).toBeInTheDocument()
     expect(screen.queryByText('暂未绑定 Passkey 设备')).not.toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '重新加载' })).toHaveLength(2)
+  })
+
+  it('支持勾选 MCP 个人密钥 scopes（默认全选、read 常驻、非管理员隐藏 admin）并在列表展示 scopes 徽章', async () => {
+    vi.mocked(api.post).mockResolvedValueOnce({
+      key_id: 'k-scoped',
+      name: 'ReadOnly Bot',
+      key_prefix: 'mpm_ro1',
+      scopes: ['read'],
+      api_key: 'mpm_ro1_secret_token',
+    })
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={['/profile']}>
+          <ProfilePage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 已签发列表展示 scopes 徽章
+    expect(await screen.findByText('Cursor')).toBeInTheDocument()
+    expect(screen.getByTitle('只读查询 (read)')).toHaveTextContent('read')
+    expect(screen.getByTitle('订阅管理 (subscribe)')).toHaveTextContent('subscribe')
+
+    // 管理员打开签发弹窗，4 个 scope 默认全选且 read 锁定不可取消
+    fireEvent.click(screen.getByRole('button', { name: /签发 mpm_ 令牌/ }))
+    const readPill = await screen.findByRole('checkbox', { name: '只读查询 (read)' })
+    const subPill = screen.getByRole('checkbox', { name: '订阅管理 (subscribe)' })
+    const dlPill = screen.getByRole('checkbox', { name: '下载控制 (download)' })
+    const adminPill = screen.getByRole('checkbox', { name: '系统管理 (admin)' })
+
+    expect(readPill).toHaveAttribute('aria-checked', 'true')
+    expect(readPill).toBeDisabled()
+    expect(subPill).toHaveAttribute('aria-checked', 'true')
+    expect(dlPill).toHaveAttribute('aria-checked', 'true')
+    expect(adminPill).toHaveAttribute('aria-checked', 'true')
+
+    // 取消勾选 subscribe / download / admin，仅保留只读 read
+    fireEvent.click(subPill)
+    fireEvent.click(dlPill)
+    fireEvent.click(adminPill)
+    expect(subPill).toHaveAttribute('aria-checked', 'false')
+    expect(dlPill).toHaveAttribute('aria-checked', 'false')
+    expect(adminPill).toHaveAttribute('aria-checked', 'false')
+
+    fireEvent.change(screen.getByLabelText('令牌名称'), { target: { value: 'ReadOnly Bot' } })
+    fireEvent.click(screen.getByRole('button', { name: '签发令牌' }))
+
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith('mcp/keys', {
+        name: 'ReadOnly Bot',
+        expires_days: 90,
+        scopes: ['read'],
+      })
+    })
+
+    // 非超级管理员不显示 admin 勾选胶囊
+    cleanup()
+    const normalUser = { ...BASE_USER, id: 2, name: 'alice', is_superuser: false }
+    useAuthStore.getState().setSession('tok-alice', normalUser, false)
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === 'user/current') return normalUser
+      if (path === 'mcp/keys') return []
+      if (path === 'mfa/passkey/list') return []
+      return []
+    })
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={['/profile']}>
+          <ProfilePage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /签发 mpm_ 令牌/ }))
+    expect(await screen.findByRole('checkbox', { name: '只读查询 (read)' })).toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: '系统管理 (admin)' })).not.toBeInTheDocument()
   })
 })

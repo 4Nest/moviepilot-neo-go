@@ -55,15 +55,18 @@ func IsProtectedCompanionPath(p string) bool {
 
 // WriterConfig 配置原子 .strm 写入器。
 type WriterConfig struct {
-	Projector       domain.PathProjector
-	RedirectBaseURL string // 完整可达 HTTP 基址，如 "http://192.168.2.110:3801/redirect"
-	URLTemplate     string // 可选自定义 STRM URL 模板（支持 {{filename}}/{{pick_code}}/{{path}}/{{storage}}/{{sig}}）
-	SigningSecret   string // 可选 HMAC 签名密钥，留空不附加 sig
-	ServerName      string // 可选默认刷新媒体服名称
-	Store           domain.StrmMetaStore
-	Refresher       domain.MediaServerRefresher
-	Publisher       domain.EventPublisher
-	Logger          *slog.Logger
+	Projector        domain.PathProjector
+	RedirectBaseURL  string   // 完整可达 HTTP 基址，如 "http://192.168.2.110:3801/redirect"
+	URLTemplate      string   // 可选自定义 STRM URL 模板（支持 {{filename}}/{{pick_code}}/{{path}}/{{storage}}/{{sig}}）
+	SigningSecret    string   // 可选 HMAC 签名密钥，留空不附加 sig
+	ServerName       string   // 可选默认刷新媒体服名称
+	AllowedStrmRoots []string // 允许写入与删除的合法 STRM 根目录列表（除 Projector.StrmRoot 外的映射目录）
+	ProtectedDirs    []string // 额外受保护敏感目录（如 Bootstrap.ConfigDir）
+	ProtectedFiles   []string // 额外受保护敏感文件（如 Bootstrap.DBSQLitePath）
+	Store            domain.StrmMetaStore
+	Refresher        domain.MediaServerRefresher
+	Publisher        domain.EventPublisher
+	Logger           *slog.Logger
 }
 
 // WriteInput 表示一次原子写 .strm 与落盘 strm_record 的输入参数。
@@ -134,6 +137,135 @@ func (w *Writer) UpdateConfig(projector domain.PathProjector, redirectBaseURL, u
 	}
 	w.cfg.URLTemplate = strings.TrimSpace(urlTemplate)
 	w.mu.Unlock()
+}
+
+// SetPathGuard 热更新 STRM 允许根目录与受保护配置/数据库路径护栏。
+func (w *Writer) SetPathGuard(allowedRoots, protectedDirs, protectedFiles []string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.cfg.AllowedStrmRoots = append([]string(nil), allowedRoots...)
+	w.cfg.ProtectedDirs = append([]string(nil), protectedDirs...)
+	w.cfg.ProtectedFiles = append([]string(nil), protectedFiles...)
+	w.mu.Unlock()
+}
+
+// isSafeAllowedStrmSubtree 校验候选 STRM 根目录是否可安全豁免配置目录保护：
+// 允许 /config/strm 等明确子目录，但严禁将 /config 本身、ProtectedDirs 本身或 /etc、/proc、/app 等系统敏感目录加入豁免。
+func isSafeAllowedStrmSubtree(root string, protectedDirs, protectedFiles []string) bool {
+	trimmed := strings.TrimSpace(root)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || domain.HasDotDotSegment(trimmed) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+		return false
+	}
+	if strings.EqualFold(filepath.ToSlash(clean), "/config") {
+		return false
+	}
+	for _, pd := range protectedDirs {
+		cleanPD := filepath.Clean(strings.TrimSpace(pd))
+		if cleanPD == "" || cleanPD == "." || cleanPD == "/" {
+			continue
+		}
+		// 严禁将受保护配置目录本身或其祖先目录设为允许写入根
+		if strings.EqualFold(clean, cleanPD) || domain.PathSameOrUnder(cleanPD, clean) {
+			return false
+		}
+	}
+	// 若该目录并不位于 /config 或 ProtectedDirs 子树内，则其本身必须不能命中 /etc、/proc、/app 等其他系统黑名单
+	inConfigDir := domain.PathSameOrUnder(clean, "/config")
+	if !inConfigDir {
+		for _, pd := range protectedDirs {
+			if domain.PathSameOrUnder(clean, pd) {
+				inConfigDir = true
+				break
+			}
+		}
+	}
+	if !inConfigDir {
+		if domain.IsBlockedSensitivePath(clean, domain.PathGuardOptions{ProtectedFiles: protectedFiles}) {
+			return false
+		}
+	} else {
+		// 即使位于 /config 子树（如 /config/strm），也绝不能命中敏感文件名/数据库文件或 .git/.ssh 段
+		base := strings.ToLower(filepath.Base(clean))
+		if strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".sqlite") || strings.HasSuffix(base, ".sqlite3") {
+			return false
+		}
+		for _, pf := range protectedFiles {
+			if domain.PathSameOrUnder(clean, pf) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (cfg WriterConfig) pathGuardOptions() domain.PathGuardOptions {
+	var allowed []string
+	seen := make(map[string]bool)
+	addCandidate := func(r string) {
+		if !isSafeAllowedStrmSubtree(r, cfg.ProtectedDirs, cfg.ProtectedFiles) {
+			return
+		}
+		clean := filepath.Clean(strings.TrimSpace(r))
+		if !seen[clean] {
+			seen[clean] = true
+			allowed = append(allowed, clean)
+		}
+	}
+	addCandidate(cfg.Projector.StrmRoot)
+	for _, r := range cfg.AllowedStrmRoots {
+		addCandidate(r)
+	}
+	return domain.PathGuardOptions{
+		ProtectedDirs:   cfg.ProtectedDirs,
+		ProtectedFiles:  cfg.ProtectedFiles,
+		AllowedSubtrees: allowed,
+	}
+}
+
+func (cfg WriterConfig) effectiveStrmRoots() []string {
+	opts := cfg.pathGuardOptions()
+	return opts.AllowedSubtrees
+}
+
+// ValidateTargetDir 校验 STRM 目标输出目录是否安全合法（拒绝相对路径、..、/etc 及未授权的 /config 目录）。
+func (w *Writer) ValidateTargetDir(dirPath string) (string, error) {
+	var cfg WriterConfig
+	if w != nil {
+		w.mu.RLock()
+		cfg = w.cfg
+		w.mu.RUnlock()
+	}
+	opts := cfg.pathGuardOptions()
+	clean, status, msg := domain.ValidateSafeLocalPath(dirPath, opts)
+	if status != domain.PathStatusOK {
+		return "", fmt.Errorf("strm: 非法的 STRM 输出目录 %q: %s", dirPath, msg)
+	}
+	if domain.IsProtectedOrAncestorPath(clean, opts) {
+		return "", fmt.Errorf("strm: 禁止使用受保护目录或其上级目录作为 STRM 输出目录: %s", clean)
+	}
+	return clean, nil
+}
+
+// ValidateTargetPath 校验 STRM 目标文件路径是否安全合法。
+func (w *Writer) ValidateTargetPath(strmPath string) (string, error) {
+	var cfg WriterConfig
+	if w != nil {
+		w.mu.RLock()
+		cfg = w.cfg
+		w.mu.RUnlock()
+	}
+	opts := cfg.pathGuardOptions()
+	clean, status, msg := domain.ValidateSafeLocalPath(strmPath, opts)
+	if status != domain.PathStatusOK {
+		return "", fmt.Errorf("strm: 非法的 STRM 文件路径 %q: %s", strmPath, msg)
+	}
+	return clean, nil
 }
 
 // Projector 返回当前生效的路径投影器快照。
@@ -418,13 +550,34 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		return nil, err
 	}
 
-	strmPath := strings.TrimSpace(in.TargetStrmPath)
+	rawTargetPath := strings.TrimSpace(in.TargetStrmPath)
+	if rawTargetPath != "" {
+		if domain.HasDotDotSegment(rawTargetPath) || !filepath.IsAbs(filepath.Clean(rawTargetPath)) {
+			return nil, fmt.Errorf("strm: 非法的 STRM 目标路径 %q: 必须为不含 .. 的绝对路径", rawTargetPath)
+		}
+	} else {
+		rawRoot := strings.TrimSpace(cfg.Projector.StrmRoot)
+		if rawRoot == "" || domain.HasDotDotSegment(rawRoot) || !filepath.IsAbs(filepath.Clean(rawRoot)) {
+			return nil, fmt.Errorf("strm: 非法的 STRM 根目录 %q: 必须为不含 .. 的绝对路径", rawRoot)
+		}
+	}
+	strmPath := rawTargetPath
 	if strmPath == "" {
 		strmPath = cfg.Projector.StrmPath(in.MediaRelPath)
 	}
 	if IsProtectedCompanionPath(strmPath) || !strings.HasSuffix(strings.ToLower(strmPath), ".strm") {
 		return nil, ErrProtectedCompanion
 	}
+	guardOpts := cfg.pathGuardOptions()
+	cleanStrmPath, status, msg := domain.ValidateSafeLocalPath(strmPath, guardOpts)
+	if status != domain.PathStatusOK {
+		if cfg.Logger != nil {
+			cfg.Logger.WarnContext(ctx, "拦截不安全的 STRM 写入路径",
+				"strm_path", strmPath, "status", status, "reason", msg)
+		}
+		return nil, fmt.Errorf("strm: 拒绝写入受保护或非法路径 %q: %s", strmPath, msg)
+	}
+	strmPath = cleanStrmPath
 
 	content := w.BuildRedirectURL(in) + "\n"
 	unchanged := false
@@ -573,13 +726,48 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 		}
 		return fmt.Errorf("%w: %s", ErrProtectedCompanion, strmPath)
 	}
+	if domain.HasDotDotSegment(strmPath) || !filepath.IsAbs(filepath.Clean(strings.TrimSpace(strmPath))) {
+		return fmt.Errorf("strm: 非法的 STRM 删除路径 %q", strmPath)
+	}
+	guardOpts := cfg.pathGuardOptions()
+	cleanStrmPath, status, msg := domain.ValidateSafeLocalPath(strmPath, guardOpts)
+	if status != domain.PathStatusOK {
+		if cfg.Logger != nil {
+			cfg.Logger.WarnContext(ctx, "拦截受保护路径的 STRM 删除请求",
+				"strm_path", strmPath, "status", status, "reason", msg)
+		}
+		return fmt.Errorf("strm: 拒绝删除受保护或非法路径 %q: %s", strmPath, msg)
+	}
+	roots := cfg.effectiveStrmRoots()
+	stopRoot := cfg.Projector.StrmRoot
+	if len(roots) > 0 {
+		validPath, rErr := domain.ValidatePathStrictlyUnderRoots(cleanStrmPath, roots...)
+		if rErr != nil {
+			if cfg.Logger != nil {
+				cfg.Logger.WarnContext(ctx, "拦截越界 STRM 删除请求（不在允许的 STRM 根目录内）",
+					"strm_path", strmPath, "allowed_roots", roots, "reason", rErr.Error())
+			}
+			return fmt.Errorf("strm: 禁止删除 STRM 根目录范围外的文件 %q: %w", strmPath, rErr)
+		}
+		cleanStrmPath = validPath
+		bestRoot := ""
+		for _, r := range roots {
+			if domain.PathSameOrUnder(cleanStrmPath, r) && len(r) > len(bestRoot) {
+				bestRoot = r
+			}
+		}
+		if bestRoot != "" {
+			stopRoot = bestRoot
+		}
+	}
+	strmPath = cleanStrmPath
 	if err := os.Remove(strmPath); err != nil && !os.IsNotExist(err) {
 		if cfg.Logger != nil {
 			cfg.Logger.WarnContext(ctx, "删除 STRM 文件失败", "strm_path", strmPath, "error", err.Error())
 		}
 		return err
 	}
-	cleanupEmptyParentDirs(filepath.Dir(strmPath), cfg.Projector.StrmRoot)
+	cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
 	if cfg.Store != nil {
 		_ = cfg.Store.DeleteStrmByPath(ctx, strmPath)
 	}
@@ -603,16 +791,19 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 }
 
 func cleanupEmptyParentDirs(dir, stopRoot string) {
-	cleanStop := ""
-	if strings.TrimSpace(stopRoot) != "" {
-		cleanStop = filepath.Clean(stopRoot)
+	if strings.TrimSpace(stopRoot) == "" {
+		return
+	}
+	cleanStop := filepath.Clean(stopRoot)
+	if cleanStop == "" || cleanStop == "." || cleanStop == "/" {
+		return
 	}
 	cur := filepath.Clean(dir)
 	for depth := 0; depth < 6; depth++ {
 		if cur == "" || cur == "." || cur == "/" {
 			break
 		}
-		if cleanStop != "" && cur == cleanStop {
+		if !domain.PathSameOrUnder(cur, cleanStop) || strings.EqualFold(filepath.Clean(cur), cleanStop) {
 			break
 		}
 		entries, err := os.ReadDir(cur)

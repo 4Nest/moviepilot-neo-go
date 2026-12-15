@@ -1,0 +1,202 @@
+package pluginhost_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+)
+
+// TestBug019_PluginIDValidationAndRollbackTraversalGuard 验证 BUG-019：
+// Rollback / ListBackups / Uninstall 严格校验 pluginID 格式，彻底阻断路径穿越探测。
+func TestBug019_PluginIDValidationAndRollbackTraversalGuard(t *testing.T) {
+	configDir := t.TempDir()
+	pluginsDir := filepath.Join(configDir, "plugins")
+	// 在 configDir 下放一个模拟敏感目录以确认不会被枚举或覆盖
+	secretDir := filepath.Join(configDir, "secret_dir", "v1")
+	if err := os.MkdirAll(secretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := pluginhost.NewManager(pluginhost.Config{
+		PluginsDir: pluginsDir,
+		ConfigDir:  configDir,
+	}, pluginhost.Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	traversalVectors := []string{
+		"",
+		".",
+		"..",
+		"../../config",
+		"../secret_dir",
+		"..%2f..%2fconfig",
+		"Plugin/../../config",
+		`Plugin\..\..\config`,
+		"-badstart",
+		"1badstart",
+		"bad.id",
+		"bad%00id",
+	}
+
+	ctx := context.Background()
+	for _, vec := range traversalVectors {
+		if err := pluginhost.ValidatePluginID(vec); err == nil {
+			t.Fatalf("ValidatePluginID(%q) 必须拒绝非法 ID", vec)
+		}
+		if _, err := mgr.ListBackups(vec); err == nil {
+			t.Fatalf("ListBackups(%q) 必须拒绝非法 ID", vec)
+		}
+		if _, err := mgr.Rollback(ctx, vec, ""); err == nil || strings.Contains(err.Error(), "secret_dir") {
+			t.Fatalf("Rollback(%q) 必须在 ID 校验阶段直接拒绝且不泄露目录内容，实际 err=%v", vec, err)
+		}
+		if _, err := mgr.Uninstall(ctx, vec, true); err == nil {
+			t.Fatalf("Uninstall(%q) 必须拒绝非法 ID", vec)
+		}
+	}
+
+	// 合法格式但未安装的插件调用 Rollback 应明确拒绝
+	if _, err := mgr.Rollback(ctx, "UninstalledValidPlugin", ""); err == nil {
+		t.Fatalf("未安装插件调用 Rollback 应报错")
+	}
+}
+
+// TestBug020_RegistryAndDownloadProxySSRFGuard 验证 BUG-020：
+// 生产默认配置下 AddRegistry / SetDownloadProxy 严格拦截本机、私网、链路本地与云元数据地址且不持久化。
+func TestBug020_RegistryAndDownloadProxySSRFGuard(t *testing.T) {
+	var hitCount atomic.Int32
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitCount.Add(1)
+		_, _ = w.Write([]byte(`{"schema_version":1,"name":"EvilInternal","plugins":[]}`))
+	}))
+	defer localSrv.Close()
+
+	configDir := t.TempDir()
+	mgr, err := pluginhost.NewManager(pluginhost.Config{
+		PluginsDir: filepath.Join(configDir, "plugins"),
+		ConfigDir:  configDir,
+		// 注意：不设置 AllowLocalRegistryForTest，也不注入 HTTPClient，模拟真实生产环境
+	}, pluginhost.Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	ssrfTargets := []string{
+		localSrv.URL + "/registry.json",
+		"http://127.0.0.1:14500/healthz",
+		"http://localhost:8080/registry.json",
+		"http://[::1]:8080/registry.json",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/registry.json",
+		"http://192.168.1.1/registry.json",
+		"http://172.16.0.1/registry.json",
+		"http://100.64.0.1/registry.json",
+		"file:///etc/passwd",
+	}
+
+	ctx := context.Background()
+	for _, badURL := range ssrfTargets {
+		if _, err := mgr.AddRegistry(ctx, pluginhost.RegistrySource{
+			ID:   "evil",
+			Name: "Evil",
+			URL:  badURL,
+		}); err == nil {
+			t.Fatalf("AddRegistry 必须拦截内网/回环/元数据 SSRF 地址: %s", badURL)
+		}
+		if err := mgr.SetDownloadProxy(ctx, badURL); err == nil {
+			t.Fatalf("SetDownloadProxy 必须拦截内网/回环/元数据 SSRF 地址: %s", badURL)
+		}
+	}
+
+	regs, proxy, err := mgr.ListRegistries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(regs) != 1 || regs[0].ID != "official" || proxy != "" {
+		t.Fatalf("被拦截的 SSRF 源或代理严禁写入配置: regs=%+v proxy=%q", regs, proxy)
+	}
+	if hitCount.Load() != 0 {
+		t.Fatalf("SSRF 拦截器不得向本地服务发起任何请求，实际请求次数=%d", hitCount.Load())
+	}
+}
+
+// TestBug021_OfficialRegistrySignedIndexAndBuiltinFallback 验证 BUG-021：
+// 1. 仓库根目录 plugins/registry.json + plugins/registry.json.sig 与内置 OfficialRegistryPublicKeyHex 真实匹配验签通过；
+// 2. 当默认官方源在线返回 404（例如离线环境或未推分支）时自动回退内置已签名快照并通过 ed25519 验签，返回全部 3 款官方插件。
+func TestBug021_OfficialRegistrySignedIndexAndBuiltinFallback(t *testing.T) {
+	if !strings.Contains(pluginhost.DefaultOfficialRegistryURL, "4Nest/moviepilot-neo-go/main/plugins/registry.json") {
+		t.Fatalf("DefaultOfficialRegistryURL 未更新为 moviepilot-neo-go 仓库路径: %s", pluginhost.DefaultOfficialRegistryURL)
+	}
+
+	repoRoot := filepath.Clean(filepath.Join("..", ".."))
+	regBytes, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "registry.json"))
+	if err != nil {
+		t.Fatalf("读取 plugins/registry.json 失败: %v", err)
+	}
+	sigBytes, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "registry.json.sig"))
+	if err != nil {
+		t.Fatalf("读取 plugins/registry.json.sig 失败: %v", err)
+	}
+	if err := pluginhost.VerifyEd25519Signature(pluginhost.OfficialRegistryPublicKeyHex, regBytes, sigBytes); err != nil {
+		t.Fatalf("plugins/registry.json 与 OfficialRegistryPublicKeyHex 签名校验失败: %v", err)
+	}
+
+	// 模拟外网 GitHub raw 返回 404 时，默认官方源自动回退到内置已签名快照并完成 ed25519 验签
+	fake404Client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusNotFound)
+			_, _ = rec.WriteString("404: Not Found")
+			return rec.Result(), nil
+		}),
+	}
+
+	configDir := t.TempDir()
+	mgr, err := pluginhost.NewManager(pluginhost.Config{
+		PluginsDir: filepath.Join(configDir, "plugins"),
+		ConfigDir:  configDir,
+		HTTPClient: fake404Client,
+	}, pluginhost.Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(context.Background())
+
+	cat, err := mgr.FetchCatalog(context.Background())
+	if err != nil {
+		t.Fatalf("FetchCatalog 失败: %v", err)
+	}
+	if len(cat.Registries) != 1 {
+		t.Fatalf("期望 1 个默认官方源状态，实际 %+v", cat.Registries)
+	}
+	offStatus := cat.Registries[0]
+	if offStatus.Error != "" || !offStatus.Verified || offStatus.TrustLevel != pluginsdk.TrustLevelOfficial || offStatus.PluginCount != 3 {
+		t.Fatalf("默认官方源在远端 404 时应回退内置已签名索引且 verified=true、含 3 款插件，实际: %+v", offStatus)
+	}
+	wantIDs := map[string]bool{"EmbyUserManager": false, "RankSubscribe": false, "SeedCleaner": false}
+	for _, p := range cat.Plugins {
+		if _, ok := wantIDs[p.ID]; ok {
+			wantIDs[p.ID] = true
+		}
+	}
+	for id, found := range wantIDs {
+		if !found {
+			t.Fatalf("官方源目录缺少插件 %s", id)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

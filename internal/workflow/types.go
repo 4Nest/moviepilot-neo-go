@@ -705,6 +705,9 @@ func NormalizeBranchPolicy(raw string) string {
 // WorkflowSimulateRequest 对应 POST /api/v1/workflow/simulate 请求体。
 type WorkflowSimulateRequest struct {
 	WorkflowID      int64            `json:"workflow_id,omitempty"`
+	TriggerType     string           `json:"trigger_type,omitempty"`
+	EventType       string           `json:"event_type,omitempty"`
+	EventConditions map[string]any   `json:"event_conditions,omitempty"`
 	Actions         []Action         `json:"actions"`
 	Flows           []ActionFlow     `json:"flows"`
 	ExecutionConfig *ExecutionConfig `json:"execution_config,omitempty"`

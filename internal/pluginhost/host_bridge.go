@@ -1579,7 +1579,29 @@ func writeBridgeJSON(w http.ResponseWriter, status int, payload any) {
 
 var pluginCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
-// validateExternalFetchURL 对插件委托宿主代发的外网 HTTP 请求执行 SSRF 护栏校验：
+func validateExternalIP(ip net.IP) error {
+	if ip == nil {
+		return errors.New("禁止访问无效 IP")
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return errors.New("禁止访问无效 IP")
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() ||
+		pluginCGNATPrefix.Contains(addr) {
+		return fmt.Errorf("禁止访问受限地址 %s", addr.String())
+	}
+	return nil
+}
+
+// validateExternalFetchURL 对插件委托宿主代发或插件源拉取的外网 HTTP 请求执行 SSRF 护栏校验：
 // 仅允许 http/https，禁止内嵌账密、localhost、回环、RFC1918 私网、CGNAT、链路本地（含 IMDS 169.254.169.254）与 DNS 解析失败绕过。
 func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -1597,29 +1619,8 @@ func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return errors.New("禁止访问本机或内网域名")
 	}
-	checkIP := func(ip net.IP) error {
-		if ip == nil {
-			return errors.New("禁止访问无效 IP")
-		}
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			return errors.New("禁止访问无效 IP")
-		}
-		addr = addr.Unmap()
-		if addr.IsLoopback() ||
-			addr.IsPrivate() ||
-			addr.IsLinkLocalUnicast() ||
-			addr.IsLinkLocalMulticast() ||
-			addr.IsMulticast() ||
-			addr.IsUnspecified() ||
-			addr.IsInterfaceLocalMulticast() ||
-			pluginCGNATPrefix.Contains(addr) {
-			return fmt.Errorf("禁止访问受限地址 %s", addr.String())
-		}
-		return nil
-	}
 	if ip := net.ParseIP(host); ip != nil {
-		return checkIP(ip)
+		return validateExternalIP(ip)
 	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -1628,9 +1629,70 @@ func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 		return fmt.Errorf("解析外网目标域名失败: %s", host)
 	}
 	for _, ipAddr := range ips {
-		if err := checkIP(ipAddr.IP); err != nil {
+		if err := validateExternalIP(ipAddr.IP); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// newSSRFSafeHTTPClient 构造带连接期二次 IP 校验（防 DNS Rebinding）与重定向目标校验的安全 HTTP 客户端。
+func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("无效目标地址 %q: %w", addr, err)
+			}
+			cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+			if cleanHost == "" || cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".local") || strings.HasSuffix(cleanHost, ".internal") {
+				return nil, errors.New("SSRF 拦截：禁止连接本机或内网域名")
+			}
+			if ip := net.ParseIP(cleanHost); ip != nil {
+				if err := validateExternalIP(ip); err != nil {
+					return nil, err
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			ips, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, cleanHost)
+			cancel()
+			if rerr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("解析外网目标域名失败: %s", cleanHost)
+			}
+			for _, ipAddr := range ips {
+				if err := validateExternalIP(ipAddr.IP); err != nil {
+					return nil, err
+				}
+			}
+			var lastErr error
+			for _, ipAddr := range ips {
+				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("超过最大允许重定向次数 (5)")
+			}
+			return validateExternalFetchURL(req.Context(), req.URL.String())
+		},
+	}
 }

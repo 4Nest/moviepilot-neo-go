@@ -484,33 +484,66 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 	return info, nil
 }
 
-// probeLightweightHeader 纯 Go 毫秒级容器魔数检测（MKV / MP4 / MPEG-TS），保证无外部二进制时零失败。
+// isPlainASCIIPayload 判断采样头部是否完全由可打印 ASCII 及常见空白字符组成，
+// 防止首字节恰好为 'G' (0x47) 的纯英文文本（如 "GET /..."）被误判为单包 MPEG-TS 流。
+func isPlainASCIIPayload(hdr []byte) bool {
+	if len(hdr) == 0 {
+		return false
+	}
+	for _, b := range hdr {
+		if (b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// probeLightweightHeader 纯 Go 毫秒级容器魔数检测（MKV / MP4 / MPEG-TS / AVI / FLV），
+// 仅在匹配真实视频容器魔数头时返回探测结果，绝不对非视频或损坏伪装文件硬编码兜底。
 func probeLightweightHeader(filePath string, fileSize int64) (*domain.StrmMediaInfo, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, 64)
-	n, _ := f.Read(buf)
+	buf := make([]byte, 256)
+	n, readErr := io.ReadFull(f, buf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, readErr
+	}
 	hdr := buf[:n]
 
-	container := strings.TrimPrefix(strings.ToLower(filepath.Ext(filePath)), ".")
-	codec := "hevc"
+	container := ""
 	switch {
 	case len(hdr) >= 4 && hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3:
 		container = "mkv"
 	case len(hdr) >= 8 && string(hdr[4:8]) == "ftyp":
 		container = "mp4"
-	case len(hdr) >= 1 && hdr[0] == 0x47:
+	case len(hdr) >= 1 && hdr[0] == 0x47 && (len(hdr) < 189 || hdr[188] == 0x47) && !isPlainASCIIPayload(hdr):
 		container = "ts"
+	case len(hdr) >= 12 && string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "AVI ":
+		container = "avi"
+	case len(hdr) >= 4 && string(hdr[0:3]) == "FLV":
+		container = "flv"
+	default:
+		return nil, errors.New("未识别到有效的视频容器魔数头")
 	}
-	if container == "" {
-		container = "mkv"
-	}
-	if bytes.Contains(hdr, []byte("avc1")) {
+
+	codec := ""
+	switch {
+	case bytes.Contains(hdr, []byte("avc1")) || bytes.Contains(hdr, []byte("V_MPEG4/ISO/AVC")):
 		codec = "h264"
+	case bytes.Contains(hdr, []byte("hvc1")) || bytes.Contains(hdr, []byte("hev1")) ||
+		bytes.Contains(hdr, []byte("dvh1")) || bytes.Contains(hdr, []byte("dvhe")) ||
+		bytes.Contains(hdr, []byte("V_MPEGH/ISO/HEVC")):
+		codec = "hevc"
+	case bytes.Contains(hdr, []byte("av01")) || bytes.Contains(hdr, []byte("V_AV1")):
+		codec = "av1"
+	case bytes.Contains(hdr, []byte("vp09")) || bytes.Contains(hdr, []byte("V_VP9")):
+		codec = "vp9"
 	}
+
 	return &domain.StrmMediaInfo{
 		FileSize:   fileSize,
 		Container:  container,

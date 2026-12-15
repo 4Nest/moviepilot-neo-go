@@ -1,17 +1,23 @@
 package api
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/mail"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-const maxAvatarBytes = 2 * 1024 * 1024
+const (
+	maxAvatarBytes     = 2 * 1024 * 1024
+	maxUserConfigBytes = 2 << 20
+)
 
 func (s *Server) registerUserRoutes() {
 	s.mux.HandleFunc("GET /api/v1/user/current", s.RequireUser(s.handleReadCurrentUser))
@@ -58,8 +64,18 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 	var nextSettings map[string]any
 	passwordChanged := false
 
-	if v, ok := rawMap["email"].(string); ok {
-		emailPtr = &v
+	if rawEmail, exists := rawMap["email"]; exists && rawEmail != nil {
+		v, ok := rawEmail.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "邮箱地址格式无效")
+			return
+		}
+		trimmedEmail := strings.TrimSpace(v)
+		if trimmedEmail != "" && !isValidUserEmail(trimmedEmail) {
+			writeDetailError(w, http.StatusBadRequest, "邮箱地址格式无效")
+			return
+		}
+		emailPtr = &trimmedEmail
 	}
 	if v, ok := rawMap["avatar"].(string); ok {
 		avatarPtr = &v
@@ -149,32 +165,79 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
+func isValidUserEmail(trimmedEmail string) bool {
+	if trimmedEmail == "" || len(trimmedEmail) > 254 || strings.ContainsAny(trimmedEmail, " \t\r\n") {
+		return false
+	}
+	addr, err := mail.ParseAddress(trimmedEmail)
+	if err != nil || addr == nil || addr.Address != trimmedEmail {
+		return false
+	}
+	atIdx := strings.LastIndexByte(trimmedEmail, '@')
+	if atIdx <= 0 || atIdx == len(trimmedEmail)-1 {
+		return false
+	}
+	domainPart := trimmedEmail[atIdx+1:]
+	if !strings.Contains(domainPart, ".") || strings.HasPrefix(domainPart, ".") || strings.HasSuffix(domainPart, ".") || strings.Contains(domainPart, "..") {
+		return false
+	}
+	return true
+}
+
+func isMaxBytesExceededErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "request body too large") || strings.Contains(low, "http: message too large")
+}
+
 func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
 
+	if r.ContentLength > maxAvatarBytes+(64<<10) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, APIResponse{Success: false, Message: "头像文件大小不能超过 2MB"})
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarBytes+64*1024)
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少头像上传文件"})
+		if isMaxBytesExceededErr(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, APIResponse{Success: false, Message: "头像文件大小不能超过 2MB"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "缺少头像上传文件"})
 		return
 	}
 	defer file.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(file, maxAvatarBytes+1))
-	if err != nil || len(raw) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "头像文件不能为空"})
+	if err != nil {
+		if isMaxBytesExceededErr(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, APIResponse{Success: false, Message: "头像文件大小不能超过 2MB"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "读取头像文件失败"})
+		return
+	}
+	if len(raw) == 0 {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "头像文件不能为空"})
 		return
 	}
 	if len(raw) > maxAvatarBytes {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "头像文件大小不能超过 2MB"})
+		writeJSON(w, http.StatusRequestEntityTooLarge, APIResponse{Success: false, Message: "头像文件大小不能超过 2MB"})
 		return
 	}
 	mimeType := http.DetectContentType(raw)
 	switch mimeType {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
 	default:
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持的头像图片格式"})
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "不支持的头像图片格式"})
 		return
 	}
 	dataURI := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(raw)
@@ -205,10 +268,32 @@ func (s *Server) handleSetUserConfig(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "禁止覆写内部安全键")
 		return
 	}
+	if r.ContentLength > maxUserConfigBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "用户配置内容大小不能超过 2MB")
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxUserConfigBytes+1))
+	if err != nil {
+		if isMaxBytesExceededErr(err) {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "用户配置内容大小不能超过 2MB")
+			return
+		}
+		writeDetailError(w, http.StatusBadRequest, "读取用户配置请求体失败")
+		return
+	}
+	if len(bodyBytes) > maxUserConfigBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "用户配置内容大小不能超过 2MB")
+		return
+	}
+	trimmed := bytes.TrimSpace(bodyBytes)
+	if len(trimmed) == 0 {
+		writeDetailError(w, http.StatusBadRequest, "用户配置内容不能为空")
+		return
+	}
 	var val any
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
-	if err == nil && len(strings.TrimSpace(string(bodyBytes))) > 0 {
-		_ = json.Unmarshal(bodyBytes, &val)
+	if err := json.Unmarshal(trimmed, &val); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "用户配置必须为合法的 JSON 格式")
+		return
 	}
 	if err := s.deps.DB.SetUserConfig(ctx, p.User.Name, key, val); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "更新用户配置失败")

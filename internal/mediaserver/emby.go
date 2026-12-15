@@ -453,6 +453,97 @@ func (c *EmbyJellyfinClient) GetItemMeta(ctx context.Context, itemID string) (*d
 	return meta, nil
 }
 
+// ItemExists 实时核验指定媒体条目 ID 是否在 Emby/Jellyfin 中真实存在。
+// 非法 ID（如空串、负数或含路径穿越字符）或 HTTP 404/400 返回 (false, nil)。
+func (c *EmbyJellyfinClient) ItemExists(ctx context.Context, itemID string) (bool, error) {
+	trimmed := strings.TrimSpace(itemID)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return false, nil
+	}
+	safeID, err := SanitizeItemID(trimmed)
+	if err != nil {
+		return false, nil
+	}
+	uid, err := c.ensureUserID(ctx)
+	if err != nil {
+		return false, err
+	}
+	var raw struct {
+		ID string `json:"Id"`
+	}
+	status, err := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items/"+safeID, nil, nil, &raw)
+	if err == nil {
+		return strings.TrimSpace(raw.ID) != "", nil
+	}
+	if status == http.StatusNotFound || status == http.StatusBadRequest {
+		return false, nil
+	}
+	return false, err
+}
+
+// GetLatestItems 实时拉取 Emby/Jellyfin 最新入库的电影与剧集顶层条目（按入库时间倒序）。
+func (c *EmbyJellyfinClient) GetLatestItems(ctx context.Context, limit int) ([]MediaItem, error) {
+	uid, err := c.ensureUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	q := url.Values{}
+	q.Set("Recursive", "true")
+	q.Set("IncludeItemTypes", "Movie,Series")
+	q.Set("SortBy", "DateCreated")
+	q.Set("SortOrder", "Descending")
+	q.Set("Limit", strconv.Itoa(limit))
+	q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId")
+
+	var resp struct {
+		Items []struct {
+			ID             string            `json:"Id"`
+			ParentID       string            `json:"ParentId"`
+			Type           string            `json:"Type"`
+			Name           string            `json:"Name"`
+			OriginalTitle  string            `json:"OriginalTitle"`
+			ProductionYear int               `json:"ProductionYear"`
+			Path           string            `json:"Path"`
+			ProviderIds    map[string]string `json:"ProviderIds"`
+		} `json:"Items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); err != nil {
+		return nil, err
+	}
+	items := make([]MediaItem, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+		if tmdb <= 0 {
+			tmdb = extractTMDBIDFromMediaPath(it.Path)
+		}
+		yr := ""
+		if it.ProductionYear > 0 {
+			yr = strconv.Itoa(it.ProductionYear)
+		}
+		itemType := string(domain.MediaTypeMovie)
+		if strings.EqualFold(it.Type, "Series") {
+			itemType = string(domain.MediaTypeTV)
+		}
+		items = append(items, MediaItem{
+			Server:        c.cfg.Name,
+			LibraryID:     it.ParentID,
+			ItemID:        it.ID,
+			ItemType:      itemType,
+			Title:         it.Name,
+			OriginalTitle: it.OriginalTitle,
+			Year:          yr,
+			TMDBID:        tmdb,
+			IMDBID:        lookupProviderID(it.ProviderIds, "Imdb"),
+			TVDBID:        lookupProviderID(it.ProviderIds, "Tvdb"),
+			Path:          it.Path,
+		})
+	}
+	return items, nil
+}
+
 // GetNextEpisodes 查询当前剧集/单集的后续 count 集（支持同季向后顺延及季末跨下一季首集，供 Neo-Warp T-180s 预热）。
 func (c *EmbyJellyfinClient) GetNextEpisodes(ctx context.Context, itemID string, count int) ([]domain.MediaServerItemMeta, error) {
 	if count <= 0 {
@@ -563,6 +654,9 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 	items := make([]MediaItem, 0, len(resp.Items))
 	for _, it := range resp.Items {
 		tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+		if tmdb <= 0 {
+			tmdb = extractTMDBIDFromMediaPath(it.Path)
+		}
 		yr := ""
 		if it.ProductionYear > 0 {
 			yr = strconv.Itoa(it.ProductionYear)
@@ -732,12 +826,103 @@ func (c *EmbyJellyfinClient) RefreshByUpdates(ctx context.Context, updates []Ref
 	}
 	status, err := c.doJSON(ctx, http.MethodPost, "/Library/Media/Updated", nil, map[string]any{"Updates": cleaned}, nil)
 	if err == nil {
+		// Emby 4.10.x 对 POST /Library/Media/Updated 的 Created 事件虽返回 204，但不会主动扫描发现新生成的 .strm 文件；
+		// 需进一步按路径匹配受影响的媒体库 ID 调用 RefreshItemByID（无匹配或获取库列表失败时回退 RefreshRoot）触发真实库扫描。
+		if strings.EqualFold(c.cfg.Type, ServerTypeEmby) {
+			if scanErr := c.triggerEmbyLibraryScanForUpdates(ctx, cleaned); scanErr != nil {
+				return scanErr
+			}
+		}
 		return nil
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
 		return c.RefreshRoot(ctx)
 	}
 	return err
+}
+
+func (c *EmbyJellyfinClient) matchAffectedLibraryIDs(ctx context.Context, updates []RefreshUpdate) ([]string, error) {
+	libs, err := c.cachedLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(libs) == 0 {
+		return nil, nil
+	}
+	type rootEntry struct {
+		libID string
+		root  string
+	}
+	var roots []rootEntry
+	for _, lib := range libs {
+		id := strings.TrimSpace(lib.ID)
+		if id == "" {
+			continue
+		}
+		for _, loc := range lib.Paths {
+			norm := normalizeMediaPath(loc)
+			if norm != "" {
+				roots = append(roots, rootEntry{libID: id, root: norm})
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	var matchedIDs []string
+	seen := make(map[string]struct{})
+	for _, u := range updates {
+		normPath := normalizeMediaPath(u.Path)
+		if normPath == "" {
+			continue
+		}
+		bestLen := -1
+		bestID := ""
+		for _, r := range roots {
+			if pathUnderRoot(normPath, r.root) && len(r.root) > bestLen {
+				bestLen = len(r.root)
+				bestID = r.libID
+			}
+		}
+		if bestID != "" {
+			if _, ok := seen[bestID]; !ok {
+				seen[bestID] = struct{}{}
+				matchedIDs = append(matchedIDs, bestID)
+			}
+		}
+	}
+	return matchedIDs, nil
+}
+
+func (c *EmbyJellyfinClient) triggerEmbyLibraryScanForUpdates(ctx context.Context, updates []RefreshUpdate) error {
+	libIDs, err := c.matchAffectedLibraryIDs(ctx, updates)
+	if err == nil && len(libIDs) > 0 {
+		for _, libID := range libIDs {
+			safeID, sErr := SanitizeItemID(libID)
+			if sErr != nil {
+				continue
+			}
+			q := url.Values{}
+			q.Set("Recursive", "true")
+			rStatus, rErr := c.doJSON(ctx, http.MethodPost, "/Items/"+safeID+"/Refresh", q, nil, nil)
+			if rErr != nil {
+				if rStatus == http.StatusNotFound || rStatus == http.StatusMethodNotAllowed {
+					rootStatus, rootErr := c.doJSON(ctx, http.MethodPost, "/Library/Refresh", nil, nil, nil)
+					if rootErr != nil && rootStatus != http.StatusNotFound && rootStatus != http.StatusMethodNotAllowed {
+						return rootErr
+					}
+					return nil
+				}
+				return rErr
+			}
+		}
+		return nil
+	}
+	rootStatus, rootErr := c.doJSON(ctx, http.MethodPost, "/Library/Refresh", nil, nil, nil)
+	if rootErr != nil && rootStatus != http.StatusNotFound && rootStatus != http.StatusMethodNotAllowed {
+		return rootErr
+	}
+	return nil
 }
 
 // RefreshItemByID 刷新指定媒体库或单条剧集/电影 ID。
@@ -851,6 +1036,7 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 			ParentIndexNumber int               `json:"ParentIndexNumber"`
 			IndexNumber       int               `json:"IndexNumber"`
 			RunTimeTicks      int64             `json:"RunTimeTicks"`
+			Path              string            `json:"Path"`
 			ProviderIds       map[string]string `json:"ProviderIds"`
 		} `json:"NowPlayingItem"`
 		PlayState *struct {
@@ -886,6 +1072,9 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 				yr = strconv.Itoa(it.ProductionYear)
 			}
 			tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+		if tmdb <= 0 {
+			tmdb = extractTMDBIDFromMediaPath(it.Path)
+		}
 			out = append(out, PlayingItem{
 				Server:     c.cfg.Name,
 				ID:         it.ID,
@@ -928,6 +1117,7 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 			ProductionYear    int               `json:"ProductionYear"`
 			ParentIndexNumber int               `json:"ParentIndexNumber"`
 			IndexNumber       int               `json:"IndexNumber"`
+			Path              string            `json:"Path"`
 			ProviderIds       map[string]string `json:"ProviderIds"`
 			UserData          struct {
 				PlayedPercentage float64 `json:"PlayedPercentage"`
@@ -955,6 +1145,9 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 				yr = strconv.Itoa(it.ProductionYear)
 			}
 			tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+		if tmdb <= 0 {
+			tmdb = extractTMDBIDFromMediaPath(it.Path)
+		}
 			out = append(out, PlayingItem{
 				Server:   c.cfg.Name,
 				ID:       it.ID,
@@ -1019,4 +1212,27 @@ func (c *EmbyJellyfinClient) UpdatePluginConfiguration(ctx context.Context, plug
 	}
 	_, err := c.doJSON(ctx, http.MethodPost, "/Plugins/"+url.PathEscape(id)+"/Configuration", nil, cfg, nil)
 	return err
+}
+
+// extractTMDBIDFromMediaPath 从文件路径中的 {tmdb-12345} / [tmdbid=12345] / [tmdb-12345] 标签兜底提取 TMDB ID，
+// 使得未配置 TMDB 刮削器的 Emby/Jellyfin 媒体库对 MP-Neo 整理入库的影片依然可精确建立 TMDB 映射。
+func extractTMDBIDFromMediaPath(rawPath string) int {
+	low := strings.ToLower(rawPath)
+	for _, marker := range []string{"{tmdb-", "{tmdbid-", "[tmdb-", "[tmdbid-", "[tmdb=", "[tmdbid="} {
+		idx := strings.Index(low, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := low[idx+len(marker):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end > 0 && end < len(rest) && (rest[end] == '}' || rest[end] == ']') {
+			if n, err := strconv.Atoi(rest[:end]); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }

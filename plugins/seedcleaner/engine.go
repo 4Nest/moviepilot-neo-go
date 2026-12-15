@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -180,6 +183,344 @@ func compileRegex(pattern string) *compiledRegex {
 	}
 	re.MatchTimeout = RegexMatchTimeout
 	return &compiledRegex{pattern: pattern, re: re}
+}
+
+var (
+	cronMonthAliases = map[string]int{
+		"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+		"jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+	}
+	cronDowAliases = map[string]int{
+		"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
+	}
+	cronMaxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	validDiskGuardSort = map[string]bool{
+		"oldest_seeding": true,
+		"largest_size":   true,
+		"lowest_upspeed": true,
+		"highest_ratio":  true,
+	}
+	seedCleanerRuleRegexKeys = []string{
+		"regex",
+		"name_regex",
+		"exclude_name_regex",
+		"save_path_regex",
+		"exclude_save_path_regex",
+		"tracker_regex",
+		"exclude_tracker_regex",
+		"tracker_msg_regex",
+		"category_regex",
+		"tag_regex",
+		"exclude_tag_regex",
+	}
+	seedCleanerRuleFloatKeys = []string{
+		"min_ratio",
+		"max_ratio",
+		"min_seeding_hours",
+		"min_added_hours",
+		"min_size_gb",
+		"max_size_gb",
+		"max_upspeed_kbps",
+	}
+)
+
+// ValidateStandardCron5 使用纯标准库校验标准 5 段 Cron 表达式（分 0-59、时 0-23、日 1-31、月 1-12、周 0-7）。
+func ValidateStandardCron5(expr string) error {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return fmt.Errorf("无效的 5 段 Cron 表达式 %q（期望 5 段，实际 %d 段）", expr, len(fields))
+	}
+	if _, _, err := parseCronField5(fields[0], 0, 59, nil, false); err != nil {
+		return fmt.Errorf("Cron 分钟段无效 (%q): %w", fields[0], err)
+	}
+	if _, _, err := parseCronField5(fields[1], 0, 23, nil, false); err != nil {
+		return fmt.Errorf("Cron 小时段无效 (%q): %w", fields[1], err)
+	}
+	domBits, domWild, err := parseCronField5(fields[2], 1, 31, nil, false)
+	if err != nil {
+		return fmt.Errorf("Cron 日期段无效 (%q): %w", fields[2], err)
+	}
+	monBits, _, err := parseCronField5(fields[3], 1, 12, cronMonthAliases, false)
+	if err != nil {
+		return fmt.Errorf("Cron 月份段无效 (%q): %w", fields[3], err)
+	}
+	_, dowWild, err := parseCronField5(fields[4], 0, 7, cronDowAliases, true)
+	if err != nil {
+		return fmt.Errorf("Cron 星期段无效 (%q): %w", fields[4], err)
+	}
+	if !domWild && dowWild {
+		reachable := false
+		for m := 1; m <= 12 && !reachable; m++ {
+			if monBits&(uint64(1)<<uint(m)) == 0 {
+				continue
+			}
+			for d := 1; d <= cronMaxDaysInMonth[m]; d++ {
+				if domBits&(uint64(1)<<uint(d)) != 0 {
+					reachable = true
+					break
+				}
+			}
+		}
+		if !reachable {
+			return fmt.Errorf("Cron 表达式 %q 指定的月/日组合永远无法命中", expr)
+		}
+	}
+	return nil
+}
+
+func parseCronField5(field string, minVal, maxVal int, aliases map[string]int, wrapDow7 bool) (uint64, bool, error) {
+	if field == "*" {
+		var mask uint64
+		for i := minVal; i <= maxVal; i++ {
+			v := i
+			if wrapDow7 && v == 7 {
+				v = 0
+			}
+			mask |= uint64(1) << uint(v)
+		}
+		return mask, true, nil
+	}
+	isWild := strings.HasPrefix(field, "*/") && !strings.Contains(field, ",")
+	var mask uint64
+	for _, rawPart := range strings.Split(field, ",") {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			return 0, false, errors.New("包含空子项")
+		}
+		step := 1
+		rangePart := part
+		if slashIdx := strings.IndexByte(part, '/'); slashIdx >= 0 {
+			rangePart = part[:slashIdx]
+			stepStr := part[slashIdx+1:]
+			if strings.Contains(stepStr, "/") || stepStr == "" {
+				return 0, false, fmt.Errorf("非法步长 %q", part)
+			}
+			n, err := strconv.Atoi(stepStr)
+			if err != nil || n <= 0 || n > maxVal {
+				return 0, false, fmt.Errorf("步长超出范围 %q", stepStr)
+			}
+			step = n
+		}
+		var start, end int
+		if rangePart == "*" {
+			start, end = minVal, maxVal
+		} else if dashIdx := strings.IndexByte(rangePart, '-'); dashIdx >= 0 {
+			lo, err1 := parseCronAtom5(rangePart[:dashIdx], minVal, maxVal, aliases)
+			hi, err2 := parseCronAtom5(rangePart[dashIdx+1:], minVal, maxVal, aliases)
+			if err1 != nil || err2 != nil || lo > hi {
+				return 0, false, fmt.Errorf("非法区间 %q", rangePart)
+			}
+			start, end = lo, hi
+		} else {
+			v, err := parseCronAtom5(rangePart, minVal, maxVal, aliases)
+			if err != nil {
+				return 0, false, err
+			}
+			if strings.Contains(part, "/") {
+				start, end = v, maxVal
+			} else {
+				start, end = v, v
+			}
+		}
+		for i := start; i <= end; i += step {
+			v := i
+			if wrapDow7 && v == 7 {
+				v = 0
+			}
+			mask |= uint64(1) << uint(v)
+		}
+	}
+	if mask == 0 {
+		return 0, false, errors.New("未命中任何有效时刻")
+	}
+	return mask, isWild, nil
+}
+
+func parseCronAtom5(raw string, minVal, maxVal int, aliases map[string]int) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, errors.New("空数值")
+	}
+	if aliases != nil {
+		if v, ok := aliases[s]; ok {
+			return v, nil
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("数值 %q 超出允许范围 [%d, %d]", raw, minVal, maxVal)
+	}
+	return n, nil
+}
+
+// ValidateSeedCleanerRegex 校验正则表达式长度与语法合法性。
+func ValidateSeedCleanerRegex(pattern string) error {
+	if pattern == "" {
+		return nil
+	}
+	if len(pattern) > MaxRegexPatternLength {
+		return fmt.Errorf("正则表达式长度超过上限 (%d 字符)", MaxRegexPatternLength)
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		hasLookaround := strings.Contains(pattern, "(?=") ||
+			strings.Contains(pattern, "(?!") ||
+			strings.Contains(pattern, "(?<=") ||
+			strings.Contains(pattern, "(?<!")
+		if !hasLookaround {
+			return fmt.Errorf("非法正则表达式 %q: %w", pattern, err)
+		}
+		if _, err2 := regexp2.Compile(pattern, regexp2.IgnoreCase|regexp2.Unicode); err2 != nil {
+			return fmt.Errorf("非法正则表达式 %q: %w", pattern, err2)
+		}
+	}
+	return nil
+}
+
+func extractFiniteFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	default:
+		return 0, false
+	}
+}
+
+// ValidateRawConfigPayload 在配置保存前严格校验 cron、disk_guard 阈值/排序枚举及 rules 正则与边界参数。
+func ValidateRawConfigPayload(raw map[string]any, current Config) error {
+	if raw == nil {
+		return errors.New("配置不能为空")
+	}
+	targetEnabled := current.Enabled
+	if rawEn, hasEn := raw["enabled"]; hasEn && rawEn != nil {
+		b, ok := rawEn.(bool)
+		if !ok {
+			return errors.New("enabled 必须为布尔值")
+		}
+		targetEnabled = b
+	}
+
+	if rawCron, hasCron := raw["cron"]; hasCron && rawCron != nil {
+		cronStr, ok := rawCron.(string)
+		if !ok {
+			return errors.New("cron 必须为字符串")
+		}
+		trimmed := strings.TrimSpace(cronStr)
+		if trimmed == "" {
+			if targetEnabled {
+				return errors.New("启用定时清理时 cron 表达式不能为空")
+			}
+		} else if err := ValidateStandardCron5(trimmed); err != nil {
+			return err
+		}
+	} else if targetEnabled {
+		effectiveCron := strings.TrimSpace(current.Cron)
+		if effectiveCron == "" {
+			effectiveCron = "*/30 * * * *"
+		}
+		if err := ValidateStandardCron5(effectiveCron); err != nil {
+			return err
+		}
+	}
+
+	if rawGE, hasGE := raw["global_exclude_regex"]; hasGE && rawGE != nil {
+		geStr, ok := rawGE.(string)
+		if !ok {
+			return errors.New("global_exclude_regex 必须为字符串")
+		}
+		if err := ValidateSeedCleanerRegex(strings.TrimSpace(geStr)); err != nil {
+			return fmt.Errorf("global_exclude_regex 无效: %w", err)
+		}
+	}
+
+	if rawDG, hasDG := raw["disk_guard"]; hasDG && rawDG != nil {
+		dgMap, ok := rawDG.(map[string]any)
+		if !ok {
+			return errors.New("disk_guard 必须为对象")
+		}
+		for _, numKey := range []string{"free_space_threshold_gb", "target_free_space_gb", "min_protect_hours"} {
+			if rv, exists := dgMap[numKey]; exists && rv != nil {
+				val, ok := extractFiniteFloat(rv)
+				if !ok || val < 0 {
+					return fmt.Errorf("disk_guard.%s 必须为非负数值", numKey)
+				}
+			}
+		}
+		if rawSort, exists := dgMap["sort_by"]; exists && rawSort != nil {
+			sortStr, ok := rawSort.(string)
+			if !ok {
+				return errors.New("disk_guard.sort_by 必须为字符串")
+			}
+			trimmedSort := strings.TrimSpace(sortStr)
+			if trimmedSort != "" && !validDiskGuardSort[trimmedSort] {
+				return fmt.Errorf("不支持的 disk_guard.sort_by %q（仅支持 oldest_seeding/largest_size/lowest_upspeed/highest_ratio）", trimmedSort)
+			}
+		}
+	}
+
+	if rawRules, hasRules := raw["rules"]; hasRules && rawRules != nil {
+		ruleSlice, ok := rawRules.([]any)
+		if !ok {
+			return errors.New("rules 必须为数组")
+		}
+		for idx, item := range ruleSlice {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("rules[%d] 必须为对象", idx)
+			}
+			if rawMaxDel, exists := rm["max_delete_per_run"]; exists && rawMaxDel != nil {
+				val, ok := extractFiniteFloat(rawMaxDel)
+				if !ok || val < 0 || val != math.Trunc(val) {
+					return fmt.Errorf("rules[%d].max_delete_per_run 必须为非负整数", idx)
+				}
+			}
+			if rawLogic, exists := rm["metric_logic"]; exists && rawLogic != nil {
+				logicStr, ok := rawLogic.(string)
+				if !ok {
+					return fmt.Errorf("rules[%d].metric_logic 必须为字符串", idx)
+				}
+				tl := strings.ToLower(strings.TrimSpace(logicStr))
+				if tl != "" && tl != "all" && tl != "any" {
+					return fmt.Errorf("rules[%d].metric_logic 仅支持 all 或 any", idx)
+				}
+			}
+			for _, fk := range seedCleanerRuleFloatKeys {
+				rv, exists := rm[fk]
+				if !exists || rv == nil {
+					continue
+				}
+				if s, isStr := rv.(string); isStr && strings.TrimSpace(s) == "" {
+					continue
+				}
+				val, ok := extractFiniteFloat(rv)
+				if !ok || val < 0 {
+					return fmt.Errorf("rules[%d].%s 必须为非负数值", idx, fk)
+				}
+			}
+			for _, rk := range seedCleanerRuleRegexKeys {
+				rv, exists := rm[rk]
+				if !exists || rv == nil {
+					continue
+				}
+				pat, ok := rv.(string)
+				if !ok {
+					return fmt.Errorf("rules[%d].%s 必须为字符串", idx, rk)
+				}
+				if trimmed := strings.TrimSpace(pat); trimmed != "" {
+					if err := ValidateSeedCleanerRegex(trimmed); err != nil {
+						return fmt.Errorf("rules[%d].%s 无效: %w", idx, rk, err)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *compiledRegex) matchString(text string) bool {

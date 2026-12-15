@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -318,6 +321,7 @@ func mergeConfigFromMap(base Config, raw map[string]any) Config {
 	if parsed.Global.MaxSubscribePerRun < 0 {
 		parsed.Global.MaxSubscribePerRun = 0
 	}
+	rawSources, _ := raw["sources"].(map[string]any)
 	if parsed.Sources == nil {
 		parsed.Sources = make(map[string]SourceConfig)
 	}
@@ -327,6 +331,10 @@ func mergeConfigFromMap(base Config, raw map[string]any) Config {
 		if !exists {
 			parsed.Sources[sid] = def
 			continue
+		}
+		rawSrcMap, _ := rawSources[sid].(map[string]any)
+		if _, hasCron := rawSrcMap["cron"]; !hasCron && strings.TrimSpace(cur.Cron) == "" {
+			cur.Cron = def.Cron
 		}
 		if sid == SourceDouban {
 			if strings.TrimSpace(cur.RSSHubBaseURL) == "" {
@@ -436,4 +444,231 @@ func ResolveEffectivePolicy(sc SourceConfig, rule RankRule, mediaType string) (S
 		return sc.DefaultPolicy.TV, true
 	}
 	return SubscribePolicyConfig{}, false
+}
+
+var (
+	rsCronMonthAliases = map[string]int{
+		"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+		"jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+	}
+	rsCronDowAliases = map[string]int{
+		"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
+	}
+	rsCronMaxDaysInMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+)
+
+// ValidateStandardCron5 使用纯标准库校验标准 5 段 Cron 表达式（分 0-59、时 0-23、日 1-31、月 1-12、周 0-7）。
+func ValidateStandardCron5(expr string) error {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return fmt.Errorf("无效的 5 段 Cron 表达式 %q（期望 5 段，实际 %d 段）", expr, len(fields))
+	}
+	if _, _, err := rsParseCronField5(fields[0], 0, 59, nil, false); err != nil {
+		return fmt.Errorf("Cron 分钟段无效 (%q): %w", fields[0], err)
+	}
+	if _, _, err := rsParseCronField5(fields[1], 0, 23, nil, false); err != nil {
+		return fmt.Errorf("Cron 小时段无效 (%q): %w", fields[1], err)
+	}
+	domBits, domWild, err := rsParseCronField5(fields[2], 1, 31, nil, false)
+	if err != nil {
+		return fmt.Errorf("Cron 日期段无效 (%q): %w", fields[2], err)
+	}
+	monBits, _, err := rsParseCronField5(fields[3], 1, 12, rsCronMonthAliases, false)
+	if err != nil {
+		return fmt.Errorf("Cron 月份段无效 (%q): %w", fields[3], err)
+	}
+	_, dowWild, err := rsParseCronField5(fields[4], 0, 7, rsCronDowAliases, true)
+	if err != nil {
+		return fmt.Errorf("Cron 星期段无效 (%q): %w", fields[4], err)
+	}
+	if !domWild && dowWild {
+		reachable := false
+		for m := 1; m <= 12 && !reachable; m++ {
+			if monBits&(uint64(1)<<uint(m)) == 0 {
+				continue
+			}
+			for d := 1; d <= rsCronMaxDaysInMonth[m]; d++ {
+				if domBits&(uint64(1)<<uint(d)) != 0 {
+					reachable = true
+					break
+				}
+			}
+		}
+		if !reachable {
+			return fmt.Errorf("Cron 表达式 %q 指定的月/日组合永远无法命中", expr)
+		}
+	}
+	return nil
+}
+
+func rsParseCronField5(field string, minVal, maxVal int, aliases map[string]int, wrapDow7 bool) (uint64, bool, error) {
+	if field == "*" {
+		var mask uint64
+		for i := minVal; i <= maxVal; i++ {
+			v := i
+			if wrapDow7 && v == 7 {
+				v = 0
+			}
+			mask |= uint64(1) << uint(v)
+		}
+		return mask, true, nil
+	}
+	isWild := strings.HasPrefix(field, "*/") && !strings.Contains(field, ",")
+	var mask uint64
+	for _, rawPart := range strings.Split(field, ",") {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			return 0, false, errors.New("包含空子项")
+		}
+		step := 1
+		rangePart := part
+		if slashIdx := strings.IndexByte(part, '/'); slashIdx >= 0 {
+			rangePart = part[:slashIdx]
+			stepStr := part[slashIdx+1:]
+			if strings.Contains(stepStr, "/") || stepStr == "" {
+				return 0, false, fmt.Errorf("非法步长 %q", part)
+			}
+			n, err := strconv.Atoi(stepStr)
+			if err != nil || n <= 0 || n > maxVal {
+				return 0, false, fmt.Errorf("步长超出范围 %q", stepStr)
+			}
+			step = n
+		}
+		var start, end int
+		if rangePart == "*" {
+			start, end = minVal, maxVal
+		} else if dashIdx := strings.IndexByte(rangePart, '-'); dashIdx >= 0 {
+			lo, err1 := rsParseCronAtom5(rangePart[:dashIdx], minVal, maxVal, aliases)
+			hi, err2 := rsParseCronAtom5(rangePart[dashIdx+1:], minVal, maxVal, aliases)
+			if err1 != nil || err2 != nil || lo > hi {
+				return 0, false, fmt.Errorf("非法区间 %q", rangePart)
+			}
+			start, end = lo, hi
+		} else {
+			v, err := rsParseCronAtom5(rangePart, minVal, maxVal, aliases)
+			if err != nil {
+				return 0, false, err
+			}
+			if strings.Contains(part, "/") {
+				start, end = v, maxVal
+			} else {
+				start, end = v, v
+			}
+		}
+		for i := start; i <= end; i += step {
+			v := i
+			if wrapDow7 && v == 7 {
+				v = 0
+			}
+			mask |= uint64(1) << uint(v)
+		}
+	}
+	if mask == 0 {
+		return 0, false, errors.New("未命中任何有效时刻")
+	}
+	return mask, isWild, nil
+}
+
+func rsParseCronAtom5(raw string, minVal, maxVal int, aliases map[string]int) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, errors.New("空数值")
+	}
+	if aliases != nil {
+		if v, ok := aliases[s]; ok {
+			return v, nil
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("数值 %q 超出允许范围 [%d, %d]", raw, minVal, maxVal)
+	}
+	return n, nil
+}
+
+// ValidateRankRule 校验单条榜单规则的数值参数边界（禁止负数上限/评分/年份）。
+func ValidateRankRule(sourceID string, r RankRule, idx int) error {
+	if r.Limit < 0 {
+		return fmt.Errorf("来源[%s]规则 #%d limit 不能为负数 (%d)", sourceID, idx+1, r.Limit)
+	}
+	if math.IsNaN(r.MinVote) || math.IsInf(r.MinVote, 0) || r.MinVote < 0 || r.MinVote > 10 {
+		return fmt.Errorf("来源[%s]规则 #%d min_vote 必须在 [0, 10] 之间 (%v)", sourceID, idx+1, r.MinVote)
+	}
+	if r.MinYear < 0 {
+		return fmt.Errorf("来源[%s]规则 #%d min_year 不能为负数 (%d)", sourceID, idx+1, r.MinYear)
+	}
+	if r.Year < 0 {
+		return fmt.Errorf("来源[%s]规则 #%d year 不能为负数 (%d)", sourceID, idx+1, r.Year)
+	}
+	return nil
+}
+
+// ValidateRawConfigPayload 在 mergeConfigFromMap 钳位前严格校验负数参数与各榜单源 5 段 Cron 表达式。
+func ValidateRawConfigPayload(raw map[string]any, current Config) error {
+	if raw == nil {
+		return errors.New("配置 JSON 不能为空")
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("编码配置失败: %w", err)
+	}
+	var unclamped Config
+	if err := json.Unmarshal(b, &unclamped); err != nil {
+		return fmt.Errorf("配置字段类型无效: %w", err)
+	}
+	if unclamped.Global.MaxSubscribePerRun < 0 {
+		return fmt.Errorf("global.max_subscribe_per_run 不能为负数 (%d)", unclamped.Global.MaxSubscribePerRun)
+	}
+	if unclamped.Global.HistoryRetention < 0 {
+		return fmt.Errorf("global.history_retention 不能为负数 (%d)", unclamped.Global.HistoryRetention)
+	}
+
+	knownSources := make(map[string]struct{}, len(AllSourceIDs))
+	for _, sid := range AllSourceIDs {
+		knownSources[sid] = struct{}{}
+	}
+	rawSources, hasSources := raw["sources"]
+	if hasSources && rawSources != nil {
+		srcMap, ok := rawSources.(map[string]any)
+		if !ok {
+			return errors.New("sources 必须为对象")
+		}
+		for sid, rawSrc := range srcMap {
+			if _, known := knownSources[sid]; !known {
+				return fmt.Errorf("未知的数据源标识: %s", sid)
+			}
+			srcObj, ok := rawSrc.(map[string]any)
+			if !ok {
+				return fmt.Errorf("sources.%s 必须为对象", sid)
+			}
+			sc := unclamped.Sources[sid]
+			if sc.SleepMinSec < 0 || sc.SleepMaxSec < 0 {
+				return fmt.Errorf("sources.%s 休眠秒数不能为负数", sid)
+			}
+
+			_, hasCronKey := srcObj["cron"]
+			trimmedCron := strings.TrimSpace(sc.Cron)
+			if !hasCronKey && trimmedCron == "" {
+				if baseSc, ok := current.Sources[sid]; ok && strings.TrimSpace(baseSc.Cron) != "" {
+					trimmedCron = strings.TrimSpace(baseSc.Cron)
+				} else if defSc, ok := DefaultConfig().Sources[sid]; ok {
+					trimmedCron = strings.TrimSpace(defSc.Cron)
+				}
+			}
+			if trimmedCron != "" {
+				if err := ValidateStandardCron5(trimmedCron); err != nil {
+					return fmt.Errorf("来源[%s] Cron 表达式无效: %w", SourceDisplayName(sid), err)
+				}
+			} else if sc.Enabled {
+				return fmt.Errorf("来源[%s]启用时必须配置有效的 5 段 Cron 表达式", SourceDisplayName(sid))
+			}
+
+			for i, r := range sc.Rules {
+				if err := ValidateRankRule(sid, r, i); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

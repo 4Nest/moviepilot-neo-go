@@ -47,6 +47,7 @@ import { getPromotionInfo } from '@/features/search/torrentFilter'
 import {
   SiteFavicon,
   formatRatio,
+  getSafeSiteHttpUrl,
   getSiteResourceItemKey,
   normalizeSiteResourceItem,
 } from './siteHelpers'
@@ -388,6 +389,8 @@ export function SiteResourceDialog({
   const secondaryFilterCount =
     (categoryFilter !== 'all' ? 1 : 0) + (excludeHR ? 1 : 0) + (sortKey !== 'default' ? 1 : 0)
 
+  const safeSiteUrl = getSafeSiteHttpUrl(site?.url)
+
   const countText =
     results.length === 0
       ? ''
@@ -415,16 +418,28 @@ export function SiteResourceDialog({
                         {countText}
                       </span>
                     )}
-                    <a
-                      href={site.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      title="打开原站"
-                      aria-label="打开原站"
-                      className="mp-touch-target inline-flex items-center justify-center rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
+                    {safeSiteUrl ? (
+                      <a
+                        href={safeSiteUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="打开原站"
+                        aria-label="打开原站"
+                        className="mp-touch-target inline-flex items-center justify-center rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        title="站点地址无效，已禁用外链跳转"
+                        aria-label="打开原站"
+                        className="mp-touch-target inline-flex items-center justify-center rounded text-[var(--fg-muted)] opacity-40 cursor-not-allowed shrink-0"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                   <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--fg-muted)] truncate">
                     <span className="font-mono truncate mp-privacy">{site.domain}</span>
@@ -763,7 +778,8 @@ export function SiteResourceDialog({
                         : []
                       const hasBadges =
                         Boolean(promo || freeDiff || t.hit_and_run || downloaded || cat) || dedupLabels.length > 0
-                      const hasRowExtras = Boolean(t.enclosure || t.page_url)
+                      const safePageUrl = getSafeSiteHttpUrl(t.page_url)
+                      const hasRowExtras = Boolean(t.enclosure || safePageUrl)
 
                       return (
                         <tr
@@ -913,11 +929,11 @@ export function SiteResourceDialog({
                                   <Copy className="h-3.5 w-3.5" />
                                 </Button>
                               )}
-                              {t.page_url && (
+                              {safePageUrl && (
                                 <a
-                                  href={t.page_url}
+                                  href={safePageUrl}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noopener noreferrer"
                                   title="站点详情"
                                   aria-label="站点详情"
                                   className="mp-touch-target hidden sm:inline-flex h-6 w-6 rounded-md items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
@@ -953,9 +969,9 @@ export function SiteResourceDialog({
                                         复制链接
                                       </DropdownMenuItem>
                                     )}
-                                    {t.page_url && (
+                                    {safePageUrl && (
                                       <DropdownMenuItem asChild>
-                                        <a href={t.page_url} target="_blank" rel="noreferrer">
+                                        <a href={safePageUrl} target="_blank" rel="noopener noreferrer">
                                           <ExternalLink className="h-3.5 w-3.5" />
                                           打开原站详情
                                         </a>

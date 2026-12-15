@@ -334,8 +334,8 @@ func (s *Server) handleToolsCall(ctx context.Context, params map[string]any, pri
 	if tool == nil {
 		return nil, invalidArg("工具 '%s' 未找到", toolName)
 	}
-	if tool.adminOnly && !principal.IsAdmin {
-		return nil, permissionDenied("当前账号无权调用管理员级工具：%s", tool.name)
+	if err := s.checkToolAccess(principal, tool); err != nil {
+		return nil, err
 	}
 
 	text, err := tool.handler(ctx, args, principal)
@@ -370,6 +370,9 @@ func (s *Server) handleResourcesRead(ctx context.Context, params map[string]any,
 	}
 	if res.adminOnly && !principal.IsAdmin {
 		return nil, permissionDenied("当前账号无权读取管理员级资源：%s", res.uri)
+	}
+	if !principal.HasScope(ScopeRead) {
+		return nil, permissionDenied("当前密钥缺少 '%s' 权限范围，无权读取资源：%s", ScopeRead, res.uri)
 	}
 	text, err := res.handler(ctx, principal)
 	if err != nil {
@@ -435,8 +438,8 @@ func (s *Server) handleRESTToolCall(w http.ResponseWriter, r *http.Request, prin
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "message": fmt.Sprintf("工具 '%s' 未找到", req.ToolName)})
 		return
 	}
-	if tool.adminOnly && !principal.IsAdmin {
-		writeJSON(w, http.StatusForbidden, map[string]any{"detail": "当前账号无权调用管理员级 MCP 工具"})
+	if err := s.checkToolAccess(principal, tool); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"detail": err.Error()})
 		return
 	}
 	if req.Arguments == nil {
@@ -460,8 +463,8 @@ func (s *Server) handleRESTGetTool(w http.ResponseWriter, principal *Principal, 
 		writeJSON(w, http.StatusNotFound, map[string]any{"detail": fmt.Sprintf("工具 '%s' 未找到", toolName)})
 		return
 	}
-	if tool.adminOnly && !principal.IsAdmin {
-		writeJSON(w, http.StatusForbidden, map[string]any{"detail": "当前账号无权查看管理员级 MCP 工具"})
+	if err := s.checkToolAccess(principal, tool); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"detail": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, ToolInfo{
@@ -474,11 +477,28 @@ func (s *Server) handleRESTGetTool(w http.ResponseWriter, principal *Principal, 
 
 // ==================== 实时权限裁剪清单 ====================
 
+func (s *Server) checkToolAccess(principal *Principal, tool *registeredTool) error {
+	if principal == nil {
+		return permissionDenied("未认证主体无权调用 MCP 工具")
+	}
+	if tool.adminOnly && !principal.IsAdmin {
+		return permissionDenied("当前账号无权调用管理员级工具：%s", tool.name)
+	}
+	reqScope := tool.requiredScope
+	if reqScope == "" {
+		reqScope = ScopeAdmin
+	}
+	if !principal.HasScope(reqScope) {
+		return permissionDenied("当前 MCP 密钥缺少 '%s' 权限范围，拒绝调用工具：%s", reqScope, tool.name)
+	}
+	return nil
+}
+
 func (s *Server) visibleToolInfos(principal *Principal) []ToolInfo {
 	dynamic := s.dynamicPluginTools()
 	out := make([]ToolInfo, 0, len(s.tools)+len(dynamic))
 	for _, t := range s.tools {
-		if t.adminOnly && !principal.IsAdmin {
+		if s.checkToolAccess(principal, t) != nil {
 			continue
 		}
 		out = append(out, ToolInfo{
@@ -489,7 +509,7 @@ func (s *Server) visibleToolInfos(principal *Principal) []ToolInfo {
 		})
 	}
 	for _, t := range dynamic {
-		if t.adminOnly && !principal.IsAdmin {
+		if s.checkToolAccess(principal, t) != nil {
 			continue
 		}
 		out = append(out, ToolInfo{
@@ -532,6 +552,9 @@ func (s *Server) handleNotificationSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) visibleResourceInfos(principal *Principal) []ResourceInfo {
+	if !principal.HasScope(ScopeRead) {
+		return []ResourceInfo{}
+	}
 	out := make([]ResourceInfo, 0, len(s.resources))
 	for _, r := range s.resources {
 		if r.adminOnly && !principal.IsAdmin {

@@ -387,8 +387,15 @@ func (p *RankSubscribePlugin) loadHostOptions(ctx context.Context) map[string]an
 
 func (p *RankSubscribePlugin) handleSaveConfig(ctx context.Context, body []byte) (int, any, error) {
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return http.StatusBadRequest, map[string]any{"success": false, "message": "配置 JSON 格式无效: " + err.Error()}, nil
+	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
+		msg := "配置 JSON 格式无效"
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		return http.StatusBadRequest, map[string]any{"success": false, "message": msg}, nil
+	}
+	if verr := ValidateRawConfigPayload(raw, p.getConfig()); verr != nil {
+		return http.StatusBadRequest, map[string]any{"success": false, "message": verr.Error()}, nil
 	}
 	next := mergeConfigFromMap(DefaultConfig(), raw)
 	warnings := next.SanitizeAndDetectIdle()
@@ -641,6 +648,11 @@ func (p *RankSubscribePlugin) handleImportRules(ctx context.Context, body []byte
 	}
 	if req.SourceID == "" || req.Bundle.SourceID != req.SourceID {
 		return http.StatusBadRequest, map[string]any{"success": false, "message": fmt.Sprintf("仅允许导入同源规则（当前 %s，导入包 %s）", req.SourceID, req.Bundle.SourceID)}, nil
+	}
+	for i, r := range req.Bundle.Rules {
+		if verr := ValidateRankRule(req.SourceID, r, i); verr != nil {
+			return http.StatusBadRequest, map[string]any{"success": false, "message": verr.Error()}, nil
+		}
 	}
 	p.mu.Lock()
 	sc := p.cfg.Sources[req.SourceID]

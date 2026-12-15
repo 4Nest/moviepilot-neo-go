@@ -312,6 +312,11 @@ func mergeCFClearance(existingCookie, cfClearance string) string {
 	return strings.Join(out, "; ")
 }
 
+// DeriveCookieCloudKey 按官方 CookieCloud 协议派生 16 字节密钥（MD5(uuid + "-" + password) 前 16 位十六进制 ASCII）。
+func DeriveCookieCloudKey(uuid, password string) []byte {
+	return deriveCookieCloudKey(uuid, password)
+}
+
 func deriveCookieCloudKey(uuid, password string) []byte {
 	sum := md5.Sum([]byte(uuid + "-" + password))
 	return []byte(hex.EncodeToString(sum[:])[:16])

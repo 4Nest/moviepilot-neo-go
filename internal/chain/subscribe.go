@@ -45,7 +45,25 @@ const (
 	MaxLibraryExpandGap           = 3                // 媒体库同步超过 TotalEpisode 时的最大连续跳档容差（防止误刮削杂烩目录撑爆总集数）
 	DefaultRSSSeenTTL             = 6 * time.Hour    // 单订阅维度 RSS 已处理指纹 TTL
 	MaxRSSSeenEntries             = 10000            // 全局 (subID, fp) RSS 已处理缓存上限
+	MaxSubscribeSeasonNumber      = 100              // 订阅合法季号上限
 )
+
+// ErrInvalidSubscribeParam 标识订阅入参未通过业务与安全边界校验（API 层据此返回 400 Bad Request）。
+var ErrInvalidSubscribeParam = errors.New("订阅参数无效")
+
+// IsValidSubscribeState 严格校验传入状态是否为受支持的订阅状态枚举或全拼别名（不含空串）。
+func IsValidSubscribeState(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "N", "NEW",
+		"R", "RUN", "RUNNING", "ACTIVE",
+		"H", "HOLD",
+		"P", "PENDING",
+		"S", "STOP", "STOPPED", "PAUSE", "PAUSED":
+		return true
+	default:
+		return false
+	}
+}
 
 // NormalizeSubscribeState 将外部传入的全拼/别名订阅状态（如 running/paused/hold/new/pending）规范化为标准单字母枚举 N/R/H/P/S。
 func NormalizeSubscribeState(raw string) string {
@@ -462,6 +480,8 @@ type rssSeenKey struct {
 type SubscribeChain struct {
 	deps SubscribeChainDeps
 
+	createMu *keylock.KeyedMutex
+
 	leaseMu sync.Mutex
 	leases  map[EpisodeLeaseKey]*InFlightEpisodeLease
 
@@ -491,6 +511,7 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 	}
 	return &SubscribeChain{
 		deps:       deps,
+		createMu:   keylock.NewKeyedMutex(),
 		leases:     make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
 		rssSeenMap: make(map[rssSeenKey]time.Time),
 		rssSubSig:  make(map[int64]string),
@@ -712,25 +733,128 @@ func (c *SubscribeChain) BuildSubscribeFormPreset(ctx context.Context, media *do
 	return preset
 }
 
-// AddSubscribe 新建订阅：
-// 1. 同步调用插件 subscribe.intercept Hook（超管豁免，800ms 熔断自动放行，支撑 EmbyUserManager 求片审批）；
-// 2. 自动套用二级分类规则与默认缺失集；
-// 3. 写入数据库并按 Trigger A 立刻触发首次精准搜索。
-func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord, isSuperuser bool, triggerImmediate bool) (int64, error) {
-	if sub == nil || c.deps.Repo == nil {
-		return 0, errors.New("订阅参数或仓库未初始化")
+func stripStoragePrefixForChainCheck(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, pref := range []string{"local:", "u115:", "115:", "u139:", "139:"} {
+		if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
+			return strings.TrimSpace(s[len(pref):])
+		}
+	}
+	return s
+}
+
+func validateSubscribeCoreBounds(sub *SubscribeRecord) error {
+	if sub == nil {
+		return fmt.Errorf("%w: 订阅对象为空", ErrInvalidSubscribeParam)
 	}
 	if sub.Type == "" {
 		sub.Type = domain.MediaTypeMovie
 	} else {
-		sub.Type = domain.NormalizeMediaType(string(sub.Type))
+		normType := domain.NormalizeMediaType(string(sub.Type))
+		if normType != domain.MediaTypeMovie && normType != domain.MediaTypeTV {
+			return fmt.Errorf("%w: 不支持的媒体类型 %q", ErrInvalidSubscribeParam, sub.Type)
+		}
+		sub.Type = normType
+	}
+	if rawState := strings.TrimSpace(sub.State); rawState != "" && !IsValidSubscribeState(rawState) {
+		return fmt.Errorf("%w: 不支持的订阅状态 %q", ErrInvalidSubscribeParam, sub.State)
+	}
+	if sub.TMDBID < 0 {
+		return fmt.Errorf("%w: tmdbid 不能为负数 (%d)", ErrInvalidSubscribeParam, sub.TMDBID)
+	}
+	if sub.BangumiID < 0 {
+		return fmt.Errorf("%w: bangumiid 不能为负数 (%d)", ErrInvalidSubscribeParam, sub.BangumiID)
+	}
+	if sub.Season < 0 || sub.Season > MaxSubscribeSeasonNumber {
+		return fmt.Errorf("%w: 季号超出合法范围 0..%d (%d)", ErrInvalidSubscribeParam, MaxSubscribeSeasonNumber, sub.Season)
+	}
+	if sub.StartEpisode < 0 {
+		return fmt.Errorf("%w: 起始集数不能为负数 (%d)", ErrInvalidSubscribeParam, sub.StartEpisode)
+	}
+	if sub.TotalEpisode < 0 {
+		return fmt.Errorf("%w: 总集数不能为负数 (%d)", ErrInvalidSubscribeParam, sub.TotalEpisode)
+	}
+	if sub.LackEpisode < 0 {
+		return fmt.Errorf("%w: 缺失集数不能为负数 (%d)", ErrInvalidSubscribeParam, sub.LackEpisode)
+	}
+	if sp := stripStoragePrefixForChainCheck(sub.SavePath); sp != "" {
+		if domain.HasDotDotSegment(sp) || !strings.HasPrefix(sp, "/") {
+			return fmt.Errorf("%w: 保存路径 %q 必须为不含 '..' 的绝对路径", ErrInvalidSubscribeParam, sub.SavePath)
+		}
+	}
+	return nil
+}
+
+func buildSubscribeCreateLockKeys(sub *SubscribeRecord) []string {
+	if sub == nil {
+		return []string{"sub_create:nil"}
+	}
+	normType := string(domain.NormalizeMediaType(string(sub.Type)))
+	normSeason := normalizeSubscribeSeasonForDedup(sub)
+	normEG := normalizeSubscribeEpisodeGroup(sub.EpisodeGroup)
+	var keys []string
+	if sub.TMDBID > 0 {
+		keys = append(keys, fmt.Sprintf("tmdb:%s:%d:s%d:eg=%s", normType, sub.TMDBID, normSeason, normEG))
+	}
+	if dbID := strings.ToLower(strings.TrimSpace(sub.DoubanID)); dbID != "" {
+		keys = append(keys, fmt.Sprintf("douban:%s:%s:s%d:eg=%s", normType, dbID, normSeason, normEG))
+	}
+	if sub.BangumiID > 0 {
+		keys = append(keys, fmt.Sprintf("bgm:%s:%d:s%d:eg=%s", normType, sub.BangumiID, normSeason, normEG))
+	}
+	if len(keys) == 0 {
+		keys = append(keys, fmt.Sprintf("name:%s:%s:s%d:eg=%s",
+			normType, strings.ToLower(strings.TrimSpace(sub.Name)), normSeason, normEG))
+	}
+	sort.Strings(keys)
+	out := keys[:0]
+	for _, k := range keys {
+		if len(out) == 0 || out[len(out)-1] != k {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (c *SubscribeChain) acquireCreateLocks(ctx context.Context, sub *SubscribeRecord) (func(), error) {
+	if c == nil || c.createMu == nil {
+		return func() {}, nil
+	}
+	keys := buildSubscribeCreateLockKeys(sub)
+	unlocks := make([]func(), 0, len(keys))
+	for _, k := range keys {
+		u, err := c.createMu.Acquire(ctx, k)
+		if err != nil {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+			return nil, err
+		}
+		unlocks = append(unlocks, u)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+		})
+	}, nil
+}
+
+// AddSubscribe 新建订阅：
+// 1. 严格校验媒体类型、标识与季集边界；
+// 2. 同步调用插件 subscribe.intercept Hook（超管豁免，800ms 熔断自动放行，支撑 EmbyUserManager 求片审批）；
+// 3. 在细粒度媒体防重锁临界区内原子完成「查重 + 元数据/分类补全 + CreateSubscribe 落库」；
+// 4. 释放防重锁后广播事件并按 Trigger A 触发首次精准搜索。
+func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord, isSuperuser bool, triggerImmediate bool) (int64, error) {
+	if sub == nil || c.deps.Repo == nil {
+		return 0, errors.New("订阅参数或仓库未初始化")
+	}
+	if err := validateSubscribeCoreBounds(sub); err != nil {
+		return 0, err
 	}
 	sub.State = NormalizeSubscribeState(sub.State)
-
-	// 重复订阅防重校验：同 Type + 同媒体标识 + 同归一化季号（电影视为 0）+ 同归一化 EpisodeGroup（nil 与 "" 等价）的未归档订阅禁止重复创建
-	if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
-		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
-	}
 
 	// 插件同步拦截 Hook（普通用户求片审批；超管自动豁免）
 	if c.deps.PluginHooks != nil && !isSuperuser {
@@ -747,16 +871,41 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	// 若提供 TMDBID 且缺少基础详情或二级分类，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
+	unlockCreate, lerr := c.acquireCreateLocks(ctx, sub)
+	if lerr != nil {
+		return 0, lerr
+	}
+	defer unlockCreate()
+
+	// 重复订阅防重校验：同 Type + 同媒体标识 + 同归一化季号（电影视为 0）+ 同归一化 EpisodeGroup（nil 与 "" 等价）的未归档订阅禁止重复创建
+	if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
+		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
+	}
+
+	// 若提供 TMDBID 且缺少基础详情、二级分类或需核验季号，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
 	categoryRules := c.resolveCategoryRules(ctx)
 	effectiveCategory := strings.TrimSpace(sub.MediaCategory)
+	prevDoubanID := strings.TrimSpace(sub.DoubanID)
 	needDetail := sub.Poster == "" || sub.Year == "" || effectiveCategory == "" ||
-		(sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0)
+		(sub.Type == domain.MediaTypeTV && (sub.TotalEpisode <= 0 || sub.Season > 1))
 	if sub.TMDBID > 0 && c.deps.MediaChain != nil && needDetail {
 		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
 		cancel()
 		if derr == nil && detail != nil {
+			if sub.Type == domain.MediaTypeTV && sub.Season > 0 && len(detail.Seasons) > 0 && normalizeSubscribeEpisodeGroup(sub.EpisodeGroup) == "" {
+				if _, ok := detail.Seasons[sub.Season]; !ok {
+					maxKnownSeason := detail.NumberOfSeasons
+					for sn := range detail.Seasons {
+						if sn > maxKnownSeason {
+							maxKnownSeason = sn
+						}
+					}
+					if maxKnownSeason > 0 && sub.Season > maxKnownSeason+1 {
+						return 0, fmt.Errorf("%w: 季号 S%02d 超出该剧已知最大季数(第 %d 季)", ErrInvalidSubscribeParam, sub.Season, maxKnownSeason)
+					}
+				}
+			}
 			if sub.Name == "" && detail.Title != "" {
 				sub.Name = detail.Title
 			}
@@ -794,10 +943,16 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 				}
 				if eps, ok := detail.Seasons[targetSeason]; ok && len(eps) > 0 {
 					sub.TotalEpisode = len(eps)
-				} else if detail.NumberOfEpisodes > 0 {
+				} else if len(detail.Seasons) == 0 && targetSeason <= 1 && detail.NumberOfEpisodes > 0 {
 					sub.TotalEpisode = detail.NumberOfEpisodes
 				}
 			}
+		}
+	}
+
+	if prevDoubanID == "" && strings.TrimSpace(sub.DoubanID) != "" {
+		if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
+			return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
 		}
 	}
 
@@ -849,6 +1004,9 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		return 0, err
 	}
 	sub.ID = id
+	// 落库完成后立即释放创建防重锁，避免在后续事件广播与即时首搜阶段持锁阻塞并发请求
+	unlockCreate()
+
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, "新增订阅成功",
 			"sub_id", id,

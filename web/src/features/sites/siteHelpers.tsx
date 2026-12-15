@@ -75,6 +75,30 @@ export function getConnectionStatusLabel(status: 'connected' | 'slow' | 'failed'
 }
 
 /**
+ * 校验并清洗站点外链地址：严格仅允许 http: 与 https: 协议且具备有效主机名的 URL，
+ * 拒绝 javascript: / data: / vbscript: / file: 等危险伪协议，防止存储型 XSS。
+ */
+export function getSafeSiteHttpUrl(raw?: string | null): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) return null
+  if (/\s/.test(trimmed)) return null
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return null
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+/**
  * 脱敏导出时清洗 RSS 地址：剥离查询参数（含 passkey/key/token）、用户信息与 hash；
  * 若路径段中内嵌疑似 passkey/token 凭据或无法解析为合法 URL，则直接置空防泄。
  */
@@ -83,6 +107,7 @@ export function sanitizeRssUrlForExport(raw?: string): string {
   if (!trimmed) return ''
   try {
     const u = new URL(trimmed)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return ''
     const segments = u.pathname.split('/').filter(Boolean)
     const hasSecretSegment = segments.some(
       seg =>

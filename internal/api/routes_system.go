@@ -1,14 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -214,6 +217,19 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusUnprocessableEntity, "配置载荷必须是 JSON 对象")
 		return
 	}
+	for _, rk := range []string{"MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT"} {
+		if rawTpl, exists := envMap[rk]; exists && rawTpl != nil {
+			tplStr, ok := rawTpl.(string)
+			if !ok {
+				writeDetailError(w, http.StatusBadRequest, rk+" 必须为字符串类型")
+				return
+			}
+			if errMsg := validateRenameFormatTemplate(tplStr, rk == "TV_RENAME_FORMAT"); errMsg != "" {
+				writeDetailError(w, http.StatusBadRequest, errMsg)
+				return
+			}
+		}
+	}
 	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, envMap)
 	if len(blocked) > 0 {
 		if s.deps.Logs != nil {
@@ -400,13 +416,17 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var val any
-	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
-		if err := json.Unmarshal(bodyBytes, &val); err != nil {
+	trimmedBody := bytes.TrimSpace(bodyBytes)
+	jsonParsed := len(trimmedBody) == 0
+	if len(trimmedBody) > 0 {
+		if err := json.Unmarshal(trimmedBody, &val); err == nil {
+			jsonParsed = true
+		} else {
 			val = string(bodyBytes)
 		}
 	}
-	// 校验订阅自动填充与下载后回填配置（拦截未知回填字段与非法正则）
-	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
+	// 严格校验关键结构化配置（过滤规则组、自定义规则、场景规则组列表、电影/剧集重命名模板）与订阅自动填充配置
+	if status, errMsg := validateSystemSettingValue(key, trimmedBody, jsonParsed, val); errMsg != "" {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置校验未通过",
 				"key", key,
@@ -414,7 +434,7 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 				"error", errMsg,
 			)
 		}
-		writeDetailError(w, http.StatusUnprocessableEntity, errMsg)
+		writeDetailError(w, status, errMsg)
 		return
 	}
 	// 写回结构化配置前合并保留掩码占位符（******）对应的原真实密钥，防止修改其它字段误覆盖密钥
@@ -466,6 +486,130 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已保存系统配置", attrs...)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
+	trimmed := strings.TrimSpace(rawTpl)
+	if trimmed == "" {
+		return ""
+	}
+	s1 := 1
+	e1 := 1
+	mtype := domain.MediaTypeMovie
+	if isTV {
+		mtype = domain.MediaTypeTV
+	}
+	samplePM := &domain.ParsedMedia{
+		Title:          "Fight Club",
+		ENName:         "Fight Club",
+		Year:           "1999",
+		Type:           mtype,
+		BeginSeason:    &s1,
+		BeginEpisode:   &e1,
+		TotalEpisode:   12,
+		SeasonEpisode:  "S01E01",
+		ResourcePix:    "1080p",
+		ResourceType:   "BluRay",
+		VideoEncode:    "H.265",
+		VideoBit:       "10bit",
+		AudioEncode:    "TrueHD",
+		AudioChannels:  "7.1",
+		ResourceEffect: "DV",
+		WebSource:      "NF",
+		ResourceTeam:   "WiKi",
+		Part:           "part1",
+	}
+	sampleMedia := &domain.MediaInfo{
+		Title:         "Fight Club",
+		EnTitle:       "Fight Club",
+		OriginalTitle: "Fight Club",
+		Year:          "1999",
+		TMDBID:        550,
+		IMDBID:        "tt0137523",
+		Type:          mtype,
+		Season:        &s1,
+	}
+	ctxMap := metainfo.BuildRenameContext(samplePM, sampleMedia, ".mkv")
+	if _, err := metainfo.RenderRenamePath(trimmed, ctxMap, ""); err != nil {
+		return fmt.Sprintf("重命名模板语法无效: %v", err)
+	}
+	return ""
+}
+
+func validateSystemSettingValue(key string, rawBody []byte, jsonParsed bool, val any) (int, string) {
+	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
+		return http.StatusUnprocessableEntity, errMsg
+	}
+	if val == nil {
+		return 0, ""
+	}
+	upperKey := strings.ToUpper(strings.TrimSpace(key))
+	upperKey = strings.TrimPrefix(upperKey, "ENV:")
+
+	switch upperKey {
+	case "STRUCTUREDFILTERPROFILES":
+		if !jsonParsed {
+			return http.StatusBadRequest, "StructuredFilterProfiles 必须是合法的 JSON 数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, "StructuredFilterProfiles 必须是 JSON 数组格式"
+		}
+		for idx, item := range arr {
+			if _, ok := item.(map[string]any); !ok {
+				return http.StatusBadRequest, fmt.Sprintf("StructuredFilterProfiles 第 %d 项必须是对象", idx+1)
+			}
+		}
+		var profiles []domain.StructuredFilterProfile
+		if err := json.Unmarshal(rawBody, &profiles); err != nil {
+			return http.StatusBadRequest, fmt.Sprintf("StructuredFilterProfiles 字段结构无效: %v", err)
+		}
+		if err := filter.ValidateStructuredFilterProfiles(profiles); err != nil {
+			return http.StatusBadRequest, err.Error()
+		}
+	case "CUSTOMFILTERRULES":
+		if !jsonParsed {
+			return http.StatusBadRequest, "CustomFilterRules 必须是合法的 JSON 数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, "CustomFilterRules 必须是 JSON 数组格式"
+		}
+		for idx, item := range arr {
+			if _, ok := item.(map[string]any); !ok {
+				return http.StatusBadRequest, fmt.Sprintf("CustomFilterRules 第 %d 项必须是对象", idx+1)
+			}
+		}
+		var rules []domain.CustomFilterRule
+		if err := json.Unmarshal(rawBody, &rules); err != nil {
+			return http.StatusBadRequest, fmt.Sprintf("CustomFilterRules 字段结构无效: %v", err)
+		}
+		if err := filter.ValidateCustomFilterRules(rules); err != nil {
+			return http.StatusBadRequest, err.Error()
+		}
+	case "SEARCHFILTERRULEGROUPS", "SUBSCRIBEFILTERRULEGROUPS", "BESTVERSIONFILTERRULEGROUPS":
+		if !jsonParsed {
+			return http.StatusBadRequest, key + " 必须是合法的 JSON 字符串数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, key + " 必须是字符串数组 ([]string)"
+		}
+		for idx, item := range arr {
+			if _, ok := item.(string); !ok {
+				return http.StatusBadRequest, fmt.Sprintf("%s 第 %d 项必须是字符串", key, idx+1)
+			}
+		}
+	case "MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT":
+		tplStr, ok := val.(string)
+		if !ok {
+			return http.StatusBadRequest, key + " 必须是字符串类型"
+		}
+		if errMsg := validateRenameFormatTemplate(tplStr, upperKey == "TV_RENAME_FORMAT"); errMsg != "" {
+			return http.StatusBadRequest, errMsg
+		}
+	}
+	return 0, ""
 }
 
 func validateSubscribeAutofillSetting(key string, val any) string {
@@ -905,6 +1049,26 @@ func (s *Server) handleLoggingTrace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func sanitizeLogDownloadFilename(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r < 0x20 || r == 0x7f,
+			r == '"', r == '\'', r == ';', r == '/', r == '\\',
+			r == ':', r == '*', r == '?', r == '<', r == '>', r == '|':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(b.String(), " .")
+	if out == "" {
+		return domain.ScopeAll
+	}
+	return out
+}
+
 func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
 	rawTarget := strings.TrimSpace(r.PathValue("target"))
 	if rawTarget == "" {
@@ -933,15 +1097,15 @@ func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(target) == "" {
 		target = domain.ScopeAll
 	}
-	safeName := strings.ReplaceAll(strings.ReplaceAll(target, "/", "_"), ":", "_")
+	safeName := sanitizeLogDownloadFilename(target)
 	if format == "log" || format == "txt" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.log"`, safeName))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeName + ".log"}))
 		_ = s.deps.Logs.WritePlainTextLog(w, target, 2000)
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="mp-neo-logs-%s.zip"`, safeName))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "mp-neo-logs-" + safeName + ".zip"}))
 	_ = s.deps.Logs.WriteDiagnosticZip(w, target)
 }
 
@@ -1056,7 +1220,16 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 		DownloadVolumeFactor: dlFactor,
 		Freeleech:            freeleechLabel,
 	}
+	if s.deps.FilterEngine != nil && profileName != "" {
+		if p, ok := s.deps.FilterEngine.GetProfile(profileName); ok {
+			if verr := filter.ValidateStructuredFilterProfile(p); verr != nil {
+				writeDetailError(w, http.StatusBadRequest, verr.Error())
+				return
+			}
+		}
+	}
 	var decision *domain.FilterDecision
+	var evalErr error
 	if s.deps.Filter != nil {
 		if ma, ok := s.deps.Filter.(domain.MediaAwareTorrentFilter); ok {
 			mediaTypeParam := strings.TrimSpace(r.URL.Query().Get("media_type"))
@@ -1064,17 +1237,25 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 			var mtype domain.MediaType
 			if mediaTypeParam != "" {
 				mtype = domain.NormalizeMediaType(mediaTypeParam)
+				if mtype == domain.MediaTypeUnknown {
+					writeDetailError(w, http.StatusBadRequest, "无效的媒体类型参数")
+					return
+				}
 			} else if parsed != nil && parsed.Type != domain.MediaTypeUnknown {
 				mtype = parsed.Type
 			}
-			decision, _ = ma.EvaluateForMedia(ctx, profileName, domain.FilterMediaContext{
+			decision, evalErr = ma.EvaluateForMedia(ctx, profileName, domain.FilterMediaContext{
 				MediaType: mtype,
 				Category:  categoryParam,
 				Scene:     "subscribe",
 			}, parsed, ti)
 		} else {
-			decision, _ = s.deps.Filter.Evaluate(ctx, profileName, parsed, ti)
+			decision, evalErr = s.deps.Filter.Evaluate(ctx, profileName, parsed, ti)
 		}
+	}
+	if evalErr != nil {
+		writeDetailError(w, http.StatusBadRequest, evalErr.Error())
+		return
 	}
 	if decision == nil {
 		decision = &domain.FilterDecision{Passed: true, TierIndex: 0, TierCount: 1, EncodedPriority: domain.EncodePriority(1, 0, 0)}
@@ -1094,9 +1275,10 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		ProfileName string                           `json:"profile_name"`
-		Profile     *domain.StructuredFilterProfile  `json:"profile,omitempty"`
-		Candidates  []struct {
+		ProfileName   string                           `json:"profile_name"`
+		Profile       *domain.StructuredFilterProfile  `json:"profile,omitempty"`
+		InlineProfile *domain.StructuredFilterProfile  `json:"inline_profile,omitempty"`
+		Candidates    []struct {
 			Title       string  `json:"title"`
 			Subtitle    string  `json:"subtitle,omitempty"`
 			SizeBytes   int64   `json:"size_bytes,omitempty"`
@@ -1109,12 +1291,34 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请至少提供一条待对比种子候选"})
 		return
 	}
+	if req.Profile == nil && req.InlineProfile != nil {
+		req.Profile = req.InlineProfile
+	}
 	var prof domain.StructuredFilterProfile
 	if req.Profile != nil {
 		prof = *req.Profile
-	} else if s.deps.FilterEngine != nil && req.ProfileName != "" {
-		if p, ok := s.deps.FilterEngine.GetProfile(req.ProfileName); ok {
+	} else {
+		trimmedName := strings.TrimSpace(req.ProfileName)
+		if trimmedName == "" || strings.EqualFold(trimmedName, "default") || trimmedName == "默认" || trimmedName == "默认 4K 洗版" || trimmedName == "默认4K洗版" {
+			if s.deps.FilterEngine != nil && trimmedName != "" {
+				if p, ok := s.deps.FilterEngine.GetProfile(trimmedName); ok {
+					prof = p
+				} else {
+					prof = filter.DefaultStructuredProfile()
+				}
+			} else {
+				prof = filter.DefaultStructuredProfile()
+			}
+		} else if s.deps.FilterEngine != nil {
+			p, ok := s.deps.FilterEngine.GetProfile(trimmedName)
+			if !ok {
+				writeDetailError(w, http.StatusBadRequest, "未找到过滤规则组: "+trimmedName)
+				return
+			}
 			prof = p
+		} else {
+			writeDetailError(w, http.StatusBadRequest, "未找到过滤规则组: "+trimmedName)
+			return
 		}
 	}
 	cands := make([]filter.RankedCandidate, 0, len(req.Candidates))
@@ -1138,11 +1342,18 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}
-	var ranked []filter.RankedCandidate
+	var (
+		ranked []filter.RankedCandidate
+		pkErr  error
+	)
 	if s.deps.FilterEngine != nil {
-		ranked = s.deps.FilterEngine.SimulatePK(prof, cands)
+		ranked, pkErr = s.deps.FilterEngine.EvaluatePK(prof, cands)
 	} else {
-		ranked = filter.SimulatePK(prof, cands)
+		ranked, pkErr = filter.EvaluatePK(prof, cands)
+	}
+	if pkErr != nil {
+		writeDetailError(w, http.StatusBadRequest, pkErr.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
@@ -1220,40 +1431,95 @@ func (s *Server) handleTSLMStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleGetCategoryYAML(w http.ResponseWriter, _ *http.Request) {
-	if s.deps.CategoryMatcher == nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"yaml": "", "config": metainfo.CategoryConfig{}}})
-		return
+// readCategoryRawYAML 统一二级分类配置读取：优先读取实时内存/文件权威源 CategoryMatcher.RawYAML()，为空时回退 DB 与磁盘。
+func (s *Server) readCategoryRawYAML(ctx context.Context) (string, metainfo.CategoryConfig) {
+	if s.deps.CategoryMatcher != nil {
+		raw := s.deps.CategoryMatcher.RawYAML()
+		if strings.TrimSpace(raw) != "" {
+			return raw, s.deps.CategoryMatcher.Config()
+		}
 	}
+	var rawContent string
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "CategoryYAML"); ok {
+			if str, ok := raw.(string); ok && strings.TrimSpace(str) != "" {
+				rawContent = str
+			}
+		}
+	}
+	if rawContent == "" {
+		if b, err := os.ReadFile(s.categoryYAMLPath()); err == nil {
+			rawContent = string(b)
+		}
+	}
+	var cfg metainfo.CategoryConfig
+	if strings.TrimSpace(rawContent) != "" {
+		if parsed, err := metainfo.ParseCategoryYAML(rawContent); err == nil {
+			cfg = parsed
+		}
+	}
+	return rawContent, cfg
+}
+
+// saveCategoryRawYAML 统一二级分类配置校验与原子保存：保证 CategoryMatcher 内存/文件与 DB systemconfig("CategoryYAML") 100% 同步。
+func (s *Server) saveCategoryRawYAML(ctx context.Context, rawContent string) error {
+	if _, err := metainfo.ParseCategoryYAML(rawContent); err != nil {
+		return err
+	}
+	var prevYAML string
+	if s.deps.CategoryMatcher != nil {
+		prevYAML = s.deps.CategoryMatcher.RawYAML()
+		if err := s.deps.CategoryMatcher.SaveRawYAML(rawContent); err != nil {
+			return err
+		}
+	}
+	if s.deps.DB != nil {
+		if err := s.deps.DB.SetConfig(ctx, "CategoryYAML", rawContent); err != nil {
+			if s.deps.CategoryMatcher != nil && strings.TrimSpace(prevYAML) != "" {
+				_ = s.deps.CategoryMatcher.SaveRawYAML(prevYAML)
+			}
+			return fmt.Errorf("同步写入数据库失败: %w", err)
+		}
+	}
+	if s.deps.CategoryMatcher == nil {
+		if err := os.WriteFile(s.categoryYAMLPath(), []byte(rawContent), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleGetCategoryYAML(w http.ResponseWriter, r *http.Request) {
+	rawYAML, cfg := s.readCategoryRawYAML(r.Context())
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data: map[string]any{
-			"yaml":   s.deps.CategoryMatcher.RawYAML(),
-			"config": s.deps.CategoryMatcher.Config(),
+			"yaml":   rawYAML,
+			"config": cfg,
 		},
 	})
 }
 
 func (s *Server) handleSaveCategoryYAML(w http.ResponseWriter, r *http.Request) {
-	if s.deps.CategoryMatcher == nil {
+	if s.deps.CategoryMatcher == nil && s.deps.DB == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "二级分类管理器未初始化"})
 		return
 	}
 	var req struct {
 		YAML string `json:"yaml"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil || strings.TrimSpace(req.YAML) == "" {
-		writeDetailError(w, http.StatusBadRequest, "二级分类 YAML 内容无效")
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "二级分类 YAML 请求体格式无效")
 		return
 	}
-	if err := s.deps.CategoryMatcher.SaveRawYAML(req.YAML); err != nil {
+	if err := s.saveCategoryRawYAML(r.Context(), req.YAML); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "保存二级分类 YAML 策略失败",
 				"actor", actorFromContext(r.Context()),
 				"error", err.Error(),
 			)
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		writeDetailError(w, http.StatusBadRequest, "二级分类 YAML 校验失败: "+err.Error())
 		return
 	}
 	if s.deps.Logs != nil {
@@ -2160,15 +2426,67 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 校验关键参数红线与范围
+	// 前置校验所有传入模块参数，拦截非法配置在任何写库之前
+	if req.Downloader != nil && !req.Downloader.Skip && strings.TrimSpace(req.Downloader.Host) != "" {
+		dlHost := strings.TrimSpace(req.Downloader.Host)
+		if u, uerr := url.Parse(dlHost); uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			writeDetailError(w, http.StatusBadRequest, "下载器地址必须为合法的 http:// 或 https:// URL")
+			return
+		}
+		if dlType := strings.ToLower(strings.TrimSpace(req.Downloader.Type)); dlType != "" &&
+			dlType != downloader.TypeQBittorrent && dlType != downloader.TypeTransmission && dlType != downloader.TypeRTorrent {
+			writeDetailError(w, http.StatusBadRequest, "不支持的下载器类型: "+req.Downloader.Type)
+			return
+		}
+	}
+	if req.MediaServer != nil && !req.MediaServer.Skip && strings.TrimSpace(req.MediaServer.Host) != "" {
+		msHost := strings.TrimSpace(req.MediaServer.Host)
+		if u, uerr := url.Parse(msHost); uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			writeDetailError(w, http.StatusBadRequest, "媒体服务器地址必须为合法的 http:// 或 https:// URL")
+			return
+		}
+		if msType := strings.ToLower(strings.TrimSpace(req.MediaServer.Type)); msType != "" &&
+			msType != mediaserver.ServerTypeEmby && msType != mediaserver.ServerTypeJellyfin && msType != mediaserver.ServerTypePlex {
+			writeDetailError(w, http.StatusBadRequest, "不支持的媒体服务器类型: "+req.MediaServer.Type)
+			return
+		}
+	}
+	if req.Directory != nil && !req.Directory.Skip {
+		st := strings.ToLower(strings.TrimSpace(req.Directory.Storage))
+		libSt := strings.ToLower(strings.TrimSpace(req.Directory.LibraryStorage))
+		cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
+		if dlPath := strings.TrimSpace(req.Directory.DownloadPath); dlPath != "" && (st == "" || st == "local") {
+			if _, pst, pmsg := domain.ValidateSafeLocalPath(dlPath, domain.PathGuardOptions{ProtectedDirs: cfgDirs, ProtectedFiles: dbFiles}); pst != domain.PathStatusOK {
+				writeDetailError(w, http.StatusBadRequest, "下载目录无效: "+pmsg)
+				return
+			}
+		}
+		if libPath := strings.TrimSpace(req.Directory.LibraryPath); libPath != "" && (libSt == "" || libSt == "local") {
+			if _, pst, pmsg := domain.ValidateSafeLocalPath(libPath, domain.PathGuardOptions{ProtectedDirs: cfgDirs, ProtectedFiles: dbFiles}); pst != domain.PathStatusOK {
+				writeDetailError(w, http.StatusBadRequest, "媒体库目录无效: "+pmsg)
+				return
+			}
+		}
+	}
 	if req.NeoWarp != nil {
-		if strings.EqualFold(strings.TrimSpace(req.NeoWarp.ServerType), "plex") {
+		nwST := strings.ToLower(strings.TrimSpace(req.NeoWarp.ServerType))
+		if nwST == "plex" {
 			writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
+			return
+		}
+		if nwST != "" && nwST != "emby" && nwST != "jellyfin" {
+			writeDetailError(w, http.StatusBadRequest, "不支持的 Neo-Warp 服务器类型: "+req.NeoWarp.ServerType)
 			return
 		}
 		if req.NeoWarp.Port != nil && (*req.NeoWarp.Port < 1 || *req.NeoWarp.Port > 65535) {
 			writeDetailError(w, http.StatusBadRequest, "Neo-Warp 反代端口必须在 1-65535 之间")
 			return
+		}
+		if up := strings.TrimSpace(req.NeoWarp.UpstreamURL); up != "" {
+			if _, uerr := mediaproxy.ValidateUpstreamURL(up); uerr != nil {
+				writeDetailError(w, http.StatusBadRequest, uerr.Error())
+				return
+			}
 		}
 	}
 
@@ -2181,6 +2499,31 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 		}
 		updatedKeys = append(updatedKeys, k)
 	}
+
+	stateSaved := false
+	published := false
+	publishUpdatedKeys := func() {
+		if published || len(updatedKeys) == 0 {
+			return
+		}
+		published = true
+		for _, k := range updatedKeys {
+			s.reloadPhase2OnConfigChange(ctx, k)
+			s.invokeOnConfigSaved(ctx, k)
+		}
+		if s.deps.Bus != nil {
+			keysToPublish := append([]string(nil), updatedKeys...)
+			if stateSaved {
+				keysToPublish = append(keysToPublish, "SetupWizardState")
+			}
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+				"keys":   keysToPublish,
+				"source": "setup_wizard",
+			})
+		}
+	}
+	// 兜底一致性守卫：即便中途某步或最终写 SetupWizardState 报错退出，已落库的配置也必定触发运行时热重载
+	defer publishUpdatedKeys()
 
 	// 1. 代理与 TMDB API Key（仅当真正改动或非空非掩码时落盘 Env:*）
 	if s.deps.Config != nil {
@@ -2305,7 +2648,7 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 7. 持久化 SetupWizardState
+	// 7. 持久化 SetupWizardState（偶发锁竞争/瞬态失败时 30ms 短延迟重试一次）
 	state := map[string]any{
 		"completed":    true,
 		"skipped":      false,
@@ -2313,18 +2656,15 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 		"completed_at": nowStr,
 	}
 	if err := s.deps.DB.SetConfig(ctx, "SetupWizardState", state); err != nil {
-		writeDetailError(w, http.StatusInternalServerError, "写入初始化完成状态失败")
-		return
+		time.Sleep(30 * time.Millisecond)
+		if err2 := s.deps.DB.SetConfig(ctx, "SetupWizardState", state); err2 != nil {
+			writeDetailError(w, http.StatusInternalServerError, "写入初始化完成状态失败")
+			return
+		}
 	}
+	stateSaved = true
+	publishUpdatedKeys()
 
-	if s.deps.Bus != nil {
-		keysToPublish := append([]string(nil), updatedKeys...)
-		keysToPublish = append(keysToPublish, "SetupWizardState")
-		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
-			"keys":   keysToPublish,
-			"source": "setup_wizard",
-		})
-	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已保存系统初始化向导配置",
 			"updated_keys", updatedKeys,

@@ -30,13 +30,129 @@ const (
 	RPCErrForbidden      = -32003
 )
 
+// MCP 个人密钥标准权限范围（Scopes）。
+const (
+	ScopeRead      = "read"
+	ScopeSubscribe = "subscribe"
+	ScopeDownload  = "download"
+	ScopeAdmin     = "admin"
+)
+
+// AllScopes 管理员与全局 API_TOKEN 拥有的完整权限范围。
+var AllScopes = []string{ScopeRead, ScopeSubscribe, ScopeDownload, ScopeAdmin}
+
+// DefaultUserScopes 普通非管理员用户默认授予的权限范围。
+var DefaultUserScopes = []string{ScopeRead, ScopeSubscribe, ScopeDownload}
+
+// ValidateAndNormalizeScopes 校验并去重归一化 MCP scopes 列表。
+// 要求非空且每个元素必须属于 read|subscribe|download|admin 白名单；非管理员禁止包含 admin。
+func ValidateAndNormalizeScopes(raw []string, allowAdmin bool) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, ErrInvalidScopeEmpty
+	}
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		switch item {
+		case ScopeRead, ScopeSubscribe, ScopeDownload:
+			seen[item] = struct{}{}
+		case ScopeAdmin:
+			if !allowAdmin {
+				return nil, ErrAdminScopeForbidden
+			}
+			seen[item] = struct{}{}
+		default:
+			return nil, &InvalidScopeError{Scope: item}
+		}
+	}
+	// 按固定标准顺序输出，保持响应确定性
+	out := make([]string, 0, len(seen))
+	for _, std := range AllScopes {
+		if _, ok := seen[std]; ok {
+			out = append(out, std)
+		}
+	}
+	return out, nil
+}
+
+// InvalidScopeError 表示传入了未知的 MCP scope。
+type InvalidScopeError struct {
+	Scope string
+}
+
+func (e *InvalidScopeError) Error() string {
+	return "不支持的 MCP 权限范围: " + e.Scope + "（仅支持 read, subscribe, download, admin）"
+}
+
+// Scope 校验错误定义。
+var (
+	ErrInvalidScopeEmpty   = &scopeStaticError{"MCP 权限范围 scopes 不能为空数组"}
+	ErrAdminScopeForbidden = &scopeStaticError{"普通用户无权申请 admin 权限范围"}
+)
+
+type scopeStaticError struct {
+	msg string
+}
+
+func (e *scopeStaticError) Error() string { return e.msg }
+
 // Principal 表示已通过 MCP 鉴权的实时主体（区分全局 API_TOKEN 与个人 mpm_ 令牌）。
 type Principal struct {
-	AuthType string `json:"auth_type"` // global_api_token | personal_mcp_key
-	IsAdmin  bool   `json:"is_admin"`
-	Username string `json:"username"`
-	UserID   int64  `json:"user_id,omitempty"`
-	KeyID    string `json:"key_id,omitempty"`
+	AuthType string   `json:"auth_type"` // global_api_token | personal_mcp_key
+	IsAdmin  bool     `json:"is_admin"`
+	Username string   `json:"username"`
+	UserID   int64    `json:"user_id,omitempty"`
+	KeyID    string   `json:"key_id,omitempty"`
+	Scopes   []string `json:"scopes,omitempty"`
+}
+
+// EffectiveScopes 返回主体当前生效的权限范围列表（兼容未显式填充 Scopes 的历史调用）。
+func (p *Principal) EffectiveScopes() []string {
+	if p == nil {
+		return nil
+	}
+	if p.AuthType == "global_api_token" {
+		return append([]string(nil), AllScopes...)
+	}
+	if len(p.Scopes) == 0 {
+		if p.IsAdmin {
+			return append([]string(nil), AllScopes...)
+		}
+		return append([]string(nil), DefaultUserScopes...)
+	}
+	out := make([]string, 0, len(p.Scopes))
+	for _, sc := range p.Scopes {
+		if sc == ScopeAdmin && !p.IsAdmin {
+			continue
+		}
+		out = append(out, sc)
+	}
+	return out
+}
+
+// HasScope 判断当前主体是否拥有指定 MCP 权限范围。
+// admin 范围仅当主体同时具备 IsAdmin 身份且拥有 admin scope 时生效，且 admin scope 可覆盖所有子范围。
+func (p *Principal) HasScope(required string) bool {
+	if p == nil {
+		return false
+	}
+	if required == "" {
+		return true
+	}
+	effective := p.EffectiveScopes()
+	hasAdmin := false
+	hasTarget := false
+	for _, sc := range effective {
+		if sc == ScopeAdmin && p.IsAdmin {
+			hasAdmin = true
+		}
+		if sc == required {
+			hasTarget = true
+		}
+	}
+	if required == ScopeAdmin {
+		return p.IsAdmin && hasAdmin
+	}
+	return hasTarget || hasAdmin
 }
 
 // ToolAnnotations 对齐 MCP 2.0 工具行为注解规范。
@@ -152,30 +268,34 @@ type SubscribeRecord struct {
 	Type                string   `json:"type,omitempty"`
 	Season              *int     `json:"season,omitempty"`
 	TMDBID              int      `json:"tmdbid,omitempty"`
+	DoubanID            string   `json:"doubanid,omitempty"`
+	BangumiID           int      `json:"bangumiid,omitempty"`
+	IMDBID              string   `json:"imdbid,omitempty"`
 	MediaSource         string   `json:"media_source,omitempty"`
 	MediaID             string   `json:"media_id,omitempty"`
+	SearchIMDBID        int      `json:"search_imdbid,omitempty"`
 	Username            string   `json:"username,omitempty"`
 	State               string   `json:"state,omitempty"`
-	TotalEpisode        int      `json:"total_episode,omitempty"`
-	StartEpisode        int      `json:"start_episode,omitempty"`
-	LackEpisode         int      `json:"lack_episode,omitempty"`
-	BestVersion         int      `json:"best_version,omitempty"`
+	TotalEpisode        int      `json:"total_episode"`
+	StartEpisode        int      `json:"start_episode"`
+	LackEpisode         int      `json:"lack_episode"`
+	BestVersion         int      `json:"best_version"`
 	BestVersionFull     int      `json:"best_version_full,omitempty"`
 	IncludeVariants     int      `json:"include_variants,omitempty"`
 	IncludeVariantTypes []string `json:"include_variant_types,omitempty"`
-	Quality             string   `json:"quality,omitempty"`
-	Resolution          string   `json:"resolution,omitempty"`
-	Effect              string   `json:"effect,omitempty"`
-	Include             string   `json:"include,omitempty"`
-	Exclude             string   `json:"exclude,omitempty"`
-	FilterGroups        []string `json:"filter_groups,omitempty"`
-	Sites               []int64  `json:"sites,omitempty"`
-	SavePath            string   `json:"save_path,omitempty"`
-	Downloader          string   `json:"downloader,omitempty"`
-	CustomWords         string   `json:"custom_words,omitempty"`
-	Keyword             string   `json:"keyword,omitempty"`
+	Quality             string   `json:"quality"`
+	Resolution          string   `json:"resolution"`
+	Effect              string   `json:"effect"`
+	Include             string   `json:"include"`
+	Exclude             string   `json:"exclude"`
+	FilterGroups        []string `json:"filter_groups"`
+	Sites               []int64  `json:"sites"`
+	SavePath            string   `json:"save_path"`
+	Downloader          string   `json:"downloader"`
+	CustomWords         string   `json:"custom_words"`
+	Keyword             string   `json:"keyword"`
 	EpisodeGroup        string   `json:"episode_group,omitempty"`
-	MediaCategory       string   `json:"media_category,omitempty"`
+	MediaCategory       string   `json:"media_category"`
 	LastUpdate          string   `json:"last_update,omitempty"`
 }
 

@@ -68,6 +68,7 @@ type PersonalKeyAuthRecord struct {
 	KeyHash           string
 	KeyPrefix         string
 	Name              string
+	Scopes            []string
 	OwnerIdentity     string
 	CreatedAt         time.Time
 	ExpiresAt         *time.Time
@@ -102,6 +103,9 @@ func (s *MemoryKeyStore) Put(rec *PersonalKeyAuthRecord) {
 		return
 	}
 	cp := *rec
+	if rec.Scopes != nil {
+		cp.Scopes = append([]string(nil), rec.Scopes...)
+	}
 	s.mu.Lock()
 	s.byHash[rec.KeyHash] = &cp
 	s.mu.Unlock()
@@ -129,6 +133,9 @@ func (s *MemoryKeyStore) LookupByHash(_ context.Context, keyHash string) (*Perso
 		return nil, nil
 	}
 	cp := *rec
+	if rec.Scopes != nil {
+		cp.Scopes = append([]string(nil), rec.Scopes...)
+	}
 	return &cp, nil
 }
 
@@ -222,6 +229,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (*Principal, error) {
 		AuthType: "global_api_token",
 		IsAdmin:  true,
 		Username: a.superuser,
+		Scopes:   append([]string(nil), AllScopes...),
 	}, nil
 }
 
@@ -268,12 +276,39 @@ func (a *Authenticator) authenticatePersonalKey(ctx context.Context, rawKey stri
 	// 实时判定 canonical admin：必须同时满足活跃、超级管理员且用户名等于配置的 SUPERUSER
 	isCanonicalAdmin := rec.UserActive && rec.UserSuperuser && rec.Username == a.superuser
 
+	var effectiveScopes []string
+	if len(rec.Scopes) == 0 {
+		if isCanonicalAdmin {
+			effectiveScopes = append([]string(nil), AllScopes...)
+		} else {
+			effectiveScopes = append([]string(nil), DefaultUserScopes...)
+		}
+	} else {
+		seen := make(map[string]struct{}, len(rec.Scopes))
+		for _, sc := range rec.Scopes {
+			switch sc {
+			case ScopeRead, ScopeSubscribe, ScopeDownload:
+				seen[sc] = struct{}{}
+			case ScopeAdmin:
+				if isCanonicalAdmin {
+					seen[sc] = struct{}{}
+				}
+			}
+		}
+		for _, std := range AllScopes {
+			if _, ok := seen[std]; ok {
+				effectiveScopes = append(effectiveScopes, std)
+			}
+		}
+	}
+
 	return &Principal{
 		AuthType: "personal_mcp_key",
 		IsAdmin:  isCanonicalAdmin,
 		Username: rec.Username,
 		UserID:   rec.UserID,
 		KeyID:    rec.KeyID,
+		Scopes:   effectiveScopes,
 	}, nil
 }
 

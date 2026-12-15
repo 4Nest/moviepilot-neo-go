@@ -1,13 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -31,7 +37,7 @@ func (s *Server) registerSiteAndSearchRoutes() {
 	s.mux.HandleFunc("POST /api/v1/site/auth/reverify", s.RequireInteractiveAdmin(s.handleReverifySiteAuth))
 	s.mux.HandleFunc("GET /api/v1/site/test/{id}", s.RequireAdmin(s.handleTestSite))
 	s.mux.HandleFunc("GET /api/v1/site/statistic", s.RequireAdmin(s.handleSiteStatistics))
-	s.mux.HandleFunc("GET /api/v1/site/rss", s.RequireUser(s.handleListRssSites))
+	s.mux.HandleFunc("GET /api/v1/site/rss", s.RequireAdmin(s.handleListRssSites))
 	s.mux.HandleFunc("GET /api/v1/site/userdata/latest", s.RequireAdmin(s.handleSiteUserDataLatest))
 	s.mux.HandleFunc("POST /api/v1/site/userdata/refresh", s.RequireAdmin(s.handleSiteUserDataRefresh))
 	s.mux.HandleFunc("POST /api/v1/site/cookiecloud", s.RequireInteractiveAdmin(s.handleSiteCookieCloudSync))
@@ -62,7 +68,189 @@ func maskSiteRow(r db.SiteRow) db.SiteRow {
 	r.Cookie = config.MaskSecretValue(r.Cookie)
 	r.APIKey = config.MaskSecretValue(r.APIKey)
 	r.Token = config.MaskSecretValue(r.Token)
+	r.RSS = maskSensitiveURLCredentials(r.RSS)
 	return r
+}
+
+var exactSensitiveURLQueryKeys = map[string]struct{}{
+	"rsskey":       {},
+	"passkey":      {},
+	"authkey":      {},
+	"apikey":       {},
+	"api_key":      {},
+	"token":        {},
+	"access_token": {},
+	"secret":       {},
+	"key":          {},
+	"pwd":          {},
+	"password":     {},
+	"sign":         {},
+	"signature":    {},
+	"hash":         {},
+	"credential":   {},
+	"sid":          {},
+}
+
+func isSensitiveURLQueryKey(rawKey string) bool {
+	k := strings.ToLower(strings.TrimSpace(rawKey))
+	if k == "" {
+		return false
+	}
+	if _, ok := exactSensitiveURLQueryKeys[k]; ok {
+		return true
+	}
+	for _, sub := range []string{"key", "token", "pass", "secret", "auth", "pwd", "sign", "cred"} {
+		if strings.Contains(k, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeURLMaskEdgeRune(ch rune) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+func maskCredentialTokenForURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "******"
+	}
+	if isMaskedRSSURL(s) {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= 8 {
+		return "******"
+	}
+	prefix := runes[:2]
+	suffix := runes[len(runes)-2:]
+	for _, ch := range prefix {
+		if !isSafeURLMaskEdgeRune(ch) {
+			return "******"
+		}
+	}
+	for _, ch := range suffix {
+		if !isSafeURLMaskEdgeRune(ch) {
+			return "******"
+		}
+	}
+	return string(prefix) + "******" + string(suffix)
+}
+
+func isHexTokenSegment(seg string) bool {
+	if len(seg) < 24 {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMaskedRSSURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	return strings.Contains(s, "****") || strings.Contains(low, "%2a%2a%2a%2a")
+}
+
+// maskSensitiveURLCredentials 对 RSS 等 URL 中的敏感 query 参数（rsskey/passkey/token 等）、userinfo 与内嵌路径密钥统一脱敏。
+func maskSensitiveURLCredentials(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.Index(s, "?"); idx >= 0 {
+			return s[:idx+1] + "******"
+		}
+		if strings.Contains(s, "@") {
+			return config.MaskSecretValue(s)
+		}
+		return s
+	}
+
+	userPlaceholder := ""
+	if u.User != nil {
+		username := u.User.Username()
+		if _, hasPwd := u.User.Password(); hasPwd {
+			u.User = url.UserPassword(username, "MP_URL_PWD_MASK")
+			userPlaceholder = ":MP_URL_PWD_MASK@"
+		} else if username != "" {
+			maskedUser := maskCredentialTokenForURL(username)
+			u.User = url.User("MP_URL_USER_MASK")
+			userPlaceholder = "MP_URL_USER_MASK@" + maskedUser + "@"
+		}
+	}
+
+	if u.Path != "" {
+		parts := strings.Split(u.Path, "/")
+		pathChanged := false
+		for i, seg := range parts {
+			if seg == "" {
+				continue
+			}
+			prevKey := ""
+			if i > 0 {
+				prevKey = strings.ToLower(parts[i-1])
+			}
+			if prevKey == "passkey" || prevKey == "rsskey" || prevKey == "apikey" || prevKey == "api_key" || prevKey == "token" || prevKey == "secret" || prevKey == "authkey" || isHexTokenSegment(seg) {
+				parts[i] = maskCredentialTokenForURL(seg)
+				pathChanged = true
+			}
+		}
+		if pathChanged {
+			u.Path = strings.Join(parts, "/")
+			u.RawPath = ""
+		}
+	}
+
+	if u.RawQuery != "" {
+		fields := strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+			return r == '&' || r == ';'
+		})
+		maskedFields := make([]string, 0, len(fields))
+		for _, field := range fields {
+			if field == "" {
+				continue
+			}
+			rawK, rawV, hasEq := strings.Cut(field, "=")
+			decK, kErr := url.QueryUnescape(rawK)
+			if kErr != nil {
+				decK = rawK
+			}
+			if hasEq && isSensitiveURLQueryKey(decK) {
+				decV, vErr := url.QueryUnescape(rawV)
+				if vErr != nil {
+					decV = rawV
+				}
+				maskedFields = append(maskedFields, rawK+"="+maskCredentialTokenForURL(decV))
+				continue
+			}
+			if !hasEq && (isSensitiveURLQueryKey(decK) || isHexTokenSegment(decK) || len(strings.TrimSpace(decK)) >= 24) {
+				maskedFields = append(maskedFields, maskCredentialTokenForURL(decK))
+				continue
+			}
+			maskedFields = append(maskedFields, field)
+		}
+		u.RawQuery = strings.Join(maskedFields, "&")
+	}
+
+	out := u.String()
+	if userPlaceholder == ":MP_URL_PWD_MASK@" {
+		out = strings.Replace(out, ":MP_URL_PWD_MASK@", ":******@", 1)
+	} else if strings.HasPrefix(userPlaceholder, "MP_URL_USER_MASK@") {
+		replacement := strings.TrimPrefix(userPlaceholder, "MP_URL_USER_MASK@")
+		out = strings.Replace(out, "MP_URL_USER_MASK@", replacement, 1)
+	}
+	return out
 }
 
 func formatSiteRowForRequest(r *http.Request, row db.SiteRow) db.SiteRow {
@@ -92,9 +280,26 @@ func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request) {
 
 // decodeSiteRowFlexible 兼容前端对 proxy/render/public 传 boolean 或 int（0/1），避免保存站点报 400。
 func decodeSiteRowFlexible(r *http.Request) (db.SiteRow, error) {
+	row, _, err := decodeSiteRowFlexibleWithKeys(r)
+	return row, err
+}
+
+func decodeSiteRowFlexibleWithKeys(r *http.Request) (db.SiteRow, map[string]json.RawMessage, error) {
+	defer r.Body.Close()
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 4*1024*1024))
+	if err != nil {
+		return db.SiteRow{}, nil, err
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &rawKeys); err != nil {
+		return db.SiteRow{}, nil, err
+	}
+	if rawKeys == nil {
+		return db.SiteRow{}, nil, errors.New("请求体必须为 JSON 对象")
+	}
 	var raw map[string]any
-	if err := decodeJSONBody(r, &raw); err != nil {
-		return db.SiteRow{}, err
+	if err := json.Unmarshal(bodyBytes, &raw); err != nil {
+		return db.SiteRow{}, nil, err
 	}
 	for _, key := range []string{"proxy", "render", "public"} {
 		if v, ok := raw[key]; ok {
@@ -143,13 +348,179 @@ func decodeSiteRowFlexible(r *http.Request) (db.SiteRow, error) {
 	}
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return db.SiteRow{}, err
+		return db.SiteRow{}, nil, err
 	}
 	var row db.SiteRow
 	if err := json.Unmarshal(b, &row); err != nil {
-		return db.SiteRow{}, err
+		return db.SiteRow{}, nil, err
 	}
-	return row, nil
+	return row, rawKeys, nil
+}
+
+func hasNonNullJSONKey(rawMap map[string]json.RawMessage, key string) bool {
+	raw, ok := rawMap[key]
+	if !ok {
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func isValidSiteHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	allDigits := true
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isDigit := c >= '0' && c <= '9'
+			isLower := c >= 'a' && c <= 'z'
+			if !isDigit {
+				allDigits = false
+			}
+			if !isDigit && !isLower && c != '-' && c != '_' {
+				return false
+			}
+		}
+	}
+	if allDigits {
+		return false
+	}
+	return true
+}
+
+func validateSiteHTTPURL(raw string, fieldLabel string) (string, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", fmt.Errorf("%s不能为空", fieldLabel)
+	}
+	for _, ch := range s {
+		if unicode.IsControl(ch) || unicode.IsSpace(ch) {
+			return "", "", fmt.Errorf("%s包含非法空白或控制字符", fieldLabel)
+		}
+	}
+	low := strings.ToLower(s)
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		return "", "", fmt.Errorf("%s仅允许 http 或 https 协议", fieldLabel)
+	}
+	parsed, err := url.Parse(s)
+	if err != nil || parsed.Opaque != "" {
+		return "", "", fmt.Errorf("%s格式无效", fieldLabel)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", fmt.Errorf("%s仅允许 http 或 https 协议", fieldLabel)
+	}
+	if parsed.Host == "" || strings.ContainsAny(parsed.Host, " \t\r\n/\\?#@") {
+		return "", "", fmt.Errorf("%s缺少有效主机名", fieldLabel)
+	}
+	if port := parsed.Port(); port != "" {
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", "", fmt.Errorf("%s端口号无效", fieldLabel)
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if !isValidSiteHostname(host) {
+		return "", "", fmt.Errorf("%s主机名无效", fieldLabel)
+	}
+	return s, host, nil
+}
+
+func normalizeAndValidateSiteDomain(rawDomain string, fallbackHost string) (string, error) {
+	d := strings.TrimSpace(rawDomain)
+	if d == "" {
+		norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(fallbackHost)), "www.")
+		if !isValidSiteHostname(norm) {
+			return "", errors.New("站点域名无效")
+		}
+		return norm, nil
+	}
+	for _, ch := range d {
+		if unicode.IsControl(ch) || unicode.IsSpace(ch) {
+			return "", errors.New("站点域名包含非法空白或控制字符")
+		}
+	}
+	if strings.Contains(d, "://") {
+		_, host, err := validateSiteHTTPURL(d, "站点域名")
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(host, "www."), nil
+	}
+	trimmed := strings.ToLower(strings.Trim(d, "/"))
+	if trimmed == "" {
+		norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(fallbackHost)), "www.")
+		if !isValidSiteHostname(norm) {
+			return "", errors.New("站点域名无效")
+		}
+		return norm, nil
+	}
+	if strings.ContainsAny(trimmed, "/\\?#@") || strings.Contains(trimmed, "..") {
+		return "", errors.New("站点域名格式无效")
+	}
+	if strings.Contains(trimmed, ":") {
+		unbracketed := strings.Trim(trimmed, "[]")
+		if ip := net.ParseIP(unbracketed); ip != nil && strings.Count(unbracketed, ":") >= 2 {
+			return strings.ToLower(ip.String()), nil
+		}
+		return "", errors.New("站点域名不能包含协议冒号或端口")
+	}
+	norm := strings.TrimPrefix(trimmed, "www.")
+	if !isValidSiteHostname(norm) {
+		return "", errors.New("站点域名格式无效")
+	}
+	return norm, nil
+}
+
+func normalizeExistingSiteRowDomain(row db.SiteRow) string {
+	if d := strings.TrimSpace(row.Domain); d != "" {
+		if norm, err := normalizeAndValidateSiteDomain(d, ""); err == nil && norm != "" {
+			return norm
+		}
+		return indexer.NormalizeDomain(d)
+	}
+	if u := strings.TrimSpace(row.URL); u != "" {
+		if _, host, err := validateSiteHTTPURL(u, "url"); err == nil && host != "" {
+			return strings.TrimPrefix(host, "www.")
+		}
+		return indexer.NormalizeDomain(u)
+	}
+	return ""
+}
+
+func (s *Server) hasSiteDomainConflict(ctx context.Context, currentID int64, normDomain string) (bool, error) {
+	if normDomain == "" || s.deps.DB == nil {
+		return false, nil
+	}
+	rows, err := s.deps.DB.ListSites(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, other := range rows {
+		if other.ID == currentID {
+			continue
+		}
+		otherNorm := normalizeExistingSiteRowDomain(other)
+		if otherNorm != "" && otherNorm == normDomain {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
@@ -158,14 +529,43 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "站点参数无效: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(row.Name) == "" {
+	row.Name = strings.TrimSpace(row.Name)
+	if row.Name == "" {
 		writeDetailError(w, http.StatusBadRequest, "站点名称不能为空")
 		return
 	}
-	row.ID = 0
-	if row.Domain == "" {
-		row.Domain = indexer.NormalizeDomain(row.URL)
+	cleanURL, urlHost, err := validateSiteHTTPURL(row.URL, "站点地址")
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	row.URL = cleanURL
+	if strings.TrimSpace(row.RSS) != "" {
+		cleanRSS, _, rssErr := validateSiteHTTPURL(row.RSS, "站点 RSS 地址")
+		if rssErr != nil {
+			writeDetailError(w, http.StatusBadRequest, rssErr.Error())
+			return
+		}
+		row.RSS = cleanRSS
+	}
+	normDomain, err := normalizeAndValidateSiteDomain(row.Domain, urlHost)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	row.Domain = normDomain
+	row.ID = 0
+
+	conflict, err := s.hasSiteDomainConflict(r.Context(), 0, row.Domain)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "校验站点域名失败")
+		return
+	}
+	if conflict {
+		writeDetailError(w, http.StatusConflict, fmt.Sprintf("站点域名 %s 已存在，请勿重复添加", row.Domain))
+		return
+	}
+
 	saved, err := s.deps.DB.UpsertSite(r.Context(), &row)
 	if err != nil {
 		if s.deps.Logs != nil {
@@ -193,30 +593,150 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
-	row, err := decodeSiteRowFlexible(r)
+	patch, rawKeys, err := decodeSiteRowFlexibleWithKeys(r)
 	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, "站点更新参数无效: "+err.Error())
 		return
 	}
-	if row.ID <= 0 {
+	if patch.ID <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
 		return
 	}
-	// 保留掩码凭据原值，防止前端编辑其他字段时把 Cookie/APIKey/Token 覆盖成星号
-	if existing, err := s.deps.DB.GetSiteByID(r.Context(), row.ID); err == nil && existing != nil {
-		if strings.Contains(row.Cookie, "******") {
-			row.Cookie = existing.Cookie
-		}
-		if strings.Contains(row.APIKey, "******") {
-			row.APIKey = existing.APIKey
-		}
-		if strings.Contains(row.Token, "******") {
-			row.Token = existing.Token
-		}
-		if row.Note == nil {
-			row.Note = existing.Note
+	existing, err := s.deps.DB.GetSiteByID(r.Context(), patch.ID)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询站点失败")
+		return
+	}
+	if existing == nil {
+		writeDetailError(w, http.StatusNotFound, "站点不存在")
+		return
+	}
+
+	row := *existing
+	row.LstModDate = ""
+	if hasNonNullJSONKey(rawKeys, "name") {
+		row.Name = patch.Name
+	}
+	if hasNonNullJSONKey(rawKeys, "url") {
+		row.URL = patch.URL
+	}
+	if hasNonNullJSONKey(rawKeys, "domain") {
+		row.Domain = patch.Domain
+	}
+	if hasNonNullJSONKey(rawKeys, "pri") {
+		row.Pri = patch.Pri
+	}
+	if hasNonNullJSONKey(rawKeys, "rss") {
+		if isMaskedRSSURL(patch.RSS) && existing.RSS != "" {
+			row.RSS = existing.RSS
+		} else {
+			row.RSS = patch.RSS
 		}
 	}
+	if hasNonNullJSONKey(rawKeys, "cookie") {
+		if isMaskedSecretValue(patch.Cookie) {
+			row.Cookie = existing.Cookie
+		} else {
+			row.Cookie = patch.Cookie
+		}
+	}
+	if hasNonNullJSONKey(rawKeys, "ua") {
+		row.UA = patch.UA
+	}
+	if hasNonNullJSONKey(rawKeys, "apikey") {
+		if isMaskedSecretValue(patch.APIKey) {
+			row.APIKey = existing.APIKey
+		} else {
+			row.APIKey = patch.APIKey
+		}
+	}
+	if hasNonNullJSONKey(rawKeys, "token") {
+		if isMaskedSecretValue(patch.Token) {
+			row.Token = existing.Token
+		} else {
+			row.Token = patch.Token
+		}
+	}
+	if hasNonNullJSONKey(rawKeys, "proxy") {
+		row.Proxy = patch.Proxy
+	}
+	if hasNonNullJSONKey(rawKeys, "filter") {
+		row.Filter = patch.Filter
+	}
+	if hasNonNullJSONKey(rawKeys, "render") {
+		row.Render = patch.Render
+	}
+	if hasNonNullJSONKey(rawKeys, "public") {
+		row.Public = patch.Public
+	}
+	if hasNonNullJSONKey(rawKeys, "note") && patch.Note != nil {
+		row.Note = patch.Note
+	}
+	if hasNonNullJSONKey(rawKeys, "limit_interval") {
+		row.LimitInterval = patch.LimitInterval
+	}
+	if hasNonNullJSONKey(rawKeys, "limit_count") {
+		row.LimitCount = patch.LimitCount
+	}
+	if hasNonNullJSONKey(rawKeys, "limit_seconds") {
+		row.LimitSeconds = patch.LimitSeconds
+	}
+	if hasNonNullJSONKey(rawKeys, "timeout") {
+		row.Timeout = patch.Timeout
+	}
+	if hasNonNullJSONKey(rawKeys, "is_active") {
+		row.IsActive = patch.IsActive
+	}
+	if hasNonNullJSONKey(rawKeys, "downloader") {
+		row.Downloader = patch.Downloader
+	}
+	if hasNonNullJSONKey(rawKeys, "lst_mod_date") && strings.TrimSpace(patch.LstModDate) != "" {
+		row.LstModDate = strings.TrimSpace(patch.LstModDate)
+	}
+
+	row.Name = strings.TrimSpace(row.Name)
+	if row.Name == "" {
+		writeDetailError(w, http.StatusBadRequest, "站点名称不能为空")
+		return
+	}
+	cleanURL, urlHost, err := validateSiteHTTPURL(row.URL, "站点地址")
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	row.URL = cleanURL
+	if strings.TrimSpace(row.RSS) != "" {
+		cleanRSS, _, rssErr := validateSiteHTTPURL(row.RSS, "站点 RSS 地址")
+		if rssErr != nil {
+			writeDetailError(w, http.StatusBadRequest, rssErr.Error())
+			return
+		}
+		row.RSS = cleanRSS
+	}
+
+	domainInput := row.Domain
+	if !hasNonNullJSONKey(rawKeys, "domain") && hasNonNullJSONKey(rawKeys, "url") {
+		if strings.TrimSpace(existing.Domain) == "" || indexer.NormalizeDomain(existing.Domain) == indexer.NormalizeDomain(existing.URL) {
+			domainInput = ""
+		}
+	}
+	normDomain, err := normalizeAndValidateSiteDomain(domainInput, urlHost)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	row.Domain = normDomain
+
+	conflict, err := s.hasSiteDomainConflict(r.Context(), row.ID, row.Domain)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "校验站点域名失败")
+		return
+	}
+	if conflict {
+		writeDetailError(w, http.StatusConflict, fmt.Sprintf("站点域名 %s 已存在，请勿重复添加", row.Domain))
+		return
+	}
+
 	saved, err := s.deps.DB.UpsertSite(r.Context(), &row)
 	if err != nil {
 		if s.deps.Logs != nil {
@@ -516,13 +1036,13 @@ func (s *Server) handleListRssSites(w http.ResponseWriter, r *http.Request) {
 		if len(rssSet) > 0 && !rssSet[row.ID] {
 			continue
 		}
-		out = append(out, maskSiteRow(row))
+		out = append(out, formatSiteRowForRequest(r, row))
 	}
 	// 若全局 RssSites 全指向已禁用站点导致为空，则兜底返回所有启用站点
 	if len(out) == 0 {
 		for _, row := range rows {
 			if row.IsActive {
-				out = append(out, maskSiteRow(row))
+				out = append(out, formatSiteRowForRequest(r, row))
 			}
 		}
 	}
@@ -682,10 +1202,13 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "站点链未初始化"})
 		return
 	}
+	enableLocal := s.isLocalCookieCloudEnabled(ctx)
 	cfg := indexer.CookieCloudConfig{
-		ServerURL: s.deps.Config.GetString(ctx, "COOKIECLOUD_HOST", ""),
-		UUID:      s.deps.Config.GetString(ctx, "COOKIECLOUD_KEY", ""),
-		Password:  s.deps.Config.GetString(ctx, "COOKIECLOUD_PASSWORD", ""),
+		ServerURL:   s.deps.Config.GetString(ctx, "COOKIECLOUD_HOST", ""),
+		UUID:        s.deps.Config.GetString(ctx, "COOKIECLOUD_KEY", ""),
+		Password:    s.deps.Config.GetString(ctx, "COOKIECLOUD_PASSWORD", ""),
+		EnableLocal: enableLocal,
+		LocalDir:    s.localCookieCloudDir(),
 	}
 	var blacklist []string
 	if s.deps.Config != nil {

@@ -1119,9 +1119,8 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string, isDir bool)
 		}
 	} else {
 		_, err = c.mobileDo(ctx, cred.Authorization, cred.APIHost+"/file/update", object{
-			"fileId":      fid,
-			"name":        name,
-			"description": "",
+			"fileId":   fid,
+			"fileName": name,
 		}, false)
 	}
 	if err == nil {

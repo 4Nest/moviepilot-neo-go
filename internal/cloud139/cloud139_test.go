@@ -213,7 +213,27 @@ func TestClientPersonalNewFullLifecycle(t *testing.T) {
 				},
 			})
 		case "/hcy/file/update":
-			renamedTo = strVal(reqBody["name"])
+			if len(reqBody) != 2 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(object{"success": false, "code": "400", "message": "请求参数不合法: 仅允许 fileId 与 fileName"})
+				return
+			}
+			if _, hasOldName := reqBody["name"]; hasOldName {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(object{"success": false, "code": "400", "message": "请求参数不合法: 不应包含 name"})
+				return
+			}
+			if _, hasDesc := reqBody["description"]; hasDesc {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(object{"success": false, "code": "400", "message": "请求参数不合法: 不应包含 description"})
+				return
+			}
+			if strVal(reqBody["fileId"]) == "" || strVal(reqBody["fileName"]) == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(object{"success": false, "code": "400", "message": "请求参数不合法: 缺少 fileId 或 fileName"})
+				return
+			}
+			renamedTo = strVal(reqBody["fileName"])
 			_ = json.NewEncoder(w).Encode(object{"success": true, "data": object{}})
 		case "/hcy/file/batchMove":
 			movedTo = strVal(reqBody["toParentFileId"])
@@ -311,9 +331,12 @@ func TestClientPersonalNewFullLifecycle(t *testing.T) {
 		t.Fatalf("uploaded payload or sha256 mismatch")
 	}
 
-	// 重命名、移动、移入回收站
+	// 重命名（文件与目录）、移动、移入回收站
 	if err := cli.Rename(ctx, "file-up-1", "renamed.mkv", false); err != nil || renamedTo != "renamed.mkv" {
-		t.Fatalf("Rename failed: renamedTo=%q err=%v", renamedTo, err)
+		t.Fatalf("Rename file failed: renamedTo=%q err=%v", renamedTo, err)
+	}
+	if err := cli.Rename(ctx, "dir-created", "ActionRenamed", true); err != nil || renamedTo != "ActionRenamed" {
+		t.Fatalf("Rename folder failed: renamedTo=%q err=%v", renamedTo, err)
 	}
 	if err := cli.Move(ctx, []string{"file-up-1"}, "dir-created"); err != nil || movedTo != "dir-created" {
 		t.Fatalf("Move failed: movedTo=%q err=%v", movedTo, err)

@@ -244,6 +244,108 @@ func (e *Engine) Evaluate(ctx context.Context, profileName string, parsed *domai
 	return e.EvaluateForMedia(ctx, profileName, domain.FilterMediaContext{}, parsed, torrent)
 }
 
+// ValidateStructuredFilterProfile 严格校验单条三层过滤规则组的名称与 L1/L2/L3 全部正则及表达式合法性。
+func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		return fmt.Errorf("过滤规则组名称不能为空")
+	}
+	if mt := strings.TrimSpace(p.MediaType); mt != "" {
+		if domain.NormalizeMediaType(mt) == domain.MediaTypeUnknown {
+			return fmt.Errorf("过滤规则组 %q 的 media_type %q 无效", name, p.MediaType)
+		}
+	}
+	if p.L1.MinSeeders < 0 {
+		return fmt.Errorf("过滤规则组 %q 的 L1 min_seeders 不能为负数", name)
+	}
+	if p.L1.MinSizeGBPerEpisode < 0 || p.L1.MaxSizeGBPerEpisode < 0 {
+		return fmt.Errorf("过滤规则组 %q 的 L1 单集体积门槛不能为负数", name)
+	}
+	if p.L1.MinSizeGBPerEpisode > 0 && p.L1.MaxSizeGBPerEpisode > 0 && p.L1.MinSizeGBPerEpisode > p.L1.MaxSizeGBPerEpisode {
+		return fmt.Errorf("过滤规则组 %q 的 L1 最小体积不能大于最大体积", name)
+	}
+	for idx, pat := range p.L1.IncludePatterns {
+		trimmed := strings.TrimSpace(pat)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := CompileSafeRegex(trimmed); err != nil {
+			return fmt.Errorf("过滤规则组 %q L1 必含正则[%d] %q 无效: %w", name, idx, pat, err)
+		}
+	}
+	for idx, pat := range p.L1.ExcludePatterns {
+		trimmed := strings.TrimSpace(pat)
+		if trimmed == "" {
+			continue
+		}
+		if _, err := CompileSafeRegex(trimmed); err != nil {
+			return fmt.Errorf("过滤规则组 %q L1 排除正则[%d] %q 无效: %w", name, idx, pat, err)
+		}
+	}
+	for idx, tier := range p.L2Tiers {
+		if trimmed := strings.TrimSpace(tier.MatchRegex); trimmed != "" {
+			if _, err := CompileSafeRegex(trimmed); err != nil {
+				return fmt.Errorf("过滤规则组 %q L2 档位[%d] match_regex %q 无效: %w", name, idx, tier.MatchRegex, err)
+			}
+		}
+	}
+	for idx, w := range p.L3Weights {
+		if trimmed := strings.TrimSpace(w.Regex); trimmed != "" {
+			if _, err := CompileSafeRegex(trimmed); err != nil {
+				return fmt.Errorf("过滤规则组 %q L3 权重[%d] regex %q 无效: %w", name, idx, w.Regex, err)
+			}
+		}
+		feat := strings.TrimSpace(w.Feature)
+		lowFeat := strings.ToLower(feat)
+		if strings.HasPrefix(lowFeat, "seeders>=") {
+			rawNum := strings.TrimSpace(lowFeat[len("seeders>="):])
+			if n, err := strconv.Atoi(rawNum); err != nil || n < 0 {
+				return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 做种数表达式无效", name, idx, w.Feature)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateStructuredFilterProfiles 批量校验结构化三层过滤规则组切片。
+func ValidateStructuredFilterProfiles(profiles []domain.StructuredFilterProfile) error {
+	for i := range profiles {
+		if err := ValidateStructuredFilterProfile(profiles[i]); err != nil {
+			return fmt.Errorf("第 %d 条规则组校验失败: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// ValidateCustomFilterRule 严格校验单条自定义原子规则的包含/排除正则合法性。
+func ValidateCustomFilterRule(r domain.CustomFilterRule) error {
+	label := firstNonEmptyRuleLabel(r.Name, r.ID)
+	if strings.TrimSpace(r.ID) == "" && strings.TrimSpace(r.Name) == "" {
+		return fmt.Errorf("自定义过滤规则缺少 id 或 name")
+	}
+	if inc := strings.TrimSpace(r.Include); inc != "" {
+		if _, err := CompileSafeRegex(inc); err != nil {
+			return fmt.Errorf("自定义过滤规则 %q include 正则 %q 无效: %w", label, r.Include, err)
+		}
+	}
+	if exc := strings.TrimSpace(r.Exclude); exc != "" {
+		if _, err := CompileSafeRegex(exc); err != nil {
+			return fmt.Errorf("自定义过滤规则 %q exclude 正则 %q 无效: %w", label, r.Exclude, err)
+		}
+	}
+	return nil
+}
+
+// ValidateCustomFilterRules 批量校验自定义过滤规则切片。
+func ValidateCustomFilterRules(rules []domain.CustomFilterRule) error {
+	for i := range rules {
+		if err := ValidateCustomFilterRule(rules[i]); err != nil {
+			return fmt.Errorf("第 %d 条自定义规则校验失败: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
 // EvaluateForMedia 实现 domain.MediaAwareTorrentFilter：
 // 自动串联适用前置门禁 L1（如「全局前置」）并按媒体类型/二级分类路由至对应大类规则组完成 L1-L3 评分。
 // 热路径无锁读取预编译不可变快照，零 map/slice 深拷贝。
@@ -255,6 +357,22 @@ func (e *Engine) EvaluateForMedia(_ context.Context, profileName string, mediaCt
 	}
 	dec := evaluateCompiledChain(preFilters, primary, parsed, torrent, snap.customRules)
 	return &dec, nil
+}
+
+// EvaluatePK 先校验 inline 规则组全部正则/表达式合法性，通过后执行多候选 PK 对比评分。
+func (e *Engine) EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
+	if err := ValidateStructuredFilterProfile(profile); err != nil {
+		return nil, err
+	}
+	return e.SimulatePK(profile, candidates), nil
+}
+
+// EvaluatePK 先校验 inline 规则组全部正则/表达式合法性，通过后对多候选执行三层评分与排序。
+func EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
+	if err := ValidateStructuredFilterProfile(profile); err != nil {
+		return nil, err
+	}
+	return SimulatePK(profile, candidates), nil
 }
 
 // SimulatePK 使用引擎内置的最新自定义规则库与适用前置门禁执行多候选对比评分。

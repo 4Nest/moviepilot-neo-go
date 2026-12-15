@@ -523,6 +523,11 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	if strmRoot == "" {
 		return "", nil, true, errors.New("缺少本地 STRM 输出目录")
 	}
+	cleanRoot, rootErr := g.writer.ValidateTargetDir(strmRoot)
+	if rootErr != nil {
+		return "", nil, true, rootErr
+	}
+	strmRoot = cleanRoot
 	if IsStagingCloudPath(cloudRoot, stagingPrefixes) {
 		g.mu.Lock()
 		g.status.SkippedStaging++
@@ -657,7 +662,20 @@ func (g *Generator) writeEntryStrm(
 	if err != nil {
 		return "", err
 	}
+	cleanRoot, rootErr := g.writer.ValidateTargetDir(strmRoot)
+	if rootErr != nil {
+		return "", rootErr
+	}
+	strmRoot = cleanRoot
 	targetStrm := filepath.Join(strmRoot, filepath.FromSlash(subMediaRel.WithStrmExt().String()))
+	validTarget, tErr := domain.ValidatePathStrictlyUnderRoots(targetStrm, strmRoot)
+	if tErr != nil {
+		return "", fmt.Errorf("strm: 生成目标路径越界 %q: %w", targetStrm, tErr)
+	}
+	if _, verr := g.writer.ValidateTargetPath(validTarget); verr != nil {
+		return "", verr
+	}
+	targetStrm = validTarget
 	_, existedBefore := os.Stat(targetStrm)
 
 	res, err := g.writer.WriteAtomic(ctx, WriteInput{

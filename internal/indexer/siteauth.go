@@ -32,8 +32,9 @@ const (
 	// SystemConfigKeySiteAuthReceipt 存放本机 SECRET_KEY HMAC 签名的 30 天宽限票据。
 	SystemConfigKeySiteAuthReceipt = "SiteAuthReceipt"
 
-	DefaultAuthGraceDuration = 30 * 24 * time.Hour
-	encParamPrefix           = "enc:v1:"
+	DefaultAuthGraceDuration       = 30 * 24 * time.Hour
+	encParamPrefix                 = "enc:v1:"
+	errUndecryptableCipherParamMsg = "认证参数包含无法被当前实例密钥解密的密文，请重新输入明文认证信息"
 )
 
 // AuthDiagCode 精确区分四类站点认证诊断码。
@@ -357,7 +358,40 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 		}
 	}
 
-	if err := validateRequiredParams(siteKey, primarySpec, req.Params); err != nil {
+	plainPrimaryMap, decErr := m.decryptAndValidateParamMap(req.Params)
+	if decErr != nil {
+		elapsed := m.nowFunc().Sub(start).Milliseconds()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("站点认证密文参数校验失败[%s]：%s", siteKey, decErr.Error()),
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
+		return AuthResult{
+			Success:   false,
+			AuthLevel: m.AuthLevel(ctx),
+			Site:      siteKey,
+			DiagCode:  DiagInvalidCredentials,
+			Message:   decErr.Error(),
+			ElapsedMs: elapsed,
+		}
+	}
+	plainBackupMap, bDecErr := m.decryptAndValidateParamMap(req.BackupParams)
+	if bDecErr != nil {
+		elapsed := m.nowFunc().Sub(start).Milliseconds()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("备用站点认证密文参数校验失败[%s]：%s", req.BackupSite, bDecErr.Error()),
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
+		return AuthResult{
+			Success:   false,
+			AuthLevel: m.AuthLevel(ctx),
+			Site:      siteKey,
+			DiagCode:  DiagInvalidCredentials,
+			Message:   bDecErr.Error(),
+			ElapsedMs: elapsed,
+		}
+	}
+
+	if err := validateRequiredParams(siteKey, primarySpec, plainPrimaryMap); err != nil {
 		elapsed := m.nowFunc().Sub(start).Milliseconds()
 		if l := m.getLogger(); l != nil {
 			l.WarnContext(ctx, fmt.Sprintf("站点认证参数校验失败[%s]：%s", siteKey, err.Error()),
@@ -373,17 +407,17 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 		}
 	}
 
-	normPrimaryParams := normalizeAuthParamsForSite(siteKey, primarySpec, req.Params)
+	normPrimaryParams := normalizeAuthParamsForSite(siteKey, primarySpec, plainPrimaryMap)
 	diag, msg := m.verifier(ctx, siteKey, primarySpec, normPrimaryParams)
 	usedBackup := false
 	activeSite := siteKey
 	activeParams := normPrimaryParams
 
 	// 主站未通过且配置了备用站时，自动容灾兜底验证备用站
-	if diag != DiagOK && strings.TrimSpace(req.BackupSite) != "" && len(req.BackupParams) > 0 {
+	if diag != DiagOK && strings.TrimSpace(req.BackupSite) != "" && len(plainBackupMap) > 0 {
 		backupKey := strings.ToLower(strings.TrimSpace(req.BackupSite))
-		if backupSpec, bok := authSites[backupKey]; bok && validateRequiredParams(backupKey, backupSpec, req.BackupParams) == nil {
-			normBackupParams := normalizeAuthParamsForSite(backupKey, backupSpec, req.BackupParams)
+		if backupSpec, bok := authSites[backupKey]; bok && validateRequiredParams(backupKey, backupSpec, plainBackupMap) == nil {
+			normBackupParams := normalizeAuthParamsForSite(backupKey, backupSpec, plainBackupMap)
 			bDiag, bMsg := m.verifier(ctx, backupKey, backupSpec, normBackupParams)
 			if bDiag == DiagOK {
 				diag = DiagOK
@@ -429,7 +463,20 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 		UsedBackup: usedBackup,
 	})
 
-	_ = m.saveStoredParams(ctx, req)
+	if err := m.saveStoredParams(ctx, req); err != nil {
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("保存站点认证参数失败[%s]：%s", siteKey, err.Error()),
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
+		return AuthResult{
+			Success:   false,
+			AuthLevel: m.AuthLevel(ctx),
+			Site:      siteKey,
+			DiagCode:  DiagInvalidCredentials,
+			Message:   err.Error(),
+			ElapsedMs: elapsed,
+		}
+	}
 	_ = m.saveReceipt(ctx, rec)
 
 	m.mu.Lock()
@@ -1044,11 +1091,15 @@ func (m *SiteAuthManager) verifyReceiptSignature(rec SiteAuthReceipt) bool {
 }
 
 // EncryptParamValue 使用本机 SECRET_KEY 派生的 AES-256-GCM 加密认证敏感参数。
+// 若入参已带 enc:v1: 前缀，强制校验其可被当前实例密钥解密，拒绝异机或损坏密文盲目落库。
 func (m *SiteAuthManager) EncryptParamValue(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
 	}
 	if strings.HasPrefix(plaintext, encParamPrefix) {
+		if _, err := m.DecryptParamValue(plaintext); err != nil {
+			return "", errors.New(errUndecryptableCipherParamMsg)
+		}
 		return plaintext, nil
 	}
 	key := sha256.Sum256(append([]byte("mp-siteauth-aes:"), m.secretKey...))
@@ -1095,6 +1146,25 @@ func (m *SiteAuthManager) DecryptParamValue(stored string) (string, error) {
 		return "", errors.New("认证参数解密失败（SECRET_KEY 不匹配或数据损坏）")
 	}
 	return string(pt), nil
+}
+
+func (m *SiteAuthManager) decryptAndValidateParamMap(in FlexStringMap) (FlexStringMap, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(FlexStringMap, len(in))
+	for k, v := range in {
+		if strings.HasPrefix(v, encParamPrefix) {
+			pt, err := m.DecryptParamValue(v)
+			if err != nil {
+				return nil, errors.New(errUndecryptableCipherParamMsg)
+			}
+			out[k] = pt
+		} else {
+			out[k] = v
+		}
+	}
+	return out, nil
 }
 
 func (m *SiteAuthManager) saveStoredParams(ctx context.Context, req UserSiteAuthParams) error {

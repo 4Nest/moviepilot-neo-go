@@ -54,7 +54,9 @@ func (stubTorrentBackend) Search(_ context.Context, _ TorrentSearchRequest) ([]T
 type stubSubscribeBackend struct {
 	mu          sync.Mutex
 	records     map[int64]SubscribeRecord
+	addCalls    atomic.Int32
 	updateCalls atomic.Int32
+	deleteCalls atomic.Int32
 	searchCalls atomic.Int32
 }
 
@@ -90,6 +92,7 @@ func (b *stubSubscribeBackend) Get(_ context.Context, id int64) (*SubscribeRecor
 	return &cp, nil
 }
 func (b *stubSubscribeBackend) Add(_ context.Context, username string, args map[string]any) (int64, string, error) {
+	b.addCalls.Add(1)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	id := int64(len(b.records) + 1)
@@ -109,6 +112,7 @@ func (b *stubSubscribeBackend) Update(_ context.Context, id int64, patch map[str
 	return &cp, nil
 }
 func (b *stubSubscribeBackend) Delete(_ context.Context, id int64) error {
+	b.deleteCalls.Add(1)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.records, id)
@@ -649,4 +653,138 @@ func TestSubscribeUpdateWhitelistAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// ==================== 5. BUG-002：个人密钥 scopes 最小权限隔离 ====================
+
+func TestPersonalKeyScopeIsolation(t *testing.T) {
+	env := newTestEnv(t)
+	future := env.now.Add(24 * time.Hour)
+
+	issueScopedKey := func(userID int64, username string, superuser bool, scopes []string) string {
+		kid, pref, plain, hash, err := GeneratePersonalKey()
+		if err != nil {
+			t.Fatalf("生成密钥失败: %v", err)
+		}
+		env.keyStore.Put(&PersonalKeyAuthRecord{
+			KeyID:             kid,
+			KeyHash:           hash,
+			KeyPrefix:         pref,
+			Name:              username + "-scoped",
+			Scopes:            scopes,
+			OwnerIdentity:     "ident-" + username,
+			CreatedAt:         env.now,
+			ExpiresAt:         &future,
+			UserID:            userID,
+			Username:          username,
+			UserActive:        true,
+			UserSuperuser:     superuser,
+			UserOwnerIdentity: "ident-" + username,
+		})
+		return plain
+	}
+
+	// 1. ValidateAndNormalizeScopes 严格拒绝空切片、未知 scope 以及非管理员申请 admin
+	if _, err := ValidateAndNormalizeScopes(nil, true); err == nil {
+		t.Fatalf("空 scopes 必须报错")
+	}
+	if _, err := ValidateAndNormalizeScopes([]string{"read", "bogus"}, true); err == nil {
+		t.Fatalf("未知 scope 必须报错")
+	}
+	if _, err := ValidateAndNormalizeScopes([]string{"read", "admin"}, false); err == nil {
+		t.Fatalf("普通用户申请 admin scope 必须报错")
+	}
+	norm, err := ValidateAndNormalizeScopes([]string{"download", "read", "read"}, false)
+	if err != nil || len(norm) != 2 || norm[0] != ScopeRead || norm[1] != ScopeDownload {
+		t.Fatalf("合法 scopes 归一化结果异常: norm=%v err=%v", norm, err)
+	}
+
+	// 2. 管理员签发的只读密钥 scopes=["read"]：
+	//    允许调用只读工具 subscribe.list / system.status，但调用 subscribe.delete / subscribe.add / download.add / workflow.run 必须前置 403/-32003 拦截，绝不触发底层写方法！
+	adminReadOnlyKey := issueScopedKey(1, "admin", true, []string{ScopeRead})
+
+	rrList := doRPC(t, env.server, "X-API-KEY", adminReadOnlyKey, "", map[string]any{
+		"jsonrpc": "2.0", "id": 100, "method": "tools/list",
+	}, "")
+	var listResp struct {
+		Result struct {
+			Tools []ToolInfo `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rrList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("解析只读密钥 tools/list 失败: %v", err)
+	}
+	for _, tl := range listResp.Result.Tools {
+		if !tl.Annotations.ReadOnlyHint {
+			t.Fatalf("只读密钥 tools/list 不应暴露任何写工具，发现: %s", tl.Name)
+		}
+	}
+
+	// 只读调用放行
+	rrReadOK := doRPC(t, env.server, "X-API-KEY", adminReadOnlyKey, "", map[string]any{
+		"jsonrpc": "2.0", "id": 101, "method": "tools/call",
+		"params": map[string]any{"name": "subscribe.list", "arguments": map[string]any{}},
+	}, "")
+	if rrReadOK.Code != http.StatusOK {
+		t.Fatalf("只读密钥调用 subscribe.list 应成功，实际 %d body=%s", rrReadOK.Code, rrReadOK.Body.String())
+	}
+
+	// 越权调用 subscribe.delete（JSON-RPC & REST /tools/call 两个入口均必须拦截）
+	for _, writeTool := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"subscribe.delete", map[string]any{"id": 1}},
+		{"subscribe.add", map[string]any{"title": "黑客帝国", "type": "电影"}},
+		{"subscribe.update", map[string]any{"id": 1, "state": "P"}},
+		{"subscribe.search", map[string]any{"id": 1}},
+		{"download.add", map[string]any{"enclosure": "magnet:?xt=urn:btih:1234"}},
+		{"download.control", map[string]any{"hash": "abc123", "action": "stop"}},
+		{"transfer.run", map[string]any{}},
+		{"workflow.run", map[string]any{"id": 1}},
+	} {
+		rrDeny := doRPC(t, env.server, "X-API-KEY", adminReadOnlyKey, "", map[string]any{
+			"jsonrpc": "2.0", "id": 102, "method": "tools/call",
+			"params": map[string]any{"name": writeTool.name, "arguments": writeTool.args},
+		}, "")
+		if rrDeny.Code != http.StatusForbidden || !strings.Contains(rrDeny.Body.String(), "-32003") {
+			t.Fatalf("scopes=[read] 越权调用 %s 必须返回 403/-32003，实际 code=%d body=%s", writeTool.name, rrDeny.Code, rrDeny.Body.String())
+		}
+	}
+
+	// REST /api/v1/mcp/tools/call 便捷入口同样严格拦截
+	restBody, _ := json.Marshal(map[string]any{"tool_name": "subscribe.delete", "arguments": map[string]any{"id": 1}})
+	restReq := httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/call", bytes.NewReader(restBody))
+	restReq.Header.Set("X-API-KEY", adminReadOnlyKey)
+	restRec := httptest.NewRecorder()
+	env.server.ServeHTTP(restRec, restReq)
+	if restRec.Code != http.StatusForbidden {
+		t.Fatalf("REST /tools/call 携只读密钥调用 subscribe.delete 必须返回 403，实际 %d", restRec.Code)
+	}
+
+	// 验证底层写操作 0 次调用，且订阅 id=1 完好无损
+	if env.subBackend.deleteCalls.Load() != 0 || env.subBackend.addCalls.Load() != 0 || env.subBackend.updateCalls.Load() != 0 || env.subBackend.searchCalls.Load() != 0 {
+		t.Fatalf("只读密钥越权调用严禁触发任何底层写方法: del=%d add=%d upd=%d search=%d",
+			env.subBackend.deleteCalls.Load(), env.subBackend.addCalls.Load(), env.subBackend.updateCalls.Load(), env.subBackend.searchCalls.Load())
+	}
+	if rec, _ := env.subBackend.Get(context.Background(), 1); rec == nil {
+		t.Fatalf("订阅 id=1 不应被只读密钥删除")
+	}
+
+	// 3. scopes=["read","subscribe"] 的密钥可以管理订阅，但仍禁止调用 download.control 与 workflow.run
+	adminSubKey := issueScopedKey(1, "admin", true, []string{ScopeRead, ScopeSubscribe})
+	rrSubDel := doRPC(t, env.server, "X-API-KEY", adminSubKey, "", map[string]any{
+		"jsonrpc": "2.0", "id": 103, "method": "tools/call",
+		"params": map[string]any{"name": "subscribe.delete", "arguments": map[string]any{"id": 1}},
+	}, "")
+	if rrSubDel.Code != http.StatusOK || env.subBackend.deleteCalls.Load() != 1 {
+		t.Fatalf("拥有 subscribe scope 的密钥删除订阅应成功，实际 code=%d body=%s", rrSubDel.Code, rrSubDel.Body.String())
+	}
+	rrDlDeny := doRPC(t, env.server, "X-API-KEY", adminSubKey, "", map[string]any{
+		"jsonrpc": "2.0", "id": 104, "method": "tools/call",
+		"params": map[string]any{"name": "download.control", "arguments": map[string]any{"hash": "abc123", "action": "stop"}},
+	}, "")
+	if rrDlDeny.Code != http.StatusForbidden {
+		t.Fatalf("无 download scope 的密钥调用 download.control 必须返回 403，实际 %d", rrDlDeny.Code)
+	}
 }

@@ -546,6 +546,10 @@ func (s *Server) handleUpdatePluginGrants(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if err := pluginhost.ValidatePluginID(id); err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req struct {
 		Granted              []string `json:"granted"`
 		GrantedPermissions   []string `json:"granted_permissions"`
@@ -592,6 +596,10 @@ func (s *Server) handleRollbackPlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if err := pluginhost.ValidatePluginID(id); err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req struct {
 		Version string `json:"version,omitempty"`
 	}
@@ -617,6 +625,10 @@ func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if err := pluginhost.ValidatePluginID(id); err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	purgeData := parseBoolFlag(r.URL.Query().Get("purge_data"))
 	res, err := s.deps.PluginManager.Uninstall(r.Context(), id, purgeData)
 	if err != nil {

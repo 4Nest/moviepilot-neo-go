@@ -100,6 +100,34 @@ type MfaPasswordAction =
   | { kind: 'disable-otp' }
   | { kind: 'delete-passkey'; passkey: PasskeyItem }
 
+type McpScopeCode = 'read' | 'subscribe' | 'download' | 'admin'
+type McpApiKeyWithScopes = McpApiKeyItem & { scopes?: string[] }
+
+interface McpScopeOption {
+  value: McpScopeCode
+  label: string
+  locked?: boolean
+  adminOnly?: boolean
+}
+
+const MCP_SCOPE_OPTIONS: McpScopeOption[] = [
+  { value: 'read', label: '只读查询', locked: true },
+  { value: 'subscribe', label: '订阅管理' },
+  { value: 'download', label: '下载控制' },
+  { value: 'admin', label: '系统管理', adminOnly: true },
+]
+
+const MCP_SCOPE_LABELS: Record<string, string> = {
+  read: '只读查询',
+  subscribe: '订阅管理',
+  download: '下载控制',
+  admin: '系统管理',
+}
+
+function getDefaultMcpScopes(isSuperuser?: boolean): McpScopeCode[] {
+  return isSuperuser ? ['read', 'subscribe', 'download', 'admin'] : ['read', 'subscribe', 'download']
+}
+
 function PasswordInput({
   id,
   value,
@@ -178,12 +206,13 @@ export default function ProfilePage() {
   const [createKeyOpen, setCreateKeyOpen] = useState(false)
   const [keyName, setKeyName] = useState('')
   const [expiresDays, setExpiresDays] = useState('90')
+  const [keyScopes, setKeyScopes] = useState<McpScopeCode[]>(() => getDefaultMcpScopes(Boolean(user?.is_superuser)))
   const [createdPlainKey, setCreatedPlainKey] = useState<string | null>(null)
   const [keyCopied, setKeyCopied] = useState(false)
   const [snippetCopied, setSnippetCopied] = useState(false)
   const [snippetOpen, setSnippetOpen] = useState(false)
   const [confirmCloseWithoutCopy, setConfirmCloseWithoutCopy] = useState(false)
-  const [revokeTarget, setRevokeTarget] = useState<McpApiKeyItem | null>(null)
+  const [revokeTarget, setRevokeTarget] = useState<McpApiKeyWithScopes | null>(null)
 
   // OTP 弹窗
   const [otpOpen, setOtpOpen] = useState(false)
@@ -237,7 +266,7 @@ export default function ProfilePage() {
   const mcpKeysQ = useQuery({
     queryKey: ['mcp', 'keys'],
     queryFn: async () => {
-      const res = await api.get<McpApiKeyItem[]>('mcp/keys')
+      const res = await api.get<McpApiKeyWithScopes[]>('mcp/keys')
       return Array.isArray(res) ? res : []
     },
   })
@@ -393,12 +422,33 @@ export default function ProfilePage() {
     onError: err => toast.error(err instanceof Error ? err.message : '重置头像失败'),
   })
 
+  const availableMcpScopes = useMemo(
+    () => MCP_SCOPE_OPTIONS.filter(opt => !opt.adminOnly || Boolean(activeUser?.is_superuser)),
+    [activeUser?.is_superuser],
+  )
+
+  const toggleMcpScope = (scope: McpScopeCode, locked?: boolean) => {
+    if (locked) return
+    setKeyScopes(prev => {
+      const next = prev.includes(scope) ? prev.filter(s => s !== scope) : [...prev, scope]
+      const ordered = MCP_SCOPE_OPTIONS.filter(
+        opt => (!opt.adminOnly || Boolean(activeUser?.is_superuser)) && (opt.locked || next.includes(opt.value)),
+      ).map(opt => opt.value)
+      return ordered.length > 0 ? ordered : ['read']
+    })
+  }
+
   const createMcpKeyMut = useMutation({
-    mutationFn: () =>
-      api.post<(McpApiKeyItem & { api_key?: string }) & ApiWriteResult>('mcp/keys', {
+    mutationFn: () => {
+      const orderedScopes = availableMcpScopes
+        .filter(opt => opt.locked || keyScopes.includes(opt.value))
+        .map(opt => opt.value)
+      return api.post<(McpApiKeyWithScopes & { api_key?: string }) & ApiWriteResult>('mcp/keys', {
         name: keyName.trim(),
         expires_days: expiresDays ? Number(expiresDays) : null,
-      }),
+        scopes: orderedScopes.length > 0 ? orderedScopes : ['read'],
+      })
+    },
     onSuccess: data => {
       const errMsg = getApiFailureMessage(data, '签发令牌失败')
       if (errMsg) {
@@ -1042,6 +1092,7 @@ export default function ProfilePage() {
                   setSnippetCopied(false)
                   setSnippetOpen(false)
                   setConfirmCloseWithoutCopy(false)
+                  setKeyScopes(getDefaultMcpScopes(Boolean(activeUser?.is_superuser)))
                   setCreateKeyOpen(true)
                 }}
               >
@@ -1162,6 +1213,17 @@ export default function ProfilePage() {
                             {item.key_prefix}••••
                           </span>
                           {item.is_expired ? <Badge tone="err">已过期</Badge> : <Badge tone="ok">有效</Badge>}
+                          {Array.isArray(item.scopes) &&
+                            item.scopes.map(sc => (
+                              <Badge
+                                key={sc}
+                                tone={sc === 'admin' ? 'accent' : 'neutral'}
+                                title={MCP_SCOPE_LABELS[sc] ? `${MCP_SCOPE_LABELS[sc]} (${sc})` : sc}
+                                className="font-mono"
+                              >
+                                {sc}
+                              </Badge>
+                            ))}
                         </div>
                         <div className="mt-0.5 text-xs text-[var(--fg-muted)] tabular-nums">
                           创建 {formatRelativeTime(item.created_at)} · 最近使用 {formatRelativeTime(item.last_used_at)}
@@ -1466,6 +1528,43 @@ export default function ProfilePage() {
                     onEmpty={() => setExpiresDays('')}
                     placeholder="留空永不过期"
                   />
+                </div>
+                <div>
+                  <Label>权限范围</Label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label="MCP 密钥权限范围">
+                    {availableMcpScopes.map(opt => {
+                      const checked = Boolean(opt.locked || keyScopes.includes(opt.value))
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          aria-label={`${opt.label} (${opt.value})`}
+                          disabled={opt.locked}
+                          onClick={() => toggleMcpScope(opt.value, opt.locked)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors',
+                            checked
+                              ? 'border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]',
+                            opt.locked ? 'cursor-default opacity-90' : 'cursor-pointer',
+                          )}
+                        >
+                          {opt.locked ? (
+                            <Lock className="h-3 w-3 shrink-0 opacity-75" />
+                          ) : (
+                            <Check className={cn('h-3 w-3 shrink-0 transition-opacity', checked ? 'opacity-100' : 'opacity-25')} />
+                          )}
+                          <span>{opt.label}</span>
+                          <span className="font-mono text-[11px] opacity-75">{opt.value}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-[var(--fg-muted)]">
+                    按最小权限原则授予工具调用范围，只读查询（read）常驻开启。
+                  </p>
                 </div>
               </DialogBody>
               <DialogFooter>

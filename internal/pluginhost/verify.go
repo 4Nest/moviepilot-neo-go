@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"debug/macho"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -16,18 +17,39 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 )
 
+//go:embed builtin_official_registry.json
+var builtinOfficialRegistryJSON []byte
+
+//go:embed builtin_official_registry.json.sig
+var builtinOfficialRegistrySig []byte
+
+var validPluginIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{1,63}$`)
+
+// ValidatePluginID 严格校验插件 ID 格式（^[A-Za-z][A-Za-z0-9_-]{1,63}$），拒绝空值及任何路径穿越或编码分隔符。
+func ValidatePluginID(id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return errors.New("plugin_id 不能为空")
+	}
+	if !validPluginIDRe.MatchString(trimmed) {
+		return errors.New("非法的插件 ID 格式")
+	}
+	return nil
+}
+
 const (
 	// DefaultOfficialRegistryURL 是内置的官方去中心化插件源索引地址。
-	DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/4Nest/moviepilot-neo-plugins/main/registry.json"
+	DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/4Nest/moviepilot-neo-go/main/plugins/registry.json"
 
 	// OfficialRegistryPublicKeyHex 是内置于 mp-neo 二进制的官方插件源 ed25519 公钥（hex 编码 32 字节）。
 	// 该公钥对应官方仓库签名私钥，用于校验 official registry.json 与 verified_publishers 列表完整性。
-	OfficialRegistryPublicKeyHex = "6e4f281a9c0d5f47123b8e64a7901f2d5c83b1a6e9402d71f3b8c5e2a4190d6e"
+	OfficialRegistryPublicKeyHex = "e98b90c6a0ee59150aeef71f33c0c49439b9a4ba8988867717774e1182aaab0f"
 
 	// 安全解压默认硬上限（512MB 总量、5000 个文件）
 	MaxArchiveExtractBytes = 512 << 20

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -75,6 +76,7 @@ func (s *dbMCPKeyStore) LookupByHash(ctx context.Context, keyHash string) (*mcp.
 		KeyHash:           k.KeyHash,
 		KeyPrefix:         k.KeyPrefix,
 		Name:              k.Name,
+		Scopes:            append([]string(nil), k.Scopes...),
 		OwnerIdentity:     k.OwnerIdentity,
 		CreatedAt:         k.CreatedAt,
 		ExpiresAt:         k.ExpiresAt,
@@ -1472,16 +1474,170 @@ func (a *mcpTorrentAdapter) Search(ctx context.Context, req mcp.TorrentSearchReq
 
 type mcpSubscribeAdapter struct{ deps Dependencies }
 
+func (a *mcpSubscribeAdapter) pathGuardOptions() domain.PathGuardOptions {
+	var opts domain.PathGuardOptions
+	if a.deps.Config != nil && a.deps.Config.Bootstrap != nil {
+		if cd := strings.TrimSpace(a.deps.Config.Bootstrap.ConfigDir); cd != "" {
+			opts.ProtectedDirs = append(opts.ProtectedDirs, cd)
+		}
+		if dbp := strings.TrimSpace(a.deps.Config.Bootstrap.DBSQLitePath); dbp != "" {
+			opts.ProtectedFiles = append(opts.ProtectedFiles, dbp, dbp+"-wal", dbp+"-shm")
+		}
+	}
+	return opts
+}
+
+func (a *mcpSubscribeAdapter) validateSavePath(raw string) (string, error) {
+	sp := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(sp), "local:") {
+		sp = strings.TrimSpace(sp[len("local:"):])
+	}
+	if sp == "" {
+		return "", nil
+	}
+	opts := a.pathGuardOptions()
+	clean, status, msg := domain.ValidateSafeLocalPath(sp, opts)
+	if status != domain.PathStatusOK {
+		return "", fmt.Errorf("无效或不安全的保存路径 save_path: %s", msg)
+	}
+	if domain.IsProtectedOrAncestorPath(clean, opts) {
+		return "", errors.New("禁止将敏感系统或配置目录设为订阅保存路径")
+	}
+	return clean, nil
+}
+
+func mcpArgInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	case float64:
+		if x == math.Trunc(x) && !math.IsInf(x, 0) && !math.IsNaN(x) {
+			return int(x), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func mcpArgBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case int:
+		return x != 0, true
+	case int64:
+		return x != 0, true
+	case json.Number:
+		n, err := x.Int64()
+		return n != 0, err == nil
+	case float64:
+		return x != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "1", "true", "yes", "on":
+			return true, true
+		case "0", "false", "no", "off", "":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func mcpArgStringSlice(v any) ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch arr := v.(type) {
+	case []string:
+		out := make([]string, 0, len(arr))
+		for _, s := range arr {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out, nil
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, it := range arr {
+			s, ok := it.(string)
+			if !ok {
+				return nil, errors.New("期望字符串数组")
+			}
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out, nil
+	default:
+		return nil, errors.New("期望字符串数组")
+	}
+}
+
+func mcpArgInt64Slice(v any) ([]int64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch arr := v.(type) {
+	case []int64:
+		out := make([]int64, 0, len(arr))
+		for _, n := range arr {
+			if n <= 0 {
+				return nil, errors.New("站点 ID 必须为正整数")
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	case []int:
+		out := make([]int64, 0, len(arr))
+		for _, n := range arr {
+			if n <= 0 {
+				return nil, errors.New("站点 ID 必须为正整数")
+			}
+			out = append(out, int64(n))
+		}
+		return out, nil
+	case []any:
+		out := make([]int64, 0, len(arr))
+		for _, it := range arr {
+			n, ok := mcpArgInt(it)
+			if !ok || n <= 0 {
+				return nil, errors.New("站点 ID 必须为正整数")
+			}
+			out = append(out, int64(n))
+		}
+		return out, nil
+	default:
+		return nil, errors.New("期望正整数数组")
+	}
+}
+
 func (a *mcpSubscribeAdapter) List(ctx context.Context, state string) ([]mcp.SubscribeRecord, error) {
 	if a.deps.SubscribeRepo == nil {
 		return []mcp.SubscribeRecord{}, nil
 	}
-	list, err := a.deps.SubscribeRepo.ListActiveSubscribes(ctx)
+	var (
+		list []*chain.SubscribeRecord
+		err  error
+	)
+	if lister, ok := any(a.deps.SubscribeRepo).(allSubscribeLister); ok {
+		list, err = lister.ListAllSubscribes(ctx)
+	} else {
+		list, err = a.deps.SubscribeRepo.ListActiveSubscribes(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
 	out := make([]mcp.SubscribeRecord, 0, len(list))
 	for _, s := range list {
+		if s == nil {
+			continue
+		}
 		if state != "" && s.State != state {
 			continue
 		}
@@ -1506,12 +1662,216 @@ func (a *mcpSubscribeAdapter) Add(ctx context.Context, username string, args map
 	if a.deps.SubscribeChain == nil {
 		return 0, "订阅链未初始化", errors.New("订阅链未初始化")
 	}
-	name, _ := args["name"].(string)
-	mtype, _ := args["type"].(string)
-	year, _ := args["year"].(string)
-	rec := &chain.SubscribeRecord{
-		Name: name, Year: year, Type: domain.NormalizeMediaType(mtype), Username: username, State: chain.SubscribeStateNew,
+	name, _ := args["title"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		alt, _ := args["name"].(string)
+		name = strings.TrimSpace(alt)
 	}
+	if name == "" {
+		return 0, "订阅名称不能为空", errors.New("订阅名称不能为空")
+	}
+
+	rawType, _ := args["type"].(string)
+	normType := domain.NormalizeMediaType(rawType)
+	if normType == domain.MediaTypeUnknown {
+		return 0, "媒体类型无效，仅支持 电影 或 电视剧", errors.New("媒体类型无效，仅支持 电影 或 电视剧")
+	}
+
+	var year string
+	if rawY, ok := args["year"]; ok && rawY != nil {
+		switch y := rawY.(type) {
+		case string:
+			year = strings.TrimSpace(y)
+		default:
+			if n, ok := mcpArgInt(rawY); ok && n > 0 {
+				year = strconv.Itoa(n)
+			}
+		}
+	}
+
+	rec := &chain.SubscribeRecord{
+		Name:     name,
+		Year:     year,
+		Type:     normType,
+		Username: username,
+		State:    chain.SubscribeStateNew,
+	}
+
+	if rawTMDB, exists := args["tmdbid"]; exists && rawTMDB != nil {
+		n, ok := mcpArgInt(rawTMDB)
+		if !ok || n < 0 {
+			return 0, "tmdbid 必须为非负整数", errors.New("tmdbid 必须为非负整数")
+		}
+		rec.TMDBID = n
+	}
+	if rawDouban, exists := args["doubanid"]; exists && rawDouban != nil {
+		switch d := rawDouban.(type) {
+		case string:
+			rec.DoubanID = strings.TrimSpace(d)
+		default:
+			if n, ok := mcpArgInt(rawDouban); ok && n > 0 {
+				rec.DoubanID = strconv.Itoa(n)
+			}
+		}
+	}
+	if rawBgm, exists := args["bangumiid"]; exists && rawBgm != nil {
+		n, ok := mcpArgInt(rawBgm)
+		if !ok || n < 0 {
+			return 0, "bangumiid 必须为非负整数", errors.New("bangumiid 必须为非负整数")
+		}
+		rec.BangumiID = n
+	}
+	if rawIMDB, ok := args["imdbid"].(string); ok {
+		rec.IMDBID = strings.TrimSpace(rawIMDB)
+	}
+	// 兼容 media_source + media_id 组合映射
+	mediaSource, _ := args["media_source"].(string)
+	mediaID, _ := args["media_id"].(string)
+	mediaSource = strings.ToLower(strings.TrimSpace(mediaSource))
+	mediaID = strings.TrimSpace(mediaID)
+	if mediaID != "" {
+		switch mediaSource {
+		case "themoviedb", "tmdb":
+			if rec.TMDBID == 0 {
+				if n, err := strconv.Atoi(mediaID); err == nil && n > 0 {
+					rec.TMDBID = n
+				}
+			}
+		case "douban":
+			if rec.DoubanID == "" {
+				rec.DoubanID = mediaID
+			}
+		case "bangumi":
+			if rec.BangumiID == 0 {
+				if n, err := strconv.Atoi(mediaID); err == nil && n > 0 {
+					rec.BangumiID = n
+				}
+			}
+		}
+	}
+
+	if rawSeason, exists := args["season"]; exists && rawSeason != nil {
+		n, ok := mcpArgInt(rawSeason)
+		if !ok || n < 0 {
+			return 0, "season 必须为非负整数", errors.New("season 必须为非负整数")
+		}
+		rec.Season = n
+		if n == 0 && normType == domain.MediaTypeTV {
+			rec.Note = map[string]any{"explicit_season_zero": true}
+		}
+	}
+	if rawTotal, exists := args["total_episode"]; exists && rawTotal != nil {
+		n, ok := mcpArgInt(rawTotal)
+		if !ok || n < 0 {
+			return 0, "total_episode 必须为非负整数", errors.New("total_episode 必须为非负整数")
+		}
+		rec.TotalEpisode = n
+	}
+	if rawStart, exists := args["start_episode"]; exists && rawStart != nil {
+		n, ok := mcpArgInt(rawStart)
+		if !ok || n < 0 {
+			return 0, "start_episode 必须为非负整数", errors.New("start_episode 必须为非负整数")
+		}
+		rec.StartEpisode = n
+	}
+
+	if v, ok := args["quality"].(string); ok {
+		rec.Quality = strings.TrimSpace(v)
+	}
+	if v, ok := args["resolution"].(string); ok {
+		rec.Resolution = strings.TrimSpace(v)
+	}
+	if v, ok := args["effect"].(string); ok {
+		rec.Effect = strings.TrimSpace(v)
+	}
+	if v, ok := args["include"].(string); ok {
+		rec.Include = v
+	}
+	if v, ok := args["exclude"].(string); ok {
+		rec.Exclude = v
+	}
+	if rawFG, exists := args["filter_groups"]; exists && rawFG != nil {
+		fg, err := mcpArgStringSlice(rawFG)
+		if err != nil {
+			return 0, "filter_groups 格式无效: " + err.Error(), err
+		}
+		rec.FilterGroups = fg
+	}
+	if rawSites, exists := args["sites"]; exists && rawSites != nil {
+		sites, err := mcpArgInt64Slice(rawSites)
+		if err != nil {
+			return 0, "sites 格式无效: " + err.Error(), err
+		}
+		rec.Sites = sites
+	}
+	if v, ok := args["downloader"].(string); ok {
+		rec.Downloader = strings.TrimSpace(v)
+	}
+	if rawSP, exists := args["save_path"]; exists && rawSP != nil {
+		spStr, ok := rawSP.(string)
+		if !ok {
+			return 0, "save_path 必须为字符串", errors.New("save_path 必须为字符串")
+		}
+		cleanSP, err := a.validateSavePath(spStr)
+		if err != nil {
+			return 0, err.Error(), err
+		}
+		rec.SavePath = cleanSP
+	}
+	if rawBV, exists := args["best_version"]; exists && rawBV != nil {
+		b, ok := mcpArgBool(rawBV)
+		if !ok {
+			return 0, "best_version 必须为布尔值或 0/1", errors.New("best_version 必须为布尔值或 0/1")
+		}
+		rec.BestVersion = b
+	}
+	if rawBVF, exists := args["best_version_full"]; exists && rawBVF != nil {
+		b, ok := mcpArgBool(rawBVF)
+		if !ok {
+			return 0, "best_version_full 必须为布尔值或 0/1", errors.New("best_version_full 必须为布尔值或 0/1")
+		}
+		rec.BestVersionFull = b
+	}
+	if rawIV, exists := args["include_variants"]; exists && rawIV != nil {
+		b, ok := mcpArgBool(rawIV)
+		if !ok {
+			return 0, "include_variants 必须为布尔值或 0/1", errors.New("include_variants 必须为布尔值或 0/1")
+		}
+		rec.IncludeVariants = b
+	}
+	if rawIVT, exists := args["include_variant_types"]; exists && rawIVT != nil {
+		ivt, err := mcpArgStringSlice(rawIVT)
+		if err != nil {
+			return 0, "include_variant_types 格式无效: " + err.Error(), err
+		}
+		rec.IncludeVariantTypes = ivt
+	}
+	if rawSIMDB, exists := args["search_imdbid"]; exists && rawSIMDB != nil {
+		b, ok := mcpArgBool(rawSIMDB)
+		if !ok {
+			return 0, "search_imdbid 必须为布尔值或 0/1", errors.New("search_imdbid 必须为布尔值或 0/1")
+		}
+		rec.SearchIMDBID = b
+	}
+	if v, ok := args["custom_words"].(string); ok {
+		rec.CustomWords = v
+	}
+	if v, ok := args["keyword"].(string); ok {
+		rec.Keyword = strings.TrimSpace(v)
+	}
+	if v, ok := args["media_category"].(string); ok {
+		rec.MediaCategory = strings.TrimSpace(v)
+	}
+	if rawEG, exists := args["episode_group"]; exists && rawEG != nil {
+		eg, ok := rawEG.(string)
+		if !ok {
+			return 0, "episode_group 必须为字符串", errors.New("episode_group 必须为字符串")
+		}
+		egTrim := strings.TrimSpace(eg)
+		rec.EpisodeGroup = &egTrim
+	}
+
 	id, err := a.deps.SubscribeChain.AddSubscribe(ctx, rec, true, true)
 	if err != nil {
 		return 0, err.Error(), err
@@ -1523,21 +1883,176 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 	if a.deps.SubscribeRepo == nil {
 		return nil, errors.New("订阅仓储未初始化")
 	}
+	if a.deps.SubscribeChain != nil {
+		unlock, lerr := a.deps.SubscribeChain.AcquireSubscribeLock(ctx, id)
+		if lerr != nil {
+			return nil, fmt.Errorf("获取订阅锁失败: %w", lerr)
+		}
+		defer unlock()
+	}
 	s, err := a.deps.SubscribeRepo.GetSubscribe(ctx, id)
-	if err != nil || s == nil {
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
 		return nil, errors.New("订阅不存在")
 	}
-	if v, ok := safePatch["state"].(string); ok {
-		s.State = v
+
+	for k, val := range safePatch {
+		switch k {
+		case "state":
+			st, ok := val.(string)
+			st = strings.ToUpper(strings.TrimSpace(st))
+			if !ok || (st != "N" && st != "R" && st != "P" && st != "S" && st != "H") {
+				return nil, errors.New("state 仅支持 N/R/P/S/H")
+			}
+			s.State = st
+		case "keyword":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("keyword 必须为字符串")
+			}
+			s.Keyword = strings.TrimSpace(v)
+		case "save_path":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("save_path 必须为字符串")
+			}
+			cleanSP, err := a.validateSavePath(v)
+			if err != nil {
+				return nil, err
+			}
+			s.SavePath = cleanSP
+		case "best_version":
+			b, ok := mcpArgBool(val)
+			if !ok {
+				return nil, errors.New("best_version 必须为布尔值或 0/1")
+			}
+			s.BestVersion = b
+		case "best_version_full":
+			b, ok := mcpArgBool(val)
+			if !ok {
+				return nil, errors.New("best_version_full 必须为布尔值或 0/1")
+			}
+			s.BestVersionFull = b
+		case "include_variants":
+			b, ok := mcpArgBool(val)
+			if !ok {
+				return nil, errors.New("include_variants 必须为布尔值或 0/1")
+			}
+			s.IncludeVariants = b
+		case "include_variant_types":
+			ivt, err := mcpArgStringSlice(val)
+			if err != nil {
+				return nil, fmt.Errorf("include_variant_types 格式无效: %w", err)
+			}
+			s.IncludeVariantTypes = ivt
+		case "search_imdbid":
+			b, ok := mcpArgBool(val)
+			if !ok {
+				return nil, errors.New("search_imdbid 必须为布尔值或 0/1")
+			}
+			s.SearchIMDBID = b
+		case "quality":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("quality 必须为字符串")
+			}
+			s.Quality = strings.TrimSpace(v)
+		case "resolution":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("resolution 必须为字符串")
+			}
+			s.Resolution = strings.TrimSpace(v)
+		case "effect":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("effect 必须为字符串")
+			}
+			s.Effect = strings.TrimSpace(v)
+		case "include":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("include 必须为字符串")
+			}
+			s.Include = v
+		case "exclude":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("exclude 必须为字符串")
+			}
+			s.Exclude = v
+		case "filter_groups":
+			fg, err := mcpArgStringSlice(val)
+			if err != nil {
+				return nil, fmt.Errorf("filter_groups 格式无效: %w", err)
+			}
+			s.FilterGroups = fg
+		case "sites":
+			sites, err := mcpArgInt64Slice(val)
+			if err != nil {
+				return nil, fmt.Errorf("sites 格式无效: %w", err)
+			}
+			s.Sites = sites
+		case "downloader":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("downloader 必须为字符串")
+			}
+			s.Downloader = strings.TrimSpace(v)
+		case "total_episode":
+			n, ok := mcpArgInt(val)
+			if !ok || n < 0 {
+				return nil, errors.New("total_episode 必须为非负整数")
+			}
+			s.TotalEpisode = n
+		case "start_episode":
+			n, ok := mcpArgInt(val)
+			if !ok || n < 0 {
+				return nil, errors.New("start_episode 必须为非负整数")
+			}
+			s.StartEpisode = n
+		case "lack_episode":
+			n, ok := mcpArgInt(val)
+			if !ok || n < 0 {
+				return nil, errors.New("lack_episode 必须为非负整数")
+			}
+			s.LackEpisode = n
+		case "custom_words":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("custom_words 必须为字符串")
+			}
+			s.CustomWords = v
+		case "media_category":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("media_category 必须为字符串")
+			}
+			s.MediaCategory = strings.TrimSpace(v)
+		case "episode_group":
+			if val == nil {
+				s.EpisodeGroup = nil
+			} else {
+				v, ok := val.(string)
+				if !ok {
+					return nil, errors.New("episode_group 必须为字符串")
+				}
+				egTrim := strings.TrimSpace(v)
+				s.EpisodeGroup = &egTrim
+			}
+		}
 	}
-	if v, ok := safePatch["keyword"].(string); ok {
-		s.Keyword = v
-	}
-	if v, ok := safePatch["save_path"].(string); ok {
-		s.SavePath = v
-	}
+
 	if err := a.deps.SubscribeRepo.SaveSubscribe(ctx, s); err != nil {
 		return nil, err
+	}
+	// 保存后重新从数据库查询最新持久化记录，确保返回视图与 GET /api/v1/subscribe/{id} 100% 一致
+	fresh, ferr := a.deps.SubscribeRepo.GetSubscribe(ctx, id)
+	if ferr == nil && fresh != nil {
+		r := toMCPSubscribe(fresh)
+		return &r, nil
 	}
 	r := toMCPSubscribe(s)
 	return &r, nil
@@ -1561,10 +2076,70 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	if s.BestVersion {
 		bv = 1
 	}
+	bvf := 0
+	if s.BestVersionFull {
+		bvf = 1
+	}
+	iv := 0
+	if s.IncludeVariants {
+		iv = 1
+	}
+	simdb := 0
+	if s.SearchIMDBID {
+		simdb = 1
+	}
+	var eg string
+	if s.EpisodeGroup != nil {
+		eg = *s.EpisodeGroup
+	}
+	var mediaSource, mediaID string
+	switch {
+	case s.TMDBID > 0:
+		mediaSource = "themoviedb"
+		mediaID = strconv.Itoa(s.TMDBID)
+	case s.DoubanID != "":
+		mediaSource = "douban"
+		mediaID = s.DoubanID
+	case s.BangumiID > 0:
+		mediaSource = "bangumi"
+		mediaID = strconv.Itoa(s.BangumiID)
+	}
 	return mcp.SubscribeRecord{
-		ID: s.ID, Name: s.Name, Year: s.Year, Type: string(s.Type), TMDBID: s.TMDBID,
-		Season: &se, State: s.State, TotalEpisode: s.TotalEpisode, LackEpisode: s.LackEpisode,
-		Username: s.Username, SavePath: s.SavePath, BestVersion: bv, LastUpdate: s.LastUpdate,
+		ID:                  s.ID,
+		Name:                s.Name,
+		Year:                s.Year,
+		Type:                string(s.Type),
+		Season:              &se,
+		TMDBID:              s.TMDBID,
+		DoubanID:            s.DoubanID,
+		BangumiID:           s.BangumiID,
+		IMDBID:              s.IMDBID,
+		MediaSource:         mediaSource,
+		MediaID:             mediaID,
+		SearchIMDBID:        simdb,
+		Username:            s.Username,
+		State:               s.State,
+		TotalEpisode:        s.TotalEpisode,
+		StartEpisode:        s.StartEpisode,
+		LackEpisode:         s.LackEpisode,
+		BestVersion:         bv,
+		BestVersionFull:     bvf,
+		IncludeVariants:     iv,
+		IncludeVariantTypes: s.IncludeVariantTypes,
+		Quality:             s.Quality,
+		Resolution:          s.Resolution,
+		Effect:              s.Effect,
+		Include:             s.Include,
+		Exclude:             s.Exclude,
+		FilterGroups:        s.FilterGroups,
+		Sites:               s.Sites,
+		SavePath:            s.SavePath,
+		Downloader:          s.Downloader,
+		CustomWords:         s.CustomWords,
+		Keyword:             s.Keyword,
+		EpisodeGroup:        eg,
+		MediaCategory:       s.MediaCategory,
+		LastUpdate:          s.LastUpdate,
 	}
 }
 
@@ -1906,7 +2481,7 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 	return opts
 }
 
-// LoadStructuredFilterProfiles 从数据库 systemconfig 加载全部三层过滤洗版规则组。
+// LoadStructuredFilterProfiles 从数据库 systemconfig 加载全部三层过滤洗版规则组（兼容 JSON 字符串与局部损坏条目容错）。
 func LoadStructuredFilterProfiles(ctx context.Context, database *db.DB) []domain.StructuredFilterProfile {
 	if database == nil {
 		return nil
@@ -1915,18 +2490,36 @@ func LoadStructuredFilterProfiles(ctx context.Context, database *db.DB) []domain
 	if err != nil || !ok || raw == nil {
 		return nil
 	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
+	var b []byte
+	if s, isStr := raw.(string); isStr {
+		if strings.TrimSpace(s) == "" {
+			return nil
+		}
+		b = []byte(s)
+	} else {
+		b, err = json.Marshal(raw)
+		if err != nil {
+			return nil
+		}
 	}
 	var profiles []domain.StructuredFilterProfile
-	if err := json.Unmarshal(b, &profiles); err != nil {
+	if err := json.Unmarshal(b, &profiles); err == nil {
+		return profiles
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(b, &rawItems); err != nil {
 		return nil
+	}
+	for _, item := range rawItems {
+		var p domain.StructuredFilterProfile
+		if json.Unmarshal(item, &p) == nil && strings.TrimSpace(p.Name) != "" {
+			profiles = append(profiles, p)
+		}
 	}
 	return profiles
 }
 
-// LoadCustomFilterRules 从数据库 systemconfig 加载全部可复用自定义原子规则。
+// LoadCustomFilterRules 从数据库 systemconfig 加载全部可复用自定义原子规则（兼容 JSON 字符串与局部损坏条目容错）。
 func LoadCustomFilterRules(ctx context.Context, database *db.DB) []domain.CustomFilterRule {
 	if database == nil {
 		return nil
@@ -1935,13 +2528,31 @@ func LoadCustomFilterRules(ctx context.Context, database *db.DB) []domain.Custom
 	if err != nil || !ok || raw == nil {
 		return nil
 	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
+	var b []byte
+	if s, isStr := raw.(string); isStr {
+		if strings.TrimSpace(s) == "" {
+			return nil
+		}
+		b = []byte(s)
+	} else {
+		b, err = json.Marshal(raw)
+		if err != nil {
+			return nil
+		}
 	}
 	var rules []domain.CustomFilterRule
-	if err := json.Unmarshal(b, &rules); err != nil {
+	if err := json.Unmarshal(b, &rules); err == nil {
+		return rules
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(b, &rawItems); err != nil {
 		return nil
+	}
+	for _, item := range rawItems {
+		var r domain.CustomFilterRule
+		if json.Unmarshal(item, &r) == nil && (strings.TrimSpace(r.ID) != "" || strings.TrimSpace(r.Name) != "") {
+			rules = append(rules, r)
+		}
 	}
 	return rules
 }

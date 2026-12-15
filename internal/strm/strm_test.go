@@ -586,3 +586,190 @@ func TestGeneratorSyncCleanSkipsOnListErrorAndSharedRoot(t *testing.T) {
 		t.Fatalf("共享根下映射 2 的 movieB.strm 不应被映射 1 误删: %v", err)
 	}
 }
+
+func TestBug040_LightweightHeaderRejectsNonVideoAndFakeGPrefix(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store := NewMemoryStore()
+	prober := NewMediaInfoProber(store, nil)
+	prober.MediaInfoBin = ""
+	prober.FFprobeBin = ""
+
+	// 1. 21 字节 ASCII 伪装的 .mkv 必须探测失败，不得兜底返回 mkv + hevc
+	fakeMKV := filepath.Join(tmpDir, "fake_text.mkv")
+	if err := os.WriteFile(fakeMKV, []byte("not-a-real-video-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec1 := &domain.StrmRecord{
+		StorageSlug:  "u115",
+		PickCode:     "pc_fake_1",
+		MediaRelPath: "电影/伪装文本.mkv",
+		CloudPath:    "/media/电影/伪装文本.mkv",
+		FileSize:     21,
+	}
+	if info, _, err := prober.ProbeLocalAndPersist(ctx, fakeMKV, rec1, ""); err == nil || info != nil {
+		t.Fatalf("非视频伪装 .mkv 应返回探测错误，实际 info=%+v err=%v", info, err)
+	}
+
+	// 2. 首字节恰好是 'G' (0x47) 的纯英文文本（如 "GET /index.html HTTP/1.1"）绝不能误判为 MPEG-TS 视频
+	fakeTS := filepath.Join(tmpDir, "fake_http_get.mkv")
+	if err := os.WriteFile(fakeTS, []byte("GET /index.html HTTP/1.1\r\nHost: example.com\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := &domain.StrmRecord{
+		StorageSlug:  "u115",
+		PickCode:     "pc_fake_ts",
+		MediaRelPath: "电影/G开头文本.mkv",
+		CloudPath:    "/media/电影/G开头文本.mkv",
+		FileSize:     45,
+	}
+	if info, _, err := prober.ProbeLocalAndPersist(ctx, fakeTS, rec2, ""); err == nil || info != nil {
+		t.Fatalf("首字节 'G' 的纯文本不应被误判为 TS 视频，实际 info=%+v err=%v", info, err)
+	}
+
+	// 3. 云端回填探测非视频内容时，必须标记 ProbeStatus="failed"，绝不能标记为 "ready"
+	fakeCDN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("GET /corrupted_text_payload_not_ts"))
+	}))
+	defer fakeCDN.Close()
+	prober.CloudResolver = &mockCloudResolver{
+		fn: func(_ context.Context, _ domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+			return &domain.CloudDirectLink{URL: fakeCDN.URL, FileSize: 34}, nil
+		},
+	}
+	if _, err := prober.BackfillCloudMediaInfo(ctx, rec2); err == nil {
+		t.Fatalf("云端回填伪装文件应返回错误")
+	}
+	stored, err := store.GetStrmMediaInfo(ctx, "u115", MediaKeyForRecord(rec2))
+	if err != nil || stored == nil || stored.ProbeStatus != "failed" {
+		t.Fatalf("探测失败后应持久化 ProbeStatus=failed，实际 stored=%+v err=%v", stored, err)
+	}
+
+	// 4. 真实双同步字节 MPEG-TS 头（0x47 ... offset 188 = 0x47）、AVI 头、FLV 头均能正确识别且不虚构 hevc
+	tsBuf := make([]byte, 200)
+	tsBuf[0] = 0x47
+	tsBuf[1] = 0x40
+	tsBuf[188] = 0x47
+	tsFile := filepath.Join(tmpDir, "real.ts")
+	if err := os.WriteFile(tsFile, tsBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tsInfo, err := probeLightweightHeader(tsFile, int64(len(tsBuf)))
+	if err != nil || tsInfo.Container != "ts" || tsInfo.Streams[0].Codec == "hevc" {
+		t.Fatalf("真实 MPEG-TS 魔数识别异常: info=%+v err=%v", tsInfo, err)
+	}
+
+	aviFile := filepath.Join(tmpDir, "real.avi")
+	if err := os.WriteFile(aviFile, []byte("RIFF\x10\x00\x00\x00AVI LIST"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if aviInfo, err := probeLightweightHeader(aviFile, 16); err != nil || aviInfo.Container != "avi" {
+		t.Fatalf("真实 AVI 魔数识别异常: info=%+v err=%v", aviInfo, err)
+	}
+
+	flvFile := filepath.Join(tmpDir, "real.flv")
+	if err := os.WriteFile(flvFile, []byte{'F', 'L', 'V', 0x01, 0x05, 0x00, 0x00, 0x00, 0x09}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if flvInfo, err := probeLightweightHeader(flvFile, 9); err != nil || flvInfo.Container != "flv" {
+		t.Fatalf("真实 FLV 魔数识别异常: info=%+v err=%v", flvInfo, err)
+	}
+}
+
+func TestBug033AndBug010_WriterGeneratorPathGuardAndSafeDeleteBounds(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	cfgDir := filepath.Join(tmpRoot, "config")
+	defaultStrmRoot := filepath.Join(cfgDir, "strm")
+	outsideDir := filepath.Join(cfgDir, "bt-strm-probe")
+	if err := os.MkdirAll(defaultStrmRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewMemoryStore()
+	writer := NewWriter(WriterConfig{
+		Projector: domain.PathProjector{
+			CloudRoot: "/media",
+			StrmRoot:  defaultStrmRoot,
+		},
+		RedirectBaseURL: "http://127.0.0.1:3801/redirect",
+		ProtectedDirs:   []string{cfgDir},
+		ProtectedFiles:  []string{filepath.Join(cfgDir, "user.db")},
+		Store:           store,
+	})
+
+	rel, err := domain.NewMediaRelPath("电影/测试片 (2025).mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认合法的 <ConfigDir>/strm 正常放行写入
+	okRes, err := writer.WriteAtomic(ctx, WriteInput{
+		MediaRelPath: rel,
+		StorageSlug:  "u115",
+		PickCode:     "pc_ok",
+	})
+	if err != nil || !strings.HasPrefix(okRes.StrmPath, defaultStrmRoot) {
+		t.Fatalf("合法默认 StrmRoot 应允许写入，实际 res=%+v err=%v", okRes, err)
+	}
+
+	// 2. 尝试向 <ConfigDir>、<ConfigDir>/bt-strm-probe、/etc、相对路径或含 .. 路径写入必须拒绝
+	badTargets := []string{
+		filepath.Join(cfgDir, "evil.strm"),
+		filepath.Join(outsideDir, "evil.strm"),
+		"/etc/evil.strm",
+		"relative/evil.strm",
+		defaultStrmRoot + "/../evil.strm",
+	}
+	for _, bt := range badTargets {
+		if _, err := writer.WriteAtomic(ctx, WriteInput{
+			MediaRelPath:   rel,
+			TargetStrmPath: bt,
+			StorageSlug:    "u115",
+			PickCode:       "pc_bad",
+		}); err == nil {
+			t.Fatalf("非法 TargetStrmPath %q 必须被拦截拒绝", bt)
+		}
+	}
+
+	// 3. Generator 对非法 StrmDir（如 <ConfigDir> 或 <ConfigDir>/bt-strm-probe 或 /etc）必须拒绝扫描落盘
+	gen := NewGenerator(writer, store, func(_ context.Context, _, _, _ string) ([]CloudEntry, error) {
+		return []CloudEntry{{FileID: "f1", Name: "a.mkv", Path: "/media/a.mkv", PickCode: "pc1", Size: 100}}, nil
+	}, func(_ context.Context, _, _ string) (string, error) { return "cid1", nil }, nil, nil)
+
+	for _, badDir := range []string{cfgDir, outsideDir, "/etc/strm", "rel_strm", defaultStrmRoot + "/.."} {
+		st, gerr := gen.RunSync(ctx, GenerateRequest{
+			Mode: GenerateModeIncremental,
+			Mappings: []SyncMapping{
+				{ID: "bad", StorageSlug: "u115", CloudDir: "/media", StrmDir: badDir, Enabled: true},
+			},
+		})
+		if gerr == nil && st.Errors == 0 {
+			t.Fatalf("Generator 传入非法 StrmDir %q 应报错拦截", badDir)
+		}
+	}
+
+	// 4. SafeDeleteStrm 越界拒绝，且 cleanupEmptyParentDirs 绝不越过 stopRoot 删除父目录
+	outsideStrm := filepath.Join(outsideDir, "probe.strm")
+	if err := os.WriteFile(outsideStrm, []byte("http://x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.SafeDeleteStrm(ctx, outsideStrm); err == nil {
+		t.Fatalf("SafeDeleteStrm 必须拒绝删除 StrmRoot 之外的 .strm 文件")
+	}
+	if _, err := os.Stat(outsideStrm); err != nil {
+		t.Fatalf("越界 .strm 文件不得被删除: %v", err)
+	}
+
+	// 删除 defaultStrmRoot 下唯一子目录中的 .strm 后，子目录被清理但 defaultStrmRoot 本身及其父目录 cfgDir 必须完好存在
+	if err := writer.SafeDeleteStrm(ctx, okRes.StrmPath); err != nil {
+		t.Fatalf("删除合法 StrmRoot 内的 .strm 应成功: %v", err)
+	}
+	if _, err := os.Stat(defaultStrmRoot); err != nil {
+		t.Fatalf("stopRoot (%s) 本身绝不能被 cleanupEmptyParentDirs 删除: %v", defaultStrmRoot, err)
+	}
+}

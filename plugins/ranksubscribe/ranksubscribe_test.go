@@ -663,3 +663,63 @@ func TestLibraryGuardFailClosedPartialSkipBudgetAndDryRun(t *testing.T) {
 		t.Fatalf("超出单次上限应记 filtered 暂停下单，实际=%+v", byTitle["电影D"])
 	}
 }
+
+func TestSaveConfigRejectsNegativeBudgetAndInvalidCron(t *testing.T) {
+	ctx := context.Background()
+	host := newMockUDSHost(t)
+	p := NewPlugin()
+	initCfg := DefaultConfig()
+	if _, err := p.Init(ctx, host.hostClient, pluginsdk.InitRequest{Config: initCfg.toConfigMap()}); err != nil {
+		t.Fatalf("Init 失败: %v", err)
+	}
+
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{"negative_max_subscribe_per_run", `{"global":{"max_subscribe_per_run":-5}}`},
+		{"negative_history_retention", `{"global":{"history_retention":-1}}`},
+		{"bogus_source_cron", `{"sources":{"douban":{"enabled":true,"cron":"bogus"}}}`},
+		{"six_field_source_cron", `{"sources":{"maoyan":{"enabled":false,"cron":"0 0 8 * * *"}}}`},
+		{"empty_cron_on_enabled_source", `{"sources":{"bangumi":{"enabled":true,"cron":""}}}`},
+		{"unknown_source_id", `{"sources":{"evil_src":{"enabled":true,"cron":"0 8 * * *"}}}`},
+		{"negative_rule_limit", `{"sources":{"douban":{"cron":"0 8 * * *","rules":[{"id":"r1","limit":-10}]}}}`},
+		{"negative_rule_min_vote", `{"sources":{"douban":{"cron":"0 8 * * *","rules":[{"id":"r1","min_vote":-1}]}}}`},
+		{"out_of_range_rule_min_vote", `{"sources":{"douban":{"cron":"0 8 * * *","rules":[{"id":"r1","min_vote":11}]}}}`},
+		{"negative_sleep_sec", `{"sources":{"douban":{"cron":"0 8 * * *","sleep_min_sec":-2}}}`},
+	}
+
+	for _, tc := range badPayloads {
+		resp := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+			Action: "/config",
+			Method: http.MethodPost,
+			Body:   []byte(tc.body),
+		})
+		if resp == nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("[%s] 非法配置 POST /config 必须返回 HTTP 400，实际 resp=%+v", tc.name, resp)
+		}
+		if p.getConfig().Global.MaxSubscribePerRun != initCfg.Global.MaxSubscribePerRun ||
+			p.getConfig().Sources[SourceDouban].Cron != initCfg.Sources[SourceDouban].Cron {
+			t.Fatalf("[%s] 非法配置被拒后严禁覆盖内存配置", tc.name)
+		}
+		host.mu.Lock()
+		savedLen := len(host.cfg)
+		host.mu.Unlock()
+		if savedLen != 0 {
+			t.Fatalf("[%s] 非法配置严禁调用宿主 ConfigSave 落盘", tc.name)
+		}
+	}
+
+	// 合法配置正常返回 200 并持久化
+	okResp := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Action: "/config",
+		Method: http.MethodPost,
+		Body:   []byte(`{"global":{"max_subscribe_per_run":5},"sources":{"douban":{"enabled":false,"cron":"30 7 * * 1-5"}}}`),
+	})
+	if okResp == nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("合法配置 POST /config 应返回 200，实际 %+v", okResp)
+	}
+	if p.getConfig().Global.MaxSubscribePerRun != 5 || p.getConfig().Sources[SourceDouban].Cron != "30 7 * * 1-5" {
+		t.Fatalf("合法配置未生效: %+v", p.getConfig())
+	}
+}

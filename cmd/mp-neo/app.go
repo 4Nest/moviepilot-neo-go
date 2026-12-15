@@ -436,18 +436,18 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				}
 				return nil
 			}
-			safeRemoveStrmOnly := func(target string) {
-				if target == "" {
-					return
+			safeRemoveStrmOnly := func(target string) error {
+				if strings.TrimSpace(target) == "" {
+					return nil
 				}
 				if err := strmWriter.SafeDeleteStrm(delCtx, target); err != nil {
-					// 命中伴生文件保护或非 .strm 路径时严禁绕过护栏执行 os.Remove
-					if errors.Is(err, strm.ErrProtectedCompanion) || strm.IsProtectedCompanionPath(target) || !strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), ".strm") {
-						return
+					if os.IsNotExist(err) {
+						_ = database.DeleteStrmByPath(delCtx, target)
+						return nil
 					}
-					_ = os.Remove(target)
-					_ = database.DeleteStrmByPath(delCtx, target)
+					return err
 				}
+				return nil
 			}
 			resolveFallbackStorage := func(strmPath, cloudPath string) string {
 				if strmPath != "" {
@@ -480,7 +480,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				seenCloud := make(map[string]bool)
 				for _, item := range targets {
 					if item.StrmPath != "" {
-						safeRemoveStrmOnly(item.StrmPath)
+						if sErr := safeRemoveStrmOnly(item.StrmPath); sErr != nil && firstErr == nil {
+							firstErr = sErr
+						}
 					}
 					if deleteCloud && (item.CloudPath != "" || item.RemoteFileID != "") {
 						slug := normalizeCloudStorageSlug(item.StorageSlug)
@@ -502,15 +504,20 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return firstErr
 			}
 			if rec.StrmPath != "" {
-				safeRemoveStrmOnly(rec.StrmPath)
+				if sErr := safeRemoveStrmOnly(rec.StrmPath); sErr != nil {
+					return sErr
+				}
 			}
 			if deleteCloud && rec.CloudPath != "" {
 				return deleteCloudTarget(resolveFallbackStorage(rec.StrmPath, rec.CloudPath), rec.CloudPath, "")
 			}
+			if rec.StrmPath == "" && (!deleteCloud || rec.CloudPath == "") {
+				return errors.New("目标路径未映射到允许的本地 STRM 根目录内，请先核对路径映射后再执行删除")
+			}
 			return nil
 		},
 	}
-	webhookProc.SetSyncDeletePolicy(syncDelCfg.ToPolicy())
+	syncStrmPathGuardsAndDeletePolicy(ctx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 
 	// 11. 初始化 Neo-Warp Emby/Jellyfin 302 反代控制器（若数据库或环境变量启用则自动拉起独立端口）
 	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudLinkRouter, database, msMgr, logMgr)
@@ -554,9 +561,15 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	searchChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	uploadPol := api.LoadCloud115UploadPolicy(ctx, database)
 	transferChain := chain.NewTransferChain(chain.TransferChainDeps{
-		Projector:  projector,
-		PathMutex:  pathMutex,
-		LocalExec:  &localTransferExecutor{},
+		Projector: projector,
+		PathMutex: pathMutex,
+		LocalExec: &localTransferExecutor{
+			configDir: boot.ConfigDir,
+			dbPath:    boot.DBSQLitePath,
+			allowedSubDestDirs: func() []string {
+				return collectAllowedStrmRoots(context.Background(), database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
+			},
+		},
 		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client},
 		StrmWriter: &strmWriterAdapter{writer: strmWriter},
 		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
@@ -715,6 +728,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Storage: &workflowStorageGateway{
 			cloudClient:    cloudClient,
 			cloud139Client: cloud139Client,
+			configDir:      boot.ConfigDir,
+			dbPath:         boot.DBSQLitePath,
 		},
 		Transfer: &workflowTransferGateway{
 			database:         database,
@@ -723,6 +738,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			recognizer:       recognizer,
 			catMatcher:       catMatcher,
 			defaultMediaRoot: defaultMediaRoot,
+			configDir:        boot.ConfigDir,
+			dbPath:           boot.DBSQLitePath,
 		},
 		Superuser: boot.Superuser,
 	}
@@ -864,11 +881,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}
 	})
 
+	msSnapshotSyncer := newMediaServerSnapshotSyncer(msMgr, database, logMgr.Logger(domain.ScopeMediaServer))
+
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
+	eventUnsubs = append(eventUnsubs, msSnapshotSyncer.Close)
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
 	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
+	if bus != nil {
+		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventMediaServerRefresh, func(_ context.Context, _ domain.Event) {
+			msSnapshotSyncer.TriggerAsync(4 * time.Second)
+		}))
+	}
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
 		bus,
 		database,
@@ -886,13 +911,21 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		treeSync,
 		webhookProc,
 		apiServer,
+		boot.ConfigDir,
+		boot.DBSQLitePath,
 		defaultMediaRoot,
 		defaultStrmRoot,
 		defaultRedirectBaseURL,
 		sysLog,
 		reloadNotifiersLocked,
 		reloadMetadataLocked,
+		msSnapshotSyncer,
 	))
+
+	// 启动完成后后台异步同步一次在线媒体服快照至 mediaserveritem（带超时与优雅停机保护，不阻塞启动）
+	if msMgr != nil && len(msMgr.ListClients()) > 0 {
+		msSnapshotSyncer.TriggerAsync(0)
+	}
 
 	return &App{
 		Bootstrap:      boot,
@@ -1035,13 +1068,7 @@ func registerBuiltinSchedulerJobs(
 			host := cfgMgr.GetString(ctx, "COOKIECLOUD_HOST", "")
 			uuid := cfgMgr.GetString(ctx, "COOKIECLOUD_KEY", "")
 			pwd := cfgMgr.GetString(ctx, "COOKIECLOUD_PASSWORD", "")
-			if host == "" || uuid == "" {
-				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
-					Changed: false,
-					Summary: "未配置 CookieCloud 参数，已跳过",
-				})
-				return nil
-			}
+			enableLocal := cfgMgr.GetBool(ctx, "COOKIECLOUD_ENABLE_LOCAL", false)
 			onlyOnInvalid := true
 			if rawSN, ok, _ := database.GetConfig(ctx, "SiteNetwork"); ok {
 				if snMap, isMap := rawSN.(map[string]any); isMap {
@@ -1050,7 +1077,21 @@ func registerBuiltinSchedulerJobs(
 							onlyOnInvalid = b
 						}
 					}
+					if !enableLocal {
+						if v, has := snMap["cookiecloud_enable_local"]; has {
+							if b, ok2 := parseFlexBool(v); ok2 {
+								enableLocal = b
+							}
+						}
+					}
 				}
+			}
+			if (!enableLocal && host == "") || uuid == "" || pwd == "" {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置 CookieCloud 参数，已跳过",
+				})
+				return nil
 			}
 			if rawFlag, ok := cfgMgr.GetRuntimeEnv(ctx, "COOKIECLOUD_ONLY_ON_INVALID"); ok && rawFlag != nil {
 				if b, ok2 := parseFlexBool(rawFlag); ok2 {
@@ -1061,8 +1102,16 @@ func registerBuiltinSchedulerJobs(
 			if rawBL, ok := cfgMgr.GetRuntimeEnv(ctx, "COOKIECLOUD_BLACKLIST"); ok && rawBL != nil {
 				blacklist = extractStringSlice(rawBL)
 			}
+			localCCDir := "./config/cookies"
+			if cfgMgr.Bootstrap != nil && strings.TrimSpace(cfgMgr.Bootstrap.ConfigDir) != "" {
+				localCCDir = filepath.Join(strings.TrimSpace(cfgMgr.Bootstrap.ConfigDir), "cookies")
+			}
 			rep, err := siteChain.SyncCookieCloudWithOptions(ctx, indexer.CookieCloudConfig{
-				ServerURL: host, UUID: uuid, Password: pwd,
+				ServerURL:   host,
+				UUID:        uuid,
+				Password:    pwd,
+				EnableLocal: enableLocal,
+				LocalDir:    localCCDir,
 			}, chain.CookieCloudSyncOptions{
 				Blacklist:     blacklist,
 				OnlyOnInvalid: onlyOnInvalid,
@@ -1534,6 +1583,31 @@ func registerBuiltinSchedulerJobs(
 		}
 	}
 	_ = sched.RegisterBuiltins(handlers, overrides)
+	if msTrig, err := scheduler.NewIntervalTrigger(30*time.Minute, 0); err == nil {
+		_ = sched.Register(scheduler.JobConfig{
+			ID:       "mediaserver_sync",
+			Name:     "媒体库快照同步",
+			Provider: "[系统]",
+			LogScope: string(domain.ScopeMediaServer),
+			Trigger:  msTrig,
+			Fn: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+				if msMgr == nil || database == nil || len(msMgr.ListClients()) == 0 {
+					scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+						Changed: false,
+						Summary: "未配置启用的媒体服务器，已跳过本次快照同步",
+					})
+					return nil
+				}
+				synced := syncAllMediaServersToDB(ctx, msMgr, database, nil)
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: synced > 0,
+					Summary: fmt.Sprintf("已同步媒体服务器条目快照 %d 条", synced),
+					Metrics: map[string]any{"count": synced},
+				})
+				return nil
+			},
+		})
+	}
 }
 
 // applyLogRotateSizeFromConfig 读取 LOG_MAX_FILE_SIZE（MB）并热应用到 NeoLog 管理器。
@@ -2899,6 +2973,7 @@ func bindConfigHotReload(
 	treeSync *cloud115.TreeSynchronizer,
 	webhookProc *mediaserver.WebhookProcessor,
 	apiServer *api.Server,
+	configDir, dbPath string,
 	defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL string,
 	sysLog interface {
 		InfoContext(context.Context, string, ...any)
@@ -2906,6 +2981,7 @@ func bindConfigHotReload(
 	},
 	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
 	reloadMetadataFn func(context.Context),
+	msSnapshotSyncer *mediaServerSnapshotSyncer,
 ) func() {
 	if bus == nil {
 		return func() {}
@@ -2927,6 +3003,9 @@ func bindConfigHotReload(
 				loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
 			case "MediaServers":
 				loadMediaServersFromDB(ctx, database, msMgr, sysLog)
+				if msSnapshotSyncer != nil && msMgr != nil && len(msMgr.ListClients()) > 0 {
+					msSnapshotSyncer.TriggerAsync(0)
+				}
 			case "Notifications", "NotificationSwitchs":
 				reloadNotifiers = true
 			case "PROXY_HOST", "Env:PROXY_HOST":
@@ -2948,13 +3027,11 @@ func bindConfigHotReload(
 				if database != nil {
 					localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 					applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
-					if webhookProc != nil {
-						webhookProc.SetSyncDeletePolicy(api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy())
-					}
+					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 				}
 			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled":
 				if database != nil && webhookProc != nil {
-					webhookProc.SetSyncDeletePolicy(api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy())
+					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 				}
 			}
 		}
@@ -4071,14 +4148,43 @@ func (g *workflowMediaGateway) fetchMediaByCatalogPath(ctx context.Context, rawP
 type workflowStorageGateway struct {
 	cloudClient    *cloud115.Client
 	cloud139Client *cloud139.Client
+	configDir      string
+	dbPath         string
 }
 
 var _ workflow.StorageGateway = (*workflowStorageGateway)(nil)
 
+func (g *workflowStorageGateway) pathGuardOpts(mustExist bool) domain.PathGuardOptions {
+	var opts domain.PathGuardOptions
+	opts.MustExist = mustExist
+	if g != nil {
+		if cfg := strings.TrimSpace(g.configDir); cfg != "" {
+			opts.ProtectedDirs = []string{cfg}
+		}
+		if dbp := strings.TrimSpace(g.dbPath); dbp != "" {
+			opts.ProtectedFiles = []string{dbp}
+		}
+	}
+	return opts
+}
+
+func (g *workflowStorageGateway) validateLocalPath(rawPath string, mustExist bool) (string, error) {
+	opts := g.pathGuardOpts(mustExist)
+	clean, status, msg := domain.ValidateSafeLocalPath(rawPath, opts)
+	if status != domain.PathStatusOK {
+		return "", fmt.Errorf("工作流存储本地路径安全校验未通过(%s): %s", rawPath, msg)
+	}
+	return clean, nil
+}
+
 func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPath string) (*workflow.FileItem, error) {
 	st := normalizeCloudStorageSlug(storage)
 	if st == "" || st == "local" {
-		info, err := os.Stat(dirPath)
+		cleanPath, guardErr := g.validateLocalPath(dirPath, true)
+		if guardErr != nil {
+			return nil, guardErr
+		}
+		info, err := os.Stat(cleanPath)
 		if err != nil {
 			return nil, err
 		}
@@ -4091,7 +4197,7 @@ func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPa
 		return &workflow.FileItem{
 			Storage:   "local",
 			Type:      typ,
-			Path:      dirPath,
+			Path:      cleanPath,
 			Name:      name,
 			Basename:  strings.TrimSuffix(name, filepath.Ext(name)),
 			Extension: ext,
@@ -4145,21 +4251,32 @@ func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPa
 func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.FileItem, recursive bool) ([]workflow.FileItem, error) {
 	st := normalizeCloudStorageSlug(item.Storage)
 	if st == "" || st == "local" {
+		cleanRoot, guardErr := g.validateLocalPath(item.Path, true)
+		if guardErr != nil {
+			return nil, guardErr
+		}
+		guardOpts := g.pathGuardOpts(false)
 		var out []workflow.FileItem
-		err := filepath.WalkDir(item.Path, func(p string, d fs.DirEntry, err error) error {
+		err := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if p == item.Path {
+			if p == cleanRoot {
 				return nil
 			}
 			if d.IsDir() {
+				if domain.IsBlockedSensitivePath(p, guardOpts) {
+					return filepath.SkipDir
+				}
 				if !recursive {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if _, stCode, _ := domain.ValidateSafeLocalPath(p, guardOpts); stCode != domain.PathStatusOK {
 				return nil
 			}
 			info, _ := d.Info()
@@ -4260,7 +4377,11 @@ func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.Fi
 func (g *workflowStorageGateway) Exists(ctx context.Context, item workflow.FileItem) (bool, error) {
 	st := normalizeCloudStorageSlug(item.Storage)
 	if st == "" || st == "local" {
-		_, err := os.Stat(item.Path)
+		cleanPath, guardErr := g.validateLocalPath(item.Path, false)
+		if guardErr != nil {
+			return false, guardErr
+		}
+		_, err := os.Stat(cleanPath)
 		if err == nil {
 			return true, nil
 		}
@@ -4287,13 +4408,37 @@ type workflowTransferGateway struct {
 	recognizer       domain.MediaRecognizer
 	catMatcher       *metainfo.CategoryMatcher
 	defaultMediaRoot string
+	configDir        string
+	dbPath           string
 }
 
 var _ workflow.TransferGateway = (*workflowTransferGateway)(nil)
 
-func (g *workflowTransferGateway) IsTransferred(ctx context.Context, filePath, _ string) (bool, error) {
+func (g *workflowTransferGateway) pathGuardOpts(mustExist bool) domain.PathGuardOptions {
+	var opts domain.PathGuardOptions
+	opts.MustExist = mustExist
+	if g != nil {
+		if cfg := strings.TrimSpace(g.configDir); cfg != "" {
+			opts.ProtectedDirs = []string{cfg}
+		}
+		if dbp := strings.TrimSpace(g.dbPath); dbp != "" {
+			opts.ProtectedFiles = []string{dbp}
+		}
+	}
+	return opts
+}
+
+func (g *workflowTransferGateway) IsTransferred(ctx context.Context, filePath, storage string) (bool, error) {
 	if g.database == nil || strings.TrimSpace(filePath) == "" {
 		return false, nil
+	}
+	st := normalizeCloudStorageSlug(storage)
+	if st == "" || st == "local" {
+		clean, status, msg := domain.ValidateSafeLocalPath(filePath, g.pathGuardOpts(false))
+		if status != domain.PathStatusOK {
+			return false, fmt.Errorf("工作流本地路径安全校验未通过(%s): %s", filePath, msg)
+		}
+		filePath = clean
 	}
 	var cnt int
 	err := g.database.QueryRow(ctx, `SELECT COUNT(1) FROM transferhistory WHERE src = ? AND status = ?`, filePath, true).Scan(&cnt)
@@ -4310,6 +4455,13 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	srcStorage := strings.ToLower(strings.TrimSpace(item.Storage))
 	if srcStorage == "" {
 		srcStorage = "local"
+	}
+	if srcStorage == "local" {
+		cleanSrc, status, msg := domain.ValidateSafeLocalPath(item.Path, g.pathGuardOpts(true))
+		if status != domain.PathStatusOK {
+			return fmt.Errorf("工作流整理源路径安全校验未通过(%s): %s", item.Path, msg)
+		}
+		item.Path = cleanSrc
 	}
 	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), true)
 	if err != nil && media == nil {
@@ -4357,6 +4509,24 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 			FileSize:        item.Size,
 		}, fmt.Sprintf("工作流整理路径校验失败：%v", relErr))
 		return relErr
+	}
+	if dirPol.DestStorage == "" || strings.EqualFold(dirPol.DestStorage, "local") {
+		dstGuard := g.pathGuardOpts(false)
+		cleanDestRoot, rStatus, rMsg := domain.ValidateSafeLocalPath(dirPol.DestRoot, dstGuard)
+		if rStatus != domain.PathStatusOK || domain.IsProtectedOrAncestorPath(cleanDestRoot, dstGuard) {
+			if rMsg == "" {
+				rMsg = "禁止将文件整理写入受保护的系统或配置目录"
+			}
+			return fmt.Errorf("工作流整理目标目录安全校验未通过(%s): %s", dirPol.DestRoot, rMsg)
+		}
+		dirPol.DestRoot = cleanDestRoot
+		finalLocalDest := filepath.Join(cleanDestRoot, filepath.FromSlash(rel.String()))
+		if _, fStatus, fMsg := domain.ValidateSafeLocalPath(finalLocalDest, dstGuard); fStatus != domain.PathStatusOK || domain.IsProtectedOrAncestorPath(finalLocalDest, dstGuard) {
+			if fMsg == "" {
+				fMsg = "禁止将文件整理写入受保护的系统或配置目录"
+			}
+			return fmt.Errorf("工作流整理目标文件路径安全校验未通过(%s): %s", finalLocalDest, fMsg)
+		}
 	}
 	season := 0
 	hasSeason := false
@@ -4529,4 +4699,187 @@ func extractWebhookEventPayload(payload any) (mediaserver.WebhookEvent, bool) {
 		}
 	}
 	return mediaserver.WebhookEvent{}, false
+}
+
+func nonEmptyStrings(vals ...string) []string {
+	var out []string
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isValidAllowedStrmRoot(candidate, configDir, dbPath, defaultStrmRoot string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || domain.HasDotDotSegment(trimmed) {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+		return false
+	}
+	var allowedDefault []string
+	if ds := strings.TrimSpace(defaultStrmRoot); ds != "" && !domain.HasDotDotSegment(ds) && filepath.IsAbs(filepath.Clean(ds)) {
+		allowedDefault = []string{filepath.Clean(ds)}
+	}
+	opts := domain.PathGuardOptions{
+		ProtectedDirs:   nonEmptyStrings(configDir),
+		ProtectedFiles:  nonEmptyStrings(dbPath),
+		AllowedSubtrees: allowedDefault,
+	}
+	validClean, status, _ := domain.ValidateSafeLocalPath(clean, opts)
+	if status != domain.PathStatusOK {
+		return false
+	}
+	return !domain.IsProtectedOrAncestorPath(validClean, opts)
+}
+
+func collectAllowedStrmRoots(ctx context.Context, database *db.DB, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL string) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(cand string) {
+		if !isValidAllowedStrmRoot(cand, configDir, dbPath, defaultStrmRoot) {
+			return
+		}
+		clean := filepath.Clean(strings.TrimSpace(cand))
+		if !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	add(defaultStrmRoot)
+	if database != nil {
+		rtCfg := api.LoadStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+		add(rtCfg.StrmOutputDir)
+		for _, mp := range rtCfg.EffectiveMappings {
+			if mp.Enabled {
+				add(mp.StrmDir)
+			}
+		}
+	}
+	return roots
+}
+
+func syncStrmPathGuardsAndDeletePolicy(
+	ctx context.Context,
+	database *db.DB,
+	configDir, dbPath string,
+	defaultStrmRoot, defaultRedirectBaseURL string,
+	strmWriter *strm.Writer,
+	webhookProc *mediaserver.WebhookProcessor,
+) {
+	allowedRoots := collectAllowedStrmRoots(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL)
+	if strmWriter != nil {
+		strmWriter.SetPathGuard(allowedRoots, nonEmptyStrings(configDir), nonEmptyStrings(dbPath))
+	}
+	if webhookProc != nil && database != nil {
+		pol := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy()
+		pol.AllowedStrmRoots = allowedRoots
+		webhookProc.SetSyncDeletePolicy(pol)
+	}
+}
+
+type mediaServerSnapshotSyncer struct {
+	msMgr    *mediaserver.Manager
+	database *db.DB
+	logger   *slog.Logger
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	running bool
+	pending bool
+	closed  bool
+	stopCtx context.Context
+	stopFn  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+func newMediaServerSnapshotSyncer(msMgr *mediaserver.Manager, database *db.DB, logger *slog.Logger) *mediaServerSnapshotSyncer {
+	stopCtx, stopFn := context.WithCancel(context.Background())
+	return &mediaServerSnapshotSyncer{
+		msMgr:    msMgr,
+		database: database,
+		logger:   logger,
+		stopCtx:  stopCtx,
+		stopFn:   stopFn,
+	}
+}
+
+func (s *mediaServerSnapshotSyncer) TriggerAsync(delay time.Duration) {
+	if s == nil || s.msMgr == nil || s.database == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if delay > 0 {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		s.timer = time.AfterFunc(delay, func() {
+			s.TriggerAsync(0)
+		})
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	if s.running {
+		s.pending = true
+		return
+	}
+	s.running = true
+	s.wg.Add(1)
+	go s.runWorker()
+}
+
+func (s *mediaServerSnapshotSyncer) runWorker() {
+	defer s.wg.Done()
+	for {
+		if s.stopCtx.Err() != nil {
+			s.mu.Lock()
+			s.running = false
+			s.pending = false
+			s.mu.Unlock()
+			return
+		}
+		if len(s.msMgr.ListClients()) > 0 {
+			syncCtx, cancel := context.WithTimeout(s.stopCtx, 90*time.Second)
+			_ = syncAllMediaServersToDB(syncCtx, s.msMgr, s.database, s.logger)
+			cancel()
+		}
+		s.mu.Lock()
+		if !s.pending || s.closed {
+			s.running = false
+			s.pending = false
+			s.mu.Unlock()
+			return
+		}
+		s.pending = false
+		s.mu.Unlock()
+	}
+}
+
+func (s *mediaServerSnapshotSyncer) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.stopFn()
+	s.mu.Unlock()
+	s.wg.Wait()
 }

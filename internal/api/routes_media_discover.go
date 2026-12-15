@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -216,6 +215,9 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 	mtype := domain.NormalizeMediaType(rawType)
 	if rawType == "media" || rawType == "all" {
 		mtype = domain.MediaTypeUnknown
+	} else if rawType != "" && mtype == domain.MediaTypeUnknown {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
 	}
 	if source != "" && s.deps.Metadata != nil {
 		items, err := s.deps.Metadata.SearchBySource(ctx, source, title, mtype, page)
@@ -239,9 +241,20 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	mediaID := strings.TrimSpace(r.PathValue("mediaid"))
-	mtype := domain.NormalizeMediaType(r.URL.Query().Get("type_name"))
+	rawTypeName := strings.TrimSpace(r.URL.Query().Get("type_name"))
+	rawType := strings.TrimSpace(r.URL.Query().Get("type"))
+	if rawTypeName != "" && domain.NormalizeMediaType(rawTypeName) == domain.MediaTypeUnknown {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
+	}
+	if rawType != "" && !strings.EqualFold(rawType, "all") && !strings.EqualFold(rawType, "media") &&
+		domain.NormalizeMediaType(rawType) == domain.MediaTypeUnknown {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
+	}
+	mtype := domain.NormalizeMediaType(rawTypeName)
 	if mtype == domain.MediaTypeUnknown {
-		mtype = domain.NormalizeMediaType(r.URL.Query().Get("type"))
+		mtype = domain.NormalizeMediaType(rawType)
 	}
 	if s.deps.Metadata == nil {
 		writeDetailError(w, http.StatusNotFound, "元数据服务未初始化")
@@ -387,31 +400,7 @@ func (s *Server) categoryYAMLPath() string {
 }
 
 func (s *Server) handleMediaCategoryConfig(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var cfg metainfo.CategoryConfig
-	if s.deps.CategoryMatcher != nil {
-		cfg = s.deps.CategoryMatcher.Config()
-	}
-	if len(cfg.Movie) == 0 && len(cfg.TV) == 0 {
-		rawContent := ""
-		if s.deps.DB != nil {
-			if raw, ok, _ := s.deps.DB.GetConfig(ctx, "CategoryYAML"); ok {
-				if str, ok := raw.(string); ok {
-					rawContent = str
-				}
-			}
-		}
-		if rawContent == "" {
-			if b, err := os.ReadFile(s.categoryYAMLPath()); err == nil {
-				rawContent = string(b)
-			}
-		}
-		if rawContent != "" {
-			if parsed, err := metainfo.ParseCategoryYAML(rawContent); err == nil {
-				cfg = parsed
-			}
-		}
-	}
+	_, cfg := s.readCategoryRawYAML(r.Context())
 	movieMap := make(map[string]any, len(cfg.Movie))
 	movieOrder := make([]string, 0, len(cfg.Movie))
 	for _, item := range cfg.Movie {
@@ -442,18 +431,7 @@ func (s *Server) handleMediaCategoryConfig(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleMediaCategoryRaw(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	content := ""
-	if raw, ok, _ := s.deps.DB.GetConfig(ctx, "CategoryYAML"); ok {
-		if str, ok := raw.(string); ok {
-			content = str
-		}
-	}
-	if content == "" {
-		if b, err := os.ReadFile(s.categoryYAMLPath()); err == nil {
-			content = string(b)
-		}
-	}
+	content, _ := s.readCategoryRawYAML(r.Context())
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data:    map[string]any{"content": content},
@@ -468,17 +446,10 @@ func (s *Server) handleMediaCategorySaveRaw(w http.ResponseWriter, r *http.Reque
 		writeDetailError(w, http.StatusBadRequest, "请求体无效")
 		return
 	}
-	if s.deps.CategoryMatcher != nil {
-		if err := s.deps.CategoryMatcher.SaveRawYAML(req.Content); err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "二级分类 YAML 校验失败: " + err.Error()})
-			return
-		}
-	}
-	if err := s.deps.DB.SetConfig(r.Context(), "CategoryYAML", req.Content); err != nil {
-		writeDetailError(w, http.StatusInternalServerError, "保存二级分类配置失败")
+	if err := s.saveCategoryRawYAML(r.Context(), req.Content); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "二级分类 YAML 校验失败: "+err.Error())
 		return
 	}
-	_ = os.WriteFile(s.categoryYAMLPath(), []byte(req.Content), 0o644)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "category.yaml 已保存并实时热生效"})
 }
 
@@ -741,9 +712,25 @@ func (s *Server) handleTMDBSeasons(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res.Media.Seasons)
 }
 
+func parseStrictTMDBMediaType(raw string) (domain.MediaType, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return domain.MediaTypeUnknown, false
+	}
+	mtype := domain.NormalizeMediaType(trimmed)
+	if mtype != domain.MediaTypeMovie && mtype != domain.MediaTypeTV {
+		return domain.MediaTypeUnknown, false
+	}
+	return mtype, true
+}
+
 func (s *Server) handleTMDBCredits(w http.ResponseWriter, r *http.Request) {
+	mtype, ok := parseStrictTMDBMediaType(r.PathValue("type"))
+	if !ok {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
+	}
 	tmdbID, _ := strconv.Atoi(r.PathValue("tmdbid"))
-	mtype := domain.NormalizeMediaType(r.PathValue("type"))
 	if tmdbID <= 0 || s.deps.Metadata == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -757,8 +744,12 @@ func (s *Server) handleTMDBCredits(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTMDBRecommend(w http.ResponseWriter, r *http.Request) {
+	mtype, ok := parseStrictTMDBMediaType(r.PathValue("type"))
+	if !ok {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
+	}
 	tmdbID, _ := strconv.Atoi(r.PathValue("tmdbid"))
-	mtype := domain.NormalizeMediaType(r.PathValue("type"))
 	page := parseIntQuery(r, "page", 1)
 	if tmdbID <= 0 || s.deps.Metadata == nil {
 		writeJSON(w, http.StatusOK, []any{})
@@ -773,8 +764,12 @@ func (s *Server) handleTMDBRecommend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTMDBSimilar(w http.ResponseWriter, r *http.Request) {
+	mtype, ok := parseStrictTMDBMediaType(r.PathValue("type"))
+	if !ok {
+		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
+		return
+	}
 	tmdbID, _ := strconv.Atoi(r.PathValue("tmdbid"))
-	mtype := domain.NormalizeMediaType(r.PathValue("type"))
 	page := parseIntQuery(r, "page", 1)
 	if tmdbID <= 0 || s.deps.Metadata == nil {
 		writeJSON(w, http.StatusOK, []any{})

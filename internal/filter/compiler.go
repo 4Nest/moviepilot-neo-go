@@ -1016,9 +1016,17 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 		cloned := make([]string, 0, len(ordered)+len(parts))
 		cloned = append(cloned, ordered...)
 		for _, part := range parts {
-			if s := strings.TrimSpace(part); s != "" {
-				cloned = append(cloned, s)
+			s := strings.TrimSpace(part)
+			if s == "" {
+				continue
 			}
+			isDefAlias := strings.EqualFold(s, "default") || s == "默认" || s == "默认 4K 洗版" || s == "默认4K洗版"
+			if !isDefAlias {
+				if _, exists := snap.profiles[s]; !exists {
+					return nil, nil, false
+				}
+			}
+			cloned = append(cloned, s)
 		}
 		ordered = cloned
 		trimmed = ""
@@ -1509,9 +1517,13 @@ func evaluateCompiledL1(
 	for i := range l1.excludePatterns {
 		pat := &l1.excludePatterns[i]
 		if pat.err != nil {
-			continue
+			return reject("l1_exclude_regex_invalid", "排除正则安全拦截", pat.err.Error())
 		}
-		if matched, err := pat.matcher.MatchString(ctx.combined); err == nil && matched {
+		matched, err := pat.matcher.MatchString(ctx.combined)
+		if err != nil {
+			return reject("l1_exclude_regex_invalid", "排除正则安全拦截", err.Error())
+		}
+		if matched {
 			return reject("l1_exclude_regex", "排除正则命中", "命中 L1 排除正则: "+pat.raw)
 		}
 	}

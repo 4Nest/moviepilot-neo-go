@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
@@ -190,6 +191,11 @@ func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*Registr
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("无效的插件源 URL: %q", src.URL)
 	}
+	if m.shouldEnforceExternalSSRF() {
+		if err := validateExternalFetchURL(ctx, src.URL); err != nil {
+			return nil, fmt.Errorf("插件源 URL 未通过安全校验: %w", err)
+		}
+	}
 	if src.ID == "" {
 		// 按 host + path 末段生成简洁 ID
 		base := strings.TrimSuffix(filepath.Base(parsed.Path), ".json")
@@ -269,6 +275,11 @@ func (m *Manager) SetDownloadProxy(ctx context.Context, proxyPrefix string) erro
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("无效的下载加速代理前缀: %q", clean)
 		}
+		if m.shouldEnforceExternalSSRF() {
+			if err := validateExternalFetchURL(ctx, clean); err != nil {
+				return fmt.Errorf("下载加速代理地址未通过安全校验: %w", err)
+			}
+		}
 		if !strings.HasSuffix(clean, "/") {
 			clean += "/"
 		}
@@ -294,11 +305,18 @@ func sanitizeRegistryID(raw string) string {
 
 // ---------------- 索引拉取（直连优先，失败才回退代理并标注）与 ed25519 验签 ----------------
 
+func (m *Manager) shouldEnforceExternalSSRF() bool {
+	return !m.cfg.AllowLocalRegistryForTest && m.cfg.HTTPClient == nil
+}
+
 func (m *Manager) httpClient() *http.Client {
 	if m.cfg.HTTPClient != nil {
 		return m.cfg.HTTPClient
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	if m.cfg.AllowLocalRegistryForTest {
+		return &http.Client{Timeout: 30 * time.Second}
+	}
+	return newSSRFSafeHTTPClient(30 * time.Second)
 }
 
 func applyDownloadProxy(proxyPrefix, rawURL string) string {
@@ -309,6 +327,11 @@ func applyDownloadProxy(proxyPrefix, rawURL string) string {
 }
 
 func (m *Manager) fetchBytesDirect(ctx context.Context, targetURL string, maxSize int64) ([]byte, error) {
+	if m.shouldEnforceExternalSSRF() {
+		if err := validateExternalFetchURL(ctx, targetURL); err != nil {
+			return nil, fmt.Errorf("安全拦截: %w", err)
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
@@ -351,9 +374,19 @@ func (m *Manager) fetchRegistryBytes(ctx context.Context, targetURL, proxyPrefix
 }
 
 func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher) (*fetchedRegistry, error) {
+	isDefaultOfficial := (src.ID == officialRegistryID || src.Builtin) &&
+		normalizeRegistryURL(src.URL) == normalizeRegistryURL(DefaultOfficialRegistryURL)
+
+	usedBuiltinFallback := false
 	rawIndex, viaProxy, err := m.fetchRegistryBytes(ctx, src.URL, proxyPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("拉取插件源 %s 失败: %w", src.ID, err)
+		if isDefaultOfficial && len(builtinOfficialRegistryJSON) > 0 && len(builtinOfficialRegistrySig) > 0 {
+			rawIndex = builtinOfficialRegistryJSON
+			viaProxy = false
+			usedBuiltinFallback = true
+		} else {
+			return nil, fmt.Errorf("拉取插件源 %s 失败: %w", src.ID, err)
+		}
 	}
 
 	var idx pluginsdk.RegistryIndex
@@ -370,13 +403,30 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 
 	// 判断是否需要 ed25519 验签（official 强制使用内置公钥，命中 verified_publishers 强制使用对应作者公钥）
 	if src.ID == officialRegistryID || src.Builtin {
-		sigURL := src.URL + ".sig"
-		sigRaw, sigViaProxy, sigErr := m.fetchRegistryBytes(ctx, sigURL, proxyPrefix)
-		if sigErr != nil {
-			return nil, fmt.Errorf("官方源缺少签名文件 registry.json.sig: %w", sigErr)
-		}
-		if sigViaProxy {
-			res.fetchedViaProxy = true
+		var sigRaw []byte
+		if usedBuiltinFallback {
+			sigRaw = builtinOfficialRegistrySig
+		} else {
+			sigURL := src.URL + ".sig"
+			var sigViaProxy bool
+			var sigErr error
+			sigRaw, sigViaProxy, sigErr = m.fetchRegistryBytes(ctx, sigURL, proxyPrefix)
+			if sigErr != nil {
+				if isDefaultOfficial && len(builtinOfficialRegistryJSON) > 0 && len(builtinOfficialRegistrySig) > 0 {
+					rawIndex = builtinOfficialRegistryJSON
+					sigRaw = builtinOfficialRegistrySig
+					var fallbackIdx pluginsdk.RegistryIndex
+					if uErr := json.Unmarshal(rawIndex, &fallbackIdx); uErr != nil {
+						return nil, fmt.Errorf("解析内置官方插件源快照失败: %w", uErr)
+					}
+					res.index = &fallbackIdx
+					res.fetchedViaProxy = false
+				} else {
+					return nil, fmt.Errorf("官方源缺少签名文件 registry.json.sig: %w", sigErr)
+				}
+			} else if sigViaProxy {
+				res.fetchedViaProxy = true
+			}
 		}
 		pubKey := src.PublicKey
 		if pubKey == "" {
@@ -768,6 +818,11 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath, origFilen
 
 func (m *Manager) downloadArtifactToTemp(ctx context.Context, primaryURL, fallbackURL string) (string, error) {
 	tryDownload := func(u string) (string, error) {
+		if m.shouldEnforceExternalSSRF() {
+			if err := validateExternalFetchURL(ctx, u); err != nil {
+				return "", fmt.Errorf("安全拦截: %w", err)
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return "", err
@@ -997,13 +1052,17 @@ func (m *Manager) installExtractedArchive(
 
 // Rollback 将指定插件回滚到 <CONFIG_DIR>/plugin_backups/<id>/ 中的指定版本或最近上一版本。
 func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) (*PluginDetail, error) {
-	mp := m.findPlugin(pluginID)
-	canonicalID := strings.TrimSpace(pluginID)
-	if mp != nil {
-		canonicalID = mp.getManifest().ID
+	rawID := strings.TrimSpace(pluginID)
+	if err := ValidatePluginID(rawID); err != nil {
+		return nil, err
 	}
-	if canonicalID == "" {
-		return nil, errors.New("plugin_id 不能为空")
+	mp := m.findPlugin(rawID)
+	if mp == nil {
+		return nil, fmt.Errorf("未找到已安装插件: %s", rawID)
+	}
+	canonicalID := mp.getManifest().ID
+	if err := ValidatePluginID(canonicalID); err != nil {
+		return nil, err
 	}
 
 	lock := m.pluginInstallLock(canonicalID)
@@ -1016,6 +1075,9 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 	}
 	chosen := backups[0].Version
 	if tv := strings.TrimSpace(targetVersion); tv != "" {
+		if strings.Contains(tv, "/") || strings.Contains(tv, "\\") || domain.HasDotDotSegment(tv) || tv == "." || tv == ".." {
+			return nil, errors.New("非法的备份版本号")
+		}
 		found := false
 		for _, b := range backups {
 			if b.Version == tv {
@@ -1029,7 +1091,25 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 		}
 	}
 
-	backupPath := filepath.Join(m.backupsDir(canonicalID), chosen)
+	backupsRoot, err := filepath.Abs(filepath.Join(m.configDir(), "plugin_backups"))
+	if err != nil {
+		return nil, err
+	}
+	pluginBackupDir, err := filepath.Abs(m.backupsDir(canonicalID))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := domain.ValidatePathStrictlyUnderRoots(pluginBackupDir, backupsRoot); err != nil {
+		return nil, fmt.Errorf("插件备份目录越界拦截: %w", err)
+	}
+	backupPath, err := filepath.Abs(filepath.Join(pluginBackupDir, chosen))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := domain.ValidatePathStrictlyUnderRoots(backupPath, pluginBackupDir); err != nil {
+		return nil, fmt.Errorf("插件备份版本路径越界拦截: %w", err)
+	}
+
 	backupManifest, err := pluginsdk.LoadManifestFile(filepath.Join(backupPath, "manifest.yaml"))
 	if err != nil {
 		return nil, fmt.Errorf("备份版本 %s 的 manifest 损坏: %w", chosen, err)
@@ -1037,13 +1117,22 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 
 	_ = m.StopPlugin(ctx, canonicalID)
 
-	targetDir := filepath.Join(m.cfg.PluginsDir, canonicalID)
+	pluginsRoot, err := filepath.Abs(m.cfg.PluginsDir)
+	if err != nil {
+		return nil, err
+	}
+	targetDir := filepath.Join(pluginsRoot, canonicalID)
 	if mp != nil {
 		mp.mu.RLock()
 		if mp.dir != "" {
-			targetDir = mp.dir
+			if absMPDir, aErr := filepath.Abs(mp.dir); aErr == nil {
+				targetDir = absMPDir
+			}
 		}
 		mp.mu.RUnlock()
+	}
+	if _, err := domain.ValidatePathStrictlyUnderRoots(targetDir, pluginsRoot); err != nil {
+		return nil, fmt.Errorf("插件目标目录越界拦截: %w", err)
 	}
 
 	// 将当前版本移出至临时回退点以保证失败可恢复
@@ -1103,6 +1192,9 @@ func (m *Manager) FindWorkflowRefs(ctx context.Context, pluginID string) ([]Work
 // Uninstall 卸载指定插件：先检查工作流引用、停止进程、删除插件目录与授权元数据；
 // purgeData 默认 false 保留插件 KV/Config/私有目录数据，仅显式传 true 时彻底清除。
 func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool) (*UninstallResult, error) {
+	if err := ValidatePluginID(pluginID); err != nil {
+		return nil, err
+	}
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
 		return nil, fmt.Errorf("未找到插件: %s", pluginID)
@@ -1151,7 +1243,21 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 
 // ListBackups 列出某个插件可回滚的备份版本列表（按时间倒序，最多 2 版）。
 func (m *Manager) ListBackups(pluginID string) ([]PluginBackupInfo, error) {
-	dir := m.backupsDir(pluginID)
+	cleanID := strings.TrimSpace(pluginID)
+	if err := ValidatePluginID(cleanID); err != nil {
+		return nil, err
+	}
+	backupsRoot, err := filepath.Abs(filepath.Join(m.configDir(), "plugin_backups"))
+	if err != nil {
+		return nil, err
+	}
+	dir, err := filepath.Abs(m.backupsDir(cleanID))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := domain.ValidatePathStrictlyUnderRoots(dir, backupsRoot); err != nil {
+		return nil, fmt.Errorf("插件备份目录越界拦截: %w", err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

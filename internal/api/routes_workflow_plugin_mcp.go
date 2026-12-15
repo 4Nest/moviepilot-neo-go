@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -831,6 +832,28 @@ func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, row)
 }
 
+func validateAndNormalizeWorkflowTrigger(triggerType, timer string, allowEmptyTimerDraft bool) (string, string, error) {
+	tt := strings.ToLower(strings.TrimSpace(triggerType))
+	if tt == "" {
+		tt = "manual"
+	}
+	switch tt {
+	case "timer", "event", "manual":
+	default:
+		return "", "", fmt.Errorf("无效的工作流触发类型 %q，仅支持 timer、event 或 manual", triggerType)
+	}
+	tm := strings.TrimSpace(timer)
+	if tt == "timer" && tm == "" && !allowEmptyTimerDraft {
+		return "", "", errors.New("定时工作流（trigger_type=timer）必须提供有效的 5 段 Cron 表达式")
+	}
+	if tm != "" {
+		if _, err := scheduler.ParseCron(tm, nil); err != nil {
+			return "", "", fmt.Errorf("无效的工作流 Cron 表达式 %q: %w", tm, err)
+		}
+	}
+	return tt, tm, nil
+}
+
 func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var row db.WorkflowRow
@@ -838,6 +861,13 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
 		return
 	}
+	tt, tm, verr := validateAndNormalizeWorkflowTrigger(row.TriggerType, row.Timer, false)
+	if verr != nil {
+		writeDetailError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+	row.TriggerType = tt
+	row.Timer = tm
 	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
 	row.Context = sanitizeWorkflowMap(row.Context)
 	saved, err := s.deps.DB.CreateWorkflow(ctx, &row)
@@ -873,40 +903,73 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
+	cur, cerr := s.deps.DB.GetWorkflowByID(r.Context(), id)
+	if cerr != nil || cur == nil {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
+	}
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if rerr != nil {
+		writeDetailError(w, http.StatusBadRequest, "读取工作流请求体失败")
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &rawFields); err != nil || rawFields == nil {
+		writeDetailError(w, http.StatusBadRequest, "工作流画布 JSON 无效")
+		return
+	}
 	var incoming db.WorkflowRow
-	if err := decodeJSONBody(r, &incoming); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+	if err := dec.Decode(&incoming); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "工作流画布 JSON 无效")
 		return
 	}
 	incoming.ID = id
-	if cur, cerr := s.deps.DB.GetWorkflowByID(r.Context(), id); cerr == nil && cur != nil {
-		if strings.TrimSpace(incoming.Name) == "" {
-			incoming.Name = cur.Name
+	if strings.TrimSpace(incoming.Name) == "" {
+		incoming.Name = cur.Name
+	}
+	if _, hasDesc := rawFields["description"]; !hasDesc {
+		incoming.Description = cur.Description
+	}
+	if _, hasTrigger := rawFields["trigger_type"]; !hasTrigger {
+		incoming.TriggerType = cur.TriggerType
+	}
+	_, hasTimer := rawFields["timer"]
+	if !hasTimer {
+		incoming.Timer = cur.Timer
+	}
+	if _, hasEvent := rawFields["event_type"]; !hasEvent {
+		incoming.EventType = cur.EventType
+	}
+	allowEmptyDraft := !hasTimer && strings.EqualFold(strings.TrimSpace(cur.TriggerType), "timer") && strings.TrimSpace(cur.Timer) == ""
+	tt, tm, verr := validateAndNormalizeWorkflowTrigger(incoming.TriggerType, incoming.Timer, allowEmptyDraft)
+	if verr != nil {
+		writeDetailError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+	incoming.TriggerType = tt
+	incoming.Timer = tm
+
+	if incoming.Actions == nil {
+		incoming.Actions = cur.Actions
+	} else if len(cur.Actions) > 0 {
+		incoming.Actions = preserveWorkflowActionsSecrets(cur.Actions, incoming.Actions)
+	}
+	if incoming.Flows == nil {
+		incoming.Flows = cur.Flows
+	}
+	if incoming.EventConditions == nil {
+		incoming.EventConditions = cur.EventConditions
+	} else if cur.EventConditions != nil {
+		if merged, ok := config.PreserveMaskedSecrets(cur.EventConditions, incoming.EventConditions).(map[string]any); ok {
+			incoming.EventConditions = merged
 		}
-		if strings.TrimSpace(incoming.TriggerType) == "" {
-			incoming.TriggerType = cur.TriggerType
-		}
-		if incoming.Actions == nil {
-			incoming.Actions = cur.Actions
-		} else if len(cur.Actions) > 0 {
-			incoming.Actions = preserveWorkflowActionsSecrets(cur.Actions, incoming.Actions)
-		}
-		if incoming.Flows == nil {
-			incoming.Flows = cur.Flows
-		}
-		if incoming.EventConditions == nil {
-			incoming.EventConditions = cur.EventConditions
-		} else if cur.EventConditions != nil {
-			if merged, ok := config.PreserveMaskedSecrets(cur.EventConditions, incoming.EventConditions).(map[string]any); ok {
-				incoming.EventConditions = merged
-			}
-		}
-		if incoming.ExecutionConfig == nil {
-			incoming.ExecutionConfig = cur.ExecutionConfig
-		} else if cur.ExecutionConfig != nil {
-			if merged, ok := config.PreserveMaskedSecrets(cur.ExecutionConfig, incoming.ExecutionConfig).(map[string]any); ok {
-				incoming.ExecutionConfig = merged
-			}
+	}
+	if incoming.ExecutionConfig == nil {
+		incoming.ExecutionConfig = cur.ExecutionConfig
+	} else if cur.ExecutionConfig != nil {
+		if merged, ok := config.PreserveMaskedSecrets(cur.ExecutionConfig, incoming.ExecutionConfig).(map[string]any); ok {
+			incoming.ExecutionConfig = merged
 		}
 	}
 	// 严格保护：保存画布仅更新定义列，绝不覆盖数据库既有 execution_state / run_count / last_time！
@@ -944,12 +1007,15 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	var wfName string
-	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
-		wfName = cur.Name
+	cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id)
+	if cerr != nil || cur == nil {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
 	}
+	wfName := cur.Name
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
-	if err := s.deps.DB.DeleteWorkflow(ctx, id); err != nil {
+	deleted, err := s.deps.DB.DeleteWorkflowChecked(ctx, id)
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "删除工作流失败",
 				"wf_id", id,
@@ -960,6 +1026,10 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "删除工作流失败")
+		return
+	}
+	if !deleted {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
 	if s.deps.Logs != nil {
@@ -980,11 +1050,14 @@ func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	var wfName string
-	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
-		wfName = cur.Name
+	cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id)
+	if cerr != nil || cur == nil {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
 	}
-	if err := s.deps.DB.UpdateWorkflowStateOnly(ctx, id, "W"); err != nil {
+	wfName := cur.Name
+	updated, err := s.deps.DB.UpdateWorkflowStateOnlyChecked(ctx, id, "W")
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "启动工作流失败",
 				"wf_id", id,
@@ -995,6 +1068,10 @@ func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "启用工作流失败")
+		return
+	}
+	if !updated {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
 	s.syncWorkflowTriggerByID(ctx, id)
@@ -1016,11 +1093,14 @@ func (s *Server) handlePauseWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	var wfName string
-	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
-		wfName = cur.Name
+	cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id)
+	if cerr != nil || cur == nil {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
 	}
-	if err := s.deps.DB.UpdateWorkflowStateOnly(ctx, id, "P"); err != nil {
+	wfName := cur.Name
+	updated, err := s.deps.DB.UpdateWorkflowStateOnlyChecked(ctx, id, "P")
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "暂停工作流失败",
 				"wf_id", id,
@@ -1031,6 +1111,10 @@ func (s *Server) handlePauseWorkflow(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "暂停工作流失败")
+		return
+	}
+	if !updated {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
@@ -1052,10 +1136,12 @@ func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	var wfName string
-	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
-		wfName = cur.Name
+	cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id)
+	if cerr != nil || cur == nil {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
 	}
+	wfName := cur.Name
 	if err := s.deps.DB.UpdateWorkflowRuntimeState(ctx, id, "W", "", "", 0, map[string]any{}, map[string]any{}); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "重置工作流状态失败",
@@ -1170,6 +1256,47 @@ func (s *Server) handleSimulateWorkflow(w http.ResponseWriter, r *http.Request) 
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "推演请求参数无效")
 		return
+	}
+	if req.WorkflowID < 0 {
+		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
+		return
+	}
+	if req.WorkflowID > 0 {
+		if s.deps.DB == nil {
+			writeDetailError(w, http.StatusNotFound, "工作流不存在")
+			return
+		}
+		row, err := s.deps.DB.GetWorkflowByID(r.Context(), req.WorkflowID)
+		if err != nil || row == nil {
+			writeDetailError(w, http.StatusNotFound, "工作流不存在")
+			return
+		}
+		wf, derr := decodeWorkflowFromRow(row)
+		if derr != nil || wf == nil {
+			writeDetailError(w, http.StatusInternalServerError, "解析工作流节点定义失败")
+			return
+		}
+		if len(req.Actions) == 0 {
+			req.Actions = wf.Actions
+			if len(req.Flows) == 0 {
+				req.Flows = wf.Flows
+			}
+		}
+		if req.TriggerType == "" {
+			req.TriggerType = row.TriggerType
+		}
+		if req.EventType == "" {
+			req.EventType = row.EventType
+		}
+		if req.EventConditions == nil {
+			req.EventConditions = row.EventConditions
+		}
+		if req.ExecutionConfig == nil {
+			req.ExecutionConfig = wf.ExecutionConfig
+		}
+		if req.ExecutionState == nil {
+			req.ExecutionState = wf.ExecutionState
+		}
 	}
 	resp := s.deps.WorkflowSim.Simulate(r.Context(), req)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: resp})
@@ -1385,13 +1512,29 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
 	var req struct {
-		Name          string `json:"name"`
-		ExpiresInDays int    `json:"expires_in_days,omitempty"`
-		ExpiresDays   int    `json:"expires_days,omitempty"`
+		Name          string    `json:"name"`
+		Scopes        *[]string `json:"scopes,omitempty"`
+		ExpiresInDays int       `json:"expires_in_days,omitempty"`
+		ExpiresDays   int       `json:"expires_days,omitempty"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return
+	}
+	var scopes []string
+	if req.Scopes == nil {
+		if p.User.IsSuperuser {
+			scopes = append([]string(nil), mcp.AllScopes...)
+		} else {
+			scopes = append([]string(nil), mcp.DefaultUserScopes...)
+		}
+	} else {
+		normalized, serr := mcp.ValidateAndNormalizeScopes(*req.Scopes, p.User.IsSuperuser)
+		if serr != nil {
+			writeDetailError(w, http.StatusBadRequest, serr.Error())
+			return
+		}
+		scopes = normalized
 	}
 	if req.ExpiresInDays <= 0 && req.ExpiresDays > 0 {
 		req.ExpiresInDays = req.ExpiresDays
@@ -1418,6 +1561,7 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		KeyHash:       keyHash,
 		KeyPrefix:     keyPrefix,
 		Name:          name,
+		Scopes:        scopes,
 		ExpiresAt:     exp,
 	})
 	if err != nil {
@@ -1440,6 +1584,7 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 			"key_id", saved.KeyID,
 			"key_prefix", saved.KeyPrefix,
 			"name", saved.Name,
+			"scopes", strings.Join(saved.Scopes, ","),
 			"expires_in_days", req.ExpiresInDays,
 			"expires_at", expiresAtStr,
 			"actor", p.User.Name,
@@ -1451,6 +1596,7 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		"key_id":     saved.KeyID,
 		"key_prefix": saved.KeyPrefix,
 		"name":       saved.Name,
+		"scopes":     saved.Scopes,
 		"created_at": saved.CreatedAt,
 		"expires_at": saved.ExpiresAt,
 		"api_key":    plaintext,

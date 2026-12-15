@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -22,6 +24,7 @@ func (s *Server) registerSubscribeRoutes() {
 	s.mux.HandleFunc("POST /api/v1/subscribe/{$}", s.RequireUser(s.handleAddSubscribe))
 	s.mux.HandleFunc("PUT /api/v1/subscribe", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("PUT /api/v1/subscribe/{$}", s.RequireUser(s.handleUpdateSubscribe))
+	s.mux.HandleFunc("PUT /api/v1/subscribe/{id}", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("GET /api/v1/subscribe/refresh", s.RequireUser(s.handleSubscribeRefresh))
 	s.mux.HandleFunc("GET /api/v1/subscribe/calendar", s.RequireUser(s.handleSubscribeCalendar))
 	s.mux.HandleFunc("GET /api/v1/subscribe/popular", s.RequireUser(s.handleSubscribePopular))
@@ -323,6 +326,22 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 	}
 
 	var manualTotalEp *bool
+	if rawYear, hasYear := raw["year"]; hasYear && rawYear != nil {
+		switch yv := rawYear.(type) {
+		case float64:
+			if yv > 0 {
+				raw["year"] = strconv.Itoa(int(yv))
+			} else {
+				raw["year"] = ""
+			}
+		case int:
+			if yv > 0 {
+				raw["year"] = strconv.Itoa(yv)
+			} else {
+				raw["year"] = ""
+			}
+		}
+	}
 	for _, field := range subscribeBoolFields {
 		if val, exists := raw[field]; exists {
 			if b, ok := coerceFlexBool(val); ok {
@@ -429,6 +448,250 @@ func decodeSubscribeRecord(r *http.Request) (chain.SubscribeRecord, error) {
 	return rec, err
 }
 
+func isCloudStorageSavePath(rawSavePath, targetStorage string) (string, bool) {
+	ts := strings.ToLower(strings.TrimSpace(targetStorage))
+	s := strings.TrimSpace(rawSavePath)
+	for _, pref := range []string{"u115:", "115:", "u139:", "139:"} {
+		if len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
+			return strings.TrimSpace(s[len(pref):]), true
+		}
+	}
+	if ts == "u115" || ts == "115" || ts == "u139" || ts == "139" {
+		return s, true
+	}
+	return s, false
+}
+
+func (s *Server) isKnownDownloaderName(ctx context.Context, name string) bool {
+	want := strings.TrimSpace(name)
+	if want == "" {
+		return true
+	}
+	if s.deps.Downloader != nil {
+		if _, ok := s.deps.Downloader.GetConfig(want); ok {
+			return true
+		}
+		for _, n := range s.deps.Downloader.ListNames() {
+			if strings.EqualFold(strings.TrimSpace(n), want) {
+				return true
+			}
+		}
+	}
+	if s.deps.DB != nil {
+		for _, item := range s.loadConfigMapSlice(ctx, "Downloaders") {
+			if strings.EqualFold(stringVal(item, "name", ""), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) isKnownFilterProfileName(ctx context.Context, name string) bool {
+	want := strings.TrimSpace(name)
+	if want == "" {
+		return true
+	}
+	if strings.EqualFold(want, "default") || want == "默认" || want == "默认 4K 洗版" || want == "默认4K洗版" {
+		return true
+	}
+	if s.deps.FilterEngine != nil {
+		if _, ok := s.deps.FilterEngine.GetProfile(want); ok {
+			return true
+		}
+		for _, p := range s.deps.FilterEngine.ListProfiles() {
+			if strings.EqualFold(strings.TrimSpace(p.Name), want) {
+				return true
+			}
+		}
+	}
+	if s.deps.DB != nil {
+		for _, p := range LoadStructuredFilterProfiles(ctx, s.deps.DB) {
+			if strings.EqualFold(strings.TrimSpace(p.Name), want) {
+				return true
+			}
+		}
+		for _, legacyKey := range []string{"FilterRuleGroups", "UserFilterRuleGroups"} {
+			for _, item := range s.loadConfigMapSlice(ctx, legacyKey) {
+				if strings.EqualFold(stringVal(item, "name", ""), want) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) validateSingleSubscribeSavePath(rawSavePath, targetStorage string) (string, int, string) {
+	trimmed := stripLocalStoragePrefix(rawSavePath)
+	if trimmed == "" {
+		return "", 0, ""
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", http.StatusBadRequest, "保存路径包含非法字符"
+	}
+	if cloudPath, isCloud := isCloudStorageSavePath(trimmed, targetStorage); isCloud {
+		if cloudPath == "" || !strings.HasPrefix(cloudPath, "/") {
+			return "", http.StatusBadRequest, "保存路径必须为以 / 开头的绝对路径"
+		}
+		if domain.HasDotDotSegment(cloudPath) {
+			return "", http.StatusBadRequest, "非法保存路径：禁止包含 '..' 路径穿越"
+		}
+		return trimmed, 0, ""
+	}
+	if domain.HasDotDotSegment(trimmed) {
+		return "", http.StatusBadRequest, "非法保存路径：禁止包含 '..' 路径穿越"
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", http.StatusBadRequest, "保存路径必须为以 / 开头的绝对路径"
+	}
+	cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
+	cleanPath, status, msg := domain.ValidateSafeLocalPath(trimmed, domain.PathGuardOptions{
+		ProtectedDirs:  cfgDirs,
+		ProtectedFiles: dbFiles,
+	})
+	if status != domain.PathStatusOK {
+		return "", status, msg
+	}
+	return cleanPath, 0, ""
+}
+
+func (s *Server) validateSubscribeRelationsAndBounds(ctx context.Context, rec *chain.SubscribeRecord) (int, string) {
+	if rec == nil {
+		return http.StatusBadRequest, "订阅参数无效"
+	}
+	if rec.TMDBID < 0 {
+		return http.StatusBadRequest, "tmdbid 不能为负数"
+	}
+	if rec.BangumiID < 0 {
+		return http.StatusBadRequest, "bangumiid 不能为负数"
+	}
+	if rec.Season < 0 || rec.Season > chain.MaxSubscribeSeasonNumber {
+		return http.StatusBadRequest, fmt.Sprintf("季号超出合法范围 (0-%d)", chain.MaxSubscribeSeasonNumber)
+	}
+	if rec.StartEpisode < 0 {
+		return http.StatusBadRequest, "起始集数不能为负数"
+	}
+	if rec.TotalEpisode < 0 {
+		return http.StatusBadRequest, "总集数不能为负数"
+	}
+	if rec.LackEpisode < 0 {
+		return http.StatusBadRequest, "缺失集数不能为负数"
+	}
+
+	// 汇总待校验的站点 ID、下载器、过滤规则组与保存路径（含多版本规则）
+	var allSiteIDs []int64
+	allSiteIDs = append(allSiteIDs, rec.Sites...)
+	for _, vr := range rec.VersionRules {
+		allSiteIDs = append(allSiteIDs, vr.Sites...)
+		if vr.Settings != nil {
+			allSiteIDs = append(allSiteIDs, vr.Settings.Sites...)
+		}
+	}
+	if len(allSiteIDs) > 0 {
+		for _, sid := range allSiteIDs {
+			if sid <= 0 {
+				return http.StatusBadRequest, fmt.Sprintf("关联站点 ID 无效: %d", sid)
+			}
+		}
+		if s.deps.DB != nil {
+			sites, err := s.deps.DB.ListSites(ctx)
+			if err != nil {
+				return http.StatusInternalServerError, "校验关联站点失败"
+			}
+			validSites := make(map[int64]struct{}, len(sites))
+			for _, st := range sites {
+				validSites[st.ID] = struct{}{}
+			}
+			for _, sid := range allSiteIDs {
+				if _, ok := validSites[sid]; !ok {
+					return http.StatusBadRequest, fmt.Sprintf("关联站点 ID %d 不存在", sid)
+				}
+			}
+		}
+	}
+
+	if dl := strings.TrimSpace(rec.Downloader); dl != "" {
+		if !s.isKnownDownloaderName(ctx, dl) {
+			return http.StatusBadRequest, fmt.Sprintf("指定的下载器 %q 不存在", dl)
+		}
+	}
+	for _, vr := range rec.VersionRules {
+		if dl := strings.TrimSpace(vr.Downloader); dl != "" && !s.isKnownDownloaderName(ctx, dl) {
+			return http.StatusBadRequest, fmt.Sprintf("版本规则指定的下载器 %q 不存在", dl)
+		}
+	}
+
+	var allFilterGroups []string
+	allFilterGroups = append(allFilterGroups, rec.FilterGroups...)
+	for _, vr := range rec.VersionRules {
+		allFilterGroups = append(allFilterGroups, vr.FilterGroups...)
+		if vr.Settings != nil {
+			allFilterGroups = append(allFilterGroups, vr.Settings.FilterGroups...)
+		}
+	}
+	for _, fg := range allFilterGroups {
+		trimmedFG := strings.TrimSpace(fg)
+		if trimmedFG == "" {
+			continue
+		}
+		if !s.isKnownFilterProfileName(ctx, trimmedFG) {
+			return http.StatusBadRequest, fmt.Sprintf("过滤规则组 %q 不存在", trimmedFG)
+		}
+	}
+
+	if cleanSP, st, msg := s.validateSingleSubscribeSavePath(rec.SavePath, rec.TargetStorage); st != 0 {
+		return st, msg
+	} else if rec.SavePath != "" {
+		rec.SavePath = cleanSP
+	}
+	for i := range rec.VersionRules {
+		if vrSP := strings.TrimSpace(rec.VersionRules[i].SavePath); vrSP != "" {
+			cleanSP, st, msg := s.validateSingleSubscribeSavePath(vrSP, rec.TargetStorage)
+			if st != 0 {
+				return st, msg
+			}
+			rec.VersionRules[i].SavePath = cleanSP
+		}
+		if rec.VersionRules[i].Settings != nil && strings.TrimSpace(rec.VersionRules[i].Settings.SavePath) != "" {
+			cleanSP, st, msg := s.validateSingleSubscribeSavePath(rec.VersionRules[i].Settings.SavePath, rec.TargetStorage)
+			if st != 0 {
+				return st, msg
+			}
+			rec.VersionRules[i].Settings.SavePath = cleanSP
+		}
+	}
+	return 0, ""
+}
+
+func (s *Server) fetchAuthoritativeMediaForSubscribe(ctx context.Context, mtype domain.MediaType, tmdbID int) (*domain.MediaInfo, error) {
+	if tmdbID <= 0 {
+		return nil, errors.New("无效的 TMDBID")
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if s.deps.Metadata != nil {
+		res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+			TMDBID:    tmdbID,
+			MediaType: mtype,
+		})
+		if err == nil && res != nil && res.Media != nil && strings.TrimSpace(res.Media.Title) != "" {
+			if res.Media.TMDBID == 0 || res.Media.TMDBID == tmdbID {
+				return res.Media, nil
+			}
+		}
+	}
+	if s.deps.MediaChain != nil {
+		detail, err := s.deps.MediaChain.GetDetail(qCtx, "tmdb", strconv.Itoa(tmdbID), mtype)
+		if err == nil && detail != nil && strings.TrimSpace(detail.Title) != "" {
+			if detail.TMDBID == 0 || detail.TMDBID == tmdbID {
+				return detail, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("未查询到 TMDBID=%d (%s) 的有效媒体元数据", tmdbID, mtype)
+}
+
 func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
@@ -437,9 +700,23 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "订阅参数无效")
 		return
 	}
-	rec.Type = domain.NormalizeMediaType(string(rec.Type))
+	rawType := strings.TrimSpace(string(rec.Type))
+	normType := domain.NormalizeMediaType(rawType)
+	if rawType == "" || (normType != domain.MediaTypeMovie && normType != domain.MediaTypeTV) {
+		writeDetailError(w, http.StatusBadRequest, "订阅媒体类型无效（仅支持 电影/movie 或 电视剧/tv）")
+		return
+	}
+	rec.Type = normType
+	if rawState := strings.TrimSpace(rec.State); rawState != "" && !chain.IsValidSubscribeState(rawState) {
+		writeDetailError(w, http.StatusBadRequest, "订阅状态无效")
+		return
+	}
 	rec.State = chain.NormalizeSubscribeState(rec.State)
 	rec.SavePath = stripLocalStoragePrefix(rec.SavePath)
+	if st, msg := s.validateSubscribeRelationsAndBounds(ctx, &rec); st != 0 {
+		writeDetailError(w, st, msg)
+		return
+	}
 	if rec.Username == "" && p != nil && p.User != nil {
 		rec.Username = p.User.Name
 	}
@@ -479,6 +756,10 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 				"error", err.Error(),
 			)
 		}
+		if errors.Is(err, chain.ErrInvalidSubscribeParam) {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
@@ -501,9 +782,41 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, present, err := decodeSubscribeRecordWithMask(r)
-	if err != nil || rec.ID <= 0 {
+	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, "订阅更新参数无效")
 		return
+	}
+	if rawPathID := strings.TrimSpace(r.PathValue("id")); rawPathID != "" {
+		pathID, perr := strconv.ParseInt(rawPathID, 10, 64)
+		if perr != nil || pathID <= 0 {
+			writeDetailError(w, http.StatusBadRequest, "订阅 ID 无效")
+			return
+		}
+		if rec.ID > 0 && rec.ID != pathID {
+			writeDetailError(w, http.StatusBadRequest, "路径订阅 ID 与请求体 ID 不一致")
+			return
+		}
+		rec.ID = pathID
+	}
+	if rec.ID <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "订阅更新参数无效")
+		return
+	}
+	if present["type"] {
+		rawType := strings.TrimSpace(string(rec.Type))
+		normType := domain.NormalizeMediaType(rawType)
+		if rawType == "" || (normType != domain.MediaTypeMovie && normType != domain.MediaTypeTV) {
+			writeDetailError(w, http.StatusBadRequest, "订阅媒体类型无效（仅支持 电影/movie 或 电视剧/tv）")
+			return
+		}
+		rec.Type = normType
+	}
+	if present["state"] {
+		rawState := strings.TrimSpace(rec.State)
+		if rawState != "" && !chain.IsValidSubscribeState(rawState) {
+			writeDetailError(w, http.StatusBadRequest, "订阅状态无效")
+			return
+		}
 	}
 	if s.deps.SubscribeChain != nil {
 		unlock, lerr := s.deps.SubscribeChain.AcquireSubscribeLock(r.Context(), rec.ID)
@@ -527,9 +840,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 增量合并用户可编辑字段，严禁覆盖清空运行态字段：
+	// 增量合并用户可编辑字段，严禁覆盖清空运行态字段，也严禁通过通用 PUT 篡改订阅所属 username：
 	// DecisionSummary / CompletedEpisodes / MissingEpisodes / ExistingRelPaths /
-	// EpisodePriority / CurrentPriority / VersionProgress / LastUpdate
+	// EpisodePriority / CurrentPriority / VersionProgress / LastUpdate / Username
 	merged := *existing
 	if present["name"] && strings.TrimSpace(rec.Name) != "" {
 		merged.Name = rec.Name
@@ -543,7 +856,15 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["keyword"] {
 		merged.Keyword = rec.Keyword
 	}
+	tmdbChanged := false
 	if present["tmdbid"] {
+		if rec.TMDBID < 0 {
+			writeDetailError(w, http.StatusBadRequest, "tmdbid 不能为负数")
+			return
+		}
+		if rec.TMDBID != existing.TMDBID {
+			tmdbChanged = true
+		}
 		merged.TMDBID = rec.TMDBID
 	}
 	if present["imdbid"] {
@@ -595,11 +916,6 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["state"] && strings.TrimSpace(rec.State) != "" {
 		merged.State = chain.NormalizeSubscribeState(rec.State)
 	}
-	if present["username"] {
-		if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil && p.User.IsSuperuser {
-			merged.Username = rec.Username
-		}
-	}
 	if present["sites"] {
 		merged.Sites = rec.Sites
 	}
@@ -607,7 +923,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		merged.Downloader = rec.Downloader
 	}
 	if present["save_path"] {
-		merged.SavePath = rec.SavePath
+		merged.SavePath = stripLocalStoragePrefix(rec.SavePath)
 	}
 	if present["filter_groups"] {
 		merged.FilterGroups = rec.FilterGroups
@@ -745,6 +1061,35 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		merged.Note["manual_total_episode"] = rec.Note["manual_total_episode"]
 	}
 
+	if st, msg := s.validateSubscribeRelationsAndBounds(r.Context(), &merged); st != 0 {
+		writeDetailError(w, st, msg)
+		return
+	}
+
+	// 若请求修改了 tmdbid（且 newTMDBID > 0），强制拉取对应权威媒体元数据并同步刷新字段，防止媒体标识与海报/IMDB 错乱
+	if tmdbChanged && merged.TMDBID > 0 {
+		authMedia, merr := s.fetchAuthoritativeMediaForSubscribe(r.Context(), merged.Type, merged.TMDBID)
+		if merr != nil || authMedia == nil {
+			writeDetailError(w, http.StatusBadRequest, "无法验证新的 TMDB 媒体信息，拒绝修改 tmdbid")
+			return
+		}
+		if !present["name"] || strings.TrimSpace(rec.Name) == "" {
+			merged.Name = authMedia.Title
+		}
+		merged.Year = authMedia.Year
+		merged.IMDBID = authMedia.IMDBID
+		merged.Poster = authMedia.PosterPath
+		merged.Backdrop = authMedia.BackdropPath
+		merged.Vote = authMedia.VoteAverage
+		merged.Description = authMedia.Overview
+		if !present["doubanid"] {
+			merged.DoubanID = authMedia.DoubanID
+		}
+		if !present["media_category"] && strings.TrimSpace(authMedia.Category) != "" {
+			merged.MediaCategory = strings.TrimSpace(authMedia.Category)
+		}
+	}
+
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), &merged); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "更新订阅配置失败",
@@ -768,8 +1113,14 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	s.invalidateSubscribeCalendarCache()
-	s.enrichSubscribeViews([]*chain.SubscribeRecord{&merged})
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: merged})
+
+	// 从数据库重新读取已持久化的订阅记录构造响应，杜绝未落库字段回显造成 PUT 与 GET 不一致
+	outRec := &merged
+	if persisted, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), merged.ID); gerr == nil && persisted != nil {
+		outRec = persisted
+	}
+	s.enrichSubscribeViews([]*chain.SubscribeRecord{outRec})
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: outRec})
 }
 
 func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
@@ -783,19 +1134,26 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
 		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
-		if gerr == nil && sub != nil {
-			if !s.canManageSubscribe(r, sub) {
-				writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
-				return
-			}
-			subName = sub.Name
-			subSeason = sub.Season
+		if gerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
+			return
 		}
+		if sub == nil {
+			writeDetailError(w, http.StatusNotFound, "订阅不存在")
+			return
+		}
+		if !s.canManageSubscribe(r, sub) {
+			writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
+			return
+		}
+		subName = sub.Name
+		subSeason = sub.Season
 	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
 		writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
 		return
 	}
-	if err := s.deps.DB.DeleteSubscribeByID(ctx, id); err != nil {
+	deleted, err := s.deps.DB.DeleteSubscribeByIDChecked(ctx, id)
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "删除订阅失败",
 				"sub_id", id,
@@ -806,6 +1164,10 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "删除订阅失败")
+		return
+	}
+	if !deleted {
+		writeDetailError(w, http.StatusNotFound, "订阅不存在")
 		return
 	}
 	if s.deps.SubscribeChain != nil {
@@ -845,24 +1207,36 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusBadRequest, "缺少 state 参数")
 		return
 	}
+	if !chain.IsValidSubscribeState(state) {
+		writeDetailError(w, http.StatusBadRequest, "无效的订阅状态参数")
+		return
+	}
 	state = chain.NormalizeSubscribeState(state)
 	var subName, prevState string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
-		if sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id); gerr == nil && sub != nil {
-			if !s.canManageSubscribe(r, sub) {
-				writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
-				return
-			}
-			subName = sub.Name
-			subSeason = sub.Season
-			prevState = sub.State
+		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+		if gerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
+			return
 		}
+		if sub == nil {
+			writeDetailError(w, http.StatusNotFound, "订阅不存在")
+			return
+		}
+		if !s.canManageSubscribe(r, sub) {
+			writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
+			return
+		}
+		subName = sub.Name
+		subSeason = sub.Season
+		prevState = sub.State
 	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
 		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
 		return
 	}
-	if err := s.deps.DB.UpdateSubscribeState(ctx, id, state); err != nil {
+	updated, err := s.deps.DB.UpdateSubscribeStateChecked(ctx, id, state)
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "切换订阅状态失败",
 				"sub_id", id,
@@ -874,6 +1248,10 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅状态失败")
+		return
+	}
+	if !updated {
+		writeDetailError(w, http.StatusNotFound, "订阅不存在")
 		return
 	}
 	if s.deps.Logs != nil {
@@ -1508,7 +1886,8 @@ func (s *Server) handleDeleteSubscribeHistory(w http.ResponseWriter, r *http.Req
 		writeDetailError(w, http.StatusBadRequest, "订阅历史 ID 无效")
 		return
 	}
-	if err := s.deps.DB.DeleteSubscribeHistory(ctx, id); err != nil {
+	deleted, err := s.deps.DB.DeleteSubscribeHistoryChecked(ctx, id)
+	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "删除订阅历史失败",
 				"history_id", id,
@@ -1517,6 +1896,10 @@ func (s *Server) handleDeleteSubscribeHistory(w http.ResponseWriter, r *http.Req
 			)
 		}
 		writeDetailError(w, http.StatusInternalServerError, "删除订阅历史失败")
+		return
+	}
+	if !deleted {
+		writeDetailError(w, http.StatusNotFound, "订阅历史不存在")
 		return
 	}
 	if s.deps.Logs != nil {

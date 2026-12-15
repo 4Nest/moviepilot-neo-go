@@ -16,23 +16,51 @@ import (
 
 // ==================== McpApiKey (个人 mpm_ 令牌持久化) ====================
 
+var DefaultMcpScopes = []string{"read", "subscribe", "download", "admin"}
+
+func encodeMcpScopes(scopes []string) string {
+	if len(scopes) == 0 {
+		b, _ := json.Marshal(DefaultMcpScopes)
+		return string(b)
+	}
+	b, err := json.Marshal(scopes)
+	if err != nil {
+		b, _ = json.Marshal(DefaultMcpScopes)
+	}
+	return string(b)
+}
+
+func decodeMcpScopes(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return append([]string(nil), DefaultMcpScopes...)
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil || len(out) == 0 {
+		return append([]string(nil), DefaultMcpScopes...)
+	}
+	return out
+}
+
 // CreateMcpApiKey 创建个人 MCP 令牌记录（仅保存 SHA-256 哈希与前缀，严禁存明文）。
 func (d *DB) CreateMcpApiKey(ctx context.Context, k *McpApiKey) (*McpApiKey, error) {
 	if k.CreatedAt.IsZero() {
 		k.CreatedAt = time.Now().UTC()
 	}
+	scopesJSON := encodeMcpScopes(k.Scopes)
+	k.Scopes = decodeMcpScopes(scopesJSON)
 	if d.Dialect == DialectPostgres {
 		err := d.QueryRowWrite(ctx,
-			`INSERT INTO mcpapikey (user_id, owner_identity, key_id, key_hash, key_prefix, name, created_at, expires_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			k.UserID, k.OwnerIdentity, k.KeyID, k.KeyHash, k.KeyPrefix, k.Name, k.CreatedAt, k.ExpiresAt,
+			`INSERT INTO mcpapikey (user_id, owner_identity, key_id, key_hash, key_prefix, name, scopes, created_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			k.UserID, k.OwnerIdentity, k.KeyID, k.KeyHash, k.KeyPrefix, k.Name, scopesJSON, k.CreatedAt, k.ExpiresAt,
 		).Scan(&k.ID)
 		return k, err
 	}
 	res, err := d.Exec(ctx,
-		`INSERT INTO mcpapikey (user_id, owner_identity, key_id, key_hash, key_prefix, name, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		k.UserID, k.OwnerIdentity, k.KeyID, k.KeyHash, k.KeyPrefix, k.Name, k.CreatedAt, k.ExpiresAt,
+		`INSERT INTO mcpapikey (user_id, owner_identity, key_id, key_hash, key_prefix, name, scopes, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		k.UserID, k.OwnerIdentity, k.KeyID, k.KeyHash, k.KeyPrefix, k.Name, scopesJSON, k.CreatedAt, k.ExpiresAt,
 	)
 	if err != nil {
 		return nil, err
@@ -43,7 +71,7 @@ func (d *DB) CreateMcpApiKey(ctx context.Context, k *McpApiKey) (*McpApiKey, err
 
 // ListMcpApiKeysByUser 按用户 ID（及可选 owner_identity）列出个人 MCP 令牌。
 func (d *DB) ListMcpApiKeysByUser(ctx context.Context, userID int64, ownerIdentity string) ([]McpApiKey, error) {
-	q := `SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, created_at, expires_at, last_used_at
+	q := `SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, COALESCE(scopes,''), created_at, expires_at, last_used_at
 		  FROM mcpapikey WHERE user_id = ?`
 	args := []any{userID}
 	if ownerIdentity != "" {
@@ -70,7 +98,7 @@ func (d *DB) ListMcpApiKeysByUser(ctx context.Context, userID int64, ownerIdenti
 // GetMcpApiKeyByHash 按 SHA-256 哈希查询个人 MCP 令牌记录。
 func (d *DB) GetMcpApiKeyByHash(ctx context.Context, keyHash string) (*McpApiKey, error) {
 	k, err := scanMcpApiKey(d.QueryRow(ctx,
-		`SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, created_at, expires_at, last_used_at
+		`SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, COALESCE(scopes,''), created_at, expires_at, last_used_at
 		 FROM mcpapikey WHERE key_hash = ? LIMIT 1`, keyHash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -81,7 +109,7 @@ func (d *DB) GetMcpApiKeyByHash(ctx context.Context, keyHash string) (*McpApiKey
 // ListAllMcpApiKeys 供超级管理员列出全部个人 MCP 令牌元数据（严禁含明文）。
 func (d *DB) ListAllMcpApiKeys(ctx context.Context) ([]McpApiKey, error) {
 	rows, err := d.Query(ctx,
-		`SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, created_at, expires_at, last_used_at
+		`SELECT id, user_id, owner_identity, key_id, key_hash, key_prefix, name, COALESCE(scopes,''), created_at, expires_at, last_used_at
 		 FROM mcpapikey ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
@@ -132,13 +160,15 @@ func (d *DB) TouchMcpApiKeyLastUsed(ctx context.Context, keyID string, usedAt ti
 
 func scanMcpApiKey(row interface{ Scan(...any) error }) (*McpApiKey, error) {
 	var k McpApiKey
+	var rawScopes string
 	var expiresAt, lastUsedAt sql.NullTime
 	if err := row.Scan(
 		&k.ID, &k.UserID, &k.OwnerIdentity, &k.KeyID, &k.KeyHash,
-		&k.KeyPrefix, &k.Name, &k.CreatedAt, &expiresAt, &lastUsedAt,
+		&k.KeyPrefix, &k.Name, &rawScopes, &k.CreatedAt, &expiresAt, &lastUsedAt,
 	); err != nil {
 		return nil, err
 	}
+	k.Scopes = decodeMcpScopes(rawScopes)
 	if expiresAt.Valid {
 		t := expiresAt.Time
 		k.ExpiresAt = &t
@@ -795,6 +825,16 @@ func (d *DB) DeleteTransferHistory(ctx context.Context, id int64) error {
 	return err
 }
 
+// DeleteTransferHistoryChecked 删除指定整理历史记录并返回是否实际存在并删除。
+func (d *DB) DeleteTransferHistoryChecked(ctx context.Context, id int64) (bool, error) {
+	res, err := d.Exec(ctx, `DELETE FROM transferhistory WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // IsCloudGuardTransferError 判断整理失败原因是否属于 115 CloudGuard 风控冷却或限流拦截。
 // 此类错误与文件损坏/识别失败不同，具备明确的风控恢复信号，允许在冷却结束后自动重新整理。
 func IsCloudGuardTransferError(errMsg string) bool {
@@ -1239,6 +1279,16 @@ func (d *DB) DeleteDownloadHistory(ctx context.Context, id int64) error {
 	return err
 }
 
+// DeleteDownloadHistoryChecked 删除单条下载历史记录并返回是否实际命中。
+func (d *DB) DeleteDownloadHistoryChecked(ctx context.Context, id int64) (bool, error) {
+	res, err := d.Exec(ctx, `DELETE FROM downloadhistory WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // ==================== Workflow (100% 保留 @vue-flow / React Flow JSON 与 execution_state) ====================
 
 // WorkflowRow 对应存量 workflow 表。
@@ -1449,6 +1499,15 @@ func (d *DB) UpdateWorkflowStateOnly(ctx context.Context, id int64, state string
 	return err
 }
 
+func (d *DB) UpdateWorkflowStateOnlyChecked(ctx context.Context, id int64, state string) (bool, error) {
+	res, err := d.Exec(ctx, `UPDATE workflow SET state = ? WHERE id = ?`, state, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // UpdateWorkflowProgress 仅更新工作流运行状态与当前节点名称，避免运行中反复改写巨型 execution_state。
 // UpdateWorkflowProgress 更新工作流当前执行节点进度；若 state 为空则仅更新未建索引的 current_action 以保留 PostgreSQL HOT Update。
 func (d *DB) UpdateWorkflowProgress(ctx context.Context, id int64, state, curAction string) error {
@@ -1463,6 +1522,15 @@ func (d *DB) UpdateWorkflowProgress(ctx context.Context, id int64, state, curAct
 func (d *DB) DeleteWorkflow(ctx context.Context, id int64) error {
 	_, err := d.Exec(ctx, `DELETE FROM workflow WHERE id = ?`, id)
 	return err
+}
+
+func (d *DB) DeleteWorkflowChecked(ctx context.Context, id int64) (bool, error) {
+	res, err := d.Exec(ctx, `DELETE FROM workflow WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // ==================== Message ====================
@@ -1955,9 +2023,27 @@ func (d *DB) DeleteSubscribeByID(ctx context.Context, id int64) error {
 	return err
 }
 
+func (d *DB) DeleteSubscribeByIDChecked(ctx context.Context, id int64) (bool, error) {
+	res, err := d.Exec(ctx, `DELETE FROM subscribe WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 func (d *DB) UpdateSubscribeState(ctx context.Context, id int64, state string) error {
 	_, err := d.Exec(ctx, `UPDATE subscribe SET state = ?, last_update = ? WHERE id = ?`, state, time.Now().Format("2006-01-02 15:04:05"), id)
 	return err
+}
+
+func (d *DB) UpdateSubscribeStateChecked(ctx context.Context, id int64, state string) (bool, error) {
+	res, err := d.Exec(ctx, `UPDATE subscribe SET state = ?, last_update = ? WHERE id = ?`, state, time.Now().Format("2006-01-02 15:04:05"), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // ListSubscribeHistory 按媒体类型分页查询订阅历史。
@@ -2007,6 +2093,15 @@ func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count
 func (d *DB) DeleteSubscribeHistory(ctx context.Context, id int64) error {
 	_, err := d.Exec(ctx, `DELETE FROM subscribehistory WHERE id = ?`, id)
 	return err
+}
+
+func (d *DB) DeleteSubscribeHistoryChecked(ctx context.Context, id int64) (bool, error) {
+	res, err := d.Exec(ctx, `DELETE FROM subscribehistory WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // UpdateUserNameCascade 供 EmbyUserManager 改名级联迁移使用（事务内原子迁移 user/subscribe/subscribehistory/userconfig）。

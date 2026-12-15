@@ -404,4 +404,59 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
   })
+
+  it('正确渲染 upload_139 与 rapid_139 移动云盘传输模式标签', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 901,
+                src: '/downloads/Fight.Club.1999.1080p.mkv',
+                src_storage: 'local',
+                dest: '/media/电影/搏击俱乐部 (1999)/搏击俱乐部 (1999).mkv',
+                dest_storage: 'u139',
+                mode: 'upload_139',
+                type: '电影',
+                title: '搏击俱乐部',
+                year: '1999',
+                status: true,
+                date: '2026-12-15 20:00:00',
+              },
+              {
+                id: 902,
+                src: '/downloads/Dune.2021.2160p.mkv',
+                src_storage: 'local',
+                dest: '/media/电影/沙丘 (2021)/沙丘 (2021).mkv',
+                dest_storage: 'u139',
+                mode: 'rapid_139',
+                type: '电影',
+                title: '沙丘',
+                year: '2021',
+                status: true,
+                date: '2026-12-15 20:05:00',
+              },
+            ],
+            total: 2,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect((await screen.findAllByText('移动云盘上传')).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText('移动云盘秒传')).length).toBeGreaterThan(0)
+
+    getSpy.mockRestore()
+  })
 })

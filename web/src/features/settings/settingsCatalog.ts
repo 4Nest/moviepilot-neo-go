@@ -60,8 +60,8 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: '站点认证、同步与网络代理',
     description: '站点用户认证状态卡（30 天离线宽限/主备切换）、CookieCloud、代理、DoH 与熔断哨兵',
     pinyin: 'zdrztbywldl cookiecloud proxy doh sentinel',
-    envKeys: ['USER_SITE_AUTH_PARAMS', 'COOKIECLOUD_HOST', 'COOKIECLOUD_KEY', 'PROXY_HOST', 'GITHUB_TOKEN'],
-    keywords: ['站点认证', '宽限', '主备站', 'CookieCloud', '代理', 'PROXY', 'DoH', '熔断', 'FlareSolverr'],
+    envKeys: ['USER_SITE_AUTH_PARAMS', 'COOKIECLOUD_ENABLE_LOCAL', 'COOKIECLOUD_HOST', 'COOKIECLOUD_KEY', 'PROXY_HOST', 'GITHUB_TOKEN'],
+    keywords: ['站点认证', '宽限', '主备站', 'CookieCloud', '内置CookieCloud', '本地CookieCloud', '代理', 'PROXY', 'DoH', '熔断', 'FlareSolverr'],
   },
 
   // 域 2：直链与反代 Neo-Warp (⑤-⑦)
@@ -267,8 +267,8 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     sectionId: 'sec-system-basic',
     title: '站点认证与 CookieCloud（站点配置）',
     subtitle: '前往站点管理 → 站点配置',
-    envKeys: ['USER_SITE_AUTH_PARAMS', 'COOKIECLOUD_HOST', 'COOKIECLOUD_KEY'],
-    keywords: ['站点认证', 'cookiecloud', '熔断', '宽限', 'zdrz'],
+    envKeys: ['USER_SITE_AUTH_PARAMS', 'COOKIECLOUD_ENABLE_LOCAL', 'COOKIECLOUD_HOST', 'COOKIECLOUD_KEY'],
+    keywords: ['站点认证', 'cookiecloud', '内置cookiecloud', '本地cookiecloud', '熔断', '宽限', 'zdrz'],
     externalPath: '/sites?tab=setting',
   },
   // 高级设置 6 子面板直达

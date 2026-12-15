@@ -94,7 +94,19 @@ const MODE_LABELS: Record<string, string> = {
   rclone_move: 'Rclone 移动',
   rapid_115: '115 秒传',
   upload_115: '115 上传',
+  rapid_139: '移动云盘秒传',
+  upload_139: '移动云盘上传',
   cloud_rename_move: '云端整理',
+}
+
+function isRapidTransferMode(mode?: string): boolean {
+  const m = (mode || '').toLowerCase()
+  return m === 'rapid_115' || m === 'rapid_139'
+}
+
+function isCloudUploadTransferMode(mode?: string): boolean {
+  const m = (mode || '').toLowerCase()
+  return m === 'upload_115' || m === 'upload_139'
 }
 
 const STORAGE_LABELS: Record<string, string> = {
@@ -1134,15 +1146,15 @@ export default function HistoryPage() {
               <span
                 className={cn(
                   'h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1',
-                  item.mode === 'rapid_115'
+                  isRapidTransferMode(item.mode)
                     ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
-                    : item.mode === 'upload_115'
+                    : isCloudUploadTransferMode(item.mode)
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                       : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                 )}
               >
-                {item.mode === 'rapid_115' && <Zap className="h-3 w-3 shrink-0" />}
-                {item.mode === 'upload_115' && <CloudUpload className="h-3 w-3 shrink-0" />}
+                {isRapidTransferMode(item.mode) && <Zap className="h-3 w-3 shrink-0" />}
+                {isCloudUploadTransferMode(item.mode) && <CloudUpload className="h-3 w-3 shrink-0" />}
                 {getModeLabel(item.mode, item.dest_storage)}
               </span>
             </div>
@@ -2478,9 +2490,9 @@ export default function HistoryPage() {
                       <Badge tone={item.status ? 'ok' : 'err'}>{item.status ? '成功' : '失败'}</Badge>
                       <Badge
                         tone={
-                          item.mode === 'rapid_115'
+                          isRapidTransferMode(item.mode)
                             ? 'info'
-                            : item.mode === 'upload_115'
+                            : isCloudUploadTransferMode(item.mode)
                               ? 'accent'
                               : 'neutral'
                         }

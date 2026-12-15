@@ -16,6 +16,38 @@ func (s *Server) currentStrmRuntimeConfig(r *http.Request) StrmRuntimeConfig {
 	return LoadStrmRuntimeConfig(r.Context(), s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
 }
 
+func (s *Server) strmOutputDirGuardOptions() domain.PathGuardOptions {
+	opts := s.localPathGuardOptions(false, false)
+	if defRoot := strings.TrimSpace(s.deps.DefaultStrmRoot); defRoot != "" && !domain.HasDotDotSegment(defRoot) {
+		cleanDef := filepath.Clean(defRoot)
+		if filepath.IsAbs(cleanDef) && cleanDef != "/" && cleanDef != "." {
+			isExactProtected := strings.EqualFold(filepath.ToSlash(cleanDef), "/config")
+			for _, pd := range opts.ProtectedDirs {
+				if strings.EqualFold(filepath.Clean(pd), cleanDef) {
+					isExactProtected = true
+					break
+				}
+			}
+			if !isExactProtected {
+				opts.AllowedSubtrees = []string{cleanDef}
+			}
+		}
+	}
+	return opts
+}
+
+func (s *Server) validateSafeStrmOutputDir(rawDir string) (string, int, string) {
+	opts := s.strmOutputDirGuardOptions()
+	clean, status, msg := domain.ValidateSafeLocalPath(rawDir, opts)
+	if status != domain.PathStatusOK {
+		return "", status, msg
+	}
+	if domain.IsProtectedOrAncestorPath(clean, opts) {
+		return "", http.StatusForbidden, "禁止将受保护的系统或配置目录及其上级目录设为 STRM 输出目录"
+	}
+	return clean, 0, ""
+}
+
 func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rtCfg := s.currentStrmRuntimeConfig(r)
@@ -121,6 +153,12 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		if strmDir == "" {
 			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
 		}
+		cleanStrmDir, status, msg := s.validateSafeStrmOutputDir(strmDir)
+		if status != 0 {
+			writeDetailError(w, status, fmt.Sprintf("非法的本地 STRM 输出目录(%s): %s", strmDir, msg))
+			return
+		}
+		strmDir = cleanStrmDir
 		name := strings.TrimSpace(m.Name)
 		if name == "" {
 			name = cDir
@@ -227,6 +265,23 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	if len(targets) == 0 {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "没有可用的云盘目录映射，请先配置整理目录或自定义监控目录"})
 		return
+	}
+	var allowedForWriter []string
+	if defRoot := strings.TrimSpace(s.deps.DefaultStrmRoot); defRoot != "" {
+		allowedForWriter = append(allowedForWriter, filepath.Clean(defRoot))
+	}
+	for i := range targets {
+		cleanStrmDir, status, msg := s.validateSafeStrmOutputDir(targets[i].StrmDir)
+		if status != 0 {
+			writeDetailError(w, status, fmt.Sprintf("非法的本地 STRM 输出目录(%s): %s", targets[i].StrmDir, msg))
+			return
+		}
+		targets[i].StrmDir = cleanStrmDir
+		allowedForWriter = append(allowedForWriter, cleanStrmDir)
+	}
+	if s.deps.StrmWriter != nil {
+		cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
+		s.deps.StrmWriter.SetPathGuard(allowedForWriter, cfgDirs, dbFiles)
 	}
 
 	genReq := strm.GenerateRequest{

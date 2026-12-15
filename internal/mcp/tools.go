@@ -37,6 +37,7 @@ var SubscribeUpdatableFields = map[string]struct{}{
 	"keyword":               {},
 	"episode_group":         {},
 	"media_category":        {},
+	"search_imdbid":         {},
 }
 
 // ErrPermissionDenied 表示当前主体无权调用目标工具/资源/提示词或访问他人数据（映射 HTTP 403 / JSON-RPC -32003）。
@@ -56,12 +57,13 @@ func permissionDenied(format string, args ...any) error {
 type toolHandler func(ctx context.Context, args map[string]any, principal *Principal) (string, error)
 
 type registeredTool struct {
-	name        string
-	description string
-	inputSchema map[string]any
-	annotations ToolAnnotations
-	adminOnly   bool
-	handler     toolHandler
+	name          string
+	description   string
+	inputSchema   map[string]any
+	annotations   ToolAnnotations
+	adminOnly     bool
+	requiredScope string
+	handler       toolHandler
 }
 
 func (s *Server) registerAllTools() {
@@ -78,9 +80,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"title"},
 			},
-			annotations: ToolAnnotations{Title: "搜索媒体", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
-			adminOnly:   false,
-			handler:     s.toolMediaSearch,
+			annotations:   ToolAnnotations{Title: "搜索媒体", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeRead,
+			handler:       s.toolMediaSearch,
 		},
 		// 2. media.recognize
 		{
@@ -95,9 +98,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"title"},
 			},
-			annotations: ToolAnnotations{Title: "识别媒体", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
-			adminOnly:   false,
-			handler:     s.toolMediaRecognize,
+			annotations:   ToolAnnotations{Title: "识别媒体", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeRead,
+			handler:       s.toolMediaRecognize,
 		},
 		// 3. media.exists
 		{
@@ -113,9 +117,10 @@ func (s *Server) registerAllTools() {
 					"server": map[string]any{"type": "string", "description": "指定媒体服务器名称，省略查询全部"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "检查媒体库库存", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   false,
-			handler:     s.toolMediaExists,
+			annotations:   ToolAnnotations{Title: "检查媒体库库存", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeRead,
+			handler:       s.toolMediaExists,
 		},
 		// 4. torrent.search
 		{
@@ -135,9 +140,10 @@ func (s *Server) registerAllTools() {
 					"limit":       map[string]any{"type": "integer", "default": 20, "minimum": 1, "maximum": 50, "description": "返回最大条数（1-50）"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "搜索站点种子", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
-			adminOnly:   true,
-			handler:     s.toolTorrentSearch,
+			annotations:   ToolAnnotations{Title: "搜索站点种子", ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolTorrentSearch,
 		},
 		// 5. subscribe.list
 		{
@@ -146,16 +152,17 @@ func (s *Server) registerAllTools() {
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"state":   map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N"}, "description": "状态过滤：R 订阅中 / P 暂停 / S 完成 / N 新建"},
+					"state":   map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "状态过滤：R 订阅中 / P 暂停 / S 完成 / N 新建 / H 待定"},
 					"type":    map[string]any{"type": "string", "enum": []string{"电影", "电视剧"}, "description": "媒体类型过滤"},
 					"keyword": map[string]any{"type": "string", "description": "按片名关键词过滤"},
 					"compact": map[string]any{"type": "boolean", "default": false, "description": "为 true 时仅返回高信噪比摘要字段，节省上下文"},
 					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "返回最大条数"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询订阅列表", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   false,
-			handler:     s.toolSubscribeList,
+			annotations:   ToolAnnotations{Title: "查询订阅列表", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeRead,
+			handler:       s.toolSubscribeList,
 		},
 		// 6. subscribe.add
 		{
@@ -165,15 +172,21 @@ func (s *Server) registerAllTools() {
 				"type": "object",
 				"properties": map[string]any{
 					"title":                 map[string]any{"type": "string", "description": "媒体标题"},
+					"name":                  map[string]any{"type": "string", "description": "媒体标题（兼容别名，与 title 二选一）"},
 					"year":                  map[string]any{"type": "string", "description": "年份"},
 					"type":                  map[string]any{"type": "string", "enum": []string{"电影", "电视剧"}, "description": "媒体类型：电影/电视剧"},
 					"season":                map[string]any{"type": "integer", "description": "季号（电视剧）"},
 					"tmdbid":                map[string]any{"type": "integer", "description": "TMDB ID"},
+					"doubanid":              map[string]any{"type": "string", "description": "豆瓣 ID"},
+					"bangumiid":             map[string]any{"type": "integer", "description": "Bangumi ID"},
+					"imdbid":                map[string]any{"type": "string", "description": "IMDB ID"},
 					"media_source":          map[string]any{"type": "string", "description": "媒体来源，如 themoviedb/douban/bangumi/anilist"},
 					"media_id":              map[string]any{"type": "string", "description": "来源对应的媒体 ID"},
 					"include_variants":      map[string]any{"type": "boolean", "description": "剧集/综艺是否开启包含衍生内容（加更/纯享/特辑等，不扣正片进度）"},
 					"include_variant_types": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "衍生类型白名单（如 ['Plus','Special','Pilot']）"},
 					"best_version":          map[string]any{"type": "boolean", "description": "是否开启洗版"},
+					"best_version_full":     map[string]any{"type": "boolean", "description": "是否开启全集洗版"},
+					"search_imdbid":         map[string]any{"type": "boolean", "description": "是否使用 IMDB ID 搜索"},
 					"quality":               map[string]any{"type": "string", "description": "质量正则"},
 					"resolution":            map[string]any{"type": "string", "description": "分辨率正则"},
 					"effect":                map[string]any{"type": "string", "description": "特效正则"},
@@ -184,6 +197,7 @@ func (s *Server) registerAllTools() {
 					"start_episode":         map[string]any{"type": "integer", "description": "起始集数"},
 					"total_episode":         map[string]any{"type": "integer", "description": "总集数"},
 					"episode_group":         map[string]any{"type": "string", "description": "TMDB 剧集组 ID"},
+					"media_category":        map[string]any{"type": "string", "description": "二级媒体分类"},
 					"save_path":             map[string]any{"type": "string", "description": "自定义保存目录"},
 					"downloader":            map[string]any{"type": "string", "description": "指定下载器名称"},
 					"custom_words":          map[string]any{"type": "string", "description": "订阅专属自定义识别词"},
@@ -191,9 +205,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"title"},
 			},
-			annotations: ToolAnnotations{Title: "添加订阅", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
-			adminOnly:   false,
-			handler:     s.toolSubscribeAdd,
+			annotations:   ToolAnnotations{Title: "添加订阅", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeSubscribe,
+			handler:       s.toolSubscribeAdd,
 		},
 		// 7. subscribe.update
 		{
@@ -203,11 +218,12 @@ func (s *Server) registerAllTools() {
 				"type": "object",
 				"properties": map[string]any{
 					"id":                    map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe.list 获取"},
-					"state":                 map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N"}, "description": "订阅状态：R 运行 / P 暂停 / S 完成"},
+					"state":                 map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "订阅状态：R 运行 / P 暂停 / S 完成 / N 新建 / H 待定"},
 					"include_variants":      map[string]any{"type": "boolean", "description": "是否包含衍生内容"},
 					"include_variant_types": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "衍生类型白名单"},
 					"best_version":          map[string]any{"type": "boolean", "description": "是否开启洗版"},
 					"best_version_full":     map[string]any{"type": "boolean", "description": "是否开启全集洗版"},
+					"search_imdbid":         map[string]any{"type": "boolean", "description": "是否使用 IMDB ID 搜索"},
 					"quality":               map[string]any{"type": "string", "description": "质量过滤正则"},
 					"resolution":            map[string]any{"type": "string", "description": "分辨率过滤正则"},
 					"effect":                map[string]any{"type": "string", "description": "特效过滤正则"},
@@ -226,9 +242,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"id"},
 			},
-			annotations: ToolAnnotations{Title: "更新订阅配置", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
-			adminOnly:   false,
-			handler:     s.toolSubscribeUpdate,
+			annotations:   ToolAnnotations{Title: "更新订阅配置", ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeSubscribe,
+			handler:       s.toolSubscribeUpdate,
 		},
 		// 8. subscribe.search
 		{
@@ -241,9 +258,10 @@ func (s *Server) registerAllTools() {
 					"force_search": map[string]any{"type": "boolean", "default": false, "description": "是否忽略缓存强制重新搜索"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "触发订阅搜索", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},
-			adminOnly:   false,
-			handler:     s.toolSubscribeSearch,
+			annotations:   ToolAnnotations{Title: "触发订阅搜索", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeSubscribe,
+			handler:       s.toolSubscribeSearch,
 		},
 		// 9. subscribe.delete
 		{
@@ -256,9 +274,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"id"},
 			},
-			annotations: ToolAnnotations{Title: "删除订阅", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
-			adminOnly:   false,
-			handler:     s.toolSubscribeDelete,
+			annotations:   ToolAnnotations{Title: "删除订阅", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true},
+			adminOnly:     false,
+			requiredScope: ScopeSubscribe,
+			handler:       s.toolSubscribeDelete,
 		},
 		// 10. download.list
 		{
@@ -270,9 +289,10 @@ func (s *Server) registerAllTools() {
 					"name": map[string]any{"type": "string", "description": "指定下载器名称，省略时查询默认下载器"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询下载中任务", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolDownloadList,
+			annotations:   ToolAnnotations{Title: "查询下载中任务", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolDownloadList,
 		},
 		// 11. download.control
 		{
@@ -287,9 +307,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"hash", "action"},
 			},
-			annotations: ToolAnnotations{Title: "控制下载任务", ReadOnlyHint: false, DestructiveHint: true},
-			adminOnly:   true,
-			handler:     s.toolDownloadControl,
+			annotations:   ToolAnnotations{Title: "控制下载任务", ReadOnlyHint: false, DestructiveHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeDownload,
+			handler:       s.toolDownloadControl,
 		},
 		// 12. download.add
 		{
@@ -313,9 +334,10 @@ func (s *Server) registerAllTools() {
 					"allow_unrecognized": map[string]any{"type": "boolean", "default": false, "description": "无法识别媒体时是否仍按种子标题下载"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "添加下载任务", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},
-			adminOnly:   true,
-			handler:     s.toolDownloadAdd,
+			annotations:   ToolAnnotations{Title: "添加下载任务", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeDownload,
+			handler:       s.toolDownloadAdd,
 		},
 		// 13. download.history
 		{
@@ -328,9 +350,10 @@ func (s *Server) registerAllTools() {
 					"count": map[string]any{"type": "integer", "default": 20, "minimum": 1, "maximum": 100, "description": "每页条数（1-100）"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询下载历史", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolDownloadHistory,
+			annotations:   ToolAnnotations{Title: "查询下载历史", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolDownloadHistory,
 		},
 		// 14. transfer.preview
 		{
@@ -348,9 +371,10 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"title"},
 			},
-			annotations: ToolAnnotations{Title: "预览重命名与整理路径", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolTransferPreview,
+			annotations:   ToolAnnotations{Title: "预览重命名与整理路径", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolTransferPreview,
 		},
 		// 15. transfer.history
 		{
@@ -365,27 +389,30 @@ func (s *Server) registerAllTools() {
 					"count":  map[string]any{"type": "integer", "default": 20, "minimum": 1, "maximum": 100, "description": "每页条数（1-100）"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询整理历史", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolTransferHistory,
+			annotations:   ToolAnnotations{Title: "查询整理历史", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolTransferHistory,
 		},
 		// 16. transfer.queue
 		{
 			name:        "transfer.queue",
 			description: "查询当前正在等待或执行中的文件整理队列",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-			annotations: ToolAnnotations{Title: "查询整理队列", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolTransferQueue,
+			annotations:   ToolAnnotations{Title: "查询整理队列", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolTransferQueue,
 		},
 		// 17. transfer.run
 		{
 			name:        "transfer.run",
 			description: "立即在后台触发一次下载器已完成任务的扫描与整理",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-			annotations: ToolAnnotations{Title: "触发立即整理", ReadOnlyHint: false, DestructiveHint: false},
-			adminOnly:   true,
-			handler:     s.toolTransferRun,
+			annotations:   ToolAnnotations{Title: "触发立即整理", ReadOnlyHint: false, DestructiveHint: false},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolTransferRun,
 		},
 		// 18. site.list
 		{
@@ -397,18 +424,20 @@ func (s *Server) registerAllTools() {
 					"active_only": map[string]any{"type": "boolean", "default": false, "description": "为 true 时仅返回已启用站点"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询站点列表", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolSiteList,
+			annotations:   ToolAnnotations{Title: "查询站点列表", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolSiteList,
 		},
 		// 19. workflow.list
 		{
 			name:        "workflow.list",
 			description: "查询全部工作流及其触发器、状态与最近执行结果",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-			annotations: ToolAnnotations{Title: "查询工作流列表", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolWorkflowList,
+			annotations:   ToolAnnotations{Title: "查询工作流列表", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolWorkflowList,
 		},
 		// 20. workflow.run
 		{
@@ -422,18 +451,20 @@ func (s *Server) registerAllTools() {
 				},
 				"required": []string{"id"},
 			},
-			annotations: ToolAnnotations{Title: "执行工作流", ReadOnlyHint: false, DestructiveHint: false},
-			adminOnly:   true,
-			handler:     s.toolWorkflowRun,
+			annotations:   ToolAnnotations{Title: "执行工作流", ReadOnlyHint: false, DestructiveHint: false},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolWorkflowRun,
 		},
 		// 21. system.status
 		{
 			name:        "system.status",
 			description: "查询系统运行状态摘要：版本、订阅数、下载中任务数、启用站点数、整理队列与重命名变体状态",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-			annotations: ToolAnnotations{Title: "查询系统状态", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolSystemStatus,
+			annotations:   ToolAnnotations{Title: "查询系统状态", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolSystemStatus,
 		},
 		// 22. system.logs
 		{
@@ -450,9 +481,10 @@ func (s *Server) registerAllTools() {
 					"limit":        map[string]any{"type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "返回最大条数（1-200）"},
 				},
 			},
-			annotations: ToolAnnotations{Title: "查询系统日志", ReadOnlyHint: true, IdempotentHint: true},
-			adminOnly:   true,
-			handler:     s.toolSystemLogs,
+			annotations:   ToolAnnotations{Title: "查询系统日志", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolSystemLogs,
 		},
 	}
 
@@ -529,6 +561,10 @@ func (s *Server) dynamicPluginTools() []*registeredTool {
 		}
 		// 安全铁律：插件工具默认 adminOnly，仅当显式声明 read_only 且获用户授权后才对普通 MCP 用户开放
 		adminOnly := !(spec.ReadOnly && spec.AllowedForUser)
+		reqScope := ScopeAdmin
+		if spec.ReadOnly {
+			reqScope = ScopeRead
+		}
 		pluginID := spec.PluginID
 		toolName := spec.ToolName
 		out = append(out, &registeredTool{
@@ -540,7 +576,8 @@ func (s *Server) dynamicPluginTools() []*registeredTool {
 				ReadOnlyHint:    spec.ReadOnly,
 				DestructiveHint: !spec.ReadOnly,
 			},
-			adminOnly: adminOnly,
+			adminOnly:     adminOnly,
+			requiredScope: reqScope,
 			handler: func(ctx context.Context, args map[string]any, principal *Principal) (string, error) {
 				if s.backend == nil || s.backend.Plugins == nil {
 					return "", errors.New("插件后端未装配")
@@ -778,8 +815,8 @@ func (s *Server) toolSubscribeList(ctx context.Context, args map[string]any, pri
 	if err != nil {
 		return "", err
 	}
-	if state != "" && state != "R" && state != "P" && state != "S" && state != "N" {
-		return "", invalidArg("state 仅支持 R/P/S/N")
+	if state != "" && state != "R" && state != "P" && state != "S" && state != "N" && state != "H" {
+		return "", invalidArg("state 仅支持 R/P/S/N/H")
 	}
 	keyword, err := optionalString(args, "keyword")
 	if err != nil {
@@ -835,8 +872,18 @@ func (s *Server) toolSubscribeList(ctx context.Context, args map[string]any, pri
 }
 
 func (s *Server) toolSubscribeAdd(ctx context.Context, args map[string]any, principal *Principal) (string, error) {
-	if _, err := requireNonEmptyString(args, "title"); err != nil {
+	title, err := optionalString(args, "title")
+	if err != nil {
 		return "", err
+	}
+	if title == "" {
+		title, err = optionalString(args, "name")
+		if err != nil {
+			return "", err
+		}
+	}
+	if title == "" {
+		return "", invalidArg("缺少必填参数 title")
 	}
 	if _, err := optionalMediaType(args, "type"); err != nil {
 		return "", err
@@ -844,13 +891,27 @@ func (s *Server) toolSubscribeAdd(ctx context.Context, args map[string]any, prin
 	if _, err := optionalNonNegIntPtr(args, "season"); err != nil {
 		return "", err
 	}
-	if _, _, err := optionalPositiveInt(args, "tmdbid"); err != nil {
+	if _, err := optionalNonNegIntPtr(args, "tmdbid"); err != nil {
+		return "", err
+	}
+	if _, err := optionalNonNegIntPtr(args, "bangumiid"); err != nil {
+		return "", err
+	}
+	if _, err := optionalNonNegIntPtr(args, "start_episode"); err != nil {
+		return "", err
+	}
+	if _, err := optionalNonNegIntPtr(args, "total_episode"); err != nil {
 		return "", err
 	}
 	if s.backend.Subscribe == nil {
 		return "", errors.New("订阅后端未装配")
 	}
-	id, msg, err := s.backend.Subscribe.Add(ctx, principal.Username, args)
+	callArgs := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		callArgs[k] = v
+	}
+	callArgs["title"] = title
+	id, msg, err := s.backend.Subscribe.Add(ctx, principal.Username, callArgs)
 	if err != nil {
 		return "", err
 	}
@@ -891,11 +952,13 @@ func (s *Server) toolSubscribeUpdate(ctx context.Context, args map[string]any, p
 		}
 		if k == "state" {
 			st, isStr := v.(string)
-			if !isStr || (st != "R" && st != "P" && st != "S" && st != "N") {
-				return "", invalidArg("state 仅支持 R/P/S/N")
+			st = strings.ToUpper(strings.TrimSpace(st))
+			if !isStr || (st != "R" && st != "P" && st != "S" && st != "N" && st != "H") {
+				return "", invalidArg("state 仅支持 R/P/S/N/H")
 			}
+			v = st
 		}
-		if (k == "include_variants" || k == "best_version" || k == "best_version_full") {
+		if k == "include_variants" || k == "best_version" || k == "best_version_full" || k == "search_imdbid" {
 			if bv, isBool := v.(bool); isBool {
 				if bv {
 					v = 1
@@ -928,7 +991,7 @@ func (s *Server) toolSubscribeUpdate(ctx context.Context, args map[string]any, p
 
 	var subView any
 	if updated != nil {
-		subView = serializeSubscribeCompact(*updated)
+		subView = updated
 	}
 	return mustJSON(map[string]any{
 		"success":        true,
@@ -1561,14 +1624,11 @@ func optionalMediaType(args map[string]any, key string) (domain.MediaType, error
 	if err != nil || s == "" {
 		return "", err
 	}
-	switch s {
-	case string(domain.MediaTypeMovie):
-		return domain.MediaTypeMovie, nil
-	case string(domain.MediaTypeTV):
-		return domain.MediaTypeTV, nil
-	default:
+	mt := domain.NormalizeMediaType(s)
+	if mt == domain.MediaTypeUnknown {
 		return "", invalidArg("不支持的媒体类型：%s，仅支持 电影/电视剧", s)
 	}
+	return mt, nil
 }
 
 func optionalPositiveInt64Slice(args map[string]any, key string) ([]int64, error) {

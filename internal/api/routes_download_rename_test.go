@@ -78,14 +78,18 @@ func TestDownloadListHidesCompletedAndRenameComplexJinjaEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	boot := &config.BootstrapConfig{
 		ProjectName:                      "MoviePilot",
 		Host:                             "127.0.0.1",
 		Port:                             3809,
-		ConfigDir:                        tmpDir,
-		LogDir:                           filepath.Join(tmpDir, "logs"),
+		ConfigDir:                        cfgDir,
+		LogDir:                           filepath.Join(cfgDir, "logs"),
 		DBType:                           "sqlite",
-		DBSQLitePath:                     filepath.Join(tmpDir, "user.db"),
+		DBSQLitePath:                     filepath.Join(cfgDir, "user.db"),
 		DBWALEnable:                      true,
 		SecretKey:                        "download_rename_secret_key_001",
 		ResourceSecretKey:                "download_rename_res_secret_001",

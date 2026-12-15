@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "name": "MoviePilot 官方插件源",
+  "description": "MoviePilot-Neo-Go 官方认证插件源索引",
+  "updated_at": "2026-12-15T00:00:00Z",
+  "plugins": [
+    {
+      "id": "EmbyUserManager",
+      "name": "Emby用户管理",
+      "version": "2.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "多实例 Emby 用户与 Policy CRUD、复制模板建号、改名全表级联迁移、登录准入黑白名单与 Telegram 三按钮订阅审批闭环。",
+      "author": "4Nest",
+      "author_url": "https://github.com/4Nest",
+      "icon": "emby.png",
+      "label": "Emby,用户管理,订阅审批",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "kv:read",
+        "kv:write",
+        "config:read",
+        "config:write",
+        "mediaserver:read",
+        "mediaserver:write",
+        "user:read",
+        "user:write",
+        "subscribe:read",
+        "subscribe:write",
+        "notify:send",
+        "event:emit",
+        "ui:esm"
+      ],
+      "artifacts": {}
+    },
+    {
+      "id": "RankSubscribe",
+      "name": "榜单自动订阅助手",
+      "version": "1.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "融合豆瓣、猫眼、Bangumi、Mikan、Netflix、AniList 与自定义 RSS 七大影视动漫榜单，提供独立 Cron 调度、防限流保护、严格季号与全季订阅、两级规则覆写、四重查重、黑名单与可视化工作台。",
+      "author": "4Nest",
+      "author_url": "https://github.com/4Nest",
+      "icon": "rss.png",
+      "label": "订阅,榜单,豆瓣,猫眼,番剧,自动化",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "kv:read",
+        "kv:write",
+        "config:read",
+        "config:write",
+        "media:recognize",
+        "metadata:read",
+        "site:read",
+        "downloader:read",
+        "storage:read",
+        "mediaserver:read",
+        "subscribe:read",
+        "subscribe:write",
+        "notify:send",
+        "ui:esm"
+      ],
+      "artifacts": {}
+    },
+    {
+      "id": "SeedCleaner",
+      "name": "保种删种管家",
+      "version": "2.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "多维条件与 10 维正则清理规则、已上 115 云端安全锁、Dry-Run 模拟预演与磁盘低水位贪心应急保盘，支持 qBittorrent 与 Transmission。",
+      "author": "4Nest",
+      "author_url": "https://github.com/4Nest",
+      "icon": "clean.png",
+      "label": "下载器,保种,清理",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "kv:read",
+        "kv:write",
+        "config:read",
+        "config:write",
+        "downloader:read",
+        "downloader:write",
+        "transfer:read",
+        "notify:send",
+        "ui:esm"
+      ],
+      "artifacts": {}
+    }
+  ]
+}

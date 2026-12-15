@@ -1024,11 +1024,14 @@ func (s *Server) loadBaseMediaProxyConfig(r *http.Request) mediaproxy.Config {
 
 func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Request) {
 	// 以现有落库配置 + 当前实时运行态为底，避免仅保存参数时意外篡改主开关启停态
-	cfg := s.loadBaseMediaProxyConfig(r)
+	baseCfg := s.loadBaseMediaProxyConfig(r)
+	cfg := baseCfg
 	wasRunning := false
+	oldActualAddr := ""
 	if s.deps.MediaProxyCtrl != nil {
 		if st := s.deps.MediaProxyCtrl.Status(); st != nil {
 			wasRunning, _ = st["running"].(bool)
+			oldActualAddr, _ = st["listen_addr"].(string)
 		}
 		cfg.Enabled = wasRunning
 	}
@@ -1045,21 +1048,40 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	// 硬红线：严禁配置 Plex 反代
-	if strings.EqualFold(strings.TrimSpace(cfg.ServerType), "plex") {
-		writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
+	// 硬红线与参数前置严格校验（Plex 拦截 / listen_addr 端口校验 / upstream_url 协议主机校验）
+	requireEndpoints := wasRunning && cfg.Enabled
+	if err := mediaproxy.ValidateConfig(cfg, requireEndpoints, true); err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// 先完成运行期控制器原子热切换/停机，只有成功后才落盘 DB，杜绝持久化坏配置并停掉旧反代
+	if s.deps.MediaProxyCtrl != nil {
+		if wasRunning && cfg.Enabled {
+			if _, isAtomic := s.deps.MediaProxyCtrl.(*mediaproxy.Controller); !isAtomic {
+				if !mediaproxy.IsSameListenEndpoint(baseCfg.ListenAddr, oldActualAddr, cfg.ListenAddr) {
+					if _, portStr, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr)); err == nil && portStr != "0" {
+						probeLn, perr := net.Listen("tcp", cfg.ListenAddr)
+						if perr != nil {
+							writeDetailError(w, http.StatusBadRequest, "Neo-Warp 监听新端口失败: "+perr.Error())
+							return
+						}
+						_ = probeLn.Close()
+					}
+				}
+			}
+			if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "Neo-Warp 热重载失败: "+err.Error())
+				return
+			}
+		} else if wasRunning && !cfg.Enabled {
+			_ = s.deps.MediaProxyCtrl.Stop(r.Context())
+		}
+	}
+
 	if err := s.deps.DB.SetConfig(r.Context(), "NeoWarpConfig", cfg); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "保存 Neo-Warp 配置失败")
 		return
-	}
-	// 若反代正在运行且保存后仍为启用态，自动以新参数热重载
-	if s.deps.MediaProxyCtrl != nil && wasRunning && cfg.Enabled {
-		if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "配置已保存，但热重载失败：" + err.Error()})
-			return
-		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "Neo-Warp 配置已保存"})
 }
@@ -1080,13 +1102,13 @@ func (s *Server) handleStartMediaProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.ServerType), "plex") {
-		writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
+	if err := mediaproxy.ValidateConfig(cfg, true, true); err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	cfg.Enabled = true
 	if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// 启动成功后持久化 enabled=true，与主开关状态保持单一真源
@@ -1269,13 +1291,30 @@ func (s *Server) handleClearNotificationMessages(w http.ResponseWriter, r *http.
 	})
 }
 
+const maxWebMessageFieldBytes = 16 * 1024
+
 func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	var req struct {
-		Text string `json:"text"`
+		Title   string `json:"title"`
+		Text    string `json:"text"`
+		Content string `json:"content"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "消息格式无效")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	content := strings.TrimSpace(req.Text)
+	if content == "" {
+		content = strings.TrimSpace(req.Content)
+	}
+	if title == "" && content == "" {
+		writeDetailError(w, http.StatusBadRequest, "消息标题和内容不能同时为空")
+		return
+	}
+	if len(title) > maxWebMessageFieldBytes || len(content) > maxWebMessageFieldBytes {
+		writeDetailError(w, http.StatusBadRequest, "消息单字段长度不能超过 16KB")
 		return
 	}
 	uname := ""
@@ -1283,10 +1322,10 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 		uname = p.User.Name
 	}
 	_ = s.deps.DB.InsertMessage(r.Context(), &db.MessageRow{
-		Channel: "web", Source: uname, MType: "交互", Text: req.Text, UserID: uname, Action: 0,
+		Channel: "web", Source: uname, MType: "交互", Title: title, Text: content, UserID: uname, Action: 0,
 	})
 	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(r.Context(), domain.EventNoticeMessage, map[string]any{"channel": "web", "user": uname, "text": req.Text})
+		s.deps.Bus.Publish(r.Context(), domain.EventNoticeMessage, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -1390,10 +1429,15 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	var confirm *mediaserver.DeleteConfirmRecord
 	if s.deps.WebhookProc != nil {
-		confirm, _ = s.deps.WebhookProc.HandleWebhook(ctx, ev)
+		var whErr error
+		confirm, whErr = s.deps.WebhookProc.HandleWebhook(ctx, ev)
 		// 仅在 WebhookProc 未注入 Publisher 时由路由兜底发布一次，杜绝 EventWebhookReceived 双重广播
 		if s.deps.WebhookProc.Publisher == nil && s.deps.Bus != nil && ev != nil {
 			s.deps.Bus.Publish(ctx, domain.EventWebhookReceived, ev)
+		}
+		if whErr != nil {
+			writeDetailError(w, http.StatusBadRequest, whErr.Error())
+			return
 		}
 	} else if s.deps.Bus != nil && ev != nil {
 		s.deps.Bus.Publish(ctx, domain.EventWebhookReceived, ev)

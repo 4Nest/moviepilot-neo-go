@@ -81,6 +81,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			key_hash VARCHAR(128) NOT NULL UNIQUE,
 			key_prefix VARCHAR(32) NOT NULL,
 			name VARCHAR(128) NOT NULL,
+			scopes TEXT NOT NULL DEFAULT '["read","subscribe","download","admin"]',
 			created_at TIMESTAMP NOT NULL,
 			expires_at TIMESTAMP,
 			last_used_at TIMESTAMP
@@ -671,5 +672,13 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`)
 	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_pending_mi ON strm_record (updated_at DESC) WHERE mediainfo_status = 'pending' AND media_rel_path != ''`)
+
+	// 增量维护 mcpapikey.scopes 权限范围列（兼容旧版无 scopes 列的存量库）
+	if _, err := d.Exec(ctx, `ALTER TABLE mcpapikey ADD COLUMN scopes TEXT NOT NULL DEFAULT '["read","subscribe","download","admin"]'`); err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+			return fmt.Errorf("扩展 mcpapikey.scopes 失败: %w", err)
+		}
+	}
 	return nil
 }

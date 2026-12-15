@@ -94,12 +94,29 @@ export function SiteSettingsTab({
   const [authParams, setAuthParams] = useState<Record<string, string>>({})
 
   // CookieCloud 同步卡字段
+  const [ccEnableLocal, setCcEnableLocal] = useState(false)
   const [ccHost, setCcHost] = useState('')
   const [ccKey, setCcKey] = useState('')
   const [ccPassword, setCcPassword] = useState('')
   const [ccInterval, setCcInterval] = useState(1440)
   const [ccOnlyOnInvalid, setCcOnlyOnInvalid] = useState(true)
   const [globalUa, setGlobalUa] = useState('')
+
+  const parseEnvBool = (raw: unknown, fallback = false): boolean => {
+    if (typeof raw === 'boolean') return raw
+    if (typeof raw === 'number') return raw !== 0
+    if (typeof raw === 'string') {
+      const low = raw.trim().toLowerCase()
+      if (low === 'true' || low === '1' || low === 'yes' || low === 'on') return true
+      if (low === 'false' || low === '0' || low === 'no' || low === 'off') return false
+    }
+    return fallback
+  }
+
+  const localCookieCloudEndpoint = useMemo(() => {
+    if (typeof window === 'undefined' || !window.location?.origin) return '/cookiecloud'
+    return `${window.location.origin}/cookiecloud`
+  }, [])
 
   // 健康与熔断保护卡字段
   const [failThreshold, setFailThreshold] = useState(3)
@@ -110,6 +127,10 @@ export function SiteSettingsTab({
     const env = envQ.data || {}
     const sn = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
     return {
+      ccEnableLocal:
+        typeof sn.cookiecloud_enable_local === 'boolean'
+          ? sn.cookiecloud_enable_local
+          : parseEnvBool(env.COOKIECLOUD_ENABLE_LOCAL, false),
       ccHost: String(env.COOKIECLOUD_HOST ?? ''),
       ccKey: String(env.COOKIECLOUD_KEY ?? ''),
       ccPassword: String(env.COOKIECLOUD_PASSWORD ?? ''),
@@ -118,9 +139,7 @@ export function SiteSettingsTab({
       ccOnlyOnInvalid:
         typeof sn.cookiecloud_only_on_invalid === 'boolean'
           ? sn.cookiecloud_only_on_invalid
-          : typeof env.COOKIECLOUD_ONLY_ON_INVALID === 'boolean'
-            ? env.COOKIECLOUD_ONLY_ON_INVALID
-            : true,
+          : parseEnvBool(env.COOKIECLOUD_ONLY_ON_INVALID, true),
       failThreshold:
         Number.isFinite(Number(sn.sentinel_fail_threshold)) && Number(sn.sentinel_fail_threshold) > 0
           ? Number(sn.sentinel_fail_threshold)
@@ -139,18 +158,20 @@ export function SiteSettingsTab({
 
   useEffect(() => {
     if (!envQ.data) return
+    setCcEnableLocal(baseline.ccEnableLocal)
     setCcHost(baseline.ccHost)
     setCcKey(baseline.ccKey)
     setCcPassword(baseline.ccPassword)
     setCcInterval(baseline.ccInterval)
     setGlobalUa(baseline.globalUa)
-  }, [envQ.data, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval, baseline.globalUa])
+  }, [envQ.data, baseline.ccEnableLocal, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval, baseline.globalUa])
 
   useEffect(() => {
     if (!siteNetQ.data) return
+    setCcEnableLocal(baseline.ccEnableLocal)
     setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
     setFailThreshold(baseline.failThreshold)
-  }, [siteNetQ.data, baseline.ccOnlyOnInvalid, baseline.failThreshold])
+  }, [siteNetQ.data, baseline.ccEnableLocal, baseline.ccOnlyOnInvalid, baseline.failThreshold])
 
   const selectedAuthSpec = useMemo(() => {
     const list = siteAuthQ.data?.available_sites || []
@@ -163,6 +184,7 @@ export function SiteSettingsTab({
   const ccDirtyCount = useMemo(() => {
     if (!dataReady) return 0
     let n = 0
+    if (ccEnableLocal !== baseline.ccEnableLocal) n += 1
     if (ccHost.trim() !== baseline.ccHost.trim()) n += 1
     if (ccKey.trim() !== baseline.ccKey.trim()) n += 1
     if (ccPassword !== baseline.ccPassword) n += 1
@@ -170,7 +192,7 @@ export function SiteSettingsTab({
     if (globalUa.trim() !== baseline.globalUa.trim()) n += 1
     if (ccOnlyOnInvalid !== baseline.ccOnlyOnInvalid) n += 1
     return n
-  }, [dataReady, ccHost, ccKey, ccPassword, ccInterval, globalUa, ccOnlyOnInvalid, baseline])
+  }, [dataReady, ccEnableLocal, ccHost, ccKey, ccPassword, ccInterval, globalUa, ccOnlyOnInvalid, baseline])
 
   const sentinelDirtyCount = useMemo(() => {
     if (!dataReady) return 0
@@ -190,6 +212,7 @@ export function SiteSettingsTab({
   }, [confirmLeave, onRegisterConfirmLeave])
 
   const handleDiscardAll = () => {
+    setCcEnableLocal(baseline.ccEnableLocal)
     setCcHost(baseline.ccHost)
     setCcKey(baseline.ccKey)
     setCcPassword(baseline.ccPassword)
@@ -237,6 +260,7 @@ export function SiteSettingsTab({
       const serverNet = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
       const [envRes, netRes] = await Promise.all([
         api.post<unknown>('system/env', {
+          COOKIECLOUD_ENABLE_LOCAL: ccEnableLocal,
           COOKIECLOUD_HOST: ccHost.trim(),
           COOKIECLOUD_KEY: ccKey.trim(),
           COOKIECLOUD_PASSWORD: ccPassword,
@@ -246,6 +270,7 @@ export function SiteSettingsTab({
         }),
         api.post<unknown>('system/setting/SiteNetwork', {
           ...serverNet,
+          cookiecloud_enable_local: ccEnableLocal,
           cookiecloud_only_on_invalid: ccOnlyOnInvalid,
         }),
       ])
@@ -292,6 +317,7 @@ export function SiteSettingsTab({
         tasks.push(
           api
             .post<unknown>('system/env', {
+              COOKIECLOUD_ENABLE_LOCAL: ccEnableLocal,
               COOKIECLOUD_HOST: ccHost.trim(),
               COOKIECLOUD_KEY: ccKey.trim(),
               COOKIECLOUD_PASSWORD: ccPassword,
@@ -301,6 +327,7 @@ export function SiteSettingsTab({
             })
             .then(res => ({ res, fallback: '保存 CookieCloud 配置失败，请稍后重试' })),
         )
+        nextNet.cookiecloud_enable_local = ccEnableLocal
         nextNet.cookiecloud_only_on_invalid = ccOnlyOnInvalid
         needUpdateNet = true
       }
@@ -396,34 +423,81 @@ export function SiteSettingsTab({
           </header>
 
           <div className="p-[18px] space-y-4 flex-1">
+            <div className="mp-switch-card flex items-center justify-between gap-3 min-h-[42px] px-3.5 py-2">
+              <label
+                htmlFor={`${formId}-cc-enable-local`}
+                className="cursor-pointer select-none flex-1 min-w-0"
+              >
+                <span className="flex items-center gap-2 text-xs font-medium text-[var(--fg-primary)]">
+                  启用内置本地 CookieCloud 服务
+                  {ccEnableLocal && <Badge tone="ok">已启用</Badge>}
+                </span>
+                <span className="block text-[11px] text-[var(--fg-muted)] mt-0.5">
+                  无需外部服务端，浏览器 CookieCloud 扩展可直接加密推送至本机
+                </span>
+              </label>
+              <Switch
+                id={`${formId}-cc-enable-local`}
+                checked={ccEnableLocal}
+                onCheckedChange={setCcEnableLocal}
+              />
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
-                <Label htmlFor={`${formId}-cc-host`}>服务地址</Label>
-                <div className="relative">
-                  <Input
-                    id={`${formId}-cc-host`}
-                    type="text"
-                    value={ccHost}
-                    onChange={e => setCcHost(e.target.value)}
-                    placeholder="https://cookiecloud.example.com"
-                    className={cn('font-mono text-xs mp-privacy', ccHost && 'pr-8')}
-                  />
-                  {ccHost && (
+                <Label htmlFor={`${formId}-cc-host`}>
+                  {ccEnableLocal ? '内置服务推送地址（填入浏览器扩展）' : '服务地址'}
+                </Label>
+                {ccEnableLocal ? (
+                  <div className="relative">
+                    <Input
+                      id={`${formId}-cc-host`}
+                      type="text"
+                      readOnly
+                      value={localCookieCloudEndpoint}
+                      className="font-mono text-xs pr-8 mp-privacy"
+                    />
                     <button
                       type="button"
-                      title="复制服务地址"
-                      aria-label="复制服务地址"
+                      title="复制内置服务地址"
+                      aria-label="复制内置服务地址"
                       onClick={async () => {
-                        const ok = await copyTextToClipboard(ccHost)
-                        if (ok) toast.info('已复制服务地址')
+                        const ok = await copyTextToClipboard(localCookieCloudEndpoint)
+                        if (ok) toast.info('已复制内置 CookieCloud 服务地址')
                         else toast.error('复制服务地址失败，请手动选中复制')
                       }}
                       className={INLINE_COPY_BTN_CLS}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="relative">
+                    <Input
+                      id={`${formId}-cc-host`}
+                      type="text"
+                      value={ccHost}
+                      onChange={e => setCcHost(e.target.value)}
+                      placeholder="https://cookiecloud.example.com"
+                      className={cn('font-mono text-xs mp-privacy', ccHost && 'pr-8')}
+                    />
+                    {ccHost && (
+                      <button
+                        type="button"
+                        title="复制服务地址"
+                        aria-label="复制服务地址"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(ccHost)
+                          if (ok) toast.info('已复制服务地址')
+                          else toast.error('复制服务地址失败，请手动选中复制')
+                        }}
+                        className={INLINE_COPY_BTN_CLS}
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               <div>
                 <Label htmlFor={`${formId}-cc-key`}>用户 Key (UUID)</Label>

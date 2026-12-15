@@ -224,8 +224,25 @@ func extractCORSOriginTokens(raw any) []string {
 	}
 }
 
+func isPublicCookieCloudEndpointPath(p string) bool {
+	return p == "/cookiecloud" || strings.HasPrefix(p, "/cookiecloud/") ||
+		p == "/api/v1/cookiecloud" || strings.HasPrefix(p, "/api/v1/cookiecloud/")
+}
+
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPublicCookieCloudEndpointPath(r.URL.Path) {
+			// 允许浏览器 CookieCloud 扩展（chrome-extension:// / moz-extension:// 等）跨域推送，严禁携带本站凭证
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Encoding, X-CookieCloud-Auth, Authorization")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Vary", "Origin")

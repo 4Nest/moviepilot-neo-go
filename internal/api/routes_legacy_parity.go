@@ -968,8 +968,21 @@ func (s *Server) handleMediaServerNotExists(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// 补齐总季集元数据：优先用调用方传入，缺失时自动从 Metadata 刮削
+	// 补齐总季集元数据：调用方显式指定单季 season + total_episode（或 seasons）时优先采用，绝不被 TMDB 全季集数覆盖
 	expected := q.ExpectedSeasons
+	if expected == nil {
+		expected = make(map[int][]int)
+	}
+	if q.Season != nil && q.TotalEpisode > 0 {
+		sn := *q.Season
+		if _, ok := expected[sn]; !ok {
+			eps := make([]int, q.TotalEpisode)
+			for i := 0; i < q.TotalEpisode; i++ {
+				eps[i] = i + 1
+			}
+			expected[sn] = eps
+		}
+	}
 	if len(expected) == 0 && q.TMDBID > 0 && s.deps.Metadata != nil {
 		if res, err := s.deps.Metadata.Scrape(ctx, metadata.ScrapeQuery{
 			TMDBID:          q.TMDBID,
@@ -1131,42 +1144,11 @@ func extractDirChain(rawPath string) []string {
 }
 
 func hasDotDotSegment(raw string) bool {
-	replaced := strings.ReplaceAll(raw, `\`, "/")
-	for _, seg := range strings.Split(replaced, "/") {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizePathVariants(raw string) []string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	absPath, err := filepath.Abs(trimmed)
-	if err != nil {
-		absPath = filepath.Clean(trimmed)
-	}
-	absClean := filepath.Clean(absPath)
-	out := []string{absClean}
-	if realPath, err := evalNearestExistingSymlinks(absClean); err == nil {
-		realClean := filepath.Clean(realPath)
-		if realClean != "" && realClean != absClean {
-			out = append(out, realClean)
-		}
-	}
-	return out
+	return domain.HasDotDotSegment(raw)
 }
 
 func pathSameOrUnder(candidate, protected string) bool {
-	c := strings.ToLower(filepath.ToSlash(filepath.Clean(candidate)))
-	p := strings.ToLower(filepath.ToSlash(filepath.Clean(protected)))
-	if p == "" || p == "/" || p == "." {
-		return false
-	}
-	return c == p || strings.HasPrefix(c, p+"/")
+	return domain.PathSameOrUnder(candidate, protected)
 }
 
 func (s *Server) protectedConfigAndDBPaths() (dirs []string, files []string) {
@@ -1174,77 +1156,32 @@ func (s *Server) protectedConfigAndDBPaths() (dirs []string, files []string) {
 		return nil, nil
 	}
 	if cfgDir := strings.TrimSpace(s.deps.Config.Bootstrap.ConfigDir); cfgDir != "" {
-		dirs = append(dirs, normalizePathVariants(cfgDir)...)
+		dirs = append(dirs, cfgDir)
 	}
 	if dbPath := strings.TrimSpace(s.deps.Config.Bootstrap.DBSQLitePath); dbPath != "" {
-		files = append(files, normalizePathVariants(dbPath)...)
+		files = append(files, dbPath)
 	}
 	return dirs, files
 }
 
-func (s *Server) isBlockedSensitivePath(p string) bool {
-	clean := filepath.Clean(p)
-	low := strings.ToLower(filepath.ToSlash(clean))
-	if clean == "/" || clean == "." {
-		return true
-	}
-	for _, pref := range blockedSystemPrefixes {
-		if low == pref || strings.HasPrefix(low, pref+"/") {
-			return true
-		}
-	}
-	for _, seg := range strings.Split(low, "/") {
-		if blockedPathSegments[seg] {
-			return true
-		}
-	}
-	base := strings.ToLower(filepath.Base(clean))
-	if blockedFileNames[base] || strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".sqlite") || strings.HasSuffix(base, ".sqlite3") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
-		return true
-	}
-	// 整目录封禁 ConfigDir 及实例数据库文件（兼容符号链接解析前后双路径）
+func (s *Server) localPathGuardOptions(allowRootList, mustExist bool) domain.PathGuardOptions {
 	cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
-	candVariants := normalizePathVariants(clean)
-	for _, cand := range candVariants {
-		for _, dir := range cfgDirs {
-			if pathSameOrUnder(cand, dir) {
-				return true
-			}
-		}
-		for _, f := range dbFiles {
-			if pathSameOrUnder(cand, f) {
-				return true
-			}
-		}
+	return domain.PathGuardOptions{
+		AllowRootList:  allowRootList,
+		MustExist:      mustExist,
+		ProtectedDirs:  cfgDirs,
+		ProtectedFiles: dbFiles,
 	}
-	return false
+}
+
+func (s *Server) isBlockedSensitivePath(p string) bool {
+	return domain.IsBlockedSensitivePath(p, s.localPathGuardOptions(false, false))
 }
 
 // isProtectedOrAncestorPath 判断目标路径本身或其子树是否包含任何系统敏感目录、ConfigDir 或数据库文件，
-// 防止通过删除/重命名父目录（如 /config、/etc 或其上级目录）绕过单文件黑名单。
+// 防止通过删除/重命名/写入父目录（如 /config、/etc 或其上级目录）绕过单文件黑名单。
 func (s *Server) isProtectedOrAncestorPath(rawPath string) bool {
-	clean := filepath.Clean(rawPath)
-	if clean == "/" || clean == "." {
-		return true
-	}
-	if s.isBlockedSensitivePath(clean) {
-		return true
-	}
-	candVariants := normalizePathVariants(clean)
-	cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
-	protected := make([]string, 0, len(blockedSystemPrefixes)+len(cfgDirs)+len(dbFiles))
-	protected = append(protected, blockedSystemPrefixes...)
-	protected = append(protected, cfgDirs...)
-	protected = append(protected, dbFiles...)
-
-	for _, cand := range candVariants {
-		for _, prot := range protected {
-			if pathSameOrUnder(cand, prot) || pathSameOrUnder(prot, cand) {
-				return true
-			}
-		}
-	}
-	return false
+	return domain.IsProtectedOrAncestorPath(rawPath, s.localPathGuardOptions(false, false))
 }
 
 func (s *Server) validateSafeLocalReadFile(rawPath string, imageOnly bool) (string, os.FileInfo, int, string) {

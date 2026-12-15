@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -266,5 +267,58 @@ func TestBuildTransferSafetyIndexAllowsU139AndBlocksLocal(t *testing.T) {
 	}
 	if idx.IsSafeTransferred("hash_u139_failed", "/downloads/u139_failed.mkv") {
 		t.Fatalf("status=false 的失败记录严禁进入安全锁")
+	}
+}
+
+func TestSaveConfigRejectsInvalidCronNegativeThresholdsAndBadRegex(t *testing.T) {
+	ctx := context.Background()
+	p := NewPlugin()
+	baseline := p.getConfig()
+
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{"invalid_cron", `{"enabled":true,"cron":"bogus"}`},
+		{"six_field_cron", `{"cron":"0 0 0 * * *"}`},
+		{"out_of_range_cron", `{"cron":"61 0 * * *"}`},
+		{"empty_cron_when_enabled", `{"enabled":true,"cron":""}`},
+		{"negative_free_space_threshold", `{"disk_guard":{"free_space_threshold_gb":-10}}`},
+		{"negative_target_free_space", `{"disk_guard":{"target_free_space_gb":-1}}`},
+		{"negative_min_protect_hours", `{"disk_guard":{"min_protect_hours":-5}}`},
+		{"invalid_sort_by", `{"disk_guard":{"sort_by":"bogus_sort"}}`},
+		{"invalid_global_exclude_regex", `{"global_exclude_regex":"["}`},
+		{"invalid_rule_legacy_regex", `{"rules":[{"name":"bad","regex":"[","enabled":true}]}`},
+		{"invalid_rule_name_regex", `{"rules":[{"name":"bad2","name_regex":"[unclosed","enabled":true}]}`},
+		{"invalid_rule_tracker_regex", `{"rules":[{"name":"bad3","tracker_regex":"(","enabled":true}]}`},
+		{"negative_max_delete_per_run", `{"rules":[{"name":"bad4","max_delete_per_run":-1}]}`},
+	}
+
+	for _, tc := range badPayloads {
+		resp := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+			Action: "/config",
+			Method: "POST",
+			Body:   []byte(tc.body),
+		})
+		if resp == nil || resp.StatusCode != 400 {
+			t.Fatalf("[%s] 非法配置 POST /config 必须返回 HTTP 400，实际 resp=%+v", tc.name, resp)
+		}
+		// 确保内存配置未被污染
+		if p.getConfig().Cron != baseline.Cron || len(p.getConfig().Rules) != len(baseline.Rules) {
+			t.Fatalf("[%s] 非法配置被拒后严禁污染内存配置", tc.name)
+		}
+	}
+
+	// 合法 5 段 Cron 与合法正则正常保存返回 200
+	okResp := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Action: "/config",
+		Method: "POST",
+		Body:   []byte(`{"enabled":true,"cron":"15 */4 * * 1-5","disk_guard":{"free_space_threshold_gb":20,"target_free_space_gb":60,"min_protect_hours":12,"sort_by":"largest_size"},"rules":[{"name":"ok","regex":"-WiKi$","enabled":true}]}`),
+	})
+	if okResp == nil || okResp.StatusCode != 200 {
+		t.Fatalf("合法配置 POST /config 应返回 200，实际 %+v", okResp)
+	}
+	if len(p.getConfig().Rules) != 1 || p.getConfig().Rules[0].NameRegex != "-WiKi$" {
+		t.Fatalf("合法 regex 兼容字段应映射到 NameRegex，实际 %+v", p.getConfig().Rules)
 	}
 }

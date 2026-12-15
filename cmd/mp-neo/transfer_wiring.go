@@ -33,56 +33,140 @@ import (
 
 // ==================== 1. 本地文件整理执行器 ====================
 
-type localTransferExecutor struct{}
+type localTransferExecutor struct {
+	configDir          string
+	dbPath             string
+	allowedSubDestDirs func() []string // 仅允许伴生外挂字幕同步至合法的 STRM 输出目录（如 /config/strm）
+}
 
-var _ chain.LocalTransferExecutor = (*localTransferExecutor)(nil)
+var (
+	_ chain.LocalTransferExecutor          = (*localTransferExecutor)(nil)
+	_ chain.LocalTransferModeAwareExecutor = (*localTransferExecutor)(nil)
+)
+
+const hardlinkFallbackCopyWarn = "跨挂载点或文件系统不支持硬链接，已自动降级为复制"
+
+func isCompanionSubtitleFile(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(filepath.Ext(p))) {
+	case ".ass", ".srt", ".ssa", ".sup", ".vtt", ".sub", ".idx":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *localTransferExecutor) buildPathGuardOpts(mustExist bool, allowSubtitleStrmDirs bool, targetPath string) domain.PathGuardOptions {
+	var opts domain.PathGuardOptions
+	opts.MustExist = mustExist
+	if e != nil {
+		if cfg := strings.TrimSpace(e.configDir); cfg != "" {
+			opts.ProtectedDirs = []string{cfg}
+		}
+		if dbp := strings.TrimSpace(e.dbPath); dbp != "" {
+			opts.ProtectedFiles = []string{dbp}
+		}
+		if allowSubtitleStrmDirs && e.allowedSubDestDirs != nil && isCompanionSubtitleFile(targetPath) {
+			opts.AllowedSubtrees = e.allowedSubDestDirs()
+		}
+	}
+	return opts
+}
+
+func (e *localTransferExecutor) validateTransferPaths(src, dst string) (string, string, error) {
+	srcOpts := e.buildPathGuardOpts(true, false, src)
+	cleanSrc, sStatus, sMsg := domain.ValidateSafeLocalPath(src, srcOpts)
+	if sStatus != domain.PathStatusOK {
+		return "", "", fmt.Errorf("本地整理源路径安全校验未通过(%s): %s", src, sMsg)
+	}
+	dstOpts := e.buildPathGuardOpts(false, true, dst)
+	cleanDst, dStatus, dMsg := domain.ValidateSafeLocalPath(dst, dstOpts)
+	if dStatus != domain.PathStatusOK {
+		return "", "", fmt.Errorf("本地整理目标路径安全校验未通过(%s): %s", dst, dMsg)
+	}
+	if domain.IsProtectedOrAncestorPath(cleanDst, dstOpts) {
+		return "", "", fmt.Errorf("禁止将本地文件整理至受保护目录或其上级目录(%s)", dst)
+	}
+	return cleanSrc, cleanDst, nil
+}
 
 // TransferLocal 实现本地 link（跨设备自动降级 copy）、copy（原子流式覆写）、move（跨设备自动 copy+remove）与 softlink，
 // 自动创建父目录，并安全支持高画质洗版覆写目标文件。
 func (e *localTransferExecutor) TransferLocal(ctx context.Context, srcPath, destPath string, mode chain.TransferMode) error {
+	_, _, err := e.TransferLocalWithOutcome(ctx, srcPath, destPath, mode)
+	return err
+}
+
+// TransferLocalWithOutcome 执行本地整理并返回实际生效的传输模式（例如跨挂载点硬链接自动降级为复制）。
+func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, srcPath, destPath string, mode chain.TransferMode) (chain.TransferMode, string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", "", err
 	}
 	src := strings.TrimSpace(srcPath)
 	dst := strings.TrimSpace(destPath)
 	if src == "" || dst == "" {
-		return errors.New("本地整理源路径或目标路径为空")
+		return "", "", errors.New("本地整理源路径或目标路径为空")
 	}
+	cleanSrc, cleanDst, guardErr := e.validateTransferPaths(src, dst)
+	if guardErr != nil {
+		return "", "", guardErr
+	}
+	src, dst = cleanSrc, cleanDst
+
 	srcInfo, err := os.Stat(src)
 	if err != nil {
-		return fmt.Errorf("源文件不可访问(%s): %w", src, err)
+		return "", "", fmt.Errorf("源文件不可访问(%s): %w", src, err)
 	}
 	if srcInfo.IsDir() {
-		return e.transferLocalDir(ctx, src, dst, mode, srcInfo)
+		fellBack, dirErr := e.transferLocalDir(ctx, src, dst, mode, srcInfo)
+		if dirErr != nil {
+			return "", "", dirErr
+		}
+		if fellBack {
+			return chain.TransferModeLocalCopy, hardlinkFallbackCopyWarn, nil
+		}
+		return mode, "", nil
 	}
 	if sameLocalFile(src, dst, srcInfo) {
-		return nil
+		return mode, "", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return fmt.Errorf("创建目标目录失败: %w", err)
+		return "", "", fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
 	switch normMode {
 	case "link", "hardlink":
-		return hardlinkOrFallbackCopy(ctx, src, dst)
+		fellBack, lerr := hardlinkOrFallbackCopy(ctx, src, dst)
+		if lerr != nil {
+			return "", "", lerr
+		}
+		if fellBack {
+			return chain.TransferModeLocalCopy, hardlinkFallbackCopyWarn, nil
+		}
+		return chain.TransferModeLocalLink, "", nil
 	case "move":
 		if err := os.Rename(src, dst); err == nil {
-			return nil
+			return chain.TransferModeLocalMove, "", nil
 		}
 		// 跨设备或目标不可直接 rename 时降级为原子拷贝再删除源文件
 		if err := copyFileAtomic(ctx, src, dst); err != nil {
-			return err
+			return "", "", err
 		}
 		if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("跨盘移动后删除源文件失败: %w", err)
+			return "", "", fmt.Errorf("跨盘移动后删除源文件失败: %w", err)
 		}
-		return nil
+		return chain.TransferModeLocalMove, "", nil
 	case "softlink", "symlink":
-		return symlinkAtomic(src, dst)
+		if err := symlinkAtomic(src, dst); err != nil {
+			return "", "", err
+		}
+		return chain.TransferModeLocalSoftlink, "", nil
 	default:
 		// copy 或默认模式：原子流式拷贝（安全支持洗版覆写目标）
-		return copyFileAtomic(ctx, src, dst)
+		if err := copyFileAtomic(ctx, src, dst); err != nil {
+			return "", "", err
+		}
+		return chain.TransferModeLocalCopy, "", nil
 	}
 }
 
@@ -91,46 +175,47 @@ func (e *localTransferExecutor) TransferLocal(ctx context.Context, srcPath, dest
 // - link / softlink 在目标创建真实目录树并逐文件链接，确保补齐标准空目录时绝不污染做种源目录；
 // - move 在同分区且目标不存在时 O(1) 直接 os.Rename，跨分区自动降级逐文件移动并清理空源目录；
 // - 迁移完成后若源或目标属于 BDMV 原盘，自动补齐全部 15 个 Blu-ray 标准子目录。
-func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst string, mode chain.TransferMode, srcInfo os.FileInfo) error {
+func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst string, mode chain.TransferMode, srcInfo os.FileInfo) (bool, error) {
 	isBluray := chain.IsLocalBlurayDir(src)
 	if sameLocalFile(src, dst, srcInfo) {
 		if isBluray {
-			return chain.EnsureBlurayStandardDirs(dst)
+			return false, chain.EnsureBlurayStandardDirs(dst)
 		}
-		return nil
+		return false, nil
 	}
 	absSrc, err1 := filepath.Abs(src)
 	absDst, err2 := filepath.Abs(dst)
 	if err1 == nil && err2 == nil {
 		if rel, rerr := filepath.Rel(absSrc, absDst); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			return fmt.Errorf("拒绝将目录整理到其自身子目录中: src=%s dst=%s", src, dst)
+			return false, fmt.Errorf("拒绝将目录整理到其自身子目录中: src=%s dst=%s", src, dst)
 		}
 		if rel, rerr := filepath.Rel(absDst, absSrc); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			return fmt.Errorf("拒绝将目录整理到其父目录覆盖自身: src=%s dst=%s", src, dst)
+			return false, fmt.Errorf("拒绝将目录整理到其父目录覆盖自身: src=%s dst=%s", src, dst)
 		}
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
 	if normMode == "move" {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return fmt.Errorf("创建目标父目录失败: %w", err)
+			return false, fmt.Errorf("创建目标父目录失败: %w", err)
 		}
 		if _, statErr := os.Stat(dst); os.IsNotExist(statErr) {
 			if rerr := os.Rename(src, dst); rerr == nil {
 				cleanLocalBlurayJunkFiles(dst)
 				if isBluray || chain.IsLocalBlurayDir(dst) {
-					return chain.EnsureBlurayStandardDirs(dst)
+					return false, chain.EnsureBlurayStandardDirs(dst)
 				}
-				return nil
+				return false, nil
 			}
 		}
 	}
 
 	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return fmt.Errorf("创建目标目录失败: %w", err)
+		return false, fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
 	var srcSubDirs []string
+	fellBack := false
 	walkErr := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -180,7 +265,11 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 		}
 		switch normMode {
 		case "link", "hardlink":
-			return hardlinkOrFallbackCopy(ctx, p, targetPath)
+			fb, lerr := hardlinkOrFallbackCopy(ctx, p, targetPath)
+			if fb {
+				fellBack = true
+			}
+			return lerr
 		case "move":
 			if rerr := os.Rename(p, targetPath); rerr == nil {
 				return nil
@@ -199,7 +288,7 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 		}
 	})
 	if walkErr != nil {
-		return walkErr
+		return false, walkErr
 	}
 
 	if normMode == "move" {
@@ -213,10 +302,10 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 
 	if isBluray || chain.IsLocalBlurayDir(dst) {
 		if err := chain.EnsureBlurayStandardDirs(dst); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return fellBack, nil
 }
 
 func cleanLocalBlurayJunkFiles(root string) {
@@ -255,16 +344,19 @@ func tempSiblingPath(dst string) string {
 	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".mp-tmp-"+hex.EncodeToString(rnd[:]))
 }
 
-func hardlinkOrFallbackCopy(ctx context.Context, src, dst string) error {
+func hardlinkOrFallbackCopy(ctx context.Context, src, dst string) (bool, error) {
 	tmp := tempSiblingPath(dst)
 	if err := os.Link(src, tmp); err == nil {
 		if rerr := os.Rename(tmp, dst); rerr == nil {
-			return nil
+			return false, nil
 		}
 		_ = os.Remove(tmp)
 	}
 	// 跨分区 EXDEV 或底层文件系统不支持硬链时自动降级安全流式拷贝
-	return copyFileAtomic(ctx, src, dst)
+	if err := copyFileAtomic(ctx, src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func symlinkAtomic(src, dst string) error {

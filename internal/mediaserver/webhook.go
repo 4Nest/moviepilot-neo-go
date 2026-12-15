@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,12 +29,37 @@ const (
 
 // SyncDeletePolicy 定义同步删除策略（支持运行期热更新）。
 type SyncDeletePolicy struct {
-	Enabled        bool   `json:"enabled"`
-	Mode           string `json:"mode"`             // confirm | auto_strm | auto_both
-	NotifyTelegram bool   `json:"notify_telegram"`  // 是否发送 TG 通知
-	SkipVirtual    bool   `json:"skip_virtual"`     // 是否自动忽略 Emby 虚拟占位条目 (item_isvirtual=true)
-	EmbyPathPrefix string `json:"emby_path_prefix"` // 可选：Emby 内部 STRM 根路径前缀（如 /media/strm）
-	LocalStrmRoot  string `json:"local_strm_root"`  // 本机 STRM 输出根目录（用于前缀映射）
+	Enabled          bool     `json:"enabled"`
+	Mode             string   `json:"mode"`                         // confirm | auto_strm | auto_both
+	NotifyTelegram   bool     `json:"notify_telegram"`              // 是否发送 TG 通知
+	SkipVirtual      bool     `json:"skip_virtual"`                 // 是否自动忽略 Emby 虚拟占位条目 (item_isvirtual=true)
+	EmbyPathPrefix   string   `json:"emby_path_prefix"`             // 可选：Emby 内部 STRM 根路径前缀（如 /media/strm）
+	LocalStrmRoot    string   `json:"local_strm_root"`              // 本机 STRM 输出根目录（用于前缀映射）
+	AllowedStrmRoots []string `json:"allowed_strm_roots,omitempty"` // 允许同步删除的全部合法本地 STRM 根目录（含多映射目录）
+}
+
+func (pol SyncDeletePolicy) effectiveAllowedStrmRoots() []string {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(r string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(r), "/")
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	add(pol.LocalStrmRoot)
+	for _, r := range pol.AllowedStrmRoots {
+		add(r)
+	}
+	return roots
 }
 
 // NormalizeSyncDeleteMode 规范化同步删除模式，未知值回退到 confirm。
@@ -72,6 +98,15 @@ func (p *WebhookProcessor) SetSyncDeletePolicy(pol SyncDeletePolicy) {
 	pol.Mode = NormalizeSyncDeleteMode(pol.Mode)
 	pol.EmbyPathPrefix = strings.TrimRight(strings.TrimSpace(pol.EmbyPathPrefix), "/")
 	pol.LocalStrmRoot = strings.TrimRight(strings.TrimSpace(pol.LocalStrmRoot), "/")
+	if len(pol.AllowedStrmRoots) > 0 {
+		cleanedRoots := make([]string, 0, len(pol.AllowedStrmRoots))
+		for _, r := range pol.AllowedStrmRoots {
+			if tr := strings.TrimRight(strings.TrimSpace(r), "/"); tr != "" {
+				cleanedRoots = append(cleanedRoots, tr)
+			}
+		}
+		pol.AllowedStrmRoots = cleanedRoots
+	}
 	p.mu.Lock()
 	p.policy = pol
 	p.policyConfigured = true
@@ -548,9 +583,37 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	}
 
 	mappedPath := mapEmbyPathToLocal(ev.ItemPath, pol.EmbyPathPrefix, pol.LocalStrmRoot)
+	allowedRoots := pol.effectiveAllowedStrmRoots()
 	var cloudPath, strmPath string
 	if mappedPath != "" {
+		if domain.HasDotDotSegment(mappedPath) {
+			if p.Logger != nil {
+				p.Logger.WarnContext(ctx, "拦截含路径穿越段的 Webhook 删片事件",
+					"server", ev.ServerName, "item_path", ev.ItemPath, "mapped_path", mappedPath)
+			}
+			return nil, fmt.Errorf("mediaserver: 拒绝含路径穿越段的删片路径 %q", mappedPath)
+		}
 		if strings.HasSuffix(strings.ToLower(mappedPath), ".strm") {
+			if len(allowedRoots) > 0 {
+				validPath, boundErr := domain.ValidatePathStrictlyUnderRoots(mappedPath, allowedRoots...)
+				if boundErr != nil {
+					// 若越界路径命中本地系统敏感目录（如 /config、/etc）或本机磁盘真实存在该文件，属于越界删本地文件企图，必须在入口硬拒绝！
+					// 若本机不存在且非敏感路径（如尚未配置 EmbyPathPrefix 时的 Emby 容器远程虚拟前缀 /strm/...），则不绑定本地 strmPath（置空），仅入队供展示/拒绝。
+					_, statErr := os.Lstat(mappedPath)
+					localExists := statErr == nil
+					if localExists || domain.IsBlockedSensitivePath(mappedPath, domain.PathGuardOptions{}) {
+						if p.Logger != nil {
+							p.Logger.WarnContext(ctx, "拦截越界 STRM 删片事件（路径不在允许的 STRM 根目录内，已拒绝创建待删确认单）",
+								"server", ev.ServerName, "title", ev.ItemName, "item_path", ev.ItemPath,
+								"mapped_path", mappedPath, "allowed_roots", allowedRoots, "error", boundErr.Error())
+						}
+						return nil, fmt.Errorf("mediaserver: 拒绝越界 STRM 删片路径 %q: %w", mappedPath, boundErr)
+					}
+					mappedPath = ""
+				} else {
+					mappedPath = validPath
+				}
+			}
 			strmPath = mappedPath
 		}
 		if p.StrmStore != nil {
@@ -573,6 +636,16 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 					// 多文件目录场景：取共同父目录作为云端目录展示
 					cloudPath = filepath.ToSlash(filepath.Dir(matches[0].CloudPath))
 				}
+			}
+		}
+		if strmPath != "" && len(allowedRoots) > 0 {
+			if _, boundErr := domain.ValidatePathStrictlyUnderRoots(strmPath, allowedRoots...); boundErr != nil {
+				if p.Logger != nil {
+					p.Logger.WarnContext(ctx, "拦截越界关联 STRM 删片记录（路径不在允许的 STRM 根目录内）",
+						"server", ev.ServerName, "title", ev.ItemName, "strm_path", strmPath,
+						"allowed_roots", allowedRoots, "error", boundErr.Error())
+				}
+				return nil, fmt.Errorf("mediaserver: 拒绝越界 STRM 删片路径 %q: %w", strmPath, boundErr)
 			}
 		}
 	}
