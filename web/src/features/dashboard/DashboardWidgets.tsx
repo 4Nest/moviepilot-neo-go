@@ -66,6 +66,7 @@ import { formatPercentSafe, type NormalizedNeoWarpMetrics } from '@/lib/formatMe
 import { resolveCloud115AvatarUrl, resolveMediaImageUrl } from '@/lib/mediaImage'
 import type {
   Cloud115AccountInfo,
+  Cloud139StatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
   MediaItem,
@@ -593,9 +594,12 @@ function getCloudChannelHint(label: string): string {
   return `当前活跃通道：${label}`
 }
 
+const DASHBOARD_CLOUD_TAB_KEY = 'mp-neo-dashboard-cloud-tab'
+
 export function Cloud115Widget({
   account,
   guard,
+  cloud139,
   loading,
   error,
   guardError,
@@ -604,6 +608,7 @@ export function Cloud115Widget({
 }: {
   account?: Cloud115AccountInfo | null
   guard?: (Partial<CloudGuardStatus> & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
+  cloud139?: Cloud139StatusInfo | null
   loading: boolean
   guardError?: unknown
 } & WidgetQueryStateProps) {
@@ -615,6 +620,33 @@ export function Cloud115Widget({
       effectiveAccount?.user_id ||
       (effectiveAccount?.total || 0) > 0,
   )
+  const c139Configured = Boolean(cloud139?.configured)
+
+  const [selectedCloud, setSelectedCloud] = useState<'u115' | 'u139'>(() => {
+    try {
+      const saved = localStorage.getItem(DASHBOARD_CLOUD_TAB_KEY)
+      if (saved === 'u139' || saved === 'u115') return saved
+    } catch {
+      // ignore
+    }
+    return 'u115'
+  })
+
+  // 若未配置移动云盘则锁定展示 115；若仅配置了移动云盘未配置 115 则自动切至移动云盘
+  const activeCloud: 'u115' | 'u139' = !c139Configured
+    ? 'u115'
+    : !configured && !error && !guardError
+      ? 'u139'
+      : selectedCloud
+
+  const switchCloud = (next: 'u115' | 'u139') => {
+    setSelectedCloud(next)
+    try {
+      localStorage.setItem(DASHBOARD_CLOUD_TAB_KEY, next)
+    } catch {
+      // ignore
+    }
+  }
 
   const total = effectiveAccount?.total || 0
   const used =
@@ -695,20 +727,132 @@ export function Cloud115Widget({
             ? formatCloudChannelLabel(guard.active_channel)
             : ''
 
+  // 中国移动云盘（u139）展示数据
+  const c139Total = cloud139?.total || 0
+  const c139Used =
+    typeof cloud139?.used === 'number'
+      ? cloud139.used
+      : c139Total > 0 && typeof cloud139?.available === 'number'
+        ? Math.max(0, c139Total - cloud139.available)
+        : 0
+  const c139Avail =
+    typeof cloud139?.available === 'number' && Number.isFinite(cloud139.available) && cloud139.available >= 0
+      ? cloud139.available
+      : Math.max(0, c139Total - c139Used)
+  const c139Pct = c139Total > 0 ? Math.min(100, Math.max(0, (c139Used / c139Total) * 100)) : 0
+  const c139Healthy = c139Configured && cloud139?.healthy !== false
+  const c139Days =
+    typeof cloud139?.expires_in_days === 'number' && Number.isFinite(cloud139.expires_in_days)
+      ? cloud139.expires_in_days
+      : 0
+  const c139ExpiringSoon = c139Days > 0 && c139Days <= 15
+  const c139ExpireText = (() => {
+    const ts = cloud139?.expires_at
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+    const date = new Date(ts > 1e12 ? ts : ts * 1000)
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN')
+  })()
+  const c139ModeLabel = cloud139?.mode === 'personal_old' ? '旧版个人云' : '新版个人云'
+  const c139DotStatus: 'ok' | 'warn' | 'err' | 'idle' = !c139Configured
+    ? 'idle'
+    : !c139Healthy
+      ? 'err'
+      : c139ExpiringSoon
+        ? 'warn'
+        : 'ok'
+  const c139StatusLabel = !c139Configured
+    ? '未连接'
+    : !c139Healthy
+      ? '异常'
+      : c139ExpiringSoon
+        ? '临期续期'
+        : '正常'
+
   // 主账号与风控接口报错且本地无可用账号数据时，展示错误重试态而非误报「尚未连接」
-  const cardError = !configured && (error || guardError) ? error || guardError : null
+  const cardError = activeCloud === 'u115' && !configured && (error || guardError) ? error || guardError : null
+  const activeDotStatus = activeCloud === 'u139' ? c139DotStatus : guardDotStatus
+  const activeStatusLabel = activeCloud === 'u139' ? c139StatusLabel : guardLabel
+  const activeTitle = activeCloud === 'u139' ? '中国移动云盘' : '115 网盘'
 
   return (
     <DashboardCard
-      title="115 网盘"
+      title={activeTitle}
       className="h-full min-h-[168px]"
       error={cardError}
       errorTitle="115 网盘状态加载失败"
       onRetry={onRetry}
       retrying={retrying}
       append={
-        <div className="flex items-center gap-2.5">
-          {!cardError && <StatusDot status={guardDotStatus} pulse={guardState === 'cooldown'} label={guardLabel} />}
+        <div className="flex items-center gap-2">
+          {c139Configured && (
+            <div
+              role="tablist"
+              aria-label="切换网盘"
+              className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeCloud === 'u115'}
+                onClick={() => switchCloud('u115')}
+                className={cn(
+                  'h-5 px-1.5 rounded-[5px] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors',
+                  activeCloud === 'u115'
+                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] shadow-xs'
+                    : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    guardDotStatus === 'ok'
+                      ? 'bg-[var(--status-ok)]'
+                      : guardDotStatus === 'err'
+                        ? 'bg-[var(--status-err)]'
+                        : guardDotStatus === 'warn'
+                          ? 'bg-[var(--status-warn)]'
+                          : 'bg-[var(--fg-muted)]/50',
+                  )}
+                />
+                <span>115</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeCloud === 'u139'}
+                onClick={() => switchCloud('u139')}
+                className={cn(
+                  'h-5 px-1.5 rounded-[5px] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors',
+                  activeCloud === 'u139'
+                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] shadow-xs'
+                    : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    c139DotStatus === 'ok'
+                      ? 'bg-[var(--status-ok)]'
+                      : c139DotStatus === 'err'
+                        ? 'bg-[var(--status-err)]'
+                        : c139DotStatus === 'warn'
+                          ? 'bg-[var(--status-warn)]'
+                          : 'bg-[var(--fg-muted)]/50',
+                  )}
+                />
+                <span>移动</span>
+              </button>
+            </div>
+          )}
+          {!cardError && (
+            <StatusDot
+              status={activeDotStatus}
+              pulse={activeCloud === 'u115' && guardState === 'cooldown'}
+              label={activeStatusLabel}
+            />
+          )}
           <Link
             to="/cloud"
             className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
@@ -718,7 +862,89 @@ export function Cloud115Widget({
         </div>
       }
     >
-      {loading ? (
+      {activeCloud === 'u139' ? (
+        <div className="flex-1 flex flex-col justify-between gap-3">
+          {/* 移动云盘账号摘要 */}
+          <div className="flex items-center justify-between gap-2.5 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="h-9 w-9 rounded-full border border-[var(--border-subtle)] bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)] flex items-center justify-center shrink-0">
+                <Cloud className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                    {cloud139?.phone_masked || cloud139?.user_name || '移动云盘'}
+                  </span>
+                  <Badge tone="info">{c139ModeLabel}</Badge>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
+                  {c139ExpireText && <span className="mp-privacy">至 {c139ExpireText}</span>}
+                  {c139ExpireText && c139Days > 0 ? ' · ' : ''}
+                  {c139Days > 0 && <span>令牌剩余 {c139Days} 天</span>}
+                  {!c139ExpireText && c139Days <= 0 && '已授权连接'}
+                </div>
+              </div>
+            </div>
+            <Badge
+              tone={c139ExpiringSoon ? 'warn' : 'neutral'}
+              title="剩余有效期不足 15 天时系统将自动续期令牌"
+              className="shrink-0 cursor-help"
+            >
+              {c139ExpiringSoon ? '即将续期' : '自动续期'}
+            </Badge>
+          </div>
+
+          {/* 移动云盘空间容量进度 */}
+          {c139Total > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                <div className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
+                  {cloud139?.total_format || formatBytes(c139Total)}
+                </div>
+                <span className="text-[12px] text-[var(--fg-muted)]">
+                  剩余 {cloud139?.remain_format || formatBytes(c139Avail)}
+                </span>
+              </div>
+              <div className="h-[6px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    c139Pct > 90
+                      ? 'bg-[var(--status-err)]'
+                      : c139Pct > 75
+                        ? 'bg-[var(--status-warn)]'
+                        : 'bg-[var(--status-ok)]',
+                  )}
+                  style={{ width: `${c139Pct}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[12px] text-[var(--fg-secondary)] tabular-nums">
+                <span>已用 {cloud139?.used_format || formatBytes(c139Used)}</span>
+                <span className="font-medium">{c139Pct.toFixed(1)}%</span>
+              </div>
+            </div>
+          )}
+
+          {!c139Healthy && (
+            <div
+              role="alert"
+              className="rounded-[9px] bg-[var(--status-err-soft)] px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] text-[var(--status-err)]"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{cloud139?.error || '移动云盘连接异常，请检查凭据'}</span>
+              </span>
+              <Link
+                to="/cloud"
+                className="mp-touch-target shrink-0 inline-flex items-center gap-0.5 font-semibold hover:underline whitespace-nowrap"
+              >
+                前往处理
+                <ArrowUpRight className="h-3 w-3" />
+              </Link>
+            </div>
+          )}
+        </div>
+      ) : loading ? (
         <div className="space-y-3 my-auto">
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-5 w-40" />

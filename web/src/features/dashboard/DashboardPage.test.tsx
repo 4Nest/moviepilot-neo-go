@@ -318,6 +318,46 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(dualBadge.getAttribute('title')).toContain('OpenAPI')
   })
 
+  it('Cloud115Widget 接入移动云盘后支持 115 / 移动无缝切换查看容量与令牌续期状态', () => {
+    render(
+      wrapQuery(
+        <Cloud115Widget
+          loading={false}
+          account={{
+            configured: true,
+            user_name: 'Lululu',
+            total: 2000,
+            used: 700,
+            has_openapi: true,
+            has_cookie: true,
+          }}
+          cloud139={{
+            configured: true,
+            healthy: true,
+            mode: 'personal_new',
+            phone_masked: '138****0000',
+            total: 40 * 1024 ** 3,
+            used: 178 * 1024 ** 2,
+            total_format: '40.00 GB',
+            used_format: '178.00 MB',
+            remain_format: '39.83 GB',
+            expires_in_days: 29,
+          }}
+        />,
+      ),
+    )
+
+    expect(screen.getByRole('heading', { name: '115 网盘' })).toBeInTheDocument()
+    const u139Tab = screen.getByRole('tab', { name: '移动' })
+    fireEvent.click(u139Tab)
+
+    expect(screen.getByRole('heading', { name: '中国移动云盘' })).toBeInTheDocument()
+    expect(screen.getByText('138****0000')).toBeInTheDocument()
+    expect(screen.getByText('40.00 GB')).toBeInTheDocument()
+    expect(screen.getByText('剩余 39.83 GB')).toBeInTheDocument()
+    expect(screen.getByText('令牌剩余 29 天')).toBeInTheDocument()
+  })
+
   it('AiringTodayWidget 合并今日播出集号、展示隐私脱敏类名并在无排期时展示活跃订阅追更摘要', () => {
     const today = new Date()
     const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`

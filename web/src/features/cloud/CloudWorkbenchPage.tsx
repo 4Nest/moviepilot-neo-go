@@ -308,6 +308,9 @@ function countDiffKeys<T extends Record<string, any>>(a: T, b: T): number {
   return count
 }
 
+const CLOUD_HERO_GRID_CLASS =
+  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[232px_minmax(0,1fr)_208px_224px] xl:grid-cols-[248px_minmax(0,1fr)_228px_236px] items-center gap-4 lg:gap-5'
+
 export default function CloudWorkbenchPage() {
   const formId = useId()
   const queryClient = useQueryClient()
@@ -1398,8 +1401,8 @@ export default function CloudWorkbenchPage() {
                 </Button>
               </div>
             ) : (
-            <div className="p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[minmax(220px,auto)_1fr_minmax(260px,auto)] items-center gap-4 lg:gap-6">
-              {/* 左段：115 账号身份 */}
+            <div className={CLOUD_HERO_GRID_CLASS}>
+              {/* 第 1 列：115 账号身份 */}
               {account ? (
                 <div className="flex items-center gap-3.5 min-w-0">
                   {account.avatar && !avatarErr ? (
@@ -1504,10 +1507,10 @@ export default function CloudWorkbenchPage() {
                 </span>
               </div>
 
-              {/* 右段：空间容量进度 + 快捷操作 */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3.5 shrink-0">
+              {/* 第 3 列：空间容量进度（固定列宽与移动云盘严格对齐） */}
+              <div className="min-w-0">
                 {account && (account.total || 0) > 0 && (
-                  <div className="min-w-[200px] sm:w-[228px] space-y-1.5">
+                  <div className="w-full space-y-1.5">
                     <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
                       <span className="text-[var(--fg-primary)] font-semibold">
                         {account.used_format || formatBytes(account.used || 0)}
@@ -1516,46 +1519,47 @@ export default function CloudWorkbenchPage() {
                           / {account.total_format || formatBytes(account.total || 0)}
                         </span>
                       </span>
-                      <span className="text-[11px] text-[var(--fg-muted)]">
+                      <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
                         剩 {account.remain_format || formatBytes(account.available || 0)}
                       </span>
                     </div>
                     <ProgressBar value={spaceUsedPct} tone={spaceUsedPct > 90 ? 'warn' : 'accent'} />
                   </div>
                 )}
+              </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {(account || hasCookie) && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="mp-touch-target"
-                      loading={lifeEventMut.isPending}
-                      onClick={() => lifeEventMut.mutate()}
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      增量同步
-                    </Button>
-                  )}
+              {/* 第 4 列：快捷操作（固定列宽右对齐） */}
+              <div className="flex items-center lg:justify-end gap-1.5 shrink-0">
+                {(account || hasCookie) && (
                   <Button
                     size="sm"
-                    variant={account ? 'ghost' : 'primary'}
+                    variant="secondary"
                     className="mp-touch-target"
-                    onClick={() => openQrModal(account ? defaultAuthModalMode : 'oauth')}
+                    loading={lifeEventMut.isPending}
+                    onClick={() => lifeEventMut.mutate()}
                   >
-                    <QrCode className="h-3.5 w-3.5" />
-                    {account ? '授权登录' : hasCookie ? '授权 OpenAPI' : '立即扫码登录'}
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    增量同步
                   </Button>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    title="115 参数设置"
-                    aria-label="115 参数设置"
-                    onClick={() => setActiveTab('settings')}
-                  >
-                    <Settings className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+                )}
+                <Button
+                  size="sm"
+                  variant={account ? 'ghost' : 'primary'}
+                  className="mp-touch-target"
+                  onClick={() => openQrModal(account ? defaultAuthModalMode : 'oauth')}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  {account ? '授权登录' : hasCookie ? '授权 OpenAPI' : '立即扫码登录'}
+                </Button>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="115 参数设置"
+                  aria-label="115 参数设置"
+                  onClick={() => setActiveTab('settings')}
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                </Button>
               </div>
             </div>
             )}
@@ -1660,8 +1664,8 @@ export default function CloudWorkbenchPage() {
                     </Button>
                   </div>
                 ) : (
-                  <div className="p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[minmax(220px,auto)_1fr_minmax(260px,auto)] items-center gap-4 lg:gap-6">
-                    {/* 左段：移动云盘身份与账号信息 */}
+                  <div className={CLOUD_HERO_GRID_CLASS}>
+                    {/* 第 1 列：移动云盘身份与账号信息 */}
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div
                         className={cn(
@@ -1762,10 +1766,10 @@ export default function CloudWorkbenchPage() {
                       </span>
                     </div>
 
-                    {/* 右段：空间容量进度条 + 与 115 对齐的快捷操作 */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3.5 shrink-0">
+                    {/* 第 3 列：空间容量进度条（固定列宽与 115 严格对齐） */}
+                    <div className="min-w-0">
                       {c139Configured && c139Total > 0 && (
-                        <div className="min-w-[200px] sm:w-[228px] space-y-1.5">
+                        <div className="w-full space-y-1.5">
                           <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
                             <span className="text-[var(--fg-primary)] font-semibold">
                               {c139?.used_format || formatBytes(c139Used)}
@@ -1774,37 +1778,38 @@ export default function CloudWorkbenchPage() {
                                 / {c139?.total_format || formatBytes(c139Total)}
                               </span>
                             </span>
-                            <span className="text-[11px] text-[var(--fg-muted)]">
+                            <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
                               剩 {c139?.remain_format || formatBytes(c139Avail)}
                             </span>
                           </div>
                           <ProgressBar value={c139Pct} tone={c139Pct > 90 ? 'warn' : 'accent'} />
                         </div>
                       )}
+                    </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {c139Configured && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            className="mp-touch-target"
-                            loading={cloud139Q.isFetching}
-                            onClick={() => void cloud139Q.refetch()}
-                          >
-                            <RefreshCw className="h-3.5 w-3.5" />
-                            刷新状态
-                          </Button>
-                        )}
+                    {/* 第 4 列：快捷操作（固定列宽右对齐） */}
+                    <div className="flex items-center lg:justify-end gap-1.5 shrink-0">
+                      {c139Configured && (
                         <Button
                           size="sm"
-                          variant={c139Configured ? 'ghost' : 'primary'}
+                          variant="secondary"
                           className="mp-touch-target"
-                          onClick={() => navigate('/settings?tab=directory')}
+                          loading={cloud139Q.isFetching}
+                          onClick={() => void cloud139Q.refetch()}
                         >
-                          <Settings className="h-3.5 w-3.5" />
-                          {c139Configured ? '管理配置' : '立即配置'}
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          刷新状态
                         </Button>
-                      </div>
+                      )}
+                      <Button
+                        size="sm"
+                        variant={c139Configured ? 'ghost' : 'primary'}
+                        className="mp-touch-target"
+                        onClick={() => navigate('/settings?tab=directory')}
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        {c139Configured ? '管理配置' : '立即配置'}
+                      </Button>
                     </div>
                   </div>
                 )}

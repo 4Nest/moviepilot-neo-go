@@ -1232,13 +1232,15 @@ export default function DashboardPage() {
           <Cloud115Widget
             account={cloud115UsageQ.data}
             guard={cloudGuardQ.data}
+            cloud139={cloud139UsageQ.data}
             loading={cloud115UsageQ.isLoading && !cloudGuardQ.data && !cloud115UsageQ.isError}
             error={cloud115UsageQ.isError ? cloud115UsageQ.error || true : null}
             guardError={cloudGuardQ.isError ? cloudGuardQ.error || true : null}
-            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching) && !cloud115UsageQ.isLoading}
+            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching || cloud139UsageQ.isFetching) && !cloud115UsageQ.isLoading}
             onRetry={() => {
               void cloud115UsageQ.refetch()
               void cloudGuardQ.refetch()
+              void cloud139UsageQ.refetch()
             }}
           />
         )
