@@ -24,6 +24,26 @@ export interface Cloud115AccountInfo {
   has_cookie?: boolean
 }
 
+export interface Cloud139StatusInfo {
+  configured?: boolean
+  healthy?: boolean
+  error?: string
+  mode?: 'personal_new' | 'personal_old' | string
+  phone?: string
+  phone_masked?: string
+  user_name?: string
+  api_host?: string
+  expires_at?: number
+  expires_in_days?: number
+  total?: number
+  available?: number
+  used?: number
+  total_format?: string
+  used_format?: string
+  remain_format?: string
+  root_id?: string
+}
+
 export interface StorageStat {
   total_storage: number
   used_storage: number

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -77,6 +78,7 @@ func DecompressMediaStreams(compressed []byte) ([]domain.MediaStream, error) {
 // MediaKeyForRecord 严格按计划 4.2 规范构造 strm_mediainfo_cache.media_key：
 // - 115 自有文件用 pick_code；
 // - 分享直挂用 share:<share_code>:<remote_file_id>；
+// - 其他支持 file_id 的网盘（如移动云盘 u139）用 file:<remote_file_id>；
 // - 其他存储用 path_sha256。
 func MediaKeyForRecord(rec *domain.StrmRecord) string {
 	if rec == nil {
@@ -87,6 +89,9 @@ func MediaKeyForRecord(rec *domain.StrmRecord) string {
 	}
 	if rec.ShareCode != "" && rec.RemoteFileID != "" {
 		return "share:" + rec.ShareCode + ":" + rec.RemoteFileID
+	}
+	if rec.RemoteFileID != "" {
+		return "file:" + rec.RemoteFileID
 	}
 	src := rec.CloudPath
 	if src == "" {
@@ -106,6 +111,23 @@ type MediaInfoProber struct {
 	ProbeTimeout      time.Duration // 默认 5s
 	CloudHeadBytes    int64         // 云端探测拉取开头字节数，默认 4 MiB
 	HTTPClient        *http.Client
+	Logger            *slog.Logger
+}
+
+// SetLogger 注入 MediaInfo 探测结构化日志记录器。
+func (p *MediaInfoProber) SetLogger(l *slog.Logger) {
+	if p != nil {
+		p.Logger = l
+	}
+}
+
+// MediaInfoBackfillSummary 汇总一次批量云端 MediaInfo 探测补全任务执行结果。
+type MediaInfoBackfillSummary struct {
+	Total     int    `json:"total"`
+	Probed    int    `json:"probed"`
+	Failed    int    `json:"failed"`
+	LastError string `json:"last_error,omitempty"`
+	SpanMs    int64  `json:"span_ms"`
 }
 
 func NewMediaInfoProber(store domain.StrmMetaStore, resolver domain.CloudLinkResolver) *MediaInfoProber {
@@ -125,8 +147,14 @@ func NewMediaInfoProber(store domain.StrmMetaStore, resolver domain.CloudLinkRes
 // ProbeLocalAndPersist 本地整理上云时快速提取媒体头（支持非 ASCII 路径零拷贝硬链绕过 + ffprobe 降级 + 纯 Go 轻量容器头兜底），
 // 压缩校验并写入 strm_mediainfo_cache，可选导出同目录 -mediainfo.json。
 func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPath string, rec *domain.StrmRecord, sidecarTargetStrmPath string) (*domain.StrmMediaInfo, []byte, error) {
+	startAt := time.Now()
 	info, err := p.ProbeFile(ctx, localVideoPath)
 	if err != nil {
+		if p.Logger != nil {
+			p.Logger.WarnContext(ctx, fmt.Sprintf("本地 MediaInfo 探测失败：%s", filepath.Base(localVideoPath)),
+				"path", localVideoPath, "stage", "probe_local",
+				"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+		}
 		return nil, nil, err
 	}
 	if rec != nil {
@@ -154,15 +182,31 @@ func (p *MediaInfoProber) ProbeLocalAndPersist(ctx context.Context, localVideoPa
 
 	zstBytes, err := CompressMediaStreams(info.Streams)
 	if err != nil {
+		if p.Logger != nil {
+			p.Logger.WarnContext(ctx, fmt.Sprintf("压缩本地 MediaInfo 流信息失败：%s", filepath.Base(localVideoPath)),
+				"path", localVideoPath, "stage", "compress",
+				"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+		}
 		return nil, nil, err
 	}
 	if p.Store != nil {
 		if err := p.Store.UpsertStrmMediaInfo(ctx, info); err != nil {
+			if p.Logger != nil {
+				p.Logger.WarnContext(ctx, fmt.Sprintf("持久化本地 MediaInfo 失败：%s", filepath.Base(localVideoPath)),
+					"path", localVideoPath, "media_key", info.MediaKey, "stage", "persist",
+					"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+			}
 			return nil, nil, err
 		}
 	}
 	if p.ExportSidecarJSON && sidecarTargetStrmPath != "" {
 		_ = exportSidecarMediaInfoJSON(sidecarTargetStrmPath, info)
+	}
+	if p.Logger != nil {
+		p.Logger.DebugContext(ctx, fmt.Sprintf("本地 MediaInfo 探测完成：%s", filepath.Base(localVideoPath)),
+			"path", localVideoPath, "media_key", info.MediaKey, "container", info.Container,
+			"video_range", info.VideoRange, "streams", len(info.Streams),
+			"span_ms", time.Since(startAt).Milliseconds())
 	}
 	return info, zstBytes, nil
 }
@@ -479,8 +523,76 @@ func probeLightweightHeader(filePath string, fileSize int64) (*domain.StrmMediaI
 
 // BackfillCloudMediaInfo 对纯云端（LifeEvent / ShareMount）新增条目以 P2 低优限速拉取开头少量字节做探测并持久化。
 func (p *MediaInfoProber) BackfillCloudMediaInfo(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmMediaInfo, error) {
+	return p.backfillCloudMediaInfo(ctx, rec, true)
+}
+
+// BackfillBatch 批量执行云端 MediaInfo 探测补全，统一输出任务开始与完成/异常汇总日志（避免单条高频刷屏）。
+func (p *MediaInfoProber) BackfillBatch(ctx context.Context, records []domain.StrmRecord) MediaInfoBackfillSummary {
+	startAt := time.Now()
+	summary := MediaInfoBackfillSummary{Total: len(records)}
+	if len(records) == 0 {
+		return summary
+	}
+	if p.Logger != nil {
+		p.Logger.InfoContext(ctx, fmt.Sprintf("开始批量 MediaInfo 探测补全任务（待探测 %d 条）", len(records)),
+			"total", len(records))
+	}
+	const maxDetailWarn = 3
+	for i := range records {
+		if ctx.Err() != nil {
+			summary.LastError = ctx.Err().Error()
+			break
+		}
+		rec := records[i]
+		// 前 3 条失败输出详细 WARN 原因，后续失败汇总到批次结尾防止刷屏
+		logDetailWarn := summary.Failed < maxDetailWarn
+		if _, err := p.backfillCloudMediaInfo(ctx, &rec, logDetailWarn); err != nil {
+			summary.Failed++
+			summary.LastError = err.Error()
+			continue
+		}
+		summary.Probed++
+	}
+	summary.SpanMs = time.Since(startAt).Milliseconds()
+	if p.Logger != nil {
+		attrs := []any{
+			"total", summary.Total,
+			"probed", summary.Probed,
+			"failed", summary.Failed,
+			"span_ms", summary.SpanMs,
+		}
+		if summary.LastError != "" {
+			attrs = append(attrs, "last_error", summary.LastError)
+		}
+		if summary.Failed > 0 || ctx.Err() != nil {
+			p.Logger.WarnContext(ctx, fmt.Sprintf("批量 MediaInfo 探测补全结束（含失败）：成功 %d / 失败 %d / 共 %d 条（耗时 %dms）",
+				summary.Probed, summary.Failed, summary.Total, summary.SpanMs), attrs...)
+		} else {
+			p.Logger.InfoContext(ctx, fmt.Sprintf("批量 MediaInfo 探测补全完成：成功 %d / 共 %d 条（耗时 %dms）",
+				summary.Probed, summary.Total, summary.SpanMs), attrs...)
+		}
+	}
+	return summary
+}
+
+func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domain.StrmRecord, logFailWarn bool) (*domain.StrmMediaInfo, error) {
+	startAt := time.Now()
 	if rec == nil || p.CloudResolver == nil {
 		return nil, errors.New("strm: 缺少 STRM 记录或 CloudLinkResolver")
+	}
+	fail := func(stage string, err error) (*domain.StrmMediaInfo, error) {
+		p.recordProbeFailure(ctx, rec, err)
+		if logFailWarn && p.Logger != nil {
+			p.Logger.WarnContext(ctx, fmt.Sprintf("MediaInfo 云端探测失败（%s）：%s", stage, filepath.Base(rec.MediaRelPath)),
+				"storage", rec.StorageSlug,
+				"media_rel_path", rec.MediaRelPath,
+				"pick_code", rec.PickCode,
+				"stage", stage,
+				"span_ms", time.Since(startAt).Milliseconds(),
+				"error", err.Error(),
+			)
+		}
+		return nil, err
 	}
 	link, err := p.CloudResolver.ResolveDirectLink(ctx, domain.CloudLinkRequest{
 		StorageSlug:      rec.StorageSlug,
@@ -492,8 +604,7 @@ func (p *MediaInfoProber) BackfillCloudMediaInfo(ctx context.Context, rec *domai
 		Priority:         domain.QoSP2Backfill,
 	})
 	if err != nil {
-		p.recordProbeFailure(ctx, rec, err)
-		return nil, err
+		return fail("resolve_link", err)
 	}
 
 	headBytes := p.CloudHeadBytes
@@ -502,8 +613,7 @@ func (p *MediaInfoProber) BackfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
 	if err != nil {
-		p.recordProbeFailure(ctx, rec, err)
-		return nil, err
+		return fail("build_request", err)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headBytes-1))
 	for k, v := range link.Headers {
@@ -511,34 +621,29 @@ func (p *MediaInfoProber) BackfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	resp, err := p.HTTPClient.Do(req)
 	if err != nil {
-		p.recordProbeFailure(ctx, rec, err)
-		return nil, err
+		return fail("download_head", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		httpErr := fmt.Errorf("云端探测 HTTP %d", resp.StatusCode)
-		p.recordProbeFailure(ctx, rec, httpErr)
-		return nil, httpErr
+		return fail("http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode))
 	}
 
 	tmp, err := os.CreateTemp("", "mp-cloud-probe-*"+filepath.Ext(rec.MediaRelPath))
 	if err != nil {
-		return nil, err
+		return fail("create_temp", err)
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
 	if _, err := io.Copy(tmp, io.LimitReader(resp.Body, headBytes)); err != nil {
 		_ = tmp.Close()
-		p.recordProbeFailure(ctx, rec, err)
-		return nil, err
+		return fail("read_head", err)
 	}
 	_ = tmp.Close()
 
 	info, err := p.ProbeFile(ctx, tmpPath)
 	if err != nil {
-		p.recordProbeFailure(ctx, rec, err)
-		return nil, err
+		return fail("probe_file", err)
 	}
 	info.StorageSlug = rec.StorageSlug
 	info.MediaKey = MediaKeyForRecord(rec)
@@ -555,6 +660,17 @@ func (p *MediaInfoProber) BackfillCloudMediaInfo(ctx context.Context, rec *domai
 
 	if p.Store != nil {
 		_ = p.Store.UpsertStrmMediaInfo(ctx, info)
+	}
+	if p.Logger != nil {
+		p.Logger.DebugContext(ctx, fmt.Sprintf("MediaInfo 云端探测完成：%s", filepath.Base(rec.MediaRelPath)),
+			"storage", rec.StorageSlug,
+			"media_rel_path", rec.MediaRelPath,
+			"pick_code", rec.PickCode,
+			"container", info.Container,
+			"video_range", info.VideoRange,
+			"streams", len(info.Streams),
+			"span_ms", time.Since(startAt).Milliseconds(),
+		)
 	}
 	return info, nil
 }

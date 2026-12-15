@@ -20,6 +20,8 @@ import (
 type itemSourceMapping struct {
 	ItemID           string
 	MediaSourceID    string
+	ItemType         string
+	SeriesID         string
 	StorageSlug      string
 	PickCode         string
 	ShareCode        string
@@ -412,10 +414,13 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 
 	ua := r.Header.Get("User-Agent")
 	ipBucket := p.linkCache.ResolveIPBucket(r)
+	clientIP := p.linkCache.ResolvePlaybackClientIP(r)
+	deviceID := ExtractEmbyDeviceID(r)
 	changed := false
 
 	itemPath := strVal(doc["Path"])
 	itemType := strVal(doc["Type"])
+	seriesID := strings.TrimSpace(strVal(doc["SeriesId"]))
 	if isStrmPath(itemPath) {
 		rec, mi := p.resolveStrmAndMediaInfo(r.Context(), itemPath)
 		if rec != nil {
@@ -484,6 +489,8 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 					p.saveSourceMapping(itemSourceMapping{
 						ItemID:           itemID,
 						MediaSourceID:    normMSID,
+						ItemType:         itemType,
+						SeriesID:         seriesID,
 						StorageSlug:      msRec.StorageSlug,
 						PickCode:         msRec.PickCode,
 						ShareCode:        msRec.ShareCode,
@@ -506,6 +513,8 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 			if !savedAnyMS {
 				p.saveSourceMapping(itemSourceMapping{
 					ItemID:           itemID,
+					ItemType:         itemType,
+					SeriesID:         seriesID,
 					StorageSlug:      rec.StorageSlug,
 					PickCode:         rec.PickCode,
 					ShareCode:        rec.ShareCode,
@@ -522,12 +531,15 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 			}
 			// 阶段 1：打开电影/单集详情页 T-3s 后台异步 P0 抢跑预热
 			if p.cfg.PrewarmOnDetail {
-				p.triggerPrewarmRecord(rec, ua, ipBucket, "detail")
+				p.triggerPrewarmRecord(rec, ua, ipBucket, clientIP, deviceID, "detail")
 			}
 		}
-	} else if p.cfg.PrewarmOnDetail && (strings.EqualFold(itemType, "Series") || strings.EqualFold(itemType, "Season")) {
-		// 打开剧集/季详情页时异步预热首播集或下一集
-		p.triggerPrewarmNextEpisodes(itemID, ua, ipBucket, "detail")
+	} else if p.cfg.PrewarmOnDetail && strings.EqualFold(itemType, "Series") {
+		// 打开剧集详情页时异步预热首播集
+		p.triggerPrewarmNextEpisodes(itemID, ua, ipBucket, clientIP, deviceID, "detail", true)
+	} else if p.cfg.PrewarmOnDetail && strings.EqualFold(itemType, "Season") && seriesID != "" {
+		// 打开季详情页时仅在确认具备有效 SeriesId 时预热该剧集剧集列表
+		p.triggerPrewarmNextEpisodes(seriesID, ua, ipBucket, clientIP, deviceID, "detail", true)
 	}
 
 	out := body
@@ -589,6 +601,9 @@ func (p *Proxy) lookupMediaInfoForRecord(ctx context.Context, rec *domain.StrmRe
 	}
 	if mi == nil && rec.ShareCode != "" && rec.RemoteFileID != "" {
 		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, rec.StorageSlug, "share:"+rec.ShareCode+":"+rec.RemoteFileID)
+	}
+	if mi == nil && rec.RemoteFileID != "" {
+		mi, _ = p.cfg.StrmStore.GetStrmMediaInfo(ctx, rec.StorageSlug, "file:"+rec.RemoteFileID)
 	}
 	if mi == nil && rec.MediaRelPath != "" {
 		mi, _ = p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, rec.MediaRelPath)
@@ -688,7 +703,20 @@ func (p *Proxy) resolveFromMapping(ctx context.Context, m itemSourceMapping) (*d
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
 		}
 	}
-	if m.PickCode != "" || (m.ShareCode != "" && m.RemoteFileID != "") || m.CloudPath != "" {
+	if p.cfg.StrmStore != nil && m.RemoteFileID != "" && m.ShareCode == "" {
+		slug := m.StorageSlug
+		if slug == "" {
+			slug = p.cfg.DefaultStorage
+		}
+		if rfStore, ok := p.cfg.StrmStore.(interface {
+			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
+		}); ok {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, slug, m.RemoteFileID); rec != nil {
+				return rec, p.lookupMediaInfoForRecord(ctx, rec)
+			}
+		}
+	}
+	if m.PickCode != "" || m.RemoteFileID != "" || m.CloudPath != "" {
 		rec := &domain.StrmRecord{
 			StrmPath:         m.StrmPath,
 			MediaRelPath:     m.MediaRelPath,
@@ -721,14 +749,26 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	if pc == "" {
 		pc = strings.TrimSpace(queryGetFold(q, "pickcode"))
 	}
-	// 解析路径段格式：/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>
-	if pc == "" {
-		pStorage, pPick := parseRedirectPathPickCode(u.Path)
+	// 解析路径段格式：
+	// - /redirect[/s/<storage>]/p/<pick_code>
+	// - /redirect[/s/<storage>]/f/<file_id>
+	// - /redirect[/s/<storage>]/share/<share_code>/<file_id>
+	shareCode := strings.TrimSpace(queryGetFold(q, "share_code"))
+	receiveCode := strings.TrimSpace(queryGetFold(q, "receive_code"))
+	fileID := strings.TrimSpace(queryGetFold(q, "file_id"))
+	if pc == "" && fileID == "" && shareCode == "" {
+		pStorage, pPick, pShare, pFileID := parseRedirectPathTarget(u.Path)
 		if storage == "" && pStorage != "" {
 			storage = pStorage
 		}
 		if pPick != "" {
 			pc = pPick
+		}
+		if pShare != "" {
+			shareCode = pShare
+		}
+		if pFileID != "" {
+			fileID = pFileID
 		}
 	}
 	if storage == "" {
@@ -737,6 +777,32 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	if pc != "" {
 		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, storage, pc); rec != nil {
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
+		}
+	}
+	if shareCode != "" && fileID != "" {
+		if rfStore, ok := p.cfg.StrmStore.(interface {
+			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
+		}); ok {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); rec != nil {
+				return rec, p.lookupMediaInfoForRecord(ctx, rec)
+			}
+		}
+		// 无索引记录时构造分享直挂临时记录（配合 lookupMediaInfoForRecord 命中 share:<code>:<fid>）
+		rec := &domain.StrmRecord{
+			StorageSlug:      storage,
+			ShareCode:        shareCode,
+			ShareReceiveCode: receiveCode,
+			RemoteFileID:     fileID,
+		}
+		return rec, p.lookupMediaInfoForRecord(ctx, rec)
+	}
+	if fileID != "" {
+		if rfStore, ok := p.cfg.StrmStore.(interface {
+			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
+		}); ok {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, storage, fileID); rec != nil {
+				return rec, p.lookupMediaInfoForRecord(ctx, rec)
+			}
 		}
 	}
 	// 兼容 path 参数（含 '+' 未编码双候选）
@@ -783,12 +849,21 @@ func isHTTPURL(p string) bool {
 	return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
 }
 
-// parseRedirectPathPickCode 解析新版清爽路径格式：/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>
-func parseRedirectPathPickCode(reqPath string) (storage, pickCode string) {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(reqPath), "/redirect")
+// parseRedirectPathTarget 解析新版清爽路径格式（同时兼容带自定义反代前缀如 /mp/redirect/...）：
+//   - [/prefix]/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>
+//   - [/prefix]/redirect[/s/<storage>]/f/<file_id>[/<sig>]/<filename>
+//   - [/prefix]/redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig>]/<filename>
+func parseRedirectPathTarget(reqPath string) (storage, pickCode, shareCode, fileID string) {
+	cleaned := strings.TrimSpace(reqPath)
+	var trimmed string
+	if idx := strings.Index(cleaned, "/redirect/"); idx >= 0 {
+		trimmed = cleaned[idx+len("/redirect/"):]
+	} else {
+		trimmed = strings.TrimPrefix(cleaned, "/redirect")
+	}
 	trimmed = strings.TrimPrefix(trimmed, "/")
 	if trimmed == "" {
-		return "", ""
+		return "", "", "", ""
 	}
 	segs := strings.Split(trimmed, "/")
 	idx := 0
@@ -796,10 +871,23 @@ func parseRedirectPathPickCode(reqPath string) (storage, pickCode string) {
 		storage = segs[1]
 		idx = 2
 	}
-	if idx+1 < len(segs) && segs[idx] == "p" && strings.TrimSpace(segs[idx+1]) != "" {
-		return storage, strings.TrimSpace(segs[idx+1])
+	if idx < len(segs) {
+		switch segs[idx] {
+		case "p":
+			if idx+1 < len(segs) && strings.TrimSpace(segs[idx+1]) != "" {
+				return storage, strings.TrimSpace(segs[idx+1]), "", ""
+			}
+		case "f":
+			if idx+1 < len(segs) && strings.TrimSpace(segs[idx+1]) != "" {
+				return storage, "", "", strings.TrimSpace(segs[idx+1])
+			}
+		case "share":
+			if idx+2 < len(segs) && strings.TrimSpace(segs[idx+1]) != "" && strings.TrimSpace(segs[idx+2]) != "" {
+				return storage, "", strings.TrimSpace(segs[idx+1]), strings.TrimSpace(segs[idx+2])
+			}
+		}
 	}
-	return storage, ""
+	return storage, "", "", ""
 }
 
 func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareCode, fileID, relPath string) bool {
@@ -813,6 +901,11 @@ func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareC
 	}
 	if shareCode != "" && fileID != "" {
 		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "share:"+shareCode+":"+fileID); mi != nil && len(mi.Streams) > 0 {
+			return true
+		}
+	}
+	if fileID != "" {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "file:"+fileID); mi != nil && len(mi.Streams) > 0 {
 			return true
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -29,6 +30,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
@@ -57,6 +59,7 @@ type PluginCapabilitiesDeps struct {
 	DefaultRedirectBaseURL string
 	StreamSignSecret       string
 	HTTPClient             *http.Client
+	ProxyURLProvider       func(ctx context.Context) string
 }
 
 // NewFullPluginCapabilities 构建涵盖阶段 A + 阶段 B 全部海拉鲁级能力桥的 pluginhost.Capabilities。
@@ -95,6 +98,23 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	}
 	caps.Metadata = &pluginMetadataAdapter{
 		tmdb: deps.TMDB,
+	}
+	caps.MetadataOptions = &pluginMetadataOptionsAdapter{
+		db:               deps.DB,
+		downloader:       deps.Downloader,
+		ms:               deps.MediaServer,
+		proxyURLProvider: deps.ProxyURLProvider,
+	}
+	caps.MediaSearch = &pluginMediaSearchAdapter{
+		mediaChain: deps.MediaChain,
+		tmdb:       deps.TMDB,
+	}
+	caps.LibraryExists = &pluginLibraryExistsAdapter{
+		db: deps.DB,
+	}
+	caps.NetFetch = &pluginNetFetchAdapter{
+		proxyURLProvider: deps.ProxyURLProvider,
+		directClient:     deps.HTTPClient,
 	}
 	caps.TransferHistory = &pluginTransferHistoryAdapter{
 		db: deps.DB,
@@ -159,7 +179,7 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 				dlPath := strings.TrimSpace(firstNonEmptyMapStr(m, "download_path", "dir_src_path"))
 				libPath := strings.TrimSpace(firstNonEmptyMapStr(m, "library_path", "dir_dest_path"))
 				strmPath := strings.TrimSpace(firstNonEmptyMapStr(m, "strm_dir", "strm_path", "dir_strm_path"))
-				if strmPath == "" && (libStorage == "u115" || libStorage == "115") && defaultStrmDir != "" {
+				if strmPath == "" && IsSupportedCloudStorage(libStorage) && defaultStrmDir != "" {
 					strmPath = defaultStrmDir
 				}
 				out = append(out, pluginsdk.DirectoryMapping{
@@ -1190,6 +1210,417 @@ func (a *mcpPluginToolAdapter) InvokeTool(ctx context.Context, pluginID, toolNam
 		IsSuperuser: isSuper,
 		TraceID:     logging.TraceIDFromContext(ctx),
 	})
+}
+
+// BindPluginLibraryChecker 在 SubscribeChain / LibraryChecker 装配完成后延迟绑定至插件宿主能力集合。
+func BindPluginLibraryChecker(caps pluginhost.Capabilities, checker chain.LibraryChecker) {
+	if adapter, ok := caps.LibraryExists.(*pluginLibraryExistsAdapter); ok && adapter != nil {
+		adapter.mu.Lock()
+		adapter.checker = checker
+		adapter.mu.Unlock()
+	}
+	if subAdapter, ok := caps.Subscribes.(*pluginSubscribeAdapter); ok && subAdapter != nil {
+		subAdapter.mu.Lock()
+		subAdapter.libChecker = checker
+		subAdapter.mu.Unlock()
+	}
+}
+
+type pluginLibraryExistsAdapter struct {
+	mu      sync.RWMutex
+	db      *db.DB
+	checker chain.LibraryChecker
+}
+
+func (a *pluginLibraryExistsAdapter) CheckMediaLibraryExists(ctx context.Context, req pluginsdk.MediaLibraryExistsRequest) (*pluginsdk.MediaLibraryExistsResponse, error) {
+	mtype := domain.NormalizeMediaType(req.Type)
+	sub := &chain.SubscribeRecord{
+		Name:         strings.TrimSpace(req.Title),
+		Year:         strings.TrimSpace(req.Year),
+		Type:         mtype,
+		TMDBID:       req.TMDBID,
+		IMDBID:       strings.TrimSpace(req.IMDBID),
+		DoubanID:     strings.TrimSpace(req.DoubanID),
+		BangumiID:    req.BangumiID,
+		TotalEpisode: req.TotalEpisode,
+	}
+	targetSeason := 1
+	if req.Season != nil && *req.Season >= 0 {
+		sub.Season = *req.Season
+		targetSeason = *req.Season
+	}
+	a.mu.RLock()
+	chk := a.checker
+	a.mu.RUnlock()
+	if chk == nil {
+		return &pluginsdk.MediaLibraryExistsResponse{
+			Verified:      false,
+			LibrarySource: "unavailable",
+			Reason:        "宿主媒体库核验器尚未就绪",
+		}, nil
+	}
+
+	pres, err := chk.CheckLibraryPresence(ctx, sub)
+	if err != nil {
+		return &pluginsdk.MediaLibraryExistsResponse{
+			Verified:      false,
+			LibrarySource: "unavailable",
+			Reason:        "媒体库查询异常: " + err.Error(),
+		}, nil
+	}
+
+	// 判断本次核验是否具备可信媒体库数据源：
+	// 1) 实时媒体服务器（Emby/Jellyfin/Plex）查询成功；
+	// 2) 或本地 mediaserveritem 快照表非空；
+	// 3) 若以上均不可用，再查历史成功 transferhistory 作为离线兜底；仍全空则返回 Verified=false 阻止盲目订阅。
+	verified := pres.LiveQueried
+	libSource := "mediaserver_live"
+	var cachedItems int64
+	if !verified {
+		libSource = "unavailable"
+		if a.db != nil {
+			if mvCnt, tvCnt, cerr := a.db.CountMediaServerItems(ctx); cerr == nil && mvCnt+tvCnt > 0 {
+				cachedItems = int64(mvCnt + tvCnt)
+				verified = true
+				libSource = "mediaserver_cache"
+			}
+		}
+	}
+
+	movieExists := pres.MovieExists
+	eps := append([]int(nil), pres.SeasonEpisodes[targetSeason]...)
+
+	// 若实时查询与本地快照均未命中且尚未确认存在，在非实时模式下回查历史成功整理记录防老片重订
+	if !pres.LiveQueried && a.db != nil && req.TMDBID > 0 && !movieExists && len(eps) == 0 {
+		if tfPres, terr := a.db.QueryAnySuccessfulTransferPresence(ctx, mtype, req.TMDBID); terr == nil && tfPres.HasRows {
+			if mtype == domain.MediaTypeMovie && tfPres.MovieExists {
+				movieExists = true
+				verified = true
+				libSource = "transfer_history"
+			} else if len(tfPres.SeasonEpisodes[targetSeason]) > 0 {
+				eps = append([]int(nil), tfPres.SeasonEpisodes[targetSeason]...)
+				verified = true
+				libSource = "transfer_history"
+			}
+		}
+	}
+
+	if !verified {
+		reason := "未连接可用媒体服务器且本地媒体库快照为空，无法确认是否已入库"
+		if cachedItems > 0 {
+			reason = ""
+		}
+		return &pluginsdk.MediaLibraryExistsResponse{
+			Exists:        false,
+			Complete:      false,
+			Verified:      false,
+			LibrarySource: "unavailable",
+			Reason:        reason,
+		}, nil
+	}
+
+	if mtype == domain.MediaTypeMovie {
+		reason := ""
+		if movieExists {
+			reason = "电影已在媒体库中"
+		}
+		return &pluginsdk.MediaLibraryExistsResponse{
+			Exists:        movieExists,
+			Complete:      movieExists,
+			Verified:      true,
+			LibrarySource: libSource,
+			Reason:        reason,
+		}, nil
+	}
+
+	sort.Ints(eps)
+	complete := false
+	if len(eps) > 0 && req.TotalEpisode > 0 {
+		set := make(map[int]bool, len(eps))
+		for _, ep := range eps {
+			set[ep] = true
+		}
+		complete = true
+		for ep := 1; ep <= req.TotalEpisode; ep++ {
+			if !set[ep] {
+				complete = false
+				break
+			}
+		}
+	}
+	reason := ""
+	if complete {
+		reason = fmt.Sprintf("第 %d 季已完整入库（%d/%d 集）", targetSeason, len(eps), req.TotalEpisode)
+	} else if len(eps) > 0 {
+		if req.TotalEpisode > 0 {
+			reason = fmt.Sprintf("第 %d 季已入库 %d/%d 集", targetSeason, len(eps), req.TotalEpisode)
+		} else {
+			reason = fmt.Sprintf("第 %d 季已入库 %d 集", targetSeason, len(eps))
+		}
+	}
+	return &pluginsdk.MediaLibraryExistsResponse{
+		Exists:           len(eps) > 0,
+		Complete:         complete,
+		ExistingEpisodes: eps,
+		Verified:         true,
+		LibrarySource:    libSource,
+		Reason:           reason,
+	}, nil
+}
+
+type pluginMetadataOptionsAdapter struct {
+	db               *db.DB
+	downloader       *downloader.MultiManager
+	ms               *mediaserver.Manager
+	proxyURLProvider func(ctx context.Context) string
+}
+
+func (a *pluginMetadataOptionsAdapter) GetMetadataOptions(ctx context.Context) (*pluginsdk.MetadataOptionsResponse, error) {
+	out := &pluginsdk.MetadataOptionsResponse{
+		TargetStorages: []string{"local", "u115", "u139"},
+	}
+	if a.db != nil {
+		if raw, ok, err := a.db.GetConfig(ctx, "UserFilterRuleGroups"); err == nil && ok {
+			if list, ok := raw.([]any); ok {
+				seen := make(map[string]bool)
+				for _, it := range list {
+					m, _ := it.(map[string]any)
+					name := strings.TrimSpace(fmt.Sprint(m["name"]))
+					if name != "" && name != "<nil>" && !seen[name] {
+						seen[name] = true
+						out.FilterGroups = append(out.FilterGroups, name)
+					}
+				}
+			}
+		}
+		if mvCnt, tvCnt, err := a.db.CountMediaServerItems(ctx); err == nil {
+			out.LibraryItemCount = int64(mvCnt + tvCnt)
+		}
+	}
+	if a.downloader != nil {
+		out.Downloaders = a.downloader.ListNames()
+	}
+	if a.ms != nil {
+		out.MediaServerCount = len(a.ms.ListNames())
+	}
+	out.LibraryReady = out.MediaServerCount > 0 || out.LibraryItemCount > 0
+	if a.proxyURLProvider != nil && strings.TrimSpace(a.proxyURLProvider(ctx)) != "" {
+		out.ProxyEnabled = true
+	}
+	return out, nil
+}
+
+type pluginMediaSearchAdapter struct {
+	mediaChain *chain.MediaChain
+	tmdb       *metadata.TMDBClient
+}
+
+func mediaInfoToPluginCandidate(m *domain.MediaInfo) pluginsdk.MediaCandidate {
+	if m == nil {
+		return pluginsdk.MediaCandidate{}
+	}
+	seasons := make(map[int][]int, len(m.Seasons))
+	for k, v := range m.Seasons {
+		seasons[k] = append([]int(nil), v...)
+	}
+	return pluginsdk.MediaCandidate{
+		Title:         m.Title,
+		OriginalTitle: m.OriginalTitle,
+		Year:          m.Year,
+		Type:          string(m.Type),
+		TMDBID:        m.TMDBID,
+		IMDBID:        m.IMDBID,
+		DoubanID:      m.DoubanID,
+		BangumiID:     m.BangumiID,
+		Poster:        m.PosterPath,
+		Backdrop:      m.BackdropPath,
+		Overview:      m.Overview,
+		Vote:          m.VoteAverage,
+		Genres:        append([]string(nil), m.Genres...),
+		Seasons:       seasons,
+	}
+}
+
+func (a *pluginMediaSearchAdapter) SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
+	if a.mediaChain == nil {
+		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+	}
+	mtype := domain.NormalizeMediaType(req.Type)
+	src := strings.ToLower(strings.TrimSpace(req.Source))
+	mid := strings.TrimSpace(req.MediaID)
+	if mid == "" {
+		switch {
+		case req.TMDBID > 0:
+			src = "tmdb"
+			mid = strconv.Itoa(req.TMDBID)
+		case strings.TrimSpace(req.DoubanID) != "":
+			src = "douban"
+			mid = strings.TrimSpace(req.DoubanID)
+		case req.BangumiID > 0:
+			src = "bangumi"
+			mid = strconv.Itoa(req.BangumiID)
+		}
+	}
+	if src != "" && mid != "" {
+		det, err := a.mediaChain.GetDetail(ctx, src, mid, mtype)
+		if err != nil {
+			return nil, err
+		}
+		if det == nil {
+			return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+		}
+		// 若通过 douban/bangumi 查得详情但尚缺 TMDBID，再按标题+年份尝试对齐 TMDB 以便精确订阅
+		if det.TMDBID == 0 && strings.TrimSpace(det.Title) != "" {
+			query := strings.TrimSpace(det.Title)
+			if strings.TrimSpace(det.Year) != "" {
+				query += " " + strings.TrimSpace(det.Year)
+			}
+			if _, matched, rerr := a.mediaChain.Recognize(ctx, query, "", nil, false); rerr == nil && matched != nil && matched.TMDBID > 0 {
+				det.TMDBID = matched.TMDBID
+				if det.IMDBID == "" {
+					det.IMDBID = matched.IMDBID
+				}
+				if det.PosterPath == "" {
+					det.PosterPath = matched.PosterPath
+				}
+				if len(det.Seasons) == 0 && len(matched.Seasons) > 0 {
+					det.Seasons = matched.Seasons
+				}
+			}
+		}
+		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{mediaInfoToPluginCandidate(det)}}, nil
+	}
+
+	kw := strings.TrimSpace(req.Keyword)
+	if kw == "" {
+		return &pluginsdk.MediaSearchResponse{Items: []pluginsdk.MediaCandidate{}}, nil
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 20 {
+		limit = 8
+	}
+	items, err := a.mediaChain.Search(ctx, kw, mtype, 1)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pluginsdk.MediaCandidate, 0, min(limit, len(items)))
+	for i := range items {
+		if len(out) >= limit {
+			break
+		}
+		it := items[i]
+		out = append(out, mediaInfoToPluginCandidate(&it))
+	}
+	return &pluginsdk.MediaSearchResponse{Items: out}, nil
+}
+
+type pluginNetFetchAdapter struct {
+	proxyURLProvider func(ctx context.Context) string
+	directClient     *http.Client
+}
+
+func (a *pluginNetFetchAdapter) NetFetch(ctx context.Context, req pluginsdk.NetFetchRequest) (*pluginsdk.NetFetchResponse, error) {
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodPost {
+		return nil, fmt.Errorf("仅支持 GET/POST 方法，拒绝 %s", method)
+	}
+	timeout := time.Duration(req.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 18 * time.Second
+	}
+	if timeout > 30*time.Second {
+		timeout = 30 * time.Second
+	}
+
+	if err := notify.ValidateExternalURL(ctx, req.URL, false); err != nil {
+		return nil, err
+	}
+
+	var cli *http.Client
+	var closeIdle func()
+	if req.UseProxy && a.proxyURLProvider != nil {
+		if rawProxy := strings.TrimSpace(a.proxyURLProvider(ctx)); rawProxy != "" {
+			if !strings.Contains(rawProxy, "://") {
+				rawProxy = "http://" + rawProxy
+			}
+			if pu, err := url.Parse(rawProxy); err == nil && pu.Host != "" {
+				tr := &http.Transport{
+					Proxy:                 http.ProxyURL(pu),
+					ForceAttemptHTTP2:     true,
+					MaxIdleConns:          10,
+					IdleConnTimeout:       30 * time.Second,
+					TLSHandshakeTimeout:   10 * time.Second,
+					ResponseHeaderTimeout: timeout,
+				}
+				cli = &http.Client{
+					Transport: tr,
+					Timeout:   timeout,
+					CheckRedirect: func(r *http.Request, via []*http.Request) error {
+						if len(via) >= 5 {
+							return errors.New("重定向次数过多")
+						}
+						return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
+					},
+				}
+				closeIdle = tr.CloseIdleConnections
+			}
+		}
+	}
+	if cli == nil {
+		cli = notify.NewSSRFSafeHTTPClient(timeout, false)
+		if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
+			closeIdle = tr.CloseIdleConnections
+		}
+	}
+	if closeIdle != nil {
+		defer closeIdle()
+	}
+
+	var bodyReader io.Reader
+	if req.Body != "" {
+		bodyReader = strings.NewReader(req.Body)
+	}
+	hreq, err := http.NewRequestWithContext(ctx, method, strings.TrimSpace(req.URL), bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range req.Headers {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		if kl == "" || kl == "host" || kl == "content-length" {
+			continue
+		}
+		hreq.Header.Set(k, v)
+	}
+	if hreq.Header.Get("User-Agent") == "" {
+		hreq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	}
+
+	resp, err := cli.Do(hreq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	const maxFetchBody = 8 << 20
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxFetchBody))
+	if rerr != nil {
+		return nil, rerr
+	}
+	outHeaders := make(map[string]string)
+	for _, k := range []string{"Content-Type", "ETag", "Last-Modified", "Retry-After"} {
+		if v := resp.Header.Get(k); v != "" {
+			outHeaders[k] = v
+		}
+	}
+	return &pluginsdk.NetFetchResponse{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Headers:     outHeaders,
+		Body:        string(raw),
+	}, nil
 }
 
 // parseBoolQuery 辅助解析布尔型 query / form 参数。

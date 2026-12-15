@@ -46,6 +46,14 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 
 	clientIP := clientIPFromRequest(r)
 	if allowed, retryAfter := s.deps.Auth.RateLimiter.Check("login", clientIP, username); !allowed {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录被防爆破限流拦截",
+				"username", username,
+				"client_ip", clientIP,
+				"reason", "rate_limited",
+				"retry_after", retryAfter,
+			)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
 		return
@@ -57,6 +65,14 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		if errors.As(err, &mfaErr) {
 			if strings.TrimSpace(otpPassword) != "" {
 				s.deps.Auth.RateLimiter.RecordFailure("login", clientIP, username)
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录二次验证失败",
+						"username", username,
+						"client_ip", clientIP,
+						"method", "mfa",
+						"reason", "invalid_otp",
+					)
+				}
 			}
 			w.Header().Set("X-MFA-Required", "true")
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -69,7 +85,12 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		}
 		s.deps.Auth.RateLimiter.RecordFailure("login", clientIP, username)
 		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录认证失败", "username", username, "client_ip", clientIP)
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户登录认证失败",
+				"username", username,
+				"client_ip", clientIP,
+				"method", "password",
+				"reason", err.Error(),
+			)
 		}
 		writeDetailError(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
@@ -110,7 +131,15 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 	}, pwdVer)
 
 	if s.deps.Logs != nil {
-		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户登录成功", "username", user.Name, "client_ip", clientIP)
+		loginMethod := "password"
+		if user.IsOTP {
+			loginMethod = "mfa"
+		}
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户登录成功",
+			"username", user.Name,
+			"client_ip", clientIP,
+			"method", loginMethod,
+		)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

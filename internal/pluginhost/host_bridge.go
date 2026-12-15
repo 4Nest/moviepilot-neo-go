@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -326,7 +328,8 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			if !it.Status {
 				continue
 			}
-			if !strings.EqualFold(strings.TrimSpace(it.DestStorage), "u115") && !it.CloudUploaded {
+			ds := strings.ToLower(strings.TrimSpace(it.DestStorage))
+			if ds != "u115" && ds != "u139" && !it.CloudUploaded {
 				continue
 			}
 			safe = append(safe, it)
@@ -654,6 +657,74 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		res, err := m.caps.Subscribes.DeleteUserSubscribes(r.Context(), req.Username)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/subscribes/state", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Subscribes.(SubscribeControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "宿主订阅控制网关未配置"})
+			return
+		}
+		var req pluginsdk.SetSubscribeStateRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := ctrl.SetSubscribeState(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/subscribes/remove", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		ctrl, ok := m.caps.Subscribes.(SubscribeControlGateway)
+		if !ok || ctrl == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "宿主订阅控制网关未配置"})
+			return
+		}
+		var req pluginsdk.RemoveSubscribesRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := ctrl.RemoveSubscribes(r.Context(), req.IDs)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/mediaserver/exists", withAuth(pluginsdk.PermMediaServerRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.LibraryExists == nil {
+			writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaLibraryExistsResponse{})
+			return
+		}
+		var req pluginsdk.MediaLibraryExistsRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := m.caps.LibraryExists.CheckMediaLibraryExists(r.Context(), req)
 		if err != nil {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
@@ -1059,6 +1130,69 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
+	mux.HandleFunc("/host/v1/metadata/options", withAuth(pluginsdk.PermConfigRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if m.caps.MetadataOptions == nil {
+			writeBridgeJSON(w, http.StatusOK, pluginsdk.MetadataOptionsResponse{
+				TargetStorages: []string{"local", "u115", "u139"},
+			})
+			return
+		}
+		res, err := m.caps.MetadataOptions.GetMetadataOptions(r.Context())
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/metadata/search", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.MediaSearch == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "元数据搜索网关未配置"})
+			return
+		}
+		var req pluginsdk.MediaSearchRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := m.caps.MediaSearch.SearchMedia(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/net/fetch", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.NetFetch == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "外网代发网关未配置"})
+			return
+		}
+		var req pluginsdk.NetFetchRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if err := validateExternalFetchURL(r.Context(), req.URL); err != nil {
+			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := m.caps.NetFetch.NetFetch(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
 	mux.HandleFunc("/host/v1/sites", withAuth(pluginsdk.PermSiteRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.Sites == nil {
 			writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": []pluginsdk.SiteSummary{}})
@@ -1441,4 +1575,62 @@ func writeBridgeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+var pluginCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// validateExternalFetchURL 对插件委托宿主代发的外网 HTTP 请求执行 SSRF 护栏校验：
+// 仅允许 http/https，禁止内嵌账密、localhost、回环、RFC1918 私网、CGNAT、链路本地（含 IMDS 169.254.169.254）与 DNS 解析失败绕过。
+func validateExternalFetchURL(ctx context.Context, rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("无效请求地址: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("仅允许 http/https 协议，拒绝 %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("禁止 URL 内嵌用户名/密码凭据")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return errors.New("禁止访问本机或内网域名")
+	}
+	checkIP := func(ip net.IP) error {
+		if ip == nil {
+			return errors.New("禁止访问无效 IP")
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return errors.New("禁止访问无效 IP")
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() ||
+			addr.IsPrivate() ||
+			addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() ||
+			addr.IsUnspecified() ||
+			addr.IsInterfaceLocalMulticast() ||
+			pluginCGNATPrefix.Contains(addr) {
+			return fmt.Errorf("禁止访问受限地址 %s", addr.String())
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return checkIP(ip)
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, rerr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if rerr != nil || len(ips) == 0 {
+		return fmt.Errorf("解析外网目标域名失败: %s", host)
+	}
+	for _, ipAddr := range ips {
+		if err := checkIP(ipAddr.IP); err != nil {
+			return err
+		}
+	}
+	return nil
 }

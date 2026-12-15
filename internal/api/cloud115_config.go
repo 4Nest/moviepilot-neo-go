@@ -190,10 +190,12 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 		ctx = context.Background()
 	}
 	var (
-		priority    cloud115.ChannelPriority
-		apiQPS      float64
-		downURLQPS  float64
-		maxCooldown time.Duration
+		priority        cloud115.ChannelPriority
+		apiQPS          float64
+		downURLQPS      float64
+		maxCooldown     time.Duration
+		mpPolicy        = cloud115.DefaultMultiPlaybackPolicy()
+		mpPolicyUpdated bool
 	)
 	if raw, ok, err := database.GetConfig(ctx, "U115StrmConfig"); err == nil && ok && raw != nil {
 		if b, err := json.Marshal(raw); err == nil {
@@ -218,6 +220,26 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 						mins = 240
 					}
 					maxCooldown = time.Duration(mins * float64(time.Minute))
+				}
+				if v, exists := cfg["multi_playback"]; exists {
+					if b, ok := coerceFlexBool(v); ok {
+						mpPolicy.Enabled = b
+						mpPolicyUpdated = true
+					}
+				}
+				if s := strings.TrimSpace(cloudStrVal(cfg["multi_playback_temp_dir"])); s != "" {
+					mpPolicy.TempDir = s
+					mpPolicyUpdated = true
+				}
+				if mins, ok := cloudFloatVal(cfg["multi_playback_delete_delay"]); ok {
+					if mins < 0 {
+						mins = 0
+					}
+					if mins > 1440 {
+						mins = 1440
+					}
+					mpPolicy.DeleteDelayMin = int(mins)
+					mpPolicyUpdated = true
 				}
 			}
 		}
@@ -275,6 +297,9 @@ func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *
 	}
 	if priority != "" || apiQPS > 0 || downURLQPS > 0 || maxCooldown > 0 {
 		cli.UpdateRuntimePolicy(priority, apiQPS, downURLQPS, maxCooldown)
+	}
+	if mpPolicyUpdated {
+		cli.SetMultiPlaybackPolicy(mpPolicy)
 	}
 }
 

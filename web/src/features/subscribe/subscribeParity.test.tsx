@@ -825,4 +825,108 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     fireEvent.click(retryBtn)
     expect(onRetry).toHaveBeenCalledTimes(1)
   })
+
+  it('SubscribeFormDialog 洗版方式直白化切换（按集洗版 / 仅整季合集包）与「洗版自动替旧」提交、重置及回显', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+    const onOpenChange = vi.fn()
+
+    const baseSub: SubscribeItem = {
+      id: 701,
+      name: '鬼灭之刃',
+      year: '2019',
+      type: '电视剧',
+      tmdbid: 85937,
+      season: 1,
+      total_episode: 26,
+      state: 'R',
+      best_version: false,
+      best_version_full: false,
+    }
+
+    // 1. 打开编辑弹窗：开启「洗版」默认选中「按集洗版」，先验证提交 best_version_full: false & replace_old_on_upgrade: true
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={onOpenChange} subscribe={baseSub} />)
+
+    const bestVersionSwitch = screen.getByRole('switch', { name: /洗版/ })
+    expect(bestVersionSwitch).toHaveAttribute('aria-checked', 'false')
+    expect(screen.queryByRole('radiogroup', { name: '洗版方式' })).not.toBeInTheDocument()
+
+    fireEvent.click(bestVersionSwitch)
+
+    const episodeRadio = await screen.findByRole('radio', { name: '按集洗版' })
+    const seasonPackRadio = screen.getByRole('radio', { name: '仅整季合集包' })
+    expect(episodeRadio).toHaveAttribute('aria-checked', 'true')
+    expect(seasonPackRadio).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByText('每出一集更高质量或目标字幕组资源即逐集洗版')).toBeInTheDocument()
+
+    // 开启「洗版自动替旧」后直接关闭「洗版」总开关：应安全收起且不产生残留脏态（取消直接关闭不弹二次确认）
+    const replaceOldSwitch = screen.getByRole('switch', { name: /洗版自动替旧/ })
+    expect(replaceOldSwitch).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(replaceOldSwitch)
+    expect(replaceOldSwitch).toHaveAttribute('aria-checked', 'true')
+
+    fireEvent.click(bestVersionSwitch)
+    expect(screen.queryByRole('radiogroup', { name: '洗版方式' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByText('放弃未保存的修改？')).not.toBeInTheDocument()
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+
+    // 再次开启「洗版」，默认仍回到「按集洗版」且「洗版自动替旧」已安全重置为关闭
+    fireEvent.click(bestVersionSwitch)
+    expect(await screen.findByRole('radio', { name: '按集洗版' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('switch', { name: /洗版自动替旧/ })).toHaveAttribute('aria-checked', 'false')
+
+    // 保持默认「按集洗版」并开启「洗版自动替旧」，保存应提交 best_version_full: false & replace_old_on_upgrade: true
+    fireEvent.click(screen.getByRole('switch', { name: /洗版自动替旧/ }))
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledTimes(1)
+    })
+    const [, firstPayload] = putSpy.mock.calls[0] as [string, Record<string, unknown>]
+    expect(firstPayload.best_version).toBe(true)
+    expect(firstPayload.best_version_full).toBe(false)
+    expect(firstPayload.replace_old_on_upgrade).toBe(true)
+
+    // 切换至「仅整季合集包」并再次保存，应展示整季合集包说明并提交 best_version_full: true
+    fireEvent.click(screen.getByRole('radio', { name: '仅整季合集包' }))
+    expect(screen.getByRole('radio', { name: '仅整季合集包' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByText('缺集补齐后跳过单集，仅接受全季合集包统一洗版')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledTimes(2)
+    })
+    const [, secondPayload] = putSpy.mock.calls[1] as [string, Record<string, unknown>]
+    expect(secondPayload.best_version).toBe(true)
+    expect(secondPayload.best_version_full).toBe(true)
+    expect(secondPayload.replace_old_on_upgrade).toBe(true)
+
+    cleanup()
+
+    // 2. 编辑回显：顶层 replace_old_on_upgrade 与 note.replace_old_on_upgrade 兜底均能准确恢复状态
+    const noteFallbackSub: SubscribeItem = {
+      ...baseSub,
+      id: 702,
+      best_version: true,
+      best_version_full: true,
+      note: { replace_old_on_upgrade: true, user_note: '保留备注' },
+    }
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={vi.fn()} subscribe={noteFallbackSub} />)
+    expect(await screen.findByRole('radio', { name: '仅整季合集包' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('switch', { name: /洗版自动替旧/ })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByDisplayValue('保留备注')).toBeInTheDocument()
+
+    cleanup()
+
+    // 3. 顶层 replace_old_on_upgrade 直接回显，且电影模式下隐藏「洗版方式」分段器但保留「洗版自动替旧」
+    const movieUpgradeSub = {
+      ...baseSub,
+      id: 703,
+      type: '电影',
+      best_version: true,
+      replace_old_on_upgrade: true,
+    } as SubscribeItem
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={vi.fn()} subscribe={movieUpgradeSub} />)
+    expect(screen.queryByRole('radiogroup', { name: '洗版方式' })).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: /洗版自动替旧/ })).toHaveAttribute('aria-checked', 'true')
+  })
 })

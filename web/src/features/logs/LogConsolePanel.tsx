@@ -241,13 +241,64 @@ function compareLogRecAsc(a: NeoLogRecord, b: NeoLogRecord): number {
   return (a.seq ?? 0) - (b.seq ?? 0)
 }
 
+const MAX_CLIENT_LOG_RECORDS = 10000
+const MAX_OLDER_PAGE_RECORDS = 20000
+
+interface RawLogQueryResponse {
+  items?: NeoLogRecord[]
+  has_more?: boolean
+  next_cursor?: number
+  next_before_seq?: number
+  data?: {
+    items?: NeoLogRecord[]
+    has_more?: boolean
+    next_cursor?: number
+    next_before_seq?: number
+  }
+}
+
+interface LogHistoryQueryData {
+  items: NeoLogRecord[]
+  hasMore: boolean
+  oldestCursor?: number
+}
+
+function parseLogQueryPage(res?: RawLogQueryResponse | null): LogHistoryQueryData {
+  const items = Array.isArray(res?.items)
+    ? res.items
+    : Array.isArray(res?.data?.items)
+      ? res.data.items
+      : []
+  const hasMore = Boolean(res?.has_more ?? res?.data?.has_more ?? false)
+  const rawCursor =
+    res?.next_before_seq ?? res?.next_cursor ?? res?.data?.next_before_seq ?? res?.data?.next_cursor
+  let oldestCursor: number | undefined =
+    typeof rawCursor === 'number' && Number.isFinite(rawCursor) && rawCursor > 0 ? rawCursor : undefined
+  if (oldestCursor === undefined && items.length > 0) {
+    let minSeq = Infinity
+    for (const item of items) {
+      if (typeof item.seq === 'number' && Number.isFinite(item.seq) && item.seq > 0 && item.seq < minSeq) {
+        minSeq = item.seq
+      }
+    }
+    if (Number.isFinite(minSeq)) oldestCursor = minSeq
+  }
+  return { items, hasMore, oldestCursor }
+}
+
 function normalizeRecordsAsc(items: NeoLogRecord[]): NeoLogRecord[] {
   const map = new Map<string, NeoLogRecord>()
   for (const rec of items) {
-    map.set(`${rec.ts_ms ?? 0}:${rec.seq}`, rec)
+    const key =
+      typeof rec.seq === 'number' && Number.isFinite(rec.seq) && rec.seq > 0
+        ? `seq:${rec.seq}`
+        : `ts:${rec.ts_ms ?? 0}:${rec.seq}`
+    map.set(key, rec)
   }
   const sorted = Array.from(map.values()).sort(compareLogRecAsc)
-  return sorted.length > 5000 ? sorted.slice(sorted.length - 5000) : sorted
+  return sorted.length > MAX_CLIENT_LOG_RECORDS
+    ? sorted.slice(sorted.length - MAX_CLIENT_LOG_RECORDS)
+    : sorted
 }
 
 function mergeLogBatchAsc(prev: NeoLogRecord[], batch: NeoLogRecord[]): NeoLogRecord[] {
@@ -265,7 +316,27 @@ function mergeLogBatchAsc(prev: NeoLogRecord[], batch: NeoLogRecord[]): NeoLogRe
     }
   }
   if (needsSort) merged.sort(compareLogRecAsc)
-  return merged.length > 5000 ? merged.slice(merged.length - 5000) : merged
+  return merged.length > MAX_CLIENT_LOG_RECORDS
+    ? merged.slice(merged.length - MAX_CLIENT_LOG_RECORDS)
+    : merged
+}
+
+/**
+ * 合并通过 before_seq 翻页拉回的更早历史日志：按 seq 去重并升序排列，保留旧端历史不被新端截断吞掉。
+ */
+function mergeOlderLogBatchAsc(prev: NeoLogRecord[], olderBatch: NeoLogRecord[]): NeoLogRecord[] {
+  if (olderBatch.length === 0) return prev
+  const seen = new Set(prev.map(r => r.seq))
+  const additions: NeoLogRecord[] = []
+  for (const item of olderBatch) {
+    if (!seen.has(item.seq)) {
+      seen.add(item.seq)
+      additions.push(item)
+    }
+  }
+  if (additions.length === 0) return prev
+  const merged = [...additions, ...prev].sort(compareLogRecAsc)
+  return merged.length > MAX_OLDER_PAGE_RECORDS ? merged.slice(0, MAX_OLDER_PAGE_RECORDS) : merged
 }
 
 function formatCompactLogTs(rec: NeoLogRecord): { short: string; full: string } {
@@ -357,6 +428,9 @@ export function LogConsolePanel({
   const [sseState, setSseState] = useState<LogSseState>(initialTraceId ? 'paused' : 'connecting')
   const [sseReconnectNonce, setSseReconnectNonce] = useState<number>(0)
   const [records, setRecords] = useState<NeoLogRecord[]>([])
+  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false)
+  const [oldestCursor, setOldestCursor] = useState<number | undefined>(undefined)
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState<boolean>(false)
   const [pendingBuffer, setPendingBuffer] = useState<NeoLogRecord[]>([])
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({})
   const [selectedGroupSeqs, setSelectedGroupSeqs] = useState<Record<string, number>>({})
@@ -369,6 +443,7 @@ export function LogConsolePanel({
 
   const listParentRef = useRef<HTMLDivElement>(null)
   const lastEventIdRef = useRef<string | undefined>(undefined)
+  const loadMoreEpochRef = useRef<number>(0)
   const isReadingHistoryRef = useRef<boolean>(false)
   const reverseOrderRef = useRef<boolean>(reverseOrder)
   const viewModeRef = useRef<'stream' | 'trace'>(viewMode)
@@ -396,12 +471,16 @@ export function LogConsolePanel({
     if (initialSearch !== undefined) setSearch(initialSearch)
   }, [initialSearch])
 
-  // 切换板块或链路筛选时复位续传游标与未读暂存区，防止跨板块串日志
+  // 切换板块或链路筛选时复位续传游标、翻页状态与未读暂存区，防止跨板块串日志
   useEffect(() => {
+    loadMoreEpochRef.current += 1
     lastEventIdRef.current = undefined
     isReadingHistoryRef.current = false
     setPendingBuffer([])
     setRecords([])
+    setHasMoreHistory(false)
+    setOldestCursor(undefined)
+    setLoadingMoreHistory(false)
     setExpandedRows({})
     setSelectedGroupSeqs({})
   }, [scope, traceIdFilter])
@@ -465,34 +544,89 @@ export function LogConsolePanel({
   const activeWarnCount = scope === 'all' ? globalUnreadWarnCount : (activeScopeMeta.warn_count_1h || 0)
   const hasActiveAlerts = activeErrCount > 0 || activeWarnCount > 0
 
-  // 加载历史记录或特定 trace_id 链路树
-  const historyQuery = useQuery({
+  // 加载历史记录或特定 trace_id 链路树（首次拉取 300 条，后续通过 before_seq 游标按需翻页）
+  const historyQuery = useQuery<LogHistoryQueryData>({
     queryKey: ['logging', 'query', scope, traceIdFilter],
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       if (traceIdFilter.trim()) {
         const res = await api.get<{ items?: NeoLogRecord[]; data?: NeoLogRecord[] }>(
           `system/logging/trace/${encodeURIComponent(traceIdFilter.trim())}`,
         )
-        return res.items || res.data || []
+        return {
+          items: res.items || res.data || [],
+          hasMore: false,
+          oldestCursor: undefined,
+        }
       }
-      const res = await api.get<{ items?: NeoLogRecord[] }>('system/logging/query', {
+      const res = await api.get<RawLogQueryResponse>('system/logging/query', {
         scope,
         limit: 300,
       })
-      return res.items || []
+      return parseLogQueryPage(res)
     },
   })
 
   useEffect(() => {
     if (historyQuery.data) {
-      const normalized = normalizeRecordsAsc(historyQuery.data)
+      const normalized = normalizeRecordsAsc(historyQuery.data.items)
       setRecords(normalized)
+      setHasMoreHistory(historyQuery.data.hasMore)
+      setOldestCursor(historyQuery.data.oldestCursor ?? normalized[0]?.seq)
       const latest = normalized[normalized.length - 1]
       if (latest && lastEventIdRef.current === undefined) {
         lastEventIdRef.current = String(latest.seq)
       }
     }
   }, [historyQuery.data])
+
+  const effectiveBeforeSeq = useMemo(() => {
+    let minLoaded: number | undefined
+    for (const rec of records) {
+      if (typeof rec.seq === 'number' && Number.isFinite(rec.seq) && rec.seq > 0) {
+        if (minLoaded === undefined || rec.seq < minLoaded) minLoaded = rec.seq
+      }
+    }
+    if (oldestCursor !== undefined && minLoaded !== undefined) {
+      return Math.min(oldestCursor, minLoaded)
+    }
+    return oldestCursor ?? minLoaded
+  }, [oldestCursor, records])
+
+  const handleLoadOlderLogs = useCallback(async () => {
+    if (loadingMoreHistory || !hasMoreHistory || traceIdFilter.trim() || !effectiveBeforeSeq) {
+      return
+    }
+    const epoch = loadMoreEpochRef.current
+    setLoadingMoreHistory(true)
+    try {
+      const res = await api.get<RawLogQueryResponse>('system/logging/query', {
+        scope,
+        limit: 300,
+        before_seq: effectiveBeforeSeq,
+      })
+      if (epoch !== loadMoreEpochRef.current) return
+      const page = parseLogQueryPage(res)
+      if (page.items.length > 0) {
+        setRecords(prev => mergeOlderLogBatchAsc(prev, page.items))
+      }
+      const nextCursor = page.oldestCursor
+      const progressed =
+        page.items.length > 0 && (nextCursor === undefined || nextCursor < effectiveBeforeSeq)
+      setHasMoreHistory(progressed && page.hasMore)
+      if (nextCursor !== undefined && nextCursor < effectiveBeforeSeq) {
+        setOldestCursor(nextCursor)
+      }
+    } catch (err) {
+      if (epoch === loadMoreEpochRef.current) {
+        toast.error(err instanceof Error ? err.message : '加载更早日志失败')
+      }
+    } finally {
+      if (epoch === loadMoreEpochRef.current) {
+        setLoadingMoreHistory(false)
+      }
+    }
+  }, [loadingMoreHistory, hasMoreHistory, traceIdFilter, effectiveBeforeSeq, scope])
 
   // 实时日志流（监听 onClose 区分永久断连，重连时自动携带 lastEventId）
   useEffect(() => {
@@ -734,14 +868,22 @@ export function LogConsolePanel({
         toast.error(res.message || '清空日志失败')
         return
       }
+      loadMoreEpochRef.current += 1
       lastEventIdRef.current = undefined
       isReadingHistoryRef.current = false
       setPendingBuffer([])
       setRecords([])
+      setHasMoreHistory(false)
+      setOldestCursor(undefined)
+      setLoadingMoreHistory(false)
       setExpandedRows({})
       setSelectedGroupSeqs({})
       setClearConfirmOpen(false)
-      queryClient.setQueryData(['logging', 'query', scope, traceIdFilter], [])
+      queryClient.setQueryData<LogHistoryQueryData>(['logging', 'query', scope, traceIdFilter], {
+        items: [],
+        hasMore: false,
+        oldestCursor: undefined,
+      })
       if (listParentRef.current) {
         listParentRef.current.scrollTop = 0
       }
@@ -837,6 +979,29 @@ export function LogConsolePanel({
   }[sseState]
 
   const viewOptionsActive = showFieldPills || !collapseRepeats || !reverseOrder
+
+  const canLoadOlder = !traceIdFilter.trim() && hasMoreHistory && effectiveBeforeSeq !== undefined
+  const loadOlderBar = canLoadOlder ? (
+    <div
+      data-testid="log-load-older-bar"
+      className="px-3 py-2 border-y border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/60 flex items-center justify-center gap-3 font-sans text-xs text-[var(--fg-muted)]"
+    >
+      <Button
+        size="xs"
+        variant="secondary"
+        data-testid="log-load-older-btn"
+        className="mp-touch-target"
+        loading={loadingMoreHistory}
+        disabled={loadingMoreHistory}
+        onClick={() => void handleLoadOlderLogs()}
+      >
+        {loadingMoreHistory ? '正在加载更早日志…' : '加载更早日志'}
+      </Button>
+      <span data-testid="log-loaded-count" className="tabular-nums text-[11px]">
+        已加载 {records.length} 条
+      </span>
+    </div>
+  ) : null
 
   return (
     <div
@@ -1397,13 +1562,13 @@ export function LogConsolePanel({
         <div className="relative flex-1 min-h-0 flex flex-col bg-[var(--bg-canvas)] overflow-hidden">
           {/* 滚动阅读历史时暂停顶移的新日志提醒浮条 */}
           {pendingBuffer.length > 0 && viewMode === 'stream' && (
-            <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
+            <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-[var(--z-popover)] pointer-events-auto">
               <Button
                 size="xs"
                 variant="primary"
                 data-testid="log-pending-banner"
                 onClick={scrollToLatestAndFlush}
-                className="mp-touch-target rounded-full px-3 shadow-md tabular-nums"
+                className="mp-touch-target rounded-full px-3 [box-shadow:var(--menu-shadow)] tabular-nums"
               >
                 <ArrowUp className={cn('h-3 w-3', !reverseOrder && 'rotate-180')} />
                 有 {pendingBuffer.length} 条新日志 · 点击回到最新
@@ -1433,8 +1598,23 @@ export function LogConsolePanel({
               />
             </div>
           ) : filteredRecords.length === 0 ? (
-            <div className="flex-1 flex items-center justify-center">
+            <div className="flex-1 flex flex-col items-center justify-center gap-3">
               <EmptyState title="暂无匹配日志记录" description={activeScopeMeta.description} />
+              {canLoadOlder && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  data-testid="log-load-older-btn"
+                  className="mp-touch-target"
+                  loading={loadingMoreHistory}
+                  disabled={loadingMoreHistory}
+                  onClick={() => void handleLoadOlderLogs()}
+                >
+                  {loadingMoreHistory
+                    ? '正在加载更早日志…'
+                    : `加载更早日志（当前已加载 ${records.length} 条）`}
+                </Button>
+              )}
             </div>
           ) : viewMode === 'trace' ? (
             <div className="flex-1 overflow-y-auto p-3 space-y-2">
@@ -1535,6 +1715,7 @@ export function LogConsolePanel({
                   </div>
                 )
               })}
+              {loadOlderBar}
             </div>
           ) : (
             <div
@@ -1543,6 +1724,8 @@ export function LogConsolePanel({
               data-testid="log-stream-viewport"
               className="flex-1 overflow-y-auto font-mono text-xs bg-[var(--bg-surface)]"
             >
+              {/* 正序（最早在前）时，更早的历史日志位于顶部 */}
+              {!reverseOrder && loadOlderBar}
               <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
                 {rowVirtualizer.getVirtualItems().map(vRow => {
                   const row = displayRows[vRow.index]
@@ -1708,6 +1891,8 @@ export function LogConsolePanel({
                                       size="xs"
                                       variant="secondary"
                                       className="mp-touch-target"
+                                      loading={ackBusy}
+                                      disabled={ackBusy}
                                       onClick={() => void handleAckLogs(activeRec.scope || scope)}
                                     >
                                       标为已读
@@ -1822,6 +2007,8 @@ export function LogConsolePanel({
                   )
                 })}
               </div>
+              {/* 倒序（默认最新在前）时，更早的历史日志位于底部 */}
+              {reverseOrder && loadOlderBar}
             </div>
           )}
 
@@ -1835,6 +2022,8 @@ export function LogConsolePanel({
               {collapseRepeats && displayRows.length < filteredRecords.length
                 ? `${displayRows.length} 行 · 共 ${filteredRecords.length} 条记录`
                 : `${filteredRecords.length} 条记录`}
+              {filteredRecords.length !== records.length ? ` / 已加载 ${records.length} 条` : ''}
+              {canLoadOlder ? ' · 可加载更早' : ''}
             </span>
           </div>
         </div>
@@ -1842,7 +2031,10 @@ export function LogConsolePanel({
 
       <DangerConfirmDialog
         open={clearConfirmOpen}
-        onOpenChange={setClearConfirmOpen}
+        onOpenChange={next => {
+          if (!next && clearBusy) return
+          setClearConfirmOpen(next)
+        }}
         title={scope === 'all' ? '清空全部板块日志？' : `清空「${activeScopeMeta.name}」日志？`}
         description="清空后历史排查记录将无法找回，请确认已导出所需日志。"
         impacts={

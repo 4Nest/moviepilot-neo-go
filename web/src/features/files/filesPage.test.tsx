@@ -91,11 +91,12 @@ describe('FilesPage 行交互与无障碍', () => {
     expect(screen.queryAllByRole('dialog')).toHaveLength(1)
   })
 
-  it('行内仅露 2 个主操作 +「更多」菜单，菜单保留其余全部动作', async () => {
+  it('行内露出手动整理 / 识别媒体 / 重命名 +「更多」菜单（含原地刮削与删除）', async () => {
     renderPage()
     await screen.findByRole('button', { name: 'Demo.2024.1080p.mkv' })
     expect(screen.getByRole('button', { name: '手动整理 Demo.2024.1080p.mkv' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '原地刮削 Demo.2024.1080p.mkv' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '识别媒体 Demo.2024.1080p.mkv' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重命名 Demo.2024.1080p.mkv' })).toBeInTheDocument()
 
     const moreTriggers = screen.getAllByRole('button', { name: '更多操作：Demo.2024.1080p.mkv' })
     // 桌面「更多」+ 移动端三点菜单
@@ -105,7 +106,7 @@ describe('FilesPage 行交互与无障碍', () => {
     const labels = within(menu)
       .getAllByRole('menuitem')
       .map(el => el.textContent?.trim())
-    expect(labels).toEqual(['文件信息', '下载文件', '识别媒体', '重命名', '删除'])
+    expect(labels).toEqual(['文件信息', '下载文件', '原地刮削', '删除'])
   })
 
   it('目录树箭头、搜索框与工具栏图标按钮具备可读名称，且零 div[role="button"] 嵌套交互', async () => {
@@ -155,7 +156,7 @@ describe('FilesPage 行交互与无障碍', () => {
     const u115Item = await screen.findByRole('menuitem', { name: /115 网盘/ })
     fireEvent.click(u115Item)
     expect(await screen.findByText('尚未完成 115 网盘授权')).toBeInTheDocument()
-    expect(screen.getByText('请前往「115 与云盘」完成 115 Open 授权后再浏览云盘目录')).toBeInTheDocument()
+    expect(screen.getByText('请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /前往 115 授权/ })).toBeInTheDocument()
   })
 
@@ -181,23 +182,18 @@ describe('FilesPage 行交互与无障碍', () => {
     await screen.findByRole('button', { name: 'Demo.2024.1080p.mkv' })
 
     // 1. 打开重命名弹窗，未改动直接按 Enter 不应触发 storage/rename
-    const moreBtn = screen.getAllByRole('button', { name: '更多操作：Demo.2024.1080p.mkv' })[0]
-    fireEvent.keyDown(moreBtn, { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('menuitem', { name: '重命名' }))
+    fireEvent.click(screen.getByRole('button', { name: '重命名 Demo.2024.1080p.mkv' }))
     const renameInput = await screen.findByLabelText('新名称')
     fireEvent.keyDown(renameInput, { key: 'Enter' })
     expect(apiPostMock).not.toHaveBeenCalledWith('storage/rename', expect.anything())
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
 
     // 2. 连续触发两次识别：先关闭再触发第二次，让第二次先返回、第一次慢返回不应覆盖
-    fireEvent.keyDown(moreBtn, { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('menuitem', { name: '识别媒体' }))
+    fireEvent.click(screen.getByRole('button', { name: '识别媒体 Demo.2024.1080p.mkv' }))
     await screen.findByRole('dialog', { name: '媒体识别结果' })
     fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0])
 
-    const moviesMore = screen.getAllByRole('button', { name: '更多操作：Movies' })[0]
-    fireEvent.keyDown(moviesMore, { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('menuitem', { name: '识别媒体' }))
+    fireEvent.click(screen.getByRole('button', { name: '识别媒体 Movies' }))
     await screen.findByRole('dialog', { name: '媒体识别结果' })
 
     resolveSecond({ media_info: { title: '最新识别结果', year: '2025' } })
@@ -233,9 +229,10 @@ describe('FilesPage 行交互与无障碍', () => {
     fireEvent.click(screen.getByRole('button', { name: '全选' }))
     fireEvent.click(screen.getAllByRole('button', { name: /删除/ })[0])
 
-    const confirmInput = await screen.findByLabelText(/输入 .* 以确认/)
-    fireEvent.change(confirmInput, { target: { value: '删除' } })
-    fireEvent.click(screen.getByRole('button', { name: '永久删除 2 项' }))
+    expect(screen.queryByLabelText(/输入 .* 以确认/)).toBeNull()
+    const confirmBtn = await screen.findByRole('button', { name: '永久删除 2 项' })
+    expect(confirmBtn).not.toBeDisabled()
+    fireEvent.click(confirmBtn)
 
     expect(await screen.findByText('已完成 0 / 2')).toBeInTheDocument()
     const stopBtn = screen.getByRole('button', { name: /停止剩余任务/ })

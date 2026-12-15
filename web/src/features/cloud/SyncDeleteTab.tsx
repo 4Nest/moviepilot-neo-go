@@ -90,8 +90,8 @@ function getFailureMsg(res: unknown, fallback: string): string | null {
 
 const MODE_OPTIONS: Array<{ value: SyncDeleteMode; title: string; desc: string; danger?: boolean }> = [
   { value: 'confirm', title: '删前确认', desc: '进入待确认列表并推送 TG 审批，防误删' },
-  { value: 'auto_strm', title: '自动仅删本地 STRM', desc: '自动移除本地 .strm，保留 115 与字幕' },
-  { value: 'auto_both', title: '自动同时删云端源文件', desc: '同时删除本地 .strm 与 115 源文件', danger: true },
+  { value: 'auto_strm', title: '自动仅删本地 STRM', desc: '自动移除本地 .strm，保留云端源文件与字幕' },
+  { value: 'auto_both', title: '自动同时删云端源文件', desc: '同时删除本地 .strm 与云端源文件', danger: true },
 ]
 
 interface SyncDeleteFormSnapshot {
@@ -323,7 +323,7 @@ export function SyncDeleteTab({
       }
       const fallback =
         vars.action === 'both'
-          ? '已删除本地 STRM 与 115 云端文件'
+          ? '已删除本地 STRM 与云端源文件'
           : vars.action === 'strm'
             ? '已仅删除本地 STRM'
             : '已保留文件'
@@ -387,7 +387,7 @@ export function SyncDeleteTab({
         }
       }
       const actionText =
-        action === 'both' ? '删除本地 STRM 与 115 云端文件' : action === 'strm' ? '仅删除本地 STRM' : '保留文件'
+        action === 'both' ? '删除本地 STRM 与云端源文件' : action === 'strm' ? '仅删除本地 STRM' : '保留文件'
       if (okCount > 0 && failCount === 0) {
         toast.success(`已批量${actionText}（共 ${okCount} 条）`)
       } else if (okCount > 0 && failCount > 0) {
@@ -861,7 +861,7 @@ export function SyncDeleteTab({
                         title={privacyMode ? undefined : item.strm_path || item.item_path}
                       >
                         {item.strm_path || item.item_path}
-                        {item.cloud_path ? ` · 115: ${item.cloud_path}` : ''}
+                        {item.cloud_path ? ` · 云端: ${item.cloud_path}` : ''}
                       </div>
                     </div>
                   </div>
@@ -925,7 +925,7 @@ export function SyncDeleteTab({
             {`本地 .strm 索引文件（根目录：${cfgQ.data?.local_strm_root || '/media/strm'}）`}
           </span>,
           '同目录关联的外挂字幕等伴生文件',
-          '115 网盘中的原始视频文件（直接永久删除，无法通过待确认队列拦截）',
+          '云盘中的原始视频文件（直接永久删除，无法通过待确认队列拦截）',
         ]}
         confirmText="确认启用自动删云端"
         loading={saveCfgMut.isPending}
@@ -936,11 +936,11 @@ export function SyncDeleteTab({
       <DangerConfirmDialog
         open={Boolean(deleteBothTarget)}
         onOpenChange={open => (!open ? setDeleteBothTarget(null) : undefined)}
-        title="删除 STRM 与 115 云端文件？"
+        title="删除 STRM 与云端源文件？"
         description={
           deleteBothTarget ? (
             <span className="mp-privacy">
-              {`确定删除「${deleteBothTarget.item_name}」对应的本地 STRM 及 115 云端源文件？`}
+              {`确定删除「${deleteBothTarget.item_name}」对应的本地 STRM 及云端源文件？`}
             </span>
           ) : undefined
         }
@@ -949,8 +949,8 @@ export function SyncDeleteTab({
             ? [
                 <span className="mp-privacy">{`本地文件：${deleteBothTarget.strm_path || deleteBothTarget.item_path}`}</span>,
                 ...(deleteBothTarget.cloud_path
-                  ? [<span className="mp-privacy">{`115 云端源文件：${deleteBothTarget.cloud_path}`}</span>]
-                  : ['115 云端对应原始媒体文件（删除后不可撤销）']),
+                  ? [<span className="mp-privacy">{`云端源文件：${deleteBothTarget.cloud_path}`}</span>]
+                  : ['云端对应原始媒体文件（删除后不可撤销）']),
               ]
             : undefined
         }
@@ -967,8 +967,8 @@ export function SyncDeleteTab({
       <DangerConfirmDialog
         open={batchBothConfirmOpen}
         onOpenChange={setBatchBothConfirmOpen}
-        title={`批量删除 ${selectedPendingItems.length} 项 STRM 与 115 云端文件？`}
-        description="将同时清理所选影片对应的本地 .strm 文件与 115 网盘原始视频文件，云端删除操作不可撤销。"
+        title={`批量删除 ${selectedPendingItems.length} 项 STRM 与云端源文件？`}
+        description="将同时清理所选影片对应的本地 .strm 文件与云盘原始视频文件，云端删除操作不可撤销。"
         impacts={[
           ...selectedPendingItems.slice(0, 5).map(item => (
             <span className="mp-privacy">
@@ -978,7 +978,7 @@ export function SyncDeleteTab({
           ...(selectedPendingItems.length > 5
             ? [`以及其余 ${selectedPendingItems.length - 5} 条待确认影片记录`]
             : []),
-          '115 云端对应原始媒体文件将被直接删除且不可恢复',
+          '云端对应原始媒体文件将被直接删除且不可恢复',
         ]}
         confirmText={`确认一并删除 (${selectedPendingItems.length})`}
         loading={batchBusyAction === 'both'}

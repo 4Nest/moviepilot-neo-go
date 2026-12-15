@@ -35,6 +35,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 		live := c.msMgr.FindMediaPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year)
 		if live.QueriedAny {
 			liveQueried = true
+			out.LiveQueried = true
 			if live.MovieExists {
 				out.MovieExists = true
 			}

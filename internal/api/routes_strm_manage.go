@@ -34,23 +34,27 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 	sampleURL := ""
 	if s.deps.StrmWriter != nil {
 		sampleRel, _ := domain.NewMediaRelPath("电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv")
+		sampleStorage := NormalizeCloudStorageSlug(r.URL.Query().Get("storage"))
+		if sampleStorage == "" {
+			sampleStorage = "u115"
+		}
+		sampleInput := strm.WriteInput{
+			MediaRelPath: sampleRel,
+			StorageSlug:  sampleStorage,
+			CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
+		}
+		if sampleStorage == "u139" {
+			sampleInput.RemoteFileID = "Y3B2f139demofileid8899"
+		} else {
+			sampleInput.PickCode = "ea1b2c3d4e5f"
+		}
 		if qTpl, hasParam := r.URL.Query()["template"]; hasParam {
 			tpl := strings.TrimSpace(qTpl[0])
 			effBase := ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, tpl, s.deps.DefaultRedirectBaseURL)
-			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, strm.WriteInput{
-				MediaRelPath: sampleRel,
-				StorageSlug:  "u115",
-				PickCode:     "ea1b2c3d4e5f",
-				CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
-			})
+			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, sampleInput)
 		} else {
 			s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate)
-			sampleURL = s.deps.StrmWriter.BuildRedirectURL(strm.WriteInput{
-				MediaRelPath: sampleRel,
-				StorageSlug:  "u115",
-				PickCode:     "ea1b2c3d4e5f",
-				CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
-			})
+			sampleURL = s.deps.StrmWriter.BuildRedirectURL(sampleInput)
 		}
 	}
 
@@ -121,7 +125,7 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		if name == "" {
 			name = cDir
 		}
-		slug := strings.TrimSpace(m.StorageSlug)
+		slug := NormalizeCloudStorageSlug(m.StorageSlug)
 		if slug == "" {
 			slug = "u115"
 		}
@@ -199,7 +203,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		if strmDir == "" {
 			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
 		}
-		slug := strings.TrimSpace(req.StorageSlug)
+		slug := NormalizeCloudStorageSlug(req.StorageSlug)
 		if slug == "" {
 			slug = "u115"
 		}
@@ -221,7 +225,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if len(targets) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "没有可用的 115 目录映射，请先配置整理目录或自定义监控目录"})
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "没有可用的云盘目录映射，请先配置整理目录或自定义监控目录"})
 		return
 	}
 

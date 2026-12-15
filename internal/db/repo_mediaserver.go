@@ -176,6 +176,64 @@ func (d *DB) QueryRecentTransferPresence(
 	return out, rows.Err()
 }
 
+// QueryAnySuccessfulTransferPresence 不限时间窗查询 transferhistory 中该作品是否曾经成功整理入库
+// （仅当实时媒体服务器不可达且 mediaserveritem 快照未命中时作为辅助防重兜底）。
+func (d *DB) QueryAnySuccessfulTransferPresence(
+	ctx context.Context,
+	mtype domain.MediaType,
+	tmdbID int,
+) (MediaServerPresenceResult, error) {
+	out := MediaServerPresenceResult{SeasonEpisodes: make(map[int][]int)}
+	if d == nil || tmdbID <= 0 {
+		return out, nil
+	}
+	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,'') FROM transferhistory
+		WHERE status = ? AND tmdbid = ? AND type = ?`
+	rows, err := d.Query(ctx, q, true, tmdbID, string(mtype))
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sRaw, eRaw string
+		if serr := rows.Scan(&sRaw, &eRaw); serr != nil {
+			continue
+		}
+		out.HasRows = true
+		if mtype == domain.MediaTypeMovie {
+			out.MovieExists = true
+			continue
+		}
+		season := 1
+		if sm := reTransferSeasonNum.FindStringSubmatch(sRaw); len(sm) >= 2 {
+			if v, cerr := strconv.Atoi(sm[1]); cerr == nil && v >= 0 {
+				season = v
+			}
+		}
+		matches := reTransferEpisodeNum.FindAllStringSubmatch(eRaw, -1)
+		var eps []int
+		for _, em := range matches {
+			startEp, cerr1 := strconv.Atoi(em[1])
+			if cerr1 != nil || startEp <= 0 {
+				continue
+			}
+			endEp := startEp
+			if len(em) >= 3 && em[2] != "" {
+				if v2, cerr2 := strconv.Atoi(em[2]); cerr2 == nil && v2 >= startEp && v2-startEp <= 500 {
+					endEp = v2
+				}
+			}
+			for ep := startEp; ep <= endEp; ep++ {
+				eps = append(eps, ep)
+			}
+		}
+		if len(eps) > 0 {
+			mergeIntSliceMap(out.SeasonEpisodes, map[int][]int{season: eps})
+		}
+	}
+	return out, rows.Err()
+}
+
 // UpsertMediaServerItems 将媒体服务器条目按每批 200 行 multi-row 批量安全 upsert 至 mediaserveritem，
 // 并带变更保护（PG: IS DISTINCT FROM / SQLite: IS NOT），零变更条目零 WAL 写放大、零死元组。
 func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItemRow) error {
@@ -255,11 +313,8 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				}
 				var tvdbArg any
 				if tv := strings.TrimSpace(it.TVDBID); tv != "" {
-					if n, err := strconv.Atoi(tv); err == nil {
-						tvdbArg = n
-					} else if d.Dialect != DialectPostgres {
-						tvdbArg = tv
-					}
+					// mediaserveritem.tvdbid 建表为 VARCHAR 字符串列，双后端统一按 string 绑定避免 PG17 类型编码冲突与非数字 ID 丢失
+					tvdbArg = tv
 				}
 				modDate := strings.TrimSpace(it.LstModDate)
 				if modDate == "" {

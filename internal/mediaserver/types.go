@@ -23,7 +23,7 @@ const (
 	ServerTypeJellyfin = "jellyfin"
 	ServerTypePlex     = "plex"
 
-	DefaultRefreshDebounce = 30 * time.Second
+	DefaultRefreshDebounce = 3 * time.Second
 )
 
 var (

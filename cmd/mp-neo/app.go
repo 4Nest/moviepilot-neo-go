@@ -24,6 +24,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -63,6 +64,7 @@ type App struct {
 	APIServer      *api.Server
 	Scheduler      *scheduler.Scheduler
 	Cloud115       *cloud115.Client
+	Cloud139       *cloud139.Client
 	StrmWriter     *strm.Writer
 	PluginMgr      *pluginhost.Manager
 	Notifier       *notify.Dispatcher
@@ -288,7 +290,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:  logMgr.Logger(domain.ScopeMetadata),
 	})
 
-	msMgr := mediaserver.NewManager(30*time.Second, bus)
+	msMgr := mediaserver.NewManager(mediaserver.DefaultRefreshDebounce, bus)
 	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
 	loadMediaServersFromDB(ctx, database, msMgr, sysLog)
 
@@ -327,6 +329,20 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	treeSync := cloud115.NewTreeSynchronizer(cloudClient, nil)
 	treeSync.SetLogger(cloud115Log)
 
+	cloud139Client := cloud139.NewClient(cloud139.Config{
+		StorageSlug: "u139",
+		Logger:      cloud115Log,
+		OnCredentialUpdate: func(cred cloud139.Credential) {
+			api.PersistCloud139CredentialToDB(database, cred)
+		},
+	})
+	api.LoadCloud139CredentialsFromDB(ctx, database, cloud139Client)
+
+	cloudLinkRouter := &multiCloudLinkResolver{
+		c115: cloudClient,
+		c139: cloud139Client,
+	}
+
 	defaultMediaRoot := filepath.Join(boot.ConfigDir, "media")
 	localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 	defaultStrmRoot := filepath.Join(boot.ConfigDir, "strm")
@@ -348,17 +364,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Publisher:       bus,
 		Logger:          cloud115Log,
 	})
-	strmProber := strm.NewMediaInfoProber(database, cloudClient)
-	auditChecker := newCloudExistenceChecker(database, cloudClient, true)
-	healChecker := newCloudExistenceChecker(database, cloudClient, false)
+	strmProber := strm.NewMediaInfoProber(database, cloudLinkRouter)
+	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
+	healChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, false)
 	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
-	strmAuditor.SetBatchCheckerFactory(newBatchCloudExistenceCheckerFactory(database, cloudClient))
+	strmAuditor.SetBatchCheckerFactory(newBatchCloudExistenceCheckerFactory(database, cloudClient, cloud139Client))
 	strmAuditor.SetLogger(cloud115Log)
-	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud115Log)
+	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud139Client, cloud115Log)
 	shareMounter := strm.NewShareMounter(strmWriter, database)
 	playHealth := strm.NewPlayHealthMonitor(strmWriter, database, healChecker, 3)
 	playHealth.SetLogger(cloud115Log)
-	redirectHandler := strm.NewRedirectHandler(cloudClient, database, playHealth, boot.ResourceSecretKey)
+	redirectHandler := strm.NewRedirectHandler(cloudLinkRouter, database, playHealth, boot.ResourceSecretKey)
 	redirectHandler.SetLogger(cloud115Log)
 
 	syncDelCfg := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -371,15 +387,34 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Publisher:            bus,
 		Logger:               logMgr.Logger(domain.ScopeMediaServer),
 		OnExecuteDelete: func(delCtx context.Context, rec *mediaserver.DeleteConfirmRecord, deleteCloud bool) error {
-			// 支持单条 .strm 以及整季/整剧/电影目录前缀批量同步删除
+			// 支持单条 .strm 以及整季/整剧/电影目录前缀批量同步删除（多云路由：115 / 移动云盘）
 			var targets []domain.StrmRecord
 			if rec.StrmPath != "" {
 				if list, err := database.ListStrmByPathPrefix(delCtx, rec.StrmPath); err == nil && len(list) > 0 {
 					targets = list
 				}
 			}
-			deleteCloudTarget := func(targetPath, knownFileID string) error {
+			deleteCloudTarget := func(storageSlug, targetPath, knownFileID string) error {
+				slug := normalizeCloudStorageSlug(storageSlug)
 				fid := strings.TrimSpace(knownFileID)
+				if slug == "u139" {
+					if cloud139Client == nil {
+						return nil
+					}
+					if fid == "" && targetPath != "" {
+						if cItem, err := cloud139Client.GetItemStrict(delCtx, targetPath); err == nil && cItem != nil {
+							fid = strings.TrimSpace(cItem.FileID)
+						}
+					}
+					if fid == "" {
+						return nil
+					}
+					if derr := cloud139Client.Trash(delCtx, []string{fid}, false); derr != nil {
+						return derr
+					}
+					_ = database.DeleteCloudFileCache(delCtx, "u139", fid)
+					return nil
+				}
 				if cItem, err := cloudClient.GetItemStrict(delCtx, targetPath); err == nil && cItem != nil {
 					if derr := cloudClient.Delete(delCtx, *cItem); derr != nil {
 						return derr
@@ -401,24 +436,64 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				}
 				return nil
 			}
+			safeRemoveStrmOnly := func(target string) {
+				if target == "" {
+					return
+				}
+				if err := strmWriter.SafeDeleteStrm(delCtx, target); err != nil {
+					// 命中伴生文件保护或非 .strm 路径时严禁绕过护栏执行 os.Remove
+					if errors.Is(err, strm.ErrProtectedCompanion) || strm.IsProtectedCompanionPath(target) || !strings.HasSuffix(strings.ToLower(strings.TrimSpace(target)), ".strm") {
+						return
+					}
+					_ = os.Remove(target)
+					_ = database.DeleteStrmByPath(delCtx, target)
+				}
+			}
+			resolveFallbackStorage := func(strmPath, cloudPath string) string {
+				if strmPath != "" {
+					if r, _ := database.GetStrmByPath(delCtx, strmPath); r != nil {
+						if s := normalizeCloudStorageSlug(r.StorageSlug); s != "" {
+							return s
+						}
+					}
+				}
+				if cloudPath != "" {
+					if c139, _ := database.GetCloudFileCacheByPath(delCtx, "u139", cloudPath); c139 != nil {
+						return "u139"
+					}
+					if c115, _ := database.GetCloudFileCacheByPath(delCtx, "u115", cloudPath); c115 != nil {
+						return "u115"
+					}
+					if _, _, mp, ok := strm.MatchMappingForCloudPath(cloudPath, api.LoadStrmRuntimeConfig(delCtx, database, defaultStrmRoot, defaultRedirectBaseURL).EffectiveMappings, strmWriter.Projector()); ok && mp != nil {
+						if s := normalizeCloudStorageSlug(mp.StorageSlug); s != "" {
+							return s
+						}
+					}
+				}
+				if cloud139Client != nil && cloud139Client.HasAuth() && (cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel())) {
+					return "u139"
+				}
+				return "u115"
+			}
 			if len(targets) > 0 {
 				var firstErr error
 				seenCloud := make(map[string]bool)
 				for _, item := range targets {
 					if item.StrmPath != "" {
-						if err := strmWriter.SafeDeleteStrm(delCtx, item.StrmPath); err != nil {
-							_ = os.Remove(item.StrmPath)
-							_ = database.DeleteStrmByPath(delCtx, item.StrmPath)
-						}
+						safeRemoveStrmOnly(item.StrmPath)
 					}
 					if deleteCloud && (item.CloudPath != "" || item.RemoteFileID != "") {
-						key := item.CloudPath
-						if key == "" {
-							key = item.RemoteFileID
+						slug := normalizeCloudStorageSlug(item.StorageSlug)
+						if slug == "" {
+							slug = "u115"
+						}
+						key := slug + "|" + item.CloudPath
+						if item.CloudPath == "" {
+							key = slug + "|" + item.RemoteFileID
 						}
 						if !seenCloud[key] {
 							seenCloud[key] = true
-							if derr := deleteCloudTarget(item.CloudPath, item.RemoteFileID); derr != nil && firstErr == nil {
+							if derr := deleteCloudTarget(slug, item.CloudPath, item.RemoteFileID); derr != nil && firstErr == nil {
 								firstErr = derr
 							}
 						}
@@ -427,13 +502,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return firstErr
 			}
 			if rec.StrmPath != "" {
-				if err := strmWriter.SafeDeleteStrm(delCtx, rec.StrmPath); err != nil {
-					_ = os.Remove(rec.StrmPath)
-					_ = database.DeleteStrmByPath(delCtx, rec.StrmPath)
-				}
+				safeRemoveStrmOnly(rec.StrmPath)
 			}
 			if deleteCloud && rec.CloudPath != "" {
-				return deleteCloudTarget(rec.CloudPath, "")
+				return deleteCloudTarget(resolveFallbackStorage(rec.StrmPath, rec.CloudPath), rec.CloudPath, "")
 			}
 			return nil
 		},
@@ -441,7 +513,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	webhookProc.SetSyncDeletePolicy(syncDelCfg.ToPolicy())
 
 	// 11. 初始化 Neo-Warp Emby/Jellyfin 302 反代控制器（若数据库或环境变量启用则自动拉起独立端口）
-	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudClient, database, msMgr, logMgr)
+	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudLinkRouter, database, msMgr, logMgr)
 	autoStartNeoWarpIfConfigured(ctx, database, neoWarpCtrl, sysLog)
 
 	// 12. 初始化 L3 业务编排链（Site / Media / Search / Transfer / Subscribe）
@@ -485,7 +557,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Projector:  projector,
 		PathMutex:  pathMutex,
 		LocalExec:  &localTransferExecutor{},
-		CloudExec:  &cloudExecAdapter{client: cloudClient},
+		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client},
 		StrmWriter: &strmWriterAdapter{writer: strmWriter},
 		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -526,6 +598,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			DefaultStrmRoot:        defaultStrmRoot,
 			DefaultRedirectBaseURL: defaultRedirectBaseURL,
 			StreamSignSecret:       boot.ResourceSecretKey,
+			ProxyURLProvider: func(c context.Context) string {
+				return resolveEffectiveProxyURL(c, cfgMgr, database)
+			},
 		})
 		pm, pmErr := pluginhost.NewManager(pluginhost.Config{
 			PluginsDir:         filepath.Join(boot.ConfigDir, "plugins"),
@@ -597,6 +672,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
+	api.BindPluginLibraryChecker(pluginCaps, libraryChecker)
 	subUnbind := subChain.BindEvents(bus)
 
 	// 15. 初始化工作流 DAG 执行器、Simulate 沙盒与 11 项内置防重入调度器
@@ -637,7 +713,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			subRepo:  subRepo,
 		},
 		Storage: &workflowStorageGateway{
-			cloudClient: cloudClient,
+			cloudClient:    cloudClient,
+			cloud139Client: cloud139Client,
 		},
 		Transfer: &workflowTransferGateway{
 			database:         database,
@@ -659,22 +736,36 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:         logMgr.Logger,
 	})
 	tfJobDeps := transferJobDeps{
-		DB:               database,
-		Config:           cfgMgr,
-		Downloader:       dlMgr,
-		MediaChain:       mediaChain,
-		Recognizer:       recognizer,
-		CategoryMatcher:  catMatcher,
-		TransferChain:    transferChain,
-		SubscribeChain:   subChain,
-		SubscribeRepo:    subRepo,
-		EventBus:         bus,
-		DefaultMediaRoot: defaultMediaRoot,
-		Logger:           logMgr.Logger(domain.ScopeTransfer),
+		DB:                database,
+		Config:            cfgMgr,
+		Downloader:        dlMgr,
+		MediaChain:        mediaChain,
+		Recognizer:        recognizer,
+		CategoryMatcher:   catMatcher,
+		TransferChain:     transferChain,
+		SubscribeChain:    subChain,
+		SubscribeRepo:     subRepo,
+		CloudGuardChecker: cloudClient,
+		EventBus:          bus,
+		DefaultMediaRoot:  defaultMediaRoot,
+		Logger:            logMgr.Logger(domain.ScopeTransfer),
 	}
-	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
 	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
+	if cloudClient != nil {
+		transferLog := logMgr.Logger(domain.ScopeTransfer)
+		cloudClient.SetOnTransferGuardRecovered(func(reason string) {
+			if ctx.Err() != nil {
+				return
+			}
+			if transferLog != nil {
+				transferLog.InfoContext(ctx, "115 风控冷却已结束，自动触发下载文件整理以重整受阻任务",
+					"reason", reason, "job_id", scheduler.JobTransfer)
+			}
+			_ = sched.RunNow(ctx, scheduler.JobTransfer)
+		})
+	}
 
 	// 16. 初始化 Telegram 统一交互回调分发器（#34/#35：删片三按钮 + EmbyUserManager 审批三按钮 + 入库链接）
 	tgHandler := api.NewTelegramInteractionHandler(logMgr, bus, webhookProc, cloudClient, pluginMgr)
@@ -714,6 +805,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		WorkflowSim:       wfSim,
 		Scheduler:         sched,
 		Cloud115:               cloudClient,
+		Cloud139:               cloud139Client,
 		TreeSync:               treeSync,
 		StrmWriter:             strmWriter,
 		StrmAuditor:            strmAuditor,
@@ -775,7 +867,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
-	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, catMatcher, transferChain))
+	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
 		bus,
@@ -813,6 +905,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		APIServer:      apiServer,
 		Scheduler:      sched,
 		Cloud115:       cloudClient,
+		Cloud139:       cloud139Client,
 		StrmWriter:     strmWriter,
 		PluginMgr:      pluginMgr,
 		Notifier:       notifier,
@@ -920,6 +1013,7 @@ func registerBuiltinSchedulerJobs(
 	auditor *strm.Auditor,
 	strmProber *strm.MediaInfoProber,
 	cloudClient *cloud115.Client,
+	cloud139Client *cloud139.Client,
 	transferChain *chain.TransferChain,
 	defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL string,
 	cfgMgr *config.Manager,
@@ -1299,11 +1393,12 @@ func registerBuiltinSchedulerJobs(
 			return runTransferJob(ctx, tfDeps, report)
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
-			hasCreds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
-			if !hasCreds {
-				summary := "未配置 115 存储，已安静跳过本次 STRM 与目录树巡检"
-				if hasU115Storage {
-					summary = "115 存储未登录或缺少有效凭证，已安静跳过本次云盘巡检"
+			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
+			has139Creds, hasU139Storage := check139AuditAvailability(ctx, database, cloud139Client)
+			if !has115Creds && !has139Creds {
+				summary := "未配置云盘存储，已安静跳过本次 STRM 与目录树巡检"
+				if hasU115Storage || hasU139Storage {
+					summary = "云盘存储未登录或缺少有效凭证，已安静跳过本次云盘巡检"
 				}
 				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 					Changed: false,
@@ -1315,14 +1410,18 @@ func registerBuiltinSchedulerJobs(
 			applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
 
 			var syncChanges, healedCIDs, totalStrm, deadLinks, cleaned, miProbed, miFailed int
-			if treeSync != nil {
+			if has115Creds && treeSync != nil {
 				if res, serr := treeSync.SyncIncremental(ctx); serr == nil && res != nil {
 					syncChanges = len(res.Changes)
 					healedCIDs = len(res.HealedCID)
 				}
 			}
-			// P2 低优云端 MediaInfo 后台补全（受 CloudGuard 冷却保护，每轮最多探测 20 条 pending）
-			miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, 20, cloudLog)
+			// P2 低优云端 MediaInfo 后台补全（多云适配：115 受 CloudGuard 保护，u139 独立运行，每轮最多探测 20 条 pending）
+			miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, cloud139Client, 20, cloudLog)
+			// 兜底清理 /TempStream 下因重启遗留的超龄多端播放临时副本目录（仅 115）
+			if has115Creds && cloudClient != nil {
+				_, _ = cloudClient.CleanupExpiredTempStreams(ctx, 2*time.Hour)
+			}
 			if auditor != nil {
 				if rep, aerr := auditor.Run(ctx, true); aerr == nil && rep != nil {
 					totalStrm = rep.TotalStrm
@@ -1493,7 +1592,7 @@ func applyBuiltinIntervalOverrideHot(
 	}
 }
 
-func hasEnabledU115Storage(ctx context.Context, database *db.DB) bool {
+func hasEnabledCloudStorageType(ctx context.Context, database *db.DB, targetSlug string) bool {
 	if database == nil {
 		return false
 	}
@@ -1515,12 +1614,15 @@ func hasEnabledU115Storage(ctx context.Context, database *db.DB) bool {
 				continue
 			}
 		}
-		tp := strings.ToLower(strings.TrimSpace(firstMapString(m, "type")))
-		if tp == "u115" || tp == "115" {
+		if normalizeCloudStorageSlug(firstMapString(m, "type")) == targetSlug {
 			return true
 		}
 	}
 	return false
+}
+
+func hasEnabledU115Storage(ctx context.Context, database *db.DB) bool {
+	return hasEnabledCloudStorageType(ctx, database, "u115")
 }
 
 func check115AuditAvailability(ctx context.Context, database *db.DB, cloudClient *cloud115.Client) (hasCreds bool, hasStorage bool) {
@@ -1534,6 +1636,23 @@ func check115AuditAvailability(ctx context.Context, database *db.DB, cloudClient
 	if hasStorage && database != nil {
 		api.LoadCloud115CredentialsFromDB(ctx, database, cloudClient)
 		if cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel() {
+			return true, true
+		}
+	}
+	return false, hasStorage
+}
+
+func check139AuditAvailability(ctx context.Context, database *db.DB, cloud139Client *cloud139.Client) (hasCreds bool, hasStorage bool) {
+	hasStorage = hasEnabledCloudStorageType(ctx, database, "u139")
+	if cloud139Client == nil {
+		return false, hasStorage
+	}
+	if cloud139Client.HasAuth() {
+		return true, hasStorage
+	}
+	if hasStorage && database != nil {
+		api.LoadCloud139CredentialsFromDB(ctx, database, cloud139Client)
+		if cloud139Client.HasAuth() {
 			return true, true
 		}
 	}
@@ -2384,9 +2503,40 @@ func formatCompactSeasonEpisode(season int, episodes []int) string {
 	return sb.String()
 }
 
+func resolveNotifyCategory(
+	ctx context.Context,
+	mediaChain *chain.MediaChain,
+	catMatcher *metainfo.CategoryMatcher,
+	existing string,
+	mtype domain.MediaType,
+	tmdbID int,
+) string {
+	if cat := strings.TrimSpace(existing); cat != "" {
+		return cat
+	}
+	// 严禁把缺乏 origin_country/original_language/genre_ids 的空壳 MediaInfo 喂给 catMatcher，
+	// 否则国产剧/日番/华语电影会全部落入 category.yaml 末尾的「欧美剧 / 外语电影」兜底分类。
+	if tmdbID <= 0 || mediaChain == nil {
+		return ""
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	detail, err := mediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(tmdbID), mtype)
+	if err != nil || detail == nil {
+		return ""
+	}
+	if cat := strings.TrimSpace(detail.Category); cat != "" {
+		return cat
+	}
+	if catMatcher != nil {
+		return strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
+	}
+	return ""
+}
+
 // bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。
 // 对整理入库事件启用「活跃上传/批量循环感知 + 滑动防抖」聚合器，根治整季/批量入库刷屏。
-func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, catMatcher *metainfo.CategoryMatcher, transferChain *chain.TransferChain) func() {
+func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, mediaChain *chain.MediaChain, catMatcher *metainfo.CategoryMatcher, transferChain *chain.TransferChain) func() {
 	if bus == nil || notifier == nil {
 		return func() {}
 	}
@@ -2434,15 +2584,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if year != "" && !strings.Contains(name, "("+year+")") {
 				titleYear = fmt.Sprintf("%s (%s)", name, year)
 			}
-			category := strings.TrimSpace(batch.Category)
-			if category == "" && catMatcher != nil {
-				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
-					Title:  name,
-					Year:   year,
-					Type:   batch.MediaType,
-					TMDBID: batch.TMDBID,
-				}))
-			}
+			category := resolveNotifyCategory(ctx, mediaChain, catMatcher, batch.Category, batch.MediaType, batch.TMDBID)
 			eps := batch.sortedEpisodes()
 			resTerm := strings.TrimSpace(batch.ResourceTerm)
 			totalSizeText := formatHumanBytes(batch.TotalSize)
@@ -2526,15 +2668,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
 				seasonFmt = fmt.Sprintf("S%02d", sub.Season)
 			}
-			category := strings.TrimSpace(sub.MediaCategory)
-			if category == "" && catMatcher != nil {
-				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
-					Title:  sub.Name,
-					Year:   sub.Year,
-					Type:   sub.Type,
-					TMDBID: sub.TMDBID,
-				}))
-			}
+			category := resolveNotifyCategory(ctx, mediaChain, catMatcher, sub.MediaCategory, sub.Type, sub.TMDBID)
 			fallbackTitle := fmt.Sprintf("📌 新增订阅：%s", titleYear)
 			var lines []string
 			lines = append(lines, fmt.Sprintf("类型：%s", sub.Type))
@@ -3935,13 +4069,14 @@ func (g *workflowMediaGateway) fetchMediaByCatalogPath(ctx context.Context, rawP
 }
 
 type workflowStorageGateway struct {
-	cloudClient *cloud115.Client
+	cloudClient    *cloud115.Client
+	cloud139Client *cloud139.Client
 }
 
 var _ workflow.StorageGateway = (*workflowStorageGateway)(nil)
 
 func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPath string) (*workflow.FileItem, error) {
-	st := strings.ToLower(strings.TrimSpace(storage))
+	st := normalizeCloudStorageSlug(storage)
 	if st == "" || st == "local" {
 		info, err := os.Stat(dirPath)
 		if err != nil {
@@ -3963,7 +4098,7 @@ func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPa
 			Size:      info.Size(),
 		}, nil
 	}
-	if (st == "u115" || st == "115") && g.cloudClient != nil {
+	if st == "u115" && g.cloudClient != nil {
 		it, err := g.cloudClient.GetItemStrict(ctx, dirPath)
 		if err != nil || it == nil {
 			return nil, err
@@ -3984,11 +4119,31 @@ func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPa
 			PickCode:  it.PickCode,
 		}, nil
 	}
+	if st == "u139" && g.cloud139Client != nil {
+		it, err := g.cloud139Client.GetItemStrict(ctx, dirPath)
+		if err != nil || it == nil {
+			return nil, err
+		}
+		typ := "file"
+		if it.IsDir {
+			typ = "dir"
+		}
+		return &workflow.FileItem{
+			Storage:   "u139",
+			Type:      typ,
+			Path:      it.Path,
+			Name:      it.Name,
+			Basename:  strings.TrimSuffix(it.Name, path.Ext(it.Name)),
+			Extension: strings.TrimPrefix(it.Extension, "."),
+			Size:      it.Size,
+			FileID:    it.FileID,
+		}, nil
+	}
 	return nil, fmt.Errorf("不支持的存储域: %s", storage)
 }
 
 func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.FileItem, recursive bool) ([]workflow.FileItem, error) {
-	st := strings.ToLower(strings.TrimSpace(item.Storage))
+	st := normalizeCloudStorageSlug(item.Storage)
 	if st == "" || st == "local" {
 		var out []workflow.FileItem
 		err := filepath.WalkDir(item.Path, func(p string, d fs.DirEntry, err error) error {
@@ -4026,7 +4181,7 @@ func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.Fi
 		})
 		return out, err
 	}
-	if (st == "u115" || st == "115") && g.cloudClient != nil {
+	if st == "u115" && g.cloudClient != nil {
 		var out []workflow.FileItem
 		var walkCloud func(cid, dirPath string, depth int) error
 		walkCloud = func(cid, dirPath string, depth int) error {
@@ -4063,11 +4218,47 @@ func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.Fi
 		}
 		return out, nil
 	}
+	if st == "u139" && g.cloud139Client != nil {
+		var out []workflow.FileItem
+		var walk139 func(fid, dirPath string, depth int) error
+		walk139 = func(fid, dirPath string, depth int) error {
+			if depth > 8 || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			entries, err := g.cloud139Client.ListDir(ctx, fid, dirPath)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.IsDir {
+					if recursive {
+						_ = walk139(e.FileID, e.Path, depth+1)
+					}
+					continue
+				}
+				out = append(out, workflow.FileItem{
+					Storage:   "u139",
+					Type:      "file",
+					Path:      e.Path,
+					Name:      e.Name,
+					Basename:  strings.TrimSuffix(e.Name, path.Ext(e.Name)),
+					Extension: strings.TrimPrefix(e.Extension, "."),
+					Size:      e.Size,
+					FileID:    e.FileID,
+				})
+			}
+			return nil
+		}
+		if err := walk139(item.FileID, item.Path, 0); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	return nil, fmt.Errorf("不支持的存储域: %s", item.Storage)
 }
 
 func (g *workflowStorageGateway) Exists(ctx context.Context, item workflow.FileItem) (bool, error) {
-	st := strings.ToLower(strings.TrimSpace(item.Storage))
+	st := normalizeCloudStorageSlug(item.Storage)
 	if st == "" || st == "local" {
 		_, err := os.Stat(item.Path)
 		if err == nil {
@@ -4078,8 +4269,12 @@ func (g *workflowStorageGateway) Exists(ctx context.Context, item workflow.FileI
 		}
 		return false, err
 	}
-	if (st == "u115" || st == "115") && g.cloudClient != nil {
+	if st == "u115" && g.cloudClient != nil {
 		it, err := g.cloudClient.GetItemStrict(ctx, item.Path)
+		return err == nil && it != nil, nil
+	}
+	if st == "u139" && g.cloud139Client != nil {
+		it, err := g.cloud139Client.GetItemStrict(ctx, item.Path)
 		return err == nil && it != nil, nil
 	}
 	return false, nil
@@ -4169,6 +4364,10 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		season = *parsed.BeginSeason
 		hasSeason = true
 	}
+	wfTargetSlug := normalizeCloudStorageSlug(dirPol.DestStorage)
+	if !isCloudStorageLabel(wfTargetSlug) {
+		wfTargetSlug = "u115"
+	}
 	_, err = g.transferChain.Execute(ctx, chain.TransferTask{
 		SrcStorage:      srcStorage,
 		SrcPath:         item.Path,
@@ -4176,7 +4375,7 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		SrcPickCode:     item.PickCode,
 		DestStorage:     dirPol.DestStorage,
 		DestRoot:        dirPol.DestRoot,
-		StorageSlug:     "u115",
+		StorageSlug:     wfTargetSlug,
 		MediaRelPath:    rel,
 		Mode:            dirPol.Mode,
 		OverwriteMode:   dirPol.OverwriteMode,

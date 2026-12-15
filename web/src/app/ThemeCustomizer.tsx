@@ -391,7 +391,7 @@ export function ThemeCustomizer() {
     contentWidth !== 'standard'
 
   return (
-    <div className="fixed inset-0 z-[75]">
+    <div className="fixed inset-0 z-[var(--z-drawer)]">
       <button
         type="button"
         tabIndex={-1}
@@ -418,7 +418,7 @@ export function ThemeCustomizer() {
             type="button"
             onClick={() => setOpen(false)}
             aria-label="关闭外观抽屉"
-            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] text-[var(--fg-secondary)] transition-colors hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+            className="mp-touch-target flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] text-[var(--fg-secondary)] transition-colors hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
           >
             <X className="h-[17px] w-[17px]" />
           </button>

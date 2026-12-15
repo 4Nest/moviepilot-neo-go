@@ -34,6 +34,7 @@ import { api } from '@/lib/api/client'
 import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
 import type {
   Cloud115AccountInfo,
+  Cloud139StatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
   DownloadingTask,
@@ -887,6 +888,13 @@ export default function DashboardPage() {
     staleTime: 60_000,
   })
 
+  const cloud139UsageQ = useQuery({
+    queryKey: ['storage', 'usage', 'u139'],
+    queryFn: () => api.get<Cloud139StatusInfo>('storage/usage/u139').catch(() => null),
+    retry: false,
+    staleTime: 60_000,
+  })
+
   const cloudGuardQ = useQuery({
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
@@ -1061,17 +1069,20 @@ export default function DashboardPage() {
   const failedSiteCount = useMemo(
     () =>
       (siteStatsQ.data || []).filter(
-        s => Boolean(s.circuit_open) || s.lst_state === 0 || (typeof s.consecutive_fails === 'number' && s.consecutive_fails > 0),
+        s => Boolean(s.circuit_open) || s.lst_state === 1 || (typeof s.consecutive_fails === 'number' && s.consecutive_fails > 0),
       ).length,
     [siteStatsQ.data],
   )
   const cloud115IssueLabel = useMemo(() => {
+    const issues: string[] = []
     const g = cloudGuardQ.data
-    if (g?.tripped || g?.state === 'cooldown' || g?.state === 'openapi_cooldown') return '115 冷却中'
-    if (g?.state === 'degraded') return '115 通道降级'
-    if (cloudGuardQ.isError) return '115 状态异常'
-    return null
-  }, [cloudGuardQ.data, cloudGuardQ.isError])
+    if (g?.tripped || g?.state === 'cooldown' || g?.state === 'openapi_cooldown') issues.push('115 冷却中')
+    else if (g?.state === 'degraded') issues.push('115 通道降级')
+    else if (cloudGuardQ.isError) issues.push('115 状态异常')
+    const c139 = cloud139UsageQ.data
+    if (c139?.configured && c139.healthy === false) issues.push('移动云盘异常')
+    return issues.length > 0 ? issues.join(' · ') : null
+  }, [cloudGuardQ.data, cloudGuardQ.isError, cloud139UsageQ.data])
 
   useEffect(() => {
     if (typeof cpuQ.data === 'number' && Number.isFinite(cpuQ.data)) {
@@ -1409,6 +1420,7 @@ export default function DashboardPage() {
         cloud115IssueLabel={cloud115IssueLabel}
         storage={storageQ.data}
         cloud115={cloud115UsageQ.data}
+        cloud139={cloud139UsageQ.data}
         loading={subscribesQ.isLoading && activeDownloadsQ.isLoading}
       />
 
@@ -1418,7 +1430,7 @@ export default function DashboardPage() {
           role="status"
           aria-live="polite"
           data-testid="dashboard-undo-toast"
-          className="fixed bottom-[calc(var(--safe-bottom)+18px)] left-1/2 xl:left-[calc(50%+var(--mp-sidebar-offset,0px)/2)] -translate-x-1/2 z-[var(--z-toast)] mp-anim-toast-in flex items-center gap-2.5 rounded-full pl-3.5 pr-2 py-1.5 bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--menu-shadow)] text-[12.5px] max-w-[calc(100vw-24px)]"
+          className="fixed bottom-[calc(var(--safe-bottom)+74px)] lg:bottom-[calc(var(--safe-bottom)+18px)] left-1/2 xl:left-[calc(50%+var(--mp-sidebar-offset,0px)/2)] -translate-x-1/2 z-[var(--z-toast)] mp-anim-toast-in flex items-center gap-2.5 rounded-full pl-3.5 pr-2 py-1.5 bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--menu-shadow)] text-[12.5px] max-w-[calc(100vw-24px)]"
         >
           <span className="font-medium text-[var(--fg-primary)] truncate">{undoToast.message}</span>
           <button

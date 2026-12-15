@@ -393,7 +393,7 @@ function CompactMultiCombobox({
                         </span>
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           {opt.meta && (
-                            <span className="text-[11px] text-[var(--fg-muted)] max-w-[110px] truncate">
+                            <span className="text-[11px] text-[var(--fg-muted)] max-w-[110px] truncate mp-privacy">
                               {opt.meta}
                             </span>
                           )}
@@ -448,6 +448,7 @@ function SwitchRow({
   onChange: (checked: boolean) => void
   standalone?: boolean
 }) {
+  const switchId = useId()
   return (
     <div
       className={cn(
@@ -456,10 +457,12 @@ function SwitchRow({
       )}
     >
       <div className="min-w-0">
-        <div className="text-xs font-medium text-[var(--fg-primary)]">{label}</div>
+        <label htmlFor={switchId} className="block text-xs font-medium text-[var(--fg-primary)] cursor-pointer select-none">
+          {label}
+        </label>
         {hint && <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4">{hint}</div>}
       </div>
-      <Switch checked={checked} onCheckedChange={onChange} className="shrink-0" />
+      <Switch id={switchId} aria-label={label} checked={checked} onCheckedChange={onChange} className="shrink-0" />
     </div>
   )
 }
@@ -690,6 +693,7 @@ export function WorkflowActionForm({
       }
       if (!seen.has('local')) out.unshift({ value: 'local', label: '本地存储' })
       if (!seen.has('u115')) out.push({ value: 'u115', label: '115 网盘' })
+      if (!seen.has('u139')) out.push({ value: 'u139', label: '移动云盘' })
       return out
     },
     enabled: needStorages,
@@ -786,7 +790,7 @@ export function WorkflowActionForm({
                 value={String(params?.referer ?? '')}
                 onChange={e => patch('referer', e.target.value || null)}
                 placeholder="https://..."
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <SwitchGroup>
@@ -1041,7 +1045,7 @@ export function WorkflowActionForm({
                 value={String(params?.save_path ?? '')}
                 onChange={e => patch('save_path', e.target.value || null)}
                 placeholder="/downloads/tv"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <div className="grid grid-cols-2 gap-2.5">
@@ -1225,6 +1229,7 @@ export function WorkflowActionForm({
         const storageOptions = storagesQ.data || [
           { value: 'local', label: '本地存储' },
           { value: 'u115', label: '115 网盘' },
+          { value: 'u139', label: '移动云盘' },
         ]
         return (
           <div className="space-y-3">
@@ -1244,7 +1249,7 @@ export function WorkflowActionForm({
                 value={String(params?.directory ?? '')}
                 onChange={e => patch('directory', e.target.value)}
                 placeholder="/downloads/incoming"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
           </div>
@@ -1255,6 +1260,7 @@ export function WorkflowActionForm({
         const storageOptions = storagesQ.data || [
           { value: 'local', label: '本地存储' },
           { value: 'u115', label: '115 网盘' },
+          { value: 'u139', label: '移动云盘' },
         ]
         return (
           <div className="space-y-3">
@@ -1320,7 +1326,7 @@ export function WorkflowActionForm({
                 value={String(params?.userid ?? '')}
                 onChange={e => patch('userid', e.target.value || null)}
                 placeholder="留空按通知开关默认范围发送"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
           </div>
@@ -1388,7 +1394,7 @@ export function WorkflowActionForm({
                 aria-describedby={pluginParamsError ? `${idPrefix}-plugin-params-err` : undefined}
                 onChange={e => handlePluginParamsChange(e.target.value)}
                 className={cn(
-                  'font-mono text-xs',
+                  'font-mono text-xs mp-privacy',
                   pluginParamsError && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                 )}
               />
@@ -1484,7 +1490,7 @@ export function WorkflowActionForm({
               onChange={e => handleAdvancedJsonChange(e.target.value)}
               placeholder="{}"
               className={cn(
-                'font-mono text-xs',
+                'font-mono text-xs mp-privacy',
                 advancedJsonError && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
               )}
             />

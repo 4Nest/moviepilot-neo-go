@@ -44,7 +44,7 @@ export interface MediaServerConf {
   [key: string]: any
 }
 
-export type StorageType = 'local' | 'u115' | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
+export type StorageType = 'local' | 'u115' | 'u139' | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
 
 export interface StorageConf {
   name: string
@@ -342,6 +342,7 @@ export const MEDIASERVER_TYPE_META: Record<string, { label: string; short: strin
 export const STORAGE_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
   local: { label: '本地存储', short: '本地', toneClass: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]' },
   u115: { label: '115 网盘', short: '115', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
+  u139: { label: '中国移动云盘', short: '139', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
   alipan: { label: '阿里云盘', short: '阿里', toneClass: 'bg-[var(--tone-indigo-soft)] text-[var(--tone-indigo)]' },
   openlist: { label: 'OpenList', short: 'OL', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
   alist: { label: 'Alist / WebDAV', short: 'AL', toneClass: 'bg-[var(--tone-teal-soft)] text-[var(--tone-teal)]' },
@@ -832,7 +833,7 @@ export function createDefaultStorage(type: StorageType = 'local', existingCount 
   return {
     name: existingCount === 0 ? meta.label : `${meta.label}-${existingCount + 1}`,
     type,
-    config: type === 'local' ? { path: '/media' } : {},
+    config: type === 'local' ? { path: '/media' } : type === 'u139' ? { mode: 'personal_new' } : {},
   }
 }
 

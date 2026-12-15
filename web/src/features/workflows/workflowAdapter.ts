@@ -112,7 +112,7 @@ export const WORKFLOW_ACTION_CATALOG: WorkflowActionCatalogItem[] = [
     type: 'ScanFileAction',
     name: '扫描目录',
     category: 'source',
-    description: '扫描本地或 115 目录生成待整理文件队列',
+    description: '扫描本地或云盘（115 / 移动云盘）目录生成待整理文件队列',
     defaultData: { storage: 'local', directory: '' },
   },
   {
@@ -438,7 +438,8 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
     }
     case 'ScanFileAction': {
       const st = String(p.storage || 'local')
-      chips.push({ label: st === 'u115' ? '115 网盘' : st === 'local' ? '本地' : st, tone: 'info' })
+      const stLabel = st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'local' ? '本地' : st
+      chips.push({ label: stLabel, tone: 'info' })
       if (p.directory) {
         const dir = String(p.directory).trim()
         chips.push({ label: dir.length > 22 ? `…${dir.slice(-20)}` : dir })
@@ -491,7 +492,8 @@ export function summarizeNodeParams(actionType: string, params?: Record<string, 
     }
     case 'ScrapeFileAction': {
       const st = String(p.storage || 'local')
-      chips.push({ label: st === 'u115' ? '115 网盘' : '本地媒体库', tone: 'ok' })
+      const stLabel = st === 'u115' ? '115 网盘' : st === 'u139' ? '移动云盘' : st === 'local' ? '本地媒体库' : st
+      chips.push({ label: stLabel, tone: 'ok' })
       break
     }
     case 'SendMessageAction': {

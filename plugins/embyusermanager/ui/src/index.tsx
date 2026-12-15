@@ -49,6 +49,34 @@ function formatShortTime(raw?: string | null): string {
   return `${mm}-${dd} ${hh}:${mi}`
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // HTTP 非安全上下文或权限受限时自动降级 execCommand
+    }
+  }
+  if (typeof document === 'undefined') return false
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.left = '-9999px'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 /**
  * EmbyUserManager 完整精简面板（零独立 React 打包，原生复用主站 Quiet Workbench 原语）。
  */
@@ -66,6 +94,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     Select,
     Switch,
     Checkbox,
+    ConfirmDialog,
     Skeleton,
     Tabs,
     TabsList,
@@ -104,6 +133,8 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
   const [userSearch, setUserSearch] = useState('')
   const [userAccessFilter, setUserAccessFilter] = useState<'all' | 'allowed' | 'blocked'>('all')
   const [approvalFilter, setApprovalFilter] = useState<'all' | 'pending' | 'done'>('all')
+  const [activeTab, setActiveTab] = useState<'users' | 'approvals' | 'policy'>('users')
+  const [confirmClearApprovalsOpen, setConfirmClearApprovalsOpen] = useState(false)
   const [config, setConfig] = useState<any>({
     enabled: true,
     allow_mode: 'all',
@@ -348,6 +379,9 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
   }
 
   const toggleAccessList = async (username: string, listType: 'whitelist' | 'blacklist' | 'approval_bypass', add: boolean) => {
+    const lockKey = `access-${username}`
+    if (busy === lockKey) return
+    setBusy(lockKey)
     try {
       const res = await api.post(`${base}/user/access-list`, { username, list_type: listType, action: add ? 'add' : 'remove' })
       if (res?.success === false) {
@@ -358,6 +392,27 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       void loadAll()
     } catch (err: any) {
       toast.error(err?.message || '操作失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const clearProcessedApprovals = async () => {
+    if (busy === 'clear-approvals') return
+    setBusy('clear-approvals')
+    try {
+      const res = await api.post(`${base}/approval/clear`, {})
+      if (res?.success === false) {
+        toast.error(res?.message || '清理已处理记录失败')
+        return
+      }
+      setConfirmClearApprovalsOpen(false)
+      toast.success(res?.message || '已清理历史记录')
+      void loadAll()
+    } catch (err: any) {
+      toast.error(err?.message || '清理已处理记录失败')
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -479,7 +534,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       <Surface padding="sm" className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-            <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <Users className="h-3.5 w-3.5 text-[var(--accent-text)]" />
             <span>服务器</span>
             <b className="font-mono tabular-nums text-[var(--fg-primary)]">{servers.length}</b>
           </span>
@@ -536,11 +591,12 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
             <Button
               size="xs"
               variant="secondary"
-              onClick={() => {
-                void navigator.clipboard?.writeText(
+              onClick={async () => {
+                const ok = await copyTextSafe(
                   `服务器：${createdBanner.server}\n账号：${createdBanner.username}\n密码：${createdBanner.password}`,
                 )
-                toast.info('已复制账号与密码')
+                if (ok) toast.info('已复制账号与密码')
+                else toast.error('复制失败，请手动选中账号与密码复制')
               }}
             >
               <Copy className="h-3 w-3" /> 复制凭据
@@ -558,7 +614,11 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       )}
 
       {/* 3 个核心分段 Tab */}
-      <Tabs defaultValue="users" className="space-y-3.5">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v: string) => setActiveTab(v as 'users' | 'approvals' | 'policy')}
+        className="space-y-3.5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <TabsList variant="segmented">
             <TabsTrigger value="users" variant="segmented">
@@ -575,41 +635,43 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
             </TabsTrigger>
           </TabsList>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            {users.length > 0 && (
-              <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                {(
-                  [
-                    { id: 'all', label: '全部' },
-                    { id: 'allowed', label: '可登录' },
-                    { id: 'blocked', label: '已拦截' },
-                  ] as const
-                ).map(item => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setUserAccessFilter(item.id)}
-                    className={`h-[26px] px-2.5 rounded-[6px] text-xs font-medium transition-all cursor-pointer border ${
-                      userAccessFilter === item.id
-                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                        : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            {users.length > 3 && (
-              <SearchInput
-                size="sm"
-                value={userSearch}
-                onValueChange={setUserSearch}
-                placeholder="搜索成员..."
-                className="w-40 sm:w-48"
-              />
-            )}
-          </div>
+          {activeTab === 'users' && (
+            <div className="flex items-center gap-2 flex-wrap">
+              {users.length > 0 && (
+                <div className="mp-tab-groove inline-flex items-center gap-0.5">
+                  {(
+                    [
+                      { id: 'all', label: '全部' },
+                      { id: 'allowed', label: '可登录' },
+                      { id: 'blocked', label: '已拦截' },
+                    ] as const
+                  ).map(item => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setUserAccessFilter(item.id)}
+                      className={`h-[26px] px-2.5 rounded-[6px] text-xs font-medium transition-all cursor-pointer border ${
+                        userAccessFilter === item.id
+                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
+                          : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {users.length > 3 && (
+                <SearchInput
+                  size="sm"
+                  value={userSearch}
+                  onValueChange={setUserSearch}
+                  placeholder="搜索成员..."
+                  className="w-40 sm:w-48"
+                />
+              )}
+            </div>
+          )}
         </div>
 
         {/* 1. 成员管理 */}
@@ -707,6 +769,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                               <Button
                                 size="xs"
                                 variant={inWhitelist ? 'tonal' : 'secondary'}
+                                disabled={busy === `access-${u.username}`}
                                 onClick={() => void toggleAccessList(u.username, 'whitelist', !inWhitelist)}
                               >
                                 {inWhitelist ? '移出白名单' : '白名单'}
@@ -715,6 +778,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                             <Button
                               size="xs"
                               variant={exempt ? 'tonal' : 'secondary'}
+                              disabled={busy === `access-${u.username}`}
                               onClick={() => void toggleAccessList(u.username, 'approval_bypass', !exempt)}
                             >
                               {exempt ? '取消免审' : '免审'}
@@ -722,6 +786,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                             <Button
                               size="xs"
                               variant="ghost"
+                              disabled={busy === `access-${u.username}`}
                               onClick={() => void toggleAccessList(u.username, 'blacklist', !inBlacklist)}
                             >
                               <Shield className="h-3 w-3" /> {inBlacklist ? '解封' : '拉黑'}
@@ -778,11 +843,9 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                 <Button
                   size="xs"
                   variant="ghost"
-                  onClick={async () => {
-                    await api.post(`${base}/approval/clear`, {})
-                    toast.success('已清理历史记录')
-                    void loadAll()
-                  }}
+                  loading={busy === 'clear-approvals'}
+                  disabled={busy === 'clear-approvals'}
+                  onClick={() => setConfirmClearApprovalsOpen(true)}
                 >
                   清理已处理
                 </Button>
@@ -805,7 +868,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <Badge tone={st.tone}>{st.label}</Badge>
-                          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">{title}</span>
+                          <span className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy">{title}</span>
                           {seasonText && <Badge tone="neutral">{seasonText}</Badge>}
                           {a.year && <span className="text-xs font-mono text-[var(--fg-muted)]">({a.year})</span>}
                           <span className="text-xs text-[var(--fg-muted)] mp-privacy">· {a.username}</span>
@@ -893,7 +956,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                         onClick={() => toggleAllowedServer(s.name)}
                         className={`h-7 px-2.5 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
                           active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
                             : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]'
                         }`}
                       >
@@ -939,12 +1002,18 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       </Tabs>
 
       {/* ==================== 管理用户弹窗（核心 Emby 账号与权限 CRUD） ==================== */}
-      <Dialog open={Boolean(manageUser)} onOpenChange={(open: boolean) => (!open ? setManageUser(null) : undefined)}>
+      <Dialog
+        open={Boolean(manageUser)}
+        onOpenChange={(open: boolean) => {
+          if (!open && busy === 'save-user') return
+          if (!open) setManageUser(null)
+        }}
+      >
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <span>管理用户</span>
-              <span className="font-mono text-[var(--accent-primary)] mp-privacy">{manageUser?.username}</span>
+              <span className="font-mono text-[var(--accent-text)] mp-privacy">{manageUser?.username}</span>
             </DialogTitle>
             <DialogDescription>调整 Emby 账号密码、播放与媒体库权限，或查看名下订阅</DialogDescription>
           </DialogHeader>
@@ -1105,7 +1174,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                   <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)]">
-                        <Folder className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <Folder className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         <span>可访问媒体库</span>
                       </div>
                       <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
@@ -1155,7 +1224,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                                   onClick={() => toggleManageFolder(f.id)}
                                   className={`h-7 px-2.5 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
                                     checked
-                                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
+                                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
                                       : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]'
                                   }`}
                                 >
@@ -1194,7 +1263,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                     <div key={sub.id || idx} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
                       <div className="min-w-0 flex items-center gap-2 flex-wrap">
                         <Badge tone="neutral">{sub.type || '影视'}</Badge>
-                        <span className="font-medium text-[var(--fg-primary)] truncate">{sub.name}</span>
+                        <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">{sub.name}</span>
                         {sub.season != null && sub.season > 0 && (
                           <span className="font-mono text-[11px] text-[var(--fg-muted)]">S{String(sub.season).padStart(2, '0')}</span>
                         )}
@@ -1211,7 +1280,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
           </DialogBody>
 
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setManageUser(null)}>
+            <Button variant="ghost" size="sm" disabled={busy === 'save-user'} onClick={() => setManageUser(null)}>
               关闭
             </Button>
             {manageTab === 'account' && (
@@ -1224,7 +1293,13 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       </Dialog>
 
       {/* ==================== 新建用户弹窗 ==================== */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog
+        open={createOpen}
+        onOpenChange={(next: boolean) => {
+          if (!next && busy === 'create') return
+          setCreateOpen(next)
+        }}
+      >
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>新建 Emby 用户</DialogTitle>
@@ -1252,6 +1327,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                 value={newUser.username}
                 onChange={(e: any) => setNewUser(p => ({ ...p, username: e.target.value }))}
                 placeholder="输入登录名"
+                className="mp-privacy"
               />
             </div>
             <div>
@@ -1310,7 +1386,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
             </div>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)}>
+            <Button variant="ghost" size="sm" disabled={busy === 'create'} onClick={() => setCreateOpen(false)}>
               取消
             </Button>
             <Button variant="primary" size="sm" loading={busy === 'create'} onClick={() => void createUser()}>
@@ -1321,10 +1397,18 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       </Dialog>
 
       {/* ==================== 可选范围删除成员弹窗 ==================== */}
-      <Dialog open={Boolean(deleteTarget)} onOpenChange={(open: boolean) => (!open ? setDeleteTarget(null) : undefined)}>
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open: boolean) => {
+          if (!open && busy === 'delete') return
+          if (!open) setDeleteTarget(null)
+        }}
+      >
         <DialogContent size="sm">
           <DialogHeader>
-            <DialogTitle>删除成员「{deleteTarget?.username}」</DialogTitle>
+            <DialogTitle>
+              删除成员「<span className="mp-privacy">{deleteTarget?.username}</span>」
+            </DialogTitle>
             <DialogDescription>勾选需要同步清理的账号与数据范围</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-2.5">
@@ -1357,7 +1441,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
             </label>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
+            <Button variant="ghost" size="sm" disabled={busy === 'delete'} onClick={() => setDeleteTarget(null)}>
               取消
             </Button>
             <Button variant="danger" size="sm" loading={busy === 'delete'} onClick={() => void confirmDeleteUser()}>
@@ -1366,6 +1450,20 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={confirmClearApprovalsOpen}
+        onOpenChange={(next: boolean) => {
+          if (!next && busy === 'clear-approvals') return
+          setConfirmClearApprovalsOpen(next)
+        }}
+        title="确认清理已处理审批记录"
+        description="将清空所有已通过、已手动入库与已拒绝的历史求片记录（待审批项不受影响）。"
+        confirmText="确认清理"
+        danger
+        loading={busy === 'clear-approvals'}
+        onConfirm={() => void clearProcessedApprovals()}
+      />
     </div>
   )
 }

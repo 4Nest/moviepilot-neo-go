@@ -64,7 +64,7 @@ describe('ThemeCustomizer 外观与布局抽屉', () => {
     const dialog = screen.getByRole('dialog', { name: '外观与布局' })
     expect(trigger).not.toHaveFocus()
     expect(dialog).toHaveAttribute('aria-modal', 'true')
-    expect(dialog.parentElement).toHaveClass('z-[75]')
+    expect(dialog.parentElement).toHaveClass('z-[var(--z-drawer)]')
     expect(screen.getByRole('button', { name: '关闭外观与布局遮罩' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '关闭外观与布局遮罩' }))

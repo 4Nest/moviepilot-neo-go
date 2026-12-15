@@ -206,7 +206,7 @@ describe('AppShell 全局外框整改验证', () => {
     const main = container.querySelector('main')
 
     expect(header?.className).toContain('z-[var(--z-dropdown)]')
-    expect(mobileNav.className).toContain('z-30')
+    expect(mobileNav.className).toContain('z-[var(--z-dropdown)]')
     expect(mobileNav.className).not.toContain('z-40')
     expect(tabSlot?.className).toContain('sm:min-h-[44px]')
     expect(tabSlot?.className).not.toContain('sm:h-[44px]')

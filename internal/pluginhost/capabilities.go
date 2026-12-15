@@ -56,13 +56,39 @@ type LocalUserGateway interface {
 	DeleteMPUser(ctx context.Context, username string) error
 }
 
-// SubscribeGateway 为 EmbyUserManager 提供订阅查询、审批通过提交、手动入库历史与删除订阅能力。
+// SubscribeGateway 为插件提供订阅查询、提交、手动入库历史与删除订阅能力。
 type SubscribeGateway interface {
 	ListSubscribes(ctx context.Context, username string) ([]pluginsdk.SubscribeItem, error)
 	UserHasSubscribe(ctx context.Context, req pluginsdk.SubscribeExistsRequest) (bool, error)
 	AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error)
 	AddSubscribeHistory(ctx context.Context, req pluginsdk.AddSubscribeRequest) error
 	DeleteUserSubscribes(ctx context.Context, username string) (*pluginsdk.DeleteUserSubscribesResponse, error)
+}
+
+// SubscribeControlGateway 为 SubscribeGateway 的可选扩展子接口，提供按 ID 暂停/恢复与按 ID 批量取消订阅。
+type SubscribeControlGateway interface {
+	SetSubscribeState(ctx context.Context, req pluginsdk.SetSubscribeStateRequest) (*pluginsdk.SetSubscribeStateResponse, error)
+	RemoveSubscribes(ctx context.Context, ids []int64) (*pluginsdk.RemoveSubscribesResponse, error)
+}
+
+// MediaLibraryExistsGateway 提供媒体库存在性检查能力（复用宿主 LibraryChecker 与 mediaserveritem 索引）。
+type MediaLibraryExistsGateway interface {
+	CheckMediaLibraryExists(ctx context.Context, req pluginsdk.MediaLibraryExistsRequest) (*pluginsdk.MediaLibraryExistsResponse, error)
+}
+
+// MetadataOptionsGateway 提供宿主只读下拉选项（过滤规则组、下载器、存储、代理开关，零凭据）。
+type MetadataOptionsGateway interface {
+	GetMetadataOptions(ctx context.Context) (*pluginsdk.MetadataOptionsResponse, error)
+}
+
+// MediaSearchGateway 复用宿主聚合元数据通道（TMDB/Douban/Bangumi）进行外部 ID 解析或关键词检索。
+type MediaSearchGateway interface {
+	SearchMedia(ctx context.Context, req pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error)
+}
+
+// NetFetchGateway 供插件委托宿主代发受控外网 HTTP 请求（可选复用宿主全局代理，凭据不出宿主）。
+type NetFetchGateway interface {
+	NetFetch(ctx context.Context, req pluginsdk.NetFetchRequest) (*pluginsdk.NetFetchResponse, error)
 }
 
 // NotifyGateway 封装发送与原地编辑通知（含 Telegram 海报 + 三按钮及审批人鉴权）。
@@ -279,6 +305,10 @@ type Capabilities struct {
 	Storage            StorageGateway
 	MediaRecognize     MediaRecognizeGateway
 	Metadata           MetadataGateway
+	MetadataOptions    MetadataOptionsGateway
+	MediaSearch        MediaSearchGateway
+	LibraryExists      MediaLibraryExistsGateway
+	NetFetch           NetFetchGateway
 	Sites              SiteGateway
 	WorkflowRefs       WorkflowRefFinder
 	Events             domain.EventPublisher

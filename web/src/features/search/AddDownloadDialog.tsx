@@ -428,7 +428,12 @@ export function AddDownloadDialog({
   }
 
   const handleFilesSelected = async (fileList: FileList | File[]) => {
-    const arr = Array.from(fileList).filter(f => f && (f.name.toLowerCase().endsWith('.torrent') || f.size > 0))
+    const rawFiles = Array.from(fileList).filter(Boolean)
+    if (rawFiles.length === 0) return
+    const arr = rawFiles.filter(f => f.name.toLowerCase().endsWith('.torrent') && f.size > 0)
+    if (arr.length < rawFiles.length) {
+      toast.error(arr.length === 0 ? '仅支持上传非空的 .torrent 种子文件' : `已忽略 ${rawFiles.length - arr.length} 个非 .torrent 或空文件`)
+    }
     if (arr.length === 0) return
     try {
       const loaded = await Promise.all(arr.map(readTorrentFileAsBase64))

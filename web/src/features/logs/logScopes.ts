@@ -1,12 +1,12 @@
 import type { NeoLogScopeInfo } from '@/lib/api/types'
 
 export const STANDARD_LOG_SCOPES: NeoLogScopeInfo[] = [
-  { id: 'all', name: '全局摘要', description: '全站主日志（高频板块只汇总警告与错误）', category: 'overview', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'all', name: '全局摘要', description: '聚合全部业务、302 播放与插件日志（仅过滤高频元数据常规日志与 DEBUG）', category: 'overview', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'subscribe', name: '订阅追更', description: 'RSS 匹配、定时补搜与洗版决策', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'search', name: '资源聚搜', description: '多站并发搜索与分级过滤（L1-L3）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'download', name: '下载器', description: 'qB / TR / rTorrent 推送与状态同步', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'transfer', name: '整理入库', description: '文件名识别（NeoLex）、重命名与上云整理', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'cloud115', name: '115 与 STRM', description: '秒传续传、云端变更同步（LifeEvent）与风控保护（CloudGuard）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'cloud115', name: '云盘与 STRM', description: '115 / 移动云盘上传秒传、云端变更同步与风控保护（CloudGuard）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'mediaproxy', name: 'Neo-Warp 302', description: 'Emby/Jellyfin 直链播放（302 反代）与预热', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'metadata', name: '元数据刮削', description: 'TMDB / 豆瓣 / Bangumi 与外置识别模型（TSLM）请求', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'mediaserver', name: '媒体服务器', description: 'Emby/Plex 局部刷新与删片同步（Webhook）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },

@@ -320,6 +320,16 @@ type TransferSafetyIndex struct {
 	excludedSaveDirs map[string]struct{}
 }
 
+// isCloudStorage 判断目标存储是否为受支持的云盘（115 / 移动云盘 u139）。
+func isCloudStorage(storage string) bool {
+	switch strings.ToLower(strings.TrimSpace(storage)) {
+	case "u115", "u139":
+		return true
+	default:
+		return false
+	}
+}
+
 // BuildTransferSafetyIndex 从宿主单次 SQL 返回的安全项构建已上云精确文件/父目录索引。
 func BuildTransferSafetyIndex(items []pluginsdk.TransferSafetyItem, excludedSaveDirs map[string]struct{}) *TransferSafetyIndex {
 	idx := &TransferSafetyIndex{
@@ -336,11 +346,11 @@ func BuildTransferSafetyIndex(items []pluginsdk.TransferSafetyItem, excludedSave
 	}
 
 	for _, it := range items {
-		// 强制已上云安全锁校验：未成功整理或未上 115 严禁进入安全索引！
+		// 强制已上云安全锁校验：未成功整理或未上云（u115/u139）严禁进入安全索引！
 		if !it.Status {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(it.DestStorage), "u115") && !it.CloudUploaded {
+		if !isCloudStorage(it.DestStorage) && !it.CloudUploaded {
 			continue
 		}
 		if h := strings.ToLower(strings.TrimSpace(it.DownloadHash)); h != "" {

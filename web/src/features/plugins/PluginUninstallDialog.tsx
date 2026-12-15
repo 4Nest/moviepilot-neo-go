@@ -72,7 +72,13 @@ export function PluginUninstallDialog({
   const refs = refsQ.data || []
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={next => {
+        if (!next && uninstallMut.isPending) return
+        onOpenChange(next)
+      }}
+    >
       <DialogContent size="sm">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-[var(--status-err)]">

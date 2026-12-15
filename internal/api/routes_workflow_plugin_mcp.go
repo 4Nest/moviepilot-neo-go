@@ -832,6 +832,7 @@ func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	var row db.WorkflowRow
 	if err := decodeJSONBody(r, &row); err != nil || strings.TrimSpace(row.Name) == "" {
 		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
@@ -839,12 +840,29 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
 	row.Context = sanitizeWorkflowMap(row.Context)
-	saved, err := s.deps.DB.CreateWorkflow(r.Context(), &row)
+	saved, err := s.deps.DB.CreateWorkflow(ctx, &row)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "新增工作流失败",
+				"name", row.Name,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "创建工作流失败")
 		return
 	}
-	SyncWorkflowTrigger(r.Context(), s.deps.DB, s.deps.Scheduler, s.deps.WorkflowEngine, s.deps.Bus, saved, s.workflowLogger())
+	SyncWorkflowTrigger(ctx, s.deps.DB, s.deps.Scheduler, s.deps.WorkflowEngine, s.deps.Bus, saved, s.workflowLogger())
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已新增工作流",
+			"wf_id", saved.ID,
+			"workflow_id", saved.ID,
+			"name", saved.Name,
+			"trigger_type", saved.TriggerType,
+			"state", saved.State,
+			"actor", actorFromContext(ctx),
+		)
+	}
 	sanitizeWorkflowRow(saved)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: saved})
 }
@@ -893,66 +911,173 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	// 严格保护：保存画布仅更新定义列，绝不覆盖数据库既有 execution_state / run_count / last_time！
 	if err := s.deps.DB.UpdateWorkflowCanvas(r.Context(), &incoming); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(r.Context(), "保存工作流画布失败",
+				"wf_id", id,
+				"workflow_id", id,
+				"name", incoming.Name,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "保存工作流画布失败")
 		return
 	}
 	s.syncWorkflowTriggerByID(r.Context(), id)
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(r.Context(), "已保存工作流配置",
+			"wf_id", id,
+			"workflow_id", id,
+			"name", incoming.Name,
+			"trigger_type", incoming.TriggerType,
+			"action_count", len(incoming.Actions),
+			"actor", actorFromContext(r.Context()),
+		)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流画布已保存（运行态已保留）"})
 }
 
 func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
+	var wfName string
+	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
+		wfName = cur.Name
+	}
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
-	if err := s.deps.DB.DeleteWorkflow(r.Context(), id); err != nil {
+	if err := s.deps.DB.DeleteWorkflow(ctx, id); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "删除工作流失败",
+				"wf_id", id,
+				"workflow_id", id,
+				"name", wfName,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "删除工作流失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已删除工作流",
+			"wf_id", id,
+			"workflow_id", id,
+			"name", wfName,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	if err := s.deps.DB.UpdateWorkflowStateOnly(r.Context(), id, "W"); err != nil {
+	var wfName string
+	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
+		wfName = cur.Name
+	}
+	if err := s.deps.DB.UpdateWorkflowStateOnly(ctx, id, "W"); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "启动工作流失败",
+				"wf_id", id,
+				"workflow_id", id,
+				"name", wfName,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "启用工作流失败")
 		return
 	}
-	s.syncWorkflowTriggerByID(r.Context(), id)
+	s.syncWorkflowTriggerByID(ctx, id)
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已启动工作流",
+			"wf_id", id,
+			"workflow_id", id,
+			"name", wfName,
+			"actor", actorFromContext(ctx),
+		)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handlePauseWorkflow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	if err := s.deps.DB.UpdateWorkflowStateOnly(r.Context(), id, "P"); err != nil {
+	var wfName string
+	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
+		wfName = cur.Name
+	}
+	if err := s.deps.DB.UpdateWorkflowStateOnly(ctx, id, "P"); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "暂停工作流失败",
+				"wf_id", id,
+				"workflow_id", id,
+				"name", wfName,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "暂停工作流失败")
 		return
 	}
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已暂停工作流",
+			"wf_id", id,
+			"workflow_id", id,
+			"name", wfName,
+			"actor", actorFromContext(ctx),
+		)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	if err := s.deps.DB.UpdateWorkflowRuntimeState(r.Context(), id, "W", "", "", 0, map[string]any{}, map[string]any{}); err != nil {
+	var wfName string
+	if cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id); cerr == nil && cur != nil {
+		wfName = cur.Name
+	}
+	if err := s.deps.DB.UpdateWorkflowRuntimeState(ctx, id, "W", "", "", 0, map[string]any{}, map[string]any{}); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "重置工作流状态失败",
+				"wf_id", id,
+				"workflow_id", id,
+				"name", wfName,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "重置工作流状态失败")
 		return
 	}
-	s.syncWorkflowTriggerByID(r.Context(), id)
+	s.syncWorkflowTriggerByID(ctx, id)
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已重置工作流状态",
+			"wf_id", id,
+			"workflow_id", id,
+			"name", wfName,
+			"actor", actorFromContext(ctx),
+		)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
@@ -969,10 +1094,28 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fromBegin := r.URL.Query().Get("from_begin") != "false"
+	actor := actorFromContext(ctx)
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
 		if s.deps.WorkflowEngine.Locker != nil && s.deps.WorkflowEngine.Locker.IsRunning(row.ID) {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动触发工作流跳过：正在执行中",
+					"wf_id", row.ID,
+					"workflow_id", row.ID,
+					"name", row.Name,
+					"actor", actor,
+				)
+			}
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "工作流正在执行中"})
 			return
+		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "手动触发工作流异步运行",
+				"wf_id", row.ID,
+				"workflow_id", row.ID,
+				"name", row.Name,
+				"from_begin", fromBegin,
+				"actor", actor,
+			)
 		}
 		rowCopy := *row
 		go func() {
@@ -983,10 +1126,37 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流已开始执行"})
 		return
 	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "手动触发工作流运行",
+			"wf_id", row.ID,
+			"workflow_id", row.ID,
+			"name", row.Name,
+			"from_begin", fromBegin,
+			"actor", actor,
+		)
+	}
 	res, execErr := ExecuteAndPersistWorkflow(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil)
 	if execErr != nil && !errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动运行工作流失败",
+				"wf_id", row.ID,
+				"workflow_id", row.ID,
+				"name", row.Name,
+				"actor", actor,
+				"error", execErr.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: execErr.Error()})
 		return
+	}
+	if s.deps.Logs != nil && !res.Success {
+		s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动运行工作流未成功",
+			"wf_id", row.ID,
+			"workflow_id", row.ID,
+			"name", row.Name,
+			"actor", actor,
+			"error", res.ErrMsg,
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: res.Success, Message: res.ErrMsg, Data: res})
 }
@@ -1175,7 +1345,11 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 	}
 	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, action, r.Method, body, query)
 	if err != nil {
-		writeDetailError(w, http.StatusBadGateway, err.Error())
+		errStatus := status
+		if errStatus < 400 {
+			errStatus = http.StatusBadGateway
+		}
+		writeDetailError(w, errStatus, err.Error())
 		return
 	}
 	if contentType == "" {
@@ -1247,8 +1421,29 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     exp,
 	})
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "签发 MCP 个人密钥失败",
+				"name", name,
+				"actor", p.User.Name,
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "持久化 MCP 个人密钥失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		expiresAtStr := "never"
+		if saved.ExpiresAt != nil {
+			expiresAtStr = saved.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已签发 MCP 个人密钥",
+			"key_id", saved.KeyID,
+			"key_prefix", saved.KeyPrefix,
+			"name", saved.Name,
+			"expires_in_days", req.ExpiresInDays,
+			"expires_at", expiresAtStr,
+			"actor", p.User.Name,
+		)
 	}
 	// 明文仅在创建瞬间返回给用户一次，数据库绝不存储明文
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1263,20 +1458,44 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteMCPKey(w http.ResponseWriter, r *http.Request) {
-	p, _ := PrincipalFromContext(r.Context())
+	ctx := r.Context()
+	p, _ := PrincipalFromContext(ctx)
 	keyID := strings.TrimSpace(r.PathValue("key_id"))
-	deleted, err := s.deps.DB.DeleteMcpApiKey(r.Context(), p.User.ID, keyID, userOwnerIdentity(p.User))
+	deleted, err := s.deps.DB.DeleteMcpApiKey(ctx, p.User.ID, keyID, userOwnerIdentity(p.User))
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "吊销 MCP 个人密钥失败",
+				"key_id", keyID,
+				"actor", p.User.Name,
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "吊销 MCP 密钥失败")
 		return
 	}
+	adminOverride := false
 	// 超级管理员允许吊销任意用户的泄露密钥；非超管严禁越权删除他人密钥
 	if !deleted && p.User.IsSuperuser {
-		deleted, err = s.deps.DB.DeleteMcpApiKeyByKeyID(r.Context(), keyID)
+		deleted, err = s.deps.DB.DeleteMcpApiKeyByKeyID(ctx, keyID)
 		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "吊销 MCP 个人密钥失败",
+					"key_id", keyID,
+					"actor", p.User.Name,
+					"error", err.Error(),
+				)
+			}
 			writeDetailError(w, http.StatusInternalServerError, "吊销 MCP 密钥失败")
 			return
 		}
+		adminOverride = deleted
+	}
+	if deleted && s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已吊销 MCP 个人密钥",
+			"key_id", keyID,
+			"actor", p.User.Name,
+			"admin_override", adminOverride,
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: deleted})
 }

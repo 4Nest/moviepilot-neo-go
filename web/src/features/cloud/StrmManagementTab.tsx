@@ -50,7 +50,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import { formatStrmSourceLabel } from '@/lib/displayLabels'
+import { formatStorageLabel, formatStrmSourceLabel } from '@/lib/displayLabels'
 import type { StrmRecordItem, StrmSubLibraryAudit } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
@@ -164,6 +164,7 @@ const GEN_MODE_META: Record<
 interface PendingGenerateRequest {
   mappingId?: string
   mappingName?: string
+  storageSlug?: string
   cloudDir?: string
   strmDir?: string
   mode: 'overwrite' | 'sync_clean'
@@ -198,6 +199,7 @@ export function StrmManagementTab({
 
   // 添加自定义监控目录弹窗
   const [addMappingOpen, setAddMappingOpen] = useState(false)
+  const [newMapStorage, setNewMapStorage] = useState<'u115' | 'u139'>('u115')
   const [newMapName, setNewMapName] = useState('')
   const [newMapCloudDir, setNewMapCloudDir] = useState('')
   const [newMapStrmDir, setNewMapStrmDir] = useState('')
@@ -248,8 +250,9 @@ export function StrmManagementTab({
   const strmHasMore = Boolean(strmRecordsQ.data?.hasMore)
 
   const generateMut = useMutation({
-    mutationFn: (vars: { mappingId?: string; cloudDir?: string; strmDir?: string; mode: string }) =>
+    mutationFn: (vars: { mappingId?: string; storageSlug?: string; cloudDir?: string; strmDir?: string; mode: string }) =>
       api.post<ApiWriteResult>('cloud/strm/generate', {
+        storage_slug: vars.storageSlug || undefined,
         cloud_dir: vars.cloudDir || undefined,
         strm_dir: vars.strmDir || undefined,
         mode: vars.mode,
@@ -351,7 +354,14 @@ export function StrmManagementTab({
   const totalStrm = overview?.total_strm ?? 0
   const miReady = overview?.mediainfo_ready ?? 0
   const miPending = overview?.mediainfo_pending ?? 0
-  const miRate = totalStrm > 0 ? Math.min(100, Math.round((miReady / totalStrm) * 100)) : 0
+  const miFailed = overview?.mediainfo_failed ?? 0
+  const miMissing = Math.max(0, totalStrm - miReady)
+  const miRate =
+    totalStrm > 0
+      ? miReady < totalStrm
+        ? Math.min(99, Math.floor((miReady / totalStrm) * 100))
+        : 100
+      : 0
 
   const auditSummary = useMemo(() => {
     let dead = 0
@@ -366,7 +376,7 @@ export function StrmManagementTab({
   const handleAddCustomMapping = () => {
     const cloudDir = newMapCloudDir.trim()
     if (!cloudDir || !cloudDir.startsWith('/')) {
-      toast.error('请填写以 / 开头的 115 云盘路径')
+      toast.error('请填写以 / 开头的云盘目录路径')
       return
     }
     saveCustomMappingsMut.mutate([
@@ -375,7 +385,7 @@ export function StrmManagementTab({
         id: `custom-${Date.now()}`,
         name: newMapName.trim() || cloudDir,
         source: 'custom',
-        storage_slug: 'u115',
+        storage_slug: newMapStorage,
         cloud_dir: cloudDir,
         strm_dir: newMapStrmDir.trim(),
         enabled: true,
@@ -395,6 +405,7 @@ export function StrmManagementTab({
     if (genMode === 'incremental') {
       generateMut.mutate({
         mappingId: target?.id,
+        storageSlug: target?.storage_slug,
         cloudDir: target?.cloud_dir,
         strmDir: target?.strm_dir,
         mode: genMode,
@@ -404,6 +415,7 @@ export function StrmManagementTab({
     setPendingGenerate({
       mappingId: target?.id,
       mappingName: target?.name,
+      storageSlug: target?.storage_slug,
       cloudDir: target?.cloud_dir,
       strmDir: target?.strm_dir,
       mode: genMode,
@@ -549,8 +561,12 @@ export function StrmManagementTab({
                   >
                     待补全 {miPending} · 立即补全
                   </button>
+                ) : miFailed > 0 ? (
+                  <span className="text-[11px] font-medium text-[var(--status-err)]">探测异常 {miFailed}</span>
+                ) : miMissing > 0 ? (
+                  <span className="text-[11px] font-medium text-[var(--status-warn)]">未就绪 {miMissing}</span>
                 ) : (
-                  <span className="text-[11px] text-[var(--fg-muted)]">全部就绪</span>
+                  <span className="text-[11px] text-[var(--fg-muted)]">{totalStrm > 0 ? '全部就绪' : '暂无索引'}</span>
                 )}
               </div>
             )}
@@ -702,7 +718,7 @@ export function StrmManagementTab({
               className="py-6"
             />
           ) : mappings.length === 0 ? (
-            <EmptyState title="暂无 115 同步目录" className="py-6" />
+            <EmptyState title="暂无云盘同步目录" className="py-6" />
           ) : (
             <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto">
               {mappings.map(m => (
@@ -713,6 +729,9 @@ export function StrmManagementTab({
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-medium text-[var(--fg-primary)]">{m.name}</span>
+                      <Badge tone={m.storage_slug === 'u139' ? 'info' : 'neutral'}>
+                        {formatStorageLabel(m.storage_slug || 'u115')}
+                      </Badge>
                       <Badge tone={m.source === 'directory' ? 'accent' : 'neutral'}>
                         {m.source === 'directory' ? '整理目录' : '自定义'}
                       </Badge>
@@ -816,7 +835,7 @@ export function StrmManagementTab({
             <EmptyState title="暂无 STRM 记录" className="py-10" />
           ) : (
             <>
-              <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto">
+              <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto pb-1">
                 {strmItems.map(rec => {
                   const miStatus = rec.mediainfo_status || 'pending'
                   const miTone: 'ok' | 'err' | 'warn' =
@@ -939,7 +958,7 @@ export function StrmManagementTab({
                   )
                 })}
               </div>
-              <div className="px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/45 flex items-center justify-between gap-2 text-xs">
+              <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 text-xs">
                 <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条{totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? ` / 共 ${totalStrm} 条` : ''}
                 </span>
@@ -975,16 +994,28 @@ export function StrmManagementTab({
       <Dialog open={addMappingOpen} onOpenChange={setAddMappingOpen}>
         <DialogContent size="sm">
           <DialogHeader>
-            <DialogTitle>添加 115 同步目录</DialogTitle>
-            <DialogDescription>整理目录中的 115 路径已自动同步，此处仅用于补充纯云盘存量目录。</DialogDescription>
+            <DialogTitle>添加云盘同步目录</DialogTitle>
+            <DialogDescription>整理目录中的云盘路径已自动同步，此处仅用于补充纯云盘存量目录（支持 115 与中国移动云盘）。</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3.5">
+            <div>
+              <Label htmlFor={`${idPrefix}-map-storage`}>所属云盘</Label>
+              <Select
+                id={`${idPrefix}-map-storage`}
+                value={newMapStorage}
+                onValueChange={v => setNewMapStorage(v === 'u139' ? 'u139' : 'u115')}
+                options={[
+                  { value: 'u115', label: '115 网盘' },
+                  { value: 'u139', label: '中国移动云盘' },
+                ]}
+              />
+            </div>
             <div>
               <Label htmlFor={`${idPrefix}-map-name`}>名称（可选）</Label>
               <Input id={`${idPrefix}-map-name`} value={newMapName} onChange={e => setNewMapName(e.target.value)} placeholder="例如 4K 电影库" />
             </div>
             <div>
-              <Label htmlFor={`${idPrefix}-map-cloud-dir`}>115 云盘目录</Label>
+              <Label htmlFor={`${idPrefix}-map-cloud-dir`}>云盘目录</Label>
               <div className="flex items-center gap-1.5">
                 <Input
                   id={`${idPrefix}-map-cloud-dir`}
@@ -997,8 +1028,8 @@ export function StrmManagementTab({
                   type="button"
                   size="icon"
                   variant="secondary"
-                  title="浏览并选择 115 云盘目录"
-                  aria-label="浏览并选择 115 云盘目录"
+                  title="浏览并选择云盘目录"
+                  aria-label="浏览并选择云盘目录"
                   className="h-8.5 w-8.5 shrink-0"
                   onClick={() => setPathPickerTarget('cloud')}
                 >
@@ -1041,11 +1072,11 @@ export function StrmManagementTab({
         </DialogContent>
       </Dialog>
 
-      {/* 115 云盘目录 / 本地 STRM 输出目录可视化选择器 */}
+      {/* 云盘目录 / 本地 STRM 输出目录可视化选择器 */}
       <StoragePathPickerDialog
         open={pathPickerTarget !== null}
         onOpenChange={open => (!open ? setPathPickerTarget(null) : undefined)}
-        storage={pathPickerTarget === 'cloud' ? 'u115' : 'local'}
+        storage={pathPickerTarget === 'cloud' ? newMapStorage : 'local'}
         initialPath={
           pathPickerTarget === 'cloud'
             ? newMapCloudDir.trim() || '/'
@@ -1053,18 +1084,24 @@ export function StrmManagementTab({
         }
         storageOptions={
           pathPickerTarget === 'cloud'
-            ? [{ value: 'u115', label: '115 网盘' }]
+            ? [
+                { value: 'u115', label: '115 网盘' },
+                { value: 'u139', label: '中国移动云盘' },
+              ]
             : [{ value: 'local', label: '本地存储' }]
         }
-        title={pathPickerTarget === 'cloud' ? '选择 115 云盘目录' : '选择本地 STRM 输出目录'}
+        title={pathPickerTarget === 'cloud' ? '选择云盘目录' : '选择本地 STRM 输出目录'}
         description={
           pathPickerTarget === 'cloud'
-            ? '浏览 115 网盘文件夹，单击选中，双击进入下级目录。'
+            ? '浏览云盘文件夹，单击选中，双击进入下级目录。'
             : '选择存放 .strm 文件的本地目录，或点击“留空”按默认根目录自动镜像。'
         }
         allowClear={pathPickerTarget === 'local'}
-        onSelect={({ path }) => {
+        onSelect={({ storage, path }) => {
           if (pathPickerTarget === 'cloud') {
+            if (storage === 'u139' || storage === 'u115') {
+              setNewMapStorage(storage)
+            }
             setNewMapCloudDir(path)
           } else if (pathPickerTarget === 'local') {
             setNewMapStrmDir(path)
@@ -1114,6 +1151,7 @@ export function StrmManagementTab({
           if (!pendingGenerate) return
           generateMut.mutate({
             mappingId: pendingGenerate.mappingId,
+            storageSlug: pendingGenerate.storageSlug,
             cloudDir: pendingGenerate.cloudDir,
             strmDir: pendingGenerate.strmDir,
             mode: pendingGenerate.mode,
@@ -1165,9 +1203,9 @@ export function StrmManagementTab({
           deleteTarget
             ? [
                 <span className="mp-privacy">{`本地路径：${deleteTarget.media_rel_path}`}</span>,
-                '仅删除本地 .strm 文件，同目录外挂字幕与 115 云端源文件均保留',
+                '仅删除本地 .strm 文件，同目录外挂字幕与云端源文件均保留',
               ]
-            : ['仅删除本地 .strm 文件，同目录外挂字幕与 115 云端源文件均保留']
+            : ['仅删除本地 .strm 文件，同目录外挂字幕与云端源文件均保留']
         }
         confirmText="确认删除"
         loading={Boolean(deleteTarget && rowBusyKey === `${deleteTarget.id}:delete`)}

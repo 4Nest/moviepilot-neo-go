@@ -719,4 +719,121 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     expect(screen.getByTestId('log-scopes-error')).toBeTruthy()
     expect(screen.queryByText('暂无匹配日志记录')).toBeNull()
   })
+
+  it('支持通过 before_seq 游标分页加载更早日志、按 seq 去重合并、正倒序自适应定位并在切换板块时重置分页状态', async () => {
+    const queryCalls: Array<Record<string, unknown>> = []
+    vi.spyOn(api, 'get').mockImplementation(async (endpoint: string, params?: Record<string, unknown>) => {
+      if (endpoint === 'system/logging/scopes') {
+        return {
+          scopes: [
+            { scope: 'all', label: '全局摘要', level: 'INFO', error_count_1h: 0, warning_count_1h: 0, file_size: 4096 },
+            { scope: 'mediaproxy', label: 'Neo-Warp 302', level: 'INFO', error_count_1h: 0, warning_count_1h: 0, file_size: 1024 },
+          ],
+          total_bytes: 5120,
+          quota_mb: 200,
+        }
+      }
+      if (endpoint === 'system/logging/query') {
+        queryCalls.push(params || {})
+        if (params?.scope === 'mediaproxy') {
+          return {
+            items: [
+              { seq: 901, ts_ms: 1760000090000, level: 'INFO', scope: 'mediaproxy', msg: '302 回源签发成功' },
+            ],
+            has_more: false,
+            next_cursor: 901,
+          }
+        }
+        // all 板块第 1 页（首次 limit: 300）
+        if (!params?.before_seq) {
+          return {
+            items: [
+              { seq: 302, ts_ms: 1760000030200, level: 'INFO', scope: 'download', msg: '第1页最新日志' },
+              { seq: 301, ts_ms: 1760000030100, level: 'INFO', scope: 'download', msg: '第1页较早日志' },
+            ],
+            has_more: true,
+            next_cursor: 301,
+          }
+        }
+        // all 板块第 2 页（携带 before_seq: 301，故意包含一条重复 seq=301 验证去重）
+        if (params.before_seq === 301) {
+          return {
+            items: [
+              { seq: 301, ts_ms: 1760000030100, level: 'INFO', scope: 'download', msg: '第1页较早日志' },
+              { seq: 202, ts_ms: 1760000020200, level: 'INFO', scope: 'plugin:AutoSign', msg: '第2页历史插件日志' },
+              { seq: 201, ts_ms: 1760000020100, level: 'INFO', scope: 'mediaproxy', msg: '第2页历史302日志' },
+            ],
+            has_more: true,
+            next_cursor: 201,
+          }
+        }
+        // all 板块第 3 页（携带 before_seq: 201，到底无更多）
+        if (params.before_seq === 201) {
+          return {
+            items: [
+              { seq: 101, ts_ms: 1760000010100, level: 'INFO', scope: 'system', msg: '第3页最早日志' },
+            ],
+            has_more: false,
+            next_cursor: 101,
+          }
+        }
+      }
+      return { items: [], has_more: false }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    // 1. 首次拉取 limit=300，全局摘要描述清晰展示，且显示底部「加载更早日志」按钮与已加载条数
+    await waitFor(() => {
+      expect(screen.getByText('第1页最新日志')).toBeTruthy()
+      expect(screen.getByTestId('log-load-older-btn')).toBeTruthy()
+    })
+    expect(queryCalls[0]).toEqual({ scope: 'all', limit: 300 })
+    expect(screen.getByTestId('log-loaded-count').textContent).toContain('已加载 2 条')
+    expect(screen.getByText(/聚合全部业务、302 播放与插件日志/)).toBeTruthy()
+
+    // 倒序模式下（默认最新在前），loadOlderBar 位于滚动视口末尾（虚拟列表之后）
+    const viewport = screen.getByTestId('log-stream-viewport')
+    expect(viewport.lastElementChild?.getAttribute('data-testid')).toBe('log-load-older-bar')
+
+    // 2. 点击「加载更早日志」，携带 before_seq=301，去重合并 seq=301 并展示 4 条记录
+    fireEvent.click(screen.getByTestId('log-load-older-btn'))
+    await waitFor(() => {
+      expect(screen.getByText('第2页历史插件日志')).toBeTruthy()
+      expect(screen.getByText('第2页历史302日志')).toBeTruthy()
+      expect(screen.getByTestId('log-loaded-count').textContent).toContain('已加载 4 条')
+    })
+    expect(queryCalls[1]).toEqual({ scope: 'all', limit: 300, before_seq: 301 })
+    expect(container.querySelectorAll('[data-index]').length).toBe(4)
+
+    // 3. 切为正序（最早在前）后，loadOlderBar 切换至滚动视口顶部
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(await screen.findByTitle(/当前最新在前/))
+    await waitFor(() => {
+      expect(viewport.firstElementChild?.getAttribute('data-testid')).toBe('log-load-older-bar')
+    })
+
+    // 4. 再次点击「加载更早日志」，携带 before_seq=201，返回 has_more=false 后自动隐藏翻页条
+    fireEvent.click(screen.getByTestId('log-load-older-btn'))
+    await waitFor(() => {
+      expect(screen.getByText('第3页最早日志')).toBeTruthy()
+      expect(screen.queryByTestId('log-load-older-bar')).toBeNull()
+    })
+    expect(queryCalls[2]).toEqual({ scope: 'all', limit: 300, before_seq: 201 })
+    expect(container.querySelectorAll('[data-index]').length).toBe(5)
+
+    // 5. 切换板块到 mediaproxy 时正确重置分页状态，仅显示目标板块日志且无翻页按钮
+    const sidebar = container.querySelector('aside') as HTMLElement
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Neo-Warp 302/ }))
+    await waitFor(() => {
+      expect(screen.getByText('302 回源签发成功')).toBeTruthy()
+      expect(screen.queryByText('第1页最新日志')).toBeNull()
+      expect(screen.queryByTestId('log-load-older-bar')).toBeNull()
+    })
+  })
 })

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -557,7 +558,8 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 			}
 		default:
 			like := buildWildcardLikePattern(trimmedTitle)
-			where = append(where, `(t.title LIKE ? ESCAPE '\' OR t.src LIKE ? ESCAPE '\' OR t.dest LIKE ? ESCAPE '\' OR t.category LIKE ? ESCAPE '\')`)
+			op := d.caseInsensitiveLikeOp()
+			where = append(where, fmt.Sprintf(`(t.title %s ? ESCAPE '\' OR t.src %s ? ESCAPE '\' OR t.dest %s ? ESCAPE '\' OR t.category %s ? ESCAPE '\')`, op, op, op, op))
 			args = append(args, like, like, like, like)
 		}
 	}
@@ -606,7 +608,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 			return nil, 0, err
 		}
 		r.Status = statusBool.Valid && statusBool.Bool
-		r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115")
+		r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
 		r.SrcFileItem = decodeJSONValue(srcItemRaw)
 		r.DestFileItem = decodeJSONValue(destItemRaw)
 		r.Files = decodeJSONValue(filesRaw)
@@ -649,19 +651,229 @@ func (d *DB) ClearTransferHistory(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
+// FindSuccessfulTransferHistoryByMediaEpisode 精准查询同剧同季同单集（或同电影）的存量成功整理历史。
+// 严格排除连集/多集记录（episodes 含 '-' 或 ',' 绝不匹配单集），按 id DESC 排序并限制返回条数（默认 20）。
+func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tmdbid int, mediaType, seasons, episodes string, limit int) ([]TransferHistoryView, error) {
+	if d == nil || tmdbid <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	normSeason := strings.ToUpper(strings.TrimSpace(seasons))
+	normEp := strings.ToUpper(strings.TrimSpace(episodes))
+	// 严格排除连集/多集入参
+	if strings.ContainsAny(normEp, "-,") {
+		return nil, nil
+	}
+
+	where := []string{"t.status = ?", "t.tmdbid = ?"}
+	args := []any{true, tmdbid}
+
+	normType := domain.NormalizeMediaType(mediaType)
+	switch normType {
+	case domain.MediaTypeTV:
+		where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?)")
+		args = append(args, string(domain.MediaTypeTV), "tv")
+	case domain.MediaTypeMovie:
+		where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?)")
+		args = append(args, string(domain.MediaTypeMovie), "movie")
+	default:
+		if trimmed := strings.TrimSpace(mediaType); trimmed != "" {
+			where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) = ?")
+			args = append(args, strings.ToLower(trimmed))
+		}
+	}
+
+	if normEp != "" {
+		// 电视剧单集精确匹配：季号与单集号完全相等，天然排除 E01-E12 / E11,E12 等连集/多集记录
+		where = append(where, "UPPER(TRIM(COALESCE(t.seasons, ''))) = ?")
+		args = append(args, normSeason)
+		where = append(where, "UPPER(TRIM(COALESCE(t.episodes, ''))) = ?")
+		args = append(args, normEp)
+	} else {
+		// 电影单文件匹配：episodes 必须为空或历史遗留 E00/E0/0 占位符，排除任何集号或连集
+		if normSeason != "" {
+			where = append(where, "UPPER(TRIM(COALESCE(t.seasons, ''))) = ?")
+			args = append(args, normSeason)
+		} else {
+			where = append(where, "TRIM(COALESCE(t.seasons, '')) = ''")
+		}
+		where = append(where, "UPPER(TRIM(COALESCE(t.episodes, ''))) IN ('', 'E00', 'E0', '0')")
+	}
+
+	q := `SELECT t.id, COALESCE(t.src,''), COALESCE(t.src_storage,''), t.src_fileitem,
+		COALESCE(t.dest,''), COALESCE(t.dest_storage,''), t.dest_fileitem,
+		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
+		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
+		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
+		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
+		COALESCE(s.file_size, 0)
+		FROM transferhistory t
+		LEFT JOIN strm_record s ON s.transfer_id = t.id
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY t.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := d.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seenID := make(map[int64]bool)
+	out := make([]TransferHistoryView, 0)
+	for rows.Next() {
+		var r TransferHistoryView
+		var statusBool, uploadedBool sql.NullBool
+		var srcItemRaw, destItemRaw, filesRaw sql.NullString
+		var strmFileSize int64
+		if err := rows.Scan(
+			&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
+			&r.Dest, &r.DestStorage, &destItemRaw,
+			&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
+			&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
+			&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
+			&filesRaw, &r.EpisodeGroup, &uploadedBool, &r.CloudPath, &r.StrmPath,
+			&strmFileSize,
+		); err != nil {
+			return nil, err
+		}
+		if seenID[r.ID] {
+			continue
+		}
+		seenID[r.ID] = true
+		r.Status = statusBool.Valid && statusBool.Bool
+		if !r.Status {
+			continue
+		}
+		// 双重护栏：绝不返回含连集/多集标记的记录
+		if strings.ContainsAny(r.Episodes, "-,") {
+			continue
+		}
+		r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
+		r.SrcFileItem = decodeJSONValue(srcItemRaw)
+		r.DestFileItem = decodeJSONValue(destItemRaw)
+		r.Files = decodeJSONValue(filesRaw)
+		if (r.Type == "电影" || strings.EqualFold(r.Type, "movie")) && isZeroEpisodePlaceholder(r.Episodes) {
+			r.Episodes = ""
+		}
+		r.Size = extractSizeFromFileItem(r.SrcFileItem)
+		if r.Size <= 0 {
+			r.Size = extractSizeFromFileItem(r.DestFileItem)
+		}
+		if r.Size <= 0 && strmFileSize > 0 {
+			r.Size = strmFileSize
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// GetStrmByCloudPath 按云盘路径 cloud_path 查询最新一条 STRM 记录（供洗版自动替旧补全旧 fileid 与 strm_path）。
+func (d *DB) GetStrmByCloudPath(ctx context.Context, cloudPath string) (*domain.StrmRecord, error) {
+	if d == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(cloudPath)
+	if trimmed == "" {
+		return nil, nil
+	}
+	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE cloud_path = ? ORDER BY id DESC LIMIT 1`, trimmed))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
 // DeleteTransferHistory 删除指定整理历史记录。
 func (d *DB) DeleteTransferHistory(ctx context.Context, id int64) error {
 	_, err := d.Exec(ctx, `DELETE FROM transferhistory WHERE id = ?`, id)
 	return err
 }
 
-// TransferHashState 描述单个种子 download_hash 在 transferhistory 中的汇总状态。
-type TransferHashState struct {
-	Handled   bool
-	Succeeded bool
+// IsCloudGuardTransferError 判断整理失败原因是否属于 115 CloudGuard 风控冷却或限流拦截。
+// 此类错误与文件损坏/识别失败不同，具备明确的风控恢复信号，允许在冷却结束后自动重新整理。
+func IsCloudGuardTransferError(errMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(errMsg))
+	if low == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"cloudguard",
+		"风控冷却",
+		"触发限流",
+		"访问上限",
+		"too many requests",
+		"http 429",
+		"rate limit",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
 }
 
-// BatchGetTransferHashStates 一次索引查询批量获取多个 download_hash 的已处理/成功状态，将 JobTransfer 2N 次全表扫描压缩为 1 次索引查找。
+// ParseCloudGuardRetryCount 从失败原因中解析持久化的风控失败累计次数（如 "[风控自动重试 #3]"），未标记时若命中风控错误返回 1。
+func ParseCloudGuardRetryCount(errMsg string) int {
+	if !IsCloudGuardTransferError(errMsg) {
+		return 0
+	}
+	const prefix = "[风控自动重试 #"
+	idx := strings.LastIndex(errMsg, prefix)
+	if idx >= 0 {
+		rest := errMsg[idx+len(prefix):]
+		if end := strings.IndexByte(rest, ']'); end > 0 {
+			if n, err := strconv.Atoi(strings.TrimSpace(rest[:end])); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 1
+}
+
+// FormatCloudGuardRetryErrMsg 为风控失败原因写入/刷新累计重试次数标记（仅当 count >= 2 时附加，保持首次错误原文清爽）。
+func FormatCloudGuardRetryErrMsg(errMsg string, count int) string {
+	trimmed := strings.TrimSpace(errMsg)
+	const prefix = "[风控自动重试 #"
+	if idx := strings.LastIndex(trimmed, prefix); idx >= 0 {
+		if end := strings.IndexByte(trimmed[idx:], ']'); end > 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx] + trimmed[idx+end+1:])
+		}
+	}
+	if count < 2 {
+		return trimmed
+	}
+	return fmt.Sprintf("%s [风控自动重试 #%d]", trimmed, count)
+}
+
+// isContextCancelTransferError 判断整理失败原因是否属于服务重启/上下文取消中断。
+func isContextCancelTransferError(errMsg string) bool {
+	low := strings.ToLower(strings.TrimSpace(errMsg))
+	return strings.Contains(low, "context canceled") || strings.Contains(low, "context deadline exceeded")
+}
+
+// TransferHashState 描述单个种子 download_hash 在 transferhistory 中的汇总状态。
+type TransferHashState struct {
+	Handled                bool
+	Succeeded              bool
+	HasPendingCloudGuard   bool               // 是否存在未成功、无致命失败、仅因 115 风控/限流失败待自动重整的文件
+	MaxCloudGuardFailCount int                // 待重整文件累计风控失败最大次数（防极端异常死循环封顶）
+	CloudGuardLogIDsBySrc  map[string][]int64 // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
+	SucceededSrcs          map[string]bool    // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
+	FatalFailedSrcs        map[string]bool    // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
+}
+
+// NormalizeTransferSrcKey 规范化本地源路径作为同种子内文件匹配键。
+func NormalizeTransferSrcKey(src string) string {
+	return strings.TrimSpace(src)
+}
+
+// BatchGetTransferHashStates 一次索引查询批量获取多个 download_hash 的已处理/成功/风控待重整状态，将 JobTransfer 2N 次全表扫描压缩为 1 次索引查找。
 func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (map[string]TransferHashState, error) {
 	out := make(map[string]TransferHashState, len(hashes))
 	uniq := make([]string, 0, len(hashes))
@@ -680,6 +892,15 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 	if len(uniq) == 0 {
 		return out, nil
 	}
+
+	type srcAgg struct {
+		succeeded   bool
+		fatalFailed bool
+		guardLogIDs []int64
+		guardCount  int
+	}
+	byHashSrc := make(map[string]map[string]*srcAgg, len(uniq))
+
 	// 分块每批 500 个 hash，兼容 SQLite 变量上限并稳定命中 download_hash 索引
 	const chunkSize = 500
 	for start := 0; start < len(uniq); start += chunkSize {
@@ -694,28 +915,48 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			placeholders[i] = "?"
 			args[i] = h
 		}
-		q := `SELECT download_hash, status, COALESCE(errmsg, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
-			var dh, errMsg string
+			var id int64
+			var dh, src, errMsg string
 			var status bool
-			if err := rows.Scan(&dh, &status, &errMsg); err != nil {
+			if err := rows.Scan(&id, &dh, &src, &status, &errMsg); err != nil {
 				_ = rows.Close()
 				return out, err
 			}
 			key := strings.ToLower(strings.TrimSpace(dh))
+			srcKey := NormalizeTransferSrcKey(src)
+			perSrc := byHashSrc[key]
+			if perSrc == nil {
+				perSrc = make(map[string]*srcAgg)
+				byHashSrc[key] = perSrc
+			}
+			agg := perSrc[srcKey]
+			if agg == nil {
+				agg = &srcAgg{}
+				perSrc[srcKey] = agg
+			}
+
 			st := out[key]
 			if status {
 				st.Succeeded = true
 				st.Handled = true
-			} else {
-				lowErr := strings.ToLower(errMsg)
-				if !strings.Contains(lowErr, "context canceled") && !strings.Contains(lowErr, "context deadline exceeded") {
-					st.Handled = true
+				agg.succeeded = true
+			} else if isContextCancelTransferError(errMsg) {
+				// 重启/上下文取消：不置 Handled，允许下轮恢复整理
+			} else if IsCloudGuardTransferError(errMsg) {
+				// 115 风控/限流失败：记录待重整历史行 ID 与持久化累计次数，等待风控冷却结束后由 JobTransfer 自动重整
+				agg.guardLogIDs = append(agg.guardLogIDs, id)
+				if parsedCnt := ParseCloudGuardRetryCount(errMsg); parsedCnt > agg.guardCount {
+					agg.guardCount = parsedCnt
 				}
+			} else {
+				st.Handled = true
+				agg.fatalFailed = true
 			}
 			out[key] = st
 		}
@@ -725,7 +966,56 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 		}
 		_ = rows.Close()
 	}
+
+	// 按 (download_hash, src) 汇总待风控重整文件集合
+	for key, perSrc := range byHashSrc {
+		st := out[key]
+		for srcKey, agg := range perSrc {
+			if agg.succeeded {
+				if st.SucceededSrcs == nil {
+					st.SucceededSrcs = make(map[string]bool)
+				}
+				st.SucceededSrcs[srcKey] = true
+				continue
+			}
+			if agg.fatalFailed {
+				if st.FatalFailedSrcs == nil {
+					st.FatalFailedSrcs = make(map[string]bool)
+				}
+				st.FatalFailedSrcs[srcKey] = true
+				continue
+			}
+			if len(agg.guardLogIDs) > 0 {
+				st.HasPendingCloudGuard = true
+				if st.CloudGuardLogIDsBySrc == nil {
+					st.CloudGuardLogIDsBySrc = make(map[string][]int64)
+				}
+				st.CloudGuardLogIDsBySrc[srcKey] = append(st.CloudGuardLogIDsBySrc[srcKey], agg.guardLogIDs...)
+				effCount := len(agg.guardLogIDs)
+				if agg.guardCount > effCount {
+					effCount = agg.guardCount
+				}
+				if effCount > st.MaxCloudGuardFailCount {
+					st.MaxCloudGuardFailCount = effCount
+				}
+			}
+		}
+		out[key] = st
+	}
 	return out, nil
+}
+
+// GetTransferHashState 获取单个 download_hash 的汇总整理状态（复用 BatchGetTransferHashStates 判定契约）。
+func (d *DB) GetTransferHashState(ctx context.Context, downloadHash string) (TransferHashState, error) {
+	norm := strings.ToLower(strings.TrimSpace(downloadHash))
+	if norm == "" {
+		return TransferHashState{}, nil
+	}
+	m, err := d.BatchGetTransferHashStates(ctx, []string{norm})
+	if err != nil {
+		return TransferHashState{}, err
+	}
+	return m[norm], nil
 }
 
 // HasSuccessfulTransferByHash 检查指定种子 download_hash 是否已存在成功整理记录（直接命中 download_hash 索引，移除 LOWER() 全表扫）。
@@ -745,24 +1035,13 @@ func (d *DB) HasSuccessfulTransferByHash(ctx context.Context, downloadHash strin
 	return true, nil
 }
 
-// HasHandledTransferByHash 检查指定种子 download_hash 是否已产生过整理记录（成功或非取消类失败，直接命中 download_hash 索引）。
+// HasHandledTransferByHash 检查指定种子 download_hash 是否已产生过整理记录（成功或非取消/非风控类失败，复用 BatchGetTransferHashStates 统一判定）。
 func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) (bool, error) {
-	norm := strings.ToLower(strings.TrimSpace(downloadHash))
-	if norm == "" {
-		return false, nil
-	}
-	var exists int
-	err := d.QueryRow(ctx, `SELECT 1 FROM transferhistory
-		WHERE download_hash = ?
-		  AND (status = ? OR (LOWER(COALESCE(errmsg, '')) NOT LIKE '%context canceled%' AND LOWER(COALESCE(errmsg, '')) NOT LIKE '%context deadline exceeded%'))
-		LIMIT 1`, norm, true).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	st, err := d.GetTransferHashState(ctx, downloadHash)
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return st.Handled && !st.HasPendingCloudGuard, nil
 }
 
 // ==================== DownloadHistory ====================
@@ -1248,7 +1527,15 @@ func (d *DB) InsertMessage(ctx context.Context, m *MessageRow) error {
 
 // ==================== 5 扩展表补充查询 (Strm / CloudFileCache / OfflineTask / EmbyDeleteConfirm) ====================
 
-// ListStrmRecords 按关键词与分页列出 strm_record。
+// caseInsensitiveLikeOp 返回适配当前数据库方言的大小写不敏感模糊匹配操作符（PostgreSQL 用 ILIKE，SQLite 用 LIKE）。
+func (d *DB) caseInsensitiveLikeOp() string {
+	if d != nil && d.Dialect == DialectPostgres {
+		return "ILIKE"
+	}
+	return "LIKE"
+}
+
+// ListStrmRecords 按关键词与分页列出 strm_record（双库大小写不敏感匹配，转义通配符并覆盖 remote_file_id）。
 func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
@@ -1258,10 +1545,11 @@ func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset 
 	}
 	q := `SELECT ` + strmRecordCols + ` FROM strm_record`
 	args := []any{}
-	if strings.TrimSpace(keyword) != "" {
-		like := "%" + strings.TrimSpace(keyword) + "%"
-		q += ` WHERE strm_path LIKE ? OR media_rel_path LIKE ? OR cloud_path LIKE ? OR pick_code LIKE ?`
-		args = append(args, like, like, like, like)
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		like := buildWildcardLikePattern(kw)
+		op := d.caseInsensitiveLikeOp()
+		q += fmt.Sprintf(` WHERE strm_path %s ? ESCAPE '\' OR media_rel_path %s ? ESCAPE '\' OR cloud_path %s ? ESCAPE '\' OR pick_code %s ? ESCAPE '\' OR remote_file_id %s ? ESCAPE '\'`, op, op, op, op, op)
+		args = append(args, like, like, like, like, like)
 	}
 	q += ` ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)

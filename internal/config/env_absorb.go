@@ -6,9 +6,33 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
+
+var apiTokenMu sync.RWMutex
+
+// GetAPIToken 并发安全地读取运行期全局 API_TOKEN。
+func (b *BootstrapConfig) GetAPIToken() string {
+	if b == nil {
+		return ""
+	}
+	apiTokenMu.RLock()
+	tok := b.APIToken
+	apiTokenMu.RUnlock()
+	return tok
+}
+
+// SetAPIToken 并发安全地更新运行期全局 API_TOKEN。
+func (b *BootstrapConfig) SetAPIToken(tok string) {
+	if b == nil {
+		return
+	}
+	apiTokenMu.Lock()
+	b.APIToken = strings.TrimSpace(tok)
+	apiTokenMu.Unlock()
+}
 
 const (
 	// EnvConfigKeyPrefix 标识从旧 app.env 吸收或经 /api/v1/system/env 写入的运行期配置键前缀。
@@ -194,7 +218,7 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 		out["DB_TYPE"] = m.Bootstrap.DBType
 		out["DB_WAL_ENABLE"] = m.Bootstrap.DBWALEnable
 		out["SUPERUSER"] = m.Bootstrap.Superuser
-		apiTok := m.Bootstrap.APIToken
+		apiTok := m.Bootstrap.GetAPIToken()
 		if m.Store != nil {
 			if rawTok, ok, err := m.Store.GetConfig(ctx, EnvConfigKeyPrefix+"API_TOKEN"); err == nil && ok {
 				if s, ok2 := rawTok.(string); ok2 && strings.TrimSpace(s) != "" {
@@ -272,7 +296,7 @@ func (m *Manager) UpdateEnv(ctx context.Context, updates map[string]any) (succee
 		}
 		if upper == "API_TOKEN" && m.Bootstrap != nil {
 			if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
-				m.Bootstrap.APIToken = strings.TrimSpace(s)
+				m.Bootstrap.SetAPIToken(s)
 			}
 		}
 		succeeded[upper] = "ok"

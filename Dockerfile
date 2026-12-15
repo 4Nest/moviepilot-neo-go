@@ -8,12 +8,14 @@ RUN corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install 
 COPY web/ ./
 RUN pnpm build
 
-# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner）
+# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner / RankSubscribe）
 WORKDIR /src
 COPY plugins/embyusermanager/ui ./plugins/embyusermanager/ui
 COPY plugins/seedcleaner/ui ./plugins/seedcleaner/ui
+COPY plugins/ranksubscribe/ui ./plugins/ranksubscribe/ui
 RUN cd /src/plugins/embyusermanager/ui && npm run build \
- && cd /src/plugins/seedcleaner/ui && npm run build
+ && cd /src/plugins/seedcleaner/ui && npm run build \
+ && cd /src/plugins/ranksubscribe/ui && npm run build
 
 # ==================== Stage 2: 纯 Go 无 CGO 单静态二进制构建 ====================
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
@@ -27,6 +29,7 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 COPY --from=web-builder /src/plugins/embyusermanager/ui/dist ./plugins/embyusermanager/ui/dist
 COPY --from=web-builder /src/plugins/seedcleaner/ui/dist ./plugins/seedcleaner/ui/dist
+COPY --from=web-builder /src/plugins/ranksubscribe/ui/dist ./plugins/ranksubscribe/ui/dist
 
 ARG VERSION=v2.0.0-go
 ARG BUILD_SHA=docker
@@ -34,7 +37,7 @@ ARG BUILD_TIME=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X 'github.com/4Nest/moviepilot-neo-go/internal/config.AppVersion=${VERSION}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildSHA=${BUILD_SHA}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildTime=${BUILD_TIME}'" \
     -o /out/mp-neo ./cmd/mp-neo \
-    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner \
+    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner /out/plugins-builtin/RankSubscribe \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/EmbyUserManager/embyusermanager ./plugins/embyusermanager \
     && cp plugins/embyusermanager/manifest.yaml /out/plugins-builtin/EmbyUserManager/ \
     && mkdir -p /out/plugins-builtin/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist /out/plugins-builtin/EmbyUserManager/ui/ \
@@ -42,7 +45,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/SeedCleaner/seedcleaner ./plugins/seedcleaner \
     && cp plugins/seedcleaner/manifest.yaml /out/plugins-builtin/SeedCleaner/ \
     && mkdir -p /out/plugins-builtin/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist /out/plugins-builtin/SeedCleaner/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/SeedCleaner/.builtin-rev
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/SeedCleaner/.builtin-rev \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/RankSubscribe/ranksubscribe ./plugins/ranksubscribe \
+    && cp plugins/ranksubscribe/manifest.yaml /out/plugins-builtin/RankSubscribe/ \
+    && mkdir -p /out/plugins-builtin/RankSubscribe/ui && cp -R plugins/ranksubscribe/ui/dist /out/plugins-builtin/RankSubscribe/ui/ \
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/RankSubscribe/.builtin-rev
 
 # ==================== Stage 3: Unraid 兼容精简运行镜像 ====================
 FROM alpine:3.21

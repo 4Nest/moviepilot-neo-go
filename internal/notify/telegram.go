@@ -39,6 +39,7 @@ type TelegramConfig struct {
 	RichMessageEnabled bool
 	RichCooldown       time.Duration
 	PollTimeoutSec     int
+	AllowPrivateCover  bool // 默认 false 严防封面抓取 SSRF；仅单元测试本地 httptest 显式放行
 	HTTPClient         *http.Client
 	Logger             *slog.Logger
 }
@@ -236,11 +237,12 @@ type TelegramClient struct {
 	defaultChatID string
 	apiBaseURL    string
 	webhookSecret string
-	richEnabled   bool
-	richCooldown  time.Duration
-	pollTimeout   int
-	client        *http.Client
-	logger        *slog.Logger
+	richEnabled       bool
+	richCooldown      time.Duration
+	pollTimeout       int
+	allowPrivateCover bool
+	client            *http.Client
+	logger            *slog.Logger
 
 	mu                sync.RWMutex
 	richDisabledUntil time.Time
@@ -277,11 +279,12 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 		defaultChatID: strings.TrimSpace(cfg.DefaultChatID),
 		apiBaseURL:    strings.TrimRight(firstNonEmpty(cfg.APIBaseURL, defaultTelegramAPIBase), "/"),
 		webhookSecret: strings.TrimSpace(cfg.WebhookSecret),
-		richEnabled:   cfg.RichMessageEnabled,
-		richCooldown:  cooldown,
-		pollTimeout:   pollSec,
-		client:        hc,
-		logger:        cfg.Logger,
+		richEnabled:       cfg.RichMessageEnabled,
+		richCooldown:      cooldown,
+		pollTimeout:       pollSec,
+		allowPrivateCover: cfg.AllowPrivateCover,
+		client:            hc,
+		logger:            cfg.Logger,
 		nowFn:         time.Now,
 	}
 }
@@ -448,15 +451,34 @@ func (t *TelegramClient) fetchCoverImage(ctx context.Context, imageURL string) (
 	fetchCtx, cancel := context.WithTimeout(ctx, coverFetchTimeout)
 	defer cancel()
 
+	if err := ValidateExternalURL(fetchCtx, trimmed, t.allowPrivateCover); err != nil {
+		return nil, "", ""
+	}
+
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, trimmed, nil)
 	if err != nil {
 		return nil, "", ""
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MoviePilot-Neo-Go/1.0)")
 
-	hc := &http.Client{
-		Timeout:   coverFetchTimeout,
-		Transport: t.client.Transport,
+	var hc *http.Client
+	if !t.allowPrivateCover && (t.client == nil || t.client.Transport == nil) {
+		hc = NewSSRFSafeHTTPClient(coverFetchTimeout, false)
+	} else {
+		var tr http.RoundTripper
+		if t.client != nil {
+			tr = t.client.Transport
+		}
+		hc = &http.Client{
+			Timeout:   coverFetchTimeout,
+			Transport: tr,
+			CheckRedirect: func(r *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("重定向次数过多")
+				}
+				return ValidateExternalURL(r.Context(), r.URL.String(), t.allowPrivateCover)
+			},
+		}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

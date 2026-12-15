@@ -926,6 +926,9 @@ export function SiteImportDialog({
   }, [open])
 
   const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && importing) {
+      return
+    }
     if (!nextOpen) {
       setImportText('')
     }
@@ -1005,6 +1008,10 @@ export function SiteImportDialog({
           failed += 1
         }
       }
+      if (created === 0 && failed > 0) {
+        toast.error(`导入失败：共 ${failed} 条全部写入失败，请检查配置格式或服务端状态后重试`)
+        return
+      }
       toast.success(`导入完成：新增 ${created}，跳过 ${skipped}${failed > 0 ? `，失败 ${failed}` : ''}`)
       handleOpenChange(false)
       onImported()
@@ -1079,7 +1086,7 @@ export function SiteImportDialog({
           ) : null}
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => handleOpenChange(false)}>
+          <Button variant="ghost" size="sm" disabled={importing} onClick={() => handleOpenChange(false)}>
             取消
           </Button>
           <Button

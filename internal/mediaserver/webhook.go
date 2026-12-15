@@ -520,17 +520,29 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 		p.Publisher.Publish(ctx, domain.EventWebhookReceived, ev)
 	}
 	pol := p.GetSyncDeletePolicy()
-	if !IsEmbyDeleteEvent(ev) || !pol.Enabled || p.ConfirmStore == nil {
+	if IsEmbyDeleteEvent(ev) && pol.SkipVirtual && isVirtualDeleteEvent(ev) {
 		if p.Logger != nil {
-			p.Logger.DebugContext(ctx, "收到媒体服 Webhook 事件",
-				"server", ev.ServerName, "channel", ev.Channel, "event", ev.Event, "title", ev.ItemName)
+			p.Logger.DebugContext(ctx, "忽略 Emby 虚拟占位条目删片事件",
+				"server", ev.ServerName, "channel", ev.Channel, "event", ev.Event, "title", ev.ItemName, "path", ev.ItemPath)
 		}
 		return nil, nil
 	}
-	if pol.SkipVirtual && isVirtualDeleteEvent(ev) {
+	if !IsEmbyDeleteEvent(ev) || !pol.Enabled || p.ConfirmStore == nil {
 		if p.Logger != nil {
-			p.Logger.DebugContext(ctx, "忽略 Emby 虚拟占位条目删片事件",
-				"server", ev.ServerName, "title", ev.ItemName, "path", ev.ItemPath)
+			srvLabel := firstNonEmpty(ev.ServerName, ev.Channel)
+			msg := fmt.Sprintf("收到媒体服[%s] Webhook 事件：%s", srvLabel, ev.Event)
+			if strings.TrimSpace(ev.ItemName) != "" {
+				msg = fmt.Sprintf("%s（%s）", msg, ev.ItemName)
+			}
+			p.Logger.InfoContext(ctx, msg,
+				"server", ev.ServerName,
+				"channel", ev.Channel,
+				"event", ev.Event,
+				"title", ev.ItemName,
+				"path", ev.ItemPath,
+				"item_type", ev.ItemType,
+				"user", ev.UserName,
+			)
 		}
 		return nil, nil
 	}

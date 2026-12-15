@@ -304,23 +304,23 @@ function isAbortError(err: unknown): boolean {
   )
 }
 
-function GoCloudAuthRouterButton() {
+function GoCloudAuthRouterButton({ to = '/cloud', label = '前往 115 授权' }: { to?: string; label?: string }) {
   const navigate = useNavigate()
   return (
-    <Button size="sm" variant="primary" onClick={() => navigate('/cloud')}>
+    <Button size="sm" variant="primary" onClick={() => navigate(to)}>
       <ExternalLink className="h-3.5 w-3.5" />
-      前往 115 授权
+      {label}
     </Button>
   )
 }
 
-function GoCloudAuthButton() {
+function GoCloudAuthButton({ to = '/cloud', label = '前往 115 授权' }: { to?: string; label?: string }) {
   const inRouter = useInRouterContext()
-  if (inRouter) return <GoCloudAuthRouterButton />
+  if (inRouter) return <GoCloudAuthRouterButton to={to} label={label} />
   return (
-    <Button size="sm" variant="primary" onClick={() => window.location.assign('/cloud')}>
+    <Button size="sm" variant="primary" onClick={() => window.location.assign(to)}>
       <ExternalLink className="h-3.5 w-3.5" />
-      前往 115 授权
+      {label}
     </Button>
   )
 }
@@ -398,7 +398,6 @@ export default function FilesPage() {
 
   // 删除确认、实时进度、可中止与逐项结果汇总弹窗
   const [deleteTargets, setDeleteTargets] = useState<FileItem[]>([])
-  const [deleteConfirmTyped, setDeleteConfirmTyped] = useState('')
   const [deleteRunning, setDeleteRunning] = useState(false)
   const [deleteProgress, setDeleteProgress] = useState<DeleteProgressState | null>(null)
   const [deleteOutcomes, setDeleteOutcomes] = useState<DeleteItemOutcome[] | null>(null)
@@ -531,10 +530,12 @@ export default function FilesPage() {
     return Array.from(byType.values())
   }, [storagesQ.data])
 
+  const isCloudStorage = storage === 'u115' || storage === 'u139'
+
   const u115UsageQ = useQuery({
-    queryKey: ['storage', 'usage', 'u115'],
-    queryFn: () => api.get<Cloud115AccountInfo>('storage/usage/u115').catch(() => null),
-    enabled: storage === 'u115',
+    queryKey: ['storage', 'usage', storage],
+    queryFn: () => api.get<Cloud115AccountInfo>(`storage/usage/${storage}`).catch(() => null),
+    enabled: isCloudStorage,
     staleTime: 60_000,
   })
 
@@ -871,7 +872,6 @@ export default function FilesPage() {
 
   const openDeleteDialog = (targets: FileItem[]) => {
     setDeleteTargets(targets)
-    setDeleteConfirmTyped('')
     setDeleteRunning(false)
     setDeleteProgress(null)
     setDeleteOutcomes(null)
@@ -882,7 +882,6 @@ export default function FilesPage() {
   const closeDeleteDialog = () => {
     if (deleteRunning) return
     setDeleteTargets([])
-    setDeleteConfirmTyped('')
     setDeleteProgress(null)
     setDeleteOutcomes(null)
     deleteCancelRef.current = false
@@ -1017,7 +1016,6 @@ export default function FilesPage() {
 
     toast.success(`已删除 ${okCount} 项`)
     setDeleteTargets([])
-    setDeleteConfirmTyped('')
     setDeleteProgress(null)
     setDeleteOutcomes(null)
   }
@@ -1427,7 +1425,7 @@ export default function FilesPage() {
                 type="button"
                 className="h-8 max-sm:h-10 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--fg-primary)] shrink-0 transition-colors cursor-pointer"
               >
-                {storage === 'u115' ? (
+                {storage === 'u115' || storage === 'u139' ? (
                   <Cloud className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
                 ) : (
                   <HardDrive className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
@@ -1439,7 +1437,7 @@ export default function FilesPage() {
             <DropdownMenuContent align="start">
               {storageOptions.map(opt => (
                 <DropdownMenuItem key={opt.type} onSelect={() => switchStorage(opt.type)}>
-                  {opt.type === 'u115' ? (
+                  {opt.type === 'u115' || opt.type === 'u139' ? (
                     <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -1850,8 +1848,8 @@ export default function FilesPage() {
                   {statsText}
                 </span>
 
-                {/* 115 网盘账号与余量胶囊 */}
-                {storage === 'u115' && u115UsageQ.data?.configured && (
+                {/* 云盘账号与余量胶囊（115 / 移动云盘） */}
+                {isCloudStorage && u115UsageQ.data?.configured && (
                   <div className="hidden lg:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] border border-[var(--mp-hairline)] text-[11px] text-[var(--fg-secondary)]">
                     <Cloud className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
                     {u115UsageQ.data.user_name && (
@@ -1932,7 +1930,7 @@ export default function FilesPage() {
                       className="max-sm:h-10 max-sm:w-10"
                       onClick={() => {
                         void listQ.refetch()
-                        if (storage === 'u115') void u115UsageQ.refetch()
+                        if (isCloudStorage) void u115UsageQ.refetch()
                       }}
                       title="刷新目录"
                       aria-label="刷新目录"
@@ -1974,7 +1972,7 @@ export default function FilesPage() {
                 {sortBy === 'time' &&
                   (sortAsc ? <ArrowUp className="h-3 w-3 shrink-0" /> : <ArrowDown className="h-3 w-3 shrink-0" />)}
               </button>
-              <div className="w-[100px] text-right shrink-0">操作</div>
+              <div className="w-[124px] text-right shrink-0">操作</div>
             </div>
 
             {/* 文件列表内容舞台（桌面端独立滚动，移动端走主页面滚动流避免双层滚动） */}
@@ -1997,16 +1995,26 @@ export default function FilesPage() {
                   }
                 />
               ) : filteredItems.length === 0 ? (
-                storage === 'u115' && u115UsageQ.data && !u115UsageQ.data.configured ? (
+                isCloudStorage && u115UsageQ.data && !u115UsageQ.data.configured ? (
                   <EmptyState
                     icon={<Cloud className="h-8 w-8" />}
-                    title="尚未完成 115 网盘授权"
-                    description="请前往「115 与云盘」完成 115 Open 授权后再浏览云盘目录"
-                    action={<GoCloudAuthButton />}
+                    title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
+                    description={
+                      storage === 'u139'
+                        ? '请前往「系统设置 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
+                        : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
+                    }
+                    action={
+                      storage === 'u139' ? (
+                        <GoCloudAuthButton to="/settings?tab=directory" label="前往配置移动云盘" />
+                      ) : (
+                        <GoCloudAuthButton />
+                      )
+                    }
                   />
                 ) : (
                   <EmptyState
-                    icon={storage === 'u115' ? <Cloud className="h-8 w-8" /> : <Folder className="h-8 w-8" />}
+                    icon={isCloudStorage ? <Cloud className="h-8 w-8" /> : <Folder className="h-8 w-8" />}
                     title={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
                     action={
                       <span
@@ -2040,7 +2048,7 @@ export default function FilesPage() {
                         setInfoTarget(item)
                       }
                     }
-                    // 行内次要动作：桌面收进「更多」菜单，移动端与整理/刮削一并列出
+                    // 行内次要动作：桌面收进「更多」菜单，移动端与整理/识别/重命名一并列出
                     const secondaryActions: RowAction[] = [
                       ...(item.type === 'file'
                         ? [{ key: 'info', label: '文件信息', icon: <Info />, onSelect: () => setInfoTarget(item) }]
@@ -2059,16 +2067,7 @@ export default function FilesPage() {
                             },
                           ]
                         : []),
-                      { key: 'recognize', label: '识别媒体', icon: <ScanSearch />, onSelect: () => void handleRecognize(item) },
-                      {
-                        key: 'rename',
-                        label: '重命名',
-                        icon: <Pencil />,
-                        onSelect: () => {
-                          setRenameTarget(item)
-                          setRenameDraft(item.name)
-                        },
-                      },
+                      { key: 'scrape', label: '原地刮削', icon: <Sparkles />, onSelect: () => openScrapeDialog([item]) },
                     ]
                     const renderActionItems = (actions: RowAction[]) =>
                       actions.map(a => (
@@ -2169,10 +2168,10 @@ export default function FilesPage() {
                           {compactTime}
                         </div>
 
-                        {/* 桌面行右操作：手动整理 / 原地刮削 + 「更多」菜单（hover 或键盘聚焦时显示） */}
+                        {/* 桌面行右操作：手动整理 / 识别媒体 / 重命名 + 「更多」菜单（含原地刮削与删除） */}
                         <div
                           className={cn(
-                            'hidden sm:flex w-[100px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-65 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
+                            'hidden sm:flex w-[124px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-65 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
                             infoActive && '[@media(hover:hover)]:opacity-100',
                           )}
                         >
@@ -2189,11 +2188,23 @@ export default function FilesPage() {
                           <Button
                             size="icon-sm"
                             variant="ghost"
-                            onClick={() => openScrapeDialog([item])}
-                            title={privacyMode ? '原地刮削' : `原地刮削 ${item.name}`}
-                            aria-label={`原地刮削 ${item.name}`}
+                            onClick={() => void handleRecognize(item)}
+                            title={privacyMode ? '识别媒体' : `识别媒体 ${item.name}`}
+                            aria-label={`识别媒体 ${item.name}`}
                           >
-                            <Sparkles className="h-3.5 w-3.5" />
+                            <ScanSearch className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setRenameTarget(item)
+                              setRenameDraft(item.name)
+                            }}
+                            title={privacyMode ? '重命名' : `重命名 ${item.name}`}
+                            aria-label={`重命名 ${item.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
@@ -2233,9 +2244,18 @@ export default function FilesPage() {
                                 <Wand2 />
                                 手动整理
                               </DropdownMenuItem>
-                              <DropdownMenuItem onSelect={() => openScrapeDialog([item])}>
-                                <Sparkles />
-                                原地刮削
+                              <DropdownMenuItem onSelect={() => void handleRecognize(item)}>
+                                <ScanSearch />
+                                识别媒体
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  setRenameTarget(item)
+                                  setRenameDraft(item.name)
+                                }}
+                              >
+                                <Pencil />
+                                重命名
                               </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               {renderActionItems(secondaryActions)}
@@ -2430,7 +2450,7 @@ export default function FilesPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 永久删除高危确认 / 实时进度 / 可中止 / 逐项汇总弹窗 */}
+      {/* 永久删除二次确认 / 实时进度 / 可中止 / 逐项汇总弹窗 */}
       {(() => {
         const dirCount = deleteTargets.filter(t => t.type === 'dir').length
         const targetStorageKey = (deleteTargets[0]?.storage || storage || 'local').toLowerCase()
@@ -2439,8 +2459,6 @@ export default function FilesPage() {
           .slice(0, 3)
           .map(t => t.path)
           .join('、')
-        const needPhrase = dirCount > 0 || deleteTargets.length >= 2
-        const phraseOk = !needPhrase || deleteConfirmTyped.trim() === '删除'
         const okCount = deleteOutcomes ? deleteOutcomes.filter(o => o.status === 'ok').length : 0
         const failCount = deleteOutcomes ? deleteOutcomes.filter(o => o.status === 'fail').length : 0
         const cancelledCount = deleteOutcomes ? deleteOutcomes.filter(o => o.status === 'cancelled').length : 0
@@ -2451,8 +2469,8 @@ export default function FilesPage() {
         const confirmBtnLabel =
           deleteTargets.length === 1
             ? dirCount > 0
-              ? '永久删除目录'
-              : '永久删除文件'
+              ? '确认删除目录'
+              : '确认删除'
             : `永久删除 ${deleteTargets.length} 项`
 
         return (
@@ -2487,147 +2505,102 @@ export default function FilesPage() {
                       ? `来自「${storageLabel}」的删除任务已结束，请核对以下逐项结果。`
                       : deleteRunning
                         ? `正在从「${storageLabel}」逐项删除，可随时停止剩余任务。`
-                        : `即将从「${storageLabel}」直接永久删除所选内容，无法从回收站还原。`}
+                        : dirCount > 0
+                          ? `将从「${storageLabel}」永久删除所选内容（含文件夹及子项），无法恢复。`
+                          : `将从「${storageLabel}」直接永久删除所选内容，无法恢复。`}
                   </DialogDescription>
                 </div>
               </DialogHeader>
 
-              <DialogBody className="space-y-3.5">
-                {deleteRunning && deleteProgress ? (
-                  <div className="mp-well p-3.5 space-y-2.5" role="status" aria-live="polite">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-[var(--fg-primary)] tabular-nums">
-                        {deleteProgress.stopping
-                          ? '正在停止剩余任务…'
-                          : `已完成 ${deleteProgress.done} / ${deleteProgress.total}`}
-                      </span>
-                      <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{deletePercent}%</span>
+              {(deleteRunning || deleteOutcomes || previewPaths) && (
+                <DialogBody className="space-y-3">
+                  {deleteRunning && deleteProgress ? (
+                    <div className="mp-well p-3.5 space-y-2.5" role="status" aria-live="polite">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-[var(--fg-primary)] tabular-nums">
+                          {deleteProgress.stopping
+                            ? '正在停止剩余任务…'
+                            : `已完成 ${deleteProgress.done} / ${deleteProgress.total}`}
+                        </span>
+                        <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{deletePercent}%</span>
+                      </div>
+                      <ProgressBar value={deletePercent} tone={deleteProgress.stopping ? 'warn' : 'err'} />
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] min-w-0">
+                        <span className="shrink-0 text-[var(--fg-muted)]">当前项：</span>
+                        <span
+                          className="font-mono truncate mp-privacy"
+                          title={privacyMode ? undefined : deleteProgress.currentName}
+                        >
+                          {deleteProgress.currentName || '—'}
+                        </span>
+                      </div>
                     </div>
-                    <ProgressBar value={deletePercent} tone={deleteProgress.stopping ? 'warn' : 'err'} />
-                    <div className="flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] min-w-0">
-                      <span className="shrink-0 text-[var(--fg-muted)]">当前项：</span>
-                      <span
-                        className="font-mono truncate mp-privacy"
-                        title={privacyMode ? undefined : deleteProgress.currentName}
-                      >
-                        {deleteProgress.currentName || '—'}
-                      </span>
-                    </div>
-                  </div>
-                ) : deleteOutcomes ? (
-                  <div className="space-y-2.5">
-                    <div className="mp-well px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-[var(--fg-secondary)] tabular-nums">
-                        成功 <strong className="text-[var(--status-ok)]">{okCount}</strong> 项
-                        {failCount > 0 ? (
-                          <>
-                            {' '}· 失败 <strong className="text-[var(--status-err)]">{failCount}</strong> 项
-                          </>
-                        ) : null}
-                        {cancelledCount > 0 ? (
-                          <>
-                            {' '}· 已停止 <strong className="text-[var(--status-warn)]">{cancelledCount}</strong> 项
-                          </>
-                        ) : null}
-                      </span>
-                      <Badge tone={failCount > 0 ? 'err' : cancelledCount > 0 ? 'warn' : 'ok'}>
-                        共 {deleteOutcomes.length} 项
-                      </Badge>
-                    </div>
-                    <div className="mp-well p-1.5 max-h-56 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
-                      {deleteOutcomes.map((entry, idx) => (
-                        <div key={`${entry.item.path}-${idx}`} className="px-2 py-1.5 flex items-start gap-2 text-xs">
-                          {entry.status === 'ok' ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--status-ok)] shrink-0 mt-0.5" />
-                          ) : entry.status === 'fail' ? (
-                            <XCircle className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0 mt-0.5" />
-                          ) : (
-                            <MinusCircle className="h-3.5 w-3.5 text-[var(--status-warn)] shrink-0 mt-0.5" />
-                          )}
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div
-                              className="font-mono text-[var(--fg-primary)] truncate mp-privacy"
-                              title={privacyMode ? undefined : entry.item.path}
-                            >
-                              {entry.item.name || entry.item.path}
-                            </div>
-                            <div
-                              className={cn(
-                                'text-[11px] break-words',
-                                entry.status === 'ok'
-                                  ? 'text-[var(--fg-muted)]'
-                                  : entry.status === 'fail'
-                                    ? 'text-[var(--status-err)]'
-                                    : 'text-[var(--status-warn)]',
-                              )}
-                            >
-                              {entry.status === 'ok'
-                                ? '已永久删除'
-                                : entry.message || (entry.status === 'fail' ? '删除失败' : '已手动停止')}
+                  ) : deleteOutcomes ? (
+                    <div className="space-y-2.5">
+                      <div className="mp-well px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--fg-secondary)] tabular-nums">
+                          成功 <strong className="text-[var(--status-ok)]">{okCount}</strong> 项
+                          {failCount > 0 ? (
+                            <>
+                              {' '}· 失败 <strong className="text-[var(--status-err)]">{failCount}</strong> 项
+                            </>
+                          ) : null}
+                          {cancelledCount > 0 ? (
+                            <>
+                              {' '}· 已停止 <strong className="text-[var(--status-warn)]">{cancelledCount}</strong> 项
+                            </>
+                          ) : null}
+                        </span>
+                        <Badge tone={failCount > 0 ? 'err' : cancelledCount > 0 ? 'warn' : 'ok'}>
+                          共 {deleteOutcomes.length} 项
+                        </Badge>
+                      </div>
+                      <div className="mp-well p-1.5 max-h-56 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
+                        {deleteOutcomes.map((entry, idx) => (
+                          <div key={`${entry.item.path}-${idx}`} className="px-2 py-1.5 flex items-start gap-2 text-xs">
+                            {entry.status === 'ok' ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-[var(--status-ok)] shrink-0 mt-0.5" />
+                            ) : entry.status === 'fail' ? (
+                              <XCircle className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0 mt-0.5" />
+                            ) : (
+                              <MinusCircle className="h-3.5 w-3.5 text-[var(--status-warn)] shrink-0 mt-0.5" />
+                            )}
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div
+                                className="font-mono text-[var(--fg-primary)] truncate mp-privacy"
+                                title={privacyMode ? undefined : entry.item.path}
+                              >
+                                {entry.item.name || entry.item.path}
+                              </div>
+                              <div
+                                className={cn(
+                                  'text-[11px] break-words',
+                                  entry.status === 'ok'
+                                    ? 'text-[var(--fg-muted)]'
+                                    : entry.status === 'fail'
+                                      ? 'text-[var(--status-err)]'
+                                      : 'text-[var(--status-warn)]',
+                                )}
+                              >
+                                {entry.status === 'ok'
+                                  ? '已永久删除'
+                                  : entry.message || (entry.status === 'fail' ? '删除失败' : '已手动停止')}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div>
-                      <p className="text-xs font-medium text-[var(--fg-secondary)] mb-1.5">将会影响</p>
-                      <ul aria-label="影响范围" className="space-y-1 text-[13px] leading-5 text-[var(--fg-primary)]">
-                        <li className="flex items-start gap-2">
-                          <span aria-hidden="true" className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-err)]" />
-                          <span className="min-w-0">
-                            目标存储：{storageLabel}（共 {deleteTargets.length} 项），删除后不可恢复
-                          </span>
-                        </li>
-                        {dirCount > 0 && (
-                          <li className="flex items-start gap-2">
-                            <span aria-hidden="true" className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-err)]" />
-                            <span className="min-w-0">
-                              包含 {dirCount} 个文件夹，其下全部子目录与文件将被一并永久清除
-                            </span>
-                          </li>
-                        )}
-                        {previewPaths && (
-                          <li className="flex items-start gap-2">
-                            <span aria-hidden="true" className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-err)]" />
-                            <span className="min-w-0 text-xs break-all">
-                              <span className="font-mono mp-privacy">{previewPaths}</span>
-                              {deleteTargets.length > 3 ? (
-                                <span className="tabular-nums">{` 等 ${deleteTargets.length} 项`}</span>
-                              ) : (
-                                ''
-                              )}
-                            </span>
-                          </li>
-                        )}
-                      </ul>
-                    </div>
-
-                    {needPhrase && (
-                      <div>
-                        <label htmlFor={`${idPrefix}-delete-confirm`} className="block text-xs text-[var(--fg-secondary)] mb-1.5">
-                          输入 <span className="font-mono font-semibold text-[var(--fg-primary)] select-all">删除</span> 以确认
-                        </label>
-                        <Input
-                          id={`${idPrefix}-delete-confirm`}
-                          value={deleteConfirmTyped}
-                          autoComplete="off"
-                          spellCheck={false}
-                          onChange={e => setDeleteConfirmTyped(e.target.value)}
-                          onKeyDown={e => {
-                            if (e.key === 'Enter' && phraseOk) {
-                              e.preventDefault()
-                              void handleConfirmDelete()
-                            }
-                          }}
-                        />
+                        ))}
                       </div>
-                    )}
-                  </>
-                )}
-              </DialogBody>
+                    </div>
+                  ) : (
+                    <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] break-all">
+                      <span className="font-mono text-[var(--fg-primary)] mp-privacy">{previewPaths}</span>
+                      {deleteTargets.length > 3 ? (
+                        <span className="tabular-nums">{` 等 ${deleteTargets.length} 项`}</span>
+                      ) : null}
+                    </div>
+                  )}
+                </DialogBody>
+              )}
 
               <DialogFooter>
                 {deleteRunning ? (
@@ -2649,12 +2622,7 @@ export default function FilesPage() {
                     <Button variant="ghost" size="sm" onClick={closeDeleteDialog}>
                       取消
                     </Button>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      disabled={!phraseOk}
-                      onClick={() => void handleConfirmDelete()}
-                    >
+                    <Button variant="danger" size="sm" onClick={() => void handleConfirmDelete()}>
                       {confirmBtnLabel}
                     </Button>
                   </>

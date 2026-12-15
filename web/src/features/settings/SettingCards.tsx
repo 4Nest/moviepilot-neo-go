@@ -39,6 +39,8 @@ import {
   Switch,
   cn,
 } from '@/design-system'
+import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
+import { useUIStore } from '@/stores/uiStore'
 import {
   DOWNLOADER_TYPE_META,
   MEDIASERVER_TYPE_META,
@@ -666,7 +668,7 @@ export function StorageCard({
             meta.toneClass,
           )}
         >
-          {typeKey === 'u115' || typeKey === 'alipan' ? (
+          {typeKey === 'u115' || typeKey === 'u139' || typeKey === 'alipan' ? (
             <Cloud className="h-3.5 w-3.5 mb-0.5" />
           ) : (
             <HardDrive className="h-3.5 w-3.5 mb-0.5" />
@@ -706,14 +708,14 @@ export function StorageCard({
           <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
             {total > 0 ? (
               <span className="tabular-nums text-[var(--fg-secondary)] truncate">
-                {typeKey === 'u115' && account?.user_name ? <span className="mp-privacy">{account.user_name}</span> : null}
-                {typeKey === 'u115' && account?.user_name ? ' · ' : ''}
+                {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? <span className="mp-privacy">{account.user_name}</span> : null}
+                {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? ' · ' : ''}
                 {formatBytes(used)} / {formatBytes(total)} · {pct}%
               </span>
             ) : (
               <>
-                <span className={cn('shrink-0', typeKey === 'u115' && account?.user_name && 'mp-privacy')}>
-                  {typeKey === 'u115' && account?.user_name ? account.user_name : meta.label}
+                <span className={cn('shrink-0', (typeKey === 'u115' || typeKey === 'u139') && account?.user_name && 'mp-privacy')}>
+                  {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? account.user_name : meta.label}
                 </span>
                 <span>·</span>
                 <span className={cn('truncate text-[11px] mp-privacy', pathHint && 'font-mono')}>
@@ -1039,17 +1041,29 @@ export function DirectoryCard({
   onDelete: () => void
 }) {
   const uid = useId()
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [expanded, setExpanded] = useState(defaultExpanded)
   const [draft, setDraft] = useState<TransferDirectoryConf>(() => structuredClone(directory))
   const [submitting, setSubmitting] = useState(false)
+  const [pathPickerField, setPathPickerField] = useState<'download_path' | 'library_path' | 'strm_output_dir' | null>(null)
   const onDirtyChangeRef = useRef(onDirtyChange)
   onDirtyChangeRef.current = onDirtyChange
+  const prevDirectoryJsonRef = useRef(JSON.stringify(directory))
+
+  const isDirty = JSON.stringify(draft) !== JSON.stringify(directory)
+  const isDirtyRef = useRef(isDirty)
+  isDirtyRef.current = isDirty
 
   useEffect(() => {
-    if (!expanded) {
-      setDraft(structuredClone(directory))
+    const nextJson = JSON.stringify(directory)
+    if (nextJson !== prevDirectoryJsonRef.current) {
+      prevDirectoryJsonRef.current = nextJson
+      // 仅在外部持久化数据更新且当前无未保存草稿时同步，收起面板绝不静默丢稿
+      if (!isDirtyRef.current) {
+        setDraft(structuredClone(directory))
+      }
     }
-  }, [directory, expanded])
+  }, [directory])
 
   useEffect(() => {
     if (resetVersion > 0) {
@@ -1057,8 +1071,6 @@ export function DirectoryCard({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetVersion])
-
-  const isDirty = JSON.stringify(draft) !== JSON.stringify(directory)
 
   useEffect(() => {
     onDirtyChangeRef.current?.(isDirty, draft)
@@ -1076,6 +1088,7 @@ export function DirectoryCard({
     : [
         { name: '本地存储', type: 'local' },
         { name: '115 网盘', type: 'u115' },
+        { name: '中国移动云盘', type: 'u139' },
       ]
   ).map(st => ({
     value: st.type,
@@ -1200,7 +1213,7 @@ export function DirectoryCard({
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] shrink-0">
             {resolveStorageName(draft.storage)}
           </span>
-          <span className="font-mono text-xs text-[var(--fg-primary)] truncate" title={draft.download_path}>
+          <span className="font-mono text-xs text-[var(--fg-primary)] truncate mp-privacy" title={privacyMode ? undefined : draft.download_path}>
             {draft.download_path || '/downloads'}
           </span>
           {draft.monitor_type && (
@@ -1209,7 +1222,7 @@ export function DirectoryCard({
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] shrink-0">
                 {resolveStorageName(draft.library_storage)}
               </span>
-              <span className="font-mono text-xs text-[var(--fg-primary)] truncate" title={draft.library_path}>
+              <span className="font-mono text-xs text-[var(--fg-primary)] truncate mp-privacy" title={privacyMode ? undefined : draft.library_path}>
                 {draft.library_path || '/media'}
               </span>
             </>
@@ -1339,13 +1352,25 @@ export function DirectoryCard({
                 </div>
                 <div className="sm:col-span-2">
                   <Label htmlFor={`dir-${index}-src-path`}>源目录路径</Label>
-                  <Input
-                    id={`dir-${index}-src-path`}
-                    value={draft.download_path || ''}
-                    onChange={e => updateDraft('download_path', e.target.value)}
-                    placeholder="/downloads"
-                    className="font-mono text-xs"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id={`dir-${index}-src-path`}
+                      value={draft.download_path || ''}
+                      onChange={e => updateDraft('download_path', e.target.value)}
+                      placeholder="/downloads"
+                      className="font-mono text-xs flex-1 mp-privacy"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="icon"
+                      aria-label="浏览选择源目录路径"
+                      title="浏览选择源目录路径"
+                      onClick={() => setPathPickerField('download_path')}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                    </Button>
+                  </div>
                 </div>
                 <div>
                   <Label htmlFor={`${uid}-transfer-type`}>整理方式</Label>
@@ -1405,24 +1430,48 @@ export function DirectoryCard({
                 </div>
                 <div className="sm:col-span-2">
                   <Label htmlFor={`dir-${index}-dest-path`}>目标媒体库路径</Label>
-                  <Input
-                    id={`dir-${index}-dest-path`}
-                    value={draft.library_path || ''}
-                    onChange={e => updateDraft('library_path', e.target.value)}
-                    placeholder="/media"
-                    className="font-mono text-xs"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id={`dir-${index}-dest-path`}
+                      value={draft.library_path || ''}
+                      onChange={e => updateDraft('library_path', e.target.value)}
+                      placeholder="/media"
+                      className="font-mono text-xs flex-1 mp-privacy"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="icon"
+                      aria-label="浏览选择目标媒体库路径"
+                      title="浏览选择目标媒体库路径"
+                      onClick={() => setPathPickerField('library_path')}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                    </Button>
+                  </div>
                 </div>
-                {draft.library_storage === 'u115' && (
+                {(draft.library_storage === 'u115' || draft.library_storage === 'u139') && (
                   <div className="sm:col-span-2">
                     <Label htmlFor={`dir-${index}-strm-dir`}>联动 STRM 输出目录</Label>
-                    <Input
-                      id={`dir-${index}-strm-dir`}
-                      value={draft.strm_output_dir || ''}
-                      onChange={e => updateDraft('strm_output_dir', e.target.value)}
-                      placeholder="/media/strm"
-                      className="font-mono text-xs"
-                    />
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        id={`dir-${index}-strm-dir`}
+                        value={draft.strm_output_dir || ''}
+                        onChange={e => updateDraft('strm_output_dir', e.target.value)}
+                        placeholder="/media/strm"
+                        className="font-mono text-xs flex-1 mp-privacy"
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon"
+                        aria-label="浏览选择联动 STRM 输出目录"
+                        title="浏览选择联动 STRM 输出目录"
+                        onClick={() => setPathPickerField('strm_output_dir')}
+                      >
+                        <FolderOpen className="h-4 w-4" />
+                      </Button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1484,6 +1533,61 @@ export function DirectoryCard({
             </Button>
           </div>
         </div>
+      )}
+
+      {pathPickerField !== null && (
+        <StoragePathPickerDialog
+          open
+          onOpenChange={open => {
+            if (!open) setPathPickerField(null)
+          }}
+          storage={
+            pathPickerField === 'strm_output_dir'
+              ? 'local'
+              : pathPickerField === 'download_path'
+                ? draft.storage || 'local'
+                : draft.library_storage || 'local'
+          }
+          initialPath={
+            pathPickerField === 'download_path'
+              ? draft.download_path || '/'
+              : pathPickerField === 'library_path'
+                ? draft.library_path || '/'
+                : draft.strm_output_dir || '/media/strm'
+          }
+          storageOptions={
+            pathPickerField === 'strm_output_dir'
+              ? [{ value: 'local', label: '本地存储 (local)' }]
+              : storageOptions
+          }
+          title={
+            pathPickerField === 'download_path'
+              ? '选择源目录路径'
+              : pathPickerField === 'library_path'
+                ? '选择目标媒体库路径'
+                : '选择联动 STRM 输出目录'
+          }
+          description={
+            pathPickerField === 'strm_output_dir'
+              ? '选择本地 STRM 文件生成目录，单击选中文件夹，双击进入下级目录。'
+              : '浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。'
+          }
+          allowClear={false}
+          onSelect={({ storage: pickedStorage, path: pickedPath }) => {
+            if (pathPickerField === 'download_path') {
+              setDraft(prev => ({ ...prev, storage: pickedStorage || prev.storage, download_path: pickedPath }))
+            } else if (pathPickerField === 'library_path') {
+              setDraft(prev => ({
+                ...prev,
+                library_storage: pickedStorage || prev.library_storage,
+                library_path: pickedPath,
+              }))
+            } else {
+              setDraft(prev => ({ ...prev, strm_output_dir: pickedPath }))
+            }
+            setPathPickerField(null)
+          }}
+        />
       )}
     </div>
   )

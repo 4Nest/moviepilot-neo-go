@@ -258,15 +258,19 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 	}))
 	defer qbSrv.Close()
 
-	// 6. 组装完整测试 Server
+	// 6. 组装完整测试 Server（将 ConfigDir 与测试媒体目录隔离，符合真实 /config 与 /media 部署边界）
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	boot := &config.BootstrapConfig{
 		ProjectName:                      "MoviePilot",
 		Host:                             "127.0.0.1",
 		Port:                             3802,
-		ConfigDir:                        tmpDir,
-		LogDir:                           filepath.Join(tmpDir, "logs"),
+		ConfigDir:                        cfgDir,
+		LogDir:                           filepath.Join(cfgDir, "logs"),
 		DBType:                           "sqlite",
-		DBSQLitePath:                     filepath.Join(tmpDir, "user.db"),
+		DBSQLitePath:                     filepath.Join(cfgDir, "user.db"),
 		DBWALEnable:                      true,
 		SecretKey:                        "legacy_parity_secret_key_001",
 		ResourceSecretKey:                "legacy_parity_res_secret_001",
@@ -711,11 +715,20 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 
 	// ==================== 测试 5：顶栏 3 大系统工具（NetTest / ModuleTest / CacheStats&Clear） ====================
 	t.Run("SystemToolsNetTestModuleTestCache", func(t *testing.T) {
-		// 5a. NetTest targets & probe
+		// 5a. NetTest targets & probe（未配置的回环 URL 应被 SSRF 拦截；已配置的内部目标允许正常探活）
 		resp, body := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/system/nettest/targets", adminTok, nil)
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"tmdb_api"`) || !strings.Contains(string(body), `"mediaserver:Emby-Main"`) {
 			t.Fatalf("GET /system/nettest/targets 异常: status=%d body=%s", resp.StatusCode, string(body))
 		}
+		resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/system/nettest?url="+url.QueryEscape(remoteSrv.URL+"/health-ok"), adminTok, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"success":false`) {
+			t.Fatalf("GET /system/nettest 未配置回环地址应被 SSRF 拦截: status=%d body=%s", resp.StatusCode, string(body))
+		}
+		// 将测试目标注册为已配置下载器主机后，允许探活 200 与 503
+		_ = database.SetConfig(ctx, "Downloaders", []map[string]any{
+			{"name": "qB-Main", "type": "qbittorrent", "config": map[string]any{"host": qbSrv.URL}},
+			{"name": "RemoteProbe", "type": "qbittorrent", "config": map[string]any{"host": remoteSrv.URL}},
+		})
 		resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/system/nettest?url="+url.QueryEscape(remoteSrv.URL+"/health-ok"), adminTok, nil)
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"success":true`) || !strings.Contains(string(body), `"status_code":200`) {
 			t.Fatalf("GET /system/nettest 探活正常地址失败: status=%d body=%s", resp.StatusCode, string(body))

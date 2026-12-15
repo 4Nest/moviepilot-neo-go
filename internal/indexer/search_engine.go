@@ -268,6 +268,9 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		keywords = []string{""}
 	}
 	if len(req.Sites) == 0 {
+		if e.logger != nil {
+			e.logger.WarnContext(ctx, "多站聚合搜索跳过：没有可用的搜索站点", "keywords", strings.Join(keywords, ", "))
+		}
 		emit(SearchSSEEvent{Event: SSEEventDone, Progress: 100, Total: 0, Text: "没有可用的搜索站点"})
 		return nil
 	}
@@ -289,6 +292,9 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		failedSites    int
 		skippedSites   int
 		siteSummaries  []string
+		circuitSkipped []string
+		rateSkipped    []string
+		siteSummary    = make(map[string]string, totalSites)
 	)
 
 	flushLocked := func(force bool) {
@@ -392,11 +398,23 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			case outcome.skippedReason != "":
 				skippedSites++
 				siteSummaries = append(siteSummaries, fmt.Sprintf("%s(跳过:%s)", outcome.siteName, outcome.skippedReason))
+				switch outcome.skippedReason {
+				case "circuit_open":
+					circuitSkipped = append(circuitSkipped, outcome.siteName)
+					siteSummary[outcome.siteName] = "跳过:熔断"
+				case "rate_limited":
+					rateSkipped = append(rateSkipped, outcome.siteName)
+					siteSummary[outcome.siteName] = "跳过:流控"
+				default:
+					siteSummary[outcome.siteName] = "跳过:" + outcome.skippedReason
+				}
 			case outcome.errMsg != "" && outcome.rawCount == 0 && len(outcome.items) == 0:
 				failedSites++
 				siteSummaries = append(siteSummaries, fmt.Sprintf("%s(失败:%dms)", outcome.siteName, outcome.elapsedMs))
+				siteSummary[outcome.siteName] = "失败"
 			default:
 				succeededSites++
+				siteSummary[outcome.siteName] = fmt.Sprintf("原始%d/保留%d", outcome.rawCount, len(outcome.items))
 				if outcome.rawCount > 0 || len(outcome.items) > 0 {
 					siteSummaries = append(siteSummaries, fmt.Sprintf("%s(%d/%d,%dms)", outcome.siteName, len(outcome.items), outcome.rawCount, outcome.elapsedMs))
 				}
@@ -496,9 +514,17 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			passedCount = 0
 		}
 		sort.Strings(siteSummaries)
+		sort.Strings(circuitSkipped)
+		sort.Strings(rateSkipped)
 		kwText := strings.Join(keywords, ", ")
 		msg := fmt.Sprintf("多站聚合搜索完成：保留 %d 条（通过过滤 %d / 原始 %d / 规则淘汰 %d / 重复跳过 %d，成功 %d/%d 站）",
 			len(finalItems), passedCount, rawTotal, l1Rejected+relFiltered, dupSkipped, succeededSites, totalSites)
+		if len(circuitSkipped) > 0 {
+			msg += fmt.Sprintf("，熔断跳过 %d 站[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ","))
+		}
+		if len(rateSkipped) > 0 {
+			msg += fmt.Sprintf("，流控跳过 %d 站[%s]", len(rateSkipped), strings.Join(rateSkipped, ","))
+		}
 		attrs := []any{
 			"keywords", kwText,
 			"count", len(finalItems),
@@ -513,10 +539,19 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			"skipped", skippedSites,
 			"span_ms", elapsedMs,
 		}
+		if len(siteSummary) > 0 {
+			attrs = append(attrs, "site_summary", siteSummary)
+		}
+		if len(circuitSkipped) > 0 {
+			attrs = append(attrs, "circuit_skipped", circuitSkipped)
+		}
+		if len(rateSkipped) > 0 {
+			attrs = append(attrs, "rate_skipped", rateSkipped)
+		}
 		if len(siteSummaries) > 0 {
 			attrs = append(attrs, "site_details", siteSummaries)
 		}
-		if failedSites > 0 && len(finalItems) == 0 {
+		if (failedSites > 0 || skippedSites == totalSites) && len(finalItems) == 0 {
 			e.logger.WarnContext(ctx, msg, attrs...)
 		} else {
 			e.logger.InfoContext(ctx, msg, attrs...)

@@ -101,6 +101,7 @@ func TestTelegramRichMultipartCoverUploadAndCustomRichHTML(t *testing.T) {
 		DefaultChatID:      "555001",
 		APIBaseURL:         tgSrv.URL,
 		RichMessageEnabled: true,
+		AllowPrivateCover:  true,
 		HTTPClient:         tgSrv.Client(),
 	})
 
@@ -182,6 +183,7 @@ func TestTelegramThreeLayerFallbackAndRateLimitProtection(t *testing.T) {
 			DefaultChatID:      "222",
 			APIBaseURL:         srv.URL,
 			RichMessageEnabled: true,
+			AllowPrivateCover:  true,
 			HTTPClient:         srv.Client(),
 		})
 		id, err := tg.Send(ctx, domain.NotificationMessage{
@@ -325,6 +327,7 @@ func TestTelegramForcePlainAndSendPhotoWithOverflowAndFallback(t *testing.T) {
 			DefaultChatID:      "222",
 			APIBaseURL:         srv.URL,
 			RichMessageEnabled: true,
+			AllowPrivateCover:  true,
 			HTTPClient:         srv.Client(),
 		})
 		longBody := strings.Repeat("这是一段较长的电影简介内容行用于验证超过1024字符的分段。\n", 45)
@@ -376,6 +379,7 @@ func TestTelegramForcePlainAndSendPhotoWithOverflowAndFallback(t *testing.T) {
 			DefaultChatID:      "222",
 			APIBaseURL:         srv.URL,
 			RichMessageEnabled: false,
+			AllowPrivateCover:  true,
 			HTTPClient:         srv.Client(),
 		})
 		id, err := tg.Send(ctx, domain.NotificationMessage{

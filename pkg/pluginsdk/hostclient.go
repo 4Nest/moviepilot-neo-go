@@ -23,9 +23,10 @@ var ErrForbidden = errors.New("宿主拒绝访问：插件未声明所需权限�
 // HostClient 封装插件通过 Unix Domain Socket + Scoped Token 访问宿主 /host/v1/* 受权能力的客户端。
 // 插件进程严禁直接连接 SQLite / PostgreSQL，必须经由本客户端调用受权 API。
 type HostClient struct {
-	socketPath string
-	token      string
-	httpClient *http.Client
+	socketPath   string
+	token        string
+	httpClient   *http.Client
+	streamClient *http.Client // 流式大文件读取专用客户端：不设固定整请求 Timeout，由调用方 ctx 全权控制
 }
 
 // NewHostClient 构造基于 Unix Domain Socket 的受权宿主客户端。
@@ -45,6 +46,10 @@ func NewHostClient(socketPath, token string) *HostClient {
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   35 * time.Second,
+		},
+		streamClient: &http.Client{
+			Transport: transport,
+			Timeout:   0,
 		},
 	}
 }
@@ -461,7 +466,11 @@ func (c *HostClient) ReadStorageStream(ctx context.Context, storage, filePath, p
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	resp, err := c.httpClient.Do(req)
+	client := c.streamClient
+	if client == nil {
+		client = c.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("读取存储流失败: %w", err)
 	}
@@ -602,4 +611,58 @@ func (c *HostClient) CallPlugin(ctx context.Context, targetPluginID, action stri
 		headers[HeaderCallDepth] = strconv.Itoa(depth)
 	}
 	return c.doJSONWithHeaders(ctx, http.MethodPost, path, headers, reqBody, respOut)
+}
+
+// SetSubscribeState 批量暂停或恢复指定订阅（state 为 "R" 或 "S"）。
+func (c *HostClient) SetSubscribeState(ctx context.Context, req SetSubscribeStateRequest) (*SetSubscribeStateResponse, error) {
+	var out SetSubscribeStateResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/state", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RemoveSubscribes 按订阅 ID 批量取消订阅。
+func (c *HostClient) RemoveSubscribes(ctx context.Context, ids []int64) (*RemoveSubscribesResponse, error) {
+	var out RemoveSubscribesResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/remove", RemoveSubscribesRequest{IDs: ids}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CheckMediaLibraryExists 查询指定电影或剧集季在媒体库中的存在与完整度。
+func (c *HostClient) CheckMediaLibraryExists(ctx context.Context, req MediaLibraryExistsRequest) (*MediaLibraryExistsResponse, error) {
+	var out MediaLibraryExistsResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/mediaserver/exists", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetMetadataOptions 获取宿主过滤规则组、下载器名称、存储枚举及代理启用状态（不含任何凭据）。
+func (c *HostClient) GetMetadataOptions(ctx context.Context) (*MetadataOptionsResponse, error) {
+	var out MetadataOptionsResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/metadata/options", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SearchMedia 复用宿主元数据聚合器按来源/外部 ID/关键词检索标准化影视信息。
+func (c *HostClient) SearchMedia(ctx context.Context, req MediaSearchRequest) (*MediaSearchResponse, error) {
+	var out MediaSearchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/metadata/search", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// NetFetch 委托宿主代发受 SSRF 防护保护的外网 HTTP GET/POST 请求（可选走宿主全局代理，代理凭据永不出宿主）。
+func (c *HostClient) NetFetch(ctx context.Context, req NetFetchRequest) (*NetFetchResponse, error) {
+	var out NetFetchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/net/fetch", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

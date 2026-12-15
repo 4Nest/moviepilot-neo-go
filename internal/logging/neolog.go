@@ -895,17 +895,70 @@ func (m *Manager) ingestRecord(ctx context.Context, scope string, level slog.Lev
 	}
 
 	// Burst Guard 5s 窗口突发重复折叠检查
-	templateKey := msg
-	if fields != nil {
-		if tk, ok := fields["template_key"].(string); ok && tk != "" {
-			templateKey = tk
-		}
-	}
+	templateKey := buildBurstTemplateKey(msg, lvlStr, fields)
 	if !m.checkBurstGuard(scope, lvlStr, templateKey, now, rec) {
 		return
 	}
 
 	m.dispatchRecord(rec)
+}
+
+const maxBurstBuckets = 4096
+
+// burstEntityKeys 定义在 INFO 级别下用于区分同批不同业务实体的结构化字段键，
+// 避免 Burst Guard 将同批推送不同种子、执行不同节点或整理不同文件的正常明细误折叠。
+var burstEntityKeys = []string{
+	"hash",
+	"title",
+	"torrent",
+	"src",
+	"sub_id",
+	"node_id",
+	"site",
+	"transfer_id",
+	"pick_code",
+}
+
+func buildBurstTemplateKey(msg, lvlStr string, fields map[string]any) string {
+	if len(fields) == 0 {
+		return msg
+	}
+	if tk, ok := fields["template_key"].(string); ok && tk != "" {
+		return tk
+	}
+	// 仅对未显式传 template_key 且级别为 INFO 的带实体日志纳入业务区分标识；
+	// WARN/ERROR 保持按消息模板折叠，维持高频告警风暴防护能力。
+	if lvlStr != "INFO" {
+		return msg
+	}
+	var sb strings.Builder
+	for _, k := range burstEntityKeys {
+		v, ok := fields[k]
+		if !ok || v == nil {
+			continue
+		}
+		vs := strings.TrimSpace(fmt.Sprint(v))
+		if vs == "" {
+			continue
+		}
+		if len(vs) > 128 {
+			vs = vs[:128]
+		}
+		if sb.Len() == 0 {
+			sb.Grow(len(msg) + 64)
+			sb.WriteString(msg)
+			sb.WriteByte('\x00')
+		} else {
+			sb.WriteByte('|')
+		}
+		sb.WriteString(k)
+		sb.WriteByte('=')
+		sb.WriteString(vs)
+	}
+	if sb.Len() == 0 {
+		return msg
+	}
+	return sb.String()
 }
 
 // checkBurstGuard 判断该事件是否放行。同 (scope, level, template_key) 在 5s 窗内超过 10 条自动折叠。
@@ -918,10 +971,20 @@ func (m *Manager) checkBurstGuard(scope, lvlStr, templateKey string, now time.Ti
 	m.burstMu.Lock()
 	b, ok := m.bursts[key]
 	if !ok {
-		m.bursts[key] = &burstBucket{
-			windowStart: now,
-			count:       1,
-			lastRec:     rec,
+		if len(m.bursts) >= maxBurstBuckets {
+			// 桶数量达上限时顺带清理已过期且无抑制计数的空桶，避免海量不同实体 INFO 撑大内存
+			for bk, bv := range m.bursts {
+				if bv.suppressed == 0 && now.Sub(bv.windowStart) >= m.cfg.BurstWindow {
+					delete(m.bursts, bk)
+				}
+			}
+		}
+		if len(m.bursts) < maxBurstBuckets {
+			m.bursts[key] = &burstBucket{
+				windowStart: now,
+				count:       1,
+				lastRec:     rec,
+			}
 		}
 	} else if now.Sub(b.windowStart) >= m.cfg.BurstWindow {
 		// 旧窗口到期：若有被抑制计数则冲刷一条折叠汇总
@@ -1004,12 +1067,12 @@ func (m *Manager) dispatchRecord(rec domain.LogRecord) {
 	m.broadcast(targets, rec)
 }
 
-// targetScopesFor 实现计划 10.1 的精准隔离与高频降噪镜像规则：
+// targetScopesFor 实现多域精准隔离与高频降噪镜像规则：
 // - 本板块必写入
 // - plugin:<id> 同时汇总进 plugin 板块
 // - DEBUG 级别日志仅留本板块（不镜像进 all，防排查或空转巡检刷屏全局摘要）
-// - metadata 与 mediaproxy 仅将 WARN/ERROR 镜像进 all，彻底防刷屏
-// - 其他板块 INFO/WARN/ERROR 默认镜像进 all
+// - metadata 仅将 WARN/ERROR 镜像进 all，避免元数据常规刮削淹没全局摘要
+// - mediaproxy、plugin / plugin:* 及其他业务/系统板块的 INFO/WARN/ERROR 默认镜像进 all
 // - 非插件全局 ERROR 镜像进 system
 func (m *Manager) targetScopesFor(rec domain.LogRecord) []string {
 	seen := make(map[string]bool, 4)
@@ -1033,19 +1096,15 @@ func (m *Manager) targetScopesFor(rec domain.LogRecord) []string {
 	switch rec.Scope {
 	case domain.ScopeAll:
 		// 已添加
-	case domain.ScopeMetadata, domain.ScopeMediaProxy:
+	case domain.ScopeMetadata:
 		// 高频降噪：仅 WARN/ERROR 镜像进 all
 		if isWarnOrErr {
 			add(domain.ScopeAll)
 		}
 	default:
-		if isDebug {
+		if !isDebug {
+			// mediaproxy、plugin / plugin:* 及其他核心板块的 INFO/WARN/ERROR 均镜像进 all；
 			// DEBUG 仅留本板块，绝不污染全局摘要 all
-		} else if isPluginScope {
-			if isWarnOrErr {
-				add(domain.ScopeAll)
-			}
-		} else {
 			add(domain.ScopeAll)
 		}
 	}

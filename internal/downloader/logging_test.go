@@ -11,9 +11,10 @@ import (
 )
 
 type stubDriver struct {
-	name    string
-	pingErr error
-	addErr  error
+	name       string
+	pingErr    error
+	addErr     error
+	setTagsErr error
 }
 
 func (d *stubDriver) Name() string { return d.name }
@@ -36,7 +37,9 @@ func (d *stubDriver) StopTorrents(context.Context, []string) error  { return nil
 func (d *stubDriver) RemoveTorrents(_ context.Context, hashes []string, _ bool) (*DeleteResult, error) {
 	return &DeleteResult{DeletedCount: len(hashes), RemovedDirs: 1}, nil
 }
-func (d *stubDriver) SetTorrentTags(context.Context, []string, []string, bool) error { return nil }
+func (d *stubDriver) SetTorrentTags(context.Context, []string, []string, bool) error {
+	return d.setTagsErr
+}
 func (d *stubDriver) SetTorrentCategory(context.Context, []string, string) error     { return nil }
 func (d *stubDriver) SetSpeedLimit(context.Context, SpeedLimit) error                { return nil }
 func (d *stubDriver) GetTransferStats(context.Context) (*TransferStats, error)       { return &TransferStats{}, nil }
@@ -71,11 +74,25 @@ func TestDownloaderStructuredLoggingAndSecretSafety(t *testing.T) {
 	_ = drv.StopTorrents(ctx, []string{"0123456789abcdef0123456789abcdef01234567"})
 	_, _ = drv.RemoveTorrents(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, true)
 
-	// AddTorrent 成功应留 DEBUG 不刷 INFO（由上层业务统一打带站点信息的 INFO）
-	_, _ = drv.AddTorrent(ctx, AddOptions{FileName: "Movie.torrent", Cookie: "UID=secret_cookie_val"})
+	// AddTorrent 成功应提级为 INFO，带上标题/hash/保存路径/标签且绝不泄露 Cookie
+	_, _ = drv.AddTorrent(ctx, AddOptions{
+		FileName: "Movie.torrent",
+		SavePath: "/downloads/movies",
+		Category: "电影",
+		Tags:     []string{"MOVIEPILOT", "PT"},
+		Cookie:   "UID=secret_cookie_val",
+	})
+	dlLimit := int64(2048)
+	ulLimit := int64(512)
+	_ = drv.SetSpeedLimit(ctx, SpeedLimit{DownloadKBps: &dlLimit, UploadKBps: &ulLimit})
+	_ = drv.SetTorrentTags(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, []string{"已整理"}, true)
+	_ = drv.SetTorrentCategory(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, "剧集")
 
-	res, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 20})
-	var hasAuthWarn, hasStart, hasStop, hasDelete bool
+	drvRaw.setTagsErr = &DriverError{Driver: TypeQBittorrent, Message: "连接失败", StatusCode: http.StatusBadGateway}
+	_ = drv.SetTorrentTags(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, []string{"失败标签"}, false)
+
+	res, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 30})
+	var hasAuthWarn, hasAdd, hasStart, hasStop, hasDelete, hasSpeed, hasTagsInfo, hasTagsWarn, hasCategory bool
 	for _, rec := range res.Items {
 		if strings.Contains(rec.Message, "super_secret_qb_password") || strings.Contains(rec.Message, "secret_cookie_val") {
 			t.Fatalf("下载器日志发生敏感信息泄露: %+v", rec)
@@ -86,17 +103,38 @@ func TestDownloaderStructuredLoggingAndSecretSafety(t *testing.T) {
 		if rec.Level == "WARN" && rec.Fields["reason"] == "auth_failed" {
 			hasAuthWarn = true
 		}
+		if rec.Level == "INFO" && rec.Fields["action"] == "add" &&
+			rec.Fields["title"] == "TestMovie" &&
+			rec.Fields["save_path"] == "/downloads/movies" &&
+			rec.Fields["tags"] == "MOVIEPILOT,PT" &&
+			rec.Fields["hash"] == "0123456789abcdef0123456789abcdef01234567" {
+			hasAdd = true
+		}
 		if rec.Level == "INFO" && rec.Fields["action"] == "start" {
 			hasStart = true
 		}
 		if rec.Level == "INFO" && rec.Fields["action"] == "stop" {
 			hasStop = true
 		}
-		if rec.Level == "INFO" && rec.Fields["action"] == "delete" {
+		if rec.Level == "INFO" && rec.Fields["action"] == "delete" && rec.Fields["delete_files"] == true {
 			hasDelete = true
 		}
+		if rec.Level == "INFO" && rec.Fields["action"] == "speed_limit" &&
+			rec.Fields["download_kbps"] != nil && rec.Fields["upload_kbps"] != nil {
+			hasSpeed = true
+		}
+		if rec.Level == "INFO" && rec.Fields["action"] == "set_tags" && rec.Fields["tags"] == "已整理" {
+			hasTagsInfo = true
+		}
+		if rec.Level == "WARN" && rec.Fields["action"] == "set_tags" && rec.Fields["reason"] == "connect_failed" {
+			hasTagsWarn = true
+		}
+		if rec.Level == "INFO" && rec.Fields["action"] == "set_category" && rec.Fields["category"] == "剧集" {
+			hasCategory = true
+		}
 	}
-	if !hasAuthWarn || !hasStart || !hasStop || !hasDelete {
-		t.Fatalf("下载器日志覆盖不足: auth=%v start=%v stop=%v delete=%v items=%+v", hasAuthWarn, hasStart, hasStop, hasDelete, res.Items)
+	if !hasAuthWarn || !hasAdd || !hasStart || !hasStop || !hasDelete || !hasSpeed || !hasTagsInfo || !hasTagsWarn || !hasCategory {
+		t.Fatalf("下载器日志覆盖不足: auth=%v add=%v start=%v stop=%v delete=%v speed=%v tagsInfo=%v tagsWarn=%v cat=%v items=%+v",
+			hasAuthWarn, hasAdd, hasStart, hasStop, hasDelete, hasSpeed, hasTagsInfo, hasTagsWarn, hasCategory, res.Items)
 	}
 }

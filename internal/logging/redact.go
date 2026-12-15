@@ -13,8 +13,10 @@ var (
 	reBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}`)
 	// 匹配 Header / Key-Value 形式的凭据字段（含 Cookie / UID / CID / SEID / KID / passkey / api_key / X-Emby-Token 等）
 	reHeaderOrKV = regexp.MustCompile(`(?i)\b(X-API-KEY|X-Emby-Token|api_key|apikey|passkey|password|passwd|secret_key|secret|access_token|refresh_token|authorization|cookie|set-cookie|UID|CID|SEID|KID)\s*([:=])\s*([^\s;,\]"']{3,})`)
-	// 匹配 URL Query 参数中的敏感签名与密钥（含 115 直链 sign= / k= / t= / OSS Signature= / token= / apikey=）
-	reURLQuerySecret = regexp.MustCompile(`(?i)([?&](?:sign|k|t|token|apikey|api_key|passkey|secret|signature|ossaccesskeyid|x-emby-token|neo_sig)=)([^&\s"']+)`)
+	// 匹配 URL Query 参数中的敏感签名与密钥（含 115 直链 sign= / k= / t= / OSS Signature= / token= / apikey= / 企微 key= / corpsecret=）
+	reURLQuerySecret = regexp.MustCompile(`(?i)([?&](?:sign|k|t|key|corpsecret|token|apikey|api_key|passkey|secret|signature|ossaccesskeyid|x-emby-token|neo_sig)=)([^&\s"']+)`)
+	// 匹配 Telegram Bot API 路径中的 /bot<id>:<token>
+	reTelegramBotPath = regexp.MustCompile(`(/bot)\d+:[A-Za-z0-9_\-]{10,}`)
 	// 匹配代理 URL 或普通 URL 中的账密 http://user:pass@host
 	reURLUserPass = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://[^:\s/@]+:)([^@\s/]+)(@)`)
 	// 匹配 mpm_ 个人 MCP 令牌明文
@@ -46,6 +48,7 @@ func RedactString(raw string) string {
 	s := raw
 	s = reBearer.ReplaceAllString(s, "$1 "+redactedMask)
 	s = reURLUserPass.ReplaceAllString(s, "${1}"+redactedMask+"${3}")
+	s = reTelegramBotPath.ReplaceAllString(s, "${1}"+redactedMask)
 	s = reURLQuerySecret.ReplaceAllString(s, "${1}"+redactedMask)
 	s = reHeaderOrKV.ReplaceAllString(s, "${1}${2}"+redactedMask)
 	s = reMCPToken.ReplaceAllString(s, "mpm_"+redactedMask)

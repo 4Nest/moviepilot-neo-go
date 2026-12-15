@@ -47,5 +47,6 @@ plugins/*/bin/
 .DS_Store
 .idea/
 .vscode/
+.impeccable/
 *.swp
 *.swo

@@ -66,7 +66,7 @@ export interface SiteResourceDialogProps {
 function cleanText(raw?: string): string {
   if (!raw) return ''
   return raw
-    .replace(/[\u00ad\u200b\u200c\u200d\ufeff]/g, '')
+    .replace(/(?:[\u00ad\u200b\u200c\ufeff]|\u200d)/g, '')
     .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')

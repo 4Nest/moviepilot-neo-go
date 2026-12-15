@@ -338,7 +338,9 @@ type qbRawTorrent struct {
 	Upspeed       int64   `json:"upspeed"`
 	AddedOn       int64   `json:"added_on"`
 	CompletionOn  int64   `json:"completion_on"`
+	SeedingTime   int64   `json:"seeding_time"`
 	LastActivity  int64   `json:"last_activity"`
+	Tracker       string  `json:"tracker"`
 	NumSeeds      int     `json:"num_seeds"`
 	NumComplete   int     `json:"num_complete"`
 	NumLeechs     int     `json:"num_leechs"`
@@ -430,7 +432,9 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		UploadSpeed:   max(int64(0), r.Upspeed),
 		AddedOn:       r.AddedOn,
 		CompletionOn:  r.CompletionOn,
+		SeedingTime:   max(int64(0), r.SeedingTime),
 		LastActivity:  r.LastActivity,
+		Tracker:       strings.TrimSpace(r.Tracker),
 		NumSeeds:      r.NumSeeds,
 		NumComplete:   r.NumComplete,
 		NumLeechs:     r.NumLeechs,
@@ -1157,6 +1161,61 @@ func (q *QBittorrentClient) Reannounce(ctx context.Context, hashes []string) err
 	defer q.mu.Unlock()
 	_, _, err := q.requestWithFallbackUnlocked(ctx, attempts)
 	return err
+}
+
+// FetchTrackerMessages 按需批量查询指定种子的 Tracker 状态消息（用于 SeedCleaner 识别红种/未注册等 tracker_msg）。
+// 跳过内置伪条目（** [DHT] / [PeX] / [LSD]）及空消息，单次最多查询 60 个种子以防拖慢全量扫描。
+func (q *QBittorrentClient) FetchTrackerMessages(ctx context.Context, hashes []string) map[string]string {
+	clean := normalizeHashes(hashes)
+	if len(clean) == 0 {
+		return nil
+	}
+	if len(clean) > 60 {
+		clean = clean[:60]
+	}
+	type qbTracker struct {
+		URL    string `json:"url"`
+		Status int    `json:"status"`
+		Msg    string `json:"msg"`
+	}
+	out := make(map[string]string, len(clean))
+	for _, h := range clean {
+		if ctx.Err() != nil {
+			break
+		}
+		q.mu.Lock()
+		params := url.Values{}
+		params.Set("hash", h)
+		resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/trackers", params, "", nil)
+		q.mu.Unlock()
+		if err != nil {
+			continue
+		}
+		var rows []qbTracker
+		if json.Unmarshal(resp.body, &rows) != nil {
+			continue
+		}
+		var msgs []string
+		seen := make(map[string]struct{})
+		for _, r := range rows {
+			u := strings.TrimSpace(r.URL)
+			if strings.HasPrefix(u, "** [") {
+				continue
+			}
+			msg := strings.TrimSpace(r.Msg)
+			if msg == "" {
+				continue
+			}
+			if _, ok := seen[msg]; !ok {
+				seen[msg] = struct{}{}
+				msgs = append(msgs, msg)
+			}
+		}
+		if len(msgs) > 0 {
+			out[h] = strings.Join(msgs, " | ")
+		}
+	}
+	return out
 }
 
 func normalizeHashes(hashes []string) []string {

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ func TestNeoLogV2CoreCapabilities(t *testing.T) {
 	}
 	defer mgr.Close(context.Background())
 
-	// 1. 验证 13 核心板块数量与高频降噪规则（metadata / mediaproxy 仅 WARN/ERROR 进 all）
+	// 1. 验证 13 核心板块数量与全局摘要镜像规则（metadata 仅 WARN/ERROR 进 all；mediaproxy 与其他业务板块 INFO/WARN/ERROR 均进 all）
 	statuses := mgr.ScopesStatus()
 	if len(statuses) != 13 {
 		t.Fatalf("核心板块必须精确为 13 个，实际=%d", len(statuses))
@@ -44,7 +45,7 @@ func TestNeoLogV2CoreCapabilities(t *testing.T) {
 	ctx := logging.WithTraceID(context.Background(), "trace-abc-001")
 	ctx = logging.WithSpanStart(ctx, time.Now().Add(-25*time.Millisecond))
 
-	mpLog.InfoContext(ctx, "302 cache hit", "pick_code", "pk999")
+	mpLog.InfoContext(ctx, "302 direct url issued", "pick_code", "pk999")
 	metaLog.InfoContext(ctx, "tmdb cache hit", "site", "tmdb")
 	mpLog.WarnContext(ctx, "115 downurl slow", "pick_code", "pk999")
 	subLog.InfoContext(ctx, "订阅命中新种", "sub_id", 7, "site", "mteam")
@@ -53,10 +54,17 @@ func TestNeoLogV2CoreCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foundMediaProxyInfo := false
 	for _, rec := range allRes.Items {
-		if (rec.Scope == domain.ScopeMediaProxy || rec.Scope == domain.ScopeMetadata) && rec.Level == "INFO" {
-			t.Fatalf("高频板块 %s 的 INFO 日志不应进入 all 板块: %+v", rec.Scope, rec)
+		if rec.Scope == domain.ScopeMetadata && rec.Level == "INFO" {
+			t.Fatalf("高频元数据板块 %s 的 INFO 日志不应进入 all 板块: %+v", rec.Scope, rec)
 		}
+		if rec.Scope == domain.ScopeMediaProxy && rec.Level == "INFO" && rec.Message == "302 direct url issued" {
+			foundMediaProxyInfo = true
+		}
+	}
+	if !foundMediaProxyInfo {
+		t.Fatalf("mediaproxy 的 INFO 日志应正常镜像进 all 板块: %+v", allRes.Items)
 	}
 	// 验证 trace_id 跨板块聚合与 span_ms 穿透
 	traceItems := mgr.QueryByTraceID("trace-abc-001", 50)
@@ -446,5 +454,174 @@ func TestAckScopeClearsRedDotWhilePreservingLogsAndPersisting(t *testing.T) {
 	// 验证持久化文件 ack_state.json 已写入磁盘
 	if _, err := os.Stat(filepath.Join(dir, "scopes", "ack_state.json")); err != nil {
 		t.Fatalf("ack_state.json 应持久化落盘: %v", err)
+	}
+}
+
+func TestAllScopeMirrorsMediaProxyAndPluginInfo(t *testing.T) {
+	mgr, err := logging.NewManager(logging.Config{
+		LogDir:         t.TempDir(),
+		DefaultLevel:   "INFO",
+		RingCapacity:   200,
+		BurstWindow:    500 * time.Millisecond,
+		BurstThreshold: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	// 为全部待测板块开启临时 DEBUG，确保 DEBUG 仅留本板块而不污染 all
+	for _, sc := range []string{domain.ScopeMediaProxy, domain.ScopePlugin, "plugin:AutoSign", domain.ScopeMetadata, domain.ScopeSubscribe} {
+		if _, err := mgr.SetScopeLevel(sc, "DEBUG", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mpLog := mgr.Logger(domain.ScopeMediaProxy)
+	plugHostLog := mgr.Logger(domain.ScopePlugin)
+	plugChildLog := mgr.Logger("plugin:AutoSign")
+	metaLog := mgr.Logger(domain.ScopeMetadata)
+	subLog := mgr.Logger(domain.ScopeSubscribe)
+
+	// 写入 DEBUG（均不应进 all）
+	mpLog.Debug("302 cache hit debug")
+	plugHostLog.Debug("plugin host debug")
+	plugChildLog.Debug("plugin child debug")
+	metaLog.Debug("metadata debug")
+	subLog.Debug("subscribe debug")
+
+	// 写入 INFO（mediaproxy / plugin / plugin:* 应进 all，metadata INFO 不进 all）
+	mpLog.Info("302 upstream redirect signed", "pick_code", "abc123")
+	plugHostLog.Info("plugin worker started")
+	plugChildLog.Info("auto sign completed", "site", "mteam")
+	metaLog.Info("tmdb metadata cached")
+	metaLog.Warn("tmdb api slow")
+
+	allRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeAll, Level: "DEBUG", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seenMsg := make(map[string]bool)
+	for _, rec := range allRes.Items {
+		if rec.Level == "DEBUG" {
+			t.Fatalf("all 板块绝不应包含任何 DEBUG 日志: %+v", rec)
+		}
+		if rec.Scope == domain.ScopeMetadata && rec.Level == "INFO" {
+			t.Fatalf("all 板块不应包含 metadata 的 INFO 日志: %+v", rec)
+		}
+		seenMsg[rec.Message] = true
+	}
+
+	for _, want := range []string{
+		"302 upstream redirect signed",
+		"plugin worker started",
+		"auto sign completed",
+		"tmdb api slow",
+	} {
+		if !seenMsg[want] {
+			t.Fatalf("all 板块缺少期望镜像的日志 %q，实际=%+v", want, allRes.Items)
+		}
+	}
+
+	// 验证 plugin:* 的 INFO 同步汇总进 plugin 板块与本板块，且本板块仍保留 DEBUG
+	childRes, err := mgr.Query(domain.LogQueryParams{Scope: "plugin:AutoSign", Level: "DEBUG", Limit: 20})
+	if err != nil || len(childRes.Items) != 2 {
+		t.Fatalf("plugin:AutoSign 应包含 DEBUG+INFO 共 2 条，实际=%d err=%v", len(childRes.Items), err)
+	}
+	hostRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopePlugin, Level: "INFO", Limit: 20})
+	if err != nil || len(hostRes.Items) != 2 {
+		t.Fatalf("plugin 板块应汇总宿主与子插件 INFO 共 2 条，实际=%d err=%v", len(hostRes.Items), err)
+	}
+}
+
+func TestBurstGuardPreservesDistinctEntitiesAndFoldsRepeats(t *testing.T) {
+	mgr, err := logging.NewManager(logging.Config{
+		LogDir:         t.TempDir(),
+		DefaultLevel:   "INFO",
+		RingCapacity:   200,
+		BurstWindow:    200 * time.Millisecond,
+		BurstThreshold: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	dlLog := mgr.Logger(domain.ScopeDownload)
+	wfLog := mgr.Logger(domain.ScopeWorkflow)
+	subLog := mgr.Logger(domain.ScopeSubscribe)
+
+	// 1. 同批推送 15 个不同种子（相同 msg，不同 hash/title）：全部 INFO 明细应保留，不触发折叠
+	for i := 1; i <= 15; i++ {
+		dlLog.Info("推送种子到下载器成功",
+			"site", "mteam",
+			"hash", fmt.Sprintf("hash-%02d", i),
+			"title", fmt.Sprintf("Movie.%02d.2026.2160p", i),
+		)
+	}
+	dlRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dlRes.Items) != 15 {
+		t.Fatalf("同批 15 个不同种子 INFO 明细不应被 Burst Guard 误吞，期望=15 实际=%d", len(dlRes.Items))
+	}
+
+	// 2. 工作流连续执行 12 个不同节点（相同 msg，不同 node_id）：全部 INFO 明细应保留
+	for i := 1; i <= 12; i++ {
+		wfLog.Info("工作流节点执行完成", "node_id", fmt.Sprintf("node-%02d", i))
+	}
+	wfRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeWorkflow, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wfRes.Items) != 12 {
+		t.Fatalf("12 个不同工作流节点 INFO 明细不应被误吞，期望=12 实际=%d", len(wfRes.Items))
+	}
+
+	// 3. 无实体区分的纯重复 INFO 仍应折叠
+	for i := 0; i < 8; i++ {
+		subLog.Info("纯重复心跳无实体区分")
+	}
+	// 4. 显式传入 template_key 的 INFO（即使 hash 不同）仍应按 template_key 折叠
+	for i := 0; i < 8; i++ {
+		subLog.Info("显式模板折叠测试", "template_key", "explicit-tpl-01", "hash", fmt.Sprintf("h-%d", i))
+	}
+	// 5. 高频 WARN 告警即使带有不同实体字段，仍应按消息模板折叠防告警风暴
+	for i := 0; i < 8; i++ {
+		subLog.Warn("站点请求频繁触发限流", "site", fmt.Sprintf("site-%d", i), "sub_id", i)
+	}
+
+	// 等待后台 burstFlushLoop 在窗口到期后冲刷折叠汇总
+	var foldedPlainInfo, foldedExplicitTpl, foldedWarn bool
+	var lastItems []domain.LogRecord
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		subRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeSubscribe, Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastItems = subRes.Items
+		foldedPlainInfo, foldedExplicitTpl, foldedWarn = false, false, false
+		for _, r := range subRes.Items {
+			if r.Message == "纯重复心跳无实体区分" && r.SuppressedCount >= 5 {
+				foldedPlainInfo = true
+			}
+			if r.Message == "显式模板折叠测试" && r.SuppressedCount >= 5 {
+				foldedExplicitTpl = true
+			}
+			if r.Message == "站点请求频繁触发限流" && r.SuppressedCount >= 5 {
+				foldedWarn = true
+			}
+		}
+		if foldedPlainInfo && foldedExplicitTpl && foldedWarn {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !foldedPlainInfo || !foldedExplicitTpl || !foldedWarn {
+		t.Fatalf("预期纯重复 INFO / 显式 template_key / 高频 WARN 均应触发折叠: plainInfo=%v explicitTpl=%v warn=%v items=%+v",
+			foldedPlainInfo, foldedExplicitTpl, foldedWarn, lastItems)
 	}
 }

@@ -260,6 +260,11 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 				if h, ok := noteObj["hold_for_best_version"].(bool); ok {
 					rec.HoldForBestVersion = h
 				}
+				if r, ok := noteObj["replace_old_on_upgrade"].(bool); ok {
+					rec.ReplaceOldOnUpgrade = r
+				} else if rn, ok := noteObj["replace_old_on_upgrade"].(float64); ok {
+					rec.ReplaceOldOnUpgrade = rn != 0
+				}
 				if b, ok := noteObj["backfill_on_first_download"].(bool); ok {
 					rec.BackfillOnFirstDL = b
 				}
@@ -612,6 +617,17 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 				srcTrim, normSrcStorage,
 			)
 		} else {
+			if db.IsCloudGuardTransferError(rec.ErrMsg) {
+				var prevErr string
+				if err := s.db.QueryRow(ctx,
+					`SELECT COALESCE(errmsg, '') FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ? ORDER BY id DESC LIMIT 1`,
+					srcTrim, normSrcStorage, false,
+				).Scan(&prevErr); err == nil {
+					if prevCnt := db.ParseCloudGuardRetryCount(prevErr); prevCnt > 0 {
+						rec.ErrMsg = db.FormatCloudGuardRetryErrMsg(rec.ErrMsg, prevCnt+1)
+					}
+				}
+			}
 			_, _ = s.db.Exec(ctx,
 				`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?`,
 				srcTrim, normSrcStorage, false,
@@ -669,6 +685,7 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 		note[k] = v
 	}
 	note["hold_for_best_version"] = sub.HoldForBestVersion
+	note["replace_old_on_upgrade"] = sub.ReplaceOldOnUpgrade
 	note["backfill_on_first_download"] = sub.BackfillOnFirstDL
 	if sub.UpgradeMinDelta > 0 {
 		note["upgrade_min_delta"] = sub.UpgradeMinDelta

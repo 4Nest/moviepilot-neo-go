@@ -276,6 +276,9 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "未查询到对应影视详情")
 		return
 	}
+	if strings.TrimSpace(res.Media.Category) == "" && s.deps.CategoryMatcher != nil {
+		res.Media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(res.Media))
+	}
 	// 将 Extra 中的演职员与推荐提升至响应顶层字段，同时保留完整 MediaInfo 字段
 	payload := struct {
 		*domain.MediaInfo

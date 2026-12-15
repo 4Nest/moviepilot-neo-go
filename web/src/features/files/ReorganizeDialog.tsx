@@ -323,6 +323,7 @@ function formatStorageDisplayName(slug?: string): string {
   if (!k) return '自动存储'
   if (k === 'local') return '本地存储'
   if (k === 'u115' || k === '115') return '115 网盘'
+  if (k === 'u139' || k === '139' || k === '139yun') return '中国移动云盘'
   if (k === 'alipan') return '阿里云盘'
   if (k === 'openlist') return 'OpenList'
   if (k === 'alist') return 'Alist'
@@ -692,8 +693,14 @@ export function ReorganizeDialog({
             media: res?.data?.media,
           })
         })
-        .catch(() => {
-          if (!cancelled) setLivePreview({ loading: false, name: '' })
+        .catch(err => {
+          if (!cancelled) {
+            setLivePreview({
+              loading: false,
+              name: '',
+              error: err instanceof Error && err.message.trim() ? err.message.trim() : '实时预览请求失败，请稍后重试',
+            })
+          }
         })
     }, 320)
 
@@ -971,7 +978,7 @@ export function ReorganizeDialog({
                       onValueChange={v => {
                         setTargetStorage(v)
                         // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回自动规则，避免非法组合或误删源文件
-                        if (v === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
+                        if ((v === 'u115' || v === 'u139') && (transferType === 'link' || transferType === 'softlink')) {
                           setTransferType('')
                         }
                       }}
@@ -1123,9 +1130,11 @@ export function ReorganizeDialog({
                     </div>
                   </div>
 
-                  {targetStorage === 'u115' && (firstItem?.storage || 'local') !== 'u115' && (
+                  {(targetStorage === 'u115' || targetStorage === 'u139') && (firstItem?.storage || 'local') !== targetStorage && (
                     <div className="sm:col-span-2">
-                      <Label htmlFor={`${idPrefix}-non-rapid`}>115 秒传未命中方案</Label>
+                      <Label htmlFor={`${idPrefix}-non-rapid`}>
+                        {targetStorage === 'u139' ? '移动云盘秒传未命中方案' : '115 秒传未命中方案'}
+                      </Label>
                       <Select
                         id={`${idPrefix}-non-rapid`}
                         value={nonRapidStrategy}
@@ -1133,7 +1142,7 @@ export function ReorganizeDialog({
                           setNonRapidStrategy(v as '' | 'direct' | 'delay_then_upload' | 'rapid_only')
                         }
                         options={[
-                          { value: '', label: '跟随全局策略（设置 → 115 与云盘）' },
+                          { value: '', label: '跟随全局策略（云盘与 STRM → 参数设置）' },
                           { value: 'direct', label: '未命中立即上传（带实时进度条）' },
                           { value: 'delay_then_upload', label: '延迟等待并轮询秒传，超时再上传' },
                           { value: 'rapid_only', label: '仅允许秒传（未命中跳过，不占上行）' },
@@ -1733,7 +1742,7 @@ export function ReorganizeDialog({
                             源文件
                           </span>
                           <span className="inline-flex items-center gap-1 text-[11px]">
-                            {(activeSampleItem?.storage || firstItem?.storage || 'local') === 'u115' ? (
+                            {['u115', 'u139'].includes((activeSampleItem?.storage || firstItem?.storage || 'local').toLowerCase()) ? (
                               <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (
                               <HardDrive className="h-3 w-3" />
@@ -1951,7 +1960,7 @@ export function ReorganizeDialog({
           setTargetPath(pickedPath)
           if (pickedStorage) {
             setTargetStorage(pickedStorage)
-            if (pickedStorage === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
+            if ((pickedStorage === 'u115' || pickedStorage === 'u139') && (transferType === 'link' || transferType === 'softlink')) {
               setTransferType('')
             }
           }

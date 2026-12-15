@@ -43,11 +43,12 @@ type CookieCloudDomainData struct {
 
 // CookieCloudSyncReport 汇总一次增量安全同步结果（严禁包含 Cookie 明文）。
 type CookieCloudSyncReport struct {
-	TotalDomains     int      `json:"total_domains"`
-	UpdatedDomains   []string `json:"updated_domains,omitempty"`
-	SkippedHealthy   []string `json:"skipped_healthy,omitempty"`
-	PatchedCFOnly    []string `json:"patched_cf_only,omitempty"`
-	Error            string   `json:"error,omitempty"`
+	TotalDomains   int      `json:"total_domains"`
+	UpdatedDomains []string `json:"updated_domains,omitempty"`
+	SkippedHealthy []string `json:"skipped_healthy,omitempty"`
+	PatchedCFOnly  []string `json:"patched_cf_only,omitempty"`
+	FailedDomains  []string `json:"failed_domains,omitempty"`
+	Error          string   `json:"error,omitempty"`
 }
 
 // CookieCloudClient 实现 CookieCloud AES-CBC 解密与「仅失活覆盖 + UA/cf_clearance 透传」同步策略。
@@ -261,7 +262,10 @@ func (c *CookieCloudClient) SyncOnlyWhenExpired(
 			}
 			if patchedCookie != site.Cookie || patchedUA != site.UA {
 				if updater != nil {
-					_ = updater(ctx, site.ID, patchedCookie, patchedUA)
+					if uerr := updater(ctx, site.ID, patchedCookie, patchedUA); uerr != nil {
+						report.FailedDomains = append(report.FailedDomains, dom)
+						continue
+					}
 				}
 				report.PatchedCFOnly = append(report.PatchedCFOnly, dom)
 			} else {
@@ -274,6 +278,7 @@ func (c *CookieCloudClient) SyncOnlyWhenExpired(
 		newUA := firstNonEmpty(ccData.UserAgent, site.UA)
 		if updater != nil {
 			if uerr := updater(ctx, site.ID, ccData.Cookie, newUA); uerr != nil {
+				report.FailedDomains = append(report.FailedDomains, dom)
 				continue
 			}
 		}

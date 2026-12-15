@@ -25,18 +25,28 @@ type AggregatorConfig struct {
 	Logger   *slog.Logger `json:"-"`
 }
 
+const (
+	// scrapeInfoLogThrottleWindow 限制同一片名+来源+媒体ID在短窗口内仅输出 1 条 INFO，
+	// 其余不同查询组合/强刷/跨缓存命中的重复刮削自动降级为 DEBUG，根治 metadata.jsonl 刷屏失衡。
+	scrapeInfoLogThrottleWindow = 10 * time.Minute
+	scrapeInfoLogMaxEntries     = 2048
+)
+
 // Aggregator 统一编排 TMDB / 豆瓣 / TVDB / Bangumi / AniList 多源并发刮削与发现/推荐榜单聚合。
 type Aggregator struct {
-	tmdb        *TMDBClient
-	tvdb        *TVDBClient
-	douban      *DoubanClient
-	bangumi     *BangumiClient
-	anilist     *AniListClient
-	priority    []string
-	recogCache  *recognizeCache
-	detailCache *ttlLRUCache[*ScrapeResult]
-	scrapeSF    *singleflightGroup[*ScrapeResult]
-	logger      *slog.Logger
+	tmdb          *TMDBClient
+	tvdb          *TVDBClient
+	douban        *DoubanClient
+	bangumi       *BangumiClient
+	anilist       *AniListClient
+	priority      []string
+	recogCache    *recognizeCache
+	detailCache   *ttlLRUCache[*ScrapeResult]
+	scrapeSF      *singleflightGroup[*ScrapeResult]
+	logger        *slog.Logger
+	infoLogMu     sync.Mutex
+	infoLogRecent map[string]time.Time
+	infoLogWindow time.Duration
 }
 
 // NewAggregator 创建元数据多源聚合器。
@@ -46,16 +56,18 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		prio = []string{SourceTMDB, SourceDouban, SourceTVDB, SourceBangumi, SourceAniList}
 	}
 	return &Aggregator{
-		tmdb:        cfg.TMDB,
-		tvdb:        cfg.TVDB,
-		douban:      cfg.Douban,
-		bangumi:     cfg.Bangumi,
-		anilist:     cfg.AniList,
-		priority:    prio,
-		recogCache:  newRecognizeCache(),
-		detailCache: newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
-		scrapeSF:    newSingleflightGroup[*ScrapeResult](),
-		logger:      cfg.Logger,
+		tmdb:          cfg.TMDB,
+		tvdb:          cfg.TVDB,
+		douban:        cfg.Douban,
+		bangumi:       cfg.Bangumi,
+		anilist:       cfg.AniList,
+		priority:      prio,
+		recogCache:    newRecognizeCache(),
+		detailCache:   newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
+		scrapeSF:      newSingleflightGroup[*ScrapeResult](),
+		logger:        cfg.Logger,
+		infoLogRecent: make(map[string]time.Time),
+		infoLogWindow: scrapeInfoLogThrottleWindow,
 	}
 }
 
@@ -159,6 +171,9 @@ func (a *Aggregator) scrapeUncached(
 	startAt := time.Now()
 	isLite := q.RecognizeMode || q.Lightweight
 	wantTMDBCalendar := q.IncludeCalendar || !q.RecognizeMode
+	hasExplicitNonTMDBID := strings.TrimSpace(q.DoubanID) != "" || q.BangumiID > 0 || q.AniListID > 0 || strings.TrimSpace(q.TVDBID) != ""
+	tmdbConfigured := a.tmdb != nil && a.tmdb.IsConfigured()
+	queryLabel := scrapeQueryLabel(q)
 
 	errs := make(map[string]string)
 	var errMu sync.Mutex
@@ -431,9 +446,17 @@ func (a *Aggregator) scrapeUncached(
 		}
 		var found *DiscoverItem
 		if discoveredIMDb != "" {
-			found, _ = a.tmdb.FindByExternalID(ctx, discoveredIMDb, "imdb_id")
+			var findErr error
+			found, findErr = a.tmdb.FindByExternalID(ctx, discoveredIMDb, "imdb_id")
+			if findErr != nil && isTransientMetadataErrMsg(findErr.Error()) {
+				recordErr("tmdb_enrich_imdb", findErr)
+			}
 		} else if discoveredTVDB != "" {
-			found, _ = a.tmdb.FindByExternalID(ctx, discoveredTVDB, "tvdb_id")
+			var findErr error
+			found, findErr = a.tmdb.FindByExternalID(ctx, discoveredTVDB, "tvdb_id")
+			if findErr != nil && isTransientMetadataErrMsg(findErr.Error()) {
+				recordErr("tmdb_enrich_tvdb", findErr)
+			}
 		}
 		// 豆瓣 Rexxar 常缺 imdb 字段：回退按中文片名 + 原名 + 年份 + 类型做高置信度 TMDB 消歧联动
 		if found == nil && primary != nil && (primary.Title != "" || primary.OriginalTitle != "" || primary.EnTitle != "") {
@@ -477,6 +500,8 @@ func (a *Aggregator) scrapeUncached(
 				if res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != "" {
 					tmdbCalPartialErr = true
 				}
+			} else if isTransientMetadataErrMsg(err.Error()) {
+				recordErr("tmdb_enrich_detail", err)
 			}
 		}
 	}
@@ -487,12 +512,13 @@ func (a *Aggregator) scrapeUncached(
 			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil {
-			label := firstNonEmpty(q.CNName, q.Title, q.ENName, q.OriginalTitle, q.DoubanID, q.IMDBID)
-			a.logger.WarnContext(ctx, fmt.Sprintf("元数据多源识别失败：%s", label),
-				"title", label,
+			a.logger.WarnContext(ctx, fmt.Sprintf("元数据多源识别失败：%s", queryLabel),
+				"query", queryLabel,
+				"title", queryLabel,
 				"year", q.Year,
 				"tmdb_id", q.TMDBID,
 				"failed", len(errs),
+				"failed_sources", failedMetadataSources(errs),
 				"reason", classifyMetadataErrors(errs),
 				"span_ms", time.Since(startAt).Milliseconds(),
 				"error", summarizeMetadataErrors(errs),
@@ -558,24 +584,54 @@ func (a *Aggregator) scrapeUncached(
 	if a.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
 		srcText := strings.Join(usedSources, ",")
-		if len(errs) > 0 {
+		mediaID := primaryMediaID(merged)
+		primaryFallback := tmdbConfigured && !hasExplicitNonTMDBID && q.TMDBID <= 0 && bySource[SourceTMDB] == nil
+		switch {
+		case len(errs) > 0:
 			a.logger.WarnContext(ctx, fmt.Sprintf("元数据刮削部分来源异常已降级合并：%s（采用 %s）", merged.Title, srcText),
+				"query", queryLabel,
 				"title", merged.Title,
 				"tmdb_id", merged.TMDBID,
+				"media_id", mediaID,
 				"sources", srcText,
 				"failed", len(errs),
+				"failed_sources", failedMetadataSources(errs),
+				"fallback", primaryFallback,
 				"reason", classifyMetadataErrors(errs),
 				"span_ms", elapsedMs,
 				"error", summarizeMetadataErrors(errs),
 			)
-		} else {
-			// INFO 仅留 metadata 板块，绝不刷屏全局摘要 all
-			a.logger.InfoContext(ctx, fmt.Sprintf("元数据刮削完成：%s（%s）", merged.Title, srcText),
+		case primaryFallback:
+			a.logger.WarnContext(ctx, fmt.Sprintf("元数据主源 TMDB 未命中，已回退次源：%s（采用 %s）", merged.Title, srcText),
+				"query", queryLabel,
 				"title", merged.Title,
-				"tmdb_id", merged.TMDBID,
+				"media_id", mediaID,
 				"sources", srcText,
+				"fallback_from", SourceTMDB,
+				"reason", "primary_miss_fallback",
 				"span_ms", elapsedMs,
 			)
+		default:
+			logKey := buildScrapeInfoLogKey(merged, srcText)
+			if a.shouldLogScrapeInfo(logKey, time.Now()) {
+				// INFO 仅留 metadata 板块，且同片+来源+媒体ID在 10 分钟窗口内节流去重，防止重复查询刷屏
+				a.logger.InfoContext(ctx, fmt.Sprintf("元数据刮削完成：%s（%s）", merged.Title, srcText),
+					"title", merged.Title,
+					"tmdb_id", merged.TMDBID,
+					"media_id", mediaID,
+					"sources", srcText,
+					"span_ms", elapsedMs,
+				)
+			} else {
+				a.logger.DebugContext(ctx, fmt.Sprintf("元数据刮削完成（窗口内已去重）：%s（%s）", merged.Title, srcText),
+					"title", merged.Title,
+					"tmdb_id", merged.TMDBID,
+					"media_id", mediaID,
+					"sources", srcText,
+					"throttled", true,
+					"span_ms", elapsedMs,
+				)
+			}
 		}
 	}
 	return result, nil
@@ -1050,16 +1106,134 @@ func classifyMetadataErrors(errs map[string]string) string {
 	if len(errs) == 0 {
 		return "not_found"
 	}
+	hasTimeout := false
+	hasAuth := false
 	for _, msg := range errs {
 		low := strings.ToLower(msg)
 		if strings.Contains(low, "429") || strings.Contains(low, "rate") || strings.Contains(low, "too many") {
 			return "rate_limited"
 		}
 		if strings.Contains(low, "timeout") || strings.Contains(low, "deadline") {
-			return "timeout"
+			hasTimeout = true
+		}
+		if strings.Contains(low, "401") || strings.Contains(low, "403") {
+			hasAuth = true
 		}
 	}
+	if hasTimeout {
+		return "timeout"
+	}
+	if hasAuth {
+		return "auth_or_blocked"
+	}
 	return "degraded_or_failed"
+}
+
+func failedMetadataSources(errs map[string]string) string {
+	if len(errs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(errs))
+	for k := range errs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+func scrapeQueryLabel(q ScrapeQuery) string {
+	if s := firstNonEmpty(q.CNName, q.Title, q.ENName, q.OriginalTitle, q.SubtitleCNName); s != "" {
+		return s
+	}
+	switch {
+	case q.TMDBID > 0:
+		return fmt.Sprintf("tmdb:%d", q.TMDBID)
+	case strings.TrimSpace(q.DoubanID) != "":
+		return "douban:" + strings.TrimSpace(q.DoubanID)
+	case strings.TrimSpace(q.IMDBID) != "":
+		return strings.TrimSpace(q.IMDBID)
+	case strings.TrimSpace(q.TVDBID) != "":
+		return "tvdb:" + strings.TrimSpace(q.TVDBID)
+	case q.BangumiID > 0:
+		return fmt.Sprintf("bangumi:%d", q.BangumiID)
+	case q.AniListID > 0:
+		return fmt.Sprintf("anilist:%d", q.AniListID)
+	default:
+		return "unknown"
+	}
+}
+
+func primaryMediaID(m *domain.MediaInfo) string {
+	if m == nil {
+		return ""
+	}
+	switch {
+	case m.TMDBID > 0:
+		return fmt.Sprintf("tmdb:%d", m.TMDBID)
+	case strings.TrimSpace(m.DoubanID) != "":
+		return "douban:" + strings.TrimSpace(m.DoubanID)
+	case strings.TrimSpace(m.TVDBID) != "":
+		return "tvdb:" + strings.TrimSpace(m.TVDBID)
+	case m.BangumiID > 0:
+		return fmt.Sprintf("bangumi:%d", m.BangumiID)
+	case strings.TrimSpace(m.IMDBID) != "":
+		return "imdb:" + strings.TrimSpace(m.IMDBID)
+	default:
+		return ""
+	}
+}
+
+func buildScrapeInfoLogKey(m *domain.MediaInfo, srcText string) string {
+	if m == nil {
+		return ""
+	}
+	titleKey := normTitleKey(m.Title)
+	mediaID := primaryMediaID(m)
+	if titleKey == "" && mediaID == "" {
+		return ""
+	}
+	return titleKey + "|" + strings.ToLower(strings.TrimSpace(srcText)) + "|" + mediaID
+}
+
+func (a *Aggregator) shouldLogScrapeInfo(key string, now time.Time) bool {
+	if a == nil || key == "" {
+		return true
+	}
+	window := a.infoLogWindow
+	if window <= 0 {
+		window = scrapeInfoLogThrottleWindow
+	}
+	a.infoLogMu.Lock()
+	defer a.infoLogMu.Unlock()
+	if a.infoLogRecent == nil {
+		a.infoLogRecent = make(map[string]time.Time)
+	}
+	if last, ok := a.infoLogRecent[key]; ok && now.Sub(last) < window {
+		return false
+	}
+	if len(a.infoLogRecent) >= scrapeInfoLogMaxEntries {
+		for k, ts := range a.infoLogRecent {
+			if now.Sub(ts) >= window {
+				delete(a.infoLogRecent, k)
+			}
+		}
+		if len(a.infoLogRecent) >= scrapeInfoLogMaxEntries {
+			clear(a.infoLogRecent)
+		}
+	}
+	a.infoLogRecent[key] = now
+	return true
+}
+
+func (a *Aggregator) clearScrapeInfoLogThrottle() {
+	if a == nil {
+		return
+	}
+	a.infoLogMu.Lock()
+	if a.infoLogRecent != nil {
+		clear(a.infoLogRecent)
+	}
+	a.infoLogMu.Unlock()
 }
 
 func summarizeMetadataErrors(errs map[string]string) string {
@@ -1115,11 +1289,13 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 	if page <= 0 {
 		page = 1
 	}
+	startAt := time.Now()
 	var (
-		items []DiscoverItem
-		err   error
+		items    []DiscoverItem
+		err      error
+		srcLabel = strings.ToLower(strings.TrimSpace(source))
 	)
-	switch strings.ToLower(strings.TrimSpace(source)) {
+	switch srcLabel {
 	case "douban":
 		if a.douban != nil {
 			items, err = a.douban.Search(ctx, kw, 20)
@@ -1134,12 +1310,25 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 		}
 	default:
 		if a.tmdb != nil && a.tmdb.IsConfigured() {
+			srcLabel = SourceTMDB
 			items, err = a.tmdb.Search(ctx, kw, mtype, "", page)
 		} else if a.douban != nil {
+			srcLabel = SourceDouban
 			items, err = a.douban.Search(ctx, kw, 20)
 		}
 	}
 	if err != nil {
+		if a.logger != nil {
+			a.logger.WarnContext(ctx, fmt.Sprintf("元数据搜索失败[%s]：%s", srcLabel, kw),
+				"source", srcLabel,
+				"query", kw,
+				"media_type", string(mtype),
+				"page", page,
+				"reason", classifyMetadataError(err),
+				"span_ms", time.Since(startAt).Milliseconds(),
+				"error", err.Error(),
+			)
+		}
 		return nil, err
 	}
 	out := make([]domain.MediaInfo, 0, len(items))

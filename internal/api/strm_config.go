@@ -23,22 +23,28 @@ type StrmRuntimeConfig struct {
 	StrmFollowSubtitles  bool               `json:"strm_follow_subtitles"`
 	LifeEventIntervalSec int                `json:"lifeevent_interval_sec"`
 	Audit12LibsCron      string             `json:"audit_12libs_cron"`
-	StagingPrefixes      []string           `json:"staging_prefixes"`
-	CustomMappings       []strm.SyncMapping `json:"custom_mappings"`
-	EffectiveMappings    []strm.SyncMapping `json:"effective_mappings"`
+	StagingPrefixes          []string           `json:"staging_prefixes"`
+	MultiPlayback            bool               `json:"multi_playback"`
+	MultiPlaybackTempDir     string             `json:"multi_playback_temp_dir"`
+	MultiPlaybackDeleteDelay int                `json:"multi_playback_delete_delay"`
+	CustomMappings           []strm.SyncMapping `json:"custom_mappings"`
+	EffectiveMappings        []strm.SyncMapping `json:"effective_mappings"`
 }
 
-// DefaultStagingPrefixes 定义严禁生成 STRM 的 115 中转目录前缀。
-var DefaultStagingPrefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载"}
+// DefaultStagingPrefixes 定义严禁生成 STRM 的 115 中转与多端播放临时目录前缀。
+var DefaultStagingPrefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载", "/TempStream"}
 
 // LoadStrmRuntimeConfig 从数据库动态组装统一 STRM 配置，并自动同步「目录设置 Directories」中目标存储为 115 的目录规则。
 func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot, fallbackRedirectBaseURL string) StrmRuntimeConfig {
 	cfg := StrmRuntimeConfig{
-		StrmOutputDir:        strings.TrimSpace(defaultStrmRoot),
-		StrmFollowSubtitles:  true,
-		LifeEventIntervalSec: 120,
-		Audit12LibsCron:      "0 4 * * *",
-		StagingPrefixes:      append([]string(nil), DefaultStagingPrefixes...),
+		StrmOutputDir:            strings.TrimSpace(defaultStrmRoot),
+		StrmFollowSubtitles:      true,
+		LifeEventIntervalSec:     120,
+		Audit12LibsCron:          "0 4 * * *",
+		StagingPrefixes:          append([]string(nil), DefaultStagingPrefixes...),
+		MultiPlayback:            true,
+		MultiPlaybackTempDir:     "/TempStream",
+		MultiPlaybackDeleteDelay: 0,
 	}
 	if cfg.StrmOutputDir == "" {
 		cfg.StrmOutputDir = "/media/strm"
@@ -75,6 +81,35 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		if sp := parseStringSliceAny(rawMap["staging_prefixes"]); len(sp) > 0 {
 			cfg.StagingPrefixes = sp
 		}
+		if v, exists := rawMap["multi_playback"]; exists {
+			if b, ok := coerceFlexBool(v); ok {
+				cfg.MultiPlayback = b
+			}
+		}
+		if s := firstNonEmptyMapStr(rawMap, "multi_playback_temp_dir"); s != "" {
+			cfg.MultiPlaybackTempDir = normalizeCloudDir(s)
+		}
+		if v, exists := rawMap["multi_playback_delete_delay"]; exists {
+			if n := toIntAnyLocal(v); n >= 0 {
+				if n > 1440 {
+					n = 1440
+				}
+				cfg.MultiPlaybackDeleteDelay = n
+			}
+		}
+		// 始终确保多端播放临时目录处于中转屏蔽前缀中，严禁生成 STRM 污染媒体库
+		if cfg.MultiPlaybackTempDir != "" {
+			hasTemp := false
+			for _, p := range cfg.StagingPrefixes {
+				if strings.EqualFold(normalizeCloudDir(p), normalizeCloudDir(cfg.MultiPlaybackTempDir)) {
+					hasTemp = true
+					break
+				}
+			}
+			if !hasTemp {
+				cfg.StagingPrefixes = append(cfg.StagingPrefixes, cfg.MultiPlaybackTempDir)
+			}
+		}
 		if cmRaw, exists := rawMap["custom_mappings"]; exists && cmRaw != nil {
 			if b, merr := json.Marshal(cmRaw); merr == nil {
 				var custom []strm.SyncMapping
@@ -104,24 +139,34 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 	// 计算完整可达 HTTP RedirectBaseURL（优先用户填写的完整 URL 前缀 / MP_PUBLIC_URL / 运行时监听地址）
 	cfg.EffectiveRedirectURL = ResolveEffectiveRedirectBaseURL(ctx, database, cfg.StrmURLTemplate, fallbackRedirectBaseURL)
 
-	// 自动同步「目录设置 Directories」中目标存储为 115 的目录规则
-	dirMappings := extract115MappingsFromDirectories(ctx, database, cfg.StrmOutputDir)
+	// 自动同步「目录设置 Directories」中目标存储为云盘（115 / 移动云盘）的目录规则
+	dirMappings := extractCloudMappingsFromDirectories(ctx, database, cfg.StrmOutputDir)
 
-	// 合并目录继承映射 + 用户自定义补充映射（同 CloudDir 以用户自定义为准去重）
+	// 合并目录继承映射 + 用户自定义补充映射（按 StorageSlug + CloudDir 联合去重，允许多云存在同名路径）
 	seenCloud := make(map[string]bool)
 	effective := make([]strm.SyncMapping, 0, len(dirMappings)+len(cfg.CustomMappings))
 	for _, cm := range cfg.CustomMappings {
 		if cm.CloudDir == "" {
 			continue
 		}
-		seenCloud[strings.ToLower(cm.CloudDir)] = true
+		slug := NormalizeCloudStorageSlug(cm.StorageSlug)
+		if slug == "" {
+			slug = "u115"
+		}
+		cm.StorageSlug = slug
+		seenCloud[slug+":"+strings.ToLower(cm.CloudDir)] = true
 		effective = append(effective, cm)
 	}
 	for _, dm := range dirMappings {
 		if dm.CloudDir == "" {
 			continue
 		}
-		key := strings.ToLower(dm.CloudDir)
+		slug := NormalizeCloudStorageSlug(dm.StorageSlug)
+		if slug == "" {
+			slug = "u115"
+		}
+		dm.StorageSlug = slug
+		key := slug + ":" + strings.ToLower(dm.CloudDir)
 		if seenCloud[key] {
 			continue
 		}
@@ -201,7 +246,7 @@ func DeriveMirrorStrmDir(globalStrmRoot, baseCloudRoot, cloudDir string) string 
 	return filepath.Join(filepath.Clean(strmRoot), filepath.FromSlash(sub))
 }
 
-func extract115MappingsFromDirectories(ctx context.Context, database *db.DB, globalStrmRoot string) []strm.SyncMapping {
+func extractCloudMappingsFromDirectories(ctx context.Context, database *db.DB, globalStrmRoot string) []strm.SyncMapping {
 	if database == nil {
 		return nil
 	}
@@ -219,8 +264,8 @@ func extract115MappingsFromDirectories(ctx context.Context, database *db.DB, glo
 		if !ok {
 			continue
 		}
-		libStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "library_storage", "dir_dest_storage")))
-		if libStorage != "u115" && libStorage != "115" {
+		libStorage := NormalizeCloudStorageSlug(firstNonEmptyMapStr(m, "library_storage", "dir_dest_storage"))
+		if !IsSupportedCloudStorage(libStorage) {
 			continue
 		}
 		cloudDir := normalizeCloudDir(firstNonEmptyMapStr(m, "library_path", "dir_dest_path"))
@@ -245,7 +290,7 @@ func extract115MappingsFromDirectories(ctx context.Context, database *db.DB, glo
 			ID:            fmt.Sprintf("dir-%d", idx+1),
 			Name:          dirName,
 			Source:        "directory",
-			StorageSlug:   "u115",
+			StorageSlug:   libStorage,
 			CloudDir:      cloudDir,
 			StrmDir:       explicitStrmDir,
 			Enabled:       enabled,

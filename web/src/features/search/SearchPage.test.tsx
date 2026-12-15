@@ -570,7 +570,7 @@ describe('顶栏搜索栏双通道交互、MediaBrowsePage 与 MediaCard/MediaDe
     // 输入「设置」匹配到功能菜单「设定」
     fireEvent.focus(input)
     fireEvent.change(input, { target: { value: '设置' } })
-    fireEvent.click(screen.getByRole('button', { name: /设定/ }))
+    fireEvent.click(screen.getByRole('option', { name: /设定/ }))
     await waitFor(() => {
       expect(screen.getByTestId('location-probe').textContent).toBe('/settings')
     })
@@ -1242,9 +1242,13 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
 
       expect(await screen.findByText('Frieren.S01E01.mkv')).toBeInTheDocument()
 
-      // 1. 点击行内「原地刮削」打开独立 ScrapeDialog，不调用 transfer/manual，提交调 POST media/scrape/local
-      const scrapeBtns = screen.getAllByRole('button', { name: /^原地刮削/ })
-      fireEvent.click(scrapeBtns[0])
+      // 1. 从行内「更多操作」点击「原地刮削」打开独立 ScrapeDialog，不调用 transfer/manual，提交调 POST media/scrape/local
+      const openRowMoreMenu = async (fileName: string) => {
+        const moreBtn = screen.getAllByRole('button', { name: `更多操作：${fileName}` })[0]
+        fireEvent.keyDown(moreBtn, { key: 'Enter' })
+      }
+      await openRowMoreMenu('Frieren.S01E01.mkv')
+      fireEvent.click(await screen.findByRole('menuitem', { name: /原地刮削/ }))
       expect(await screen.findByText('原地刮削元数据')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: '开始原地刮削' }))
       await waitFor(() => {
@@ -1256,22 +1260,18 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       })
       expect(postSpy).not.toHaveBeenCalledWith('transfer/manual', expect.anything())
 
-      // 2. 从行内「更多操作」点击「识别媒体」调 GET media/recognize_file?path=...
-      const openRowMoreMenu = async (fileName: string) => {
-        const moreBtn = screen.getAllByRole('button', { name: `更多操作：${fileName}` })[0]
-        fireEvent.keyDown(moreBtn, { key: 'Enter' })
-      }
-      await openRowMoreMenu('Frieren.S01E01.mkv')
-      fireEvent.click(await screen.findByRole('menuitem', { name: /识别媒体/ }))
+      // 2. 点击行内「识别媒体」调 GET media/recognize_file?path=...
+      const recognizeBtn = screen.getAllByRole('button', { name: '识别媒体 Frieren.S01E01.mkv' })[0]
+      fireEvent.click(recognizeBtn)
       await waitFor(() => {
         expect(getSpy).toHaveBeenCalledWith('media/recognize_file', { path: '/media/Frieren.S01E01.mkv' })
       })
       expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
       fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0])
 
-      // 3. 从行内「更多操作」点击「重命名」弹窗内「自动识别推荐名」调 GET transfer/name 并回填输入框
-      await openRowMoreMenu('Frieren.S01E01.mkv')
-      fireEvent.click(await screen.findByRole('menuitem', { name: /重命名/ }))
+      // 3. 点击行内「重命名」弹窗内「自动识别推荐名」调 GET transfer/name 并回填输入框
+      const renameBtn = screen.getAllByRole('button', { name: '重命名 Frieren.S01E01.mkv' })[0]
+      fireEvent.click(renameBtn)
       fireEvent.click(await screen.findByRole('button', { name: /自动识别推荐名/ }))
       expect(await screen.findByDisplayValue('葬送的芙莉莲 - S01E01.mkv')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: '取消' }))

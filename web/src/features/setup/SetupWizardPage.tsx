@@ -168,6 +168,7 @@ const STEPS = [
 const STORAGE_LABELS: Record<string, string> = {
   local: '本地存储',
   u115: '115 网盘',
+  u139: '中国移动云盘',
 }
 
 function formatStorageLabel(storage: string): string {
@@ -1312,7 +1313,7 @@ export default function SetupWizardPage() {
                       }}
                       placeholder="http://127.0.0.1:7890（可选，用于 TMDB / 站点加速）"
                       className={cn(
-                        'font-mono text-xs',
+                        'font-mono text-xs mp-privacy',
                         fieldErrors.proxyHost && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                       )}
                     />
@@ -1431,7 +1432,7 @@ export default function SetupWizardPage() {
                                     </Badge>
                                     {item.default && <Badge tone="accent">默认</Badge>}
                                   </div>
-                                  <div className="text-xs font-mono text-[var(--fg-muted)] truncate">
+                                  <div className="text-xs font-mono text-[var(--fg-muted)] truncate mp-privacy">
                                     {item.host || '未填地址'}
                                   </div>
                                 </div>
@@ -1525,7 +1526,7 @@ export default function SetupWizardPage() {
                             }}
                             placeholder="http://192.168.1.10:8080"
                             className={cn(
-                              'font-mono text-xs',
+                              'font-mono text-xs mp-privacy',
                               fieldErrors.dlHost && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                             )}
                           />
@@ -1543,7 +1544,7 @@ export default function SetupWizardPage() {
                               value={dlUsername}
                               onChange={e => setDlUsername(e.target.value)}
                               placeholder="admin（可选）"
-                              className="font-mono text-xs"
+                              className="font-mono text-xs mp-privacy"
                             />
                           </div>
                           <div>
@@ -1641,7 +1642,7 @@ export default function SetupWizardPage() {
                             <span className="font-medium text-[var(--fg-primary)] truncate">
                               {d.name || `目录 ${idx + 1}`}
                             </span>
-                            <span className="font-mono text-xs text-[var(--fg-muted)] truncate">
+                            <span className="font-mono text-xs text-[var(--fg-muted)] truncate mp-privacy">
                               {d.download_path || '-'} → {d.library_path || '-'}
                             </span>
                           </Well>
@@ -1671,6 +1672,7 @@ export default function SetupWizardPage() {
                             options={[
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
+                              { value: 'u139', label: '中国移动云盘' },
                             ]}
                           />
                         </div>
@@ -1690,7 +1692,7 @@ export default function SetupWizardPage() {
                             }}
                             placeholder="/downloads"
                             className={cn(
-                              'font-mono text-xs',
+                              'font-mono text-xs mp-privacy',
                               fieldErrors.dirDownloadPath && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                             )}
                           />
@@ -1705,6 +1707,7 @@ export default function SetupWizardPage() {
                             options={[
                               { value: 'local', label: '本地存储' },
                               { value: 'u115', label: '115 网盘' },
+                              { value: 'u139', label: '中国移动云盘' },
                             ]}
                           />
                         </div>
@@ -1724,7 +1727,7 @@ export default function SetupWizardPage() {
                             }}
                             placeholder="/media"
                             className={cn(
-                              'font-mono text-xs',
+                              'font-mono text-xs mp-privacy',
                               fieldErrors.dirLibraryPath && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                             )}
                           />
@@ -1814,7 +1817,7 @@ export default function SetupWizardPage() {
                                       {item.type || 'emby'}
                                     </Badge>
                                   </div>
-                                  <div className="text-xs font-mono text-[var(--fg-muted)] truncate">
+                                  <div className="text-xs font-mono text-[var(--fg-muted)] truncate mp-privacy">
                                     {item.host || '未填地址'}
                                   </div>
                                 </div>
@@ -1902,7 +1905,7 @@ export default function SetupWizardPage() {
                             }}
                             placeholder="http://192.168.1.10:8096"
                             className={cn(
-                              'font-mono text-xs',
+                              'font-mono text-xs mp-privacy',
                               fieldErrors.msHost && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                             )}
                           />
@@ -1953,7 +1956,7 @@ export default function SetupWizardPage() {
                           启用播放加速
                         </label>
                         <div className="text-xs text-[var(--fg-muted)] mt-0.5">
-                          Emby / Jellyfin 播放网盘文件时直接走云端直链，起播更快。推荐：用 115 网盘时开启，纯本地媒体库可关闭。
+                          Emby / Jellyfin 播放网盘文件时直接走云端直链，起播更快。推荐：使用 115 / 移动云盘等网盘时开启，纯本地媒体库可关闭。
                         </div>
                       </div>
                       <Switch

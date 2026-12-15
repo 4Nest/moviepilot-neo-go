@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  Badge,
   Button,
   ConfirmDialog,
   DangerConfirmDialog,
@@ -82,13 +83,11 @@ export default function PluginDetailPage() {
 
   const toggleMut = useMutation({
     mutationFn: async (running: boolean) => {
-      const res = await api
-        .post(`plugin/${encodeURIComponent(pluginId)}/${running ? 'stop' : 'start'}`)
-        .catch(() => api.put(`plugin/${encodeURIComponent(pluginId)}`, { state: !running }))
+      const res = await api.post(`plugin/${encodeURIComponent(pluginId)}/${running ? 'stop' : 'start'}`)
       return assertApiSuccess(res, running ? '停用插件失败，请稍后重试' : '启用插件失败，请查看插件日志后重试')
     },
     onSuccess: (_, running) => {
-      toast.success(running ? '插件已停用' : '插件已启用')
+      toast.success(running ? '插件进程已停用' : '插件进程已启动')
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: (err, running) =>
@@ -143,7 +142,8 @@ export default function PluginDetailPage() {
   const useCustomMount = hasCustomUiEntry && renderMode !== 'json_schema' && renderMode !== 'declarative'
 
   const title = schema?.title || plugin?.name || pluginId
-  const isActive = Boolean(plugin?.enabled || plugin?.running)
+  const isActive = Boolean(plugin?.running)
+  const isBusinessDisabled = Boolean(plugin && plugin.running && !plugin.enabled)
   const pendingGrant = Boolean(plugin && isPluginPendingGrant(plugin))
 
   return (
@@ -166,7 +166,7 @@ export default function PluginDetailPage() {
                 status={
                   plugin?.missing_binaries.length || plugin?.health === 'circuit_open'
                     ? 'err'
-                    : pendingGrant || plugin?.health === 'degraded'
+                    : pendingGrant || plugin?.health === 'degraded' || isBusinessDisabled
                       ? 'warn'
                       : isActive
                         ? 'ok'
@@ -182,6 +182,11 @@ export default function PluginDetailPage() {
                 </span>
               )}
               {plugin && <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />}
+              {isBusinessDisabled && (
+                <Badge tone="warn" className="shrink-0" title="插件子进程已运行以便访问界面，但插件内业务总开关处于关闭状态">
+                  业务已停用
+                </Badge>
+              )}
             </div>
           </div>
         </div>
@@ -189,9 +194,9 @@ export default function PluginDetailPage() {
         <div className="flex items-center gap-2 shrink-0">
           {plugin && (
             <label className="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-              <span>{isActive ? '已启用' : '已停用'}</span>
+              <span>{isActive ? (plugin.enabled ? '运行中' : '进程运行中') : '已停用'}</span>
               <Switch
-                aria-label={`切换 ${title} 状态`}
+                aria-label={`切换 ${title} 进程启停`}
                 checked={isActive}
                 disabled={toggleMut.isPending}
                 onCheckedChange={() => toggleMut.mutate(isActive)}
@@ -275,7 +280,7 @@ export default function PluginDetailPage() {
                 )}
               </div>
               {plugin.last_error && (
-                <p className="text-xs font-mono opacity-90 break-all">{plugin.last_error}</p>
+                <p className="text-xs font-mono opacity-90 break-all mp-privacy">{plugin.last_error}</p>
               )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -404,7 +409,9 @@ export default function PluginDetailPage() {
 
       <ConfirmDialog
         open={rollbackOpen}
-        onOpenChange={setRollbackOpen}
+        onOpenChange={open => {
+          if (!open && !rollbackMut.isPending) setRollbackOpen(false)
+        }}
         title="回滚至上一版本"
         description={
           plugin
@@ -419,7 +426,9 @@ export default function PluginDetailPage() {
 
       <DangerConfirmDialog
         open={resetOpen}
-        onOpenChange={setResetOpen}
+        onOpenChange={open => {
+          if (!open && !resetMut.isPending) setResetOpen(false)
+        }}
         title="重置插件状态？"
         description={
           plugin ? `确认重置「${plugin.name || plugin.id}」？此操作不可撤销。` : undefined

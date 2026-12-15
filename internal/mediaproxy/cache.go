@@ -30,9 +30,10 @@ type LinkCache struct {
 	fallbackTTL    time.Duration
 	metrics        *metricsCollector
 
-	mu      sync.RWMutex
-	entries map[string]linkCacheEntry
-	sf      singleflight.Group
+	mu          sync.RWMutex
+	entries     map[string]linkCacheEntry
+	sf          singleflight.Group
+	bgRefreshSF singleflight.Group
 }
 
 func NewLinkCache(
@@ -111,16 +112,117 @@ func isTrustedIP(ip net.IP, nets []*net.IPNet) bool {
 	return false
 }
 
+func (c *LinkCache) multiPlaybackActive() bool {
+	if c == nil || c.resolver == nil {
+		return false
+	}
+	if mp, ok := c.resolver.(interface{ MultiPlaybackEnabled() bool }); ok {
+		return mp.MultiPlaybackEnabled()
+	}
+	return false
+}
+
+// ResolvePlaybackClientIP 提取用于多端播放身份隔离的客户端 IP（在 trusted_proxies 与常见本机/私网反代下优先读 X-Forwarded-For / X-Real-IP）。
+func (c *LinkCache) ResolvePlaybackClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if c.ipBucketMode == IPBucketClientIP {
+		return ExtractClientIP(r, c.trustedProxies)
+	}
+	remoteHost := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = h
+	}
+	peerIP := net.ParseIP(strings.TrimSpace(remoteHost))
+	trustHeaders := peerIP != nil && (isTrustedIP(peerIP, c.trustedProxies) || peerIP.IsLoopback() || peerIP.IsPrivate())
+	if trustHeaders {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if ip := net.ParseIP(cand); ip != nil && !isTrustedIP(ip, c.trustedProxies) && !ip.IsLoopback() && !ip.IsPrivate() {
+					return ip.String()
+				}
+			}
+			if first := strings.TrimSpace(parts[0]); first != "" {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return remoteHost
+}
+
+// ExtractEmbyDeviceID 从 Query 或 Emby Authorization 头中提取播放端 DeviceId，用于区分同出口 IP 下的多台局域网设备。
+func ExtractEmbyDeviceID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, k := range []string{"DeviceId", "deviceId", "device_id", "X-Emby-Device-Id"} {
+		if v := strings.TrimSpace(r.URL.Query().Get(k)); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Emby-Device-Id")); v != "" {
+		return v
+	}
+	for _, hdr := range []string{r.Header.Get("X-Emby-Authorization"), r.Header.Get("Authorization")} {
+		lower := strings.ToLower(hdr)
+		idx := strings.Index(lower, "deviceid=")
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(hdr[idx+len("deviceid="):])
+		if strings.HasPrefix(rest, `"`) {
+			rest = rest[1:]
+			if end := strings.IndexByte(rest, '"'); end >= 0 {
+				return strings.TrimSpace(rest[:end])
+			}
+		} else if end := strings.IndexAny(rest, ", "); end >= 0 {
+			return strings.TrimSpace(rest[:end])
+		} else if rest != "" {
+			return rest
+		}
+	}
+	return ""
+}
+
 func (c *LinkCache) cacheKey(req domain.CloudLinkRequest, ipBucket string) string {
 	target := req.PickCode
 	if target == "" && req.ShareCode != "" {
 		target = "share:" + req.ShareCode + ":" + req.RemoteFileID
 	}
+	if target == "" && req.RemoteFileID != "" {
+		target = "file:" + req.RemoteFileID
+	}
 	if target == "" {
 		target = "path:" + req.CloudPath
 	}
 	ua := normalizeUA(req.UserAgent)
-	return req.StorageSlug + "|" + target + "|" + ua + "|" + ipBucket
+	bucket := ipBucket
+	// 开启多端独立直链时，仅对 115 按真实客户端 IP + DeviceId 分桶，避免异端误命中同一条缓存直链；
+	// 预热请求若携带了触发设备的 ClientIP / DeviceID，同样写入该设备桶以保证详情页/片尾预热可被后续播放命中。
+	isU115 := req.StorageSlug == "" || strings.EqualFold(req.StorageSlug, "u115") || strings.EqualFold(req.StorageSlug, "115")
+	if c.multiPlaybackActive() && isU115 {
+		clientIP := strings.TrimSpace(req.ClientIP)
+		dev := strings.TrimSpace(req.DeviceID)
+		if !req.IsPrewarm || clientIP != "" || dev != "" {
+			clientID := clientIP
+			if clientID == "" {
+				clientID = bucket
+			}
+			if dev != "" {
+				clientID = clientID + "|dev:" + dev
+			}
+			bucket = clientID
+		}
+	}
+	return req.StorageSlug + "|" + target + "|" + ua + "|" + bucket
 }
 
 func normalizeUA(ua string) string {
@@ -141,14 +243,19 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 			if c.metrics != nil {
 				c.metrics.cacheHits.Add(1)
 			}
-			// 进入提前 120s 续期窗口：立刻先返回当前仍有效的缓存（0 延迟），后台静默续期！
+			// 进入提前 120s 续期窗口：立刻先返回当前仍有效的缓存（0 延迟），后台走 singleflight 折叠静默续期！
 			if needBgRefresh && c.resolver != nil {
 				go func(rCopy domain.CloudLinkRequest) {
-					rCopy.ForceRefresh = true
-					rCopy.Priority = domain.QoSP0Realtime
-					bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
-					_, _ = c.fetchAndStore(bgCtx, key, rCopy)
+					_, _, _ = c.bgRefreshSF.Do(key, func() (any, error) {
+						if _, stillNeed, ok := c.lookup(key, time.Now()); ok && !stillNeed {
+							return nil, nil
+						}
+						rCopy.ForceRefresh = true
+						rCopy.Priority = domain.QoSP0Realtime
+						bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						return c.fetchAndStore(bgCtx, key, rCopy)
+					})
 				}(req)
 			}
 			return hit, true, nil

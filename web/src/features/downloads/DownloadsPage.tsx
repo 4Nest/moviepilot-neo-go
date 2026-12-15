@@ -482,6 +482,7 @@ export default function DownloadsPage() {
   const [historyPage, setHistoryPage] = useState(1)
   const [historyHasMore, setHistoryHasMore] = useState(true)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
   const [failedHistoryPosters, setFailedHistoryPosters] = useState<Record<number, boolean>>({})
 
   const clientsQ = useQuery({
@@ -517,6 +518,7 @@ export default function DownloadsPage() {
 
   const loadHistoryPage = async (targetPage: number, reset = false) => {
     setHistoryLoading(true)
+    setHistoryError(null)
     try {
       const res = await api.get<DownloadHistoryItem[] | { data?: DownloadHistoryItem[] }>('history/download', {
         page: targetPage,
@@ -531,7 +533,9 @@ export default function DownloadsPage() {
       setHistoryPage(targetPage)
       setHistoryHasMore(batch.length >= HISTORY_PAGE_SIZE)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载下载历史失败')
+      const msg = err instanceof Error ? err.message : '加载下载历史失败'
+      setHistoryError(msg)
+      toast.error(msg)
     } finally {
       setHistoryLoading(false)
     }
@@ -993,7 +997,9 @@ export default function DownloadsPage() {
             title={
               rawTasks.length === 0
                 ? activeClient
-                  ? `下载器「${activeClient}」暂无活跃任务`
+                  ? privacyMode
+                    ? '当前下载器暂无活跃任务'
+                    : `下载器「${activeClient}」暂无活跃任务`
                   : '暂无活跃下载任务'
                 : '无匹配的下载任务'
             }
@@ -1181,6 +1187,16 @@ export default function DownloadsPage() {
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-24 w-full rounded-lg" />
                 ))}
+              </div>
+            ) : historyError && historyItems.length === 0 ? (
+              <div className="p-4">
+                <QueryErrorState
+                  framed={false}
+                  title="加载下载历史失败"
+                  error={new Error(historyError)}
+                  onRetry={() => void loadHistoryPage(1, true)}
+                  retrying={historyLoading}
+                />
               </div>
             ) : historyItems.length === 0 ? (
               <EmptyState icon={<History className="h-7 w-7" />} title="暂无下载历史记录" />

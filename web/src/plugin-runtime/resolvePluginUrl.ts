@@ -5,7 +5,7 @@
  * 并自动附加 ?v=<version>-<sha8> 防止浏览器 HTTP 缓存命中旧版 ESM/CSS/HTML。
  */
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager'])
+const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe'])
 
 export type PluginAssetVersionInput =
   | string
@@ -19,9 +19,15 @@ export type PluginAssetVersionInput =
 
 function hasUnsafeCharacters(raw: string): boolean {
   if (!raw) return false
-  // 禁止反斜杠与 ASCII 控制字符
-  if (raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) {
+  // 禁止反斜杠与 ASCII 控制字符（0x00-0x1f、0x7f）
+  if (raw.includes('\\')) {
     return true
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      return true
+    }
   }
   return false
 }

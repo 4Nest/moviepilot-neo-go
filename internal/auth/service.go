@@ -197,11 +197,25 @@ func (s *Service) ValidateToken(ctx context.Context, tokenStr string, purpose st
 	if payload.PwdVer != "" {
 		currentFP := ComputePasswordFingerprint(s.cfg.SecretKey, user.HashedPassword)
 		if currentFP == "" || subtle.ConstantTimeCompare([]byte(payload.PwdVer), []byte(currentFP)) != 1 {
+			if s.logMgr != nil {
+				s.logMgr.Logger(domain.ScopeSystem).WarnContext(ctx, "拒绝已吊销会话令牌访问",
+					"username", user.Name,
+					"purpose", purpose,
+					"reason", "password_changed",
+				)
+			}
 			return nil, nil, ErrTokenRevoked
 		}
 	} else {
 		if revokedBefore, ok := s.getUserRevokedBefore(ctx, user.ID, user.Name); ok {
 			if float64(payload.IssuedAt) < revokedBefore {
+				if s.logMgr != nil {
+					s.logMgr.Logger(domain.ScopeSystem).WarnContext(ctx, "拒绝已吊销会话令牌访问",
+						"username", user.Name,
+						"purpose", purpose,
+						"reason", "token_revoked",
+					)
+				}
 				return nil, nil, ErrTokenRevoked
 			}
 		}
@@ -209,6 +223,13 @@ func (s *Service) ValidateToken(ctx context.Context, tokenStr string, purpose st
 
 	isCanonicalAdmin := user.IsSuperuser && user.Name == s.cfg.Superuser
 	if requireAdmin && !isCanonicalAdmin {
+		if s.logMgr != nil {
+			s.logMgr.Logger(domain.ScopeSystem).WarnContext(ctx, "拒绝非管理员访问管理员接口",
+				"username", user.Name,
+				"purpose", purpose,
+				"reason", "forbidden_admin",
+			)
+		}
 		return nil, nil, ErrForbiddenAdmin
 	}
 
@@ -268,10 +289,11 @@ func toFloat64(v any) (float64, bool) {
 // VerifyAPIToken 常时间比对系统全局 API_TOKEN（严格拒绝 mpm_ 个人 MCP 令牌）。
 func (s *Service) VerifyAPIToken(raw string) bool {
 	tok := strings.TrimSpace(raw)
-	if tok == "" || strings.HasPrefix(tok, "mpm_") || s.cfg.APIToken == "" {
+	expected := strings.TrimSpace(s.cfg.GetAPIToken())
+	if tok == "" || strings.HasPrefix(tok, "mpm_") || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.APIToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1
 }
 
 // SuperuserPayload 构建供受信全局 API_TOKEN 使用的管理员载荷。

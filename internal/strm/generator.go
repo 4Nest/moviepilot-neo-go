@@ -110,7 +110,7 @@ func IsSupportedStrmVideoExt(nameOrExt string) bool {
 func IsStagingCloudPath(cloudPath string, customPrefixes []string) bool {
 	prefixes := customPrefixes
 	if len(prefixes) == 0 {
-		prefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载"}
+		prefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载", "/TempStream"}
 	}
 	clean := path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(cloudPath), `\`, "/"), "/"))
 	for _, p := range prefixes {
@@ -222,17 +222,35 @@ func (g *Generator) Status() GenerateStatus {
 	return g.status
 }
 
+func generateModeLabel(mode GenerateMode) string {
+	switch mode {
+	case GenerateModeOverwrite:
+		return "覆写"
+	case GenerateModeSyncClean:
+		return "清孤儿"
+	default:
+		return "增量"
+	}
+}
+
 // Cancel 请求取消正在运行中的 STRM 扫描生成任务。
 func (g *Generator) Cancel() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if !g.status.Running || g.cancel == nil {
+		g.mu.Unlock()
 		return false
 	}
+	mode := g.status.Mode
+	curDir := g.status.CurrentDir
 	g.cancel()
+	g.mu.Unlock()
+	if g.logger != nil {
+		g.logger.WarnContext(context.Background(), "已请求中止 STRM 扫描生成任务",
+			"mode", mode, "current_dir", curDir)
+	}
 	return true
 }
 
@@ -307,6 +325,14 @@ func (g *Generator) RunSync(ctx context.Context, req GenerateRequest) (GenerateS
 }
 
 func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode GenerateMode) error {
+	modeLabel := generateModeLabel(mode)
+	if g.logger != nil {
+		g.logger.InfoContext(ctx, fmt.Sprintf("开始 STRM 扫描生成任务（模式=%s，目录映射 %d 个）", modeLabel, len(req.Mappings)),
+			"mode", string(mode),
+			"mode_label", modeLabel,
+			"mappings_total", len(req.Mappings),
+		)
+	}
 	var firstErr error
 	defer func() {
 		g.mu.Lock()
@@ -317,12 +343,54 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 		st := g.status
 		g.mu.Unlock()
 		if g.logger != nil {
-			g.logger.InfoContext(ctx, fmt.Sprintf("STRM 扫描生成结束（%s）：新建 %d / 更新 %d / 未变 %d / 跳过BDMV %d / 清理孤儿 %d / 错误 %d",
-				st.Mode, st.Created, st.Updated, st.Unchanged, st.SkippedBDMV, st.CleanedOrphans, st.Errors),
-				"mode", st.Mode, "created", st.Created, "updated", st.Updated, "unchanged", st.Unchanged,
-				"skipped_bdmv", st.SkippedBDMV, "cleaned_orphans", st.CleanedOrphans, "errors", st.Errors)
+			elapsedMs := st.FinishedAt.Sub(st.StartedAt).Milliseconds()
+			if elapsedMs < 0 {
+				elapsedMs = 0
+			}
+			skipped := st.Unchanged + st.SkippedBDMV + st.SkippedStaging
+			canceled := errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+			attrs := []any{
+				"mode", st.Mode,
+				"mode_label", modeLabel,
+				"mappings_total", st.MappingsTotal,
+				"mappings_done", st.MappingsDone,
+				"scanned_dirs", st.ScannedDirs,
+				"scanned_files", st.ScannedFiles,
+				"created", st.Created,
+				"updated", st.Updated,
+				"unchanged", st.Unchanged,
+				"skipped", skipped,
+				"skipped_bdmv", st.SkippedBDMV,
+				"skipped_staging", st.SkippedStaging,
+				"cleaned_orphans", st.CleanedOrphans,
+				"errors", st.Errors,
+				"span_ms", elapsedMs,
+			}
+			if st.LastError != "" {
+				attrs = append(attrs, "last_error", st.LastError)
+			}
+			switch {
+			case canceled:
+				attrs = append(attrs, "canceled", true)
+				g.logger.WarnContext(ctx, fmt.Sprintf("STRM 扫描生成已中止（模式=%s，耗时 %dms）：扫描文件 %d，新建 %d / 更新 %d / 跳过 %d / 清理孤儿 %d / 错误 %d",
+					modeLabel, elapsedMs, st.ScannedFiles, st.Created, st.Updated, skipped, st.CleanedOrphans, st.Errors), attrs...)
+			case st.Errors > 0 || firstErr != nil:
+				g.logger.WarnContext(ctx, fmt.Sprintf("STRM 扫描生成完成但存在错误（模式=%s，耗时 %dms）：扫描文件 %d，新建 %d / 更新 %d / 跳过 %d / 清理孤儿 %d / 错误 %d",
+					modeLabel, elapsedMs, st.ScannedFiles, st.Created, st.Updated, skipped, st.CleanedOrphans, st.Errors), attrs...)
+			default:
+				g.logger.InfoContext(ctx, fmt.Sprintf("STRM 扫描生成完成（模式=%s，耗时 %dms）：扫描文件 %d，新建 %d / 更新 %d / 跳过 %d / 清理孤儿 %d",
+					modeLabel, elapsedMs, st.ScannedFiles, st.Created, st.Updated, skipped, st.CleanedOrphans), attrs...)
+			}
 		}
 	}()
+
+	type rootCleanAgg struct {
+		root      string
+		generated map[string]bool
+		hadErrors bool
+	}
+	aggByRoot := make(map[string]*rootCleanAgg)
+	var orderedRoots []string
 
 	for _, m := range req.Mappings {
 		if err := ctx.Err(); err != nil {
@@ -330,15 +398,98 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			g.recordError(err)
 			return err
 		}
-		if err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes); err != nil {
+		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes)
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			g.recordError(err)
+			hadListErr = true
+		}
+		if cleanRoot := filepath.Clean(strings.TrimSpace(strmRoot)); cleanRoot != "" && cleanRoot != "." && cleanRoot != "/" {
+			agg, ok := aggByRoot[cleanRoot]
+			if !ok {
+				agg = &rootCleanAgg{
+					root:      cleanRoot,
+					generated: make(map[string]bool),
+				}
+				aggByRoot[cleanRoot] = agg
+				orderedRoots = append(orderedRoots, cleanRoot)
+			}
+			for p := range generated {
+				agg.generated[p] = true
+			}
+			if hadListErr {
+				agg.hadErrors = true
+			}
 		}
 		g.mu.Lock()
 		g.status.MappingsDone++
 		g.mu.Unlock()
+	}
+
+	// sync_clean 模式：先跨映射汇总（处理共用与嵌套 strmRoot），仅在零列举/解析错误且未取消时安全清理孤儿 .strm
+	if mode == GenerateModeSyncClean && ctx.Err() == nil && len(orderedRoots) > 0 {
+		allGenerated := make(map[string]bool)
+		for _, r := range orderedRoots {
+			for p := range aggByRoot[r].generated {
+				allGenerated[p] = true
+			}
+		}
+		sep := string(os.PathSeparator)
+		for _, r := range orderedRoots {
+			agg := aggByRoot[r]
+			// 若本目录或任意嵌套父/子映射发生列举错误，跳过该根目录清理以防大面积误删健康 .strm
+			blockedByError := agg.hadErrors
+			if !blockedByError {
+				for _, other := range orderedRoots {
+					if other == r || !aggByRoot[other].hadErrors {
+						continue
+					}
+					if strings.HasPrefix(other, r+sep) || strings.HasPrefix(r, other+sep) {
+						blockedByError = true
+						break
+					}
+				}
+			}
+			if blockedByError {
+				if g.logger != nil {
+					g.logger.WarnContext(ctx, fmt.Sprintf("STRM sync_clean 因本轮存在云端目录列举异常已跳过孤儿清理以防误删：%s", r),
+						"strm_root", r, "reason", "skip_clean_on_list_error")
+				}
+				continue
+			}
+			// 若存在外层已清理父根且父根未跳过，则跳过内层重复遍历
+			coveredByParent := false
+			for _, other := range orderedRoots {
+				if other != r && !aggByRoot[other].hadErrors && strings.HasPrefix(r, other+sep) {
+					coveredByParent = true
+					break
+				}
+			}
+			if coveredByParent {
+				continue
+			}
+			_ = filepath.WalkDir(r, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
+					return nil
+				}
+				if !allGenerated[filepath.Clean(p)] {
+					if err := g.writer.SafeDeleteStrm(ctx, p); err == nil {
+						g.mu.Lock()
+						g.status.CleanedOrphans++
+						g.mu.Unlock()
+					}
+				}
+				return nil
+			})
+		}
 	}
 	return firstErr
 }
@@ -349,11 +500,17 @@ func (g *Generator) recordError(err error) {
 	}
 	g.mu.Lock()
 	g.status.Errors++
+	errCount := g.status.Errors
+	curDir := g.status.CurrentDir
 	g.status.LastError = err.Error()
 	g.mu.Unlock()
+	if g.logger != nil && errCount <= 5 && !errors.Is(err, context.Canceled) {
+		g.logger.WarnContext(context.Background(), fmt.Sprintf("STRM 扫描生成单步异常：%s", err.Error()),
+			"current_dir", curDir, "error_seq", errCount, "error", err.Error())
+	}
 }
 
-func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string) error {
+func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string) (string, map[string]bool, bool, error) {
 	slug := strings.TrimSpace(m.StorageSlug)
 	if slug == "" {
 		slug = "u115"
@@ -364,20 +521,20 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		strmRoot = g.writer.Projector().StrmRoot
 	}
 	if strmRoot == "" {
-		return errors.New("缺少本地 STRM 输出目录")
+		return "", nil, true, errors.New("缺少本地 STRM 输出目录")
 	}
 	if IsStagingCloudPath(cloudRoot, stagingPrefixes) {
 		g.mu.Lock()
 		g.status.SkippedStaging++
 		g.mu.Unlock()
-		return nil
+		return strmRoot, nil, false, nil
 	}
 
 	rootCID := "0"
 	if cloudRoot != "/" && g.resolver != nil {
 		cid, err := g.resolver(ctx, slug, cloudRoot)
 		if err != nil {
-			return fmt.Errorf("解析云端目录失败(%s): %w", cloudRoot, err)
+			return strmRoot, nil, true, fmt.Errorf("解析云端目录失败(%s): %w", cloudRoot, err)
 		}
 		if cid != "" {
 			rootCID = cid
@@ -391,10 +548,11 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	queue := []dirTask{{cid: rootCID, cloudPath: cloudRoot}}
 	generatedStrms := make(map[string]bool)
 	proj := g.writer.Projector()
+	hadListErr := false
 
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return strmRoot, generatedStrms, true, err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -413,6 +571,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 
 		children, err := g.lister(ctx, slug, cur.cid, cur.cloudPath)
 		if err != nil {
+			hadListErr = true
 			g.recordError(fmt.Errorf("列举云端目录失败(%s): %w", cur.cloudPath, err))
 			continue
 		}
@@ -464,29 +623,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		}
 	}
 
-	// sync_clean 模式：清理本地目标目录中本次扫描未命中的孤儿 .strm（严格保护 .ass/.srt/.nfo/-mediainfo.json）
-	if mode == GenerateModeSyncClean {
-		_ = filepath.WalkDir(strmRoot, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil || d.IsDir() {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
-				return nil
-			}
-			if !generatedStrms[filepath.Clean(p)] {
-				if err := g.writer.SafeDeleteStrm(ctx, p); err == nil {
-					g.mu.Lock()
-					g.status.CleanedOrphans++
-					g.mu.Unlock()
-				}
-			}
-			return nil
-		})
-	}
-	return nil
+	return strmRoot, generatedStrms, hadListErr, nil
 }
 
 func (g *Generator) writeEntryStrm(

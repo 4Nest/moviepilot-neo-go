@@ -424,12 +424,67 @@ func TestSchedulerIdleNoiseSuppressionAndRichSummary(t *testing.T) {
 	_ = sched2.RunNow(context.Background(), "failing_job")
 
 	searchRes, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeSearch, Limit: 10})
-	if len(searchRes.Items) != 1 || !strings.Contains(searchRes.Items[0].Message, "手动任务[手动同步站点]完成：3 个站点均正常无需更新") {
-		t.Fatalf("手动触发任务即便是无变更也应输出 1 条高密度 INFO，实际=%+v", searchRes.Items)
+	var hasManualStart, hasManualDone bool
+	for _, it := range searchRes.Items {
+		if it.Level == "INFO" && strings.Contains(it.Message, "开始执行手动任务[手动同步站点]") {
+			hasManualStart = true
+		}
+		if it.Level == "INFO" && strings.Contains(it.Message, "手动任务[手动同步站点]完成：3 个站点均正常无需更新") {
+			hasManualDone = true
+		}
+	}
+	if len(searchRes.Items) != 2 || !hasManualStart || !hasManualDone {
+		t.Fatalf("手动触发任务即便是无变更也应输出开始+完成 2 条 INFO，实际=%+v", searchRes.Items)
 	}
 	c115Res, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeCloud115, Limit: 10})
-	if len(c115Res.Items) != 1 || c115Res.Items[0].Level != "ERROR" || !strings.Contains(c115Res.Items[0].Message, "定时任务[异常巡检任务]执行失败：上游超时") {
-		t.Fatalf("失败任务应输出清晰 ERROR，实际=%+v", c115Res.Items)
+	var hasFailStart, hasFailErr bool
+	for _, it := range c115Res.Items {
+		if it.Level == "INFO" && strings.Contains(it.Message, "开始执行手动任务[异常巡检任务]") {
+			hasFailStart = true
+		}
+		if it.Level == "ERROR" && strings.Contains(it.Message, "定时任务[异常巡检任务]执行失败：上游超时") {
+			hasFailErr = true
+		}
+	}
+	if len(c115Res.Items) != 2 || !hasFailStart || !hasFailErr {
+		t.Fatalf("手动触发失败任务应输出开始 INFO 与失败 ERROR，实际=%+v", c115Res.Items)
+	}
+
+	// 验证手动重叠触发输出 WARN
+	blockStart := make(chan struct{})
+	blockRelease := make(chan struct{})
+	_ = sched2.Register(JobConfig{
+		ID:       "overlap_manual",
+		Name:     "重叠手动任务",
+		LogScope: domain.ScopeSystem,
+		Fn: func(_ context.Context, _ ProgressReporter) error {
+			close(blockStart)
+			<-blockRelease
+			return nil
+		},
+	})
+	var overlapWG sync.WaitGroup
+	overlapWG.Add(1)
+	go func() {
+		defer overlapWG.Done()
+		_ = sched2.RunNow(context.Background(), "overlap_manual")
+	}()
+	<-blockStart
+	skipRes := sched2.RunNow(context.Background(), "overlap_manual")
+	close(blockRelease)
+	overlapWG.Wait()
+	if skipRes.Status != StatusSkipped {
+		t.Fatalf("重叠手动触发应返回 skipped，实际=%+v", skipRes)
+	}
+	sysRes, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeSystem, Limit: 10})
+	hasOverlapWarn := false
+	for _, it := range sysRes.Items {
+		if it.Level == "WARN" && strings.Contains(it.Message, "手动任务[重叠手动任务]跳过：上一轮仍在运行") {
+			hasOverlapWarn = true
+		}
+	}
+	if !hasOverlapWarn {
+		t.Fatalf("手动任务重叠跳过应输出 WARN，实际=%+v", sysRes.Items)
 	}
 
 	// 开启 transfer 板块临时 DEBUG 后，验证空转定时任务可见于 transfer 板块且不进 all

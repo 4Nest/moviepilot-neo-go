@@ -14,7 +14,8 @@ const (
 	EventTransferFailed   EventType = "transfer.failed"
 	EventCloudUploaded    EventType = "cloud.uploaded"
 	EventCloudLifeEvent   EventType = "cloud.life_event"
-	EventCloudGuardTrip   EventType = "cloud.guard_tripped"
+	EventCloudGuardTrip    EventType = "cloud.guard_tripped"
+	EventCloudGuardRecover EventType = "cloud.guard_recovered"
 	EventStrmUpdated      EventType = "strm.updated"
 	EventStrmDeleted      EventType = "strm.deleted"
 

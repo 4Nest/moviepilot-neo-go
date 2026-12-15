@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { Badge, Button, Checkbox, cn, formatBytes } from '@/design-system'
 import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   SiteFavicon,
   formatRatio,
@@ -64,6 +65,7 @@ export function SiteTableView({
   onDelete,
   onResetCircuit,
 }: SiteTableViewProps) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [sortKey, setSortKey] = useState<SortKey>('pri')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
 
@@ -264,7 +266,7 @@ export function SiteTableView({
                         <>
                           <span
                             className="text-[var(--status-err)] font-sans font-medium"
-                            title={stat.last_error || undefined}
+                            title={privacyMode ? undefined : stat.last_error || undefined}
                           >
                             已熔断
                           </span>

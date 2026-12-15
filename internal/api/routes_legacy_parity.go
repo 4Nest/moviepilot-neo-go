@@ -15,6 +15,7 @@ import (
 	"html"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,7 +33,9 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
+	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 )
 
 // registerLegacyParityRoutes 注册前端 1:1 复刻老 Neo 所需的补齐后端端点。
@@ -1086,14 +1089,16 @@ var (
 	}
 	blockedSystemPrefixes = []string{
 		"/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot",
-		"/sbin", "/usr/sbin", "/var/run", "/run",
+		"/sbin", "/usr/sbin", "/usr/bin", "/bin", "/lib", "/lib64",
+		"/var/run", "/run", "/var/log", "/var/lib", "/root", "/app",
 	}
 	blockedPathSegments = map[string]bool{
 		".ssh": true, ".gnupg": true, ".aws": true, ".kube": true, ".git": true,
 	}
 	blockedFileNames = map[string]bool{
 		"user.db": true, "user.db-wal": true, "user.db-shm": true,
-		"app.env": true, ".env": true, "passwd": true, "shadow": true,
+		"app.env": true, ".env": true, ".initial_admin_password": true,
+		".htpasswd": true, ".netrc": true, "passwd": true, "shadow": true,
 		"sudoers": true, "id_rsa": true, "id_ed25519": true, "id_ecdsa": true,
 		"authorized_keys": true, "known_hosts": true, "credentials": true,
 	}
@@ -1135,6 +1140,48 @@ func hasDotDotSegment(raw string) bool {
 	return false
 }
 
+func normalizePathVariants(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		absPath = filepath.Clean(trimmed)
+	}
+	absClean := filepath.Clean(absPath)
+	out := []string{absClean}
+	if realPath, err := evalNearestExistingSymlinks(absClean); err == nil {
+		realClean := filepath.Clean(realPath)
+		if realClean != "" && realClean != absClean {
+			out = append(out, realClean)
+		}
+	}
+	return out
+}
+
+func pathSameOrUnder(candidate, protected string) bool {
+	c := strings.ToLower(filepath.ToSlash(filepath.Clean(candidate)))
+	p := strings.ToLower(filepath.ToSlash(filepath.Clean(protected)))
+	if p == "" || p == "/" || p == "." {
+		return false
+	}
+	return c == p || strings.HasPrefix(c, p+"/")
+}
+
+func (s *Server) protectedConfigAndDBPaths() (dirs []string, files []string) {
+	if s == nil || s.deps.Config == nil || s.deps.Config.Bootstrap == nil {
+		return nil, nil
+	}
+	if cfgDir := strings.TrimSpace(s.deps.Config.Bootstrap.ConfigDir); cfgDir != "" {
+		dirs = append(dirs, normalizePathVariants(cfgDir)...)
+	}
+	if dbPath := strings.TrimSpace(s.deps.Config.Bootstrap.DBSQLitePath); dbPath != "" {
+		files = append(files, normalizePathVariants(dbPath)...)
+	}
+	return dirs, files
+}
+
 func (s *Server) isBlockedSensitivePath(p string) bool {
 	clean := filepath.Clean(p)
 	low := strings.ToLower(filepath.ToSlash(clean))
@@ -1155,16 +1202,45 @@ func (s *Server) isBlockedSensitivePath(p string) bool {
 	if blockedFileNames[base] || strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".sqlite") || strings.HasSuffix(base, ".sqlite3") || strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
 		return true
 	}
-	// 禁止泄露当前实例的 DB 文件或 ConfigDir 中的数据库/敏感凭证
-	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
-		if dbPath := strings.TrimSpace(s.deps.Config.Bootstrap.DBSQLitePath); dbPath != "" {
-			if absDB, err := filepath.Abs(dbPath); err == nil {
-				if realDB, err := filepath.EvalSymlinks(absDB); err == nil {
-					absDB = realDB
-				}
-				if filepath.Clean(clean) == filepath.Clean(absDB) {
-					return true
-				}
+	// 整目录封禁 ConfigDir 及实例数据库文件（兼容符号链接解析前后双路径）
+	cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
+	candVariants := normalizePathVariants(clean)
+	for _, cand := range candVariants {
+		for _, dir := range cfgDirs {
+			if pathSameOrUnder(cand, dir) {
+				return true
+			}
+		}
+		for _, f := range dbFiles {
+			if pathSameOrUnder(cand, f) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isProtectedOrAncestorPath 判断目标路径本身或其子树是否包含任何系统敏感目录、ConfigDir 或数据库文件，
+// 防止通过删除/重命名父目录（如 /config、/etc 或其上级目录）绕过单文件黑名单。
+func (s *Server) isProtectedOrAncestorPath(rawPath string) bool {
+	clean := filepath.Clean(rawPath)
+	if clean == "/" || clean == "." {
+		return true
+	}
+	if s.isBlockedSensitivePath(clean) {
+		return true
+	}
+	candVariants := normalizePathVariants(clean)
+	cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
+	protected := make([]string, 0, len(blockedSystemPrefixes)+len(cfgDirs)+len(dbFiles))
+	protected = append(protected, blockedSystemPrefixes...)
+	protected = append(protected, cfgDirs...)
+	protected = append(protected, dbFiles...)
+
+	for _, cand := range candVariants {
+		for _, prot := range protected {
+			if pathSameOrUnder(cand, prot) || pathSameOrUnder(prot, cand) {
+				return true
 			}
 		}
 	}
@@ -1922,6 +1998,7 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 	targetName := rawURL
 
 	targets := s.buildNetTestTargets(ctx)
+	isConfiguredInternalTarget := false
 	if targetID != "" {
 		found := false
 		for _, t := range targets {
@@ -1930,6 +2007,9 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 				useProxy = t.Proxy
 				targetName = t.Name
 				found = true
+				if strings.HasPrefix(t.ID, "mediaserver:") || strings.HasPrefix(t.ID, "downloader:") {
+					isConfiguredInternalTarget = true
+				}
 				break
 			}
 		}
@@ -1938,11 +2018,21 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if rawURL != "" {
+		parsedRaw, perr := url.Parse(rawURL)
 		for _, t := range targets {
 			if t.URL == rawURL {
 				useProxy = t.Proxy
 				targetName = t.Name
+				if strings.HasPrefix(t.ID, "mediaserver:") || strings.HasPrefix(t.ID, "downloader:") {
+					isConfiguredInternalTarget = true
+				}
 				break
+			}
+			if perr == nil && (strings.HasPrefix(t.ID, "mediaserver:") || strings.HasPrefix(t.ID, "downloader:")) {
+				if tu, terr := url.Parse(t.URL); terr == nil && strings.EqualFold(tu.Scheme, parsedRaw.Scheme) && strings.EqualFold(tu.Host, parsedRaw.Host) {
+					isConfiguredInternalTarget = true
+					targetName = t.Name
+				}
 			}
 		}
 	} else {
@@ -1955,10 +2045,21 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "仅支持有效的 http/https 地址"})
 		return
 	}
-	// 拦截云主机元数据 IP
-	if host := strings.ToLower(u.Hostname()); host == "169.254.169.254" || host == "metadata.google.internal" {
+	// 始终拦截云主机元数据地址与链路本地/未指定 IP
+	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if lowHost == "169.254.169.254" || lowHost == "metadata.google.internal" {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "禁止探测云元数据地址"})
 		return
+	}
+	if ip := net.ParseIP(lowHost); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()) {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
+		return
+	}
+	if !isConfiguredInternalTarget {
+		if verr := notify.ValidateExternalURL(ctx, rawURL, false); verr != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
+			return
+		}
 	}
 
 	testCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -2040,11 +2141,31 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cli := s.newConfiguredHTTPClient(testCtx, 8*time.Second, useProxy)
-
-	// 实际探测地址：对 TMDB API 自动附带已配置的只读 api_key（绝不回显至响应 JSON）
+	// 实际探测地址：仅对精确匹配的官方/已配置 TMDB API 域名附带只读 api_key（绝不匹配子串，严防密钥外泄）
 	probeURL := rawURL
-	if strings.Contains(strings.ToLower(u.Hostname()), "themoviedb.org") && strings.Contains(u.Path, "/3/") && !strings.Contains(rawURL, "api_key=") {
+	attachedTMDBKey := false
+	isTrustedTMDBHost := func(host string) bool {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if h == "api.themoviedb.org" {
+			return true
+		}
+		if s.deps.Config != nil {
+			cfgDom := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_DOMAIN", ""))
+			if cfgDom != "" {
+				if !strings.Contains(cfgDom, "://") {
+					cfgDom = "https://" + cfgDom
+				}
+				if cu, cerr := url.Parse(cfgDom); cerr == nil {
+					ch := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cu.Hostname()), "."))
+					if ch != "" && h == ch {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if isTrustedTMDBHost(u.Hostname()) && strings.HasPrefix(u.Path, "/3/") && !strings.Contains(rawURL, "api_key=") {
 		tmdbKey := ""
 		if s.deps.Config != nil {
 			tmdbKey = strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_KEY", ""))
@@ -2057,6 +2178,40 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 			sep = "&"
 		}
 		probeURL = probeURL + sep + "api_key=" + url.QueryEscape(tmdbKey)
+		attachedTMDBKey = true
+	}
+
+	var cli *http.Client
+	if !isConfiguredInternalTarget && !useProxy {
+		cli = notify.NewSSRFSafeHTTPClient(8*time.Second, false)
+	} else {
+		cli = s.newConfiguredHTTPClient(testCtx, 8*time.Second, useProxy)
+	}
+	origCheckRedirect := cli.CheckRedirect
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		if attachedTMDBKey && !isTrustedTMDBHost(req.URL.Hostname()) {
+			return fmt.Errorf("%w: 禁止带密钥探测跨域重定向", notify.ErrSSRFBlocked)
+		}
+		if !isConfiguredInternalTarget {
+			if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+				return err
+			}
+		} else {
+			rh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.URL.Hostname()), "."))
+			if rh == "169.254.169.254" || rh == "metadata.google.internal" {
+				return notify.ErrSSRFBlocked
+			}
+			if ip := net.ParseIP(rh); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+				return notify.ErrSSRFBlocked
+			}
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+		return nil
 	}
 
 	// 豆瓣等启用 WAF 反爬或 Emby 等仅允许 GET 的 REST 端点直接走 GET；其余目标优先 HEAD，遇 400/403/404/405/501 自动回退 GET
@@ -2105,7 +2260,7 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 	if err != nil || resp == nil {
 		errMsg := "连接失败"
 		if err != nil {
-			errMsg = err.Error()
+			errMsg = logging.RedactString(err.Error())
 		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: false,
@@ -2617,6 +2772,7 @@ func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", icon.ContentType)
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(icon.Data)
 		return
@@ -2721,7 +2877,7 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 		return nil
 	}
 	ct := detectIconContentType(data, resp.Header.Get("Content-Type"))
-	if ct == "" {
+	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
 		return nil
 	}
 	return &cachedSiteIcon{

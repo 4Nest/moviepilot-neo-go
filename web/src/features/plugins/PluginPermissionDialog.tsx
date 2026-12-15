@@ -291,7 +291,13 @@ export function PluginPermissionDialog({
   }, [inspectData, isGrantMode, addedCount])
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={next => {
+        if (!next && submitMut.isPending) return
+        onOpenChange(next)
+      }}
+    >
       <DialogContent size="md">
         <DialogHeader>
           <div className="flex items-center gap-2 flex-wrap">

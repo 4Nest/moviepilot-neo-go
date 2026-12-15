@@ -691,9 +691,15 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 		jobLog = s.loggerFn(logScope)
 	}
 	if jobLog != nil {
-		// 定时任务开始默认降为 DEBUG，彻底消灭每轮空洞「开始执行」刷屏全局摘要
-		jobLog.DebugContext(runCtx, fmt.Sprintf("开始执行定时任务[%s]", name),
-			"job_id", entry.id, "job_name", name, "trigger", triggerKind)
+		if manual {
+			// 手动触发一律输出 INFO 任务开始，确保用户点击「立即执行」后可在日志实时观测
+			jobLog.InfoContext(runCtx, fmt.Sprintf("开始执行手动任务[%s]", name),
+				"job_id", entry.id, "job_name", name, "trigger", triggerKind)
+		} else {
+			// 自动定时任务开始默认降为 DEBUG，彻底消灭每轮空洞「开始执行」刷屏全局摘要
+			jobLog.DebugContext(runCtx, fmt.Sprintf("开始执行定时任务[%s]", name),
+				"job_id", entry.id, "job_name", name, "trigger", triggerKind)
+		}
 	}
 
 	var runErr error

@@ -2,6 +2,7 @@ package strm
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -449,5 +450,139 @@ func TestWriterCustomTemplateAndRewriteKeepMtime(t *testing.T) {
 	stats2, err := writer.RewriteExistingKeepMtime(ctx)
 	if err != nil || stats2.Updated != 0 || stats2.Unchanged != 1 {
 		t.Fatalf("重复执行应幂等跳过，实际 err=%v stats=%+v", err, stats2)
+	}
+}
+
+func TestExtractRedirectDeviceIDSupportsPlexHeaderAndQuery(t *testing.T) {
+	// 1. Plex Header 透传
+	req1 := httptest.NewRequest(http.MethodGet, "/redirect/p/pc123/test.mkv", nil)
+	req1.Header.Set("X-Plex-Client-Identifier", "plex-atv-living-room")
+	if got := extractRedirectDeviceID(req1); got != "plex-atv-living-room" {
+		t.Fatalf("期望从 X-Plex-Client-Identifier Header 提取设备 ID，实际=%q", got)
+	}
+
+	// 2. Plex Query 透传
+	req2 := httptest.NewRequest(http.MethodGet, "/redirect/p/pc123/test.mkv?X-Plex-Client-Identifier=plex-iphone-01", nil)
+	if got := extractRedirectDeviceID(req2); got != "plex-iphone-01" {
+		t.Fatalf("期望从 X-Plex-Client-Identifier Query 提取设备 ID，实际=%q", got)
+	}
+
+	// 3. Emby Header 兼容不受影响
+	req3 := httptest.NewRequest(http.MethodGet, "/redirect/p/pc123/test.mkv", nil)
+	req3.Header.Set("X-Emby-Device-Id", "emby-infuse-01")
+	if got := extractRedirectDeviceID(req3); got != "emby-infuse-01" {
+		t.Fatalf("期望兼容 X-Emby-Device-Id，实际=%q", got)
+	}
+}
+
+func TestGeneratorSyncCleanSkipsOnListErrorAndSharedRoot(t *testing.T) {
+	if !IsStagingCloudPath("/TempStream/mp-1234/demo.mkv", nil) {
+		t.Fatalf("默认中转黑名单必须拦截 /TempStream")
+	}
+
+	tmpDir := t.TempDir()
+	strmRoot := filepath.Join(tmpDir, "strm")
+	store := NewMemoryStore()
+	writer := NewWriter(WriterConfig{
+		Projector:       domain.PathProjector{CloudRoot: "/media", StrmRoot: strmRoot},
+		RedirectBaseURL: "http://127.0.0.1:4500/redirect",
+		Store:           store,
+	})
+
+	// 预先放置健康文件与真实孤儿文件
+	healthyA := filepath.Join(strmRoot, "A", "movieA.strm")
+	healthyB := filepath.Join(strmRoot, "B", "movieB.strm")
+	orphan := filepath.Join(strmRoot, "orphan.strm")
+	for _, p := range []string{healthyA, healthyB, orphan} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("http://127.0.0.1:4500/redirect/p/old/x.mkv\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 子目录列举失败时，sync_clean 必须跳过清理，绝不误删 healthyA/healthyB/orphan
+	failGen := NewGenerator(writer, store, func(_ context.Context, _, cid, cloudPath string) ([]CloudEntry, error) {
+		switch cloudPath {
+		case "/media":
+			return []CloudEntry{
+				{FileID: "dA", Name: "A", Path: "/media/A", IsDir: true},
+				{FileID: "dB", Name: "B", Path: "/media/B", IsDir: true},
+			}, nil
+		case "/media/A":
+			return []CloudEntry{
+				{FileID: "fA", Name: "movieA.mkv", Path: "/media/A/movieA.mkv", PickCode: "pcA", Size: 100},
+			}, nil
+		case "/media/B":
+			return nil, errors.New("429 rate limited")
+		default:
+			return nil, nil
+		}
+	}, func(_ context.Context, _, _ string) (string, error) { return "cid_media", nil }, nil, nil)
+
+	st1, _ := failGen.RunSync(context.Background(), GenerateRequest{
+		Mode: GenerateModeSyncClean,
+		Mappings: []SyncMapping{
+			{ID: "m1", StorageSlug: "u115", CloudDir: "/media", StrmDir: strmRoot, Enabled: true},
+		},
+	})
+	if st1.CleanedOrphans != 0 {
+		t.Fatalf("列举失败时 sync_clean 必须跳过清理，实际 cleaned=%d", st1.CleanedOrphans)
+	}
+	if _, err := os.Stat(healthyB); err != nil {
+		t.Fatalf("列举失败目录下健康 STRM 不得被误删: %v", err)
+	}
+
+	// 2. 多映射共用同一 strmRoot 且均成功时：汇总两边 generatedStrms，互不误删对方，仅清理真正孤儿
+	okGen := NewGenerator(writer, store, func(_ context.Context, slug, _, cloudPath string) ([]CloudEntry, error) {
+		switch cloudPath {
+		case "/cloud115":
+			return []CloudEntry{{FileID: "fA", Name: "movieA.mkv", Path: "/cloud115/movieA.mkv", PickCode: "pcA", Size: 100}}, nil
+		case "/cloud139":
+			return []CloudEntry{{FileID: "fB", Name: "movieB.mkv", Path: "/cloud139/movieB.mkv", Size: 200}}, nil
+		default:
+			return nil, nil
+		}
+	}, func(_ context.Context, _, p string) (string, error) { return p, nil }, nil, nil)
+
+	st2, err := okGen.RunSync(context.Background(), GenerateRequest{
+		Mode: GenerateModeSyncClean,
+		Mappings: []SyncMapping{
+			{ID: "m115", StorageSlug: "u115", CloudDir: "/cloud115", StrmDir: filepath.Join(strmRoot, "A"), Enabled: true},
+			{ID: "m139", StorageSlug: "u139", CloudDir: "/cloud139", StrmDir: filepath.Join(strmRoot, "B"), Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("正常双映射 sync_clean 失败: %v", err)
+	}
+	if _, err := os.Stat(healthyA); err != nil {
+		t.Fatalf("映射 A 的 STRM 不应被误删: %v", err)
+	}
+	if _, err := os.Stat(healthyB); err != nil {
+		t.Fatalf("映射 B 的 STRM 不应被误删: %v", err)
+	}
+	// 同 strmRoot 共享场景：两条映射指向完全相同的 strmRoot
+	if err := os.WriteFile(filepath.Join(strmRoot, "shared_orphan.strm"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := okGen.RunSync(context.Background(), GenerateRequest{
+		Mode: GenerateModeSyncClean,
+		Mappings: []SyncMapping{
+			{ID: "s1", StorageSlug: "u115", CloudDir: "/cloud115", StrmDir: strmRoot, Enabled: true},
+			{ID: "s2", StorageSlug: "u139", CloudDir: "/cloud139", StrmDir: strmRoot, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("共享根双映射 sync_clean 失败: %v", err)
+	}
+	if st3.CleanedOrphans < 1 {
+		t.Fatalf("共享根应清理真正孤儿，实际=%d (st2=%d)", st3.CleanedOrphans, st2.CleanedOrphans)
+	}
+	if _, err := os.Stat(filepath.Join(strmRoot, "movieA.strm")); err != nil {
+		t.Fatalf("共享根下映射 1 的 movieA.strm 不应被映射 2 误删: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(strmRoot, "movieB.strm")); err != nil {
+		t.Fatalf("共享根下映射 2 的 movieB.strm 不应被映射 1 误删: %v", err)
 	}
 }

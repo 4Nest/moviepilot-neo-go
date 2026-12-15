@@ -71,7 +71,7 @@ jobs:
           if [ -f "./cmd/mp-neo/main.go" ]; then
             CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo
           else
-            git clone --depth 1 --branch "${{ inputs.mp_neo_ref }}" https://github.com/4Nest/moviepilot-neo.git /tmp/mp-neo-src
+            git clone --depth 1 --branch "${{ inputs.mp_neo_ref }}" https://github.com/4Nest/moviepilot-neo-go.git /tmp/mp-neo-src
             (cd /tmp/mp-neo-src && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo)
           fi
           chmod +x /tmp/mp-neo

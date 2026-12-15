@@ -88,6 +88,7 @@ type Client struct {
 	linkCache map[string]cachedDirectLink
 	linkSF    singleflight.Group
 	readSF    singleflight.Group
+	multiPlay *multiPlaybackManager
 
 	policyMu sync.RWMutex
 
@@ -133,6 +134,10 @@ func NewClient(cfg Config) *Client {
 		}
 	}
 
+	mpPolicy := DefaultMultiPlaybackPolicy()
+	if cfg.MultiPlayback != nil {
+		mpPolicy = *cfg.MultiPlayback
+	}
 	qos := NewQoSScheduler(cfg.StorageSlug, cfg.APIQPS, cfg.DownURLQPS, cfg.GuardCooldown, cfg.EventPublisher, cfg.Notifier)
 	qos.SetLogger(cfg.Logger)
 	return &Client{
@@ -152,6 +157,7 @@ func NewClient(cfg Config) *Client {
 		pkceQRs:      make(map[string]*PKCEAuthSession),
 		cookieQRs:    make(map[string]*CookieQRSession),
 		linkCache:    make(map[string]cachedDirectLink),
+		multiPlay:    newMultiPlaybackManager(mpPolicy),
 		uploadCache:  cfg.UploadCache,
 		treeStore:    cfg.TreeStore,
 		offlineStore: cfg.OfflineStore,
@@ -201,6 +207,22 @@ func (c *Client) OfflineStore() OfflineTaskStore { return c.offlineStore }
 // GuardState 实现 domain.CloudLinkResolver.GuardState。
 func (c *Client) GuardState(_ context.Context, _ string) domain.CloudGuardState {
 	return c.qos.GuardState()
+}
+
+// TransferGuardStatus 返回 115 整理/上传通道（全局熔断 + openapi 通道）的实时风控冷却状态、最晚截止时间与原因。
+func (c *Client) TransferGuardStatus() (cooling bool, until time.Time, reason string) {
+	if c == nil || c.qos == nil {
+		return false, time.Time{}, ""
+	}
+	return c.qos.TransferGuardStatus()
+}
+
+// SetOnTransferGuardRecovered 注册 115 整理通道风控冷却结束后的自动唤醒回调。
+func (c *Client) SetOnTransferGuardRecovered(fn func(reason string)) {
+	if c == nil || c.qos == nil {
+		return
+	}
+	c.qos.SetOnTransferGuardRecovered(fn)
 }
 
 // UpdateRuntimePolicy 热更新 115 直链通道优先级、目录/直链 QPS 令牌速率与风控最大冷却封顶时长。
@@ -351,7 +373,7 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 func (c *Client) ActiveChannelLabel() string {
 	hasCK := c.HasCookieChannel()
 	hasOA := c.HasOpenAPIChannel()
-	switch c.cfg.ChannelPriority {
+	switch c.channelPriority() {
 	case PriorityOpenAPIFirst:
 		if hasOA {
 			return "openapi"
@@ -1348,19 +1370,22 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 	if slug == "" {
 		slug = c.cfg.StorageSlug
 	}
-	cacheKey := directLinkCacheKey(slug, req)
+	routedReq, isMultiCopy := c.routeMultiPlayback(ctx, req)
+	cacheKey := directLinkCacheKey(slug, routedReq)
 	now := time.Now()
 
-	if !req.ForceRefresh {
+	if !routedReq.ForceRefresh {
 		if hit, ok := c.getCachedLink(cacheKey, now, false); ok {
+			hit.MultiPlaybackCopy = isMultiCopy
 			return hit, nil
 		}
 	}
 
 	// 全局风控熔断期间：允许 P0 使用尚未彻底过期的缓存（即使已进入 120s 预续期窗口）保播放
 	if c.qos.IsGlobalGuardActive() {
-		if req.Priority == domain.QoSP0Realtime {
+		if routedReq.Priority == domain.QoSP0Realtime {
 			if hit, ok := c.getCachedLink(cacheKey, now, true); ok {
+				hit.MultiPlaybackCopy = isMultiCopy
 				return hit, nil
 			}
 			return nil, ErrCloudGuardTripped
@@ -1369,29 +1394,32 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 	}
 
 	v, err, _ := c.linkSF.Do(cacheKey, func() (any, error) {
-		if !req.ForceRefresh {
+		if !routedReq.ForceRefresh {
 			if hit, ok := c.getCachedLink(cacheKey, time.Now(), false); ok {
 				return hit, nil
 			}
 		}
-		return c.resolveDirectLinkUncached(ctx, req, cacheKey)
+		return c.resolveDirectLinkUncached(ctx, routedReq, cacheKey)
 	})
 	if err != nil {
 		// 远端失败时若有未彻底过期的旧缓存则保底返回（仅 P0）
-		if req.Priority == domain.QoSP0Realtime {
+		if routedReq.Priority == domain.QoSP0Realtime {
 			if hit, ok := c.getCachedLink(cacheKey, time.Now(), true); ok {
+				hit.MultiPlaybackCopy = isMultiCopy
 				return hit, nil
 			}
 		}
 		return nil, err
 	}
 	res := *(v.(*domain.CloudDirectLink))
+	res.MultiPlaybackCopy = isMultiCopy
 	return &res, nil
 }
 
 // PrewarmDirectLink 实现 domain.CloudLinkResolver.PrewarmDirectLink：以 P0 最高优静默预热缓存。
 func (c *Client) PrewarmDirectLink(ctx context.Context, req domain.CloudLinkRequest) error {
 	req.Priority = domain.QoSP0Realtime
+	req.IsPrewarm = true
 	_, err := c.ResolveDirectLink(ctx, req)
 	return err
 }
@@ -1414,12 +1442,38 @@ func (c *Client) getCachedLink(key string, now time.Time, allowNearExpiry bool) 
 	return &cp, true
 }
 
+const maxDirectLinkCacheEntries = 4096
+
 func (c *Client) putCachedLink(key string, link domain.CloudDirectLink) {
+	now := time.Now()
 	refreshAt := link.ExpiresAt.Add(-c.cfg.LinkRefreshAhead)
-	if refreshAt.Before(time.Now()) {
-		refreshAt = time.Now().Add(15 * time.Second)
+	if refreshAt.Before(now) {
+		refreshAt = now.Add(15 * time.Second)
 	}
 	c.linkMu.Lock()
+	if len(c.linkCache) >= maxDirectLinkCacheEntries {
+		for k, v := range c.linkCache {
+			if !v.link.ExpiresAt.IsZero() && now.After(v.link.ExpiresAt) {
+				delete(c.linkCache, k)
+			}
+		}
+		for len(c.linkCache) >= maxDirectLinkCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range c.linkCache {
+				if first || v.link.ExpiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.link.ExpiresAt
+					first = false
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(c.linkCache, oldestKey)
+		}
+	}
 	c.linkCache[key] = cachedDirectLink{
 		link:      link,
 		refreshAt: refreshAt,

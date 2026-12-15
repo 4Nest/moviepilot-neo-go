@@ -721,3 +721,122 @@ func TestHasDownloadHashConflict_SeasonPackAfterEpisodeTransfers(t *testing.T) {
 		t.Fatalf("无订阅且从未入库的孤立历史不应永久封锁重新识别")
 	}
 }
+
+func TestSubscribeLibrarySync_GuardAgainstMisidentifiedOutlierEpisodesAndMissingDrift(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSubRepo()
+	rec := metainfo.NewEngine(metainfo.ParseOptions{})
+
+	// 构造三个真实对照场景：
+	// 1) 火旺 S01 (261305)：总 18 集，已有 1..4，Plex 误刮削杂烩目录混入 [1,2,3,4,5,23,25,59]，且旧 MissingEpisodes 漂移为仅剩 [18]
+	//    -> 必须接受合法集 5，拦截超界跳档集 [23,25,59]，TotalEpisode 保持 18，MissingEpisodes 自动修复为 [6..18]
+	// 2) 长番自然加更 (261306)：总 18 集，库里已有连续 1..20 -> 平滑扩容至 TotalEpisode=20，全部接纳
+	// 3) 完结番混入单条远端脏集 (261307)：总 18 集，库里已有 1..19 外加一条孤立脏集 59 -> 接纳 19 扩到 19，拦截 59
+	eps1To20 := make([]int, 0, 20)
+	for i := 1; i <= 20; i++ {
+		eps1To20 = append(eps1To20, i)
+	}
+	eps1To19With59 := make([]int, 0, 20)
+	for i := 1; i <= 19; i++ {
+		eps1To19With59 = append(eps1To19With59, i)
+	}
+	eps1To19With59 = append(eps1To19With59, 59)
+
+	lib := &stubLibraryChecker{
+		byTMDB: map[int]LibraryPresence{
+			261305: {SeasonEpisodes: map[int][]int{1: {1, 2, 3, 4, 5, 23, 25, 59}}},
+			261306: {SeasonEpisodes: map[int][]int{1: eps1To20}},
+			261307: {SeasonEpisodes: map[int][]int{1: eps1To19With59}},
+		},
+	}
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:           repo,
+		Recognizer:     rec,
+		LibraryChecker: lib,
+	})
+
+	subHuowangID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "火旺",
+		Year:              "2026",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            261305,
+		Season:            1,
+		TotalEpisode:      18,
+		LackEpisode:       1,
+		CompletedEpisodes: []int{1, 2, 3, 4},
+		MissingEpisodes:   map[string][]int{"1": {18}},
+		State:             SubscribeStateRunning,
+	})
+	if err != nil {
+		t.Fatalf("create huowang sub: %v", err)
+	}
+
+	subLongID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "长番加更",
+		Year:              "2026",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            261306,
+		Season:            1,
+		TotalEpisode:      18,
+		LackEpisode:       2,
+		CompletedEpisodes: []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		MissingEpisodes:   map[string][]int{"1": {17, 18}},
+		BestVersion:       true, // 保持活跃避免归档，便于断言落盘结果
+		State:             SubscribeStateRunning,
+	})
+	if err != nil {
+		t.Fatalf("create long sub: %v", err)
+	}
+
+	subMixID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "混合加更与脏集",
+		Year:              "2026",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            261307,
+		Season:            1,
+		TotalEpisode:      18,
+		LackEpisode:       1,
+		CompletedEpisodes: []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17},
+		MissingEpisodes:   map[string][]int{"1": {18}},
+		BestVersion:       true,
+		State:             SubscribeStateRunning,
+	})
+	if err != nil {
+		t.Fatalf("create mix sub: %v", err)
+	}
+
+	updated, _ := sc.SyncActiveSubscribesWithLibrary(ctx)
+	if updated != 3 {
+		t.Fatalf("期望更新 3 条订阅，实际 updated=%d", updated)
+	}
+
+	// 1. 验证火旺：TotalEpisode 保持 18，Completed=[1..5]，Missing=[6..18]，Lack=13
+	hw, _ := repo.GetSubscribe(ctx, subHuowangID)
+	if hw.TotalEpisode != 18 {
+		t.Fatalf("火旺 TotalEpisode 被超界脏集污染: got=%d want=18", hw.TotalEpisode)
+	}
+	wantHWCompleted := []int{1, 2, 3, 4, 5}
+	if !reflect.DeepEqual(hw.CompletedEpisodes, wantHWCompleted) {
+		t.Fatalf("火旺 CompletedEpisodes 不符: got=%v want=%v", hw.CompletedEpisodes, wantHWCompleted)
+	}
+	wantHWMissing := []int{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}
+	if !reflect.DeepEqual(hw.MissingEpisodes["1"], wantHWMissing) {
+		t.Fatalf("火旺 MissingEpisodes 未修复漂移: got=%v want=%v", hw.MissingEpisodes["1"], wantHWMissing)
+	}
+	if hw.LackEpisode != len(wantHWMissing) {
+		t.Fatalf("火旺 LackEpisode 不符: got=%d want=%d", hw.LackEpisode, len(wantHWMissing))
+	}
+
+	// 2. 验证长番连续加更：平滑扩容到 20
+	longSub, _ := repo.GetSubscribe(ctx, subLongID)
+	if longSub.TotalEpisode != 20 || len(longSub.CompletedEpisodes) != 20 || longSub.LackEpisode != 0 {
+		t.Fatalf("长番连续加更应平滑扩至 20/20: total=%d completed=%d lack=%d", longSub.TotalEpisode, len(longSub.CompletedEpisodes), longSub.LackEpisode)
+	}
+
+	// 3. 验证混合：接纳连续的 19，拦截跳档的 59
+	mixSub, _ := repo.GetSubscribe(ctx, subMixID)
+	if mixSub.TotalEpisode != 19 || len(mixSub.CompletedEpisodes) != 19 || mixSub.LackEpisode != 0 {
+		t.Fatalf("混合场景应扩至 19 并拦截 59: total=%d completed=%v lack=%d", mixSub.TotalEpisode, mixSub.CompletedEpisodes, mixSub.LackEpisode)
+	}
+}

@@ -2399,20 +2399,34 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			fileSize := it.Size
 			adoptedLocalOldDest := false
 
-			// 2A 源文件缺失兜底接管（115 与本地对称支持）：
+			// 2A 源文件缺失兜底接管（多云 115 / 移动云盘 与本地对称支持）：
 			// 当原本地下载文件已不存在但旧历史目标文件仍在时，自动接管旧目标完成改名/迁移，防止重新整理直接报文件不存在。
 			if srcStorage == "local" && primarySnap != nil {
 				if _, srcStatErr := os.Stat(effectiveSrcPath); os.IsNotExist(srcStatErr) {
 					oldDestStor := normalizeManualStorageSlug(primarySnap.DestStorage)
-					oldIsCloud := oldDestStor == "u115" || strings.TrimSpace(primarySnap.CloudPath) != ""
-					if oldIsCloud && itemDestStorage == "u115" {
+					oldIsCloud := IsSupportedCloudStorage(oldDestStor) || strings.TrimSpace(primarySnap.CloudPath) != ""
+					if oldIsCloud && IsSupportedCloudStorage(itemDestStorage) && (oldDestStor == "" || oldDestStor == itemDestStorage) {
 						oldCloud := strings.TrimSpace(primarySnap.CloudPath)
 						if oldCloud == "" {
 							oldCloud = strings.TrimSpace(primarySnap.Dest)
 						}
 						oldFID := strings.TrimSpace(primarySnap.RemoteFileID)
 						cloudExists := false
-						if s.deps.Cloud115 != nil && oldCloud != "" {
+						if itemDestStorage == "u139" {
+							if s.deps.Cloud139 != nil && oldCloud != "" {
+								if cItem, cerr := s.deps.Cloud139.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
+									cloudExists = true
+									if oldFID == "" {
+										oldFID = strings.TrimSpace(cItem.FileID)
+									}
+									if fileSize <= 0 && cItem.Size > 0 {
+										fileSize = cItem.Size
+									}
+								}
+							} else if oldFID != "" && oldCloud != "" {
+								cloudExists = true
+							}
+						} else if s.deps.Cloud115 != nil && oldCloud != "" {
 							if cItem, cerr := s.deps.Cloud115.GetItemStrict(itemCtx, oldCloud); cerr == nil && cItem != nil {
 								cloudExists = true
 								if oldFID == "" {
@@ -2426,13 +2440,13 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 							cloudExists = true
 						}
 						if cloudExists && oldCloud != "" {
-							srcStorage = "u115"
+							srcStorage = itemDestStorage
 							effectiveSrcPath = oldCloud
 							remoteFileID = oldFID
 							mode = chain.TransferModeCloud115Move
 							isBlurayDir = false
 							if transferLog != nil {
-								transferLog.InfoContext(runCtx, fmt.Sprintf("重新整理源文件已不存在，自动降级为 115 云端改名移动：%s", oldCloud),
+								transferLog.InfoContext(runCtx, fmt.Sprintf("重新整理源文件已不存在，自动降级为 %s 云端改名移动：%s", itemDestStorage, oldCloud),
 									"orig_src", it.Path, "old_cloud_path", oldCloud, "old_file_id", oldFID)
 							}
 						}
@@ -2447,9 +2461,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 							}
 							if itemDestStorage == "local" {
 								mode = chain.TransferModeLocalMove
-							} else if itemDestStorage == "u115" {
+							} else if IsSupportedCloudStorage(itemDestStorage) {
 								adoptedLocalOldDest = true
-								mode = resolveManualTransferMode("local", "u115", rawMode)
+								mode = resolveManualTransferMode("local", itemDestStorage, rawMode)
 							}
 							if transferLog != nil {
 								transferLog.InfoContext(runCtx, fmt.Sprintf("重新整理源文件已不存在，自动接管旧本地目标：%s（模式 %s）", oldLocalDest, string(mode)),
@@ -2534,6 +2548,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				if resolved.metaErr != nil {
 					reason = fmt.Sprintf("元数据识别失败或超时，已阻止未识别文件名入库（%v）", resolved.metaErr)
 				}
+				taskStorageSlug := NormalizeCloudStorageSlug(itemDestStorage)
+				if !IsSupportedCloudStorage(taskStorageSlug) {
+					taskStorageSlug = "u115"
+				}
 				blockedTask := chain.TransferTask{
 					Mode:            mode,
 					SrcStorage:      srcStorage,
@@ -2541,7 +2559,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					SrcRemoteFileID: remoteFileID,
 					DestStorage:     itemDestStorage,
 					DestRoot:        itemDestRoot,
-					StorageSlug:     "u115",
+					StorageSlug:     taskStorageSlug,
 					Parsed:          parsed,
 					Media:           media,
 					SubscribeID:     req.SubscribeID,
@@ -2583,6 +2601,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					s.deps.TransferChain.RemovePendingTask(qKey)
 				}
 				if s.deps.TransferChain != nil {
+					taskStorageSlug := NormalizeCloudStorageSlug(itemDestStorage)
+					if !IsSupportedCloudStorage(taskStorageSlug) {
+						taskStorageSlug = "u115"
+					}
 					s.deps.TransferChain.RecordBlockedFailure(itemCtx, chain.TransferTask{
 						Mode:            mode,
 						SrcStorage:      srcStorage,
@@ -2590,7 +2612,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 						SrcRemoteFileID: remoteFileID,
 						DestStorage:     itemDestStorage,
 						DestRoot:        itemDestRoot,
-						StorageSlug:     "u115",
+						StorageSlug:     taskStorageSlug,
 						Parsed:          parsed,
 						Media:           media,
 						SubscribeID:     req.SubscribeID,
@@ -2651,6 +2673,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				s.deps.TransferChain.RemovePendingTask(qKey)
 			}
 			asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 || mode == chain.TransferModeLocalRapid115)
+			execStorageSlug := NormalizeCloudStorageSlug(itemDestStorage)
+			if !IsSupportedCloudStorage(execStorageSlug) {
+				execStorageSlug = "u115"
+			}
 			outcome, err := s.deps.TransferChain.Execute(itemCtx, chain.TransferTask{
 				Mode:                     mode,
 				OverwriteMode:            itemOverwriteMode,
@@ -2660,7 +2686,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				SrcRemoteFileID:          remoteFileID,
 				DestStorage:              itemDestStorage,
 				DestRoot:                 itemDestRoot,
-				StorageSlug:              "u115",
+				StorageSlug:              execStorageSlug,
 				MediaRelPath:             relPath,
 				Parsed:                   parsed,
 				Media:                    media,
@@ -2734,7 +2760,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				transferLog.InfoContext(runCtx, fmt.Sprintf("手动整理已受理：秒传 %d，延迟等待秒传 %d，后台上传 %d", summary.rapidCount, summary.queuedWaitingCount, summary.queuedUploadCount),
 					"total", len(items), "rapid", summary.rapidCount, "waiting_rapid", summary.queuedWaitingCount, "uploading", summary.queuedUploadCount, "span_ms", time.Since(manualStart).Milliseconds())
 			} else {
-				transferLog.InfoContext(runCtx, fmt.Sprintf("手动整理任务完成（共 %d 项全部成功，其中 115 秒传 %d 项）", len(outcomes), summary.rapidCount),
+				transferLog.InfoContext(runCtx, fmt.Sprintf("手动整理任务完成（共 %d 项全部成功，其中秒传 %d 项）", len(outcomes), summary.rapidCount),
 					"total", len(items), "succeeded", len(outcomes), "rapid", summary.rapidCount, "span_ms", time.Since(manualStart).Milliseconds())
 			}
 		}
@@ -2823,20 +2849,53 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: strings.Join(failedMsgs, "; "), Data: map[string]any{"trace_id": traceID}})
 		return
 	}
+	cloudLabel := func(slug string) string {
+		switch NormalizeCloudStorageSlug(slug) {
+		case "u139":
+			return "移动云盘"
+		case "u115":
+			return "115 "
+		default:
+			return "云盘"
+		}
+	}
+	batchCloudLabel := func() string {
+		seen := ""
+		for _, oc := range outcomes {
+			if oc == nil {
+				continue
+			}
+			s := NormalizeCloudStorageSlug(oc.DestStorage)
+			if !IsSupportedCloudStorage(s) {
+				continue
+			}
+			if seen == "" {
+				seen = s
+			} else if seen != s {
+				return "云盘"
+			}
+		}
+		if seen == "" {
+			seen = NormalizeCloudStorageSlug(explicitTargetStorage)
+		}
+		return cloudLabel(seen)
+	}
 	msg := "整理执行完成"
 	switch {
 	case len(failedMsgs) > 0:
 		msg = fmt.Sprintf("已完成 %d/%d 项（失败：%s）", len(outcomes), len(items), strings.Join(failedMsgs, "; "))
 	case len(outcomes) == 1 && outcomes[0].Queued && outcomes[0].QueueState == "waiting_rapid":
-		msg = "未命中 115 秒传，已进入延迟秒传等待队列"
+		lbl := strings.TrimSpace(cloudLabel(outcomes[0].DestStorage))
+		msg = fmt.Sprintf("未命中%s秒传，已进入延迟秒传等待队列", lbl)
 	case len(outcomes) == 1 && outcomes[0].Queued:
-		msg = "未命中 115 秒传，已转入后台分片上传（可在进度条查看实时速度）"
+		lbl := strings.TrimSpace(cloudLabel(outcomes[0].DestStorage))
+		msg = fmt.Sprintf("未命中%s秒传，已转入后台分片上传（可在进度条查看实时速度）", lbl)
 	case len(outcomes) == 1 && outcomes[0].Rapid:
-		msg = "115 秒传完成"
+		msg = fmt.Sprintf("%s秒传完成", cloudLabel(outcomes[0].DestStorage))
 	case queuedWaitingCount > 0 || queuedUploadCount > 0:
-		msg = fmt.Sprintf("已受理 %d 项（115 秒传 %d，延迟秒传 %d，后台上传 %d）", len(outcomes), rapidCount, queuedWaitingCount, queuedUploadCount)
+		msg = fmt.Sprintf("已受理 %d 项（%s秒传 %d，延迟秒传 %d，后台上传 %d）", len(outcomes), batchCloudLabel(), rapidCount, queuedWaitingCount, queuedUploadCount)
 	case rapidCount == len(outcomes) && rapidCount > 0:
-		msg = fmt.Sprintf("全部 %d 项 115 秒传完成", rapidCount)
+		msg = fmt.Sprintf("全部 %d 项%s秒传完成", rapidCount, batchCloudLabel())
 	}
 	var data any = outcomes
 	if len(items) == 1 {
@@ -2869,7 +2928,7 @@ func (s *Server) handleTransferQueueForceUpload(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "任务不存在或已进入上传阶段"})
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即上传至 115"})
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即上传至云盘"})
 }
 
 func (s *Server) handleTransferQueueCancel(w http.ResponseWriter, r *http.Request) {
@@ -3502,7 +3561,31 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			destStor := normalizeManualStorageSlug(snap.DestStorage)
 
 			if deleteSrc && strings.TrimSpace(src) != "" {
-				if srcStor == "u115" {
+				if srcStor == "u139" {
+					if s.deps.Cloud139 != nil {
+						fid := extractFileIDFromJSON(srcFileItem)
+						if fid == "" {
+							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u139", src); cerr == nil && cached != nil {
+								fid = cached.RemoteFileID
+							}
+						}
+						if fid == "" {
+							if cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, src); gerr == nil && cItem != nil {
+								fid = cItem.FileID
+							}
+						}
+						if fid == "" {
+							warnings = append(warnings, "未定位到移动云盘源文件 ID，未删除")
+						} else if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
+							warnings = append(warnings, "删除移动云盘源文件失败: "+err.Error())
+						} else {
+							srcDeleted = true
+							_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
+						}
+					} else {
+						warnings = append(warnings, "移动云盘客户端未初始化，未删除云端源文件")
+					}
+				} else if srcStor == "u115" {
 					if s.deps.Cloud115 != nil {
 						fid := extractFileIDFromJSON(srcFileItem)
 						if fid == "" {
@@ -3531,14 +3614,32 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			}
 
 			if deleteDest {
-				if destStor == "u115" || cloudPath != "" {
+				if IsSupportedCloudStorage(destStor) || cloudPath != "" {
 					targetCloudPath := strings.TrimSpace(cloudPath)
 					if targetCloudPath == "" {
 						targetCloudPath = strings.TrimSpace(dest)
 					}
 					fid := strings.TrimSpace(remoteFileID)
 
-					if s.deps.Cloud115 != nil {
+					if destStor == "u139" {
+						if s.deps.Cloud139 != nil {
+							if fid == "" && targetCloudPath != "" {
+								if cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, targetCloudPath); gerr == nil && cItem != nil {
+									fid = cItem.FileID
+								}
+							}
+							if fid != "" {
+								if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
+									warnings = append(warnings, "删除移动云盘目标文件失败: "+err.Error())
+								} else {
+									destDeleted = true
+									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
+								}
+							}
+						} else {
+							warnings = append(warnings, "移动云盘客户端未初始化，未删除云端目标文件")
+						}
+					} else if s.deps.Cloud115 != nil {
 						if fid != "" || targetCloudPath != "" {
 							if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: targetCloudPath}); err != nil {
 								warnings = append(warnings, "删除 115 目标文件失败: "+err.Error())
@@ -3563,6 +3664,9 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						} else {
 							if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
 								destDeleted = true
+								if s.deps.MediaServer != nil {
+									_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", strmPath, domain.MediaTypeUnknown)
+								}
 							} else if warn != "" {
 								warnings = append(warnings, warn)
 							}
@@ -3572,6 +3676,9 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 				} else if strings.TrimSpace(dest) != "" {
 					ok, warn := s.safeDeleteLocalTransferPath(dest)
 					destDeleted = ok
+					if ok && s.deps.MediaServer != nil {
+						_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", dest, domain.MediaTypeUnknown)
+					}
 					if warn != "" {
 						warnings = append(warnings, warn)
 					}
@@ -3696,12 +3803,75 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 		FileID  string `json:"fileid"`
 	}
 	_ = decodeJSONBody(r, &req)
-	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	storage := NormalizeCloudStorageSlug(req.Storage)
 	if storage == "" {
 		storage = "local"
 	}
 
-	if storage == "u115" || storage == "115" {
+	if storage == "u139" {
+		ctx := r.Context()
+		displayPath := cleanCloudDisplayPath(req.Path)
+		fid := strings.TrimSpace(req.FileID)
+		if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+			listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			remoteItems, err := s.deps.Cloud139.ListDir(listCtx, fid, displayPath)
+			cancel()
+			if err == nil {
+				items := make([]map[string]any, 0, len(remoteItems))
+				now := time.Now()
+				for _, it := range remoteItems {
+					kind := "file"
+					if it.IsDir {
+						kind = "dir"
+					}
+					itemPath := cleanCloudDisplayPath(it.Path)
+					name := strings.TrimSpace(it.Name)
+					if name == "" {
+						name = filepath.Base(itemPath)
+					}
+					ext := strings.TrimPrefix(strings.TrimSpace(it.Extension), ".")
+					if !it.IsDir && ext == "" {
+						ext = strings.TrimPrefix(filepath.Ext(name), ".")
+					}
+					if s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+							StorageSlug:  "u139",
+							RemoteFileID: strings.TrimSpace(it.FileID),
+							ParentCID:    it.ParentID,
+							CloudPath:    itemPath,
+							SHA1:         strings.TrimSpace(it.SHA256),
+							FileSize:     it.Size,
+							IsDir:        it.IsDir,
+							UpdatedAt:    now,
+						})
+					}
+					items = append(items, map[string]any{
+						"storage":     "u139",
+						"type":        kind,
+						"path":        itemPath,
+						"name":        name,
+						"basename":    name,
+						"extension":   ext,
+						"fileid":      it.FileID,
+						"size":        it.Size,
+						"modify_time": it.ModifyTime,
+					})
+				}
+				writeJSON(w, http.StatusOK, items)
+				return
+			}
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "实时读取移动云盘目录失败",
+					"path", displayPath, "fileid", fid, "error", err.Error())
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取移动云盘目录失败: " + err.Error(), Data: []any{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+
+	if storage == "u115" {
 		ctx := r.Context()
 		displayPath := cleanCloudDisplayPath(req.Path)
 		cid := strings.TrimSpace(req.FileID)
@@ -3976,7 +4146,7 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return
 	}
-	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	storage := NormalizeCloudStorageSlug(req.Storage)
 	rawPath := strings.TrimSpace(req.Path)
 	rawName := strings.TrimSpace(req.Name)
 	if hasDotDotSegment(rawPath) || hasDotDotSegment(rawName) {
@@ -3991,7 +4161,23 @@ func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
 		}
 		target = filepath.Join(rawPath, rawName)
 	}
-	if storage == "u115" || storage == "115" {
+	if storage == "u139" {
+		if target == "" {
+			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
+			return
+		}
+		if s.deps.Cloud139 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
+			return
+		}
+		if _, err := s.deps.Cloud139.EnsureFolder(r.Context(), target); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "移动云盘目录创建成功"})
+		return
+	}
+	if storage == "u115" {
 		if target == "" {
 			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
 			return
@@ -4029,8 +4215,35 @@ func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return
 	}
-	storage := strings.ToLower(strings.TrimSpace(req.Storage))
-	if storage == "u115" || storage == "115" {
+	storage := NormalizeCloudStorageSlug(req.Storage)
+	if storage == "u139" {
+		if s.deps.Cloud139 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
+			return
+		}
+		fid := strings.TrimSpace(req.FileID)
+		isDir := false
+		if fid == "" && strings.TrimSpace(req.Path) != "" {
+			if item, err := s.deps.Cloud139.GetItemStrict(r.Context(), cleanCloudDisplayPath(req.Path)); err == nil && item != nil {
+				fid = strings.TrimSpace(item.FileID)
+				isDir = item.IsDir
+			}
+		}
+		if fid == "" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少移动云盘文件 ID，请刷新目录后重试"})
+			return
+		}
+		if err := s.deps.Cloud139.Trash(r.Context(), []string{fid}, isDir); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if s.deps.DB != nil {
+			_ = s.deps.DB.DeleteCloudFileCache(r.Context(), "u139", fid)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已移入移动云盘回收站"})
+		return
+	}
+	if storage == "u115" {
 		if s.deps.Cloud115 == nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
 			return
@@ -4045,6 +4258,10 @@ func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
 	safeTarget, status, msg := s.validateSafeLocalStoragePath(req.Path, false, false)
 	if status != 0 {
 		writeDetailError(w, status, msg)
+		return
+	}
+	if s.isProtectedOrAncestorPath(safeTarget) {
+		writeDetailError(w, http.StatusForbidden, "禁止删除受保护的系统或配置目录及其上级目录")
 		return
 	}
 	if err := os.RemoveAll(safeTarget); err != nil {
@@ -4070,8 +4287,32 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "非法目标名称")
 		return
 	}
-	storage := strings.ToLower(strings.TrimSpace(req.Storage))
-	if storage == "u115" || storage == "115" {
+	storage := NormalizeCloudStorageSlug(req.Storage)
+	if storage == "u139" {
+		if s.deps.Cloud139 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
+			return
+		}
+		fid := strings.TrimSpace(req.FileID)
+		isDir := false
+		if fid == "" && strings.TrimSpace(req.Path) != "" {
+			if item, gErr := s.deps.Cloud139.GetItemStrict(r.Context(), cleanCloudDisplayPath(req.Path)); gErr == nil && item != nil {
+				fid = strings.TrimSpace(item.FileID)
+				isDir = item.IsDir
+			}
+		}
+		if fid == "" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少移动云盘文件 ID，请先刷新目录后重试"})
+			return
+		}
+		if err := s.deps.Cloud139.Rename(r.Context(), fid, newName, isDir); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "移动云盘条目重命名成功"})
+		return
+	}
+	if storage == "u115" {
 		if s.deps.Cloud115 == nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
 			return
@@ -4103,6 +4344,10 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, status, msg)
 		return
 	}
+	if s.isProtectedOrAncestorPath(safeSrc) {
+		writeDetailError(w, http.StatusForbidden, "禁止重命名受保护的系统或配置目录及其上级目录")
+		return
+	}
 	dst := filepath.Join(filepath.Dir(safeSrc), newName)
 	if s.isBlockedSensitivePath(dst) {
 		writeDetailError(w, http.StatusForbidden, "禁止重命名为敏感路径")
@@ -4116,8 +4361,35 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
-	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
-	if name == "u115" || name == "115" {
+	name := NormalizeCloudStorageSlug(r.PathValue("name"))
+	if name == "u139" {
+		if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+			uCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			info, err := s.deps.Cloud139.Quota(uCtx)
+			cancel()
+			if err == nil && info != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"configured":      true,
+					"total":           info.Total,
+					"available":       info.Available,
+					"used":            info.Used,
+					"total_format":    info.TotalFormat,
+					"used_format":     info.UsedFormat,
+					"remain_format":   info.RemainFormat,
+					"user_name":       info.PhoneMasked,
+					"phone_masked":    info.PhoneMasked,
+					"mode":            string(info.Mode),
+					"api_host":        info.APIHost,
+					"expires_at":      info.ExpiresAt,
+					"expires_in_days": info.ExpiresInDays,
+				})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": false})
+		return
+	}
+	if name == "u115" {
 		if s.deps.Cloud115 != nil {
 			hasOpenAPI := s.deps.Cloud115.HasOpenAPIChannel()
 			hasCookie := s.deps.Cloud115.HasCookieChannel()
@@ -4714,8 +4986,8 @@ func applyManualOverridesToParsed(parsed *domain.ParsedMedia, reqSeason *int, re
 }
 
 func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.TransferMode {
-	if destStorage == "u115" || destStorage == "115" {
-		if srcStorage == "u115" || srcStorage == "115" {
+	if IsSupportedCloudStorage(destStorage) {
+		if IsSupportedCloudStorage(srcStorage) && NormalizeCloudStorageSlug(srcStorage) == NormalizeCloudStorageSlug(destStorage) {
 			return chain.TransferModeCloud115Move
 		}
 		return chain.TransferModeLocalUpload115
@@ -4770,6 +5042,8 @@ func normalizeManualStorageSlug(raw string) string {
 		return ""
 	case "115", "u115":
 		return "u115"
+	case "139", "u139", "139yun", "cloud139", "mobile139":
+		return "u139"
 	default:
 		return s
 	}

@@ -31,8 +31,10 @@ type CloudLinkRequest struct {
 	RemoteFileID     string      `json:"remote_file_id,omitempty"`
 	UserAgent        string      `json:"user_agent,omitempty"`
 	ClientIP         string      `json:"client_ip,omitempty"`
+	DeviceID         string      `json:"device_id,omitempty"`
 	Priority         QoSPriority `json:"priority"`
 	ForceRefresh     bool        `json:"force_refresh,omitempty"`
+	IsPrewarm        bool        `json:"is_prewarm,omitempty"`
 }
 
 // CloudDirectLink 表示签发出的云端直链及其元信息（严禁将 URL 签名打印到日志）。
@@ -43,9 +45,10 @@ type CloudDirectLink struct {
 	FileName   string            `json:"file_name,omitempty"`
 	ExpiresAt  time.Time         `json:"expires_at"`
 	Channel    string            `json:"channel,omitempty"` // openapi | cookie_web | cookie_tv | cookie_android | cache
-	FromCache  bool              `json:"from_cache,omitempty"`
-	PickCode   string            `json:"pick_code,omitempty"`
-	ResolvedAt time.Time         `json:"resolved_at"`
+	FromCache         bool              `json:"from_cache,omitempty"`
+	PickCode          string            `json:"pick_code,omitempty"`
+	MultiPlaybackCopy bool              `json:"multi_playback_copy,omitempty"`
+	ResolvedAt        time.Time         `json:"resolved_at"`
 }
 
 // CloudGuardState 描述 115 风控护盾状态。

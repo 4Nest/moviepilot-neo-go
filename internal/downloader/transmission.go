@@ -21,7 +21,8 @@ var transmissionTorrentFields = []string{
 	"id", "name", "status", "labels", "hashString", "totalSize", "percentDone",
 	"addedDate", "leftUntilDone", "rateDownload", "rateUpload", "uploadRatio",
 	"uploadedEver", "downloadedEver", "downloadDir", "error", "errorString",
-	"doneDate", "activityDate", "peersGettingFromUs", "peersSendingToUs",
+	"doneDate", "activityDate", "secondsSeeding", "trackerStats",
+	"peersGettingFromUs", "peersSendingToUs",
 }
 
 // TransmissionClient 实现 Transmission JSON-RPC 完整原生驱动。
@@ -224,14 +225,20 @@ type trRawTorrent struct {
 	AddedDate          int64    `json:"addedDate"`
 	DoneDate           int64    `json:"doneDate"`
 	ActivityDate       int64    `json:"activityDate"`
+	SecondsSeeding     int64    `json:"secondsSeeding"`
 	RateDownload       int64    `json:"rateDownload"`
 	RateUpload         int64    `json:"rateUpload"`
 	UploadRatio        float64  `json:"uploadRatio"`
 	DownloadDir        string   `json:"downloadDir"`
 	Error              int      `json:"error"`
 	ErrorString        string   `json:"errorString"`
-	PeersGettingFromUs int      `json:"peersGettingFromUs"`
-	PeersSendingToUs   int      `json:"peersSendingToUs"`
+	TrackerStats       []struct {
+		Announce           string `json:"announce"`
+		Host               string `json:"host"`
+		LastAnnounceResult string `json:"lastAnnounceResult"`
+	} `json:"trackerStats"`
+	PeersGettingFromUs int `json:"peersGettingFromUs"`
+	PeersSendingToUs   int `json:"peersSendingToUs"`
 }
 
 func trStatusName(code int) string {
@@ -285,6 +292,23 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		contentPath = path.Join(contentPath, r.Name)
 	}
 
+	trackerURL := ""
+	var trackerMsgs []string
+	seenMsg := make(map[string]struct{})
+	for _, ts := range r.TrackerStats {
+		if trackerURL == "" {
+			if cand := strings.TrimSpace(firstNonEmpty(ts.Announce, ts.Host)); cand != "" {
+				trackerURL = cand
+			}
+		}
+		if msg := strings.TrimSpace(ts.LastAnnounceResult); msg != "" && !strings.EqualFold(msg, "Success") {
+			if _, ok := seenMsg[msg]; !ok {
+				seenMsg[msg] = struct{}{}
+				trackerMsgs = append(trackerMsgs, msg)
+			}
+		}
+	}
+
 	return TorrentItem{
 		Downloader:    t.cfg.Name,
 		Hash:          NormalizeHash(r.HashString),
@@ -302,7 +326,10 @@ func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 		UploadSpeed:   max(int64(0), r.RateUpload),
 		AddedOn:       r.AddedDate,
 		CompletionOn:  r.DoneDate,
+		SeedingTime:   max(int64(0), r.SecondsSeeding),
 		LastActivity:  r.ActivityDate,
+		Tracker:       trackerURL,
+		TrackerMsg:    strings.Join(trackerMsgs, " | "),
 		NumSeeds:      r.PeersSendingToUs,
 		NumLeechs:     r.PeersGettingFromUs,
 		IsCompleted:   isCompleted,

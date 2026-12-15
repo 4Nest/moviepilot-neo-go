@@ -117,6 +117,9 @@ type Config struct {
 	RequestTimeout   time.Duration `json:"request_timeout,omitempty"`
 	UploadTimeout    time.Duration `json:"upload_timeout,omitempty"`
 
+	// 多端并发播放独立直链（分身副本）策略
+	MultiPlayback *MultiPlaybackPolicy `json:"multi_playback,omitempty"`
+
 	// 秒传确认退避序列（默认 0.25s, 0.5s, 1.0s；测试可缩短）
 	RapidConfirmDelays []time.Duration `json:"-"`
 

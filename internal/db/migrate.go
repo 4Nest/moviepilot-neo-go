@@ -530,6 +530,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			UNIQUE(strm_path)
 		)`, idPK, bigIntType, bigIntType, boolFalse, bigIntType, bigIntType),
 		`CREATE INDEX IF NOT EXISTS idx_strm_record_storage_pick ON strm_record (storage_slug, pick_code)`,
+		`CREATE INDEX IF NOT EXISTS idx_strm_record_storage_remote_file ON strm_record (storage_slug, remote_file_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_strm_record_transfer_id ON strm_record (transfer_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_strm_record_storage_cloud_path ON strm_record (storage_slug, cloud_path)`,
 		`CREATE INDEX IF NOT EXISTS idx_strm_record_media_rel_path ON strm_record (media_rel_path)`,
@@ -663,7 +664,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		_, _ = d.Exec(ctx, `
 			UPDATE strm_record
 			SET mediainfo_status = COALESCE(
-				(SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.media_rel_path = strm_record.media_rel_path AND strm_record.media_rel_path != '' ORDER BY c.id DESC LIMIT 1),
+				(SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.storage_slug = strm_record.storage_slug AND c.media_rel_path = strm_record.media_rel_path AND strm_record.media_rel_path != '' ORDER BY c.id DESC LIMIT 1),
 				'pending'
 			)
 			WHERE media_rel_path != ''

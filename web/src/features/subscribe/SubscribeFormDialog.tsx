@@ -52,13 +52,16 @@ import {
   SUBSCRIBE_QUALITY_OPTIONS,
   SUBSCRIBE_RESOLUTION_OPTIONS,
   SUBSCRIBE_VARIANT_TYPE_OPTIONS,
+  extractReplaceOldOnUpgrade,
   formatSeasonBadge,
+  type SubscribeBestVersionPreset,
 } from './subscribeHelpers'
 
 type ExtendedSubscribeItem = SubscribeItem & {
   quality?: string
   resolution?: string
   effect?: string
+  replace_old_on_upgrade?: boolean | number
   search_imdbid?: boolean | number
   skip_library_check?: boolean | number
 }
@@ -69,6 +72,8 @@ export interface SubscribeFormDialogProps {
   subscribe?: SubscribeItem | null
   media?: MediaItem
   defaultMediaType?: 'movie' | 'tv'
+  /** 可选分类规则或外部洗版策略预填 */
+  preset?: SubscribeBestVersionPreset | null
   /** 默认订阅规则模板配置模式（持久化 DefaultMovieSubscribeConfig / DefaultTvSubscribeConfig） */
   defaultConfigMode?: boolean
   /** 打开时自动切到高级 Tab 并追加一条新版本规则 */
@@ -749,6 +754,7 @@ export function SubscribeFormDialog({
   subscribe,
   media,
   defaultMediaType,
+  preset = null,
   defaultConfigMode = false,
   addVersionOnOpen = false,
   highlightVersionId = null,
@@ -805,6 +811,7 @@ export function SubscribeFormDialog({
   const [note, setNote] = useState('')
   const [bestVersion, setBestVersion] = useState(false)
   const [bestVersionFull, setBestVersionFull] = useState(false)
+  const [replaceOldOnUpgrade, setReplaceOldOnUpgrade] = useState(false)
   const [holdForBestVersion, setHoldForBestVersion] = useState(false)
   const [searchImdbId, setSearchImdbId] = useState(false)
   const [skipLibraryCheck, setSkipLibraryCheck] = useState(false)
@@ -843,6 +850,7 @@ export function SubscribeFormDialog({
     note: string
     bestVersion: boolean
     bestVersionFull: boolean
+    replaceOldOnUpgrade: boolean
     holdForBestVersion: boolean
     searchImdbId: boolean
     skipLibraryCheck: boolean
@@ -869,6 +877,7 @@ export function SubscribeFormDialog({
         savePath: vals.savePath,
         bestVersion: vals.bestVersion,
         bestVersionFull: vals.bestVersionFull,
+        replaceOldOnUpgrade: vals.replaceOldOnUpgrade,
         holdForBestVersion: vals.holdForBestVersion,
         searchImdbId: vals.searchImdbId,
         skipLibraryCheck: vals.skipLibraryCheck,
@@ -900,6 +909,7 @@ export function SubscribeFormDialog({
       note: vals.note,
       bestVersion: vals.bestVersion,
       bestVersionFull: vals.bestVersionFull,
+      replaceOldOnUpgrade: vals.replaceOldOnUpgrade,
       holdForBestVersion: vals.holdForBestVersion,
       searchImdbId: vals.searchImdbId,
       skipLibraryCheck: vals.skipLibraryCheck,
@@ -956,6 +966,7 @@ export function SubscribeFormDialog({
     const initSavePath = typeof cfg.save_path === 'string' ? cfg.save_path : ''
     const initBestVersion = Boolean(cfg.best_version)
     const initBestVersionFull = Boolean(cfg.best_version_full)
+    const initReplaceOldOnUpgrade = initBestVersion && extractReplaceOldOnUpgrade(cfg)
     const initHoldForBestVersion = Boolean(cfg.hold_for_best_version)
     const initSearchImdbId = Boolean(cfg.search_imdbid)
     const initSkipLibraryCheck = Boolean(cfg.skip_library_check)
@@ -979,6 +990,7 @@ export function SubscribeFormDialog({
     setSavePath(initSavePath)
     setBestVersion(initBestVersion)
     setBestVersionFull(initBestVersionFull)
+    setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
     setHoldForBestVersion(initHoldForBestVersion)
     setSearchImdbId(initSearchImdbId)
     setSkipLibraryCheck(initSkipLibraryCheck)
@@ -1011,6 +1023,7 @@ export function SubscribeFormDialog({
         note: '',
         bestVersion: initBestVersion,
         bestVersionFull: initBestVersionFull,
+        replaceOldOnUpgrade: initReplaceOldOnUpgrade,
         holdForBestVersion: initHoldForBestVersion,
         searchImdbId: initSearchImdbId,
         skipLibraryCheck: initSkipLibraryCheck,
@@ -1079,6 +1092,7 @@ export function SubscribeFormDialog({
       const initNote = extractUserNote(extSub)
       const initBestVersion = Boolean(extSub.best_version)
       const initBestVersionFull = Boolean(extSub.best_version_full)
+      const initReplaceOldOnUpgrade = initBestVersion && extractReplaceOldOnUpgrade(extSub)
       const initHoldForBestVersion = Boolean(extSub.hold_for_best_version)
       const initSearchImdbId = Boolean(extSub.search_imdbid)
       const initSkipLibraryCheck = Boolean(extSub.skip_library_check)
@@ -1118,6 +1132,7 @@ export function SubscribeFormDialog({
       setNote(initNote)
       setBestVersion(initBestVersion)
       setBestVersionFull(initBestVersionFull)
+      setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
       setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(initSearchImdbId)
       setSkipLibraryCheck(initSkipLibraryCheck)
@@ -1154,6 +1169,7 @@ export function SubscribeFormDialog({
           note: initNote,
           bestVersion: initBestVersion,
           bestVersionFull: initBestVersionFull,
+          replaceOldOnUpgrade: initReplaceOldOnUpgrade,
           holdForBestVersion: initHoldForBestVersion,
           searchImdbId: initSearchImdbId,
           skipLibraryCheck: initSkipLibraryCheck,
@@ -1176,7 +1192,13 @@ export function SubscribeFormDialog({
       const initYear = media.year || ''
       const initSeason = String(initSeasonNum)
       const initTotalEp = resolveInitialTotalEpisode(media, initSeasonNum)
-      const initBestVersion = mType === '电影'
+      const initBestVersion =
+        preset?.best_version !== undefined ? Boolean(preset.best_version) : mType === '电影'
+      const initBestVersionFull =
+        initBestVersion && mType !== '电影' ? Boolean(preset?.best_version_full) : false
+      const initReplaceOldOnUpgrade =
+        initBestVersion ? extractReplaceOldOnUpgrade(preset) : false
+      const initHoldForBestVersion = Boolean(preset?.hold_for_best_version)
       const initEpisodeGroup = media.episode_group || ''
       const initVariantTypes = ['Plus', 'Pure', 'Special']
 
@@ -1196,8 +1218,9 @@ export function SubscribeFormDialog({
       setSavePath('')
       setNote('')
       setBestVersion(initBestVersion)
-      setBestVersionFull(false)
-      setHoldForBestVersion(false)
+      setBestVersionFull(initBestVersionFull)
+      setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
+      setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(false)
       setSkipLibraryCheck(false)
       setFilterGroups([])
@@ -1232,8 +1255,9 @@ export function SubscribeFormDialog({
           savePath: '',
           note: '',
           bestVersion: initBestVersion,
-          bestVersionFull: false,
-          holdForBestVersion: false,
+          bestVersionFull: initBestVersionFull,
+          replaceOldOnUpgrade: initReplaceOldOnUpgrade,
+          holdForBestVersion: initHoldForBestVersion,
           searchImdbId: false,
           skipLibraryCheck: false,
           filterGroups: [],
@@ -1250,7 +1274,13 @@ export function SubscribeFormDialog({
       )
     } else {
       const initType: '电视剧' | '电影' = defaultMediaType === 'movie' ? '电影' : '电视剧'
-      const initBestVersion = initType === '电影'
+      const initBestVersion =
+        preset?.best_version !== undefined ? Boolean(preset.best_version) : initType === '电影'
+      const initBestVersionFull =
+        initBestVersion && initType !== '电影' ? Boolean(preset?.best_version_full) : false
+      const initReplaceOldOnUpgrade =
+        initBestVersion ? extractReplaceOldOnUpgrade(preset) : false
+      const initHoldForBestVersion = Boolean(preset?.hold_for_best_version)
       const initVariantTypes = ['Plus', 'Pure', 'Special']
 
       setManualName('')
@@ -1269,8 +1299,9 @@ export function SubscribeFormDialog({
       setSavePath('')
       setNote('')
       setBestVersion(initBestVersion)
-      setBestVersionFull(false)
-      setHoldForBestVersion(false)
+      setBestVersionFull(initBestVersionFull)
+      setReplaceOldOnUpgrade(initReplaceOldOnUpgrade)
+      setHoldForBestVersion(initHoldForBestVersion)
       setSearchImdbId(false)
       setSkipLibraryCheck(false)
       setFilterGroups([])
@@ -1305,8 +1336,9 @@ export function SubscribeFormDialog({
           savePath: '',
           note: '',
           bestVersion: initBestVersion,
-          bestVersionFull: false,
-          holdForBestVersion: false,
+          bestVersionFull: initBestVersionFull,
+          replaceOldOnUpgrade: initReplaceOldOnUpgrade,
+          holdForBestVersion: initHoldForBestVersion,
           searchImdbId: false,
           skipLibraryCheck: false,
           filterGroups: [],
@@ -1322,7 +1354,7 @@ export function SubscribeFormDialog({
         }),
       )
     }
-  }, [open, extSub, media, defaultMediaType, defaultConfigMode, addVersionOnOpen, highlightVersionId])
+  }, [open, extSub, media, defaultMediaType, preset, defaultConfigMode, addVersionOnOpen, highlightVersionId])
 
   // 搜索输入防抖
   useEffect(() => {
@@ -1388,6 +1420,23 @@ export function SubscribeFormDialog({
         const res = await api.get<DownloaderClientItem[] | { data?: DownloaderClientItem[] }>('download/clients')
         const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
         return list.filter(c => c && typeof c.name === 'string' && c.name.trim())
+      } catch {
+        return []
+      }
+    },
+    enabled: open,
+    staleTime: 60_000,
+  })
+
+  // 动态加载可用存储列表（含本地、115、中国移动云盘等已配置存储）
+  const storagesQuery = useQuery({
+    queryKey: ['system', 'public', 'Storages'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<{ data?: { value?: Array<{ type?: string; name?: string }> } }>(
+          'system/setting/public/Storages',
+        )
+        return Array.isArray(res?.data?.value) ? res.data.value : []
       } catch {
         return []
       }
@@ -1665,17 +1714,32 @@ export function SubscribeFormDialog({
     return appendCustomOption(base, episodeGroup)
   }, [episodeGroups, episodeGroup])
 
+  const pickerStorageOptions = useMemo(() => {
+    const byType = new Map<string, string>([
+      ['local', '本地存储'],
+      ['u115', '115 网盘'],
+      ['u139', '中国移动云盘'],
+    ])
+    for (const s of storagesQuery.data || []) {
+      const key = (s.type || '').trim().toLowerCase()
+      if (!key) continue
+      const customName = (s.name || '').trim()
+      if (byType.has(key)) {
+        if (customName && key !== 'local') byType.set(key, customName)
+      } else {
+        byType.set(key, customName || s.type || key)
+      }
+    }
+    return Array.from(byType.entries()).map(([value, label]) => ({ value, label }))
+  }, [storagesQuery.data])
+
   const targetStorageOptions = useMemo(
     () =>
       appendCustomOption(
-        [
-          { value: '', label: '留空自动匹配目录规则' },
-          { value: 'local', label: '本地存储' },
-          { value: 'u115', label: '115 云盘' },
-        ],
+        [{ value: '', label: '留空自动匹配目录规则' }, ...pickerStorageOptions],
         targetStorage,
       ),
-    [targetStorage],
+    [pickerStorageOptions, targetStorage],
   )
 
   const toggleSite = (siteId: number) => {
@@ -1704,6 +1768,11 @@ export function SubscribeFormDialog({
     setSeason(String(initSeason))
     setTotalEpisode(resolveInitialTotalEpisode(item, initSeason))
     setBestVersion(mType === '电影')
+    setBestVersionFull(false)
+    if (mType !== '电影') {
+      setReplaceOldOnUpgrade(false)
+      setHoldForBestVersion(false)
+    }
     setEpisodeGroup(item.episode_group || '')
     setSearchResultsOpen(false)
   }
@@ -1729,6 +1798,7 @@ export function SubscribeFormDialog({
           save_path: savePath.trim(),
           best_version: bestVersion,
           best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
+          replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
           hold_for_best_version: holdForBestVersion,
           search_imdbid: searchImdbId,
           skip_library_check: skipLibraryCheck,
@@ -1807,6 +1877,7 @@ export function SubscribeFormDialog({
         filter_groups: filterGroups.filter(Boolean),
         best_version: bestVersion,
         best_version_full: bestVersion && mediaType !== '电影' ? bestVersionFull : false,
+        replace_old_on_upgrade: bestVersion ? replaceOldOnUpgrade : false,
         hold_for_best_version: holdForBestVersion,
         search_imdbid: searchImdbId,
         skip_library_check: skipLibraryCheck,
@@ -1942,6 +2013,7 @@ export function SubscribeFormDialog({
         note,
         bestVersion,
         bestVersionFull,
+        replaceOldOnUpgrade,
         holdForBestVersion,
         searchImdbId,
         skipLibraryCheck,
@@ -1977,6 +2049,7 @@ export function SubscribeFormDialog({
       note,
       bestVersion,
       bestVersionFull,
+      replaceOldOnUpgrade,
       holdForBestVersion,
       searchImdbId,
       skipLibraryCheck,
@@ -2983,7 +3056,7 @@ export function SubscribeFormDialog({
                 </div>
               </div>
 
-              {/* 洗版策略（渐进披露：仅常显主开关，开启后平滑展开整季洗版与完结转洗版待机） */}
+              {/* 洗版策略（渐进披露：常显主开关，开启后平滑展开洗版方式与子策略开关） */}
               <div className="space-y-2.5">
                 <label
                   htmlFor={`${formId}-best-version`}
@@ -3002,6 +3075,7 @@ export function SubscribeFormDialog({
                       setBestVersion(checked)
                       if (!checked) {
                         setBestVersionFull(false)
+                        setReplaceOldOnUpgrade(false)
                         setHoldForBestVersion(false)
                       }
                     }}
@@ -3009,51 +3083,87 @@ export function SubscribeFormDialog({
                 </label>
 
                 {showBestVersionSub && (
-                  <div
-                    className={cn(
-                      'grid grid-cols-1 gap-2.5 pl-3 border-l-2 border-[var(--accent-primary)]/35 mp-anim-tab-in',
-                      mediaType !== '电影' && 'sm:grid-cols-2',
-                    )}
-                  >
+                  <div className="pl-3 border-l-2 border-[var(--accent-primary)]/35 space-y-2.5 mp-anim-tab-in">
+                    {/* 第一层：洗版方式（仅电视剧/非电影时显示，无框轻排布） */}
                     {mediaType !== '电影' && (
-                      <label
-                        htmlFor={`${formId}-best-version-full`}
+                      <div
                         className={cn(
-                          'mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5 select-none transition-opacity',
+                          'space-y-1.5 transition-opacity',
+                          !bestVersion && 'opacity-55',
+                        )}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                          <span className="text-[12px] font-medium text-[var(--fg-secondary)]">
+                            洗版方式
+                          </span>
+                          <SegmentedControl<'episode' | 'season_pack'>
+                            ariaLabel="洗版方式"
+                            size="sm"
+                            value={bestVersion && bestVersionFull ? 'season_pack' : 'episode'}
+                            onValueChange={val => setBestVersionFull(val === 'season_pack')}
+                            options={[
+                              { value: 'episode', label: '按集洗版', disabled: !bestVersion },
+                              { value: 'season_pack', label: '仅整季合集包', disabled: !bestVersion },
+                            ]}
+                            className="self-start sm:self-auto"
+                          />
+                        </div>
+                        <p className="text-[11px] text-[var(--fg-muted)] leading-snug">
+                          {!bestVersion
+                            ? '开启上方「洗版」后可选择按集洗版或仅整季合集包'
+                            : bestVersionFull
+                              ? '缺集补齐后跳过单集，仅接受全季合集包统一洗版'
+                              : '每出一集更高质量或目标字幕组资源即逐集洗版'}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* 第二层：独立子策略开关卡 */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <label
+                        htmlFor={`${formId}-replace-old-on-upgrade`}
+                        className={cn(
+                          'mp-switch-card px-3 py-2.5 flex items-start justify-between gap-2.5 select-none transition-opacity',
                           bestVersion ? 'cursor-pointer' : 'opacity-55 cursor-not-allowed',
                         )}
                       >
                         <div className="min-w-0">
-                          <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">整季洗版</div>
+                          <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">
+                            洗版自动替旧
+                          </div>
                           <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
-                            {bestVersion ? '仅接受全季合集包统一洗版' : '开启上方「洗版」后可启用'}
+                            新版入库后自动清理同集旧文件与 STRM，不动下载保种源文件；多版本订阅自动隔离防互删
                           </div>
                         </div>
                         <Switch
-                          id={`${formId}-best-version-full`}
-                          checked={bestVersion && bestVersionFull}
+                          id={`${formId}-replace-old-on-upgrade`}
+                          checked={bestVersion && replaceOldOnUpgrade}
                           disabled={!bestVersion}
-                          onCheckedChange={setBestVersionFull}
+                          onCheckedChange={setReplaceOldOnUpgrade}
+                          className="mt-0.5 shrink-0"
                         />
                       </label>
-                    )}
 
-                    <label
-                      htmlFor={`${formId}-hold-best-version`}
-                      className="mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer select-none"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">完结转洗版待机</div>
-                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
-                          集齐后转待机低频守候高画质
+                      <label
+                        htmlFor={`${formId}-hold-best-version`}
+                        className="mp-switch-card px-3 py-2.5 flex items-start justify-between gap-2.5 cursor-pointer select-none"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">
+                            完结转洗版待机
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                            集齐后转待机低频守候高画质
+                          </div>
                         </div>
-                      </div>
-                      <Switch
-                        id={`${formId}-hold-best-version`}
-                        checked={holdForBestVersion}
-                        onCheckedChange={setHoldForBestVersion}
-                      />
-                    </label>
+                        <Switch
+                          id={`${formId}-hold-best-version`}
+                          checked={holdForBestVersion}
+                          onCheckedChange={setHoldForBestVersion}
+                          className="mt-0.5 shrink-0"
+                        />
+                      </label>
+                    </div>
                   </div>
                 )}
               </div>
@@ -3515,7 +3625,7 @@ export function SubscribeFormDialog({
       </DialogContent>
     </Dialog>
 
-      {/* 保存路径实时目录浏览器（本地存储 / 115 网盘，主订阅与多版本独立路径共用） */}
+      {/* 保存路径实时目录浏览器（本地存储 / 多云网盘，主订阅与多版本独立路径共用） */}
       <StoragePathPickerDialog
         open={pathPickerOpen}
         onOpenChange={next => {
@@ -3528,19 +3638,16 @@ export function SubscribeFormDialog({
             ? versionRules[versionPathPickerIndex]?.save_path || savePath || '/'
             : savePath || '/'
         }
-        storageOptions={[
-          { value: 'local', label: '本地存储' },
-          { value: 'u115', label: '115 网盘' },
-        ]}
+        storageOptions={pickerStorageOptions}
         presets={directoryOptions.map(d => ({
           value: d.value,
           label: d.label,
           storage: d.storage || 'local',
         }))}
         title={versionPathPickerIndex !== null ? '选择版本独立保存路径' : '选择保存路径'}
-        description="浏览本地存储或 115 网盘目录，单击选中文件夹，双击进入下级目录。"
+        description="浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。"
         allowClear
-        onSelect={({ path: pickedPath }) => {
+        onSelect={({ storage: pickedStorage, path: pickedPath }) => {
           if (versionPathPickerIndex !== null) {
             updateVersionRule(versionPathPickerIndex, { save_path: pickedPath.trim() || null })
             setVersionPathPickerIndex(null)
@@ -3548,7 +3655,10 @@ export function SubscribeFormDialog({
           }
           setSavePath(pickedPath)
           if (pickedPath.trim()) {
+            if (pickedStorage) setTargetStorage(pickedStorage)
             setRecentSavePaths(recordRecentSavePath(pickedPath))
+          } else {
+            setTargetStorage('')
           }
         }}
       />

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -147,6 +148,7 @@ type SiteAuthManager struct {
 	verifier         RemoteAuthVerifier
 	siteCookieLookup SiteCookieLookup
 	nowFunc          func() time.Time
+	logger           *slog.Logger
 
 	mu           sync.RWMutex
 	bgWG         sync.WaitGroup
@@ -171,6 +173,7 @@ type SiteAuthOptions struct {
 	Verifier         RemoteAuthVerifier
 	SiteCookieLookup SiteCookieLookup
 	NowFunc          func() time.Time
+	Logger           *slog.Logger
 }
 
 // NewSiteAuthManager 创建纯 Go 站点认证管理器。
@@ -200,6 +203,7 @@ func NewSiteAuthManager(opts SiteAuthOptions) *SiteAuthManager {
 		httpClient:       cli,
 		siteCookieLookup: opts.SiteCookieLookup,
 		nowFunc:          nowFn,
+		logger:           opts.Logger,
 		authLevel:        1,
 	}
 	if opts.Verifier != nil {
@@ -208,6 +212,26 @@ func NewSiteAuthManager(opts SiteAuthOptions) *SiteAuthManager {
 		m.verifier = m.defaultVerifyRemote
 	}
 	return m
+}
+
+// SetLogger 注入站点认证结构化日志记录器（由 L3 SiteChain / L4 装配）。
+func (m *SiteAuthManager) SetLogger(l *slog.Logger) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.logger = l
+	m.mu.Unlock()
+}
+
+func (m *SiteAuthManager) getLogger() *slog.Logger {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	l := m.logger
+	m.mu.RUnlock()
+	return l
 }
 
 // AuthLevel 实现 domain.SiteAuthProvider（1=仅公开站，2=全量解锁）。
@@ -300,37 +324,52 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 	start := m.nowFunc()
 	siteKey := strings.ToLower(strings.TrimSpace(req.Site))
 	if siteKey == "" || len(req.Params) == 0 {
+		elapsed := m.nowFunc().Sub(start).Milliseconds()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, "站点认证失败：缺少认证站点或认证参数",
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
 		return AuthResult{
 			Success:   false,
 			AuthLevel: m.AuthLevel(ctx),
 			Site:      siteKey,
 			DiagCode:  DiagInvalidCredentials,
 			Message:   "请输入认证站点和认证参数",
-			ElapsedMs: m.nowFunc().Sub(start).Milliseconds(),
+			ElapsedMs: elapsed,
 		}
 	}
 
 	authSites := m.GetAuthSites()
 	primarySpec, ok := authSites[siteKey]
 	if !ok {
+		elapsed := m.nowFunc().Sub(start).Milliseconds()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("站点认证失败：不支持的认证站点[%s]", siteKey),
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
 		return AuthResult{
 			Success:   false,
 			AuthLevel: m.AuthLevel(ctx),
 			Site:      siteKey,
 			DiagCode:  DiagInvalidCredentials,
 			Message:   fmt.Sprintf("不支持的认证站点：%s", siteKey),
-			ElapsedMs: m.nowFunc().Sub(start).Milliseconds(),
+			ElapsedMs: elapsed,
 		}
 	}
 
 	if err := validateRequiredParams(siteKey, primarySpec, req.Params); err != nil {
+		elapsed := m.nowFunc().Sub(start).Milliseconds()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("站点认证参数校验失败[%s]：%s", siteKey, err.Error()),
+				"site", siteKey, "diag_code", string(DiagInvalidCredentials), "span_ms", elapsed)
+		}
 		return AuthResult{
 			Success:   false,
 			AuthLevel: m.AuthLevel(ctx),
 			Site:      siteKey,
 			DiagCode:  DiagInvalidCredentials,
 			Message:   err.Error(),
-			ElapsedMs: m.nowFunc().Sub(start).Milliseconds(),
+			ElapsedMs: elapsed,
 		}
 	}
 
@@ -362,10 +401,15 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 		m.lastDiagCode = diag
 		m.lastMessage = msg
 		m.lastElapsed = elapsed
+		lvl := m.authLevel
 		m.mu.Unlock()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("站点认证失败[%s]（诊断码：%s）：%s", siteKey, diag, msg),
+				"site", siteKey, "diag_code", string(diag), "auth_level", lvl, "span_ms", elapsed, "reason", msg)
+		}
 		return AuthResult{
 			Success:   false,
-			AuthLevel: m.AuthLevel(ctx),
+			AuthLevel: lvl,
 			Site:      siteKey,
 			DiagCode:  diag,
 			Message:   msg,
@@ -407,6 +451,12 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 			"used_backup": usedBackup,
 			"diag_code":   string(DiagOK),
 		})
+	}
+
+	if l := m.getLogger(); l != nil {
+		l.InfoContext(ctx, fmt.Sprintf("站点认证成功[%s]（auth_level=2，诊断码：%s）", activeSite, DiagOK),
+			"site", activeSite, "primary_site", siteKey, "used_backup", usedBackup,
+			"diag_code", string(DiagOK), "auth_level", 2, "span_ms", elapsed)
 	}
 
 	exp := rec.ExpiresAt
@@ -510,6 +560,11 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 				"used_backup": usedBackup,
 			})
 		}
+		if l := m.getLogger(); l != nil {
+			l.InfoContext(ctx, fmt.Sprintf("站点认证复验成功[%s]（诊断码：%s）", activeSite, DiagOK),
+				"site", activeSite, "primary_site", primaryKey, "used_backup", usedBackup,
+				"diag_code", string(DiagOK), "auth_level", 2, "span_ms", elapsed)
+		}
 		exp := rec.ExpiresAt
 		return AuthResult{
 			Success:    true,
@@ -536,6 +591,11 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 			m.lastElapsed = elapsed
 			exp := m.receipt.ExpiresAt
 			m.mu.Unlock()
+			if l := m.getLogger(); l != nil {
+				l.WarnContext(ctx, fmt.Sprintf("站点认证复验遇到临时异常[%s]（诊断码：%s），继续沿用离线宽限票据", primaryKey, diag),
+					"site", primaryKey, "diag_code", string(diag), "auth_level", 2,
+					"in_grace_mode", true, "span_ms", elapsed, "reason", msg)
+			}
 			return AuthResult{
 				Success:    true,
 				AuthLevel:  2,
@@ -551,6 +611,11 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 		m.lastElapsed = elapsed
 		lvl := m.authLevel
 		m.mu.Unlock()
+		if l := m.getLogger(); l != nil {
+			l.WarnContext(ctx, fmt.Sprintf("站点认证复验失败[%s]（诊断码：%s）：%s", primaryKey, diag, msg),
+				"site", primaryKey, "diag_code", string(diag), "auth_level", lvl,
+				"in_grace_mode", false, "span_ms", elapsed, "reason", msg)
+		}
 		return AuthResult{
 			Success:   false,
 			AuthLevel: lvl,
@@ -571,6 +636,12 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 	m.lastMessage = msg
 	m.lastElapsed = elapsed
 	m.mu.Unlock()
+
+	if l := m.getLogger(); l != nil {
+		l.WarnContext(ctx, fmt.Sprintf("站点认证复验失效[%s]，权限降级至 auth_level=1（诊断码：%s）：%s", primaryKey, diag, msg),
+			"site", primaryKey, "diag_code", string(diag), "auth_level", 1,
+			"prev_auth_level", prev, "span_ms", elapsed, "reason", msg)
+	}
 
 	if prev != 1 && m.events != nil {
 		m.events.Publish(ctx, domain.EventSiteAuthChanged, map[string]any{

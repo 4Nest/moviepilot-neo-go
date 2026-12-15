@@ -67,15 +67,16 @@ export function formatSpeed(bps?: number): string {
 }
 
 export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: string; className: string } {
+  const is139 = (item.dest_storage || '').trim().toLowerCase() === 'u139'
   switch (item.state) {
     case 'hashing':
       return {
-        label: item.stage_label || '计算 SHA1',
+        label: item.stage_label || (is139 ? '计算 SHA256' : '计算 SHA1'),
         className: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
       }
     case 'rapid_checking':
       return {
-        label: item.stage_label || '校验 115 秒传',
+        label: item.stage_label || (is139 ? '校验移动云盘秒传' : '校验 115 秒传'),
         className: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
       }
     case 'waiting_rapid':
@@ -90,12 +91,12 @@ export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: strin
       }
     case 'uploading':
       return {
-        label: item.stage_label || '115 上传中',
+        label: item.stage_label || (is139 ? '移动云盘上传中' : '115 上传中'),
         className: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
       }
     case 'completing':
       return {
-        label: item.stage_label || (item.is_rapid ? '115 秒传命中' : '合并与 STRM'),
+        label: item.stage_label || (item.is_rapid ? (is139 ? '移动云盘秒传命中' : '115 秒传命中') : '合并与 STRM'),
         className: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
       }
     default:
@@ -157,7 +158,7 @@ export function useTransferQueueActions() {
       if (res?.success === false) {
         toast.error(res.message || '触发立即上传失败')
       } else {
-        toast.info(res?.message || '已触发立即上传至 115')
+        toast.info(res?.message || '已触发立即上传至云盘')
         void queryClient.invalidateQueries({ queryKey: ['transfer', 'queue'] })
       }
     },
@@ -287,7 +288,7 @@ export function TransferQueueList({
                       variant="secondary"
                       disabled={isBusy}
                       onClick={() => forceUploadMut.mutate(item.key)}
-                      title="跳过剩余延迟等待，立即上传至 115"
+                      title="跳过剩余延迟等待，立即上传至云盘"
                     >
                       <Play className="h-3 w-3" />
                       立即上传
@@ -317,7 +318,7 @@ export function TransferQueueList({
                 aria-valuenow={Math.round(pct)}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-label={`${item.title || '115 上传'} 进度`}
+                aria-label={`${item.title || '云盘上传'} 进度`}
                 className="h-1.5 w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
               >
                 {isChecking ? (
@@ -374,7 +375,7 @@ export function TransferQueueList({
           onOpenChange={open => {
             if (!open && !cancelMut.isPending) setInternalCancelTarget(null)
           }}
-          title="取消 115 上传任务？"
+          title="取消云盘上传任务？"
           description={
             internalCancelTarget ? (
               <span>
@@ -439,8 +440,8 @@ export function TransferQueueNavbarIndicator() {
           type="button"
           onClick={() => setOpen(v => !v)}
           data-testid="navbar-transfer-progress"
-          title="查看 115 上传与秒传队列进度"
-          aria-label="查看 115 上传与秒传队列进度"
+          title="查看云盘上传与秒传队列进度"
+          aria-label="查看云盘上传与秒传队列进度"
           aria-expanded={open}
           aria-haspopup="dialog"
           className={cn(
@@ -470,13 +471,13 @@ export function TransferQueueNavbarIndicator() {
       {open && items.length > 0 && (
         <div
           role="dialog"
-          aria-label="115 上传与整理队列"
+          aria-label="云盘上传与整理队列"
           className="absolute right-0 top-[calc(100%+6px)] z-[var(--z-dropdown)] w-[min(420px,calc(100vw-24px))] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] [box-shadow:var(--menu-shadow)] overflow-hidden"
         >
           <div className="px-3.5 py-2.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)] tabular-nums">
               <CloudUpload className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-              <span>115 上传与整理队列（{items.length}）</span>
+              <span>云盘上传与整理队列（{items.length}）</span>
             </div>
             <Link
               to="/history"
@@ -497,7 +498,7 @@ export function TransferQueueNavbarIndicator() {
         onOpenChange={nextOpen => {
           if (!nextOpen && !cancelMut.isPending) setCancelTarget(null)
         }}
-        title="取消 115 上传任务？"
+        title="取消云盘上传任务？"
         description={
           cancelTarget ? (
             <span>

@@ -13,11 +13,11 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
-      includeAssets: ['icons/logo.png', 'icons/icon-192.png', 'icons/icon-512.png'],
       manifest: {
         name: 'MoviePilot Neo',
         short_name: 'MP Neo',
         description: '新一代影视媒体自动化管理与极速 302 播放平台',
+        lang: 'zh-CN',
         theme_color: '#131418',
         background_color: '#131418',
         display: 'standalone',

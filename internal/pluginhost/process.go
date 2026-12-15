@@ -230,7 +230,9 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		waitCh <- cmd.Wait()
 	}()
 
-	client, transport := makeUnixHTTPClientAndTransport(sockPath, 35*time.Second)
+	// 不在 UDS 客户端设死总 Timeout（曾硬编码 35s 导致长耗时动作如榜单抓取 /run 与定时任务被 502 强断），
+	// 统一由每次调用的 context.Context 分级控制截止时间（连接拨号保持 3s 超时）。
+	client, transport := makeUnixHTTPClientAndTransport(sockPath, 0)
 
 	cleanupFailedLaunch := func() {
 		_ = stdinPipe.Close()

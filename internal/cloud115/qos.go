@@ -112,6 +112,13 @@ type QoSScheduler struct {
 	channelCool       map[string]time.Time           // openapi | cookie:<id> -> cooldown end
 	channelState      map[string]*channelGuardRecord // 分通道阶梯冷却档位与原因
 
+	// 整理通道（全局 + openapi）风控冷却结束自动唤醒器
+	recoverMu     sync.Mutex
+	onRecover     func(reason string)
+	recoverTimer  *time.Timer
+	recoverTarget time.Time
+	recoverGrace  time.Duration
+
 	// 可观测统计
 	p0Count atomic.Int64
 	p1Count atomic.Int64
@@ -138,6 +145,7 @@ func NewQoSScheduler(storageSlug string, apiQPS, downURLQPS float64, cooldown ti
 		},
 		channelCool:  make(map[string]time.Time),
 		channelState: make(map[string]*channelGuardRecord),
+		recoverGrace: 2 * time.Second,
 		closed:       make(chan struct{}),
 	}
 }
@@ -284,13 +292,173 @@ func (s *QoSScheduler) RestoreGuardSnapshot(snap PersistedGuardSnapshot) {
 		}
 	}
 	s.channelCoolMu.Unlock()
+	s.scheduleTransferGuardRecovery()
 }
 
 // Close 停止调度器内部唤醒协程。
 func (s *QoSScheduler) Close() {
 	s.once.Do(func() {
+		s.recoverMu.Lock()
+		if s.recoverTimer != nil {
+			s.recoverTimer.Stop()
+			s.recoverTimer = nil
+		}
+		s.recoverTarget = time.Time{}
+		s.recoverMu.Unlock()
 		close(s.closed)
 	})
+}
+
+// SetOnTransferGuardRecovered 注册 115 整理通道（全局熔断或 openapi 通道）风控冷却结束后的自动唤醒回调。
+// 冷却自然到期（附加极短安全缓冲）或手动解除风控时均会异步触发，供上层自动拉起待整理任务。
+func (s *QoSScheduler) SetOnTransferGuardRecovered(fn func(reason string)) {
+	if s == nil {
+		return
+	}
+	s.recoverMu.Lock()
+	s.onRecover = fn
+	s.recoverMu.Unlock()
+	s.scheduleTransferGuardRecovery()
+}
+
+// SetTransferGuardRecoverGrace 调整冷却自然到期后的恢复缓冲时长（默认 2s，测试可缩短加速验证）。
+func (s *QoSScheduler) SetTransferGuardRecoverGrace(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	s.recoverMu.Lock()
+	s.recoverGrace = d
+	s.recoverMu.Unlock()
+	s.scheduleTransferGuardRecovery()
+}
+
+// TransferGuardStatus 返回 115 整理/上传通道（全局熔断 + openapi 通道）的实时风控冷却状态、最晚截止时间与原因。
+func (s *QoSScheduler) TransferGuardStatus() (cooling bool, until time.Time, reason string) {
+	if s == nil {
+		return false, time.Time{}, ""
+	}
+	now := time.Now()
+	s.guardMu.RLock()
+	if now.Before(s.guardUntil) {
+		until = s.guardUntil
+		reason = s.guardReason
+	}
+	s.guardMu.RUnlock()
+
+	s.channelCoolMu.RLock()
+	chUntil := s.channelCool["openapi"]
+	chReason := ""
+	if rec := s.channelState["openapi"]; rec != nil {
+		if rec.until.After(chUntil) {
+			chUntil = rec.until
+		}
+		chReason = rec.reason
+	}
+	s.channelCoolMu.RUnlock()
+
+	if now.Before(chUntil) && chUntil.After(until) {
+		until = chUntil
+		if chReason != "" {
+			reason = chReason
+		}
+	}
+	if !until.IsZero() && now.Before(until) {
+		return true, until, reason
+	}
+	return false, time.Time{}, ""
+}
+
+func (s *QoSScheduler) scheduleTransferGuardRecovery() {
+	if s == nil {
+		return
+	}
+	cooling, until, _ := s.TransferGuardStatus()
+	if !cooling || until.IsZero() {
+		return
+	}
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+	if s.onRecover == nil && s.publisher == nil {
+		return
+	}
+	target := until.Add(s.recoverGrace)
+	// 若已有目标时间不早于本次的活跃 timer，避免重复重建
+	if s.recoverTimer != nil && !target.After(s.recoverTarget) {
+		return
+	}
+	if s.recoverTimer != nil {
+		s.recoverTimer.Stop()
+	}
+	s.recoverTarget = target
+	wait := time.Until(target)
+	if wait < 10*time.Millisecond {
+		wait = 10 * time.Millisecond
+	}
+	s.recoverTimer = time.AfterFunc(wait, func() {
+		s.handleTransferGuardTimerFired()
+	})
+}
+
+func (s *QoSScheduler) handleTransferGuardTimerFired() {
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	// 若期间又触发了新的延长冷却，顺延重新武装 timer，绝不在冷却未结束时误唤醒
+	if cooling, _, _ := s.TransferGuardStatus(); cooling {
+		s.recoverMu.Lock()
+		s.recoverTimer = nil
+		s.recoverTarget = time.Time{}
+		s.recoverMu.Unlock()
+		s.scheduleTransferGuardRecovery()
+		return
+	}
+
+	s.recoverMu.Lock()
+	s.recoverTimer = nil
+	s.recoverTarget = time.Time{}
+	fn := s.onRecover
+	s.recoverMu.Unlock()
+
+	s.fireTransferGuardRecovered("cooldown_expired", fn)
+}
+
+func (s *QoSScheduler) fireTransferGuardRecovered(reason string, fn func(string)) {
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	s.guardMu.RLock()
+	logger := s.logger
+	pub := s.publisher
+	slug := s.storageSlug
+	s.guardMu.RUnlock()
+
+	if logger != nil {
+		logger.Info("115 整理通道风控冷却已结束，自动唤醒待整理任务恢复入库",
+			"storage", slug, "reason", reason)
+	}
+	if pub != nil {
+		pub.Publish(context.Background(), domain.EventCloudGuardRecover, map[string]any{
+			"storage_slug": slug,
+			"reason":       reason,
+			"recovered_at": time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	if fn != nil {
+		go fn(reason)
+	}
 }
 
 // SetLogger 注入 115 云盘板块结构化日志记录器。
@@ -498,10 +666,13 @@ func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCoold
 		}
 	}
 	s.emitGuardSnapshot()
+	s.scheduleTransferGuardRecovery()
 }
 
 // ResetGuard 手动解除全局 CloudGuard 熔断及所有单通道冷却（用于管理台人工恢复或测试）。
 func (s *QoSScheduler) ResetGuard() {
+	transferWasCooling, _, _ := s.TransferGuardStatus()
+
 	s.guardMu.Lock()
 	wasActive := s.guardActiveLogged || time.Now().Before(s.guardUntil)
 	logger := s.logger
@@ -518,11 +689,23 @@ func (s *QoSScheduler) ResetGuard() {
 	s.channelState = make(map[string]*channelGuardRecord)
 	s.channelCoolMu.Unlock()
 
+	s.recoverMu.Lock()
+	if s.recoverTimer != nil {
+		s.recoverTimer.Stop()
+		s.recoverTimer = nil
+	}
+	s.recoverTarget = time.Time{}
+	recoverFn := s.onRecover
+	s.recoverMu.Unlock()
+
 	if wasActive && logger != nil {
 		logger.Info("115 CloudGuard 全局与分通道风控冷却已手动解除，恢复正常调度",
 			"storage", s.storageSlug, "reason", "manual_reset")
 	}
 	s.emitGuardSnapshot()
+	if transferWasCooling {
+		s.fireTransferGuardRecovered("manual_reset", recoverFn)
+	}
 }
 
 // IsGlobalGuardActive 返回当前是否处于全局风控冷却期；冷却期刚自然结束时自动记录一次恢复日志。
@@ -602,6 +785,9 @@ func (s *QoSScheduler) CoolChannel(channelKey string, d time.Duration) {
 		}
 	}
 	s.emitGuardSnapshot()
+	if channelKey == "openapi" {
+		s.scheduleTransferGuardRecovery()
+	}
 }
 
 // RecordChannelRateLimit 记录单通道限流并按阶梯退避计算本次冷却时长（30s -> 5m -> 15m -> 30m -> 60m，按 maxCooldown 封顶）。
@@ -681,6 +867,9 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 		})
 	}
 	s.emitGuardSnapshot()
+	if channelKey == "openapi" {
+		s.scheduleTransferGuardRecovery()
+	}
 	return tier, wait
 }
 

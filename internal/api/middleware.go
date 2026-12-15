@@ -3,9 +3,11 @@ package api
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -152,17 +154,93 @@ func (s *Server) traceAndRecoverMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) isAllowedCORSOrigin(r *http.Request, origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	// 1. 同源请求默认放行（兼容局域网 IP、域名及反代 X-Forwarded-Host）
+	originHost := strings.ToLower(strings.TrimSpace(u.Host))
+	if reqHost := strings.ToLower(strings.TrimSpace(r.Host)); reqHost != "" && originHost == reqHost {
+		return true
+	}
+	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+		first := strings.ToLower(strings.TrimSpace(strings.Split(fwdHost, ",")[0]))
+		if first != "" && originHost == first {
+			return true
+		}
+	}
+	// 2. 显式配置的 CORS_ALLOW_ORIGINS 白名单
+	if s != nil && s.deps.Config != nil {
+		if raw, ok := s.deps.Config.GetRuntimeEnv(r.Context(), "CORS_ALLOW_ORIGINS"); ok && raw != nil {
+			normOrigin := strings.TrimRight(strings.ToLower(origin), "/")
+			for _, tok := range extractCORSOriginTokens(raw) {
+				cand := strings.TrimRight(strings.ToLower(strings.TrimSpace(tok)), "/")
+				if cand != "" && cand == normOrigin {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func extractCORSOriginTokens(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if json.Unmarshal([]byte(trimmed), &arr) == nil {
+				return arr
+			}
+		}
+		return strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+	default:
+		return nil
+	}
+}
+
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-KEY, X-Trace-ID, Last-Event-ID")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			if s.isAllowedCORSOrigin(r, origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-KEY, X-Trace-ID, Last-Event-ID")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			}
 		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !s.isAllowedCORSOrigin(r, origin) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

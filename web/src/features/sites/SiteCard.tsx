@@ -31,6 +31,7 @@ import {
   formatBytes,
 } from '@/design-system'
 import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   SiteFavicon,
   formatRatio,
@@ -97,6 +98,7 @@ export function SiteCard({
   onDrop,
   onDragEnd,
 }: SiteCardProps) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const connStatus = getConnectionStatus(stat)
   const connLabel = getConnectionStatusLabel(connStatus)
   const dotCls =
@@ -206,7 +208,7 @@ export function SiteCard({
                     target="_blank"
                     rel="noreferrer"
                     className="relative z-[2] text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate transition-colors rounded-sm focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] mp-privacy"
-                    title={site.url}
+                    title={privacyMode ? undefined : site.url}
                   >
                     {displayHost}
                   </a>

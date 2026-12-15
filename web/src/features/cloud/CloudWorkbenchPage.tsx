@@ -58,6 +58,7 @@ import { formatCloudChannelLabel, formatTransferStateLabel } from '@/lib/display
 import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type {
+  Cloud139StatusInfo,
   CloudGuardStatus,
   EmbyDeleteConfirmItem,
   OfflineTaskTrack,
@@ -100,6 +101,9 @@ interface Cloud115RateForm {
   api_qps: number
   downurl_qps: number
   cloudguard_cooldown_min: number
+  multi_playback: boolean
+  multi_playback_temp_dir: string
+  multi_playback_delete_delay: number
 }
 
 interface Cloud115UploadPolicyForm {
@@ -188,6 +192,7 @@ const STRM_TEMPLATE_TOKENS = [
   { token: '{{filename}}', label: '可读文件名' },
   { token: '{{raw_filename}}', label: '原始文件名' },
   { token: '{{pick_code}}', label: '提取码' },
+  { token: '{{file_id}}', label: '文件ID(139)' },
   { token: '{{sig}}', label: 'HMAC签名' },
   { token: '{{storage}}', label: '存储标识' },
   { token: '{{path}}', label: '相对路径' },
@@ -207,6 +212,9 @@ const DEFAULT_RATE_FORM: Cloud115RateForm = {
   api_qps: 2.5,
   downurl_qps: 1,
   cloudguard_cooldown_min: 30,
+  multi_playback: true,
+  multi_playback_temp_dir: '/TempStream',
+  multi_playback_delete_delay: 0,
 }
 
 const DEFAULT_UPLOAD_POLICY: Cloud115UploadPolicyForm = {
@@ -349,6 +357,8 @@ export default function CloudWorkbenchPage() {
   const [strmOutputPickerOpen, setStrmOutputPickerOpen] = useState(false)
   const [rewriteConfirmOpen, setRewriteConfirmOpen] = useState(false)
   const [uploadAdvancedOpen, setUploadAdvancedOpen] = useState(false)
+  const [savingCombinedSettings, setSavingCombinedSettings] = useState(false)
+  const privacyMode = useUIStore(s => s.privacyMode)
 
   // 表单水合守卫与最新服务端基线快照（防止后台 refetch 覆写未保存草稿）
   const rateHydratedRef = useRef(false)
@@ -386,6 +396,14 @@ export default function CloudWorkbenchPage() {
     refetchInterval: 10000,
   })
 
+  const cloud139Q = useQuery({
+    queryKey: ['cloud', '139', 'status'],
+    queryFn: () => api.get<Cloud139StatusInfo>('cloud/139/status'),
+    enabled: activeTab === 'cloud115',
+    staleTime: 30_000,
+    retry: false,
+  })
+
   // 读取脱敏后的凭据元数据（仅提取 AppID 与已绑定 Cookie 客户端列表，不接触明文密钥）
   const credsQ = useQuery({
     queryKey: ['cloud', 'credentials'],
@@ -403,9 +421,9 @@ export default function CloudWorkbenchPage() {
   const rateConfigQ = useQuery({
     queryKey: ['cloud', 'u115-rate-config'],
     queryFn: async () => {
-      const [envRes, strmCfgRes, cloudCfgRes, strmOverviewRes] = await Promise.all([
+      const [strmCfgRes, envRes, cloudCfgRes, strmOverviewRes] = await Promise.all([
+        api.get('system/setting/U115StrmConfig'),
         api.get<Record<string, any>>('system/env').catch(() => null),
-        api.get('system/setting/U115StrmConfig').catch(() => null),
         api.get('system/setting/Cloud115Config').catch(() => null),
         api
           .get<{ data?: { config?: { strm_output_dir?: string } }; config?: { strm_output_dir?: string } }>(
@@ -438,6 +456,12 @@ export default function CloudWorkbenchPage() {
       const rawApiQps = Number(mergedObj.api_qps ?? mergedObj.u115_api_qps ?? envLookup('U115_QPS_LIMIT'))
       const rawDownQps = Number(mergedObj.downurl_qps ?? mergedObj.u115_downurl_qps ?? envLookup('U115_DOWNURL_QPS'))
       const rawCooldown = Number(mergedObj.cloudguard_cooldown_min)
+      const rawMultiPlayback =
+        typeof mergedObj.multi_playback === 'boolean'
+          ? mergedObj.multi_playback
+          : DEFAULT_RATE_FORM.multi_playback
+      const rawMultiTempDir = String(mergedObj.multi_playback_temp_dir || '').trim() || DEFAULT_RATE_FORM.multi_playback_temp_dir
+      const rawMultiDelay = Number(mergedObj.multi_playback_delete_delay)
 
       return {
         rawU115StrmConfig: u115StrmObj as Record<string, any>,
@@ -447,6 +471,12 @@ export default function CloudWorkbenchPage() {
           downurl_qps: Number.isFinite(rawDownQps) && rawDownQps > 0 ? rawDownQps : DEFAULT_RATE_FORM.downurl_qps,
           cloudguard_cooldown_min:
             Number.isFinite(rawCooldown) && rawCooldown > 0 ? rawCooldown : DEFAULT_RATE_FORM.cloudguard_cooldown_min,
+          multi_playback: rawMultiPlayback,
+          multi_playback_temp_dir: rawMultiTempDir,
+          multi_playback_delete_delay:
+            Number.isFinite(rawMultiDelay) && rawMultiDelay >= 0
+              ? Math.min(1440, Math.floor(rawMultiDelay))
+              : DEFAULT_RATE_FORM.multi_playback_delete_delay,
         } satisfies Cloud115RateForm,
         strmPolicy: {
           strm_output_dir: String(
@@ -495,7 +525,7 @@ export default function CloudWorkbenchPage() {
     queryKey: ['mediaproxy', 'config-workbench'],
     queryFn: async () => {
       const [mpRes, msRes, envRes] = await Promise.all([
-        api.get('mediaproxy/config', { reveal: '1' }).catch(() => null),
+        api.get('mediaproxy/config', { reveal: '1' }),
         api.get('system/setting/MediaServers').catch(() => null),
         api.get<Record<string, any>>('system/env').catch(() => null),
       ])
@@ -586,7 +616,7 @@ export default function CloudWorkbenchPage() {
   const uploadPolicyQ = useQuery({
     queryKey: ['cloud115', 'upload-policy'],
     queryFn: async () => {
-      const res: any = await api.get('cloud115/upload-policy').catch(() => null)
+      const res: any = await api.get('cloud115/upload-policy')
       return (res?.data || res || null) as Partial<Cloud115UploadPolicyForm> | null
     },
     enabled: activeTab === 'settings',
@@ -691,6 +721,8 @@ export default function CloudWorkbenchPage() {
         1,
         Number(rateForm.cloudguard_cooldown_min) || DEFAULT_RATE_FORM.cloudguard_cooldown_min,
       )
+      const multiTempDir = rateForm.multi_playback_temp_dir.trim() || DEFAULT_RATE_FORM.multi_playback_temp_dir
+      const multiDelay = Math.max(0, Math.min(1440, Math.floor(Number(rateForm.multi_playback_delete_delay) || 0)))
       const [cfgRes, envRes] = await Promise.all([
         api.post<ApiWriteResult>('system/setting/U115StrmConfig', {
           ...(rateConfigQ.data?.rawU115StrmConfig || {}),
@@ -698,6 +730,9 @@ export default function CloudWorkbenchPage() {
           api_qps: apiQps,
           downurl_qps: downurlQps,
           cloudguard_cooldown_min: cooldownMin,
+          multi_playback: rateForm.multi_playback,
+          multi_playback_temp_dir: multiTempDir,
+          multi_playback_delete_delay: multiDelay,
         }),
         api.post<ApiWriteResult>('system/env', {
           U115_AUTH_MODE: rateForm.channel_priority,
@@ -1111,6 +1146,7 @@ export default function CloudWorkbenchPage() {
     if (activeTab === 'cloud115') {
       void offlineQ.refetch()
       void credsQ.refetch()
+      void cloud139Q.refetch()
     }
     if (activeTab === 'strm') {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
@@ -1178,11 +1214,93 @@ export default function CloudWorkbenchPage() {
     }
   }
 
+  const buildRateStrmFields = () => {
+    const apiQps = Math.max(0.5, Number(rateForm.api_qps) || DEFAULT_RATE_FORM.api_qps)
+    const downurlQps = Math.max(0.5, Number(rateForm.downurl_qps) || DEFAULT_RATE_FORM.downurl_qps)
+    const cooldownMin = Math.max(
+      1,
+      Number(rateForm.cloudguard_cooldown_min) || DEFAULT_RATE_FORM.cloudguard_cooldown_min,
+    )
+    const multiTempDir = rateForm.multi_playback_temp_dir.trim() || DEFAULT_RATE_FORM.multi_playback_temp_dir
+    const multiDelay = Math.max(0, Math.min(1440, Math.floor(Number(rateForm.multi_playback_delete_delay) || 0)))
+    return {
+      apiQps,
+      downurlQps,
+      patch: {
+        channel_priority: rateForm.channel_priority,
+        api_qps: apiQps,
+        downurl_qps: downurlQps,
+        cloudguard_cooldown_min: cooldownMin,
+        multi_playback: rateForm.multi_playback,
+        multi_playback_temp_dir: multiTempDir,
+        multi_playback_delete_delay: multiDelay,
+      },
+    }
+  }
+
+  const buildStrmPolicyFields = () => {
+    const interval = Math.max(30, Number(strmPolicy.lifeevent_interval_sec) || DEFAULT_STRM_POLICY.lifeevent_interval_sec)
+    return {
+      strm_output_dir: strmPolicy.strm_output_dir.trim() || DEFAULT_STRM_POLICY.strm_output_dir,
+      strm_url_template: strmPolicy.strm_url_template.trim(),
+      strm_follow_subtitles: Boolean(strmPolicy.strm_follow_subtitles),
+      lifeevent_interval_sec: interval,
+      audit_12libs_cron: strmPolicy.audit_12libs_cron.trim() || DEFAULT_STRM_POLICY.audit_12libs_cron,
+    }
+  }
+
   const saveAllDirtySettings = async () => {
+    if (savingCombinedSettings) return
+    const needRate = rateDirtyCount > 0
+    const needStrm = strmDirtyCount > 0
+    const needUpload = uploadDirtyCount > 0
+    if (!needRate && !needStrm && !needUpload) return
+    // 当速率与 STRM 两区均修改时，合并为单次 POST system/setting/U115StrmConfig，彻底消除并发全量覆写丢配置竞态
+    if (needRate && needStrm) {
+      setSavingCombinedSettings(true)
+      try {
+        const ratePart = buildRateStrmFields()
+        const strmPart = buildStrmPolicyFields()
+        const mergedPayload = {
+          ...(rateConfigQ.data?.rawU115StrmConfig || {}),
+          ...ratePart.patch,
+          ...strmPart,
+        }
+        const [cfgRes, envRes] = await Promise.all([
+          api.post<ApiWriteResult>('system/setting/U115StrmConfig', mergedPayload),
+          api.post<ApiWriteResult>('system/env', {
+            U115_AUTH_MODE: rateForm.channel_priority,
+            U115_QPS_LIMIT: ratePart.apiQps,
+            U115_DOWNURL_QPS: ratePart.downurlQps,
+          }),
+        ])
+        const err1 = getApiFailureMessage(cfgRes, '保存云盘与 STRM 配置失败')
+        if (err1) throw new Error(err1)
+        const err2 = getApiFailureMessage(envRes, '同步 115 速率环境变量失败')
+        if (err2) throw new Error(err2)
+        setRateBaseline(rateForm)
+        latestRateServerRef.current = rateForm
+        setStrmBaseline(strmPolicy)
+        latestStrmServerRef.current = strmPolicy
+        toast.success('云盘速率与 STRM 策略已合并保存')
+        void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
+        void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+        void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+        void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+        if (needUpload) {
+          await saveUploadPolicyMut.mutateAsync()
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '保存配置失败')
+      } finally {
+        setSavingCombinedSettings(false)
+      }
+      return
+    }
     const tasks: Array<Promise<unknown>> = []
-    if (rateDirtyCount > 0) tasks.push(saveRateMut.mutateAsync())
-    if (strmDirtyCount > 0) tasks.push(saveStrmPolicyMut.mutateAsync())
-    if (uploadDirtyCount > 0) tasks.push(saveUploadPolicyMut.mutateAsync())
+    if (needRate) tasks.push(saveRateMut.mutateAsync())
+    if (needStrm) tasks.push(saveStrmPolicyMut.mutateAsync())
+    if (needUpload) tasks.push(saveUploadPolicyMut.mutateAsync())
     if (tasks.length > 0) {
       await Promise.all(tasks)
     }
@@ -1201,9 +1319,9 @@ export default function CloudWorkbenchPage() {
   return (
     <div className="space-y-4">
       <HeaderTab
-        title="115 云盘与 STRM"
+        title="云盘与 STRM"
         items={[
-          { value: 'cloud115', label: '115 网盘', icon: <Cloud /> },
+          { value: 'cloud115', label: '云盘总览', icon: <Cloud /> },
           { value: 'strm', label: 'STRM 维护', icon: <FileCode2 /> },
           { value: 'neowarp', label: '302 反代', icon: <Zap /> },
           {
@@ -1222,11 +1340,11 @@ export default function CloudWorkbenchPage() {
               size="sm"
               variant="ghost"
               className="mp-touch-target"
-              aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看 115 日志'}
+              aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看云盘日志'}
               onClick={() => openLogModal({ scope: activeTab === 'neowarp' ? 'mediaproxy' : 'cloud115' })}
             >
               <ScrollText className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{activeTab === 'neowarp' ? '反代日志' : '115 日志'}</span>
+              <span className="hidden sm:inline">{activeTab === 'neowarp' ? '反代日志' : '云盘日志'}</span>
             </Button>
             <Button size="icon" variant="secondary" onClick={refreshActiveTab} title="刷新" aria-label="刷新当前标签页">
               <RefreshCw className="h-3.5 w-3.5" />
@@ -1477,6 +1595,242 @@ export default function CloudWorkbenchPage() {
             )}
           </section>
 
+          {/* 1.5 中国移动云盘（139）一体化概览卡（与 115 Hero 对齐三段式均衡栅格，消除中部留白黑洞） */}
+          {(() => {
+            const c139 = cloud139Q.data
+            const c139Configured = Boolean(c139?.configured)
+            const c139Healthy = c139Configured && c139?.healthy !== false
+            const c139Total = c139?.total || 0
+            const c139Used = c139?.used || 0
+            const c139Avail =
+              typeof c139?.available === 'number' && Number.isFinite(c139.available) && c139.available >= 0
+                ? c139.available
+                : Math.max(0, c139Total - c139Used)
+            const c139Pct = c139Total > 0 ? Math.min(100, Math.round((c139Used / c139Total) * 1000) / 10) : 0
+            const c139ExpireStr = (() => {
+              const ts = c139?.expires_at
+              if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+              const d = new Date(ts > 1e12 ? ts : ts * 1000)
+              return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN')
+            })()
+            const c139Days = typeof c139?.expires_in_days === 'number' && Number.isFinite(c139.expires_in_days) ? c139.expires_in_days : 0
+            const c139ExpiringSoon = c139Days > 0 && c139Days <= 15
+            const c139ModeLabel = c139?.mode === 'personal_old' ? '旧版个人云' : '新版个人云'
+            return (
+              <section className="mp-card overflow-hidden" aria-label="中国移动云盘状态概览">
+                {cloud139Q.isLoading ? (
+                  <div
+                    className="p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    aria-label="正在加载中国移动云盘状态"
+                  >
+                    <div className="flex items-center gap-3.5">
+                      <Skeleton className="h-11 w-11 rounded-full shrink-0" />
+                      <div className="space-y-1.5">
+                        <Skeleton className="h-4 w-32" />
+                        <Skeleton className="h-3.5 w-44" />
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-6 w-24 rounded-full" />
+                      <Skeleton className="h-6 w-32 rounded-full" />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Skeleton className="h-8 w-44" />
+                      <Skeleton className="h-8 w-20" />
+                    </div>
+                  </div>
+                ) : cloud139Q.isError ? (
+                  <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 text-xs text-[var(--status-err)]">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span>
+                        加载中国移动云盘状态失败：
+                        {cloud139Q.error instanceof Error ? cloud139Q.error.message : '请检查服务连接后重试'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target"
+                      loading={cloud139Q.isFetching}
+                      onClick={() => void cloud139Q.refetch()}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      重试
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[minmax(220px,auto)_1fr_minmax(260px,auto)] items-center gap-4 lg:gap-6">
+                    {/* 左段：移动云盘身份与账号信息 */}
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div
+                        className={cn(
+                          'h-11 w-11 rounded-full flex items-center justify-center shrink-0',
+                          c139Configured
+                            ? 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]'
+                            : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                        )}
+                      >
+                        <Cloud className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
+                            中国移动云盘
+                          </span>
+                          {c139Configured ? (
+                            <Badge tone="info">{c139ModeLabel}</Badge>
+                          ) : (
+                            <Badge tone="neutral">未配置</Badge>
+                          )}
+                        </div>
+                        <div className="text-xs tabular-nums text-[var(--fg-muted)] mp-privacy truncate">
+                          {c139Configured ? (
+                            <>
+                              {c139?.phone_masked || c139?.user_name || '139 个人云'}
+                              {c139ExpireStr ? ` · 到期 ${c139ExpireStr}` : ''}
+                            </>
+                          ) : (
+                            '配置 Authorization 即可启用 139 云盘'
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 中段：连接状态、令牌续期与多云能力遥测（与 115 Hero 对齐竖线居中） */}
+                    <div className="flex flex-wrap items-center lg:justify-center gap-2 lg:px-4 lg:border-x lg:border-[var(--mp-hairline)]">
+                      <button
+                        type="button"
+                        onClick={() => navigate('/settings?tab=directory')}
+                        title="点击前往存储设置管理移动云盘凭据"
+                        className={cn(
+                          'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                          c139Healthy
+                            ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                            : c139Configured
+                              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                              : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            c139Healthy
+                              ? 'bg-[var(--status-ok)]'
+                              : c139Configured
+                                ? 'bg-[var(--status-err)]'
+                                : 'bg-[var(--status-warn)]',
+                          )}
+                        />
+                        <span>{c139Healthy ? '通道已连接' : c139Configured ? '连接异常' : '未授权'}</span>
+                      </button>
+
+                      {c139Configured && c139Days > 0 && (
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium tabular-nums',
+                            c139ExpiringSoon
+                              ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                              : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full shrink-0',
+                              c139ExpiringSoon ? 'bg-[var(--status-warn)]' : 'bg-[var(--status-ok)]',
+                            )}
+                          />
+                          <span>
+                            令牌剩余 {c139Days} 天{c139ExpiringSoon ? ' · 即将自动续期' : ' · 自动续期'}
+                          </span>
+                        </span>
+                      )}
+
+                      <span
+                        className="inline-flex items-center gap-2 px-2.5 h-6 rounded-full bg-[var(--surface-recessed)] text-[11px] tabular-nums text-[var(--fg-muted)]"
+                        title={privacyMode || !c139?.api_host ? undefined : `个人云节点：${c139.api_host}`}
+                      >
+                        <StatusDot
+                          status={c139Healthy ? 'ok' : c139Configured ? 'err' : 'idle'}
+                          label={c139Healthy ? '多云就绪' : c139Configured ? '需检查凭据' : '支持能力'}
+                        />
+                        <span className="hidden sm:inline">
+                          {c139?.mode === 'personal_old'
+                            ? '浏览 · 302 直链 · STRM'
+                            : 'SHA256 秒传 · 302 直链 · STRM'}
+                        </span>
+                      </span>
+                    </div>
+
+                    {/* 右段：空间容量进度条 + 与 115 对齐的快捷操作 */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3.5 shrink-0">
+                      {c139Configured && c139Total > 0 && (
+                        <div className="min-w-[200px] sm:w-[228px] space-y-1.5">
+                          <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+                            <span className="text-[var(--fg-primary)] font-semibold">
+                              {c139?.used_format || formatBytes(c139Used)}
+                              <span className="text-[var(--fg-muted)] font-normal">
+                                {' '}
+                                / {c139?.total_format || formatBytes(c139Total)}
+                              </span>
+                            </span>
+                            <span className="text-[11px] text-[var(--fg-muted)]">
+                              剩 {c139?.remain_format || formatBytes(c139Avail)}
+                            </span>
+                          </div>
+                          <ProgressBar value={c139Pct} tone={c139Pct > 90 ? 'warn' : 'accent'} />
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {c139Configured && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className="mp-touch-target"
+                            loading={cloud139Q.isFetching}
+                            onClick={() => void cloud139Q.refetch()}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            刷新状态
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant={c139Configured ? 'ghost' : 'primary'}
+                          className="mp-touch-target"
+                          onClick={() => navigate('/settings?tab=directory')}
+                        >
+                          <Settings className="h-3.5 w-3.5" />
+                          {c139Configured ? '管理配置' : '立即配置'}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {c139Configured && !c139Healthy && (
+                  <div className="px-4 sm:px-5 py-2 border-t border-[color-mix(in_srgb,var(--status-err)_22%,transparent)] bg-[var(--status-err-soft)] text-[var(--status-err)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span className="font-medium truncate">
+                        移动云盘连接异常：{c139?.error || '凭据校验失败，请检查 Authorization 是否过期'}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target shrink-0"
+                      onClick={() => navigate('/settings?tab=directory')}
+                    >
+                      检查凭据
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )
+          })()}
+
           {/* 2. 主体 5:7 双栏工作台：左 5 列（离线下载 + 分享转存）｜右 7 列（离线任务队列） */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             {/* 左 5 列：操作提交区 */}
@@ -1603,26 +1957,35 @@ export default function CloudWorkbenchPage() {
                         ))}
                       </div>
                       <div className="flex items-center justify-end gap-2">
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          className="mp-touch-target"
-                          loading={transferShareMut.isPending && transferShareMut.variables === 'share_mount'}
-                          disabled={transferShareMut.isPending}
-                          onClick={() => transferShareMut.mutate('share_mount')}
-                        >
-                          直挂 STRM
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="primary"
-                          className="mp-touch-target"
-                          loading={transferShareMut.isPending && transferShareMut.variables === 'transfer'}
-                          disabled={transferShareMut.isPending}
-                          onClick={() => transferShareMut.mutate('transfer')}
-                        >
-                          转存并整理
-                        </Button>
+                        {(() => {
+                          const selectedCount = Object.values(selectedShareIds).filter(Boolean).length
+                          return (
+                            <>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                className="mp-touch-target"
+                                loading={transferShareMut.isPending && transferShareMut.variables === 'share_mount'}
+                                disabled={transferShareMut.isPending || selectedCount === 0}
+                                title={selectedCount === 0 ? '请先勾选至少一个文件或目录' : undefined}
+                                onClick={() => transferShareMut.mutate('share_mount')}
+                              >
+                                直挂 STRM
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="primary"
+                                className="mp-touch-target"
+                                loading={transferShareMut.isPending && transferShareMut.variables === 'transfer'}
+                                disabled={transferShareMut.isPending || selectedCount === 0}
+                                title={selectedCount === 0 ? '请先勾选至少一个文件或目录' : undefined}
+                                onClick={() => transferShareMut.mutate('transfer')}
+                              >
+                                转存并整理
+                              </Button>
+                            </>
+                          )
+                        })()}
                       </div>
                     </div>
                   )}
@@ -1745,6 +2108,20 @@ export default function CloudWorkbenchPage() {
       {/* ==================== Tab 3：302 反代（顶部实时指标 + 宽屏两列参数/增强工作台） ==================== */}
       {activeTab === 'neowarp' && (
         <div key="cloud-tab-neowarp" className="space-y-4 mp-anim-tab-in">
+          {neoWarpConfigQ.isError && (
+            <div className="mp-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-err)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>
+                  加载 302 反代配置失败，已禁用保存以防默认值覆盖线上配置：
+                  {neoWarpConfigQ.error instanceof Error ? neoWarpConfigQ.error.message : '请重试'}
+                </span>
+              </div>
+              <Button size="xs" variant="secondary" loading={neoWarpConfigQ.isFetching} onClick={() => void neoWarpConfigQ.refetch()}>
+                <RefreshCw className="h-3 w-3" /> 重试
+              </Button>
+            </div>
+          )}
           {/* 1. 顶部主控与实时指标总览 */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
@@ -1785,8 +2162,8 @@ export default function CloudWorkbenchPage() {
                 <Button
                   size="sm"
                   variant={neoWarpDirtyCount > 0 ? 'primary' : 'secondary'}
-                  disabled={neoWarpDirtyCount === 0}
-                  title={neoWarpDirtyCount === 0 ? '当前配置未修改' : undefined}
+                  disabled={neoWarpDirtyCount === 0 || neoWarpConfigQ.isError}
+                  title={neoWarpConfigQ.isError ? '配置加载失败，请先重试' : neoWarpDirtyCount === 0 ? '当前配置未修改' : undefined}
                   loading={saveNeoWarpMut.isPending}
                   onClick={() => saveNeoWarpMut.mutate()}
                 >
@@ -1995,7 +2372,7 @@ export default function CloudWorkbenchPage() {
                     {
                       key: 'detail_preheat' as const,
                       title: '详情页预解析直链',
-                      desc: '打开影视详情页时提前预热 115 直链与分片信息',
+                      desc: '打开影视详情页时提前预热云盘直链与分片信息',
                     },
                     {
                       key: 'web_cors_patch' as const,
@@ -2032,6 +2409,7 @@ export default function CloudWorkbenchPage() {
             visible={neoWarpDirtyCount > 0}
             count={neoWarpDirtyCount}
             saving={saveNeoWarpMut.isPending}
+            saveDisabled={neoWarpConfigQ.isError}
             onSave={() => saveNeoWarpMut.mutateAsync()}
             onDiscard={() => setNeoWarpForm(neoWarpBaseline)}
           />
@@ -2055,6 +2433,27 @@ export default function CloudWorkbenchPage() {
       {/* ==================== Tab 5：115 设置（双通道授权 + 速率防风控 + 秒传上传策略） ==================== */}
       {activeTab === 'settings' && (
         <div key="cloud-tab-settings" className="space-y-4 mp-anim-tab-in">
+          {(rateConfigQ.isError || uploadPolicyQ.isError) && (
+            <div className="mp-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-err)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>
+                  部分云盘/STRM 配置读取失败，已禁用保存以防默认值覆盖线上配置。
+                </span>
+              </div>
+              <Button
+                size="xs"
+                variant="secondary"
+                loading={rateConfigQ.isFetching || uploadPolicyQ.isFetching}
+                onClick={() => {
+                  if (rateConfigQ.isError) void rateConfigQ.refetch()
+                  if (uploadPolicyQ.isError) void uploadPolicyQ.refetch()
+                }}
+              >
+                <RefreshCw className="h-3 w-3" /> 重试
+              </Button>
+            </div>
+          )}
           {/* 1. 双通道授权状态卡片区（最顶部，左右等高双卡，一眼看清登录态） */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
             {/* 左卡：115 OpenAPI 通道 */}
@@ -2281,6 +2680,7 @@ export default function CloudWorkbenchPage() {
                     size="xs"
                     variant="secondary"
                     className="mp-touch-target"
+                    disabled={rateConfigQ.isError}
                     loading={saveRateMut.isPending}
                     onClick={() => saveRateMut.mutate()}
                   >
@@ -2366,6 +2766,52 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                 </div>
+
+                {/* 多端播放独立直链（分身播放，参考 Muvyo multi_playback） */}
+                <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[var(--fg-primary)]">多端播放独立直链</div>
+                      <p className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4">
+                        多台设备同时播同一文件时，自动在 115 临时目录秒复制副本签发独立直链并定时清理
+                      </p>
+                    </div>
+                    <Switch
+                      checked={rateForm.multi_playback}
+                      onCheckedChange={checked => setRateForm(prev => ({ ...prev, multi_playback: checked }))}
+                      aria-label="多端播放独立直链"
+                    />
+                  </div>
+                  {rateForm.multi_playback && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <Label htmlFor={`${formId}-multi-temp-dir`}>分身临时目录（115）</Label>
+                        <Input
+                          id={`${formId}-multi-temp-dir`}
+                          value={rateForm.multi_playback_temp_dir}
+                          placeholder="/TempStream"
+                          className="font-mono text-xs mp-privacy"
+                          onChange={e =>
+                            setRateForm(prev => ({ ...prev, multi_playback_temp_dir: e.target.value }))
+                          }
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor={`${formId}-multi-delete-delay`}>副本清理延迟（0 = 60s 后清理）</Label>
+                        <NumberInput
+                          id={`${formId}-multi-delete-delay`}
+                          min={0}
+                          max={1440}
+                          unit="分钟"
+                          value={rateForm.multi_playback_delete_delay}
+                          onValueChange={v =>
+                            setRateForm(prev => ({ ...prev, multi_playback_delete_delay: v }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </section>
 
@@ -2401,6 +2847,7 @@ export default function CloudWorkbenchPage() {
                       size="xs"
                       variant="secondary"
                       className="mp-touch-target"
+                      disabled={rateConfigQ.isError}
                       loading={saveStrmPolicyMut.isPending}
                       onClick={() => saveStrmPolicyMut.mutate()}
                     >
@@ -2461,7 +2908,7 @@ export default function CloudWorkbenchPage() {
 
                 <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
                   <span className="text-[13px] font-medium text-[var(--fg-primary)]">
-                    上传 115 时伴生外挂字幕同步至 STRM 同目录
+                    上传云盘时伴生外挂字幕同步至 STRM 同目录
                   </span>
                   <Switch
                     checked={strmPolicy.strm_follow_subtitles}
@@ -2516,6 +2963,7 @@ export default function CloudWorkbenchPage() {
                     size="xs"
                     variant="secondary"
                     className="mp-touch-target"
+                    disabled={rateConfigQ.isError}
                     loading={saveStrmPolicyMut.isPending}
                     onClick={() => saveStrmPolicyMut.mutate()}
                   >
@@ -2701,6 +3149,7 @@ export default function CloudWorkbenchPage() {
                   size="xs"
                   variant="secondary"
                   className="mp-touch-target"
+                  disabled={uploadPolicyQ.isError}
                   loading={saveUploadPolicyMut.isPending}
                   onClick={() => saveUploadPolicyMut.mutate()}
                 >
@@ -2938,7 +3387,8 @@ export default function CloudWorkbenchPage() {
           <UnsavedChangesBar
             visible={settingsDirtyCount > 0}
             count={settingsDirtyCount}
-            saving={saveRateMut.isPending || saveStrmPolicyMut.isPending || saveUploadPolicyMut.isPending}
+            saving={savingCombinedSettings || saveRateMut.isPending || saveStrmPolicyMut.isPending || saveUploadPolicyMut.isPending}
+            saveDisabled={rateConfigQ.isError || uploadPolicyQ.isError}
             onSave={saveAllDirtySettings}
             onDiscard={discardActiveTabChanges}
           />
@@ -3036,7 +3486,7 @@ export default function CloudWorkbenchPage() {
         description="将批量扫描本地目录并移除失效或孤立的 STRM 文件。"
         impacts={[
           '仅删除本地失效或孤立的 .strm 文件',
-          '同目录外挂字幕与 115 网盘源文件均保留不受影响',
+          '同目录外挂字幕与云端源文件均保留不受影响',
         ]}
         confirmText="清理失效 STRM"
         loading={runAuditMut.isPending}

@@ -74,6 +74,11 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { StorageStat } from '@/lib/api/types'
 import {
+  SUBSCRIBE_OPEN_EDIT_AFTER_ADD_KEY,
+  parseOpenEditAfterAddValue,
+  persistOpenEditAfterAddSubscribe,
+} from '@/features/subscribe/subscribePreferences'
+import {
   LEGACY_MODULE_TO_SECTION,
   SETTING_TABS,
   searchSettingJumpEntries,
@@ -263,6 +268,7 @@ interface SettingsManualSnapshot {
   subscribe_search_concurrency: number
   subscribe_search_timeout: number
   subscribe_local_check: boolean
+  subscribe_open_edit_after_add: boolean
   subscribe_filter_rule_groups: string[]
   best_version_filter_rule_groups: string[]
   notify_start_time: string
@@ -299,6 +305,7 @@ const SECTION_SNAPSHOT_KEYS = {
     'subscribe_search_concurrency',
     'subscribe_search_timeout',
     'subscribe_local_check',
+    'subscribe_open_edit_after_add',
     'subscribe_filter_rule_groups',
     'best_version_filter_rule_groups',
   ],
@@ -343,6 +350,7 @@ function buildManualSnapshot(
     subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency ?? 4),
     subscribe_search_timeout: Number(cfg.subscribe_search_timeout ?? 45),
     subscribe_local_check: Boolean(cfg.subscribe_local_check),
+    subscribe_open_edit_after_add: cfg.subscribe_open_edit_after_add !== false,
     subscribe_filter_rule_groups: [...subscribeFilterRuleGroups],
     best_version_filter_rule_groups: [...bestVersionFilterRuleGroups],
     notify_start_time: String(cfg.notify_start_time ?? '00:00'),
@@ -413,6 +421,7 @@ const INITIAL_SETTINGS_CFG: Record<string, any> = {
   best_version_rule_group: '默认 4K 洗版',
   subscribe_search_schedule: true,
   subscribe_local_check: true,
+  subscribe_open_edit_after_add: true,
   first_download_backfill: true,
   // 通知时段
   notify_start_time: '00:00',
@@ -924,6 +933,14 @@ export default function SettingsPage() {
           return null
         }
       }
+      const fetchOptionalUserConfig = async (key: string): Promise<boolean | null> => {
+        try {
+          const res = await api.get(`user/config/${encodeURIComponent(key)}`)
+          return parseOpenEditAfterAddValue(res)
+        } catch {
+          return null
+        }
+      }
       const [
         downloaders,
         mediaServers,
@@ -958,6 +975,7 @@ export default function SettingsPage() {
         notificationTemplates,
         plexPartialRefresh,
         mediaProxyConfig,
+        subscribeOpenEditAfterAdd,
       ] = await Promise.all([
         fetchKey('Downloaders'),
         fetchKey('MediaServers'),
@@ -992,6 +1010,7 @@ export default function SettingsPage() {
         fetchKey('NotificationTemplates'),
         fetchKey('PlexPartialRefresh'),
         fetchMediaProxyConfig(),
+        fetchOptionalUserConfig(SUBSCRIBE_OPEN_EDIT_AFTER_ADD_KEY),
       ])
       return {
         values: {
@@ -1028,6 +1047,7 @@ export default function SettingsPage() {
           notificationTemplates,
           plexPartialRefresh,
           mediaProxyConfig,
+          subscribeOpenEditAfterAdd,
         },
         failedKeys,
       }
@@ -1130,6 +1150,13 @@ export default function SettingsPage() {
   const [downloaders, setDownloaders] = useState<DownloaderConf[]>([])
   const [mediaServers, setMediaServers] = useState<MediaServerConf[]>([])
   const [storages, setStorages] = useState<StorageConf[]>([])
+  const hasU139Storage = storages.some(st => String(st.type || '').toLowerCase() === 'u139')
+  const u139UsageQ = useQuery({
+    queryKey: ['storage', 'usage', 'u139'],
+    queryFn: () => api.get<any>('storage/usage/u139').catch(() => null),
+    enabled: activeTab === 'directory' && hasU139Storage,
+    staleTime: 30_000,
+  })
   const [directories, setDirectories] = useState<TransferDirectoryConf[]>([])
   const [notifications, setNotifications] = useState<NotificationConf[]>([])
   const [filterProfiles, setFilterProfiles] = useState<StructuredFilterProfile[]>([])
@@ -1274,6 +1301,9 @@ export default function SettingsPage() {
     ) {
       extraPatch.plex_local_refresh = bundleValues.plexPartialRefresh
     }
+    if (typeof bundleValues?.subscribeOpenEditAfterAdd === 'boolean') {
+      extraPatch.subscribe_open_edit_after_add = bundleValues.subscribeOpenEditAfterAdd
+    }
 
     if (Object.keys(hydrated.patch).length > 0 || Object.keys(extraPatch).length > 0) {
       const mergedPatch = { ...hydrated.patch, ...extraPatch }
@@ -1311,7 +1341,7 @@ export default function SettingsPage() {
         ...Object.fromEntries(Object.keys(snapPatch).map(k => [k, nextBase[k as keyof SettingsManualSnapshot]])),
       }))
     }
-  }, [hydrated.patch, envQ.data, bundleValues?.plexPartialRefresh, failedKeySet])
+  }, [hydrated.patch, envQ.data, bundleValues?.plexPartialRefresh, bundleValues?.subscribeOpenEditAfterAdd, failedKeySet])
 
   useEffect(() => {
     const b = bundleValues
@@ -1725,6 +1755,7 @@ export default function SettingsPage() {
           subscribe_local_check: Boolean(cfg.subscribe_local_check),
           first_download_backfill: Boolean(cfg.first_download_backfill),
         }),
+        persistOpenEditAfterAddSubscribe(Boolean(cfg.subscribe_open_edit_after_add), queryClient),
       ])
       setField('subscribe_search_schedule', searchEnabled)
       setField('default_sub_rule_group', primarySubGroup)
@@ -1785,6 +1816,7 @@ export default function SettingsPage() {
       subscribe_search_concurrency: b.subscribe_search_concurrency,
       subscribe_search_timeout: b.subscribe_search_timeout,
       subscribe_local_check: b.subscribe_local_check,
+      subscribe_open_edit_after_add: b.subscribe_open_edit_after_add,
       notify_start_time: b.notify_start_time,
       notify_end_time: b.notify_end_time,
     }))
@@ -3175,13 +3207,21 @@ export default function SettingsPage() {
                     ? { total: storageStatQ.data.total_storage, used: storageStatQ.data.used_storage }
                     : stType === 'u115' && storageStatQ.data?.cloud115_total
                       ? { total: storageStatQ.data.cloud115_total, used: storageStatQ.data.cloud115_used }
+                      : stType === 'u139' && u139UsageQ.data?.total
+                        ? { total: u139UsageQ.data.total, used: u139UsageQ.data.used }
+                        : undefined
+                const account =
+                  stType === 'u115'
+                    ? storageStatQ.data?.cloud115_account
+                    : stType === 'u139' && u139UsageQ.data?.configured
+                      ? { user_name: u139UsageQ.data.phone_masked || u139UsageQ.data.user_name }
                       : undefined
                 return (
                   <StorageCard
                     key={storageStableKeys[idx]}
                     storage={st}
                     usage={usage}
-                    account={stType === 'u115' ? storageStatQ.data?.cloud115_account : undefined}
+                    account={account}
                     dragProps={buildDragProps('storages', idx, storages, setStorages, 'Storages', '存储')}
                     onEdit={() => {
                       if (draggedRecentlyRef.current) return
@@ -3194,7 +3234,7 @@ export default function SettingsPage() {
               {storages.length === 0 && (
                 <AddInstanceCard
                   label="添加存储"
-                  hint="115 / 阿里云盘 / OpenList / Rclone / SMB"
+                  hint="115 / 移动云盘 / 阿里云盘 / OpenList / Rclone / SMB"
                   onClick={() =>
                     setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
                   }
@@ -3205,14 +3245,14 @@ export default function SettingsPage() {
             <div className="mt-3 mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-2 text-[var(--fg-secondary)]">
                 <Cloud className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
-                <span>115 授权、速率防风控、STRM 与 302 反代已统一整合至「STRM」页面。</span>
+                <span>云盘授权、速率防风控、STRM 与 302 反代已统一整合至「云盘与 STRM」页面。</span>
               </span>
               <button
                 type="button"
                 onClick={() => navigate('/cloud?tab=settings')}
                 className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
               >
-                <span>前往 STRM 管理 115、STRM 与 302 反代</span>
+                <span>前往云盘与 STRM 管理网盘、STRM 与 302 反代</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             </div>
@@ -3799,6 +3839,17 @@ export default function SettingsPage() {
                   label="入库前校验本地媒体库"
                   checked={Boolean(cfg.subscribe_local_check)}
                   onCheckedChange={v => setField('subscribe_local_check', v)}
+                />
+                <SettingSwitchTile
+                  label="添加订阅后自动弹出编辑详情"
+                  description="开启后添加电影或剧集订阅时自动打开编辑订阅详情弹窗；关闭后直接按默认规则添加并提示成功。"
+                  help={{
+                    summary: '控制从发现、推荐、搜索或详情页添加新订阅后的交互流程。',
+                    recommended: '需要逐片微调规则、站点或保存目录时开启；批量连续点选订阅时建议关闭',
+                  }}
+                  checked={cfg.subscribe_open_edit_after_add !== false}
+                  onCheckedChange={v => setField('subscribe_open_edit_after_add', v)}
+                  className="sm:col-span-2"
                 />
               </div>
 

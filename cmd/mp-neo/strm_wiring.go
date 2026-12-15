@@ -12,6 +12,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
@@ -62,10 +63,10 @@ func detectPreferredLANIPv4() string {
 	return ""
 }
 
-// newCloudExistenceChecker 构造真实 115 云端存在性校验与 pick_code 自愈回调：
-// - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失时再低优核验 115；
-// - cacheFirst=false（播放自愈场景）：直接请求 115 获取最新 pick_code 与存在状态。
-func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cacheFirst bool) strm.CloudExistenceChecker {
+// newCloudExistenceChecker 构造真实多云端存在性校验与 pick_code 自愈回调（支持 115 与移动云盘 u139）：
+// - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失时再低优核验对应云盘；
+// - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态。
+func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceChecker {
 	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
 		if rec == nil {
 			return false, "", nil
@@ -74,7 +75,7 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cac
 		if rec.ShareCode != "" {
 			return true, rec.PickCode, nil
 		}
-		slug := rec.StorageSlug
+		slug := normalizeCloudStorageSlug(rec.StorageSlug)
 		if slug == "" {
 			slug = "u115"
 		}
@@ -90,6 +91,25 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cac
 				}
 			}
 		}
+
+		// 移动云盘 u139 存在性核验
+		if slug == "u139" {
+			if cloud139Client == nil || !cloud139Client.HasAuth() {
+				return true, rec.PickCode, nil
+			}
+			if rec.CloudPath != "" {
+				item, err := cloud139Client.GetItemStrict(ctx, rec.CloudPath)
+				if err != nil {
+					if err == cloud139.ErrNotFound {
+						return false, "", nil
+					}
+					return true, rec.PickCode, err
+				}
+				return item != nil, "", nil
+			}
+			return true, "", nil
+		}
+
 		if cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel()) {
 			return true, rec.PickCode, nil
 		}
@@ -119,25 +139,29 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cac
 }
 
 // newBatchCloudExistenceCheckerFactory 为全盘 STRM 审计构建批量预加载内存 Map 校验器：
-// 每次 RunAudit 启动时仅用 1 条 SQL 将 cloud_file_cache 载入内存双索引（byID / byPath），将 3.55 万次单条 SQL 降为 1 次。
-func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115.Client) strm.CloudExistenceCheckerFactory {
-	fallback := newCloudExistenceChecker(database, cloudClient, true)
+// 每次 RunAudit 启动时仅用 1 条 SQL 将全部云盘 cloud_file_cache 按 (storage_slug, id/path) 载入内存双索引。
+func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudExistenceCheckerFactory {
+	fallback := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
 	return func(ctx context.Context) strm.CloudExistenceChecker {
 		if database == nil {
 			return fallback
 		}
-		rows, err := database.LoadAllCloudFileCache(ctx, "u115")
+		rows, err := database.LoadAllCloudFileCache(ctx, "")
 		if err != nil {
 			return fallback
 		}
 		byID := make(map[string]string, len(rows))
 		byPath := make(map[string]string, len(rows))
 		for _, r := range rows {
+			s := normalizeCloudStorageSlug(r.StorageSlug)
+			if s == "" {
+				s = "u115"
+			}
 			if r.RemoteFileID != "" {
-				byID[r.RemoteFileID] = r.PickCode
+				byID[s+"|"+r.RemoteFileID] = r.PickCode
 			}
 			if r.CloudPath != "" {
-				byPath[r.CloudPath] = r.PickCode
+				byPath[s+"|"+r.CloudPath] = r.PickCode
 			}
 		}
 		return func(c context.Context, rec *domain.StrmRecord) (bool, string, error) {
@@ -147,17 +171,18 @@ func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115
 			if rec.ShareCode != "" {
 				return true, rec.PickCode, nil
 			}
-			slug := rec.StorageSlug
-			if slug == "" || slug == "u115" {
-				if rec.RemoteFileID != "" {
-					if pc, ok := byID[rec.RemoteFileID]; ok {
-						return true, pc, nil
-					}
+			slug := normalizeCloudStorageSlug(rec.StorageSlug)
+			if slug == "" {
+				slug = "u115"
+			}
+			if rec.RemoteFileID != "" {
+				if pc, ok := byID[slug+"|"+rec.RemoteFileID]; ok {
+					return true, pc, nil
 				}
-				if rec.CloudPath != "" {
-					if pc, ok := byPath[rec.CloudPath]; ok {
-						return true, pc, nil
-					}
+			}
+			if rec.CloudPath != "" {
+				if pc, ok := byPath[slug+"|"+rec.CloudPath]; ok {
+					return true, pc, nil
 				}
 			}
 			// 内存快照未命中时回退云端实时校验（仅占极少比例死链/漂移条目）
@@ -166,8 +191,36 @@ func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115
 	}
 }
 
-func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, logger *slog.Logger) *strm.Generator {
-	lister := func(ctx context.Context, _ string, cid, cloudPath string) ([]strm.CloudEntry, error) {
+func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, logger *slog.Logger) *strm.Generator {
+	lister := func(ctx context.Context, storageSlug, cid, cloudPath string) ([]strm.CloudEntry, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "u139" {
+			if cloud139Client == nil {
+				return nil, fmt.Errorf("移动云盘客户端未初始化")
+			}
+			// 移动云盘不使用 115 专属根目录 "0"；扫描根目录时置空交由 cloud139.Client 自动回退至 cred.RootID
+			normPath := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudPath), "/"))
+			if strings.TrimSpace(cid) == "0" && normPath == "/" {
+				cid = ""
+			}
+			items, err := cloud139Client.ListDir(ctx, cid, cloudPath)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]strm.CloudEntry, 0, len(items))
+			for _, it := range items {
+				out = append(out, strm.CloudEntry{
+					FileID:     it.FileID,
+					ParentCID:  it.ParentID,
+					Name:       it.Name,
+					Path:       it.Path,
+					SHA1:       it.SHA256,
+					Size:       it.Size,
+					IsDir:      it.IsDir,
+					ModifyTime: it.ModifyTime,
+				})
+			}
+			return out, nil
+		}
 		if cloudClient == nil {
 			return nil, fmt.Errorf("115 客户端未初始化")
 		}
@@ -191,7 +244,20 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 		}
 		return out, nil
 	}
-	resolver := func(ctx context.Context, _ string, cloudPath string) (string, error) {
+	resolver := func(ctx context.Context, storageSlug, cloudPath string) (string, error) {
+		if normalizeCloudStorageSlug(storageSlug) == "u139" {
+			if cloud139Client == nil {
+				return "", fmt.Errorf("移动云盘客户端未初始化")
+			}
+			item, err := cloud139Client.GetItemStrict(ctx, cloudPath)
+			if err != nil {
+				return "", err
+			}
+			if item == nil {
+				return "", fmt.Errorf("移动云盘目录不存在: %s", cloudPath)
+			}
+			return item.FileID, nil
+		}
 		if cloudClient == nil {
 			return "", fmt.Errorf("115 客户端未初始化")
 		}
@@ -220,7 +286,11 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			UpdatedAt:    time.Now(),
 		})
 	}
-	return strm.NewGenerator(writer, database, lister, resolver, cacheRec, logger)
+	var strmStore domain.StrmMetaStore
+	if database != nil {
+		strmStore = database
+	}
+	return strm.NewGenerator(writer, strmStore, lister, resolver, cacheRec, logger)
 }
 
 // applyStrmRuntimeConfig 统一从数据库加载 U115StrmConfig + Directories(115) 映射并热应用到全链路组件。
@@ -273,6 +343,9 @@ func applyStrmRuntimeConfig(
 		seen := make(map[string]bool)
 		for _, m := range rtCfg.EffectiveMappings {
 			if !m.Enabled || !m.AutoSync || strings.TrimSpace(m.CloudDir) == "" {
+				continue
+			}
+			if normalizeCloudStorageSlug(m.StorageSlug) != "u115" && strings.TrimSpace(m.StorageSlug) != "" {
 				continue
 			}
 			key := strings.ToLower(m.CloudDir)
@@ -433,22 +506,25 @@ func bindCloudLifeEventToStrm(
 	})
 }
 
-// runPendingMediaInfoBackfill 在 CloudGuard 健康时按批次对 pending 状态的 STRM 执行 P2 低优云端 4MB 头探测补全。
+// runPendingMediaInfoBackfill 在对应云盘健康可用时按批次对 pending 状态的 STRM 执行 P2 低优云端 4MB 头探测补全（同时支持 115 与移动云盘 u139）。
 func runPendingMediaInfoBackfill(
 	ctx context.Context,
 	database *db.DB,
 	prober *strm.MediaInfoProber,
 	cloudClient *cloud115.Client,
+	cloud139Client *cloud139.Client,
 	maxBatch int,
 	logger *slog.Logger,
 ) (probed int, failed int) {
-	if database == nil || prober == nil || cloudClient == nil {
+	if database == nil || prober == nil {
 		return 0, 0
 	}
-	if !cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel() {
+	has115 := cloudClient != nil && (cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel())
+	has139 := cloud139Client != nil && cloud139Client.HasAuth()
+	if !has115 && !has139 {
 		return 0, 0
 	}
-	if cloudClient.GuardState(ctx, "u115").Tripped {
+	if (!has115 || cloudClient.GuardState(ctx, "u115").Tripped) && !has139 {
 		return 0, 0
 	}
 	pending, err := database.ListPendingMediaInfoStrms(ctx, maxBatch)
@@ -459,10 +535,17 @@ func runPendingMediaInfoBackfill(
 		if ctx.Err() != nil {
 			break
 		}
-		if cloudClient.GuardState(ctx, "u115").Tripped {
-			break
-		}
 		rec := pending[i]
+		slug := normalizeCloudStorageSlug(rec.StorageSlug)
+		if slug == "u139" {
+			if !has139 {
+				continue
+			}
+		} else {
+			if !has115 || cloudClient.GuardState(ctx, "u115").Tripped {
+				continue
+			}
+		}
 		if _, perr := prober.BackfillCloudMediaInfo(ctx, &rec); perr != nil {
 			failed++
 			continue

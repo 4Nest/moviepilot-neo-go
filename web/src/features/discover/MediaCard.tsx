@@ -6,6 +6,7 @@ import { api } from '@/lib/api/client'
 import { isInternalCategorySlug, resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { MediaItem, SubscribeItem } from '@/lib/api/types'
 import { SearchSiteDialog, loadStoredSearchSelection } from '@/features/search/SearchSiteDialog'
+import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useUIStore } from '@/stores/uiStore'
 import { MediaSourceBadge, normalizeMediaSource } from './MediaSourceBadge'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
@@ -276,6 +277,7 @@ export function MediaCard({
   const [detectedExists, setDetectedExists] = useState(false)
   const [siteDialogOpen, setSiteDialogOpen] = useState(false)
   const [seasonDialogOpen, setSeasonDialogOpen] = useState(false)
+  const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const cardRef = useRef<HTMLDivElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
 
@@ -705,6 +707,18 @@ export function MediaCard({
           open={seasonDialogOpen}
           onOpenChange={setSeasonDialogOpen}
           media={{ ...item, type: '电视剧' }}
+          onOpenEdit={sub => setEditingSub(sub)}
+        />
+      )}
+
+      {/* 剧集添加订阅后按偏好自动打开的编辑详情弹窗 */}
+      {editingSub && (
+        <SubscribeFormDialog
+          open={Boolean(editingSub)}
+          onOpenChange={open => {
+            if (!open) setEditingSub(null)
+          }}
+          subscribe={editingSub}
         />
       )}
     </div>

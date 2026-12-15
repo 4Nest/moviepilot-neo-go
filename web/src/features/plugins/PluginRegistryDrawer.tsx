@@ -252,10 +252,14 @@ export function PluginRegistryDrawer({
   }
 
   const refreshCatalog = async () => {
-    await queryClient.fetchQuery({
-      queryKey: ['plugin', 'registries', 'catalog'],
-      queryFn: () => fetchPluginCatalog({ refresh: true }),
-    })
+    try {
+      await queryClient.fetchQuery({
+        queryKey: ['plugin', 'registries', 'catalog'],
+        queryFn: () => fetchPluginCatalog({ refresh: true }),
+      })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '刷新插件目录失败，请稍后重试')
+    }
   }
 
   const registries = registriesQ.data?.registries || []
@@ -499,7 +503,7 @@ export function PluginRegistryDrawer({
                       value={proxyPrefix}
                       onChange={e => setProxyPrefix(e.target.value)}
                       placeholder="例如 https://gh-proxy.com/"
-                      className="font-mono text-xs"
+                      className="font-mono text-xs mp-privacy"
                     />
                     <Button
                       size="sm"
@@ -536,7 +540,7 @@ export function PluginRegistryDrawer({
                       value={newSourceUrl}
                       onChange={e => setNewSourceUrl(e.target.value)}
                       placeholder="https://raw.githubusercontent.com/<owner>/<repo>/main/registry.json"
-                      className="font-mono text-xs"
+                      className="font-mono text-xs mp-privacy"
                     />
                   </div>
                   <Button
@@ -575,9 +579,9 @@ export function PluginRegistryDrawer({
                               {source.trust_level && <PluginTrustBadge level={source.trust_level} />}
                               {isBuiltin && <Badge tone="neutral">内置</Badge>}
                             </div>
-                            <p className="text-[11px] font-mono text-[var(--fg-muted)] break-all">{source.url}</p>
+                            <p className="text-[11px] font-mono text-[var(--fg-muted)] break-all mp-privacy">{source.url}</p>
                             {source.last_error && (
-                              <p className="text-[11px] text-[var(--status-err)]">最近拉取异常：{source.last_error}</p>
+                              <p className="text-[11px] text-[var(--status-err)] mp-privacy">最近拉取异常：{source.last_error}</p>
                             )}
                           </div>
                           {!isBuiltin && (

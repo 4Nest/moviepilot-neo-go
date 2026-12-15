@@ -154,6 +154,10 @@ const STORAGE_LABELS: Record<string, string> = {
   local: '本地存储',
   u115: '115 网盘',
   '115': '115 网盘',
+  u139: '移动云盘',
+  '139': '移动云盘',
+  '139yun': '移动云盘',
+  cloud139: '移动云盘',
   alipan: '阿里云盘',
   aliyun: '阿里云盘',
   rclone: 'Rclone',
@@ -217,6 +221,7 @@ const STRM_SOURCE_LABELS: Record<string, string> = {
   life_event: 'LifeEvent 增量',
   manual: '手动创建',
   u115: '115 网盘',
+  u139: '移动云盘',
 }
 
 export function formatStrmSourceLabel(raw?: string | null): string {

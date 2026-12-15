@@ -34,8 +34,8 @@ const (
 	TransferModeCloud115Move   TransferMode = "cloud_rename_move" // 115 离线/分享中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
 )
 
-// ErrRapidOnlyMiss 表示策略限定「仅允许秒传」且本次未命中 115 秒传。
-var ErrRapidOnlyMiss = errors.New("未命中 115 秒传（当前策略：仅允许秒传，已跳过上传）")
+// ErrRapidOnlyMiss 表示策略限定「仅允许秒传」且本次未命中云盘秒传。
+var ErrRapidOnlyMiss = errors.New("未命中云盘秒传（当前策略：仅允许秒传，已跳过上传）")
 
 // TransferTask 描述单条进入统一整理状态机的媒体文件整理请求。
 type TransferTask struct {
@@ -67,7 +67,8 @@ type TransferTask struct {
 	AsyncUpload              bool                     `json:"async_upload,omitempty"`       // 为 true 时未命中秒传即转后台异步队列并返回 Queued
 	ReplaceLogIDs            []int64                  `json:"replace_log_ids,omitempty"`    // 重新整理完成后需额外清理的旧历史 ID
 	ReplaceCloudFileID       string                   `json:"-"`                            // 覆盖洗版前云端旧文件 ID，新版本成功落盘后删除以防同名双份残留
-	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
+	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理/洗版前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
+	ReplaceReason            string                   `json:"-"`                            // 替旧原因："upgrade"（洗版自动替旧）| "reorganize"（默认，手动重新整理）
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
 	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
 	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
@@ -81,6 +82,7 @@ type ReplacedTargetSnapshot struct {
 	RemoteFileID string `json:"remote_file_id,omitempty"`
 	CloudPath    string `json:"cloud_path,omitempty"`
 	StrmPath     string `json:"strm_path,omitempty"`
+	IsDir        bool   `json:"is_dir,omitempty"`
 	AdoptedAsSrc bool   `json:"adopted_as_src,omitempty"` // 2A 降级接管：源文件已缺失，改用本旧目标作为本次上传源
 }
 
@@ -96,6 +98,7 @@ type TransferOutcome struct {
 	TransferID    int64               `json:"transfer_id"`
 	MediaRelPath  domain.MediaRelPath `json:"media_rel_path"`
 	DestPath      string              `json:"dest_path"`
+	DestStorage   string              `json:"dest_storage,omitempty"`
 	CloudPath     string              `json:"cloud_path,omitempty"`
 	StrmPath      string              `json:"strm_path,omitempty"`
 	PickCode      string              `json:"pick_code,omitempty"`
@@ -807,13 +810,12 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 	}()
 
-	outcome := &TransferOutcome{MediaRelPath: rel}
-	storageSlug := firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115")
+	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: firstNonEmptyStr(task.DestStorage, "local")}
+	storageSlug := normalizeCloudStorageName(firstNonEmptyStr(task.StorageSlug, task.DestStorage, "u115"))
 	transferSource := firstNonEmptyStr(task.TransferSource, "organize")
 	proj := c.Projector()
 	if destRoot := strings.TrimSpace(task.DestRoot); destRoot != "" {
-		destStor := strings.ToLower(strings.TrimSpace(task.DestStorage))
-		isCloudDest := destStor == "u115" || destStor == "115" ||
+		isCloudDest := isCloudStorageName(task.DestStorage) ||
 			task.Mode == TransferModeLocalUpload115 ||
 			task.Mode == TransferModeLocalRapid115 ||
 			task.Mode == TransferModeCloud115Move
@@ -829,7 +831,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		mediaTitle = strings.TrimSpace(task.Media.Title)
 	}
 	if c.deps.Logger != nil {
-		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始整理：%s（%s → %s）", srcBase, formatTransferModeCN(task.Mode), rel.String()),
+		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始整理：%s（%s → %s）", srcBase, formatTransferModeCN(task.Mode, storageSlug), rel.String()),
 			"title", mediaTitle,
 			"mode", string(task.Mode),
 			"src", task.SrcPath,
@@ -860,7 +862,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					skip, skipReason := shouldSkipCloudUploadByOverwriteMode(task.SrcPath, isBlurayDir, stat, ovMode)
 					if skip {
 						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("115 云端目标已存在，按覆盖策略跳过：%s（%s）", cloudPath, skipReason),
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s云端目标已存在，按覆盖策略跳过：%s（%s）", cloudStorageDisplayName(storageSlug), cloudPath, skipReason),
 								"src", task.SrcPath, "cloud_path", cloudPath, "overwrite_mode", task.OverwriteMode)
 						}
 						tid, herr := c.recordHistory(ctx, task, cloudPath, storageSlug, true, "")
@@ -868,6 +870,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 							return c.failTask(ctx, task, outcome, herr, startedAt)
 						}
 						outcome.DestPath = cloudPath
+						outcome.DestStorage = storageSlug
 						outcome.CloudPath = cloudPath
 						outcome.RemoteFileID = stat.RemoteFileID
 						outcome.TransferID = tid
@@ -882,10 +885,18 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 			}
 		}
-		// 若重新整理的新旧 115 云路径一致，补全 ReplaceCloudFileID 并强制覆写 .strm
+		// 若重新整理的新旧云存储与云路径均一致，补全 ReplaceCloudFileID 并强制覆写 .strm
+		// 严格隔离存储域（u115 vs u139），避免跨云同路径时把旧云 file_id 错赋给新云删除
 		normTargetCloud := normalizeCloudPathStr(cloudPath)
 		for _, old := range task.ReplaceOldTargets {
 			if !isCloudStorageName(old.DestStorage) && strings.TrimSpace(old.CloudPath) == "" {
+				continue
+			}
+			oldStorage := normalizeCloudStorageName(old.DestStorage)
+			if !isCloudStorageName(oldStorage) {
+				oldStorage = "u115"
+			}
+			if oldStorage != storageSlug {
 				continue
 			}
 			oldCloud := normalizeCloudPathStr(firstNonEmptyStr(old.CloudPath, old.Dest))
@@ -902,7 +913,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			if pendingCloudDelete != nil {
 				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
 					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, pendingCloudDelete.RemoteFileID, cloudPath, pendingCloudDelete.IsDir); derr != nil {
-						return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理 115 旧原盘目录失败: %w", derr), startedAt)
+						return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理%s旧原盘目录失败: %w", cloudStorageDisplayName(storageSlug), derr), startedAt)
 					}
 				}
 			}
@@ -944,14 +955,16 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			(policy.SmallFileThresholdMB <= 0 || fileSize >= int64(policy.SmallFileThresholdMB)*1024*1024)
 		rapidOnly := policy.NonRapidStrategy == domain.NonRapidRapidOnly
 
-		progressCb := c.makeUploadProgressCallback(trackKey)
+		cloudName := cloudStorageDisplayName(storageSlug)
+		cloudPrefix := cloudStorageLabelPrefix(storageSlug)
+		progressCb := c.makeUploadProgressCallback(trackKey, storageSlug)
 
 		// 支持秒传独立探测时：若配置了延迟上传、仅秒传或前端异步上传，则先同步极速检测秒传！
 		if supportsOpts && (policy.CheckInstantUpload || rapidOnly || shouldDelay || task.AsyncUpload) {
 			rapidStart := time.Now()
 			if c.deps.Logger != nil {
-				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验 115 秒传：%s → %s", srcBase, cloudPath),
-					"src", task.SrcPath, "cloud_path", cloudPath, "strategy", string(policy.NonRapidStrategy), "size", fileSize)
+				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始校验%s秒传：%s → %s", cloudPrefix, srcBase, cloudPath),
+					"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "strategy", string(policy.NonRapidStrategy), "size", fileSize)
 			}
 			probeRes, perr := progressExec.UploadToCloudWithOptions(ctx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 				RapidOnly:  true,
@@ -968,8 +981,8 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			// 未命中秒传！按三档方案分流处理
 			if rapidOnly {
 				if c.deps.Logger != nil {
-					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("未命中 115 秒传（当前策略：仅允许秒传），已跳过上传：%s", srcBase),
-						"src", task.SrcPath, "cloud_path", cloudPath, "size", fileSize, "span_ms", time.Since(rapidStart).Milliseconds())
+					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("未命中%s秒传（当前策略：仅允许秒传），已跳过上传：%s", cloudPrefix, srcBase),
+						"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize, "span_ms", time.Since(rapidStart).Milliseconds())
 				}
 				return c.failTask(ctx, task, outcome, ErrRapidOnlyMiss, startedAt)
 			}
@@ -1011,7 +1024,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 
 				initState := "queued"
-				initLabel := "排队等待上传 115"
+				initLabel := fmt.Sprintf("排队等待上传至%s", cloudName)
 				uploadDeadline := time.Time{}
 				if shouldDelay {
 					initState = "waiting_rapid"
@@ -1035,14 +1048,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 				if c.deps.Logger != nil {
 					if shouldDelay {
-						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("未命中 115 秒传，已进入延迟秒传队列（等待 %ds，每 %ds 重试秒传，最多 %d 次）：%s",
-							policy.DelayUploadSeconds, policy.InstantCheckInterval, policy.InstantCheckCount, srcBase),
-							"src", task.SrcPath, "cloud_path", cloudPath, "delay_sec", policy.DelayUploadSeconds,
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("未命中%s秒传，已进入延迟秒传队列（等待 %ds，每 %ds 重试秒传，最多 %d 次）：%s",
+							cloudPrefix, policy.DelayUploadSeconds, policy.InstantCheckInterval, policy.InstantCheckCount, srcBase),
+							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "delay_sec", policy.DelayUploadSeconds,
 							"check_interval", policy.InstantCheckInterval, "check_count", policy.InstantCheckCount,
 							"local_strm", localStrmReady)
 					} else {
-						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("未命中 115 秒传，已转入后台分片上传队列：%s → %s", srcBase, cloudPath),
-							"src", task.SrcPath, "cloud_path", cloudPath, "size", fileSize)
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("未命中%s秒传，已转入后台分片上传队列：%s → %s", cloudPrefix, srcBase, cloudPath),
+							"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "size", fileSize)
 					}
 				}
 
@@ -1055,6 +1068,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				outcome.QueueKey = trackKey
 				outcome.QueueState = initState
 				outcome.DestPath = cloudPath
+				outcome.DestStorage = storageSlug
 				outcome.CloudPath = cloudPath
 				outcome.ActualMode = TransferModeLocalUpload115
 				if localStrmReady {
@@ -1068,7 +1082,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		_ = pendingCloudDelete
 		uploadStart := time.Now()
 		if c.deps.Logger != nil {
-			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始上传 115：%s → %s", srcBase, cloudPath),
+			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("开始上传%s：%s → %s", cloudStorageTailLabel(storageSlug), srcBase, cloudPath),
 				"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug)
 		}
 		var (
@@ -1183,7 +1197,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		outcome.RemoteFileID = firstNonEmptyStr(mvRes.RemoteFileID, task.SrcRemoteFileID)
 		outcome.CloudUploaded = true
 
-		tid, herr := c.recordHistory(ctx, task, finalCloudPath, "u115", true, "")
+		tid, herr := c.recordHistory(ctx, task, finalCloudPath, storageSlug, true, "")
 		if herr != nil {
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
@@ -1571,7 +1585,42 @@ func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferT
 	return tid
 }
 
-func formatTransferModeCN(mode TransferMode) string {
+func cloudStorageDisplayName(storage string) string {
+	switch normalizeCloudStorageName(storage) {
+	case "u139":
+		return "移动云盘"
+	default:
+		return "115"
+	}
+}
+
+func cloudStorageLeadLabel(storage string) string {
+	if normalizeCloudStorageName(storage) == "u139" {
+		return "移动云盘"
+	}
+	return "115 "
+}
+
+func cloudStorageTailLabel(storage string) string {
+	if normalizeCloudStorageName(storage) == "u139" {
+		return "移动云盘"
+	}
+	return " 115"
+}
+
+func cloudStorageLabelPrefix(storage string) string {
+	if normalizeCloudStorageName(storage) == "u139" {
+		return "移动云盘"
+	}
+	return " 115 "
+}
+
+func formatTransferModeCN(mode TransferMode, storage ...string) string {
+	s := ""
+	if len(storage) > 0 {
+		s = storage[0]
+	}
+	is139 := normalizeCloudStorageName(s) == "u139"
 	switch mode {
 	case TransferModeLocalLink:
 		return "硬链接"
@@ -1582,34 +1631,61 @@ func formatTransferModeCN(mode TransferMode) string {
 	case TransferModeLocalCopy:
 		return "复制"
 	case TransferModeLocalRapid115:
+		if is139 {
+			return "移动云盘秒传"
+		}
 		return "115 秒传"
 	case TransferModeLocalUpload115:
+		if is139 {
+			return "移动云盘上传"
+		}
 		return "115 上传"
 	case TransferModeCloud115Move:
+		if is139 {
+			return "移动云盘整理"
+		}
 		return "115 云端整理"
 	default:
 		return string(mode)
 	}
 }
 
-func (c *TransferChain) makeUploadProgressCallback(trackKey string) func(UploadProgressSnapshot) {
+func (c *TransferChain) makeUploadProgressCallback(trackKey, storageSlug string) func(UploadProgressSnapshot) {
+	is139 := normalizeCloudStorageName(storageSlug) == "u139"
+	cloudName := cloudStorageDisplayName(storageSlug)
 	return func(ev UploadProgressSnapshot) {
 		c.updateActive(trackKey, func(at *ActiveTransferTask) {
 			switch ev.Stage {
 			case "hashing":
 				at.State = "hashing"
-				at.StageLabel = "计算 SHA1 摘要"
+				if is139 {
+					at.StageLabel = "计算 SHA256 摘要"
+				} else {
+					at.StageLabel = "计算 SHA1 摘要"
+				}
 			case "rapid_checking":
 				at.State = "rapid_checking"
-				at.StageLabel = "校验 115 秒传"
+				if is139 {
+					at.StageLabel = "校验移动云盘秒传"
+				} else {
+					at.StageLabel = "校验 115 秒传"
+				}
 			case "rapid_hit":
 				at.State = "completing"
-				at.StageLabel = "115 秒传命中"
+				if is139 {
+					at.StageLabel = "移动云盘秒传命中"
+				} else {
+					at.StageLabel = "115 秒传命中"
+				}
 				at.IsRapid = true
 				at.Mode = string(TransferModeLocalRapid115)
 			case "uploading":
 				at.State = "uploading"
-				at.StageLabel = "正在上传至 115"
+				if is139 {
+					at.StageLabel = "正在上传至" + cloudName
+				} else {
+					at.StageLabel = "正在上传至 115"
+				}
 				at.Mode = string(TransferModeLocalUpload115)
 				at.CanForceUpload = false
 			case "completing":
@@ -1665,10 +1741,13 @@ func (c *TransferChain) finalizeCloud115Upload(
 		mediaTitle = strings.TrimSpace(task.Media.Title)
 	}
 
+	cloudLead := cloudStorageLeadLabel(storageSlug)
+	cloudMid := cloudStorageLabelPrefix(storageSlug)
 	if c.deps.Logger != nil {
 		if upRes.Rapid {
-			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("115 秒传命中：%s → %s", srcBase, finalCloudPath),
+			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s秒传命中：%s → %s", cloudLead, srcBase, finalCloudPath),
 				"mode", string(actualMode),
+				"storage", storageSlug,
 				"rapid", true,
 				"cloud_path", finalCloudPath,
 				"pick_code", upRes.PickCode,
@@ -1677,8 +1756,9 @@ func (c *TransferChain) finalizeCloud115Upload(
 				"span_ms", time.Since(uploadStart).Milliseconds(),
 			)
 		} else {
-			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("115 分片上传完成：%s → %s", srcBase, finalCloudPath),
+			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s分片上传完成：%s → %s", cloudLead, srcBase, finalCloudPath),
 				"mode", string(actualMode),
+				"storage", storageSlug,
 				"rapid", false,
 				"cloud_path", finalCloudPath,
 				"pick_code", upRes.PickCode,
@@ -1690,6 +1770,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	}
 
 	outcome.DestPath = finalCloudPath
+	outcome.DestStorage = storageSlug
 	outcome.CloudPath = finalCloudPath
 	outcome.PickCode = upRes.PickCode
 	outcome.RemoteFileID = upRes.RemoteFileID
@@ -1697,11 +1778,11 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.Rapid = upRes.Rapid
 	outcome.ActualMode = actualMode
 
-	// 新版本成功落盘并拿到新 fileid 后，原子删除被覆盖的云端同名旧 fileid（避免 115 同目录残留同名双文件）
+	// 新版本成功落盘并拿到新 fileid 后，原子删除被覆盖的云端同名旧 fileid（避免云端同目录残留同名双文件）
 	if task.ReplaceCloudFileID != "" && upRes.RemoteFileID != "" && upRes.RemoteFileID != task.ReplaceCloudFileID {
 		if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
 			if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, task.ReplaceCloudFileID, finalCloudPath, false); derr != nil && c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(ctx, "清理 115 被覆盖同名旧文件失败",
+				c.deps.Logger.WarnContext(ctx, fmt.Sprintf("清理%s被覆盖同名旧文件失败", cloudMid),
 					"old_file_id", task.ReplaceCloudFileID, "new_file_id", upRes.RemoteFileID, "cloud_path", finalCloudPath, "error", derr.Error())
 			} else if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
 				_ = cacheDel.DeleteCloudFileCache(ctx, storageSlug, task.ReplaceCloudFileID)
@@ -1712,7 +1793,14 @@ func (c *TransferChain) finalizeCloud115Upload(
 	// Step C: 写入 strm_mediainfo_cache
 	if probedInfo != nil && c.deps.StrmStore != nil {
 		probedInfo.StorageSlug = storageSlug
-		probedInfo.MediaKey = firstNonEmptyStr(upRes.PickCode, finalCloudPath)
+		mediaKey := strings.TrimSpace(upRes.PickCode)
+		if mediaKey == "" && strings.TrimSpace(upRes.RemoteFileID) != "" {
+			mediaKey = "file:" + strings.TrimSpace(upRes.RemoteFileID)
+		}
+		if mediaKey == "" {
+			mediaKey = finalCloudPath
+		}
+		probedInfo.MediaKey = mediaKey
 		probedInfo.MediaRelPath = rel.String()
 		probedInfo.PickCode = upRes.PickCode
 		if upRes.FileSize > 0 {
@@ -1727,7 +1815,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	}
 
 	// Step D: 写存量 transferhistory（精确区分 rapid_115 与 upload_115）并清理重新整理旧 ID
-	tid, herr := c.recordHistory(ctx, task, finalCloudPath, "u115", true, "")
+	tid, herr := c.recordHistory(ctx, task, finalCloudPath, storageSlug, true, "")
 	if herr != nil {
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
@@ -1812,7 +1900,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	}
 
 	if c.deps.Logger != nil {
-		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("整理入库完成（%s）：%s → %s", formatTransferModeCN(actualMode), mediaTitle, outcome.DestPath),
+		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("整理入库完成（%s）：%s → %s", formatTransferModeCN(actualMode, storageSlug), mediaTitle, outcome.DestPath),
 			"title", mediaTitle,
 			"mode", string(actualMode),
 			"rapid", upRes.Rapid,
@@ -1856,8 +1944,8 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	)
 	defer func() {
 		bgCancel()
-		unlock()
 		c.trackEnd(trackKey)
+		unlock()
 		if task.OnAsyncComplete != nil {
 			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cbCancel()
@@ -1865,7 +1953,9 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		}
 	}()
 
-	outcome := &TransferOutcome{MediaRelPath: rel}
+	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: storageSlug}
+	cloudName := cloudStorageDisplayName(storageSlug)
+	cloudPrefix := cloudStorageLabelPrefix(storageSlug)
 
 	recordUserCanceled := func(reason string) {
 		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
@@ -1884,7 +1974,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	if srcBase == "" || srcBase == "." {
 		srcBase = rel.Base()
 	}
-	progressCb := c.makeUploadProgressCallback(trackKey)
+	progressCb := c.makeUploadProgressCallback(trackKey, storageSlug)
 
 	// 1. 延迟等待期：按间隔定期轮询秒传，期间命中秒传立即完成；支持随时 ForceUploadNow 跳出等待或 CancelTask 取消
 	if shouldDelay {
@@ -1960,14 +2050,14 @@ func (c *TransferChain) runAsyncCloud115Upload(
 					return
 				}
 				if c.deps.Logger != nil {
-					c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("第 %d/%d 次重试 115 秒传仍未命中：%s", checksDone, maxChecks, srcBase),
-						"src", task.SrcPath, "checks_done", checksDone, "max_checks", maxChecks)
+					c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("第 %d/%d 次重试%s秒传仍未命中：%s", checksDone, maxChecks, cloudPrefix, srcBase),
+						"src", task.SrcPath, "storage", storageSlug, "checks_done", checksDone, "max_checks", maxChecks)
 				}
 			}
 		}
 	}
 
-	// 2. 进入并发上传信号量控制 + 自动重试实传（OSS 分片断点续传，带实时进度条）
+	// 2. 进入并发上传信号量控制 + 自动重试实传（分片断点续传，带实时进度条）
 	c.updateActive(trackKey, func(at *ActiveTransferTask) {
 		at.State = "queued"
 		at.StageLabel = "排队等待上传槽位"
@@ -1980,7 +2070,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		if c.deps.Logger != nil {
 			c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("上传任务排队期间已取消：%s", srcBase), "src", task.SrcPath)
 		}
-		recordUserCanceled("用户已取消 115 排队上传任务")
+		recordUserCanceled(fmt.Sprintf("用户已取消%s排队上传任务", cloudName))
 		return
 	}
 	defer releaseSlot()
@@ -1998,19 +2088,23 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if bgCtx.Err() != nil {
 			if c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消 115 分片上传任务（已传分片已保留续传）：%s", srcBase), "src", task.SrcPath)
+				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消%s分片上传任务（已传分片已保留续传）：%s", cloudName, srcBase), "src", task.SrcPath)
 			}
-			recordUserCanceled("用户已取消 115 分片上传任务")
+			recordUserCanceled(fmt.Sprintf("用户已取消%s分片上传任务", cloudName))
 			return
 		}
 		uploadStart := time.Now()
 		if c.deps.Logger != nil {
-			c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("开始 115 分片上传（第 %d/%d 次）：%s → %s", attempt, maxAttempts, srcBase, cloudPath),
-				"src", task.SrcPath, "cloud_path", cloudPath, "attempt", attempt, "max_attempts", maxAttempts)
+			c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("开始%s分片上传（第 %d/%d 次）：%s → %s", cloudName, attempt, maxAttempts, srcBase, cloudPath),
+				"src", task.SrcPath, "cloud_path", cloudPath, "storage", storageSlug, "attempt", attempt, "max_attempts", maxAttempts)
 		}
 		c.updateActive(trackKey, func(at *ActiveTransferTask) {
 			at.State = "uploading"
-			at.StageLabel = "正在上传至 115"
+			if normalizeCloudStorageName(storageSlug) == "u139" {
+				at.StageLabel = "正在上传至移动云盘"
+			} else {
+				at.StageLabel = "正在上传至 115"
+			}
 			at.RetryCount = attempt - 1
 			at.MaxRetries = policy.UploadRetryCount
 			at.CanForceUpload = false
@@ -2027,17 +2121,17 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		}
 		if errors.Is(uerr, context.Canceled) || bgCtx.Err() != nil {
 			if c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消 115 分片上传任务（断点已保留）：%s", srcBase), "src", task.SrcPath)
+				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消%s分片上传任务（断点已保留）：%s", cloudName, srcBase), "src", task.SrcPath)
 			}
-			recordUserCanceled("用户已取消 115 分片上传任务")
+			recordUserCanceled(fmt.Sprintf("用户已取消%s分片上传任务", cloudName))
 			return
 		}
 		lastErr = uerr
 		if attempt < maxAttempts {
 			if c.deps.Logger != nil {
-				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("115 上传第 %d/%d 次失败，%ds 后自动续传重试：%s（%v）",
-					attempt, maxAttempts, int(retryWait.Seconds()), srcBase, uerr),
-					"src", task.SrcPath, "error", uerr.Error())
+				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("%s上传第 %d/%d 次失败，%ds 后自动续传重试：%s（%v）",
+					cloudName, attempt, maxAttempts, int(retryWait.Seconds()), srcBase, uerr),
+					"src", task.SrcPath, "storage", storageSlug, "error", uerr.Error())
 			}
 			c.updateActive(trackKey, func(at *ActiveTransferTask) {
 				at.State = "queued"
@@ -2050,7 +2144,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			select {
 			case <-bgCtx.Done():
 				rt.Stop()
-				recordUserCanceled("用户已取消 115 上传重试任务")
+				recordUserCanceled(fmt.Sprintf("用户已取消%s上传重试任务", cloudName))
 				return
 			case <-rt.C:
 			}
@@ -2058,7 +2152,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("115 上传失败")
+		lastErr = fmt.Errorf("%s上传失败", cloudName)
 	}
 	finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lastErr, startedAt)
 }
@@ -2144,10 +2238,11 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	}
 	rapidOnly := policy.NonRapidStrategy == domain.NonRapidRapidOnly
 
+	cloudName := cloudStorageDisplayName(storageSlug)
 	task.FileSize = totalBytes
 	c.updateActive(trackKey, func(at *ActiveTransferTask) {
 		at.State = "uploading"
-		at.StageLabel = fmt.Sprintf("正在整理 BDMV 原盘至 115（0/%d 文件）", len(files))
+		at.StageLabel = fmt.Sprintf("正在整理 BDMV 原盘至%s（0/%d 文件）", cloudName, len(files))
 		at.TotalBytes = totalBytes
 	})
 
@@ -2229,7 +2324,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		c.updateActive(trackKey, func(at *ActiveTransferTask) {
 			at.UploadedBytes = uploadedBytes
 			at.Progress = pct
-			at.StageLabel = fmt.Sprintf("正在整理 BDMV 原盘至 115（%d/%d 文件）", idx+1, len(files))
+			at.StageLabel = fmt.Sprintf("正在整理 BDMV 原盘至%s（%d/%d 文件）", cloudName, idx+1, len(files))
 		})
 	}
 
@@ -2240,6 +2335,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	task.Mode = actualMode
 
 	outcome.DestPath = cloudPath
+	outcome.DestStorage = storageSlug
 	outcome.CloudPath = cloudPath
 	outcome.CloudUploaded = true
 	outcome.Rapid = allRapid
@@ -2251,7 +2347,14 @@ func (c *TransferChain) executeCloud115BlurayDir(
 
 	if probedInfo != nil && c.deps.StrmStore != nil {
 		probedInfo.StorageSlug = storageSlug
-		probedInfo.MediaKey = firstNonEmptyStr(outcome.PickCode, cloudPath)
+		mediaKey := strings.TrimSpace(outcome.PickCode)
+		if mediaKey == "" && strings.TrimSpace(outcome.RemoteFileID) != "" {
+			mediaKey = "file:" + strings.TrimSpace(outcome.RemoteFileID)
+		}
+		if mediaKey == "" {
+			mediaKey = cloudPath
+		}
+		probedInfo.MediaKey = mediaKey
 		probedInfo.MediaRelPath = rel.String()
 		probedInfo.PickCode = outcome.PickCode
 		if totalBytes > 0 {
@@ -2265,7 +2368,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		}
 	}
 
-	tid, herr := c.recordHistory(ctx, task, cloudPath, "u115", true, "")
+	tid, herr := c.recordHistory(ctx, task, cloudPath, storageSlug, true, "")
 	if herr != nil {
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
@@ -2295,8 +2398,8 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		}
 	}
 	if c.deps.Logger != nil {
-		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("BDMV 原盘整目录整理至 115 完成（%s，共 %d 文件，已补齐标准结构）：%s → %s",
-			formatTransferModeCN(actualMode), len(files), filepath.Base(task.SrcPath), cloudPath),
+		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("BDMV 原盘整目录整理至%s完成（%s，共 %d 文件，已补齐标准结构）：%s → %s",
+			cloudName, formatTransferModeCN(actualMode, storageSlug), len(files), filepath.Base(task.SrcPath), cloudPath),
 			"mode", string(actualMode), "rapid", allRapid, "files", len(files), "size", totalBytes,
 			"cloud_path", cloudPath, "transfer_id", tid, "span_ms", time.Since(startedAt).Milliseconds())
 	}
@@ -2306,6 +2409,11 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		c.deps.Events.Publish(ctx, domain.EventCloudUploaded, payload)
 	}
 	return outcome, nil
+}
+
+// ResolveStrmPath 按已注入的 StrmPathResolver（或默认 Projector）推导云盘文件对应的本地 .strm 路径。
+func (c *TransferChain) ResolveStrmPath(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+	return c.resolveStrmPath(cloudPath, rel, proj)
 }
 
 func (c *TransferChain) resolveStrmPath(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
@@ -2345,8 +2453,20 @@ func (c *TransferChain) deleteReplacedHistoryIDs(ctx context.Context, replaceLog
 }
 
 func isCloudStorageName(storage string) bool {
+	s := normalizeCloudStorageName(storage)
+	return s == "u115" || s == "u139"
+}
+
+func normalizeCloudStorageName(storage string) string {
 	s := strings.ToLower(strings.TrimSpace(storage))
-	return s == "u115" || s == "115"
+	switch s {
+	case "115", "u115":
+		return "u115"
+	case "139", "u139", "139yun", "cloud139", "mobile139":
+		return "u139"
+	default:
+		return s
+	}
 }
 
 func normalizeCloudPathStr(p string) string {
@@ -2377,8 +2497,8 @@ func sameLocalPathString(a, b string) bool {
 	return filepath.Clean(ta) == filepath.Clean(tb)
 }
 
-// cleanupReplacedOldTargets 在重新整理新目标确认落盘成功后，按快照安全清理旧目标文件、旧 STRM 与云端缓存；
-// 失败或取消路径绝不调用本方法，保证先新后旧不丢片。
+// cleanupReplacedOldTargets 在重新整理或洗版新目标确认落盘成功后，按快照安全清理旧目标文件、旧 STRM、旧同前缀伴生字幕与云端缓存；
+// 失败、跳过或取消路径绝不调用本方法，保证先新后旧不丢片。
 func (c *TransferChain) cleanupReplacedOldTargets(
 	ctx context.Context,
 	task TransferTask,
@@ -2394,43 +2514,95 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 	if task.Media != nil {
 		mtype = task.Media.Type
 	}
+	isUpgrade := strings.EqualFold(strings.TrimSpace(task.ReplaceReason), "upgrade")
+	reasonTag := "reorganize"
+	actionPrefix := "重新整理"
+	if isUpgrade {
+		reasonTag = "upgrade"
+		actionPrefix = "洗版替旧"
+	}
+
+	// 汇总本次新目标已同步的伴生字幕路径，清理旧伴生字幕时绝对保护新版字幕
+	var protectedSubPaths []string
+	if strings.TrimSpace(newStrmPath) != "" && len(task.CompanionFiles) > 0 {
+		newStrmDir := filepath.Dir(filepath.Clean(strings.TrimSpace(newStrmPath)))
+		for _, comp := range task.CompanionFiles {
+			if strings.TrimSpace(comp.TargetName) != "" {
+				protectedSubPaths = append(protectedSubPaths, filepath.Join(newStrmDir, filepath.Base(comp.TargetName)))
+			}
+		}
+	}
+	if strings.TrimSpace(newDestPath) != "" && !isCloudStorageName(task.DestStorage) && len(task.CompanionFiles) > 0 {
+		newDestDir := filepath.Dir(filepath.Clean(strings.TrimSpace(newDestPath)))
+		for _, comp := range task.CompanionFiles {
+			if strings.TrimSpace(comp.TargetName) != "" {
+				protectedSubPaths = append(protectedSubPaths, filepath.Join(newDestDir, filepath.Base(comp.TargetName)))
+			}
+		}
+	}
+
 	seenCloud := make(map[string]bool, len(task.ReplaceOldTargets))
 	seenStrm := make(map[string]bool, len(task.ReplaceOldTargets))
 	seenLocal := make(map[string]bool, len(task.ReplaceOldTargets))
+	newIsCloud := isCloudStorageName(task.DestStorage) || normNewCloud != ""
+	newStorage := normalizeCloudStorageName(storageSlug)
 
 	for _, old := range task.ReplaceOldTargets {
 		oldIsCloud := isCloudStorageName(old.DestStorage) || strings.TrimSpace(old.CloudPath) != ""
-		// 1. 清理旧 115 云端目标文件（异路径且不同 fileid 时删除，同路径由 ReplaceCloudFileID 处理）
+		oldCloudForLog := normalizeCloudPathStr(firstNonEmptyStr(old.CloudPath, old.Dest))
+		// 1. 清理旧云端目标文件（按旧快照真实存储域 oldStorage 路由，仅同存储同路径/同ID 时跳过）
 		if oldIsCloud {
-			oldCloud := normalizeCloudPathStr(firstNonEmptyStr(old.CloudPath, old.Dest))
+			oldStorage := normalizeCloudStorageName(old.DestStorage)
+			if !isCloudStorageName(oldStorage) {
+				oldStorage = "u115"
+			}
+			oldCloud := oldCloudForLog
 			oldFID := strings.TrimSpace(old.RemoteFileID)
-			cloudKey := oldCloud + "|" + oldFID
-			if oldCloud != "" && oldCloud != normNewCloud && (oldFID == "" || oldFID != newFID) && !seenCloud[cloudKey] {
+			cloudKey := oldStorage + "|" + oldCloud + "|" + oldFID
+			sameCloudTarget := newIsCloud && oldStorage == newStorage && (oldCloud == normNewCloud || (oldFID != "" && oldFID == newFID))
+			if oldCloud != "" && !sameCloudTarget && !seenCloud[cloudKey] {
 				seenCloud[cloudKey] = true
 				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
-					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, oldFID, oldCloud, false); derr != nil {
+					if derr := ovHelper.DeleteCloudFile(ctx, oldStorage, oldFID, oldCloud, old.IsDir); derr != nil {
 						if c.deps.Logger != nil {
-							c.deps.Logger.WarnContext(ctx, "重新整理清理旧 115 目标文件失败",
-								"old_cloud_path", oldCloud, "old_file_id", oldFID, "error", derr.Error())
+							c.deps.Logger.WarnContext(ctx, fmt.Sprintf("%s清理旧%s目标文件失败", actionPrefix, cloudStorageLabelPrefix(oldStorage)),
+								"sub_id", task.SubscribeID,
+								"reason", reasonTag,
+								"old_storage", oldStorage,
+								"old_cloud_path", oldCloud,
+								"old_file_id", oldFID,
+								"old_is_dir", old.IsDir,
+								"old_strm_path", strings.TrimSpace(old.StrmPath),
+								"new_storage", newStorage,
+								"new_cloud_path", normNewCloud,
+								"error", derr.Error())
 						}
 					} else {
 						if oldFID != "" {
 							if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
-								_ = cacheDel.DeleteCloudFileCache(ctx, storageSlug, oldFID)
+								_ = cacheDel.DeleteCloudFileCache(ctx, oldStorage, oldFID)
 							}
 						}
 						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧 115 目标：%s", oldCloud),
-								"old_cloud_path", oldCloud, "old_file_id", oldFID)
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理旧%s目标：%s", actionPrefix, cloudStorageLabelPrefix(oldStorage), oldCloud),
+								"sub_id", task.SubscribeID,
+								"reason", reasonTag,
+								"old_storage", oldStorage,
+								"old_cloud_path", oldCloud,
+								"old_file_id", oldFID,
+								"old_is_dir", old.IsDir,
+								"old_strm_path", strings.TrimSpace(old.StrmPath),
+								"new_storage", newStorage,
+								"new_cloud_path", normNewCloud)
 						}
 					}
 				}
 			}
 		}
 
-		// 2. 清理旧 STRM 文件与旧 strm_record，并触发旧路径媒体服局部刷新
+		// 2. 清理旧 STRM 文件、旧同前缀伴生字幕与旧 strm_record，并触发旧路径媒体服局部刷新
 		oldStrm := strings.TrimSpace(old.StrmPath)
-		if oldStrm != "" && !sameLocalPathString(oldStrm, newStrmPath) {
+		if oldStrm != "" && !sameLocalPathString(oldStrm, newStrmPath) && !sameLocalPathString(oldStrm, task.SrcPath) {
 			cleanOldStrm := filepath.Clean(oldStrm)
 			if !seenStrm[cleanOldStrm] {
 				seenStrm[cleanOldStrm] = true
@@ -2449,22 +2621,49 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 				}
 				if strmErr != nil {
 					if c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(ctx, "重新整理清理旧 STRM 失败",
-							"old_strm_path", cleanOldStrm, "error", strmErr.Error())
+						c.deps.Logger.WarnContext(ctx, fmt.Sprintf("%s清理旧 STRM 失败", actionPrefix),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"old_cloud_path", oldCloudForLog,
+							"old_strm_path", cleanOldStrm,
+							"new_cloud_path", normNewCloud,
+							"error", strmErr.Error())
 					}
 				} else {
 					if c.deps.Logger != nil {
-						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧 STRM：%s", cleanOldStrm),
-							"old_strm_path", cleanOldStrm)
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理旧 STRM：%s", actionPrefix, cleanOldStrm),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"old_cloud_path", oldCloudForLog,
+							"old_strm_path", cleanOldStrm,
+							"new_cloud_path", normNewCloud)
+					}
+					if removedSubs := cleanupOldCompanionSubtitles(cleanOldStrm, newStrmPath, task.SrcPath, protectedSubPaths); removedSubs > 0 {
+						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
+								"sub_id", task.SubscribeID,
+								"reason", reasonTag,
+								"count", removedSubs,
+								"old_cloud_path", oldCloudForLog,
+								"old_strm_path", cleanOldStrm,
+								"new_cloud_path", normNewCloud)
+						}
 					}
 					if c.deps.Refresher != nil {
-						_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, cleanOldStrm, mtype)
+						if dr, ok := c.deps.Refresher.(interface {
+							ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
+						}); ok {
+							_ = dr.ScheduleDeleteRefresh(ctx, task.ServerName, cleanOldStrm, mtype)
+						} else {
+							_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, cleanOldStrm, mtype)
+						}
 					}
 				}
 			}
 		}
 
-		// 3. 清理旧本地目标文件/BDMV 目录（不动下载源文件；2A 场景旧目标被接管为上传 115 源且目标已上云时允许清理）
+		// 3. 清理旧本地目标文件/BDMV 目录及同前缀旧伴生字幕（不动下载保种源文件；2A 场景旧目标被接管为上传 115 源且目标已上云时允许清理）
 		if !oldIsCloud && strings.TrimSpace(old.Dest) != "" {
 			oldDest := filepath.Clean(strings.TrimSpace(old.Dest))
 			if seenLocal[oldDest] {
@@ -2479,22 +2678,146 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 				continue
 			}
 			seenLocal[oldDest] = true
+			wasDir := false
+			if fi, stErr := os.Lstat(oldDest); stErr == nil && fi.IsDir() {
+				wasDir = true
+			}
 			if err := safeRemoveReplacedLocalTarget(oldDest, proj.LocalRoot); err != nil {
 				if c.deps.Logger != nil {
-					c.deps.Logger.WarnContext(ctx, "重新整理清理旧本地目标失败",
-						"old_dest", oldDest, "error", err.Error())
+					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("%s清理旧本地目标失败", actionPrefix),
+						"sub_id", task.SubscribeID,
+						"reason", reasonTag,
+						"old_dest", oldDest,
+						"new_dest", newDestPath,
+						"error", err.Error())
 				}
 			} else {
 				if c.deps.Logger != nil {
-					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧本地目标：%s", oldDest),
-						"old_dest", oldDest)
+					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理旧本地目标：%s", actionPrefix, oldDest),
+						"sub_id", task.SubscribeID,
+						"reason", reasonTag,
+						"old_dest", oldDest,
+						"new_dest", newDestPath)
+				}
+				if !wasDir {
+					if removedSubs := cleanupOldCompanionSubtitles(oldDest, newDestPath, task.SrcPath, protectedSubPaths); removedSubs > 0 {
+						cleanupEmptyLocalParents(filepath.Dir(oldDest), proj.LocalRoot)
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
+								"sub_id", task.SubscribeID,
+								"reason", reasonTag,
+								"count", removedSubs,
+								"old_dest", oldDest,
+								"new_dest", newDestPath)
+						}
+					}
 				}
 				if c.deps.Refresher != nil {
-					_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, oldDest, mtype)
+					if dr, ok := c.deps.Refresher.(interface {
+						ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
+					}); ok {
+						_ = dr.ScheduleDeleteRefresh(ctx, task.ServerName, oldDest, mtype)
+					} else {
+						_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, oldDest, mtype)
+					}
 				}
 			}
 		}
 	}
+}
+
+// cleanupOldCompanionSubtitles 扫描旧目标（旧 .strm 或旧本地视频）所在目录，
+// 安全清理严格以旧目标去后缀基础名为前缀（strings.HasPrefix(base, oldStem+".")）的旧伴生字幕文件，
+// 绝不触碰新版伴生字幕、目录内其他集文件或下载保种源文件。
+func cleanupOldCompanionSubtitles(oldTargetPath, newTargetPath, srcPath string, protectedPaths []string) int {
+	cleanOld := filepath.Clean(strings.TrimSpace(oldTargetPath))
+	if !filepath.IsAbs(cleanOld) || cleanOld == "/" || cleanOld == "." {
+		return 0
+	}
+	dir := filepath.Dir(cleanOld)
+	base := filepath.Base(cleanOld)
+	ext := filepath.Ext(base)
+	oldStem := strings.TrimSuffix(base, ext)
+	if oldStem == "" || dir == "" || dir == "/" || dir == "." {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return 0
+	}
+
+	// 收集目录内其他存活主文件（视频 / .strm）基础名，防止旧基础名恰好是另一更长文件名的前缀时误删对方伴生字幕
+	var otherPrimaryStems []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if name == base {
+			continue
+		}
+		entExt := filepath.Ext(name)
+		if strings.EqualFold(entExt, ".strm") || IsSupportedLocalVideoExt(entExt) {
+			if st := strings.TrimSuffix(name, entExt); st != "" && st != oldStem {
+				otherPrimaryStems = append(otherPrimaryStems, st)
+			}
+		}
+	}
+	if strings.TrimSpace(newTargetPath) != "" {
+		cleanNew := filepath.Clean(strings.TrimSpace(newTargetPath))
+		if sameLocalPathString(filepath.Dir(cleanNew), dir) {
+			newBase := filepath.Base(cleanNew)
+			if newStem := strings.TrimSuffix(newBase, filepath.Ext(newBase)); newStem != "" && newStem != oldStem {
+				otherPrimaryStems = append(otherPrimaryStems, newStem)
+			}
+		}
+	}
+
+	prefix := oldStem + "."
+	removed := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !isLocalSubtitleExt(filepath.Ext(name)) {
+			continue
+		}
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		candPath := filepath.Join(dir, name)
+		if sameLocalPathString(candPath, srcPath) || sameLocalPathString(candPath, newTargetPath) {
+			continue
+		}
+		isProtected := false
+		for _, pp := range protectedPaths {
+			if sameLocalPathString(candPath, pp) {
+				isProtected = true
+				break
+			}
+		}
+		if isProtected {
+			continue
+		}
+		belongsToOther := false
+		for _, otherStem := range otherPrimaryStems {
+			if len(otherStem) > len(oldStem) && strings.HasPrefix(name, otherStem+".") {
+				belongsToOther = true
+				break
+			}
+		}
+		if belongsToOther {
+			continue
+		}
+		if err := os.Remove(candPath); err == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {

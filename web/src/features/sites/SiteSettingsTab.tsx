@@ -17,6 +17,7 @@ import {
   Input,
   Label,
   NumberInput,
+  QueryErrorState,
   Select,
   Switch,
   UnsavedChangesBar,
@@ -73,26 +74,18 @@ export function SiteSettingsTab({
   const envQ = useQuery({
     queryKey: ['system', 'env', 'site-setting'],
     queryFn: async () => {
-      try {
-        const res = await api.get<{ data?: Record<string, any> } | Record<string, any>>('system/env', {
-          reveal: 'all',
-        })
-        return (res && 'data' in res && res.data ? res.data : res) as Record<string, any>
-      } catch {
-        return {}
-      }
+      const res = await api.get<{ data?: Record<string, any> } | Record<string, any>>('system/env', {
+        reveal: 'all',
+      })
+      return (res && 'data' in res && res.data ? res.data : res) as Record<string, any>
     },
   })
 
   const siteNetQ = useQuery({
     queryKey: ['system', 'setting', 'SiteNetwork'],
     queryFn: async () => {
-      try {
-        const res: any = await api.get('system/setting/SiteNetwork')
-        return (res?.data?.value ?? res?.data ?? res ?? {}) as Record<string, any>
-      } catch {
-        return {}
-      }
+      const res: any = await api.get('system/setting/SiteNetwork')
+      return (res?.data?.value ?? res?.data ?? res ?? {}) as Record<string, any>
     },
   })
 
@@ -164,7 +157,8 @@ export function SiteSettingsTab({
     return list.find(s => s.site === authSiteKey) || null
   }, [siteAuthQ.data?.available_sites, authSiteKey])
 
-  const dataReady = Boolean(envQ.data && siteNetQ.data)
+  const configLoadError = envQ.isError || siteNetQ.isError
+  const dataReady = Boolean(envQ.data && siteNetQ.data) && !configLoadError
 
   const ccDirtyCount = useMemo(() => {
     if (!dataReady) return 0
@@ -358,6 +352,18 @@ export function SiteSettingsTab({
 
   return (
     <div className="space-y-4">
+      {configLoadError && (
+        <QueryErrorState
+          title="加载站点配置失败"
+          error={envQ.error || siteNetQ.error}
+          onRetry={() => {
+            if (envQ.isError) void envQ.refetch()
+            if (siteNetQ.isError) void siteNetQ.refetch()
+          }}
+          retrying={envQ.isFetching || siteNetQ.isFetching}
+        />
+      )}
+
       {/* 行 1：宽屏 7:5 双列（左 CookieCloud 同步｜右站点认证） */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Card 1: CookieCloud 同步 */}
@@ -379,7 +385,7 @@ export function SiteSettingsTab({
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={savingAny}
+                disabled={savingAny || !dataReady}
                 loading={saveCookieCloudMut.isPending}
                 onClick={() => saveCookieCloudMut.mutate()}
               >
@@ -637,7 +643,7 @@ export function SiteSettingsTab({
             <Button
               size="sm"
               variant="secondary"
-              disabled={savingAny}
+              disabled={savingAny || !dataReady}
               loading={saveSentinelMut.isPending}
               onClick={() => saveSentinelMut.mutate()}
             >
@@ -698,7 +704,7 @@ export function SiteSettingsTab({
 
       {/* 吸底未保存更改条（唯一 primary 主保存按钮） */}
       <UnsavedChangesBar
-        visible={isDirty}
+        visible={isDirty && !configLoadError}
         count={totalDirtyCount}
         saving={savingAny}
         onSave={() => saveAllDirtyMut.mutate()}

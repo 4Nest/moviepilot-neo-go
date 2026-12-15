@@ -74,7 +74,12 @@ function mockHealthyDashboardApis() {
     }
     if (url === 'subscribe/calendar') return []
     if (url === 'download/') return [{ hash: 'abc', title: 'Test', size: 100, progress: 50, state: 'downloading', dlspeed: '1M', upspeed: '0' }]
-    if (url === 'site/statistic') return [{ domain: 'bad.site', success: 0, fail: 3, seconds: 1, lst_state: 0, consecutive_fails: 3 }]
+    if (url === 'site/statistic') {
+      return [
+        { domain: 'ok.site', success: 12, fail: 0, seconds: 0.4, lst_state: 0, consecutive_fails: 0 },
+        { domain: 'bad.site', success: 0, fail: 3, seconds: 1, lst_state: 1, consecutive_fails: 3 },
+      ]
+    }
     if (url === 'mediaproxy/metrics') return { enabled: false }
     if (url === 'history/transfer') return { list: [] }
     return []

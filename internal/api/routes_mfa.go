@@ -10,6 +10,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 func (s *Server) registerMFARoutes() {
@@ -71,6 +72,14 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromRequest(r)
 
 	if allowed, retry := s.deps.Auth.RateLimiter.Check("mfa_otp", clientIP, p.User.Name); !allowed {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "OTP 绑定校验被防爆破限流拦截",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "rate_limited",
+				"retry_after", retry,
+			)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
 		return
@@ -93,6 +102,13 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 
 	if p.User.IsOTP && !auth.VerifyPassword(req.Password, p.User.HashedPassword) {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_otp", clientIP, p.User.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "OTP 绑定校验失败",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "invalid_password",
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "已开启二次验证，请先关闭或提供正确的当前登录密码"})
 		return
 	}
@@ -104,11 +120,25 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.URI != "" && subtle.ConstantTimeCompare([]byte(req.URI), []byte(expectedURI)) != 1 {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_otp", clientIP, p.User.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "OTP 绑定校验失败",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "challenge_mismatch",
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "验证密钥无效或已过期，请重新生成二维码"})
 		return
 	}
 	if !auth.VerifyTOTP(expectedSecret, otpCode, time.Now().UTC()) {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_otp", clientIP, p.User.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "OTP 绑定校验失败",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "invalid_otp",
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "验证码错误"})
 		return
 	}
@@ -116,8 +146,21 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 	s.deps.Auth.OTPChallenges.Consume(p.User.ID)
 	s.deps.Auth.RateLimiter.RecordSuccess("mfa_otp", p.User.Name)
 	if err := s.deps.DB.UpdateUserOTP(ctx, p.User.Name, true, expectedSecret); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "绑定 OTP 二次验证写库失败",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "开启二次验证失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户已绑定 OTP 二次验证",
+			"username", p.User.Name,
+			"client_ip", clientIP,
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -128,6 +171,14 @@ func (s *Server) handleOTPDisable(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromRequest(r)
 
 	if allowed, retry := s.deps.Auth.RateLimiter.Check("mfa_otp_disable", clientIP, p.User.Name); !allowed {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "解绑 OTP 被防爆破限流拦截",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "rate_limited",
+				"retry_after", retry,
+			)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
 		return
@@ -142,14 +193,34 @@ func (s *Server) handleOTPDisable(w http.ResponseWriter, r *http.Request) {
 	}
 	if !auth.VerifyPassword(req.Password, p.User.HashedPassword) {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_otp_disable", clientIP, p.User.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "解绑 OTP 失败：当前密码错误",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"reason", "invalid_password",
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "密码错误"})
 		return
 	}
 	s.deps.Auth.RateLimiter.RecordSuccess("mfa_otp_disable", p.User.Name)
 	s.deps.Auth.OTPChallenges.Consume(p.User.ID)
 	if err := s.deps.DB.UpdateUserOTP(ctx, p.User.Name, false, ""); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "解绑 OTP 二次验证写库失败",
+				"username", p.User.Name,
+				"client_ip", clientIP,
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "关闭二次验证失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户已解绑 OTP 二次验证",
+			"username", p.User.Name,
+			"client_ip", clientIP,
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -276,8 +347,24 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		Name:         name,
 	})
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "注册 Passkey 设备失败",
+				"username", p.User.Name,
+				"device_name", name,
+				"client_ip", clientIPFromRequest(r),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "保存 PassKey 失败"})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户已注册 Passkey 设备",
+			"username", p.User.Name,
+			"passkey_id", pk.ID,
+			"device_name", pk.Name,
+			"client_ip", clientIPFromRequest(r),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: pk})
 }
@@ -327,6 +414,14 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	clientIP := clientIPFromRequest(r)
 	if allowed, retry := s.deps.Auth.RateLimiter.Check("mfa_passkey", clientIP, ""); !allowed {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录被防爆破限流拦截",
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "rate_limited",
+				"retry_after", retry,
+			)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeDetailError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
 		return
@@ -343,6 +438,13 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 	ch, ok := s.deps.Auth.PasskeyChallenges.Consume(req.TransactionToken, "authenticate")
 	if !ok {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, "")
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "challenge_expired",
+			)
+		}
 		writeDetailError(w, http.StatusUnauthorized, "认证挑战已过期或无效")
 		return
 	}
@@ -354,12 +456,28 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 	credID, err := auth.StandardizeCredentialID(rawID)
 	if err != nil {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, ch.Username)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"username", ch.Username,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "invalid_credential_id",
+			)
+		}
 		writeDetailError(w, http.StatusUnauthorized, "无效的通行密钥凭证")
 		return
 	}
 	pk, err := s.deps.DB.GetPassKeyByCredentialID(ctx, credID)
 	if err != nil || pk == nil || pk.UserID != ch.UserID {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, ch.Username)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"username", ch.Username,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "credential_not_found",
+			)
+		}
 		writeDetailError(w, http.StatusUnauthorized, "通行密钥不存在或与账号不匹配")
 		return
 	}
@@ -371,12 +489,28 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 	newCount, err := auth.VerifyPasskeyAssertion(cdB64, authB64, sigB64, ch.Challenge, ch.Origin, ch.RPID, pk.PublicKey, pk.SignCount)
 	if err != nil {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, ch.Username)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"username", ch.Username,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "assertion_invalid",
+			)
+		}
 		writeDetailError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 
 	user, err := s.deps.DB.GetUserByID(ctx, pk.UserID)
 	if err != nil || user == nil || !user.IsActive {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败",
+				"username", ch.Username,
+				"client_ip", clientIP,
+				"method", "passkey",
+				"reason", "user_inactive",
+			)
+		}
 		writeDetailError(w, http.StatusUnauthorized, "用户不存在或已禁用")
 		return
 	}
@@ -395,6 +529,15 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 		Sub: user.ID, Username: user.Name, SuperUser: user.IsSuperuser, Level: level, Purpose: auth.PurposeAuthentication, PwdVer: pwdVer,
 	}, pwdVer)
 
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户登录成功",
+			"username", user.Name,
+			"client_ip", clientIP,
+			"method", "passkey",
+			"passkey_id", pk.ID,
+			"device_name", pk.Name,
+		)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": accessToken,
 		"token_type":   "bearer",
@@ -423,13 +566,36 @@ func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 		pkID = req.ID
 	}
 	if !auth.VerifyPassword(req.Password, p.User.HashedPassword) {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "删除 Passkey 设备失败：当前密码错误",
+				"username", p.User.Name,
+				"passkey_id", pkID,
+				"client_ip", clientIPFromRequest(r),
+				"reason", "invalid_password",
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "密码错误"})
 		return
 	}
 	deleted, err := s.deps.DB.DeletePassKeyByID(ctx, pkID, p.User.ID)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "删除 Passkey 设备失败",
+				"username", p.User.Name,
+				"passkey_id", pkID,
+				"client_ip", clientIPFromRequest(r),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "删除 PassKey 失败")
 		return
+	}
+	if deleted && s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户已删除 Passkey 设备",
+			"username", p.User.Name,
+			"passkey_id", pkID,
+			"client_ip", clientIPFromRequest(r),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: deleted})
 }

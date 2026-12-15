@@ -79,9 +79,9 @@ export const SHORTCUT_TOOLS: ShortcutTool[] = [
   {
     id: 'cloud',
     label: '云盘 STRM',
-    desc: '115 网盘 STRM 生成与 302 播放',
+    desc: '多云盘（115 / 移动云盘）STRM 生成与 302 播放',
     icon: Cloud,
-    keywords: ['云盘', '115', 'strm', '302', '网盘'],
+    keywords: ['云盘', '115', '139', 'u139', '移动云盘', 'strm', '302', '网盘'],
     action: { kind: 'route', to: '/cloud' },
   },
 ]

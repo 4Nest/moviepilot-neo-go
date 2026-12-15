@@ -731,7 +731,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		return ActionResult{
 			Success: true,
 			Done:    true,
-			Message: "已添加 0 个下载任务",
+			Message: "输入 0 个资源，已添加 0 个下载任务",
 			Context: ac,
 			Outputs: map[string]any{"downloads": []DownloadTask{}},
 		}
@@ -759,6 +759,8 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	dlAttemptErrors := 0
 	var lastDownloadErr error
 	queryErrors := 0
+	skippedCached := 0
+	skippedUnrecognized := 0
 	skippedExisting := 0
 	skippedInLibrary := 0
 	cappedSkipped := 0
@@ -792,6 +794,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		}
 		cacheKey := fmt.Sprintf("%d-%s", tc.TorrentInfo.SiteID, tc.TorrentInfo.Title)
 		if req.State != nil && req.State.CheckCache(req.Action.ID, cacheKey) {
+			skippedCached++
 			continue
 		}
 		if rawHash := strings.ToLower(strings.TrimSpace(tc.TorrentInfo.InfoHash)); rawHash != "" {
@@ -816,6 +819,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 			}
 		}
 		if tc.MediaInfo == nil {
+			skippedUnrecognized++
 			continue
 		}
 
@@ -902,13 +906,25 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	}
 
 	hasError := len(added) == 0 && (dlAttemptErrors > 0 || queryErrors > 0)
-	msg := fmt.Sprintf("已添加 %d 个下载任务", len(added))
+	msg := fmt.Sprintf("已添加 %d 个下载任务（输入 %d 条）", len(added), len(ac.Torrents))
 	var notes []string
 	if skippedInLibrary > 0 {
 		notes = append(notes, fmt.Sprintf("媒体库已有 %d", skippedInLibrary))
 	}
 	if skippedExisting > 0 {
-		notes = append(notes, fmt.Sprintf("跳过已有/历史冲突 %d", skippedExisting))
+		notes = append(notes, fmt.Sprintf("跳过重复/已有 %d", skippedExisting))
+	}
+	if skippedCached > 0 {
+		notes = append(notes, fmt.Sprintf("跳过缓存已处理 %d", skippedCached))
+	}
+	if skippedUnrecognized > 0 {
+		notes = append(notes, fmt.Sprintf("未识别媒体跳过 %d", skippedUnrecognized))
+	}
+	if dlAttemptErrors > 0 {
+		notes = append(notes, fmt.Sprintf("推送失败 %d", dlAttemptErrors))
+	}
+	if queryErrors > 0 {
+		notes = append(notes, fmt.Sprintf("媒体库查询异常跳过 %d", queryErrors))
 	}
 	if cappedSkipped > 0 {
 		notes = append(notes, fmt.Sprintf("触发单次上限 %d 跳过剩余 %d", maxDownloads, cappedSkipped))
@@ -917,7 +933,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		msg = fmt.Sprintf("%s（%s）", msg, strings.Join(notes, "，"))
 	}
 	if hasError && lastDownloadErr != nil {
-		msg = fmt.Sprintf("已添加 0 个下载任务：%v", lastDownloadErr)
+		msg = fmt.Sprintf("已添加 0 个下载任务（输入 %d 条）：%v", len(ac.Torrents), lastDownloadErr)
 	}
 	return ActionResult{
 		Success: !hasError,
@@ -1014,7 +1030,7 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 		return ActionResult{
 			Success: true,
 			Done:    true,
-			Message: "已添加 0 个订阅",
+			Message: "输入 0 条媒体，已添加 0 个订阅",
 			Context: ac,
 			Outputs: map[string]any{"subscribes": []SubscribeItem{}},
 		}
@@ -1026,6 +1042,9 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 	var added []SubscribeItem
 	started := false
 	hasError := false
+	skippedCached := 0
+	skippedExists := 0
+	failedAdd := 0
 	username := req.Deps.Superuser
 	if username == "" {
 		username = "admin"
@@ -1041,6 +1060,7 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 		}
 		cacheKey := fmt.Sprintf("%s-%s-%s-%s", media.Type, media.Title, media.Year, seasonStr)
 		if req.State != nil && req.State.CheckCache(req.Action.ID, cacheKey) {
+			skippedCached++
 			continue
 		}
 		exists, err := req.Deps.Subscribe.Exists(ctx, media)
@@ -1049,11 +1069,13 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 			continue
 		}
 		if exists {
+			skippedExists++
 			continue
 		}
 		started = true
 		sub, err := req.Deps.Subscribe.Add(ctx, SubscribeAddRequest{Media: media, Username: username})
 		if err != nil || sub == nil {
+			failedAdd++
 			continue
 		}
 		added = append(added, *sub)
@@ -1068,10 +1090,24 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 		hasError = true
 	}
 
+	subMsg := fmt.Sprintf("已添加 %d 个订阅（输入 %d 条）", len(added), len(ac.Medias))
+	var subNotes []string
+	if skippedExists > 0 {
+		subNotes = append(subNotes, fmt.Sprintf("跳过已存在 %d", skippedExists))
+	}
+	if skippedCached > 0 {
+		subNotes = append(subNotes, fmt.Sprintf("跳过缓存 %d", skippedCached))
+	}
+	if failedAdd > 0 {
+		subNotes = append(subNotes, fmt.Sprintf("失败 %d", failedAdd))
+	}
+	if len(subNotes) > 0 {
+		subMsg = fmt.Sprintf("%s（%s）", subMsg, strings.Join(subNotes, "，"))
+	}
 	return ActionResult{
 		Success: !hasError,
 		Done:    true,
-		Message: fmt.Sprintf("已添加 %d 个订阅", len(added)),
+		Message: subMsg,
 		Context: ac,
 		Outputs: map[string]any{"subscribes": added},
 	}
@@ -1127,6 +1163,7 @@ func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) Acti
 	}
 
 	allCompleted := true
+	completedCount := 0
 	for i := range ac.Downloads {
 		if ctx.Err() != nil {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
@@ -1138,6 +1175,7 @@ func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) Acti
 		}
 		if len(torrents) == 0 {
 			dl.Completed = true
+			completedCount++
 			continue
 		}
 		for _, t := range torrents {
@@ -1147,14 +1185,16 @@ func (fetchDownloadsAction) Execute(ctx context.Context, req ActionRequest) Acti
 			dl.Progress = t.Progress
 			dl.Completed = t.Completed || t.Progress >= 100
 		}
-		if !dl.Completed {
+		if dl.Completed {
+			completedCount++
+		} else {
 			allCompleted = false
 		}
 	}
 
-	msg := "下载任务尚未全部完成"
+	msg := fmt.Sprintf("下载任务进行中（已完成 %d/%d）", completedCount, len(ac.Downloads))
 	if allCompleted {
-		msg = "下载任务已全部完成"
+		msg = fmt.Sprintf("下载任务已全部完成（%d/%d）", completedCount, len(ac.Downloads))
 	}
 	return ActionResult{
 		Success: allCompleted,
@@ -1234,8 +1274,10 @@ func (fetchMediasAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	}
 
 	var fetched []domain.MediaInfo
+	sourceDesc := "自定义接口"
 	if sourceType == "ranking" {
 		sources := dataStringSlice(data, "sources")
+		sourceDesc = fmt.Sprintf("%d 个榜单", len(sources))
 		for _, src := range sources {
 			if ctx.Err() != nil {
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
@@ -1264,7 +1306,7 @@ func (fetchMediasAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: fmt.Sprintf("获取到 %d 条媒体数据", len(fetched)),
+		Message: fmt.Sprintf("获取到 %d 条媒体数据（%s）", len(fetched), sourceDesc),
 		Context: ac,
 		Outputs: map[string]any{"medias": fetched},
 	}
@@ -1331,9 +1373,10 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 		Headers: headers,
 	})
 	if err != nil {
-		return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("RSS地址 %s 请求失败: %v", rssURL, err), Context: ac}
+		return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("RSS地址 %s 请求失败: %v", redactURLForLog(rssURL), err), Context: ac}
 	}
 
+	rawCount := len(rssItems)
 	candidates := make([]TorrentContext, 0, len(rssItems))
 	for _, item := range rssItems {
 		if ctx.Err() != nil {
@@ -1379,6 +1422,7 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 	}
 
 	matchMedia := dataBool(data, "match_media")
+	unmatchedMedia := 0
 	result := make([]TorrentContext, 0, len(candidates))
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
@@ -1387,6 +1431,7 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 		if matchMedia && req.Deps.Media != nil {
 			media, err := req.Deps.Media.RecognizeByMeta(ctx, cand.MetaInfo)
 			if err != nil || media == nil {
+				unmatchedMedia++
 				continue
 			}
 			cand.MediaInfo = media
@@ -1401,11 +1446,17 @@ func (fetchRssAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 	var msg string
 	switch {
 	case baselineInit:
-		msg = fmt.Sprintf("已建立追新基线（记录 %d 条存量资源），后续仅处理新资源", baselineCount)
+		msg = fmt.Sprintf("已建立追新基线（记录 %d 条存量种子），后续仅处理新资源", baselineCount)
 	case onlyNew && skippedOld > 0:
-		msg = fmt.Sprintf("获取到 %d 个新资源（跳过 %d 个已见/存量资源）", len(result), skippedOld)
+		if unmatchedMedia > 0 {
+			msg = fmt.Sprintf("获取 %d 条新种子（原始 %d 条，跳过已见 %d 条，未识别跳过 %d 条）", len(result), rawCount, skippedOld, unmatchedMedia)
+		} else {
+			msg = fmt.Sprintf("获取 %d 条新种子（原始 %d 条，跳过已见 %d 条）", len(result), rawCount, skippedOld)
+		}
+	case unmatchedMedia > 0:
+		msg = fmt.Sprintf("获取 %d 条种子（原始 %d 条，未识别跳过 %d 条）", len(result), rawCount, unmatchedMedia)
 	default:
-		msg = fmt.Sprintf("获取到 %d 个资源", len(result))
+		msg = fmt.Sprintf("获取 %d 条种子", len(result))
 	}
 	return ActionResult{
 		Success: true,
@@ -1470,19 +1521,28 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 	baselineInit := false
 	baselineCount := 0
 	skippedOld := 0
+	rawCount := 0
+	filteredOut := 0
+	searchScope := ""
 
 	if searchType == "keyword" {
 		name := strings.TrimSpace(dataString(data, "name"))
+		if name != "" {
+			searchScope = fmt.Sprintf("关键词：%s", name)
+		}
 		found, err := req.Deps.Search.SearchByTitle(ctx, name, sites)
 		if err != nil {
 			return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("搜索站点资源失败: %v", err), Context: ac}
 		}
+		rawCount = len(found)
 		var candidates []TorrentContext
 		for _, tc := range found {
 			if yearFilter != "" && (tc.MetaInfo == nil || tc.MetaInfo.Year != yearFilter) {
+				filteredOut++
 				continue
 			}
 			if hasSeason && (tc.MetaInfo == nil || tc.MetaInfo.BeginSeason == nil || *tc.MetaInfo.BeginSeason != seasonFilter) {
+				filteredOut++
 				continue
 			}
 			candidates = append(candidates, tc)
@@ -1505,16 +1565,19 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 			if matchMedia && tc.MediaInfo == nil && req.Deps.Media != nil {
 				media, err := req.Deps.Media.RecognizeByMeta(ctx, tc.MetaInfo)
 				if err != nil || media == nil {
+					filteredOut++
 					continue
 				}
 				tc.MediaInfo = media
 			}
 			if typeFilter != "" && tc.MediaInfo != nil && tc.MediaInfo.Type != targetType {
+				filteredOut++
 				continue
 			}
 			result = append(result, tc)
 		}
 	} else {
+		searchScope = fmt.Sprintf("%d 部媒体", len(ac.Medias))
 		var raw []TorrentContext
 		for i, media := range ac.Medias {
 			if ctx.Err() != nil {
@@ -1531,6 +1594,7 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 				}
 			}
 		}
+		rawCount = len(raw)
 		if onlyNew {
 			scopeSig := BuildScopeSignature("media", sortedSites)
 			var countMeta int
@@ -1550,11 +1614,22 @@ func (fetchTorrentsAction) Execute(ctx context.Context, req ActionRequest) Actio
 	var msg string
 	switch {
 	case baselineInit:
-		msg = fmt.Sprintf("已建立追新基线（记录 %d 条存量资源），后续仅处理新资源", baselineCount)
+		msg = fmt.Sprintf("已建立追新基线（记录 %d 条存量种子），后续仅处理新资源", baselineCount)
 	case onlyNew && skippedOld > 0:
-		msg = fmt.Sprintf("搜索到 %d 个新资源（跳过 %d 个已见/存量资源）", len(result), skippedOld)
+		msg = fmt.Sprintf("搜索到 %d 条新种子（原始 %d 条，跳过已见 %d 条）", len(result), rawCount, skippedOld)
 	default:
-		msg = fmt.Sprintf("搜索到 %d 个资源", len(result))
+		var notes []string
+		if searchScope != "" {
+			notes = append(notes, searchScope)
+		}
+		if filteredOut > 0 {
+			notes = append(notes, fmt.Sprintf("原始 %d 条，条件过滤 %d 条", rawCount, filteredOut))
+		}
+		if len(notes) > 0 {
+			msg = fmt.Sprintf("搜索到 %d 条种子（%s）", len(result), strings.Join(notes, "，"))
+		} else {
+			msg = fmt.Sprintf("搜索到 %d 条种子", len(result))
+		}
 	}
 	return ActionResult{
 		Success: true,
@@ -1597,7 +1672,8 @@ func (filterMediasAction) Execute(ctx context.Context, req ActionRequest) Action
 	yearFilter := strings.TrimSpace(dataString(data, "year"))
 	voteMin, hasVote := dataOptionalFloat(data, "vote")
 
-	kept := make([]domain.MediaInfo, 0, len(ac.Medias))
+	inputCount := len(ac.Medias)
+	kept := make([]domain.MediaInfo, 0, inputCount)
 	for _, m := range ac.Medias {
 		if ctx.Err() != nil {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
@@ -1617,7 +1693,7 @@ func (filterMediasAction) Execute(ctx context.Context, req ActionRequest) Action
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: fmt.Sprintf("过滤后剩余 %d 条媒体数据", len(kept)),
+		Message: fmt.Sprintf("过滤媒体：输入 %d → 保留 %d 条", inputCount, len(kept)),
 		Context: ac,
 		Outputs: map[string]any{"medias": kept},
 	}
@@ -1697,8 +1773,12 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 		minPubTime = &t
 	}
 
-	kept := make([]TorrentContext, 0, len(ac.Torrents))
-	traces := make([]TorrentFilterTraceRecord, 0, len(ac.Torrents))
+	inputCount := len(ac.Torrents)
+	kept := make([]TorrentContext, 0, inputCount)
+	traces := make([]TorrentFilterTraceRecord, 0, inputCount)
+	rejectedAge := 0
+	rejectedParam := 0
+	rejectedRule := 0
 
 	for _, tc := range ac.Torrents {
 		if ctx.Err() != nil {
@@ -1714,6 +1794,7 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 		if minPubTime != nil {
 			pubDT, ok := ParseTorrentPubDate(tc.TorrentInfo.PubDate)
 			if !ok || pubDT.Before(*minPubTime) {
+				rejectedAge++
 				traces = append(traces, TorrentFilterTraceRecord{
 					Title:  title,
 					Passed: false,
@@ -1729,6 +1810,7 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 
 		// 2. 基础字段正则与大小过滤
 		if rejectReason := matchBasicTorrentParams(tc, fullText, qualityRe, resolutionRe, effectRe, includeRe, excludeRe, minBytes, maxBytes, hasSizeRange); rejectReason != "" {
+			rejectedParam++
 			traces = append(traces, TorrentFilterTraceRecord{
 				Title:  title,
 				Passed: false,
@@ -1777,6 +1859,7 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 				}
 			}
 			if bestDecision == nil {
+				rejectedRule++
 				traces = append(traces, TorrentFilterTraceRecord{
 					Title:    title,
 					Passed:   false,
@@ -1803,11 +1886,33 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 
 	ac.Torrents = kept
 	ac.EnsurePartitions()
-	ac.RuntimeState["last_filter_traces"] = traces
+	// 仅在 RuntimeState 写入紧凑统计摘要，严禁塞入全量 traces 导致持久化 context/TOAST 膨胀
+	delete(ac.RuntimeState, "last_filter_traces")
+	ac.RuntimeState["last_filter_summary"] = map[string]any{
+		"input":          inputCount,
+		"kept":           len(kept),
+		"rejected_rule":  rejectedRule,
+		"rejected_param": rejectedParam,
+		"rejected_age":   rejectedAge,
+	}
+	filterMsg := fmt.Sprintf("过滤筛选：输入 %d → 保留 %d 条", inputCount, len(kept))
+	var rejectNotes []string
+	if rejectedRule > 0 {
+		rejectNotes = append(rejectNotes, fmt.Sprintf("规则淘汰 %d", rejectedRule))
+	}
+	if rejectedParam > 0 {
+		rejectNotes = append(rejectNotes, fmt.Sprintf("参数淘汰 %d", rejectedParam))
+	}
+	if rejectedAge > 0 {
+		rejectNotes = append(rejectNotes, fmt.Sprintf("时效淘汰 %d", rejectedAge))
+	}
+	if len(rejectNotes) > 0 {
+		filterMsg = fmt.Sprintf("%s（%s）", filterMsg, strings.Join(rejectNotes, "，"))
+	}
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: fmt.Sprintf("过滤后剩余 %d 个资源", len(kept)),
+		Message: filterMsg,
 		Context: ac,
 		Outputs: map[string]any{
 			"torrents":      kept,
@@ -1951,6 +2056,7 @@ func (invokePluginAction) Execute(ctx context.Context, req ActionRequest) Action
 	}
 
 	var outputs map[string]any
+	pluginRespMsg := ""
 	if len(respBody) > 0 {
 		var respObj map[string]any
 		if json.Unmarshal(respBody, &respObj) == nil {
@@ -1960,6 +2066,9 @@ func (invokePluginAction) Execute(ctx context.Context, req ActionRequest) Action
 					msg = fmt.Sprintf("插件 %s 动作 %s 执行失败", pluginID, actionID)
 				}
 				return ActionResult{Success: false, Done: true, Message: msg, Context: ac}
+			}
+			if m, ok := respObj["message"].(string); ok && strings.TrimSpace(m) != "" {
+				pluginRespMsg = strings.TrimSpace(m)
 			}
 			if rawCtx, ok := respObj["context"]; ok && rawCtx != nil {
 				if cb, mErr := json.Marshal(rawCtx); mErr == nil {
@@ -1977,10 +2086,14 @@ func (invokePluginAction) Execute(ctx context.Context, req ActionRequest) Action
 			}
 		}
 	}
+	invokeMsg := fmt.Sprintf("插件 %s 动作 %s 执行成功", pluginID, actionID)
+	if pluginRespMsg != "" {
+		invokeMsg = fmt.Sprintf("%s：%s", invokeMsg, pluginRespMsg)
+	}
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: fmt.Sprintf("插件 %s 动作 %s 执行成功", pluginID, actionID),
+		Message: invokeMsg,
 		Context: ac,
 		Outputs: outputs,
 	}
@@ -1998,9 +2111,19 @@ func (noteAction) DefaultData() map[string]any {
 	return map[string]any{}
 }
 func (noteAction) Execute(_ context.Context, req ActionRequest) ActionResult {
+	msg := "备注节点已执行"
+	if content := strings.TrimSpace(dataString(req.Action.Data, "content")); content != "" {
+		singleLine := strings.Join(strings.Fields(content), " ")
+		runes := []rune(singleLine)
+		if len(runes) > 40 {
+			singleLine = string(runes[:40]) + "..."
+		}
+		msg = fmt.Sprintf("备注：%s", singleLine)
+	}
 	return ActionResult{
 		Success: true,
 		Done:    true,
+		Message: msg,
 		Context: ensureActionCtx(req.Context),
 	}
 }
@@ -2077,7 +2200,7 @@ func (scanFileAction) Execute(ctx context.Context, req ActionRequest) ActionResu
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: fmt.Sprintf("扫描到 %d 个文件", len(matched)),
+		Message: fmt.Sprintf("扫描目录[%s:%s]：匹配 %d 个媒体文件（共 %d 项）", storage, dir, len(matched), len(files)),
 		Context: ac,
 		Outputs: map[string]any{"fileitems": matched},
 	}
@@ -2114,6 +2237,7 @@ func (scrapeFileAction) Execute(ctx context.Context, req ActionRequest) ActionRe
 	var scraped []FileItem
 	seen := make(map[string]struct{})
 	failed := 0
+	skipped := 0
 	for _, f := range ac.FileItems {
 		if ctx.Err() != nil {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
@@ -2128,10 +2252,12 @@ func (scrapeFileAction) Execute(ctx context.Context, req ActionRequest) ActionRe
 		if req.Deps.Storage != nil {
 			exists, err := req.Deps.Storage.Exists(ctx, f)
 			if err != nil || !exists {
+				skipped++
 				continue
 			}
 		}
 		if req.State != nil && req.State.CheckCache(req.Action.ID, f.Path) {
+			skipped++
 			continue
 		}
 		meta, media, err := req.Deps.Media.RecognizeByPath(ctx, f.Path)
@@ -2149,10 +2275,14 @@ func (scrapeFileAction) Execute(ctx context.Context, req ActionRequest) ActionRe
 		}
 	}
 	hasErr := len(scraped) == 0 && failed > 0
+	scrapeMsg := fmt.Sprintf("成功刮削 %d 个文件，失败 %d 个", len(scraped), failed)
+	if skipped > 0 {
+		scrapeMsg = fmt.Sprintf("%s，跳过 %d 个", scrapeMsg, skipped)
+	}
 	return ActionResult{
 		Success: !hasErr,
 		Done:    true,
-		Message: fmt.Sprintf("成功刮削 %d 个文件，失败 %d 个", len(scraped), failed),
+		Message: scrapeMsg,
 		Context: ac,
 		Outputs: map[string]any{"fileitems": scraped},
 	}
@@ -2175,33 +2305,39 @@ const EventWorkflowExecution domain.EventType = "workflow.execution"
 
 func (sendEventAction) Execute(ctx context.Context, req ActionRequest) ActionResult {
 	ac := ensureActionCtx(req.Context)
-	if req.Deps != nil && req.Deps.EventPublisher != nil {
-		ev, err := req.Deps.EventPublisher.DispatchChain(ctx, EventWorkflowExecution, ac)
-		if err != nil {
-			return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("派发工作流事件失败: %v", err), Context: ac}
+	if req.Deps == nil || req.Deps.EventPublisher == nil {
+		return ActionResult{
+			Success: true,
+			Done:    true,
+			Message: "事件总线未装配，跳过发送事件",
+			Context: ac,
 		}
-		if ev != nil && ev.Blocked {
-			reason := ev.Reason
-			if reason == "" {
-				reason = "工作流事件被拦截"
-			}
-			return ActionResult{Success: false, Done: true, Message: reason, Context: ac}
-		}
-		if ev != nil && ev.ModifiedPayload != nil {
-			if updated, ok := ev.ModifiedPayload.(*ActionContext); ok && updated != nil {
-				ac = updated
-			}
-		}
-		req.Deps.EventPublisher.Publish(ctx, EventWorkflowExecution, map[string]any{
-			"workflow_id": req.WorkflowID,
-			"action_id":   req.Action.ID,
-			"progress":    ac.Progress,
-		})
 	}
+	ev, err := req.Deps.EventPublisher.DispatchChain(ctx, EventWorkflowExecution, ac)
+	if err != nil {
+		return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("派发工作流事件失败: %v", err), Context: ac}
+	}
+	if ev != nil && ev.Blocked {
+		reason := ev.Reason
+		if reason == "" {
+			reason = "工作流事件被拦截"
+		}
+		return ActionResult{Success: false, Done: true, Message: reason, Context: ac}
+	}
+	if ev != nil && ev.ModifiedPayload != nil {
+		if updated, ok := ev.ModifiedPayload.(*ActionContext); ok && updated != nil {
+			ac = updated
+		}
+	}
+	req.Deps.EventPublisher.Publish(ctx, EventWorkflowExecution, map[string]any{
+		"workflow_id": req.WorkflowID,
+		"action_id":   req.Action.ID,
+		"progress":    ac.Progress,
+	})
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: "工作流事件已发送",
+		Message: "工作流事件已发送（workflow.execution）",
 		Context: ac,
 	}
 }
@@ -2244,28 +2380,42 @@ func (sendMessageAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	}
 	msgText := sb.String()
 
-	if req.Deps != nil && req.Deps.Notifier != nil {
-		link := req.Deps.WorkflowLink
-		if link == "" {
-			link = "#/workflow"
+	if req.Deps == nil || req.Deps.Notifier == nil {
+		return ActionResult{
+			Success: true,
+			Done:    true,
+			Message: "通知服务未装配，跳过发送消息",
+			Context: ac,
 		}
-		for _, ch := range clients {
-			if _, err := req.Deps.Notifier.Send(ctx, domain.NotificationMessage{
-				Channel: ch,
-				MType:   "工作流",
-				Title:   "【工作流执行结果】",
-				Text:    msgText,
-				UserID:  userID,
-				Link:    link,
-			}); err != nil {
-				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("发送通知失败: %v", err), Context: ac}
-			}
+	}
+	link := req.Deps.WorkflowLink
+	if link == "" {
+		link = "#/workflow"
+	}
+	var namedChannels []string
+	for _, ch := range clients {
+		if _, err := req.Deps.Notifier.Send(ctx, domain.NotificationMessage{
+			Channel: ch,
+			MType:   "工作流",
+			Title:   "【工作流执行结果】",
+			Text:    msgText,
+			UserID:  userID,
+			Link:    link,
+		}); err != nil {
+			return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("发送通知失败: %v", err), Context: ac}
 		}
+		if trimmed := strings.TrimSpace(ch); trimmed != "" {
+			namedChannels = append(namedChannels, trimmed)
+		}
+	}
+	notifyMsg := fmt.Sprintf("已发送工作流通知（%d 个渠道）", len(clients))
+	if len(namedChannels) > 0 {
+		notifyMsg = fmt.Sprintf("已发送工作流通知（渠道：%s）", strings.Join(namedChannels, ", "))
 	}
 	return ActionResult{
 		Success: true,
 		Done:    true,
-		Message: "工作流消息已发送",
+		Message: notifyMsg,
 		Context: ac,
 	}
 }
@@ -2309,6 +2459,7 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 
 	var transferred []FileItem
 	failed := 0
+	skipped := 0
 
 	if source == "downloads" {
 		for _, dl := range ac.Downloads {
@@ -2316,9 +2467,11 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 			}
 			if !dl.Completed || strings.TrimSpace(dl.Path) == "" {
+				skipped++
 				continue
 			}
 			if req.State != nil && req.State.CheckCache(req.Action.ID, dl.DownloadID) {
+				skipped++
 				continue
 			}
 			var fi *FileItem
@@ -2326,12 +2479,14 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				var err error
 				fi, err = req.Deps.Storage.GetFileItem(ctx, "local", dl.Path)
 				if err != nil || fi == nil {
+					skipped++
 					continue
 				}
 			} else {
 				fi = &FileItem{Storage: "local", Path: dl.Path, Name: path.Base(dl.Path)}
 			}
 			if done, _ := req.Deps.Transfer.IsTransferred(ctx, fi.Path, fi.Storage); done {
+				skipped++
 				continue
 			}
 			if err := req.Deps.Transfer.Transfer(ctx, *fi); err != nil {
@@ -2353,14 +2508,17 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 			}
 			if strings.TrimSpace(fi.Path) == "" {
+				skipped++
 				remaining = append(remaining, fi)
 				continue
 			}
 			if req.State != nil && req.State.CheckCache(req.Action.ID, fi.Path) {
+				skipped++
 				remaining = append(remaining, fi)
 				continue
 			}
 			if done, _ := req.Deps.Transfer.IsTransferred(ctx, fi.Path, fi.Storage); done {
+				skipped++
 				remaining = append(remaining, fi)
 				continue
 			}
@@ -2378,13 +2536,29 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 	}
 
 	hasErr := len(transferred) == 0 && failed > 0
+	transferMsg := fmt.Sprintf("整理文件（来源：%s）：成功 %d 个，失败 %d 个", source, len(transferred), failed)
+	if skipped > 0 {
+		transferMsg = fmt.Sprintf("%s，跳过 %d 个", transferMsg, skipped)
+	}
 	return ActionResult{
 		Success: !hasErr,
 		Done:    true,
-		Message: fmt.Sprintf("整理成功 %d 个文件，失败 %d 个", len(transferred), failed),
+		Message: transferMsg,
 		Context: ac,
 		Outputs: map[string]any{"fileitems": transferred},
 	}
+}
+
+// redactURLForLog 剥离 URL 中的 query 参数与用户信息，防止 passkey/rsskey/token 泄露到工作流日志中。
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // ==================== 辅助参数提取函数 ====================

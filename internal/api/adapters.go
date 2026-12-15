@@ -560,20 +560,51 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 			snap.UploadSpeed = float64(st.UploadSpeed)
 		}
 		if items, err := drv.ListTorrents(ctx, downloader.ListFilter{}); err == nil {
+			var trackerMsgs map[string]string
+			if msgFetcher, ok := drv.(interface {
+				FetchTrackerMessages(context.Context, []string) map[string]string
+			}); ok {
+				var missingTrackerHashes []string
+				for _, t := range items {
+					if strings.TrimSpace(t.Tracker) == "" && strings.TrimSpace(t.TrackerMsg) == "" {
+						missingTrackerHashes = append(missingTrackerHashes, t.Hash)
+					}
+				}
+				if len(missingTrackerHashes) > 0 {
+					tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					trackerMsgs = msgFetcher.FetchTrackerMessages(tCtx, missingTrackerHashes)
+					cancel()
+				}
+			}
 			torrents := make([]map[string]any, 0, len(items))
 			for _, t := range items {
+				trackerMsg := strings.TrimSpace(t.TrackerMsg)
+				if trackerMsg == "" && len(trackerMsgs) > 0 {
+					trackerMsg = trackerMsgs[t.Hash]
+				}
+				state := t.State
+				if strings.EqualFold(strings.TrimSpace(t.RawState), "stalledUP") {
+					state = "stalled"
+				}
 				torrents = append(torrents, map[string]any{
-					"hash":         t.Hash,
-					"name":         t.Name,
-					"size":         t.Size,
-					"progress":     t.Progress,
-					"ratio":        t.Ratio,
-					"state":        t.State,
-					"save_path":    t.SavePath,
-					"content_path": t.ContentPath,
-					"tags":         t.Tags,
-					"category":     t.Category,
-					"added_on":     t.AddedOn,
+					"hash":          t.Hash,
+					"name":          t.Name,
+					"size":          t.Size,
+					"progress":      t.Progress,
+					"ratio":         t.Ratio,
+					"state":         state,
+					"save_path":     t.SavePath,
+					"content_path":  t.ContentPath,
+					"tags":          t.Tags,
+					"category":      t.Category,
+					"added_on":      t.AddedOn,
+					"completion_on": t.CompletionOn,
+					"seeding_time":  t.SeedingTime,
+					"upspeed":       t.UploadSpeed,
+					"dlspeed":       t.DownloadSpeed,
+					"tracker":       t.Tracker,
+					"tracker_msg":   trackerMsg,
+					"error_string":  t.ErrorString,
 				})
 			}
 			snap.Torrents = torrents
@@ -870,10 +901,11 @@ func (a *pluginEmbyUserAdapter) DeleteEmbyUser(ctx context.Context, server, user
 }
 
 type pluginSubscribeAdapter struct {
-	mu    sync.RWMutex
-	db    *db.DB
-	chain *chain.SubscribeChain
-	repo  *chain.DBSubscribeRepository
+	mu         sync.RWMutex
+	db         *db.DB
+	chain      *chain.SubscribeChain
+	repo       *chain.DBSubscribeRepository
+	libChecker chain.LibraryChecker
 }
 
 // BindPluginSubscribeChain 在 SubscribeChain 完成构造后延迟绑定至插件宿主能力集合。
@@ -901,10 +933,33 @@ func (a *pluginSubscribeAdapter) ListSubscribes(ctx context.Context, username st
 		se := s.Season
 		tot := s.TotalEpisode
 		lack := s.LackEpisode
+		epGroup := ""
+		if s.EpisodeGroup != nil {
+			epGroup = *s.EpisodeGroup
+		}
 		out = append(out, pluginsdk.SubscribeItem{
-			ID: s.ID, Name: s.Name, Year: s.Year, Type: string(s.Type),
-			Season: &se, State: s.State, TotalEpisode: &tot, LackEpisode: &lack,
-			LastUpdate: s.LastUpdate, Username: s.Username,
+			ID:                  s.ID,
+			Name:                s.Name,
+			Year:                s.Year,
+			Type:                string(s.Type),
+			TMDBID:              s.TMDBID,
+			DoubanID:            s.DoubanID,
+			BangumiID:           s.BangumiID,
+			Season:              &se,
+			EpisodeGroup:        epGroup,
+			Poster:              s.Poster,
+			Vote:                s.Vote,
+			State:               s.State,
+			TotalEpisode:        &tot,
+			LackEpisode:         &lack,
+			BestVersion:         s.BestVersion,
+			BestVersionFull:     s.BestVersionFull,
+			ReplaceOldOnUpgrade: s.ReplaceOldOnUpgrade,
+			HoldForBestVersion:  s.HoldForBestVersion,
+			UserNote:            s.UserNote,
+			Date:                s.Date,
+			LastUpdate:          s.LastUpdate,
+			Username:            s.Username,
 		})
 	}
 	return out, nil
@@ -918,17 +973,28 @@ func (a *pluginSubscribeAdapter) UserHasSubscribe(ctx context.Context, req plugi
 	if err != nil {
 		return false, err
 	}
+	reqType := domain.NormalizeMediaType(req.Type)
 	for _, s := range list {
 		if req.Username != "" && s.Username != req.Username {
 			continue
 		}
+		if reqType != "" && reqType != domain.MediaTypeUnknown && s.Type != reqType {
+			continue
+		}
 		if req.TMDBID != nil && *req.TMDBID > 0 && s.TMDBID == *req.TMDBID {
-			if req.Season == nil || s.Season == *req.Season {
+			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
+				return true, nil
+			}
+		}
+		if strings.TrimSpace(req.DoubanID) != "" && strings.TrimSpace(s.DoubanID) == strings.TrimSpace(req.DoubanID) {
+			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
 				return true, nil
 			}
 		}
 		if req.BangumiID != nil && *req.BangumiID > 0 && s.BangumiID == *req.BangumiID {
-			return true, nil
+			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -937,6 +1003,7 @@ func (a *pluginSubscribeAdapter) UserHasSubscribe(ctx context.Context, req plugi
 func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
 	a.mu.RLock()
 	sc := a.chain
+	libChk := a.libChecker
 	a.mu.RUnlock()
 	if sc == nil {
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: "订阅链未初始化"}, nil
@@ -947,16 +1014,46 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		epGroup = &g
 	}
 	rec := &chain.SubscribeRecord{
-		Name:         req.Title,
-		Year:         req.Year,
-		Type:         domain.NormalizeMediaType(req.Type),
-		Username:     req.Username,
-		BestVersion:  req.BestVersion != 0,
-		EpisodeGroup: epGroup,
-		State:        chain.SubscribeStateNew,
+		Name:                req.Title,
+		Year:                req.Year,
+		Type:                domain.NormalizeMediaType(req.Type),
+		Keyword:             strings.TrimSpace(req.Keyword),
+		IMDBID:              strings.TrimSpace(req.IMDBID),
+		DoubanID:            strings.TrimSpace(req.DoubanID),
+		Poster:              strings.TrimSpace(req.Poster),
+		Backdrop:            strings.TrimSpace(req.Backdrop),
+		Description:         strings.TrimSpace(req.Description),
+		Username:            req.Username,
+		Sites:               append([]int64(nil), req.Sites...),
+		FilterGroups:        append([]string(nil), req.FilterGroups...),
+		Downloader:          strings.TrimSpace(req.Downloader),
+		SavePath:            strings.TrimSpace(req.SavePath),
+		TargetStorage:       strings.TrimSpace(req.TargetStorage),
+		Quality:             strings.TrimSpace(req.Quality),
+		Resolution:          strings.TrimSpace(req.Resolution),
+		Effect:              strings.TrimSpace(req.Effect),
+		ReleaseGroup:        strings.TrimSpace(req.ReleaseGroup),
+		Include:             strings.TrimSpace(req.Include),
+		Exclude:             strings.TrimSpace(req.Exclude),
+		CustomWords:         strings.TrimSpace(req.CustomWords),
+		BestVersion:         req.BestVersion != 0,
+		BestVersionFull:     req.BestVersionFull,
+		HoldForBestVersion:  req.HoldForBestVersion,
+		ReplaceOldOnUpgrade: req.ReplaceOldOnUpgrade,
+		SearchIMDBID:        req.SearchIMDBID,
+		SkipLibraryCheck:    req.SkipLibraryCheck,
+		UserNote:            strings.TrimSpace(req.UserNote),
+		EpisodeGroup:        epGroup,
+		State:               chain.SubscribeStateNew,
 	}
 	if req.TMDBID != nil {
 		rec.TMDBID = *req.TMDBID
+	}
+	if req.BangumiID != nil {
+		rec.BangumiID = *req.BangumiID
+	}
+	if req.Vote != nil {
+		rec.Vote = *req.Vote
 	}
 	if req.Season != nil {
 		rec.Season = *req.Season
@@ -964,11 +1061,106 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	if req.TotalEpisode != nil {
 		rec.TotalEpisode = *req.TotalEpisode
 	}
+	if req.StartEpisode != nil {
+		rec.StartEpisode = *req.StartEpisode
+	}
+	// 宿主侧二次入库防重兜底：当调用方未显式放行 ExistOK/SkipLibraryCheck 时，拦截媒体库已完整存在的影视
+	if !req.ExistOK && !req.SkipLibraryCheck && libChk != nil {
+		if pres, perr := libChk.CheckLibraryPresence(ctx, rec); perr == nil {
+			if rec.Type == domain.MediaTypeMovie && pres.MovieExists {
+				return &pluginsdk.AddSubscribeResponse{Success: false, Message: "该电影已在媒体库中，已跳过重复订阅"}, nil
+			}
+			if rec.Type == domain.MediaTypeTV && rec.TotalEpisode > 0 {
+				targetSeason := rec.Season
+				if targetSeason <= 0 {
+					targetSeason = 1
+				}
+				eps := pres.SeasonEpisodes[targetSeason]
+				if len(eps) >= rec.TotalEpisode {
+					epSet := make(map[int]bool, len(eps))
+					for _, e := range eps {
+						epSet[e] = true
+					}
+					allCovered := true
+					for ep := 1; ep <= rec.TotalEpisode; ep++ {
+						if !epSet[ep] {
+							allCovered = false
+							break
+						}
+					}
+					if allCovered {
+						return &pluginsdk.AddSubscribeResponse{
+							Success: false,
+							Message: fmt.Sprintf("该剧集第 %d 季已在媒体库完整存在（%d/%d 集），已跳过重复订阅", targetSeason, len(eps), rec.TotalEpisode),
+						}, nil
+					}
+				}
+			}
+		}
+	}
 	id, err := sc.AddSubscribe(ctx, rec, req.SkipIntercept, req.SkipIntercept)
 	if err != nil {
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: err.Error()}, nil
 	}
 	return &pluginsdk.AddSubscribeResponse{Success: true, SubscribeID: id}, nil
+}
+
+func (a *pluginSubscribeAdapter) SetSubscribeState(ctx context.Context, req pluginsdk.SetSubscribeStateRequest) (*pluginsdk.SetSubscribeStateResponse, error) {
+	if a.repo == nil {
+		return &pluginsdk.SetSubscribeStateResponse{}, nil
+	}
+	targetState := chain.NormalizeSubscribeState(req.State)
+	if targetState != chain.SubscribeStateRunning && targetState != chain.SubscribeStatePaused {
+		return nil, fmt.Errorf("不支持的订阅状态: %s", req.State)
+	}
+	res := &pluginsdk.SetSubscribeStateResponse{}
+	for _, id := range req.IDs {
+		if id <= 0 {
+			continue
+		}
+		sub, err := a.repo.GetSubscribe(ctx, id)
+		if err != nil || sub == nil {
+			if res.FailedIDs == nil {
+				res.FailedIDs = make(map[int64]string)
+			}
+			res.FailedIDs[id] = "订阅不存在"
+			continue
+		}
+		sub.State = targetState
+		if err := a.repo.SaveSubscribe(ctx, sub); err != nil {
+			if res.FailedIDs == nil {
+				res.FailedIDs = make(map[int64]string)
+			}
+			res.FailedIDs[id] = err.Error()
+			continue
+		}
+		res.UpdatedIDs = append(res.UpdatedIDs, id)
+	}
+	return res, nil
+}
+
+func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int64) (*pluginsdk.RemoveSubscribesResponse, error) {
+	a.mu.RLock()
+	sc := a.chain
+	a.mu.RUnlock()
+	res := &pluginsdk.RemoveSubscribesResponse{}
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if sc != nil {
+			sc.ReleaseLeasesBySubscribeID(id)
+		}
+		if err := a.db.DeleteSubscribeByID(ctx, id); err != nil {
+			if res.FailedIDs == nil {
+				res.FailedIDs = make(map[int64]string)
+			}
+			res.FailedIDs[id] = err.Error()
+			continue
+		}
+		res.DeletedIDs = append(res.DeletedIDs, id)
+	}
+	return res, nil
 }
 
 func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pluginsdk.AddSubscribeRequest) error {

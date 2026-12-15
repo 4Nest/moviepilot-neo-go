@@ -28,16 +28,38 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
   }
 
   if (
-    scope === 'cloud115' ||
+    combined.includes('u139') ||
+    combined.includes('cloud139') ||
+    combined.includes('移动云盘') ||
+    combined.includes('yun.139')
+  ) {
+    return {
+      title: '移动云盘（u139）授权或接口调用异常，请检查云盘凭据有效期与连接状态。',
+      actionLabel: '检查移动云盘',
+      to: '/cloud?tab=cloud139',
+    }
+  }
+
+  if (
     combined.includes('115') ||
     combined.includes('refresh_token') ||
     combined.includes('pick_code') ||
-    combined.includes('40140137')
+    combined.includes('40140137') ||
+    combined.includes('cloudguard') ||
+    combined.includes('lifeevent')
   ) {
     return {
       title: '115 网盘授权或风控状态异常，请检查 OpenAPI / Cookie 通道状态并确认风控冷却。',
       actionLabel: '检查 115 通道',
       to: '/cloud?tab=cloud115',
+    }
+  }
+
+  if (scope === 'cloud115' || scope === 'cloud139') {
+    return {
+      title: '云盘通道授权、同步或风控状态异常，请检查 115 / 移动云盘连接状态与 STRM 配置。',
+      actionLabel: '检查云盘工作台',
+      to: '/cloud',
     }
   }
 

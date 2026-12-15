@@ -43,6 +43,7 @@ import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { EpisodeGroup, MediaItem, MediaSeason, PersonItem, SubscribeItem } from '@/lib/api/types'
 import { SearchSiteDialog, loadStoredSearchSelection } from '@/features/search/SearchSiteDialog'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
 import {
   type ExtendedMediaItem,
   MediaRail,
@@ -462,6 +463,8 @@ export default function MediaDetailPage() {
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const [seasonDialogTarget, setSeasonDialogTarget] = useState<{ media: MediaItem; season?: number } | null>(null)
+  const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
+  const { quickSubscribeMovie, quickSubscribing } = useQuickMovieSubscribe()
   const [searchSiteDialogOpen, setSearchSiteDialogOpen] = useState(false)
   const [pendingSearchArea, setPendingSearchArea] = useState<'title' | 'imdbid'>('title')
   const [pendingSearchSeason, setPendingSearchSeason] = useState<number | undefined>(undefined)
@@ -1087,11 +1090,16 @@ export default function MediaDetailPage() {
       })
       return
     }
-    setEditingSub(null)
-    setSubTarget({
+    const moviePayload: MediaItem = {
       ...media,
       type: '电影',
-    })
+    }
+    if (openEditAfterAdd) {
+      setEditingSub(null)
+      setSubTarget(moviePayload)
+    } else {
+      void quickSubscribeMovie(moviePayload)
+    }
   }
 
   const openCardSubscribe = (item: ExtendedMediaItem) => {
@@ -1101,9 +1109,11 @@ export default function MediaDetailPage() {
       setEditingSub(matched)
     } else if (normalizeMediaTypeText(item.type) === '电视剧') {
       setSeasonDialogTarget({ media: { ...item, type: '电视剧' } })
-    } else {
+    } else if (openEditAfterAdd) {
       setEditingSub(null)
       setSubTarget(item)
+    } else {
+      void quickSubscribeMovie(item)
     }
   }
 
@@ -1375,6 +1385,7 @@ export default function MediaDetailPage() {
             {/* 订阅 / 已订阅（悬停切换为中性「管理订阅」，避免误导成直接取消订阅） */}
             <button
               type="button"
+              disabled={!isSubscribed && !isTV && quickSubscribing}
               onClick={() => openSubscribe()}
               onMouseEnter={() => setHeroSubHover(true)}
               onMouseLeave={() => setHeroSubHover(false)}
@@ -1968,6 +1979,10 @@ export default function MediaDetailPage() {
           initialSeason={seasonDialogTarget.season}
           initialEpisodeGroup={selectedEpisodeGroup}
           subscribes={subscribesQ.data}
+          onOpenEdit={sub => {
+            setSubTarget(null)
+            setEditingSub(sub)
+          }}
         />
       )}
 

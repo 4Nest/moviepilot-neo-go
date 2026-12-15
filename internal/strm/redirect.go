@@ -3,6 +3,7 @@ package strm
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -119,6 +120,7 @@ func isHexSig16(s string) bool {
 
 // ParseRedirectPathSegments 解析路径前置参数格式的 /redirect 路由：
 //   - /redirect[/s/<storage>]/p/<pick_code>[/<sig16>][/<filename>]
+//   - /redirect[/s/<storage>]/f/<file_id>[/<sig16>][/<filename>]
 //   - /redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig16>][/<filename>]
 func ParseRedirectPathSegments(reqPath string) (storage, pickCode, shareCode, fileID, sig string, ok bool) {
 	trimmed := strings.TrimPrefix(reqPath, "/redirect")
@@ -146,6 +148,15 @@ func ParseRedirectPathSegments(reqPath string) (storage, pickCode, shareCode, fi
 			sig = segs[idx+2]
 		}
 		return storage, pickCode, "", "", sig, true
+	case "f":
+		if idx+1 >= len(segs) || strings.TrimSpace(segs[idx+1]) == "" {
+			return "", "", "", "", "", false
+		}
+		fileID = segs[idx+1]
+		if idx+2 < len(segs) && isHexSig16(segs[idx+2]) {
+			sig = segs[idx+2]
+		}
+		return storage, "", "", fileID, sig, true
 	case "share":
 		if idx+2 >= len(segs) || strings.TrimSpace(segs[idx+1]) == "" || strings.TrimSpace(segs[idx+2]) == "" {
 			return "", "", "", "", "", false
@@ -193,8 +204,9 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 支持清爽路径段格式（文件名在路径最末尾，零 query 尾巴）：
 	//   /redirect[/s/<storage>]/p/<pick_code>[/<sig16>]/<filename>
+	//   /redirect[/s/<storage>]/f/<file_id>[/<sig16>]/<filename>
 	//   /redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig16>]/<filename>
-	if pickCode == "" && shareCode == "" {
+	if pickCode == "" && shareCode == "" && fileID == "" {
 		pStorage, pPick, pShare, pFileID, pSig, matchedStructured := ParseRedirectPathSegments(r.URL.Path)
 		if matchedStructured {
 			if storage == "" && pStorage != "" {
@@ -218,8 +230,8 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		storage = h.DefaultSlug
 	}
 
-	// 支持 /redirect/<relpath> 路径段兜底（仅在未解析出结构化 pick_code/share_code 时）
-	if len(pathCands) == 0 && pickCode == "" && shareCode == "" {
+	// 支持 /redirect/<relpath> 路径段兜底（仅在未解析出结构化 pick_code/file_id/share_code 时）
+	if len(pathCands) == 0 && pickCode == "" && shareCode == "" && fileID == "" {
 		trimmed := strings.TrimPrefix(r.URL.Path, "/redirect")
 		trimmed = strings.TrimPrefix(trimmed, "/")
 		if trimmed != "" {
@@ -260,6 +272,13 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if pickCode != "" {
 			matchedRec, _ = h.Store.GetStrmByPickCode(r.Context(), storage, pickCode)
 		}
+		if matchedRec == nil && fileID != "" {
+			if rfStore, ok := h.Store.(interface {
+				GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
+			}); ok {
+				matchedRec, _ = rfStore.GetStrmByRemoteFileID(r.Context(), storage, fileID)
+			}
+		}
 		if matchedRec == nil {
 			for _, pCand := range pathCands {
 				if rec, _ := h.Store.GetStrmByRelPath(r.Context(), pCand); rec != nil {
@@ -293,7 +312,7 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resolvedCloudPath = pathCands[0]
 	}
 
-	if pickCode == "" && (shareCode == "" || fileID == "") && resolvedCloudPath == "" {
+	if pickCode == "" && fileID == "" && (shareCode == "" || fileID == "") && resolvedCloudPath == "" {
 		http.Error(w, ErrInvalidRedirectReq.Error(), http.StatusBadRequest)
 		return
 	}
@@ -306,7 +325,8 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ShareReceiveCode: receiveCode,
 		RemoteFileID:     fileID,
 		UserAgent:        r.Header.Get("User-Agent"),
-		ClientIP:         r.RemoteAddr,
+		ClientIP:         extractRedirectClientIP(r),
+		DeviceID:         extractRedirectDeviceID(r),
 		Priority:         domain.QoSP0Realtime,
 	})
 	if err != nil {
@@ -325,15 +345,67 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.Logger != nil {
 		h.Logger.DebugContext(r.Context(), "STRM 302 重定向成功",
 			"storage", storage, "pick_code", pickCode, "from_cache", link.FromCache,
+			"multi_playback_copy", link.MultiPlaybackCopy,
 			"span_ms", time.Since(startAt).Milliseconds())
 	}
 
 	if h.Health != nil && matchedRec != nil {
 		_, _ = h.Health.ReportOutcome(r.Context(), matchedRec.StrmPath, true)
 	}
+	if link.MultiPlaybackCopy {
+		w.Header().Set("X-MP-MultiPlayback", "COPY")
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", link.URL)
 	w.WriteHeader(http.StatusFound)
+}
+
+func extractRedirectClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	remoteHost := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = h
+	}
+	peerIP := net.ParseIP(strings.TrimSpace(remoteHost))
+	if peerIP != nil && (peerIP.IsLoopback() || peerIP.IsPrivate()) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if ip := net.ParseIP(cand); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() {
+					return ip.String()
+				}
+			}
+			if first := strings.TrimSpace(parts[0]); first != "" {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return strings.TrimSpace(remoteHost)
+}
+
+func extractRedirectDeviceID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, k := range []string{"DeviceId", "deviceId", "device_id", "X-Plex-Client-Identifier"} {
+		if v := strings.TrimSpace(r.URL.Query().Get(k)); v != "" {
+			return v
+		}
+	}
+	for _, h := range []string{"X-Emby-Device-Id", "X-Plex-Client-Identifier"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // ============================
@@ -348,6 +420,7 @@ type MemoryStore struct {
 	byStrmPath   map[string]*domain.StrmRecord
 	byRelPath    map[string]*domain.StrmRecord
 	byPickCode   map[string]*domain.StrmRecord
+	byFileID     map[string]*domain.StrmRecord
 	byTransferID map[int64]*domain.StrmRecord
 	mediaInfo    map[string]*domain.StrmMediaInfo
 	miByRelPath  map[string]*domain.StrmMediaInfo
@@ -358,6 +431,7 @@ func NewMemoryStore() *MemoryStore {
 		byStrmPath:   make(map[string]*domain.StrmRecord),
 		byRelPath:    make(map[string]*domain.StrmRecord),
 		byPickCode:   make(map[string]*domain.StrmRecord),
+		byFileID:     make(map[string]*domain.StrmRecord),
 		byTransferID: make(map[int64]*domain.StrmRecord),
 		mediaInfo:    make(map[string]*domain.StrmMediaInfo),
 		miByRelPath:  make(map[string]*domain.StrmMediaInfo),
@@ -389,6 +463,17 @@ func (s *MemoryStore) GetStrmByRelPath(_ context.Context, mediaRelPath string) (
 func (s *MemoryStore) GetStrmByPickCode(_ context.Context, storageSlug, pickCode string) (*domain.StrmRecord, error) {
 	s.mu.RLock()
 	r := s.byPickCode[storageSlug+":"+pickCode]
+	s.mu.RUnlock()
+	if r == nil {
+		return nil, nil
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (s *MemoryStore) GetStrmByRemoteFileID(_ context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error) {
+	s.mu.RLock()
+	r := s.byFileID[storageSlug+":"+remoteFileID]
 	s.mu.RUnlock()
 	if r == nil {
 		return nil, nil
@@ -434,6 +519,9 @@ func (s *MemoryStore) UpsertStrmRecord(_ context.Context, rec *domain.StrmRecord
 	if cp.PickCode != "" {
 		s.byPickCode[cp.StorageSlug+":"+cp.PickCode] = &cp
 	}
+	if cp.RemoteFileID != "" {
+		s.byFileID[cp.StorageSlug+":"+cp.RemoteFileID] = &cp
+	}
 	if cp.TransferID != nil {
 		s.byTransferID[*cp.TransferID] = &cp
 	}
@@ -448,6 +536,9 @@ func (s *MemoryStore) DeleteStrmByPath(_ context.Context, strmPath string) error
 		delete(s.byRelPath, old.MediaRelPath)
 		if old.PickCode != "" {
 			delete(s.byPickCode, old.StorageSlug+":"+old.PickCode)
+		}
+		if old.RemoteFileID != "" {
+			delete(s.byFileID, old.StorageSlug+":"+old.RemoteFileID)
 		}
 		if old.TransferID != nil {
 			delete(s.byTransferID, *old.TransferID)

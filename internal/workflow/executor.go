@@ -233,14 +233,15 @@ type ExecuteResult struct {
 
 // ExecuteOptions 配置 Executor 运行时行为。
 type ExecuteOptions struct {
-	Registry     *Registry
-	Deps         *ActionDeps
-	Locker       *RunLocker
-	OnStart      func()
+	Registry         *Registry
+	Deps             *ActionDeps
+	Locker           *RunLocker
+	OnStart          func()
 	StepCallback     StepCallback
 	ProgressCallback func(action Action, completed bool) // 轻量进度回调：无需深拷贝 ActionContext 与 ExecutionState
 	CancelToken      *CancelToken
-	FromBegin        bool // true 表示忽略旧 execution_state 从头执行，false 表示断点恢复
+	FromBegin        bool   // true 表示忽略旧 execution_state 从头执行，false 表示断点恢复
+	TriggerSource    string // 可选触发来源标记（manual/event/timer），缺省时自动从 Workflow 推断
 	Logger           *slog.Logger
 }
 
@@ -368,6 +369,14 @@ func ExecuteWorkflow(ctx context.Context, wf *Workflow, opts ExecuteOptions) Exe
 	return exec.run()
 }
 
+type nodeSkipLog struct {
+	nodeID     string
+	nodeLabel  string
+	actionType string
+	condition  string
+	reason     string
+}
+
 type dagExecutor struct {
 	wf               *Workflow
 	registry         *Registry
@@ -375,9 +384,10 @@ type dagExecutor struct {
 	stepCallback     StepCallback
 	progressCallback func(action Action, completed bool)
 	cancelToken      *CancelToken
-	stateAccess  *StateAccess
-	logger       *slog.Logger
-	fromBegin    bool
+	stateAccess      *StateAccess
+	logger           *slog.Logger
+	fromBegin        bool
+	triggerSource    string
 
 	actions       map[string]Action
 	actionOrder   []string
@@ -399,6 +409,8 @@ type dagExecutor struct {
 	flowFinished          map[string]struct{}
 	flowSatisfied         map[string]struct{}
 	flowFailed            map[string]struct{}
+	flowSkipDetail        map[string]string
+	pendingSkipLogs       []nodeSkipLog
 	queue                 []string
 	queuedSet             map[string]struct{}
 	activeConcurrencyKeys map[string]struct{}
@@ -542,6 +554,7 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 		stateAccess:           sa,
 		logger:                opts.Logger,
 		fromBegin:             opts.FromBegin,
+		triggerSource:         strings.TrimSpace(opts.TriggerSource),
 		actions:               actions,
 		actionOrder:           order,
 		flows:                 flows,
@@ -558,6 +571,7 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 		flowFinished:          make(map[string]struct{}),
 		flowSatisfied:         make(map[string]struct{}),
 		flowFailed:            make(map[string]struct{}),
+		flowSkipDetail:        make(map[string]string),
 		queuedSet:             make(map[string]struct{}),
 		activeConcurrencyKeys: make(map[string]struct{}),
 		success:               true,
@@ -567,12 +581,105 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 	return ex
 }
 
+func (e *dagExecutor) resolveTriggerSource() (trigger, eventType, label string) {
+	if e.ctx != nil && e.ctx.WorkflowContext != nil {
+		if rawEv, ok := e.ctx.WorkflowContext["event_type"]; ok {
+			if s := strings.TrimSpace(fmt.Sprint(rawEv)); s != "" && s != "<nil>" {
+				eventType = s
+			}
+		}
+	}
+	trigger = strings.ToLower(strings.TrimSpace(e.triggerSource))
+	if trigger == "" {
+		switch {
+		case eventType != "":
+			trigger = "event"
+		case strings.TrimSpace(e.wf.TriggerType) != "":
+			trigger = strings.ToLower(strings.TrimSpace(e.wf.TriggerType))
+			if trigger == "event" && eventType == "" {
+				eventType = strings.TrimSpace(e.wf.EventType)
+			}
+		case strings.TrimSpace(e.wf.EventType) != "":
+			trigger = "event"
+			eventType = strings.TrimSpace(e.wf.EventType)
+		case strings.TrimSpace(e.wf.Timer) != "":
+			trigger = "timer"
+		default:
+			trigger = "manual"
+		}
+	}
+	switch trigger {
+	case "manual":
+		label = "手动触发"
+	case "event":
+		if eventType != "" {
+			label = fmt.Sprintf("事件触发:%s", eventType)
+		} else {
+			label = "事件触发"
+		}
+	case "timer", "cron", "schedule":
+		label = "定时触发"
+	default:
+		label = trigger
+	}
+	return trigger, eventType, label
+}
+
+func (e *dagExecutor) takeSkipLogsLocked() []nodeSkipLog {
+	if len(e.pendingSkipLogs) == 0 {
+		return nil
+	}
+	out := make([]nodeSkipLog, len(e.pendingSkipLogs))
+	copy(out, e.pendingSkipLogs)
+	e.pendingSkipLogs = e.pendingSkipLogs[:0]
+	return out
+}
+
+func (e *dagExecutor) emitSkipLogs(runCtx context.Context, entries []nodeSkipLog) {
+	if e.logger == nil || len(entries) == 0 {
+		return
+	}
+	for _, entry := range entries {
+		msg := fmt.Sprintf("工作流[%s] 节点[%s]跳过：%s", e.wf.Name, entry.nodeLabel, entry.reason)
+		if entry.condition != "" && !strings.Contains(entry.reason, entry.condition) {
+			msg = fmt.Sprintf("工作流[%s] 节点[%s]跳过：%s（未满足条件：%s）", e.wf.Name, entry.nodeLabel, entry.reason, entry.condition)
+		}
+		attrs := []any{
+			"wf_id", e.wf.ID,
+			"wf_name", e.wf.Name,
+			"node_id", entry.nodeID,
+			"title", entry.nodeLabel,
+			"action_type", entry.actionType,
+			"reason", entry.reason,
+		}
+		if entry.condition != "" {
+			attrs = append(attrs, "condition", entry.condition)
+		}
+		e.logger.InfoContext(runCtx, msg, attrs...)
+	}
+}
+
 func (e *dagExecutor) run() ExecuteResult {
 	startAt := time.Now()
 	runCtx := e.cancelToken.Context()
 	if e.logger != nil {
-		e.logger.DebugContext(runCtx, fmt.Sprintf("开始执行工作流[%s]", e.wf.Name),
-			"wf_id", e.wf.ID, "wf_name", e.wf.Name, "nodes", len(e.actions), "from_begin", e.fromBegin)
+		trigger, eventType, triggerLabel := e.resolveTriggerSource()
+		startAttrs := []any{
+			"wf_id", e.wf.ID,
+			"wf_name", e.wf.Name,
+			"trigger", trigger,
+			"nodes", len(e.actions),
+			"from_begin", e.fromBegin,
+		}
+		if eventType != "" {
+			startAttrs = append(startAttrs, "event_type", eventType)
+		}
+		startMsg := fmt.Sprintf("工作流[%s]开始执行（%s，共 %d 个节点）", e.wf.Name, triggerLabel, len(e.actions))
+		if trigger == "timer" || trigger == "cron" || trigger == "schedule" {
+			e.logger.DebugContext(runCtx, startMsg, startAttrs...)
+		} else {
+			e.logger.InfoContext(runCtx, startMsg, startAttrs...)
+		}
 	}
 
 	// 1. Kahn 拓扑环路检测
@@ -613,7 +720,9 @@ func (e *dagExecutor) run() ExecuteResult {
 			e.enqueueNodeLocked(id)
 		}
 	}
+	initSkipLogs := e.takeSkipLogsLocked()
 	e.mu.Unlock()
+	e.emitSkipLogs(runCtx, initSkipLogs)
 
 	// 监听取消令牌以即时唤醒调度等待
 	doneWatch := make(chan struct{})
@@ -726,13 +835,17 @@ func (e *dagExecutor) buildResult() ExecuteResult {
 	if !ok && err == nil && e.errMsg != "" {
 		err = errors.New(e.errMsg)
 	}
+	ctxCopy := cloneViaJSON(e.ctx)
+	CompactContextForPersistence(ctxCopy)
+	stateCopy := e.buildExecutionStateLocked()
+	CompactExecutionStateForPersistence(stateCopy)
 	return ExecuteResult{
 		Success:        ok,
 		Stopped:        e.stopped,
 		ErrMsg:         e.errMsg,
 		Err:            err,
-		Context:        cloneViaJSON(e.ctx),
-		ExecutionState: e.buildExecutionStateLocked(),
+		Context:        ctxCopy,
+		ExecutionState: stateCopy,
 	}
 }
 
@@ -890,6 +1003,7 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 		}
 		e.runningTasks--
 		e.updateRuntimeStateLocked()
+		skipLogs := e.takeSkipLogsLocked()
 		e.cond.Broadcast()
 		e.mu.Unlock()
 		if e.logger != nil {
@@ -899,15 +1013,31 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 				nodeLabel = action.ID
 			}
 			if logFailMsg != "" {
-				e.logger.WarnContext(runCtx, fmt.Sprintf("工作流[%s]节点[%s]执行失败", e.wf.Name, nodeLabel),
+				e.logger.WarnContext(runCtx, fmt.Sprintf("工作流[%s]节点[%s]执行失败：%s", e.wf.Name, nodeLabel, logFailMsg),
 					"wf_id", e.wf.ID, "wf_name", e.wf.Name, "node_id", action.ID, "title", nodeLabel,
-					"action", action.Type, "attempts", logAttempts, "fail_policy", logFailPolicy,
+					"action_type", action.Type, "action", action.Type, "attempts", logAttempts, "fail_policy", logFailPolicy,
 					"span_ms", nodeElapsedMs, "error", logFailMsg)
 			} else if res.Success {
-				e.logger.DebugContext(runCtx, fmt.Sprintf("工作流[%s]节点[%s]执行成功", e.wf.Name, nodeLabel),
-					"wf_id", e.wf.ID, "node_id", action.ID, "title", nodeLabel,
-					"action", action.Type, "attempts", logAttempts, "span_ms", nodeElapsedMs)
+				msgSummary := strings.TrimSpace(res.Message)
+				logMsg := fmt.Sprintf("工作流[%s] 节点[%s]完成", e.wf.Name, nodeLabel)
+				if msgSummary != "" {
+					logMsg = fmt.Sprintf("工作流[%s] 节点[%s]完成：%s", e.wf.Name, nodeLabel, msgSummary)
+				}
+				nodeAttrs := []any{
+					"wf_id", e.wf.ID,
+					"wf_name", e.wf.Name,
+					"node_id", action.ID,
+					"title", nodeLabel,
+					"action_type", action.Type,
+					"attempts", logAttempts,
+					"span_ms", nodeElapsedMs,
+				}
+				if msgSummary != "" {
+					nodeAttrs = append(nodeAttrs, "summary", msgSummary)
+				}
+				e.logger.InfoContext(runCtx, logMsg, nodeAttrs...)
 			}
+			e.emitSkipLogs(runCtx, skipLogs)
 		}
 		if shouldCallback {
 			if e.progressCallback != nil {
@@ -1040,8 +1170,9 @@ func (e *dagExecutor) enqueueNodeLocked(nodeID string) {
 	e.setNodeStateLocked(nodeID, "queued", "")
 }
 
-func (e *dagExecutor) skipNodeLocked(nodeID, reason string) {
-	if _, exists := e.actions[nodeID]; !exists {
+func (e *dagExecutor) skipNodeLocked(nodeID, reason, condition string) {
+	act, exists := e.actions[nodeID]
+	if !exists {
 		return
 	}
 	state := e.nodeStates[nodeID]
@@ -1053,9 +1184,20 @@ func (e *dagExecutor) skipNodeLocked(nodeID, reason string) {
 	e.updateProgressLocked()
 	e.setNodeStateLocked(nodeID, "skipped", reason)
 	e.ctx.ExecuteHistory = append(e.ctx.ExecuteHistory, ActionExecution{
-		Action:  e.actions[nodeID].Name,
+		Action:  act.Name,
 		Result:  true,
 		Message: reason,
+	})
+	nodeLabel := act.Name
+	if nodeLabel == "" {
+		nodeLabel = nodeID
+	}
+	e.pendingSkipLogs = append(e.pendingSkipLogs, nodeSkipLog{
+		nodeID:     nodeID,
+		nodeLabel:  nodeLabel,
+		actionType: act.Type,
+		condition:  strings.TrimSpace(condition),
+		reason:     reason,
 	})
 	e.releaseSuccessorsLocked(nodeID, false)
 }
@@ -1071,9 +1213,10 @@ func (e *dagExecutor) releaseSuccessorsLocked(sourceID string, sourceSuccess boo
 		if _, done := e.flowFinished[fkey]; done {
 			continue
 		}
+		condExpr := strings.TrimSpace(getFlowCondition(flow))
 		condMatched := false
+		skipDetail := ""
 		if sourceSuccess {
-			condExpr := getFlowCondition(flow)
 			ok, err := EvaluateCondition(condExpr, e.ctx)
 			if err != nil {
 				e.success = false
@@ -1086,20 +1229,72 @@ func (e *dagExecutor) releaseSuccessorsLocked(sourceID string, sourceSuccess boo
 			if branchPolicy == "exclusive" && condMatched {
 				if matchedExclusive != "" {
 					condMatched = false
+					if condExpr != "" {
+						skipDetail = fmt.Sprintf("排他分支已命中其他边（条件：%s）", condExpr)
+					} else {
+						skipDetail = "排他分支已命中其他边"
+					}
 				} else {
 					matchedExclusive = fkey
 				}
+			} else if !condMatched {
+				if condExpr != "" {
+					skipDetail = condExpr
+				} else {
+					skipDetail = "条件表达式未命中"
+				}
+			}
+		} else {
+			srcName := e.actions[sourceID].Name
+			if srcName == "" {
+				srcName = sourceID
+			}
+			switch e.nodeStates[sourceID] {
+			case "failed":
+				skipDetail = fmt.Sprintf("上游节点[%s]执行失败", srcName)
+			case "skipped":
+				skipDetail = fmt.Sprintf("上游节点[%s]已跳过", srcName)
+			default:
+				skipDetail = fmt.Sprintf("上游节点[%s]未成功", srcName)
 			}
 		}
 		e.flowFinished[fkey] = struct{}{}
 		if sourceSuccess && condMatched {
 			e.flowSatisfied[fkey] = struct{}{}
+		} else if skipDetail != "" {
+			e.flowSkipDetail[fkey] = skipDetail
 		}
 		if !sourceSuccess && e.nodeStates[sourceID] == "failed" {
 			e.flowFailed[fkey] = struct{}{}
 		}
 		e.evaluateTargetStateLocked(flow.Target)
 	}
+}
+
+func (e *dagExecutor) collectUnmatchedConditionSummaryLocked(inIndices []int) string {
+	var parts []string
+	seen := make(map[string]struct{}, len(inIndices))
+	for _, fIdx := range inIndices {
+		fkey := e.flowKeys[fIdx]
+		if _, ok := e.flowSatisfied[fkey]; ok {
+			continue
+		}
+		detail := strings.TrimSpace(e.flowSkipDetail[fkey])
+		if detail == "" {
+			if condExpr := strings.TrimSpace(getFlowCondition(e.flows[fIdx])); condExpr != "" {
+				detail = condExpr
+			}
+		}
+		if detail == "" {
+			continue
+		}
+		if _, dup := seen[detail]; dup {
+			continue
+		}
+		seen[detail] = struct{}{}
+		parts = append(parts, detail)
+	}
+	return strings.Join(parts, "；")
 }
 
 func (e *dagExecutor) evaluateTargetStateLocked(targetID string) {
@@ -1134,17 +1329,17 @@ func (e *dagExecutor) evaluateTargetStateLocked(targetID string) {
 	switch joinPolicy {
 	case "fail_fast":
 		if failed > 0 {
-			e.skipNodeLocked(targetID, "上游失败触发 fail_fast，已取消后续节点")
+			e.skipNodeLocked(targetID, "上游失败触发 fail_fast，已取消后续节点", e.collectUnmatchedConditionSummaryLocked(inIndices))
 		} else if finished == total && satisfied == total {
 			e.enqueueNodeLocked(targetID)
 		} else if finished == total {
-			e.skipNodeLocked(targetID, "上游条件未全部满足，已跳过")
+			e.skipNodeLocked(targetID, "上游条件未全部满足，已跳过", e.collectUnmatchedConditionSummaryLocked(inIndices))
 		}
 	case "any_success":
 		if satisfied > 0 {
 			e.enqueueNodeLocked(targetID)
 		} else if finished == total {
-			e.skipNodeLocked(targetID, "所有上游条件均未满足，已跳过")
+			e.skipNodeLocked(targetID, "所有上游条件均未满足，已跳过", e.collectUnmatchedConditionSummaryLocked(inIndices))
 		}
 	case "all_done":
 		if finished == total {
@@ -1157,7 +1352,7 @@ func (e *dagExecutor) evaluateTargetStateLocked(targetID string) {
 		if satisfied == total {
 			e.enqueueNodeLocked(targetID)
 		} else {
-			e.skipNodeLocked(targetID, "上游条件未全部满足，已跳过")
+			e.skipNodeLocked(targetID, "上游条件未全部满足，已跳过", e.collectUnmatchedConditionSummaryLocked(inIndices))
 		}
 	default:
 		e.success = false
@@ -1266,7 +1461,7 @@ func (e *dagExecutor) buildActionRuntimeLocked(action Action) map[string]any {
 	lightRT := make(map[string]any, 8)
 	for k, v := range e.ctx.RuntimeState {
 		switch k {
-		case "current_action_runtime", "last_outputs":
+		case "current_action_runtime", "last_outputs", "last_filter_traces":
 			continue
 		default:
 			lightRT[k] = v
@@ -1300,7 +1495,7 @@ func (e *dagExecutor) mergeContextPartitionsLocked(rc *ActionContext) {
 		e.ctx.WorkflowContext[k] = v
 	}
 	for k, v := range rc.RuntimeState {
-		if k == "node_states" || k == "attempts" || k == "errors" || k == "progress" || k == "finished_actions" || k == "running_tasks" || k == "current_action_runtime" || k == "last_outputs" {
+		if k == "node_states" || k == "attempts" || k == "errors" || k == "progress" || k == "finished_actions" || k == "running_tasks" || k == "current_action_runtime" || k == "last_outputs" || k == "last_filter_traces" {
 			continue
 		}
 		e.ctx.RuntimeState[k] = v

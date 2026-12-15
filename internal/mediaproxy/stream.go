@@ -118,7 +118,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	}
 
 	// 非 STRM 或无法解析为云盘文件 -> 透明透传给上游 Emby/Jellyfin（如本地直盘视频或 LiveTV）
-	if !resolved || (pickCode == "" && (shareCode == "" || remoteFileID == "") && cloudPath == "") {
+	if !resolved || (pickCode == "" && remoteFileID == "" && cloudPath == "") {
 		if p.cfg.Logger != nil && fallbackErr != "" {
 			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 302 令牌或媒体信息解析失败，已回源降级透传至上游媒体服",
 				"item_id", itemID, "reason", "fallback_upstream", "error", fallbackErr)
@@ -143,6 +143,8 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	}
 
 	ipBucket := p.linkCache.ResolveIPBucket(r)
+	clientIP := p.linkCache.ResolvePlaybackClientIP(r)
+	deviceID := ExtractEmbyDeviceID(r)
 	link, fromCache, err := p.linkCache.GetOrResolve(r.Context(), domain.CloudLinkRequest{
 		StorageSlug:      storageSlug,
 		PickCode:         pickCode,
@@ -151,7 +153,8 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 		ShareReceiveCode: shareReceiveCode,
 		RemoteFileID:     remoteFileID,
 		UserAgent:        r.Header.Get("User-Agent"),
-		ClientIP:         ipBucket,
+		ClientIP:         clientIP,
+		DeviceID:         deviceID,
 		Priority:         domain.QoSP0Realtime,
 	}, ipBucket)
 	if err != nil {
@@ -180,10 +183,13 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	} else {
 		w.Header().Set("X-Neo-Warp-Cache", "MISS")
 		if p.cfg.Logger != nil {
-			// 高频正常 302 仅留 mediaproxy 板块（NeoLog 规则自动屏蔽 mediaproxy INFO 进 all）
+			// 记录 302 直链回源签发日志（按 NeoLog 规则同步写入 mediaproxy 与 all）
 			p.cfg.Logger.InfoContext(r.Context(), "Neo-Warp 302 直链回源签发成功",
 				"item_id", itemID, "storage", storageSlug, "pick_code", pickCode, "cache", "MISS", "span_ms", latencyUs/1000)
 		}
+	}
+	if link.MultiPlaybackCopy {
+		w.Header().Set("X-Neo-Warp-MultiPlayback", "COPY")
 	}
 	w.Header().Set("X-Neo-Warp-Latency-Us", fmt.Sprintf("%d", latencyUs))
 	w.Header().Set("Cache-Control", "no-store")
@@ -208,11 +214,11 @@ func mimeForContainer(container string) string {
 // 两级智能预热（详情页 T-3s + 播放进度 T-180s）
 // ============================
 
-func (p *Proxy) triggerPrewarmRecord(rec *domain.StrmRecord, ua, ipBucket, stage string) {
+func (p *Proxy) triggerPrewarmRecord(rec *domain.StrmRecord, ua, ipBucket, clientIP, deviceID, stage string) {
 	if rec == nil || p.cfg.CloudResolver == nil {
 		return
 	}
-	dedupKey := stage + "|" + rec.StorageSlug + "|" + rec.PickCode + "|" + rec.ShareCode + ":" + rec.RemoteFileID + "|" + normalizeUA(ua)
+	dedupKey := stage + "|" + rec.StorageSlug + "|" + rec.PickCode + "|" + rec.ShareCode + ":" + rec.RemoteFileID + "|" + normalizeUA(ua) + "|" + strings.TrimSpace(clientIP) + "|" + strings.TrimSpace(deviceID)
 	if !p.allowPrewarm(dedupKey) {
 		return
 	}
@@ -222,6 +228,11 @@ func (p *Proxy) triggerPrewarmRecord(rec *domain.StrmRecord, ua, ipBucket, stage
 		p.metrics.prewarmProgressCount.Add(1)
 	}
 
+	effClientIP := strings.TrimSpace(clientIP)
+	if effClientIP == "" {
+		effClientIP = ipBucket
+	}
+	effDeviceID := strings.TrimSpace(deviceID)
 	go func(rc domain.StrmRecord) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -233,8 +244,10 @@ func (p *Proxy) triggerPrewarmRecord(rec *domain.StrmRecord, ua, ipBucket, stage
 			ShareReceiveCode: rc.ShareReceiveCode,
 			RemoteFileID:     rc.RemoteFileID,
 			UserAgent:        ua,
-			ClientIP:         ipBucket,
+			ClientIP:         effClientIP,
+			DeviceID:         effDeviceID,
 			Priority:         domain.QoSP0Realtime,
+			IsPrewarm:        true,
 		}, ipBucket)
 		if err != nil && p.cfg.Logger != nil {
 			p.cfg.Logger.WarnContext(ctx, "Neo-Warp 智能预热解析直链失败",
@@ -244,11 +257,11 @@ func (p *Proxy) triggerPrewarmRecord(rec *domain.StrmRecord, ua, ipBucket, stage
 	}(*rec)
 }
 
-func (p *Proxy) triggerPrewarmNextEpisodes(itemID, ua, ipBucket, stage string) {
+func (p *Proxy) triggerPrewarmNextEpisodes(itemID, ua, ipBucket, clientIP, deviceID, stage string, knownSeries bool) {
 	if p.cfg.MediaReader == nil || p.cfg.CloudResolver == nil || itemID == "" {
 		return
 	}
-	dedupKey := "next|" + stage + "|" + itemID + "|" + normalizeUA(ua)
+	dedupKey := "next|" + stage + "|" + itemID + "|" + normalizeUA(ua) + "|" + strings.TrimSpace(clientIP) + "|" + strings.TrimSpace(deviceID)
 	if !p.allowPrewarm(dedupKey) {
 		return
 	}
@@ -256,11 +269,25 @@ func (p *Proxy) triggerPrewarmNextEpisodes(itemID, ua, ipBucket, stage string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		// 非剧集详情页（如播放进度上报）先核验条目是否属于剧集（具备 SeriesID），
+		// 避免对电影等非剧集条目调用 Emby /Shows/{id}/Episodes 触发 404 WARN。
+		if !knownSeries {
+			if meta, merr := p.cfg.MediaReader.GetItemMeta(ctx, p.cfg.ServerName, itemID); merr == nil && meta != nil {
+				if strings.TrimSpace(meta.SeriesID) == "" {
+					return
+				}
+			}
+		}
 		nextEps, err := p.cfg.MediaReader.GetNextEpisodes(ctx, p.cfg.ServerName, itemID, p.cfg.PrewarmEpisodesAhead)
 		if err != nil {
 			if p.cfg.Logger != nil {
-				p.cfg.Logger.WarnContext(ctx, "Neo-Warp 预热拉取后续剧集失败",
-					"mode", stage, "item_id", itemID, "reason", "prewarm_next_failed", "error", err.Error())
+				if strings.Contains(err.Error(), "HTTP 404") {
+					p.cfg.Logger.DebugContext(ctx, "Neo-Warp 预热跳过无后续剧集条目（上游返回 404）",
+						"mode", stage, "item_id", itemID, "error", err.Error())
+				} else {
+					p.cfg.Logger.WarnContext(ctx, "Neo-Warp 预热拉取后续剧集失败",
+						"mode", stage, "item_id", itemID, "reason", "prewarm_next_failed", "error", err.Error())
+				}
 			}
 			return
 		}
@@ -278,6 +305,8 @@ func (p *Proxy) triggerPrewarmNextEpisodes(itemID, ua, ipBucket, stage string) {
 			p.saveSourceMapping(itemSourceMapping{
 				ItemID:           ep.ItemID,
 				MediaSourceID:    NormalizeMediaSourceID(ep.MediaSourceID),
+				ItemType:         "Episode",
+				SeriesID:         ep.SeriesID,
 				StorageSlug:      rec.StorageSlug,
 				PickCode:         rec.PickCode,
 				ShareCode:        rec.ShareCode,
@@ -291,7 +320,7 @@ func (p *Proxy) triggerPrewarmNextEpisodes(itemID, ua, ipBucket, stage string) {
 				RuntimeTicks:     ep.RuntimeTicks,
 				UpdatedAt:        time.Now(),
 			})
-			p.triggerPrewarmRecord(rec, ua, ipBucket, stage)
+			p.triggerPrewarmRecord(rec, ua, ipBucket, clientIP, deviceID, stage)
 		}
 	}()
 }

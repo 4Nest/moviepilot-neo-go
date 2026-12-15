@@ -209,16 +209,20 @@ export default function ProfilePage() {
     queryFn: () => api.get<CurrentUser>('user/current'),
   })
 
+  const draftValuesRef = useRef({ nickname, email, wechatUserId, telegramUserId })
+  draftValuesRef.current = { nickname, email, wechatUserId, telegramUserId }
+
   useEffect(() => {
     const u = currentUserQ.data
     if (!u) return
     setUser(u)
     const prevBase = readProfileBaseline(lastSyncedUserRef.current)
+    const draft = draftValuesRef.current
     const formIsPristine =
-      nickname.trim() === prevBase.nickname.trim() &&
-      email.trim() === prevBase.email.trim() &&
-      wechatUserId.trim() === prevBase.wechatUserId.trim() &&
-      telegramUserId.trim() === prevBase.telegramUserId.trim()
+      draft.nickname.trim() === prevBase.nickname.trim() &&
+      draft.email.trim() === prevBase.email.trim() &&
+      draft.wechatUserId.trim() === prevBase.wechatUserId.trim() &&
+      draft.telegramUserId.trim() === prevBase.telegramUserId.trim()
     lastSyncedUserRef.current = u
     // 仅当表单尚未产生未保存改动时同步远端数据，避免后台刷新覆盖用户正在输入的草稿
     if (formIsPristine) {
@@ -250,12 +254,8 @@ export default function ProfilePage() {
   const envQ = useQuery({
     queryKey: ['system', 'env', 'api-token'],
     queryFn: async () => {
-      try {
-        const res = await api.get<{ data?: Record<string, any> }>('system/env', { reveal: 'tokens' })
-        return res?.data || {}
-      } catch {
-        return {}
-      }
+      const res = await api.get<{ data?: Record<string, any> }>('system/env', { reveal: 'tokens' })
+      return res?.data || {}
     },
     enabled: Boolean(user?.is_superuser),
   })
@@ -861,7 +861,10 @@ export default function ProfilePage() {
                           value={email}
                           onChange={e => setEmail(e.target.value)}
                           placeholder="name@example.com"
-                          className={cn(emailInvalid && 'border-[var(--status-err)] focus:border-[var(--status-err)]')}
+                          className={cn(
+                            'mp-privacy',
+                            emailInvalid && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
+                          )}
                         />
                         {emailInvalid && (
                           <p role="alert" className="mt-1 text-xs text-[var(--status-err)]">
@@ -886,7 +889,7 @@ export default function ProfilePage() {
                             value={wechatUserId}
                             onChange={e => setWechatUserId(e.target.value)}
                             placeholder="企业微信成员账号 ID"
-                            className="font-mono text-xs"
+                            className="font-mono text-xs mp-privacy"
                           />
                         </div>
                         <div>
@@ -897,7 +900,7 @@ export default function ProfilePage() {
                             value={telegramUserId}
                             onChange={e => setTelegramUserId(e.target.value)}
                             placeholder="Telegram 数字 UserID"
-                            className="font-mono text-xs"
+                            className="font-mono text-xs mp-privacy"
                           />
                         </div>
                       </div>
@@ -1052,7 +1055,7 @@ export default function ProfilePage() {
                 <Well padding="sm" className="space-y-1.5">
                   <div className="text-xs font-medium text-[var(--fg-muted)]">MCP Streamable HTTP 端点</div>
                   <div className="flex items-center gap-1.5">
-                    <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-primary)] truncate">
+                    <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-primary)] truncate mp-privacy">
                       {mcpEndpoint}
                     </code>
                     <Button
@@ -1085,24 +1088,45 @@ export default function ProfilePage() {
                       </button>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-secondary)] truncate mp-privacy">
-                        {apiTokenValue || '未配置'}
-                      </code>
-                      {apiTokenValue && (
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          className="shrink-0"
-                          onClick={async () => {
-                            const ok = await copyTextToClipboard(apiTokenValue)
-                            if (ok) toast.success('已复制 API Token')
-                            else toast.error('复制系统 API Token 失败，请手动选中复制')
-                          }}
-                          title="复制 API Token"
-                          aria-label="复制系统 API Token"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
+                      {envQ.isError ? (
+                        <>
+                          <span className="flex-1 min-w-0 text-xs text-[var(--status-err)] truncate">
+                            读取失败，请重试
+                          </span>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="shrink-0"
+                            loading={envQ.isFetching}
+                            onClick={() => void envQ.refetch()}
+                            title="重试读取 API Token"
+                            aria-label="重试读取系统 API Token"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-secondary)] truncate mp-privacy">
+                            {envQ.isLoading ? '加载中...' : apiTokenValue || '未配置'}
+                          </code>
+                          {apiTokenValue && (
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              className="shrink-0"
+                              onClick={async () => {
+                                const ok = await copyTextToClipboard(apiTokenValue)
+                                if (ok) toast.success('已复制 API Token')
+                                else toast.error('复制系统 API Token 失败，请手动选中复制')
+                              }}
+                              title="复制 API Token"
+                              aria-label="复制系统 API Token"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </>
                       )}
                     </div>
                   </Well>
@@ -1285,7 +1309,7 @@ export default function ProfilePage() {
       <Dialog
         open={createKeyOpen}
         onOpenChange={next => {
-          if (!next && createdPlainKey) {
+          if (!next && (createdPlainKey || createMcpKeyMut.isPending)) {
             return
           }
           setCreateKeyOpen(next)
@@ -1444,7 +1468,7 @@ export default function ProfilePage() {
                 </div>
               </DialogBody>
               <DialogFooter>
-                <Button variant="ghost" size="sm" onClick={() => setCreateKeyOpen(false)}>
+                <Button variant="ghost" size="sm" disabled={createMcpKeyMut.isPending} onClick={() => setCreateKeyOpen(false)}>
                   取消
                 </Button>
                 <Button
@@ -1466,7 +1490,7 @@ export default function ProfilePage() {
       <DangerConfirmDialog
         open={Boolean(revokeTarget)}
         onOpenChange={open => {
-          if (!open) setRevokeTarget(null)
+          if (!open && !revokeMcpKeyMut.isPending) setRevokeTarget(null)
         }}
         title={revokeTarget?.is_expired ? '删除已过期 MCP 令牌？' : '吊销 MCP 令牌？'}
         description={
@@ -1496,6 +1520,7 @@ export default function ProfilePage() {
         open={otpOpen}
         onOpenChange={next => {
           if (!next) {
+            if (verifyOtpMut.isPending) return
             setOtpOpen(false)
             setOtpCode('')
           } else {
@@ -1527,7 +1552,7 @@ export default function ProfilePage() {
             <DialogBody className="space-y-3.5">
               {otpUri && (
                 <div className="flex flex-col items-center gap-2">
-                  <div className="rounded-xl bg-white p-2.5 border border-[var(--border-subtle)]">
+                  <div className="rounded-xl bg-white p-2.5 border border-[var(--border-subtle)] mp-privacy-media">
                     <QrCodeSvg value={otpUri} size={184} aria-label="OTP 绑定二维码" />
                   </div>
                   <span className="text-xs text-[var(--fg-muted)]">支持 Google Authenticator / 1Password / Apple 密码</span>
@@ -1571,7 +1596,7 @@ export default function ProfilePage() {
               </div>
             </DialogBody>
             <DialogFooter>
-              <Button variant="ghost" size="sm" onClick={() => setOtpOpen(false)}>
+              <Button variant="ghost" size="sm" disabled={verifyOtpMut.isPending} onClick={() => setOtpOpen(false)}>
                 取消
               </Button>
               <Button
@@ -1589,7 +1614,13 @@ export default function ProfilePage() {
       </Dialog>
 
       {/* 注册 WebAuthn Passkey 弹窗（精简聚焦，不重复渲染外层已绑定列表） */}
-      <Dialog open={passkeyDialogOpen} onOpenChange={setPasskeyDialogOpen}>
+      <Dialog
+        open={passkeyDialogOpen}
+        onOpenChange={next => {
+          if (!next && passkeyRegistering) return
+          setPasskeyDialogOpen(next)
+        }}
+      >
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1631,7 +1662,7 @@ export default function ProfilePage() {
               </div>
             </DialogBody>
             <DialogFooter>
-              <Button variant="ghost" size="sm" onClick={() => setPasskeyDialogOpen(false)}>
+              <Button variant="ghost" size="sm" disabled={passkeyRegistering} onClick={() => setPasskeyDialogOpen(false)}>
                 关闭
               </Button>
               <Button
@@ -1654,6 +1685,7 @@ export default function ProfilePage() {
         open={Boolean(mfaConfirmAction)}
         onOpenChange={open => {
           if (!open) {
+            if (disableOtpMut.isPending || deletePasskeyMut.isPending) return
             setMfaConfirmAction(null)
             setMfaConfirmPassword('')
           }
@@ -1693,6 +1725,7 @@ export default function ProfilePage() {
               <Button
                 variant="ghost"
                 size="sm"
+                disabled={disableOtpMut.isPending || deletePasskeyMut.isPending}
                 onClick={() => {
                   setMfaConfirmAction(null)
                   setMfaConfirmPassword('')

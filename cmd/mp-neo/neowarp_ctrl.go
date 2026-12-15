@@ -20,6 +20,8 @@ type neoWarpController struct {
 	mu            sync.Mutex
 	proxy         *mediaproxy.Proxy
 	server        *http.Server
+	listener      net.Listener
+	serveDone     chan struct{}
 	listenAddr    string
 	running       bool
 	serverType    string
@@ -97,14 +99,14 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		return err
 	}
 
+	// 先优雅释放旧监听端口再重新 bind，避免同端口（如 :8091）配置热重启报 address already in use
+	_ = c.Stop(ctx)
+
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		p.Close()
 		return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
 	}
-
-	// 若已有运行中实例先优雅停掉
-	_ = c.Stop(ctx)
 
 	srv := &http.Server{
 		Handler:           p,
@@ -112,9 +114,12 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		IdleTimeout:       120 * time.Second,
 	}
 
+	done := make(chan struct{})
 	c.mu.Lock()
 	c.proxy = p
 	c.server = srv
+	c.listener = ln
+	c.serveDone = done
 	c.listenAddr = ln.Addr().String()
 	c.serverType = cfg.ServerType
 	c.upstreamURL = cfg.UpstreamURL
@@ -130,8 +135,9 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 	}
 
 	go func() {
+		defer close(done)
 		err := srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) && c.logs != nil {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) && c.logs != nil {
 			c.logs.Logger(domain.ScopeMediaProxy).Error("Neo-Warp 反代服务异常退出", "error", err.Error())
 		}
 		c.mu.Lock()
@@ -147,8 +153,12 @@ func (c *neoWarpController) Stop(ctx context.Context) error {
 	c.mu.Lock()
 	srv := c.server
 	p := c.proxy
+	ln := c.listener
+	done := c.serveDone
 	c.server = nil
 	c.proxy = nil
+	c.listener = nil
+	c.serveDone = nil
 	c.running = false
 	c.mu.Unlock()
 
@@ -157,6 +167,16 @@ func (c *neoWarpController) Stop(ctx context.Context) error {
 		if err := srv.Shutdown(ctx); err != nil {
 			_ = srv.Close()
 			errs = append(errs, err)
+		}
+	}
+	if ln != nil {
+		// 显式关闭 listener，防止 srv.Serve 协程尚未注册到 trackListener 时 Shutdown 未释放端口导致热重启 bind 失败
+		_ = ln.Close()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
 		}
 	}
 	if p != nil {

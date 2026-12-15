@@ -1,6 +1,64 @@
 import type { SubscribeItem } from '@/lib/api/types'
 import { extractUserNote, getSubscribeProgress, getSubscribeStateMeta } from './normalizeSubscribe'
 
+/** 订阅洗版策略预设/扩展字段（供表单、默认配置模板与分类规则共用）。 */
+export interface SubscribeBestVersionPreset {
+  best_version?: boolean | number
+  best_version_full?: boolean | number
+  hold_for_best_version?: boolean
+  replace_old_on_upgrade?: boolean | number
+}
+
+/** 补齐洗版自动替旧字段的订阅条目扩展类型。 */
+export type SubscribeItemWithUpgrade = SubscribeItem & {
+  replace_old_on_upgrade?: boolean | number
+}
+
+function parseOptionalBoolean(raw: unknown): boolean | undefined {
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw !== 0
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase()
+    if (s === 'true' || s === '1') return true
+    if (s === 'false' || s === '0') return false
+  }
+  return undefined
+}
+
+/**
+ * 安全读取订阅的「洗版自动替旧（replace_old_on_upgrade）」开关：
+ * 优先读顶层 `sub.replace_old_on_upgrade`，其次兜底读 `sub.note?.replace_old_on_upgrade`（兼容对象或 JSON 字符串）。
+ */
+export function extractReplaceOldOnUpgrade(
+  sub?: { replace_old_on_upgrade?: unknown; note?: unknown } | null,
+): boolean {
+  if (!sub || typeof sub !== 'object') return false
+  const direct = parseOptionalBoolean(sub.replace_old_on_upgrade)
+  if (direct !== undefined) return direct
+
+  let noteObj: Record<string, unknown> | null = null
+  if (sub.note && typeof sub.note === 'object' && !Array.isArray(sub.note)) {
+    noteObj = sub.note as Record<string, unknown>
+  } else if (typeof sub.note === 'string') {
+    const trimmed = sub.note.trim()
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          noteObj = parsed as Record<string, unknown>
+        }
+      } catch {
+        // 非 JSON 字符串备注直接忽略
+      }
+    }
+  }
+  if (noteObj) {
+    const fromNote = parseOptionalBoolean(noteObj.replace_old_on_upgrade)
+    if (fromNote !== undefined) return fromNote
+  }
+  return false
+}
+
 export type SubscribeMediaTypeFilter = 'all' | '电影' | '电视剧'
 export type SubscribeStateFilter = 'all' | 'R' | 'H' | 'S' | 'P' | 'completed'
 export type SubscribeSortKey = 'last_update' | 'date' | 'lack_episode'

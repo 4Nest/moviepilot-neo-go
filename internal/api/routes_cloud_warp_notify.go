@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -25,8 +26,10 @@ import (
 )
 
 func (s *Server) registerCloudWarpNotifyRoutes() {
-	// /api/v1/cloud/*（115 双通道、CloudGuard、离线、分享树转存、STRM 索引/审计、LifeEvent、Emby 删片确认）
+	// /api/v1/cloud/*（115 双通道、移动云盘 139、CloudGuard、离线、分享树转存、STRM 索引/审计、LifeEvent、Emby 删片确认）
 	s.mux.HandleFunc("GET /api/v1/cloud/115/avatar", s.requireUserOrResource(s.handleCloud115Avatar))
+	s.mux.HandleFunc("GET /api/v1/cloud/139/status", s.RequireAdmin(s.handleCloud139Status))
+	s.mux.HandleFunc("POST /api/v1/cloud/139/test", s.RequireInteractiveAdmin(s.handleCloud139Test))
 	s.mux.HandleFunc("GET /api/v1/cloud/guard", s.RequireAdmin(s.handleCloudGuard))
 	s.mux.HandleFunc("POST /api/v1/cloud/guard/reset", s.RequireInteractiveAdmin(s.handleCloudGuardReset))
 	s.mux.HandleFunc("GET /api/v1/cloud/status", s.RequireAdmin(s.handleCloudGuard))
@@ -193,6 +196,9 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 	if account != nil {
 		resp["account"] = account
 	}
+	if s.deps.Cloud115 != nil {
+		resp["multi_playback"] = s.deps.Cloud115.MultiPlaybackStatus()
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -203,6 +209,113 @@ func (s *Server) handleCloudGuardReset(w http.ResponseWriter, _ *http.Request) {
 	}
 	s.deps.Cloud115.QoS().ResetGuard()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已解除 115 风控冷却并重置阶梯档位"})
+}
+
+func (s *Server) handleCloud139Status(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Cloud139 == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured": false,
+			"mode":       string(cloud139.ModePersonalNew),
+		})
+		return
+	}
+	if !s.deps.Cloud139.HasAuth() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured": false,
+			"mode":       string(cloud139.ModePersonalNew),
+		})
+		return
+	}
+	qCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	info, err := s.deps.Cloud139.Quota(qCtx)
+	if err != nil {
+		snap := s.deps.Cloud139.SnapshotCredential()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured":   true,
+			"healthy":      false,
+			"error":        err.Error(),
+			"mode":         string(snap.Mode),
+			"phone_masked": cloud139.MaskPhone(snap.Phone),
+			"api_host":     snap.APIHost,
+			"expires_at":   snap.ExpiresAt,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured":      info.Configured,
+		"healthy":         true,
+		"mode":            string(info.Mode),
+		"phone_masked":    info.PhoneMasked,
+		"api_host":        info.APIHost,
+		"expires_at":      info.ExpiresAt,
+		"expires_in_days": info.ExpiresInDays,
+		"total":           info.Total,
+		"used":            info.Used,
+		"available":       info.Available,
+		"total_format":    info.TotalFormat,
+		"used_format":     info.UsedFormat,
+		"remain_format":   info.RemainFormat,
+		"root_id":         info.RootID,
+	})
+}
+
+func (s *Server) handleCloud139Test(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.deps.Cloud139 == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
+		return
+	}
+	var req struct {
+		Authorization string `json:"authorization"`
+		Mode          string `json:"mode"`
+		RootID        string `json:"root_id"`
+	}
+	_ = decodeJSONBody(r, &req)
+
+	var override *cloud139.Credential
+	if auth := strings.TrimSpace(req.Authorization); !isMaskedCloudSecret(auth) {
+		override = &cloud139.Credential{
+			Authorization: auth,
+			Mode:          cloud139.NormalizeMode(req.Mode),
+			RootID:        strings.TrimSpace(req.RootID),
+		}
+	}
+
+	tCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	info, err := s.deps.Cloud139.TestConnection(tCtx, override)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(r.Context(), "移动云盘连通测试失败", "error", err.Error())
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeCloud115).InfoContext(r.Context(), "移动云盘连通测试通过",
+			"phone", info.PhoneMasked, "mode", string(info.Mode), "total", info.TotalFormat, "remain", info.RemainFormat)
+	}
+	sanitized := map[string]any{
+		"configured":      info.Configured,
+		"mode":            string(info.Mode),
+		"phone_masked":    info.PhoneMasked,
+		"api_host":        info.APIHost,
+		"expires_at":      info.ExpiresAt,
+		"expires_in_days": info.ExpiresInDays,
+		"total":           info.Total,
+		"used":            info.Used,
+		"available":       info.Available,
+		"total_format":    info.TotalFormat,
+		"used_format":     info.UsedFormat,
+		"remain_format":   info.RemainFormat,
+		"root_id":         info.RootID,
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "移动云盘连接成功",
+		Data:    sanitized,
+	})
 }
 
 func shortAuthRef(v string) string {
@@ -689,27 +802,59 @@ func (s *Server) handleActionEmbyDeleteConfirm(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "删片确认处理器未初始化"})
 		return
 	}
+	actor := actorFromContext(r.Context())
+	logConfirm := func(levelWarn bool, msg string, rec *mediaserver.DeleteConfirmRecord, errVal error) {
+		if s.deps.Logs == nil {
+			return
+		}
+		attrs := []any{"confirm_id", id, "action", action, "actor", actor}
+		if rec != nil {
+			if rec.ItemName != "" {
+				attrs = append(attrs, "title", rec.ItemName)
+			}
+			if rec.StrmPath != "" {
+				attrs = append(attrs, "strm_path", rec.StrmPath)
+			}
+			if rec.CloudPath != "" {
+				attrs = append(attrs, "cloud_path", rec.CloudPath)
+			}
+		}
+		if errVal != nil {
+			attrs = append(attrs, "error", errVal.Error())
+		}
+		if levelWarn {
+			s.deps.Logs.Logger(domain.ScopeMediaServer).WarnContext(r.Context(), msg, attrs...)
+		} else {
+			s.deps.Logs.Logger(domain.ScopeMediaServer).InfoContext(r.Context(), msg, attrs...)
+		}
+	}
 	switch action {
 	case "approve", "strm", "confirm_strm":
 		rec, err := s.deps.WebhookProc.ApproveDelete(r.Context(), id, false)
 		if err != nil {
+			logConfirm(true, "同步删除审批失败（仅删 STRM）", rec, err)
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		logConfirm(false, "同步删除审批完成：已仅删除本地 STRM", rec, nil)
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已仅删除本地 STRM", Data: rec})
 	case "both", "confirm_both", "approve_cloud":
 		rec, err := s.deps.WebhookProc.ApproveDelete(r.Context(), id, true)
 		if err != nil {
+			logConfirm(true, "同步删除审批失败（STRM + 云端）", rec, err)
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		logConfirm(false, "同步删除审批完成：已删除本地 STRM 及云端文件", rec, nil)
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已删除 STRM 及云端文件", Data: rec})
 	case "reject", "ignore":
 		rec, err := s.deps.WebhookProc.RejectDelete(r.Context(), id)
 		if err != nil {
+			logConfirm(true, "同步删除审批失败（拒绝保留）", rec, err)
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		logConfirm(false, "同步删除审批完成：已拒绝删片并保留文件", rec, nil)
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已拒绝该删片请求", Data: rec})
 	default:
 		writeDetailError(w, http.StatusBadRequest, "不支持的删片操作: "+action)
@@ -1195,7 +1340,7 @@ func extractWebhookTokens(r *http.Request) []string {
 
 func (s *Server) configuredAPIToken(ctx context.Context) string {
 	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
-		if tok := strings.TrimSpace(s.deps.Config.Bootstrap.APIToken); tok != "" {
+		if tok := strings.TrimSpace(s.deps.Config.Bootstrap.GetAPIToken()); tok != "" {
 			return tok
 		}
 	}
@@ -1226,18 +1371,21 @@ func (s *Server) verifyWebhookAPIToken(ctx context.Context, tok string) bool {
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	tokens := extractWebhookTokens(r)
 	hasAPIToken := s.configuredAPIToken(ctx) != "" || (s.deps.Config == nil && s.deps.Auth != nil)
-	if len(tokens) > 0 {
-		for _, tok := range tokens {
-			if !s.verifyWebhookAPIToken(ctx, tok) {
-				writeDetailError(w, http.StatusUnauthorized, "Webhook token 校验不通过")
-				return
-			}
-		}
-	} else if hasAPIToken {
+	if !hasAPIToken {
+		writeDetailError(w, http.StatusUnauthorized, "Webhook 未配置 API_TOKEN 鉴权密钥")
+		return
+	}
+	tokens := extractWebhookTokens(r)
+	if len(tokens) == 0 {
 		writeDetailError(w, http.StatusUnauthorized, "Webhook 缺少有效鉴权 token")
 		return
+	}
+	for _, tok := range tokens {
+		if !s.verifyWebhookAPIToken(ctx, tok) {
+			writeDetailError(w, http.StatusUnauthorized, "Webhook token 校验不通过")
+			return
+		}
 	}
 	ev, err := mediaserver.ParseHTTPWebhook(r)
 	if err != nil {

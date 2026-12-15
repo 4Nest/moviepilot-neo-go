@@ -254,6 +254,7 @@ export interface OpsStatusStripProps {
   cloud115IssueLabel?: string | null
   storage?: StorageStat
   cloud115?: { total?: number; available?: number; used?: number } | null
+  cloud139?: { configured?: boolean; total?: number; available?: number; used?: number } | null
   loading?: boolean
 }
 
@@ -267,6 +268,7 @@ export function OpsStatusStrip({
   cloud115IssueLabel,
   storage,
   cloud115,
+  cloud139,
   loading = false,
 }: OpsStatusStripProps) {
   const upSpeed = dl?.upload_speed ?? 0
@@ -290,8 +292,17 @@ export function OpsStatusStrip({
           : 0
   const cPct = cTotal > 0 ? Math.min(100, Math.max(0, (cUsed / cTotal) * 100)) : null
 
+  const c139Total = cloud139?.configured ? cloud139.total || 0 : 0
+  const c139Used =
+    c139Total > 0 && typeof cloud139?.used === 'number'
+      ? cloud139.used
+      : c139Total > 0 && typeof cloud139?.available === 'number'
+        ? Math.max(0, c139Total - cloud139.available)
+        : 0
+  const c139Pct = c139Total > 0 ? Math.min(100, Math.max(0, (c139Used / c139Total) * 100)) : null
+
   const alertSummary = useMemo(() => {
-    if (alertCount === 0) return '站点与 115 通道正常'
+    if (alertCount === 0) return '站点与云盘通道正常'
     const parts: string[] = []
     if (failedSiteCount > 0) parts.push(`${failedSiteCount} 站点异常`)
     if (cloud115IssueLabel) parts.push(cloud115IssueLabel)
@@ -404,6 +415,12 @@ export function OpsStatusStrip({
               <>
                 <span className="text-[var(--fg-muted)] font-sans">·</span>
                 <span className="text-[var(--fg-secondary)] whitespace-nowrap">115 {cPct.toFixed(1)}%</span>
+              </>
+            )}
+            {c139Pct !== null && (
+              <>
+                <span className="text-[var(--fg-muted)] font-sans">·</span>
+                <span className="text-[var(--fg-secondary)] whitespace-nowrap">139 {c139Pct.toFixed(1)}%</span>
               </>
             )}
           </div>
@@ -1263,11 +1280,18 @@ function RecentImportRow({ item }: { item: TransferHistoryItem }) {
   const [expanded, setExpanded] = useState(false)
   const posterUrl = !imgFailed ? resolveMediaImageUrl(item.image, 'w185') || item.image || '' : ''
   const epText = item.type === '电影' || (item.episodes || '').toUpperCase() === 'E00' ? '' : item.episodes
+  const destSlug = (item.dest_storage || '').trim().toLowerCase()
+  const cloudBadgeLabel =
+    destSlug === 'u139' || destSlug === '139' || destSlug === '139yun' || destSlug === 'cloud139'
+      ? '移动云盘'
+      : item.cloud_uploaded || destSlug === 'u115' || destSlug === '115'
+        ? '115'
+        : undefined
   const metaText = [
     item.type ? formatMediaTypeLabel(item.type) : '',
     item.seasons,
     epText,
-    item.cloud_uploaded ? '115' : undefined,
+    cloudBadgeLabel,
   ]
     .filter(Boolean)
     .join(' · ')
@@ -1927,7 +1951,7 @@ export function NeoWarpWidget({
               label: '302 命中率',
               value: formatPercentSafe(warp?.redirect_hit_rate),
               sub: `${warp?.requests_today ?? 0} 次起播`,
-              hint: '播放器直连 115 云端 302 重定向的命中比例，命中越高服务器带宽占用越低',
+              hint: '播放器直连云端 302 重定向的命中比例，命中越高服务器带宽占用越低',
               subHint: '今日已处理的播放起播请求总数',
               tone: 'text-[var(--fg-primary)]',
               icon: Zap,
@@ -1948,7 +1972,7 @@ export function NeoWarpWidget({
               value: warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—',
               sub: `拦截探针 ${warp?.ffprobe_blocked_today ?? 0}`,
               hint: '302 直链签名与重定向响应的平均耗时',
-              subHint: '拦截探针：今日已拦截的 Emby / 播放器 ffprobe 探测请求，避免高频探测触发 115 风控',
+              subHint: '拦截探针：今日已拦截的 Emby / 播放器 ffprobe 探测请求，避免高频探测触发云盘风控',
               tone: 'text-[var(--accent-text)]',
               icon: Clock,
               iconBg: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',

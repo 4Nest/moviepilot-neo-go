@@ -110,6 +110,13 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 					sub.TargetStorage = v
 				}
 			}
+			if !sub.ReplaceOldOnUpgrade {
+				if v, exists := sub.Note["replace_old_on_upgrade"]; exists {
+					if b, ok := coerceFlexBool(v); ok && b {
+						sub.ReplaceOldOnUpgrade = true
+					}
+				}
+			}
 		}
 		if epSet, ok := inFlightBySub[sub.ID]; ok && len(epSet) > 0 {
 			eps := make([]int, 0, len(epSet))
@@ -272,6 +279,7 @@ var subscribeBoolFields = []string{
 	"best_version",
 	"best_version_full",
 	"hold_for_best_version",
+	"replace_old_on_upgrade",
 	"search_imdbid",
 	"skip_library_check",
 	"include_variants",
@@ -462,8 +470,26 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	isSuper := p != nil && p.User != nil && p.User.IsSuperuser
 	id, err := s.deps.SubscribeChain.AddSubscribe(ctx, &rec, isSuper, false)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "新增订阅失败",
+				"name", rec.Name,
+				"type", string(rec.Type),
+				"season", rec.Season,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "已新增订阅",
+			"sub_id", id,
+			"name", rec.Name,
+			"type", string(rec.Type),
+			"season", rec.Season,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "添加订阅成功", Data: map[string]any{"id": id}})
 	s.invalidateSubscribeCalendarCache()
@@ -494,6 +520,10 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if existing == nil {
 		writeDetailError(w, http.StatusNotFound, "订阅不存在")
+		return
+	}
+	if !s.canManageSubscribe(r, existing) {
+		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅")
 		return
 	}
 
@@ -566,7 +596,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		merged.State = chain.NormalizeSubscribeState(rec.State)
 	}
 	if present["username"] {
-		merged.Username = rec.Username
+		if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil && p.User.IsSuperuser {
+			merged.Username = rec.Username
+		}
 	}
 	if present["sites"] {
 		merged.Sites = rec.Sites
@@ -637,6 +669,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["hold_for_best_version"] {
 		merged.HoldForBestVersion = rec.HoldForBestVersion
 	}
+	if present["replace_old_on_upgrade"] {
+		merged.ReplaceOldOnUpgrade = rec.ReplaceOldOnUpgrade
+	}
 	if present["upgrade_min_delta"] {
 		merged.UpgradeMinDelta = rec.UpgradeMinDelta
 	}
@@ -691,6 +726,13 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 					merged.UserNote = s
 				}
 				merged.Note[k] = v
+			case "replace_old_on_upgrade":
+				if !present["replace_old_on_upgrade"] {
+					if b, ok := coerceFlexBool(v); ok {
+						merged.ReplaceOldOnUpgrade = b
+						merged.Note[k] = b
+					}
+				}
 			default:
 				merged.Note[k] = v
 			}
@@ -704,8 +746,26 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), &merged); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "更新订阅配置失败",
+				"sub_id", merged.ID,
+				"name", merged.Name,
+				"season", merged.Season,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已更新订阅配置",
+			"sub_id", merged.ID,
+			"name", merged.Name,
+			"season", merged.Season,
+			"state", merged.State,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{&merged})
@@ -713,12 +773,38 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "订阅 ID 无效")
 		return
 	}
-	if err := s.deps.DB.DeleteSubscribeByID(r.Context(), id); err != nil {
+	var subName string
+	var subSeason int
+	if s.deps.SubscribeRepo != nil {
+		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+		if gerr == nil && sub != nil {
+			if !s.canManageSubscribe(r, sub) {
+				writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
+				return
+			}
+			subName = sub.Name
+			subSeason = sub.Season
+		}
+	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+		writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
+		return
+	}
+	if err := s.deps.DB.DeleteSubscribeByID(ctx, id); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "删除订阅失败",
+				"sub_id", id,
+				"name", subName,
+				"season", subSeason,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "删除订阅失败")
 		return
 	}
@@ -727,12 +813,21 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(r.Context(), domain.EventSubscribeDeleted, map[string]any{"subscribe_id": id})
+		s.deps.Bus.Publish(ctx, domain.EventSubscribeDeleted, map[string]any{"subscribe_id": id})
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "已删除订阅",
+			"sub_id", id,
+			"name", subName,
+			"season", subSeason,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "订阅 ID 无效")
@@ -751,9 +846,45 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	state = chain.NormalizeSubscribeState(state)
-	if err := s.deps.DB.UpdateSubscribeState(r.Context(), id, state); err != nil {
+	var subName, prevState string
+	var subSeason int
+	if s.deps.SubscribeRepo != nil {
+		if sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id); gerr == nil && sub != nil {
+			if !s.canManageSubscribe(r, sub) {
+				writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
+				return
+			}
+			subName = sub.Name
+			subSeason = sub.Season
+			prevState = sub.State
+		}
+	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
+		return
+	}
+	if err := s.deps.DB.UpdateSubscribeState(ctx, id, state); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "切换订阅状态失败",
+				"sub_id", id,
+				"name", subName,
+				"season", subSeason,
+				"state", state,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅状态失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "已切换订阅状态",
+			"sub_id", id,
+			"name", subName,
+			"season", subSeason,
+			"prev_state", prevState,
+			"state", state,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
@@ -1022,8 +1153,25 @@ func (s *Server) handleSubscribeSearchByID(w http.ResponseWriter, r *http.Reques
 	}
 	summary, err := s.deps.SubscribeChain.ExecuteSubscribeSearch(r.Context(), id, "manual", nil)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "手动触发订阅强制搜索失败",
+				"sub_id", id,
+				"name", sub.Name,
+				"season", sub.Season,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "手动触发订阅强制搜索完成",
+			"sub_id", id,
+			"name", sub.Name,
+			"season", sub.Season,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅搜索完成", Data: sanitizeDecisionRoundForAPI(summary)})
@@ -1076,11 +1224,29 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		sub.State = "R"
 	}
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "清空订阅已完成进度失败",
+				"sub_id", id,
+				"name", sub.Name,
+				"season", sub.Season,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "清空订阅进度失败")
 		return
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已清空订阅已完成进度",
+			"sub_id", id,
+			"name", sub.Name,
+			"season", sub.Season,
+			"lack_episode", sub.LackEpisode,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
@@ -1127,8 +1293,27 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 		sub.LackEpisode = lack
 	}
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "重算订阅进度失败",
+				"sub_id", id,
+				"name", sub.Name,
+				"season", sub.Season,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "重算订阅进度失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已重算订阅进度",
+			"sub_id", id,
+			"name", sub.Name,
+			"season", sub.Season,
+			"total_episode", sub.TotalEpisode,
+			"lack_episode", sub.LackEpisode,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
@@ -1159,22 +1344,50 @@ func (s *Server) handleSubscribeForceRelease(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusBadRequest, "缺少 candidate_id 或候选种子 title/enclosure")
 		return
 	}
-	if candID == "" && s.deps.SubscribeRepo != nil {
+	var subName string
+	var subSeason int
+	if s.deps.SubscribeRepo != nil {
 		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
-		if gerr != nil || sub == nil || sub.DecisionSummary == nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅尚无决策追踪记录"})
-			return
+		if gerr == nil && sub != nil {
+			subName = sub.Name
+			subSeason = sub.Season
 		}
-		candID = lookupCandidateIDInHistory(sub.DecisionSummary, title, enclosure)
 		if candID == "" {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未在近 20 轮决策追踪中找到匹配候选"})
-			return
+			if gerr != nil || sub == nil || sub.DecisionSummary == nil {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅尚无决策追踪记录"})
+				return
+			}
+			candID = lookupCandidateIDInHistory(sub.DecisionSummary, title, enclosure)
+			if candID == "" {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未在近 20 轮决策追踪中找到匹配候选"})
+				return
+			}
 		}
 	}
 	hash, err := s.deps.SubscribeChain.ForceApproveCandidate(r.Context(), id, candID)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "强制放行订阅候选失败",
+				"sub_id", id,
+				"name", subName,
+				"season", subSeason,
+				"candidate_id", candID,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已强制放行订阅候选下载",
+			"sub_id", id,
+			"name", subName,
+			"season", subSeason,
+			"candidate_id", candID,
+			"download_hash", hash,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已强制放行下载", Data: map[string]any{"download_hash": hash, "candidate_id": candID}})
@@ -1289,14 +1502,28 @@ func (s *Server) handleListSubscribeHistoryType(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleDeleteSubscribeHistory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "订阅历史 ID 无效")
 		return
 	}
-	if err := s.deps.DB.DeleteSubscribeHistory(r.Context(), id); err != nil {
+	if err := s.deps.DB.DeleteSubscribeHistory(ctx, id); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "删除订阅历史失败",
+				"history_id", id,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "删除订阅历史失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "已删除订阅历史",
+			"history_id", id,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }

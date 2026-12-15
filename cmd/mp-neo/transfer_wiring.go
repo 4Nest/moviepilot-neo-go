@@ -21,6 +21,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -412,10 +413,11 @@ func (w *strmWriterAdapter) SafeDeleteStrm(ctx context.Context, strmPath string)
 	return w.writer.SafeDeleteStrm(ctx, strmPath)
 }
 
-// ==================== 4. 115 云端整理执行器适配器 ====================
+// ==================== 4. 多云（115 / 移动云盘）云端整理执行器适配器 ====================
 
 type cloudExecAdapter struct {
 	client *cloud115.Client
+	c139   *cloud139.Client
 }
 
 var (
@@ -423,14 +425,21 @@ var (
 	_ chain.CloudFolderEnsurer            = (*cloudExecAdapter)(nil)
 )
 
-func (a *cloudExecAdapter) EnsureCloudFolder(ctx context.Context, _ string, cloudDir string) error {
-	if a == nil || a.client == nil {
-		return errors.New("cloud115.Client 未初始化")
-	}
+func (a *cloudExecAdapter) EnsureCloudFolder(ctx context.Context, storageSlug string, cloudDir string) error {
 	if err := domain.AssertNotHTTPURL(cloudDir); err != nil {
 		return err
 	}
 	norm := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudDir), "/"))
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return errors.New("cloud139.Client 未初始化")
+		}
+		_, err := a.c139.EnsureFolder(ctx, norm)
+		return err
+	}
+	if a == nil || a.client == nil {
+		return errors.New("cloud115.Client 未初始化")
+	}
 	_, err := a.client.EnsureFolder(ctx, norm)
 	return err
 }
@@ -439,16 +448,73 @@ func (a *cloudExecAdapter) UploadToCloud(ctx context.Context, storageSlug, local
 	return a.UploadToCloudWithOptions(ctx, storageSlug, localPath, targetCloudPath, chain.CloudUploadOptions{})
 }
 
-func (a *cloudExecAdapter) UploadToCloudWithOptions(ctx context.Context, _ string, localPath, targetCloudPath string, opts chain.CloudUploadOptions) (*chain.CloudUploadResult, error) {
-	if a == nil || a.client == nil {
-		return nil, errors.New("cloud115.Client 未初始化")
-	}
+func (a *cloudExecAdapter) UploadToCloudWithOptions(ctx context.Context, storageSlug, localPath, targetCloudPath string, opts chain.CloudUploadOptions) (*chain.CloudUploadResult, error) {
 	if err := domain.AssertNotHTTPURL(targetCloudPath); err != nil {
 		return nil, err
 	}
 	norm := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(targetCloudPath), "/"))
 	cloudDir := path.Dir(norm)
 	baseName := path.Base(norm)
+
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return nil, errors.New("cloud139.Client 未初始化")
+		}
+		dirItem, err := a.c139.EnsureFolder(ctx, cloudDir)
+		if err != nil {
+			return nil, err
+		}
+		var cb func(cloud139.UploadProgress)
+		if opts.OnProgress != nil {
+			cb = func(ev cloud139.UploadProgress) {
+				opts.OnProgress(chain.UploadProgressSnapshot{
+					Stage:            ev.Stage,
+					UploadedBytes:    ev.UploadedBytes,
+					TotalBytes:       ev.TotalBytes,
+					Percent:          ev.Percent,
+					SpeedBytesPerSec: ev.SpeedBytesPerSec,
+					ETASeconds:       ev.ETASeconds,
+					PartNumber:       ev.PartNumber,
+					TotalParts:       ev.TotalParts,
+				})
+			}
+		}
+		res, err := a.c139.UploadWithOptions(ctx, *dirItem, localPath, baseName, cloud139.UploadOptions{
+			RapidOnly:       opts.RapidOnly,
+			OnProgressEvent: cb,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if res.NeedUpload {
+			return &chain.CloudUploadResult{
+				CloudPath:  norm,
+				FileSize:   res.FileSize,
+				SHA1:       res.FileSHA256,
+				Rapid:      false,
+				NeedUpload: true,
+			}, nil
+		}
+		item := res.Item
+		if item == nil {
+			return nil, errors.New("cloud139 上传未返回文件元数据")
+		}
+		finalPath := strings.TrimSpace(item.Path)
+		if finalPath == "" {
+			finalPath = norm
+		}
+		return &chain.CloudUploadResult{
+			RemoteFileID: item.FileID,
+			CloudPath:    finalPath,
+			FileSize:     item.Size,
+			SHA1:         res.FileSHA256,
+			Rapid:        res.Rapid,
+		}, nil
+	}
+
+	if a == nil || a.client == nil {
+		return nil, errors.New("cloud115.Client 未初始化")
+	}
 	dirItem, err := a.client.EnsureFolder(ctx, cloudDir)
 	if err != nil {
 		return nil, err
@@ -502,21 +568,75 @@ func (a *cloudExecAdapter) UploadToCloudWithOptions(ctx context.Context, _ strin
 	}, nil
 }
 
-func (a *cloudExecAdapter) RenameCloudFile(ctx context.Context, _ string, remoteFileID, newFileName string) error {
+func looksLikeCloudDirName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(trimmed))
+	if ext == "" {
+		return true
+	}
+	switch ext {
+	case ".mkv", ".mp4", ".avi", ".rmvb", ".wmv", ".mov", ".flv", ".ts", ".m2ts", ".iso", ".webm", ".m4v", ".mpg", ".mpeg",
+		".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt", ".smi", ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".strm", ".txt", ".json", ".xml":
+		return false
+	default:
+		// 诸如 "Movie.2025.2160p.BluRay" 等点分目录名不含常见文件扩展名
+		return true
+	}
+}
+
+func (a *cloudExecAdapter) RenameCloudFile(ctx context.Context, storageSlug, remoteFileID, newFileName string) error {
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return errors.New("cloud139.Client 未初始化")
+		}
+		// 新版个人云文件与目录统一走 /file/update；旧版个人云区分 content 与 catalog，
+		// 优先按目标名特征推断目录标识，失败且非上下文取消/鉴权/网络类错误时按另一类型回退一次。
+		guessDir := looksLikeCloudDirName(newFileName)
+		err := a.c139.Rename(ctx, remoteFileID, newFileName, guessDir)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		var ce *cloud139.CloudError
+		if errors.As(err, &ce) && (ce.Kind == "auth" || ce.Kind == "rate_limit" || ce.Kind == "network") {
+			return err
+		}
+		if fallbackErr := a.c139.Rename(ctx, remoteFileID, newFileName, !guessDir); fallbackErr == nil {
+			return nil
+		}
+		return err
+	}
 	if a == nil || a.client == nil {
 		return errors.New("cloud115.Client 未初始化")
 	}
 	return a.client.Rename(ctx, remoteFileID, newFileName)
 }
 
-func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, _ string, remoteFileID, targetCloudDir string) (*chain.CloudUploadResult, error) {
-	if a == nil || a.client == nil {
-		return nil, errors.New("cloud115.Client 未初始化")
-	}
+func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remoteFileID, targetCloudDir string) (*chain.CloudUploadResult, error) {
 	if err := domain.AssertNotHTTPURL(targetCloudDir); err != nil {
 		return nil, err
 	}
 	normDir := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(targetCloudDir), "/"))
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return nil, errors.New("cloud139.Client 未初始化")
+		}
+		dirItem, err := a.c139.EnsureFolder(ctx, normDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.c139.Move(ctx, []string{remoteFileID}, dirItem.FileID); err != nil {
+			return nil, err
+		}
+		return &chain.CloudUploadResult{
+			RemoteFileID: remoteFileID,
+		}, nil
+	}
+	if a == nil || a.client == nil {
+		return nil, errors.New("cloud115.Client 未初始化")
+	}
 	dirItem, err := a.client.EnsureFolder(ctx, normDir)
 	if err != nil {
 		return nil, err
@@ -537,14 +657,33 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, _ string, remoteFi
 	return res, nil
 }
 
-func (a *cloudExecAdapter) StatCloudPath(ctx context.Context, _ string, cloudPath string) (*chain.CloudFileStat, error) {
-	if a == nil || a.client == nil {
-		return nil, errors.New("cloud115.Client 未初始化")
-	}
+func (a *cloudExecAdapter) StatCloudPath(ctx context.Context, storageSlug, cloudPath string) (*chain.CloudFileStat, error) {
 	if err := domain.AssertNotHTTPURL(cloudPath); err != nil {
 		return nil, err
 	}
 	norm := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudPath), "/"))
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return nil, errors.New("cloud139.Client 未初始化")
+		}
+		item, err := a.c139.GetItemStrict(ctx, norm)
+		if err != nil || item == nil {
+			return nil, err
+		}
+		stat := &chain.CloudFileStat{
+			RemoteFileID: item.FileID,
+			Size:         item.Size,
+			ModifyTime:   item.ModifyTime,
+			IsDir:        item.IsDir,
+		}
+		if item.IsDir && item.FileID != "" {
+			stat.Size, stat.ModifyTime = a.calcCloud139DirStat(ctx, item.FileID, norm, item.ModifyTime)
+		}
+		return stat, nil
+	}
+	if a == nil || a.client == nil {
+		return nil, errors.New("cloud115.Client 未初始化")
+	}
 	item, err := a.client.GetItemStrict(ctx, norm)
 	if err != nil || item == nil {
 		return nil, err
@@ -559,6 +698,35 @@ func (a *cloudExecAdapter) StatCloudPath(ctx context.Context, _ string, cloudPat
 		stat.Size, stat.ModifyTime = a.calcCloudDirStat(ctx, item.FileID, norm, item.ModifyTime)
 	}
 	return stat, nil
+}
+
+func (a *cloudExecAdapter) calcCloud139DirStat(ctx context.Context, dirID, dirPath string, fallbackMod int64) (int64, int64) {
+	var totalSize int64
+	latestMod := fallbackMod
+	type dirNode struct {
+		id   string
+		path string
+	}
+	queue := []dirNode{{id: dirID, path: dirPath}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		children, err := a.c139.ListDir(ctx, cur.id, cur.path)
+		if err != nil {
+			continue
+		}
+		for _, ch := range children {
+			if ch.ModifyTime > latestMod {
+				latestMod = ch.ModifyTime
+			}
+			if ch.IsDir && ch.FileID != "" {
+				queue = append(queue, dirNode{id: ch.FileID, path: ch.Path})
+			} else {
+				totalSize += ch.Size
+			}
+		}
+	}
+	return totalSize, latestMod
 }
 
 func (a *cloudExecAdapter) calcCloudDirStat(ctx context.Context, dirID, dirPath string, fallbackMod int64) (int64, int64) {
@@ -590,7 +758,23 @@ func (a *cloudExecAdapter) calcCloudDirStat(ctx context.Context, dirID, dirPath 
 	return totalSize, latestMod
 }
 
-func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, _ string, remoteFileID, cloudPath string, isDir bool) error {
+func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, remoteFileID, cloudPath string, isDir bool) error {
+	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return errors.New("cloud139.Client 未初始化")
+		}
+		fid := strings.TrimSpace(remoteFileID)
+		if fid == "" && strings.TrimSpace(cloudPath) != "" {
+			if item, err := a.c139.GetItemStrict(ctx, cloudPath); err == nil && item != nil {
+				fid = item.FileID
+				isDir = item.IsDir
+			}
+		}
+		if fid == "" {
+			return nil
+		}
+		return a.c139.Trash(ctx, []string{fid}, isDir)
+	}
 	if a == nil || a.client == nil {
 		return errors.New("cloud115.Client 未初始化")
 	}
@@ -627,11 +811,9 @@ type resolvedDirectoryPolicy struct {
 }
 
 func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolvedDirectoryPolicy {
-	destStorage := strings.ToLower(strings.TrimSpace(firstMapString(entry, "library_storage", "dir_dest_storage")))
+	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	if destStorage == "" {
 		destStorage = "local"
-	} else if destStorage == "115" {
-		destStorage = "u115"
 	}
 	destRoot := strings.TrimSpace(firstMapString(entry, "library_path", "dir_dest_path"))
 	if destRoot == "" && destStorage == "local" {
@@ -641,7 +823,7 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 
 	var mode chain.TransferMode
-	if destStorage == "u115" {
+	if isCloudStorageLabel(destStorage) {
 		mode = chain.TransferModeLocalUpload115
 	} else {
 		switch transferType {
@@ -963,11 +1145,11 @@ func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot
 	if entry == nil {
 		return chain.TransferModeLocalLink, "local", ""
 	}
-	destStorage := strings.ToLower(strings.TrimSpace(firstMapString(entry, "library_storage", "dir_dest_storage")))
+	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
-	if destStorage == "u115" || destStorage == "115" {
-		return chain.TransferModeLocalUpload115, "u115", overwriteMode
+	if isCloudStorageLabel(destStorage) {
+		return chain.TransferModeLocalUpload115, destStorage, overwriteMode
 	}
 	switch transferType {
 	case "copy":
@@ -983,23 +1165,38 @@ func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot
 
 // ==================== 6. JobTransfer 下载自动整理闭环 ====================
 
+// maxCloudGuardAutoRetries 限制同一文件因 115 风控/限流失败后自动重新整理的最大重试次数，防止极端异常账号死循环。
+const maxCloudGuardAutoRetries = 5
+
+type transferCloudGuardChecker interface {
+	TransferGuardStatus() (cooling bool, until time.Time, reason string)
+}
+
 type transferJobDeps struct {
-	DB               *db.DB
-	Config           *config.Manager
-	Downloader       *downloader.MultiManager
-	MediaChain       *chain.MediaChain
-	Recognizer       domain.MediaRecognizer
-	CategoryMatcher  *metainfo.CategoryMatcher
-	TransferChain    *chain.TransferChain
-	SubscribeChain   *chain.SubscribeChain
-	SubscribeRepo    *chain.DBSubscribeRepository
-	EventBus         interface{ WaitIdle(context.Context) error }
-	DefaultMediaRoot string
-	Logger           interface {
+	DB                *db.DB
+	Config            *config.Manager
+	Downloader        *downloader.MultiManager
+	MediaChain        *chain.MediaChain
+	Recognizer        domain.MediaRecognizer
+	CategoryMatcher   *metainfo.CategoryMatcher
+	TransferChain     *chain.TransferChain
+	SubscribeChain    *chain.SubscribeChain
+	SubscribeRepo     *chain.DBSubscribeRepository
+	CloudGuardChecker transferCloudGuardChecker
+	EventBus          interface{ WaitIdle(context.Context) error }
+	DefaultMediaRoot  string
+	Logger            interface {
 		DebugContext(context.Context, string, ...any)
 		InfoContext(context.Context, string, ...any)
 		WarnContext(context.Context, string, ...any)
 	}
+}
+
+func checkTransferCloudGuard(deps transferJobDeps) (cooling bool, until time.Time, reason string) {
+	if deps.CloudGuardChecker == nil {
+		return false, time.Time{}, ""
+	}
+	return deps.CloudGuardChecker.TransferGuardStatus()
 }
 
 // runTransferJob 执行完整的 JobTransfer 下载自动整理闭环：
@@ -1088,6 +1285,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		transferredFilesAtomic atomic.Int64
 		queuedFilesAtomic      atomic.Int64
 		failedFilesAtomic      atomic.Int64
+		guardDeferredAtomic    atomic.Int64
+		guardRetriedAtomic     atomic.Int64
 		completedTorrents      atomic.Int64
 	)
 	// 批量预加载全部待整理种子的 transferhistory 查重状态与 downloadhistory 映射（2N 次全表扫 -> 2 次批量索引查）
@@ -1127,22 +1326,60 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			return nil
 		}
 
-		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
-		// 若历史上已整理成功，同时给下载器种子补打「已整理」标签、释放残余在途租约并同步回填订阅已完成集，彻底阻断状态脱节死循环。
+		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或非风控失败种子每 5 分钟死循环自动重试）
+		// - 上下文取消与 115 风控/限流失败不视为永久致命失败：
+		//   * 若存在仅因 115 风控失败的未完成文件且当前仍在风控冷却中 -> 安静跳过，等待风控结束自动拉起；
+		//   * 若风控冷却已结束且未超重试上限 -> 自动放行重新整理（跳过该种子下已成功或致命失败的文件，并在成功后清理旧风控失败历史）；
+		// - 若历史上已整理成功且无风控待重整文件，同时补打「已整理」标签、释放残余在途租约并回填订阅已完成集。
+		var hashState db.TransferHashState
+		isCloudGuardRetryTorrent := false
 		if torHash != "" && deps.DB != nil {
-			var handled, succeeded bool
 			if batchTransferStates != nil {
-				st := batchTransferStates[torHash]
-				handled = st.Handled
-				succeeded = st.Succeeded
+				hashState = batchTransferStates[torHash]
 			} else {
-				handled, _ = deps.DB.HasHandledTransferByHash(ctx, torHash)
-				if handled {
-					succeeded, _ = deps.DB.HasSuccessfulTransferByHash(ctx, torHash)
-				}
+				hashState, _ = deps.DB.GetTransferHashState(ctx, torHash)
 			}
-			if handled {
-				if succeeded {
+			if hashState.HasPendingCloudGuard {
+				if hashState.MaxCloudGuardFailCount >= maxCloudGuardAutoRetries {
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "种子因 115 风控自动重整已达最大重试上限，转为人工重新整理",
+							"downloader", item.dlName,
+							"hash", torHash,
+							"name", item.tor.Name,
+							"fail_count", hashState.MaxCloudGuardFailCount,
+							"max_retries", maxCloudGuardAutoRetries,
+						)
+					}
+					if !hashState.Succeeded && deps.SubscribeChain != nil {
+						deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+					}
+					return nil
+				}
+				if cooling, until, reason := checkTransferCloudGuard(deps); cooling {
+					guardDeferredAtomic.Add(1)
+					if deps.Logger != nil {
+						deps.Logger.DebugContext(ctx, "115 风控冷却中，暂缓自动重整此前受阻种子",
+							"downloader", item.dlName,
+							"hash", torHash,
+							"name", item.tor.Name,
+							"cooldown_until", until.Format("15:04:05"),
+							"reason", reason,
+						)
+					}
+					return nil
+				}
+				isCloudGuardRetryTorrent = true
+				guardRetriedAtomic.Add(1)
+				if deps.Logger != nil {
+					deps.Logger.InfoContext(ctx, fmt.Sprintf("115 风控冷却已结束，自动重新整理此前受阻种子：%s", item.tor.Name),
+						"downloader", item.dlName,
+						"hash", torHash,
+						"name", item.tor.Name,
+						"prev_fail_count", hashState.MaxCloudGuardFailCount,
+					)
+				}
+			} else if hashState.Handled {
+				if hashState.Succeeded {
 					if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
 						_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
 					}
@@ -1352,14 +1589,18 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		usedBatchRelPaths := make(map[string]int, len(videoFiles))
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
 		var (
-			torrentSucceeded atomic.Int64
-			torrentPending   atomic.Int64
-			finalizeTagOnce  sync.Once
+			torrentSucceeded     atomic.Int64
+			torrentPending       atomic.Int64
+			torrentGuardDeferred atomic.Int64
+			finalizeTagOnce      sync.Once
 		)
-		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且有真实入库时统一贴「已整理」标签并释放租约
+		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且无风控暂缓且有真实入库时统一贴「已整理」标签并释放租约
 		torrentPending.Store(1)
 		finalizeTorrentIfReady := func(cbCtx context.Context) {
 			if torrentPending.Add(-1) != 0 {
+				return
+			}
+			if torrentGuardDeferred.Load() > 0 {
 				return
 			}
 			if torrentSucceeded.Load() <= 0 || torHash == "" {
@@ -1390,6 +1631,16 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					endBatchScope()
 				}
 				return err
+			}
+			srcKey := db.NormalizeTransferSrcKey(vf)
+			if isCloudGuardRetryTorrent {
+				if hashState.SucceededSrcs[srcKey] {
+					torrentSucceeded.Add(1)
+					continue
+				}
+				if hashState.FatalFailedSrcs[srcKey] {
+					continue
+				}
 			}
 			dirChain := buildDirChainForFile(vf, localTarget)
 			subHint := ""
@@ -1612,31 +1863,89 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				continue
 			}
 
+			// 115 整理通道当前若处于风控冷却中，温和暂缓而不撞接口写假失败历史/发告警，待冷却结束自动拉起重新整理
+			if strings.EqualFold(strings.TrimSpace(dirRule.DestStorage), "u115") {
+				if cooling, until, reason := checkTransferCloudGuard(deps); cooling {
+					torrentGuardDeferred.Add(1)
+					guardDeferredAtomic.Add(1)
+					// 若该多文件种子前面已有部分文件成功入库，记录一条静默风控暂缓占位，防止下轮巡检或重启后因已存在成功行而误判整包完成漏整剩余集；
+					// 风控解除自动补整成功后，该占位行会通过 ReplaceLogIDs 自动清理。
+					if len(videoFiles) > 1 && torrentSucceeded.Load() > 0 && torHash != "" && deps.DB != nil && ctx.Err() == nil && len(hashState.CloudGuardLogIDsBySrc[srcKey]) == 0 {
+						_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+							Src:          vf,
+							SrcStorage:   "local",
+							DestStorage:  dirRule.DestStorage,
+							Mode:         string(dirRule.Mode),
+							DownloadHash: torHash,
+							Status:       false,
+							ErrMsg:       "cloud115: CloudGuard 风控冷却中，待冷却结束后自动重新整理",
+							Date:         time.Now().Format("2006-01-02 15:04:05"),
+						})
+					}
+					if deps.Logger != nil {
+						deps.Logger.InfoContext(ctx, fmt.Sprintf("115 风控冷却中（预计 %s 恢复），暂缓整理：%s，冷却结束后将自动重新整理", until.Format("15:04:05"), filepath.Base(vf)),
+							"file", filepath.Base(vf),
+							"src", vf,
+							"hash", torHash,
+							"cooldown_until", until.Format("15:04:05"),
+							"reason", reason,
+						)
+					}
+					continue
+				}
+			}
+
+			// Step 6.5: 若关联订阅启用了「洗版 + 自动替旧」，按严格单集/单电影与多版本隔离护栏收集旧同集目标快照
+			// 注意：严禁将旧历史 ID 写入 ReplaceLogIDs（同源风控失败行在成功写入时已由 InsertTransferHistory 按 src 自动清理，避免并发 ROWID 复用误删）。
+			targetSub := leaseSub
+			if targetSub == nil && subID > 0 && deps.SubscribeRepo != nil {
+				targetSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, subID)
+			}
+			if subID == 0 && targetSub != nil {
+				subID = targetSub.ID
+			}
+			replaceOldTargets := collectUpgradeReplaceOldTargets(
+				ctx, deps, targetSub, media, parsed, dirRule, relPath, vf,
+				season, episodes, versionID, len(videoFiles), isMultiMoviePack, isDiscFile, isBlurayDir, isSpecialExtra,
+			)
+			replaceReason := ""
+			if len(replaceOldTargets) > 0 {
+				replaceReason = "upgrade"
+			}
+
 			// Step 7: 调用 TransferChain.Execute 执行整理 + MediaInfo 落库 + transferhistory + EventTransferComplete
 			// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步则立即减回
 			torrentPending.Add(1)
+			targetSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+			if !isCloudStorageLabel(targetSlug) {
+				targetSlug = "u115"
+			}
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
-				SrcStorage:     "local",
-				SrcPath:        vf,
-				DestStorage:    dirRule.DestStorage,
-				DestRoot:       dirRule.DestRoot,
-				StorageSlug:    "u115",
-				MediaRelPath:   relPath,
-				Mode:           dirRule.Mode,
-				OverwriteMode:  dirRule.OverwriteMode,
-				CompanionFiles: companions,
-				Media:          media,
-				Parsed:         parsed,
-				DownloadHash:   torHash,
-				SubscribeID:    subID,
-				Season:         season,
-				Episodes:       episodes,
-				VersionID:      versionID,
-				FileSize:       fileSize,
-				TransferSource: "organize",
+				SrcStorage:        "local",
+				SrcPath:           vf,
+				DestStorage:       dirRule.DestStorage,
+				DestRoot:          dirRule.DestRoot,
+				StorageSlug:       targetSlug,
+				MediaRelPath:      relPath,
+				Mode:              dirRule.Mode,
+				OverwriteMode:     dirRule.OverwriteMode,
+				CompanionFiles:    companions,
+				Media:             media,
+				Parsed:            parsed,
+				DownloadHash:      torHash,
+				SubscribeID:       subID,
+				Season:            season,
+				Episodes:          episodes,
+				VersionID:         versionID,
+				FileSize:          fileSize,
+				TransferSource:    "organize",
+				ReplaceOldTargets: replaceOldTargets,
+				ReplaceReason:     replaceReason,
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
 					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
 						torrentSucceeded.Add(1)
+					} else if asyncErr != nil && db.IsCloudGuardTransferError(asyncErr.Error()) {
+						torrentGuardDeferred.Add(1)
 					}
 					finalizeTorrentIfReady(cbCtx)
 				},
@@ -1645,6 +1954,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				torrentPending.Add(-1)
 				torrentFailed++
 				failedFilesAtomic.Add(1)
+				if db.IsCloudGuardTransferError(terr.Error()) {
+					torrentGuardDeferred.Add(1)
+				}
 				if deps.Logger != nil {
 					deps.Logger.WarnContext(ctx, "自动整理文件失败", "file", filepath.Base(vf), "hash", torHash, "error", terr.Error())
 				}
@@ -1664,8 +1976,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			endBatchScope()
 		}
 
-		// 若整个种子未成功、未入队且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
-		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
+		// 若整个种子未成功、未入队、未因风控暂缓且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
+		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentGuardDeferred.Load() == 0 && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
 			failedFilesAtomic.Add(1)
 			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 				Src:          localTarget,
@@ -1741,6 +2053,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	transferredFiles := int(transferredFilesAtomic.Load())
 	queuedFiles := int(queuedFilesAtomic.Load())
 	failedFiles := int(failedFilesAtomic.Load())
+	guardDeferred := int(guardDeferredAtomic.Load())
+	guardRetried := int(guardRetriedAtomic.Load())
 
 	// 等待异步 EventTransferComplete 触发的订阅回消与归档全部落盘完成，杜绝紧随其后的订阅状态读到未收敛窗口
 	if deps.EventBus != nil && transferredFiles > 0 {
@@ -1759,10 +2073,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	if queuedFiles > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("进入延迟秒传/后台上传队列 %d 个文件", queuedFiles))
 	}
+	if guardDeferred > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("115 风控暂缓 %d 项待自动重整", guardDeferred))
+	}
 	if failedFiles > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("失败 %d 个文件", failedFiles))
 	}
-	changed := reapedCount > 0 || transferredFiles > 0 || queuedFiles > 0 || failedFiles > 0
+	changed := reapedCount > 0 || transferredFiles > 0 || queuedFiles > 0 || failedFiles > 0 || guardDeferred > 0 || guardRetried > 0
 	summary := fmt.Sprintf("扫描 %d 个已完成种子，无新增待整理文件", len(queue))
 	if len(summaryParts) > 0 {
 		summary = strings.Join(summaryParts, "，")
@@ -1771,11 +2088,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		Changed: changed,
 		Summary: summary,
 		Metrics: map[string]any{
-			"scanned":   len(queue),
-			"succeeded": transferredFiles,
-			"queued":    queuedFiles,
-			"failed":    failedFiles,
-			"reaped":    reapedCount,
+			"scanned":        len(queue),
+			"succeeded":      transferredFiles,
+			"queued":         queuedFiles,
+			"failed":         failedFiles,
+			"guard_deferred": guardDeferred,
+			"guard_retried":  guardRetried,
+			"reaped":         reapedCount,
 		},
 	})
 
@@ -1783,6 +2102,410 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		report(100, summary, nil)
 	}
 	return nil
+}
+
+// collectUpgradeReplaceOldTargets 为开启「洗版 + 自动替旧」的活跃订阅构建待替换旧目标快照。
+// 严格遵循：先新后旧、单集/单电影精确匹配、多版本绝不跨版本互删、同存储域过滤、跳过同路径与保种源文件。
+func collectUpgradeReplaceOldTargets(
+	ctx context.Context,
+	deps transferJobDeps,
+	sub *chain.SubscribeRecord,
+	media *domain.MediaInfo,
+	parsed *domain.ParsedMedia,
+	dirRule resolvedDirectoryPolicy,
+	relPath domain.MediaRelPath,
+	srcPath string,
+	season int,
+	episodes []int,
+	versionID string,
+	videoCount int,
+	isMultiMoviePack bool,
+	isDiscFile bool,
+	isBlurayDir bool,
+	isSpecialExtra bool,
+) []chain.ReplacedTargetSnapshot {
+	if sub == nil || !sub.BestVersion || !sub.ReplaceOldOnUpgrade || deps.DB == nil || deps.TransferChain == nil || media == nil {
+		return nil
+	}
+	tmdbID := media.TMDBID
+	if tmdbID <= 0 {
+		tmdbID = sub.TMDBID
+	}
+	if tmdbID <= 0 {
+		return nil
+	}
+
+	// 单集 / 单电影精确保护
+	var (
+		seasonStr string
+		epStr     string
+		epKey     int
+	)
+	switch media.Type {
+	case domain.MediaTypeTV:
+		if isSpecialExtra || len(episodes) != 1 || episodes[0] <= 0 || season < 0 {
+			return nil
+		}
+		// 若季号为 0，仅允许明确解析出第 0 季（S00），避免未解析季号的默认零值误匹配
+		if season == 0 && (parsed == nil || parsed.BeginSeason == nil || *parsed.BeginSeason != 0) {
+			return nil
+		}
+		seasonStr = fmt.Sprintf("S%02d", season)
+		epStr = fmt.Sprintf("E%02d", episodes[0])
+		epKey = episodes[0]
+	case domain.MediaTypeMovie:
+		if videoCount != 1 || isMultiMoviePack || isDiscFile || isBlurayDir {
+			return nil
+		}
+		if parsed != nil && strings.TrimSpace(parsed.Part) != "" {
+			return nil
+		}
+		epKey = 0
+	default:
+		return nil
+	}
+
+	destIsCloud := isCloudDestPolicy(dirRule)
+	proj := deps.TransferChain.Projector()
+	if dr := strings.TrimSpace(dirRule.DestRoot); dr != "" {
+		if destIsCloud {
+			proj.CloudRoot = dr
+		} else {
+			proj.LocalRoot = dr
+		}
+	}
+
+	newCloudPath := ""
+	newLocalPath := ""
+	newStrmPath := ""
+	if destIsCloud {
+		if cp, err := proj.CloudPath(relPath); err == nil {
+			newCloudPath = normalizeWiringCloudPath(cp)
+			newStrmPath = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(newCloudPath, relPath, proj))
+		}
+	} else {
+		newLocalPath = proj.LocalPath(relPath)
+	}
+
+	// 多版本隔离红线：启用 >= 2 个 VersionRules 时严禁跨版本互删，仅允许清理当前 versionID 对应的旧路径
+	enabledVersionRules := 0
+	for _, vr := range sub.VersionRules {
+		if vr.IsEnabled() {
+			enabledVersionRules++
+		}
+	}
+	if enabledVersionRules >= 2 {
+		vid := strings.TrimSpace(versionID)
+		if vid == "" || sub.VersionProgress == nil {
+			return nil
+		}
+		vp, ok := sub.VersionProgress[vid]
+		if !ok || vp.ExistingRelPaths == nil {
+			return nil
+		}
+		oldRelRaw := strings.TrimSpace(vp.ExistingRelPaths[epKey])
+		if oldRelRaw == "" {
+			return nil
+		}
+		oldRel, err := domain.NewMediaRelPath(oldRelRaw)
+		if err != nil || strings.EqualFold(oldRel.String(), relPath.String()) {
+			return nil
+		}
+		if destIsCloud {
+			destCloudSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+			if !isCloudStorageLabel(destCloudSlug) {
+				destCloudSlug = "u115"
+			}
+			oldCloud := ""
+			if cp, cerr := proj.CloudPath(oldRel); cerr == nil {
+				oldCloud = normalizeWiringCloudPath(cp)
+			}
+			oldFID := ""
+			oldStrm := ""
+			oldDestStorage := ""
+			oldIsDir := false
+			if strmRec, serr := deps.DB.GetStrmByRelPath(ctx, oldRel.String()); serr == nil && strmRec != nil {
+				if cp := normalizeWiringCloudPath(strmRec.CloudPath); cp != "" {
+					oldCloud = cp
+				}
+				oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+				oldStrm = strings.TrimSpace(strmRec.StrmPath)
+				if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
+					oldDestStorage = s
+				}
+			}
+			if oldFID == "" || oldStrm == "" || oldDestStorage == "" {
+				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, oldCloud); serr == nil && strmRec != nil {
+					if oldFID == "" {
+						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+					}
+					if oldStrm == "" {
+						oldStrm = strings.TrimSpace(strmRec.StrmPath)
+					}
+					if oldDestStorage == "" {
+						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
+							oldDestStorage = s
+						}
+					}
+				}
+			}
+			if oldFID == "" || oldDestStorage == "" {
+				if rows, herr := deps.DB.FindSuccessfulTransferHistoryByMediaEpisode(ctx, tmdbID, string(media.Type), seasonStr, epStr, 20); herr == nil {
+					for _, h := range rows {
+						hCloud := normalizeWiringCloudPath(firstNonEmptyWiring(h.CloudPath, h.Dest))
+						if hCloud == oldCloud {
+							if oldFID == "" {
+								if fid := extractFileIDFromHistoryItem(h.DestFileItem); fid != "" {
+									oldFID = fid
+								}
+							}
+							if oldStrm == "" && strings.TrimSpace(h.StrmPath) != "" {
+								oldStrm = strings.TrimSpace(h.StrmPath)
+							}
+							if oldDestStorage == "" {
+								if s := normalizeCloudStorageSlug(h.DestStorage); isCloudStorageLabel(s) {
+									oldDestStorage = s
+								}
+							}
+							if isDirHistoryTarget(h.DestFileItem, h.Mode) {
+								oldIsDir = true
+							}
+							break
+						}
+					}
+				}
+			}
+			if oldDestStorage == "" {
+				oldDestStorage = destCloudSlug
+			}
+			// 仅在同一云存储域且云路径完全相同时跳过（跨云 u115 <-> u139 同路径仍须返回以便清理旧云）
+			if oldCloud == "" || (oldCloud == newCloudPath && oldDestStorage == destCloudSlug) {
+				return nil
+			}
+			if oldStrm == "" {
+				oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(oldCloud, oldRel, proj))
+			}
+			if oldStrm != "" && (sameWiringLocalPath(oldStrm, srcPath) || sameWiringLocalPath(oldStrm, newStrmPath)) {
+				oldStrm = ""
+			}
+			return []chain.ReplacedTargetSnapshot{{
+				Dest:         oldCloud,
+				DestStorage:  oldDestStorage,
+				RemoteFileID: oldFID,
+				CloudPath:    oldCloud,
+				StrmPath:     oldStrm,
+				IsDir:        oldIsDir,
+			}}
+		}
+		oldLocal := proj.LocalPath(oldRel)
+		if oldLocal == "" || sameWiringLocalPath(oldLocal, newLocalPath) || sameWiringLocalPath(oldLocal, srcPath) {
+			return nil
+		}
+		return []chain.ReplacedTargetSnapshot{{
+			Dest:        oldLocal,
+			DestStorage: "local",
+		}}
+	}
+
+	// 单版本订阅（天然兼容工作流先入库的 CR 文件）：查全库同剧同季同单集成功记录
+	histRows, err := deps.DB.FindSuccessfulTransferHistoryByMediaEpisode(ctx, tmdbID, string(media.Type), seasonStr, epStr, 20)
+	if err != nil || len(histRows) == 0 {
+		return nil
+	}
+
+	destCloudSlug := normalizeCloudStorageSlug(dirRule.DestStorage)
+	if destIsCloud && !isCloudStorageLabel(destCloudSlug) {
+		destCloudSlug = "u115"
+	}
+
+	seen := make(map[string]bool, len(histRows))
+	out := make([]chain.ReplacedTargetSnapshot, 0, len(histRows))
+	for _, h := range histRows {
+		oldIsCloud := isCloudStorageLabel(h.DestStorage) || strings.TrimSpace(h.CloudPath) != ""
+		if oldIsCloud != destIsCloud {
+			continue
+		}
+		if destIsCloud {
+			oldCloud := normalizeWiringCloudPath(firstNonEmptyWiring(h.CloudPath, h.Dest))
+			if oldCloud == "" {
+				continue
+			}
+			oldFID := extractFileIDFromHistoryItem(h.DestFileItem)
+			oldStrm := strings.TrimSpace(h.StrmPath)
+			snapDestStorage := normalizeCloudStorageSlug(h.DestStorage)
+			if !isCloudStorageLabel(snapDestStorage) {
+				snapDestStorage = ""
+			}
+			if (oldFID == "" || oldStrm == "" || snapDestStorage == "") && h.ID > 0 {
+				if strmRec, serr := deps.DB.GetStrmByTransferID(ctx, h.ID); serr == nil && strmRec != nil {
+					if oldFID == "" {
+						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+					}
+					if oldStrm == "" {
+						oldStrm = strings.TrimSpace(strmRec.StrmPath)
+					}
+					if snapDestStorage == "" {
+						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
+							snapDestStorage = s
+						}
+					}
+				}
+			}
+			if oldFID == "" || oldStrm == "" || snapDestStorage == "" {
+				if strmRec, serr := deps.DB.GetStrmByCloudPath(ctx, oldCloud); serr == nil && strmRec != nil {
+					if oldFID == "" {
+						oldFID = strings.TrimSpace(strmRec.RemoteFileID)
+					}
+					if oldStrm == "" {
+						oldStrm = strings.TrimSpace(strmRec.StrmPath)
+					}
+					if snapDestStorage == "" {
+						if s := normalizeCloudStorageSlug(strmRec.StorageSlug); isCloudStorageLabel(s) {
+							snapDestStorage = s
+						}
+					}
+				}
+			}
+			if snapDestStorage == "" {
+				snapDestStorage = "u115"
+			}
+			// 隔离不同云存储域（u115 vs u139）：仅同云且同路径才跳过
+			if oldCloud == newCloudPath && snapDestStorage == destCloudSlug {
+				continue
+			}
+			if oldStrm == "" {
+				if oldRel, rerr := proj.FromCloud(oldCloud); rerr == nil {
+					oldStrm = strings.TrimSpace(deps.TransferChain.ResolveStrmPath(oldCloud, oldRel, proj))
+				}
+			}
+			if oldStrm != "" && (sameWiringLocalPath(oldStrm, srcPath) || sameWiringLocalPath(oldStrm, newStrmPath)) {
+				oldStrm = ""
+			}
+			dedupKey := "cloud:" + snapDestStorage + "|" + oldCloud + "|" + oldFID
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
+			out = append(out, chain.ReplacedTargetSnapshot{
+				LogID:        h.ID,
+				Dest:         h.Dest,
+				DestStorage:  snapDestStorage,
+				RemoteFileID: oldFID,
+				CloudPath:    oldCloud,
+				StrmPath:     oldStrm,
+				IsDir:        isDirHistoryTarget(h.DestFileItem, h.Mode),
+			})
+			continue
+		}
+
+		oldDest := strings.TrimSpace(h.Dest)
+		if oldDest == "" || sameWiringLocalPath(oldDest, newLocalPath) || sameWiringLocalPath(oldDest, srcPath) {
+			continue
+		}
+		dedupKey := "local:" + filepath.Clean(oldDest)
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		out = append(out, chain.ReplacedTargetSnapshot{
+			LogID:       h.ID,
+			Dest:        oldDest,
+			DestStorage: "local",
+		})
+	}
+	return out
+}
+
+func isCloudDestPolicy(pol resolvedDirectoryPolicy) bool {
+	if isCloudStorageLabel(pol.DestStorage) {
+		return true
+	}
+	return pol.Mode == chain.TransferModeLocalUpload115 ||
+		pol.Mode == chain.TransferModeLocalRapid115 ||
+		pol.Mode == chain.TransferModeCloud115Move
+}
+
+func isCloudStorageLabel(s string) bool {
+	low := normalizeCloudStorageSlug(s)
+	return low == "u115" || low == "u139"
+}
+
+func normalizeWiringCloudPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(trimmed, "\\", "/"), "/"))
+	if cleaned == "/" || cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func firstNonEmptyWiring(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func sameWiringLocalPath(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	absA, err1 := filepath.Abs(ta)
+	absB, err2 := filepath.Abs(tb)
+	if err1 == nil && err2 == nil {
+		return filepath.Clean(absA) == filepath.Clean(absB)
+	}
+	return filepath.Clean(ta) == filepath.Clean(tb)
+}
+
+func isDirHistoryTarget(destFileItem any, mode string) bool {
+	if m, ok := destFileItem.(map[string]any); ok && m != nil {
+		if b, ok := m["is_dir"].(bool); ok && b {
+			return true
+		}
+		if t, ok := m["type"].(string); ok && strings.EqualFold(strings.TrimSpace(t), "dir") {
+			return true
+		}
+	}
+	lowMode := strings.ToLower(strings.TrimSpace(mode))
+	return strings.Contains(lowMode, "bluray") || strings.Contains(lowMode, "bdmv")
+}
+
+func extractFileIDFromHistoryItem(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	for _, key := range []string{"fileid", "file_id", "remote_file_id"} {
+		if raw, exists := m[key]; exists && raw != nil {
+			switch x := raw.(type) {
+			case string:
+				if t := strings.TrimSpace(x); t != "" {
+					return t
+				}
+			case float64:
+				if x > 0 {
+					return strconv.FormatInt(int64(x), 10)
+				}
+			case int64:
+				if x > 0 {
+					return strconv.FormatInt(x, 10)
+				}
+			case int:
+				if x > 0 {
+					return strconv.Itoa(x)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // resolveTransferThreads 读取运行期 TRANSFER_THREADS 并发整理协程数（范围 1-16，默认 2）。

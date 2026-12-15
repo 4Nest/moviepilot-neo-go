@@ -106,7 +106,10 @@ type TorrentItem struct {
 	UploadSpeed       int64    `json:"upload_speed"`
 	AddedOn           int64    `json:"added_on"`      // Unix 秒
 	CompletionOn      int64    `json:"completion_on"` // Unix 秒
+	SeedingTime       int64    `json:"seeding_time,omitempty"`
 	LastActivity      int64    `json:"last_activity"` // Unix 秒
+	Tracker           string   `json:"tracker,omitempty"`
+	TrackerMsg        string   `json:"tracker_msg,omitempty"`
 	NumSeeds          int      `json:"num_seeds,omitempty"`
 	NumComplete       int      `json:"num_complete,omitempty"`
 	NumLeechs         int      `json:"num_leechs,omitempty"`
@@ -1001,15 +1004,21 @@ func (l *loggedDownloader) AddTorrent(ctx context.Context, opts AddOptions) (*Ad
 		}
 		already = res.AlreadyExists
 	}
-	// 成功明细记 DEBUG，由上层业务入口（手动推送/订阅自动推送）统一写入携带站点与订阅上下文的单条 INFO，避免重复刷屏
-	l.logger.DebugContext(ctx, fmt.Sprintf("下载器[%s]接收种子完成", l.inner.Name()),
+	msg := fmt.Sprintf("下载器[%s]接收种子完成", l.inner.Name())
+	if name != "" {
+		msg = fmt.Sprintf("下载器[%s]接收种子完成：%s", l.inner.Name(), name)
+	}
+	// 无论手动或自动推送，每一个成功接收的种子都在 download.jsonl 留下清晰 INFO 记录
+	l.logger.InfoContext(ctx, msg,
 		"downloader", l.inner.Name(),
 		"type", l.inner.Type(),
+		"action", "add",
 		"title", name,
 		"hash", hash,
 		"save_path", opts.SavePath,
 		"category", opts.Category,
 		"tags", strings.Join(opts.Tags, ","),
+		"paused", opts.Paused,
 		"already_exists", already,
 		"span_ms", elapsedMs,
 	)
@@ -1121,26 +1130,101 @@ func (l *loggedDownloader) RemoveTorrents(ctx context.Context, hashes []string, 
 }
 
 func (l *loggedDownloader) SetTorrentTags(ctx context.Context, hashes []string, tags []string, appendMode bool) error {
-	return l.inner.SetTorrentTags(ctx, hashes, tags, appendMode)
+	startAt := time.Now()
+	err := l.inner.SetTorrentTags(ctx, hashes, tags, appendMode)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	firstHash := firstHashSample(hashes)
+	tagsText := strings.Join(tags, ",")
+	modeLabel := "覆写"
+	if appendMode {
+		modeLabel = "追加"
+	}
+	if err != nil {
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]更新种子标签失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "set_tags",
+			"count", len(hashes),
+			"hash", firstHash,
+			"tags", tagsText,
+			"append", appendMode,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return err
+	}
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已%s %d 个种子标签：%s", l.inner.Name(), modeLabel, len(hashes), tagsText),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "set_tags",
+		"count", len(hashes),
+		"hash", firstHash,
+		"tags", tagsText,
+		"append", appendMode,
+		"span_ms", elapsedMs,
+	)
+	return nil
 }
 
 func (l *loggedDownloader) SetTorrentCategory(ctx context.Context, hashes []string, category string) error {
-	return l.inner.SetTorrentCategory(ctx, hashes, category)
+	startAt := time.Now()
+	err := l.inner.SetTorrentCategory(ctx, hashes, category)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	firstHash := firstHashSample(hashes)
+	if err != nil {
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]更新种子分类失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "set_category",
+			"count", len(hashes),
+			"hash", firstHash,
+			"category", category,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return err
+	}
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已更新 %d 个种子分类为 %s", l.inner.Name(), len(hashes), category),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "set_category",
+		"count", len(hashes),
+		"hash", firstHash,
+		"category", category,
+		"span_ms", elapsedMs,
+	)
+	return nil
 }
 
 func (l *loggedDownloader) SetSpeedLimit(ctx context.Context, limit SpeedLimit) error {
 	startAt := time.Now()
 	err := l.inner.SetSpeedLimit(ctx, limit)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	attrs := []any{
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "speed_limit",
+		"span_ms", elapsedMs,
+	}
+	if limit.DownloadKBps != nil {
+		attrs = append(attrs, "download_kbps", *limit.DownloadKBps)
+	}
+	if limit.UploadKBps != nil {
+		attrs = append(attrs, "upload_kbps", *limit.UploadKBps)
+	}
 	if err != nil {
 		reason, status := classifyDriverError(err)
-		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]调整限速失败：%s", l.inner.Name(), reason),
-			"downloader", l.inner.Name(), "type", l.inner.Type(), "reason", reason, "status", status,
-			"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+		attrs = append(attrs, "reason", reason, "status", status, "error", err.Error())
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]调整限速失败：%s", l.inner.Name(), reason), attrs...)
 		return err
 	}
-	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已更新全局限速配置", l.inner.Name()),
-		"downloader", l.inner.Name(), "type", l.inner.Type(), "action", "speed_limit",
-		"span_ms", time.Since(startAt).Milliseconds())
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]已更新全局限速配置", l.inner.Name()), attrs...)
 	return nil
 }
 

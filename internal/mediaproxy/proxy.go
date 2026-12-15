@@ -325,15 +325,27 @@ func (p *Proxy) handlePlayingProgress(w http.ResponseWriter, r *http.Request) {
 		}
 		if json.Unmarshal(bodyBytes, &prog) == nil && prog.ItemID != "" {
 			rt := prog.RunTimeTicks
-			if rt <= 0 {
-				if m, ok := p.lookupSourceMapping(prog.ItemID, ""); ok && m.RuntimeTicks > 0 {
+			isKnownNonEpisode := false
+			if m, ok := p.lookupSourceMapping(prog.ItemID, ""); ok {
+				if rt <= 0 && m.RuntimeTicks > 0 {
 					rt = m.RuntimeTicks
 				}
+				if m.ItemType != "" && !strings.EqualFold(m.ItemType, "Episode") && m.SeriesID == "" {
+					isKnownNonEpisode = true
+				}
 			}
-			if rt > 0 && prog.PositionTicks > 0 {
+			if !isKnownNonEpisode && rt > 0 && prog.PositionTicks > 0 {
 				remainSec := (rt - prog.PositionTicks) / 10_000_000
 				if remainSec >= 0 && remainSec <= int64(p.cfg.PrewarmLeadSeconds) {
-					p.triggerPrewarmNextEpisodes(prog.ItemID, r.Header.Get("User-Agent"), p.linkCache.ResolveIPBucket(r), "progress")
+					p.triggerPrewarmNextEpisodes(
+						prog.ItemID,
+						r.Header.Get("User-Agent"),
+						p.linkCache.ResolveIPBucket(r),
+						p.linkCache.ResolvePlaybackClientIP(r),
+						ExtractEmbyDeviceID(r),
+						"progress",
+						false,
+					)
 				}
 			}
 		}
@@ -694,14 +706,16 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetAddr := p.upstreamURL.Host
-	if !strings.Contains(targetAddr, ":") {
+	host := p.upstreamURL.Hostname()
+	port := p.upstreamURL.Port()
+	if port == "" {
 		if strings.EqualFold(p.upstreamURL.Scheme, "https") {
-			targetAddr += ":443"
+			port = "443"
 		} else {
-			targetAddr += ":80"
+			port = "80"
 		}
 	}
+	targetAddr := net.JoinHostPort(host, port)
 
 	var upConn net.Conn
 	var err error
@@ -732,6 +746,9 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	outReq := r.Clone(context.Background())
 	outReq.URL.Scheme = p.upstreamURL.Scheme
 	outReq.URL.Host = p.upstreamURL.Host
+	if p.upstreamURL.Path != "" && p.upstreamURL.Path != "/" {
+		outReq.URL.Path = singleJoiningSlash(p.upstreamURL.Path, outReq.URL.Path)
+	}
 	outReq.Host = p.upstreamURL.Host
 	outReq.RequestURI = ""
 	if err := outReq.Write(upConn); err != nil {

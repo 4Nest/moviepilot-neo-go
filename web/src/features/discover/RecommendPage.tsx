@@ -22,6 +22,7 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
 import {
   type ExtendedMediaItem,
   MediaRail,
@@ -243,6 +244,8 @@ export default function RecommendPage() {
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
   const [seasonSubTarget, setSeasonSubTarget] = useState<ExtendedMediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
+  const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
+  const { quickSubscribeMovie } = useQuickMovieSubscribe()
 
   // 拉取插件/扩展推荐源（若后端无扩展源则平滑回退内置 15 榜单）
   const extraSourcesQ = useQuery({
@@ -525,10 +528,12 @@ export default function RecommendPage() {
                     setEditingSub(null)
                     setSubTarget(null)
                     setSeasonSubTarget(media)
-                  } else {
+                  } else if (openEditAfterAdd) {
                     setEditingSub(null)
                     setSeasonSubTarget(null)
                     setSubTarget(media)
+                  } else {
+                    void quickSubscribeMovie(media)
                   }
                 }}
               />
@@ -646,6 +651,10 @@ export default function RecommendPage() {
         }}
         media={seasonSubTarget}
         subscribes={subscribesQ.data}
+        onOpenEdit={sub => {
+          setSubTarget(null)
+          setEditingSub(sub)
+        }}
       />
     </div>
   )

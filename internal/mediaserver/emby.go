@@ -23,8 +23,10 @@ type EmbyJellyfinClient struct {
 	apiPrefix  string // Emby 使用 "/emby"，Jellyfin 使用 ""
 	httpClient *http.Client
 
-	mu     sync.RWMutex
-	userID string
+	mu          sync.RWMutex
+	userID      string
+	libCache    []Library
+	libCachedAt time.Time
 }
 
 // NewEmbyClient 创建 Emby 4.10 客户端。
@@ -582,27 +584,153 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 	return items, resp.TotalRecordCount, nil
 }
 
+// cachedLibraries 获取带 5 分钟 TTL 缓存的媒体库列表（用于局部刷新路径归属校验，避免每次刷新重复拉取）。
+func (c *EmbyJellyfinClient) cachedLibraries(ctx context.Context) ([]Library, error) {
+	c.mu.RLock()
+	if len(c.libCache) > 0 && time.Since(c.libCachedAt) < 5*time.Minute {
+		out := append([]Library(nil), c.libCache...)
+		c.mu.RUnlock()
+		return out, nil
+	}
+	c.mu.RUnlock()
+
+	libs, err := c.GetLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.libCache = append([]Library(nil), libs...)
+	c.libCachedAt = time.Now()
+	c.mu.Unlock()
+	return libs, nil
+}
+
+// InspectRefreshPaths 核验待刷路径是否落入 Emby/Jellyfin 任意已配置媒体库根目录。
+// 返回命中的媒体库名称、未落入任何媒体库的路径，以及当前已知的全部媒体库根路径。
+func (c *EmbyJellyfinClient) InspectRefreshPaths(ctx context.Context, paths []string) (matchedLibs []string, unmatchedPaths []string, libraryRoots []string) {
+	if len(paths) == 0 {
+		return nil, nil, nil
+	}
+	libs, err := c.cachedLibraries(ctx)
+	if err != nil || len(libs) == 0 {
+		return nil, nil, nil
+	}
+	type rootEntry struct {
+		libName string
+		root    string
+	}
+	var roots []rootEntry
+	seenRoot := make(map[string]struct{})
+	for _, lib := range libs {
+		for _, loc := range lib.Paths {
+			norm := normalizeMediaPath(loc)
+			if norm == "" {
+				continue
+			}
+			roots = append(roots, rootEntry{libName: lib.Name, root: norm})
+			if _, ok := seenRoot[norm]; !ok {
+				seenRoot[norm] = struct{}{}
+				libraryRoots = append(libraryRoots, norm)
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return nil, nil, nil
+	}
+
+	seenMatched := make(map[string]struct{})
+	for _, rawPath := range paths {
+		normPath := normalizeMediaPath(rawPath)
+		if normPath == "" {
+			continue
+		}
+		bestLen := -1
+		bestLib := ""
+		for _, r := range roots {
+			if pathUnderRoot(normPath, r.root) && len(r.root) > bestLen {
+				bestLen = len(r.root)
+				bestLib = r.libName
+			}
+		}
+		if bestLib != "" {
+			if _, ok := seenMatched[bestLib]; !ok {
+				seenMatched[bestLib] = struct{}{}
+				matchedLibs = append(matchedLibs, bestLib)
+			}
+		} else {
+			unmatchedPaths = append(unmatchedPaths, rawPath)
+		}
+	}
+	return matchedLibs, unmatchedPaths, libraryRoots
+}
+
+func normalizeMediaPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if p == "" {
+		return ""
+	}
+	if p != "/" {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+func pathUnderRoot(target, root string) bool {
+	if root == "" {
+		return false
+	}
+	if root == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	if strings.EqualFold(target, root) {
+		return true
+	}
+	return len(target) > len(root) && strings.EqualFold(target[:len(root)], root) && target[len(root)] == '/'
+}
+
+// RefreshUpdate 描述一次媒体库局部刷新事件（对应 Emby / Jellyfin POST /Library/Media/Updated）。
+type RefreshUpdate struct {
+	Path       string `json:"Path"`
+	UpdateType string `json:"UpdateType"` // Created | Modified | Deleted
+}
+
 // RefreshByPaths 向 Emby / Jellyfin 发送批量精准路径局部刷新（POST /Library/Media/Updated），
 // 仅在接口不支持（404/405）时安全降级为按受影响库 ID 刷新。
 func (c *EmbyJellyfinClient) RefreshByPaths(ctx context.Context, paths []string) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	type mediaUpdate struct {
-		Path       string `json:"Path"`
-		UpdateType string `json:"UpdateType"`
-	}
-	updates := make([]mediaUpdate, 0, len(paths))
+	updates := make([]RefreshUpdate, 0, len(paths))
 	for _, p := range paths {
 		p = strings.TrimSpace(p)
 		if p != "" {
-			updates = append(updates, mediaUpdate{Path: p, UpdateType: "Created"})
+			updates = append(updates, RefreshUpdate{Path: p, UpdateType: "Created"})
 		}
 	}
+	return c.RefreshByUpdates(ctx, updates)
+}
+
+// RefreshByUpdates 向 Emby / Jellyfin 发送带 UpdateType（Created/Modified/Deleted）的批量局部刷新。
+func (c *EmbyJellyfinClient) RefreshByUpdates(ctx context.Context, updates []RefreshUpdate) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	status, err := c.doJSON(ctx, http.MethodPost, "/Library/Media/Updated", nil, map[string]any{"Updates": updates}, nil)
+	cleaned := make([]RefreshUpdate, 0, len(updates))
+	for _, u := range updates {
+		p := strings.TrimSpace(u.Path)
+		if p == "" {
+			continue
+		}
+		ut := strings.TrimSpace(u.UpdateType)
+		if ut == "" {
+			ut = "Created"
+		}
+		cleaned = append(cleaned, RefreshUpdate{Path: p, UpdateType: ut})
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	status, err := c.doJSON(ctx, http.MethodPost, "/Library/Media/Updated", nil, map[string]any{"Updates": cleaned}, nil)
 	if err == nil {
 		return nil
 	}

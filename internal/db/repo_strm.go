@@ -135,7 +135,19 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 
 // GetStrmByRelPath 按 media_rel_path 查询最新一条 STRM 记录。
 func (d *DB) GetStrmByRelPath(ctx context.Context, mediaRelPath string) (*domain.StrmRecord, error) {
-	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE media_rel_path = ? ORDER BY id DESC LIMIT 1`, mediaRelPath))
+	return d.GetStrmByStorageAndRelPath(ctx, "", mediaRelPath)
+}
+
+// GetStrmByStorageAndRelPath 按 (storage_slug, media_rel_path) 查询最新一条 STRM 记录，支持多云隔离；
+// storageSlug 为空时退化为跨云按 media_rel_path 查询。
+func (d *DB) GetStrmByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmRecord, error) {
+	var row *sql.Row
+	if s := strings.TrimSpace(storageSlug); s != "" {
+		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND media_rel_path = ? ORDER BY id DESC LIMIT 1`, s, mediaRelPath)
+	} else {
+		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE media_rel_path = ? ORDER BY id DESC LIMIT 1`, mediaRelPath)
+	}
+	r, err := scanStrmRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -145,6 +157,15 @@ func (d *DB) GetStrmByRelPath(ctx context.Context, mediaRelPath string) (*domain
 // GetStrmByPickCode 按 (storage_slug, pick_code) 查询 STRM 记录。
 func (d *DB) GetStrmByPickCode(ctx context.Context, storageSlug, pickCode string) (*domain.StrmRecord, error) {
 	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND pick_code = ? ORDER BY id DESC LIMIT 1`, storageSlug, pickCode))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+// GetStrmByRemoteFileID 按 (storage_slug, remote_file_id) 查询 STRM 记录（供移动云盘等非 pick_code 网盘反查）。
+func (d *DB) GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error) {
+	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY id DESC LIMIT 1`, storageSlug, remoteFileID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -280,10 +301,25 @@ func (d *DB) GetStrmMediaInfo(ctx context.Context, storageSlug, mediaKey string)
 
 // GetStrmMediaInfoByRelPath 按 media_rel_path 读取最新一条 MediaInfo 缓存。
 func (d *DB) GetStrmMediaInfoByRelPath(ctx context.Context, mediaRelPath string) (*domain.StrmMediaInfo, error) {
-	info, err := scanStrmMediaInfo(d.QueryRow(ctx,
-		`SELECT `+strmMediaInfoCols+` FROM strm_mediainfo_cache WHERE media_rel_path = ? ORDER BY id DESC LIMIT 1`,
-		mediaRelPath,
-	))
+	return d.GetStrmMediaInfoByStorageAndRelPath(ctx, "", mediaRelPath)
+}
+
+// GetStrmMediaInfoByStorageAndRelPath 按 (storage_slug, media_rel_path) 读取最新一条 MediaInfo 缓存，支持多云隔离；
+// storageSlug 为空时退化为跨云按 media_rel_path 查询。
+func (d *DB) GetStrmMediaInfoByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmMediaInfo, error) {
+	var row *sql.Row
+	if s := strings.TrimSpace(storageSlug); s != "" {
+		row = d.QueryRow(ctx,
+			`SELECT `+strmMediaInfoCols+` FROM strm_mediainfo_cache WHERE storage_slug = ? AND media_rel_path = ? ORDER BY id DESC LIMIT 1`,
+			s, mediaRelPath,
+		)
+	} else {
+		row = d.QueryRow(ctx,
+			`SELECT `+strmMediaInfoCols+` FROM strm_mediainfo_cache WHERE media_rel_path = ? ORDER BY id DESC LIMIT 1`,
+			mediaRelPath,
+		)
+	}
+	info, err := scanStrmMediaInfo(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -334,37 +370,20 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 		info.ProbedSource, info.ProbeStatus, info.LastError, now,
 	)
 	if err == nil && strings.TrimSpace(info.MediaRelPath) != "" {
-		// 同步更新 strm_record.mediainfo_status 维护部分索引一致性
-		_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE media_rel_path = ?`, info.ProbeStatus, info.MediaRelPath)
+		// 按 storage_slug 隔离同步更新 strm_record.mediainfo_status 维护部分索引一致性
+		_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE storage_slug = ? AND media_rel_path = ?`, info.ProbeStatus, info.StorageSlug, info.MediaRelPath)
 	}
 	return err
 }
 
-// CountStrmMediaInfoStats 统计 strm_mediainfo_cache 已就绪缓存数与待探测数（含尚未建缓存的 strm_record）。
+// CountStrmMediaInfoStats 按现存 strm_record 同口径统计已就绪 MediaInfo 数与未就绪（待探测/失败）数，
+// 排除 strm_mediainfo_cache 中已无对应 strm_record 的孤儿缓存记录，避免统计值大于 STRM 总数。
 func (d *DB) CountStrmMediaInfoStats(ctx context.Context) (cached int64, pending int64, err error) {
-	if err = d.QueryRow(ctx,
-		`SELECT COUNT(*) FROM strm_mediainfo_cache WHERE probe_status = 'ready'`,
-	).Scan(&cached); err != nil {
+	ready, pend, failed, err := d.CountStrmRecordMediaInfoStats(ctx)
+	if err != nil {
 		return 0, 0, err
 	}
-	var unreadyCache int64
-	if err = d.QueryRow(ctx,
-		`SELECT COUNT(*) FROM strm_mediainfo_cache WHERE probe_status != 'ready'`,
-	).Scan(&unreadyCache); err != nil {
-		return cached, 0, err
-	}
-	var uncachedStrms int64
-	if err = d.QueryRow(ctx,
-		`SELECT COUNT(*) FROM strm_record r
-		 WHERE r.media_rel_path != ''
-		   AND NOT EXISTS (
-			 SELECT 1 FROM strm_mediainfo_cache c
-			 WHERE c.media_rel_path = r.media_rel_path
-		   )`,
-	).Scan(&uncachedStrms); err != nil {
-		return cached, unreadyCache, nil
-	}
-	return cached, unreadyCache + uncachedStrms, nil
+	return ready, pend + failed, nil
 }
 
 // CountStrmRecords 返回 strm_record 表中的总记录数。
@@ -376,7 +395,7 @@ func (d *DB) CountStrmRecords(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-// CountStrmRecordMediaInfoStats 按当前 strm_record 表同口径统计 MediaInfo 已就绪/待探测/失败条数。
+// CountStrmRecordMediaInfoStats 按当前 strm_record 表按 (storage_slug, media_rel_path) 多云隔离同口径统计 MediaInfo 已就绪/待探测/失败条数。
 func (d *DB) CountStrmRecordMediaInfoStats(ctx context.Context) (ready int64, pending int64, failed int64, err error) {
 	const q = `
 		SELECT
@@ -385,7 +404,7 @@ func (d *DB) CountStrmRecordMediaInfoStats(ctx context.Context) (ready int64, pe
 			SUM(CASE WHEN c.prio = 1 THEN 1 ELSE 0 END)
 		FROM strm_record r
 		LEFT JOIN (
-			SELECT media_rel_path,
+			SELECT storage_slug, media_rel_path,
 				MAX(CASE
 					WHEN probe_status = 'ready' THEN 3
 					WHEN probe_status = 'pending' THEN 2
@@ -394,8 +413,8 @@ func (d *DB) CountStrmRecordMediaInfoStats(ctx context.Context) (ready int64, pe
 				END) AS prio
 			FROM strm_mediainfo_cache
 			WHERE media_rel_path != ''
-			GROUP BY media_rel_path
-		) c ON c.media_rel_path = r.media_rel_path
+			GROUP BY storage_slug, media_rel_path
+		) c ON c.storage_slug = r.storage_slug AND c.media_rel_path = r.media_rel_path
 	`
 	var nr, np, nf sql.NullInt64
 	if err = d.QueryRow(ctx, q).Scan(&nr, &np, &nf); err != nil {
@@ -428,7 +447,7 @@ func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain
 		FROM strm_record
 		WHERE mediainfo_status = 'pending'
 		  AND media_rel_path != ''
-		  AND (pick_code != '' OR (share_code != '' AND remote_file_id != ''))
+		  AND (pick_code != '' OR remote_file_id != '')
 		ORDER BY updated_at DESC
 		LIMIT ?
 	`
@@ -470,13 +489,25 @@ func (d *DB) LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error
 	return out, rows.Err()
 }
 
-// LoadAllCloudFileCache 一次性批量加载指定存储全部非目录云盘文件缓存（供全盘审计内存 Map 比对）。
+// LoadAllCloudFileCache 一次性批量加载指定存储（传空字符串表示全部云盘）全部非目录云盘文件缓存（供全盘审计内存 Map 比对）。
 func (d *DB) LoadAllCloudFileCache(ctx context.Context, storageSlug string) ([]CloudFileCacheRecord, error) {
-	rows, err := d.Query(ctx, `
-		SELECT `+cloudFileCacheCols+`
-		FROM cloud_file_cache
-		WHERE storage_slug = ? AND is_dir = ?
-	`, storageSlug, false)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(storageSlug) == "" {
+		rows, err = d.Query(ctx, `
+			SELECT `+cloudFileCacheCols+`
+			FROM cloud_file_cache
+			WHERE is_dir = ?
+		`, false)
+	} else {
+		rows, err = d.Query(ctx, `
+			SELECT `+cloudFileCacheCols+`
+			FROM cloud_file_cache
+			WHERE storage_slug = ? AND is_dir = ?
+		`, storageSlug, false)
+	}
 	if err != nil {
 		return nil, err
 	}

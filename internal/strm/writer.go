@@ -235,6 +235,8 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	sigFileID := ""
 	if in.ShareCode != "" {
 		sigFileID = in.RemoteFileID
+	} else if in.PickCode == "" && in.RemoteFileID != "" {
+		sigFileID = in.RemoteFileID
 	} else if strings.Contains(tpl, "{{") && strings.Contains(tpl, "{{file_id}}") {
 		sigFileID = in.RemoteFileID
 	}
@@ -282,7 +284,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 		}
 	}
 
-	includePath := in.PickCode == "" && in.ShareCode == "" && in.MediaRelPath != ""
+	includePath := in.PickCode == "" && in.ShareCode == "" && in.RemoteFileID == "" && in.MediaRelPath != ""
 	sigRelPath := ""
 	if includePath {
 		sigRelPath = in.MediaRelPath.String()
@@ -307,6 +309,27 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 		}
 		pb.WriteString("/p/")
 		pb.WriteString(url.PathEscape(in.PickCode))
+		if sig != "" {
+			pb.WriteByte('/')
+			pb.WriteString(url.PathEscape(sig))
+		}
+		if cleanFile != "" {
+			pb.WriteByte('/')
+			pb.WriteString(cleanFile)
+		}
+		return pb.String()
+	}
+
+	// 1b. 非 pick_code 自有云盘（如移动云盘 u139，以 RemoteFileID 为主键）-> /redirect/s/<storage>/f/<file_id>[/<sig>]/<可读原味文件名>
+	if in.PickCode == "" && in.ShareCode == "" && in.RemoteFileID != "" {
+		var pb strings.Builder
+		pb.WriteString(base)
+		if slug != "u115" {
+			pb.WriteString("/s/")
+			pb.WriteString(url.PathEscape(slug))
+		}
+		pb.WriteString("/f/")
+		pb.WriteString(url.PathEscape(in.RemoteFileID))
 		if sig != "" {
 			pb.WriteByte('/')
 			pb.WriteString(url.PathEscape(sig))
@@ -568,7 +591,13 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 		cfg.Publisher.Publish(ctx, domain.EventStrmDeleted, map[string]any{"strm_path": strmPath})
 	}
 	if cfg.Refresher != nil {
-		_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+		if dr, ok := cfg.Refresher.(interface {
+			ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
+		}); ok {
+			_ = dr.ScheduleDeleteRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+		} else {
+			_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+		}
 	}
 	return nil
 }

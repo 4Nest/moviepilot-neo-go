@@ -189,6 +189,14 @@ func (s *Server) handleSaveSyncDeleteConfig(w http.ResponseWriter, r *http.Reque
 		"webhook_base_url": cur.WebhookBaseURL,
 	}
 	if err := s.deps.DB.SetConfig(ctx, SyncDeleteConfigKey, payload); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeMediaServer).WarnContext(ctx, "保存同步删除策略失败",
+				"mode", cur.Mode,
+				"enabled", cur.Enabled,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "保存同步删除配置失败")
 		return
 	}
@@ -201,6 +209,21 @@ func (s *Server) handleSaveSyncDeleteConfig(w http.ResponseWriter, r *http.Reque
 	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": SyncDeleteConfigKey})
+	}
+	if s.deps.Logs != nil {
+		prefixCount := 0
+		if updated.EmbyPathPrefix != "" {
+			prefixCount = 1
+		}
+		s.deps.Logs.Logger(domain.ScopeMediaServer).InfoContext(ctx, "同步删除策略已保存",
+			"enabled", updated.Enabled,
+			"mode", updated.Mode,
+			"auto_delete_cloud", updated.Mode == mediaserver.SyncDeleteModeAutoBoth,
+			"notify_telegram", updated.NotifyTelegram,
+			"skip_virtual", updated.SkipVirtual,
+			"mapping_count", prefixCount,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
@@ -231,8 +254,10 @@ func (s *Server) listEmbyClients() []*mediaserver.EmbyJellyfinClient {
 }
 
 func (s *Server) currentWebhookAPIToken() string {
-	if s.deps.Config != nil && strings.TrimSpace(s.deps.Config.Bootstrap.APIToken) != "" {
-		return strings.TrimSpace(s.deps.Config.Bootstrap.APIToken)
+	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
+		if tok := strings.TrimSpace(s.deps.Config.Bootstrap.GetAPIToken()); tok != "" {
+			return tok
+		}
 	}
 	return ""
 }
@@ -309,8 +334,10 @@ func (s *Server) handleScripterXSetup(w http.ResponseWriter, r *http.Request) {
 
 	apiToken := s.currentWebhookAPIToken()
 	results := make([]mediaserver.ScripterXServerStatus, 0, len(targets))
+	targetNames := make([]string, 0, len(targets))
 	var errs []string
 	for _, ec := range targets {
+		targetNames = append(targetNames, ec.Config().Name)
 		st, err := mediaserver.SetupScripterX(ctx, ec, callbackBase, apiToken)
 		results = append(results, st)
 		if err != nil {
@@ -333,12 +360,28 @@ func (s *Server) handleScripterXSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(errs) > 0 {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeMediaServer).WarnContext(ctx, "Scripter-X 一键安装失败",
+				"servers", targetNames,
+				"success_count", len(targets)-len(errs),
+				"error_count", len(errs),
+				"error", strings.Join(errs, "；"),
+				"actor", actorFromContext(ctx),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: false,
 			Message: strings.Join(errs, "；"),
 			Data:    map[string]any{"servers": results},
 		})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeMediaServer).InfoContext(ctx, "Scripter-X 一键安装成功",
+			"servers", targetNames,
+			"server_count", len(results),
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
@@ -366,8 +409,10 @@ func (s *Server) handleScripterXRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results := make([]mediaserver.ScripterXServerStatus, 0, len(targets))
+	targetNames := make([]string, 0, len(targets))
 	var errs []string
 	for _, ec := range targets {
+		targetNames = append(targetNames, ec.Config().Name)
 		st, err := mediaserver.RemoveScripterX(ctx, ec)
 		results = append(results, st)
 		if err != nil {
@@ -375,12 +420,28 @@ func (s *Server) handleScripterXRemove(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeMediaServer).WarnContext(ctx, "Scripter-X 卸载失败",
+				"servers", targetNames,
+				"success_count", len(targets)-len(errs),
+				"error_count", len(errs),
+				"error", strings.Join(errs, "；"),
+				"actor", actorFromContext(ctx),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: false,
 			Message: strings.Join(errs, "；"),
 			Data:    map[string]any{"servers": results},
 		})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeMediaServer).InfoContext(ctx, "Scripter-X 卸载成功",
+			"servers", targetNames,
+			"server_count", len(results),
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,

@@ -57,13 +57,38 @@ type PartitionAuditSummary struct {
 
 // AuditReport 是完整 12 子库分区死链审计报告。
 type AuditReport struct {
-	StartedAt  time.Time               `json:"started_at"`
-	FinishedAt time.Time               `json:"finished_at"`
-	DryRun     bool                    `json:"dry_run"`
-	TotalStrm  int                     `json:"total_strm"`
-	TotalDead  int                     `json:"total_dead"`
-	TotalClean int                     `json:"total_clean"`
-	Partitions []PartitionAuditSummary `json:"partitions"`
+	StartedAt   time.Time               `json:"started_at"`
+	FinishedAt  time.Time               `json:"finished_at"`
+	DryRun      bool                    `json:"dry_run"`
+	TotalStrm   int                     `json:"total_strm"`
+	TotalDead   int                     `json:"total_dead"`
+	TotalClean  int                     `json:"total_clean"`
+	TotalHealed int                     `json:"total_healed,omitempty"`
+	Partitions  []PartitionAuditSummary `json:"partitions"`
+}
+
+type manualAuditCtxKey struct{}
+
+// WithManualAudit 标记本次 STRM 死链审计由用户手动触发（即便 0 死链健康也输出 INFO 汇总）。
+func WithManualAudit(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, manualAuditCtxKey{}, true)
+}
+
+// IsManualAudit 判断上下文是否标记为手动触发的 STRM 巡检。
+func IsManualAudit(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(manualAuditCtxKey{}).(bool)
+	return v
+}
+
+// RunManual 以手动触发模式执行 STRM 死链审计（保证输出 INFO/WARN 汇总）。
+func (a *Auditor) RunManual(ctx context.Context, dryRun bool) (*AuditReport, error) {
+	return a.Run(WithManualAudit(ctx), dryRun)
 }
 
 // AuditBatchStrmLoader 可选批量预加载接口（由 internal/db.DB 实现），用于将全盘审计的 3.55 万次单条 SQL 压缩为 1 次批量加载。
@@ -309,7 +334,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				// 云端存在但 pick_code 发生漂移时，自动原子重建 .strm 自愈
 				if chkErr == nil && exists && newPickCode != "" && newPickCode != rec.PickCode && a.writer != nil {
 					if mediaRel, merr := domain.NewMediaRelPath(rec.MediaRelPath); merr == nil {
-						_, _ = a.writer.WriteAtomic(ctx, WriteInput{
+						if _, werr := a.writer.WriteAtomic(ctx, WriteInput{
 							MediaRelPath:     mediaRel,
 							TargetStrmPath:   rec.StrmPath,
 							StorageSlug:      rec.StorageSlug,
@@ -323,7 +348,12 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 							Source:           rec.Source,
 							TransferID:       rec.TransferID,
 							CloudUploaded:    rec.CloudUploaded,
-						})
+						}); werr == nil {
+							report.TotalHealed++
+						} else if logger != nil {
+							logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检自愈重建失败：%s", filepath.Base(rec.StrmPath)),
+								"strm_path", rec.StrmPath, "pick_code", newPickCode, "error", werr.Error())
+						}
 					}
 				}
 			}
@@ -340,18 +370,29 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	report.FinishedAt = time.Now()
 	if logger != nil {
 		elapsedMs := report.FinishedAt.Sub(report.StartedAt).Milliseconds()
+		manual := IsManualAudit(ctx)
 		switch {
 		case err != nil:
 			logger.WarnContext(ctx, "STRM 死链审计巡检中断",
-				"dry_run", dryRun, "total", report.TotalStrm, "dead", report.TotalDead,
-				"cleaned", report.TotalClean, "span_ms", elapsedMs, "error", err.Error())
+				"dry_run", dryRun, "manual", manual, "total", report.TotalStrm, "dead", report.TotalDead,
+				"cleaned", report.TotalClean, "healed", report.TotalHealed, "span_ms", elapsedMs, "error", err.Error())
 		case report.TotalDead > 0 || report.TotalClean > 0:
-			logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检完成：发现 %d 条死链/孤儿，已清理 %d 条（共扫 %d 条）", report.TotalDead, report.TotalClean, report.TotalStrm),
-				"dry_run", dryRun, "count", report.TotalStrm, "dead", report.TotalDead,
-				"cleaned", report.TotalClean, "span_ms", elapsedMs)
+			logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检完成：发现 %d 条死链/孤儿，已清理 %d 条，自愈 %d 条（共扫 %d 条）",
+				report.TotalDead, report.TotalClean, report.TotalHealed, report.TotalStrm),
+				"dry_run", dryRun, "manual", manual, "count", report.TotalStrm, "dead", report.TotalDead,
+				"cleaned", report.TotalClean, "healed", report.TotalHealed, "span_ms", elapsedMs)
+		case report.TotalHealed > 0:
+			logger.InfoContext(ctx, fmt.Sprintf("STRM 巡检完成：已自动修复 %d 条漂移 pick_code（共扫 %d 条）",
+				report.TotalHealed, report.TotalStrm),
+				"dry_run", dryRun, "manual", manual, "count", report.TotalStrm, "dead", 0,
+				"healed", report.TotalHealed, "span_ms", elapsedMs)
+		case manual:
+			logger.InfoContext(ctx, fmt.Sprintf("STRM 手动巡检完成：健康无死链（共扫 %d 条）", report.TotalStrm),
+				"dry_run", dryRun, "manual", true, "count", report.TotalStrm, "dead", 0,
+				"healed", 0, "span_ms", elapsedMs)
 		default:
 			logger.DebugContext(ctx, fmt.Sprintf("STRM 巡检健康无死链（共扫 %d 条）", report.TotalStrm),
-				"dry_run", dryRun, "count", report.TotalStrm, "dead", 0, "span_ms", elapsedMs)
+				"dry_run", dryRun, "manual", false, "count", report.TotalStrm, "dead", 0, "span_ms", elapsedMs)
 		}
 	}
 	return report, err

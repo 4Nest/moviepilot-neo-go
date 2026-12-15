@@ -1030,3 +1030,77 @@ func TestGetItemStrictAndListDirSingleflightCoalesce(t *testing.T) {
 		t.Fatalf("8 并发 ListDir 应单飞合并为 1 次调用，实际 %d 次", listDirCalls.Load())
 	}
 }
+
+func TestQoSScheduler_TransferGuardRecoveryCallbacks(t *testing.T) {
+	sched := NewQoSScheduler("u115", 10, 10, 5*time.Second, nil, nil)
+	defer sched.Close()
+	sched.SetTransferGuardRecoverGrace(15 * time.Millisecond)
+
+	recovered := make(chan string, 4)
+	sched.SetOnTransferGuardRecovered(func(reason string) {
+		recovered <- reason
+	})
+
+	// 1. 非整理通道 cookie 冷却不应视为整理通道风控，也不触发恢复回调
+	sched.CoolChannel("cookie:c1", 40*time.Millisecond)
+	if cooling, _, _ := sched.TransferGuardStatus(); cooling {
+		t.Fatalf("cookie 通道冷却不应把整理通道判定为冷却中")
+	}
+
+	// 2. OpenAPI 整理通道冷却自然到期 -> 自动触发 cooldown_expired
+	sched.CoolChannel("openapi", 50*time.Millisecond)
+	if cooling, _, _ := sched.TransferGuardStatus(); !cooling {
+		t.Fatalf("openapi 冷却后 TransferGuardStatus 应返回 cooling=true")
+	}
+	select {
+	case reason := <-recovered:
+		if reason != "cooldown_expired" {
+			t.Fatalf("期望自然到期回调 reason=cooldown_expired，实际 %q", reason)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("openapi 冷却到期后未收到自动恢复回调")
+	}
+
+	// 3. 全局熔断后手动解除 ResetGuard -> 立即触发 manual_reset，且不重复触发
+	sched.TripGuard(context.Background(), "HTTP 429", 300*time.Millisecond)
+	sched.ResetGuard()
+	select {
+	case reason := <-recovered:
+		if reason != "manual_reset" {
+			t.Fatalf("期望手动解除回调 reason=manual_reset，实际 %q", reason)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("ResetGuard 后未收到 manual_reset 恢复回调")
+	}
+	select {
+	case extra := <-recovered:
+		t.Fatalf("ResetGuard 后原 timer 应已取消，不应重复触发回调: %q", extra)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	// 4. 启动时 RestoreGuardSnapshot 恢复未过期 openapi 冷却态 -> 到期后同样自动唤醒
+	sched2 := NewQoSScheduler("u115", 10, 10, 5*time.Second, nil, nil)
+	defer sched2.Close()
+	sched2.SetTransferGuardRecoverGrace(15 * time.Millisecond)
+	recovered2 := make(chan string, 2)
+	sched2.RestoreGuardSnapshot(PersistedGuardSnapshot{
+		Channels: map[string]PersistedChannelGuard{
+			"openapi": {
+				Until:  time.Now().Add(60 * time.Millisecond).UTC(),
+				Tier:   2,
+				Reason: "OpenAPI 触发访问上限风控",
+			},
+		},
+	})
+	sched2.SetOnTransferGuardRecovered(func(reason string) {
+		recovered2 <- reason
+	})
+	select {
+	case reason := <-recovered2:
+		if reason != "cooldown_expired" {
+			t.Fatalf("恢复快照到期回调期望 cooldown_expired，实际 %q", reason)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("RestoreGuardSnapshot 恢复的冷却到期后未收到自动恢复回调")
+	}
+}

@@ -69,7 +69,7 @@ func TestMediaProxyLoggingIsolationAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 正常 302 回源成功 -> INFO 留在 mediaproxy，不进 all
+	// 1. 正常 302 回源成功 -> INFO 写入 mediaproxy 且按 NeoLog 规则镜像进 all
 	req1 := httptest.NewRequest(http.MethodGet, "/emby/Videos/101/stream?neo_sig="+sig, nil)
 	rec1 := httptest.NewRecorder()
 	p.ServeHTTP(rec1, req1)
@@ -103,7 +103,7 @@ func TestMediaProxyLoggingIsolationAndWarnings(t *testing.T) {
 	mpRes, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeMediaProxy, Limit: 20})
 	allRes, _ := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeAll, Limit: 20})
 
-	var has302Info, hasFailWarn, hasFallbackWarn bool
+	var has302Info, hasAll302Info, hasFailWarn, hasFallbackWarn bool
 	for _, r := range mpRes.Items {
 		if strings.Contains(r.Message, "secret_proxy_sig") {
 			t.Fatalf("mediaproxy 日志泄露签名: %+v", r)
@@ -113,8 +113,11 @@ func TestMediaProxyLoggingIsolationAndWarnings(t *testing.T) {
 		}
 	}
 	for _, r := range allRes.Items {
-		if r.Scope == domain.ScopeMediaProxy && r.Level == "INFO" {
-			t.Fatalf("mediaproxy 正常 302 INFO 不应镜像进 all: %+v", r)
+		if strings.Contains(r.Message, "secret_proxy_sig") {
+			t.Fatalf("all 日志泄露签名: %+v", r)
+		}
+		if r.Scope == domain.ScopeMediaProxy && r.Level == "INFO" && strings.Contains(r.Message, "302 直链回源签发成功") {
+			hasAll302Info = true
 		}
 		if r.Level == "WARN" && strings.Contains(r.Message, "302 重定向解析云端直链失败") {
 			hasFailWarn = true
@@ -123,7 +126,7 @@ func TestMediaProxyLoggingIsolationAndWarnings(t *testing.T) {
 			hasFallbackWarn = true
 		}
 	}
-	if !has302Info || !hasFailWarn || !hasFallbackWarn {
-		t.Fatalf("mediaproxy 日志覆盖不足: ok302=%v fail=%v fallback=%v", has302Info, hasFailWarn, hasFallbackWarn)
+	if !has302Info || !hasAll302Info || !hasFailWarn || !hasFallbackWarn {
+		t.Fatalf("mediaproxy 日志覆盖不足: ok302=%v all302=%v fail=%v fallback=%v", has302Info, hasAll302Info, hasFailWarn, hasFallbackWarn)
 	}
 }

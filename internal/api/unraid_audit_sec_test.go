@@ -281,7 +281,7 @@ func TestUnraidAuditWebhookTokenAndTelegramAuth(t *testing.T) {
 		t.Fatalf("webhookSecret 与 API_TOKEN 皆未配置时必须返回 401，实际=%d", noCfgResp.StatusCode)
 	}
 
-	// 系统未配置 API_TOKEN 时，handleWebhook 无 token 兼容放行，但传无效 token 仍返回 401
+	// 系统未配置 API_TOKEN 时，handleWebhook 必须 Fail-Closed 一律返回 401（防止未鉴权伪造删片事件）
 	badTokResp, err := http.Get(tsNoTok.URL + "/api/v1/webhook?event=library.deleted&token=invalid")
 	if err != nil {
 		t.Fatal(err)
@@ -295,8 +295,8 @@ func TestUnraidAuditWebhookTokenAndTelegramAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	compatResp.Body.Close()
-	if compatResp.StatusCode != http.StatusOK {
-		t.Fatalf("系统未配 API_TOKEN 且未传 token 时应保持兼容放行 200，实际=%d", compatResp.StatusCode)
+	if compatResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("系统未配 API_TOKEN 且未传 token 时必须 Fail-Closed 返回 401，实际=%d", compatResp.StatusCode)
 	}
 }
 

@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +35,16 @@ var publicSettingKeys = map[string]bool{
 	"ADVANCED_MODE":      true,
 	"RECOGNIZE_SOURCE":   true,
 	"SEARCH_SOURCE":      true,
+}
+
+// actorFromContext 提取当前请求操作人用户名，用于管理与安全审计日志。
+func actorFromContext(ctx context.Context) string {
+	if p, ok := PrincipalFromContext(ctx); ok && p != nil && p.User != nil {
+		if name := strings.TrimSpace(p.User.Name); name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 func (s *Server) registerSystemRoutes() {
@@ -161,17 +173,40 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, envMap)
 	if len(blocked) > 0 {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护环境变量被拒绝",
+				"blocked_keys", blocked,
+				"actor", actorFromContext(ctx),
+			)
+		}
 		writeDetailError(w, http.StatusForbidden, "安全配置项禁止通过接口修改："+strings.Join(blocked, ", "))
 		return
 	}
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改系统环境变量失败",
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新配置失败")
 		return
 	}
 	if len(succeeded) > 0 {
+		updatedKeys := make([]string, 0, len(succeeded))
 		for k := range succeeded {
+			updatedKeys = append(updatedKeys, k)
 			s.reloadPhase2OnConfigChange(ctx, k)
 			s.invokeOnConfigSaved(ctx, k)
+		}
+		sort.Strings(updatedKeys)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已更新系统环境变量",
+				"keys", updatedKeys,
+				"count", len(updatedKeys),
+				"ignored_deprecated_count", len(ignoredDeprecated),
+				"actor", actorFromContext(ctx),
+			)
 		}
 		if s.deps.Bus != nil {
 			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
@@ -272,7 +307,7 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置")
 		return
 	}
-	if config.SensitiveReadBlocklist[upper] || key == "AppPushCredentials" {
+	if config.SensitiveReadBlocklist[upper] || upper == "APPPUSHCREDENTIALS" {
 		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
 		return
 	}
@@ -303,6 +338,12 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if config.SensitiveWriteBlocklist[upper] {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",
+				"key", key,
+				"actor", actorFromContext(ctx),
+			)
+		}
 		writeDetailError(w, http.StatusForbidden, "安全配置项禁止通过接口修改")
 		return
 	}
@@ -323,6 +364,13 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	// 校验订阅自动填充与下载后回填配置（拦截未知回填字段与非法正则）
 	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置校验未通过",
+				"key", key,
+				"actor", actorFromContext(ctx),
+				"error", errMsg,
+			)
+		}
 		writeDetailError(w, http.StatusUnprocessableEntity, errMsg)
 		return
 	}
@@ -331,6 +379,13 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		val = config.PreserveMaskedSecrets(existing, val)
 	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置失败",
+				"key", key,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "写入系统配置失败")
 		return
 	}
@@ -356,6 +411,16 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": key})
+	}
+	if s.deps.Logs != nil {
+		attrs := []any{
+			"key", key,
+			"actor", actorFromContext(ctx),
+		}
+		if arr, ok := val.([]any); ok {
+			attrs = append(attrs, "item_count", len(arr))
+		}
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已保存系统配置", attrs...)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -418,15 +483,19 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		if s.deps.LexEngine != nil {
 			s.deps.LexEngine.UpdateOptions(LoadNeoLexOptions(ctx, s.deps.DB))
 		}
-	case "Storages", "U115StrmConfig", cloud115CredsConfigKey,
+	case "Storages", "U115StrmConfig", cloud115CredsConfigKey, cloud139CredsConfigKey,
 		"U115_QPS_LIMIT", "Env:U115_QPS_LIMIT",
 		"U115_DOWNURL_QPS", "Env:U115_DOWNURL_QPS",
 		"U115_AUTH_MODE", "Env:U115_AUTH_MODE":
 		if key == "Storages" {
 			BackfillCloud115CredentialsToStorages(ctx, s.deps.DB)
+			BackfillCloud139CredentialsToStorages(ctx, s.deps.DB)
 		}
 		if s.deps.Cloud115 != nil {
 			LoadCloud115CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud115)
+		}
+		if s.deps.Cloud139 != nil {
+			LoadCloud139CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud139)
 		}
 	case Cloud115UploadPolicyConfigKey:
 		if s.deps.TransferChain != nil {
@@ -858,6 +927,7 @@ func parseInt64Query(r *http.Request, key string, def int64) int64 {
 }
 
 func (s *Server) handleRunScheduler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	jobID := strings.TrimSpace(r.URL.Query().Get("jobid"))
 	if jobID == "" {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少 jobid 参数"})
@@ -868,8 +938,21 @@ func (s *Server) handleRunScheduler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Scheduler.TriggerAsync(jobID); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "手动触发定时任务失败",
+				"job_id", jobID,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已手动触发定时任务",
+			"job_id", jobID,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "后台任务已触发执行"})
 }
@@ -1121,8 +1204,20 @@ func (s *Server) handleSaveCategoryYAML(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.deps.CategoryMatcher.SaveRawYAML(req.YAML); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "保存二级分类 YAML 策略失败",
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "已保存二级分类 YAML 策略",
+			"bytes", len(req.YAML),
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "二级分类策略已校验并原子保存"})
 }
@@ -1162,8 +1257,22 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	}
 	msgID, err := s.deps.Notifier.Send(ctx, msg)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "通知渠道测试发送失败",
+				"channel", req.Channel,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeNotification).InfoContext(ctx, "通知渠道测试发送成功",
+			"channel", req.Channel,
+			"message_id", msgID,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "测试通知已发送", Data: map[string]any{"message_id": msgID}})
 }
@@ -1280,16 +1389,24 @@ func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
 				tr := http.DefaultTransport.(*http.Transport).Clone()
 				tr.MaxIdleConnsPerHost = 16
 				tr.IdleConnTimeout = 90 * time.Second
-				tr.Proxy = func(req *http.Request) (*url.URL, error) {
-					if req != nil && req.URL != nil {
-						h := strings.ToLower(strings.Trim(req.URL.Hostname(), "[]"))
-						if h == "localhost" || h == "127.0.0.1" || h == "::1" {
-							return nil, nil
+				// 所有经图片代理的出站目标均已通过 ValidateExternalURL 校验，严禁将回环地址放行直连本机
+				tr.Proxy = http.ProxyURL(pu)
+				cli := &http.Client{
+					Timeout:   10 * time.Second,
+					Transport: tr,
+					CheckRedirect: func(req *http.Request, via []*http.Request) error {
+						if len(via) >= 5 {
+							return errors.New("重定向次数过多")
 						}
-					}
-					return pu, nil
+						if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+							return err
+						}
+						if !s.isAllowedImageProxyDomain(req.Context(), req.URL.String()) {
+							return fmt.Errorf("%w: 重定向目标域名不在安全图片白名单中", notify.ErrSSRFBlocked)
+						}
+						return nil
+					},
 				}
-				cli := &http.Client{Timeout: 10 * time.Second, Transport: tr}
 				imgProxyPoolMu.Lock()
 				if len(imgProxyPoolClients) > 8 {
 					clear(imgProxyPoolClients)
@@ -1425,6 +1542,8 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 	imgMemCacheMu.RUnlock()
 	if hit && now.Before(cached.expiresAt) {
 		w.Header().Set("Content-Type", cached.contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		if cached.etag != "" {
 			w.Header().Set("ETag", cached.etag)
@@ -1467,11 +1586,12 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		ct := resp.Header.Get("Content-Type")
-		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		ctLow := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !strings.HasPrefix(ctLow, "image/") || strings.Contains(ctLow, "svg") {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
 			lastErrStatus = http.StatusBadGateway
-			lastErrMsg = "目标响应非有效图片"
+			lastErrMsg = "目标响应非有效安全图片"
 			continue
 		}
 		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 15*1024*1024))
@@ -1510,6 +1630,8 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 			imgMemCacheMu.Unlock()
 		}
 		w.Header().Set("Content-Type", ct)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(resp.StatusCode)
@@ -1964,6 +2086,11 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 				"source": "setup_wizard_skip",
 			})
 		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已跳过系统初始化向导",
+				"actor", actorFromContext(ctx),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: true,
 			Message: "已跳过初始化向导",
@@ -2136,6 +2263,13 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 			"keys":   keysToPublish,
 			"source": "setup_wizard",
 		})
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已保存系统初始化向导配置",
+			"updated_keys", updatedKeys,
+			"count", len(updatedKeys),
+			"actor", actorFromContext(ctx),
+		)
 	}
 
 	writeJSON(w, http.StatusOK, APIResponse{

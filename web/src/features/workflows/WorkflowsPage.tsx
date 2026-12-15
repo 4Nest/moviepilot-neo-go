@@ -2292,7 +2292,9 @@ export default function WorkflowsPage() {
   const simulateMut = useMutation({
     mutationFn: async () => {
       const { actions, flows } = reactFlowToBackend(nodes, edges)
-      return api.post<WorkflowSimulationResult | { data?: WorkflowSimulationResult }>('workflow/simulate', {
+      return api.post<
+        WorkflowSimulationResult | { success?: boolean; message?: string; data?: WorkflowSimulationResult }
+      >('workflow/simulate', {
         workflow_id: editorWf?.id,
         scenario: simScenario,
         actions,
@@ -2304,6 +2306,10 @@ export default function WorkflowsPage() {
         | WorkflowSimulationResult
         | undefined
       if (!data) {
+        if (res && typeof res === 'object' && 'success' in res && (res as { success?: boolean }).success === false) {
+          toast.error((res as { message?: string }).message || '模拟推演失败')
+          return
+        }
         toast.info('推演完成')
         return
       }
@@ -2429,6 +2435,7 @@ export default function WorkflowsPage() {
                 <div className="w-[104px] shrink-0">
                   <Select
                     size="sm"
+                    aria-label="按触发方式筛选"
                     value={triggerFilter}
                     onValueChange={v => setTriggerFilter(v as typeof triggerFilter)}
                     options={[
@@ -2727,7 +2734,7 @@ export default function WorkflowsPage() {
                           <span className="truncate">{wf.current_action || '正在执行节点...'}</span>
                         </span>
                       ) : st.code === 'F' && wf.result ? (
-                        <span className="text-[var(--status-err)] truncate block" title={wf.result}>
+                        <span className="text-[var(--status-err)] truncate block mp-privacy">
                           {wf.result}
                         </span>
                       ) : (
@@ -2969,7 +2976,7 @@ export default function WorkflowsPage() {
                   {editorWf.result && (
                     <div className="mp-well p-3.5 space-y-1">
                       <div className="text-xs font-medium text-[var(--fg-secondary)]">最近执行结果</div>
-                      <div className="font-mono text-xs text-[var(--fg-primary)] whitespace-pre-wrap break-all">
+                      <div className="font-mono text-xs text-[var(--fg-primary)] whitespace-pre-wrap break-all mp-privacy">
                         {editorWf.result}
                       </div>
                     </div>
@@ -3307,7 +3314,10 @@ export default function WorkflowsPage() {
       {/* 工作流 JSON 导入 / 导出弹窗 */}
       <Dialog
         open={Boolean(transferDialogMode)}
-        onOpenChange={open => (!open ? setTransferDialogMode(null) : undefined)}
+        onOpenChange={open => {
+          if (!open && importingJson) return
+          if (!open) setTransferDialogMode(null)
+        }}
       >
         <DialogContent size="md">
           <DialogHeader>
@@ -3356,7 +3366,7 @@ export default function WorkflowsPage() {
                   value={importJsonText}
                   onChange={e => setImportJsonText(e.target.value)}
                   placeholder='{"name": "我的工作流", "trigger_type": "timer", "timer": "0 * * * *", "actions": [], "flows": []}'
-                  className="font-mono text-xs"
+                  className="font-mono text-xs mp-privacy"
                 />
               </>
             ) : (
@@ -3369,13 +3379,13 @@ export default function WorkflowsPage() {
                   readOnly
                   value={exportJsonText}
                   aria-label="导出的工作流 JSON"
-                  className="font-mono text-xs"
+                  className="font-mono text-xs mp-privacy"
                 />
               </>
             )}
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setTransferDialogMode(null)}>
+            <Button variant="ghost" size="sm" disabled={importingJson} onClick={() => setTransferDialogMode(null)}>
               关闭
             </Button>
             {transferDialogMode === 'import' ? (

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 const maxAvatarBytes = 2 * 1024 * 1024
@@ -66,6 +67,13 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 	if pwd, ok := rawMap["password"].(string); ok && pwd != "" {
 		curPwd, _ := rawMap["current_password"].(string)
 		if !auth.VerifyPassword(curPwd, p.User.HashedPassword) {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户修改密码失败：当前密码错误",
+					"username", p.User.Name,
+					"client_ip", clientIPFromRequest(r),
+					"reason", "invalid_current_password",
+				)
+			}
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前登录密码错误"})
 			return
 		}
@@ -99,11 +107,44 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 	}
 
 	if err := s.deps.DB.UpdateUserProfile(ctx, p.User.ID, emailPtr, hashedPwdPtr, avatarPtr, nextSettings); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "更新用户资料失败",
+				"username", p.User.Name,
+				"password_changed", passwordChanged,
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新用户资料失败")
 		return
 	}
 	if passwordChanged {
 		s.deps.Auth.RevokeUserTokens(ctx, p.User.ID, p.User.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户密码修改成功，已吊销旧会话令牌",
+				"username", p.User.Name,
+				"client_ip", clientIPFromRequest(r),
+			)
+		}
+	} else if s.deps.Logs != nil {
+		updatedFields := make([]string, 0, 4)
+		if emailPtr != nil {
+			updatedFields = append(updatedFields, "email")
+		}
+		if avatarPtr != nil {
+			updatedFields = append(updatedFields, "avatar")
+		}
+		if _, ok := rawMap["nickname"]; ok {
+			updatedFields = append(updatedFields, "nickname")
+		}
+		if _, ok := rawMap["settings"]; ok {
+			updatedFields = append(updatedFields, "settings")
+		}
+		if len(updatedFields) > 0 {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户资料已更新",
+				"username", p.User.Name,
+				"fields", updatedFields,
+			)
+		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }

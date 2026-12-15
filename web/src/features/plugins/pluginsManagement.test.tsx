@@ -853,5 +853,38 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       fireEvent.drop(dropzone, { dataTransfer: { files: [dropped] } })
       expect(await screen.findByText('dropped-plugin.tar.gz')).toBeInTheDocument()
     })
+
+    it('PluginsPage 启停失败严禁回退 PUT 清空配置，且区分进程运行与业务停用状态', async () => {
+      vi.spyOn(api, 'get').mockResolvedValueOnce([
+        {
+          id: 'RankSubscribe',
+          name: '超长插件名称榜单自动订阅助手正式版',
+          version: '2.1.0',
+          author: 'Official',
+          enabled: false,
+          state: 'running',
+          trust_level: 'official',
+          grant_status: 'granted',
+          permissions: [],
+          granted_permissions: [],
+          pending_permissions: [],
+          missing_binaries: [],
+        },
+      ])
+      const postSpy = vi.spyOn(api, 'post').mockRejectedValueOnce(new Error('停止超时'))
+      const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+
+      renderWithProviders(<PluginsPage />)
+
+      expect(await screen.findByText('运行中 · 业务停用')).toBeInTheDocument()
+      const toggle = screen.getByRole('switch', { name: /切换 .* 启用状态/ })
+      expect(toggle).toHaveAttribute('aria-checked', 'true')
+
+      fireEvent.click(toggle)
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith('plugin/RankSubscribe/stop')
+      })
+      expect(putSpy).not.toHaveBeenCalled()
+    })
   })
 })

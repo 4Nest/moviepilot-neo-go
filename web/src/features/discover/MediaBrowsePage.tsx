@@ -18,6 +18,7 @@ import { formatDepartmentLabel } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { PersonItem, SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
 import { useUIStore } from '@/stores/uiStore'
 import {
   type ExtendedMediaItem,
@@ -144,6 +145,8 @@ export default function MediaBrowsePage() {
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const [seasonSubTarget, setSeasonSubTarget] = useState<ExtendedMediaItem | null>(null)
+  const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
+  const { quickSubscribeMovie } = useQuickMovieSubscribe()
 
   const subscribesQ = useQuery({
     queryKey: ['subscribe', 'list', 'for-cards'],
@@ -368,10 +371,12 @@ export default function MediaBrowsePage() {
                         setEditingSub(null)
                         setSubTarget(null)
                         setSeasonSubTarget({ ...media, type: '电视剧' })
-                      } else {
+                      } else if (openEditAfterAdd) {
                         setEditingSub(null)
                         setSeasonSubTarget(null)
                         setSubTarget(media)
+                      } else {
+                        void quickSubscribeMovie(media)
                       }
                     }}
                   />
@@ -423,6 +428,10 @@ export default function MediaBrowsePage() {
           }}
           media={seasonSubTarget}
           subscribes={subscribesQ.data}
+          onOpenEdit={sub => {
+            setSubTarget(null)
+            setEditingSub(sub)
+          }}
         />
       )}
 

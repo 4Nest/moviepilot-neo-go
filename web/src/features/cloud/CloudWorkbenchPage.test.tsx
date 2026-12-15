@@ -42,6 +42,22 @@ function mockDefaultCloudApis() {
         },
       }
     }
+    if (endpoint === 'cloud/139/status') {
+      return {
+        configured: true,
+        healthy: true,
+        mode: 'personal_new',
+        phone_masked: '198****7415',
+        expires_at: 1799884800,
+        expires_in_days: 29,
+        total: 42949672960,
+        used: 187695104,
+        available: 42761977856,
+        total_format: '40.00 GB',
+        used_format: '179.00 MB',
+        remain_format: '39.83 GB',
+      }
+    }
     if (endpoint === 'mediaproxy/metrics') {
       return { enabled: true, listen_port: 8097, requests_today: 5 }
     }
@@ -169,7 +185,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     mockDefaultCloudApis()
     renderCloud('/cloud')
 
-    expect(await screen.findByRole('heading', { level: 1, name: /115 云盘与 STRM/ })).toBeTruthy()
+    expect(await screen.findByRole('heading', { level: 1, name: /云盘与 STRM/ })).toBeTruthy()
     expect(screen.getByRole('heading', { level: 2, name: '离线下载' })).toBeTruthy()
     expect(screen.getByRole('heading', { level: 2, name: '分享转存 / 直挂' })).toBeTruthy()
     expect(screen.getByRole('heading', { level: 2, name: '离线任务队列' })).toBeTruthy()
@@ -178,6 +194,9 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(screen.getByLabelText('115 分享链接')).toBeTruthy()
     expect(screen.getByLabelText('分享访问码')).toBeTruthy()
     expect(await screen.findByText('直链 3 · 上传 1 · 巡检 2')).toBeTruthy()
+    expect(await screen.findByText('中国移动云盘')).toBeTruthy()
+    expect(screen.getByText('通道已连接')).toBeTruthy()
+    expect(screen.getByText('剩 39.83 GB')).toBeTruthy()
   })
 
   it('停止 302 反代前弹出 DangerConfirmDialog，取消不中断、确认后调用 mediaproxy/stop', async () => {
@@ -213,8 +232,8 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
 
     expect(await screen.findByText(/有 1 项未保存更改/)).toBeTruthy()
 
-    // 切到「115 网盘」Tab 应触发未保存拦截
-    fireEvent.click(screen.getByRole('tab', { name: /115 网盘/ }))
+    // 切到「云盘总览」Tab 应触发未保存拦截
+    fireEvent.click(screen.getByRole('tab', { name: /云盘总览/ }))
     expect(await screen.findByText('放弃未保存的更改？')).toBeTruthy()
 
     // 点继续编辑停留在 302 反代 Tab
@@ -222,7 +241,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(screen.getByText('Neo-Warp 302 反代')).toBeTruthy()
 
     // 再次切 Tab 并放弃更改后成功切走
-    fireEvent.click(screen.getByRole('tab', { name: /115 网盘/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /云盘总览/ }))
     fireEvent.click(await screen.findByRole('button', { name: '放弃更改' }))
     expect(await screen.findByRole('heading', { level: 2, name: '离线下载' })).toBeTruthy()
   })
@@ -254,7 +273,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /保存策略/ })[0])
 
     expect(await screen.findByText('启用「自动同时删云端源文件」？')).toBeTruthy()
-    expect(screen.getByText(/115 网盘中的原始视频文件/)).toBeTruthy()
+    expect(screen.getByText(/云盘中的原始视频文件/)).toBeTruthy()
     expect(postSpy).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: '确认启用自动删云端' }))
@@ -473,7 +492,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     // 全选待确认记录并测试「批量删 STRM + 云端」二次确认
     fireEvent.click(screen.getByRole('checkbox', { name: '全选待确认记录' }))
     fireEvent.click(screen.getByRole('button', { name: /批量删 STRM \+ 云端 \(2\)/ }))
-    expect(await screen.findByText('批量删除 2 项 STRM 与 115 云端文件？')).toBeTruthy()
+    expect(await screen.findByText('批量删除 2 项 STRM 与云端源文件？')).toBeTruthy()
     expect(postSpy).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: '确认一并删除 (2)' }))
@@ -599,14 +618,103 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(screen.getByText(/目标目录：\/Movies\/4K → \/media\/strm\/4K/)).toBeTruthy()
     expect(postSpy).not.toHaveBeenCalled()
 
-    // 确认后发送带 mode: 'sync_clean' 的生成请求
+    // 确认后发送带 storage_slug 与 mode: 'sync_clean' 的生成请求
     fireEvent.click(screen.getByRole('button', { name: '确认同步清孤儿' }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('cloud/strm/generate', {
+        storage_slug: 'u115',
         cloud_dir: '/Movies/4K',
         strm_dir: '/media/strm/4K',
         mode: 'sync_clean',
       })
+    })
+  })
+
+  it('StrmManagementTab 对移动云盘(u139)单目录生成透传 storage_slug=u139，且 mediainfo_ready < total_strm 不误显 100% 全部就绪', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/strm/overview') {
+        return {
+          data: {
+            config: { strm_output_dir: '/media/strm' },
+            mappings: [
+              {
+                id: 'custom-139',
+                name: '移动云盘动漫',
+                source: 'custom',
+                storage_slug: 'u139',
+                cloud_dir: '/Anime',
+                strm_dir: '/media/strm/Anime',
+                enabled: true,
+                auto_sync: true,
+              },
+            ],
+            custom_mappings: [],
+            total_strm: 35627,
+            mediainfo_ready: 35626,
+            mediainfo_pending: 0,
+            mediainfo_failed: 1,
+          },
+        }
+      }
+      if (endpoint === 'cloud/strm/audit') return { libraries: [] }
+      if (endpoint === 'cloud/strm/records') return { items: [] }
+      return { data: {} }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <StrmManagementTab
+            onOpenCleanOrphan={() => {}}
+            onTriggerLifeEvent={() => {}}
+            lifeEventPending={false}
+            onTriggerAudit={() => {}}
+            auditPending={false}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('99%')).toBeTruthy()
+    expect(screen.queryByText('全部就绪')).toBeNull()
+    expect(screen.getByText('探测异常 1')).toBeTruthy()
+
+    const genBtn = await screen.findByRole('button', { name: '生成' })
+    fireEvent.click(genBtn)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('cloud/strm/generate', {
+        storage_slug: 'u139',
+        cloud_dir: '/Anime',
+        strm_dir: '/media/strm/Anime',
+        mode: 'incremental',
+      })
+    })
+  })
+
+  it('Tab 5 同时修改速率与 STRM 策略点击底部统一保存时，合并为单次 POST U115StrmConfig 不并发覆写', async () => {
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
+    renderCloud('/cloud?tab=settings')
+
+    const strmDirInput = (await screen.findByDisplayValue('/media/strm')) as HTMLInputElement
+    fireEvent.change(strmDirInput, { target: { value: '/media/strm-v2' } })
+    const tempDirInput = screen.getByLabelText(/分身临时目录/) as HTMLInputElement
+    fireEvent.change(tempDirInput, { target: { value: '/TempStreamV2' } })
+
+    expect(await screen.findByText(/有 2 项未保存更改/)).toBeTruthy()
+    const bar = screen.getByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(bar).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      const cfgCalls = postSpy.mock.calls.filter(([ep]) => ep === 'system/setting/U115StrmConfig')
+      expect(cfgCalls).toHaveLength(1)
+      expect(cfgCalls[0][1]).toEqual(
+        expect.objectContaining({
+          strm_output_dir: '/media/strm-v2',
+          multi_playback_temp_dir: '/TempStreamV2',
+        }),
+      )
     })
   })
 })

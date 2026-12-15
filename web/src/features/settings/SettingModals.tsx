@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   ArrowRight,
   CheckCircle2,
@@ -44,7 +44,8 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
-import type { Cloud115AccountInfo } from '@/lib/api/types'
+import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
+import type { Cloud115AccountInfo, Cloud139StatusInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import { parsePathMappingLines, unwrapSettingValue } from './settingsHydrate'
 import type { AdvancedSettingTabId } from './settingsCatalog'
@@ -300,7 +301,7 @@ const SYNC_DELETE_MODE_OPTIONS: Array<{
 }> = [
   { value: 'confirm', title: 'Telegram 二次确认', desc: '进入待确认列表并推送 TG 审批' },
   { value: 'auto_strm', title: '仅删本地 STRM', desc: '自动删本地 .strm，保留云端源文件' },
-  { value: 'auto_both', title: '自动同步删 STRM 与云端', desc: '同时删除本地 .strm 与 115 云端源文件', danger: true },
+  { value: 'auto_both', title: '自动同步删 STRM 与云端', desc: '同时删除本地 .strm 与云端源文件', danger: true },
 ]
 
 function normalizeSyncDeleteMode(raw?: string): MediaServerSyncDeleteMode {
@@ -580,7 +581,7 @@ export function MediaServerModal({
                 <InlineNote tone="err" role="alert">
                   <div className="space-y-2">
                     <div className="font-medium">
-                      高危操作提示：开启「自动同步删 STRM 与云端」后，Emby 删片将直接删除 115 云端原片且不可撤销。
+                      高危操作提示：开启「自动同步删 STRM 与云端」后，Emby 删片将直接删除云端原片且不可撤销。
                     </div>
                     <div className="flex items-start gap-2">
                       <Checkbox
@@ -593,7 +594,7 @@ export function MediaServerModal({
                         htmlFor={`${idPrefix}-auto-both-confirm`}
                         className="mb-0 text-xs font-medium text-[var(--status-err)] cursor-pointer leading-4"
                       >
-                        我已了解风险，确认允许自动同步删除 115 云端原片
+                        我已了解风险，确认允许自动同步删除云端原片
                       </Label>
                     </div>
                   </div>
@@ -675,6 +676,34 @@ export function StorageModal({
     staleTime: 15_000,
   })
 
+  const u139InfoQ = useQuery({
+    queryKey: ['storage', 'usage', 'u139'],
+    queryFn: () => api.get<Cloud139StatusInfo>('storage/usage/u139').catch(() => null),
+    enabled: open && typeKey === 'u139',
+    staleTime: 15_000,
+  })
+
+  const [u139TestedInfo, setU139TestedInfo] = useState<Cloud139StatusInfo | null>(null)
+  const test139Mut = useMutation({
+    mutationFn: () =>
+      api.post<{ success?: boolean; message?: string; data?: Cloud139StatusInfo }>('cloud/139/test', {
+        authorization: draft?.config?.authorization || '',
+        mode: draft?.config?.mode || 'personal_new',
+        root_id: draft?.config?.root_id || '',
+      }),
+    onSuccess: res => {
+      if (res?.success && res.data) {
+        setU139TestedInfo(res.data)
+        toast.success(`移动云盘连接成功${res.data.phone_masked ? `（${res.data.phone_masked}）` : ''}`)
+      } else {
+        toast.error(res?.message || '移动云盘连接测试失败')
+      }
+    },
+    onError: err => {
+      toast.error(err instanceof Error ? err.message : '移动云盘连接测试失败')
+    },
+  })
+
   useEffect(() => {
     if (open && initial) {
       const cloned = structuredClone(initial)
@@ -686,6 +715,7 @@ export function StorageModal({
       setDraft(cloned)
       setBaselineJson(JSON.stringify(cloned))
       setCloudAuthedHint(null)
+      setU139TestedInfo(null)
     }
   }, [open, initial])
 
@@ -729,6 +759,22 @@ export function StorageModal({
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN')
   })()
 
+  const u139Info = u139TestedInfo || u139InfoQ.data
+  const u139Total = u139Info?.total || 0
+  const u139Used =
+    u139Info?.used !== undefined
+      ? u139Info.used
+      : u139Total > 0 && u139Info?.available !== undefined
+        ? Math.max(0, u139Total - u139Info.available)
+        : 0
+  const u139Pct = u139Total > 0 ? Math.min(100, Math.round((u139Used / u139Total) * 1000) / 10) : 0
+  const u139ExpireDate = (() => {
+    const ts = u139Info?.expires_at
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+    const d = new Date(ts > 1e12 ? ts : ts * 1000)
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN')
+  })()
+
   return (
     <>
     <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
@@ -748,6 +794,7 @@ export function StorageModal({
                 options={[
                   { value: 'local', label: '本地存储' },
                   { value: 'u115', label: '115 网盘' },
+                  { value: 'u139', label: '中国移动云盘' },
                   { value: 'alipan', label: '阿里云盘' },
                   { value: 'openlist', label: 'OpenList' },
                   { value: 'alist', label: 'Alist / WebDAV' },
@@ -774,7 +821,7 @@ export function StorageModal({
                   value={draft.config?.path || ''}
                   onChange={e => updateCfg('path', e.target.value)}
                   placeholder="/media"
-                  className="font-mono text-xs"
+                  className="font-mono text-xs mp-privacy"
                 />
               </div>
             )}
@@ -787,12 +834,12 @@ export function StorageModal({
                       <div className="flex items-center gap-2.5 min-w-0">
                         {u115Info.avatar ? (
                           <img
-                            src={u115Info.avatar}
+                            src={resolveCloud115AvatarUrl(u115Info.avatar) || u115Info.avatar}
                             alt={u115Info.user_name || '115 账号'}
                             loading="lazy"
                             decoding="async"
                             referrerPolicy="no-referrer"
-                            className="h-9 w-9 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
+                            className="h-9 w-9 rounded-full object-cover border border-[var(--border-subtle)] shrink-0 mp-privacy-media"
                           />
                         ) : (
                           <div className="h-9 w-9 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
@@ -925,6 +972,113 @@ export function StorageModal({
                     onChange={v => updateCfg('access_token', v)}
                     placeholder="留空或通过上方 115 扫码授权自动获取"
                   />
+                </div>
+              </div>
+            )}
+
+            {typeKey === 'u139' && (
+              <div className="sm:col-span-2 space-y-3">
+                {u139Info?.configured && (
+                  <div className="mp-well p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="h-9 w-9 rounded-full bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)] flex items-center justify-center shrink-0">
+                          <Cloud className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                              {u139Info.phone_masked || u139Info.user_name || '移动云盘已连接'}
+                            </span>
+                            <Badge tone="info">
+                              {u139Info.mode === 'personal_old' ? '旧版个人云' : '新版个人云'}
+                            </Badge>
+                            <Badge tone="ok">已连接</Badge>
+                          </div>
+                          <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 flex items-center gap-2 flex-wrap">
+                            {u139ExpireDate && (
+                              <span>
+                                令牌到期：{u139ExpireDate}
+                                {typeof u139Info.expires_in_days === 'number' && u139Info.expires_in_days > 0
+                                  ? `（剩余 ${u139Info.expires_in_days} 天，15 天内自动续期）`
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {u139Total > 0 && (
+                        <div className="text-right text-[11px] tabular-nums text-[var(--fg-secondary)]">
+                          <div>
+                            已用 {u139Info.used_format || formatBytes(u139Used)} /{' '}
+                            {u139Info.total_format || formatBytes(u139Total)}
+                          </div>
+                          <div className="text-[var(--fg-muted)]">
+                            剩余 {u139Info.remain_format || formatBytes(u139Info.available || 0)}（{u139Pct}%）
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    {u139Total > 0 && (
+                      <div className="h-1.5 rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                        <div
+                          className="h-full bg-[var(--accent-primary)] rounded-full transition-all duration-300"
+                          style={{ width: `${u139Pct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label htmlFor="storage-modal-u139-mode">个人云版本</Label>
+                    <Select
+                      id="storage-modal-u139-mode"
+                      value={draft.config?.mode || 'personal_new'}
+                      onValueChange={v => updateCfg('mode', v)}
+                      options={[
+                        { value: 'personal_new', label: '新版个人云（推荐 · 支持秒传/上传/STRM）' },
+                        { value: 'personal_old', label: '旧版个人云（仅浏览/直链/STRM）' },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="storage-modal-u139-root">根目录 ID（可选，默认根目录）</Label>
+                    <Input
+                      id="storage-modal-u139-root"
+                      value={draft.config?.root_id || ''}
+                      onChange={e => updateCfg('root_id', e.target.value)}
+                      placeholder={draft.config?.mode === 'personal_old' ? '00019700101000000001' : '/'}
+                      className="font-mono text-xs mp-privacy"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <Label htmlFor="storage-modal-u139-auth" className="mb-0">
+                      {isNew ? 'Authorization 凭据' : 'Authorization 凭据（留空保留原值）'}
+                    </Label>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      loading={test139Mut.isPending}
+                      onClick={() => test139Mut.mutate()}
+                    >
+                      <FlaskConical className="h-3.5 w-3.5" /> 测试连接
+                    </Button>
+                  </div>
+                  <SecretInput
+                    id="storage-modal-u139-auth"
+                    value={draft.config?.authorization || ''}
+                    onChange={v => updateCfg('authorization', v)}
+                    placeholder="Basic ... 或直接粘贴 Basic 后的完整 Base64 字符串"
+                  />
+                  <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
+                    打开 yun.139.com 登录后，在浏览器 F12 → 网络中复制任意接口请求头中的 Authorization 值；剩余不足 15 天时将自动续期并落库。
+                  </p>
                 </div>
               </div>
             )}

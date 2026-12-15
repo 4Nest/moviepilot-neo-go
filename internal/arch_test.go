@@ -38,6 +38,7 @@ var internalPackageLayer = map[string]int{
 	"indexer":     2,
 	"downloader":  2,
 	"cloud115":    2,
+	"cloud139":    2,
 	"strm":        2,
 	"mediaproxy":  2,
 	"mediaserver": 2,

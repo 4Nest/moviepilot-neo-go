@@ -16,6 +16,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -95,8 +96,9 @@ type Dependencies struct {
 	WorkflowSim    *workflow.Simulator
 	Scheduler      *scheduler.Scheduler
 
-	// Phase 4 (115 / STRM / Neo-Warp / MediaServer)
+	// Phase 4 (115 / 139 / STRM / Neo-Warp / MediaServer)
 	Cloud115               *cloud115.Client
+	Cloud139               *cloud139.Client
 	TreeSync               *cloud115.TreeSynchronizer
 	StrmWriter             *strm.Writer
 	StrmAuditor            *strm.Auditor

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -29,6 +29,7 @@ import {
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -38,6 +39,7 @@ import {
   DialogTitle,
   Input,
   Label,
+  QueryErrorState,
   SegmentedControl,
   Select,
   Skeleton,
@@ -140,6 +142,7 @@ function RecognizeModal({
   const [previewPath, setPreviewPath] = useState<string>('')
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewCopied, setPreviewCopied] = useState(false)
+  const previewSeqRef = useRef(0)
 
   const savableWords = useMemo(() => parseSavableCustomWordLines(customWords), [customWords])
 
@@ -162,12 +165,13 @@ function RecognizeModal({
         }
       }
 
-      const data = await api.get<RecognizeResponse>('media/recognize', {
+      const data = await api.get<RecognizeResponse & { success?: boolean; message?: string }>('media/recognize', {
         title: cleanTitle,
         subtitle: cleanSubtitle || undefined,
         custom_words: effectiveCustomWords,
         isfile: isFile ? 'true' : undefined,
       })
+      assertApiSuccess(data, '名称识别失败')
       return { data, cleanTitle, cleanSubtitle }
     },
     onSuccess: async ({ data, cleanTitle, cleanSubtitle }) => {
@@ -177,6 +181,7 @@ function RecognizeModal({
       const metaInfo = data?.meta_info || data?.data?.meta_info
       const filetype = mInfo?.type || metaInfo?.type
       const tmdbid = mInfo?.tmdb_id
+      const reqSeq = ++previewSeqRef.current
       setPreviewLoading(true)
       try {
         const prev = await api.get<TransferNamePreviewResponse>('transfer/name', {
@@ -185,13 +190,15 @@ function RecognizeModal({
           filetype: filetype || undefined,
           tmdbid: tmdbid ? String(tmdbid) : undefined,
         })
-        if (prev?.data?.name) {
+        if (previewSeqRef.current === reqSeq && prev?.data?.name) {
           setPreviewPath(prev.data.name)
         }
       } catch {
         // 整理预览失败不阻断识别结果展示
       } finally {
-        setPreviewLoading(false)
+        if (previewSeqRef.current === reqSeq) {
+          setPreviewLoading(false)
+        }
       }
     },
     onError: err => toast.error(err instanceof Error ? err.message : '名称识别失败'),
@@ -396,14 +403,14 @@ function RecognizeModal({
                     >
                       {media.backdrop_path && (
                         <div className="pointer-events-none absolute inset-0 opacity-20">
-                          <img src={media.backdrop_path} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                          <img src={media.backdrop_path} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover mp-privacy-media" />
                           <div className="absolute inset-0 bg-gradient-to-r from-[var(--bg-surface)] via-[var(--bg-surface)]/80 to-transparent" />
                         </div>
                       )}
                       <div className="relative p-3.5 flex items-center gap-3.5">
                         <div className="w-[54px] h-[80px] rounded-[8px] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-hairline)] shrink-0 flex items-center justify-center">
                           {media.poster_path ? (
-                            <img src={media.poster_path} alt={media.title || ''} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                            <img src={media.poster_path} alt={media.title || ''} loading="lazy" decoding="async" className="w-full h-full object-cover mp-privacy-media" />
                           ) : media.type === '电视剧' ? (
                             <Tv className="h-5 w-5 text-[var(--fg-muted)]" />
                           ) : (
@@ -412,7 +419,7 @@ function RecognizeModal({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-[15px] font-bold text-[var(--fg-primary)] truncate">
+                            <span className="text-[15px] font-bold text-[var(--fg-primary)] truncate mp-privacy">
                               {media.title}
                             </span>
                             {media.year && (
@@ -492,11 +499,11 @@ function RecognizeModal({
                     <div className="space-y-1.5 text-[11.5px]">
                       <div className="flex items-start gap-2">
                         <span className="text-[var(--fg-muted)] shrink-0 w-14">原始输入</span>
-                        <span className="font-mono text-[var(--fg-secondary)] break-all">{title.trim()}</span>
+                        <span className="font-mono text-[var(--fg-secondary)] break-all mp-privacy">{title.trim()}</span>
                       </div>
                       <div className="flex items-start gap-2">
                         <span className="text-[var(--fg-muted)] shrink-0 w-14">清洗结果</span>
-                        <span className="font-mono text-[var(--fg-primary)] break-all">
+                        <span className="font-mono text-[var(--fg-primary)] break-all mp-privacy">
                           {meta.org_string || meta.title || '—'}
                         </span>
                       </div>
@@ -535,7 +542,7 @@ function RecognizeModal({
                     {previewLoading ? (
                       <Skeleton className="h-8 w-full" />
                     ) : previewPath ? (
-                      <div className="rounded-[7px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--fg-primary)] break-all">
+                      <div className="rounded-[7px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--fg-primary)] break-all mp-privacy">
                         {previewPath}
                       </div>
                     ) : (
@@ -664,58 +671,68 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   const [syncSources, setSyncSources] = useState<WordsSyncSourceItem[]>([])
   const [savedSyncJson, setSavedSyncJson] = useState('[]')
   const [loadingAll, setLoadingAll] = useState(false)
+  const [sectionErrors, setSectionErrors] = useState<Partial<Record<WordSectionKey, string>>>({})
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false)
+  const loadSeqRef = useRef(0)
 
-  useEffect(() => {
-    if (!open) return
-    let cancelled = false
+  const loadAllSections = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoadingAll(true)
-    Promise.all([
+    const nextErrors: Partial<Record<WordSectionKey, string>> = {}
+    const results = await Promise.all([
       ...TEXT_WORD_TABS.map(async tab => {
         try {
           const res = await api.get<{ data?: { value?: unknown } }>(`system/setting/${tab.key}`)
-          return [tab.key, serializeSettingToLines(res?.data?.value)] as const
-        } catch {
-          return [tab.key, ''] as const
+          return { key: tab.key, value: serializeSettingToLines(res?.data?.value), ok: true as const }
+        } catch (err) {
+          nextErrors[tab.key] = err instanceof Error ? err.message : '加载词表失败，请重试'
+          return { key: tab.key, value: '', ok: false as const }
         }
       }),
       (async () => {
         try {
           const res = await api.get<{ data?: { value?: unknown } }>('system/setting/WordsSyncSources')
-          return normalizeSyncSources(res?.data?.value)
-        } catch {
-          return [] as WordsSyncSourceItem[]
+          return { items: normalizeSyncSources(res?.data?.value), ok: true as const }
+        } catch (err) {
+          nextErrors.WordsSyncSources = err instanceof Error ? err.message : '加载远程同步源失败，请重试'
+          return { items: [] as WordsSyncSourceItem[], ok: false as const }
         }
       })(),
     ])
-      .then(results => {
-        if (cancelled) return
-        const nextText = {
-          CustomIdentifiers: '',
-          CustomReleaseGroups: '',
-          Customization: '',
-          ContentVariantRules: '',
-          TransferExcludeWords: '',
-        } as Record<TextWordKey, string>
-        for (let i = 0; i < TEXT_WORD_TABS.length; i++) {
-          const [k, v] = results[i] as readonly [TextWordKey, string]
-          nextText[k] = v
-        }
-        const loadedSync = results[TEXT_WORD_TABS.length] as WordsSyncSourceItem[]
-        setDrafts(nextText)
-        setSavedSnapshots(nextText)
-        setSyncSources(loadedSync)
-        setSavedSyncJson(JSON.stringify(loadedSync))
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingAll(false)
-      })
-    return () => {
-      cancelled = true
+    if (loadSeqRef.current !== seq) return
+    const nextText = {
+      CustomIdentifiers: '',
+      CustomReleaseGroups: '',
+      Customization: '',
+      ContentVariantRules: '',
+      TransferExcludeWords: '',
+    } as Record<TextWordKey, string>
+    for (let i = 0; i < TEXT_WORD_TABS.length; i++) {
+      const item = results[i] as { key: TextWordKey; value: string; ok: boolean }
+      nextText[item.key] = item.value
     }
-  }, [open])
+    const syncRes = results[TEXT_WORD_TABS.length] as { items: WordsSyncSourceItem[]; ok: boolean }
+    setSectionErrors(nextErrors)
+    setDrafts(nextText)
+    setSavedSnapshots(nextText)
+    setSyncSources(syncRes.items)
+    setSavedSyncJson(JSON.stringify(syncRes.items))
+    setLoadingAll(false)
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    void loadAllSections()
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [open, loadAllSections])
 
   const saveMut = useMutation({
     mutationFn: async () => {
+      if (sectionErrors[activeKey]) {
+        throw new Error('当前分区加载失败，禁止保存以防覆写线上词表，请先重试加载')
+      }
       if (activeKey === 'WordsSyncSources') {
         const cleaned = syncSources
           .map(s => ({
@@ -726,16 +743,17 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           .filter(s => s.url.length > 0)
         const res = await api.post('system/setting/WordsSyncSources', cleaned)
         assertApiSuccess(res, '保存远程同步源失败')
-        return { kind: 'sync' as const, cleaned }
+        return { kind: 'sync' as const, key: 'WordsSyncSources' as const, cleaned }
       }
-      const raw = drafts[activeKey]
+      const key = activeKey
+      const raw = drafts[key]
       const lines = raw
         .split(/\r?\n/)
         .map(s => s.trim())
         .filter(Boolean)
-      const res = await api.post(`system/setting/${activeKey}`, lines)
+      const res = await api.post(`system/setting/${key}`, lines)
       assertApiSuccess(res, '保存词表失败')
-      return { kind: 'text' as const, key: activeKey, value: raw }
+      return { kind: 'text' as const, key, value: raw }
     },
     onSuccess: res => {
       if (res.kind === 'sync') {
@@ -746,12 +764,13 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
         setSavedSnapshots(prev => ({ ...prev, [res.key]: res.value }))
         toast.success('词表已保存并即时热加载')
       }
-      void queryClient.invalidateQueries({ queryKey: ['system', 'setting', activeKey] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'setting', res.key] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存词表失败'),
   })
 
   const isSectionDirty = (key: WordSectionKey): boolean => {
+    if (sectionErrors[key]) return false
     if (key === 'WordsSyncSources') return JSON.stringify(syncSources) !== savedSyncJson
     return drafts[key] !== savedSnapshots[key]
   }
@@ -763,6 +782,20 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
 
   const activeTextMeta = TEXT_WORD_TABS.find(t => t.key === activeKey)
   const activeDirty = isSectionDirty(activeKey)
+  const activeLoadError = sectionErrors[activeKey]
+  const hasAnyDirty =
+    TEXT_WORD_TABS.some(t => isSectionDirty(t.key)) || isSectionDirty('WordsSyncSources')
+
+  const handleRequestOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      if (saveMut.isPending) return
+      if (hasAnyDirty) {
+        setConfirmCloseOpen(true)
+        return
+      }
+    }
+    onOpenChange(nextOpen)
+  }
 
   const resetActive = () => {
     if (activeKey === 'WordsSyncSources') {
@@ -777,7 +810,8 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={handleRequestOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -801,8 +835,13 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
             ].map(tab => ({
               value: tab.key,
               label: tab.label,
-              badge: getSectionCount(tab.key),
-              extra: isSectionDirty(tab.key) ? (
+              badge: sectionErrors[tab.key] ? undefined : getSectionCount(tab.key),
+              extra: sectionErrors[tab.key] ? (
+                <span
+                  title="加载失败"
+                  className="h-1.5 w-1.5 rounded-full bg-[var(--status-err)] shrink-0"
+                />
+              ) : isSectionDirty(tab.key) ? (
                 <span
                   title="有未保存修改"
                   className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)] shrink-0"
@@ -815,6 +854,16 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           <div key={`words-section-${activeKey}`} className="h-[min(440px,56vh)] min-h-[360px] flex flex-col min-w-0 mp-anim-tab-in">
             {loadingAll ? (
               <Skeleton className="flex-1 w-full rounded-lg" />
+            ) : activeLoadError ? (
+              <div className="flex-1 flex items-center justify-center">
+                <QueryErrorState
+                  framed={false}
+                  title="加载词表分区失败"
+                  error={new Error(activeLoadError)}
+                  onRetry={() => void loadAllSections()}
+                  retrying={loadingAll}
+                />
+              </div>
             ) : activeKey === 'WordsSyncSources' ? (
               <div className="flex-1 min-h-0 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2 shrink-0">
@@ -853,12 +902,14 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                         <Well key={idx} padding="sm" className="space-y-2.5">
                           <div className="flex items-center gap-2">
                             <Switch
+                              aria-label={`启用同步源 ${idx + 1}`}
                               checked={src.enabled}
                               onCheckedChange={checked =>
                                 setSyncSources(prev => prev.map((it, i) => (i === idx ? { ...it, enabled: checked } : it)))
                               }
                             />
                             <Input
+                              aria-label={`同步源 ${idx + 1} 地址`}
                               value={src.url}
                               onChange={e =>
                                 setSyncSources(prev =>
@@ -866,7 +917,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                                 )
                               }
                               placeholder="https://raw.githubusercontent.com/..."
-                              className="flex-1 font-mono text-xs"
+                              className="flex-1 font-mono text-xs mp-privacy"
                             />
                             <Input
                               type="number"
@@ -984,10 +1035,16 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                 还原
               </Button>
             )}
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" size="sm" disabled={saveMut.isPending} onClick={() => handleRequestOpenChange(false)}>
               关闭
             </Button>
-            <Button variant="primary" size="sm" loading={saveMut.isPending} onClick={() => saveMut.mutate()}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={loadingAll || Boolean(activeLoadError)}
+              loading={saveMut.isPending}
+              onClick={() => saveMut.mutate()}
+            >
               <Save className="h-3.5 w-3.5" />
               保存词表
             </Button>
@@ -995,6 +1052,21 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
         </DialogFooter>
       </DialogContent>
     </Dialog>
+
+    <ConfirmDialog
+      open={confirmCloseOpen}
+      onOpenChange={setConfirmCloseOpen}
+      title="放弃未保存的词表修改？"
+      description="当前有未保存的自定义词表改动，关闭后将丢失本次编辑内容。"
+      confirmText="放弃并关闭"
+      cancelText="继续编辑"
+      tone="danger"
+      onConfirm={() => {
+        setConfirmCloseOpen(false)
+        onOpenChange(false)
+      }}
+    />
+    </>
   )
 }
 
@@ -1071,11 +1143,12 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
 
   const testMut = useMutation({
     mutationFn: async () => {
-      const res = await api.get<{ data?: RuleTestResultPayload }>('system/ruletest', {
+      const res = await api.get<{ success?: boolean; message?: string; data?: RuleTestResultPayload }>('system/ruletest', {
         title: title.trim(),
         subtitle: subtitle.trim() || undefined,
         rulegroup_name: profile.trim() || undefined,
       })
+      assertApiSuccess(res, '规则测试失败')
       return res?.data || null
     },
     onSuccess: data => setResult(data),
@@ -1336,7 +1409,50 @@ function SystemHealthModal({
     retry: false,
   })
 
+  const cloud139Q = useQuery({
+    queryKey: ['cloud', '139', 'status', 'modal'],
+    queryFn: () =>
+      api.get<{ configured?: boolean; logged_in?: boolean; expired?: boolean; account_name?: string; phone_masked?: string }>(
+        'cloud/139/status',
+      ),
+    enabled: open && tab === 'runtime',
+    retry: false,
+  })
+
   const sys = sysQ.data
+  const guardStatus: 'ok' | 'warn' | 'idle' = guardQ.isLoading
+    ? 'idle'
+    : guardQ.isError
+      ? 'warn'
+      : guardQ.data?.tripped
+        ? 'warn'
+        : 'ok'
+  const guardLabel = guardQ.isLoading
+    ? '检测中...'
+    : guardQ.isError
+      ? '获取失败'
+      : guardQ.data?.tripped
+        ? guardQ.data.reason || '熔断冷却中'
+        : '正常'
+
+  const u139Status: 'ok' | 'warn' | 'idle' = cloud139Q.isLoading
+    ? 'idle'
+    : cloud139Q.isError
+      ? 'warn'
+      : cloud139Q.data?.configured
+        ? cloud139Q.data?.logged_in && !cloud139Q.data?.expired
+          ? 'ok'
+          : 'warn'
+        : 'idle'
+  const u139Label = cloud139Q.isLoading
+    ? '检测中...'
+    : cloud139Q.isError
+      ? '获取失败'
+      : cloud139Q.data?.configured
+        ? cloud139Q.data?.logged_in && !cloud139Q.data?.expired
+          ? '已授权正常'
+          : '凭据过期或待重登'
+        : '未配置'
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1365,27 +1481,32 @@ function SystemHealthModal({
                 <Skeleton className="h-36 w-full" />
               ) : (
                 <Well padding="sm" className="divide-y divide-[var(--mp-hairline)] text-xs">
-                  {[
-                    ['版本', sys?.version || 'Neo-Go'],
-                    ['主机名', sys?.hostname || '—'],
-                    ['平台', [sys?.os, sys?.arch].filter(Boolean).join('/') || '—'],
-                    ['运行时', `${sys?.go_version || 'Go'} · ${sys?.goroutines ?? 0} Goroutines`],
-                    ['内存分配', formatBytes(sys?.memory_alloc)],
-                    ['已运行', formatDuration(sys?.uptime_seconds)],
-                  ].map(([k, v]) => (
+                  {(
+                    [
+                      ['版本', sys?.version || 'Neo-Go', false],
+                      ['主机名', sys?.hostname || '—', true],
+                      ['平台', [sys?.os, sys?.arch].filter(Boolean).join('/') || '—', false],
+                      ['运行时', `${sys?.go_version || 'Go'} · ${sys?.goroutines ?? 0} Goroutines`, false],
+                      ['内存分配', formatBytes(sys?.memory_alloc), false],
+                      ['已运行', formatDuration(sys?.uptime_seconds), false],
+                    ] as Array<[string, string, boolean]>
+                  ).map(([k, v, isSensitive]) => (
                     <div key={k} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
                       <span className="text-[var(--fg-muted)]">{k}</span>
-                      <span className="text-[var(--fg-primary)] tabular-nums">{v}</span>
+                      <span className={cn('text-[var(--fg-primary)] tabular-nums', isSensitive && 'mp-privacy')}>{v}</span>
                     </div>
                   ))}
                 </Well>
               )}
-              <Well padding="sm" className="flex items-center justify-between gap-2 text-xs">
-                <span className="text-[var(--fg-secondary)]">115 CloudGuard 风控</span>
-                <StatusDot
-                  status={guardQ.data?.tripped ? 'warn' : 'ok'}
-                  label={guardQ.data?.tripped ? guardQ.data.reason || '熔断冷却中' : '正常'}
-                />
+              <Well padding="sm" className="divide-y divide-[var(--mp-hairline)] text-xs">
+                <div className="py-1.5 first:pt-0 flex items-center justify-between gap-2">
+                  <span className="text-[var(--fg-secondary)]">115 云盘 CloudGuard 风控</span>
+                  <StatusDot status={guardStatus} label={guardLabel} />
+                </div>
+                <div className="py-1.5 last:pb-0 flex items-center justify-between gap-2">
+                  <span className="text-[var(--fg-secondary)]">移动云盘（u139）连通态</span>
+                  <StatusDot status={u139Status} label={u139Label} />
+                </div>
               </Well>
             </TabsContent>
 
@@ -1396,7 +1517,15 @@ function SystemHealthModal({
         </DialogBody>
         <DialogFooter>
           {tab === 'runtime' && (
-            <Button variant="secondary" size="sm" onClick={() => void sysQ.refetch()}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                void sysQ.refetch()
+                void guardQ.refetch()
+                void cloud139Q.refetch()
+              }}
+            >
               <RefreshCw className="h-3.5 w-3.5" />
               刷新
             </Button>

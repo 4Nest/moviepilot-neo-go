@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -167,8 +168,26 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.deps.DB.UpsertSite(r.Context(), &row)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "新增站点失败",
+				"site", row.Domain,
+				"name", row.Name,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "新增站点失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "已新增站点",
+			"site_id", saved.ID,
+			"site", saved.Domain,
+			"name", saved.Name,
+			"is_active", saved.IsActive,
+			"proxy", saved.Proxy != 0,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: formatSiteRowForRequest(r, *saved)})
 }
@@ -200,21 +219,63 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.deps.DB.UpsertSite(r.Context(), &row)
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "更新站点配置失败",
+				"site_id", row.ID,
+				"site", row.Domain,
+				"name", row.Name,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新站点失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "已更新站点配置",
+			"site_id", saved.ID,
+			"site", saved.Domain,
+			"name", saved.Name,
+			"is_active", saved.IsActive,
+			"proxy", saved.Proxy != 0,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: formatSiteRowForRequest(r, *saved)})
 }
 
 func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
 		return
 	}
-	if err := s.deps.DB.DeleteSiteByID(r.Context(), id); err != nil {
+	var siteName, siteDomain string
+	if existing, gerr := s.deps.DB.GetSiteByID(ctx, id); gerr == nil && existing != nil {
+		siteName = existing.Name
+		siteDomain = existing.Domain
+	}
+	if err := s.deps.DB.DeleteSiteByID(ctx, id); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(ctx, "删除站点失败",
+				"site_id", id,
+				"site", siteDomain,
+				"name", siteName,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "删除站点失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(ctx, "已删除站点",
+			"site_id", id,
+			"site", siteDomain,
+			"name", siteName,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -265,6 +326,29 @@ func (s *Server) handlePostSiteAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := s.deps.SiteChain.Authenticate(r.Context(), params)
+	if s.deps.Logs != nil {
+		siteKey := res.Site
+		if siteKey == "" {
+			siteKey = params.Site
+		}
+		if res.Success {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "站点认证提交成功",
+				"site", siteKey,
+				"auth_level", res.AuthLevel,
+				"used_backup", res.UsedBackup,
+				"elapsed_ms", res.ElapsedMs,
+				"actor", actorFromContext(r.Context()),
+			)
+		} else {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "站点认证提交失败",
+				"site", siteKey,
+				"diag_code", string(res.DiagCode),
+				"elapsed_ms", res.ElapsedMs,
+				"message", res.Message,
+				"actor", actorFromContext(r.Context()),
+			)
+		}
+	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: res.Success,
 		Message: res.Message,
@@ -279,8 +363,33 @@ func (s *Server) handleReverifySiteAuth(w http.ResponseWriter, r *http.Request) 
 	}
 	res, err := s.deps.SiteChain.ReverifyAuth(r.Context())
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "站点认证重新校验失败",
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		if res.Success {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "站点认证重新校验通过",
+				"site", res.Site,
+				"auth_level", res.AuthLevel,
+				"used_backup", res.UsedBackup,
+				"elapsed_ms", res.ElapsedMs,
+				"actor", actorFromContext(r.Context()),
+			)
+		} else {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "站点认证重新校验未通过",
+				"site", res.Site,
+				"diag_code", string(res.DiagCode),
+				"elapsed_ms", res.ElapsedMs,
+				"message", res.Message,
+				"actor", actorFromContext(r.Context()),
+			)
+		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: res.Success, Message: res.Message, Data: res})
 }
@@ -300,15 +409,35 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "站点索引器未初始化"})
 		return
 	}
+	start := time.Now()
 	ok := s.deps.SiteChain.TestSiteLiveness(r.Context(), indexer.RuntimeSiteConfig{
 		ID: site.ID, Name: site.Name, Domain: site.Domain, URL: site.URL,
 		RSS: site.RSS, Cookie: site.Cookie, UA: site.UA, APIKey: site.APIKey, Token: site.Token,
 		Proxy: site.Proxy != 0, Render: site.Render != 0, Public: site.Public != 0,
 		Timeout: site.Timeout, IsActive: site.IsActive,
 	})
+	elapsedMs := time.Since(start).Milliseconds()
 	if ok {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "手动测活站点连接正常",
+				"site_id", site.ID,
+				"site", site.Domain,
+				"name", site.Name,
+				"elapsed_ms", elapsedMs,
+				"actor", actorFromContext(r.Context()),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点连接正常"})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "手动测活站点失败或凭证已失效",
+			"site_id", site.ID,
+			"site", site.Domain,
+			"name", site.Name,
+			"elapsed_ms", elapsedMs,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "站点测活失败或凭证已失效"})
 }
@@ -415,19 +544,51 @@ func (s *Server) handleSiteUserDataRefresh(w http.ResponseWriter, r *http.Reques
 	if target == "" && req.SiteID > 0 {
 		target = strconv.FormatInt(req.SiteID, 10)
 	}
+	start := time.Now()
 	if target != "" {
 		ud, err := s.deps.SiteChain.RefreshSingleUserData(r.Context(), target)
+		elapsedMs := time.Since(start).Milliseconds()
 		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "手动刷新站点用户数据失败",
+					"site", target,
+					"elapsed_ms", elapsedMs,
+					"actor", actorFromContext(r.Context()),
+					"error", err.Error(),
+				)
+			}
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
+		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "手动刷新站点用户数据完成",
+				"site", target,
+				"elapsed_ms", elapsedMs,
+				"actor", actorFromContext(r.Context()),
+			)
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点数据已刷新", Data: ud})
 		return
 	}
 	list, err := s.deps.SiteChain.RefreshAllUserData(r.Context(), 4)
+	elapsedMs := time.Since(start).Milliseconds()
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "手动刷新全部站点用户数据失败",
+				"elapsed_ms", elapsedMs,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "手动刷新全部站点用户数据完成",
+			"site_count", len(list),
+			"elapsed_ms", elapsedMs,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: fmt.Sprintf("已刷新 %d 个站点数据", len(list)), Data: list})
 }
@@ -458,8 +619,27 @@ func (s *Server) handleSiteCookieCloudBlacklist(w http.ResponseWriter, r *http.R
 	}
 	site.Note["cookiecloud_blacklist"] = next
 	if _, err := s.deps.DB.UpsertSite(r.Context(), site); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "切换站点 CookieCloud 黑名单失败",
+				"site_id", id,
+				"site", site.Domain,
+				"name", site.Name,
+				"blacklist", next,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新黑名单失败")
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "已切换站点 CookieCloud 黑名单",
+			"site_id", id,
+			"site", site.Domain,
+			"name", site.Name,
+			"blacklist", next,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	msg := "已移出 CookieCloud 黑名单"
 	if next {
@@ -532,13 +712,34 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 	if s.deps.Config != nil {
 		onlyOnInvalid = s.deps.Config.GetBool(ctx, "COOKIECLOUD_ONLY_ON_INVALID", true)
 	}
+	start := time.Now()
 	report, err := s.deps.SiteChain.SyncCookieCloudWithOptions(ctx, cfg, chain.CookieCloudSyncOptions{
 		Blacklist:     blacklist,
 		OnlyOnInvalid: onlyOnInvalid,
 	})
+	elapsedMs := time.Since(start).Milliseconds()
 	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(ctx, "手动触发 CookieCloud 同步失败",
+				"only_on_invalid", onlyOnInvalid,
+				"elapsed_ms", elapsedMs,
+				"actor", actorFromContext(ctx),
+				"error", err.Error(),
+			)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(ctx, "手动触发 CookieCloud 同步完成",
+			"total_domains", report.TotalDomains,
+			"updated_count", len(report.UpdatedDomains),
+			"skipped_healthy_count", len(report.SkippedHealthy),
+			"patched_cf_count", len(report.PatchedCFOnly),
+			"only_on_invalid", onlyOnInvalid,
+			"elapsed_ms", elapsedMs,
+			"actor", actorFromContext(ctx),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "CookieCloud 同步完成", Data: report})
 }
@@ -548,12 +749,23 @@ func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) 
 		Domain string `json:"domain"`
 	}
 	_ = decodeJSONBody(r, &req)
+	targetDomain := strings.TrimSpace(req.Domain)
 	if s.deps.SiteSentinel != nil {
-		if strings.TrimSpace(req.Domain) != "" {
-			s.deps.SiteSentinel.RecordSuccess(req.Domain)
+		if targetDomain != "" {
+			s.deps.SiteSentinel.RecordSuccess(targetDomain)
 		} else {
 			s.deps.SiteSentinel.ResetAll()
 		}
+	}
+	if s.deps.Logs != nil {
+		siteLabel := targetDomain
+		if siteLabel == "" {
+			siteLabel = "all"
+		}
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "已手动解除站点熔断状态",
+			"site", siteLabel,
+			"actor", actorFromContext(r.Context()),
+		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点熔断状态已重置"})
 }

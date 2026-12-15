@@ -177,6 +177,7 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
   const [templates, setTemplates] = useState<any[]>([])
   const [busy, setBusy] = useState<string | null>(null)
   const [confirmRunOpen, setConfirmRunOpen] = useState(false)
+  const [confirmClearHistoryOpen, setConfirmClearHistoryOpen] = useState(false)
 
   // 规则新建/编辑弹窗
   const [ruleModal, setRuleModal] = useState<{ open: boolean; index: number; draft: CleanupRule }>({
@@ -246,6 +247,10 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
     setBusy(dryRun ? 'dry' : 'run')
     try {
       const res = await api.post(`${base}/${dryRun ? 'dry-run' : 'run'}`, {})
+      if (res?.success === false) {
+        toast.error(res?.message || (dryRun ? '模拟预演失败' : '清理执行失败'))
+        return
+      }
       const data = res?.data || {}
       const items: DryRunCandidate[] = data.candidates || data.deleted || data.items || []
       setDryRunResult({
@@ -261,6 +266,25 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
     } finally {
       setBusy(null)
       setConfirmRunOpen(false)
+    }
+  }
+
+  const clearHistory = async () => {
+    if (busy === 'clear-history') return
+    setBusy('clear-history')
+    try {
+      const res = await api.delete(`${base}/history`)
+      if (res?.success === false) {
+        toast.error(res?.message || '清空历史失败')
+        return
+      }
+      setHistory([])
+      setConfirmClearHistoryOpen(false)
+      toast.success(res?.message || '已清空历史')
+    } catch (err: any) {
+      toast.error(err?.message || '清空历史失败')
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -366,7 +390,7 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-xs font-medium shrink-0">
             <ShieldCheck className="h-3.5 w-3.5" />
-            115 上云安全锁保护中
+            云盘上云安全锁保护中
           </span>
 
           {overview.length === 0 ? (
@@ -424,7 +448,7 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
           <TabsTrigger value="dryrun" variant="segmented">
             清理预览
             {dryRunResult && dryRunResult.items.length > 0 && (
-              <span className="text-[11px] font-mono text-[var(--accent-primary)]">{dryRunResult.items.length}</span>
+              <span className="text-[11px] font-mono text-[var(--accent-text)]">{dryRunResult.items.length}</span>
             )}
           </TabsTrigger>
           <TabsTrigger value="rules" variant="segmented">
@@ -477,10 +501,10 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
                   return (
                     <tr key={item.hash || i} className="hover:bg-[var(--tile-bg)]">
                       <td className="px-4 py-2.5 max-w-md">
-                        <div className="font-medium text-[var(--fg-primary)] truncate" title={item.name}>
+                        <div className="font-medium text-[var(--fg-primary)] truncate mp-privacy">
                           {item.name}
                         </div>
-                        <div className="text-[11px] text-[var(--fg-muted)]">{item.downloader}</div>
+                        <div className="text-[11px] text-[var(--fg-muted)] mp-privacy">{item.downloader}</div>
                       </td>
                       <td className="px-3 py-2.5 font-mono tabular-nums whitespace-nowrap">
                         {formatBytes(item.size)}
@@ -613,9 +637,9 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
                       key={cp.value}
                       type="button"
                       onClick={() => setConfig((p: any) => ({ ...p, cron: cp.value }))}
-                      className={`h-5 px-1.5 rounded text-[10.5px] cursor-pointer transition-colors ${
+                      className={`h-5 px-1.5 rounded text-[11px] cursor-pointer transition-colors ${
                         config.cron === cp.value
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                           : 'bg-[var(--tile-bg)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]'
                       }`}
                     >
@@ -775,11 +799,9 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
                 <Button
                   size="xs"
                   variant="ghost"
-                  onClick={async () => {
-                    await api.delete(`${base}/history`)
-                    setHistory([])
-                    toast.success('已清空历史')
-                  }}
+                  loading={busy === 'clear-history'}
+                  disabled={busy === 'clear-history'}
+                  onClick={() => setConfirmClearHistoryOpen(true)}
                 >
                   <Trash2 className="h-3 w-3" /> 清空
                 </Button>
@@ -799,7 +821,7 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
                         <Badge tone={h.status === 'failed' ? 'err' : 'ok'}>
                           {h.status === 'failed' ? '失败' : '已清理'}
                         </Badge>
-                        <span className="font-medium text-[var(--fg-primary)] truncate">
+                        <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">
                           {h.name || h.message || '清理任务'}
                         </span>
                       </div>
@@ -866,7 +888,7 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
                         onClick={() => toggleDraftDownloader(dl.name)}
                         className={`h-7 px-2.5 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
                           active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
                             : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]'
                         }`}
                       >
@@ -1118,13 +1140,30 @@ export default function SeedCleanerPanel({ pluginId = 'SeedCleaner', sdk }: Plug
 
       <ConfirmDialog
         open={confirmRunOpen}
-        onOpenChange={setConfirmRunOpen}
+        onOpenChange={(next: boolean) => {
+          if (!next && busy === 'run') return
+          setConfirmRunOpen(next)
+        }}
         title="确认执行保种清理"
-        description="将按已启用规则清理命中种子（未上 115 云端的种子仍受安全锁强制保护）。"
+        description="将按已启用规则清理命中种子（未上云（115 / 移动云盘）的种子仍受安全锁强制保护）。"
         confirmText="立即执行"
         danger
         loading={busy === 'run'}
         onConfirm={() => void runDryOrReal(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmClearHistoryOpen}
+        onOpenChange={(next: boolean) => {
+          if (!next && busy === 'clear-history') return
+          setConfirmClearHistoryOpen(next)
+        }}
+        title="确认清空清理历史"
+        description="将清空保种删种管家的全部历史清理记录，此操作不可恢复。"
+        confirmText="确认清空"
+        danger
+        loading={busy === 'clear-history'}
+        onConfirm={() => void clearHistory()}
       />
     </div>
   )

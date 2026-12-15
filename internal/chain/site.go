@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +34,15 @@ type SiteChain struct {
 	logger     *slog.Logger
 }
 
-// SetLogger 注入站点与 RSS 抓取日志记录器。
+// SetLogger 注入站点与 RSS 抓取日志记录器，并透传至认证管理器与用户数据引擎。
 func (c *SiteChain) SetLogger(l *slog.Logger) {
 	c.logger = l
+	if c.auth != nil {
+		c.auth.SetLogger(l)
+	}
+	if c.userdata != nil {
+		c.userdata.SetLogger(l)
+	}
 }
 
 // NewSiteChain 创建 SiteChain 实例。
@@ -244,15 +251,40 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		updatedCnt := len(report.UpdatedDomains)
 		cfCnt := len(report.PatchedCFOnly)
 		skippedCnt := len(report.SkippedHealthy)
+		failedCnt := len(report.FailedDomains)
+		blacklistedCnt := len(sites) - len(filteredSites)
+		attrs := []any{
+			"checked", len(filteredSites),
+			"succeeded", updatedCnt,
+			"cf_patched", cfCnt,
+			"skipped", skippedCnt,
+			"failed", failedCnt,
+			"blacklisted", blacklistedCnt,
+			"total_domains", report.TotalDomains,
+			"span_ms", elapsedMs,
+		}
+		if len(report.UpdatedDomains) > 0 {
+			attrs = append(attrs, "updated_domains", report.UpdatedDomains)
+		}
+		if len(report.PatchedCFOnly) > 0 {
+			attrs = append(attrs, "cf_domains", report.PatchedCFOnly)
+		}
+		if len(report.FailedDomains) > 0 {
+			attrs = append(attrs, "failed_domains", report.FailedDomains)
+		}
 		switch {
 		case syncErr != nil:
-			c.logger.WarnContext(ctx, "CookieCloud 站点同步失败", "span_ms", elapsedMs, "error", syncErr.Error())
+			attrs = append(attrs, "error", syncErr.Error())
+			c.logger.WarnContext(ctx, "CookieCloud 站点同步失败", attrs...)
+		case failedCnt > 0:
+			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+				len(filteredSites), updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
 		case updatedCnt > 0 || cfCnt > 0:
-			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：更新 %d 个站点，补齐 CF %d 个（跳过健康 %d 个）", updatedCnt, cfCnt, skippedCnt),
-				"succeeded", updatedCnt, "cf_patched", cfCnt, "skipped", skippedCnt, "span_ms", elapsedMs)
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
+				len(filteredSites), updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
 		default:
-			c.logger.DebugContext(ctx, "CookieCloud 检查完成：所有站点凭证有效无需覆盖",
-				"checked", len(filteredSites), "skipped", skippedCnt, "span_ms", elapsedMs)
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 0 站，跳过黑名单 %d 站",
+				len(filteredSites), blacklistedCnt), attrs...)
 		}
 	}
 	return report, syncErr
@@ -361,23 +393,27 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 
 	startAt := time.Now()
 	var (
-		mu          sync.Mutex
-		results     []*indexer.SiteUserData
-		failedCount int
-		sem         = make(chan struct{}, maxConcurrency)
-		wg          sync.WaitGroup
+		mu             sync.Mutex
+		results        []*indexer.SiteUserData
+		failedCount    int
+		failedNames    []string
+		circuitSkipped []string
+		sem            = make(chan struct{}, maxConcurrency)
+		wg             sync.WaitGroup
 	)
 	for _, st := range sites {
 		if st.Def.Public {
 			continue
 		}
+		siteLabel := firstNonEmptyStr(st.Runtime.Name, st.Def.Name, st.Def.Domain)
 		if c.sentinel != nil {
 			if open, _ := c.sentinel.IsCircuitOpen(st.Def.Domain, true); open {
+				circuitSkipped = append(circuitSkipped, siteLabel)
 				continue
 			}
 		}
 		wg.Add(1)
-		go func(site *indexer.ResolvedSite) {
+		go func(site *indexer.ResolvedSite, label string) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -390,12 +426,13 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 				if c.sentinel != nil {
 					c.sentinel.RecordFailure(ctx, site.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")
 				}
-				if c.logger != nil {
-					c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", site.Runtime.Name),
-						"site", site.Runtime.Name, "domain", site.Def.Domain, "error", uerr.Error())
+				if c.logger != nil && !c.userdata.HasLogger() {
+					c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", label),
+						"site", label, "domain", site.Def.Domain, "error", uerr.Error())
 				}
 				mu.Lock()
 				failedCount++
+				failedNames = append(failedNames, label)
 				mu.Unlock()
 				return
 			}
@@ -408,12 +445,35 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			mu.Lock()
 			results = append(results, ud)
 			mu.Unlock()
-		}(st)
+		}(st, siteLabel)
 	}
 	wg.Wait()
-	if c.logger != nil && (len(results) > 0 || failedCount > 0) {
-		c.logger.InfoContext(ctx, fmt.Sprintf("批量刷新站点用户数据完成：成功 %d 个，失败 %d 个", len(results), failedCount),
-			"succeeded", len(results), "failed", failedCount, "span_ms", time.Since(startAt).Milliseconds())
+	if c.logger != nil && (len(results) > 0 || failedCount > 0 || len(circuitSkipped) > 0) {
+		sort.Strings(failedNames)
+		sort.Strings(circuitSkipped)
+		msg := fmt.Sprintf("批量刷新站点用户数据完成：成功 %d 站，失败 %d 站", len(results), failedCount)
+		if len(failedNames) > 0 {
+			msg += fmt.Sprintf("（失败：%s）", strings.Join(failedNames, ","))
+		}
+		if len(circuitSkipped) > 0 {
+			msg += fmt.Sprintf("，熔断跳过 %d 站[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ","))
+		}
+		attrs := []any{
+			"succeeded", len(results),
+			"failed", failedCount,
+			"span_ms", time.Since(startAt).Milliseconds(),
+		}
+		if len(failedNames) > 0 {
+			attrs = append(attrs, "failed_sites", failedNames)
+		}
+		if len(circuitSkipped) > 0 {
+			attrs = append(attrs, "circuit_skipped", circuitSkipped)
+		}
+		if len(results) == 0 && (failedCount > 0 || len(circuitSkipped) > 0) {
+			c.logger.WarnContext(ctx, msg, attrs...)
+		} else {
+			c.logger.InfoContext(ctx, msg, attrs...)
+		}
 	}
 	return results, nil
 }
@@ -448,10 +508,16 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	if matched.Def.Public {
 		return nil, fmt.Errorf("公开站点 %s 无个人做种数据", matched.Runtime.Name)
 	}
+	startAt := time.Now()
+	siteLabel := firstNonEmptyStr(matched.Runtime.Name, matched.Def.Name, matched.Def.Domain)
 	ud, uerr := c.userdata.FetchAndParse(ctx, matched)
 	if uerr != nil {
 		if c.sentinel != nil {
 			c.sentinel.RecordFailure(ctx, matched.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")
+		}
+		if c.logger != nil && !c.userdata.HasLogger() {
+			c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", siteLabel),
+				"site", siteLabel, "domain", matched.Def.Domain, "span_ms", time.Since(startAt).Milliseconds(), "error", uerr.Error())
 		}
 		return nil, uerr
 	}
@@ -460,6 +526,11 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	}
 	if c.repo != nil && ud != nil {
 		_ = c.repo.SaveSiteUserData(ctx, ud)
+	}
+	if c.logger != nil && ud != nil {
+		c.logger.InfoContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据成功", siteLabel),
+			"site", siteLabel, "domain", matched.Def.Domain, "schema", ud.Schema,
+			"seeding", ud.Seeding, "span_ms", time.Since(startAt).Milliseconds())
 	}
 	return ud, nil
 }
@@ -472,6 +543,7 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 		return nil, err
 	}
 	var targets []*indexer.ResolvedSite
+	var circuitSkipped []string
 	for _, st := range sites {
 		if st == nil {
 			continue
@@ -488,6 +560,7 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 		}
 		if c.sentinel != nil {
 			if open, _ := c.sentinel.IsCircuitOpen(effectiveSite.Def.Domain, false); open {
+				circuitSkipped = append(circuitSkipped, firstNonEmptyStr(effectiveSite.Runtime.Name, effectiveSite.Def.Name, effectiveSite.Def.Domain))
 				continue
 			}
 		}
@@ -500,6 +573,12 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 				c.logger.WarnContext(ctx,
 					fmt.Sprintf("已配置 %d 个 RSS 私有站点，因尚未完成站点认证被跳过（若为公开 BT/RSS 站点，请在站点编辑中开启「公开站点」）", skippedPrivate),
 					"skipped_private_sites", skippedPrivate,
+				)
+			} else if len(circuitSkipped) > 0 {
+				sort.Strings(circuitSkipped)
+				c.logger.WarnContext(ctx,
+					fmt.Sprintf("站点 RSS 抓取跳过：全部 %d 个站点处于熔断冷却期[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ",")),
+					"circuit_skipped", circuitSkipped,
 				)
 			} else {
 				c.logger.DebugContext(ctx, "无可用的 RSS 订阅站点，跳过抓取")
@@ -524,6 +603,8 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 		all            []domain.TorrentInfo
 		succeededSites int
 		failedSites    int
+		failedNames    []string
+		perSite        = make(map[string]int, len(targets))
 	)
 	for _, st := range targets {
 		wg.Add(1)
@@ -536,27 +617,31 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 				return
 			}
 			siteStart := time.Now()
+			siteLabel := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, site.Def.Domain)
 			items, ferr := indexer.FetchSiteRSS(ctx, c.httpClient, site)
 			if ferr != nil {
+				safeErr := redactErrorQueryParams(ferr.Error())
 				mu.Lock()
 				failedSites++
+				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
 				if c.logger != nil {
-					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取失败", site.Runtime.Name),
-						"site", site.Runtime.Name, "domain", site.Def.Domain,
-						"span_ms", time.Since(siteStart).Milliseconds(), "error", ferr.Error())
+					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取失败：%s", siteLabel, safeErr),
+						"site", siteLabel, "domain", site.Def.Domain,
+						"span_ms", time.Since(siteStart).Milliseconds(), "error", safeErr)
 				}
 				return
 			}
 			if c.logger != nil {
-				c.logger.DebugContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取明细", site.Runtime.Name),
-					"site", site.Runtime.Name, "count", len(items), "span_ms", time.Since(siteStart).Milliseconds())
+				c.logger.DebugContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取明细", siteLabel),
+					"site", siteLabel, "count", len(items), "span_ms", time.Since(siteStart).Milliseconds())
 			}
 			if c.sentinel != nil {
 				c.sentinel.RecordSuccess(site.Def.Domain)
 			}
 			mu.Lock()
 			succeededSites++
+			perSite[siteLabel] = len(items)
 			all = append(all, items...)
 			mu.Unlock()
 		}(st)
@@ -564,18 +649,67 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 	wg.Wait()
 	if c.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
+		sort.Strings(failedNames)
+		sort.Strings(circuitSkipped)
+		attrs := []any{
+			"count", len(all),
+			"succeeded", succeededSites,
+			"failed", failedSites,
+			"site_count", len(targets),
+			"per_site", perSite,
+			"span_ms", elapsedMs,
+		}
+		if len(failedNames) > 0 {
+			attrs = append(attrs, "failed_sites", failedNames)
+		}
+		if len(circuitSkipped) > 0 {
+			attrs = append(attrs, "circuit_skipped", circuitSkipped)
+		}
 		switch {
 		case len(all) > 0:
-			c.logger.InfoContext(ctx, fmt.Sprintf("站点 RSS 抓取完成：共获取 %d 条种子（成功 %d/%d 站）", len(all), succeededSites, len(targets)),
-				"count", len(all), "succeeded", succeededSites, "failed", failedSites, "site_count", len(targets), "span_ms", elapsedMs)
+			msg := fmt.Sprintf("站点 RSS 抓取完成：共获取 %d 条种子（成功 %d/%d 站）", len(all), succeededSites, len(targets))
+			if len(failedNames) > 0 {
+				msg += fmt.Sprintf("，失败 %d 站[%s]", len(failedNames), strings.Join(failedNames, ","))
+			}
+			if len(circuitSkipped) > 0 {
+				msg += fmt.Sprintf("，熔断跳过 %d 站[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ","))
+			}
+			c.logger.InfoContext(ctx, msg, attrs...)
 		case failedSites > 0:
-			c.logger.WarnContext(ctx, fmt.Sprintf("站点 RSS 抓取未获取到种子（失败 %d/%d 站）", failedSites, len(targets)),
-				"count", 0, "succeeded", succeededSites, "failed", failedSites, "site_count", len(targets), "span_ms", elapsedMs)
+			msg := fmt.Sprintf("站点 RSS 抓取未获取到种子（失败 %d/%d 站[%s]）", failedSites, len(targets), strings.Join(failedNames, ","))
+			c.logger.WarnContext(ctx, msg, attrs...)
 		default:
-			c.logger.DebugContext(ctx, "站点 RSS 抓取无新条目", "site_count", len(targets), "span_ms", elapsedMs)
+			c.logger.DebugContext(ctx, "站点 RSS 抓取无新条目", attrs...)
 		}
 	}
 	return all, nil
+}
+
+// redactErrorQueryParams 脱敏错误文本中可能携带的 URL 查询参数（如 passkey / rsskey / token），防止凭据泄露进日志。
+func redactErrorQueryParams(raw string) string {
+	if !strings.Contains(raw, "?") {
+		return raw
+	}
+	parts := strings.Fields(raw)
+	changed := false
+	for i, p := range parts {
+		if !strings.Contains(p, "http://") && !strings.Contains(p, "https://") {
+			continue
+		}
+		trimmed := strings.Trim(p, `"'():;,`)
+		u, err := url.Parse(trimmed)
+		if err != nil || u.RawQuery == "" {
+			continue
+		}
+		u.User = nil
+		u.RawQuery = "REDACTED"
+		parts[i] = strings.Replace(p, trimmed, u.String(), 1)
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return strings.Join(parts, " ")
 }
 
 // countAuthSkippedRSSSites 统计因 authLevel < 2 未通过认证而被跳过、但实际已启用且配置了 RSS 的私有站点数量。

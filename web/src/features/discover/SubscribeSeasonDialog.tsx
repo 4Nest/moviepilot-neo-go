@@ -19,7 +19,13 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { EpisodeGroup, MediaItem, MediaSeason, SubscribeItem } from '@/lib/api/types'
+import {
+  extractCreatedSubscribeId,
+  fetchCreatedSubscribeForEdit,
+  useOpenEditAfterAddSubscribe,
+} from '@/features/subscribe/subscribePreferences'
 import { useUIStore } from '@/stores/uiStore'
 
 export type SeasonSubscribeMode = 'normal' | 'best_version' | 'best_version_full'
@@ -123,6 +129,8 @@ export interface SubscribeSeasonDialogProps {
   initialEpisodeGroup?: string
   subscribes?: SubscribeItem[]
   onCompleted?: () => void
+  /** 开启「添加订阅后自动弹出编辑详情」且新增了剧集订阅时，回传新建订阅供宿主打开编辑弹窗 */
+  onOpenEdit?: (subscribe: SubscribeItem) => void
 }
 
 /**
@@ -137,9 +145,11 @@ export function SubscribeSeasonDialog({
   initialEpisodeGroup = '',
   subscribes: propSubscribes,
   onCompleted,
+  onOpenEdit,
 }: SubscribeSeasonDialogProps) {
   const queryClient = useQueryClient()
   const privacyMode = useUIStore(s => s.privacyMode)
+  const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
   const idPrefix = useId()
   const [episodeGroup, setEpisodeGroup] = useState(initialEpisodeGroup)
   const [seasons, setSeasons] = useState<SeasonEntry[]>([])
@@ -168,7 +178,10 @@ export function SubscribeSeasonDialog({
     retry: false,
   })
 
-  const allSubscribes = propSubscribes ?? subscribesQ.data ?? []
+  const allSubscribes = useMemo(
+    () => propSubscribes ?? subscribesQ.data ?? [],
+    [propSubscribes, subscribesQ.data],
+  )
 
   // 可用剧集组
   const groupsQ = useQuery({
@@ -421,6 +434,7 @@ export function SubscribeSeasonDialog({
       let added = 0
       let updated = 0
       let removed = 0
+      let firstCreated: { id: number; fallback: Omit<SubscribeItem, 'id'> } | null = null
 
       for (const sn of visibleNums) {
         const existing = matchedSubBySeason.get(sn)
@@ -431,7 +445,7 @@ export function SubscribeSeasonDialog({
         const seasonMeta = seasons.find(s => s.season_number === sn)
 
         if (wantSelected && !existing) {
-          const res = await api.post<{ success?: boolean; message?: string }>('subscribe/', {
+          const payload = {
             name: media.title || media.original_title || '未命名剧集',
             year: media.year || '',
             type: '电视剧',
@@ -448,20 +462,34 @@ export function SubscribeSeasonDialog({
             backdrop: media.backdrop_path || undefined,
             vote: media.vote_average,
             description: seasonMeta?.overview || media.overview,
-          })
-          if (res?.success === false) {
-            throw new Error(res.message || `第 ${sn} 季订阅失败`)
+          }
+          const res = await api.post<{ success?: boolean; message?: string; data?: { id?: number } }>(
+            'subscribe/',
+            payload,
+          )
+          assertApiSuccess(res, `第 ${sn} 季订阅失败`)
+          const createdId = extractCreatedSubscribeId(res)
+          if (createdId && !firstCreated) {
+            firstCreated = {
+              id: createdId,
+              fallback: {
+                ...payload,
+                state: 'R',
+              },
+            }
           }
           added += 1
         } else if (!wantSelected && existing) {
-          await api.delete(`subscribe/${existing.id}`)
+          const delRes = await api.delete<{ success?: boolean; message?: string }>(`subscribe/${existing.id}`)
+          assertApiSuccess(delRes, `取消第 ${sn} 季订阅失败`)
           removed += 1
         } else if (wantSelected && existing && getSubscribeMode(existing) !== mode) {
-          await api.put('subscribe/', {
+          const putRes = await api.put<{ success?: boolean; message?: string }>('subscribe/', {
             id: existing.id,
             best_version: bestVersion,
             best_version_full: bestVersionFull,
           })
+          assertApiSuccess(putRes, `更新第 ${sn} 季订阅失败`)
           updated += 1
         }
       }
@@ -476,8 +504,15 @@ export function SubscribeSeasonDialog({
         toast.success(`订阅已提交（${parts.join('，')}）`)
       }
       void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      let editTarget: SubscribeItem | null = null
+      if (added > 0 && openEditAfterAdd && onOpenEdit && firstCreated) {
+        editTarget = await fetchCreatedSubscribeForEdit(firstCreated.id, firstCreated.fallback)
+      }
       onCompleted?.()
       onOpenChange(false)
+      if (editTarget && onOpenEdit) {
+        onOpenEdit(editTarget)
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '提交分季订阅失败')
     } finally {
@@ -496,7 +531,13 @@ export function SubscribeSeasonDialog({
 
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog
+        open={open}
+        onOpenChange={next => {
+          if (!next && submitting) return
+          onOpenChange(next)
+        }}
+      >
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">

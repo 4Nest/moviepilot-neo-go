@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,6 +85,33 @@ type UserDataParser interface {
 type UserDataEngine struct {
 	httpClient *http.Client
 	parsers    map[string]UserDataParser
+	loggerMu   sync.RWMutex
+	logger     *slog.Logger
+}
+
+// SetLogger 注入站点用户数据刷新结构化日志记录器（由 L3 SiteChain / L4 装配）。
+func (e *UserDataEngine) SetLogger(l *slog.Logger) {
+	if e == nil {
+		return
+	}
+	e.loggerMu.Lock()
+	e.logger = l
+	e.loggerMu.Unlock()
+}
+
+// HasLogger 返回是否已装配结构化日志记录器（供上层避免重复输出单站告警）。
+func (e *UserDataEngine) HasLogger() bool {
+	return e.getLogger() != nil
+}
+
+func (e *UserDataEngine) getLogger() *slog.Logger {
+	if e == nil {
+		return nil
+	}
+	e.loggerMu.RLock()
+	l := e.logger
+	e.loggerMu.RUnlock()
+	return l
 }
 
 // NewUserDataEngine 初始化全部 24 套站点用户数据解析器。
@@ -179,10 +208,32 @@ func (e *UserDataEngine) FetchAndParse(ctx context.Context, site *ResolvedSite) 
 	if site == nil {
 		return nil, fmt.Errorf("站点配置为空")
 	}
+	startAt := time.Now()
 	schema := firstNonEmpty(site.Def.Schema, "NexusPhp")
+	siteName := firstNonEmpty(site.Runtime.Name, site.Def.Name, site.Def.Domain)
+	logFail := func(status int, reason string, err error) {
+		if l := e.getLogger(); l != nil {
+			attrs := []any{
+				"site", siteName,
+				"domain", site.Def.Domain,
+				"schema", schema,
+				"reason", reason,
+				"span_ms", time.Since(startAt).Milliseconds(),
+			}
+			if status > 0 {
+				attrs = append(attrs, "http_status", status)
+			}
+			if err != nil {
+				attrs = append(attrs, "error", err.Error())
+			}
+			l.WarnContext(ctx, fmt.Sprintf("站点[%s]用户数据刷新失败：%s", siteName, reason), attrs...)
+		}
+	}
+
 	targetURL, method, headers := buildUserDataRequest(site, schema)
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
+		logFail(0, "构造请求失败", err)
 		return nil, err
 	}
 	for k, v := range headers {
@@ -192,41 +243,59 @@ func (e *UserDataEngine) FetchAndParse(ctx context.Context, site *ResolvedSite) 
 	}
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
+		logFail(0, "网络请求异常", err)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if rerr != nil {
+		logFail(resp.StatusCode, "读取响应失败", rerr)
 		return nil, rerr
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		msg := fmt.Sprintf("站点鉴权失效（HTTP %d）", resp.StatusCode)
+		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
 			Domain:    site.Def.Domain,
-			SiteName:  firstNonEmpty(site.Runtime.Name, site.Def.Name),
+			SiteName:  siteName,
 			Schema:    schema,
-			ErrMsg:    fmt.Sprintf("站点鉴权失效（HTTP %d）", resp.StatusCode),
+			ErrMsg:    msg,
 			UpdatedAt: time.Now(),
-		}, fmt.Errorf("站点鉴权失效（HTTP %d）", resp.StatusCode)
+		}, fmt.Errorf("%s", msg)
 	}
 	if resp.StatusCode >= 400 {
+		msg := fmt.Sprintf("站点返回异常状态码（HTTP %d）", resp.StatusCode)
+		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
 			Domain:    site.Def.Domain,
-			SiteName:  firstNonEmpty(site.Runtime.Name, site.Def.Name),
+			SiteName:  siteName,
 			Schema:    schema,
-			ErrMsg:    fmt.Sprintf("站点返回异常状态码（HTTP %d）", resp.StatusCode),
+			ErrMsg:    msg,
 			UpdatedAt: time.Now(),
-		}, fmt.Errorf("站点返回异常状态码（HTTP %d）", resp.StatusCode)
+		}, fmt.Errorf("%s", msg)
 	}
 	if looksLikeLoginRedirect(string(body)) {
+		msg := "站点返回登录页，Cookie 可能已失效"
+		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
 			Domain:    site.Def.Domain,
-			SiteName:  firstNonEmpty(site.Runtime.Name, site.Def.Name),
+			SiteName:  siteName,
 			Schema:    schema,
-			ErrMsg:    "站点返回登录页，Cookie 可能已失效",
+			ErrMsg:    msg,
 			UpdatedAt: time.Now(),
-		}, fmt.Errorf("站点返回登录页，Cookie 可能已失效")
+		}, fmt.Errorf("%s", msg)
 	}
-	return e.ParsePayload(schema, body, site)
+	ud, perr := e.ParsePayload(schema, body, site)
+	if perr != nil {
+		logFail(resp.StatusCode, "解析用户数据失败", perr)
+		return nil, perr
+	}
+	if l := e.getLogger(); l != nil && ud != nil {
+		l.DebugContext(ctx, fmt.Sprintf("站点[%s]用户数据刷新成功", siteName),
+			"site", siteName, "domain", site.Def.Domain, "schema", schema,
+			"seeding", ud.Seeding, "span_ms", time.Since(startAt).Milliseconds())
+	}
+	return ud, nil
 }
 
 func buildUserDataRequest(site *ResolvedSite, schema string) (targetURL, method string, headers map[string]string) {

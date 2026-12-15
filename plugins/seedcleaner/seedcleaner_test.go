@@ -222,3 +222,49 @@ func TestInvalidRegexAbortsPlan(t *testing.T) {
 		t.Fatalf("非法正则必须被检出并阻断计划")
 	}
 }
+
+func TestBuildTransferSafetyIndexAllowsU139AndBlocksLocal(t *testing.T) {
+	idx := BuildTransferSafetyIndex([]pluginsdk.TransferSafetyItem{
+		{
+			SrcPath:       "/downloads/bdmv_u139/Disc.A",
+			DestStorage:   "u139",
+			DownloadHash:  "hash_u139_bdmv",
+			Status:        true,
+			CloudUploaded: false, // BDMV 原盘不写 strm_record 时可能仅靠 dest_storage=u139 标记
+		},
+		{
+			SrcPath:       "/downloads/u115_file.mkv",
+			DestStorage:   "u115",
+			DownloadHash:  "hash_u115",
+			Status:        true,
+			CloudUploaded: false,
+		},
+		{
+			SrcPath:       "/downloads/local_only.mkv",
+			DestStorage:   "local",
+			DownloadHash:  "hash_local_only",
+			Status:        true,
+			CloudUploaded: false,
+		},
+		{
+			SrcPath:       "/downloads/u139_failed.mkv",
+			DestStorage:   "u139",
+			DownloadHash:  "hash_u139_failed",
+			Status:        false,
+			CloudUploaded: true,
+		},
+	}, nil)
+
+	if !idx.IsSafeTransferred("hash_u139_bdmv", "/downloads/bdmv_u139/Disc.A") {
+		t.Fatalf("dest_storage=u139 且 status=true 必须通过保种安全锁")
+	}
+	if !idx.IsSafeTransferred("hash_u115", "/downloads/u115_file.mkv") {
+		t.Fatalf("dest_storage=u115 且 status=true 必须通过保种安全锁")
+	}
+	if idx.IsSafeTransferred("hash_local_only", "/downloads/local_only.mkv") {
+		t.Fatalf("dest_storage=local 且 CloudUploaded=false 严禁通过云盘保种安全锁")
+	}
+	if idx.IsSafeTransferred("hash_u139_failed", "/downloads/u139_failed.mkv") {
+		t.Fatalf("status=false 的失败记录严禁进入安全锁")
+	}
+}

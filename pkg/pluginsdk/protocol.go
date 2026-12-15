@@ -240,18 +240,28 @@ type DeleteMPUserRequest struct {
 
 // SubscribeItem 表示订阅记录摘要。
 type SubscribeItem struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Year         string `json:"year,omitempty"`
-	Type         string `json:"type"` // 电影 | 电视剧
-	Season       *int   `json:"season,omitempty"`
-	Poster       string `json:"poster,omitempty"`
-	State        string `json:"state,omitempty"`
-	TotalEpisode *int   `json:"total_episode,omitempty"`
-	LackEpisode  *int   `json:"lack_episode,omitempty"`
-	Date         string `json:"date,omitempty"`
-	LastUpdate   string `json:"last_update,omitempty"`
-	Username     string `json:"username,omitempty"`
+	ID                  int64   `json:"id"`
+	Name                string  `json:"name"`
+	Year                string  `json:"year,omitempty"`
+	Type                string  `json:"type"` // 电影 | 电视剧
+	TMDBID              int     `json:"tmdbid,omitempty"`
+	DoubanID            string  `json:"doubanid,omitempty"`
+	BangumiID           int     `json:"bangumiid,omitempty"`
+	Season              *int    `json:"season,omitempty"`
+	EpisodeGroup        string  `json:"episode_group,omitempty"`
+	Poster              string  `json:"poster,omitempty"`
+	Vote                float64 `json:"vote,omitempty"`
+	State               string  `json:"state,omitempty"`
+	TotalEpisode        *int    `json:"total_episode,omitempty"`
+	LackEpisode         *int    `json:"lack_episode,omitempty"`
+	BestVersion         bool    `json:"best_version,omitempty"`
+	BestVersionFull     bool    `json:"best_version_full,omitempty"`
+	ReplaceOldOnUpgrade bool    `json:"replace_old_on_upgrade,omitempty"`
+	HoldForBestVersion  bool    `json:"hold_for_best_version,omitempty"`
+	UserNote            string  `json:"user_note,omitempty"`
+	Date                string  `json:"date,omitempty"`
+	LastUpdate          string  `json:"last_update,omitempty"`
+	Username            string  `json:"username,omitempty"`
 }
 
 // SubscribeExistsRequest 校验用户是否已存在同媒体订阅。
@@ -270,30 +280,162 @@ type SubscribeExistsRequest struct {
 
 // AddSubscribeRequest 请求宿主正式提交订阅（带 skip_intercept 防止递归审批）。
 type AddSubscribeRequest struct {
-	Title         string   `json:"title"`
-	Year          string   `json:"year,omitempty"`
-	Type          string   `json:"type"`
-	TMDBID        *int     `json:"tmdbid,omitempty"`
-	IMDBID        string   `json:"imdbid,omitempty"`
-	TVDBID        *int     `json:"tvdbid,omitempty"`
-	DoubanID      string   `json:"doubanid,omitempty"`
-	BangumiID     *int     `json:"bangumiid,omitempty"`
-	AniListID     *int     `json:"anilistid,omitempty"`
-	MediaIDRaw    string   `json:"mediaid,omitempty"`
-	MediaSource   string   `json:"media_source,omitempty"`
-	MediaID       string   `json:"media_id,omitempty"`
-	EpisodeGroup  string   `json:"episode_group,omitempty"`
-	Season        *int     `json:"season,omitempty"`
-	Poster        string   `json:"poster,omitempty"`
-	Backdrop      string   `json:"backdrop,omitempty"`
-	Vote          *float64 `json:"vote,omitempty"`
-	Description   string   `json:"description,omitempty"`
-	TotalEpisode  *int     `json:"total_episode,omitempty"`
-	BestVersion   int      `json:"best_version,omitempty"`
-	Username      string   `json:"username"`
-	ExistOK       bool     `json:"exist_ok"`
-	OwnerScope    bool     `json:"owner_scope"`
-	SkipIntercept bool     `json:"skip_intercept"`
+	Title               string   `json:"title"`
+	Year                string   `json:"year,omitempty"`
+	Type                string   `json:"type"`
+	Keyword             string   `json:"keyword,omitempty"`
+	TMDBID              *int     `json:"tmdbid,omitempty"`
+	IMDBID              string   `json:"imdbid,omitempty"`
+	TVDBID              *int     `json:"tvdbid,omitempty"`
+	DoubanID            string   `json:"doubanid,omitempty"`
+	BangumiID           *int     `json:"bangumiid,omitempty"`
+	AniListID           *int     `json:"anilistid,omitempty"`
+	MediaIDRaw          string   `json:"mediaid,omitempty"`
+	MediaSource         string   `json:"media_source,omitempty"`
+	MediaID             string   `json:"media_id,omitempty"`
+	EpisodeGroup        string   `json:"episode_group,omitempty"`
+	Season              *int     `json:"season,omitempty"`
+	Poster              string   `json:"poster,omitempty"`
+	Backdrop            string   `json:"backdrop,omitempty"`
+	Vote                *float64 `json:"vote,omitempty"`
+	Description         string   `json:"description,omitempty"`
+	TotalEpisode        *int     `json:"total_episode,omitempty"`
+	StartEpisode        *int     `json:"start_episode,omitempty"`
+	Sites               []int64  `json:"sites,omitempty"`
+	FilterGroups        []string `json:"filter_groups,omitempty"`
+	Downloader          string   `json:"downloader,omitempty"`
+	SavePath            string   `json:"save_path,omitempty"`
+	TargetStorage       string   `json:"target_storage,omitempty"`
+	Quality             string   `json:"quality,omitempty"`
+	Resolution          string   `json:"resolution,omitempty"`
+	Effect              string   `json:"effect,omitempty"`
+	ReleaseGroup        string   `json:"release_group,omitempty"`
+	Include             string   `json:"include,omitempty"`
+	Exclude             string   `json:"exclude,omitempty"`
+	CustomWords         string   `json:"custom_words,omitempty"`
+	BestVersion         int      `json:"best_version,omitempty"`
+	BestVersionFull     bool     `json:"best_version_full,omitempty"`
+	HoldForBestVersion  bool     `json:"hold_for_best_version,omitempty"`
+	ReplaceOldOnUpgrade bool     `json:"replace_old_on_upgrade,omitempty"`
+	SearchIMDBID        bool     `json:"search_imdbid,omitempty"`
+	SkipLibraryCheck    bool     `json:"skip_library_check,omitempty"`
+	UserNote            string   `json:"user_note,omitempty"`
+	Username            string   `json:"username"`
+	ExistOK             bool     `json:"exist_ok"`
+	OwnerScope          bool     `json:"owner_scope"`
+	SkipIntercept       bool     `json:"skip_intercept"`
+}
+
+// SetSubscribeStateRequest 批量暂停或恢复指定订阅 ID。
+type SetSubscribeStateRequest struct {
+	IDs   []int64 `json:"ids"`
+	State string  `json:"state"` // R | S
+}
+
+// SetSubscribeStateResponse 返回状态更新结果。
+type SetSubscribeStateResponse struct {
+	UpdatedIDs []int64          `json:"updated_ids,omitempty"`
+	FailedIDs  map[int64]string `json:"failed_ids,omitempty"`
+}
+
+// RemoveSubscribesRequest 按订阅 ID 批量取消订阅。
+type RemoveSubscribesRequest struct {
+	IDs []int64 `json:"ids"`
+}
+
+// RemoveSubscribesResponse 返回按 ID 删除订阅结果。
+type RemoveSubscribesResponse struct {
+	DeletedIDs []int64          `json:"deleted_ids,omitempty"`
+	FailedIDs  map[int64]string `json:"failed_ids,omitempty"`
+}
+
+// MediaLibraryExistsRequest 请求宿主核验某影视或指定季是否已在媒体库存在。
+type MediaLibraryExistsRequest struct {
+	Type         string `json:"type"` // 电影 | 电视剧
+	Title        string `json:"title,omitempty"`
+	Year         string `json:"year,omitempty"`
+	TMDBID       int    `json:"tmdb_id,omitempty"`
+	IMDBID       string `json:"imdb_id,omitempty"`
+	DoubanID     string `json:"douban_id,omitempty"`
+	BangumiID    int    `json:"bangumi_id,omitempty"`
+	Season       *int   `json:"season,omitempty"`
+	TotalEpisode int    `json:"total_episode,omitempty"`
+}
+
+// MediaLibraryExistsResponse 返回媒体库存在性详情。
+type MediaLibraryExistsResponse struct {
+	Exists           bool   `json:"exists"`                     // 电影已存在，或剧集目标季已有至少 1 集入库
+	Complete         bool   `json:"complete"`                   // 电影已存在，或剧集目标季已完整覆盖 total_episode
+	ExistingEpisodes []int  `json:"existing_episodes,omitempty"`
+	Verified         bool   `json:"verified"`                   // 本次是否真正完成了可信媒体库核验（实时媒体服可达或本地快照非空）
+	LibrarySource    string `json:"library_source,omitempty"`   // mediaserver_live | mediaserver_cache | transfer_history | unavailable
+	Reason           string `json:"reason,omitempty"`           // 核验结果或不可用原因说明
+}
+
+// MetadataOptionsResponse 返回插件配置弹窗所需的宿主只读选项（不含任何凭据）。
+type MetadataOptionsResponse struct {
+	FilterGroups     []string `json:"filter_groups,omitempty"`
+	Downloaders      []string `json:"downloaders,omitempty"`
+	TargetStorages   []string `json:"target_storages,omitempty"`
+	ProxyEnabled     bool     `json:"proxy_enabled"`
+	LibraryReady     bool     `json:"library_ready"`
+	LibraryItemCount int64    `json:"library_item_count"`
+	MediaServerCount int      `json:"media_server_count"`
+}
+
+// MediaSearchRequest 请求宿主复用内置元数据通道搜索或按外部 ID 解析详情。
+type MediaSearchRequest struct {
+	Source    string `json:"source,omitempty"` // ""(自动) | tmdb | douban | bangumi
+	MediaID   string `json:"media_id,omitempty"`
+	Keyword   string `json:"keyword,omitempty"`
+	Type      string `json:"type,omitempty"` // 电影 | 电视剧
+	Year      string `json:"year,omitempty"`
+	TMDBID    int    `json:"tmdb_id,omitempty"`
+	DoubanID  string `json:"douban_id,omitempty"`
+	BangumiID int    `json:"bangumi_id,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// MediaCandidate 描述标准化影视识别/搜索候选条目。
+type MediaCandidate struct {
+	Title         string         `json:"title"`
+	OriginalTitle string         `json:"original_title,omitempty"`
+	Year          string         `json:"year,omitempty"`
+	Type          string         `json:"type"` // 电影 | 电视剧
+	TMDBID        int            `json:"tmdb_id,omitempty"`
+	IMDBID        string         `json:"imdb_id,omitempty"`
+	DoubanID      string         `json:"douban_id,omitempty"`
+	BangumiID     int            `json:"bangumi_id,omitempty"`
+	Poster        string         `json:"poster,omitempty"`
+	Backdrop      string         `json:"backdrop,omitempty"`
+	Overview      string         `json:"overview,omitempty"`
+	Vote          float64        `json:"vote,omitempty"`
+	Genres        []string       `json:"genres,omitempty"`
+	Seasons       map[int][]int  `json:"seasons,omitempty"`
+	Extra         map[string]any `json:"extra,omitempty"`
+}
+
+// MediaSearchResponse 返回候选列表。
+type MediaSearchResponse struct {
+	Items []MediaCandidate `json:"items"`
+}
+
+// NetFetchRequest 请求宿主代发受控外网 HTTP 请求（SSRF 护栏，可选复用宿主全局代理，凭据不出宿主）。
+type NetFetchRequest struct {
+	Method         string            `json:"method,omitempty"` // GET | POST
+	URL            string            `json:"url"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           string            `json:"body,omitempty"`
+	UseProxy       bool              `json:"use_proxy,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+}
+
+// NetFetchResponse 返回外网代发响应。
+type NetFetchResponse struct {
+	StatusCode  int               `json:"status_code"`
+	ContentType string            `json:"content_type,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Body        string            `json:"body"`
 }
 
 // AddSubscribeResponse 正式提交订阅返回。

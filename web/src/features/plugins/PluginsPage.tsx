@@ -106,7 +106,14 @@ function getPluginHealthMeta(plugin: InstalledPlugin): {
       textClass: 'text-[var(--status-warn)]',
     }
   }
-  if (plugin.enabled || plugin.running) {
+  if (plugin.running && !plugin.enabled) {
+    return {
+      dotClass: 'bg-[var(--status-warn)]',
+      statusText: '运行中 · 业务停用',
+      textClass: 'text-[var(--status-warn)]',
+    }
+  }
+  if (plugin.running) {
     return {
       dotClass: 'bg-[var(--status-ok)]',
       statusText: '运行中',
@@ -222,19 +229,17 @@ export default function PluginsPage() {
   const toggleMut = useMutation({
     mutationFn: async (plugin: InstalledPlugin) => {
       setTogglingId(plugin.id)
-      const isRunning = plugin.enabled || plugin.running
-      const res = await api
-        .post(`plugin/${encodeURIComponent(plugin.id)}/${isRunning ? 'stop' : 'start'}`)
-        .catch(() => api.put(`plugin/${encodeURIComponent(plugin.id)}`, { state: !isRunning }))
+      const isRunning = plugin.running
+      const res = await api.post(`plugin/${encodeURIComponent(plugin.id)}/${isRunning ? 'stop' : 'start'}`)
       return assertApiSuccess(res, isRunning ? '停用插件失败，请稍后重试' : '启用插件失败，请查看插件日志后重试')
     },
     onSuccess: (_, plugin) => {
-      const wasRunning = plugin.enabled || plugin.running
-      toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启用 ${plugin.name || plugin.id}`)
+      const wasRunning = plugin.running
+      toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启动 ${plugin.name || plugin.id}`)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: (err, plugin) => {
-      const wasRunning = plugin.enabled || plugin.running
+      const wasRunning = plugin.running
       toast.error(
         err instanceof Error
           ? err.message
@@ -270,7 +275,7 @@ export default function PluginsPage() {
   })
 
   const plugins = useMemo(() => listQ.data || [], [listQ.data])
-  const enabledCount = useMemo(() => plugins.filter(p => p.enabled || p.running).length, [plugins])
+  const enabledCount = useMemo(() => plugins.filter(p => p.running).length, [plugins])
   const disabledCount = useMemo(() => plugins.length - enabledCount, [plugins.length, enabledCount])
   const attentionCount = useMemo(
     () =>
@@ -303,7 +308,7 @@ export default function PluginsPage() {
   const filteredPlugins = useMemo(() => {
     const q = search.trim().toLowerCase()
     return plugins.filter(p => {
-      const active = p.enabled || p.running
+      const active = p.running
       if (stateFilter === 'enabled' && !active) return false
       if (stateFilter === 'disabled' && active) return false
       if (
@@ -395,7 +400,7 @@ export default function PluginsPage() {
             const displayName = plugin.name || plugin.id
             const pendingGrant = isPendingGrant(plugin)
             const hasMissingBins = plugin.missing_binaries.length > 0
-            const isActive = plugin.enabled || plugin.running
+            const isActive = plugin.running
 
             return (
               <div
@@ -415,8 +420,8 @@ export default function PluginsPage() {
                       assetsVersion={plugin.assets_version || plugin.version}
                     />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                        <h2 className="text-sm font-semibold text-[var(--fg-primary)] truncate leading-snug">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-nowrap">
+                        <h2 className="text-sm font-semibold text-[var(--fg-primary)] min-w-0 truncate leading-snug">
                           {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
                           <Link
                             to={detailPath}
@@ -588,7 +593,7 @@ export default function PluginsPage() {
       <ConfirmDialog
         open={Boolean(rollbackTarget)}
         onOpenChange={open => {
-          if (!open) setRollbackTarget(null)
+          if (!open && !rollbackMut.isPending) setRollbackTarget(null)
         }}
         title="回滚至上一版本"
         description={
@@ -610,7 +615,7 @@ export default function PluginsPage() {
       <DangerConfirmDialog
         open={Boolean(resetTarget)}
         onOpenChange={open => {
-          if (!open) setResetTarget(null)
+          if (!open && !resetMut.isPending) setResetTarget(null)
         }}
         title="重置插件状态？"
         description={

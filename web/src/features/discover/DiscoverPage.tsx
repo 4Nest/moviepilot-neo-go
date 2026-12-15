@@ -30,6 +30,7 @@ import {
 import { api } from '@/lib/api/client'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { useOpenEditAfterAddSubscribe, useQuickMovieSubscribe } from '@/features/subscribe/subscribePreferences'
 import {
   type ExtendedMediaItem,
   MediaCard,
@@ -573,6 +574,8 @@ export default function DiscoverPage() {
   ])
 
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
+  const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
+  const { quickSubscribeMovie } = useQuickMovieSubscribe()
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const [seasonSubTarget, setSeasonSubTarget] = useState<ExtendedMediaItem | null>(null)
 
@@ -617,9 +620,11 @@ export default function DiscoverPage() {
       setEditingSub(matched)
     } else if (normalizeMediaTypeText(media.type) === '电视剧') {
       setSeasonSubTarget({ ...media, type: '电视剧' })
-    } else {
+    } else if (openEditAfterAdd) {
       setEditingSub(null)
       setSubTarget(media)
+    } else {
+      void quickSubscribeMovie(media)
     }
   }
 
@@ -1502,6 +1507,10 @@ export default function DiscoverPage() {
           }}
           media={seasonSubTarget}
           subscribes={subscribesQ.data}
+          onOpenEdit={sub => {
+            setSubTarget(null)
+            setEditingSub(sub)
+          }}
         />
       )}
 

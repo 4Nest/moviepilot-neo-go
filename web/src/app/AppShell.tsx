@@ -191,7 +191,7 @@ const MOBILE_MORE_MEDIA_ITEMS: Array<NavItem & { desc: string }> = [
   { to: '/calendar', label: '播出日历', desc: '追剧排期', icon: CalendarDays },
   { to: '/resource', label: '搜索结果', desc: '站点检索', icon: Search, matchPrefixes: ['/resource', '/search'] },
   { to: '/files', label: '文件管理', desc: '本地与网盘', icon: FolderOpen },
-  { to: '/cloud', label: '云盘与 STRM', desc: '115 与直链', icon: Cloud },
+  { to: '/cloud', label: '云盘与 STRM', desc: '多云盘与直链', icon: Cloud },
 ]
 
 const MOBILE_MORE_SYSTEM_ITEMS: NavItem[] = [
@@ -402,7 +402,7 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
   '/downloads': ['下载', '下载管理', '下载器', '任务', 'download'],
   '/history': ['整理', '媒体整理', '整理历史', '历史', '转移', 'history'],
   '/files': ['文件', '文件管理', '目录', 'files'],
-  '/cloud': ['云盘', 'strm', '115', '网盘', 'cloud'],
+  '/cloud': ['云盘', 'strm', '115', '139', 'u139', '移动云盘', '网盘', 'cloud'],
   '/plugins': ['插件', '扩展', 'plugin'],
   '/sites': ['站点', '索引', 'pt', 'site'],
   '/settings': ['设定', '设置', '系统设置', '配置', '规则', 'setting'],
@@ -846,7 +846,7 @@ function NavbarInlineSearch({
               inputRef.current?.focus()
             }}
             aria-label="清空搜索"
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="mp-touch-target absolute right-2.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -874,7 +874,7 @@ function NavbarInlineSearch({
           id="navbar-search-listbox"
           role="listbox"
           aria-label="搜索建议"
-          className="absolute left-0 top-[calc(100%+4px)] sm:top-[calc(100%+8px)] z-50 w-full sm:w-[min(34rem,calc(100vw-2rem))] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
+          className="absolute left-0 top-[calc(100%+4px)] sm:top-[calc(100%+8px)] z-[var(--z-popover)] w-full sm:w-[min(34rem,calc(100vw-2rem))] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
         >
           <div className="max-h-[min(520px,70vh)] overflow-y-auto p-2 space-y-2">
             {trimmedQuery ? (
@@ -1081,6 +1081,8 @@ function NavbarInlineSearch({
                                 key={item.to}
                                 id={optId}
                                 type="button"
+                                role="option"
+                                aria-selected={isHighlighted}
                                 data-active={isHighlighted || undefined}
                                 onMouseEnter={() => setActiveOptionIndex(optIdx)}
                                 onClick={() => goMenuPage(item.to)}
@@ -1113,6 +1115,8 @@ function NavbarInlineSearch({
                                 key={tool.id}
                                 id={optId}
                                 type="button"
+                                role="option"
+                                aria-selected={isHighlighted}
                                 data-active={isHighlighted || undefined}
                                 onMouseEnter={() => setActiveOptionIndex(optIdx)}
                                 onClick={() => {
@@ -1226,6 +1230,8 @@ function NavbarInlineSearch({
                             <button
                               id={optId}
                               type="button"
+                              role="option"
+                              aria-selected={isHighlighted}
                               data-active={isHighlighted || undefined}
                               onClick={() => {
                                 setQuery(term)
@@ -1266,6 +1272,8 @@ function NavbarInlineSearch({
                           key={entry.to}
                           id={optId}
                           type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
                           data-active={isHighlighted || undefined}
                           onMouseEnter={() => setActiveOptionIndex(optIdx)}
                           onClick={() => goMenuPage(entry.to)}
@@ -1425,7 +1433,7 @@ function NotificationPopover({
                   type="button"
                   title="清理通知"
                   aria-label="清理通知"
-                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
+                  className="mp-touch-target h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -1517,7 +1525,7 @@ function NotificationPopover({
                           alt={msg.title || ''}
                           loading="lazy"
                           onError={() => setBrokenImages(prev => ({ ...prev, [key]: true }))}
-                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)]"
+                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)] mp-privacy-media"
                         />
                       ) : (
                         <span
@@ -1552,18 +1560,18 @@ function NotificationPopover({
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span
                             className={cn(
-                              'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[10.5px] font-medium leading-none shrink-0',
+                              'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[11px] font-medium leading-none shrink-0',
                               cat.badgeClass,
                             )}
                           >
                             {cat.label}
                           </span>
                           {msg.channel && (
-                            <span className="text-[10.5px] text-[var(--fg-muted)] truncate">{msg.channel}</span>
+                            <span className="text-[11px] text-[var(--fg-muted)] truncate">{msg.channel}</span>
                           )}
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[10.5px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
                             {formatRelativeTime(msg.date || msg.reg_time)}
                           </span>
                           {canExpand && (
@@ -1580,7 +1588,7 @@ function NotificationPopover({
                       {/* 第 2 行：完整可读标题（2 行截断，展开后全显） */}
                       <div
                         className={cn(
-                          'text-[12.5px] font-medium leading-snug text-[var(--fg-primary)] break-words',
+                          'text-[12.5px] font-medium leading-snug text-[var(--fg-primary)] break-words mp-privacy',
                           !expanded && 'line-clamp-2',
                         )}
                       >
@@ -1591,7 +1599,7 @@ function NotificationPopover({
                       {summaryText && (
                         <p
                           className={cn(
-                            'text-[11.5px] text-[var(--fg-secondary)] leading-relaxed break-words',
+                            'text-[11.5px] text-[var(--fg-secondary)] leading-relaxed break-words mp-privacy',
                             expanded ? 'whitespace-pre-line pt-0.5 text-[var(--fg-primary)]/85' : 'line-clamp-2',
                           )}
                         >
@@ -1650,17 +1658,19 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
             <Skeleton className="h-32 w-full" />
           ) : (
             <Well padding="sm" className="divide-y divide-[var(--mp-hairline)] text-xs">
-              {[
-                ['软件版本', sys?.version || 'Neo-Go'],
-                ['Go 运行时', sys?.go_version || 'Go'],
-                ['系统架构', [sys?.os, sys?.arch].filter(Boolean).join('/') || '—'],
-                ['主机名', sys?.hostname || '—'],
-                ['运行时长', formatDuration(sys?.uptime_seconds)],
-                ['活跃协程', String(sys?.goroutines ?? '—')],
-              ].map(([k, v]) => (
+              {(
+                [
+                  ['软件版本', sys?.version || 'Neo-Go', false],
+                  ['Go 运行时', sys?.go_version || 'Go', false],
+                  ['系统架构', [sys?.os, sys?.arch].filter(Boolean).join('/') || '—', false],
+                  ['主机名', sys?.hostname || '—', true],
+                  ['运行时长', formatDuration(sys?.uptime_seconds), false],
+                  ['活跃协程', String(sys?.goroutines ?? '—'), false],
+                ] as Array<[string, string, boolean]>
+              ).map(([k, v, isSensitive]) => (
                 <div key={k} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
                   <span className="text-[var(--fg-muted)]">{k}</span>
-                  <span className="text-[var(--fg-primary)] tabular-nums">{v}</span>
+                  <span className={cn('text-[var(--fg-primary)] tabular-nums', isSensitive && 'mp-privacy')}>{v}</span>
                 </div>
               ))}
             </Well>
@@ -1668,12 +1678,12 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
           <div className="flex items-center justify-between text-xs text-[var(--fg-muted)]">
             <span>开源仓库</span>
             <a
-              href="https://github.com/4Nest/moviepilot-neo"
+              href="https://github.com/4Nest/moviepilot-neo-go"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline"
             >
-              <span>4Nest/moviepilot-neo</span>
+              <span>4Nest/moviepilot-neo-go</span>
               <ExternalLink className="h-3 w-3" />
             </a>
           </div>
@@ -1688,17 +1698,15 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
   )
 }
 
-/** 自定义 CSS 弹窗：实时注入 <style id="mp-custom-css">，双写 localStorage 与 /user/config/CustomCSS */
+/** 自定义 CSS 弹窗：实时注入 <style id="mp-custom-css"> 预览，仅保存时写回父态并同步 localStorage 与 /user/config/CustomCSS */
 function CustomCssModal({
   open,
   value,
-  onChange,
   onSaved,
   onOpenChange,
 }: {
   open: boolean
   value: string
-  onChange: (next: string) => void
   onSaved: (next: string) => void
   onOpenChange: (v: boolean) => void
 }) {
@@ -1717,17 +1725,22 @@ function CustomCssModal({
         // ignore storage errors
       }
       applyCustomCssToHead(cssText)
+      let remoteError: string | undefined
       try {
         const res = await api.post('user/config/CustomCSS', cssText)
         assertApiSuccess(res, '远端同步失败')
-      } catch {
-        // 本地已生效，远端失败不回滚
+      } catch (err) {
+        remoteError = err instanceof Error ? err.message : '远端同步失败'
       }
-      return cssText
+      return { cssText, remoteError }
     },
-    onSuccess: cssText => {
+    onSuccess: ({ cssText, remoteError }) => {
       onSaved(cssText)
-      toast.success(cssText.trim() ? '自定义 CSS 已保存生效' : '已清空自定义 CSS')
+      if (remoteError) {
+        toast.warning(`自定义 CSS 已在本地生效，但远端同步失败：${remoteError}`)
+      } else {
+        toast.success(cssText.trim() ? '自定义 CSS 已保存生效' : '已清空自定义 CSS')
+      }
       onOpenChange(false)
     },
   })
@@ -1737,6 +1750,7 @@ function CustomCssModal({
       open={open}
       onOpenChange={nextOpen => {
         if (!nextOpen) {
+          if (saveMut.isPending) return
           applyCustomCssToHead(value)
         }
         onOpenChange(nextOpen)
@@ -1757,7 +1771,6 @@ function CustomCssModal({
             onChange={e => {
               const next = e.target.value
               setDraft(next)
-              onChange(next)
               applyCustomCssToHead(next)
             }}
             placeholder={'/* 示例：自定义页面圆角或字体 */\n:root {\n  /* --accent-primary: #8B7CF6; */\n}'}
@@ -1768,6 +1781,7 @@ function CustomCssModal({
           <Button
             variant="ghost"
             size="sm"
+            disabled={saveMut.isPending}
             onClick={() => {
               setDraft('')
               applyCustomCssToHead('')
@@ -1779,6 +1793,7 @@ function CustomCssModal({
             <Button
               variant="ghost"
               size="sm"
+              disabled={saveMut.isPending}
               onClick={() => {
                 applyCustomCssToHead(value)
                 onOpenChange(false)
@@ -1861,7 +1876,7 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
               </div>
               <div className="py-2 flex items-center justify-between gap-2">
                 <span className="text-[var(--fg-muted)]">主认证站点</span>
-                <span className="text-[var(--fg-primary)]">{status?.primary_site || '—'}</span>
+                <span className="text-[var(--fg-primary)] mp-privacy">{status?.primary_site || '—'}</span>
               </div>
               <div className="py-2 last:pb-0 flex items-center justify-between gap-2">
                 <span className="text-[var(--fg-muted)]">上次验证</span>
@@ -1992,7 +2007,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
               </button>
 
               {isOpen && (
-                <div className="absolute left-0 top-full pt-1.5 z-50">
+                <div className="absolute left-0 top-full pt-1.5 z-[var(--z-dropdown)]">
                   <div
                     id={menuId}
                     role="menu"
@@ -2576,7 +2591,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   {errorCount1h > 0 && (
                     <span
                       title={`${errorCount1h} 条未读日志错误`}
-                      className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--status-err-solid)] ring-2 ring-[var(--bg-surface)] text-white text-[10px] leading-none font-semibold tabular-nums flex items-center justify-center"
+                      className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err-solid)] ring-2 ring-[var(--bg-surface)] text-white text-[11px] leading-none font-semibold tabular-nums flex items-center justify-center"
                     >
                       {errorCount1h > 99 ? '99+' : errorCount1h}
                     </span>
@@ -2805,7 +2820,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         <nav
           aria-label="移动端主导航"
           className={cn(
-            'fixed bottom-0 left-0 right-0 z-30 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)]',
+            'fixed bottom-0 left-0 right-0 z-[var(--z-dropdown)] bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)]',
             !isForcedMobile && 'lg:hidden',
           )}
         >
@@ -3018,7 +3033,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       <CustomCssModal
         open={customCssOpen}
         value={customCss}
-        onChange={setCustomCss}
         onSaved={setCustomCss}
         onOpenChange={setCustomCssOpen}
       />

@@ -15,6 +15,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
 )
 
@@ -568,6 +569,59 @@ func TestWorkflowDownloadPublishesDownloadAddedEventOnce(t *testing.T) {
 	mu.Unlock()
 	if total != 1 {
 		t.Fatalf("下载器已有种子不得重复发送下载通知，实际=%d", total)
+	}
+}
+
+type stubDetailMetadataProvider struct {
+	chain.MetadataGateway
+	info *domain.MediaInfo
+}
+
+func (s *stubDetailMetadataProvider) GetMediaDetail(context.Context, string, string, domain.MediaType) (*domain.MediaInfo, error) {
+	return s.info, nil
+}
+
+// TestResolveNotifyCategoryPreventsFalseFallbackToWesternTV 验证：
+// 1. 缺乏国家/语种/题材信息且无 MediaChain 时，绝不能把国产剧盲目落入 category.yaml 兜底分类「欧美剧」；
+// 2. 通过 MediaChain.GetDetail 获取到 origin_country=["CN"] 后，准确分类为「国产剧」。
+func TestResolveNotifyCategoryPreventsFalseFallbackToWesternTV(t *testing.T) {
+	catYAML := `
+tv:
+  国漫:
+    genre_ids: '16'
+    origin_country: CN,TW,HK
+  国产剧:
+    origin_country: CN,TW,HK
+  日韩剧:
+    origin_country: JP,KR
+  欧美剧: {}
+`
+	matcher, err := metainfo.NewCategoryMatcherFromYAML(catYAML)
+	if err != nil {
+		t.Fatalf("解析测试 category.yaml 失败: %v", err)
+	}
+
+	// 1. 无 MediaChain 且 existing 为空：返回空串（由通知模板回退一级类型「电视剧」），绝不返回「欧美剧」
+	if got := resolveNotifyCategory(context.Background(), nil, matcher, "", domain.MediaTypeTV, 254480); got != "" {
+		t.Fatalf("缺少元数据时绝不能误落兜底分类「欧美剧」，实际=%q", got)
+	}
+
+	// 2. MediaChain 返回完整 TMDB 详情（如《火场追凶》origin_country=["CN"]）：准确命中「国产剧」
+	mc := chain.NewMediaChain(nil, &stubDetailMetadataProvider{
+		info: &domain.MediaInfo{
+			Title:            "火场追凶",
+			Year:             "2026",
+			Type:             domain.MediaTypeTV,
+			TMDBID:           254480,
+			OriginCountry:    []string{"CN"},
+			OriginalLanguage: "zh",
+			GenreIDs:         []int{18, 9648},
+		},
+	})
+	mc.SetCategorizer(matcher.MatchMediaInfo)
+
+	if got := resolveNotifyCategory(context.Background(), mc, matcher, "", domain.MediaTypeTV, 254480); got != "国产剧" {
+		t.Fatalf("期望《火场追凶》命中二级分类「国产剧」，实际=%q", got)
 	}
 }
 

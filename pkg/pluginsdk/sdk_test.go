@@ -487,3 +487,61 @@ func TestServeUnixSocketAndHostClientV1RoundTrip(t *testing.T) {
 		t.Fatalf("期望 Plugin.Stop 仅调用 1 次，实际 %d 次", got)
 	}
 }
+
+// TestHostClientReadStorageStreamControlledByContext 验证 ReadStorageStream 脱离固定 35s Client.Timeout，
+// 仅由调用方 ctx 控制超时与取消（支持大文件长流读取）。
+func TestHostClientReadStorageStreamControlledByContext(t *testing.T) {
+	sock := filepath.Join(os.TempDir(), "mp_sdk_stream_test.sock")
+	_ = os.Remove(sock)
+	t.Cleanup(func() { _ = os.Remove(sock) })
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix 失败: %v", err)
+	}
+	defer ln.Close()
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("chunk1-"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(120 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte("chunk2"))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	hc := pluginsdk.NewHostClient(sock, "tok-stream")
+
+	// 1. 正常读取耗时 120ms 的慢流必须完整成功
+	resp, err := hc.ReadStorageStream(context.Background(), "u115", "/a.mkv", "", "")
+	if err != nil {
+		t.Fatalf("ReadStorageStream 失败: %v", err)
+	}
+	data, rerr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if rerr != nil || string(data) != "chunk1-chunk2" {
+		t.Fatalf("读取流内容异常: data=%q err=%v", string(data), rerr)
+	}
+
+	// 2. 调用方传入短超时 ctx 必须及时中止流读取
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	resp2, err := hc.ReadStorageStream(shortCtx, "u115", "/a.mkv", "", "")
+	if err == nil {
+		_, err = io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+	}
+	if err == nil {
+		t.Fatalf("传入 40ms ctx 读取 120ms 慢流应触发超时中止")
+	}
+}

@@ -442,14 +442,11 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	if err != nil {
 		return "", err
 	}
-	var extraTags []string
-	if versionID != "" && versionID != "default" {
-		extraTags = append(extraTags, "ver:"+versionID)
-	}
-	mergedTags := d.mgr.MergeTorrentTags(extraTags)
+	// 多版本订阅的 version_id 由内部 EpisodeLease 按 download_hash 精确追踪，不再往下载器写入随机 ver:<id> 标签污染标签栏。
+	mergedTags := d.mgr.MergeTorrentTags(nil)
 	if len(mergedTags) == 0 && len(d.mgr.RequiredTags()) == 0 {
 		// 兼容未通过 app 装配 TORRENT_TAG 的独立单测上下文
-		mergedTags = append([]string{downloader.DefaultTorrentTag}, extraTags...)
+		mergedTags = []string{downloader.DefaultTorrentTag}
 	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,
@@ -587,7 +584,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			subID = sub.ID
 		}
 		if res != nil && res.AlreadyExists {
-			d.logger.DebugContext(ctx, "种子已存在于下载器（跳过重复推送）",
+			d.logger.InfoContext(ctx, "种子已存在于下载器（跳过重复推送）",
 				"sub_id", subID,
 				"downloader", dlName,
 				"site", tor.SiteName,

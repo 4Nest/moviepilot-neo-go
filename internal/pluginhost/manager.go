@@ -30,6 +30,42 @@ import (
 // 编译期断言：Manager 完整实现 L0 domain.PluginHostGateway 窄接口。
 var _ domain.PluginHostGateway = (*Manager)(nil)
 
+// 插件 UDS 调用分级超时常量（替代原 http.Client 35s 一刀切硬超时）。
+const (
+	DefaultActionTimeout       = 60 * time.Second
+	LongActionTimeout          = 10 * time.Minute
+	DefaultCronTimeout         = 10 * time.Minute
+	DefaultInternalCallTimeout = 30 * time.Second
+)
+
+func actionTimeoutFor(cleanAction string) time.Duration {
+	a := strings.ToLower(strings.TrimSpace(cleanAction))
+	switch {
+	case a == "/run" || strings.HasPrefix(a, "/run/"),
+		a == "/dry-run" || strings.HasPrefix(a, "/dry-run/"),
+		strings.HasPrefix(a, "/workflow/"),
+		a == "/scan" || strings.HasPrefix(a, "/scan/"),
+		a == "/sync" || strings.HasPrefix(a, "/sync/"),
+		a == "/backfill" || strings.HasPrefix(a, "/backfill/"),
+		a == "/refresh" || strings.HasPrefix(a, "/refresh/"),
+		a == "/execute" || strings.HasPrefix(a, "/execute/"),
+		a == "/test" || strings.HasPrefix(a, "/test/"):
+		return LongActionTimeout
+	default:
+		return DefaultActionTimeout
+	}
+}
+
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline || d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // PluginDetail 是面向管理端与前端工作台的完整插件运行状态视图（覆盖阶段 A/B/C/D 全量字段）。
 type PluginDetail struct {
 	domain.PluginInfo
@@ -1252,8 +1288,10 @@ func (m *Manager) GetPluginUISchema(ctx context.Context, pluginID string) (map[s
 		}, nil
 	}
 
+	callCtx, cancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
+	defer cancel()
 	var schema map[string]any
-	if err := callPluginJSON(ctx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/ui-schema", nil, &schema); err != nil {
+	if err := callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/ui-schema", nil, &schema); err != nil {
 		return nil, err
 	}
 	return schema, nil
@@ -1288,11 +1326,14 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	if method == "" {
 		method = http.MethodGet
 	}
+	callCtx, cancel := withDefaultTimeout(ctx, actionTimeoutFor(cleanAction))
+	defer cancel()
+
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	req, err := http.NewRequestWithContext(callCtx, method, targetURL, bodyReader)
 	if err != nil {
 		return http.StatusInternalServerError, nil, "", err
 	}
@@ -1323,6 +1364,9 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 
 	resp, err := rt.Client().Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return http.StatusGatewayTimeout, []byte(`{"success":false,"message":"插件动作执行超时"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 动作 %s 执行超时: %w", pid, cleanAction, err)
+		}
 		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件进程通信失败"}`), "application/json; charset=utf-8", err
 	}
 	defer resp.Body.Close()
@@ -1438,7 +1482,9 @@ func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error
 	if state != StateRunning || rt == nil || rt.Client() == nil {
 		return fmt.Errorf("插件 %s 未运行", pluginID)
 	}
-	return callPluginJSON(ctx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jobID), pluginsdk.CronTriggerRequest{
+	callCtx, cancel := withDefaultTimeout(ctx, DefaultCronTimeout)
+	defer cancel()
+	return callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jobID), pluginsdk.CronTriggerRequest{
 		JobID:     jobID,
 		Triggered: time.Now().Format(time.RFC3339),
 	}, nil)
@@ -1475,7 +1521,7 @@ func (m *Manager) runCronLoop(ctx context.Context) {
 					}
 					lastFiredMinute[fireKey] = minuteKey
 					go func(pid, jid string) {
-						cCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+						cCtx, cancel := context.WithTimeout(ctx, DefaultCronTimeout)
 						defer cancel()
 						if err := m.TriggerCron(cCtx, pid, jid); err != nil {
 							m.logHost("ERROR", "plugin:"+pid, "定时任务执行失败", map[string]any{
@@ -1519,8 +1565,10 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	mp.mu.RUnlock()
 	if state == StateRunning && rt != nil && rt.Client() != nil {
 		dataDir, tempDir, _ := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
+		initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
+		defer initCancel()
 		var initResp pluginsdk.InitResponse
-		if err := callPluginJSON(ctx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
+		if err := callPluginJSON(initCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
 			PluginID:         manifest.ID,
 			StorageNamespace: manifest.StorageNamespace,
 			Superuser:        m.cfg.Superuser,

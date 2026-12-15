@@ -15,7 +15,9 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
 
@@ -404,5 +406,92 @@ func TestStrmGeneratorBDMVGuardSyncCleanAndLifeEvent(t *testing.T) {
 	}
 	if _, err := os.Stat(renamedSub); err != nil {
 		t.Fatalf("LifeEvent Delete 严禁误删受保护伴生字幕: %v", err)
+	}
+}
+
+func TestNeoWarpSamePortHotRestartAndU139RootScan(t *testing.T) {
+	// 1. Neo-Warp 同端口连续热重启必须成功（先停旧实例释放端口，再 bind）
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	ctrl := newNeoWarpController("secret-1", &mockDirectResolver{}, nil, nil, nil)
+	defer func() { _ = ctrl.Stop(context.Background()) }()
+
+	cfg := mediaproxy.Config{
+		Enabled:     true,
+		ListenAddr:  "127.0.0.1:0",
+		ServerType:  "emby",
+		UpstreamURL: upstream.URL,
+	}
+	if err := ctrl.Start(context.Background(), cfg); err != nil {
+		t.Fatalf("首次启动 Neo-Warp 失败: %v", err)
+	}
+	firstAddr := ctrl.Status()["listen_addr"].(string)
+	// 用同一明确端口再次 Start 模拟配置热重载重启
+	cfg.ListenAddr = firstAddr
+	if err := ctrl.Start(context.Background(), cfg); err != nil {
+		t.Fatalf("同端口 (%s) 热重启 Neo-Warp 不应报端口占用: %v", firstAddr, err)
+	}
+
+	// 2. newStrmGenerator 扫描移动云盘根目录 "/" 时不得传 parentFileId="0"
+	var gotParentID string
+	var c139Srv *httptest.Server
+	c139Srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/hcy/file/list":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotParentID, _ = body["parentFileId"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"fileId": "f139-1", "name": "Demo139.mkv", "type": "file", "size": 2048},
+					},
+					"nextPageCursor": nil,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer c139Srv.Close()
+
+	c139 := cloud139.NewClient(cloud139.Config{
+		MinRequestInterval: -1,
+		AllowAnyHost:       true,
+	})
+	rawAuth := "web:13800138000:a|b|c|4102444800000"
+	c139.SyncCredential(cloud139.Credential{
+		Authorization: "d2ViOjEzODAwMTM4MDAwOmF8YnxjfDQxMDI0NDQ4MDAwMDA=",
+		Mode:          cloud139.ModePersonalNew,
+		APIHost:       c139Srv.URL + "/hcy",
+	})
+	_ = rawAuth
+
+	strmOut := filepath.Join(t.TempDir(), "u139_strm")
+	writer := strm.NewWriter(strm.WriterConfig{
+		Projector:       domain.PathProjector{CloudRoot: "/", StrmRoot: strmOut},
+		RedirectBaseURL: "http://127.0.0.1:4500/redirect",
+		Store:           strm.NewMemoryStore(),
+	})
+	gen := newStrmGenerator(writer, nil, nil, c139, nil)
+	st, err := gen.RunSync(context.Background(), strm.GenerateRequest{
+		Mode: strm.GenerateModeIncremental,
+		Mappings: []strm.SyncMapping{
+			{ID: "u139-root", StorageSlug: "u139", CloudDir: "/", StrmDir: strmOut, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("u139 根目录 STRM 扫描失败: %v", err)
+	}
+	if gotParentID != "/" {
+		t.Fatalf("u139 根目录扫描期望 parentFileId=\"/\"，实际=%q", gotParentID)
+	}
+	if st.Created != 1 {
+		t.Fatalf("期望生成 1 条 u139 STRM，实际=%d", st.Created)
 	}
 }

@@ -511,7 +511,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     fireEvent.click(screen.getByRole('button', { name: /自动同步删 STRM 与云端/ }))
     const saveMsBtn = screen.getByRole('button', { name: /保存媒体服务器/ })
     expect(saveMsBtn).toBeDisabled()
-    fireEvent.click(screen.getByLabelText(/我已了解风险，确认允许自动同步删除 115 云端原片/))
+    fireEvent.click(screen.getByLabelText(/我已了解风险，确认允许自动同步删除云端原片/))
     expect(saveMsBtn).not.toBeDisabled()
     fireEvent.click(saveMsBtn)
 
@@ -563,7 +563,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
 
     // 存储区域保留 115 存储卡片 + 指向 STRM 页面的跳转入口
     expect(await screen.findByText('115主盘')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /前往 STRM 管理 115、STRM 与 302 反代/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /前往云盘与 STRM 管理网盘、STRM 与 302 反代/ })).toBeTruthy()
     expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
 
     cleanup()
@@ -586,7 +586,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     // 切换到「参数设置」Tab：承接 115 + STRM 与云端变更同步（LifeEvent），不含已删的 BDMV 主流 STRM 开关
     fireEvent.click(screen.getByRole('tab', { name: /参数设置/ }))
     expect(await screen.findByText('STRM 与云端变更同步（LifeEvent）')).toBeTruthy()
-    expect(screen.getByText('上传 115 时伴生外挂字幕同步至 STRM 同目录')).toBeTruthy()
+    expect(screen.getByText('上传云盘时伴生外挂字幕同步至 STRM 同目录')).toBeTruthy()
     expect(screen.queryByText(/为单正片 BDMV 生成主 m2ts/)).toBeNull()
   })
 })

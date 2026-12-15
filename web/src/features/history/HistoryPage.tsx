@@ -100,6 +100,8 @@ const MODE_LABELS: Record<string, string> = {
 const STORAGE_LABELS: Record<string, string> = {
   local: '本地',
   u115: '115',
+  u139: '移动云盘',
+  '139': '移动云盘',
   alipan: '阿里云盘',
   rclone: 'Rclone',
   alist: 'Alist',
@@ -247,9 +249,16 @@ function getStorageLabel(storage?: string): string {
   return STORAGE_LABELS[storage.toLowerCase()] || storage
 }
 
-function getModeLabel(mode?: string): string {
+function getModeLabel(mode?: string, destStorage?: string): string {
   if (!mode) return '整理'
-  return MODE_LABELS[mode.toLowerCase()] || mode
+  const m = mode.toLowerCase()
+  const ds = (destStorage || '').trim().toLowerCase()
+  if (ds === 'u139' || ds === '139' || ds === '139yun' || ds === 'cloud139') {
+    if (m === 'rapid_115') return '移动云盘秒传'
+    if (m === 'upload_115') return '移动云盘上传'
+    if (m === 'cloud_move') return '移动云盘整理'
+  }
+  return MODE_LABELS[m] || mode
 }
 
 function copyText(text: string, label = '路径') {
@@ -316,7 +325,6 @@ export default function HistoryPage() {
   const desktopSearchInputRef = useRef<HTMLInputElement>(null)
   const mobileSearchInputRef = useRef<HTMLInputElement>(null)
   const suggestListboxId = useId()
-  const deleteAckCheckboxId = useId()
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
@@ -357,7 +365,6 @@ export default function HistoryPage() {
   const [deleteTargets, setDeleteTargets] = useState<TransferHistoryItem[]>([])
   const [deleteSrcChecked, setDeleteSrcChecked] = useState(false)
   const [deleteDestChecked, setDeleteDestChecked] = useState(false)
-  const [deleteConfirmAck, setDeleteConfirmAck] = useState(false)
   const [deleteProgress, setDeleteProgress] = useState<BatchDeleteProgress | null>(null)
   const [deleteAborting, setDeleteAborting] = useState(false)
   const deleteAbortRef = useRef(false)
@@ -371,16 +378,10 @@ export default function HistoryPage() {
     if (deleteTargets.length > 0) {
       setDeleteSrcChecked(false)
       setDeleteDestChecked(false)
-      setDeleteConfirmAck(false)
       setDeleteAborting(false)
       deleteAbortRef.current = false
     }
   }, [deleteTargets])
-
-  // 删除选项降级时自动重置高危二次确认
-  useEffect(() => {
-    setDeleteConfirmAck(false)
-  }, [deleteSrcChecked, deleteDestChecked])
 
   const deleteSummary = useMemo(() => {
     let totalBytes = 0
@@ -402,7 +403,7 @@ export default function HistoryPage() {
         destCount += 1
         destStorages.add(getStorageLabel(item.dest_storage))
         const ds = (item.dest_storage || '').toLowerCase()
-        const isCloudDest = ds === 'u115' || ds === '115' || Boolean(item.cloud_path?.trim())
+        const isCloudDest = ds === 'u115' || ds === '115' || ds === 'u139' || ds === '139' || Boolean(item.cloud_path?.trim())
         if (isCloudDest) {
           cloudDestCount += 1
         } else if (item.dest?.trim()) {
@@ -931,15 +932,17 @@ export default function HistoryPage() {
                 )}
               </div>
             )}
-            {(qualityTag || secondaryLine) && (
+            {(secondaryLine || qualityTag) && (
               <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
-                {qualityTag && (
-                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
-                    {qualityTag}
+                {secondaryLine && (
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium truncate max-w-[140px]">
+                    {secondaryLine}
                   </span>
                 )}
-                {secondaryLine && (
-                  <span className="text-[11px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
+                {qualityTag && (
+                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                    {qualityTag}
+                  </span>
                 )}
               </div>
             )}
@@ -1140,7 +1143,7 @@ export default function HistoryPage() {
               >
                 {item.mode === 'rapid_115' && <Zap className="h-3 w-3 shrink-0" />}
                 {item.mode === 'upload_115' && <CloudUpload className="h-3 w-3 shrink-0" />}
-                {getModeLabel(item.mode)}
+                {getModeLabel(item.mode, item.dest_storage)}
               </span>
             </div>
 
@@ -1245,7 +1248,10 @@ export default function HistoryPage() {
       if (qItem.upload_at) metaSegments.push(`预计上传 ${qItem.upload_at.slice(11, 16) || qItem.upload_at}`)
       if (qItem.local_strm_ready) metaSegments.push('本地临时 STRM 可播')
     } else if (isChecking) {
-      metaSegments.push(qItem.stage_label || '正在计算特征并探测 115 秒传')
+      metaSegments.push(
+        qItem.stage_label ||
+          (qItem.dest_storage === 'u139' ? '正在计算特征并探测移动云盘秒传' : '正在计算特征并探测 115 秒传'),
+      )
     } else {
       metaSegments.push(qItem.stage_label || '正在处理中')
     }
@@ -1305,15 +1311,17 @@ export default function HistoryPage() {
                 </span>
               )}
             </div>
-            {(qualityTag || qItem.category) && (
+            {(qItem.category || qualityTag) && (
               <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
-                {qualityTag && (
-                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
-                    {qualityTag}
+                {qItem.category && (
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium truncate max-w-[140px]">
+                    {qItem.category}
                   </span>
                 )}
-                {qItem.category && (
-                  <span className="text-[11px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
+                {qualityTag && (
+                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                    {qualityTag}
+                  </span>
                 )}
               </div>
             )}
@@ -1387,7 +1395,7 @@ export default function HistoryPage() {
                       variant="secondary"
                       disabled={isBusy}
                       onClick={() => forceUploadMut.mutate(qItem.key)}
-                      title="跳过剩余延迟等待，立即上传至 115"
+                      title="跳过剩余延迟等待，立即上传至云盘"
                       className="shrink-0"
                     >
                       <Play className="h-3 w-3" />
@@ -1448,7 +1456,7 @@ export default function HistoryPage() {
                 {qItem.can_force_upload && (
                   <DropdownMenuItem disabled={isBusy} onSelect={() => forceUploadMut.mutate(qItem.key)}>
                     <Play className="h-3.5 w-3.5" />
-                    立即上传至 115
+                    立即上传至云盘
                   </DropdownMenuItem>
                 )}
                 {qItem.can_force_upload && qItem.can_cancel && <DropdownMenuSeparator />}
@@ -2236,17 +2244,24 @@ export default function HistoryPage() {
                         )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium">
+                        {item.category && (
+                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium">
+                            {item.category}
+                          </span>
+                        )}
+                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-muted)] text-[11px] font-medium">
                           {isTv ? '剧集' : '电影'}
                         </span>
                         {qualityTag && (
-                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                             {qualityTag}
                           </span>
                         )}
-                        <span className="text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
-                          {[item.category, item.year].filter(Boolean).join(' · ') || '—'}
-                        </span>
+                        {item.year && (
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                            {item.year}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -2470,7 +2485,7 @@ export default function HistoryPage() {
                               : 'neutral'
                         }
                       >
-                        {getModeLabel(item.mode)}
+                        {getModeLabel(item.mode, item.dest_storage)}
                       </Badge>
                     </div>
                     <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
@@ -2521,8 +2536,6 @@ export default function HistoryPage() {
             const willDeleteSrc = deleteSrcChecked && deleteSummary.srcCount > 0
             const willDeleteDest = deleteDestChecked && deleteSummary.destCount > 0
             const isDestructiveFileOp = willDeleteSrc || willDeleteDest
-            const needsExtraConfirm =
-              isDestructiveFileOp && (deleteTargets.length >= 5 || (willDeleteSrc && willDeleteDest))
             const singleItem = deleteTargets.length === 1 ? deleteTargets[0] : null
             const singleEpTag = singleItem ? getSeasonEpisodeTag(singleItem) : ''
             const confirmLabel =
@@ -2543,7 +2556,7 @@ export default function HistoryPage() {
                     : 'record'
             const destDetailParts: string[] = []
             if (deleteSummary.cloudDestCount > 0) {
-              destDetailParts.push(`含 ${deleteSummary.cloudDestCount} 个 115 云盘远端文件`)
+              destDetailParts.push(`含 ${deleteSummary.cloudDestCount} 个云盘远端文件`)
             }
             if (deleteSummary.localDestCount > 0) {
               destDetailParts.push(`${deleteSummary.localDestCount} 个本地媒体库目标文件`)
@@ -2664,7 +2677,7 @@ export default function HistoryPage() {
                                 </span>
                               </div>
                               <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
-                                {getModeLabel(it.mode)}
+                                {getModeLabel(it.mode, it.dest_storage)}
                               </span>
                             </div>
                           )
@@ -2788,7 +2801,7 @@ export default function HistoryPage() {
                             )}
                             {deleteSummary.cloudDestCount > 0 && (
                               <span className="px-1.5 py-[1px] rounded text-[11px] font-medium tabular-nums bg-[var(--status-info-soft)] text-[var(--status-info)]">
-                                含 {deleteSummary.cloudDestCount} 个 115 云盘远端文件
+                                含 {deleteSummary.cloudDestCount} 个云盘远端文件
                               </span>
                             )}
                           </div>
@@ -2805,36 +2818,6 @@ export default function HistoryPage() {
                       </div>
                     </div>
                   </div>
-
-                  {/* 开启物理/云端删除时才显现的克制高危警示条 */}
-                  {isDestructiveFileOp && (
-                    <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 flex items-start gap-2 text-xs text-[var(--status-err)]">
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                      <span className="tabular-nums">
-                        {willDeleteDest && deleteSummary.cloudDestCount > 0
-                          ? `将同步删除 ${deleteSummary.cloudDestCount} 个 115 云盘远端文件，物理或云端文件删除后无法恢复，请确认无保种或播放依赖后再执行。`
-                          : '物理或云端文件删除后无法恢复，请确认无保种或播放依赖后再执行。'}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* 批量高危（≥5 条）或源+目标双删强制二次确认勾选 */}
-                  {needsExtraConfirm && (
-                    <div className="flex items-center gap-2 px-1">
-                      <Checkbox
-                        id={deleteAckCheckboxId}
-                        checked={deleteConfirmAck}
-                        disabled={deleteMut.isPending}
-                        onCheckedChange={v => setDeleteConfirmAck(v === true)}
-                      />
-                      <label
-                        htmlFor={deleteAckCheckboxId}
-                        className="text-xs text-[var(--fg-primary)] cursor-pointer select-none"
-                      >
-                        我已知晓上述文件将被删除且无法恢复
-                      </label>
-                    </div>
-                  )}
 
                   {/* 批量串行删除实时进度条 */}
                   {deleteMut.isPending && deleteProgress && (
@@ -2865,63 +2848,46 @@ export default function HistoryPage() {
                   )}
                 </DialogBody>
 
-                <DialogFooter className="justify-between">
-                  <div>
-                    {isDestructiveFileOp && !deleteMut.isPending && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDeleteSrcChecked(false)
-                          setDeleteDestChecked(false)
-                        }}
-                        className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] rounded transition-colors cursor-pointer"
-                      >
-                        重置为仅删记录
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {deleteMut.isPending && deleteProgress ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={deleteAborting}
-                        onClick={() => {
-                          deleteAbortRef.current = true
-                          setDeleteAborting(true)
-                        }}
-                      >
-                        <Square className="h-3 w-3" />
-                        {deleteAborting ? '正在停止…' : '停止剩余'}
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={deleteMut.isPending}
-                        onClick={() => setDeleteTargets([])}
-                      >
-                        取消
-                      </Button>
-                    )}
+                <DialogFooter>
+                  {deleteMut.isPending && deleteProgress ? (
                     <Button
-                      variant={isDestructiveFileOp ? 'danger' : 'primary'}
+                      variant="secondary"
                       size="sm"
-                      loading={deleteMut.isPending}
-                      disabled={needsExtraConfirm && !deleteConfirmAck}
-                      onClick={() =>
-                        deleteMut.mutate({
-                          items: deleteTargets,
-                          deleteSrc: willDeleteSrc,
-                          deleteDest: willDeleteDest,
-                          scope,
-                        })
-                      }
+                      disabled={deleteAborting}
+                      onClick={() => {
+                        deleteAbortRef.current = true
+                        setDeleteAborting(true)
+                      }}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      {confirmLabel}
+                      <Square className="h-3 w-3" />
+                      {deleteAborting ? '正在停止…' : '停止剩余'}
                     </Button>
-                  </div>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={deleteMut.isPending}
+                      onClick={() => setDeleteTargets([])}
+                    >
+                      取消
+                    </Button>
+                  )}
+                  <Button
+                    variant={isDestructiveFileOp ? 'danger' : 'primary'}
+                    size="sm"
+                    loading={deleteMut.isPending}
+                    onClick={() =>
+                      deleteMut.mutate({
+                        items: deleteTargets,
+                        deleteSrc: willDeleteSrc,
+                        deleteDest: willDeleteDest,
+                        scope,
+                      })
+                    }
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {confirmLabel}
+                  </Button>
                 </DialogFooter>
               </>
             )
@@ -2929,18 +2895,12 @@ export default function HistoryPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 清空全部记录高危确认弹窗（仅删库记录，不影响物理文件） */}
+      {/* 清空全部记录二次确认弹窗（仅删库记录，不影响物理文件） */}
       <DangerConfirmDialog
         open={clearAllOpen}
         onOpenChange={setClearAllOpen}
         title="清空全部整理记录？"
-        description={`将清空共 ${total || rows.length} 条入库整理历史记录，操作不可恢复。`}
-        impacts={[
-          `永久清除数据库内全部 ${total || rows.length} 条整理历史记录`,
-          '可能影响后续自动整理、洗版与订阅任务的已入库查重判断',
-          '仅删除整理记录，本地源文件与媒体库 / 115 物理文件均保留不受影响',
-        ]}
-        confirmPhrase="清空"
+        description={`将清空共 ${total || rows.length} 条入库整理历史记录，仅清除数据库记录，不影响磁盘与云盘文件。`}
         confirmText="清空全部记录"
         loading={clearAllMut.isPending}
         onConfirm={() => clearAllMut.mutate()}
@@ -2963,8 +2923,8 @@ export default function HistoryPage() {
       <Dialog open={queueOpen} onOpenChange={setQueueOpen}>
         <DialogContent size="lg">
           <DialogHeader>
-            <DialogTitle>整理与 115 上传队列</DialogTitle>
-            <DialogDescription>实时展示 115 秒传校验、延迟等待秒传及分片上传进度</DialogDescription>
+            <DialogTitle>整理与云盘上传队列</DialogTitle>
+            <DialogDescription>实时展示云盘秒传校验、延迟等待秒传及分片上传进度</DialogDescription>
           </DialogHeader>
           <DialogBody className="p-0">
             {queueQ.isLoading && activeQueueItems.length === 0 ? (
@@ -3006,13 +2966,13 @@ export default function HistoryPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 取消 115 上传任务二次确认弹窗（桌面/移动活跃行与队列弹窗共用） */}
+      {/* 取消云盘上传任务二次确认弹窗（桌面/移动活跃行与队列弹窗共用） */}
       <ConfirmDialog
         open={Boolean(cancelQueueTarget)}
         onOpenChange={open => {
           if (!open && !cancelMut.isPending) setCancelQueueTarget(null)
         }}
-        title="取消 115 上传任务？"
+        title="取消云盘上传任务？"
         description={
           cancelQueueTarget ? (
             <span>
