@@ -98,6 +98,7 @@ import { loadStoredSearchSelection } from '@/features/search/searchSelection'
 import { ShortcutToolsMenu } from './ShortcutToolsMenu'
 import type { ActiveShortcutModal } from './ShortcutModals'
 import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
+import { consumeLoginEntrance } from '@/features/auth/loginTransition'
 
 const LazyLogModal = lazy(() =>
   import('@/features/logs/LogModal').then(m => ({ default: m.LogModal })),
@@ -2054,6 +2055,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const location = useLocation()
 
   const [scrolled, setScrolled] = useState(false)
+  const [loginEntrance, setLoginEntrance] = useState<boolean>(() => consumeLoginEntrance())
   const [avatarFailed, setAvatarFailed] = useState(false)
   const [overlayNavOpen, setOverlayNavOpen] = useState(false)
   const [activeShortcutModal, setActiveShortcutModal] = useState<ActiveShortcutModal>(null)
@@ -2110,6 +2112,13 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     window.addEventListener('scroll', onScroll, { passive: true })
     return () => window.removeEventListener('scroll', onScroll)
   }, [])
+
+  // 登录后「幕启舒展」三层错峰进场动画播完后自动释放标记，保持日常 sticky 与交互零开销
+  useEffect(() => {
+    if (!loginEntrance) return
+    const timer = window.setTimeout(() => setLoginEntrance(false), 720)
+    return () => window.clearTimeout(timer)
+  }, [loginEntrance])
 
   // 路由切换时自动收起滑出式侧栏
   useEffect(() => {
@@ -2411,7 +2420,10 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
 
   return (
     <TooltipProvider delayDuration={200}>
-    <div className={cn('min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]', sidebarOffsetClass)}>
+    <div
+      data-login-entrance={loginEntrance ? 'true' : undefined}
+      className={cn('min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]', sidebarOffsetClass)}
+    >
       {/* 键盘无障碍 Skip-to-content 链接：Tab 聚焦立即可见，回车直达主内容区 */}
       <a
         href="#main-content"
@@ -2427,6 +2439,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
             'flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] transition-[width] duration-150 sticky top-0 h-dvh pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]',
             isForcedDesktop ? 'flex' : 'hidden xl:flex',
             isCollapsed ? 'w-[68px]' : 'w-[260px]',
+            loginEntrance && 'mp-entrance-sidebar',
           )}
         >
           {/* 顶部 56px 品牌区：居中 NeoLogoMark (28×28) + NEO */}
@@ -2512,6 +2525,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
             scrolled
               ? 'border-[var(--border-hairline)] [box-shadow:var(--mp-navbar-scrolled-shadow)]'
               : 'border-[var(--border-subtle)]',
+            loginEntrance && 'mp-entrance-topbar',
           )}
         >
           {/* 第一行：主顶栏 56px */}
@@ -2808,7 +2822,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           )}
         >
           <AppErrorBoundary resetKey={`${location.pathname}${location.search}`}>
-            <div key={location.pathname} className="mp-anim-page-in">
+            <div key={location.pathname} className={loginEntrance ? 'mp-entrance-main' : 'mp-anim-page-in'}>
               <Outlet />
             </div>
           </AppErrorBoundary>

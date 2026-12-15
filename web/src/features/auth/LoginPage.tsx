@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   ArrowLeft,
+  Check,
   Eye,
   EyeOff,
   KeyRound,
@@ -21,6 +22,7 @@ import {
 } from '@/lib/webauthn'
 import { LOGIN_REMEMBER_KEY, useAuthStore, type CurrentUser } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
+import { markLoginEntrance, shouldSkipLoginTransition } from './loginTransition'
 
 const LOGIN_USERNAME_KEY = 'mp-neo-login-username'
 
@@ -51,16 +53,17 @@ interface AuthProviderItem {
 }
 
 type ErrorField = 'username' | 'password' | 'otp' | null
+type TransitionPhase = 'idle' | 'confirmed' | 'exiting'
 
 const FIELD_SHELL_CLASS =
-  'group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow]'
+  'group relative flex items-center h-[42px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-[3px] focus-within:ring-[var(--accent-primary)]/22 transition-[background-color,border-color,box-shadow] duration-200'
 
 const FIELD_SHELL_ERROR_CLASS =
-  'border-[var(--status-err)] focus-within:border-[var(--status-err)] focus-within:ring-[var(--status-err)]/25'
+  'border-[var(--status-err)] focus-within:border-[var(--status-err)] focus-within:ring-[var(--status-err)]/22'
 
 /**
- * The Quiet Workbench 聚焦登录工作台：
- * 哑光炭黑/素纸单层居中卡片、统一焦点环、自动两步验证切入与安全上下文门控的 WebAuthn Passkey 登录。
+ * The Quiet Workbench · 丝绒暗房聚焦登录页（Velvet Sanctuary）+ 幕启舒展（Curtain Aperture）转场：
+ * 顶部克制冷鸢尾漫射柔光、哑光炭黑/素纸单层居中精装卡片、自动两步验证切入、HTTPS 门控 Passkey 与无缝三层错峰进场。
  */
 export default function LoginPage() {
   const navigate = useNavigate()
@@ -79,6 +82,7 @@ export default function LoginPage() {
   const [mfaStep, setMfaStep] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [passkeyBusy, setPasskeyBusy] = useState(false)
+  const [transitionPhase, setTransitionPhase] = useState<TransitionPhase>('idle')
   const [errorMessage, setErrorMessage] = useState('')
   const [errorField, setErrorField] = useState<ErrorField>(null)
   const [hasPasskeyProvider, setHasPasskeyProvider] = useState(false)
@@ -86,8 +90,16 @@ export default function LoginPage() {
   const usernameRef = useRef<HTMLInputElement | null>(null)
   const passwordRef = useRef<HTMLInputElement | null>(null)
   const otpRef = useRef<HTMLInputElement | null>(null)
+  const timersRef = useRef<number[]>([])
 
   const webAuthnSupport = useMemo(() => checkWebAuthnSupport('authenticate'), [])
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach(id => window.clearTimeout(id))
+      timersRef.current = []
+    }
+  }, [])
 
   // 智能初始焦点：已记住用户名时直接聚焦密码框，否则聚焦账号框
   useEffect(() => {
@@ -157,16 +169,38 @@ export default function LoginPage() {
     } catch {
       // 忽略浏览器存储访问受限场景
     }
-    toast.success(`欢迎回来，${user.name}`)
-    if (res.wizard && user.is_superuser) {
-      navigate('/setup', { replace: true })
-    } else {
-      navigate('/', { replace: true })
+
+    const targetPath = res.wizard && user.is_superuser ? '/setup' : '/'
+    markLoginEntrance()
+
+    // 减少动态效果或测试环境直接即时跳转，零额外延迟
+    if (shouldSkipLoginTransition()) {
+      toast.success(`欢迎回来，${user.name}`)
+      navigate(targetPath, { replace: true })
+      return
     }
+
+    // 退场期间预热目标页面分包，确保切入工作台零白屏/骨架屏闪烁
+    if (targetPath === '/') {
+      void import('@/features/dashboard/DashboardPage')
+    } else {
+      void import('@/features/setup/SetupWizardPage')
+    }
+
+    // 阶段 1（0-180ms）：按钮原地演变为确认态 -> 阶段 2（180-430ms）：登录卡微缩柔焦退场 -> 阶段 3：切入工作台三层错峰幕启
+    setTransitionPhase('confirmed')
+    const exitTimer = window.setTimeout(() => {
+      setTransitionPhase('exiting')
+    }, 180)
+    const navTimer = window.setTimeout(() => {
+      toast.success(`欢迎回来，${user.name}`)
+      navigate(targetPath, { replace: true })
+    }, 430)
+    timersRef.current.push(exitTimer, navTimer)
   }
 
   const submitCredentials = async (withOtp: boolean, otpOverride?: string) => {
-    if (submitting) return
+    if (submitting || transitionPhase !== 'idle') return
     setErrorMessage('')
     setErrorField(null)
 
@@ -250,6 +284,7 @@ export default function LoginPage() {
   }
 
   const handlePasskeyLogin = async () => {
+    if (passkeyBusy || submitting || transitionPhase !== 'idle') return
     setErrorMessage('')
     setErrorField(null)
     if (!webAuthnSupport.supported) {
@@ -314,54 +349,70 @@ export default function LoginPage() {
   }
 
   const isDark = theme === 'dark'
+  const isConfirmed = transitionPhase !== 'idle'
+  const isExiting = transitionPhase === 'exiting'
 
   return (
     <div
       data-login-visual-profile={theme}
-      className="relative min-h-dvh flex flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--fg-primary)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
+      data-login-phase={transitionPhase}
+      className="relative min-h-dvh flex flex-col items-center justify-between bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-hidden pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+20px)] pb-[calc(var(--safe-bottom)+22px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
     >
+      {/* 丝绒暗房顶部克制冷鸢尾穹顶柔光（随主题与强调色自动联动，零霓虹外溢） */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 transition-opacity duration-300"
+        style={{
+          backgroundImage: 'var(--login-dome-glow)',
+          opacity: isExiting ? 0 : 1,
+        }}
+      />
+
       {/* 右上低调主题切换钮 */}
       <button
         type="button"
         onClick={toggleTheme}
         aria-label={isDark ? '切换亮色模式' : '切换暗色模式'}
         title={isDark ? '切换亮色模式' : '切换暗色模式'}
-        className="mp-touch-target fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+12px)] right-[calc(var(--safe-right)+16px)] z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[10px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+        className="mp-touch-target fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+14px)] right-[calc(var(--safe-right)+16px)] z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[9px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
       >
-        {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
+        {isDark ? <Sun className="h-[17px] w-[17px]" /> : <Moon className="h-[17px] w-[17px]" />}
       </button>
 
-      {/* 居中 400px 哑光聚焦登录卡片 */}
-      <main className="w-full max-w-[400px]">
-        <PageTitle>登录 · MoviePilot Neo</PageTitle>
-        <div className="rounded-[14px] sm:rounded-[16px] p-[24px_20px_22px] sm:p-[34px_30px_28px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--login-card-bg)] [box-shadow:var(--card-shadow)]">
-          {/* NEO 品牌徽章与字标（哑光中性表面） */}
-          <div className="flex flex-col items-center gap-[13px] mb-7 text-center" aria-label="MoviePilot NEO">
+      {/* 上方视觉平衡占位，使卡片在桌面端略高于几何中心、重心更舒展 */}
+      <div aria-hidden="true" className="h-6 sm:h-8 shrink-0" />
+
+      {/* 居中 404px 丝绒暗房聚焦登录卡片 */}
+      <main
+        className={cn(
+          'relative z-10 w-full max-w-[404px] my-auto',
+          isExiting ? 'mp-login-exit' : 'mp-login-enter',
+        )}
+      >
+        <div className="group/card rounded-[16px] p-[28px_22px_24px] sm:p-[36px_32px_28px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--login-card-bg)] [box-shadow:var(--card-shadow)]">
+          {/* 温润品牌区：无框凹槽 Logo + 唯一语义 h1 + 简洁副标 */}
+          <div className="flex flex-col items-center text-center mb-7">
             <span
               aria-hidden="true"
-              className="h-[54px] w-[54px] rounded-[14px] inline-flex items-center justify-center border border-[var(--border-hairline)]"
-              style={{
-                background: isDark ? 'var(--bg-elevated)' : 'var(--field-bg)',
-              }}
+              className="h-[54px] w-[54px] rounded-[15px] inline-flex items-center justify-center bg-[var(--surface-recessed)] mb-3.5 transition-transform duration-300 motion-safe:group-hover/card:-translate-y-px"
             >
-              <NeoLogoMark className="h-[36px] w-[36px]" />
+              <NeoLogoMark className="h-[34px] w-[34px]" />
             </span>
 
-            <div className="inline-flex items-center justify-center gap-2 leading-none">
-              <span className="text-[0.96rem] font-extrabold tracking-[0.14em] text-[var(--fg-primary)]">
-                MOVIEPILOT
-              </span>
-              <strong
-                className="inline-flex items-center justify-center rounded-[6px] px-[7px] py-[3px] text-[0.75rem] font-bold tracking-[0.12em]"
-                style={{
-                  border: '1px solid color-mix(in srgb, var(--accent-text) 32%, transparent)',
-                  background: 'var(--accent-soft)',
-                  color: 'var(--accent-text)',
-                }}
-              >
-                NEO
-              </strong>
-            </div>
+            <PageTitle visible className="text-[19px] sm:text-[20px] font-semibold tracking-[-0.02em] leading-[1.35]">
+              <span className="sr-only">登录 · </span>
+              {mfaStep ? '两步验证' : 'MoviePilot Neo'}
+            </PageTitle>
+            <p className="mt-1.5 text-[12.5px] leading-[1.5] text-[var(--fg-muted)]">
+              {mfaStep ? (
+                <>
+                  正在验证账号{' '}
+                  <span className="font-mono font-medium text-[var(--fg-secondary)]">{username.trim()}</span>
+                </>
+              ) : (
+                '登录私有影音自动化工作台'
+              )}
+            </p>
           </div>
 
           {mfaStep ? (
@@ -371,25 +422,20 @@ export default function LoginPage() {
                 e.preventDefault()
                 void submitCredentials(true)
               }}
-              className="flex flex-col gap-4"
+              className="flex flex-col gap-4 mp-anim-tab-in"
             >
-              <div className="text-center space-y-1">
-                <div className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[var(--fg-primary)]">
-                  <ShieldCheck className="h-4 w-4 text-[var(--accent-text)]" />
-                  <span>两步验证</span>
-                </div>
-                <p className="text-xs text-[var(--fg-muted)]">
-                  正在验证账号 <span className="font-mono font-medium text-[var(--fg-secondary)]">{username.trim()}</span>，请输入身份验证器中的 6 位动态验证码
-                </p>
+              <div className="rounded-[10px] bg-[var(--surface-recessed)] px-3.5 py-2.5 flex items-center gap-2.5 text-[12px] leading-[1.5] text-[var(--fg-secondary)]">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--accent-text)]" />
+                <span>请输入身份验证器中的 6 位动态验证码，输满后自动提交</span>
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="login-otp" className="text-[13px] font-semibold text-[var(--fg-secondary)] pl-0.5">
+                <label htmlFor="login-otp" className="text-[12px] font-medium text-[var(--fg-secondary)] pl-0.5">
                   动态验证码
                 </label>
                 <div className={cn(FIELD_SHELL_CLASS, errorField === 'otp' && FIELD_SHELL_ERROR_CLASS)}>
-                  <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
-                    <ShieldCheck className="h-[18px] w-[18px]" />
+                  <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                    <ShieldCheck className="h-[17px] w-[17px]" />
                   </span>
                   <input
                     ref={otpRef}
@@ -398,6 +444,7 @@ export default function LoginPage() {
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     value={otpCode}
+                    disabled={isConfirmed}
                     aria-invalid={errorField === 'otp' || undefined}
                     onChange={e => {
                       const clean = e.target.value.replace(/\D/g, '').slice(0, 6)
@@ -406,13 +453,13 @@ export default function LoginPage() {
                         setErrorField(null)
                         setErrorMessage('')
                       }
-                      if (clean.length === 6 && !submitting) {
+                      if (clean.length === 6 && !submitting && transitionPhase === 'idle') {
                         void submitCredentials(true, clean)
                       }
                     }}
                     placeholder="000000"
                     required
-                    className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-3.5 font-mono text-[15px] tracking-[0.26em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                    className="h-full w-full bg-transparent border-0 outline-none pl-[40px] pr-3.5 font-mono tabular-nums text-[16px] font-medium tracking-[0.3em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                   />
                 </div>
               </div>
@@ -426,21 +473,33 @@ export default function LoginPage() {
               <Button
                 type="submit"
                 variant="primary"
-                loading={submitting}
-                className="h-[44px] w-full rounded-[10px] text-sm font-semibold tracking-[0.03em]"
+                loading={submitting && !isConfirmed}
+                disabled={isConfirmed}
+                className={cn(
+                  'h-[42px] w-full rounded-[10px] text-[13.5px] font-semibold tracking-[0.01em] transition-[background-color,box-shadow,transform] duration-200',
+                  isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
+                )}
               >
-                验证并登录
+                {isConfirmed ? (
+                  <span className="inline-flex items-center gap-1.5 mp-anim-check-in">
+                    <Check className="h-4 w-4 stroke-[2.5]" />
+                    <span>验证通过</span>
+                  </span>
+                ) : (
+                  '验证并登录'
+                )}
               </Button>
 
               <button
                 type="button"
+                disabled={isConfirmed}
                 onClick={() => {
                   setMfaStep(false)
                   setOtpCode('')
                   setErrorMessage('')
                   setErrorField(null)
                 }}
-                className="h-9 w-full rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="h-9 w-full rounded-[8px] text-[12.5px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>返回账号密码登录</span>
@@ -459,15 +518,15 @@ export default function LoginPage() {
               }}
               className="flex flex-col"
             >
-              <div className="flex flex-col gap-[14px]">
+              <div className="flex flex-col gap-4">
                 {/* 账号 */}
-                <div className="flex flex-col gap-[6px]">
-                  <label htmlFor="username" className="text-[13px] font-semibold text-[var(--fg-secondary)] pl-0.5">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="username" className="text-[12px] font-medium text-[var(--fg-secondary)] pl-0.5">
                     账号
                   </label>
                   <div className={cn(FIELD_SHELL_CLASS, errorField === 'username' && FIELD_SHELL_ERROR_CLASS)}>
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
-                      <User className="h-[18px] w-[18px]" />
+                    <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                      <User className="h-[16px] w-[16px]" />
                     </span>
                     <input
                       ref={usernameRef}
@@ -478,6 +537,7 @@ export default function LoginPage() {
                       autoCapitalize="none"
                       spellCheck={false}
                       value={username}
+                      disabled={isConfirmed}
                       aria-invalid={errorField === 'username' || undefined}
                       onChange={e => {
                         setUsername(e.target.value)
@@ -488,19 +548,19 @@ export default function LoginPage() {
                       }}
                       placeholder="用户名或媒体服务器账号"
                       required
-                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[14px] text-sm text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                      className="h-full w-full bg-transparent border-0 outline-none pl-[38px] pr-3.5 text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                   </div>
                 </div>
 
                 {/* 密码 */}
-                <div className="flex flex-col gap-[6px]">
-                  <label htmlFor="password" className="text-[13px] font-semibold text-[var(--fg-secondary)] pl-0.5">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="password" className="text-[12px] font-medium text-[var(--fg-secondary)] pl-0.5">
                     密码
                   </label>
                   <div className={cn(FIELD_SHELL_CLASS, errorField === 'password' && FIELD_SHELL_ERROR_CLASS)}>
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
-                      <Lock className="h-[18px] w-[18px]" />
+                    <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                      <Lock className="h-[16px] w-[16px]" />
                     </span>
                     <input
                       ref={passwordRef}
@@ -509,6 +569,7 @@ export default function LoginPage() {
                       type={passwordVisible ? 'text' : 'password'}
                       autoComplete="current-password"
                       value={password}
+                      disabled={isConfirmed}
                       aria-invalid={errorField === 'password' || undefined}
                       onChange={e => {
                         setPassword(e.target.value)
@@ -519,32 +580,34 @@ export default function LoginPage() {
                       }}
                       placeholder="输入登录密码"
                       required
-                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[44px] text-sm text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                      className="h-full w-full bg-transparent border-0 outline-none pl-[38px] pr-[42px] text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                     <button
                       type="button"
+                      disabled={isConfirmed}
                       onClick={() => setPasswordVisible(v => !v)}
                       aria-label={passwordVisible ? '隐藏密码' : '显示密码'}
                       aria-pressed={passwordVisible}
-                      className="mp-touch-target absolute right-[5px] top-[5px] h-[32px] w-[32px] rounded-[7px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                      className="mp-touch-target absolute right-[5px] top-[5px] h-[30px] w-[30px] rounded-[7px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-50"
                     >
-                      {passwordVisible ? <EyeOff className="h-[17px] w-[17px]" /> : <Eye className="h-[17px] w-[17px]" />}
+                      {passwordVisible ? <EyeOff className="h-[16px] w-[16px]" /> : <Eye className="h-[16px] w-[16px]" />}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* 选项行：保持登录复选框 */}
-              <div className="flex items-center justify-between my-[10px] mb-[14px]">
+              {/* 选项行：保持登录 */}
+              <div className="flex items-center justify-between mt-3 mb-4">
                 <label
                   htmlFor="login-remember"
-                  className="inline-flex items-center gap-2 min-h-[34px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer select-none"
+                  className="inline-flex items-center gap-2 min-h-[30px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer select-none"
                 >
                   <Checkbox
                     id="login-remember"
                     name="remember"
                     aria-label="保持登录"
                     checked={remember}
+                    disabled={isConfirmed}
                     onCheckedChange={checked => {
                       const next = checked === true
                       setRemember(next)
@@ -556,48 +619,53 @@ export default function LoginPage() {
                       }
                     }}
                   />
-                  <span className="text-[13px] font-medium">保持登录</span>
+                  <span className="text-[12.5px] font-medium">保持登录</span>
                 </label>
               </div>
 
               {/* 报错提示置于提交按钮紧上方，避免移动端软键盘遮挡 */}
               {errorMessage && (
-                <InlineNote tone="err" role="alert" className="mb-3">
+                <InlineNote tone="err" role="alert" className="mb-3.5">
                   {errorMessage}
                 </InlineNote>
               )}
 
-              {/* 全宽 44px 主色实心登录按钮 */}
+              {/* 全宽 42px 主色实心登录按钮（验证通过原地平滑演变为确认态） */}
               <Button
                 type="submit"
                 variant="primary"
-                loading={submitting}
-                className="h-[44px] w-full rounded-[10px] text-sm font-semibold tracking-[0.03em]"
+                loading={submitting && !isConfirmed}
+                disabled={isConfirmed}
+                className={cn(
+                  'h-[42px] w-full rounded-[10px] text-[13.5px] font-semibold tracking-[0.02em] transition-[background-color,box-shadow,transform] duration-200',
+                  isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
+                )}
               >
-                登录
+                {isConfirmed ? (
+                  <span className="inline-flex items-center gap-1.5 mp-anim-check-in">
+                    <Check className="h-4 w-4 stroke-[2.5]" />
+                    <span>验证通过</span>
+                  </span>
+                ) : (
+                  '登录'
+                )}
               </Button>
 
-              {/* Passkey 通行密钥登录：仅当服务端支持且当前为 HTTPS 非裸 IP 环境时渲染可点击按钮 */}
+              {/* Passkey 通行密钥登录：轻盈极细发丝分隔 + 柔和中性瓦片按钮，消除笨重长分割线 */}
               {hasPasskeyProvider && webAuthnSupport.supported && (
-                <>
-                  <div className="my-[18px] mb-[16px] flex items-center text-center">
-                    <span className="flex-1 h-px bg-[var(--mp-hairline)]" />
-                    <span className="px-3.5 text-[12px] font-medium text-[var(--fg-muted)]">或</span>
-                    <span className="flex-1 h-px bg-[var(--mp-hairline)]" />
-                  </div>
-
+                <div className="mt-5 pt-5 border-t border-[var(--border-subtle)]">
                   <Button
                     type="button"
                     variant="secondary"
                     loading={passkeyBusy}
-                    disabled={submitting}
+                    disabled={submitting || isConfirmed}
                     onClick={() => void handlePasskeyLogin()}
-                    className="h-[42px] w-full rounded-[10px] border border-[var(--border-hairline)] text-[14px] font-semibold"
+                    className="h-[40px] w-full rounded-[10px] text-[13px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                   >
-                    {!passkeyBusy && <KeyRound className="h-4 w-4" />}
+                    {!passkeyBusy && <KeyRound className="h-[15px] w-[15px] text-[var(--accent-text)]" />}
                     <span>使用通行密钥登录</span>
                   </Button>
-                </>
+                </div>
               )}
 
               {hasPasskeyProvider && !webAuthnSupport.supported && (
@@ -608,11 +676,17 @@ export default function LoginPage() {
             </form>
           )}
         </div>
-
-        <p className="mt-4 text-center text-xs text-[var(--fg-muted)]">
-          首次部署初始密码可在容器日志中查看
-        </p>
       </main>
+
+      {/* 底部安静部署提示，随退场动画轻缓淡出 */}
+      <p
+        className={cn(
+          'relative z-10 mt-6 text-center text-[12px] text-[var(--fg-muted)] transition-opacity duration-200',
+          isExiting && 'opacity-0',
+        )}
+      >
+        首次部署初始密码可在容器日志中查看
+      </p>
     </div>
   )
 }

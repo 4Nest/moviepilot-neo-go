@@ -30,6 +30,7 @@ import {
 } from '@/lib/webauthn'
 import { AUTH_PERSIST_KEY, useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
+import { LOGIN_ENTRANCE_KEY, consumeLoginEntrance, markLoginEntrance } from './loginTransition'
 
 vi.mock('@/lib/api/client', () => ({
   ApiError: class ApiError extends Error {
@@ -312,5 +313,18 @@ describe('LoginPage', () => {
     // 报错元素位于提交按钮之前
     expect(alert.compareDocumentPosition(submitBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByLabelText('账号')).toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('登录进场标记仅消费一次且超过 TTL 自动失效', () => {
+    expect(consumeLoginEntrance()).toBe(false)
+    markLoginEntrance()
+    expect(sessionStorage.getItem(LOGIN_ENTRANCE_KEY)).toBeTruthy()
+    expect(consumeLoginEntrance()).toBe(true)
+    // 二次消费必须为 false，防止日常切页/刷新重复播进场动画
+    expect(consumeLoginEntrance()).toBe(false)
+
+    // 写入超时时间戳应视为失效
+    sessionStorage.setItem(LOGIN_ENTRANCE_KEY, String(Date.now() - 10_000))
+    expect(consumeLoginEntrance()).toBe(false)
   })
 })
