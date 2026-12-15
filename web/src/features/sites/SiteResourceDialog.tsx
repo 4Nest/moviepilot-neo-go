@@ -404,12 +404,12 @@ export function SiteResourceDialog({
         {site && (
           <div className="flex flex-col h-full min-h-0">
             {/* 顶部精简分层头栏：左站名与次级微指标，右留白放编辑按钮并避让关闭键 */}
-            <DialogHeader className="px-4 sm:px-5 py-3 pr-14 flex flex-row items-center justify-between gap-3 border-b border-[var(--mp-hairline)]">
+            <DialogHeader className="pl-4 sm:pl-5 pr-12 sm:pr-14 py-3 flex flex-row items-center justify-between gap-3 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
                 <SiteFavicon site={site} size="sm" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 min-w-0">
-                    <DialogTitle className="text-base leading-5 truncate">{site.name}</DialogTitle>
+                    <DialogTitle className="text-base leading-5 truncate mp-privacy">{site.name}</DialogTitle>
                     {countText && (
                       <span className="px-1.5 h-[19px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center shrink-0">
                         {countText}
@@ -426,17 +426,17 @@ export function SiteResourceDialog({
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   </div>
-                  <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--fg-muted)] truncate mp-privacy">
-                    <span className="font-mono truncate">{site.domain}</span>
+                  <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--fg-muted)] truncate">
+                    <span className="font-mono truncate mp-privacy">{site.domain}</span>
                     {!site.public && userData && (
                       <>
                         <span aria-hidden="true" className="opacity-45">·</span>
                         <span className="hidden sm:inline tabular-nums">
-                          上传 {formatBytes(userData.upload || 0)}
+                          上传 <span className="mp-privacy">{formatBytes(userData.upload || 0)}</span>
                         </span>
                         <span aria-hidden="true" className="hidden sm:inline opacity-45">·</span>
                         <span className="hidden sm:inline tabular-nums">
-                          分享率 {formatRatio(userData.ratio)}
+                          分享率 <span className="mp-privacy">{formatRatio(userData.ratio)}</span>
                         </span>
                       </>
                     )}

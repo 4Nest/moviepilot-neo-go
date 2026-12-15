@@ -526,7 +526,7 @@ export function StrmManagementTab({
               </div>
             ) : (
               <div className="mt-1 flex items-baseline justify-between gap-2">
-                <span className="text-lg font-semibold tabular-nums text-[var(--fg-primary)]">
+                <span className="text-lg font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                   {totalStrm}
                 </span>
                 <span
@@ -548,10 +548,10 @@ export function StrmManagementTab({
             ) : (
               <div className="mt-1 flex items-center justify-between gap-2">
                 <div className="flex items-baseline gap-2">
-                  <span className="text-lg font-semibold tabular-nums text-[var(--status-ok)]">
+                  <span className="text-lg font-semibold tabular-nums text-[var(--status-ok)] mp-privacy">
                     {miReady}
                   </span>
-                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{miRate}%</span>
+                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)] mp-privacy">{miRate}%</span>
                 </div>
                 {miPending > 0 ? (
                   <button

@@ -177,7 +177,7 @@ export function SiteCard({
                 <div className="flex items-center gap-1.5 min-w-0">
                   <h3 className="min-w-0 flex-1 leading-5">
                     {sortMode ? (
-                      <span className="block text-[15px] font-semibold tracking-[-0.015em] text-[var(--fg-primary)] truncate">
+                      <span className={cn('block text-[15px] font-semibold tracking-[-0.015em] text-[var(--fg-primary)] truncate', !isPublic && 'mp-privacy')}>
                         {site.name}
                       </span>
                     ) : (
@@ -185,7 +185,10 @@ export function SiteCard({
                         type="button"
                         onClick={onOpenResource}
                         aria-label={`浏览 ${site.name} 资源`}
-                        className="block max-w-full text-left text-[15px] font-semibold tracking-[-0.015em] text-[var(--fg-primary)] truncate cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2 after:content-[''] after:absolute after:inset-0 after:z-[1]"
+                        className={cn(
+                          'block max-w-full text-left text-[15px] font-semibold tracking-[-0.015em] text-[var(--fg-primary)] truncate cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2 after:content-[\'\'] after:absolute after:inset-0 after:z-[1]',
+                          !isPublic && 'mp-privacy',
+                        )}
                       >
                         {site.name}
                       </button>

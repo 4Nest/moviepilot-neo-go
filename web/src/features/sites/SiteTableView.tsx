@@ -238,7 +238,10 @@ export function SiteTableView({
                             type="button"
                             onClick={() => onOpenResource(site)}
                             aria-label={`浏览 ${site.name} 资源`}
-                            className="font-semibold text-[var(--fg-primary)] hover:text-[var(--accent-text)] truncate text-left cursor-pointer rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
+                            className={cn(
+                              'font-semibold text-[var(--fg-primary)] hover:text-[var(--accent-text)] truncate text-left cursor-pointer rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2',
+                              !isPublic && 'mp-privacy',
+                            )}
                           >
                             {site.name}
                           </button>

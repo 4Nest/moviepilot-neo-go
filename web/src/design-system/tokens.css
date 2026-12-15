@@ -135,8 +135,6 @@ html.dark {
   --media-stage-fg: #f8fafc;
   --login-card-bg: var(--bg-surface);
   --login-dome-glow: radial-gradient(ellipse 68% 46% at 50% -6%, color-mix(in srgb, var(--accent-primary) 13%, transparent) 0%, color-mix(in srgb, var(--accent-primary) 3%, transparent) 46%, transparent 74%);
-  --mp-privacy-pill: rgba(255, 255, 255, 0.105);
-  --mp-privacy-pill-border: rgba(255, 255, 255, 0.055);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -281,8 +279,6 @@ html.light {
   --media-stage-fg: #f8fafc;
   --login-card-bg: var(--bg-surface);
   --login-dome-glow: radial-gradient(ellipse 68% 46% at 50% -6%, color-mix(in srgb, var(--accent-primary) 9%, transparent) 0%, color-mix(in srgb, var(--accent-primary) 2%, transparent) 48%, transparent 76%);
-  --mp-privacy-pill: rgba(15, 23, 42, 0.095);
-  --mp-privacy-pill-border: rgba(15, 23, 42, 0.06);
   --scrollbar-thumb: rgba(15, 23, 42, 0.16);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -852,14 +848,12 @@ html[data-density="compact"] {
   display: none !important;
 }
 
-/* ==================== 全局隐私保护模式：柔雾隐私遮罩条（Apple / 1Password 风格）+ 悬停偷窥 ==================== */
+/* ==================== 全局隐私保护模式：原生无硬边高斯模糊 + 悬停偷窥 ==================== */
 .mp-privacy,
 .mp-privacy-block {
   transition:
-    color 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    text-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    text-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 200ms ease;
 }
 
@@ -869,38 +863,52 @@ html[data-density="compact"] {
     transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 常规文本采用干净圆角哑光雾条（无 filter:blur 外溢，彻底根除与 truncate/overflow-hidden 叠加时的硬切灰边） */
+/* 使用纯正文字高斯模糊（text-shadow 2D Gaussian kernel）替代 filter:blur：
+   1. 保留真实的高斯雾化字形质感；
+   2. 零背景灰块、无 GPU 滤镜盒裁切；配合 .truncate 专属 overflow-x:clip + overflow-y:visible 与横向透明缓冲，
+      彻底根除单行截断元素四周的硬切刀口。 */
 html[data-privacy="true"] .mp-privacy:not(input):not(textarea) {
   user-select: none;
-  border-radius: 5px;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
+}
+
+html[data-privacy="true"] .mp-privacy.truncate:not(input):not(textarea) {
+  overflow: visible;
+  overflow-x: clip;
+  overflow-y: visible;
+  padding-inline: 8px;
+  margin-inline: -8px;
 }
 
 @media (hover: none) {
   html[data-privacy="true"] .mp-privacy:not(input):not(textarea) {
     color: transparent;
-    background-color: var(--mp-privacy-pill);
-    box-shadow: inset 0 0 0 1px var(--mp-privacy-pill-border);
+    text-shadow:
+      0 0 8.5px color-mix(in srgb, var(--fg-primary) 72%, transparent),
+      0 0 13px color-mix(in srgb, var(--fg-primary) 28%, transparent);
   }
 
   html[data-privacy="true"] .mp-privacy:not(input):not(textarea) * {
     color: transparent;
-    text-shadow: none;
+    text-shadow:
+      0 0 8.5px color-mix(in srgb, var(--fg-primary) 72%, transparent),
+      0 0 13px color-mix(in srgb, var(--fg-primary) 28%, transparent);
   }
 }
 
-/* 桌面端采用 :not(:hover) 遮罩，悬停 180ms 后自动还原元素原本的语义颜色（零颜色漂移），移开立刻恢复雾条 */
+/* 桌面端采用 :not(:hover) 施加高斯模糊，悬停 180ms 后丝滑还原元素原本语义颜色，移开即刻恢复 */
 @media (hover: hover) {
   html[data-privacy="true"] .mp-privacy:not(input):not(textarea):not(:hover):not(:focus-within) {
     color: transparent;
-    background-color: var(--mp-privacy-pill);
-    box-shadow: inset 0 0 0 1px var(--mp-privacy-pill-border);
+    text-shadow:
+      0 0 8.5px color-mix(in srgb, var(--fg-primary) 72%, transparent),
+      0 0 13px color-mix(in srgb, var(--fg-primary) 28%, transparent);
   }
 
   html[data-privacy="true"] .mp-privacy:not(input):not(textarea):not(:hover):not(:focus-within) * {
     color: transparent;
-    text-shadow: none;
+    text-shadow:
+      0 0 8.5px color-mix(in srgb, var(--fg-primary) 72%, transparent),
+      0 0 13px color-mix(in srgb, var(--fg-primary) 28%, transparent);
   }
 
   html[data-privacy="true"] .mp-privacy:not(input):not(textarea):hover,
@@ -909,11 +917,13 @@ html[data-privacy="true"] .mp-privacy:not(input):not(textarea) {
   }
 }
 
-/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的柔和雾化 */
+/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的高斯模糊 */
 html[data-privacy="true"] input.mp-privacy,
 html[data-privacy="true"] textarea.mp-privacy {
   color: transparent;
-  text-shadow: 0 0 6.5px color-mix(in srgb, var(--fg-primary) 72%, transparent);
+  text-shadow:
+    0 0 8.5px color-mix(in srgb, var(--fg-primary) 74%, transparent),
+    0 0 13px color-mix(in srgb, var(--fg-primary) 26%, transparent);
   user-select: none;
 }
 
@@ -923,10 +933,12 @@ html[data-privacy="true"] textarea.mp-privacy::placeholder {
   text-shadow: none;
 }
 
-/* 多行块级区域采用柔和文字雾化 */
+/* 多行块级区域保持一致的高斯模糊 */
 html[data-privacy="true"] .mp-privacy-block {
   color: transparent;
-  text-shadow: 0 0 6.5px color-mix(in srgb, var(--fg-primary) 58%, transparent);
+  text-shadow:
+    0 0 8.5px color-mix(in srgb, var(--fg-primary) 68%, transparent),
+    0 0 13px color-mix(in srgb, var(--fg-primary) 24%, transparent);
   user-select: none;
 }
 
@@ -953,7 +965,7 @@ html[data-privacy="true"] .mp-privacy-media {
   }
 }
 
-/* 输入框类敏感字段聚焦编辑时自动解除遮罩 */
+/* 输入框类敏感字段聚焦编辑时自动解除模糊 */
 html[data-privacy="true"] input.mp-privacy:focus,
 html[data-privacy="true"] textarea.mp-privacy:focus,
 html[data-privacy="true"] .mp-privacy-block:focus-within {

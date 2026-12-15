@@ -1442,7 +1442,9 @@ export default function CloudWorkbenchPage() {
                         return (
                           <>
                             <span className="opacity-50">·</span>
-                            <span>到期 {d.toLocaleDateString('zh-CN')}</span>
+                            <span>
+                              到期 <span className="mp-privacy">{d.toLocaleDateString('zh-CN')}</span>
+                            </span>
                           </>
                         )
                       })()}
@@ -1522,7 +1524,7 @@ export default function CloudWorkbenchPage() {
                 {account && (account.total || 0) > 0 && (
                   <div className="w-full space-y-1.5">
                     <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
-                      <span className="text-[var(--fg-primary)] font-semibold">
+                      <span className="text-[var(--fg-primary)] font-semibold mp-privacy">
                         {account.used_format || formatBytes(account.used || 0)}
                         <span className="text-[var(--fg-muted)] font-normal">
                           {' '}
@@ -1530,7 +1532,7 @@ export default function CloudWorkbenchPage() {
                         </span>
                       </span>
                       <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
-                        剩 {account.remain_format || formatBytes(account.available || 0)}
+                        剩 <span className="mp-privacy">{account.remain_format || formatBytes(account.available || 0)}</span>
                       </span>
                     </div>
                     <ProgressBar value={spaceUsedPct} tone={spaceUsedPct > 90 ? 'warn' : 'accent'} />
@@ -1707,7 +1709,9 @@ export default function CloudWorkbenchPage() {
                               {c139ExpireStr && (
                                 <>
                                   <span className="opacity-50 shrink-0">·</span>
-                                  <span className="shrink-0">到期 {c139ExpireStr}</span>
+                                  <span className="shrink-0">
+                                    到期 <span className="mp-privacy">{c139ExpireStr}</span>
+                                  </span>
                                 </>
                               )}
                             </>
@@ -1762,7 +1766,8 @@ export default function CloudWorkbenchPage() {
                             )}
                           />
                           <span>
-                            令牌剩余 {c139Days} 天{c139ExpiringSoon ? ' · 即将自动续期' : ' · 自动续期'}
+                            令牌剩余 <span className="mp-privacy">{c139Days} 天</span>
+                            {c139ExpiringSoon ? ' · 即将自动续期' : ' · 自动续期'}
                           </span>
                         </span>
                       )}
@@ -1788,7 +1793,7 @@ export default function CloudWorkbenchPage() {
                       {c139Configured && c139Total > 0 && (
                         <div className="w-full space-y-1.5">
                           <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
-                            <span className="text-[var(--fg-primary)] font-semibold">
+                            <span className="text-[var(--fg-primary)] font-semibold mp-privacy">
                               {c139?.used_format || formatBytes(c139Used)}
                               <span className="text-[var(--fg-muted)] font-normal">
                                 {' '}
@@ -1796,7 +1801,7 @@ export default function CloudWorkbenchPage() {
                               </span>
                             </span>
                             <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
-                              剩 {c139?.remain_format || formatBytes(c139Avail)}
+                              剩 <span className="mp-privacy">{c139?.remain_format || formatBytes(c139Avail)}</span>
                             </span>
                           </div>
                           <ProgressBar value={c139Pct} tone={c139Pct > 90 ? 'warn' : 'accent'} />
@@ -2199,31 +2204,31 @@ export default function CloudWorkbenchPage() {
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">今日 302</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {warp?.requests_today ?? 0}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">缓存命中率</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {formatPercentSafe(warp?.redirect_hit_rate)}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">预热命中率</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--status-ok)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--status-ok)] mp-privacy">
                     {formatPercentSafe(warp?.preheat_hit_rate)}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--accent-text)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--accent-text)] mp-privacy">
                     {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 缓存</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {warp?.mediainfo_cached ?? 0}
                     {warp && warp.mediainfo_pending > 0 ? (
                       <span className="text-xs text-[var(--fg-muted)] ml-1">/{warp.mediainfo_pending}</span>
@@ -2232,7 +2237,7 @@ export default function CloudWorkbenchPage() {
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">阻断探测</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {warp?.ffprobe_blocked_today ?? 0}
                   </div>
                 </div>

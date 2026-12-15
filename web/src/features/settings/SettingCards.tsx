@@ -715,11 +715,11 @@ export function StorageCard({
                       <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
                     </>
                   ) : null}
-                  <span>
+                  <span className="mp-privacy">
                     {formatBytes(used)} / {formatBytes(total)}
                   </span>
                 </span>
-                <span className="font-medium text-[var(--fg-secondary)] shrink-0">{pct}%</span>
+                <span className="font-medium text-[var(--fg-secondary)] shrink-0 mp-privacy">{pct}%</span>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">

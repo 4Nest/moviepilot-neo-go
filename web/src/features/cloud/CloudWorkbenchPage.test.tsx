@@ -196,7 +196,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(await screen.findByText('直链 3 · 上传 1 · 巡检 2')).toBeTruthy()
     expect(await screen.findByText('中国移动云盘')).toBeTruthy()
     expect(screen.getByText('通道已连接')).toBeTruthy()
-    expect(screen.getByText('剩 39.83 GB')).toBeTruthy()
+    expect(screen.getByText('39.83 GB')).toHaveClass('mp-privacy')
   })
 
   it('停止 302 反代前弹出 DangerConfirmDialog，取消不中断、确认后调用 mediaproxy/stop', async () => {
