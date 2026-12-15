@@ -557,13 +557,14 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     })
   })
 
-  it('设置页移除 115 & 302 反代 Tab 并在存储区保留 STRM 跳转入口，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', async () => {
+  it('设置页移除 115 & 302 反代 Tab 且存储区不再展示冗余跳转提示条，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=directory')
 
-    // 存储区域保留 115 存储卡片 + 指向 STRM 页面的跳转入口
+    // 存储区域保留 115 存储卡片，不再展示底部「云盘授权、速率防风控...」冗余跳转横幅
     expect(await screen.findByText('115主盘')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /前往云盘与 STRM 管理网盘、STRM 与 302 反代/ })).toBeTruthy()
+    expect(screen.queryByText(/云盘授权、速率防风控、STRM 与 302 反代已统一整合/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /前往云盘与 STRM 管理网盘、STRM 与 302 反代/ })).toBeNull()
     expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
 
     cleanup()

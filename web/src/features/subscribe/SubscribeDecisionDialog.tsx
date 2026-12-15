@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Download,
   Edit3,
@@ -300,14 +301,62 @@ export function SubscribeDecisionDialog({
   const [selectedRoundIdx, setSelectedRoundIdx] = useState(0)
   const [filterTab, setFilterTab] = useState<CandidateFilterTab>('all')
   const [expandedTraceKeys, setExpandedTraceKeys] = useState<Record<string, boolean>>({})
+  const [roundsExpanded, setRoundsExpanded] = useState(false)
+  const [canScrollLeft, setCanScrollLeft] = useState(false)
+  const [canScrollRight, setCanScrollRight] = useState(false)
+  const roundsTrackRef = useRef<HTMLDivElement | null>(null)
+
+  const syncRoundsScrollState = useCallback(() => {
+    const el = roundsTrackRef.current
+    if (!el) {
+      setCanScrollLeft(false)
+      setCanScrollRight(false)
+      return
+    }
+    setCanScrollLeft(el.scrollLeft > 4)
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
+  }, [])
 
   useEffect(() => {
     if (open) {
       setSelectedRoundIdx(0)
       setFilterTab('all')
       setExpandedTraceKeys({})
+      setRoundsExpanded(false)
     }
   }, [open, subscribe?.id])
+
+  useEffect(() => {
+    if (!open || roundsExpanded) return
+    syncRoundsScrollState()
+    const rafId = window.requestAnimationFrame(syncRoundsScrollState)
+    const timerId = window.setTimeout(syncRoundsScrollState, 160)
+    const el = roundsTrackRef.current
+    if (!el || typeof ResizeObserver === 'undefined') {
+      return () => {
+        window.cancelAnimationFrame(rafId)
+        window.clearTimeout(timerId)
+      }
+    }
+    const ro = new ResizeObserver(() => syncRoundsScrollState())
+    ro.observe(el)
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.clearTimeout(timerId)
+      ro.disconnect()
+    }
+  }, [open, roundsExpanded, history.rounds.length, syncRoundsScrollState])
+
+  const scrollRoundsBy = (delta: number) => {
+    const el = roundsTrackRef.current
+    if (!el) return
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({ left: delta, behavior: 'smooth' })
+    } else {
+      el.scrollLeft += delta
+    }
+    window.setTimeout(syncRoundsScrollState, 180)
+  }
 
   const stateMeta = subscribe ? getSubscribeStateMeta(subscribe.state) : null
   const progress = subscribe ? getSubscribeProgress(subscribe) : null
@@ -485,54 +534,131 @@ export function SubscribeDecisionDialog({
                   />
                 )}
 
-                {/* 2. 轮次时间线（多轮时清晰切换，带命中绿点与屏幕阅读器状态文案） */}
-                {history.rounds.length > 1 && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 mp-no-scrollbar">
-                    {history.rounds.map((r, idx) => {
-                      const active = idx === currentRoundIndex
-                      const hasHit = r.selected_count > 0
-                      const roundNo = history.rounds.length - idx
-                      const roundStatusText = hasHit ? '有命中推送' : r.skip_reason ? '已跳过搜索' : '未命中'
-                      return (
-                        <button
-                          key={r.round_id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => {
-                            setSelectedRoundIdx(idx)
-                            setFilterTab('all')
-                            setExpandedTraceKeys({})
-                          }}
+                {/* 2. 轮次时间线（支持左右翻页按钮、滚轮横滑与一键展开全部，确保任意历史轮次完整可达） */}
+                {history.rounds.length > 1 && (() => {
+                  const renderRoundButton = (r: NormalizedDecisionRound, idx: number, autoScroll: boolean) => {
+                    const active = idx === currentRoundIndex
+                    const hasHit = r.selected_count > 0
+                    const roundNo = history.rounds.length - idx
+                    const roundStatusText = hasHit ? '有命中推送' : r.skip_reason ? '已跳过搜索' : '未命中'
+                    return (
+                      <button
+                        key={r.round_id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={e => {
+                          setSelectedRoundIdx(idx)
+                          setFilterTab('all')
+                          setExpandedTraceKeys({})
+                          if (autoScroll) {
+                            e.currentTarget.scrollIntoView?.({
+                              behavior: 'smooth',
+                              inline: 'nearest',
+                              block: 'nearest',
+                            })
+                          }
+                        }}
+                        className={cn(
+                          'shrink-0 h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer tabular-nums transition-colors',
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                        )}
+                      >
+                        <span
+                          aria-hidden="true"
                           className={cn(
-                            'shrink-0 h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer tabular-nums transition-colors',
-                            active
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                            'h-1.5 w-1.5 rounded-full shrink-0',
+                            hasHit
+                              ? 'bg-[var(--status-ok)]'
+                              : r.skip_reason
+                                ? 'bg-[var(--accent-primary)]'
+                                : 'bg-[var(--fg-muted)]/60',
                           )}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              'h-1.5 w-1.5 rounded-full shrink-0',
-                              hasHit
-                                ? 'bg-[var(--status-ok)]'
-                                : r.skip_reason
-                                  ? 'bg-[var(--accent-primary)]'
-                                  : 'bg-[var(--fg-muted)]/60',
-                            )}
-                          />
-                          <span className="sr-only">{roundStatusText}</span>
-                          <span>
-                            {idx === 0 ? '最新' : `#${roundNo}`} · {getTriggerLabel(r.trigger)}
-                          </span>
-                          {r.timestamp && (
-                            <span className="text-[11px] opacity-70">{formatRelativeTime(r.timestamp)}</span>
+                        />
+                        <span className="sr-only">{roundStatusText}</span>
+                        <span>
+                          {idx === 0 ? '最新' : `#${roundNo}`} · {getTriggerLabel(r.trigger)}
+                        </span>
+                        {r.timestamp && (
+                          <span className="text-[11px] opacity-70">{formatRelativeTime(r.timestamp)}</span>
+                        )}
+                      </button>
+                    )
+                  }
+
+                  return (
+                    <div className="min-w-0">
+                      {roundsExpanded ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
+                            <span>共 {history.rounds.length} 轮记录（点选任意轮次切换）</span>
+                            <button
+                              type="button"
+                              onClick={() => setRoundsExpanded(false)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                            >
+                              <span>收起单行</span>
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                            {history.rounds.map((r, idx) => renderRoundButton(r, idx, false))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {(canScrollLeft || canScrollRight) && (
+                            <button
+                              type="button"
+                              aria-label="向左查看更多轮次"
+                              disabled={!canScrollLeft}
+                              onClick={() => scrollRoundsBy(-280)}
+                              className="shrink-0 h-7 w-7 rounded-lg inline-flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                            >
+                              <ChevronLeft className="h-3.5 w-3.5" />
+                            </button>
                           )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
+                          <div
+                            ref={roundsTrackRef}
+                            onScroll={syncRoundsScrollState}
+                            onWheel={e => {
+                              const el = roundsTrackRef.current
+                              if (!el || el.scrollWidth <= el.clientWidth) return
+                              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                                e.preventDefault()
+                                el.scrollLeft += e.deltaY
+                                syncRoundsScrollState()
+                              }
+                            }}
+                            className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto pb-0.5 mp-no-scrollbar"
+                          >
+                            {history.rounds.map((r, idx) => renderRoundButton(r, idx, true))}
+                          </div>
+                          {(canScrollLeft || canScrollRight) && (
+                            <button
+                              type="button"
+                              aria-label="向右查看更多轮次"
+                              disabled={!canScrollRight}
+                              onClick={() => scrollRoundsBy(280)}
+                              className="shrink-0 h-7 w-7 rounded-lg inline-flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer transition-colors"
+                            >
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {(canScrollLeft || canScrollRight || history.rounds.length > 4) && (
+                            <button
+                              type="button"
+                              onClick={() => setRoundsExpanded(true)}
+                              className="shrink-0 h-7 px-2 rounded-lg text-xs bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors tabular-nums"
+                            >
+                              全部 ({history.rounds.length})
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
 
                 {/* 3. 一句话大白话结论横幅 */}
                 <InlineNote

@@ -6,7 +6,6 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   Bell,
   Bot,
@@ -14,7 +13,6 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
-  Cloud,
   Download,
   FileCode2,
   FolderCog,
@@ -3199,7 +3197,7 @@ export default function SettingsPage() {
               ) : undefined
             }
           >
-            <ProgressiveGrid minItemWidth={256} gap={12}>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {storages.map((st, idx) => {
                 const stType = String(st.type || 'local').toLowerCase()
                 const usage =
@@ -3240,21 +3238,6 @@ export default function SettingsPage() {
                   }
                 />
               )}
-            </ProgressiveGrid>
-
-            <div className="mt-3 mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-2 text-[var(--fg-secondary)]">
-                <Cloud className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
-                <span>云盘授权、速率防风控、STRM 与 302 反代已统一整合至「云盘与 STRM」页面。</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => navigate('/cloud?tab=settings')}
-                className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
-              >
-                <span>前往云盘与 STRM 管理网盘、STRM 与 302 反代</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
             </div>
           </SettingSectionCard>
 

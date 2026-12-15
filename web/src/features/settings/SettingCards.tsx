@@ -705,23 +705,32 @@ export function StorageCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1.5 text-[11.5px] text-[var(--fg-muted)]">
             {total > 0 ? (
-              <span className="tabular-nums text-[var(--fg-secondary)] truncate">
-                {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? <span className="mp-privacy">{account.user_name}</span> : null}
-                {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? ' · ' : ''}
-                {formatBytes(used)} / {formatBytes(total)} · {pct}%
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 tabular-nums">
+                <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--fg-secondary)]">
+                  {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? (
+                    <>
+                      <span className="mp-privacy text-[var(--fg-muted)]">{account.user_name}</span>
+                      <span aria-hidden="true" className="text-[var(--fg-muted)]">·</span>
+                    </>
+                  ) : null}
+                  <span>
+                    {formatBytes(used)} / {formatBytes(total)}
+                  </span>
+                </span>
+                <span className="font-medium text-[var(--fg-secondary)] shrink-0">{pct}%</span>
+              </div>
             ) : (
-              <>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                 <span className={cn('shrink-0', (typeKey === 'u115' || typeKey === 'u139') && account?.user_name && 'mp-privacy')}>
                   {(typeKey === 'u115' || typeKey === 'u139') && account?.user_name ? account.user_name : meta.label}
                 </span>
                 <span>·</span>
-                <span className={cn('truncate text-[11px] mp-privacy', pathHint && 'font-mono')}>
+                <span className={cn('break-all text-[11px] mp-privacy', pathHint && 'font-mono')}>
                   {pathHint || (isConfigured ? '已就绪' : '点击配置授权')}
                 </span>
-              </>
+              </div>
             )}
           </div>
         </div>

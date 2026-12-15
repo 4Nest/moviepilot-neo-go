@@ -826,6 +826,70 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(onRetry).toHaveBeenCalledTimes(1)
   })
 
+  it('SubscribeDecisionDialog 多轮记录支持一键展开全部并切换到 #12 等历史轮次', async () => {
+    const rounds = Array.from({ length: 16 }, (_, idx) => {
+      const roundNo = 16 - idx
+      return {
+        round_id: `r-${roundNo}`,
+        trigger: 'schedule',
+        timestamp: new Date(Date.now() - (idx + 1) * 3600_000).toISOString(),
+        total_found: roundNo === 12 ? 1 : 0,
+        selected_count: roundNo === 12 ? 1 : 0,
+        rejected_l1_count: 0,
+        rejected_blacklist_count: 0,
+        covered_inflight_count: 0,
+        covered_existing_count: 0,
+        delta_insufficient_count: 0,
+        folded_by_season_pack_count: 0,
+        season_pack_used: false,
+        candidates:
+          roundNo === 12
+            ? [
+                {
+                  candidate_id: 'cand-12',
+                  title: 'Round12.Target.2160p.WEB-DL-ADWeb',
+                  outcome: 'selected' as const,
+                  reason: '命中最优规则',
+                  site_name: '观众',
+                  size: 4_000_000_000,
+                  seeders: 20,
+                  episodes: [],
+                  is_season_pack: false,
+                  traces: [],
+                },
+              ]
+            : [],
+      }
+    })
+
+    renderWithProviders(
+      <SubscribeDecisionDialog
+        open
+        onOpenChange={vi.fn()}
+        subscribe={{ ...multiVersionSub, name: '手捧繁星', type: '电影', decision_summary: undefined }}
+        history={{ rounds, latest: rounds[0], holdMode: false }}
+        inFlightLabel=""
+        onEdit={vi.fn()}
+        onSearchNow={vi.fn()}
+        onForceRelease={vi.fn()}
+        onToggleState={vi.fn()}
+        onOpenLogs={vi.fn()}
+      />,
+    )
+
+    const expandBtn = await screen.findByRole('button', { name: '全部 (16)' })
+    fireEvent.click(expandBtn)
+
+    const round12Btn = await screen.findByRole('button', { name: /#12 · 定时补搜/ })
+    fireEvent.click(round12Btn)
+    expect(round12Btn).toHaveAttribute('aria-pressed', 'true')
+    expect(await screen.findByText('Round12.Target.2160p.WEB-DL-ADWeb')).toBeInTheDocument()
+
+    // 支持收起回单行视图
+    fireEvent.click(screen.getByRole('button', { name: '收起单行' }))
+    expect(screen.getByRole('button', { name: '全部 (16)' })).toBeInTheDocument()
+  })
+
   it('SubscribeFormDialog 洗版方式直白化切换（按集洗版 / 仅整季合集包）与「洗版自动替旧」提交、重置及回显', async () => {
     vi.spyOn(api, 'get').mockResolvedValue([])
     const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
