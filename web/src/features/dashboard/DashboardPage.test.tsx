@@ -387,8 +387,9 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(screen.getByText('今日 1')).toBeInTheDocument()
     expect(screen.getByText('S02E05-E06')).toBeInTheDocument()
     expect(screen.getByText('月下独酌')).toBeInTheDocument()
-    expect(container.querySelector('.mp-privacy')).toBeTruthy()
-    expect(container.querySelector('.mp-privacy-media')).toBeTruthy()
+    // 公开播出日历片名与海报不纳入隐私遮罩
+    expect(container.querySelector('.mp-privacy')).toBeNull()
+    expect(container.querySelector('.mp-privacy-media')).toBeNull()
   })
 
   it('编辑态：支持高危操作 Undo 撤销、Esc 退出编辑、persistLayout 失败弹出 warning toast、触控热区与触屏隐藏拖高柄', async () => {

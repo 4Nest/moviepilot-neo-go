@@ -306,9 +306,7 @@ export function SubscribeVersionsDialog({
                           <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--fg-muted)]">
                             <span className="inline-flex items-center gap-1">
                               <Users className="h-3 w-3 shrink-0" />
-                              <span className={cn(releaseGroup && 'mp-privacy')}>
-                                {releaseGroup || '不限制作组'}
-                              </span>
+                              <span>{releaseGroup || '不限制作组'}</span>
                             </span>
                             {filterGroups.length > 0 && (
                               <span className="text-[var(--fg-secondary)]">
@@ -325,13 +323,13 @@ export function SubscribeVersionsDialog({
                             {includeRegex && (
                               <span className="inline-flex items-center gap-1 truncate max-w-[180px]" title={includeRegex}>
                                 <span>包含：</span>
-                                <span className="mp-privacy font-mono truncate">{includeRegex}</span>
+                                <span className="font-mono truncate">{includeRegex}</span>
                               </span>
                             )}
                             {excludeRegex && (
                               <span className="inline-flex items-center gap-1 truncate max-w-[180px]" title={excludeRegex}>
                                 <span>排除：</span>
-                                <span className="mp-privacy font-mono truncate">{excludeRegex}</span>
+                                <span className="font-mono truncate">{excludeRegex}</span>
                               </span>
                             )}
                             {savePath && (

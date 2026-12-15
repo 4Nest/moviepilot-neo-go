@@ -154,16 +154,17 @@ describe('BroadcastCalendarPage', () => {
     renderCalendar()
 
     expect(await screen.findByTestId('calendar-subscribe-error')).toBeInTheDocument()
+    // 公开播出日历剧名与海报不再过度模糊，保持清晰可读
     const titleLink = screen.getByRole('link', { name: '隐私剧集' })
-    expect(titleLink.className).toContain('mp-privacy')
-    expect(titleLink.getAttribute('title')).toBeNull()
+    expect(titleLink.className).not.toContain('mp-privacy')
+    expect(titleLink.getAttribute('title')).toBe('隐私剧集')
 
     const epTitle = screen.getByText('机密单集标题')
-    expect(epTitle.className).toContain('mp-privacy')
-    expect(epTitle.getAttribute('title')).toBeNull()
+    expect(epTitle.className).not.toContain('mp-privacy')
+    expect(epTitle.getAttribute('title')).toBe('机密单集标题')
 
     await waitFor(() => {
-      expect(document.querySelector('img.mp-privacy-media')).toBeTruthy()
+      expect(document.querySelector('img.mp-privacy-media')).toBeNull()
     })
   })
 })

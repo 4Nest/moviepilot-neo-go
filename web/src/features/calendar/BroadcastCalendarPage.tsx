@@ -35,7 +35,6 @@ import type {
   SubscribeItem,
 } from '@/lib/api/types'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
-import { useUIStore } from '@/stores/uiStore'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { getSubscribeProgress } from '@/features/subscribe/normalizeSubscribe'
 
@@ -220,11 +219,9 @@ function resolveTrackingStatus(sub?: SubscribeItem): { label: string; tone: 'ok'
 function CalendarPoster({
   src,
   alt,
-  privacyMode,
 }: {
   src?: string
   alt: string
-  privacyMode: boolean
 }) {
   const resolvedSrc = useMemo(() => resolveMediaImageUrl(src, 'w342'), [src])
   const [loaded, setLoaded] = useState(false)
@@ -250,7 +247,7 @@ function CalendarPoster({
         >
           <Tv className="h-4 w-4 opacity-60" />
           {!showImg && initialChar && (
-            <span className="text-[11px] font-semibold tracking-wider opacity-70 mp-privacy">{initialChar}</span>
+            <span className="text-[11px] font-semibold tracking-wider opacity-70">{initialChar}</span>
           )}
         </div>
       )}
@@ -258,7 +255,7 @@ function CalendarPoster({
       {showImg && (
         <img
           src={resolvedSrc}
-          alt={privacyMode ? '海报' : alt}
+          alt={alt}
           loading="lazy"
           onLoad={() => setLoaded(true)}
           onError={() => {
@@ -266,7 +263,7 @@ function CalendarPoster({
             setLoaded(true)
           }}
           className={cn(
-            'relative z-10 w-full h-full object-cover transition-[opacity,transform] duration-300 group-hover:scale-[1.03] mp-privacy-media',
+            'relative z-10 w-full h-full object-cover transition-[opacity,transform] duration-300 group-hover:scale-[1.03]',
             loaded ? 'opacity-100' : 'opacity-0',
           )}
         />
@@ -283,15 +280,13 @@ function CalendarPoster({
  */
 function SchedulePosterCard({
   item,
-  privacyMode,
   onEdit,
 }: {
   item: DayShowCardItem
-  privacyMode: boolean
   onEdit: (sub: SubscribeItem) => void
 }) {
   const navigate = useNavigate()
-  const safeTitle = (val?: string | null) => (privacyMode || !val ? undefined : val)
+  const safeTitle = (val?: string | null) => (!val ? undefined : val)
   const detailPath = resolveCalendarDetailPath(item.subscribe)
   const searchPath = buildCalendarSearchPath(item)
   const trackingStatus = resolveTrackingStatus(item.subscribe)
@@ -303,7 +298,7 @@ function SchedulePosterCard({
         'hover:border-[var(--border-strong)] hover:[box-shadow:var(--card-hover-shadow)] hover:-translate-y-0.5 focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
       )}
     >
-      <CalendarPoster src={item.poster} alt={item.name} privacyMode={privacyMode} />
+      <CalendarPoster src={item.poster} alt={item.name} />
 
       <div className="flex-1 min-w-0 flex flex-col justify-center gap-1.5">
         <div className="flex items-start justify-between gap-1.5 min-w-0">
@@ -312,7 +307,7 @@ function SchedulePosterCard({
               <Link
                 to={detailPath}
                 title={safeTitle(item.name)}
-                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none"
               >
                 {item.name}
               </Link>
@@ -321,7 +316,7 @@ function SchedulePosterCard({
                 type="button"
                 onClick={() => onEdit(item.subscribe!)}
                 title={safeTitle(item.name)}
-                className="block w-full text-left truncate cursor-pointer group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+                className="block w-full text-left truncate cursor-pointer group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none"
               >
                 {item.name}
               </button>
@@ -329,7 +324,7 @@ function SchedulePosterCard({
               <Link
                 to={searchPath}
                 title={safeTitle(item.name)}
-                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none"
               >
                 {item.name}
               </Link>
@@ -394,7 +389,7 @@ function SchedulePosterCard({
         {item.episodeTitle && (
           <p
             title={safeTitle(item.episodeTitle)}
-            className="text-[12px] leading-snug text-[var(--fg-secondary)] truncate mp-privacy"
+            className="text-[12px] leading-snug text-[var(--fg-secondary)] truncate"
           >
             {item.episodeTitle}
           </p>
@@ -406,7 +401,6 @@ function SchedulePosterCard({
 
 export function BroadcastCalendarPage() {
   const queryClient = useQueryClient()
-  const privacyMode = useUIStore(s => s.privacyMode)
 
   const [todayKey, setTodayKey] = useState<string>(() => formatLocalDateKey(new Date()))
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null)
@@ -905,7 +899,6 @@ export function BroadcastCalendarPage() {
                         <SchedulePosterCard
                           key={`${day.dateKey}-${item.subscribeId}`}
                           item={item}
-                          privacyMode={privacyMode}
                           onEdit={setEditingSub}
                         />
                       ))}

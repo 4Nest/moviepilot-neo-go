@@ -2297,7 +2297,7 @@ export function SubscribeFormDialog({
                                       src={item.poster_path}
                                       alt={item.title || ''}
                                       loading="lazy"
-                                      className="w-full h-full object-cover mp-privacy-media"
+                                      className="w-full h-full object-cover"
                                     />
                                   ) : (
                                     <div className="w-full h-full flex items-center justify-center text-[var(--fg-muted)]">
@@ -2350,7 +2350,7 @@ export function SubscribeFormDialog({
                             alt={pickedMedia.title || ''}
                             loading="lazy"
                             decoding="async"
-                            className="w-7 h-10 rounded object-cover border border-[var(--border-hairline)] shrink-0 mp-privacy-media"
+                            className="w-7 h-10 rounded object-cover border border-[var(--border-hairline)] shrink-0"
                           />
                         )}
                         <div className="min-w-0">
@@ -3197,7 +3197,6 @@ export function SubscribeFormDialog({
                     onChange={e => setReleaseGroup(e.target.value)}
                     placeholder="例如 ANi|LoliHouse|FRDS"
                     className={cn(
-                      'mp-privacy',
                       releaseGroupError &&
                         'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
                     )}
@@ -3242,7 +3241,6 @@ export function SubscribeFormDialog({
                     onChange={e => setIncludeRegex(e.target.value)}
                     placeholder="命中即保留，如 简繁|CHS|CHT"
                     className={cn(
-                      'mp-privacy',
                       includeRegexError &&
                         'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
                     )}
@@ -3263,7 +3261,6 @@ export function SubscribeFormDialog({
                     onChange={e => setExcludeRegex(e.target.value)}
                     placeholder="命中即过滤，如 CAM|TS|韩版"
                     className={cn(
-                      'mp-privacy',
                       excludeRegexError &&
                         'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
                     )}
@@ -3307,7 +3304,6 @@ export function SubscribeFormDialog({
                   value={customWords}
                   onChange={e => setCustomWords(e.target.value)}
                   placeholder="每行一条，例如：被替换词 => 替换词"
-                  className="mp-privacy"
                 />
               </div>
 
@@ -3514,7 +3510,7 @@ export function SubscribeFormDialog({
                               onChange={e => updateVersionRule(idx, { release_group: e.target.value })}
                               placeholder="留空不限，如 ANi|FRDS|绿茶字幕组"
                               className={cn(
-                                'h-8 text-xs mp-privacy',
+                                'h-8 text-xs',
                                 verReleaseGroupError &&
                                   'border-[var(--status-err)] hover:border-[var(--status-err)] focus:border-[var(--status-err)] focus-visible:ring-[var(--status-err)]/30',
                               )}

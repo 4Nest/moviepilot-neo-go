@@ -207,8 +207,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       </QueryClientProvider>,
     )
 
-    expect(screen.getByText('MOVIEPILOT')).toBeInTheDocument()
-    expect(screen.getByText('NEO')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('MoviePilot Neo')
+    expect(screen.getByText('登录私有影音自动化工作台')).toBeInTheDocument()
     expect(screen.getByLabelText('账号')).toBeInTheDocument()
     const pwdInput = screen.getByLabelText('密码') as HTMLInputElement
     expect(pwdInput.type).toBe('password')
@@ -837,7 +837,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       )
       const rememberBox = screen.getByRole('checkbox')
       expect(rememberBox.tagName).toBe('BUTTON')
-      expect(await screen.findByText('或')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: /使用通行密钥登录/ })).toBeInTheDocument()
       expect(screen.queryByText('OR')).not.toBeInTheDocument()
 
       // 1) 默认勾选「保持登录」登录时，记住用户名且在重新进入登录页时自动回填

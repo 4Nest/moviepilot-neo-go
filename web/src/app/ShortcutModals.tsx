@@ -403,14 +403,14 @@ function RecognizeModal({
                     >
                       {media.backdrop_path && (
                         <div className="pointer-events-none absolute inset-0 opacity-20">
-                          <img src={media.backdrop_path} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover mp-privacy-media" />
+                          <img src={media.backdrop_path} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           <div className="absolute inset-0 bg-gradient-to-r from-[var(--bg-surface)] via-[var(--bg-surface)]/80 to-transparent" />
                         </div>
                       )}
                       <div className="relative p-3.5 flex items-center gap-3.5">
                         <div className="w-[54px] h-[80px] rounded-[8px] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-hairline)] shrink-0 flex items-center justify-center">
                           {media.poster_path ? (
-                            <img src={media.poster_path} alt={media.title || ''} loading="lazy" decoding="async" className="w-full h-full object-cover mp-privacy-media" />
+                            <img src={media.poster_path} alt={media.title || ''} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           ) : media.type === '电视剧' ? (
                             <Tv className="h-5 w-5 text-[var(--fg-muted)]" />
                           ) : (
@@ -419,7 +419,7 @@ function RecognizeModal({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-[15px] font-bold text-[var(--fg-primary)] truncate mp-privacy">
+                            <span className="text-[15px] font-bold text-[var(--fg-primary)] truncate">
                               {media.title}
                             </span>
                             {media.year && (

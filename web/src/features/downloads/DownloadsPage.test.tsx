@@ -191,11 +191,10 @@ describe('DownloadsPage', () => {
     renderDownloads()
 
     const titleA = await screen.findByText('秘密影片A')
-    expect(titleA.className).toContain('mp-privacy')
-    expect(titleA.getAttribute('title')).toBeNull()
-
-    const posterImg = document.querySelector('img.mp-privacy-media')
-    expect(posterImg).toBeTruthy()
+    // 公开影片名与海报清晰可读，站点/下载器/保存路径与原始种子名仍严格保持 mp-privacy
+    expect(titleA.className).not.toContain('mp-privacy')
+    expect(document.querySelector('img.mp-privacy-media')).toBeNull()
+    expect(document.querySelector('.mp-privacy')).toBeTruthy()
 
     // 暂停任务 A：仅任务 A 按钮忙碌，任务 B 按钮依然可点
     const pauseBtnA = screen.getByRole('button', { name: '暂停 秘密影片A' })

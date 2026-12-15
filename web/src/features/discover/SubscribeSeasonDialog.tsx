@@ -26,7 +26,6 @@ import {
   fetchCreatedSubscribeForEdit,
   useOpenEditAfterAddSubscribe,
 } from '@/features/subscribe/subscribePreferences'
-import { useUIStore } from '@/stores/uiStore'
 
 export type SeasonSubscribeMode = 'normal' | 'best_version' | 'best_version_full'
 
@@ -148,7 +147,6 @@ export function SubscribeSeasonDialog({
   onOpenEdit,
 }: SubscribeSeasonDialogProps) {
   const queryClient = useQueryClient()
-  const privacyMode = useUIStore(s => s.privacyMode)
   const { openEditAfterAdd } = useOpenEditAfterAddSubscribe()
   const idPrefix = useId()
   const [episodeGroup, setEpisodeGroup] = useState(initialEpisodeGroup)
@@ -545,7 +543,7 @@ export function SubscribeSeasonDialog({
               选择订阅季
             </DialogTitle>
             <DialogDescription>
-              <span className="mp-privacy">
+              <span>
                 {media?.title || '电视剧'}
                 {media?.year ? ` (${media.year})` : ''}
               </span>
@@ -637,9 +635,9 @@ export function SubscribeSeasonDialog({
                         {poster ? (
                           <img
                             src={poster}
-                            alt={privacyMode ? '分季海报' : season.name || ''}
+                            alt={season.name || ''}
                             loading="lazy"
-                            className="mp-privacy-media w-full h-full object-cover"
+                            className="w-full h-full object-cover"
                           />
                         ) : (
                           <Film className="h-5 w-5 text-[var(--fg-muted)]" />
@@ -653,7 +651,7 @@ export function SubscribeSeasonDialog({
                             <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
                               S{String(season.season_number).padStart(2, '0')}
                             </span>
-                            <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                            <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
                               {season.name}
                             </span>
                             <span title={status.hint}>

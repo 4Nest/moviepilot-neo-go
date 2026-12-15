@@ -254,10 +254,10 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
           <div className="w-[88px] shrink-0 aspect-[2/3] rounded-[9px] border border-[var(--mp-hairline)] bg-[var(--surface-recessed)] overflow-hidden">
             <img
               src={posterUrl}
-              alt={privacyMode ? '海报' : displayTitle}
+              alt={displayTitle}
               loading="lazy"
               onError={() => setPosterFailed(true)}
-              className="h-full w-full object-cover mp-privacy-media"
+              className="h-full w-full object-cover"
             />
           </div>
         )}
@@ -268,8 +268,8 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline gap-1.5 flex-wrap">
                 <h3
-                  className="text-[15px] font-semibold text-[var(--fg-primary)] leading-snug line-clamp-1 mp-privacy"
-                  title={safeTitle(displayTitle)}
+                  className="text-[15px] font-semibold text-[var(--fg-primary)] leading-snug line-clamp-1"
+                  title={displayTitle}
                 >
                   {displayTitle}
                 </h3>
@@ -1224,7 +1224,7 @@ export default function DownloadsPage() {
                               alt={privacyMode ? '海报' : item.title || item.torrent_name || '海报'}
                               loading="lazy"
                               onError={() => setFailedHistoryPosters(prev => ({ ...prev, [item.id]: true }))}
-                              className="h-full w-full object-cover mp-privacy-media"
+                              className="h-full w-full object-cover"
                             />
                           ) : isTv ? (
                             <Tv className="h-5 w-5 text-[var(--fg-muted)]" />

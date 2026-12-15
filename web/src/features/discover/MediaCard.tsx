@@ -268,7 +268,6 @@ export function MediaCard({
   const HeadingTag = headingLevel
   const navigate = useNavigate()
   const theme = useUIStore(s => s.theme)
-  const privacyMode = useUIStore(s => s.privacyMode)
   const [imgFailed, setImgFailed] = useState(false)
   const [imgLoaded, setImgLoaded] = useState(false)
   const [hovering, setHovering] = useState(false)
@@ -464,7 +463,7 @@ export function MediaCard({
               setImgLoaded(false)
             }}
             className={cn(
-              'mp-privacy-media relative z-[1] w-full h-full object-cover transition-[transform,opacity] duration-300 ease-out',
+              'relative z-[1] w-full h-full object-cover transition-[transform,opacity] duration-300 ease-out',
               imgLoaded ? 'opacity-100' : 'opacity-0',
               isOverlayVisible && 'scale-[1.035]',
             )}
@@ -485,17 +484,17 @@ export function MediaCard({
           >
             <div
               className={cn(
-                'mp-privacy text-[13px] font-semibold tracking-[-0.01em] leading-[1.32] line-clamp-2',
+                'text-[13px] font-semibold tracking-[-0.01em] leading-[1.32] line-clamp-2',
                 isLightFallback ? 'text-[var(--fg-primary)]' : 'text-[var(--media-stage-fg)]/95',
               )}
-              title={privacyMode ? undefined : title}
+              title={title}
             >
               {title}
             </div>
             {fallbackSubtext && (
               <div
                 className={cn(
-                  'mp-privacy text-[11px] leading-[1.35] truncate tabular-nums',
+                  'text-[11px] leading-[1.35] truncate tabular-nums',
                   isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-[var(--media-stage-fg)]/70',
                 )}
               >
@@ -608,9 +607,9 @@ export function MediaCard({
 
             {/* 2 行精致片名（自然沉底，不遮挡海报人物主体） */}
             <HeadingTag
-              title={privacyMode ? undefined : title}
+              title={title}
               className={cn(
-                'mp-privacy text-[13px] font-semibold tracking-[-0.01em] leading-[1.3] line-clamp-2 mb-1',
+                'text-[13px] font-semibold tracking-[-0.01em] leading-[1.3] line-clamp-2 mb-1',
                 isLightFallback ? 'text-[var(--fg-primary)]' : 'text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.72)]',
               )}
             >
@@ -622,9 +621,9 @@ export function MediaCard({
               <div className="flex flex-col gap-[2px] mb-2 min-w-0">
                 {tagsText && (
                   <p
-                    title={privacyMode ? undefined : tagsText}
+                    title={tagsText}
                     className={cn(
-                      'mp-privacy text-[11px] leading-[15px] font-medium truncate',
+                      'text-[11px] leading-[15px] font-medium truncate',
                       isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-white/88 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
@@ -633,9 +632,9 @@ export function MediaCard({
                 )}
                 {subLineText && (
                   <p
-                    title={privacyMode ? undefined : subLineText}
+                    title={subLineText}
                     className={cn(
-                      'mp-privacy text-[11px] leading-[15px] truncate',
+                      'text-[11px] leading-[15px] truncate',
                       isLightFallback ? 'text-[var(--fg-muted)]' : 'text-white/75 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >

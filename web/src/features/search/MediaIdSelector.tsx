@@ -243,7 +243,7 @@ export function MediaIdSelectorDialog({
                           alt={privacyMode ? '媒体海报' : item.title}
                           loading="lazy"
                           onError={() => setFailedPosters(prev => ({ ...prev, [key]: true }))}
-                          className="h-full w-full object-cover mp-privacy-media"
+                          className="h-full w-full object-cover"
                         />
                       ) : (
                         <Film className="h-4 w-4 text-[var(--fg-muted)]" />

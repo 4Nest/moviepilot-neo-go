@@ -913,15 +913,15 @@ export default function HistoryPage() {
                     {episodeMeta.short || episodeMeta.full}
                   </span>
                 ) : (
-                  <span className={item.year ? undefined : 'mp-privacy'}>{item.year || item.title || '单集'}</span>
+                  <span>{item.year || item.title || '单集'}</span>
                 )}
               </div>
             ) : (
               <div
                 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
-                title={safeTitle([item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别')}
+                title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
               >
-                <span className="mp-privacy">{item.title || '未识别'}</span>
+                <span>{item.title || '未识别'}</span>
                 {episodeMeta.full && (
                   <span
                     title={episodeMeta.full}
@@ -1796,8 +1796,8 @@ export default function HistoryPage() {
                                   aria-label={`选择分组 ${group.title} 全部记录`}
                                 />
                                 <span
-                                  className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy"
-                                  title={safeTitle(group.title)}
+                                  className="text-[13px] font-semibold text-[var(--fg-primary)]"
+                                  title={group.title}
                                 >
                                   {group.title}
                                 </span>
@@ -2231,7 +2231,7 @@ export default function HistoryPage() {
                   <div className="grid grid-cols-[1fr_40px] gap-2.5 items-start">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
-                        <span className="min-w-0 mp-privacy" title={safeTitle(item.title)}>
+                        <span className="min-w-0" title={item.title || undefined}>
                           {item.title || '未识别'}
                         </span>
                         {episodeMeta.full && (

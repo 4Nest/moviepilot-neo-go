@@ -601,7 +601,7 @@ export function SubscribeCard({
                     setBgLoaded(true)
                   }}
                   className={cn(
-                    'w-full h-full object-cover object-[50%_20%] transition-opacity duration-300 mp-privacy-media',
+                    'w-full h-full object-cover object-[50%_20%] transition-opacity duration-300',
                     bgLoaded ? 'opacity-100' : 'opacity-0',
                   )}
                 />
@@ -848,7 +848,7 @@ export function SubscribeCard({
               setBgLoaded(true)
             }}
             className={cn(
-              'absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-300 pointer-events-none mp-privacy-media',
+              'absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-300 pointer-events-none',
               bgLoaded ? 'opacity-100' : 'opacity-0',
             )}
           />
@@ -970,7 +970,7 @@ export function SubscribeCard({
                   alt={sub.name}
                   loading="lazy"
                   onError={() => setPosterError(true)}
-                  className="w-full h-full object-cover mp-privacy-media"
+                  className="w-full h-full object-cover"
                 />
               </div>
             )}
@@ -1027,7 +1027,7 @@ export function SubscribeCard({
                     <span
                       title={`过滤规则组：${filterGroups.join('、')}`}
                       className={cn(
-                        'inline-flex items-center h-[18px] px-1.5 rounded-[4px] bg-[var(--sub-card-chip-bg)] border border-[var(--sub-card-chip-border)] text-[11px] text-[var(--sub-card-fg-secondary)] truncate mp-privacy',
+                        'inline-flex items-center h-[18px] px-1.5 rounded-[4px] bg-[var(--sub-card-chip-bg)] border border-[var(--sub-card-chip-border)] text-[11px] text-[var(--sub-card-fg-secondary)] truncate',
                         userNote ? 'max-w-[55%] shrink-0' : 'max-w-full',
                       )}
                     >

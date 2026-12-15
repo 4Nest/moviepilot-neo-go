@@ -11,7 +11,6 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   Skeleton,
-  cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
@@ -73,7 +72,6 @@ function getBrowseItemIdentity(item: BrowseMediaItem | PersonItem, isPerson: boo
  * 1:1 复刻旧版 `PersonCard.vue` 的 2:3 肖像卡片（用于人物搜索结果页）。
  */
 function BrowsePersonCard({ person, fallbackSource }: { person: PersonItem; fallbackSource: MediaBrowseSource }) {
-  const privacyMode = useUIStore(s => s.privacyMode)
   const [imgFailed, setImgFailed] = useState(false)
   const personSource = person.source || fallbackSource
   const targetId = person.id ?? person.name ?? ''
@@ -90,30 +88,30 @@ function BrowsePersonCard({ person, fallbackSource }: { person: PersonItem; fall
         {avatarUrl && !imgFailed ? (
           <img
             src={avatarUrl}
-            alt={privacyMode ? '人物头像' : name}
+            alt={name}
             loading="lazy"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="mp-privacy-media w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
+            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
           />
         ) : (
           <div className="flex flex-col items-center gap-1.5 text-[var(--fg-muted)]">
             <User className="h-9 w-9 opacity-50" />
-            <span className="text-xs font-semibold mp-privacy">{name.slice(0, 2)}</span>
+            <span className="text-xs font-semibold">{name.slice(0, 2)}</span>
           </div>
         )}
       </div>
       <div className="mt-2 px-0.5 text-center">
         <div
-          title={privacyMode ? undefined : name}
-          className="mp-privacy text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
+          title={name}
+          className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
         >
           {name}
         </div>
         {subtitle && (
           <div
-            title={privacyMode ? undefined : subtitle}
-            className="mp-privacy mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
+            title={subtitle}
+            className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
           >
             {subtitle}
           </div>
@@ -279,12 +277,7 @@ export default function MediaBrowsePage() {
               <span>返回推荐</span>
             </Button>
           )}
-          <h1
-            className={cn(
-              'text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate',
-              isMediaSearchRoute && title && 'mp-privacy',
-            )}
-          >
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
             {headingTitle}
           </h1>
           {!listQuery.isLoading && accumulated.length > 0 && (

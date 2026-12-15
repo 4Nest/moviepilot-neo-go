@@ -69,7 +69,7 @@ export function SiteIconBadge({
         onError={() => setImgError(true)}
         className={cn(
           dimClass,
-          'mp-privacy-media object-cover shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
+          'object-cover shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
           className,
         )}
       />

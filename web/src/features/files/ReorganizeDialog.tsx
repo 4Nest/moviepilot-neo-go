@@ -1675,7 +1675,7 @@ export function ReorganizeDialog({
                               decoding="async"
                               referrerPolicy="no-referrer"
                               onError={() => setPosterBroken(true)}
-                              className="w-full h-full object-cover mp-privacy-media"
+                              className="w-full h-full object-cover"
                             />
                           </div>
                         ) : (

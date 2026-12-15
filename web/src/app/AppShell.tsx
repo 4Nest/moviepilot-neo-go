@@ -1526,7 +1526,7 @@ function NotificationPopover({
                           alt={msg.title || ''}
                           loading="lazy"
                           onError={() => setBrokenImages(prev => ({ ...prev, [key]: true }))}
-                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)] mp-privacy-media"
+                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)]"
                         />
                       ) : (
                         <span

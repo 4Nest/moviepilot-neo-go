@@ -1428,13 +1428,23 @@ export default function CloudWorkbenchPage() {
                       </span>
                       {account.vip_level && <Badge tone="info">{account.vip_level}</Badge>}
                     </div>
-                    <div className="text-xs tabular-nums text-[var(--fg-muted)] mp-privacy">
-                      {account.user_id ? `UID ${account.user_id}` : '115 OpenAPI'}
+                    <div className="text-xs tabular-nums text-[var(--fg-muted)] flex items-center gap-1.5 flex-wrap">
+                      {account.user_id ? (
+                        <span className="mp-privacy">UID {account.user_id}</span>
+                      ) : (
+                        <span>115 OpenAPI</span>
+                      )}
                       {(() => {
                         const ts = account.vip_expire
-                        if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+                        if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return null
                         const d = new Date(ts * 1000)
-                        return Number.isNaN(d.getTime()) ? '' : ` · 到期 ${d.toLocaleDateString('zh-CN')}`
+                        if (Number.isNaN(d.getTime())) return null
+                        return (
+                          <>
+                            <span className="opacity-50">·</span>
+                            <span>到期 {d.toLocaleDateString('zh-CN')}</span>
+                          </>
+                        )
                       })()}
                     </div>
                   </div>
@@ -1688,11 +1698,18 @@ export default function CloudWorkbenchPage() {
                             <Badge tone="neutral">未配置</Badge>
                           )}
                         </div>
-                        <div className="text-xs tabular-nums text-[var(--fg-muted)] mp-privacy truncate">
+                        <div className="text-xs tabular-nums text-[var(--fg-muted)] truncate flex items-center gap-1.5">
                           {c139Configured ? (
                             <>
-                              {c139?.phone_masked || c139?.user_name || '139 个人云'}
-                              {c139ExpireStr ? ` · 到期 ${c139ExpireStr}` : ''}
+                              <span className="mp-privacy truncate">
+                                {c139?.phone_masked || c139?.user_name || '139 个人云'}
+                              </span>
+                              {c139ExpireStr && (
+                                <>
+                                  <span className="opacity-50 shrink-0">·</span>
+                                  <span className="shrink-0">到期 {c139ExpireStr}</span>
+                                </>
+                              )}
                             </>
                           ) : (
                             '配置 Authorization 即可启用 139 云盘'

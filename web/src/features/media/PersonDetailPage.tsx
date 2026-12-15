@@ -27,7 +27,6 @@ import {
   resolveMediaRouteId,
 } from '@/features/discover/MediaCard'
 import { SubscribeSeasonDialog } from '@/features/discover/SubscribeSeasonDialog'
-import { useUIStore } from '@/stores/uiStore'
 
 interface ExtendedPersonItem extends PersonItem {
   deathday?: string
@@ -120,7 +119,6 @@ export default function PersonDetailPage() {
   const { id = '' } = useParams()
   const [params] = useSearchParams()
   const navigate = useNavigate()
-  const privacyMode = useUIStore(s => s.privacyMode)
   const [bioExpanded, setBioExpanded] = useState(false)
   const [avatarError, setAvatarError] = useState(false)
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
@@ -258,11 +256,11 @@ export default function PersonDetailPage() {
           {person.profile_path && !avatarError ? (
             <img
               src={person.profile_path}
-              alt={privacyMode ? '人物肖像' : person.name || ''}
+              alt={person.name || ''}
               decoding="async"
               referrerPolicy="no-referrer"
               onError={() => setAvatarError(true)}
-              className="mp-privacy-media w-full h-full object-cover"
+              className="w-full h-full object-cover"
             />
           ) : (
             <User className="h-10 w-10 text-[var(--fg-muted)]" />
@@ -271,7 +269,7 @@ export default function PersonDetailPage() {
 
         <div className="min-w-0 flex-1 space-y-2 text-center md:text-left">
           <div className="flex flex-wrap items-center justify-center md:justify-start gap-2.5">
-            <h1 className="mp-privacy text-[26px] font-bold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
+            <h1 className="text-[26px] font-bold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
               {person.name || decodeURIComponent(id)}
             </h1>
             {person.known_for_department && (
@@ -290,7 +288,7 @@ export default function PersonDetailPage() {
               {person.place_of_birth && (
                 <span className="inline-flex items-center gap-1.5">
                   <MapPin className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <span className="mp-privacy">{person.place_of_birth}</span>
+                  <span>{person.place_of_birth}</span>
                 </span>
               )}
             </div>
@@ -301,7 +299,7 @@ export default function PersonDetailPage() {
               {aliases.slice(0, 8).map(alias => (
                 <span
                   key={alias}
-                  className="mp-privacy inline-flex items-center h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11px] text-[var(--fg-secondary)]"
+                  className="inline-flex items-center h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11px] text-[var(--fg-secondary)]"
                 >
                   {alias}
                 </span>
@@ -318,8 +316,8 @@ export default function PersonDetailPage() {
           <p
             className={
               bioExpanded
-                ? 'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line'
-                : 'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line line-clamp-4'
+                ? 'text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line'
+                : 'text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line line-clamp-4'
             }
           >
             {bio}

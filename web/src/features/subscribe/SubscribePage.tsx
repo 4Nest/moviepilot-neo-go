@@ -971,7 +971,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   src={thumbSrc}
                   alt={sub.name}
                   loading="lazy"
-                  className="w-8 h-12 rounded-[5px] object-cover shrink-0 border border-[var(--border-hairline)] bg-[var(--tile-bg)] mp-privacy-media"
+                  className="w-8 h-12 rounded-[5px] object-cover shrink-0 border border-[var(--border-hairline)] bg-[var(--tile-bg)]"
                 />
               ) : (
                 <div className="w-8 h-12 rounded-[5px] shrink-0 bg-[var(--tile-bg)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--fg-muted)]">
@@ -1109,7 +1109,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             <Badge
               tone="neutral"
               title={`过滤规则组：${groups.join('、')}`}
-              className="max-w-[160px] truncate mp-privacy"
+              className="max-w-[160px] truncate"
             >
               {groups[0]}
               {groups.length > 1 ? ` +${groups.length - 1}` : ''}
@@ -1865,7 +1865,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                           src={item.poster}
                           alt={item.name}
                           loading="lazy"
-                          className="w-9 aspect-[2/3] rounded object-cover shrink-0 border border-[var(--mp-hairline)] mp-privacy-media"
+                          className="w-9 aspect-[2/3] rounded object-cover shrink-0 border border-[var(--mp-hairline)]"
                         />
                       ) : (
                         <div className="w-9 aspect-[2/3] rounded bg-[var(--tile-bg)] flex items-center justify-center shrink-0 text-[var(--fg-muted)]">

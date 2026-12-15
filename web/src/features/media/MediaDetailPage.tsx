@@ -1184,7 +1184,7 @@ export default function MediaDetailPage() {
                 if (rawHeroBackdrop) setBackdropFailed(true)
               }}
               className={cn(
-                'mp-privacy-media w-full h-full object-cover object-center',
+                'w-full h-full object-cover object-center',
                 isPosterBackdropFallback && 'scale-110 blur-2xl opacity-40',
               )}
             />
@@ -1213,11 +1213,11 @@ export default function MediaDetailPage() {
             {posterUrl ? (
               <img
                 src={posterUrl}
-                alt={privacyMode ? '媒体海报' : media.title || ''}
+                alt={media.title || ''}
                 decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setPosterFailed(true)}
-                className="mp-privacy-media w-full h-full object-cover"
+                className="w-full h-full object-cover"
               />
             ) : (
               <div className="w-full h-full flex items-center justify-center opacity-40">
@@ -1274,7 +1274,7 @@ export default function MediaDetailPage() {
 
             {/* 片名 + 年份 */}
             <div className="flex flex-wrap items-baseline justify-center xl:justify-start gap-x-2.5 gap-y-1">
-              <h1 className="mp-privacy text-[23px] sm:text-[27px] font-bold tracking-[-0.02em] leading-tight">
+              <h1 className="text-[23px] sm:text-[27px] font-bold tracking-[-0.02em] leading-tight">
                 {media.title}
               </h1>
               {media.year && (
@@ -1332,7 +1332,7 @@ export default function MediaDetailPage() {
             {(tagline || (media.original_title && media.original_title !== media.title)) && (
               <p
                 className={cn(
-                  'mp-privacy text-[13px] italic',
+                  'text-[13px] italic',
                   hasBackdrop ? 'text-white/70' : 'text-[var(--fg-muted)]',
                 )}
               >
@@ -1449,7 +1449,7 @@ export default function MediaDetailPage() {
               <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] mb-2">剧情简介</h2>
               <p
                 className={cn(
-                  'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)]',
+                  'text-[13.5px] leading-[1.72] text-[var(--fg-secondary)]',
                   isLongOverview && !overviewExpanded && 'line-clamp-4 sm:line-clamp-none',
                 )}
               >
@@ -1481,7 +1481,7 @@ export default function MediaDetailPage() {
                           const hasValidPersonId = isNavigablePersonId(m.id, m.name)
                           if (!hasValidPersonId) {
                             return (
-                              <span key={`${m.name}-${idx}`} className="text-[var(--fg-primary)] mp-privacy">
+                              <span key={`${m.name}-${idx}`} className="text-[var(--fg-primary)]">
                                 {m.name}
                               </span>
                             )
@@ -1492,7 +1492,7 @@ export default function MediaDetailPage() {
                               to={`/person/${encodeURIComponent(String(m.id))}?source=${encodeURIComponent(
                                 media.source || 'tmdb',
                               )}`}
-                              className="hover:text-[var(--accent-text)] transition-colors mp-privacy"
+                              className="hover:text-[var(--accent-text)] transition-colors"
                             >
                               {m.name}
                             </Link>
@@ -1631,7 +1631,7 @@ export default function MediaDetailPage() {
                               <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
                                 S{String(season.season_number).padStart(2, '0')}
                               </span>
-                              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
                                 {season.name}
                               </span>
                               <Badge tone="neutral">{season.episode_count} 集</Badge>
@@ -1683,7 +1683,7 @@ export default function MediaDetailPage() {
                           {isOpen && (
                             <div className="border-t border-[var(--mp-hairline)] px-4 py-3 space-y-2.5">
                               {season.overview && (
-                                <p className="text-xs leading-5 text-[var(--fg-secondary)] mp-privacy">{season.overview}</p>
+                                <p className="text-xs leading-5 text-[var(--fg-secondary)]">{season.overview}</p>
                               )}
                               {epLoading ? (
                                 <div className="flex items-center gap-2 py-4 text-xs text-[var(--fg-muted)]">
@@ -1720,7 +1720,7 @@ export default function MediaDetailPage() {
                                             <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
                                               E{String(ep.episode_number).padStart(2, '0')}
                                             </span>
-                                            <span className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy">
+                                            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
                                               {ep.name || `第 ${ep.episode_number} 集`}
                                             </span>
                                             {epExists && (
@@ -1743,7 +1743,7 @@ export default function MediaDetailPage() {
                                             )}
                                           </div>
                                           {ep.overview && (
-                                            <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2 mp-privacy">
+                                            <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2">
                                               {ep.overview}
                                             </p>
                                           )}
@@ -1751,10 +1751,10 @@ export default function MediaDetailPage() {
                                         {ep.still_path && (
                                           <img
                                             src={ep.still_path}
-                                            alt={privacyMode ? `第 ${ep.episode_number} 集剧照` : ep.name || `E${ep.episode_number}`}
+                                            alt={ep.name || `E${ep.episode_number}`}
                                             loading="lazy"
                                             referrerPolicy="no-referrer"
-                                            className="mp-privacy-media w-full sm:w-[176px] aspect-video rounded-[8px] object-cover bg-[var(--bg-elevated)] shrink-0 border border-[var(--border-hairline)]"
+                                            className="w-full sm:w-[176px] aspect-video rounded-[8px] object-cover bg-[var(--bg-elevated)] shrink-0 border border-[var(--border-hairline)]"
                                           />
                                         )}
                                       </div>
@@ -1813,7 +1813,7 @@ export default function MediaDetailPage() {
                         {row.badge}
                       </span>
                     )}
-                    <span className={cn(row.label === '原名' && 'mp-privacy')}>{row.value}</span>
+                    <span>{row.value}</span>
                   </dd>
                 </div>
               ))}
@@ -1856,30 +1856,30 @@ export default function MediaDetailPage() {
                       {showAvatar ? (
                         <img
                           src={person.profile_path}
-                          alt={privacyMode ? '演职员头像' : person.name || ''}
+                          alt={person.name || ''}
                           loading="lazy"
                           referrerPolicy="no-referrer"
                           onError={() => setFailedCastAvatars(prev => ({ ...prev, [avatarKey]: true }))}
-                          className="mp-privacy-media w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                         />
                       ) : (
                         <div className="flex flex-col items-center gap-1 text-[var(--fg-muted)]">
                           <User className="h-7 w-7 opacity-50" />
-                          <span className="text-xs font-semibold mp-privacy">{(person.name || '?').slice(0, 2)}</span>
+                          <span className="text-xs font-semibold">{(person.name || '?').slice(0, 2)}</span>
                         </div>
                       )}
                     </div>
                     <div className="mt-2 text-center px-1">
                       <div
-                        title={privacyMode ? undefined : person.name}
-                        className="mp-privacy text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
+                        title={person.name}
+                        className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
                       >
                         {person.name}
                       </div>
                       {subText && (
                         <div
-                          title={privacyMode ? undefined : subText}
-                          className="mp-privacy mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
+                          title={subText}
+                          className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
                         >
                           {subText}
                         </div>
