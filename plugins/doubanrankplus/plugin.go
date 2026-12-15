@@ -140,7 +140,7 @@ func (p *DoubanRankPlusPlugin) Manifest() pluginsdk.Manifest {
 		StorageNamespace: pluginID,
 		Name:             pluginName,
 		Version:          pluginVersion,
-		MinCoreVersion:   "2.0.0",
+		MinCoreVersion:   "1.0.0",
 		Description:      "豆瓣热门榜单增强版（Go 原生移植）：支持 8 大热门榜与自定义 RSS 路径/类型分流、评分与年份过滤、豆瓣限流自动降级、Emby 缺季查重与旧 MP 一键迁移。",
 		Author:           "boeto (Go port)",
 		AuthorURL:        "https://github.com/boeto/MoviePilot-Plugins",

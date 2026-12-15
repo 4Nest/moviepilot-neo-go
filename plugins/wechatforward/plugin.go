@@ -158,7 +158,7 @@ func (p *WeChatForwardPlugin) Manifest() pluginsdk.Manifest {
 		StorageNamespace: pluginID,
 		Name:             pluginName,
 		Version:          pluginVersion,
-		MinCoreVersion:   "2.0.0",
+		MinCoreVersion:   "1.0.0",
 		Description:      "微信消息转发（Go 原生移植）：监听系统通知事件，按正则将消息精准转发至多个企业微信应用，支持忽略 userid、特定消息指定用户、自定义额外消息（防重复/订阅查重/订阅完成查历史）及规则推演测试。",
 		Author:           "thsrite (Go port)",
 		AuthorURL:        "https://github.com/thsrite/MoviePilot-Plugins",

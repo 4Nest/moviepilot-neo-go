@@ -4,7 +4,7 @@ id: DoubanRankPlus
 storage_namespace: DoubanRankPlus
 name: 豆瓣榜单Plus
 version: 2.0.0
-min_core_version: 2.0.0
+min_core_version: "1.0.0"
 description: 豆瓣热门榜单增强版（Go 原生移植）：支持 8 大热门榜与自定义 RSS 路径/类型分流、评分与年份过滤、豆瓣限流自动降级与休眠、Emby/本地媒体库缺季查重、全季订阅及从旧 MP 一键迁移配置与历史。
 author: boeto (Go port)
 author_url: https://github.com/boeto/MoviePilot-Plugins

@@ -4,7 +4,7 @@ id: WeChatForward
 storage_namespace: WeChatForward
 name: 微信消息转发
 version: 2.8.0
-min_core_version: 2.0.0
+min_core_version: "1.0.0"
 description: 微信消息转发（Go 原生移植）：监听系统通知事件，按正则将消息精准转发至多个企业微信应用，支持忽略 userid、特定消息指定用户、自定义额外消息（防重复/订阅查重/订阅完成查历史）及规则推演测试。
 author: thsrite (Go port)
 author_url: https://github.com/thsrite/MoviePilot-Plugins
