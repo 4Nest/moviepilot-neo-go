@@ -51,6 +51,7 @@ jobs:
           cd ../../seedcleaner/ui && npm run build
           cd ../../ranksubscribe/ui && npm run build
           cd ../../doubanrankplus/ui && npm run build
+          cd ../../wechatforward/ui && npm run build
 
       - name: Run SDK & Go Tests (-race)
         run: |
