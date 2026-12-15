@@ -1,4 +1,4 @@
-# 03 · STRM 与 Neo-Warp 302 播放
+# STRM 与 Neo-Warp 302 播放
 
 ## 1. 清爽可读的 STRM 路径格式
 
@@ -35,7 +35,7 @@ MoviePilot-Neo-Go 为多云生成零冗余查询参数的清爽 `.strm` 链接�
 
 ## 4. Neo-Warp 302 播放反代（Emby / Jellyfin）
 
-> 架构红线：Neo-Warp 仅反代 **Emby / Jellyfin**，严禁反代 Plex（Plex 仅做精准局部刷新与库查重，如需 Plex 播放 `.strm` 请配合 Cirvel 等专用代理）。
+> 架构红线：Neo-Warp 仅反代 **Emby / Jellyfin**，严禁反代 Plex（Plex 仅做精准局部刷新与库查重，如需 Plex 播放 `.strm` 请配合专用第三方 STRM 代理）。
 
 在 **云盘与 STRM → 302 反代** 配置上游 Emby/Jellyfin 地址与反代端口（例如 `:8091`）：
 - **两级预热**：支持详情页 T-3s 预热当前片源直链、播放尾声 T-180s 预热下一集直链；同时兼容 115 多端分身模式按设备分桶命中缓存，避免重复请求。

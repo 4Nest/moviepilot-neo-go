@@ -51,7 +51,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     && mkdir -p /out/plugins-builtin/RankSubscribe/ui && cp -R plugins/ranksubscribe/ui/dist /out/plugins-builtin/RankSubscribe/ui/ \
     && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/RankSubscribe/.builtin-rev
 
-# ==================== Stage 3: Unraid 兼容精简运行镜像 ====================
+# ==================== Stage 3: 精简运行镜像 ====================
 FROM alpine:3.21
 
 RUN apk add --no-cache \
@@ -77,11 +77,11 @@ WORKDIR /app
 COPY --from=go-builder /out/mp-neo /app/mp-neo
 COPY --from=go-builder /out/plugins-builtin /app/plugins-builtin
 
-# Unraid 兼容入口脚本：
-# 1. 自动清理旧 Python 模板残留的无效 LD_PRELOAD（如 libjemalloc.so）；
-# 2. 兼容老模板 NGINX_PORT（如 Unraid host 模式 NGINX_PORT=4500 / PORT=4501 时优先监听 NGINX_PORT）；
+# 容器入口脚本：
+# 1. 自动清理旧模板残留的无效 LD_PRELOAD（如 libjemalloc.so）；
+# 2. 兼容 MP_NEO_PORT / NGINX_PORT / PORT 端口配置；
 # 3. 内置官方插件按版本自动同步二进制/清单/UI（不覆盖插件数据）；
-# 4. 轻量 PUID/PGID 权限修正（避免对数 GB 旧配置缓存全量 chown -R 拖慢启动）与 PID 1 信号直传。
+# 4. 轻量 PUID/PGID 权限修正与 PID 1 信号直传。
 RUN cat <<'EOF' > /entrypoint.sh && chmod +x /entrypoint.sh
 #!/bin/sh
 set -e

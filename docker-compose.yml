@@ -4,12 +4,12 @@ services:
     container_name: moviepilot-neo
     hostname: moviepilot-neo
     restart: unless-stopped
-    # 如需 Neo-Warp 302 反代与 Emby/Plex 同机局域网直通，推荐使用 network_mode: host；
-    # 若使用 bridge 模式，可注释掉 network_mode 并取消下方 ports 注释。
+    # 需与同机媒体服局域网直通时推荐使用 host 网络；
+    # 若偏好桥接模式，注释 network_mode 并取消下方 ports 注释。
     network_mode: host
     # ports:
     #   - "3000:3000"   # Web UI 与 API 主端口
-    #   - "8091:8091"   # Neo-Warp 302 直链播放反代端口（可在界面自定义）
+    #   - "8091:8091"   # Neo-Warp 302 播放反代端口（可在界面自定义）
     volumes:
       - ./config:/config
       - /path/to/downloads:/downloads
@@ -22,18 +22,15 @@ services:
       PORT: "3000"
       CONFIG_DIR: /config
       SUPERUSER: admin
-      # 首次启动留空将自动生成随机强密码并写入 /config/.initial_admin_password
+      # 首次启动留空将生成随机强密码并写入 /config/.initial_admin_password
       # SUPERUSER_PASSWORD: ""
-      # 强烈建议配置固定 32+ 字节随机串，防止容器重建后登录态与 STRM /redirect HMAC 签名失效
+      # 强烈建议固定为 32+ 字节随机串，避免重建容器后登录态与 STRM /redirect HMAC 签名失效
       SECRET_KEY: "replace-with-a-long-random-secret-key"
-      # 外部自动化、Emby Webhook 同步删除、插件/脚本调用 API 所需密钥（留空则 Webhook 默认拒绝 401）
+      # 外部自动化、Webhook 同步删除与脚本调用所需密钥（留空时 Webhook 默认返回 401）
       API_TOKEN: "replace-with-a-random-api-token"
-      # 内存软上限（Go runtime 垃圾回收目标，轻量机器可设 256MiB~512MiB）
       GOMEMLIMIT: 384MiB
 
-      # ==================== 数据库配置 ====================
-      # 默认使用内置 SQLite（WAL 模式，零外部依赖）；
-      # 大体量 STRM 库（万级以上）推荐取消下方 PostgreSQL 17 注释。
+      # 默认内置 SQLite（WAL 模式，零外部依赖）；万级以上 STRM 库推荐切换 PostgreSQL 17
       DB_TYPE: sqlite
       DB_WAL_ENABLE: "true"
       # DB_TYPE: postgresql
@@ -44,7 +41,7 @@ services:
       # DB_POSTGRESQL_PASSWORD: replace-with-strong-password
       # DB_POSTGRESQL_SSLMODE: disable
 
-      # 可选：允许跨域访问的来源白名单（逗号分隔，默认仅同源）
+      # 可选：跨域来源白名单（逗号分隔，默认仅同源）
       # CORS_ALLOW_ORIGINS: ""
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${PORT:-3000}/healthz >/dev/null 2>&1 || exit 1"]
@@ -53,8 +50,7 @@ services:
       retries: 3
       start_period: 10s
 
-  # ==================== 可选：PostgreSQL 17 生产数据库 ====================
-  # 取消以下注释并将上方 DB_TYPE 设为 postgresql 即可启用
+  # 可选：PostgreSQL 17 生产数据库（取消注释并将上方 DB_TYPE 改为 postgresql）
   # postgres:
   #   image: postgres:17-alpine
   #   container_name: moviepilot-postgres
