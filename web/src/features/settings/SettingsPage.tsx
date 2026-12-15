@@ -4132,7 +4132,7 @@ export default function SettingsPage() {
                 ) : undefined
               }
             >
-              <ProgressiveGrid minItemWidth={240} gap={12}>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                 {notifications.map((ch, idx) => (
                   <NotificationChannelCard
                     key={notificationStableKeys[idx]}
@@ -4167,7 +4167,7 @@ export default function SettingsPage() {
                     }
                   />
                 )}
-              </ProgressiveGrid>
+              </div>
             </SettingSectionCard>
 
             <SettingSectionCard

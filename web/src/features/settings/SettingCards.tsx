@@ -795,23 +795,23 @@ export function NotificationChannelCard({
 
             <div className="flex items-center gap-0.5 shrink-0">
               <CardMoveActions label={`通知渠道 ${channel.name}`} dragProps={dragProps} />
-              <CardIconAction title="发送测试消息" loading={testing} alwaysVisible onClick={onTest}>
-                <Send className="h-3.5 w-3.5" />
-              </CardIconAction>
               <CardIconAction title="删除通知渠道" danger onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
+              </CardIconAction>
+              <CardIconAction title="发送测试消息" loading={testing} alwaysVisible onClick={onTest}>
+                <Send className="h-3.5 w-3.5" />
               </CardIconAction>
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] min-w-0">
-            <span>{meta.label}</span>
-            <span>·</span>
-            <span>{enabled ? '已启用' : '未启用'}</span>
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] min-w-0 whitespace-nowrap overflow-hidden">
+            <span className="shrink-0">{meta.label}</span>
+            <span className="opacity-45 shrink-0">·</span>
+            <span className="shrink-0">{enabled ? '已启用' : '未启用'}</span>
             {typeKey === 'telegram' && channel.config?.TELEGRAM_RICH_MESSAGE !== false && (
               <>
-                <span>·</span>
-                <span className="text-[var(--accent-text)]">Rich HTML</span>
+                <span className="opacity-45 shrink-0">·</span>
+                <span className="text-[var(--accent-text)] font-medium shrink-0">Rich HTML</span>
               </>
             )}
           </div>
