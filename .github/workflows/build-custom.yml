@@ -51,7 +51,6 @@ jobs:
       packages: write
     outputs:
       version: ${{ steps.identity.outputs.version }}
-      docker_hub_image: ${{ steps.dockerhub.outputs.docker_hub_image }}
       docker_hub_enabled: ${{ steps.dockerhub.outputs.enabled }}
     steps:
       - name: Checkout
@@ -187,7 +186,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          DOCKER_HUB_IMAGE: ${{ needs.build.outputs.docker_hub_image }}
+          DOCKER_HUB_IMAGE: 4nest/moviepilot-neo-go
         run: |
           notes_path="$RUNNER_TEMP/telegram-release-notes.md"
           if [[ -s ".github/release-notes/${RELEASE_VERSION}.md" ]]; then
