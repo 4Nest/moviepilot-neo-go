@@ -1,7 +1,8 @@
 <div align="center">
-  <img src="web/public/icons/logo.png" width="88" height="88" alt="MoviePilot-Neo-Go" />
+  <br />
+  <img src="web/public/icons/logo.png" width="92" height="92" alt="MoviePilot-Neo-Go" />
   <h1>MoviePilot-Neo-Go</h1>
-  <p>单静态 Go + React 19 自托管媒体库自动化与多云 302 播放引擎</p>
+  <p>安静、轻量的单静态 Go + React 19 自托管影音自动化与多云 302 工作台</p>
   <p>
     <a href="https://github.com/4Nest/moviepilot-neo-go/releases"><img src="https://img.shields.io/github/v/release/4Nest/moviepilot-neo-go?style=flat-square&color=6C5AE0" alt="Release" /></a>
     <a href="https://hub.docker.com/r/4nest/moviepilot-neo-go"><img src="https://img.shields.io/docker/pulls/4nest/moviepilot-neo-go?style=flat-square&color=2B3137&label=Docker%20Hub" alt="Docker Hub" /></a>
@@ -11,48 +12,42 @@
   </p>
 </div>
 
----
+<br />
 
-**MoviePilot-Neo-Go** 是一个以 **Go 1.27** 与 **React 19** 从零实现的轻量级媒体自动化工作台。整个应用打包为单一静态可执行文件，无外部运行时依赖，低内存秒级启动，将订阅洗版、下载整理、多云存储管理、STRM 生成与 302 直链播放统一收口。
+**MoviePilot-Neo-Go** 将自托管影音库的整条链路——**找片发现、7 天播出日历、订阅与洗版、下载整理、多云 STRM 入库、302 直链播放与日志排障**——收口进一个零 Python 依赖的单静态二进制与统一 Web / PWA 工作台中。单容器秒级启动，桌面端高密度运维与手机端随时追更兼得。
 
-更新与版本公告频道：[`@MoviePilot_NEO`](https://t.me/MoviePilot_NEO)
+版本发布与更新通知：[`@MoviePilot_NEO`](https://t.me/MoviePilot_NEO)
 
-## 核心特点
+## 核心能力
 
-- **轻量单二进制**：内嵌 Web 控制台，提供 `linux/amd64` 与 `linux/arm64` 双架构容器镜像，支持内置 SQLite（WAL）与外部 PostgreSQL 17。
-- **精准识别与洗版**：自研 NeoLex 词法解析与多源元数据聚合，支持 `category.yaml` 二级分类、多版本订阅隔离、媒体库查重与自动洗版替旧。
-- **多云原生与 302 秒播**：原生集成 **115 网盘**（OpenAPI + Cookie 双通道、`/TempStream` 多端并发直链）与 **中国移动云盘（`u139`）**，配合清爽可读 STRM、5ms MediaInfo 预探测与内置 Neo-Warp 302 反代。
-- **隔离插件与 MCP 服务**：基于独立子进程与 Unix Socket 实现插件权限隔离，内置 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager` 三款官方插件，并原生开放 `/api/v1/mcp` 供外部 AI 客户端调用。
+- **一体化单二进制工作台**：Go 1.27（`CGO_ENABLED=0`）内嵌 React 19 + Tailwind v4 前端，提供 `linux/amd64` / `linux/arm64` 镜像；原生支持 SQLite（WAL）与 PostgreSQL 17，配备可自由拖拽/显隐的 12 列 Bento 仪表板与移动端 PWA。
+- **可解释的识别、订阅与洗版**：自研 NeoLex 词法解析与四源元数据聚合（TMDB / 豆瓣 / Bangumi / AniList）；支持 `category.yaml` 二级分类、多版本订阅隔离、媒体库查重防重、洗版自动替旧，以及每轮可追溯的**决策记录**。
+- **多云原生存取（115 & 移动云盘）**：原生打通 **115 网盘**（OpenAPI + Cookie 双通道、CloudGuard 阶梯冷却、`/TempStream` 多端并发播放、LifeEvent 增量同步）与 **中国移动云盘（`u139`）**（新旧个人云、SHA256 秒传、15 天令牌自动续期、回收站安全删）。
+- **清爽 STRM 与 Neo-Warp 302 秒播**：生成零冗余参数的清爽 `.strm` 尾段路径（HMAC-SHA256 验签），本地伴生字幕无损跟随，入库 5ms MediaInfo 预探测，内置 Emby / Jellyfin 302 反代与两级预热，联动 Emby / Jellyfin / Plex 局部刷新与同步删片。
+- **工作流、插件隔离与 MCP**：内置拖拽式可视化工作流、独立子进程 + Unix Socket 权限隔离插件生态（开箱内置 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager`），提供个人密钥细粒度授权的 `/api/v1/mcp` 接入，以及 Passkey / TOTP、多作用域实时日志与全站一键隐私模糊。
 
-## 快速上手
+## 快速开始
 
-提供 Docker Hub 与 GHCR 双源同步镜像：
+双源同步镜像（内容完全一致，按网络环境任选）：
 
-- `4nest/moviepilot-neo-go:latest`
-- `ghcr.io/4nest/moviepilot-neo-go:latest`
-
-使用根目录 [`docker-compose.yml`](docker-compose.yml) 启动：
+- Docker Hub：`4nest/moviepilot-neo-go:latest`
+- GHCR：`ghcr.io/4nest/moviepilot-neo-go:latest`
 
 ```bash
 mkdir -p moviepilot-neo-go && cd moviepilot-neo-go
 curl -fsSLO https://raw.githubusercontent.com/4Nest/moviepilot-neo-go/main/docker-compose.yml
+# 按需修改 docker-compose.yml 中的目录挂载、SECRET_KEY 与 API_TOKEN
 docker compose up -d
 ```
 
-服务就绪后访问 `http://<server-ip>:3000`，初始超管为 `admin`（未预设 `SUPERUSER_PASSWORD` 时自动生成随机密码并记录于 `/config/.initial_admin_password`）。
-
-## 使用文档
-
-- [文档总览](docs/wiki/Home.md) · [部署与数据库选型](docs/wiki/01-Quick-Start.md) · [115 与移动云盘指南](docs/wiki/02-Cloud-Storage-115-and-139.md)
-- [STRM 与 Neo-Warp 302](docs/wiki/03-STRM-and-Neo-Warp-302.md) · [订阅、分类与整理](docs/wiki/04-Subscribe-and-Transfer.md) · [插件与 MCP 接入](docs/wiki/05-Plugins-and-MCP.md)
-- [安全与运维排障](docs/wiki/06-Security-and-Operations.md) · [插件开发者规范](docs/plugin-sdk/PLUGIN_SDK_SPEC.md)
+启动后访问 `http://<server-ip>:3000`，默认超管为 `admin`；若未配置 `SUPERUSER_PASSWORD`，首次启动会自动生成随机强密码并写入 `/config/.initial_admin_password`。
 
 ## AI 迁移助手
 
-如果你希望从既有 MoviePilot v2 或旧 Python 实例无损切换至 Go 版（21 张核心数据表与 `app.env` 均保持兼容），可将下方 Prompt 交给支持终端或文件操作的 AI 助手（Claude Code、Codex、Cursor 等），先盘点确认再自动执行备份与迁移：
+从既有 MoviePilot v2 或旧 Python 实例迁移时，21 张核心数据表（SQLite / PostgreSQL 17）与 `app.env` 均保持原生兼容，可随时无损回滚。将下方 Prompt 交给具备终端或文件读写能力的 AI 助手（Claude Code、Codex、Cursor 等），先核对盘点清单再自动执行切换：
 
 <details>
-<summary>展开复制迁移 Prompt</summary>
+<summary>展开复制 AI 迁移 Prompt</summary>
 
 ```markdown
 你是一名严谨的自托管运维与容器迁移工程师。请帮我将现有的 MoviePilot（v2 或旧 Python 版）安全、无损迁移到单静态 Go 重写版 **MoviePilot-Neo-Go**（https://github.com/4Nest/moviepilot-neo-go）。
@@ -90,17 +85,26 @@ docker compose up -d
 
 </details>
 
-## 本地构建
+## 文档与开发
 
-依赖 Go `1.27+`、Node.js `22+` 与 pnpm `10+`：
+- **使用手册**：[文档总览](docs/wiki/Home.md) · [部署与数据库](docs/wiki/01-Quick-Start.md) · [115 & 移动云盘](docs/wiki/02-Cloud-Storage-115-and-139.md) · [STRM 与 302 反代](docs/wiki/03-STRM-and-Neo-Warp-302.md) · [订阅与整理](docs/wiki/04-Subscribe-and-Transfer.md) · [插件与 MCP](docs/wiki/05-Plugins-and-MCP.md) · [安全与排障](docs/wiki/06-Security-and-Operations.md)
+- **扩展开发**：[插件开发者规范](docs/plugin-sdk/PLUGIN_SDK_SPEC.md) · [设计系统 `DESIGN.md`](DESIGN.md)
+
+<details>
+<summary>本地从源码构建与验证命令（Go 1.27+ / Node 22+ / pnpm 10+）</summary>
 
 ```bash
 cd web && pnpm install --frozen-lockfile && pnpm build
 for p in embyusermanager seedcleaner ranksubscribe; do (cd ../plugins/$p/ui && npm run build); done
 cd .. && make build-all
 CGO_ENABLED=0 go vet ./... && go test -race -count=1 ./...
+CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate
 ```
 
-## 开源协议与说明
+</details>
 
-本项目以 [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.html) 协议免费开源，面向个人技术研究与合规自托管影音库整理使用，不提供任何收费服务。请严格遵守当地法律法规与第三方平台服务条款，低调使用，勿作商业或不当传播。
+---
+
+<div align="center">
+  <sub>基于 <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0</a> 免费开源 · 仅限个人合法自托管学习与整理使用，请遵守当地法律法规与平台条款</sub>
+</div>
