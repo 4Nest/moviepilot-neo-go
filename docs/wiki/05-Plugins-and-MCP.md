@@ -1,0 +1,28 @@
+# 05 · 插件生态与 MCP 接入
+
+## 1. 开放插件生态 v2 安全模型
+
+每个插件以独立进程运行，通过宿主分配的 Unix Domain Socket（UDS）与宿主通信：
+- **权限显式审批**：插件必须在 `manifest.yaml` 声明所需权限（如 `subscribe:write`、`downloader:write`、`mediaserver:read`），安装或升级新增敏感权限时需管理员审批授权。
+- **分级超时**：常规插件动作超时 60s，长耗时动作（`/run`、`/dry-run`、`/scan`、`/sync` 等）与定时任务放宽至 10 分钟，Hook 同步拦截限定 800ms 防阻塞主链。
+- **UI 沙箱**：插件前端为标准 ESM 模块，复用主站 Design System 与共享 Tailwind CSS，内置 URL 与 CSP 校验，并在主站设置页清晰区分「进程运行状态」与「插件业务开关」。
+
+## 2. 内置官方插件
+
+| 插件 | 核心功能 | 关键安全护栏 |
+| --- | --- | --- |
+| **RankSubscribe**（榜单自动订阅） | 支持豆瓣、TMDB、Bangumi 等多源榜单按定时 Cron 自动筛选并建订 | 媒体库核验 **Fail-Closed**（媒体服不可用立即整轮熔断 0 误下单）、跳过部分已入库剧集、单轮新增上限、零下单 **核验试跑（Dry-Run）** |
+| **SeedCleaner**（自动删种） | 按做种时长、分享率、标签、红种 Tracker 错误（含 qB 5.x API Key）与磁盘低水位自动清理下载器种子 | **多云上云安全锁**（强校验 `u115` / `u139` 已上云实证，未上云本地文件绝不误删）、Dry-Run 预览 |
+| **EmbyUserManager**（Emby 用户管理） | 统一管理 Emby 成员账号、过期自动禁用、媒体库权限控制与普通用户求片审批 | 审批并发锁、同步拦截普通用户求片、超管自动豁免 |
+
+如需开发第三方插件，请参阅仓库内完整规范 [`docs/plugin-sdk/PLUGIN_SDK_SPEC.md`](../plugin-sdk/PLUGIN_SDK_SPEC.md) 及脚手架 `docs/plugin-sdk/templates/hyrule-starter/`。
+
+## 3. MCP 服务端接入（`/api/v1/mcp`）
+
+MoviePilot-Neo-Go 内置标准 Streamable HTTP MCP 服务端，可供支持 MCP 的 AI 客户端直接查询媒体库、搜索资源或管理订阅：
+
+1. 进入 **个人资料（Profile）→ MCP 个人密钥**，创建一枚以 `mpm_` 开头的个人密钥并按需勾选权限（`read` / `subscribe` / `download` / `admin`）。
+2. 在你的 MCP 客户端中配置端点：
+   - **URL**：`http://<host>:<port>/api/v1/mcp`
+   - **Header**：`Authorization: Bearer mpm_<your_key>`（亦兼容 `X-API-KEY`）
+3. 所有 MCP 调用均遵循与 Web 用户一致的归属隔离与权限边界（例如普通用户密钥不可操作他人订阅）。

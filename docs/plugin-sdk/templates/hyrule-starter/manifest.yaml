@@ -11,7 +11,7 @@ author_url: https://github.com/4Nest/moviepilot-neo-go
 label: 字幕工具,参考模板
 order: 90
 auth_level: 2
-min_core_version: v2.0.0
+min_core_version: v1.0.0
 permissions:
   - kv:read
   - kv:write

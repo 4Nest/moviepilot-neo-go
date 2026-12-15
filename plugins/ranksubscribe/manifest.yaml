@@ -4,7 +4,7 @@ id: RankSubscribe
 storage_namespace: RankSubscribe
 name: 榜单自动订阅助手
 version: 1.0.0
-min_core_version: "2.0.0"
+min_core_version: "1.0.0"
 description: 融合豆瓣、猫眼、Bangumi、Mikan、Netflix、AniList 与自定义 RSS 七大影视动漫榜单，提供独立 Cron 调度、防限流保护、严格季号与全季订阅、两级规则覆写、四重查重、黑名单与可视化工作台。
 author: 4Nest
 author_url: https://github.com/4Nest

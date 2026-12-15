@@ -1,7 +1,7 @@
 SHELL := /bin/zsh
 APP_NAME := mp-neo
 MODULE := github.com/4Nest/moviepilot-neo-go
-VERSION ?= v2.0.0-go
+VERSION ?= v1.0.0
 BUILD_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w \

@@ -4,7 +4,7 @@ id: SeedCleaner
 storage_namespace: SeedCleaner
 name: 保种删种管家
 version: 2.0.0
-min_core_version: 2.0.0
+min_core_version: 1.0.0
 description: 多维条件与 10 维正则清理规则、已上 115 云端安全锁、Dry-Run 模拟预演与磁盘低水位贪心应急保盘，支持 qBittorrent 与 Transmission。
 author: 4Nest
 author_url: https://github.com/4Nest

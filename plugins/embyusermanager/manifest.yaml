@@ -4,7 +4,7 @@ id: EmbyUserManager
 storage_namespace: EmbyUserManager
 name: Emby用户管理
 version: 2.0.0
-min_core_version: 2.0.0
+min_core_version: 1.0.0
 description: 多实例 Emby 用户与 Policy CRUD、复制模板建号、改名全表级联迁移、登录准入黑白名单与 Telegram 三按钮订阅审批闭环。
 author: 4Nest
 author_url: https://github.com/4Nest
