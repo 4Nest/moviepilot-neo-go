@@ -871,15 +871,15 @@ export function Cloud115Widget({
                 <Cloud className="h-4 w-4" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
-                    {cloud139?.phone_masked || cloud139?.user_name || '移动云盘'}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate px-1 -mx-1 py-0.5 -my-0.5">
+                    <span className="mp-privacy">{cloud139?.phone_masked || cloud139?.user_name || '移动云盘'}</span>
                   </span>
                   <Badge tone="info">{c139ModeLabel}</Badge>
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums flex items-center gap-1.5 flex-wrap">
                   {c139ExpireText && <span className="mp-privacy">至 {c139ExpireText}</span>}
-                  {c139ExpireText && c139Days > 0 ? ' · ' : ''}
+                  {c139ExpireText && c139Days > 0 && <span className="opacity-50">·</span>}
                   {c139Days > 0 && <span>令牌剩余 {c139Days} 天</span>}
                   {!c139ExpireText && c139Days <= 0 && '已授权连接'}
                 </div>
@@ -983,17 +983,22 @@ export function Cloud115Widget({
                 )}
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
-                    {effectiveAccount?.user_name || '115 账号'}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate px-1 -mx-1 py-0.5 -my-0.5">
+                    <span className="mp-privacy">{effectiveAccount?.user_name || '115 账号'}</span>
                   </span>
                   {effectiveAccount?.vip_level && <Badge tone="info">{effectiveAccount.vip_level}</Badge>}
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
-                  {effectiveAccount?.user_id && <span className="mp-privacy">UID {effectiveAccount.user_id}</span>}
-                  {effectiveAccount?.user_id && expireText ? ' · ' : ''}
-                  {expireText && <span className="mp-privacy">至 {expireText}</span>}
-                  {!effectiveAccount?.user_id && !expireText && '已授权连接'}
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums">
+                  {effectiveAccount?.user_id || expireText ? (
+                    <span className="mp-privacy inline-block max-w-full truncate px-1 -mx-1 py-0.5 -my-0.5">
+                      {[effectiveAccount?.user_id && `UID ${effectiveAccount.user_id}`, expireText && `至 ${expireText}`]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  ) : (
+                    '已授权连接'
+                  )}
                 </div>
               </div>
             </div>
