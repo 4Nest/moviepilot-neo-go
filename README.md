@@ -1,35 +1,37 @@
 <div align="center">
   <img src="web/public/icons/logo.png" width="88" height="88" alt="MoviePilot-Neo-Go" />
   <h1>MoviePilot-Neo-Go</h1>
+  <p>单静态 Go + React 19 自托管媒体库自动化与多云 302 播放引擎</p>
   <p>
     <a href="https://github.com/4Nest/moviepilot-neo-go/releases"><img src="https://img.shields.io/github/v/release/4Nest/moviepilot-neo-go?style=flat-square&color=6C5AE0" alt="Release" /></a>
-    <a href="https://github.com/4Nest/moviepilot-neo-go/stargazers"><img src="https://img.shields.io/github/stars/4Nest/moviepilot-neo-go?style=flat-square&color=2B3137" alt="Stars" /></a>
-    <a href="https://hub.docker.com/r/4nest/moviepilot-neo-go"><img src="https://img.shields.io/docker/pulls/4nest/moviepilot-neo-go?style=flat-square&color=2B3137&label=Docker%20Pulls" alt="Docker Pulls" /></a>
+    <a href="https://hub.docker.com/r/4nest/moviepilot-neo-go"><img src="https://img.shields.io/docker/pulls/4nest/moviepilot-neo-go?style=flat-square&color=2B3137&label=Docker%20Hub" alt="Docker Hub" /></a>
     <a href="https://github.com/4Nest/moviepilot-neo-go/pkgs/container/moviepilot-neo-go"><img src="https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2B3137?style=flat-square" alt="GHCR" /></a>
     <a href="https://t.me/MoviePilot_NEO"><img src="https://img.shields.io/badge/Telegram-%40MoviePilot__NEO-2B3137?style=flat-square" alt="Telegram" /></a>
     <img src="https://img.shields.io/badge/License-GPL--3.0-2B3137?style=flat-square" alt="GPL-3.0" />
   </p>
 </div>
 
-面向自托管影音库的单静态 Go + React 19 媒体自动化管理系统，零 Python 运行时依赖，聚焦轻量部署、多云原生存取与极速 302 播放。
+---
 
-> **仅用于学习交流使用，请勿在任何国内平台宣传该项目！**
+**MoviePilot-Neo-Go** 是一个以 **Go 1.27** 与 **React 19** 从零实现的轻量级媒体自动化工作台。整个应用打包为单一静态可执行文件，无外部运行时依赖，低内存秒级启动，将订阅洗版、下载整理、多云存储管理、STRM 生成与 302 直链播放统一收口。
 
-发布频道：https://t.me/MoviePilot_NEO
+更新与版本公告频道：[`@MoviePilot_NEO`](https://t.me/MoviePilot_NEO)
 
-## 主要特性
+## 核心特点
 
-- **单静态二进制**：基于 Go 1.27（`CGO_ENABLED=0`）与 React 19 构建，内嵌前端，支持 `linux/amd64` / `linux/arm64` 及 SQLite（WAL）/ PostgreSQL 17。
-- **全流程自动化**：覆盖识别（NeoLex + 四源元数据聚合）、订阅洗版、下载整理、`category.yaml` 二级分类、媒体库刷新与消息通知。
-- **多云原生与 302 播放**：原生支持 **115 网盘**（OpenAPI + Cookie 双通道、`/TempStream` 多端并发）与 **中国移动云盘（`u139`）**，内置清爽 STRM、5ms MediaInfo 预探测与 Neo-Warp 302 反代。
-- **开放插件生态与 MCP**：采用独立子进程 + Unix Socket 权限隔离，内置 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager` 三款官方插件，支持 `/api/v1/mcp` 接入外部智能体。
+- **轻量单二进制**：内嵌 Web 控制台，提供 `linux/amd64` 与 `linux/arm64` 双架构容器镜像，支持内置 SQLite（WAL）与外部 PostgreSQL 17。
+- **精准识别与洗版**：自研 NeoLex 词法解析与多源元数据聚合，支持 `category.yaml` 二级分类、多版本订阅隔离、媒体库查重与自动洗版替旧。
+- **多云原生与 302 秒播**：原生集成 **115 网盘**（OpenAPI + Cookie 双通道、`/TempStream` 多端并发直链）与 **中国移动云盘（`u139`）**，配合清爽可读 STRM、5ms MediaInfo 预探测与内置 Neo-Warp 302 反代。
+- **隔离插件与 MCP 服务**：基于独立子进程与 Unix Socket 实现插件权限隔离，内置 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager` 三款官方插件，并原生开放 `/api/v1/mcp` 供外部 AI 客户端调用。
 
-## 安装使用
+## 快速上手
 
-推荐使用 Docker Compose 部署，支持双镜像源同步拉取：
+提供 Docker Hub 与 GHCR 双源同步镜像：
 
-- Docker Hub：`4nest/moviepilot-neo-go:latest`
-- GHCR：`ghcr.io/4nest/moviepilot-neo-go:latest`
+- `4nest/moviepilot-neo-go:latest`
+- `ghcr.io/4nest/moviepilot-neo-go:latest`
+
+使用根目录 [`docker-compose.yml`](docker-compose.yml) 启动：
 
 ```bash
 mkdir -p moviepilot-neo-go && cd moviepilot-neo-go
@@ -37,22 +39,20 @@ curl -fsSLO https://raw.githubusercontent.com/4Nest/moviepilot-neo-go/main/docke
 docker compose up -d
 ```
 
-启动后访问 `http://<server-ip>:3000`，默认账号 `admin`（未配置 `SUPERUSER_PASSWORD` 时将自动生成随机密码并写入 `/config/.initial_admin_password`）。详细部署、环境变量、多云与运维说明见文档：
+服务就绪后访问 `http://<server-ip>:3000`，初始超管为 `admin`（未预设 `SUPERUSER_PASSWORD` 时自动生成随机密码并记录于 `/config/.initial_admin_password`）。
 
-- 完整文档索引：[docs/wiki/Home.md](docs/wiki/Home.md)
-- 快速部署与 PostgreSQL 17：[docs/wiki/01-Quick-Start.md](docs/wiki/01-Quick-Start.md)
-- 多云存储指南（115 & 移动云盘）：[docs/wiki/02-Cloud-Storage-115-and-139.md](docs/wiki/02-Cloud-Storage-115-and-139.md)
-- STRM 与 Neo-Warp 302 播放：[docs/wiki/03-STRM-and-Neo-Warp-302.md](docs/wiki/03-STRM-and-Neo-Warp-302.md)
-- 订阅、分类与自动整理：[docs/wiki/04-Subscribe-and-Transfer.md](docs/wiki/04-Subscribe-and-Transfer.md)
-- 插件生态与 MCP 接入：[docs/wiki/05-Plugins-and-MCP.md](docs/wiki/05-Plugins-and-MCP.md)
-- 安全护栏与运维排障：[docs/wiki/06-Security-and-Operations.md](docs/wiki/06-Security-and-Operations.md)
+## 使用文档
 
-## AI 一键迁移
+- [文档总览](docs/wiki/Home.md) · [部署与数据库选型](docs/wiki/01-Quick-Start.md) · [115 与移动云盘指南](docs/wiki/02-Cloud-Storage-115-and-139.md)
+- [STRM 与 Neo-Warp 302](docs/wiki/03-STRM-and-Neo-Warp-302.md) · [订阅、分类与整理](docs/wiki/04-Subscribe-and-Transfer.md) · [插件与 MCP 接入](docs/wiki/05-Plugins-and-MCP.md)
+- [安全与运维排障](docs/wiki/06-Security-and-Operations.md) · [插件开发者规范](docs/plugin-sdk/PLUGIN_SDK_SPEC.md)
 
-如当前正在使用 **MoviePilot v2** 或 **旧版 Python MoviePilot-Neo**，数据库 21 张核心表与 `app.env` 均原生兼容。将下方 Prompt 发给你的 AI 助手（Claude Code、Codex、Cursor 等），按盘点结果确认后即可完成备份、字段清理与无损迁移：
+## AI 迁移助手
+
+如果你希望从既有 MoviePilot v2 或旧 Python 实例无损切换至 Go 版（21 张核心数据表与 `app.env` 均保持兼容），可将下方 Prompt 交给支持终端或文件操作的 AI 助手（Claude Code、Codex、Cursor 等），先盘点确认再自动执行备份与迁移：
 
 <details>
-<summary>展开并复制 AI 迁移 Prompt</summary>
+<summary>展开复制迁移 Prompt</summary>
 
 ```markdown
 你是一名严谨的自托管运维与容器迁移工程师。请帮我将现有的 MoviePilot（v2 或旧 Python 版）安全、无损迁移到单静态 Go 重写版 **MoviePilot-Neo-Go**（https://github.com/4Nest/moviepilot-neo-go）。
@@ -90,9 +90,9 @@ docker compose up -d
 
 </details>
 
-## 参与开发
+## 本地构建
 
-前置环境：Go `1.27+`、Node.js `22+`、pnpm `10+`。插件开发请先阅读 [插件开发者规范](docs/plugin-sdk/PLUGIN_SDK_SPEC.md)。
+依赖 Go `1.27+`、Node.js `22+` 与 pnpm `10+`：
 
 ```bash
 cd web && pnpm install --frozen-lockfile && pnpm build
@@ -101,12 +101,6 @@ cd .. && make build-all
 CGO_ENABLED=0 go vet ./... && go test -race -count=1 ./...
 ```
 
-## 致谢
+## 开源协议与说明
 
-- 灵感与部分生态契约参考自 [MoviePilot](https://github.com/jxxghp/MoviePilot)
-
-## 免责申明
-
-- 本软件仅供学习交流使用，任何人不得将本软件用于商业用途，任何人不得将本软件用于违法犯罪活动，软件对用户行为不知情，一切责任由使用者承担。
-- 本软件基于 [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html) 开源，基于开源代码进行修改并传播造成责任事件的，需由代码修改发布者承担全部责任。
-- 本项目不接受捐赠，软件本身不收费也不提供任何收费相关服务，请仔细辨别避免误导。
+本项目以 [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.html) 协议免费开源，面向个人技术研究与合规自托管影音库整理使用，不提供任何收费服务。请严格遵守当地法律法规与第三方平台服务条款，低调使用，勿作商业或不当传播。
