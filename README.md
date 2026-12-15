@@ -2,20 +2,19 @@
   <img src="web/public/icons/logo.png" width="108" height="108" alt="MoviePilot-Neo-Go" />
   <h1>MoviePilot-Neo-Go</h1>
   <p>
-    单静态 Go + React 19 自托管媒体自动化引擎<br />
-    多云原生存取（115 网盘 / 中国移动云盘）· STRM &amp; Neo-Warp 302 播放 · 开放插件生态 v2
+    单静态 Go + React 19 自托管媒体自动化引擎
   </p>
   <p>
     <a href="https://github.com/4Nest/moviepilot-neo-go/releases"><img src="https://img.shields.io/github/v/release/4Nest/moviepilot-neo-go?style=flat-square&color=6C5AE0" alt="Release" /></a>
     <a href="https://github.com/4Nest/moviepilot-neo-go/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/4Nest/moviepilot-neo-go/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
-    <a href="https://github.com/4Nest/moviepilot-neo-go/pkgs/container/moviepilot-neo-go"><img src="https://img.shields.io/badge/ghcr.io-amd64%20%7C%20arm64-2B3137?style=flat-square" alt="Docker" /></a>
-    <img src="https://img.shields.io/badge/Go-1.27-2B3137?style=flat-square" alt="Go 1.27" />
+    <a href="https://hub.docker.com/r/4nest/moviepilot-neo-go"><img src="https://img.shields.io/badge/Docker%20Hub-4nest%2Fmoviepilot--neo--go-2B3137?style=flat-square" alt="Docker Hub" /></a>
+    <a href="https://github.com/4Nest/moviepilot-neo-go/pkgs/container/moviepilot-neo-go"><img src="https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2B3137?style=flat-square" alt="GHCR" /></a>
+    <a href="https://t.me/MoviePilot_NEO"><img src="https://img.shields.io/badge/Telegram-%40MoviePilot__NEO-2B3137?style=flat-square" alt="Telegram Channel" /></a>
     <img src="https://img.shields.io/badge/License-GPL--3.0-2B3137?style=flat-square" alt="GPL-3.0" />
   </p>
   <p>
     <a href="#快速部署">快速部署</a> &nbsp;·&nbsp;
     <a href="#核心能力">核心能力</a> &nbsp;·&nbsp;
-    <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
     <a href="#环境变量">环境变量</a> &nbsp;·&nbsp;
     <a href="#文档与-wiki">文档与 Wiki</a> &nbsp;·&nbsp;
     <a href="#本地开发">本地开发</a>
@@ -38,24 +37,6 @@
 | **STRM 与 302 播放** | 清爽可读路径 `/redirect/p/...` 与 `/redirect/s/u139/f/...`（HMAC-SHA256 验签）、入库 5ms MediaInfo 预探测、Neo-Warp Emby/Jellyfin 302 反代与两级预热、Emby/Jellyfin/Plex 精准局部刷新与同步删除 |
 | **插件生态与 MCP** | 独立子进程 + Unix Socket 隔离，细粒度权限审批与沙箱 UI；内置 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager` 三款官方插件，并提供 `/api/v1/mcp` 个人密钥 MCP 服务 |
 | **安全与隐私护栏** | JWT + Passkey（WebAuthn）+ TOTP 二步验证、Webhook Fail-Closed 鉴权、本地敏感目录防误删、全链路 SSRF/SVG XSS/IDOR/CORS 护栏，以及全站一键隐私模糊 |
-
-<br />
-
-## 系统架构
-
-```mermaid
-flowchart LR
-  UI["React 19 Web UI &amp; Plugin ESM"] --> API["L4 HTTP API / MCP / Webhook"]
-  API --> CHAIN["L3 核心业务链 (识别 / 订阅 / 搜索 / 整理 / 工作流)"]
-  CHAIN --> C115["L2 115 网盘引擎"]
-  CHAIN --> C139["L2 移动云盘引擎 (u139)"]
-  CHAIN --> STRM["L2 STRM &amp; MediaInfo 引擎"]
-  CHAIN --> DL["L2 下载器 (qBittorrent / Transmission)"]
-  CHAIN --> MS["L2 媒体服联动 (Emby / Jellyfin / Plex)"]
-  STRM --> WARP["L2 Neo-Warp 302 反代 (Emby / Jellyfin)"]
-  CHAIN --> PH["L3 插件宿主 (UDS 进程隔离)"]
-  API --> DB["L1 持久化层 (SQLite WAL / PostgreSQL 17)"]
-```
 
 <br />
 
@@ -90,6 +71,8 @@ docker run -d \
   -e API_TOKEN="replace-with-a-random-api-token" \
   ghcr.io/4nest/moviepilot-neo-go:latest
 ```
+
+> 双镜像源同步构建（`linux/amd64` / `linux/arm64`）：`ghcr.io/4nest/moviepilot-neo-go:latest` 与 Docker Hub `4nest/moviepilot-neo-go:latest` 完全一致，可按网络环境任选其一；版本发布公告同步推送至 Telegram 频道 [`@MoviePilot_NEO`](https://t.me/MoviePilot_NEO)。
 
 启动后访问 `http://<server-ip>:3000`：
 - 默认超级管理员为 `admin`。

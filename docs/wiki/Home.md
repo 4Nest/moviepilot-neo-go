@@ -20,5 +20,7 @@
 ## 仓库与容器镜像
 
 - **开源仓库**：`https://github.com/4Nest/moviepilot-neo-go`
-- **正式版镜像**：`ghcr.io/4nest/moviepilot-neo-go:latest`
+- **GHCR 镜像**：`ghcr.io/4nest/moviepilot-neo-go:latest`
+- **Docker Hub 镜像**：`4nest/moviepilot-neo-go:latest`
 - **架构支持**：`linux/amd64`、`linux/arm64`
+- **发布通知频道**：[`@MoviePilot_NEO`](https://t.me/MoviePilot_NEO)

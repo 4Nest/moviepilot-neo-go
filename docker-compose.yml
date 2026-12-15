@@ -1,5 +1,6 @@
 services:
   moviepilot-neo:
+    # 支持双镜像源：ghcr.io/4nest/moviepilot-neo-go:latest 或 4nest/moviepilot-neo-go:latest（Docker Hub）
     image: ghcr.io/4nest/moviepilot-neo-go:latest
     container_name: moviepilot-neo
     hostname: moviepilot-neo

@@ -17,6 +17,16 @@ on:
           - beta
           - latest
           - sha-only
+      release_tag:
+        description: '可选：指定版本标签（如 v1.0.1），用于在不迭代版本时补编推送'
+        required: false
+        default: ''
+        type: string
+      notify_telegram:
+        description: '构建完成后同步向 Telegram 频道 @MoviePilot_NEO 发送正式版公告'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,20 +49,32 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      docker_hub_image: ${{ steps.dockerhub.outputs.docker_hub_image }}
+      docker_hub_enabled: ${{ steps.dockerhub.outputs.enabled }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Resolve Build Identity
         id: identity
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_CHANNEL: ${{ inputs.publish_channel }}
         run: |
           short_sha="$(git rev-parse --short HEAD)"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             version="${GITHUB_REF#refs/tags/}"
-          elif [[ "${GITHUB_REF}" == "refs/heads/beta" ]] || [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.publish_channel }}" == "beta" ]]; then
-            version="v2.0.0-beta-${short_sha}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_RELEASE_TAG}" ]]; then
+            version="${INPUT_RELEASE_TAG}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/beta" ]] || [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_CHANNEL}" == "beta" ]]; then
+            base_tag="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0')"
+            version="${base_tag}-beta-${short_sha}"
           else
-            version="v2.0.0-go"
+            version="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0-go')"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
@@ -78,13 +100,18 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
           if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            docker_user="$(printf '%s' "$DOCKER_USERNAME" | tr '[:upper:]' '[:lower:]')"
+            docker_hub_image="${docker_user}/moviepilot-neo-go"
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "docker_hub_image=${docker_hub_image}" >> "$GITHUB_OUTPUT"
             echo "images<<EOF" >> "$GITHUB_OUTPUT"
             echo "ghcr.io/4nest/moviepilot-neo-go" >> "$GITHUB_OUTPUT"
-            echo "${DOCKER_USERNAME}/moviepilot-neo-go" >> "$GITHUB_OUTPUT"
+            echo "${docker_hub_image}" >> "$GITHUB_OUTPUT"
             echo "EOF" >> "$GITHUB_OUTPUT"
           else
+            echo "::warning::未配置 DOCKER_USERNAME / DOCKER_PASSWORD，本次构建仅推送 GHCR（ghcr.io/4nest/moviepilot-neo-go）。"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "docker_hub_image=4nest/moviepilot-neo-go" >> "$GITHUB_OUTPUT"
             echo "images=ghcr.io/4nest/moviepilot-neo-go" >> "$GITHUB_OUTPUT"
           fi
 
@@ -103,9 +130,11 @@ jobs:
           tags: |
             type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' || (github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'beta') }}
             type=ref,event=tag
+            type=raw,value=${{ steps.identity.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'latest') }}
             type=sha,prefix=sha-,enable=${{ github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'sha-only' }}
 
+      # 关闭 provenance/sbom 证明索引包装，确保输出纯净双架构 Manifest（无 unknown/unknown attestation）
       - name: Build and Push Image
         uses: docker/build-push-action@v7
         with:
@@ -131,3 +160,82 @@ jobs:
             org.opencontainers.image.licenses=GPL-3.0-only
           cache-from: type=gha,scope=moviepilot-neo-go-docker
           cache-to: type=gha,scope=moviepilot-neo-go-docker,mode=max
+
+  notify:
+    needs: build
+    if: >-
+      github.repository == '4Nest/moviepilot-neo-go'
+      && (
+        startsWith(github.ref, 'refs/tags/v')
+        || (
+          github.event_name == 'workflow_dispatch'
+          && inputs.notify_telegram == true
+        )
+      )
+    runs-on: ubuntu-latest
+    name: Notify Telegram Release Channel
+    environment: TELEGRAM_RELEASE_BOT_TOKEN
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Prepare release announcement
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          DOCKER_HUB_IMAGE: ${{ needs.build.outputs.docker_hub_image }}
+        run: |
+          notes_path="$RUNNER_TEMP/telegram-release-notes.md"
+          if [[ -s ".github/release-notes/${RELEASE_VERSION}.md" ]]; then
+            cp ".github/release-notes/${RELEASE_VERSION}.md" "$notes_path"
+          elif gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_VERSION}" --jq '.body' > "$notes_path" 2>/dev/null && [[ -s "$notes_path" ]]; then
+            :
+          elif gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.body' > "$notes_path" 2>/dev/null && [[ -s "$notes_path" ]]; then
+            :
+          else
+            git log -n 8 --pretty='- %s' > "$notes_path"
+          fi
+          python3 -m scripts.telegram_release prepare \
+            --version "$RELEASE_VERSION" \
+            --repository "$GITHUB_REPOSITORY" \
+            --docker-hub-image "$DOCKER_HUB_IMAGE" \
+            --notes-file "$notes_path" \
+            --output "$RUNNER_TEMP/telegram-release.json" \
+            --rich-output "$RUNNER_TEMP/telegram-release-rich.json"
+
+      - name: Send release announcement
+        shell: bash
+        env:
+          TELEGRAM_RELEASE_BOT_TOKEN: ${{ secrets.TELEGRAM_RELEASE_BOT_TOKEN }}
+        run: |
+          if [[ -z "$TELEGRAM_RELEASE_BOT_TOKEN" ]]; then
+            echo '::error::正式版镜像已构建，但缺少 TELEGRAM_RELEASE_BOT_TOKEN；请配置 Repository Secret 或同名 Environment Secret 后重试此通知任务。'
+            exit 1
+          fi
+          # 优先通过 Bot API 10.1+ sendRichMessage 发送富文本公告；仅在服务端明确返回业务拒绝（ok=false）时降级经典 HTML，
+          # POST 超时或网络异常绝不盲目重试，避免频道重复公告。
+          curl --silent --show-error --connect-timeout 10 --max-time 30 \
+            --request POST --header 'Content-Type: application/json' \
+            --data-binary "@$RUNNER_TEMP/telegram-release-rich.json" \
+            --output "$RUNNER_TEMP/telegram-rich-response.json" \
+            "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendRichMessage"
+          if rich_summary=$(python3 -m scripts.telegram_release check --mode rich \
+            --response-file "$RUNNER_TEMP/telegram-rich-response.json"); then
+            printf '%s\n' "$rich_summary" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! python3 -m scripts.telegram_release should-fallback \
+            --response-file "$RUNNER_TEMP/telegram-rich-response.json"; then
+            exit 1
+          fi
+          curl --silent --show-error --connect-timeout 10 --max-time 30 \
+            --request POST --header 'Content-Type: application/json' \
+            --data-binary "@$RUNNER_TEMP/telegram-release.json" \
+            --output "$RUNNER_TEMP/telegram-response.json" \
+            "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendMessage"
+          python3 -m scripts.telegram_release check --mode legacy \
+            --response-file "$RUNNER_TEMP/telegram-response.json" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -31,6 +31,8 @@ docker run -d \
   ghcr.io/4nest/moviepilot-neo-go:latest
 ```
 
+> 亦可直接替换为 Docker Hub 镜像 `4nest/moviepilot-neo-go:latest`（与 GHCR 同步构建 `linux/amd64` / `linux/arm64` 双架构）。
+
 ## 首次登录与初始化
 
 - 启动后访问 `http://<server-ip>:3000`。
