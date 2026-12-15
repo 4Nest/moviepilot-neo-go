@@ -11,16 +11,20 @@ import {
   Sun,
   X,
 } from 'lucide-react'
-import { cn } from '@/design-system'
+import { Slider, cn } from '@/design-system'
 import {
   ACCENT_PRESETS,
   DEFAULT_DARK_ACCENT,
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
   type ContentWidthMode,
   type NavLayoutMode,
   type ThemeMode,
   type ThemePreference,
   useUIStore,
 } from '@/stores/uiStore'
+import { shouldSkipLoginTransition } from '@/features/auth/loginTransition'
 
 const HEX_INPUT_PATTERN = /^#?[0-9a-fA-F]{6}$/
 
@@ -44,6 +48,12 @@ const CONTENT_WIDTH_OPTIONS: Array<{ value: ContentWidthMode; label: string; bad
   { value: 'standard', label: '标准', badge: '1440px' },
   { value: 'wide', label: '宽屏', badge: '1920px' },
   { value: 'full', label: '铺满', badge: '100%' },
+]
+
+const SIDEBAR_WIDTH_PRESETS: Array<{ value: number; label: string }> = [
+  { value: 212, label: '紧凑' },
+  { value: DEFAULT_SIDEBAR_WIDTH, label: '标准' },
+  { value: 300, label: '宽松' },
 ]
 
 const PREVIEW_PALETTES = {
@@ -211,11 +221,13 @@ function WorkbenchPreview({
   theme,
   accentColor,
   navLayout,
+  sidebarWidth,
   contentWidth,
 }: {
   theme: ThemeMode
   accentColor: string
   navLayout: NavLayoutMode
+  sidebarWidth: number
   contentWidth: ContentWidthMode
 }) {
   const palette = PREVIEW_PALETTES[theme]
@@ -223,6 +235,7 @@ function WorkbenchPreview({
   const navLabel = NAV_LAYOUT_OPTIONS.find(option => option.value === navLayout)?.label ?? '垂直侧栏'
   const widthOption = CONTENT_WIDTH_OPTIONS.find(option => option.value === contentWidth) ?? CONTENT_WIDTH_OPTIONS[0]
   const previewWidth = contentWidth === 'standard' ? '72%' : contentWidth === 'wide' ? '88%' : '100%'
+  const previewSidebarPx = Math.round(42 + ((sidebarWidth - MIN_SIDEBAR_WIDTH) / (MAX_SIDEBAR_WIDTH - MIN_SIDEBAR_WIDTH)) * 22)
   const accentSoft = `color-mix(in srgb, ${accentColor} 18%, transparent)`
 
   return (
@@ -262,7 +275,7 @@ function WorkbenchPreview({
             <div
               className="flex shrink-0 flex-col gap-2 border-r px-1.5 py-2.5 transition-[width] duration-200"
               style={{
-                width: navLayout === 'collapsed' ? 22 : 54,
+                width: navLayout === 'collapsed' ? 22 : previewSidebarPx,
                 backgroundColor: palette.sidebar,
                 borderColor: palette.line,
               }}
@@ -348,12 +361,37 @@ export function ThemeCustomizer() {
   const setAccentColor = useUIStore(s => s.setAccentColor)
   const navLayout = useUIStore(s => s.navLayout)
   const setNavLayout = useUIStore(s => s.setNavLayout)
+  const sidebarWidth = useUIStore(s => s.sidebarWidth)
+  const setSidebarWidth = useUIStore(s => s.setSidebarWidth)
   const contentWidth = useUIStore(s => s.contentWidth)
   const setContentWidth = useUIStore(s => s.setContentWidth)
   const resetAppearance = useUIStore(s => s.resetAppearance)
 
   const panelRef = useRef<HTMLElement | null>(null)
   const [hexDraft, setHexDraft] = useState(accentColor.toUpperCase())
+  const [rendered, setRendered] = useState(open)
+  const [closing, setClosing] = useState(false)
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true)
+      setClosing(false)
+      return
+    }
+    if (!rendered) return
+    // 测试环境或开启减少动态效果时即时卸载，真实浏览器播放 200ms 柔滑退场动画后再卸载
+    if (shouldSkipLoginTransition()) {
+      setRendered(false)
+      setClosing(false)
+      return
+    }
+    setClosing(true)
+    const timer = window.setTimeout(() => {
+      setRendered(false)
+      setClosing(false)
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [open, rendered])
 
   useEffect(() => {
     if (!open) return
@@ -379,7 +417,7 @@ export function ThemeCustomizer() {
     setHexDraft(accentColor.toUpperCase())
   }, [accentColor])
 
-  if (!open) return null
+  if (!open && !rendered) return null
 
   const normalizedAccent = accentColor.toUpperCase()
   const activeAccent = ACCENT_PRESETS.find(preset => preset.hex.toUpperCase() === normalizedAccent)
@@ -388,16 +426,20 @@ export function ThemeCustomizer() {
     themePreference !== 'dark' ||
     normalizedAccent !== DEFAULT_DARK_ACCENT.toUpperCase() ||
     navLayout !== 'vertical' ||
+    sidebarWidth !== DEFAULT_SIDEBAR_WIDTH ||
     contentWidth !== 'standard'
 
   return (
-    <div className="fixed inset-0 z-[var(--z-drawer)]">
+    <div className={cn('fixed inset-0 z-[var(--z-drawer)]', closing && 'pointer-events-none')}>
       <button
         type="button"
         tabIndex={-1}
         aria-label="关闭外观与布局遮罩"
         onClick={() => setOpen(false)}
-        className="absolute inset-0 h-full w-full cursor-default bg-[var(--overlay-scrim)]"
+        className={cn(
+          'absolute inset-0 h-full w-full cursor-default bg-[var(--overlay-scrim)]',
+          closing ? 'mp-anim-fade-out' : 'mp-anim-fade-in',
+        )}
       />
       <aside
         ref={panelRef}
@@ -405,7 +447,10 @@ export function ThemeCustomizer() {
         aria-modal="true"
         aria-label="外观与布局"
         tabIndex={-1}
-        className="absolute inset-y-0 right-0 flex h-dvh w-screen flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pr-[var(--safe-right)] pb-[var(--safe-bottom)] text-[var(--fg-primary)] outline-none [box-shadow:var(--overlay-shadow)] sm:w-[360px]"
+        className={cn(
+          'absolute inset-y-0 right-0 flex h-dvh w-screen flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pr-[var(--safe-right)] pb-[var(--safe-bottom)] text-[var(--fg-primary)] outline-none [box-shadow:var(--overlay-shadow)] sm:w-[360px]',
+          closing ? 'mp-anim-drawer-right-out' : 'mp-anim-drawer-right',
+        )}
       >
         <header className="flex h-[60px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -430,6 +475,7 @@ export function ThemeCustomizer() {
               theme={theme}
               accentColor={normalizedAccent}
               navLayout={navLayout}
+              sidebarWidth={sidebarWidth}
               contentWidth={contentWidth}
             />
           </section>
@@ -608,6 +654,51 @@ export function ThemeCustomizer() {
               ))}
             </div>
           </section>
+
+          {navLayout === 'vertical' && (
+            <section className="hidden space-y-2.5 lg:block">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">侧边栏宽度</h3>
+                <span className="font-mono text-[12px] font-medium tabular-nums text-[var(--fg-secondary)]">
+                  {sidebarWidth}px
+                </span>
+              </div>
+              <div className="mp-well space-y-3 p-3">
+                <Slider
+                  aria-label="调节侧边栏宽度"
+                  value={sidebarWidth}
+                  min={MIN_SIDEBAR_WIDTH}
+                  max={MAX_SIDEBAR_WIDTH}
+                  step={4}
+                  formatTooltip={v => `${v}px`}
+                  onValueChange={setSidebarWidth}
+                />
+                <div className="grid grid-cols-3 gap-1.5">
+                  {SIDEBAR_WIDTH_PRESETS.map(preset => {
+                    const active = sidebarWidth === preset.value
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        onClick={() => setSidebarWidth(preset.value)}
+                        className={cn(
+                          'h-7 rounded-[7px] text-[12px] tabular-nums transition-colors cursor-pointer border',
+                          active
+                            ? 'bg-[var(--accent-soft)] border-[var(--tile-selected-border)] text-[var(--accent-text)] font-semibold'
+                            : 'bg-[var(--bg-surface)] border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                        )}
+                      >
+                        {preset.label} {preset.value}
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="text-[11px] leading-[1.45] text-[var(--fg-muted)]">
+                  提示：也可直接拖拽桌面左侧边栏右边缘微调，双击边界恢复默认
+                </p>
+              </div>
+            </section>
+          )}
 
           <section className="hidden space-y-2.5 lg:block">
             <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">页面内容宽度</h3>

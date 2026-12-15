@@ -14,7 +14,7 @@ vi.hoisted(() => {
 })
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { ACCENT_PRESETS, DEFAULT_DARK_ACCENT, useUIStore } from '@/stores/uiStore'
+import { ACCENT_PRESETS, DEFAULT_DARK_ACCENT, DEFAULT_SIDEBAR_WIDTH, useUIStore } from '@/stores/uiStore'
 import { ThemeCustomizer } from './ThemeCustomizer'
 
 function resetAppearanceState(customizerOpen = true) {
@@ -24,6 +24,7 @@ function resetAppearanceState(customizerOpen = true) {
     accentColor: DEFAULT_DARK_ACCENT,
     navLayout: 'vertical',
     sidebarCollapsed: false,
+    sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
     contentWidth: 'standard',
     customizerOpen,
   })
@@ -64,6 +65,7 @@ describe('ThemeCustomizer 外观与布局抽屉', () => {
     const dialog = screen.getByRole('dialog', { name: '外观与布局' })
     expect(trigger).not.toHaveFocus()
     expect(dialog).toHaveAttribute('aria-modal', 'true')
+    expect(dialog.className).toContain('mp-anim-drawer-right')
     expect(dialog.parentElement).toHaveClass('z-[var(--z-drawer)]')
     expect(screen.getByRole('button', { name: '关闭外观与布局遮罩' })).toBeInTheDocument()
 
@@ -155,5 +157,17 @@ describe('ThemeCustomizer 外观与布局抽屉', () => {
     fireEvent.keyDown(system, { key: 'Home' })
     expect(light).toHaveAttribute('aria-checked', 'true')
     expect(light).toHaveFocus()
+  })
+
+  it('垂直侧栏模式支持调节侧边栏宽度档位，并随恢复默认重置回 260px', () => {
+    render(<ThemeCustomizer />)
+    expect(screen.getByText('260px')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '紧凑 212' }))
+    expect(useUIStore.getState().sidebarWidth).toBe(212)
+    expect(screen.getByText('212px')).toBeInTheDocument()
+
+    const resetBtn = screen.getByRole('button', { name: '恢复默认' })
+    fireEvent.click(resetBtn)
+    expect(useUIStore.getState().sidebarWidth).toBe(DEFAULT_SIDEBAR_WIDTH)
   })
 })

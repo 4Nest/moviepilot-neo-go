@@ -92,7 +92,14 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess, getApiFailureReason } from '@/lib/api/assertSuccess'
 import type { SubscribeItem } from '@/lib/api/types'
 import { useAuthStore } from '@/stores/authStore'
-import { type ContentWidthMode, useUIStore } from '@/stores/uiStore'
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  clampSidebarWidth,
+  type ContentWidthMode,
+  useUIStore,
+} from '@/stores/uiStore'
 import { normalizeLogScopesResponse, type RawLogScopesPayload } from '@/features/logs/logScopes'
 import { loadStoredSearchSelection } from '@/features/search/searchSelection'
 import { ShortcutToolsMenu } from './ShortcutToolsMenu'
@@ -2095,11 +2102,18 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const navLayout = useUIStore(s => s.navLayout)
   const contentWidth = useUIStore(s => s.contentWidth)
   const sidebarCollapsed = useUIStore(s => s.sidebarCollapsed)
+  const sidebarWidth = useUIStore(s => s.sidebarWidth)
+  const setSidebarWidth = useUIStore(s => s.setSidebarWidth)
   const toggleSidebar = useUIStore(s => s.toggleSidebar)
+  const [draggingSidebarWidth, setDraggingSidebarWidth] = useState<number | null>(null)
   const privacyMode = useUIStore(s => s.privacyMode)
   const togglePrivacyMode = useUIStore(s => s.togglePrivacyMode)
   const customizerOpen = useUIStore(s => s.customizerOpen)
   const setCustomizerOpen = useUIStore(s => s.setCustomizerOpen)
+  const [customizerMounted, setCustomizerMounted] = useState(customizerOpen)
+  useEffect(() => {
+    if (customizerOpen) setCustomizerMounted(true)
+  }, [customizerOpen])
   const mobileMoreOpen = useUIStore(s => s.mobileMoreOpen)
   const setMobileMoreOpen = useUIStore(s => s.setMobileMoreOpen)
   const logModalOpen = useUIStore(s => s.logModal.open)
@@ -2296,17 +2310,44 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const isForcedMobile = uiMode === 'mobile'
   const isHorizontalDesktop = navLayout === 'horizontal' && !isForcedMobile
   const isCollapsed = navLayout === 'collapsed' || sidebarCollapsed
-  const desktopSidebarOffset = isHorizontalDesktop || isForcedMobile ? '0px' : isCollapsed ? '68px' : '260px'
+  const effectiveSidebarWidth = draggingSidebarWidth ?? sidebarWidth
+  const desktopSidebarOffset = isHorizontalDesktop || isForcedMobile ? '0px' : isCollapsed ? '68px' : `${effectiveSidebarWidth}px`
   const sidebarOffsetClass =
     isHorizontalDesktop || isForcedMobile
       ? '[--mp-sidebar-offset:0px]'
       : isForcedDesktop
         ? isCollapsed
           ? '[--mp-sidebar-offset:68px]'
-          : '[--mp-sidebar-offset:260px]'
+          : '[--mp-sidebar-offset:var(--mp-sidebar-w)]'
         : isCollapsed
           ? '[--mp-sidebar-offset:0px] xl:[--mp-sidebar-offset:68px]'
-          : '[--mp-sidebar-offset:0px] xl:[--mp-sidebar-offset:260px]'
+          : '[--mp-sidebar-offset:0px] xl:[--mp-sidebar-offset:var(--mp-sidebar-w)]'
+
+  const startSidebarResize = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isCollapsed) return
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = sidebarWidth
+    let latestWidth = startWidth
+    setDraggingSidebarWidth(startWidth)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (ev: MouseEvent) => {
+      latestWidth = clampSidebarWidth(startWidth + (ev.clientX - startX))
+      setDraggingSidebarWidth(latestWidth)
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+      setDraggingSidebarWidth(null)
+      setSidebarWidth(latestWidth)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
   const containerTrackClass = cn(
     'w-full mx-auto px-5 lg:px-7',
     isForcedMobile ? 'max-w-[768px] px-4' : getContentWidthClass(contentWidth),
@@ -2422,6 +2463,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     <TooltipProvider delayDuration={200}>
     <div
       data-login-entrance={loginEntrance ? 'true' : undefined}
+      style={{ '--mp-sidebar-w': `${effectiveSidebarWidth}px` } as React.CSSProperties}
       className={cn('min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]', sidebarOffsetClass)}
     >
       {/* 键盘无障碍 Skip-to-content 链接：Tab 聚焦立即可见，回车直达主内容区 */}
@@ -2435,10 +2477,11 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       {/* 桌面固定左侧边栏（垂直/折叠布局，自动模式 >=1280px 展示，桌面模式常驻，移动模式隐藏） */}
       {!isHorizontalDesktop && !isForcedMobile && (
         <aside
+          style={{ width: isCollapsed ? 68 : effectiveSidebarWidth }}
           className={cn(
-            'flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] transition-[width] duration-150 sticky top-0 h-dvh pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]',
+            'relative flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] sticky top-0 h-dvh pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]',
+            draggingSidebarWidth === null && 'transition-[width] duration-150',
             isForcedDesktop ? 'flex' : 'hidden xl:flex',
-            isCollapsed ? 'w-[68px]' : 'w-[260px]',
             loginEntrance && 'mp-entrance-sidebar',
           )}
         >
@@ -2478,6 +2521,44 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               </button>
             </IconTooltip>
           </div>
+          {/* 右侧无感拖拽调宽手柄（展开态可用，悬停亮起 2px 强调色发丝线，双击恢复默认 260px） */}
+          {!isCollapsed && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调节侧边栏宽度"
+              aria-valuemin={MIN_SIDEBAR_WIDTH}
+              aria-valuemax={MAX_SIDEBAR_WIDTH}
+              aria-valuenow={effectiveSidebarWidth}
+              tabIndex={0}
+              title="拖拽调节侧边栏宽度，双击恢复默认"
+              onMouseDown={startSidebarResize}
+              onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+              onKeyDown={e => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  setSidebarWidth(sidebarWidth + 8)
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault()
+                  setSidebarWidth(sidebarWidth - 8)
+                } else if (e.key === 'Home') {
+                  e.preventDefault()
+                  setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)
+                }
+              }}
+              className="group/resize absolute top-0 bottom-0 -right-[3px] z-20 w-[6px] cursor-col-resize select-none focus-visible:outline-none"
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute inset-y-0 left-[2px] w-[2px] rounded-full transition-colors duration-150',
+                  draggingSidebarWidth !== null
+                    ? 'bg-[var(--accent-primary)]'
+                    : 'bg-transparent group-hover/resize:bg-[var(--accent-primary)]/70 group-focus-visible/resize:bg-[var(--accent-primary)]',
+                )}
+              />
+            </div>
+          )}
         </aside>
       )}
 
@@ -2485,11 +2566,11 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       {overlayNavOpen && (
         <div className={cn('fixed inset-0 z-[var(--z-drawer)]', !isForcedMobile && 'xl:hidden')}>
           <div
-            className="absolute inset-0 bg-black/60"
+            className="absolute inset-0 bg-[var(--overlay-scrim)] mp-anim-fade-in"
             onClick={() => setOverlayNavOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 flex flex-col w-[260px] max-w-[82vw] h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] [box-shadow:var(--overlay-shadow)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pl-[var(--safe-left)]">
+          <aside className="relative z-10 flex flex-col w-[260px] max-w-[82vw] h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] [box-shadow:var(--overlay-shadow)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pl-[var(--safe-left)] mp-anim-drawer-left">
             <div className="h-[56px] shrink-0 px-4 flex items-center justify-between border-b border-[var(--border-subtle)]">
               <Link
                 to="/"
@@ -3024,8 +3105,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         </div>
       </Drawer>
 
-      {/* 右侧外观与布局抽屉（按需懒加载） */}
-      {customizerOpen && (
+      {/* 右侧外观与布局抽屉（首次打开后按需懒加载并常驻外壳，确保开合双向滑入/滑出动画完整顺滑） */}
+      {customizerMounted && (
         <Suspense fallback={null}>
           <LazyThemeCustomizer />
         </Suspense>
@@ -3068,9 +3149,9 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         <div
           role="alertdialog"
           aria-live="assertive"
-          className="fixed inset-0 z-[var(--z-system)] bg-[var(--overlay-scrim)] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[var(--z-system)] bg-[var(--overlay-scrim)] flex items-center justify-center p-4 mp-anim-fade-in"
         >
-          <div className="w-full max-w-xs rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] p-6 text-center space-y-3">
+          <div className="w-full max-w-xs rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] p-6 text-center space-y-3 mp-anim-dialog-in">
             <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-text)] mx-auto" />
             <div className="text-[14px] font-semibold text-[var(--fg-primary)]">系统重启中</div>
             <p className="text-xs text-[var(--fg-muted)]">正在轮询服务健康探针，恢复后自动重新加载...</p>

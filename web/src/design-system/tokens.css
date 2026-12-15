@@ -385,25 +385,63 @@ html.light {
   }
 }
 
+@keyframes mp-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
 @keyframes mp-drawer-right-in {
   from {
-    opacity: 0.6;
-    transform: translateX(18px);
+    opacity: 0;
+    transform: translate3d(44px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mp-drawer-right-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(36px, 0, 0);
+  }
+}
+
+@keyframes mp-drawer-left-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-44px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mp-drawer-left-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-36px, 0, 0);
   }
 }
 
 @keyframes mp-drawer-bottom-in {
   from {
-    opacity: 0.6;
-    transform: translateY(18px);
+    opacity: 0;
+    transform: translate3d(0, 36px, 0);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -439,7 +477,11 @@ html.light {
 }
 
 .mp-anim-fade-in {
-  animation: mp-fade-in 150ms var(--mp-motion-ease-out) backwards;
+  animation: mp-fade-in 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.mp-anim-fade-out {
+  animation: mp-fade-out 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
 .mp-anim-dialog-in {
@@ -546,11 +588,23 @@ html.light {
 }
 
 .mp-anim-drawer-right {
-  animation: mp-drawer-right-in 190ms cubic-bezier(0.2, 0, 0, 1) backwards;
+  animation: mp-drawer-right-in 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.mp-anim-drawer-right-out {
+  animation: mp-drawer-right-out 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.mp-anim-drawer-left {
+  animation: mp-drawer-left-in 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.mp-anim-drawer-left-out {
+  animation: mp-drawer-left-out 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
 .mp-anim-drawer-bottom {
-  animation: mp-drawer-bottom-in 190ms cubic-bezier(0.2, 0, 0, 1) backwards;
+  animation: mp-drawer-bottom-in 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* CSS Grid 平滑垂直折叠/展开原语（零布局抖动） */
@@ -1089,6 +1143,7 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
     transform: none;
   }
   .mp-anim-fade-in,
+  .mp-anim-fade-out,
   .mp-anim-dialog-in,
   .mp-anim-popover-in,
   .mp-anim-tooltip-in,
@@ -1101,6 +1156,9 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   .mp-entrance-topbar,
   .mp-entrance-main,
   .mp-anim-drawer-right,
+  .mp-anim-drawer-right-out,
+  .mp-anim-drawer-left,
+  .mp-anim-drawer-left-out,
   .mp-anim-drawer-bottom,
   .mp-anim-toast-in,
   .mp-anim-toast-out,

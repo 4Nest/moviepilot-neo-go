@@ -113,6 +113,15 @@ export const DEFAULT_BENTO_WIDGETS: BentoWidgetPref[] = [
 
 export const DEFAULT_PINNED_SHORTCUT_TOOLS: string[] = ['recognize', 'words', 'ruletest']
 
+export const DEFAULT_SIDEBAR_WIDTH = 260
+export const MIN_SIDEBAR_WIDTH = 196
+export const MAX_SIDEBAR_WIDTH = 320
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_SIDEBAR_WIDTH
+  return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)))
+}
+
 export interface LogModalState {
   open: boolean
   scope: string
@@ -128,6 +137,7 @@ interface UIState {
   density: DensityMode
   contentWidth: ContentWidthMode
   sidebarCollapsed: boolean
+  sidebarWidth: number
   privacyMode: boolean
   customizerOpen: boolean
   mobileMoreOpen: boolean
@@ -144,6 +154,7 @@ interface UIState {
   setContentWidth: (width: ContentWidthMode) => void
   toggleSidebar: () => void
   setSidebarCollapsed: (v: boolean) => void
+  setSidebarWidth: (width: number) => void
   setPrivacyMode: (v: boolean) => void
   togglePrivacyMode: () => void
   setCustomizerOpen: (v: boolean) => void
@@ -363,6 +374,7 @@ export const useUIStore = create<UIState>()(
       density: 'default',
       contentWidth: 'standard',
       sidebarCollapsed: false,
+      sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
       privacyMode: false,
       customizerOpen: false,
       mobileMoreOpen: false,
@@ -416,6 +428,7 @@ export const useUIStore = create<UIState>()(
           sidebarCollapsed,
           navLayout: s.navLayout === 'horizontal' ? 'horizontal' : sidebarCollapsed ? 'collapsed' : 'vertical',
         })),
+      setSidebarWidth: width => set({ sidebarWidth: clampSidebarWidth(width) }),
       setPrivacyMode: privacyMode => {
         applyPrivacyModeToDocument(privacyMode)
         set({ privacyMode })
@@ -436,6 +449,7 @@ export const useUIStore = create<UIState>()(
           accentColor: DEFAULT_DARK_ACCENT,
           navLayout: 'vertical',
           sidebarCollapsed: false,
+          sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
           contentWidth: 'standard',
         })
       },
@@ -495,6 +509,7 @@ export const useUIStore = create<UIState>()(
         density: state.density,
         contentWidth: state.contentWidth,
         sidebarCollapsed: state.sidebarCollapsed,
+        sidebarWidth: state.sidebarWidth,
         privacyMode: state.privacyMode,
         bentoWidgets: state.bentoWidgets,
         pinnedShortcutTools: state.pinnedShortcutTools,
@@ -506,6 +521,7 @@ export const useUIStore = create<UIState>()(
           applyDensityToDocument(state.density || 'default')
           applyContentWidthToDocument(state.contentWidth || 'standard')
           applyPrivacyModeToDocument(Boolean(state.privacyMode))
+          state.sidebarWidth = clampSidebarWidth(state.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH)
           // 合并新增默认仪表盘组件，避免旧版 localStorage 丢失新卡片
           if (Array.isArray(state.bentoWidgets)) {
             const existing = new Set(state.bentoWidgets.map(w => w.id))
