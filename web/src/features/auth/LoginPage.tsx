@@ -356,7 +356,7 @@ export default function LoginPage() {
     <div
       data-login-visual-profile={theme}
       data-login-phase={transitionPhase}
-      className="relative min-h-dvh flex flex-col items-center justify-between bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-hidden pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+20px)] pb-[calc(var(--safe-bottom)+22px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
+      className="relative min-h-dvh flex flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-hidden pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
     >
       {/* 丝绒暗房顶部克制冷鸢尾穹顶柔光（随主题与强调色自动联动，零霓虹外溢） */}
       <div
@@ -379,13 +379,10 @@ export default function LoginPage() {
         {isDark ? <Sun className="h-[17px] w-[17px]" /> : <Moon className="h-[17px] w-[17px]" />}
       </button>
 
-      {/* 上方视觉平衡占位，使卡片在桌面端略高于几何中心、重心更舒展 */}
-      <div aria-hidden="true" className="h-6 sm:h-8 shrink-0" />
-
       {/* 居中 404px 丝绒暗房聚焦登录卡片 */}
       <main
         className={cn(
-          'relative z-10 w-full max-w-[404px] my-auto',
+          'relative z-10 w-full max-w-[404px]',
           isExiting ? 'mp-login-exit' : 'mp-login-enter',
         )}
       >
@@ -677,16 +674,6 @@ export default function LoginPage() {
           )}
         </div>
       </main>
-
-      {/* 底部安静部署提示，随退场动画轻缓淡出 */}
-      <p
-        className={cn(
-          'relative z-10 mt-6 text-center text-[12px] text-[var(--fg-muted)] transition-opacity duration-200',
-          isExiting && 'opacity-0',
-        )}
-      >
-        首次部署初始密码可在容器日志中查看
-      </p>
     </div>
   )
 }

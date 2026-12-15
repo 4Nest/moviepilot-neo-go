@@ -143,7 +143,7 @@ describe('authStore 动态持久化（remember 切换）', () => {
 })
 
 describe('LoginPage', () => {
-  it('包含语义 h1、关联 label、密码 aria-pressed、自托管提示，且无裸露动态验证码死胡同入口', async () => {
+  it('包含语义 h1、关联 label、密码 aria-pressed，无冗余底部提示与裸露动态验证码死胡同入口', async () => {
     render(
       <MemoryRouter>
         <LoginPage />
@@ -155,7 +155,7 @@ describe('LoginPage', () => {
     expect(screen.getByLabelText('密码')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '登录' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '动态验证码' })).not.toBeInTheDocument()
-    expect(screen.getByText(/首次部署初始密码可在容器日志中查看/)).toBeInTheDocument()
+    expect(screen.queryByText(/首次部署初始密码可在容器日志中查看/)).not.toBeInTheDocument()
 
     const pwdToggle = screen.getByRole('button', { name: '显示密码' })
     expect(pwdToggle).toHaveAttribute('aria-pressed', 'false')
