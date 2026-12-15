@@ -348,10 +348,13 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     )
 
     expect(screen.getByRole('heading', { name: '115 网盘' })).toBeInTheDocument()
+    // 双云盘切换槽已自带各自健康绿点，正常状态下不再重复显示右侧「正常」文字
+    expect(screen.queryByText('正常')).not.toBeInTheDocument()
     const u139Tab = screen.getByRole('tab', { name: '移动' })
     fireEvent.click(u139Tab)
 
     expect(screen.getByRole('heading', { name: '中国移动云盘' })).toBeInTheDocument()
+    expect(screen.queryByText('正常')).not.toBeInTheDocument()
     expect(screen.getByText('138****0000')).toHaveClass('mp-privacy')
     expect(screen.getByText('40.00 GB')).toHaveClass('mp-privacy')
     expect(screen.getByText('39.83 GB')).toHaveClass('mp-privacy')

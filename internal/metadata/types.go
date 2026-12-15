@@ -14,11 +14,14 @@ import (
 )
 
 const (
-	SourceTMDB    = "tmdb"
-	SourceTVDB    = "tvdb"
-	SourceDouban  = "douban"
-	SourceBangumi = "bangumi"
-	SourceAniList = "anilist"
+	SourceTMDB         = "tmdb"
+	SourceTVDB         = "tvdb"
+	SourceDouban       = "douban"
+	SourceBangumi      = "bangumi"
+	SourceAniList      = "anilist"
+	SourceBilibili     = "bilibili"
+	SourceTencentVideo = "tencentvideo"
+	SourceMangguo      = "mangguo"
 )
 
 var (
@@ -66,18 +69,24 @@ type DiscoverItem struct {
 	IMDBID        string           `json:"imdb_id,omitempty"`
 	TVDBID        string           `json:"tvdb_id,omitempty"`
 	DoubanID      string           `json:"douban_id,omitempty"`
-	BangumiID     int              `json:"bangumi_id,omitempty"`
-	AniListID     int              `json:"anilist_id,omitempty"`
-	PosterPath    string           `json:"poster_path,omitempty"`
-	BackdropPath  string           `json:"backdrop_path,omitempty"`
-	Overview      string           `json:"overview,omitempty"`
-	VoteAverage   float64          `json:"vote_average,omitempty"`
-	VoteCount     int              `json:"vote_count,omitempty"`
-	ReleaseDate   string           `json:"release_date,omitempty"`
-	GenreIDs      []int            `json:"genre_ids,omitempty"`
-	Genres        []string         `json:"genres,omitempty"`
-	Rank          int              `json:"rank,omitempty"`
-	Extra         map[string]any   `json:"extra,omitempty"`
+	BangumiID     int                 `json:"bangumi_id,omitempty"`
+	AniListID     int                 `json:"anilist_id,omitempty"`
+	MediaID       string              `json:"media_id,omitempty"`
+	MediaIDPrefix string              `json:"mediaid_prefix,omitempty"`
+	Season        int                 `json:"season,omitempty"`
+	DetailLink    string              `json:"detail_link,omitempty"`
+	CategoryLabel string              `json:"category,omitempty"`
+	PosterPath    string              `json:"poster_path,omitempty"`
+	BackdropPath  string              `json:"backdrop_path,omitempty"`
+	Overview      string              `json:"overview,omitempty"`
+	VoteAverage   float64             `json:"vote_average,omitempty"`
+	VoteCount     int                 `json:"vote_count,omitempty"`
+	ReleaseDate   string              `json:"release_date,omitempty"`
+	GenreIDs      []int               `json:"genre_ids,omitempty"`
+	Genres        []string            `json:"genres,omitempty"`
+	Actors        []map[string]string `json:"actors,omitempty"`
+	Rank          int                 `json:"rank,omitempty"`
+	Extra         map[string]any      `json:"extra,omitempty"`
 }
 
 // ToMediaInfo 将发现条目转换为标准 domain.MediaInfo。
@@ -118,22 +127,34 @@ func (d DiscoverItem) ToMediaInfo() domain.MediaInfo {
 
 // DiscoverRequest 定义统一发现/推荐聚合接口的查询参数。
 type DiscoverRequest struct {
-	Sources      []string         `json:"sources,omitempty"`  // tmdb | douban | bangumi | anilist
-	Category     string           `json:"category,omitempty"` // discover | popular | top_rated | trending | showing | latest | season | calendar
-	MediaType    domain.MediaType `json:"media_type,omitempty"`
-	Page         int              `json:"page,omitempty"`
-	Limit        int              `json:"limit,omitempty"`
-	Year         int              `json:"year,omitempty"`
-	DateGte      string           `json:"date_gte,omitempty"`
-	DateLte      string           `json:"date_lte,omitempty"`
-	VoteAvgGte   string           `json:"vote_average_gte,omitempty"`
-	VoteCountGte string           `json:"vote_count_gte,omitempty"`
-	Genre        string           `json:"genre,omitempty"`
-	Networks     string           `json:"networks,omitempty"`
-	Tags         string           `json:"tags,omitempty"`
-	SortBy       string           `json:"sort_by,omitempty"`
-	Language     string           `json:"language,omitempty"`
-	AnimeSeason  string           `json:"anime_season,omitempty"` // WINTER | SPRING | SUMMER | FALL
+	Sources           []string         `json:"sources,omitempty"`  // tmdb | douban | bangumi | anilist | bilibili | tencentvideo | mangguo
+	Category          string           `json:"category,omitempty"` // discover | popular | top_rated | trending | showing | latest | season | calendar
+	MediaType         domain.MediaType `json:"media_type,omitempty"`
+	Page              int              `json:"page,omitempty"`
+	Limit             int              `json:"limit,omitempty"`
+	Year              int              `json:"year,omitempty"`
+	YearRaw           string           `json:"year_raw,omitempty"`
+	DateGte           string           `json:"date_gte,omitempty"`
+	DateLte           string           `json:"date_lte,omitempty"`
+	VoteAvgGte        string           `json:"vote_average_gte,omitempty"`
+	VoteCountGte      string           `json:"vote_count_gte,omitempty"`
+	Genre             string           `json:"genre,omitempty"`
+	Networks          string           `json:"networks,omitempty"`
+	Tags              string           `json:"tags,omitempty"`
+	SortBy            string           `json:"sort_by,omitempty"`
+	Language          string           `json:"language,omitempty"`
+	AnimeSeason       string           `json:"anime_season,omitempty"` // WINTER | SPRING | SUMMER | FALL
+	Channel           string           `json:"channel,omitempty"`      // 流媒体频道标识（mtype）
+	Area              string           `json:"area,omitempty"`
+	Kind              string           `json:"kind,omitempty"`           // 腾讯 itype / 芒果 kind
+	StyleID           string           `json:"style_id,omitempty"`       // B站 style_id
+	SeasonVersion     string           `json:"season_version,omitempty"` // B站 season_version
+	SpokenLanguage    string           `json:"spoken_language,omitempty"`
+	SeasonStatus      string           `json:"season_status,omitempty"`
+	IsFinish          string           `json:"is_finish,omitempty"`
+	Copyright         string           `json:"copyright,omitempty"`
+	PayType           string           `json:"pay_type,omitempty"` // 腾讯 ipay / 芒果 chargeInfo
+	ExcludeShortDrama bool             `json:"exclude_short_drama,omitempty"`
 }
 
 // ScrapeQuery 表示多源并发刮削聚合的查询输入。

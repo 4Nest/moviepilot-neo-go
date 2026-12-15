@@ -1326,8 +1326,16 @@ func isTrustedPosterCDN(rawURL string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host == "doubanio.com" || strings.HasSuffix(host, ".doubanio.com") ||
-		host == "image.tmdb.org" || host == "lain.bgm.tv" || host == "s4.anilist.co"
+	switch {
+	case host == "image.tmdb.org" || host == "lain.bgm.tv" || host == "s4.anilist.co":
+		return true
+	}
+	for _, suffix := range []string{"doubanio.com", "hdslb.com", "qpic.cn", "gtimg.com", "hitv.com", "mgtv.com", "hunantv.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSystemImageProxyEntry(w http.ResponseWriter, r *http.Request) {
@@ -1484,6 +1492,8 @@ func (s *Server) isAllowedImageProxyDomain(ctx context.Context, rawURL string) b
 	if tmdbImg := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_IMAGE_DOMAIN", "")); tmdbImg != "" {
 		domains = append(domains, tmdbImg)
 	}
+	// 内置探索源官方海报域名自动放行（仍严格受 SSRF 外网校验约束）
+	domains = append(domains, "hdslb.com", "qpic.cn", "gtimg.com", "hitv.com", "mgtv.com", "hunantv.com")
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return false
@@ -1619,8 +1629,16 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-		if strings.Contains(strings.ToLower(candURL), "doubanio.com") {
+		lowCand := strings.ToLower(candURL)
+		switch {
+		case strings.Contains(lowCand, "doubanio.com"):
 			req.Header.Set("Referer", "https://movie.douban.com/")
+		case strings.Contains(lowCand, "hdslb.com"):
+			req.Header.Set("Referer", "https://www.bilibili.com/")
+		case strings.Contains(lowCand, "qpic.cn") || strings.Contains(lowCand, "gtimg.com"):
+			req.Header.Set("Referer", "https://v.qq.com/")
+		case strings.Contains(lowCand, "hitv.com") || strings.Contains(lowCand, "mgtv.com") || strings.Contains(lowCand, "hunantv.com"):
+			req.Header.Set("Referer", "https://www.mgtv.com/")
 		}
 		resp, err := cli.Do(req)
 		if err != nil {

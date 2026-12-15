@@ -1231,4 +1231,48 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(await screen.findByText('确认取消 1 季订阅？')).toBeInTheDocument()
     rSub.unmount()
   })
+
+  it('DiscoverPage 支持内置流媒体探索平台（哔哩哔哩 / 腾讯视频 / 芒果TV）切换与短剧过滤透传', async () => {
+    const slot = document.createElement('div')
+    slot.id = HEADER_TAB_SLOT_ID
+    document.body.appendChild(slot)
+    try {
+      const called: Array<{ path: string; params?: Record<string, unknown> }> = []
+      mockedGet.mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+        called.push({ path, params })
+        if (path === 'subscribe/') return []
+        if (path === 'discover/bilibili') {
+          return [{ source: 'bilibili', media_id: '28229899', mediaid_prefix: 'bilibili', type: '电视剧', title: '名侦探柯南', year: '2026' }]
+        }
+        if (path === 'discover/tencentvideo') {
+          return [{ source: 'tencentvideo', media_id: 'mzc001', mediaid_prefix: 'tencentvideo', type: '电视剧', title: '庆余年 第二季', year: '2024' }]
+        }
+        if (path === 'discover/mangguo') {
+          return [{ source: 'mangguo', media_id: '680001', mediaid_prefix: 'mangguo', type: '电视剧', title: '国色芳华', year: '2025' }]
+        }
+        return []
+      })
+
+      render(
+        <QueryClientProvider client={createClient()}>
+          <MemoryRouter initialEntries={['/discover?source=bilibili']}>
+            <DiscoverPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findByText('名侦探柯南')).toBeInTheDocument()
+      expect(called.some(c => c.path === 'discover/bilibili' && c.params?.mtype === 'bangumi' && c.params?.exclude_short_drama === true)).toBe(true)
+
+      fireEvent.click(screen.getByRole('tab', { name: '腾讯视频' }))
+      expect(await screen.findByText('庆余年 第二季')).toBeInTheDocument()
+      expect(called.some(c => c.path === 'discover/tencentvideo' && c.params?.mtype === 'tv' && c.params?.exclude_short_drama === true)).toBe(true)
+
+      fireEvent.click(screen.getByRole('tab', { name: '芒果TV' }))
+      expect(await screen.findByText('国色芳华')).toBeInTheDocument()
+      expect(called.some(c => c.path === 'discover/mangguo' && c.params?.mtype === 'tv' && c.params?.exclude_short_drama === true)).toBe(true)
+    } finally {
+      slot.remove()
+    }
+  })
 })

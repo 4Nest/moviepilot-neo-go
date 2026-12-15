@@ -854,7 +854,7 @@ export function Cloud115Widget({
               </button>
             </div>
           )}
-          {!cardError && (
+          {!cardError && (!c139Configured || activeDotStatus !== 'ok') && (
             <StatusDot
               status={activeDotStatus}
               pulse={activeCloud === 'u115' && guardState === 'cooldown'}

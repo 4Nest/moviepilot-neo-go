@@ -39,6 +39,7 @@ type Aggregator struct {
 	douban        *DoubanClient
 	bangumi       *BangumiClient
 	anilist       *AniListClient
+	streaming     *StreamingDiscoverClient
 	priority      []string
 	recogCache    *recognizeCache
 	detailCache   *ttlLRUCache[*ScrapeResult]
@@ -61,6 +62,7 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		douban:        cfg.Douban,
 		bangumi:       cfg.Bangumi,
 		anilist:       cfg.AniList,
+		streaming:     NewStreamingDiscoverClient(nil),
 		priority:      prio,
 		recogCache:    newRecognizeCache(),
 		detailCache:   newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
@@ -1012,6 +1014,24 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 					sortBy = "TRENDING_DESC"
 				}
 				items, err = a.anilist.GetSeasonChart(ctx, req.AnimeSeason, req.Year, sortBy, page, limit)
+
+			case SourceBilibili:
+				if a.streaming == nil {
+					return
+				}
+				items, err = a.streaming.DiscoverBilibili(ctx, req)
+
+			case SourceTencentVideo:
+				if a.streaming == nil {
+					return
+				}
+				items, err = a.streaming.DiscoverTencentVideo(ctx, req)
+
+			case SourceMangguo:
+				if a.streaming == nil {
+					return
+				}
+				items, err = a.streaming.DiscoverMangguo(ctx, req)
 			}
 
 			mu.Lock()
@@ -1069,6 +1089,14 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	return merged, nil
 }
 
+// ResolveStreamingItem 查询内置流媒体探索条目缓存，未命中时回查 B 站/腾讯视频单条详情接口。
+func (a *Aggregator) ResolveStreamingItem(ctx context.Context, source, mediaID string) (StreamingCachedItem, bool) {
+	if a == nil || a.streaming == nil {
+		return StreamingCachedItem{}, false
+	}
+	return a.streaming.ResolveItem(ctx, source, mediaID)
+}
+
 func discoverDedupeKey(it DiscoverItem) string {
 	if it.TMDBID > 0 {
 		return fmt.Sprintf("tmdb:%s:%d", it.Type, it.TMDBID)
@@ -1078,6 +1106,9 @@ func discoverDedupeKey(it DiscoverItem) string {
 	}
 	if it.BangumiID > 0 {
 		return fmt.Sprintf("bgm:%d", it.BangumiID)
+	}
+	if it.MediaID != "" && it.Source != "" {
+		return fmt.Sprintf("%s:%s", it.Source, it.MediaID)
 	}
 	if it.AniListID > 0 {
 		return fmt.Sprintf("anilist:%d", it.AniListID)

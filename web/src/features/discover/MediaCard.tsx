@@ -76,7 +76,16 @@ export function buildMediaDetailHref(item: MediaItem, fallbackSource = 'tmdb', f
   const routeId = resolveMediaRouteId(item, fallbackSource)
   const typeText = normalizeMediaTypeText(item.type || fallbackType)
   const typeParam = typeText === '其他' ? fallbackType || '电影' : typeText
-  return `/media/${encodeURIComponent(routeId)}?type=${encodeURIComponent(typeParam)}`
+  const params = new URLSearchParams({ type: typeParam })
+  if (
+    routeId.startsWith('bilibili:') ||
+    routeId.startsWith('tencentvideo:') ||
+    routeId.startsWith('mangguo:')
+  ) {
+    if (item.title) params.set('title', item.title)
+    if (item.year) params.set('year', String(item.year))
+  }
+  return `/media/${encodeURIComponent(routeId)}?${params.toString()}`
 }
 
 export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null): Set<string> {

@@ -1399,7 +1399,6 @@ function NotificationPopover({
         <PopoverTrigger asChild>
           <button
             type="button"
-            title="通知中心"
             aria-label="打开通知中心"
             className="relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
           >
@@ -2514,7 +2513,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 type="button"
                 onClick={toggleSidebar}
                 aria-label={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-                title={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
                 className="h-[30px] w-[30px] rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
               >
                 {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
@@ -2584,7 +2582,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 <button
                   type="button"
                   onClick={() => setOverlayNavOpen(false)}
-                  title="关闭导航"
                   aria-label="关闭导航"
                   className="h-10 w-10 rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
                 >
@@ -2618,7 +2615,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   <button
                     type="button"
                     onClick={() => setOverlayNavOpen(true)}
-                    title="打开导航菜单"
                     aria-label="打开导航菜单"
                     className={cn(
                       'h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer',
@@ -2678,7 +2674,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 <button
                   type="button"
                   onClick={() => openLogModal({ scope: 'all' })}
-                  title="实时日志"
                   aria-label="打开实时日志弹窗"
                   className="relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                 >
@@ -2703,7 +2698,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   type="button"
                   onClick={togglePrivacyMode}
                   aria-pressed={privacyMode}
-                  title={privacyMode ? '隐私模式已开启（点击恢复清晰，悬停单条可临时查看）' : '开启隐私模式（高斯模糊敏感信息）'}
                   aria-label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}
                   className={cn(
                     'relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center transition-colors cursor-pointer',
@@ -2740,7 +2734,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
-                      title="用户菜单"
                       aria-label="用户菜单"
                       className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-shadow cursor-pointer"
                     >

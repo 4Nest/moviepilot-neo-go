@@ -249,6 +249,7 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	q := metadata.ScrapeQuery{MediaType: mtype}
 	lowMediaID := strings.ToLower(mediaID)
+	var streamingFallback *metadata.StreamingCachedItem
 	switch {
 	case strings.HasPrefix(lowMediaID, "themoviedb:"):
 		q.TMDBID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("themoviedb:"):]))
@@ -260,6 +261,36 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 		q.BangumiID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("bangumi:"):]))
 	case strings.HasPrefix(lowMediaID, "anilist:"):
 		q.AniListID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("anilist:"):]))
+	case strings.HasPrefix(lowMediaID, "bilibili:") ||
+		strings.HasPrefix(lowMediaID, "tencentvideo:") ||
+		strings.HasPrefix(lowMediaID, "mangguo:"):
+		colonIdx := strings.IndexByte(mediaID, ':')
+		srcKey := strings.ToLower(strings.TrimSpace(mediaID[:colonIdx]))
+		rawID := strings.TrimSpace(mediaID[colonIdx+1:])
+		if cached, ok := s.deps.Metadata.ResolveStreamingItem(ctx, srcKey, rawID); ok {
+			streamingFallback = &cached
+			q.Title = cached.CleanTitle
+			if q.Title == "" {
+				q.Title = cached.Title
+			}
+			q.Year = cached.Year
+			if cached.Type != "" && cached.Type != domain.MediaTypeUnknown {
+				q.MediaType = cached.Type
+			}
+			if cached.Season > 0 {
+				q.Season = cached.Season
+			}
+		} else if titleParam := strings.TrimSpace(r.URL.Query().Get("title")); titleParam != "" {
+			cleanTitle, season := metadata.CleanStreamingDiscoverTitle(titleParam)
+			q.Title = cleanTitle
+			if season > 0 {
+				q.Season = season
+			}
+			q.Year = strings.TrimSpace(r.URL.Query().Get("year"))
+		} else {
+			writeDetailError(w, http.StatusNotFound, "未查询到对应流媒体探索条目")
+			return
+		}
 	case strings.HasPrefix(lowMediaID, "imdb:"):
 		q.IMDBID = strings.TrimSpace(mediaID[len("imdb:"):])
 	case strings.HasPrefix(lowMediaID, "tt") && len(mediaID) >= 7:
@@ -272,6 +303,29 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	res, err := s.deps.Metadata.Scrape(ctx, q)
+	if (err != nil || res == nil || res.Media == nil) && streamingFallback != nil {
+		// 权威元数据库暂未收录的冷门/极新流媒体条目优雅降级展示自身详情，避免 404
+		fallbackMedia := &domain.MediaInfo{
+			Source:      streamingFallback.Source,
+			Type:        streamingFallback.Type,
+			Title:       streamingFallback.Title,
+			Year:        streamingFallback.Year,
+			PosterPath:  streamingFallback.PosterPath,
+			Overview:    streamingFallback.Overview,
+			VoteAverage: streamingFallback.VoteAvg,
+			Genres:      streamingFallback.Genres,
+			Extra: map[string]any{
+				"media_id":       streamingFallback.MediaID,
+				"mediaid_prefix": streamingFallback.Source,
+				"detail_link":    streamingFallback.DetailLink,
+			},
+		}
+		if streamingFallback.Season > 0 {
+			fallbackMedia.Extra["season"] = streamingFallback.Season
+		}
+		res = &metadata.ScrapeResult{Media: fallbackMedia}
+		err = nil
+	}
 	if err != nil || res == nil || res.Media == nil {
 		writeDetailError(w, http.StatusNotFound, "未查询到对应影视详情")
 		return
@@ -443,20 +497,35 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	}
 	source := strings.ToLower(strings.TrimSpace(r.PathValue("source")))
 	page := parseIntQuery(r, "page", 1)
+	excludeShortRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("exclude_short_drama")))
+	excludeShort := excludeShortRaw != "0" && excludeShortRaw != "false"
 	req := metadata.DiscoverRequest{
-		Page:         page,
-		Category:     source,
-		SortBy:       firstNonEmptyQuery(r, "sort_by", "sort"),
-		Genre:        r.URL.Query().Get("with_genres"),
-		Networks:     strings.TrimSpace(r.URL.Query().Get("with_networks")),
-		Tags:         strings.TrimSpace(r.URL.Query().Get("tags")),
-		Language:     r.URL.Query().Get("with_original_language"),
-		Year:         parseIntQuery(r, "year", 0),
-		DateGte:      strings.TrimSpace(r.URL.Query().Get("date_gte")),
-		DateLte:      strings.TrimSpace(r.URL.Query().Get("date_lte")),
-		VoteAvgGte:   strings.TrimSpace(r.URL.Query().Get("vote_average.gte")),
-		VoteCountGte: firstNonEmptyQuery(r, "vote_count.gte", "vote_count"),
-		AnimeSeason:  strings.TrimSpace(r.URL.Query().Get("season")),
+		Page:              page,
+		Limit:             parseIntQuery(r, "count", 0),
+		Category:          source,
+		SortBy:            firstNonEmptyQuery(r, "sort_by", "sort", "order"),
+		Genre:             r.URL.Query().Get("with_genres"),
+		Networks:          strings.TrimSpace(r.URL.Query().Get("with_networks")),
+		Tags:              strings.TrimSpace(r.URL.Query().Get("tags")),
+		Language:          r.URL.Query().Get("with_original_language"),
+		Year:              parseIntQuery(r, "year", 0),
+		YearRaw:           firstNonEmptyQuery(r, "iyear", "year"),
+		DateGte:           strings.TrimSpace(r.URL.Query().Get("date_gte")),
+		DateLte:           strings.TrimSpace(r.URL.Query().Get("date_lte")),
+		VoteAvgGte:        strings.TrimSpace(r.URL.Query().Get("vote_average.gte")),
+		VoteCountGte:      firstNonEmptyQuery(r, "vote_count.gte", "vote_count"),
+		AnimeSeason:       strings.TrimSpace(r.URL.Query().Get("season")),
+		Channel:           strings.TrimSpace(r.URL.Query().Get("mtype")),
+		Area:              firstNonEmptyQuery(r, "area", "iarea"),
+		Kind:              firstNonEmptyQuery(r, "kind", "itype"),
+		StyleID:           strings.TrimSpace(r.URL.Query().Get("style_id")),
+		SeasonVersion:     strings.TrimSpace(r.URL.Query().Get("season_version")),
+		SpokenLanguage:    strings.TrimSpace(r.URL.Query().Get("spoken_language_type")),
+		SeasonStatus:      strings.TrimSpace(r.URL.Query().Get("season_status")),
+		IsFinish:          strings.TrimSpace(r.URL.Query().Get("is_finish")),
+		Copyright:         firstNonEmptyQuery(r, "copyright", "_copyright"),
+		PayType:           firstNonEmptyQuery(r, "ipay", "chargeInfo"),
+		ExcludeShortDrama: excludeShort,
 	}
 	if req.DateGte == "" {
 		req.DateGte = strings.TrimSpace(r.URL.Query().Get("primary_release_date.gte"))
@@ -564,6 +633,21 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		// anilist_popular_this_season 等「热门」榜按人气排序，避免与「正在热播」(TRENDING_DESC) 榜单重复
 		if req.SortBy == "" && strings.Contains(source, "popular") {
 			req.SortBy = "POPULARITY_DESC"
+		}
+	case source == "bilibili" || strings.HasPrefix(source, "bilibili_"):
+		req.Sources = []string{metadata.SourceBilibili}
+		if req.Limit <= 0 {
+			req.Limit = 30
+		}
+	case source == "tencentvideo" || source == "tencent" || strings.HasPrefix(source, "tencent"):
+		req.Sources = []string{metadata.SourceTencentVideo}
+		if req.Limit <= 0 {
+			req.Limit = 30
+		}
+	case source == "mangguo" || source == "mgtv" || strings.HasPrefix(source, "mangguo"):
+		req.Sources = []string{metadata.SourceMangguo}
+		if req.Limit <= 0 {
+			req.Limit = 30
 		}
 	default:
 		req.Sources = []string{source}

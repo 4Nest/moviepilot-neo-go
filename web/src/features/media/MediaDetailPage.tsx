@@ -459,6 +459,8 @@ export default function MediaDetailPage() {
   const navigate = useNavigate()
   const privacyMode = useUIStore(s => s.privacyMode)
   const typeParam = searchParams.get('type') || '电影'
+  const titleHintParam = searchParams.get('title') || ''
+  const yearHintParam = searchParams.get('year') || ''
 
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
@@ -519,8 +521,13 @@ export default function MediaDetailPage() {
   }, [decodedId])
 
   const mediaQuery = useQuery({
-    queryKey: ['media', 'detail', decodedId, typeParam],
-    queryFn: () => api.get<DetailMediaPayload>(`media/${encodeURIComponent(decodedId)}`, { type_name: typeParam }),
+    queryKey: ['media', 'detail', decodedId, typeParam, titleHintParam, yearHintParam],
+    queryFn: () =>
+      api.get<DetailMediaPayload>(`media/${encodeURIComponent(decodedId)}`, {
+        type_name: typeParam,
+        ...(titleHintParam ? { title: titleHintParam } : {}),
+        ...(yearHintParam ? { year: yearHintParam } : {}),
+      }),
     enabled: Boolean(decodedId),
   })
 

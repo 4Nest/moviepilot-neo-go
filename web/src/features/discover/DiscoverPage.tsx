@@ -42,7 +42,7 @@ import {
 } from './MediaCard'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
 
-type DiscoverSourceKey = 'tmdb' | 'douban' | 'bangumi' | 'anilist'
+type DiscoverSourceKey = 'tmdb' | 'douban' | 'bangumi' | 'anilist' | 'bilibili' | 'tencentvideo' | 'mangguo'
 type BangumiMode = 'index' | 'calendar'
 
 const CURRENT_YEAR = new Date().getFullYear()
@@ -58,6 +58,9 @@ const DISCOVER_SOURCE_TABS: Array<{ value: DiscoverSourceKey; label: string }> =
   { value: 'douban', label: '豆瓣' },
   { value: 'bangumi', label: 'Bangumi' },
   { value: 'anilist', label: 'AniList' },
+  { value: 'bilibili', label: '哔哩哔哩' },
+  { value: 'tencentvideo', label: '腾讯视频' },
+  { value: 'mangguo', label: '芒果TV' },
 ]
 
 /* ==================== TMDB 筛选项 ==================== */
@@ -307,6 +310,373 @@ const ANILIST_COUNTRY_OPTIONS = [
   { value: 'TW', label: '中国台湾' },
 ]
 
+/* ==================== 哔哩哔哩 筛选项 ==================== */
+const BILI_CHANNEL_OPTIONS = [
+  { value: 'bangumi', label: '番剧' },
+  { value: 'guo', label: '国创' },
+  { value: 'tv', label: '电视剧' },
+  { value: 'movie', label: '电影' },
+  { value: 'documentary', label: '纪录片' },
+  { value: 'variety', label: '综艺' },
+]
+
+const BILI_ORDER_OPTIONS = [
+  { value: '2', label: '播放数量' },
+  { value: '3', label: '追番人数' },
+  { value: '4', label: '最高评分' },
+  { value: '0', label: '更新时间' },
+  { value: '5', label: '开播时间' },
+]
+
+const BILI_AREA_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  bangumi: [
+    { value: '', label: '全部' },
+    { value: '2', label: '日本' },
+    { value: '3', label: '美国' },
+  ],
+  tv: [
+    { value: '', label: '全部' },
+    { value: '1', label: '中国大陆' },
+    { value: '6,7', label: '中国港台' },
+    { value: '2', label: '日本' },
+    { value: '3', label: '美国' },
+    { value: '4', label: '英国' },
+    { value: '8', label: '韩国' },
+    { value: '9', label: '法国' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '1', label: '中国大陆' },
+    { value: '6,7', label: '中国港台' },
+    { value: '2', label: '日本' },
+    { value: '3', label: '美国' },
+    { value: '4', label: '英国' },
+    { value: '8', label: '韩国' },
+    { value: '9', label: '法国' },
+  ],
+}
+
+const BILI_STYLE_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '10010', label: '原创' },
+  { value: '10011', label: '漫画改' },
+  { value: '10012', label: '小说改' },
+  { value: '10016', label: '热血' },
+  { value: '10018', label: '奇幻' },
+  { value: '10020', label: '战斗' },
+  { value: '10021', label: '搞笑' },
+  { value: '10022', label: '日常' },
+  { value: '10023', label: '科幻' },
+  { value: '10027', label: '治愈' },
+  { value: '10030', label: '悬疑' },
+]
+
+const BILI_YEAR_OPTIONS = [
+  { value: '', label: '全部' },
+  ...Array.from({ length: 12 }, (_, i) => {
+    const y = String(CURRENT_YEAR - i)
+    return { value: y, label: y }
+  }),
+]
+
+const BILI_FINISH_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '1', label: '完结' },
+  { value: '0', label: '连载' },
+]
+
+const BILI_SPOKEN_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '1', label: '原声' },
+  { value: '2', label: '中文配音' },
+]
+
+const BILI_COPYRIGHT_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '3', label: '独家' },
+  { value: '1,2,4', label: '其他' },
+]
+
+const BILI_PAY_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '1', label: '免费' },
+  { value: '4,6', label: '大会员' },
+  { value: '2,6', label: '付费' },
+]
+
+/* ==================== 腾讯视频 筛选项（不含短剧频道） ==================== */
+const TENCENT_CHANNEL_OPTIONS = [
+  { value: 'tv', label: '电视剧' },
+  { value: 'movie', label: '电影' },
+  { value: 'anime', label: '动漫' },
+  { value: 'variety', label: '综艺' },
+  { value: 'documentary', label: '纪录片' },
+  { value: 'children', label: '少儿' },
+]
+
+const TENCENT_SORT_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '75', label: '最热' },
+    { value: '79', label: '最新' },
+    { value: '85', label: '好评' },
+  ],
+  movie: [
+    { value: '75', label: '最热' },
+    { value: '83', label: '最新' },
+    { value: '81', label: '好评' },
+  ],
+  anime: [
+    { value: '75', label: '最热' },
+    { value: '23', label: '最近更新' },
+    { value: '85', label: '好评' },
+  ],
+  variety: [
+    { value: '75', label: '最热' },
+    { value: '79', label: '最新' },
+    { value: '85', label: '好评' },
+  ],
+  documentary: [
+    { value: '75', label: '最热' },
+    { value: '79', label: '最新' },
+    { value: '85', label: '好评' },
+  ],
+  children: [
+    { value: '75', label: '最热' },
+    { value: '79', label: '最新' },
+    { value: '85', label: '好评' },
+  ],
+}
+
+const TENCENT_ITYPE_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: '1', label: '爱情' },
+    { value: '2', label: '都市' },
+    { value: '3', label: '青春' },
+    { value: '4', label: '奇幻' },
+    { value: '5', label: '武侠' },
+    { value: '6', label: '古装' },
+    { value: '7', label: '科幻' },
+    { value: '8', label: '猎奇' },
+    { value: '9', label: '竞技' },
+    { value: '10', label: '传奇' },
+    { value: '11', label: '军旅' },
+    { value: '12', label: '家庭' },
+    { value: '13', label: '喜剧' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '4', label: '动作' },
+    { value: '3', label: '喜剧' },
+    { value: '5', label: '爱情' },
+    { value: '12', label: '科幻' },
+    { value: '6', label: '犯罪' },
+    { value: '7', label: '冒险' },
+    { value: '11', label: '恐怖' },
+    { value: '15', label: '动画' },
+    { value: '8', label: '战争' },
+    { value: '10', label: '悬疑' },
+    { value: '25', label: '灾难' },
+    { value: '26', label: '青春' },
+  ],
+  anime: [
+    { value: '', label: '全部' },
+    { value: '1', label: '搞笑' },
+    { value: '2', label: '冒险' },
+    { value: '4', label: '科幻' },
+    { value: '7', label: '恋爱' },
+    { value: '9', label: '玄幻' },
+    { value: '13', label: '武侠' },
+    { value: '15', label: '日常' },
+    { value: '17', label: '悬疑' },
+    { value: '21', label: '奇幻' },
+    { value: '23', label: '仙侠' },
+    { value: '24', label: '都市' },
+    { value: '25', label: '治愈' },
+  ],
+}
+
+const TENCENT_AREA_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: '0', label: '内地' },
+    { value: '14', label: '中国香港' },
+    { value: '4', label: '中国台湾' },
+    { value: '8', label: '美国' },
+    { value: '1', label: '英国' },
+    { value: '5', label: '韩国' },
+    { value: '10', label: '日本' },
+    { value: '9', label: '泰国' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '100024', label: '内地' },
+    { value: '100025', label: '中国香港' },
+    { value: '100026', label: '中国台湾' },
+    { value: '100029', label: '美国' },
+    { value: '100027', label: '日本' },
+    { value: '100028', label: '韩国' },
+    { value: '100031', label: '泰国' },
+    { value: '15', label: '英国' },
+    { value: '16', label: '法国' },
+  ],
+  anime: [
+    { value: '', label: '全部' },
+    { value: '1', label: '内地' },
+    { value: '2', label: '日本' },
+    { value: '3', label: '欧美' },
+    { value: '4', label: '其他' },
+  ],
+}
+
+const TENCENT_TV_YEAR_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: '2026', label: '2026' },
+  { value: '2025', label: '2025' },
+  { value: '2', label: '2024' },
+  { value: '3', label: '2023' },
+  { value: '4', label: '2022' },
+  { value: '5', label: '2021' },
+  { value: '6', label: '2020-2016' },
+  { value: '7', label: '2015-2011' },
+  { value: '8', label: '2010-2000' },
+]
+
+const RECENT_10_YEAR_OPTIONS = [
+  { value: '', label: '全部' },
+  ...Array.from({ length: 10 }, (_, i) => {
+    const y = String(CURRENT_YEAR - i)
+    return { value: y, label: y }
+  }),
+]
+
+const TENCENT_PAY_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: '1', label: '免费' },
+    { value: '2', label: '限免' },
+    { value: '3', label: 'VIP' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '1', label: '免费' },
+    { value: '8', label: 'VIP' },
+    { value: '4', label: '付费' },
+  ],
+  anime: [
+    { value: '', label: '全部' },
+    { value: '867', label: '免费' },
+    { value: '6', label: 'VIP' },
+  ],
+}
+
+/* ==================== 芒果TV 筛选项 ==================== */
+const MANGGUO_CHANNEL_OPTIONS = [
+  { value: 'tv', label: '电视剧' },
+  { value: 'variety', label: '综艺' },
+  { value: 'movie', label: '电影' },
+  { value: 'anime', label: '动漫' },
+  { value: 'documentary', label: '纪录片' },
+  { value: 'children', label: '少儿' },
+]
+
+const MANGGUO_SORT_OPTIONS = [
+  { value: 'c2', label: '最热' },
+  { value: 'c1', label: '最新' },
+]
+
+const MANGGUO_KIND_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: '3094', label: '爱情' },
+    { value: '3093', label: '都市' },
+    { value: '3003', label: '青春' },
+    { value: '3092', label: '奇幻' },
+    { value: '148', label: '古装' },
+    { value: '3091', label: '军旅' },
+    { value: '3090', label: '武侠' },
+    { value: '3088', label: '科幻' },
+    { value: '3087', label: '竞技' },
+  ],
+  variety: [
+    { value: '', label: '全部' },
+    { value: '8', label: '音乐' },
+    { value: '3075', label: '推理' },
+    { value: '9', label: '生活' },
+    { value: '7', label: '情感' },
+    { value: '170', label: '旅游' },
+    { value: '3143', label: '文化' },
+    { value: '3011', label: '美食' },
+    { value: '3152', label: '语言' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '175', label: '爱情' },
+    { value: '176', label: '喜剧' },
+    { value: '177', label: '动作' },
+    { value: '178', label: '科幻' },
+    { value: '3028', label: '剧情' },
+    { value: '3027', label: '奇幻' },
+    { value: '39', label: '青春' },
+    { value: '3096', label: '国漫' },
+    { value: '34', label: '励志' },
+  ],
+  anime: [
+    { value: '', label: '全部' },
+    { value: '84', label: '恋爱' },
+    { value: '87', label: '冒险' },
+    { value: '64', label: '魔法' },
+    { value: '63', label: '青春' },
+    { value: '62', label: '搞笑' },
+    { value: '3150', label: '玄幻' },
+    { value: '195', label: '武侠' },
+    { value: '90', label: '科幻' },
+    { value: '71', label: '经典' },
+  ],
+}
+
+const MANGGUO_AREA_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: '10', label: '内地' },
+    { value: '12', label: '港台' },
+    { value: '193', label: '泰国' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: '27', label: '内地' },
+    { value: '3036', label: '中国香港' },
+    { value: '3073', label: '欧美' },
+    { value: 'other', label: '其他' },
+  ],
+  anime: [
+    { value: '', label: '全部' },
+    { value: '52', label: '内地' },
+    { value: '53', label: '欧美' },
+    { value: '55', label: '其他' },
+  ],
+}
+
+const MANGGUO_PAY_BY_CHANNEL: Record<string, Array<{ value: string; label: string }>> = {
+  tv: [
+    { value: '', label: '全部' },
+    { value: 'b1', label: '免费' },
+    { value: 'b2', label: 'VIP' },
+  ],
+  variety: [
+    { value: '', label: '全部' },
+    { value: 'b1', label: '免费' },
+    { value: 'b2', label: 'VIP' },
+  ],
+  movie: [
+    { value: '', label: '全部' },
+    { value: 'b1', label: '免费' },
+    { value: 'b2', label: 'VIP' },
+    { value: 'b3', label: 'VIP用券' },
+    { value: 'b4', label: '付费点播' },
+  ],
+}
+
 function FilterChip({
   active,
   label,
@@ -497,6 +867,33 @@ export default function DiscoverPage() {
   const [anilistStatus, setAnilistStatus] = useState<string>(searchParams.get('ali_status') || '')
   const [anilistCountry, setAnilistCountry] = useState<string>(searchParams.get('ali_country') || '')
 
+  // 哔哩哔哩状态
+  const [biliChannel, setBiliChannel] = useState<string>(searchParams.get('bili_ch') || 'bangumi')
+  const [biliOrder, setBiliOrder] = useState<string>(searchParams.get('bili_ord') || '2')
+  const [biliArea, setBiliArea] = useState<string>(searchParams.get('bili_area') || '')
+  const [biliStyle, setBiliStyle] = useState<string>(searchParams.get('bili_style') || '')
+  const [biliYear, setBiliYear] = useState<string>(searchParams.get('bili_year') || '')
+  const [biliFinish, setBiliFinish] = useState<string>(searchParams.get('bili_fin') || '')
+  const [biliSpoken, setBiliSpoken] = useState<string>(searchParams.get('bili_spk') || '')
+  const [biliCopyright, setBiliCopyright] = useState<string>(searchParams.get('bili_cp') || '')
+  const [biliPay, setBiliPay] = useState<string>(searchParams.get('bili_pay') || '')
+
+  // 腾讯视频状态
+  const [txChannel, setTxChannel] = useState<string>(searchParams.get('tx_ch') || 'tv')
+  const [txSort, setTxSort] = useState<string>(searchParams.get('tx_sort') || '75')
+  const [txItype, setTxItype] = useState<string>(searchParams.get('tx_type') || '')
+  const [txArea, setTxArea] = useState<string>(searchParams.get('tx_area') || '')
+  const [txYear, setTxYear] = useState<string>(searchParams.get('tx_year') || '')
+  const [txPay, setTxPay] = useState<string>(searchParams.get('tx_pay') || '')
+
+  // 芒果TV状态
+  const [mgChannel, setMgChannel] = useState<string>(searchParams.get('mg_ch') || 'tv')
+  const [mgSort, setMgSort] = useState<string>(searchParams.get('mg_sort') || 'c2')
+  const [mgKind, setMgKind] = useState<string>(searchParams.get('mg_kind') || '')
+  const [mgArea, setMgArea] = useState<string>(searchParams.get('mg_area') || '')
+  const [mgYear, setMgYear] = useState<string>(searchParams.get('mg_year') || '')
+  const [mgPay, setMgPay] = useState<string>(searchParams.get('mg_pay') || '')
+
   // 将当前非默认筛选条件持久化至 URL searchParams，确保进入详情页后退回不丢失筛选
   useEffect(() => {
     const next = new URLSearchParams()
@@ -535,6 +932,30 @@ export default function DiscoverPage() {
       if (anilistYear) next.set('ali_year', anilistYear)
       if (anilistStatus) next.set('ali_status', anilistStatus)
       if (anilistCountry) next.set('ali_country', anilistCountry)
+    } else if (source === 'bilibili') {
+      if (biliChannel !== 'bangumi') next.set('bili_ch', biliChannel)
+      if (biliOrder !== '2') next.set('bili_ord', biliOrder)
+      if (biliArea) next.set('bili_area', biliArea)
+      if (biliStyle) next.set('bili_style', biliStyle)
+      if (biliYear) next.set('bili_year', biliYear)
+      if (biliFinish) next.set('bili_fin', biliFinish)
+      if (biliSpoken) next.set('bili_spk', biliSpoken)
+      if (biliCopyright) next.set('bili_cp', biliCopyright)
+      if (biliPay) next.set('bili_pay', biliPay)
+    } else if (source === 'tencentvideo') {
+      if (txChannel !== 'tv') next.set('tx_ch', txChannel)
+      if (txSort !== '75') next.set('tx_sort', txSort)
+      if (txItype) next.set('tx_type', txItype)
+      if (txArea) next.set('tx_area', txArea)
+      if (txYear) next.set('tx_year', txYear)
+      if (txPay) next.set('tx_pay', txPay)
+    } else if (source === 'mangguo') {
+      if (mgChannel !== 'tv') next.set('mg_ch', mgChannel)
+      if (mgSort !== 'c2') next.set('mg_sort', mgSort)
+      if (mgKind) next.set('mg_kind', mgKind)
+      if (mgArea) next.set('mg_area', mgArea)
+      if (mgYear) next.set('mg_year', mgYear)
+      if (mgPay) next.set('mg_pay', mgPay)
     }
     const nextStr = next.toString()
     if (nextStr !== searchParams.toString()) {
@@ -569,6 +990,27 @@ export default function DiscoverPage() {
     anilistYear,
     anilistStatus,
     anilistCountry,
+    biliChannel,
+    biliOrder,
+    biliArea,
+    biliStyle,
+    biliYear,
+    biliFinish,
+    biliSpoken,
+    biliCopyright,
+    biliPay,
+    txChannel,
+    txSort,
+    txItype,
+    txArea,
+    txYear,
+    txPay,
+    mgChannel,
+    mgSort,
+    mgKind,
+    mgArea,
+    mgYear,
+    mgPay,
     searchParams,
     setSearchParams,
   ])
@@ -640,6 +1082,38 @@ export default function DiscoverPage() {
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
 
+  const handleBiliChannelChange = (ch: string) => {
+    if (ch === biliChannel) return
+    setBiliChannel(ch)
+    setBiliArea('')
+    setBiliStyle('')
+    setBiliFinish('')
+    setBiliSpoken('')
+    setBiliCopyright('')
+  }
+
+  const handleTxChannelChange = (ch: string) => {
+    if (ch === txChannel) return
+    setTxChannel(ch)
+    const nextSorts = TENCENT_SORT_BY_CHANNEL[ch] || TENCENT_SORT_BY_CHANNEL.tv
+    if (!nextSorts.some(s => s.value === txSort)) {
+      setTxSort('75')
+    }
+    setTxItype('')
+    setTxArea('')
+    setTxYear('')
+    setTxPay('')
+  }
+
+  const handleMgChannelChange = (ch: string) => {
+    if (ch === mgChannel) return
+    setMgChannel(ch)
+    setMgKind('')
+    setMgArea('')
+    setMgYear('')
+    setMgPay('')
+  }
+
   const endpointInfo = useMemo(() => {
     if (source === 'tmdb') {
       return {
@@ -659,8 +1133,26 @@ export default function DiscoverPage() {
         fallbackType: '电视剧',
       }
     }
+    if (source === 'bilibili') {
+      return {
+        endpoint: 'discover/bilibili',
+        fallbackType: biliChannel === 'movie' ? '电影' : '电视剧',
+      }
+    }
+    if (source === 'tencentvideo') {
+      return {
+        endpoint: 'discover/tencentvideo',
+        fallbackType: txChannel === 'movie' ? '电影' : '电视剧',
+      }
+    }
+    if (source === 'mangguo') {
+      return {
+        endpoint: 'discover/mangguo',
+        fallbackType: mgChannel === 'movie' ? '电影' : '电视剧',
+      }
+    }
     return { endpoint: 'discover/anilist', fallbackType: '电视剧' }
-  }, [source, tmdbType, doubanType, bangumiMode])
+  }, [source, tmdbType, doubanType, bangumiMode, biliChannel, txChannel, mgChannel])
 
   const filterKey = [
     source,
@@ -670,7 +1162,13 @@ export default function DiscoverPage() {
         ? `${doubanType}:${doubanSort}:${doubanGenre}:${doubanZone}:${doubanYear}:${excludeShortDrama}`
         : source === 'bangumi'
           ? `${bangumiMode}:${bangumiCat}:${bangumiSort}:${bangumiYear}:${bangumiWeekday}`
-          : `${anilistSort}:${anilistFormat}:${anilistGenre}:${anilistSeason}:${anilistYear}:${anilistStatus}:${anilistCountry}`,
+          : source === 'bilibili'
+            ? `${biliChannel}:${biliOrder}:${biliArea}:${biliStyle}:${biliYear}:${biliFinish}:${biliSpoken}:${biliCopyright}:${biliPay}:${excludeShortDrama}`
+            : source === 'tencentvideo'
+              ? `${txChannel}:${txSort}:${txItype}:${txArea}:${txYear}:${txPay}:${excludeShortDrama}`
+              : source === 'mangguo'
+                ? `${mgChannel}:${mgSort}:${mgKind}:${mgArea}:${mgYear}:${mgPay}:${excludeShortDrama}`
+                : `${anilistSort}:${anilistFormat}:${anilistGenre}:${anilistSeason}:${anilistYear}:${anilistStatus}:${anilistCountry}`,
   ].join('|')
 
   const isCalendarMode = source === 'bangumi' && bangumiMode === 'calendar'
@@ -736,6 +1234,33 @@ export default function DiscoverPage() {
         if (anilistYear) params.year = anilistYear
         if (anilistStatus) params.status = anilistStatus
         if (anilistCountry) params.country = anilistCountry
+      } else if (source === 'bilibili') {
+        params.mtype = biliChannel
+        params.order = biliOrder
+        if (biliArea) params.area = biliArea
+        if (biliStyle) params.style_id = biliStyle
+        if (biliYear) params.year = biliYear
+        if (biliFinish) params.is_finish = biliFinish
+        if (biliSpoken) params.spoken_language_type = biliSpoken
+        if (biliCopyright) params.copyright = biliCopyright
+        if (biliPay) params.season_status = biliPay
+        params.exclude_short_drama = excludeShortDrama
+      } else if (source === 'tencentvideo') {
+        params.mtype = txChannel
+        params.sort = txSort
+        if (txItype) params.itype = txItype
+        if (txArea) params.iarea = txArea
+        if (txYear) params.iyear = txYear
+        if (txPay) params.ipay = txPay
+        params.exclude_short_drama = excludeShortDrama
+      } else if (source === 'mangguo') {
+        params.mtype = mgChannel
+        params.sort = mgSort
+        if (mgKind) params.kind = mgKind
+        if (mgArea) params.area = mgArea
+        if (mgYear) params.year = mgYear
+        if (mgPay) params.chargeInfo = mgPay
+        params.exclude_short_drama = excludeShortDrama
       }
 
       const res = await api.get<ExtendedMediaItem[] | { data?: ExtendedMediaItem[] }>(endpointInfo.endpoint, params)
@@ -827,6 +1352,27 @@ export default function DiscoverPage() {
       if (anilistYear) count += 1
       if (anilistStatus) count += 1
       if (anilistCountry) count += 1
+    } else if (source === 'bilibili') {
+      if (biliOrder !== '2') count += 1
+      if (biliArea) count += 1
+      if (biliStyle) count += 1
+      if (biliYear) count += 1
+      if (biliFinish) count += 1
+      if (biliSpoken) count += 1
+      if (biliCopyright) count += 1
+      if (biliPay) count += 1
+    } else if (source === 'tencentvideo') {
+      if (txSort !== '75') count += 1
+      if (txItype) count += 1
+      if (txArea) count += 1
+      if (txYear) count += 1
+      if (txPay) count += 1
+    } else if (source === 'mangguo') {
+      if (mgSort !== 'c2') count += 1
+      if (mgKind) count += 1
+      if (mgArea) count += 1
+      if (mgYear) count += 1
+      if (mgPay) count += 1
     }
     return count
   }, [
@@ -857,6 +1403,24 @@ export default function DiscoverPage() {
     anilistYear,
     anilistStatus,
     anilistCountry,
+    biliOrder,
+    biliArea,
+    biliStyle,
+    biliYear,
+    biliFinish,
+    biliSpoken,
+    biliCopyright,
+    biliPay,
+    txSort,
+    txItype,
+    txArea,
+    txYear,
+    txPay,
+    mgSort,
+    mgKind,
+    mgArea,
+    mgYear,
+    mgPay,
   ])
 
   const resetFilters = () => {
@@ -882,6 +1446,27 @@ export default function DiscoverPage() {
         setBangumiSort('rank')
         setBangumiYear('')
       }
+    } else if (source === 'bilibili') {
+      setBiliOrder('2')
+      setBiliArea('')
+      setBiliStyle('')
+      setBiliYear('')
+      setBiliFinish('')
+      setBiliSpoken('')
+      setBiliCopyright('')
+      setBiliPay('')
+    } else if (source === 'tencentvideo') {
+      setTxSort('75')
+      setTxItype('')
+      setTxArea('')
+      setTxYear('')
+      setTxPay('')
+    } else if (source === 'mangguo') {
+      setMgSort('c2')
+      setMgKind('')
+      setMgArea('')
+      setMgYear('')
+      setMgPay('')
     } else {
       setAnilistSort('POPULARITY_DESC')
       setAnilistFormat('')
@@ -961,6 +1546,34 @@ export default function DiscoverPage() {
         onRemove: () => setAnilistCountry(''),
       })
     }
+  } else if (source === 'bilibili') {
+    const biliAreas = BILI_AREA_BY_CHANNEL[biliChannel]
+    if (biliArea && biliAreas) {
+      collapsedPills.push({ key: 'area', label: `地区：${optionLabel(biliAreas, biliArea)}`, onRemove: () => setBiliArea('') })
+    }
+    if (biliStyle) collapsedPills.push({ key: 'style', label: `风格：${optionLabel(BILI_STYLE_OPTIONS, biliStyle)}`, onRemove: () => setBiliStyle('') })
+    if (biliYear) collapsedPills.push({ key: 'year', label: `年份：${biliYear}`, onRemove: () => setBiliYear('') })
+    if (biliFinish) collapsedPills.push({ key: 'finish', label: `状态：${optionLabel(BILI_FINISH_OPTIONS, biliFinish)}`, onRemove: () => setBiliFinish('') })
+    if (biliSpoken) collapsedPills.push({ key: 'spoken', label: `配音：${optionLabel(BILI_SPOKEN_OPTIONS, biliSpoken)}`, onRemove: () => setBiliSpoken('') })
+    if (biliCopyright) collapsedPills.push({ key: 'cp', label: `版权：${optionLabel(BILI_COPYRIGHT_OPTIONS, biliCopyright)}`, onRemove: () => setBiliCopyright('') })
+    if (biliPay) collapsedPills.push({ key: 'pay', label: `付费：${optionLabel(BILI_PAY_OPTIONS, biliPay)}`, onRemove: () => setBiliPay('') })
+  } else if (source === 'tencentvideo') {
+    const txItypes = TENCENT_ITYPE_BY_CHANNEL[txChannel]
+    const txAreas = TENCENT_AREA_BY_CHANNEL[txChannel]
+    const txYears = txChannel === 'tv' ? TENCENT_TV_YEAR_OPTIONS : RECENT_10_YEAR_OPTIONS
+    const txPays = TENCENT_PAY_BY_CHANNEL[txChannel]
+    if (txItype && txItypes) collapsedPills.push({ key: 'itype', label: `类型：${optionLabel(txItypes, txItype)}`, onRemove: () => setTxItype('') })
+    if (txArea && txAreas) collapsedPills.push({ key: 'iarea', label: `地区：${optionLabel(txAreas, txArea)}`, onRemove: () => setTxArea('') })
+    if (txYear) collapsedPills.push({ key: 'iyear', label: `年份：${optionLabel(txYears, txYear)}`, onRemove: () => setTxYear('') })
+    if (txPay && txPays) collapsedPills.push({ key: 'ipay', label: `资费：${optionLabel(txPays, txPay)}`, onRemove: () => setTxPay('') })
+  } else if (source === 'mangguo') {
+    const mgKinds = MANGGUO_KIND_BY_CHANNEL[mgChannel]
+    const mgAreas = MANGGUO_AREA_BY_CHANNEL[mgChannel]
+    const mgPays = MANGGUO_PAY_BY_CHANNEL[mgChannel]
+    if (mgKind && mgKinds) collapsedPills.push({ key: 'kind', label: `类型：${optionLabel(mgKinds, mgKind)}`, onRemove: () => setMgKind('') })
+    if (mgArea && mgAreas) collapsedPills.push({ key: 'area', label: `地区：${optionLabel(mgAreas, mgArea)}`, onRemove: () => setMgArea('') })
+    if (mgYear) collapsedPills.push({ key: 'year', label: `年份：${mgYear}`, onRemove: () => setMgYear('') })
+    if (mgPay && mgPays) collapsedPills.push({ key: 'pay', label: `付费：${optionLabel(mgPays, mgPay)}`, onRemove: () => setMgPay('') })
   }
   const collapsedCount = collapsedPills.length
   const filterPanelId = `discover-filters-${source}`
@@ -1414,6 +2027,288 @@ export default function DiscoverPage() {
                   />
                 ))}
               </FilterRow>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 5. 哔哩哔哩筛选面板 */}
+      {source === 'bilibili' && (
+        <div key="discover-bilibili" className={FILTER_PANEL_CLASS}>
+          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
+            {BILI_CHANNEL_OPTIONS.map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={biliChannel === opt.value}
+                label={opt.label}
+                onClick={() => handleBiliChannelChange(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          <FilterRow label="排序">
+            {BILI_ORDER_OPTIONS.map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={biliOrder === opt.value}
+                label={opt.label}
+                onClick={() => setBiliOrder(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          {renderCollapsible(
+            <>
+              {BILI_AREA_BY_CHANNEL[biliChannel] && (
+                <FilterRow label="地区">
+                  {BILI_AREA_BY_CHANNEL[biliChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={biliArea === opt.value}
+                      label={opt.label}
+                      onClick={() => setBiliArea(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {(biliChannel === 'bangumi' || biliChannel === 'guo') && (
+                <FilterRow label="风格">
+                  {BILI_STYLE_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={biliStyle === opt.value}
+                      label={opt.label}
+                      onClick={() => setBiliStyle(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              <FilterRow label="年份">
+                {BILI_YEAR_OPTIONS.map(opt => (
+                  <FilterChip
+                    key={opt.value}
+                    active={biliYear === opt.value}
+                    label={opt.label}
+                    onClick={() => setBiliYear(opt.value)}
+                  />
+                ))}
+              </FilterRow>
+
+              {(biliChannel === 'bangumi' || biliChannel === 'guo' || biliChannel === 'tv') && (
+                <FilterRow label="状态">
+                  {BILI_FINISH_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={biliFinish === opt.value}
+                      label={opt.label}
+                      onClick={() => setBiliFinish(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {biliChannel === 'bangumi' && (
+                <FilterRow label="配音">
+                  {BILI_SPOKEN_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={biliSpoken === opt.value}
+                      label={opt.label}
+                      onClick={() => setBiliSpoken(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {(biliChannel === 'bangumi' || biliChannel === 'guo') && (
+                <FilterRow label="版权">
+                  {BILI_COPYRIGHT_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={biliCopyright === opt.value}
+                      label={opt.label}
+                      onClick={() => setBiliCopyright(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              <FilterRow label="付费">
+                {BILI_PAY_OPTIONS.map(opt => (
+                  <FilterChip
+                    key={opt.value}
+                    active={biliPay === opt.value}
+                    label={opt.label}
+                    onClick={() => setBiliPay(opt.value)}
+                  />
+                ))}
+              </FilterRow>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 6. 腾讯视频筛选面板 */}
+      {source === 'tencentvideo' && (
+        <div key="discover-tencentvideo" className={FILTER_PANEL_CLASS}>
+          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
+            {TENCENT_CHANNEL_OPTIONS.map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={txChannel === opt.value}
+                label={opt.label}
+                onClick={() => handleTxChannelChange(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          <FilterRow label="排序">
+            {(TENCENT_SORT_BY_CHANNEL[txChannel] || TENCENT_SORT_BY_CHANNEL.tv).map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={txSort === opt.value}
+                label={opt.label}
+                onClick={() => setTxSort(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          {renderCollapsible(
+            <>
+              {TENCENT_ITYPE_BY_CHANNEL[txChannel] && (
+                <FilterRow label="类型">
+                  {TENCENT_ITYPE_BY_CHANNEL[txChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={txItype === opt.value}
+                      label={opt.label}
+                      onClick={() => setTxItype(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {TENCENT_AREA_BY_CHANNEL[txChannel] && (
+                <FilterRow label="地区">
+                  {TENCENT_AREA_BY_CHANNEL[txChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={txArea === opt.value}
+                      label={opt.label}
+                      onClick={() => setTxArea(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              <FilterRow label="年份">
+                {(txChannel === 'tv' ? TENCENT_TV_YEAR_OPTIONS : RECENT_10_YEAR_OPTIONS).map(opt => (
+                  <FilterChip
+                    key={opt.value}
+                    active={txYear === opt.value}
+                    label={opt.label}
+                    onClick={() => setTxYear(opt.value)}
+                  />
+                ))}
+              </FilterRow>
+
+              {TENCENT_PAY_BY_CHANNEL[txChannel] && (
+                <FilterRow label="资费">
+                  {TENCENT_PAY_BY_CHANNEL[txChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={txPay === opt.value}
+                      label={opt.label}
+                      onClick={() => setTxPay(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 7. 芒果TV筛选面板 */}
+      {source === 'mangguo' && (
+        <div key="discover-mangguo" className={FILTER_PANEL_CLASS}>
+          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
+            {MANGGUO_CHANNEL_OPTIONS.map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={mgChannel === opt.value}
+                label={opt.label}
+                onClick={() => handleMgChannelChange(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          <FilterRow label="排序">
+            {MANGGUO_SORT_OPTIONS.map(opt => (
+              <FilterChip
+                key={opt.value}
+                active={mgSort === opt.value}
+                label={opt.label}
+                onClick={() => setMgSort(opt.value)}
+              />
+            ))}
+          </FilterRow>
+
+          {renderCollapsible(
+            <>
+              {MANGGUO_KIND_BY_CHANNEL[mgChannel] && (
+                <FilterRow label="类型">
+                  {MANGGUO_KIND_BY_CHANNEL[mgChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={mgKind === opt.value}
+                      label={opt.label}
+                      onClick={() => setMgKind(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {MANGGUO_AREA_BY_CHANNEL[mgChannel] && (
+                <FilterRow label="地区">
+                  {MANGGUO_AREA_BY_CHANNEL[mgChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={mgArea === opt.value}
+                      label={opt.label}
+                      onClick={() => setMgArea(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {(mgChannel === 'tv' || mgChannel === 'movie') && (
+                <FilterRow label="年份">
+                  {RECENT_10_YEAR_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={mgYear === opt.value}
+                      label={opt.label}
+                      onClick={() => setMgYear(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
+
+              {MANGGUO_PAY_BY_CHANNEL[mgChannel] && (
+                <FilterRow label="付费">
+                  {MANGGUO_PAY_BY_CHANNEL[mgChannel].map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={mgPay === opt.value}
+                      label={opt.label}
+                      onClick={() => setMgPay(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
+              )}
             </>
           )}
         </div>

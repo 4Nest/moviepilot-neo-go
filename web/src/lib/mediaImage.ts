@@ -1,4 +1,4 @@
-const DOUBAN_IMG_HOST_RE = /^https?:\/\/[^/]*doubanio\.com\//i
+const PROXY_IMG_HOST_RE = /^https?:\/\/[^/]*(?:doubanio\.com|hdslb\.com|qpic\.cn|gtimg\.com|hitv\.com|mgtv\.com|hunantv\.com)\//i
 const CLOUD115_AVATAR_HOST_RE = /^https?:\/\/[^/]*(?:\.115\.com|\.115cdn\.net)\//i
 
 /**
@@ -19,7 +19,7 @@ export function resolveCloud115AvatarUrl(raw?: string | null): string | undefine
 
 /**
  * 统一解析影视海报、剧照与演职员头像 URL：
- * - 豆瓣 `*.doubanio.com` 域名统一走后端 `/api/v1/system/img/0` 防盗链代理；
+ * - 豆瓣及内置流媒体探索源（哔哩哔哩、腾讯视频、芒果TV）防盗链图片统一走后端 `/api/v1/system/img/0` 代理；
  * - TMDB 相对路径 `/xxx.jpg` 自动补齐指定尺寸前缀；
  * - 其余合法 http(s) / 站内 `/api/` 路径原样透传。
  */
@@ -30,7 +30,7 @@ export function resolveMediaImageUrl(
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (!trimmed) return undefined
-  if (DOUBAN_IMG_HOST_RE.test(trimmed)) {
+  if (PROXY_IMG_HOST_RE.test(trimmed)) {
     return `/api/v1/system/img/0?imgurl=${encodeURIComponent(trimmed)}`
   }
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/api/')) {

@@ -976,12 +976,17 @@ html[data-privacy="true"] .mp-privacy:not(input):not(textarea):is(.line-clamp-1,
   }
 }
 
-/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的高斯模糊 */
+/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的高斯模糊；
+   有值单行输入框增加 6px 内缩进，让首字符左侧高斯羽化落于 content-box 内彻底消除左切刀口。 */
 html[data-privacy="true"] input.mp-privacy,
 html[data-privacy="true"] textarea.mp-privacy {
   color: transparent;
   text-shadow: var(--mp-privacy-shadow);
   user-select: none;
+}
+
+html[data-privacy="true"] input.mp-privacy:not(:placeholder-shown) {
+  text-indent: 6px;
 }
 
 html[data-privacy="true"] input.mp-privacy::placeholder,
