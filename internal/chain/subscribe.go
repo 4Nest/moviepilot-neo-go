@@ -1566,7 +1566,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				return round, nil
 			}
 			libSnap := cloneSubscribeUserSnapshot(latest)
-			changed, alreadyComplete := c.applyPresenceResultToSub(latest, presence)
+			changed, alreadyComplete := c.applyPresenceResultToSub(ctx, latest, presence)
 			if alreadyComplete {
 				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
 				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
@@ -7638,10 +7638,10 @@ func (c *SubscribeChain) applyLibraryPresenceToSub(ctx context.Context, sub *Sub
 	if !ok {
 		return false, false
 	}
-	return c.applyPresenceResultToSub(sub, presence)
+	return c.applyPresenceResultToSub(ctx, sub, presence)
 }
 
-func (c *SubscribeChain) applyPresenceResultToSub(sub *SubscribeRecord, presence LibraryPresence) (changed bool, alreadyComplete bool) {
+func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *SubscribeRecord, presence LibraryPresence) (changed bool, alreadyComplete bool) {
 	if sub == nil || sub.SkipLibraryCheck {
 		return false, false
 	}
@@ -7960,7 +7960,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 			continue
 		}
 		initSnap := cloneSubscribeUserSnapshot(sub)
-		changed, alreadyComplete := c.applyPresenceResultToSub(sub, presence)
+		changed, alreadyComplete := c.applyPresenceResultToSub(ctx, sub, presence)
 		if alreadyComplete {
 			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {

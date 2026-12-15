@@ -2013,7 +2013,6 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	defer func() {
 		bgCancel()
 		c.trackEnd(trackKey)
-		unlock()
 		if task.OnAsyncComplete != nil {
 			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cbCancel()
