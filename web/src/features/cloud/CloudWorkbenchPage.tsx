@@ -309,7 +309,7 @@ function countDiffKeys<T extends Record<string, any>>(a: T, b: T): number {
 }
 
 const CLOUD_HERO_GRID_CLASS =
-  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[232px_minmax(0,1fr)_208px_224px] xl:grid-cols-[248px_minmax(0,1fr)_228px_236px] items-center gap-4 lg:gap-5'
+  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[232px_minmax(0,1fr)_208px_232px] xl:grid-cols-[248px_minmax(0,1fr)_228px_236px] items-center gap-4 lg:gap-5'
 
 export default function CloudWorkbenchPage() {
   const formId = useId()
@@ -1528,8 +1528,8 @@ export default function CloudWorkbenchPage() {
                 )}
               </div>
 
-              {/* 第 4 列：快捷操作（固定列宽右对齐） */}
-              <div className="flex items-center lg:justify-end gap-1.5 shrink-0">
+              {/* 第 4 列：快捷操作（固定列宽左对齐，保证两行主/次按钮纵向齐头） */}
+              <div className="flex items-center lg:justify-start gap-1.5 shrink-0">
                 {(account || hasCookie) && (
                   <Button
                     size="sm"
@@ -1787,8 +1787,8 @@ export default function CloudWorkbenchPage() {
                       )}
                     </div>
 
-                    {/* 第 4 列：快捷操作（固定列宽右对齐） */}
-                    <div className="flex items-center lg:justify-end gap-1.5 shrink-0">
+                    {/* 第 4 列：快捷操作（固定列宽左对齐，保证两行主/次按钮纵向齐头） */}
+                    <div className="flex items-center lg:justify-start gap-1.5 shrink-0">
                       {c139Configured && (
                         <Button
                           size="sm"
