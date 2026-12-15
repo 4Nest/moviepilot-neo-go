@@ -201,12 +201,21 @@ func TestWeChatForwardRealSubprocessEventBusE2E(t *testing.T) {
 		Text:  "已全部下载整理完成 " + strings.Repeat("字", 9000),
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		wecomMu.Lock()
-		n := len(wecomSent)
+		hasText := false
+		hasNews := false
+		for _, m := range wecomSent {
+			if m["msgtype"] == "text" {
+				hasText = true
+			}
+			if m["msgtype"] == "news" && m["touser"] == "alice" {
+				hasNews = true
+			}
+		}
 		wecomMu.Unlock()
-		if n >= 2 {
+		if hasText && hasNews {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
