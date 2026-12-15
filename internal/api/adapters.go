@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -942,7 +943,7 @@ func (a *pluginSubscribeAdapter) ListSubscribes(ctx context.Context, username st
 	if a.repo == nil {
 		return []pluginsdk.SubscribeItem{}, nil
 	}
-	list, err := a.repo.ListActiveSubscribes(ctx)
+	list, err := a.repo.ListActiveSubscribesLite(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -986,39 +987,116 @@ func (a *pluginSubscribeAdapter) ListSubscribes(ctx context.Context, username st
 	return out, nil
 }
 
+func normalizePluginEpisodeGroup(ep *string) string {
+	if ep == nil {
+		return ""
+	}
+	return strings.TrimSpace(*ep)
+}
+
 func (a *pluginSubscribeAdapter) UserHasSubscribe(ctx context.Context, req pluginsdk.SubscribeExistsRequest) (bool, error) {
 	if a.repo == nil {
 		return false, nil
 	}
-	list, err := a.repo.ListActiveSubscribes(ctx)
+	// 使用 Lite 列表避免扫描巨型 decision_summary，并覆盖暂停态（S/P）与 SubscribeChain.findDuplicateSubscribe 保持一致
+	list, err := a.repo.ListAllSubscribesLite(ctx)
 	if err != nil {
 		return false, err
 	}
-	reqType := domain.NormalizeMediaType(req.Type)
+	wantType := domain.NormalizeMediaType(req.Type)
+	wantDouban := strings.TrimSpace(req.DoubanID)
+	wantEpGrp := strings.TrimSpace(req.EpisodeGroup)
+	wantSeason := req.Season
+	if wantSeason == nil && wantType == domain.MediaTypeTV {
+		s1 := 1
+		wantSeason = &s1
+	}
 	for _, s := range list {
 		if req.Username != "" && s.Username != req.Username {
 			continue
 		}
-		if reqType != "" && reqType != domain.MediaTypeUnknown && s.Type != reqType {
+		if wantType != "" && wantType != domain.MediaTypeUnknown && s.Type != domain.MediaTypeUnknown && s.Type != wantType {
+			continue
+		}
+		if wantEpGrp != "" && normalizePluginEpisodeGroup(s.EpisodeGroup) != wantEpGrp {
 			continue
 		}
 		if req.TMDBID != nil && *req.TMDBID > 0 && s.TMDBID == *req.TMDBID {
-			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
 				return true, nil
 			}
 		}
-		if strings.TrimSpace(req.DoubanID) != "" && strings.TrimSpace(s.DoubanID) == strings.TrimSpace(req.DoubanID) {
-			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
+		if wantDouban != "" && strings.TrimSpace(s.DoubanID) == wantDouban {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
 				return true, nil
 			}
 		}
 		if req.BangumiID != nil && *req.BangumiID > 0 && s.BangumiID == *req.BangumiID {
-			if reqType == domain.MediaTypeMovie || req.Season == nil || s.Season == *req.Season {
+			if wantType == domain.MediaTypeMovie || wantSeason == nil || s.Season == *wantSeason {
 				return true, nil
 			}
 		}
 	}
 	return false, nil
+}
+
+func validatePluginSubscribeSavePath(ctx context.Context, database *db.DB, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("save_path 含非法空字节")
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", errors.New("save_path 必须为绝对路径")
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(trimmed, "\\", "/"), "/") {
+		if seg == ".." {
+			return "", errors.New("save_path 禁止包含上级目录穿越 ..")
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(trimmed))
+	for _, forbidden := range []string{"/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/usr", "/bin", "/sbin"} {
+		if cleaned == forbidden || strings.HasPrefix(cleaned, forbidden+"/") {
+			return "", fmt.Errorf("save_path 禁止指向系统受保护目录: %s", cleaned)
+		}
+	}
+	// 若宿主已配置 Directories，约束 save_path 必须落在任一已配置下载/媒体库目录根内
+	if database != nil {
+		if rawDirs, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && rawDirs != nil {
+			if arr, ok := rawDirs.([]any); ok && len(arr) > 0 {
+				roots := make([]string, 0, len(arr)*2)
+				for _, item := range arr {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					for _, k := range []string{"download_path", "library_path", "dir_src_path", "dir_dest_path"} {
+						if p, ok := m[k].(string); ok && strings.HasPrefix(strings.TrimSpace(p), "/") {
+							roots = append(roots, filepath.ToSlash(filepath.Clean(strings.TrimSpace(p))))
+						}
+					}
+				}
+				if len(roots) > 0 {
+					allowed := false
+					for _, r := range roots {
+						if r == "/" {
+							continue
+						}
+						if cleaned == r || strings.HasPrefix(cleaned, r+"/") {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						return "", fmt.Errorf("save_path (%s) 未落在系统已配置的下载或媒体库根目录内", cleaned)
+					}
+				}
+			}
+		}
+	}
+	return cleaned, nil
 }
 
 func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
@@ -1028,6 +1106,10 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	a.mu.RUnlock()
 	if sc == nil {
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: "订阅链未初始化"}, nil
+	}
+	safeSavePath, perr := validatePluginSubscribeSavePath(ctx, a.db, req.SavePath)
+	if perr != nil {
+		return &pluginsdk.AddSubscribeResponse{Success: false, Message: perr.Error()}, nil
 	}
 	var epGroup *string
 	if strings.TrimSpace(req.EpisodeGroup) != "" {
@@ -1048,7 +1130,7 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		Sites:               append([]int64(nil), req.Sites...),
 		FilterGroups:        append([]string(nil), req.FilterGroups...),
 		Downloader:          strings.TrimSpace(req.Downloader),
-		SavePath:            strings.TrimSpace(req.SavePath),
+		SavePath:            safeSavePath,
 		TargetStorage:       strings.TrimSpace(req.TargetStorage),
 		Quality:             strings.TrimSpace(req.Quality),
 		Resolution:          strings.TrimSpace(req.Resolution),
@@ -1067,14 +1149,14 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		EpisodeGroup:        epGroup,
 		State:               chain.SubscribeStateNew,
 	}
+	if req.Vote != nil {
+		rec.Vote = *req.Vote
+	}
 	if req.TMDBID != nil {
 		rec.TMDBID = *req.TMDBID
 	}
 	if req.BangumiID != nil {
 		rec.BangumiID = *req.BangumiID
-	}
-	if req.Vote != nil {
-		rec.Vote = *req.Vote
 	}
 	if req.Season != nil {
 		rec.Season = *req.Season
@@ -1119,8 +1201,12 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 			}
 		}
 	}
-	id, err := sc.AddSubscribe(ctx, rec, req.SkipIntercept, req.SkipIntercept)
+	// triggerImmediate 固定为 false，由后台 JobNewSubscribeSearch 异步补搜，避免在插件 UDS RPC 内同步跑 PT 搜索触发 35s 超时
+	id, err := sc.AddSubscribe(ctx, rec, req.SkipIntercept, false)
 	if err != nil {
+		if req.ExistOK && strings.Contains(err.Error(), "已存在") {
+			return &pluginsdk.AddSubscribeResponse{Success: true, Message: err.Error()}, nil
+		}
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: err.Error()}, nil
 	}
 	return &pluginsdk.AddSubscribeResponse{Success: true, SubscribeID: id}, nil
