@@ -710,10 +710,10 @@ export default function ProfilePage() {
                         loading="lazy"
                         decoding="async"
                         onError={() => setAvatarFailed(true)}
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-cover mp-privacy-media"
                       />
                     ) : (
-                      <span className="text-[32px] font-semibold text-[var(--accent-text)] select-none">
+                      <span className="text-[32px] font-semibold text-[var(--accent-text)] select-none mp-privacy">
                         {avatarInitial}
                       </span>
                     )}
@@ -737,9 +737,9 @@ export default function ProfilePage() {
                   />
                 </div>
 
-                <h2 className="mt-3.5 text-[17px] font-semibold text-[var(--fg-primary)]">{displayName}</h2>
+                <h2 className="mt-3.5 text-[17px] font-semibold text-[var(--fg-primary)] mp-privacy">{displayName}</h2>
                 <div className="mt-1 flex items-center justify-center gap-1.5 flex-wrap">
-                  <span className="text-xs font-mono text-[var(--fg-muted)]">@{activeUser?.name || 'admin'}</span>
+                  <span className="text-xs font-mono text-[var(--fg-muted)] mp-privacy">@{activeUser?.name || 'admin'}</span>
                   {activeUser?.is_superuser ? (
                     <Badge tone="accent">
                       <ShieldCheck className="h-3 w-3" />
@@ -839,7 +839,7 @@ export default function ProfilePage() {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                       <div>
                         <Label htmlFor={`${uid}-username`}>用户名</Label>
-                        <Input id={`${uid}-username`} value={activeUser?.name || 'admin'} disabled className="font-mono" />
+                        <Input id={`${uid}-username`} value={activeUser?.name || 'admin'} disabled className="font-mono mp-privacy" />
                       </div>
                       <div>
                         <Label htmlFor={`${uid}-nickname`}>显示昵称</Label>
@@ -849,6 +849,7 @@ export default function ProfilePage() {
                           value={nickname}
                           onChange={e => setNickname(e.target.value)}
                           placeholder="展示昵称"
+                          className="mp-privacy"
                         />
                       </div>
                       <div className="sm:col-span-2">

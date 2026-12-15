@@ -1022,7 +1022,7 @@ export function SubscribeCard({
 
               {/* 副信息行：规则组与用户备注可并存，各自优雅截断 */}
               {(primaryFilterGroup || userNote) && (
-                <div className="flex items-center gap-1.5 min-w-0 h-[18px] shrink-0 overflow-hidden">
+                <div className="flex items-center gap-1.5 min-w-0 h-[18px] shrink-0">
                   {primaryFilterGroup && (
                     <span
                       title={`过滤规则组：${filterGroups.join('、')}`}

@@ -2745,12 +2745,14 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                       className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-shadow cursor-pointer"
                     >
                       {user?.avatar && !avatarFailed ? (
-                        <img
-                          src={user.avatar}
-                          alt={user.nickname || user.name || 'admin'}
-                          onError={() => setAvatarFailed(true)}
-                          className="h-[32px] w-[32px] rounded-full object-cover border border-[var(--mp-hairline)] mp-privacy-media"
-                        />
+                        <span className="h-[32px] w-[32px] rounded-full overflow-hidden border border-[var(--mp-hairline)] inline-flex items-center justify-center shrink-0">
+                          <img
+                            src={user.avatar}
+                            alt={user.nickname || user.name || 'admin'}
+                            onError={() => setAvatarFailed(true)}
+                            className="h-full w-full object-cover mp-privacy-media"
+                          />
+                        </span>
                       ) : (
                         <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
                           {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
@@ -2763,12 +2765,14 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   {/* 顶部 40px 头像与角色 */}
                   <div className="px-2 py-2 flex items-center gap-2.5">
                     {user?.avatar && !avatarFailed ? (
-                      <img
-                        src={user.avatar}
-                        alt={user.nickname || user.name || 'admin'}
-                        onError={() => setAvatarFailed(true)}
-                        className="h-[40px] w-[40px] rounded-full object-cover border border-[var(--mp-hairline)] shrink-0 mp-privacy-media"
-                      />
+                      <span className="h-[40px] w-[40px] rounded-full overflow-hidden border border-[var(--mp-hairline)] inline-flex items-center justify-center shrink-0">
+                        <img
+                          src={user.avatar}
+                          alt={user.nickname || user.name || 'admin'}
+                          onError={() => setAvatarFailed(true)}
+                          className="h-full w-full object-cover mp-privacy-media"
+                        />
+                      </span>
                     ) : (
                       <span className="h-[40px] w-[40px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-sm font-semibold flex items-center justify-center shrink-0 mp-privacy">
                         {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}

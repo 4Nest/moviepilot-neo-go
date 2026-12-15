@@ -59,6 +59,7 @@ export function Select({
   placeholder = '请选择',
   size = 'md',
   className,
+  valueClassName,
   disabled,
   id,
   'aria-label': ariaLabel,
@@ -69,6 +70,7 @@ export function Select({
   placeholder?: string
   size?: 'sm' | 'md'
   className?: string
+  valueClassName?: string
   disabled?: boolean
   id?: string
   'aria-label'?: string
@@ -93,7 +95,7 @@ export function Select({
           className,
         )}
       >
-        <span className="truncate text-left">
+        <span className={cn('truncate text-left', valueClassName)}>
           <SelectPrimitive.Value placeholder={placeholder} />
         </span>
         <SelectPrimitive.Icon asChild>

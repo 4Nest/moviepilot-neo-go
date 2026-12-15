@@ -859,7 +859,7 @@ export function StrmManagementTab({
                           <Badge
                             tone={miTone}
                             className="shrink-0"
-                            title={miStatus === 'failed' && rec.mediainfo_error ? rec.mediainfo_error : undefined}
+                            title={!privacyMode && miStatus === 'failed' && rec.mediainfo_error ? rec.mediainfo_error : undefined}
                           >
                             {miLabel}
                           </Badge>
@@ -873,8 +873,9 @@ export function StrmManagementTab({
                           <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
                         </div>
                         {miStatus === 'failed' && rec.mediainfo_error && (
-                          <div className="text-[11px] text-[var(--status-err)] truncate" title={rec.mediainfo_error}>
-                            失败原因：{rec.mediainfo_error}
+                          <div className="flex items-center gap-1 text-[11px] text-[var(--status-err)] min-w-0" title={privacyMode ? undefined : rec.mediainfo_error}>
+                            <span className="shrink-0">失败原因：</span>
+                            <span className="truncate mp-privacy">{rec.mediainfo_error}</span>
                           </div>
                         )}
                       </div>
@@ -970,7 +971,10 @@ export function StrmManagementTab({
               </div>
               <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 text-xs">
                 <span className="text-xs text-[var(--fg-muted)] tabular-nums">
-                  第 {strmPage + 1} 页 · 本页 {strmItems.length} 条{totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? ` / 共 ${totalStrm} 条` : ''}
+                  第 {strmPage + 1} 页 · 本页 {strmItems.length} 条
+                  {totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? (
+                    <> / 共 <span className="mp-privacy">{totalStrm}</span> 条</>
+                  ) : null}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button

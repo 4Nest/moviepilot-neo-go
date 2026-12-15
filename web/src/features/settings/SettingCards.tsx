@@ -475,7 +475,7 @@ export function DownloaderCard({
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate" title={downloader.name}>
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy" title={downloader.name}>
                 {downloader.name}
               </span>
               {downloader.default && enabled && (
@@ -506,16 +506,16 @@ export function DownloaderCard({
           <div
             className={cn(
               'mt-1 flex items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--fg-muted)] min-w-0',
-              enabled && stats && (stats.upload_speed || stats.download_speed) ? 'flex-wrap' : 'truncate',
+              enabled && stats && (stats.upload_speed || stats.download_speed) && 'flex-wrap',
             )}
           >
             {enabled && stats && (stats.upload_speed || stats.download_speed) ? (
               <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums text-[var(--fg-secondary)]">
                 <span className="whitespace-nowrap" aria-label={`上传 ${formatSpeed(stats.upload_speed)}`}>
-                  ↑ {formatSpeed(stats.upload_speed)}
+                  ↑ <span className="mp-privacy">{formatSpeed(stats.upload_speed)}</span>
                 </span>
                 <span className="whitespace-nowrap" aria-label={`下载 ${formatSpeed(stats.download_speed)}`}>
-                  ↓ {formatSpeed(stats.download_speed)}
+                  ↓ <span className="mp-privacy">{formatSpeed(stats.download_speed)}</span>
                 </span>
               </span>
             ) : (
@@ -580,7 +580,7 @@ export function MediaServerCard({
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate" title={server.name}>
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy" title={server.name}>
                 {server.name}
               </span>
               {typeKey === 'plex' && (
@@ -603,7 +603,7 @@ export function MediaServerCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] min-w-0">
             <span className="shrink-0">{meta.label}</span>
             <span>·</span>
             <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
@@ -804,7 +804,7 @@ export function NotificationChannelCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] min-w-0">
             <span>{meta.label}</span>
             <span>·</span>
             <span>{enabled ? '已启用' : '未启用'}</span>

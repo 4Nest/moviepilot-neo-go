@@ -2727,7 +2727,7 @@ export default function WorkflowsPage() {
 
                   {/* 底部：简洁运行统计 + 高频快捷操作（启停 / 立即执行 / 编排画布） */}
                   <div className="mt-auto px-4 pb-3.5 pt-2 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1 text-xs truncate">
+                    <div className="min-w-0 flex-1 text-xs">
                       {isRunning ? (
                         <span className="inline-flex items-center gap-1 text-[var(--accent-text)] font-medium">
                           <Activity className="h-3 w-3 animate-pulse shrink-0" />

@@ -1700,7 +1700,7 @@ export default function CloudWorkbenchPage() {
                             <Badge tone="neutral">未配置</Badge>
                           )}
                         </div>
-                        <div className="text-xs tabular-nums text-[var(--fg-muted)] truncate flex items-center gap-1.5">
+                        <div className="text-xs tabular-nums text-[var(--fg-muted)] flex items-center gap-1.5 min-w-0">
                           {c139Configured ? (
                             <>
                               <span className="mp-privacy truncate">
@@ -2162,7 +2162,9 @@ export default function CloudWorkbenchPage() {
                       Neo-Warp 302 反代
                     </h2>
                     <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
-                      {warp?.enabled ? (warp.listen_port ? `:${warp.listen_port}` : '运行中') : '已停止'}
+                      {warp?.enabled ? (
+                        warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
+                      ) : '已停止'}
                     </Badge>
                   </div>
                   <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
@@ -2262,6 +2264,7 @@ export default function CloudWorkbenchPage() {
                       max={65535}
                       value={neoWarpForm.port}
                       onValueChange={v => setNeoWarpForm(prev => ({ ...prev, port: v }))}
+                      inputClassName="mp-privacy"
                     />
                   </div>
                   <div>
@@ -2314,6 +2317,7 @@ export default function CloudWorkbenchPage() {
                             label: String(s.name),
                           }))}
                         className="w-full sm:w-36 shrink-0"
+                        valueClassName={selectedNeoWarpServer ? 'mp-privacy' : undefined}
                       />
                     )}
                   </div>

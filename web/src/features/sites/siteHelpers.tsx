@@ -325,6 +325,7 @@ export function SiteFavicon({
   }, [site.id])
 
   const initial = (site.name || site.domain || 'S').trim().slice(0, 1).toUpperCase()
+  const isPrivateSite = !site.public
   const boxCls = size === 'sm' ? 'h-7 w-7 rounded-lg p-1 text-xs' : 'h-9 w-9 rounded-[9px] p-1 text-sm'
 
   return (
@@ -341,10 +342,10 @@ export function SiteFavicon({
           alt={site.name}
           loading="lazy"
           onError={() => setFailed(true)}
-          className="h-full w-full object-contain"
+          className={cn('h-full w-full object-contain', isPrivateSite && 'mp-privacy-media')}
         />
       ) : (
-        <span className="font-semibold text-[var(--fg-secondary)] select-none">{initial}</span>
+        <span className={cn('font-semibold text-[var(--fg-secondary)] select-none', isPrivateSite && 'mp-privacy')}>{initial}</span>
       )}
     </div>
   )

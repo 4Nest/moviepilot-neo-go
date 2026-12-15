@@ -1809,7 +1809,7 @@ export function LogConsolePanel({
                           {showFieldPills && fieldPills.length > 0 && (
                             <div
                               data-testid="log-field-pills"
-                              className="hidden md:flex items-center gap-1 shrink-0 max-w-[38%] overflow-hidden"
+                              className="hidden md:flex items-center gap-1 shrink-0 max-w-[38%]"
                             >
                               {fieldPills.map(pill => (
                                 <span

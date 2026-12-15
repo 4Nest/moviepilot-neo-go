@@ -416,12 +416,12 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
           <span className="inline-flex items-center gap-0.5 text-[var(--status-info)]">
             <ArrowDown className="h-[14px] w-[14px] shrink-0" aria-hidden="true" />
             <span className="sr-only">下载速率 </span>
-            {formatTaskSpeed(task.dlspeed)}
+            <span className="mp-privacy">{formatTaskSpeed(task.dlspeed)}</span>
           </span>
           <span className="inline-flex items-center gap-0.5 text-[var(--status-ok)]">
             <ArrowUp className="h-[14px] w-[14px] shrink-0" aria-hidden="true" />
             <span className="sr-only">上传速率 </span>
-            {formatTaskSpeed(task.upspeed)}
+            <span className="mp-privacy">{formatTaskSpeed(task.upspeed)}</span>
           </span>
         </div>
 
@@ -906,12 +906,12 @@ export default function DownloadsPage() {
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-info)]">
               <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总下载速率 </span>
-              {formatSpeed(counts.totalDlSpeed)}
+              <span className="mp-privacy">{formatSpeed(counts.totalDlSpeed)}</span>
             </span>
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-ok)]">
               <ArrowUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总上传速率 </span>
-              {formatSpeed(counts.totalUlSpeed)}
+              <span className="mp-privacy">{formatSpeed(counts.totalUlSpeed)}</span>
             </span>
             <span className="text-[var(--fg-muted)]">
               共 <strong className="font-semibold text-[var(--fg-secondary)]">{rawTasks.length}</strong> 项活跃任务

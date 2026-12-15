@@ -272,7 +272,7 @@ export function SiteCard({
               <span className="text-[11px] font-medium text-[var(--accent-text)] shrink-0">浏览资源 →</span>
             </div>
           ) : (
-            <div className="mp-well w-full px-3 py-2.5 grid grid-cols-[1fr_auto] items-center gap-3 mp-privacy">
+            <div className="mp-well w-full px-3 py-2.5 grid grid-cols-[1fr_auto] items-center gap-3">
               {/* 左侧主指标：上传 / 下载流量对比 */}
               <div className="grid grid-cols-2 gap-2.5 min-w-0 tabular-nums">
                 <div className="min-w-0" title="上传量">
@@ -280,7 +280,7 @@ export function SiteCard({
                     <ArrowUp className="h-2.5 w-2.5 text-[var(--status-ok)] shrink-0" aria-hidden="true" />
                     <span>上传</span>
                   </div>
-                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-none">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-none mp-privacy">
                     {userData ? formatBytes(userData.upload || 0) : '—'}
                   </div>
                 </div>
@@ -289,7 +289,7 @@ export function SiteCard({
                     <ArrowDown className="h-2.5 w-2.5 text-[var(--status-info)] shrink-0" aria-hidden="true" />
                     <span>下载</span>
                   </div>
-                  <div className="text-[13.5px] font-medium text-[var(--fg-secondary)] truncate leading-none">
+                  <div className="text-[13.5px] font-medium text-[var(--fg-secondary)] truncate leading-none mp-privacy">
                     {userData ? formatBytes(userData.download || 0) : '—'}
                   </div>
                 </div>
@@ -301,7 +301,7 @@ export function SiteCard({
                   <div className="h-3.5 flex items-center justify-end text-[11px] text-[var(--fg-muted)] leading-none mb-1.5">
                     <span>分享率</span>
                   </div>
-                  <div className={cn('text-[13.5px] font-semibold leading-none', ratioToneCls)}>
+                  <div className={cn('text-[13.5px] font-semibold leading-none mp-privacy', ratioToneCls)}>
                     {formatRatio(userData?.ratio)}
                   </div>
                 </div>
@@ -313,7 +313,7 @@ export function SiteCard({
                     <Sprout className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                     <span>做种</span>
                   </div>
-                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-none">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-none mp-privacy">
                     {userData ? userData.seeding : '—'}
                   </div>
                 </div>

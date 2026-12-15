@@ -62,17 +62,21 @@ export function SiteIconBadge({
 
   if (iconUrl && !imgError) {
     return (
-      <img
-        src={iconUrl}
-        alt={privacyMode ? '站点图标' : siteName || '站点图标'}
-        loading="lazy"
-        onError={() => setImgError(true)}
+      <span
         className={cn(
           dimClass,
-          'object-cover shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
+          'inline-flex items-center justify-center overflow-hidden shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
           className,
         )}
-      />
+      >
+        <img
+          src={iconUrl}
+          alt={privacyMode ? '站点图标' : siteName || '站点图标'}
+          loading="lazy"
+          onError={() => setImgError(true)}
+          className="h-full w-full object-cover mp-privacy-media"
+        />
+      </span>
     )
   }
 
@@ -487,8 +491,11 @@ export function TorrentCard({
           <div className={cn('px-[15px] pt-[13px] flex items-start justify-between gap-2', batchMode && 'pl-10')}>
             <div className="min-w-0 flex-1 flex items-center gap-1.5">
               <span
-                title={privacyMode ? undefined : mediaTitle}
-                className="text-sm font-semibold leading-[1.35] text-[var(--fg-primary)] truncate mp-privacy"
+                title={!m?.title?.trim() && privacyMode ? undefined : mediaTitle}
+                className={cn(
+                  'text-sm font-semibold leading-[1.35] text-[var(--fg-primary)] truncate',
+                  !m?.title?.trim() && 'mp-privacy',
+                )}
               >
                 {mediaTitle}
               </span>
@@ -867,7 +874,12 @@ export function TorrentRowItem({
           <div className="min-w-0 flex-1 space-y-1">
             {/* 行 1：媒体名 + 季集 + 已下载 + 促销 + 倒计时 + 发布时间 */}
             <div className="flex items-center flex-wrap gap-1.5">
-              <span className="text-sm font-semibold leading-[1.35] text-[var(--fg-primary)] mp-privacy">
+              <span
+                className={cn(
+                  'text-sm font-semibold leading-[1.35] text-[var(--fg-primary)]',
+                  !m?.title?.trim() && 'mp-privacy',
+                )}
+              >
                 {mediaTitle}
               </span>
               {m?.season_episode && (

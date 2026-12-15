@@ -2140,7 +2140,7 @@ export default function FilesPage() {
                                 openRowItem()
                               }}
                               title={privacyMode ? undefined : item.name}
-                              className="min-w-6 min-h-6 max-w-full inline-flex items-center text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-text)] cursor-pointer transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
+                              className="min-w-6 min-h-6 max-w-full pr-3 inline-flex items-center text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-text)] cursor-pointer transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
                             >
                               <span className="truncate mp-privacy">{item.name}</span>
                             </button>
