@@ -1537,6 +1537,11 @@ func (d *DB) caseInsensitiveLikeOp() string {
 
 // ListStrmRecords 按关键词与分页列出 strm_record（双库大小写不敏感匹配，转义通配符并覆盖 remote_file_id）。
 func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset int) ([]domain.StrmRecord, error) {
+	return d.ListStrmRecordsFiltered(ctx, keyword, "", limit, offset)
+}
+
+// ListStrmRecordsFiltered 按关键词、MediaInfo 状态筛选与分页列出 strm_record（状态条件下推至 SQL，避免 100 条外异常漏查）。
+func (d *DB) ListStrmRecordsFiltered(ctx context.Context, keyword, statusFilter string, limit, offset int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -1544,12 +1549,24 @@ func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset 
 		offset = 0
 	}
 	q := `SELECT ` + strmRecordCols + ` FROM strm_record`
-	args := []any{}
+	where := make([]string, 0, 2)
+	args := make([]any, 0, 8)
 	if kw := strings.TrimSpace(keyword); kw != "" {
 		like := buildWildcardLikePattern(kw)
 		op := d.caseInsensitiveLikeOp()
-		q += fmt.Sprintf(` WHERE strm_path %s ? ESCAPE '\' OR media_rel_path %s ? ESCAPE '\' OR cloud_path %s ? ESCAPE '\' OR pick_code %s ? ESCAPE '\' OR remote_file_id %s ? ESCAPE '\'`, op, op, op, op, op)
+		where = append(where, fmt.Sprintf(`(strm_path %s ? ESCAPE '\' OR media_rel_path %s ? ESCAPE '\' OR cloud_path %s ? ESCAPE '\' OR pick_code %s ? ESCAPE '\' OR remote_file_id %s ? ESCAPE '\')`, op, op, op, op, op))
 		args = append(args, like, like, like, like, like)
+	}
+	switch strings.ToLower(strings.TrimSpace(statusFilter)) {
+	case "ready":
+		where = append(where, `mediainfo_status = 'ready'`)
+	case "pending":
+		where = append(where, `mediainfo_status <> 'ready'`)
+	case "failed":
+		where = append(where, `(mediainfo_status = 'failed' OR play_fail_count > 0)`)
+	}
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	q += ` ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)

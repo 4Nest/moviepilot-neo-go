@@ -525,9 +525,28 @@ func (d *DB) LoadAllCloudFileCache(ctx context.Context, storageSlug string) ([]C
 	return out, rows.Err()
 }
 
-// ListStrmMediaInfoStatusMap 批量查询一组 media_rel_path 对应的 MediaInfo 探测状态（ready|pending|failed）。
-func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) (map[string]string, error) {
-	out := make(map[string]string, len(relPaths))
+// StrmMediaInfoStatusDetail 描述单条 STRM 关联 MediaInfo 的合并状态与最近一次探测错误。
+type StrmMediaInfoStatusDetail struct {
+	Status    string
+	LastError string
+}
+
+func mediaInfoStatusPriority(status string) int {
+	switch status {
+	case "ready":
+		return 3
+	case "pending":
+		return 2
+	case "":
+		return 0
+	default:
+		return 1
+	}
+}
+
+// ListStrmMediaInfoStatusDetailMap 批量查询一组 media_rel_path 的 MediaInfo 合并状态与错误详情（按 ready > pending > failed 优先级收敛，避免旧 key 覆写新 ready 状态）。
+func (d *DB) ListStrmMediaInfoStatusDetailMap(ctx context.Context, relPaths []string) (map[string]StrmMediaInfoStatusDetail, error) {
+	out := make(map[string]StrmMediaInfoStatusDetail, len(relPaths))
 	if len(relPaths) == 0 {
 		return out, nil
 	}
@@ -545,19 +564,50 @@ func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) 
 	if len(unique) == 0 {
 		return out, nil
 	}
-	q := `SELECT media_rel_path, probe_status FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
+	q := `SELECT storage_slug, media_rel_path, probe_status, last_error FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
 	rows, err := d.Query(ctx, q, unique...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var rp, st string
-		if err := rows.Scan(&rp, &st); err == nil && rp != "" {
-			out[rp] = st
+		var slug, rp, st string
+		var lastErr sql.NullString
+		if err := rows.Scan(&slug, &rp, &st, &lastErr); err != nil || rp == "" {
+			continue
+		}
+		for _, key := range []string{slug + "\x00" + rp, rp} {
+			cur, exists := out[key]
+			newPrio := mediaInfoStatusPriority(st)
+			curPrio := mediaInfoStatusPriority(cur.Status)
+			if !exists || newPrio > curPrio || (newPrio == curPrio && cur.LastError == "" && strings.TrimSpace(lastErr.String) != "") {
+				errText := strings.TrimSpace(lastErr.String)
+				if st == "ready" {
+					errText = ""
+				}
+				out[key] = StrmMediaInfoStatusDetail{Status: st, LastError: errText}
+			}
 		}
 	}
 	return out, rows.Err()
+}
+
+// ListStrmMediaInfoStatusMap 批量查询一组 media_rel_path 对应的 MediaInfo 探测状态（ready|pending|failed）。
+func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) (map[string]string, error) {
+	details, err := d.ListStrmMediaInfoStatusDetailMap(ctx, relPaths)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(relPaths))
+	for _, rp := range relPaths {
+		if rp == "" {
+			continue
+		}
+		if d, ok := details[rp]; ok && d.Status != "" {
+			out[rp] = d.Status
+		}
+	}
+	return out, nil
 }
 
 var _ domain.StrmMetaStore = (*DB)(nil)

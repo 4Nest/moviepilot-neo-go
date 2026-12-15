@@ -624,6 +624,22 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		return fail("download_head", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		// 416 常见于云端文件本身已为 0 字节（损坏或被网盘屏蔽置空），补发一次 HEAD 精准判因
+		if headReq, herr := http.NewRequestWithContext(ctx, http.MethodHead, link.URL, nil); herr == nil {
+			for k, v := range link.Headers {
+				headReq.Header.Set(k, v)
+			}
+			if headResp, herr := p.HTTPClient.Do(headReq); herr == nil {
+				cl := headResp.ContentLength
+				_ = headResp.Body.Close()
+				if cl == 0 {
+					return fail("empty_cloud_file", errors.New("云端文件为空（0 字节，可能已损坏或被网盘屏蔽）"))
+				}
+			}
+		}
+		return fail("http_status", errors.New("云端探测 HTTP 416（文件大小异常或不支持 Range 读取）"))
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return fail("http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode))
 	}

@@ -106,6 +106,7 @@ interface StrmOverviewData {
 
 interface StrmRecordViewItem extends StrmRecordItem {
   mediainfo_status?: 'ready' | 'pending' | 'failed' | string
+  mediainfo_error?: string
 }
 
 interface RawStrmSubLibraryAudit extends Partial<StrmSubLibraryAudit> {
@@ -855,7 +856,11 @@ export function StrmManagementTab({
                           >
                             {getBasename(rec.media_rel_path) || rec.media_rel_path}
                           </span>
-                          <Badge tone={miTone} className="shrink-0">
+                          <Badge
+                            tone={miTone}
+                            className="shrink-0"
+                            title={miStatus === 'failed' && rec.mediainfo_error ? rec.mediainfo_error : undefined}
+                          >
                             {miLabel}
                           </Badge>
                         </div>
@@ -867,6 +872,11 @@ export function StrmManagementTab({
                           <span className="opacity-40 shrink-0">·</span>
                           <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
                         </div>
+                        {miStatus === 'failed' && rec.mediainfo_error && (
+                          <div className="text-[11px] text-[var(--status-err)] truncate" title={rec.mediainfo_error}>
+                            失败原因：{rec.mediainfo_error}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] mr-1">

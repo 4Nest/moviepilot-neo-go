@@ -697,7 +697,7 @@ func (s *Server) handleCloudStrmRecords(w http.ResponseWriter, r *http.Request) 
 	statusFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	limit := parseIntQuery(r, "limit", 100)
 	offset := parseIntQuery(r, "offset", 0)
-	list, err := s.deps.DB.ListStrmRecords(r.Context(), keyword, limit, offset)
+	list, err := s.deps.DB.ListStrmRecordsFiltered(r.Context(), keyword, statusFilter, limit, offset)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询 STRM 索引失败")
 		return
@@ -708,35 +708,31 @@ func (s *Server) handleCloudStrmRecords(w http.ResponseWriter, r *http.Request) 
 			relPaths = append(relPaths, rec.MediaRelPath)
 		}
 	}
-	miStatusMap, _ := s.deps.DB.ListStrmMediaInfoStatusMap(r.Context(), relPaths)
+	miDetailMap, _ := s.deps.DB.ListStrmMediaInfoStatusDetailMap(r.Context(), relPaths)
 
 	type strmRecordView struct {
 		domain.StrmRecord
 		MediaInfoStatus string `json:"mediainfo_status"`
+		MediaInfoError  string `json:"mediainfo_error,omitempty"`
 	}
 	items := make([]strmRecordView, 0, len(list))
 	for _, rec := range list {
-		miStatus := miStatusMap[rec.MediaRelPath]
+		detail, ok := miDetailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath]
+		if !ok {
+			detail = miDetailMap[rec.MediaRelPath]
+		}
+		miStatus := detail.Status
 		if miStatus == "" {
 			miStatus = "pending"
 		}
-		switch statusFilter {
-		case "ready":
-			if miStatus != "ready" {
-				continue
-			}
-		case "pending":
-			if miStatus == "ready" {
-				continue
-			}
-		case "failed":
-			if rec.PlayFailCount <= 0 && miStatus != "failed" {
-				continue
-			}
+		miErr := detail.LastError
+		if miStatus == "ready" {
+			miErr = ""
 		}
 		items = append(items, strmRecordView{
 			StrmRecord:      rec,
 			MediaInfoStatus: miStatus,
+			MediaInfoError:  miErr,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "items": items, "data": items})

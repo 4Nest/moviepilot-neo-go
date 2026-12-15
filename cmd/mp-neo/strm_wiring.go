@@ -410,28 +410,38 @@ func bindCloudLifeEventToStrm(
 			if !ok || mapping == nil || !mapping.AutoSync {
 				return
 			}
+			slug := firstNonEmptyStrLocal(ce.StorageSlug, mapping.StorageSlug, "u115")
+			writeSource := "life_event"
+			if database != nil {
+				if existingRec, _ := database.GetStrmByPath(ctx, targetStrm); existingRec != nil && existingRec.Source == "organize" {
+					writeSource = "organize"
+				}
+			}
 			if _, err := strmWriter.WriteAtomic(ctx, strm.WriteInput{
 				MediaRelPath:   mediaRel,
 				TargetStrmPath: targetStrm,
-				StorageSlug:    firstNonEmptyStrLocal(ce.StorageSlug, mapping.StorageSlug, "u115"),
+				StorageSlug:    slug,
 				RemoteFileID:   ce.RemoteFileID,
 				PickCode:       ce.PickCode,
 				CloudPath:      ce.CloudPath,
 				FileSize:       ce.FileSize,
 				SHA1:           ce.SHA1,
-				Source:         "life_event",
+				Source:         writeSource,
 				CloudUploaded:  true,
 			}); err != nil && logger != nil {
 				logger.WarnContext(ctx, "LifeEvent 增量生成 STRM 失败", "cloud_path", ce.CloudPath, "error", err.Error())
 				return
 			}
 			if database != nil {
-				slug := firstNonEmptyStrLocal(ce.StorageSlug, mapping.StorageSlug, "u115")
 				mk := strm.MediaKeyForRecord(&domain.StrmRecord{
 					StorageSlug: slug, PickCode: ce.PickCode, RemoteFileID: ce.RemoteFileID,
 					CloudPath: ce.CloudPath, MediaRelPath: mediaRel.String(),
 				})
-				if existing, _ := database.GetStrmMediaInfo(ctx, slug, mk); existing == nil || existing.ProbeStatus != "ready" {
+				existingByKey, _ := database.GetStrmMediaInfo(ctx, slug, mk)
+				existingByRel, _ := database.GetStrmMediaInfoByStorageAndRelPath(ctx, slug, mediaRel.String())
+				alreadyReady := (existingByKey != nil && existingByKey.ProbeStatus == "ready") ||
+					(existingByRel != nil && existingByRel.ProbeStatus == "ready")
+				if !alreadyReady {
 					_ = database.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
 						StorageSlug:  slug,
 						MediaKey:     mk,
