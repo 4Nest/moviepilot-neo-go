@@ -297,12 +297,14 @@ function InstanceCardShell({
   disabledVisual,
   dragProps,
   footerBar,
+  className,
   children,
 }: {
   onClick: () => void
   disabledVisual?: boolean
   dragProps?: CardDragProps
   footerBar?: React.ReactNode
+  className?: string
   children: React.ReactNode
 }) {
   return (
@@ -328,6 +330,7 @@ function InstanceCardShell({
         disabledVisual && 'opacity-70',
         dragProps?.isDragging && 'opacity-45 scale-[0.99]',
         dragProps?.isDragOver && 'is-selected ring-2 ring-[var(--accent-primary)]/40',
+        className,
       )}
     >
       {children}
@@ -349,6 +352,29 @@ function DragHandleIcon({ visible }: { visible?: boolean }) {
   )
 }
 
+/**
+ * 卡片右上角悬停浮层操作栏：
+ * - 桌面端（@media(hover:hover)）平时绝对定位隐身且 0px 占位，绝不挤占标题/标签宽度，同时防止 disabled 按钮残留半透明箭头；
+ * - 悬停或键盘聚焦卡片时在右上角优雅浮现；触屏设备保留流式常驻便于直接点击。
+ */
+function CardHoverActions({ children, className }: { children: React.ReactNode; className?: string }) {
+  return (
+    <div
+      className={cn(
+        'flex items-center gap-0.5 shrink-0 transition-opacity duration-150',
+        '[@media(hover:hover)]:absolute [@media(hover:hover)]:top-2.5 [@media(hover:hover)]:right-2.5 [@media(hover:hover)]:z-10',
+        '[@media(hover:hover)]:rounded-lg [@media(hover:hover)]:bg-[var(--bg-elevated)]/95 [@media(hover:hover)]:border [@media(hover:hover)]:border-[var(--border-hairline)] [@media(hover:hover)]:px-1 [@media(hover:hover)]:py-0.5 [@media(hover:hover)]:shadow-xs [@media(hover:hover)]:backdrop-blur-xs',
+        '[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:pointer-events-none',
+        '[@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:pointer-events-auto',
+        '[@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-focus-within:pointer-events-auto',
+        className,
+      )}
+    >
+      {children}
+    </div>
+  )
+}
+
 function CardIconAction({
   title,
   ariaLabel,
@@ -357,6 +383,7 @@ function CardIconAction({
   loading,
   disabled,
   alwaysVisible,
+  inOverlay,
   children,
 }: {
   title: string
@@ -366,6 +393,7 @@ function CardIconAction({
   loading?: boolean
   disabled?: boolean
   alwaysVisible?: boolean
+  inOverlay?: boolean
   children: React.ReactNode
 }) {
   return (
@@ -379,10 +407,10 @@ function CardIconAction({
         onClick()
       }}
       className={cn(
-        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:opacity-35 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
-        alwaysVisible
-          ? 'opacity-100'
-          : 'opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100',
+        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+        inOverlay || alwaysVisible
+          ? 'opacity-100 disabled:opacity-35'
+          : 'opacity-100 disabled:opacity-35 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:disabled:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:disabled:opacity-35 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-focus-within:disabled:opacity-35 [@media(hover:hover)]:focus-visible:opacity-100',
         danger
           ? 'text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)]'
           : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)]',
@@ -393,7 +421,15 @@ function CardIconAction({
   )
 }
 
-function CardMoveActions({ label, dragProps }: { label: string; dragProps?: CardDragProps }) {
+function CardMoveActions({
+  label,
+  dragProps,
+  inOverlay,
+}: {
+  label: string
+  dragProps?: CardDragProps
+  inOverlay?: boolean
+}) {
   if (!dragProps || (!dragProps.onMoveUp && !dragProps.onMoveDown)) return null
   if (!dragProps.canMoveUp && !dragProps.canMoveDown) return null
   return (
@@ -403,6 +439,7 @@ function CardMoveActions({ label, dragProps }: { label: string; dragProps?: Card
           title={`上移 ${label}`}
           ariaLabel={`上移 ${label}`}
           disabled={!dragProps.canMoveUp}
+          inOverlay={inOverlay}
           onClick={dragProps.onMoveUp}
         >
           <ArrowUp className="h-3.5 w-3.5" />
@@ -413,6 +450,7 @@ function CardMoveActions({ label, dragProps }: { label: string; dragProps?: Card
           title={`下移 ${label}`}
           ariaLabel={`下移 ${label}`}
           disabled={!dragProps.canMoveDown}
+          inOverlay={inOverlay}
           onClick={dragProps.onMoveDown}
         >
           <ArrowDown className="h-3.5 w-3.5" />
@@ -467,50 +505,45 @@ export function DownloaderCard({
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
               <span
                 className={cn(
                   'h-[7px] w-[7px] rounded-full shrink-0',
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy" title={downloader.name}>
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] break-words mp-privacy" title={downloader.name}>
                 {downloader.name}
               </span>
               {downloader.default && enabled && (
-                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                   默认
                 </span>
               )}
               {downloader.bt_default && enabled && (
-                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
                   BT
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-0.5 shrink-0">
-              <CardMoveActions label={`下载器 ${downloader.name}`} dragProps={dragProps} />
+            <CardHoverActions>
+              <CardMoveActions label={`下载器 ${downloader.name}`} dragProps={dragProps} inOverlay />
               {onTest && (
-                <CardIconAction title="连通测活" loading={testing} onClick={onTest}>
+                <CardIconAction title="连通测活" loading={testing} inOverlay onClick={onTest}>
                   <Activity className="h-3.5 w-3.5" />
                 </CardIconAction>
               )}
-              <CardIconAction title="删除下载器" danger onClick={onDelete}>
+              <CardIconAction title="删除下载器" danger inOverlay onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
               </CardIconAction>
-            </div>
+            </CardHoverActions>
           </div>
 
-          <div
-            className={cn(
-              'mt-1 flex items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--fg-muted)] min-w-0',
-              enabled && stats && (stats.upload_speed || stats.download_speed) && 'flex-wrap',
-            )}
-          >
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-[var(--fg-muted)] min-w-0">
             {enabled && stats && (stats.upload_speed || stats.download_speed) ? (
-              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums text-[var(--fg-secondary)]">
+              <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums text-[var(--fg-secondary)]">
                 <span className="whitespace-nowrap" aria-label={`上传 ${formatSpeed(stats.upload_speed)}`}>
                   ↑ <span className="mp-privacy">{formatSpeed(stats.upload_speed)}</span>
                 </span>
@@ -521,11 +554,13 @@ export function DownloaderCard({
             ) : (
               <>
                 <span className="shrink-0">{meta.label}</span>
-                <span>·</span>
-                <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
+                <span aria-hidden="true">·</span>
+                <span className={cn('break-all text-[11.5px] mp-privacy', host && 'font-mono')}>
+                  {host || (enabled ? '待填写地址' : '未启用')}
+                </span>
               </>
             )}
-            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="已配置凭据" />}
+            {hasSecret && <Lock className="h-3 w-3 shrink-0 opacity-75" aria-label="已配置凭据" />}
           </div>
         </div>
       </div>
@@ -572,42 +607,44 @@ export function MediaServerCard({
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
               <span
                 className={cn(
                   'h-[7px] w-[7px] rounded-full shrink-0',
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy" title={server.name}>
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] break-words mp-privacy" title={server.name}>
                 {server.name}
               </span>
               {typeKey === 'plex' && (
-                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
                   仅局部刷新
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-0.5 shrink-0">
-              <CardMoveActions label={`媒体服务器 ${server.name}`} dragProps={dragProps} />
+            <CardHoverActions>
+              <CardMoveActions label={`媒体服务器 ${server.name}`} dragProps={dragProps} inOverlay />
               {onRefresh && enabled && (
-                <CardIconAction title="触发媒体库刷新" loading={refreshing} onClick={onRefresh}>
+                <CardIconAction title="触发媒体库刷新" loading={refreshing} inOverlay onClick={onRefresh}>
                   <RefreshCw className="h-3.5 w-3.5" />
                 </CardIconAction>
               )}
-              <CardIconAction title="删除媒体服务器" danger onClick={onDelete}>
+              <CardIconAction title="删除媒体服务器" danger inOverlay onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
               </CardIconAction>
-            </div>
+            </CardHoverActions>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] min-w-0">
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-[var(--fg-muted)] min-w-0">
             <span className="shrink-0">{meta.label}</span>
-            <span>·</span>
-            <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
-            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="已配置 API Key" />}
+            <span aria-hidden="true">·</span>
+            <span className={cn('break-all text-[11.5px] mp-privacy', host && 'font-mono')}>
+              {host || (enabled ? '待填写地址' : '未启用')}
+            </span>
+            {hasSecret && <Lock className="h-3 w-3 shrink-0 opacity-75" aria-label="已配置 API Key" />}
           </div>
         </div>
       </div>
@@ -695,14 +732,14 @@ export function StorageCard({
               )}
             </div>
 
-            <div className="flex items-center gap-0.5 shrink-0">
-              <CardMoveActions label={`存储 ${storage.name}`} dragProps={dragProps} />
+            <CardHoverActions>
+              <CardMoveActions label={`存储 ${storage.name}`} dragProps={dragProps} inOverlay />
               {!isLocal && (
-                <CardIconAction title="删除存储" danger onClick={onDelete}>
+                <CardIconAction title="删除存储" danger inOverlay onClick={onDelete}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </CardIconAction>
               )}
-            </div>
+            </CardHoverActions>
           </div>
 
           <div className="mt-1.5 text-[11.5px] text-[var(--fg-muted)]">
@@ -877,12 +914,12 @@ export function FilterRuleGroupCard({
     (profile.l1?.require_chinese_sub ? 1 : 0)
 
   return (
-    <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
+    <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps} className="justify-between h-full py-3.5">
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center mt-0.5',
+            'h-[36px] w-[36px] rounded-[9px] shrink-0 flex items-center justify-center',
             isPreFilter
               ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
               : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
@@ -892,66 +929,71 @@ export function FilterRuleGroupCard({
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
               <span
                 className={cn(
                   'h-[7px] w-[7px] rounded-full shrink-0',
                   enabled ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
                 )}
               />
-              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate" title={profile.name}>
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-5 break-words" title={profile.name}>
                 {profile.name}
+              </span>
+              <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
+                {isPreFilter ? `${l1Count} 项 L1 红线` : `${tierCount} 档 · ${weightCount} 加权`}
               </span>
             </div>
 
-            <div className="flex items-center gap-0.5 shrink-0">
-              <CardMoveActions label={`规则组 ${profile.name}`} dragProps={dragProps} />
-              <CardIconAction title="删除规则组" danger onClick={onDelete}>
+            <CardHoverActions>
+              <CardMoveActions label={`规则组 ${profile.name}`} dragProps={dragProps} inOverlay />
+              <CardIconAction title="删除规则组" danger inOverlay onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
               </CardIconAction>
-            </div>
+            </CardHoverActions>
           </div>
 
           {tierChain && (
-            <div className="mt-1 text-[11px] text-[var(--fg-secondary)] truncate" title={tierChain}>
-              {tierChain}
-              {!isPreFilter && tierCount > 3 ? ` 等 ${tierCount} 档` : ''}
-            </div>
-          )}
-
-          <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] flex-wrap">
-            <span
-              className={cn(
-                'px-1.5 py-0.5 rounded text-[11px] max-w-full truncate',
-                isPreFilter
-                  ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] font-medium'
-                  : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
-              )}
-              title={scopeLabel}
+            <p
+              className="mt-1.5 text-[12px] leading-[1.45] text-[var(--fg-secondary)] line-clamp-2 break-words"
+              title={`${tierChain}${!isPreFilter && tierCount > 3 ? ` 等 ${tierCount} 档` : ''}`}
             >
-              {scopeLabel}
-            </span>
-            <span className="tabular-nums">
-              {isPreFilter ? `${l1Count} 项 L1 红线` : `${tierCount} 档 · ${weightCount} 加权`}
-            </span>
-            {gateBadges.slice(0, 2).map(b => (
-              <span
-                key={b.label}
-                className={cn(
-                  'px-1.5 py-0.5 rounded text-[11px]',
-                  b.tone === 'warn'
-                    ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                    : b.tone === 'accent'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                      : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
-                )}
-              >
-                {b.label}
-              </span>
-            ))}
-          </div>
+              {tierChain}
+              {!isPreFilter && tierCount > 3 ? (
+                <span className="text-[var(--fg-muted)]"> 等 {tierCount} 档</span>
+              ) : null}
+            </p>
+          )}
         </div>
+      </div>
+
+      <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)]/60 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] flex-wrap">
+        <span
+          className={cn(
+            'px-2 py-0.5 rounded-[5px] text-[11px] leading-4 break-words',
+            isPreFilter
+              ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] font-medium'
+              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+          )}
+          title={scopeLabel}
+        >
+          {scopeLabel}
+        </span>
+        {gateBadges.slice(0, 3).map(b => (
+          <span
+            key={b.label}
+            className={cn(
+              'px-2 py-0.5 rounded-[5px] text-[11px] leading-4 shrink-0',
+              b.tone === 'warn'
+                ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                : b.tone === 'accent'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+            )}
+          >
+            {b.label}
+          </span>
+        ))}
       </div>
     </InstanceCardShell>
   )

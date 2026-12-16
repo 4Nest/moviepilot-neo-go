@@ -586,7 +586,8 @@ export function getSubscribeProgress(
 
   let completed = 0
   if (total > 0 && (hasLack || hasMissingMap)) {
-    completed = Math.max(0, total - lackFromSource)
+    // 若长番自然加更导致已完结集数超过暂报 total_episode（如 completed=10, total=5），保留真实已完成集数避免倒退
+    completed = completedArrLen > total ? completedArrLen : Math.max(0, total - lackFromSource)
   } else if (completedArrLen > 0) {
     completed = completedArrLen
   } else if (typeof sub.completed_episode === 'number' && Number.isFinite(sub.completed_episode)) {

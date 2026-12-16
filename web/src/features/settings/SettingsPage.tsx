@@ -3053,7 +3053,12 @@ export default function SettingsPage() {
                 ) : undefined
               }
             >
-              <ProgressiveGrid minItemWidth={280} gap={12}>
+              <div
+                className={cn(
+                  'grid grid-cols-1 md:grid-cols-2 gap-3',
+                  downloaders.length > 2 && 'xl:grid-cols-3',
+                )}
+              >
                 {downloaders.map((dl, idx) => (
                   <DownloaderCard
                     key={downloaderStableKeys[idx]}
@@ -3078,7 +3083,7 @@ export default function SettingsPage() {
                     }
                   />
                 )}
-              </ProgressiveGrid>
+              </div>
             </SettingSectionCard>
 
             <SettingSectionCard
@@ -3115,7 +3120,12 @@ export default function SettingsPage() {
               }
             >
               <div className="space-y-4">
-                <ProgressiveGrid minItemWidth={232} gap={12}>
+                <div
+                  className={cn(
+                    'grid grid-cols-1 md:grid-cols-2 gap-3',
+                    mediaServers.length > 2 && 'xl:grid-cols-3',
+                  )}
+                >
                   {mediaServers.map((ms, idx) => (
                     <MediaServerCard
                       key={mediaServerStableKeys[idx]}
@@ -3139,7 +3149,7 @@ export default function SettingsPage() {
                       }
                     />
                   )}
-                </ProgressiveGrid>
+                </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-[var(--mp-hairline)]">
                   <div className="w-full sm:max-w-[200px] shrink-0">
@@ -3445,7 +3455,7 @@ export default function SettingsPage() {
               </>
             }
           >
-            <ProgressiveGrid minItemWidth={272} gap={12}>
+            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3 items-stretch">
               {filterProfiles.map((prof, idx) => (
                 <FilterRuleGroupCard
                   key={filterProfileStableKeys[idx]}
@@ -3478,7 +3488,7 @@ export default function SettingsPage() {
                   }
                 />
               )}
-            </ProgressiveGrid>
+            </div>
           </SettingSectionCard>
         </div>
       )}

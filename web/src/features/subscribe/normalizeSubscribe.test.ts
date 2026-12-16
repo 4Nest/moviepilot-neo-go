@@ -311,6 +311,16 @@ describe('进度计算、集数格式化、下集倒计时与过滤规则组选�
         missing_episodes: { '1': [11, 12] },
       }),
     ).toEqual({ total: 12, completed: 10, lack: 2, percent: (10 / 12) * 100 })
+
+    // 长番自然加更时已完结集数超过暂报 total_episode，保留真实已完成集数
+    expect(
+      getSubscribeProgress({
+        state: 'R',
+        total_episode: 5,
+        completed_episodes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        lack_episode: 0,
+      }),
+    ).toEqual({ total: 5, completed: 10, lack: 0, percent: 100 })
   })
 
   it('融合订阅自身字段与新 7 天 episodes 排期提取下集播出倒计时', () => {
