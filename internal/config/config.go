@@ -104,6 +104,7 @@ var deprecatedExactKeys = map[string]bool{
 	"SUBSCRIBE_STATISTIC_SHARE":     true,
 	"MOVIEPILOT_URL":                true,
 	"MOVIEPILOT_API_KEY":            true,
+	"MOVIEPILOT_AUTO_UPDATE":        true,
 	"AUTO_UPDATE_RESOURCE":          true,
 	"PLEX_PROXY_ENABLE":             true,
 	"PLEX_302_ENABLE":               true,
@@ -111,7 +112,10 @@ var deprecatedExactKeys = map[string]bool{
 	"CIRVEL_WEBHOOK_TOKEN":          true,
 	"CACHE_BACKEND_TYPE":            true,
 	"CACHE_BACKEND_URL":             true,
+	"BIG_MEMORY":                    true,
 	"BIG_MEMORY_MODE":               true,
+	"LD_PRELOAD":                    true,
+	"PYTHONPATH":                    true,
 	"DOH_ENABLE":                    true,
 	"DOH_RESOLVERS":                 true,
 	"ANIME_GENREIDS":                true,
@@ -133,8 +137,12 @@ var deprecatedPrefixes = []string{
 	"PLEX_PROXY_",
 	"CIRVEL_",
 	"CACHE_BACKEND_",
+	"CACHE_REDIS_",
 	"AI_AGENT_",
+	"AI_RECOMMEND_",
 	"LLM_",
+	"DOH_",
+	"RUST_ACCEL_",
 }
 
 // SensitiveReadBlocklist 禁止通过任意设置读取接口回显的核心安全密钥。

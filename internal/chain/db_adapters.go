@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -181,6 +182,11 @@ func (r *DBSiteRepository) SaveSiteUserData(ctx context.Context, data *indexer.S
 // DBSubscribeRepository 直连存量 subscribe / subscribehistory / downloadfailure 表（零改列），实现 chain.SubscribeRepository。
 type DBSubscribeRepository struct {
 	db *db.DB
+
+	pgTypeMu                  sync.Mutex
+	pgHistBestVerFullResolved bool
+	pgHistBestVerFullIsText   bool
+	pgHistBestVerFullIsBool   bool
 }
 
 // NewDBSubscribeRepository 创建基于 internal/db 的订阅仓库适配器。
@@ -659,7 +665,68 @@ func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context
 	return err
 }
 
+// classifyPGFlagColumnType 按 PostgreSQL 列类型名判定布尔标志位是否需编码为文本或布尔值。
+func classifyPGFlagColumnType(dataType string) (isText bool, isBool bool) {
+	low := strings.ToLower(strings.TrimSpace(dataType))
+	if low == "" {
+		return false, false
+	}
+	if low == "boolean" || low == "bool" {
+		return false, true
+	}
+	if strings.Contains(low, "text") || strings.Contains(low, "char") {
+		return true, false
+	}
+	return false, false
+}
+
+// subscribeHistoryBestVersionFullArg 兼容旧版 Python / sqlite-to-postgres 迁入 PostgreSQL 时
+// subscribehistory.best_version_full 可能为 text/varchar/boolean 而非 integer 的存量列类型（零改表结构）。
+func (r *DBSubscribeRepository) subscribeHistoryBestVersionFullArg(ctx context.Context, v bool) any {
+	if r == nil || r.db == nil || r.db.Dialect != db.DialectPostgres {
+		return boolToInt(v)
+	}
+	r.pgTypeMu.Lock()
+	resolved := r.pgHistBestVerFullResolved
+	isText := r.pgHistBestVerFullIsText
+	isBool := r.pgHistBestVerFullIsBool
+	r.pgTypeMu.Unlock()
+
+	if !resolved && r.db.ReadPool != nil {
+		var dataType string
+		// 使用 to_regclass('subscribehistory') 与 INSERT 保持完全一致的 search_path 解析
+		err := r.db.QueryRow(ctx, `
+			SELECT LOWER(format_type(a.atttypid, a.atttypmod))
+			FROM pg_catalog.pg_attribute a
+			WHERE a.attrelid = to_regclass('subscribehistory')
+			  AND a.attname = 'best_version_full'
+			  AND a.attnum > 0
+			  AND NOT a.attisdropped
+			LIMIT 1`).Scan(&dataType)
+		if err == nil {
+			isText, isBool = classifyPGFlagColumnType(dataType)
+			r.pgTypeMu.Lock()
+			r.pgHistBestVerFullIsText = isText
+			r.pgHistBestVerFullIsBool = isBool
+			r.pgHistBestVerFullResolved = true
+			r.pgTypeMu.Unlock()
+		}
+	}
+
+	if isText {
+		return strconv.Itoa(boolToInt(v))
+	}
+	if isBool {
+		return v
+	}
+	return boolToInt(v)
+}
+
 func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *SubscribeRecord) error {
+	if r == nil || r.db == nil || sub == nil {
+		return nil
+	}
+	bestVerFullArg := r.subscribeHistoryBestVersionFullArg(ctx, sub.BestVersionFull)
 	return r.db.WithTx(ctx, func(tx *db.Tx) error {
 		var epGroupArg any
 		if sub.EpisodeGroup != nil {
@@ -676,7 +743,7 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 			sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
 			sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
 			sub.TotalEpisode, sub.StartEpisode, time.Now().Format("2006-01-02 15:04:05"), sub.Username,
-			marshalJSONStr(sub.Sites), boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull),
+			marshalJSONStr(sub.Sites), boolToInt(sub.BestVersion), bestVerFullArg,
 			marshalJSONStr(sub.EpisodePriority), marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress),
 			sub.VersionMode, sub.SavePath, boolToInt(sub.SearchIMDBID), sub.MediaCategory,
 			marshalJSONStr(sub.FilterGroups), epGroupArg,
