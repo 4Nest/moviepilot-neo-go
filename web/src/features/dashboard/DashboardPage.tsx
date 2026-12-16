@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -450,8 +450,14 @@ function unwrapArray<T>(res: unknown): T[] {
  */
 export default function DashboardPage() {
   const queryClient = useQueryClient()
-  const isFetchingCount = useIsFetching()
-  const isFetching = isFetchingCount > 0
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const [editLayout, setEditLayout] = useState(false)
   const [addCardOpen, setAddCardOpen] = useState(false)
   const [runningJobIds, setRunningJobIds] = useState<Set<string>>(() => new Set())
@@ -1185,16 +1191,28 @@ export default function DashboardPage() {
     }
   }
 
-  const refreshAll = () => {
+  const refreshAll = async () => {
+    if (isManualRefreshing) return
+    setIsManualRefreshing(true)
     setLastRefreshedAt(Date.now())
-    void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
-    void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
-    void queryClient.invalidateQueries({ queryKey: ['mediaserver'] })
-    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-    void queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] })
-    void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-    void queryClient.invalidateQueries({ queryKey: ['subscribes'] })
-    void queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] })
+    try {
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['mediaproxy'] }),
+        queryClient.invalidateQueries({ queryKey: ['mediaserver'] }),
+        queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] }),
+        queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] }),
+        queryClient.invalidateQueries({ queryKey: ['subscribes'] }),
+        queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] }),
+        new Promise(resolve => window.setTimeout(resolve, 360)),
+      ])
+    } finally {
+      if (mountedRef.current) {
+        setLastRefreshedAt(Date.now())
+        setIsManualRefreshing(false)
+      }
+    }
   }
 
   const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean, span: WidgetColSpan): React.ReactNode => {
@@ -1432,12 +1450,12 @@ export default function DashboardPage() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={refreshAll}
+              onClick={() => void refreshAll()}
               aria-label="刷新仪表板"
-              aria-busy={isFetching}
+              aria-busy={isManualRefreshing}
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
-              <span className="hidden sm:inline">{isFetching ? '刷新中' : '刷新'}</span>
+              <RefreshCw className={cn('h-3.5 w-3.5', isManualRefreshing && 'animate-spin')} />
+              <span className="hidden sm:inline">刷新</span>
             </Button>
             <Button
               variant={editLayout ? 'primary' : 'secondary'}

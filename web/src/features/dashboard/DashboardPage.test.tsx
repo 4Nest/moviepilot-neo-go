@@ -647,4 +647,36 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(container.innerHTML).not.toContain('rgba(6,10,17,0.64)')
     expect(container.innerHTML).not.toContain('rgba(12,15,24,0.88)')
   })
+
+  it('后台静默轮询不触发顶栏刷新按钮闪烁，仅手动点击刷新时旋转且文案固定为「刷新」', async () => {
+    vi.spyOn(api, 'get').mockImplementation(
+      (path: string) =>
+        new Promise(resolve => {
+          if (path === 'dashboard/cpu') {
+            // 模拟仍在进行的后台轮询请求
+            setTimeout(() => resolve(12), 200)
+            return
+          }
+          resolve({})
+        }),
+    )
+
+    render(wrapQuery(<DashboardPage />))
+    const refreshBtn = screen.getByRole('button', { name: '刷新仪表板' })
+
+    // 后台静默拉取期间：按钮非 busy、不旋转、文案恒为「刷新」（不切「刷新中」导致顶栏宽度跳动）
+    expect(refreshBtn).toHaveAttribute('aria-busy', 'false')
+    expect(refreshBtn.textContent?.trim()).toBe('刷新')
+    expect(refreshBtn.querySelector('.animate-spin')).toBeNull()
+
+    // 手动点击刷新后才旋转，文案仍保持固定宽度「刷新」
+    fireEvent.click(refreshBtn)
+    expect(refreshBtn).toHaveAttribute('aria-busy', 'true')
+    expect(refreshBtn.textContent?.trim()).toBe('刷新')
+    expect(refreshBtn.querySelector('.animate-spin')).not.toBeNull()
+
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-busy', 'false')
+    })
+  })
 })
