@@ -174,6 +174,7 @@ SUPERUSER_PASSWORD=WiringAdmin@2026!
 		ConfigDir:               tmpDir,
 		EchoStderr:              false,
 		DisablePlugins:          true,
+		DisableTelegramPolling:  true,
 		ScheduleSearchDelayFunc: func(context.Context) error { return nil },
 	})
 	if err != nil {

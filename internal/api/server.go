@@ -206,10 +206,24 @@ func (s *Server) SetTelegramClient(cli *notify.TelegramClient) {
 	s.tgMu.Unlock()
 }
 
+// TelegramClient 并发安全地返回当前运行期 Telegram 客户端。
+func (s *Server) TelegramClient() *notify.TelegramClient {
+	return s.telegramClient()
+}
+
 func (s *Server) telegramClient() *notify.TelegramClient {
 	s.tgMu.RLock()
 	defer s.tgMu.RUnlock()
 	return s.deps.TelegramClient
+}
+
+// ClearRuntimeCaches 清理订阅日历与最近一次搜索快照等服务端内存缓存，返回清理条目数。
+func (s *Server) ClearRuntimeCaches() int {
+	if s == nil {
+		return 0
+	}
+	s.invalidateSubscribeCalendarCache()
+	return s.clearLastSearch()
 }
 
 // SetOnConfigSaved 注册系统配置写库后的同步热重载回调（消除通知渠道等配置保存后的异步竞态窗口）。

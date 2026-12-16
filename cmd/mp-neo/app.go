@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
@@ -35,6 +36,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/keylock"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
@@ -78,6 +80,7 @@ type App struct {
 	SubscribeChain *chain.SubscribeChain
 	SubscribeRepo  *chain.DBSubscribeRepository
 	NeoWarpCtrl    *neoWarpController
+	TGPollCtrl     *telegramPollingController
 	SubUnbind      func()
 	EventUnsubs    []func()
 }
@@ -87,6 +90,7 @@ type AppOptions struct {
 	ConfigDir               string
 	EchoStderr              bool
 	DisablePlugins          bool
+	DisableTelegramPolling  bool
 	Recognizer              domain.MediaRecognizer
 	Filter                  domain.TorrentFilter
 	NowFunc                 func() time.Time
@@ -595,6 +599,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		StrmFollowSubtitles: func() bool {
 			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StrmFollowSubtitles
 		},
+		StagingPrefixesResolver: func() []string {
+			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StagingPrefixes
+		},
 		Prober:       &localProberAdapter{prober: localProber},
 		StrmStore:    database,
 		HistoryStore: transferStore,
@@ -801,8 +808,49 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		})
 	}
 
-	// 16. 初始化 Telegram 统一交互回调分发器（#34/#35：删片三按钮 + EmbyUserManager 审批三按钮 + 入库链接）
-	tgHandler := api.NewTelegramInteractionHandler(logMgr, bus, webhookProc, cloudClient, pluginMgr)
+	var (
+		apiServerRef atomic.Pointer[api.Server]
+		tgPollCtrl   *telegramPollingController
+	)
+	msSnapshotSyncer := newMediaServerSnapshotSyncer(msMgr, database, logMgr.Logger(domain.ScopeMediaServer))
+
+	// 16. 初始化 Telegram 双向交互与命令管理分发器（斜杠命令 + 搜片一键订阅 + 订阅/下载控制 + 删片/审批/入库链接）
+	tgHandler := api.NewTelegramBotHandler(api.TelegramBotDeps{
+		ClientProvider: func() *notify.TelegramClient {
+			if srv := apiServerRef.Load(); srv != nil {
+				return srv.TelegramClient()
+			}
+			return tgClient
+		},
+		DB:             database,
+		Config:         cfgMgr,
+		Logs:           logMgr,
+		Cache:          lruCache,
+		Bus:            bus,
+		WebhookProc:    webhookProc,
+		Cloud115:       cloudClient,
+		PluginMgr:      pluginMgr,
+		Downloader:     dlMgr,
+		MediaServer:    msMgr,
+		Metadata:       metaAgg,
+		SubscribeRepo:  subRepo,
+		SubscribeChain: subChain,
+		SiteChain:      siteChain,
+		Scheduler:      sched,
+		TriggerMediaSync: func() {
+			if msSnapshotSyncer != nil {
+				msSnapshotSyncer.TriggerAsync(0)
+			}
+		},
+		OnClearCache: func() int {
+			if srv := apiServerRef.Load(); srv != nil {
+				return srv.ClearRuntimeCaches()
+			}
+			return 0
+		},
+		Superuser: boot.Superuser,
+	})
+	tgPollCtrl = newTelegramPollingController(tgHandler, notifLog, opts.DisableTelegramPolling)
 
 	// 17. 初始化 MCP 2.0 Streamable HTTP 网关（mpm_ SHA-256 个人令牌实时权限裁剪）
 	baseDeps := api.Dependencies{
@@ -874,15 +922,22 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 
 	apiServer := api.NewServer(baseDeps)
+	apiServerRef.Store(apiServer)
+	syncTelegramClient := func(tgCli *notify.TelegramClient) {
+		apiServer.SetTelegramClient(tgCli)
+		if tgPollCtrl != nil {
+			tgPollCtrl.Sync(tgCli)
+		}
+	}
 	// 通知渠道与代理/元数据配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点自检命中旧客户端的竞态
 	apiServer.SetOnConfigSaved(func(c context.Context, key string) {
 		switch key {
 		case "Notifications", "NotificationSwitchs":
 			tgCli := reloadNotifiersLocked(c)
-			apiServer.SetTelegramClient(tgCli)
+			syncTelegramClient(tgCli)
 		case "PROXY_HOST", "Env:PROXY_HOST":
 			tgCli := reloadNotifiersLocked(c)
-			apiServer.SetTelegramClient(tgCli)
+			syncTelegramClient(tgCli)
 			reloadMetadataLocked(c)
 		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
 			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
@@ -895,13 +950,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
 		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL":
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval")
+		case "NeoWarpConfig":
+			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
 		}
 	})
 
-	msSnapshotSyncer := newMediaServerSnapshotSyncer(msMgr, database, logMgr.Logger(domain.ScopeMediaServer))
-
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
+	if tgPollCtrl != nil {
+		eventUnsubs = append(eventUnsubs, tgPollCtrl.Stop)
+		tgPollCtrl.Sync(tgClient)
+	}
 	eventUnsubs = append(eventUnsubs, msSnapshotSyncer.Close)
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
 	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain))
@@ -937,6 +996,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		reloadNotifiersLocked,
 		reloadMetadataLocked,
 		msSnapshotSyncer,
+		tgPollCtrl,
 	))
 
 	// 启动完成后后台异步同步一次在线媒体服快照至 mediaserveritem（带超时与优雅停机保护，不阻塞启动）
@@ -969,6 +1029,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		SubscribeChain: subChain,
 		SubscribeRepo:  subRepo,
 		NeoWarpCtrl:    neoWarpCtrl,
+		TGPollCtrl:     tgPollCtrl,
 		SubUnbind:      subUnbind,
 		EventUnsubs:    eventUnsubs,
 	}, nil
@@ -978,6 +1039,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 	return ShutdownSteps{
 		DrainHTTP: func(ctx context.Context) error {
+			if a.TGPollCtrl != nil {
+				a.TGPollCtrl.Stop()
+			}
 			var err1, err2 error
 			if httpServer != nil {
 				err1 = httpServer.Shutdown(ctx)
@@ -2474,8 +2538,27 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 				case "telegram", "tg":
 					tok := firstMapString(cfgMap, "TELEGRAM_TOKEN", "token", "bot_token")
 					chatID := firstMapString(cfgMap, "TELEGRAM_CHAT_ID", "chat_id")
+					allowedChats := append([]string{}, parseStringListAny(cfgMap["TELEGRAM_CHAT_ID"])...)
+					allowedChats = append(allowedChats, parseStringListAny(cfgMap["chat_id"])...)
+					allowedChats = append(allowedChats, parseStringListAny(cfgMap["allowed_chat_ids"])...)
+					allowedUsers := append([]string{}, parseStringListAny(cfgMap["TELEGRAM_USERS"])...)
+					allowedUsers = append(allowedUsers, parseStringListAny(cfgMap["allowed_user_ids"])...)
+					adminUsers := append([]string{}, parseStringListAny(cfgMap["TELEGRAM_ADMINS"])...)
+					adminUsers = append(adminUsers, parseStringListAny(cfgMap["admin_user_ids"])...)
 					apiURL := resolveTelegramAPIURL(cfgMap)
 					webhookSecret := firstMapString(cfgMap, "TELEGRAM_WEBHOOK_SECRET", "webhook_secret")
+					// 长轮询默认启用（与旧版 MoviePilot 一致）；当用户显式配置 TELEGRAM_POLLING=false，
+					// 或未显式配置 TELEGRAM_POLLING 但已配置 TELEGRAM_WEBHOOK_SECRET 时关闭长轮询避免 409 冲突。
+					disablePolling := webhookSecret != ""
+					if pv, exists := cfgMap["TELEGRAM_POLLING"]; exists && pv != nil {
+						if b, ok := parseFlexBool(pv); ok {
+							disablePolling = !b
+						}
+					} else if pv, exists := cfgMap["polling"]; exists && pv != nil {
+						if b, ok := parseFlexBool(pv); ok {
+							disablePolling = !b
+						}
+					}
 					// 对齐老 Neo（TelegramNotificationConfig.TELEGRAM_RICH_MESSAGE 默认 True）及前端开关缺省展示：
 					// 未显式配置时默认启用 Rich Message（旧网关 404/501 自动无缝熔断降级），仅显式配置 false 时关闭。
 					rich := true
@@ -2499,9 +2582,13 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 						Name:               chName,
 						BotToken:           tok,
 						DefaultChatID:      chatID,
+						AllowedChatIDs:     allowedChats,
+						AllowedUserIDs:     allowedUsers,
+						AdminUserIDs:       adminUsers,
 						APIBaseURL:         apiURL,
 						WebhookSecret:      webhookSecret,
 						RichMessageEnabled: rich,
+						DisablePolling:     disablePolling,
 						HTTPClient:         buildTelegramHTTPClient(ctx, database, apiURL),
 						Logger:             notifLog,
 					})
@@ -3071,6 +3158,7 @@ func bindConfigHotReload(
 	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
 	reloadMetadataFn func(context.Context),
 	msSnapshotSyncer *mediaServerSnapshotSyncer,
+	tgPollCtrl *telegramPollingController,
 ) func() {
 	if bus == nil {
 		return func() {}
@@ -3133,6 +3221,9 @@ func bindConfigHotReload(
 			}
 			if apiServer != nil {
 				apiServer.SetTelegramClient(tgCli)
+			}
+			if tgPollCtrl != nil {
+				tgPollCtrl.Sync(tgCli)
 			}
 		}
 		if reloadMetadata && reloadMetadataFn != nil {
@@ -3380,20 +3471,47 @@ func parseStringListAny(raw any) []string {
 }
 
 func autoStartNeoWarpIfConfigured(ctx context.Context, database *db.DB, ctrl *neoWarpController, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
-	cfg := api.DefaultMediaProxyConfig()
-	if raw, ok, _ := database.GetConfig(ctx, "NeoWarpConfig"); ok && raw != nil {
-		if b, err := json.Marshal(raw); err == nil {
-			_ = json.Unmarshal(b, &cfg)
-		}
-	}
-	if envListen := strings.TrimSpace(os.Getenv("NEO_WARP_LISTEN")); envListen != "" {
-		cfg.ListenAddr = envListen
-	}
+	cfg := loadNeoWarpConfigFromDB(ctx, database)
 	if !cfg.Enabled || strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
 		return
 	}
 	if err := ctrl.Start(ctx, cfg); err != nil && sysLog != nil {
 		sysLog.WarnContext(ctx, "自动启动 Neo-Warp 302 反代失败", "error", err.Error())
+	}
+}
+
+func loadNeoWarpConfigFromDB(ctx context.Context, database *db.DB) mediaproxy.Config {
+	cfg := api.DefaultMediaProxyConfig()
+	if database != nil {
+		if raw, ok, _ := database.GetConfig(ctx, "NeoWarpConfig"); ok && raw != nil {
+			if b, err := json.Marshal(raw); err == nil {
+				_ = json.Unmarshal(b, &cfg)
+			}
+		}
+	}
+	if envListen := strings.TrimSpace(os.Getenv("NEO_WARP_LISTEN")); envListen != "" {
+		cfg.ListenAddr = envListen
+	}
+	return cfg
+}
+
+// syncNeoWarpFromConfig 根据最新持久化的 NeoWarpConfig 原子热启停 Neo-Warp 302 反代。
+func syncNeoWarpFromConfig(ctx context.Context, database *db.DB, ctrl *neoWarpController, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
+	if ctrl == nil {
+		return
+	}
+	cfg := loadNeoWarpConfigFromDB(ctx, database)
+	if !cfg.Enabled {
+		if err := ctrl.Stop(ctx); err != nil && sysLog != nil {
+			sysLog.WarnContext(ctx, "热停止 Neo-Warp 302 反代失败", "error", err.Error())
+		}
+		return
+	}
+	if strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
+		return
+	}
+	if err := ctrl.Start(ctx, cfg); err != nil && sysLog != nil {
+		sysLog.WarnContext(ctx, "热启动 Neo-Warp 302 反代失败", "error", err.Error())
 	}
 }
 

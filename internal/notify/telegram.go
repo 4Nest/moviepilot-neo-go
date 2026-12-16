@@ -29,19 +29,32 @@ const (
 	coverMaxBytes          = 10 << 20 // 10MB 封面拉取上限
 )
 
+// ErrUnauthorizedTelegramSender 表示收到来自白名单之外的 Telegram 会话或用户的交互请求。
+var ErrUnauthorizedTelegramSender = errors.New("未授权的 Telegram 发送者或会话")
+
 // TelegramConfig 配置 Telegram Bot 发送端与双向交互客户端。
 type TelegramConfig struct {
 	Name               string
 	BotToken           string
 	DefaultChatID      string
+	AllowedChatIDs     []string // 允许交互的会话白名单（默认自动纳入 DefaultChatID）
+	AllowedUserIDs     []string // 允许交互的用户白名单
+	AdminUserIDs       []string // 管理员用户白名单（与 AllowedUserIDs 合并）
 	APIBaseURL         string
 	WebhookSecret      string
 	RichMessageEnabled bool
 	RichCooldown       time.Duration
 	PollTimeoutSec     int
+	DisablePolling     bool // 为 true 时禁用 getUpdates 长轮询（例如显式走 Webhook 模式）
 	AllowPrivateCover  bool // 默认 false 严防封面抓取 SSRF；仅单元测试本地 httptest 显式放行
 	HTTPClient         *http.Client
 	Logger             *slog.Logger
+}
+
+// TelegramBotCommand 对应 Telegram Bot API BotCommand 结构，用于 setMyCommands 注册交互命令菜单。
+type TelegramBotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
 }
 
 // IngestLink 表示从用户 Telegram 消息中自动识别出的磁力 / ed2k / 115 分享链接。
@@ -232,16 +245,21 @@ func BuildRequestApprovalButtons(requestID string) [][]domain.ActionButton {
 
 // TelegramClient 实现 Telegram Rich Message 发送、旧网关 404/501 熔断降级、原地编辑与双向交互。
 type TelegramClient struct {
-	name          string
-	botToken      string
-	defaultChatID string
-	apiBaseURL    string
-	webhookSecret string
+	name              string
+	botToken          string
+	defaultChatID     string
+	allowedChats      map[string]bool
+	allowedUsers      map[string]bool
+	adminUsers        map[string]bool
+	apiBaseURL        string
+	webhookSecret     string
 	richEnabled       bool
 	richCooldown      time.Duration
 	pollTimeout       int
+	disablePolling    bool
 	allowPrivateCover bool
 	client            *http.Client
+	pollClient        *http.Client
 	logger            *slog.Logger
 
 	mu                sync.RWMutex
@@ -273,19 +291,60 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 	if pollSec <= 0 {
 		pollSec = 25
 	}
+	allowedChats := make(map[string]bool)
+	allowedUsers := make(map[string]bool)
+	adminUsers := make(map[string]bool)
+	addIDTokens := func(dst map[string]bool, raw string) string {
+		first := ""
+		parts := strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				if first == "" {
+					first = s
+				}
+				dst[s] = true
+			}
+		}
+		return first
+	}
+	defaultChat := addIDTokens(allowedChats, cfg.DefaultChatID)
+	for _, cid := range cfg.AllowedChatIDs {
+		addIDTokens(allowedChats, cid)
+	}
+	for _, uid := range cfg.AllowedUserIDs {
+		addIDTokens(allowedUsers, uid)
+	}
+	for _, uid := range cfg.AdminUserIDs {
+		addIDTokens(allowedUsers, uid)
+		addIDTokens(adminUsers, uid)
+	}
+	pollTimeoutDur := time.Duration(pollSec+20) * time.Second
+	pollHC := &http.Client{
+		Transport:     hc.Transport,
+		CheckRedirect: hc.CheckRedirect,
+		Jar:           hc.Jar,
+		Timeout:       pollTimeoutDur,
+	}
 	return &TelegramClient{
-		name:          name,
-		botToken:      strings.TrimSpace(cfg.BotToken),
-		defaultChatID: strings.TrimSpace(cfg.DefaultChatID),
-		apiBaseURL:    strings.TrimRight(firstNonEmpty(cfg.APIBaseURL, defaultTelegramAPIBase), "/"),
-		webhookSecret: strings.TrimSpace(cfg.WebhookSecret),
+		name:              name,
+		botToken:          strings.TrimSpace(cfg.BotToken),
+		defaultChatID:     defaultChat,
+		allowedChats:      allowedChats,
+		allowedUsers:      allowedUsers,
+		adminUsers:        adminUsers,
+		apiBaseURL:        strings.TrimRight(firstNonEmpty(cfg.APIBaseURL, defaultTelegramAPIBase), "/"),
+		webhookSecret:     strings.TrimSpace(cfg.WebhookSecret),
 		richEnabled:       cfg.RichMessageEnabled,
 		richCooldown:      cooldown,
 		pollTimeout:       pollSec,
+		disablePolling:    cfg.DisablePolling,
 		allowPrivateCover: cfg.AllowPrivateCover,
 		client:            hc,
+		pollClient:        pollHC,
 		logger:            cfg.Logger,
-		nowFn:         time.Now,
+		nowFn:             time.Now,
 	}
 }
 
@@ -317,8 +376,15 @@ func (t *TelegramClient) resolveChatID(userID string) (string, error) {
 }
 
 func (t *TelegramClient) callAPI(ctx context.Context, method string, payload map[string]any) (json.RawMessage, error) {
+	return t.callAPIWithClient(ctx, t.client, method, payload)
+}
+
+func (t *TelegramClient) callAPIWithClient(ctx context.Context, hc *http.Client, method string, payload map[string]any) (json.RawMessage, error) {
 	if t.botToken == "" {
 		return nil, errors.New("Telegram bot_token 未配置")
+	}
+	if hc == nil {
+		hc = t.client
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -331,7 +397,7 @@ func (t *TelegramClient) callAPI(ctx context.Context, method string, payload map
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := t.client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		// 严禁直接包装 *url.Error，避免泄露 /bot<token>/
 		return nil, fmt.Errorf("Telegram %s 网络请求失败", method)
@@ -1028,6 +1094,66 @@ func (t *TelegramClient) HasWebhookSecret() bool {
 	return t != nil && t.webhookSecret != ""
 }
 
+// PollingEnabled 返回当前 Telegram 客户端是否应启用 getUpdates 长轮询。
+func (t *TelegramClient) PollingEnabled() bool {
+	return t != nil && t.botToken != "" && !t.disablePolling
+}
+
+// IsAdminUser 判断发送方用户是否具备 Telegram 管理员命令权限：
+// - 显式配置了 TELEGRAM_ADMINS 时，仅管理员列表内用户返回 true；
+// - 未配置管理员但配置了 TELEGRAM_USERS 时，仅命中 TELEGRAM_CHAT_ID 的拥有者返回 true；
+// - 单人自建（仅配置 TELEGRAM_CHAT_ID）时，已通过白名单校验的用户默认视为管理员。
+func (t *TelegramClient) IsAdminUser(from *TelegramUser) bool {
+	if t == nil {
+		return false
+	}
+	userStr := ""
+	if from != nil && from.ID != 0 {
+		userStr = strconv.FormatInt(from.ID, 10)
+	}
+	if len(t.adminUsers) > 0 {
+		return userStr != "" && t.adminUsers[userStr]
+	}
+	if len(t.allowedUsers) > 0 {
+		return userStr != "" && t.allowedChats[userStr]
+	}
+	if len(t.allowedChats) == 0 {
+		return false
+	}
+	return userStr == "" || t.allowedChats[userStr]
+}
+
+// SetMyCommands 向 Telegram Bot API 注册机器人斜杠命令菜单。
+func (t *TelegramClient) SetMyCommands(ctx context.Context, commands []TelegramBotCommand) error {
+	if t == nil || t.botToken == "" {
+		return errors.New("Telegram bot_token 未配置")
+	}
+	cleaned := make([]TelegramBotCommand, 0, len(commands))
+	for _, cmd := range commands {
+		c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cmd.Command)), "/")
+		d := strings.TrimSpace(cmd.Description)
+		if c == "" || d == "" {
+			continue
+		}
+		cleaned = append(cleaned, TelegramBotCommand{Command: c, Description: d})
+	}
+	_, err := t.callAPI(ctx, "setMyCommands", map[string]any{
+		"commands": cleaned,
+	})
+	return err
+}
+
+// DeleteWebhook 清除残留 Webhook 配置，避免长轮询 getUpdates 触发 409 Conflict。
+func (t *TelegramClient) DeleteWebhook(ctx context.Context, dropPendingUpdates bool) error {
+	if t == nil || t.botToken == "" {
+		return errors.New("Telegram bot_token 未配置")
+	}
+	_, err := t.callAPI(ctx, "deleteWebhook", map[string]any{
+		"drop_pending_updates": dropPendingUpdates,
+	})
+	return err
+}
+
 // VerifyWebhookSecret 使用常时间比较校验 Webhook 请求头 X-Telegram-Bot-Api-Secret-Token。
 // 安全铁律：当 webhookSecret 未配置（为空）时一律返回 false，禁止无条件放行。
 func (t *TelegramClient) VerifyWebhookSecret(gotSecret string) bool {
@@ -1066,7 +1192,67 @@ func (t *TelegramClient) DispatchUpdate(ctx context.Context, upd TelegramUpdate,
 	return nil
 }
 
+// isAuthorizedInteraction 强制校验入站消息/回调的 chat_id 与 from.id 是否命中白名单（未配置白名单时 fail-closed 拒绝）。
+func (t *TelegramClient) isAuthorizedInteraction(chatID int64, chatType string, from *TelegramUser) bool {
+	if t == nil {
+		return false
+	}
+	if len(t.allowedChats) == 0 && len(t.allowedUsers) == 0 {
+		return false
+	}
+	chatStr := ""
+	if chatID != 0 {
+		chatStr = strconv.FormatInt(chatID, 10)
+	}
+	userStr := ""
+	if from != nil && from.ID != 0 {
+		userStr = strconv.FormatInt(from.ID, 10)
+	}
+	if len(t.allowedUsers) > 0 {
+		if userStr == "" || !t.allowedUsers[userStr] {
+			return false
+		}
+		if len(t.allowedChats) > 0 && chatStr != "" {
+			if !t.allowedChats[chatStr] && !t.allowedUsers[chatStr] {
+				return false
+			}
+		}
+		return true
+	}
+	// 仅配置了 chat_id 白名单（如 DefaultChatID）
+	if chatStr == "" {
+		return userStr != "" && t.allowedChats[userStr]
+	}
+	if !t.allowedChats[chatStr] {
+		return false
+	}
+	// 私聊场景下 from.id 必须同属白名单，防止伪造 chat.id 绕过
+	if strings.EqualFold(strings.TrimSpace(chatType), "private") && from != nil {
+		if userStr == "" || !t.allowedChats[userStr] {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *TelegramClient) handleMessage(ctx context.Context, msg *TelegramMessage, handler TelegramInteractionHandler) error {
+	if msg == nil {
+		return nil
+	}
+	if !t.isAuthorizedInteraction(msg.Chat.ID, msg.Chat.Type, msg.From) {
+		if t.logger != nil {
+			var fromID int64
+			if msg.From != nil {
+				fromID = msg.From.ID
+			}
+			t.logger.WarnContext(ctx, "拒绝未授权 Telegram 入站消息",
+				"chat_id", msg.Chat.ID,
+				"from_id", fromID,
+				"reason", "unauthorized_sender",
+			)
+		}
+		return ErrUnauthorizedTelegramSender
+	}
 	content := strings.TrimSpace(msg.Text)
 	if content == "" {
 		content = strings.TrimSpace(msg.Caption)
@@ -1091,11 +1277,31 @@ func (t *TelegramClient) handleMessage(ctx context.Context, msg *TelegramMessage
 }
 
 func (t *TelegramClient) handleCallbackQuery(ctx context.Context, cb *TelegramCallbackQuery, handler TelegramInteractionHandler) error {
+	if cb == nil {
+		return nil
+	}
+	var (
+		rawChatID int64
+		chatType  string
+	)
 	chatID := ""
 	msgID := ""
 	if cb.Message != nil {
+		rawChatID = cb.Message.Chat.ID
+		chatType = cb.Message.Chat.Type
 		chatID = strconv.FormatInt(cb.Message.Chat.ID, 10)
 		msgID = strconv.FormatInt(cb.Message.MessageID, 10)
+	}
+	fromCopy := cb.From
+	if !t.isAuthorizedInteraction(rawChatID, chatType, &fromCopy) {
+		if t.logger != nil {
+			t.logger.WarnContext(ctx, "拒绝未授权 Telegram 回调请求",
+				"chat_id", rawChatID,
+				"from_id", cb.From.ID,
+				"reason", "unauthorized_sender",
+			)
+		}
+		return ErrUnauthorizedTelegramSender
 	}
 	userID := strconv.FormatInt(cb.From.ID, 10)
 	data := strings.TrimSpace(cb.Data)
@@ -1162,10 +1368,11 @@ func (t *TelegramClient) handleCallbackQuery(ctx context.Context, cb *TelegramCa
 // PollOnce 拉取一批最新 Update（返回下一次应传入的 nextOffset）。
 func (t *TelegramClient) PollOnce(ctx context.Context, offset int64, handler TelegramInteractionHandler) (int64, error) {
 	payload := map[string]any{
-		"offset":  offset,
-		"timeout": t.pollTimeout,
+		"offset":          offset,
+		"timeout":         t.pollTimeout,
+		"allowed_updates": []string{"message", "callback_query"},
 	}
-	raw, err := t.callAPI(ctx, "getUpdates", payload)
+	raw, err := t.callAPIWithClient(ctx, t.pollClient, "getUpdates", payload)
 	if err != nil {
 		return offset, err
 	}
@@ -1178,14 +1385,18 @@ func (t *TelegramClient) PollOnce(ctx context.Context, offset int64, handler Tel
 		if upd.UpdateID >= nextOffset {
 			nextOffset = upd.UpdateID + 1
 		}
-		_ = t.DispatchUpdate(ctx, upd, handler)
+		if derr := t.DispatchUpdate(ctx, upd, handler); derr != nil && !errors.Is(derr, ErrUnauthorizedTelegramSender) && t.logger != nil {
+			t.logger.WarnContext(ctx, "处理 Telegram 入站更新失败", "update_id", upd.UpdateID, "error", derr.Error())
+		}
 	}
 	return nextOffset, nil
 }
 
-// StartPolling 启动长轮询循环，直至 ctx 被取消。
+// StartPolling 启动长轮询循环，直至 ctx 被取消（带指数退避与 429 Retry-After 保护）。
 func (t *TelegramClient) StartPolling(ctx context.Context, handler TelegramInteractionHandler) error {
 	var offset int64
+	backoff := 2 * time.Second
+	const maxBackoff = 30 * time.Second
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1195,11 +1406,28 @@ func (t *TelegramClient) StartPolling(ctx context.Context, handler TelegramInter
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if serr := sleepWithContext(ctx, 2*time.Second); serr != nil {
+			wait := backoff
+			var se *HTTPStatusError
+			if errors.As(err, &se) && se.RetryAfter > wait {
+				wait = se.RetryAfter
+			}
+			if t.logger != nil {
+				t.logger.WarnContext(ctx, "Telegram 长轮询 getUpdates 异常，稍后重试",
+					"channel", t.name,
+					"retry_in", wait.String(),
+					"error", err.Error(),
+				)
+			}
+			if serr := sleepWithContext(ctx, wait); serr != nil {
 				return serr
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 			continue
 		}
+		backoff = 2 * time.Second
 		offset = next
 	}
 }
