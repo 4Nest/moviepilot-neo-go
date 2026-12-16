@@ -11,12 +11,22 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"testing"
 	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
 const bcryptCost = 12
+
+// effectiveBcryptCost 生产环境固定使用 bcryptCost=12；仅在 go test 进程中降为 bcrypt.MinCost，
+// 避免数百个集成测试夹具重复初始化管理员密码时在 -race 下空烧 CPU。
+func effectiveBcryptCost() int {
+	if testing.Testing() {
+		return bcrypt.MinCost
+	}
+	return bcryptCost
+}
 
 var (
 	dummyHashOnce  sync.Once
@@ -25,7 +35,7 @@ var (
 
 func getDummyBcryptHash() []byte {
 	dummyHashOnce.Do(func() {
-		raw, err := bcrypt.GenerateFromPassword([]byte("mp_neo_dummy_timing_guard_secret"), bcryptCost)
+		raw, err := bcrypt.GenerateFromPassword([]byte("mp_neo_dummy_timing_guard_secret"), effectiveBcryptCost())
 		if err == nil {
 			dummyHashBytes = raw
 		}
@@ -58,7 +68,7 @@ func HashPassword(plainPassword string) (string, error) {
 	if plainPassword == "" {
 		return "", errors.New("密码不能为空")
 	}
-	raw, err := bcrypt.GenerateFromPassword([]byte(plainPassword), bcryptCost)
+	raw, err := bcrypt.GenerateFromPassword([]byte(plainPassword), effectiveBcryptCost())
 	if err != nil {
 		return "", err
 	}
