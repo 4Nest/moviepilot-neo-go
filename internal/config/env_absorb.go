@@ -112,22 +112,45 @@ func (m *Manager) AbsorbLegacyEnv(ctx context.Context) (AbsorbReport, error) {
 		return report, nil
 	}
 
+	var (
+		hasLegacySearchFalse    bool
+		hasLegacySearchInterval bool
+	)
 	for _, k := range keys {
 		upper := strings.ToUpper(strings.TrimSpace(k))
 		if upper == "" || IsBootstrapKey(upper) || IsDeprecatedKey(upper) {
 			continue
 		}
 		rawVal := m.Bootstrap.RawLegacyEnv[k]
+		typedVal := parseTypedEnvValue(rawVal)
+		if upper == "SUBSCRIBE_SEARCH" {
+			if b, ok := parseConfigBoolValue(typedVal); ok && !b {
+				hasLegacySearchFalse = true
+			}
+		}
+		if upper == "SUBSCRIBE_SEARCH_INTERVAL" {
+			hasLegacySearchInterval = true
+		}
 		storeKey := EnvConfigKeyPrefix + upper
 		if _, exists, err := m.Store.GetConfig(ctx, storeKey); err == nil && exists {
 			report.SkippedExisting = append(report.SkippedExisting, upper)
 			continue
 		}
-		typedVal := parseTypedEnvValue(rawVal)
 		if err := m.Store.SetConfig(ctx, storeKey, typedVal); err != nil {
 			return report, err
 		}
 		report.AbsorbedKeys = append(report.AbsorbedKeys, upper)
+	}
+	// 兼容旧版 app.env 中 SUBSCRIBE_SEARCH=false 且未设置 SUBSCRIBE_SEARCH_INTERVAL 的场景：
+	// 自动落库 Env:SUBSCRIBE_SEARCH_INTERVAL=0，避免默认 24h 意外开启定时补搜
+	if hasLegacySearchFalse && !hasLegacySearchInterval {
+		intervalKey := EnvConfigKeyPrefix + "SUBSCRIBE_SEARCH_INTERVAL"
+		if _, exists, err := m.Store.GetConfig(ctx, intervalKey); err == nil && !exists {
+			if err := m.Store.SetConfig(ctx, intervalKey, int64(0)); err != nil {
+				return report, err
+			}
+			report.AbsorbedKeys = append(report.AbsorbedKeys, "SUBSCRIBE_SEARCH_INTERVAL")
+		}
 	}
 
 	_ = m.Store.SetConfig(ctx, EnvAbsorbMarkerKey, map[string]any{
@@ -206,6 +229,27 @@ func (m *Manager) GetBool(ctx context.Context, key string, def bool) bool {
 		}
 	}
 	return def
+}
+
+func parseConfigBoolValue(raw any) (bool, bool) {
+	switch v := raw.(type) {
+	case bool:
+		return v, true
+	case int:
+		return v != 0, true
+	case int64:
+		return v != 0, true
+	case float64:
+		return v != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes", "on":
+			return true, true
+		case "false", "0", "no", "off":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // parseSubscribeModeValue 校验并归一化订阅刷新模式值（仅接受 "rss" / "spider"）。
@@ -296,6 +340,8 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			return nil, err
 		}
 		hasExplicitSubscribeMode := false
+		hasExplicitSearchInterval := false
+		legacySearchDisabled := false
 		for k, v := range allCfg {
 			if !strings.HasPrefix(k, EnvConfigKeyPrefix) {
 				continue
@@ -303,6 +349,14 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			envKey := strings.TrimPrefix(k, EnvConfigKeyPrefix)
 			if SensitiveReadBlocklist[envKey] || IsDeprecatedKey(envKey) {
 				continue
+			}
+			if envKey == "SUBSCRIBE_SEARCH_INTERVAL" {
+				hasExplicitSearchInterval = true
+			}
+			if envKey == "SUBSCRIBE_SEARCH" {
+				if b, ok := parseConfigBoolValue(v); ok && !b {
+					legacySearchDisabled = true
+				}
 			}
 			if envKey == "SUBSCRIBE_MODE" {
 				if mode, valid := parseSubscribeModeValue(v); valid {
@@ -323,6 +377,26 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			} else if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
 				if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
 					out["SUBSCRIBE_MODE"] = mode
+				}
+			}
+		}
+		if !hasExplicitSearchInterval {
+			if _, hasPlain := allCfg["SUBSCRIBE_SEARCH_INTERVAL"]; !hasPlain {
+				if !legacySearchDisabled {
+					if b, ok := parseConfigBoolValue(allCfg["SUBSCRIBE_SEARCH"]); ok && !b {
+						legacySearchDisabled = true
+					}
+				}
+				if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
+					if b, ok2 := parseConfigBoolValue(strat["subscribe_search_schedule"]); ok2 && !b {
+						out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
+					} else if iv, hasIV := strat["subscribe_search_interval"]; hasIV && iv != nil {
+						out["SUBSCRIBE_SEARCH_INTERVAL"] = iv
+					} else if legacySearchDisabled {
+						out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
+					}
+				} else if legacySearchDisabled {
+					out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 				}
 			}
 		}

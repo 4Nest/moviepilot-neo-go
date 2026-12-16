@@ -971,11 +971,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		case "LOG_MAX_FILE_SIZE", "Env:LOG_MAX_FILE_SIZE":
 			applyLogRotateSizeFromConfig(c, cfgMgr, logMgr)
 		case "COOKIECLOUD_INTERVAL", "Env:COOKIECLOUD_INTERVAL":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobCookieCloud, "COOKIECLOUD_INTERVAL", "", "")
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobCookieCloud, "COOKIECLOUD_INTERVAL", "", "", time.Minute)
 		case "SUBSCRIBE_RSS_INTERVAL", "Env:SUBSCRIBE_RSS_INTERVAL":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
-		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval")
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL", "SUBSCRIBE_SEARCH", "Env:SUBSCRIBE_SEARCH":
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
+		case "FilterSubscribeStrategy":
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "NeoWarpConfig":
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
 		}
@@ -1774,11 +1777,11 @@ func registerBuiltinSchedulerJobs(
 			}
 		}
 	}
-	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval"); cfg {
+	if cfg, disabled, hours := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval"); cfg {
 		if disabled {
 			overrides[scheduler.JobSubscribeSearch] = scheduler.BuiltinOverride{Disabled: true}
-		} else if mins > 0 {
-			if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+		} else if hours > 0 {
+			if trig, err := scheduler.NewIntervalTrigger(time.Duration(hours)*time.Hour, 0); err == nil {
 				overrides[scheduler.JobSubscribeSearch] = scheduler.BuiltinOverride{Trigger: trig}
 			}
 		}
@@ -1851,17 +1854,22 @@ func applyLogRotateSizeFromConfig(ctx context.Context, cfgMgr *config.Manager, l
 }
 
 // applyBuiltinIntervalOverrideHot 根据运行期间隔配置热更新调度器中对应内置任务的触发器。
+// unit 指定间隔值的单位（如 SUBSCRIBE_RSS_INTERVAL / COOKIECLOUD_INTERVAL 为 time.Minute，SUBSCRIBE_SEARCH_INTERVAL 为 time.Hour）。
 func applyBuiltinIntervalOverrideHot(
 	ctx context.Context,
 	cfgMgr *config.Manager,
 	database *db.DB,
 	sched *scheduler.Scheduler,
 	jobID, envKey, strategyScheduleKey, strategyIntervalKey string,
+	unit time.Duration,
 ) {
 	if sched == nil {
 		return
 	}
-	cfg, disabled, mins := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, envKey, strategyScheduleKey, strategyIntervalKey)
+	if unit <= 0 {
+		unit = time.Minute
+	}
+	cfg, disabled, val := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, envKey, strategyScheduleKey, strategyIntervalKey)
 	if !cfg {
 		return
 	}
@@ -1869,11 +1877,11 @@ func applyBuiltinIntervalOverrideHot(
 		sched.UpdateJobTrigger(jobID, nil)
 		return
 	}
-	if mins > 0 {
-		if jobID == scheduler.JobCookieCloud && mins < 5 {
-			mins = 5
+	if val > 0 {
+		if jobID == scheduler.JobCookieCloud && unit == time.Minute && val < 5 {
+			val = 5
 		}
-		if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+		if trig, err := scheduler.NewIntervalTrigger(time.Duration(val)*unit, 0); err == nil {
 			sched.UpdateJobTrigger(jobID, trig)
 		}
 	}
@@ -3725,29 +3733,23 @@ func resolveBuiltinIntervalSetting(
 	cfgMgr *config.Manager,
 	database *db.DB,
 	envKey, strategyScheduleKey, strategyIntervalKey string,
-) (configured bool, disabled bool, minutes int) {
-	if cfgMgr != nil && envKey != "" {
-		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, envKey); ok && raw != nil {
-			if cfg, dis, mins := parseFlexScheduleIntervalVal(raw); cfg {
-				configured = true
-				if dis {
-					return true, true, 0
+) (configured bool, disabled bool, interval int) {
+	// 1. 优先读取 DB 显式保存的 Env:<KEY> / <KEY>，避免 defaultRuntimeEnv 默认值抢先遮蔽策略配置与旧开关
+	if database != nil && envKey != "" {
+		for _, k := range []string{config.EnvConfigKeyPrefix + envKey, envKey} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if cfg, dis, v := parseFlexScheduleIntervalVal(raw); cfg {
+					configured = true
+					if dis {
+						return true, true, 0
+					}
+					interval = v
+					break
 				}
-				minutes = mins
 			}
 		}
 	}
-	if !configured && database != nil && envKey != "" {
-		if raw, ok, err := database.GetConfig(ctx, "Env:"+envKey); err == nil && ok && raw != nil {
-			if cfg, dis, mins := parseFlexScheduleIntervalVal(raw); cfg {
-				configured = true
-				if dis {
-					return true, true, 0
-				}
-				minutes = mins
-			}
-		}
-	}
+	// 2. 读取 FilterSubscribeStrategy 策略开关与间隔（保留 subscribe_*_schedule=false 显式关闭兼容）
 	if database != nil {
 		if raw, ok, err := database.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok {
 			if m, isMap := raw.(map[string]any); isMap {
@@ -3760,13 +3762,13 @@ func resolveBuiltinIntervalSetting(
 				}
 				if strategyIntervalKey != "" {
 					if iv, has := m[strategyIntervalKey]; has && iv != nil {
-						if cfg, dis, mins := parseFlexScheduleIntervalVal(iv); cfg {
+						if cfg, dis, v := parseFlexScheduleIntervalVal(iv); cfg {
 							if dis {
 								return true, true, 0
 							}
 							if !configured {
 								configured = true
-								minutes = mins
+								interval = v
 							}
 						}
 					}
@@ -3774,7 +3776,30 @@ func resolveBuiltinIntervalSetting(
 			}
 		}
 	}
-	return configured, false, minutes
+	// 3. 兼容旧版 app.env 迁移吸收的 Env:SUBSCRIBE_SEARCH = false：
+	//    当用户未显式配置 SUBSCRIBE_SEARCH_INTERVAL 或策略间隔时，尊重旧开关保持定时补搜关闭
+	if !configured && database != nil && envKey == "SUBSCRIBE_SEARCH_INTERVAL" {
+		for _, k := range []string{config.EnvConfigKeyPrefix + "SUBSCRIBE_SEARCH", "SUBSCRIBE_SEARCH"} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if b, valid := parseFlexBool(raw); valid && !b {
+					return true, true, 0
+				}
+			}
+		}
+	}
+	// 4. 最后回退 cfgMgr 运行期配置（含 defaultRuntimeEnv 默认值与无 DB 单测场景）
+	if !configured && cfgMgr != nil && envKey != "" {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, envKey); ok && raw != nil {
+			if cfg, dis, v := parseFlexScheduleIntervalVal(raw); cfg {
+				configured = true
+				if dis {
+					return true, true, 0
+				}
+				interval = v
+			}
+		}
+	}
+	return configured, false, interval
 }
 
 // isSubscribeRSSDisabled 判断定时 RSS 巡检是否已被用户显式关闭。
