@@ -208,6 +208,54 @@ func (m *Manager) GetBool(ctx context.Context, key string, def bool) bool {
 	return def
 }
 
+// parseSubscribeModeValue 校验并归一化订阅刷新模式值（仅接受 "rss" / "spider"）。
+func parseSubscribeModeValue(raw any) (string, bool) {
+	s, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "spider":
+		return "spider", true
+	case "rss":
+		return "rss", true
+	default:
+		return "", false
+	}
+}
+
+// ResolveSubscribeMode 统一解析当前生效的订阅刷新模式（"rss" 或 "spider"）。
+// 优先级：store 显式保存的 Env:SUBSCRIBE_MODE / SUBSCRIBE_MODE -> FilterSubscribeStrategy.subscribe_mode -> cfgMgr 运行期配置 -> 默认 "rss"。
+func ResolveSubscribeMode(ctx context.Context, cfgMgr *Manager, store domain.SystemConfigStore) string {
+	if store == nil && cfgMgr != nil {
+		store = cfgMgr.Store
+	}
+	if store != nil {
+		for _, key := range []string{EnvConfigKeyPrefix + "SUBSCRIBE_MODE", "SUBSCRIBE_MODE"} {
+			if raw, ok, err := store.GetConfig(ctx, key); err == nil && ok && raw != nil {
+				if mode, valid := parseSubscribeModeValue(raw); valid {
+					return mode
+				}
+			}
+		}
+		if raw, ok, err := store.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
+			if m, isMap := raw.(map[string]any); isMap {
+				if mode, valid := parseSubscribeModeValue(m["subscribe_mode"]); valid {
+					return mode
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "SUBSCRIBE_MODE"); ok && raw != nil {
+			if mode, valid := parseSubscribeModeValue(raw); valid {
+				return mode
+			}
+		}
+	}
+	return "rss"
+}
+
 // EnvProjection 生成兼容 /api/v1/system/env 的全量配置投影：
 // - 自动排除核心安全黑名单与 18+ 废弃键
 // - 对包含凭据/密钥特征的业务字段统一做掩码脱敏回显（防前端/脚本明文泄漏）
@@ -247,6 +295,7 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 		if err != nil {
 			return nil, err
 		}
+		hasExplicitSubscribeMode := false
 		for k, v := range allCfg {
 			if !strings.HasPrefix(k, EnvConfigKeyPrefix) {
 				continue
@@ -255,10 +304,26 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			if SensitiveReadBlocklist[envKey] || IsDeprecatedKey(envKey) {
 				continue
 			}
+			if envKey == "SUBSCRIBE_MODE" {
+				if mode, valid := parseSubscribeModeValue(v); valid {
+					hasExplicitSubscribeMode = true
+					out[envKey] = mode
+					continue
+				}
+			}
 			if maskSecrets && IsSensitiveBusinessKey(envKey) {
 				out[envKey] = MaskAnyValue(envKey, v)
 			} else {
 				out[envKey] = v
+			}
+		}
+		if !hasExplicitSubscribeMode {
+			if mode, valid := parseSubscribeModeValue(allCfg["SUBSCRIBE_MODE"]); valid {
+				out["SUBSCRIBE_MODE"] = mode
+			} else if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
+				if mode, valid := parseSubscribeModeValue(strat["subscribe_mode"]); valid {
+					out["SUBSCRIBE_MODE"] = mode
+				}
 			}
 		}
 	}

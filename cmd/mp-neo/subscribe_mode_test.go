@@ -43,6 +43,11 @@ func TestResolveSubscribeModePrecedence(t *testing.T) {
 	if got := resolveSubscribeMode(ctx, app.Config, app.DB); got != "spider" {
 		t.Fatalf("FilterSubscribeStrategy.subscribe_mode=spider 应生效，实际=%q", got)
 	}
+	if proj, err := app.Config.EnvProjection(ctx, true); err != nil {
+		t.Fatalf("EnvProjection 失败: %v", err)
+	} else if proj["SUBSCRIBE_MODE"] != "spider" {
+		t.Fatalf("EnvProjection[SUBSCRIBE_MODE] 应与策略一致返回 spider，避免前端回填覆盖，实际=%v", proj["SUBSCRIBE_MODE"])
+	}
 
 	// 3. Env:SUBSCRIBE_MODE="rss" 优先级高于 FilterSubscribeStrategy
 	if _, _, _, err := app.Config.UpdateEnv(ctx, map[string]any{"SUBSCRIBE_MODE": "rss"}); err != nil {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
@@ -245,44 +246,7 @@ func (s *Server) readRssSiteIDs(ctx context.Context) ([]int64, bool) {
 }
 
 func (s *Server) resolveSubscribeMode(ctx context.Context) string {
-	parseMode := func(raw any) (string, bool) {
-		str, ok := raw.(string)
-		if !ok {
-			return "", false
-		}
-		switch strings.ToLower(strings.TrimSpace(str)) {
-		case "spider":
-			return "spider", true
-		case "rss":
-			return "rss", true
-		default:
-			return "", false
-		}
-	}
-	if s.deps.DB != nil {
-		for _, key := range []string{"Env:SUBSCRIBE_MODE", "SUBSCRIBE_MODE"} {
-			if raw, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok && raw != nil {
-				if mode, valid := parseMode(raw); valid {
-					return mode
-				}
-			}
-		}
-		if raw, ok, err := s.deps.DB.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
-			if m, isMap := raw.(map[string]any); isMap {
-				if mode, valid := parseMode(m["subscribe_mode"]); valid {
-					return mode
-				}
-			}
-		}
-	}
-	if s.deps.Config != nil {
-		if raw, ok := s.deps.Config.GetRuntimeEnv(ctx, "SUBSCRIBE_MODE"); ok && raw != nil {
-			if mode, valid := parseMode(raw); valid {
-				return mode
-			}
-		}
-	}
-	return "rss"
+	return config.ResolveSubscribeMode(ctx, s.deps.Config, s.deps.DB)
 }
 
 func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) {

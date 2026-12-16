@@ -401,7 +401,7 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 	if reIMDBExact.MatchString(kw) {
 		kw = "https://www.imdb.com/title/" + kw
 	}
-	var cats []string
+	cats := []string{}
 	if strings.TrimSpace(cat) != "" {
 		for _, c := range strings.Split(cat, ",") {
 			if s := strings.TrimSpace(c); s != "" {
@@ -414,6 +414,7 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 		cats = []string{"403", "402", "435", "438", "404", "405"}
 	}
 	payload := map[string]any{
+		"mode":       "normal",
 		"keyword":    kw,
 		"categories": cats,
 		"pageNumber": page + 1,

@@ -3783,48 +3783,9 @@ func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, databas
 	return disabled
 }
 
-// resolveSubscribeMode 解析当前生效的订阅刷新模式（"rss" 或 "spider"）。
-// 优先读取 DB 持久化配置（Env:SUBSCRIBE_MODE / SUBSCRIBE_MODE -> FilterSubscribeStrategy.subscribe_mode），
-// 最后回退至 cfgMgr 运行期配置及默认值 "rss"，避免 defaultRuntimeEnv 中的 "rss" 覆盖 FilterSubscribeStrategy。
+// resolveSubscribeMode 解析当前生效的订阅刷新模式（"rss" 或 "spider"），复用 internal/config 统一解析优先级。
 func resolveSubscribeMode(ctx context.Context, cfgMgr *config.Manager, database *db.DB) string {
-	parseMode := func(raw any) (string, bool) {
-		s, ok := raw.(string)
-		if !ok {
-			return "", false
-		}
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "spider":
-			return "spider", true
-		case "rss":
-			return "rss", true
-		default:
-			return "", false
-		}
-	}
-	if database != nil {
-		for _, key := range []string{config.EnvConfigKeyPrefix + "SUBSCRIBE_MODE", "SUBSCRIBE_MODE"} {
-			if raw, ok, err := database.GetConfig(ctx, key); err == nil && ok && raw != nil {
-				if mode, valid := parseMode(raw); valid {
-					return mode
-				}
-			}
-		}
-		if raw, ok, err := database.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
-			if m, isMap := raw.(map[string]any); isMap {
-				if mode, valid := parseMode(m["subscribe_mode"]); valid {
-					return mode
-				}
-			}
-		}
-	}
-	if cfgMgr != nil {
-		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "SUBSCRIBE_MODE"); ok && raw != nil {
-			if mode, valid := parseMode(raw); valid {
-				return mode
-			}
-		}
-	}
-	return "rss"
+	return config.ResolveSubscribeMode(ctx, cfgMgr, database)
 }
 
 // isSubscribeSearchDisabled 判断定时补搜是否已被用户显式关闭（间隔为 0 / off 或开关置 false）。

@@ -1715,52 +1715,103 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 			}
 			siteStart := time.Now()
 			siteLabel := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, site.Def.Domain)
+			if c.sentinel != nil {
+				// 消费半开试探令牌防并发惊群，并遵守站点滑动窗口流控（与 SearchEngine 对齐）
+				if open, _ := c.sentinel.IsCircuitOpen(site.Def.Domain, true); open {
+					mu.Lock()
+					circuitSkipped = append(circuitSkipped, siteLabel)
+					mu.Unlock()
+					return
+				}
+				if limited, limReason := c.sentinel.WaitRateLimit(
+					ctx,
+					site.Def.Domain,
+					site.Runtime.LimitInterval,
+					site.Runtime.LimitCount,
+					site.Runtime.LimitSeconds,
+					5*time.Second,
+				); limited {
+					c.sentinel.ReleaseHalfOpen(site.Def.Domain)
+					if c.logger != nil {
+						c.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]触发流控跳过 Spider 抓取", siteLabel),
+							"site", siteLabel, "domain", site.Def.Domain, "reason", limReason)
+					}
+					return
+				}
+			}
+			tryFallbackRSS := func(reason string) bool {
+				fallbackRSS := strings.TrimSpace(site.Runtime.RSS)
+				if fallbackRSS == "" {
+					fallbackRSS = defaultPublicSiteRSS(site)
+				}
+				if fallbackRSS == "" {
+					return false
+				}
+				rssSite := *site
+				rssSite.Runtime.RSS = fallbackRSS
+				rssItems, rerr := indexer.FetchSiteRSS(ctx, c.httpClient, &rssSite)
+				if rerr != nil {
+					if c.logger != nil {
+						safeRErr := redactErrorQueryParams(rerr.Error())
+						c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 降级 RSS 也失败：%s", siteLabel, safeRErr),
+							"site", siteLabel, "domain", site.Def.Domain,
+							"spider_reason", reason, "error", safeRErr)
+					}
+					return false
+				}
+				if c.sentinel != nil {
+					c.sentinel.RecordSuccess(site.Def.Domain)
+				}
+				if c.logger != nil {
+					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider %s，已自动降级 RSS（%d 条）", siteLabel, reason, len(rssItems)),
+						"site", siteLabel, "domain", site.Def.Domain,
+						"count", len(rssItems), "fallback_rss", true,
+						"span_ms", time.Since(siteStart).Milliseconds())
+				}
+				mu.Lock()
+				succeededSites++
+				fallbackSites++
+				perSite[siteLabel] = len(rssItems)
+				all = append(all, rssItems...)
+				mu.Unlock()
+				return true
+			}
+
 			res, serr := spiders.SearchSite(ctx, site, "", "", "", 0)
-			authFailed := res.AuthFailed
+			if ctx.Err() != nil {
+				if c.sentinel != nil {
+					c.sentinel.ReleaseHalfOpen(site.Def.Domain)
+				}
+				return
+			}
+			isPublic := site.Def.Public || site.Runtime.Public
+			hasCreds := strings.TrimSpace(site.Runtime.Cookie) != "" ||
+				strings.TrimSpace(site.Runtime.APIKey) != "" ||
+				strings.TrimSpace(site.Runtime.Token) != ""
+			// 无凭据的公开 BT 站遇 403 属于 WAF/限流而非登录态过期，不应标记 AuthFailed 阻断降级
+			authFailed := res.AuthFailed && (!isPublic || hasCreds)
 			if serr == nil && authFailed {
 				serr = errors.New("站点登录态已失效")
 			}
 			if serr != nil {
 				lowErr := strings.ToLower(serr.Error())
-				if !authFailed && (strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403") || strings.Contains(lowErr, "鉴权")) {
+				// 避免将 Cloudflare 质询 403 或无凭据公开站 WAF 403 误判为私有站 Cookie 失效
+				isCFChallenge := strings.Contains(lowErr, "cloudflare") || strings.Contains(lowErr, "质询") || strings.Contains(lowErr, "challenge")
+				if !authFailed && (!isPublic || hasCreds) && !isCFChallenge &&
+					(strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403") || strings.Contains(lowErr, "鉴权")) {
 					authFailed = true
 				}
 				safeErr := redactErrorQueryParams(serr.Error())
 				// 非鉴权失败且站点存在可用 RSS 源时，自动降级至 RSS 抓取保证订阅不中断
-				if !authFailed && ctx.Err() == nil {
-					fallbackRSS := strings.TrimSpace(site.Runtime.RSS)
-					if fallbackRSS == "" {
-						fallbackRSS = defaultPublicSiteRSS(site)
-					}
-					if fallbackRSS != "" {
-						rssSite := *site
-						rssSite.Runtime.RSS = fallbackRSS
-						if rssItems, rerr := indexer.FetchSiteRSS(ctx, c.httpClient, &rssSite); rerr == nil {
-							if c.sentinel != nil {
-								c.sentinel.RecordSuccess(site.Def.Domain)
-							}
-							if c.logger != nil {
-								c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取失败，已自动降级 RSS（%d 条）：%s", siteLabel, len(rssItems), safeErr),
-									"site", siteLabel, "domain", site.Def.Domain,
-									"count", len(rssItems), "fallback_rss", true,
-									"span_ms", time.Since(siteStart).Milliseconds(), "error", safeErr)
-							}
-							mu.Lock()
-							succeededSites++
-							fallbackSites++
-							perSite[siteLabel] = len(rssItems)
-							all = append(all, rssItems...)
-							mu.Unlock()
-							return
-						}
-					}
+				if !authFailed && tryFallbackRSS("抓取失败（"+safeErr+"）") {
+					return
 				}
 				mu.Lock()
 				failedSites++
 				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
-				if c.sentinel != nil && ctx.Err() == nil {
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, serr.Error(), authFailed)
+				if c.sentinel != nil {
+					c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
 				}
 				if c.logger != nil {
 					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取失败：%s", siteLabel, safeErr),
@@ -1768,6 +1819,10 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 						"auth_failed", authFailed,
 						"span_ms", time.Since(siteStart).Milliseconds(), "error", safeErr)
 				}
+				return
+			}
+			// 列表页无报错但静默返回 0 条（如站点无 HTML 选择器或专站解析空结果）时，若有可用 RSS 源则尝试降级补拉
+			if len(res.Torrents) == 0 && tryFallbackRSS("列表页返回 0 条种子") {
 				return
 			}
 			if c.logger != nil {
