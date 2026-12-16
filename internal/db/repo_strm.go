@@ -778,4 +778,66 @@ func (d *DB) ListStrmMediaInfoStatusMap(ctx context.Context, relPaths []string) 
 	return out, nil
 }
 
+// Cloud115UploadCacheRow 对应 cloud115_upload_cache 表的单条持久化记录。
+type Cloud115UploadCacheRow struct {
+	Key         string
+	GroupName   string
+	Payload     string
+	ExpiresAtMS int64
+}
+
+// ListCloud115UploadCache 读取 cloud115_upload_cache 中全部记录（供启动恢复内存缓存）。
+func (d *DB) ListCloud115UploadCache(ctx context.Context) ([]Cloud115UploadCacheRow, error) {
+	rows, err := d.Query(ctx, `SELECT cache_key, group_name, payload, expires_at_ms FROM cloud115_upload_cache`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Cloud115UploadCacheRow, 0, 32)
+	for rows.Next() {
+		var r Cloud115UploadCacheRow
+		if serr := rows.Scan(&r.Key, &r.GroupName, &r.Payload, &r.ExpiresAtMS); serr != nil {
+			return nil, serr
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertCloud115UploadCache 单行原子写入/更新 115 上传缓存条目（不触碰 systemconfig 快照缓存）。
+func (d *DB) UpsertCloud115UploadCache(ctx context.Context, row Cloud115UploadCacheRow) error {
+	_, err := d.Exec(ctx, `
+		INSERT INTO cloud115_upload_cache (cache_key, group_name, payload, expires_at_ms, updated_at)
+		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			group_name = excluded.group_name,
+			payload = excluded.payload,
+			expires_at_ms = excluded.expires_at_ms,
+			updated_at = CURRENT_TIMESTAMP
+	`, row.Key, row.GroupName, row.Payload, row.ExpiresAtMS)
+	return err
+}
+
+// DeleteCloud115UploadCache 删除单条 115 上传缓存记录。
+func (d *DB) DeleteCloud115UploadCache(ctx context.Context, key string) error {
+	_, err := d.Exec(ctx, `DELETE FROM cloud115_upload_cache WHERE cache_key = ?`, key)
+	return err
+}
+
+// DeleteCloud115UploadCacheByGroup 按分组批量删除 115 上传缓存（如清理全部 hash 分组同时保留 resume 分组）。
+func (d *DB) DeleteCloud115UploadCacheByGroup(ctx context.Context, groupName string) error {
+	_, err := d.Exec(ctx, `DELETE FROM cloud115_upload_cache WHERE group_name = ?`, groupName)
+	return err
+}
+
+// PurgeExpiredCloud115UploadCache 删除所有早于 nowMS 的过期记录。
+func (d *DB) PurgeExpiredCloud115UploadCache(ctx context.Context, nowMS int64) (int64, error) {
+	res, err := d.Exec(ctx, `DELETE FROM cloud115_upload_cache WHERE expires_at_ms > 0 AND expires_at_ms <= ?`, nowMS)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 var _ domain.StrmMetaStore = (*DB)(nil)

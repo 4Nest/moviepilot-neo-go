@@ -608,6 +608,16 @@ func (d *DB) Migrate(ctx context.Context) error {
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`, idPK),
 		`CREATE INDEX IF NOT EXISTS idx_emby_delete_confirm_status ON emby_delete_confirm (status)`,
+
+		// 扩展表 6: cloud115_upload_cache（单键独立持久化 115 分片续传断点与 7 天 SHA1 哈希，不触碰 systemconfig 全表缓存）
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS cloud115_upload_cache (
+			cache_key TEXT PRIMARY KEY,
+			group_name TEXT NOT NULL DEFAULT 'hash',
+			payload TEXT NOT NULL,
+			expires_at_ms %s NOT NULL DEFAULT 0,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`, bigIntType),
+		`CREATE INDEX IF NOT EXISTS idx_cloud115_upload_cache_group_exp ON cloud115_upload_cache (group_name, expires_at_ms)`,
 	}
 
 	// 拆分表创建与存量表可选索引：

@@ -383,7 +383,8 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置")
 		return
 	}
-	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" {
+	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" ||
+		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" {
 		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
 		return
 	}
@@ -414,7 +415,8 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话修改，API 令牌仅可读写识别词与过滤/订阅规则配置")
 		return
 	}
-	if config.SensitiveWriteBlocklist[normKey] {
+	if config.SensitiveWriteBlocklist[normKey] ||
+		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",
 				"key", key,

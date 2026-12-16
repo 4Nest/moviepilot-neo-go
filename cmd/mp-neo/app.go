@@ -61,11 +61,13 @@ type App struct {
 	DB             *db.DB
 	Logs           *logging.Manager
 	Cache          cache.Store
+	CacheRegistry  *cache.Registry
 	Bus            *eventbus.Bus
 	Auth           *auth.Service
 	APIServer      *api.Server
 	Scheduler      *scheduler.Scheduler
 	Cloud115       *cloud115.Client
+	UploadCache    *api.DBUploadCacheStore
 	Cloud139       *cloud139.Client
 	StrmWriter     *strm.Writer
 	PlayHealth     *strm.PlayHealthMonitor
@@ -159,8 +161,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 4a. 启动时将 LOG_MAX_FILE_SIZE（MB）应用至 NeoLog v2 单文件轮转阈值
 	applyLogRotateSizeFromConfig(ctx, cfgMgr, logMgr)
 
-	// 5. 初始化 L1 通用设施（Cache / EventBus / KeyLock）与 Phase 2 识别/过滤/二级分类引擎
+	// 5. 初始化 L1 通用设施（基于 otter/v2 的 Cache + Registry / EventBus / KeyLock）与 Phase 2 识别/过滤/二级分类引擎
 	lruCache := cache.NewShardedLRU(4096, 16)
+	cacheReg := cache.NewRegistry()
+	cacheReg.Register(lruCache.AsBucket("core", "通用业务缓存"))
 	bus := eventbus.New(512)
 	pathMutex := keylock.NewPathMutex()
 	subLock := keylock.NewSubscribeLock()
@@ -309,6 +313,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		AniList: anilistCli,
 		Logger:  logMgr.Logger(domain.ScopeMetadata),
 	})
+	unregMetaCaches := metaAgg.RegisterCaches(cacheReg)
 
 	msMgr := mediaserver.NewManager(mediaserver.DefaultRefreshDebounce, bus)
 	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
@@ -324,6 +329,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}
 	}
 	cloud115Log := logMgr.Logger(domain.ScopeCloud115)
+	uploadCache := api.NewDBUploadCacheStore(ctx, database, cloud115Log)
+	cacheReg.Register(uploadCache.AsBucket("cloud115:upload", "115 上传哈希与续传缓存"))
 	cloudClient := cloud115.NewClient(cloud115.Config{
 		StorageSlug:    "u115",
 		OAuthServerURL: oauthServerURL,
@@ -331,6 +338,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Notifier:       notifier,
 		TreeStore:      api.NewDBCloudTreeStore(database),
 		OfflineStore:   api.NewDBOfflineTaskStore(database),
+		UploadCache:    uploadCache,
 		Logger:         cloud115Log,
 		OnOpenAPITokenUpdate: func(cred cloud115.OpenAPICredential) {
 			api.PersistCloud115OpenAPIToDB(database, cred)
@@ -541,6 +549,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	// 11. 初始化 Neo-Warp Emby/Jellyfin 302 反代控制器（若数据库或环境变量启用则自动拉起独立端口）
 	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudLinkRouter, database, msMgr, logMgr)
+	neoWarpCtrl.SetCacheRegistry(cacheReg)
 	autoStartNeoWarpIfConfigured(ctx, database, neoWarpCtrl, sysLog)
 
 	// 12. 初始化 L3 业务编排链（Site / Media / Search / Transfer / Subscribe）
@@ -793,7 +802,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DefaultMediaRoot:  defaultMediaRoot,
 		Logger:            logMgr.Logger(domain.ScopeTransfer),
 	}
-	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, cacheReg, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
 	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
 	if cloudClient != nil {
@@ -866,6 +875,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DB:                database,
 		Logs:              logMgr,
 		Cache:             lruCache,
+		CacheRegistry:     cacheReg,
 		Bus:               bus,
 		Auth:              authSvc,
 		Recognizer:        recognizer,
@@ -965,6 +975,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
+	eventUnsubs = append(eventUnsubs, unregMetaCaches)
 	if tgPollCtrl != nil {
 		eventUnsubs = append(eventUnsubs, tgPollCtrl.Stop)
 		tgPollCtrl.Sync(tgClient)
@@ -1018,11 +1029,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DB:             database,
 		Logs:           logMgr,
 		Cache:          lruCache,
+		CacheRegistry:  cacheReg,
 		Bus:            bus,
 		Auth:           authSvc,
 		APIServer:      apiServer,
 		Scheduler:      sched,
 		Cloud115:       cloudClient,
+		UploadCache:    uploadCache,
 		Cloud139:       cloud139Client,
 		StrmWriter:     strmWriter,
 		PlayHealth:     playHealth,
@@ -1072,14 +1085,21 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			if a.TransferChain != nil {
 				a.TransferChain.Close()
 			}
-			if a.Cloud115 != nil {
+			var syncErr error
+			if a.UploadCache != nil {
+				syncErr = a.UploadCache.Close(ctx)
+			} else if a.Cloud115 != nil && a.DB != nil {
 				resumes := a.Cloud115.SnapshotPendingResumes()
-				if len(resumes) > 0 && a.DB != nil {
-					_ = a.DB.SetConfig(ctx, "Cloud115PendingResumes", resumes)
+				if len(resumes) > 0 {
+					syncErr = a.DB.SetConfig(ctx, api.Cloud115PendingResumesConfigKey, resumes)
+				} else {
+					_ = a.DB.DeleteConfig(ctx, api.Cloud115PendingResumesConfigKey)
 				}
+			}
+			if a.Cloud115 != nil {
 				a.Cloud115.Close()
 			}
-			return nil
+			return syncErr
 		},
 		ReapPlugins: func(ctx context.Context) error {
 			if a.PluginMgr != nil {
@@ -1107,6 +1127,12 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			}
 			if a.Bus != nil {
 				a.Bus.Close()
+			}
+			if a.MetaAggregator != nil {
+				a.MetaAggregator.Close()
+			}
+			if closer, ok := a.Cache.(interface{ Close() }); ok {
+				closer.Close()
 			}
 			if a.Logs != nil {
 				return a.Logs.Close(ctx)
@@ -1144,6 +1170,7 @@ func registerBuiltinSchedulerJobs(
 	defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL string,
 	cfgMgr *config.Manager,
 	lruCache cache.Store,
+	cacheReg *cache.Registry,
 	bus *eventbus.Bus,
 	lexEngine *metainfo.Engine,
 	database *db.DB,
@@ -1640,6 +1667,9 @@ func registerBuiltinSchedulerJobs(
 		scheduler.JobDataCleanup: func(ctx context.Context, _ scheduler.ProgressReporter) error {
 			if lruCache != nil {
 				lruCache.DeleteByPrefix("temp:")
+			}
+			if cacheReg != nil {
+				cacheReg.CleanUpAll()
 			}
 			var msgDeleted, dlDeleted, trDeleted int64
 			if cfgMgr != nil && database != nil && cfgMgr.GetBool(ctx, "DATA_CLEANUP_ENABLE", false) {
