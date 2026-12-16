@@ -1129,14 +1129,6 @@ export default function SettingsPage() {
     placeholderData: keepPreviousData,
   })
 
-  const downloaderStatQ = useQuery({
-    queryKey: ['dashboard', 'downloader'],
-    queryFn: () =>
-      api.get<{ download_speed?: number; upload_speed?: number }>('dashboard/downloader').catch(() => null),
-    enabled: activeTab === 'system',
-    refetchInterval: activeTab === 'system' ? 5000 : false,
-  })
-
   const storageStatQ = useQuery({
     queryKey: ['dashboard', 'storage'],
     queryFn: () => api.get<StorageStat>('dashboard/storage').catch(() => null),
@@ -1146,6 +1138,32 @@ export default function SettingsPage() {
   // ==================== 6 类实例数组 + 目录数组状态（从水合包同步） ====================
 
   const [downloaders, setDownloaders] = useState<DownloaderConf[]>([])
+  const enabledDownloaderNames = useMemo(
+    () => downloaders.filter(dl => dl.enabled !== false && dl.name?.trim()).map(dl => dl.name.trim()),
+    [downloaders],
+  )
+  const downloaderStatsMapQ = useQuery({
+    queryKey: ['dashboard', 'downloader', 'per-instance', enabledDownloaderNames.join('\0')],
+    queryFn: async () => {
+      const entries = await Promise.all(
+        enabledDownloaderNames.map(async name => {
+          const stat = await api
+            .get<{ download_speed?: number; upload_speed?: number }>('dashboard/downloader', { name })
+            .catch(() => null)
+          return [name, stat] as const
+        }),
+      )
+      const map: Record<string, { download_speed?: number; upload_speed?: number }> = {}
+      for (const [name, stat] of entries) {
+        if (stat && (typeof stat.upload_speed === 'number' || typeof stat.download_speed === 'number')) {
+          map[name] = stat
+        }
+      }
+      return map
+    },
+    enabled: activeTab === 'system' && enabledDownloaderNames.length > 0,
+    refetchInterval: activeTab === 'system' ? 5000 : false,
+  })
   const [mediaServers, setMediaServers] = useState<MediaServerConf[]>([])
   const [storages, setStorages] = useState<StorageConf[]>([])
   const hasU139Storage = storages.some(st => String(st.type || '').toLowerCase() === 'u139')
@@ -3063,7 +3081,7 @@ export default function SettingsPage() {
                   <DownloaderCard
                     key={downloaderStableKeys[idx]}
                     downloader={dl}
-                    stats={dl.default ? downloaderStatQ.data || undefined : undefined}
+                    stats={dl.enabled !== false && dl.name ? downloaderStatsMapQ.data?.[dl.name.trim()] : undefined}
                     testing={testingDlName === dl.name}
                     dragProps={buildDragProps('downloaders', idx, downloaders, setDownloaders, 'Downloaders', '下载器')}
                     onEdit={() => {
