@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -2923,10 +2925,188 @@ type cachedSiteIcon struct {
 	Data        []byte
 	ContentType string
 	DataURI     string
+	ETagHash    string
 	Fallback    bool
 }
 
-const siteIconCacheTTL = 24 * time.Hour
+const (
+	siteIconCacheTTL         = 24 * time.Hour
+	siteIconFallbackCacheTTL = 5 * time.Minute
+)
+
+func newCachedSiteIcon(data []byte, ct string, fallback bool) *cachedSiteIcon {
+	if !fallback {
+		data, ct = slimMultiFrameICO(data, ct)
+	}
+	sum := sha256.New()
+	_, _ = sum.Write([]byte(ct))
+	_, _ = sum.Write([]byte{0})
+	if fallback {
+		_, _ = sum.Write([]byte{1})
+	} else {
+		_, _ = sum.Write([]byte{0})
+	}
+	_, _ = sum.Write(data)
+	etagHash := hex.EncodeToString(sum.Sum(nil)[:8])
+	return &cachedSiteIcon{
+		Data:        data,
+		ContentType: ct,
+		DataURI:     "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
+		ETagHash:    etagHash,
+		Fallback:    fallback,
+	}
+}
+
+func etagMatchesIfNoneMatch(headerVal, currentETag string) bool {
+	if strings.TrimSpace(headerVal) == "" || currentETag == "" {
+		return false
+	}
+	stripWeak := func(v string) string {
+		v = strings.TrimSpace(v)
+		if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
+			v = strings.TrimSpace(v[2:])
+		}
+		return v
+	}
+	want := stripWeak(currentETag)
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" || stripWeak(cand) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// slimMultiFrameICO 将多分辨率合集 .ico 精选为单个清晰帧（优先 48/64/32 px），大幅降低大体积历史图标传输开销；
+// 若选中帧本身为内嵌 PNG，则直接提取为 image/png；任何格式/越界异常均原样无损回退。
+func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
+	if ct != "image/x-icon" || len(data) < 22 {
+		return data, ct
+	}
+	// 仅处理 ICO 类型（00 00 01 00），不改写 CUR 光标文件
+	if data[0] != 0x00 || data[1] != 0x00 || data[2] != 0x01 || data[3] != 0x00 {
+		return data, ct
+	}
+	count := int(binary.LittleEndian.Uint16(data[4:6]))
+	if count <= 1 || count > 64 {
+		return data, ct
+	}
+	dirEnd := 6 + count*16
+	if len(data) < dirEnd {
+		return data, ct
+	}
+
+	type icoFrame struct {
+		entry []byte
+		dim   int
+		bpp   int
+		isPNG bool
+		off   int
+		sz    int
+	}
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	var frames []icoFrame
+	for i := 0; i < count; i++ {
+		ent := data[6+i*16 : 6+(i+1)*16]
+		w := int(ent[0])
+		if w == 0 {
+			w = 256
+		}
+		h := int(ent[1])
+		if h == 0 {
+			h = 256
+		}
+		bpp := int(binary.LittleEndian.Uint16(ent[6:8]))
+		sz := int(binary.LittleEndian.Uint32(ent[8:12]))
+		off := int(binary.LittleEndian.Uint32(ent[12:16]))
+		if sz <= 0 || off < dirEnd || off+sz > len(data) || off+sz < off {
+			continue
+		}
+		payload := data[off : off+sz]
+		isPNG := len(payload) >= 8 && bytes.Equal(payload[:8], pngMagic)
+		dim := w
+		if h > dim {
+			dim = h
+		}
+		frames = append(frames, icoFrame{
+			entry: ent,
+			dim:   dim,
+			bpp:   bpp,
+			isPNG: isPNG,
+			off:   off,
+			sz:    sz,
+		})
+	}
+	if len(frames) == 0 {
+		return data, ct
+	}
+
+	frameRank := func(f icoFrame) (tier int, dist int, negBPP int, pngPref int, sz int) {
+		switch {
+		case f.dim >= 32 && f.dim <= 64:
+			tier = 0
+			// 优先 48px，其次 64px、32px（兼顾 2x Retina 清晰度与极小体积）
+			dist = f.dim - 48
+			if dist < 0 {
+				dist = -dist + 1
+			}
+		case f.dim > 64:
+			tier = 1
+			dist = f.dim
+		default:
+			tier = 2
+			dist = 64 - f.dim
+		}
+		negBPP = -f.bpp
+		if f.isPNG {
+			pngPref = 0
+		} else {
+			pngPref = 1
+		}
+		return tier, dist, negBPP, pngPref, f.sz
+	}
+	better := func(a, b icoFrame) bool {
+		ta, da, ba, pa, sa := frameRank(a)
+		tb, db, bb, pb, sb := frameRank(b)
+		if ta != tb {
+			return ta < tb
+		}
+		if da != db {
+			return da < db
+		}
+		if ba != bb {
+			return ba < bb
+		}
+		if pa != pb {
+			return pa < pb
+		}
+		return sa < sb
+	}
+
+	best := frames[0]
+	for _, f := range frames[1:] {
+		if better(f, best) {
+			best = f
+		}
+	}
+	payload := data[best.off : best.off+best.sz]
+	if best.isPNG {
+		out := make([]byte, len(payload))
+		copy(out, payload)
+		return out, "image/png"
+	}
+	if 22+len(payload) >= len(data) {
+		return data, ct
+	}
+	out := make([]byte, 22+len(payload))
+	copy(out[:4], data[:4])
+	binary.LittleEndian.PutUint16(out[4:6], 1)
+	copy(out[6:22], best.entry)
+	binary.LittleEndian.PutUint32(out[18:22], 22)
+	copy(out[22:], payload)
+	return out, "image/x-icon"
+}
 
 func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -2974,7 +3154,11 @@ func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !fromCache && s.deps.Cache != nil {
-		s.deps.Cache.Set(cacheKey, icon, siteIconCacheTTL)
+		ttl := siteIconCacheTTL
+		if icon.Fallback {
+			ttl = siteIconFallbackCacheTTL
+		}
+		s.deps.Cache.Set(cacheKey, icon, ttl)
 	}
 
 	// 支持浏览器 <img> 直连返回原始图片字节，同时兼容老 Neo axios JSON 请求返回 {success, data: {icon: dataURI}}
@@ -2983,9 +3167,27 @@ func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 	wantRaw := format == "raw" || format == "image" ||
 		(format != "json" && strings.Contains(accept, "image/") && !strings.Contains(accept, "application/json"))
 
+	cacheControl := "private, max-age=86400"
+	if icon.Fallback {
+		cacheControl = "private, max-age=300"
+	}
+	etagPrefix := "si-json-"
+	if wantRaw {
+		etagPrefix = "si-raw-"
+	}
+	etag := fmt.Sprintf(`W/"%s%s"`, etagPrefix, icon.ETagHash)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Add("Vary", "Authorization")
+	w.Header().Add("Vary", "Accept")
+
+	if etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	if wantRaw {
 		w.Header().Set("Content-Type", icon.ContentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
 		w.WriteHeader(http.StatusOK)
@@ -3042,13 +3244,7 @@ func (s *Server) loadSiteIconFromDB(ctx context.Context, domainStr string) *cach
 	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
 		return nil
 	}
-	canonicalURI := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(decoded)
-	return &cachedSiteIcon{
-		Data:        decoded,
-		ContentType: ct,
-		DataURI:     canonicalURI,
-		Fallback:    false,
-	}
+	return newCachedSiteIcon(decoded, ct, false)
 }
 
 func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *cachedSiteIcon {
@@ -3106,12 +3302,7 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
 		return nil
 	}
-	return &cachedSiteIcon{
-		Data:        data,
-		ContentType: ct,
-		DataURI:     "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
-		Fallback:    false,
-	}
+	return newCachedSiteIcon(data, ct, false)
 }
 
 func detectIconContentType(data []byte, headerCT string) string {
@@ -3176,13 +3367,7 @@ func buildFallbackSiteSVGIcon(siteName, domainStr string) *cachedSiteIcon {
 		`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%s"/><text x="50%%" y="53%%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="30" font-weight="700">%s</text></svg>`,
 		bg, html.EscapeString(initial),
 	)
-	raw := []byte(svg)
-	return &cachedSiteIcon{
-		Data:        raw,
-		ContentType: "image/svg+xml",
-		DataURI:     "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(raw),
-		Fallback:    true,
-	}
+	return newCachedSiteIcon([]byte(svg), "image/svg+xml", true)
 }
 
 var errSiteRSSTooLarge = errors.New("站点 RSS 响应体超过 8MiB 上限")

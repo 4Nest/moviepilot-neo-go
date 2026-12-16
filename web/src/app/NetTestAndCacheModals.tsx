@@ -440,6 +440,9 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
           (typeof removed === 'number' ? `已清理 ${prefix === 'all' ? '全部' : prefix} 缓存（移除 ${removed} 项）` : '缓存已清理'),
       )
       setConfirmScope(null)
+      if ((prefix === 'all' || prefix === 'site_icon' || prefix === 'icon') && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('mp:site-icon-cache-cleared'))
+      }
       void queryClient.invalidateQueries({ queryKey: ['system', 'cache', 'stats'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '清理缓存失败'),

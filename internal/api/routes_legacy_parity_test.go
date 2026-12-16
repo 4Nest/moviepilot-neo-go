@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -1025,6 +1026,130 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			if iconResp.Data.ContentType != tc.wantCT || !strings.HasPrefix(iconResp.Data.Icon, "data:"+tc.wantCT+";base64,") || iconResp.Data.Fallback != tc.wantFall {
 				t.Fatalf("站点图标归一化不符合预期(%s): got ct=%q fallback=%v iconPrefix=%q", tc.domain, iconResp.Data.ContentType, iconResp.Data.Fallback, iconResp.Data.Icon[:min(36, len(iconResp.Data.Icon))])
 			}
+		}
+
+		// 6f. HTTP 缓存头（ETag / Cache-Control / Vary）与 If-None-Match -> 304 Not Modified
+		jsonResp, _ := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10), adminTok, nil)
+		jsonETag := jsonResp.Header.Get("ETag")
+		if jsonResp.StatusCode != http.StatusOK || !strings.HasPrefix(jsonETag, `W/"si-json-`) {
+			t.Fatalf("站点图标 JSON 响应缺少弱 ETag: status=%d etag=%q", jsonResp.StatusCode, jsonETag)
+		}
+		if cc := jsonResp.Header.Get("Cache-Control"); cc != "private, max-age=86400" {
+			t.Fatalf("站点图标 JSON Cache-Control 异常: got=%q", cc)
+		}
+		// 带匹配 If-None-Match -> 304 空体
+		condReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10), nil)
+		condReq.Header.Set("Authorization", "Bearer "+adminTok)
+		condReq.Header.Set("If-None-Match", jsonETag)
+		condResp, err := http.DefaultClient.Do(condReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		condBody, _ := io.ReadAll(condResp.Body)
+		condResp.Body.Close()
+		if condResp.StatusCode != http.StatusNotModified || len(condBody) != 0 {
+			t.Fatalf("站点图标 If-None-Match 未返回 304 空体: status=%d len=%d", condResp.StatusCode, len(condBody))
+		}
+		// 跨表示隔离：用 JSON ETag 请求 raw 模式不应误返回 304
+		crossReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10)+"?format=raw", nil)
+		crossReq.Header.Set("Authorization", "Bearer "+adminTok)
+		crossReq.Header.Set("If-None-Match", jsonETag)
+		crossResp, err := http.DefaultClient.Do(crossReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(crossResp.Body)
+		crossResp.Body.Close()
+		if crossResp.StatusCode != http.StatusOK || !strings.HasPrefix(crossResp.Header.Get("ETag"), `W/"si-raw-`) {
+			t.Fatalf("raw 模式 ETag 应与 JSON 隔离: status=%d etag=%q", crossResp.StatusCode, crossResp.Header.Get("ETag"))
+		}
+		// 回退 SVG 仅短缓存 5 分钟
+		fbResp, _ := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site2.ID, 10), adminTok, nil)
+		if cc := fbResp.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+			t.Fatalf("站点图标回退 SVG Cache-Control 应为 300s: got=%q", cc)
+		}
+
+		// 6g. 多帧大体积 ICO 自动精选 48x48 单帧瘦身（含内嵌 PNG 直出 image/png）
+		buildMultiICO := func(frames []struct {
+			w, h byte
+			bpp  uint16
+			data []byte
+		}) []byte {
+			headerLen := 6 + len(frames)*16
+			total := headerLen
+			for _, f := range frames {
+				total += len(f.data)
+			}
+			buf := make([]byte, total)
+			buf[2] = 1 // ICO
+			binary.LittleEndian.PutUint16(buf[4:6], uint16(len(frames)))
+			off := headerLen
+			for i, f := range frames {
+				ent := buf[6+i*16 : 6+(i+1)*16]
+				ent[0] = f.w
+				ent[1] = f.h
+				binary.LittleEndian.PutUint16(ent[4:6], 1)
+				binary.LittleEndian.PutUint16(ent[6:8], f.bpp)
+				binary.LittleEndian.PutUint32(ent[8:12], uint32(len(f.data)))
+				binary.LittleEndian.PutUint32(ent[12:16], uint32(off))
+				copy(buf[off:off+len(f.data)], f.data)
+				off += len(f.data)
+			}
+			return buf
+		}
+
+		// 场景 1：多帧 BMP-in-ICO（16x16 / 48x48 / 128x128）-> 精选 48x48 单帧，大幅瘦身
+		multiBMPICO := buildMultiICO([]struct {
+			w, h byte
+			bpp  uint16
+			data []byte
+		}{
+			{w: 16, h: 16, bpp: 32, data: bytes.Repeat([]byte{0x11}, 64)},
+			{w: 48, h: 48, bpp: 32, data: bytes.Repeat([]byte{0x22}, 256)},
+			{w: 128, h: 128, bpp: 32, data: bytes.Repeat([]byte{0x33}, 8192)},
+		})
+		if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, "multi-bmp", "multi-bmp.test", forbiddenSiteSrv.URL, "data:image/ico;base64,"+base64.StdEncoding.EncodeToString(multiBMPICO)); err != nil {
+			t.Fatal(err)
+		}
+		multiBMPSite, err := database.UpsertSite(ctx, &db.SiteRow{Name: "MultiBMP", Domain: "multi-bmp.test", URL: forbiddenSiteSrv.URL, Pri: 30, IsActive: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawReq2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(multiBMPSite.ID, 10)+"?format=raw", nil)
+		rawReq2.Header.Set("Authorization", "Bearer "+adminTok)
+		rawResp2, err := http.DefaultClient.Do(rawReq2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slimBytes, _ := io.ReadAll(rawResp2.Body)
+		rawResp2.Body.Close()
+		if rawResp2.StatusCode != http.StatusOK || rawResp2.Header.Get("Content-Type") != "image/x-icon" {
+			t.Fatalf("多帧 BMP-ICO 瘦身响应异常: status=%d ct=%q", rawResp2.StatusCode, rawResp2.Header.Get("Content-Type"))
+		}
+		if len(slimBytes) != 22+256 || binary.LittleEndian.Uint16(slimBytes[4:6]) != 1 || slimBytes[6] != 48 || binary.LittleEndian.Uint32(slimBytes[18:22]) != 22 {
+			t.Fatalf("多帧 BMP-ICO 未精选 48x48 单帧: len=%d cnt=%d w=%d off=%d", len(slimBytes), binary.LittleEndian.Uint16(slimBytes[4:6]), slimBytes[6], binary.LittleEndian.Uint32(slimBytes[18:22]))
+		}
+
+		// 场景 2：多帧 ICO 中 48x48 为内嵌 PNG -> 直接解包为 image/png
+		multiPNGICO := buildMultiICO([]struct {
+			w, h byte
+			bpp  uint16
+			data []byte
+		}{
+			{w: 16, h: 16, bpp: 32, data: bytes.Repeat([]byte{0x11}, 64)},
+			{w: 48, h: 48, bpp: 32, data: samplePNGBytes},
+			{w: 128, h: 128, bpp: 32, data: bytes.Repeat([]byte{0x44}, 4096)},
+		})
+		if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, "multi-png", "multi-png.test", forbiddenSiteSrv.URL, "data:image/ico;base64,"+base64.StdEncoding.EncodeToString(multiPNGICO)); err != nil {
+			t.Fatal(err)
+		}
+		multiPNGSite, err := database.UpsertSite(ctx, &db.SiteRow{Name: "MultiPNG", Domain: "multi-png.test", URL: forbiddenSiteSrv.URL, Pri: 31, IsActive: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(multiPNGSite.ID, 10), adminTok, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"content_type":"image/png"`) || !strings.Contains(string(body), "data:image/png;base64,") {
+			t.Fatalf("多帧 PNG-ICO 未直出 image/png: status=%d body=%s", resp.StatusCode, string(body))
 		}
 	})
 }
