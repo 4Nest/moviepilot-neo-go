@@ -1246,5 +1246,92 @@ func TestHHanclubOpenCDAndTjuptUserbarParsing(t *testing.T) {
 	}
 }
 
+func TestTJUPTv2RedirectAndTTGSeedingUserbarParsing(t *testing.T) {
+	// 1. TTG (totheglory.im) 顶部用户栏含「做种活动 : 做种中 0 下载中 0」，且页面正文含「做种 1248」干扰词时必须精准解析为 0 而非 1248
+	ttgHTML := `<html><body>
+	<div class="header">
+	  欢迎回来, <a href="userdetails.php?id=88888"><b>ttguser</b></a> [<a href="/invite.php">邀请：<span id='invites'>0</span></a>]<br/>
+	  <font color=1900D1>分享率 :</font> <font color=#000000>9.98</font>&nbsp;&nbsp;
+	  <font color=green>上传量 : </font> <font color=black><a href="#" title="3,145,728 MB">3.0 TB</a></font>&nbsp;&nbsp;
+	  <font color=darkred>下载量 :</font> <font color=black><a href="#" title="313,139 MB">305.8 GB</a></font>&nbsp;&nbsp;
+	  <font color=1900D1>做种活动 :&nbsp;</font><img alt="做种中" title="做种中" src="/pic/arrowup.gif">&nbsp;<font color=black><span class="smallfont">0</span></font>&nbsp;&nbsp;
+	  <img alt="下载中" title="下载中" src="/pic/arrowdown.gif">&nbsp;<font color=black><span class="smallfont">2</span></font>&nbsp;&nbsp;
+	  积分 : <a href="/mybonus.php">54,321.5</a>
+	</div>
+	<div class="news">站点活动公告：连续做种 1248 小时可兑换大奖</div>
+	</body></html>`
+	ude := NewUserDataEngine(nil)
+	ttgUD, err := ude.ParsePayload("NexusPhp", []byte(ttgHTML), &ResolvedSite{Def: SiteDefinition{Domain: "totheglory.im", Name: "听听歌"}})
+	if err != nil || ttgUD == nil {
+		t.Fatalf("解析 TTG 用户栏失败: %v", err)
+	}
+	if ttgUD.Username != "ttguser" || ttgUD.Seeding != 0 || ttgUD.Leeching != 2 {
+		t.Fatalf("TTG 做种/下载解析错误（不得误抓正文 1248）: %+v", ttgUD)
+	}
+	if ttgUD.Upload != ParseFileSizeBytes("3.0 TB") || ttgUD.Download != ParseFileSizeBytes("305.8 GB") || ttgUD.Bonus != 54321.5 {
+		t.Fatalf("TTG 上传/下载/积分解析异常: %+v", ttgUD)
+	}
+
+	// 2. TJUPT v2 改版：/index.php 302 跳转至空壳 /v2/ SPA，引擎应自动回退/直达 /torrents.php 并正确解析用户栏与等级 [横扫群雄]
+	tjuptTorrentsHTML := `<html><body><table id="info_block"><tr><td>
+	欢迎, <a href="userdetails.php?id=136295"><b><span>北洋测试员</span></b></a>
+	<span class="color_bonus"> 等级: </span>[<a href="/classes.php#7"><span>横扫群雄</span></a>]
+	<span class='color_bonus'> 魔力值 </span>[<a href="mybonus.php">使用</a>|<a href="mybonusapps.php">茉莉园</a>]: <a href="bonus.php?show=log">888,897.6</a>
+	<span class='color_bonus'>做种积分: </span><a href="bonus.php?show=description">1,666,902.5</a><br/>
+	<span class='color_uploaded'>上传量:</span> 21.511 TiB
+	<span class='color_active'>活动种子:</span>
+	<img class="arrowup" alt="Torrents seeding" title="当前做种数" src="pic/trans.gif"/>7
+	<img class="arrowdown" alt="Torrents leeching" title="当前下载数" src="pic/trans.gif"/>1
+	</td></tr></table></body></html>`
+
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		switch r.URL.Path {
+		case "/", "/index.php":
+			http.Redirect(w, r, "/v2/", http.StatusFound)
+		case "/v2/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>北洋园PT</title><script type="module" src="/v2/assets/index.js"></script></head><body><div id="root"></div></body></html>`))
+		case "/torrents.php":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(tjuptTorrentsHTML))
+		case "/api/v2/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"id":136295,"username":"北洋测试员","class":7}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 2a. TJUPT 域名直接命中 /torrents.php（跳过 /index.php -> /v2/ 重定向）
+	tjuSite := &ResolvedSite{
+		Def:     SiteDefinition{Domain: "tjupt.org", Name: "北洋园PT", Schema: "NexusPhp", URL: srv.URL},
+		Runtime: RuntimeSiteConfig{Domain: "tjupt.org", Name: "北洋园PT", URL: srv.URL, Cookie: "access_token=dummy"},
+	}
+	tjuUD, err := ude.FetchAndParse(context.Background(), tjuSite)
+	if err != nil || tjuUD == nil {
+		t.Fatalf("TJUPT FetchAndParse 失败: %v", err)
+	}
+	if tjuUD.Username != "北洋测试员" || tjuUD.UserID != "136295" || tjuUD.UserLevel != "横扫群雄" || tjuUD.Bonus != 888897.6 || tjuUD.Seeding != 7 || tjuUD.Leeching != 1 || tjuUD.Upload != ParseFileSizeBytes("21.511 TiB") {
+		t.Fatalf("TJUPT 字段解析异常: %+v", tjuUD)
+	}
+	if len(hits) != 1 || hits[0] != "/torrents.php" {
+		t.Fatalf("TJUPT 应直连 /torrents.php 跳过 /v2/ SPA，实际请求序=%v", hits)
+	}
+
+	// 2b. 任意其它站点若把 /index.php 改为 /v2/ SPA 空壳，自动回退 /torrents.php 仍成功
+	hits = nil
+	genericSite := &ResolvedSite{
+		Def:     SiteDefinition{Domain: "future-v2.example.org", Name: "FutureV2", Schema: "NexusPhp", URL: srv.URL},
+		Runtime: RuntimeSiteConfig{Domain: "future-v2.example.org", Name: "FutureV2", URL: srv.URL, Cookie: "access_token=dummy"},
+	}
+	genUD, err := ude.FetchAndParse(context.Background(), genericSite)
+	if err != nil || genUD == nil || genUD.Username != "北洋测试员" || genUD.Seeding != 7 {
+		t.Fatalf("通用 SPA 自动回退 /torrents.php 失败: ud=%+v err=%v hits=%v", genUD, err, hits)
+	}
+}
+
 
 

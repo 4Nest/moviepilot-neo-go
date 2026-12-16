@@ -828,6 +828,8 @@ func (m *SiteAuthManager) verifyBySiteCookie(ctx context.Context, siteKey, baseU
 	target := strings.TrimRight(baseURL, "/") + "/index.php"
 	if uid != "" {
 		target = strings.TrimRight(baseURL, "/") + "/userdetails.php?id=" + url.QueryEscape(uid)
+	} else if isTJUPTDomain(dom) {
+		target = strings.TrimRight(baseURL, "/") + "/torrents.php"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
