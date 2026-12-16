@@ -4,12 +4,16 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  Bell,
   ChevronDown,
   ChevronRight,
+  Cloud,
+  Download,
   Filter,
   FolderCog,
   FolderOpen,
   GripVertical,
+  HardDrive,
   HelpCircle,
   Loader2,
   Lock,
@@ -17,7 +21,9 @@ import {
   RefreshCw,
   Save,
   Send,
+  SlidersHorizontal,
   Trash2,
+  Tv,
   X,
 } from 'lucide-react'
 import {
@@ -35,7 +41,6 @@ import {
 } from '@/design-system'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { useUIStore } from '@/stores/uiStore'
-import { ServiceSvgBadge } from './ServiceIcons'
 import {
   DOWNLOADER_TYPE_META,
   MEDIASERVER_TYPE_META,
@@ -493,7 +498,15 @@ export function DownloaderCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceSvgBadge category="downloader" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
+        <div
+          className={cn(
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
+            meta.toneClass,
+          )}
+        >
+          <Download className="h-3.5 w-3.5 mb-0.5" />
+          <span className="leading-none text-[11px]">{meta.short}</span>
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
@@ -585,7 +598,15 @@ export function MediaServerCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceSvgBadge category="mediaserver" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
+        <div
+          className={cn(
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
+            meta.toneClass,
+          )}
+        >
+          <Tv className="h-3.5 w-3.5 mb-0.5" />
+          <span className="leading-none text-[11px]">{meta.short}</span>
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
@@ -678,7 +699,19 @@ export function StorageCard({
     >
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceSvgBadge category="storage" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
+        <div
+          className={cn(
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
+            meta.toneClass,
+          )}
+        >
+          {typeKey === 'u115' || typeKey === 'u139' || typeKey === 'alipan' ? (
+            <Cloud className="h-3.5 w-3.5 mb-0.5" />
+          ) : (
+            <HardDrive className="h-3.5 w-3.5 mb-0.5" />
+          )}
+          <span className="leading-none text-[11px]">{meta.short}</span>
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
@@ -773,7 +806,15 @@ export function NotificationChannelCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceSvgBadge category="notification" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
+        <div
+          className={cn(
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
+            meta.toneClass,
+          )}
+        >
+          <Bell className="h-3.5 w-3.5 mb-0.5" />
+          <span className="leading-none text-[11px]">{meta.short}</span>
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
@@ -876,17 +917,16 @@ export function FilterRuleGroupCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps} className="justify-between h-full py-3.5">
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceSvgBadge
-          category="filter"
-          typeKey={isPreFilter ? 'pre' : 'group'}
-          toneClass={
+        <div
+          className={cn(
+            'h-[36px] w-[36px] rounded-[9px] shrink-0 flex items-center justify-center',
             isPreFilter
               ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-          }
-          label={isPreFilter ? '全局前置门禁' : '过滤规则组'}
-          className="h-[36px] w-[36px]"
-        />
+              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
+          )}
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+        </div>
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
