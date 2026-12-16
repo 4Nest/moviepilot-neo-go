@@ -314,3 +314,70 @@ func TestCleanTorrentDescriptionForDisplay_AnibtAndPTPreservation(t *testing.T) 
 		}
 	}
 }
+
+func TestParseRSSStreamWithURL_MissingPromoDefaultsToUnknown(t *testing.T) {
+	const feed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.H265-Group</title>
+      <link>https://example.org/download.php?id=101</link>
+      <description>沙丘2 4K无优惠标注条目</description>
+      <enclosure url="https://example.org/download.php?id=101" length="1073741824" type="application/x-bittorrent" />
+    </item>
+    <item>
+      <title>[免费] Dune.Part.Two.2024.1080p.BluRay.x264-Group</title>
+      <link>https://example.org/download.php?id=102</link>
+      <description>标题明确带免费标记</description>
+      <enclosure url="https://example.org/download.php?id=102" length="1073741824" type="application/x-bittorrent" />
+    </item>
+    <item>
+      <title>Dune.Part.Two.2024.REMUX.2160p-Group</title>
+      <link>https://example.org/download.php?id=103</link>
+      <description>torznab 显式标记普通 1.0 流量</description>
+      <enclosure url="https://example.org/download.php?id=103" length="1073741824" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="1" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+    <item>
+      <title>Dune.Part.Two.2024.2160p.UHD.BluRay-Group</title>
+      <link>https://example.org/download.php?id=104</link>
+      <description>torznab 2X免费组合</description>
+      <enclosure url="https://example.org/download.php?id=104" length="1073741824" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+      <torznab:attr name="uploadvolumefactor" value="2" />
+    </item>
+  </channel>
+</rss>`
+
+	items, err := ParseRSSStreamWithURL(strings.NewReader(feed), nil, "https://example.org/rss.xml")
+	if err != nil {
+		t.Fatalf("ParseRSSStreamWithURL failed: %v", err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("expected 4 items, got %d", len(items))
+	}
+
+	if items[0].Freeleech != "未知" {
+		t.Errorf("item[0] missing promo should default to 未知, got %q", items[0].Freeleech)
+	}
+	if items[0].DownloadVolumeFactor != 1.0 || items[0].UploadVolumeFactor != 1.0 {
+		t.Errorf("item[0] missing promo should preserve conservative 1.0/1.0 factors, got dl=%v ul=%v",
+			items[0].DownloadVolumeFactor, items[0].UploadVolumeFactor)
+	}
+
+	if items[1].Freeleech != "免费" || items[1].DownloadVolumeFactor != 0 {
+		t.Errorf("item[1] title promo token should override 未知, got freeleech=%q dl=%v",
+			items[1].Freeleech, items[1].DownloadVolumeFactor)
+	}
+
+	if items[2].Freeleech != "普通" || items[2].DownloadVolumeFactor != 1.0 || items[2].UploadVolumeFactor != 1.0 {
+		t.Errorf("item[2] explicit torznab 1.0/1.0 should produce 普通, got freeleech=%q dl=%v ul=%v",
+			items[2].Freeleech, items[2].DownloadVolumeFactor, items[2].UploadVolumeFactor)
+	}
+
+	if items[3].Freeleech != "2X免费" || items[3].DownloadVolumeFactor != 0 || items[3].UploadVolumeFactor != 2.0 {
+		t.Errorf("item[3] explicit torznab 0/2 should produce 2X免费, got freeleech=%q dl=%v ul=%v",
+			items[3].Freeleech, items[3].DownloadVolumeFactor, items[3].UploadVolumeFactor)
+	}
+}

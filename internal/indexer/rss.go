@@ -197,11 +197,14 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 	resetItem := func() {
 		if site != nil {
 			cur = baseTorrentMeta(site)
+			// RSS 源本身通常不含促销字段，初始化为「未知」避免在通知中把实际免费种误报为「普通」，
+			// 同时保留保守系数 DownloadVolumeFactor=1.0 防止绕过免费过滤规则。
+			cur.Freeleech = "未知"
 		} else {
 			cur = domain.TorrentInfo{
 				DownloadVolumeFactor: 1.0,
 				UploadVolumeFactor:   1.0,
-				Freeleech:            "普通",
+				Freeleech:            "未知",
 			}
 		}
 	}
@@ -457,20 +460,14 @@ func applyTorznabAttr(cur *domain.TorrentInfo, name, val string) {
 	case "downloadvolumefactor":
 		if f, err := strconv.ParseFloat(val, 64); err == nil {
 			cur.DownloadVolumeFactor = f
-			switch {
-			case f <= 0:
-				cur.Freeleech = "免费"
-			case f <= 0.35:
-				cur.Freeleech = "30%"
-			case f <= 0.55:
-				cur.Freeleech = "50%"
-			default:
-				cur.Freeleech = "普通"
-			}
+			cur.Freeleech = formatRSSVolumeFactorLabel(cur.DownloadVolumeFactor, cur.UploadVolumeFactor)
 		}
 	case "uploadvolumefactor":
 		if f, err := strconv.ParseFloat(val, 64); err == nil {
 			cur.UploadVolumeFactor = f
+			if (cur.Freeleech != "" && cur.Freeleech != "未知") || f >= 2 {
+				cur.Freeleech = formatRSSVolumeFactorLabel(cur.DownloadVolumeFactor, cur.UploadVolumeFactor)
+			}
 		}
 	case "imdb", "imdbid":
 		if cur.IMDBID == "" {
@@ -484,5 +481,24 @@ func applyTorznabAttr(cur *domain.TorrentInfo, name, val string) {
 		if cur.Category == "" {
 			cur.Category = val
 		}
+	}
+}
+
+func formatRSSVolumeFactorLabel(dl, ul float64) string {
+	switch {
+	case dl <= 0 && ul >= 2:
+		return "2X免费"
+	case dl <= 0:
+		return "免费"
+	case dl <= 0.35:
+		return "30%"
+	case dl <= 0.55 && ul >= 2:
+		return "2X 50%"
+	case dl <= 0.55:
+		return "50%"
+	case ul >= 2:
+		return "2X"
+	default:
+		return "普通"
 	}
 }
