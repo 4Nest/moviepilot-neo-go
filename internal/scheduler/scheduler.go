@@ -94,13 +94,14 @@ const DefaultJobTimeout = 2 * time.Hour
 
 // JobConfig 定义注册到调度器的任务配置。
 type JobConfig struct {
-	ID       string
-	Name     string
-	Provider string
-	LogScope string
-	Trigger  Trigger       // 允许 nil（表示仅手动触发）
-	Timeout  time.Duration // 单次执行超时上限（<=0 时采用 Scheduler 默认超时）
-	Fn       JobFunc
+	ID               string
+	Name             string
+	Provider         string
+	LogScope         string
+	Trigger          Trigger       // 允许 nil（表示仅手动触发）
+	Timeout          time.Duration // 单次执行超时上限（<=0 时采用 Scheduler 默认超时）
+	CoalesceTriggers bool          // 运行期间命中重叠触发时记录待补跑标记，本轮结束后自动合并补跑一轮（适合事件驱动整理任务）
+	Fn               JobFunc
 }
 
 // JobProgress 表示单个任务的实时运行进度快照。
@@ -153,15 +154,18 @@ type Options struct {
 }
 
 type jobEntry struct {
-	id       string
-	name     string
-	provider string
-	logScope string
-	trigger  Trigger
-	timeout  time.Duration
-	fn       JobFunc
+	id               string
+	name             string
+	provider         string
+	logScope         string
+	trigger          Trigger
+	timeout          time.Duration
+	coalesceTriggers bool
+	fn               JobFunc
 
 	running        atomic.Bool
+	rerunPending   bool // 受 Scheduler.mu 保护
+	rerunManual    bool // 受 Scheduler.mu 保护
 	nextRun        time.Time
 	lastStartedAt  string
 	lastFinishedAt string
@@ -266,20 +270,22 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 		if cfg.Timeout != 0 {
 			existing.timeout = cfg.Timeout
 		}
+		existing.coalesceTriggers = cfg.CoalesceTriggers
 		existing.fn = cfg.Fn
 		existing.nextRun = nextRun
 		existing.progress.Name = name
 		existing.progress.Provider = provider
 	} else {
 		s.jobs[cfg.ID] = &jobEntry{
-			id:       cfg.ID,
-			name:     name,
-			provider: provider,
-			logScope: cfg.LogScope,
-			trigger:  cfg.Trigger,
-			timeout:  cfg.Timeout,
-			fn:       cfg.Fn,
-			nextRun:  nextRun,
+			id:               cfg.ID,
+			name:             name,
+			provider:         provider,
+			logScope:         cfg.LogScope,
+			trigger:          cfg.Trigger,
+			timeout:          cfg.Timeout,
+			coalesceTriggers: cfg.CoalesceTriggers,
+			fn:               cfg.Fn,
+			nextRun:          nextRun,
 			progress: JobProgress{
 				ID:       cfg.ID,
 				Name:     name,
@@ -443,17 +449,28 @@ func (s *Scheduler) RunNow(ctx context.Context, jobID string) RunResult {
 
 // TriggerAsync 在后台 goroutine 异步立即触发指定任务。
 func (s *Scheduler) TriggerAsync(jobID string) error {
-	s.mu.RLock()
+	s.mu.Lock()
 	if s.stopping {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return ErrSchedulerStopped
 	}
 	entry := s.jobs[jobID]
-	s.mu.RUnlock()
 	if entry == nil {
+		s.mu.Unlock()
 		return ErrJobNotFound
 	}
+	// 若任务已启用合并补跑且当前正在运行，直接在调用返回前同步置位待补跑标记，
+	// 既省去无效 goroutine 派生，也避免并发回调因调度延迟落入下一轮引发多余补跑。
+	if entry.running.Load() && entry.coalesceTriggers && s.baseCtx.Err() == nil {
+		entry.rerunPending = true
+		entry.rerunManual = true
+		name, provider, logScope := entry.name, entry.provider, entry.logScope
+		s.mu.Unlock()
+		_ = s.recordSkipped(s.baseCtx, entry.id, name, provider, logScope, true, true, s.now())
+		return nil
+	}
 	s.inFlightWG.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.inFlightWG.Done()
 		_ = s.executeEntry(s.baseCtx, entry, true)
@@ -611,54 +628,7 @@ func (s *Scheduler) runLoop() {
 	}
 }
 
-func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bool) RunResult {
-	now := s.now()
-	nowStr := now.Format("2006-01-02 15:04:05")
-	triggerKind := "scheduled"
-	if manual {
-		triggerKind = "manual"
-	}
-
-	// 1. 原子防重入检查：运行中再次触发直接记 skipped，严禁重叠执行
-	if !entry.running.CompareAndSwap(false, true) {
-		s.mu.RLock()
-		name, provider, logScope := entry.name, entry.provider, entry.logScope
-		s.mu.RUnlock()
-		if logScope == "" {
-			logScope = domain.ScopeSystem
-		}
-		if s.loggerFn != nil {
-			if jobLog := s.loggerFn(logScope); jobLog != nil {
-				if manual {
-					jobLog.WarnContext(ctx, fmt.Sprintf("手动任务[%s]跳过：上一轮仍在运行", name),
-						"job_id", entry.id, "job_name", name, "trigger", triggerKind, "reason", "already_running")
-				} else {
-					jobLog.DebugContext(ctx, fmt.Sprintf("定时任务[%s]跳过重叠触发：上一轮仍在运行", name),
-						"job_id", entry.id, "job_name", name, "trigger", triggerKind, "reason", "already_running")
-				}
-			}
-		}
-		_, _ = s.history.Record(context.Background(), HistoryRecord{
-			JobID:      entry.id,
-			Name:       name,
-			Provider:   provider,
-			Status:     StatusSkipped,
-			Success:    false,
-			StartedAt:  nowStr,
-			FinishedAt: nowStr,
-			Error:      ErrJobSkipped.Error(),
-		}, s.keepPerJob)
-		return RunResult{
-			JobID:      entry.id,
-			Status:     StatusSkipped,
-			StartedAt:  now,
-			FinishedAt: now,
-			Err:        ErrJobSkipped,
-		}
-	}
-
-	// 读取执行快照（不持锁执行业务函数，彻底杜绝 AB-BA 死锁）
-	s.mu.Lock()
+func (s *Scheduler) prepareEntryLocked(entry *jobEntry, nowStr string) (JobFunc, string, string, string, time.Duration) {
 	fn := entry.fn
 	name := entry.name
 	provider := entry.provider
@@ -683,7 +653,121 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 		Status:    "running",
 		StartedAt: nowStr,
 	}
+	return fn, name, provider, logScope, jobTimeout
+}
+
+func (s *Scheduler) recordSkipped(
+	ctx context.Context,
+	jobID, name, provider, logScope string,
+	manual, coalesced bool,
+	now time.Time,
+) RunResult {
+	nowStr := now.Format("2006-01-02 15:04:05")
+	triggerKind := "scheduled"
+	if manual {
+		triggerKind = "manual"
+	}
+	if logScope == "" {
+		logScope = domain.ScopeSystem
+	}
+	if s.loggerFn != nil {
+		if jobLog := s.loggerFn(logScope); jobLog != nil {
+			switch {
+			case coalesced && manual:
+				jobLog.InfoContext(ctx, fmt.Sprintf("手动任务[%s]当前仍在运行，已记录待补跑标记（结束后将自动补跑）", name),
+					"job_id", jobID, "job_name", name, "trigger", triggerKind, "reason", "already_running", "coalesced", true)
+			case coalesced:
+				jobLog.DebugContext(ctx, fmt.Sprintf("定时任务[%s]重叠触发，已记录待补跑标记（结束后将自动补跑）", name),
+					"job_id", jobID, "job_name", name, "trigger", triggerKind, "reason", "already_running", "coalesced", true)
+			case manual:
+				jobLog.WarnContext(ctx, fmt.Sprintf("手动任务[%s]跳过：上一轮仍在运行", name),
+					"job_id", jobID, "job_name", name, "trigger", triggerKind, "reason", "already_running")
+			default:
+				jobLog.DebugContext(ctx, fmt.Sprintf("定时任务[%s]跳过重叠触发：上一轮仍在运行", name),
+					"job_id", jobID, "job_name", name, "trigger", triggerKind, "reason", "already_running")
+			}
+		}
+	}
+	_, _ = s.history.Record(context.Background(), HistoryRecord{
+		JobID:      jobID,
+		Name:       name,
+		Provider:   provider,
+		Status:     StatusSkipped,
+		Success:    false,
+		StartedAt:  nowStr,
+		FinishedAt: nowStr,
+		Error:      ErrJobSkipped.Error(),
+	}, s.keepPerJob)
+	return RunResult{
+		JobID:      jobID,
+		Status:     StatusSkipped,
+		StartedAt:  now,
+		FinishedAt: now,
+		Err:        ErrJobSkipped,
+	}
+}
+
+func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bool) RunResult {
+	now := s.now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+
+	// 1. 在 s.mu 下完成防重入判定、待补跑合并标记与执行快照，严禁重叠执行且杜绝丢唤醒竞态
+	s.mu.Lock()
+	if entry.running.Load() {
+		coalesced := false
+		if entry.coalesceTriggers && !s.stopping && s.baseCtx.Err() == nil && s.jobs[entry.id] == entry {
+			entry.rerunPending = true
+			if manual {
+				entry.rerunManual = true
+			}
+			coalesced = true
+		}
+		name, provider, logScope := entry.name, entry.provider, entry.logScope
+		s.mu.Unlock()
+		return s.recordSkipped(ctx, entry.id, name, provider, logScope, manual, coalesced, now)
+	}
+
+	entry.running.Store(true)
+	fn, name, provider, logScope, jobTimeout := s.prepareEntryLocked(entry, nowStr)
 	s.mu.Unlock()
+
+	return s.runAcquiredEntry(ctx, entry, manual, now, nowStr, fn, name, provider, logScope, jobTimeout)
+}
+
+func (s *Scheduler) executeCoalescedEntry(entry *jobEntry, manual bool) {
+	now := s.now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+
+	s.mu.Lock()
+	if s.stopping || s.baseCtx.Err() != nil || s.jobs[entry.id] != entry {
+		entry.rerunPending = false
+		entry.rerunManual = false
+		entry.running.Store(false)
+		s.mu.Unlock()
+		return
+	}
+	fn, name, provider, logScope, jobTimeout := s.prepareEntryLocked(entry, nowStr)
+	s.mu.Unlock()
+
+	_ = s.runAcquiredEntry(s.baseCtx, entry, manual, now, nowStr, fn, name, provider, logScope, jobTimeout)
+}
+
+func (s *Scheduler) runAcquiredEntry(
+	ctx context.Context,
+	entry *jobEntry,
+	manual bool,
+	now time.Time,
+	nowStr string,
+	fn JobFunc,
+	name string,
+	provider string,
+	logScope string,
+	jobTimeout time.Duration,
+) RunResult {
+	triggerKind := "scheduled"
+	if manual {
+		triggerKind = "manual"
+	}
 
 	reporter := func(percent float64, text string, data map[string]any) {
 		if percent < 0 {
@@ -788,7 +872,7 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 		}
 	}
 
-	// 收敛运行态并释放防重入原子锁
+	// 收敛运行态；若运行期间命中待补跑标记且调度器未停机，将 running 锁无缝移交给后台补跑 goroutine
 	s.mu.Lock()
 	entry.lastFinishedAt = finishedStr
 	entry.lastError = errStr
@@ -815,8 +899,20 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 	} else {
 		entry.progress.Text = name + " 执行失败"
 	}
+	handoffRerun := false
+	rerunManual := false
+	if entry.coalesceTriggers && entry.rerunPending && !s.stopping && s.baseCtx.Err() == nil && s.jobs[entry.id] == entry {
+		entry.rerunPending = false
+		rerunManual = entry.rerunManual
+		entry.rerunManual = false
+		handoffRerun = true
+		s.inFlightWG.Add(1)
+	} else {
+		entry.rerunPending = false
+		entry.rerunManual = false
+		entry.running.Store(false)
+	}
 	s.mu.Unlock()
-	entry.running.Store(false)
 
 	// 持久化历史（按 job_id 滚动保留最新 keepPerJob=20 条）
 	_, _ = s.history.Record(context.Background(), HistoryRecord{
@@ -837,6 +933,13 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 			"scheduler_name": name,
 			"error":          errStr,
 		})
+	}
+
+	if handoffRerun {
+		go func() {
+			defer s.inFlightWG.Done()
+			s.executeCoalescedEntry(entry, rerunManual)
+		}()
 	}
 
 	return RunResult{
