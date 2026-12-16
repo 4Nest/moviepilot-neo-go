@@ -564,6 +564,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	siteChain := chain.NewSiteChain(siteReg, siteAuthMgr, siteSentinel, userDataEng, siteRepo)
 	siteChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	siteChain.SetSpiders(spiderReg)
 	metaAdapter := chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli)
 	mediaChain := chain.NewMediaChain(recognizer, metaAdapter)
 	if catMatcher != nil {
@@ -1380,12 +1381,17 @@ func registerBuiltinSchedulerJobs(
 			}
 			// 1. 巡检回收停滞 0 进度死种并拉黑换源
 			reaped, reapErr := subChain.ReapStalledDownloads(ctx)
-			// 2. 按活跃非暂停订阅实际用到的站点并集抓取 RSS（对齐老 Neo，避免无订阅站点空刷 429）
+			// 2. 按活跃非暂停订阅实际用到的站点并集，根据 SUBSCRIBE_MODE 执行 RSS 或 Spider 站点页增量抓取
 			var (
 				activeSubs int
 				rssFetched int
 				dispatched int
 			)
+			subMode := resolveSubscribeMode(ctx, cfgMgr, database)
+			modeLabel := "RSS"
+			if subMode == "spider" {
+				modeLabel = "Spider"
+			}
 			rssDisabled := isSubscribeRSSDisabled(ctx, cfgMgr, database)
 			if siteChain != nil && subRepo != nil && !rssDisabled {
 				subs, err := subRepo.ListActiveSubscribesLite(ctx)
@@ -1397,14 +1403,25 @@ func registerBuiltinSchedulerJobs(
 					if !explicitEmpty || len(rssSiteIDs) > 0 {
 						targetSiteIDs, hasActive := chain.CollectSubscribedRSSSiteIDs(subs, rssSiteIDs)
 						if hasActive {
-							if report != nil {
-								report(30, "正在抓取订阅站点 RSS 增量源", nil)
+							var (
+								torrents []domain.TorrentInfo
+								ferr     error
+							)
+							if subMode == "spider" {
+								if report != nil {
+									report(30, "正在抓取订阅站点列表页 (Spider) 增量源", nil)
+								}
+								torrents, ferr = siteChain.FetchSpiderFeeds(ctx, targetSiteIDs, 4)
+							} else {
+								if report != nil {
+									report(30, "正在抓取订阅站点 RSS 增量源", nil)
+								}
+								torrents, ferr = siteChain.FetchRSSFeeds(ctx, targetSiteIDs, 4)
 							}
-							torrents, ferr := siteChain.FetchRSSFeeds(ctx, targetSiteIDs, 4)
 							if ferr == nil && len(torrents) > 0 {
 								rssFetched = len(torrents)
 								if report != nil {
-									report(70, fmt.Sprintf("正在匹配 %d 条 RSS 种子", len(torrents)), nil)
+									report(70, fmt.Sprintf("正在匹配 %d 条 %s 种子", len(torrents), modeLabel), nil)
 								}
 								if matched, perr := subChain.ProcessRSSBatchWithSubs(ctx, torrents, subs); perr == nil {
 									dispatched = matched
@@ -1415,14 +1432,15 @@ func registerBuiltinSchedulerJobs(
 				}
 			}
 			changed := len(reaped) > 0 || dispatched > 0
-			summary := fmt.Sprintf("扫描 %d 个订阅 / %d 条 RSS，无新增命中", activeSubs, rssFetched)
+			summary := fmt.Sprintf("扫描 %d 个订阅 / %d 条 %s，无新增命中", activeSubs, rssFetched, modeLabel)
 			if changed {
-				summary = fmt.Sprintf("RSS 推送 %d 个，回收死种 %d 个（抓源 %d 条）", dispatched, len(reaped), rssFetched)
+				summary = fmt.Sprintf("%s 推送 %d 个，回收死种 %d 个（抓源 %d 条）", modeLabel, dispatched, len(reaped), rssFetched)
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 				Changed: changed,
 				Summary: summary,
 				Metrics: map[string]any{
+					"mode":        subMode,
 					"active_subs": activeSubs,
 					"rss_count":   rssFetched,
 					"selected":    dispatched,
@@ -3763,6 +3781,50 @@ func resolveBuiltinIntervalSetting(
 func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
 	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
 	return disabled
+}
+
+// resolveSubscribeMode 解析当前生效的订阅刷新模式（"rss" 或 "spider"）。
+// 优先读取 DB 持久化配置（Env:SUBSCRIBE_MODE / SUBSCRIBE_MODE -> FilterSubscribeStrategy.subscribe_mode），
+// 最后回退至 cfgMgr 运行期配置及默认值 "rss"，避免 defaultRuntimeEnv 中的 "rss" 覆盖 FilterSubscribeStrategy。
+func resolveSubscribeMode(ctx context.Context, cfgMgr *config.Manager, database *db.DB) string {
+	parseMode := func(raw any) (string, bool) {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "spider":
+			return "spider", true
+		case "rss":
+			return "rss", true
+		default:
+			return "", false
+		}
+	}
+	if database != nil {
+		for _, key := range []string{config.EnvConfigKeyPrefix + "SUBSCRIBE_MODE", "SUBSCRIBE_MODE"} {
+			if raw, ok, err := database.GetConfig(ctx, key); err == nil && ok && raw != nil {
+				if mode, valid := parseMode(raw); valid {
+					return mode
+				}
+			}
+		}
+		if raw, ok, err := database.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
+			if m, isMap := raw.(map[string]any); isMap {
+				if mode, valid := parseMode(m["subscribe_mode"]); valid {
+					return mode
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "SUBSCRIBE_MODE"); ok && raw != nil {
+			if mode, valid := parseMode(raw); valid {
+				return mode
+			}
+		}
+	}
+	return "rss"
 }
 
 // isSubscribeSearchDisabled 判断定时补搜是否已被用户显式关闭（间隔为 0 / off 或开关置 false）。
