@@ -315,6 +315,178 @@ describe('LoginPage', () => {
     expect(screen.getByLabelText('账号')).toHaveAttribute('aria-invalid', 'true')
   })
 
+  it('使用标准 username / current-password 自动填充语义，无事件原生注入在重渲染后不被清空，且密码不写入 HTML value 属性', async () => {
+    const deferred: {
+      resolve?: (v: Array<{ id: string; type: 'system'; method: string; name: string; enabled: boolean }>) => void
+    } = {}
+    vi.mocked(api.get).mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          deferred.resolve = resolve
+        }),
+    )
+    vi.mocked(api.postForm).mockResolvedValueOnce({
+      access_token: 'autofill-tok',
+      user_id: 1,
+      user_name: 'admin',
+      super_user: true,
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/login']}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/" element={<div>自动填充登录成功</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    const userInput = screen.getByLabelText('账号') as HTMLInputElement
+    const pwdInput = screen.getByLabelText('密码') as HTMLInputElement
+    const form = userInput.closest('form')
+    // 绝不附加未配合 conditional mediation 的 webauthn token，也不向 JSON 端点暴露原生 action
+    expect(userInput).toHaveAttribute('autocomplete', 'username')
+    expect(pwdInput).toHaveAttribute('autocomplete', 'current-password')
+    expect(form).not.toHaveAttribute('action')
+
+    // 模拟密码管理器直接写入 DOM value 且不派发 React onChange 事件
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+    nativeSetter?.call(userInput, 'admin')
+    nativeSetter?.call(pwdInput, '1pass-secret')
+
+    // 触发异步 providers 返回、切换显示密码与切换主题等多轮重渲染，非受控输入绝不能被 React 覆写回空
+    deferred.resolve?.([{ id: 'passkey', type: 'system', method: 'passkey', name: 'Passkey', enabled: true }])
+    await screen.findByRole('button', { name: /使用通行密钥登录/ })
+    fireEvent.click(screen.getByRole('button', { name: '显示密码' }))
+    fireEvent.click(screen.getByRole('button', { name: /切换.*模式/ }))
+
+    expect(userInput.value).toBe('admin')
+    expect(pwdInput.value).toBe('1pass-secret')
+    expect(pwdInput.getAttribute('value')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '登录' }))
+
+    await waitFor(() => {
+      expect(api.postForm).toHaveBeenCalledWith(
+        'login/access-token',
+        { username: 'admin', password: '1pass-secret' },
+        { skipAuthRedirect: true },
+      )
+    })
+    expect(await screen.findByText('自动填充登录成功')).toBeInTheDocument()
+  })
+
+  it('账号框空密码按回车跳至密码框，mp-autofill-start 精准清理对应字段错误，MFA 返回复位密码显隐且不泄漏 HTML value', async () => {
+    vi.mocked(api.postForm).mockResolvedValueOnce({ need_otp: true })
+
+    render(
+      <MemoryRouter>
+        <LoginPage />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(api.get).toHaveBeenCalled())
+
+    const userInput = screen.getByLabelText('账号') as HTMLInputElement
+    const pwdInput = screen.getByLabelText('密码') as HTMLInputElement
+
+    // 空提交报错后，通过 mp-autofill-start（模拟 Safari 自动填充）清理账号错误
+    fireEvent.click(screen.getByRole('button', { name: '登录' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请输入账号')
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+    nativeSetter?.call(userInput, 'nest')
+    const animEvt = new Event('animationstart', { bubbles: true })
+    Object.defineProperty(animEvt, 'animationName', { value: 'mp-autofill-start' })
+    fireEvent(userInput, animEvt)
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+
+    // 密码框为空时在账号框按 Enter（对应 iOS enterKeyHint="next"）应聚焦密码框而非报错提交
+    fireEvent.keyDown(userInput, { key: 'Enter' })
+    expect(document.activeElement).toBe(pwdInput)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(api.postForm).not.toHaveBeenCalled()
+
+    // 打开显示密码后进入 MFA，再点击返回应复位为隐藏态、恢复密码且不写入 HTML value 属性
+    fireEvent.change(pwdInput, { target: { value: 'secret-mfa' } })
+    fireEvent.click(screen.getByRole('button', { name: '显示密码' }))
+    expect(pwdInput.type).toBe('text')
+    fireEvent.click(screen.getByRole('button', { name: '登录' }))
+
+    expect(await screen.findByText('两步验证')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '返回账号密码登录' }))
+
+    const restoredPwd = (await screen.findByLabelText('密码')) as HTMLInputElement
+    expect(restoredPwd.type).toBe('password')
+    expect(restoredPwd.value).toBe('secret-mfa')
+    expect(restoredPwd.getAttribute('value')).toBeNull()
+  })
+
+  it('移动端触控指针挂载与异步失败均不抢焦点，桌面精细指针按记忆账号正常自动聚焦', async () => {
+    const origMatchMedia = window.matchMedia
+    const mockFinePointer = (isFineDesktop: boolean) => {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn((query: string) => ({
+          matches: query === '(hover: hover) and (pointer: fine)' ? isFineDesktop : false,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      })
+    }
+
+    try {
+      // 1. 移动端（非精细可悬停指针）：挂载不抢焦，异步 401 失败亦不强行聚焦密码框
+      mockFinePointer(false)
+      vi.mocked(api.postForm).mockResolvedValueOnce({ message: '密码错误' })
+      render(
+        <MemoryRouter>
+          <LoginPage />
+        </MemoryRouter>,
+      )
+      await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1))
+      expect(document.activeElement).not.toBe(screen.getByLabelText('账号'))
+      expect(document.activeElement).not.toBe(screen.getByLabelText('密码'))
+
+      fireEvent.change(screen.getByLabelText('账号'), { target: { value: 'admin' } })
+      fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'bad' } })
+      fireEvent.click(screen.getByRole('button', { name: '登录' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('密码错误')
+      expect(document.activeElement).not.toBe(screen.getByLabelText('密码'))
+
+      cleanup()
+      vi.mocked(api.get).mockClear()
+
+      // 2. 桌面端无记忆账号：自动聚焦账号框
+      mockFinePointer(true)
+      render(
+        <MemoryRouter>
+          <LoginPage />
+        </MemoryRouter>,
+      )
+      await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1))
+      expect(document.activeElement).toBe(screen.getByLabelText('账号'))
+
+      cleanup()
+      vi.mocked(api.get).mockClear()
+
+      // 3. 桌面端已有记忆账号：自动聚焦密码框
+      localStorage.setItem('mp-neo-login-username', 'admin')
+      render(
+        <MemoryRouter>
+          <LoginPage />
+        </MemoryRouter>,
+      )
+      await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1))
+      expect(document.activeElement).toBe(screen.getByLabelText('密码'))
+    } finally {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia })
+    }
+  })
+
   it('登录进场标记仅消费一次且超过 TTL 自动失效', () => {
     expect(consumeLoginEntrance()).toBe(false)
     markLoginEntrance()

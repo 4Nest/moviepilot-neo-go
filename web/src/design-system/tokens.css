@@ -390,6 +390,11 @@ html.light {
   to { opacity: 0; }
 }
 
+@keyframes mp-autofill-start {
+  from { opacity: 1; }
+  to { opacity: 1; }
+}
+
 @keyframes mp-drawer-right-in {
   from {
     opacity: 0;
@@ -569,6 +574,25 @@ html.light {
 .mp-login-exit {
   animation: mp-login-exit 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   pointer-events: none;
+}
+
+/* 登录页输入框自动填充适配（严格收敛至 .mp-login-field，避免全局污染其他输入原语与隐私模式）：
+   1. 与外框 :hover / :focus-within 同步底色，消除点击显隐按钮时的底色撕裂；
+   2. 触发无视觉副作用的 1ms 关键帧供登录页 onAnimationStart 清理校验态。 */
+.mp-login-field input:-webkit-autofill {
+  -webkit-text-fill-color: var(--fg-primary);
+  caret-color: var(--accent-primary);
+  box-shadow: 0 0 0 1000px var(--field-bg) inset;
+  transition: background-color 99999s ease-out 0s;
+  animation: mp-autofill-start 1ms;
+}
+
+.mp-login-field:hover input:-webkit-autofill {
+  box-shadow: 0 0 0 1000px var(--field-hover-bg) inset;
+}
+
+.mp-login-field:focus-within input:-webkit-autofill {
+  box-shadow: 0 0 0 1000px var(--bg-surface) inset;
 }
 
 .mp-entrance-sidebar {
@@ -981,6 +1005,7 @@ html[data-privacy="true"] .mp-privacy:not(input):not(textarea):is(.line-clamp-1,
 html[data-privacy="true"] input.mp-privacy,
 html[data-privacy="true"] textarea.mp-privacy {
   color: transparent;
+  -webkit-text-fill-color: transparent;
   text-shadow: var(--mp-privacy-shadow);
   user-select: none;
 }
@@ -992,6 +1017,7 @@ html[data-privacy="true"] input.mp-privacy:not(:placeholder-shown) {
 html[data-privacy="true"] input.mp-privacy::placeholder,
 html[data-privacy="true"] textarea.mp-privacy::placeholder {
   color: var(--fg-muted);
+  -webkit-text-fill-color: var(--fg-muted);
   text-shadow: none;
 }
 
@@ -1014,6 +1040,7 @@ html[data-privacy="true"] .mp-privacy-media {
   html[data-privacy="true"] textarea.mp-privacy:hover,
   html[data-privacy="true"] .mp-privacy-block:hover {
     color: var(--fg-primary);
+    -webkit-text-fill-color: var(--fg-primary);
     text-shadow: none;
     transition-delay: 180ms;
   }
@@ -1030,6 +1057,7 @@ html[data-privacy="true"] input.mp-privacy:focus,
 html[data-privacy="true"] textarea.mp-privacy:focus,
 html[data-privacy="true"] .mp-privacy-block:focus-within {
   color: var(--fg-primary);
+  -webkit-text-fill-color: var(--fg-primary);
   text-shadow: none;
   user-select: text;
   transition-delay: 0ms;
