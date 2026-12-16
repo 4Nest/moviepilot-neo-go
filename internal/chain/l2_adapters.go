@@ -533,7 +533,10 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			return "", fmt.Errorf("%w: info_hash %s 已整理入库", ErrTorrentEpisodesAlreadyCovered, preHash)
 		}
 	}
-	var torrentFileEpisodes []int
+	var (
+		torrentFileEpisodes []int
+		partialSkipPlan     *tvPartialSkipPlan
+	)
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
 		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion && len(dispatchMeta.CompletedSet) > 0 {
@@ -557,7 +560,18 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				}
 				return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
 			}
+			// 部分覆盖（既有已入库集又有缺集）：开启跳过已存在集数开关时，预计算排除计划并以暂停态添加后精准选文件
+			if d.isSkipExistingEpisodesEnabled(ctx) {
+				if plan := planPartialTVTorrentSkip(ctx, opts.TorrentBytes, sub, d.recognizer, dispatchMeta.CompletedSet, dispatchMeta.MissingSet); plan != nil {
+					partialSkipPlan = plan
+				}
+			}
 		}
+	}
+
+	origPaused := opts.Paused
+	if partialSkipPlan != nil {
+		opts.Paused = true
 	}
 
 	res, err := drv.AddTorrent(ctx, opts)
@@ -577,6 +591,48 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	}
 	if res != nil && res.AlreadyExists && dlHash != "" && len(opts.Tags) > 0 {
 		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
+	}
+
+	var effectiveWantedEpisodes []int
+	if partialSkipPlan != nil && (res == nil || !res.AlreadyExists) && dlHash != "" {
+		appliedEps, excludedCount, wantedCount, selErr := d.applyPartialWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet)
+		// 无论选文件是否成功，若调用方原本不要求暂停，务必恢复启动，避免新种子永久卡在暂停态
+		if !origPaused {
+			if startErr := drv.StartTorrents(ctx, []string{dlHash}); startErr != nil && d.logger != nil {
+				d.logger.WarnContext(ctx, "部分集数选文件后启动种子失败",
+					"sub_id", sub.ID,
+					"downloader", dlName,
+					"hash", dlHash,
+					"error", startErr.Error(),
+				)
+			}
+		}
+		if selErr != nil {
+			if d.logger != nil {
+				d.logger.WarnContext(ctx, "部分覆盖合集包排除已存在集数失败，已回退整包下载",
+					"sub_id", sub.ID,
+					"downloader", dlName,
+					"hash", dlHash,
+					"title", tor.Title,
+					"error", selErr.Error(),
+				)
+			}
+		} else if excludedCount > 0 {
+			effectiveWantedEpisodes = appliedEps
+			if d.logger != nil {
+				d.logger.InfoContext(ctx, "已为部分覆盖的多集种子排除媒体库已存在集数",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"season", sub.Season,
+					"downloader", dlName,
+					"hash", dlHash,
+					"excluded_files", excludedCount,
+					"wanted_files", wantedCount,
+					"wanted_episodes", FormatEpisodesRange(effectiveWantedEpisodes),
+					"excluded_episodes", FormatEpisodesRange(partialSkipPlan.excludedEpisodes),
+				)
+			}
+		}
 	}
 	if d.logger != nil {
 		var subID int64
@@ -616,6 +672,8 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			}
 			var finalEps []int
 			switch {
+			case len(effectiveWantedEpisodes) > 0:
+				finalEps = effectiveWantedEpisodes
 			case len(torrentFileEpisodes) > 0:
 				finalEps = torrentFileEpisodes
 			case dispatchMeta != nil && len(dispatchMeta.Episodes) > 0:
@@ -684,61 +742,122 @@ var (
 	reQuickFileEpOnly   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:EP|E)(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?:$|[^A-Za-z0-9])`)
 )
 
-func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte, sub *SubscribeRecord, rec domain.MediaRecognizer) []int {
-	files, err := downloader.ExtractTorrentFiles(torrentBytes)
-	if err != nil || len(files) == 0 {
+type tvPartialSkipPlan struct {
+	excludedEpisodes []int
+	wantedEpisodes   []int
+}
+
+func parseDispatchConfigBool(raw any) (bool, bool) {
+	switch v := raw.(type) {
+	case bool:
+		return v, true
+	case int:
+		return v != 0, true
+	case int64:
+		return v != 0, true
+	case float64:
+		return v != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes", "on":
+			return true, true
+		case "false", "0", "no", "off":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// isSkipExistingEpisodesEnabled 判断是否在剧集部分覆盖合集包时自动排除媒体库已存在集数（默认开启，允许 H&R 保种用户关闭）。
+func (d *DownloaderDispatcherAdapter) isSkipExistingEpisodesEnabled(ctx context.Context) bool {
+	if d == nil || d.db == nil {
+		return true
+	}
+	for _, key := range []string{"Env:SUBSCRIBE_SKIP_EXISTING_EPISODES", "SUBSCRIBE_SKIP_EXISTING_EPISODES"} {
+		if raw, ok, err := d.db.GetConfig(ctx, key); err == nil && ok && raw != nil {
+			if b, valid := parseDispatchConfigBool(raw); valid {
+				return b
+			}
+		}
+	}
+	if raw, ok, err := d.db.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
+		if m, isMap := raw.(map[string]any); isMap {
+			if v, exists := m["subscribe_skip_existing_episodes"]; exists && v != nil {
+				if b, valid := parseDispatchConfigBool(v); valid {
+					return b
+				}
+			}
+		}
+	}
+	return true
+}
+
+func isEpisodeFileFullyCovered(eps []int, completedSet, missingSet map[int]bool) bool {
+	if len(eps) == 0 || len(completedSet) == 0 {
+		return false
+	}
+	for _, ep := range eps {
+		if missingSet[ep] || !completedSet[ep] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseTVEpisodesFromTorrentFilePath(ctx context.Context, filePath string, fileSize int64, totalFiles int, sub *SubscribeRecord, rec domain.MediaRecognizer) []int {
+	normPath := strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/")
+	ext := strings.ToLower(path.Ext(normPath))
+	if !torrentVideoExts[ext] {
 		return nil
 	}
+	lowPath := strings.ToLower(normPath)
+	if strings.Contains(lowPath, "/sample/") || strings.HasPrefix(strings.ToLower(path.Base(normPath)), "sample") {
+		return nil
+	}
+	// 跳过明显过小的预告/花絮片头（当种子内有多文件时）
+	if totalFiles > 1 && fileSize > 0 && fileSize < 5*1024*1024 {
+		return nil
+	}
+
 	epSet := make(map[int]struct{})
 	addEp := func(ep int) {
 		if ep > 0 && ep <= 3000 {
 			epSet[ep] = struct{}{}
 		}
 	}
-	for _, f := range files {
-		ext := strings.ToLower(path.Ext(f.Path))
-		if !torrentVideoExts[ext] {
-			continue
+
+	baseName := path.Base(normPath)
+	var parsed *domain.ParsedMedia
+	if rec != nil {
+		parsed, _ = rec.Parse(ctx, normPath, "", nil, true)
+	}
+	matched := false
+	if parsed != nil {
+		if sub != nil && sub.Season > 0 && parsed.BeginSeason != nil && *parsed.BeginSeason != sub.Season {
+			return nil
 		}
-		lowPath := strings.ToLower(f.Path)
-		if strings.Contains(lowPath, "/sample/") || strings.HasPrefix(strings.ToLower(path.Base(f.Path)), "sample") {
-			continue
-		}
-		// 跳过明显过小的预告/花絮片头（当种子内有多文件且总文件大于 20MB 时）
-		if len(files) > 1 && f.Size > 0 && f.Size < 5*1024*1024 {
-			continue
-		}
-		baseName := path.Base(f.Path)
-		var parsed *domain.ParsedMedia
-		if rec != nil {
-			parsed, _ = rec.Parse(ctx, f.Path, "", nil, true)
-		}
-		if parsed != nil {
-			if sub != nil && sub.Season > 0 && parsed.BeginSeason != nil && *parsed.BeginSeason != sub.Season {
-				continue
+		if len(parsed.EpisodeList) > 0 {
+			for _, e := range parsed.EpisodeList {
+				addEp(e)
 			}
-			if len(parsed.EpisodeList) > 0 {
-				for _, e := range parsed.EpisodeList {
-					addEp(e)
-				}
-				continue
+			matched = true
+		} else if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+			b := *parsed.BeginEpisode
+			e := b
+			if parsed.EndEpisode != nil && *parsed.EndEpisode >= b && *parsed.EndEpisode-b <= 200 {
+				e = *parsed.EndEpisode
 			}
-			if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
-				b := *parsed.BeginEpisode
-				e := b
-				if parsed.EndEpisode != nil && *parsed.EndEpisode >= b && *parsed.EndEpisode-b <= 200 {
-					e = *parsed.EndEpisode
-				}
-				for i := b; i <= e; i++ {
-					addEp(i)
-				}
-				continue
+			for i := b; i <= e; i++ {
+				addEp(i)
 			}
+			matched = true
 		}
+	}
+	if !matched {
 		if m := reQuickFileSeasonEp.FindStringSubmatch(baseName); len(m) >= 3 {
 			sNum, _ := strconv.Atoi(m[1])
 			if sub != nil && sub.Season > 0 && sNum != sub.Season {
-				continue
+				return nil
 			}
 			b, _ := strconv.Atoi(m[2])
 			e := b
@@ -750,9 +869,7 @@ func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte,
 			for i := b; i <= e; i++ {
 				addEp(i)
 			}
-			continue
-		}
-		if m := reQuickFileEpOnly.FindStringSubmatch(baseName); len(m) >= 2 {
+		} else if m := reQuickFileEpOnly.FindStringSubmatch(baseName); len(m) >= 2 {
 			b, _ := strconv.Atoi(m[1])
 			e := b
 			if m[2] != "" {
@@ -776,6 +893,151 @@ func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte,
 	if sub != nil && strings.TrimSpace(sub.EpisodeOffset) != "" {
 		out = applyEpisodeOffset(sub.EpisodeOffset, out)
 	}
+	return out
+}
+
+func planPartialTVTorrentSkip(
+	ctx context.Context,
+	torrentBytes []byte,
+	sub *SubscribeRecord,
+	rec domain.MediaRecognizer,
+	completedSet, missingSet map[int]bool,
+) *tvPartialSkipPlan {
+	files, err := downloader.ExtractTorrentFiles(torrentBytes)
+	if err != nil || len(files) <= 1 {
+		return nil
+	}
+	excludedEps := make(map[int]struct{})
+	wantedEps := make(map[int]struct{})
+	excludedFiles := 0
+	wantedFiles := 0
+	for _, f := range files {
+		eps := parseTVEpisodesFromTorrentFilePath(ctx, f.Path, f.Size, len(files), sub, rec)
+		if isEpisodeFileFullyCovered(eps, completedSet, missingSet) {
+			excludedFiles++
+			for _, ep := range eps {
+				excludedEps[ep] = struct{}{}
+			}
+		} else {
+			wantedFiles++
+			for _, ep := range eps {
+				wantedEps[ep] = struct{}{}
+			}
+		}
+	}
+	if excludedFiles == 0 || wantedFiles == 0 {
+		return nil
+	}
+	excl := make([]int, 0, len(excludedEps))
+	for ep := range excludedEps {
+		excl = append(excl, ep)
+	}
+	sort.Ints(excl)
+	want := make([]int, 0, len(wantedEps))
+	for ep := range wantedEps {
+		want = append(want, ep)
+	}
+	sort.Ints(want)
+	return &tvPartialSkipPlan{
+		excludedEpisodes: excl,
+		wantedEpisodes:   want,
+	}
+}
+
+func (d *DownloaderDispatcherAdapter) applyPartialWantedFiles(
+	ctx context.Context,
+	drv downloader.Downloader,
+	hash string,
+	sub *SubscribeRecord,
+	completedSet, missingSet map[int]bool,
+) (wantedEpisodes []int, excludedCount int, wantedCount int, err error) {
+	pollDelays := []time.Duration{
+		0,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+		600 * time.Millisecond,
+		800 * time.Millisecond,
+	}
+	var (
+		dlFiles []downloader.TorrentFile
+		lastErr error
+	)
+	for _, delay := range pollDelays {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, 0, 0, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		files, ferr := drv.GetTorrentFiles(ctx, hash)
+		if ferr != nil {
+			lastErr = ferr
+			continue
+		}
+		if len(files) > 0 {
+			dlFiles = files
+			break
+		}
+	}
+	if len(dlFiles) == 0 {
+		if lastErr != nil {
+			return nil, 0, 0, lastErr
+		}
+		return nil, 0, 0, errors.New("等待下载器种子文件清单超时")
+	}
+
+	wantedIDs := make([]int, 0, len(dlFiles))
+	unwantedIDs := make([]int, 0, len(dlFiles))
+	wantedEpSet := make(map[int]struct{})
+	for _, f := range dlFiles {
+		eps := parseTVEpisodesFromTorrentFilePath(ctx, f.Name, f.Size, len(dlFiles), sub, d.recognizer)
+		if isEpisodeFileFullyCovered(eps, completedSet, missingSet) {
+			unwantedIDs = append(unwantedIDs, f.Index)
+		} else {
+			wantedIDs = append(wantedIDs, f.Index)
+			for _, ep := range eps {
+				wantedEpSet[ep] = struct{}{}
+			}
+		}
+	}
+	// 安全护栏：绝不允许把全部文件置为不下载
+	if len(unwantedIDs) == 0 || len(wantedIDs) == 0 {
+		return nil, 0, len(wantedIDs), nil
+	}
+	if err := drv.SetWantedFiles(ctx, hash, wantedIDs, unwantedIDs); err != nil {
+		return nil, 0, 0, err
+	}
+	wantedEpisodes = make([]int, 0, len(wantedEpSet))
+	for ep := range wantedEpSet {
+		wantedEpisodes = append(wantedEpisodes, ep)
+	}
+	sort.Ints(wantedEpisodes)
+	return wantedEpisodes, len(unwantedIDs), len(wantedIDs), nil
+}
+
+func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte, sub *SubscribeRecord, rec domain.MediaRecognizer) []int {
+	files, err := downloader.ExtractTorrentFiles(torrentBytes)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	epSet := make(map[int]struct{})
+	for _, f := range files {
+		for _, ep := range parseTVEpisodesFromTorrentFilePath(ctx, f.Path, f.Size, len(files), sub, rec) {
+			epSet[ep] = struct{}{}
+		}
+	}
+	if len(epSet) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(epSet))
+	for ep := range epSet {
+		out = append(out, ep)
+	}
+	sort.Ints(out)
 	return out
 }
 

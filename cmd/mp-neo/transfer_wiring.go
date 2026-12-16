@@ -1562,7 +1562,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if serr != nil || !fi.IsDir() || len(hashHandledSrcs) == 0 || isSrcHandled(localTarget) {
 				skipWholeTorrent = true
 			} else {
-				videoFiles = chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+				videoFiles = filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, chain.CollectLocalVideoFilesForMedia(localTarget, boundType))
 				if len(videoFiles) <= 1 {
 					skipWholeTorrent = true
 				} else {
@@ -1621,7 +1621,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 
 		if videoFiles == nil {
-			videoFiles = chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+			videoFiles = filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, chain.CollectLocalVideoFilesForMedia(localTarget, boundType))
 		}
 		if len(videoFiles) == 0 {
 			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
@@ -2701,6 +2701,76 @@ func resolveTransferThreads(ctx context.Context, cfgMgr *config.Manager) int {
 
 func collectLocalVideoFiles(localPath string) []string {
 	return chain.CollectLocalVideoFilesForMedia(localPath, domain.MediaTypeUnknown)
+}
+
+// filterUnwantedTorrentVideoFiles 结合下载器文件清单的 Wanted 标志，过滤掉因关闭 qB .unwanted 目录或
+// Transmission 跨片边界产生的未勾选残留文件，避免将其误整理覆盖媒体库中的完整剧集。
+func filterUnwantedTorrentVideoFiles(
+	ctx context.Context,
+	dlMgr *downloader.MultiManager,
+	dlName, torHash, localTarget string,
+	videoFiles []string,
+) []string {
+	if len(videoFiles) == 0 || dlMgr == nil || strings.TrimSpace(torHash) == "" {
+		return videoFiles
+	}
+	drv, err := dlMgr.Get(dlName)
+	if err != nil || drv == nil {
+		return videoFiles
+	}
+	dlFiles, err := drv.GetTorrentFiles(ctx, torHash)
+	if err != nil || len(dlFiles) == 0 {
+		return videoFiles
+	}
+	return filterVideoFilesByTorrentWanted(localTarget, videoFiles, dlFiles)
+}
+
+func filterVideoFilesByTorrentWanted(localTarget string, videoFiles []string, dlFiles []downloader.TorrentFile) []string {
+	if len(videoFiles) == 0 || len(dlFiles) == 0 {
+		return videoFiles
+	}
+	cleanTarget := filepath.Clean(localTarget)
+	targetBase := filepath.Base(cleanTarget)
+	unwantedRel := make(map[string]struct{})
+	hasAnyWanted := false
+	for _, f := range dlFiles {
+		if f.Wanted {
+			hasAnyWanted = true
+			continue
+		}
+		norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/")), "/")
+		if norm == "" || norm == "." {
+			continue
+		}
+		unwantedRel[norm] = struct{}{}
+		if targetBase != "" && targetBase != "." && targetBase != "/" {
+			prefix := targetBase + "/"
+			if strings.HasPrefix(norm, prefix) {
+				unwantedRel[strings.TrimPrefix(norm, prefix)] = struct{}{}
+			}
+		}
+	}
+	// 无未勾选文件，或异常情况下全量 Wanted=false（防御性不清空），均原样返回
+	if len(unwantedRel) == 0 || !hasAnyWanted {
+		return videoFiles
+	}
+	filtered := make([]string, 0, len(videoFiles))
+	for _, vf := range videoFiles {
+		rel, rerr := filepath.Rel(cleanTarget, vf)
+		if rerr == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			relSlash := filepath.ToSlash(rel)
+			if _, skip := unwantedRel[relSlash]; skip {
+				continue
+			}
+			if targetBase != "" && targetBase != "." && targetBase != "/" {
+				if _, skip := unwantedRel[targetBase+"/"+relSlash]; skip {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, vf)
+	}
+	return filtered
 }
 
 var (

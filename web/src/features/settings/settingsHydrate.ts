@@ -489,6 +489,9 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     if (typeof fs.subscribe_local_check === 'boolean') {
       patch.subscribe_local_check = fs.subscribe_local_check
     }
+    if (typeof fs.subscribe_skip_existing_episodes === 'boolean') {
+      patch.subscribe_skip_existing_episodes = fs.subscribe_skip_existing_episodes
+    }
     if (typeof fs.first_download_backfill === 'boolean') {
       patch.first_download_backfill = fs.first_download_backfill
     }

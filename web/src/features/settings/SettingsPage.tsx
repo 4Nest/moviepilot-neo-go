@@ -266,6 +266,7 @@ interface SettingsManualSnapshot {
   subscribe_search_concurrency: number
   subscribe_search_timeout: number
   subscribe_local_check: boolean
+  subscribe_skip_existing_episodes: boolean
   subscribe_open_edit_after_add: boolean
   subscribe_filter_rule_groups: string[]
   best_version_filter_rule_groups: string[]
@@ -303,6 +304,7 @@ const SECTION_SNAPSHOT_KEYS = {
     'subscribe_search_concurrency',
     'subscribe_search_timeout',
     'subscribe_local_check',
+    'subscribe_skip_existing_episodes',
     'subscribe_open_edit_after_add',
     'subscribe_filter_rule_groups',
     'best_version_filter_rule_groups',
@@ -348,6 +350,7 @@ function buildManualSnapshot(
     subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency ?? 4),
     subscribe_search_timeout: Number(cfg.subscribe_search_timeout ?? 45),
     subscribe_local_check: Boolean(cfg.subscribe_local_check),
+    subscribe_skip_existing_episodes: cfg.subscribe_skip_existing_episodes !== false,
     subscribe_open_edit_after_add: cfg.subscribe_open_edit_after_add !== false,
     subscribe_filter_rule_groups: [...subscribeFilterRuleGroups],
     best_version_filter_rule_groups: [...bestVersionFilterRuleGroups],
@@ -419,6 +422,7 @@ const INITIAL_SETTINGS_CFG: Record<string, any> = {
   best_version_rule_group: '默认 4K 洗版',
   subscribe_search_schedule: true,
   subscribe_local_check: true,
+  subscribe_skip_existing_episodes: true,
   subscribe_open_edit_after_add: true,
   first_download_backfill: true,
   // 通知时段
@@ -1774,6 +1778,7 @@ export default function SettingsPage() {
           best_version_rule_group: primaryBestGroup,
           subscribe_search_schedule: searchEnabled,
           subscribe_local_check: Boolean(cfg.subscribe_local_check),
+          subscribe_skip_existing_episodes: cfg.subscribe_skip_existing_episodes !== false,
           first_download_backfill: Boolean(cfg.first_download_backfill),
         }),
         persistOpenEditAfterAddSubscribe(Boolean(cfg.subscribe_open_edit_after_add), queryClient),
@@ -1837,6 +1842,7 @@ export default function SettingsPage() {
       subscribe_search_concurrency: b.subscribe_search_concurrency,
       subscribe_search_timeout: b.subscribe_search_timeout,
       subscribe_local_check: b.subscribe_local_check,
+      subscribe_skip_existing_episodes: b.subscribe_skip_existing_episodes,
       subscribe_open_edit_after_add: b.subscribe_open_edit_after_add,
       notify_start_time: b.notify_start_time,
       notify_end_time: b.notify_end_time,
@@ -3855,6 +3861,16 @@ export default function SettingsPage() {
                   label="入库前校验本地媒体库"
                   checked={Boolean(cfg.subscribe_local_check)}
                   onCheckedChange={v => setField('subscribe_local_check', v)}
+                />
+                <SettingSwitchTile
+                  label="合集包自动跳过已入库集数"
+                  description="剧集非洗版订阅命中部分覆盖的多集合集包时，自动取消勾选媒体库已存在的集数仅下载缺集。"
+                  help={{
+                    summary: '推送含已入库集数的多集种子时，自动通过下载器排除已存在集数文件，节省流量与下载时间。',
+                    recommended: '建议保持开启；若站点对合集包有 H&R 整包保种要求可关闭此开关',
+                  }}
+                  checked={cfg.subscribe_skip_existing_episodes !== false}
+                  onCheckedChange={v => setField('subscribe_skip_existing_episodes', v)}
                 />
                 <SettingSwitchTile
                   label="添加订阅后自动弹出编辑详情"
