@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -164,6 +165,11 @@ func (m *Manager) GetRuntimeEnv(ctx context.Context, key string) (any, bool) {
 			return val, true
 		}
 	}
+	if upper == "CORS_ALLOW_ORIGINS" {
+		if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+			return envVal, true
+		}
+	}
 	if def, ok := defaultRuntimeEnv[upper]; ok {
 		return def, true
 	}
@@ -251,6 +257,20 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 				out[envKey] = MaskAnyValue(envKey, v)
 			} else {
 				out[envKey] = v
+			}
+		}
+	}
+	if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {
+		hasBareCORS := false
+		if m.Store != nil {
+			if raw, ok, err := m.Store.GetConfig(ctx, "CORS_ALLOW_ORIGINS"); err == nil && ok {
+				hasBareCORS = true
+				out["CORS_ALLOW_ORIGINS"] = raw
+			}
+		}
+		if !hasBareCORS {
+			if envVal := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envVal != "" {
+				out["CORS_ALLOW_ORIGINS"] = envVal
 			}
 		}
 	}

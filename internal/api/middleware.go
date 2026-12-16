@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -178,17 +179,25 @@ func (s *Server) isAllowedCORSOrigin(r *http.Request, origin string) bool {
 			return true
 		}
 	}
-	// 2. 显式配置的 CORS_ALLOW_ORIGINS 白名单
-	if s != nil && s.deps.Config != nil {
-		if raw, ok := s.deps.Config.GetRuntimeEnv(r.Context(), "CORS_ALLOW_ORIGINS"); ok && raw != nil {
-			normOrigin := strings.TrimRight(strings.ToLower(origin), "/")
-			for _, tok := range extractCORSOriginTokens(raw) {
-				cand := strings.TrimRight(strings.ToLower(strings.TrimSpace(tok)), "/")
-				if cand != "" && cand == normOrigin {
-					return true
-				}
+	// 2. 显式配置的 CORS_ALLOW_ORIGINS 白名单（有 Config 时以单源覆盖语义读取 DB/env；无 Config 时降级直读进程环境变量）
+	normOrigin := strings.TrimRight(strings.ToLower(origin), "/")
+	matchAllowList := func(raw any) bool {
+		for _, tok := range extractCORSOriginTokens(raw) {
+			cand := strings.TrimRight(strings.ToLower(strings.TrimSpace(tok)), "/")
+			if cand != "" && cand == normOrigin {
+				return true
 			}
 		}
+		return false
+	}
+	if s != nil && s.deps.Config != nil {
+		if raw, ok := s.deps.Config.GetRuntimeEnv(r.Context(), "CORS_ALLOW_ORIGINS"); ok && raw != nil {
+			return matchAllowList(raw)
+		}
+		return false
+	}
+	if envRaw := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGINS")); envRaw != "" {
+		return matchAllowList(envRaw)
 	}
 	return false
 }
@@ -244,9 +253,10 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		origin := r.Header.Get("Origin")
+		allowed := origin != "" && s.isAllowedCORSOrigin(r, origin)
 		if origin != "" {
 			w.Header().Set("Vary", "Origin")
-			if s.isAllowedCORSOrigin(r, origin) {
+			if allowed {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-KEY, X-Trace-ID, Last-Event-ID")
@@ -254,7 +264,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			}
 		}
 		if r.Method == http.MethodOptions {
-			if origin != "" && !s.isAllowedCORSOrigin(r, origin) {
+			if origin != "" && !allowed {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

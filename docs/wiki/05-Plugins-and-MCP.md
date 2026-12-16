@@ -7,13 +7,15 @@
 - **分级超时**：常规插件动作超时 60s，长耗时动作（`/run`、`/dry-run`、`/scan`、`/sync` 等）与定时任务放宽至 10 分钟，Hook 同步拦截限定 800ms 防阻塞主链。
 - **UI 沙箱**：插件前端为标准 ESM 模块，复用主站 Design System 与共享 Tailwind CSS，内置 URL 与 CSP 校验，并在主站设置页清晰区分「进程运行状态」与「插件业务开关」。
 
-## 2. 内置官方插件
+## 2. 官方插件（经官方插件商店签名分发、按需安装）
 
 | 插件 | 核心功能 | 关键安全护栏 |
 | --- | --- | --- |
 | **RankSubscribe**（榜单自动订阅） | 支持豆瓣、TMDB、Bangumi 等多源榜单按定时 Cron 自动筛选并建订 | 媒体库核验 **Fail-Closed**（媒体服不可用立即整轮熔断 0 误下单）、跳过部分已入库剧集、单轮新增上限、零下单 **核验试跑（Dry-Run）** |
 | **SeedCleaner**（自动删种） | 按做种时长、分享率、标签、红种 Tracker 错误（含 qB 5.x API Key）与磁盘低水位自动清理下载器种子 | **多云上云安全锁**（强校验 `u115` / `u139` 已上云实证，未上云本地文件绝不误删）、Dry-Run 预览 |
 | **EmbyUserManager**（Emby 用户管理） | 统一管理 Emby 成员账号、过期自动禁用、媒体库权限控制与普通用户求片审批 | 审批并发锁、同步拦截普通用户求片、超管自动豁免 |
+| **DoubanRankPlus**（豆瓣榜单Plus） | 支持豆瓣 8 大热门榜与自定义 RSS 路径/类型分流、评分年份过滤、Emby/本地媒体库缺季查重与旧版跨库一键迁移 | 豆瓣限流自动降级、`save_path` 白名单护栏、RSS 抓取协议/重定向护栏（代理模式全量 SSRF 校验）与 Dry-Run 试跑 |
+| **WeChatForward**（微信消息转发） | 监听宿主系统通知事件，支持多企业微信应用正则分流转发、长文本分段与订阅额外消息增强 | `notify:read` 权限门禁、宿主保留事件防伪造、防环保护、禁重定向建连期 SSRF 校验与单应用 Token 串行刷新 |
 
 如需开发第三方插件，请参阅仓库内完整规范 [`docs/plugin-sdk/PLUGIN_SDK_SPEC.md`](../plugin-sdk/PLUGIN_SDK_SPEC.md) 及脚手架 `docs/plugin-sdk/templates/hyrule-starter/`。
 

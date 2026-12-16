@@ -283,9 +283,42 @@ func TestDeprecatedRedisAndLegacyKeysAndPoolDefaults(t *testing.T) {
 		"DOH_RESOLVERS",
 		"LOG_BACKUP_COUNT",
 		"SITE_CIRCUIT_BREAKER_COOLDOWN",
+		"MOVIEPILOT_AUTO_UPDATE",
+		"LD_PRELOAD",
+		"PYTHONPATH",
+		"BIG_MEMORY",
+		"CACHE_REDIS_MAXMEMORY",
+		"AI_RECOMMEND_ENABLED",
+		"DOH_DOMAINS",
+		"RUST_ACCEL_THREADS",
 	} {
 		if !config.IsDeprecatedKey(k) {
 			t.Fatalf("废弃键 %s 应被 IsDeprecatedKey 拦截", k)
+		}
+	}
+
+	// 验证新增废弃键在 AbsorbLegacyEnv 时不会被写入 systemconfig
+	depDir := t.TempDir()
+	depEnv := "LD_PRELOAD=/usr/lib/libjemalloc.so\nPYTHONPATH=/opt/neo-python\nBIG_MEMORY=true\nCACHE_REDIS_MAXMEMORY=0\nAI_RECOMMEND_ENABLED=false\nDOH_DOMAINS=api.themoviedb.org\nRUST_ACCEL_THREADS=4\nMOVIEPILOT_AUTO_UPDATE=true\n"
+	if err := os.WriteFile(filepath.Join(depDir, "app.env"), []byte(depEnv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depBoot, err := config.LoadBootstrap(depDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depStore := &memConfigStore{data: map[string]any{}}
+	depMgr := config.NewManager(depBoot, depStore)
+	depReport, err := depMgr.AbsorbLegacyEnv(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(depReport.IgnoredDeprecated) != 8 || len(depReport.AbsorbedKeys) != 0 {
+		t.Fatalf("8 个废弃键应全部忽略且 0 吸收，实际 ignored=%v absorbed=%v", depReport.IgnoredDeprecated, depReport.AbsorbedKeys)
+	}
+	for _, k := range []string{"Env:LD_PRELOAD", "Env:PYTHONPATH", "Env:BIG_MEMORY", "Env:CACHE_REDIS_MAXMEMORY", "Env:AI_RECOMMEND_ENABLED", "Env:DOH_DOMAINS", "Env:RUST_ACCEL_THREADS", "Env:MOVIEPILOT_AUTO_UPDATE"} {
+		if _, exists := depStore.data[k]; exists {
+			t.Fatalf("废弃键 %s 不应写入 systemconfig", k)
 		}
 	}
 

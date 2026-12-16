@@ -19,7 +19,7 @@ docker run -d \
   --name moviepilot-neo \
   --restart unless-stopped \
   -p 3000:3000 \
-  -p 8091:8091 \
+  -p 8097:8097 \
   -v /path/to/config:/config \
   -v /path/to/downloads:/downloads \
   -v /path/to/media:/media \
@@ -61,10 +61,10 @@ DB_POSTGRESQL_PASSWORD=your-strong-password
 DB_POSTGRESQL_SSLMODE=disable
 ```
 
-## 版本升级与内置插件同步
+## 版本升级与插件更新
 
 - 拉取最新镜像并重建容器即可平滑升级，无需迁移数据库：
   ```bash
   docker compose pull && docker compose up -d
   ```
-- 容器入口自动比对内置官方插件版本号，版本变更时自动同步插件二进制与 UI，保留全部插件配置与业务数据。
+- 官方插件已解耦至签名认证的官方插件商店按需安装与升级，主镜像升级不会覆写插件目录与业务数据。

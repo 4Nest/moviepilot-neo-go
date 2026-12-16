@@ -10,7 +10,7 @@ services:
     network_mode: host
     # ports:
     #   - "3000:3000"   # Web UI 与 API 主端口
-    #   - "8091:8091"   # Neo-Warp 302 播放反代端口（可在界面自定义）
+    #   - "8097:8097"   # Neo-Warp 302 播放反代端口（默认 8097，可在界面自定义）
     volumes:
       - ./config:/config
       - /path/to/downloads:/downloads
