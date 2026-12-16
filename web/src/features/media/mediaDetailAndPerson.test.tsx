@@ -273,10 +273,14 @@ describe('MediaDetailPage & PersonDetailPage 真实数据接通验证', () => {
     expect(screen.getByText('组 / 集数')).toBeInTheDocument()
     expect(screen.getByText('1 组 · 14 集')).toBeInTheDocument()
 
-    // 点击「搜索资源」先弹出 SearchSiteDialog，确认后跳转到 /resource
+    // 点击「搜索资源」先弹出 SearchSiteDialog，待站点默认选中就绪再确认跳转到 /resource
     fireEvent.click(screen.getByRole('button', { name: /搜索资源/ }))
     expect(await screen.findByText('搜索「葬送的芙莉莲」')).toBeInTheDocument()
-    fireEvent.click(await screen.findByRole('button', { name: '开始搜索' }))
+    const confirmSearchBtn = await screen.findByRole('button', { name: '开始搜索' })
+    await waitFor(() => {
+      expect(confirmSearchBtn).not.toBeDisabled()
+    })
+    fireEvent.click(confirmSearchBtn)
     await waitFor(() => {
       const loc = screen.getByTestId('loc').textContent || ''
       expect(loc).toContain('/resource?')

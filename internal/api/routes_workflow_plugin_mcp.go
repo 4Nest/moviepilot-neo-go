@@ -1312,15 +1312,25 @@ func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
 	if s.deps.WorkflowEngine != nil {
 		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		wasRunning, exited := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true)
-		cancel()
 		if wasRunning && !exited {
+			cancel()
 			writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法重置")
 			return
 		}
-		if s.deps.WorkflowEngine.Locker != nil && s.deps.WorkflowEngine.Locker.IsRunning(id) {
-			writeDetailError(w, http.StatusConflict, "工作流正在执行中，无法重置")
-			return
+		// 异步预取锁路径中，外层 goroutine 的 defer Release 可能晚于 execHandle.done 关闭若干微秒，
+		// 在同一 waitCtx 预算内短暂等待锁彻底释放后再判定冲突，避免微秒级竞态误报 409。
+		if s.deps.WorkflowEngine.Locker != nil {
+			for s.deps.WorkflowEngine.Locker.IsRunning(id) {
+				select {
+				case <-waitCtx.Done():
+					cancel()
+					writeDetailError(w, http.StatusConflict, "工作流正在执行中，无法重置")
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
 		}
+		cancel()
 	}
 	// 重新读取最新状态，确保不丢失并发 pause 态
 	if latest, lerr := s.deps.DB.GetWorkflowByID(ctx, id); lerr == nil && latest != nil {
