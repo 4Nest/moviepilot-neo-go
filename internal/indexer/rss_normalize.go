@@ -594,36 +594,54 @@ func tryStripRSSTags(title string, explicit, hasSubtitle bool) (string, []string
 	return strings.TrimRight(rest, " \t"), parseRSSTags(content), true
 }
 
-func applyPromoToken(cur *domain.TorrentInfo, rawPromo string) {
+func applyPromoToken(cur *domain.TorrentInfo, rawPromo string, state *rssPromoState) {
 	if cur == nil {
 		return
 	}
-	// 若已由 Torznab 属性写定更精确促销，不覆写；初始为「未知」/「普通」时允许标题前后缀补写
-	if cur.Freeleech != "" && cur.Freeleech != "普通" && cur.Freeleech != "未知" {
+	// Torznab 显式给出 downloadvolumefactor（包括 1.0「普通」）或先前标题前缀已写入促销时，不覆写
+	if state != nil {
+		if state.hasTorznabDL || state.hasTitlePromo {
+			return
+		}
+	} else if cur.Freeleech != "" && cur.Freeleech != "未知" {
 		return
 	}
+	hasTorznabUL := state != nil && state.hasTorznabUL
 	p := strings.ToUpper(strings.TrimSpace(reMultiSpaces.ReplaceAllString(rawPromo, " ")))
+	matched := false
 	switch {
 	case strings.Contains(p, "2X") && (strings.Contains(p, "免费") || strings.Contains(p, "FREE")):
-		cur.Freeleech = "2X免费"
 		cur.DownloadVolumeFactor = 0
-		cur.UploadVolumeFactor = 2
+		if !hasTorznabUL {
+			cur.UploadVolumeFactor = 2
+		}
+		matched = true
 	case strings.Contains(p, "2X") && strings.Contains(p, "50%"):
-		cur.Freeleech = "2X 50%"
 		cur.DownloadVolumeFactor = 0.5
-		cur.UploadVolumeFactor = 2
+		if !hasTorznabUL {
+			cur.UploadVolumeFactor = 2
+		}
+		matched = true
 	case strings.Contains(p, "免费") || strings.Contains(p, "FREE"):
-		cur.Freeleech = "免费"
 		cur.DownloadVolumeFactor = 0
+		matched = true
 	case strings.Contains(p, "50%") || strings.Contains(p, "HALF"):
-		cur.Freeleech = "50%"
 		cur.DownloadVolumeFactor = 0.5
+		matched = true
 	case strings.Contains(p, "30%"):
-		cur.Freeleech = "30%"
 		cur.DownloadVolumeFactor = 0.3
+		matched = true
 	case strings.Contains(p, "2X"):
-		cur.Freeleech = "2X"
-		cur.UploadVolumeFactor = 2
+		if !hasTorznabUL {
+			cur.UploadVolumeFactor = 2
+			matched = true
+		}
+	}
+	if matched {
+		cur.Freeleech = formatRSSVolumeFactorLabel(cur.DownloadVolumeFactor, cur.UploadVolumeFactor)
+		if state != nil {
+			state.hasTitlePromo = true
+		}
 	}
 }
 
@@ -694,7 +712,7 @@ func extractReleaseTitleFromDescription(title, description string) string {
 // 2. 剥离前端 `[促销]` / `[分类]` 与尾部 `-50%-` / `[标签]` / `[发布者]` / `[体积]` / `[副标题]`（完整保留嵌套方括号）；
 // 3. 处理 keepfrds 中文主标题+英文发布名括号互换与 FRDS 描述中提取英文主标题；
 // 4. 清洗 HTML 副标题并标准化 PubDate / FreeDate 为本地时区 `2006-01-02 15:04:05`。
-func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags) {
+func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags, promoState *rssPromoState) {
 	if cur == nil {
 		return
 	}
@@ -709,7 +727,7 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags) {
 	// 1. 剥离行首促销前缀 `[免费]` / `[2X免费]` / `[50%]` 等
 	if m := rePromoTitlePrefix.FindStringSubmatchIndex(title); m != nil {
 		promoText := title[m[2]:m[3]]
-		applyPromoToken(cur, promoText)
+		applyPromoToken(cur, promoText, promoState)
 		title = strings.TrimSpace(title[m[1]:])
 		if flags.hasIfree {
 			title = strings.TrimSpace(reIfreeCatPrefix.ReplaceAllString(title, ""))
@@ -737,7 +755,7 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags) {
 
 	// 3. 剥离行尾促销尾缀（如 keepfrds `ispstate=1` 产生的 `-50%-` / `-FREE-`）
 	if m := rePromoTitleSuffix.FindStringSubmatchIndex(title); m != nil {
-		applyPromoToken(cur, title[m[2]:m[3]])
+		applyPromoToken(cur, title[m[2]:m[3]], promoState)
 		title = strings.TrimRight(title[:m[0]], " \t")
 	}
 

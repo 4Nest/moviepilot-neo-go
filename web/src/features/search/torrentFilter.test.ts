@@ -90,6 +90,15 @@ describe('torrentFilter 促销分类、8 维级联筛选、排序与卡片聚合
       label: '2x',
     })
     expect(getPromotionInfo({ size: 1, seeders: 1, peers: 0, downloadvolumefactor: 1, uploadvolumefactor: 1 })).toBeNull()
+    expect(getPromotionInfo({ size: 1, seeders: 1, peers: 0, downloadvolumefactor: 1, uploadvolumefactor: 1, volume_factor: '未知' })).toBeNull()
+    expect(getPromotionInfo({ size: 1, seeders: 1, peers: 0, downloadvolumefactor: 1, uploadvolumefactor: 1.5, volume_factor: '未知' })).toEqual({
+      kind: 'bonus',
+      label: '1.5x',
+    })
+    expect(getPromotionInfo({ size: 1, seeders: 1, peers: 0, downloadvolumefactor: 0.75, uploadvolumefactor: 1, volume_factor: '普通' })).toEqual({
+      kind: 'discount',
+      label: '75%',
+    })
   })
 
   it('从 resource_type + resource_effect 或 edition 兼容提取质量版本', () => {

@@ -85,24 +85,25 @@ export function getPromotionInfo(t?: TorrentInfo | null): PromotionInfo | null {
   const dl = typeof t.downloadvolumefactor === 'number' && Number.isFinite(t.downloadvolumefactor) ? t.downloadvolumefactor : null
   const ul = typeof t.uploadvolumefactor === 'number' && Number.isFinite(t.uploadvolumefactor) ? t.uploadvolumefactor : null
   const vf = safeTrim(t.volume_factor)
+  const promoVf = vf === '普通' || vf === '未知' ? '' : vf
 
   if (dl === 0) {
-    const label = vf || (ul && ul > 1 ? `${ul}xFree` : 'Free')
+    const label = promoVf || (ul && ul > 1 ? `${ul}xFree` : 'Free')
     return { kind: 'free', label }
   }
   if (dl !== null && dl > 0 && dl < 1) {
     const pct = Math.round(dl * 100)
     const fallback = ul && ul > 1 ? `${ul}x${pct}%` : `${pct}%`
-    return { kind: 'discount', label: vf || fallback }
+    return { kind: 'discount', label: promoVf || fallback }
   }
   if (ul !== null && ul > 1) {
-    return { kind: 'bonus', label: vf || `${ul}x` }
+    return { kind: 'bonus', label: promoVf || `${ul}x` }
   }
 
-  if (!vf) return null
-  if (/free/i.test(vf)) return { kind: 'free', label: vf }
-  if (/%/.test(vf) && !/^100%$/i.test(vf)) return { kind: 'discount', label: vf }
-  if (/^[2-9]x\b|2x\s*up/i.test(vf)) return { kind: 'bonus', label: vf }
+  if (!promoVf) return null
+  if (/free/i.test(promoVf)) return { kind: 'free', label: promoVf }
+  if (/%/.test(promoVf) && !/^100%$/i.test(promoVf)) return { kind: 'discount', label: promoVf }
+  if (/^[2-9]x\b|2x\s*up/i.test(promoVf)) return { kind: 'bonus', label: promoVf }
   return null
 }
 

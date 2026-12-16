@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -191,10 +192,12 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 		currentParent  string
 		tagStack       []string
 		cur            domain.TorrentInfo
+		promoState     rssPromoState
 		textBuf        strings.Builder
 	)
 
 	resetItem := func() {
+		promoState = rssPromoState{}
 		if site != nil {
 			cur = baseTorrentMeta(site)
 			// RSS 源本身通常不含促销字段，初始化为「未知」避免在通知中把实际免费种误报为「普通」，
@@ -288,7 +291,7 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 							attrVal = strings.TrimSpace(attr.Value)
 						}
 					}
-					applyTorznabAttr(&cur, attrName, attrVal)
+					applyTorznabAttr(&cur, &promoState, attrName, attrVal)
 				}
 			}
 
@@ -402,7 +405,7 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 					if cur.Enclosure == "" && cur.PageURL != "" && strings.HasPrefix(cur.PageURL, "magnet:") {
 						cur.Enclosure = cur.PageURL
 					}
-					normalizeRSSItem(&cur, flags)
+					normalizeRSSItem(&cur, flags, &promoState)
 					if cur.Title != "" {
 						items = append(items, cur)
 					}
@@ -432,7 +435,13 @@ func appendUniqueLabel(xs []string, val string) []string {
 	return append(xs, val)
 }
 
-func applyTorznabAttr(cur *domain.TorrentInfo, name, val string) {
+type rssPromoState struct {
+	hasTorznabDL  bool
+	hasTorznabUL  bool
+	hasTitlePromo bool
+}
+
+func applyTorznabAttr(cur *domain.TorrentInfo, state *rssPromoState, name, val string) {
 	if cur == nil || name == "" || val == "" {
 		return
 	}
@@ -458,15 +467,25 @@ func applyTorznabAttr(cur *domain.TorrentInfo, name, val string) {
 			cur.Enclosure = val
 		}
 	case "downloadvolumefactor":
-		if f, err := strconv.ParseFloat(val, 64); err == nil {
+		if f, err := strconv.ParseFloat(val, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
 			cur.DownloadVolumeFactor = f
+			if state != nil {
+				state.hasTorznabDL = true
+			}
 			cur.Freeleech = formatRSSVolumeFactorLabel(cur.DownloadVolumeFactor, cur.UploadVolumeFactor)
 		}
 	case "uploadvolumefactor":
-		if f, err := strconv.ParseFloat(val, 64); err == nil {
+		if f, err := strconv.ParseFloat(val, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
 			cur.UploadVolumeFactor = f
-			if (cur.Freeleech != "" && cur.Freeleech != "未知") || f >= 2 {
+			hasDL := false
+			if state != nil {
+				state.hasTorznabUL = true
+				hasDL = state.hasTorznabDL
+			}
+			if hasDL || f > 1 {
 				cur.Freeleech = formatRSSVolumeFactorLabel(cur.DownloadVolumeFactor, cur.UploadVolumeFactor)
+			} else {
+				cur.Freeleech = "未知"
 			}
 		}
 	case "imdb", "imdbid":
@@ -490,14 +509,24 @@ func formatRSSVolumeFactorLabel(dl, ul float64) string {
 		return "2X免费"
 	case dl <= 0:
 		return "免费"
+	case dl <= 0.35 && ul >= 2:
+		return "2X 30%"
 	case dl <= 0.35:
 		return "30%"
 	case dl <= 0.55 && ul >= 2:
 		return "2X 50%"
 	case dl <= 0.55:
 		return "50%"
+	case dl < 1:
+		pct := int(math.Round(dl * 100))
+		if ul >= 2 {
+			return fmt.Sprintf("2X %d%%", pct)
+		}
+		return fmt.Sprintf("%d%%", pct)
 	case ul >= 2:
 		return "2X"
+	case ul > 1:
+		return strconv.FormatFloat(ul, 'f', -1, 64) + "X"
 	default:
 		return "普通"
 	}
