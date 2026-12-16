@@ -47,7 +47,12 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type { Cloud115AccountInfo, Cloud139StatusInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
-import { parsePathMappingLines, unwrapSettingValue } from './settingsHydrate'
+import {
+  parsePathMappingLinesDetailed,
+  resolveDownloaderPathMappings,
+  resolveMediaServerPathMappings,
+  unwrapSettingValue,
+} from './settingsHydrate'
 import type { AdvancedSettingTabId } from './settingsCatalog'
 import {
   DOWNLOADER_TYPE_META,
@@ -77,33 +82,6 @@ import { SecretInput } from './SecretInput'
 
 export { SecretInput }
 
-function formatPathMappingToText(mapping: unknown): string {
-  if (typeof mapping === 'string') return mapping
-  if (Array.isArray(mapping)) {
-    return mapping
-      .map(item => {
-        if (Array.isArray(item) && item.length >= 2) return `${item[0]}:${item[1]}`
-        if (typeof item === 'string') return item
-        if (item && typeof item === 'object') {
-          const obj = item as Record<string, unknown>
-          const local = String(obj.local_prefix ?? obj.local ?? obj.src ?? obj.from ?? '').trim()
-          const remote = String(obj.remote_prefix ?? obj.remote ?? obj.dst ?? obj.to ?? '').trim()
-          if (local && remote) return `${local}:${remote}`
-        }
-        return ''
-      })
-      .filter(Boolean)
-      .join('\n')
-  }
-  if (mapping && typeof mapping === 'object') {
-    return Object.entries(mapping as Record<string, unknown>)
-      .map(([k, v]) => (k.trim() && typeof v === 'string' && v.trim() ? `${k.trim()}:${v.trim()}` : ''))
-      .filter(Boolean)
-      .join('\n')
-  }
-  return ''
-}
-
 // ==================== 1. 下载器配置弹窗 ====================
 
 export function DownloaderModal({
@@ -132,7 +110,9 @@ export function DownloaderModal({
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.config = cloned.config || {}
-      const initMapping = formatPathMappingToText(cloned.path_mapping ?? cloned.config?.path_mapping)
+      const initMapping = resolveDownloaderPathMappings(cloned)
+        .map(([remote, local]) => `${remote}:${local}`)
+        .join('\n')
       setDraft(cloned)
       setMappingText(initMapping)
       setBaselineJson(JSON.stringify({ draft: cloned, mappingText: initMapping }))
@@ -152,17 +132,24 @@ export function DownloaderModal({
       toast.error('请填写下载器名称')
       return
     }
-    const parsedMapping = parsePathMappingLines(mappingText)
+    const { mappings: parsedMapping, invalidLines } = parsePathMappingLinesDetailed(mappingText)
+    if (invalidLines.length > 0) {
+      toast.error(`路径映射格式无效：「${invalidLines[0]}」，请使用「容器路径:本地路径」格式`)
+      return
+    }
+    const nextConfig: Record<string, any> = {
+      ...draft.config,
+      host: (draft.config?.host || '').trim(),
+      apikey: (draft.config?.apikey || '').trim(),
+    }
+    delete nextConfig.path_mapping
+    delete nextConfig.path_mappings
     onSave({
       ...draft,
       name: draft.name.trim(),
       bt_save_path: (draft.bt_save_path || '').trim(),
       path_mapping: parsedMapping,
-      config: {
-        ...draft.config,
-        host: (draft.config?.host || '').trim(),
-        apikey: (draft.config?.apikey || '').trim(),
-      },
+      config: nextConfig,
     })
   }
 
@@ -172,6 +159,7 @@ export function DownloaderModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加下载器' : `编辑下载器 · ${initial?.name}`}</DialogTitle>
+          <DialogDescription>配置下载器连接地址、认证凭据、容器路径映射与默认策略。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -245,10 +233,11 @@ export function DownloaderModal({
               <Textarea
                 id="dl-modal-mapping"
                 rows={3}
+                spellCheck={false}
                 value={mappingText}
                 onChange={e => setMappingText(e.target.value)}
                 placeholder="/downloads:/media/downloads"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
           </div>
@@ -391,9 +380,9 @@ export function MediaServerModal({
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.config = cloned.config || {}
-      const initMapping = formatPathMappingToText(
-        cloned.config?.path_mappings ?? cloned.path_mappings ?? cloned.config?.path_mapping ?? cloned.path_mapping,
-      )
+      const initMapping = resolveMediaServerPathMappings(cloned)
+        .map(([local, remote]) => `${local}:${remote}`)
+        .join('\n')
       setDraft(cloned)
       setMappingText(initMapping)
       setBaselineJson(JSON.stringify({ draft: cloned, mappingText: initMapping }))
@@ -405,7 +394,16 @@ export function MediaServerModal({
         typeof cloned.config.partial_refresh === 'boolean' ? cloned.config.partial_refresh : plexLocalRefresh !== false,
       )
     }
-  }, [open, initial, plexLocalRefresh])
+    // plexLocalRefresh 单独同步，避免后台刷新设置时清空用户未保存编辑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initial])
+
+  useEffect(() => {
+    if (!open || plexRefreshDirty || !initial) return
+    if (typeof initial.config?.partial_refresh !== 'boolean') {
+      setPlexPartialRefresh(plexLocalRefresh !== false)
+    }
+  }, [open, initial, plexRefreshDirty, plexLocalRefresh])
 
   useEffect(() => {
     if (!open || typeKey !== 'emby' || syncDeleteHydrated || syncDeleteDirty || !syncDeleteQ.data) return
@@ -439,7 +437,12 @@ export function MediaServerModal({
       toast.warning('请先勾选确认「自动同步删 STRM 与云端」高危风险')
       return
     }
-    const parsedMappings = parsePathMappingLines(mappingText).map(([local_prefix, remote_prefix]) => ({
+    const { mappings: parsedPairs, invalidLines } = parsePathMappingLinesDetailed(mappingText)
+    if (invalidLines.length > 0) {
+      toast.error(`路径映射格式无效：「${invalidLines[0]}」，请使用「本地路径:媒体服路径」格式`)
+      return
+    }
+    const parsedMappings = parsedPairs.map(([local_prefix, remote_prefix]) => ({
       local_prefix,
       remote_prefix,
     }))
@@ -486,7 +489,9 @@ export function MediaServerModal({
           <DialogDescription>
             {typeKey === 'ugreen'
               ? '绿联影视支持 9999 内部加密接口（自动局部扫描刷新）与 9443 Emby 兼容媒体库服务（可搭配 Neo-Warp 302 加速）。'
-              : 'Plex 仅支持入库目录局部刷新，不支持 302 播放加速。'}
+              : typeKey === 'plex'
+                ? 'Plex 仅支持入库目录局部刷新，不支持 302 播放加速。'
+                : '配置媒体服务器连接地址、凭据与路径映射，支持入库后自动局部刷新与同步管理。'}
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
@@ -596,12 +601,14 @@ export function MediaServerModal({
               <Textarea
                 id="ms-modal-mapping"
                 rows={2}
+                spellCheck={false}
+                aria-describedby={`${idPrefix}-mapping-help`}
                 value={mappingText}
                 onChange={e => setMappingText(e.target.value)}
                 placeholder={'/video/media:/media\n/video_4/media:/media_4'}
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
-              <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+              <p id={`${idPrefix}-mapping-help`} className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
                 当 MoviePilot 与媒体服务器容器挂载路径不一致时填写，用于入库后的精准局部刷新。
               </p>
             </div>
@@ -932,6 +939,7 @@ export function StorageModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加存储实例' : `编辑存储 · ${initial?.name}`}</DialogTitle>
+          <DialogDescription>配置本地目录或云盘存储实例的连接凭据、授权状态与根路径。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">

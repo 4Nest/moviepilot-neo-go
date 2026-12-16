@@ -99,33 +99,150 @@ function toCommaString(val: unknown): string | undefined {
   return nonEmptyStr(val)
 }
 
-function formatPathMapping(mapping: unknown): string | undefined {
-  if (Array.isArray(mapping)) {
-    const lines = mapping
-      .map(pair => {
-        if (Array.isArray(pair) && pair.length >= 2) {
-          return `${pair[0]}:${pair[1]}`
-        }
-        if (typeof pair === 'string') return pair.trim()
-        return ''
-      })
-      .filter(Boolean)
-    return lines.length > 0 ? lines.join('\n') : undefined
+export function parsePathMappingLine(line: string): [string, string] | null {
+  const trimmed = line.trim()
+  if (!trimmed) return null
+  for (const sep of ['=>', '->']) {
+    const idx = trimmed.indexOf(sep)
+    if (idx >= 0) {
+      const left = trimmed.slice(0, idx).trim()
+      const right = trimmed.slice(idx + sep.length).trim()
+      if (left && right) return [left, right]
+      return null
+    }
   }
-  return nonEmptyStr(mapping)
+  // 匹配冒号分隔符时跳过 Windows 盘符前缀（如 C:\media:/media）
+  const searchStart = /^[A-Za-z]:/.test(trimmed) ? 2 : 0
+  const relIdx = trimmed.indexOf(':', searchStart)
+  if (relIdx <= 0) return null
+  const left = trimmed.slice(0, relIdx).trim()
+  const right = trimmed.slice(relIdx + 1).trim()
+  if (!left || !right) return null
+  return [left, right]
+}
+
+export function parsePathMappingLinesDetailed(text: string): {
+  mappings: Array<[string, string]>
+  invalidLines: string[]
+} {
+  const mappings: Array<[string, string]> = []
+  const invalidLines: string[] = []
+  const segments = text
+    .split(/[\r\n;]+/)
+    .map(l => l.trim())
+    .filter(Boolean)
+  for (const seg of segments) {
+    const parsed = parsePathMappingLine(seg)
+    if (parsed) {
+      mappings.push(parsed)
+    } else {
+      invalidLines.push(seg)
+    }
+  }
+  return { mappings, invalidLines }
 }
 
 export function parsePathMappingLines(text: string): Array<[string, string]> {
-  return text
-    .split('\n')
-    .map(l => l.trim())
-    .filter(Boolean)
-    .map(line => {
-      const idx = line.indexOf(':')
-      if (idx <= 0) return null
-      return [line.slice(0, idx).trim(), line.slice(idx + 1).trim()] as [string, string]
-    })
-    .filter((x): x is [string, string] => x !== null && Boolean(x[0]) && Boolean(x[1]))
+  return parsePathMappingLinesDetailed(text).mappings
+}
+
+function firstNonEmptyStrField(obj: Record<string, unknown>, keys: readonly string[]): string {
+  for (const k of keys) {
+    const v = obj[k]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+
+export function extractPathMappingPairs(
+  mapping: unknown,
+  order: 'localFirst' | 'remoteFirst' = 'localFirst',
+): Array<[string, string]> {
+  if (typeof mapping === 'string') {
+    return parsePathMappingLines(mapping)
+  }
+  if (Array.isArray(mapping)) {
+    const out: Array<[string, string]> = []
+    for (const item of mapping) {
+      if (Array.isArray(item) && item.length >= 2) {
+        const first = typeof item[0] === 'string' ? item[0].trim() : ''
+        const second = typeof item[1] === 'string' ? item[1].trim() : ''
+        if (first && second) out.push([first, second])
+      } else if (typeof item === 'string') {
+        const parsed = parsePathMappingLine(item)
+        if (parsed) out.push(parsed)
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>
+        if (order === 'remoteFirst') {
+          // 对齐 Go parseDownloaderPathMappings 键顺序：remote -> local
+          const remote = firstNonEmptyStrField(obj, ['remote_prefix', 'remote', 'from', 'download_path'])
+          const local = firstNonEmptyStrField(obj, ['local_prefix', 'local', 'to', 'local_path'])
+          if (remote && local) out.push([remote, local])
+        } else {
+          // 对齐 Go parseMediaServerPathMappings 键顺序：local -> remote
+          const local = firstNonEmptyStrField(obj, ['local_prefix', 'local', 'src', 'from'])
+          const remote = firstNonEmptyStrField(obj, ['remote_prefix', 'remote', 'dst', 'to'])
+          if (local && remote) out.push([local, remote])
+        }
+      }
+    }
+    return out
+  }
+  if (mapping && typeof mapping === 'object') {
+    const out: Array<[string, string]> = []
+    for (const [k, v] of Object.entries(mapping as Record<string, unknown>)) {
+      if (k.trim() && typeof v === 'string' && v.trim()) {
+        out.push([k.trim(), v.trim()])
+      }
+    }
+    return out
+  }
+  return []
+}
+
+/**
+ * 与后端 loadDownloadersFromDB 一致的 3 级非空回退读取：
+ * path_mapping -> config.path_mapping -> config.path_mappings
+ */
+export function resolveDownloaderPathMappings(dl: {
+  path_mapping?: unknown
+  config?: { path_mapping?: unknown; path_mappings?: unknown }
+} | null | undefined): Array<[string, string]> {
+  if (!dl) return []
+  const candidates = [dl.path_mapping, dl.config?.path_mapping, dl.config?.path_mappings]
+  for (const raw of candidates) {
+    const pairs = extractPathMappingPairs(raw, 'remoteFirst')
+    if (pairs.length > 0) return pairs
+  }
+  return []
+}
+
+/**
+ * 与后端 loadMediaServersFromDB 完全一致的 4 级非空回退读取：
+ * config.path_mappings -> config.path_mapping -> path_mappings -> path_mapping
+ */
+export function resolveMediaServerPathMappings(server: {
+  path_mappings?: unknown
+  path_mapping?: unknown
+  config?: { path_mappings?: unknown; path_mapping?: unknown }
+} | null | undefined): Array<[string, string]> {
+  if (!server) return []
+  const candidates = [
+    server.config?.path_mappings,
+    server.config?.path_mapping,
+    server.path_mappings,
+    server.path_mapping,
+  ]
+  for (const raw of candidates) {
+    const pairs = extractPathMappingPairs(raw, 'localFirst')
+    if (pairs.length > 0) return pairs
+  }
+  return []
+}
+
+function formatPathMapping(mapping: unknown): string | undefined {
+  const pairs = extractPathMappingPairs(mapping, 'remoteFirst')
+  return pairs.length > 0 ? pairs.map(([a, b]) => `${a}:${b}`).join('\n') : undefined
 }
 
 function pickPrimaryInstance(list: any[], preferTypes?: string[]): any | null {

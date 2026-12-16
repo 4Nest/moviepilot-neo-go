@@ -2307,10 +2307,10 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 				}
 				pathMappings := parseMediaServerPathMappings(cfgMap["path_mappings"])
 				if len(pathMappings) == 0 {
-					pathMappings = parseMediaServerPathMappings(m["path_mappings"])
+					pathMappings = parseMediaServerPathMappings(cfgMap["path_mapping"])
 				}
 				if len(pathMappings) == 0 {
-					pathMappings = parseMediaServerPathMappings(cfgMap["path_mapping"])
+					pathMappings = parseMediaServerPathMappings(m["path_mappings"])
 				}
 				if len(pathMappings) == 0 {
 					pathMappings = parseMediaServerPathMappings(m["path_mapping"])
@@ -4928,10 +4928,14 @@ func parseMediaServerPathMappings(raw any) []mediaserver.PathMapping {
 				}
 			case []any:
 				if len(elem) >= 2 {
-					local := strings.TrimSpace(fmt.Sprint(elem[0]))
-					remote := strings.TrimSpace(fmt.Sprint(elem[1]))
-					if local != "" && remote != "" {
-						out = append(out, mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote})
+					lStr, okL := elem[0].(string)
+					rStr, okR := elem[1].(string)
+					if okL && okR {
+						local := strings.TrimSpace(lStr)
+						remote := strings.TrimSpace(rStr)
+						if local != "" && remote != "" {
+							out = append(out, mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote})
+						}
 					}
 				}
 			case string:
@@ -4964,10 +4968,25 @@ func splitColonPathMapping(line string) (mediaserver.PathMapping, bool) {
 	if trimmed == "" {
 		return mediaserver.PathMapping{}, false
 	}
-	for _, sep := range []string{"=>", "->", ":"} {
+	for _, sep := range []string{"=>", "->"} {
 		if idx := strings.Index(trimmed, sep); idx > 0 {
 			local := strings.TrimSpace(trimmed[:idx])
 			remote := strings.TrimSpace(trimmed[idx+len(sep):])
+			if local != "" && remote != "" {
+				return mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote}, true
+			}
+		}
+	}
+	// 匹配冒号分隔符时跳过 Windows 盘符前缀（如 C:\video:/media），避免误切盘符冒号
+	searchStart := 0
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+		searchStart = 2
+	}
+	if relIdx := strings.Index(trimmed[searchStart:], ":"); relIdx >= 0 {
+		idx := searchStart + relIdx
+		if idx > 0 {
+			local := strings.TrimSpace(trimmed[:idx])
+			remote := strings.TrimSpace(trimmed[idx+1:])
 			if local != "" && remote != "" {
 				return mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote}, true
 			}

@@ -59,6 +59,7 @@ import {
   type StructuredFilterProfile,
   type TransferDirectoryConf,
 } from './settingsTypes'
+import { resolveMediaServerPathMappings } from './settingsHydrate'
 
 type AccentTone = 'accent' | 'info' | 'ok' | 'warn' | 'neutral'
 
@@ -592,14 +593,7 @@ export function MediaServerCard({
   const enabled = server.enabled !== false
   const host = server.config?.host?.trim()
   const hasSecret = Boolean(server.config?.apikey || server.config?.token || server.config?.password)
-  const rawMappings = server.config?.path_mappings ?? server.path_mappings
-  const mappingCount = Array.isArray(rawMappings)
-    ? rawMappings.length
-    : rawMappings && typeof rawMappings === 'object'
-      ? Object.keys(rawMappings).length
-      : typeof rawMappings === 'string' && rawMappings.trim()
-        ? rawMappings.trim().split(/\r?\n/).filter(Boolean).length
-        : 0
+  const mappingCount = resolveMediaServerPathMappings(server).length
 
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
