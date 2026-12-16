@@ -993,4 +993,72 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(screen.queryByRole('radiogroup', { name: '洗版方式' })).not.toBeInTheDocument()
     expect(screen.getByRole('switch', { name: /洗版自动替旧/ })).toHaveAttribute('aria-checked', 'true')
   })
+
+  it('单卡独立展示搜索中/排队中状态且批量搜索走单请求 POST subscribe/batch-search', async () => {
+    const subs: SubscribeItem[] = [
+      {
+        id: 801,
+        name: '搜寻中剧集A',
+        year: '2025',
+        type: '电视剧',
+        season: 1,
+        state: 'R',
+        total_episode: 12,
+        lack_episode: 4,
+        search_status: 'running',
+      },
+      {
+        id: 802,
+        name: '排队中剧集B',
+        year: '2025',
+        type: '电视剧',
+        season: 1,
+        state: 'R',
+        total_episode: 12,
+        lack_episode: 6,
+        search_status: 'queued',
+      },
+      {
+        id: 803,
+        name: '空闲剧集C',
+        year: '2025',
+        type: '电视剧',
+        season: 1,
+        state: 'R',
+        total_episode: 12,
+        lack_episode: 2,
+      },
+    ]
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return subs
+      if (path === 'subscribe/calendar') return []
+      if (path.startsWith('user/config/')) return []
+      return { success: true, message: '已加入后台搜索队列', data: { sub_id: 803, status: 'queued' } }
+    })
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      success: true,
+      message: '已将 2 项订阅加入后台搜索队列',
+      data: { queued: [802, 803], already_running: [801], already_queued: [], skipped: [] },
+    })
+
+    renderWithProviders(<SubscribePage />)
+
+    // 1. A 显示「搜索中」，B 显示「排队中」，C 无搜索中标且仍可独立触发搜索
+    expect(await screen.findByText('搜寻中剧集A')).toBeInTheDocument()
+    expect(screen.getByText('搜索中')).toBeInTheDocument()
+    expect(screen.getByText('排队中')).toBeInTheDocument()
+
+    // 2. 开启批量模式、全选并点批量「立即搜索」，验证单次 POST subscribe/batch-search 而非 N 个 GET，且无跳过时自动清空选中
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /批量管理/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '全选当前' }))
+    fireEvent.click(screen.getByRole('button', { name: /批量立即搜索/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('subscribe/batch-search', { ids: [801, 802, 803] })
+    })
+    await waitFor(() => {
+      expect(screen.getByText('已选 0 / 3 项')).toBeInTheDocument()
+    })
+  })
 })
