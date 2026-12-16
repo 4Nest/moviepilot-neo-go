@@ -210,8 +210,30 @@ func doBug041Req(t *testing.T, h http.Handler, method, path, token, body string)
 	return rec
 }
 
-func TestBUG041_043_SiteBoundsAndNotFound(t *testing.T) {
-	h, _, adminTok, _ := setupBug041Env(t)
+func TestBUG041_057_RegressionSuite(t *testing.T) {
+	h, database, adminTok, normalTok := setupBug041Env(t)
+
+	t.Run("BUG041_043_SiteBoundsAndNotFound", func(t *testing.T) {
+		testBUG041_043_SiteBoundsAndNotFound(t, h, adminTok)
+	})
+	t.Run("BUG042_046_LoggingTTLAndStrictJSONDecode", func(t *testing.T) {
+		testBUG042_046_LoggingTTLAndStrictJSONDecode(t, h, adminTok)
+	})
+	t.Run("BUG044_045_050_051_052_057_SubscribeGuards", func(t *testing.T) {
+		testBUG044_045_050_051_052_057_SubscribeGuards(t, h, adminTok, normalTok)
+	})
+	t.Run("BUG047_048_NeoWarpXSSAndFilterFailClosed", func(t *testing.T) {
+		testBUG047_048_NeoWarpXSSAndFilterFailClosed(t, h, adminTok)
+	})
+	t.Run("BUG049_053_054_055_EnvWorkflowAndFilter", func(t *testing.T) {
+		testBUG049_053_054_055_EnvWorkflowAndFilter(t, h, adminTok)
+	})
+	t.Run("BUG056_MessageWebUserIsolation", func(t *testing.T) {
+		testBUG056_MessageWebUserIsolation(t, h, database, adminTok, normalTok)
+	})
+}
+
+func testBUG041_043_SiteBoundsAndNotFound(t *testing.T, h http.Handler, adminTok string) {
 
 	// BUG-043: 负数限流/超时拒绝 400
 	rec := doBug041Req(t, h, http.MethodPost, "/api/v1/site", adminTok,
@@ -270,8 +292,7 @@ func TestBUG041_043_SiteBoundsAndNotFound(t *testing.T) {
 	}
 }
 
-func TestBUG042_046_LoggingTTLAndStrictJSONDecode(t *testing.T) {
-	h, _, adminTok, _ := setupBug041Env(t)
+func testBUG042_046_LoggingTTLAndStrictJSONDecode(t *testing.T, h http.Handler, adminTok string) {
 
 	// BUG-042: 负数 ttl_minutes 返回 400
 	rec := doBug041Req(t, h, http.MethodPut, "/api/v1/system/logging/level", adminTok,
@@ -295,8 +316,7 @@ func TestBUG042_046_LoggingTTLAndStrictJSONDecode(t *testing.T) {
 	}
 }
 
-func TestBUG044_045_050_051_052_057_SubscribeGuards(t *testing.T) {
-	h, _, adminTok, normalTok := setupBug041Env(t)
+func testBUG044_045_050_051_052_057_SubscribeGuards(t *testing.T, h http.Handler, adminTok, normalTok string) {
 
 	// BUG-044: 未知 target_storage 返回 400
 	rec := doBug041Req(t, h, http.MethodPost, "/api/v1/subscribe", adminTok,
@@ -406,8 +426,7 @@ func TestBUG044_045_050_051_052_057_SubscribeGuards(t *testing.T) {
 	}
 }
 
-func TestBUG047_048_NeoWarpXSSAndFilterFailClosed(t *testing.T) {
-	h, _, adminTok, _ := setupBug041Env(t)
+func testBUG047_048_NeoWarpXSSAndFilterFailClosed(t *testing.T, h http.Handler, adminTok string) {
 
 	// BUG-047: external_player_url 含引号属性注入必须被 400 拦截
 	rec := doBug041Req(t, h, http.MethodPost, "/api/v1/mediaproxy/config", adminTok,
@@ -435,8 +454,7 @@ func TestBUG047_048_NeoWarpXSSAndFilterFailClosed(t *testing.T) {
 	}
 }
 
-func TestBUG049_053_054_055_EnvWorkflowAndFilter(t *testing.T) {
-	h, _, adminTok, _ := setupBug041Env(t)
+func testBUG049_053_054_055_EnvWorkflowAndFilter(t *testing.T, h http.Handler, adminTok string) {
 
 	// BUG-049: /system/env 小写 movie_rename_format 非法模板不可绕过校验
 	rec := doBug041Req(t, h, http.MethodPost, "/api/v1/system/env", adminTok,
@@ -481,8 +499,7 @@ func TestBUG049_053_054_055_EnvWorkflowAndFilter(t *testing.T) {
 	}
 }
 
-func TestBUG056_MessageWebUserIsolation(t *testing.T) {
-	h, database, adminTok, normalTok := setupBug041Env(t)
+func testBUG056_MessageWebUserIsolation(t *testing.T, h http.Handler, database *db.DB, adminTok, normalTok string) {
 	ctx := context.Background()
 
 	_ = database.InsertMessage(ctx, &db.MessageRow{
