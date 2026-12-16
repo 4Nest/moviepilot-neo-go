@@ -76,7 +76,7 @@ func (p *SmartRenamePlugin) Manifest() pluginsdk.Manifest {
 		StorageNamespace: "SmartRename",
 		Name:             "智能重命名",
 		Version:          "2.0.0",
-		MinCoreVersion:   "1.0.0",
+		MinCoreVersion:   "1.0.2",
 		Description:      "自定义适配多场景重命名：按二级分类与 TMDB ID 覆写重命名模板、字段级分隔符统一、customization 自定义占位符分隔符与正则前后瞻词替换。",
 		Author:           "InfinityPacer (Go port)",
 		AuthorURL:        "https://github.com/InfinityPacer/MoviePilot-Plugins",
@@ -114,7 +114,12 @@ func (p *SmartRenamePlugin) Manifest() pluginsdk.Manifest {
 }
 
 func (p *SmartRenamePlugin) Init(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
-	cfg := ConfigFromMap(req.Config)
+	cfg, cfgErr := ConfigFromMap(req.Config)
+	if cfgErr != nil {
+		cfg = DefaultConfig()
+		cfg.Enabled = false
+		pluginsdk.LogWarn("初始化配置解析失败，已暂缓启用请检查配置字段类型: " + cfgErr.Error())
+	}
 	compiled, err := CompileConfig(cfg)
 	if err != nil {
 		// 配置存在历史非法正则时不阻断插件启动，降级为禁用并记录告警方便用户进 UI 修正
@@ -178,18 +183,23 @@ func (p *SmartRenamePlugin) OnTransferRename(ctx context.Context, req pluginsdk.
 	}
 
 	trace := rules.Apply(req)
-	p.recordHit(ctx, host, req, trace)
+	isPreviewOrDryRun := req.DryRun || strings.EqualFold(strings.TrimSpace(req.Stage), "preview") || strings.EqualFold(strings.TrimSpace(req.Stage), "dry_run")
+	if !isPreviewOrDryRun {
+		p.recordHit(ctx, host, req, trace)
+	}
 
 	if trace.Warning != "" {
-		pluginsdk.LogWarn(trace.Warning, map[string]any{"base": trace.BaseStr})
+		pluginsdk.LogWarn(trace.Warning, map[string]any{"base": trace.BaseStr, "stage": req.Stage})
 	}
 	if !trace.Updated {
 		return pluginsdk.TransferRenameResponse{Updated: false}, nil
 	}
-	pluginsdk.LogInfo(fmt.Sprintf("智能重命名生效：%s -> %s", trace.BaseStr, trace.FinalStr), map[string]any{
-		"template_matched_by": trace.TemplateMatchedBy,
-		"applied_words":       len(trace.AppliedWords),
-	})
+	if !isPreviewOrDryRun {
+		pluginsdk.LogInfo(fmt.Sprintf("智能重命名生效：%s -> %s", trace.BaseStr, trace.FinalStr), map[string]any{
+			"template_matched_by": trace.TemplateMatchedBy,
+			"applied_words":       len(trace.AppliedWords),
+		})
+	}
 	return pluginsdk.TransferRenameResponse{
 		Updated:    true,
 		UpdatedStr: trace.FinalStr,
@@ -250,7 +260,10 @@ func (p *SmartRenamePlugin) handleSaveConfig(ctx context.Context, req *pluginsdk
 	if err := req.DecodeJSON(&rawMap); err != nil {
 		return pluginsdk.Fail("配置 JSON 解析失败: " + err.Error())
 	}
-	nextCfg := ConfigFromMap(rawMap)
+	nextCfg, err := ConfigFromMap(rawMap)
+	if err != nil {
+		return pluginsdk.Fail("配置字段类型无效: " + err.Error())
+	}
 	compiled, err := CompileConfig(nextCfg)
 	if err != nil {
 		return pluginsdk.Fail(err.Error())
@@ -342,10 +355,14 @@ func (p *SmartRenamePlugin) handleSimulate(req *pluginsdk.ActionRequest) *plugin
 	}
 
 	tpl := strings.TrimSpace(body.TemplateString)
-	if tpl == "" {
+	renderStr := strings.TrimSpace(body.RenderStr)
+	// SR-005：拒绝全空沙盒请求（保留“仅 render_str”或“仅 rename_dict”的合法试跑）
+	if tpl == "" && renderStr == "" && len(body.RenameDict) == 0 {
+		return pluginsdk.Fail("沙盒试跑参数不能为空：请至少提供重命名字段或原始渲染字符串")
+	}
+	if tpl == "" && len(body.RenameDict) > 0 {
 		tpl = "{{title}}{% if year %} ({{year}}){% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if season_episode %} - {{season_episode}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if edition %} {{edition}}{% endif %}{% if effect %} {{effect}}{% endif %}{% if videoCodec %} {{videoCodec}}{% endif %}{% if audioCodec %} {{audioCodec}}{% endif %}{% if customization %} [{{customization}}]{% endif %}{{fileExt}}"
 	}
-	renderStr := strings.TrimSpace(body.RenderStr)
 	if renderStr == "" {
 		if r, err := RenderRenameTemplate(tpl, body.RenameDict); err == nil {
 			renderStr = r

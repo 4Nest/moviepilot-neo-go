@@ -103,16 +103,16 @@ func (c Config) Normalize() Config {
 	return out
 }
 
-// ConfigFromMap 从宿主下发的 map[string]any 解析配置（缺省键保留默认值）。
-func ConfigFromMap(raw map[string]any) Config {
+// ConfigFromMap 从宿主下发的 map[string]any 解析配置（缺省键保留默认值，字段类型不匹配时显式返回错误绝不静默重置）。
+func ConfigFromMap(raw map[string]any) (Config, error) {
 	if len(raw) == 0 {
-		return DefaultConfig()
+		return DefaultConfig(), nil
 	}
 	cfg := DefaultConfig()
 	// 仅在显式提供字段时覆写，允许用户主动清空 word_replacements / separator / separator_types
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return cfg
+		return Config{}, err
 	}
 	var patch struct {
 		Enabled          *bool     `json:"enabled"`
@@ -123,7 +123,7 @@ func ConfigFromMap(raw map[string]any) Config {
 		TemplateGroups   *string   `json:"template_groups"`
 	}
 	if err := json.Unmarshal(b, &patch); err != nil {
-		return cfg
+		return Config{}, err
 	}
 	if patch.Enabled != nil {
 		cfg.Enabled = *patch.Enabled
@@ -143,7 +143,7 @@ func ConfigFromMap(raw map[string]any) Config {
 	if patch.TemplateGroups != nil {
 		cfg.TemplateGroups = *patch.TemplateGroups
 	}
-	return cfg.Normalize()
+	return cfg.Normalize(), nil
 }
 
 // ToMap 将 Config 转为标准 map[string]any 便于持久化至宿主配置存储。

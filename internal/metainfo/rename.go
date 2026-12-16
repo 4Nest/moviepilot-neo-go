@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -39,7 +40,9 @@ const (
 
 // RenameContextOptions 控制重命名渲染的平台与安全策略。
 type RenameContextOptions struct {
-	WindowsMode bool // 显式指定 Windows 盘符与冒号清洗策略（默认按 runtime.GOOS）
+	WindowsMode bool   // 显式指定 Windows 盘符与冒号清洗策略（默认按 runtime.GOOS）
+	DryRun      bool   // 预览或试跑模式（不作为真实整理计入插件审计）
+	Stage       string // 调用阶段："preview" | "dry_run" | "execute"
 }
 
 var (
@@ -363,6 +366,17 @@ func ApplyTransferRenameHook(
 		RenameDict:     renameDict,
 		RenderStr:      rendered,
 	}
+	if len(opts) > 0 {
+		in.DryRun = opts[0].DryRun
+		in.Stage = strings.TrimSpace(opts[0].Stage)
+	}
+	if in.Stage == "" {
+		if in.DryRun {
+			in.Stage = "dry_run"
+		} else {
+			in.Stage = "execute"
+		}
+	}
 	if media != nil {
 		in.Category = strings.TrimSpace(media.Category)
 		in.TMDBID = media.TMDBID
@@ -386,6 +400,13 @@ func ApplyTransferRenameHook(
 	}
 	sanitized, err := SanitizeRenderedPath(res.UpdatedStr, baseDir, opts...)
 	if err != nil || strings.TrimSpace(sanitized) == "" {
+		slog.Warn("重命名插件输出路径未通过安全清洗，已回退原渲染路径",
+			"source", res.Source,
+			"stage", in.Stage,
+			"rejected_path", res.UpdatedStr,
+			"fallback_path", rendered,
+			"error", err,
+		)
 		return rendered
 	}
 	return sanitized

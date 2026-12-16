@@ -2326,7 +2326,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if rerr == nil && strings.TrimSpace(rendered) != "" {
-				rendered = metainfo.ApplyTransferRenameHook(runCtx, s.transferRenameHooks(), usedTpl, ctxMap, media, rendered, "")
+				hookStage := "execute"
+				if req.DryRun {
+					hookStage = "dry_run"
+				}
+				rendered = metainfo.ApplyTransferRenameHook(runCtx, s.transferRenameHooks(), usedTpl, ctxMap, media, rendered, "", metainfo.RenameContextOptions{
+					DryRun: req.DryRun,
+					Stage:  hookStage,
+				})
 				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(
 					runCtx, srcPath, mType, media.Category, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
 				)
@@ -3671,7 +3678,10 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
 		} else {
-			out = metainfo.ApplyTransferRenameHook(ctx, s.transferRenameHooks(), tpl, ctxMap, media, out, "")
+			out = metainfo.ApplyTransferRenameHook(ctx, s.transferRenameHooks(), tpl, ctxMap, media, out, "", metainfo.RenameContextOptions{
+				DryRun: true,
+				Stage:  "preview",
+			})
 			if isDir {
 				// 文件夹原地重命名预览：只取标准媒体目录名首段且不附加任何视频文件扩展名或库分类前缀
 				normOut := strings.Trim(strings.ReplaceAll(out, `\`, "/"), "/")

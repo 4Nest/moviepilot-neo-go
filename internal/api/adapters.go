@@ -2845,9 +2845,15 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 		return false, rerr.Error(), nil, rerr
 	}
 	if a.deps.PluginManager != nil {
-		rendered = metainfo.ApplyTransferRenameHook(ctx, a.deps.PluginManager, tpl, ctxMap, media, rendered, "")
+		rendered = metainfo.ApplyTransferRenameHook(ctx, a.deps.PluginManager, tpl, ctxMap, media, rendered, "", metainfo.RenameContextOptions{
+			DryRun: true,
+			Stage:  "preview",
+		})
 	} else if inv, ok := a.deps.PluginHost.(domain.TransferRenameHookInvoker); ok {
-		rendered = metainfo.ApplyTransferRenameHook(ctx, inv, tpl, ctxMap, media, rendered, "")
+		rendered = metainfo.ApplyTransferRenameHook(ctx, inv, tpl, ctxMap, media, rendered, "", metainfo.RenameContextOptions{
+			DryRun: true,
+			Stage:  "preview",
+		})
 	}
 	rendered = filepath.ToSlash(rendered)
 	variant := ""

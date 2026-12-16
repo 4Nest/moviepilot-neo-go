@@ -1321,6 +1321,8 @@ func (m *Manager) InvokeTransferRename(ctx context.Context, in domain.TransferRe
 			Category:       in.Category,
 			TMDBID:         in.TMDBID,
 			MediaType:      in.MediaType,
+			DryRun:         in.DryRun,
+			Stage:          in.Stage,
 		}
 		hCtx, cancel := context.WithTimeout(ctx, m.cfg.HookTimeout)
 		var resp pluginsdk.TransferRenameResponse

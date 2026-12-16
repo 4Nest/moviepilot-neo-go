@@ -143,6 +143,12 @@ var (
 	}
 )
 
+// IsKnownHook 判断指定 Hook 名称是否已被当前核心 SDK 白名单支持。
+func IsKnownHook(hook string) bool {
+	_, ok := knownHooks[strings.TrimSpace(hook)]
+	return ok
+}
+
 func init() {
 	knownPerms = make(map[string]PermissionRiskInfo, len(knownStaticPermRisks))
 	for _, info := range knownStaticPermRisks {

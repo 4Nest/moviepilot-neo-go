@@ -405,6 +405,7 @@ func runPluginPack(args []string, stdout, stderr io.Writer) error {
 		MinCoreVersion: manifest.MinCoreVersion,
 		MaxCoreVersion: manifest.MaxCoreVersion,
 		Permissions:    append([]string(nil), manifest.Permissions...),
+		Hooks:          append([]string(nil), manifest.Hooks...),
 		Requires:       manifest.Requires,
 		Artifacts:      artifacts,
 	}

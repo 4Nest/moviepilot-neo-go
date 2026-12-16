@@ -234,6 +234,8 @@ type TransferRenameHookInput struct {
 	Category       string         `json:"category,omitempty"`
 	TMDBID         int            `json:"tmdb_id,omitempty"`
 	MediaType      string         `json:"media_type,omitempty"`
+	DryRun         bool           `json:"dry_run,omitempty"`
+	Stage          string         `json:"stage,omitempty"` // "preview" | "dry_run" | "execute"
 }
 
 // TransferRenameHookResult 是 transfer.rename 同步链式 Hook 经全部已启用插件叠加后的最终结果。

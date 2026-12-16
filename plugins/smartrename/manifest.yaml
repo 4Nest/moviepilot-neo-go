@@ -4,7 +4,7 @@ id: SmartRename
 storage_namespace: SmartRename
 name: 智能重命名
 version: 2.0.0
-min_core_version: "1.0.0"
+min_core_version: "1.0.2"
 description: 自定义适配多场景重命名（Go 原生移植）：支持按二级分类与 TMDB ID 覆写重命名模板、字段级分隔符统一、customization 自定义占位符分隔符、正则前后瞻词替换及实时重命名沙盒试跑。
 author: InfinityPacer (Go port)
 author_url: https://github.com/InfinityPacer/MoviePilot-Plugins

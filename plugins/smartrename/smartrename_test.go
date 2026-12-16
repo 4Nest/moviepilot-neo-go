@@ -217,3 +217,135 @@ func TestSmartRenamePlugin_ValidationSandboxAndActions(t *testing.T) {
 		t.Fatalf("overview 缺少命中历史记录: %s", string(ovRes.Body))
 	}
 }
+
+func TestSmartRenameBugReportSR001ToSR005(t *testing.T) {
+	ctx := context.Background()
+	p := NewPlugin()
+	if _, err := p.Init(ctx, nil, pluginsdk.InitRequest{PluginID: "SmartRename"}); err != nil {
+		t.Fatalf("Init 失败: %v", err)
+	}
+
+	// SR-001: manifest min_core_version 必须要求 >= 1.0.2（首个内置 transfer.rename 的正式核心）
+	if got := p.Manifest().MinCoreVersion; got != "1.0.2" {
+		t.Fatalf("SR-001: MinCoreVersion 应为 1.0.2，实际=%q", got)
+	}
+
+	// 先保存一份合法且启用的自定义配置
+	saveOK := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/config",
+		Body:   []byte(`{"enabled":true,"separator":".","separator_types":["videoCodec"],"custom_separator":"@","word_replacements":"H265 => x265\n搏击俱乐部 => SR Movie","template_groups":"550:../../escape{{fileExt}}"}`),
+	})
+	var okResp pluginsdk.APIResponse
+	if err := json.Unmarshal(saveOK.Body, &okResp); err != nil || !okResp.Success {
+		t.Fatalf("保存合法配置失败: %s", string(saveOK.Body))
+	}
+
+	// SR-002: 字段类型错误必须返回 success=false，且绝不能静默覆写原配置为默认值
+	badType := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/config",
+		Body:   []byte(`{"separator_types":"not-an-array"}`),
+	})
+	var badTypeResp pluginsdk.APIResponse
+	_ = json.Unmarshal(badType.Body, &badTypeResp)
+	if badTypeResp.Success {
+		t.Fatalf("SR-002: separator_types 类型错误必须拒绝保存，实际=%s", string(badType.Body))
+	}
+	ovAfterBad := p.HandleAction(ctx, &pluginsdk.ActionRequest{Method: http.MethodGet, Action: "/overview"})
+	var ovBadEnv struct {
+		Data struct {
+			Config Config `json:"config"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(ovAfterBad.Body, &ovBadEnv); err != nil {
+		t.Fatal(err)
+	}
+	if !ovBadEnv.Data.Config.Enabled || !strings.Contains(ovBadEnv.Data.Config.WordReplacements, "H265 => x265") {
+		t.Fatalf("SR-002: 非法保存失败后原有配置被破坏: %+v", ovBadEnv.Data.Config)
+	}
+
+	// SR-003A: preview 与 dry_run 应返回改写结果，但不得写入命中历史或递增 stats
+	prevRes, err := p.OnTransferRename(ctx, pluginsdk.TransferRenameRequest{
+		RenderStr: "Movie/Demo.H265.mkv",
+		DryRun:    true,
+		Stage:     "preview",
+	})
+	if err != nil || !prevRes.Updated || prevRes.UpdatedStr != "Movie/Demo.x265.mkv" {
+		t.Fatalf("SR-003A: preview 应正常返回改写结果: %+v err=%v", prevRes, err)
+	}
+	dryRes, err := p.OnTransferRename(ctx, pluginsdk.TransferRenameRequest{
+		RenderStr: "Movie/Demo.H265.mkv",
+		DryRun:    true,
+		Stage:     "dry_run",
+	})
+	if err != nil || !dryRes.Updated {
+		t.Fatalf("SR-003A: dry_run 应正常返回改写结果: %+v err=%v", dryRes, err)
+	}
+
+	// SR-003B: 模板输出含 ".." 路径逃逸时，插件侧主动回退原串且不记录“生效”历史
+	escRes, err := p.OnTransferRename(ctx, pluginsdk.TransferRenameRequest{
+		TemplateString: "{{title}}{{fileExt}}",
+		RenameDict:     map[string]any{"title": "搏击俱乐部", "fileExt": ".mkv"},
+		RenderStr:      "搏击俱乐部 (1999)/搏击俱乐部.mkv",
+		TMDBID:         550,
+		Stage:          "execute",
+	})
+	if err != nil || escRes.Updated {
+		t.Fatalf("SR-003B: 含 .. 路径穿越的输出必须回退原串: %+v err=%v", escRes, err)
+	}
+	var ovEnv struct {
+		Data struct {
+			Stats   RenameStats           `json:"stats"`
+			History []RenameHistoryRecord `json:"history"`
+		} `json:"data"`
+	}
+	ovCheck := p.HandleAction(ctx, &pluginsdk.ActionRequest{Method: http.MethodGet, Action: "/overview"})
+	if err := json.Unmarshal(ovCheck.Body, &ovEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(ovEnv.Data.History) != 0 || ovEnv.Data.Stats.UpdatedCalls != 0 {
+		t.Fatalf("SR-003: preview/dry_run 与被拒绝的越界输出均不得计入真实生效历史: stats=%+v history=%+v", ovEnv.Data.Stats, ovEnv.Data.History)
+	}
+
+	// SR-004: 灾难回溯正则 50ms 超时必须触发 fail-closed 回退并返回明确告警
+	catRes := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/simulate",
+		Body:   []byte(`{"config":{"word_replacements":"(a+)+$ => X"},"template_string":"{{title}}","rename_dict":{"title":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"},"render_str":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"}`),
+	})
+	var catEnv struct {
+		Success bool       `json:"success"`
+		Data    ApplyTrace `json:"data"`
+	}
+	if err := json.Unmarshal(catRes.Body, &catEnv); err != nil || !catEnv.Success {
+		t.Fatalf("SR-004: simulate 调用异常: err=%v body=%s", err, string(catRes.Body))
+	}
+	if catEnv.Data.Updated || catEnv.Data.Warning == "" || len(catEnv.Data.FailedRules) == 0 {
+		t.Fatalf("SR-004: 正则超时必须回退原串且写入 Warning/FailedRules，实际=%+v", catEnv.Data)
+	}
+
+	// SR-005: 空沙盒 {} 返回 success=false；仅提供 render_str 的纯替换试跑继续合法可用
+	emptySim := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/simulate",
+		Body:   []byte(`{}`),
+	})
+	var emptyResp pluginsdk.APIResponse
+	_ = json.Unmarshal(emptySim.Body, &emptyResp)
+	if emptyResp.Success {
+		t.Fatalf("SR-005: 空沙盒请求必须拒绝，实际=%s", string(emptySim.Body))
+	}
+	renderOnly := p.HandleAction(ctx, &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/simulate",
+		Body:   []byte(`{"render_str":"Demo.H265.mkv"}`),
+	})
+	var roEnv struct {
+		Success bool       `json:"success"`
+		Data    ApplyTrace `json:"data"`
+	}
+	if err := json.Unmarshal(renderOnly.Body, &roEnv); err != nil || !roEnv.Success || roEnv.Data.FinalStr != "Demo.x265.mkv" {
+		t.Fatalf("SR-005: 仅提供 render_str 的纯替换试跑应正常工作，实际=%s", string(renderOnly.Body))
+	}
+}

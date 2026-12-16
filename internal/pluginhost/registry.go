@@ -684,6 +684,12 @@ func checkRegistryPluginCompat(rp pluginsdk.RegistryPlugin, coreVersion string) 
 	if rt != "" && rt != pluginsdk.RuntimeBinary {
 		return false, fmt.Sprintf("不支持的 runtime: %s", rp.Runtime)
 	}
+	for _, h := range rp.Hooks {
+		h = strings.TrimSpace(h)
+		if h != "" && !pluginsdk.IsKnownHook(h) {
+			return false, fmt.Sprintf("当前核心版本暂不支持插件声明的 Hook %q，请先升级核心后再安装", h)
+		}
+	}
 	return pluginsdk.IsCoreVersionCompatible(coreVersion, rp.MinCoreVersion, rp.MaxCoreVersion)
 }
 
@@ -742,6 +748,7 @@ func (m *Manager) InspectArchive(ctx context.Context, archivePath, origFilename 
 		MinCoreVersion: manifest.MinCoreVersion,
 		MaxCoreVersion: manifest.MaxCoreVersion,
 		Permissions:    manifest.Permissions,
+		Hooks:          manifest.Hooks,
 		Requires:       manifest.Requires,
 		Artifacts: map[string]pluginsdk.RegistryArtifact{
 			platformKey: {SHA256: sha, Size: size},

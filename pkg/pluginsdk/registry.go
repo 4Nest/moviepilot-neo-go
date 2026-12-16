@@ -36,6 +36,7 @@ type RegistryPlugin struct {
 	MinCoreVersion string                      `json:"min_core_version,omitempty"`
 	MaxCoreVersion string                      `json:"max_core_version,omitempty"`
 	Permissions    []string                    `json:"permissions,omitempty"`
+	Hooks          []string                    `json:"hooks,omitempty"`
 	Requires       RequiresSpec                `json:"requires,omitempty"`
 	Artifacts      map[string]RegistryArtifact `json:"artifacts"` // key: "linux/amd64" | "linux/arm64" | "linux/arm/v7" | "darwin/arm64"
 }

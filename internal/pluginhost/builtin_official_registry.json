@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
   "description": "MoviePilot-Neo-Go 官方认证插件源索引",
-  "updated_at": "2026-12-16T07:13:23Z",
+  "updated_at": "2026-12-16T10:20:49Z",
   "plugins": [
     {
       "id": "DoubanRankPlus",
@@ -213,7 +213,7 @@
       "author_url": "https://github.com/InfinityPacer/MoviePilot-Plugins",
       "icon": "icon.png",
       "label": "文件整理,重命名,正则替换",
-      "min_core_version": "1.0.0",
+      "min_core_version": "1.0.2",
       "permissions": [
         "config:read",
         "config:write",
@@ -221,27 +221,30 @@
         "kv:write",
         "ui:esm"
       ],
+      "hooks": [
+        "transfer.rename"
+      ],
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-darwin-arm64.tar.gz",
-          "sha256": "eb576ff574769b03c016d380ce6a4c31cec9c4747eafd95241bac285d2b9663c",
-          "size": 4130935
+          "sha256": "b1e096a373afc7529809168f74c1049715383f58e26ee31ab852d79c961fe862",
+          "size": 4134313
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-amd64.tar.gz",
-          "sha256": "6047e50c40216accaed44b95f5e73a14a7e85c24d0c055467fe9ef326e13a747",
-          "size": 4419032
+          "sha256": "2f32782d6483f556231c040c79d21f00fa596204491b76a47fe4056663c92001",
+          "size": 4421093
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-armv7.tar.gz",
-          "sha256": "b5c533336d8977c8ff9bae1dfdfb8ad5e3d21d3de80cac1e4dd1c5bf8b075fa4",
-          "size": 4226477
+          "sha256": "d88dc7c5e3b12b474b65c058733dc60abe9d1e669d0959974c71adbf7549bfa7",
+          "size": 4227755
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-arm64.tar.gz",
-          "sha256": "5877d4c9d27ed3ca38999c414868566a57b498544db7415efe6df0a2a86e89d5",
-          "size": 3984074
+          "sha256": "f60a47b1589fdb194a29a703970a627592a342997c85023d8858e1521627a663",
+          "size": 3987674
         }
       }
     },

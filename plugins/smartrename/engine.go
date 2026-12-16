@@ -14,6 +14,7 @@ import (
 const regexMatchTimeout = 50 * time.Millisecond
 
 type compiledReplacementRule struct {
+	LineNo      int
 	RawLine     string
 	Pattern     string
 	Replacement string
@@ -85,6 +86,7 @@ func parseAndCompileReplacements(raw string) ([]compiledReplacementRule, error) 
 		}
 		re.MatchTimeout = regexMatchTimeout
 		out = append(out, compiledReplacementRule{
+			LineNo:      idx + 1,
 			RawLine:     strings.TrimSpace(leftTrim),
 			Pattern:     pat,
 			Replacement: repl,
@@ -131,6 +133,7 @@ type ApplyTrace struct {
 	UsedTemplate      string            `json:"used_template,omitempty"`
 	ChangedFields     map[string]string `json:"changed_fields,omitempty"`
 	AppliedWords      []string          `json:"applied_words,omitempty"`
+	FailedRules       []string          `json:"failed_rules,omitempty"`
 	Warning           string            `json:"warning,omitempty"`
 }
 
@@ -252,9 +255,11 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 	// 4. 正则替换词后处理（始终作用在当前候选串上，支持 Python 风格前后瞻）
 	if len(r.Replacements) > 0 && candidate != "" {
 		var applied []string
+		var failedRules []string
 		for _, rule := range r.Replacements {
 			next, err := rule.Regex.Replace(candidate, rule.Replacement, -1, -1)
 			if err != nil {
+				failedRules = append(failedRules, fmt.Sprintf("第 %d 行替换词(%s)执行失败/超时: %v", rule.LineNo, rule.Pattern, err))
 				continue
 			}
 			if next != candidate {
@@ -265,6 +270,32 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 		if len(applied) > 0 {
 			trace.AppliedWords = applied
 		}
+		// SR-004：任一替换词触发超时或运行期错误时，按 fail-closed 回退至当前插件输入 baseStr 并显式告警
+		if len(failedRules) > 0 {
+			trace.FailedRules = failedRules
+			warnMsg := "替换词执行超时或失败，已安全回退原结果: " + strings.Join(failedRules, "；")
+			if trace.Warning != "" {
+				trace.Warning += "；" + warnMsg
+			} else {
+				trace.Warning = warnMsg
+			}
+			trace.FinalStr = baseStr
+			trace.Updated = false
+			return trace
+		}
+	}
+
+	// SR-003B：拦截含 ".." 路径穿越段的插件输出，防止日志与审计误报“生效”后被宿主清洗拒绝
+	if hasPathTraversalSegment(candidate) {
+		warnMsg := fmt.Sprintf("重命名结果包含非法路径穿越段(%s)，已安全回退原结果", candidate)
+		if trace.Warning != "" {
+			trace.Warning += "；" + warnMsg
+		} else {
+			trace.Warning = warnMsg
+		}
+		trace.FinalStr = baseStr
+		trace.Updated = false
+		return trace
 	}
 
 	trace.FinalStr = candidate
@@ -272,6 +303,19 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 		trace.Updated = true
 	}
 	return trace
+}
+
+func hasPathTraversalSegment(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(p, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if strings.TrimSpace(seg) == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // applyCustomizationSeparator 将 NeoLex 默认以 "."（或空格）拼接的多段 customization 替换为目标分隔符。

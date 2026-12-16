@@ -104,6 +104,8 @@ type TransferRenameRequest struct {
 	Category       string         `json:"category,omitempty"`
 	TMDBID         int            `json:"tmdb_id,omitempty"`
 	MediaType      string         `json:"media_type,omitempty"`
+	DryRun         bool           `json:"dry_run,omitempty"`
+	Stage          string         `json:"stage,omitempty"` // "preview" | "dry_run" | "execute"
 }
 
 // TransferRenameResponse 是同步链式重命名 Hook 的单插件返回结果。
