@@ -164,9 +164,10 @@ func (m *Manager) startPluginEventWorker(mp *managedPlugin) (chan pluginsdk.Plug
 				mp.mu.RLock()
 				rt := mp.runtime
 				state := mp.state
+				enabled := mp.enabled
 				pid := mp.manifest.ID
 				mp.mu.RUnlock()
-				if state != StateRunning || rt == nil || rt.Client() == nil {
+				if state != StateRunning || !enabled || rt == nil || rt.Client() == nil {
 					continue
 				}
 				evCtx, evCancel := context.WithTimeout(ctx, EventDeliveryTimeout)
@@ -193,7 +194,7 @@ func (m *Manager) runningEventPlugins(eventType string) []*managedPlugin {
 	var targets []*managedPlugin
 	for _, mp := range m.plugins {
 		mp.mu.RLock()
-		ok := mp.state == StateRunning && mp.runtime != nil && mp.manifest.SubscribesEvent(eventType)
+		ok := mp.state == StateRunning && mp.enabled && mp.runtime != nil && mp.manifest.SubscribesEvent(eventType)
 		if ok && reqPerm != "" {
 			if !mp.manifest.HasPermission(reqPerm) || mp.grants == nil {
 				ok = false

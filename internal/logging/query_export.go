@@ -32,18 +32,42 @@ var zstdDecoderPool = sync.Pool{
 }
 
 // initDiskAndSeedSeq 在 Manager 启动时单次遍历日志目录：
-// 清理残余临时压缩文件、初始化磁盘字节账本、续压异常残留的轮转文件，并仅通过尾块扫描恢复最大 Seq。
+// 清理残余临时压缩文件、初始化磁盘字节账本、续压异常残留的轮转文件，
+// 并从 seq_state.json、活跃/轮转尾块以及必要时的最新 .jsonl.zst 归档中恢复最大 Seq，确保重启绝不归零。
 func (m *Manager) initDiskAndSeedSeq() {
 	if m.scopesDir == "" {
 		return
 	}
+	stateSeq := m.loadSeqState()
+	maxSeq := stateSeq
+
 	entries, err := os.ReadDir(m.scopesDir)
 	if err != nil {
+		if maxSeq > m.nextSeq.Load() {
+			m.nextSeq.Store(maxSeq)
+		}
+		if stateSeq > 0 {
+			m.persistedSeq.Store(stateSeq)
+		}
 		return
 	}
 
-	var maxSeq int64
 	var pendingRotates []*archiveFileMeta
+	activeSeqByScope := make(map[string]int64, 16)
+	latestArchiveByScope := make(map[string]*archiveFileMeta, 16)
+
+	isNewerArchive := func(cand, cur *archiveFileMeta) bool {
+		if cur == nil {
+			return true
+		}
+		if cand.orderKey != "" && cur.orderKey != "" && cand.orderKey != cur.orderKey {
+			return cand.orderKey > cur.orderKey
+		}
+		if !cand.modTime.Equal(cur.modTime) {
+			return cand.modTime.After(cur.modTime)
+		}
+		return cand.path > cur.path
+	}
 
 	m.diskMu.Lock()
 	for _, e := range entries {
@@ -72,13 +96,23 @@ func (m *Manager) initDiskAndSeedSeq() {
 		switch kind {
 		case logFileActive:
 			actC.Add(sz)
-			if seq := seedSeqFromFileTail(fp, seedTailChunkSize); seq > maxSeq {
-				maxSeq = seq
+			if seq := seedSeqFromFileTail(fp, seedTailChunkSize); seq > 0 {
+				if seq > activeSeqByScope[scope] {
+					activeSeqByScope[scope] = seq
+				}
+				if seq > maxSeq {
+					maxSeq = seq
+				}
 			}
 		case logFileRotating:
 			archC.Add(sz)
-			if seq := seedSeqFromFileTail(fp, seedTailChunkSize); seq > maxSeq {
-				maxSeq = seq
+			if seq := seedSeqFromFileTail(fp, seedTailChunkSize); seq > 0 {
+				if seq > activeSeqByScope[scope] {
+					activeSeqByScope[scope] = seq
+				}
+				if seq > maxSeq {
+					maxSeq = seq
+				}
 			}
 			meta := &archiveFileMeta{
 				path:     fp,
@@ -92,7 +126,7 @@ func (m *Manager) initDiskAndSeedSeq() {
 			pendingRotates = append(pendingRotates, meta)
 		case logFileArchive:
 			archC.Add(sz)
-			m.archives[fp] = &archiveFileMeta{
+			meta := &archiveFileMeta{
 				path:     fp,
 				scope:    scope,
 				kind:     logFileArchive,
@@ -100,12 +134,33 @@ func (m *Manager) initDiskAndSeedSeq() {
 				size:     sz,
 				modTime:  info.ModTime(),
 			}
+			m.archives[fp] = meta
+			if isNewerArchive(meta, latestArchiveByScope[scope]) {
+				latestArchiveByScope[scope] = meta
+			}
 		}
 	}
 	m.diskMu.Unlock()
 
+	// 若某板块活跃/轮转文件为空（例如刚轮转截断完）或无 seq_state.json，回退解码其最新 .jsonl.zst 归档恢复最大 Seq
+	for sc, meta := range latestArchiveByScope {
+		if activeSeqByScope[sc] > 0 && stateSeq > 0 {
+			continue
+		}
+		minSeq, aMaxSeq, minTsMs, maxTsMs := seedMetaFromZstArchive(meta.path)
+		if aMaxSeq > 0 {
+			m.updateArchiveMeta(meta.path, minSeq, aMaxSeq, minTsMs, maxTsMs)
+			if aMaxSeq > maxSeq {
+				maxSeq = aMaxSeq
+			}
+		}
+	}
+
 	if maxSeq > m.nextSeq.Load() {
 		m.nextSeq.Store(maxSeq)
+	}
+	if stateSeq > 0 {
+		m.persistedSeq.Store(stateSeq)
 	}
 
 	// 启动自愈：将上次崩溃尚未压缩完成的 .rotating.jsonl 异步压为 .jsonl.zst
@@ -115,6 +170,55 @@ func (m *Manager) initDiskAndSeedSeq() {
 		m.rotateWg.Add(1)
 		go m.compressRotatedArchiveAsync(meta.scope, meta.path, zstPath, meta.orderKey, meta.size, 0, 0, 0, 0, false)
 	}
+}
+
+// seedMetaFromZstArchive 轻量流式扫描单个 .jsonl.zst 归档提取最小/最大 Seq 与时间戳（不计入查询解码指标）。
+func seedMetaFromZstArchive(path string) (minSeq, maxSeq, minTsMs, maxTsMs int64) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, 0, 0
+	}
+	defer f.Close()
+
+	dec := acquireZstdDecoder(f)
+	if dec == nil {
+		return 0, 0, 0, 0
+	}
+	defer releaseZstdDecoder(dec)
+
+	scanner := bufio.NewScanner(dec)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		seq, tsMs, ok := extractRecordSeqAndTs(line)
+		if !ok {
+			var rec domain.LogRecord
+			if json.Unmarshal(line, &rec) != nil {
+				continue
+			}
+			seq, tsMs = rec.Seq, rec.TimestampMs
+		}
+		if seq > 0 {
+			if minSeq == 0 || seq < minSeq {
+				minSeq = seq
+			}
+			if seq > maxSeq {
+				maxSeq = seq
+			}
+		}
+		if tsMs > 0 {
+			if minTsMs == 0 || tsMs < minTsMs {
+				minTsMs = tsMs
+			}
+			if tsMs > maxTsMs {
+				maxTsMs = tsMs
+			}
+		}
+	}
+	return minSeq, maxSeq, minTsMs, maxTsMs
 }
 
 // DiskUsage 统计日志目录（活跃 .jsonl + 归档 .jsonl.zst）的总磁盘占用与各板块分项占用。
@@ -256,12 +360,19 @@ func matchField(fields map[string]any, key, want string) bool {
 	return strings.EqualFold(fmt.Sprint(v), want)
 }
 
-// QueryResult 表示倒序游标分页查询结果。
+// QueryOptions 封装支持复合倒序游标 (BeforeTsMs, BeforeSeq) 的结构化查询参数。
+type QueryOptions struct {
+	domain.LogQueryParams
+	BeforeTsMs int64 `json:"before_ts_ms,omitempty"`
+}
+
+// QueryResult 表示倒序游标分页查询结果（提供复合游标 NextCursorTsMs + NextCursor 防止时钟倒挂跳页）。
 type QueryResult struct {
-	Items      []domain.LogRecord `json:"items"`
-	HasMore    bool               `json:"has_more"`
-	NextCursor int64              `json:"next_cursor,omitempty"`
-	Scope      string             `json:"scope"`
+	Items          []domain.LogRecord `json:"items"`
+	HasMore        bool               `json:"has_more"`
+	NextCursor     int64              `json:"next_cursor,omitempty"`
+	NextCursorTsMs int64              `json:"next_cursor_ts_ms,omitempty"`
+	Scope          string             `json:"scope"`
 }
 
 type recDedupKey struct {
@@ -281,8 +392,34 @@ type scopeDiskFile struct {
 	hasMeta  bool
 }
 
-// Query 按板块与结构化字段执行倒序毫秒游标分页查询（优先内存环缓冲，不足时结合逆向尾读与严格早停回溯活跃及 .zst 归档）。
+// beforeCursorMatches 严格判定记录 (tsMs, seq) 是否早于复合游标 (beforeTsMs, beforeSeq)。
+func beforeCursorMatches(recTsMs, recSeq, beforeTsMs, beforeSeq int64) bool {
+	if beforeTsMs > 0 {
+		if recTsMs < beforeTsMs {
+			return true
+		}
+		if recTsMs > beforeTsMs {
+			return false
+		}
+		if beforeSeq > 0 {
+			return recSeq < beforeSeq
+		}
+		return false
+	}
+	if beforeSeq > 0 {
+		return recSeq < beforeSeq
+	}
+	return true
+}
+
+// Query 按板块与结构化字段执行倒序毫秒游标分页查询（兼容旧版仅传 BeforeSeq 客户端，自动解析锚点时间戳防止时钟倒挂跳过记录）。
 func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
+	return m.QueryWithCursor(QueryOptions{LogQueryParams: params})
+}
+
+// QueryWithCursor 使用复合游标 (BeforeTsMs, BeforeSeq) 执行倒序分页查询（优先内存环缓冲，不足时结合逆向尾读与严格早停回溯活跃及 .zst 归档）。
+func (m *Manager) QueryWithCursor(opts QueryOptions) (QueryResult, error) {
+	params := opts.LogQueryParams
 	normScope, err := NormalizeScope(params.Scope)
 	if err != nil {
 		return QueryResult{}, err
@@ -298,6 +435,79 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 	ring := m.getOrCreateRing(normScope)
 	memDesc := ring.snapshotDesc()
 
+	beforeTsMs := opts.BeforeTsMs
+	beforeSeq := params.BeforeSeq
+
+	var diskFiles []scopeDiskFile
+	diskFilesLoaded := false
+	loadDiskFiles := func() []scopeDiskFile {
+		if !diskFilesLoaded && m.scopesDir != "" {
+			_ = m.Flush()
+			diskFiles = m.listScopeDiskFilesNewestFirst(normScope)
+			diskFilesLoaded = true
+		}
+		return diskFiles
+	}
+
+	// 兼容仅传 BeforeSeq（BeforeTsMs == 0）的旧客户端：先解析锚点记录时间戳升级为复合游标，
+	// 避免时钟回拨或并发倒挂导致跳过所有更早记录；同次查询内缓存命中的归档记录避免二次解压。
+	var anchorCachedPath string
+	var anchorCachedRecs []domain.LogRecord
+	var anchorCachedMeta [4]int64 // minSeq, maxSeq, minTsMs, maxTsMs
+	if beforeSeq > 0 && beforeTsMs <= 0 {
+		for _, rec := range memDesc {
+			if rec.Seq == beforeSeq && rec.TimestampMs > 0 {
+				beforeTsMs = rec.TimestampMs
+				break
+			}
+		}
+		if beforeTsMs <= 0 && m.scopesDir != "" {
+			files := loadDiskFiles()
+			for _, df := range files {
+				if df.hasMeta && (df.maxSeq < beforeSeq || df.minSeq > beforeSeq) {
+					continue
+				}
+				if df.kind == logFileArchive {
+					var buf []domain.LogRecord
+					var foundTs int64
+					minS, maxS, minT, maxT := m.scanArchiveLines(df.path, false, nil, nil, func(rec domain.LogRecord) {
+						if rec.Seq == beforeSeq && rec.TimestampMs > 0 {
+							foundTs = rec.TimestampMs
+						}
+						buf = append(buf, rec)
+					})
+					if foundTs > 0 {
+						beforeTsMs = foundTs
+						anchorCachedPath = df.path
+						anchorCachedRecs = buf
+						anchorCachedMeta = [4]int64{minS, maxS, minT, maxT}
+						break
+					}
+				} else {
+					var foundTs int64
+					_ = readJSONLReverse(df.path, reverseChunkSize, func(line []byte) bool {
+						seq, tsMs, ok := extractRecordSeqAndTs(line)
+						if !ok {
+							var rec domain.LogRecord
+							if json.Unmarshal(line, &rec) == nil {
+								seq, tsMs = rec.Seq, rec.TimestampMs
+							}
+						}
+						if seq == beforeSeq && tsMs > 0 {
+							foundTs = tsMs
+							return false
+						}
+						return true
+					})
+					if foundTs > 0 {
+						beforeTsMs = foundTs
+						break
+					}
+				}
+			}
+		}
+	}
+
 	seenKey := make(map[recDedupKey]bool, limit+16)
 	results := make([]domain.LogRecord, 0, limit+1)
 
@@ -306,7 +516,7 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 		if seenKey[dk] {
 			return
 		}
-		if params.BeforeSeq > 0 && rec.Seq >= params.BeforeSeq {
+		if !beforeCursorMatches(rec.TimestampMs, rec.Seq, beforeTsMs, beforeSeq) {
 			return
 		}
 		if params.AfterSeq > 0 && rec.Seq <= params.AfterSeq {
@@ -339,17 +549,18 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 	}
 
 	if !full && !skipDiskForAfterSeq && m.scopesDir != "" {
-		// 读磁盘前先刷出缓冲区，确保刚写入未满 32KB 的日志立即可见
-		_ = m.Flush()
-
-		diskFiles := m.listScopeDiskFilesNewestFirst(normScope)
-		for idx, df := range diskFiles {
+		files := loadDiskFiles()
+		for idx, df := range files {
 			// 基于归档文件元数据做严格早停与新文件跳过，避免无效解压历史 .zst
 			if df.hasMeta {
 				if params.AfterSeq > 0 && df.maxSeq > 0 && df.maxSeq <= params.AfterSeq {
 					break
 				}
-				if params.BeforeSeq > 0 && df.minSeq > 0 && df.minSeq >= params.BeforeSeq {
+				if beforeTsMs > 0 {
+					if df.minTsMs > 0 && (df.minTsMs > beforeTsMs || (df.minTsMs == beforeTsMs && beforeSeq > 0 && df.minSeq >= beforeSeq)) {
+						continue
+					}
+				} else if beforeSeq > 0 && df.minSeq > 0 && df.minSeq >= beforeSeq {
 					continue
 				}
 				if len(results) > limit {
@@ -365,13 +576,24 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 			var stoppedEarly bool
 
 			if df.kind == logFileArchive {
-				var recs []domain.LogRecord
-				recs, fileMinSeq, fileMaxSeq, fileMinTsMs, _, leAfterSeqCount = m.readArchiveFilteredDesc(df.path, params, limit+1, seenKey)
-				for _, rec := range recs {
-					tryAdd(rec)
+				if anchorCachedPath != "" && df.path == anchorCachedPath {
+					fileMinSeq, fileMaxSeq, fileMinTsMs = anchorCachedMeta[0], anchorCachedMeta[1], anchorCachedMeta[2]
+					for _, rec := range anchorCachedRecs {
+						if params.AfterSeq > 0 && rec.Seq <= params.AfterSeq {
+							leAfterSeqCount++
+							continue
+						}
+						tryAdd(rec)
+					}
+				} else {
+					var recs []domain.LogRecord
+					recs, fileMinSeq, fileMaxSeq, fileMinTsMs, _, leAfterSeqCount = m.readArchiveFilteredDesc(df.path, params, beforeTsMs, beforeSeq, limit+1, seenKey)
+					for _, rec := range recs {
+						tryAdd(rec)
+					}
 				}
 			} else {
-				fileMinSeq, fileMaxSeq, fileMinTsMs, leAfterSeqCount, stoppedEarly = m.readPlainFileReverseFiltered(df.path, params, limit, seenKey, &results, tryAdd)
+				fileMinSeq, fileMaxSeq, fileMinTsMs, leAfterSeqCount, stoppedEarly = m.readPlainFileReverseFiltered(df.path, params, beforeTsMs, beforeSeq, limit, seenKey, &results, tryAdd)
 			}
 
 			// 基于刚扫出的文件边界严格早停更旧的 .zst 归档
@@ -389,8 +611,8 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 				if stoppedEarly {
 					break
 				}
-				if idx+1 < len(diskFiles) {
-					nextDf := diskFiles[idx+1]
+				if idx+1 < len(files) {
+					nextDf := files[idx+1]
 					cutoffTs, _ := nthCutoffTsAndSeq(results, limit)
 					if nextDf.hasMeta && nextDf.maxTsMs > 0 && nextDf.maxTsMs < cutoffTs {
 						break
@@ -417,15 +639,18 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 		hasMore = true
 		results = results[:limit]
 	}
-	var nextCursor int64
+	var nextCursor, nextCursorTsMs int64
 	if len(results) > 0 {
-		nextCursor = results[len(results)-1].Seq
+		last := results[len(results)-1]
+		nextCursor = last.Seq
+		nextCursorTsMs = last.TimestampMs
 	}
 	return QueryResult{
-		Items:      results,
-		HasMore:    hasMore,
-		NextCursor: nextCursor,
-		Scope:      normScope,
+		Items:          results,
+		HasMore:        hasMore,
+		NextCursor:     nextCursor,
+		NextCursorTsMs: nextCursorTsMs,
+		Scope:          normScope,
 	}, nil
 }
 
@@ -745,7 +970,11 @@ func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 				}
 				dec := acquireZstdDecoder(f)
 				if dec != nil {
-					_, _ = io.Copy(ze, io.LimitReader(dec, maxBytesPerEntry))
+					if cerr := copyStreamAlignedJSONL(ze, dec, maxBytesPerEntry); cerr != nil {
+						releaseZstdDecoder(dec)
+						_ = f.Close()
+						return cerr
+					}
 					releaseZstdDecoder(dec)
 				}
 				_ = f.Close()
@@ -764,14 +993,124 @@ func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 				}
 				f, err := os.Open(fp)
 				if err == nil {
-					if st, serr := f.Stat(); serr == nil && st.Size() > maxBytesPerEntry {
-						// 超大活跃文件保留尾部最新 4MB，防止诊断包体积失控
-						_, _ = f.Seek(st.Size()-maxBytesPerEntry, io.SeekStart)
-					}
-					_, _ = io.Copy(ze, io.LimitReader(f, maxBytesPerEntry))
+					cerr := copyFileTailAlignedJSONL(ze, f, maxBytesPerEntry)
 					_ = f.Close()
+					if cerr != nil {
+						return cerr
+					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// copyFileTailAlignedJSONL 从文件尾部按严格换行边界复制最多 maxBytes 字节完整 JSONL 行，
+// 避免在行中截断导致导出的首行或尾行出现损坏 JSON。
+func copyFileTailAlignedJSONL(dst io.Writer, f *os.File, maxBytes int64) error {
+	st, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	size := st.Size()
+	if size <= 0 {
+		return nil
+	}
+	if size <= maxBytes {
+		return copyStreamAlignedJSONL(dst, f, maxBytes)
+	}
+
+	// 多回退 1 字节探测截断点前一个字符是否为 '\n'，避免恰好对齐行首时误丢第一行
+	start := size - maxBytes
+	probeStart := start - 1
+	if _, err := f.Seek(probeStart, io.SeekStart); err != nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || len(raw) <= 1 {
+		return nil
+	}
+	var payload []byte
+	if raw[0] == '\n' {
+		payload = raw[1:]
+	} else {
+		payload = raw[1:]
+		firstNL := bytes.IndexByte(payload, '\n')
+		if firstNL < 0 {
+			// 整个 4MiB 窗口内不存在换行符（单行超大），绝不输出残缺半行
+			return nil
+		}
+		payload = payload[firstNL+1:]
+	}
+
+	// 确保末尾不残留未闭合半行
+	lastNL := bytes.LastIndexByte(payload, '\n')
+	if lastNL >= 0 {
+		tail := bytes.TrimSpace(payload[lastNL+1:])
+		if len(tail) > 0 && json.Valid(tail) {
+			if _, err := dst.Write(payload[:lastNL+1]); err != nil {
+				return err
+			}
+			if _, err := dst.Write(tail); err != nil {
+				return err
+			}
+			_, err := dst.Write([]byte{'\n'})
+			return err
+		}
+		payload = payload[:lastNL+1]
+	} else {
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			return nil
+		}
+		if _, err := dst.Write(trimmed); err != nil {
+			return err
+		}
+		_, err := dst.Write([]byte{'\n'})
+		return err
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	_, err = dst.Write(payload)
+	return err
+}
+
+// copyStreamAlignedJSONL 按完整行边界从流式 JSONL（如解压后的 .zst）复制最多 maxBytes 字节，保证每行皆为合法完整 JSONL。
+func copyStreamAlignedJSONL(dst io.Writer, r io.Reader, maxBytes int64) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var written int64
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			hasNL := line[len(line)-1] == '\n'
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				if !hasNL && !json.Valid(trimmed) {
+					// 丢弃文件尾未落盘完整的残缺 JSON 行
+					if err != nil {
+						break
+					}
+					continue
+				}
+				need := int64(len(trimmed) + 1)
+				if written+need > maxBytes {
+					break
+				}
+				if _, werr := dst.Write(trimmed); werr != nil {
+					return werr
+				}
+				if _, werr := dst.Write([]byte{'\n'}); werr != nil {
+					return werr
+				}
+				written += need
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil
 		}
 	}
 	return nil
@@ -905,9 +1244,14 @@ func (m *Manager) listScopeDiskFilesNewestFirst(scope string) []scopeDiskFile {
 		if (list[i].kind == logFileRotating) != (list[j].kind == logFileRotating) {
 			return list[i].kind == logFileRotating
 		}
-		// 3. 若双方均有精确 maxSeq，优先按 maxSeq 降序
-		if list[i].hasMeta && list[j].hasMeta && list[i].maxSeq != list[j].maxSeq {
-			return list[i].maxSeq > list[j].maxSeq
+		// 3. 若双方均有精确 maxTsMs/maxSeq，优先按 maxTsMs 降序（同毫秒按 maxSeq 降序），对齐时间倒序早停语义
+		if list[i].hasMeta && list[j].hasMeta {
+			if list[i].maxTsMs != list[j].maxTsMs {
+				return list[i].maxTsMs > list[j].maxTsMs
+			}
+			if list[i].maxSeq != list[j].maxSeq {
+				return list[i].maxSeq > list[j].maxSeq
+			}
 		}
 		// 4. 若有确定性时间戳_序号排序键，按 orderKey 降序
 		if list[i].orderKey != "" && list[j].orderKey != "" && list[i].orderKey != list[j].orderKey {
@@ -1076,6 +1420,7 @@ func seedSeqFromFileTail(path string, chunkSize int64) int64 {
 func (m *Manager) readPlainFileReverseFiltered(
 	path string,
 	params domain.LogQueryParams,
+	beforeTsMs, beforeSeq int64,
 	limit int,
 	seenKey map[recDedupKey]bool,
 	results *[]domain.LogRecord,
@@ -1108,7 +1453,7 @@ func (m *Manager) readPlainFileReverseFiltered(
 				}
 				return true
 			}
-			if params.BeforeSeq > 0 && seq >= params.BeforeSeq {
+			if !beforeCursorMatches(tsMs, seq, beforeTsMs, beforeSeq) {
 				return true
 			}
 		}
@@ -1277,6 +1622,7 @@ func (m *Manager) scanArchiveLines(
 func (m *Manager) readArchiveFilteredDesc(
 	path string,
 	params domain.LogQueryParams,
+	beforeTsMs, beforeSeq int64,
 	needCount int,
 	seenKey map[recDedupKey]bool,
 ) (recs []domain.LogRecord, minSeq, maxSeq, minTsMs, maxTsMs int64, leAfterSeqCount int) {
@@ -1293,12 +1639,12 @@ func (m *Manager) readArchiveFilteredDesc(
 		path,
 		canTracePrecheck,
 		traceBytes,
-		func(seq, _ int64, _ bool) bool {
+		func(seq, tsMs int64, _ bool) bool {
 			if params.AfterSeq > 0 && seq <= params.AfterSeq {
 				leAfterSeqCount++
 				return false
 			}
-			if params.BeforeSeq > 0 && seq >= params.BeforeSeq {
+			if !beforeCursorMatches(tsMs, seq, beforeTsMs, beforeSeq) {
 				return false
 			}
 			return true

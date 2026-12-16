@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -206,8 +207,9 @@ func parseScopeFileName(name string) (scope string, kind logFileKind, orderKey s
 }
 
 type levelEvent struct {
-	tsMs int64
-	seq  int64
+	tsMs  int64
+	seq   int64
+	scope string
 }
 
 type scopeRing struct {
@@ -238,7 +240,7 @@ func (r *scopeRing) push(rec domain.LogRecord) {
 		r.size++
 	}
 	cutoff := rec.TimestampMs - int64(time.Hour/time.Millisecond)
-	ev := levelEvent{tsMs: rec.TimestampMs, seq: rec.Seq}
+	ev := levelEvent{tsMs: rec.TimestampMs, seq: rec.Seq, scope: rec.Scope}
 	switch rec.Level {
 	case "WARN":
 		r.warnEv = appendPruned(r.warnEv, ev, cutoff)
@@ -316,6 +318,51 @@ func (r *scopeRing) clearAndCollectSeqs() []int64 {
 	r.warnEv = nil
 	r.errorEv = nil
 	return seqs
+}
+
+// removeByOriginScope 从镜像环（如 all / system / plugin）中精准移除源自 originScope 的记录与 1h 告警计数，
+// 完整保留其他板块记录与相对顺序。
+func (r *scopeRing) removeByOriginScope(originScope string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.size == 0 && len(r.warnEv) == 0 && len(r.errorEv) == 0 {
+		return 0
+	}
+	kept := make([]domain.LogRecord, 0, r.size)
+	removed := 0
+	for i := 0; i < r.size; i++ {
+		pos := (r.head + i) % r.cap
+		rec := r.items[pos]
+		r.items[pos] = domain.LogRecord{}
+		if rec.Scope == originScope {
+			removed++
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	copy(r.items, kept)
+	r.head = 0
+	r.size = len(kept)
+
+	if len(r.warnEv) > 0 {
+		w := r.warnEv[:0]
+		for _, ev := range r.warnEv {
+			if ev.scope != originScope {
+				w = append(w, ev)
+			}
+		}
+		r.warnEv = w
+	}
+	if len(r.errorEv) > 0 {
+		e := r.errorEv[:0]
+		for _, ev := range r.errorEv {
+			if ev.scope != originScope {
+				e = append(e, ev)
+			}
+		}
+		r.errorEv = e
+	}
+	return removed
 }
 
 type scopeFileWriter struct {
@@ -522,7 +569,11 @@ type Manager struct {
 	scopesDir      string
 	defaultLevel   slog.Level
 	rotateMaxBytes atomic.Int64
+	seqMu          sync.Mutex
+	lastSeqTsMs    int64
 	nextSeq        atomic.Int64
+	persistedSeq   atomic.Int64
+	seqStateMu     sync.Mutex
 	nextSubID      atomic.Uint64
 	nextRotSeq     atomic.Uint64
 	closed         atomic.Bool
@@ -675,6 +726,7 @@ func (m *Manager) Flush() error {
 		}
 		w.mu.Unlock()
 	}
+	m.saveSeqState()
 	return errors.Join(errs...)
 }
 
@@ -759,6 +811,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	}
 	m.subMu.Unlock()
 
+	m.saveSeqState()
 	return errors.Join(errs...)
 }
 
@@ -1044,7 +1097,21 @@ func (m *Manager) flushExpiredBursts(forceAll bool) {
 }
 
 func (m *Manager) dispatchRecord(rec domain.LogRecord) {
+	// 锁内原子对齐 TimestampMs 与 Seq，避免高并发或时钟微小回拨导致时间戳与序列号倒挂
+	m.seqMu.Lock()
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	if nowMs < m.lastSeqTsMs {
+		nowMs = m.lastSeqTsMs
+		rec.TimestampMs = nowMs
+		rec.Timestamp = time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
+	} else {
+		m.lastSeqTsMs = nowMs
+		rec.TimestampMs = nowMs
+		rec.Timestamp = now.Format(time.RFC3339Nano)
+	}
 	rec.Seq = m.nextSeq.Add(1)
+	m.seqMu.Unlock()
 
 	// 写入轻量 Trace 环形索引（仅记录原始归属板块，查询时避开庞大的 all 镜像文件）
 	if rec.TraceID != "" {
@@ -1323,7 +1390,12 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 	}
 	m.burstMu.Unlock()
 
-	// 2. 清空内存环形缓冲及 1h WARN/ERROR 滑动计数
+	// 2. 清空内存环形缓冲及 1h WARN/ERROR 滑动计数（单板块清空时同步级联清理 all/system/plugin 镜像环）
+	var mirrorScopes []string
+	if !clearAll {
+		mirrorScopes = m.mirrorScopesFor(normScope)
+	}
+
 	var cleared int
 	if clearAll {
 		m.ringsMu.RLock()
@@ -1343,21 +1415,33 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 	} else {
 		m.ringsMu.RLock()
 		r, ok := m.rings[normScope]
+		mirrorRings := make([]*scopeRing, 0, len(mirrorScopes))
+		for _, ms := range mirrorScopes {
+			if mr, exists := m.rings[ms]; exists {
+				mirrorRings = append(mirrorRings, mr)
+			}
+		}
 		m.ringsMu.RUnlock()
 		if ok {
 			cleared = len(r.clearAndCollectSeqs())
+		}
+		for _, mr := range mirrorRings {
+			mr.removeByOriginScope(normScope)
 		}
 	}
 
 	// 3. 同步清理轻量 Trace 环形索引
 	m.traceIdx.clearScope(normScope)
 
-	// 4. 关闭并移除对应 writer 句柄，等待异步轮转压缩完成后删除对应文件与磁盘账本
+	// 4. 关闭并移除对应 writer 句柄，等待异步轮转压缩完成后删除目标板块文件并级联清理镜像磁盘文件
 	m.filesMu.Lock()
 	defer m.filesMu.Unlock()
 
-	closeWriter := func(k string, w *scopeFileWriter) {
+	closeWriter := func(k string, w *scopeFileWriter, flushBeforeClose bool) {
 		w.mu.Lock()
+		if flushBeforeClose && w.file != nil && w.buf != nil && w.buf.Buffered() > 0 {
+			_ = w.buf.Flush()
+		}
 		if w.file != nil {
 			_ = w.file.Close()
 			w.file = nil
@@ -1366,7 +1450,7 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 		w.written = 0
 		w.minSeq, w.maxSeq, w.minTsMs, w.maxTsMs = 0, 0, 0, 0
 		w.dirtyHistory = false
-		if w.activeCounter != nil {
+		if !flushBeforeClose && w.activeCounter != nil {
 			w.activeCounter.Store(0)
 		}
 		w.mu.Unlock()
@@ -1375,16 +1459,28 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 
 	if clearAll {
 		for k, w := range m.files {
-			closeWriter(k, w)
+			closeWriter(k, w, false)
 		}
-	} else if w, ok := m.files[normScope]; ok {
-		closeWriter(normScope, w)
+	} else {
+		if w, ok := m.files[normScope]; ok {
+			closeWriter(normScope, w, false)
+		}
+		// 镜像板块需先刷出其他板块的缓冲日志再关闭，供下方按原 Scope 精准过滤
+		for _, ms := range mirrorScopes {
+			if w, ok := m.files[ms]; ok {
+				closeWriter(ms, w, true)
+			}
+		}
 	}
 
-	// 等待正在后台进行的异步压缩结束，彻底消除删除文件与后台压缩间的竞态
+	// 等待正在后台进行的异步压缩结束，彻底消除删除/重写文件与后台压缩间的竞态
 	m.rotateWg.Wait()
 
 	var errs []error
+	mirrorSet := make(map[string]bool, len(mirrorScopes))
+	for _, ms := range mirrorScopes {
+		mirrorSet[ms] = true
+	}
 	if m.scopesDir != "" {
 		entries, rerr := os.ReadDir(m.scopesDir)
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
@@ -1399,9 +1495,20 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 				if !parsed {
 					continue
 				}
+				fp := filepath.Join(m.scopesDir, name)
 				if clearAll || (fileScope == normScope && (kind == logFileActive || kind == logFileRotating || kind == logFileArchive || kind == logFileArchiveTmp)) {
-					if rmErr := os.Remove(filepath.Join(m.scopesDir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					if rmErr := os.Remove(fp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 						errs = append(errs, rmErr)
+					}
+					continue
+				}
+				if !clearAll && mirrorSet[fileScope] {
+					if kind == logFileArchiveTmp {
+						_ = os.Remove(fp)
+						continue
+					}
+					if ferr := m.filterMirrorDiskFileLocked(fp, fileScope, kind, normScope); ferr != nil {
+						errs = append(errs, ferr)
 					}
 				}
 			}
@@ -1429,12 +1536,329 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 	}
 	m.diskMu.Unlock()
 
-	if m.ackUntil(normScope) == (ackWatermark{}) {
-		// 仅确保触发确认位点并清空红黄告警计数（保留日志内容）
+	if !clearAll && len(mirrorScopes) > 0 && m.scopesDir != "" {
+		m.reconcileScopeDiskCounters(mirrorScopes)
 	}
-	_ = clearAll
+
 	m.markAcked(normScope)
+	m.saveSeqState()
 	return cleared, errors.Join(errs...)
+}
+
+// mirrorScopesFor 返回 normScope 的日志可能被镜像写入的目标板块集合（用于单板块级联清理）。
+func (m *Manager) mirrorScopesFor(normScope string) []string {
+	if normScope == domain.ScopeAll {
+		return nil
+	}
+	out := []string{domain.ScopeAll}
+	isPlugin := normScope == domain.ScopePlugin || strings.HasPrefix(normScope, "plugin:")
+	if strings.HasPrefix(normScope, "plugin:") {
+		out = append(out, domain.ScopePlugin)
+	}
+	if !isPlugin && normScope != domain.ScopeSystem {
+		out = append(out, domain.ScopeSystem)
+	}
+	return out
+}
+
+func lineHasOriginScope(line []byte, scopeNeedle []byte, originScope string) bool {
+	if !bytes.Contains(line, scopeNeedle) {
+		return false
+	}
+	var head struct {
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal(line, &head); err != nil {
+		return false
+	}
+	return head.Scope == originScope
+}
+
+// filterMirrorDiskFileLocked 从镜像板块的单个磁盘文件（活跃/轮转 JSONL 或 .jsonl.zst 归档）中剔除原 Scope == originScope 的记录。
+func (m *Manager) filterMirrorDiskFileLocked(fp, fileScope string, kind logFileKind, originScope string) error {
+	scopeNeedle := []byte(originScope)
+	if kind == logFileArchive {
+		return m.filterMirrorZstFileLocked(fp, fileScope, scopeNeedle, originScope)
+	}
+	return m.filterMirrorPlainFileLocked(fp, fileScope, kind, scopeNeedle, originScope)
+}
+
+func (m *Manager) filterMirrorPlainFileLocked(fp, _ string, kind logFileKind, scopeNeedle []byte, originScope string) error {
+	in, err := os.Open(fp)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	tmpPath := fp + ".clear.tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	bw := bufio.NewWriterSize(out, writerBufSize)
+	br := bufio.NewReaderSize(in, 64*1024)
+
+	var keptLines int64
+	var removedLines int64
+	var minSeq, maxSeq, minTsMs, maxTsMs int64
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && lineHasOriginScope(trimmed, scopeNeedle, originScope) {
+				removedLines++
+			} else if len(trimmed) > 0 {
+				keptLines++
+				if seq, tsMs, ok := extractRecordSeqAndTs(trimmed); ok {
+					if minSeq == 0 || seq < minSeq {
+						minSeq = seq
+					}
+					if seq > maxSeq {
+						maxSeq = seq
+					}
+					if minTsMs == 0 || tsMs < minTsMs {
+						minTsMs = tsMs
+					}
+					if tsMs > maxTsMs {
+						maxTsMs = tsMs
+					}
+				}
+				if _, werr := bw.Write(trimmed); werr != nil {
+					_ = in.Close()
+					_ = out.Close()
+					_ = os.Remove(tmpPath)
+					return werr
+				}
+				if werr := bw.WriteByte('\n'); werr != nil {
+					_ = in.Close()
+					_ = out.Close()
+					_ = os.Remove(tmpPath)
+					return werr
+				}
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			_ = in.Close()
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+			return rerr
+		}
+	}
+	_ = in.Close()
+	if err := bw.Flush(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if removedLines == 0 {
+		_ = os.Remove(tmpPath)
+		return nil
+	}
+	if keptLines == 0 {
+		_ = os.Remove(tmpPath)
+		if kind == logFileRotating {
+			_ = os.Remove(fp)
+			m.diskMu.Lock()
+			delete(m.archives, fp)
+			m.diskMu.Unlock()
+			return nil
+		}
+		// 活跃镜像文件清空为 0 字节
+		_ = os.Remove(fp)
+		return nil
+	}
+	if err := os.Rename(tmpPath, fp); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if kind == logFileRotating {
+		var sz int64
+		if st, serr := os.Stat(fp); serr == nil {
+			sz = st.Size()
+		}
+		m.diskMu.Lock()
+		if meta, ok := m.archives[fp]; ok {
+			meta.size = sz
+			meta.minSeq, meta.maxSeq, meta.minTsMs, meta.maxTsMs = minSeq, maxSeq, minTsMs, maxTsMs
+			meta.hasMeta = minSeq > 0 && maxSeq > 0
+		}
+		m.diskMu.Unlock()
+	}
+	return nil
+}
+
+func (m *Manager) filterMirrorZstFileLocked(fp, _ string, scopeNeedle []byte, originScope string) error {
+	in, err := os.Open(fp)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	dec := acquireZstdDecoder(in)
+	if dec == nil {
+		_ = in.Close()
+		return nil
+	}
+
+	tmpPlain := fp + ".clear.jsonl.tmp"
+	outPlain, err := os.OpenFile(tmpPlain, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		releaseZstdDecoder(dec)
+		_ = in.Close()
+		return err
+	}
+	bw := bufio.NewWriterSize(outPlain, writerBufSize)
+	br := bufio.NewReaderSize(dec, 64*1024)
+
+	var keptLines int64
+	var removedLines int64
+	var minSeq, maxSeq, minTsMs, maxTsMs int64
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && lineHasOriginScope(trimmed, scopeNeedle, originScope) {
+				removedLines++
+			} else if len(trimmed) > 0 {
+				keptLines++
+				if seq, tsMs, ok := extractRecordSeqAndTs(trimmed); ok {
+					if minSeq == 0 || seq < minSeq {
+						minSeq = seq
+					}
+					if seq > maxSeq {
+						maxSeq = seq
+					}
+					if minTsMs == 0 || tsMs < minTsMs {
+						minTsMs = tsMs
+					}
+					if tsMs > maxTsMs {
+						maxTsMs = tsMs
+					}
+				}
+				if _, werr := bw.Write(trimmed); werr != nil {
+					releaseZstdDecoder(dec)
+					_ = in.Close()
+					_ = outPlain.Close()
+					_ = os.Remove(tmpPlain)
+					return werr
+				}
+				if werr := bw.WriteByte('\n'); werr != nil {
+					releaseZstdDecoder(dec)
+					_ = in.Close()
+					_ = outPlain.Close()
+					_ = os.Remove(tmpPlain)
+					return werr
+				}
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			releaseZstdDecoder(dec)
+			_ = in.Close()
+			_ = outPlain.Close()
+			_ = os.Remove(tmpPlain)
+			return rerr
+		}
+	}
+	releaseZstdDecoder(dec)
+	_ = in.Close()
+	if err := bw.Flush(); err != nil {
+		_ = outPlain.Close()
+		_ = os.Remove(tmpPlain)
+		return err
+	}
+	if err := outPlain.Close(); err != nil {
+		_ = os.Remove(tmpPlain)
+		return err
+	}
+	defer func() { _ = os.Remove(tmpPlain) }()
+
+	if removedLines == 0 {
+		return nil
+	}
+	if keptLines == 0 {
+		_ = os.Remove(fp)
+		m.diskMu.Lock()
+		delete(m.archives, fp)
+		m.diskMu.Unlock()
+		return nil
+	}
+	tmpZst := fp + ".tmp"
+	if err := compressFileToZstd(tmpPlain, tmpZst); err != nil {
+		_ = os.Remove(tmpZst)
+		return err
+	}
+	if err := os.Rename(tmpZst, fp); err != nil {
+		_ = os.Remove(tmpZst)
+		return err
+	}
+	var sz int64
+	var mt time.Time
+	if st, serr := os.Stat(fp); serr == nil {
+		sz = st.Size()
+		mt = st.ModTime()
+	}
+	m.diskMu.Lock()
+	if meta, ok := m.archives[fp]; ok {
+		meta.size = sz
+		if !mt.IsZero() {
+			meta.modTime = mt
+		}
+		meta.minSeq, meta.maxSeq, meta.minTsMs, meta.maxTsMs = minSeq, maxSeq, minTsMs, maxTsMs
+		meta.hasMeta = minSeq > 0 && maxSeq > 0
+	}
+	m.diskMu.Unlock()
+	return nil
+}
+
+// reconcileScopeDiskCounters 重新校准指定镜像板块在磁盘上的活跃/归档字节计数。
+func (m *Manager) reconcileScopeDiskCounters(scopes []string) {
+	scopeSet := make(map[string]bool, len(scopes))
+	for _, sc := range scopes {
+		scopeSet[sc] = true
+	}
+	actTotals := make(map[string]int64, len(scopes))
+	archTotals := make(map[string]int64, len(scopes))
+	entries, err := os.ReadDir(m.scopesDir)
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			fileScope, kind, _, parsed := parseScopeFileName(e.Name())
+			if !parsed || !scopeSet[fileScope] || kind == logFileArchiveTmp {
+				continue
+			}
+			info, ierr := e.Info()
+			if ierr != nil {
+				continue
+			}
+			if kind == logFileActive {
+				actTotals[fileScope] += info.Size()
+			} else {
+				archTotals[fileScope] += info.Size()
+			}
+		}
+	}
+	m.diskMu.Lock()
+	for _, sc := range scopes {
+		actC, archC := m.getScopeCountersLocked(sc)
+		actC.Store(actTotals[sc])
+		archC.Store(archTotals[sc])
+	}
+	m.diskMu.Unlock()
 }
 
 type ackWatermark struct {
@@ -1559,6 +1983,69 @@ func (m *Manager) AckScope(scope string) (int64, error) {
 	return m.markAcked(normScope), nil
 }
 
+type persistedSeqState struct {
+	NextSeq   int64 `json:"next_seq"`
+	UpdatedMs int64 `json:"updated_ms"`
+}
+
+func (m *Manager) seqStateFilePath() string {
+	if m == nil || m.scopesDir == "" {
+		return ""
+	}
+	return filepath.Join(m.scopesDir, "seq_state.json")
+}
+
+func (m *Manager) loadSeqState() int64 {
+	p := m.seqStateFilePath()
+	if p == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0
+	}
+	var st persistedSeqState
+	if json.Unmarshal(raw, &st) != nil || st.NextSeq <= 0 {
+		return 0
+	}
+	return st.NextSeq
+}
+
+// saveSeqState 原子持久化当前最大 Seq 到 seq_state.json（临时文件 + os.Rename），确保轮转清空活跃文件后重启 Seq 不归零。
+func (m *Manager) saveSeqState() {
+	p := m.seqStateFilePath()
+	if p == "" {
+		return
+	}
+	cur := m.nextSeq.Load()
+	if cur <= 0 || cur <= m.persistedSeq.Load() {
+		return
+	}
+	m.seqStateMu.Lock()
+	defer m.seqStateMu.Unlock()
+	cur = m.nextSeq.Load()
+	if cur <= m.persistedSeq.Load() {
+		return
+	}
+	st := persistedSeqState{
+		NextSeq:   cur,
+		UpdatedMs: time.Now().UTC().UnixMilli(),
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmpPath := p + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	m.persistedSeq.Store(cur)
+}
+
 func (m *Manager) rotateLocked(scope string, w *scopeFileWriter) {
 	if w.buf != nil {
 		_ = w.buf.Flush()
@@ -1604,6 +2091,7 @@ func (m *Manager) rotateLocked(scope string, w *scopeFileWriter) {
 	}
 
 	if renameErr == nil {
+		m.saveSeqState()
 		m.recordRotatingArchive(scope, rotatingPath, orderKey, rotatedSize, minSeq, maxSeq, minTsMs, maxTsMs, hasExactMeta)
 		m.rotateWg.Add(1)
 		go m.compressRotatedArchiveAsync(scope, rotatingPath, zstPath, orderKey, rotatedSize, minSeq, maxSeq, minTsMs, maxTsMs, hasExactMeta)

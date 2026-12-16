@@ -95,6 +95,19 @@ type Principal struct {
 	Interactive bool
 }
 
+// IsAdmin 返回当前已认证主体是否具备规范超级管理员权限（BUG-215 单一权威判定）。
+// 仅认认证层降权后的 Payload.SuperUser；全局 API_TOKEN 路径显式为 true（与 SuperuserPayload 一致），
+// 严禁各 Handler 直接读取未降权的 p.User.IsSuperuser。
+func (p *Principal) IsAdmin() bool {
+	if p == nil {
+		return false
+	}
+	if p.AuthMethod == "api_token" {
+		return p.Payload == nil || p.Payload.SuperUser
+	}
+	return p.Payload != nil && p.Payload.SuperUser
+}
+
 // PrincipalFromContext 从请求上下文读取当前已认证主体。
 func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	p, ok := ctx.Value(ctxKeyPrincipal).(*Principal)

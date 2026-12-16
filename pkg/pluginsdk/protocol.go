@@ -45,6 +45,9 @@ type InitRequest struct {
 }
 
 // InitResponse 是插件初始化响应。
+// 语义约定：
+//   - OK=false 表示初始化失败（宿主将中止启动并清理进程，或回滚热更新配置），Message 用于说明失败原因；
+//   - OK=true 且 Enabled=false 表示初始化成功但插件处于合法禁用态（不执行自动 Hook/事件/Cron，保留配置管理接口以便重新启用）。
 type InitResponse struct {
 	OK         bool             `json:"ok"`
 	Enabled    bool             `json:"enabled"`

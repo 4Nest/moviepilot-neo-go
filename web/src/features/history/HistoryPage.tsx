@@ -67,6 +67,7 @@ import {
   Switch,
   cn,
   formatBytes,
+  parseTimestampMs,
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -234,10 +235,15 @@ function splitPathDirAndName(fullPath?: string | null): { dir: string; name: str
   }
 }
 
-function formatCompactNaturalTime(raw?: string | null): { compact: string; full: string } {
-  if (!raw) return { compact: '—', full: '' }
-  const ts = Date.parse(raw.replace(' ', 'T'))
-  if (Number.isNaN(ts)) return { compact: raw, full: raw }
+export function formatCompactNaturalTime(
+  raw?: string | null,
+  dateTs?: number | null,
+): { compact: string; full: string } {
+  const ts = parseTimestampMs(dateTs, raw)
+  if (!Number.isFinite(ts)) {
+    if (!raw) return { compact: '—', full: '' }
+    return { compact: raw, full: raw }
+  }
   const d = new Date(ts)
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -853,7 +859,7 @@ export default function HistoryPage() {
     const cloudSplit = splitPathDirAndName(item.cloud_path)
     const strmSplit = splitPathDirAndName(item.strm_path)
     const showCloudPath = Boolean(item.cloud_path && item.cloud_path !== item.dest)
-    const timeMeta = formatCompactNaturalTime(item.date)
+    const timeMeta = formatCompactNaturalTime(item.date, item.date_ts)
     const fileSize = getHistoryFileSize(item)
     const episodeMeta = getSeasonEpisodeTagMeta(item)
     const qualityTag = getQualityTag(item)
@@ -2230,7 +2236,7 @@ export default function HistoryPage() {
               const checked = Boolean(selectedIds[item.id])
               const expanded = Boolean(mobileExpandedPaths[item.id])
               const isTv = isTvItem(item)
-              const timeMeta = formatCompactNaturalTime(item.date)
+              const timeMeta = formatCompactNaturalTime(item.date, item.date_ts)
               const fileSize = getHistoryFileSize(item)
               const episodeMeta = getSeasonEpisodeTagMeta(item)
               const qualityTag = getQualityTag(item)

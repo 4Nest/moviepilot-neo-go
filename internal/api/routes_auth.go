@@ -123,12 +123,13 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		showWizard = !completed
 	}
 
+	isAdmin := s.deps.Auth.IsCanonicalAdmin(user)
 	pwdVer := auth.ComputePasswordFingerprint(s.deps.Config.Bootstrap.SecretKey, user.HashedPassword)
 	ttl := time.Duration(s.deps.Config.Bootstrap.AccessTokenExpireMinutes) * time.Minute
 	accessToken, err := s.deps.Auth.CreateToken(
 		user.ID,
 		user.Name,
-		user.IsSuperuser,
+		isAdmin,
 		level,
 		auth.PurposeAuthentication,
 		pwdVer,
@@ -142,7 +143,7 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 	s.deps.Auth.SetOrRefreshResourceCookie(r, w, &auth.TokenPayload{
 		Sub:       user.ID,
 		Username:  user.Name,
-		SuperUser: user.IsSuperuser,
+		SuperUser: isAdmin,
 		Level:     level,
 		Purpose:   auth.PurposeAuthentication,
 		PwdVer:    pwdVer,
@@ -165,7 +166,7 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 		"token_type":   "bearer",
 		"user_id":      user.ID,
 		"user_name":    user.Name,
-		"super_user":   user.IsSuperuser,
+		"super_user":   isAdmin,
 		"avatar":       user.Avatar,
 		"level":        level,
 		"wizard":       showWizard,

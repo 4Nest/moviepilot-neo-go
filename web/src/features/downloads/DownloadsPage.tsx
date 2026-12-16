@@ -93,6 +93,7 @@ interface DownloadHistoryItem {
   downloader?: string
   download_hash?: string
   date?: string
+  date_ts?: number
   path?: string
 }
 
@@ -1285,9 +1286,9 @@ export default function DownloadsPage() {
                             </div>
                           )}
 
-                          {item.date && (
+                          {(item.date_ts || item.date) && (
                             <div className="text-[11px] tabular-nums text-[var(--fg-muted)]">
-                              {formatRelativeTime(item.date)}
+                              {formatRelativeTime(item.date_ts, item.date)}
                             </div>
                           )}
                         </div>

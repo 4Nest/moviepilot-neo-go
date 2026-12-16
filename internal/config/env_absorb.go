@@ -2,6 +2,8 @@ package config
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"net/url"
 	"os"
 	"sort"
@@ -617,7 +619,7 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 	switch inc := incoming.(type) {
 	case string:
 		if isMaskedPlaceholder(inc) {
-			if origStr, ok := existing.(string); ok {
+			if origStr, ok := existing.(string); ok && strings.TrimSpace(origStr) != "" {
 				return origStr
 			}
 		}
@@ -698,6 +700,150 @@ func stringField(m map[string]any, key string) string {
 func isMaskedPlaceholder(s string) bool {
 	trimmed := strings.TrimSpace(s)
 	return trimmed == "******" || strings.Contains(trimmed, "******")
+}
+
+func isSecretFieldOrProxy(key string) bool {
+	if IsSensitiveBusinessKey(key) {
+		return true
+	}
+	return strings.Contains(strings.ToUpper(strings.TrimSpace(key)), "PROXY")
+}
+
+// IsStructuredArraySettingKey 判断配置键是否为需要稳定不可变项 ID 的结构化服务数组。
+func IsStructuredArraySettingKey(key string) bool {
+	upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(key)), "ENV:")
+	switch upper {
+	case "DOWNLOADERS", "MEDIASERVERS", "STORAGES", "NOTIFICATIONS":
+		return true
+	default:
+		return false
+	}
+}
+
+func generateStructuredItemID(used map[string]struct{}) string {
+	var buf [8]byte
+	for i := 0; i < 16; i++ {
+		if _, err := rand.Read(buf[:]); err == nil {
+			cand := "cfg_" + hex.EncodeToString(buf[:])
+			if _, exists := used[cand]; !exists {
+				return cand
+			}
+		}
+	}
+	return "cfg_fallback_" + strconv.Itoa(len(used)+1)
+}
+
+// EnsureStructuredItemIDs 为 Downloaders/MediaServers/Storages/Notifications 等结构化数组项
+// 补齐不可变稳定 id（保留已有非空 id 不变），确保前端/客户端改名后仍可按 id 精确匹配保留原密钥（BUG-264）。
+func EnsureStructuredItemIDs(key string, val any) (any, bool) {
+	if !IsStructuredArraySettingKey(key) {
+		return val, false
+	}
+	arr, ok := val.([]any)
+	if !ok || len(arr) == 0 {
+		return val, false
+	}
+	used := make(map[string]struct{}, len(arr))
+	for _, item := range arr {
+		if m, isObj := item.(map[string]any); isObj {
+			if idStr := stringField(m, "id"); idStr != "" {
+				used[idStr] = struct{}{}
+			}
+		}
+	}
+	changed := false
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		m, isObj := item.(map[string]any)
+		if !isObj {
+			out[i] = item
+			continue
+		}
+		if idStr := stringField(m, "id"); idStr != "" {
+			out[i] = item
+			continue
+		}
+		cloned := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cloned[k] = v
+		}
+		newID := generateStructuredItemID(used)
+		used[newID] = struct{}{}
+		cloned["id"] = newID
+		out[i] = cloned
+		changed = true
+	}
+	if !changed {
+		return val, false
+	}
+	return out, true
+}
+
+// HasUnresolvedMaskedSecrets 递归检查值中是否仍残留未匹配的掩码凭据占位符（含 "******"），
+// 用于在 PreserveMaskedSecrets 后阻断将真实凭据覆写成星号掩码（BUG-264）。
+func HasUnresolvedMaskedSecrets(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return isMaskedPlaceholder(x)
+	case map[string]any:
+		for k, val := range x {
+			if hasUnresolvedMaskedUnderKey(k, val) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range x {
+			switch elem := item.(type) {
+			case map[string]any, []any:
+				if HasUnresolvedMaskedSecrets(elem) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// HasUnresolvedMaskedSecretsForKey 结合顶层配置键检查是否残留未解析掩码占位符：
+// 顶层纯字符串仅当配置键属于敏感凭据/代理键时检测，结构化对象/数组递归检查敏感子键。
+func HasUnresolvedMaskedSecretsForKey(topKey string, v any) bool {
+	if s, ok := v.(string); ok {
+		return isSecretFieldOrProxy(topKey) && isMaskedPlaceholder(s)
+	}
+	return HasUnresolvedMaskedSecrets(v)
+}
+
+func hasUnresolvedMaskedUnderKey(key string, v any) bool {
+	switch x := v.(type) {
+	case string:
+		return isSecretFieldOrProxy(key) && isMaskedPlaceholder(x)
+	case map[string]any:
+		for k, val := range x {
+			if hasUnresolvedMaskedUnderKey(k, val) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range x {
+			switch elem := item.(type) {
+			case string:
+				if isSecretFieldOrProxy(key) && isMaskedPlaceholder(elem) {
+					return true
+				}
+			case map[string]any, []any:
+				if hasUnresolvedMaskedUnderKey(key, elem) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // SettingModuleMeta 描述五域十五模块设置中心的一级域与二级模块结构。

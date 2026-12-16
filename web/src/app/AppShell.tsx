@@ -254,6 +254,7 @@ interface NotificationRecord {
   image?: string
   link?: string
   date?: string
+  date_ts?: number
   reg_time?: string
   read?: boolean
 }
@@ -292,8 +293,8 @@ function isSystemNotification(msg: NotificationRecord): boolean {
   return mtype.includes('系统') || mtype.includes('站点') || mtype.includes('插件') || mtype.includes('告警')
 }
 
-function parseNotificationTimestamp(raw?: string): number {
-  return parseTimestampMs(raw)
+function parseNotificationTimestamp(raw?: string, dateTs?: number): number {
+  return parseTimestampMs(dateTs, raw)
 }
 
 function getNotificationItemKey(msg: NotificationRecord, fallbackIndex: number): string {
@@ -344,7 +345,7 @@ function isNotificationUnread(
   if (typeof msg.read === 'boolean') {
     return !msg.read
   }
-  const ts = parseNotificationTimestamp(msg.date || msg.reg_time)
+  const ts = parseNotificationTimestamp(msg.date || msg.reg_time, msg.date_ts)
   if (ts > 0) return ts > readAt
   return readAt === 0
 }
@@ -1710,7 +1711,7 @@ function NotificationPopover({
       if (typeof item.id === 'number' && item.id > maxLoadedId) {
         maxLoadedId = item.id
       }
-      const ts = parseNotificationTimestamp(item.date || item.reg_time)
+      const ts = parseNotificationTimestamp(item.date || item.reg_time, item.date_ts)
       if (ts > maxLoadedTs) maxLoadedTs = ts
     }
     const nextReadAt = Math.max(Date.now(), maxLoadedTs)
@@ -1961,7 +1962,7 @@ function NotificationPopover({
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             <span className="text-[11px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
-                              {formatRelativeTime(msg.date || msg.reg_time)}
+                              {formatRelativeTime(msg.date_ts, msg.date || msg.reg_time)}
                             </span>
                             {canExpand && (
                               <ChevronDown

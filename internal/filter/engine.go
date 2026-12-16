@@ -770,71 +770,77 @@ func parsePositiveFiniteGB(raw string, allowZero bool) (float64, error) {
 // ParseCustomSizeRangeGB 严格解析自定义规则 size_range（单位 GB），供保存校验与编译器共用。
 // 支持格式：">=5"、">5"、"<=20"、"<20"、"1-80"、"5-"、"1GB-80GB"、"5"；空串表示不启用。
 func ParseCustomSizeRangeGB(raw string) (minGB, maxGB float64, active bool, err error) {
+	minGB, maxGB, _, _, active, err = parseCustomSizeRangeBounds(raw)
+	return minGB, maxGB, active, err
+}
+
+// parseCustomSizeRangeBounds 解析自定义规则 size_range，并保留严格不等号（> / <）的开区间语义。
+func parseCustomSizeRangeBounds(raw string) (minGB, maxGB float64, minExclusive, maxExclusive, active bool, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0, 0, false, nil
+		return 0, 0, false, false, false, nil
 	}
 	switch {
 	case strings.HasPrefix(s, ">="):
 		v, perr := parsePositiveFiniteGB(s[2:], false)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return v, 0, true, nil
+		return v, 0, false, false, true, nil
 	case strings.HasPrefix(s, ">"):
 		v, perr := parsePositiveFiniteGB(s[1:], false)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return v, 0, true, nil
+		return v, 0, true, false, true, nil
 	case strings.HasPrefix(s, "<="):
 		v, perr := parsePositiveFiniteGB(s[2:], false)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return 0, v, true, nil
+		return 0, v, false, false, true, nil
 	case strings.HasPrefix(s, "<"):
 		v, perr := parsePositiveFiniteGB(s[1:], false)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return 0, v, true, nil
+		return 0, v, false, true, true, nil
 	case strings.Contains(s, "-"):
 		if strings.HasPrefix(s, "-") {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 不能为负数或缺少下界", raw)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 不能为负数或缺少下界", raw)
 		}
 		parts := strings.Split(s, "-")
 		if len(parts) != 2 {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 只能包含一个连字符区间", raw)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 只能包含一个连字符区间", raw)
 		}
 		left := strings.TrimSpace(parts[0])
 		right := strings.TrimSpace(parts[1])
 		if left == "" {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 缺少下界", raw)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 缺少下界", raw)
 		}
 		vMin, perr := parsePositiveFiniteGB(left, true)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 下界无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 下界无效: %w", raw, perr)
 		}
 		var vMax float64
 		if right != "" {
 			vMax, perr = parsePositiveFiniteGB(right, false)
 			if perr != nil {
-				return 0, 0, false, fmt.Errorf("体积范围 %q 上界无效: %w", raw, perr)
+				return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 上界无效: %w", raw, perr)
 			}
 			if vMin > vMax {
-				return 0, 0, false, fmt.Errorf("体积范围 %q 下界 (%.2f) 不能大于上界 (%.2f)", raw, vMin, vMax)
+				return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 下界 (%.2f) 不能大于上界 (%.2f)", raw, vMin, vMax)
 			}
 		} else if vMin <= 0 {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 下界必须大于 0", raw)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 下界必须大于 0", raw)
 		}
-		return vMin, vMax, true, nil
+		return vMin, vMax, false, false, true, nil
 	default:
 		v, perr := parsePositiveFiniteGB(s, false)
 		if perr != nil {
-			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+			return 0, 0, false, false, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return v, 0, true, nil
+		return v, 0, false, false, true, nil
 	}
 }
 

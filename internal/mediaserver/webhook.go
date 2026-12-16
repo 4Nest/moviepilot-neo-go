@@ -674,15 +674,42 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	}
 	rec.ID = id
 
-	// 自动同步删除模式（auto_strm / auto_both）：直接执行删除并归档审计记录
+	// 自动同步删除模式（auto_strm / auto_both）：先原子 claim(pending -> executing) 防止重入，再执行删除并严格校验 executed 落库
 	if pol.Mode == SyncDeleteModeAutoStrm || pol.Mode == SyncDeleteModeAutoBoth {
+		if !p.acquireDeleteSlot(id) {
+			return rec, ErrDeleteNotPending
+		}
+		claimed, claimErr := p.claimPendingConfirm(ctx, id, "executing")
+		if claimErr != nil || claimed == nil {
+			p.releaseDeleteSlot(id)
+			if p.Logger != nil {
+				p.Logger.ErrorContext(ctx, fmt.Sprintf("Emby 自动同步删除原子占位失败：%s", rec.ItemName),
+					"server", rec.ServerName, "title", rec.ItemName, "confirm_id", id, "error", fmt.Sprint(claimErr))
+			}
+			if claimErr != nil {
+				return rec, fmt.Errorf("mediaserver: 自动删除锁定待确认记录失败(confirm_id=%d): %w", id, claimErr)
+			}
+			return rec, ErrDeleteNotPending
+		}
+		rec.Status = "executing"
+
 		deleteCloud := pol.Mode == SyncDeleteModeAutoBoth
 		execErr := error(nil)
 		if p.OnExecuteDelete != nil {
 			execErr = p.OnExecuteDelete(ctx, rec, deleteCloud)
 		}
 		if execErr == nil {
-			_ = p.ConfirmStore.UpdateStatus(ctx, id, "executed", "")
+			if uerr := p.ConfirmStore.UpdateStatus(ctx, id, "executed", ""); uerr != nil {
+				p.releaseDeleteSlot(id)
+				// BUG-242：删除已真实执行但 executed 持久化失败时，绝不恢复为 pending（防止 ApproveDelete 重入重复删片），也不发完成通知
+				if p.Logger != nil {
+					p.Logger.ErrorContext(ctx, fmt.Sprintf("Emby 自动同步删除已执行但状态落库失败（保留 executing 防止重复执行）：%s", rec.ItemName),
+						"server", rec.ServerName, "title", rec.ItemName, "confirm_id", id,
+						"strm_path", rec.StrmPath, "cloud_path", rec.CloudPath, "delete_cloud", deleteCloud, "error", uerr.Error())
+				}
+				return rec, fmt.Errorf("mediaserver: 自动删除已执行但状态持久化失败(confirm_id=%d): %w", id, uerr)
+			}
+			p.releaseDeleteSlot(id)
 			rec.Status = "executed"
 			modeLabel := "自动仅删本地 STRM"
 			if deleteCloud {
@@ -703,7 +730,18 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 			}
 			return rec, nil
 		}
-		// 自动执行出错时保留为 pending 状态供人工兜底，不静默丢失
+		// 自动执行回调失败时回滚为 pending 状态供人工兜底，不静默丢失
+		rollbackErr := p.ConfirmStore.UpdateStatus(ctx, id, "pending", "")
+		p.releaseDeleteSlot(id)
+		if rollbackErr != nil {
+			if p.Logger != nil {
+				p.Logger.ErrorContext(ctx, fmt.Sprintf("Emby 自动同步删除失败且回滚 pending 失败：%s", rec.ItemName),
+					"server", rec.ServerName, "title", rec.ItemName, "confirm_id", id,
+					"exec_error", execErr.Error(), "rollback_error", rollbackErr.Error())
+			}
+			return rec, fmt.Errorf("mediaserver: 自动删除失败且状态回滚失败(confirm_id=%d): %w", id, rollbackErr)
+		}
+		rec.Status = "pending"
 		if p.Logger != nil {
 			p.Logger.WarnContext(ctx, fmt.Sprintf("Emby 自动同步删除失败，已转为待确认：%s", rec.ItemName),
 				"server", rec.ServerName, "title", rec.ItemName, "confirm_id", id, "error", execErr.Error())

@@ -214,7 +214,10 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 		return false, fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
-	var srcSubDirs []string
+	var (
+		srcSubDirs       []string
+		skippedJunkPaths []string
+	)
 	fellBack := false
 	walkErr := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -231,6 +234,9 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 			return nil
 		}
 		if chain.IsBlurayJunkFileName(d.Name()) {
+			if normMode == "move" {
+				skippedJunkPaths = append(skippedJunkPaths, p)
+			}
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -254,12 +260,24 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 			if lerr != nil {
 				return fmt.Errorf("读取源符号链接失败(%s): %w", rel, lerr)
 			}
-			_ = os.Remove(targetPath)
+			_, prevTargetErr := os.Lstat(targetPath)
+			targetExisted := prevTargetErr == nil
+			if rerr := os.Remove(targetPath); rerr != nil && !os.IsNotExist(rerr) {
+				return fmt.Errorf("清理目标旧文件以重建符号链接失败(%s): %w", rel, rerr)
+			}
 			if serr := os.Symlink(linkDest, targetPath); serr != nil {
 				return fmt.Errorf("重建符号链接失败(%s): %w", rel, serr)
 			}
 			if normMode == "move" {
-				_ = os.Remove(p)
+				// BUG-244：严格检查源符号链接删除结果，失败时回滚清理新建目标链接并报错，杜绝源/目标并存残留
+				if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+					if !targetExisted {
+						if rbErr := os.Remove(targetPath); rbErr != nil && !os.IsNotExist(rbErr) {
+							return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w（回滚目标链接失败: %v）", rel, rerr, rbErr)
+						}
+					}
+					return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w", rel, rerr)
+				}
 			}
 			return nil
 		}
@@ -292,12 +310,25 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 	}
 
 	if normMode == "move" {
-		// 由深到浅清理已搬空的源子目录和源根目录
+		var cleanErrs []error
+		for _, jp := range skippedJunkPaths {
+			if rerr := os.RemoveAll(jp); rerr != nil && !os.IsNotExist(rerr) {
+				cleanErrs = append(cleanErrs, fmt.Errorf("清理源目录垃圾项失败(%s): %w", jp, rerr))
+			}
+		}
+		// 由深到浅清理已搬空的源子目录和源根目录（BUG-244：不得静默掩盖残留目录清理失败）
 		sort.Slice(srcSubDirs, func(i, j int) bool { return len(srcSubDirs[i]) > len(srcSubDirs[j]) })
 		for _, sd := range srcSubDirs {
-			_ = os.Remove(sd)
+			if rerr := os.Remove(sd); rerr != nil && !os.IsNotExist(rerr) {
+				cleanErrs = append(cleanErrs, fmt.Errorf("清理源子目录失败(%s): %w", sd, rerr))
+			}
 		}
-		_ = os.Remove(src)
+		if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+			cleanErrs = append(cleanErrs, fmt.Errorf("清理源目录失败(%s): %w", src, rerr))
+		}
+		if len(cleanErrs) > 0 {
+			return fellBack, errors.Join(cleanErrs...)
+		}
 	}
 
 	if isBluray || chain.IsLocalBlurayDir(dst) {

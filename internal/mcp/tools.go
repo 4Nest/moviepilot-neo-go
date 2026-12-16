@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -503,14 +505,34 @@ var (
 )
 
 // FormatPluginToolName 将插件 ID 与工具名格式化为合法的 MCP 工具名：plugin_<id>_<tool>（仅含 [a-zA-Z0-9_-]，≤ 64 字符）。
+// 短名（≤64）保持 100% 向后兼容；超长名保留可读前缀并追加 8 位稳定 SHA-256 摘要后缀，杜绝截断碰撞。
 func FormatPluginToolName(pluginID, toolName string) string {
-	cleanID := invalidMCPCharRe.ReplaceAllString(strings.TrimSpace(pluginID), "_")
-	cleanTool := invalidMCPCharRe.ReplaceAllString(strings.TrimSpace(toolName), "_")
+	rawID := strings.TrimSpace(pluginID)
+	rawTool := strings.TrimSpace(toolName)
+	cleanID := invalidMCPCharRe.ReplaceAllString(rawID, "_")
+	cleanTool := invalidMCPCharRe.ReplaceAllString(rawTool, "_")
 	full := "plugin_" + cleanID + "_" + cleanTool
-	if len(full) > 64 {
-		full = full[:64]
+	if len(full) <= 64 {
+		return full
 	}
-	return full
+	return withStableToolHash(full, rawID, rawTool, 0)
+}
+
+func withStableToolHash(base, pluginID, toolName string, salt int) string {
+	var payload string
+	if salt == 0 {
+		payload = pluginID + "\x00" + toolName
+	} else {
+		payload = fmt.Sprintf("%s\x00%s\x00%d", pluginID, toolName, salt)
+	}
+	sum := sha256.Sum256([]byte(payload))
+	suffix := "_" + hex.EncodeToString(sum[:4]) // 9 字节："_" + 8 位 hex
+	maxPrefix := 64 - len(suffix)
+	prefix := base
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	return prefix + suffix
 }
 
 // IsValidMCPToolName 校验工具名是否符合 MCP 客户端通用命名规则（[a-zA-Z0-9_-]，1~64 字符）。
@@ -526,10 +548,28 @@ func (s *Server) dynamicPluginTools() []*registeredTool {
 	if len(specs) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(specs))
+	seenNames := make(map[string]struct{}, len(specs))
+	seenSpecs := make(map[string]struct{}, len(specs))
+	isNameTaken := func(name string) bool {
+		if _, isBuiltin := s.toolMap[name]; isBuiltin {
+			return true
+		}
+		if _, isAlias := s.toolAliasMap[name]; isAlias {
+			return true
+		}
+		_, dup := seenNames[name]
+		return dup
+	}
 	out := make([]*registeredTool, 0, len(specs))
 	for _, raw := range specs {
 		spec := raw
+		specKey := strings.TrimSpace(spec.PluginID) + "\x00" + strings.TrimSpace(spec.ToolName)
+		if specKey != "\x00" {
+			if _, dupSpec := seenSpecs[specKey]; dupSpec {
+				continue
+			}
+			seenSpecs[specKey] = struct{}{}
+		}
 		fullName := strings.TrimSpace(spec.FullName)
 		if fullName == "" || !IsValidMCPToolName(fullName) {
 			fullName = FormatPluginToolName(spec.PluginID, spec.ToolName)
@@ -537,16 +577,23 @@ func (s *Server) dynamicPluginTools() []*registeredTool {
 		if !IsValidMCPToolName(fullName) {
 			continue
 		}
-		if _, isBuiltin := s.toolMap[fullName]; isBuiltin {
-			continue
+		if isNameTaken(fullName) {
+			// 不同插件工具发生名称碰撞时派生稳定短哈希消歧名，严禁静默丢弃
+			base := fullName
+			resolved := ""
+			for salt := 0; salt < 16; salt++ {
+				cand := withStableToolHash(base, strings.TrimSpace(spec.PluginID), strings.TrimSpace(spec.ToolName), salt)
+				if IsValidMCPToolName(cand) && !isNameTaken(cand) {
+					resolved = cand
+					break
+				}
+			}
+			if resolved == "" {
+				continue
+			}
+			fullName = resolved
 		}
-		if _, isAlias := s.toolAliasMap[fullName]; isAlias {
-			continue
-		}
-		if _, dup := seen[fullName]; dup {
-			continue
-		}
-		seen[fullName] = struct{}{}
+		seenNames[fullName] = struct{}{}
 
 		schema := spec.InputSchema
 		if schema == nil {

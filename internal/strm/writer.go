@@ -28,6 +28,7 @@ import (
 
 var (
 	ErrProtectedCompanion = errors.New("strm: 禁止删除受保护的伴生文件，仅允许操作 .strm 文件")
+	ErrCompanionConflict  = errors.New("strm: 目标伴生文件已存在，拒绝静默覆盖")
 	ErrInvalidRedirectReq = errors.New("strm: 缺少有效的 pick_code / path / share_code 参数")
 	ErrInvalidSignature   = errors.New("strm: 重定向签名校验失败")
 	ErrStrmRecordNotFound = errors.New("strm: 未找到对应的 STRM 索引记录")
@@ -94,14 +95,23 @@ func ValidateURLTemplate(rawTpl string, requireSig bool) error {
 		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
 			return fmt.Errorf("%w: 非占位符模板必须为合法的 http:// 或 https:// 基址", ErrInvalidURLTemplate)
 		}
+		if strings.Contains(tpl, "#") {
+			return fmt.Errorf("%w: 基址 URL 禁止包含未转义的 # fragment", ErrInvalidURLTemplate)
+		}
 		u, err := url.Parse(tpl)
 		if err != nil || u.Host == "" {
 			return fmt.Errorf("%w: 基址 URL 格式无效", ErrInvalidURLTemplate)
+		}
+		if u.Fragment != "" {
+			return fmt.Errorf("%w: 基址 URL 禁止包含 fragment", ErrInvalidURLTemplate)
 		}
 		return nil
 	}
 	if hasOpen != hasClose {
 		return fmt.Errorf("%w: 模板存在未闭合的占位符括号", ErrInvalidURLTemplate)
+	}
+	if strings.Contains(tpl, "#") {
+		return fmt.Errorf("%w: 自定义模板禁止包含未转义的 #（URL fragment 不会被客户端发送到服务端）", ErrInvalidURLTemplate)
 	}
 
 	hasLocator := false
@@ -133,6 +143,46 @@ func ValidateURLTemplate(rawTpl string, requireSig bool) error {
 	}
 	if requireSig && !hasSig {
 		return fmt.Errorf("%w: 当前已启用重定向签名校验，自定义模板必须包含 {{sig}}", ErrInvalidURLTemplate)
+	}
+
+	// BUG-235：使用示例参数渲染并进行 URL 组件解析校验，确保生成的 URL 合法、无 fragment，且签名位于请求的 Path 或 RawQuery 中
+	const sampleSigSentinel = "MPNEOSAMPLESIG0123456789"
+	sampleRepls := map[string]string{
+		"{{redirect_base}}":    "http://media.example/redirect",
+		"{{filename}}":         "SampleMovie.mkv",
+		"{{encoded_filename}}": "SampleMovie.mkv",
+		"{{raw_filename}}":     "SampleMovie.mkv",
+		"{{storage}}":          "u115",
+		"{{pick_code}}":        "pc123456",
+		"{{pickcode}}":         "pc123456",
+		"{{share_code}}":       "sc123456",
+		"{{receive_code}}":     "rc1234",
+		"{{file_id}}":          "fid123456",
+		"{{path}}":             "Movies/SampleMovie.mkv",
+		"{{cloud_path}}":       "Media/Movies/SampleMovie.mkv",
+		"{{sig}}":              sampleSigSentinel,
+	}
+	sampleURL := tpl
+	for k, v := range sampleRepls {
+		sampleURL = strings.ReplaceAll(sampleURL, k, v)
+	}
+	lowSample := strings.ToLower(sampleURL)
+	if !strings.HasPrefix(lowSample, "http://") && !strings.HasPrefix(lowSample, "https://") {
+		sampleURL = "http://media.example/" + strings.TrimLeft(sampleURL, "/")
+	}
+	parsedSample, parseErr := url.Parse(sampleURL)
+	if parseErr != nil || parsedSample.Host == "" {
+		return fmt.Errorf("%w: 模板渲染后不是合法的 HTTP(S) URL", ErrInvalidURLTemplate)
+	}
+	if parsedSample.Fragment != "" {
+		return fmt.Errorf("%w: 模板渲染结果禁止包含 URL fragment", ErrInvalidURLTemplate)
+	}
+	if requireSig {
+		inPath := strings.Contains(parsedSample.EscapedPath(), sampleSigSentinel)
+		inQuery := strings.Contains(parsedSample.RawQuery, sampleSigSentinel)
+		if !inPath && !inQuery {
+			return fmt.Errorf("%w: 启用重定向签名时，{{sig}} 必须位于请求的 Path 或 Query 参数中，不能落入 Fragment", ErrInvalidURLTemplate)
+		}
 	}
 	return nil
 }
@@ -781,11 +831,25 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	content := redirectURL + "\n"
 	unchanged := false
 
-	if !in.ForceOverwrite {
-		if existing, err := os.ReadFile(strmPath); err == nil {
-			if bytes.Equal(existing, []byte(content)) {
-				unchanged = true
+	// BUG-233：写盘前捕获旧 .strm 备份快照，确保 UpsertStrmRecord 失败时可精确回滚（恢复旧文件或删除新建文件）
+	var (
+		prevContent []byte
+		hadPrev     bool
+		prevPerm    os.FileMode = 0o644
+		prevMtime   time.Time
+	)
+	if existing, rerr := os.ReadFile(strmPath); rerr == nil {
+		prevContent = existing
+		hadPrev = true
+		if st, serr := os.Stat(strmPath); serr == nil {
+			prevPerm = st.Mode().Perm()
+			if prevPerm == 0 {
+				prevPerm = 0o644
 			}
+			prevMtime = st.ModTime()
+		}
+		if !in.ForceOverwrite && bytes.Equal(existing, []byte(content)) {
+			unchanged = true
 		}
 	}
 
@@ -826,9 +890,27 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	}
 	if cfg.Store != nil && !in.SkipDBWrite {
 		if err := cfg.Store.UpsertStrmRecord(ctx, rec); err != nil {
+			var rollbackErr error
+			if !unchanged {
+				if hadPrev {
+					if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, !in.SkipFsync); rerr != nil {
+						rollbackErr = fmt.Errorf("回滚恢复旧 STRM 文件失败(%s): %w", strmPath, rerr)
+					}
+				} else {
+					if rerr := os.Remove(strmPath); rerr != nil && !os.IsNotExist(rerr) {
+						rollbackErr = fmt.Errorf("回滚删除新建 STRM 文件失败(%s): %w", strmPath, rerr)
+					}
+				}
+			}
 			if cfg.Logger != nil {
-				cfg.Logger.WarnContext(ctx, "保存 STRM 索引记录失败",
-					"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error())
+				attrs := []any{"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error()}
+				if rollbackErr != nil {
+					attrs = append(attrs, "rollback_error", rollbackErr.Error())
+				}
+				cfg.Logger.WarnContext(ctx, "保存 STRM 索引记录失败，已回滚本地文件变更", attrs...)
+			}
+			if rollbackErr != nil {
+				return nil, errors.Join(err, rollbackErr)
 			}
 			return nil, err
 		}
@@ -887,26 +969,41 @@ func (w *Writer) MoveOrRenameStrm(ctx context.Context, oldStrmPath string, newIn
 	if cleanOld == "" || cleanOld == "." || cleanOld == cleanNew {
 		return res, nil
 	}
+	var errs []error
 	if followCompanions {
-		moveMatchingLocalCompanions(cleanOld, cleanNew)
+		if cerr := moveMatchingLocalCompanions(cleanOld, cleanNew); cerr != nil {
+			errs = append(errs, cerr)
+		}
 	}
-	_ = w.SafeDeleteStrm(ctx, cleanOld)
+	if derr := w.SafeDeleteStrm(ctx, cleanOld); derr != nil {
+		errs = append(errs, derr)
+	}
+	if len(errs) > 0 {
+		return res, errors.Join(errs...)
+	}
 	return res, nil
 }
 
-func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) {
+func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) error {
 	oldDir := filepath.Dir(oldStrmPath)
 	newDir := filepath.Dir(newStrmPath)
 	oldStem := strings.TrimSuffix(filepath.Base(oldStrmPath), filepath.Ext(oldStrmPath))
 	newStem := strings.TrimSuffix(filepath.Base(newStrmPath), filepath.Ext(newStrmPath))
 	if oldStem == "" || newStem == "" {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(oldDir)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("读取旧伴生文件目录失败(%s): %w", oldDir, err)
 	}
-	_ = os.MkdirAll(newDir, 0o755)
+	type movePair struct {
+		src string
+		dst string
+	}
+	var pairs []movePair
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
@@ -927,8 +1024,44 @@ func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) {
 		if filepath.Clean(src) == filepath.Clean(dst) {
 			continue
 		}
-		_ = os.Rename(src, dst)
+		pairs = append(pairs, movePair{src: src, dst: dst})
 	}
+	if len(pairs) == 0 {
+		return nil
+	}
+
+	// BUG-234：先全量检查目标是否已存在同名伴生文件，命中冲突直接拒绝静默覆盖并保留源/目标双方文件
+	var conflictErrs []error
+	for _, p := range pairs {
+		_, statErr := os.Lstat(p.dst)
+		if statErr == nil {
+			conflictErrs = append(conflictErrs, fmt.Errorf("%w: %s (源: %s)", ErrCompanionConflict, p.dst, p.src))
+		} else if !os.IsNotExist(statErr) {
+			conflictErrs = append(conflictErrs, fmt.Errorf("检查目标伴生文件失败(%s): %w", p.dst, statErr))
+		}
+	}
+	if len(conflictErrs) > 0 {
+		return errors.Join(conflictErrs...)
+	}
+
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		return fmt.Errorf("创建目标伴生目录失败(%s): %w", newDir, err)
+	}
+
+	var renameErrs []error
+	for _, p := range pairs {
+		if _, statErr := os.Lstat(p.dst); statErr == nil {
+			renameErrs = append(renameErrs, fmt.Errorf("%w: %s (源: %s)", ErrCompanionConflict, p.dst, p.src))
+			continue
+		} else if !os.IsNotExist(statErr) {
+			renameErrs = append(renameErrs, fmt.Errorf("检查目标伴生文件失败(%s): %w", p.dst, statErr))
+			continue
+		}
+		if rerr := os.Rename(p.src, p.dst); rerr != nil {
+			renameErrs = append(renameErrs, fmt.Errorf("迁移伴生文件失败(%s -> %s): %w", p.src, p.dst, rerr))
+		}
+	}
+	return errors.Join(renameErrs...)
 }
 
 // SafeDeleteStrm 仅安全删除指定的 .strm 文件，严格保护同级 .ass/.srt/.nfo/-mediainfo.json 等伴生文件，并向上清理空目录。
@@ -979,16 +1112,52 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 		}
 	}
 	strmPath = cleanStrmPath
+	// BUG-233：删除本地 .strm 前记录旧快照，若 DeleteStrmByPath 失败则尽力恢复文件、返回明确错误且不发布 strm.deleted
+	var (
+		prevContent []byte
+		hadPrev     bool
+		prevPerm    os.FileMode = 0o644
+		prevMtime   time.Time
+	)
+	if existing, rerr := os.ReadFile(strmPath); rerr == nil {
+		prevContent = existing
+		hadPrev = true
+		if st, serr := os.Stat(strmPath); serr == nil {
+			prevPerm = st.Mode().Perm()
+			if prevPerm == 0 {
+				prevPerm = 0o644
+			}
+			prevMtime = st.ModTime()
+		}
+	}
 	if err := os.Remove(strmPath); err != nil && !os.IsNotExist(err) {
 		if cfg.Logger != nil {
 			cfg.Logger.WarnContext(ctx, "删除 STRM 文件失败", "strm_path", strmPath, "error", err.Error())
 		}
 		return err
 	}
-	cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
 	if cfg.Store != nil {
-		_ = cfg.Store.DeleteStrmByPath(ctx, strmPath)
+		if derr := cfg.Store.DeleteStrmByPath(ctx, strmPath); derr != nil {
+			var rollbackErr error
+			if hadPrev {
+				if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, true); rerr != nil {
+					rollbackErr = fmt.Errorf("回滚恢复已删除 STRM 文件失败(%s): %w", strmPath, rerr)
+				}
+			}
+			if cfg.Logger != nil {
+				attrs := []any{"strm_path", strmPath, "error", derr.Error()}
+				if rollbackErr != nil {
+					attrs = append(attrs, "rollback_error", rollbackErr.Error())
+				}
+				cfg.Logger.WarnContext(ctx, "删除 STRM 索引记录失败，已中止删除事件广播", attrs...)
+			}
+			if rollbackErr != nil {
+				return errors.Join(derr, rollbackErr)
+			}
+			return derr
+		}
 	}
+	cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
 	if cfg.Logger != nil {
 		cfg.Logger.InfoContext(ctx, fmt.Sprintf("已安全清理 STRM 文件：%s", filepath.Base(strmPath)),
 			"action", "delete_strm", "strm_path", strmPath)

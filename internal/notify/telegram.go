@@ -97,12 +97,13 @@ type RequestApprovalEvent struct {
 
 // CallbackResponse 定义业务回调处理后返回给 Telegram 引擎的原地卡片更新指令。
 type CallbackResponse struct {
-	ToastText    string
-	ShowAlert    bool
-	UpdateCard   bool
-	UpdatedTitle string
-	UpdatedText  string
-	Buttons      [][]domain.ActionButton
+	ToastText       string
+	ShowAlert       bool
+	UpdateCard      bool
+	UpdatedTitle    string
+	UpdatedText     string
+	UpdatedRichHTML string
+	Buttons         [][]domain.ActionButton
 }
 
 // TelegramInteractionHandler 定义 Telegram 双向交互事件回调集合。
@@ -671,9 +672,34 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 		prepared := BuildRichMessageContent(msg, len(imgBytes) > 0, richButtons, true)
 		fallbackRichHTML = prepared.FallbackHTML
 
-		id, sentCount, rerr := t.sendRichSegments(ctx, chatID, prepared, richButtons, imgBytes, imgName, imgMime)
+		id, sentCount, totalSegments, rerr := t.sendRichSegments(ctx, chatID, prepared, richButtons, imgBytes, imgName, imgMime)
 		if rerr == nil {
 			return id, nil
+		}
+		// 若首段已成功发出，严禁吞错返回 nil，也不降级/不整条重放已送达首段
+		if sentCount > 0 {
+			tripped := false
+			if isRichUnsupportedErr(rerr) {
+				t.tripRichCircuit()
+				tripped = true
+			}
+			if t.logger != nil {
+				t.logger.WarnContext(ctx, "Telegram Rich Message 分段部分发送失败，已阻止重复降级与整条重发",
+					"channel", t.name,
+					"circuit_tripped", tripped,
+					"sent_segments", sentCount,
+					"total_segments", totalSegments,
+					"reason", rerr.Error(),
+				)
+			}
+			return id, &PartialSendError{
+				Channel:       t.name,
+				SentSegments:  sentCount,
+				TotalSegments: totalSegments,
+				LastMessageID: id,
+				NoReplay:      true,
+				Err:           rerr,
+			}
 		}
 		// 429 限流绝不降级，避免重复轰炸
 		if isRateLimitErr(rerr) {
@@ -692,10 +718,6 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 				"sent_segments", sentCount,
 				"reason", rerr.Error(),
 			)
-		}
-		// 若首段已成功发出，不通过传统通道重发整条消息
-		if sentCount > 0 {
-			return id, nil
 		}
 		// 首段未发出：无论是熔断还是单条非 429 错误，一律无缝降级到传统模式确保推送必达
 	}
@@ -730,7 +752,7 @@ func (t *TelegramClient) sendRichSegments(
 	buttons [][]RichButton,
 	coverBytes []byte,
 	coverName, coverMime string,
-) (string, int, error) {
+) (string, int, int, error) {
 	var segments []string
 	if prepared.IsMarkdown {
 		segments = SplitRichMarkdownBalanced(prepared.Content, TelegramRichSafeChars)
@@ -738,7 +760,7 @@ func (t *TelegramClient) sendRichSegments(
 		segments = SplitRichHTMLBalanced(prepared.Content, TelegramRichSafeChars)
 	}
 	if len(segments) == 0 {
-		return "", 0, errors.New("Telegram Rich 消息正文为空")
+		return "", 0, 0, errors.New("Telegram Rich 消息正文为空")
 	}
 
 	allowExtended := true
@@ -785,7 +807,7 @@ func (t *TelegramClient) sendRichSegments(
 			if useMultipart {
 				rmJSON, merr := json.Marshal(richObj)
 				if merr != nil {
-					return lastMsgID, sentCount, errors.New("Telegram Rich 消息序列化失败")
+					return lastMsgID, sentCount, len(segments), errors.New("Telegram Rich 消息序列化失败")
 				}
 				fields := map[string]string{
 					"chat_id":      chatID,
@@ -818,7 +840,7 @@ func (t *TelegramClient) sendRichSegments(
 
 			// 429 或明确不支持 sendRichMessage 直接上抛给调用方处理
 			if isRateLimitErr(err) || isRichUnsupportedErr(err) {
-				return lastMsgID, sentCount, err
+				return lastMsgID, sentCount, len(segments), err
 			}
 
 			// 降级层 (a)：扩展按钮字段被拒 -> 剥离扩展按钮属性并同步后续分段重试
@@ -853,10 +875,10 @@ func (t *TelegramClient) sendRichSegments(
 				continue
 			}
 
-			return lastMsgID, sentCount, err
+			return lastMsgID, sentCount, len(segments), err
 		}
 	}
-	return lastMsgID, sentCount, nil
+	return lastMsgID, sentCount, len(segments), nil
 }
 
 func (t *TelegramClient) sendLegacySegments(
@@ -886,7 +908,28 @@ func (t *TelegramClient) sendLegacySegments(
 				if len(photoSegs) > 1 {
 					tailID, tailErr := t.sendLegacyTextChunks(ctx, chatID, photoSegs[1:], buttons, allowExtended)
 					if tailErr != nil {
-						return lastMsgID, tailErr
+						if tailID != "" {
+							lastMsgID = tailID
+						}
+						var innerPartial *PartialSendError
+						if errors.As(tailErr, &innerPartial) {
+							return lastMsgID, &PartialSendError{
+								Channel:       t.name,
+								SentSegments:  1 + innerPartial.SentSegments,
+								TotalSegments: len(photoSegs),
+								LastMessageID: lastMsgID,
+								NoReplay:      true,
+								Err:           innerPartial.Err,
+							}
+						}
+						return lastMsgID, &PartialSendError{
+							Channel:       t.name,
+							SentSegments:  1,
+							TotalSegments: len(photoSegs),
+							LastMessageID: lastMsgID,
+							NoReplay:      true,
+							Err:           tailErr,
+						}
 					}
 					if tailID != "" {
 						lastMsgID = tailID
@@ -988,6 +1031,16 @@ func (t *TelegramClient) sendLegacyTextChunks(
 			res, err = t.callAPI(ctx, "sendMessage", plainPayload)
 		}
 		if err != nil {
+			if idx > 0 {
+				return lastMsgID, &PartialSendError{
+					Channel:       t.name,
+					SentSegments:  idx,
+					TotalSegments: len(segments),
+					LastMessageID: lastMsgID,
+					NoReplay:      true,
+					Err:           err,
+				}
+			}
 			return "", err
 		}
 		if id := extractTelegramMessageID(res); id != "" {
@@ -1011,8 +1064,8 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 	richButtons := ActionButtonsToRich(msg.Buttons)
 	kb := BuildInlineKeyboard(richButtons, !t.IsRichCircuitOpen())
 
-	// 若未提供正文与标题，仅原地更新按钮状态
-	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Text) == "" {
+	// 若未提供正文、标题与 RichHTML，仅原地更新按钮状态
+	if strings.TrimSpace(msg.Title) == "" && strings.TrimSpace(msg.Text) == "" && strings.TrimSpace(msg.RichHTML) == "" {
 		payload := map[string]any{
 			"chat_id":    chatID,
 			"message_id": msgID,
@@ -1026,11 +1079,49 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 		return ignoreNotModifiedError(err)
 	}
 
-	richHTML := BuildRichHTMLCard(msg.Title, msg.Text, RichRenderOptions{
-		TorrentLink:   msg.Link,
-		AllowExtended: !t.IsRichCircuitOpen(),
-	})
-	legacyHTML := DowngradeRichHTMLToLegacyHTML(richHTML)
+	allowExt := !t.IsRichCircuitOpen()
+	prepared := BuildRichMessageContent(msg, false, richButtons, allowExt)
+	richHTML := prepared.Content
+
+	// 优先尝试 Bot API 10.1+ editMessageText(rich_message) 原地刷新 Rich 卡片，不兼容时自动降级传统 HTML
+	if !msg.ForcePlain && (t.richEnabled || msg.ForceRich) && allowExt && strings.TrimSpace(richHTML) != "" {
+		richPayload := map[string]any{
+			"chat_id":      chatID,
+			"message_id":   msgID,
+			"rich_message": map[string]any{"html": richHTML},
+		}
+		if !strings.Contains(strings.ToLower(richHTML), "<tg-button-row") {
+			if kb != nil {
+				richPayload["reply_markup"] = kb
+			} else {
+				richPayload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
+			}
+		}
+		_, rerr := t.callAPI(ctx, "editMessageText", richPayload)
+		if rerr != nil && isExtendedButtonRejectedErr(rerr) {
+			downgraded := DowngradeRichButtonsInHTML(richHTML, richButtons)
+			richPayload["rich_message"] = map[string]any{"html": downgraded}
+			if !strings.Contains(strings.ToLower(downgraded), "<tg-button-row") {
+				if plainKB := BuildInlineKeyboard(richButtons, false); plainKB != nil {
+					richPayload["reply_markup"] = plainKB
+				} else {
+					richPayload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
+				}
+			}
+			_, rerr = t.callAPI(ctx, "editMessageText", richPayload)
+		}
+		if rerr == nil || ignoreNotModifiedError(rerr) == nil {
+			return nil
+		}
+		if isRateLimitErr(rerr) {
+			return rerr
+		}
+		if isRichUnsupportedErr(rerr) {
+			t.tripRichCircuit()
+		}
+	}
+
+	legacyHTML := DowngradeRichHTMLToLegacyHTML(prepared.FallbackHTML)
 	if legacyHTML == "" {
 		legacyHTML = "-"
 	}
@@ -1359,6 +1450,7 @@ func (t *TelegramClient) handleCallbackQuery(ctx context.Context, cb *TelegramCa
 			MessageID: msgID,
 			Title:     cbResp.UpdatedTitle,
 			Text:      cbResp.UpdatedText,
+			RichHTML:  cbResp.UpdatedRichHTML,
 			Buttons:   cbResp.Buttons,
 		})
 	}

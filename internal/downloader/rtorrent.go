@@ -777,30 +777,66 @@ func (r *RTorrentClient) RemoveTorrents(ctx context.Context, hashes []string, de
 		return &DeleteResult{}, nil
 	}
 
-	var cleanupDirs []string
+	var (
+		cleanupDirs   []string
+		residualPaths []string
+		fileErrs      []string
+		deletedCount  int
+	)
 	for _, h := range clean {
 		rpcHash := toRTorrentRPCHash(h)
 		var basePath string
+		var basePathErr error
 		if deleteFiles {
-			if val, err := r.callXMLRPC(ctx, "d.base_path", rpcHash); err == nil {
+			val, err := r.callXMLRPC(ctx, "d.base_path", rpcHash)
+			if err != nil {
+				basePathErr = err
+			} else {
 				basePath = strings.TrimSpace(xmlrpcToString(val))
 			}
 		}
 		if _, err := r.callXMLRPC(ctx, "d.erase", rpcHash); err != nil {
-			return nil, err
+			res := &DeleteResult{
+				DeletedCount:  deletedCount,
+				ResidualPaths: residualPaths,
+				FileErrors:    fileErrs,
+			}
+			return res, err
 		}
-		if deleteFiles && basePath != "" {
-			mapped := ApplyPathMappingsToLocal(basePath, r.cfg.PathMappings)
-			if isSafeDeletePath(mapped, r.cfg.DownloadRoot) {
-				if info, statErr := os.Stat(mapped); statErr == nil {
-					if info.IsDir() {
-						_ = os.RemoveAll(mapped)
-						cleanupDirs = append(cleanupDirs, filepath.Dir(mapped))
-					} else {
-						_ = os.Remove(mapped)
-						cleanupDirs = append(cleanupDirs, filepath.Dir(mapped))
-					}
+		deletedCount++
+		if deleteFiles {
+			if basePathErr != nil {
+				fileErrs = append(fileErrs, fmt.Sprintf("查询种子(%s)本地路径失败，未能删除本地文件: %v", h, basePathErr))
+				continue
+			}
+			if basePath != "" {
+				mapped := ApplyPathMappingsToLocal(basePath, r.cfg.PathMappings)
+				if !isSafeDeletePath(mapped, r.cfg.DownloadRoot) {
+					residualPaths = append(residualPaths, mapped)
+					fileErrs = append(fileErrs, fmt.Sprintf("拒绝删除边界外路径 %s", mapped))
+					continue
 				}
+				info, statErr := os.Stat(mapped)
+				if statErr != nil {
+					if os.IsNotExist(statErr) {
+						continue
+					}
+					residualPaths = append(residualPaths, mapped)
+					fileErrs = append(fileErrs, fmt.Sprintf("检查本地文件失败(%s): %v", mapped, statErr))
+					continue
+				}
+				var rmErr error
+				if info.IsDir() {
+					rmErr = os.RemoveAll(mapped)
+				} else {
+					rmErr = os.Remove(mapped)
+				}
+				if rmErr != nil && !os.IsNotExist(rmErr) {
+					residualPaths = append(residualPaths, mapped)
+					fileErrs = append(fileErrs, fmt.Sprintf("删除本地文件失败(%s): %v", mapped, rmErr))
+					continue
+				}
+				cleanupDirs = append(cleanupDirs, filepath.Dir(mapped))
 			}
 		}
 	}
@@ -809,10 +845,19 @@ func (r *RTorrentClient) RemoveTorrents(ctx context.Context, hashes []string, de
 	if deleteFiles && len(cleanupDirs) > 0 && strings.TrimSpace(r.cfg.DownloadRoot) != "" {
 		removedDirs = CleanupEmptyDirTree(cleanupDirs, r.cfg.DownloadRoot)
 	}
-	return &DeleteResult{
-		DeletedCount: len(clean),
-		RemovedDirs:  removedDirs,
-	}, nil
+	res := &DeleteResult{
+		DeletedCount:  deletedCount,
+		RemovedDirs:   removedDirs,
+		ResidualPaths: residualPaths,
+		FileErrors:    fileErrs,
+	}
+	if len(fileErrs) > 0 {
+		return res, &DriverError{
+			Driver:  TypeRTorrent,
+			Message: fmt.Sprintf("已移除 %d 个种子，但本地文件删除存在 %d 处失败（残留 %d 项）: %s", deletedCount, len(fileErrs), len(residualPaths), strings.Join(fileErrs, "; ")),
+		}
+	}
+	return res, nil
 }
 
 func isSafeDeletePath(targetPath, downloadRoot string) bool {
@@ -848,13 +893,16 @@ func (r *RTorrentClient) SetTorrentTags(ctx context.Context, hashes []string, ta
 		rpcHash := toRTorrentRPCHash(h)
 		finalTags := targetTags
 		if appendMode {
-			if val, err := r.callXMLRPC(ctx, "d.custom1", rpcHash); err == nil {
-				cur := xmlrpcToString(val)
-				if dec, uerr := url.QueryUnescape(cur); uerr == nil {
-					cur = dec
-				}
-				finalTags = NormalizeTags(append(NormalizeTags([]string{cur}), targetTags...))
+			// BUG-238：追加模式下读取 d.custom1 失败必须返回错误，严禁覆盖丢失原有标签
+			val, err := r.callXMLRPC(ctx, "d.custom1", rpcHash)
+			if err != nil {
+				return fmt.Errorf("rtorrent 追加标签前读取现有标签失败(%s): %w", h, err)
 			}
+			cur := xmlrpcToString(val)
+			if dec, uerr := url.QueryUnescape(cur); uerr == nil {
+				cur = dec
+			}
+			finalTags = NormalizeTags(append(NormalizeTags([]string{cur}), targetTags...))
 		}
 		if _, err := r.callXMLRPC(ctx, "d.custom1.set", rpcHash, strings.Join(finalTags, ",")); err != nil {
 			return err

@@ -160,11 +160,17 @@ func (m *Manager) defaultOfficialRegistry() RegistrySource {
 }
 
 // ListRegistries 返回全部插件源（内置官方源恒排首位）与当前 GitHub 下载加速前缀。
+// BUG-252：严格区分未配置与存储读取失败，读取异常时 fail-closed 返回错误。
 func (m *Manager) ListRegistries(ctx context.Context) ([]RegistrySource, string, error) {
 	var saved []RegistrySource
-	_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved)
+	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
+		return nil, "", fmt.Errorf("读取插件源列表失败: %w", err)
+	}
 
-	proxy := m.GetDownloadProxy(ctx)
+	proxy, err := m.getDownloadProxyStrict(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取下载加速代理配置失败: %w", err)
+	}
 	official := m.defaultOfficialRegistry()
 	out := []RegistrySource{official}
 	seen := map[string]struct{}{official.ID: {}}
@@ -245,14 +251,16 @@ func (m *Manager) ValidateDownloadProxy(ctx context.Context, proxyPrefix string)
 	return clean, nil
 }
 
-// AddRegistry 添加或更新一个自定义插件源。
+// AddRegistry 添加或更新一个自定义插件源（读取现有源列表失败时 fail-closed，严禁以空列表覆盖持久化源）。
 func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*RegistrySource, error) {
 	validated, err := m.ValidateRegistrySource(ctx, src)
 	if err != nil {
 		return nil, err
 	}
 	var saved []RegistrySource
-	_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved)
+	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
+		return nil, fmt.Errorf("读取现有插件源列表失败，中止写入以防覆盖: %w", err)
+	}
 	updated := false
 	for i := range saved {
 		if saved[i].ID == validated.ID {
@@ -270,7 +278,7 @@ func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*Registr
 	return &validated, nil
 }
 
-// SaveRegistryAndProxy 原子校验插件源与下载加速代理后统一持久化，任一校验失败均不产生部分落库。
+// SaveRegistryAndProxy 原子校验插件源与下载加速代理后统一持久化，任一校验或读取失败均不产生部分落库或覆盖。
 func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource, downloadProxy *string) (*RegistrySource, error) {
 	var (
 		validatedSrc   *RegistrySource
@@ -292,7 +300,9 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 	}
 	var prevSaved []RegistrySource
 	if validatedSrc != nil {
-		_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &prevSaved)
+		if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &prevSaved); err != nil {
+			return nil, fmt.Errorf("读取现有插件源列表失败，中止写入以防覆盖: %w", err)
+		}
 		nextSaved := make([]RegistrySource, len(prevSaved))
 		copy(nextSaved, prevSaved)
 		updated := false
@@ -313,7 +323,9 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 	if downloadProxy != nil {
 		if err := m.setSystemConfigValue(ctx, sysCfgPluginDownloadProxy, validatedProxy); err != nil {
 			if validatedSrc != nil {
-				_ = m.setSystemConfigValue(ctx, sysCfgPluginRegistries, prevSaved)
+				if rbErr := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, prevSaved); rbErr != nil {
+					return nil, fmt.Errorf("保存下载加速代理失败: %w（且回滚插件源列表失败: %v）", err, rbErr)
+				}
 			}
 			return nil, err
 		}
@@ -321,7 +333,7 @@ func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource,
 	return validatedSrc, nil
 }
 
-// RemoveRegistry 删除一个自定义插件源（内置官方源不可删除）。
+// RemoveRegistry 删除一个自定义插件源（内置官方源不可删除；读取持久化列表失败时 fail-closed）。
 func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 	id := strings.TrimSpace(registryID)
 	if id == "" {
@@ -331,7 +343,9 @@ func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 		return errors.New("内置官方插件源不可删除")
 	}
 	var saved []RegistrySource
-	_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved)
+	if _, err := m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved); err != nil {
+		return fmt.Errorf("读取现有插件源列表失败: %w", err)
+	}
 	kept := make([]RegistrySource, 0, len(saved))
 	found := false
 	for _, s := range saved {
@@ -347,13 +361,26 @@ func (m *Manager) RemoveRegistry(ctx context.Context, registryID string) error {
 	return m.setSystemConfigValue(ctx, sysCfgPluginRegistries, kept)
 }
 
+func (m *Manager) getDownloadProxyStrict(ctx context.Context) (string, error) {
+	var proxy string
+	ok, err := m.getSystemConfigJSON(ctx, sysCfgPluginDownloadProxy, &proxy)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", nil
+	}
+	return strings.TrimSpace(proxy), nil
+}
+
 // GetDownloadProxy 读取当前配置的 GitHub 下载加速前缀（PluginDownloadProxy）。
 func (m *Manager) GetDownloadProxy(ctx context.Context) string {
-	var proxy string
-	if ok, _ := m.getSystemConfigJSON(ctx, sysCfgPluginDownloadProxy, &proxy); ok {
-		return strings.TrimSpace(proxy)
+	proxy, err := m.getDownloadProxyStrict(ctx)
+	if err != nil {
+		m.logHost("WARN", "plugin", "读取下载加速代理配置失败", map[string]any{"error": err.Error()})
+		return ""
 	}
-	return ""
+	return proxy
 }
 
 // SetDownloadProxy 设置或清空 GitHub 下载加速前缀。
@@ -551,8 +578,11 @@ func normalizeRegistryURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
-func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources []RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, officialFetched *fetchedRegistry, officialErr error) {
-	sources, proxyPrefix, _ = m.ListRegistries(ctx)
+func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources []RegistrySource, proxyPrefix string, verifiedMap map[string]pluginsdk.VerifiedPublisher, officialFetched *fetchedRegistry, officialErr error, listErr error) {
+	sources, proxyPrefix, listErr = m.ListRegistries(ctx)
+	if listErr != nil {
+		return nil, "", nil, nil, nil, listErr
+	}
 	verifiedMap = make(map[string]pluginsdk.VerifiedPublisher)
 	for _, src := range sources {
 		if src.ID == officialRegistryID && src.Enabled {
@@ -567,7 +597,7 @@ func (m *Manager) loadAllRegistriesWithVerifiedMap(ctx context.Context) (sources
 			break
 		}
 	}
-	return sources, proxyPrefix, verifiedMap, officialFetched, officialErr
+	return sources, proxyPrefix, verifiedMap, officialFetched, officialErr, nil
 }
 
 // FetchCatalog 聚合拉取全部已启用插件源目录，判定信任等级、核心版本兼容性与可升级标记。
@@ -577,7 +607,10 @@ func (m *Manager) FetchCatalog(ctx context.Context) (*CatalogResponse, error) {
 		platformKey = runtime.GOOS + "/" + runtime.GOARCH
 	}
 
-	sources, proxyPrefix, verifiedMap, officialFetched, officialErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	if listErr != nil {
+		return nil, listErr
+	}
 
 	installed := make(map[string]PluginDetail)
 	for _, d := range m.ListPluginDetails() {
@@ -826,7 +859,10 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 	if pid == "" {
 		return nil, pluginsdk.RegistryPlugin{}, errors.New("plugin_id 不能为空")
 	}
-	sources, proxyPrefix, verifiedMap, officialFetched, officialErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	sources, proxyPrefix, verifiedMap, officialFetched, officialErr, listErr := m.loadAllRegistriesWithVerifiedMap(ctx)
+	if listErr != nil {
+		return nil, pluginsdk.RegistryPlugin{}, listErr
+	}
 	var targetSrc *RegistrySource
 	for i := range sources {
 		if sources[i].ID == regID {
@@ -859,6 +895,11 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 // 权限确认完整覆盖 -> 按 GOOS/GOARCH 下载 -> sha256 校验 -> 安全解压 -> manifest 一致性复核 ->
 // ELF/Mach-O 架构头校验 -> 停旧版并备份最近 2 版 -> 原子替换 -> 握手启动（失败自动回滚）-> 写入授权快照。
 func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetail, error) {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
 	if pid := strings.TrimSpace(req.PluginID); pid != "" {
 		flightKey, ok := m.tryAcquireInstallFlight(pid)
 		if !ok {
@@ -917,6 +958,11 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetai
 
 // InstallFromArchive 从本地上传的 .tar.gz / .zip 归档安装插件（信任等级固定为 community）。
 func (m *Manager) InstallFromArchive(ctx context.Context, archivePath, origFilename string, confirmedPerms []string, actor string) (*PluginDetail, error) {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
 	if _, err := CurrentPlatformKey(); err != nil {
 		return nil, err
 	}
@@ -1044,7 +1090,12 @@ func (m *Manager) installExtractedArchive(
 		meta.Publisher = manifest.Author
 	}
 
-	// 2. 单飞与每插件互斥锁：防止并发安装/升级同一插件发生竞态覆写
+	// BUG-245：安装前校验 storage_namespace 唯一归属，禁止不同插件声明相同命名空间
+	if err := m.checkNamespaceConflict(manifest.ID, manifest.StorageNamespace); err != nil {
+		return nil, err
+	}
+
+	// 2. 单飞与每插件统一生命周期锁：防止并发安装/升级/启停/卸载同一插件发生竞态
 	if !flightPreAcquired {
 		flightKey, ok := m.tryAcquireInstallFlight(manifest.ID)
 		if !ok {
@@ -1052,33 +1103,188 @@ func (m *Manager) installExtractedArchive(
 		}
 		defer m.releaseInstallFlight(flightKey)
 	}
-	lock := m.pluginInstallLock(manifest.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	if prev := m.findPlugin(manifest.ID); prev != nil {
+		m.cancelPluginStarting(prev)
+	}
+	opLock := m.pluginOpLock(manifest.ID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return nil, ErrManagerClosed
+	}
+	// 拿到锁后再次复核 storage_namespace 冲突
+	if err := m.checkNamespaceConflict(manifest.ID, manifest.StorageNamespace); err != nil {
+		return nil, err
+	}
 
 	targetDir := filepath.Join(m.cfg.PluginsDir, manifest.ID)
-	var oldDir string
-	var oldVersion string
-	var oldBackupPath string
-	var oldGrantRec *PluginGrantRecord
-	var oldMetaRec *InstalledPluginMeta
-	hadExisting := false
+	var (
+		oldDir            string
+		oldVersion        string
+		oldBackupPath     string
+		oldGrantRec       *PluginGrantRecord
+		hadOldGrant       bool
+		oldMetaRec        *InstalledPluginMeta
+		hadOldMeta        bool
+		oldMemGrant       *PluginGrantRecord
+		oldMemMeta        InstalledPluginMeta
+		oldManifest       pluginsdk.Manifest
+		hasOldManifest    bool
+		oldWasRunning     bool
+		hadExisting       bool
+		backupMovedOldDir bool
+		dirSwapped        bool
+		grantWritten      bool
+		metaWritten       bool
+		memUpdated        bool
+		updatedMP         *managedPlugin
+	)
 
 	if existing := m.findPlugin(manifest.ID); existing != nil {
 		hadExisting = true
 		existing.mu.RLock()
 		oldDir = existing.dir
+		oldManifest = existing.manifest
+		hasOldManifest = true
 		oldVersion = existing.manifest.Version
+		oldWasRunning = existing.state == StateRunning && existing.runtime != nil
+		if existing.grants != nil {
+			cp := *existing.grants
+			cp.Granted = append([]string(nil), existing.grants.Granted...)
+			oldMemGrant = &cp
+		}
+		oldMemMeta = existing.meta
 		existing.mu.RUnlock()
-		oldGrantRec, _, _ = m.loadGrantRecord(ctx, manifest.ID)
-		oldMetaRec, _, _ = m.loadPluginMeta(ctx, manifest.ID)
-		_ = m.StopPlugin(ctx, manifest.ID)
+
+		var gErr, mErr error
+		oldGrantRec, hadOldGrant, gErr = m.loadGrantRecord(ctx, manifest.ID)
+		if gErr != nil {
+			return nil, fmt.Errorf("升级前读取旧授权记录失败，中止升级: %w", gErr)
+		}
+		oldMetaRec, hadOldMeta, mErr = m.loadPluginMeta(ctx, manifest.ID)
+		if mErr != nil {
+			return nil, fmt.Errorf("升级前读取旧元数据失败，中止升级: %w", mErr)
+		}
+		m.stopPluginLocked(ctx, existing)
 	} else if st, sErr := os.Stat(targetDir); sErr == nil && st.IsDir() {
 		hadExisting = true
 		oldDir = targetDir
 		if oldM, mErr := pluginsdk.LoadManifestFile(filepath.Join(targetDir, "manifest.yaml")); mErr == nil {
+			oldManifest = *oldM
+			hasOldManifest = true
 			oldVersion = oldM.Version
 		}
+		var gErr, mErr error
+		oldGrantRec, hadOldGrant, gErr = m.loadGrantRecord(ctx, manifest.ID)
+		if gErr != nil {
+			return nil, fmt.Errorf("升级前读取旧授权记录失败，中止升级: %w", gErr)
+		}
+		oldMetaRec, hadOldMeta, mErr = m.loadPluginMeta(ctx, manifest.ID)
+		if mErr != nil {
+			return nil, fmt.Errorf("升级前读取旧元数据失败，中止升级: %w", mErr)
+		}
+	}
+
+	// BUG-213：统一幂等安装/升级事务补偿函数，确保目录替换、授权/元数据写、内存更新与启动任一失败均完整回滚。
+	compensated := false
+	compensate := func(cause error) error {
+		if compensated {
+			return cause
+		}
+		compensated = true
+		var compErrs []error
+
+		if memUpdated && updatedMP != nil {
+			m.stopPluginLocked(ctx, updatedMP)
+		}
+		if dirSwapped {
+			if err := os.RemoveAll(targetDir); err != nil {
+				compErrs = append(compErrs, fmt.Errorf("清理失败的新版目录失败: %w", err))
+			}
+		}
+
+		if hadExisting {
+			restoreDir := oldDir
+			if restoreDir == "" {
+				restoreDir = targetDir
+			}
+			if (backupMovedOldDir || dirSwapped) && oldBackupPath != "" {
+				if err := copyOrMoveDir(oldBackupPath, restoreDir); err != nil {
+					compErrs = append(compErrs, fmt.Errorf("恢复旧版插件目录失败: %w", err))
+				}
+			}
+			if grantWritten {
+				if hadOldGrant && oldGrantRec != nil {
+					if err := m.saveGrantRecord(context.Background(), oldGrantRec); err != nil {
+						compErrs = append(compErrs, fmt.Errorf("恢复旧版授权记录失败: %w", err))
+					}
+				} else {
+					if err := m.deleteGrantRecord(context.Background(), manifest.ID); err != nil {
+						compErrs = append(compErrs, fmt.Errorf("清理部分写入的新版授权记录失败: %w", err))
+					}
+				}
+			}
+			if metaWritten {
+				if hadOldMeta && oldMetaRec != nil {
+					if err := m.savePluginMeta(context.Background(), oldMetaRec); err != nil {
+						compErrs = append(compErrs, fmt.Errorf("恢复旧版元数据失败: %w", err))
+					}
+				} else {
+					if err := m.deletePluginMeta(context.Background(), manifest.ID); err != nil {
+						compErrs = append(compErrs, fmt.Errorf("清理部分写入的新版元数据失败: %w", err))
+					}
+				}
+			}
+			var restoredManifest pluginsdk.Manifest
+			manifestOK := false
+			if restoredM, mErr := pluginsdk.LoadManifestFile(filepath.Join(restoreDir, "manifest.yaml")); mErr == nil {
+				restoredManifest = *restoredM
+				manifestOK = true
+			} else if hasOldManifest {
+				restoredManifest = oldManifest
+				manifestOK = true
+			}
+			if manifestOK {
+				restoreGrant := oldGrantRec
+				if restoreGrant == nil {
+					restoreGrant = oldMemGrant
+				}
+				restoreMeta := oldMemMeta
+				if oldMetaRec != nil {
+					restoreMeta = *oldMetaRec
+				}
+				restoredMP, rErr := m.registerOrUpdateManagedPlugin(restoreDir, restoredManifest, restoreGrant, restoreMeta)
+				if rErr != nil {
+					compErrs = append(compErrs, fmt.Errorf("恢复旧版内存状态失败: %w", rErr))
+				} else if oldWasRunning {
+					if sErr := m.startPluginLocked(context.Background(), restoredMP); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
+						compErrs = append(compErrs, fmt.Errorf("重启旧版插件失败: %w", sErr))
+					}
+				}
+			}
+		} else {
+			m.removePluginFromMemory(manifest.ID)
+			if grantWritten {
+				if err := m.deleteGrantRecord(context.Background(), manifest.ID); err != nil {
+					compErrs = append(compErrs, fmt.Errorf("清理首次安装残留授权记录失败: %w", err))
+				}
+			}
+			if metaWritten {
+				if err := m.deletePluginMeta(context.Background(), manifest.ID); err != nil {
+					compErrs = append(compErrs, fmt.Errorf("清理首次安装残留元数据失败: %w", err))
+				}
+			}
+		}
+
+		if len(compErrs) > 0 {
+			m.logHost("ERROR", "plugin:"+manifest.ID, "安装/升级失败且回滚补偿出现部分错误", map[string]any{
+				"cause":      cause.Error(),
+				"comp_error": errors.Join(compErrs...).Error(),
+			})
+			return fmt.Errorf("%w（补偿恢复部分失败: %v）", cause, errors.Join(compErrs...))
+		}
+		return cause
 	}
 
 	// 3. 若存在旧版，移入 <CONFIG_DIR>/plugin_backups/<id>/<oldVer>/（保留最近 2 版）
@@ -1088,9 +1294,15 @@ func (m *Manager) installExtractedArchive(
 		}
 		backupDir, bErr := m.backupPluginDir(manifest.ID, oldVersion, oldDir)
 		if bErr != nil {
+			if oldWasRunning {
+				if cur := m.findPlugin(manifest.ID); cur != nil {
+					_ = m.startPluginLocked(context.Background(), cur)
+				}
+			}
 			return nil, fmt.Errorf("备份旧版插件失败: %w", bErr)
 		}
 		oldBackupPath = backupDir
+		backupMovedOldDir = true
 	}
 
 	// 若旧目录与标准目标目录不同名且 targetDir 仍存在，清理残留
@@ -1100,15 +1312,12 @@ func (m *Manager) installExtractedArchive(
 
 	// 4. 原子替换目标目录
 	if err := os.Rename(stageDir, targetDir); err != nil {
-		// 恢复旧版
-		if oldBackupPath != "" {
-			_ = copyOrMoveDir(oldBackupPath, targetDir)
-		}
-		return nil, fmt.Errorf("原子替换插件目录失败: %w", err)
+		return nil, compensate(fmt.Errorf("原子替换插件目录失败: %w", err))
 	}
 	cleanupStage = false
+	dirSwapped = true
 
-	// 写入新授权快照与信任元数据
+	// 5. 写入新授权快照与信任元数据（任一失败均自动事务补偿）
 	newGrant := &PluginGrantRecord{
 		PluginID:  manifest.ID,
 		Version:   manifest.Version,
@@ -1117,48 +1326,30 @@ func (m *Manager) installExtractedArchive(
 		GrantedBy: meta.InstalledBy,
 	}
 	if err := m.saveGrantRecord(ctx, newGrant); err != nil {
-		return nil, err
+		return nil, compensate(fmt.Errorf("写入插件授权记录失败: %w", err))
 	}
+	grantWritten = true
+
 	if err := m.savePluginMeta(ctx, &meta); err != nil {
-		return nil, err
+		return nil, compensate(fmt.Errorf("写入插件元数据失败: %w", err))
 	}
+	metaWritten = true
 
-	// 注册/更新内存对象并执行真实拉起握手验证
-	m.registerOrUpdateManagedPlugin(targetDir, *manifest, newGrant, meta)
+	// 6. 注册/更新内存对象并执行真实拉起握手验证
+	mpNew, regErr := m.registerOrUpdateManagedPlugin(targetDir, *manifest, newGrant, meta)
+	if regErr != nil {
+		return nil, compensate(fmt.Errorf("注册插件内存状态失败: %w", regErr))
+	}
+	updatedMP = mpNew
+	memUpdated = true
 
-	startErr := m.StartPlugin(ctx, manifest.ID)
+	startErr := m.startPluginLocked(ctx, mpNew)
 	if startErr != nil && !errors.Is(startErr, ErrMissingDependencies) {
-		// 握手或初始化失败 -> 自动回滚！
 		m.logHost("ERROR", "plugin:"+manifest.ID, "新版插件握手启动失败，触发自动回滚", map[string]any{
 			"version": manifest.Version,
 			"error":   startErr.Error(),
 		})
-		_ = m.StopPlugin(ctx, manifest.ID)
-		_ = os.RemoveAll(targetDir)
-
-		if hadExisting && oldBackupPath != "" {
-			if restoreErr := copyOrMoveDir(oldBackupPath, targetDir); restoreErr == nil {
-				if oldGrantRec != nil {
-					_ = m.saveGrantRecord(ctx, oldGrantRec)
-				}
-				if oldMetaRec != nil {
-					_ = m.savePluginMeta(ctx, oldMetaRec)
-				}
-				if restoredM, mErr := pluginsdk.LoadManifestFile(filepath.Join(targetDir, "manifest.yaml")); mErr == nil {
-					var restoreMeta InstalledPluginMeta
-					if oldMetaRec != nil {
-						restoreMeta = *oldMetaRec
-					}
-					m.registerOrUpdateManagedPlugin(targetDir, *restoredM, oldGrantRec, restoreMeta)
-					_ = m.StartPlugin(ctx, manifest.ID)
-				}
-			}
-		} else {
-			m.removePluginFromMemory(manifest.ID)
-			_ = m.deleteGrantRecord(ctx, manifest.ID)
-			_ = m.deletePluginMeta(ctx, manifest.ID)
-		}
-		return nil, fmt.Errorf("插件 %s v%s 启动握手失败，已自动回滚: %w", manifest.ID, manifest.Version, startErr)
+		return nil, compensate(fmt.Errorf("插件 %s v%s 启动握手失败，已自动回滚: %w", manifest.ID, manifest.Version, startErr))
 	}
 
 	m.pruneBackups(manifest.ID, maxBackupVersions)
@@ -1172,7 +1363,13 @@ func (m *Manager) installExtractedArchive(
 }
 
 // Rollback 将指定插件回滚到 <CONFIG_DIR>/plugin_backups/<id>/ 中的指定版本或最近上一版本。
+// BUG-248：保留当前版本临时回退点至回滚版本成功启动，任意环节失败自动恢复当前版本目录、内存与运行态。
 func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) (*PluginDetail, error) {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
 	rawID := strings.TrimSpace(pluginID)
 	if err := ValidatePluginID(rawID); err != nil {
 		return nil, err
@@ -1186,9 +1383,18 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 		return nil, err
 	}
 
-	lock := m.pluginInstallLock(canonicalID)
-	lock.Lock()
-	defer lock.Unlock()
+	m.cancelPluginStarting(mp)
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return nil, ErrManagerClosed
+	}
+	mp = m.findPlugin(canonicalID)
+	if mp == nil {
+		return nil, fmt.Errorf("未找到已安装插件: %s", rawID)
+	}
 
 	backups, err := m.ListBackups(canonicalID)
 	if err != nil || len(backups) == 0 {
@@ -1235,63 +1441,150 @@ func (m *Manager) Rollback(ctx context.Context, pluginID, targetVersion string) 
 	if err != nil {
 		return nil, fmt.Errorf("备份版本 %s 的 manifest 损坏: %w", chosen, err)
 	}
+	if backupManifest.ID != canonicalID {
+		return nil, fmt.Errorf("备份版本 %s 的 manifest.id (%s) 与目标插件 (%s) 不一致", chosen, backupManifest.ID, canonicalID)
+	}
+	if err := m.checkNamespaceConflict(canonicalID, backupManifest.StorageNamespace); err != nil {
+		return nil, fmt.Errorf("备份版本 %s 命名空间冲突: %w", chosen, err)
+	}
 
-	_ = m.StopPlugin(ctx, canonicalID)
+	grantRec, _, gErr := m.loadGrantRecord(ctx, canonicalID)
+	if gErr != nil {
+		return nil, fmt.Errorf("回滚前读取插件授权记录失败: %w", gErr)
+	}
+	metaRec, _, mErr := m.loadPluginMeta(ctx, canonicalID)
+	if mErr != nil {
+		return nil, fmt.Errorf("回滚前读取插件元数据失败: %w", mErr)
+	}
+
+	// 保存当前版本完整快照以便失败时自动恢复
+	mp.mu.RLock()
+	oldManifest := mp.manifest
+	oldDir := mp.dir
+	oldWasRunning := mp.state == StateRunning && mp.runtime != nil
+	var oldMemGrant *PluginGrantRecord
+	if mp.grants != nil {
+		cp := *mp.grants
+		cp.Granted = append([]string(nil), mp.grants.Granted...)
+		oldMemGrant = &cp
+	}
+	oldMemMeta := mp.meta
+	mp.mu.RUnlock()
 
 	pluginsRoot, err := filepath.Abs(m.cfg.PluginsDir)
 	if err != nil {
 		return nil, err
 	}
 	targetDir := filepath.Join(pluginsRoot, canonicalID)
-	if mp != nil {
-		mp.mu.RLock()
-		if mp.dir != "" {
-			if absMPDir, aErr := filepath.Abs(mp.dir); aErr == nil {
-				targetDir = absMPDir
-			}
+	if oldDir != "" {
+		if absMPDir, aErr := filepath.Abs(oldDir); aErr == nil {
+			targetDir = absMPDir
 		}
-		mp.mu.RUnlock()
 	}
 	if _, err := domain.ValidatePathStrictlyUnderRoots(targetDir, pluginsRoot); err != nil {
 		return nil, fmt.Errorf("插件目标目录越界拦截: %w", err)
 	}
 
-	// 将当前版本移出至临时回退点以保证失败可恢复
+	m.stopPluginLocked(ctx, mp)
+
+	// 将当前版本移出至临时回退点并一直保留到回滚版本成功启动
 	tmpCurrent, err := os.MkdirTemp(m.cfg.PluginsDir, ".rollback-prev-*")
 	if err != nil {
+		if oldWasRunning {
+			_ = m.startPluginLocked(context.Background(), mp)
+		}
 		return nil, err
 	}
 	_ = os.RemoveAll(tmpCurrent)
 	hadCurrent := false
 	if _, sErr := os.Stat(targetDir); sErr == nil {
 		if err := os.Rename(targetDir, tmpCurrent); err != nil {
+			if oldWasRunning {
+				_ = m.startPluginLocked(context.Background(), mp)
+			}
 			return nil, fmt.Errorf("切换当前版本目录失败: %w", err)
 		}
 		hadCurrent = true
 	}
 
-	if err := copyOrMoveDir(backupPath, targetDir); err != nil {
-		if hadCurrent {
-			_ = os.Rename(tmpCurrent, targetDir)
+	keepTmpCurrent := hadCurrent
+	defer func() {
+		if !keepTmpCurrent && hadCurrent {
+			_ = os.RemoveAll(tmpCurrent)
 		}
-		return nil, fmt.Errorf("恢复备份目录失败: %w", err)
-	}
-	if hadCurrent {
-		_ = os.RemoveAll(tmpCurrent)
+	}()
+
+	restoredCurrent := false
+	restoreCurrent := func(cause error) error {
+		if restoredCurrent {
+			return cause
+		}
+		restoredCurrent = true
+		var compErrs []error
+
+		m.stopPluginLocked(ctx, mp)
+		if err := os.RemoveAll(targetDir); err != nil {
+			compErrs = append(compErrs, fmt.Errorf("清理失败的回滚目录失败: %w", err))
+		}
+		if hadCurrent {
+			if rErr := os.Rename(tmpCurrent, targetDir); rErr != nil {
+				if cErr := copyOrMoveDir(tmpCurrent, targetDir); cErr != nil {
+					compErrs = append(compErrs, fmt.Errorf("恢复当前版本目录失败: %w", cErr))
+				} else {
+					keepTmpCurrent = false
+				}
+			} else {
+				keepTmpCurrent = false
+			}
+		}
+		restoreGrant := oldMemGrant
+		if restoreGrant == nil {
+			restoreGrant = grantRec
+		}
+		restoredMP, regErr := m.registerOrUpdateManagedPlugin(targetDir, oldManifest, restoreGrant, oldMemMeta)
+		if regErr != nil {
+			compErrs = append(compErrs, fmt.Errorf("恢复当前版本内存状态失败: %w", regErr))
+		} else if oldWasRunning {
+			if sErr := m.startPluginLocked(context.Background(), restoredMP); sErr != nil && !errors.Is(sErr, ErrMissingDependencies) {
+				compErrs = append(compErrs, fmt.Errorf("重启当前版本插件失败: %w", sErr))
+			}
+		}
+		if len(compErrs) > 0 {
+			m.logHost("ERROR", "plugin:"+canonicalID, "手动回滚失败且恢复当前版本出现部分错误", map[string]any{
+				"target_version": chosen,
+				"cause":          cause.Error(),
+				"comp_error":     errors.Join(compErrs...).Error(),
+			})
+			return fmt.Errorf("%w（恢复当前版本部分失败: %v）", cause, errors.Join(compErrs...))
+		}
+		return cause
 	}
 
-	grantRec, _, _ := m.loadGrantRecord(ctx, canonicalID)
-	metaRec, _, _ := m.loadPluginMeta(ctx, canonicalID)
+	if err := copyOrMoveDir(backupPath, targetDir); err != nil {
+		return nil, restoreCurrent(fmt.Errorf("恢复备份目录失败: %w", err))
+	}
+
 	var meta InstalledPluginMeta
 	if metaRec != nil {
 		meta = *metaRec
 	} else {
 		meta = InstalledPluginMeta{PluginID: canonicalID, TrustLevel: pluginsdk.TrustLevelCommunity}
 	}
-	m.registerOrUpdateManagedPlugin(targetDir, *backupManifest, grantRec, meta)
-	if err := m.StartPlugin(ctx, canonicalID); err != nil && !errors.Is(err, ErrMissingDependencies) {
-		return nil, fmt.Errorf("回滚版本 %s 启动失败: %w", chosen, err)
+	mpUpdated, regErr := m.registerOrUpdateManagedPlugin(targetDir, *backupManifest, grantRec, meta)
+	if regErr != nil {
+		return nil, restoreCurrent(fmt.Errorf("更新回滚版本内存状态失败: %w", regErr))
 	}
+	if err := m.startPluginLocked(ctx, mpUpdated); err != nil && !errors.Is(err, ErrMissingDependencies) {
+		m.logHost("ERROR", "plugin:"+canonicalID, "手动回滚版本启动失败，自动恢复原版本", map[string]any{
+			"target_version": chosen,
+			"restore_ver":    oldManifest.Version,
+			"error":          err.Error(),
+		})
+		return nil, restoreCurrent(fmt.Errorf("回滚版本 %s 启动失败: %w", chosen, err))
+	}
+
+	// 回滚版本已成功启动，允许 defer 删除临时当前版本备份
+	keepTmpCurrent = false
 
 	m.logHost("INFO", "plugin:"+canonicalID, "已回滚插件到历史版本", map[string]any{"version": chosen})
 	m.notifyLifecycle(canonicalID, "rolled_back")
@@ -1310,9 +1603,15 @@ func (m *Manager) FindWorkflowRefs(ctx context.Context, pluginID string) ([]Work
 	return m.caps.WorkflowRefs.FindPluginWorkflowRefs(ctx, canonicalID)
 }
 
-// Uninstall 卸载指定插件：先检查工作流引用、停止进程、删除插件目录与授权元数据；
+// Uninstall 卸载指定插件：先预检工作流引用（预检失败立即中止），再停止进程、删除插件目录与授权元数据；
 // purgeData 默认 false 保留插件 KV/Config/私有目录数据，仅显式传 true 时彻底清除。
+// BUG-249 / BUG-251：取消在途启动并串行持有插件生命周期锁，不吞掉预检或任意删除错误。
 func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool) (*UninstallResult, error) {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
 	if err := ValidatePluginID(pluginID); err != nil {
 		return nil, err
 	}
@@ -1320,46 +1619,93 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeData bool
 	if mp == nil {
 		return nil, fmt.Errorf("未找到插件: %s", pluginID)
 	}
+	canonicalID := mp.getManifest().ID
+
+	// 先取消可能正在进行中的启动，防止 opLock 被慢 /init 阻塞（BUG-249）
+	m.cancelPluginStarting(mp)
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return nil, ErrManagerClosed
+	}
+	mp = m.findPlugin(canonicalID)
+	if mp == nil {
+		return nil, fmt.Errorf("未找到插件: %s", pluginID)
+	}
 	manifest := mp.getManifest()
-	canonicalID := manifest.ID
 
-	lock := m.pluginInstallLock(canonicalID)
-	lock.Lock()
-	defer lock.Unlock()
+	// BUG-251：预检工作流引用失败必须立即中止卸载，不停止插件也不删文件/数据
+	refs, refErr := m.FindWorkflowRefs(ctx, canonicalID)
+	if refErr != nil {
+		return nil, fmt.Errorf("卸载前查询插件 %s 工作流引用失败: %w", canonicalID, refErr)
+	}
 
-	refs, _ := m.FindWorkflowRefs(ctx, canonicalID)
-	_ = m.StopPlugin(ctx, canonicalID)
+	m.stopPluginLocked(ctx, mp)
 
 	mp.mu.RLock()
 	pluginDir := mp.dir
 	mp.mu.RUnlock()
 
-	m.removePluginFromMemory(canonicalID)
+	var errs []error
 	if pluginDir != "" {
-		_ = os.RemoveAll(pluginDir)
+		if err := os.RemoveAll(pluginDir); err != nil {
+			errs = append(errs, fmt.Errorf("删除插件目录失败 (%s): %w", pluginDir, err))
+		}
 	}
-	_ = m.deleteGrantRecord(ctx, canonicalID)
-	_ = m.deletePluginMeta(ctx, canonicalID)
+	if err := m.deleteGrantRecord(ctx, canonicalID); err != nil {
+		errs = append(errs, fmt.Errorf("删除插件授权记录失败: %w", err))
+	}
+	if err := m.deletePluginMeta(ctx, canonicalID); err != nil {
+		errs = append(errs, fmt.Errorf("删除插件元数据失败: %w", err))
+	}
 
+	var purgeErrs []error
 	if purgeData {
 		ns := manifest.StorageNamespace
-		_ = m.deleteAllKV(ctx, ns)
-		_ = m.deleteConfig(ctx, ns)
-		_ = os.RemoveAll(filepath.Join(m.configDir(), "plugin_data", canonicalID))
-		_ = os.RemoveAll(filepath.Join(m.configDir(), "plugin_tmp", canonicalID))
-		_ = os.RemoveAll(m.backupsDir(canonicalID))
+		if err := m.deleteAllKV(ctx, ns); err != nil {
+			purgeErrs = append(purgeErrs, fmt.Errorf("清理插件 KV 失败: %w", err))
+		}
+		if err := m.deleteConfig(ctx, ns); err != nil {
+			purgeErrs = append(purgeErrs, fmt.Errorf("清理插件配置失败: %w", err))
+		}
+		if err := os.RemoveAll(filepath.Join(m.configDir(), "plugin_data", canonicalID)); err != nil {
+			purgeErrs = append(purgeErrs, fmt.Errorf("清理插件数据目录失败: %w", err))
+		}
+		if err := os.RemoveAll(filepath.Join(m.configDir(), "plugin_tmp", canonicalID)); err != nil {
+			purgeErrs = append(purgeErrs, fmt.Errorf("清理插件临时目录失败: %w", err))
+		}
+		if err := os.RemoveAll(m.backupsDir(canonicalID)); err != nil {
+			purgeErrs = append(purgeErrs, fmt.Errorf("清理插件备份目录失败: %w", err))
+		}
+		errs = append(errs, purgeErrs...)
 	}
 
+	purgedOK := purgeData && len(purgeErrs) == 0
+	res := &UninstallResult{
+		PluginID:            canonicalID,
+		PurgedData:          purgedOK,
+		ReferencedWorkflows: refs,
+	}
+
+	if len(errs) > 0 {
+		m.logHost("ERROR", "plugin:"+canonicalID, "卸载插件过程中出现部分删除失败", map[string]any{
+			"purge_data": purgeData,
+			"purged_ok":  purgedOK,
+			"error":      errors.Join(errs...).Error(),
+		})
+		return res, fmt.Errorf("卸载插件 %s 未完全完成: %w", canonicalID, errors.Join(errs...))
+	}
+
+	m.removePluginFromMemory(canonicalID)
 	m.logHost("INFO", "plugin:"+canonicalID, "插件已卸载", map[string]any{
-		"purge_data":     purgeData,
-		"workflow_refs":  len(refs),
+		"purge_data":    purgeData,
+		"workflow_refs": len(refs),
 	})
 	m.notifyLifecycle(canonicalID, "uninstalled")
-	return &UninstallResult{
-		PluginID:            canonicalID,
-		PurgedData:          purgeData,
-		ReferencedWorkflows: refs,
-	}, nil
+	return res, nil
 }
 
 // ListBackups 列出某个插件可回滚的备份版本列表（按时间倒序，最多 2 版）。

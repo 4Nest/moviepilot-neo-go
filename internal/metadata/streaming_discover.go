@@ -547,11 +547,17 @@ func (c *StreamingDiscoverClient) DiscoverBilibili(ctx context.Context, req Disc
 	}
 
 	var payload struct {
-		Data   map[string]any `json:"data"`
-		Result map[string]any `json:"result"`
+		Code    *int           `json:"code"`
+		Message string         `json:"message"`
+		Msg     string         `json:"msg"`
+		Data    map[string]any `json:"data"`
+		Result  map[string]any `json:"result"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("解析哔哩哔哩响应失败: %w", err)
+	}
+	if err := validateStreamingBizCode("哔哩哔哩", payload.Code, []int{0}, payload.Message, payload.Msg); err != nil {
+		return nil, err
 	}
 	container := payload.Data
 	if container == nil {
@@ -766,7 +772,12 @@ func (c *StreamingDiscoverClient) DiscoverTencentVideo(ctx context.Context, req 
 	}
 
 	var payload struct {
-		Data struct {
+		Ret     *int   `json:"ret"`
+		Code    *int   `json:"code"`
+		ErrCode *int   `json:"errcode"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+		Data    struct {
 			NextPageContext map[string]any `json:"next_page_context"`
 			ModuleListDatas []struct {
 				ModuleDatas []struct {
@@ -783,6 +794,9 @@ func (c *StreamingDiscoverClient) DiscoverTencentVideo(ctx context.Context, req 
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 6*1024*1024)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("解析腾讯视频响应失败: %w", err)
+	}
+	if err := validateStreamingBizCode("腾讯视频", firstNonNilInt(payload.Ret, payload.Code, payload.ErrCode), []int{0}, payload.Msg, payload.Message); err != nil {
+		return nil, err
 	}
 	if len(payload.Data.NextPageContext) > 0 {
 		c.saveTencentNextPageContext(spec.ID, filterStr, page+1, payload.Data.NextPageContext)
@@ -968,12 +982,18 @@ func (c *StreamingDiscoverClient) DiscoverMangguo(ctx context.Context, req Disco
 	}
 
 	var payload struct {
-		Data struct {
+		Code    *int   `json:"code"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+		Data    struct {
 			HitDocs []map[string]any `json:"hitDocs"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("解析芒果TV响应失败: %w", err)
+	}
+	if err := validateStreamingBizCode("芒果TV", payload.Code, []int{200, 0}, payload.Msg, payload.Message); err != nil {
+		return nil, err
 	}
 
 	items := make([]DiscoverItem, 0, len(payload.Data.HitDocs))
@@ -1100,6 +1120,7 @@ func (c *StreamingDiscoverClient) ResolveItem(ctx context.Context, source, media
 			return StreamingCachedItem{}, false
 		}
 		var payload struct {
+			Code   *int `json:"code"`
 			Result struct {
 				Media map[string]any `json:"media"`
 			} `json:"result"`
@@ -1108,6 +1129,9 @@ func (c *StreamingDiscoverClient) ResolveItem(ctx context.Context, source, media
 			} `json:"data"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&payload); err != nil {
+			return StreamingCachedItem{}, false
+		}
+		if payload.Code != nil && *payload.Code != 0 {
 			return StreamingCachedItem{}, false
 		}
 		media := payload.Result.Media
@@ -1239,4 +1263,35 @@ func containsStr(slice []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func firstNonNilInt(ptrs ...*int) *int {
+	for _, p := range ptrs {
+		if p != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+// validateStreamingBizCode 校验流媒体上游 JSON 业务状态码；
+// codePtr 为 nil 时兼容未提供 code 字段的旧单测 fixture；非 nil 且不在 okCodes 中时返回含 code/message 的错误。
+func validateStreamingBizCode(platform string, codePtr *int, okCodes []int, msgs ...string) error {
+	if codePtr == nil {
+		return nil
+	}
+	code := *codePtr
+	for _, ok := range okCodes {
+		if code == ok {
+			return nil
+		}
+	}
+	msg := firstNonEmptyStr(msgs...)
+	if msg != "" {
+		if runes := []rune(msg); len(runes) > 160 {
+			msg = string(runes[:160]) + "..."
+		}
+		return fmt.Errorf("%s返回业务错误(code=%d): %s", platform, code, msg)
+	}
+	return fmt.Errorf("%s返回业务错误(code=%d)", platform, code)
 }

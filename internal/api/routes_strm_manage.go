@@ -337,6 +337,25 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error(), Data: status})
 		return
 	}
+	// BUG-236: 同步模式下即使 RunSync 未返回顶层 err，只要存在写入/索引错误（尤其全部失败），
+	// 严禁返回误导性的 success=true，必须返回 success=false 并附带失败统计与错误详情。
+	if req.Sync && status.Errors > 0 {
+		var errMsg string
+		if status.Created == 0 && status.Updated == 0 && status.Unchanged == 0 {
+			errMsg = fmt.Sprintf("STRM 扫描生成失败：写入全部失败（失败 %d）", status.Errors)
+		} else {
+			errMsg = fmt.Sprintf("STRM 扫描生成存在失败：新建 %d / 更新 %d / 未变 %d / 失败 %d", status.Created, status.Updated, status.Unchanged, status.Errors)
+		}
+		if lastErr := strings.TrimSpace(status.LastError); lastErr != "" {
+			errMsg += "：" + lastErr
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: errMsg,
+			Data:    status,
+		})
+		return
+	}
 	msg := fmt.Sprintf("已启动 STRM 扫描生成（共 %d 个目录映射）", len(targets))
 	if req.Sync {
 		msg = fmt.Sprintf("STRM 扫描生成完成：新建 %d / 更新 %d / 未变 %d", status.Created, status.Updated, status.Unchanged)

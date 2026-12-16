@@ -34,3 +34,11 @@ func lookupProcessExePath(_ int) (string, error) {
 func processGroupRSSBytes(_ int) (int64, error) {
 	return 0, nil
 }
+
+func currentHostBootID() string { return "" }
+
+func lookupProcessStartTicks(_ int) (uint64, bool) { return 0, false }
+
+func verifyOrphanProcessGroup(_ pidRecord) (bool, string) {
+	return false, "unsupported platform"
+}

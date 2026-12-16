@@ -31,12 +31,20 @@ import (
 // 编译期断言：Manager 完整实现 L0 domain.PluginHostGateway 窄接口。
 var _ domain.PluginHostGateway = (*Manager)(nil)
 
-// 插件 UDS 调用分级超时常量（替代原 http.Client 35s 一刀切硬超时）。
+// 插件 UDS 调用分级超时与响应上限常量（替代原 http.Client 35s 一刀切硬超时）。
 const (
 	DefaultActionTimeout       = 60 * time.Second
 	LongActionTimeout          = 10 * time.Minute
 	DefaultCronTimeout         = 10 * time.Minute
 	DefaultInternalCallTimeout = 30 * time.Second
+	MaxActionResponseBytes     = 16 << 20
+)
+
+var (
+	// ErrManagerClosed 标识插件宿主已经关停，拒绝新的启停/安装/重载/卸载操作（BUG-250）。
+	ErrManagerClosed = errors.New("插件宿主已关闭")
+	// ErrCronJobRunning 标识目标插件定时任务正在执行中，单飞跳过本次重入（BUG-256）。
+	ErrCronJobRunning = errors.New("插件定时任务正在执行中，跳过重入")
 )
 
 func actionTimeoutFor(cleanAction string) time.Duration {
@@ -176,17 +184,24 @@ type Manager struct {
 
 	mu                sync.RWMutex
 	plugins           map[string]*managedPlugin // key: canonical Manifest.ID
+	namespaceOwners   map[string]string         // key: lower(storage_namespace) -> canonical plugin ID（BUG-245）
 	tokenIndex        map[string]*managedPlugin // key: active scoped token
-	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID（防并发安装）
+	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID 或 cfg:<ns>
+	opLocks           map[string]*sync.Mutex    // key: lower(pluginID) 每插件生命周期互斥锁（BUG-212/249）
 	inFlightInstalls  map[string]struct{}       // key: lower(pluginID) 单飞安装标记（冲突返回 409）
 	lifecycleListener func(pluginID, event string)
 	closed            bool
+	shutdownDone      chan struct{}
+	inFlightOps       sync.WaitGroup // 追踪在途生命周期操作，供 Shutdown 同步收尾（BUG-250）
 
 	eventSeq      atomic.Uint64
 	eventBusUnsub func()
 
-	cronCancel context.CancelFunc
-	cronDone   chan struct{}
+	cronCancel       context.CancelFunc
+	cronDone         chan struct{}
+	cronTickInterval time.Duration // 默认 30s，测试可覆写
+	cronInFlightMu   sync.Mutex
+	cronInFlight     map[string]context.CancelFunc // key: lower(pluginID)+":"+jobID 单飞表（BUG-256）
 }
 
 // NewManager 创建插件宿主，启动宿主侧 /host/v1/* UDS 能力桥，回收上次残留孤儿进程组并清理过期临时文件。
@@ -206,16 +221,20 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:          cfg,
-		caps:         caps,
-		memStore:     newMemoryKVConfigStore(),
-		runDir:       runDir,
-		pidDir:       pidDir,
-		proxySignKey: signKey,
+		cfg:              cfg,
+		caps:             caps,
+		memStore:         newMemoryKVConfigStore(),
+		runDir:           runDir,
+		pidDir:           pidDir,
+		proxySignKey:     signKey,
 		plugins:          make(map[string]*managedPlugin),
+		namespaceOwners:  make(map[string]string),
 		tokenIndex:       make(map[string]*managedPlugin),
 		installLocks:     make(map[string]*sync.Mutex),
+		opLocks:          make(map[string]*sync.Mutex),
 		inFlightInstalls: make(map[string]struct{}),
+		cronTickInterval: 30 * time.Second,
+		cronInFlight:     make(map[string]context.CancelFunc),
 	}
 
 	// A5 启动时安全回收前次崩溃残留的孤儿插件进程组
@@ -305,6 +324,123 @@ func (m *Manager) pluginInstallLock(pluginID string) *sync.Mutex {
 	return lk
 }
 
+// pluginOpLock 返回单个插件专属的生命周期串行互斥锁（大小写归一化，绝不持有 Manager.mu 跨网络或阻塞操作）。
+func (m *Manager) pluginOpLock(pluginID string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(pluginID))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.opLocks == nil {
+		m.opLocks = make(map[string]*sync.Mutex)
+	}
+	if lk, ok := m.opLocks[key]; ok {
+		return lk
+	}
+	lk := &sync.Mutex{}
+	m.opLocks[key] = lk
+	return lk
+}
+
+func (m *Manager) isClosed() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.closed
+}
+
+// beginLifecycleOp 在 Manager.mu 读锁内原子检查 closed 并登记在途操作，保证与 Shutdown 的 closed=true 严格互斥。
+func (m *Manager) beginLifecycleOp() error {
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrManagerClosed
+	}
+	m.inFlightOps.Add(1)
+	m.mu.RUnlock()
+	return nil
+}
+
+func (m *Manager) endLifecycleOp() {
+	m.inFlightOps.Done()
+}
+
+func (m *Manager) cancelPluginStarting(mp *managedPlugin) {
+	if mp == nil {
+		return
+	}
+	mp.mu.Lock()
+	mp.wantRunning = false
+	mp.launchAborted = true
+	cancel := mp.launchCancel
+	mp.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func normalizeNamespaceKey(ns string) string {
+	return strings.ToLower(strings.TrimSpace(ns))
+}
+
+func (m *Manager) checkNamespaceConflictLocked(pluginID, ns string) error {
+	nsKey := normalizeNamespaceKey(ns)
+	if nsKey == "" {
+		return fmt.Errorf("插件 %s 声明了空的 storage_namespace", pluginID)
+	}
+	if owner, exists := m.namespaceOwners[nsKey]; exists && !strings.EqualFold(owner, pluginID) {
+		return fmt.Errorf("storage_namespace %q 已被插件 %s 占用，拒绝插件 %s 复用", ns, owner, pluginID)
+	}
+	for id, existing := range m.plugins {
+		if strings.EqualFold(id, pluginID) {
+			continue
+		}
+		if normalizeNamespaceKey(existing.getManifest().StorageNamespace) == nsKey {
+			return fmt.Errorf("storage_namespace %q 已被插件 %s 占用，拒绝插件 %s 复用", ns, id, pluginID)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkNamespaceConflict(pluginID, ns string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.checkNamespaceConflictLocked(pluginID, ns)
+}
+
+func (m *Manager) claimNamespaceLocked(pluginID, ns string) error {
+	if err := m.checkNamespaceConflictLocked(pluginID, ns); err != nil {
+		return err
+	}
+	if m.namespaceOwners == nil {
+		m.namespaceOwners = make(map[string]string)
+	}
+	nsKey := normalizeNamespaceKey(ns)
+	for k, owner := range m.namespaceOwners {
+		if strings.EqualFold(owner, pluginID) && k != nsKey {
+			delete(m.namespaceOwners, k)
+		}
+	}
+	m.namespaceOwners[nsKey] = pluginID
+	return nil
+}
+
+func (m *Manager) releaseNamespaceLocked(pluginID string) {
+	for k, owner := range m.namespaceOwners {
+		if strings.EqualFold(owner, pluginID) {
+			delete(m.namespaceOwners, k)
+		}
+	}
+}
+
+func (m *Manager) isNamespaceOwnedBy(ns, pluginID string) bool {
+	nsKey := normalizeNamespaceKey(ns)
+	if nsKey == "" || strings.TrimSpace(pluginID) == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	owner, ok := m.namespaceOwners[nsKey]
+	return ok && strings.EqualFold(owner, pluginID)
+}
+
 func normalizeInstallFlightKey(pluginID string) string {
 	return strings.ToLower(strings.TrimSpace(pluginID))
 }
@@ -364,8 +500,13 @@ func prepareRunAndPIDDirs(preferredRunDir, pluginsDir string) (runDir, pidDir st
 	return runDir, pidDir, nil
 }
 
-// Discover 扫描 <CONFIG_DIR>/plugins/<dir>/manifest.yaml 并注册全部合法外挂插件（同时加载授权快照与探测外部依赖）。
+// Discover 扫描 <CONFIG_DIR>/plugins/<dir>/manifest.yaml 并注册全部合法外挂插件（同时加载授权快照、校验命名空间唯一归属与探测外部依赖）。
 func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
 	if strings.TrimSpace(m.cfg.PluginsDir) == "" {
 		return nil, nil
 	}
@@ -397,11 +538,15 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 		}
 
 		var mp *managedPlugin
+		var nsErr error
 		m.mu.Lock()
-		if existing, ok := m.plugins[manifest.ID]; ok {
+		if err := m.claimNamespaceLocked(manifest.ID, manifest.StorageNamespace); err != nil {
+			nsErr = err
+		} else if existing, ok := m.plugins[manifest.ID]; ok {
 			existing.mu.Lock()
 			existing.dir = pluginDir
 			existing.manifest = *manifest
+			existing.uninstalled = false
 			existing.invalidateAssetsCacheLocked()
 			existing.mu.Unlock()
 			mp = existing
@@ -410,6 +555,15 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 			m.plugins[manifest.ID] = mp
 		}
 		m.mu.Unlock()
+
+		if nsErr != nil {
+			m.logHost("ERROR", "plugin:"+manifest.ID, "拒绝加载 storage_namespace 冲突的插件", map[string]any{
+				"dir":               entry.Name(),
+				"storage_namespace": manifest.StorageNamespace,
+				"error":             nsErr.Error(),
+			})
+			continue
+		}
 
 		// 加载或迁移授权快照与信任元数据
 		m.ensureInitialGrantsAndMeta(ctx, mp)
@@ -436,8 +590,12 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 	return discovered, nil
 }
 
-func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.Manifest, grantRec *PluginGrantRecord, meta InstalledPluginMeta) *managedPlugin {
+func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.Manifest, grantRec *PluginGrantRecord, meta InstalledPluginMeta) (*managedPlugin, error) {
 	m.mu.Lock()
+	if err := m.claimNamespaceLocked(manifest.ID, manifest.StorageNamespace); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	mp, ok := m.plugins[manifest.ID]
 	if !ok {
 		mp = newManagedPlugin(dir, manifest)
@@ -450,6 +608,7 @@ func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.M
 	mp.mu.Lock()
 	mp.dir = dir
 	mp.manifest = manifest
+	mp.uninstalled = false
 	mp.invalidateAssetsCacheLocked()
 	mp.sidebarNav = append([]pluginsdk.SidebarNavItem(nil), manifest.SidebarNav...)
 	mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), manifest.CronJobs...)
@@ -465,17 +624,29 @@ func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.M
 	mp.resolvedBins = resolvedBins
 	mp.missingBinaries = missingBins
 	mp.mu.Unlock()
-	return mp
+	return mp, nil
 }
 
 func (m *Manager) removePluginFromMemory(pluginID string) {
 	m.mu.Lock()
-	delete(m.plugins, pluginID)
+	if mp, ok := m.plugins[pluginID]; ok {
+		mp.mu.Lock()
+		mp.uninstalled = true
+		mp.wantRunning = false
+		mp.mu.Unlock()
+		delete(m.plugins, pluginID)
+	}
+	m.releaseNamespaceLocked(pluginID)
 	m.mu.Unlock()
 }
 
 // StartAll 启动所有已发现的插件（单插件启动失败仅标错不拖死其他插件）。
 func (m *Manager) StartAll(ctx context.Context) error {
+	if err := m.beginLifecycleOp(); err != nil {
+		return err
+	}
+	defer m.endLifecycleOp()
+
 	if _, err := m.Discover(ctx); err != nil {
 		return err
 	}
@@ -488,21 +659,61 @@ func (m *Manager) StartAll(ctx context.Context) error {
 	sort.Strings(ids)
 
 	for _, id := range ids {
+		if m.isClosed() {
+			return ErrManagerClosed
+		}
 		if err := m.StartPlugin(ctx, id); err != nil {
+			if errors.Is(err, ErrManagerClosed) {
+				return err
+			}
 			m.logHost("ERROR", "plugin:"+id, "自动启动插件失败", map[string]any{"error": err.Error()})
 		}
 	}
 	return nil
 }
 
-// StartPlugin 启动单个插件（若先前触发连崩熔断，手动启动会复位熔断计数）。
+// StartPlugin 启动单个插件（每插件串行锁保证幂等不重复拉起进程，若先前触发连崩熔断则复位熔断计数）。
 func (m *Manager) StartPlugin(ctx context.Context, pluginID string) error {
+	if err := m.beginLifecycleOp(); err != nil {
+		return err
+	}
+	defer m.endLifecycleOp()
+
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
 		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
+	canonicalID := mp.getManifest().ID
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return ErrManagerClosed
+	}
+	// 拿到锁后重新确认插件仍在内存注册且未被卸载（防止并发 Uninstall 后复活登记）
+	current := m.findPlugin(canonicalID)
+	if current == nil || current != mp {
+		return fmt.Errorf("未找到插件: %s", pluginID)
+	}
+	return m.startPluginLocked(ctx, current)
+}
+
+// startPluginLocked 假定调用方已持有 canonicalID 对应的 pluginOpLock 与生命周期计数。
+func (m *Manager) startPluginLocked(ctx context.Context, mp *managedPlugin) error {
+	if m.isClosed() {
+		return ErrManagerClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	mp.mu.Lock()
+	if mp.uninstalled {
+		mp.mu.Unlock()
+		return fmt.Errorf("插件 %s 已被卸载", mp.manifest.ID)
+	}
 	if mp.state == StateRunning && mp.runtime != nil {
 		mp.mu.Unlock()
 		return nil
@@ -513,8 +724,19 @@ func (m *Manager) StartPlugin(ctx context.Context, pluginID string) error {
 	mp.watchdogDone = nil
 	mp.consecutiveCrashes = 0
 	mp.wantRunning = true
+	mp.launchAborted = false
+	mp.state = StateStarting
 	mp.lastError = ""
+	launchCtx, launchCancel := context.WithCancel(ctx)
+	mp.launchCancel = launchCancel
 	mp.mu.Unlock()
+
+	defer func() {
+		launchCancel()
+		mp.mu.Lock()
+		mp.launchCancel = nil
+		mp.mu.Unlock()
+	}()
 
 	if oldCancel != nil {
 		oldCancel()
@@ -526,20 +748,36 @@ func (m *Manager) StartPlugin(ctx context.Context, pluginID string) error {
 	wdCtx, wdCancel := context.WithCancel(context.Background())
 	wdDone := make(chan struct{})
 
-	waitCh, err := m.launchOnce(ctx, mp)
+	waitCh, err := m.launchOnce(launchCtx, mp)
 	if err != nil {
 		wdCancel()
 		mp.mu.Lock()
-		if !errors.Is(err, ErrMissingDependencies) {
+		aborted := mp.launchAborted || mp.uninstalled || m.isClosed()
+		if aborted {
+			mp.state = StateStopped
+			mp.wantRunning = false
+			mp.lastError = ""
+		} else if !errors.Is(err, ErrMissingDependencies) {
 			mp.state = StateCrashed
+			mp.wantRunning = false
+			mp.lastError = err.Error()
+		} else {
+			mp.wantRunning = false
 		}
-		mp.wantRunning = false
-		mp.lastError = err.Error()
 		mp.mu.Unlock()
 		return err
 	}
 
 	mp.mu.Lock()
+	if mp.launchAborted || mp.uninstalled || m.isClosed() || launchCtx.Err() != nil {
+		mp.mu.Unlock()
+		wdCancel()
+		m.stopChildProcess(mp, waitCh)
+		if m.isClosed() {
+			return ErrManagerClosed
+		}
+		return context.Canceled
+	}
 	mp.watchdogCancel = wdCancel
 	mp.watchdogDone = wdDone
 	pid := mp.manifest.ID
@@ -550,15 +788,40 @@ func (m *Manager) StartPlugin(ctx context.Context, pluginID string) error {
 	return nil
 }
 
-// StopPlugin 优雅停止单个插件子进程（不触发 Watchdog 自动重启）。
-func (m *Manager) StopPlugin(_ context.Context, pluginID string) error {
+// StopPlugin 优雅停止单个插件子进程（若正处于启动握手中则立即取消并回收子进程，不触发 Watchdog 自动重启）。
+func (m *Manager) StopPlugin(ctx context.Context, pluginID string) error {
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
 		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
+	canonicalID := mp.getManifest().ID
 
+	// 先中断可能正在 /health 或 /init 阻塞中的 launchOnce，避免等待 opLock 卡死（BUG-249）
+	m.cancelPluginStarting(mp)
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	// 若期间已被卸载，仍对捕获到的旧 mp 执行防御性停止确保无残留子进程
+	target := m.findPlugin(canonicalID)
+	if target == nil {
+		m.stopPluginLocked(ctx, mp)
+		return nil
+	}
+	m.stopPluginLocked(ctx, target)
+	return nil
+}
+
+// stopPluginLocked 假定调用方已持有 pluginOpLock；彻底取消 Watchdog/在途启动并回收子进程与 Cron 单飞态。
+func (m *Manager) stopPluginLocked(_ context.Context, mp *managedPlugin) {
+	if mp == nil {
+		return
+	}
 	mp.mu.Lock()
 	mp.wantRunning = false
+	mp.launchAborted = true
+	lCancel := mp.launchCancel
 	cancel := mp.watchdogCancel
 	done := mp.watchdogDone
 	mp.watchdogCancel = nil
@@ -566,6 +829,9 @@ func (m *Manager) StopPlugin(_ context.Context, pluginID string) error {
 	pid := mp.manifest.ID
 	mp.mu.Unlock()
 
+	if lCancel != nil {
+		lCancel()
+	}
 	if cancel != nil {
 		cancel()
 		if done != nil {
@@ -574,42 +840,82 @@ func (m *Manager) StopPlugin(_ context.Context, pluginID string) error {
 	} else {
 		m.stopChildProcess(mp, nil)
 	}
+	m.clearPluginCronInFlight(pid)
 	m.notifyLifecycle(pid, "stopped")
-	return nil
 }
 
-// ReloadPlugin 热重载单个插件（重新读取 manifest.yaml、刷新授权状态并重启子进程）。
+// ReloadPlugin 热重载单个插件：先解析并校验磁盘新 manifest.yaml（含 ID 不变性与 storage_namespace 归属），
+// 校验失败时保持原运行进程不动且不发布 plugin.reloaded；校验通过后再重启加载新清单。
 func (m *Manager) ReloadPlugin(ctx context.Context, pluginID string) error {
+	if err := m.beginLifecycleOp(); err != nil {
+		return err
+	}
+	defer m.endLifecycleOp()
+
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
-		_, _ = m.Discover(ctx)
+		if _, err := m.Discover(ctx); err != nil {
+			return err
+		}
 		mp = m.findPlugin(pluginID)
 		if mp == nil {
 			return fmt.Errorf("未找到插件: %s", pluginID)
 		}
 	}
-
 	canonicalID := mp.getManifest().ID
-	if err := m.StopPlugin(ctx, canonicalID); err != nil {
-		return err
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return ErrManagerClosed
+	}
+	mp = m.findPlugin(canonicalID)
+	if mp == nil {
+		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
 
+	// BUG-254：在停止旧进程前先解析并完整校验新 manifest.yaml，失败直接返回并保持旧进程运行。
 	mp.mu.RLock()
 	manifestPath := filepath.Join(mp.dir, "manifest.yaml")
 	mp.mu.RUnlock()
-	if updated, err := pluginsdk.LoadManifestFile(manifestPath); err == nil {
-		mp.mu.Lock()
-		mp.manifest = *updated
-		mp.invalidateAssetsCacheLocked()
-		mp.mu.Unlock()
-		m.ensureInitialGrantsAndMeta(ctx, mp)
-	} else {
-		mp.mu.Lock()
-		mp.invalidateAssetsCacheLocked()
-		mp.mu.Unlock()
+
+	updated, err := pluginsdk.LoadManifestFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("重新加载插件 %s 清单失败: %w", canonicalID, err)
+	}
+	if updated.ID != canonicalID {
+		return fmt.Errorf("重新加载插件 %s 失败：manifest.id 不允许变更 (%s -> %s)", canonicalID, canonicalID, updated.ID)
+	}
+	if err := m.checkNamespaceConflict(canonicalID, updated.StorageNamespace); err != nil {
+		return fmt.Errorf("重新加载插件 %s 失败: %w", canonicalID, err)
+	}
+	if ok, reason := pluginsdk.IsCoreVersionCompatible(m.cfg.CoreVersion, updated.MinCoreVersion, updated.MaxCoreVersion); !ok {
+		return fmt.Errorf("重新加载插件 %s 失败：%s", canonicalID, reason)
 	}
 
-	if err := m.StartPlugin(ctx, canonicalID); err != nil {
+	m.stopPluginLocked(ctx, mp)
+
+	// 原子更新命名空间归属与内存 manifest
+	m.mu.Lock()
+	if err := m.claimNamespaceLocked(canonicalID, updated.StorageNamespace); err != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("重新加载插件 %s 命名空间冲突: %w", canonicalID, err)
+	}
+	m.mu.Unlock()
+
+	mp.mu.Lock()
+	mp.manifest = *updated
+	mp.sidebarNav = append([]pluginsdk.SidebarNavItem(nil), updated.SidebarNav...)
+	mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), updated.CronJobs...)
+	mp.proxySem = make(chan struct{}, updated.EffectiveMaxConcurrency())
+	mp.invalidateAssetsCacheLocked()
+	mp.mu.Unlock()
+
+	m.ensureInitialGrantsAndMeta(ctx, mp)
+
+	if err := m.startPluginLocked(ctx, mp); err != nil {
 		return err
 	}
 	if m.caps.Events != nil {
@@ -618,34 +924,82 @@ func (m *Manager) ReloadPlugin(ctx context.Context, pluginID string) error {
 	return nil
 }
 
-// ResetPlugin 清空单个插件配置与命名空间 KV 数据并重启。
+// ResetPlugin 清空单个插件配置与命名空间 KV 数据并重启；任意删除失败均返回明确错误，绝不静默吞错重启。
 func (m *Manager) ResetPlugin(ctx context.Context, pluginID string) error {
+	if err := m.beginLifecycleOp(); err != nil {
+		return err
+	}
+	defer m.endLifecycleOp()
+
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
 		return fmt.Errorf("未找到插件: %s", pluginID)
 	}
+	canonicalID := mp.getManifest().ID
+	m.cancelPluginStarting(mp)
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	if m.isClosed() {
+		return ErrManagerClosed
+	}
+	mp = m.findPlugin(canonicalID)
+	if mp == nil {
+		return fmt.Errorf("未找到插件: %s", pluginID)
+	}
 	manifest := mp.getManifest()
-	_ = m.StopPlugin(ctx, manifest.ID)
-	_ = m.deleteConfig(ctx, manifest.StorageNamespace)
-	_ = m.deleteAllKV(ctx, manifest.StorageNamespace)
-	return m.StartPlugin(ctx, manifest.ID)
+	m.stopPluginLocked(ctx, mp)
+
+	// BUG-251：收集 Config 与 KV 清理错误，任一失败立即返回错误而不假装重启成功
+	var delErrs []error
+	if err := m.deleteConfig(ctx, manifest.StorageNamespace); err != nil {
+		delErrs = append(delErrs, fmt.Errorf("清理插件配置失败: %w", err))
+	}
+	if err := m.deleteAllKV(ctx, manifest.StorageNamespace); err != nil {
+		delErrs = append(delErrs, fmt.Errorf("清理插件 KV 数据失败: %w", err))
+	}
+	if len(delErrs) > 0 {
+		return fmt.Errorf("重置插件 %s 数据失败: %w", manifest.ID, errors.Join(delErrs...))
+	}
+	return m.startPluginLocked(ctx, mp)
 }
 
-// Shutdown 优雅收割全部插件子进程、解绑事件总线并关闭宿主能力桥。
+// Shutdown 优雅收割全部插件子进程、解绑事件总线并关闭宿主能力桥（关停后拒绝所有新启动并等待在途生命周期操作退出）。
 func (m *Manager) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if m.closed {
+		done := m.shutdownDone
 		m.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return nil
 	}
 	m.closed = true
-	list := make([]*managedPlugin, 0, len(m.plugins))
+	done := make(chan struct{})
+	m.shutdownDone = done
+	initialList := make([]*managedPlugin, 0, len(m.plugins))
 	for _, mp := range m.plugins {
-		list = append(list, mp)
+		initialList = append(initialList, mp)
 	}
 	unsub := m.eventBusUnsub
 	m.eventBusUnsub = nil
 	m.mu.Unlock()
+	defer close(done)
+
+	// 1. 立即取消全部处于 starting 阶段的启动协程，解除在途操作阻塞
+	for _, mp := range initialList {
+		m.cancelPluginStarting(mp)
+	}
 
 	if unsub != nil {
 		unsub()
@@ -657,18 +1011,52 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		}
 	}
 
+	// 2. 等待所有在途生命周期操作退出（带上限超时保护防外部调用方死等）
+	opsDone := make(chan struct{})
+	go func() {
+		m.inFlightOps.Wait()
+		close(opsDone)
+	}()
+	waitLimit := time.NewTimer(10 * time.Second)
+	defer waitLimit.Stop()
+	select {
+	case <-opsDone:
+	case <-ctx.Done():
+	case <-waitLimit.C:
+		m.logHost("WARN", "plugin", "等待在途插件生命周期操作退出超时，继续强制收割全部子进程", nil)
+	}
+
+	// 3. 在 m.closed=true 且在途操作退出后，重新快照 m.plugins 确保覆盖关停窗口刚登记的插件
+	m.mu.RLock()
+	finalList := make([]*managedPlugin, 0, len(m.plugins))
+	seen := make(map[*managedPlugin]struct{}, len(m.plugins)+len(initialList))
+	for _, mp := range m.plugins {
+		finalList = append(finalList, mp)
+		seen[mp] = struct{}{}
+	}
+	for _, mp := range initialList {
+		if _, ok := seen[mp]; !ok {
+			finalList = append(finalList, mp)
+		}
+	}
+	m.mu.RUnlock()
+
 	var wg sync.WaitGroup
-	for _, mp := range list {
+	for _, mp := range finalList {
 		wg.Add(1)
 		go func(target *managedPlugin) {
 			defer wg.Done()
-			_ = m.StopPlugin(ctx, target.getManifest().ID)
+			m.cancelPluginStarting(target)
+			opLock := m.pluginOpLock(target.getManifest().ID)
+			opLock.Lock()
+			defer opLock.Unlock()
+			m.stopPluginLocked(ctx, target)
 		}(mp)
 	}
 	wg.Wait()
 
 	if m.hostServer != nil {
-		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = m.hostServer.Shutdown(shutCtx)
 		cancel()
 	}
@@ -1175,9 +1563,10 @@ func (m *Manager) InvokeAuthIntercept(ctx context.Context, username string, isSu
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
+		enabled := mp.enabled
 		pid := mp.manifest.ID
 		mp.mu.RUnlock()
-		if rt == nil {
+		if !enabled || rt == nil {
 			continue
 		}
 
@@ -1241,9 +1630,10 @@ func (m *Manager) InvokeSubscribeIntercept(ctx context.Context, username string,
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
+		enabled := mp.enabled
 		pid := mp.manifest.ID
 		mp.mu.RUnlock()
-		if rt == nil {
+		if !enabled || rt == nil {
 			continue
 		}
 
@@ -1306,9 +1696,10 @@ func (m *Manager) InvokeTransferRename(ctx context.Context, in domain.TransferRe
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
+		enabled := mp.enabled
 		pid := mp.manifest.ID
 		mp.mu.RUnlock()
-		if rt == nil {
+		if !enabled || rt == nil {
 			continue
 		}
 		req := pluginsdk.TransferRenameRequest{
@@ -1368,9 +1759,10 @@ func (m *Manager) DispatchEvent(ctx context.Context, ev pluginsdk.PluginEvent) {
 	for _, mp := range targets {
 		mp.mu.RLock()
 		rt := mp.runtime
+		enabled := mp.enabled
 		pid := mp.manifest.ID
 		mp.mu.RUnlock()
-		if rt == nil {
+		if !enabled || rt == nil {
 			continue
 		}
 
@@ -1547,15 +1939,50 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxActionResponseBytes+1))
 	if err != nil {
 		return http.StatusBadGateway, nil, "", err
+	}
+	if int64(len(respBody)) > MaxActionResponseBytes {
+		limitErr := fmt.Errorf("插件 %s 动作 %s 响应体超过上限 (%d bytes)", pid, cleanAction, MaxActionResponseBytes)
+		return http.StatusBadGateway, []byte(`{"success":false,"message":"插件动作响应体超过 16MiB 上限"}`), "application/json; charset=utf-8", limitErr
+	}
+	if resp.StatusCode < 400 && mp.runtimeStatusDirty.Swap(false) {
+		m.syncPluginRuntimeStatus(callCtx, mp, rt)
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json; charset=utf-8"
 	}
 	return resp.StatusCode, respBody, ct, nil
+}
+
+// syncPluginRuntimeStatus 在插件通过能力桥更新配置后即时拉取 /_internal/health 同步 enabled / sidebar_nav / cron_jobs，
+// 避免宿主需等待下一轮 15s 健康心跳才感知启用态变更。
+func (m *Manager) syncPluginRuntimeStatus(ctx context.Context, mp *managedPlugin, rt pluginRuntime) {
+	if mp == nil || rt == nil || rt.Client() == nil {
+		return
+	}
+	hCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var hResp pluginsdk.HealthResponse
+	if err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/health", nil, &hResp); err != nil || !hResp.OK {
+		return
+	}
+	mp.mu.Lock()
+	changed := mp.enabled != hResp.Enabled
+	mp.enabled = hResp.Enabled
+	if hResp.SidebarNav != nil {
+		mp.sidebarNav = hResp.SidebarNav
+	}
+	if hResp.CronJobs != nil {
+		mp.cronJobs = hResp.CronJobs
+	}
+	pid := mp.manifest.ID
+	mp.mu.Unlock()
+	if changed {
+		m.notifyLifecycle(pid, "config_updated")
+	}
 }
 
 // ServeAsset 安全托管插件静态资产（/api/v1/plugin/assets/{id}/{relPath...}），支持 ?v=<version>-<sha8> 强缓存。
@@ -1658,7 +2085,52 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	http.ServeFile(w, r, realFile)
 }
 
-// TriggerCron 立即触发指定插件的某个定时任务。
+func cronFlightKey(pluginID, jobID string) string {
+	return strings.ToLower(strings.TrimSpace(pluginID)) + ":" + strings.TrimSpace(jobID)
+}
+
+func (m *Manager) tryAcquireCronFlight(pluginID, jobID string, cancel context.CancelFunc) (string, bool) {
+	key := cronFlightKey(pluginID, jobID)
+	m.cronInFlightMu.Lock()
+	defer m.cronInFlightMu.Unlock()
+	if m.cronInFlight == nil {
+		m.cronInFlight = make(map[string]context.CancelFunc)
+	}
+	if _, busy := m.cronInFlight[key]; busy {
+		return key, false
+	}
+	m.cronInFlight[key] = cancel
+	return key, true
+}
+
+func (m *Manager) releaseCronFlight(key string) {
+	m.cronInFlightMu.Lock()
+	delete(m.cronInFlight, key)
+	m.cronInFlightMu.Unlock()
+}
+
+func (m *Manager) clearPluginCronInFlight(pluginID string) {
+	prefix := strings.ToLower(strings.TrimSpace(pluginID)) + ":"
+	if prefix == ":" {
+		return
+	}
+	var cancels []context.CancelFunc
+	m.cronInFlightMu.Lock()
+	for k, c := range m.cronInFlight {
+		if strings.HasPrefix(k, prefix) {
+			if c != nil {
+				cancels = append(cancels, c)
+			}
+			delete(m.cronInFlight, k)
+		}
+	}
+	m.cronInFlightMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
+// TriggerCron 立即触发指定插件的某个定时任务（按 pluginID+jobID 单飞互斥，运行中跳过重入）。
 func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error {
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
@@ -1667,12 +2139,25 @@ func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error
 	mp.mu.RLock()
 	rt := mp.runtime
 	state := mp.state
+	canonicalID := mp.manifest.ID
 	mp.mu.RUnlock()
 	if state != StateRunning || rt == nil || rt.Client() == nil {
 		return fmt.Errorf("插件 %s 未运行", pluginID)
 	}
 	callCtx, cancel := withDefaultTimeout(ctx, DefaultCronTimeout)
-	defer cancel()
+	flightKey, acquired := m.tryAcquireCronFlight(canonicalID, jobID, cancel)
+	if !acquired {
+		cancel()
+		m.logHost("WARN", "plugin:"+canonicalID, "定时任务正在执行中，跳过并发重入", map[string]any{
+			"job_id":  jobID,
+			"skipped": true,
+		})
+		return fmt.Errorf("%w: %s/%s", ErrCronJobRunning, canonicalID, jobID)
+	}
+	defer func() {
+		cancel()
+		m.releaseCronFlight(flightKey)
+	}()
 	return callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jobID), pluginsdk.CronTriggerRequest{
 		JobID:     jobID,
 		Triggered: time.Now().Format(time.RFC3339),
@@ -1681,7 +2166,11 @@ func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error
 
 func (m *Manager) runCronLoop(ctx context.Context) {
 	defer close(m.cronDone)
-	ticker := time.NewTicker(30 * time.Second)
+	interval := m.cronTickInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	lastFiredMinute := make(map[string]string)
@@ -1690,37 +2179,75 @@ func (m *Manager) runCronLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			minuteKey := now.Format("200601021504")
-			snaps := m.listPluginRuntimeSnapshots()
-			for _, s := range snaps {
-				if s.state != StateRunning || !s.enabled {
-					continue
-				}
-				for _, job := range s.cronJobs {
-					if strings.TrimSpace(job.Expr) == "" {
-						continue
-					}
-					sched, err := parseCronExpr(job.Expr)
-					if err != nil || !sched.Matches(now) {
-						continue
-					}
-					fireKey := s.id + ":" + job.ID
-					if lastFiredMinute[fireKey] == minuteKey {
-						continue
-					}
-					lastFiredMinute[fireKey] = minuteKey
-					go func(pid, jid string) {
-						cCtx, cancel := context.WithTimeout(ctx, DefaultCronTimeout)
-						defer cancel()
-						if err := m.TriggerCron(cCtx, pid, jid); err != nil {
-							m.logHost("ERROR", "plugin:"+pid, "定时任务执行失败", map[string]any{
-								"job_id": jid,
-								"error":  err.Error(),
-							})
-						}
-					}(s.id, job.ID)
-				}
+			m.tickCronOnce(ctx, now, lastFiredMinute)
+		}
+	}
+}
+
+// tickCronOnce 执行单次 Cron 调度扫描（按分钟去重并按 (pluginID, jobID) 单飞防跨分钟重入）。
+func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinute map[string]string) {
+	minuteKey := now.Format("200601021504")
+	snaps := m.listPluginRuntimeSnapshots()
+	for _, s := range snaps {
+		if s.state != StateRunning || !s.enabled {
+			continue
+		}
+		for _, job := range s.cronJobs {
+			if strings.TrimSpace(job.Expr) == "" {
+				continue
 			}
+			sched, err := parseCronExpr(job.Expr)
+			if err != nil || !sched.Matches(now) {
+				continue
+			}
+			fireKey := s.id + ":" + job.ID
+			if lastFiredMinute[fireKey] == minuteKey {
+				continue
+			}
+			lastFiredMinute[fireKey] = minuteKey
+
+			mp := m.findPlugin(s.id)
+			if mp == nil {
+				continue
+			}
+			mp.mu.RLock()
+			rt := mp.runtime
+			state := mp.state
+			enabled := mp.enabled
+			canonicalID := mp.manifest.ID
+			mp.mu.RUnlock()
+			if state != StateRunning || !enabled || rt == nil || rt.Client() == nil {
+				continue
+			}
+
+			cCtx, cancel := context.WithTimeout(ctx, DefaultCronTimeout)
+			flightKey, acquired := m.tryAcquireCronFlight(canonicalID, job.ID, cancel)
+			if !acquired {
+				cancel()
+				m.logHost("WARN", "plugin:"+canonicalID, "定时任务上一轮仍在执行中，跳过本次跨分钟触发", map[string]any{
+					"job_id":  job.ID,
+					"minute":  minuteKey,
+					"skipped": true,
+				})
+				continue
+			}
+			go func(pid, jid, fKey string, runRT pluginRuntime, runCtx context.Context, runCancel context.CancelFunc) {
+				defer func() {
+					runCancel()
+					m.releaseCronFlight(fKey)
+				}()
+				if err := callPluginJSON(runCtx, runRT.Client(), runRT.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jid), pluginsdk.CronTriggerRequest{
+					JobID:     jid,
+					Triggered: now.Format(time.RFC3339),
+				}, nil); err != nil {
+					if runCtx.Err() == nil {
+						m.logHost("ERROR", "plugin:"+pid, "定时任务执行失败", map[string]any{
+							"job_id": jid,
+							"error":  err.Error(),
+						})
+					}
+				}
+			}(canonicalID, job.ID, flightKey, rt, cCtx, cancel)
 		}
 	}
 }
@@ -1745,8 +2272,12 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	lock.Lock()
 	defer lock.Unlock()
 
+	// BUG-252：读取旧配置快照失败时必须 fail-closed 立即中止保存，严禁以空 map 作为回滚快照覆盖持久化旧配置。
 	oldCfg, oldErr := m.getConfig(ctx, ns)
-	if oldErr != nil || oldCfg == nil {
+	if oldErr != nil {
+		return fmt.Errorf("读取插件 %s 旧配置快照失败，中止保存: %w", pluginID, oldErr)
+	}
+	if oldCfg == nil {
 		oldCfg = map[string]any{}
 	}
 	oldSnapshot := deepCloneJSONMap(oldCfg)
@@ -1767,6 +2298,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 		initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
 		defer initCancel()
 		var initResp pluginsdk.InitResponse
+		var initFailErr error
 		if err := callPluginJSON(initCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
 			PluginID:         manifest.ID,
 			StorageNamespace: manifest.StorageNamespace,
@@ -1776,9 +2308,25 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			TempDir:          tempDir,
 			Config:           cfg,
 		}, &initResp); err != nil {
-			// BUG-106：init 失败立即回滚持久化配置与内存快照，不残留错误配置
-			_ = m.saveConfig(context.Background(), ns, oldSnapshot)
-			return err
+			initFailErr = err
+		} else if !initResp.OK {
+			// BUG-255：热更新 InitResponse.OK == false 明确视为拒绝配置并回滚
+			msg := strings.TrimSpace(initResp.Message)
+			if msg == "" {
+				msg = "插件拒绝应用新配置 (ok=false)"
+			}
+			initFailErr = fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
+		}
+		if initFailErr != nil {
+			// BUG-106 / BUG-252：init 失败立即回滚持久化配置与内存快照；回滚失败合并报错告警，不静默吞错
+			if rbErr := m.saveConfig(context.Background(), ns, oldSnapshot); rbErr != nil {
+				m.logHost("ERROR", "plugin:"+manifest.ID, "热更新配置失败且回滚旧配置失败", map[string]any{
+					"init_error":     initFailErr.Error(),
+					"rollback_error": rbErr.Error(),
+				})
+				return fmt.Errorf("%w（且回滚旧配置失败: %v）", initFailErr, rbErr)
+			}
+			return initFailErr
 		}
 		mp.mu.Lock()
 		mp.enabled = initResp.Enabled
@@ -1839,7 +2387,7 @@ func (m *Manager) runningHookPlugins(hook string) []*managedPlugin {
 	var targets []*managedPlugin
 	for _, mp := range m.plugins {
 		mp.mu.RLock()
-		ok := mp.state == StateRunning && mp.runtime != nil && mp.manifest.HasHook(hook)
+		ok := mp.state == StateRunning && mp.enabled && mp.runtime != nil && mp.manifest.HasHook(hook)
 		mp.mu.RUnlock()
 		if ok {
 			targets = append(targets, mp)

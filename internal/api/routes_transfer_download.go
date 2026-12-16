@@ -3775,6 +3775,47 @@ func (s *Server) resolveDefaultLocalLibraryRoot(ctx context.Context) string {
 
 // ==================== /api/v1/history/* ====================
 
+// parseServerDateToUnixMilli 将服务端时间字符串（无时区 "2006-01-02 15:04:05" 或带时区 RFC3339）
+// 按服务端本地时区 (time.Local) 解析为绝对毫秒时间戳（UnixMilli），消除跨时区浏览器显示偏移（BUG-270）。
+func parseServerDateToUnixMilli(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	for _, tzLayout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05 -0700",
+	} {
+		if t, err := time.Parse(tzLayout, s); err == nil {
+			return t.UnixMilli()
+		}
+	}
+	for _, localLayout := range []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(localLayout, s, time.Local); err == nil {
+			return t.UnixMilli()
+		}
+	}
+	return 0
+}
+
+type transferHistoryAPIItem struct {
+	db.TransferHistoryView
+	DateTS int64 `json:"date_ts,omitempty"`
+}
+
+type downloadHistoryAPIItem struct {
+	db.DownloadHistoryRow
+	DateTS int64 `json:"date_ts,omitempty"`
+}
+
 func (s *Server) handleHistoryTransferList(w http.ResponseWriter, r *http.Request) {
 	title := strings.TrimSpace(r.URL.Query().Get("title"))
 	page := parseIntQuery(r, "page", 1)
@@ -3793,10 +3834,17 @@ func (s *Server) handleHistoryTransferList(w http.ResponseWriter, r *http.Reques
 		writeDetailError(w, http.StatusInternalServerError, "查询整理历史失败")
 		return
 	}
+	items := make([]transferHistoryAPIItem, len(list))
+	for i, row := range list {
+		items[i] = transferHistoryAPIItem{
+			TransferHistoryView: row,
+			DateTS:              parseServerDateToUnixMilli(row.Date),
+		}
+	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data: map[string]any{
-			"list":  list,
+			"list":  items,
 			"total": total,
 		},
 	})
@@ -3878,7 +3926,7 @@ func isSuperuserRequest(r *http.Request) bool {
 		return false
 	}
 	p, ok := PrincipalFromContext(r.Context())
-	return ok && p != nil && p.User != nil && p.User.IsSuperuser
+	return ok && p.IsAdmin()
 }
 
 func isInternalOrPrivateURL(raw string) bool {
@@ -4281,7 +4329,14 @@ func (s *Server) handleHistoryDownloadList(w http.ResponseWriter, r *http.Reques
 		writeDetailError(w, http.StatusInternalServerError, "查询下载历史失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	items := make([]downloadHistoryAPIItem, len(list))
+	for i, row := range list {
+		items[i] = downloadHistoryAPIItem{
+			DownloadHistoryRow: row,
+			DateTS:             parseServerDateToUnixMilli(row.Date),
+		}
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) handleHistoryDownloadDelete(w http.ResponseWriter, r *http.Request) {

@@ -9,18 +9,15 @@ import (
 	"runtime/metrics"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 var (
 	processStartedAt = time.Now()
-
-	dashStatCacheMu     sync.RWMutex
-	dashStatCacheData   map[string]any
-	dashStatCacheExpiry time.Time
 )
 
 // readProcessMemNoSTW 使用 Go runtime/metrics 无 STW 读取进程堆内存与总内存占用，彻底消除高频轮询 runtime.ReadMemStats 引发的全局停顿。
@@ -70,19 +67,45 @@ func (s *Server) registerDashboardRoutes() {
 
 func (s *Server) handleDashboardStatistic(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	dashStatCacheMu.RLock()
-	if dashStatCacheData != nil && now.Before(dashStatCacheExpiry) {
-		cached := dashStatCacheData
-		dashStatCacheMu.RUnlock()
+	s.dashStatMu.RLock()
+	if s.dashStatData != nil && now.Before(s.dashStatExpiry) {
+		cached := s.dashStatData
+		s.dashStatMu.RUnlock()
 		writeJSON(w, http.StatusOK, cached)
 		return
 	}
-	dashStatCacheMu.RUnlock()
+	s.dashStatMu.RUnlock()
 
 	ctx := r.Context()
-	movies, tvs, _ := s.deps.DB.CountMediaServerItems(ctx)
-	userCount, _ := s.deps.DB.CountUsers(ctx)
-	monthly, _ := s.deps.DB.GetMonthlyTransferStats(ctx)
+	if s.deps.DB == nil {
+		writeJSON(w, http.StatusServiceUnavailable, APIResponse{Success: false, Message: "数据库未初始化"})
+		return
+	}
+	// BUG-260: 严格检查三项数据库统计查询错误，任一失败返回 HTTP 500（success=false）且绝不写入 15 秒零值缓存。
+	movies, tvs, err := s.deps.DB.CountMediaServerItems(ctx)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘媒体库统计失败", "error", err.Error())
+		}
+		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询媒体库统计失败"})
+		return
+	}
+	userCount, err := s.deps.DB.CountUsers(ctx)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘用户统计失败", "error", err.Error())
+		}
+		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询用户统计失败"})
+		return
+	}
+	monthly, err := s.deps.DB.GetMonthlyTransferStats(ctx)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘本月整理统计失败", "error", err.Error())
+		}
+		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询本月整理统计失败"})
+		return
+	}
 
 	payload := map[string]any{
 		"movie_count":         movies,
@@ -93,10 +116,10 @@ func (s *Server) handleDashboardStatistic(w http.ResponseWriter, r *http.Request
 		"tv_count_month":      monthly.TVCount,
 		"episode_count_month": monthly.EpisodeCount,
 	}
-	dashStatCacheMu.Lock()
-	dashStatCacheData = payload
-	dashStatCacheExpiry = now.Add(15 * time.Second)
-	dashStatCacheMu.Unlock()
+	s.dashStatMu.Lock()
+	s.dashStatData = payload
+	s.dashStatExpiry = now.Add(15 * time.Second)
+	s.dashStatMu.Unlock()
 
 	writeJSON(w, http.StatusOK, payload)
 }
@@ -394,7 +417,28 @@ func (s *Server) handleDashboardScheduleHistory(w http.ResponseWriter, r *http.R
 		writeDetailError(w, http.StatusInternalServerError, "查询调度历史失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	type schedulerHistoryAPIItem struct {
+		db.SchedulerHistoryRecord
+		StartedAtTS  int64 `json:"started_at_ts,omitempty"`
+		FinishedAtTS int64 `json:"finished_at_ts,omitempty"`
+		DateTS       int64 `json:"date_ts,omitempty"`
+	}
+	out := make([]schedulerHistoryAPIItem, len(list))
+	for i, row := range list {
+		startTS := parseServerDateToUnixMilli(row.StartedAt)
+		finishTS := parseServerDateToUnixMilli(row.FinishedAt)
+		dateTS := finishTS
+		if dateTS == 0 {
+			dateTS = startTS
+		}
+		out[i] = schedulerHistoryAPIItem{
+			SchedulerHistoryRecord: row,
+			StartedAtTS:            startTS,
+			FinishedAtTS:           finishTS,
+			DateTS:                 dateTS,
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleDashboardTransfer(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,7 @@ package cloud115
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
+
+var errTreeStorePersist = errors.New("cloud115: tree store persistence failed")
 
 // TreeChangeKind 描述目录树增量事件类型。
 type TreeChangeKind string
@@ -141,14 +144,16 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 	store := s.client.treeStore
 	slug := s.client.cfg.StorageSlug
 
-	_ = store.UpsertNode(ctx, CloudTreeNode{
+	if err := store.UpsertNode(ctx, CloudTreeNode{
 		StorageSlug:  slug,
 		RemoteFileID: rootCID,
 		ParentCID:    "",
 		CloudPath:    normRoot,
 		IsDir:        true,
 		UpdatedAt:    time.Now(),
-	})
+	}); err != nil {
+		return nil, fmt.Errorf("%w: 写入冷启动根目录节点失败: %w", errTreeStorePersist, err)
+	}
 
 	type queueItem struct {
 		cid  string
@@ -216,7 +221,9 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 	}
 
 	nowCursor := time.Now().Unix()
-	_ = store.SetCursor(ctx, slug, nowCursor)
+	if err := store.SetCursor(ctx, slug, nowCursor); err != nil {
+		return nil, fmt.Errorf("%w: 写入冷启动同步游标失败: %w", errTreeStorePersist, err)
+	}
 	if logger != nil {
 		logger.InfoContext(ctx, fmt.Sprintf("115 目录树冷启动建树完成：共扫描 %d 项", len(changes)),
 			"mode", "cold_start", "root", normRoot, "count", len(changes), "cursor", nowCursor,
@@ -243,8 +250,8 @@ func (s *TreeSynchronizer) SyncIncremental(ctx context.Context) (*SyncResult, er
 				s.logSyncOutcome(ctx, logger, res, time.Since(startAt).Milliseconds())
 				return res, nil
 			}
-			// 若为风控冻结直接返回，否则若存在 OpenAPI 则降级巡检
-			if !s.client.HasOpenAPIChannel() || errorsIsGuard(err) {
+			// 若为风控冻结或本地缓存持久化失败直接返回，否则若存在 OpenAPI 则降级巡检
+			if !s.client.HasOpenAPIChannel() || errorsIsGuard(err) || errors.Is(err, errTreeStorePersist) {
 				if logger != nil {
 					if errorsIsGuard(err) {
 						logger.DebugContext(ctx, "115 目录树增量同步因 CloudGuard 冷却暂停", "mode", "life_event", "reason", "guard_frozen")
@@ -484,7 +491,10 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	}
 	slug := s.client.cfg.StorageSlug
 	store := s.client.treeStore
-	cursor, _ := store.GetCursor(ctx, slug)
+	cursor, err := store.GetCursor(ctx, slug)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 读取云盘同步游标失败: %w", errTreeStorePersist, err)
+	}
 	now := time.Now().Unix()
 
 	// 游标断层检测：若 cursor 非 0 且已超过断层阈值，只对已知监控根 cid 做局部自愈而非全盘扫描
@@ -499,7 +509,9 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			healed = append(healed, wr.CID)
 			changes = append(changes, evs...)
 		}
-		_ = store.SetCursor(ctx, slug, now)
+		if err := store.SetCursor(ctx, slug, now); err != nil {
+			return nil, fmt.Errorf("%w: 更新断层自愈游标失败: %w", errTreeStorePersist, err)
+		}
 		return &SyncResult{
 			Mode:      "cid_heal",
 			Cursor:    now,
@@ -634,17 +646,21 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 					isDir = true
 				}
 			}
-			batchOverlay[fid] = nil
 			if isDir {
+				if err := deleteTreeSubtree(ctx, store, slug, fid, oldPath); err != nil {
+					return nil, fmt.Errorf("%w: 删除云盘目录子树缓存失败(%s): %w", errTreeStorePersist, fid, err)
+				}
 				markOverlaySubtreeDeleted(batchOverlay, oldPath)
-				_ = deleteTreeSubtree(ctx, store, slug, fid, oldPath)
 				if oldPath != "" {
 					s.client.invalidateFolderCache(oldPath)
 				}
 				s.client.invalidateFolderCacheByIDs(oldPath == "", fid)
 			} else {
-				_ = store.DeleteNode(ctx, slug, fid)
+				if err := store.DeleteNode(ctx, slug, fid); err != nil {
+					return nil, fmt.Errorf("%w: 删除云盘文件缓存节点失败(%s): %w", errTreeStorePersist, fid, err)
+				}
 			}
+			batchOverlay[fid] = nil
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
 				StorageSlug:  slug,
@@ -721,8 +737,10 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			}
 			if isDir && (kind == TreeChangeMove || kind == TreeChangeRename) {
 				if oldPath != "" && newPath != "" && oldPath != newPath {
+					if err := renameTreeSubtree(ctx, store, slug, fid, oldPath, newPath); err != nil {
+						return nil, fmt.Errorf("%w: 迁移云盘目录子树缓存失败(%s): %w", errTreeStorePersist, fid, err)
+					}
 					renameOverlaySubtree(batchOverlay, fid, oldPath, newPath, dirtySeen, &dirtyOrder)
-					_ = renameTreeSubtree(ctx, store, slug, fid, oldPath, newPath)
 				}
 				if oldPath != "" {
 					s.client.invalidateFolderCache(oldPath)
@@ -756,7 +774,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 		if len(finalNodes) > 0 {
 			if err := upsertCloudTreeNodesBatch(ctx, store, finalNodes); err != nil {
-				return nil, fmt.Errorf("批量写入云盘目录树缓存失败: %w", err)
+				return nil, fmt.Errorf("%w: 批量写入云盘目录树缓存失败: %w", errTreeStorePersist, err)
 			}
 		}
 	}
@@ -827,7 +845,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		effectiveMaxTS = safeAdvance
 	}
 	if err := store.SetCursor(ctx, slug, effectiveMaxTS); err != nil {
-		return nil, fmt.Errorf("更新云盘同步游标失败: %w", err)
+		return nil, fmt.Errorf("%w: 更新云盘同步游标失败: %w", errTreeStorePersist, err)
 	}
 	return &SyncResult{
 		Mode:      "life_event",
@@ -861,13 +879,15 @@ func (s *TreeSynchronizer) resolveParentPathWithHeal(ctx context.Context, pid st
 		segs = append(segs, info.FileName)
 	}
 	fullPath := normalizeCloudPath("/"+strings.Join(segs, "/"), true)
-	_ = s.client.treeStore.UpsertNode(ctx, CloudTreeNode{
+	if err := s.client.treeStore.UpsertNode(ctx, CloudTreeNode{
 		StorageSlug:  slug,
 		RemoteFileID: pid,
 		CloudPath:    fullPath,
 		IsDir:        true,
 		UpdatedAt:    time.Now(),
-	})
+	}); err != nil {
+		return "", fmt.Errorf("%w: 写入单点自愈父目录缓存失败(%s): %w", errTreeStorePersist, pid, err)
+	}
 	if !healedSet[pid] {
 		healedSet[pid] = true
 		*healed = append(*healed, pid)
@@ -959,14 +979,16 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 	}
 	if len(dirtyNodes) > 0 {
 		if err := upsertCloudTreeNodesBatch(ctx, store, dirtyNodes); err != nil {
-			return nil, fmt.Errorf("单目录自愈批量写入缓存失败: %w", err)
+			return nil, fmt.Errorf("%w: 单目录自愈批量写入缓存失败: %w", errTreeStorePersist, err)
 		}
 	}
 
 	for _, ch := range changes {
 		if ch.IsDir && ch.Kind == TreeChangeRename {
 			if ch.OldCloudPath != "" && ch.CloudPath != "" && ch.OldCloudPath != ch.CloudPath {
-				_ = renameTreeSubtree(ctx, store, slug, ch.RemoteFileID, ch.OldCloudPath, ch.CloudPath)
+				if err := renameTreeSubtree(ctx, store, slug, ch.RemoteFileID, ch.OldCloudPath, ch.CloudPath); err != nil {
+					return nil, fmt.Errorf("%w: 单目录自愈迁移子树缓存失败(%s): %w", errTreeStorePersist, ch.RemoteFileID, err)
+				}
 			}
 			if ch.OldCloudPath != "" {
 				s.client.invalidateFolderCache(ch.OldCloudPath)
@@ -981,13 +1003,17 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 	for id, old := range existingByID {
 		if !seenRemote[id] {
 			if old.IsDir {
-				_ = deleteTreeSubtree(ctx, store, slug, id, old.CloudPath)
+				if err := deleteTreeSubtree(ctx, store, slug, id, old.CloudPath); err != nil {
+					return nil, fmt.Errorf("%w: 单目录自愈删除子树缓存失败(%s): %w", errTreeStorePersist, id, err)
+				}
 				if old.CloudPath != "" {
 					s.client.invalidateFolderCache(old.CloudPath)
 				}
 				s.client.invalidateFolderCacheByIDs(old.CloudPath == "", id)
 			} else {
-				_ = store.DeleteNode(ctx, slug, id)
+				if err := store.DeleteNode(ctx, slug, id); err != nil {
+					return nil, fmt.Errorf("%w: 单目录自愈删除缓存节点失败(%s): %w", errTreeStorePersist, id, err)
+				}
 			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
@@ -1086,7 +1112,7 @@ func deleteTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, dir
 		toDelete = append(toDelete, cur)
 		children, err := store.ListChildren(ctx, slug, cur)
 		if err != nil {
-			continue
+			return err
 		}
 		for _, ch := range children {
 			if ch.RemoteFileID == "" || visited[ch.RemoteFileID] {
@@ -1101,7 +1127,9 @@ func deleteTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, dir
 		}
 	}
 	for _, id := range toDelete {
-		_ = store.DeleteNode(ctx, slug, id)
+		if err := store.DeleteNode(ctx, slug, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1132,7 +1160,7 @@ func renameTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, old
 		queue = queue[1:]
 		children, err := store.ListChildren(ctx, slug, cur.cid)
 		if err != nil {
-			continue
+			return err
 		}
 		for _, ch := range children {
 			if ch.RemoteFileID == "" || visited[ch.RemoteFileID] {
@@ -1182,7 +1210,9 @@ func (s *TreeSynchronizer) syncViaOpenAPIPoll(ctx context.Context) (*SyncResult,
 		allChanges = append(allChanges, evs...)
 	}
 	now := time.Now().Unix()
-	_ = s.client.treeStore.SetCursor(ctx, s.client.cfg.StorageSlug, now)
+	if err := s.client.treeStore.SetCursor(ctx, s.client.cfg.StorageSlug, now); err != nil {
+		return nil, fmt.Errorf("%w: 更新 OpenAPI 巡检游标失败: %w", errTreeStorePersist, err)
+	}
 	return &SyncResult{
 		Mode:    "openapi_poll",
 		Cursor:  now,

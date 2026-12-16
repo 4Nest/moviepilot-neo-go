@@ -2037,7 +2037,8 @@ export default function SettingsPage() {
       nextList = nextList.map(d => ({ ...d, bt_default: false }))
     }
     if (dlModal.index >= 0) {
-      nextList[dlModal.index] = next
+      const prevId = downloaders[dlModal.index]?.id
+      nextList[dlModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
     } else {
       nextList.push(next)
     }
@@ -2094,8 +2095,12 @@ export default function SettingsPage() {
       return
     }
     const nextList = [...mediaServers]
-    if (msModal.index >= 0) nextList[msModal.index] = next
-    else nextList.push(next)
+    if (msModal.index >= 0) {
+      const prevId = mediaServers[msModal.index]?.id
+      nextList[msModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
+    } else {
+      nextList.push(next)
+    }
     setSavingSection('ms-modal')
     try {
       const res: any = await api.post('system/setting/MediaServers', nextList)
@@ -2171,8 +2176,12 @@ export default function SettingsPage() {
   // 存储 CRUD
   const handleSaveStorage = async (next: StorageConf) => {
     const nextList = [...storages]
-    if (storageModal.index >= 0) nextList[storageModal.index] = next
-    else nextList.push(next)
+    if (storageModal.index >= 0) {
+      const prevId = storages[storageModal.index]?.id
+      nextList[storageModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
+    } else {
+      nextList.push(next)
+    }
     const ok = await persistSettingKey('Storages', nextList, `已保存存储 ${next.name}`, 'storage-modal')
     if (ok) {
       setStorages(nextList)
@@ -2301,8 +2310,12 @@ export default function SettingsPage() {
   // 通知渠道 CRUD + 一键测试
   const handleSaveNotification = async (next: NotificationConf) => {
     const nextList = [...notifications]
-    if (notifModal.index >= 0) nextList[notifModal.index] = next
-    else nextList.push(next)
+    if (notifModal.index >= 0) {
+      const prevId = notifications[notifModal.index]?.id
+      nextList[notifModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
+    } else {
+      nextList.push(next)
+    }
     const ok = await persistSettingKey('Notifications', nextList, `已保存通知渠道 ${next.name}`, 'notif-modal')
     if (ok) {
       setNotifications(nextList)

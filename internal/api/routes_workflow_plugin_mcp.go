@@ -1552,7 +1552,7 @@ func (s *Server) handleListPlugins(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handlePluginSidebarNav(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
-	isSuper := p != nil && p.User != nil && p.User.IsSuperuser
+	isSuper := p.IsAdmin()
 	if s.deps.PluginManager != nil {
 		writeJSON(w, http.StatusOK, s.deps.PluginManager.GetSidebarNav(isSuper))
 		return
@@ -1739,7 +1739,7 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 	if p, ok := PrincipalFromContext(ctx); ok && p.User != nil {
 		ctx = pluginhost.WithActionContext(ctx, pluginhost.ActionContext{
 			Actor:       p.User.Name,
-			IsSuperuser: p.User.IsSuperuser,
+			IsSuperuser: p.IsAdmin(),
 		})
 	}
 	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
@@ -1763,7 +1763,7 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 
 func (s *Server) handleListMCPKeys(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
-	if p.User.IsSuperuser && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("all")), "true") {
+	if p.IsAdmin() && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("all")), "true") {
 		keys, err := s.deps.DB.ListAllMcpApiKeys(r.Context())
 		if err != nil {
 			writeDetailError(w, http.StatusInternalServerError, "查询全部 MCP 个人密钥失败")
@@ -1795,13 +1795,13 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	}
 	var scopes []string
 	if req.Scopes == nil {
-		if p.User.IsSuperuser {
+		if p.IsAdmin() {
 			scopes = append([]string(nil), mcp.AllScopes...)
 		} else {
 			scopes = append([]string(nil), mcp.DefaultUserScopes...)
 		}
 	} else {
-		normalized, serr := mcp.ValidateAndNormalizeScopes(*req.Scopes, p.User.IsSuperuser)
+		normalized, serr := mcp.ValidateAndNormalizeScopes(*req.Scopes, p.IsAdmin())
 		if serr != nil {
 			writeDetailError(w, http.StatusBadRequest, serr.Error())
 			return
@@ -1908,7 +1908,7 @@ func (s *Server) handleDeleteMCPKey(w http.ResponseWriter, r *http.Request) {
 	}
 	adminOverride := false
 	// 超级管理员允许吊销任意用户的泄露密钥；非超管严禁越权删除他人密钥
-	if !deleted && p.User.IsSuperuser {
+	if !deleted && p.IsAdmin() {
 		deleted, err = s.deps.DB.DeleteMcpApiKeyByKeyID(ctx, keyID)
 		if err != nil {
 			if s.deps.Logs != nil {

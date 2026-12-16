@@ -545,19 +545,75 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, http.StatusUnauthorized, "用户不存在或已禁用")
 		return
 	}
-	_ = s.deps.DB.UpdatePassKeyUsage(ctx, pk.ID, newCount)
+	// BUG-217: 严格原子更新 Passkey 签名计数器与最后使用时间，失败时 fail-closed 绝不签发 JWT / Cookie；
+	// 对非零计数器使用 WHERE sign_count < ? 防并发重放，对 WebAuthn 合法零值设备使用 WHERE sign_count = 0 兼容并防降级重放。
+	var (
+		updQuery string
+		updArgs  []any
+	)
+	nowUTC := time.Now().UTC()
+	if newCount > 0 || pk.SignCount > 0 {
+		updQuery = `UPDATE passkey SET sign_count = ?, last_used_at = ? WHERE id = ? AND sign_count < ?`
+		updArgs = []any{newCount, nowUTC, pk.ID, newCount}
+	} else {
+		updQuery = `UPDATE passkey SET sign_count = 0, last_used_at = ? WHERE id = ? AND sign_count = 0`
+		updArgs = []any{nowUTC, pk.ID}
+	}
+	updRes, updErr := s.deps.DB.Exec(ctx, updQuery, updArgs...)
+	if updErr != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败：签名计数器持久化失败",
+				"username", user.Name,
+				"client_ip", clientIP,
+				"passkey_id", pk.ID,
+				"new_sign_count", newCount,
+				"error", updErr.Error(),
+			)
+		}
+		writeDetailError(w, http.StatusInternalServerError, "通行密钥状态更新失败，请稍后重试")
+		return
+	}
+	affected, affErr := updRes.RowsAffected()
+	if affErr != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败：无法确认签名计数器持久化结果",
+				"username", user.Name,
+				"client_ip", clientIP,
+				"passkey_id", pk.ID,
+				"new_sign_count", newCount,
+				"error", affErr.Error(),
+			)
+		}
+		writeDetailError(w, http.StatusInternalServerError, "通行密钥状态更新失败，请稍后重试")
+		return
+	}
+	if affected == 0 {
+		s.deps.Auth.RateLimiter.RecordFailure("mfa_passkey", clientIP, user.Name)
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "Passkey 登录失败：签名计数器已被并发消费或凭证已变更",
+				"username", user.Name,
+				"client_ip", clientIP,
+				"passkey_id", pk.ID,
+				"old_sign_count", pk.SignCount,
+				"new_sign_count", newCount,
+			)
+		}
+		writeDetailError(w, http.StatusUnauthorized, "WebAuthn 签名计数器异常或凭证已被并发使用")
+		return
+	}
 	s.deps.Auth.RateLimiter.RecordSuccess("mfa_passkey", user.Name)
 
+	isAdmin := s.deps.Auth.IsCanonicalAdmin(user)
 	level := s.deps.Auth.CurrentAuthLevel(ctx)
 	pwdVer := auth.ComputePasswordFingerprint(s.deps.Config.Bootstrap.SecretKey, user.HashedPassword)
 	ttl := time.Duration(s.deps.Config.Bootstrap.AccessTokenExpireMinutes) * time.Minute
-	accessToken, err := s.deps.Auth.CreateToken(user.ID, user.Name, user.IsSuperuser, level, auth.PurposeAuthentication, pwdVer, ttl)
+	accessToken, err := s.deps.Auth.CreateToken(user.ID, user.Name, isAdmin, level, auth.PurposeAuthentication, pwdVer, ttl)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "签发令牌失败")
 		return
 	}
 	s.deps.Auth.SetOrRefreshResourceCookie(r, w, &auth.TokenPayload{
-		Sub: user.ID, Username: user.Name, SuperUser: user.IsSuperuser, Level: level, Purpose: auth.PurposeAuthentication, PwdVer: pwdVer,
+		Sub: user.ID, Username: user.Name, SuperUser: isAdmin, Level: level, Purpose: auth.PurposeAuthentication, PwdVer: pwdVer,
 	}, pwdVer)
 
 	if s.deps.Logs != nil {
@@ -574,7 +630,7 @@ func (s *Server) handlePasskeyAuthFinish(w http.ResponseWriter, r *http.Request)
 		"token_type":   "bearer",
 		"user_id":      user.ID,
 		"user_name":    user.Name,
-		"super_user":   user.IsSuperuser,
+		"super_user":   isAdmin,
 		"avatar":       user.Avatar,
 		"level":        level,
 	})

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net/url"
 	"regexp"
@@ -913,7 +915,14 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 				_ = c.HandleIngestEvent(ctx, *p)
 			}
 		case map[string]any:
-			_ = c.HandleIngestEvent(ctx, decodeIngestMapPayload(p))
+			payload, derr := decodeIngestMapPayload(p)
+			if derr != nil {
+				if c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "入库事件 map 载荷解码失败，已跳过处理", "error", derr.Error())
+				}
+				return
+			}
+			_ = c.HandleIngestEvent(ctx, payload)
 		}
 	}
 	for _, evType := range []domain.EventType{
@@ -990,64 +999,329 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 	}
 }
 
-func decodeIngestMapPayload(m map[string]any) TransferCompleteEventPayload {
+func decodeIngestMapPayload(m map[string]any) (TransferCompleteEventPayload, error) {
 	var out TransferCompleteEventPayload
-	if v, ok := m["subscribe_id"].(int64); ok {
-		out.SubscribeID = v
-	} else if v, ok := m["subscribe_id"].(float64); ok {
-		out.SubscribeID = int64(v)
+	if len(m) == 0 {
+		return out, nil
 	}
-	if v, ok := m["tmdb_id"].(int); ok {
-		out.TMDBID = v
-	} else if v, ok := m["tmdb_id"].(float64); ok {
-		out.TMDBID = int(v)
+
+	normalized := make(map[string]any, len(m))
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		switch k {
+		case "transfer_id", "subscribe_id", "file_size", "total_size":
+			n, ok, err := coerceIngestInt64(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = n
+			}
+		case "tmdb_id", "season":
+			n, ok, err := coerceIngestInt(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = n
+			}
+		case "vote_average":
+			f, ok, err := coerceIngestFloat64(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = f
+			}
+		case "cloud_uploaded", "skipped":
+			b, ok, err := coerceIngestBool(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = b
+			}
+		case "episodes":
+			eps, ok, err := coerceIngestIntSlice(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = eps
+			}
+		case "year":
+			s, ok, err := coerceIngestYearString(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = s
+			}
+		case "media_type":
+			s, ok, err := coerceIngestString(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok && strings.TrimSpace(s) != "" {
+				normalized[k] = string(domain.NormalizeMediaType(s))
+			}
+		case "title", "category", "version_id", "download_hash", "media_rel_path", "cloud_path", "strm_path", "resource_term", "image":
+			s, ok, err := coerceIngestString(k, v)
+			if err != nil {
+				return TransferCompleteEventPayload{}, err
+			}
+			if ok {
+				normalized[k] = s
+			}
+		default:
+			normalized[k] = v
+		}
 	}
-	if v, ok := m["title"].(string); ok {
-		out.Title = v
+
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return TransferCompleteEventPayload{}, fmt.Errorf("编码入库事件载荷失败: %w", err)
 	}
-	if v, ok := m["year"].(string); ok {
-		out.Year = v
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return TransferCompleteEventPayload{}, fmt.Errorf("解码入库事件载荷失败: %w", err)
 	}
-	if v, ok := m["vote_average"].(float64); ok {
-		out.VoteAverage = v
+	if out.MediaType != "" {
+		out.MediaType = domain.NormalizeMediaType(string(out.MediaType))
 	}
-	if v, ok := m["category"].(string); ok {
-		out.Category = v
+	return out, nil
+}
+
+func coerceIngestInt64(field string, v any) (int64, bool, error) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true, nil
+	case int8:
+		return int64(x), true, nil
+	case int16:
+		return int64(x), true, nil
+	case int32:
+		return int64(x), true, nil
+	case int64:
+		return x, true, nil
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return 0, false, fmt.Errorf("字段 %s 超出 int64 范围", field)
+		}
+		return int64(x), true, nil
+	case uint8:
+		return int64(x), true, nil
+	case uint16:
+		return int64(x), true, nil
+	case uint32:
+		return int64(x), true, nil
+	case uint64:
+		if x > math.MaxInt64 {
+			return 0, false, fmt.Errorf("字段 %s 超出 int64 范围", field)
+		}
+		return int64(x), true, nil
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, false, fmt.Errorf("字段 %s 非法整数值: %v", field, v)
+		}
+		return int64(f), true, nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < math.MinInt64 || x > float64(math.MaxInt64) {
+			return 0, false, fmt.Errorf("字段 %s 非法整数值: %v", field, v)
+		}
+		return int64(x), true, nil
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if s == "" {
+			return 0, false, nil
+		}
+		if n, err := x.Int64(); err == nil {
+			return n, true, nil
+		}
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, false, fmt.Errorf("字段 %s 非法整数值: %q", field, s)
+		}
+		return int64(f), true, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false, nil
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, false, fmt.Errorf("字段 %s 非法整数字符串: %q", field, x)
+		}
+		return n, true, nil
+	default:
+		return 0, false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
 	}
-	if v, ok := m["media_type"].(string); ok {
-		out.MediaType = domain.NormalizeMediaType(v)
+}
+
+func coerceIngestInt(field string, v any) (int, bool, error) {
+	n, ok, err := coerceIngestInt64(field, v)
+	if err != nil || !ok {
+		return 0, ok, err
 	}
-	if v, ok := m["season"].(int); ok {
-		out.Season = v
-	} else if v, ok := m["season"].(float64); ok {
-		out.Season = int(v)
+	if n < math.MinInt || n > math.MaxInt {
+		return 0, false, fmt.Errorf("字段 %s 超出 int 范围: %d", field, n)
 	}
-	if v, ok := m["version_id"].(string); ok {
-		out.VersionID = v
+	return int(n), true, nil
+}
+
+func coerceIngestFloat64(field string, v any) (float64, bool, error) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false, fmt.Errorf("字段 %s 非法浮点值: %v", field, v)
+		}
+		return x, true, nil
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false, fmt.Errorf("字段 %s 非法浮点值: %v", field, v)
+		}
+		return f, true, nil
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		n, ok, err := coerceIngestInt64(field, v)
+		return float64(n), ok, err
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if s == "" {
+			return 0, false, nil
+		}
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false, fmt.Errorf("字段 %s 非法浮点值: %q", field, s)
+		}
+		return f, true, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false, nil
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false, fmt.Errorf("字段 %s 非法浮点字符串: %q", field, x)
+		}
+		return f, true, nil
+	default:
+		return 0, false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
 	}
-	if v, ok := m["media_rel_path"].(string); ok {
-		out.MediaRelPath = domain.MediaRelPath(v)
+}
+
+func coerceIngestBool(field string, v any) (bool, bool, error) {
+	switch x := v.(type) {
+	case bool:
+		return x, true, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return false, false, nil
+		}
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return false, false, fmt.Errorf("字段 %s 非法布尔字符串: %q", field, x)
+		}
+		return b, true, nil
+	default:
+		return false, false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
 	}
-	if v, ok := m["file_size"].(int64); ok {
-		out.FileSize = v
-	} else if v, ok := m["file_size"].(float64); ok {
-		out.FileSize = int64(v)
+}
+
+func coerceIngestString(field string, v any) (string, bool, error) {
+	switch x := v.(type) {
+	case string:
+		return x, true, nil
+	case domain.MediaRelPath:
+		return x.String(), true, nil
+	case domain.MediaType:
+		return string(x), true, nil
+	default:
+		return "", false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
 	}
-	if v, ok := m["total_size"].(int64); ok {
-		out.TotalSize = v
-	} else if v, ok := m["total_size"].(float64); ok {
-		out.TotalSize = int64(v)
+}
+
+func coerceIngestYearString(field string, v any) (string, bool, error) {
+	if s, ok := v.(string); ok {
+		return s, true, nil
 	}
-	if v, ok := m["resource_term"].(string); ok {
-		out.ResourceTerm = v
+	if n, ok, err := coerceIngestInt(field, v); err == nil && ok {
+		return strconv.Itoa(n), true, nil
 	}
-	if v, ok := m["image"].(string); ok {
-		out.Image = v
+	return "", false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
+}
+
+func coerceIngestIntSlice(field string, v any) ([]int, bool, error) {
+	switch x := v.(type) {
+	case []int:
+		return append([]int(nil), x...), true, nil
+	case []int64:
+		out := make([]int, len(x))
+		for i, item := range x {
+			if item < math.MinInt || item > math.MaxInt {
+				return nil, false, fmt.Errorf("字段 %s[%d] 超出 int 范围", field, i)
+			}
+			out[i] = int(item)
+		}
+		return out, true, nil
+	case []float64:
+		out := make([]int, len(x))
+		for i, item := range x {
+			n, _, err := coerceIngestInt(fmt.Sprintf("%s[%d]", field, i), item)
+			if err != nil {
+				return nil, false, err
+			}
+			out[i] = n
+		}
+		return out, true, nil
+	case []json.Number:
+		out := make([]int, 0, len(x))
+		for i, item := range x {
+			n, ok, err := coerceIngestInt(fmt.Sprintf("%s[%d]", field, i), item)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, fmt.Errorf("字段 %s[%d] 不能为空值", field, i)
+			}
+			out = append(out, n)
+		}
+		return out, true, nil
+	case []string:
+		out := make([]int, 0, len(x))
+		for i, item := range x {
+			n, ok, err := coerceIngestInt(fmt.Sprintf("%s[%d]", field, i), item)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, fmt.Errorf("字段 %s[%d] 不能为空字符串", field, i)
+			}
+			out = append(out, n)
+		}
+		return out, true, nil
+	case []any:
+		out := make([]int, 0, len(x))
+		for i, item := range x {
+			if item == nil {
+				return nil, false, fmt.Errorf("字段 %s[%d] 不能为 nil", field, i)
+			}
+			n, ok, err := coerceIngestInt(fmt.Sprintf("%s[%d]", field, i), item)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, fmt.Errorf("字段 %s[%d] 不能为空值", field, i)
+			}
+			out = append(out, n)
+		}
+		return out, true, nil
+	default:
+		return nil, false, fmt.Errorf("字段 %s 类型非法: %T", field, v)
 	}
-	if eps, ok := m["episodes"].([]int); ok {
-		out.Episodes = append([]int(nil), eps...)
-	}
-	return out
 }
 
 func (c *SubscribeChain) resolveCategoryRules(ctx context.Context) []SubscribeCategoryRule {
@@ -2309,7 +2583,23 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			if alreadyComplete {
 				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
 				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-					_ = c.deps.Repo.ArchiveSubscribe(ctx, latest)
+					if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
+						if changed {
+							_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+						}
+						unlockLib()
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
+								"sub_id", latest.ID,
+								"name", latest.Name,
+								"type", string(latest.Type),
+								"season", latest.Season,
+								"trigger", trigger,
+								"error", aerr.Error(),
+							)
+						}
+						return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
+					}
 					unlockLib()
 					if c.deps.Events != nil {
 						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
@@ -4424,6 +4714,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		}
 	}
 
+	var archiveErr error
 	for _, ref := range targetSubs {
 		unlock, err := c.deps.SubLock.Acquire(ctx, ref.ID)
 		if err != nil {
@@ -4480,23 +4771,36 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 					)
 				}
 			} else if !wantKeepBest || topTierReached {
-				// 已封顶或无需洗版：正式归档完成
-				_ = c.deps.Repo.ArchiveSubscribe(ctx, sub)
-				if c.deps.Events != nil {
-					c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
-				}
-				if c.deps.Logger != nil {
-					reason := "全部集齐完成归档"
-					if topTierReached && (sub.BestVersion || sub.HoldForBestVersion || hasEnabledBestVersionRule(sub)) {
-						reason = "已达规则顶档自动归档完成"
+				// 已封顶或无需洗版：正式归档完成；写库失败绝不广播完成事件，保留回消进度并返回错误
+				if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr != nil {
+					_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "订阅归档写库失败，保留活跃状态待重试",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"episodes", eps,
+							"error", aerr.Error(),
+						)
 					}
-					c.deps.Logger.InfoContext(ctx, "订阅已归档完成",
-						"sub_id", sub.ID,
-						"name", sub.Name,
-						"season", sub.Season,
-						"reason", reason,
-						"episodes", eps,
-					)
+					archiveErr = errors.Join(archiveErr, fmt.Errorf("归档订阅[%d/%s]失败: %w", sub.ID, sub.Name, aerr))
+				} else {
+					if c.deps.Events != nil {
+						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+					}
+					if c.deps.Logger != nil {
+						reason := "全部集齐完成归档"
+						if topTierReached && (sub.BestVersion || sub.HoldForBestVersion || hasEnabledBestVersionRule(sub)) {
+							reason = "已达规则顶档自动归档完成"
+						}
+						c.deps.Logger.InfoContext(ctx, "订阅已归档完成",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"reason", reason,
+							"episodes", eps,
+						)
+					}
 				}
 			} else {
 				_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
@@ -4525,7 +4829,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		}
 		unlock()
 	}
-	return nil
+	return archiveErr
 }
 
 func (c *SubscribeChain) applySingleVersionIngestLocked(
@@ -8771,9 +9075,12 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
 							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
 					}
+					unlock()
+					continue
+				} else if c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
+						"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
 				}
-				unlock()
-				continue
 			}
 		}
 		if changed {

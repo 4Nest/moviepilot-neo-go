@@ -414,12 +414,15 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			g.recordError(err)
 			return err
 		}
+		beforeErrCount := g.Status().Errors
 		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			g.recordError(err)
+			if g.Status().Errors == beforeErrCount {
+				g.recordError(err)
+			}
 			hadListErr = true
 		}
 		if cleanRoot := filepath.Clean(strings.TrimSpace(strmRoot)); cleanRoot != "" && cleanRoot != "." && cleanRoot != "/" {
@@ -518,9 +521,27 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 						g.mu.Lock()
 						g.status.CleanedOrphans++
 						g.mu.Unlock()
+					} else {
+						g.recordError(err)
+						if firstErr == nil {
+							firstErr = err
+						}
 					}
 					return nil
 				})
+			}
+		}
+	}
+	if firstErr == nil {
+		g.mu.RLock()
+		errCount := g.status.Errors
+		lastErr := g.status.LastError
+		g.mu.RUnlock()
+		if errCount > 0 {
+			if lastErr != "" {
+				firstErr = fmt.Errorf("STRM 生成存在 %d 个错误（最近错误: %s）", errCount, lastErr)
+			} else {
+				firstErr = fmt.Errorf("STRM 生成存在 %d 个错误", errCount)
 			}
 		}
 	}
@@ -715,6 +736,16 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	generatedStrms := make(map[string]bool)
 	proj := g.writer.Projector()
 	hadListErr := false
+	var firstMappingErr error
+	recordMappingErr := func(err error) {
+		if err == nil {
+			return
+		}
+		if firstMappingErr == nil {
+			firstMappingErr = err
+		}
+		g.recordError(err)
+	}
 
 	strmBatcher, canBatchStrm := any(g.store).(strmRecordBatchUpserter)
 	miBatcher, canBatchMI := any(g.store).(strmMediaInfoPendingBatcher)
@@ -731,13 +762,15 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		dbOK := true
 		if len(pendingStrms) > 0 && canBatchStrm {
 			if err := strmBatcher.UpsertStrmRecordsBatch(flushCtx, pendingStrms); err != nil {
-				g.recordError(err)
+				recordMappingErr(fmt.Errorf("批量写入 STRM 索引失败: %w", err))
 				dbOK = false
 			}
 			pendingStrms = pendingStrms[:0]
 		}
 		if len(pendingMIs) > 0 && canBatchMI {
-			_ = miBatcher.EnsurePendingStrmMediaInfoBatch(flushCtx, pendingMIs)
+			if err := miBatcher.EnsurePendingStrmMediaInfoBatch(flushCtx, pendingMIs); err != nil {
+				recordMappingErr(fmt.Errorf("批量写入待探测媒体信息失败: %w", err))
+			}
 			pendingMIs = pendingMIs[:0]
 		}
 		if len(pendingNotifies) > 0 {
@@ -778,7 +811,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		children, err := g.lister(ctx, slug, cur.cid, cur.cloudPath)
 		if err != nil {
 			hadListErr = true
-			g.recordError(fmt.Errorf("列举云端目录失败(%s): %w", cur.cloudPath, err))
+			recordMappingErr(fmt.Errorf("列举云端目录失败(%s): %w", cur.cloudPath, err))
 			continue
 		}
 
@@ -826,7 +859,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			}
 			strmOut, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI)
 			if werr != nil {
-				g.recordError(werr)
+				recordMappingErr(werr)
 				continue
 			}
 			generatedStrms[filepath.Clean(strmOut)] = true
@@ -846,7 +879,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	}
 	flushDBBatches()
 
-	return strmRoot, generatedStrms, hadListErr, nil
+	return strmRoot, generatedStrms, hadListErr, firstMappingErr
 }
 
 func (g *Generator) writeEntryStrm(

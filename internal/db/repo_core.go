@@ -68,6 +68,7 @@ func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, erro
 	if snap := d.configCache.Load(); snap != nil {
 		return snap, nil
 	}
+	genBefore := d.configCacheGen.Load()
 	rows, err := d.Query(ctx, `SELECT key, value FROM systemconfig ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -88,7 +89,11 @@ func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, erro
 		return nil, err
 	}
 	snap := &configCacheSnapshot{values: vals}
-	d.configCache.Store(snap)
+	d.configCacheMu.Lock()
+	if d.configCacheGen.Load() == genBefore {
+		d.configCache.Store(snap)
+	}
+	d.configCacheMu.Unlock()
 	return snap, nil
 }
 
@@ -215,6 +220,7 @@ func (d *DB) loadUserSnapshot(ctx context.Context) (*userCacheSnapshot, error) {
 	if snap := d.userCache.Load(); snap != nil {
 		return snap, nil
 	}
+	genBefore := d.userCacheGen.Load()
 	rows, err := d.Query(ctx, `SELECT `+userSelectCols+` FROM "user" ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -238,7 +244,12 @@ func (d *DB) loadUserSnapshot(ctx context.Context) (*userCacheSnapshot, error) {
 		return nil, err
 	}
 	snap := &userCacheSnapshot{byID: byID, byName: byName, count: cnt}
-	d.userCache.Store(snap)
+	// 原子校验读取期间未发生写失效，防止并发写期间读到的旧快照永久写回缓存
+	d.userCacheMu.Lock()
+	if d.userCacheGen.Load() == genBefore {
+		d.userCache.Store(snap)
+	}
+	d.userCacheMu.Unlock()
 	return snap, nil
 }
 
@@ -526,7 +537,24 @@ func (d *DB) DeletePluginData(ctx context.Context, pluginID, key string) error {
 
 // ==================== SchedulerHistory & Dashboard Stats ====================
 
-// RecordSchedulerHistory 写入一条调度执行记录；保留 skipped 状态，采用单条 INSERT 并按批次（每 20 次写入或单条窗口 SQL）异步裁剪旧记录，消除 99.5% 写放大。
+// SchedulerHistoryPruneError 表示调度历史记录 INSERT 已成功落盘，但后续裁剪旧记录失败。
+// 调用方可通过 errors.As(err, &pruneErr) 识别写入已成功，避免重复插入并触发告警。
+type SchedulerHistoryPruneError struct {
+	JobID      string
+	KeepPerJob int
+	Err        error
+}
+
+func (e *SchedulerHistoryPruneError) Error() string {
+	return fmt.Sprintf("调度历史写入成功但裁剪旧记录失败(job_id=%s, keep=%d): %v", e.JobID, e.KeepPerJob, e.Err)
+}
+
+func (e *SchedulerHistoryPruneError) Unwrap() error {
+	return e.Err
+}
+
+// RecordSchedulerHistory 写入一条调度执行记录；保留 skipped 状态，采用单条 INSERT 并按批次裁剪旧记录。
+// 若 INSERT 成功但裁剪失败，返回 *SchedulerHistoryPruneError 以保留可观测错误且明确区分写入已成功。
 func (d *DB) RecordSchedulerHistory(ctx context.Context, rec SchedulerHistoryRecord, keepPerJob int) error {
 	if keepPerJob <= 0 {
 		keepPerJob = 20
@@ -553,7 +581,13 @@ func (d *DB) RecordSchedulerHistory(ctx context.Context, rec SchedulerHistoryRec
 	}
 	// 仅在每第 10 次写入或 keepPerJob 极小时执行单条 SQL 批量裁剪，避免每次 INSERT 都开事务逐行 DELETE 制造 99.5% 死元组
 	if n := d.schedWrites.Add(1); keepPerJob <= 5 || n%10 == 0 {
-		_ = d.PruneSchedulerHistoryByJob(ctx, rec.JobID, keepPerJob)
+		if perr := d.PruneSchedulerHistoryByJob(ctx, rec.JobID, keepPerJob); perr != nil {
+			return &SchedulerHistoryPruneError{
+				JobID:      rec.JobID,
+				KeepPerJob: keepPerJob,
+				Err:        perr,
+			}
+		}
 	}
 	return nil
 }
@@ -651,7 +685,35 @@ func (d *DB) GetTransferDailyCounts(ctx context.Context, days int) ([]int, error
 	return counts, nil
 }
 
-// GetMonthlyTransferStats 统计本月电影与电视剧整理数量（兼容存量中文 type "电影"/"电视剧"）。
+// normalizeTransferMediaType 将数据库存量 transferhistory.type（中英文/大小写/空白）归一化为标准 MediaType。
+func normalizeTransferMediaType(raw string) domain.MediaType {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "电影", "movie", "films", "film":
+		return domain.MediaTypeMovie
+	case "电视剧", "tv", "series", "show", "anime", "动漫":
+		return domain.MediaTypeTV
+	case "系列", "合集", "collection":
+		return domain.MediaTypeCollection
+	default:
+		return domain.NormalizeMediaType(strings.TrimSpace(raw))
+	}
+}
+
+// mediaTypeSQLCondition 返回兼容存量中英文/大小写别名的媒体类型 SQL 条件与绑定参数（PG17 + SQLite 双兼容）。
+func mediaTypeSQLCondition(col string, mtype domain.MediaType) (string, []any) {
+	switch normalizeTransferMediaType(string(mtype)) {
+	case domain.MediaTypeMovie:
+		return `LOWER(TRIM(COALESCE(` + col + `, ''))) IN (?, ?, ?, ?)`, []any{"电影", "movie", "films", "film"}
+	case domain.MediaTypeTV:
+		return `LOWER(TRIM(COALESCE(` + col + `, ''))) IN (?, ?, ?, ?, ?, ?)`, []any{"电视剧", "tv", "series", "show", "anime", "动漫"}
+	case domain.MediaTypeCollection:
+		return `LOWER(TRIM(COALESCE(` + col + `, ''))) IN (?, ?, ?)`, []any{"系列", "合集", "collection"}
+	default:
+		return `LOWER(TRIM(COALESCE(` + col + `, ''))) = ?`, []any{strings.ToLower(strings.TrimSpace(string(mtype)))}
+	}
+}
+
+// GetMonthlyTransferStats 统计本月电影与电视剧整理数量（统一归一化中英文 type，兼容 "电影"/"movie"/"电视剧"/"tv"/"动漫" 等）。
 func (d *DB) GetMonthlyTransferStats(ctx context.Context) (MonthlyTransferStats, error) {
 	monthStart := time.Now().Format("2006-01") + "-01"
 	var stats MonthlyTransferStats
@@ -669,7 +731,7 @@ func (d *DB) GetMonthlyTransferStats(ctx context.Context) (MonthlyTransferStats,
 		if err := rows.Scan(&mtype, &cnt); err != nil {
 			return stats, err
 		}
-		switch domain.NormalizeMediaType(mtype.String) {
+		switch normalizeTransferMediaType(mtype.String) {
 		case domain.MediaTypeMovie:
 			stats.MovieCount += cnt
 		case domain.MediaTypeTV:
@@ -679,16 +741,23 @@ func (d *DB) GetMonthlyTransferStats(ctx context.Context) (MonthlyTransferStats,
 	if err := rows.Err(); err != nil {
 		return stats, err
 	}
-	// 按不同剧集标题估算本月入库剧集部数
-	_ = d.QueryRow(ctx,
-		`SELECT COUNT(DISTINCT title) FROM transferhistory WHERE status = ? AND type = ? AND date >= ?`,
-		true, string(domain.MediaTypeTV), monthStart,
-	).Scan(&stats.TVCount)
+	// 按不同剧集标题估算本月入库剧集部数（统一匹配中文与英文剧集/动漫类型别名）
+	tvCond, tvArgs := mediaTypeSQLCondition("type", domain.MediaTypeTV)
+	tvQueryArgs := make([]any, 0, 2+len(tvArgs))
+	tvQueryArgs = append(tvQueryArgs, true)
+	tvQueryArgs = append(tvQueryArgs, tvArgs...)
+	tvQueryArgs = append(tvQueryArgs, monthStart)
+	if err := d.QueryRow(ctx,
+		`SELECT COUNT(DISTINCT title) FROM transferhistory WHERE status = ? AND `+tvCond+` AND date >= ?`,
+		tvQueryArgs...,
+	).Scan(&stats.TVCount); err != nil {
+		return stats, err
+	}
 	return stats, nil
 }
 
 // CountMediaServerItems 按媒体类型汇总 mediaserveritem 去重后的唯一媒体条目数（PG17 + SQLite 双兼容）。
-// 当多台媒体服务器（如 Emby + Plex）同步相同影片时，按规范化类型与唯一媒体标识（优先 tmdbid，其次 title）去重计数，避免翻倍。
+// 当多台媒体服务器（如 Emby + Plex）同步相同影片时，按规范化类型与唯一媒体标识（优先 tmdbid，其次 type+title+year）去重计数，避免翻倍与跨年份同名误合并。
 func (d *DB) CountMediaServerItems(ctx context.Context) (movies, tvs int, err error) {
 	rows, err := d.Query(ctx, `
 		SELECT norm_type, COUNT(DISTINCT media_key)
@@ -701,7 +770,12 @@ func (d *DB) CountMediaServerItems(ctx context.Context) (movies, tvs int, err er
 				END AS norm_type,
 				CASE
 					WHEN COALESCE(CAST(tmdbid AS INTEGER), 0) > 0 THEN 'tmdb:' || CAST(CAST(tmdbid AS INTEGER) AS TEXT)
-					WHEN TRIM(COALESCE(title, '')) <> '' THEN 'title:' || LOWER(TRIM(title))
+					WHEN TRIM(COALESCE(title, '')) <> '' THEN 'title:' ||
+						CASE
+							WHEN LOWER(TRIM(COALESCE(item_type, ''))) IN ('电影', 'movie', 'films', 'film') THEN 'movie'
+							WHEN LOWER(TRIM(COALESCE(item_type, ''))) IN ('电视剧', 'tv', 'series', 'show', 'anime', '动漫') THEN 'tv'
+							ELSE LOWER(TRIM(COALESCE(item_type, '')))
+						END || '|' || LOWER(TRIM(title)) || '|' || COALESCE(TRIM(year), '')
 					ELSE 'row:' || CAST(id AS TEXT)
 				END AS media_key
 			FROM mediaserveritem

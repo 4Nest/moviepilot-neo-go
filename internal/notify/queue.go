@@ -59,6 +59,34 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("%s %d", prefix, e.StatusCode)
 }
 
+// PartialSendError 表示多段通知已成功送达部分分片，但在后续分片发送失败。
+// 若 Resume 非空且 NoReplay 为 false，Dispatcher 在满足可重试条件时仅续发剩余未送达分片；
+// 否则 Dispatcher 绝不整条重放已送达首段，避免重复轰炸，并将结构化错误上报调用方。
+type PartialSendError struct {
+	Channel       string
+	SentSegments  int
+	TotalSegments int
+	LastMessageID string
+	NoReplay      bool
+	Err           error
+	Resume        func(ctx context.Context) (string, error)
+}
+
+func (e *PartialSendError) Error() string {
+	prefix := "部分分段发送失败"
+	if strings.TrimSpace(e.Channel) != "" {
+		prefix = fmt.Sprintf("[%s] %s", e.Channel, prefix)
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("%s（已送达 %d/%d 段）: %v", prefix, e.SentSegments, e.TotalSegments, e.Err)
+	}
+	return fmt.Sprintf("%s（已送达 %d/%d 段）", prefix, e.SentSegments, e.TotalSegments)
+}
+
+func (e *PartialSendError) Unwrap() error {
+	return e.Err
+}
+
 // ParseRetryAfter 解析 HTTP Retry-After 响应头（兼容纯秒数与 RFC1123 HTTP-Date）。
 func ParseRetryAfter(headerVal string, now time.Time) time.Duration {
 	v := strings.TrimSpace(headerVal)
@@ -712,7 +740,7 @@ func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationM
 	if len(targets) == 1 {
 		id, serr := d.sendWithRetry(ctx, targets[0], msg)
 		if serr != nil {
-			return "", 0, serr
+			return id, 0, serr
 		}
 		return id, 1, nil
 	}
@@ -897,8 +925,12 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, driver ChannelDriver, ms
 	startAt := time.Now()
 	logger := d.activeLogger()
 	var lastErr error
+	var lastID string
+	sendFn := func(callCtx context.Context) (string, error) {
+		return driver.Send(callCtx, msg)
+	}
 	for attempt := 0; attempt <= d.opts.MaxRetries; attempt++ {
-		id, err := driver.Send(ctx, msg)
+		id, err := sendFn(ctx)
 		if err == nil {
 			if logger != nil {
 				logger.InfoContext(ctx, fmt.Sprintf("通知发送成功[%s]：%s", driver.Name(), msg.Title),
@@ -911,8 +943,24 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, driver ChannelDriver, ms
 			}
 			return id, nil
 		}
+		if id != "" {
+			lastID = id
+		}
 		lastErr = err
 		retry, wait := d.classifyRetry(err, attempt)
+		var partialErr *PartialSendError
+		if errors.As(err, &partialErr) {
+			if partialErr.LastMessageID != "" {
+				lastID = partialErr.LastMessageID
+			}
+			if partialErr.Resume != nil && !partialErr.NoReplay {
+				// 仅续发剩余未送达分片，绝不从第 0 片重复发送已送达内容
+				sendFn = partialErr.Resume
+			} else {
+				// 首段已送达且驱动不支持断点续发，严禁整条重放
+				retry = false
+			}
+		}
 		if !retry || attempt >= d.opts.MaxRetries {
 			if logger != nil {
 				logger.ErrorContext(ctx, fmt.Sprintf("通知发送失败[%s]：%s", driver.Name(), msg.Title),
@@ -924,7 +972,7 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, driver ChannelDriver, ms
 					"error", err.Error(),
 				)
 			}
-			return "", err
+			return lastID, err
 		}
 		if logger != nil {
 			logger.WarnContext(ctx, fmt.Sprintf("通知渠道[%s]发送异常，准备重试（第 %d 次）", driver.Name(), attempt+1),
@@ -936,10 +984,10 @@ func (d *Dispatcher) sendWithRetry(ctx context.Context, driver ChannelDriver, ms
 			)
 		}
 		if err := sleepWithContext(ctx, wait); err != nil {
-			return "", err
+			return lastID, err
 		}
 	}
-	return "", lastErr
+	return lastID, lastErr
 }
 
 func (d *Dispatcher) editWithRetry(ctx context.Context, driver ChannelDriver, msg domain.NotificationMessage) error {

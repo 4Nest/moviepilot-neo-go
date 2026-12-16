@@ -156,6 +156,12 @@ type Server struct {
 	localStorageAvail     uint64
 	localStorageExpiresAt time.Time
 
+	dashStatMu     sync.RWMutex
+	dashStatData   map[string]any
+	dashStatExpiry time.Time
+
+	logDownloadWriteErrors atomic.Int64
+
 	tplSaveMu       sync.Mutex
 	tplImgMu        sync.Mutex
 	notifyReadMu    sync.Mutex

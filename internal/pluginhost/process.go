@@ -17,13 +17,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
-// 插件进程状态常量（对齐 domain.PluginInfo.State，新增 missing_deps）。
+// 插件进程状态常量（对齐 domain.PluginInfo.State，新增 starting / missing_deps）。
 const (
+	StateStarting    = "starting"
 	StateRunning     = "running"
 	StateStopped     = "stopped"
 	StateCrashed     = "crashed"
@@ -49,6 +51,12 @@ type managedPlugin struct {
 	wantRunning        bool
 	watchdogCancel     context.CancelFunc
 	watchdogDone       chan struct{}
+
+	// 生命周期取消与卸载守卫（BUG-212 / BUG-249 / BUG-250）
+	launchCancel       context.CancelFunc
+	launchAborted      bool
+	uninstalled        bool
+	runtimeStatusDirty atomic.Bool
 
 	// 阶段 A/B/C 新增状态字段
 	grants          *PluginGrantRecord
@@ -215,6 +223,29 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		return nil, fmt.Errorf("准备插件私有目录失败: %w", err)
 	}
 
+	// BUG-252：严格区分未配置与读取失败；拉起前读取配置，若持久化失败立即 fail-closed 中止启动，绝不以空配置启动插件。
+	storedCfg, err := m.getConfig(ctx, manifest.StorageNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("读取插件 %s 持久化配置失败: %w", manifest.ID, err)
+	}
+	if storedCfg == nil {
+		storedCfg = map[string]any{}
+	}
+
+	// 启动前再次检查是否已被停止/卸载/宿主关闭
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if m.isClosed() {
+		return nil, ErrManagerClosed
+	}
+	mp.mu.RLock()
+	abortedBeforeStart := mp.launchAborted || mp.uninstalled
+	mp.mu.RUnlock()
+	if abortedBeforeStart {
+		return nil, context.Canceled
+	}
+
 	token, err := generateScopedToken()
 	if err != nil {
 		return nil, fmt.Errorf("生成 Scoped Token 失败: %w", err)
@@ -254,13 +285,16 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	}
 
 	pid := cmd.Process.Pid
-	// A5 孤儿进程第二层保险：写 <pidDir>/<id>.json 供宿主崩溃重启安全回收进程组
+	startTicks, _ := lookupProcessStartTicks(pid)
+	// A5 孤儿进程第二层保险：写 <pidDir>/<id>.json（含 BootID 与 StartTicks 指纹）供宿主崩溃重启安全回收进程组
 	_ = writePIDRecord(m.pidDir, pidRecord{
-		PluginID:  manifest.ID,
-		PID:       pid,
-		PGID:      pid,
-		ExePath:   binPath,
-		StartedAt: time.Now().UTC(),
+		PluginID:   manifest.ID,
+		PID:        pid,
+		PGID:       pid,
+		ExePath:    binPath,
+		StartedAt:  time.Now().UTC(),
+		BootID:     currentHostBootID(),
+		StartTicks: startTicks,
 	})
 
 	// 管道异步汇入 NeoLog v2 专属板块 plugin:<id>
@@ -317,11 +351,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		}
 	}
 
-	// 读取宿主持久化配置并发送 /_internal/init
-	storedCfg, err := m.getConfig(ctx, manifest.StorageNamespace)
-	if err != nil {
-		storedCfg = map[string]any{}
-	}
+	// 向插件下发 /_internal/init（使用已严格读取的 storedCfg，遵守上层 launchCtx 取消语义）
 	initCtx, initCancel := context.WithTimeout(ctx, 5*time.Second)
 	var initResp pluginsdk.InitResponse
 	initErr := callPluginJSON(initCtx, client, token, http.MethodPost, "/_internal/init", pluginsdk.InitRequest{
@@ -338,6 +368,15 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		cleanupFailedLaunch()
 		return nil, fmt.Errorf("插件 %s 初始化失败: %w", manifest.ID, initErr)
 	}
+	// BUG-255：InitResponse.OK == false 明确视为初始化失败（与 OK=true, Enabled=false 合法禁用态区分）
+	if !initResp.OK {
+		cleanupFailedLaunch()
+		msg := strings.TrimSpace(initResp.Message)
+		if msg == "" {
+			msg = "插件拒绝初始化 (ok=false)"
+		}
+		return nil, fmt.Errorf("插件 %s 初始化被拒绝: %s", manifest.ID, msg)
+	}
 
 	rt := &binaryRuntime{
 		cmd:        cmd,
@@ -350,9 +389,20 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		pgid:       pid,
 	}
 
-	evCh, evCancel, evDone := m.startPluginEventWorker(mp)
-
+	// BUG-249 / BUG-250：登记 runtime 前做最终原子守卫；若期间已被 Stop/Uninstall/Shutdown 取消，则立即回收子进程且绝不标 running
 	mp.mu.Lock()
+	if ctx.Err() != nil || mp.launchAborted || mp.uninstalled || m.isClosed() {
+		mp.mu.Unlock()
+		cleanupFailedLaunch()
+		if m.isClosed() {
+			return nil, ErrManagerClosed
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, context.Canceled
+	}
+	evCh, evCancel, evDone := m.startPluginEventWorker(mp)
 	oldEvCancel := mp.eventCancel
 	oldEvDone := mp.eventDone
 	mp.runtime = rt
@@ -435,10 +485,13 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 			case <-timer.C:
 			}
 
+			if m.isClosed() {
+				return
+			}
 			var err error
 			waitCh, err = m.launchOnce(wdCtx, mp)
 			if err != nil {
-				if wdCtx.Err() != nil {
+				if wdCtx.Err() != nil || m.isClosed() {
 					return
 				}
 				if errors.Is(err, ErrMissingDependencies) {
@@ -604,6 +657,7 @@ func (m *Manager) cleanupAfterExit(mp *managedPlugin, exitErr error) {
 			<-evDone
 		}
 	}
+	m.clearPluginCronInFlight(pluginID)
 	if rt != nil {
 		rt.CloseStdin()
 		if tok := rt.Token(); tok != "" {
@@ -633,6 +687,7 @@ func (m *Manager) stopChildProcess(mp *managedPlugin, waitCh chan error) {
 			<-evDone
 		}
 	}
+	m.clearPluginCronInFlight(pluginID)
 
 	if rt != nil {
 		rt.Stop(context.Background(), m.cfg.StopTimeout, waitCh)
@@ -680,9 +735,12 @@ func callPluginJSON(ctx context.Context, client *http.Client, token, method, pat
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxActionResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > MaxActionResponseBytes {
+		return fmt.Errorf("插件内部 RPC 响应体超过上限 (%d bytes)", MaxActionResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))

@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -37,7 +38,7 @@ type SearchResultItem struct {
 type SearchSiteProgress struct {
 	SiteName string `json:"site_name"`
 	Domain   string `json:"domain,omitempty"`
-	Status   string `json:"status"` // pending / done / error
+	Status   string `json:"status"` // pending / done / error / timeout / cancelled
 	Count    int    `json:"count"`
 }
 
@@ -46,6 +47,9 @@ type SearchSSEEvent struct {
 	Event      SSEEventType         `json:"event"`
 	Progress   int                  `json:"progress,omitempty"`
 	Text       string               `json:"text,omitempty"`
+	Status     string               `json:"status,omitempty"` // done / timeout / cancelled
+	TimedOut   bool                 `json:"timed_out,omitempty"`
+	Cancelled  bool                 `json:"cancelled,omitempty"`
 	Items      []SearchResultItem   `json:"items,omitempty"`
 	Order      []int                `json:"order,omitempty"`
 	Total      int                  `json:"total,omitempty"`
@@ -88,9 +92,11 @@ type siteSearchCacheEntry struct {
 }
 
 type siteSearchFlight struct {
-	done chan struct{}
-	res  SpiderResult
-	err  error
+	done    chan struct{}
+	waiters int
+	cancel  context.CancelFunc
+	res     SpiderResult
+	err     error
 }
 
 // SearchEngine 执行「跨站并发 × 单站限流信号量 × 短期结果缓存与 Singleflight 合并 × 429 外层即停 × 双键去重 × SSE 推流」。
@@ -149,9 +155,13 @@ func (e *SearchEngine) cachedSearchSite(ctx context.Context, site *ResolvedSite,
 }
 
 // cachedSearchSiteWithBypass 支持按需跳过 120s 读缓存直连实时站点，仍参与并发 singleflight 合并并在成功后刷新缓存。
+// 通过等待者引用计数确保：仍有其他并发等待者时不毒化共享请求；当最后一个等待者因 ctx 取消/超时离开时立即取消后台请求并释放站点槽位。
 func (e *SearchEngine) cachedSearchSiteWithBypass(ctx context.Context, site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int, bypassCache bool) (SpiderResult, error) {
 	if e == nil || e.spiders == nil || site == nil {
 		return SpiderResult{}, fmt.Errorf("搜索蜘蛛未初始化")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SpiderResult{}, ctx.Err()
 	}
 	cacheKey := fmt.Sprintf("%d|%s|%s|%s|%s|%d", site.Runtime.ID, strings.ToLower(site.Def.Domain), strings.ToLower(strings.TrimSpace(kw)), string(mtype), strings.TrimSpace(category), page)
 
@@ -170,30 +180,40 @@ func (e *SearchEngine) cachedSearchSiteWithBypass(ctx context.Context, site *Res
 		e.flights = make(map[string]*siteSearchFlight)
 	}
 	if fl, ok := e.flights[cacheKey]; ok {
+		fl.waiters++
 		e.flightMu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.res, fl.err
-		case <-ctx.Done():
-			return SpiderResult{}, ctx.Err()
-		}
+		return e.awaitSiteFlight(ctx, cacheKey, fl)
 	}
-	fl := &siteSearchFlight{done: make(chan struct{})}
-	e.flights[cacheKey] = fl
-	e.flightMu.Unlock()
 
-	// 分离单飞请求上下文与首个调用方 ctx，避免首请求取消/断连连带毒化同源并发等待者
+	// 分离单飞请求上下文与首个调用方 ctx，避免首请求取消/断连连带毒化同源并发等待者；
+	// 同时由 waiters 计数控制：当最后一个等待者离开时立即触发 flightCancel 释放站点并发槽位。
 	flightTimeout := siteRequestTimeout(site) + 5*time.Second
 	if flightTimeout < 20*time.Second {
 		flightTimeout = 20 * time.Second
 	}
-	flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), flightTimeout)
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	flightCtx, flightCancel := context.WithTimeout(baseCtx, flightTimeout)
+	fl := &siteSearchFlight{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  flightCancel,
+	}
+	e.flights[cacheKey] = fl
+	e.flightMu.Unlock()
 
 	go func() {
-		defer flightCancel()
 		defer func() {
+			if r := recover(); r != nil {
+				fl.err = fmt.Errorf("search singleflight panic: %v", r)
+			}
+			flightCancel()
 			e.flightMu.Lock()
-			delete(e.flights, cacheKey)
+			if e.flights[cacheKey] == fl {
+				delete(e.flights, cacheKey)
+			}
 			e.flightMu.Unlock()
 			close(fl.done)
 		}()
@@ -238,10 +258,29 @@ func (e *SearchEngine) cachedSearchSiteWithBypass(ctx context.Context, site *Res
 		}
 	}()
 
+	return e.awaitSiteFlight(ctx, cacheKey, fl)
+}
+
+func (e *SearchEngine) awaitSiteFlight(ctx context.Context, cacheKey string, fl *siteSearchFlight) (SpiderResult, error) {
+	if ctx == nil {
+		<-fl.done
+		return fl.res, fl.err
+	}
 	select {
 	case <-fl.done:
 		return fl.res, fl.err
 	case <-ctx.Done():
+		e.flightMu.Lock()
+		fl.waiters--
+		if fl.waiters <= 0 {
+			if e.flights[cacheKey] == fl {
+				delete(e.flights, cacheKey)
+			}
+			if fl.cancel != nil {
+				fl.cancel()
+			}
+		}
+		e.flightMu.Unlock()
 		return SpiderResult{}, ctx.Err()
 	}
 }
@@ -271,6 +310,8 @@ type siteSearchOutcome struct {
 	skippedReason  string
 	errMsg         string
 	authFailed     bool
+	timedOut       bool
+	cancelled      bool
 }
 
 // Search 执行聚合搜索并通过 emit 回调推送标准 SSE 事件流（progress -> append -> replace -> done）。
@@ -465,9 +506,38 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		wg.Add(1)
 		go func(st *ResolvedSite) {
 			defer wg.Done()
+			dom := strings.ToLower(strings.TrimSpace(st.Def.Domain))
+			siteName := strings.TrimSpace(st.Def.Name)
+			if siteName == "" {
+				siteName = dom
+			}
 			select {
 			case sem <- struct{}{}:
 			case <-searchCtx.Done():
+				termStatus := "cancelled"
+				termText := siteName + " 搜索已取消"
+				if !errors.Is(ctx.Err(), context.Canceled) && errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
+					termStatus = "timeout"
+					termText = siteName + " 搜索超时"
+				}
+				mu.Lock()
+				skippedSites++
+				siteSummaries = append(siteSummaries, fmt.Sprintf("%s(跳过:%s)", siteName, termStatus))
+				siteSummary[siteName] = "跳过:" + termStatus
+				if idx, ok := siteProgressIdx[dom]; ok {
+					siteProgress[idx].Status = termStatus
+				}
+				pct := int(float64(doneSites) / float64(totalSites) * 95.0)
+				enqueueEmit(SearchSSEEvent{
+					Event:      SSEEventProgress,
+					Progress:   pct,
+					Site:       st.Def.Domain,
+					Text:       termText,
+					Total:      len(allItems),
+					TotalSites: len(siteProgress),
+					Sites:      snapshotSites(),
+				})
+				mu.Unlock()
 				return
 			}
 
@@ -532,12 +602,22 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			if appendEv := takeFlushEventLocked(false); appendEv != nil {
 				enqueueEmit(*appendEv)
 			}
-			doneSites++
-			if idx, ok := siteProgressIdx[strings.ToLower(strings.TrimSpace(st.Def.Domain))]; ok {
-				stStatus := "done"
-				if outcome.errMsg != "" && outcome.rawCount == 0 && len(outcome.items) == 0 {
-					stStatus = "error"
-				}
+			stStatus := "done"
+			stText := siteName + " 搜索完成"
+			switch {
+			case outcome.cancelled || outcome.skippedReason == "cancelled":
+				stStatus = "cancelled"
+				stText = siteName + " 搜索已取消"
+			case outcome.timedOut || outcome.skippedReason == "timeout":
+				stStatus = "timeout"
+				stText = siteName + " 搜索超时"
+			case outcome.errMsg != "" && outcome.rawCount == 0 && len(outcome.items) == 0:
+				stStatus = "error"
+			}
+			if stStatus != "cancelled" && stStatus != "timeout" {
+				doneSites++
+			}
+			if idx, ok := siteProgressIdx[dom]; ok {
 				siteProgress[idx].Status = stStatus
 				siteProgress[idx].Count = len(outcome.items)
 			}
@@ -546,7 +626,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				Event:      SSEEventProgress,
 				Progress:   pct,
 				Site:       st.Def.Domain,
-				Text:       st.Def.Name + " 搜索完成",
+				Text:       stText,
 				Total:      len(allItems),
 				TotalSites: len(siteProgress),
 				Sites:      snapshotSites(),
@@ -563,6 +643,28 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	if tailAppendEv := takeFlushEventLocked(true); tailAppendEv != nil {
 		enqueueEmit(*tailAppendEv)
 	}
+	// 兜底清理任何仍停留 pending 的站点，确保终态快照准确反映 timeout / cancelled
+	fallbackTermStatus := ""
+	if searchCtx.Err() != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) && errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
+			fallbackTermStatus = "timeout"
+		} else {
+			fallbackTermStatus = "cancelled"
+		}
+	}
+	completedSites := 0
+	unfinishedSites := 0
+	for i := range siteProgress {
+		if siteProgress[i].Status == "pending" && fallbackTermStatus != "" {
+			siteProgress[i].Status = fallbackTermStatus
+		}
+		if siteProgress[i].Status == "timeout" || siteProgress[i].Status == "cancelled" || siteProgress[i].Status == "pending" {
+			unfinishedSites++
+		} else {
+			completedSites++
+		}
+	}
+	finalSites := snapshotSites()
 	finalItems := make([]SearchResultItem, len(allItems))
 	copy(finalItems, allItems)
 	mu.Unlock()
@@ -593,17 +695,57 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		finalItems = sorted
 	}
 
+	doneProgress := 100
+	replaceProgress := 99
+	doneStatus := "done"
+	doneText := "搜索完成"
+	doneTimedOut := false
+	doneCancelled := false
+	if searchCtx.Err() != nil && unfinishedSites > 0 {
+		if totalSites > 0 {
+			doneProgress = int(float64(completedSites) / float64(totalSites) * 100.0)
+			if doneProgress >= 100 {
+				doneProgress = 99
+			}
+		} else {
+			doneProgress = 0
+		}
+		replaceProgress = doneProgress
+		if !errors.Is(ctx.Err(), context.Canceled) && errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
+			doneStatus = "timeout"
+			doneTimedOut = true
+			if len(finalItems) > 0 {
+				doneText = fmt.Sprintf("搜索超时，已完成 %d/%d 站，返回 %d 条部分结果", completedSites, totalSites, len(finalItems))
+			} else {
+				doneText = fmt.Sprintf("搜索超时，部分站点未完成（%d/%d 站）", completedSites, totalSites)
+			}
+		} else {
+			doneStatus = "cancelled"
+			doneCancelled = true
+			if len(finalItems) > 0 {
+				doneText = fmt.Sprintf("搜索已取消，已完成 %d/%d 站，返回 %d 条部分结果", completedSites, totalSites, len(finalItems))
+			} else {
+				doneText = fmt.Sprintf("搜索已取消（已完成 %d/%d 站）", completedSites, totalSites)
+			}
+		}
+	}
+
 	enqueueEmit(SearchSSEEvent{
 		Event:    SSEEventReplace,
-		Progress: 99,
+		Progress: replaceProgress,
 		Order:    order,
 		Total:    len(finalItems),
 	})
 	enqueueEmit(SearchSSEEvent{
-		Event:    SSEEventDone,
-		Progress: 100,
-		Total:    len(finalItems),
-		Text:     "搜索完成",
+		Event:      SSEEventDone,
+		Progress:   doneProgress,
+		Status:     doneStatus,
+		TimedOut:   doneTimedOut,
+		Cancelled:  doneCancelled,
+		Total:      len(finalItems),
+		TotalSites: len(finalSites),
+		Sites:      finalSites,
+		Text:       doneText,
 	})
 	finishEmit()
 
@@ -720,7 +862,13 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 		if limited, limReason := e.sentinel.WaitRateLimit(siteCtx, site.Def.Domain, site.Runtime.LimitInterval, site.Runtime.LimitCount, site.Runtime.LimitSeconds, rateMaxWait); limited {
 			e.sentinel.ReleaseHalfOpen(site.Def.Domain)
 			if limReason == "context_cancelled" {
-				out.skippedReason = "cancelled"
+				if !errors.Is(ctx.Err(), context.Canceled) && errors.Is(siteCtx.Err(), context.DeadlineExceeded) {
+					out.timedOut = true
+					out.skippedReason = "timeout"
+				} else {
+					out.cancelled = true
+					out.skippedReason = "cancelled"
+				}
 			} else {
 				out.skippedReason = "rate_limited"
 			}
@@ -739,6 +887,15 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 kwLoop:
 	for _, kw := range keywords {
 		if siteCtx.Err() != nil {
+			if !anySuccess {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					out.cancelled = true
+					out.skippedReason = "cancelled"
+				} else if errors.Is(siteCtx.Err(), context.DeadlineExceeded) {
+					out.timedOut = true
+					out.skippedReason = "timeout"
+				}
+			}
 			break
 		}
 		// 英文站点跳过纯中文关键字，防止无意义请求
@@ -749,13 +906,45 @@ kwLoop:
 		qualifiedHitsForKeyword := 0
 		for page := 0; page < req.MaxPagesPerSite; page++ {
 			if siteCtx.Err() != nil {
+				if !anySuccess {
+					if errors.Is(ctx.Err(), context.Canceled) {
+						out.cancelled = true
+						out.skippedReason = "cancelled"
+					} else if errors.Is(siteCtx.Err(), context.DeadlineExceeded) {
+						out.timedOut = true
+						out.skippedReason = "timeout"
+					}
+				}
 				break kwLoop
 			}
 			res, err := e.cachedSearchSiteWithBypass(siteCtx, site, kw, req.MediaType, req.Category, page, req.BypassCache)
 			if err != nil {
+				// 调用方父 ctx 主动取消（而非真实站点超时/网络/鉴权故障）：
+				// 绝不计入站点故障或触发熔断，按需释放半开试探令牌并标记 cancelled。
+				if !res.AuthFailed && errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+					out.cancelled = true
+					if !anySuccess && len(collected) == 0 {
+						out.skippedReason = "cancelled"
+					}
+					if e.logger != nil {
+						e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]搜索已随调用方取消中止", siteName),
+							"site", siteName,
+							"domain", site.Def.Domain,
+							"keyword", kw,
+							"page", page,
+							"reason", "cancelled",
+							"span_ms", time.Since(siteStart).Milliseconds(),
+						)
+					}
+					break kwLoop
+				}
+
 				out.errMsg = err.Error()
 				out.authFailed = res.AuthFailed
 				reason := classifySiteSearchError(err, res.AuthFailed)
+				if reason == "timeout" || errors.Is(err, context.DeadlineExceeded) {
+					out.timedOut = true
+				}
 				if e.sentinel != nil {
 					e.sentinel.RecordFailure(context.WithoutCancel(ctx), site.Def.Domain, err.Error(), res.AuthFailed)
 				}
@@ -846,8 +1035,8 @@ kwLoop:
 
 	if anySuccess && e.sentinel != nil {
 		e.sentinel.RecordSuccess(site.Def.Domain)
-	} else if !anySuccess && out.errMsg == "" && e.sentinel != nil {
-		// 未实际发出或完成站点请求（如 ctx 刚好过期或英文站跳过了全部中文关键词）时释放半开试探占位
+	} else if !anySuccess && (out.errMsg == "" || out.cancelled) && e.sentinel != nil {
+		// 未实际发出或完成站点请求（如调用方主动取消、ctx 刚好过期或英文站跳过了全部中文关键词）时释放半开试探占位
 		e.sentinel.ReleaseHalfOpen(site.Def.Domain)
 	}
 	out.items = collected

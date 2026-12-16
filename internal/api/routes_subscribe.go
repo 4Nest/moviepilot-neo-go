@@ -345,7 +345,7 @@ func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []*chain.SubscribeRecord{}
 	}
-	if p, ok := PrincipalFromContext(r.Context()); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+	if p, ok := PrincipalFromContext(r.Context()); !ok || !p.IsAdmin() {
 		filtered := make([]*chain.SubscribeRecord, 0, len(list))
 		for _, sub := range list {
 			if s.canManageSubscribe(r, sub) {
@@ -1041,7 +1041,7 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	// RBAC：非超级管理员强制绑定当前登录用户，禁止伪造他人/孤儿归属；超管留空时默认当前用户
 	if p != nil && p.User != nil {
-		if !p.User.IsSuperuser {
+		if !p.IsAdmin() {
 			rec.Username = p.User.Name
 		} else if strings.TrimSpace(rec.Username) == "" {
 			rec.Username = p.User.Name
@@ -1071,7 +1071,7 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅链未初始化"})
 		return
 	}
-	isSuper := p != nil && p.User != nil && p.User.IsSuperuser
+	isSuper := p.IsAdmin()
 	id, err := s.deps.SubscribeChain.AddSubscribe(ctx, &rec, isSuper, false)
 	if err != nil {
 		if s.deps.Logs != nil {
@@ -1611,7 +1611,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		subName = sub.Name
 		subSeason = sub.Season
-	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+	} else if p, ok := PrincipalFromContext(ctx); !ok || !p.IsAdmin() {
 		writeDetailError(w, http.StatusForbidden, "无权删除他人订阅")
 		return
 	}
@@ -1695,7 +1695,7 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 		subName = sub.Name
 		subSeason = sub.Season
 		prevState = sub.State
-	} else if p, ok := PrincipalFromContext(ctx); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+	} else if p, ok := PrincipalFromContext(ctx); !ok || !p.IsAdmin() {
 		writeDetailError(w, http.StatusForbidden, "无权修改他人订阅状态")
 		return
 	}
@@ -1817,7 +1817,7 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	isSuper := false
-	if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil && p.User.IsSuperuser {
+	if p, ok := PrincipalFromContext(r.Context()); ok && p.IsAdmin() {
 		isSuper = true
 	}
 	forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "1") ||
@@ -1998,7 +1998,7 @@ func (s *Server) canManageSubscribe(r *http.Request, sub *chain.SubscribeRecord)
 	if !ok || p == nil || p.User == nil {
 		return false
 	}
-	if p.User.IsSuperuser {
+	if p.IsAdmin() {
 		return true
 	}
 	return sub != nil && strings.EqualFold(strings.TrimSpace(sub.Username), strings.TrimSpace(p.User.Name))

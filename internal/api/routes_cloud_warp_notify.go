@@ -1176,7 +1176,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		list []db.MessageRow
 		err  error
 	)
-	if p.User.IsSuperuser {
+	if p.IsAdmin() {
 		list, err = s.deps.DB.ListMessages(r.Context(), page, count)
 	} else {
 		list, err = s.deps.DB.ListMessagesForUser(r.Context(), p.User.Name, strconv.FormatInt(p.User.ID, 10), page, count)
@@ -1185,7 +1185,18 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "查询消息记录失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	type messageAPIItem struct {
+		db.MessageRow
+		DateTS int64 `json:"date_ts,omitempty"`
+	}
+	out := make([]messageAPIItem, len(list))
+	for i, row := range list {
+		out[i] = messageAPIItem{
+			MessageRow: row,
+			DateTS:     parseServerDateToUnixMilli(row.RegTime),
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type notificationHistoryItem struct {
@@ -1200,6 +1211,7 @@ type notificationHistoryItem struct {
 	UserID  string `json:"userid,omitempty"`
 	RegTime string `json:"reg_time,omitempty"`
 	Date    string `json:"date,omitempty"`
+	DateTS  int64  `json:"date_ts,omitempty"`
 	Action  int    `json:"action"`
 	Note    any    `json:"note,omitempty"`
 	Read    bool   `json:"read"`
@@ -1348,7 +1360,7 @@ func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Re
 		count = 20
 	}
 	p, _ := PrincipalFromContext(ctx)
-	isAdmin := p != nil && p.User != nil && p.User.IsSuperuser
+	isAdmin := p.IsAdmin()
 
 	clearBefore, err := s.loadNotificationClearBefore(ctx)
 	if err != nil {
@@ -1398,6 +1410,7 @@ func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Re
 			UserID:  row.UserID,
 			RegTime: row.RegTime,
 			Date:    row.RegTime,
+			DateTS:  ts,
 			Action:  row.Action,
 			Note:    row.Note,
 			Read:    isRead,
@@ -1525,7 +1538,7 @@ func (s *Server) handleMarkNotificationRead(w http.ResponseWriter, r *http.Reque
 	}
 
 	p, _ := PrincipalFromContext(ctx)
-	isAdmin := p != nil && p.User != nil && p.User.IsSuperuser
+	isAdmin := p.IsAdmin()
 	userKey := notificationReadUserKey(p)
 
 	var (
@@ -1690,9 +1703,22 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 	if p != nil && p.User != nil {
 		uname = p.User.Name
 	}
-	_ = s.deps.DB.InsertMessage(r.Context(), &db.MessageRow{
+	if err := s.deps.DB.InsertMessage(r.Context(), &db.MessageRow{
 		Channel: "web", Source: uname, MType: "交互", Title: title, Text: content, UserID: uname, Action: 0,
-	})
+	}); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "持久化 Web 消息失败",
+				"user", uname,
+				"title", title,
+				"error", err.Error(),
+			)
+		}
+		writeJSON(w, http.StatusInternalServerError, APIResponse{
+			Success: false,
+			Message: "保存消息失败，请稍后重试",
+		})
+		return
+	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(r.Context(), domain.EventMessageAction, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
 	}

@@ -8,13 +8,15 @@ import (
 	"time"
 )
 
-// pidRecord 记录单个运行中插件的进程组与可执行文件路径，供宿主异常崩溃重启时安全回收孤儿进程（含孙进程）。
+// pidRecord 记录单个运行中插件的进程组、可执行文件路径与宿主启动指纹，供宿主异常崩溃重启时安全回收孤儿进程（含孙进程）。
 type pidRecord struct {
-	PluginID  string    `json:"plugin_id"`
-	PID       int       `json:"pid"`
-	PGID      int       `json:"pgid"`
-	ExePath   string    `json:"exe_path"`
-	StartedAt time.Time `json:"started_at"`
+	PluginID   string    `json:"plugin_id"`
+	PID        int       `json:"pid"`
+	PGID       int       `json:"pgid"`
+	ExePath    string    `json:"exe_path"`
+	StartedAt  time.Time `json:"started_at"`
+	BootID     string    `json:"boot_id,omitempty"`
+	StartTicks uint64    `json:"start_ticks,omitempty"`
 }
 
 func pidFilePath(pidDir, pluginID string) string {
@@ -55,8 +57,10 @@ func removePIDRecord(pidDir, pluginID string) {
 }
 
 // ReapOrphanProcesses 扫描 <runDir>/pids/<id>.json，安全回收前次宿主崩溃遗留的插件主进程与派生孙进程：
-// - 若主进程 PID 存活，必须校验其可执行路径与记录的 exe_path 匹配后才回收，避免 PID 复用误杀无关进程；
-// - 若主进程已退出但同 pgid 下仍有子孙进程存活（如 ffmpeg），对整个进程组发送 SIGTERM，等待最多 2 秒后 SIGKILL。
+// - 若存在 BootID 且与当前宿主不一致，视为跨重启陈旧记录，跳过并删除 pidfile；
+// - 若主进程 PID 存活，必须校验其可执行路径与启动时间戳（Linux）匹配后才回收，避免 PID 复用误杀无关进程；
+// - 若主进程已退出但同 pgid 下仍有存活进程组，仅当能可靠验证进程组成员归属本插件（如 Linux /proc 校验 exe/env/启动时间）才回收；
+//   无法验证时保守跳过并清理陈旧 pidfile，严禁盲目对 stale PGID 发送 SIGTERM/SIGKILL。
 func ReapOrphanProcesses(pidDir string, logFn func(level, scope, msg string, fields map[string]any)) int {
 	if strings.TrimSpace(pidDir) == "" {
 		return 0
@@ -67,6 +71,7 @@ func ReapOrphanProcesses(pidDir string, logFn func(level, scope, msg string, fie
 	}
 	reaped := 0
 	selfPID := os.Getpid()
+	hostBootID := currentHostBootID()
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -85,6 +90,18 @@ func ReapOrphanProcesses(pidDir string, logFn func(level, scope, msg string, fie
 			_ = os.Remove(fullPath)
 			continue
 		}
+		if rec.BootID != "" && hostBootID != "" && rec.BootID != hostBootID {
+			if logFn != nil {
+				logFn("WARN", "plugin:"+rec.PluginID, "跳过回收跨宿主重启的陈旧 pidfile", map[string]any{
+					"pid":              rec.PID,
+					"pgid":             rec.PGID,
+					"recorded_boot_id": rec.BootID,
+					"current_boot_id":  hostBootID,
+				})
+			}
+			_ = os.Remove(fullPath)
+			continue
+		}
 
 		mainAlive := isProcessAlive(rec.PID)
 		pgidAlive := isProcessGroupAlive(rec.PGID)
@@ -93,8 +110,8 @@ func ReapOrphanProcesses(pidDir string, logFn func(level, scope, msg string, fie
 			continue
 		}
 
-		// 若主进程仍存活，严格比对可执行路径，防止 PID 被系统复用误杀其他进程
 		if mainAlive {
+			// 若主进程仍存活，严格比对可执行路径与启动时间指纹，防止 PID 被系统复用误杀其他进程
 			actualExe, exeErr := lookupProcessExePath(rec.PID)
 			if exeErr != nil || !exePathsMatch(rec.ExePath, actualExe) {
 				if logFn != nil {
@@ -102,6 +119,33 @@ func ReapOrphanProcesses(pidDir string, logFn func(level, scope, msg string, fie
 						"pid":          rec.PID,
 						"expected_exe": rec.ExePath,
 						"actual_exe":   actualExe,
+					})
+				}
+				_ = os.Remove(fullPath)
+				continue
+			}
+			if rec.StartTicks > 0 {
+				if actualTicks, ok := lookupProcessStartTicks(rec.PID); ok && actualTicks != rec.StartTicks {
+					if logFn != nil {
+						logFn("WARN", "plugin:"+rec.PluginID, "跳过回收残留 pidfile（进程启动时间指纹不匹配，PID 已复用）", map[string]any{
+							"pid":            rec.PID,
+							"expected_ticks": rec.StartTicks,
+							"actual_ticks":   actualTicks,
+						})
+					}
+					_ = os.Remove(fullPath)
+					continue
+				}
+			}
+		} else {
+			// BUG-247：主 PID 已不存在时，绝不盲目信任 stale PGID；仅当能验证进程组成员归属本插件才执行回收
+			verified, reason := verifyOrphanProcessGroup(rec)
+			if !verified {
+				if logFn != nil {
+					logFn("WARN", "plugin:"+rec.PluginID, "跳过回收无主进程组（无法验证 stale PGID 归属，防止误杀无关进程组）", map[string]any{
+						"pid":    rec.PID,
+						"pgid":   rec.PGID,
+						"reason": reason,
 					})
 				}
 				_ = os.Remove(fullPath)

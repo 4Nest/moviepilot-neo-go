@@ -128,10 +128,14 @@ func (d *DB) QueryRecentTransferPresence(
 		return out, nil
 	}
 	sinceStr := since.Format("2006-01-02 15:04:05")
-	typeVal := string(mtype)
+	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
 	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,'') FROM transferhistory
-		WHERE status = ? AND tmdbid = ? AND type = ? AND date >= ?`
-	rows, err := d.Query(ctx, q, true, tmdbID, typeVal, sinceStr)
+		WHERE status = ? AND tmdbid = ? AND ` + typeCond + ` AND date >= ?`
+	queryArgs := make([]any, 0, 3+len(typeArgs))
+	queryArgs = append(queryArgs, true, tmdbID)
+	queryArgs = append(queryArgs, typeArgs...)
+	queryArgs = append(queryArgs, sinceStr)
+	rows, err := d.Query(ctx, q, queryArgs...)
 	if err != nil {
 		return out, err
 	}
@@ -187,9 +191,13 @@ func (d *DB) QueryAnySuccessfulTransferPresence(
 	if d == nil || tmdbID <= 0 {
 		return out, nil
 	}
+	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
 	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,'') FROM transferhistory
-		WHERE status = ? AND tmdbid = ? AND type = ?`
-	rows, err := d.Query(ctx, q, true, tmdbID, string(mtype))
+		WHERE status = ? AND tmdbid = ? AND ` + typeCond
+	queryArgs := make([]any, 0, 2+len(typeArgs))
+	queryArgs = append(queryArgs, true, tmdbID)
+	queryArgs = append(queryArgs, typeArgs...)
+	rows, err := d.Query(ctx, q, queryArgs...)
 	if err != nil {
 		return out, err
 	}

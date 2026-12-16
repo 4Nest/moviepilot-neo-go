@@ -394,10 +394,20 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var val any
+	fromDB := false
 	if v, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok {
 		val = v
+		fromDB = true
 	} else if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, key); ok {
 		val = envVal
+	}
+	// BUG-264: 为结构化服务数组（Downloaders/MediaServers/Storages/Notifications）存量缺 id 项补齐不可变稳定 id 并回填落库，
+	// 使默认脱敏 GET 回显给客户端/前端的每一项均携带稳定 id，改名回写时可精准还原真实凭据。
+	if fromDB && val != nil && config.IsStructuredArraySettingKey(key) {
+		if withIDs, changed := config.EnsureStructuredItemIDs(key, val); changed {
+			val = withIDs
+			_ = s.deps.DB.SetConfig(ctx, key, withIDs)
+		}
 	}
 	// 默认对任意嵌套结构化配置执行递归脱敏；仅交互式超管前端显式请求 ?reveal=1/all 时返回原文（API 令牌永不解掩码）
 	if val != nil && (!p.Interactive || !isRevealParam(r.URL.Query().Get("reveal"))) {
@@ -471,6 +481,22 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	// 写回结构化配置前合并保留掩码占位符（******）对应的原真实密钥，防止修改其它字段误覆盖密钥
 	if existing, found, err := s.deps.DB.GetConfig(ctx, key); err == nil && found && existing != nil {
 		val = config.PreserveMaskedSecrets(existing, val)
+	}
+	// BUG-264: 若 PreserveMaskedSecrets 后仍存在未匹配的掩码占位符（如改名未带 id 或新增项误填 ******），
+	// 严格返回 HTTP 422 拒绝落库，杜绝将真实凭据静默覆写为掩码，同时保持 BUG-119 新增项不继承旧密钥。
+	if config.HasUnresolvedMaskedSecretsForKey(key, val) {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置被拒绝：存在未解析的掩码凭据占位符",
+				"key", key,
+				"actor", actorFromContext(ctx),
+			)
+		}
+		writeDetailError(w, http.StatusUnprocessableEntity, "配置项包含未匹配的掩码凭据占位符（******），请保留原配置项 ID 或重新填写完整凭据后再保存")
+		return
+	}
+	// 确保新写入的结构化配置数组项均具备不可变稳定 id
+	if val != nil && config.IsStructuredArraySettingKey(key) {
+		val, _ = config.EnsureStructuredItemIDs(key, val)
 	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
@@ -864,18 +890,31 @@ func parseLogQueryParams(r *http.Request) domain.LogQueryParams {
 
 func (s *Server) handleLoggingQuery(w http.ResponseWriter, r *http.Request) {
 	params := parseLogQueryParams(r)
-	res, err := s.deps.Logs.Query(params)
+	beforeTsMs := parseInt64Query(r, "before_ts_ms", 0)
+	var (
+		res logging.QueryResult
+		err error
+	)
+	if beforeTsMs > 0 {
+		res, err = s.deps.Logs.QueryWithCursor(logging.QueryOptions{
+			LogQueryParams: params,
+			BeforeTsMs:     beforeTsMs,
+		})
+	} else {
+		res, err = s.deps.Logs.Query(params)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":     true,
-		"scope":       res.Scope,
-		"items":       res.Items,
-		"has_more":    res.HasMore,
-		"next_cursor": res.NextCursor,
-		"data":        res,
+		"success":           true,
+		"scope":             res.Scope,
+		"items":             res.Items,
+		"has_more":          res.HasMore,
+		"next_cursor":       res.NextCursor,
+		"next_cursor_ts_ms": res.NextCursorTsMs,
+		"data":              res,
 	})
 }
 
@@ -1193,6 +1232,10 @@ func sanitizeLogDownloadFilename(raw string) string {
 }
 
 func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Logs == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "日志管理器未初始化")
+		return
+	}
 	rawTarget := strings.TrimSpace(r.PathValue("target"))
 	if rawTarget == "" {
 		rawTarget = domain.ScopeAll
@@ -1231,9 +1274,39 @@ func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
 			writeDetailError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// BUG-261: 先构建到内存缓冲区（上限 2000 行），可预见导出错误在写响应头前返回 500；
+		// 写出响应时携带精确 Content-Length 并严格检查 writer 错误，绝不静默丢弃。
+		var buf bytes.Buffer
+		if err := s.deps.Logs.WritePlainTextLog(&buf, normScope, 2000); err != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "构建纯文本日志导出失败",
+				"scope", normScope,
+				"format", format,
+				"error", err.Error(),
+			)
+			writeDetailError(w, http.StatusInternalServerError, "导出纯文本日志失败")
+			return
+		}
+		data := buf.Bytes()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeName + ".log"}))
-		_ = s.deps.Logs.WritePlainTextLog(w, normScope, 2000)
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		written, writeErr := w.Write(data)
+		if writeErr != nil || written != len(data) {
+			s.logDownloadWriteErrors.Add(1)
+			errMsg := "短写截断"
+			if writeErr != nil {
+				errMsg = writeErr.Error()
+			}
+			recordResponseErrorDetail(w, "日志下载写出失败: "+errMsg)
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "纯文本日志下载写出失败",
+				"scope", normScope,
+				"format", format,
+				"written_bytes", written,
+				"expected_bytes", len(data),
+				"error", errMsg,
+			)
+		}
 		return
 	}
 	normZipScope, err := s.deps.Logs.ResolveDiagnosticScope(target)
@@ -1241,9 +1314,59 @@ func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// BUG-261: 诊断 ZIP 先构建至临时文件，打包阶段任何错误均在写响应头前返回 HTTP 500；
+	// 写出阶段附带精确 Content-Length 防止代理误判截断流为完整 200，并记录 writer 错误。
+	tmpFile, err := os.CreateTemp("", "mp-neo-logs-*.zip")
+	if err != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "创建诊断日志临时包失败",
+			"scope", normZipScope,
+			"error", err.Error(),
+		)
+		writeDetailError(w, http.StatusInternalServerError, "构建诊断日志包失败")
+		return
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+	if err := s.deps.Logs.WriteDiagnosticZip(tmpFile, normZipScope); err != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "生成诊断日志 ZIP 失败",
+			"scope", normZipScope,
+			"error", err.Error(),
+		)
+		writeDetailError(w, http.StatusInternalServerError, "生成诊断日志包失败")
+		return
+	}
+	fi, statErr := tmpFile.Stat()
+	if statErr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "读取诊断日志包元数据失败")
+		return
+	}
+	if _, seekErr := tmpFile.Seek(0, io.SeekStart); seekErr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "定位诊断日志包失败")
+		return
+	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "mp-neo-logs-" + safeName + ".zip"}))
-	_ = s.deps.Logs.WriteDiagnosticZip(w, normZipScope)
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.WriteHeader(http.StatusOK)
+	written, copyErr := io.Copy(w, tmpFile)
+	if copyErr != nil || written != fi.Size() {
+		s.logDownloadWriteErrors.Add(1)
+		errMsg := "短写截断"
+		if copyErr != nil {
+			errMsg = copyErr.Error()
+		}
+		recordResponseErrorDetail(w, "诊断日志包下载写出失败: "+errMsg)
+		s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "诊断日志包下载写出失败",
+			"scope", normZipScope,
+			"format", "zip",
+			"written_bytes", written,
+			"expected_bytes", fi.Size(),
+			"error", errMsg,
+		)
+	}
 }
 
 func parseIntQuery(r *http.Request, key string, def int) int {

@@ -421,6 +421,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Publisher:            bus,
 		Logger:               logMgr.Logger(domain.ScopeMediaServer),
 		OnExecuteDelete: func(delCtx context.Context, rec *mediaserver.DeleteConfirmRecord, deleteCloud bool) error {
+			// 执行删除前同步刷新 STRM 写入器允许根目录，消除配置刚落库或异步 EventConfigUpdated 尚未执行完毕时的路径守卫竞态
+			if strmWriter != nil {
+				latestRoots := collectAllowedStrmRoots(delCtx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
+				strmWriter.SetPathGuard(latestRoots, nonEmptyStrings(boot.ConfigDir), nonEmptyStrings(boot.DBSQLitePath))
+			}
 			// 支持单条 .strm 以及整季/整剧/电影目录前缀批量同步删除（多云路由：115 / 移动云盘）
 			var targets []domain.StrmRecord
 			if rec.StrmPath != "" {

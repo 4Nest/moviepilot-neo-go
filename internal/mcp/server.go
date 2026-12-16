@@ -193,31 +193,53 @@ func normalizeMCPSubPath(p string) string {
 	return p
 }
 
+const maxMCPBodyBytes = 4 << 20
+
+var (
+	errMCPBodyTooLarge = errors.New("请求体超过 4MiB 上限")
+	errMCPTrailingJSON = errors.New("请求体包含多余的尾随 JSON 内容")
+)
+
+// decodeStrictSingleJSON 读取严格不超过 maxMCPBodyBytes 的单个 JSON 值，拒绝超限截断与尾随拼接对象。
+func decodeStrictSingleJSON(body io.Reader, dst any) error {
+	if body == nil {
+		return errors.New("请求体为空")
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxMCPBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > maxMCPBodyBytes {
+		return errMCPBodyTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing struct{}
+	if terr := dec.Decode(&trailing); terr != io.EOF {
+		return errMCPTrailingJSON
+	}
+	return nil
+}
+
 // ==================== Streamable HTTP JSON-RPC 2.0 核心分发 ====================
 
 func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request, principal *Principal) {
 	wantsSSE := clientWantsSSE(r)
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if err != nil {
-		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrParseError, "Parse error", err.Error()))
-		return
-	}
-	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
-	dec.UseNumber()
 	var rawObj map[string]any
-	if err := dec.Decode(&rawObj); err != nil || rawObj == nil {
+	if err := decodeStrictSingleJSON(r.Body, &rawObj); err != nil || rawObj == nil {
+		if errors.Is(err, errMCPBodyTooLarge) {
+			s.writeRPC(w, http.StatusRequestEntityTooLarge, wantsSSE, rpcError(nil, RPCErrInvalidRequest, "Request entity too large", err.Error()))
+			return
+		}
 		errMsg := "invalid JSON"
 		if err != nil {
 			errMsg = err.Error()
 		}
 		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrParseError, "Parse error", errMsg))
-		return
-	}
-	// BUG-171：严格检查尾随 JSON token，拒绝单次请求内拼接多值 JSON
-	var trailing any
-	if terr := dec.Decode(&trailing); terr != io.EOF {
-		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrParseError, "Parse error", "请求体包含多余的尾随 JSON 内容"))
 		return
 	}
 
@@ -482,13 +504,19 @@ func (s *Server) handlePromptsGet(params map[string]any, principal *Principal) (
 // ==================== REST 便捷端点 ====================
 
 func (s *Server) handleRESTToolCall(w http.ResponseWriter, r *http.Request, principal *Principal) {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
-	dec.UseNumber()
 	var req struct {
 		ToolName  string         `json:"tool_name"`
 		Arguments map[string]any `json:"arguments"`
 	}
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeStrictSingleJSON(r.Body, &req); err != nil {
+		if errors.Is(err, errMCPBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
+		if errors.Is(err, errMCPTrailingJSON) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "message": "无效请求体"})
 		return
 	}

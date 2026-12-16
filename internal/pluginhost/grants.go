@@ -72,8 +72,10 @@ func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlu
 		}
 	}
 
-	metaRec, metaFound, _ := m.loadPluginMeta(ctx, pluginID)
-	if !metaFound {
+	metaRec, metaFound, metaErr := m.loadPluginMeta(ctx, pluginID)
+	if metaErr != nil {
+		m.logHost("WARN", "plugin:"+pluginID, "读取插件信任元数据失败，保留内存默认态不覆盖存储", map[string]any{"error": metaErr.Error()})
+	} else if !metaFound {
 		trust := pluginsdk.TrustLevelCommunity
 		if isBuiltinOfficialPlugin(pluginID) {
 			trust = pluginsdk.TrustLevelOfficial

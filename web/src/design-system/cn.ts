@@ -45,13 +45,30 @@ const SPACE_TS_RE =
 
 /**
  * 跨引擎（Chrome V8 / Safari WebKit）安全解析时间戳毫秒数：
- * 统一规范化 `"YYYY-MM-DD HH:MM:SS"`、Go `time.Time.String()`（`+0800 CST` / `+0000 UTC`）与 PG 短偏移（`+00`）。
+ * 优先识别绝对毫秒时间戳（number 或对象上的 date_ts/timestamp），
+ * 并统一规范化 `"YYYY-MM-DD HH:MM:SS"`、RFC3339、Go `time.Time.String()`（`+0800 CST` / `+0000 UTC`）与 PG 短偏移（`+00`）。
  */
-export function parseTimestampMs(input?: string | number | null): number {
+export function parseTimestampMs(
+  input?: string | number | null,
+  fallback?: string | number | null,
+): number {
+  const primary = parseSingleTimestampMs(input)
+  if (Number.isFinite(primary)) return primary
+  if (fallback !== undefined) {
+    return parseSingleTimestampMs(fallback)
+  }
+  return Number.NaN
+}
+
+function parseSingleTimestampMs(input?: string | number | null): number {
   if (input === undefined || input === null || input === '') return Number.NaN
-  if (typeof input === 'number') return Number.isFinite(input) ? input : Number.NaN
+  if (typeof input === 'number') return Number.isFinite(input) && input > 0 ? input : Number.NaN
   const trimmed = input.trim()
   if (!trimmed) return Number.NaN
+  if (/^\d{13}$/.test(trimmed)) {
+    const ms = Number(trimmed)
+    return Number.isFinite(ms) ? ms : Number.NaN
+  }
   const m = SPACE_TS_RE.exec(trimmed)
   if (m) {
     const [, datePart, timePart, fracPart, tzRaw] = m
@@ -77,10 +94,18 @@ export function parseTimestampMs(input?: string | number | null): number {
   return Number.isFinite(fallback) ? fallback : Number.NaN
 }
 
-export function formatRelativeTime(input?: string | number | null): string {
-  if (!input) return '—'
-  const ts = parseTimestampMs(input)
-  if (!Number.isFinite(ts)) return String(input)
+export function formatRelativeTime(
+  input?: string | number | null,
+  fallback?: string | number | null,
+): string {
+  if (
+    (input === undefined || input === null || input === '' || input === 0) &&
+    (fallback === undefined || fallback === null || fallback === '' || fallback === 0)
+  ) {
+    return '—'
+  }
+  const ts = parseTimestampMs(input, fallback)
+  if (!Number.isFinite(ts)) return String(input || fallback || '—')
   const diffSec = Math.floor((Date.now() - ts) / 1000)
   if (diffSec < 0) {
     const abs = Math.abs(diffSec)

@@ -537,11 +537,18 @@ export default function DashboardPage() {
   const saveTimerRef = useRef<number | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   const unmountedRef = useRef(false)
+  // BUG-263: 追踪本地布局编辑版本号与 dirty 状态，并在用户编辑时取消在途的初始远端 GET，
+  // 防止迟到的远端旧布局快照覆盖用户刚编辑并保存的本地/服务端布局。
+  const layoutVersionRef = useRef(0)
+  const layoutDirtyRef = useRef(false)
+  const remoteLoadAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     unmountedRef.current = false
     return () => {
       unmountedRef.current = true
+      remoteLoadAbortRef.current?.abort()
+      remoteLoadAbortRef.current = null
       resizeCleanupRef.current?.()
       resizeCleanupRef.current = null
       if (undoTimerRef.current) {
@@ -571,6 +578,12 @@ export default function DashboardPage() {
       nextHidden?: BentoWidgetId[],
     ) => {
       if (unmountedRef.current) return
+      // 一旦用户产生本地布局编辑，立即递增编辑版本、标记 dirty 并中止在途初始远端 GET
+      const saveVersion = ++layoutVersionRef.current
+      layoutDirtyRef.current = true
+      remoteLoadAbortRef.current?.abort()
+      remoteLoadAbortRef.current = null
+
       const hidden =
         nextHidden ??
         useUIStore
@@ -586,13 +599,23 @@ export default function DashboardPage() {
       saveLocalGridLayout(payload)
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        void api.post('user/config/DashboardGridLayout', payload).catch(err => {
-          if (unmountedRef.current) return
-          toast.warning(
-            '布局云端同步失败，已暂存本地',
-            err instanceof Error && err.message.trim() ? err.message.trim() : '稍后刷新或再次调整将重试同步',
-          )
-        })
+        void api
+          .post('user/config/DashboardGridLayout', payload)
+          .then(() => {
+            if (unmountedRef.current) return
+            // 仅当此 POST 对应当前最新编辑版本时同步本地与远端状态并清除 dirty
+            if (saveVersion === layoutVersionRef.current) {
+              layoutDirtyRef.current = false
+              saveLocalGridLayout(payload)
+            }
+          })
+          .catch(err => {
+            if (unmountedRef.current) return
+            toast.warning(
+              '布局云端同步失败，已暂存本地',
+              err instanceof Error && err.message.trim() ? err.message.trim() : '稍后刷新或再次调整将重试同步',
+            )
+          })
       }, 350)
     },
     [],
@@ -600,10 +623,23 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
+    remoteLoadAbortRef.current = controller
+    const loadStartVersion = layoutVersionRef.current
     void api
-      .get<{ data?: { value?: PersistedGridLayout } }>('user/config/DashboardGridLayout')
+      .get<{ data?: { value?: PersistedGridLayout } }>('user/config/DashboardGridLayout', undefined, {
+        signal: controller.signal,
+      })
       .then(res => {
-        if (cancelled) return
+        if (
+          cancelled ||
+          unmountedRef.current ||
+          controller.signal.aborted ||
+          layoutDirtyRef.current ||
+          layoutVersionRef.current !== loadStartVersion
+        ) {
+          return
+        }
         const remote = res?.data?.value
         if (!remote || typeof remote !== 'object') return
         const baseIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
@@ -647,10 +683,19 @@ export default function DashboardPage() {
         saveLocalGridLayout(remote)
       })
       .catch(() => {
-        // 远端无配置时保持本地兜底
+        // 远端无配置或请求已中止时保持本地兜底
+      })
+      .finally(() => {
+        if (remoteLoadAbortRef.current === controller) {
+          remoteLoadAbortRef.current = null
+        }
       })
     return () => {
       cancelled = true
+      controller.abort()
+      if (remoteLoadAbortRef.current === controller) {
+        remoteLoadAbortRef.current = null
+      }
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
     }
   }, [])

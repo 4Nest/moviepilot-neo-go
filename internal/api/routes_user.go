@@ -33,7 +33,13 @@ func (s *Server) registerUserRoutes() {
 
 func (s *Server) handleReadCurrentUser(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
-	writeJSON(w, http.StatusOK, p.User)
+	if p == nil || p.User == nil {
+		writeDetailError(w, http.StatusUnauthorized, "未登录或令牌无效")
+		return
+	}
+	view := *p.User
+	view.IsSuperuser = p.IsAdmin()
+	writeJSON(w, http.StatusOK, &view)
 }
 
 func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request) {

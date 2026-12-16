@@ -215,7 +215,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "无效的 KV 键名"})
 				return
 			}
-			ns := mp.getManifest().StorageNamespace
+			manifest := mp.getManifest()
+			ns := manifest.StorageNamespace
+			if !m.isNamespaceOwnedBy(ns, manifest.ID) {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "storage_namespace 归属校验失败，拒绝访问私有 KV"})
+				return
+			}
 			switch r.Method {
 			case http.MethodGet:
 				val, found, err := m.getKV(r.Context(), ns, key)
@@ -260,7 +265,12 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			perm = pluginsdk.PermConfigWrite
 		}
 		withAuth(perm, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
-			ns := mp.getManifest().StorageNamespace
+			manifest := mp.getManifest()
+			ns := manifest.StorageNamespace
+			if !m.isNamespaceOwnedBy(ns, manifest.ID) {
+				writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "storage_namespace 归属校验失败，拒绝访问私有配置"})
+				return
+			}
 			switch r.Method {
 			case http.MethodGet:
 				cfg, err := m.getConfig(r.Context(), ns)
@@ -279,6 +289,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 					return
 				}
+				mp.runtimeStatusDirty.Store(true)
 				writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
 			default:
 				writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})

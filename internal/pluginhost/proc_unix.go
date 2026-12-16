@@ -172,3 +172,137 @@ func psProcessGroupRSSBytes(pgid int) (int64, error) {
 	}
 	return totalKB * 1024, nil
 }
+
+// currentHostBootID 返回当前宿主内核启动唯一标识（Linux 读取 /proc/sys/kernel/random/boot_id，其他平台返回空串）。
+func currentHostBootID() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// parseLinuxProcStat 解析 /proc/<pid>/stat，返回 pgrp（进程组 ID）与 starttime（启动时钟滴答）。
+func parseLinuxProcStat(statRaw []byte) (pgrp int, startTicks uint64, ok bool) {
+	idx := bytes.LastIndexByte(statRaw, ')')
+	if idx < 0 || idx+2 >= len(statRaw) {
+		return 0, 0, false
+	}
+	// ')' 之后的字段依次为：state(0) ppid(1) pgrp(2) ... starttime(19)
+	fields := strings.Fields(string(statRaw[idx+2:]))
+	if len(fields) < 20 {
+		return 0, 0, false
+	}
+	pg, err1 := strconv.Atoi(fields[2])
+	ticks, err2 := strconv.ParseUint(fields[19], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return pg, ticks, true
+}
+
+// lookupProcessStartTicks 读取进程启动时间指纹（仅 Linux /proc/<pid>/stat 可用）。
+func lookupProcessStartTicks(pid int) (uint64, bool) {
+	if runtime.GOOS != "linux" || pid <= 1 {
+		return 0, false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	_, ticks, ok := parseLinuxProcStat(raw)
+	return ticks, ok
+}
+
+// verifyOrphanProcessGroup 在主 PID 已退出但 PGID 仍存活时验证该进程组是否确实归属于目标插件。
+// 非 Linux 平台缺少可靠的 /proc 进程组成员与环境校验，一律保守返回 false 防止误杀复用 PGID 的无关进程组。
+func verifyOrphanProcessGroup(rec pidRecord) (bool, string) {
+	if runtime.GOOS != "linux" {
+		return false, "non-linux platform cannot verify stale pgid without live leader"
+	}
+	return verifyLinuxProcGroupOwnership("/proc", rec)
+}
+
+// verifyLinuxProcGroupOwnership 遍历 procRoot 校验 pgrp == rec.PGID 的存活进程成员归属。
+func verifyLinuxProcGroupOwnership(procRoot string, rec pidRecord) (bool, string) {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return false, "cannot read procfs"
+	}
+	expectedDir := ""
+	if strings.TrimSpace(rec.ExePath) != "" {
+		cleanExe := filepath.Clean(rec.ExePath)
+		if realExe, rErr := filepath.EvalSymlinks(cleanExe); rErr == nil {
+			cleanExe = realExe
+		}
+		expectedDir = filepath.Dir(cleanExe)
+	}
+	expectedEnvToken := ""
+	if strings.TrimSpace(rec.PluginID) != "" {
+		expectedEnvToken = "MP_PLUGIN_ID=" + strings.TrimSpace(rec.PluginID)
+	}
+
+	members := 0
+	matchedOwner := false
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		statRaw, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		pgrp, ticks, ok := parseLinuxProcStat(statRaw)
+		if !ok || pgrp != rec.PGID {
+			continue
+		}
+		members++
+		// 若存在主进程启动时间指纹，任何早于主进程启动的成员均证明 PGID 属于更早启动的无关进程组
+		if rec.StartTicks > 0 && ticks > 0 && ticks < rec.StartTicks {
+			return false, fmt.Sprintf("member pid %d predates plugin start (%d < %d)", pid, ticks, rec.StartTicks)
+		}
+		// 1) 校验 /proc/<pid>/exe 是否匹配原插件二进制或位于其插件目录下
+		if exeLink, lErr := os.Readlink(filepath.Join(procRoot, e.Name(), "exe")); lErr == nil {
+			exeLink = strings.TrimSuffix(exeLink, " (deleted)")
+			if exePathsMatch(rec.ExePath, exeLink) {
+				matchedOwner = true
+				continue
+			}
+			if expectedDir != "" && expectedDir != "." && expectedDir != string(filepath.Separator) {
+				normLink := filepath.Clean(exeLink)
+				if realLink, rErr := filepath.EvalSymlinks(normLink); rErr == nil {
+					normLink = realLink
+				}
+				if strings.HasPrefix(normLink, expectedDir+string(filepath.Separator)) {
+					matchedOwner = true
+					continue
+				}
+			}
+		}
+		// 2) 校验 /proc/<pid>/environ 是否继承了插件专属标识 MP_PLUGIN_ID=<id>
+		if expectedEnvToken != "" {
+			if envRaw, eErr := os.ReadFile(filepath.Join(procRoot, e.Name(), "environ")); eErr == nil {
+				for _, kv := range bytes.Split(envRaw, []byte{0}) {
+					if string(kv) == expectedEnvToken {
+						matchedOwner = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if members == 0 {
+		return false, "no live process members found for pgid"
+	}
+	if !matchedOwner {
+		return false, "pgid members do not match plugin executable or environment"
+	}
+	return true, ""
+}

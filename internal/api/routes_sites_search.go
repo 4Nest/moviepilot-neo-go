@@ -61,7 +61,7 @@ func canRevealSiteSecrets(r *http.Request) bool {
 		return false
 	}
 	p, ok := PrincipalFromContext(r.Context())
-	return ok && p.Interactive && p.User != nil && p.User.IsSuperuser
+	return ok && p.Interactive && p.IsAdmin()
 }
 
 func maskSiteRow(r db.SiteRow) db.SiteRow {

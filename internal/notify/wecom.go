@@ -256,20 +256,40 @@ func (w *WeComClient) SendText(ctx context.Context, title, text, link, toUser st
 	if strings.TrimSpace(link) != "" {
 		content += "\n点击查看：" + strings.TrimSpace(link)
 	}
-	chunks := splitUTF8ByBytes(content, weComTextMaxBytes)
-	var lastID string
-	for _, chunk := range chunks {
-		if strings.TrimSpace(chunk) == "" {
-			continue
+	rawChunks := splitUTF8ByBytes(content, weComTextMaxBytes)
+	chunks := make([]string, 0, len(rawChunks))
+	for _, chunk := range rawChunks {
+		if strings.TrimSpace(chunk) != "" {
+			chunks = append(chunks, chunk)
 		}
+	}
+	return w.sendTextChunks(ctx, chunks, 0, firstNonEmpty(toUser, w.defaultToUser), "")
+}
+
+func (w *WeComClient) sendTextChunks(ctx context.Context, chunks []string, startIdx int, toUser, lastID string) (string, error) {
+	for idx := startIdx; idx < len(chunks); idx++ {
 		id, err := w.postMessage(ctx, map[string]any{
-			"touser":  firstNonEmpty(toUser, w.defaultToUser),
+			"touser":  toUser,
 			"msgtype": "text",
 			"agentid": w.agentID,
-			"text":    map[string]string{"content": chunk},
+			"text":    map[string]string{"content": chunks[idx]},
 			"safe":    0,
 		})
 		if err != nil {
+			if idx > 0 {
+				nextIdx := idx
+				prevID := lastID
+				return prevID, &PartialSendError{
+					Channel:       w.name,
+					SentSegments:  nextIdx,
+					TotalSegments: len(chunks),
+					LastMessageID: prevID,
+					Err:           err,
+					Resume: func(rctx context.Context) (string, error) {
+						return w.sendTextChunks(rctx, chunks, nextIdx, toUser, prevID)
+					},
+				}
+			}
 			return "", err
 		}
 		if id != "" {

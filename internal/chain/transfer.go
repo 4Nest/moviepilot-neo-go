@@ -1485,6 +1485,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 		}
 		outcome.ActualMode = task.Mode
+		var compFailures []string
 		if c.deps.LocalExec != nil && !sameLocalDest {
 			// BDMV 原盘整目录覆盖前安全清理旧目标目录，防止新旧版本的 m2ts/mpls 混杂导致播放异常
 			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
@@ -1536,24 +1537,29 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					}
 				}
 			} else {
-				// 同步搬运同目录或 Subs/Subtitles/Audio 子目录下的伴生字幕与音轨
+				// 同步搬运同目录或 Subs/Subtitles/Audio 子目录下的伴生字幕与音轨（BUG-214：与云端 BUG-137 对齐，收集失败并在主片完成后上抛部分失败）
 				destDir := filepath.Dir(destPath)
 				for _, comp := range task.CompanionFiles {
 					if strings.TrimSpace(comp.SrcPath) == "" || strings.TrimSpace(comp.TargetName) == "" {
 						continue
 					}
-					compDest := filepath.Join(destDir, filepath.Base(comp.TargetName))
+					compBase := filepath.Base(comp.TargetName)
+					compDest := filepath.Join(destDir, compBase)
 					if cSkip, _ := shouldSkipByOverwriteMode(comp.SrcPath, compDest, task.OverwriteMode); cSkip {
 						continue
 					}
-					if cerr := c.deps.LocalExec.TransferLocal(ctx, comp.SrcPath, compDest, task.Mode); cerr != nil && c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(ctx, "整理伴生字幕/音轨文件失败",
-							"src", comp.SrcPath, "dest", compDest, "error", cerr.Error())
+					if cerr := c.deps.LocalExec.TransferLocal(ctx, comp.SrcPath, compDest, task.Mode); cerr != nil {
+						compFailures = append(compFailures, fmt.Sprintf("%s(整理失败: %v)", compBase, cerr))
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, "整理伴生字幕/音轨文件失败",
+								"src", comp.SrcPath, "dest", compDest, "error", cerr.Error())
+						}
 					}
 				}
 			}
 		}
 		outcome.DestPath = destPath
+		outcome.CompanionErrors = compFailures
 		if c.deps.Prober != nil && c.deps.StrmStore != nil {
 			probeTarget := destPath
 			if isBlurayDir {
@@ -1573,14 +1579,24 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 			}
 		}
-		tid, herr := c.recordHistory(ctx, task, destPath, "local", true, "")
+		compErrMsg := ""
+		if len(compFailures) > 0 {
+			compErrMsg = fmt.Sprintf("主视频已整理至 %s，但 %d 个伴生文件整理失败: %s", destPath, len(compFailures), strings.Join(compFailures, "; "))
+		}
+		tid, herr := c.recordHistory(ctx, task, destPath, "local", len(compFailures) == 0, compErrMsg)
 		if herr != nil {
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
 		outcome.TransferID = tid
 		c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
-		outcome.Status = true
 		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, destPath, "", "", "")
+		if len(compFailures) > 0 {
+			outcome.Status = false
+			outcome.Error = compErrMsg
+			c.publishFailure(ctx, task, tid, compErrMsg)
+			return outcome, errors.New(compErrMsg)
+		}
+		outcome.Status = true
 	}
 
 	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）

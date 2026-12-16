@@ -2,6 +2,8 @@ package mediaserver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -238,15 +240,20 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 		res.MatchedItems = matched
 		return res, nil
 	}
+	var seasonErrs []error
 	for i := range matched {
 		eps, eerr := c.GetSeriesSeasonEpisodes(ctx, matched[i].ItemID)
 		if eerr != nil {
+			seasonErrs = append(seasonErrs, fmt.Errorf("series %s(%s): %w", matched[i].Title, matched[i].ItemID, eerr))
 			continue
 		}
 		matched[i].SeasonInfo = eps
 		mergeSeasonEpisodesMap(res.SeasonEpisodes, eps)
 	}
 	res.MatchedItems = matched
+	if len(seasonErrs) > 0 {
+		return res, fmt.Errorf("mediaserver: 拉取剧集季集信息失败(%d/%d): %w", len(seasonErrs), len(matched), errors.Join(seasonErrs...))
+	}
 	return res, nil
 }
 
@@ -318,22 +325,37 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 			ch <- idx
 		}
 		close(ch)
-		var wg sync.WaitGroup
+		var (
+			wg         sync.WaitGroup
+			errMu      sync.Mutex
+			seasonErrs []error
+		)
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for idx := range ch {
-					if ctx.Err() != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						errMu.Lock()
+						seasonErrs = append(seasonErrs, cerr)
+						errMu.Unlock()
 						return
 					}
-					if eps, eerr := c.GetSeriesSeasonEpisodes(ctx, all[idx].ItemID); eerr == nil {
-						all[idx].SeasonInfo = eps
+					eps, eerr := c.GetSeriesSeasonEpisodes(ctx, all[idx].ItemID)
+					if eerr != nil {
+						errMu.Lock()
+						seasonErrs = append(seasonErrs, fmt.Errorf("series %s(%s): %w", all[idx].Title, all[idx].ItemID, eerr))
+						errMu.Unlock()
+						continue
 					}
+					all[idx].SeasonInfo = eps
 				}
 			}()
 		}
 		wg.Wait()
+		if len(seasonErrs) > 0 {
+			return all, fmt.Errorf("mediaserver: 拉取剧集季集信息失败(%d/%d): %w", len(seasonErrs), len(seriesIndices), errors.Join(seasonErrs...))
+		}
 	}
 	return all, nil
 }

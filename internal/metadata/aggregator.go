@@ -1054,8 +1054,8 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	}
 	wg.Wait()
 
-	// 交错合并多源结果并按 (ID / 标题+年份) 去重
-	seen := make(map[string]struct{})
+	// 交错合并多源结果并按多键集合（各 provider ID + 规范化 type|title|year / 原名）跨源去重与元数据补全
+	seenIdx := make(map[string]int)
 	var merged []DiscoverItem
 	maxLen := 0
 	for _, list := range resultsBySource {
@@ -1072,14 +1072,31 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 			if mt != domain.MediaTypeUnknown && it.Type != domain.MediaTypeUnknown && it.Type != mt {
 				continue
 			}
-			dedupeKey := discoverDedupeKey(it)
-			if _, dup := seen[dedupeKey]; dup {
+			keys := discoverDedupeKeys(it)
+			existingIdx := -1
+			for _, k := range keys {
+				if idx, ok := seenIdx[k]; ok {
+					existingIdx = idx
+					break
+				}
+			}
+			if existingIdx >= 0 {
+				mergeDiscoverItem(&merged[existingIdx], it)
+				for _, k := range keys {
+					seenIdx[k] = existingIdx
+				}
+				for _, k := range discoverDedupeKeys(merged[existingIdx]) {
+					seenIdx[k] = existingIdx
+				}
 				continue
 			}
-			seen[dedupeKey] = struct{}{}
-			merged = append(merged, it)
 			if len(merged) >= limit {
-				return merged, nil
+				continue
+			}
+			newIdx := len(merged)
+			merged = append(merged, it)
+			for _, k := range keys {
+				seenIdx[k] = newIdx
 			}
 		}
 	}
@@ -1114,6 +1131,186 @@ func discoverDedupeKey(it DiscoverItem) string {
 		return fmt.Sprintf("anilist:%d", it.AniListID)
 	}
 	return strings.ToLower(strings.TrimSpace(it.Title)) + "|" + it.Year
+}
+
+func normalizeDiscoverTitleKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// discoverDedupeKeys 为单条发现候选生成多键集合（各 provider ID + 规范化 type|title|year / 原名），
+// 仅当 mediaType、标题与年份三者均非空时才生成标题+年份跨源匹配键，防止无年份或跨类型误合并。
+func discoverDedupeKeys(it DiscoverItem) []string {
+	keys := make([]string, 0, 6)
+	added := make(map[string]struct{}, 6)
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, dup := added[k]; dup {
+			return
+		}
+		added[k] = struct{}{}
+		keys = append(keys, k)
+	}
+
+	if it.TMDBID > 0 {
+		addKey(fmt.Sprintf("tmdb:%s:%d", it.Type, it.TMDBID))
+	}
+	if id := strings.ToLower(strings.TrimSpace(it.IMDBID)); id != "" {
+		addKey("imdb:" + id)
+	}
+	if id := strings.TrimSpace(it.TVDBID); id != "" {
+		addKey("tvdb:" + id)
+	}
+	if id := strings.TrimSpace(it.DoubanID); id != "" {
+		addKey("douban:" + id)
+	}
+	if it.BangumiID > 0 {
+		addKey(fmt.Sprintf("bgm:%d", it.BangumiID))
+	}
+	if it.AniListID > 0 {
+		addKey(fmt.Sprintf("anilist:%d", it.AniListID))
+	}
+	if id := strings.TrimSpace(it.MediaID); id != "" && strings.TrimSpace(it.Source) != "" {
+		addKey(fmt.Sprintf("%s:%s", strings.ToLower(strings.TrimSpace(it.Source)), id))
+	}
+
+	year := extractYearStr(firstNonEmpty(it.Year, it.ReleaseDate))
+	if it.Type != "" && it.Type != domain.MediaTypeUnknown && year != "" {
+		addTitleKey := func(t string) {
+			norm := normalizeDiscoverTitleKey(t)
+			if norm == "" {
+				return
+			}
+			addKey(fmt.Sprintf("ty:%s|%s|%s", it.Type, norm, year))
+		}
+		addTitleKey(it.Title)
+		addTitleKey(it.OriginalTitle)
+		addTitleKey(it.EnTitle)
+		for _, alt := range it.AltTitles {
+			addTitleKey(alt)
+		}
+	}
+
+	if len(keys) == 0 {
+		addKey(discoverDedupeKey(it))
+	}
+	return keys
+}
+
+// mergeDiscoverItem 合并跨源命中的同一影视条目，优先保留 TMDB 主数据并补全 DoubanID 等跨源字段。
+func mergeDiscoverItem(dst *DiscoverItem, src DiscoverItem) {
+	if dst == nil {
+		return
+	}
+	// 若后到条目来自 TMDB 而先入条目非 TMDB，以 TMDB 为主数据并将原条目字段作为补充合并
+	if dst.Source != SourceTMDB && (src.Source == SourceTMDB || (dst.TMDBID == 0 && src.TMDBID > 0)) {
+		prev := *dst
+		*dst = src
+		src = prev
+	}
+
+	if dst.TMDBID == 0 && src.TMDBID > 0 {
+		dst.TMDBID = src.TMDBID
+	}
+	if dst.IMDBID == "" && src.IMDBID != "" {
+		dst.IMDBID = src.IMDBID
+	}
+	if dst.TVDBID == "" && src.TVDBID != "" {
+		dst.TVDBID = src.TVDBID
+	}
+	if dst.DoubanID == "" && src.DoubanID != "" {
+		dst.DoubanID = src.DoubanID
+	}
+	if dst.BangumiID == 0 && src.BangumiID > 0 {
+		dst.BangumiID = src.BangumiID
+	}
+	if dst.AniListID == 0 && src.AniListID > 0 {
+		dst.AniListID = src.AniListID
+	}
+	if dst.MediaID == "" && src.MediaID != "" {
+		dst.MediaID = src.MediaID
+		if dst.MediaIDPrefix == "" {
+			dst.MediaIDPrefix = src.MediaIDPrefix
+		}
+	}
+	if dst.Title == "" && src.Title != "" {
+		dst.Title = src.Title
+	}
+	if dst.OriginalTitle == "" && src.OriginalTitle != "" {
+		dst.OriginalTitle = src.OriginalTitle
+	}
+	if dst.EnTitle == "" && src.EnTitle != "" {
+		dst.EnTitle = src.EnTitle
+	}
+	if len(src.AltTitles) > 0 || (src.Title != "" && !strings.EqualFold(src.Title, dst.Title)) {
+		seenAlt := make(map[string]struct{}, len(dst.AltTitles)+len(src.AltTitles)+1)
+		for _, a := range dst.AltTitles {
+			seenAlt[normalizeDiscoverTitleKey(a)] = struct{}{}
+		}
+		dstNorm := normalizeDiscoverTitleKey(dst.Title)
+		appendAlt := func(t string) {
+			t = strings.TrimSpace(t)
+			k := normalizeDiscoverTitleKey(t)
+			if k == "" || k == dstNorm {
+				return
+			}
+			if _, ok := seenAlt[k]; ok {
+				return
+			}
+			seenAlt[k] = struct{}{}
+			dst.AltTitles = append(dst.AltTitles, t)
+		}
+		appendAlt(src.Title)
+		appendAlt(src.OriginalTitle)
+		appendAlt(src.EnTitle)
+		for _, a := range src.AltTitles {
+			appendAlt(a)
+		}
+	}
+	if dst.Year == "" && src.Year != "" {
+		dst.Year = src.Year
+	}
+	if dst.ReleaseDate == "" && src.ReleaseDate != "" {
+		dst.ReleaseDate = src.ReleaseDate
+	}
+	if dst.PosterPath == "" && src.PosterPath != "" {
+		dst.PosterPath = src.PosterPath
+	}
+	if dst.BackdropPath == "" && src.BackdropPath != "" {
+		dst.BackdropPath = src.BackdropPath
+	}
+	if dst.Overview == "" && src.Overview != "" {
+		dst.Overview = src.Overview
+	}
+	if dst.VoteAverage == 0 && src.VoteAverage > 0 {
+		dst.VoteAverage = src.VoteAverage
+	}
+	if dst.VoteCount == 0 && src.VoteCount > 0 {
+		dst.VoteCount = src.VoteCount
+	}
+	if len(dst.Genres) == 0 && len(src.Genres) > 0 {
+		dst.Genres = append([]string(nil), src.Genres...)
+	}
+	if len(dst.GenreIDs) == 0 && len(src.GenreIDs) > 0 {
+		dst.GenreIDs = append([]int(nil), src.GenreIDs...)
+	}
+	if len(dst.Actors) == 0 && len(src.Actors) > 0 {
+		dst.Actors = append([]map[string]string(nil), src.Actors...)
+	}
+	if dst.DetailLink == "" && src.DetailLink != "" {
+		dst.DetailLink = src.DetailLink
+	}
+	if dst.CategoryLabel == "" && src.CategoryLabel != "" {
+		dst.CategoryLabel = src.CategoryLabel
+	}
+	if dst.Season == 0 && src.Season > 0 {
+		dst.Season = src.Season
+	}
 }
 
 func classifyMetadataError(err error) string {

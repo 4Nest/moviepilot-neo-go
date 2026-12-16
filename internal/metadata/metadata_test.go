@@ -356,12 +356,15 @@ func TestDoubanDualChannelFallbackBangumiAniListAndAggregator(t *testing.T) {
 		t.Fatalf("期望聚合 Bangumi 单集播出日历，实际=%+v", scraped.Calendar)
 	}
 
-	// 验证 /recommend 多榜单聚合
+	// 验证 /recommend 多榜单聚合：TMDB / Bangumi / AniList 同名同年《葬送的芙莉莲》应跨源去重合并为 1 条并保留三源 ID
 	recs, err := agg.Recommend(ctx, DiscoverRequest{Limit: 10})
 	if err != nil {
 		t.Fatalf("Aggregator Recommend 失败: %v", err)
 	}
-	if len(recs) < 3 {
-		t.Fatalf("期望聚合至少 3 条多源推荐，实际=%d (%+v)", len(recs), recs)
+	if len(recs) != 2 {
+		t.Fatalf("期望跨源去重后返回 2 条推荐（葬送的芙莉莲合并+肖申克的救赎），实际=%d (%+v)", len(recs), recs)
+	}
+	if recs[0].TMDBID != 209867 || recs[0].BangumiID != 400602 || recs[0].AniListID != 154587 {
+		t.Fatalf("期望《葬送的芙莉莲》保留 TMDB 主数据并补全 Bangumi/AniList ID，实际=%+v", recs[0])
 	}
 }

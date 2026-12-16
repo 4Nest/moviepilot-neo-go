@@ -210,6 +210,8 @@ type compiledCustomRule struct {
 	hasSizeRange bool
 	minGB        float64
 	maxGB        float64
+	minExclusive bool
+	maxExclusive bool
 	minSeeders   int
 	configErr    error
 }
@@ -665,13 +667,15 @@ func compileCustomRule(r domain.CustomFilterRule) *compiledCustomRule {
 			strings.TrimSpace(r.Exclude) != "",
 	}
 	if sr := strings.TrimSpace(r.SizeRange); sr != "" {
-		minGB, maxGB, active, err := ParseCustomSizeRangeGB(sr)
+		minGB, maxGB, minExcl, maxExcl, active, err := parseCustomSizeRangeBounds(sr)
 		if err != nil {
 			cr.configErr = err
 		} else if active {
 			cr.hasSizeRange = true
 			cr.minGB = minGB
 			cr.maxGB = maxGB
+			cr.minExclusive = minExcl
+			cr.maxExclusive = maxExcl
 		}
 	}
 	if seedRaw := strings.TrimSpace(r.Seeders); seedRaw != "" {
@@ -2178,11 +2182,23 @@ func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool
 	if rule.hasSizeRange && ctx.ti.Size > 0 {
 		epCount := ctx.pm.EffectiveEpisodeCount()
 		gb := float64(ctx.ti.Size) / bytesPerGiB / float64(epCount)
-		if rule.minGB > 0 && gb < rule.minGB {
-			return false, fmt.Sprintf("单集体积 %.2f GB 低于 %.2f GB", gb, rule.minGB)
+		if rule.minGB > 0 {
+			if rule.minExclusive {
+				if gb <= rule.minGB {
+					return false, fmt.Sprintf("单集体积 %.2f GB 不大于 %.2f GB", gb, rule.minGB)
+				}
+			} else if gb < rule.minGB {
+				return false, fmt.Sprintf("单集体积 %.2f GB 低于 %.2f GB", gb, rule.minGB)
+			}
 		}
-		if rule.maxGB > 0 && gb > rule.maxGB {
-			return false, fmt.Sprintf("单集体积 %.2f GB 超出 %.2f GB", gb, rule.maxGB)
+		if rule.maxGB > 0 {
+			if rule.maxExclusive {
+				if gb >= rule.maxGB {
+					return false, fmt.Sprintf("单集体积 %.2f GB 不小于 %.2f GB", gb, rule.maxGB)
+				}
+			} else if gb > rule.maxGB {
+				return false, fmt.Sprintf("单集体积 %.2f GB 超出 %.2f GB", gb, rule.maxGB)
+			}
 		}
 	}
 	if rule.minSeeders > 0 && ctx.ti.Seeders < rule.minSeeders {

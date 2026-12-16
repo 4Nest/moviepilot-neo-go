@@ -955,12 +955,33 @@ func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType,
 		payload, derr := c.getJSONMap(ctx, u.String())
 		if derr != nil {
 			if !succeededAny {
+				// 客户端主动取消或外层上下文已结束时不得回退热门榜单
+				if (ctx != nil && ctx.Err() != nil) || errors.Is(derr, context.Canceled) {
+					return nil, derr
+				}
 				return c.GetChart(ctx, fallbackChart, start, count)
 			}
 			break
 		}
+		rawVal, hasItems := payload["items"]
+		if !hasItems {
+			if !succeededAny {
+				return nil, fmt.Errorf("豆瓣探索接口响应缺少 items 字段")
+			}
+			break
+		}
+		var rawItems []any
+		if rawVal != nil {
+			arr, ok := rawVal.([]any)
+			if !ok {
+				if !succeededAny {
+					return nil, fmt.Errorf("豆瓣探索接口响应 items 字段格式无效")
+				}
+				break
+			}
+			rawItems = arr
+		}
 		succeededAny = true
-		rawItems, _ := payload["items"].([]any)
 		if len(rawItems) == 0 {
 			break
 		}
@@ -1024,8 +1045,12 @@ func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType,
 		c.saveDiscoverCursor(cursorKey, start, start+len(out), nextRawCursor)
 		return out, nil
 	}
-	if succeededAny && start > 0 {
+	// 上游已返回合法空结果（含全部被推广卡片过滤的场景），直接返回空列表而非替换成无关热门榜单
+	if succeededAny {
 		return out, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return c.GetChart(ctx, fallbackChart, start, count)
 }

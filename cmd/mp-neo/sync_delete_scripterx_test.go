@@ -171,6 +171,9 @@ func TestScripterXOneClickSetupAndSyncDeleteAutoModes(t *testing.T) {
 	if saveCfgResp.StatusCode != http.StatusOK {
 		t.Fatalf("保存同步删除策略失败: %d %s", saveCfgResp.StatusCode, string(saveBody))
 	}
+	if err := app.Bus.WaitIdle(ctx); err != nil {
+		t.Fatalf("等待配置热重载事件完成失败: %v", err)
+	}
 
 	// 准备一条带 '&' 与 '+' 的真实本地 .strm 和伴生外挂字幕 .ass
 	rel := "电影/Fast & Furious HDR10+ (2024)/Fast & Furious HDR10+.strm"

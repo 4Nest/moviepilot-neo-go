@@ -225,6 +225,7 @@ func (d *DB) loadSiteSnapshot(ctx context.Context) (*siteCacheSnapshot, error) {
 	if snap := d.siteCache.Load(); snap != nil {
 		return snap, nil
 	}
+	genBefore := d.siteCacheGen.Load()
 	const q = `SELECT id, name, COALESCE(domain,''), url, COALESCE(pri,1), COALESCE(rss,''),
 		COALESCE(cookie,''), COALESCE(ua,''), COALESCE(apikey,''), COALESCE(token,''),
 		COALESCE(proxy,0), COALESCE(filter,''), COALESCE(render,0), COALESCE(public,0),
@@ -262,7 +263,11 @@ func (d *DB) loadSiteSnapshot(ctx context.Context) (*siteCacheSnapshot, error) {
 		return nil, err
 	}
 	snap := &siteCacheSnapshot{list: out, byID: byID}
-	d.siteCache.Store(snap)
+	d.siteCacheMu.Lock()
+	if d.siteCacheGen.Load() == genBefore {
+		d.siteCache.Store(snap)
+	}
+	d.siteCacheMu.Unlock()
 	return snap, nil
 }
 
@@ -322,7 +327,7 @@ func (d *DB) UpsertSite(ctx context.Context, s *SiteRow) (*SiteRow, error) {
 			s.Timeout, s.IsActive, s.LstModDate, s.Downloader,
 		).Scan(&s.ID)
 		if err == nil {
-			d.siteCache.Store(nil)
+			d.invalidateSiteCache()
 		}
 		return s, err
 	}
@@ -515,6 +520,7 @@ func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, err
 			WHERE err_msg IS NULL OR err_msg = ''
 			GROUP BY domain
 		) sub ON u.domain = sub.domain AND u.updated_day = sub.latest_day
+		WHERE u.err_msg IS NULL OR u.err_msg = ''
 		ORDER BY u.updated_time DESC, u.id DESC
 	`
 	rows, err := d.Query(ctx, q)
@@ -881,19 +887,10 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 	where := []string{"t.status = ?", "t.tmdbid = ?"}
 	args := []any{true, tmdbid}
 
-	normType := domain.NormalizeMediaType(mediaType)
-	switch normType {
-	case domain.MediaTypeTV:
-		where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?)")
-		args = append(args, string(domain.MediaTypeTV), "tv")
-	case domain.MediaTypeMovie:
-		where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) IN (?, ?)")
-		args = append(args, string(domain.MediaTypeMovie), "movie")
-	default:
-		if trimmed := strings.TrimSpace(mediaType); trimmed != "" {
-			where = append(where, "LOWER(TRIM(COALESCE(t.type, ''))) = ?")
-			args = append(args, strings.ToLower(trimmed))
-		}
+	if trimmed := strings.TrimSpace(mediaType); trimmed != "" {
+		typeCond, typeArgs := mediaTypeSQLCondition("t.type", domain.MediaType(trimmed))
+		where = append(where, typeCond)
+		args = append(args, typeArgs...)
 	}
 
 	if normEp != "" {

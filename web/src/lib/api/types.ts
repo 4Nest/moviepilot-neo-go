@@ -522,6 +522,7 @@ export interface TransferHistoryItem {
   status: boolean
   errmsg?: string
   date?: string
+  date_ts?: number
   cloud_uploaded?: boolean
   strm_path?: string | null
   cloud_path?: string | null

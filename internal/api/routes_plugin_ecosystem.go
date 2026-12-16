@@ -81,7 +81,7 @@ func (s *Server) handlePluginProxySign(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, fmt.Sprintf("插件 %s 未启用 HTTP 透明代理", pluginID))
 		return
 	}
-	isSuper := p != nil && p.User != nil && p.User.IsSuperuser
+	isSuper := p.IsAdmin()
 	if !isSuper && minRole != "user" {
 		writeDetailError(w, http.StatusForbidden, "当前用户无权为管理员专属代理路径签发访问令牌")
 		return
@@ -153,18 +153,19 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isSuper := p.IsAdmin()
 	role := "user"
-	if p.User != nil && p.User.IsSuperuser {
+	if isSuper {
 		role = "admin"
 	}
 	username := ""
-	if p.User != nil {
+	if p != nil && p.User != nil {
 		username = p.User.Name
 	}
 	s.deps.PluginManager.ServeProxy(w, r, pluginID, restPath, pluginhost.ProxyActor{
 		Username:    username,
 		Role:        role,
-		IsSuperuser: p.User != nil && p.User.IsSuperuser,
+		IsSuperuser: isSuper,
 		TraceID:     traceID,
 	})
 }

@@ -1612,7 +1612,7 @@ function RecentImportRow({ item }: { item: TransferHistoryItem }) {
         </div>
 
         <div className="flex items-center gap-1.5 text-[12px] text-[var(--fg-muted)] tabular-nums shrink-0">
-          <span className="hidden sm:inline">{formatRelativeTime(item.date)}</span>
+          <span className="hidden sm:inline">{formatRelativeTime(item.date_ts, item.date)}</span>
           {isFailed ? (
             <button
               type="button"

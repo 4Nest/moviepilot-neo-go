@@ -946,7 +946,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		ac.Downloads = append(ac.Downloads, added...)
 	}
 
-	hasError := len(added) == 0 && (dlAttemptErrors > 0 || queryErrors > 0)
+	hasError := dlAttemptErrors > 0 || queryErrors > 0
 	msg := fmt.Sprintf("已添加 %d 个下载任务（输入 %d 条）", len(added), len(ac.Torrents))
 	var notes []string
 	if skippedInLibrary > 0 {
@@ -973,7 +973,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	if len(notes) > 0 {
 		msg = fmt.Sprintf("%s（%s）", msg, strings.Join(notes, "，"))
 	}
-	if hasError && lastDownloadErr != nil {
+	if hasError && len(added) == 0 && lastDownloadErr != nil {
 		msg = fmt.Sprintf("已添加 0 个下载任务（输入 %d 条）：%v", len(ac.Torrents), lastDownloadErr)
 	}
 	return ActionResult{
@@ -1106,6 +1106,7 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 		}
 		exists, err := req.Deps.Subscribe.Exists(ctx, media)
 		if err != nil {
+			failedAdd++
 			hasError = true
 			continue
 		}
@@ -1117,6 +1118,7 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 		sub, err := req.Deps.Subscribe.Add(ctx, SubscribeAddRequest{Media: media, Username: username})
 		if err != nil || sub == nil {
 			failedAdd++
+			hasError = true
 			continue
 		}
 		added = append(added, *sub)
@@ -1127,7 +1129,8 @@ func (addSubscribeAction) Execute(ctx context.Context, req ActionRequest) Action
 
 	if len(added) > 0 {
 		ac.Subscribes = append(ac.Subscribes, added...)
-	} else if started {
+	}
+	if failedAdd > 0 || (started && len(added) == 0) {
 		hasError = true
 	}
 
@@ -2315,7 +2318,7 @@ func (scrapeFileAction) Execute(ctx context.Context, req ActionRequest) ActionRe
 			req.State.SaveCache(req.Action.ID, f.Path)
 		}
 	}
-	hasErr := len(scraped) == 0 && failed > 0
+	hasErr := failed > 0
 	scrapeMsg := fmt.Sprintf("成功刮削 %d 个文件，失败 %d 个", len(scraped), failed)
 	if skipped > 0 {
 		scrapeMsg = fmt.Sprintf("%s，跳过 %d 个", scrapeMsg, skipped)
@@ -2576,7 +2579,7 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 		ac.FileItems = remaining
 	}
 
-	hasErr := len(transferred) == 0 && failed > 0
+	hasErr := failed > 0
 	transferMsg := fmt.Sprintf("整理文件（来源：%s）：成功 %d 个，失败 %d 个", source, len(transferred), failed)
 	if skipped > 0 {
 		transferMsg = fmt.Sprintf("%s，跳过 %d 个", transferMsg, skipped)

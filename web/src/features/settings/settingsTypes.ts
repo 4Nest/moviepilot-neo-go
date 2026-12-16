@@ -3,6 +3,7 @@
 export type DownloaderType = 'qbittorrent' | 'transmission' | 'rtorrent' | 'custom'
 
 export interface DownloaderConf {
+  id?: string
   name: string
   type: DownloaderType | string
   default?: boolean
@@ -34,6 +35,7 @@ export interface MediaServerPathMapping {
 }
 
 export interface MediaServerConf {
+  id?: string
   name: string
   type: MediaServerType | string
   enabled?: boolean
@@ -58,6 +60,7 @@ export interface MediaServerConf {
 export type StorageType = 'local' | 'u115' | 'u139' | 'alipan' | 'openlist' | 'alist' | 'rclone' | 'smb' | 'custom'
 
 export interface StorageConf {
+  id?: string
   name: string
   type: StorageType | string
   config?: {
@@ -104,6 +107,7 @@ export interface TransferDirectoryConf {
 export type NotificationChannelType = 'telegram' | 'wechat' | 'webhook' | 'apppush' | 'slack' | 'synologychat' | string
 
 export interface NotificationConf {
+  id?: string
   name: string
   type: NotificationChannelType
   enabled?: boolean

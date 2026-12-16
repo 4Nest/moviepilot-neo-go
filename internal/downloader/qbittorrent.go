@@ -713,11 +713,21 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 
 	addedHash, accepted := isQBAddAccepted(resp, expectedHash)
 	alreadyExists := false
-	if !accepted && (isQBTorrentAlreadyPresentText(resp.text()) || isQBAddJSONFailed(resp.body)) && expectedHash != "" {
-		if q.torrentExistsUnlocked(ctx, expectedHash) {
-			addedHash = expectedHash
-			accepted = true
-			alreadyExists = true
+	mismatchedIDs := false
+	if !accepted && expectedHash != "" {
+		switch {
+		case isQBTorrentAlreadyPresentText(resp.text()) || isQBAddJSONFailed(resp.body):
+			if q.torrentExistsUnlocked(ctx, expectedHash) {
+				addedHash = expectedHash
+				accepted = true
+				alreadyExists = true
+			}
+		case isQBAddJSONMismatched(resp.body, expectedHash):
+			mismatchedIDs = true
+			if q.torrentExistsUnlocked(ctx, expectedHash) {
+				addedHash = expectedHash
+				accepted = true
+			}
 		}
 	}
 	if accepted {
@@ -730,9 +740,13 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 		if detail == "" {
 			detail = strconv.Itoa(resp.statusCode)
 		}
+		msg := "qBittorrent 拒绝添加种子: " + detail
+		if mismatchedIDs {
+			msg = fmt.Sprintf("qBittorrent 添加响应返回的 hash 与预期(%s)不匹配且队列中未确认: %s", NormalizeHash(expectedHash), detail)
+		}
 		return nil, &DriverError{
 			Driver:     TypeQBittorrent,
-			Message:    "qBittorrent 拒绝添加种子: " + detail,
+			Message:    msg,
 			StatusCode: resp.statusCode,
 		}
 	}
@@ -775,6 +789,26 @@ func isQBAddJSONFailed(body []byte) bool {
 	return json.Unmarshal(body, &payload) == nil && payload.FailureCount > 0 && len(payload.AddedTorrentIDs) == 0
 }
 
+func isQBAddJSONMismatched(body []byte, expectedHash string) bool {
+	normExpected := NormalizeHash(expectedHash)
+	if normExpected == "" {
+		return false
+	}
+	var payload struct {
+		FailureCount    int      `json:"failure_count"`
+		AddedTorrentIDs []string `json:"added_torrent_ids"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.FailureCount != 0 || len(payload.AddedTorrentIDs) == 0 {
+		return false
+	}
+	for _, id := range payload.AddedTorrentIDs {
+		if NormalizeHash(id) == normExpected {
+			return false
+		}
+	}
+	return true
+}
+
 func isQBAddAccepted(resp qbResponse, expectedHash string) (string, bool) {
 	text := strings.ToLower(resp.text())
 	if resp.statusCode == http.StatusNoContent || text == "" || text == "ok" || text == "ok." {
@@ -785,15 +819,17 @@ func isQBAddAccepted(resp qbResponse, expectedHash string) (string, bool) {
 		AddedTorrentIDs []string `json:"added_torrent_ids"`
 	}
 	if json.Unmarshal(resp.body, &payload) == nil && payload.FailureCount == 0 && len(payload.AddedTorrentIDs) > 0 {
-		if expectedHash == "" {
+		normExpected := NormalizeHash(expectedHash)
+		if normExpected == "" {
 			return NormalizeHash(payload.AddedTorrentIDs[0]), true
 		}
 		for _, id := range payload.AddedTorrentIDs {
-			if strings.EqualFold(strings.TrimSpace(id), expectedHash) {
-				return expectedHash, true
+			if NormalizeHash(id) == normExpected {
+				return normExpected, true
 			}
 		}
-		return NormalizeHash(payload.AddedTorrentIDs[0]), true
+		// BUG-237：响应中的 added_torrent_ids 未包含 expectedHash，严禁静默取首项冒充本次请求
+		return "", false
 	}
 	return "", false
 }
@@ -932,9 +968,12 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 	defer q.mu.Unlock()
 
 	if !appendMode {
-		// 先查出现有标签再删除不需要的旧标签，避免 qB addTags 仅追加的问题
+		// 先查出现有标签再删除不需要的旧标签，避免 qB addTags 仅追加的问题（BUG-238：读旧标签失败必须返回错误，严禁跳过删旧）
 		rows, err := q.fetchRawTorrentsUnlocked(ctx, ListFilter{Hashes: clean})
-		if err == nil && len(rows) > 0 {
+		if err != nil {
+			return fmt.Errorf("qbittorrent 覆盖标签前读取现有标签失败: %w", err)
+		}
+		if len(rows) > 0 {
 			keep := make(map[string]struct{}, len(normTags))
 			for _, t := range normTags {
 				keep[strings.ToLower(t)] = struct{}{}

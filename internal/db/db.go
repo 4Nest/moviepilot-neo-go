@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -77,10 +78,16 @@ type DB struct {
 	SQLitePath     string
 	LastBackupPath string
 
-	siteCache   atomic.Pointer[siteCacheSnapshot]
-	userCache   atomic.Pointer[userCacheSnapshot]
-	configCache atomic.Pointer[configCacheSnapshot]
-	schedWrites atomic.Int64
+	siteCache      atomic.Pointer[siteCacheSnapshot]
+	siteCacheGen   atomic.Uint64
+	siteCacheMu    sync.Mutex
+	userCache      atomic.Pointer[userCacheSnapshot]
+	userCacheGen   atomic.Uint64
+	userCacheMu    sync.Mutex
+	configCache    atomic.Pointer[configCacheSnapshot]
+	configCacheGen atomic.Uint64
+	configCacheMu  sync.Mutex
+	schedWrites    atomic.Int64
 }
 
 // nextSQLToken 从 lowSQL[pos:] 读取下一个轻量 SQL 词元（保留引号剥离与 '.' 分隔符），用于精确识别 DML/DDL 目标表名。
@@ -225,20 +232,42 @@ func touchesSQLTable(lowSQL, table string) bool {
 	}
 }
 
-// invalidateSmallTableCaches 根据写 SQL 涉及的目标表自动失效对应小表内存快照，保证裸 SQL 与仓储接口 100% 写穿一致性。
+func (d *DB) invalidateSiteCache() {
+	d.siteCacheMu.Lock()
+	d.siteCacheGen.Add(1)
+	d.siteCache.Store(nil)
+	d.siteCacheMu.Unlock()
+}
+
+func (d *DB) invalidateConfigCache() {
+	d.configCacheMu.Lock()
+	d.configCacheGen.Add(1)
+	d.configCache.Store(nil)
+	d.configCacheMu.Unlock()
+}
+
+func (d *DB) invalidateUserCache() {
+	d.userCacheMu.Lock()
+	d.userCacheGen.Add(1)
+	d.userCache.Store(nil)
+	d.userCacheMu.Unlock()
+}
+
+// invalidateSmallTableCaches 根据写 SQL 涉及的目标表自动递增缓存代数并失效对应小表内存快照，
+// 保证裸 SQL 与仓储接口 100% 写穿一致性，杜绝并发读把旧快照永久写回。
 func (d *DB) invalidateSmallTableCaches(query string) {
 	if d == nil || query == "" {
 		return
 	}
 	low := strings.ToLower(query)
 	if touchesSQLTable(low, "site") {
-		d.siteCache.Store(nil)
+		d.invalidateSiteCache()
 	}
 	if touchesSQLTable(low, "systemconfig") {
-		d.configCache.Store(nil)
+		d.invalidateConfigCache()
 	}
 	if touchesSQLTable(low, "user") {
-		d.userCache.Store(nil)
+		d.invalidateUserCache()
 	}
 }
 
@@ -546,10 +575,47 @@ func (d *DB) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
 	return d.ReadPool.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
-// QueryRowWrite 在写连接池上执行带 RETURNING 的写查询，并自动失效受影响的小表缓存。
-func (d *DB) QueryRowWrite(ctx context.Context, query string, args ...any) *sql.Row {
+// WriteRow 封装写连接池上带 RETURNING 的单行结果，确保在 SQL 执行与 Scan 完成后推进缓存代数并失效受影响小表缓存。
+type WriteRow struct {
+	row   *sql.Row
+	db    *DB
+	query string
+}
+
+// Scan 读取 RETURNING 单行结果并在写入提交可见后失效对应小表缓存。
+func (r *WriteRow) Scan(dest ...any) error {
+	err := r.row.Scan(dest...)
+	if r.db != nil {
+		r.db.invalidateSmallTableCaches(r.query)
+	}
+	return err
+}
+
+// Err 返回底层查询错误。
+func (r *WriteRow) Err() error {
+	return r.row.Err()
+}
+
+// QueryRowWrite 在写连接池上执行带 RETURNING 的写查询，并在执行完成与 Scan 后推进缓存代数并失效小表缓存。
+func (d *DB) QueryRowWrite(ctx context.Context, query string, args ...any) *WriteRow {
+	row := d.WritePool.QueryRowContext(ctx, d.Rebind(query), args...)
+	// 严禁在 QueryRowContext 之前清缓存；在写语句返回后再推进代数并失效缓存，Scan 完成后还会再次失效兜底
 	d.invalidateSmallTableCaches(query)
-	return d.WritePool.QueryRowContext(ctx, d.Rebind(query), args...)
+	return &WriteRow{row: row, db: d, query: query}
+}
+
+// isLikelyWriteQuery 判断 SQL 是否为可能修改数据的写语句（用于 Tx.QueryRow 带 RETURNING 场景）。
+func isLikelyWriteQuery(query string) bool {
+	tok, _, ok := nextSQLToken(strings.ToLower(query), 0)
+	if !ok {
+		return false
+	}
+	switch tok {
+	case "insert", "update", "delete", "replace", "truncate", "create", "alter", "drop", "with":
+		return true
+	default:
+		return false
+	}
 }
 
 // Tx 封装带方言自动重绑的写事务句柄。
@@ -573,6 +639,9 @@ func (t *Tx) Query(ctx context.Context, query string, args ...any) (*sql.Rows, e
 }
 
 func (t *Tx) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	if isLikelyWriteQuery(query) {
+		t.touchedTables = append(t.touchedTables, query)
+	}
 	return t.raw.QueryRowContext(ctx, t.db.Rebind(query), args...)
 }
 

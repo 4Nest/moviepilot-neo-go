@@ -157,9 +157,9 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 		return nil, errors.New("用户名或密码错误")
 	}
 
-	// 外挂插件 auth.intercept 拦截（本地超管强制免锁死豁免！）
-	if !user.IsSuperuser && s.hooks != nil {
-		dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, user.IsSuperuser, clientIP, nil)
+	// 外挂插件 auth.intercept 拦截（仅规范本地超管免锁死豁免）
+	if !s.IsCanonicalAdmin(user) && s.hooks != nil {
+		dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, false, clientIP, nil)
 		if !dec.Allow && !dec.TimedOut {
 			reason := strings.TrimSpace(dec.Reason)
 			if reason == "" {
@@ -273,7 +273,7 @@ func (s *Service) ValidateToken(ctx context.Context, tokenStr string, purpose st
 		}
 	}
 
-	isCanonicalAdmin := user.IsSuperuser && user.Name == s.cfg.Superuser
+	isCanonicalAdmin := s.IsCanonicalAdmin(user)
 	if requireAdmin && !isCanonicalAdmin {
 		if s.logMgr != nil {
 			s.logMgr.Logger(domain.ScopeSystem).WarnContext(ctx, "拒绝非管理员访问管理员接口",
@@ -352,6 +352,14 @@ func toInt64(v any) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// IsCanonicalAdmin 判断用户是否为当前配置认可的唯一规范超级管理员（BUG-215 单一权威判定）。
+func (s *Service) IsCanonicalAdmin(user *db.User) bool {
+	if s == nil || s.cfg == nil || user == nil {
+		return false
+	}
+	return user.IsSuperuser && user.Name == s.cfg.Superuser
 }
 
 // VerifyAPIToken 常时间比对系统全局 API_TOKEN（严格拒绝 mpm_ 个人 MCP 令牌）。

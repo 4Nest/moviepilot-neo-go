@@ -51,9 +51,10 @@ var (
 )
 
 const (
-	maxSourceMappings = 8192
-	sourceMappingTTL  = 24 * time.Hour
-	maxPrewarmSeen    = 4096
+	maxSourceMappings   = 8192
+	sourceMappingTTL    = 24 * time.Hour
+	maxPrewarmSeen      = 4096
+	maxCachedImageBytes = 16 << 20
 )
 
 // Proxy 是 Neo-Warp Emby/Jellyfin 极速起播 302 反代中间件（可直接挂入独立 http.Server 或子路由）。
@@ -554,9 +555,23 @@ func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.ContentLength > maxCachedImageBytes {
+		http.Error(w, "upstream image exceeds maximum allowed size", http.StatusBadGateway)
+		return
+	}
+
+	// BUG-243：使用 maxCachedImageBytes+1 探针检测超限，禁止静默截断返回 200 或缓存残片
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCachedImageBytes+1))
 	if err != nil {
 		http.Error(w, "image read error", http.StatusBadGateway)
+		return
+	}
+	if int64(len(body)) > maxCachedImageBytes {
+		http.Error(w, "upstream image exceeds maximum allowed size", http.StatusBadGateway)
+		return
+	}
+	if resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
+		http.Error(w, "upstream image truncated", http.StatusBadGateway)
 		return
 	}
 	if resp.StatusCode == http.StatusOK && len(body) > 0 {

@@ -190,8 +190,10 @@ type TransferStats struct {
 
 // DeleteResult 表示删种及空目录安全清理结果。
 type DeleteResult struct {
-	DeletedCount int `json:"deleted_count"`
-	RemovedDirs  int `json:"removed_dirs"`
+	DeletedCount  int      `json:"deleted_count"`
+	RemovedDirs   int      `json:"removed_dirs"`
+	ResidualPaths []string `json:"residual_paths,omitempty"`
+	FileErrors    []string `json:"file_errors,omitempty"`
 }
 
 // Downloader 是所有下载器驱动实现的统一抽象接口。
