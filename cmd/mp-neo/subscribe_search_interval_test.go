@@ -90,9 +90,9 @@ func TestSubscribeSearchInterval_UsesHoursOnStartupAndHotReload(t *testing.T) {
 func TestSubscribeSearchInterval_LegacySubscribeSearchFalseCompat(t *testing.T) {
 	ctx := context.Background()
 
-	// 场景 A：首次从旧版 app.env 吸收 SUBSCRIBE_SEARCH=false（未配置 SUBSCRIBE_SEARCH_INTERVAL）
+	// 场景 A：首次从旧版 app.env 吸收 SUBSCRIBE_SEARCH=false（即使同时存在空的 SUBSCRIBE_SEARCH_INTERVAL=）
 	tmpDirA := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmpDirA, "app.env"), []byte("SUBSCRIBE_SEARCH=false\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDirA, "app.env"), []byte("SUBSCRIBE_SEARCH=false\nSUBSCRIBE_SEARCH_INTERVAL=\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	appA, err := BuildApp(ctx, AppOptions{
@@ -109,10 +109,10 @@ func TestSubscribeSearchInterval_LegacySubscribeSearchFalseCompat(t *testing.T) 
 		}
 	}()
 
-	for _, jb := range appA.Scheduler.List() {
-		if jb.ID == scheduler.JobSubscribeSearch && jb.NextRunAt != nil {
-			t.Fatalf("旧版 app.env SUBSCRIBE_SEARCH=false 启动后应关闭定时补搜，实际 trigger=%q nextRun=%v", jb.Trigger, jb.NextRunAt)
-		}
+	// 启动即禁用时任务仍应以 Trigger=nil 注册（NextRunAt==nil），从而支持免重启热开启与手动触发
+	jbA := findScheduledJob(t, appA.Scheduler, scheduler.JobSubscribeSearch)
+	if jbA.NextRunAt != nil {
+		t.Fatalf("旧版 app.env SUBSCRIBE_SEARCH=false 启动后应关闭定时补搜，实际 trigger=%q nextRun=%v", jbA.Trigger, jbA.NextRunAt)
 	}
 	if !isSubscribeSearchDisabled(ctx, appA.Config, appA.DB) {
 		t.Fatal("旧版 app.env SUBSCRIBE_SEARCH=false 启动后 isSubscribeSearchDisabled 应为 true")
@@ -121,6 +121,21 @@ func TestSubscribeSearchInterval_LegacySubscribeSearchFalseCompat(t *testing.T) 
 		t.Fatalf("EnvProjection 失败: %v", err)
 	} else if got := proj["SUBSCRIBE_SEARCH_INTERVAL"]; got != float64(0) && got != int64(0) && got != 0 {
 		t.Fatalf("旧版 SUBSCRIBE_SEARCH=false 时 EnvProjection[SUBSCRIBE_SEARCH_INTERVAL] 应为 0，实际=%#v", got)
+	}
+
+	// 验证启动即禁用 -> 运行期热开启（免重启）能够真实激活 24h 触发器
+	if _, _, _, err := appA.Config.UpdateEnv(ctx, map[string]any{"SUBSCRIBE_SEARCH_INTERVAL": 24}); err != nil {
+		t.Fatal(err)
+	}
+	applyBuiltinIntervalOverrideHot(
+		ctx, appA.Config, appA.DB, appA.Scheduler,
+		scheduler.JobSubscribeSearch,
+		"SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval",
+		time.Hour,
+	)
+	jbAEnabled := findScheduledJob(t, appA.Scheduler, scheduler.JobSubscribeSearch)
+	if jbAEnabled.NextRunAt == nil || !strings.Contains(jbAEnabled.Trigger, "24h0m0s") {
+		t.Fatalf("启动禁用后热开启应激活 24h0m0s 触发器，实际 trigger=%q nextRun=%v", jbAEnabled.Trigger, jbAEnabled.NextRunAt)
 	}
 
 	// 场景 B：已升级存量库中仅存在 Env:SUBSCRIBE_SEARCH=false（尚未写 Env:SUBSCRIBE_SEARCH_INTERVAL）

@@ -128,7 +128,7 @@ func (m *Manager) AbsorbLegacyEnv(ctx context.Context) (AbsorbReport, error) {
 				hasLegacySearchFalse = true
 			}
 		}
-		if upper == "SUBSCRIBE_SEARCH_INTERVAL" {
+		if upper == "SUBSCRIBE_SEARCH_INTERVAL" && strings.TrimSpace(rawVal) != "" {
 			hasLegacySearchInterval = true
 		}
 		storeKey := EnvConfigKeyPrefix + upper
@@ -229,6 +229,27 @@ func (m *Manager) GetBool(ctx context.Context, key string, def bool) bool {
 		}
 	}
 	return def
+}
+
+func isNonEmptyConfigValue(raw any) bool {
+	if raw == nil {
+		return false
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s) != ""
+	}
+	return true
+}
+
+func isLegacySubscribeSearchFalse(allCfg map[string]any) bool {
+	for _, k := range []string{EnvConfigKeyPrefix + "SUBSCRIBE_SEARCH", "SUBSCRIBE_SEARCH"} {
+		if raw, exists := allCfg[k]; exists && raw != nil {
+			if b, ok := parseConfigBoolValue(raw); ok && !b {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func parseConfigBoolValue(raw any) (bool, bool) {
@@ -351,7 +372,12 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 				continue
 			}
 			if envKey == "SUBSCRIBE_SEARCH_INTERVAL" {
-				hasExplicitSearchInterval = true
+				if isNonEmptyConfigValue(v) {
+					hasExplicitSearchInterval = true
+				} else {
+					// 空字符串/nil 不应视为显式间隔，避免覆盖默认值或 SUBSCRIBE_SEARCH=false 投影
+					continue
+				}
 			}
 			if envKey == "SUBSCRIBE_SEARCH" {
 				if b, ok := parseConfigBoolValue(v); ok && !b {
@@ -381,24 +407,23 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 			}
 		}
 		if !hasExplicitSearchInterval {
-			if _, hasPlain := allCfg["SUBSCRIBE_SEARCH_INTERVAL"]; !hasPlain {
-				if !legacySearchDisabled {
-					if b, ok := parseConfigBoolValue(allCfg["SUBSCRIBE_SEARCH"]); ok && !b {
-						legacySearchDisabled = true
-					}
-				}
-				if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
-					if b, ok2 := parseConfigBoolValue(strat["subscribe_search_schedule"]); ok2 && !b {
-						out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
-					} else if iv, hasIV := strat["subscribe_search_interval"]; hasIV && iv != nil {
-						out["SUBSCRIBE_SEARCH_INTERVAL"] = iv
-					} else if legacySearchDisabled {
-						out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
-					}
-				} else if legacySearchDisabled {
+			if plainIV, hasPlain := allCfg["SUBSCRIBE_SEARCH_INTERVAL"]; hasPlain && isNonEmptyConfigValue(plainIV) {
+				out["SUBSCRIBE_SEARCH_INTERVAL"] = plainIV
+				hasExplicitSearchInterval = true
+			}
+		}
+		if strat, ok := allCfg["FilterSubscribeStrategy"].(map[string]any); ok {
+			if b, ok2 := parseConfigBoolValue(strat["subscribe_search_schedule"]); ok2 && !b {
+				out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
+			} else if !hasExplicitSearchInterval {
+				if iv, hasIV := strat["subscribe_search_interval"]; hasIV && isNonEmptyConfigValue(iv) {
+					out["SUBSCRIBE_SEARCH_INTERVAL"] = iv
+				} else if legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg) {
 					out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 				}
 			}
+		} else if !hasExplicitSearchInterval && (legacySearchDisabled || isLegacySubscribeSearchFalse(allCfg)) {
+			out["SUBSCRIBE_SEARCH_INTERVAL"] = 0
 		}
 	}
 	if _, exists := out["CORS_ALLOW_ORIGINS"]; !exists {

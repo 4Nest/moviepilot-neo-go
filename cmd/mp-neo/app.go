@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -1853,6 +1854,8 @@ func applyLogRotateSizeFromConfig(ctx context.Context, cfgMgr *config.Manager, l
 	}
 }
 
+var builtinIntervalHotMu sync.Mutex
+
 // applyBuiltinIntervalOverrideHot 根据运行期间隔配置热更新调度器中对应内置任务的触发器。
 // unit 指定间隔值的单位（如 SUBSCRIBE_RSS_INTERVAL / COOKIECLOUD_INTERVAL 为 time.Minute，SUBSCRIBE_SEARCH_INTERVAL 为 time.Hour）。
 func applyBuiltinIntervalOverrideHot(
@@ -1866,6 +1869,8 @@ func applyBuiltinIntervalOverrideHot(
 	if sched == nil {
 		return
 	}
+	builtinIntervalHotMu.Lock()
+	defer builtinIntervalHotMu.Unlock()
 	if unit <= 0 {
 		unit = time.Minute
 	}
@@ -3695,6 +3700,11 @@ func parseFlexScheduleIntervalVal(raw any) (configured bool, disabled bool, minu
 		return false, false, 0
 	}
 	switch v := raw.(type) {
+	case bool:
+		if !v {
+			return true, true, 0
+		}
+		return false, false, 0
 	case int:
 		if v <= 0 {
 			return true, true, 0
@@ -3706,7 +3716,10 @@ func parseFlexScheduleIntervalVal(raw any) (configured bool, disabled bool, minu
 		}
 		return true, false, int(v)
 	case float64:
-		if v <= 0 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false, false, 0
+		}
+		if v <= 0 || int(v) <= 0 {
 			return true, true, 0
 		}
 		return true, false, int(v)
@@ -3715,7 +3728,7 @@ func parseFlexScheduleIntervalVal(raw any) (configured bool, disabled bool, minu
 		if s == "" {
 			return false, false, 0
 		}
-		if s == "0" || s == "off" || s == "false" || s == "disabled" {
+		if s == "0" || s == "off" || s == "false" || s == "disabled" || s == "no" {
 			return true, true, 0
 		}
 		if n, err := strconv.Atoi(s); err == nil {
@@ -3723,6 +3736,12 @@ func parseFlexScheduleIntervalVal(raw any) (configured bool, disabled bool, minu
 				return true, true, 0
 			}
 			return true, false, n
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if f <= 0 || int(f) <= 0 {
+				return true, true, 0
+			}
+			return true, false, int(f)
 		}
 	}
 	return false, false, 0
@@ -3755,7 +3774,7 @@ func resolveBuiltinIntervalSetting(
 			if m, isMap := raw.(map[string]any); isMap {
 				if strategyScheduleKey != "" {
 					if enabled, has := m[strategyScheduleKey]; has {
-						if b, isBool := enabled.(bool); isBool && !b {
+						if b, valid := parseFlexBool(enabled); valid && !b {
 							return true, true, 0
 						}
 					}
