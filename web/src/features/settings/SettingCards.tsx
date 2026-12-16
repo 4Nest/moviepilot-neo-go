@@ -500,12 +500,11 @@ export function DownloaderCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center',
             meta.toneClass,
           )}
         >
-          <Download className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[11px]">{meta.short}</span>
+          <Download className="h-[18px] w-[18px]" aria-hidden="true" />
         </div>
 
         <div className="flex-1 min-w-0">
@@ -600,12 +599,11 @@ export function MediaServerCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center',
             meta.toneClass,
           )}
         >
-          <Tv className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[11px]">{meta.short}</span>
+          <Tv className="h-[18px] w-[18px]" aria-hidden="true" />
         </div>
 
         <div className="flex-1 min-w-0">
@@ -701,16 +699,15 @@ export function StorageCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center',
             meta.toneClass,
           )}
         >
           {typeKey === 'u115' || typeKey === 'u139' || typeKey === 'alipan' ? (
-            <Cloud className="h-3.5 w-3.5 mb-0.5" />
+            <Cloud className="h-[18px] w-[18px]" aria-hidden="true" />
           ) : (
-            <HardDrive className="h-3.5 w-3.5 mb-0.5" />
+            <HardDrive className="h-[18px] w-[18px]" aria-hidden="true" />
           )}
-          <span className="leading-none text-[11px]">{meta.short}</span>
         </div>
 
         <div className="flex-1 min-w-0">
@@ -808,12 +805,11 @@ export function NotificationChannelCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center',
             meta.toneClass,
           )}
         >
-          <Bell className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[11px]">{meta.short}</span>
+          <Bell className="h-[18px] w-[18px]" aria-hidden="true" />
         </div>
 
         <div className="flex-1 min-w-0">

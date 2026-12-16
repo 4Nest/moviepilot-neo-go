@@ -293,8 +293,8 @@ function RecognizeModal({
           </DialogTitle>
           <DialogDescription>输入标题或文件名并可叠加临时识别词，实时查看 NeoLex v2 解析与整理路径预览</DialogDescription>
         </DialogHeader>
-        <DialogBody className="p-0 overflow-hidden">
-          <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)] max-h-[72vh] overflow-y-auto lg:overflow-hidden">
+        <DialogBody className="p-0 flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden">
+          <div className="flex flex-col lg:flex-row flex-1 min-h-0 lg:overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
             {/* 左栏：输入与临时识别词 */}
             <form
               onSubmit={e => {
@@ -305,7 +305,7 @@ function RecognizeModal({
                 }
                 recognizeMut.mutate()
               }}
-              className="lg:col-span-5 p-5 space-y-3.5 lg:overflow-y-auto"
+              className="lg:w-[42%] lg:shrink-0 p-5 space-y-3.5 min-h-0 lg:overflow-y-auto lg:max-h-[min(76vh,calc(100dvh-130px))]"
             >
               <div>
                 <Label htmlFor="recognize-title">标题 / 文件名</Label>
@@ -385,7 +385,7 @@ function RecognizeModal({
             </form>
 
             {/* 右栏：Hero 卡片 + 识别前后对比 + 整理路径预览 */}
-            <div className="lg:col-span-7 p-5 space-y-3.5 lg:overflow-y-auto bg-[var(--surface-recessed)]/45">
+            <div className="lg:flex-1 min-w-0 p-5 space-y-3.5 min-h-0 lg:overflow-y-auto lg:max-h-[min(76vh,calc(100dvh-130px))] bg-[var(--surface-recessed)]/45">
               {!meta ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center gap-2 text-xs text-[var(--fg-muted)]">
                   <ScanText className="h-8 w-8 opacity-45" />
