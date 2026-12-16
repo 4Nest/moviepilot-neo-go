@@ -2,9 +2,11 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -23,6 +25,13 @@ type SiteRepository interface {
 	SaveSiteUserData(ctx context.Context, data *indexer.SiteUserData) error
 }
 
+// SiteAutoSyncRepository 扩展站点仓库能力，供 CookieCloud 自动识别新增站点及更新停用站点凭据使用。
+type SiteAutoSyncRepository interface {
+	ListAllSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error)
+	CreateSiteFromCookieCloud(ctx context.Context, site indexer.RuntimeSiteConfig) (int64, error)
+	UpdateSiteFromCookieCloud(ctx context.Context, siteID int64, cookie, ua string, proxy bool) error
+}
+
 // SiteChain 编排站点认证、CookieCloud 安全增量同步、24 解析器数据刷新与健康熔断。
 type SiteChain struct {
 	registry   *indexer.BundleRegistry
@@ -32,6 +41,7 @@ type SiteChain struct {
 	repo       SiteRepository
 	httpClient *http.Client
 	logger     *slog.Logger
+	ccSyncMu   sync.Mutex
 }
 
 // SetLogger 注入站点与 RSS 抓取日志记录器，并透传至认证管理器与用户数据引擎。
@@ -143,13 +153,15 @@ func (c *SiteChain) ResolveActiveSites(ctx context.Context, filterSiteIDs []int6
 	return out, nil
 }
 
-// CookieCloudSyncOptions 控制 CookieCloud 同步的域名黑名单与仅失效覆盖策略。
+// CookieCloudSyncOptions 控制 CookieCloud 同步的域名黑名单、仅失效覆盖与自动建站代理回退策略。
 type CookieCloudSyncOptions struct {
 	// Blacklist 需要跳过同步的站点域名列表（支持大小写无关与子域名匹配）。
 	Blacklist []string
 	// OnlyOnInvalid 为 true 时仅在站点当前 Cookie 为空、存在熔断/错误记录或测活失效时覆盖更新；
 	// 为 false 时对非黑名单站点直接用 CookieCloud 凭据覆盖更新。
 	OnlyOnInvalid bool
+	// ProxyURL 可选系统代理地址（例如 PROXY_HOST）；自动识别建站或更新停用站直连失败时自动切代理重试。
+	ProxyURL string
 }
 
 // SyncCookieCloud 使用「仅测活失效才覆盖」策略同步 CookieCloud 并透传 UA 与 cf_clearance。
@@ -192,145 +204,74 @@ func isDomainInCookieCloudBlacklist(domain string, bl map[string]struct{}) bool 
 	return false
 }
 
-// siteAutoCreateRepo 是 SiteRepository 的可选扩展接口，用于支持 CookieCloud 识别内置站点并自动建站。
-type siteAutoCreateRepo interface {
-	ListAllSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error)
-	CreateSiteFromCookieCloud(ctx context.Context, site indexer.RuntimeSiteConfig) (int64, error)
-}
-
-func resolveBuiltinSiteForCookieCloud(catalog map[string]indexer.SiteDefinition, dom string) (indexer.SiteDefinition, string, bool) {
-	if len(catalog) == 0 || dom == "" {
-		return indexer.SiteDefinition{}, "", false
-	}
-	if def, ok := catalog[dom]; ok && !def.Public {
-		canonical := dom
-		if alias := indexer.NormalizeDomain(def.AliasOf); alias != "" {
-			if target, tok := catalog[alias]; tok && !target.Public {
-				def = target
-				canonical = alias
-			}
-		}
-		return def, canonical, true
-	}
-	// 子域/根域兼容：例如浏览器 Cookie 落在根域 m-team.cc，而内置目录域名为 kp.m-team.cc（仅在唯一命中时匹配）
-	var matchedDef indexer.SiteDefinition
-	var matchedKey string
-	hitCount := 0
-	for key, def := range catalog {
-		if def.Public || key == "" {
-			continue
-		}
-		if strings.HasSuffix(key, "."+dom) || strings.HasSuffix(dom, "."+key) {
-			canonical := key
-			resolved := def
-			if alias := indexer.NormalizeDomain(def.AliasOf); alias != "" {
-				if target, tok := catalog[alias]; tok && !target.Public {
-					resolved = target
-					canonical = alias
-				}
-			}
-			if hitCount == 0 {
-				matchedDef = resolved
-				matchedKey = canonical
-				hitCount = 1
-			} else if matchedKey != canonical {
-				// 多个不同站点共享同一根域时拒绝猜测，避免误建站
-				return indexer.SiteDefinition{}, "", false
-			}
-		}
-	}
-	if hitCount == 1 {
-		return matchedDef, matchedKey, true
-	}
-	return indexer.SiteDefinition{}, "", false
-}
-
-// SyncCookieCloudWithOptions 按黑名单过滤与仅失效覆盖开关同步 CookieCloud，透传 UA/cf_clearance，并自动识别内置已知 PT 站点建站。
+// SyncCookieCloudWithOptions 按黑名单过滤与仅失效覆盖开关同步 CookieCloud，透传 UA 与 cf_clearance，
+// 并在站点尚未添加到库时自动匹配内置/热更站点目录、验证登录态（含代理回退）后自动建站或更新停用站。
 func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.CookieCloudConfig, opts CookieCloudSyncOptions) (indexer.CookieCloudSyncReport, error) {
+	// 串行化互斥，防止手动点击与定时任务并发执行导致重复建站与优先级冲突
+	c.ccSyncMu.Lock()
+	defer c.ccSyncMu.Unlock()
+
 	startAt := time.Now()
 	if c.repo == nil {
 		return indexer.CookieCloudSyncReport{}, fmt.Errorf("SiteRepository 未装配")
 	}
-	sites, err := c.repo.ListActiveSites(ctx)
-	if err != nil {
-		return indexer.CookieCloudSyncReport{}, err
+
+	autoRepo, supportsAutoCreate := c.repo.(SiteAutoSyncRepository)
+	var (
+		allSites      []indexer.RuntimeSiteConfig
+		activeSites   []indexer.RuntimeSiteConfig
+		inactiveSites []indexer.RuntimeSiteConfig
+		err           error
+	)
+	if supportsAutoCreate {
+		allSites, err = autoRepo.ListAllSites(ctx)
+		if err != nil {
+			return indexer.CookieCloudSyncReport{}, err
+		}
+		for _, s := range allSites {
+			if s.IsActive {
+				activeSites = append(activeSites, s)
+			} else {
+				inactiveSites = append(inactiveSites, s)
+			}
+		}
+	} else {
+		activeSites, err = c.repo.ListActiveSites(ctx)
+		if err != nil {
+			return indexer.CookieCloudSyncReport{}, err
+		}
+		allSites = activeSites
 	}
-	blacklistSet := buildCookieCloudBlacklistSet(opts.Blacklist)
-	filteredSites := sites
+
+	// 构建并按同站目录别名组展开黑名单（如拉黑 hdsky.me 自动覆盖 hdsky.my）
+	blacklistSet := c.expandCookieCloudBlacklist(buildCookieCloudBlacklistSet(opts.Blacklist))
+	filteredActive := activeSites
+	blacklistedSet := make(map[string]struct{})
 	if len(blacklistSet) > 0 {
-		filteredSites = make([]indexer.RuntimeSiteConfig, 0, len(sites))
-		for _, s := range sites {
+		filteredActive = make([]indexer.RuntimeSiteConfig, 0, len(activeSites))
+		for _, s := range activeSites {
 			dom := indexer.NormalizeDomain(firstNonEmptyStr(s.Domain, s.URL))
-			if isDomainInCookieCloudBlacklist(dom, blacklistSet) {
+			urlDom := indexer.NormalizeDomain(s.URL)
+			if isDomainInCookieCloudBlacklist(dom, blacklistSet) || isDomainInCookieCloudBlacklist(urlDom, blacklistSet) {
+				if dom != "" {
+					blacklistedSet[dom] = struct{}{}
+				}
 				continue
 			}
-			filteredSites = append(filteredSites, s)
+			filteredActive = append(filteredActive, s)
 		}
 	}
 
-	var creator indexer.SiteAutoCreator
-	if autoRepo, ok := c.repo.(siteAutoCreateRepo); ok && c.registry != nil {
-		catalog := c.registry.GetIndexSites()
-		if len(catalog) > 0 {
-			knownDomains := make(map[string]struct{}, len(sites))
-			allSites, allErr := autoRepo.ListAllSites(ctx)
-			if allErr != nil {
-				allSites = sites
-			}
-			for _, s := range allSites {
-				d := indexer.NormalizeDomain(firstNonEmptyStr(s.Domain, s.URL))
-				if d != "" {
-					knownDomains[d] = struct{}{}
-					if _, canonical, ok := resolveBuiltinSiteForCookieCloud(catalog, d); ok && canonical != "" {
-						knownDomains[canonical] = struct{}{}
-					}
-				}
-			}
-			creator = func(createCtx context.Context, dom string, data indexer.CookieCloudDomainData) (bool, error) {
-				if isDomainInCookieCloudBlacklist(dom, blacklistSet) {
-					return false, nil
-				}
-				if _, exists := knownDomains[dom]; exists {
-					return false, nil
-				}
-				def, canonical, ok := resolveBuiltinSiteForCookieCloud(catalog, dom)
-				if !ok || def.Public {
-					return false, nil
-				}
-				if isDomainInCookieCloudBlacklist(canonical, blacklistSet) {
-					return false, nil
-				}
-				if _, exists := knownDomains[canonical]; exists {
-					return false, nil
-				}
-				siteDomain := firstNonEmptyStr(canonical, dom)
-				siteURL := strings.TrimSpace(def.URL)
-				if siteURL == "" {
-					siteURL = "https://" + siteDomain + "/"
-				}
-				siteName := strings.TrimSpace(def.Name)
-				if siteName == "" {
-					siteName = siteDomain
-				}
-				if _, cerr := autoRepo.CreateSiteFromCookieCloud(createCtx, indexer.RuntimeSiteConfig{
-					Name:     siteName,
-					Domain:   siteDomain,
-					URL:      siteURL,
-					Pri:      1,
-					Cookie:   data.Cookie,
-					UA:       data.UserAgent,
-					Timeout:  15,
-					IsActive: true,
-				}); cerr != nil {
-					return false, cerr
-				}
-				knownDomains[dom] = struct{}{}
-				knownDomains[siteDomain] = struct{}{}
-				if c.sentinel != nil {
-					c.sentinel.RecordSuccess(siteDomain)
-				}
-				return true, nil
-			}
+	// 整次同步仅创建一次共享代理与直连 SSRF 传输层，结束后统一回收空闲连接
+	sharedProxyTransport := buildCookieCloudProxyTransport(c.httpClient, opts.ProxyURL)
+	if sharedProxyTransport != nil {
+		defer sharedProxyTransport.CloseIdleConnections()
+	}
+	var proxyLivenessCli *http.Client
+	if sharedProxyTransport != nil {
+		proxyLivenessCli = &http.Client{
+			Timeout:   12 * time.Second,
+			Transport: sharedProxyTransport,
 		}
 	}
 
@@ -343,19 +284,73 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 					return false
 				}
 			}
-			return c.TestSiteLiveness(checkCtx, site)
+			if site.Proxy && proxyLivenessCli != nil {
+				return c.testSiteLivenessWithClient(checkCtx, site, proxyLivenessCli, true)
+			}
+			return c.testSiteLivenessWithClient(checkCtx, site, nil, true)
 		}
 	}
 
 	client := indexer.NewCookieCloudClient(cfg, c.httpClient)
-	report, syncErr := client.SyncWithAutoCreate(
+	downloaded, syncErr := client.Download(ctx)
+	if syncErr != nil {
+		report := indexer.CookieCloudSyncReport{Error: syncErr.Error()}
+		if c.logger != nil {
+			c.logger.WarnContext(ctx, "CookieCloud 站点同步失败",
+				"checked", len(filteredActive),
+				"blacklisted", len(blacklistedSet),
+				"span_ms", time.Since(startAt).Milliseconds(),
+				"error", syncErr.Error(),
+			)
+		}
+		return report, syncErr
+	}
+
+	// 1. 同步已有启用站点（支持二级根域、子域主机与同站多别名自动映射 + 异站隔离）
+	siteMatcher := func(dl map[string]indexer.CookieCloudDomainData, site indexer.RuntimeSiteConfig) (indexer.CookieCloudDomainData, bool) {
+		var catPtr *indexer.SiteDefinition
+		var siteGroupKey string
+		var extraAliases []string
+		if c.registry != nil {
+			if def, ok := c.registry.MatchCatalogSite(firstNonEmptyStr(site.Domain, site.URL)); ok {
+				catPtr = &def
+				siteGroupKey = indexer.CatalogGroupKey(def)
+				extraAliases = c.registry.CatalogAliasDomains(def.Domain)
+			} else if site.URL != "" {
+				if def, ok := c.registry.MatchCatalogSite(site.URL); ok {
+					catPtr = &def
+					siteGroupKey = indexer.CatalogGroupKey(def)
+					extraAliases = c.registry.CatalogAliasDomains(def.Domain)
+				}
+			}
+		}
+		isOtherCatalog := func(ccDom string) bool {
+			if c.registry == nil {
+				return false
+			}
+			otherDef, ok := c.registry.MatchCatalogSite(ccDom)
+			if !ok {
+				return false
+			}
+			if siteGroupKey != "" {
+				return indexer.CatalogGroupKey(otherDef) != siteGroupKey
+			}
+			siteDom := indexer.NormalizeDomain(firstNonEmptyStr(site.Domain, site.URL))
+			otherKey := indexer.NormalizeDomain(otherDef.Domain)
+			return otherKey != siteDom && indexer.NormalizeDomain(otherDef.URL) != siteDom
+		}
+		return indexer.LookupCookieCloudForSite(dl, site.Domain, site.URL, catPtr, isOtherCatalog, extraAliases...)
+	}
+
+	report := indexer.SyncDownloadedSites(
 		ctx,
-		filteredSites,
+		downloaded,
+		filteredActive,
 		checker,
 		func(updCtx context.Context, siteID int64, cookie, ua string) error {
 			err := c.repo.UpdateSiteCredentials(updCtx, siteID, cookie, ua)
 			if err == nil && c.sentinel != nil {
-				for _, s := range filteredSites {
+				for _, s := range filteredActive {
 					if s.ID == siteID {
 						c.sentinel.RecordSuccess(s.Domain)
 						break
@@ -364,8 +359,32 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			}
 			return err
 		},
-		creator,
+		siteMatcher,
 	)
+
+	// 2. 自动识别新增站点与更新停用站点（需已挂载站点目录且仓库实现 SiteAutoSyncRepository）
+	if supportsAutoCreate && c.registry != nil && len(downloaded) > 0 {
+		c.syncMissingAndInactiveCookieCloudSites(
+			ctx,
+			autoRepo,
+			downloaded,
+			activeSites,
+			inactiveSites,
+			blacklistSet,
+			blacklistedSet,
+			sharedProxyTransport,
+			&report,
+		)
+	}
+
+	if len(blacklistedSet) > 0 {
+		report.SkippedBlacklisted = make([]string, 0, len(blacklistedSet))
+		for dom := range blacklistedSet {
+			report.SkippedBlacklisted = append(report.SkippedBlacklisted, dom)
+		}
+		sort.Strings(report.SkippedBlacklisted)
+	}
+
 	if c.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
 		createdCnt := len(report.CreatedDomains)
@@ -373,14 +392,16 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		cfCnt := len(report.PatchedCFOnly)
 		skippedCnt := len(report.SkippedHealthy)
 		failedCnt := len(report.FailedDomains)
-		blacklistedCnt := len(sites) - len(filteredSites)
+		unauthCnt := len(report.SkippedUnauthDomains)
+		blacklistedCnt := len(blacklistedSet)
 		attrs := []any{
-			"checked", len(filteredSites),
+			"checked", len(filteredActive),
 			"created", createdCnt,
 			"succeeded", updatedCnt,
 			"cf_patched", cfCnt,
 			"skipped", skippedCnt,
 			"failed", failedCnt,
+			"skipped_unauth", unauthCnt,
 			"blacklisted", blacklistedCnt,
 			"total_domains", report.TotalDomains,
 			"span_ms", elapsedMs,
@@ -397,22 +418,801 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		if len(report.FailedDomains) > 0 {
 			attrs = append(attrs, "failed_domains", report.FailedDomains)
 		}
+		if len(report.SkippedUnauthDomains) > 0 {
+			attrs = append(attrs, "skipped_unauth_domains", report.SkippedUnauthDomains)
+		}
 		switch {
-		case syncErr != nil:
-			attrs = append(attrs, "error", syncErr.Error())
-			c.logger.WarnContext(ctx, "CookieCloud 站点同步失败", attrs...)
 		case failedCnt > 0:
-			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
-				len(filteredSites), createdCnt, updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
-		case createdCnt > 0 || updatedCnt > 0 || cfCnt > 0:
+			if createdCnt > 0 {
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+					len(filteredActive), createdCnt, updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
+			} else {
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+					len(filteredActive), updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
+			}
+		case createdCnt > 0:
 			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
-				len(filteredSites), createdCnt, updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+				len(filteredActive), createdCnt, updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+		case updatedCnt > 0 || cfCnt > 0:
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
+				len(filteredActive), updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+		case unauthCnt > 0:
+			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 0 站，更新 0 站，跳过未认证私有站 %d 站（请先完成站点认证），跳过黑名单 %d 站",
+				len(filteredActive), unauthCnt, blacklistedCnt), attrs...)
 		default:
 			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 0 站，跳过黑名单 %d 站",
-				len(filteredSites), blacklistedCnt), attrs...)
+				len(filteredActive), blacklistedCnt), attrs...)
 		}
 	}
-	return report, syncErr
+	return report, nil
+}
+
+func (c *SiteChain) expandCookieCloudBlacklist(base map[string]struct{}) map[string]struct{} {
+	if len(base) == 0 || c.registry == nil {
+		return base
+	}
+	expanded := make(map[string]struct{}, len(base)*2)
+	for dom := range base {
+		expanded[dom] = struct{}{}
+		for _, alias := range c.registry.CatalogAliasDomains(dom) {
+			if norm := indexer.NormalizeDomain(alias); norm != "" {
+				expanded[norm] = struct{}{}
+			}
+		}
+	}
+	return expanded
+}
+
+type cookieCloudAutoCandidate struct {
+	dedupKey    string
+	def         indexer.SiteDefinition
+	ccData      indexer.CookieCloudDomainData
+	existing    *indexer.RuntimeSiteConfig
+	defRank     int
+	cookieRank  int
+}
+
+func catalogDefSpecificityRank(def indexer.SiteDefinition) int {
+	canonDomain := indexer.NormalizeDomain(def.Domain)
+	canonURLHost := indexer.NormalizeDomain(def.URL)
+	if canonURLHost != "" && canonDomain == canonURLHost {
+		return 3
+	}
+	if canonURLHost != "" && strings.HasSuffix(canonURLHost, "."+canonDomain) {
+		return 2
+	}
+	if strings.TrimSpace(def.AliasOf) == "" {
+		return 1
+	}
+	return 0
+}
+
+func cookieHostSpecificityRank(ccDom string, def indexer.SiteDefinition) int {
+	canonDomain := indexer.NormalizeDomain(def.Domain)
+	canonURLHost := indexer.NormalizeDomain(def.URL)
+	if canonURLHost != "" && ccDom == canonURLHost {
+		return 3
+	}
+	if canonURLHost != "" && strings.HasSuffix(canonURLHost, "."+ccDom) {
+		return 2
+	}
+	if ccDom == canonDomain && strings.TrimSpace(def.AliasOf) == "" {
+		return 1
+	}
+	return 0
+}
+
+func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
+	ctx context.Context,
+	autoRepo SiteAutoSyncRepository,
+	downloaded map[string]indexer.CookieCloudDomainData,
+	activeSites []indexer.RuntimeSiteConfig,
+	inactiveSites []indexer.RuntimeSiteConfig,
+	blacklistSet map[string]struct{},
+	blacklistedSet map[string]struct{},
+	sharedProxyTransport *http.Transport,
+	report *indexer.CookieCloudSyncReport,
+) {
+	authLevel := 1
+	if c.auth != nil {
+		authLevel = c.auth.AuthLevel(ctx)
+	}
+
+	// 建立已有启用站点与停用站点的多重身份索引（域名 / URL 主机 / 规范组标识 / 同组全部别名）
+	activeIdentity := make(map[string]struct{}, len(activeSites)*6)
+	registerIdentity := func(dst map[string]struct{}, s indexer.RuntimeSiteConfig) {
+		dom := indexer.NormalizeDomain(s.Domain)
+		urlHost := indexer.NormalizeDomain(s.URL)
+		if dom != "" {
+			dst[dom] = struct{}{}
+		}
+		if urlHost != "" {
+			dst[urlHost] = struct{}{}
+		}
+		addCatalogGroup := func(probe string) {
+			if probe == "" {
+				return
+			}
+			def, ok := c.registry.MatchCatalogSite(probe)
+			if !ok {
+				return
+			}
+			if gk := indexer.CatalogGroupKey(def); gk != "" {
+				dst[gk] = struct{}{}
+			}
+			if cd := indexer.NormalizeDomain(def.Domain); cd != "" {
+				dst[cd] = struct{}{}
+			}
+			if cu := indexer.NormalizeDomain(def.URL); cu != "" {
+				dst[cu] = struct{}{}
+			}
+			for _, alias := range c.registry.CatalogAliasDomains(def.Domain) {
+				if norm := indexer.NormalizeDomain(alias); norm != "" {
+					dst[norm] = struct{}{}
+				}
+			}
+		}
+		addCatalogGroup(dom)
+		if urlHost != "" && urlHost != dom {
+			addCatalogGroup(urlHost)
+		}
+	}
+	for _, s := range activeSites {
+		registerIdentity(activeIdentity, s)
+	}
+
+	inactiveByIdentity := make(map[string]*indexer.RuntimeSiteConfig, len(inactiveSites)*6)
+	for i := range inactiveSites {
+		s := &inactiveSites[i]
+		keys := make(map[string]struct{}, 6)
+		registerIdentity(keys, *s)
+		for k := range keys {
+			if _, exists := inactiveByIdentity[k]; !exists {
+				inactiveByIdentity[k] = s
+			}
+		}
+	}
+
+	// 汇总并按规范站点组去重候选（确保 hdsky.me/hdsky.my、m-team.cc/m-team.io、hddolby.com/uhddolby.com 仅建一个规范站点）
+	ccDomains := make([]string, 0, len(downloaded))
+	for d := range downloaded {
+		ccDomains = append(ccDomains, d)
+	}
+	sort.Strings(ccDomains)
+
+	candidatesByKey := make(map[string]*cookieCloudAutoCandidate)
+	candidateOrder := make([]string, 0)
+	unauthSeen := make(map[string]struct{})
+
+	for _, ccDom := range ccDomains {
+		def, matched := c.registry.MatchCatalogSite(ccDom)
+		if !matched {
+			continue
+		}
+		canonDomain := indexer.NormalizeDomain(def.Domain)
+		canonURLHost := indexer.NormalizeDomain(def.URL)
+		groupKey := indexer.CatalogGroupKey(def)
+		dedupKey := firstNonEmptyStr(groupKey, canonURLHost, canonDomain)
+		if dedupKey == "" {
+			continue
+		}
+
+		// 已存在启用站点（含已拉黑的启用站点与同组别名站）直接跳过
+		if _, exists := activeIdentity[groupKey]; groupKey != "" && exists {
+			continue
+		}
+		if _, exists := activeIdentity[ccDom]; exists {
+			continue
+		}
+		if _, exists := activeIdentity[canonDomain]; exists {
+			continue
+		}
+		if canonURLHost != "" {
+			if _, exists := activeIdentity[canonURLHost]; exists {
+				continue
+			}
+		}
+
+		// 检查全局/站点黑名单（含同站别名）
+		if isDomainInCookieCloudBlacklist(ccDom, blacklistSet) ||
+			isDomainInCookieCloudBlacklist(canonDomain, blacklistSet) ||
+			isDomainInCookieCloudBlacklist(canonURLHost, blacklistSet) {
+			blacklistedSet[firstNonEmptyStr(canonDomain, ccDom)] = struct{}{}
+			continue
+		}
+
+		// 查找是否对应已有停用站点
+		var existingInactive *indexer.RuntimeSiteConfig
+		for _, k := range []string{groupKey, ccDom, canonDomain, canonURLHost} {
+			if k == "" {
+				continue
+			}
+			if found, ok := inactiveByIdentity[k]; ok {
+				existingInactive = found
+				break
+			}
+		}
+		// 复检已有停用站点自身的 Domain 与 URL 是否命中黑名单，严防别名绕过覆写已拉黑停用站
+		if existingInactive != nil {
+			exDom := indexer.NormalizeDomain(existingInactive.Domain)
+			exURL := indexer.NormalizeDomain(existingInactive.URL)
+			if isDomainInCookieCloudBlacklist(exDom, blacklistSet) || isDomainInCookieCloudBlacklist(exURL, blacklistSet) {
+				blacklistedSet[firstNonEmptyStr(exDom, canonDomain, ccDom)] = struct{}{}
+				continue
+			}
+			// 停用公开站无需 Cookie 同步
+			if def.Public || existingInactive.Public {
+				continue
+			}
+		}
+
+		// 私有站点门禁：未通过站点认证 (authLevel < 2) 时跳过自动建站与停用私有站同步，记录提示
+		if !def.Public && authLevel < 2 {
+			unauthKey := firstNonEmptyStr(canonDomain, ccDom)
+			if _, seen := unauthSeen[unauthKey]; !seen {
+				unauthSeen[unauthKey] = struct{}{}
+				report.SkippedUnauthDomains = append(report.SkippedUnauthDomains, unauthKey)
+			}
+			continue
+		}
+
+		defRank := catalogDefSpecificityRank(def)
+		ckRank := cookieHostSpecificityRank(ccDom, def)
+		ccData := downloaded[ccDom]
+		if cur, exists := candidatesByKey[dedupKey]; exists {
+			if defRank > cur.defRank {
+				cur.def = def
+				cur.defRank = defRank
+			}
+			if ckRank >= cur.cookieRank {
+				cur.ccData = indexer.MergeCookieCloudData(cur.ccData, ccData)
+				cur.cookieRank = ckRank
+			} else {
+				cur.ccData = indexer.MergeCookieCloudData(ccData, cur.ccData)
+			}
+			if cur.existing == nil && existingInactive != nil {
+				cur.existing = existingInactive
+			}
+		} else {
+			candidatesByKey[dedupKey] = &cookieCloudAutoCandidate{
+				dedupKey:   dedupKey,
+				def:        def,
+				ccData:     ccData,
+				existing:   existingInactive,
+				defRank:    defRank,
+				cookieRank: ckRank,
+			}
+			candidateOrder = append(candidateOrder, dedupKey)
+		}
+	}
+
+	if len(candidateOrder) == 0 {
+		return
+	}
+
+	// 构建整轮复用的直连 SSRF 传输层（若 c.httpClient 注入了非 *http.Transport 的测试桩则保持该桩以便离线单测）
+	sharedDirectTransport, ownsDirectTransport := buildCookieCloudDirectTransport(c.httpClient)
+	if ownsDirectTransport {
+		if dt, ok := sharedDirectTransport.(*http.Transport); ok && dt != nil {
+			defer dt.CloseIdleConnections()
+		}
+	}
+
+	type probeTask struct {
+		cand         *cookieCloudAutoCandidate
+		targetURL    string
+		cookie       string
+		ua           string
+		existingProxy bool
+		allowedHosts map[string]struct{}
+	}
+	tasks := make([]probeTask, 0, len(candidateOrder))
+	for _, key := range candidateOrder {
+		cand := candidatesByKey[key]
+		canonDomain := indexer.NormalizeDomain(cand.def.Domain)
+		targetURL := firstNonEmptyStr(cand.def.URL, "https://"+canonDomain+"/")
+		cookie := indexer.SanitizeCookieHeader(cand.ccData.Cookie)
+		ua := indexer.SanitizeHTTPHeaderValue(cand.ccData.UserAgent)
+		existingProxy := false
+		if cand.existing != nil {
+			if strings.TrimSpace(cand.existing.URL) != "" {
+				targetURL = strings.TrimSpace(cand.existing.URL)
+			}
+			if ua == "" {
+				ua = indexer.SanitizeHTTPHeaderValue(cand.existing.UA)
+			}
+			existingProxy = cand.existing.Proxy
+			// 停用站幂等跳过：Cookie 与 UA 与库中完全一致时不重复探测、不刷库
+			if !cand.def.Public && cookie != "" &&
+				cookie == strings.TrimSpace(cand.existing.Cookie) &&
+				ua == strings.TrimSpace(cand.existing.UA) {
+				continue
+			}
+		}
+		// 私有站清洗后 Cookie 为空，直接记失败且不发无效 HTTP 请求
+		if !cand.def.Public && cookie == "" {
+			report.FailedDomains = append(report.FailedDomains, canonDomain)
+			continue
+		}
+
+		allowedHosts := make(map[string]struct{}, 6)
+		for _, h := range []string{canonDomain, indexer.NormalizeDomain(cand.def.URL), indexer.NormalizeDomain(targetURL)} {
+			if h != "" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+		for _, alias := range c.registry.CatalogAliasDomains(canonDomain) {
+			if h := indexer.NormalizeDomain(alias); h != "" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+
+		tasks = append(tasks, probeTask{
+			cand:          cand,
+			targetURL:     targetURL,
+			cookie:        cookie,
+			ua:            ua,
+			existingProxy: existingProxy,
+			allowedHosts:  allowedHosts,
+		})
+	}
+
+	if len(tasks) == 0 {
+		return
+	}
+
+	// 并发验证候选站点登录态（有界并发 4，单次尝试独立超时，直连超时后代理仍享有完整独立超时预算）
+	type probeOutcome struct {
+		task      probeTask
+		verified  bool
+		usedProxy bool
+		reason    string
+	}
+
+	outcomes := make([]probeOutcome, len(tasks))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, tk := range tasks {
+		wg.Add(1)
+		go func(i int, item probeTask) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				outcomes[i] = probeOutcome{task: item, verified: false, reason: ctx.Err().Error()}
+				return
+			}
+			ok, usedProxy, reason := c.verifyCookieCloudCandidate(
+				ctx,
+				item.cand.def,
+				item.targetURL,
+				item.cookie,
+				item.ua,
+				item.existingProxy,
+				item.allowedHosts,
+				sharedDirectTransport,
+				sharedProxyTransport,
+			)
+			outcomes[i] = probeOutcome{
+				task:      item,
+				verified:  ok,
+				usedProxy: usedProxy,
+				reason:    reason,
+			}
+		}(idx, tk)
+	}
+	wg.Wait()
+
+	// 按确定顺序落库（先更新已有停用站点，再新增未入库站点）
+	for _, out := range outcomes {
+		cand := out.task.cand
+		canonDomain := indexer.NormalizeDomain(cand.def.Domain)
+		siteName := firstNonEmptyStr(cand.def.Name, canonDomain)
+		if !out.verified {
+			report.FailedDomains = append(report.FailedDomains, canonDomain)
+			if c.logger != nil {
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 自动识别站点[%s]校验失败，暂不添加：%s", siteName, out.reason),
+					"site", siteName,
+					"domain", canonDomain,
+					"reason", out.reason,
+				)
+			}
+			continue
+		}
+
+		if cand.existing != nil {
+			finalProxy := cand.existing.Proxy || out.usedProxy
+			if err := autoRepo.UpdateSiteFromCookieCloud(ctx, cand.existing.ID, out.task.cookie, out.task.ua, finalProxy); err != nil {
+				report.FailedDomains = append(report.FailedDomains, canonDomain)
+				if c.logger != nil {
+					c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 更新停用站点[%s]失败", siteName),
+						"site", siteName, "domain", canonDomain, "error", err.Error())
+				}
+				continue
+			}
+			if c.sentinel != nil {
+				c.sentinel.RecordSuccess(firstNonEmptyStr(cand.existing.Domain, canonDomain))
+			}
+			report.UpdatedDomains = append(report.UpdatedDomains, firstNonEmptyStr(indexer.NormalizeDomain(cand.existing.Domain), canonDomain))
+			if c.logger != nil {
+				c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 已更新停用站点[%s]凭据", siteName),
+					"site", siteName, "domain", canonDomain, "proxy", finalProxy)
+			}
+			continue
+		}
+
+		rssURL := ""
+		if cand.def.Public {
+			if resolved, ok := c.registry.ResolveSite(canonDomain, authLevel, nil); ok {
+				rssURL = defaultPublicSiteRSS(resolved)
+			}
+		}
+		newSite := indexer.RuntimeSiteConfig{
+			Name:     siteName,
+			Domain:   canonDomain,
+			URL:      out.task.targetURL,
+			RSS:      rssURL,
+			Cookie:   out.task.cookie,
+			UA:       out.task.ua,
+			Proxy:    out.usedProxy,
+			Public:   cand.def.Public,
+			Timeout:  15,
+			IsActive: true,
+		}
+		if _, err := autoRepo.CreateSiteFromCookieCloud(ctx, newSite); err != nil {
+			report.FailedDomains = append(report.FailedDomains, canonDomain)
+			if c.logger != nil {
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 自动新增站点[%s]写入失败", siteName),
+					"site", siteName, "domain", canonDomain, "error", err.Error())
+			}
+			continue
+		}
+		if c.sentinel != nil {
+			c.sentinel.RecordSuccess(canonDomain)
+		}
+		report.CreatedDomains = append(report.CreatedDomains, canonDomain)
+		if c.logger != nil {
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 自动识别并新增站点[%s]", siteName),
+				"site", siteName, "domain", canonDomain, "public", cand.def.Public, "proxy", out.usedProxy)
+		}
+	}
+}
+
+var errCandidateSSRFOrRedirectBlocked = errors.New("候选站点地址或重定向被安全策略拦截")
+
+func isRestrictedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// RFC 6598 CGNAT 100.64.0.0/10
+	if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+func isHostAllowedForCandidate(host string, allowedHosts map[string]struct{}) bool {
+	if len(allowedHosts) == 0 {
+		return true
+	}
+	norm := indexer.NormalizeDomain(host)
+	if norm == "" {
+		return false
+	}
+	if _, ok := allowedHosts[norm]; ok {
+		return true
+	}
+	for allowed := range allowedHosts {
+		if strings.HasSuffix(norm, "."+allowed) || strings.HasSuffix(allowed, "."+norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCandidateProbeURL(rawURL string, allowedHosts map[string]struct{}) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return nil, fmt.Errorf("%w: 非法 URL", errCandidateSSRFOrRedirectBlocked)
+	}
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".localdomain") ||
+		host == "metadata.google.internal" ||
+		host == "metadata.goog" {
+		return nil, fmt.Errorf("%w: 禁止访问本机或内网域名", errCandidateSSRFOrRedirectBlocked)
+	}
+	if ip := net.ParseIP(host); ip != nil && isRestrictedSSRFIP(ip) {
+		return nil, fmt.Errorf("%w: 禁止访问受限 IP", errCandidateSSRFOrRedirectBlocked)
+	}
+	if len(allowedHosts) > 0 && !isHostAllowedForCandidate(host, allowedHosts) {
+		return nil, fmt.Errorf("%w: 禁止跨域重定向至非本站点域名", errCandidateSSRFOrRedirectBlocked)
+	}
+	return u, nil
+}
+
+func buildCandidateProbeClient(tr http.RoundTripper, timeout time.Duration, allowedHosts map[string]struct{}) *http.Client {
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("%w: 重定向次数过多", errCandidateSSRFOrRedirectBlocked)
+			}
+			if _, err := validateCandidateProbeURL(req.URL.String(), allowedHosts); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}
+
+func buildCookieCloudDirectTransport(base *http.Client) (http.RoundTripper, bool) {
+	// 若单测显式注入了非 *http.Transport 的自定义 RoundTripper，则直接复用以便纯离线拦截测试
+	if base != nil && base.Transport != nil {
+		if _, isStd := base.Transport.(*http.Transport); !isStd {
+			return base.Transport, false
+		}
+	}
+	var tr *http.Transport
+	if base != nil {
+		if bt, ok := base.Transport.(*http.Transport); ok && bt != nil {
+			tr = bt.Clone()
+		}
+	}
+	if tr == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	}
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isRestrictedSSRFIP(ip) {
+				return nil, fmt.Errorf("%w: 拒绝连接受限 IP", errCandidateSSRFOrRedirectBlocked)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var safeIP net.IP
+		for _, item := range ips {
+			if isRestrictedSSRFIP(item.IP) {
+				return nil, fmt.Errorf("%w: 域名解析包含受限地址", errCandidateSSRFOrRedirectBlocked)
+			}
+			if safeIP == nil {
+				safeIP = item.IP
+			}
+		}
+		if safeIP == nil {
+			return nil, fmt.Errorf("%w: 无可用公网 IP", errCandidateSSRFOrRedirectBlocked)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+	}
+	return tr, true
+}
+
+func buildCookieCloudProxyTransport(base *http.Client, rawProxy string) *http.Transport {
+	proxyStr := strings.TrimSpace(rawProxy)
+	if proxyStr == "" {
+		return nil
+	}
+	if !strings.Contains(proxyStr, "://") {
+		proxyStr = "http://" + proxyStr
+	}
+	pu, err := url.Parse(proxyStr)
+	if err != nil || pu.Host == "" {
+		return nil
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+		return nil
+	}
+	var tr *http.Transport
+	if base != nil {
+		if bt, ok := base.Transport.(*http.Transport); ok && bt != nil {
+			tr = bt.Clone()
+		}
+	}
+	if tr == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req != nil && req.URL != nil {
+			h := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+			if h == "localhost" {
+				return nil, nil
+			}
+			if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+				return nil, nil
+			}
+		}
+		return pu, nil
+	}
+	return tr
+}
+
+func isAPIKeyOnlySchema(schema string) bool {
+	switch strings.ToLower(strings.TrimSpace(schema)) {
+	case "mtorrent", "rousipro", "sunnypt", "hdarea", "piggo", "fluxtorrent", "colapt":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *SiteChain) verifyCookieCloudCandidate(
+	ctx context.Context,
+	def indexer.SiteDefinition,
+	targetURL, cookie, ua string,
+	preferProxy bool,
+	allowedHosts map[string]struct{},
+	directTransport http.RoundTripper,
+	proxyTransport *http.Transport,
+) (verified bool, usedProxy bool, reason string) {
+	if _, err := validateCandidateProbeURL(targetURL, allowedHosts); err != nil {
+		return false, false, err.Error()
+	}
+
+	baseTimeout := 12 * time.Second
+	if c.httpClient != nil && c.httpClient.Timeout > 0 {
+		baseTimeout = c.httpClient.Timeout
+	}
+	directTimeout := baseTimeout
+	if proxyTransport != nil && directTimeout > 8*time.Second {
+		// 存在代理回退时适当收敛直连超时，避免被墙站点长时间阻塞
+		directTimeout = 8 * time.Second
+	}
+	proxyTimeout := baseTimeout
+	if proxyTimeout < 10*time.Second {
+		proxyTimeout = 10 * time.Second
+	}
+
+	type attempt struct {
+		tr      http.RoundTripper
+		timeout time.Duration
+		isProxy bool
+	}
+	var attempts []attempt
+	if preferProxy && proxyTransport != nil {
+		attempts = append(attempts,
+			attempt{tr: proxyTransport, timeout: proxyTimeout, isProxy: true},
+			attempt{tr: directTransport, timeout: directTimeout, isProxy: false},
+		)
+	} else {
+		attempts = append(attempts, attempt{tr: directTransport, timeout: directTimeout, isProxy: false})
+		if proxyTransport != nil {
+			attempts = append(attempts, attempt{tr: proxyTransport, timeout: proxyTimeout, isProxy: true})
+		}
+	}
+
+	var lastReason string
+	for idx, att := range attempts {
+		// 父 ctx 已取消时立即中止，不再继续重试
+		if ctx.Err() != nil {
+			return false, false, ctx.Err().Error()
+		}
+		// 每次尝试独立派生超时上下文，确保直连超时不会耗尽代理回退预算
+		attemptCtx, cancel := context.WithTimeout(ctx, att.timeout)
+		cli := buildCandidateProbeClient(att.tr, att.timeout, allowedHosts)
+		ok, isNetErr, r := c.probeCookieCloudCandidateOnce(attemptCtx, cli, def, targetURL, cookie, ua)
+		cancel()
+		if ok {
+			return true, att.isProxy, ""
+		}
+		lastReason = r
+		// 仅在网络连接/超时异常（或首轮使用代理失败）时回退另一种连接方式；明确返回登录失效/CF 盾/SSRF 拦截不再重试
+		if !isNetErr && !(idx == 0 && att.isProxy) {
+			break
+		}
+	}
+	return false, false, lastReason
+}
+
+func (c *SiteChain) probeCookieCloudCandidateOnce(
+	ctx context.Context,
+	cli *http.Client,
+	def indexer.SiteDefinition,
+	targetURL, cookie, ua string,
+) (verified bool, isNetErr bool, reason string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return false, false, "构造请求失败"
+	}
+	effUA := firstNonEmptyStr(ua, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", effUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	if !def.Public && cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		if errors.Is(err, errCandidateSSRFOrRedirectBlocked) {
+			return false, false, err.Error()
+		}
+		return false, true, "连接站点失败"
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if rerr != nil {
+		return false, true, "读取响应失败"
+	}
+	body := string(bodyBytes)
+
+	if indexer.IsUnderChallengeHTML(resp.StatusCode, resp.Header, body) {
+		return false, false, "被 Cloudflare/人机验证防护拦截"
+	}
+
+	if def.Public {
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			return true, false, ""
+		}
+		return false, false, fmt.Sprintf("公开站返回 HTTP %d", resp.StatusCode)
+	}
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusInternalServerError {
+		switch indexer.DetectSiteLoginStateHTML(body) {
+		case indexer.SiteLoginLoggedIn:
+			return true, false, ""
+		case indexer.SiteLoginFormDetected:
+			// 明确命中密码登录表单，直接判定未登录，绝不回退 UserDataEngine
+			return false, false, "未检测到已登录状态（页面返回登录表单）"
+		}
+	}
+
+	// 仅对支持 Cookie 鉴权且首页既无密码框也无明显 HTML 标记的站点（如 Gazelle ajax.php 或需跳转 /index.php）静默复核
+	if c.userdata != nil && resp.StatusCode == http.StatusOK && !isAPIKeyOnlySchema(def.Schema) {
+		resolved := &indexer.ResolvedSite{
+			Def: def,
+			Runtime: indexer.RuntimeSiteConfig{
+				Name:     def.Name,
+				Domain:   indexer.NormalizeDomain(def.Domain),
+				URL:      targetURL,
+				Cookie:   cookie,
+				UA:       effUA,
+				Public:   false,
+				Timeout:  12,
+				IsActive: true,
+			},
+		}
+		if ud, uerr := c.userdata.FetchAndParseSilent(ctx, cli, resolved); uerr == nil && ud != nil && ud.ErrMsg == "" {
+			if ud.Username != "" || ud.UserID != "" {
+				return true, false, ""
+			}
+		}
+	}
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusInternalServerError {
+		return false, false, "未检测到已登录状态（没有该站点账号或 Cookie 已失效）"
+	}
+	return false, false, fmt.Sprintf("站点返回 HTTP %d", resp.StatusCode)
 }
 
 // TestSiteLiveness 探测单个站点是否连通/存活：
@@ -420,6 +1220,10 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 //   执行只读 HTTP 连通性探活（2xx/3xx），不误走私有站用户资料解析；
 // - 私有站：通过对应 schema 用户数据解析器校验登录态/APIKey 有效性。
 func (c *SiteChain) TestSiteLiveness(ctx context.Context, site indexer.RuntimeSiteConfig) bool {
+	return c.testSiteLivenessWithClient(ctx, site, nil, false)
+}
+
+func (c *SiteChain) testSiteLivenessWithClient(ctx context.Context, site indexer.RuntimeSiteConfig, overrideCli *http.Client, quiet bool) bool {
 	authLevel := 2
 	if c.auth != nil {
 		authLevel = c.auth.AuthLevel(ctx)
@@ -442,7 +1246,17 @@ func (c *SiteChain) TestSiteLiveness(ctx context.Context, site indexer.RuntimeSi
 	if resolved == nil {
 		return false
 	}
-	ud, err := c.userdata.FetchAndParse(ctx, resolved)
+	var (
+		ud  *indexer.SiteUserData
+		err error
+	)
+	if quiet {
+		ud, err = c.userdata.FetchAndParseSilent(ctx, overrideCli, resolved)
+	} else if overrideCli != nil {
+		ud, err = c.userdata.FetchAndParseWithClient(ctx, overrideCli, resolved)
+	} else {
+		ud, err = c.userdata.FetchAndParse(ctx, resolved)
+	}
 	if err != nil || ud == nil || ud.ErrMsg != "" {
 		return false
 	}

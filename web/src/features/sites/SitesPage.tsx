@@ -310,17 +310,34 @@ export default function SitesPage() {
 
   const cookieCloudAllMut = useMutation({
     mutationFn: async () => {
-      const res = await api.post<unknown>('site/cookiecloud')
+      const res = await api.post<{
+        success?: boolean
+        message?: string
+        data?: {
+          total_domains?: number
+          created_domains?: string[]
+          updated_domains?: string[]
+          patched_cf_only?: string[]
+          failed_domains?: string[]
+          skipped_unauth_domains?: string[]
+        }
+      }>('site/cookiecloud')
       const fail = getApiFailureMessage(res, 'CookieCloud 同步失败')
       if (fail) throw new Error(fail)
       return res
     },
     onSuccess: res => {
-      const msg =
-        res && typeof res === 'object' && 'message' in res && typeof (res as { message?: unknown }).message === 'string' && (res as { message: string }).message.trim()
-          ? (res as { message: string }).message
-          : 'CookieCloud 同步完成'
-      toast.success(msg)
+      const msg = typeof res?.message === 'string' && res.message.trim() ? res.message.trim() : 'CookieCloud 同步完成'
+      const d = res?.data
+      const hasIssue =
+        (d?.skipped_unauth_domains?.length ?? 0) > 0 ||
+        (d?.failed_domains?.length ?? 0) > 0 ||
+        d?.total_domains === 0
+      if (hasIssue) {
+        toast.warning(msg)
+      } else {
+        toast.success(msg)
+      }
       void qc.invalidateQueries({ queryKey: ['sites'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : 'CookieCloud 同步失败'),

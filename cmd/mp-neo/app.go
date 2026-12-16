@@ -540,7 +540,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	autoStartNeoWarpIfConfigured(ctx, database, neoWarpCtrl, sysLog)
 
 	// 12. 初始化 L3 业务编排链（Site / Media / Search / Transfer / Subscribe）
-	siteRepo := chain.NewDBSiteRepository(database)
+	siteRepo := chain.NewDBSiteRepository(database).WithBundleRegistry(siteReg)
 	subRepo := chain.NewDBSubscribeRepository(database)
 	transferStore := chain.NewDBTransferHistoryStore(database)
 
@@ -1123,6 +1123,22 @@ func registerBuiltinSchedulerJobs(
 			if rawBL, ok := cfgMgr.GetRuntimeEnv(ctx, "COOKIECLOUD_BLACKLIST"); ok && rawBL != nil {
 				blacklist = extractStringSlice(rawBL)
 			}
+			if database != nil {
+				if rows, lerr := database.ListSites(ctx); lerr == nil {
+					for _, row := range rows {
+						if row.Note != nil {
+							if bl, ok := parseFlexBool(row.Note["cookiecloud_blacklist"]); ok && bl {
+								if d := strings.TrimSpace(row.Domain); d != "" {
+									blacklist = append(blacklist, d)
+								}
+								if u := strings.TrimSpace(row.URL); u != "" {
+									blacklist = append(blacklist, u)
+								}
+							}
+						}
+					}
+				}
+			}
 			localCCDir := "./config/cookies"
 			if cfgMgr.Bootstrap != nil && strings.TrimSpace(cfgMgr.Bootstrap.ConfigDir) != "" {
 				localCCDir = filepath.Join(strings.TrimSpace(cfgMgr.Bootstrap.ConfigDir), "cookies")
@@ -1136,25 +1152,57 @@ func registerBuiltinSchedulerJobs(
 			}, chain.CookieCloudSyncOptions{
 				Blacklist:     blacklist,
 				OnlyOnInvalid: onlyOnInvalid,
+				ProxyURL:      resolveEffectiveProxyURL(ctx, cfgMgr, database),
 			})
 			if err != nil {
 				return err
 			}
+			created := len(rep.CreatedDomains)
 			updated := len(rep.UpdatedDomains)
 			cfPatched := len(rep.PatchedCFOnly)
 			skipped := len(rep.SkippedHealthy)
-			changed := updated > 0 || cfPatched > 0
-			summary := fmt.Sprintf("检查 %d 个站点均有效，无需覆盖", skipped)
-			if changed {
-				summary = fmt.Sprintf("更新 %d 个站点 Cookie，补齐 CF %d 个（跳过健康 %d 个）", updated, cfPatched, skipped)
+			failed := len(rep.FailedDomains)
+			unauth := len(rep.SkippedUnauthDomains)
+			changed := created > 0 || updated > 0 || cfPatched > 0
+			var summary string
+			if rep.TotalDomains == 0 {
+				summary = "未拉取到任何有效站点 Cookie，已跳过"
+			} else {
+				var parts []string
+				if created > 0 {
+					parts = append(parts, fmt.Sprintf("新增 %d 个站点", created))
+				}
+				if updated > 0 {
+					parts = append(parts, fmt.Sprintf("更新 %d 个站点 Cookie", updated))
+				}
+				if cfPatched > 0 {
+					parts = append(parts, fmt.Sprintf("补齐 CF %d 个", cfPatched))
+				}
+				if unauth > 0 {
+					parts = append(parts, fmt.Sprintf("未认证跳过 %d 个私有站", unauth))
+				}
+				if failed > 0 {
+					parts = append(parts, fmt.Sprintf("校验失败 %d 个", failed))
+				}
+				if len(parts) == 0 {
+					summary = fmt.Sprintf("检查 %d 个站点均有效，无需覆盖", skipped)
+				} else {
+					summary = strings.Join(parts, "，")
+					if skipped > 0 {
+						summary += fmt.Sprintf("（跳过健康 %d 个）", skipped)
+					}
+				}
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 				Changed: changed,
 				Summary: summary,
 				Metrics: map[string]any{
-					"succeeded":  updated,
-					"cf_patched": cfPatched,
-					"skipped":    skipped,
+					"created":        created,
+					"succeeded":      updated,
+					"cf_patched":     cfPatched,
+					"skipped":        skipped,
+					"failed":         failed,
+					"skipped_unauth": unauth,
 				},
 			})
 			return nil

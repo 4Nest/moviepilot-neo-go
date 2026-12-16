@@ -205,13 +205,36 @@ func (e *UserDataEngine) ParsePayload(schema string, body []byte, site *Resolved
 
 // FetchAndParse 请求站点用户页/API 并解析为 SiteUserData。
 func (e *UserDataEngine) FetchAndParse(ctx context.Context, site *ResolvedSite) (*SiteUserData, error) {
+	return e.fetchAndParse(ctx, nil, site, false)
+}
+
+// FetchAndParseWithClient 使用指定 HTTP 客户端（为 nil 时回退默认客户端）请求站点用户页/API 并解析为 SiteUserData。
+func (e *UserDataEngine) FetchAndParseWithClient(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteUserData, error) {
+	return e.fetchAndParse(ctx, cli, site, false)
+}
+
+// FetchAndParseSilent 使用指定 HTTP 客户端静默复核站点用户数据（不输出业务级刷新失败 WARN 日志，供 CookieCloud 候选探测与静默测活复用）。
+func (e *UserDataEngine) FetchAndParseSilent(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteUserData, error) {
+	return e.fetchAndParse(ctx, cli, site, true)
+}
+
+func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, site *ResolvedSite, quiet bool) (*SiteUserData, error) {
 	if site == nil {
 		return nil, fmt.Errorf("站点配置为空")
+	}
+	if cli == nil {
+		cli = e.httpClient
+	}
+	if cli == nil {
+		cli = &http.Client{Timeout: 15 * time.Second}
 	}
 	startAt := time.Now()
 	schema := firstNonEmpty(site.Def.Schema, "NexusPhp")
 	siteName := firstNonEmpty(site.Runtime.Name, site.Def.Name, site.Def.Domain)
 	logFail := func(status int, reason string, err error) {
+		if quiet {
+			return
+		}
 		if l := e.getLogger(); l != nil {
 			attrs := []any{
 				"site", siteName,
@@ -241,7 +264,7 @@ func (e *UserDataEngine) FetchAndParse(ctx context.Context, site *ResolvedSite) 
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := e.httpClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		logFail(0, "网络请求异常", err)
 		return nil, err

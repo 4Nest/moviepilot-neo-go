@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,43 +18,51 @@ import (
 
 // ==================== DBSiteRepository ====================
 
-// DBSiteRepository 直连存量 site 与 siteuserdata 表，实现 chain.SiteRepository。
+// DBSiteRepository 直连存量 site 与 siteuserdata 表，实现 chain.SiteRepository 与 SiteAutoSyncRepository。
 type DBSiteRepository struct {
-	db          *db.DB
-	publicCache map[string]bool
+	db       *db.DB
+	regMu    sync.RWMutex
+	registry *indexer.BundleRegistry
+	writeMu  sync.Mutex
 }
 
-// NewDBSiteRepository 创建基于 internal/db 的站点仓库适配器（自动回填内置 bundle 的公开站标记）。
+// NewDBSiteRepository 创建基于 internal/db 的站点仓库适配器（按需加载内置 bundle，避免重复解包，动态感知热更公开站）。
 func NewDBSiteRepository(database *db.DB) *DBSiteRepository {
-	pubMap := make(map[string]bool)
-	if reg, err := indexer.NewBundleRegistry(""); err == nil {
-		for dom, def := range reg.GetIndexSites() {
-			if def.Public {
-				pubMap[indexer.NormalizeDomain(dom)] = true
-			}
-		}
-	}
 	return &DBSiteRepository{
-		db:          database,
-		publicCache: pubMap,
+		db: database,
 	}
 }
 
-// WithBundleRegistry 允许显式注入带热更覆盖的 BundleRegistry 以刷新公开站标记。
+// WithBundleRegistry 允许显式注入带热更覆盖的 BundleRegistry 以动态识别公开站与站点别名组。
 func (r *DBSiteRepository) WithBundleRegistry(reg *indexer.BundleRegistry) *DBSiteRepository {
 	if reg == nil {
 		return r
 	}
-	pubMap := make(map[string]bool)
-	for dom, def := range reg.GetIndexSites() {
-		if def.Public {
-			pubMap[indexer.NormalizeDomain(dom)] = true
-		}
-	}
-	r.publicCache = pubMap
+	r.regMu.Lock()
+	r.registry = reg
+	r.regMu.Unlock()
 	return r
 }
 
+func (r *DBSiteRepository) getRegistry() *indexer.BundleRegistry {
+	r.regMu.RLock()
+	reg := r.registry
+	r.regMu.RUnlock()
+	if reg != nil {
+		return reg
+	}
+	r.regMu.Lock()
+	defer r.regMu.Unlock()
+	if r.registry != nil {
+		return r.registry
+	}
+	if loaded, err := indexer.NewBundleRegistry(""); err == nil {
+		r.registry = loaded
+	}
+	return r.registry
+}
+
+// ListAllSites 返回全部站点配置（含停用站点），供 CookieCloud 同步判重与停用站凭据更新。
 func (r *DBSiteRepository) ListAllSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error) {
 	rows, err := r.db.ListSites(ctx)
 	if err != nil {
@@ -61,8 +70,7 @@ func (r *DBSiteRepository) ListAllSites(ctx context.Context) ([]indexer.RuntimeS
 	}
 	out := make([]indexer.RuntimeSiteConfig, 0, len(rows))
 	for _, row := range rows {
-		cfg := r.siteRowToRuntimeConfig(row)
-		out = append(out, cfg)
+		out = append(out, r.siteRowToRuntimeConfig(row))
 	}
 	return out, nil
 }
@@ -90,10 +98,15 @@ func (r *DBSiteRepository) siteRowToRuntimeConfig(row db.SiteRow) indexer.Runtim
 		IsActive:      row.IsActive,
 		Downloader:    row.Downloader,
 	}
-	if !cfg.Public && len(r.publicCache) > 0 {
-		norm := indexer.NormalizeDomain(firstNonEmptyStr(cfg.Domain, cfg.URL))
-		if r.publicCache[norm] {
-			cfg.Public = true
+	if !cfg.Public {
+		if reg := r.getRegistry(); reg != nil {
+			if def, ok := reg.MatchCatalogSite(firstNonEmptyStr(cfg.Domain, cfg.URL)); ok && def.Public {
+				cfg.Public = true
+			} else if cfg.URL != "" {
+				if def, ok := reg.MatchCatalogSite(cfg.URL); ok && def.Public {
+					cfg.Public = true
+				}
+			}
 		}
 	}
 	if cfg.Timeout <= 0 {
@@ -117,29 +130,84 @@ func (r *DBSiteRepository) ListActiveSites(ctx context.Context) ([]indexer.Runti
 	return out, nil
 }
 
+// CreateSiteFromCookieCloud 持锁查重后新增站点记录（防并发写重，并通过聚合 SQL 原子顺延优先级）。
 func (r *DBSiteRepository) CreateSiteFromCookieCloud(ctx context.Context, site indexer.RuntimeSiteConfig) (int64, error) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	newDom := indexer.NormalizeDomain(firstNonEmptyStr(site.Domain, site.URL))
+	newURLHost := indexer.NormalizeDomain(site.URL)
+	reg := r.getRegistry()
+	var newGroupKey string
+	if reg != nil {
+		if def, ok := reg.MatchCatalogSite(firstNonEmptyStr(newDom, newURLHost)); ok {
+			newGroupKey = indexer.CatalogGroupKey(def)
+		}
+	}
+
+	if existingRows, err := r.db.ListSites(ctx); err == nil {
+		for _, ex := range existingRows {
+			exDom := indexer.NormalizeDomain(firstNonEmptyStr(ex.Domain, ex.URL))
+			exURLHost := indexer.NormalizeDomain(ex.URL)
+			if newDom != "" && (exDom == newDom || exURLHost == newDom) {
+				return 0, fmt.Errorf("站点域名 %s 已存在", newDom)
+			}
+			if newURLHost != "" && (exDom == newURLHost || exURLHost == newURLHost) {
+				return 0, fmt.Errorf("站点域名 %s 已存在", newURLHost)
+			}
+			if newGroupKey != "" && reg != nil {
+				if exDef, ok := reg.MatchCatalogSite(firstNonEmptyStr(exDom, exURLHost)); ok && indexer.CatalogGroupKey(exDef) == newGroupKey {
+					return 0, fmt.Errorf("站点 %s（同站别名）已存在", firstNonEmptyStr(newDom, newURLHost))
+				}
+			}
+		}
+	}
+
 	pri := site.Pri
 	if pri <= 0 {
-		pri = 1
+		var nextPri int
+		if err := r.db.QueryRow(ctx, `SELECT COALESCE(MAX(pri), 0) + 1 FROM site`).Scan(&nextPri); err == nil && nextPri > 0 {
+			pri = nextPri
+		} else {
+			pri = 1
+		}
 	}
 	timeout := site.Timeout
 	if timeout <= 0 {
 		timeout = 15
+	}
+	proxyFlag := 0
+	if site.Proxy {
+		proxyFlag = 1
+	}
+	renderFlag := 0
+	if site.Render {
+		renderFlag = 1
 	}
 	pub := 0
 	if site.Public {
 		pub = 1
 	}
 	saved, err := r.db.UpsertSite(ctx, &db.SiteRow{
-		Name:     strings.TrimSpace(site.Name),
-		Domain:   indexer.NormalizeDomain(firstNonEmptyStr(site.Domain, site.URL)),
-		URL:      strings.TrimSpace(site.URL),
-		Pri:      pri,
-		Cookie:   site.Cookie,
-		UA:       site.UA,
-		Public:   pub,
-		Timeout:  timeout,
-		IsActive: true,
+		Name:          strings.TrimSpace(site.Name),
+		Domain:        firstNonEmptyStr(newDom, site.Domain),
+		URL:           strings.TrimSpace(site.URL),
+		Pri:           pri,
+		RSS:           site.RSS,
+		Cookie:        site.Cookie,
+		UA:            site.UA,
+		APIKey:        site.APIKey,
+		Token:         site.Token,
+		Proxy:         proxyFlag,
+		Filter:        site.Filter,
+		Render:        renderFlag,
+		Public:        pub,
+		LimitInterval: site.LimitInterval,
+		LimitCount:    site.LimitCount,
+		LimitSeconds:  site.LimitSeconds,
+		Timeout:       timeout,
+		IsActive:      site.IsActive,
+		Downloader:    site.Downloader,
 	})
 	if err != nil {
 		return 0, err
@@ -150,6 +218,17 @@ func (r *DBSiteRepository) CreateSiteFromCookieCloud(ctx context.Context, site i
 func (r *DBSiteRepository) UpdateSiteCredentials(ctx context.Context, siteID int64, cookie, ua string) error {
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
 	_, err := r.db.Exec(ctx, `UPDATE site SET cookie = ?, ua = ?, lst_mod_date = ? WHERE id = ?`, cookie, ua, nowStr, siteID)
+	return err
+}
+
+// UpdateSiteFromCookieCloud 更新已存在停用站点的 Cookie、UA 与代理标记（保留其停用状态与其余配置）。
+func (r *DBSiteRepository) UpdateSiteFromCookieCloud(ctx context.Context, siteID int64, cookie, ua string, proxy bool) error {
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	proxyFlag := 0
+	if proxy {
+		proxyFlag = 1
+	}
+	_, err := r.db.Exec(ctx, `UPDATE site SET cookie = ?, ua = ?, proxy = ?, lst_mod_date = ? WHERE id = ?`, cookie, ua, proxyFlag, nowStr, siteID)
 	return err
 }
 

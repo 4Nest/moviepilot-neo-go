@@ -18,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 var ignoredCookieNames = map[string]struct{}{
@@ -44,13 +46,15 @@ type CookieCloudDomainData struct {
 
 // CookieCloudSyncReport 汇总一次增量安全同步结果（严禁包含 Cookie 明文）。
 type CookieCloudSyncReport struct {
-	TotalDomains   int      `json:"total_domains"`
-	CreatedDomains []string `json:"created_domains,omitempty"`
-	UpdatedDomains []string `json:"updated_domains,omitempty"`
-	SkippedHealthy []string `json:"skipped_healthy,omitempty"`
-	PatchedCFOnly  []string `json:"patched_cf_only,omitempty"`
-	FailedDomains  []string `json:"failed_domains,omitempty"`
-	Error          string   `json:"error,omitempty"`
+	TotalDomains         int      `json:"total_domains"`
+	CreatedDomains       []string `json:"created_domains,omitempty"`
+	UpdatedDomains       []string `json:"updated_domains,omitempty"`
+	SkippedHealthy       []string `json:"skipped_healthy,omitempty"`
+	PatchedCFOnly        []string `json:"patched_cf_only,omitempty"`
+	SkippedBlacklisted   []string `json:"skipped_blacklisted,omitempty"`
+	SkippedUnauthDomains []string `json:"skipped_unauth_domains,omitempty"`
+	FailedDomains        []string `json:"failed_domains,omitempty"`
+	Error                string   `json:"error,omitempty"`
 }
 
 // CookieCloudClient 实现 CookieCloud AES-CBC 解密与「仅失活覆盖 + UA/cf_clearance 透传」同步策略。
@@ -133,16 +137,20 @@ func (c *CookieCloudClient) Download(ctx context.Context) (map[string]CookieClou
 		return nil, fmt.Errorf("解析 CookieCloud 明文 JSON 失败: %w", err)
 	}
 
-	globalUA := firstNonEmpty(env.UserAgent, env.UA)
+	globalUA := SanitizeHTTPHeaderValue(firstNonEmpty(env.UserAgent, env.UA))
 	if uaRaw, ok := payload["user_agent"]; ok {
 		var s string
-		if json.Unmarshal(uaRaw, &s) == nil && strings.TrimSpace(s) != "" {
-			globalUA = strings.TrimSpace(s)
+		if json.Unmarshal(uaRaw, &s) == nil {
+			if clean := SanitizeHTTPHeaderValue(s); clean != "" {
+				globalUA = clean
+			}
 		}
 	} else if uaRaw, ok := payload["ua"]; ok {
 		var s string
-		if json.Unmarshal(uaRaw, &s) == nil && strings.TrimSpace(s) != "" {
-			globalUA = strings.TrimSpace(s)
+		if json.Unmarshal(uaRaw, &s) == nil {
+			if clean := SanitizeHTTPHeaderValue(s); clean != "" {
+				globalUA = clean
+			}
 		}
 	}
 
@@ -154,44 +162,80 @@ func (c *CookieCloudClient) Download(ctx context.Context) (map[string]CookieClou
 		}
 	}
 
+	// 按字典序遍历 cookie_data 键，确保多组同域 Cookie 归并顺序 100% 确定
+	rawKeys := make([]string, 0, len(cookieMapRaw))
+	for k := range cookieMapRaw {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
 	domainItems := make(map[string][]ccCookieItem)
-	for _, rawList := range cookieMapRaw {
+	domainCF := make(map[string]string)
+	for _, rk := range rawKeys {
 		var items []ccCookieItem
-		if err := json.Unmarshal(rawList, &items); err != nil {
+		if err := json.Unmarshal(cookieMapRaw[rk], &items); err != nil {
 			continue
 		}
 		for _, item := range items {
-			d := NormalizeDomain(strings.TrimLeft(item.Domain, "."))
-			if d == "" || strings.TrimSpace(item.Name) == "" {
+			d := NormalizeDomain(item.Domain)
+			name := strings.TrimSpace(item.Name)
+			val := strings.TrimSpace(item.Value)
+			// 逐条校验非法控制字符与 Cookie 分隔符，仅丢弃脏条目而非清空整站 Cookie
+			if d == "" || name == "" || strings.ContainsAny(name, "=;") || !isValidHTTPHeaderValue(name) || !isValidHTTPHeaderValue(val) || strings.ContainsRune(val, ';') {
 				continue
 			}
-			if _, ignored := ignoredCookieNames[item.Name]; ignored {
+			if _, ignored := ignoredCookieNames[name]; ignored {
 				continue
 			}
-			domainItems[d] = append(domainItems[d], item)
+			if name == "cf_clearance" && val != "" {
+				if domainCF[d] == "" {
+					domainCF[d] = val
+				}
+			}
+			domainItems[d] = append(domainItems[d], ccCookieItem{Domain: d, Name: name, Value: val})
 		}
 	}
 
 	result := make(map[string]CookieCloudDomainData, len(domainItems))
 	for dom, items := range domainItems {
 		onlyCF := true
-		var cfVal string
-		parts := make([]string, 0, len(items))
-		seen := make(map[string]struct{}, len(items))
+		order := make([]string, 0, len(items)+1)
+		vals := make(map[string]string, len(items)+1)
 		for _, it := range items {
 			if it.Name != "cf_clearance" {
 				onlyCF = false
-			} else {
-				cfVal = it.Value
 			}
-			if _, dup := seen[it.Name]; dup {
+			if prev, dup := vals[it.Name]; dup {
+				// 已有非空值则保持先见优先；若先前为空值而后续有非空值则补齐
+				if prev == "" && it.Value != "" {
+					vals[it.Name] = it.Value
+				}
 				continue
 			}
-			seen[it.Name] = struct{}{}
-			parts = append(parts, it.Name+"="+it.Value)
+			order = append(order, it.Name)
+			vals[it.Name] = it.Value
 		}
-		if onlyCF || len(parts) == 0 {
+		if onlyCF || len(order) == 0 {
 			continue
+		}
+		cfVal := vals["cf_clearance"]
+		// 浏览器常将 cf_clearance 作用域挂在父域（如 .0ff.cc），而会话 Cookie 在子域（如 pt.0ff.cc）；
+		// 按 RFC 6265 继承最近父域的 cf_clearance，防止子域站丢失过盾凭据。
+		if cfVal == "" {
+			for _, parent := range parentDomains(dom) {
+				if pcf := domainCF[parent]; pcf != "" {
+					cfVal = pcf
+					if _, exists := vals["cf_clearance"]; !exists {
+						order = append(order, "cf_clearance")
+					}
+					vals["cf_clearance"] = cfVal
+					break
+				}
+			}
+		}
+		parts := make([]string, 0, len(order))
+		for _, name := range order {
+			parts = append(parts, name+"="+vals[name])
 		}
 		result[dom] = CookieCloudDomainData{
 			Domain:      dom,
@@ -246,40 +290,227 @@ func (c *CookieCloudClient) SyncOnlyWhenExpired(
 	return c.SyncWithAutoCreate(ctx, sites, checker, updater, nil)
 }
 
-// SyncWithAutoCreate 执行 CookieCloud 同步：先安全更新已有站点，再按可选 creator 对未建站的内置已知 PT 站点自动建站。
-func (c *CookieCloudClient) SyncWithAutoCreate(
+// MergeCookieCloudData 将同站多主机（如父域 .0ff.cc 与子域 pt.0ff.cc）的 Cookie 数据安全合并，
+// 同名 Cookie 以 override（更具体主机）优先，并保留 cf_clearance 与透传 UA。
+func MergeCookieCloudData(base, override CookieCloudDomainData) CookieCloudDomainData {
+	if strings.TrimSpace(base.Cookie) == "" {
+		return override
+	}
+	if strings.TrimSpace(override.Cookie) == "" {
+		return base
+	}
+	order := make([]string, 0, 16)
+	vals := make(map[string]string, 16)
+	parseInto := func(raw string) {
+		for _, part := range strings.Split(raw, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			idx := strings.IndexByte(part, '=')
+			if idx <= 0 {
+				continue
+			}
+			name := strings.TrimSpace(part[:idx])
+			val := strings.TrimSpace(part[idx+1:])
+			if name == "" {
+				continue
+			}
+			if _, exists := vals[name]; !exists {
+				order = append(order, name)
+			}
+			vals[name] = val
+		}
+	}
+	parseInto(base.Cookie)
+	parseInto(override.Cookie)
+
+	parts := make([]string, 0, len(order))
+	for _, name := range order {
+		parts = append(parts, name+"="+vals[name])
+	}
+	cfVal := firstNonEmpty(override.CFClearance, base.CFClearance)
+	if cfVal == "" {
+		cfVal = vals["cf_clearance"]
+	}
+	return CookieCloudDomainData{
+		Domain:      firstNonEmpty(override.Domain, base.Domain),
+		Cookie:      strings.Join(parts, "; "),
+		CFClearance: cfVal,
+		UserAgent:   firstNonEmpty(override.UserAgent, base.UserAgent),
+	}
+}
+
+// LookupCookieCloudForSite 从 CookieCloud 解密结果中为指定站点解析并合并匹配的 Cookie 数据：
+// 兼容二级根域、子域主机与同站多别名组合（如 0ff.cc + pt.0ff.cc、m-team.cc + m-team.io），
+// 同时通过 isOtherCatalogDomain 防止不同子站串用（如 u2.dmhy.org 与 dmhy.org）。
+func LookupCookieCloudForSite(
+	downloaded map[string]CookieCloudDomainData,
+	siteDomain, siteURL string,
+	catalogDef *SiteDefinition,
+	isOtherCatalogDomain func(ccDomain string) bool,
+	extraAliasHosts ...string,
+) (CookieCloudDomainData, bool) {
+	if len(downloaded) == 0 {
+		return CookieCloudDomainData{}, false
+	}
+	domHost := NormalizeDomain(siteDomain)
+	urlHost := NormalizeDomain(siteURL)
+	var catDom, catURLHost string
+	if catalogDef != nil {
+		catDom = NormalizeDomain(catalogDef.Domain)
+		catURLHost = NormalizeDomain(catalogDef.URL)
+	}
+
+	// 按从宽到窄顺序收集已命中的精确主机键，使新域/子域主机 Cookie 覆盖旧别名/父域同名 Cookie
+	candidateKeys := make([]string, 0, 8+len(extraAliasHosts))
+	seenKey := make(map[string]struct{}, 8+len(extraAliasHosts))
+	addKey := func(k string) {
+		k = NormalizeDomain(k)
+		if k == "" {
+			return
+		}
+		if _, ok := seenKey[k]; ok {
+			return
+		}
+		seenKey[k] = struct{}{}
+		candidateKeys = append(candidateKeys, k)
+	}
+	for _, alias := range extraAliasHosts {
+		normAlias := NormalizeDomain(alias)
+		if normAlias != "" && normAlias != catURLHost && normAlias != urlHost {
+			addKey(normAlias)
+		}
+	}
+	addKey(domHost)
+	addKey(catDom)
+	for _, alias := range extraAliasHosts {
+		normAlias := NormalizeDomain(alias)
+		if normAlias != "" && catURLHost != "" && strings.HasSuffix(catURLHost, "."+normAlias) {
+			candidateKeys = append(candidateKeys, normAlias)
+		}
+	}
+	addKey(catURLHost)
+	addKey(urlHost)
+
+	var merged CookieCloudDomainData
+	found := false
+	for _, k := range candidateKeys {
+		if data, ok := downloaded[k]; ok {
+			if !found {
+				merged = data
+				found = true
+			} else {
+				merged = MergeCookieCloudData(merged, data)
+			}
+		}
+	}
+	if found {
+		return merged, true
+	}
+
+	// 回退 1：站点或目录 URL 为子域主机（如 pt.0ff.cc / xp.m-team.io）而 CookieCloud 仅存父域（0ff.cc / m-team.io）
+	for _, host := range []string{urlHost, catURLHost, domHost} {
+		for _, parent := range parentDomains(host) {
+			if isOtherCatalogDomain != nil && isOtherCatalogDomain(parent) {
+				continue
+			}
+			if data, ok := downloaded[parent]; ok {
+				return data, true
+			}
+		}
+	}
+
+	// 回退 2：站点按二级根域登记（如 0ff.cc）而 CookieCloud 仅存子域（如 pt.0ff.cc）
+	rootCandidates := make([]string, 0, 2+len(extraAliasHosts))
+	seenRoot := make(map[string]struct{}, 4)
+	addRoot := func(r string) {
+		r = NormalizeDomain(r)
+		if r == "" {
+			return
+		}
+		if _, ok := seenRoot[r]; ok {
+			return
+		}
+		seenRoot[r] = struct{}{}
+		rootCandidates = append(rootCandidates, r)
+	}
+	addRoot(domHost)
+	addRoot(catDom)
+	for _, alias := range extraAliasHosts {
+		addRoot(alias)
+	}
+	var subMatches []string
+	for ccDom := range downloaded {
+		if isOtherCatalogDomain != nil && isOtherCatalogDomain(ccDom) {
+			continue
+		}
+		for _, root := range rootCandidates {
+			if strings.HasSuffix(ccDom, "."+root) {
+				subMatches = append(subMatches, ccDom)
+				break
+			}
+		}
+	}
+	if len(subMatches) > 0 {
+		sort.Strings(subMatches)
+		for _, k := range subMatches {
+			if !found {
+				merged = downloaded[k]
+				found = true
+			} else {
+				merged = MergeCookieCloudData(merged, downloaded[k])
+			}
+		}
+		return merged, true
+	}
+	return CookieCloudDomainData{}, false
+}
+
+// CookieCloudSiteMatcher 为指定站点从已下载的 CookieCloud 数据中查找对应域名凭据。
+type CookieCloudSiteMatcher func(downloaded map[string]CookieCloudDomainData, site RuntimeSiteConfig) (CookieCloudDomainData, bool)
+
+// SyncDownloadedSites 使用已下载解密的 CookieCloud 数据，对已有站点执行「仅失活覆盖 + UA/cf_clearance 增量补全」。
+func SyncDownloadedSites(
 	ctx context.Context,
+	downloaded map[string]CookieCloudDomainData,
 	sites []RuntimeSiteConfig,
 	checker SiteLivenessChecker,
 	updater SiteCredentialUpdater,
-	creator SiteAutoCreator,
-) (CookieCloudSyncReport, error) {
-	downloaded, err := c.Download(ctx)
-	if err != nil {
-		return CookieCloudSyncReport{Error: err.Error()}, err
-	}
-
+	matcher CookieCloudSiteMatcher,
+) CookieCloudSyncReport {
 	report := CookieCloudSyncReport{TotalDomains: len(downloaded)}
-	handledDomains := make(map[string]struct{}, len(sites))
 	for _, site := range sites {
-		dom := NormalizeDomain(firstNonEmpty(site.Domain, site.URL))
-		if dom != "" {
-			handledDomains[dom] = struct{}{}
-		}
 		if site.Public {
 			continue
 		}
-		ccData, ok := downloaded[dom]
+		dom := NormalizeDomain(firstNonEmpty(site.Domain, site.URL))
+		var (
+			ccData CookieCloudDomainData
+			ok     bool
+		)
+		if matcher != nil {
+			ccData, ok = matcher(downloaded, site)
+		} else {
+			ccData, ok = LookupCookieCloudForSite(downloaded, site.Domain, site.URL, nil, nil)
+		}
 		if !ok {
+			continue
+		}
+
+		cleanCookie := SanitizeCookieHeader(ccData.Cookie)
+		cleanCF := SanitizeHTTPHeaderValue(ccData.CFClearance)
+		cleanUA := SanitizeHTTPHeaderValue(ccData.UserAgent)
+		if cleanCookie == "" {
 			continue
 		}
 
 		// 若站点已有 Cookie 且测活仍健康，严禁盲目覆盖；仅在缺少 cf_clearance 或 UA 时无痛补全
 		if strings.TrimSpace(site.Cookie) != "" && checker != nil && checker(ctx, site) {
-			patchedCookie := mergeCFClearance(site.Cookie, ccData.CFClearance)
+			patchedCookie := mergeCFClearance(site.Cookie, cleanCF)
 			patchedUA := site.UA
-			if strings.TrimSpace(patchedUA) == "" && ccData.UserAgent != "" {
-				patchedUA = ccData.UserAgent
+			if strings.TrimSpace(patchedUA) == "" && cleanUA != "" {
+				patchedUA = cleanUA
 			}
 			if patchedCookie != site.Cookie || patchedUA != site.UA {
 				if updater != nil {
@@ -296,15 +527,38 @@ func (c *CookieCloudClient) SyncWithAutoCreate(
 		}
 
 		// 现有站点为空或测活失效 -> 覆盖同步新 Cookie + 透传 UA
-		newUA := firstNonEmpty(ccData.UserAgent, site.UA)
+		newUA := firstNonEmpty(cleanUA, SanitizeHTTPHeaderValue(site.UA))
 		if updater != nil {
-			if uerr := updater(ctx, site.ID, ccData.Cookie, newUA); uerr != nil {
+			if uerr := updater(ctx, site.ID, cleanCookie, newUA); uerr != nil {
 				report.FailedDomains = append(report.FailedDomains, dom)
 				continue
 			}
 		}
 		report.UpdatedDomains = append(report.UpdatedDomains, dom)
 	}
+	return report
+}
+
+// SyncWithAutoCreate 执行 CookieCloud 同步：先安全更新已有站点，再按可选 creator 对未建站的内置已知 PT 站点自动建站。
+func (c *CookieCloudClient) SyncWithAutoCreate(
+	ctx context.Context,
+	sites []RuntimeSiteConfig,
+	checker SiteLivenessChecker,
+	updater SiteCredentialUpdater,
+	creator SiteAutoCreator,
+) (CookieCloudSyncReport, error) {
+	downloaded, err := c.Download(ctx)
+	if err != nil {
+		return CookieCloudSyncReport{Error: err.Error()}, err
+	}
+
+	handledDomains := make(map[string]struct{}, len(sites))
+	for _, site := range sites {
+		if dom := NormalizeDomain(firstNonEmpty(site.Domain, site.URL)); dom != "" {
+			handledDomains[dom] = struct{}{}
+		}
+	}
+	report := SyncDownloadedSites(ctx, downloaded, sites, checker, updater, nil)
 
 	if creator != nil && len(downloaded) > 0 {
 		domains := make([]string, 0, len(downloaded))
@@ -317,7 +571,7 @@ func (c *CookieCloudClient) SyncWithAutoCreate(
 		sort.Strings(domains)
 		for _, dom := range domains {
 			ccData := downloaded[dom]
-			if strings.TrimSpace(ccData.Cookie) == "" {
+			if SanitizeCookieHeader(ccData.Cookie) == "" {
 				continue
 			}
 			created, cerr := creator(ctx, dom, ccData)
@@ -331,6 +585,216 @@ func (c *CookieCloudClient) SyncWithAutoCreate(
 		}
 	}
 	return report, nil
+}
+
+// SiteLoginState 描述对站点 HTML 页面执行登录态检测后的三态判定结果。
+type SiteLoginState int
+
+const (
+	// SiteLoginUnknown 表示既未发现明确密码登录框，也未发现已登录标记（例如 SPA 外壳或未知页面）。
+	SiteLoginUnknown SiteLoginState = iota
+	// SiteLoginLoggedIn 表示页面无密码框且命中明确已登录特征（logout/mybonus/usercp/userdetails/data-uploader-stats 等）。
+	SiteLoginLoggedIn
+	// SiteLoginFormDetected 表示页面包含明确密码输入框（<input type="password">），可直接判定未登录。
+	SiteLoginFormDetected
+)
+
+// DetectSiteLoginStateHTML 通过 DOM 解析判定站点 HTML 登录态，明确区分已登录、密码登录页与未知页面。
+func DetectSiteLoginStateHTML(htmlBody string) SiteLoginState {
+	if strings.TrimSpace(htmlBody) == "" {
+		return SiteLoginUnknown
+	}
+	doc, err := html.Parse(strings.NewReader(htmlBody))
+	if err != nil || doc == nil {
+		return SiteLoginUnknown
+	}
+	hasPasswordInput := false
+	hasLoggedInMarker := false
+
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if hasPasswordInput {
+			return
+		}
+		if n.Type == html.ElementNode {
+			tag := strings.ToLower(n.Data)
+			switch tag {
+			case "input":
+				if strings.EqualFold(strings.TrimSpace(getHTMLAttr(n, "type")), "password") {
+					hasPasswordInput = true
+					return
+				}
+			case "a":
+				href := strings.ToLower(getHTMLAttr(n, "href"))
+				dataURL := strings.ToLower(getHTMLAttr(n, "data-url"))
+				onclick := strings.ToLower(getHTMLAttr(n, "onclick"))
+				layOn := strings.ToLower(getHTMLAttr(n, "lay-on"))
+				idAttr := strings.ToLower(strings.TrimSpace(getHTMLAttr(n, "id")))
+				if strings.Contains(href, "logout") ||
+					strings.Contains(href, "mybonus") ||
+					strings.Contains(href, "usercp") ||
+					strings.Contains(href, "userdetails.php?id=") ||
+					strings.Contains(dataURL, "logout") ||
+					strings.Contains(onclick, "logout") ||
+					strings.Contains(layOn, "logout") ||
+					idAttr == "myitem" {
+					hasLoggedInMarker = true
+				}
+			case "form":
+				action := strings.ToLower(getHTMLAttr(n, "action"))
+				if strings.Contains(action, "logout") {
+					hasLoggedInMarker = true
+				}
+			case "div":
+				cls := strings.ToLower(getHTMLAttr(n, "class"))
+				for _, tok := range strings.Fields(cls) {
+					if tok == "user-info-side" {
+						hasLoggedInMarker = true
+						break
+					}
+				}
+			}
+			if !hasLoggedInMarker && getHTMLAttr(n, "data-uploader-stats") != "" {
+				hasLoggedInMarker = true
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+			if hasPasswordInput {
+				return
+			}
+		}
+	}
+	walk(doc)
+	if hasPasswordInput {
+		return SiteLoginFormDetected
+	}
+	if hasLoggedInMarker {
+		return SiteLoginLoggedIn
+	}
+	return SiteLoginUnknown
+}
+
+// IsSiteLoggedInHTML 通过 DOM 解析判断站点 HTML 页面是否处于已登录状态（对齐旧版 SiteUtils.is_logged_in 并兼容新版 NexusPHP 用户栏）。
+func IsSiteLoggedInHTML(htmlBody string) bool {
+	return DetectSiteLoginStateHTML(htmlBody) == SiteLoginLoggedIn
+}
+
+func getHTMLAttr(n *html.Node, name string) string {
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, name) {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+// IsUnderChallengeHTML 判断站点响应是否命中 Cloudflare / DDoS-Guard 人机验证拦截页（支持 DOM title 文本与常见质询选择器）。
+func IsUnderChallengeHTML(statusCode int, headers http.Header, htmlBody string) bool {
+	if IsCloudflareChallenge(statusCode, headers, htmlBody) {
+		return true
+	}
+	if strings.TrimSpace(htmlBody) == "" {
+		return false
+	}
+	lower := strings.ToLower(htmlBody)
+	if strings.Contains(lower, "cf-browser-verification") ||
+		strings.Contains(lower, "_cf_chl_opt") {
+		return true
+	}
+	doc, err := html.Parse(strings.NewReader(htmlBody))
+	if err != nil || doc == nil {
+		return false
+	}
+	challenged := false
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if challenged {
+			return
+		}
+		if n.Type == html.ElementNode {
+			tag := strings.ToLower(n.Data)
+			if tag == "title" {
+				var b strings.Builder
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					if c.Type == html.TextNode {
+						b.WriteString(c.Data)
+					}
+				}
+				title := strings.ToLower(strings.TrimSpace(b.String()))
+				if title == "just a moment..." || title == "请稍候…" || title == "请稍候..." || title == "ddos-guard" {
+					challenged = true
+					return
+				}
+			}
+			idAttr := strings.ToLower(strings.TrimSpace(getHTMLAttr(n, "id")))
+			switch idAttr {
+			case "cf-challenge-running", "cf-please-wait", "challenge-spinner", "trk_jschal_js", "js_info":
+				challenged = true
+				return
+			}
+			cls := strings.ToLower(getHTMLAttr(n, "class"))
+			for _, tok := range strings.Fields(cls) {
+				if tok == "ray_id" || tok == "attack-box" {
+					challenged = true
+					return
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+			if challenged {
+				return
+			}
+		}
+	}
+	walk(doc)
+	return challenged
+}
+
+func isValidHTTPHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeHTTPHeaderValue 清理 HTTP 请求头值中的首尾空白并拦截非法控制字符（防 CR/LF 注入与非法请求头错误）。
+func SanitizeHTTPHeaderValue(val string) string {
+	s := strings.TrimSpace(val)
+	if s == "" || !isValidHTTPHeaderValue(s) {
+		return ""
+	}
+	return s
+}
+
+// SanitizeCookieHeader 逐段清洗 Cookie 串，仅丢弃含非法控制字符或格式损坏的片段，保留有效键值对。
+func SanitizeCookieHeader(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ";")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		idx := strings.IndexByte(p, '=')
+		if idx <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(p[:idx])
+		val := strings.TrimSpace(p[idx+1:])
+		if name == "" || !isValidHTTPHeaderValue(name) || !isValidHTTPHeaderValue(val) {
+			continue
+		}
+		out = append(out, name+"="+val)
+	}
+	return strings.Join(out, "; ")
 }
 
 func mergeCFClearance(existingCookie, cfClearance string) string {
