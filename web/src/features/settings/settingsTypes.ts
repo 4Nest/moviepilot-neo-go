@@ -28,11 +28,17 @@ export interface DownloaderConf {
 
 export type MediaServerType = 'emby' | 'jellyfin' | 'plex' | 'ugreen' | 'custom'
 
+export interface MediaServerPathMapping {
+  local_prefix: string
+  remote_prefix: string
+}
+
 export interface MediaServerConf {
   name: string
   type: MediaServerType | string
   enabled?: boolean
   sync_libraries?: string[]
+  path_mappings?: Array<MediaServerPathMapping | [string, string] | string> | Record<string, string> | string
   config: {
     host?: string
     play_host?: string
@@ -43,6 +49,7 @@ export interface MediaServerConf {
     mode?: 'auto' | 'internal' | 'media_service' | string
     scan_mode?: 'new_and_modified' | 'supplement_missing' | 'full_override' | string
     verify_ssl?: boolean
+    path_mappings?: Array<MediaServerPathMapping | [string, string] | string> | Record<string, string> | string
     [key: string]: any
   }
   [key: string]: any

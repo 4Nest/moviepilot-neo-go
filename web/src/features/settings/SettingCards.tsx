@@ -592,6 +592,14 @@ export function MediaServerCard({
   const enabled = server.enabled !== false
   const host = server.config?.host?.trim()
   const hasSecret = Boolean(server.config?.apikey || server.config?.token || server.config?.password)
+  const rawMappings = server.config?.path_mappings ?? server.path_mappings
+  const mappingCount = Array.isArray(rawMappings)
+    ? rawMappings.length
+    : rawMappings && typeof rawMappings === 'object'
+      ? Object.keys(rawMappings).length
+      : typeof rawMappings === 'string' && rawMappings.trim()
+        ? rawMappings.trim().split(/\r?\n/).filter(Boolean).length
+        : 0
 
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
@@ -642,6 +650,12 @@ export function MediaServerCard({
             <span className="shrink-0">{meta.label}</span>
             <span aria-hidden="true">·</span>
             <span>{!enabled ? '未启用' : host ? '已启用' : '待配置'}</span>
+            {mappingCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{mappingCount} 条路径映射</span>
+              </>
+            )}
             {hasSecret && <Lock className="h-3 w-3 shrink-0 opacity-75" aria-label="已配置 API Key" />}
           </div>
         </div>

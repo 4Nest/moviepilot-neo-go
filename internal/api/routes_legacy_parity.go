@@ -3016,26 +3016,37 @@ func (s *Server) loadSiteIconFromDB(ctx context.Context, domainStr string) *cach
 	if b64 == "" {
 		return nil
 	}
-	ct := "image/png"
+	headerCT := ""
 	rawB64 := b64
 	if strings.HasPrefix(b64, "data:") {
 		if idx := strings.Index(b64, ";base64,"); idx > 5 {
-			ct = b64[5:idx]
+			headerCT = b64[5:idx]
 			rawB64 = b64[idx+8:]
 		}
 	}
+	rawB64 = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, rawB64)
 	decoded, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(rawB64)
+	}
 	if err != nil || len(decoded) == 0 {
 		return nil
 	}
-	if !strings.HasPrefix(b64, "data:") {
-		ct = detectIconContentType(decoded, ct)
-		b64 = "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(decoded)
+	// 始终按真实魔数重新探测与规范化 MIME（修复存量 siteicon 统一写死 data:image/ico;base64 的历史遗留，同时过滤 HTML/SVG 脏载荷）
+	ct := detectIconContentType(decoded, headerCT)
+	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
+		return nil
 	}
+	canonicalURI := "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(decoded)
 	return &cachedSiteIcon{
 		Data:        decoded,
 		ContentType: ct,
-		DataURI:     b64,
+		DataURI:     canonicalURI,
 		Fallback:    false,
 	}
 }
@@ -3104,6 +3115,10 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 }
 
 func detectIconContentType(data []byte, headerCT string) string {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return ""
+	}
 	// 优先通过魔数校验真实图片类型
 	switch {
 	case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
@@ -3116,10 +3131,21 @@ func detectIconContentType(data []byte, headerCT string) string {
 		return "image/gif"
 	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
 		return "image/webp"
-	case bytes.Contains(bytes.ToLower(bytes.TrimSpace(data[:min(256, len(data))])), []byte("<svg")):
+	case len(data) >= 2 && data[0] == 'B' && data[1] == 'M':
+		return "image/bmp"
+	case bytes.Contains(bytes.ToLower(trimmed[:min(256, len(trimmed))]), []byte("<svg")):
 		return "image/svg+xml"
 	}
+	// 拦截 HTML 错误页 / 防火墙拦截页，避免被非标准 headerCT 放行
+	prefixLow := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
+	if strings.HasPrefix(prefixLow, "<!doctype") || strings.HasPrefix(prefixLow, "<html") || strings.HasPrefix(prefixLow, "<?xml") {
+		return ""
+	}
 	low := strings.ToLower(strings.TrimSpace(strings.Split(headerCT, ";")[0]))
+	switch low {
+	case "image/ico", "image/icon", "image/vnd.microsoft.icon":
+		return "image/x-icon"
+	}
 	if strings.HasPrefix(low, "image/") {
 		return low
 	}

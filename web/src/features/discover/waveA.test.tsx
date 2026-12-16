@@ -1275,4 +1275,59 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       slot.remove()
     }
   })
+
+  it('CacheManagerModal 展示 otter/v2 引擎、全桶聚合命中率、字节权重占用并支持 mediaproxy / cloud115 分区清理', async () => {
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'system/cache/stats') {
+        return {
+          success: true,
+          data: {
+            engine: 'otter/v2 (W-TinyLFU)',
+            size: 2,
+            capacity: 4096,
+            hits: 0,
+            misses: 2,
+            hit_rate: 0,
+            last_search_count: 15,
+            calendar_count: 36,
+            buckets: [
+              { name: 'core', label: '通用业务缓存', backend: 'otter_wtinylfu', size: 2, capacity: 4096, weighted: false, hits: 0, misses: 2, evictions: 0, hit_rate: 0 },
+              { name: 'metadata:detail', label: '聚合详情缓存', backend: 'otter_wtinylfu', size: 40, capacity: 2048, weighted: false, hits: 60, misses: 40, evictions: 1, hit_rate: 0.6 },
+              { name: 'mediaproxy:edge', label: 'Neo-Warp 边缘缓存', backend: 'otter_wtinylfu', size: 8, capacity: 134217728, weighted: true, used_bytes: 10485760, hits: 40, misses: 10, evictions: 2, hit_rate: 0.8 },
+            ],
+          },
+        }
+      }
+      return []
+    })
+    mockedDelete.mockResolvedValue({ success: true, data: { removed: 8, prefix: 'mediaproxy' } })
+
+    const r = render(
+      <QueryClientProvider client={createClient()}>
+        <CacheManagerModal open onOpenChange={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('otter/v2 (W-TinyLFU)')).toBeInTheDocument()
+    // 聚合条目: 2 + 40 + 8 = 50；非权重容量: 4096 + 2048 = 6144
+    expect(screen.getByText('50 / 6144')).toBeInTheDocument()
+    // 聚合命中率: (0 + 60 + 40) / (2 + 100 + 50) = 100 / 152 = 65.8%
+    expect(screen.getByText('65.8%')).toBeInTheDocument()
+    expect(screen.getByText('100 / 52')).toBeInTheDocument()
+    expect(screen.getByText('边缘占用 10.0 MB / 128.0 MB')).toBeInTheDocument()
+    expect(screen.getByText('聚合详情缓存')).toBeInTheDocument()
+    expect(screen.getByText('10.0 MB / 128.0 MB (8 项)')).toBeInTheDocument()
+    expect(screen.getByText('Neo-Warp 302 与边缘缓存')).toBeInTheDocument()
+    expect(screen.getByText('115 上传哈希缓存')).toBeInTheDocument()
+
+    // 触发 mediaproxy（索引 5）二次确认清理
+    const clearBtns = screen.getAllByRole('button', { name: /^清理$/ })
+    expect(clearBtns).toHaveLength(7)
+    fireEvent.click(clearBtns[5])
+    fireEvent.click(await screen.findByRole('button', { name: /确认清理/ }))
+    await waitFor(() => {
+      expect(mockedDelete).toHaveBeenCalledWith('system/cache/clear', { params: { prefix: 'mediaproxy' } })
+    })
+    r.unmount()
+  })
 })

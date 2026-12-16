@@ -341,7 +341,22 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
 
 /* ==================== 2. 缓存管理弹窗 ==================== */
 
+interface CacheBucketStats {
+  name: string
+  label?: string
+  backend?: string
+  size?: number
+  capacity?: number
+  weighted?: boolean
+  used_bytes?: number
+  hits?: number
+  misses?: number
+  evictions?: number
+  hit_rate?: number
+}
+
 interface CacheStatsPayload {
+  engine?: string
   size?: number
   capacity?: number
   hits?: number
@@ -351,6 +366,7 @@ interface CacheStatsPayload {
   last_search_count?: number
   calendar_cached?: boolean
   calendar_count?: number
+  buckets?: CacheBucketStats[]
   scopes?: Array<{ id: string; label: string; count?: number }>
   prefixes?: Array<{ id: string; label: string; prefix?: string }>
 }
@@ -358,10 +374,38 @@ interface CacheStatsPayload {
 const DEFAULT_CACHE_SCOPES = [
   { id: 'all', label: '全部缓存', desc: '清空所有内存缓存、识别缓存、搜索结果与日历缓存' },
   { id: 'search', label: '搜索缓存', desc: '清理最近一次站点搜索与检索索引缓存' },
-  { id: 'recognize', label: '识别与海报缓存', desc: '清理 NeoLex/TMDB 媒体识别与海报元数据缓存' },
+  { id: 'recognize', label: '识别与海报缓存', desc: '清理 NeoLex / TMDB / 豆瓣 媒体识别、聚合详情与海报缓存' },
   { id: 'calendar', label: '日历与剧集组分季缓存', desc: '清理剧集播出日历、单季与剧集组分季缓存' },
-  { id: 'icon', label: '站点图标缓存', desc: '清理站点 Favicon 代理缓存' },
+  { id: 'site_icon', label: '站点图标缓存', desc: '清理站点 Favicon 代理缓存' },
+  { id: 'mediaproxy', label: 'Neo-Warp 302 与边缘缓存', desc: '清理 302 直链签名与边缘分块内存缓存' },
+  { id: 'cloud115', label: '115 上传哈希缓存', desc: '仅清理可重建的秒传哈希缓存，保留进行中的断点续传记录' },
 ] as const
+
+function formatCacheBytes(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`
+}
+
+function formatHitRate(raw?: number): string {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return '0.0%'
+  const pct = raw <= 1 ? raw * 100 : raw
+  return `${pct.toFixed(1)}%`
+}
+
+function formatBucketBackend(backend?: string): string {
+  if (!backend) return ''
+  const low = backend.toLowerCase()
+  if (low.includes('otter')) return 'W-TinyLFU'
+  if (low === 'memory') return '内存'
+  return backend
+}
 
 /**
  * 顶栏快捷工具：缓存管理弹窗
@@ -402,24 +446,69 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
   })
 
   const stats = statsQ.data
-  const hitRatePct = useMemo(() => {
-    const raw = stats?.hit_rate
-    if (typeof raw !== 'number' || !Number.isFinite(raw)) return '0.0%'
-    const pct = raw <= 1 ? raw * 100 : raw
-    return `${pct.toFixed(1)}%`
-  }, [stats?.hit_rate])
+  const buckets = useMemo(
+    () => (Array.isArray(stats?.buckets) ? stats.buckets.filter(Boolean) : []),
+    [stats?.buckets],
+  )
+
+  const summary = useMemo(() => {
+    if (buckets.length > 0) {
+      let totalSize = 0
+      let entryCapacity = 0
+      let totalHits = 0
+      let totalMisses = 0
+      let totalEvictions = 0
+      let weightedUsedBytes = 0
+      let weightedCapacityBytes = 0
+      for (const b of buckets) {
+        totalSize += b.size ?? 0
+        totalHits += b.hits ?? 0
+        totalMisses += b.misses ?? 0
+        totalEvictions += b.evictions ?? 0
+        if (b.weighted) {
+          weightedUsedBytes += b.used_bytes ?? 0
+          weightedCapacityBytes += b.capacity ?? 0
+        } else {
+          entryCapacity += b.capacity ?? 0
+        }
+      }
+      const totalReqs = totalHits + totalMisses
+      const hitRate = totalReqs > 0 ? totalHits / totalReqs : 0
+      return {
+        size: totalSize,
+        capacity: entryCapacity,
+        hits: totalHits,
+        misses: totalMisses,
+        evictions: totalEvictions,
+        hitRatePct: formatHitRate(hitRate),
+        weightedUsedBytes,
+        weightedCapacityBytes,
+      }
+    }
+    return {
+      size: stats?.size ?? 0,
+      capacity: stats?.capacity ?? 0,
+      hits: stats?.hits ?? 0,
+      misses: stats?.misses ?? 0,
+      evictions: stats?.evictions ?? 0,
+      hitRatePct: formatHitRate(stats?.hit_rate),
+      weightedUsedBytes: 0,
+      weightedCapacityBytes: 0,
+    }
+  }, [buckets, stats?.capacity, stats?.evictions, stats?.hit_rate, stats?.hits, stats?.misses, stats?.size])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="md">
+      <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
+          <DialogTitle className="flex items-center gap-2 flex-wrap">
             <Database className="h-4 w-4 text-[var(--accent-text)]" />
-            缓存管理
+            <span>缓存管理</span>
+            {stats?.engine && <Badge tone="accent">{stats.engine}</Badge>}
           </DialogTitle>
-          <DialogDescription>查看实时内存缓存命中率并按分区安全清理</DialogDescription>
+          <DialogDescription>查看实时内存缓存分桶命中率并按分区安全清理</DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-4 max-h-[66vh]">
+        <DialogBody className="space-y-4 max-h-[68vh]">
           {statsQ.isLoading ? (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               {Array.from({ length: 4 }).map((_, i) => (
@@ -431,17 +520,22 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
               {[
                 {
                   label: '缓存条目',
-                  value: `${stats?.size ?? 0}${stats?.capacity ? ` / ${stats.capacity}` : ''}`,
+                  value: `${summary.size}${summary.capacity ? ` / ${summary.capacity}` : ''}`,
+                  sub:
+                    summary.weightedCapacityBytes > 0
+                      ? `边缘占用 ${formatCacheBytes(summary.weightedUsedBytes)} / ${formatCacheBytes(summary.weightedCapacityBytes)}`
+                      : undefined,
                   tone: 'text-[var(--fg-primary)]',
                 },
                 {
-                  label: '命中率',
-                  value: hitRatePct,
+                  label: '综合命中率',
+                  value: summary.hitRatePct,
+                  sub: summary.evictions > 0 ? `已驱逐 ${summary.evictions} 项` : undefined,
                   tone: 'text-[var(--status-ok)]',
                 },
                 {
                   label: '命中 / 未命中',
-                  value: `${stats?.hits ?? 0} / ${stats?.misses ?? 0}`,
+                  value: `${summary.hits} / ${summary.misses}`,
                   tone: 'text-[var(--accent-text)]',
                 },
                 {
@@ -455,56 +549,118 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                   <div className={cn('text-[16px] font-semibold tabular-nums truncate', card.tone)}>
                     {card.value}
                   </div>
+                  {card.sub && <div className="text-[10.5px] text-[var(--fg-muted)] tabular-nums truncate">{card.sub}</div>}
                 </Well>
               ))}
             </div>
           )}
 
+          {/* 分桶运行明细 */}
+          {!statsQ.isLoading && buckets.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 px-0.5">
+                <span className="text-[12px] font-semibold text-[var(--fg-secondary)]">分桶运行明细</span>
+                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">{buckets.length} 个缓存桶</span>
+              </div>
+              <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
+                {buckets.map(bucket => {
+                  const bHits = bucket.hits ?? 0
+                  const bMisses = bucket.misses ?? 0
+                  const bTotal = bHits + bMisses
+                  const bHitRate = typeof bucket.hit_rate === 'number' ? bucket.hit_rate : bTotal > 0 ? bHits / bTotal : 0
+                  const bHitPct = formatHitRate(bHitRate)
+                  const backendTag = formatBucketBackend(bucket.backend)
+                  const occupancy = bucket.weighted
+                    ? `${formatCacheBytes(bucket.used_bytes)} / ${formatCacheBytes(bucket.capacity)} (${bucket.size ?? 0} 项)`
+                    : `${bucket.size ?? 0}${bucket.capacity ? ` / ${bucket.capacity}` : ''}`
+                  return (
+                    <div
+                      key={bucket.name}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
+                    >
+                      <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                        <span className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">
+                          {bucket.label || bucket.name}
+                        </span>
+                        <span className="text-[11px] font-mono text-[var(--fg-muted)] truncate">{bucket.name}</span>
+                        {backendTag && <Badge tone="neutral">{backendTag}</Badge>}
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0 text-[11.5px] tabular-nums">
+                        <span className="text-[var(--fg-secondary)]" title="当前条目 / 容量">
+                          {occupancy}
+                        </span>
+                        <span
+                          className={cn(
+                            'font-semibold min-w-[44px] text-right',
+                            bTotal === 0
+                              ? 'text-[var(--fg-muted)]'
+                              : bHitRate >= 0.5 || bHitRate >= 50
+                                ? 'text-[var(--status-ok)]'
+                                : 'text-[var(--fg-secondary)]',
+                          )}
+                          title={`命中 ${bHits} / 未命中 ${bMisses}${bucket.evictions ? ` / 驱逐 ${bucket.evictions}` : ''}`}
+                        >
+                          {bHitPct}
+                        </span>
+                        <span className="text-[11px] text-[var(--fg-muted)] min-w-[54px] text-right">
+                          {bHits}/{bMisses}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {/* 分区清理列表 */}
-          <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
-            {DEFAULT_CACHE_SCOPES.map(scope => {
-              const isDanger = scope.id === 'all'
-              const isConfirming = confirmScope?.id === scope.id
-              return (
-                <div key={scope.id} className="px-3.5 py-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-[var(--fg-primary)]">{scope.label}</div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">{scope.desc}</div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {isConfirming ? (
-                      <>
+          <div className="space-y-1.5">
+            <div className="px-0.5 text-[12px] font-semibold text-[var(--fg-secondary)]">按分区清理</div>
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
+              {DEFAULT_CACHE_SCOPES.map(scope => {
+                const isDanger = scope.id === 'all'
+                const isConfirming = confirmScope?.id === scope.id
+                return (
+                  <div key={scope.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[var(--fg-primary)]">{scope.label}</div>
+                      <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">{scope.desc}</div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isConfirming ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={clearMut.isPending}
+                            onClick={() => setConfirmScope(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            loading={clearMut.isPending}
+                            onClick={() => clearMut.mutate(scope.id)}
+                          >
+                            确认清理
+                          </Button>
+                        </>
+                      ) : (
                         <Button
                           size="xs"
-                          variant="ghost"
-                          disabled={clearMut.isPending}
-                          onClick={() => setConfirmScope(null)}
+                          variant={isDanger ? 'danger' : 'secondary'}
+                          onClick={() => setConfirmScope({ id: scope.id, label: scope.label })}
                         >
-                          取消
+                          <Trash2 className="h-3 w-3" />
+                          清理
                         </Button>
-                        <Button
-                          size="xs"
-                          variant="danger"
-                          loading={clearMut.isPending}
-                          onClick={() => clearMut.mutate(scope.id)}
-                        >
-                          确认清理
-                        </Button>
-                      </>
-                    ) : (
-                      <Button
-                        size="xs"
-                        variant={isDanger ? 'danger' : 'secondary'}
-                        onClick={() => setConfirmScope({ id: scope.id, label: scope.label })}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        清理
-                      </Button>
-                    )}
+                      )}
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </div>
         </DialogBody>
         <DialogFooter>

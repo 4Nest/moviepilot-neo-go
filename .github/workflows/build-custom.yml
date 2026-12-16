@@ -70,10 +70,10 @@ jobs:
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_RELEASE_TAG}" ]]; then
             version="${INPUT_RELEASE_TAG}"
           elif [[ "${GITHUB_REF}" == "refs/heads/beta" ]] || [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_CHANNEL}" == "beta" ]]; then
-            base_tag="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0')"
+            base_tag="$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null || echo 'v1.0.0')"
             version="${base_tag}-beta-${short_sha}"
           else
-            version="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.0-go')"
+            version="$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null || echo 'v1.0.0-go')"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"

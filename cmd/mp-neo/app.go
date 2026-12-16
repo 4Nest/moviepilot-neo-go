@@ -2304,6 +2304,12 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 				if len(pathMappings) == 0 {
 					pathMappings = parseMediaServerPathMappings(m["path_mappings"])
 				}
+				if len(pathMappings) == 0 {
+					pathMappings = parseMediaServerPathMappings(cfgMap["path_mapping"])
+				}
+				if len(pathMappings) == 0 {
+					pathMappings = parseMediaServerPathMappings(m["path_mapping"])
+				}
 				if len(pathMappings) == 0 && len(fallbackMappings) > 0 {
 					pathMappings = append(pathMappings, fallbackMappings...)
 				}
@@ -4914,6 +4920,14 @@ func parseMediaServerPathMappings(raw any) []mediaserver.PathMapping {
 				remote := firstMapString(elem, "remote_prefix", "remote", "dst", "to")
 				if local != "" && remote != "" {
 					out = append(out, mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote})
+				}
+			case []any:
+				if len(elem) >= 2 {
+					local := strings.TrimSpace(fmt.Sprint(elem[0]))
+					remote := strings.TrimSpace(fmt.Sprint(elem[1]))
+					if local != "" && remote != "" {
+						out = append(out, mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote})
+					}
 				}
 			case string:
 				if pm, ok := splitColonPathMapping(elem); ok {
