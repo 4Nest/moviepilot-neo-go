@@ -204,7 +204,7 @@ const upsertStrmRecordSQL = `
 		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 		COALESCE((
 			SELECT c.probe_status FROM strm_mediainfo_cache c
-			WHERE c.media_rel_path = ? AND ? != ''
+			WHERE c.storage_slug = ? AND c.media_rel_path = ? AND ? != ''
 			  AND (? = '' OR c.pick_code = '' OR c.pick_code = ?)
 			ORDER BY CASE c.probe_status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, c.id DESC
 			LIMIT 1
@@ -254,7 +254,7 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 		rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 		rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 		rec.Source, tid, rec.CloudUploaded,
-		rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+		rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
 		now,
 	)
 	return err
@@ -301,7 +301,7 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 					rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 					rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 					rec.Source, tid, rec.CloudUploaded,
-					rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+					rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
 					now,
 				); err != nil {
 					return err

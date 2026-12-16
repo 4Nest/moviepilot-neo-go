@@ -149,6 +149,68 @@ func NormalizeRSSPubDate(raw string) string {
 	return NormalizeRSSPubDateInLocation(raw, time.Local)
 }
 
+// namedRSSTimezoneOffsets 显式映射常见 RFC 822 / 2822 / 区域命名时区缩写到标准数字偏移，
+// 避免 Go time.Parse 在非本地时区环境下将 EST/PST/JST 等命名缩写按 0 偏移（伪 UTC）解析导致时间错位。
+var namedRSSTimezoneOffsets = map[string]string{
+	"UTC":  "+0000",
+	"GMT":  "+0000",
+	"UT":   "+0000",
+	"WET":  "+0000",
+	"WEST": "+0100",
+	"BST":  "+0100",
+	"CET":  "+0100",
+	"CEST": "+0200",
+	"EET":  "+0200",
+	"EEST": "+0300",
+	"MSK":  "+0300",
+	"IST":  "+0530",
+	"HKT":  "+0800",
+	"SGT":  "+0800",
+	"PHT":  "+0800",
+	"AWST": "+0800",
+	"JST":  "+0900",
+	"KST":  "+0900",
+	"ACST": "+0930",
+	"AEST": "+1000",
+	"ACDT": "+1030",
+	"AEDT": "+1100",
+	"NZST": "+1200",
+	"NZDT": "+1300",
+	"AST":  "-0400",
+	"ADT":  "-0300",
+	"NST":  "-0330",
+	"NDT":  "-0230",
+	"EST":  "-0500",
+	"EDT":  "-0400",
+	"CST":  "-0600",
+	"CDT":  "-0500",
+	"MST":  "-0700",
+	"MDT":  "-0600",
+	"PST":  "-0800",
+	"PDT":  "-0700",
+	"AKST": "-0900",
+	"AKDT": "-0800",
+	"HST":  "-1000",
+}
+
+// replaceTrailingNamedTimezone 将末尾独立的命名时区缩写（不含已带数字偏移的 "... -0500 (EST)"）规范化为数字偏移。
+func replaceTrailingNamedTimezone(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	idx := strings.LastIndexByte(trimmed, ' ')
+	if idx <= 0 || idx >= len(trimmed)-1 {
+		return trimmed
+	}
+	tail := trimmed[idx+1:]
+	// 若末尾是 "(EST)" 形式且前面已是数字偏移，保持原样交由数字偏移解析
+	if strings.HasPrefix(tail, "(") && strings.HasSuffix(tail, ")") {
+		return trimmed
+	}
+	if offset, ok := namedRSSTimezoneOffsets[strings.ToUpper(tail)]; ok {
+		return trimmed[:idx+1] + offset
+	}
+	return trimmed
+}
+
 // NormalizeRSSPubDateInLocation 将原始时间字符串转换为指定时区的 "2006-01-02 15:04:05" 格式。
 func NormalizeRSSPubDateInLocation(raw string, loc *time.Location) string {
 	s := sanitizeRSSTitle(raw)
@@ -169,6 +231,9 @@ func NormalizeRSSPubDateInLocation(raw string, loc *time.Location) string {
 			return time.Unix(n, 0).In(loc).Format("2006-01-02 15:04:05")
 		}
 	}
+
+	// 将末尾常见命名时区缩写先转为显式数字偏移，避免 Go time.Parse 将未知缩写按 +0000 解析
+	s = replaceTrailingNamedTimezone(s)
 
 	// 带明确时区的格式：解析后转换为目标本地时区
 	tzLayouts := []string{

@@ -228,7 +228,7 @@ func (d *bencodeDecoder) parseByteString() (string, error) {
 		return "", fmt.Errorf("bencode: invalid string length %q", lenRaw)
 	}
 	d.pos += colonIdx + 1
-	if d.pos+strLen > len(d.data) {
+	if strLen < 0 || strLen > len(d.data)-d.pos {
 		return "", errors.New("bencode: string exceeds input buffer")
 	}
 	val := string(d.data[d.pos : d.pos+strLen])

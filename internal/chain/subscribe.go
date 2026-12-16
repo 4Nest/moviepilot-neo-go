@@ -45,6 +45,8 @@ const (
 	DefaultRSSSeenTTL             = 6 * time.Hour    // 单订阅维度 RSS 已处理指纹 TTL
 	MaxRSSSeenEntries             = 10000            // 全局 (subID, fp) RSS 已处理缓存上限
 	MaxSubscribeSeasonNumber      = 100              // 订阅合法季号上限
+	MinSubscribeYear              = 1850             // 订阅合法年份下限
+	MaxSubscribeYear              = 2100             // 订阅合法年份上限
 )
 
 // ErrInvalidSubscribeParam 标识订阅入参未通过业务与安全边界校验（API 层据此返回 400 Bad Request）。
@@ -752,8 +754,10 @@ func (c *SubscribeChain) resolveCategoryRules(ctx context.Context) []SubscribeCa
 
 // BuildSubscribeFormPreset 升级 7：生成极简 5 项首屏预填表单（含二级分类规则填充 + 番剧多剧集组提示）。
 func (c *SubscribeChain) BuildSubscribeFormPreset(ctx context.Context, media *domain.MediaInfo, season int) SubscribeFormPreset {
-	if season <= 0 {
+	if season < 0 {
 		season = 1
+	} else if season > MaxSubscribeSeasonNumber {
+		season = MaxSubscribeSeasonNumber
 	}
 	preset := SubscribeFormPreset{Season: season}
 	if media != nil {
@@ -796,6 +800,140 @@ func stripStoragePrefixForChainCheck(raw string) string {
 	return s
 }
 
+// ValidateVersionMode 校验多版本聚合模式枚举（允许空串、all、any，忽略大小写）。
+func ValidateVersionMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", "all", "any":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("%w: 不支持的 version_mode (%q)，仅支持 all 或 any", ErrInvalidSubscribeParam, raw)
+	}
+}
+
+var supportedSubscribeVariantTypes = map[string]string{
+	"plus":      string(domain.VariantPlus),
+	"pure":      string(domain.VariantPure),
+	"preview":   string(domain.VariantPreview),
+	"special":   string(domain.VariantSpecial),
+	"pilot":     string(domain.VariantPilot),
+	"extra":     string(domain.VariantExtra),
+	"egg":       string(domain.VariantEgg),
+	"sidestory": string(domain.VariantSideStory),
+	"ova":       string(domain.VariantOVA),
+	"oad":       string(domain.VariantOAD),
+	"sp":        string(domain.VariantSP),
+	"ncop":      string(domain.VariantNCOP),
+	"nced":      string(domain.VariantNCED),
+}
+
+// ValidateIncludeVariantTypes 按支持的内容变体白名单校验并规范化 include_variant_types。
+func ValidateIncludeVariantTypes(rawTypes []string) ([]string, error) {
+	if len(rawTypes) == 0 {
+		return rawTypes, nil
+	}
+	out := make([]string, 0, len(rawTypes))
+	seen := make(map[string]struct{}, len(rawTypes))
+	for _, raw := range rawTypes {
+		trimmed := strings.TrimSpace(raw)
+		canon, ok := supportedSubscribeVariantTypes[strings.ToLower(trimmed)]
+		if !ok {
+			return nil, fmt.Errorf("%w: 不支持的内容变体类型 (%q)", ErrInvalidSubscribeParam, raw)
+		}
+		if _, dup := seen[canon]; !dup {
+			seen[canon] = struct{}{}
+			out = append(out, canon)
+		}
+	}
+	return out, nil
+}
+
+// ValidateSubscribeRegex 校验订阅或版本规则的正则表达式合法性（与运行时匹配语义保持一致）。
+func ValidateSubscribeRegex(fieldLabel, pattern string) error {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return nil
+	}
+	if _, err := regexp.Compile("(?i)" + p); err != nil {
+		return fmt.Errorf("%w: %s正则 %q 无效: %v", ErrInvalidSubscribeParam, fieldLabel, pattern, err)
+	}
+	return nil
+}
+
+// ValidateEpisodeOffset 使用实际集数偏移公式解析器校验 episode_offset 合法性。
+func ValidateEpisodeOffset(expr string) error {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil
+	}
+	if _, ok := evalEpisodeOffsetFormula(trimmed, 1); !ok {
+		return fmt.Errorf("%w: 集数偏移公式 %q 无效（支持如 EP-12 / EP+1 / 2*EP-1 / -12）", ErrInvalidSubscribeParam, expr)
+	}
+	return nil
+}
+
+// ValidateSubscribeYear 校验订阅年份为 1850..2100 范围内的有效整数（空串表示不限定）。
+func ValidateSubscribeYear(raw string) (string, error) {
+	y := strings.TrimSpace(raw)
+	if y == "" {
+		return "", nil
+	}
+	n, err := strconv.Atoi(y)
+	if err != nil || n < MinSubscribeYear || n > MaxSubscribeYear {
+		return "", fmt.Errorf("%w: 年份 %q 无效，必须为 %d-%d 之间的整数", ErrInvalidSubscribeParam, raw, MinSubscribeYear, MaxSubscribeYear)
+	}
+	return strconv.Itoa(n), nil
+}
+
+// ValidateAndNormalizeVersionRules 校验多版本规则的唯一 ID、正升级阈值、包含/排除正则，并固化自动生成的唯一 version_id。
+func ValidateAndNormalizeVersionRules(rules []VersionRule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	usedIDs := make(map[string]int, len(rules))
+	explicitIDs := make([]string, len(rules))
+	for i := range rules {
+		r := &rules[i]
+		if r.UpgradeMinDelta < 0 {
+			return fmt.Errorf("%w: 版本规则[%d] 的 upgrade_min_delta 不能为负数 (%d)", ErrInvalidSubscribeParam, i+1, r.UpgradeMinDelta)
+		}
+		if err := ValidateSubscribeRegex(fmt.Sprintf("版本规则[%d] include ", i+1), r.Include); err != nil {
+			return err
+		}
+		if err := ValidateSubscribeRegex(fmt.Sprintf("版本规则[%d] exclude ", i+1), r.Exclude); err != nil {
+			return err
+		}
+		expID := strings.TrimSpace(r.VersionID)
+		if expID == "" {
+			expID = strings.TrimSpace(r.ID)
+		}
+		if expID != "" {
+			if prevIdx, dup := usedIDs[expID]; dup {
+				return fmt.Errorf("%w: 多版本规则存在重复的 version_id (%q，第 %d 条与第 %d 条冲突)", ErrInvalidSubscribeParam, expID, prevIdx+1, i+1)
+			}
+			usedIDs[expID] = i
+			explicitIDs[i] = expID
+		}
+	}
+	for i := range rules {
+		if explicitIDs[i] != "" {
+			rules[i].VersionID = explicitIDs[i]
+			continue
+		}
+		n := i + 1
+		for {
+			cand := fmt.Sprintf("v-%d", n)
+			if _, exists := usedIDs[cand]; !exists {
+				usedIDs[cand] = i
+				rules[i].VersionID = cand
+				break
+			}
+			n++
+		}
+	}
+	return nil
+}
+
 func validateSubscribeCoreBounds(sub *SubscribeRecord) error {
 	if sub == nil {
 		return fmt.Errorf("%w: 订阅对象为空", ErrInvalidSubscribeParam)
@@ -812,6 +950,11 @@ func validateSubscribeCoreBounds(sub *SubscribeRecord) error {
 	if rawState := strings.TrimSpace(sub.State); rawState != "" && !IsValidSubscribeState(rawState) {
 		return fmt.Errorf("%w: 不支持的订阅状态 %q", ErrInvalidSubscribeParam, sub.State)
 	}
+	normYear, yerr := ValidateSubscribeYear(sub.Year)
+	if yerr != nil {
+		return yerr
+	}
+	sub.Year = normYear
 	if sub.TMDBID < 0 {
 		return fmt.Errorf("%w: tmdbid 不能为负数 (%d)", ErrInvalidSubscribeParam, sub.TMDBID)
 	}
@@ -829,6 +972,31 @@ func validateSubscribeCoreBounds(sub *SubscribeRecord) error {
 	}
 	if sub.LackEpisode < 0 {
 		return fmt.Errorf("%w: 缺失集数不能为负数 (%d)", ErrInvalidSubscribeParam, sub.LackEpisode)
+	}
+	if sub.UpgradeMinDelta < 0 {
+		return fmt.Errorf("%w: 升级最小分差 upgrade_min_delta 不能为负数 (%d)", ErrInvalidSubscribeParam, sub.UpgradeMinDelta)
+	}
+	normMode, merr := ValidateVersionMode(sub.VersionMode)
+	if merr != nil {
+		return merr
+	}
+	sub.VersionMode = normMode
+	normVariants, verr := ValidateIncludeVariantTypes(sub.IncludeVariantTypes)
+	if verr != nil {
+		return verr
+	}
+	sub.IncludeVariantTypes = normVariants
+	if err := ValidateSubscribeRegex("include ", sub.Include); err != nil {
+		return err
+	}
+	if err := ValidateSubscribeRegex("exclude ", sub.Exclude); err != nil {
+		return err
+	}
+	if err := ValidateEpisodeOffset(sub.EpisodeOffset); err != nil {
+		return err
+	}
+	if err := ValidateAndNormalizeVersionRules(sub.VersionRules); err != nil {
+		return err
 	}
 	if sp := stripStoragePrefixForChainCheck(sub.SavePath); sp != "" {
 		if domain.HasDotDotSegment(sp) || !strings.HasPrefix(sp, "/") {
@@ -5369,6 +5537,24 @@ func expectedEpisodeRange(sub *SubscribeRecord) []int {
 	return out
 }
 
+type indexedVersionRule struct {
+	Index int
+	Rule  VersionRule
+}
+
+func enabledIndexedVersionRules(sub *SubscribeRecord) []indexedVersionRule {
+	if sub == nil || len(sub.VersionRules) == 0 {
+		return nil
+	}
+	out := make([]indexedVersionRule, 0, len(sub.VersionRules))
+	for idx, r := range sub.VersionRules {
+		if r.IsEnabled() {
+			out = append(out, indexedVersionRule{Index: idx, Rule: r})
+		}
+	}
+	return out
+}
+
 func getEffectiveMissingEpisodes(sub *SubscribeRecord) []int {
 	if sub == nil {
 		return nil
@@ -5376,7 +5562,7 @@ func getEffectiveMissingEpisodes(sub *SubscribeRecord) []int {
 	if len(sub.VersionRules) == 0 {
 		return getSeasonMissingEpisodes(sub)
 	}
-	enabledRules := enabledVersionRules(sub)
+	enabledRules := enabledIndexedVersionRules(sub)
 	if len(enabledRules) == 0 {
 		return getSeasonMissingEpisodes(sub)
 	}
@@ -5388,8 +5574,8 @@ func getEffectiveMissingEpisodes(sub *SubscribeRecord) []int {
 	if mode == "any" {
 		// any 模式：所有启用版本已完成集的并集覆盖了某集即不缺
 		unionDone := make(map[int]bool)
-		for idx, r := range enabledRules {
-			vid := r.ResolvedID(idx)
+		for _, ir := range enabledRules {
+			vid := ir.Rule.ResolvedID(ir.Index)
 			if sub.VersionProgress != nil {
 				for _, ep := range sub.VersionProgress[vid].CompletedEpisodes {
 					unionDone[ep] = true
@@ -5406,8 +5592,8 @@ func getEffectiveMissingEpisodes(sub *SubscribeRecord) []int {
 	}
 	// all 模式（默认多版本）：只要有任意启用版本尚未完成该集，则仍属待补搜缺集
 	missingSet := make(map[int]bool)
-	for idx, r := range enabledRules {
-		vid := r.ResolvedID(idx)
+	for _, ir := range enabledRules {
+		vid := ir.Rule.ResolvedID(ir.Index)
 		done := make(map[int]bool)
 		if sub.VersionProgress != nil {
 			for _, ep := range sub.VersionProgress[vid].CompletedEpisodes {
@@ -5713,7 +5899,7 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 	if sub == nil || len(sub.VersionRules) == 0 {
 		return
 	}
-	enabled := enabledVersionRules(sub)
+	enabled := enabledIndexedVersionRules(sub)
 	if len(enabled) == 0 {
 		return
 	}
@@ -5721,8 +5907,9 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 	if sub.VersionProgress == nil {
 		sub.VersionProgress = make(map[string]VersionProgress)
 	}
-	for idx, rule := range enabled {
-		vid := rule.ResolvedID(idx)
+	for _, ir := range enabled {
+		rule := ir.Rule
+		vid := rule.ResolvedID(ir.Index)
 		vp := sub.VersionProgress[vid]
 		doneSet := intSliceToSet(vp.CompletedEpisodes)
 		lack := 0
@@ -5757,8 +5944,8 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 	if sub.Type == domain.MediaTypeMovie {
 		if mode == "any" {
 			anyDone := false
-			for idx, rule := range enabled {
-				if len(sub.VersionProgress[rule.ResolvedID(idx)].CompletedEpisodes) > 0 {
+			for _, ir := range enabled {
+				if len(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes) > 0 {
 					anyDone = true
 					break
 				}
@@ -5770,8 +5957,8 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 			}
 		} else {
 			allDone := true
-			for idx, rule := range enabled {
-				if len(sub.VersionProgress[rule.ResolvedID(idx)].CompletedEpisodes) == 0 {
+			for _, ir := range enabled {
+				if len(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes) == 0 {
 					allDone = false
 					break
 				}
@@ -5793,8 +5980,8 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 			continue
 		}
 		doneCount := 0
-		for idx, rule := range enabled {
-			vid := rule.ResolvedID(idx)
+		for _, ir := range enabled {
+			vid := ir.Rule.ResolvedID(ir.Index)
 			if containsInt(sub.VersionProgress[vid].CompletedEpisodes, ep) {
 				doneCount++
 			}
@@ -6007,22 +6194,28 @@ func evalEpisodeOffsetFormula(expr string, ep int) (int, bool) {
 	}
 	val := ep
 	if m[1] != "" {
-		if k, err := strconv.Atoi(m[1]); err == nil {
-			val *= k
+		k, err := strconv.Atoi(m[1])
+		if err != nil {
+			return ep, false
 		}
+		val *= k
 	}
 	if m[2] != "" {
-		if k, err := strconv.Atoi(m[2]); err == nil {
-			val *= k
+		k, err := strconv.Atoi(m[2])
+		if err != nil {
+			return ep, false
 		}
+		val *= k
 	}
 	if m[3] != "" && m[4] != "" {
-		if b, err := strconv.Atoi(m[4]); err == nil {
-			if m[3] == "-" {
-				val -= b
-			} else {
-				val += b
-			}
+		b, err := strconv.Atoi(m[4])
+		if err != nil {
+			return ep, false
+		}
+		if m[3] == "-" {
+			val -= b
+		} else {
+			val += b
 		}
 	}
 	return val, true

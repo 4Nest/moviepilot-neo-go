@@ -36,6 +36,41 @@ const (
 	TransferModeCloud115Move   TransferMode = "cloud_rename_move" // 云端中转目录：先云端改名(含伴生字幕) -> 后秒移 -> 原子 STRM
 )
 
+// ParseTransferMode 严格解析并校验整理模式枚举，支持常见别名（hardlink -> link, symlink -> softlink），未知值返回 false。
+func ParseTransferMode(raw string) (TransferMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "copy":
+		return TransferModeLocalCopy, true
+	case "link", "hardlink":
+		return TransferModeLocalLink, true
+	case "softlink", "symlink":
+		return TransferModeLocalSoftlink, true
+	case "move":
+		return TransferModeLocalMove, true
+	case "rapid_115":
+		return TransferModeLocalRapid115, true
+	case "upload_115":
+		return TransferModeLocalUpload115, true
+	case "rapid_139":
+		return TransferModeLocalRapid139, true
+	case "upload_139":
+		return TransferModeLocalUpload139, true
+	case "cloud_rename_move":
+		return TransferModeCloud115Move, true
+	default:
+		return "", false
+	}
+}
+
+// IsSupportedTransferStorage 判断存储标识是否属于已支持的本地或云盘存储（local / u115 / u139 及官方别名）。
+func IsSupportedTransferStorage(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "local" {
+		return true
+	}
+	return isCloudStorageName(s)
+}
+
 func cloudUploadModesForStorage(storageSlug string) (uploadMode, rapidMode TransferMode) {
 	if normalizeCloudStorageName(storageSlug) == "u139" {
 		return TransferModeLocalUpload139, TransferModeLocalRapid139
@@ -144,9 +179,10 @@ type TransferOutcome struct {
 	QueueKey      string              `json:"queue_key,omitempty"`
 	QueueState    string              `json:"queue_state,omitempty"`
 	MediaProbed   bool                `json:"media_probed"`
-	Skipped       bool                `json:"skipped,omitempty"`
-	Status        bool                `json:"status"`
-	Error         string              `json:"error,omitempty"`
+	Skipped         bool                `json:"skipped,omitempty"`
+	Status          bool                `json:"status"`
+	Error           string              `json:"error,omitempty"`
+	CompanionErrors []string            `json:"companion_errors,omitempty"`
 }
 
 // TransferCompleteEventPayload 广播至 EventBus（供 SubscribeChain 全通道回消缺集）。
@@ -328,9 +364,10 @@ type TransferChainDeps struct {
 	LocalExec           LocalTransferExecutor
 	CloudExec           CloudTransferExecutor
 	StrmWriter          StrmWriter
-	StrmPathResolver    func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
-	StrmFollowSubtitles func() bool
-	Prober              LocalMediaProber
+	StrmPathResolver        func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
+	StrmFollowSubtitles     func() bool
+	StagingPrefixesResolver func() []string
+	Prober                  LocalMediaProber
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
 	Refresher           domain.MediaServerRefresher
@@ -804,8 +841,30 @@ func (c *TransferChain) Projector() domain.PathProjector {
 	return c.deps.Projector
 }
 
+// SetStagingPrefixesResolver 注入 STRM 自定义中转目录前缀读取回调，确保整理链与 STRM 生成器共享中转目录判定。
+func (c *TransferChain) SetStagingPrefixesResolver(fn func() []string) {
+	c.mu.Lock()
+	c.deps.StagingPrefixesResolver = fn
+	c.mu.Unlock()
+}
+
+func (c *TransferChain) resolveStagingPrefixes(taskPrefixes []string) []string {
+	if taskPrefixes != nil {
+		return taskPrefixes
+	}
+	c.mu.RLock()
+	resolver := c.deps.StagingPrefixesResolver
+	c.mu.RUnlock()
+	if resolver != nil {
+		if resolved := resolver(); resolved != nil {
+			return resolved
+		}
+	}
+	return nil
+}
+
 // Execute 执行单条整理任务：
-// 1. 强制校验 MediaRelPath 并获取 KeyedMutex(MediaRelPath) 排他锁；
+// 1. 强制校验 MediaRelPath、目标存储与整理模式，并获取 KeyedMutex(MediaRelPath) 排他锁；
 // 2. 根据模式执行「本地整理」、「本地上传 115（5ms 探头写 strm_mediainfo_cache）」或「115 云端先改名(含伴生字幕)后秒移」；
 // 3. 严禁对 /BT、/AnimeBT 等中转源路径生成 STRM，且强断言 cloud_path 绝非 HTTP URL；
 // 4. 写存量 transferhistory（零改列）+ 写 strm_record(transfer_id, cloud_uploaded=true) 保种安全锁；
@@ -815,6 +874,24 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	srcBase := filepath.Base(strings.TrimSpace(task.SrcPath))
 	if srcBase == "" || srcBase == "." {
 		srcBase = task.MediaRelPath.Base()
+	}
+
+	// BUG-066：严格校验目标存储与源存储白名单，未知存储一律拒绝，严禁静默回退本地写入或污染历史
+	if rawDest := strings.TrimSpace(task.DestStorage); rawDest != "" && !IsSupportedTransferStorage(rawDest) {
+		return nil, fmt.Errorf("不支持的目标存储类型: %s", rawDest)
+	}
+	if rawSrc := strings.TrimSpace(task.SrcStorage); rawSrc != "" && !IsSupportedTransferStorage(rawSrc) {
+		return nil, fmt.Errorf("不支持的源存储类型: %s", rawSrc)
+	}
+	// BUG-067：严格校验整理模式枚举，禁止未知模式静默降级为 copy
+	if rawMode := strings.TrimSpace(string(task.Mode)); rawMode != "" {
+		parsedMode, ok := ParseTransferMode(rawMode)
+		if !ok {
+			return nil, fmt.Errorf("不支持的整理模式: %s", rawMode)
+		}
+		task.Mode = parsedMode
+	} else {
+		task.Mode = TransferModeLocalCopy
 	}
 
 	rel, err := domain.NewMediaRelPath(task.MediaRelPath.String())
@@ -924,7 +1001,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if cerr != nil {
 			return c.failTask(ctx, task, outcome, cerr, startedAt)
 		}
-		if isStagingPath(cloudPath, task.StagingPrefixes) {
+		if isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 			return c.failTask(ctx, task, outcome, fmt.Errorf("拒绝将中转目录作为最终整理目标: %s", cloudPath), startedAt)
 		}
 
@@ -1236,7 +1313,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if cerr != nil {
 			return c.failTask(ctx, task, outcome, cerr, startedAt)
 		}
-		if isStagingPath(cloudPath, task.StagingPrefixes) {
+		if isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 			return c.failTask(ctx, task, outcome, fmt.Errorf("严禁对中转源路径生成 STRM: %s", cloudPath), startedAt)
 		}
 		if c.deps.CloudExec == nil {
@@ -1252,6 +1329,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		var (
 			finalCloudPath = normTargetCloud
+			compFailures   []string
 			mvRes          = &CloudUploadResult{
 				RemoteFileID: task.SrcRemoteFileID,
 				PickCode:     task.SrcPickCode,
@@ -1271,13 +1349,26 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			if err := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetBaseName); err != nil {
 				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名主文件失败: %w", err), startedAt)
 			}
-			// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件
+			// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件（BUG-137：严禁吞错返回纯成功，记录每条失败伴生文件并在主片完成后上抛部分失败）
 			for _, comp := range task.CompanionFiles {
 				if comp.RemoteFileID == "" || comp.TargetName == "" {
 					continue
 				}
-				_ = c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, comp.RemoteFileID, comp.TargetName)
-				_, _ = c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, comp.RemoteFileID, targetCloudDir)
+				if rerr := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, comp.RemoteFileID, comp.TargetName); rerr != nil {
+					compFailures = append(compFailures, fmt.Sprintf("%s(改名失败: %v)", comp.TargetName, rerr))
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "云端整理伴生文件改名失败",
+							"storage", storageSlug, "remote_file_id", comp.RemoteFileID, "target_name", comp.TargetName, "error", rerr.Error())
+					}
+					continue
+				}
+				if _, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, comp.RemoteFileID, targetCloudDir); merr != nil {
+					compFailures = append(compFailures, fmt.Sprintf("%s(移动失败: %v)", comp.TargetName, merr))
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "云端整理伴生文件移动失败",
+							"storage", storageSlug, "remote_file_id", comp.RemoteFileID, "target_dir", targetCloudDir, "error", merr.Error())
+					}
+				}
 			}
 			// Step 3: 后执行云端秒移至最终媒体库目录
 			moved, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetCloudDir)
@@ -1308,6 +1399,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				"cloud_path", finalCloudPath,
 				"pick_code", firstNonEmptyStr(mvRes.PickCode, task.SrcPickCode),
 				"companions", len(task.CompanionFiles),
+				"companion_errors", len(compFailures),
 				"file_size", resolvedSize,
 				"span_ms", time.Since(cloudOpStart).Milliseconds(),
 			)
@@ -1318,8 +1410,13 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		outcome.PickCode = firstNonEmptyStr(mvRes.PickCode, task.SrcPickCode)
 		outcome.RemoteFileID = firstNonEmptyStr(mvRes.RemoteFileID, task.SrcRemoteFileID)
 		outcome.CloudUploaded = true
+		outcome.CompanionErrors = compFailures
 
-		tid, herr := c.recordHistory(ctx, task, finalCloudPath, storageSlug, true, "")
+		compErrMsg := ""
+		if len(compFailures) > 0 {
+			compErrMsg = fmt.Sprintf("主视频已整理至 %s，但 %d 个伴生文件整理失败: %s", finalCloudPath, len(compFailures), strings.Join(compFailures, "; "))
+		}
+		tid, herr := c.recordHistory(ctx, task, finalCloudPath, storageSlug, len(compFailures) == 0, compErrMsg)
 		if herr != nil {
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
@@ -1356,8 +1453,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 		}
 		outcome.StrmPath = strmPath
-		outcome.Status = true
 		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
+		if len(compFailures) > 0 {
+			outcome.Status = false
+			outcome.Error = compErrMsg
+			c.publishFailure(ctx, task, compErrMsg)
+			return outcome, errors.New(compErrMsg)
+		}
+		outcome.Status = true
 
 	default:
 		// 本地硬链 / 复制 / 移动整理（先校验覆盖策略，再整理主视频或整盘 BDMV 目录）
@@ -2003,7 +2106,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
 	}
-	if c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, task.StagingPrefixes) {
+	if c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 		if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
@@ -2651,7 +2754,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	if c.deps.Refresher != nil {
 		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
 		refreshTarget := strings.TrimSpace(outcome.StrmPath)
-		if refreshTarget == "" && !isStagingPath(cloudPath, task.StagingPrefixes) {
+		if refreshTarget == "" && !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 			if c.deps.StrmPathResolver != nil {
 				if resolved := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
 					refreshTarget = resolved
@@ -3205,8 +3308,8 @@ func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, r
 
 func isStagingPath(cloudPath string, customPrefixes []string) bool {
 	prefixes := customPrefixes
-	if len(prefixes) == 0 {
-		prefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载"}
+	if prefixes == nil {
+		prefixes = []string{"/BT", "/AnimeBT", "/Offline", "/云下载", "/TempStream"}
 	}
 	clean := path.Clean("/" + strings.TrimLeft(cloudPath, "/"))
 	for _, p := range prefixes {

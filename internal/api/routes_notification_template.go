@@ -291,16 +291,25 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 
 	targets := s.selectEnabledTemplateTestChannels(ctx, tplType, mode)
 	if len(targets) == 0 {
+		wantCat := notify.NotificationCategoryForTemplate(tplType)
 		if mode == "rich" {
+			msg := "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试"
+			if wantCat != "" {
+				msg = fmt.Sprintf("未找到支持「%s」分类的已启用 Telegram 通知渠道，无法发送 Rich Message 测试", wantCat)
+			}
 			writeJSON(w, http.StatusOK, APIResponse{
 				Success: false,
-				Message: "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试",
+				Message: msg,
 			})
 			return
 		}
+		msg := "未找到已启用的通知渠道，请先启用至少一个通知渠道"
+		if wantCat != "" {
+			msg = fmt.Sprintf("未找到支持「%s」分类的已启用通知渠道，请检查渠道消息分类开关", wantCat)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: false,
-			Message: "未找到已启用的通知渠道，请先启用至少一个通知渠道",
+			Message: msg,
 		})
 		return
 	}
@@ -483,9 +492,8 @@ func (s *Server) selectEnabledTemplateTestChannels(ctx context.Context, tplType,
 				}
 			}
 		}
-		if len(matched) > 0 {
-			return matched
-		}
+		// 严格遵守渠道分类限制：无匹配渠道时返回空切片，严禁回退至全部渠道
+		return matched
 	}
 	return enabled
 }

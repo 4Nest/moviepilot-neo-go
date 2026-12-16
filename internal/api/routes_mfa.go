@@ -130,7 +130,7 @@ func (s *Server) handleOTPVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "验证密钥无效或已过期，请重新生成二维码"})
 		return
 	}
-	if !auth.VerifyTOTP(expectedSecret, otpCode, time.Now().UTC()) {
+	if !s.deps.Auth.VerifyAndConsumeTOTP(ctx, p.User.ID, p.User.Name, expectedSecret, otpCode, time.Now().UTC()) {
 		s.deps.Auth.RateLimiter.RecordFailure("mfa_otp", clientIP, p.User.Name)
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "OTP 绑定校验失败",
@@ -205,6 +205,7 @@ func (s *Server) handleOTPDisable(w http.ResponseWriter, r *http.Request) {
 	}
 	s.deps.Auth.RateLimiter.RecordSuccess("mfa_otp_disable", p.User.Name)
 	s.deps.Auth.OTPChallenges.Consume(p.User.ID)
+	s.deps.Auth.ResetUserTOTPCounter(ctx, p.User.ID, p.User.Name)
 	if err := s.deps.DB.UpdateUserOTP(ctx, p.User.Name, false, ""); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "解绑 OTP 二次验证写库失败",
@@ -287,7 +288,13 @@ func (s *Server) handlePasskeyRegisterStart(w http.ResponseWriter, r *http.Reque
 					"name":        p.User.Name,
 					"displayName": p.User.Name,
 				},
-				"pubKeyCredParams":   []map[string]any{{"type": "public-key", "alg": -7}},
+				"pubKeyCredParams": []map[string]any{
+					{"type": "public-key", "alg": -7},
+					{"type": "public-key", "alg": -257},
+				},
+				"authenticatorSelection": map[string]any{
+					"userVerification": "required",
+				},
 				"excludeCredentials": excludeCreds,
 				"timeout":            60000,
 			},
@@ -328,12 +335,34 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	pubKey, _ := respMap["publicKey"].(string)
-	if pubKey == "" {
-		pubKey, _ = respMap["attestationObject"].(string)
-	}
-	if pubKey == "" {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少凭证公钥信息"})
+	var (
+		pubKey           string
+		initialSignCount int
+	)
+	attObjB64, _ := respMap["attestationObject"].(string)
+	rawPubKey, _ := respMap["publicKey"].(string)
+	switch {
+	case strings.TrimSpace(attObjB64) != "":
+		att, aerr := auth.ParseAttestationObject(attObjB64, ch.RPID)
+		if aerr != nil {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: aerr.Error()})
+			return
+		}
+		if att.CredentialID != "" && att.CredentialID != credID {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "attestationObject 中的凭证 ID 与请求不匹配"})
+			return
+		}
+		pubKey = att.PublicKeySPKI
+		initialSignCount = att.SignCount
+	case strings.TrimSpace(rawPubKey) != "":
+		normPub, perr := auth.NormalizePasskeyPublicKey(rawPubKey)
+		if perr != nil {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: perr.Error()})
+			return
+		}
+		pubKey = normPub
+	default:
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "缺少凭证公钥信息"})
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -344,6 +373,7 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		UserID:       p.User.ID,
 		CredentialID: credID,
 		PublicKey:    pubKey,
+		SignCount:    initialSignCount,
 		Name:         name,
 	})
 	if err != nil {
@@ -404,6 +434,7 @@ func (s *Server) handlePasskeyAuthStart(w http.ResponseWriter, r *http.Request) 
 				"challenge":        ch.Challenge,
 				"rpId":             rpID,
 				"allowCredentials": allow,
+				"userVerification": "required",
 				"timeout":          60000,
 			},
 		},

@@ -547,7 +547,57 @@ type notExistMediaInfoView struct {
 	StartEpisode int   `json:"start_episode"`
 }
 
-func decodeMediaServerCheckQuery(r *http.Request) mediaServerCheckQuery {
+func parseStrictJSONInt(v any, field string) (int, bool, error) {
+	if v == nil {
+		return 0, false, nil
+	}
+	switch x := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if s == "" || strings.ContainsAny(s, ".eE") {
+			return 0, false, fmt.Errorf("字段 %s 必须为整数", field)
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false, fmt.Errorf("字段 %s 必须为有效整数", field)
+		}
+		return n, true, nil
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false, nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false, fmt.Errorf("字段 %s 必须为有效整数", field)
+		}
+		return n, true, nil
+	default:
+		return 0, false, fmt.Errorf("字段 %s 类型无效，期望整数", field)
+	}
+}
+
+func parseStrictJSONString(v any, field string, allowInt bool) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x), nil
+	case json.Number:
+		if allowInt {
+			s := strings.TrimSpace(x.String())
+			if !strings.ContainsAny(s, ".eE") {
+				return s, nil
+			}
+		}
+		return "", fmt.Errorf("字段 %s 类型无效，期望字符串", field)
+	default:
+		return "", fmt.Errorf("字段 %s 类型无效，期望字符串", field)
+	}
+}
+
+func decodeMediaServerCheckQuery(r *http.Request) (mediaServerCheckQuery, error) {
 	q := mediaServerCheckQuery{
 		ExpectedSeasons: make(map[int][]int),
 	}
@@ -574,48 +624,151 @@ func decodeMediaServerCheckQuery(r *http.Request) mediaServerCheckQuery {
 		}
 		q.EpisodeGroup = strings.TrimSpace(qv.Get("episode_group"))
 		q.TotalEpisode = parseIntQuery(r, "total_episode", 0)
-		return q
+		return q, nil
+	}
+
+	if r.Body == nil {
+		return q, nil
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024+1))
+	_ = r.Body.Close()
+	if err != nil {
+		return q, errors.New("读取请求体失败")
+	}
+	if len(rawBody) > 4*1024*1024 {
+		return q, errors.New("请求体过大")
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return q, nil
 	}
 
 	var raw map[string]any
-	if err := decodeJSONBody(r, &raw); err != nil || raw == nil {
-		return q
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return q, fmt.Errorf("请求体 JSON 格式无效: %w", err)
 	}
-	q.TMDBID = flexAnyToInt(raw["tmdbid"])
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return q, errors.New("请求体仅允许包含单个 JSON 对象")
+	}
+	if raw == nil {
+		return q, errors.New("请求体必须为 JSON 对象")
+	}
+
+	if v, ok := raw["tmdbid"]; ok {
+		n, _, perr := parseStrictJSONInt(v, "tmdbid")
+		if perr != nil {
+			return q, perr
+		}
+		q.TMDBID = n
+	}
 	if q.TMDBID <= 0 {
-		q.TMDBID = flexAnyToInt(raw["tmdb_id"])
+		if v, ok := raw["tmdb_id"]; ok {
+			n, _, perr := parseStrictJSONInt(v, "tmdb_id")
+			if perr != nil {
+				return q, perr
+			}
+			q.TMDBID = n
+		}
 	}
-	q.IMDBID = strings.TrimSpace(flexAnyToStr(raw["imdbid"]))
+	if v, ok := raw["imdbid"]; ok {
+		s, perr := parseStrictJSONString(v, "imdbid", false)
+		if perr != nil {
+			return q, perr
+		}
+		q.IMDBID = s
+	}
 	if q.IMDBID == "" {
-		q.IMDBID = strings.TrimSpace(flexAnyToStr(raw["imdb_id"]))
+		if v, ok := raw["imdb_id"]; ok {
+			s, perr := parseStrictJSONString(v, "imdb_id", false)
+			if perr != nil {
+				return q, perr
+			}
+			q.IMDBID = s
+		}
 	}
-	q.Title = strings.TrimSpace(flexAnyToStr(raw["title"]))
-	q.Year = strings.TrimSpace(flexAnyToStr(raw["year"]))
-	mt := domain.NormalizeMediaType(flexAnyToStr(raw["type"]))
+	if v, ok := raw["title"]; ok {
+		s, perr := parseStrictJSONString(v, "title", false)
+		if perr != nil {
+			return q, perr
+		}
+		q.Title = s
+	}
+	if v, ok := raw["year"]; ok {
+		s, perr := parseStrictJSONString(v, "year", true)
+		if perr != nil {
+			return q, perr
+		}
+		q.Year = s
+	}
+	var rawType, rawMType string
+	if v, ok := raw["type"]; ok {
+		s, perr := parseStrictJSONString(v, "type", false)
+		if perr != nil {
+			return q, perr
+		}
+		rawType = s
+	}
+	if v, ok := raw["mtype"]; ok {
+		s, perr := parseStrictJSONString(v, "mtype", false)
+		if perr != nil {
+			return q, perr
+		}
+		rawMType = s
+	}
+	mt := domain.NormalizeMediaType(rawType)
 	if mt == domain.MediaTypeUnknown {
-		mt = domain.NormalizeMediaType(flexAnyToStr(raw["mtype"]))
+		mt = domain.NormalizeMediaType(rawMType)
 	}
 	q.MediaType = mt
 	if sv, ok := raw["season"]; ok && sv != nil {
-		if str, isStr := sv.(string); !isStr || strings.TrimSpace(str) != "" {
-			sn := flexAnyToInt(sv)
-			if sn >= 0 {
-				q.Season = &sn
-			}
+		sn, present, perr := parseStrictJSONInt(sv, "season")
+		if perr != nil {
+			return q, perr
+		}
+		if present && sn >= 0 {
+			q.Season = &sn
 		}
 	}
-	q.EpisodeGroup = strings.TrimSpace(flexAnyToStr(raw["episode_group"]))
-	q.TotalEpisode = flexAnyToInt(raw["total_episode"])
+	if v, ok := raw["episode_group"]; ok {
+		s, perr := parseStrictJSONString(v, "episode_group", false)
+		if perr != nil {
+			return q, perr
+		}
+		q.EpisodeGroup = s
+	}
+	if v, ok := raw["total_episode"]; ok {
+		n, _, perr := parseStrictJSONInt(v, "total_episode")
+		if perr != nil {
+			return q, perr
+		}
+		q.TotalEpisode = n
+	}
 
-	// 兼容 seasons（map[string][]int 或 []{season_number, episode_count}）与 season_info
-	parseSeasonsField(raw["seasons"], q.ExpectedSeasons)
+	// 兼容 seasons（map[string][]int 或 []{season_number, episode_count}）与 season_info；非法类型明确报错
+	if sv, ok := raw["seasons"]; ok && sv != nil {
+		switch sv.(type) {
+		case map[string]any, []any:
+			parseSeasonsField(sv, q.ExpectedSeasons)
+		default:
+			return q, errors.New("字段 seasons 类型无效，期望对象或数组")
+		}
+	}
 	if len(q.ExpectedSeasons) == 0 {
-		parseSeasonsField(raw["season_info"], q.ExpectedSeasons)
+		if sv, ok := raw["season_info"]; ok && sv != nil {
+			switch sv.(type) {
+			case map[string]any, []any:
+				parseSeasonsField(sv, q.ExpectedSeasons)
+			default:
+				return q, errors.New("字段 season_info 类型无效，期望对象或数组")
+			}
+		}
 	}
 	if q.Season != nil && q.MediaType == domain.MediaTypeUnknown {
 		q.MediaType = domain.MediaTypeTV
 	}
-	return q
+	return q, nil
 }
 
 func parseSeasonsField(raw any, dst map[int][]int) {
@@ -935,7 +1088,11 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 }
 
 func (s *Server) handleMediaServerExistsRemote(w http.ResponseWriter, r *http.Request) {
-	q := decodeMediaServerCheckQuery(r)
+	q, err := decodeMediaServerCheckQuery(r)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	_, existing := s.collectExistingLibraryState(r.Context(), q)
 
 	if q.Season != nil {
@@ -951,7 +1108,11 @@ func (s *Server) handleMediaServerExistsRemote(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleMediaServerNotExists(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	q := decodeMediaServerCheckQuery(r)
+	q, err := decodeMediaServerCheckQuery(r)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	movieExists, existing := s.collectExistingLibraryState(ctx, q)
 
 	if q.MediaType == domain.MediaTypeMovie {
@@ -1274,11 +1435,24 @@ func (s *Server) handleStorageDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	baseName := filepath.Base(resolved)
+	// 真实路径仅用于安全护栏校验与打开文件；Content-Disposition 附件名保留用户请求的原始别名（如软链接名）
+	displayName := filepath.Base(filepath.Clean(strings.ReplaceAll(strings.TrimSpace(rawPath), `\`, "/")))
+	if displayName == "" || displayName == "." || displayName == "/" {
+		displayName = filepath.Base(resolved)
+	}
+	displayName = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, displayName)
+	if displayName == "" {
+		displayName = filepath.Base(resolved)
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
-		strings.ReplaceAll(baseName, `"`, `_`), url.PathEscape(baseName)))
-	http.ServeContent(w, r, baseName, info.ModTime(), f)
+		strings.ReplaceAll(displayName, `"`, `_`), url.PathEscape(displayName)))
+	http.ServeContent(w, r, displayName, info.ModTime(), f)
 }
 
 func (s *Server) handleStorageImage(w http.ResponseWriter, r *http.Request) {
@@ -1316,12 +1490,14 @@ func (s *Server) handleMediaRecognizeFile(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, http.StatusBadRequest, "缺少 path 参数")
 		return
 	}
+	// 严禁对任意本地路径调用 os.Stat 暴露宿主机路径存在性：仅按显式 is_dir 参数或纯路径字符串形态判定
 	rawIsDir := strings.TrimSpace(r.URL.Query().Get("is_dir"))
-	isDir := strings.EqualFold(rawIsDir, "true") || rawIsDir == "1"
-	if !isDir {
-		if st, err := os.Stat(rawPath); err == nil && st.IsDir() {
-			isDir = true
-		}
+	var isDir bool
+	if rawIsDir != "" {
+		isDir = strings.EqualFold(rawIsDir, "true") || rawIsDir == "1"
+	} else {
+		normPath := strings.ReplaceAll(rawPath, `\`, "/")
+		isDir = normPath == "/" || strings.HasSuffix(normPath, "/")
 	}
 	isFile := !isDir
 	dirChain := extractDirChain(rawPath)
@@ -1471,7 +1647,30 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 		TMDBID      int    `json:"tmdbid"`
 		TypeName    string `json:"type_name"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if r.Body != nil {
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
+		_ = r.Body.Close()
+		if rerr != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取刮削请求体失败")
+			return
+		}
+		if len(rawBody) > 2*1024*1024 {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "刮削请求体过大")
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			if err := dec.Decode(&req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "刮削请求参数 JSON 格式或字段类型无效: "+err.Error())
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeDetailError(w, http.StatusBadRequest, "刮削请求体仅允许包含单个 JSON 对象")
+				return
+			}
+		}
+	}
 	targetPath := strings.TrimSpace(req.Path)
 	if targetPath == "" {
 		targetPath = strings.TrimSpace(r.URL.Query().Get("path"))
@@ -2560,15 +2759,37 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 	if prefix == "" {
 		prefix = strings.TrimSpace(r.URL.Query().Get("scope"))
 	}
-	if prefix == "" && r.Body != nil {
-		var body struct {
-			Prefix string `json:"prefix"`
-			Scope  string `json:"scope"`
+	if r.Body != nil {
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 64*1024+1))
+		_ = r.Body.Close()
+		if rerr != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取缓存清理请求体失败")
+			return
 		}
-		if decodeJSONBody(r, &body) == nil {
-			prefix = strings.TrimSpace(body.Prefix)
+		if len(rawBody) > 64*1024 {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "缓存清理请求体过大")
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			var body struct {
+				Prefix string `json:"prefix"`
+				Scope  string `json:"scope"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			if err := dec.Decode(&body); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "缓存清理请求体 JSON 格式无效")
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeDetailError(w, http.StatusBadRequest, "缓存清理请求体仅允许包含单个 JSON 对象")
+				return
+			}
 			if prefix == "" {
-				prefix = strings.TrimSpace(body.Scope)
+				prefix = strings.TrimSpace(body.Prefix)
+				if prefix == "" {
+					prefix = strings.TrimSpace(body.Scope)
+				}
 			}
 		}
 	}
@@ -2670,7 +2891,10 @@ func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheKey := fmt.Sprintf("site_icon:%d", id)
+	// 将站点 name/domain/url 纳入缓存键版本，确保站点改名或修改地址后立即失效旧图标缓存
+	keyHash := fnv.New64a()
+	_, _ = keyHash.Write([]byte(strings.TrimSpace(site.Name) + "\x00" + strings.TrimSpace(site.Domain) + "\x00" + strings.TrimSpace(site.URL)))
+	cacheKey := fmt.Sprintf("site_icon:%d:%x", id, keyHash.Sum64())
 	var icon *cachedSiteIcon
 	fromCache := false
 	if s.deps.Cache != nil {
@@ -2881,6 +3105,8 @@ func buildFallbackSiteSVGIcon(siteName, domainStr string) *cachedSiteIcon {
 	}
 }
 
+var errSiteRSSTooLarge = errors.New("站点 RSS 响应体超过 8MiB 上限")
+
 func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
@@ -2906,6 +3132,7 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	torrents := make([]domain.TorrentInfo, 0)
+	var searchErr error
 	// 1. 优先通过 SearchChain 按站点 ID 拉取最新资源（keyword 为空时自动传 "" 浏览站点最新一页，并保留站点最新顺序）
 	if s.deps.SearchChain != nil {
 		items, serr := s.deps.SearchChain.SearchStream(ctx, chain.SearchChainParams{
@@ -2917,6 +3144,7 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 			MaxPagesPerSite: 1,
 			MaxConcurrency:  1,
 		}, nil)
+		searchErr = serr
 		if serr == nil && len(items) > 0 {
 			for _, it := range items {
 				torrents = append(torrents, it.Torrent)
@@ -2924,11 +3152,23 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. 若站点未命中内置爬虫或返回为空，但站点配置了 RSS 链接，兜底流式解析 RSS 返回最新种子列表
+	// 2. 若站点未命中内置爬虫或返回为空，但站点配置了 RSS 链接，流式解析 RSS 并严格传播上游故障与超限错误
 	if len(torrents) == 0 && strings.TrimSpace(site.RSS) != "" {
-		if rssItems, rerr := s.fetchSiteRSSResources(ctx, site, keyword); rerr == nil && len(rssItems) > 0 {
+		rssItems, rerr := s.fetchSiteRSSResources(ctx, site, keyword)
+		if rerr != nil {
+			if errors.Is(rerr, errSiteRSSTooLarge) || errors.Is(rerr, indexer.ErrRSSBodyTooLarge) {
+				writeDetailError(w, http.StatusRequestEntityTooLarge, rerr.Error())
+				return
+			}
+			writeDetailError(w, http.StatusBadGateway, "拉取站点 RSS 资源失败: "+rerr.Error())
+			return
+		}
+		if len(rssItems) > 0 {
 			torrents = rssItems
 		}
+	} else if len(torrents) == 0 && searchErr != nil {
+		writeDetailError(w, http.StatusBadGateway, "拉取站点资源失败: "+searchErr.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, torrents)
@@ -2962,6 +3202,14 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("RSS HTTP %d", resp.StatusCode)
 	}
+	const maxRSSBytes = 8 << 20
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(rawBody) > maxRSSBytes {
+		return nil, errSiteRSSTooLarge
+	}
 	resolved := &indexer.ResolvedSite{
 		Def: indexer.SiteDefinition{
 			Name:   site.Name,
@@ -2979,7 +3227,7 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 			Proxy:  site.Proxy > 0,
 		},
 	}
-	items, err := indexer.ParseRSSStreamWithURL(io.LimitReader(resp.Body, 8<<20), resolved, rssURL)
+	items, err := indexer.ParseRSSStreamWithURL(bytes.NewReader(rawBody), resolved, rssURL)
 	if err != nil {
 		return nil, err
 	}
@@ -3100,6 +3348,10 @@ func (s *Server) handleSubscribeFiles(w http.ResponseWriter, r *http.Request) {
 	sub, err := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
 	if err != nil || sub == nil {
 		writeDetailError(w, http.StatusNotFound, "订阅不存在")
+		return
+	}
+	if !s.canManageSubscribe(r, sub) {
+		writeDetailError(w, http.StatusForbidden, "无权查看他人订阅文件")
 		return
 	}
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})

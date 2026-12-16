@@ -1310,9 +1310,30 @@ func pickBestMatch(items []DiscoverItem, keyword, year string) *DiscoverItem {
 	return best
 }
 
-// SearchBySource 按指定元数据来源（themoviedb / douban / bangumi / anilist）执行影视词条搜索，
-// 供旧版复刻的顶栏媒体搜索与 /browse/media/search 多源切页使用。
+var (
+	// ErrUnsupportedSearchSource 表示调用方传入了不在白名单内的元数据搜索源。
+	ErrUnsupportedSearchSource = errors.New("不支持的元数据搜索数据源")
+	// ErrPersonProviderUnsupported 表示指定数据源暂不支持人物详情/作品查询（禁止冒充 TMDB 数据）。
+	ErrPersonProviderUnsupported = errors.New("该数据源暂不支持人物详情查询")
+)
+
+// IsValidSearchSource 校验媒体搜索 source 参数白名单。
+func IsValidSearchSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "", "tmdb", "themoviedb", "douban", "bangumi", "anilist":
+		return true
+	default:
+		return false
+	}
+}
+
+// SearchBySource 按指定元数据来源（themoviedb / tmdb / douban / bangumi / anilist）执行影视词条搜索，
+// 供旧版复刻的顶栏媒体搜索与 /browse/media/search 多源切页使用；未知来源直接返回 ErrUnsupportedSearchSource。
 func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string, mtype domain.MediaType, page int) ([]domain.MediaInfo, error) {
+	srcLabel := strings.ToLower(strings.TrimSpace(source))
+	if !IsValidSearchSource(srcLabel) {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedSearchSource, source)
+	}
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
 		return []domain.MediaInfo{}, nil
@@ -1322,9 +1343,8 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 	}
 	startAt := time.Now()
 	var (
-		items    []DiscoverItem
-		err      error
-		srcLabel = strings.ToLower(strings.TrimSpace(source))
+		items []DiscoverItem
+		err   error
 	)
 	switch srcLabel {
 	case "douban":
@@ -1339,7 +1359,14 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 		if a.anilist != nil {
 			items, err = a.anilist.SearchAnime(ctx, kw, page, 20)
 		}
-	default:
+	case "tmdb", "themoviedb":
+		srcLabel = SourceTMDB
+		if a.tmdb == nil || !a.tmdb.IsConfigured() {
+			err = errors.New("TMDB 未配置")
+		} else {
+			items, err = a.tmdb.Search(ctx, kw, mtype, "", page)
+		}
+	case "":
 		if a.tmdb != nil && a.tmdb.IsConfigured() {
 			srcLabel = SourceTMDB
 			items, err = a.tmdb.Search(ctx, kw, mtype, "", page)
@@ -1373,20 +1400,40 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 	return out, nil
 }
 
-// GetPersonDetail 获取指定人物的档案详情（优先 TMDB）。
+// GetPersonDetail 获取指定人物的档案详情（TMDB）。
 func (a *Aggregator) GetPersonDetail(ctx context.Context, personID int) (*TMDBPersonDetail, error) {
-	if a.tmdb == nil || !a.tmdb.IsConfigured() {
-		return nil, errors.New("TMDB 未配置")
-	}
-	return a.tmdb.GetPersonDetail(ctx, personID)
+	return a.GetPersonDetailByProvider(ctx, SourceTMDB, personID)
 }
 
-// GetPersonCredits 获取指定人物的参演/执导作品列表（优先 TMDB）。
-func (a *Aggregator) GetPersonCredits(ctx context.Context, personID int) ([]DiscoverItem, error) {
-	if a.tmdb == nil || !a.tmdb.IsConfigured() {
-		return nil, errors.New("TMDB 未配置")
+// GetPersonDetailByProvider 按数据源严格区分人物详情查询；非 TMDB 源绝不回退或冒充 TMDB 数据。
+func (a *Aggregator) GetPersonDetailByProvider(ctx context.Context, provider string, personID int) (*TMDBPersonDetail, error) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", "media", SourceTMDB, "themoviedb":
+		if a.tmdb == nil || !a.tmdb.IsConfigured() {
+			return nil, errors.New("TMDB 未配置")
+		}
+		return a.tmdb.GetPersonDetail(ctx, personID)
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrPersonProviderUnsupported, provider)
 	}
-	return a.tmdb.GetPersonCredits(ctx, personID)
+}
+
+// GetPersonCredits 获取指定人物的参演/执导作品列表（TMDB）。
+func (a *Aggregator) GetPersonCredits(ctx context.Context, personID int) ([]DiscoverItem, error) {
+	return a.GetPersonCreditsByProvider(ctx, SourceTMDB, personID)
+}
+
+// GetPersonCreditsByProvider 按数据源严格区分人物参演/执导作品查询；非 TMDB 源绝不冒充 TMDB 数据。
+func (a *Aggregator) GetPersonCreditsByProvider(ctx context.Context, provider string, personID int) ([]DiscoverItem, error) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", "media", SourceTMDB, "themoviedb":
+		if a.tmdb == nil || !a.tmdb.IsConfigured() {
+			return nil, errors.New("TMDB 未配置")
+		}
+		return a.tmdb.GetPersonCredits(ctx, personID)
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrPersonProviderUnsupported, provider)
+	}
 }
 
 // GetMediaCredits 获取影视条目的结构化演职员列表。

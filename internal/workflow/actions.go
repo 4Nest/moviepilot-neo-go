@@ -209,8 +209,39 @@ func (d *ActionDeps) allowedMediaExts() map[string]struct{} {
 // StateAccess 为动作提供线程安全的增量基线与动作级去重缓存读写（落盘到 ExecutionState）。
 type StateAccess struct {
 	mu          sync.Mutex
+	parent      *StateAccess
+	gateCtx     context.Context
 	incremental map[string]*IncrementalState
 	actionCache map[string][]string
+}
+
+// withCancelGate 返回受 gateCtx 门控的视图：当动作因超时或取消结束后，阻止迟到 goroutine 继续写回共享状态。
+func (s *StateAccess) withCancelGate(gateCtx context.Context) *StateAccess {
+	if s == nil {
+		return nil
+	}
+	root := s
+	if s.parent != nil {
+		root = s.parent
+	}
+	return &StateAccess{
+		parent:  root,
+		gateCtx: gateCtx,
+	}
+}
+
+func (s *StateAccess) isGateClosed() bool {
+	return s != nil && s.gateCtx != nil && s.gateCtx.Err() != nil
+}
+
+func (s *StateAccess) target() *StateAccess {
+	if s == nil {
+		return nil
+	}
+	if s.parent != nil {
+		return s.parent
+	}
+	return s
 }
 
 // NewStateAccess 从已有的 ExecutionState 初始化运行期持久化状态访问器。
@@ -236,12 +267,13 @@ func NewStateAccess(state *ExecutionState) *StateAccess {
 
 // CheckCache 检查指定动作是否已处理过指定 key。
 func (s *StateAccess) CheckCache(actionID, key string) bool {
-	if s == nil {
+	t := s.target()
+	if t == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, existing := range s.actionCache[actionID] {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, existing := range t.actionCache[actionID] {
 		if existing == key {
 			return true
 		}
@@ -251,12 +283,16 @@ func (s *StateAccess) CheckCache(actionID, key string) bool {
 
 // SaveCache 记录已处理 key（按最大 3000 条滚动裁剪避免无限膨胀）。
 func (s *StateAccess) SaveCache(actionID, key string) {
-	if s == nil || key == "" {
+	t := s.target()
+	if t == nil || key == "" || s.isGateClosed() {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	list := s.actionCache[actionID]
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.isGateClosed() {
+		return
+	}
+	list := t.actionCache[actionID]
 	for _, existing := range list {
 		if existing == key {
 			return
@@ -266,18 +302,23 @@ func (s *StateAccess) SaveCache(actionID, key string) {
 	if len(list) > MaxSeenFingerprints {
 		list = list[len(list)-MaxSeenFingerprints:]
 	}
-	s.actionCache[actionID] = list
+	t.actionCache[actionID] = list
 }
 
 // FilterIncremental 线程安全地对指定动作执行增量基线过滤。
 func (s *StateAccess) FilterIncremental(actionID, scopeSig string, torrents []TorrentContext, now time.Time) ([]TorrentContext, bool, int) {
-	if s == nil {
+	t := s.target()
+	if t == nil || s.isGateClosed() {
 		tmp := make(map[string]*IncrementalState)
 		return FilterIncremental(tmp, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return FilterIncremental(s.incremental, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.isGateClosed() {
+		tmp := make(map[string]*IncrementalState)
+		return FilterIncremental(tmp, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
+	}
+	return FilterIncremental(t.incremental, actionID, scopeSig, torrents, now, MaxSeenFingerprints)
 }
 
 // SnapshotIncremental 导出增量状态深拷贝供持久化写入 execution_state。

@@ -122,10 +122,10 @@ func TestDashboardAnd404Fixes(t *testing.T) {
 
 	tok := loginTestToken(t, ts.URL, "admin", "Admin@2026!")
 
-	// 1. /api/v1/anilist/popular-this-season 不再返回 404
+	// 1. /api/v1/anilist/popular-this-season 不再返回 404（未注入 Metadata 时按 BUG-159 显式返回 503）
 	resp, body := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/anilist/popular-this-season", tok, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("anilist/popular-this-season status=%d body=%s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("未初始化 Metadata 时 anilist/popular-this-season 应返回 503（而非 404 或静默 200），实际 status=%d body=%s", resp.StatusCode, string(body))
 	}
 
 	// 2. /api/v1/mediaserver/latest 归一化 Plex ratingKey

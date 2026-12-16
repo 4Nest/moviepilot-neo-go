@@ -259,6 +259,9 @@ func (w *WeComClient) SendText(ctx context.Context, title, text, link, toUser st
 	chunks := splitUTF8ByBytes(content, weComTextMaxBytes)
 	var lastID string
 	for _, chunk := range chunks {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
 		id, err := w.postMessage(ctx, map[string]any{
 			"touser":  firstNonEmpty(toUser, w.defaultToUser),
 			"msgtype": "text",
@@ -318,16 +321,29 @@ func (w *WeComClient) SendMarkdown(ctx context.Context, title, text, toUser stri
 }
 
 func splitUTF8ByBytes(s string, maxBytes int) []string {
+	trimmedAll := strings.TrimSpace(s)
+	if trimmedAll == "" {
+		return nil
+	}
 	if len(s) <= maxBytes {
-		return []string{s}
+		return []string{trimmedAll}
 	}
 	var chunks []string
+	appendChunk := func(raw string) {
+		if t := strings.TrimSpace(raw); t != "" {
+			chunks = append(chunks, t)
+		}
+	}
 	var cur strings.Builder
 	for _, line := range strings.Split(s, "\n") {
+		// 规范化纯空白超长行，防止切分产生空分片触发企微空消息报错
+		if strings.TrimSpace(line) == "" {
+			line = ""
+		}
 		lineBytes := line + "\n"
 		if len(lineBytes) > maxBytes {
 			if cur.Len() > 0 {
-				chunks = append(chunks, strings.TrimSpace(cur.String()))
+				appendChunk(cur.String())
 				cur.Reset()
 			}
 			rem := line
@@ -339,7 +355,7 @@ func splitUTF8ByBytes(s string, maxBytes int) []string {
 				if cut == 0 {
 					_, cut = utf8.DecodeRuneInString(rem)
 				}
-				chunks = append(chunks, strings.TrimSpace(rem[:cut]))
+				appendChunk(rem[:cut])
 				rem = rem[cut:]
 			}
 			if strings.TrimSpace(rem) != "" {
@@ -349,13 +365,13 @@ func splitUTF8ByBytes(s string, maxBytes int) []string {
 			continue
 		}
 		if cur.Len()+len(lineBytes) > maxBytes {
-			chunks = append(chunks, strings.TrimSpace(cur.String()))
+			appendChunk(cur.String())
 			cur.Reset()
 		}
 		cur.WriteString(lineBytes)
 	}
 	if cur.Len() > 0 {
-		chunks = append(chunks, strings.TrimSpace(cur.String()))
+		appendChunk(cur.String())
 	}
 	return chunks
 }

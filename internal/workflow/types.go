@@ -253,7 +253,7 @@ func (a *Action) UnmarshalJSON(data []byte) error {
 	if rawRetry, ok := raw["retry"]; ok && !isJSONNullOrEmpty(rawRetry) && !isJSONArray(rawRetry) {
 		var rc RetryConfig
 		if err := json.Unmarshal(rawRetry, &rc); err == nil {
-			if isJSONObject(rawRetry) || rc.MaxAttempts > 0 || rc.Interval > 0 || rc.Backoff > 0 || len(rc.Extra) > 0 {
+			if isJSONObject(rawRetry) || rc.MaxAttempts != 0 || rc.Interval != 0 || rc.Backoff != 0 || len(rc.Extra) > 0 {
 				out.Retry = &rc
 			}
 		}

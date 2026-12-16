@@ -42,19 +42,45 @@ func ParseSemver(raw string) (Semver, error) {
 	if len(parts) < 2 || len(parts) > 3 {
 		return Semver{}, fmt.Errorf("无效的语义化版本号: %q", orig)
 	}
-	major, err := strconv.Atoi(parts[0])
-	if err != nil || major < 0 {
-		return Semver{}, fmt.Errorf("版本号主段无效: %q", orig)
+	parseCoreNum := func(seg, label string) (int, error) {
+		if !isASCIIAllDigits(seg) {
+			return 0, fmt.Errorf("版本号%s段无效: %q", label, orig)
+		}
+		if len(seg) > 1 && seg[0] == '0' {
+			return 0, fmt.Errorf("版本号%s段不允许前导零: %q", label, orig)
+		}
+		v, err := strconv.Atoi(seg)
+		if err != nil || v < 0 {
+			return 0, fmt.Errorf("版本号%s段无效: %q", label, orig)
+		}
+		return v, nil
 	}
-	minor, err := strconv.Atoi(parts[1])
-	if err != nil || minor < 0 {
-		return Semver{}, fmt.Errorf("版本号次段无效: %q", orig)
+	major, err := parseCoreNum(parts[0], "主")
+	if err != nil {
+		return Semver{}, err
+	}
+	minor, err := parseCoreNum(parts[1], "次")
+	if err != nil {
+		return Semver{}, err
 	}
 	patch := 0
 	if len(parts) == 3 {
-		patch, err = strconv.Atoi(parts[2])
-		if err != nil || patch < 0 {
-			return Semver{}, fmt.Errorf("版本号修订段无效: %q", orig)
+		patch, err = parseCoreNum(parts[2], "修订")
+		if err != nil {
+			return Semver{}, err
+		}
+	}
+	if strings.Contains(orig, "-") && pre == "" {
+		return Semver{}, fmt.Errorf("版本号预发布段不能为空: %q", orig)
+	}
+	if pre != "" {
+		if err := validatePrerelease(pre, orig); err != nil {
+			return Semver{}, err
+		}
+	}
+	if build != "" {
+		if err := validateBuildMeta(build, orig); err != nil {
+			return Semver{}, err
 		}
 	}
 
@@ -66,6 +92,55 @@ func ParseSemver(raw string) (Semver, error) {
 		Build:      build,
 		Raw:        orig,
 	}, nil
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSemverIdentChar(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-'
+}
+
+func validatePrerelease(pre, orig string) error {
+	segs := strings.Split(pre, ".")
+	for _, seg := range segs {
+		if seg == "" {
+			return fmt.Errorf("版本号预发布标识包含空段: %q", orig)
+		}
+		for i := 0; i < len(seg); i++ {
+			if !isValidSemverIdentChar(seg[i]) {
+				return fmt.Errorf("版本号预发布标识包含非法字符: %q", orig)
+			}
+		}
+		if isASCIIAllDigits(seg) && len(seg) > 1 && seg[0] == '0' {
+			return fmt.Errorf("版本号数字预发布标识不允许前导零: %q", orig)
+		}
+	}
+	return nil
+}
+
+func validateBuildMeta(build, orig string) error {
+	segs := strings.Split(build, ".")
+	for _, seg := range segs {
+		if seg == "" {
+			return fmt.Errorf("版本号构建元数据包含空段: %q", orig)
+		}
+		for i := 0; i < len(seg); i++ {
+			if !isValidSemverIdentChar(seg[i]) {
+				return fmt.Errorf("版本号构建元数据包含非法字符: %q", orig)
+			}
+		}
+	}
+	return nil
 }
 
 // isReleaseFlavorSuffix 判断 -go 等仅标识发行形态而非 alpha/beta/rc/dev 预发布的后缀。
@@ -127,6 +202,24 @@ func CompareSemver(aStr, bStr string) (int, error) {
 	return comparePrerelease(a.Prerelease, b.Prerelease), nil
 }
 
+func compareUnsignedDecimalStrings(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
 func comparePrerelease(a, b string) int {
 	pa := strings.Split(a, ".")
 	pb := strings.Split(b, ".")
@@ -138,17 +231,16 @@ func comparePrerelease(a, b string) int {
 		if pa[i] == pb[i] {
 			continue
 		}
-		ai, aErr := strconv.Atoi(pa[i])
-		bi, bErr := strconv.Atoi(pb[i])
+		aNum := isASCIIAllDigits(pa[i])
+		bNum := isASCIIAllDigits(pb[i])
 		switch {
-		case aErr == nil && bErr == nil:
-			if ai < bi {
-				return -1
+		case aNum && bNum:
+			if cmp := compareUnsignedDecimalStrings(pa[i], pb[i]); cmp != 0 {
+				return cmp
 			}
-			return 1
-		case aErr == nil:
+		case aNum:
 			return -1
-		case bErr == nil:
+		case bNum:
 			return 1
 		default:
 			if pa[i] < pb[i] {

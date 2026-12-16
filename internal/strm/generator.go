@@ -68,7 +68,8 @@ const (
 // GenerateRequest 表示一次单目录或多映射全量 STRM 扫描生成请求。
 type GenerateRequest struct {
 	Mappings        []SyncMapping `json:"mappings"`
-	Mode            GenerateMode  `json:"mode"` // incremental | overwrite | sync_clean
+	AllMappings     []SyncMapping `json:"all_mappings,omitempty"` // 可选全量映射清单，用于共享 strm_dir 下单目录 sync_clean 识别兄弟映射防止误删
+	Mode            GenerateMode  `json:"mode"`                   // incremental | overwrite | sync_clean
 	StagingPrefixes []string      `json:"staging_prefixes,omitempty"`
 }
 
@@ -401,6 +402,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 	type rootCleanAgg struct {
 		root      string
 		generated map[string]bool
+		mappings  []SyncMapping
 		hadErrors bool
 	}
 	aggByRoot := make(map[string]*rootCleanAgg)
@@ -430,6 +432,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 				aggByRoot[cleanRoot] = agg
 				orderedRoots = append(orderedRoots, cleanRoot)
 			}
+			agg.mappings = append(agg.mappings, m)
 			for p := range generated {
 				agg.generated[p] = true
 			}
@@ -442,12 +445,19 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 		g.mu.Unlock()
 	}
 
-	// sync_clean 模式：先跨映射汇总（处理共用与嵌套 strmRoot），仅在零列举/解析错误且未取消时安全清理孤儿 .strm
+	// sync_clean 模式：先跨映射汇总（处理共用与嵌套 strmRoot），仅在零列举/解析错误且未取消时安全清理孤儿 .strm。
+	// BUG-098：当多个映射共用同一 strmRoot 而本轮仅扫描其中单目录/子集时，严禁把同根下其他映射的 .strm 误判为孤儿删除！
 	if mode == GenerateModeSyncClean && ctx.Err() == nil && len(orderedRoots) > 0 {
 		allGenerated := make(map[string]bool)
 		for _, r := range orderedRoots {
 			for p := range aggByRoot[r].generated {
 				allGenerated[p] = true
+			}
+		}
+		projCloudRoot := ""
+		if g.writer != nil {
+			if cr := strings.TrimSpace(g.writer.Projector().CloudRoot); cr != "" {
+				projCloudRoot = path.Clean("/" + strings.TrimLeft(cr, "/"))
 			}
 		}
 		sep := string(os.PathSeparator)
@@ -484,28 +494,157 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			if coveredByParent {
 				continue
 			}
-			_ = filepath.WalkDir(r, func(p string, d fs.DirEntry, walkErr error) error {
-				if walkErr != nil || d.IsDir() {
-					return nil
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
-					return nil
-				}
-				if !allGenerated[filepath.Clean(p)] {
-					if err := g.writer.SafeDeleteStrm(ctx, p); err == nil {
+
+			cleanDirs, requireStoreMatch := resolveSyncCleanScopes(r, agg.mappings, req.AllMappings, projCloudRoot)
+			for _, scanDir := range cleanDirs {
+				_ = filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, walkErr error) error {
+					if walkErr != nil || d.IsDir() {
+						return nil
+					}
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					if IsProtectedCompanionPath(p) || !strings.HasSuffix(strings.ToLower(p), ".strm") {
+						return nil
+					}
+					cleanP := filepath.Clean(p)
+					if allGenerated[cleanP] {
+						return nil
+					}
+					if !g.isStrmOwnedByMappings(ctx, cleanP, agg.mappings, requireStoreMatch) {
+						return nil
+					}
+					if err := g.writer.SafeDeleteStrm(ctx, cleanP); err == nil {
 						g.mu.Lock()
 						g.status.CleanedOrphans++
 						g.mu.Unlock()
 					}
-				}
-				return nil
-			})
+					return nil
+				})
+			}
 		}
 	}
 	return firstErr
+}
+
+func normSyncCloudDir(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if s == "" {
+		return "/"
+	}
+	return path.Clean("/" + strings.TrimLeft(s, "/"))
+}
+
+func normSyncSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "u115"
+	}
+	return s
+}
+
+func mappingNamespaceSubdir(strmRoot, cloudDir, projCloudRoot string) string {
+	cDir := normSyncCloudDir(cloudDir)
+	if cDir == "/" {
+		return ""
+	}
+	if projCloudRoot != "" && strings.EqualFold(cDir, projCloudRoot) {
+		return ""
+	}
+	relSub := strings.TrimLeft(cDir, "/")
+	if projCloudRoot != "" && projCloudRoot != "/" && strings.HasPrefix(strings.ToLower(cDir), strings.ToLower(projCloudRoot)+"/") {
+		relSub = strings.TrimLeft(cDir[len(projCloudRoot):], "/")
+	}
+	if relSub == "" {
+		return ""
+	}
+	cleanRootSlash := filepath.ToSlash(filepath.Clean(strmRoot))
+	if strings.EqualFold(cleanRootSlash, "/"+relSub) || strings.HasSuffix(strings.ToLower(cleanRootSlash), "/"+strings.ToLower(relSub)) {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(strmRoot), filepath.FromSlash(relSub))
+}
+
+// resolveSyncCleanScopes 计算共享或独占 strmRoot 的安全清理范围，防止单目录 sync_clean 误删同根下其他映射的 .strm。
+func resolveSyncCleanScopes(strmRoot string, scannedMappings, allMappings []SyncMapping, projCloudRoot string) (cleanDirs []string, requireStoreMatch bool) {
+	cleanRoot := filepath.Clean(strmRoot)
+	scannedKeys := make(map[string]bool, len(scannedMappings))
+	for _, m := range scannedMappings {
+		scannedKeys[normSyncSlug(m.StorageSlug)+":"+strings.ToLower(normSyncCloudDir(m.CloudDir))] = true
+	}
+
+	hasUnscannedSibling := false
+	for _, m := range allMappings {
+		if !m.Enabled || strings.TrimSpace(m.CloudDir) == "" {
+			continue
+		}
+		mRoot := filepath.Clean(strings.TrimSpace(m.StrmDir))
+		if mRoot == "" || mRoot == "." {
+			continue
+		}
+		if !strings.EqualFold(mRoot, cleanRoot) && !domain.PathSameOrUnder(mRoot, cleanRoot) {
+			continue
+		}
+		key := normSyncSlug(m.StorageSlug) + ":" + strings.ToLower(normSyncCloudDir(m.CloudDir))
+		if !scannedKeys[key] {
+			hasUnscannedSibling = true
+			break
+		}
+	}
+
+	// 检查每个已扫描映射是否在共享根下对应独立的子目录命名空间（如 sharedRoot/A 对应 CloudDir=/A）
+	var nsDirs []string
+	nsSeen := make(map[string]bool)
+	allHaveExistingNS := len(scannedMappings) > 0
+	for _, m := range scannedMappings {
+		ns := mappingNamespaceSubdir(cleanRoot, m.CloudDir, projCloudRoot)
+		if ns == "" {
+			allHaveExistingNS = false
+			continue
+		}
+		if fi, err := os.Stat(ns); err == nil && fi.IsDir() {
+			cleanNS := filepath.Clean(ns)
+			if !nsSeen[cleanNS] {
+				nsSeen[cleanNS] = true
+				nsDirs = append(nsDirs, cleanNS)
+			}
+		} else {
+			allHaveExistingNS = false
+		}
+	}
+	if allHaveExistingNS && len(nsDirs) > 0 {
+		return nsDirs, false
+	}
+	if hasUnscannedSibling {
+		if len(nsDirs) > 0 {
+			return nsDirs, false
+		}
+		// 共享根存在未扫描的兄弟映射且无独立子目录隔离：仅允许清理数据库明确归属本轮扫描映射的记录
+		return []string{cleanRoot}, true
+	}
+	return []string{cleanRoot}, false
+}
+
+func (g *Generator) isStrmOwnedByMappings(ctx context.Context, strmPath string, mappings []SyncMapping, requireStoreMatch bool) bool {
+	if g.store == nil {
+		return !requireStoreMatch
+	}
+	rec, err := g.store.GetStrmByPath(ctx, strmPath)
+	if err != nil || rec == nil {
+		return !requireStoreMatch
+	}
+	recSlug := normSyncSlug(rec.StorageSlug)
+	recCloud := normSyncCloudDir(rec.CloudPath)
+	for _, m := range mappings {
+		if normSyncSlug(m.StorageSlug) != recSlug {
+			continue
+		}
+		mCloud := normSyncCloudDir(m.CloudDir)
+		if mCloud == "/" || strings.EqualFold(recCloud, mCloud) || strings.HasPrefix(strings.ToLower(recCloud), strings.ToLower(mCloud)+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Generator) recordError(err error) {

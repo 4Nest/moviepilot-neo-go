@@ -129,6 +129,29 @@ func (s *Simulator) Simulate(ctx context.Context, req WorkflowSimulateRequest) W
 		}
 	}
 
+	if req.ExecutionConfig != nil {
+		if req.ExecutionConfig.MaxWorkers < 0 || req.ExecutionConfig.MaxWorkers > MaxWorkflowWorkers {
+			diagnostics = append(diagnostics, WorkflowSimulateDiagnostic{
+				Level:   "error",
+				Message: fmt.Sprintf("工作流 execution_config.max_workers 超出合法范围（0~%d）: %d", MaxWorkflowWorkers, req.ExecutionConfig.MaxWorkers),
+			})
+		}
+	}
+	for _, a := range req.Actions {
+		for _, msg := range validateActionExecutionParams(a) {
+			var nid *string
+			if strings.TrimSpace(a.ID) != "" {
+				v := a.ID
+				nid = &v
+			}
+			diagnostics = append(diagnostics, WorkflowSimulateDiagnostic{
+				Level:   "error",
+				NodeID:  nid,
+				Message: msg,
+			})
+		}
+	}
+
 	flows, edgeKeys, outgoing, incoming := s.parseFlows(req.Flows, actions, &diagnostics)
 
 	// 1. 静态图结构诊断：环路/起点、孤立节点、输入契约断层
@@ -139,7 +162,14 @@ func (s *Simulator) Simulate(ctx context.Context, req WorkflowSimulateRequest) W
 	// 2. 按完整拓扑与策略语义执行纯内存无副作用模拟
 	simRes := s.runTopologicalSimulation(ctx, actions, order, flows, edgeKeys, outgoing, incoming, scenario, req.ExecutionState, &diagnostics)
 
-	overallSuccess := simRes.success && !hasCycleErr
+	hasStaticErr := hasCycleErr
+	for _, d := range diagnostics {
+		if d.Level == "error" {
+			hasStaticErr = true
+			break
+		}
+	}
+	overallSuccess := simRes.success && !hasStaticErr
 	summary := s.buildSummary(scenario, overallSuccess, hasCycleErr, len(actions), simRes.nodes, simRes.executionOrder)
 
 	if diagnostics == nil {
@@ -186,9 +216,9 @@ func (s *Simulator) parseActions(raw []Action, diags *[]WorkflowSimulateDiagnost
 		if _, dup := actions[a.ID]; dup {
 			nid := a.ID
 			*diags = append(*diags, WorkflowSimulateDiagnostic{
-				Level:   "warning",
+				Level:   "error",
 				NodeID:  &nid,
-				Message: fmt.Sprintf("存在重复的节点 ID「%s」，后续定义已覆盖前序节点", a.ID),
+				Message: fmt.Sprintf("存在重复的节点 ID「%s」", a.ID),
 			})
 		} else {
 			order = append(order, a.ID)
@@ -237,9 +267,9 @@ func (s *Simulator) parseFlows(
 				nid = &v
 			}
 			*diags = append(*diags, WorkflowSimulateDiagnostic{
-				Level:   "warning",
+				Level:   "error",
 				NodeID:  nid,
-				Message: fmt.Sprintf("连线引用了不存在的节点「%s」，模拟时已忽略", missing),
+				Message: fmt.Sprintf("连线引用了不存在的节点「%s」", missing),
 			})
 			continue
 		}

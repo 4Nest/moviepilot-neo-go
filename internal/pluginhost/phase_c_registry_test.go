@@ -400,6 +400,7 @@ permissions:
 			art = pluginsdk.RegistryArtifact{URL: srvURL + "/dl/1.2.0.tar.gz", SHA256: sha12Bad}
 			perms = []string{pluginsdk.PermKVRead, pluginsdk.PermSiteRead}
 		case "tampered-sha":
+			ver = "1.0.0"
 			art = pluginsdk.RegistryArtifact{URL: srvURL + "/dl/1.0.0.tar.gz", SHA256: strings.Repeat("a", 64)}
 		}
 		idx := pluginsdk.RegistryIndex{

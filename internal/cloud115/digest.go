@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,9 +184,23 @@ func CalcRangeSHA1(localPath string, start, end int64) (string, error) {
 	if start < 0 || end < start {
 		return "", fmt.Errorf("cloud115: 非法二次认证区间 [%d, %d]", start, end)
 	}
+	diff := end - start
+	if diff == math.MaxInt64 {
+		return "", fmt.Errorf("cloud115: 二次认证区间 [%d, %d] 长度溢出", start, end)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return "", err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	size := fi.Size()
+	if size <= 0 || start >= size || end >= size {
+		_ = f.Close()
+		return "", fmt.Errorf("cloud115: 二次认证区间 [%d, %d] 越界（文件大小 %d）", start, end, size)
 	}
 	reader := NewDropBehindReader(f, defaultDropBehindSize)
 	defer reader.Close()
@@ -195,7 +210,7 @@ func CalcRangeSHA1(localPath string, start, end int64) (string, error) {
 	}
 
 	h := sha1.New()
-	remaining := end - start + 1
+	remaining := diff + 1
 	buf := make([]byte, 1024*1024)
 	for remaining > 0 {
 		want := int64(len(buf))
@@ -208,11 +223,17 @@ func CalcRangeSHA1(localPath string, start, end int64) (string, error) {
 			remaining -= int64(n)
 		}
 		if rerr == io.EOF {
+			if remaining > 0 {
+				return "", fmt.Errorf("cloud115: 二次认证区间 [%d, %d] 读取不足，仍缺 %d 字节: %w", start, end, remaining, io.ErrUnexpectedEOF)
+			}
 			break
 		}
 		if rerr != nil {
 			return "", rerr
 		}
+	}
+	if remaining > 0 {
+		return "", fmt.Errorf("cloud115: 二次认证区间 [%d, %d] 读取不足，仍缺 %d 字节: %w", start, end, remaining, io.ErrUnexpectedEOF)
 	}
 	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
 }

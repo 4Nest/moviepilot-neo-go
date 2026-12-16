@@ -664,14 +664,17 @@ func TestMultiManagerResolveTargetDefaultAndBT(t *testing.T) {
 		t.Fatalf("站点绑定下载器优先级错误: dl=%q btPath=%q", dl, btPath)
 	}
 
-	// 4. 显式指定下载器最高优先级；若显式指定已失效则安全回退
+	// 4. 显式指定下载器最高优先级；若显式指定已失效严禁静默回退默认实例（BUG-177）
 	dl, btPath = mgr.ResolveTarget("BT", "Main", false)
 	if dl != "BT" || btPath != "" {
 		t.Fatalf("显式指定下载器优先级错误: dl=%q btPath=%q", dl, btPath)
 	}
 	dl, btPath = mgr.ResolveTarget("RemovedDL", "", false)
-	if dl != "Main" || btPath != "" {
-		t.Fatalf("失效下载器应回退到默认 Main: dl=%q btPath=%q", dl, btPath)
+	if dl != "RemovedDL" || btPath != "" {
+		t.Fatalf("失效显式下载器不得回退到默认 Main: dl=%q btPath=%q", dl, btPath)
+	}
+	if _, _, err := mgr.ResolveTargetStrict("RemovedDL", "", false); !errors.Is(err, ErrDownloaderNotFound) {
+		t.Fatalf("ResolveTargetStrict 对不存在显式下载器应返回 ErrDownloaderNotFound，实际 err=%v", err)
 	}
 
 	// 5. 热重载取消 Main 的 default 后重新切换默认

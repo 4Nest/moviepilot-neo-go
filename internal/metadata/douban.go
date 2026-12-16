@@ -47,6 +47,11 @@ const (
 	doubanSearchEnrichCap = 5
 )
 
+type doubanDiscoverCursorState struct {
+	offsets   map[int]int
+	updatedAt time.Time
+}
+
 // DoubanClient 实现豆瓣移动端 Rexxar 主通道 + Web 页面/Suggest 兜底并发补全客户端。
 type DoubanClient struct {
 	rexxarBase string
@@ -56,10 +61,12 @@ type DoubanClient struct {
 	mu         sync.RWMutex
 	client     *http.Client
 
-	subjectCache *ttlLRUCache[*domain.MediaInfo]
-	subjectSF    *singleflightGroup[*domain.MediaInfo]
-	searchCache  *ttlLRUCache[[]DiscoverItem]
-	searchSF     *singleflightGroup[[]DiscoverItem]
+	subjectCache    *ttlLRUCache[*domain.MediaInfo]
+	subjectSF       *singleflightGroup[*domain.MediaInfo]
+	searchCache     *ttlLRUCache[[]DiscoverItem]
+	searchSF        *singleflightGroup[[]DiscoverItem]
+	discoverCurMu   sync.Mutex
+	discoverCursors map[string]*doubanDiscoverCursorState
 }
 
 // NewDoubanClient 构造豆瓣双通道客户端。
@@ -69,15 +76,16 @@ func NewDoubanClient(cfg DoubanConfig) *DoubanClient {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &DoubanClient{
-		rexxarBase:   strings.TrimRight(firstNonEmpty(cfg.RexxarBaseURL, defaultDoubanRexxarBase), "/"),
-		webBase:      strings.TrimRight(firstNonEmpty(cfg.WebBaseURL, defaultDoubanWebBase), "/"),
-		cookie:       strings.TrimSpace(cfg.Cookie),
-		ua:           firstNonEmpty(cfg.UserAgent, defaultDoubanUA),
-		client:       hc,
-		subjectCache: newTTLLRUCache[*domain.MediaInfo](1024),
-		subjectSF:    newSingleflightGroup[*domain.MediaInfo](),
-		searchCache:  newTTLLRUCache[[]DiscoverItem](512),
-		searchSF:     newSingleflightGroup[[]DiscoverItem](),
+		rexxarBase:      strings.TrimRight(firstNonEmpty(cfg.RexxarBaseURL, defaultDoubanRexxarBase), "/"),
+		webBase:         strings.TrimRight(firstNonEmpty(cfg.WebBaseURL, defaultDoubanWebBase), "/"),
+		cookie:          strings.TrimSpace(cfg.Cookie),
+		ua:              firstNonEmpty(cfg.UserAgent, defaultDoubanUA),
+		client:          hc,
+		subjectCache:    newTTLLRUCache[*domain.MediaInfo](1024),
+		subjectSF:       newSingleflightGroup[*domain.MediaInfo](),
+		searchCache:     newTTLLRUCache[[]DiscoverItem](512),
+		searchSF:        newSingleflightGroup[[]DiscoverItem](),
+		discoverCursors: make(map[string]*doubanDiscoverCursorState),
 	}
 }
 
@@ -630,11 +638,13 @@ func (c *DoubanClient) searchWebSuggest(ctx context.Context, keyword string, lim
 		if strings.EqualFold(anyToStr(it["type"]), "movie") {
 			mt = domain.MediaTypeMovie
 		}
+		subTitle := strings.TrimSpace(anyToStr(it["sub_title"]))
 		out = append(out, doubanSearchCandidate{
 			id:            sid,
 			title:         strings.TrimSpace(anyToStr(it["title"])),
-			originalTitle: strings.TrimSpace(anyToStr(it["sub_title"])),
-			year:          extractYearStr(anyToStr(it["year"])),
+			originalTitle: strings.TrimSpace(anyToStr(it["original_title"])),
+			subtitle:      subTitle,
+			year:          firstNonEmpty(extractYearStr(anyToStr(it["year"])), extractYearStr(subTitle)),
 			poster:        strings.TrimSpace(anyToStr(it["img"])),
 			mediaType:     mt,
 		})
@@ -832,8 +842,57 @@ func (c *DoubanClient) GetChart(ctx context.Context, chartType string, start, co
 	return out, nil
 }
 
+const (
+	doubanDiscoverCursorTTL = 15 * time.Minute
+	doubanDiscoverCursorMax = 256
+)
+
+func (c *DoubanClient) lookupDiscoverRawStart(key string, logicalStart int) int {
+	if logicalStart <= 0 {
+		return 0
+	}
+	c.discoverCurMu.Lock()
+	defer c.discoverCurMu.Unlock()
+	st := c.discoverCursors[key]
+	if st == nil || time.Since(st.updatedAt) > doubanDiscoverCursorTTL {
+		return logicalStart
+	}
+	if rawStart, ok := st.offsets[logicalStart]; ok {
+		return rawStart
+	}
+	return logicalStart
+}
+
+func (c *DoubanClient) saveDiscoverCursor(key string, logicalStart, nextLogicalStart, nextRawStart int) {
+	now := time.Now()
+	c.discoverCurMu.Lock()
+	defer c.discoverCurMu.Unlock()
+	if c.discoverCursors == nil {
+		c.discoverCursors = make(map[string]*doubanDiscoverCursorState)
+	}
+	if logicalStart == 0 || c.discoverCursors[key] == nil || now.Sub(c.discoverCursors[key].updatedAt) > doubanDiscoverCursorTTL {
+		if len(c.discoverCursors) >= doubanDiscoverCursorMax {
+			for k, v := range c.discoverCursors {
+				if now.Sub(v.updatedAt) > doubanDiscoverCursorTTL {
+					delete(c.discoverCursors, k)
+				}
+			}
+			if len(c.discoverCursors) >= doubanDiscoverCursorMax {
+				clear(c.discoverCursors)
+			}
+		}
+		c.discoverCursors[key] = &doubanDiscoverCursorState{
+			offsets:   map[int]int{0: 0},
+			updatedAt: now,
+		}
+	}
+	st := c.discoverCursors[key]
+	st.offsets[nextLogicalStart] = nextRawStart
+	st.updatedAt = now
+}
+
 // Discover 对接豆瓣 6 维探索筛选接口（rexxar/api/v2/{movie|tv}/recommend），支持排序、风格/地区/年代标签及翻页；
-// 自动剔除 type=="chart" 的推广榜单卡片，失败时安全回退 GetChart。
+// 自动剔除 type=="chart" 等推广榜单卡片并按上游原始索引偏移推进游标，确保跨页无重复、无遗漏；失败时安全回退 GetChart。
 func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType, sortBy, tags string, start, count int) ([]DiscoverItem, error) {
 	if count <= 0 {
 		count = 20
@@ -853,26 +912,49 @@ func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType,
 	if sortVal == "" {
 		sortVal = "U"
 	}
+	normTags := strings.TrimSpace(tags)
+	cursorKey := kind + "|" + sortVal + "|" + normTags
 
-	u, err := url.Parse(fmt.Sprintf("%s/%s/recommend", c.rexxarBase, kind))
+	baseU, err := url.Parse(fmt.Sprintf("%s/%s/recommend", c.rexxarBase, kind))
 	if err != nil {
 		return c.GetChart(ctx, fallbackChart, start, count)
 	}
-	q := u.Query()
-	q.Set("refresh", "0")
-	q.Set("start", strconv.Itoa(start))
-	q.Set("count", strconv.Itoa(count+4)) // 多拉几条抵消 chart 推广卡片被过滤的损耗
-	q.Set("selected_categories", "{}")
-	q.Set("uncollect", "false")
-	q.Set("tags", strings.TrimSpace(tags))
-	q.Set("sort", sortVal)
-	u.RawQuery = q.Encode()
 
-	payload, err := c.getJSONMap(ctx, u.String())
-	if err == nil {
+	rawCursor := c.lookupDiscoverRawStart(cursorKey, start)
+	out := make([]DiscoverItem, 0, count)
+	reqBatchSize := count + 4
+	nextRawCursor := rawCursor
+	succeededAny := false
+
+	// 最多连续补拉 3 批，防止上游连续插入多张推广卡导致单页凑不满 count
+	for round := 0; round < 3 && len(out) < count; round++ {
+		u := *baseU
+		q := u.Query()
+		q.Set("refresh", "0")
+		q.Set("start", strconv.Itoa(rawCursor))
+		q.Set("count", strconv.Itoa(reqBatchSize))
+		q.Set("selected_categories", "{}")
+		q.Set("uncollect", "false")
+		q.Set("tags", normTags)
+		q.Set("sort", sortVal)
+		u.RawQuery = q.Encode()
+
+		payload, derr := c.getJSONMap(ctx, u.String())
+		if derr != nil {
+			if !succeededAny {
+				return c.GetChart(ctx, fallbackChart, start, count)
+			}
+			break
+		}
+		succeededAny = true
 		rawItems, _ := payload["items"].([]any)
-		out := make([]DiscoverItem, 0, count)
+		if len(rawItems) == 0 {
+			break
+		}
+
+		consumedInBatch := 0
 		for idx, raw := range rawItems {
+			consumedInBatch = idx + 1
 			m, ok := raw.(map[string]any)
 			if !ok {
 				continue
@@ -913,15 +995,24 @@ func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType,
 				VoteAverage:   voteAvg,
 				VoteCount:     voteCount,
 				Genres:        parseDoubanCardSubtitleGenres(cardSub),
-				Rank:          start + idx + 1,
+				Rank:          start + len(out) + 1,
 			})
 			if len(out) >= count {
 				break
 			}
 		}
-		if len(out) > 0 {
-			return out, nil
+		nextRawCursor = rawCursor + consumedInBatch
+		if len(out) >= count || len(rawItems) < reqBatchSize {
+			break
 		}
+		rawCursor = nextRawCursor
+	}
+	if len(out) > 0 {
+		c.saveDiscoverCursor(cursorKey, start, start+len(out), nextRawCursor)
+		return out, nil
+	}
+	if succeededAny && start > 0 {
+		return out, nil
 	}
 	return c.GetChart(ctx, fallbackChart, start, count)
 }

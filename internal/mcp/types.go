@@ -97,12 +97,13 @@ func (e *scopeStaticError) Error() string { return e.msg }
 
 // Principal 表示已通过 MCP 鉴权的实时主体（区分全局 API_TOKEN 与个人 mpm_ 令牌）。
 type Principal struct {
-	AuthType string   `json:"auth_type"` // global_api_token | personal_mcp_key
-	IsAdmin  bool     `json:"is_admin"`
-	Username string   `json:"username"`
-	UserID   int64    `json:"user_id,omitempty"`
-	KeyID    string   `json:"key_id,omitempty"`
-	Scopes   []string `json:"scopes,omitempty"`
+	AuthType       string   `json:"auth_type"` // global_api_token | personal_mcp_key
+	IsAdmin        bool     `json:"is_admin"`
+	Username       string   `json:"username"`
+	UserID         int64    `json:"user_id,omitempty"`
+	KeyID          string   `json:"key_id,omitempty"`
+	Scopes         []string `json:"scopes,omitempty"`
+	ScopesExplicit bool     `json:"-"` // 标记 scopes 已由密钥显式配置，即便过滤后为空也绝不回退默认权限
 }
 
 // EffectiveScopes 返回主体当前生效的权限范围列表（兼容未显式填充 Scopes 的历史调用）。
@@ -113,7 +114,8 @@ func (p *Principal) EffectiveScopes() []string {
 	if p.AuthType == "global_api_token" {
 		return append([]string(nil), AllScopes...)
 	}
-	if len(p.Scopes) == 0 {
+	// 仅在未配置 scopes（nil 且未显式声明）时回退默认权限；已配置但被过滤为空必须 fail-closed 返回 0 权限
+	if !p.ScopesExplicit && p.Scopes == nil {
 		if p.IsAdmin {
 			return append([]string(nil), AllScopes...)
 		}
@@ -121,10 +123,14 @@ func (p *Principal) EffectiveScopes() []string {
 	}
 	out := make([]string, 0, len(p.Scopes))
 	for _, sc := range p.Scopes {
-		if sc == ScopeAdmin && !p.IsAdmin {
-			continue
+		switch sc {
+		case ScopeRead, ScopeSubscribe, ScopeDownload:
+			out = append(out, sc)
+		case ScopeAdmin:
+			if p.IsAdmin {
+				out = append(out, sc)
+			}
 		}
-		out = append(out, sc)
 	}
 	return out
 }

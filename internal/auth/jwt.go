@@ -200,3 +200,25 @@ func (s *Service) SetOrRefreshResourceCookie(r *http.Request, w http.ResponseWri
 		SameSite: http.SameSiteLaxMode,
 	})
 }
+
+// ClearResourceCookie 立即清除名为 ProjectName("MoviePilot") 的 HttpOnly resource Cookie。
+func (s *Service) ClearResourceCookie(r *http.Request, w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	cookieName := "MoviePilot"
+	if s != nil && s.cfg != nil && s.cfg.ProjectName != "" {
+		cookieName = s.cfg.ProjectName
+	}
+	isHTTPS := r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}

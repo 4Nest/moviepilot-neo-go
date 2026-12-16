@@ -506,15 +506,19 @@ func TestGroup2_CategoryDualEndpointSyncAndLoggingDisposition(t *testing.T) {
 		t.Fatalf("拒绝非法分类 YAML 后原有分类不应丢失: %+v", env.catMatcher.Config())
 	}
 
-	// 3. BUG-027: 日志下载文件名含双引号时安全清洗并通过 mime.FormatMediaType 输出合法 Content-Disposition
-	dlResp, _ := doAuthedJSON(t, http.MethodGet, env.ts.URL+"/api/v1/system/logging/download/weird%22name.log", env.token, nil)
+	// 3. BUG-027 / BUG-196: 日志下载文件名含双引号等非法字符必须被拒绝(400)，合法日志文件通过 mime.FormatMediaType 输出标准 Content-Disposition
+	dlBadResp, _ := doAuthedJSON(t, http.MethodGet, env.ts.URL+"/api/v1/system/logging/download/weird%22name.log", env.token, nil)
+	if dlBadResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("含双引号的非法日志文件名应返回 400，实际=%d", dlBadResp.StatusCode)
+	}
+	dlResp, _ := doAuthedJSON(t, http.MethodGet, env.ts.URL+"/api/v1/system/logging/download/system.log", env.token, nil)
 	if dlResp.StatusCode != http.StatusOK {
-		t.Fatalf("日志下载失败: %d", dlResp.StatusCode)
+		t.Fatalf("合法日志下载失败: %d", dlResp.StatusCode)
 	}
 	cd := dlResp.Header.Get("Content-Disposition")
 	dispType, params, perr := mime.ParseMediaType(cd)
-	if perr != nil || dispType != "attachment" || params["filename"] != "weird_name.log" {
-		t.Fatalf("Content-Disposition 解析异常或未安全清洗双引号: header=%q err=%v params=%v", cd, perr, params)
+	if perr != nil || dispType != "attachment" || params["filename"] != "system.log" {
+		t.Fatalf("Content-Disposition 解析异常: header=%q err=%v params=%v", cd, perr, params)
 	}
 }
 

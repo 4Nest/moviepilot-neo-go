@@ -185,7 +185,7 @@ export default function ProfilePage() {
   const user = useAuthStore(s => s.user)
   const remember = useAuthStore(s => s.remember)
   const setUser = useAuthStore(s => s.setUser)
-  const resetSession = useAuthStore(s => s.resetSession)
+  const logout = useAuthStore(s => s.logout)
   const setCustomizerOpen = useUIStore(s => s.setCustomizerOpen)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -378,8 +378,9 @@ export default function ProfilePage() {
       setNewPassword('')
       setConfirmPassword('')
       toast.success('密码已更新，当前会话已退出，请重新登录')
-      resetSession()
-      navigate('/login', { replace: true })
+      void logout().finally(() => {
+        navigate('/login', { replace: true })
+      })
     },
     onError: err => {
       const msg = err instanceof Error ? err.message : '修改密码失败'
@@ -1856,8 +1857,8 @@ export default function ProfilePage() {
         confirmText="确认退出"
         cancelText="取消"
         tone="danger"
-        onConfirm={() => {
-          resetSession()
+        onConfirm={async () => {
+          await logout()
           navigate('/login', { replace: true })
         }}
       />

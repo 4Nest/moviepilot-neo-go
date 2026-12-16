@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -16,8 +17,8 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/media/recognize", s.RequireUser(s.handleMediaRecognize))
 	s.mux.HandleFunc("GET /api/v1/media/search", s.RequireUser(s.handleMediaSearch))
 	s.mux.HandleFunc("GET /api/v1/media/groups/{tmdbid}", s.RequireUser(s.handleMediaEpisodeGroups))
-	s.mux.HandleFunc("GET /api/v1/media/person/{id}", s.RequireUser(s.handlePersonDetail))
-	s.mux.HandleFunc("GET /api/v1/media/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
+	s.mux.HandleFunc("GET /api/v1/media/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceTMDB)))
+	s.mux.HandleFunc("GET /api/v1/media/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceTMDB)))
 	s.mux.HandleFunc("GET /api/v1/media/category", s.RequireUser(s.handleMediaCategoryRaw))
 	s.mux.HandleFunc("GET /api/v1/media/category/config", s.RequireUser(s.handleMediaCategoryConfig))
 	s.mux.HandleFunc("GET /api/v1/media/category/config/raw", s.RequireAdmin(s.handleMediaCategoryRaw))
@@ -32,18 +33,18 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tmdb/credits/{tmdbid}/{type}", s.RequireUser(s.handleTMDBCredits))
 	s.mux.HandleFunc("GET /api/v1/tmdb/recommend/{tmdbid}/{type}", s.RequireUser(s.handleTMDBRecommend))
 	s.mux.HandleFunc("GET /api/v1/tmdb/similar/{tmdbid}/{type}", s.RequireUser(s.handleTMDBSimilar))
-	s.mux.HandleFunc("GET /api/v1/tmdb/person/{id}", s.RequireUser(s.handlePersonDetail))
-	s.mux.HandleFunc("GET /api/v1/tmdb/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
+	s.mux.HandleFunc("GET /api/v1/tmdb/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceTMDB)))
+	s.mux.HandleFunc("GET /api/v1/tmdb/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceTMDB)))
 	s.mux.HandleFunc("GET /api/v1/tmdb/seasons/{tmdbid}", s.RequireUser(s.handleTMDBSeasons))
-	s.mux.HandleFunc("GET /api/v1/douban/person/{id}", s.RequireUser(s.handlePersonDetail))
-	s.mux.HandleFunc("GET /api/v1/douban/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
-	s.mux.HandleFunc("GET /api/v1/bangumi/person/{id}", s.RequireUser(s.handlePersonDetail))
-	s.mux.HandleFunc("GET /api/v1/bangumi/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
+	s.mux.HandleFunc("GET /api/v1/douban/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceDouban)))
+	s.mux.HandleFunc("GET /api/v1/douban/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceDouban)))
+	s.mux.HandleFunc("GET /api/v1/bangumi/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceBangumi)))
+	s.mux.HandleFunc("GET /api/v1/bangumi/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceBangumi)))
 	s.mux.HandleFunc("GET /api/v1/bangumi/calendar", s.RequireUser(s.handleBangumiCalendar))
 	s.mux.HandleFunc("GET /api/v1/anilist/trending", s.RequireUser(s.handleAniListTrending))
 	s.mux.HandleFunc("GET /api/v1/anilist/popular-this-season", s.RequireUser(s.handleAniListPopularThisSeason))
-	s.mux.HandleFunc("GET /api/v1/anilist/person/{id}", s.RequireUser(s.handlePersonDetail))
-	s.mux.HandleFunc("GET /api/v1/anilist/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
+	s.mux.HandleFunc("GET /api/v1/anilist/person/{id}", s.RequireUser(s.handlePersonDetailForProvider(metadata.SourceAniList)))
+	s.mux.HandleFunc("GET /api/v1/anilist/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceAniList)))
 }
 
 func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
@@ -219,12 +220,29 @@ func (s *Server) handleMediaSearch(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "无效的媒体类型")
 		return
 	}
-	if source != "" && s.deps.Metadata != nil {
-		items, err := s.deps.Metadata.SearchBySource(ctx, source, title, mtype, page)
-		if err == nil {
-			writeJSON(w, http.StatusOK, items)
+	if source != "" {
+		if !metadata.IsValidSearchSource(source) {
+			writeDetailError(w, http.StatusBadRequest, "不支持的媒体搜索数据源: "+source)
 			return
 		}
+		if s.deps.Metadata == nil {
+			writeDetailError(w, http.StatusServiceUnavailable, "元数据服务未初始化")
+			return
+		}
+		items, err := s.deps.Metadata.SearchBySource(ctx, source, title, mtype, page)
+		if err != nil {
+			if errors.Is(err, metadata.ErrUnsupportedSearchSource) {
+				writeDetailError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeDetailError(w, http.StatusBadGateway, "数据源搜索失败: "+err.Error())
+			return
+		}
+		if items == nil {
+			items = []domain.MediaInfo{}
+		}
+		writeJSON(w, http.StatusOK, items)
+		return
 	}
 	if s.deps.MediaChain == nil {
 		writeJSON(w, http.StatusOK, []any{})
@@ -677,18 +695,65 @@ func (s *Server) handleAniListPopularThisSeason(w http.ResponseWriter, r *http.R
 
 func (s *Server) writeAniListSeasonChart(w http.ResponseWriter, r *http.Request, sortBy string) {
 	if s.deps.Metadata == nil {
-		writeJSON(w, http.StatusOK, []any{})
+		writeDetailError(w, http.StatusServiceUnavailable, "元数据服务未初始化")
 		return
 	}
+	qv := r.URL.Query()
+	rawSeason := strings.TrimSpace(qv.Get("season"))
+	if rawSeason != "" {
+		switch strings.ToUpper(rawSeason) {
+		case "WINTER", "SPRING", "SUMMER", "FALL":
+		default:
+			writeDetailError(w, http.StatusBadRequest, "无效的季番参数 season（仅支持 WINTER / SPRING / SUMMER / FALL）")
+			return
+		}
+	}
+
+	page := 1
+	if rawPage := strings.TrimSpace(qv.Get("page")); rawPage != "" {
+		n, err := strconv.Atoi(rawPage)
+		if err != nil || n <= 0 {
+			writeDetailError(w, http.StatusBadRequest, "无效的分页参数 page")
+			return
+		}
+		page = n
+	}
+
+	year := 0
+	if rawYear := strings.TrimSpace(qv.Get("year")); rawYear != "" {
+		n, err := strconv.Atoi(rawYear)
+		if err != nil || n < 1900 || n > 2200 {
+			writeDetailError(w, http.StatusBadRequest, "无效的年份参数 year")
+			return
+		}
+		year = n
+	}
+
+	limit := 20
+	rawCount := firstNonEmptyQuery(r, "count", "limit")
+	if rawCount != "" {
+		n, err := strconv.Atoi(rawCount)
+		if err != nil || n <= 0 || n > 100 {
+			writeDetailError(w, http.StatusBadRequest, "无效的条数参数 count（仅支持 1..100）")
+			return
+		}
+		limit = n
+	}
+
 	items, err := s.deps.Metadata.Discover(r.Context(), metadata.DiscoverRequest{
 		Sources:     []string{metadata.SourceAniList},
 		Category:    "trending",
 		SortBy:      sortBy,
-		AnimeSeason: strings.TrimSpace(r.URL.Query().Get("season")),
-		Year:        parseIntQuery(r, "year", 0),
-		Page:        parseIntQuery(r, "page", 1),
+		AnimeSeason: rawSeason,
+		Year:        year,
+		Page:        page,
+		Limit:       limit,
 	})
-	if err != nil || items == nil {
+	if err != nil {
+		writeDetailError(w, http.StatusBadGateway, "AniList 榜单数据源暂时不可用: "+err.Error())
+		return
+	}
+	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
@@ -783,31 +848,70 @@ func (s *Server) handleTMDBSimilar(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
-func (s *Server) handlePersonDetail(w http.ResponseWriter, r *http.Request) {
-	rawID := strings.TrimSpace(r.PathValue("id"))
-	personID, err := strconv.Atoi(rawID)
-	if err == nil && personID > 0 && s.deps.Metadata != nil {
-		if detail, derr := s.deps.Metadata.GetPersonDetail(r.Context(), personID); derr == nil && detail != nil {
-			writeJSON(w, http.StatusOK, detail)
+func (s *Server) handlePersonDetailForProvider(provider string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rawID := strings.TrimSpace(r.PathValue("id"))
+		personID, err := strconv.Atoi(rawID)
+		if err != nil || personID <= 0 {
+			writeDetailError(w, http.StatusBadRequest, "无效的人物 ID")
 			return
 		}
+		if s.deps.Metadata == nil {
+			writeDetailError(w, http.StatusNotFound, "未查询到对应人物档案")
+			return
+		}
+		detail, derr := s.deps.Metadata.GetPersonDetailByProvider(r.Context(), provider, personID)
+		if derr != nil {
+			if errors.Is(derr, metadata.ErrPersonProviderUnsupported) {
+				writeDetailError(w, http.StatusNotImplemented, derr.Error())
+				return
+			}
+			writeDetailError(w, http.StatusNotFound, "未查询到对应人物档案")
+			return
+		}
+		if detail == nil {
+			writeDetailError(w, http.StatusNotFound, "未查询到对应人物档案")
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
 	}
-	writeDetailError(w, http.StatusNotFound, "未查询到对应人物档案")
+}
+
+func (s *Server) handlePersonCreditsForProvider(provider string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rawID := strings.TrimSpace(r.PathValue("id"))
+		personID, err := strconv.Atoi(rawID)
+		if err != nil || personID <= 0 {
+			writeDetailError(w, http.StatusBadRequest, "无效的人物 ID")
+			return
+		}
+		if s.deps.Metadata == nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		items, derr := s.deps.Metadata.GetPersonCreditsByProvider(r.Context(), provider, personID)
+		if derr != nil {
+			if errors.Is(derr, metadata.ErrPersonProviderUnsupported) {
+				writeDetailError(w, http.StatusNotImplemented, derr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		if items == nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		writeJSON(w, http.StatusOK, items)
+	}
+}
+
+func (s *Server) handlePersonDetail(w http.ResponseWriter, r *http.Request) {
+	s.handlePersonDetailForProvider(metadata.SourceTMDB)(w, r)
 }
 
 func (s *Server) handlePersonCredits(w http.ResponseWriter, r *http.Request) {
-	rawID := strings.TrimSpace(r.PathValue("id"))
-	personID, err := strconv.Atoi(rawID)
-	if err != nil || personID <= 0 || s.deps.Metadata == nil {
-		writeJSON(w, http.StatusOK, []any{})
-		return
-	}
-	items, err := s.deps.Metadata.GetPersonCredits(r.Context(), personID)
-	if err != nil || items == nil {
-		writeJSON(w, http.StatusOK, []any{})
-		return
-	}
-	writeJSON(w, http.StatusOK, items)
+	s.handlePersonCreditsForProvider(metadata.SourceTMDB)(w, r)
 }
 
 func firstNonEmptyQuery(r *http.Request, keys ...string) string {

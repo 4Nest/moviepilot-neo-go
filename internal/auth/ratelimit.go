@@ -53,11 +53,14 @@ func (l *RateLimiter) prune(ts []time.Time, cutoff time.Time) []time.Time {
 	return append(ts[:0], ts[i:]...)
 }
 
-func (l *RateLimiter) evictIfNeededLocked(now time.Time) {
-	if len(l.buckets) < l.maxBuckets {
-		return
+func (l *RateLimiter) limitForKey(k rateKey) int {
+	if k.dim == "ip" {
+		return l.maxIPFailures
 	}
-	cutoff := now.Add(-l.window)
+	return l.maxAccountFailures
+}
+
+func (l *RateLimiter) pruneAllLocked(cutoff time.Time) {
 	for k, ts := range l.buckets {
 		pruned := l.prune(ts, cutoff)
 		if len(pruned) == 0 {
@@ -66,15 +69,64 @@ func (l *RateLimiter) evictIfNeededLocked(now time.Time) {
 			l.buckets[k] = pruned
 		}
 	}
-	for len(l.buckets) >= l.maxBuckets {
-		for k := range l.buckets {
-			delete(l.buckets, k)
-			break
-		}
-	}
 }
 
-// Check 检查是否触发限流；若被限流返回 (false, retryAfterSeconds)。
+// evictIdleIfNeededLocked 仅淘汰过期桶或最旧的非锁定空闲桶；严禁淘汰处于活跃锁定状态的桶。
+// 返回 true 表示当前存在可用容量（len(l.buckets) < l.maxBuckets），返回 false 表示全部桶均为活跃锁定且容量已满。
+func (l *RateLimiter) evictIdleIfNeededLocked(now time.Time) bool {
+	if len(l.buckets) < l.maxBuckets {
+		return true
+	}
+	l.pruneAllLocked(now.Add(-l.window))
+	for len(l.buckets) >= l.maxBuckets {
+		var (
+			victimKey  rateKey
+			victimTime time.Time
+			victimLen  int
+			found      bool
+		)
+		for k, ts := range l.buckets {
+			if len(ts) >= l.limitForKey(k) {
+				// 活跃锁定桶严禁被淘汰
+				continue
+			}
+			lastAt := ts[len(ts)-1]
+			if !found || lastAt.Before(victimTime) || (lastAt.Equal(victimTime) && len(ts) < victimLen) {
+				victimKey = k
+				victimTime = lastAt
+				victimLen = len(ts)
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+		delete(l.buckets, victimKey)
+	}
+	return true
+}
+
+func (l *RateLimiter) minLockedRetryAfterLocked(now time.Time) int {
+	minWait := 0
+	for k, ts := range l.buckets {
+		if len(ts) < l.limitForKey(k) || len(ts) == 0 {
+			continue
+		}
+		rem := int(l.window.Seconds() - now.Sub(ts[0]).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		if minWait == 0 || rem < minWait {
+			minWait = rem
+		}
+	}
+	if minWait < 1 {
+		minWait = 1
+	}
+	return minWait
+}
+
+// Check 检查是否触发限流；若被限流或限流桶全被活跃锁定占满（fail-closed）返回 (false, retryAfterSeconds)。
 func (l *RateLimiter) Check(scope, clientIP, account string) (allowed bool, retryAfter int) {
 	now := time.Now()
 	cutoff := now.Add(-l.window)
@@ -95,14 +147,17 @@ func (l *RateLimiter) Check(scope, clientIP, account string) (allowed bool, retr
 	}
 
 	maxWait := 0
+	hasUnseenKey := false
 	for _, c := range checks {
 		ts, ok := l.buckets[c.key]
 		if !ok {
+			hasUnseenKey = true
 			continue
 		}
 		ts = l.prune(ts, cutoff)
 		if len(ts) == 0 {
 			delete(l.buckets, c.key)
+			hasUnseenKey = true
 			continue
 		}
 		l.buckets[c.key] = ts
@@ -119,6 +174,22 @@ func (l *RateLimiter) Check(scope, clientIP, account string) (allowed bool, retr
 	if maxWait > 0 {
 		return false, maxWait
 	}
+	// 容量被活跃锁定桶占满且无法再追踪新来源/新账号时，执行 fail-closed 拒绝，杜绝洪水驱逐绕过
+	if hasUnseenKey && len(l.buckets) >= l.maxBuckets {
+		l.pruneAllLocked(cutoff)
+		if len(l.buckets) >= l.maxBuckets {
+			hasIdle := false
+			for k, ts := range l.buckets {
+				if len(ts) < l.limitForKey(k) {
+					hasIdle = true
+					break
+				}
+			}
+			if !hasIdle {
+				return false, l.minLockedRetryAfterLocked(now)
+			}
+		}
+	}
 	return true, 0
 }
 
@@ -129,15 +200,24 @@ func (l *RateLimiter) RecordFailure(scope, clientIP, account string) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.evictIfNeededLocked(now)
+
+	recordKey := func(k rateKey) {
+		if ts, exists := l.buckets[k]; exists {
+			l.buckets[k] = append(l.prune(ts, cutoff), now)
+			return
+		}
+		if !l.evictIdleIfNeededLocked(now) {
+			// 所有现有桶均处于活跃锁定，拒绝驱逐以保护活跃锁定状态
+			return
+		}
+		l.buckets[k] = []time.Time{now}
+	}
 
 	if ip := strings.TrimSpace(clientIP); ip != "" {
-		k := rateKey{"ip", scope, ip}
-		l.buckets[k] = append(l.prune(l.buckets[k], cutoff), now)
+		recordKey(rateKey{"ip", scope, ip})
 	}
 	if acc := strings.ToLower(strings.TrimSpace(account)); acc != "" {
-		k := rateKey{"account", scope, acc}
-		l.buckets[k] = append(l.prune(l.buckets[k], cutoff), now)
+		recordKey(rateKey{"account", scope, acc})
 	}
 }
 

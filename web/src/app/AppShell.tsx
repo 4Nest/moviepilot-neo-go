@@ -2089,7 +2089,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const token = useAuthStore(s => s.token)
   const user = useAuthStore(s => s.user)
   const hydrated = useAuthStore(s => s.hydrated)
-  const resetSession = useAuthStore(s => s.resetSession)
+  const logout = useAuthStore(s => s.logout)
   const isAuthRoute = location.pathname === '/login' || location.pathname.startsWith('/login/')
   const isAuthenticated = !isAuthRoute && Boolean(token || user)
 
@@ -2371,8 +2371,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     toast.info(`已切换 UI 模式：${mode === 'auto' ? '自动' : mode === 'desktop' ? '桌面' : '移动'}`)
   }
 
-  const handleLogout = () => {
-    resetSession()
+  const handleLogout = async () => {
+    await logout()
     navigate('/login', { replace: true })
   }
 

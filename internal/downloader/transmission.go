@@ -426,20 +426,27 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 	}
 	if resp.TorrentAdded != nil {
 		hash := NormalizeHash(resp.TorrentAdded.HashString)
-		// Transmission 3.x (RPC < 17) 的 torrent-add 会忽略 labels 参数，需显式补调 SetTorrentTags 写入标签
-		if hash != "" && len(tags) > 0 {
-			ver, known := t.getRPCVersion(ctx)
-			if !known || ver < 17 {
-				if err := t.SetTorrentTags(ctx, []string{hash}, tags, true); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return &AddResult{
+		res := &AddResult{
 			Hash:          hash,
 			Name:          resp.TorrentAdded.Name,
 			AlreadyExists: false,
-		}, nil
+		}
+		// Transmission 3.x (RPC < 17) 的 torrent-add 会忽略 labels 参数，需显式补调 SetTorrentTags 写入标签；
+		// 种子本体已成功创建，若标签补写失败（经幂等重试仍失败）必须保留 AddResult/Hash 并附带明确 Warning，绝不丢弃已建任务。
+		if hash != "" && len(tags) > 0 {
+			ver, known := t.getRPCVersion(ctx)
+			if !known || ver < 17 {
+				tagErr := t.SetTorrentTags(ctx, []string{hash}, tags, true)
+				if tagErr != nil && ctx.Err() == nil {
+					tagErr = t.SetTorrentTags(ctx, []string{hash}, tags, true)
+				}
+				if tagErr != nil {
+					res.TagError = tagErr.Error()
+					res.Warning = fmt.Sprintf("种子已添加但补写标签失败: %v", tagErr)
+				}
+			}
+		}
+		return res, nil
 	}
 	if resp.TorrentDuplicate != nil {
 		return &AddResult{

@@ -118,6 +118,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// BUG-090：个人密钥显式配置的 scopes 经角色过滤后为空时，必须 0 权限 fail-closed 拒绝一切请求
+	if principal.AuthType == "personal_mcp_key" && len(principal.EffectiveScopes()) == 0 {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"detail":  "当前 MCP 密钥无任何有效权限范围，请求已拒绝",
+			"success": false,
+		})
+		return
+	}
 
 	subPath := normalizeMCPSubPath(r.URL.Path)
 
@@ -155,6 +163,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.visibleResourceInfos(principal))
 
 	case subPath == "/prompts" && r.Method == http.MethodGet:
+		if !principal.HasScope(ScopeRead) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"detail": "当前密钥缺少 'read' 权限范围，无权读取提示词"})
+			return
+		}
 		writeJSON(w, http.StatusOK, s.visiblePromptInfos(principal))
 
 	default:
@@ -202,10 +214,21 @@ func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request, principal
 		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrParseError, "Parse error", errMsg))
 		return
 	}
+	// BUG-171：严格检查尾随 JSON token，拒绝单次请求内拼接多值 JSON
+	var trailing any
+	if terr := dec.Decode(&trailing); terr != io.EOF {
+		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrParseError, "Parse error", "请求体包含多余的尾随 JSON 内容"))
+		return
+	}
 
-	reqID, hasID := rawObj["id"]
-	if reqID == nil {
-		hasID = false
+	reqID, idFieldExists := rawObj["id"]
+	if idFieldExists && reqID != nil {
+		switch reqID.(type) {
+		case string, json.Number:
+		default:
+			s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(nil, RPCErrInvalidRequest, "Invalid Request", "id 必须为字符串、数字或 null"))
+			return
+		}
 	}
 
 	if ver, _ := rawObj["jsonrpc"].(string); ver != "2.0" {
@@ -213,24 +236,37 @@ func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request, principal
 		return
 	}
 
-	method, _ := rawObj["method"].(string)
+	method, methodOK := rawObj["method"].(string)
+	if !methodOK || strings.TrimSpace(method) == "" {
+		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(reqID, RPCErrInvalidRequest, "Invalid Request", "缺少有效的 method"))
+		return
+	}
 	params := map[string]any{}
 	if rawParams, exists := rawObj["params"]; exists && rawParams != nil {
 		pm, ok := rawParams.(map[string]any)
 		if !ok {
+			if !idFieldExists {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(reqID, RPCErrInvalidParams, "Invalid params", "params 必须为 JSON 对象"))
 			return
 		}
 		params = pm
 	}
 
-	// 处理通知帧（例如 notifications/initialized）
+	// 处理通知帧（例如 notifications/initialized）及所有无 id 成员的 JSON-RPC 2.0 通知
 	if strings.HasPrefix(method, "notifications/") {
-		if !hasID {
+		if !idFieldExists {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		s.writeRPC(w, http.StatusBadRequest, wantsSSE, rpcError(reqID, RPCErrInvalidRequest, fmt.Sprintf("%s must be a notification", method), nil))
+		return
+	}
+	if !idFieldExists {
+		// 按 JSON-RPC 2.0 / MCP 规范：缺少 id 的请求视为通知，不执行普通查询/调用且不返回响应体
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -258,7 +294,11 @@ func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request, principal
 	case "resources/read":
 		result, dispatchErr = s.handleResourcesRead(r.Context(), params, principal)
 	case "prompts/list":
-		result = map[string]any{"prompts": s.visiblePromptInfos(principal)}
+		if !principal.HasScope(ScopeRead) {
+			dispatchErr = permissionDenied("当前密钥缺少 '%s' 权限范围，无权列出提示词", ScopeRead)
+		} else {
+			result = map[string]any{"prompts": s.visiblePromptInfos(principal)}
+		}
 	case "prompts/get":
 		result, dispatchErr = s.handlePromptsGet(params, principal)
 	default:
@@ -291,14 +331,30 @@ func (s *Server) handleInitialize(params map[string]any) (map[string]any, error)
 			return nil, invalidArg("clientInfo 必须为对象")
 		}
 	}
-	negotiated := DefaultProtocolVersion
-	if reqVer, ok := params["protocolVersion"].(string); ok {
-		for _, supported := range SupportedProtocolVersions {
-			if reqVer == supported {
-				negotiated = reqVer
-				break
-			}
+	if rawCap, exists := params["capabilities"]; exists && rawCap != nil {
+		if _, ok := rawCap.(map[string]any); !ok {
+			return nil, invalidArg("capabilities 必须为对象")
 		}
+	}
+	// BUG-170：protocolVersion 为 MCP initialize 必填协商字段
+	rawVer, exists := params["protocolVersion"]
+	if !exists || rawVer == nil {
+		return nil, invalidArg("缺少必填参数 protocolVersion")
+	}
+	reqVer, ok := rawVer.(string)
+	reqVer = strings.TrimSpace(reqVer)
+	if !ok || reqVer == "" {
+		return nil, invalidArg("protocolVersion 必须为非空字符串")
+	}
+	negotiated := ""
+	for _, supported := range SupportedProtocolVersions {
+		if reqVer == supported {
+			negotiated = reqVer
+			break
+		}
+	}
+	if negotiated == "" {
+		return nil, invalidArg("不支持的 protocolVersion: %s（支持：%s）", reqVer, strings.Join(SupportedProtocolVersions, ", "))
 	}
 	return map[string]any{
 		"protocolVersion": negotiated,
@@ -400,6 +456,9 @@ func (s *Server) handlePromptsGet(params map[string]any, principal *Principal) (
 	}
 	if prompt.adminOnly && !principal.IsAdmin {
 		return nil, permissionDenied("当前账号无权使用管理员级提示词：%s", prompt.name)
+	}
+	if !principal.HasScope(ScopeRead) {
+		return nil, permissionDenied("当前密钥缺少 '%s' 权限范围，无权读取提示词：%s", ScopeRead, prompt.name)
 	}
 	args := map[string]any{}
 	if rawArgs, exists := params["arguments"]; exists && rawArgs != nil {
@@ -571,6 +630,9 @@ func (s *Server) visibleResourceInfos(principal *Principal) []ResourceInfo {
 }
 
 func (s *Server) visiblePromptInfos(principal *Principal) []PromptInfo {
+	if !principal.HasScope(ScopeRead) {
+		return []PromptInfo{}
+	}
 	out := make([]PromptInfo, 0, len(s.prompts))
 	for _, p := range s.prompts {
 		if p.adminOnly && !principal.IsAdmin {

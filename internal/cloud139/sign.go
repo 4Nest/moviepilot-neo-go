@@ -157,14 +157,20 @@ var trustedUploadHostSuffixes = []string{
 	"cmecloud.cn",
 }
 
-// ValidateUploadURL 校验分片 PUT 上传地址是否属于移动云盘可信存储域。
+// ValidateUploadURL 校验分片 PUT 上传地址是否属于移动云盘可信存储域，默认仅放行 HTTPS。
 func ValidateUploadURL(rawURL string, allowAny bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || u.Host == "" || u.User != nil {
 		return fmt.Errorf("cloud139: 分片上传地址无效")
 	}
 	if allowAny {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("cloud139: 分片上传地址协议无效")
+		}
 		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("cloud139: 分片上传地址必须为 HTTPS 地址")
 	}
 	host := strings.ToLower(u.Hostname())
 	for _, sfx := range trustedUploadHostSuffixes {

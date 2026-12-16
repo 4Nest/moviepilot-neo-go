@@ -138,6 +138,7 @@ interface AuthState {
   setRemember: (remember: boolean) => void
   setSession: (token: string, user?: CurrentUser | null, remember?: boolean) => void
   resetSession: () => void
+  logout: () => Promise<void>
   setHydrated: (v: boolean) => void
 }
 
@@ -168,6 +169,21 @@ export const useAuthStore = create<AuthState>()(
         safeRemove(getLocal(), AUTH_PERSIST_KEY)
         safeRemove(getSession(), AUTH_PERSIST_KEY)
         set({ token: null, user: null })
+      },
+      logout: async () => {
+        try {
+          if (typeof fetch === 'function') {
+            await fetch('/api/v1/login/logout', {
+              method: 'POST',
+              credentials: 'include',
+              keepalive: true,
+            })
+          }
+        } catch {
+          // 忽略网络异常，确保本地会话必定清理
+        } finally {
+          get().resetSession()
+        }
       },
       setHydrated: hydrated => set({ hydrated }),
     }),

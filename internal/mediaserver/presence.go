@@ -169,7 +169,7 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 	if len(matched) == 0 && strings.TrimSpace(imdbID) != "" {
 		iid := strings.TrimSpace(imdbID)
 		items, qerr := queryItems("imdb."+iid, "")
-		if qerr != nil && tmdbID <= 0 {
+		if qerr != nil {
 			return MediaPresence{}, qerr
 		}
 		for _, it := range items {
@@ -180,7 +180,7 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 	}
 	if len(matched) == 0 && strings.TrimSpace(title) != "" {
 		items, qerr := queryItems("", strings.TrimSpace(title))
-		if qerr != nil && tmdbID <= 0 && strings.TrimSpace(imdbID) == "" {
+		if qerr != nil {
 			return MediaPresence{}, qerr
 		}
 		wantBaseTitle, wantExtractedYear := splitTrailingYearFromTitle(title)

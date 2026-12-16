@@ -789,6 +789,10 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "更新站点失败")
 		return
 	}
+	if s.deps.Cache != nil {
+		s.deps.Cache.Delete(fmt.Sprintf("site_icon:%d", saved.ID))
+		s.deps.Cache.DeleteByPrefix(fmt.Sprintf("site_icon:%d:", saved.ID))
+	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "已更新站点配置",
 			"site_id", saved.ID,
@@ -832,6 +836,10 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDetailError(w, http.StatusInternalServerError, "删除站点失败")
 		return
+	}
+	if s.deps.Cache != nil {
+		s.deps.Cache.Delete(fmt.Sprintf("site_icon:%d", id))
+		s.deps.Cache.DeleteByPrefix(fmt.Sprintf("site_icon:%d:", id))
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(ctx, "已删除站点",
@@ -1082,14 +1090,6 @@ func (s *Server) handleListRssSites(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, formatSiteRowForRequest(r, row))
 	}
-	// 若全局 RssSites 全指向已禁用站点导致为空，则兜底返回所有启用站点
-	if len(out) == 0 {
-		for _, row := range rows {
-			if row.IsActive {
-				out = append(out, formatSiteRowForRequest(r, row))
-			}
-		}
-	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -1172,7 +1172,30 @@ func (s *Server) handleSiteCookieCloudBlacklist(w http.ResponseWriter, r *http.R
 	var req struct {
 		Blacklist *bool `json:"blacklist"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if r.Body != nil {
+		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 64*1024+1))
+		_ = r.Body.Close()
+		if rerr != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取请求体失败")
+			return
+		}
+		if len(rawBody) > 64*1024 {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(rawBody))
+			if err := dec.Decode(&req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "请求参数 JSON 格式无效")
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeDetailError(w, http.StatusBadRequest, "请求体仅允许包含单个 JSON 对象")
+				return
+			}
+		}
+	}
 	if site.Note == nil {
 		site.Note = map[string]any{}
 	}

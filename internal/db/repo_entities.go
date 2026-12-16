@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -563,6 +565,26 @@ func isZeroEpisodePlaceholder(ep string) bool {
 	return trimmed == "E00" || trimmed == "E0" || trimmed == "0"
 }
 
+// safePageOffset 安全计算分页 SQL OFFSET，检测 (page-1)*count 乘法溢出或超过合理上限。
+// 当 page/count 溢出或超过上限时返回 (0, false)，调用方直接返回空结果集，绝不将负数/溢出偏移传入 SQL。
+func safePageOffset(page, count int) (int, bool) {
+	if page <= 1 {
+		return 0, true
+	}
+	if count <= 0 {
+		return 0, false
+	}
+	const maxPaginationOffset = 100_000_000
+	if page-1 > math.MaxInt/count {
+		return 0, false
+	}
+	offset := (page - 1) * count
+	if offset < 0 || offset > maxPaginationOffset {
+		return 0, false
+	}
+	return offset, true
+}
+
 // ListTransferHistory 分页查询整理历史，并通过 LEFT JOIN strm_record 投影云端安全状态（绝不改写原表列）。
 func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter *bool, page, count int) ([]TransferHistoryView, int, error) {
 	if page < 1 {
@@ -574,6 +596,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 	if count > 1000 {
 		count = 1000
 	}
+	offset, offsetOK := safePageOffset(page, count)
 	where := []string{"1=1"}
 	args := []any{}
 	trimmedTitle := strings.TrimSpace(title)
@@ -604,6 +627,9 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 
 	var total int
 	_ = d.QueryRow(ctx, `SELECT COUNT(*) FROM transferhistory t WHERE `+whereSQL, args...).Scan(&total)
+	if !offsetOK {
+		return make([]TransferHistoryView, 0), total, nil
+	}
 
 	q := `SELECT t.id, COALESCE(t.src,''), COALESCE(t.src_storage,''), t.src_fileitem,
 		COALESCE(t.dest,''), COALESCE(t.dest_storage,''), t.dest_fileitem,
@@ -616,7 +642,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE ` + whereSQL + `
 		ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?`
-	queryArgs := append(append([]any{}, args...), count, (page-1)*count)
+	queryArgs := append(append([]any{}, args...), count, offset)
 	rows, err := d.Query(ctx, q, queryArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -1130,6 +1156,10 @@ func (d *DB) ListDownloadHistory(ctx context.Context, page, count int) ([]Downlo
 	if count <= 0 || count > 500 {
 		count = 30
 	}
+	offset, ok := safePageOffset(page, count)
+	if !ok {
+		return make([]DownloadHistoryRow, 0), nil
+	}
 	rows, err := d.Query(ctx,
 		`SELECT id, COALESCE(path,''), COALESCE(type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0),
 		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
@@ -1137,7 +1167,7 @@ func (d *DB) ListDownloadHistory(ctx context.Context, page, count int) ([]Downlo
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
 		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id
 		 FROM downloadhistory ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`,
-		count, (page-1)*count,
+		count, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -1570,11 +1600,15 @@ func (d *DB) ListMessages(ctx context.Context, page, count int) ([]MessageRow, e
 	if count <= 0 || count > 200 {
 		count = 30
 	}
+	offset, ok := safePageOffset(page, count)
+	if !ok {
+		return make([]MessageRow, 0), nil
+	}
 	rows, err := d.Query(ctx,
 		`SELECT id, COALESCE(channel,''), COALESCE(source,''), COALESCE(mtype,''), COALESCE(title,''),
 		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(userid,''), COALESCE(reg_time,''),
 		 COALESCE(action,1), note FROM message ORDER BY reg_time DESC, id DESC LIMIT ? OFFSET ?`,
-		count, (page-1)*count,
+		count, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -1601,13 +1635,17 @@ func (d *DB) ListMessagesForUser(ctx context.Context, username, userIDStr string
 	if count <= 0 || count > 200 {
 		count = 30
 	}
+	offset, ok := safePageOffset(page, count)
+	if !ok {
+		return make([]MessageRow, 0), nil
+	}
 	rows, err := d.Query(ctx,
 		`SELECT id, COALESCE(channel,''), COALESCE(source,''), COALESCE(mtype,''), COALESCE(title,''),
 		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(userid,''), COALESCE(reg_time,''),
 		 COALESCE(action,1), note FROM message
 		 WHERE COALESCE(userid,'') = '' OR userid = ? OR userid = ?
 		 ORDER BY reg_time DESC, id DESC LIMIT ? OFFSET ?`,
-		username, userIDStr, count, (page-1)*count,
+		username, userIDStr, count, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -1859,6 +1897,85 @@ func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID
 	return err
 }
 
+func normalizeCloudCacheDirPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "/" {
+		return "/"
+	}
+	return strings.TrimRight(p, "/")
+}
+
+// DeleteCloudFileCacheSubtree 在事务内删除等于 dirPath 及前缀为 dirPath+"/" 的全部后代云盘目录缓存记录。
+func (d *DB) DeleteCloudFileCacheSubtree(ctx context.Context, storageSlug, dirPath string) error {
+	slug := strings.TrimSpace(storageSlug)
+	p := normalizeCloudCacheDirPath(dirPath)
+	if slug == "" || p == "" {
+		return nil
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		if p == "/" {
+			_, err := tx.Exec(ctx, `DELETE FROM cloud_file_cache WHERE storage_slug = ? AND (cloud_path = '/' OR cloud_path LIKE '/%')`, slug)
+			return err
+		}
+		if d.Dialect == DialectSQLite {
+			_, err := tx.Exec(ctx,
+				`DELETE FROM cloud_file_cache WHERE storage_slug = ? AND (cloud_path = ? OR (cloud_path >= ? AND cloud_path < ?))`,
+				slug, p, p+"/", p+"0",
+			)
+			return err
+		}
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
+		_, err := tx.Exec(ctx,
+			`DELETE FROM cloud_file_cache WHERE storage_slug = ? AND (cloud_path = ? OR cloud_path LIKE ? ESCAPE '\')`,
+			slug, p, escaped+"/%",
+		)
+		return err
+	})
+}
+
+// RenameCloudFileCachePathPrefix 在事务内更新 oldPrefix 自身与全部 oldPrefix+"/" 后代的路径前缀为 newPrefix。
+func (d *DB) RenameCloudFileCachePathPrefix(ctx context.Context, storageSlug, oldPrefix, newPrefix string) error {
+	slug := strings.TrimSpace(storageSlug)
+	oldP := normalizeCloudCacheDirPath(oldPrefix)
+	newP := normalizeCloudCacheDirPath(newPrefix)
+	if slug == "" || oldP == "" || newP == "" || oldP == "/" || oldP == newP {
+		return nil
+	}
+	now := time.Now().UTC()
+	// SQLite 与 PostgreSQL 的 SUBSTR 均按 Unicode 字符（1-based）切片；oldP 之后紧跟 "/"，故从 runeCount(oldP)+1 开始截取可保留 "/" 与后续相对路径。
+	suffixStart := utf8.RuneCountInString(oldP) + 1
+	childNewPrefix := newP
+	if childNewPrefix == "/" {
+		childNewPrefix = ""
+	}
+	return d.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx,
+			`UPDATE cloud_file_cache SET cloud_path = ?, updated_at = ? WHERE storage_slug = ? AND cloud_path = ?`,
+			newP, now, slug, oldP,
+		); err != nil {
+			return err
+		}
+		if d.Dialect == DialectSQLite {
+			_, err := tx.Exec(ctx,
+				`UPDATE cloud_file_cache SET cloud_path = ? || SUBSTR(cloud_path, ?), updated_at = ?
+				 WHERE storage_slug = ? AND cloud_path >= ? AND cloud_path < ?`,
+				childNewPrefix, suffixStart, now, slug, oldP+"/", oldP+"0",
+			)
+			return err
+		}
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(oldP)
+		_, err := tx.Exec(ctx,
+			`UPDATE cloud_file_cache SET cloud_path = ? || SUBSTR(cloud_path, ?), updated_at = ?
+			 WHERE storage_slug = ? AND cloud_path LIKE ? ESCAPE '\'`,
+			childNewPrefix, suffixStart, now, slug, escaped+"/%",
+		)
+		return err
+	})
+}
+
 const cloudFileCacheCols = `id, storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at`
 
 func scanCloudFileCache(row interface{ Scan(...any) error }) (*CloudFileCacheRecord, error) {
@@ -2096,7 +2213,48 @@ func (d *DB) ListEmbyDeleteConfirms(ctx context.Context, status string) ([]EmbyD
 	return out, rows.Err()
 }
 
+// ErrEmbyDeleteConfirmNotPending 表示待删确认记录已不处于 pending 状态（已被并发审批/拒绝或不存在）。
+var ErrEmbyDeleteConfirmNotPending = errors.New("emby delete confirm record is not pending")
+
+// ClaimEmbyDeleteConfirm 在单条 SQL 内原子将指定删片确认单由 fromStatus 迁移为 toStatus，并严格检查 RowsAffected == 1。
+func (d *DB) ClaimEmbyDeleteConfirm(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error) {
+	if id <= 0 || strings.TrimSpace(fromStatus) == "" || strings.TrimSpace(toStatus) == "" {
+		return false, nil
+	}
+	res, err := d.Exec(ctx,
+		`UPDATE emby_delete_confirm SET status = ? WHERE id = ? AND status = ?`,
+		toStatus, id, fromStatus,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status, tgMsgID string) error {
+	// 状态进入 executing/rejected 时强制要求原状态为 pending，阻断并发重复审批
+	if status == "executing" || status == "rejected" {
+		var (
+			res sql.Result
+			err error
+		)
+		if tgMsgID != "" {
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ? WHERE id = ? AND status = 'pending'`, status, tgMsgID, id)
+		} else {
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ? WHERE id = ? AND status = 'pending'`, status, id)
+		}
+		if err != nil {
+			return err
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil && n != 1 {
+			return ErrEmbyDeleteConfirmNotPending
+		}
+		return nil
+	}
 	if tgMsgID != "" {
 		_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ? WHERE id = ?`, status, tgMsgID, id)
 		return err
@@ -2146,6 +2304,10 @@ func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count
 	if count > 500 {
 		count = 500
 	}
+	offset, ok := safePageOffset(page, count)
+	if !ok {
+		return make([]map[string]any, 0), nil
+	}
 	normType := string(domain.NormalizeMediaType(mtype))
 	q := `SELECT id, name, COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
 		COALESCE(poster,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
@@ -2156,7 +2318,7 @@ func (d *DB) ListSubscribeHistory(ctx context.Context, mtype string, page, count
 		args = append(args, normType)
 	}
 	q += ` ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`
-	args = append(args, count, (page-1)*count)
+	args = append(args, count, offset)
 	rows, err := d.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err

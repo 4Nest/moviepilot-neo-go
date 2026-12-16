@@ -158,6 +158,8 @@ type AddResult struct {
 	Hash          string `json:"hash"`
 	AlreadyExists bool   `json:"already_exists,omitempty"`
 	Name          string `json:"name,omitempty"`
+	Warning       string `json:"warning,omitempty"`
+	TagError      string `json:"tag_error,omitempty"`
 }
 
 // ListFilter 定义种子列表查询过滤条件。
@@ -407,23 +409,24 @@ func (m *MultiManager) BTDefaultConfig() (InstanceConfig, bool) {
 	return InstanceConfig{}, false
 }
 
-// ResolveTarget 按优先级解析目标下载器与 BT 默认保存路径：
-// 显式指定 > 站点绑定下载器 > 公开(BT)站点回退 bt_default 实例（附带 bt_save_path） > 系统 default=true 默认实例 > 字典序首个实例。
-func (m *MultiManager) ResolveTarget(explicitName, siteDownloader string, sitePublic bool) (dlName string, btSavePath string) {
+// ResolveTargetStrict 按优先级解析目标下载器与 BT 默认保存路径：
+// 若显式指定了下载器名称但该实例不存在，返回 ErrDownloaderNotFound，绝不静默回退默认下载器。
+func (m *MultiManager) ResolveTargetStrict(explicitName, siteDownloader string, sitePublic bool) (dlName string, btSavePath string, err error) {
 	if m == nil {
-		return "", ""
+		return "", "", ErrDownloaderNotFound
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	if n := strings.TrimSpace(explicitName); n != "" {
 		if _, ok := m.instances[n]; ok {
-			return n, ""
+			return n, "", nil
 		}
+		return "", "", fmt.Errorf("%w: %s", ErrDownloaderNotFound, n)
 	}
 	if n := strings.TrimSpace(siteDownloader); n != "" {
 		if _, ok := m.instances[n]; ok {
-			return n, ""
+			return n, "", nil
 		}
 	}
 	if sitePublic {
@@ -434,16 +437,39 @@ func (m *MultiManager) ResolveTarget(explicitName, siteDownloader string, sitePu
 		sort.Strings(names)
 		for _, k := range names {
 			if inst := m.instances[k]; inst != nil && inst.cfg.BTDefault {
-				return inst.cfg.Name, strings.TrimSpace(inst.cfg.BTSavePath)
+				return inst.cfg.Name, strings.TrimSpace(inst.cfg.BTSavePath), nil
 			}
 		}
 	}
 	if m.defaultName != "" {
 		if _, ok := m.instances[m.defaultName]; ok {
-			return m.defaultName, ""
+			return m.defaultName, "", nil
 		}
 	}
-	return m.pickDefaultNameLocked(), ""
+	picked := m.pickDefaultNameLocked()
+	if picked == "" {
+		return "", "", ErrDownloaderNotFound
+	}
+	return picked, "", nil
+}
+
+// ResolveTarget 按优先级解析目标下载器与 BT 默认保存路径：
+// 显式指定 > 站点绑定下载器 > 公开(BT)站点回退 bt_default 实例（附带 bt_save_path） > 系统 default=true 默认实例 > 字典序首个实例。
+// 当显式指定了不存在的下载器名称时，直接原样返回该名称（使后续 Get(dlName) 返回 ErrDownloaderNotFound），禁止静默回退到其他实例。
+func (m *MultiManager) ResolveTarget(explicitName, siteDownloader string, sitePublic bool) (dlName string, btSavePath string) {
+	if m == nil {
+		return "", ""
+	}
+	if n := strings.TrimSpace(explicitName); n != "" {
+		m.mu.RLock()
+		_, ok := m.instances[n]
+		m.mu.RUnlock()
+		if !ok {
+			return n, ""
+		}
+	}
+	dl, bt, _ := m.ResolveTargetStrict(explicitName, siteDownloader, sitePublic)
+	return dl, bt
 }
 
 // Unregister 移除指定下载器实例。
@@ -992,17 +1018,30 @@ func (l *loggedDownloader) AddTorrent(ctx context.Context, opts AddOptions) (*Ad
 			"span_ms", elapsedMs,
 			"error", err.Error(),
 		)
-		return nil, err
+		return res, err
 	}
 	hash := ""
 	name := title
 	already := false
+	warning := ""
 	if res != nil {
 		hash = res.Hash
 		if strings.TrimSpace(res.Name) != "" {
 			name = strings.TrimSpace(res.Name)
 		}
 		already = res.AlreadyExists
+		warning = strings.TrimSpace(res.Warning)
+	}
+	if warning != "" {
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]接收种子完成但存在警告：%s", l.inner.Name(), warning),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"hash", hash,
+			"title", name,
+			"warning", warning,
+			"span_ms", elapsedMs,
+		)
+		return res, nil
 	}
 	msg := fmt.Sprintf("下载器[%s]接收种子完成", l.inner.Name())
 	if name != "" {

@@ -211,6 +211,7 @@ type compiledCustomRule struct {
 	minGB        float64
 	maxGB        float64
 	minSeeders   int
+	configErr    error
 }
 
 type scenePrecomputedPool struct {
@@ -218,6 +219,8 @@ type scenePrecomputedPool struct {
 	preFiltersAny []*compiledProfile
 	preFiltersMov []*compiledProfile
 	preFiltersTV  []*compiledProfile
+	configured    bool
+	invalidNames  []string
 }
 
 type engineSnapshot struct {
@@ -662,16 +665,22 @@ func compileCustomRule(r domain.CustomFilterRule) *compiledCustomRule {
 			strings.TrimSpace(r.Exclude) != "",
 	}
 	if sr := strings.TrimSpace(r.SizeRange); sr != "" {
-		minGB, maxGB, valid := parseCustomSizeRangeGB(sr)
-		if valid {
+		minGB, maxGB, active, err := ParseCustomSizeRangeGB(sr)
+		if err != nil {
+			cr.configErr = err
+		} else if active {
 			cr.hasSizeRange = true
 			cr.minGB = minGB
 			cr.maxGB = maxGB
 		}
 	}
 	if seedRaw := strings.TrimSpace(r.Seeders); seedRaw != "" {
-		seedRaw = strings.TrimLeft(seedRaw, ">=")
-		if minSeed, err := strconv.Atoi(strings.TrimSpace(seedRaw)); err == nil && minSeed > 0 {
+		minSeed, active, err := ParseCustomSeeders(seedRaw)
+		if err != nil {
+			if cr.configErr == nil {
+				cr.configErr = err
+			}
+		} else if active {
 			cr.minSeeders = minSeed
 		}
 	}
@@ -967,12 +976,29 @@ func (e *Engine) rebuildSnapshotLocked() *engineSnapshot {
 		if len(names) == 0 {
 			continue
 		}
-		sp := buildOrderedPool(names)
-		if len(sp) == 0 {
-			scenePools[sc] = defaultPool
-		} else {
-			scenePools[sc] = buildScenePrecomputedPool(sp)
+		var invalidNames []string
+		hasBuiltinAlias := false
+		for _, rawName := range names {
+			n := strings.TrimSpace(rawName)
+			if n == "" {
+				continue
+			}
+			if isBuiltinDefaultProfileAlias(n) {
+				hasBuiltinAlias = true
+				continue
+			}
+			if _, exists := compiledMap[n]; !exists {
+				invalidNames = append(invalidNames, n)
+			}
 		}
+		sp := buildOrderedPool(names)
+		if len(invalidNames) == 0 && len(sp) == 0 && hasBuiltinAlias {
+			sp = []*compiledProfile{defaultCompiledProfile}
+		}
+		poolObj := buildScenePrecomputedPool(sp)
+		poolObj.configured = true
+		poolObj.invalidNames = invalidNames
+		scenePools[sc] = poolObj
 	}
 
 	var explicitAlias *compiledProfile
@@ -1005,7 +1031,7 @@ func (e *Engine) rebuildSnapshotLocked() *engineSnapshot {
 	return snap
 }
 
-func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain.FilterMediaContext) ([]*compiledProfile, *compiledProfile, bool) {
+func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain.FilterMediaContext) ([]*compiledProfile, *compiledProfile, error) {
 	trimmed := strings.TrimSpace(name)
 	var ordered []string
 	if len(mediaCtx.OrderedRuleNames) > 0 {
@@ -1020,10 +1046,9 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 			if s == "" {
 				continue
 			}
-			isDefAlias := strings.EqualFold(s, "default") || s == "默认" || s == "默认 4K 洗版" || s == "默认4K洗版"
-			if !isDefAlias {
+			if !isBuiltinDefaultProfileAlias(s) {
 				if _, exists := snap.profiles[s]; !exists {
-					return nil, nil, false
+					return nil, nil, fmt.Errorf("未找到过滤规则组: %s", s)
 				}
 			}
 			cloned = append(cloned, s)
@@ -1035,9 +1060,11 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	isExplicitDefault := trimmed == "" || strings.EqualFold(trimmed, "default") || trimmed == "默认"
 
 	var scenePool *scenePrecomputedPool
+	var activeScene string
 	if len(ordered) == 0 {
 		if sc := strings.TrimSpace(mediaCtx.Scene); sc != "" {
-			scenePool = snap.scenePools[strings.ToLower(sc)]
+			activeScene = strings.ToLower(sc)
+			scenePool = snap.scenePools[activeScene]
 		}
 		if scenePool == nil {
 			scenePool = snap.defaultPool
@@ -1048,10 +1075,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	if !isExplicitDefault {
 		if cp, ok := snap.profiles[trimmed]; ok {
 			if cp.isPreFilter {
-				return nil, cp, true
+				return nil, cp, nil
 			}
 			if !snap.hasAnyExplicitPre {
-				return nil, cp, true
+				return nil, cp, nil
 			}
 			targetType := mediaCtx.MediaType
 			if targetType == "" {
@@ -1076,12 +1103,12 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				}
 				explicitPres = append(explicitPres, cand)
 			}
-			return explicitPres, cp, true
+			return explicitPres, cp, nil
 		}
 		if isBuiltin4KAlias {
-			return nil, defaultCompiledProfile, true
+			return nil, defaultCompiledProfile, nil
 		}
-		return nil, nil, false
+		return nil, nil, fmt.Errorf("未找到过滤规则组: %s", trimmed)
 	}
 
 	// 2. 自动按媒体类型 + 二级分类路由
@@ -1089,6 +1116,12 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	var preFilters []*compiledProfile
 	mtype := mediaCtx.MediaType
 	if scenePool != nil {
+		if len(scenePool.invalidNames) > 0 {
+			return nil, nil, fmt.Errorf("场景 %q 引用了不存在的过滤规则组: %s", activeScene, strings.Join(scenePool.invalidNames, ", "))
+		}
+		if scenePool.configured && len(scenePool.pool) == 0 {
+			return nil, nil, fmt.Errorf("场景 %q 配置的过滤规则组均未启用或不可用", activeScene)
+		}
 		pool = scenePool.pool
 		if mtype == "" {
 			preFilters = scenePool.preFiltersAny
@@ -1100,9 +1133,31 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 			preFilters = scenePool.preFiltersAny
 		}
 	} else {
+		var missingOrdered []string
+		hasBuiltinOrdered := false
+		for _, rawName := range ordered {
+			n := strings.TrimSpace(rawName)
+			if n == "" {
+				continue
+			}
+			if isBuiltinDefaultProfileAlias(n) {
+				hasBuiltinOrdered = true
+				continue
+			}
+			if _, exists := snap.profiles[n]; !exists {
+				missingOrdered = append(missingOrdered, n)
+			}
+		}
+		if len(missingOrdered) > 0 {
+			return nil, nil, fmt.Errorf("过滤规则组列表引用了不存在的配置: %s", strings.Join(missingOrdered, ", "))
+		}
 		pool = snap.orderedEnabledByNames(ordered)
 		if len(pool) == 0 {
-			pool = snap.orderedEnabled
+			if hasBuiltinOrdered {
+				pool = []*compiledProfile{defaultCompiledProfile}
+			} else {
+				return nil, nil, fmt.Errorf("指定的过滤规则组均未启用或不可用")
+			}
 		}
 		preFilters = buildScenePrecomputedPool(pool).preFiltersFor(mtype)
 	}
@@ -1117,7 +1172,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if matchCompiledCategory(cp.categories, cat) {
-				return preFilters, cp, true
+				return preFilters, cp, nil
 			}
 		}
 		for _, cp := range pool {
@@ -1125,7 +1180,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if strings.EqualFold(cp.name, cat) {
-				return preFilters, cp, true
+				return preFilters, cp, nil
 			}
 		}
 	}
@@ -1137,13 +1192,13 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if cp.mediaType == normM && len(cp.categories) == 0 {
-				return preFilters, cp, true
+				return preFilters, cp, nil
 			}
 		}
 	}
 
 	if snap.explicitAliasFallback != nil {
-		return preFilters, snap.explicitAliasFallback, true
+		return preFilters, snap.explicitAliasFallback, nil
 	}
 
 	for _, cp := range pool {
@@ -1153,10 +1208,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 		if cp.mediaType != "" || len(cp.categories) > 0 || cp.isSpecialized {
 			continue
 		}
-		return preFilters, cp, true
+		return preFilters, cp, nil
 	}
 
-	return preFilters, defaultCompiledProfile, true
+	return preFilters, defaultCompiledProfile, nil
 }
 
 func (snap *engineSnapshot) orderedEnabledByNames(orderedNames []string) []*compiledProfile {
@@ -1266,6 +1321,47 @@ func (c *filterEvalCtx) checkCamOrTS() bool {
 	return c.camTSResult
 }
 
+func validateCompiledCustomRuleRefs(cp *compiledProfile, customRules map[string]*compiledCustomRule) error {
+	if cp == nil {
+		return nil
+	}
+	checkRule := func(layer, rid string) error {
+		rule, ok := customRules[rid]
+		if !ok {
+			return fmt.Errorf("配置错误：规则组 %q 的 %s 引用了不存在的自定义规则 [%s]", cp.name, layer, rid)
+		}
+		if rule.configErr != nil {
+			return fmt.Errorf("配置错误：规则组 %q 的 %s 自定义规则 [%s] 无效: %w", cp.name, layer, rid, rule.configErr)
+		}
+		return nil
+	}
+	for _, rid := range cp.l1.excludeRuleIDs {
+		if err := checkRule("L1 排除规则", rid); err != nil {
+			return err
+		}
+	}
+	for _, rid := range cp.l1.includeRuleIDs {
+		if err := checkRule("L1 必含规则", rid); err != nil {
+			return err
+		}
+	}
+	for tIdx := range cp.l2Tiers {
+		for _, rid := range cp.l2Tiers[tIdx].customRuleIDs {
+			if err := checkRule(fmt.Sprintf("L2 档位[%d]", tIdx+1), rid); err != nil {
+				return err
+			}
+		}
+	}
+	for wIdx := range cp.l3Weights {
+		if rid := cp.l3Weights[wIdx].linkedRuleID; rid != "" {
+			if err := checkRule(fmt.Sprintf("L3 权重[%d]", wIdx+1), rid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func evaluateCompiledChain(
 	preFilters []*compiledProfile,
 	profile *compiledProfile,
@@ -1273,6 +1369,17 @@ func evaluateCompiledChain(
 	torrent *domain.TorrentInfo,
 	customRules map[string]*compiledCustomRule,
 ) domain.FilterDecision {
+	dec, _ := evaluateCompiledChainWithErr(preFilters, profile, parsed, torrent, customRules)
+	return dec
+}
+
+func evaluateCompiledChainWithErr(
+	preFilters []*compiledProfile,
+	profile *compiledProfile,
+	parsed *domain.ParsedMedia,
+	torrent *domain.TorrentInfo,
+	customRules map[string]*compiledCustomRule,
+) (domain.FilterDecision, error) {
 	pm := parsed
 	if pm == nil {
 		pm = &emptyParsedMedia
@@ -1315,23 +1422,23 @@ func evaluateCompiledChain(
 
 	// 0. 公共前置门禁串联
 	for _, pre := range preFilters {
-		passed, rejectTrace, rejectReason := evaluateCompiledL1(&pre.l1, &ctx, customRules, true)
+		passed, rejectTrace, rejectReason, cfgErr := evaluateCompiledL1(&pre.l1, &ctx, customRules, true)
 		if !passed {
 			dec.Traces = append(dec.Traces, rejectTrace)
 			dec.Passed = false
 			dec.RejectReason = pre.l1.preRejectPrefix + rejectReason
-			return dec
+			return dec, cfgErr
 		}
 		dec.Traces = append(dec.Traces, pre.l1.l1PrePassedTrace)
 	}
 
 	// L1 主规则组硬门槛
-	l1Passed, l1RejectTrace, l1Reason := evaluateCompiledL1(&profile.l1, &ctx, customRules, false)
+	l1Passed, l1RejectTrace, l1Reason, l1CfgErr := evaluateCompiledL1(&profile.l1, &ctx, customRules, false)
 	if !l1Passed {
 		dec.Traces = append(dec.Traces, l1RejectTrace)
 		dec.Passed = false
 		dec.RejectReason = l1Reason
-		return dec
+		return dec, l1CfgErr
 	}
 	dec.Traces = append(dec.Traces, profile.l1.l1PassedTrace)
 
@@ -1350,7 +1457,20 @@ func evaluateCompiledChain(
 	} else {
 		for idx := range profile.l2Tiers {
 			tier := &profile.l2Tiers[idx]
-			if matchCompiledL2Tier(tier, &ctx, customRules) {
+			hit, cfgErr := matchCompiledL2Tier(tier, &ctx, customRules)
+			if cfgErr != nil {
+				dec.Passed = false
+				dec.RejectReason = cfgErr.Error()
+				dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+					Layer:  "L2",
+					RuleID: fmt.Sprintf("l2_tier_%d_config_err", idx),
+					Label:  "L2 档位配置错误: " + tier.tierName,
+					Passed: false,
+					Reason: cfgErr.Error(),
+				})
+				return dec, cfgErr
+			}
+			if hit {
 				tierIdx = idx
 				tierName = tier.tierName
 				dec.Traces = append(dec.Traces, tier.passTrace)
@@ -1363,7 +1483,7 @@ func evaluateCompiledChain(
 			dec.Traces = append(dec.Traces, domain.FilterTraceItem{
 				Layer: "L2", RuleID: "l2_no_tier", Label: "L2 品质分档", Passed: false, Reason: dec.RejectReason,
 			})
-			return dec
+			return dec, nil
 		}
 	}
 	dec.TierIndex = tierIdx
@@ -1378,11 +1498,36 @@ func evaluateCompiledChain(
 		customLabel := ""
 
 		if w.linkedRuleID != "" {
-			if rule, ok := customRules[w.linkedRuleID]; ok {
-				matched, _ = matchCompiledCustomRule(rule, &ctx)
-				if w.labelIsRulePrefix {
-					customLabel = rule.label
-				}
+			rule, ok := customRules[w.linkedRuleID]
+			if !ok {
+				reason := fmt.Sprintf("配置错误：引用了不存在的 L3 自定义规则 [%s]", w.linkedRuleID)
+				dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+					Layer:  "L3",
+					RuleID: w.ruleID,
+					Label:  w.label,
+					Passed: false,
+					Reason: reason,
+				})
+				dec.Passed = false
+				dec.RejectReason = reason
+				return dec, fmt.Errorf("%s", reason)
+			}
+			if rule.configErr != nil {
+				reason := fmt.Sprintf("配置错误：L3 自定义规则 [%s] 配置无效: %v", w.linkedRuleID, rule.configErr)
+				dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+					Layer:  "L3",
+					RuleID: w.ruleID,
+					Label:  w.label,
+					Passed: false,
+					Reason: reason,
+				})
+				dec.Passed = false
+				dec.RejectReason = reason
+				return dec, fmt.Errorf("%s", reason)
+			}
+			matched, _ = matchCompiledCustomRule(rule, &ctx)
+			if w.labelIsRulePrefix {
+				customLabel = rule.label
 			}
 		} else if w.featureKind != l3FeatUnknown {
 			matched = matchCompiledL3Feature(w, &ctx)
@@ -1419,7 +1564,7 @@ func evaluateCompiledChain(
 	dec.L3Score = l3Score
 	dec.EncodedPriority = domain.EncodePriority(dec.TierCount, dec.TierIndex, dec.L3Score)
 	dec.TotalScore = dec.EncodedPriority
-	return dec
+	return dec, nil
 }
 
 func evaluateCompiledL1(
@@ -1427,8 +1572,8 @@ func evaluateCompiledL1(
 	ctx *filterEvalCtx,
 	customRules map[string]*compiledCustomRule,
 	isPre bool,
-) (bool, domain.FilterTraceItem, string) {
-	reject := func(ruleID, label, reason string) (bool, domain.FilterTraceItem, string) {
+) (bool, domain.FilterTraceItem, string, error) {
+	reject := func(ruleID, label, reason string) (bool, domain.FilterTraceItem, string, error) {
 		lbl := label
 		if isPre {
 			lbl = l1.preLabelPrefix + label
@@ -1439,7 +1584,20 @@ func evaluateCompiledL1(
 			Label:  lbl,
 			Passed: false,
 			Reason: reason,
-		}, reason
+		}, reason, nil
+	}
+	rejectCfg := func(ruleID, label, reason string) (bool, domain.FilterTraceItem, string, error) {
+		lbl := label
+		if isPre {
+			lbl = l1.preLabelPrefix + label
+		}
+		return false, domain.FilterTraceItem{
+			Layer:  "L1",
+			RuleID: ruleID,
+			Label:  lbl,
+			Passed: false,
+			Reason: reason,
+		}, reason, fmt.Errorf("%s", reason)
 	}
 
 	if len(l1.blockedRes) > 0 {
@@ -1544,7 +1702,10 @@ func evaluateCompiledL1(
 	for _, rid := range l1.excludeRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			return reject("l1_missing_exclude_rule_"+rid, "排除自定义规则缺失", "配置错误：引用了不存在的 L1 排除规则 ["+rid+"]")
+			return rejectCfg("l1_missing_exclude_rule_"+rid, "排除自定义规则缺失", "配置错误：引用了不存在的 L1 排除规则 ["+rid+"]")
+		}
+		if rule.configErr != nil {
+			return rejectCfg("l1_invalid_exclude_rule_"+rid, "排除自定义规则无效", "配置错误：L1 排除规则 ["+rule.label+"] 无效: "+rule.configErr.Error())
 		}
 		if matchesExcludeCompiledCustomRule(rule, ctx) {
 			return reject("l1_exclude_rule_"+rid, "自定义规则排除", "命中排除规则 ["+rule.label+"]")
@@ -1553,7 +1714,10 @@ func evaluateCompiledL1(
 	for _, rid := range l1.includeRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			return reject("l1_missing_include_rule_"+rid, "必含自定义规则缺失", "配置错误：引用了不存在的 L1 必含规则 ["+rid+"]")
+			return rejectCfg("l1_missing_include_rule_"+rid, "必含自定义规则缺失", "配置错误：引用了不存在的 L1 必含规则 ["+rid+"]")
+		}
+		if rule.configErr != nil {
+			return rejectCfg("l1_invalid_include_rule_"+rid, "必含自定义规则无效", "配置错误：L1 必含规则 ["+rule.label+"] 无效: "+rule.configErr.Error())
 		}
 		if hit, why := matchCompiledCustomRule(rule, ctx); !hit {
 			reason := "未命中必含自定义规则 [" + rule.label + "]"
@@ -1564,10 +1728,10 @@ func evaluateCompiledL1(
 		}
 	}
 
-	return true, domain.FilterTraceItem{}, ""
+	return true, domain.FilterTraceItem{}, "", nil
 }
 
-func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules map[string]*compiledCustomRule) bool {
+func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules map[string]*compiledCustomRule) (bool, error) {
 	if len(tier.resolutions) > 0 {
 		hit := false
 		for i := range tier.resolutions {
@@ -1577,7 +1741,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 			}
 		}
 		if !hit {
-			return false
+			return false, nil
 		}
 	}
 	if len(tier.sources) > 0 {
@@ -1589,7 +1753,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 			}
 		}
 		if !hit {
-			return false
+			return false, nil
 		}
 	}
 	if len(tier.videoCodecs) > 0 {
@@ -1601,7 +1765,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 			}
 		}
 		if !hit {
-			return false
+			return false, nil
 		}
 	}
 	if len(tier.dynamic) > 0 {
@@ -1613,28 +1777,31 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 			}
 		}
 		if !hit {
-			return false
+			return false, nil
 		}
 	}
 	for _, rid := range tier.customRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			return false
+			return false, fmt.Errorf("配置错误：L2 档位 %q 引用了不存在的自定义规则 [%s]", tier.tierName, rid)
+		}
+		if rule.configErr != nil {
+			return false, fmt.Errorf("配置错误：L2 档位 %q 自定义规则 [%s] 无效: %w", tier.tierName, rid, rule.configErr)
 		}
 		if hit, _ := matchCompiledCustomRule(rule, ctx); !hit {
-			return false
+			return false, nil
 		}
 	}
 	if tier.matchRegex != nil {
 		if tier.matchRegex.err != nil {
-			return false
+			return false, nil
 		}
 		ok, err := tier.matchRegex.matcher.MatchString(ctx.combined)
 		if err != nil || !ok {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func matchCompiledResToken(ctx *filterEvalCtx, tok *compiledResToken) bool {
@@ -1983,6 +2150,9 @@ func matchesExcludeCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalC
 }
 
 func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool, string) {
+	if rule.configErr != nil {
+		return false, "配置错误: " + rule.configErr.Error()
+	}
 	if rule.includeRe != nil {
 		if rule.includeRe.err != nil {
 			return false, "包含正则无效"
@@ -1995,8 +2165,13 @@ func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool
 			return false, "未命中包含表达式"
 		}
 	}
-	if rule.excludeRe != nil && rule.excludeRe.err == nil {
-		if hit, err := rule.excludeRe.matcher.MatchString(ctx.combined); err == nil && hit {
+	if rule.excludeRe != nil {
+		if rule.excludeRe.err != nil {
+			return false, "排除正则无效"
+		}
+		if hit, err := rule.excludeRe.matcher.MatchString(ctx.combined); err != nil {
+			return false, "排除正则无效"
+		} else if hit {
 			return false, "命中排除表达式"
 		}
 	}

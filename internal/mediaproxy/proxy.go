@@ -198,6 +198,8 @@ func (p *Proxy) lookupSourceMapping(itemID, mediaSourceID string) (itemSourceMap
 		if m, ok := p.byItemMS[itemID+"|"+mediaSourceID]; ok && now.Sub(m.UpdatedAt) <= sourceMappingTTL {
 			return m, true
 		}
+		// 显式携带非空 MediaSourceId 但精确映射未命中时，严禁回退 byItemFirst 串播其他版本
+		return itemSourceMapping{}, false
 	}
 	m, ok := p.byItemFirst[itemID]
 	if ok && now.Sub(m.UpdatedAt) <= sourceMappingTTL {
@@ -310,14 +312,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.reverseProxy.ServeHTTP(w, r)
 }
 
+const maxPlayingProgressBodyBytes = 2 << 20
+
 // handlePlayingProgress 透明转发进度上报并在片尾前 lead_seconds (默认 T-180s) 异步按同设备 UA 预热后 1~2 集。
 func (p *Proxy) handlePlayingProgress(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
-	if err != nil {
+	if r.Body == nil {
 		p.reverseProxy.ServeHTTP(w, r)
 		return
 	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxPlayingProgressBodyBytes+1))
 	_ = r.Body.Close()
+	if err != nil {
+		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		return
+	}
+	if len(bodyBytes) > maxPlayingProgressBodyBytes {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	if p.cfg.PrewarmOnProgress && len(bodyBytes) > 0 {
 		var prog struct {

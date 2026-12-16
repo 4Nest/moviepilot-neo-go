@@ -149,6 +149,11 @@ type DeleteConfirmStore interface {
 	UpdateStatus(ctx context.Context, id int64, status string, tgMsgID string) error
 }
 
+// DeleteConfirmClaimer 可选扩展接口：支持原子 CAS 将 pending 记录占位为 executing/rejected，杜绝并发重复审批。
+type DeleteConfirmClaimer interface {
+	ClaimPending(ctx context.Context, id int64, toStatus string) (*DeleteConfirmRecord, error)
+}
+
 // MemoryDeleteConfirmStore 是线程安全的内存 DeleteConfirmStore，供单测或无 DB 场景使用。
 type MemoryDeleteConfirmStore struct {
 	mu      sync.RWMutex
@@ -200,11 +205,26 @@ func (s *MemoryDeleteConfirmStore) ListPending(_ context.Context) ([]DeleteConfi
 	return out, nil
 }
 
+func (s *MemoryDeleteConfirmStore) ClaimPending(_ context.Context, id int64, toStatus string) (*DeleteConfirmRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.records[id]
+	if r == nil || r.Status != "pending" {
+		return nil, ErrDeleteNotPending
+	}
+	r.Status = toStatus
+	cp := *r
+	return &cp, nil
+}
+
 func (s *MemoryDeleteConfirmStore) UpdateStatus(_ context.Context, id int64, status, tgMsgID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.records[id]
 	if r == nil {
+		return ErrDeleteNotPending
+	}
+	if (status == "executing" || status == "rejected") && r.Status != "pending" {
 		return ErrDeleteNotPending
 	}
 	if status != "" {

@@ -648,6 +648,29 @@ func formatPlainLogLine(rec domain.LogRecord) string {
 	return fmt.Sprintf("%s | %-5s | %-11s | %s%s", ts, rec.Level, rec.Scope, rec.Message, extra)
 }
 
+// ResolveDiagnosticScope 严格校验并解析诊断包导出目标板块；未知/非法 target 返回错误，绝不静默回退全量 ScopeAll。
+func (m *Manager) ResolveDiagnosticScope(target string) (string, error) {
+	raw := strings.TrimSpace(target)
+	low := strings.ToLower(raw)
+	isBundleAlias := raw == "" || low == "moviepilot" || low == "all" ||
+		low == "diagnostic-bundle" || low == "diagnostic_bundle" || low == "bundle"
+	if isBundleAlias {
+		return domain.ScopeAll, nil
+	}
+	if norm, err := NormalizeScope(raw); err == nil {
+		return norm, nil
+	}
+	if m != nil && m.scopesDir != "" && !strings.HasPrefix(low, "plugin:") {
+		// 仅当磁盘中确实存在对应插件日志时兼容旧格式 `<plugin_id>`
+		if norm2, err2 := NormalizeScope("plugin:" + raw); err2 == nil {
+			if len(m.listScopeFilesNewestFirst(norm2)) > 0 {
+				return norm2, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("未知日志板块: %q", target)
+}
+
 // WriteDiagnosticZip 将目标板块（或全量诊断包 diagnostic-bundle）的活跃 JSONL、已归档 .zst（解压后）、
 // 板块健康摘要与纯文本 .log 打包为标准 .zip 诊断包。
 func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
@@ -655,26 +678,10 @@ func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 		_ = m.Flush()
 	}
 
-	scope := domain.ScopeAll
 	raw := strings.TrimSpace(target)
-	low := strings.ToLower(raw)
-	isBundleAlias := raw == "" || low == "moviepilot" || low == "all" ||
-		low == "diagnostic-bundle" || low == "diagnostic_bundle" || low == "bundle"
-	if !isBundleAlias {
-		if norm, err := NormalizeScope(raw); err == nil {
-			scope = norm
-		} else if strings.HasPrefix(low, "plugin:") {
-			if norm2, err2 := NormalizeScope(raw); err2 == nil {
-				scope = norm2
-			}
-		} else if m.scopesDir != "" {
-			// 仅当磁盘中确实存在对应插件日志时兼容旧格式 `<plugin_id>`，否则安全回退全量诊断包，杜绝 0 字节空包
-			if norm2, err2 := NormalizeScope("plugin:" + raw); err2 == nil {
-				if len(m.listScopeFilesNewestFirst(norm2)) > 0 {
-					scope = norm2
-				}
-			}
-		}
+	scope, err := m.ResolveDiagnosticScope(raw)
+	if err != nil {
+		return err
 	}
 
 	zw := zip.NewWriter(w)

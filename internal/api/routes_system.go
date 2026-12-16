@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -362,24 +363,31 @@ var apiTokenAccessibleSettingKeys = map[string]bool{
 	"SEARCHSITES":                 true, // 搜索站点列表
 }
 
-func isAPITokenAllowedSettingKey(key string) bool {
-	return apiTokenAccessibleSettingKeys[strings.ToUpper(strings.TrimSpace(key))]
+func normalizeSettingKey(key string) string {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	return strings.TrimPrefix(upper, "ENV:")
 }
+
+func isAPITokenAllowedSettingKey(key string) bool {
+	return apiTokenAccessibleSettingKeys[normalizeSettingKey(key)]
+}
+
+const maxSystemSettingBodyBytes = 4 * 1024 * 1024
 
 func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	key := strings.TrimSpace(r.PathValue("key"))
-	upper := strings.ToUpper(key)
+	normKey := normalizeSettingKey(key)
 	p, _ := PrincipalFromContext(ctx)
 	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
 		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置")
 		return
 	}
-	if config.SensitiveReadBlocklist[upper] || upper == "APPPUSHCREDENTIALS" {
+	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" {
 		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
 		return
 	}
-	if config.IsDeprecatedKey(upper) {
+	if config.IsDeprecatedKey(normKey) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"value": nil}})
 		return
 	}
@@ -400,12 +408,13 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	key := strings.TrimSpace(r.PathValue("key"))
 	upper := strings.ToUpper(key)
+	normKey := normalizeSettingKey(key)
 	p, _ := PrincipalFromContext(ctx)
 	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
 		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话修改，API 令牌仅可读写识别词与过滤/订阅规则配置")
 		return
 	}
-	if config.SensitiveWriteBlocklist[upper] {
+	if config.SensitiveWriteBlocklist[normKey] {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",
 				"key", key,
@@ -415,12 +424,21 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "安全配置项禁止通过接口修改")
 		return
 	}
-	if config.IsDeprecatedKey(upper) {
+	if config.IsDeprecatedKey(normKey) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "该配置项已在新版中废弃清理"})
 		return
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	if r.ContentLength > maxSystemSettingBodyBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "系统配置内容大小不能超过 4MB")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSystemSettingBodyBytes)
+	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
+		if isMaxBytesExceededErr(err) {
+			writeDetailError(w, http.StatusRequestEntityTooLarge, "系统配置内容大小不能超过 4MB")
+			return
+		}
 		writeDetailError(w, http.StatusBadRequest, "读取配置内容失败")
 		return
 	}
@@ -549,11 +567,16 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
 		return http.StatusUnprocessableEntity, errMsg
 	}
+	upperKey := normalizeSettingKey(key)
 	if val == nil {
+		// 清空 CustomFilterRules（传 null）同样需要校验规则组反向引用，禁止孤儿引用破坏运行态过滤
+		if upperKey == "CUSTOMFILTERRULES" {
+			if conflictMsg := s.checkCustomFilterRuleReferences(ctx, nil); conflictMsg != "" {
+				return http.StatusConflict, conflictMsg
+			}
+		}
 		return 0, ""
 	}
-	upperKey := strings.ToUpper(strings.TrimSpace(key))
-	upperKey = strings.TrimPrefix(upperKey, "ENV:")
 
 	switch upperKey {
 	case "STRUCTUREDFILTERPROFILES":
@@ -602,6 +625,9 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 		if err := filter.ValidateCustomFilterRules(rules); err != nil {
 			return http.StatusBadRequest, err.Error()
 		}
+		if conflictMsg := s.checkCustomFilterRuleReferences(ctx, rules); conflictMsg != "" {
+			return http.StatusConflict, conflictMsg
+		}
 	case "SEARCHFILTERRULEGROUPS", "SUBSCRIBEFILTERRULEGROUPS", "BESTVERSIONFILTERRULEGROUPS":
 		if !jsonParsed {
 			return http.StatusBadRequest, key + " 必须是合法的 JSON 字符串数组"
@@ -610,10 +636,16 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 		if !ok {
 			return http.StatusBadRequest, key + " 必须是字符串数组 ([]string)"
 		}
+		names := make([]string, 0, len(arr))
 		for idx, item := range arr {
-			if _, ok := item.(string); !ok {
+			str, ok := item.(string)
+			if !ok {
 				return http.StatusBadRequest, fmt.Sprintf("%s 第 %d 项必须是字符串", key, idx+1)
 			}
+			names = append(names, str)
+		}
+		if err := filter.ValidateScenarioFilterRuleGroups(key, names, LoadStructuredFilterProfiles(ctx, s.deps.DB)); err != nil {
+			return http.StatusBadRequest, err.Error()
 		}
 	case "MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT":
 		tplStr, ok := val.(string)
@@ -627,12 +659,59 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 	return 0, ""
 }
 
+// checkCustomFilterRuleReferences 检查新提交的 CustomFilterRules 是否删除了仍被 StructuredFilterProfiles 引用的规则 ID。
+func (s *Server) checkCustomFilterRuleReferences(ctx context.Context, nextRules []domain.CustomFilterRule) string {
+	if s == nil {
+		return ""
+	}
+	var profiles []domain.StructuredFilterProfile
+	if s.deps.DB != nil {
+		profiles = LoadStructuredFilterProfiles(ctx, s.deps.DB)
+	} else if s.deps.FilterEngine != nil {
+		profiles = s.deps.FilterEngine.ListProfiles()
+	}
+	if len(profiles) == 0 {
+		return ""
+	}
+	nextIDs := make(map[string]bool, len(nextRules))
+	for _, r := range nextRules {
+		if id := strings.TrimSpace(r.ID); id != "" {
+			nextIDs[id] = true
+		}
+	}
+	for _, prof := range profiles {
+		for _, rid := range prof.L1.IncludeRuleIDs {
+			if id := strings.TrimSpace(rid); id != "" && !nextIDs[id] {
+				return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L1 必含规则) 引用，请先解除引用后再删除", id, prof.Name)
+			}
+		}
+		for _, rid := range prof.L1.ExcludeRuleIDs {
+			if id := strings.TrimSpace(rid); id != "" && !nextIDs[id] {
+				return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L1 排除规则) 引用，请先解除引用后再删除", id, prof.Name)
+			}
+		}
+		for _, tier := range prof.L2Tiers {
+			for _, rid := range tier.CustomRuleIDs {
+				if id := strings.TrimSpace(rid); id != "" && !nextIDs[id] {
+					return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L2 档位 %q) 引用，请先解除引用后再删除", id, prof.Name, tier.Name)
+				}
+			}
+		}
+		for _, w := range prof.L3Weights {
+			if id := strings.TrimSpace(w.RuleID); id != "" && !nextIDs[id] {
+				return fmt.Sprintf("自定义规则 %q 仍被过滤规则组 %q (L3 加权项 %q) 引用，请先解除引用后再删除", id, prof.Name, w.Label)
+			}
+		}
+	}
+	return ""
+}
+
 func validateSubscribeAutofillSetting(key string, val any) string {
 	if val == nil {
 		return ""
 	}
-	switch key {
-	case "SubscribeDownloadBackfill":
+	switch normalizeSettingKey(key) {
+	case "SUBSCRIBEDOWNLOADBACKFILL":
 		arr, ok := val.([]any)
 		if !ok {
 			return "订阅下载回填配置必须是字段列表"
@@ -643,7 +722,7 @@ func validateSubscribeAutofillSetting(key string, val any) string {
 				return fmt.Sprintf("订阅下载回填包含不支持的字段：%v", item)
 			}
 		}
-	case "SubscribeCategoryRules":
+	case "SUBSCRIBECATEGORYRULES":
 		arr, ok := val.([]any)
 		if !ok {
 			return "分类订阅规则必须是列表格式"
@@ -709,16 +788,21 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 // ==================== NeoLog v2 全部端点 ====================
 
 func (s *Server) handleLegacyLogging(w http.ResponseWriter, r *http.Request) {
-	scope := r.URL.Query().Get("logfile")
+	scope := strings.TrimSpace(r.URL.Query().Get("logfile"))
 	if scope == "" || strings.EqualFold(scope, "moviepilot.log") {
 		scope = domain.ScopeAll
+	}
+	normScope, err := logging.NormalizeScope(scope)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	limit := parseIntQuery(r, "length", 200)
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_ = s.deps.Logs.WritePlainTextLog(w, scope, limit)
+	_ = s.deps.Logs.WritePlainTextLog(w, normScope, limit)
 }
 
 func (s *Server) handleLoggingScopes(w http.ResponseWriter, _ *http.Request) {
@@ -912,12 +996,17 @@ func (s *Server) handleLoggingStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const (
+	maxLoggingLevelTTLSeconds int64 = 30 * 24 * 3600 // 最长临时覆盖 30 天，防 time.Duration 乘法溢出
+	maxLoggingLevelTTLMinutes int64 = 30 * 24 * 60
+)
+
 func (s *Server) handleLoggingSetLevel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Scope      string `json:"scope"`
 		Level      string `json:"level"`
-		TTLMinutes int    `json:"ttl_minutes,omitempty"`
-		TTLSeconds int    `json:"ttl_seconds,omitempty"`
+		TTLMinutes int64  `json:"ttl_minutes,omitempty"`
+		TTLSeconds int64  `json:"ttl_seconds,omitempty"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "请求体无效")
@@ -925,6 +1014,14 @@ func (s *Server) handleLoggingSetLevel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TTLMinutes < 0 || req.TTLSeconds < 0 {
 		writeDetailError(w, http.StatusBadRequest, "日志级别有效时长不能为负数")
+		return
+	}
+	if req.TTLSeconds > maxLoggingLevelTTLSeconds {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("ttl_seconds 超出允许上限（最大 %d 秒）", maxLoggingLevelTTLSeconds))
+		return
+	}
+	if req.TTLMinutes > maxLoggingLevelTTLMinutes {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("ttl_minutes 超出允许上限（最大 %d 分钟）", maxLoggingLevelTTLMinutes))
 		return
 	}
 	var ttl time.Duration
@@ -1118,14 +1215,28 @@ func (s *Server) handleLoggingDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	safeName := sanitizeLogDownloadFilename(target)
 	if format == "log" || format == "txt" {
+		plainScope := target
+		if strings.EqualFold(plainScope, "moviepilot") {
+			plainScope = domain.ScopeAll
+		}
+		normScope, err := logging.NormalizeScope(plainScope)
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeName + ".log"}))
-		_ = s.deps.Logs.WritePlainTextLog(w, target, 2000)
+		_ = s.deps.Logs.WritePlainTextLog(w, normScope, 2000)
+		return
+	}
+	normZipScope, err := s.deps.Logs.ResolveDiagnosticScope(target)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "mp-neo-logs-" + safeName + ".zip"}))
-	_ = s.deps.Logs.WriteDiagnosticZip(w, target)
+	_ = s.deps.Logs.WriteDiagnosticZip(w, normZipScope)
 }
 
 func parseIntQuery(r *http.Request, key string, def int) int {
@@ -1215,15 +1326,21 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 	}
 	seeders := 10
 	if rawSeeders := strings.TrimSpace(r.URL.Query().Get("seeders")); rawSeeders != "" {
-		if n, err := strconv.Atoi(rawSeeders); err == nil && n >= 0 {
-			seeders = n
+		n, err := strconv.Atoi(rawSeeders)
+		if err != nil || n < 0 {
+			writeDetailError(w, http.StatusBadRequest, "seeders 必须是非负整数")
+			return
 		}
+		seeders = n
 	}
 	dlFactor, freeleechLabel := 1.0, "普通"
 	if rawFree := strings.TrimSpace(r.URL.Query().Get("free_percent")); rawFree != "" {
-		if fp, err := strconv.ParseFloat(rawFree, 64); err == nil {
-			dlFactor, freeleechLabel = resolveRuleTestPromo(fp)
+		fp, err := strconv.ParseFloat(rawFree, 64)
+		if err != nil || math.IsNaN(fp) || math.IsInf(fp, 0) || fp < 0 || fp > 100 {
+			writeDetailError(w, http.StatusBadRequest, "free_percent 必须是 0 到 100 之间的有效数值")
+			return
 		}
+		dlFactor, freeleechLabel = resolveRuleTestPromo(fp)
 	}
 	var parsed *domain.ParsedMedia
 	if s.deps.Recognizer != nil {
@@ -1306,8 +1423,12 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 			FreePercent float64 `json:"free_percent,omitempty"`
 		} `json:"candidates"`
 	}
-	if err := decodeJSONBody(r, &req); err != nil || len(req.Candidates) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请至少提供一条待对比种子候选"})
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "请求体 JSON 格式错误: "+err.Error())
+		return
+	}
+	if len(req.Candidates) == 0 {
+		writeDetailError(w, http.StatusBadRequest, "请至少提供一条待对比种子候选")
 		return
 	}
 	if req.Profile == nil && req.InlineProfile != nil {
@@ -1342,6 +1463,18 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 	}
 	cands := make([]filter.RankedCandidate, 0, len(req.Candidates))
 	for i, c := range req.Candidates {
+		if c.Seeders < 0 {
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("第 %d 条候选的 seeders 不能为负数", i+1))
+			return
+		}
+		if c.SizeBytes < 0 {
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("第 %d 条候选的 size_bytes 不能为负数", i+1))
+			return
+		}
+		if math.IsNaN(c.FreePercent) || math.IsInf(c.FreePercent, 0) || c.FreePercent < 0 || c.FreePercent > 100 {
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("第 %d 条候选的 free_percent 必须是 0 到 100 之间的有效数值", i+1))
+			return
+		}
 		var pm *domain.ParsedMedia
 		if s.deps.Recognizer != nil {
 			pm, _ = s.deps.Recognizer.Parse(ctx, c.Title, c.Subtitle, nil, false)
@@ -1554,11 +1687,36 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	var req struct {
 		Channel     string `json:"channel"`
+		MType       string `json:"mtype"`
+		Type        string `json:"type"`
 		Title       string `json:"title"`
 		Text        string `json:"text"`
 		RichMessage *bool  `json:"rich_message,omitempty"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		rawBody, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			if isMaxBytesExceededErr(readErr) {
+				writeDetailError(w, http.StatusRequestEntityTooLarge, "测试通知请求体过大")
+				return
+			}
+			writeDetailError(w, http.StatusBadRequest, "读取测试通知请求体失败")
+			return
+		}
+		if trimmed := bytes.TrimSpace(rawBody); len(trimmed) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			if err := dec.Decode(&req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "测试通知请求体格式无效")
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				writeDetailError(w, http.StatusBadRequest, "测试通知请求体格式无效")
+				return
+			}
+		}
+	}
 	if req.Title == "" {
 		req.Title = "MoviePilot-Neo-Go 测试通知"
 	}
@@ -1569,10 +1727,14 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "通知分发器未初始化"})
 		return
 	}
+	mtype := strings.TrimSpace(req.MType)
+	if mtype == "" {
+		mtype = strings.TrimSpace(req.Type)
+	}
 	msg := domain.NotificationMessage{
 		Channel: req.Channel,
-		// 连通性测试不绑定业务分类，避免被渠道的 switchs（如缺少"系统"分类）静默过滤导致假成功
-		MType:            "",
+		// 未显式指定 mtype 时保持空串用于连通性测试；若显式指定分类则严格按分类过滤且校验实际投递数量
+		MType:            mtype,
 		Title:            req.Title,
 		Text:             req.Text,
 		SkipDispatchHook: true,
@@ -1584,11 +1746,12 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 			msg.ForcePlain = true
 		}
 	}
-	msgID, err := s.deps.Notifier.Send(ctx, msg)
+	msgID, delivered, err := s.deps.Notifier.SendWithStats(ctx, msg)
 	if err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "通知渠道测试发送失败",
 				"channel", req.Channel,
+				"mtype", mtype,
 				"actor", actorFromContext(ctx),
 				"error", err.Error(),
 			)
@@ -1596,14 +1759,29 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
+	if delivered == 0 {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeNotification).WarnContext(ctx, "通知渠道测试未匹配任何可发送目标",
+				"channel", req.Channel,
+				"mtype", mtype,
+				"actor", actorFromContext(ctx),
+			)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: "没有匹配的可发送通知渠道（目标渠道未启用或被消息分类开关过滤）",
+		})
+		return
+	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeNotification).InfoContext(ctx, "通知渠道测试发送成功",
 			"channel", req.Channel,
 			"message_id", msgID,
+			"delivered", delivered,
 			"actor", actorFromContext(ctx),
 		)
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "测试通知已发送", Data: map[string]any{"message_id": msgID}})
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "测试通知已发送", Data: map[string]any{"message_id": msgID, "delivered": delivered}})
 }
 
 func isTrustedPosterCDN(rawURL string) bool {

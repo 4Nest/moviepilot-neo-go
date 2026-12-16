@@ -20,7 +20,11 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 )
 
-const passwordUpdatedAtConfigKey = "__password_updated_at__"
+const (
+	passwordUpdatedAtConfigKey = "__password_updated_at__"
+	// LastTOTPCounterConfigKey 持久化记录用户最近一次成功消费的 TOTP 时间步 counter（禁止外部接口覆写）。
+	LastTOTPCounterConfigKey = "__last_totp_counter__"
+)
 
 // MFARequiredError 表示密码验证已通过，但账号开启了二次验证需补充 OTP 或 Passkey。
 type MFARequiredError struct {
@@ -43,6 +47,9 @@ type Service struct {
 
 	revokedMu sync.RWMutex
 	revokedAt map[int64]float64
+
+	totpMu          sync.Mutex
+	lastTOTPCounter map[int64]int64
 }
 
 // NewService 创建认证服务（hooks 与 siteAuth 允许为 nil，按需装配）。
@@ -63,6 +70,7 @@ func NewService(
 		OTPChallenges:     NewOTPChallengeStore(5 * time.Minute),
 		PasskeyChallenges: NewPasskeyChallengeStore(5 * time.Minute),
 		revokedAt:         make(map[int64]float64),
+		lastTOTPCounter:   make(map[int64]int64),
 	}
 }
 
@@ -141,6 +149,8 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 		return nil, err
 	}
 	if user == nil || !user.IsActive {
+		// 对不存在或已禁用用户执行固定成本 dummy bcrypt，消除登录响应时间枚举风险
+		VerifyDummyPassword(password)
 		return nil, errors.New("用户名或密码错误")
 	}
 	if !VerifyPassword(password, user.HashedPassword) {
@@ -168,12 +178,54 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 		if strings.TrimSpace(mfaCode) == "" {
 			return nil, &MFARequiredError{Methods: methods}
 		}
-		if !VerifyTOTP(user.OTPSecret, mfaCode, time.Now().UTC()) {
+		if !s.VerifyAndConsumeTOTP(ctx, user.ID, user.Name, user.OTPSecret, mfaCode, time.Now().UTC()) {
 			return nil, &MFARequiredError{Methods: methods}
 		}
 	}
 
 	return user, nil
+}
+
+// VerifyAndConsumeTOTP 校验 TOTP 并按用户原子消费对应 time-step counter，严格拒绝同窗口及更旧 counter 重放。
+func (s *Service) VerifyAndConsumeTOTP(ctx context.Context, userID int64, username, secret, code string, now time.Time) bool {
+	counter, ok := VerifyTOTPWithCounter(secret, code, now)
+	if !ok {
+		return false
+	}
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+
+	if s.lastTOTPCounter == nil {
+		s.lastTOTPCounter = make(map[int64]int64)
+	}
+	last, hasLast := s.lastTOTPCounter[userID]
+	if !hasLast && s.db != nil && username != "" {
+		if raw, found, err := s.db.GetUserConfig(ctx, username, LastTOTPCounterConfigKey); err == nil && found && raw != nil {
+			if parsed, ok := toInt64(raw); ok && parsed >= 0 {
+				last = parsed
+				hasLast = true
+				s.lastTOTPCounter[userID] = parsed
+			}
+		}
+	}
+	if hasLast && counter <= last {
+		return false
+	}
+	s.lastTOTPCounter[userID] = counter
+	if s.db != nil && username != "" {
+		_ = s.db.SetUserConfig(ctx, username, LastTOTPCounterConfigKey, counter)
+	}
+	return true
+}
+
+// ResetUserTOTPCounter 清理用户已消费的 TOTP counter 记录（用于解绑或重置 OTP 时）。
+func (s *Service) ResetUserTOTPCounter(ctx context.Context, userID int64, username string) {
+	s.totpMu.Lock()
+	delete(s.lastTOTPCounter, userID)
+	s.totpMu.Unlock()
+	if s.db != nil && username != "" {
+		_ = s.db.SetUserConfig(ctx, username, LastTOTPCounterConfigKey, int64(-1))
+	}
 }
 
 // ValidateToken 解码 JWT 并回查数据库验证用户活跃态、改密指纹/时间戳吊销边界与 canonical admin 权限。
@@ -281,6 +333,22 @@ func toFloat64(v any) (float64, bool) {
 	case string:
 		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
 		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		return int64(x), true
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n, err == nil
 	default:
 		return 0, false
 	}

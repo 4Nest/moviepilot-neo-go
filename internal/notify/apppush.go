@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -397,10 +398,29 @@ func (a *AppPushClient) sendWebhook(ctx context.Context, msg domain.Notification
 		"sent_at":  time.Now().UTC().Format(time.RFC3339),
 	}
 	headers := make(map[string]string, len(a.cfg.Headers)+1)
-	for k, v := range a.cfg.Headers {
-		headers[k] = v
+	hasCustomAuth := false
+	keys := make([]string, 0, len(a.cfg.Headers))
+	for k := range a.cfg.Headers {
+		keys = append(keys, k)
 	}
-	if tok := strings.TrimSpace(a.cfg.TokenOrKey); tok != "" && headers["Authorization"] == "" {
+	sort.Strings(keys)
+	for _, k := range keys {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			continue
+		}
+		canonKey := http.CanonicalHeaderKey(trimmedKey)
+		val := a.cfg.Headers[k]
+		if strings.EqualFold(canonKey, "Authorization") {
+			if strings.TrimSpace(val) != "" {
+				hasCustomAuth = true
+				headers[canonKey] = val
+			}
+			continue
+		}
+		headers[canonKey] = val
+	}
+	if tok := strings.TrimSpace(a.cfg.TokenOrKey); tok != "" && !hasCustomAuth {
 		headers["Authorization"] = "Bearer " + tok
 	}
 	return a.doJSONPost(ctx, endpoint, payload, headers)
@@ -462,9 +482,16 @@ func (a *AppPushClient) doJSONPost(ctx context.Context, endpoint string, payload
 		return "", errors.New("构造推送请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for k, v := range extraHeaders {
-		if strings.TrimSpace(k) != "" {
-			req.Header.Set(k, v)
+	if len(extraHeaders) > 0 {
+		hdrKeys := make([]string, 0, len(extraHeaders))
+		for k := range extraHeaders {
+			hdrKeys = append(hdrKeys, k)
+		}
+		sort.Strings(hdrKeys)
+		for _, k := range hdrKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				req.Header.Set(http.CanonicalHeaderKey(trimmed), extraHeaders[k])
+			}
 		}
 	}
 	resp, err := a.client.Do(req)

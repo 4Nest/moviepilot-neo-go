@@ -418,6 +418,19 @@ func ExecuteAndPersistWorkflow(
 	eventType string,
 	eventPayload map[string]any,
 ) (workflow.ExecuteResult, error) {
+	return executeAndPersistWorkflowInternal(ctx, database, engine, row, fromBegin, eventType, eventPayload, false)
+}
+
+func executeAndPersistWorkflowInternal(
+	ctx context.Context,
+	database *db.DB,
+	engine *workflow.Engine,
+	row *db.WorkflowRow,
+	fromBegin bool,
+	eventType string,
+	eventPayload map[string]any,
+	lockPreAcquired bool,
+) (workflow.ExecuteResult, error) {
 	if engine == nil {
 		return workflow.ExecuteResult{Success: false, ErrMsg: "工作流引擎不可用"}, errors.New("工作流引擎不可用")
 	}
@@ -468,8 +481,17 @@ func ExecuteAndPersistWorkflow(
 		}
 	}
 
-	res := engine.ExecuteWithProgressHook(ctx, wf, fromBegin, onStart, progressCB)
+	var res workflow.ExecuteResult
+	if lockPreAcquired {
+		res = engine.ExecuteWithProgressHookPreAcquired(ctx, wf, fromBegin, onStart, progressCB)
+	} else {
+		res = engine.ExecuteWithProgressHook(ctx, wf, fromBegin, onStart, progressCB)
+	}
 	if errors.Is(res.Err, workflow.ErrWorkflowAlreadyRunning) {
+		return res, res.Err
+	}
+	// BUG-129：若运行期间被外部 reset 取消取代，绝不将过期结果写回覆盖重置后的状态
+	if res.Superseded {
 		return res, res.Err
 	}
 
@@ -481,6 +503,14 @@ func ExecuteAndPersistWorkflow(
 			for nodeID := range res.ExecutionState.Errors {
 				curAction = nodeID
 				break
+			}
+		}
+	}
+	// BUG-070：若运行期间工作流已被管理员暂停为 P，结束后保持 P 状态不覆盖
+	if database != nil && row.ID > 0 {
+		if latest, lerr := database.GetWorkflowByID(context.Background(), row.ID); lerr == nil && latest != nil {
+			if strings.EqualFold(strings.TrimSpace(latest.State), "P") {
+				finalState = "P"
 			}
 		}
 	}
@@ -909,13 +939,60 @@ func validateAndNormalizeWorkflowTrigger(triggerType, timer, eventType string, a
 	return tt, tm, et, nil
 }
 
+func isNonEmptyJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		return len(obj) > 0
+	}
+	return true
+}
+
+func validateWorkflowRowDefinition(row *db.WorkflowRow) error {
+	wf, err := decodeWorkflowFromRow(row)
+	if err != nil {
+		return fmt.Errorf("解析工作流定义失败: %w", err)
+	}
+	return workflow.ValidateWorkflowDefinition(wf)
+}
+
 func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	var row db.WorkflowRow
-	if err := decodeJSONBody(r, &row); err != nil || strings.TrimSpace(row.Name) == "" {
+	const maxBodyBytes = 4 << 20
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if rerr != nil {
+		writeDetailError(w, http.StatusBadRequest, "读取工作流请求体失败")
+		return
+	}
+	if len(bodyBytes) > maxBodyBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "工作流请求体超过 4MiB 上限")
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &rawFields); err != nil || rawFields == nil {
 		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
 		return
 	}
+	// BUG-127：严禁客户端在创建工作流时伪造 execution_state 绕过节点执行
+	if rawExecState, hasExecState := rawFields["execution_state"]; hasExecState && isNonEmptyJSONObject(rawExecState) {
+		writeDetailError(w, http.StatusBadRequest, "创建工作流禁止提交 execution_state，运行态由服务端独占管理")
+		return
+	}
+	var row db.WorkflowRow
+	if err := json.Unmarshal(bodyBytes, &row); err != nil || strings.TrimSpace(row.Name) == "" {
+		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
+		return
+	}
+	// BUG-126：严格校验初始状态枚举（仅允许 W 或 P，缺省为 W）
+	normState, serr := workflow.ValidateWorkflowState(row.State, true)
+	if serr != nil {
+		writeDetailError(w, http.StatusBadRequest, serr.Error())
+		return
+	}
+	row.State = normState
 	tt, tm, et, verr := validateAndNormalizeWorkflowTrigger(row.TriggerType, row.Timer, row.EventType, false)
 	if verr != nil {
 		writeDetailError(w, http.StatusBadRequest, verr.Error())
@@ -924,8 +1001,17 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	row.TriggerType = tt
 	row.Timer = tm
 	row.EventType = et
-	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
-	row.Context = sanitizeWorkflowMap(row.Context)
+	// BUG-060 / 061 / 162 / 163：统一校验 DAG 结构与执行参数边界
+	if derr := validateWorkflowRowDefinition(&row); derr != nil {
+		writeDetailError(w, http.StatusBadRequest, derr.Error())
+		return
+	}
+	// 强制清空客户端传入的运行态字段
+	row.ExecutionState = nil
+	row.Context = nil
+	row.CurrentAction = ""
+	row.Result = ""
+	row.RunCount = 0
 	saved, err := s.deps.DB.CreateWorkflow(ctx, &row)
 	if err != nil {
 		if s.deps.Logs != nil {
@@ -964,9 +1050,14 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
-	bodyBytes, rerr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	const maxBodyBytes = 4 << 20
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if rerr != nil {
 		writeDetailError(w, http.StatusBadRequest, "读取工作流请求体失败")
+		return
+	}
+	if len(bodyBytes) > maxBodyBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "工作流画布 JSON 超过 4MiB 上限")
 		return
 	}
 	var rawFields map[string]json.RawMessage
@@ -1030,6 +1121,11 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		if merged, ok := config.PreserveMaskedSecrets(cur.ExecutionConfig, incoming.ExecutionConfig).(map[string]any); ok {
 			incoming.ExecutionConfig = merged
 		}
+	}
+	// BUG-060 / 061 / 162 / 163：更新画布前统一校验 DAG 与执行参数合法性
+	if derr := validateWorkflowRowDefinition(&incoming); derr != nil {
+		writeDetailError(w, http.StatusBadRequest, derr.Error())
+		return
 	}
 	// 严格保护：保存画布仅更新定义列，绝不覆盖数据库既有 execution_state / run_count / last_time！
 	if err := s.deps.DB.UpdateWorkflowCanvas(r.Context(), &incoming); err != nil {
@@ -1116,6 +1212,10 @@ func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, _, _, verr := validateAndNormalizeWorkflowTrigger(cur.TriggerType, cur.Timer, cur.EventType, false); verr != nil {
 		writeDetailError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+	if derr := validateWorkflowRowDefinition(cur); derr != nil {
+		writeDetailError(w, http.StatusBadRequest, derr.Error())
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(cur.TriggerType), "event") && s.deps.Bus == nil {
@@ -1208,8 +1308,32 @@ func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
+	// BUG-129：运行中调用 reset 先取消旧执行并等待退出（且标记 superseded 防止覆写），超时仍运行则返回 409
+	if s.deps.WorkflowEngine != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		wasRunning, exited := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true)
+		cancel()
+		if wasRunning && !exited {
+			writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法重置")
+			return
+		}
+		if s.deps.WorkflowEngine.Locker != nil && s.deps.WorkflowEngine.Locker.IsRunning(id) {
+			writeDetailError(w, http.StatusConflict, "工作流正在执行中，无法重置")
+			return
+		}
+	}
+	// 重新读取最新状态，确保不丢失并发 pause 态
+	if latest, lerr := s.deps.DB.GetWorkflowByID(ctx, id); lerr == nil && latest != nil {
+		cur = latest
+	}
 	wfName := cur.Name
-	if err := s.deps.DB.UpdateWorkflowRuntimeState(ctx, id, "W", "", "", 0, map[string]any{}, map[string]any{}); err != nil {
+	// BUG-069：reset 仅清空运行态与计数，严禁解除暂停态 P 或重新注册暂停工作流的触发器
+	isPaused := strings.EqualFold(strings.TrimSpace(cur.State), "P")
+	targetState := "W"
+	if isPaused {
+		targetState = "P"
+	}
+	if err := s.deps.DB.UpdateWorkflowRuntimeState(ctx, id, targetState, "", "", 0, map[string]any{}, map[string]any{}); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "重置工作流状态失败",
 				"wf_id", id,
@@ -1222,12 +1346,17 @@ func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "重置工作流状态失败")
 		return
 	}
-	s.syncWorkflowTriggerByID(ctx, id)
+	if isPaused {
+		UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
+	} else {
+		s.syncWorkflowTriggerByID(ctx, id)
+	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "已重置工作流状态",
 			"wf_id", id,
 			"workflow_id", id,
 			"name", wfName,
+			"state", targetState,
 			"actor", actorFromContext(ctx),
 		)
 	}
@@ -1246,20 +1375,32 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
-	fromBegin := r.URL.Query().Get("from_begin") != "false"
+	// BUG-070：暂停态（P）工作流拒绝直接运行，要求先启动恢复以保证状态与触发器守恒
+	if strings.EqualFold(strings.TrimSpace(row.State), "P") {
+		writeDetailError(w, http.StatusConflict, "工作流已暂停，请先启动后再运行")
+		return
+	}
+	// BUG-164：from_begin 大小写不敏感解析
+	rawFromBegin := strings.TrimSpace(r.URL.Query().Get("from_begin"))
+	fromBegin := !strings.EqualFold(rawFromBegin, "false") && rawFromBegin != "0"
 	actor := actorFromContext(ctx)
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
-		if s.deps.WorkflowEngine.Locker != nil && s.deps.WorkflowEngine.Locker.IsRunning(row.ID) {
-			if s.deps.Logs != nil {
-				s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动触发工作流跳过：正在执行中",
-					"wf_id", row.ID,
-					"workflow_id", row.ID,
-					"name", row.Name,
-					"actor", actor,
-				)
+		// BUG-128：返回成功前原子获取执行权，竞争失败立即返回 409 Conflict
+		lockAcquired := false
+		if s.deps.WorkflowEngine.Locker != nil && row.ID > 0 {
+			if !s.deps.WorkflowEngine.Locker.TryAcquire(row.ID) {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动触发工作流跳过：正在执行中",
+						"wf_id", row.ID,
+						"workflow_id", row.ID,
+						"name", row.Name,
+						"actor", actor,
+					)
+				}
+				writeJSON(w, http.StatusConflict, APIResponse{Success: false, Message: "工作流正在执行中"})
+				return
 			}
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "工作流正在执行中"})
-			return
+			lockAcquired = true
 		}
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "手动触发工作流异步运行",
@@ -1272,9 +1413,12 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		rowCopy := *row
 		go func() {
+			if lockAcquired {
+				defer s.deps.WorkflowEngine.Locker.Release(rowCopy.ID)
+			}
 			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			defer cancel()
-			_, _ = ExecuteAndPersistWorkflow(bgCtx, s.deps.DB, s.deps.WorkflowEngine, &rowCopy, fromBegin, "", nil)
+			_, _ = executeAndPersistWorkflowInternal(bgCtx, s.deps.DB, s.deps.WorkflowEngine, &rowCopy, fromBegin, "", nil, lockAcquired)
 		}()
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流已开始执行"})
 		return
@@ -1289,7 +1433,11 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	res, execErr := ExecuteAndPersistWorkflow(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil)
-	if execErr != nil && !errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
+	if errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
+		writeJSON(w, http.StatusConflict, APIResponse{Success: false, Message: "工作流正在执行中"})
+		return
+	}
+	if execErr != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动运行工作流失败",
 				"wf_id", row.ID,
@@ -1502,16 +1650,47 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 	seg2 := strings.TrimSpace(r.PathValue("seg2"))
 	rest := strings.TrimSpace(r.PathValue("rest"))
 	if seg1 == "assets" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		if s.deps.PluginManager == nil {
-			writeDetailError(w, http.StatusNotFound, "插件资产不可用")
-			return
+		// BUG-210：插件静态 ESM 资产必须鉴权（支持 API_TOKEN、Bearer JWT 与前端动态 import() 携带的 HttpOnly resource Cookie），拒绝匿名访问
+		serveAsset := func(rw http.ResponseWriter, req *http.Request) {
+			if s.deps.PluginManager == nil {
+				writeDetailError(rw, http.StatusNotFound, "插件资产不可用")
+				return
+			}
+			s.deps.PluginManager.ServeAsset(rw, req, seg2, rest)
 		}
-		s.deps.PluginManager.ServeAsset(w, r, seg2, rest)
+		if s.deps.Auth != nil {
+			apiKey := strings.TrimSpace(r.Header.Get("X-API-KEY"))
+			if apiKey == "" {
+				apiKey = extractBearerToken(r)
+			}
+			if apiKey != "" && !mcp.IsPersonalMCPKey(apiKey) && s.deps.Auth.VerifyAPIToken(apiKey) {
+				serveAsset(w, r)
+				return
+			}
+		}
+		s.RequireResourceUser(serveAsset)(w, r)
 		return
 	}
 	if seg2 == "action" {
 		s.RequireAdmin(func(rw http.ResponseWriter, req *http.Request) {
-			s.proxyPluginAction(rw, req, seg1, "/"+strings.TrimLeft(rest, "/"))
+			// BUG-208：同时校验原始 EscapedPath/RequestURI 与 rest，彻底阻断 %2e%2e%2f 编码路径穿越至 _internal
+			rawTarget := req.URL.EscapedPath()
+			if rawTarget == "" {
+				rawTarget = req.URL.Path
+			}
+			if idx := strings.Index(rawTarget, "/action/"); idx >= 0 {
+				rawActionPart := rawTarget[idx+len("/action"):]
+				if _, err := pluginhost.SanitizePluginActionPath(rawActionPart); err != nil {
+					writeDetailError(rw, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			cleanAction, err := pluginhost.SanitizePluginActionPath("/" + strings.TrimLeft(rest, "/"))
+			if err != nil {
+				writeDetailError(rw, http.StatusBadRequest, err.Error())
+				return
+			}
+			s.proxyPluginAction(rw, req, seg1, cleanAction)
 		})(w, r)
 		return
 	}
@@ -1523,7 +1702,23 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 		writeDetailError(w, http.StatusServiceUnavailable, "插件宿主未启用")
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	// BUG-208：二次防御校验动作路径
+	cleanAction, aerr := pluginhost.SanitizePluginActionPath(action)
+	if aerr != nil {
+		writeDetailError(w, http.StatusBadRequest, aerr.Error())
+		return
+	}
+	// BUG-169：检测超过 4MiB 的请求体，直接返回 413 严禁截断转发
+	const maxPluginActionBodyBytes = 4 * 1024 * 1024
+	body, rerr := io.ReadAll(io.LimitReader(r.Body, maxPluginActionBodyBytes+1))
+	if rerr != nil {
+		writeDetailError(w, http.StatusBadRequest, "读取插件动作请求体失败")
+		return
+	}
+	if len(body) > maxPluginActionBodyBytes {
+		writeDetailError(w, http.StatusRequestEntityTooLarge, "插件动作请求体超过 4MiB 上限")
+		return
+	}
 	query := make(map[string]string, len(r.URL.Query()))
 	for k, vals := range r.URL.Query() {
 		if len(vals) > 0 {
@@ -1537,7 +1732,7 @@ func (s *Server) proxyPluginAction(w http.ResponseWriter, r *http.Request, id, a
 			IsSuperuser: p.User.IsSuperuser,
 		})
 	}
-	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, action, r.Method, body, query)
+	status, respBody, contentType, err := s.deps.PluginHost.InvokeAction(ctx, id, cleanAction, r.Method, body, query)
 	if err != nil {
 		errStatus := status
 		if errStatus < 400 {
@@ -1603,8 +1798,18 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		}
 		scopes = normalized
 	}
-	if req.ExpiresInDays <= 0 && req.ExpiresDays > 0 {
+	// BUG-172 & BUG-200：严格校验 expires_in_days，拒绝负数与超大溢出天数（安全上限 3650 天 / 10 年）
+	const maxMCPKeyExpiresInDays = 3650
+	if req.ExpiresInDays < 0 || req.ExpiresDays < 0 {
+		writeDetailError(w, http.StatusBadRequest, "expires_in_days 不能为负数（0 表示永不过期）")
+		return
+	}
+	if req.ExpiresInDays == 0 && req.ExpiresDays > 0 {
 		req.ExpiresInDays = req.ExpiresDays
+	}
+	if req.ExpiresInDays > maxMCPKeyExpiresInDays {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("expires_in_days 超出安全上限（最大 %d 天）", maxMCPKeyExpiresInDays))
+		return
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -1617,7 +1822,12 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	}
 	var exp *time.Time
 	if req.ExpiresInDays > 0 {
-		t := time.Now().UTC().AddDate(0, 0, req.ExpiresInDays)
+		nowUTC := time.Now().UTC()
+		t := nowUTC.AddDate(0, 0, req.ExpiresInDays)
+		if !t.After(nowUTC) {
+			writeDetailError(w, http.StatusBadRequest, "expires_in_days 计算过期时间发生溢出，请提供有效天数")
+			return
+		}
 		exp = &t
 	}
 	ownerID := userOwnerIdentity(p.User)

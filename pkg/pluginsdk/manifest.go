@@ -468,6 +468,9 @@ func (m *Manifest) Validate() error {
 	if m.Version == "" {
 		return fmt.Errorf("插件 %s 缺少 version 字段", m.ID)
 	}
+	if _, err := ParseSemver(m.Version); err != nil {
+		return fmt.Errorf("插件 %s 的 version 必须为合法 SemVer: %w", m.ID, err)
+	}
 	if m.MinCoreVersion != "" {
 		if _, err := ParseSemver(m.MinCoreVersion); err != nil {
 			return fmt.Errorf("插件 %s 的 min_core_version 无效: %w", m.ID, err)

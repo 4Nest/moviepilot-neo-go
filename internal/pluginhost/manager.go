@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -177,6 +178,7 @@ type Manager struct {
 	plugins           map[string]*managedPlugin // key: canonical Manifest.ID
 	tokenIndex        map[string]*managedPlugin // key: active scoped token
 	installLocks      map[string]*sync.Mutex    // key: canonical plugin ID（防并发安装）
+	inFlightInstalls  map[string]struct{}       // key: lower(pluginID) 单飞安装标记（冲突返回 409）
 	lifecycleListener func(pluginID, event string)
 	closed            bool
 
@@ -210,9 +212,10 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		runDir:       runDir,
 		pidDir:       pidDir,
 		proxySignKey: signKey,
-		plugins:      make(map[string]*managedPlugin),
-		tokenIndex:   make(map[string]*managedPlugin),
-		installLocks: make(map[string]*sync.Mutex),
+		plugins:          make(map[string]*managedPlugin),
+		tokenIndex:       make(map[string]*managedPlugin),
+		installLocks:     make(map[string]*sync.Mutex),
+		inFlightInstalls: make(map[string]struct{}),
 	}
 
 	// A5 启动时安全回收前次崩溃残留的孤儿插件进程组
@@ -302,6 +305,36 @@ func (m *Manager) pluginInstallLock(pluginID string) *sync.Mutex {
 	return lk
 }
 
+func normalizeInstallFlightKey(pluginID string) string {
+	return strings.ToLower(strings.TrimSpace(pluginID))
+}
+
+func (m *Manager) tryAcquireInstallFlight(pluginID string) (string, bool) {
+	key := normalizeInstallFlightKey(pluginID)
+	if key == "" {
+		return "", true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inFlightInstalls == nil {
+		m.inFlightInstalls = make(map[string]struct{})
+	}
+	if _, busy := m.inFlightInstalls[key]; busy {
+		return key, false
+	}
+	m.inFlightInstalls[key] = struct{}{}
+	return key, true
+}
+
+func (m *Manager) releaseInstallFlight(key string) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.inFlightInstalls, key)
+	m.mu.Unlock()
+}
+
 // prepareRunAndPIDDirs 确保 UDS Socket 目录符合 macOS 104 字节上限，同时让 pids 目录保持跨重启确定性以便孤儿回收。
 func prepareRunAndPIDDirs(preferredRunDir, pluginsDir string) (runDir, pidDir string, err error) {
 	pref := strings.TrimSpace(preferredRunDir)
@@ -369,6 +402,7 @@ func (m *Manager) Discover(ctx context.Context) ([]pluginsdk.Manifest, error) {
 			existing.mu.Lock()
 			existing.dir = pluginDir
 			existing.manifest = *manifest
+			existing.invalidateAssetsCacheLocked()
 			existing.mu.Unlock()
 			mp = existing
 		} else {
@@ -416,6 +450,7 @@ func (m *Manager) registerOrUpdateManagedPlugin(dir string, manifest pluginsdk.M
 	mp.mu.Lock()
 	mp.dir = dir
 	mp.manifest = manifest
+	mp.invalidateAssetsCacheLocked()
 	mp.sidebarNav = append([]pluginsdk.SidebarNavItem(nil), manifest.SidebarNav...)
 	mp.cronJobs = append([]pluginsdk.CronJobSpec(nil), manifest.CronJobs...)
 	mp.proxySem = make(chan struct{}, manifest.EffectiveMaxConcurrency())
@@ -565,8 +600,13 @@ func (m *Manager) ReloadPlugin(ctx context.Context, pluginID string) error {
 	if updated, err := pluginsdk.LoadManifestFile(manifestPath); err == nil {
 		mp.mu.Lock()
 		mp.manifest = *updated
+		mp.invalidateAssetsCacheLocked()
 		mp.mu.Unlock()
 		m.ensureInitialGrantsAndMeta(ctx, mp)
+	} else {
+		mp.mu.Lock()
+		mp.invalidateAssetsCacheLocked()
+		mp.mu.Unlock()
 	}
 
 	if err := m.StartPlugin(ctx, canonicalID); err != nil {
@@ -1297,8 +1337,60 @@ func (m *Manager) GetPluginUISchema(ctx context.Context, pluginID string) (map[s
 	return schema, nil
 }
 
+// SanitizePluginActionPath 严格规范化并校验插件动作路径，彻底阻断 ..、编码斜杠/反斜杠及 _internal/_proxy 穿越。
+func SanitizePluginActionPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return "/", nil
+	}
+	if strings.ContainsAny(trimmed, "\\?#\x00\r\n") {
+		return "", errors.New("非法的插件动作路径：包含禁止字符")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", errors.New("非法的插件动作路径：包含控制字符")
+		}
+	}
+	lowRaw := strings.ToLower(trimmed)
+	if strings.Contains(lowRaw, "%2e") || strings.Contains(lowRaw, "%2f") || strings.Contains(lowRaw, "%5c") {
+		return "", errors.New("非法的插件动作路径：禁止编码穿越或编码分隔符")
+	}
+	if unescaped, err := url.PathUnescape(trimmed); err == nil {
+		if strings.ContainsAny(unescaped, "\\?#\x00\r\n") {
+			return "", errors.New("非法的插件动作路径：解码后包含禁止字符")
+		}
+		for _, seg := range strings.Split(unescaped, "/") {
+			if seg == "." || seg == ".." {
+				return "", errors.New("非法的插件动作路径：禁止路径穿越段")
+			}
+		}
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("非法的插件动作路径：禁止路径穿越段")
+		}
+	}
+	clean := path.Clean("/" + strings.TrimLeft(trimmed, "/"))
+	if !strings.HasPrefix(clean, "/") || strings.Contains(clean, "..") {
+		return "", errors.New("非法的插件动作路径")
+	}
+	firstSeg := strings.TrimPrefix(clean, "/")
+	if idx := strings.IndexByte(firstSeg, '/'); idx >= 0 {
+		firstSeg = firstSeg[:idx]
+	}
+	lowFirst := strings.ToLower(firstSeg)
+	if lowFirst == "_internal" || lowFirst == "_proxy" {
+		return "", errors.New("禁止通过动作代理访问插件内部端点")
+	}
+	return clean, nil
+}
+
 // InvokeAction 实现 domain.PluginHostGateway，将 /api/v1/plugin/{id}/action/* 或跨插件 RPC 透传至插件 UDS。
 func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, method string, body []byte, query map[string]string) (int, []byte, string, error) {
+	cleanAction, aerr := SanitizePluginActionPath(action)
+	if aerr != nil {
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", aerr
+	}
 	mp := m.findPlugin(pluginID)
 	if mp == nil {
 		return http.StatusNotFound, []byte(`{"success":false,"message":"插件不存在"}`), "application/json; charset=utf-8", fmt.Errorf("插件不存在: %s", pluginID)
@@ -1313,8 +1405,11 @@ func (m *Manager) InvokeAction(ctx context.Context, pluginID, action string, met
 		return http.StatusServiceUnavailable, []byte(`{"success":false,"message":"插件未运行"}`), "application/json; charset=utf-8", fmt.Errorf("插件 %s 当前未运行 (%s)", pid, state)
 	}
 
-	cleanAction := "/" + strings.TrimPrefix(strings.TrimSpace(action), "/")
-	targetURL := "http://plugin/action" + cleanAction
+	targetPath := "/action" + cleanAction
+	if cleanedTarget := path.Clean(targetPath); cleanedTarget != "/action" && !strings.HasPrefix(cleanedTarget, "/action/") {
+		return http.StatusBadRequest, []byte(`{"success":false,"message":"非法的插件动作路径"}`), "application/json; charset=utf-8", errors.New("动作路径越界拦截")
+	}
+	targetURL := "http://plugin" + targetPath
 	if len(query) > 0 {
 		qv := url.Values{}
 		for k, v := range query {
@@ -1434,17 +1529,25 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 
 	ext := strings.ToLower(filepath.Ext(realFile))
 	ct := mime.TypeByExtension(ext)
+	isActiveContent := false
 	switch ext {
 	case ".js", ".mjs":
 		ct = "application/javascript; charset=utf-8"
 	case ".css":
 		ct = "text/css; charset=utf-8"
-	case ".html":
+	case ".html", ".htm", ".xhtml", ".shtml":
 		ct = "text/html; charset=utf-8"
+		isActiveContent = true
 	case ".json", ".map":
 		ct = "application/json; charset=utf-8"
-	case ".svg":
+	case ".svg", ".svgz":
 		ct = "image/svg+xml"
+		isActiveContent = true
+	case ".xml", ".mht", ".mhtml", ".swf":
+		isActiveContent = true
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
 	default:
 		if ct == "" {
 			ct = "application/octet-stream"
@@ -1455,6 +1558,11 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	etag := fmt.Sprintf(`W/"%s-%d-%d"`, assetsVer, info.Size(), info.ModTime().Unix())
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// BUG-091：HTML/SVG 等可执行主动内容强制隔离沙盒与附件下载，防止插件包资产与主站同源执行脚本；正常 .mjs/.js/.css/图片不受影响
+	if isActiveContent {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(realFile)))
+	}
 	w.Header().Set("ETag", etag)
 	qv := r.URL.Query().Get("v")
 	if qv != "" && (qv == assetsVer || qv == manifest.Version) {
@@ -1545,13 +1653,23 @@ func (m *Manager) GetPluginConfig(ctx context.Context, pluginID string) (map[str
 	return m.getConfig(ctx, ns)
 }
 
-// SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效。
+// SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置与旧内存快照。
 func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
 	mp := m.findPlugin(pluginID)
 	ns := pluginID
 	if mp != nil {
 		ns = mp.getManifest().StorageNamespace
 	}
+	lock := m.pluginInstallLock("cfg:" + strings.ToLower(strings.TrimSpace(ns)))
+	lock.Lock()
+	defer lock.Unlock()
+
+	oldCfg, oldErr := m.getConfig(ctx, ns)
+	if oldErr != nil || oldCfg == nil {
+		oldCfg = map[string]any{}
+	}
+	oldSnapshot := deepCloneJSONMap(oldCfg)
+
 	if err := m.saveConfig(ctx, ns, cfg); err != nil {
 		return err
 	}
@@ -1577,6 +1695,8 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			TempDir:          tempDir,
 			Config:           cfg,
 		}, &initResp); err != nil {
+			// BUG-106：init 失败立即回滚持久化配置与内存快照，不残留错误配置
+			_ = m.saveConfig(context.Background(), ns, oldSnapshot)
 			return err
 		}
 		mp.mu.Lock()
@@ -1591,6 +1711,25 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 		m.notifyLifecycle(manifest.ID, "config_updated")
 	}
 	return nil
+}
+
+func deepCloneJSONMap(src map[string]any) map[string]any {
+	if len(src) == 0 {
+		return map[string]any{}
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		cp := make(map[string]any, len(src))
+		for k, v := range src {
+			cp[k] = v
+		}
+		return cp
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 // ---------------- 内部辅助方法 ----------------

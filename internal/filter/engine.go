@@ -3,6 +3,7 @@ package filter
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -262,8 +263,13 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 	if p.L1.MinSeeders < 0 {
 		return fmt.Errorf("过滤规则组 %q 的 L1 min_seeders 不能为负数", name)
 	}
-	if p.L1.MinSizeGBPerEpisode < 0 || p.L1.MaxSizeGBPerEpisode < 0 {
-		return fmt.Errorf("过滤规则组 %q 的 L1 单集体积门槛不能为负数", name)
+	if math.IsNaN(p.L1.MaxDownloadFactor) || math.IsInf(p.L1.MaxDownloadFactor, 0) || p.L1.MaxDownloadFactor < 0 {
+		return fmt.Errorf("过滤规则组 %q 的 L1 max_download_factor 不能为负数或非法数值", name)
+	}
+	if math.IsNaN(p.L1.MinSizeGBPerEpisode) || math.IsInf(p.L1.MinSizeGBPerEpisode, 0) ||
+		math.IsNaN(p.L1.MaxSizeGBPerEpisode) || math.IsInf(p.L1.MaxSizeGBPerEpisode, 0) ||
+		p.L1.MinSizeGBPerEpisode < 0 || p.L1.MaxSizeGBPerEpisode < 0 {
+		return fmt.Errorf("过滤规则组 %q 的 L1 单集体积门槛不能为负数或非法数值", name)
 	}
 	if p.L1.MinSizeGBPerEpisode > 0 && p.L1.MaxSizeGBPerEpisode > 0 && p.L1.MinSizeGBPerEpisode > p.L1.MaxSizeGBPerEpisode {
 		return fmt.Errorf("过滤规则组 %q 的 L1 最小体积不能大于最大体积", name)
@@ -300,11 +306,27 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 			}
 		}
 		feat := strings.TrimSpace(w.Feature)
-		lowFeat := strings.ToLower(feat)
-		if strings.HasPrefix(lowFeat, "seeders>=") {
-			rawNum := strings.TrimSpace(lowFeat[len("seeders>="):])
-			if n, err := strconv.Atoi(rawNum); err != nil || n < 0 {
-				return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 做种数表达式无效", name, idx, w.Feature)
+		if feat != "" {
+			lowFeat := strings.ToLower(feat)
+			switch {
+			case strings.HasPrefix(lowFeat, "rule:"):
+				if strings.TrimSpace(feat[len("rule:"):]) == "" {
+					return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 缺少自定义规则 ID", name, idx, w.Feature)
+				}
+			case strings.HasPrefix(lowFeat, "team:"):
+				_, terms, _ := classifyL3Feature(feat)
+				if len(terms) == 0 {
+					return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 制作组列表不能为空", name, idx, w.Feature)
+				}
+			case strings.HasPrefix(lowFeat, "seeders>="):
+				rawNum := strings.TrimSpace(lowFeat[len("seeders>="):])
+				if n, err := strconv.Atoi(rawNum); err != nil || n < 0 {
+					return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 做种数表达式无效", name, idx, w.Feature)
+				}
+			default:
+				if kind, _, _ := classifyL3Feature(feat); kind == l3FeatUnknown {
+					return fmt.Errorf("过滤规则组 %q L3 权重[%d] feature %q 不在支持的特征白名单中", name, idx, w.Feature)
+				}
 			}
 		}
 	}
@@ -371,16 +393,69 @@ func ValidateStructuredFilterProfilesWithCustomRules(profiles []domain.Structure
 				}
 			}
 		}
+		for wIdx, w := range p.L3Weights {
+			rid := strings.TrimSpace(w.RuleID)
+			if rid == "" {
+				trimmedFeat := strings.TrimSpace(w.Feature)
+				if len(trimmedFeat) >= 5 && strings.EqualFold(trimmedFeat[:5], "rule:") {
+					rid = strings.TrimSpace(trimmedFeat[5:])
+				}
+			}
+			if rid != "" {
+				if _, ok := validRuleIDs[rid]; !ok {
+					return fmt.Errorf("过滤规则组 %q 的 L3 权重[%d] 引用了不存在的自定义规则 %q", name, wIdx+1, rid)
+				}
+			}
+		}
 	}
 	return nil
 }
 
-// ValidateCustomFilterRule 严格校验单条自定义原子规则的包含/排除正则合法性。
-func ValidateCustomFilterRule(r domain.CustomFilterRule) error {
-	label := firstNonEmptyRuleLabel(r.Name, r.ID)
-	if strings.TrimSpace(r.ID) == "" && strings.TrimSpace(r.Name) == "" {
-		return fmt.Errorf("自定义过滤规则缺少 id 或 name")
+// isBuiltinDefaultProfileAlias 判断名称是否为内置默认规则组别名。
+func isBuiltinDefaultProfileAlias(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return strings.EqualFold(trimmed, "default") ||
+		trimmed == "默认" ||
+		trimmed == "默认 4K 洗版" ||
+		trimmed == "默认4K洗版"
+}
+
+// ValidateScenarioFilterRuleGroups 校验场景规则组配置（SearchFilterRuleGroups / SubscribeFilterRuleGroups / BestVersionFilterRuleGroups）
+// 中的每项名称均非空且指向已存在的结构化过滤规则组（或内置默认规则组别名）。
+func ValidateScenarioFilterRuleGroups(sceneKey string, names []string, profiles []domain.StructuredFilterProfile) error {
+	if len(names) == 0 {
+		return nil
 	}
+	validNames := make(map[string]struct{}, len(profiles))
+	for _, p := range profiles {
+		if n := strings.TrimSpace(p.Name); n != "" {
+			validNames[n] = struct{}{}
+		}
+	}
+	label := strings.TrimSpace(sceneKey)
+	if label == "" {
+		label = "场景规则组"
+	}
+	for i, raw := range names {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			return fmt.Errorf("%s 第 %d 项规则组名称不能为空", label, i+1)
+		}
+		if _, ok := validNames[n]; ok || isBuiltinDefaultProfileAlias(n) {
+			continue
+		}
+		return fmt.Errorf("%s 引用了不存在的过滤规则组 %q", label, n)
+	}
+	return nil
+}
+
+// ValidateCustomFilterRule 严格校验单条自定义原子规则的 ID、正则、体积范围与做种数门槛合法性。
+func ValidateCustomFilterRule(r domain.CustomFilterRule) error {
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
+		return fmt.Errorf("自定义过滤规则缺少非空 id")
+	}
+	label := firstNonEmptyRuleLabel(r.Name, id)
 	if inc := strings.TrimSpace(r.Include); inc != "" {
 		if _, err := CompileSafeRegex(inc); err != nil {
 			return fmt.Errorf("自定义过滤规则 %q include 正则 %q 无效: %w", label, r.Include, err)
@@ -391,14 +466,48 @@ func ValidateCustomFilterRule(r domain.CustomFilterRule) error {
 			return fmt.Errorf("自定义过滤规则 %q exclude 正则 %q 无效: %w", label, r.Exclude, err)
 		}
 	}
+	if _, _, _, err := ParseCustomSizeRangeGB(r.SizeRange); err != nil {
+		return fmt.Errorf("自定义过滤规则 %q size_range 无效: %w", label, err)
+	}
+	if _, _, err := ParseCustomSeeders(r.Seeders); err != nil {
+		return fmt.Errorf("自定义过滤规则 %q seeders 无效: %w", label, err)
+	}
 	return nil
 }
 
-// ValidateCustomFilterRules 批量校验自定义过滤规则切片。
+// ValidateCustomFilterRules 批量校验自定义过滤规则切片（含 ID 非空与唯一性校验）。
 func ValidateCustomFilterRules(rules []domain.CustomFilterRule) error {
+	seenIDs := make(map[string]int, len(rules))
 	for i := range rules {
 		if err := ValidateCustomFilterRule(rules[i]); err != nil {
 			return fmt.Errorf("第 %d 条自定义规则校验失败: %w", i+1, err)
+		}
+		id := strings.TrimSpace(rules[i].ID)
+		if prevIdx, dup := seenIDs[id]; dup {
+			return fmt.Errorf("第 %d 条自定义规则 id %q 与第 %d 条重复，请使用唯一 id", i+1, id, prevIdx+1)
+		}
+		seenIDs[id] = i
+	}
+	return nil
+}
+
+// ValidateRankedCandidates 校验规则 PK 候选列表的标题、体积、做种数与下载系数合法性。
+func ValidateRankedCandidates(candidates []RankedCandidate) error {
+	if len(candidates) == 0 {
+		return fmt.Errorf("请至少提供一条待对比种子候选")
+	}
+	for i, c := range candidates {
+		if c.Torrent == nil || strings.TrimSpace(c.Torrent.Title) == "" {
+			return fmt.Errorf("第 %d 条候选标题不能为空", i+1)
+		}
+		if c.Torrent.Size < 0 {
+			return fmt.Errorf("第 %d 条候选体积不能为负数 (%d)", i+1, c.Torrent.Size)
+		}
+		if c.Torrent.Seeders < 0 {
+			return fmt.Errorf("第 %d 条候选做种数不能为负数 (%d)", i+1, c.Torrent.Seeders)
+		}
+		if math.IsNaN(c.Torrent.DownloadVolumeFactor) || math.IsInf(c.Torrent.DownloadVolumeFactor, 0) || c.Torrent.DownloadVolumeFactor < 0 {
+			return fmt.Errorf("第 %d 条候选下载系数无效", i+1)
 		}
 	}
 	return nil
@@ -409,25 +518,41 @@ func ValidateCustomFilterRules(rules []domain.CustomFilterRule) error {
 // 热路径无锁读取预编译不可变快照，零 map/slice 深拷贝。
 func (e *Engine) EvaluateForMedia(_ context.Context, profileName string, mediaCtx domain.FilterMediaContext, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo) (*domain.FilterDecision, error) {
 	snap := e.loadSnapshot()
-	preFilters, primary, ok := snap.resolveProfilesForMedia(profileName, mediaCtx)
-	if !ok {
-		return nil, fmt.Errorf("未找到过滤规则组: %s", profileName)
+	preFilters, primary, err := snap.resolveProfilesForMedia(profileName, mediaCtx)
+	if err != nil {
+		return nil, err
 	}
-	dec := evaluateCompiledChain(preFilters, primary, parsed, torrent, snap.customRules)
+	dec, cfgErr := evaluateCompiledChainWithErr(preFilters, primary, parsed, torrent, snap.customRules)
+	if cfgErr != nil {
+		return &dec, cfgErr
+	}
 	return &dec, nil
 }
 
-// EvaluatePK 先校验 inline 规则组全部正则/表达式合法性，通过后执行多候选 PK 对比评分。
+// EvaluatePK 先校验候选列表、inline 规则组正则/表达式及自定义规则引用合法性，通过后执行多候选 PK 对比评分。
 func (e *Engine) EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
+	if err := ValidateRankedCandidates(candidates); err != nil {
+		return nil, err
+	}
 	if err := ValidateStructuredFilterProfile(profile); err != nil {
+		return nil, err
+	}
+	snap := e.loadSnapshot()
+	if err := validateCompiledCustomRuleRefs(compileProfileCached(profile), snap.customRules); err != nil {
 		return nil, err
 	}
 	return e.SimulatePK(profile, candidates), nil
 }
 
-// EvaluatePK 先校验 inline 规则组全部正则/表达式合法性，通过后对多候选执行三层评分与排序。
+// EvaluatePK 先校验候选列表与 inline 规则组全部正则/表达式合法性，通过后对多候选执行三层评分与排序。
 func EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
+	if err := ValidateRankedCandidates(candidates); err != nil {
+		return nil, err
+	}
 	if err := ValidateStructuredFilterProfile(profile); err != nil {
+		return nil, err
+	}
+	if err := validateCompiledCustomRuleRefs(compileProfileCached(profile), nil); err != nil {
 		return nil, err
 	}
 	return SimulatePK(profile, candidates), nil
@@ -613,39 +738,137 @@ func firstNonEmptyRuleLabel(vals ...string) string {
 	return ""
 }
 
-func parseCustomSizeRangeGB(raw string) (minGB, maxGB float64, valid bool) {
-	s := strings.TrimSpace(strings.ReplaceAll(raw, "GB", ""))
-	s = strings.TrimSpace(strings.ReplaceAll(s, "gb", ""))
+func stripOptionalGBUnit(s string) string {
+	t := strings.TrimSpace(s)
+	if len(t) >= 2 && strings.EqualFold(t[len(t)-2:], "gb") {
+		return strings.TrimSpace(t[:len(t)-2])
+	}
+	return t
+}
+
+func parsePositiveFiniteGB(raw string, allowZero bool) (float64, error) {
+	numStr := stripOptionalGBUnit(raw)
+	if numStr == "" {
+		return 0, fmt.Errorf("缺少体积数值")
+	}
+	v, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("体积数值 %q 非法", raw)
+	}
+	if allowZero {
+		if v < 0 {
+			return 0, fmt.Errorf("体积数值 %q 不能为负数", raw)
+		}
+	} else {
+		if v <= 0 {
+			return 0, fmt.Errorf("体积数值 %q 必须大于 0", raw)
+		}
+	}
+	return v, nil
+}
+
+// ParseCustomSizeRangeGB 严格解析自定义规则 size_range（单位 GB），供保存校验与编译器共用。
+// 支持格式：">=5"、">5"、"<=20"、"<20"、"1-80"、"5-"、"1GB-80GB"、"5"；空串表示不启用。
+func ParseCustomSizeRangeGB(raw string) (minGB, maxGB float64, active bool, err error) {
+	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
-	if strings.HasPrefix(s, ">=") || strings.HasPrefix(s, ">") {
-		v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimLeft(s, ">=")), 64)
-		return v, 0, err == nil && v > 0
-	}
-	if strings.HasPrefix(s, "<=") || strings.HasPrefix(s, "<") {
-		v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimLeft(s, "<=")), 64)
-		return 0, v, err == nil && v > 0
-	}
-	if strings.Contains(s, "-") {
-		parts := strings.SplitN(s, "-", 2)
-		var ok1, ok2 bool
-		if left := strings.TrimSpace(parts[0]); left != "" {
-			if v, err := strconv.ParseFloat(left, 64); err == nil && v >= 0 {
-				minGB = v
-				ok1 = true
-			}
+	switch {
+	case strings.HasPrefix(s, ">="):
+		v, perr := parsePositiveFiniteGB(s[2:], false)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		if right := strings.TrimSpace(parts[1]); right != "" {
-			if v, err := strconv.ParseFloat(right, 64); err == nil && v > 0 {
-				maxGB = v
-				ok2 = true
-			}
+		return v, 0, true, nil
+	case strings.HasPrefix(s, ">"):
+		v, perr := parsePositiveFiniteGB(s[1:], false)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
 		}
-		return minGB, maxGB, ok1 || ok2
+		return v, 0, true, nil
+	case strings.HasPrefix(s, "<="):
+		v, perr := parsePositiveFiniteGB(s[2:], false)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+		}
+		return 0, v, true, nil
+	case strings.HasPrefix(s, "<"):
+		v, perr := parsePositiveFiniteGB(s[1:], false)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+		}
+		return 0, v, true, nil
+	case strings.Contains(s, "-"):
+		if strings.HasPrefix(s, "-") {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 不能为负数或缺少下界", raw)
+		}
+		parts := strings.Split(s, "-")
+		if len(parts) != 2 {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 只能包含一个连字符区间", raw)
+		}
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+		if left == "" {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 缺少下界", raw)
+		}
+		vMin, perr := parsePositiveFiniteGB(left, true)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 下界无效: %w", raw, perr)
+		}
+		var vMax float64
+		if right != "" {
+			vMax, perr = parsePositiveFiniteGB(right, false)
+			if perr != nil {
+				return 0, 0, false, fmt.Errorf("体积范围 %q 上界无效: %w", raw, perr)
+			}
+			if vMin > vMax {
+				return 0, 0, false, fmt.Errorf("体积范围 %q 下界 (%.2f) 不能大于上界 (%.2f)", raw, vMin, vMax)
+			}
+		} else if vMin <= 0 {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 下界必须大于 0", raw)
+		}
+		return vMin, vMax, true, nil
+	default:
+		v, perr := parsePositiveFiniteGB(s, false)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("体积范围 %q 无效: %w", raw, perr)
+		}
+		return v, 0, true, nil
 	}
-	if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
-		return v, 0, true
+}
+
+// ParseCustomSeeders 严格解析自定义规则 seeders 表达式（支持 ">=N"、">N"、"N"，要求非负整数），供保存校验与编译器共用。
+func ParseCustomSeeders(raw string) (minSeeders int, active bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, nil
 	}
-	return 0, 0, false
+	strictGT := false
+	switch {
+	case strings.HasPrefix(s, ">="):
+		s = strings.TrimSpace(s[2:])
+	case strings.HasPrefix(s, ">"):
+		strictGT = true
+		s = strings.TrimSpace(s[1:])
+	}
+	if s == "" {
+		return 0, false, fmt.Errorf("做种数表达式 %q 缺少数值", raw)
+	}
+	n, perr := strconv.Atoi(s)
+	if perr != nil || n < 0 {
+		return 0, false, fmt.Errorf("做种数表达式 %q 必须为非负整数", raw)
+	}
+	if strictGT {
+		if n == math.MaxInt {
+			return 0, false, fmt.Errorf("做种数表达式 %q 超出上限", raw)
+		}
+		n++
+	}
+	return n, n > 0, nil
+}
+
+func parseCustomSizeRangeGB(raw string) (minGB, maxGB float64, valid bool) {
+	minGB, maxGB, active, err := ParseCustomSizeRangeGB(raw)
+	return minGB, maxGB, err == nil && active
 }

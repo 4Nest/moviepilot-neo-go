@@ -61,9 +61,15 @@ type TreeSynchronizer struct {
 	maxCursorGapSec int64       // 超过该断层秒数视为游标断层并做受影响 cid 局部自愈
 	logger          *slog.Logger
 
-	seenMu       sync.Mutex
-	seenCursorTS int64
-	seenEventIDs map[string]struct{}
+	seenMu             sync.Mutex
+	seenCursorTS       int64
+	seenEventIDs       map[string]struct{}
+	pendingTruncated   bool
+	pendingCursor      int64
+	pendingOffset      int
+	pendingDateFilter  string
+	pendingMaxTS       int64
+	pendingBoundaryIDs []string
 }
 
 // SetWatchRoots 线程安全更新监控同步的 115 云端根目录列表（供 OpenAPI 降级巡检及热重载使用）。
@@ -512,11 +518,29 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 	}
 
+	// 检查是否存在上轮分页截断遗留的续传上下文（仅当游标未被外部改写时继续从断层 offset 补拉旧事件）
+	s.seenMu.Lock()
+	resuming := s.pendingTruncated && s.pendingCursor == cursor && s.pendingOffset > 0
+	startOffset := 0
+	resumeMaxTS := cursor
+	var resumeBoundaryIDs []string
+	if resuming {
+		startOffset = s.pendingOffset
+		dateFilter = s.pendingDateFilter
+		resumeMaxTS = s.pendingMaxTS
+		resumeBoundaryIDs = append([]string(nil), s.pendingBoundaryIDs...)
+	}
+	s.seenMu.Unlock()
+
 	// /behavior/detail 按 update_time 严格倒序分页返回：收集所有 >= cursor 且未处理的新事件，随后反转按正序重放
 	var collected []lifeEventItem
 	pageSeenID := make(map[string]struct{})
-	offset := 0
+	offset := startOffset
 	limit := lifeEventFirstPageSize
+	if resuming {
+		limit = lifeEventNextPageSize
+	}
+	completed := false
 
 	for page := 0; page < lifeEventMaxPages; page++ {
 		if page > 0 {
@@ -530,6 +554,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 		list := parsed.Data.List
 		if len(list) == 0 {
+			completed = true
 			break
 		}
 
@@ -552,14 +577,17 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			collected = append(collected, item)
 		}
 		if reachedCursor || !parsed.Data.NextPage {
+			completed = true
 			break
 		}
 		offset += len(list)
 		if parsed.Data.Count > 0 && offset >= parsed.Data.Count {
+			completed = true
 			break
 		}
 		limit = lifeEventNextPageSize
 	}
+	truncated := !completed
 
 	// 反转成时间正序（旧 -> 新），确保先建父目录再传子文件、先上传后删除的顺序严格一致
 	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
@@ -602,14 +630,20 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			oldPath := ""
 			if oldNode != nil {
 				oldPath = oldNode.CloudPath
+				if oldNode.IsDir {
+					isDir = true
+				}
 			}
 			batchOverlay[fid] = nil
-			_ = store.DeleteNode(ctx, slug, fid)
 			if isDir {
+				markOverlaySubtreeDeleted(batchOverlay, oldPath)
+				_ = deleteTreeSubtree(ctx, store, slug, fid, oldPath)
 				if oldPath != "" {
 					s.client.invalidateFolderCache(oldPath)
 				}
 				s.client.invalidateFolderCacheByIDs(oldPath == "", fid)
+			} else {
+				_ = store.DeleteNode(ctx, slug, fid)
 			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
@@ -686,6 +720,10 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				dirtyOrder = append(dirtyOrder, fid)
 			}
 			if isDir && (kind == TreeChangeMove || kind == TreeChangeRename) {
+				if oldPath != "" && newPath != "" && oldPath != newPath {
+					renameOverlaySubtree(batchOverlay, fid, oldPath, newPath, dirtySeen, &dirtyOrder)
+					_ = renameTreeSubtree(ctx, store, slug, fid, oldPath, newPath)
+				}
 				if oldPath != "" {
 					s.client.invalidateFolderCache(oldPath)
 				}
@@ -723,9 +761,10 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 	}
 
-	// 记录 maxTS 同秒内已消费事件 ID，防止下一轮重复处理同秒事件
+	// 汇总本轮及续传上下文中的最大事件时间戳与同秒边界事件 ID
+	effectiveMaxTS := maxTS
+	var boundaryIDs []string
 	if maxTS > 0 {
-		var boundaryIDs []string
 		for _, item := range collected {
 			if item.UpdateTime == maxTS {
 				if eid := item.ID.String(); eid != "" {
@@ -733,23 +772,66 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				}
 			}
 		}
-		if len(boundaryIDs) > 0 {
-			s.recordSeenAtCursor(maxTS, boundaryIDs)
+	}
+	if resuming {
+		if resumeMaxTS > effectiveMaxTS {
+			effectiveMaxTS = resumeMaxTS
+			boundaryIDs = resumeBoundaryIDs
+		} else if resumeMaxTS == effectiveMaxTS && len(resumeBoundaryIDs) > 0 {
+			boundaryIDs = append(boundaryIDs, resumeBoundaryIDs...)
 		}
 	}
 
-	// 若长时间无新事件，安全推进游标至 now-60（留出 60s 服务端写入/时钟余量），避免闲置多天后误触断层自愈
-	if maxTS == 0 {
-		maxTS = now
-	} else if safeAdvance := now - 60; safeAdvance > maxTS {
-		maxTS = safeAdvance
+	// BUG-186：达到分页上限发生截断时，绝不得将游标超前推进到最新时间戳（会永久跳过未拉取的旧事件）；
+	// 保持旧游标并记录续传 offset，待后续轮次补齐至 cursor 边界后再推进游标。
+	if truncated {
+		s.seenMu.Lock()
+		s.pendingTruncated = true
+		s.pendingCursor = cursor
+		s.pendingOffset = offset
+		s.pendingDateFilter = dateFilter
+		s.pendingMaxTS = effectiveMaxTS
+		s.pendingBoundaryIDs = append([]string(nil), boundaryIDs...)
+		s.seenMu.Unlock()
+		if logger := s.activeLogger(); logger != nil {
+			logger.WarnContext(ctx, "115 LifeEvent 同步达到分页上限发生截断，保持旧游标等待下轮续传补齐",
+				"cursor", cursor, "next_offset", offset, "collected", len(collected), "max_ts", effectiveMaxTS)
+		}
+		return &SyncResult{
+			Mode:      "life_event",
+			Cursor:    cursor,
+			HealedCID: healed,
+			Changes:   changes,
+		}, nil
 	}
-	if err := store.SetCursor(ctx, slug, maxTS); err != nil {
+
+	// 已完整消费到游标边界，清空续传状态
+	s.seenMu.Lock()
+	s.pendingTruncated = false
+	s.pendingCursor = 0
+	s.pendingOffset = 0
+	s.pendingDateFilter = ""
+	s.pendingMaxTS = 0
+	s.pendingBoundaryIDs = nil
+	s.seenMu.Unlock()
+
+	// 记录 effectiveMaxTS 同秒内已消费事件 ID，防止下一轮重复处理同秒事件
+	if effectiveMaxTS > 0 && len(boundaryIDs) > 0 {
+		s.recordSeenAtCursor(effectiveMaxTS, boundaryIDs)
+	}
+
+	// 若长时间无新事件，安全推进游标至 now-60（留出 60s 服务端写入/时钟余量），避免闲置多天后误触断层自愈
+	if effectiveMaxTS == 0 {
+		effectiveMaxTS = now
+	} else if safeAdvance := now - 60; safeAdvance > effectiveMaxTS {
+		effectiveMaxTS = safeAdvance
+	}
+	if err := store.SetCursor(ctx, slug, effectiveMaxTS); err != nil {
 		return nil, fmt.Errorf("更新云盘同步游标失败: %w", err)
 	}
 	return &SyncResult{
 		Mode:      "life_event",
-		Cursor:    maxTS,
+		Cursor:    effectiveMaxTS,
 		HealedCID: healed,
 		Changes:   changes,
 	}, nil
@@ -883,6 +965,9 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 
 	for _, ch := range changes {
 		if ch.IsDir && ch.Kind == TreeChangeRename {
+			if ch.OldCloudPath != "" && ch.CloudPath != "" && ch.OldCloudPath != ch.CloudPath {
+				_ = renameTreeSubtree(ctx, store, slug, ch.RemoteFileID, ch.OldCloudPath, ch.CloudPath)
+			}
 			if ch.OldCloudPath != "" {
 				s.client.invalidateFolderCache(ch.OldCloudPath)
 			}
@@ -895,12 +980,14 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 
 	for id, old := range existingByID {
 		if !seenRemote[id] {
-			_ = store.DeleteNode(ctx, slug, id)
 			if old.IsDir {
+				_ = deleteTreeSubtree(ctx, store, slug, id, old.CloudPath)
 				if old.CloudPath != "" {
 					s.client.invalidateFolderCache(old.CloudPath)
 				}
 				s.client.invalidateFolderCacheByIDs(old.CloudPath == "", id)
+			} else {
+				_ = store.DeleteNode(ctx, slug, id)
 			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
@@ -932,6 +1019,145 @@ func upsertCloudTreeNodesBatch(ctx context.Context, store CloudTreeStore, nodes 
 		if err := store.UpsertNode(ctx, n); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// markOverlaySubtreeDeleted 在批内内存覆盖层中将指定目录下的后代节点一并标记为已删除，避免末尾 flush 复活幽灵记录。
+func markOverlaySubtreeDeleted(overlay map[string]*CloudTreeNode, dirPath string) {
+	if dirPath == "" {
+		return
+	}
+	prefix := normalizeCloudPath(dirPath, true)
+	if prefix == "/" {
+		return
+	}
+	for id, n := range overlay {
+		if n == nil {
+			continue
+		}
+		if n.CloudPath == prefix || strings.HasPrefix(n.CloudPath, prefix) {
+			overlay[id] = nil
+		}
+	}
+}
+
+// renameOverlaySubtree 在批内内存覆盖层中同步重写指定目录下全部后代节点的路径前缀。
+func renameOverlaySubtree(overlay map[string]*CloudTreeNode, selfID, oldPath, newPath string, dirtySeen map[string]bool, dirtyOrder *[]string) {
+	oldPrefix := normalizeCloudPath(oldPath, true)
+	newPrefix := normalizeCloudPath(newPath, true)
+	if oldPrefix == "/" || newPrefix == "/" || oldPrefix == newPrefix {
+		return
+	}
+	for id, n := range overlay {
+		if n == nil || id == selfID {
+			continue
+		}
+		if strings.HasPrefix(n.CloudPath, oldPrefix) {
+			cp := *n
+			rest := strings.TrimPrefix(cp.CloudPath, oldPrefix)
+			cp.CloudPath = normalizeCloudPath(newPrefix+rest, cp.IsDir)
+			overlay[id] = &cp
+			if !dirtySeen[id] {
+				dirtySeen[id] = true
+				*dirtyOrder = append(*dirtyOrder, id)
+			}
+		}
+	}
+}
+
+// deleteTreeSubtree 级联删除目录节点及其所有后代节点：优先走可选 TreeSubtreeStore，缺失时按 ListChildren BFS 兜底。
+func deleteTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, dirPath string) error {
+	if store == nil {
+		return nil
+	}
+	if sub, ok := store.(TreeSubtreeStore); ok && strings.TrimSpace(dirPath) != "" {
+		if err := sub.DeleteSubtree(ctx, slug, dirPath); err != nil {
+			return err
+		}
+		return store.DeleteNode(ctx, slug, fid)
+	}
+	queue := []string{fid}
+	visited := map[string]bool{fid: true}
+	var toDelete []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		toDelete = append(toDelete, cur)
+		children, err := store.ListChildren(ctx, slug, cur)
+		if err != nil {
+			continue
+		}
+		for _, ch := range children {
+			if ch.RemoteFileID == "" || visited[ch.RemoteFileID] {
+				continue
+			}
+			visited[ch.RemoteFileID] = true
+			if ch.IsDir {
+				queue = append(queue, ch.RemoteFileID)
+			} else {
+				toDelete = append(toDelete, ch.RemoteFileID)
+			}
+		}
+	}
+	for _, id := range toDelete {
+		_ = store.DeleteNode(ctx, slug, id)
+	}
+	return nil
+}
+
+// renameTreeSubtree 级联迁移目录下所有后代节点的路径前缀：优先走可选 TreeSubtreeStore，缺失时按 ListChildren BFS 兜底。
+func renameTreeSubtree(ctx context.Context, store CloudTreeStore, slug, fid, oldPrefix, newPrefix string) error {
+	if store == nil {
+		return nil
+	}
+	oldDir := normalizeCloudPath(oldPrefix, true)
+	newDir := normalizeCloudPath(newPrefix, true)
+	if oldDir == "/" || newDir == "/" || oldDir == newDir {
+		return nil
+	}
+	if sub, ok := store.(TreeSubtreeStore); ok {
+		return sub.RenamePathPrefix(ctx, slug, oldDir, newDir)
+	}
+	type pair struct {
+		cid     string
+		dirPath string
+	}
+	queue := []pair{{cid: fid, dirPath: newDir}}
+	visited := map[string]bool{fid: true}
+	var updated []CloudTreeNode
+	now := time.Now()
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		children, err := store.ListChildren(ctx, slug, cur.cid)
+		if err != nil {
+			continue
+		}
+		for _, ch := range children {
+			if ch.RemoteFileID == "" || visited[ch.RemoteFileID] {
+				continue
+			}
+			visited[ch.RemoteFileID] = true
+			var nextPath string
+			if strings.HasPrefix(ch.CloudPath, oldDir) {
+				nextPath = normalizeCloudPath(newDir+strings.TrimPrefix(ch.CloudPath, oldDir), ch.IsDir)
+			} else {
+				baseName := path.Base(strings.TrimSuffix(ch.CloudPath, "/"))
+				nextPath = normalizeCloudPath(path.Join(cur.dirPath, baseName), ch.IsDir)
+			}
+			if ch.CloudPath != nextPath {
+				ch.CloudPath = nextPath
+				ch.UpdatedAt = now
+				updated = append(updated, ch)
+			}
+			if ch.IsDir {
+				queue = append(queue, pair{cid: ch.RemoteFileID, dirPath: nextPath})
+			}
+		}
+	}
+	if len(updated) > 0 {
+		return upsertCloudTreeNodesBatch(ctx, store, updated)
 	}
 	return nil
 }

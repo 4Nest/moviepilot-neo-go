@@ -135,3 +135,159 @@ func TestBug013_EvaluateForMediaMissingProfileAndFailClosedExcludeRegex(t *testi
 		t.Fatal("含非法正则的 CustomFilterRule 应校验失败")
 	}
 }
+
+func TestGroup2_FilterEngineBugs_084_085_125_130_131_132_165_166(t *testing.T) {
+	ctx := context.Background()
+
+	// BUG-085: 无 ID 自定义规则保存必须被拒绝
+	if err := ValidateCustomFilterRule(domain.CustomFilterRule{Name: "x", Include: "foo"}); err == nil {
+		t.Fatal("BUG-085: 空 ID 的 CustomFilterRule 必须校验失败")
+	}
+	if err := ValidateCustomFilterRules([]domain.CustomFilterRule{{ID: "   ", Name: "x", Include: "foo"}}); err == nil {
+		t.Fatal("BUG-085: 仅空白 ID 的 CustomFilterRule 必须校验失败")
+	}
+
+	// BUG-130: 自定义规则重复 ID 必须拒绝
+	if err := ValidateCustomFilterRules([]domain.CustomFilterRule{
+		{ID: "dup-id", Name: "first", Include: "foo"},
+		{ID: "dup-id", Name: "second", Include: "bar"},
+	}); err == nil {
+		t.Fatal("BUG-130: 重复 ID 的 CustomFilterRules 必须校验失败")
+	}
+
+	// BUG-125: 非法 size_range / seeders 保存必须拒绝，且编译器遇非法表达式必须 fail-closed 返回错误
+	badSizeExprs := []string{"abc", "10-5", "-5", "1-2-3", "GB", ">=0", "<=-1", ">=>=5", "abc-10", "0-"}
+	for _, expr := range badSizeExprs {
+		if err := ValidateCustomFilterRule(domain.CustomFilterRule{ID: "r-size", Name: "bad size", SizeRange: expr}); err == nil {
+			t.Fatalf("BUG-125: 非法 size_range=%q 应校验失败", expr)
+		}
+	}
+	goodSizeExprs := []string{"1-80", "1GB-80GB", ">=5", ">5", "<=20", "<20", "5", "5-", "0-10", "1.5-10.5"}
+	for _, expr := range goodSizeExprs {
+		if err := ValidateCustomFilterRule(domain.CustomFilterRule{ID: "r-size", Name: "good size", SizeRange: expr}); err != nil {
+			t.Fatalf("BUG-125: 合法 size_range=%q 不应失败: %v", expr, err)
+		}
+	}
+
+	badSeedExprs := []string{"bogus", "-5", ">=-1", ">>5", "<=10", ">=abc"}
+	for _, expr := range badSeedExprs {
+		if err := ValidateCustomFilterRule(domain.CustomFilterRule{ID: "r-seed", Name: "bad seed", Seeders: expr}); err == nil {
+			t.Fatalf("BUG-125: 非法 seeders=%q 应校验失败", expr)
+		}
+	}
+	goodSeedExprs := []string{"0", "2", ">=10", ">5"}
+	for _, expr := range goodSeedExprs {
+		if err := ValidateCustomFilterRule(domain.CustomFilterRule{ID: "r-seed", Name: "good seed", Seeders: expr}); err != nil {
+			t.Fatalf("BUG-125: 合法 seeders=%q 不应失败: %v", expr, err)
+		}
+	}
+
+	// BUG-125 运行时编译器：即使绕过前置保存校验，坏 size_range / seeders 绝不能退化为全通过
+	engBadCustom := NewEngine([]domain.StructuredFilterProfile{
+		{
+			Name:    "strict_size_prof",
+			Enabled: true,
+			L1:      domain.L1HardGates{IncludeRuleIDs: []string{"BAD_SIZE"}},
+		},
+	})
+	engBadCustom.SetCustomRules([]domain.CustomFilterRule{
+		{ID: "BAD_SIZE", Name: "坏门槛", SizeRange: "not-a-range", Seeders: "not-a-number"},
+	})
+	decBadSize, errBadSize := engBadCustom.Evaluate(ctx, "strict_size_prof", nil, &domain.TorrentInfo{
+		Title: "Movie.2024.1080p.WEB-DL", Size: 1, Seeders: 0,
+	})
+	if errBadSize == nil || (decBadSize != nil && decBadSize.Passed) {
+		t.Fatalf("BUG-125: 坏 size_range/seeders 运行时必须返回配置错误且拒绝放行，实际 dec=%+v err=%v", decBadSize, errBadSize)
+	}
+
+	// BUG-084: L3 权重缺失自定义规则引用：保存拒绝 + 运行时返回配置错误
+	profMissingL3 := domain.StructuredFilterProfile{
+		Name:    "missing_l3_ref",
+		Enabled: true,
+		L3Weights: []domain.L3WeightRule{
+			{ID: "w_miss", Label: "缺失引用", RuleID: "does-not-exist", Weight: 30},
+		},
+	}
+	if err := ValidateStructuredFilterProfilesWithCustomRules([]domain.StructuredFilterProfile{profMissingL3}, nil); err == nil {
+		t.Fatal("BUG-084: L3 RuleID 引用不存在自定义规则必须校验失败")
+	}
+	profMissingL3Feat := domain.StructuredFilterProfile{
+		Name:    "missing_l3_feat_ref",
+		Enabled: true,
+		L3Weights: []domain.L3WeightRule{
+			{ID: "w_miss2", Label: "缺失rule前缀", Feature: "rule:does-not-exist", Weight: 20},
+		},
+	}
+	if err := ValidateStructuredFilterProfilesWithCustomRules([]domain.StructuredFilterProfile{profMissingL3Feat}, nil); err == nil {
+		t.Fatal("BUG-084: L3 Feature rule:<id> 引用不存在自定义规则必须校验失败")
+	}
+	engMissingL3 := NewEngine([]domain.StructuredFilterProfile{profMissingL3})
+	decL3, errL3 := engMissingL3.Evaluate(ctx, "missing_l3_ref", nil, &domain.TorrentInfo{
+		Title: "Movie.2024.1080p.BluRay", Seeders: 10,
+	})
+	if errL3 == nil || (decL3 != nil && decL3.Passed) {
+		t.Fatalf("BUG-084: L3 缺失自定义规则运行时必须返回配置错误且不静默得 0 分放行，实际 dec=%+v err=%v", decL3, errL3)
+	}
+
+	// BUG-165: L3 未知 feature 白名单校验
+	if err := ValidateStructuredFilterProfile(domain.StructuredFilterProfile{
+		Name: "bad_l3_feat",
+		L3Weights: []domain.L3WeightRule{
+			{ID: "w1", Feature: "bt4e_nonexistent_feature", Weight: 100},
+		},
+	}); err == nil {
+		t.Fatal("BUG-165: L3 未知 feature 必须被白名单拒绝")
+	}
+	if err := ValidateStructuredFilterProfile(domain.StructuredFilterProfile{
+		Name: "bad_l3_team_empty",
+		L3Weights: []domain.L3WeightRule{
+			{ID: "w1", Feature: "team:   ", Weight: 10},
+		},
+	}); err == nil {
+		t.Fatal("BUG-165: L3 空 team: 表达式必须拒绝")
+	}
+
+	// BUG-166: L1.MaxDownloadFactor < 0 拒绝
+	if err := ValidateStructuredFilterProfile(domain.StructuredFilterProfile{
+		Name: "neg_dl_factor",
+		L1:   domain.L1HardGates{MaxDownloadFactor: -1},
+	}); err == nil {
+		t.Fatal("BUG-166: 负 max_download_factor 必须拒绝")
+	}
+
+	// BUG-131: 场景规则组引用不存在配置：保存校验拒绝 + 运行时不静默回退默认规则
+	profs := []domain.StructuredFilterProfile{
+		{Name: "电影主力", Enabled: true},
+	}
+	if err := ValidateScenarioFilterRuleGroups("SubscribeFilterRuleGroups", []string{"GHOST"}, profs); err == nil {
+		t.Fatal("BUG-131: 引用不存在规则组的场景配置必须校验失败")
+	}
+	if err := ValidateScenarioFilterRuleGroups("SubscribeFilterRuleGroups", []string{"电影主力", "默认 4K 洗版"}, profs); err != nil {
+		t.Fatalf("BUG-131: 合法场景配置不应失败: %v", err)
+	}
+	engGhostScene := NewEngine(profs)
+	engGhostScene.SetSceneRuleGroups("subscribe", []string{"GHOST"})
+	decGhost, errGhost := engGhostScene.EvaluateForMedia(ctx, "", domain.FilterMediaContext{
+		MediaType: domain.MediaTypeMovie,
+		Scene:     "subscribe",
+	}, nil, &domain.TorrentInfo{Title: "Movie.2024.1080p.BluRay", Seeders: 10})
+	if errGhost == nil || decGhost != nil {
+		t.Fatalf("BUG-131: 场景规则组引用不存在配置时不能静默回退默认，应返回错误，实际 dec=%+v err=%v", decGhost, errGhost)
+	}
+
+	// BUG-132: EvaluatePK 拒绝空标题、负体积、负做种候选
+	engPK := NewEngine([]domain.StructuredFilterProfile{DefaultStructuredProfile()})
+	pkBadCases := []RankedCandidate{
+		{Torrent: &domain.TorrentInfo{Title: "   ", Size: 1024, Seeders: 1}},
+		{Torrent: &domain.TorrentInfo{Title: "Valid.Title.1080p", Size: -100, Seeders: 1}},
+		{Torrent: &domain.TorrentInfo{Title: "Valid.Title.1080p", Size: 1024, Seeders: -3}},
+	}
+	for i, bc := range pkBadCases {
+		if _, err := engPK.EvaluatePK(DefaultStructuredProfile(), []RankedCandidate{bc}); err == nil {
+			t.Fatalf("BUG-132: 非法 PK 候选[%d] 应返回错误", i)
+		}
+		if _, err := EvaluatePK(DefaultStructuredProfile(), []RankedCandidate{bc}); err == nil {
+			t.Fatalf("BUG-132: 包级 EvaluatePK 非法候选[%d] 应返回错误", i)
+		}
+	}
+}

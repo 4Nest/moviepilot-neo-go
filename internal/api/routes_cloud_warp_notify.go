@@ -963,6 +963,8 @@ func (s *Server) handleMediaProxyMetrics(w http.ResponseWriter, r *http.Request)
 		avgLatencyMs = 0
 	}
 
+	upstreamURL = mediaproxy.SanitizeUpstreamURL(upstreamURL)
+
 	resp := mediaProxyMetricsResponse{
 		MetricsSnapshot:     snap,
 		Enabled:             enabled,
@@ -983,7 +985,18 @@ func (s *Server) handleMediaProxyMetrics(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleMediaProxyStatus(w http.ResponseWriter, _ *http.Request) {
 	if s.deps.MediaProxyCtrl != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: s.deps.MediaProxyCtrl.Status()})
+		raw := s.deps.MediaProxyCtrl.Status()
+		sanitized := make(map[string]any, len(raw))
+		for k, v := range raw {
+			if k == "upstream_url" {
+				if u, ok := v.(string); ok {
+					sanitized[k] = mediaproxy.SanitizeUpstreamURL(u)
+					continue
+				}
+			}
+			sanitized[k] = v
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: sanitized})
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"running": s.deps.MediaProxy != nil}})
@@ -1048,38 +1061,49 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	// 硬红线与参数前置严格校验（Plex 拦截 / listen_addr 端口校验 / upstream_url 协议主机校验）
-	requireEndpoints := wasRunning && cfg.Enabled
+	// 硬红线与参数前置严格校验（Plex 拦截 / listen_addr 端口校验 / upstream_url 协议主机校验 / ip_bucket_mode 白名单）
+	requireEndpoints := cfg.Enabled
 	if err := mediaproxy.ValidateConfig(cfg, requireEndpoints, true); err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// 先完成运行期控制器原子热切换/停机，只有成功后才落盘 DB，杜绝持久化坏配置并停掉旧反代
+	// 先完成运行期控制器原子启动/热切换/停机，只有成功后才落盘 DB，杜绝持久化坏配置或 enabled=true 却未运行
+	startedNow := false
 	if s.deps.MediaProxyCtrl != nil {
-		if wasRunning && cfg.Enabled {
-			if _, isAtomic := s.deps.MediaProxyCtrl.(*mediaproxy.Controller); !isAtomic {
-				if !mediaproxy.IsSameListenEndpoint(baseCfg.ListenAddr, oldActualAddr, cfg.ListenAddr) {
-					if _, portStr, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr)); err == nil && portStr != "0" {
-						probeLn, perr := net.Listen("tcp", cfg.ListenAddr)
-						if perr != nil {
-							writeDetailError(w, http.StatusBadRequest, "Neo-Warp 监听新端口失败: "+perr.Error())
-							return
+		if cfg.Enabled {
+			if wasRunning {
+				if _, isAtomic := s.deps.MediaProxyCtrl.(*mediaproxy.Controller); !isAtomic {
+					if !mediaproxy.IsSameListenEndpoint(baseCfg.ListenAddr, oldActualAddr, cfg.ListenAddr) {
+						if _, portStr, err := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr)); err == nil && portStr != "0" {
+							probeLn, perr := net.Listen("tcp", cfg.ListenAddr)
+							if perr != nil {
+								writeDetailError(w, http.StatusBadRequest, "Neo-Warp 监听新端口失败: "+perr.Error())
+								return
+							}
+							_ = probeLn.Close()
 						}
-						_ = probeLn.Close()
 					}
 				}
 			}
 			if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
-				writeDetailError(w, http.StatusBadRequest, "Neo-Warp 热重载失败: "+err.Error())
+				msg := "Neo-Warp 启动失败: "
+				if wasRunning {
+					msg = "Neo-Warp 热重载失败: "
+				}
+				writeDetailError(w, http.StatusBadRequest, msg+err.Error())
 				return
 			}
+			startedNow = !wasRunning
 		} else if wasRunning && !cfg.Enabled {
 			_ = s.deps.MediaProxyCtrl.Stop(r.Context())
 		}
 	}
 
 	if err := s.deps.DB.SetConfig(r.Context(), "NeoWarpConfig", cfg); err != nil {
+		if startedNow && s.deps.MediaProxyCtrl != nil {
+			_ = s.deps.MediaProxyCtrl.Stop(r.Context())
+		}
 		writeDetailError(w, http.StatusInternalServerError, "保存 Neo-Warp 配置失败")
 		return
 	}

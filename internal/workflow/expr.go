@@ -1,8 +1,10 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1046,6 +1048,53 @@ func isTruthy(v any) bool {
 	}
 }
 
+func toSignedInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func toUnsignedUint64(v any) (uint64, bool) {
+	switch x := v.(type) {
+	case uint:
+		return uint64(x), true
+	case uint8:
+		return uint64(x), true
+	case uint16:
+		return uint64(x), true
+	case uint32:
+		return uint64(x), true
+	case uint64:
+		return x, true
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		if s != "" && !strings.HasPrefix(s, "-") {
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return u, true
+			}
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
 func toFloat64(v any) (float64, bool) {
 	switch x := v.(type) {
 	case int:
@@ -1072,9 +1121,144 @@ func toFloat64(v any) (float64, bool) {
 		return float64(x), true
 	case float64:
 		return x, true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
 	default:
 		return 0, false
 	}
+}
+
+func isFloatValue(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	case json.Number:
+		if _, err := x.Int64(); err == nil {
+			return 0, false
+		}
+		if f, err := x.Float64(); err == nil {
+			return f, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// compareNumericExact 对任意整数/浮点组合做无精度丢失比较：
+// 整数间直接用 int64/uint64 精确比较；整数与浮点用 big.Rat 精确比较，彻底消除 float64 53 位精度截断。
+func compareNumericExact(left, right any) (cmp int, ordered bool, isNumeric bool) {
+	ls, lSigned := toSignedInt64(left)
+	rs, rSigned := toSignedInt64(right)
+	lu, lUnsigned := toUnsignedUint64(left)
+	ru, rUnsigned := toUnsignedUint64(right)
+	lf, lFloat := isFloatValue(left)
+	rf, rFloat := isFloatValue(right)
+
+	lNum := lSigned || lUnsigned || lFloat
+	rNum := rSigned || rUnsigned || rFloat
+	if !lNum || !rNum {
+		return 0, false, false
+	}
+
+	if (lSigned || lUnsigned) && (rSigned || rUnsigned) {
+		switch {
+		case lSigned && rSigned:
+			if ls < rs {
+				return -1, true, true
+			}
+			if ls > rs {
+				return 1, true, true
+			}
+			return 0, true, true
+		case lUnsigned && rUnsigned:
+			if lu < ru {
+				return -1, true, true
+			}
+			if lu > ru {
+				return 1, true, true
+			}
+			return 0, true, true
+		case lSigned && rUnsigned:
+			if ls < 0 {
+				return -1, true, true
+			}
+			ul := uint64(ls)
+			if ul < ru {
+				return -1, true, true
+			}
+			if ul > ru {
+				return 1, true, true
+			}
+			return 0, true, true
+		default:
+			if rs < 0 {
+				return 1, true, true
+			}
+			ur := uint64(rs)
+			if lu < ur {
+				return -1, true, true
+			}
+			if lu > ur {
+				return 1, true, true
+			}
+			return 0, true, true
+		}
+	}
+
+	if lFloat && rFloat {
+		if math.IsNaN(lf) || math.IsNaN(rf) {
+			return 0, false, true
+		}
+		if lf < rf {
+			return -1, true, true
+		}
+		if lf > rf {
+			return 1, true, true
+		}
+		return 0, true, true
+	}
+
+	compareIntWithFloat := func(intVal *big.Int, f float64) (int, bool) {
+		if math.IsNaN(f) {
+			return 0, false
+		}
+		if math.IsInf(f, 1) {
+			return -1, true
+		}
+		if math.IsInf(f, -1) {
+			return 1, true
+		}
+		ir := new(big.Rat).SetInt(intVal)
+		fr := new(big.Rat).SetFloat64(f)
+		if fr == nil {
+			return 0, false
+		}
+		return ir.Cmp(fr), true
+	}
+
+	if lFloat {
+		var rBig *big.Int
+		if rSigned {
+			rBig = new(big.Int).SetInt64(rs)
+		} else {
+			rBig = new(big.Int).SetUint64(ru)
+		}
+		c, ok := compareIntWithFloat(rBig, lf)
+		return -c, ok, true
+	}
+
+	var lBig *big.Int
+	if lSigned {
+		lBig = new(big.Int).SetInt64(ls)
+	} else {
+		lBig = new(big.Int).SetUint64(lu)
+	}
+	c, ok := compareIntWithFloat(lBig, rf)
+	return c, ok, true
 }
 
 func toInt(v any) (int, bool) {
@@ -1108,10 +1292,13 @@ func valuesEqual(left, right any) bool {
 	if lIsBool || rIsBool {
 		return lIsBool && rIsBool && lb == rb
 	}
-	if lf, lok := toFloat64(left); lok {
-		if rf, rok := toFloat64(right); rok {
-			return lf == rf
-		}
+	if cmp, ordered, isNum := compareNumericExact(left, right); isNum {
+		return ordered && cmp == 0
+	}
+	if _, lok := toFloat64(left); lok {
+		return false
+	}
+	if _, rok := toFloat64(right); rok {
 		return false
 	}
 	if ls, lok := left.(string); lok {
@@ -1162,18 +1349,19 @@ func compareValues(left any, op cmpOp, right any) (bool, error) {
 }
 
 func compareOrder(left any, op cmpOp, right any) bool {
-	if lf, lok := toFloat64(left); lok {
-		if rf, rok := toFloat64(right); rok {
-			switch op {
-			case cmpLt:
-				return lf < rf
-			case cmpLe:
-				return lf <= rf
-			case cmpGt:
-				return lf > rf
-			case cmpGe:
-				return lf >= rf
-			}
+	if cmp, ordered, isNum := compareNumericExact(left, right); isNum {
+		if !ordered {
+			return false
+		}
+		switch op {
+		case cmpLt:
+			return cmp < 0
+		case cmpLe:
+			return cmp <= 0
+		case cmpGt:
+			return cmp > 0
+		case cmpGe:
+			return cmp >= 0
 		}
 		return false
 	}

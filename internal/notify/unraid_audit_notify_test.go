@@ -22,6 +22,7 @@ func TestTelegramVerifyWebhookSecretEmptyDenied(t *testing.T) {
 
 	emptyTG := NewTelegramClient(TelegramConfig{
 		BotToken:      "123456:TEST",
+		DefaultChatID: "123",
 		WebhookSecret: "   ",
 	})
 	if emptyTG.HasWebhookSecret() {
@@ -53,6 +54,7 @@ func TestTelegramVerifyWebhookSecretEmptyDenied(t *testing.T) {
 	// 2. 配置有效 Secret 后仅精确匹配放行
 	secTG := NewTelegramClient(TelegramConfig{
 		BotToken:      "123456:TEST",
+		DefaultChatID: "123",
 		WebhookSecret: "tg-sec-xyz",
 	})
 	if !secTG.HasWebhookSecret() {

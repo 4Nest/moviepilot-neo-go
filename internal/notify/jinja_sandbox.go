@@ -6,6 +6,7 @@ import (
 	"html"
 	"math"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -498,11 +499,12 @@ type jIfNode struct {
 }
 
 type jForNode struct {
-	varName  string
-	iter     jExpr
-	body     []jNode
-	elseBody []jNode
-	line     int
+	varName    string
+	valVarName string
+	iter       jExpr
+	body       []jNode
+	elseBody   []jNode
+	line       int
 }
 
 type jSetNode struct {
@@ -1227,15 +1229,15 @@ func parseAndAuditJinjaTemplate(src string) *parsedJinjaTemplate {
 					nodes = append(nodes, ifNode)
 
 				case "for":
-					varName, iterStr, ok := parseForHeader(rest)
+					varName, valVarName, iterStr, ok := parseForHeader(rest)
 					if !ok {
-						return nil, "", nil, &jinjaSyntaxErr{line: blk.line, col: blk.col, msg: "for 语句格式无效（应为 {% for x in seq %}）"}
+						return nil, "", nil, &jinjaSyntaxErr{line: blk.line, col: blk.col, msg: "for 语句格式无效（应为 {% for x in seq %} 或 {% for k, v in seq %}）"}
 					}
 					iterExpr, err := parseJinjaExpression(iterStr, blk.line, blk.col+6)
 					if err != nil {
 						return nil, "", nil, err
 					}
-					forNode := &jForNode{varName: varName, iter: iterExpr, line: blk.line}
+					forNode := &jForNode{varName: varName, valVarName: valVarName, iter: iterExpr, line: blk.line}
 					body, stopKW, _, err := parseBlockList(map[string]bool{"else": true, "endfor": true})
 					if err != nil {
 						return nil, "", nil, err
@@ -1314,6 +1316,9 @@ func auditNodes(nodes []jNode, diags *[]TemplateDiagnostic, inLoop bool) {
 		case *jForNode:
 			if strings.HasPrefix(x.varName, "_") && x.varName != "_" {
 				*diags = append(*diags, makeDiagnostic(x.line, 1, fmt.Sprintf("包含不允许的变量引用：%s", x.varName), "error", ""))
+			}
+			if x.valVarName != "" && strings.HasPrefix(x.valVarName, "_") && x.valVarName != "_" {
+				*diags = append(*diags, makeDiagnostic(x.line, 1, fmt.Sprintf("包含不允许的变量引用：%s", x.valVarName), "error", ""))
 			}
 			auditExpr(x.iter, diags, inLoop)
 			auditNodes(x.body, diags, true)
@@ -1534,6 +1539,9 @@ func RenderJinjaTemplate(templateText string, ctx map[string]any) (string, error
 	if err := ev.execNodes(parsed.nodes); err != nil {
 		return "", err
 	}
+	if ev.out.Len() > TemplateMaxOutputLength {
+		return "", ErrTemplateOutputTooLarge
+	}
 	return ev.out.String(), nil
 }
 
@@ -1545,6 +1553,14 @@ type jinjaEval struct {
 	loopSteps int
 }
 
+func (ev *jinjaEval) writeOutput(s string) error {
+	if len(s) > TemplateMaxOutputLength || ev.out.Len() > TemplateMaxOutputLength-len(s) {
+		return ErrTemplateOutputTooLarge
+	}
+	ev.out.WriteString(s)
+	return nil
+}
+
 func (ev *jinjaEval) execNodes(nodes []jNode) error {
 	for _, n := range nodes {
 		if ev.out.Len() > TemplateMaxOutputLength {
@@ -1552,13 +1568,17 @@ func (ev *jinjaEval) execNodes(nodes []jNode) error {
 		}
 		switch x := n.(type) {
 		case *jTextNode:
-			ev.out.WriteString(x.text)
+			if err := ev.writeOutput(x.text); err != nil {
+				return err
+			}
 		case *jPrintNode:
 			val, err := ev.eval(x.expr)
 			if err != nil {
 				return err
 			}
-			ev.out.WriteString(jinjaValueToString(val))
+			if err := ev.writeOutput(jinjaValueToString(val)); err != nil {
+				return err
+			}
 		case *jIfNode:
 			matched := false
 			for _, br := range x.branches {
@@ -1594,13 +1614,32 @@ func (ev *jinjaEval) execNodes(nodes []jNode) error {
 				continue
 			}
 			prevVal, hadPrev := ev.vars[x.varName]
+			var prevVal2 any
+			var hadPrev2 bool
+			if x.valVarName != "" {
+				prevVal2, hadPrev2 = ev.vars[x.valVarName]
+			}
 			prevLoop, hadLoop := ev.vars["loop"]
 			for idx, item := range items {
 				ev.loopSteps++
 				if ev.loopSteps > templateMaxLoopSteps {
 					return errors.New("模板循环次数超过安全上限")
 				}
-				ev.vars[x.varName] = item
+				if x.valVarName != "" {
+					pair := toSliceAny(item)
+					if len(pair) >= 2 {
+						ev.vars[x.varName] = pair[0]
+						ev.vars[x.valVarName] = pair[1]
+					} else if len(pair) == 1 {
+						ev.vars[x.varName] = pair[0]
+						ev.vars[x.valVarName] = nil
+					} else {
+						ev.vars[x.varName] = item
+						ev.vars[x.valVarName] = nil
+					}
+				} else {
+					ev.vars[x.varName] = item
+				}
 				ev.vars["loop"] = map[string]any{
 					"index":  idx + 1,
 					"index0": idx,
@@ -1616,6 +1655,13 @@ func (ev *jinjaEval) execNodes(nodes []jNode) error {
 				ev.vars[x.varName] = prevVal
 			} else {
 				delete(ev.vars, x.varName)
+			}
+			if x.valVarName != "" {
+				if hadPrev2 {
+					ev.vars[x.valVarName] = prevVal2
+				} else {
+					delete(ev.vars, x.valVarName)
+				}
 			}
 			if hadLoop {
 				ev.vars["loop"] = prevLoop
@@ -1943,10 +1989,18 @@ func toSliceAny(v any) []any {
 func evalBinaryOp(op string, l, r any) (any, error) {
 	switch op {
 	case "~":
-		return jinjaValueToString(l) + jinjaValueToString(r), nil
+		ls, rs := jinjaValueToString(l), jinjaValueToString(r)
+		if len(ls) > TemplateMaxOutputLength || len(rs) > TemplateMaxOutputLength-len(ls) {
+			return nil, ErrTemplateOutputTooLarge
+		}
+		return ls + rs, nil
 	case "+":
 		if ls, lok := l.(string); lok {
-			return ls + jinjaValueToString(r), nil
+			rs := jinjaValueToString(r)
+			if len(ls) > TemplateMaxOutputLength || len(rs) > TemplateMaxOutputLength-len(ls) {
+				return nil, ErrTemplateOutputTooLarge
+			}
+			return ls + rs, nil
 		}
 		if lf, lok := toFloat64(l); lok {
 			if rf, rok := toFloat64(r); rok {
@@ -1958,7 +2012,11 @@ func evalBinaryOp(op string, l, r any) (any, error) {
 				return lf + rf, nil
 			}
 		}
-		return jinjaValueToString(l) + jinjaValueToString(r), nil
+		ls, rs := jinjaValueToString(l), jinjaValueToString(r)
+		if len(ls) > TemplateMaxOutputLength || len(rs) > TemplateMaxOutputLength-len(ls) {
+			return nil, ErrTemplateOutputTooLarge
+		}
+		return ls + rs, nil
 	case "-":
 		lf, lok := toFloat64(l)
 		rf, rok := toFloat64(r)
@@ -1968,8 +2026,26 @@ func evalBinaryOp(op string, l, r any) (any, error) {
 		return 0, nil
 	case "*":
 		if ls, lok := l.(string); lok {
-			if n, ok := toInt(r); ok && n > 0 && n <= templateMaxMulFactor && len(ls)*n <= templateMaxSeqMulResult {
+			if n, ok := toInt(r); ok {
+				if n <= 0 {
+					return "", nil
+				}
+				if n > templateMaxMulFactor || (len(ls) > 0 && (n > TemplateMaxOutputLength/len(ls) || len(ls)*n > templateMaxSeqMulResult)) {
+					return nil, ErrTemplateOutputTooLarge
+				}
 				return strings.Repeat(ls, n), nil
+			}
+			return "", nil
+		}
+		if rs, rok := r.(string); rok {
+			if n, ok := toInt(l); ok {
+				if n <= 0 {
+					return "", nil
+				}
+				if n > templateMaxMulFactor || (len(rs) > 0 && (n > TemplateMaxOutputLength/len(rs) || len(rs)*n > templateMaxSeqMulResult)) {
+					return nil, ErrTemplateOutputTooLarge
+				}
+				return strings.Repeat(rs, n), nil
 			}
 			return "", nil
 		}
@@ -2285,9 +2361,20 @@ func evalJinjaMethod(recv any, method string, args []any) (any, error) {
 			}
 			return nil, nil
 		}
+		if method == "keys" || method == "values" || method == "items" || method == "split" || method == "rsplit" {
+			return []any{}, nil
+		}
 		return "", nil
 	}
 	if m, ok := recv.(map[string]any); ok {
+		sortedKeys := func() []string {
+			ks := make([]string, 0, len(m))
+			for k := range m {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			return ks
+		}
 		switch method {
 		case "get":
 			if len(args) >= 1 {
@@ -2300,15 +2387,24 @@ func evalJinjaMethod(recv any, method string, args []any) (any, error) {
 			}
 			return nil, nil
 		case "keys":
-			out := make([]any, 0, len(m))
-			for k := range m {
+			ks := sortedKeys()
+			out := make([]any, 0, len(ks))
+			for _, k := range ks {
 				out = append(out, k)
 			}
 			return out, nil
 		case "values":
-			out := make([]any, 0, len(m))
-			for _, v := range m {
-				out = append(out, v)
+			ks := sortedKeys()
+			out := make([]any, 0, len(ks))
+			for _, k := range ks {
+				out = append(out, m[k])
+			}
+			return out, nil
+		case "items":
+			ks := sortedKeys()
+			out := make([]any, 0, len(ks))
+			for _, k := range ks {
+				out = append(out, []any{k, m[k]})
 			}
 			return out, nil
 		}
@@ -2363,30 +2459,76 @@ func evalJinjaMethod(recv any, method string, args []any) (any, error) {
 		return strings.TrimRightFunc(s, unicode.IsSpace), nil
 	case "replace":
 		if len(args) >= 2 {
-			return strings.ReplaceAll(s, jinjaValueToString(args[0]), jinjaValueToString(args[1])), nil
+			oldStr := jinjaValueToString(args[0])
+			newStr := jinjaValueToString(args[1])
+			if oldStr == "" {
+				if len(s) > TemplateMaxOutputLength || (len(newStr) > 0 && int64(len(s))+int64(utf8.RuneCountInString(s)+1)*int64(len(newStr)) > TemplateMaxOutputLength) {
+					return nil, ErrTemplateOutputTooLarge
+				}
+			} else if len(newStr) > len(oldStr) {
+				cnt := strings.Count(s, oldStr)
+				if int64(len(s))+int64(cnt)*int64(len(newStr)-len(oldStr)) > TemplateMaxOutputLength {
+					return nil, ErrTemplateOutputTooLarge
+				}
+			}
+			res := strings.ReplaceAll(s, oldStr, newStr)
+			if len(res) > TemplateMaxOutputLength {
+				return nil, ErrTemplateOutputTooLarge
+			}
+			return res, nil
 		}
 		return s, nil
 	case "split":
-		if len(args) == 0 {
-			fs := strings.Fields(s)
-			out := make([]any, len(fs))
-			for i, w := range fs {
-				out[i] = w
+		maxSplit := -1
+		if len(args) >= 2 {
+			if ms, ok := toInt(args[1]); ok {
+				maxSplit = ms
 			}
-			return out, nil
 		}
-		parts := strings.Split(s, jinjaValueToString(args[0]))
-		out := make([]any, len(parts))
-		for i, w := range parts {
-			out[i] = w
+		if len(args) == 0 || args[0] == nil || isUndefined(args[0]) {
+			return toAnySlice(splitWhitespace(s, maxSplit)), nil
 		}
-		return out, nil
+		sep := jinjaValueToString(args[0])
+		if sep == "" {
+			return nil, errors.New("split 分隔符不能为空")
+		}
+		if maxSplit == 0 {
+			return []any{s}, nil
+		}
+		if maxSplit > 0 {
+			return toAnySlice(strings.SplitN(s, sep, maxSplit+1)), nil
+		}
+		return toAnySlice(strings.Split(s, sep)), nil
+	case "rsplit":
+		maxSplit := -1
+		if len(args) >= 2 {
+			if ms, ok := toInt(args[1]); ok {
+				maxSplit = ms
+			}
+		}
+		if len(args) == 0 || args[0] == nil || isUndefined(args[0]) {
+			return toAnySlice(rsplitWhitespace(s, maxSplit)), nil
+		}
+		sep := jinjaValueToString(args[0])
+		if sep == "" {
+			return nil, errors.New("rsplit 分隔符不能为空")
+		}
+		return toAnySlice(rsplitString(s, sep, maxSplit)), nil
 	case "join":
 		if len(args) >= 1 {
 			items := toSliceAny(args[0])
 			parts := make([]string, 0, len(items))
-			for _, it := range items {
-				parts = append(parts, jinjaValueToString(it))
+			totalLen := 0
+			for i, it := range items {
+				ps := jinjaValueToString(it)
+				if i > 0 {
+					totalLen += len(s)
+				}
+				totalLen += len(ps)
+				if totalLen > TemplateMaxOutputLength {
+					return nil, ErrTemplateOutputTooLarge
+				}
+				parts = append(parts, ps)
 			}
 			return strings.Join(parts, s), nil
 		}
@@ -2395,6 +2537,9 @@ func evalJinjaMethod(recv any, method string, args []any) (any, error) {
 		width := 0
 		if len(args) >= 1 {
 			width, _ = toInt(args[0])
+		}
+		if width > TemplateMaxOutputLength {
+			return nil, ErrTemplateOutputTooLarge
 		}
 		if width > 0 && len(s) < width {
 			return strings.Repeat("0", width-len(s)) + s, nil
@@ -2600,18 +2745,125 @@ func splitFirstWord(s string) (string, string) {
 	return s, ""
 }
 
-func parseForHeader(rest string) (string, string, bool) {
-	// 解析 "x in expr"
+func parseForHeader(rest string) (string, string, string, bool) {
+	// 解析 "x in expr" 或 "k, v in expr"
 	idx := strings.Index(rest, " in ")
 	if idx <= 0 {
-		return "", "", false
+		return "", "", "", false
 	}
-	varName := strings.TrimSpace(rest[:idx])
+	lhs := strings.TrimSpace(rest[:idx])
 	iterStr := strings.TrimSpace(rest[idx+4:])
-	if !isValidIdent(varName) || iterStr == "" {
-		return "", "", false
+	if iterStr == "" {
+		return "", "", "", false
 	}
-	return varName, iterStr, true
+	if strings.Contains(lhs, ",") {
+		parts := strings.Split(lhs, ",")
+		if len(parts) != 2 {
+			return "", "", "", false
+		}
+		kVar := strings.TrimSpace(parts[0])
+		vVar := strings.TrimSpace(parts[1])
+		if !isValidIdent(kVar) || !isValidIdent(vVar) {
+			return "", "", "", false
+		}
+		return kVar, vVar, iterStr, true
+	}
+	if !isValidIdent(lhs) {
+		return "", "", "", false
+	}
+	return lhs, "", iterStr, true
+}
+
+func toAnySlice(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, v := range ss {
+		out[i] = v
+	}
+	return out
+}
+
+func splitWhitespace(s string, maxSplit int) []string {
+	if maxSplit < 0 {
+		return strings.Fields(s)
+	}
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	if trimmed == "" {
+		return []string{}
+	}
+	if maxSplit == 0 {
+		return []string{trimmed}
+	}
+	var out []string
+	rem := trimmed
+	for splits := 0; splits < maxSplit && rem != ""; splits++ {
+		idx := strings.IndexFunc(rem, unicode.IsSpace)
+		if idx < 0 {
+			out = append(out, rem)
+			return out
+		}
+		out = append(out, rem[:idx])
+		rem = strings.TrimLeftFunc(rem[idx:], unicode.IsSpace)
+	}
+	if rem != "" {
+		out = append(out, rem)
+	}
+	return out
+}
+
+func rsplitWhitespace(s string, maxSplit int) []string {
+	if maxSplit < 0 {
+		return strings.Fields(s)
+	}
+	trimmed := strings.TrimRightFunc(s, unicode.IsSpace)
+	if trimmed == "" {
+		return []string{}
+	}
+	if maxSplit == 0 {
+		return []string{trimmed}
+	}
+	var rev []string
+	rem := trimmed
+	for splits := 0; splits < maxSplit && rem != ""; splits++ {
+		idx := strings.LastIndexFunc(rem, unicode.IsSpace)
+		if idx < 0 {
+			rev = append(rev, rem)
+			rem = ""
+			break
+		}
+		rev = append(rev, rem[idx+1:])
+		rem = strings.TrimRightFunc(rem[:idx], unicode.IsSpace)
+	}
+	if rem != "" {
+		rev = append(rev, rem)
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+func rsplitString(s, sep string, maxSplit int) []string {
+	if maxSplit == 0 {
+		return []string{s}
+	}
+	if maxSplit < 0 {
+		return strings.Split(s, sep)
+	}
+	var rev []string
+	rem := s
+	for splits := 0; splits < maxSplit; splits++ {
+		idx := strings.LastIndex(rem, sep)
+		if idx < 0 {
+			break
+		}
+		rev = append(rev, rem[idx+len(sep):])
+		rem = rem[:idx]
+	}
+	rev = append(rev, rem)
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
 }
 
 func isValidIdent(s string) bool {

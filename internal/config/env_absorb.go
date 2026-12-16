@@ -228,7 +228,9 @@ func (m *Manager) EnvProjection(ctx context.Context, maskSecrets bool) (map[stri
 		apiTok := m.Bootstrap.GetAPIToken()
 		if m.Store != nil {
 			if rawTok, ok, err := m.Store.GetConfig(ctx, EnvConfigKeyPrefix+"API_TOKEN"); err == nil && ok {
-				if s, ok2 := rawTok.(string); ok2 && strings.TrimSpace(s) != "" {
+				if rawTok == nil {
+					apiTok = ""
+				} else if s, ok2 := rawTok.(string); ok2 {
 					apiTok = strings.TrimSpace(s)
 				}
 			}
@@ -310,13 +312,22 @@ func (m *Manager) UpdateEnv(ctx context.Context, updates map[string]any) (succee
 		if s, ok := val.(string); ok && isMaskedPlaceholder(s) {
 			continue
 		}
+		storeVal := val
+		if upper == "API_TOKEN" {
+			if val == nil {
+				storeVal = ""
+			} else if s, ok := val.(string); ok {
+				storeVal = strings.TrimSpace(s)
+			}
+		}
 		if m.Store != nil {
-			if err := m.Store.SetConfig(ctx, EnvConfigKeyPrefix+upper, val); err != nil {
+			if err := m.Store.SetConfig(ctx, EnvConfigKeyPrefix+upper, storeVal); err != nil {
 				return succeeded, nil, ignoredDeprecated, err
 			}
 		}
 		if upper == "API_TOKEN" && m.Bootstrap != nil {
-			if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+			if s, ok := storeVal.(string); ok {
+				// 无论设置新值还是清空为 ""，均立即同步运行期 API_TOKEN，防止旧凭证残留生效
 				m.Bootstrap.SetAPIToken(s)
 			}
 		}
@@ -481,7 +492,7 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 		out := make([]any, len(inc))
 		for i, item := range inc {
 			var matched any
-			if m, ok := item.(map[string]any); ok {
+			if m, isObj := item.(map[string]any); isObj {
 				if idStr := stringField(m, "id"); idStr != "" {
 					matched = byID[idStr]
 				}
@@ -490,9 +501,11 @@ func PreserveMaskedSecrets(existing, incoming any) any {
 						matched = byName[nameStr]
 					}
 				}
-			}
-			if matched == nil && i < len(origSlice) {
-				matched = origSlice[i]
+				// 对象数组按 id/name 匹配失败时严禁按数组下标回退继承旧项密钥
+			} else if i < len(origSlice) {
+				if _, origIsObj := origSlice[i].(map[string]any); !origIsObj {
+					matched = origSlice[i]
+				}
 			}
 			if matched != nil {
 				out[i] = PreserveMaskedSecrets(matched, item)

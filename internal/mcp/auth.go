@@ -276,14 +276,19 @@ func (a *Authenticator) authenticatePersonalKey(ctx context.Context, rawKey stri
 	// 实时判定 canonical admin：必须同时满足活跃、超级管理员且用户名等于配置的 SUPERUSER
 	isCanonicalAdmin := rec.UserActive && rec.UserSuperuser && rec.Username == a.superuser
 
-	var effectiveScopes []string
-	if len(rec.Scopes) == 0 {
+	var (
+		effectiveScopes []string
+		scopesExplicit  bool
+	)
+	if len(rec.Scopes) == 0 && rec.Scopes == nil {
 		if isCanonicalAdmin {
 			effectiveScopes = append([]string(nil), AllScopes...)
 		} else {
 			effectiveScopes = append([]string(nil), DefaultUserScopes...)
 		}
 	} else {
+		// 显式配置了 scopes（含空数组或降权后仅剩非法 scope）：过滤后若为空必须保持 0 权限 fail-closed
+		scopesExplicit = true
 		seen := make(map[string]struct{}, len(rec.Scopes))
 		for _, sc := range rec.Scopes {
 			switch sc {
@@ -295,6 +300,7 @@ func (a *Authenticator) authenticatePersonalKey(ctx context.Context, rawKey stri
 				}
 			}
 		}
+		effectiveScopes = make([]string, 0, len(seen))
 		for _, std := range AllScopes {
 			if _, ok := seen[std]; ok {
 				effectiveScopes = append(effectiveScopes, std)
@@ -303,12 +309,13 @@ func (a *Authenticator) authenticatePersonalKey(ctx context.Context, rawKey stri
 	}
 
 	return &Principal{
-		AuthType: "personal_mcp_key",
-		IsAdmin:  isCanonicalAdmin,
-		Username: rec.Username,
-		UserID:   rec.UserID,
-		KeyID:    rec.KeyID,
-		Scopes:   effectiveScopes,
+		AuthType:       "personal_mcp_key",
+		IsAdmin:        isCanonicalAdmin,
+		Username:       rec.Username,
+		UserID:         rec.UserID,
+		KeyID:          rec.KeyID,
+		Scopes:         effectiveScopes,
+		ScopesExplicit: scopesExplicit,
 	}, nil
 }
 

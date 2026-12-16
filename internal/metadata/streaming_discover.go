@@ -184,6 +184,7 @@ func NewStreamingDiscoverClient(httpClient *http.Client) *StreamingDiscoverClien
 }
 
 // IsShortDramaText 按标题、副标题/简介与标签判定是否为微短剧、动态漫或 AI 漫剧。
+// 优先判定显式短剧标签/关键词（避免动漫频道标志绕过过滤），再应用动漫防误杀规则保护正规番剧/国创免受模糊剧情词误伤。
 func IsShortDramaText(title, subtitle string, tags []string, isAnimation bool) bool {
 	combined := strings.ToLower(strings.TrimSpace(title + " " + subtitle))
 	for _, kw := range aiComicShortMarkers {
@@ -206,6 +207,24 @@ func IsShortDramaText(title, subtitle string, tags []string, isAnimation bool) b
 		}
 	}
 
+	// 1. 显式短剧标签/关键词优先级最高：即使带动漫频道标志或动漫标签也必须拦截
+	for _, nt := range normTags {
+		for _, skw := range shortDramaTagMarkers {
+			if skw == "短片" {
+				continue
+			}
+			if nt == skw || strings.Contains(nt, skw) {
+				return true
+			}
+		}
+	}
+	for _, kw := range genericShortDramaMarkers {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+
+	// 2. 动漫/番剧保护：阻断后续模糊规则（如“短片”标签与修仙/重生剧情词）误杀正规动漫
 	hasAnimTag := isAnimation
 	if !hasAnimTag {
 		for _, nt := range normTags {
@@ -240,14 +259,7 @@ func IsShortDramaText(title, subtitle string, tags []string, isAnimation bool) b
 	}
 
 	for _, nt := range normTags {
-		for _, skw := range shortDramaTagMarkers {
-			if nt == skw || (skw != "短片" && strings.Contains(nt, skw)) {
-				return true
-			}
-		}
-	}
-	for _, kw := range genericShortDramaMarkers {
-		if strings.Contains(combined, kw) {
+		if nt == "短片" {
 			return true
 		}
 	}

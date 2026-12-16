@@ -477,18 +477,15 @@ func testBUG049_053_054_055_EnvWorkflowAndFilter(t *testing.T, h http.Handler, a
 		t.Fatalf("BUG-054: 引用不存在自定义规则应返回 400，实际 %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// BUG-054 运行时 fail-closed 验证
+	// BUG-054 / BUG-082 运行时 fail-closed 验证（缺失引用规则须返回配置错误或拒绝通过）
 	eng := filter.NewEngine([]domain.StructuredFilterProfile{{
 		Name:    "runtime-missing-ref",
 		Enabled: true,
 		L1:      domain.L1HardGates{IncludeRuleIDs: []string{"missing-custom-rule"}},
 	}})
 	dec, err := eng.Evaluate(context.Background(), "runtime-missing-ref", &domain.ParsedMedia{Title: "Test"}, &domain.TorrentInfo{Title: "Test 1080p"})
-	if err != nil {
-		t.Fatalf("Evaluate error: %v", err)
-	}
-	if dec.Passed {
-		t.Fatalf("BUG-054: 运行时遇到缺失自定义规则必须 fail-closed 拦截，实际 passed=true")
+	if err == nil && (dec == nil || dec.Passed) {
+		t.Fatalf("BUG-054/BUG-082: 运行时遇到缺失自定义规则必须 fail-closed 拦截或报错，实际 err=%v dec=%+v", err, dec)
 	}
 
 	// BUG-055: 同名结构化过滤规则组保存应返回 400

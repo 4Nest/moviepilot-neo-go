@@ -10,6 +10,7 @@ package auth
 import (
 	"errors"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
@@ -17,9 +18,36 @@ import (
 
 const bcryptCost = 12
 
+var (
+	dummyHashOnce  sync.Once
+	dummyHashBytes []byte
+)
+
+func getDummyBcryptHash() []byte {
+	dummyHashOnce.Do(func() {
+		raw, err := bcrypt.GenerateFromPassword([]byte("mp_neo_dummy_timing_guard_secret"), bcryptCost)
+		if err == nil {
+			dummyHashBytes = raw
+		}
+	})
+	return dummyHashBytes
+}
+
+// VerifyDummyPassword 执行与真实用户相同 cost 的 bcrypt 比对，消除不存在/禁用用户与有效用户之间的响应时间差。
+func VerifyDummyPassword(plainPassword string) {
+	input := plainPassword
+	if input == "" {
+		input = "mp_neo_dummy_input"
+	}
+	if h := getDummyBcryptHash(); len(h) > 0 {
+		_ = bcrypt.CompareHashAndPassword(h, []byte(input))
+	}
+}
+
 // VerifyPassword 100% 兼容校验存量 Python passlib 签发的 $2b$ / $2a$ / $2y$ bcrypt 哈希。
 func VerifyPassword(plainPassword, hashedPassword string) bool {
 	if plainPassword == "" || hashedPassword == "" {
+		VerifyDummyPassword(plainPassword)
 		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(plainPassword)) == nil

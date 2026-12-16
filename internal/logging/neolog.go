@@ -764,6 +764,9 @@ func (m *Manager) Close(ctx context.Context) error {
 
 // SetScopeLevel 免重启动态调整单板块日志级别；若调为 DEBUG 且 ttl == 0，默认 30 分钟后自动回落。
 func (m *Manager) SetScopeLevel(scope string, levelStr string, ttl time.Duration) (ScopeLevelOverride, error) {
+	if ttl < 0 {
+		return ScopeLevelOverride{}, errors.New("日志级别有效时长不能为负数")
+	}
 	normScope, err := NormalizeScope(scope)
 	if err != nil {
 		return ScopeLevelOverride{}, err

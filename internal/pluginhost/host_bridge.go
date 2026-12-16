@@ -203,7 +203,13 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			perm = pluginsdk.PermKVWrite
 		}
 		withAuth(perm, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
-			rawKey := strings.TrimPrefix(r.URL.Path, "/host/v1/kv/")
+			// BUG-105：基于 EscapedPath 提取原始转义键名并严格只做单次 PathUnescape，彻底消除 %2F/% 双解码碰撞
+			escapedPath := r.URL.EscapedPath()
+			if !strings.HasPrefix(escapedPath, "/host/v1/kv/") {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "无效的 KV 键名"})
+				return
+			}
+			rawKey := strings.TrimPrefix(escapedPath, "/host/v1/kv/")
 			key, err := url.PathUnescape(rawKey)
 			if err != nil || strings.TrimSpace(key) == "" {
 				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "无效的 KV 键名"})

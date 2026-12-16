@@ -52,7 +52,7 @@ func (c *Controller) Status() map[string]any {
 		"running":      c.running,
 		"listen_addr":  c.listenAddr,
 		"server_type":  c.serverType,
-		"upstream_url": c.upstreamURL,
+		"upstream_url": SanitizeUpstreamURL(c.upstreamURL),
 	}
 }
 
@@ -150,7 +150,7 @@ func (c *Controller) Start(ctx context.Context, cfg Config) error {
 		c.deps.Logger.Info("Neo-Warp 302 反代已启动",
 			"listen_addr", newLn.Addr().String(),
 			"server_type", cfg.ServerType,
-			"upstream_url", cfg.UpstreamURL,
+			"upstream_url", SanitizeUpstreamURL(cfg.UpstreamURL),
 		)
 	}
 

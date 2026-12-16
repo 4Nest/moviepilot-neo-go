@@ -644,7 +644,7 @@ func (p *Proxy) resolveMediaSourceRecord(ctx context.Context, itemID, normMSID, 
 
 	// 2c. 单版本或匹配顶层 itemID 时，回退查 byItemFirst[itemID] 缓存映射
 	if totalSources == 1 || normMSID == "" || normMSID == itemID {
-		if m, ok := p.lookupSourceMapping(itemID, normMSID); ok && !m.IsLiveTV {
+		if m, ok := p.lookupSourceMapping(itemID, ""); ok && !m.IsLiveTV {
 			if rec, mi := p.resolveFromMapping(ctx, m); rec != nil {
 				return rec, mi
 			}

@@ -3,7 +3,9 @@ package cloud139
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -47,6 +49,7 @@ type Client struct {
 
 	mu               sync.RWMutex
 	cred             Credential
+	credGen          uint64
 	lastRefreshAt    time.Time
 	refreshFailUntil time.Time
 	lastRequestAt    time.Time
@@ -157,6 +160,9 @@ func (c *Client) SyncCredential(cred Credential) {
 	if changedAuth {
 		c.lastRefreshAt = time.Time{}
 		c.refreshFailUntil = time.Time{}
+		c.credGen++
+	} else if c.cred.APIHost != norm.APIHost || c.cred.RootID != norm.RootID {
+		c.credGen++
 	}
 	c.cred = norm
 	c.mu.Unlock()
@@ -237,45 +243,76 @@ func (c *Client) waitThrottle(ctx context.Context) error {
 	}
 }
 
+func (c *Client) snapshotCredentialWithGen() (Credential, uint64) {
+	if c == nil {
+		return Credential{}, 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cred, c.credGen
+}
+
+func credentialReadyKey(cred Credential, gen uint64) string {
+	sum := sha256.Sum256([]byte(cred.Authorization))
+	return fmt.Sprintf("ready:%d:%s:%s", gen, cred.Mode, hex.EncodeToString(sum[:8]))
+}
+
 // ensureReady 校验当前凭据、在 15 天窗口自动续期并按需探测个人云 api_host。
 func (c *Client) ensureReady(ctx context.Context) (Credential, error) {
-	if err := ctx.Err(); err != nil {
-		return Credential{}, err
-	}
-	cur := c.SnapshotCredential()
-	if cur.Authorization == "" {
-		return cur, ErrNotConfigured
-	}
-	_, err, _ := c.readySF.Do("ready", func() (any, error) {
-		snap := c.SnapshotCredential()
-		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		updated, changed, rerr := c.prepareCredential(opCtx, snap, true)
-		if rerr != nil {
-			return nil, rerr
+	const maxReloadAttempts = 4
+	for attempt := 0; attempt < maxReloadAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Credential{}, err
 		}
-		if changed {
-			shouldPersist := false
-			c.mu.Lock()
-			// 仅当期间未被 SyncCredential 热替换为新账号/新凭据时才回写，防止旧请求覆盖新配置
-			if c.cred.Authorization == snap.Authorization && c.cred.Mode == snap.Mode {
-				c.cred = updated
-				shouldPersist = true
-			}
-			c.mu.Unlock()
-			if shouldPersist && c.onCredentialUpdate != nil {
-				c.onCredentialUpdate(updated)
-			}
+		cur, gen := c.snapshotCredentialWithGen()
+		if cur.Authorization == "" {
+			return cur, ErrNotConfigured
 		}
-		return updated, nil
-	})
-	if err != nil {
-		return Credential{}, err
+		sfKey := credentialReadyKey(cur, gen)
+		resVal, err, _ := c.readySF.Do(sfKey, func() (any, error) {
+			snap, snapGen := c.snapshotCredentialWithGen()
+			// 若在进入 flight 前凭据已被热切换，仍以本次 flight 绑定的 cur 快照或当前新快照做一次原子校验
+			if snapGen != gen {
+				snap = cur
+			}
+			opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			updated, changed, rerr := c.prepareCredential(opCtx, snap, true)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if changed {
+				shouldPersist := false
+				c.mu.Lock()
+				// 仅当期间未被 SyncCredential 热替换为新账号/新凭据时才回写，防止旧请求覆盖新配置
+				if c.credGen == gen && c.cred.Authorization == snap.Authorization && c.cred.Mode == snap.Mode {
+					c.cred = updated
+					shouldPersist = true
+				}
+				c.mu.Unlock()
+				if shouldPersist && c.onCredentialUpdate != nil {
+					c.onCredentialUpdate(updated)
+				}
+			}
+			return updated, nil
+		})
+		if err != nil {
+			return Credential{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return Credential{}, err
+		}
+		after, afterGen := c.snapshotCredentialWithGen()
+		if afterGen != gen {
+			// 在途期间发生凭据热切换：不得复用旧 flight 的未探测新凭据，针对新 generation 重新 prepare
+			continue
+		}
+		if updated, ok := resVal.(Credential); ok && after.APIHost == "" && updated.APIHost != "" {
+			return updated, nil
+		}
+		return after, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return Credential{}, err
-	}
-	return c.SnapshotCredential(), nil
+	return Credential{}, fmt.Errorf("cloud139: 凭据频繁热切换导致就绪探测未收敛")
 }
 
 func (c *Client) prepareCredential(ctx context.Context, cred Credential, applyThrottle bool) (Credential, bool, error) {
@@ -854,6 +891,79 @@ func (c *Client) cachedDirItems(dirPath string) ([]FileItem, bool) {
 	out := make([]FileItem, len(entry.items))
 	copy(out, entry.items)
 	return out, true
+}
+
+// LookupCachedItemByID 从客户端内存目录/路径缓存中按 fileID 检索节点信息（含真实 IsDir 标记）。
+func (c *Client) LookupCachedItemByID(fileID string) (*FileItem, bool) {
+	if c == nil {
+		return nil, false
+	}
+	fid := strings.TrimSpace(fileID)
+	if fid == "" {
+		return nil, false
+	}
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	for _, it := range c.pathIndex {
+		if it.FileID == fid {
+			cp := it
+			return &cp, true
+		}
+	}
+	for _, entry := range c.dirCache {
+		for _, it := range entry.items {
+			if it.FileID == fid {
+				cp := it
+				return &cp, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// ProbeIsDirByID 在移动云盘旧版个人云模式下按 fileID 探测节点是否为目录：
+// 先查本地缓存，未命中时调用 getDisk(catalogID=fileID) 确认目录合法性，避免对目录误调 content 接口产生假成功。
+func (c *Client) ProbeIsDirByID(ctx context.Context, fileID string) (isDir bool, known bool) {
+	if c == nil {
+		return false, false
+	}
+	fid := strings.TrimSpace(fileID)
+	if fid == "" {
+		return false, false
+	}
+	if cached, ok := c.LookupCachedItemByID(fid); ok && cached != nil {
+		return cached.IsDir, true
+	}
+	cred, err := c.ensureReady(ctx)
+	if err != nil {
+		return false, false
+	}
+	if cred.Mode != ModePersonalOld {
+		return false, false
+	}
+	r, err := c.mobileDo(ctx, cred.Authorization, c.legacyBaseURL+"/orchestration/personalCloud/catalog/v1.0/getDisk", object{
+		"catalogID":       fid,
+		"sortDirection":   1,
+		"startNumber":     1,
+		"endNumber":       1,
+		"filterType":      0,
+		"catalogSortType": 0,
+		"contentSortType": 0,
+		"commonAccountInfo": object{
+			"account":     cred.Phone,
+			"accountType": 1,
+		},
+	}, true)
+	if err != nil {
+		return false, false
+	}
+	data := objVal(objVal(r["data"])["getDiskResult"])
+	_, dirOK := data["catalogList"].([]any)
+	_, fileOK := data["contentList"].([]any)
+	if dirOK && fileOK {
+		return true, true
+	}
+	return false, false
 }
 
 // GetItemStrict 按绝对云盘路径逐段精确定位文件或目录，不存在时返回 ErrNotFound。

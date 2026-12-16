@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -267,29 +268,25 @@ func (s *Server) handleAddOrUpdatePluginRegistry(w http.ResponseWriter, r *http.
 		return
 	}
 
-	var added *pluginhost.RegistrySource
+	var regSrc *pluginhost.RegistrySource
 	if strings.TrimSpace(req.URL) != "" {
 		enabled := true
 		if req.Enabled != nil {
 			enabled = *req.Enabled
 		}
-		var err error
-		added, err = s.deps.PluginManager.AddRegistry(ctx, pluginhost.RegistrySource{
-			ID:      req.ID,
-			Name:    req.Name,
-			URL:     req.URL,
-			Enabled: enabled,
-		})
-		if err != nil {
-			writeDetailError(w, http.StatusBadRequest, err.Error())
-			return
+		regSrc = &pluginhost.RegistrySource{
+			ID:              req.ID,
+			Name:            req.Name,
+			URL:             req.URL,
+			Enabled:         enabled,
+			EnabledOverride: req.Enabled,
 		}
 	}
-	if req.DownloadProxy != nil {
-		if err := s.deps.PluginManager.SetDownloadProxy(ctx, *req.DownloadProxy); err != nil {
-			writeDetailError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	// BUG-077 & BUG-168：先全量校验插件源与下载代理再原子持久化，并精确尊重显式 enabled=false
+	added, err := s.deps.PluginManager.SaveRegistryAndProxy(ctx, regSrc, req.DownloadProxy)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	regs, proxy, _ := s.deps.PluginManager.ListRegistries(ctx)
@@ -321,11 +318,15 @@ func (s *Server) handleDeletePluginRegistry(w http.ResponseWriter, r *http.Reque
 	}
 
 	err := error(nil)
+	removed := false
 	if id != "" {
 		err = s.deps.PluginManager.RemoveRegistry(ctx, id)
+		if err == nil {
+			removed = true
+		}
 	}
-	// 兼容前端传 url（或 id 实为 url）删除
-	if (id == "" || err != nil) && rawURL != "" {
+	// 兼容前端传 url（或 id 实为 url）删除；BUG-203：未知 URL 必须返回 404，不得返回假成功
+	if !removed && rawURL != "" {
 		regs, _, _ := s.deps.PluginManager.ListRegistries(ctx)
 		targetID := ""
 		normWant := strings.TrimRight(rawURL, "/")
@@ -335,12 +336,25 @@ func (s *Server) handleDeletePluginRegistry(w http.ResponseWriter, r *http.Reque
 				break
 			}
 		}
-		if targetID != "" {
-			err = s.deps.PluginManager.RemoveRegistry(ctx, targetID)
+		if targetID == "" {
+			writeDetailError(w, http.StatusNotFound, "未找到匹配该 URL 的插件源")
+			return
+		}
+		err = s.deps.PluginManager.RemoveRegistry(ctx, targetID)
+		if err == nil {
+			removed = true
 		}
 	}
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "不存在") {
+			status = http.StatusNotFound
+		}
+		writeDetailError(w, status, err.Error())
+		return
+	}
+	if !removed {
+		writeDetailError(w, http.StatusNotFound, "插件源不存在")
 		return
 	}
 	regs, proxy, _ := s.deps.PluginManager.ListRegistries(ctx)
@@ -433,7 +447,11 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		Actor:                actor,
 	})
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, pluginhost.ErrPluginInstallInProgress) {
+			status = http.StatusConflict
+		}
+		writeDetailError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
@@ -509,7 +527,11 @@ func (s *Server) handleUploadPluginArchive(w http.ResponseWriter, r *http.Reques
 	}
 	detail, err := s.deps.PluginManager.InstallFromArchive(r.Context(), tmpPath, origName, perms, actor)
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, pluginhost.ErrPluginInstallInProgress) {
+			status = http.StatusConflict
+		}
+		writeDetailError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{

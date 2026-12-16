@@ -661,16 +661,22 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 
 // Send 同步发送通知消息（含 4xx 不重试、网络/5xx/429 退避重试），实现 domain.NotificationSender。
 func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
+	id, _, err := d.SendWithStats(ctx, msg)
+	return id, err
+}
+
+// SendWithStats 同步发送通知消息并返回实际送达的渠道数量（供测试端点区分"全部被过滤"与"成功送达"）。
+func (d *Dispatcher) SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", 0, err
 		}
 	}
 
 	d.mu.RLock()
 	if d.closed {
 		d.mu.RUnlock()
-		return "", ErrDispatcherClosed
+		return "", 0, ErrDispatcherClosed
 	}
 	onDispatch := d.opts.OnDispatch
 	onError := d.opts.OnError
@@ -692,19 +698,23 @@ func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", err
+		return "", 0, err
 	}
 	if len(targets) == 0 {
 		if fireDispatch {
 			onDispatch(dispatchMsg)
 		}
-		return "", nil
+		return "", 0, nil
 	}
 	if fireDispatch {
 		onDispatch(dispatchMsg)
 	}
 	if len(targets) == 1 {
-		return d.sendWithRetry(ctx, targets[0], msg)
+		id, serr := d.sendWithRetry(ctx, targets[0], msg)
+		if serr != nil {
+			return "", 0, serr
+		}
+		return id, 1, nil
 	}
 
 	var (
@@ -741,9 +751,9 @@ func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (
 	wg.Wait()
 
 	if succeeded == 0 && firstErr != nil {
-		return "", firstErr
+		return "", 0, firstErr
 	}
-	return firstID, nil
+	return firstID, succeeded, nil
 }
 
 // Edit 原地更新已发送消息（实现 domain.NotificationSender）。
@@ -977,14 +987,11 @@ func (d *Dispatcher) classifyRetry(err error, attempt int) (bool, time.Duration)
 	if errors.As(err, &statusErr) {
 		switch {
 		case statusErr.StatusCode == http.StatusTooManyRequests:
-			wait := statusErr.RetryAfter
-			if wait <= 0 {
-				wait = backoff
+			// 严格尊重服务端 Retry-After，MaxRetryDelay 仅限制本地指数退避，绝不向下截断服务端退避要求
+			if statusErr.RetryAfter > 0 {
+				return true, statusErr.RetryAfter
 			}
-			if wait > d.opts.MaxRetryDelay {
-				wait = d.opts.MaxRetryDelay
-			}
-			return true, wait
+			return true, backoff
 		case statusErr.StatusCode >= 400 && statusErr.StatusCode < 500:
 			// 4xx 客户端错误绝不重试
 			return false, 0

@@ -420,7 +420,24 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 	mux.HandleFunc("/_proxy/", proxyHandler)
 
 	mux.HandleFunc("/action/", requireToken(func(w http.ResponseWriter, r *http.Request) {
+		rawEscaped := r.URL.EscapedPath()
+		lowEscaped := strings.ToLower(rawEscaped)
+		if !strings.HasPrefix(r.URL.Path, "/action/") ||
+			strings.Contains(lowEscaped, "%2e") ||
+			strings.Contains(lowEscaped, "%2f") ||
+			strings.Contains(lowEscaped, "%5c") ||
+			strings.Contains(r.URL.Path, "..") ||
+			strings.Contains(r.URL.Path, "\\") {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "非法的插件动作路径"})
+			return
+		}
 		actionPath := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/action"), "/")
+		lowerAct := strings.ToLower(actionPath)
+		if lowerAct == "/_internal" || strings.HasPrefix(lowerAct, "/_internal/") ||
+			lowerAct == "/_proxy" || strings.HasPrefix(lowerAct, "/_proxy/") {
+			writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: "禁止经动作代理访问内部控制端点"})
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: err.Error()})

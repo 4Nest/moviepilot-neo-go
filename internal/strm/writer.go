@@ -31,7 +31,111 @@ var (
 	ErrInvalidRedirectReq = errors.New("strm: 缺少有效的 pick_code / path / share_code 参数")
 	ErrInvalidSignature   = errors.New("strm: 重定向签名校验失败")
 	ErrStrmRecordNotFound = errors.New("strm: 未找到对应的 STRM 索引记录")
+	ErrInvalidURLTemplate = errors.New("strm: 非法的 STRM URL 模板")
 )
+
+// ValidURLTemplatePlaceholders 定义自定义 STRM URL 模板允许的全部占位符白名单。
+var ValidURLTemplatePlaceholders = map[string]bool{
+	"{{redirect_base}}":    true,
+	"{{filename}}":         true,
+	"{{encoded_filename}}": true,
+	"{{raw_filename}}":     true,
+	"{{storage}}":          true,
+	"{{pick_code}}":        true,
+	"{{pickcode}}":         true,
+	"{{share_code}}":       true,
+	"{{receive_code}}":     true,
+	"{{file_id}}":          true,
+	"{{path}}":             true,
+	"{{cloud_path}}":       true,
+	"{{sig}}":              true,
+}
+
+// HasControlChars 判断字符串是否包含任意 ASCII 控制字符（含 CR/LF/TAB/NUL），用于防止多行 .strm 注入。
+func HasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func stripControlChars(s string) string {
+	if !HasControlChars(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x20 && s[i] != 0x7f {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// ValidateURLTemplate 校验自定义 STRM URL 模板的安全性与与 RedirectHandler 验签契约的一致性：
+// 1. 严禁包含 \r/\n 等任意控制字符；
+// 2. 纯基址前缀必须为合法 HTTP(S) URL；
+// 3. 含占位符的自定义模板仅允许白名单占位符，必须包含至少一个资源定位占位符，且开启签名模式时必须包含 {{sig}}。
+func ValidateURLTemplate(rawTpl string, requireSig bool) error {
+	if HasControlChars(rawTpl) {
+		return fmt.Errorf("%w: 模板禁止包含换行或控制字符", ErrInvalidURLTemplate)
+	}
+	tpl := strings.TrimSpace(rawTpl)
+	if tpl == "" {
+		return nil
+	}
+	hasOpen := strings.Contains(tpl, "{{")
+	hasClose := strings.Contains(tpl, "}}")
+	if !hasOpen && !hasClose {
+		low := strings.ToLower(tpl)
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+			return fmt.Errorf("%w: 非占位符模板必须为合法的 http:// 或 https:// 基址", ErrInvalidURLTemplate)
+		}
+		u, err := url.Parse(tpl)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("%w: 基址 URL 格式无效", ErrInvalidURLTemplate)
+		}
+		return nil
+	}
+	if hasOpen != hasClose {
+		return fmt.Errorf("%w: 模板存在未闭合的占位符括号", ErrInvalidURLTemplate)
+	}
+
+	hasLocator := false
+	hasSig := false
+	rest := tpl
+	for len(rest) > 0 {
+		openIdx := strings.Index(rest, "{{")
+		closeIdx := strings.Index(rest, "}}")
+		if openIdx < 0 && closeIdx < 0 {
+			break
+		}
+		if openIdx < 0 || closeIdx < 0 || closeIdx < openIdx {
+			return fmt.Errorf("%w: 模板占位符括号不匹配", ErrInvalidURLTemplate)
+		}
+		token := rest[openIdx : closeIdx+2]
+		if !ValidURLTemplatePlaceholders[token] {
+			return fmt.Errorf("%w: 不支持的占位符 %s", ErrInvalidURLTemplate, token)
+		}
+		switch token {
+		case "{{pick_code}}", "{{pickcode}}", "{{file_id}}", "{{share_code}}", "{{path}}", "{{cloud_path}}":
+			hasLocator = true
+		case "{{sig}}":
+			hasSig = true
+		}
+		rest = rest[closeIdx+2:]
+	}
+	if !hasLocator {
+		return fmt.Errorf("%w: 自定义模板至少需要包含一个资源定位占位符（{{pick_code}}/{{file_id}}/{{share_code}}/{{path}}/{{cloud_path}}）", ErrInvalidURLTemplate)
+	}
+	if requireSig && !hasSig {
+		return fmt.Errorf("%w: 当前已启用重定向签名校验，自定义模板必须包含 {{sig}}", ErrInvalidURLTemplate)
+	}
+	return nil
+}
 
 // ProtectedCompanionExts 列出同级目录下严禁被 STRM 清理逻辑误删的伴生文件扩展名与后缀。
 var ProtectedCompanionExts = map[string]bool{
@@ -291,6 +395,16 @@ func (w *Writer) RedirectBaseURL() string {
 	return w.cfg.RedirectBaseURL
 }
 
+// HasSigningSecret 返回当前是否开启了 STRM 重定向 HMAC 签名校验。
+func (w *Writer) HasSigningSecret() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.cfg.SigningSecret != ""
+}
+
 // PreviewRedirectURL 使用当前 SigningSecret 按指定覆盖模板与基址构建样例 URL（不修改全局状态，专供前端实时预览）。
 func (w *Writer) PreviewRedirectURL(overrideBaseURL, overrideTemplate string, in WriteInput) string {
 	if w == nil {
@@ -346,6 +460,28 @@ func escapeReadablePathSegment(name string) string {
 	return b.String()
 }
 
+func escapeReadablePathSegments(relPath string) string {
+	cleaned := strings.ReplaceAll(relPath, "\\", "/")
+	parts := strings.Split(cleaned, "/")
+	for i, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		parts[i] = escapeCleanStrmFilename(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+func appendQueryParam(rawURL, key, escapedVal string) string {
+	if strings.Contains(rawURL, "?") {
+		if strings.HasSuffix(rawURL, "?") || strings.HasSuffix(rawURL, "&") {
+			return rawURL + key + "=" + escapedVal
+		}
+		return rawURL + "&" + key + "=" + escapedVal
+	}
+	return rawURL + "?" + key + "=" + escapedVal
+}
+
 // BuildRedirectURL 生成清爽可读的 .strm HTTP 重定向 URL：
 // 默认将 pick_code/sig 置于前导路径段，原味可读文件名置于路径最末尾（零 %20 编码与 ?pick_code=... 尾巴）：
 //   http://<host>:<port>/redirect/p/<pick_code>[/<sig>]/<可读原味文件名>
@@ -359,13 +495,14 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	if base == "" {
 		base = "/redirect"
 	}
-	slug := strings.TrimSpace(in.StorageSlug)
+	base = stripControlChars(base)
+	slug := stripControlChars(strings.TrimSpace(in.StorageSlug))
 	if slug == "" {
 		slug = "u115"
 	}
-	fileName := strings.TrimSpace(in.MediaRelPath.Base())
+	fileName := stripControlChars(strings.TrimSpace(in.MediaRelPath.Base()))
 	if (fileName == "" || fileName == ".") && strings.TrimSpace(in.CloudPath) != "" {
-		fileName = strings.TrimSpace(path.Base(in.CloudPath))
+		fileName = stripControlChars(strings.TrimSpace(path.Base(in.CloudPath)))
 	}
 	sigFileID := ""
 	if in.ShareCode != "" {
@@ -378,39 +515,94 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 
 	// 支持用户在设置页配置的自定义模板（含 {{...}} 占位符）或完整自定义基址前缀
 	if tpl != "" {
+		tpl = stripControlChars(tpl)
 		if strings.Contains(tpl, "{{") {
-			sigRelPath := ""
-			if strings.Contains(tpl, "{{path}}") {
-				sigRelPath = in.MediaRelPath.String()
+			const sigSentinel = "0000000000000000"
+			relStr := stripControlChars(in.MediaRelPath.String())
+			cloudStr := stripControlChars(in.CloudPath)
+
+			// 区分路径段（? 之前）与查询串（? 之后），确保 {{path}}/{{cloud_path}} 放在路径段时保留 '/' 且与 RedirectHandler 精确对齐
+			pathTpl := tpl
+			queryTpl := ""
+			hasQuery := false
+			if qIdx := strings.IndexByte(tpl, '?'); qIdx >= 0 {
+				pathTpl = tpl[:qIdx]
+				queryTpl = tpl[qIdx+1:]
+				hasQuery = true
 			}
-			sig := ""
-			if secret != "" {
-				sig = SignRedirectParams(secret, slug, in.PickCode, in.ShareCode, sigFileID, sigRelPath)
-			}
-			out := tpl
-			replacements := map[string]string{
+			pathRepls := map[string]string{
 				"{{redirect_base}}":    base,
 				"{{filename}}":         escapeCleanStrmFilename(fileName),
 				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
-				"{{raw_filename}}":     fileName,
+				"{{raw_filename}}":     stripControlChars(fileName),
+				"{{storage}}":          url.PathEscape(slug),
+				"{{pick_code}}":        url.PathEscape(in.PickCode),
+				"{{pickcode}}":         url.PathEscape(in.PickCode),
+				"{{share_code}}":       url.PathEscape(in.ShareCode),
+				"{{receive_code}}":     url.PathEscape(in.ShareReceiveCode),
+				"{{file_id}}":          url.PathEscape(in.RemoteFileID),
+				"{{path}}":             escapeReadablePathSegments(relStr),
+				"{{cloud_path}}":       escapeReadablePathSegments(strings.TrimLeft(cloudStr, "/")),
+				"{{sig}}":              sigSentinel,
+			}
+			queryRepls := map[string]string{
+				"{{redirect_base}}":    base,
+				"{{filename}}":         url.QueryEscape(fileName),
+				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
+				"{{raw_filename}}":     stripControlChars(fileName),
 				"{{storage}}":          url.QueryEscape(slug),
 				"{{pick_code}}":        url.QueryEscape(in.PickCode),
+				"{{pickcode}}":         url.QueryEscape(in.PickCode),
 				"{{share_code}}":       url.QueryEscape(in.ShareCode),
 				"{{receive_code}}":     url.QueryEscape(in.ShareReceiveCode),
 				"{{file_id}}":          url.QueryEscape(in.RemoteFileID),
-				"{{path}}":             url.QueryEscape(in.MediaRelPath.String()),
-				"{{cloud_path}}":       url.QueryEscape(in.CloudPath),
-				"{{sig}}":              url.QueryEscape(sig),
+				"{{path}}":             url.QueryEscape(relStr),
+				"{{cloud_path}}":       url.QueryEscape(cloudStr),
+				"{{sig}}":              sigSentinel,
 			}
-			for k, v := range replacements {
-				out = strings.ReplaceAll(out, k, v)
+			outPath := pathTpl
+			for k, v := range pathRepls {
+				outPath = strings.ReplaceAll(outPath, k, v)
+			}
+			out := outPath
+			if hasQuery {
+				outQuery := queryTpl
+				for k, v := range queryRepls {
+					outQuery = strings.ReplaceAll(outQuery, k, v)
+				}
+				out = outPath + "?" + outQuery
 			}
 			if !strings.HasPrefix(strings.ToLower(out), "http://") && !strings.HasPrefix(strings.ToLower(out), "https://") {
 				if origin := extractOriginPrefix(base); origin != "" {
 					out = origin + "/" + strings.TrimLeft(out, "/")
 				}
 			}
-			return out
+
+			// BUG-086：兼容 explicit_minimal / full_compat 等仅含 {{pick_code}} 的预设在 u139 等无 pick_code 云盘下的播放与验签：
+			// 当 pick_code 为空且存在 RemoteFileID，而模板未显式输出 {{file_id}}（或非 u115 未输出 {{storage}}）时自动补全必要标识。
+			if in.PickCode == "" && in.RemoteFileID != "" && (strings.Contains(tpl, "{{pick_code}}") || strings.Contains(tpl, "{{pickcode}}")) {
+				if !strings.Contains(tpl, "{{file_id}}") {
+					out = appendQueryParam(out, "file_id", url.QueryEscape(in.RemoteFileID))
+				}
+				if slug != "u115" && !strings.Contains(tpl, "{{storage}}") {
+					out = appendQueryParam(out, "storage", url.QueryEscape(slug))
+				}
+			}
+
+			// BUG-086 & BUG-180：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名，保证 Writer 与 RedirectHandler 契约 100% 一致
+			sig := ""
+			if secret != "" {
+				parsed := parseRedirectFieldsFromRawURL(out, "u115")
+				sigRelPath := ""
+				if len(parsed.pathCands) > 0 {
+					sigRelPath = parsed.pathCands[0]
+				} else if len(parsed.cloudPathCands) > 0 && parsed.pickCode == "" && parsed.shareCode == "" && parsed.fileID == "" {
+					sigRelPath = parsed.cloudPathCands[0]
+				}
+				sig = SignRedirectParams(secret, parsed.storage, parsed.pickCode, parsed.shareCode, parsed.fileID, sigRelPath)
+			}
+			out = strings.ReplaceAll(out, sigSentinel, url.QueryEscape(sig))
+			return stripControlChars(out)
 		}
 		// 仅填写了 HTTP(S) 基址前缀时直接作为 base 使用
 		lowTpl := strings.ToLower(tpl)
@@ -582,7 +774,11 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	}
 	strmPath = cleanStrmPath
 
-	content := w.BuildRedirectURL(in) + "\n"
+	redirectURL := w.BuildRedirectURL(in)
+	if HasControlChars(redirectURL) {
+		return nil, fmt.Errorf("%w: 生成的 STRM URL 含有非法控制字符", ErrInvalidURLTemplate)
+	}
+	content := redirectURL + "\n"
 	unchanged := false
 
 	if !in.ForceOverwrite {

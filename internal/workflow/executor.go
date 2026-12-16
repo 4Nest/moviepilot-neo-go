@@ -225,6 +225,7 @@ type StepCallback func(action Action, ctx *ActionContext, state *ExecutionState,
 type ExecuteResult struct {
 	Success        bool            `json:"success"`
 	Stopped        bool            `json:"stopped"`
+	Superseded     bool            `json:"-"` // 标记本次运行已被外部 reset 等操作取消取代，禁止写回覆写新状态
 	ErrMsg         string          `json:"errmsg,omitempty"`
 	Err            error           `json:"-"`
 	Context        *ActionContext  `json:"context"`
@@ -236,6 +237,7 @@ type ExecuteOptions struct {
 	Registry         *Registry
 	Deps             *ActionDeps
 	Locker           *RunLocker
+	LockPreAcquired  bool // 调用方已通过 Locker.TryAcquire 原子获取锁时置 true，由调用方负责 Release
 	OnStart          func()
 	StepCallback     StepCallback
 	ProgressCallback func(action Action, completed bool) // 轻量进度回调：无需深拷贝 ActionContext 与 ExecutionState
@@ -245,14 +247,21 @@ type ExecuteOptions struct {
 	Logger           *slog.Logger
 }
 
+type runningExecution struct {
+	token      *CancelToken
+	done       chan struct{}
+	superseded atomic.Bool
+}
+
 // Engine 是面向 L4 / 外部装配层的无状态门面，持有默认注册表、依赖与按 workflow_id 的运行互斥锁。
 type Engine struct {
 	Registry *Registry
 	Deps     *ActionDeps
 	Locker   *RunLocker
 
-	mu     sync.Mutex
-	tokens map[int64]*CancelToken
+	mu      sync.Mutex
+	tokens  map[int64]*CancelToken
+	running map[int64]*runningExecution
 }
 
 // NewEngine 创建工作流执行引擎实例。
@@ -271,6 +280,7 @@ func NewEngine(registry *Registry, deps *ActionDeps) *Engine {
 		Deps:     deps,
 		Locker:   NewRunLocker(),
 		tokens:   make(map[int64]*CancelToken),
+		running:  make(map[int64]*runningExecution),
 	}
 }
 
@@ -281,23 +291,42 @@ func (e *Engine) Execute(ctx context.Context, wf *Workflow, fromBegin bool, cb S
 
 // ExecuteWithHooks 执行指定工作流并在获取运行锁后回调 onStart 以便调用方持久化运行态 'R'。
 func (e *Engine) ExecuteWithHooks(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback) ExecuteResult {
-	return e.executeWithOptions(ctx, wf, fromBegin, onStart, cb, nil)
+	return e.executeWithOptions(ctx, wf, fromBegin, false, onStart, cb, nil)
 }
 
 // ExecuteWithProgressHook 执行指定工作流并通过轻量回调上报节点进度，跳过每节点结束时的整树 JSON 深拷贝。
 func (e *Engine) ExecuteWithProgressHook(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), progressCB func(action Action, completed bool)) ExecuteResult {
-	return e.executeWithOptions(ctx, wf, fromBegin, onStart, nil, progressCB)
+	return e.executeWithOptions(ctx, wf, fromBegin, false, onStart, nil, progressCB)
 }
 
-func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback, progressCB func(action Action, completed bool)) ExecuteResult {
+// ExecuteWithProgressHookPreAcquired 供已通过 Engine.Locker.TryAcquire 原子获取执行权的调用方执行工作流。
+func (e *Engine) ExecuteWithProgressHookPreAcquired(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), progressCB func(action Action, completed bool)) ExecuteResult {
+	return e.executeWithOptions(ctx, wf, fromBegin, true, onStart, nil, progressCB)
+}
+
+func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin, lockPreAcquired bool, onStart func(), cb StepCallback, progressCB func(action Action, completed bool)) ExecuteResult {
 	token := NewCancelToken(ctx)
 	defer token.cancel()
-	var wrappedOnStart func()
+	var (
+		wrappedOnStart func()
+		execHandle     *runningExecution
+	)
 	if wf != nil && wf.ID > 0 {
 		wfID := wf.ID
+		execHandle = &runningExecution{
+			token: token,
+			done:  make(chan struct{}),
+		}
 		wrappedOnStart = func() {
 			e.mu.Lock()
+			if e.tokens == nil {
+				e.tokens = make(map[int64]*CancelToken)
+			}
+			if e.running == nil {
+				e.running = make(map[int64]*runningExecution)
+			}
 			e.tokens[wfID] = token
+			e.running[wfID] = execHandle
 			e.mu.Unlock()
 			if onStart != nil {
 				onStart()
@@ -308,21 +337,30 @@ func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin
 			if e.tokens[wfID] == token {
 				delete(e.tokens, wfID)
 			}
+			if e.running[wfID] == execHandle {
+				delete(e.running, wfID)
+			}
 			e.mu.Unlock()
+			close(execHandle.done)
 		}()
 	} else {
 		wrappedOnStart = onStart
 	}
-	return ExecuteWorkflow(ctx, wf, ExecuteOptions{
+	res := ExecuteWorkflow(ctx, wf, ExecuteOptions{
 		Registry:         e.Registry,
 		Deps:             e.Deps,
 		Locker:           e.Locker,
+		LockPreAcquired:  lockPreAcquired,
 		OnStart:          wrappedOnStart,
 		StepCallback:     cb,
 		ProgressCallback: progressCB,
 		CancelToken:      token,
 		FromBegin:        fromBegin,
 	})
+	if execHandle != nil && execHandle.superseded.Load() {
+		res.Superseded = true
+	}
+	return res
 }
 
 // Stop 主动取消正在运行的指定工作流。
@@ -335,6 +373,33 @@ func (e *Engine) Stop(workflowID int64) bool {
 	}
 	token.Cancel()
 	return true
+}
+
+// StopAndWait 主动取消正在运行的指定工作流、标记其结果已被取代（防止覆写后续 reset），并等待其退出。
+// 返回 wasRunning 表示调用时是否有在途执行，exited 表示该执行是否在 ctx 截止前干净退出。
+func (e *Engine) StopAndWait(ctx context.Context, workflowID int64, supersede bool) (wasRunning bool, exited bool) {
+	e.mu.Lock()
+	h := e.running[workflowID]
+	e.mu.Unlock()
+	if h == nil {
+		return false, true
+	}
+	if supersede {
+		h.superseded.Store(true)
+	}
+	if h.token != nil {
+		h.token.Cancel()
+	}
+	if ctx == nil {
+		<-h.done
+		return true, true
+	}
+	select {
+	case <-h.done:
+		return true, true
+	case <-ctx.Done():
+		return true, false
+	}
 }
 
 // ExecuteWorkflow 执行一次完整 DAG 工作流调度。
@@ -357,7 +422,7 @@ func ExecuteWorkflow(ctx context.Context, wf *Workflow, opts ExecuteOptions) Exe
 	if opts.Logger == nil && opts.Deps != nil {
 		opts.Logger = opts.Deps.Logger
 	}
-	if opts.Locker != nil && wf.ID > 0 {
+	if opts.Locker != nil && wf.ID > 0 && !opts.LockPreAcquired {
 		if !opts.Locker.TryAcquire(wf.ID) {
 			if opts.Logger != nil {
 				opts.Logger.WarnContext(ctx, fmt.Sprintf("工作流[%s]正在运行中，跳过重叠触发", wf.Name),
@@ -473,6 +538,9 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 	maxWorkers := DefaultMaxWorkers
 	if wf.ExecutionConfig != nil && wf.ExecutionConfig.MaxWorkers > 0 {
 		maxWorkers = wf.ExecutionConfig.MaxWorkers
+		if maxWorkers > MaxWorkflowWorkers {
+			maxWorkers = MaxWorkflowWorkers
+		}
 	}
 
 	// 即使 FromBegin == true，也保留既有 execution_state.Incremental 和 ActionCache，
@@ -530,6 +598,7 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 	}
 
 	finishedCount := 0
+	var retryFailedRoots []string
 	for _, id := range order {
 		state := ""
 		if m := nodeMeta[id]; m != nil {
@@ -548,8 +617,52 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 				state = "pending"
 			}
 		}
+		// BUG-161：断点恢复时，历史非 ignore 失败节点不可被静默跳过写 S，重置为 pending 以便修复后真实重跑
+		if !opts.FromBegin && state == "failed" {
+			act := actions[id]
+			fp := act.FailPolicy
+			if fp == "" {
+				fp = dataString(act.Data, "fail_policy")
+			}
+			if NormalizeFailPolicy(fp) != "ignore" {
+				state = "pending"
+				delete(errorsMap, id)
+				if m := nodeMeta[id]; m != nil {
+					m.State = "pending"
+					m.Message = ""
+				}
+				retryFailedRoots = append(retryFailedRoots, id)
+			}
+		}
 		nodeStates[id] = state
-		if state == "success" || state == "failed" || state == "skipped" {
+	}
+	// 将依赖重跑失败节点而被历史跳过的下游节点一并重置为 pending
+	if len(retryFailedRoots) > 0 {
+		visited := make(map[string]struct{}, len(retryFailedRoots))
+		q := append([]string(nil), retryFailedRoots...)
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, fIdx := range outgoing[cur] {
+				nxt := flows[fIdx].Target
+				if _, seen := visited[nxt]; seen {
+					continue
+				}
+				visited[nxt] = struct{}{}
+				if nodeStates[nxt] == "skipped" {
+					nodeStates[nxt] = "pending"
+					if m := nodeMeta[nxt]; m != nil {
+						m.State = "pending"
+						m.Message = ""
+					}
+				}
+				q = append(q, nxt)
+			}
+		}
+	}
+	for _, id := range order {
+		st := nodeStates[id]
+		if st == "success" || st == "failed" || st == "skipped" {
 			finishedCount++
 		}
 	}
@@ -840,6 +953,26 @@ func (e *dagExecutor) run() ExecuteResult {
 func (e *dagExecutor) buildResult() ExecuteResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// BUG-161 终态不变量兜底：只要存在任意非 ignore 策略的失败节点，绝不允许工作流报告成功
+	for _, id := range e.actionOrder {
+		if e.nodeStates[id] == "failed" {
+			act := e.actions[id]
+			if e.getActionFailPolicy(act) != "ignore" {
+				e.hasFailure = true
+				if strings.TrimSpace(e.errMsg) == "" {
+					if msg := strings.TrimSpace(e.errorsMap[id]); msg != "" {
+						e.errMsg = msg
+					} else {
+						label := strings.TrimSpace(act.Name)
+						if label == "" {
+							label = id
+						}
+						e.errMsg = fmt.Sprintf("%s 失败", label)
+					}
+				}
+			}
+		}
+	}
 	ok := e.success && !e.hasFailure && !e.stopped
 	err := e.fatalErr
 	if !ok && err == nil && e.errMsg != "" {
@@ -905,8 +1038,8 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		}
 		if attempt < maxAttempts && !e.cancelToken.IsCancelled() {
 			waitSec := interval * math.Pow(backoff, float64(attempt-1))
-			if waitSec > 0 {
-				if !sleepContext(e.cancelToken.Context(), time.Duration(waitSec*float64(time.Second))) {
+			if waitDur := safeFloatSecondsToDuration(waitSec, MaxRetryIntervalSeconds); waitDur > 0 {
+				if !sleepContext(e.cancelToken.Context(), waitDur) {
 					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: curCtx, Attempts: attempt}
 				}
 			}
@@ -927,37 +1060,67 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 
 	baseCtx := e.cancelToken.Context()
 	var deadline time.Time
-	if timeoutSec > 0 {
-		deadline = time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	timeoutDur := safeSecondsToDuration(timeoutSec, MaxActionTimeoutSeconds)
+	if timeoutDur > 0 {
+		deadline = time.Now().Add(timeoutDur)
 	}
 
 	callOnce := func(cur *ActionContext) ActionResult {
-		callCtx := baseCtx
-		var cancel context.CancelFunc
-		if timeoutSec > 0 {
+		callCtx, cancel := context.WithCancel(baseCtx)
+		if timeoutDur > 0 {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
+				cancel()
 				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("动作执行超时（%d秒）", timeoutSec), Context: cur}
 			}
+			cancel()
 			callCtx, cancel = context.WithTimeout(baseCtx, remaining)
-			defer cancel()
 		}
+		// 每次调用使用独立上下文深拷贝与受 callCtx 门控的 StateAccess，彻底隔离超时迟到 goroutine 的副作用
+		isolatedCtx := cloneViaJSON(cur)
+		if isolatedCtx == nil {
+			isolatedCtx = NewActionContext()
+		}
+		gatedState := e.stateAccess.withCancelGate(callCtx)
 		resCh := make(chan ActionResult, 1)
 		go func() {
 			resCh <- handler.Execute(callCtx, ActionRequest{
 				WorkflowID: e.wf.ID,
 				Action:     action,
-				Context:    cur,
+				Context:    isolatedCtx,
 				Inputs:     inputs,
 				Runtime:    runtimeData,
 				Deps:       e.deps,
-				State:      e.stateAccess,
+				State:      gatedState,
 			})
 		}()
 		select {
 		case res := <-resCh:
+			ctxErr := callCtx.Err()
+			cancel()
+			if ctxErr != nil {
+				if e.cancelToken.IsCancelled() {
+					return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: cur}
+				}
+				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("动作执行超时（%d秒）", timeoutSec), Context: cur}
+			}
 			return res
 		case <-callCtx.Done():
+			cancel()
+			// 短宽限等待遵守 ctx 的 handler 退出，避免刚返回时仍在收尾；若仍阻塞则异步追踪回收迟到结果并记录告警
+			grace := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-resCh:
+				grace.Stop()
+			case <-grace.C:
+				go func(wfID int64, wfName, actID string, log *slog.Logger) {
+					<-resCh
+					if log != nil {
+						log.Warn("工作流动作超时返回后检测到迟到完成，已丢弃结果并阻止状态写回",
+							"wf_id", wfID, "wf_name", wfName, "node_id", actID)
+					}
+				}(e.wf.ID, e.wf.Name, action.ID, e.logger)
+			}
 			if e.cancelToken.IsCancelled() {
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: cur}
 			}
@@ -973,8 +1136,8 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 		if e.cancelToken.IsCancelled() {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: res.Context}
 		}
-		waitDur := time.Duration(loopInterval) * time.Second
-		if timeoutSec > 0 {
+		waitDur := safeSecondsToDuration(loopInterval, MaxLoopIntervalSeconds)
+		if timeoutDur > 0 {
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				return ActionResult{Success: false, Done: true, Message: fmt.Sprintf("动作执行超时（%d秒）", timeoutSec), Context: res.Context}
@@ -990,7 +1153,7 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 		if res.Context == nil {
 			res.Context = ac
 		}
-		if !res.Success && timeoutSec > 0 && time.Now().After(deadline) {
+		if !res.Success && timeoutDur > 0 && time.Now().After(deadline) {
 			return res
 		}
 	}

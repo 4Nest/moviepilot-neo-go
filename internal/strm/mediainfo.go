@@ -295,20 +295,36 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 		VideoRange: "SDR",
 	}
 	idx := 0
+	resolveStreamIdx := func(tr map[string]any) int {
+		if raw := strings.TrimSpace(strField(tr, "StreamOrder")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+				if n >= idx {
+					idx = n + 1
+				}
+				return n
+			}
+		}
+		cur := idx
+		idx++
+		return cur
+	}
 	for _, tr := range doc.Media.Track {
 		tType := strField(tr, "@type")
 		switch tType {
-		case "General":
-			if fmtStr := strings.ToLower(strField(tr, "Format")); fmtStr != "" {
-				info.Container = normalizeContainer(fmtStr, info.Container)
-			}
-			if sz := int64Field(tr, "FileSize"); sz > 0 {
-				info.FileSize = sz
-			}
-			if dur := floatField(tr, "Duration"); dur > 0 {
-				info.RuntimeTicks = int64(dur * 10_000_000)
+		case "General", "Menu":
+			if tType == "General" {
+				if fmtStr := strings.ToLower(strField(tr, "Format")); fmtStr != "" {
+					info.Container = normalizeContainer(fmtStr, info.Container)
+				}
+				if sz := int64Field(tr, "FileSize"); sz > 0 {
+					info.FileSize = sz
+				}
+				if dur := floatField(tr, "Duration"); dur > 0 {
+					info.RuntimeTicks = int64(dur * 10_000_000)
+				}
 			}
 		case "Video":
+			sIdx := resolveStreamIdx(tr)
 			vr, dvp, dvProfileNum := detectMediaInfoHDR(tr)
 			info.VideoRange = vr
 			if dvp != "" {
@@ -316,7 +332,7 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 			}
 			codec := normalizeCodec(strField(tr, "Format"))
 			stream := domain.MediaStream{
-				Index:          idx,
+				Index:          sIdx,
 				Type:           "Video",
 				Codec:          codec,
 				Width:          int(int64Field(tr, "Width")),
@@ -330,10 +346,10 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 				IsDefault:      strings.EqualFold(strField(tr, "Default"), "Yes"),
 			}
 			info.Streams = append(info.Streams, stream)
-			idx++
 		case "Audio":
+			sIdx := resolveStreamIdx(tr)
 			stream := domain.MediaStream{
-				Index:      idx,
+				Index:      sIdx,
 				Type:       "Audio",
 				Codec:      normalizeCodec(strField(tr, "Format")),
 				Language:   strField(tr, "Language"),
@@ -344,10 +360,10 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 				IsDefault:  strings.EqualFold(strField(tr, "Default"), "Yes"),
 			}
 			info.Streams = append(info.Streams, stream)
-			idx++
 		case "Text":
+			sIdx := resolveStreamIdx(tr)
 			stream := domain.MediaStream{
-				Index:     idx,
+				Index:     sIdx,
 				Type:      "Subtitle",
 				Codec:     normalizeCodec(strField(tr, "Format")),
 				Language:  strField(tr, "Language"),
@@ -356,7 +372,9 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 				IsForced:  strings.EqualFold(strField(tr, "Forced"), "Yes"),
 			}
 			info.Streams = append(info.Streams, stream)
-			idx++
+		default:
+			// BUG-142：保留容器中 Other/Data/Image 等非主媒体流的原始编号递增，确保与 FFprobe stream.index 一致
+			_ = resolveStreamIdx(tr)
 		}
 	}
 	return info, nil

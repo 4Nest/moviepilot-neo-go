@@ -78,8 +78,16 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		if s := firstNonEmptyMapStr(rawMap, "audit_12libs_cron"); s != "" {
 			cfg.Audit12LibsCron = s
 		}
-		if sp := parseStringSliceAny(rawMap["staging_prefixes"]); len(sp) > 0 {
+		explicitEmptyStaging := false
+		if rawStaging, exists := rawMap["staging_prefixes"]; exists && rawStaging != nil {
+			sp := parseStringSliceAny(rawStaging)
+			if sp == nil {
+				sp = []string{}
+			}
 			cfg.StagingPrefixes = sp
+			if len(sp) == 0 {
+				explicitEmptyStaging = true
+			}
 		}
 		if v, exists := rawMap["multi_playback"]; exists {
 			if b, ok := coerceFlexBool(v); ok {
@@ -97,8 +105,8 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 				cfg.MultiPlaybackDeleteDelay = n
 			}
 		}
-		// 始终确保多端播放临时目录处于中转屏蔽前缀中，严禁生成 STRM 污染媒体库
-		if cfg.MultiPlaybackTempDir != "" {
+		// 仅当用户未显式清空 staging_prefixes 时，确保多端播放临时目录处于中转屏蔽前缀中
+		if cfg.MultiPlaybackTempDir != "" && !explicitEmptyStaging {
 			hasTemp := false
 			for _, p := range cfg.StagingPrefixes {
 				if strings.EqualFold(normalizeCloudDir(p), normalizeCloudDir(cfg.MultiPlaybackTempDir)) {
@@ -348,7 +356,7 @@ func toIntAnyLocal(v any) int {
 func parseStringSliceAny(v any) []string {
 	switch x := v.(type) {
 	case []string:
-		var out []string
+		out := make([]string, 0, len(x))
 		for _, s := range x {
 			if t := strings.TrimSpace(s); t != "" {
 				out = append(out, t)
@@ -356,7 +364,7 @@ func parseStringSliceAny(v any) []string {
 		}
 		return out
 	case []any:
-		var out []string
+		out := make([]string, 0, len(x))
 		for _, it := range x {
 			if s, ok := it.(string); ok {
 				if t := strings.TrimSpace(s); t != "" {
@@ -366,7 +374,7 @@ func parseStringSliceAny(v any) []string {
 		}
 		return out
 	case string:
-		var out []string
+		out := make([]string, 0)
 		for _, part := range strings.Split(x, ",") {
 			if t := strings.TrimSpace(part); t != "" {
 				out = append(out, t)

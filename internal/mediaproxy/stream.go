@@ -83,7 +83,11 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 				fallbackErr = err.Error()
 			}
 		} else if meta != nil && !meta.IsLiveTV && isStrmPath(meta.Path) {
-			if rec, mi := p.resolveStrmAndMediaInfo(r.Context(), meta.Path); rec != nil {
+			metaMSID := NormalizeMediaSourceID(meta.MediaSourceID)
+			// 显式指定了 MediaSourceId 且与上游返回版本不一致时，禁止串播其他版本
+			if reqMSID != "" && metaMSID != "" && metaMSID != reqMSID {
+				fallbackErr = fmt.Sprintf("media_source_id mismatch: meta=%q req=%q", metaMSID, reqMSID)
+			} else if rec, mi := p.resolveStrmAndMediaInfo(r.Context(), meta.Path); rec != nil {
 				storageSlug = rec.StorageSlug
 				pickCode = rec.PickCode
 				shareCode = rec.ShareCode

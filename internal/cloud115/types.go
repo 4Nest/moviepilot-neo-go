@@ -280,6 +280,12 @@ type CloudTreeStore interface {
 	SetCursor(ctx context.Context, storageSlug string, cursor int64) error
 }
 
+// TreeSubtreeStore 是可选的目录树子树级联接口：在目录删除、重命名或移动时级联清理/重写所有后代路径。
+type TreeSubtreeStore interface {
+	DeleteSubtree(ctx context.Context, storageSlug, dirPath string) error
+	RenamePathPrefix(ctx context.Context, storageSlug, oldPrefix, newPrefix string) error
+}
+
 // OfflineTaskRecord 对应数据库 offline_task_track 表。
 type OfflineTaskRecord struct {
 	StorageSlug   string    `json:"storage_slug"`
@@ -411,6 +417,57 @@ func (s *MemoryTreeStore) UpsertNode(_ context.Context, node CloudTreeNode) erro
 func (s *MemoryTreeStore) DeleteNode(_ context.Context, storageSlug, remoteFileID string) error {
 	s.mu.Lock()
 	delete(s.byID, treeNodeKey(storageSlug, remoteFileID))
+	s.mu.Unlock()
+	return nil
+}
+
+// DeleteSubtree 级联删除指定目录及其全部后代缓存节点（实现 TreeSubtreeStore）。
+func (s *MemoryTreeStore) DeleteSubtree(_ context.Context, storageSlug, dirPath string) error {
+	dirPrefix := normalizeCloudPath(dirPath, true)
+	if dirPrefix == "/" {
+		return nil
+	}
+	dirNoSlash := strings.TrimSuffix(dirPrefix, "/")
+	s.mu.Lock()
+	for k, n := range s.byID {
+		if n.StorageSlug != storageSlug {
+			continue
+		}
+		if n.CloudPath == dirPrefix || n.CloudPath == dirNoSlash || strings.HasPrefix(n.CloudPath, dirPrefix) {
+			delete(s.byID, k)
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// RenamePathPrefix 级联迁移指定目录及其全部后代缓存节点的路径前缀（实现 TreeSubtreeStore）。
+func (s *MemoryTreeStore) RenamePathPrefix(_ context.Context, storageSlug, oldPrefix, newPrefix string) error {
+	oldDir := normalizeCloudPath(oldPrefix, true)
+	newDir := normalizeCloudPath(newPrefix, true)
+	if oldDir == "/" || newDir == "/" || oldDir == newDir {
+		return nil
+	}
+	oldNoSlash := strings.TrimSuffix(oldDir, "/")
+	now := time.Now()
+	s.mu.Lock()
+	for k, n := range s.byID {
+		if n.StorageSlug != storageSlug {
+			continue
+		}
+		if n.CloudPath == oldDir || n.CloudPath == oldNoSlash {
+			n.CloudPath = normalizeCloudPath(newDir, n.IsDir)
+			n.UpdatedAt = now
+			s.byID[k] = n
+			continue
+		}
+		if strings.HasPrefix(n.CloudPath, oldDir) {
+			rest := strings.TrimPrefix(n.CloudPath, oldDir)
+			n.CloudPath = normalizeCloudPath(newDir+rest, n.IsDir)
+			n.UpdatedAt = now
+			s.byID[k] = n
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }

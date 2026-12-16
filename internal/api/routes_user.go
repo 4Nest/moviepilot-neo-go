@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
@@ -77,42 +78,77 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 		}
 		emailPtr = &trimmedEmail
 	}
-	if v, ok := rawMap["avatar"].(string); ok {
-		avatarPtr = &v
+	if rawAvatar, exists := rawMap["avatar"]; exists && rawAvatar != nil {
+		v, ok := rawAvatar.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "avatar 字段必须为字符串类型")
+			return
+		}
+		trimmedAvatar := strings.TrimSpace(v)
+		if err := validateUserAvatarURI(trimmedAvatar); err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		avatarPtr = &trimmedAvatar
 	}
-	if pwd, ok := rawMap["password"].(string); ok && pwd != "" {
-		curPwd, _ := rawMap["current_password"].(string)
-		if !auth.VerifyPassword(curPwd, p.User.HashedPassword) {
-			if s.deps.Logs != nil {
-				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户修改密码失败：当前密码错误",
-					"username", p.User.Name,
-					"client_ip", clientIPFromRequest(r),
-					"reason", "invalid_current_password",
-				)
+	var curPwd string
+	if rawCurPwd, exists := rawMap["current_password"]; exists && rawCurPwd != nil {
+		v, ok := rawCurPwd.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "current_password 字段必须为字符串类型")
+			return
+		}
+		curPwd = v
+	}
+	if rawPwd, exists := rawMap["password"]; exists && rawPwd != nil {
+		pwd, ok := rawPwd.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "password 字段必须为字符串类型")
+			return
+		}
+		if pwd != "" {
+			if !auth.VerifyPassword(curPwd, p.User.HashedPassword) {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "用户修改密码失败：当前密码错误",
+						"username", p.User.Name,
+						"client_ip", clientIPFromRequest(r),
+						"reason", "invalid_current_password",
+					)
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前登录密码错误"})
+				return
 			}
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前登录密码错误"})
-			return
+			if err := auth.ValidatePasswordStrength(pwd); err != nil {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			hashed, err := auth.HashPassword(pwd)
+			if err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "密码哈希生成失败")
+				return
+			}
+			hashedPwdPtr = &hashed
+			passwordChanged = true
 		}
-		if err := auth.ValidatePasswordStrength(pwd); err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
-			return
-		}
-		hashed, err := auth.HashPassword(pwd)
-		if err != nil {
-			writeDetailError(w, http.StatusInternalServerError, "密码哈希生成失败")
-			return
-		}
-		hashedPwdPtr = &hashed
-		passwordChanged = true
 	}
 
-	if st, ok := rawMap["settings"].(map[string]any); ok {
+	if rawSettings, exists := rawMap["settings"]; exists && rawSettings != nil {
+		st, ok := rawSettings.(map[string]any)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "settings 字段必须为 JSON 对象类型")
+			return
+		}
 		nextSettings = make(map[string]any, len(st)+1)
 		for k, v := range st {
 			nextSettings[k] = v
 		}
 	}
-	if nick, ok := rawMap["nickname"].(string); ok {
+	if rawNick, exists := rawMap["nickname"]; exists && rawNick != nil {
+		nick, ok := rawNick.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "nickname 字段必须为字符串类型")
+			return
+		}
 		if nextSettings == nil {
 			nextSettings = make(map[string]any, len(p.User.Settings)+1)
 			for k, v := range p.User.Settings {
@@ -135,6 +171,7 @@ func (s *Server) handleUpdateCurrentUser(w http.ResponseWriter, r *http.Request)
 	}
 	if passwordChanged {
 		s.deps.Auth.RevokeUserTokens(ctx, p.User.ID, p.User.Name)
+		s.deps.Auth.ClearResourceCookie(r, w)
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "用户密码修改成功，已吊销旧会话令牌",
 				"username", p.User.Name,
@@ -182,6 +219,75 @@ func isValidUserEmail(trimmedEmail string) bool {
 		return false
 	}
 	return true
+}
+
+func validateUserAvatarURI(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("avatar 地址包含非法控制字符")
+		}
+	}
+	// 1. 允许站内相对路径（如 /assets/avatar.png），禁止协议相对 // 与目录穿越 ..
+	if strings.HasPrefix(raw, "/") {
+		if strings.HasPrefix(raw, "//") || strings.Contains(raw, "..") || strings.ContainsAny(raw, `\ `) || len(raw) > 1024 {
+			return errors.New("无效的站内头像路径")
+		}
+		return nil
+	}
+	// 2. 允许合规图片 data URI（强制校验 base64、2MB 上限与图片魔数，严禁 SVG/HTML）
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "data:") {
+		commaIdx := strings.IndexByte(raw, ',')
+		if commaIdx <= 5 {
+			return errors.New("无效的头像 data URI 格式")
+		}
+		header := strings.ToLower(strings.TrimSpace(raw[5:commaIdx]))
+		var declaredMime string
+		switch header {
+		case "image/png;base64":
+			declaredMime = "image/png"
+		case "image/jpeg;base64", "image/jpg;base64":
+			declaredMime = "image/jpeg"
+		case "image/gif;base64":
+			declaredMime = "image/gif"
+		case "image/webp;base64":
+			declaredMime = "image/webp"
+		default:
+			return errors.New("不支持的头像图片格式（仅支持 png/jpeg/gif/webp）")
+		}
+		b64Payload := raw[commaIdx+1:]
+		if len(b64Payload) == 0 || base64.StdEncoding.DecodedLen(len(b64Payload)) > maxAvatarBytes+4 {
+			return errors.New("头像图片数据大小超出 2MB 上限")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64Payload)
+		if err != nil || len(decoded) == 0 {
+			return errors.New("头像图片 Base64 数据无效")
+		}
+		if len(decoded) > maxAvatarBytes {
+			return errors.New("头像图片大小不能超过 2MB")
+		}
+		detected := http.DetectContentType(decoded)
+		if detected != declaredMime {
+			return errors.New("头像图片内容与声明的 MIME 类型不匹配")
+		}
+		return nil
+	}
+	// 3. 仅允许 http:// 或 https:// 绝对 URL
+	if len(raw) > 2048 {
+		return errors.New("avatar URL 长度超出上限")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return errors.New("无效的头像 URL")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return errors.New("avatar 仅允许站内路径、http(s) 图片 URL 或合法图片 data URI")
+	}
+	return nil
 }
 
 func isMaxBytesExceededErr(err error) bool {
@@ -264,7 +370,7 @@ func (s *Server) handleSetUserConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
 	key := strings.TrimSpace(r.PathValue("key"))
-	if key == "__password_updated_at__" {
+	if key == "__password_updated_at__" || key == auth.LastTOTPCounterConfigKey {
 		writeDetailError(w, http.StatusForbidden, "禁止覆写内部安全键")
 		return
 	}

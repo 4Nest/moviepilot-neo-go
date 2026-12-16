@@ -27,14 +27,18 @@ const (
 	maxBackupVersions  = 2
 )
 
+// ErrPluginInstallInProgress 标识目标插件已有正在进行的安装或升级操作（对应 HTTP 409）。
+var ErrPluginInstallInProgress = errors.New("该插件正在安装或升级中，请勿重复提交")
+
 // RegistrySource 表示用户在 PluginRegistries 中配置的单个去中心化插件源。
 type RegistrySource struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Builtin   bool   `json:"builtin,omitempty"`
-	Enabled   bool   `json:"enabled"`
-	PublicKey string `json:"public_key,omitempty"` // 仅内置 official 或由官方 verified_publishers 动态匹配
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	URL             string `json:"url"`
+	Builtin         bool   `json:"builtin,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	EnabledOverride *bool  `json:"-"` // 显式区分未提供（默认 true）与显式 enabled=false
+	PublicKey       string `json:"public_key,omitempty"` // 仅内置 official 或由官方 verified_publishers 动态匹配
 }
 
 // CatalogPluginItem 是聚合后的插件目录项（带信任等级、经代理拉取标注、核心版本兼容性与可升级状态）。
@@ -179,21 +183,21 @@ func (m *Manager) ListRegistries(ctx context.Context) ([]RegistrySource, string,
 	return out, proxy, nil
 }
 
-// AddRegistry 添加或更新一个自定义插件源。
-func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*RegistrySource, error) {
+// ValidateRegistrySource 校验并归一化单个自定义插件源配置（不写存储）。
+func (m *Manager) ValidateRegistrySource(ctx context.Context, src RegistrySource) (RegistrySource, error) {
 	src.ID = strings.TrimSpace(src.ID)
 	src.Name = strings.TrimSpace(src.Name)
 	src.URL = strings.TrimSpace(src.URL)
 	if src.URL == "" {
-		return nil, errors.New("插件源 URL 不能为空")
+		return RegistrySource{}, errors.New("插件源 URL 不能为空")
 	}
 	parsed, err := url.Parse(src.URL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("无效的插件源 URL: %q", src.URL)
+		return RegistrySource{}, fmt.Errorf("无效的插件源 URL: %q", src.URL)
 	}
 	if m.shouldEnforceExternalSSRF() {
 		if err := validateExternalFetchURL(ctx, src.URL); err != nil {
-			return nil, fmt.Errorf("插件源 URL 未通过安全校验: %w", err)
+			return RegistrySource{}, fmt.Errorf("插件源 URL 未通过安全校验: %w", err)
 		}
 	}
 	if src.ID == "" {
@@ -205,31 +209,116 @@ func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*Registr
 		src.ID = sanitizeRegistryID(base)
 	}
 	if src.ID == officialRegistryID {
-		return nil, errors.New("不允许覆盖内置官方插件源 ID 'official'")
+		return RegistrySource{}, errors.New("不允许覆盖内置官方插件源 ID 'official'")
 	}
 	if src.Name == "" {
 		src.Name = src.ID
 	}
 	src.Builtin = false
-	src.Enabled = true
+	if src.EnabledOverride != nil {
+		src.Enabled = *src.EnabledOverride
+	} else {
+		src.Enabled = true
+	}
+	src.EnabledOverride = nil
+	return src, nil
+}
 
+// ValidateDownloadProxy 校验并归一化 GitHub 下载加速代理前缀（不写存储）。
+func (m *Manager) ValidateDownloadProxy(ctx context.Context, proxyPrefix string) (string, error) {
+	clean := strings.TrimSpace(proxyPrefix)
+	if clean == "" {
+		return "", nil
+	}
+	u, err := url.Parse(clean)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("无效的下载加速代理前缀: %q", clean)
+	}
+	if m.shouldEnforceExternalSSRF() {
+		if err := validateExternalFetchURL(ctx, clean); err != nil {
+			return "", fmt.Errorf("下载加速代理地址未通过安全校验: %w", err)
+		}
+	}
+	if !strings.HasSuffix(clean, "/") {
+		clean += "/"
+	}
+	return clean, nil
+}
+
+// AddRegistry 添加或更新一个自定义插件源。
+func (m *Manager) AddRegistry(ctx context.Context, src RegistrySource) (*RegistrySource, error) {
+	validated, err := m.ValidateRegistrySource(ctx, src)
+	if err != nil {
+		return nil, err
+	}
 	var saved []RegistrySource
 	_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &saved)
 	updated := false
 	for i := range saved {
-		if saved[i].ID == src.ID {
-			saved[i] = src
+		if saved[i].ID == validated.ID {
+			saved[i] = validated
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		saved = append(saved, src)
+		saved = append(saved, validated)
 	}
 	if err := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, saved); err != nil {
 		return nil, err
 	}
-	return &src, nil
+	return &validated, nil
+}
+
+// SaveRegistryAndProxy 原子校验插件源与下载加速代理后统一持久化，任一校验失败均不产生部分落库。
+func (m *Manager) SaveRegistryAndProxy(ctx context.Context, src *RegistrySource, downloadProxy *string) (*RegistrySource, error) {
+	var (
+		validatedSrc   *RegistrySource
+		validatedProxy string
+	)
+	if src != nil {
+		v, err := m.ValidateRegistrySource(ctx, *src)
+		if err != nil {
+			return nil, err
+		}
+		validatedSrc = &v
+	}
+	if downloadProxy != nil {
+		p, err := m.ValidateDownloadProxy(ctx, *downloadProxy)
+		if err != nil {
+			return nil, err
+		}
+		validatedProxy = p
+	}
+	var prevSaved []RegistrySource
+	if validatedSrc != nil {
+		_, _ = m.getSystemConfigJSON(ctx, sysCfgPluginRegistries, &prevSaved)
+		nextSaved := make([]RegistrySource, len(prevSaved))
+		copy(nextSaved, prevSaved)
+		updated := false
+		for i := range nextSaved {
+			if nextSaved[i].ID == validatedSrc.ID {
+				nextSaved[i] = *validatedSrc
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			nextSaved = append(nextSaved, *validatedSrc)
+		}
+		if err := m.setSystemConfigValue(ctx, sysCfgPluginRegistries, nextSaved); err != nil {
+			return nil, err
+		}
+	}
+	if downloadProxy != nil {
+		if err := m.setSystemConfigValue(ctx, sysCfgPluginDownloadProxy, validatedProxy); err != nil {
+			if validatedSrc != nil {
+				_ = m.setSystemConfigValue(ctx, sysCfgPluginRegistries, prevSaved)
+			}
+			return nil, err
+		}
+	}
+	return validatedSrc, nil
 }
 
 // RemoveRegistry 删除一个自定义插件源（内置官方源不可删除）。
@@ -269,20 +358,9 @@ func (m *Manager) GetDownloadProxy(ctx context.Context) string {
 
 // SetDownloadProxy 设置或清空 GitHub 下载加速前缀。
 func (m *Manager) SetDownloadProxy(ctx context.Context, proxyPrefix string) error {
-	clean := strings.TrimSpace(proxyPrefix)
-	if clean != "" {
-		u, err := url.Parse(clean)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("无效的下载加速代理前缀: %q", clean)
-		}
-		if m.shouldEnforceExternalSSRF() {
-			if err := validateExternalFetchURL(ctx, clean); err != nil {
-				return fmt.Errorf("下载加速代理地址未通过安全校验: %w", err)
-			}
-		}
-		if !strings.HasSuffix(clean, "/") {
-			clean += "/"
-		}
+	clean, err := m.ValidateDownloadProxy(ctx, proxyPrefix)
+	if err != nil {
+		return err
 	}
 	return m.setSystemConfigValue(ctx, sysCfgPluginDownloadProxy, clean)
 }
@@ -558,7 +636,19 @@ func (m *Manager) FetchCatalog(ctx context.Context) (*CatalogResponse, error) {
 			instVer := ""
 			if hasInst {
 				instVer = inst.Version
-				if cmp, cErr := pluginsdk.CompareSemver(rp.Version, inst.Version); cErr == nil && cmp > 0 {
+				cmp, cErr := pluginsdk.CompareSemver(rp.Version, inst.Version)
+				if cErr != nil {
+					m.logHost("WARN", "plugin:"+rp.ID, "插件版本号 SemVer 解析或比较失败，无法判定升级状态", map[string]any{
+						"registry_id":       src.ID,
+						"remote_version":    rp.Version,
+						"installed_version": inst.Version,
+						"error":             cErr.Error(),
+					})
+					if compat {
+						compat = false
+						compatReason = fmt.Sprintf("版本号非法无法比较: %v", cErr)
+					}
+				} else if cmp > 0 {
 					upgradable = true
 				}
 			}
@@ -586,6 +676,9 @@ func (m *Manager) FetchCatalog(ctx context.Context) (*CatalogResponse, error) {
 func checkRegistryPluginCompat(rp pluginsdk.RegistryPlugin, coreVersion string) (bool, string) {
 	if rp.APIVersion != pluginsdk.CurrentAPIVersion {
 		return false, fmt.Sprintf("不支持的 api_version: %d（仅支持 %d）", rp.APIVersion, pluginsdk.CurrentAPIVersion)
+	}
+	if _, err := pluginsdk.ParseSemver(rp.Version); err != nil {
+		return false, fmt.Sprintf("插件版本号不是合法 SemVer (%q): %v", rp.Version, err)
 	}
 	rt := strings.ToLower(strings.TrimSpace(rp.Runtime))
 	if rt != "" && rt != pluginsdk.RuntimeBinary {
@@ -759,6 +852,13 @@ func (m *Manager) resolveRegistryPlugin(ctx context.Context, registryID, pluginI
 // 权限确认完整覆盖 -> 按 GOOS/GOARCH 下载 -> sha256 校验 -> 安全解压 -> manifest 一致性复核 ->
 // ELF/Mach-O 架构头校验 -> 停旧版并备份最近 2 版 -> 原子替换 -> 握手启动（失败自动回滚）-> 写入授权快照。
 func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetail, error) {
+	if pid := strings.TrimSpace(req.PluginID); pid != "" {
+		flightKey, ok := m.tryAcquireInstallFlight(pid)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrPluginInstallInProgress, pid)
+		}
+		defer m.releaseInstallFlight(flightKey)
+	}
 	platformKey, err := CurrentPlatformKey()
 	if err != nil {
 		return nil, err
@@ -805,7 +905,7 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (*PluginDetai
 		InstalledAt:     time.Now().UTC().Format(time.RFC3339),
 		InstalledBy:     nonEmptyStr(req.Actor, m.cfg.Superuser),
 	}
-	return m.installExtractedArchive(ctx, tmpArchive, art.URL, rp.ID, rp.Version, req.ConfirmedPermissions, meta)
+	return m.installExtractedArchive(ctx, tmpArchive, art.URL, rp.ID, rp.Version, req.ConfirmedPermissions, meta, true)
 }
 
 // InstallFromArchive 从本地上传的 .tar.gz / .zip 归档安装插件（信任等级固定为 community）。
@@ -819,7 +919,7 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath, origFilen
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 		InstalledBy: nonEmptyStr(actor, m.cfg.Superuser),
 	}
-	return m.installExtractedArchive(ctx, archivePath, origFilename, "", "", confirmedPerms, meta)
+	return m.installExtractedArchive(ctx, archivePath, origFilename, "", "", confirmedPerms, meta, false)
 }
 
 func (m *Manager) downloadArtifactToTemp(ctx context.Context, primaryURL, fallbackURL string) (string, error) {
@@ -881,6 +981,7 @@ func (m *Manager) installExtractedArchive(
 	expectedID, expectedVersion string,
 	confirmedPerms []string,
 	meta InstalledPluginMeta,
+	flightPreAcquired bool,
 ) (*PluginDetail, error) {
 	if strings.TrimSpace(m.cfg.PluginsDir) == "" {
 		return nil, errors.New("未配置 PluginsDir，无法安装插件")
@@ -936,7 +1037,14 @@ func (m *Manager) installExtractedArchive(
 		meta.Publisher = manifest.Author
 	}
 
-	// 2. 每插件互斥锁：防止两个管理员标签页并发安装/升级同一插件
+	// 2. 单飞与每插件互斥锁：防止并发安装/升级同一插件发生竞态覆写
+	if !flightPreAcquired {
+		flightKey, ok := m.tryAcquireInstallFlight(manifest.ID)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrPluginInstallInProgress, manifest.ID)
+		}
+		defer m.releaseInstallFlight(flightKey)
+	}
 	lock := m.pluginInstallLock(manifest.ID)
 	lock.Lock()
 	defer lock.Unlock()

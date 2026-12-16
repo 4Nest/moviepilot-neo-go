@@ -68,10 +68,13 @@ func NewSiteHealthSentinel(events domain.EventPublisher) *SiteHealthSentinel {
 	}
 }
 
-// Configure 热更新熔断开关、失败阈值与冷却时长。
+// Configure 热更新熔断开关、失败阈值与冷却时长；切换启停状态或禁用时重置历史失败计数与告警标记。
 func (s *SiteHealthSentinel) Configure(enabled bool, threshold int, cooldown time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.enabled != enabled || !enabled {
+		s.states = make(map[string]*siteHealthState)
+	}
 	s.enabled = enabled
 	if threshold >= 1 {
 		s.threshold = threshold
@@ -117,6 +120,10 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 	now := s.nowFunc()
 
 	s.mu.Lock()
+	if !s.enabled {
+		s.mu.Unlock()
+		return false
+	}
 	st := s.states[norm]
 	if st == nil {
 		st = &siteHealthState{}
@@ -133,11 +140,9 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 		st.authFailed = true
 	}
 
-	if s.enabled && (authFailed || st.consecutiveFails >= s.threshold) {
+	if authFailed || st.consecutiveFails >= s.threshold {
 		until := now.Add(s.cooldown)
 		st.circuitUntil = &until
-	} else if !s.enabled {
-		st.circuitUntil = nil
 	}
 
 	shouldAlert := authFailed || st.consecutiveFails >= s.threshold

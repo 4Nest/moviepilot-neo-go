@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,7 +83,12 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 			sampleInput.PickCode = "ea1b2c3d4e5f"
 		}
 		if qTpl, hasParam := r.URL.Query()["template"]; hasParam {
-			tpl := strings.TrimSpace(qTpl[0])
+			rawTpl := qTpl[0]
+			if err := strm.ValidateURLTemplate(rawTpl, s.deps.StrmWriter.HasSigningSecret()); err != nil {
+				writeDetailError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			tpl := strings.TrimSpace(rawTpl)
 			effBase := ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, tpl, s.deps.DefaultRedirectBaseURL)
 			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, sampleInput)
 		} else {
@@ -113,7 +120,7 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 	}
 	var req struct {
 		CustomMappings  []strm.SyncMapping `json:"custom_mappings"`
-		StagingPrefixes []string           `json:"staging_prefixes"`
+		StagingPrefixes *[]string          `json:"staging_prefixes"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数无效")
@@ -133,8 +140,15 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 	}
 	rtCfg := s.currentStrmRuntimeConfig(r)
 	effectiveStaging := rtCfg.StagingPrefixes
-	if len(req.StagingPrefixes) > 0 {
-		effectiveStaging = req.StagingPrefixes
+	var cleanStaging []string
+	if req.StagingPrefixes != nil {
+		cleanStaging = make([]string, 0, len(*req.StagingPrefixes))
+		for _, sp := range *req.StagingPrefixes {
+			if t := strings.TrimSpace(sp); t != "" {
+				cleanStaging = append(cleanStaging, t)
+			}
+		}
+		effectiveStaging = cleanStaging
 	}
 	cleanCustom := make([]strm.SyncMapping, 0, len(req.CustomMappings))
 	for i, m := range req.CustomMappings {
@@ -163,9 +177,14 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		if name == "" {
 			name = cDir
 		}
-		slug := NormalizeCloudStorageSlug(m.StorageSlug)
-		if slug == "" {
-			slug = "u115"
+		rawSlug := strings.TrimSpace(m.StorageSlug)
+		slug := "u115"
+		if rawSlug != "" {
+			slug = NormalizeCloudStorageSlug(rawSlug)
+			if !IsSupportedCloudStorage(slug) {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+				return
+			}
 		}
 		id := strings.TrimSpace(m.ID)
 		if id == "" {
@@ -183,8 +202,8 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		})
 	}
 	merged["custom_mappings"] = cleanCustom
-	if len(req.StagingPrefixes) > 0 {
-		merged["staging_prefixes"] = req.StagingPrefixes
+	if req.StagingPrefixes != nil {
+		merged["staging_prefixes"] = cleanStaging
 	}
 	if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "保存 STRM 映射失败")
@@ -213,14 +232,24 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		Mode        string `json:"mode"` // incremental | overwrite | sync_clean
 		Sync        bool   `json:"sync"` // 可选同步执行（单测/小目录）
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 生成请求参数无效: %v", err))
+		return
+	}
 
 	rtCfg := s.currentStrmRuntimeConfig(r)
-	mode := strm.GenerateMode(strings.ToLower(strings.TrimSpace(req.Mode)))
-	switch mode {
-	case strm.GenerateModeIncremental, strm.GenerateModeOverwrite, strm.GenerateModeSyncClean:
-	default:
+	rawMode := strings.ToLower(strings.TrimSpace(req.Mode))
+	mode := strm.GenerateModeIncremental
+	switch strm.GenerateMode(rawMode) {
+	case "", strm.GenerateModeIncremental:
 		mode = strm.GenerateModeIncremental
+	case strm.GenerateModeOverwrite:
+		mode = strm.GenerateModeOverwrite
+	case strm.GenerateModeSyncClean:
+		mode = strm.GenerateModeSyncClean
+	default:
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 STRM 生成模式: %s（仅支持 incremental / overwrite / sync_clean）", req.Mode))
+		return
 	}
 
 	var targets []strm.SyncMapping
@@ -241,9 +270,14 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		if strmDir == "" {
 			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
 		}
-		slug := NormalizeCloudStorageSlug(req.StorageSlug)
-		if slug == "" {
-			slug = "u115"
+		rawSlug := strings.TrimSpace(req.StorageSlug)
+		slug := "u115"
+		if rawSlug != "" {
+			slug = NormalizeCloudStorageSlug(rawSlug)
+			if !IsSupportedCloudStorage(slug) {
+				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+				return
+			}
 		}
 		targets = []strm.SyncMapping{{
 			ID:          "adhoc",
@@ -286,6 +320,7 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 
 	genReq := strm.GenerateRequest{
 		Mappings:        targets,
+		AllMappings:     rtCfg.EffectiveMappings,
 		Mode:            mode,
 		StagingPrefixes: rtCfg.StagingPrefixes,
 	}
@@ -338,7 +373,16 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 		StrmURLTemplate *string `json:"strm_url_template"`
 		SaveTemplate    bool    `json:"save_template"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 模板转换参数无效: %v", err))
+		return
+	}
+	if req.StrmURLTemplate != nil {
+		if err := strm.ValidateURLTemplate(*req.StrmURLTemplate, s.deps.StrmWriter.HasSigningSecret()); err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	ctx := r.Context()
 
 	if req.SaveTemplate && req.StrmURLTemplate != nil && s.deps.DB != nil {

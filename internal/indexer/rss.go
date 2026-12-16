@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +22,9 @@ import (
 
 const maxRSSBodyBytes = 8 * 1024 * 1024
 
+// ErrRSSBodyTooLarge 表示站点 RSS 响应体超过 8MiB 上限，禁止静默截断。
+var ErrRSSBodyTooLarge = errors.New("RSS 响应体超过 8MiB 上限")
+
 type rssConditionalEntry struct {
 	etag         string
 	lastModified string
@@ -30,6 +35,32 @@ var (
 	rssCondMu    sync.RWMutex
 	rssCondCache = make(map[string]rssConditionalEntry)
 )
+
+func rssConditionalCacheKey(site *ResolvedSite, rssURL, ua string) string {
+	cookieSum := sha256.Sum256([]byte(strings.TrimSpace(site.Runtime.Cookie)))
+	raw := fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		site.Runtime.ID,
+		strings.TrimSpace(site.Runtime.Name),
+		strings.ToLower(strings.TrimSpace(site.Runtime.Domain)),
+		strings.TrimSpace(site.Runtime.URL),
+		rssURL,
+		ua,
+		hex.EncodeToString(cookieSum[:]),
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func cloneTorrentItems(src []domain.TorrentInfo) []domain.TorrentInfo {
+	cp := make([]domain.TorrentInfo, len(src))
+	copy(cp, src)
+	for i := range cp {
+		if len(cp[i].Labels) > 0 {
+			cp[i].Labels = append([]string(nil), cp[i].Labels...)
+		}
+	}
+	return cp
+}
 
 // FetchSiteRSS 拉取并解析单个站点的 RSS/Atom 订阅源（自动携带站点 Cookie/UA/Referer，防御 HTML 登录页误解析）。
 func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) ([]domain.TorrentInfo, error) {
@@ -70,9 +101,10 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	if ref := strings.TrimSpace(site.Runtime.URL); ref != "" {
 		req.Header.Set("Referer", ref)
 	}
-	// 条件请求（ETag / Last-Modified）：服务端返回 304 Not Modified 时零解析直接复用缓存，消除无新种时的全量 XML/词法解析
+	// 条件请求（ETag / Last-Modified）：缓存键严格绑定 SiteID/Name/Domain/URL/Cookie 摘要/UA，严禁跨站点复用条目与凭据
+	condKey := rssConditionalCacheKey(site, rssURL, ua)
 	rssCondMu.RLock()
-	condEnt, hasCond := rssCondCache[rssURL]
+	condEnt, hasCond := rssCondCache[condKey]
 	rssCondMu.RUnlock()
 	if hasCond {
 		if condEnt.etag != "" {
@@ -88,16 +120,17 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && hasCond {
-		cp := make([]domain.TorrentInfo, len(condEnt.items))
-		copy(cp, condEnt.items)
-		return cp, nil
+		return cloneTorrentItems(condEnt.items), nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSBodyBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > maxRSSBodyBytes {
+		return nil, fmt.Errorf("站点 %s %w", site.Runtime.Name, ErrRSSBodyTooLarge)
 	}
 	headLen := len(body)
 	if headLen > 512 {
@@ -113,13 +146,12 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 		etag := strings.TrimSpace(resp.Header.Get("ETag"))
 		lm := strings.TrimSpace(resp.Header.Get("Last-Modified"))
 		if etag != "" || lm != "" {
-			cp := make([]domain.TorrentInfo, len(items))
-			copy(cp, items)
+			cp := cloneTorrentItems(items)
 			rssCondMu.Lock()
 			if len(rssCondCache) > 256 {
 				clear(rssCondCache)
 			}
-			rssCondCache[rssURL] = rssConditionalEntry{etag: etag, lastModified: lm, items: cp}
+			rssCondCache[condKey] = rssConditionalEntry{etag: etag, lastModified: lm, items: cp}
 			rssCondMu.Unlock()
 		}
 	}

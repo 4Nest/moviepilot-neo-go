@@ -78,6 +78,8 @@ func NormalizeSyncDeleteMode(mode string) string {
 // 并按 SyncDeletePolicy 驱动 Emby 同步删除（待确认审批 / 自动仅删 STRM / 自动同步删云端）。
 type WebhookProcessor struct {
 	mu                   sync.RWMutex
+	claimMu              sync.Mutex
+	inFlight             map[int64]bool
 	policy               SyncDeletePolicy
 	policyConfigured     bool
 	DeleteConfirmEnabled bool // 兼容旧字段；调用 SetSyncDeletePolicy 后以 policy 为准
@@ -745,18 +747,59 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	return rec, nil
 }
 
-// ApproveDelete 执行已审批通过的 Emby 删片记录（幂等状态流转：pending -> executed）。
-func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCloud bool) (*DeleteConfirmRecord, error) {
-	startAt := time.Now()
-	if p.ConfirmStore == nil {
-		return nil, ErrDeleteNotPending
+func (p *WebhookProcessor) acquireDeleteSlot(id int64) bool {
+	p.claimMu.Lock()
+	defer p.claimMu.Unlock()
+	if p.inFlight == nil {
+		p.inFlight = make(map[int64]bool)
+	}
+	if p.inFlight[id] {
+		return false
+	}
+	p.inFlight[id] = true
+	return true
+}
+
+func (p *WebhookProcessor) releaseDeleteSlot(id int64) {
+	p.claimMu.Lock()
+	delete(p.inFlight, id)
+	p.claimMu.Unlock()
+}
+
+func (p *WebhookProcessor) claimPendingConfirm(ctx context.Context, id int64, toStatus string) (*DeleteConfirmRecord, error) {
+	if claimer, ok := p.ConfirmStore.(DeleteConfirmClaimer); ok {
+		return claimer.ClaimPending(ctx, id, toStatus)
 	}
 	rec, err := p.ConfirmStore.GetByID(ctx, id)
 	if err != nil || rec == nil || rec.Status != "pending" {
 		return nil, ErrDeleteNotPending
 	}
+	if err := p.ConfirmStore.UpdateStatus(ctx, id, toStatus, ""); err != nil {
+		return nil, ErrDeleteNotPending
+	}
+	rec.Status = toStatus
+	return rec, nil
+}
+
+// ApproveDelete 执行已审批通过的 Emby 删片记录（原子状态流转：pending -> executing -> executed，杜绝并发重复执行）。
+func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCloud bool) (*DeleteConfirmRecord, error) {
+	startAt := time.Now()
+	if p.ConfirmStore == nil {
+		return nil, ErrDeleteNotPending
+	}
+	if !p.acquireDeleteSlot(id) {
+		return nil, ErrDeleteNotPending
+	}
+	defer p.releaseDeleteSlot(id)
+
+	rec, err := p.claimPendingConfirm(ctx, id, "executing")
+	if err != nil || rec == nil {
+		return nil, ErrDeleteNotPending
+	}
 	if p.OnExecuteDelete != nil {
 		if err := p.OnExecuteDelete(ctx, rec, deleteCloud); err != nil {
+			// 执行回调失败时将状态回滚为 pending，允许用户修正环境后重新审批
+			_ = p.ConfirmStore.UpdateStatus(ctx, id, "pending", "")
 			if p.Logger != nil {
 				p.Logger.ErrorContext(ctx, fmt.Sprintf("执行删片二次审批失败：%s", rec.ItemName),
 					"action", "approve_delete", "confirm_id", id, "server", rec.ServerName,
@@ -782,17 +825,19 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 	return rec, nil
 }
 
-// RejectDelete 拒绝并归档 Emby 删片确认记录（pending -> rejected）。
+// RejectDelete 拒绝并归档 Emby 删片确认记录（原子 pending -> rejected）。
 func (p *WebhookProcessor) RejectDelete(ctx context.Context, id int64) (*DeleteConfirmRecord, error) {
 	if p.ConfirmStore == nil {
 		return nil, ErrDeleteNotPending
 	}
-	rec, err := p.ConfirmStore.GetByID(ctx, id)
-	if err != nil || rec == nil || rec.Status != "pending" {
+	if !p.acquireDeleteSlot(id) {
 		return nil, ErrDeleteNotPending
 	}
-	if err := p.ConfirmStore.UpdateStatus(ctx, id, "rejected", ""); err != nil {
-		return nil, err
+	defer p.releaseDeleteSlot(id)
+
+	rec, err := p.claimPendingConfirm(ctx, id, "rejected")
+	if err != nil || rec == nil {
+		return nil, ErrDeleteNotPending
 	}
 	rec.Status = "rejected"
 	if p.Logger != nil {

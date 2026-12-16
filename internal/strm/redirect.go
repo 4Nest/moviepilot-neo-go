@@ -48,7 +48,8 @@ func NewRedirectHandler(resolver domain.CloudLinkResolver, store domain.StrmMeta
 // 避免标准 url.ParseQuery 将裸 '+' 错转为 ' ' 或被路径中裸 '&'（如 "Fast & Furious"）提前截断。
 func ParseRawQueryPreservingPlusAndAmp(rawQuery string) (rawParams map[string]string, decodedCandidates map[string][]string) {
 	knownKeys := map[string]bool{
-		"storage": true, "pick_code": true, "path": true,
+		"storage": true, "pick_code": true, "pickcode": true,
+		"path": true, "cloud_path": true,
 		"share_code": true, "receive_code": true, "file_id": true,
 		"sig": true,
 	}
@@ -172,18 +173,76 @@ func ParseRedirectPathSegments(reqPath string) (storage, pickCode, shareCode, fi
 	}
 }
 
-func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	startAt := time.Now()
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if h.Resolver == nil {
-		http.Error(w, "cloud link resolver not configured", http.StatusServiceUnavailable)
-		return
-	}
+// parsedRedirectFields 保存 Writer 与 RedirectHandler 共享解析契约产出的规范字段。
+type parsedRedirectFields struct {
+	storage        string
+	pickCode       string
+	shareCode      string
+	receiveCode    string
+	fileID         string
+	sig            string
+	pathCands      []string
+	cloudPathCands []string
+}
 
-	_, cands := ParseRawQueryPreservingPlusAndAmp(r.URL.RawQuery)
+func parseRedirectFieldsFromRawURL(rawURL, defaultSlug string) parsedRedirectFields {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		if qIdx := strings.IndexByte(rawURL, '?'); qIdx >= 0 {
+			return parseRedirectRequestFields(rawURL[:qIdx], rawURL[:qIdx], rawURL[qIdx+1:], defaultSlug)
+		}
+		return parseRedirectRequestFields(rawURL, rawURL, "", defaultSlug)
+	}
+	return parseRedirectRequestFields(u.Path, u.EscapedPath(), u.RawQuery, defaultSlug)
+}
+
+func trimRedirectPathPrefix(p string) string {
+	if idx := strings.Index(p, "/redirect"); idx >= 0 {
+		p = p[idx+len("/redirect"):]
+	}
+	return strings.TrimPrefix(p, "/")
+}
+
+func extractStructuredTailPath(reqPath string) string {
+	trimmed := trimRedirectPathPrefix(reqPath)
+	if trimmed == "" {
+		return ""
+	}
+	segs := strings.Split(trimmed, "/")
+	idx := 0
+	if len(segs) >= 3 && segs[0] == "s" && segs[1] != "" {
+		idx = 2
+	}
+	if idx >= len(segs) {
+		return ""
+	}
+	var tailStart int
+	switch segs[idx] {
+	case "p", "f":
+		tailStart = idx + 2
+		if tailStart < len(segs) && isHexSig16(segs[tailStart]) {
+			tailStart++
+		}
+	case "share":
+		tailStart = idx + 3
+		if tailStart < len(segs) && isHexSig16(segs[tailStart]) {
+			tailStart++
+		}
+	default:
+		return ""
+	}
+	if tailStart >= len(segs) {
+		return ""
+	}
+	// 仅当尾部超过一段（包含目录层次 '/'）时才视为相对路径 {{path}}，单段为普通展示文件名
+	if len(segs)-tailStart < 2 {
+		return ""
+	}
+	return strings.Join(segs[tailStart:], "/")
+}
+
+func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug string) parsedRedirectFields {
+	_, cands := ParseRawQueryPreservingPlusAndAmp(rawQuery)
 	firstOrEmpty := func(key string) string {
 		if list := cands[key]; len(list) > 0 {
 			return list[0]
@@ -200,15 +259,18 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	receiveCode := firstOrEmpty("receive_code")
 	fileID := firstOrEmpty("file_id")
 	sig := firstOrEmpty("sig")
-	pathCands := cands["path"]
+	pathCands := append([]string(nil), cands["path"]...)
+	cloudPathCands := append([]string(nil), cands["cloud_path"]...)
 
 	// 支持清爽路径段格式（文件名在路径最末尾，零 query 尾巴）：
 	//   /redirect[/s/<storage>]/p/<pick_code>[/<sig16>]/<filename>
 	//   /redirect[/s/<storage>]/f/<file_id>[/<sig16>]/<filename>
 	//   /redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig16>]/<filename>
+	matchedStructured := false
 	if pickCode == "" && shareCode == "" && fileID == "" {
-		pStorage, pPick, pShare, pFileID, pSig, matchedStructured := ParseRedirectPathSegments(r.URL.Path)
-		if matchedStructured {
+		pStorage, pPick, pShare, pFileID, pSig, ok := ParseRedirectPathSegments(reqPath)
+		if ok {
+			matchedStructured = true
 			if storage == "" && pStorage != "" {
 				storage = pStorage
 			}
@@ -227,29 +289,85 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if storage == "" {
-		storage = h.DefaultSlug
+		storage = defaultSlug
 	}
 
-	// 支持 /redirect/<relpath> 路径段兜底（仅在未解析出结构化 pick_code/file_id/share_code 时）
-	if len(pathCands) == 0 && pickCode == "" && shareCode == "" && fileID == "" {
-		trimmed := strings.TrimPrefix(r.URL.Path, "/redirect")
-		trimmed = strings.TrimPrefix(trimmed, "/")
-		if trimmed != "" {
-			if rawTrimmed := strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), "/redirect"), "/"); rawTrimmed != "" {
-				if p1, err := url.PathUnescape(rawTrimmed); err == nil {
+	// 路径段提取：
+	// 1. 无任何结构化标识时，整个 /redirect/<relpath> 作为 pathCands 兜底；
+	// 2. 结构化路径后若带有多级相对路径（如 /redirect/p/<pick>/<dir>/<file>），提取尾部相对路径；
+	// 3. query 提供了 pick_code/file_id 但 URL 路径本身承载了多级相对路径（如 /redirect/{{path}}?pick_code=...），也提取该相对路径供签名与回查。
+	if len(pathCands) == 0 {
+		if matchedStructured {
+			if rawTail := extractStructuredTailPath(escapedPath); rawTail != "" {
+				if p1, err := url.PathUnescape(rawTail); err == nil {
 					pathCands = appendUniqueStr(pathCands, p1)
 				}
 			}
-			pathCands = appendUniqueStr(pathCands, trimmed)
+			if tail := extractStructuredTailPath(reqPath); tail != "" {
+				pathCands = appendUniqueStr(pathCands, tail)
+			}
+		} else {
+			trimmed := trimRedirectPathPrefix(reqPath)
+			rawTrimmed := trimRedirectPathPrefix(escapedPath)
+			noStructuredID := pickCode == "" && shareCode == "" && fileID == ""
+			if trimmed != "" && (noStructuredID || strings.Contains(trimmed, "/")) {
+				if rawTrimmed != "" {
+					if p1, err := url.PathUnescape(rawTrimmed); err == nil {
+						pathCands = appendUniqueStr(pathCands, p1)
+					}
+				}
+				pathCands = appendUniqueStr(pathCands, trimmed)
+			}
 		}
 	}
 
-	// 可选签名校验（按双候选匹配，防 '+' 编码差异误拒；兼容 /redirect/<filename>?pick_code=... 无 path 查询参数）
+	return parsedRedirectFields{
+		storage:        storage,
+		pickCode:       pickCode,
+		shareCode:      shareCode,
+		receiveCode:    receiveCode,
+		fileID:         fileID,
+		sig:            sig,
+		pathCands:      pathCands,
+		cloudPathCands: cloudPathCands,
+	}
+}
+
+func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startAt := time.Now()
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.Resolver == nil {
+		http.Error(w, "cloud link resolver not configured", http.StatusServiceUnavailable)
+		return
+	}
+
+	parsed := parseRedirectRequestFields(r.URL.Path, r.URL.EscapedPath(), r.URL.RawQuery, h.DefaultSlug)
+	storage := parsed.storage
+	pickCode := parsed.pickCode
+	shareCode := parsed.shareCode
+	receiveCode := parsed.receiveCode
+	fileID := parsed.fileID
+	sig := parsed.sig
+	pathCands := parsed.pathCands
+	cloudPathCands := parsed.cloudPathCands
+
+	// 可选签名校验（按双候选匹配，防 '+' 编码差异误拒；兼容 /redirect/<filename>?pick_code=... 无 path 查询参数，以及 path/cloud_path 模板）
 	if h.SigningSecret != "" {
 		sigOK := VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, "")
 		if !sigOK && len(pathCands) > 0 {
 			for _, pc := range pathCands {
 				if VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, pc) {
+					sigOK = true
+					break
+				}
+			}
+		}
+		if !sigOK && len(cloudPathCands) > 0 {
+			for _, cc := range cloudPathCands {
+				if VerifyRedirectSignature(h.SigningSecret, sig, storage, pickCode, shareCode, fileID, cc) {
 					sigOK = true
 					break
 				}
@@ -308,6 +426,8 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fileID = matchedRec.RemoteFileID
 		}
 		resolvedCloudPath = matchedRec.CloudPath
+	} else if len(cloudPathCands) > 0 {
+		resolvedCloudPath = cloudPathCands[0]
 	} else if len(pathCands) > 0 {
 		resolvedCloudPath = pathCands[0]
 	}

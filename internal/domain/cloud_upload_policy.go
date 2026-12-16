@@ -14,18 +14,26 @@ const (
 	NonRapidRapidOnly NonRapidStrategy = "rapid_only"
 )
 
-// NormalizeNonRapidStrategy 规范化非秒传处理策略。
-func NormalizeNonRapidStrategy(raw string) NonRapidStrategy {
+// ParseNonRapidStrategy 严格校验并规范化非秒传处理策略（接受标准枚举与明确兼容别名），未知值返回 false。
+func ParseNonRapidStrategy(raw string) (NonRapidStrategy, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "delay", "delay_then_upload", "delayed", "wait_rapid":
-		return NonRapidDelayThenUpload
+		return NonRapidDelayThenUpload, true
 	case "rapid_only", "only_rapid", "instant_only", "skip":
-		return NonRapidRapidOnly
+		return NonRapidRapidOnly, true
 	case "direct", "upload", "immediate":
-		return NonRapidDirect
+		return NonRapidDirect, true
 	default:
-		return NonRapidDirect
+		return "", false
 	}
+}
+
+// NormalizeNonRapidStrategy 规范化非秒传处理策略（读取历史/缺省配置时未知值回退 direct）。
+func NormalizeNonRapidStrategy(raw string) NonRapidStrategy {
+	if s, ok := ParseNonRapidStrategy(raw); ok {
+		return s
+	}
+	return NonRapidDirect
 }
 
 // Cloud115UploadPolicy 描述全局 115 秒传与分片上传策略配置（持久化于 systemconfig: Cloud115UploadPolicy）。

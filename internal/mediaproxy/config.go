@@ -155,6 +155,13 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 	if err := ValidateExternalPlayerURL(cfg.ExternalPlayerURL); err != nil {
 		return err
 	}
+	if ipMode := IPBucketMode(strings.ToLower(strings.TrimSpace(string(cfg.IPBucketMode)))); ipMode != "" {
+		switch ipMode {
+		case IPBucketServerEgress, IPBucketClientIP:
+		default:
+			return fmt.Errorf("mediaproxy: 无效的 IP 分桶模式 %q（仅支持 server_egress / client_ip）", cfg.IPBucketMode)
+		}
+	}
 	if mode := ClientFilterMode(strings.ToLower(strings.TrimSpace(string(cfg.ClientFilterMode)))); mode != "" {
 		switch mode {
 		case ClientFilterOff, ClientFilterBlacklist, ClientFilterWhitelist:
@@ -163,6 +170,54 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 		}
 	}
 	return nil
+}
+
+// SanitizeUpstreamURL 剥离上游 URL 中的 userinfo（用户名/密码）与敏感查询参数，防止 status/metrics/日志泄露凭据。
+func SanitizeUpstreamURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		// 降级兜底：若无法解析但含 userinfo 标记，剥离 scheme://...@ 凭据段
+		if idx := strings.Index(trimmed, "://"); idx >= 0 {
+			rest := trimmed[idx+3:]
+			if at := strings.Index(rest, "@"); at >= 0 {
+				return trimmed[:idx+3] + rest[at+1:]
+			}
+		}
+		return trimmed
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k := range q {
+			if isSensitiveUpstreamQueryKey(k) {
+				q.Del(k)
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
+}
+
+func isSensitiveUpstreamQueryKey(key string) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
+	norm = strings.NewReplacer("-", "", "_", "").Replace(norm)
+	for _, token := range []string{
+		"apikey", "token", "password", "passwd", "pwd", "secret",
+		"auth", "signature", "sig", "cookie", "session", "key",
+	} {
+		if norm == token || strings.Contains(norm, token) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateExternalPlayerURL 校验外部播放器脚本注入 URL：仅允许空值、http/https 或单斜杠安全相对路径，严禁引号/尖括号/反斜杠/控制字符形成 HTML 属性注入与存储型 XSS。
@@ -219,8 +274,14 @@ func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 		_, _ = rand.Read(buf)
 		c.SigningSecret = hex.EncodeToString(buf)
 	}
+	c.IPBucketMode = IPBucketMode(strings.ToLower(strings.TrimSpace(string(c.IPBucketMode))))
 	if c.IPBucketMode == "" {
 		c.IPBucketMode = IPBucketServerEgress
+	}
+	switch c.IPBucketMode {
+	case IPBucketServerEgress, IPBucketClientIP:
+	default:
+		return nil, nil, fmt.Errorf("mediaproxy: 无效的 IP 分桶模式 %q（仅支持 server_egress / client_ip）", c.IPBucketMode)
 	}
 	if c.LinkRefreshAhead <= 0 {
 		c.LinkRefreshAhead = 120 * time.Second

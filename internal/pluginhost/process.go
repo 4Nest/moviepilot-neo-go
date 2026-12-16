@@ -86,6 +86,62 @@ func (mp *managedPlugin) getManifest() pluginsdk.Manifest {
 	return mp.manifest
 }
 
+func (mp *managedPlugin) invalidateAssetsCacheLocked() {
+	mp.assetsCached = false
+	mp.cachedHasESM = false
+	mp.cachedESMEntry = ""
+	mp.cachedESMCSS = ""
+	mp.cachedAssetsV = ""
+	mp.cachedIcon = ""
+}
+
+// allowedPluginHostEnvKeys 定义允许透传给插件子进程的最小安全基础环境变量白名单（严禁全量继承 os.Environ() 泄露宿主密钥）。
+var allowedPluginHostEnvKeys = []string{
+	"PATH",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"TZ",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"SYSTEMROOT",
+	"COMSPEC",
+}
+
+func buildPluginChildEnv(
+	manifest pluginsdk.Manifest,
+	sockPath, hostSocketPath, token, pluginDir, dataDir, tempDir, coreVersion string,
+	resolvedBins map[string]string,
+) []string {
+	env := make([]string, 0, len(allowedPluginHostEnvKeys)+16+len(resolvedBins))
+	for _, k := range allowedPluginHostEnvKeys {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	if tempDir != "" {
+		env = append(env, "TMPDIR="+tempDir, "TEMP="+tempDir, "TMP="+tempDir)
+	}
+	env = append(env,
+		pluginsdk.EnvPluginID+"="+manifest.ID,
+		pluginsdk.EnvPluginSocket+"="+sockPath,
+		pluginsdk.EnvHostSocket+"="+hostSocketPath,
+		pluginsdk.EnvHostToken+"="+token,
+		pluginsdk.EnvPluginDir+"="+pluginDir,
+		pluginsdk.EnvParentWatch+"=stdin",
+		pluginsdk.EnvPluginDataDir+"="+dataDir,
+		pluginsdk.EnvPluginTempDir+"="+tempDir,
+		pluginsdk.EnvCoreVersion+"="+coreVersion,
+	)
+	for binName, absBin := range resolvedBins {
+		env = append(env, formatBinaryEnvVar(pluginsdk.EnvPluginBinPref, binName)+"="+absBin)
+	}
+	return env
+}
+
 func generateScopedToken() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
@@ -170,21 +226,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	cmd.Dir = pluginDir
 	configureCmdProcessGroup(cmd)
 
-	env := append(os.Environ(),
-		pluginsdk.EnvPluginID+"="+manifest.ID,
-		pluginsdk.EnvPluginSocket+"="+sockPath,
-		pluginsdk.EnvHostSocket+"="+m.hostSocketPath,
-		pluginsdk.EnvHostToken+"="+token,
-		pluginsdk.EnvPluginDir+"="+pluginDir,
-		pluginsdk.EnvParentWatch+"=stdin",
-		pluginsdk.EnvPluginDataDir+"="+dataDir,
-		pluginsdk.EnvPluginTempDir+"="+tempDir,
-		pluginsdk.EnvCoreVersion+"="+m.cfg.CoreVersion,
-	)
-	for binName, absBin := range resolvedBins {
-		env = append(env, formatBinaryEnvVar(pluginsdk.EnvPluginBinPref, binName)+"="+absBin)
-	}
-	cmd.Env = env
+	cmd.Env = buildPluginChildEnv(manifest, sockPath, m.hostSocketPath, token, pluginDir, dataDir, tempDir, m.cfg.CoreVersion, resolvedBins)
 
 	// A5 孤儿进程第一层保险：宿主持有 StdinPipe 写端，宿主被 kill -9 时内核自动关闭写端触发子进程 EOF 退出
 	stdinPipe, err := cmd.StdinPipe()

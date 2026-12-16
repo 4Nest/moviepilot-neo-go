@@ -47,13 +47,17 @@ func ExtractSecretFromURI(rawURI string) string {
 
 // ComputeTOTP 计算指定时刻的 6 位 RFC 6238 TOTP 动态口令。
 func ComputeTOTP(secret string, at time.Time) (string, error) {
+	counter := uint64(at.UTC().Unix() / totpPeriodSec)
+	return computeTOTPForCounter(secret, counter)
+}
+
+func computeTOTPForCounter(secret string, counter uint64) (string, error) {
 	norm := strings.ToUpper(strings.TrimSpace(secret))
 	norm = strings.TrimRight(norm, "=")
 	key, err := base32NoPad.DecodeString(norm)
 	if err != nil {
 		return "", err
 	}
-	counter := uint64(at.UTC().Unix() / totpPeriodSec)
 	var msg [8]byte
 	binary.BigEndian.PutUint64(msg[:], counter)
 
@@ -70,25 +74,36 @@ func ComputeTOTP(secret string, at time.Time) (string, error) {
 	return fmt.Sprintf("%06d", codeInt), nil
 }
 
-// VerifyTOTP 验证 6 位 TOTP 动态口令（支持 ±1 个 30 秒时间片漂移容错，常时间比对）。
-func VerifyTOTP(secret, code string, now time.Time) bool {
+// VerifyTOTPWithCounter 验证 6 位 TOTP 动态口令并返回命中的 30 秒时间步 counter（支持 ±1 窗口漂移，常时间比对）。
+func VerifyTOTPWithCounter(secret, code string, now time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits || strings.TrimSpace(secret) == "" {
-		return false
+		return 0, false
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	for _, skew := range []time.Duration{-totpPeriodSec * time.Second, 0, totpPeriodSec * time.Second} {
-		expected, err := ComputeTOTP(secret, now.Add(skew))
+	baseCounter := now.UTC().Unix() / totpPeriodSec
+	for _, delta := range []int64{-1, 0, 1} {
+		counter := baseCounter + delta
+		if counter < 0 {
+			continue
+		}
+		expected, err := computeTOTPForCounter(secret, uint64(counter))
 		if err != nil {
-			return false
+			return 0, false
 		}
 		if subtle.ConstantTimeCompare([]byte(code), []byte(expected)) == 1 {
-			return true
+			return counter, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// VerifyTOTP 验证 6 位 TOTP 动态口令（支持 ±1 个 30 秒时间片漂移容错，常时间比对）。
+func VerifyTOTP(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPWithCounter(secret, code, now)
+	return ok
 }
 
 type otpChallenge struct {

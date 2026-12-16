@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -13,9 +14,26 @@ import (
 
 func (s *Server) registerAuthRoutes() {
 	s.mux.HandleFunc("POST /api/v1/login/access-token", s.handleLoginAccessToken)
+	s.mux.HandleFunc("POST /api/v1/login/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/v1/login/wallpaper", s.handleLoginWallpaper)
 	s.mux.HandleFunc("GET /api/v1/login/wallpapers", s.handleLoginWallpapers)
 	s.mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Auth != nil {
+		s.deps.Auth.ClearResourceCookie(r, w)
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "用户已退出登录并清除会话 Cookie",
+			"client_ip", clientIPFromRequest(r),
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已退出登录",
+	})
 }
 
 func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) {
@@ -181,14 +199,95 @@ func sanitizePublicURL(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	lower := strings.ToLower(trimmed)
-	// 防止把含 api_key / token 的内部媒体服海报地址泄漏到匿名登录页
-	for _, secretParam := range []string{"api_key=", "apikey=", "token=", "x-emby-token="} {
-		if strings.Contains(lower, secretParam) {
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	// 严禁在匿名接口回显包含 userinfo（用户名/密码）的 URL
+	if u.User != nil {
+		return ""
+	}
+	if u.RawQuery != "" {
+		if hasSensitivePublicQuery(u.RawQuery) {
 			return ""
 		}
 	}
+	if strings.Contains(u.Fragment, "=") && hasSensitivePublicQuery(u.Fragment) {
+		return ""
+	}
 	return trimmed
+}
+
+func hasSensitivePublicQuery(rawQuery string) bool {
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		// 畸形 query 参数一律 fail-closed 拒绝回显，防止编码绕过
+		return true
+	}
+	for k := range values {
+		if isSensitivePublicQueryKey(k) {
+			return true
+		}
+	}
+	// 额外扫描原始分段（兼容非标准分隔符 ';' 或双重编码）
+	for _, seg := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		if seg == "" {
+			continue
+		}
+		rawKey := seg
+		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+			rawKey = seg[:eq]
+		}
+		if isSensitivePublicQueryKey(rawKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitivePublicQueryKey(rawKey string) bool {
+	cur := strings.TrimSpace(rawKey)
+	for i := 0; i < 3; i++ {
+		if unesc, err := url.QueryUnescape(cur); err == nil && unesc != cur {
+			cur = unesc
+		} else {
+			break
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(cur))
+	for _, r := range strings.ToLower(cur) {
+		switch r {
+		case '-', '_', '.', ' ', '\t':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	norm := b.String()
+	if norm == "" {
+		return false
+	}
+	switch norm {
+	case "key", "auth", "sig", "pwd", "pass", "secret", "token", "apikey",
+		"password", "passwd", "credential", "authorization", "accesskey",
+		"session", "cookie", "xembytoken", "xplextoken":
+		return true
+	}
+	for _, kw := range []string{
+		"apikey", "token", "secret", "password", "passwd",
+		"credential", "authorization", "authkey", "accesskey",
+		"privatekey", "sessionid", "xembytoken", "xplextoken",
+	} {
+		if strings.Contains(norm, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAuthProviders(w http.ResponseWriter, r *http.Request) {

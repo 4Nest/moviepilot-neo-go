@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -317,6 +318,15 @@ func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []*chain.SubscribeRecord{}
 	}
+	if p, ok := PrincipalFromContext(r.Context()); !ok || p == nil || p.User == nil || !p.User.IsSuperuser {
+		filtered := make([]*chain.SubscribeRecord, 0, len(list))
+		for _, sub := range list {
+			if s.canManageSubscribe(r, sub) {
+				filtered = append(filtered, sub)
+			}
+		}
+		list = filtered
+	}
 	s.enrichSubscribeViews(list)
 	writeJSON(w, http.StatusOK, list)
 }
@@ -330,6 +340,10 @@ func (s *Server) handleGetSubscribe(w http.ResponseWriter, r *http.Request) {
 	sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
 	if err != nil || sub == nil {
 		writeDetailError(w, http.StatusNotFound, "订阅不存在")
+		return
+	}
+	if !s.canManageSubscribe(r, sub) {
+		writeDetailError(w, http.StatusForbidden, "无权查看他人订阅")
 		return
 	}
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
@@ -372,6 +386,37 @@ func coerceFlexBool(v any) (bool, bool) {
 	return false, false
 }
 
+func coerceFlexInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		if x < math.MinInt || x > math.MaxInt {
+			return 0, false
+		}
+		return int(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+			return 0, false
+		}
+		if x < float64(math.MinInt32) || x > float64(math.MaxInt32) {
+			return 0, false
+		}
+		return int(x), true
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if trimmed == "" {
+			return 0, true
+		}
+		n, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	return 0, false
+}
+
 // decodeSubscribeRecordWithMask 兼容存量 SQLite/旧前端传入 0/1 与 true/false 混合布尔、
 // note 为纯文本或数组/对象载荷，同时返回请求体中实际出现的字段掩码供 PUT 增量合并。
 func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[string]bool, error) {
@@ -388,17 +433,28 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 	if rawYear, hasYear := raw["year"]; hasYear && rawYear != nil {
 		switch yv := rawYear.(type) {
 		case float64:
-			if yv > 0 {
-				raw["year"] = strconv.Itoa(int(yv))
-			} else {
+			if math.IsNaN(yv) || math.IsInf(yv, 0) || math.Trunc(yv) != yv {
+				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份必须为 %d-%d 之间的有效整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+			}
+			if yv == 0 {
 				raw["year"] = ""
+			} else if yv < float64(chain.MinSubscribeYear) || yv > float64(chain.MaxSubscribeYear) {
+				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+			} else {
+				raw["year"] = strconv.Itoa(int(yv))
 			}
 		case int:
-			if yv > 0 {
-				raw["year"] = strconv.Itoa(yv)
-			} else {
+			if yv == 0 {
 				raw["year"] = ""
+			} else if yv < chain.MinSubscribeYear || yv > chain.MaxSubscribeYear {
+				return chain.SubscribeRecord{}, nil, fmt.Errorf("年份超出合法范围 (%d-%d)", chain.MinSubscribeYear, chain.MaxSubscribeYear)
+			} else {
+				raw["year"] = strconv.Itoa(yv)
 			}
+		case string:
+			// 保持字符串，由后续 ValidateSubscribeYear 统一校验范围
+		default:
+			return chain.SubscribeRecord{}, nil, fmt.Errorf("年份格式无效，必须为 %d-%d 之间的整数", chain.MinSubscribeYear, chain.MaxSubscribeYear)
 		}
 	}
 	for _, field := range subscribeBoolFields {
@@ -660,6 +716,11 @@ func (s *Server) validateSubscribeRelationsAndBounds(ctx context.Context, rec *c
 	if rec == nil {
 		return http.StatusBadRequest, "订阅参数无效"
 	}
+	normYear, yerr := chain.ValidateSubscribeYear(rec.Year)
+	if yerr != nil {
+		return http.StatusBadRequest, yerr.Error()
+	}
+	rec.Year = normYear
 	if rec.TMDBID < 0 {
 		return http.StatusBadRequest, "tmdbid 不能为负数"
 	}
@@ -677,6 +738,38 @@ func (s *Server) validateSubscribeRelationsAndBounds(ctx context.Context, rec *c
 	}
 	if rec.LackEpisode < 0 {
 		return http.StatusBadRequest, "缺失集数不能为负数"
+	}
+	if rec.UpgradeMinDelta < 0 {
+		return http.StatusBadRequest, "升级最小分差 (upgrade_min_delta) 不能为负数"
+	}
+	normMode, merr := chain.ValidateVersionMode(rec.VersionMode)
+	if merr != nil {
+		return http.StatusBadRequest, merr.Error()
+	}
+	rec.VersionMode = normMode
+	normVariants, verr := chain.ValidateIncludeVariantTypes(rec.IncludeVariantTypes)
+	if verr != nil {
+		return http.StatusBadRequest, verr.Error()
+	}
+	rec.IncludeVariantTypes = normVariants
+	if err := chain.ValidateSubscribeRegex("include ", rec.Include); err != nil {
+		return http.StatusBadRequest, err.Error()
+	}
+	if err := chain.ValidateSubscribeRegex("exclude ", rec.Exclude); err != nil {
+		return http.StatusBadRequest, err.Error()
+	}
+	if err := chain.ValidateEpisodeOffset(rec.EpisodeOffset); err != nil {
+		return http.StatusBadRequest, err.Error()
+	}
+	if rec.Note != nil {
+		if rawEO, ok := rec.Note["episode_offset"].(string); ok && strings.TrimSpace(rawEO) != "" {
+			if err := chain.ValidateEpisodeOffset(rawEO); err != nil {
+				return http.StatusBadRequest, err.Error()
+			}
+		}
+	}
+	if err := chain.ValidateAndNormalizeVersionRules(rec.VersionRules); err != nil {
+		return http.StatusBadRequest, err.Error()
 	}
 	if rec.TotalEpisode > 0 {
 		if rec.StartEpisode > rec.TotalEpisode {
@@ -821,9 +914,71 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
 	rec, present, err := decodeSubscribeRecordWithMask(r)
-	if err != nil || strings.TrimSpace(rec.Name) == "" {
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(rec.Name) == "" {
 		writeDetailError(w, http.StatusBadRequest, "订阅参数无效")
 		return
+	}
+	// 同步兼容放在 note 里的顶层字段，避免 encodeSubscribeNote 持久化时被旧零值覆盖
+	if rec.Note != nil {
+		if !present["hold_for_best_version"] {
+			if v, exists := rec.Note["hold_for_best_version"]; exists {
+				b, ok := coerceFlexBool(v)
+				if !ok {
+					writeDetailError(w, http.StatusBadRequest, "note.hold_for_best_version 参数无效")
+					return
+				}
+				rec.HoldForBestVersion = b
+			}
+		}
+		if !present["replace_old_on_upgrade"] {
+			if v, exists := rec.Note["replace_old_on_upgrade"]; exists {
+				b, ok := coerceFlexBool(v)
+				if !ok {
+					writeDetailError(w, http.StatusBadRequest, "note.replace_old_on_upgrade 参数无效")
+					return
+				}
+				rec.ReplaceOldOnUpgrade = b
+			}
+		}
+		if !present["backfill_on_first_download"] {
+			if v, exists := rec.Note["backfill_on_first_download"]; exists {
+				b, ok := coerceFlexBool(v)
+				if !ok {
+					writeDetailError(w, http.StatusBadRequest, "note.backfill_on_first_download 参数无效")
+					return
+				}
+				rec.BackfillOnFirstDL = b
+			}
+		}
+		if !present["upgrade_min_delta"] {
+			if v, exists := rec.Note["upgrade_min_delta"]; exists {
+				n, ok := coerceFlexInt(v)
+				if !ok {
+					writeDetailError(w, http.StatusBadRequest, "note.upgrade_min_delta 参数无效")
+					return
+				}
+				rec.UpgradeMinDelta = n
+			}
+		}
+		if !present["release_group"] {
+			if v, ok := rec.Note["release_group"].(string); ok {
+				rec.ReleaseGroup = v
+			}
+		}
+		if !present["episode_offset"] {
+			if v, ok := rec.Note["episode_offset"].(string); ok {
+				rec.EpisodeOffset = v
+			}
+		}
+		if !present["target_storage"] {
+			if v, ok := rec.Note["target_storage"].(string); ok {
+				rec.TargetStorage = v
+			}
+		}
 	}
 	rawType := strings.TrimSpace(string(rec.Type))
 	normType := domain.NormalizeMediaType(rawType)
@@ -928,7 +1083,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, present, err := decodeSubscribeRecordWithMask(r)
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, "订阅更新参数无效")
+		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if rawPathID := strings.TrimSpace(r.PathValue("id")); rawPathID != "" {
@@ -1189,9 +1344,75 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 				merged.Note[k] = v
 			case "replace_old_on_upgrade":
 				if !present["replace_old_on_upgrade"] {
-					if b, ok := coerceFlexBool(v); ok {
-						merged.ReplaceOldOnUpgrade = b
-						merged.Note[k] = b
+					b, ok := coerceFlexBool(v)
+					if !ok {
+						writeDetailError(w, http.StatusBadRequest, "note.replace_old_on_upgrade 参数无效")
+						return
+					}
+					merged.ReplaceOldOnUpgrade = b
+					merged.Note[k] = b
+				}
+			case "hold_for_best_version":
+				if !present["hold_for_best_version"] {
+					b, ok := coerceFlexBool(v)
+					if !ok {
+						writeDetailError(w, http.StatusBadRequest, "note.hold_for_best_version 参数无效")
+						return
+					}
+					merged.HoldForBestVersion = b
+					merged.Note[k] = b
+				}
+			case "backfill_on_first_download":
+				if !present["backfill_on_first_download"] {
+					b, ok := coerceFlexBool(v)
+					if !ok {
+						writeDetailError(w, http.StatusBadRequest, "note.backfill_on_first_download 参数无效")
+						return
+					}
+					merged.BackfillOnFirstDL = b
+					merged.Note[k] = b
+				}
+			case "upgrade_min_delta":
+				if !present["upgrade_min_delta"] {
+					n, ok := coerceFlexInt(v)
+					if !ok {
+						writeDetailError(w, http.StatusBadRequest, "note.upgrade_min_delta 参数无效")
+						return
+					}
+					merged.UpgradeMinDelta = n
+					merged.Note[k] = n
+				}
+			case "release_group":
+				if !present["release_group"] {
+					if s, ok := v.(string); ok {
+						merged.ReleaseGroup = s
+						if strings.TrimSpace(s) != "" {
+							merged.Note[k] = strings.TrimSpace(s)
+						} else {
+							delete(merged.Note, k)
+						}
+					}
+				}
+			case "episode_offset":
+				if !present["episode_offset"] {
+					if s, ok := v.(string); ok {
+						merged.EpisodeOffset = s
+						if strings.TrimSpace(s) != "" {
+							merged.Note[k] = strings.TrimSpace(s)
+						} else {
+							delete(merged.Note, k)
+						}
+					}
+				}
+			case "target_storage":
+				if !present["target_storage"] {
+					if s, ok := v.(string); ok {
+						merged.TargetStorage = s
+						if strings.TrimSpace(s) != "" {
+							merged.Note[k] = strings.TrimSpace(s)
+						} else {
+							delete(merged.Note, k)
+						}
 					}
 				}
 			default:
@@ -1522,6 +1743,9 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 	}
 
 	for _, sub := range list {
+		if !s.canManageSubscribe(r, sub) {
+			continue
+		}
 		matchedID := (tmdbID > 0 && sub.TMDBID == tmdbID) ||
 			(doubanID != "" && sub.DoubanID == doubanID) ||
 			(sub.IMDBID != "" && strings.EqualFold(sub.IMDBID, mediaID)) ||
@@ -1563,10 +1787,14 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
+	isSuper := false
+	if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil && p.User.IsSuperuser {
+		isSuper = true
+	}
 	forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "1") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
 	now := time.Now()
-	if !forceRefresh {
+	if isSuper && !forceRefresh {
 		s.subCalMu.RLock()
 		if s.subCalItems != nil && now.Before(s.subCalExpiresAt) {
 			cached := s.subCalItems
@@ -1581,10 +1809,13 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 7 天真实分集排期
+	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 7 天真实分集排期（非超管仅含本人订阅）
 	tvList := make([]*chain.SubscribeRecord, 0, len(list))
 	for _, sub := range list {
 		if sub == nil || sub.Type == domain.MediaTypeMovie {
+			continue
+		}
+		if !isSuper && !s.canManageSubscribe(r, sub) {
 			continue
 		}
 		tvList = append(tvList, sub)
@@ -1621,7 +1852,7 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		}
 		wg.Wait()
 	}
-	if days == chain.DefaultBroadcastCalendarDays {
+	if isSuper && days == chain.DefaultBroadcastCalendarDays {
 		s.subCalMu.Lock()
 		s.subCalItems = out
 		s.subCalExpiresAt = time.Now().Add(subscribeCalendarCacheTTL)
@@ -1692,7 +1923,15 @@ func (s *Server) handleSubscribePreset(w http.ResponseWriter, r *http.Request) {
 	title := strings.TrimSpace(r.URL.Query().Get("title"))
 	cat := strings.TrimSpace(r.URL.Query().Get("category"))
 	tmdbID := parseIntQuery(r, "tmdbid", 0)
-	season := parseIntQuery(r, "season", 1)
+	season := 1
+	if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+		n, err := strconv.Atoi(rawSeason)
+		if err != nil || n < 0 || n > chain.MaxSubscribeSeasonNumber {
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("季号超出合法范围 (0-%d)", chain.MaxSubscribeSeasonNumber))
+			return
+		}
+		season = n
+	}
 	preset := s.deps.SubscribeChain.BuildSubscribeFormPreset(r.Context(), &domain.MediaInfo{
 		Title:    title,
 		Category: cat,
@@ -1781,7 +2020,7 @@ func (s *Server) handleSubscribeForceSearch(w http.ResponseWriter, r *http.Reque
 	s.handleSubscribeSearchByID(w, r, r.PathValue("id"))
 }
 
-// handleSubscribeClearProgress 真实清空订阅的已完成集与进度计数，并将订阅重置为正常监控态（对齐老 Neo clear-progress）。
+// handleSubscribeClearProgress 真实清空订阅的已完成集与进度计数，保留原有暂停/待机状态（S/H）。
 func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 || s.deps.SubscribeRepo == nil {
@@ -1819,9 +2058,8 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		} else {
 			sub.LackEpisode = sub.TotalEpisode
 		}
-	}
-	if sub.State == "S" || sub.State == "H" {
-		sub.State = "R"
+	} else {
+		sub.LackEpisode = 0
 	}
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub); err != nil {
 		if s.deps.Logs != nil {
@@ -2087,6 +2325,10 @@ func (s *Server) handleSubscribeDecisionsID(w http.ResponseWriter, r *http.Reque
 	sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
 	if err != nil || sub == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅不存在"})
+		return
+	}
+	if !s.canManageSubscribe(r, sub) {
+		writeDetailError(w, http.StatusForbidden, "无权查看他人订阅决策")
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: sanitizeDecisionHistoryForAPI(sub.DecisionSummary)})
