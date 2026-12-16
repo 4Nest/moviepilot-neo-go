@@ -5,8 +5,9 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install --frozen-lockfile
-# 必须在 web pnpm build 之前复制全部内置官方插件 UI 源码，确保 tokens.css 中的
-# @source "../../../plugins" 能扫描并生成全部插件独有 Tailwind utility class
+# 必须在 web pnpm build 之前复制全部官方插件 UI 源码，确保 tokens.css 中的
+# @source "../../../plugins" 能扫描并生成全部官方插件独有 Tailwind utility class
+# （官方插件通过插件商店远程分发，不再内置硬塞进 Docker 镜像）
 WORKDIR /src
 COPY web/ ./web/
 COPY plugins/embyusermanager/ui ./plugins/embyusermanager/ui
@@ -15,16 +16,11 @@ COPY plugins/ranksubscribe/ui ./plugins/ranksubscribe/ui
 COPY plugins/doubanrankplus/ui ./plugins/doubanrankplus/ui
 COPY plugins/wechatforward/ui ./plugins/wechatforward/ui
 
-# 构建主站前端并校验插件样式类已生成，再复用 web/node_modules/vite 构建全部 5 个官方内置插件 ESM
+# 构建主站前端并校验官方插件独有样式类已生成
 RUN cd /src/web && pnpm build \
  && grep -Fq 'lg\:col-span-3' /src/web/dist/assets/*.css \
  && grep -Fq 'lg\:col-span-9' /src/web/dist/assets/*.css \
- && grep -Fq 'min-w-\[540px\]' /src/web/dist/assets/*.css \
- && cd /src/plugins/embyusermanager/ui && npm run build \
- && cd /src/plugins/seedcleaner/ui && npm run build \
- && cd /src/plugins/ranksubscribe/ui && npm run build \
- && cd /src/plugins/doubanrankplus/ui && npm run build \
- && cd /src/plugins/wechatforward/ui && npm run build
+ && grep -Fq 'min-w-\[540px\]' /src/web/dist/assets/*.css
 
 # ==================== Stage 2: 纯 Go 无 CGO 单静态二进制构建 ====================
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
@@ -36,39 +32,13 @@ COPY pkg/pluginsdk/go.mod pkg/pluginsdk/go.sum ./pkg/pluginsdk/
 RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
-COPY --from=web-builder /src/plugins/embyusermanager/ui/dist ./plugins/embyusermanager/ui/dist
-COPY --from=web-builder /src/plugins/seedcleaner/ui/dist ./plugins/seedcleaner/ui/dist
-COPY --from=web-builder /src/plugins/ranksubscribe/ui/dist ./plugins/ranksubscribe/ui/dist
-COPY --from=web-builder /src/plugins/doubanrankplus/ui/dist ./plugins/doubanrankplus/ui/dist
-COPY --from=web-builder /src/plugins/wechatforward/ui/dist ./plugins/wechatforward/ui/dist
 
 ARG VERSION=v2.0.0-go
 ARG BUILD_SHA=docker
 ARG BUILD_TIME=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X 'github.com/4Nest/moviepilot-neo-go/internal/config.AppVersion=${VERSION}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildSHA=${BUILD_SHA}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildTime=${BUILD_TIME}'" \
-    -o /out/mp-neo ./cmd/mp-neo \
-    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner /out/plugins-builtin/RankSubscribe /out/plugins-builtin/DoubanRankPlus /out/plugins-builtin/WeChatForward \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/EmbyUserManager/embyusermanager ./plugins/embyusermanager \
-    && cp plugins/embyusermanager/manifest.yaml /out/plugins-builtin/EmbyUserManager/ \
-    && mkdir -p /out/plugins-builtin/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist /out/plugins-builtin/EmbyUserManager/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/EmbyUserManager/.builtin-rev \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/SeedCleaner/seedcleaner ./plugins/seedcleaner \
-    && cp plugins/seedcleaner/manifest.yaml /out/plugins-builtin/SeedCleaner/ \
-    && mkdir -p /out/plugins-builtin/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist /out/plugins-builtin/SeedCleaner/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/SeedCleaner/.builtin-rev \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/RankSubscribe/ranksubscribe ./plugins/ranksubscribe \
-    && cp plugins/ranksubscribe/manifest.yaml /out/plugins-builtin/RankSubscribe/ \
-    && mkdir -p /out/plugins-builtin/RankSubscribe/ui && cp -R plugins/ranksubscribe/ui/dist /out/plugins-builtin/RankSubscribe/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/RankSubscribe/.builtin-rev \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus \
-    && cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png /out/plugins-builtin/DoubanRankPlus/ \
-    && mkdir -p /out/plugins-builtin/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist /out/plugins-builtin/DoubanRankPlus/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/DoubanRankPlus/.builtin-rev \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/WeChatForward/wechatforward ./plugins/wechatforward \
-    && cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png /out/plugins-builtin/WeChatForward/ \
-    && mkdir -p /out/plugins-builtin/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist /out/plugins-builtin/WeChatForward/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/WeChatForward/.builtin-rev
+    -o /out/mp-neo ./cmd/mp-neo
 
 # ==================== Stage 3: 精简运行镜像 ====================
 FROM alpine:3.21
@@ -94,12 +64,11 @@ ENV TZ=Asia/Shanghai \
 
 WORKDIR /app
 COPY --from=go-builder /out/mp-neo /app/mp-neo
-COPY --from=go-builder /out/plugins-builtin /app/plugins-builtin
 
 # 容器入口脚本：
 # 1. 自动清理旧模板残留的无效 LD_PRELOAD（如 libjemalloc.so）；
 # 2. 兼容 MP_NEO_PORT / NGINX_PORT / PORT 端口配置；
-# 3. 内置官方插件按版本自动同步二进制/清单/UI（不覆盖插件数据）；
+# 3. 准备配置/插件/日志目录（官方插件改由插件商店独立下载安装，不再随主镜像强行覆写）；
 # 4. 轻量 PUID/PGID 权限修正与 PID 1 信号直传。
 RUN cat <<'EOF' > /entrypoint.sh && chmod +x /entrypoint.sh
 #!/bin/sh
@@ -121,19 +90,6 @@ umask "${UMASK:-022}"
 CFG_DIR="${CONFIG_DIR:-/config}"
 mkdir -p "${CFG_DIR}/plugins" "${CFG_DIR}/logs"
 
-for pdir in /app/plugins-builtin/*; do
-    [ -d "$pdir" ] || continue
-    pname="$(basename "$pdir")"
-    dst="${CFG_DIR}/plugins/${pname}"
-    src_rev="$(cat "${pdir}/.builtin-rev" 2>/dev/null || echo dev)"
-    dst_rev="$(cat "${dst}/.builtin-rev" 2>/dev/null || echo '')"
-    if [ ! -d "$dst" ] || [ "$src_rev" != "$dst_rev" ]; then
-        mkdir -p "${dst}/ui"
-        rm -rf "${dst}/ui/dist"
-        cp -R "${pdir}/." "${dst}/"
-    fi
-done
-
 if [ "${PUID:-0}" != "0" ] || [ "${PGID:-0}" != "0" ]; then
     GROUP_NAME="mpneo"
     USER_NAME="mpneo"
@@ -148,11 +104,6 @@ if [ "${PUID:-0}" != "0" ] || [ "${PGID:-0}" != "0" ]; then
         USER_NAME="$(getent passwd "${PUID}" | cut -d: -f1)"
     fi
     chown "${PUID}:${PGID}" "${CFG_DIR}" "${CFG_DIR}/plugins" "${CFG_DIR}/logs" 2>/dev/null || true
-    for pdir in /app/plugins-builtin/*; do
-        [ -d "$pdir" ] || continue
-        pname="$(basename "$pdir")"
-        chown -R "${PUID}:${PGID}" "${CFG_DIR}/plugins/${pname}" 2>/dev/null || true
-    done
     exec su-exec "${PUID}:${PGID}" /app/mp-neo "$@"
 fi
 

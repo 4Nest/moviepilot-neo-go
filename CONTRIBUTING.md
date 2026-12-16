@@ -92,11 +92,11 @@ L0 领域契约层   domain / pkg/pluginsdk / web         -> 零基础设施依�
 
 - **隔离红线**：插件**严禁**导入 `internal/*`、直连宿主数据库或读取宿主 `app.env`/Cookie/密钥，所有受权能力必须经由 UDS `/host/v1/*` 能力桥按最小权限申请。
 - **优先独立分发**：非核心通用能力的插件建议在独立仓库开发，通过 `mp-neo plugin pack` 发布 `registry.json`；仅经管理员确认的官方核心插件才合入本仓 `plugins/`。
-- **新增/修改内置插件的 5 处必改同步点**（漏一处就会导致 Docker 镜像或 CI 异常）：
-  1. `Dockerfile`：Stage 1 **必须在 `cd /src/web && pnpm build` 之前** `COPY plugins/<name>/ui`（保证 Tailwind v4 `@source "../../../plugins"` 扫到插件独有样式类），并在 Stage 1/2 补齐 UI 与 Go 二进制构建及 `.builtin-rev`；
+- **新增/修改官方插件的 5 处必改同步点**（官方插件改由插件商店远程按需安装/升级，不再内置塞进 Docker 镜像）：
+  1. `Dockerfile`：Stage 1 **必须在 `cd /src/web && pnpm build` 之前** `COPY plugins/<name>/ui`（保证 Tailwind v4 `@source "../../../plugins"` 扫到官方插件 UI 独有样式类）；
   2. `Makefile`：`build-plugins`、`build-plugins-linux`、`unraid-hot-plugins`、`unraid-hot-full`；
-  3. `.github/workflows/ci.yml`：补齐对应插件 UI 构建步骤；
-  4. `plugins/registry.json`（及管理员签名的 `registry.json.sig`）；
+  3. `.github/workflows/ci.yml` 与 `.github/workflows/publish-official-plugins.yml`：补齐对应插件 UI 构建与发布列表；
+  4. 通过 `.github/workflows/publish-official-plugins.yml` 或本地 `mp-neo plugin pack` 发布四架构压缩包至 `plugins-dist` Release，并同步签名更新 `plugins/registry.json`（`.sig`）及 `internal/pluginhost/builtin_official_registry.json`（`.sig`）；
   5. 运行 `mp-neo plugin validate --build ./plugins/<name>` 与 `conformance` 一致性测试。
 
 ---

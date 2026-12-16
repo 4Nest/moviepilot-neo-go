@@ -49,7 +49,7 @@ const (
 
 	// OfficialRegistryPublicKeyHex 是内置于 mp-neo 二进制的官方插件源 ed25519 公钥（hex 编码 32 字节）。
 	// 该公钥对应官方仓库签名私钥，用于校验 official registry.json 与 verified_publishers 列表完整性。
-	OfficialRegistryPublicKeyHex = "e98b90c6a0ee59150aeef71f33c0c49439b9a4ba8988867717774e1182aaab0f"
+	OfficialRegistryPublicKeyHex = "044ff9c184a1e61649f2add735d4d6b530016b5d066e70e13b8f8df7f03ad072"
 
 	// 安全解压默认硬上限（512MB 总量、5000 个文件）
 	MaxArchiveExtractBytes = 512 << 20
