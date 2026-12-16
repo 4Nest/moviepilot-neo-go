@@ -112,7 +112,8 @@ func TestUnraidAuditWebhookTokenAndTelegramAuth(t *testing.T) {
 		},
 	}
 	tgNoSecret := notify.NewTelegramClient(notify.TelegramConfig{
-		BotToken: "123456:NOSECRET",
+		BotToken:      "123456:NOSECRET",
+		DefaultChatID: "100",
 	})
 
 	srv, _, bus, cleanup := newAuditSecServer(t, apiTok, nil, tgNoSecret, tgHandler)
@@ -235,6 +236,7 @@ func TestUnraidAuditWebhookTokenAndTelegramAuth(t *testing.T) {
 	// 4. Telegram Webhook: 配置了 webhookSecret 后严格校 X-Telegram-Bot-Api-Secret-Token（即使带了 API_TOKEN 缺 Secret 仍拒）
 	tgWithSecret := notify.NewTelegramClient(notify.TelegramConfig{
 		BotToken:      "123456:WITHSECRET",
+		DefaultChatID: "100",
 		WebhookSecret: "tg-secret-999",
 	})
 	srv.SetTelegramClient(tgWithSecret)
