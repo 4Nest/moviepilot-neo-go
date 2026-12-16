@@ -312,8 +312,33 @@ func TestQueryEarlyStopZstAvoidsOldArchives(t *testing.T) {
 	if zstCount < 3 {
 		t.Fatalf("测试前至少应有 3 个 .jsonl.zst 归档，实际=%d", zstCount)
 	}
-	activeRaw, _ := os.ReadFile(filepath.Join(dir, "scopes", "subscribe.jsonl"))
+	// 若最后一条日志恰好卡在 RotateMaxBytes 边界触发轮转导致活跃文件行数不足，
+	// 用足够大的 RotateMaxBytes 稳定补齐活跃文件，避免受时间戳长度波动影响。
+	activePath := filepath.Join(dir, "scopes", "subscribe.jsonl")
+	activeRaw, _ := os.ReadFile(activePath)
 	activeLines := strings.Count(string(activeRaw), "\n")
+	if activeLines < 15 {
+		mgrFill, fillErr := NewManager(Config{
+			LogDir:         dir,
+			DefaultLevel:   "INFO",
+			RingCapacity:   100,
+			RotateMaxBytes: 1024 * 1024,
+			MaxTotalBytes:  50 * 1024 * 1024,
+			BurstThreshold: 10000,
+		})
+		if fillErr != nil {
+			t.Fatal(fillErr)
+		}
+		fillLog := mgrFill.Logger(domain.ScopeSubscribe)
+		for i := 1; i <= 15-activeLines; i++ {
+			fillLog.Info("early stop active tail payload", "fill_idx", i)
+		}
+		if err := mgrFill.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		activeRaw, _ = os.ReadFile(activePath)
+		activeLines = strings.Count(string(activeRaw), "\n")
+	}
 	if activeLines < 12 {
 		t.Fatalf("活跃文件行数不足以覆盖测试断言: activeLines=%d", activeLines)
 	}
