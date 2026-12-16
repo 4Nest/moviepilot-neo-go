@@ -288,6 +288,22 @@ export function formatSiteLatency(seconds?: number): string {
 const siteIconCache = new Map<number, string>()
 const siteIconInflight = new Map<number, Promise<string>>()
 
+export function clearSiteFaviconCache(siteId?: number): void {
+  if (typeof siteId === 'number') {
+    siteIconCache.delete(siteId)
+    siteIconInflight.delete(siteId)
+    return
+  }
+  siteIconCache.clear()
+  siteIconInflight.clear()
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('mp:site-icon-cache-cleared', () => {
+    clearSiteFaviconCache()
+  })
+}
+
 export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
   if (siteIconCache.has(siteId)) {
     return siteIconCache.get(siteId) || ''

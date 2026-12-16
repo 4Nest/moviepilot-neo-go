@@ -22,6 +22,12 @@ export function clearSiteIconCache(siteId?: number): void {
   siteIconInFlight.clear()
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('mp:site-icon-cache-cleared', () => {
+    clearSiteIconCache()
+  })
+}
+
 function fetchSiteIconOnce(siteId: number): Promise<CachedSiteIconEntry> {
   const cached = siteIconMemoryCache.get(siteId)
   if (cached) return Promise.resolve(cached)
@@ -43,13 +49,13 @@ function fetchSiteIconOnce(siteId: number): Promise<CachedSiteIconEntry> {
         icon: iconRaw || null,
         fallback: Boolean(res && typeof res === 'object' && res.data?.fallback),
       }
-      siteIconMemoryCache.set(siteId, entry)
+      if (entry.icon) {
+        siteIconMemoryCache.set(siteId, entry)
+      }
       return entry
     })
     .catch(() => {
-      const entry: CachedSiteIconEntry = { icon: null, fallback: true }
-      siteIconMemoryCache.set(siteId, entry)
-      return entry
+      return { icon: null, fallback: true }
     })
     .finally(() => {
       siteIconInFlight.delete(siteId)
