@@ -36,6 +36,9 @@ func isCompressibleContentType(ct string) bool {
 		return true
 	}
 	low := strings.ToLower(ct)
+	if strings.Contains(low, "image/svg+xml") {
+		return true
+	}
 	if strings.Contains(low, "text/event-stream") ||
 		strings.Contains(low, "image/") ||
 		strings.Contains(low, "video/") ||
@@ -92,7 +95,18 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 			g.useGzip = true
 			g.Header().Del("Content-Length")
 			g.Header().Set("Content-Encoding", "gzip")
-			g.Header().Add("Vary", "Accept-Encoding")
+			hasVaryAE := false
+			for _, v := range g.Header().Values("Vary") {
+				for _, tok := range strings.Split(v, ",") {
+					if strings.EqualFold(strings.TrimSpace(tok), "Accept-Encoding") {
+						hasVaryAE = true
+						break
+					}
+				}
+			}
+			if !hasVaryAE {
+				g.Header().Add("Vary", "Accept-Encoding")
+			}
 			g.ResponseWriter.WriteHeader(g.statusCode)
 			gz := gzipWriterPool.Get().(*gzip.Writer)
 			gz.Reset(g.ResponseWriter)

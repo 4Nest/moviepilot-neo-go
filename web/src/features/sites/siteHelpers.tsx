@@ -284,50 +284,127 @@ export function formatSiteLatency(seconds?: number): string {
   return `${seconds.toFixed(1)}s`
 }
 
-// 站点真实图标模块级缓存与并发去重
-const siteIconCache = new Map<number, string>()
-const siteIconInflight = new Map<number, Promise<string>>()
+// 站点真实图标模块级缓存与并发去重（带 TTL、单站/全局世代隔离与跨懒加载路由清缓存同步）
+interface SiteFaviconCacheEntry {
+  icon: string
+  expiresAt: number
+}
 
-export function clearSiteFaviconCache(siteId?: number): void {
-  if (typeof siteId === 'number') {
+const SITE_FAVICON_TTL_MS = 24 * 60 * 60 * 1000
+const SITE_FAVICON_FALLBACK_TTL_MS = 5 * 60 * 1000
+const SITE_ICON_CLEARED_SS_KEY = 'mp-neo-site-icon-cleared-at'
+
+const siteIconCache = new Map<number, SiteFaviconCacheEntry>()
+const siteIconInflight = new Map<number, Promise<string>>()
+const siteIconListeners = new Set<(clearedSiteId?: number) => void>()
+const siteIconForceReloadIds = new Set<number>()
+const siteIconSiteEpochs = new Map<number, number>()
+const siteIconReloadedAllGen = new Map<number, number>()
+let siteIconGlobalEpoch = 0
+let siteIconForceReloadAllGen = (() => {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(SITE_ICON_CLEARED_SS_KEY) ? 1 : 0
+  } catch {
+    return 0
+  }
+})()
+
+function getCachedSiteFavicon(siteId: number): string | null {
+  const hit = siteIconCache.get(siteId)
+  if (!hit) return null
+  if (Date.now() >= hit.expiresAt) {
+    siteIconCache.delete(siteId)
+    return null
+  }
+  return hit.icon
+}
+
+function notifySiteIconListeners(clearedSiteId?: number): void {
+  for (const fn of siteIconListeners) {
+    fn(clearedSiteId)
+  }
+}
+
+export function clearSiteFaviconCache(siteId?: number, options?: { forceReload?: boolean }): void {
+  const forceReload = Boolean(options?.forceReload)
+  if (typeof siteId === 'number' && Number.isInteger(siteId) && siteId > 0) {
+    siteIconSiteEpochs.set(siteId, (siteIconSiteEpochs.get(siteId) ?? 0) + 1)
     siteIconCache.delete(siteId)
     siteIconInflight.delete(siteId)
+    if (forceReload) siteIconForceReloadIds.add(siteId)
+    notifySiteIconListeners(siteId)
     return
   }
+  siteIconGlobalEpoch += 1
   siteIconCache.clear()
   siteIconInflight.clear()
+  if (forceReload) {
+    siteIconForceReloadAllGen += 1
+  } else {
+    siteIconForceReloadIds.clear()
+    siteIconReloadedAllGen.clear()
+    siteIconForceReloadAllGen = 0
+  }
+  notifySiteIconListeners(undefined)
 }
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('mp:site-icon-cache-cleared', () => {
-    clearSiteFaviconCache()
+  window.addEventListener('mp:site-icon-cache-cleared', ev => {
+    const rawId = ev instanceof CustomEvent ? ev.detail?.siteId : undefined
+    const siteId = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0 ? rawId : undefined
+    clearSiteFaviconCache(siteId, { forceReload: true })
   })
 }
 
 export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
-  if (siteIconCache.has(siteId)) {
-    return siteIconCache.get(siteId) || ''
+  const cached = getCachedSiteFavicon(siteId)
+  if (cached !== null) {
+    return cached
   }
   const existing = siteIconInflight.get(siteId)
   if (existing) return existing
 
-  const task = (async () => {
+  const reqGlobalEpoch = siteIconGlobalEpoch
+  const reqSiteEpoch = siteIconSiteEpochs.get(siteId) ?? 0
+  const pendingGlobalReload =
+    siteIconForceReloadAllGen > 0 && (siteIconReloadedAllGen.get(siteId) ?? 0) < siteIconForceReloadAllGen
+  const shouldBypassHttpCache = siteIconForceReloadIds.delete(siteId) || pendingGlobalReload
+  if (pendingGlobalReload) {
+    siteIconReloadedAllGen.set(siteId, siteIconForceReloadAllGen)
+  }
+
+  let task!: Promise<string>
+  task = (async () => {
     try {
-      const res = await api.get<{ success?: boolean; data?: { icon?: string }; icon?: string }>(`site/icon/${siteId}`)
+      const res = shouldBypassHttpCache
+        ? await api.get<{ success?: boolean; data?: { icon?: string; fallback?: boolean }; icon?: string }>(
+            `site/icon/${siteId}`,
+            undefined,
+            { cache: 'reload' },
+          )
+        : await api.get<{ success?: boolean; data?: { icon?: string; fallback?: boolean }; icon?: string }>(
+            `site/icon/${siteId}`,
+          )
       const icon =
         typeof res?.data?.icon === 'string'
           ? res.data.icon.trim()
           : typeof res?.icon === 'string'
             ? res.icon.trim()
             : ''
-      if (icon) {
-        siteIconCache.set(siteId, icon)
+      const isFallback = Boolean(res && typeof res === 'object' && res.data?.fallback)
+      if (icon && reqGlobalEpoch === siteIconGlobalEpoch && reqSiteEpoch === (siteIconSiteEpochs.get(siteId) ?? 0)) {
+        siteIconCache.set(siteId, {
+          icon,
+          expiresAt: Date.now() + (isFallback ? SITE_FAVICON_FALLBACK_TTL_MS : SITE_FAVICON_TTL_MS),
+        })
       }
       return icon
     } catch {
       return ''
     } finally {
-      siteIconInflight.delete(siteId)
+      if (siteIconInflight.get(siteId) === task) {
+        siteIconInflight.delete(siteId)
+      }
     }
   })()
 
@@ -344,31 +421,54 @@ export function SiteFavicon({
   size?: 'sm' | 'md'
   className?: string
 }) {
-  const [iconSrc, setIconSrc] = useState<string>(() => (site.id ? siteIconCache.get(site.id) || '' : ''))
+  const [cacheVersion, setCacheVersion] = useState(0)
+  const [iconSrc, setIconSrc] = useState<string>(() => (site.id ? getCachedSiteFavicon(site.id) || '' : ''))
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
   const imgRef = useRef<HTMLImageElement | null>(null)
+  const iconSrcRef = useRef(iconSrc)
+  iconSrcRef.current = iconSrc
+
+  useEffect(() => {
+    const onCleared = (clearedSiteId?: number) => {
+      if (clearedSiteId === undefined || clearedSiteId === site.id) {
+        setCacheVersion(v => v + 1)
+      }
+    }
+    siteIconListeners.add(onCleared)
+    return () => {
+      siteIconListeners.delete(onCleared)
+    }
+  }, [site.id])
 
   useEffect(() => {
     setFailed(false)
-    setLoaded(false)
     if (!site.id) {
       setIconSrc('')
+      setLoaded(false)
       return
     }
-    const cached = siteIconCache.get(site.id)
+    const cached = getCachedSiteFavicon(site.id)
     if (cached) {
+      if (iconSrcRef.current !== cached) {
+        setLoaded(false)
+      }
       setIconSrc(cached)
       return
     }
+    setIconSrc('')
+    setLoaded(false)
     let cancelled = false
     void fetchSiteIconDataUri(site.id).then(uri => {
-      if (!cancelled) setIconSrc(uri)
+      if (!cancelled) {
+        setIconSrc(uri)
+        if (!uri) setLoaded(false)
+      }
     })
     return () => {
       cancelled = true
     }
-  }, [site.id])
+  }, [site.id, cacheVersion])
 
   useEffect(() => {
     if (!iconSrc || failed) return
@@ -376,7 +476,7 @@ export function SiteFavicon({
     if (img && img.complete && img.naturalWidth > 0) {
       setLoaded(true)
     }
-  }, [iconSrc, failed])
+  }, [iconSrc, failed, site.id, cacheVersion])
 
   const initial = (site.name || site.domain || 'S').trim().slice(0, 1).toUpperCase()
   const isPrivateSite = !site.public
@@ -385,6 +485,7 @@ export function SiteFavicon({
 
   return (
     <div
+      aria-hidden="true"
       className={cn(
         boxCls,
         'relative bg-[var(--tile-bg)] border border-[var(--mp-hairline)] flex items-center justify-center shrink-0 overflow-hidden',
@@ -398,9 +499,10 @@ export function SiteFavicon({
       )}
       {iconSrc && !failed && (
         <img
+          key={iconSrc}
           ref={imgRef}
           src={iconSrc}
-          alt={site.name}
+          alt=""
           decoding="async"
           onLoad={e => {
             if (e.currentTarget.naturalWidth > 0) {
@@ -414,7 +516,7 @@ export function SiteFavicon({
             setFailed(true)
           }}
           className={cn(
-            'absolute inset-0 p-1 h-full w-full object-contain transition-opacity duration-150',
+            'absolute inset-0 p-1 h-full w-full object-contain transition-opacity duration-150 motion-reduce:transition-none',
             loaded ? 'opacity-100' : 'opacity-0 pointer-events-none',
             isPrivateSite && 'mp-privacy-media',
           )}

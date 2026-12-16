@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"html"
+	"image/png"
 	"io"
 	"mime"
 	"net"
@@ -2957,29 +2958,34 @@ func newCachedSiteIcon(data []byte, ct string, fallback bool) *cachedSiteIcon {
 	}
 }
 
-func etagMatchesIfNoneMatch(headerVal, currentETag string) bool {
-	if strings.TrimSpace(headerVal) == "" || currentETag == "" {
+func etagMatchesIfNoneMatch(headerVals []string, currentETag string) bool {
+	if len(headerVals) == 0 || currentETag == "" {
 		return false
 	}
 	stripWeak := func(v string) string {
 		v = strings.TrimSpace(v)
-		if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
-			v = strings.TrimSpace(v[2:])
+		if strings.HasPrefix(v, `W/"`) {
+			v = v[2:]
 		}
 		return v
 	}
 	want := stripWeak(currentETag)
-	for _, part := range strings.Split(headerVal, ",") {
-		cand := strings.TrimSpace(part)
-		if cand == "*" || stripWeak(cand) == want {
-			return true
+	for _, headerVal := range headerVals {
+		if strings.TrimSpace(headerVal) == "" {
+			continue
+		}
+		for _, part := range strings.Split(headerVal, ",") {
+			cand := strings.TrimSpace(part)
+			if cand == "*" || (cand != "" && stripWeak(cand) == want) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // slimMultiFrameICO 将多分辨率合集 .ico 精选为单个清晰帧（优先 48/64/32 px），大幅降低大体积历史图标传输开销；
-// 若选中帧本身为内嵌 PNG，则直接提取为 image/png；任何格式/越界异常均原样无损回退。
+// 若选中帧本身为内嵌 PNG，经 png.DecodeConfig 校验合法后直接提取为 image/png；任何格式/越界异常均原样无损回退。
 func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 	if ct != "image/x-icon" || len(data) < 22 {
 		return data, ct
@@ -2992,8 +2998,9 @@ func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 	if count <= 1 || count > 64 {
 		return data, ct
 	}
-	dirEnd := 6 + count*16
-	if len(data) < dirEnd {
+	dirEnd := uint64(6 + count*16)
+	dataLen := uint64(len(data))
+	if dataLen < dirEnd {
 		return data, ct
 	}
 
@@ -3002,8 +3009,8 @@ func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 		dim   int
 		bpp   int
 		isPNG bool
-		off   int
-		sz    int
+		off   uint64
+		sz    uint64
 	}
 	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 	var frames []icoFrame
@@ -3018,9 +3025,9 @@ func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 			h = 256
 		}
 		bpp := int(binary.LittleEndian.Uint16(ent[6:8]))
-		sz := int(binary.LittleEndian.Uint32(ent[8:12]))
-		off := int(binary.LittleEndian.Uint32(ent[12:16]))
-		if sz <= 0 || off < dirEnd || off+sz > len(data) || off+sz < off {
+		sz := uint64(binary.LittleEndian.Uint32(ent[8:12]))
+		off := uint64(binary.LittleEndian.Uint32(ent[12:16]))
+		if sz == 0 || off < dirEnd || off > dataLen || sz > dataLen-off {
 			continue
 		}
 		payload := data[off : off+sz]
@@ -3028,6 +3035,21 @@ func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 		dim := w
 		if h > dim {
 			dim = h
+		}
+		if isPNG {
+			// 仅解析 IHDR 头校验合法 PNG（零像素内存分配），防止残缺/伪造帧击败正常 BMP 帧
+			cfg, err := png.DecodeConfig(bytes.NewReader(payload))
+			if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
+				continue
+			}
+			dim = cfg.Width
+			if cfg.Height > dim {
+				dim = cfg.Height
+			}
+			// Microsoft ICO 规范中内嵌 PNG 帧目录项的 wBitCount 常为 0，默认按 32-bit 参与排序
+			if bpp == 0 {
+				bpp = 32
+			}
 		}
 		frames = append(frames, icoFrame{
 			entry: ent,
@@ -3042,7 +3064,7 @@ func slimMultiFrameICO(data []byte, ct string) ([]byte, string) {
 		return data, ct
 	}
 
-	frameRank := func(f icoFrame) (tier int, dist int, negBPP int, pngPref int, sz int) {
+	frameRank := func(f icoFrame) (tier int, dist int, negBPP int, pngPref int, sz uint64) {
 		switch {
 		case f.dim >= 32 && f.dim <= 64:
 			tier = 0
@@ -3179,9 +3201,13 @@ func (s *Server) handleSiteIcon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Add("Vary", "Authorization")
+	w.Header().Add("Vary", "Cookie")
 	w.Header().Add("Vary", "Accept")
+	if !wantRaw {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
 
-	if etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+	if etagMatchesIfNoneMatch(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -3218,12 +3244,13 @@ func (s *Server) loadSiteIconFromDB(ctx context.Context, domainStr string) *cach
 	if b64 == "" {
 		return nil
 	}
-	headerCT := ""
 	rawB64 := b64
-	if strings.HasPrefix(b64, "data:") {
-		if idx := strings.Index(b64, ";base64,"); idx > 5 {
-			headerCT = b64[5:idx]
-			rawB64 = b64[idx+8:]
+	prefix := b64[:min(64, len(b64))]
+	// 直接在原串上查找逗号定位载荷起点，避免 strings.ToLower 对某些 UTF-8 字符扩容导致索引越界 panic
+	if comma := strings.IndexByte(prefix, ','); comma >= 5 {
+		hdr := strings.ToLower(prefix[:comma])
+		if strings.HasPrefix(hdr, "data:") && strings.HasSuffix(hdr, ";base64") {
+			rawB64 = b64[comma+1:]
 		}
 	}
 	rawB64 = strings.Map(func(r rune) rune {
@@ -3232,15 +3259,19 @@ func (s *Server) loadSiteIconFromDB(ctx context.Context, domainStr string) *cach
 		}
 		return r
 	}, rawB64)
-	decoded, err := base64.StdEncoding.DecodeString(rawB64)
-	if err != nil {
-		decoded, err = base64.RawStdEncoding.DecodeString(rawB64)
-	}
-	if err != nil || len(decoded) == 0 {
+	// 与远端拉取 2 MiB 上限对齐，防止超大 DB 脏值撑爆缓存内存
+	if len(rawB64) == 0 || len(rawB64) > 3<<20 {
 		return nil
 	}
-	// 始终按真实魔数重新探测与规范化 MIME（修复存量 siteicon 统一写死 data:image/ico;base64 的历史遗留，同时过滤 HTML/SVG 脏载荷）
-	ct := detectIconContentType(decoded, headerCT)
+	decoded, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(rawB64, "="))
+	}
+	if err != nil || len(decoded) == 0 || len(decoded) > 2<<20 {
+		return nil
+	}
+	// 始终按真实魔数白名单探测并规范化 MIME，自动过滤 HTML/SVG/文本脏载荷
+	ct := detectIconContentType(decoded, "")
 	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
 		return nil
 	}
@@ -3292,12 +3323,6 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 	if err != nil || len(data) == 0 {
 		return nil
 	}
-	// 排除 HTML 错误页 / 防火墙拦截页
-	trimmed := bytes.TrimSpace(data)
-	prefixLow := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
-	if strings.HasPrefix(prefixLow, "<!doctype") || strings.HasPrefix(prefixLow, "<html") {
-		return nil
-	}
 	ct := detectIconContentType(data, resp.Header.Get("Content-Type"))
 	if ct == "" || strings.Contains(strings.ToLower(ct), "svg") {
 		return nil
@@ -3305,12 +3330,13 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 	return newCachedSiteIcon(data, ct, false)
 }
 
-func detectIconContentType(data []byte, headerCT string) string {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
+// detectIconContentType 严格基于二进制魔数白名单识别真实图片类型，不盲信外部 Content-Type 或历史 data: 头，
+// 防止带 UTF-8 BOM / HTML 注释 / JSON 错误页的载荷伪装为 image/ico 透传或污染缓存。
+func detectIconContentType(data []byte, _ string) string {
+	if len(data) == 0 {
 		return ""
 	}
-	// 优先通过魔数校验真实图片类型
+	// 严格二进制光栅图魔数白名单
 	switch {
 	case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
 		return "image/png"
@@ -3322,23 +3348,19 @@ func detectIconContentType(data []byte, headerCT string) string {
 		return "image/gif"
 	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
 		return "image/webp"
-	case len(data) >= 2 && data[0] == 'B' && data[1] == 'M':
+	case len(data) >= 14 && data[0] == 'B' && data[1] == 'M' &&
+		data[6] == 0 && data[7] == 0 && data[8] == 0 && data[9] == 0 &&
+		binary.LittleEndian.Uint32(data[10:14]) >= 14:
 		return "image/bmp"
-	case bytes.Contains(bytes.ToLower(trimmed[:min(256, len(trimmed))]), []byte("<svg")):
+	case len(data) >= 12 && bytes.Equal(data[4:8], []byte("ftyp")) &&
+		(bytes.Equal(data[8:12], []byte("avif")) || bytes.Equal(data[8:12], []byte("avis"))):
+		return "image/avif"
+	}
+	// 去除可选 UTF-8 BOM 后识别 SVG（由调用方统一拒绝）
+	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) > 0 && bytes.Contains(bytes.ToLower(trimmed[:min(512, len(trimmed))]), []byte("<svg")) {
 		return "image/svg+xml"
-	}
-	// 拦截 HTML 错误页 / 防火墙拦截页，避免被非标准 headerCT 放行
-	prefixLow := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
-	if strings.HasPrefix(prefixLow, "<!doctype") || strings.HasPrefix(prefixLow, "<html") || strings.HasPrefix(prefixLow, "<?xml") {
-		return ""
-	}
-	low := strings.ToLower(strings.TrimSpace(strings.Split(headerCT, ";")[0]))
-	switch low {
-	case "image/ico", "image/icon", "image/vnd.microsoft.icon":
-		return "image/x-icon"
-	}
-	if strings.HasPrefix(low, "image/") {
-		return low
 	}
 	return ""
 }

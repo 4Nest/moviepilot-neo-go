@@ -1292,8 +1292,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
             calendar_count: 36,
             buckets: [
               { name: 'core', label: '通用业务缓存', backend: 'otter_wtinylfu', size: 2, capacity: 4096, weighted: false, hits: 0, misses: 2, evictions: 0, hit_rate: 0 },
-              { name: 'metadata:detail', label: '聚合详情缓存', backend: 'otter_wtinylfu', size: 40, capacity: 2048, weighted: false, hits: 60, misses: 40, evictions: 1, hit_rate: 0.6 },
-              { name: 'mediaproxy:edge', label: 'Neo-Warp 边缘缓存', backend: 'otter_wtinylfu', size: 8, capacity: 134217728, weighted: true, used_bytes: 10485760, hits: 40, misses: 10, evictions: 2, hit_rate: 0.8 },
+              { name: 'metadata:detail', label: '聚合详情缓存', backend: 'otter_wtinylfu', size: 40, capacity: 2048, weighted: false, hits: 10, misses: 90, evictions: 1, hit_rate: 10 },
+              { name: 'mediaproxy:edge', label: 'Neo-Warp 边缘缓存', backend: 'otter_wtinylfu', size: 8, capacity: 134217728, weighted: true, used_bytes: 10485760, hits: 90, misses: 10, evictions: 2, hit_rate: 0.9 },
             ],
           },
         }
@@ -1309,25 +1309,49 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     )
 
     expect(await screen.findByText('otter/v2 (W-TinyLFU)')).toBeInTheDocument()
-    // 聚合条目: 2 + 40 + 8 = 50；非权重容量: 4096 + 2048 = 6144
-    expect(screen.getByText('50 / 6144')).toBeInTheDocument()
-    // 聚合命中率: (0 + 60 + 40) / (2 + 100 + 50) = 100 / 152 = 65.8%
-    expect(screen.getByText('65.8%')).toBeInTheDocument()
-    expect(screen.getByText('100 / 52')).toBeInTheDocument()
+    // 非权重条目独立统计: 2 + 40 = 42；非权重容量: 4096 + 2048 = 6144（不与字节权重桶条目数混算）
+    expect(screen.getByText('42 / 6144')).toBeInTheDocument()
+    // 聚合命中率: (0 + 10 + 90) / (2 + 100 + 100) = 100 / 202 = 49.5%
+    expect(screen.getByText('49.5%')).toBeInTheDocument()
+    expect(screen.getByText('100 / 102')).toBeInTheDocument()
     expect(screen.getByText('边缘占用 10.0 MB / 128.0 MB')).toBeInTheDocument()
     expect(screen.getByText('聚合详情缓存')).toBeInTheDocument()
     expect(screen.getByText('10.0 MB / 128.0 MB (8 项)')).toBeInTheDocument()
+    // 10% 命中率不得误标绿色 (--status-ok)
+    const lowRateEl = screen.getByText('10.0%')
+    expect(lowRateEl.className).not.toContain('--status-ok')
     expect(screen.getByText('Neo-Warp 302 与边缘缓存')).toBeInTheDocument()
     expect(screen.getByText('115 上传哈希缓存')).toBeInTheDocument()
 
-    // 触发 mediaproxy（索引 5）二次确认清理
-    const clearBtns = screen.getAllByRole('button', { name: /^清理$/ })
-    expect(clearBtns).toHaveLength(7)
-    fireEvent.click(clearBtns[5])
-    fireEvent.click(await screen.findByRole('button', { name: /确认清理/ }))
-    await waitFor(() => {
-      expect(mockedDelete).toHaveBeenCalledWith('system/cache/clear', { params: { prefix: 'mediaproxy' } })
-    })
+    // 触发 site_icon 清理：按语义 aria-describedby 定位并验证派发 mp:site-icon-cache-cleared 事件
+    let clearEventCount = 0
+    const onIconCleared = () => {
+      clearEventCount += 1
+    }
+    window.addEventListener('mp:site-icon-cache-cleared', onIconCleared)
+    try {
+      const siteIconClearBtn = document.querySelector('button[aria-describedby="cache-scope-site_icon"]') as HTMLButtonElement
+      expect(siteIconClearBtn).toBeTruthy()
+      fireEvent.click(siteIconClearBtn)
+      fireEvent.click(await screen.findByRole('button', { name: /确认清理/ }))
+      await waitFor(() => {
+        expect(mockedDelete).toHaveBeenCalledWith('system/cache/clear', { params: { prefix: 'site_icon' } })
+        expect(clearEventCount).toBe(1)
+        expect(screen.queryByRole('button', { name: /确认清理/ })).not.toBeInTheDocument()
+      })
+
+      // 触发 mediaproxy 清理：不应误发 mp:site-icon-cache-cleared 事件
+      const mediaProxyClearBtn = document.querySelector('button[aria-describedby="cache-scope-mediaproxy"]') as HTMLButtonElement
+      expect(mediaProxyClearBtn).toBeTruthy()
+      fireEvent.click(mediaProxyClearBtn)
+      fireEvent.click(await screen.findByRole('button', { name: /确认清理/ }))
+      await waitFor(() => {
+        expect(mockedDelete).toHaveBeenCalledWith('system/cache/clear', { params: { prefix: 'mediaproxy' } })
+      })
+      expect(clearEventCount).toBe(1)
+    } finally {
+      window.removeEventListener('mp:site-icon-cache-cleared', onIconCleared)
+    }
     r.unmount()
   })
 })
