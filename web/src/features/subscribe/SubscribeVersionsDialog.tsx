@@ -230,11 +230,13 @@ export function SubscribeVersionsDialog({
                 const vp = localSub?.version_progress?.[vid]
                 const completed = Boolean(vp?.completed || (vp?.lack_episode !== undefined && vp.lack_episode === 0))
                 const totalEp = vp?.total_episode ?? localSub?.total_episode ?? 0
-                const completedEps = Array.isArray(vp?.completed_episodes)
-                  ? vp.completed_episodes.length
-                  : totalEp > 0 && vp?.lack_episode !== undefined
-                    ? Math.max(0, totalEp - vp.lack_episode)
-                    : 0
+                const hasVpLack = typeof vp?.lack_episode === 'number' && Number.isFinite(vp.lack_episode)
+                const completedEps =
+                  totalEp > 0 && hasVpLack
+                    ? Math.max(0, totalEp - Math.max(0, Math.trunc(vp!.lack_episode!)))
+                    : Array.isArray(vp?.completed_episodes)
+                      ? vp.completed_episodes.length
+                      : 0
                 const pct =
                   completed
                     ? 100

@@ -280,6 +280,37 @@ describe('进度计算、集数格式化、下集倒计时与过滤规则组选�
         lack_episode: 0,
       }),
     ).toEqual({ total: 0, completed: 3, lack: 0, percent: 100 })
+
+    // 设置了起始集数（如从第 49 集起追共 60 集，仅缺第 60 集）时应按整季口径 total - lack 计算，不把局部 11 集错算为 11/60
+    expect(
+      getSubscribeProgress({
+        state: 'R',
+        total_episode: 60,
+        completed_episodes: [49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59],
+        lack_episode: 1,
+      }),
+    ).toEqual({ total: 60, completed: 59, lack: 1, percent: (59 / 60) * 100 })
+
+    // 起始第 9 集、总 13 集、仅下载第 11 集且缺 [9,10,12,13] 共 4 集时，应显示 9/13
+    expect(
+      getSubscribeProgress({
+        state: 'R',
+        total_episode: 13,
+        completed_episodes: [11],
+        lack_episode: 4,
+      }),
+    ).toEqual({ total: 13, completed: 9, lack: 4, percent: (9 / 13) * 100 })
+
+    // 无 lack_episode 时可通过 missing_episodes 精确推导整季已完成数
+    expect(
+      getSubscribeProgress({
+        state: 'R',
+        season: 1,
+        total_episode: 12,
+        completed_episodes: [9, 10],
+        missing_episodes: { '1': [11, 12] },
+      }),
+    ).toEqual({ total: 12, completed: 10, lack: 2, percent: (10 / 12) * 100 })
   })
 
   it('融合订阅自身字段与新 7 天 episodes 排期提取下集播出倒计时', () => {

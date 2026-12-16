@@ -202,11 +202,13 @@ export function SubscribeCard({
     handleCardClick()
   }
 
+  const startEpHint =
+    typeof sub.start_episode === 'number' && sub.start_episode > 1 ? `第 ${Math.trunc(sub.start_episode)} 集起追 · ` : ''
   const progressTooltip =
     sub.type !== '电影' && safeTotal > 0
       ? segments.isDualSegment
-        ? `已下载 ${progress.completed} 集 · 已洗版 ${sub.completed_episode ?? 0} 集 · 共 ${safeTotal} 集（缺 ${progress.lack} 集）`
-        : `已完成 ${progress.completed} / ${safeTotal} 集（缺 ${progress.lack} 集）`
+        ? `已下载 ${progress.completed} 集 · 已洗版 ${sub.completed_episode ?? 0} 集 · 共 ${safeTotal} 集（${startEpHint}缺 ${progress.lack} 集）`
+        : `已完成 ${progress.completed} / ${safeTotal} 集（${startEpHint}缺 ${progress.lack} 集）`
       : undefined
 
   const progressAriaLabel =

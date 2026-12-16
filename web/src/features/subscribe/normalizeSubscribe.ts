@@ -551,7 +551,11 @@ export function extractUserNote(sub?: { user_note?: unknown; note?: unknown } | 
 }
 
 /**
- * 计算剧集订阅进度：统一兼容 Go 后端 completed_episodes[]、missing_episodes、total_episode、lack_episode 与旧 completed_episode。
+ * 计算剧集订阅进度：
+ * - 当已知整季总集数 total_episode 且服务端返回了 lack_episode 或 missing_episodes 时，
+ *   以整季口径 completed = max(0, total - lack) 计算，避免设置了 start_episode（如从第 49 集起追）
+ *   或媒体库原有老集、多版本交集等场景下，拿局部 completed_episodes.length 除以整季 total_episode 造成进度失真。
+ * - 当 total_episode 未知（0）或缺少缺集字段时，回退使用 completed_episodes.length / completed_episode。
  */
 export function getSubscribeProgress(
   sub?: Pick<
@@ -565,31 +569,31 @@ export function getSubscribeProgress(
   const hasCompletedArr = Array.isArray(sub.completed_episodes)
   const completedArrLen = hasCompletedArr ? toNumberArray(sub.completed_episodes).length : 0
   const hasLack = typeof sub.lack_episode === 'number' && Number.isFinite(sub.lack_episode)
+  const hasMissingMap = Boolean(sub.missing_episodes && typeof sub.missing_episodes === 'object')
+
+  let lackFromSource = 0
+  if (hasLack) {
+    lackFromSource = Math.max(0, Math.trunc(sub.lack_episode!))
+  } else if (hasMissingMap) {
+    const seasonKey = String(sub.season && sub.season > 0 ? sub.season : 1)
+    const missingMap = sub.missing_episodes!
+    if (Array.isArray(missingMap[seasonKey])) {
+      lackFromSource = toNumberArray(missingMap[seasonKey]).length
+    } else {
+      lackFromSource = Object.values(missingMap).reduce((acc, arr) => acc + toNumberArray(arr).length, 0)
+    }
+  }
 
   let completed = 0
-  if (completedArrLen > 0) {
+  if (total > 0 && (hasLack || hasMissingMap)) {
+    completed = Math.max(0, total - lackFromSource)
+  } else if (completedArrLen > 0) {
     completed = completedArrLen
   } else if (typeof sub.completed_episode === 'number' && Number.isFinite(sub.completed_episode)) {
     completed = Math.max(0, Math.trunc(sub.completed_episode))
-  } else if (hasCompletedArr && !hasLack) {
-    completed = 0
-  } else if (total > 0 && hasLack) {
-    completed = Math.max(0, total - Math.max(0, Math.trunc(sub.lack_episode!)))
   }
 
-  let lack = 0
-  if (hasLack) {
-    lack = Math.max(0, Math.trunc(sub.lack_episode!))
-  } else if (sub.missing_episodes && typeof sub.missing_episodes === 'object') {
-    const seasonKey = String(sub.season && sub.season > 0 ? sub.season : 1)
-    if (Array.isArray(sub.missing_episodes[seasonKey])) {
-      lack = toNumberArray(sub.missing_episodes[seasonKey]).length
-    } else {
-      lack = Object.values(sub.missing_episodes).reduce((acc, arr) => acc + toNumberArray(arr).length, 0)
-    }
-  } else if (total > 0) {
-    lack = Math.max(0, total - completed)
-  }
+  const lack = hasLack || hasMissingMap ? lackFromSource : total > 0 ? Math.max(0, total - completed) : 0
 
   const stateMeta = getSubscribeStateMeta(sub.state)
   let percent = 0
