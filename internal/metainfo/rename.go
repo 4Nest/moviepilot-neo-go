@@ -1,6 +1,7 @@
 package metainfo
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -271,6 +272,16 @@ func RenderRenamePath(templateStr string, renameDict map[string]any, baseDir str
 		}
 	}
 
+	return SanitizeRenderedPath(rendered, baseDir, opts...)
+}
+
+// SanitizeRenderedPath 对模板或插件重命名 Hook 产出的原始相对路径执行统一安全清洗、防穿越、防盘符与保尾截断校验。
+func SanitizeRenderedPath(rendered string, baseDir string, opts ...RenameContextOptions) (string, error) {
+	isWindows := runtime.GOOS == "windows"
+	if len(opts) > 0 && opts[0].WindowsMode {
+		isWindows = true
+	}
+
 	rawRender := strings.TrimSpace(rendered)
 	if rawRender == "" {
 		return "", fmt.Errorf("重命名模板渲染结果为空")
@@ -330,6 +341,54 @@ func RenderRenamePath(templateStr string, renameDict map[string]any, baseDir str
 		return "", fmt.Errorf("重命名路径超出目标媒体库目录范围: %s", rawRender)
 	}
 	return finalPath, nil
+}
+
+// ApplyTransferRenameHook 在主程序渲染出初始相对路径后，同步调用所有已启用 transfer.rename 插件链（如 SmartRename），
+// 并对插件改写结果重新执行 SanitizeRenderedPath 安全清洗；插件未启用、未改动或结果不合法时无损回退原 rendered。
+func ApplyTransferRenameHook(
+	ctx context.Context,
+	invoker domain.TransferRenameHookInvoker,
+	templateStr string,
+	renameDict map[string]any,
+	media *domain.MediaInfo,
+	rendered string,
+	baseDir string,
+	opts ...RenameContextOptions,
+) string {
+	if invoker == nil || strings.TrimSpace(rendered) == "" {
+		return rendered
+	}
+	in := domain.TransferRenameHookInput{
+		TemplateString: templateStr,
+		RenameDict:     renameDict,
+		RenderStr:      rendered,
+	}
+	if media != nil {
+		in.Category = strings.TrimSpace(media.Category)
+		in.TMDBID = media.TMDBID
+		in.MediaType = string(media.Type)
+	}
+	if in.Category == "" && renameDict != nil {
+		if c, ok := renameDict["category"].(string); ok {
+			in.Category = strings.TrimSpace(c)
+		}
+	}
+	if in.TMDBID == 0 && renameDict != nil {
+		if rawID, ok := renameDict["tmdbid"].(string); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(rawID)); err == nil && n > 0 {
+				in.TMDBID = n
+			}
+		}
+	}
+	res := invoker.InvokeTransferRename(ctx, in)
+	if !res.Updated || strings.TrimSpace(res.UpdatedStr) == "" || res.UpdatedStr == rendered {
+		return rendered
+	}
+	sanitized, err := SanitizeRenderedPath(res.UpdatedStr, baseDir, opts...)
+	if err != nil || strings.TrimSpace(sanitized) == "" {
+		return rendered
+	}
+	return sanitized
 }
 
 func normalizeJinjaToPongo(tpl string) string {

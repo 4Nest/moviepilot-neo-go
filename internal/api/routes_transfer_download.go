@@ -2313,6 +2313,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			tpl := s.loadConfiguredRenameFormat(runCtx, mType)
 			ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+			usedTpl := tpl
 			rendered, rerr := metainfo.RenderRenamePath(tpl, ctxMap, "")
 			if rerr != nil || strings.TrimSpace(rendered) == "" {
 				fallbackTpl := metainfo.MovieLibraryFormat
@@ -2320,10 +2321,12 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					fallbackTpl = metainfo.TVLibraryFormat
 				}
 				if fallbackTpl != tpl {
+					usedTpl = fallbackTpl
 					rendered, rerr = metainfo.RenderRenamePath(fallbackTpl, ctxMap, "")
 				}
 			}
 			if rerr == nil && strings.TrimSpace(rendered) != "" {
+				rendered = metainfo.ApplyTransferRenameHook(runCtx, s.transferRenameHooks(), usedTpl, ctxMap, media, rendered, "")
 				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(
 					runCtx, srcPath, mType, media.Category, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
 				)
@@ -3667,26 +3670,29 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
-		} else if isDir {
-			// 文件夹原地重命名预览：只取标准媒体目录名首段且不附加任何视频文件扩展名或库分类前缀
-			normOut := strings.Trim(strings.ReplaceAll(out, `\`, "/"), "/")
-			dirName := normOut
-			if idx := strings.Index(normOut, "/"); idx > 0 {
-				dirName = strings.TrimSpace(normOut[:idx])
-			}
-			if badExt := metainfo.ExtractSafeMediaExt(dirName); badExt != "" {
-				dirName = strings.TrimSpace(strings.TrimSuffix(dirName, badExt))
-			}
-			rendered = dirName
 		} else {
-			useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, mType, category, resolvedDestRoot, reqTypeDir, reqCatDir)
-			resolvedUseTypeDir = useTypeDir
-			resolvedUseCatDir = useCatDir
-			rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
-			if isBlurayPreview {
-				if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
-					if bdRel, berr := chain.BuildBlurayTargetRelPath(renderedRel, mType, parsed.Part, 1, blurayRootForPreview); berr == nil {
-						rendered = bdRel.String()
+			out = metainfo.ApplyTransferRenameHook(ctx, s.transferRenameHooks(), tpl, ctxMap, media, out, "")
+			if isDir {
+				// 文件夹原地重命名预览：只取标准媒体目录名首段且不附加任何视频文件扩展名或库分类前缀
+				normOut := strings.Trim(strings.ReplaceAll(out, `\`, "/"), "/")
+				dirName := normOut
+				if idx := strings.Index(normOut, "/"); idx > 0 {
+					dirName = strings.TrimSpace(normOut[:idx])
+				}
+				if badExt := metainfo.ExtractSafeMediaExt(dirName); badExt != "" {
+					dirName = strings.TrimSpace(strings.TrimSuffix(dirName, badExt))
+				}
+				rendered = dirName
+			} else {
+				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, mType, category, resolvedDestRoot, reqTypeDir, reqCatDir)
+				resolvedUseTypeDir = useTypeDir
+				resolvedUseCatDir = useCatDir
+				rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
+				if isBlurayPreview {
+					if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
+						if bdRel, berr := chain.BuildBlurayTargetRelPath(renderedRel, mType, parsed.Part, 1, blurayRootForPreview); berr == nil {
+							rendered = bdRel.String()
+						}
 					}
 				}
 			}

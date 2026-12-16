@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
   "description": "MoviePilot-Neo-Go 官方认证插件源索引",
-  "updated_at": "2026-12-16T02:36:41Z",
+  "updated_at": "2026-12-16T07:13:23Z",
   "plugins": [
     {
       "id": "DoubanRankPlus",
@@ -199,6 +199,49 @@
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SeedCleaner-2.0.0-linux-arm64.tar.gz",
           "sha256": "17c6fe84651f144176ece0e64022bd57bbbe12963b34edfbdbe62d7ba57bbd80",
           "size": 3156705
+        }
+      }
+    },
+    {
+      "id": "SmartRename",
+      "name": "智能重命名",
+      "version": "2.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "自定义适配多场景重命名（Go 原生移植）：支持按二级分类与 TMDB ID 覆写重命名模板、字段级分隔符统一、customization 自定义占位符分隔符、正则前后瞻词替换及实时重命名沙盒试跑。",
+      "author": "InfinityPacer (Go port)",
+      "author_url": "https://github.com/InfinityPacer/MoviePilot-Plugins",
+      "icon": "icon.png",
+      "label": "文件整理,重命名,正则替换",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "config:read",
+        "config:write",
+        "kv:read",
+        "kv:write",
+        "ui:esm"
+      ],
+      "requires": {},
+      "artifacts": {
+        "darwin/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-darwin-arm64.tar.gz",
+          "sha256": "eb576ff574769b03c016d380ce6a4c31cec9c4747eafd95241bac285d2b9663c",
+          "size": 4130935
+        },
+        "linux/amd64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-amd64.tar.gz",
+          "sha256": "6047e50c40216accaed44b95f5e73a14a7e85c24d0c055467fe9ef326e13a747",
+          "size": 4419032
+        },
+        "linux/arm/v7": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-armv7.tar.gz",
+          "sha256": "b5c533336d8977c8ff9bae1dfdfb8ad5e3d21d3de80cac1e4dd1c5bf8b075fa4",
+          "size": 4226477
+        },
+        "linux/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-arm64.tar.gz",
+          "sha256": "5877d4c9d27ed3ca38999c414868566a57b498544db7415efe6df0a2a86e89d5",
+          "size": 3984074
         }
       }
     },

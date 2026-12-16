@@ -1275,6 +1275,85 @@ func (m *Manager) InvokeSubscribeIntercept(ctx context.Context, username string,
 	return domain.HookDecision{Allow: true}
 }
 
+// InvokeTransferRename 实现 domain.TransferRenameHookInvoker：按 manifest.Order 升序依次调用
+// 全部声明了 transfer.rename Hook 的运行中插件，支持链式叠加 updated_str/rename_dict，单插件 800ms 硬超时自动熔断跳过。
+func (m *Manager) InvokeTransferRename(ctx context.Context, in domain.TransferRenameHookInput) domain.TransferRenameHookResult {
+	if m == nil || strings.TrimSpace(in.RenderStr) == "" {
+		return domain.TransferRenameHookResult{}
+	}
+	targets := m.runningHookPlugins(pluginsdk.HookTransferRename)
+	if len(targets) == 0 {
+		return domain.TransferRenameHookResult{}
+	}
+	// 按 manifest.Order 升序、同序按 ID 稳定排序，确保多插件链式执行确定性
+	sort.SliceStable(targets, func(i, j int) bool {
+		mi := targets[i].getManifest()
+		mj := targets[j].getManifest()
+		if mi.Order != mj.Order {
+			return mi.Order < mj.Order
+		}
+		return mi.ID < mj.ID
+	})
+
+	curDict := make(map[string]any, len(in.RenameDict))
+	for k, v := range in.RenameDict {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		curDict[k] = v
+	}
+	state := domain.TransferRenameHookResult{}
+	for _, mp := range targets {
+		mp.mu.RLock()
+		rt := mp.runtime
+		pid := mp.manifest.ID
+		mp.mu.RUnlock()
+		if rt == nil {
+			continue
+		}
+		req := pluginsdk.TransferRenameRequest{
+			TemplateString: in.TemplateString,
+			RenameDict:     curDict,
+			RenderStr:      in.RenderStr,
+			Updated:        state.Updated,
+			UpdatedStr:     state.UpdatedStr,
+			Source:         state.Source,
+			Category:       in.Category,
+			TMDBID:         in.TMDBID,
+			MediaType:      in.MediaType,
+		}
+		hCtx, cancel := context.WithTimeout(ctx, m.cfg.HookTimeout)
+		var resp pluginsdk.TransferRenameResponse
+		err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/hook/transfer-rename", req, &resp)
+		cancel()
+		if err != nil {
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hCtx.Err(), context.DeadlineExceeded)
+			m.logHost("WARN", "plugin:"+pid, "TransferRename Hook 超时或异常，熔断跳过该插件", map[string]any{
+				"timed_out": timedOut,
+				"error":     err.Error(),
+			})
+			continue
+		}
+		if len(resp.RenameDict) > 0 {
+			for k, v := range resp.RenameDict {
+				if !strings.HasPrefix(k, "_") {
+					curDict[k] = v
+				}
+			}
+		}
+		if resp.Updated && strings.TrimSpace(resp.UpdatedStr) != "" {
+			state.Updated = true
+			state.UpdatedStr = strings.TrimSpace(resp.UpdatedStr)
+			if strings.TrimSpace(resp.Source) != "" {
+				state.Source = strings.TrimSpace(resp.Source)
+			} else {
+				state.Source = pid
+			}
+		}
+	}
+	return state
+}
+
 // DispatchEvent 向声明订阅了对应事件（hooks 或 events）的运行中插件同步投递事件（带单调 seq 与 2s 超时）。
 func (m *Manager) DispatchEvent(ctx context.Context, ev pluginsdk.PluginEvent) {
 	if ev.Seq == 0 {

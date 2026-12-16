@@ -24,7 +24,7 @@
 - **可解释的识别、订阅与洗版**：自研 NeoLex 词法解析与四源元数据聚合（TMDB / 豆瓣 / Bangumi / AniList）；支持 `category.yaml` 二级分类、多版本订阅隔离、媒体库查重防重、洗版自动替旧，以及每轮可追溯的**决策记录**。
 - **多云原生存取（115 & 移动云盘）**：原生打通 **115 网盘**（OpenAPI + Cookie 双通道、CloudGuard 阶梯冷却、`/TempStream` 多端并发播放、LifeEvent 增量同步）与 **中国移动云盘（`u139`）**（新旧个人云、SHA256 秒传、15 天令牌自动续期、回收站安全删）。
 - **清爽 STRM 与 Neo-Warp 302 秒播**：生成零冗余参数的清爽 `.strm` 尾段路径（HMAC-SHA256 验签），本地伴生字幕无损跟随，入库 5ms MediaInfo 预探测，内置 Emby / Jellyfin 302 反代与两级预热，联动 Emby / Jellyfin / Plex 局部刷新与同步删片。
-- **工作流、插件隔离与 MCP**：内置拖拽式可视化工作流、独立子进程 + Unix Socket 权限隔离插件生态（官方插件商店提供 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward` 五款签名认证 Go 插件按需安装与升级），提供个人密钥细粒度授权的 `/api/v1/mcp` 接入，以及 Passkey / TOTP、多作用域实时日志与全站一键隐私模糊。
+- **工作流、插件隔离与 MCP**：内置拖拽式可视化工作流、独立子进程 + Unix Socket 权限隔离插件生态（官方插件商店提供 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward`、`SmartRename` 六款签名认证 Go 插件按需安装与升级），提供个人密钥细粒度授权的 `/api/v1/mcp` 接入，以及 Passkey / TOTP、多作用域实时日志与全站一键隐私模糊。
 
 ## 快速开始
 
@@ -77,7 +77,7 @@ docker compose up -d
    - 更新与插件：`MOVIEPILOT_AUTO_UPDATE`、`AUTO_UPDATE_RESOURCE`、`PIP_PROXY`、`CUSTOM_PIP_INDICES`、`PLUGIN_MARKET`、`PLUGIN_MIRROR`、`PLUGIN_AUTO_RELOAD`、`PACKAGE_CACHE_ROOT`、`PLUGIN_STATISTIC_SHARE`、`SUBSCRIBE_STATISTIC_SHARE`
    - 历史扩展与桥接：`RUST_ACCEL*`、`DOH_*`、`CLOAKBROWSER_*`、`EXTERNAL_MUVYO_*`、`MUVYO_BRIDGE_*`、`CIRVEL_*`、`MP_SERVER_HOST`、`MOVIEPILOT_URL`、`MOVIEPILOT_API_KEY`、`PLEX_PROXY_*`、`PLEX_302_ENABLE`、`AI_AGENT_*`、`AI_RECOMMEND_*`、`LLM_*`
    - 其他已移除项：`ANIME_GENREIDS`、`AUTO_DOWNLOAD_USER`、`DOWNLOAD_SUBTITLE`、`MEDIA_RECOGNIZE_SHARE`、`SCRAP_FOLLOW_TMDB`、`LOG_BACKUP_COUNT`、`SITEDATA_REFRESH_INTERVAL`、`SITE_CIRCUIT_BREAKER_COOLDOWN`、`SITE_SENTINEL_ALERT`
-6. **挂载与插件**：保留 `/config`、下载与媒体库挂载（保持容器内路径与下载器/媒体服一致），移除旧版 Python 源码绑定；旧 `.py` 插件不再运行（保留不影响启动），官方插件已解耦至签名认证的官方插件商店按需安装与升级（主镜像不再硬塞内置插件），现已提供 **5 款**官方 Go 插件：`RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward`。请列出我原有的 Python 插件并说明替代情况（注：同库原地迁移会自动继承存量库中的 `plugin.<ID>` 配置与 `plugindata` 历史；仅当需从另一台独立旧 MP 实例跨库拉取 `DoubanRankPlus` 配置/历史时，才需使用其面板的 HTTP 一键迁移接口，届时请保持旧实例可被 HTTP 访问）。
+6. **挂载与插件**：保留 `/config`、下载与媒体库挂载（保持容器内路径与下载器/媒体服一致），移除旧版 Python 源码绑定；旧 `.py` 插件不再运行（保留不影响启动），官方插件已解耦至签名认证的官方插件商店按需安装与升级（主镜像不再硬塞内置插件），现已提供 **6 款**官方 Go 插件：`RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward`、`SmartRename`。请列出我原有的 Python 插件并说明替代情况（注：同库原地迁移会自动继承存量库中的 `plugin.<ID>` 配置与 `plugindata` 历史；仅当需从另一台独立旧 MP 实例跨库拉取 `DoubanRankPlus` 配置/历史时，才需使用其面板的 HTTP 一键迁移接口，届时请保持旧实例可被 HTTP 访问）。
 
 ## 三、执行与验收
 1. **阶段 1（盘点）**：检查我当前的 MoviePilot 容器与配置，输出脱敏摘要、字段变更对照表（含旧容器未进 `app.env` 的业务变量与潜在 `:3001` 外部依赖）、新版编排（Compose 或 Unraid/群晖/`docker run` 变更项）与备份/回滚命令，等待我确认。
@@ -99,7 +99,7 @@ docker compose up -d
 
 ```bash
 cd web && pnpm install --frozen-lockfile && pnpm build
-for p in embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward; do (cd ../plugins/$p/ui && npm run build) || exit 1; done
+for p in embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename; do (cd ../plugins/$p/ui && npm run build) || exit 1; done
 cd .. && make build-all
 CGO_ENABLED=0 go vet ./... && make test-race
 CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate

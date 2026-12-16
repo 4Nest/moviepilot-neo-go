@@ -226,6 +226,28 @@ type PluginHookInvoker interface {
 	InvokeSubscribeIntercept(ctx context.Context, username string, isSuperuser bool, payload map[string]any) HookDecision
 }
 
+// TransferRenameHookInput 是宿主触发 transfer.rename 同步链式 Hook 的标准入参。
+type TransferRenameHookInput struct {
+	TemplateString string         `json:"template_string"`
+	RenameDict     map[string]any `json:"rename_dict"`
+	RenderStr      string         `json:"render_str"`
+	Category       string         `json:"category,omitempty"`
+	TMDBID         int            `json:"tmdb_id,omitempty"`
+	MediaType      string         `json:"media_type,omitempty"`
+}
+
+// TransferRenameHookResult 是 transfer.rename 同步链式 Hook 经全部已启用插件叠加后的最终结果。
+type TransferRenameHookResult struct {
+	Updated    bool   `json:"updated"`
+	UpdatedStr string `json:"updated_str,omitempty"`
+	Source     string `json:"source,omitempty"`
+}
+
+// TransferRenameHookInvoker 跨层窄接口：供重命名渲染管线同步触发 transfer.rename 插件链。
+type TransferRenameHookInvoker interface {
+	InvokeTransferRename(ctx context.Context, in TransferRenameHookInput) TransferRenameHookResult
+}
+
 // PluginInfo 描述已加载外挂插件的摘要状态。
 type PluginInfo struct {
 	ID               string   `json:"id"`

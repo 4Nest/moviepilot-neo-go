@@ -226,6 +226,20 @@ func (s *Server) ClearRuntimeCaches() int {
 	return s.clearLastSearch()
 }
 
+// transferRenameHooks 返回实现了 domain.TransferRenameHookInvoker 的运行期插件宿主（未启用时返回 nil）。
+func (s *Server) transferRenameHooks() domain.TransferRenameHookInvoker {
+	if s == nil {
+		return nil
+	}
+	if s.deps.PluginManager != nil {
+		return s.deps.PluginManager
+	}
+	if inv, ok := s.deps.PluginHost.(domain.TransferRenameHookInvoker); ok {
+		return inv
+	}
+	return nil
+}
+
 // SetOnConfigSaved 注册系统配置写库后的同步热重载回调（消除通知渠道等配置保存后的异步竞态窗口）。
 func (s *Server) SetOnConfigSaved(fn func(ctx context.Context, key string)) {
 	s.tgMu.Lock()

@@ -194,6 +194,7 @@ func (c *dirMediaCache) computeRecommendedFileName(virtualRelPath, fileName stri
 	if err != nil || strings.TrimSpace(rendered) == "" {
 		return "", false
 	}
+	rendered = metainfo.ApplyTransferRenameHook(c.ctx, c.server.transferRenameHooks(), tpl, ctxMap, media, rendered, "")
 	normOut := strings.Trim(strings.ReplaceAll(rendered, `\`, "/"), "/")
 	base := strings.TrimSpace(path.Base(normOut))
 	if base == "" || base == "." || base == "/" || !isValidSingleEntryName(base) {

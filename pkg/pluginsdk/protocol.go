@@ -93,6 +93,27 @@ type SubscribeInterceptRequest struct {
 	Payload     map[string]any `json:"payload,omitempty"`
 }
 
+// TransferRenameRequest 是宿主派发给插件的同步链式重命名 Hook 入参（对齐旧版 ChainEventType.TransferRename）。
+type TransferRenameRequest struct {
+	TemplateString string         `json:"template_string"`
+	RenameDict     map[string]any `json:"rename_dict"`
+	RenderStr      string         `json:"render_str"`
+	Updated        bool           `json:"updated,omitempty"`
+	UpdatedStr     string         `json:"updated_str,omitempty"`
+	Source         string         `json:"source,omitempty"`
+	Category       string         `json:"category,omitempty"`
+	TMDBID         int            `json:"tmdb_id,omitempty"`
+	MediaType      string         `json:"media_type,omitempty"`
+}
+
+// TransferRenameResponse 是同步链式重命名 Hook 的单插件返回结果。
+type TransferRenameResponse struct {
+	Updated    bool           `json:"updated"`
+	UpdatedStr string         `json:"updated_str,omitempty"`
+	Source     string         `json:"source,omitempty"`
+	RenameDict map[string]any `json:"rename_dict,omitempty"`
+}
+
 // CronTriggerRequest 是宿主触发插件声明的定时任务时传入的载荷。
 type CronTriggerRequest struct {
 	JobID     string `json:"job_id"`

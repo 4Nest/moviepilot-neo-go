@@ -41,6 +41,11 @@ type SubscribeInterceptPlugin interface {
 	OnSubscribeIntercept(ctx context.Context, req SubscribeInterceptRequest) (HookResponse, error)
 }
 
+// TransferRenamePlugin 可选实现：同步链式拦截/改写媒体整理重命名结果（支持模板组覆盖、字段分隔符与词替换，宿主 800ms 硬超时熔断）。
+type TransferRenamePlugin interface {
+	OnTransferRename(ctx context.Context, req TransferRenameRequest) (TransferRenameResponse, error)
+}
+
 // EventPlugin 可选实现：处理宿主派发的异步事件（如 transfer.complete、message.action）。
 type EventPlugin interface {
 	OnEvent(ctx context.Context, ev PluginEvent) error
@@ -366,6 +371,24 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 			return
 		}
 		writeJSON(w, http.StatusOK, HookResponse{Allow: true})
+	}))
+
+	mux.HandleFunc("/_internal/hook/transfer-rename", requireToken(func(w http.ResponseWriter, r *http.Request) {
+		var req TransferRenameRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if hp, ok := p.(TransferRenamePlugin); ok {
+			res, err := hp.OnTransferRename(r.Context(), req)
+			if err != nil {
+				writeJSON(w, http.StatusOK, TransferRenameResponse{Updated: false})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, TransferRenameResponse{Updated: false})
 	}))
 
 	mux.HandleFunc("/_internal/event", requireToken(func(w http.ResponseWriter, r *http.Request) {

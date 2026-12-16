@@ -761,6 +761,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			mediaChain:       mediaChain,
 			recognizer:       recognizer,
 			catMatcher:       catMatcher,
+			renameHooks:      pluginMgr,
 			defaultMediaRoot: defaultMediaRoot,
 			configDir:        boot.ConfigDir,
 			dbPath:           boot.DBSQLitePath,
@@ -786,6 +787,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		TransferChain:     transferChain,
 		SubscribeChain:    subChain,
 		SubscribeRepo:     subRepo,
+		RenameHooks:       pluginMgr,
 		CloudGuardChecker: cloudClient,
 		EventBus:          bus,
 		DefaultMediaRoot:  defaultMediaRoot,
@@ -4620,6 +4622,7 @@ type workflowTransferGateway struct {
 	mediaChain       *chain.MediaChain
 	recognizer       domain.MediaRecognizer
 	catMatcher       *metainfo.CategoryMatcher
+	renameHooks      domain.TransferRenameHookInvoker
 	defaultMediaRoot string
 	configDir        string
 	dbPath           string
@@ -4707,7 +4710,7 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		media.Category = g.catMatcher.MatchMediaInfo(media)
 	}
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
-	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path)
+	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path, g.renameHooks)
 	if relErr != nil {
 		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
 			SrcStorage:      srcStorage,

@@ -1274,6 +1274,7 @@ type transferJobDeps struct {
 	TransferChain     *chain.TransferChain
 	SubscribeChain    *chain.SubscribeChain
 	SubscribeRepo     *chain.DBSubscribeRepository
+	RenameHooks       domain.TransferRenameHookInvoker
 	CloudGuardChecker transferCloudGuardChecker
 	EventBus          interface{ WaitIdle(context.Context) error }
 	DefaultMediaRoot  string
@@ -1976,7 +1977,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 			}
 			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
-			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder)
+			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
 				if deps.Logger != nil {
@@ -3160,8 +3161,13 @@ func buildStandardMediaRelPath(
 	parsed *domain.ParsedMedia,
 	media *domain.MediaInfo,
 	filePath string,
+	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
-	return buildStandardMediaRelPathWithFlags(ctx, database, catMatcher, parsed, media, filePath, false, false, true)
+	var inv domain.TransferRenameHookInvoker
+	if len(renameHooks) > 0 {
+		inv = renameHooks[0]
+	}
+	return buildStandardMediaRelPathWithFlags(ctx, database, catMatcher, parsed, media, filePath, false, false, true, inv)
 }
 
 func buildStandardMediaRelPathWithFlags(
@@ -3174,6 +3180,7 @@ func buildStandardMediaRelPathWithFlags(
 	overrideFlags bool,
 	overrideTypeFolder bool,
 	overrideCatFolder bool,
+	renameHooks ...domain.TransferRenameHookInvoker,
 ) (domain.MediaRelPath, error) {
 	ext := filepath.Ext(filePath)
 	if ext == "" {
@@ -3184,6 +3191,20 @@ func buildStandardMediaRelPathWithFlags(
 		mType = media.Type
 	} else if parsed != nil && parsed.Type != "" && parsed.Type != domain.MediaTypeUnknown {
 		mType = parsed.Type
+	}
+
+	// 预先补齐二级分类，使模板 {{category}} 与 transfer.rename 插件（如 SmartRename）均能准确命中分类模板组
+	cat := ""
+	if catMatcher != nil && media != nil {
+		cat = strings.TrimSpace(media.Category)
+		if cat == "" {
+			cat = strings.TrimSpace(catMatcher.MatchMediaInfo(media))
+			if cat != "" {
+				media.Category = cat
+			}
+		}
+	} else if media != nil {
+		cat = strings.TrimSpace(media.Category)
 	}
 
 	tpl := ""
@@ -3210,6 +3231,7 @@ func buildStandardMediaRelPathWithFlags(
 	}
 
 	ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+	usedTpl := tpl
 	rendered, err := metainfo.RenderRenamePath(tpl, ctxMap, "")
 	if err != nil || strings.TrimSpace(rendered) == "" {
 		// 渲染异常时回退默认库格式再试一次
@@ -3218,22 +3240,15 @@ func buildStandardMediaRelPathWithFlags(
 			fallbackTpl = metainfo.TVLibraryFormat
 		}
 		if fallbackTpl != tpl {
+			usedTpl = fallbackTpl
 			rendered, err = metainfo.RenderRenamePath(fallbackTpl, ctxMap, "")
 		}
 		if err != nil || strings.TrimSpace(rendered) == "" {
 			return domain.NewMediaRelPath(filepath.Base(filePath))
 		}
 	}
-
-	cat := ""
-	if catMatcher != nil && media != nil {
-		cat = strings.TrimSpace(media.Category)
-		if cat == "" {
-			cat = strings.TrimSpace(catMatcher.MatchMediaInfo(media))
-			if cat != "" {
-				media.Category = cat
-			}
-		}
+	if len(renameHooks) > 0 && renameHooks[0] != nil {
+		rendered = metainfo.ApplyTransferRenameHook(ctx, renameHooks[0], usedTpl, ctxMap, media, rendered, "")
 	}
 	useTypeFolder, useCatFolder := overrideTypeFolder, overrideCatFolder
 	if !overrideFlags {

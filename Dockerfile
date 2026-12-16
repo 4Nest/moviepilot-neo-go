@@ -15,6 +15,7 @@ COPY plugins/seedcleaner/ui ./plugins/seedcleaner/ui
 COPY plugins/ranksubscribe/ui ./plugins/ranksubscribe/ui
 COPY plugins/doubanrankplus/ui ./plugins/doubanrankplus/ui
 COPY plugins/wechatforward/ui ./plugins/wechatforward/ui
+COPY plugins/smartrename/ui ./plugins/smartrename/ui
 
 # 构建主站前端并校验官方插件独有样式类已生成
 RUN cd /src/web && pnpm build \
