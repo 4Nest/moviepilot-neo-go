@@ -24,14 +24,15 @@ const (
 
 // BuiltinJobSpec 描述一项内置核心定时任务的默认规格。
 type BuiltinJobSpec struct {
-	ID              string
-	Name            string
-	Provider        string
-	LogScope        string
-	DefaultCron     string
-	DefaultInterval time.Duration
-	InitialDelay    time.Duration
-	DefaultTimeout  time.Duration
+	ID               string
+	Name             string
+	Provider         string
+	LogScope         string
+	DefaultCron      string
+	DefaultInterval  time.Duration
+	InitialDelay     time.Duration
+	DefaultTimeout   time.Duration
+	CoalesceTriggers bool
 }
 
 // BuiltinJobSpecs 返回全部 11 项内置核心定时任务的默认定义列表。
@@ -81,11 +82,12 @@ func BuiltinJobSpecs() []BuiltinJobSpec {
 			DefaultInterval: 30 * time.Minute,
 		},
 		{
-			ID:              JobTransfer,
-			Name:            "下载文件整理",
-			Provider:        "[系统]",
-			LogScope:        domain.ScopeTransfer,
-			DefaultInterval: 5 * time.Minute,
+			ID:               JobTransfer,
+			Name:             "下载文件整理",
+			Provider:         "[系统]",
+			LogScope:         domain.ScopeTransfer,
+			DefaultInterval:  5 * time.Minute,
+			CoalesceTriggers: true,
 		},
 		{
 			ID:          JobDataCleanup,
@@ -160,13 +162,14 @@ func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[
 			timeout = ov.Timeout
 		}
 		if err := s.Register(JobConfig{
-			ID:       spec.ID,
-			Name:     name,
-			Provider: spec.Provider,
-			LogScope: spec.LogScope,
-			Trigger:  trigger,
-			Timeout:  timeout,
-			Fn:       fn,
+			ID:               spec.ID,
+			Name:             name,
+			Provider:         spec.Provider,
+			LogScope:         spec.LogScope,
+			Trigger:          trigger,
+			Timeout:          timeout,
+			CoalesceTriggers: spec.CoalesceTriggers,
+			Fn:               fn,
 		}); err != nil {
 			return err
 		}

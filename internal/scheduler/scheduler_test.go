@@ -528,3 +528,149 @@ func TestSchedulerIdleNoiseSuppressionAndRichSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestSchedulerCoalesceTriggersForTransferJob(t *testing.T) {
+	// 1. 验证内置 JobTransfer 默认开启 CoalesceTriggers，其他任务默认关闭
+	var transferSpecFound bool
+	for _, spec := range BuiltinJobSpecs() {
+		if spec.ID == JobTransfer {
+			transferSpecFound = true
+			if !spec.CoalesceTriggers {
+				t.Fatalf("内置 JobTransfer 应默认开启 CoalesceTriggers")
+			}
+		} else if spec.CoalesceTriggers {
+			t.Fatalf("非事件驱动内置任务 %s 不应开启 CoalesceTriggers", spec.ID)
+		}
+	}
+	if !transferSpecFound {
+		t.Fatalf("BuiltinJobSpecs 缺少 JobTransfer")
+	}
+
+	// 2. 验证运行期间多次并发 TriggerAsync 自动合并为 1 次补跑，且全程无重叠执行
+	sched := New(Options{})
+	var (
+		runCount     atomic.Int32
+		activeCount  atomic.Int32
+		maxOverlap   atomic.Int32
+		firstStarted = make(chan struct{})
+		releaseFirst = make(chan struct{})
+		secondDone   = make(chan struct{})
+	)
+	if err := sched.Register(JobConfig{
+		ID:               JobTransfer,
+		Name:             "下载文件整理",
+		LogScope:         domain.ScopeTransfer,
+		CoalesceTriggers: true,
+		Fn: func(_ context.Context, _ ProgressReporter) error {
+			cur := activeCount.Add(1)
+			defer activeCount.Add(-1)
+			for {
+				prev := maxOverlap.Load()
+				if cur <= prev || maxOverlap.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			n := runCount.Add(1)
+			if n == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			} else if n == 2 {
+				close(secondDone)
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("注册 JobTransfer 失败: %v", err)
+	}
+
+	if err := sched.TriggerAsync(JobTransfer); err != nil {
+		t.Fatalf("首次 TriggerAsync 失败: %v", err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首轮整理未启动")
+	}
+
+	// 窗口内连续撞锁触发 5 次（模拟多个种子同时下载完成回调 /api/v1/transfer/now）
+	for i := 0; i < 5; i++ {
+		if err := sched.TriggerAsync(JobTransfer); err != nil {
+			t.Fatalf("并发 TriggerAsync[%d] 失败: %v", i, err)
+		}
+	}
+	// 同步 RunNow 撞锁也应立即返回 StatusSkipped 并合并进待补跑标记
+	if skipRes := sched.RunNow(context.Background(), JobTransfer); skipRes.Status != StatusSkipped {
+		t.Fatalf("运行中同步 RunNow 应返回 skipped, 实际=%+v", skipRes)
+	}
+
+	// 放行首轮 -> 应自动且仅补跑 1 轮
+	close(releaseFirst)
+	select {
+	case <-secondDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("首轮结束后未自动触发合并补跑，runCount=%d", runCount.Load())
+	}
+
+	// 停机等待全部在途 goroutine 收敛后校验最终执行次数与并发度
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := sched.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop 失败: %v", err)
+	}
+	if got := runCount.Load(); got != 2 {
+		t.Fatalf("窗口内多次并发触发应严格合并为 1 次补跑（共 2 轮），实际=%d", got)
+	}
+	if got := maxOverlap.Load(); got != 1 {
+		t.Fatalf("严禁重叠并发执行，maxOverlap=%d", got)
+	}
+
+	// 3. 验证优雅停机时即使存在 rerunPending 也绝不启动新补跑
+	schedStop := New(Options{})
+	var stopRuns atomic.Int32
+	startedStop := make(chan struct{})
+	releaseStop := make(chan struct{})
+	if err := schedStop.Register(JobConfig{
+		ID:               JobTransfer,
+		Name:             "下载文件整理",
+		CoalesceTriggers: true,
+		Fn: func(_ context.Context, _ ProgressReporter) error {
+			n := stopRuns.Add(1)
+			if n == 1 {
+				close(startedStop)
+				<-releaseStop
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := schedStop.TriggerAsync(JobTransfer); err != nil {
+		t.Fatal(err)
+	}
+	<-startedStop
+	if res := schedStop.RunNow(context.Background(), JobTransfer); res.Status != StatusSkipped {
+		t.Fatalf("预期 skipped，实际=%+v", res)
+	}
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- schedStop.Stop(context.Background())
+	}()
+	// 等待 Stop 设置 stopping 标志后再放行首轮
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		schedStop.mu.RLock()
+		isStopping := schedStop.stopping
+		schedStop.mu.RUnlock()
+		if isStopping {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseStop)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("优雅停机失败: %v", err)
+	}
+	if got := stopRuns.Load(); got != 1 {
+		t.Fatalf("停机期间不应再启动待补跑任务，实际执行次数=%d", got)
+	}
+}
