@@ -3296,6 +3296,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
 	customFmt := strings.TrimSpace(r.URL.Query().Get("format"))
 	fileType := strings.TrimSpace(r.URL.Query().Get("filetype"))
+	rawIsDir := strings.TrimSpace(r.URL.Query().Get("is_dir"))
+	rawEntryType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("entry_type")))
+	isDir := strings.EqualFold(rawIsDir, "true") || rawIsDir == "1" || rawEntryType == "dir" || rawEntryType == "directory"
 	destRoot := strings.TrimSpace(r.URL.Query().Get("dest_root"))
 	targetStorQuery := normalizeManualStorageSlug(r.URL.Query().Get("target_storage"))
 	srcStorQuery := normalizeManualStorageSlug(r.URL.Query().Get("src_storage"))
@@ -3373,7 +3376,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		isFile := !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || strings.Contains(parseTarget, "/"))
+		isFile := !isDir && !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || strings.Contains(parseTarget, "/"))
 		dirChain := extractDirChain(parseTarget)
 		baseInput := parseTarget
 		if strings.Contains(parseTarget, "/") {
@@ -3443,9 +3446,12 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		}
 		parsed = applyManualOverridesToParsed(parsed, reqSeason, reqEpisodes, episodeOffset, partHint, episodeGroup)
 
-		ext := metainfo.ExtractSafeMediaExt(filename)
-		if ext == "" {
-			ext = ".mkv"
+		ext := ""
+		if !isDir {
+			ext = metainfo.ExtractSafeMediaExt(filename)
+			if ext == "" {
+				ext = ".mkv"
+			}
 		}
 		mType := parsed.Type
 		if media != nil && media.Type != "" && media.Type != domain.MediaTypeUnknown {
@@ -3486,6 +3492,17 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
+		} else if isDir {
+			// 文件夹原地重命名预览：只取标准媒体目录名首段且不附加任何视频文件扩展名或库分类前缀
+			normOut := strings.Trim(strings.ReplaceAll(out, `\`, "/"), "/")
+			dirName := normOut
+			if idx := strings.Index(normOut, "/"); idx > 0 {
+				dirName = strings.TrimSpace(normOut[:idx])
+			}
+			if badExt := metainfo.ExtractSafeMediaExt(dirName); badExt != "" {
+				dirName = strings.TrimSpace(strings.TrimSuffix(dirName, badExt))
+			}
+			rendered = dirName
 		} else {
 			useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, mType, category, resolvedDestRoot, reqTypeDir, reqCatDir)
 			resolvedUseTypeDir = useTypeDir
@@ -3512,6 +3529,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			"library_type_folder":     resolvedUseTypeDir,
 			"library_category_folder": resolvedUseCatDir,
 			"is_bluray_dir":           isBlurayPreview,
+			"is_dir":                  isDir,
 			"parsed":                  parsed,
 			"media":                   media,
 		},

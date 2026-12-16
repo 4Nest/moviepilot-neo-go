@@ -1316,19 +1316,27 @@ func (s *Server) handleMediaRecognizeFile(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, http.StatusBadRequest, "缺少 path 参数")
 		return
 	}
+	rawIsDir := strings.TrimSpace(r.URL.Query().Get("is_dir"))
+	isDir := strings.EqualFold(rawIsDir, "true") || rawIsDir == "1"
+	if !isDir {
+		if st, err := os.Stat(rawPath); err == nil && st.IsDir() {
+			isDir = true
+		}
+	}
+	isFile := !isDir
 	dirChain := extractDirChain(rawPath)
 	baseName := filepath.Base(strings.ReplaceAll(rawPath, `\`, "/"))
 
 	var parsed *domain.ParsedMedia
 	var media *domain.MediaInfo
 	if s.deps.MediaChain != nil {
-		parsed, media, _ = s.deps.MediaChain.Recognize(ctx, baseName, "", dirChain, true)
+		parsed, media, _ = s.deps.MediaChain.Recognize(ctx, baseName, "", dirChain, isFile)
 	} else if s.deps.Recognizer != nil {
-		parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, true)
+		parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, isFile)
 	}
 	if parsed == nil {
 		parsed = &domain.ParsedMedia{
-			IsFile:    true,
+			IsFile:    isFile,
 			OrgString: baseName,
 			DirChain:  dirChain,
 			Title:     baseName,

@@ -1095,14 +1095,15 @@ export default function FilesPage() {
     }
   }, [imagePreviewTarget, storage])
 
-  // 重命名弹窗：调 GET transfer/name 自动识别推荐名称
+  // 重命名弹窗：调 GET transfer/name 自动识别推荐名称（文件夹透传 is_dir=true，避免被误拼 .mkv 等视频扩展名）
   const handleAutoRenameSuggest = async () => {
     if (!renameTarget || autoNaming) return
     setAutoNaming(true)
     try {
+      const isDir = renameTarget.type === 'dir'
       const res = await api.get<{ success?: boolean; message?: string; data?: { name?: string } }>(
         'transfer/name',
-        { filename: renameTarget.name },
+        isDir ? { filename: renameTarget.name, is_dir: 'true' } : { filename: renameTarget.name },
       )
       if (res && res.success === false) {
         toast.error(res.message || '自动识别推荐名失败')
@@ -1110,11 +1111,18 @@ export default function FilesPage() {
       }
       const rendered = res?.data?.name?.trim() || ''
       if (!rendered) {
-        toast.info('未能生成推荐文件名，请手动输入')
+        toast.info(isDir ? '未能生成推荐文件夹名，请手动输入' : '未能生成推荐文件名，请手动输入')
         return
       }
-      const base = rendered.replace(/\\/g, '/').split('/').pop() || rendered
-      setRenameDraft(base)
+      const segments = rendered.replace(/\\/g, '/').split('/').filter(Boolean)
+      let base = ''
+      if (isDir) {
+        // 文件夹重命名优先取标准目录名首段，并防御性剥离误带的视频扩展名
+        base = (segments[0] || rendered).replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb|mpg|mpeg)$/i, '').trim()
+      } else {
+        base = segments[segments.length - 1] || rendered
+      }
+      setRenameDraft(base || rendered)
       toast.success('已填入自动识别推荐名称')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '自动识别推荐名失败')
@@ -1123,16 +1131,18 @@ export default function FilesPage() {
     }
   }
 
-  // 文件识别改调 GET /api/v1/media/recognize_file?path=...（递增请求 ID 防止慢请求覆盖新识别结果）
+  // 文件/文件夹识别改调 GET /api/v1/media/recognize_file?path=...（文件夹附带 is_dir=true，递增请求 ID 防旧响应覆盖）
   const handleRecognize = async (item: FileItem) => {
     const reqId = ++recognizeReqIdRef.current
     setRecognizeTarget(item)
     setRecognizeData(null)
     setRecognizing(true)
     try {
-      const res = await api.get<RecognizeResult | { data?: RecognizeResult }>('media/recognize_file', {
-        path: item.path,
-      })
+      const isDir = item.type === 'dir'
+      const res = await api.get<RecognizeResult | { data?: RecognizeResult }>(
+        'media/recognize_file',
+        isDir ? { path: item.path, is_dir: 'true' } : { path: item.path },
+      )
       if (recognizeReqIdRef.current !== reqId) return
       const payload = (res && 'data' in res && res.data ? res.data : res) as RecognizeResult
       setRecognizeData(payload)

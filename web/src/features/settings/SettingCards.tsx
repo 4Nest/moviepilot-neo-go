@@ -4,7 +4,6 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  Bell,
   ChevronDown,
   ChevronRight,
   Filter,
@@ -36,6 +35,7 @@ import {
 } from '@/design-system'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { useUIStore } from '@/stores/uiStore'
+import { ServiceSvgBadge } from './ServiceIcons'
 import {
   DOWNLOADER_TYPE_META,
   MEDIASERVER_TYPE_META,
@@ -455,52 +455,6 @@ function CardMoveActions({
   )
 }
 
-const DOWNLOADER_ICON_MAP: Record<string, string> = {
-  qbittorrent: '/icons/services/qbittorrent.webp',
-  transmission: '/icons/services/transmission.webp',
-  rtorrent: '/icons/services/rtorrent.webp',
-  custom: '/icons/services/rtorrent.webp',
-}
-
-const MEDIASERVER_ICON_MAP: Record<string, string> = {
-  emby: '/icons/services/emby.webp',
-  jellyfin: '/icons/services/jellyfin.webp',
-  plex: '/icons/services/plex.webp',
-  custom: '/icons/services/emby.webp',
-}
-
-const STORAGE_ICON_MAP: Record<string, string> = {
-  local: '/icons/services/local-storage.webp',
-  smb: '/icons/services/local-storage.webp',
-  rclone: '/icons/services/local-storage.webp',
-  u115: '/icons/services/cloud-115.webp',
-  alipan: '/icons/services/cloud-115.webp',
-  openlist: '/icons/services/cloud-115.webp',
-  alist: '/icons/services/cloud-115.webp',
-  u139: '/icons/services/cloud-139.webp',
-  custom: '/icons/services/local-storage.webp',
-}
-
-const NOTIFICATION_ICON_MAP: Record<string, string> = {
-  telegram: '/icons/services/telegram.webp',
-}
-
-/** 统一哑光炭黑微光风格服务图标徽章（40×40，圆角 9px，适配暗/亮双主题）。 */
-function ServiceGlyphBadge({ src, alt, className }: { src: string; alt: string; className?: string }) {
-  return (
-    <img
-      src={src}
-      alt={alt}
-      width={40}
-      height={40}
-      loading="lazy"
-      decoding="async"
-      draggable={false}
-      className={cn('h-[40px] w-[40px] rounded-[9px] shrink-0 select-none object-cover', className)}
-    />
-  )
-}
-
 /**
  * 1. 下载器摘要卡片（DownloaderCard）
  */
@@ -523,7 +477,6 @@ export function DownloaderCard({
 }) {
   const typeKey = String(downloader.type || 'qbittorrent').toLowerCase()
   const meta = DOWNLOADER_TYPE_META[typeKey] || DOWNLOADER_TYPE_META.custom
-  const iconSrc = DOWNLOADER_ICON_MAP[typeKey] || DOWNLOADER_ICON_MAP.custom
   const enabled = downloader.enabled !== false
   const host = typeof downloader.config?.host === 'string' ? downloader.config.host.trim() : ''
   const hasStats =
@@ -540,7 +493,7 @@ export function DownloaderCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceGlyphBadge src={iconSrc} alt={meta.label} />
+        <ServiceSvgBadge category="downloader" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
@@ -624,7 +577,6 @@ export function MediaServerCard({
 }) {
   const typeKey = String(server.type || 'emby').toLowerCase()
   const meta = MEDIASERVER_TYPE_META[typeKey] || MEDIASERVER_TYPE_META.custom
-  const iconSrc = MEDIASERVER_ICON_MAP[typeKey] || MEDIASERVER_ICON_MAP.custom
   const enabled = server.enabled !== false
   const host = server.config?.host?.trim()
   const hasSecret = Boolean(server.config?.apikey || server.config?.token)
@@ -633,7 +585,7 @@ export function MediaServerCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceGlyphBadge src={iconSrc} alt={meta.label} />
+        <ServiceSvgBadge category="mediaserver" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2 min-w-0">
@@ -726,10 +678,7 @@ export function StorageCard({
     >
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceGlyphBadge
-          src={STORAGE_ICON_MAP[typeKey] || STORAGE_ICON_MAP.custom}
-          alt={meta.label}
-        />
+        <ServiceSvgBadge category="storage" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
@@ -824,19 +773,7 @@ export function NotificationChannelCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-center gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        {NOTIFICATION_ICON_MAP[typeKey] ? (
-          <ServiceGlyphBadge src={NOTIFICATION_ICON_MAP[typeKey]} alt={meta.label} />
-        ) : (
-          <div
-            className={cn(
-              'h-[40px] w-[40px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
-              meta.toneClass,
-            )}
-          >
-            <Bell className="h-3.5 w-3.5 mb-0.5" />
-            <span className="leading-none text-[11px]">{meta.short}</span>
-          </div>
-        )}
+        <ServiceSvgBadge category="notification" typeKey={typeKey} toneClass={meta.toneClass} label={meta.label} />
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
@@ -939,10 +876,16 @@ export function FilterRuleGroupCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps} className="justify-between h-full py-3.5">
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <ServiceGlyphBadge
-          src={isPreFilter ? '/icons/services/filter-pre.webp' : '/icons/services/filter-group.webp'}
-          alt={isPreFilter ? '全局前置门禁' : '过滤规则组'}
-          className="h-[38px] w-[38px]"
+        <ServiceSvgBadge
+          category="filter"
+          typeKey={isPreFilter ? 'pre' : 'group'}
+          toneClass={
+            isPreFilter
+              ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+          }
+          label={isPreFilter ? '全局前置门禁' : '过滤规则组'}
+          className="h-[36px] w-[36px]"
         />
 
         <div className="flex-1 min-w-0">

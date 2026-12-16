@@ -245,6 +245,39 @@ func TestDownloadListHidesCompletedAndRenameComplexJinjaEndToEnd(t *testing.T) {
 		t.Fatalf("library_type_folder=true 应自动添加电影/前缀，实际=%s", nameTypeResp.Data.Name)
 	}
 
+	// 2b. 文件夹原地重命名预览（is_dir=true）：应返回纯标准目录名，严禁被当成视频文件附加 .mkv
+	dirNameRaw := "[冷番补完字幕组][外来者们][アウトランダーズ][Outlanders][1986][OVA][1080p][内封双语字幕]"
+	reqDirName, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/transfer/name?filename="+url.QueryEscape(dirNameRaw)+"&is_dir=true", nil)
+	reqDirName.Header.Set("Authorization", "Bearer "+adminToken)
+	respDirName, err := http.DefaultClient.Do(reqDirName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respDirName.Body.Close()
+	var dirNameResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name   string `json:"name"`
+			IsDir  bool   `json:"is_dir"`
+			Parsed struct {
+				IsFile bool `json:"is_file"`
+			} `json:"parsed"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(respDirName.Body).Decode(&dirNameResp)
+	if !dirNameResp.Success || !dirNameResp.Data.IsDir {
+		t.Fatalf("is_dir=true 预览失败: %+v", dirNameResp)
+	}
+	if dirNameResp.Data.Parsed.IsFile {
+		t.Fatalf("is_dir=true 时 parsed.is_file 必须为 false")
+	}
+	if strings.Contains(dirNameResp.Data.Name, "/") || strings.HasSuffix(strings.ToLower(dirNameResp.Data.Name), ".mkv") {
+		t.Fatalf("文件夹重命名预览不应包含路径分隔符或 .mkv 扩展名，实际=%q", dirNameResp.Data.Name)
+	}
+	if !strings.Contains(dirNameResp.Data.Name, "1986") {
+		t.Fatalf("文件夹重命名预览应保留识别年份，实际=%q", dirNameResp.Data.Name)
+	}
+
 	// 3. 验证 POST /api/v1/transfer/manual (dry_run=true) 支持目录展开与复杂 Jinja2 重命名
 	srcDir := filepath.Join(tmpDir, "downloads", "Your.Name.2016.2160p.UHD.BluRay.Remux.HEVC.HDR.DTS-HD.MA.5.1-Kibo@ADE")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
