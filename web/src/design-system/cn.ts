@@ -40,10 +40,47 @@ export function formatDuration(seconds?: number | null): string {
   return `${s}s`
 }
 
+const SPACE_TS_RE =
+  /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?(?:\s*(Z|UTC|[+-]\d{2}(?::?\d{2})?)(?:\s+[A-Z]{2,5})?)?$/i
+
+/**
+ * 跨引擎（Chrome V8 / Safari WebKit）安全解析时间戳毫秒数：
+ * 统一规范化 `"YYYY-MM-DD HH:MM:SS"`、Go `time.Time.String()`（`+0800 CST` / `+0000 UTC`）与 PG 短偏移（`+00`）。
+ */
+export function parseTimestampMs(input?: string | number | null): number {
+  if (input === undefined || input === null || input === '') return Number.NaN
+  if (typeof input === 'number') return Number.isFinite(input) ? input : Number.NaN
+  const trimmed = input.trim()
+  if (!trimmed) return Number.NaN
+  const m = SPACE_TS_RE.exec(trimmed)
+  if (m) {
+    const [, datePart, timePart, fracPart, tzRaw] = m
+    const msPart = fracPart ? `.${fracPart.slice(0, 3).padEnd(3, '0')}` : ''
+    let tzPart = ''
+    if (tzRaw) {
+      const upperTz = tzRaw.toUpperCase()
+      if (upperTz === 'Z' || upperTz === 'UTC') {
+        tzPart = 'Z'
+      } else if (/^[+-]\d{2}$/.test(upperTz)) {
+        tzPart = `${upperTz}:00`
+      } else if (/^[+-]\d{4}$/.test(upperTz)) {
+        tzPart = `${upperTz.slice(0, 3)}:${upperTz.slice(3)}`
+      } else {
+        tzPart = upperTz
+      }
+    }
+    const iso = `${datePart}T${timePart}${msPart}${tzPart}`
+    const parsed = Date.parse(iso)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  const fallback = Date.parse(trimmed)
+  return Number.isFinite(fallback) ? fallback : Number.NaN
+}
+
 export function formatRelativeTime(input?: string | number | null): string {
   if (!input) return '—'
-  const ts = typeof input === 'number' ? input : Date.parse(input)
-  if (Number.isNaN(ts)) return String(input)
+  const ts = parseTimestampMs(input)
+  if (!Number.isFinite(ts)) return String(input)
   const diffSec = Math.floor((Date.now() - ts) / 1000)
   if (diffSec < 0) {
     const abs = Math.abs(diffSec)

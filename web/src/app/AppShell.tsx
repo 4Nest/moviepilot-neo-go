@@ -86,6 +86,7 @@ import {
   cn,
   formatDuration,
   formatRelativeTime,
+  parseTimestampMs,
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -254,6 +255,7 @@ interface NotificationRecord {
   link?: string
   date?: string
   reg_time?: string
+  read?: boolean
 }
 
 function getContentWidthClass(mode: ContentWidthMode): string {
@@ -290,10 +292,60 @@ function isSystemNotification(msg: NotificationRecord): boolean {
   return mtype.includes('系统') || mtype.includes('站点') || mtype.includes('插件') || mtype.includes('告警')
 }
 
-function isNotificationUnread(msg: NotificationRecord, readAt: number): boolean {
-  const raw = msg.date || msg.reg_time
-  const ts = raw ? Date.parse(raw) : 0
-  if (Number.isFinite(ts) && ts > 0) return ts > readAt
+function parseNotificationTimestamp(raw?: string): number {
+  return parseTimestampMs(raw)
+}
+
+function getNotificationItemKey(msg: NotificationRecord, fallbackIndex: number): string {
+  if (typeof msg.id === 'number' && msg.id > 0) return `id:${msg.id}`
+  const sig = `${msg.date || msg.reg_time || ''}|${msg.mtype || ''}|${msg.title || ''}|${msg.text || ''}`
+  return sig !== '|||' ? `sig:${sig}` : `idx:${fallbackIndex}`
+}
+
+function parseStoredNotifyReadState(raw: string | null, userKey: string): { ts: number; readBeforeId: number } {
+  if (!raw) return { ts: 0, readBeforeId: 0 }
+  const trimmed = raw.trim()
+  if (!trimmed) return { ts: 0, readBeforeId: 0 }
+  if (/^\d+$/.test(trimmed)) {
+    const ts = Number(trimmed)
+    return { ts: Number.isFinite(ts) && ts > 0 ? ts : 0, readBeforeId: 0 }
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { ts?: unknown; readBeforeId?: unknown; userKey?: unknown }
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.userKey === 'string' && parsed.userKey && parsed.userKey !== userKey) {
+        return { ts: 0, readBeforeId: 0 }
+      }
+      const ts = Number(parsed.ts || 0)
+      const readBeforeId = Number(parsed.readBeforeId || 0)
+      return {
+        ts: Number.isFinite(ts) && ts > 0 ? ts : 0,
+        readBeforeId: Number.isFinite(readBeforeId) && readBeforeId > 0 ? readBeforeId : 0,
+      }
+    }
+  } catch {
+    // ignore malformed storage value
+  }
+  return { ts: 0, readBeforeId: 0 }
+}
+
+function isNotificationUnread(
+  msg: NotificationRecord,
+  readAt: number,
+  optimisticReadBeforeId = 0,
+  optimisticReadIds?: ReadonlySet<number>,
+): boolean {
+  if (msg.read === true) return false
+  if (typeof msg.id === 'number' && msg.id > 0) {
+    if (optimisticReadIds?.has(msg.id)) return false
+    if (optimisticReadBeforeId > 0 && msg.id <= optimisticReadBeforeId) return false
+  }
+  // 当后端返回明确布尔 read 状态时，以服务端持久化状态为准（避免被旧 localStorage 掩盖），仅叠加本次会话的乐观标记
+  if (typeof msg.read === 'boolean') {
+    return !msg.read
+  }
+  const ts = parseNotificationTimestamp(msg.date || msg.reg_time)
+  if (ts > 0) return ts > readAt
   return readAt === 0
 }
 
@@ -337,22 +389,125 @@ function getNotificationCategoryMeta(msg: NotificationRecord): {
   }
 }
 
-function formatNotificationSummary(raw?: string): string {
+function isSafeExternalHttpUrl(raw?: string): boolean {
+  if (!raw) return false
+  const trimmed = raw.trim()
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false
+  try {
+    const u = new URL(trimmed)
+    return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname)
+  } catch {
+    return false
+  }
+}
+
+function resolveNotificationPosterUrl(raw?: string): string {
   if (!raw) return ''
-  const lines = raw
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('/api/')) return trimmed
+  if (/^data:image\/(?!svg\+xml\b)/i.test(trimmed)) return trimmed
+  if (trimmed.startsWith('//')) {
+    return `/api/v1/system/img/0?imgurl=${encodeURIComponent(`https:${trimmed}`)}`
+  }
+  if (trimmed.startsWith('/')) {
+    return `/api/v1/system/img/0?imgurl=${encodeURIComponent(`https://image.tmdb.org/t/p/w342${trimmed}`)}`
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return `/api/v1/system/img/0?imgurl=${encodeURIComponent(trimmed)}`
+  }
+  return ''
+}
+
+function stripNotificationMarkdownLinks(raw: string): { text: string; link?: string } {
+  let firstLink: string | undefined
+  let out = ''
+  let i = 0
+  const n = raw.length
+
+  while (i < n) {
+    if (raw[i] === '[' && (i === 0 || raw[i - 1] !== '!')) {
+      // 查找配对的 ]，允许单行内嵌套一层/多层平衡 [...]（如 [[VCB-Studio] 剧名](url)）
+      let depth = 1
+      let j = i + 1
+      while (j < n && depth > 0 && raw[j] !== '\n' && raw[j] !== '\r') {
+        if (raw[j] === '[') depth += 1
+        else if (raw[j] === ']') depth -= 1
+        j += 1
+      }
+      const closeBracket = depth === 0 ? j - 1 : -1
+      if (closeBracket > i + 1 && closeBracket + 1 < n && raw[closeBracket + 1] === '(') {
+        // 查找配对的 )，支持 URL 内含平衡括号（如 Wikipedia 词条链接）
+        let parenDepth = 1
+        let k = closeBracket + 2
+        while (k < n && parenDepth > 0 && raw[k] !== '\n' && raw[k] !== '\r') {
+          if (raw[k] === '(') parenDepth += 1
+          else if (raw[k] === ')') parenDepth -= 1
+          k += 1
+        }
+        const closeParen = parenDepth === 0 ? k - 1 : -1
+        if (closeParen > closeBracket + 2) {
+          const label = raw.slice(i + 1, closeBracket).trim()
+          const rawUrlInner = raw.slice(closeBracket + 2, closeParen).trim()
+          const urlToken = rawUrlInner.replace(/^<([^>]+)>$/, '$1').split(/\s+/)[0] || ''
+          // 仅对带协议或协议相对的 Markdown 链接去壳，保留普通 `[剧名](2026)` 文案
+          if (/^[a-z][a-z0-9+.-]*:/i.test(urlToken) || urlToken.startsWith('//')) {
+            const candidate = urlToken.startsWith('//') ? `https:${urlToken}` : urlToken
+            if (!firstLink && isSafeExternalHttpUrl(candidate)) {
+              firstLink = candidate
+            }
+            out += label
+            i = closeParen + 1
+            continue
+          }
+        }
+      }
+    }
+    out += raw[i]
+    i += 1
+  }
+
+  return { text: out, link: firstLink }
+}
+
+function stripPairedMarkdownEmphasis(raw: string): string {
+  return raw
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/(^|[^\w])__([^_\n]+?)__(?=[^\w]|$)/g, '$1$2')
+    .replace(/~~([^~\n]+?)~~/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1')
+    .replace(/(^|\s)\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*(?=\s|[.,;:!?，。；：！？]|$)/g, '$1$2')
+}
+
+function formatNotificationTitle(raw?: string): { title: string; link?: string } {
+  if (!raw) return { title: '' }
+  const { text, link } = stripNotificationMarkdownLinks(raw)
+  const parts = text
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .map(line => line.replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim())
+    .map(line => stripPairedMarkdownEmphasis(line).replace(/\s+/g, ' ').trim())
     .filter(Boolean)
-  return lines.join(' · ')
+  return { title: parts.join(' · '), link }
+}
+
+function formatNotificationSummary(raw?: string): { summary: string; link?: string } {
+  if (!raw) return { summary: '' }
+  const { text, link } = stripNotificationMarkdownLinks(raw)
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => stripPairedMarkdownEmphasis(line).replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  return { summary: lines.join(' · '), link }
 }
 
 function formatNotificationExpandedText(raw?: string): string {
   if (!raw) return ''
-  return raw
+  const { text } = stripNotificationMarkdownLinks(raw)
+  return text
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .map(line => line.replace(/\s+$/g, ''))
+    .map(line => stripPairedMarkdownEmphasis(line).replace(/\s+$/g, ''))
     .filter((line, idx, arr) => line.trim() !== '' || (idx > 0 && arr[idx - 1].trim() !== ''))
     .join('\n')
     .trim()
@@ -1331,29 +1486,186 @@ function NavbarInlineSearch({
  * 顶栏通知中心 Popover（420px/440px 宽，紧凑海报排版、语义分类微标、正文去空行浓缩摘要与点击原地平滑展开/收起）。
  */
 function NotificationPopover({
+  userKey,
+  notificationQueryKey,
   notifications,
+  extraNotifications,
+  onSetExtraNotifications,
   hasMore,
   loadingMore,
   onLoadMore,
   onCleared,
 }: {
+  userKey: string
+  notificationQueryKey: readonly [string, string, string]
   notifications: NotificationRecord[]
+  extraNotifications: NotificationRecord[]
+  onSetExtraNotifications: React.Dispatch<React.SetStateAction<NotificationRecord[]>>
   hasMore: boolean
   loadingMore: boolean
   onLoadMore: () => void
   onCleared: () => void
 }) {
   const queryClient = useQueryClient()
+  const popoverContentRef = useRef<HTMLDivElement>(null)
   const [tab, setTab] = useState<'all' | 'system' | 'media'>('all')
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [loadedImages, setLoadedImages] = useState<Record<string, boolean>>({})
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({})
   const [pendingClearScope, setPendingClearScope] = useState<null | 'all' | 'system' | 'media'>(null)
-  const [readAt, setReadAt] = useState<number>(() => {
+  const initialStored = useMemo(() => {
     try {
-      return Number(localStorage.getItem(READ_NOTIFY_TS_KEY) || 0)
+      return parseStoredNotifyReadState(localStorage.getItem(READ_NOTIFY_TS_KEY), userKey)
     } catch {
-      return 0
+      return { ts: 0, readBeforeId: 0 }
     }
+  }, [userKey])
+  const [optimisticReadBeforeId, setOptimisticReadBeforeId] = useState<number>(initialStored.readBeforeId)
+  const [optimisticReadIds, setOptimisticReadIds] = useState<Set<number>>(() => new Set())
+  const [readAt, setReadAt] = useState<number>(initialStored.ts)
+
+  // 多标签页同步已读水位线（按用户作用域校验并同步第二页及以后列表）
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === READ_NOTIFY_TS_KEY && ev.newValue) {
+        const parsed = parseStoredNotifyReadState(ev.newValue, userKey)
+        if (parsed.ts > 0) {
+          setReadAt(prev => Math.max(prev, parsed.ts))
+        }
+        if (parsed.readBeforeId > 0) {
+          setOptimisticReadBeforeId(prev => Math.max(prev, parsed.readBeforeId))
+          onSetExtraNotifications(prev =>
+            prev.map(item =>
+              typeof item.id === 'number' && item.id <= parsed.readBeforeId ? { ...item, read: true } : item,
+            ),
+          )
+        }
+        if (parsed.ts > 0 || parsed.readBeforeId > 0) {
+          void queryClient.invalidateQueries({ queryKey: notificationQueryKey })
+        }
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [notificationQueryKey, onSetExtraNotifications, queryClient, userKey])
+
+  type MarkReadVars = { id?: number; up_to_id?: number; nextReadAt?: number; markAll?: boolean }
+  const markReadMut = useMutation({
+    mutationFn: async (vars: MarkReadVars) => {
+      const payload: { id?: number; up_to_id?: number } =
+        typeof vars.id === 'number' && vars.id > 0 ? { id: vars.id } : { up_to_id: vars.up_to_id || 0 }
+      const res = await api.post<{
+        success?: boolean
+        message?: string
+        data?: { read_before_id?: number; read_at?: number }
+      }>('message/notification/read', payload)
+      return assertApiSuccess(res, '标记已读失败')
+    },
+    onMutate: vars => {
+      const prevCache = queryClient.getQueryData<NotificationRecord[]>(notificationQueryKey)
+      const prevExtra = extraNotifications
+      const prevReadAt = readAt
+      const prevReadBeforeId = optimisticReadBeforeId
+
+      if (typeof vars.id === 'number' && vars.id > 0) {
+        const targetId = vars.id
+        setOptimisticReadIds(prev => {
+          if (prev.has(targetId)) return prev
+          const next = new Set(prev)
+          next.add(targetId)
+          return next
+        })
+        queryClient.setQueryData<NotificationRecord[]>(notificationQueryKey, prev =>
+          Array.isArray(prev) ? prev.map(item => (item.id === targetId ? { ...item, read: true } : item)) : prev,
+        )
+        onSetExtraNotifications(prev =>
+          prev.map(item => (item.id === targetId ? { ...item, read: true } : item)),
+        )
+      } else if (vars.markAll) {
+        const nextReadAt = vars.nextReadAt || Date.now()
+        const upToId = vars.up_to_id || 0
+        setReadAt(prev => Math.max(prev, nextReadAt))
+        if (upToId > 0) {
+          setOptimisticReadBeforeId(prev => Math.max(prev, upToId))
+        }
+        const applyAll = (list: NotificationRecord[]) =>
+          list.map(item =>
+            upToId <= 0 || (typeof item.id === 'number' && item.id <= upToId) ? { ...item, read: true } : item,
+          )
+        queryClient.setQueryData<NotificationRecord[]>(notificationQueryKey, prev =>
+          Array.isArray(prev) ? applyAll(prev) : prev,
+        )
+        onSetExtraNotifications(applyAll)
+      }
+
+      return { prevCache, prevExtra, prevReadAt, prevReadBeforeId }
+    },
+    onSuccess: (res, vars) => {
+      const serverReadBeforeId = Number(res?.data?.read_before_id || 0)
+      const serverReadAtMs = Number(res?.data?.read_at || 0) * 1000
+      if (serverReadBeforeId > 0) {
+        setOptimisticReadBeforeId(prev => Math.max(prev, serverReadBeforeId))
+      }
+      const applySync = (list: NotificationRecord[]) =>
+        list.map(item => {
+          if (typeof vars.id === 'number' && vars.id > 0) {
+            return item.id === vars.id ? { ...item, read: true } : item
+          }
+          const cutoffId = Math.max(vars.up_to_id || 0, serverReadBeforeId)
+          if (cutoffId <= 0 || (typeof item.id === 'number' && item.id <= cutoffId)) {
+            return { ...item, read: true }
+          }
+          return item
+        })
+      queryClient.setQueryData<NotificationRecord[]>(notificationQueryKey, prev =>
+        Array.isArray(prev) ? applySync(prev) : prev,
+      )
+      onSetExtraNotifications(applySync)
+
+      if (vars.markAll) {
+        const syncedTs = Math.max(vars.nextReadAt || Date.now(), serverReadAtMs)
+        const syncedCutoffId = Math.max(vars.up_to_id || 0, serverReadBeforeId)
+        try {
+          localStorage.setItem(
+            READ_NOTIFY_TS_KEY,
+            JSON.stringify({ ts: syncedTs, readBeforeId: syncedCutoffId, userKey }),
+          )
+        } catch {
+          // ignore
+        }
+        toast.success('已全部标为已读')
+      }
+    },
+    onError: (err, vars, ctx) => {
+      if (typeof vars.id === 'number' && vars.id > 0) {
+        const targetId = vars.id
+        setOptimisticReadIds(prev => {
+          if (!prev.has(targetId)) return prev
+          const next = new Set(prev)
+          next.delete(targetId)
+          return next
+        })
+        const prevCacheItem = ctx?.prevCache?.find(i => i.id === targetId)
+        queryClient.setQueryData<NotificationRecord[]>(notificationQueryKey, prev =>
+          Array.isArray(prev)
+            ? prev.map(item => (item.id === targetId ? { ...item, read: prevCacheItem?.read ?? false } : item))
+            : prev,
+        )
+        const prevExtraItem = ctx?.prevExtra.find(i => i.id === targetId)
+        onSetExtraNotifications(prev =>
+          prev.map(item => (item.id === targetId ? { ...item, read: prevExtraItem?.read ?? false } : item)),
+        )
+      } else if (ctx) {
+        setReadAt(ctx.prevReadAt)
+        setOptimisticReadBeforeId(ctx.prevReadBeforeId)
+        if (ctx.prevCache !== undefined) {
+          queryClient.setQueryData<NotificationRecord[]>(notificationQueryKey, ctx.prevCache)
+        }
+        onSetExtraNotifications(ctx.prevExtra)
+      }
+      toast.error(err instanceof Error ? err.message : '标记已读失败')
+    },
   })
 
   const clearMut = useMutation({
@@ -1363,9 +1675,12 @@ function NotificationPopover({
     },
     onSuccess: () => {
       setPendingClearScope(null)
+      setExpandedId(null)
+      setBrokenImages({})
+      setLoadedImages({})
       toast.success('已清理通知记录')
       onCleared()
-      void queryClient.invalidateQueries({ queryKey: ['message', 'notification'] })
+      void queryClient.invalidateQueries({ queryKey: notificationQueryKey })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '清理失败'),
   })
@@ -1375,26 +1690,48 @@ function NotificationPopover({
   const filtered = tab === 'system' ? systemList : tab === 'media' ? mediaList : notifications
 
   const unreadCount = useMemo(
-    () => notifications.filter(n => isNotificationUnread(n, readAt)).length,
-    [notifications, readAt],
+    () =>
+      notifications.filter(n => isNotificationUnread(n, readAt, optimisticReadBeforeId, optimisticReadIds)).length,
+    [notifications, readAt, optimisticReadBeforeId, optimisticReadIds],
   )
   const hasUnread = unreadCount > 0
 
-  const markAllRead = () => {
-    const now = Date.now()
-    setReadAt(now)
-    try {
-      localStorage.setItem(READ_NOTIFY_TS_KEY, String(now))
-    } catch {
-      // ignore
+  const markSingleRead = (msg: NotificationRecord) => {
+    if (!isNotificationUnread(msg, readAt, optimisticReadBeforeId, optimisticReadIds)) return
+    if (typeof msg.id === 'number' && msg.id > 0) {
+      markReadMut.mutate({ id: msg.id })
     }
+  }
+
+  const markAllRead = () => {
+    let maxLoadedId = optimisticReadBeforeId
+    let maxLoadedTs = 0
+    for (const item of notifications) {
+      if (typeof item.id === 'number' && item.id > maxLoadedId) {
+        maxLoadedId = item.id
+      }
+      const ts = parseNotificationTimestamp(item.date || item.reg_time)
+      if (ts > maxLoadedTs) maxLoadedTs = ts
+    }
+    const nextReadAt = Math.max(Date.now(), maxLoadedTs)
+    markReadMut.mutate({ up_to_id: maxLoadedId, nextReadAt, markAll: true })
   }
 
   const clearScopeLabel =
     pendingClearScope === 'system' ? '系统消息' : pendingClearScope === 'media' ? '媒体消息' : '全部通知'
 
+  const renderKeyCounts = new Map<string, number>()
+
   return (
-    <Popover onOpenChange={open => !open && setPendingClearScope(null)}>
+    <Popover
+      onOpenChange={open => {
+        if (!open) {
+          setPendingClearScope(null)
+          setBrokenImages({})
+          setLoadedImages({})
+        }
+      }}
+    >
       <IconTooltip label="通知中心">
         <PopoverTrigger asChild>
           <button
@@ -1412,7 +1749,17 @@ function NotificationPopover({
           </button>
         </PopoverTrigger>
       </IconTooltip>
-      <PopoverContent align="end" className="w-[min(420px,calc(100vw-24px))] sm:w-[440px] p-0 overflow-hidden">
+      <PopoverContent
+        align="end"
+        collisionPadding={12}
+        aria-label="通知中心"
+        onOpenAutoFocus={e => {
+          e.preventDefault()
+          popoverContentRef.current?.focus({ preventScroll: true })
+        }}
+        className="w-[min(420px,calc(100vw-24px))] sm:w-[440px] p-0 overflow-hidden"
+      >
+        <div ref={popoverContentRef} tabIndex={-1} className="outline-none">
         {/* 顶部清爽栏：标题 + 未读数徽章 + 一键全部已读 + 清空 */}
         <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -1427,11 +1774,11 @@ function NotificationPopover({
             <button
               type="button"
               onClick={markAllRead}
-              disabled={!hasUnread}
+              disabled={!hasUnread || (markReadMut.isPending && Boolean(markReadMut.variables?.markAll))}
               title="全部标为已读"
               className="h-7 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
             >
-              <CheckCheck className="h-3.5 w-3.5" />
+              <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
               <span>全部已读</span>
             </button>
             <DropdownMenu>
@@ -1442,7 +1789,7 @@ function NotificationPopover({
                   aria-label="清理通知"
                   className="mp-touch-target h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -1504,117 +1851,167 @@ function NotificationPopover({
           ) : (
             <>
               {filtered.map((msg, idx) => {
-                const key = String(msg.id ?? idx)
+                const baseKey = getNotificationItemKey(msg, idx)
+                const occ = renderKeyCounts.get(baseKey) || 0
+                renderKeyCounts.set(baseKey, occ + 1)
+                const key = occ === 0 ? baseKey : `${baseKey}#${occ}`
                 const expanded = expandedId === key
-                const unread = isNotificationUnread(msg, readAt)
+                const unread = isNotificationUnread(msg, readAt, optimisticReadBeforeId, optimisticReadIds)
                 const cat = getNotificationCategoryMeta(msg)
-                const summaryText = formatNotificationSummary(msg.text)
+                const { title: displayTitle, link: titleLink } = formatNotificationTitle(msg.title)
+                const { summary: summaryText, link: bodyLink } = formatNotificationSummary(msg.text)
                 const fullText = formatNotificationExpandedText(msg.text)
-                const showPoster = Boolean(msg.image && !brokenImages[key])
-                const canExpand = Boolean(fullText && (fullText.includes('\n') || fullText.length > 48))
+                const itemLink = isSafeExternalHttpUrl(msg.link) ? msg.link!.trim() : titleLink || bodyLink
+                const posterUrl = resolveNotificationPosterUrl(msg.image)
+                const showPoster = Boolean(posterUrl && !brokenImages[key])
+                const posterLoaded = Boolean(loadedImages[key])
+                const canExpand = Boolean((fullText && (fullText.includes('\n') || fullText.length > 48)) || itemLink)
 
                 return (
-                  <button
+                  <div
                     key={key}
-                    type="button"
-                    aria-expanded={expanded}
-                    onClick={() => setExpandedId(expanded ? null : key)}
                     className={cn(
-                      'w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition-colors cursor-pointer',
+                      'transition-colors',
                       expanded ? 'bg-[var(--tile-bg)]' : 'hover:bg-[var(--tile-bg)]',
                     )}
                   >
-                    {/* 左侧海报 44×64 或柔和分类图标圆角块 + 未读蓝紫微点 */}
-                    <div className="relative shrink-0 mt-0.5">
-                      {showPoster ? (
-                        <img
-                          src={msg.image}
-                          alt={msg.title || ''}
-                          loading="lazy"
-                          onError={() => setBrokenImages(prev => ({ ...prev, [key]: true }))}
-                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)]"
-                        />
-                      ) : (
-                        <span
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() => {
+                        setExpandedId(expanded ? null : key)
+                        if (unread) markSingleRead(msg)
+                      }}
+                      className="w-full text-left px-3 py-2.5 flex items-start gap-2.5 cursor-pointer"
+                    >
+                      {/* 左侧海报 44×64（解码前柔和分类图标占位防灰框）或分类图标块 + 未读蓝紫微点 */}
+                      <div className="relative shrink-0 mt-0.5">
+                        <div
                           className={cn(
-                            'w-[44px] h-[44px] rounded-[8px] flex items-center justify-center',
+                            'relative overflow-hidden flex items-center justify-center',
+                            showPoster
+                              ? 'w-[44px] h-[64px] rounded-[6px] border border-[var(--border-hairline)]'
+                              : 'w-[44px] h-[44px] rounded-[8px]',
                             cat.iconBgClass,
                           )}
                         >
-                          {cat.kind === 'download' ? (
-                            <Download className="h-4 w-4" />
-                          ) : cat.kind === 'subscribe' ? (
-                            <Sparkles className="h-4 w-4" />
-                          ) : cat.kind === 'system' ? (
-                            <Bell className="h-4 w-4" />
-                          ) : (
-                            <Film className="h-4 w-4" />
+                          {(!showPoster || !posterLoaded) && (
+                            <span aria-hidden="true" className="flex items-center justify-center">
+                              {cat.kind === 'download' ? (
+                                <Download className="h-4 w-4" />
+                              ) : cat.kind === 'subscribe' ? (
+                                <Sparkles className="h-4 w-4" />
+                              ) : cat.kind === 'system' ? (
+                                <Bell className="h-4 w-4" />
+                              ) : (
+                                <Film className="h-4 w-4" />
+                              )}
+                            </span>
                           )}
-                        </span>
-                      )}
-                      {unread && (
-                        <span
-                          aria-label="未读"
-                          className="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-[var(--accent-primary)] ring-2 ring-[var(--bg-elevated)]"
-                        />
-                      )}
-                    </div>
-
-                    {/* 右侧紧凑三行结构 */}
-                    <div className="flex-1 min-w-0 space-y-1">
-                      {/* 第 1 行：分类语义小徽标 + 渠道 + 相对时间靠右 */}
-                      <div className="flex items-center justify-between gap-2 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={cn(
-                              'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[11px] font-medium leading-none shrink-0',
-                              cat.badgeClass,
-                            )}
-                          >
-                            {cat.label}
-                          </span>
-                          {msg.channel && (
-                            <span className="text-[11px] text-[var(--fg-muted)] truncate">{msg.channel}</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
-                            {formatRelativeTime(msg.date || msg.reg_time)}
-                          </span>
-                          {canExpand && (
-                            <ChevronDown
+                          {showPoster && (
+                            <img
+                              ref={el => {
+                                if (!posterLoaded && el && el.complete && el.naturalWidth > 0) {
+                                  setLoadedImages(prev => (prev[key] ? prev : { ...prev, [key]: true }))
+                                }
+                              }}
+                              src={posterUrl}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                              onLoad={e => {
+                                if (e.currentTarget.naturalWidth > 0) {
+                                  setLoadedImages(prev => (prev[key] ? prev : { ...prev, [key]: true }))
+                                } else {
+                                  setBrokenImages(prev => (prev[key] ? prev : { ...prev, [key]: true }))
+                                }
+                              }}
+                              onError={() => setBrokenImages(prev => (prev[key] ? prev : { ...prev, [key]: true }))}
                               className={cn(
-                                'h-3 w-3 text-[var(--fg-muted)] transition-transform duration-150',
-                                expanded && 'rotate-180 text-[var(--accent-text)]',
+                                'absolute inset-0 w-full h-full object-cover transition-opacity duration-150 motion-reduce:transition-none mp-privacy-media',
+                                posterLoaded ? 'opacity-100' : 'opacity-0 pointer-events-none',
                               )}
                             />
                           )}
                         </div>
-                      </div>
-
-                      {/* 第 2 行：完整可读标题（2 行截断，展开后全显） */}
-                      <div
-                        className={cn(
-                          'text-[12.5px] font-medium leading-snug text-[var(--fg-primary)] break-words mp-privacy',
-                          !expanded && 'line-clamp-2',
+                        {unread && (
+                          <span
+                            aria-label="未读"
+                            className="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-[var(--accent-primary)] ring-2 ring-[var(--bg-elevated)]"
+                          />
                         )}
-                      >
-                        {msg.title || msg.mtype || '系统通知'}
                       </div>
 
-                      {/* 第 3 行：清洗去空行浓缩摘要，点击原地平滑展开完整正文 */}
-                      {summaryText && (
-                        <p
+                      {/* 右侧紧凑三行结构 */}
+                      <div className="flex-1 min-w-0 space-y-1">
+                        {/* 第 1 行：分类语义小徽标 + 渠道 + 相对时间靠右 */}
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={cn(
+                                'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[11px] font-medium leading-none shrink-0',
+                                cat.badgeClass,
+                              )}
+                            >
+                              {cat.label}
+                            </span>
+                            {msg.channel && (
+                              <span className="text-[11px] text-[var(--fg-muted)] truncate">{msg.channel}</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
+                              {formatRelativeTime(msg.date || msg.reg_time)}
+                            </span>
+                            {canExpand && (
+                              <ChevronDown
+                                aria-hidden="true"
+                                className={cn(
+                                  'h-3 w-3 text-[var(--fg-muted)] transition-transform duration-150',
+                                  expanded && 'rotate-180 text-[var(--accent-text)]',
+                                )}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 第 2 行：清洗 Markdown 链接后的完整可读标题（2 行截断，展开后全显） */}
+                        <div
                           className={cn(
-                            'text-[11.5px] text-[var(--fg-secondary)] leading-relaxed break-words mp-privacy',
-                            expanded ? 'whitespace-pre-line pt-0.5 text-[var(--fg-primary)]/85' : 'line-clamp-2',
+                            'text-[12.5px] font-medium leading-snug text-[var(--fg-primary)] break-words mp-privacy',
+                            !expanded && 'line-clamp-2',
                           )}
                         >
-                          {expanded ? fullText : summaryText}
-                        </p>
-                      )}
-                    </div>
-                  </button>
+                          {displayTitle || msg.mtype || '系统通知'}
+                        </div>
+
+                        {/* 第 3 行：清洗去空行浓缩摘要，点击原地平滑展开完整正文 */}
+                        {summaryText && (
+                          <p
+                            className={cn(
+                              'text-[11.5px] text-[var(--fg-secondary)] leading-relaxed break-words mp-privacy',
+                              expanded ? 'whitespace-pre-line pt-0.5 text-[var(--fg-primary)]/85' : 'line-clamp-2',
+                            )}
+                          >
+                            {expanded ? fullText : summaryText}
+                          </p>
+                        )}
+                      </div>
+                    </button>
+                    {expanded && itemLink && (
+                      <div className="pr-3 pb-2.5 pl-[calc(44px+1.375rem)]">
+                        <a
+                          href={itemLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                        >
+                          <span>查看原链接</span>
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
                 )
               })}
               {hasMore && (
@@ -1626,6 +2023,7 @@ function NotificationPopover({
               )}
             </>
           )}
+        </div>
         </div>
       </PopoverContent>
     </Popover>
@@ -2059,6 +2457,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
 export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}) {
   const navigate = useNavigate()
   const location = useLocation()
+  const queryClient = useQueryClient()
 
   const [scrolled, setScrolled] = useState(false)
   const [loginEntrance, setLoginEntrance] = useState<boolean>(() => consumeLoginEntrance())
@@ -2092,6 +2491,14 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const logout = useAuthStore(s => s.logout)
   const isAuthRoute = location.pathname === '/login' || location.pathname.startsWith('/login/')
   const isAuthenticated = !isAuthRoute && Boolean(token || user)
+  const userKey = user?.id != null ? `uid:${user.id}` : user?.name ? `user:${user.name}` : 'anon'
+  const notificationQueryKey = useMemo(() => ['message', 'notification', userKey] as const, [userKey])
+
+  useEffect(() => {
+    setExtraNotifications([])
+    setNotifyPage(1)
+    setNotifyHasMore(false)
+  }, [userKey])
 
   useEffect(() => {
     setAvatarFailed(false)
@@ -2193,7 +2600,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   })
 
   const notificationsQuery = useQuery({
-    queryKey: ['message', 'notification'],
+    queryKey: notificationQueryKey,
     queryFn: () => api.get<NotificationRecord[]>('message/notification', { page: 1, count: 20 }),
     enabled: isAuthenticated,
     refetchInterval: isAuthenticated ? 45000 : false,
@@ -2222,19 +2629,20 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   }, [setupWizardQuery.data])
 
   useEffect(() => {
-    if (Array.isArray(notificationsQuery.data)) {
+    if (notifyPage === 1 && Array.isArray(notificationsQuery.data)) {
       setNotifyHasMore(notificationsQuery.data.length >= 20)
     }
-  }, [notificationsQuery.data])
+  }, [notificationsQuery.data, notifyPage])
 
   const errorCount1h = useMemo(() => normalizeLogScopesResponse(logScopesQuery.data).errorCount1h, [logScopesQuery.data])
   const notifications = useMemo(() => {
     const base = Array.isArray(notificationsQuery.data) ? notificationsQuery.data : []
     if (extraNotifications.length === 0) return base
-    const seen = new Set(base.map((n, idx) => String(n.id ?? `base-${idx}`)))
+    const seen = new Set(base.map((n, idx) => getNotificationItemKey(n, idx)))
     const merged = [...base]
-    for (const item of extraNotifications) {
-      const k = String(item.id ?? `${item.title}-${item.date || item.reg_time}`)
+    for (let i = 0; i < extraNotifications.length; i += 1) {
+      const item = extraNotifications[i]
+      const k = getNotificationItemKey(item, base.length + i)
       if (!seen.has(k)) {
         seen.add(k)
         merged.push(item)
@@ -2372,6 +2780,15 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   }
 
   const handleLogout = async () => {
+    try {
+      window.localStorage.removeItem(READ_NOTIFY_TS_KEY)
+    } catch {
+      // ignore
+    }
+    setExtraNotifications([])
+    setNotifyPage(1)
+    setNotifyHasMore(false)
+    queryClient.clear()
     await logout()
     navigate('/login', { replace: true })
   }
@@ -2718,13 +3135,19 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
 
               {/* 4. 通知中心 */}
               <NotificationPopover
+                key={userKey}
+                userKey={userKey}
+                notificationQueryKey={notificationQueryKey}
                 notifications={notifications}
+                extraNotifications={extraNotifications}
+                onSetExtraNotifications={setExtraNotifications}
                 hasMore={notifyHasMore}
                 loadingMore={notifyLoadingMore}
                 onLoadMore={() => void loadMoreNotifications()}
                 onCleared={() => {
                   setExtraNotifications([])
                   setNotifyPage(1)
+                  setNotifyHasMore(false)
                 }}
               />
 

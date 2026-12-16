@@ -152,6 +152,7 @@ type Server struct {
 
 	tplSaveMu       sync.Mutex
 	tplImgMu        sync.Mutex
+	notifyReadMu    sync.Mutex
 	tplLastImg      map[string]string
 	imgProxyClient  *http.Client
 	restartInFlight atomic.Bool

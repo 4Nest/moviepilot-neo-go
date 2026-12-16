@@ -81,6 +81,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
+  clearSiteIconCache()
   vi.restoreAllMocks()
 })
 
@@ -1403,6 +1405,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     const prevToken = useAuthStore.getState().token
     useAuthStore.setState({ token: 'test-token' })
     const nowIso = new Date().toISOString()
+    vi.spyOn(api, 'post').mockResolvedValue({ success: true, data: { read_before_id: 14 } } as any)
     vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'message/notification') {
         return [
@@ -1488,6 +1491,108 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       await waitFor(() => {
         expect(scoped.queryByText('4 未读')).not.toBeInTheDocument()
       })
+    } finally {
+      useAuthStore.setState({ token: prevToken })
+    }
+  })
+
+  it('AppShell 通知中心：海报走后端代理、清洗 Markdown 标题并提炼外链、单条与全部已读调用后端持久化接口', async () => {
+    const prevToken = useAuthStore.getState().token
+    useAuthStore.setState({ token: 'test-token' })
+    // 预置比消息更新的旧 localStorage 水位线，验证后端明确返回 read:false 时不被本地旧水位线掩盖
+    window.localStorage.setItem('mp-neo-notify-read-at', String(Date.now() + 60_000))
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'message/notification') {
+        return [
+          {
+            id: 901,
+            mtype: '整理入库',
+            title: '已入库3个文件\n[此刻的生活 (2026)](https://www.themoviedb.org/tv/304083)',
+            text: '**集数**：S01E01~E12\n文件：Movie_2026_1080p.mkv\n质量：2160p',
+            image: 'https://image.tmdb.org/t/p/w500/k9KsRE7JHrzg1Hb7tfLNxOFF7CL.jpg',
+            reg_time: '2026-12-16 12:45:39',
+            read: false,
+          },
+          {
+            id: 902,
+            mtype: '订阅',
+            title: '[[VCB-Studio] 沙丘 (2021)](https://en.wikipedia.org/wiki/Dune_(2021_film)) S01 已完成订阅',
+            text: '用户：admin',
+            reg_time: '2026-12-16 12:40:00',
+            read: false,
+          },
+        ]
+      }
+      if (path.includes('logging/scopes')) return { scopes: [] }
+      return []
+    })
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (_path: string, body?: any) => {
+      if (body && typeof body.id === 'number') {
+        return { success: true, data: { read_before_id: 0, read_ids: [body.id] } }
+      }
+      return { success: true, data: { read_before_id: body?.up_to_id || 902 } }
+    })
+
+    try {
+      const qc = makeQueryClient()
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<AppShell />}>
+                <Route index element={<div>home</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: '打开通知中心' }))
+      const unreadBadge = await screen.findByText('2 未读')
+      const popoverRoot = unreadBadge.closest('[role="dialog"]') as HTMLElement
+      const scoped = within(popoverRoot)
+
+      // 标题清洗 Markdown 链接（含嵌套方括号与 URL 内括号），正文保留下划线/波浪号文件名且剥离成对 **粗体**
+      expect(scoped.getByText('已入库3个文件 · 此刻的生活 (2026)')).toBeInTheDocument()
+      expect(scoped.getByText('[VCB-Studio] 沙丘 (2021) S01 已完成订阅')).toBeInTheDocument()
+      expect(scoped.getByText(/集数：S01E01~E12 · 文件：Movie_2026_1080p\.mkv/)).toBeInTheDocument()
+      expect(scoped.queryByText(/https:\/\/www\.themoviedb\.org\/tv\/304083/)).not.toBeInTheDocument()
+
+      // 海报通过 /api/v1/system/img/0 后端代理加载并附带隐私脱敏类
+      const posterImg = popoverRoot.querySelector('img') as HTMLImageElement
+      expect(posterImg).toBeTruthy()
+      expect(posterImg.getAttribute('src')).toBe(
+        `/api/v1/system/img/0?imgurl=${encodeURIComponent('https://image.tmdb.org/t/p/w500/k9KsRE7JHrzg1Hb7tfLNxOFF7CL.jpg')}`,
+      )
+      expect(posterImg.className).toContain('mp-privacy-media')
+
+      // 点击单条未读通知展开 -> 显示安全外链（含 target/_blank 与 rel）且上报单条已读，未读数 2 -> 1
+      const firstRowBtn = scoped.getByText('已入库3个文件 · 此刻的生活 (2026)').closest('button')!
+      fireEvent.click(firstRowBtn)
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith('message/notification/read', { id: 901 })
+        expect(scoped.getByText('1 未读')).toBeInTheDocument()
+      })
+      const extLink = scoped.getByRole('link', { name: /查看原链接/ })
+      expect(extLink).toHaveAttribute('href', 'https://www.themoviedb.org/tv/304083')
+      expect(extLink).toHaveAttribute('target', '_blank')
+      expect(extLink).toHaveAttribute('rel', 'noopener noreferrer')
+
+      // 点击「全部已读」-> 上报 up_to_id 并彻底清空未读徽章
+      fireEvent.click(scoped.getByRole('button', { name: /全部已读/ }))
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith('message/notification/read', { up_to_id: 902 })
+        expect(scoped.queryByText(/未读/)).not.toBeInTheDocument()
+      })
+
+      // 展开已读的第 2 条嵌套方括号/括号 URL 通知：不重复发已读请求且外链完整提取无截断
+      const callsBefore = postSpy.mock.calls.length
+      fireEvent.click(scoped.getByText('[VCB-Studio] 沙丘 (2021) S01 已完成订阅').closest('button')!)
+      await waitFor(() => {
+        const wikiLink = scoped.getByRole('link', { name: /查看原链接/ })
+        expect(wikiLink).toHaveAttribute('href', 'https://en.wikipedia.org/wiki/Dune_(2021_film)')
+      })
+      expect(postSpy.mock.calls.length).toBe(callsBefore)
     } finally {
       useAuthStore.setState({ token: prevToken })
     }
