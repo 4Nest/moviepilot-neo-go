@@ -598,8 +598,8 @@ func applyPromoToken(cur *domain.TorrentInfo, rawPromo string) {
 	if cur == nil {
 		return
 	}
-	// 若已由 Torznab 属性写定更精确促销，不覆写
-	if cur.Freeleech != "" && cur.Freeleech != "普通" {
+	// 若已由 Torznab 属性写定更精确促销，不覆写；初始为「未知」/「普通」时允许标题前后缀补写
+	if cur.Freeleech != "" && cur.Freeleech != "普通" && cur.Freeleech != "未知" {
 		return
 	}
 	p := strings.ToUpper(strings.TrimSpace(reMultiSpaces.ReplaceAllString(rawPromo, " ")))
