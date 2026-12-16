@@ -95,16 +95,14 @@ func TestLocalProberNonASCIIFallbackZeroCopyHardlinkAndNoCopyOnEXDEV(t *testing.
 		t.Fatalf("mkdir probeTmp: %v", err)
 	}
 
-	// 1. mediainfo 拒绝非 ASCII 路径，但接受 ASCII 临时硬链路径（零拷贝验证）
+	// 1. mediainfo 拒绝原始中文路径，但接受 ASCII 临时硬链路径（零拷贝验证）
 	targetLog := filepath.Join(base, "mi-targets.log")
 	fakeMI := writeFakeProbeScript(t, base, "fake-mediainfo-ascii-only", `
 printf '%s\n' "$2" >> "`+targetLog+`"
-case "$2" in
-  *[![:ascii:]]*)
-    echo "non-ascii unsupported" >&2
-    exit 1
-    ;;
-esac
+if [ "$2" = "`+mediaFile+`" ]; then
+  echo "non-ascii unsupported" >&2
+  exit 1
+fi
 cat <<'JSON'
 {"media":{"track":[{"@type":"General","Duration":"2400.0"},{"@type":"Video","Format":"HEVC","Width":"1920","Height":"1080"}]}}
 JSON
