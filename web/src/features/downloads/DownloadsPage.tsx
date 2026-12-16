@@ -145,9 +145,8 @@ function copyText(text: string, label = '路径') {
 function normalizeProgress(progress: unknown): number {
   const raw = Number(progress ?? 0)
   if (!Number.isFinite(raw)) return 0
-  // 兼容 0~1 小数与 0~100 百分数
-  const pct = raw > 0 && raw <= 1 ? raw * 100 : raw
-  return Math.max(0, Math.min(100, pct))
+  // 后端所有下载器统一返回 0~100 百分数，严禁将 0.01%~1.00% 误当 0~1 小数乘 100
+  return Math.max(0, Math.min(100, raw))
 }
 
 /**
