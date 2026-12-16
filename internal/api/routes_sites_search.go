@@ -523,6 +523,36 @@ func (s *Server) hasSiteDomainConflict(ctx context.Context, currentID int64, nor
 	return false, nil
 }
 
+const (
+	maxSitePriority      = 100000
+	maxSiteLimitInterval = 86400
+	maxSiteLimitCount    = 100000
+	maxSiteLimitSeconds  = 86400
+	maxSiteTimeoutSec    = 600
+)
+
+func validateSiteNumericBounds(row *db.SiteRow) string {
+	if row == nil {
+		return "站点参数无效"
+	}
+	if row.Pri < 0 || row.Pri > maxSitePriority {
+		return fmt.Sprintf("站点优先级必须在 0 到 %d 之间", maxSitePriority)
+	}
+	if row.LimitInterval < 0 || row.LimitInterval > maxSiteLimitInterval {
+		return fmt.Sprintf("限流间隔（limit_interval）必须在 0 到 %d 之间", maxSiteLimitInterval)
+	}
+	if row.LimitCount < 0 || row.LimitCount > maxSiteLimitCount {
+		return fmt.Sprintf("限流次数（limit_count）必须在 0 到 %d 之间", maxSiteLimitCount)
+	}
+	if row.LimitSeconds < 0 || row.LimitSeconds > maxSiteLimitSeconds {
+		return fmt.Sprintf("限流秒数（limit_seconds）必须在 0 到 %d 之间", maxSiteLimitSeconds)
+	}
+	if row.Timeout < 0 || row.Timeout > maxSiteTimeoutSec {
+		return fmt.Sprintf("请求超时（timeout）必须在 0 到 %d 秒之间", maxSiteTimeoutSec)
+	}
+	return ""
+}
+
 func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	row, err := decodeSiteRowFlexible(r)
 	if err != nil {
@@ -532,6 +562,10 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	row.Name = strings.TrimSpace(row.Name)
 	if row.Name == "" {
 		writeDetailError(w, http.StatusBadRequest, "站点名称不能为空")
+		return
+	}
+	if errMsg := validateSiteNumericBounds(&row); errMsg != "" {
+		writeDetailError(w, http.StatusBadRequest, errMsg)
 		return
 	}
 	cleanURL, urlHost, err := validateSiteHTTPURL(row.URL, "站点地址")
@@ -699,6 +733,10 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "站点名称不能为空")
 		return
 	}
+	if errMsg := validateSiteNumericBounds(&row); errMsg != "" {
+		writeDetailError(w, http.StatusBadRequest, errMsg)
+		return
+	}
 	cleanURL, urlHost, err := validateSiteHTTPURL(row.URL, "站点地址")
 	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
@@ -771,11 +809,17 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
 		return
 	}
-	var siteName, siteDomain string
-	if existing, gerr := s.deps.DB.GetSiteByID(ctx, id); gerr == nil && existing != nil {
-		siteName = existing.Name
-		siteDomain = existing.Domain
+	existing, gerr := s.deps.DB.GetSiteByID(ctx, id)
+	if gerr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询站点失败")
+		return
 	}
+	if existing == nil {
+		writeDetailError(w, http.StatusNotFound, "站点不存在")
+		return
+	}
+	siteName := existing.Name
+	siteDomain := existing.Domain
 	if err := s.deps.DB.DeleteSiteByID(ctx, id); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(ctx, "删除站点失败",
@@ -1256,6 +1300,7 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(ctx, "手动触发 CookieCloud 同步完成",
 			"total_domains", report.TotalDomains,
+			"created_count", len(report.CreatedDomains),
 			"updated_count", len(report.UpdatedDomains),
 			"skipped_healthy_count", len(report.SkippedHealthy),
 			"patched_cf_count", len(report.PatchedCFOnly),
@@ -1264,15 +1309,50 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 			"actor", actorFromContext(ctx),
 		)
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "CookieCloud 同步完成", Data: report})
+	msg := fmt.Sprintf("CookieCloud 同步完成：新增 %d 站，更新 %d 站", len(report.CreatedDomains), len(report.UpdatedDomains))
+	if len(report.PatchedCFOnly) > 0 {
+		msg += fmt.Sprintf("，补齐 CF %d 站", len(report.PatchedCFOnly))
+	}
+	if len(report.SkippedHealthy) > 0 {
+		msg += fmt.Sprintf("，跳过健康 %d 站", len(report.SkippedHealthy))
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: report})
 }
 
 func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		ID     int64  `json:"id"`
 		Domain string `json:"domain"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeDetailError(w, http.StatusBadRequest, "请求体无效")
+			return
+		}
+	}
 	targetDomain := strings.TrimSpace(req.Domain)
+	if req.ID < 0 {
+		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
+		return
+	}
+	if req.ID > 0 {
+		if s.deps.DB == nil {
+			writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
+			return
+		}
+		existing, gerr := s.deps.DB.GetSiteByID(r.Context(), req.ID)
+		if gerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询站点失败")
+			return
+		}
+		if existing == nil {
+			writeDetailError(w, http.StatusNotFound, "站点不存在")
+			return
+		}
+		if targetDomain == "" {
+			targetDomain = normalizeExistingSiteRowDomain(*existing)
+		}
+	}
 	if s.deps.SiteSentinel != nil {
 		if targetDomain != "" {
 			s.deps.SiteSentinel.RecordSuccess(targetDomain)

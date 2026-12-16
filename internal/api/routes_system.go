@@ -217,8 +217,17 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusUnprocessableEntity, "配置载荷必须是 JSON 对象")
 		return
 	}
+	// 先按与 UpdateEnv 一致的大写键规范化，防止小写/混合大小写键绕过前置模板与类型校验
+	normalizedEnv := make(map[string]any, len(envMap))
+	for rawKey, val := range envMap {
+		normKey := strings.ToUpper(strings.TrimSpace(rawKey))
+		if normKey == "" {
+			continue
+		}
+		normalizedEnv[normKey] = val
+	}
 	for _, rk := range []string{"MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT"} {
-		if rawTpl, exists := envMap[rk]; exists && rawTpl != nil {
+		if rawTpl, exists := normalizedEnv[rk]; exists && rawTpl != nil {
 			tplStr, ok := rawTpl.(string)
 			if !ok {
 				writeDetailError(w, http.StatusBadRequest, rk+" 必须为字符串类型")
@@ -230,7 +239,7 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, envMap)
+	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, normalizedEnv)
 	if len(blocked) > 0 {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护环境变量被拒绝",
@@ -426,7 +435,7 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 严格校验关键结构化配置（过滤规则组、自定义规则、场景规则组列表、电影/剧集重命名模板）与订阅自动填充配置
-	if status, errMsg := validateSystemSettingValue(key, trimmedBody, jsonParsed, val); errMsg != "" {
+	if status, errMsg := s.validateSystemSettingValue(ctx, key, trimmedBody, jsonParsed, val); errMsg != "" {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置校验未通过",
 				"key", key,
@@ -536,7 +545,7 @@ func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
 	return ""
 }
 
-func validateSystemSettingValue(key string, rawBody []byte, jsonParsed bool, val any) (int, string) {
+func (s *Server) validateSystemSettingValue(ctx context.Context, key string, rawBody []byte, jsonParsed bool, val any) (int, string) {
 	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
 		return http.StatusUnprocessableEntity, errMsg
 	}
@@ -564,7 +573,13 @@ func validateSystemSettingValue(key string, rawBody []byte, jsonParsed bool, val
 		if err := json.Unmarshal(rawBody, &profiles); err != nil {
 			return http.StatusBadRequest, fmt.Sprintf("StructuredFilterProfiles 字段结构无效: %v", err)
 		}
-		if err := filter.ValidateStructuredFilterProfiles(profiles); err != nil {
+		var knownCustomRules []domain.CustomFilterRule
+		if s != nil && s.deps.DB != nil {
+			knownCustomRules = LoadCustomFilterRules(ctx, s.deps.DB)
+		} else if s != nil && s.deps.FilterEngine != nil {
+			knownCustomRules = s.deps.FilterEngine.ListCustomRules()
+		}
+		if err := filter.ValidateStructuredFilterProfilesWithCustomRules(profiles, knownCustomRules); err != nil {
 			return http.StatusBadRequest, err.Error()
 		}
 	case "CUSTOMFILTERRULES":
@@ -906,6 +921,10 @@ func (s *Server) handleLoggingSetLevel(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "请求体无效")
+		return
+	}
+	if req.TTLMinutes < 0 || req.TTLSeconds < 0 {
+		writeDetailError(w, http.StatusBadRequest, "日志级别有效时长不能为负数")
 		return
 	}
 	var ttl time.Duration

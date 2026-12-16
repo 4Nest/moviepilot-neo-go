@@ -521,6 +521,47 @@ func isCloudStorageSavePath(rawSavePath, targetStorage string) (string, bool) {
 	return s, false
 }
 
+func (s *Server) isKnownStorageSlug(ctx context.Context, raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
+		return true
+	}
+	norm := normalizeManualStorageSlug(trimmed)
+	if norm == "local" {
+		return true
+	}
+	if norm == "u115" && s.deps.Cloud115 != nil && (s.deps.Cloud115.HasCookieChannel() || s.deps.Cloud115.HasOpenAPIChannel()) {
+		return true
+	}
+	if norm == "u139" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+		return true
+	}
+	if s.deps.DB != nil {
+		for _, item := range s.loadConfigMapSlice(ctx, "Storages") {
+			typ := strings.TrimSpace(stringVal(item, "type", ""))
+			name := strings.TrimSpace(stringVal(item, "name", ""))
+			if typ != "" && (strings.EqualFold(typ, trimmed) || normalizeManualStorageSlug(typ) == norm) {
+				return true
+			}
+			if name != "" && (strings.EqualFold(name, trimmed) || normalizeManualStorageSlug(name) == norm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sameEpisodeGroupPtr(a, b *string) bool {
+	sa, sb := "", ""
+	if a != nil {
+		sa = strings.TrimSpace(*a)
+	}
+	if b != nil {
+		sb = strings.TrimSpace(*b)
+	}
+	return sa == sb
+}
+
 func (s *Server) isKnownDownloaderName(ctx context.Context, name string) bool {
 	want := strings.TrimSpace(name)
 	if want == "" {
@@ -636,6 +677,31 @@ func (s *Server) validateSubscribeRelationsAndBounds(ctx context.Context, rec *c
 	}
 	if rec.LackEpisode < 0 {
 		return http.StatusBadRequest, "缺失集数不能为负数"
+	}
+	if rec.TotalEpisode > 0 {
+		if rec.StartEpisode > rec.TotalEpisode {
+			return http.StatusBadRequest, fmt.Sprintf("起始集数(%d)不能大于总集数(%d)", rec.StartEpisode, rec.TotalEpisode)
+		}
+		if rec.LackEpisode > rec.TotalEpisode {
+			return http.StatusBadRequest, fmt.Sprintf("缺失集数(%d)不能大于总集数(%d)", rec.LackEpisode, rec.TotalEpisode)
+		}
+		if rec.StartEpisode > 1 {
+			maxEffective := rec.TotalEpisode - rec.StartEpisode + 1
+			if rec.LackEpisode > maxEffective {
+				return http.StatusBadRequest, fmt.Sprintf("缺失集数(%d)不能大于有效待追集数(%d)", rec.LackEpisode, maxEffective)
+			}
+		}
+	}
+
+	if ts := strings.TrimSpace(rec.TargetStorage); ts != "" && !s.isKnownStorageSlug(ctx, ts) {
+		return http.StatusBadRequest, fmt.Sprintf("指定的目标存储 %q 不存在", ts)
+	}
+	if rec.Note != nil {
+		if rawTS, ok := rec.Note["target_storage"].(string); ok && strings.TrimSpace(rawTS) != "" {
+			if !s.isKnownStorageSlug(ctx, rawTS) {
+				return http.StatusBadRequest, fmt.Sprintf("指定的目标存储 %q 不存在", strings.TrimSpace(rawTS))
+			}
+		}
 	}
 
 	// 汇总待校验的站点 ID、下载器、过滤规则组与保存路径（含多版本规则）
@@ -776,8 +842,28 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, st, msg)
 		return
 	}
-	if rec.Username == "" && p != nil && p.User != nil {
-		rec.Username = p.User.Name
+	// 创建订阅时忽略客户端注入的运行态进度字段，统一交由后端按总集数/起始集与媒体库实时计算
+	rec.MissingEpisodes = nil
+	rec.CompletedEpisodes = nil
+	rec.ExistingRelPaths = nil
+	rec.EpisodePriority = nil
+	rec.CurrentPriority = 0
+	rec.VersionProgress = nil
+	rec.DecisionSummary = nil
+	rec.LackEpisode = 0
+	if rec.Note != nil {
+		delete(rec.Note, "missing_episodes")
+		delete(rec.Note, "completed_episodes")
+		delete(rec.Note, "existing_rel_paths")
+		delete(rec.Note, "rss_unlocked_episodes")
+	}
+	// RBAC：非超级管理员强制绑定当前登录用户，禁止伪造他人/孤儿归属；超管留空时默认当前用户
+	if p != nil && p.User != nil {
+		if !p.User.IsSuperuser {
+			rec.Username = p.User.Name
+		} else if strings.TrimSpace(rec.Username) == "" {
+			rec.Username = p.User.Name
+		}
 	}
 	if present["season"] && rec.Season == 0 && rec.Type == domain.MediaTypeTV {
 		if rec.Note == nil {
@@ -1120,9 +1206,58 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		merged.Note["manual_total_episode"] = rec.Note["manual_total_episode"]
 	}
 
+	mediaIdentityChanged := (present["type"] && merged.Type != existing.Type) ||
+		tmdbChanged ||
+		(present["doubanid"] && !strings.EqualFold(strings.TrimSpace(merged.DoubanID), strings.TrimSpace(existing.DoubanID))) ||
+		(present["bangumiid"] && merged.BangumiID != existing.BangumiID) ||
+		(present["season"] && merged.Season != existing.Season) ||
+		(present["episode_group"] && !sameEpisodeGroupPtr(merged.EpisodeGroup, existing.EpisodeGroup))
+
+	mediaSwitched := (present["type"] && merged.Type != existing.Type) ||
+		tmdbChanged ||
+		(present["doubanid"] && !strings.EqualFold(strings.TrimSpace(merged.DoubanID), strings.TrimSpace(existing.DoubanID))) ||
+		(present["bangumiid"] && merged.BangumiID != existing.BangumiID) ||
+		(present["season"] && merged.Season != existing.Season)
+
+	episodeBoundsChanged := (present["total_episode"] && merged.TotalEpisode != existing.TotalEpisode) ||
+		(present["start_episode"] && merged.StartEpisode != existing.StartEpisode)
+
+	// 避免旧剧/旧总集数残留的派生字段误触发新边界校验；但若本次显式传入矛盾值则保留以便校验拒绝
+	if mediaSwitched {
+		if !present["total_episode"] {
+			merged.TotalEpisode = 0
+		}
+		if !present["start_episode"] {
+			merged.StartEpisode = 0
+		}
+		if !present["lack_episode"] {
+			merged.LackEpisode = 0
+		}
+	} else if episodeBoundsChanged && !present["lack_episode"] {
+		merged.LackEpisode = 0
+	}
+
 	if st, msg := s.validateSubscribeRelationsAndBounds(r.Context(), &merged); st != 0 {
 		writeDetailError(w, st, msg)
 		return
+	}
+
+	if mediaIdentityChanged && s.deps.SubscribeChain != nil {
+		unlockMedia, lerr := s.deps.SubscribeChain.AcquireMediaDedupLocks(r.Context(), &merged)
+		if lerr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "获取媒体防重锁失败")
+			return
+		}
+		defer unlockMedia()
+		dup, derr := s.deps.SubscribeChain.FindDuplicateSubscribeExcluding(r.Context(), &merged, merged.ID)
+		if derr != nil {
+			writeDetailError(w, http.StatusInternalServerError, "检查重复订阅失败")
+			return
+		}
+		if dup != nil {
+			writeDetailError(w, http.StatusConflict, fmt.Sprintf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name))
+			return
+		}
 	}
 
 	// 若请求修改了 tmdbid（且 newTMDBID > 0），强制拉取对应权威媒体元数据并同步刷新字段，防止媒体标识与海报/IMDB 错乱
@@ -1147,6 +1282,24 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		if !present["media_category"] && strings.TrimSpace(authMedia.Category) != "" {
 			merged.MediaCategory = strings.TrimSpace(authMedia.Category)
 		}
+		// 若拉取新媒体补全了 DoubanID，再次确认未与存量订阅冲突
+		if strings.TrimSpace(merged.DoubanID) != "" && s.deps.SubscribeChain != nil {
+			if dup, derr := s.deps.SubscribeChain.FindDuplicateSubscribeExcluding(r.Context(), &merged, merged.ID); derr == nil && dup != nil {
+				writeDetailError(w, http.StatusConflict, fmt.Sprintf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name))
+				return
+			}
+		}
+	}
+
+	if mediaSwitched {
+		if !present["total_episode"] && merged.Note != nil {
+			delete(merged.Note, "manual_total_episode")
+		}
+		if s.deps.SubscribeChain != nil {
+			s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, true)
+		}
+	} else if episodeBoundsChanged && s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, false)
 	}
 
 	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), &merged); err != nil {

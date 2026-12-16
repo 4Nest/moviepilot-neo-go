@@ -53,6 +53,54 @@ func (r *DBSiteRepository) WithBundleRegistry(reg *indexer.BundleRegistry) *DBSi
 	return r
 }
 
+func (r *DBSiteRepository) ListAllSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error) {
+	rows, err := r.db.ListSites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]indexer.RuntimeSiteConfig, 0, len(rows))
+	for _, row := range rows {
+		cfg := r.siteRowToRuntimeConfig(row)
+		out = append(out, cfg)
+	}
+	return out, nil
+}
+
+func (r *DBSiteRepository) siteRowToRuntimeConfig(row db.SiteRow) indexer.RuntimeSiteConfig {
+	cfg := indexer.RuntimeSiteConfig{
+		ID:            row.ID,
+		Name:          row.Name,
+		Domain:        row.Domain,
+		URL:           row.URL,
+		Pri:           row.Pri,
+		RSS:           row.RSS,
+		Cookie:        row.Cookie,
+		UA:            row.UA,
+		APIKey:        row.APIKey,
+		Token:         row.Token,
+		Proxy:         row.Proxy != 0,
+		Filter:        row.Filter,
+		Render:        row.Render != 0,
+		Public:        row.Public != 0,
+		LimitInterval: row.LimitInterval,
+		LimitCount:    row.LimitCount,
+		LimitSeconds:  row.LimitSeconds,
+		Timeout:       row.Timeout,
+		IsActive:      row.IsActive,
+		Downloader:    row.Downloader,
+	}
+	if !cfg.Public && len(r.publicCache) > 0 {
+		norm := indexer.NormalizeDomain(firstNonEmptyStr(cfg.Domain, cfg.URL))
+		if r.publicCache[norm] {
+			cfg.Public = true
+		}
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 15
+	}
+	return cfg
+}
+
 func (r *DBSiteRepository) ListActiveSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error) {
 	rows, err := r.db.ListSites(ctx)
 	if err != nil {
@@ -63,40 +111,39 @@ func (r *DBSiteRepository) ListActiveSites(ctx context.Context) ([]indexer.Runti
 		if !row.IsActive {
 			continue
 		}
-		cfg := indexer.RuntimeSiteConfig{
-			ID:            row.ID,
-			Name:          row.Name,
-			Domain:        row.Domain,
-			URL:           row.URL,
-			Pri:           row.Pri,
-			RSS:           row.RSS,
-			Cookie:        row.Cookie,
-			UA:            row.UA,
-			APIKey:        row.APIKey,
-			Token:         row.Token,
-			Proxy:         row.Proxy != 0,
-			Filter:        row.Filter,
-			Render:        row.Render != 0,
-			Public:        row.Public != 0,
-			LimitInterval: row.LimitInterval,
-			LimitCount:    row.LimitCount,
-			LimitSeconds:  row.LimitSeconds,
-			Timeout:       row.Timeout,
-			IsActive:      row.IsActive,
-			Downloader:    row.Downloader,
-		}
-		if !cfg.Public && len(r.publicCache) > 0 {
-			norm := indexer.NormalizeDomain(firstNonEmptyStr(cfg.Domain, cfg.URL))
-			if r.publicCache[norm] {
-				cfg.Public = true
-			}
-		}
-		if cfg.Timeout <= 0 {
-			cfg.Timeout = 15
-		}
-		out = append(out, cfg)
+		out = append(out, r.siteRowToRuntimeConfig(row))
 	}
 	return out, nil
+}
+
+func (r *DBSiteRepository) CreateSiteFromCookieCloud(ctx context.Context, site indexer.RuntimeSiteConfig) (int64, error) {
+	pri := site.Pri
+	if pri <= 0 {
+		pri = 1
+	}
+	timeout := site.Timeout
+	if timeout <= 0 {
+		timeout = 15
+	}
+	pub := 0
+	if site.Public {
+		pub = 1
+	}
+	saved, err := r.db.UpsertSite(ctx, &db.SiteRow{
+		Name:     strings.TrimSpace(site.Name),
+		Domain:   indexer.NormalizeDomain(firstNonEmptyStr(site.Domain, site.URL)),
+		URL:      strings.TrimSpace(site.URL),
+		Pri:      pri,
+		Cookie:   site.Cookie,
+		UA:       site.UA,
+		Public:   pub,
+		Timeout:  timeout,
+		IsActive: true,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return saved.ID, nil
 }
 
 func (r *DBSiteRepository) UpdateSiteCredentials(ctx context.Context, siteID int64, cookie, ua string) error {

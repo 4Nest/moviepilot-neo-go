@@ -883,7 +883,7 @@ func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, row)
 }
 
-func validateAndNormalizeWorkflowTrigger(triggerType, timer string, allowEmptyTimerDraft bool) (string, string, error) {
+func validateAndNormalizeWorkflowTrigger(triggerType, timer, eventType string, allowEmptyDraft bool) (string, string, string, error) {
 	tt := strings.ToLower(strings.TrimSpace(triggerType))
 	if tt == "" {
 		tt = "manual"
@@ -891,18 +891,22 @@ func validateAndNormalizeWorkflowTrigger(triggerType, timer string, allowEmptyTi
 	switch tt {
 	case "timer", "event", "manual":
 	default:
-		return "", "", fmt.Errorf("无效的工作流触发类型 %q，仅支持 timer、event 或 manual", triggerType)
+		return "", "", "", fmt.Errorf("无效的工作流触发类型 %q，仅支持 timer、event 或 manual", triggerType)
 	}
 	tm := strings.TrimSpace(timer)
-	if tt == "timer" && tm == "" && !allowEmptyTimerDraft {
-		return "", "", errors.New("定时工作流（trigger_type=timer）必须提供有效的 5 段 Cron 表达式")
+	et := strings.TrimSpace(eventType)
+	if tt == "timer" && tm == "" && !allowEmptyDraft {
+		return "", "", "", errors.New("定时工作流（trigger_type=timer）必须提供有效的 5 段 Cron 表达式")
 	}
 	if tm != "" {
 		if _, err := scheduler.ParseCron(tm, nil); err != nil {
-			return "", "", fmt.Errorf("无效的工作流 Cron 表达式 %q: %w", tm, err)
+			return "", "", "", fmt.Errorf("无效的工作流 Cron 表达式 %q: %w", tm, err)
 		}
 	}
-	return tt, tm, nil
+	if tt == "event" && et == "" && !allowEmptyDraft {
+		return "", "", "", errors.New("事件工作流（trigger_type=event）必须指定有效的事件类型（event_type）")
+	}
+	return tt, tm, et, nil
 }
 
 func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
@@ -912,13 +916,14 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
 		return
 	}
-	tt, tm, verr := validateAndNormalizeWorkflowTrigger(row.TriggerType, row.Timer, false)
+	tt, tm, et, verr := validateAndNormalizeWorkflowTrigger(row.TriggerType, row.Timer, row.EventType, false)
 	if verr != nil {
 		writeDetailError(w, http.StatusBadRequest, verr.Error())
 		return
 	}
 	row.TriggerType = tt
 	row.Timer = tm
+	row.EventType = et
 	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
 	row.Context = sanitizeWorkflowMap(row.Context)
 	saved, err := s.deps.DB.CreateWorkflow(ctx, &row)
@@ -989,17 +994,20 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !hasTimer {
 		incoming.Timer = cur.Timer
 	}
-	if _, hasEvent := rawFields["event_type"]; !hasEvent {
+	_, hasEvent := rawFields["event_type"]
+	if !hasEvent {
 		incoming.EventType = cur.EventType
 	}
-	allowEmptyDraft := !hasTimer && strings.EqualFold(strings.TrimSpace(cur.TriggerType), "timer") && strings.TrimSpace(cur.Timer) == ""
-	tt, tm, verr := validateAndNormalizeWorkflowTrigger(incoming.TriggerType, incoming.Timer, allowEmptyDraft)
+	allowEmptyDraft := (!hasTimer && strings.EqualFold(strings.TrimSpace(cur.TriggerType), "timer") && strings.TrimSpace(cur.Timer) == "") ||
+		(!hasEvent && strings.EqualFold(strings.TrimSpace(cur.TriggerType), "event") && strings.TrimSpace(cur.EventType) == "")
+	tt, tm, et, verr := validateAndNormalizeWorkflowTrigger(incoming.TriggerType, incoming.Timer, incoming.EventType, allowEmptyDraft)
 	if verr != nil {
 		writeDetailError(w, http.StatusBadRequest, verr.Error())
 		return
 	}
 	incoming.TriggerType = tt
 	incoming.Timer = tm
+	incoming.EventType = et
 
 	if incoming.Actions == nil {
 		incoming.Actions = cur.Actions
@@ -1104,6 +1112,14 @@ func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
 	cur, cerr := s.deps.DB.GetWorkflowByID(ctx, id)
 	if cerr != nil || cur == nil {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
+	}
+	if _, _, _, verr := validateAndNormalizeWorkflowTrigger(cur.TriggerType, cur.Timer, cur.EventType, false); verr != nil {
+		writeDetailError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(cur.TriggerType), "event") && s.deps.Bus == nil {
+		writeDetailError(w, http.StatusInternalServerError, "事件总线未初始化，无法启动事件工作流")
 		return
 	}
 	wfName := cur.Name

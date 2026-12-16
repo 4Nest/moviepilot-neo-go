@@ -7,6 +7,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -292,7 +294,17 @@ func writeDetailError(w http.ResponseWriter, status int, detail string) {
 func decodeJSONBody(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4*1024*1024))
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("请求体仅允许包含单个 JSON 值")
+		}
+		return err
+	}
+	return nil
 }
 
 func clientIPFromRequest(r *http.Request) string {

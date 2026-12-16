@@ -1141,7 +1141,20 @@ func (s *Server) handleStopMediaProxy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	page := parseIntQuery(r, "page", 1)
 	count := parseIntQuery(r, "count", 30)
-	list, err := s.deps.DB.ListMessages(r.Context(), page, count)
+	p, _ := PrincipalFromContext(r.Context())
+	if p == nil || p.User == nil {
+		writeDetailError(w, http.StatusUnauthorized, "未登录或令牌无效")
+		return
+	}
+	var (
+		list []db.MessageRow
+		err  error
+	)
+	if p.User.IsSuperuser {
+		list, err = s.deps.DB.ListMessages(r.Context(), page, count)
+	} else {
+		list, err = s.deps.DB.ListMessagesForUser(r.Context(), p.User.Name, strconv.FormatInt(p.User.ID, 10), page, count)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询消息记录失败")
 		return
@@ -1221,7 +1234,15 @@ func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Re
 	p, _ := PrincipalFromContext(r.Context())
 	isAdmin := p != nil && p.User != nil && p.User.IsSuperuser
 
-	rows, err := s.deps.DB.ListMessages(r.Context(), page, count)
+	var (
+		rows []db.MessageRow
+		err  error
+	)
+	if isAdmin || p == nil || p.User == nil {
+		rows, err = s.deps.DB.ListMessages(r.Context(), page, count)
+	} else {
+		rows, err = s.deps.DB.ListMessagesForUser(r.Context(), p.User.Name, strconv.FormatInt(p.User.ID, 10), page, count)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询通知消息失败")
 		return

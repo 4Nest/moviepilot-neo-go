@@ -869,6 +869,107 @@ func buildSubscribeCreateLockKeys(sub *SubscribeRecord) []string {
 	return out
 }
 
+// AcquireMediaDedupLocks 为指定订阅的媒体唯一键加细粒度并发防重锁（供新增与修改媒体标识共用）。
+func (c *SubscribeChain) AcquireMediaDedupLocks(ctx context.Context, sub *SubscribeRecord) (func(), error) {
+	return c.acquireCreateLocks(ctx, sub)
+}
+
+// RebuildSubscribeProgress 重建订阅的集数进度与缺集清单：
+// - resetCompleted=true（切换媒体/季号等新媒体场景）：清空旧完成集、缺集、已有路径、优先级与多版本进度；
+// - resetCompleted=false（修改总集数/起始集场景）：保留有效已完成集并重新计算缺集映射与 lack_episode；
+// - 若为电视剧且 TotalEpisode<=0 且具备 TMDBID，自动向 MediaChain 拉取该季集数。
+func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *SubscribeRecord, resetCompleted bool) {
+	if sub == nil {
+		return
+	}
+	if resetCompleted {
+		sub.CompletedEpisodes = nil
+		sub.MissingEpisodes = nil
+		sub.ExistingRelPaths = nil
+		sub.EpisodePriority = nil
+		sub.CurrentPriority = 0
+		sub.VersionProgress = nil
+		sub.DecisionSummary = nil
+		sub.LackEpisode = 0
+		if sub.Note != nil {
+			delete(sub.Note, "missing_episodes")
+			delete(sub.Note, "completed_episodes")
+			delete(sub.Note, "existing_rel_paths")
+			delete(sub.Note, "rss_unlocked_episodes")
+		}
+	}
+	if sub.Type != domain.MediaTypeTV {
+		sub.TotalEpisode = 0
+		sub.StartEpisode = 0
+		sub.LackEpisode = 0
+		sub.MissingEpisodes = nil
+		if sub.Note != nil {
+			delete(sub.Note, "missing_episodes")
+		}
+		return
+	}
+
+	season := sub.Season
+	if season < 0 || (season == 0 && !isExplicitSpecialSeason(sub)) {
+		season = 1
+		sub.Season = 1
+	}
+
+	if sub.TotalEpisode <= 0 && sub.TMDBID > 0 && c != nil && c.deps.MediaChain != nil {
+		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
+		cancel()
+		if derr == nil && detail != nil {
+			if eps, ok := detail.Seasons[season]; ok && len(eps) > 0 {
+				sub.TotalEpisode = len(eps)
+			} else if len(detail.Seasons) == 0 && season <= 1 && detail.NumberOfEpisodes > 0 {
+				sub.TotalEpisode = detail.NumberOfEpisodes
+			}
+		}
+	}
+
+	if sub.TotalEpisode <= 0 {
+		sub.MissingEpisodes = nil
+		sub.LackEpisode = 0
+		if sub.Note != nil {
+			delete(sub.Note, "missing_episodes")
+		}
+		return
+	}
+
+	startEp := sub.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	completedSet := make(map[int]struct{}, len(sub.CompletedEpisodes))
+	if !resetCompleted {
+		keptCompleted := make([]int, 0, len(sub.CompletedEpisodes))
+		for _, ep := range sub.CompletedEpisodes {
+			if ep >= 1 && ep <= sub.TotalEpisode {
+				if _, seen := completedSet[ep]; !seen {
+					completedSet[ep] = struct{}{}
+					keptCompleted = append(keptCompleted, ep)
+				}
+			}
+		}
+		sort.Ints(keptCompleted)
+		sub.CompletedEpisodes = keptCompleted
+	}
+
+	missing := make([]int, 0, sub.TotalEpisode)
+	for ep := startEp; ep <= sub.TotalEpisode; ep++ {
+		if _, done := completedSet[ep]; !done {
+			missing = append(missing, ep)
+		}
+	}
+	sub.MissingEpisodes = map[string][]int{strconv.Itoa(season): missing}
+	sub.LackEpisode = len(missing)
+
+	if !sub.SkipLibraryCheck && c != nil && c.deps.LibraryChecker != nil {
+		_, _ = c.applyLibraryPresenceToSub(ctx, sub)
+	}
+}
+
 func (c *SubscribeChain) acquireCreateLocks(ctx context.Context, sub *SubscribeRecord) (func(), error) {
 	if c == nil || c.createMu == nil {
 		return func() {}, nil
@@ -1026,22 +1127,31 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	if sub.Type == domain.MediaTypeTV && sub.TotalEpisode > 0 && len(sub.MissingEpisodes) == 0 {
-		season := sub.Season
-		if season < 0 || (season == 0 && !isExplicitSpecialSeason(sub)) {
-			season = 1
-			sub.Season = 1
+	if sub.Type == domain.MediaTypeTV && sub.TotalEpisode > 0 {
+		hasNonEmptyMissing := false
+		for _, eps := range sub.MissingEpisodes {
+			if len(eps) > 0 {
+				hasNonEmptyMissing = true
+				break
+			}
 		}
-		startEp := sub.StartEpisode
-		if startEp <= 0 {
-			startEp = 1
+		if !hasNonEmptyMissing && len(sub.CompletedEpisodes) == 0 {
+			season := sub.Season
+			if season < 0 || (season == 0 && !isExplicitSpecialSeason(sub)) {
+				season = 1
+				sub.Season = 1
+			}
+			startEp := sub.StartEpisode
+			if startEp <= 0 {
+				startEp = 1
+			}
+			missing := make([]int, 0, sub.TotalEpisode)
+			for ep := startEp; ep <= sub.TotalEpisode; ep++ {
+				missing = append(missing, ep)
+			}
+			sub.MissingEpisodes = map[string][]int{strconv.Itoa(season): missing}
+			sub.LackEpisode = len(missing)
 		}
-		missing := make([]int, 0, sub.TotalEpisode)
-		for ep := startEp; ep <= sub.TotalEpisode; ep++ {
-			missing = append(missing, ep)
-		}
-		sub.MissingEpisodes = map[string][]int{strconv.Itoa(season): missing}
-		sub.LackEpisode = len(missing)
 	}
 	// 新建订阅时立即对照媒体库（Emby/Plex/mediaserveritem）扣减已入库集数，避免对库里已有老集重复下单
 	if !sub.SkipLibraryCheck && c.deps.LibraryChecker != nil {
@@ -4524,6 +4634,11 @@ func normalizeSubscribeEpisodeGroup(eg *string) string {
 }
 
 func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *SubscribeRecord) (*SubscribeRecord, error) {
+	return c.FindDuplicateSubscribeExcluding(ctx, sub, 0)
+}
+
+// FindDuplicateSubscribeExcluding 检查是否存在与 sub 冲突的存量订阅（跳过 excludeID 本身，供更新媒体标识防重使用）。
+func (c *SubscribeChain) FindDuplicateSubscribeExcluding(ctx context.Context, sub *SubscribeRecord, excludeID int64) (*SubscribeRecord, error) {
 	if sub == nil || c.deps.Repo == nil {
 		return nil, nil
 	}
@@ -4542,7 +4657,7 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 	wantSeason := normalizeSubscribeSeasonForDedup(sub)
 	wantEG := normalizeSubscribeEpisodeGroup(sub.EpisodeGroup)
 	for _, ex := range list {
-		if ex == nil {
+		if ex == nil || (excludeID > 0 && ex.ID == excludeID) {
 			continue
 		}
 		if domain.NormalizeMediaType(string(ex.Type)) != wantType {

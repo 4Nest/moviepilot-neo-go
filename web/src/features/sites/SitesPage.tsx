@@ -315,8 +315,12 @@ export default function SitesPage() {
       if (fail) throw new Error(fail)
       return res
     },
-    onSuccess: () => {
-      toast.success('CookieCloud 同步完成')
+    onSuccess: res => {
+      const msg =
+        res && typeof res === 'object' && 'message' in res && typeof (res as { message?: unknown }).message === 'string' && (res as { message: string }).message.trim()
+          ? (res as { message: string }).message
+          : 'CookieCloud 同步完成'
+      toast.success(msg)
       void qc.invalidateQueries({ queryKey: ['sites'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : 'CookieCloud 同步失败'),

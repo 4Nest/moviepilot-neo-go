@@ -151,6 +151,44 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 			return err
 		}
 	}
+	if err := ValidateExternalPlayerURL(cfg.ExternalPlayerURL); err != nil {
+		return err
+	}
+	if mode := ClientFilterMode(strings.ToLower(strings.TrimSpace(string(cfg.ClientFilterMode)))); mode != "" {
+		switch mode {
+		case ClientFilterOff, ClientFilterBlacklist, ClientFilterWhitelist:
+		default:
+			return fmt.Errorf("mediaproxy: 无效的客户端过滤模式 %q（仅支持 off / blacklist / whitelist）", cfg.ClientFilterMode)
+		}
+	}
+	return nil
+}
+
+// ValidateExternalPlayerURL 校验外部播放器脚本注入 URL：仅允许空值、http/https 或单斜杠安全相对路径，严禁引号/尖括号/反斜杠/控制字符形成 HTML 属性注入与存储型 XSS。
+func ValidateExternalPlayerURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' || r == '"' || r == '\'' || r == '<' || r == '>' || r == '\\' {
+			return fmt.Errorf("mediaproxy: external_player_url 包含非法字符")
+		}
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		if strings.HasPrefix(trimmed, "//") {
+			return fmt.Errorf("mediaproxy: external_player_url 不允许使用协议相对路径 //")
+		}
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("mediaproxy: external_player_url 格式无效: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("mediaproxy: external_player_url 仅允许 http/https URL 或站内相对路径")
+	}
 	return nil
 }
 
@@ -216,8 +254,18 @@ func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 	if c.SubtitleCacheMaxBytes <= 0 {
 		c.SubtitleCacheMaxBytes = 32 * 1024 * 1024
 	}
+	c.ExternalPlayerURL = strings.TrimSpace(c.ExternalPlayerURL)
+	if err := ValidateExternalPlayerURL(c.ExternalPlayerURL); err != nil {
+		return nil, nil, err
+	}
+	c.ClientFilterMode = ClientFilterMode(strings.ToLower(strings.TrimSpace(string(c.ClientFilterMode))))
 	if c.ClientFilterMode == "" {
 		c.ClientFilterMode = ClientFilterOff
+	}
+	switch c.ClientFilterMode {
+	case ClientFilterOff, ClientFilterBlacklist, ClientFilterWhitelist:
+	default:
+		return nil, nil, fmt.Errorf("mediaproxy: 无效的客户端过滤模式 %q（仅支持 off / blacklist / whitelist）", c.ClientFilterMode)
 	}
 	if c.ASSStyleHeader == "" {
 		c.ASSStyleHeader = defaultASSHeader

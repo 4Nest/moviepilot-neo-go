@@ -134,3 +134,57 @@ func TestBug022_ValidateConfigAndAtomicHotReload(t *testing.T) {
 	}
 	assertAlive(addr2)
 }
+
+func TestBug047_048_ExternalPlayerXSSAndClientFilterFailClosed(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><body><h1>Emby</h1></body></html>`))
+	}))
+	defer upstream.Close()
+
+	// BUG-047: 恶意外部播放器 URL 被 NewProxy 与 ValidateConfig 双重拒绝
+	if _, err := NewProxy(Config{
+		ServerType:        "emby",
+		UpstreamURL:       upstream.URL,
+		ExternalPlayerURL: `/static/x.js" onload="alert(1)`,
+	}); err == nil {
+		t.Fatal("BUG-047: 含双引号注入的 ExternalPlayerURL 应被拒绝")
+	}
+
+	// BUG-047: 合法带 & 查询参数的 HTTPS URL 必须经 HTML 属性转义为 &amp;
+	p, err := NewProxy(Config{
+		ServerType:        "emby",
+		UpstreamURL:       upstream.URL,
+		ExternalPlayerURL: `https://cdn.example.com/player.js?a=1&b=2`,
+	})
+	if err != nil {
+		t.Fatalf("合法 ExternalPlayerURL 不应失败: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/web/index.html", nil)
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `<script defer src="https://cdn.example.com/player.js?a=1&amp;b=2"></script>`) {
+		t.Fatalf("BUG-047: script src 未正确 HTML 转义，实际: %s", rec.Body.String())
+	}
+
+	// BUG-048: 非法客户端过滤模式在构造与运行期均 fail-closed
+	if _, err := NewProxy(Config{
+		ServerType:       "emby",
+		UpstreamURL:      upstream.URL,
+		ClientFilterMode: ClientFilterMode("bogus"),
+	}); err == nil {
+		t.Fatal("BUG-048: 非法 client_filter_mode 应被 NewProxy 拒绝")
+	}
+	p.cfg.ClientFilterMode = ClientFilterMode("bogus")
+	p.cfg.ClientFilterPatterns = []string{"AllowedOnly"}
+	recBlocked := httptest.NewRecorder()
+	reqBlocked := httptest.NewRequest(http.MethodGet, "/web/index.html", nil)
+	reqBlocked.Header.Set("User-Agent", "Mozilla/5.0")
+	p.ServeHTTP(recBlocked, reqBlocked)
+	if recBlocked.Code != http.StatusForbidden {
+		t.Fatalf("BUG-048: 未知 client_filter_mode 运行时必须 fail-closed 返回 403，实际 %d", recBlocked.Code)
+	}
+}

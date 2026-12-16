@@ -3003,7 +3003,7 @@ func (s *Server) handleSitePriorities(w http.ResponseWriter, r *http.Request) {
 	}
 	type priItem struct {
 		ID  int64 `json:"id"`
-		Pri int   `json:"pri"`
+		Pri int64 `json:"pri"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
@@ -3025,23 +3025,37 @@ func (s *Server) handleSitePriorities(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "无待更新站点", Data: map[string]any{"updated": 0}})
 		return
 	}
+	for _, it := range items {
+		if it.ID <= 0 {
+			writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
+			return
+		}
+		if it.Pri < 0 || it.Pri > maxSitePriority {
+			writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("站点优先级必须在 0 到 %d 之间", maxSitePriority))
+			return
+		}
+	}
 
+	errNotFound := errors.New("site not found")
 	updated := 0
 	if err := s.deps.DB.WithTx(r.Context(), func(tx *db.Tx) error {
 		for _, it := range items {
-			if it.ID <= 0 {
-				continue
-			}
-			res, execErr := tx.Exec(r.Context(), `UPDATE site SET pri = ? WHERE id = ?`, it.Pri, it.ID)
+			res, execErr := tx.Exec(r.Context(), `UPDATE site SET pri = ? WHERE id = ?`, int(it.Pri), it.ID)
 			if execErr != nil {
 				return execErr
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				updated++
+			n, _ := res.RowsAffected()
+			if n == 0 {
+				return fmt.Errorf("%w: %d", errNotFound, it.ID)
 			}
+			updated++
 		}
 		return nil
 	}); err != nil {
+		if errors.Is(err, errNotFound) {
+			writeDetailError(w, http.StatusNotFound, "站点不存在")
+			return
+		}
 		writeDetailError(w, http.StatusInternalServerError, "更新站点优先级失败")
 		return
 	}

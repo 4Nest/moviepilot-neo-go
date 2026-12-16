@@ -192,7 +192,60 @@ func isDomainInCookieCloudBlacklist(domain string, bl map[string]struct{}) bool 
 	return false
 }
 
-// SyncCookieCloudWithOptions 按黑名单过滤与仅失效覆盖开关同步 CookieCloud，并透传 UA 与 cf_clearance。
+// siteAutoCreateRepo 是 SiteRepository 的可选扩展接口，用于支持 CookieCloud 识别内置站点并自动建站。
+type siteAutoCreateRepo interface {
+	ListAllSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error)
+	CreateSiteFromCookieCloud(ctx context.Context, site indexer.RuntimeSiteConfig) (int64, error)
+}
+
+func resolveBuiltinSiteForCookieCloud(catalog map[string]indexer.SiteDefinition, dom string) (indexer.SiteDefinition, string, bool) {
+	if len(catalog) == 0 || dom == "" {
+		return indexer.SiteDefinition{}, "", false
+	}
+	if def, ok := catalog[dom]; ok && !def.Public {
+		canonical := dom
+		if alias := indexer.NormalizeDomain(def.AliasOf); alias != "" {
+			if target, tok := catalog[alias]; tok && !target.Public {
+				def = target
+				canonical = alias
+			}
+		}
+		return def, canonical, true
+	}
+	// 子域/根域兼容：例如浏览器 Cookie 落在根域 m-team.cc，而内置目录域名为 kp.m-team.cc（仅在唯一命中时匹配）
+	var matchedDef indexer.SiteDefinition
+	var matchedKey string
+	hitCount := 0
+	for key, def := range catalog {
+		if def.Public || key == "" {
+			continue
+		}
+		if strings.HasSuffix(key, "."+dom) || strings.HasSuffix(dom, "."+key) {
+			canonical := key
+			resolved := def
+			if alias := indexer.NormalizeDomain(def.AliasOf); alias != "" {
+				if target, tok := catalog[alias]; tok && !target.Public {
+					resolved = target
+					canonical = alias
+				}
+			}
+			if hitCount == 0 {
+				matchedDef = resolved
+				matchedKey = canonical
+				hitCount = 1
+			} else if matchedKey != canonical {
+				// 多个不同站点共享同一根域时拒绝猜测，避免误建站
+				return indexer.SiteDefinition{}, "", false
+			}
+		}
+	}
+	if hitCount == 1 {
+		return matchedDef, matchedKey, true
+	}
+	return indexer.SiteDefinition{}, "", false
+}
+
+// SyncCookieCloudWithOptions 按黑名单过滤与仅失效覆盖开关同步 CookieCloud，透传 UA/cf_clearance，并自动识别内置已知 PT 站点建站。
 func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.CookieCloudConfig, opts CookieCloudSyncOptions) (indexer.CookieCloudSyncReport, error) {
 	startAt := time.Now()
 	if c.repo == nil {
@@ -215,6 +268,72 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		}
 	}
 
+	var creator indexer.SiteAutoCreator
+	if autoRepo, ok := c.repo.(siteAutoCreateRepo); ok && c.registry != nil {
+		catalog := c.registry.GetIndexSites()
+		if len(catalog) > 0 {
+			knownDomains := make(map[string]struct{}, len(sites))
+			allSites, allErr := autoRepo.ListAllSites(ctx)
+			if allErr != nil {
+				allSites = sites
+			}
+			for _, s := range allSites {
+				d := indexer.NormalizeDomain(firstNonEmptyStr(s.Domain, s.URL))
+				if d != "" {
+					knownDomains[d] = struct{}{}
+					if _, canonical, ok := resolveBuiltinSiteForCookieCloud(catalog, d); ok && canonical != "" {
+						knownDomains[canonical] = struct{}{}
+					}
+				}
+			}
+			creator = func(createCtx context.Context, dom string, data indexer.CookieCloudDomainData) (bool, error) {
+				if isDomainInCookieCloudBlacklist(dom, blacklistSet) {
+					return false, nil
+				}
+				if _, exists := knownDomains[dom]; exists {
+					return false, nil
+				}
+				def, canonical, ok := resolveBuiltinSiteForCookieCloud(catalog, dom)
+				if !ok || def.Public {
+					return false, nil
+				}
+				if isDomainInCookieCloudBlacklist(canonical, blacklistSet) {
+					return false, nil
+				}
+				if _, exists := knownDomains[canonical]; exists {
+					return false, nil
+				}
+				siteDomain := firstNonEmptyStr(canonical, dom)
+				siteURL := strings.TrimSpace(def.URL)
+				if siteURL == "" {
+					siteURL = "https://" + siteDomain + "/"
+				}
+				siteName := strings.TrimSpace(def.Name)
+				if siteName == "" {
+					siteName = siteDomain
+				}
+				if _, cerr := autoRepo.CreateSiteFromCookieCloud(createCtx, indexer.RuntimeSiteConfig{
+					Name:     siteName,
+					Domain:   siteDomain,
+					URL:      siteURL,
+					Pri:      1,
+					Cookie:   data.Cookie,
+					UA:       data.UserAgent,
+					Timeout:  15,
+					IsActive: true,
+				}); cerr != nil {
+					return false, cerr
+				}
+				knownDomains[dom] = struct{}{}
+				knownDomains[siteDomain] = struct{}{}
+				if c.sentinel != nil {
+					c.sentinel.RecordSuccess(siteDomain)
+				}
+				return true, nil
+			}
+		}
+	}
+
 	var checker indexer.SiteLivenessChecker
 	if opts.OnlyOnInvalid {
 		checker = func(checkCtx context.Context, site indexer.RuntimeSiteConfig) bool {
@@ -229,7 +348,7 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 	}
 
 	client := indexer.NewCookieCloudClient(cfg, c.httpClient)
-	report, syncErr := client.SyncOnlyWhenExpired(
+	report, syncErr := client.SyncWithAutoCreate(
 		ctx,
 		filteredSites,
 		checker,
@@ -245,9 +364,11 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			}
 			return err
 		},
+		creator,
 	)
 	if c.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
+		createdCnt := len(report.CreatedDomains)
 		updatedCnt := len(report.UpdatedDomains)
 		cfCnt := len(report.PatchedCFOnly)
 		skippedCnt := len(report.SkippedHealthy)
@@ -255,6 +376,7 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		blacklistedCnt := len(sites) - len(filteredSites)
 		attrs := []any{
 			"checked", len(filteredSites),
+			"created", createdCnt,
 			"succeeded", updatedCnt,
 			"cf_patched", cfCnt,
 			"skipped", skippedCnt,
@@ -262,6 +384,9 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			"blacklisted", blacklistedCnt,
 			"total_domains", report.TotalDomains,
 			"span_ms", elapsedMs,
+		}
+		if len(report.CreatedDomains) > 0 {
+			attrs = append(attrs, "created_domains", report.CreatedDomains)
 		}
 		if len(report.UpdatedDomains) > 0 {
 			attrs = append(attrs, "updated_domains", report.UpdatedDomains)
@@ -277,11 +402,11 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			attrs = append(attrs, "error", syncErr.Error())
 			c.logger.WarnContext(ctx, "CookieCloud 站点同步失败", attrs...)
 		case failedCnt > 0:
-			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
-				len(filteredSites), updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
-		case updatedCnt > 0 || cfCnt > 0:
-			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
-				len(filteredSites), updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+				len(filteredSites), createdCnt, updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
+		case createdCnt > 0 || updatedCnt > 0 || cfCnt > 0:
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
+				len(filteredSites), createdCnt, updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
 		default:
 			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 0 站，跳过黑名单 %d 站",
 				len(filteredSites), blacklistedCnt), attrs...)

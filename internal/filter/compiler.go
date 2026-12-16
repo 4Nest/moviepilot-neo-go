@@ -1544,7 +1544,7 @@ func evaluateCompiledL1(
 	for _, rid := range l1.excludeRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			continue
+			return reject("l1_missing_exclude_rule_"+rid, "排除自定义规则缺失", "配置错误：引用了不存在的 L1 排除规则 ["+rid+"]")
 		}
 		if matchesExcludeCompiledCustomRule(rule, ctx) {
 			return reject("l1_exclude_rule_"+rid, "自定义规则排除", "命中排除规则 ["+rule.label+"]")
@@ -1553,7 +1553,7 @@ func evaluateCompiledL1(
 	for _, rid := range l1.includeRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			continue
+			return reject("l1_missing_include_rule_"+rid, "必含自定义规则缺失", "配置错误：引用了不存在的 L1 必含规则 ["+rid+"]")
 		}
 		if hit, why := matchCompiledCustomRule(rule, ctx); !hit {
 			reason := "未命中必含自定义规则 [" + rule.label + "]"
@@ -1619,7 +1619,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 	for _, rid := range tier.customRuleIDs {
 		rule, ok := customRules[rid]
 		if !ok {
-			continue
+			return false
 		}
 		if hit, _ := matchCompiledCustomRule(rule, ctx); !hit {
 			return false

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -449,8 +450,8 @@ func (p *Proxy) handleWebIndexInject(w http.ResponseWriter, r *http.Request) {
 			return sub[1] + sub[2] + "-neowarp2" + sub[3]
 		})
 	}
-	if p.cfg.ExternalPlayerURL != "" {
-		scriptTag := fmt.Sprintf(`<script defer src=%q></script></body>`, p.cfg.ExternalPlayerURL)
+	if p.cfg.ExternalPlayerURL != "" && ValidateExternalPlayerURL(p.cfg.ExternalPlayerURL) == nil {
+		scriptTag := fmt.Sprintf(`<script defer src="%s"></script></body>`, html.EscapeString(p.cfg.ExternalPlayerURL))
 		htmlStr = strings.Replace(htmlStr, "</body>", scriptTag, 1)
 	}
 	out := []byte(htmlStr)
@@ -670,10 +671,21 @@ func formatASSTime(hh, mm, ss, ms string) string {
 	return h + ":" + mm + ":" + ss + "." + cs
 }
 
-// allowClient 执行客户端 UA / X-Emby-Client 黑白名单检查。
+// allowClient 执行客户端 UA / X-Emby-Client 黑白名单检查（未知模式 fail-closed 拒绝访问）。
 func (p *Proxy) allowClient(r *http.Request) bool {
-	if p.cfg.ClientFilterMode == ClientFilterOff || len(p.cfg.ClientFilterPatterns) == 0 {
+	switch p.cfg.ClientFilterMode {
+	case "", ClientFilterOff:
 		return true
+	case ClientFilterBlacklist:
+		if len(p.cfg.ClientFilterPatterns) == 0 {
+			return true
+		}
+	case ClientFilterWhitelist:
+		if len(p.cfg.ClientFilterPatterns) == 0 {
+			return false
+		}
+	default:
+		return false
 	}
 	haystack := strings.ToLower(r.Header.Get("User-Agent") + " " + r.Header.Get("X-Emby-Client") + " " + r.Header.Get("Authorization"))
 	matched := false
@@ -690,7 +702,7 @@ func (p *Proxy) allowClient(r *http.Request) bool {
 	if p.cfg.ClientFilterMode == ClientFilterWhitelist {
 		return matched
 	}
-	return true
+	return false
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {

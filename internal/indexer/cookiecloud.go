@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -44,6 +45,7 @@ type CookieCloudDomainData struct {
 // CookieCloudSyncReport 汇总一次增量安全同步结果（严禁包含 Cookie 明文）。
 type CookieCloudSyncReport struct {
 	TotalDomains   int      `json:"total_domains"`
+	CreatedDomains []string `json:"created_domains,omitempty"`
 	UpdatedDomains []string `json:"updated_domains,omitempty"`
 	SkippedHealthy []string `json:"skipped_healthy,omitempty"`
 	PatchedCFOnly  []string `json:"patched_cf_only,omitempty"`
@@ -230,6 +232,10 @@ type SiteLivenessChecker func(ctx context.Context, site RuntimeSiteConfig) bool
 // SiteCredentialUpdater 持久化更新站点 Cookie 与 UA。
 type SiteCredentialUpdater func(ctx context.Context, siteID int64, cookie string, ua string) error
 
+// SiteAutoCreator 对 CookieCloud 中命中内置站点目录但本地尚未建站的域名执行自动创建。
+// 返回 created=true 表示成功新增站点；created=false 且 err==nil 表示非目标站或需静默跳过。
+type SiteAutoCreator func(ctx context.Context, domain string, data CookieCloudDomainData) (created bool, err error)
+
 // SyncOnlyWhenExpired 严格执行「仅现有 Cookie 测活失效才覆盖」策略，并透传 UA 与 cf_clearance。
 func (c *CookieCloudClient) SyncOnlyWhenExpired(
 	ctx context.Context,
@@ -237,17 +243,32 @@ func (c *CookieCloudClient) SyncOnlyWhenExpired(
 	checker SiteLivenessChecker,
 	updater SiteCredentialUpdater,
 ) (CookieCloudSyncReport, error) {
+	return c.SyncWithAutoCreate(ctx, sites, checker, updater, nil)
+}
+
+// SyncWithAutoCreate 执行 CookieCloud 同步：先安全更新已有站点，再按可选 creator 对未建站的内置已知 PT 站点自动建站。
+func (c *CookieCloudClient) SyncWithAutoCreate(
+	ctx context.Context,
+	sites []RuntimeSiteConfig,
+	checker SiteLivenessChecker,
+	updater SiteCredentialUpdater,
+	creator SiteAutoCreator,
+) (CookieCloudSyncReport, error) {
 	downloaded, err := c.Download(ctx)
 	if err != nil {
 		return CookieCloudSyncReport{Error: err.Error()}, err
 	}
 
 	report := CookieCloudSyncReport{TotalDomains: len(downloaded)}
+	handledDomains := make(map[string]struct{}, len(sites))
 	for _, site := range sites {
+		dom := NormalizeDomain(firstNonEmpty(site.Domain, site.URL))
+		if dom != "" {
+			handledDomains[dom] = struct{}{}
+		}
 		if site.Public {
 			continue
 		}
-		dom := NormalizeDomain(firstNonEmpty(site.Domain, site.URL))
 		ccData, ok := downloaded[dom]
 		if !ok {
 			continue
@@ -283,6 +304,31 @@ func (c *CookieCloudClient) SyncOnlyWhenExpired(
 			}
 		}
 		report.UpdatedDomains = append(report.UpdatedDomains, dom)
+	}
+
+	if creator != nil && len(downloaded) > 0 {
+		domains := make([]string, 0, len(downloaded))
+		for dom := range downloaded {
+			if _, exists := handledDomains[dom]; exists {
+				continue
+			}
+			domains = append(domains, dom)
+		}
+		sort.Strings(domains)
+		for _, dom := range domains {
+			ccData := downloaded[dom]
+			if strings.TrimSpace(ccData.Cookie) == "" {
+				continue
+			}
+			created, cerr := creator(ctx, dom, ccData)
+			if cerr != nil {
+				report.FailedDomains = append(report.FailedDomains, dom)
+				continue
+			}
+			if created {
+				report.CreatedDomains = append(report.CreatedDomains, dom)
+			}
+		}
 	}
 	return report, nil
 }

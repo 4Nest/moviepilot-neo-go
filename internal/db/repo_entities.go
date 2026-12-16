@@ -1590,6 +1590,39 @@ func (d *DB) ListMessages(ctx context.Context, page, count int) ([]MessageRow, e
 	return out, rows.Err()
 }
 
+// ListMessagesForUser 按当前用户下推 SQL 过滤（仅返回无归属系统广播或归属于当前用户的消息），防止跨用户隐私泄露与分页截断。
+func (d *DB) ListMessagesForUser(ctx context.Context, username, userIDStr string, page, count int) ([]MessageRow, error) {
+	if page < 1 {
+		page = 1
+	}
+	if count <= 0 || count > 200 {
+		count = 30
+	}
+	rows, err := d.Query(ctx,
+		`SELECT id, COALESCE(channel,''), COALESCE(source,''), COALESCE(mtype,''), COALESCE(title,''),
+		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(userid,''), COALESCE(reg_time,''),
+		 COALESCE(action,1), note FROM message
+		 WHERE COALESCE(userid,'') = '' OR userid = ? OR userid = ?
+		 ORDER BY reg_time DESC, id DESC LIMIT ? OFFSET ?`,
+		username, userIDStr, count, (page-1)*count,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MessageRow, 0)
+	for rows.Next() {
+		var r MessageRow
+		var noteRaw sql.NullString
+		if err := rows.Scan(&r.ID, &r.Channel, &r.Source, &r.MType, &r.Title, &r.Text, &r.Image, &r.Link, &r.UserID, &r.RegTime, &r.Action, &noteRaw); err != nil {
+			return nil, err
+		}
+		r.Note = decodeJSONValue(noteRaw)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) InsertMessage(ctx context.Context, m *MessageRow) error {
 	if m.RegTime == "" {
 		m.RegTime = time.Now().Format("2006-01-02 15:04:05")

@@ -91,15 +91,19 @@ func (e *Engine) ListCustomRules() []domain.CustomFilterRule {
 	return out
 }
 
-// SetProfiles 原子替换全量结构化规则组（保留用户排列顺序，支持热更新免重启）。
+// SetProfiles 原子替换全量结构化规则组（保留用户排列顺序，遇到历史脏库重名时保留首条而不静默覆盖，支持热更新免重启）。
 func (e *Engine) SetProfiles(profiles []domain.StructuredFilterProfile) {
 	m := make(map[string]domain.StructuredFilterProfile, len(profiles))
+	seenLower := make(map[string]struct{}, len(profiles))
 	order := make([]string, 0, len(profiles))
 	for _, p := range profiles {
 		if name := strings.TrimSpace(p.Name); name != "" {
-			if _, exists := m[name]; !exists {
-				order = append(order, name)
+			low := strings.ToLower(name)
+			if _, dup := seenLower[low]; dup {
+				continue
 			}
+			seenLower[low] = struct{}{}
+			order = append(order, name)
 			p.Name = name
 			m[name] = cloneProfile(p)
 		}
@@ -307,11 +311,65 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 	return nil
 }
 
-// ValidateStructuredFilterProfiles 批量校验结构化三层过滤规则组切片。
+// ValidateStructuredFilterProfiles 批量校验结构化三层过滤规则组切片（含规范化名称唯一性校验）。
 func ValidateStructuredFilterProfiles(profiles []domain.StructuredFilterProfile) error {
+	seenNames := make(map[string]string, len(profiles))
 	for i := range profiles {
 		if err := ValidateStructuredFilterProfile(profiles[i]); err != nil {
 			return fmt.Errorf("第 %d 条规则组校验失败: %w", i+1, err)
+		}
+		normName := strings.TrimSpace(profiles[i].Name)
+		lowKey := strings.ToLower(normName)
+		if prev, dup := seenNames[lowKey]; dup {
+			return fmt.Errorf("第 %d 条规则组名称 %q 与已有规则组 %q 重复，请使用唯一名称", i+1, normName, prev)
+		}
+		seenNames[lowKey] = normName
+	}
+	return nil
+}
+
+// ValidateStructuredFilterProfilesWithCustomRules 校验结构化三层规则组及其引用的全部自定义规则 ID 存在性。
+func ValidateStructuredFilterProfilesWithCustomRules(profiles []domain.StructuredFilterProfile, customRules []domain.CustomFilterRule) error {
+	if err := ValidateStructuredFilterProfiles(profiles); err != nil {
+		return err
+	}
+	validRuleIDs := make(map[string]struct{}, len(customRules))
+	for _, r := range customRules {
+		if id := strings.TrimSpace(r.ID); id != "" {
+			validRuleIDs[id] = struct{}{}
+		}
+	}
+	for i := range profiles {
+		p := profiles[i]
+		name := strings.TrimSpace(p.Name)
+		for _, rid := range p.L1.IncludeRuleIDs {
+			trimmed := strings.TrimSpace(rid)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := validRuleIDs[trimmed]; !ok {
+				return fmt.Errorf("过滤规则组 %q 的 L1 include_rule_ids 引用了不存在的自定义规则 %q", name, trimmed)
+			}
+		}
+		for _, rid := range p.L1.ExcludeRuleIDs {
+			trimmed := strings.TrimSpace(rid)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := validRuleIDs[trimmed]; !ok {
+				return fmt.Errorf("过滤规则组 %q 的 L1 exclude_rule_ids 引用了不存在的自定义规则 %q", name, trimmed)
+			}
+		}
+		for tIdx, tier := range p.L2Tiers {
+			for _, rid := range tier.CustomRuleIDs {
+				trimmed := strings.TrimSpace(rid)
+				if trimmed == "" {
+					continue
+				}
+				if _, ok := validRuleIDs[trimmed]; !ok {
+					return fmt.Errorf("过滤规则组 %q 的 L2 档位[%d] custom_rule_ids 引用了不存在的自定义规则 %q", name, tIdx+1, trimmed)
+				}
+			}
 		}
 	}
 	return nil
