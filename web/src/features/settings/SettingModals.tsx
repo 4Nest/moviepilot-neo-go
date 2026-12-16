@@ -431,7 +431,11 @@ export function MediaServerModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加媒体服务器' : `编辑媒体服务器 · ${initial?.name}`}</DialogTitle>
-          <DialogDescription>Plex 仅支持入库目录局部刷新，不支持 302 播放加速。</DialogDescription>
+          <DialogDescription>
+            {typeKey === 'ugreen'
+              ? '绿联影视支持 9999 内部加密接口（自动局部扫描刷新）与 9443 Emby 兼容媒体库服务（可搭配 Neo-Warp 302 加速）。'
+              : 'Plex 仅支持入库目录局部刷新，不支持 302 播放加速。'}
+          </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -440,11 +444,23 @@ export function MediaServerModal({
               <Select
                 id={`${idPrefix}-type`}
                 value={typeKey}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
+                onValueChange={v =>
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextCfg = { ...(prev.config || {}) }
+                    if (v === 'ugreen') {
+                      if (!nextCfg.mode) nextCfg.mode = 'auto'
+                      if (!nextCfg.scan_mode) nextCfg.scan_mode = 'supplement_missing'
+                      if (typeof nextCfg.verify_ssl !== 'boolean') nextCfg.verify_ssl = true
+                    }
+                    return { ...prev, type: v, config: nextCfg }
+                  })
+                }
                 options={[
                   { value: 'emby', label: 'Emby' },
                   { value: 'jellyfin', label: 'Jellyfin' },
                   { value: 'plex', label: 'Plex（仅局部刷新）' },
+                  { value: 'ugreen', label: '绿联影视（UGOS Pro）' },
                 ]}
               />
             </div>
@@ -454,7 +470,7 @@ export function MediaServerModal({
                 id="ms-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
-                placeholder="如：Emby 主库"
+                placeholder={typeKey === 'ugreen' ? '如：绿联影视' : '如：Emby 主库'}
               />
             </div>
             <div className="sm:col-span-2">
@@ -463,7 +479,7 @@ export function MediaServerModal({
                 id="ms-modal-host"
                 value={draft.config?.host || ''}
                 onChange={e => updateCfg('host', e.target.value)}
-                placeholder="http://192.168.1.10:8096"
+                placeholder={typeKey === 'ugreen' ? 'http://192.168.1.10:9999 或 https://192.168.1.10:9443' : 'http://192.168.1.10:8096'}
                 className="font-mono text-xs mp-privacy"
               />
             </div>
@@ -473,28 +489,53 @@ export function MediaServerModal({
                 id="ms-modal-play-host"
                 value={draft.config?.play_host || ''}
                 onChange={e => updateCfg('play_host', e.target.value)}
-                placeholder="https://emby.example.com"
+                placeholder={typeKey === 'ugreen' ? 'https://nas.example.com:9443' : 'https://emby.example.com'}
                 className="font-mono text-xs mp-privacy"
               />
             </div>
-            <div>
-              <Label htmlFor="ms-modal-key">{typeKey === 'plex' ? 'Plex Token' : 'API Key'}</Label>
-              <SecretInput
-                id="ms-modal-key"
-                value={typeKey === 'plex' ? draft.config?.token || draft.config?.apikey || '' : draft.config?.apikey || ''}
-                onChange={v => updateCfg(typeKey === 'plex' ? 'token' : 'apikey', v)}
-              />
-            </div>
-            <div>
-              <Label htmlFor="ms-modal-user">管理员用户名（可选）</Label>
-              <Input
-                id="ms-modal-user"
-                value={draft.config?.username || ''}
-                onChange={e => updateCfg('username', e.target.value)}
-                placeholder="admin"
-                className="mp-privacy"
-              />
-            </div>
+            {typeKey === 'ugreen' ? (
+              <>
+                <div>
+                  <Label htmlFor="ms-modal-user">绿联账号</Label>
+                  <Input
+                    id="ms-modal-user"
+                    value={draft.config?.username || ''}
+                    onChange={e => updateCfg('username', e.target.value)}
+                    placeholder="NAS 管理员或媒体库账号"
+                    className="mp-privacy"
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="ms-modal-key">登录密码</Label>
+                  <SecretInput
+                    id="ms-modal-key"
+                    value={draft.config?.password || ''}
+                    onChange={v => updateCfg('password', v)}
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <Label htmlFor="ms-modal-key">{typeKey === 'plex' ? 'Plex Token' : 'API Key'}</Label>
+                  <SecretInput
+                    id="ms-modal-key"
+                    value={typeKey === 'plex' ? draft.config?.token || draft.config?.apikey || '' : draft.config?.apikey || ''}
+                    onChange={v => updateCfg(typeKey === 'plex' ? 'token' : 'apikey', v)}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="ms-modal-user">管理员用户名（可选）</Label>
+                  <Input
+                    id="ms-modal-user"
+                    value={draft.config?.username || ''}
+                    onChange={e => updateCfg('username', e.target.value)}
+                    placeholder="admin"
+                    className="mp-privacy"
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <SettingSwitchTile
@@ -618,6 +659,45 @@ export function MediaServerModal({
                   setPlexRefreshDirty(true)
                   updateCfg('partial_refresh', v)
                 }}
+              />
+            </div>
+          )}
+
+          {typeKey === 'ugreen' && (
+            <div className="mp-well p-3.5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label htmlFor={`${idPrefix}-ugreen-mode`}>连接协议模式</Label>
+                  <Select
+                    id={`${idPrefix}-ugreen-mode`}
+                    value={String(draft.config?.mode || 'auto')}
+                    onValueChange={v => updateCfg('mode', v)}
+                    options={[
+                      { value: 'auto', label: '自动识别（9443 优先媒体库服务）' },
+                      { value: 'internal', label: '绿联内部接口（支持入库刷新）' },
+                      { value: 'media_service', label: '9443 媒体库服务（Emby 兼容）' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor={`${idPrefix}-ugreen-scan`}>入库扫描刷新模式</Label>
+                  <Select
+                    id={`${idPrefix}-ugreen-scan`}
+                    value={String(draft.config?.scan_mode || 'supplement_missing')}
+                    onValueChange={v => updateCfg('scan_mode', v)}
+                    options={[
+                      { value: 'supplement_missing', label: '补充缺失（推荐）' },
+                      { value: 'new_and_modified', label: '仅扫描新建和修改' },
+                      { value: 'full_override', label: '覆盖扫描' },
+                    ]}
+                  />
+                </div>
+              </div>
+              <SettingSwitchTile
+                label="校验 HTTPS 证书"
+                description="若使用局域网自签名 HTTPS 证书（如 9443 端口），请关闭此项"
+                checked={draft.config?.verify_ssl !== false}
+                onCheckedChange={v => updateCfg('verify_ssl', v)}
               />
             </div>
           )}

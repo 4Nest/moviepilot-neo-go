@@ -591,7 +591,7 @@ export function MediaServerCard({
   const meta = MEDIASERVER_TYPE_META[typeKey] || MEDIASERVER_TYPE_META.custom
   const enabled = server.enabled !== false
   const host = server.config?.host?.trim()
-  const hasSecret = Boolean(server.config?.apikey || server.config?.token)
+  const hasSecret = Boolean(server.config?.apikey || server.config?.token || server.config?.password)
 
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>

@@ -26,7 +26,7 @@ export interface DownloaderConf {
   [key: string]: any
 }
 
-export type MediaServerType = 'emby' | 'jellyfin' | 'plex' | 'custom'
+export type MediaServerType = 'emby' | 'jellyfin' | 'plex' | 'ugreen' | 'custom'
 
 export interface MediaServerConf {
   name: string
@@ -39,6 +39,10 @@ export interface MediaServerConf {
     apikey?: string
     token?: string
     username?: string
+    password?: string
+    mode?: 'auto' | 'internal' | 'media_service' | string
+    scan_mode?: 'new_and_modified' | 'supplement_missing' | 'full_override' | string
+    verify_ssl?: boolean
     [key: string]: any
   }
   [key: string]: any
@@ -336,6 +340,7 @@ export const MEDIASERVER_TYPE_META: Record<string, { label: string; short: strin
   emby: { label: 'Emby', short: 'EM', toneClass: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]' },
   jellyfin: { label: 'Jellyfin', short: 'JF', toneClass: 'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]' },
   plex: { label: 'Plex', short: 'PX', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
+  ugreen: { label: '绿联影视', short: 'UG', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
   custom: { label: '自定义媒体服', short: 'MS', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
@@ -819,12 +824,23 @@ export function createDefaultMediaServer(type: MediaServerType = 'emby', existin
     type,
     enabled: true,
     sync_libraries: ['all'],
-    config: {
-      host: '',
-      play_host: '',
-      apikey: '',
-      username: '',
-    },
+    config:
+      type === 'ugreen'
+        ? {
+            host: '',
+            play_host: '',
+            username: '',
+            password: '',
+            mode: 'auto',
+            scan_mode: 'supplement_missing',
+            verify_ssl: true,
+          }
+        : {
+            host: '',
+            play_host: '',
+            apikey: '',
+            username: '',
+          },
   }
 }
 

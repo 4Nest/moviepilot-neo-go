@@ -547,7 +547,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			Modules: []SettingModuleMeta{
 				{ID: "storage_115", Title: "115 与存储实例", Description: "115 PKCE + 多端 Cookie 双通道、QoS 限流与 CloudGuard 护盾、本地/WebDAV 存储", ConfigKeys: []string{"Storages", "Cloud115Config"}},
 				{ID: "downloaders", Title: "下载器与路径映射", Description: "qBittorrent / Transmission / rTorrent 实例管理、容器路径映射与排除标签", ConfigKeys: []string{"Downloaders", "TransferExcludeTags"}},
-				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex 多实例、30s 局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled"}},
+				{ID: "mediaservers", Title: "媒体服务器", Description: "Emby / Jellyfin / Plex / 绿联影视多实例、防抖局部刷新策略与 Emby 删片二次确认总开关", ConfigKeys: []string{"MediaServers", "EmbyDeleteConfirmEnabled"}},
 				{ID: "sites_network", Title: "站点认证、同步与网络代理", Description: "站点认证状态卡、CookieCloud、全局代理、DoH 与 SiteHealthSentinel 熔断阈值", ConfigKeys: []string{"UserSiteAuthParams", "COOKIECLOUD_HOST", "COOKIECLOUD_KEY", "PROXY_HOST"}},
 			},
 		},
@@ -555,7 +555,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			ID:    "neowarp",
 			Title: "直链与反代 (Neo-Warp)",
 			Modules: []SettingModuleMeta{
-				{ID: "neowarp_core", Title: "Emby/Jellyfin 302 反代总控", Description: "反代监听端口、/redirect 签名、PlaybackInfo 强制直连与 Web 跨域补丁（不含 Plex 反代）", ConfigKeys: []string{"NeoWarpConfig"}},
+				{ID: "neowarp_core", Title: "Emby/Jellyfin/绿联 302 反代总控", Description: "反代监听端口、/redirect 签名、PlaybackInfo 强制直连与 Web 跨域补丁（不含 Plex 反代）", ConfigKeys: []string{"NeoWarpConfig"}},
 				{ID: "neowarp_prewarm", Title: "极速起播与预热缓存", Description: "直链缓存 TTL、UA/IP 分桶、详情页 T-3s 抢跑与片尾 T-180s 预解析、MediaStreams 持久化", ConfigKeys: []string{"NeoWarpPrewarmConfig"}},
 				{ID: "neowarp_edge", Title: "字幕、图片缓存与客户端管控", Description: "海报/字幕热缓存、Emby SRT->ASS 安全转换模板与客户端 UA 黑白名单", ConfigKeys: []string{"NeoWarpEdgeConfig"}},
 			},

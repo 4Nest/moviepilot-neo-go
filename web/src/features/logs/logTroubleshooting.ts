@@ -99,9 +99,9 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     }
   }
 
-  if (scope === 'mediaserver' || combined.includes('emby') || combined.includes('plex') || combined.includes('jellyfin')) {
+  if (scope === 'mediaserver' || combined.includes('emby') || combined.includes('plex') || combined.includes('jellyfin') || combined.includes('ugreen') || combined.includes('绿联')) {
     return {
-      title: '媒体服务器连通或刷新失败，请检查媒体服主机地址与 API Key。',
+      title: '媒体服务器连通或刷新失败，请检查媒体服主机地址、账号密码或 API Key。',
       actionLabel: '检查媒体服务器',
       to: '/settings?tab=system&section=sec-system-mediaservers',
     }

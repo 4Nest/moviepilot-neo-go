@@ -121,9 +121,10 @@ interface Cloud115UploadPolicyForm {
 
 interface NeoWarpConfigForm {
   port: number
-  server_type: 'emby' | 'jellyfin'
+  server_type: 'emby' | 'jellyfin' | 'ugreen'
   upstream_server: string
   upstream_url: string
+  upstream_insecure_skip_verify: boolean
   ip_bucket_mode: 'server_egress' | 'client_ip'
   lead_seconds: number
   ua_mode: 'off' | 'whitelist' | 'blacklist'
@@ -154,6 +155,7 @@ const DEFAULT_NEOWARP_FORM: NeoWarpConfigForm = {
   server_type: 'emby',
   upstream_server: 'Emby',
   upstream_url: '',
+  upstream_insecure_skip_verify: false,
   ip_bucket_mode: 'server_egress',
   lead_seconds: 180,
   ua_mode: 'off',
@@ -536,7 +538,7 @@ export default function CloudWorkbenchPage() {
       const rawMs = unwrapSettingValue(msRes)
       const servers: MediaServerBrief[] = Array.isArray(rawMs)
         ? rawMs.filter(
-            (s: any) => s && ['emby', 'jellyfin'].includes(String(s.type || '').trim().toLowerCase()),
+            (s: any) => s && ['emby', 'jellyfin', 'ugreen'].includes(String(s.type || '').trim().toLowerCase()),
           )
         : []
       const env =
@@ -557,7 +559,8 @@ export default function CloudWorkbenchPage() {
       }
 
       const rawType = String(mp?.server_type || servers[0]?.type || 'emby').toLowerCase()
-      const serverType: 'emby' | 'jellyfin' = rawType === 'jellyfin' ? 'jellyfin' : 'emby'
+      const serverType: 'emby' | 'jellyfin' | 'ugreen' =
+        rawType === 'jellyfin' ? 'jellyfin' : rawType === 'ugreen' ? 'ugreen' : 'emby'
       const rawBucket = String(mp?.ip_bucket_mode || '').trim().toLowerCase()
       const ipBucket: 'server_egress' | 'client_ip' = rawBucket === 'client_ip' ? 'client_ip' : 'server_egress'
       const rawUaMode = String(mp?.client_filter_mode || '').trim().toLowerCase()
@@ -572,6 +575,7 @@ export default function CloudWorkbenchPage() {
           server_type: serverType,
           upstream_server: String(mp?.server_name || servers[0]?.name || 'Emby'),
           upstream_url: String(mp?.upstream_url || servers[0]?.config?.host || ''),
+          upstream_insecure_skip_verify: Boolean(mp?.upstream_insecure_skip_verify),
           ip_bucket_mode: ipBucket,
           lead_seconds: Number.isFinite(leadRaw) && leadRaw >= 30 ? leadRaw : DEFAULT_NEOWARP_FORM.lead_seconds,
           ua_mode: uaMode,
@@ -778,8 +782,14 @@ export default function CloudWorkbenchPage() {
   const buildNeoWarpPayload = () => ({
     listen_addr: `:${Number(neoWarpForm.port) || DEFAULT_NEOWARP_FORM.port}`,
     server_name: neoWarpForm.upstream_server || 'Emby',
-    server_type: neoWarpForm.server_type === 'jellyfin' ? 'jellyfin' : 'emby',
+    server_type:
+      neoWarpForm.server_type === 'jellyfin'
+        ? 'jellyfin'
+        : neoWarpForm.server_type === 'ugreen'
+          ? 'ugreen'
+          : 'emby',
     upstream_url: neoWarpForm.upstream_url.trim(),
+    upstream_insecure_skip_verify: Boolean(neoWarpForm.upstream_insecure_skip_verify),
     default_storage: 'u115',
     block_ffprobe_on_hit: Boolean(neoWarpForm.block_ffprobe),
     disable_transcode_for_strm: Boolean(neoWarpForm.disable_strm_transcode),
@@ -2273,24 +2283,32 @@ export default function CloudWorkbenchPage() {
                       id={`${formId}-neowarp-server-type`}
                       value={neoWarpForm.server_type}
                       onValueChange={v =>
-                        setNeoWarpForm(prev => ({ ...prev, server_type: v === 'jellyfin' ? 'jellyfin' : 'emby' }))
+                        setNeoWarpForm(prev => ({
+                          ...prev,
+                          server_type: v === 'jellyfin' ? 'jellyfin' : v === 'ugreen' ? 'ugreen' : 'emby',
+                        }))
                       }
                       options={[
                         { value: 'emby', label: 'Emby' },
                         { value: 'jellyfin', label: 'Jellyfin' },
+                        { value: 'ugreen', label: '绿联影视（9443 媒体库服务）' },
                       ]}
                     />
                   </div>
                 </div>
 
                 <div>
-                  <Label htmlFor={`${formId}-neowarp-upstream-url`}>上游 Emby / Jellyfin 地址</Label>
+                  <Label htmlFor={`${formId}-neowarp-upstream-url`}>上游媒体服务器地址</Label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <Input
                       id={`${formId}-neowarp-upstream-url`}
                       value={neoWarpForm.upstream_url}
                       onChange={e => setNeoWarpForm(prev => ({ ...prev, upstream_url: e.target.value }))}
-                      placeholder="http://192.168.1.10:8096"
+                      placeholder={
+                        neoWarpForm.server_type === 'ugreen'
+                          ? 'https://192.168.1.10:9443'
+                          : 'http://192.168.1.10:8096'
+                      }
                       className="font-mono text-xs flex-1 min-w-0 mp-privacy"
                     />
                     {neoWarpServers.length > 0 && (
@@ -2301,12 +2319,14 @@ export default function CloudWorkbenchPage() {
                         onValueChange={name => {
                           const found = neoWarpServers.find(s => String(s.name || '') === name)
                           if (found) {
+                            const ft = String(found.type || 'emby').toLowerCase()
                             setNeoWarpForm(prev => ({
                               ...prev,
                               upstream_server: String(found.name || prev.upstream_server),
-                              server_type:
-                                String(found.type || 'emby').toLowerCase() === 'jellyfin' ? 'jellyfin' : 'emby',
+                              server_type: ft === 'jellyfin' ? 'jellyfin' : ft === 'ugreen' ? 'ugreen' : 'emby',
                               upstream_url: String(found.config?.host || prev.upstream_url),
+                              upstream_insecure_skip_verify:
+                                ft === 'ugreen' ? true : prev.upstream_insecure_skip_verify,
                             }))
                           }
                         }}
@@ -2414,6 +2434,11 @@ export default function CloudWorkbenchPage() {
                       key: 'subtitle_srt_to_ass' as const,
                       title: 'Emby SRT 自动增强 ASS',
                       desc: '动态将纯文本 SRT 外挂字幕增强渲染为统一居中样式 ASS',
+                    },
+                    {
+                      key: 'upstream_insecure_skip_verify' as const,
+                      title: '跳过上游自签 HTTPS 证书校验',
+                      desc: '对接绿联 9443 等局域网自签名 HTTPS 媒体库服务时建议开启',
                     },
                   ] as const
                 ).map(item => (

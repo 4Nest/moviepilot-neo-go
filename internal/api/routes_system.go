@@ -2010,13 +2010,17 @@ type setupWizardDownloaderInput struct {
 }
 
 type setupWizardMediaServerInput struct {
-	Skip     bool   `json:"skip"`
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Host     string `json:"host"`
-	PlayHost string `json:"play_host"`
-	APIKey   string `json:"apikey"`
-	Username string `json:"username"`
+	Skip      bool   `json:"skip"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Host      string `json:"host"`
+	PlayHost  string `json:"play_host"`
+	APIKey    string `json:"apikey"`
+	Username  string `json:"username"`
+	Password  string `json:"password,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	ScanMode  string `json:"scan_mode,omitempty"`
+	VerifySSL *bool  `json:"verify_ssl,omitempty"`
 }
 
 type setupWizardDirectoryInput struct {
@@ -2048,13 +2052,16 @@ type setupWizardSaveRequest struct {
 }
 
 type setupWizardTestRequest struct {
-	Kind     string `json:"kind"` // downloader | mediaserver
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Host     string `json:"host"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	APIKey   string `json:"apikey"`
+	Kind      string `json:"kind"` // downloader | mediaserver
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Host      string `json:"host"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	APIKey    string `json:"apikey"`
+	Mode      string `json:"mode,omitempty"`
+	ScanMode  string `json:"scan_mode,omitempty"`
+	VerifySSL *bool  `json:"verify_ssl,omitempty"`
 }
 
 func asBoolValue(v any) bool {
@@ -2280,7 +2287,8 @@ func (s *Server) handleGetSetupWizard(w http.ResponseWriter, r *http.Request) {
 	for _, item := range rawMediaServers {
 		hasKey := mapNestedString(item, "apikey") != "" ||
 			mapNestedString(item, "api_key") != "" ||
-			mapNestedString(item, "token") != ""
+			mapNestedString(item, "token") != "" ||
+			mapNestedString(item, "password") != ""
 		msSummaries = append(msSummaries, map[string]any{
 			"name":       stringVal(item, "name", ""),
 			"type":       strings.ToLower(stringVal(item, "type", "")),
@@ -2466,7 +2474,8 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msType := strings.ToLower(strings.TrimSpace(req.MediaServer.Type)); msType != "" &&
-			msType != mediaserver.ServerTypeEmby && msType != mediaserver.ServerTypeJellyfin && msType != mediaserver.ServerTypePlex {
+			msType != mediaserver.ServerTypeEmby && msType != mediaserver.ServerTypeJellyfin &&
+			msType != mediaserver.ServerTypePlex && msType != mediaserver.ServerTypeUgreen {
 			writeDetailError(w, http.StatusBadRequest, "不支持的媒体服务器类型: "+req.MediaServer.Type)
 			return
 		}
@@ -2494,7 +2503,7 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 			writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
 			return
 		}
-		if nwST != "" && nwST != "emby" && nwST != "jellyfin" {
+		if nwST != "" && nwST != "emby" && nwST != "jellyfin" && nwST != "ugreen" {
 			writeDetailError(w, http.StatusBadRequest, "不支持的 Neo-Warp 服务器类型: "+req.NeoWarp.ServerType)
 			return
 		}
@@ -2635,13 +2644,13 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 		if up := strings.TrimSpace(req.NeoWarp.UpstreamURL); up != "" {
 			nwMap["upstream_url"] = up
 		} else if stringVal(nwMap, "upstream_url", "") == "" {
-			if savedPrimaryMS.host != "" && (savedPrimaryMS.tp == "emby" || savedPrimaryMS.tp == "jellyfin") {
+			if savedPrimaryMS.host != "" && (savedPrimaryMS.tp == "emby" || savedPrimaryMS.tp == "jellyfin" || savedPrimaryMS.tp == "ugreen") {
 				nwMap["server_type"] = savedPrimaryMS.tp
 				nwMap["server_name"] = savedPrimaryMS.name
 				nwMap["upstream_url"] = savedPrimaryMS.host
 			}
 		}
-		if st := strings.ToLower(strings.TrimSpace(req.NeoWarp.ServerType)); st == "emby" || st == "jellyfin" {
+		if st := strings.ToLower(strings.TrimSpace(req.NeoWarp.ServerType)); st == "emby" || st == "jellyfin" || st == "ugreen" {
 			nwMap["server_type"] = st
 		}
 		if err := s.deps.DB.SetConfig(ctx, "NeoWarpConfig", nwMap); err != nil {
@@ -2801,6 +2810,8 @@ func mergeSetupMediaServer(existing []map[string]any, in setupWizardMediaServerI
 			name = "Jellyfin"
 		case mediaserver.ServerTypePlex:
 			name = "Plex"
+		case mediaserver.ServerTypeUgreen:
+			name = "绿联影视"
 		default:
 			name = "Emby"
 		}
@@ -2818,8 +2829,16 @@ func mergeSetupMediaServer(existing []map[string]any, in setupWizardMediaServerI
 	}
 
 	secretField := "apikey"
-	if tp == mediaserver.ServerTypePlex {
+	switch tp {
+	case mediaserver.ServerTypePlex:
 		secretField = "token"
+	case mediaserver.ServerTypeUgreen:
+		secretField = "password"
+	}
+
+	secretValue := strings.TrimSpace(in.APIKey)
+	if tp == mediaserver.ServerTypeUgreen && strings.TrimSpace(in.Password) != "" {
+		secretValue = strings.TrimSpace(in.Password)
 	}
 
 	if matchedIdx >= 0 {
@@ -2836,8 +2855,19 @@ func mergeSetupMediaServer(existing []map[string]any, in setupWizardMediaServerI
 		if u := strings.TrimSpace(in.Username); u != "" {
 			cfg["username"] = u
 		}
-		if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
-			cfg[secretField] = k
+		if secretValue != "" && !isMaskedInputPlaceholder(secretValue) {
+			cfg[secretField] = secretValue
+		}
+		if tp == mediaserver.ServerTypeUgreen {
+			if m := strings.TrimSpace(in.Mode); m != "" {
+				cfg["mode"] = m
+			}
+			if sm := strings.TrimSpace(in.ScanMode); sm != "" {
+				cfg["scan_mode"] = sm
+			}
+			if in.VerifySSL != nil {
+				cfg["verify_ssl"] = *in.VerifySSL
+			}
 		}
 		target["config"] = cfg
 		out[matchedIdx] = target
@@ -2853,8 +2883,19 @@ func mergeSetupMediaServer(existing []map[string]any, in setupWizardMediaServerI
 	if u := strings.TrimSpace(in.Username); u != "" {
 		cfg["username"] = u
 	}
-	if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
-		cfg[secretField] = k
+	if secretValue != "" && !isMaskedInputPlaceholder(secretValue) {
+		cfg[secretField] = secretValue
+	}
+	if tp == mediaserver.ServerTypeUgreen {
+		if m := strings.TrimSpace(in.Mode); m != "" {
+			cfg["mode"] = m
+		}
+		if sm := strings.TrimSpace(in.ScanMode); sm != "" {
+			cfg["scan_mode"] = sm
+		}
+		if in.VerifySSL != nil {
+			cfg["verify_ssl"] = *in.VerifySSL
+		}
 	}
 	out = append(out, map[string]any{
 		"name":           name,
@@ -3176,6 +3217,9 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 		})
 
 	case "mediaserver":
+		mode := strings.TrimSpace(req.Mode)
+		scanMode := strings.TrimSpace(req.ScanMode)
+		verifySSL := req.VerifySSL
 		if name != "" {
 			for _, item := range s.loadConfigMapSlice(ctx, "MediaServers") {
 				if strings.EqualFold(stringVal(item, "name", ""), name) {
@@ -3188,10 +3232,27 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 					if username == "" {
 						username = mapNestedString(item, "username")
 					}
+					if password == "" || isMaskedInputPlaceholder(password) {
+						password = mapNestedString(item, "password")
+					}
 					if apiKey == "" || isMaskedInputPlaceholder(apiKey) {
 						apiKey = mapNestedString(item, "apikey")
 						if apiKey == "" {
 							apiKey = mapNestedString(item, "token")
+						}
+					}
+					if mode == "" {
+						mode = mapNestedString(item, "mode")
+					}
+					if scanMode == "" {
+						scanMode = mapNestedString(item, "scan_mode")
+					}
+					if verifySSL == nil {
+						if cfgMap := asStringAnyMap(item["config"]); cfgMap != nil {
+							if rv, ok := cfgMap["verify_ssl"]; ok && rv != nil {
+								b := asBoolValue(rv)
+								verifySSL = &b
+							}
 						}
 					}
 					break
@@ -3211,8 +3272,12 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 			Host:           host,
 			APIKey:         apiKey,
 			Username:       username,
+			Password:       password,
+			Mode:           mode,
+			ScanMode:       scanMode,
+			VerifySSL:      verifySSL,
 			Enabled:        true,
-			RequestTimeout: 6 * time.Second,
+			RequestTimeout: 8 * time.Second,
 		}
 		var cli mediaserver.ServerClient
 		switch tp {
@@ -3222,12 +3287,14 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 			cli = mediaserver.NewJellyfinClient(scfg)
 		case mediaserver.ServerTypePlex:
 			cli = mediaserver.NewPlexClient(scfg)
+		case mediaserver.ServerTypeUgreen:
+			cli = mediaserver.NewUgreenClient(scfg)
 		default:
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持的媒体服务器类型: " + tp})
 			return
 		}
 		start := time.Now()
-		testCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		testCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		libs, err := cli.GetLibraries(testCtx)
 		if err != nil {

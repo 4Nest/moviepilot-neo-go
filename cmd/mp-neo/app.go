@@ -2102,6 +2102,28 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 				if username == "" {
 					username = firstMapString(m, "username", "user")
 				}
+				password := firstMapString(cfgMap, "password")
+				if password == "" {
+					password = firstMapString(m, "password")
+				}
+				mode := firstMapString(cfgMap, "mode")
+				if mode == "" {
+					mode = firstMapString(m, "mode")
+				}
+				scanMode := firstMapString(cfgMap, "scan_mode", "scan_type")
+				if scanMode == "" {
+					scanMode = firstMapString(m, "scan_mode", "scan_type")
+				}
+				var verifySSL *bool
+				if rawVerify, ok := cfgMap["verify_ssl"]; ok && rawVerify != nil {
+					if b, okB := parseFlexBool(rawVerify); okB {
+						verifySSL = &b
+					}
+				} else if rawVerify, ok := m["verify_ssl"]; ok && rawVerify != nil {
+					if b, okB := parseFlexBool(rawVerify); okB {
+						verifySSL = &b
+					}
+				}
 				syncLibs := extractStringSlice(cfgMap["sync_libraries"])
 				if len(syncLibs) == 0 {
 					syncLibs = extractStringSlice(m["sync_libraries"])
@@ -2120,6 +2142,10 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 					PlayHost:      playHost,
 					APIKey:        apiKey,
 					Username:      username,
+					Password:      password,
+					Mode:          mode,
+					ScanMode:      scanMode,
+					VerifySSL:     verifySSL,
 					SyncLibraries: syncLibs,
 					PathMappings:  pathMappings,
 					Enabled:       true,

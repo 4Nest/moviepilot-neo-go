@@ -4710,8 +4710,11 @@ func (s *Server) resolveMediaServerPlayURL(server, itemID string) (playURL strin
 	}
 	if cli != nil {
 		serverType = cli.Config().Type
-		if ej, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {
-			playURL = ej.BuildPlayURL(itemID)
+		switch c := cli.(type) {
+		case *mediaserver.EmbyJellyfinClient:
+			playURL = c.BuildPlayURL(itemID)
+		case *mediaserver.UgreenClient:
+			playURL = c.BuildPlayURL(itemID)
 		}
 	}
 	return playURL, serverType
@@ -4986,6 +4989,10 @@ func (s *Server) formatMediaServerLatestCard(ctx context.Context, srv, id, tp, t
 					if link := c.BuildPlayURL(ctx, id); link != "" {
 						item["link"] = link
 					}
+				case *mediaserver.UgreenClient:
+					if link := c.BuildPlayURL(id); link != "" {
+						item["link"] = link
+					}
 				}
 			}
 		}
@@ -5020,6 +5027,10 @@ func (s *Server) handleMediaServerLatest(w http.ResponseWriter, r *http.Request)
 			}
 			if ej, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {
 				if items, lerr := ej.GetLatestItems(ctx, 20); lerr == nil && len(items) > 0 {
+					liveFetched = append(liveFetched, items...)
+				}
+			} else if ug, ok := cli.(*mediaserver.UgreenClient); ok {
+				if items, lerr := ug.GetLatestItems(ctx, 20); lerr == nil && len(items) > 0 {
 					liveFetched = append(liveFetched, items...)
 				}
 			} else if syncer, ok := cli.(mediaserver.MediaLibrarySyncer); ok {
@@ -5065,12 +5076,17 @@ func (s *Server) handleMediaServerPlaying(w http.ResponseWriter, r *http.Request
 		if err != nil || cli == nil {
 			continue
 		}
-		ej, ok := cli.(*mediaserver.EmbyJellyfinClient)
-		if !ok {
+		var items []mediaserver.PlayingItem
+		var perr error
+		switch c := cli.(type) {
+		case *mediaserver.EmbyJellyfinClient:
+			items, perr = c.GetPlayingItems(r.Context(), 12)
+		case *mediaserver.UgreenClient:
+			items, perr = c.GetPlayingItems(r.Context(), 12)
+		default:
 			continue
 		}
-		items, err := ej.GetPlayingItems(r.Context(), 12)
-		if err != nil {
+		if perr != nil {
 			continue
 		}
 		for _, it := range items {
@@ -5244,6 +5260,21 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, io.LimitReader(body, 8<<20))
+		return
+	}
+	if ugCli, ok := cli.(*mediaserver.UgreenClient); ok {
+		body, ct, statusCode, ferr := ugCli.FetchImage(r.Context(), itemID, imgType, maxWidth)
+		if ferr != nil || statusCode != http.StatusOK {
+			http.NotFound(w, r)
+			return
+		}
+		if ct == "" {
+			ct = "image/jpeg"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
 		return
 	}
 	if ejCli, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {

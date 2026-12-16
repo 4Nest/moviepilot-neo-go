@@ -114,7 +114,7 @@ type StrmMetaStore interface {
 // MediaServerItemMeta 表示媒体服条目的精简只读信息（供 Neo-Warp 定位 .strm 路径与下一集预热）。
 type MediaServerItemMeta struct {
 	ServerName    string            `json:"server_name"`
-	ServerType    string            `json:"server_type"` // emby | jellyfin | plex
+	ServerType    string            `json:"server_type"` // emby | jellyfin | plex | ugreen
 	ItemID        string            `json:"item_id"`
 	MediaSourceID string            `json:"media_source_id,omitempty"`
 	Name          string            `json:"name"`

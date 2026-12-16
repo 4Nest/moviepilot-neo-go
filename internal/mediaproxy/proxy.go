@@ -97,6 +97,7 @@ func NewProxy(cfg Config) (*Proxy, error) {
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			ClientSessionCache: tls.NewLRUClientSessionCache(128),
+			InsecureSkipVerify: cfg.UpstreamInsecureSkipVerify, //nolint:gosec // 仅在用户显式允许局域网自签 HTTPS 上游（如绿联 9443）时启用
 		},
 	}
 
@@ -734,8 +735,9 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	if strings.EqualFold(p.upstreamURL.Scheme, "https") {
 		upConn, err = tls.DialWithDialer(dialer, "tcp", targetAddr, &tls.Config{
-			ServerName: p.upstreamURL.Hostname(),
-			MinVersion: tls.VersionTLS12,
+			ServerName:         p.upstreamURL.Hostname(),
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: p.cfg.UpstreamInsecureSkipVerify, //nolint:gosec // 仅在用户显式允许自签 HTTPS 上游时启用
 		})
 	} else {
 		upConn, err = dialer.DialContext(r.Context(), "tcp", targetAddr)

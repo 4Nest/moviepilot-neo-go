@@ -47,9 +47,10 @@ type Config struct {
 	Enabled         bool   `json:"enabled"`
 	ListenAddr      string `json:"listen_addr"`
 	ServerName      string `json:"server_name"`
-	ServerType      string `json:"server_type"` // 仅允许 "emby" 或 "jellyfin"（严禁 "plex"）
-	UpstreamURL     string `json:"upstream_url"`
-	DefaultStorage  string `json:"default_storage"`
+	ServerType               string `json:"server_type"`                           // 支持 "emby" | "jellyfin" | "ugreen"（严禁 "plex"）
+	UpstreamURL              string `json:"upstream_url"`
+	UpstreamInsecureSkipVerify bool `json:"upstream_insecure_skip_verify,omitempty"` // 兼容绿联 9443 等局域网自签 HTTPS 上游
+	DefaultStorage           string `json:"default_storage"`
 	SigningSecret   string `json:"-"` // HMAC-SHA256 签发 neo_sig；严禁明文外泄
 
 	// 起播加速核心开关
@@ -138,8 +139,8 @@ func ValidateConfig(cfg Config, requireEndpoints bool, allowZeroPort bool) error
 	if st == "plex" {
 		return ErrPlexProxyForbidden
 	}
-	if st != "" && st != "emby" && st != "jellyfin" {
-		return fmt.Errorf("mediaproxy: 不支持的媒体服务器类型 %q（仅支持 emby / jellyfin）", cfg.ServerType)
+	if st != "" && st != "emby" && st != "jellyfin" && st != "ugreen" {
+		return fmt.Errorf("mediaproxy: 不支持的媒体服务器类型 %q（支持 emby / jellyfin / ugreen）", cfg.ServerType)
 	}
 	if strings.TrimSpace(cfg.ListenAddr) != "" || requireEndpoints {
 		if err := ValidateListenAddr(cfg.ListenAddr, allowZeroPort); err != nil {
@@ -200,8 +201,8 @@ func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 	if st == "" {
 		st = "emby"
 	}
-	if st != "emby" && st != "jellyfin" {
-		return nil, nil, ErrPlexProxyForbidden
+	if st != "emby" && st != "jellyfin" && st != "ugreen" {
+		return nil, nil, fmt.Errorf("mediaproxy: 不支持的媒体服务器类型 %q（支持 emby / jellyfin / ugreen）", c.ServerType)
 	}
 	c.ServerType = st
 

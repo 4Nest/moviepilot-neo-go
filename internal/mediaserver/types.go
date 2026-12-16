@@ -22,6 +22,7 @@ const (
 	ServerTypeEmby     = "emby"
 	ServerTypeJellyfin = "jellyfin"
 	ServerTypePlex     = "plex"
+	ServerTypeUgreen   = "ugreen"
 
 	DefaultRefreshDebounce = 3 * time.Second
 )
@@ -39,18 +40,22 @@ type PathMapping struct {
 	RemotePrefix string `json:"remote_prefix"`
 }
 
-// ServerConfig 定义单个媒体服务器实例配置（严禁将 APIKey/Token 打印至日志）。
+// ServerConfig 定义单个媒体服务器实例配置（严禁将 APIKey/Token/Password 打印至日志）。
 type ServerConfig struct {
 	Name            string        `json:"name"`
-	Type            string        `json:"type"` // emby | jellyfin | plex
+	Type            string        `json:"type"` // emby | jellyfin | plex | ugreen
 	Host            string        `json:"host"`
 	PlayHost        string        `json:"play_host,omitempty"`
 	APIKey          string        `json:"-"` // Emby/Jellyfin API Key 或 Plex Token
 	Username        string        `json:"username,omitempty"`
+	Password        string        `json:"-"` // 绿联影视登录密码（严禁明文外泄至日志/接口）
+	Mode            string        `json:"mode,omitempty"`      // 绿联连接模式：auto | internal | media_service
+	ScanMode        string        `json:"scan_mode,omitempty"` // 绿联扫描模式：1/new_and_modified | 2/supplement_missing | 3/full_override
+	VerifySSL       *bool         `json:"verify_ssl,omitempty"`
 	SyncLibraries   []string      `json:"sync_libraries,omitempty"`
 	PathMappings    []PathMapping `json:"path_mappings,omitempty"`
 	Enabled         bool          `json:"enabled"`
-	RefreshDebounce time.Duration `json:"refresh_debounce,omitempty"` // Emby/Jellyfin 防抖窗口，默认 30s
+	RefreshDebounce time.Duration `json:"refresh_debounce,omitempty"` // 局部刷新防抖窗口，默认 3s
 	RequestTimeout  time.Duration `json:"request_timeout,omitempty"`
 }
 

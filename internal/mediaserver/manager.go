@@ -125,6 +125,8 @@ func (m *Manager) Register(cfg ServerConfig) (ServerClient, error) {
 		cli = NewJellyfinClient(cfg)
 	case ServerTypePlex:
 		cli = NewPlexClient(cfg)
+	case ServerTypeUgreen:
+		cli = NewUgreenClient(cfg)
 	default:
 		return nil, ErrUnsupportedServer
 	}

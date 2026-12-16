@@ -176,6 +176,7 @@ const MEDIA_SERVER_LABELS: Record<string, string> = {
   emby: 'Emby',
   jellyfin: 'Jellyfin',
   plex: 'Plex',
+  ugreen: '绿联影视',
 }
 
 export function formatMediaServerTypeLabel(raw?: string | null): string {

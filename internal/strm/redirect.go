@@ -400,7 +400,7 @@ func extractRedirectDeviceID(r *http.Request) string {
 			return v
 		}
 	}
-	for _, h := range []string{"X-Emby-Device-Id", "X-Plex-Client-Identifier"} {
+	for _, h := range []string{"X-Emby-Device-Id", "X-Plex-Client-Identifier", "X-Ugreen-Client-Id", "UG-Client-Id", "Client-Id"} {
 		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
 			return v
 		}

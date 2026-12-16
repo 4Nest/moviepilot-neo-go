@@ -384,6 +384,9 @@ export default function SetupWizardPage() {
   const [msName, setMsName] = useState('')
   const [msHost, setMsHost] = useState('')
   const [msApiKey, setMsApiKey] = useState('')
+  const [msUsername, setMsUsername] = useState('')
+  const [msPassword, setMsPassword] = useState('')
+  const [msVerifySSL, setMsVerifySSL] = useState(true)
   const [msProbes, setMsProbes] = useState<Record<string, ProbeState>>({})
 
   const [neoWarpEnabled, setNeoWarpEnabled] = useState(false)
@@ -954,7 +957,10 @@ export default function SetupWizardPage() {
           name: msName.trim(),
           type: msType,
           host: msHost.trim(),
-          apikey: msApiKey.trim(),
+          apikey: msType === 'ugreen' ? '' : msApiKey.trim(),
+          username: msType === 'ugreen' ? msUsername.trim() : '',
+          password: msType === 'ugreen' ? msPassword.trim() : '',
+          verify_ssl: msType === 'ugreen' ? msVerifySSL : undefined,
         }
     setMsProbes(prev => ({ ...prev, [probeKey]: { busy: true } }))
     try {
@@ -1071,7 +1077,10 @@ export default function SetupWizardPage() {
           name: msName.trim(),
           type: msType,
           host: msHost.trim(),
-          apikey: msApiKey.trim(),
+          apikey: msType === 'ugreen' ? '' : msApiKey.trim(),
+          username: msType === 'ugreen' ? msUsername.trim() : undefined,
+          password: msType === 'ugreen' ? msPassword.trim() : undefined,
+          verify_ssl: msType === 'ugreen' ? msVerifySSL : undefined,
         }
       } else {
         payload.media_server = { skip: true }
@@ -1870,6 +1879,7 @@ export default function SetupWizardPage() {
                                 { value: 'emby', label: 'Emby' },
                                 { value: 'jellyfin', label: 'Jellyfin' },
                                 { value: 'plex', label: 'Plex（只刷新新入库目录，不支持播放加速）' },
+                                { value: 'ugreen', label: '绿联影视（UGOS Pro）' },
                               ]}
                             />
                           </div>
@@ -1880,7 +1890,15 @@ export default function SetupWizardPage() {
                               autoComplete="off"
                               value={msName}
                               onChange={e => setMsName(e.target.value)}
-                              placeholder={msType === 'jellyfin' ? 'Jellyfin' : msType === 'plex' ? 'Plex' : 'Emby'}
+                              placeholder={
+                                msType === 'jellyfin'
+                                  ? 'Jellyfin'
+                                  : msType === 'plex'
+                                    ? 'Plex'
+                                    : msType === 'ugreen'
+                                      ? '绿联影视'
+                                      : 'Emby'
+                              }
                             />
                           </div>
                         </div>
@@ -1903,7 +1921,7 @@ export default function SetupWizardPage() {
                                 return next
                               })
                             }}
-                            placeholder="http://192.168.1.10:8096"
+                            placeholder={msType === 'ugreen' ? 'http://192.168.1.10:9999 或 https://192.168.1.10:9443' : 'http://192.168.1.10:8096'}
                             className={cn(
                               'font-mono text-xs mp-privacy',
                               fieldErrors.msHost && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
@@ -1912,20 +1930,67 @@ export default function SetupWizardPage() {
                           <FieldError message={fieldErrors.msHost} />
                         </div>
 
-                        <div>
-                          <Label htmlFor="wizard-ms-key">{msType === 'plex' ? 'Plex Token' : 'API Key'}</Label>
-                          <PrivacyInput
-                            id="wizard-ms-key"
-                            autoComplete="off"
-                            value={msApiKey}
-                            onChange={setMsApiKey}
-                            placeholder={
-                              msName && meta.existingMediaServers.some(m => m.name === msName)
-                                ? '留空保持原密钥不变'
-                                : '媒体服务器 API Key / Token'
-                            }
-                          />
-                        </div>
+                        {msType === 'ugreen' ? (
+                          <div className="space-y-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <Label htmlFor="wizard-ms-user">绿联账号</Label>
+                                <Input
+                                  id="wizard-ms-user"
+                                  autoComplete="off"
+                                  value={msUsername}
+                                  onChange={e => setMsUsername(e.target.value)}
+                                  placeholder="NAS 管理员或媒体库账号"
+                                  className="mp-privacy"
+                                />
+                              </div>
+                              <div>
+                                <Label htmlFor="wizard-ms-pass">登录密码</Label>
+                                <PrivacyInput
+                                  id="wizard-ms-pass"
+                                  autoComplete="off"
+                                  value={msPassword}
+                                  onChange={setMsPassword}
+                                  placeholder={
+                                    msName && meta.existingMediaServers.some(m => m.name === msName)
+                                      ? '留空保持原密码不变'
+                                      : '绿联账号登录密码'
+                                  }
+                                />
+                              </div>
+                            </div>
+                            <Well padding="sm" className="flex items-center justify-between gap-3">
+                              <div>
+                                <label htmlFor="wizard-ms-verify-ssl" className="text-xs font-medium text-[var(--fg-primary)]">
+                                  校验 HTTPS 证书
+                                </label>
+                                <div className="text-xs text-[var(--fg-muted)] mt-0.5">
+                                  若连接局域网 9443 自签名 HTTPS 证书，请关闭此开关。
+                                </div>
+                              </div>
+                              <Switch
+                                id="wizard-ms-verify-ssl"
+                                checked={msVerifySSL}
+                                onCheckedChange={setMsVerifySSL}
+                              />
+                            </Well>
+                          </div>
+                        ) : (
+                          <div>
+                            <Label htmlFor="wizard-ms-key">{msType === 'plex' ? 'Plex Token' : 'API Key'}</Label>
+                            <PrivacyInput
+                              id="wizard-ms-key"
+                              autoComplete="off"
+                              value={msApiKey}
+                              onChange={setMsApiKey}
+                              placeholder={
+                                msName && meta.existingMediaServers.some(m => m.name === msName)
+                                  ? '留空保持原密钥不变'
+                                  : '媒体服务器 API Key / Token'
+                              }
+                            />
+                          </div>
+                        )}
 
                         <div>
                           <Button
@@ -1956,7 +2021,7 @@ export default function SetupWizardPage() {
                           启用播放加速
                         </label>
                         <div className="text-xs text-[var(--fg-muted)] mt-0.5">
-                          Emby / Jellyfin 播放网盘文件时直接走云端直链，起播更快。推荐：使用 115 / 移动云盘等网盘时开启，纯本地媒体库可关闭。
+                          Emby / Jellyfin / 绿联影视（9443 媒体库服务）播放网盘文件时直接走云端直链，起播更快。推荐：使用 115 / 移动云盘等网盘时开启，纯本地媒体库可关闭。
                         </div>
                       </div>
                       <Switch

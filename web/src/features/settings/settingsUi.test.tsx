@@ -2225,4 +2225,70 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     fireEvent.keyDown(searchInput, { key: 'Escape' })
     expect(screen.queryByRole('listbox')).toBeNull()
   })
+
+  it('媒体服务器支持新增与展示绿联影视（UGOS Pro），切换类型后渲染账号密码、协议模式、扫描模式与自签证书开关且卡片无短字标', async () => {
+    const { postSpy } = mockSettingsApi()
+    const origGet = vi.mocked(api.get).getMockImplementation()
+    vi.spyOn(api, 'get').mockImplementation((async (url: string, ...rest: any[]) => {
+      if (url === 'system/setting/MediaServers') {
+        return {
+          data: {
+            value: [
+              {
+                name: '绿联主库',
+                type: 'ugreen',
+                enabled: true,
+                sync_libraries: ['all'],
+                config: {
+                  host: 'https://192.168.1.20:9443',
+                  username: 'ugadmin',
+                  password: '******',
+                  mode: 'auto',
+                  scan_mode: 'supplement_missing',
+                  verify_ssl: false,
+                },
+              },
+            ],
+          },
+        }
+      }
+      return origGet ? (origGet as any)(url, ...rest) : { data: { value: null } }
+    }) as any)
+    renderSettings('/settings?tab=system')
+
+    // 卡片正常展示绿联实例名与类型文案，且遵循无短字标规范
+    expect(await screen.findByText('绿联主库')).toBeTruthy()
+    expect(screen.getByText('绿联影视')).toBeTruthy()
+    expect(screen.queryByText('UG')).toBeNull()
+
+    // 点击卡片打开绿联编辑弹窗，验证专属字段正确渲染并可保存
+    fireEvent.click(screen.getByText('绿联主库'))
+    expect(await screen.findByText('编辑媒体服务器 · 绿联主库')).toBeTruthy()
+    expect(screen.getByLabelText('绿联账号')).toBeTruthy()
+    expect(screen.getByLabelText('登录密码')).toBeTruthy()
+    expect(screen.getByText('连接协议模式')).toBeTruthy()
+    expect(screen.getByText('入库扫描刷新模式')).toBeTruthy()
+    expect(screen.getByText('校验 HTTPS 证书')).toBeTruthy()
+
+    // 切换校验 HTTPS 证书开关并保存
+    fireEvent.click(screen.getByRole('switch', { name: /校验 HTTPS 证书/ }))
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/MediaServers',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: '绿联主库',
+            type: 'ugreen',
+            config: expect.objectContaining({
+              username: 'ugadmin',
+              mode: 'auto',
+              scan_mode: 'supplement_missing',
+              verify_ssl: true,
+            }),
+          }),
+        ]),
+      )
+    })
+  })
 })
