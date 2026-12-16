@@ -961,5 +961,70 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "葬送的芙莉莲") {
 			t.Fatalf("GET /subscribe/media/tmdb:1399 回归失败: status=%d body=%s", resp.StatusCode, string(body))
 		}
+
+		// 6e. 存量 siteicon 表非标准 data:image/ico;base64,... 按真实魔数归一化（PNG/ICO/BMP）并拒绝 HTML/SVG 脏载荷
+		icoBytes := []byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+		bmpBytes := []byte{'B', 'M', 0x38, 0x0c, 0x00, 0x00, 0x00, 0x00}
+		cases := []struct {
+			domain    string
+			storedB64 string
+			wantCT    string
+			wantFall  bool
+		}{
+			{
+				domain:    "legacy-png.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes),
+				wantCT:    "image/png",
+			},
+			{
+				domain:    "legacy-ico.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString(icoBytes),
+				wantCT:    "image/x-icon",
+			},
+			{
+				domain:    "legacy-bmp.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString(bmpBytes),
+				wantCT:    "image/bmp",
+			},
+			{
+				domain:    "legacy-html.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString([]byte("<!DOCTYPE html><html>blocked</html>")),
+				wantCT:    "image/svg+xml",
+				wantFall:  true,
+			},
+		}
+		for i, tc := range cases {
+			if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, tc.domain, tc.domain, forbiddenSiteSrv.URL, tc.storedB64); err != nil {
+				t.Fatalf("写入 siteicon 测试数据失败(%s): %v", tc.domain, err)
+			}
+			stRow, err := database.UpsertSite(ctx, &db.SiteRow{
+				Name:     tc.domain,
+				Domain:   tc.domain,
+				URL:      forbiddenSiteSrv.URL,
+				Pri:      10 + i,
+				IsActive: true,
+			})
+			if err != nil {
+				t.Fatalf("创建测试站点失败(%s): %v", tc.domain, err)
+			}
+			resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(stRow.ID, 10), adminTok, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /site/icon/%d(%s) 状态异常: %d body=%s", stRow.ID, tc.domain, resp.StatusCode, string(body))
+			}
+			var iconResp struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Icon        string `json:"icon"`
+					ContentType string `json:"content_type"`
+					Fallback    bool   `json:"fallback"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(body, &iconResp); err != nil {
+				t.Fatalf("解析站点图标响应失败(%s): %v", tc.domain, err)
+			}
+			if iconResp.Data.ContentType != tc.wantCT || !strings.HasPrefix(iconResp.Data.Icon, "data:"+tc.wantCT+";base64,") || iconResp.Data.Fallback != tc.wantFall {
+				t.Fatalf("站点图标归一化不符合预期(%s): got ct=%q fallback=%v iconPrefix=%q", tc.domain, iconResp.Data.ContentType, iconResp.Data.Fallback, iconResp.Data.Icon[:min(36, len(iconResp.Data.Icon))])
+			}
+		}
 	})
 }

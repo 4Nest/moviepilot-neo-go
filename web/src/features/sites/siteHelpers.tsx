@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api/client'
 import type { SearchResultContext, SiteItem, SiteStatisticItem } from '@/lib/api/types'
 import { normalizeSearchContext } from '@/features/search/normalizeSearch'
@@ -304,10 +304,11 @@ export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
           : typeof res?.icon === 'string'
             ? res.icon.trim()
             : ''
-      siteIconCache.set(siteId, icon)
+      if (icon) {
+        siteIconCache.set(siteId, icon)
+      }
       return icon
     } catch {
-      siteIconCache.set(siteId, '')
       return ''
     } finally {
       siteIconInflight.delete(siteId)
@@ -328,16 +329,20 @@ export function SiteFavicon({
   className?: string
 }) {
   const [iconSrc, setIconSrc] = useState<string>(() => (site.id ? siteIconCache.get(site.id) || '' : ''))
+  const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
+  const imgRef = useRef<HTMLImageElement | null>(null)
 
   useEffect(() => {
     setFailed(false)
+    setLoaded(false)
     if (!site.id) {
       setIconSrc('')
       return
     }
-    if (siteIconCache.has(site.id)) {
-      setIconSrc(siteIconCache.get(site.id) || '')
+    const cached = siteIconCache.get(site.id)
+    if (cached) {
+      setIconSrc(cached)
       return
     }
     let cancelled = false
@@ -349,28 +354,55 @@ export function SiteFavicon({
     }
   }, [site.id])
 
+  useEffect(() => {
+    if (!iconSrc || failed) return
+    const img = imgRef.current
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true)
+    }
+  }, [iconSrc, failed])
+
   const initial = (site.name || site.domain || 'S').trim().slice(0, 1).toUpperCase()
   const isPrivateSite = !site.public
   const boxCls = size === 'sm' ? 'h-7 w-7 rounded-lg p-1 text-xs' : 'h-9 w-9 rounded-[9px] p-1 text-sm'
+  const showFallback = !iconSrc || failed || !loaded
 
   return (
     <div
       className={cn(
         boxCls,
-        'bg-[var(--tile-bg)] border border-[var(--mp-hairline)] flex items-center justify-center shrink-0 overflow-hidden',
+        'relative bg-[var(--tile-bg)] border border-[var(--mp-hairline)] flex items-center justify-center shrink-0 overflow-hidden',
         className,
       )}
     >
-      {iconSrc && !failed ? (
+      {showFallback && (
+        <span className={cn('font-semibold text-[var(--fg-secondary)] select-none', isPrivateSite && 'mp-privacy')}>
+          {initial}
+        </span>
+      )}
+      {iconSrc && !failed && (
         <img
+          ref={imgRef}
           src={iconSrc}
           alt={site.name}
-          loading="lazy"
-          onError={() => setFailed(true)}
-          className={cn('h-full w-full object-contain', isPrivateSite && 'mp-privacy-media')}
+          decoding="async"
+          onLoad={e => {
+            if (e.currentTarget.naturalWidth > 0) {
+              setLoaded(true)
+            } else {
+              setFailed(true)
+            }
+          }}
+          onError={() => {
+            setLoaded(false)
+            setFailed(true)
+          }}
+          className={cn(
+            'absolute inset-0 p-1 h-full w-full object-contain transition-opacity duration-150',
+            loaded ? 'opacity-100' : 'opacity-0 pointer-events-none',
+            isPrivateSite && 'mp-privacy-media',
+          )}
         />
-      ) : (
-        <span className={cn('font-semibold text-[var(--fg-secondary)] select-none', isPrivateSite && 'mp-privacy')}>{initial}</span>
       )}
     </div>
   )

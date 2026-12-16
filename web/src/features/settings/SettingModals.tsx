@@ -79,11 +79,29 @@ export { SecretInput }
 
 function formatPathMappingToText(mapping: unknown): string {
   if (typeof mapping === 'string') return mapping
-  if (!Array.isArray(mapping)) return ''
-  return mapping
-    .map(item => (Array.isArray(item) && item.length >= 2 ? `${item[0]}:${item[1]}` : typeof item === 'string' ? item : ''))
-    .filter(Boolean)
-    .join('\n')
+  if (Array.isArray(mapping)) {
+    return mapping
+      .map(item => {
+        if (Array.isArray(item) && item.length >= 2) return `${item[0]}:${item[1]}`
+        if (typeof item === 'string') return item
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>
+          const local = String(obj.local_prefix ?? obj.local ?? obj.src ?? obj.from ?? '').trim()
+          const remote = String(obj.remote_prefix ?? obj.remote ?? obj.dst ?? obj.to ?? '').trim()
+          if (local && remote) return `${local}:${remote}`
+        }
+        return ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  if (mapping && typeof mapping === 'object') {
+    return Object.entries(mapping as Record<string, unknown>)
+      .map(([k, v]) => (k.trim() && typeof v === 'string' && v.trim() ? `${k.trim()}:${v.trim()}` : ''))
+      .filter(Boolean)
+      .join('\n')
+  }
+  return ''
 }
 
 // ==================== 1. 下载器配置弹窗 ====================
@@ -347,6 +365,7 @@ export function MediaServerModal({
 }) {
   const idPrefix = useId()
   const [draft, setDraft] = useState<MediaServerConf | null>(null)
+  const [mappingText, setMappingText] = useState('')
   const [baselineJson, setBaselineJson] = useState('')
   const [syncDeleteEnabled, setSyncDeleteEnabled] = useState(true)
   const [syncDeleteMode, setSyncDeleteMode] = useState<MediaServerSyncDeleteMode>('confirm')
@@ -372,8 +391,12 @@ export function MediaServerModal({
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.config = cloned.config || {}
+      const initMapping = formatPathMappingToText(
+        cloned.config?.path_mappings ?? cloned.path_mappings ?? cloned.config?.path_mapping ?? cloned.path_mapping,
+      )
       setDraft(cloned)
-      setBaselineJson(JSON.stringify(cloned))
+      setMappingText(initMapping)
+      setBaselineJson(JSON.stringify({ draft: cloned, mappingText: initMapping }))
       setSyncDeleteHydrated(false)
       setSyncDeleteDirty(false)
       setAutoBothConfirmed(false)
@@ -394,7 +417,9 @@ export function MediaServerModal({
   }, [open, typeKey, syncDeleteHydrated, syncDeleteDirty, syncDeleteQ.data])
 
   const isDirty = Boolean(
-    open && draft && ((baselineJson && JSON.stringify(draft) !== baselineJson) || syncDeleteDirty || plexRefreshDirty),
+    open &&
+      draft &&
+      ((baselineJson && JSON.stringify({ draft, mappingText }) !== baselineJson) || syncDeleteDirty || plexRefreshDirty),
   )
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
@@ -414,10 +439,20 @@ export function MediaServerModal({
       toast.warning('请先勾选确认「自动同步删 STRM 与云端」高危风险')
       return
     }
+    const parsedMappings = parsePathMappingLines(mappingText).map(([local_prefix, remote_prefix]) => ({
+      local_prefix,
+      remote_prefix,
+    }))
     const nextConfig: Record<string, any> = {
       ...draft.config,
       host: (draft.config?.host || '').trim(),
       play_host: (draft.config?.play_host || '').trim(),
+    }
+    delete nextConfig.path_mapping
+    if (parsedMappings.length > 0) {
+      nextConfig.path_mappings = parsedMappings
+    } else {
+      delete nextConfig.path_mappings
     }
     const extra: MediaServerSaveExtra = {}
     if (typeKey === 'emby' && syncDeleteDirty) {
@@ -432,14 +467,14 @@ export function MediaServerModal({
         extra.plexLocalRefresh = plexPartialRefresh
       }
     }
-    onSave(
-      {
-        ...draft,
-        name: draft.name.trim(),
-        config: nextConfig,
-      },
-      extra,
-    )
+    const nextRoot: MediaServerConf = {
+      ...draft,
+      name: draft.name.trim(),
+      config: nextConfig,
+    }
+    delete nextRoot.path_mappings
+    delete nextRoot.path_mapping
+    onSave(nextRoot, extra)
   }
 
   return (
@@ -556,6 +591,20 @@ export function MediaServerModal({
                 </div>
               </>
             )}
+            <div className="sm:col-span-2">
+              <Label htmlFor="ms-modal-mapping">路径映射（本地路径:媒体服路径，每行一条，可选）</Label>
+              <Textarea
+                id="ms-modal-mapping"
+                rows={2}
+                value={mappingText}
+                onChange={e => setMappingText(e.target.value)}
+                placeholder={'/video/media:/media\n/video_4/media:/media_4'}
+                className="font-mono text-xs"
+              />
+              <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                当 MoviePilot 与媒体服务器容器挂载路径不一致时填写，用于入库后的精准局部刷新。
+              </p>
+            </div>
           </div>
 
           <SettingSwitchTile

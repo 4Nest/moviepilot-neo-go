@@ -2311,4 +2311,61 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       '家庭专用推送',
     )
   })
+
+  it('MediaServerModal 支持回显与保存 config.path_mappings 路径映射并在卡片展示条数', async () => {
+    const { postSpy } = mockSettingsApi()
+    const origGet = vi.mocked(api.get).getMockImplementation()
+    vi.spyOn(api, 'get').mockImplementation((async (url: string, ...rest: any[]) => {
+      if (url === 'system/setting/MediaServers') {
+        return {
+          data: {
+            value: [
+              {
+                name: 'Emby2x',
+                type: 'emby',
+                enabled: true,
+                sync_libraries: ['all'],
+                config: {
+                  host: 'http://192.168.6.148:8096',
+                  apikey: '******',
+                  path_mappings: [{ local_prefix: '/video/media', remote_prefix: '/media' }],
+                },
+              },
+            ],
+          },
+        }
+      }
+      return origGet ? (origGet as any)(url, ...rest) : { data: { value: null } }
+    }) as any)
+    renderSettings('/settings?tab=system')
+
+    expect(await screen.findByText('Emby2x')).toBeTruthy()
+    expect(screen.getByText('1 条路径映射')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('Emby2x'))
+    expect(await screen.findByText('编辑媒体服务器 · Emby2x')).toBeTruthy()
+    const mappingInput = screen.getByLabelText(/路径映射/) as HTMLTextAreaElement
+    expect(mappingInput.value).toBe('/video/media:/media')
+
+    fireEvent.change(mappingInput, { target: { value: '/video/media:/media\n/video_4/media:/media_4' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/MediaServers',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'Emby2x',
+            type: 'emby',
+            config: expect.objectContaining({
+              path_mappings: [
+                { local_prefix: '/video/media', remote_prefix: '/media' },
+                { local_prefix: '/video_4/media', remote_prefix: '/media_4' },
+              ],
+            }),
+          }),
+        ]),
+      )
+    })
+  })
 })
