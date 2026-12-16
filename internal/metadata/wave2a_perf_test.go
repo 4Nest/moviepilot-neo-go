@@ -750,12 +750,14 @@ func TestWave2A_NegativeCacheWithDoubanWAFAndAmplificationLimit(t *testing.T) {
 }
 
 func TestWave2A_LRUEvictionAndConcurrentStressNoRace(t *testing.T) {
-	// 1. 验证基于 otter/v2 (W-TinyLFU) 的有界淘汰与热点保留（高频热点 A 应被保留，容量严格不超过上限）
+	// 1. 验证基于 otter/v2 (W-TinyLFU) 的有界淘汰与抗冷扫描能力：
+	// 先将 A 推进 probation 并通过再次命中晋升至 protected 区，随后一次性冷扫描 64 个冷键不得淘汰 A。
 	lru := newTTLLRUCache[int](16)
 	defer lru.close()
 	lru.set("A", 1, time.Hour)
+	lru.set("B", 2, time.Hour) // 推出 window -> probation
 	lru.cleanUp()
-	for i := 0; i < 16; i++ {
+	for i := 0; i < 4; i++ {
 		if v, ok := lru.get("A"); !ok || v != 1 {
 			t.Fatalf("期望命中热点键 A=1，实际 ok=%v v=%d", ok, v)
 		}

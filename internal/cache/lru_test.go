@@ -64,8 +64,10 @@ func TestTTLCache_WTinyLFUAndTTL(t *testing.T) {
 	defer c.Close()
 
 	c.Set("hot", 42, time.Hour)
+	c.Set("seed", 1, time.Hour) // 将 hot 从 window 推进 probation
 	c.CleanUp()
-	for i := 0; i < 16; i++ {
+	// 在 probation 中命中 hot，将其晋升至 W-TinyLFU protected 区
+	for i := 0; i < 4; i++ {
 		if v, ok := c.Get("hot"); !ok || v != 42 {
 			t.Fatalf("热点键读取失败: ok=%v v=%d", ok, v)
 		}
