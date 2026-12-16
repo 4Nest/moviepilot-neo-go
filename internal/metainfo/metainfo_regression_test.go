@@ -243,3 +243,67 @@ func TestAnimeBracketSpecialEpisodeRecognizedAsSeasonZero(t *testing.T) {
 	}
 }
 
+// TestCustomizationExtractedAfterOverlayReplacement 验证自定义占位符在 Stage 0 词替换之后提取：
+// 1. 识别词将主标题中的 ASSx2 替换为「简繁日内封」后，pm.Customization 正确提取「简繁日内封」；
+// 2. 识别词将副标题中的标签替换为自定义占位词后，同样正确提取；
+// 3. 屏蔽词删除原主标题中的占位词后，不再误提取已屏蔽的标记词。
+func TestCustomizationExtractedAfterOverlayReplacement(t *testing.T) {
+	eng := NewEngine(ParseOptions{
+		CustomIdentifiers: []string{
+			`(?i)(?=.*Nekomoe kissaten&LoliHouse)(.*)ASSx2(.*) => \1简繁日内封\2`,
+			`SUB_SPECIAL_TAG => 简繁外挂`,
+			`DEPRECATED_MARK`,
+		},
+		CustomizationMarkers: []string{
+			"简繁日内封",
+			"简繁外挂",
+			"DEPRECATED_MARK",
+		},
+	})
+
+	// 1. 主标题通过识别词替换注入「简繁日内封」
+	pm1, err := eng.Parse(
+		context.Background(),
+		"[Nekomoe kissaten&LoliHouse] Kusuriya no Hitorigoto - 58 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv",
+		"",
+		nil,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("Parse 主标题替换用例失败: %v", err)
+	}
+	if pm1.Customization != "简繁日内封" {
+		t.Fatalf("识别词注入标记词后期望 Customization=%q，实际=%q (ApplyWords=%v)", "简繁日内封", pm1.Customization, pm1.ApplyWords)
+	}
+
+	// 2. 副标题通过识别词替换注入「简繁外挂」
+	pm2, err := eng.Parse(
+		context.Background(),
+		"Kusuriya.no.Hitorigoto.S02E10.1080p.WEB-DL.mkv",
+		"药屋少女的呢喃 第10集 SUB_SPECIAL_TAG",
+		nil,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("Parse 副标题替换用例失败: %v", err)
+	}
+	if pm2.Customization != "简繁外挂" {
+		t.Fatalf("副标题识别词注入标记词后期望 Customization=%q，实际=%q", "简繁外挂", pm2.Customization)
+	}
+
+	// 3. 屏蔽词删除原主标题中的 DEPRECATED_MARK 后，不应再误提取
+	pm3, err := eng.Parse(
+		context.Background(),
+		"Inception.2010.1080p.BluRay.DEPRECATED_MARK.mkv",
+		"",
+		nil,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("Parse 屏蔽词用例失败: %v", err)
+	}
+	if pm3.Customization != "" {
+		t.Fatalf("屏蔽词移除标记词后期望 Customization 为空，实际=%q", pm3.Customization)
+	}
+}
+

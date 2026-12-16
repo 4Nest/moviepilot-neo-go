@@ -848,11 +848,11 @@ func parseWithCompiled(
 	// ---------------- 显式锚点最高优先级覆盖 ----------------
 	applyExplicitAnchor(&ev, pm, overlayRes.Anchor)
 
-	// 自定义占位符提取（使用预编译正 则，严禁热路径现场 regexp.Compile）
+	// 自定义占位符提取（基于 Stage 0 词替换后的主/副标题与预编译正则，与旧版 MoviePilot v2「先词替换、再提 customization」一致）
 	if len(compiled.markers) > 0 {
-		custText := rawTitle
-		if rawSub != "" {
-			custText = rawTitle + " " + rawSub
+		custText := overlayRes.PreparedText
+		if preparedSub != "" {
+			custText = overlayRes.PreparedText + " " + preparedSub
 		}
 		pm.Customization = matchCompiledCustomization(custText, compiled.markers)
 	}
