@@ -32,6 +32,7 @@ import { MediaCard } from '@/features/discover/MediaCard'
 import { QrCodeSvg, encodeQrMatrix } from '@/features/profile/QrCodeSvg'
 import { applyNodeRuntimePolicy, readNodeRuntimePolicy } from '@/features/workflows/workflowAdapter'
 import SitesPage from '@/features/sites/SitesPage'
+import { clearSiteFaviconCache } from '@/features/sites/siteHelpers'
 import PluginsPage from '@/features/plugins/PluginsPage'
 import FilesPage from '@/features/files/FilesPage'
 import { ReorganizeDialog } from '@/features/files/ReorganizeDialog'
@@ -255,6 +256,8 @@ function mockSettingsApi() {
 
 afterEach(() => {
   cleanup()
+  localStorage.clear()
+  clearSiteFaviconCache()
   vi.restoreAllMocks()
 })
 
@@ -2312,42 +2315,56 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     )
   })
 
-  it('MediaServerModal 支持回显与保存 config.path_mappings 路径映射并在卡片展示条数', async () => {
+  it('MediaServerModal 支持回显与保存 config.path_mappings（含空数组回退 legacy 语法、非法行拦截与清空删除）', async () => {
     const { postSpy } = mockSettingsApi()
+    const errSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
     const origGet = vi.mocked(api.get).getMockImplementation()
+    let storedServers: any[] = [
+      {
+        name: 'Emby2x',
+        type: 'emby',
+        enabled: true,
+        sync_libraries: ['all'],
+        path_mapping: '/video/media => /media; C:\\video_4 -> /media_4',
+        config: {
+          host: 'http://192.168.6.148:8096',
+          apikey: '******',
+          path_mappings: [],
+        },
+      },
+    ]
+    postSpy.mockImplementation((async (url: string, body?: any) => {
+      if (url === 'system/setting/MediaServers' && Array.isArray(body)) {
+        storedServers = body
+      }
+      return { success: true }
+    }) as any)
     vi.spyOn(api, 'get').mockImplementation((async (url: string, ...rest: any[]) => {
       if (url === 'system/setting/MediaServers') {
-        return {
-          data: {
-            value: [
-              {
-                name: 'Emby2x',
-                type: 'emby',
-                enabled: true,
-                sync_libraries: ['all'],
-                config: {
-                  host: 'http://192.168.6.148:8096',
-                  apikey: '******',
-                  path_mappings: [{ local_prefix: '/video/media', remote_prefix: '/media' }],
-                },
-              },
-            ],
-          },
-        }
+        return { data: { value: storedServers } }
       }
       return origGet ? (origGet as any)(url, ...rest) : { data: { value: null } }
     }) as any)
     renderSettings('/settings?tab=system')
 
+    // config.path_mappings 为空数组时，自动回退读取根级 path_mapping 并展示 2 条路径映射
     expect(await screen.findByText('Emby2x')).toBeTruthy()
-    expect(screen.getByText('1 条路径映射')).toBeTruthy()
+    expect(screen.getByText('2 条路径映射')).toBeTruthy()
 
     fireEvent.click(screen.getByText('Emby2x'))
     expect(await screen.findByText('编辑媒体服务器 · Emby2x')).toBeTruthy()
     const mappingInput = screen.getByLabelText(/路径映射/) as HTMLTextAreaElement
-    expect(mappingInput.value).toBe('/video/media:/media')
+    expect(mappingInput.className).toContain('mp-privacy')
+    expect(mappingInput.value).toBe('/video/media:/media\nC:\\video_4:/media_4')
 
-    fireEvent.change(mappingInput, { target: { value: '/video/media:/media\n/video_4/media:/media_4' } })
+    // 输入非法格式行：拦截保存并提示 toast.error（严禁静默丢弃）
+    fireEvent.change(mappingInput, { target: { value: '/video/media_without_sep' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('路径映射格式无效'))
+    expect(postSpy).not.toHaveBeenCalled()
+
+    // 修正合法映射并保存：保留 sync_libraries，按标准对象数组落盘并移除遗留根级字段
+    fireEvent.change(mappingInput, { target: { value: '/video/media:/media\n/video_4/media => /media_4' } })
     fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
 
     await waitFor(() => {
@@ -2357,6 +2374,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
           expect.objectContaining({
             name: 'Emby2x',
             type: 'emby',
+            sync_libraries: ['all'],
             config: expect.objectContaining({
               path_mappings: [
                 { local_prefix: '/video/media', remote_prefix: '/media' },
@@ -2367,5 +2385,18 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
         ]),
       )
     })
+    expect(storedServers[0].path_mapping).toBeUndefined()
+    expect(storedServers[0].path_mappings).toBeUndefined()
+
+    // 再次打开弹窗清空路径映射并保存，验证 config.path_mappings 被彻底移除而非残留旧映射
+    fireEvent.click(screen.getByText('Emby2x'))
+    const mappingInput2 = (await screen.findByLabelText(/路径映射/)) as HTMLTextAreaElement
+    fireEvent.change(mappingInput2, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(storedServers[0].config?.path_mappings).toBeUndefined()
+    errSpy.mockRestore()
   })
 })

@@ -2155,4 +2155,29 @@ func TestRunTransferJob_NeverAutoRetriesFailedTransfer(t *testing.T) {
 	}
 }
 
+func TestParseMediaServerPathMappingsEdgeCases(t *testing.T) {
+	// 1. 忽略含 nil / 非字符串元素的元组，严禁生成 "<nil>" 前缀
+	got := parseMediaServerPathMappings([]any{
+		[]any{"/video/media", nil},
+		[]any{nil, "/media"},
+		[]any{123, "/media"},
+		[]any{"/video/media", "/media"},
+	})
+	if len(got) != 1 || got[0].LocalPrefix != "/video/media" || got[0].RemotePrefix != "/media" {
+		t.Fatalf("元组解析应忽略非字符串元素，实际=%+v", got)
+	}
+
+	// 2. 支持 => / -> / ; 与 Windows 盘符路径（不误切 C:\ 盘符冒号），且拒绝裸盘符路径
+	gotStr := parseMediaServerPathMappings(`C:\video:/media; /a => /b; /c -> /d; C:\only_local`)
+	if len(gotStr) != 3 {
+		t.Fatalf("字符串路径映射解析数量异常: got=%+v", gotStr)
+	}
+	if gotStr[0].LocalPrefix != `C:\video` || gotStr[0].RemotePrefix != "/media" {
+		t.Fatalf("Windows 盘符路径解析异常: got=%+v", gotStr[0])
+	}
+	if gotStr[1].LocalPrefix != "/a" || gotStr[1].RemotePrefix != "/b" || gotStr[2].LocalPrefix != "/c" || gotStr[2].RemotePrefix != "/d" {
+		t.Fatalf("=> / -> 映射解析异常: got=%+v", gotStr)
+	}
+}
+
 
