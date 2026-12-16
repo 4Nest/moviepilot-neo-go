@@ -142,20 +142,27 @@ type episodeGroupSeasonView struct {
 	Episodes     []tmdbSeasonEpisodeView `json:"episodes"`
 }
 
-func (s *Server) buildTMDBDirectClient(ctx context.Context) (*metadata.TMDBClient, string, string, string) {
+func (s *Server) resolveTMDBDirectConfig(ctx context.Context) (apiKey, baseURL, imgBaseURL, bgBaseURL string) {
 	if s.deps.Config == nil {
-		return nil, "", "", ""
+		return "", "", "", ""
 	}
-	apiKey := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_KEY", ""))
+	apiKey = strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_KEY", ""))
 	if apiKey == "" {
-		return nil, "", "", ""
+		return "", "", "", ""
 	}
 	apiDomain := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_DOMAIN", "api.themoviedb.org"))
 	imgDomain := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_IMAGE_DOMAIN", "image.tmdb.org"))
-	baseURL := normalizeDomainToBaseURL(apiDomain, "/3")
-	imgBaseURL := normalizeDomainToBaseURL(imgDomain, "/t/p/w500")
-	bgBaseURL := normalizeDomainToBaseURL(imgDomain, "/t/p/original")
+	baseURL = normalizeDomainToBaseURL(apiDomain, "/3")
+	imgBaseURL = normalizeDomainToBaseURL(imgDomain, "/t/p/w500")
+	bgBaseURL = normalizeDomainToBaseURL(imgDomain, "/t/p/original")
+	return apiKey, baseURL, imgBaseURL, bgBaseURL
+}
 
+func (s *Server) buildTMDBDirectClient(ctx context.Context) (*metadata.TMDBClient, string, string, string) {
+	apiKey, baseURL, imgBaseURL, bgBaseURL := s.resolveTMDBDirectConfig(ctx)
+	if apiKey == "" {
+		return nil, "", "", ""
+	}
 	httpCli := s.newConfiguredHTTPClient(ctx, 15*time.Second, true)
 	cli := metadata.NewTMDBClient(metadata.TMDBConfig{
 		APIKeyOrToken:   apiKey,
@@ -259,10 +266,13 @@ func (s *Server) handleTMDBSeasonEpisodes(w http.ResponseWriter, r *http.Request
 
 	// 特别篇 (Season 0) 且未指定剧集组时，Aggregator.Scrape 会默认回退 Season 1，优先直调 TMDBClient.GetSeasonCalendar
 	if seasonNum == 0 && epGroup == "" {
-		if directCli, _, _, _ := s.buildTMDBDirectClient(ctx); directCli != nil && directCli.IsConfigured() {
-			if sc, serr := directCli.GetSeasonCalendar(ctx, tmdbID, 0); serr == nil && sc != nil {
-				for _, ep := range sc.Episodes {
-					episodes = append(episodes, airInfoToEpisodeView(ep))
+		if directCli, _, _, _ := s.buildTMDBDirectClient(ctx); directCli != nil {
+			defer directCli.Close()
+			if directCli.IsConfigured() {
+				if sc, serr := directCli.GetSeasonCalendar(ctx, tmdbID, 0); serr == nil && sc != nil {
+					for _, ep := range sc.Episodes {
+						episodes = append(episodes, airInfoToEpisodeView(ep))
+					}
 				}
 			}
 		}
@@ -436,7 +446,7 @@ func buildEpisodeGroupSeasonsFromScrape(res *metadata.ScrapeResult) []episodeGro
 }
 
 func (s *Server) fetchTMDBEpisodeGroupDirect(ctx context.Context, groupID string) ([]episodeGroupSeasonView, error) {
-	_, apiKey, baseURL, imgBaseURL := s.buildTMDBDirectClient(ctx)
+	apiKey, baseURL, imgBaseURL, _ := s.resolveTMDBDirectConfig(ctx)
 	if apiKey == "" || baseURL == "" {
 		return nil, errors.New("TMDB 未配置")
 	}
@@ -2715,9 +2725,30 @@ func (s *Server) handleSystemModuleTest(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleSystemCacheStats(w http.ResponseWriter, _ *http.Request) {
+	var buckets []cache.BucketStats
 	var st cache.Stats
-	if s.deps.Cache != nil {
+	coreFromRegistry := false
+	if s.deps.CacheRegistry != nil {
+		buckets = s.deps.CacheRegistry.Snapshot()
+		for _, b := range buckets {
+			if b.Name == "core" {
+				st = cache.Stats{
+					Hits:      b.Hits,
+					Misses:    b.Misses,
+					Evictions: b.Evictions,
+					Size:      b.Size,
+					Capacity:  int(b.Capacity),
+				}
+				coreFromRegistry = true
+				break
+			}
+		}
+	}
+	if !coreFromRegistry && s.deps.Cache != nil {
 		st = s.deps.Cache.Stats()
+	}
+	if buckets == nil {
+		buckets = []cache.BucketStats{}
 	}
 	hitRate := 0.0
 	if total := st.Hits + st.Misses; total > 0 {
@@ -2734,6 +2765,7 @@ func (s *Server) handleSystemCacheStats(w http.ResponseWriter, _ *http.Request) 
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data: map[string]any{
+			"engine":            "otter/v2 (W-TinyLFU)",
 			"hits":              st.Hits,
 			"misses":            st.Misses,
 			"evictions":         st.Evictions,
@@ -2743,12 +2775,15 @@ func (s *Server) handleSystemCacheStats(w http.ResponseWriter, _ *http.Request) 
 			"last_search_count": lastSearchCount,
 			"calendar_cached":   subCalActive,
 			"calendar_count":    subCalCount,
+			"buckets":           buckets,
 			"prefixes": []map[string]string{
 				{"id": "all", "label": "全部缓存", "prefix": ""},
 				{"id": "recognize", "label": "识别与海报缓存", "prefix": "recog:"},
 				{"id": "search", "label": "搜索缓存", "prefix": "search:"},
 				{"id": "calendar", "label": "日历与剧集组分季缓存", "prefix": "cal:"},
 				{"id": "site_icon", "label": "站点图标缓存", "prefix": "site_icon:"},
+				{"id": "mediaproxy", "label": "Neo-Warp 302 与边缘缓存", "prefix": "mediaproxy:"},
+				{"id": "cloud115", "label": "115 上传哈希缓存", "prefix": "cloud115:"},
 			},
 		},
 	})
@@ -2798,14 +2833,19 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 	norm := strings.ToLower(prefix)
 	switch norm {
 	case "", "all", "*":
+		if s.deps.CacheRegistry != nil {
+			removed += s.deps.CacheRegistry.ClearAll()
+		}
 		if s.deps.Cache != nil {
-			removed += s.deps.Cache.Stats().Size
-			s.deps.Cache.Clear()
+			if rem := s.deps.Cache.Stats().Size; rem > 0 {
+				removed += rem
+				s.deps.Cache.Clear()
+			}
 		}
 		if s.deps.Metadata != nil {
 			s.deps.Metadata.ClearRecognizeCache()
 		}
-		s.invalidateSubscribeCalendarCache()
+		removed += s.invalidateSubscribeCalendarCache()
 		removed += s.clearLastSearch()
 		prefix = "all"
 
@@ -2813,13 +2853,7 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 		if s.deps.Cache != nil {
 			removed += s.deps.Cache.DeleteByPrefix("cal:")
 		}
-		s.subCalMu.RLock()
-		hadCal := len(s.subCalItems)
-		s.subCalMu.RUnlock()
-		s.invalidateSubscribeCalendarCache()
-		if hadCal > 0 {
-			removed += hadCal
-		}
+		removed += s.invalidateSubscribeCalendarCache()
 
 	case "search", "search:":
 		if s.deps.Cache != nil {
@@ -2827,11 +2861,14 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 		}
 		removed += s.clearLastSearch()
 
-	case "recognize", "recog", "recog:", "tmdb":
+	case "recognize", "recog", "recog:", "tmdb", "metadata", "metadata:":
 		if s.deps.Cache != nil {
 			for _, p := range []string{"recog:", "dl_recog:", "dl_poster:", "tmdb:"} {
 				removed += s.deps.Cache.DeleteByPrefix(p)
 			}
+		}
+		if s.deps.CacheRegistry != nil {
+			removed += s.deps.CacheRegistry.ClearByPrefix("metadata:")
 		}
 		if s.deps.Metadata != nil {
 			s.deps.Metadata.ClearRecognizeCache()
@@ -2842,7 +2879,24 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 			removed += s.deps.Cache.DeleteByPrefix("site_icon:")
 		}
 
+	case "mediaproxy", "mediaproxy:", "neowarp":
+		if s.deps.CacheRegistry != nil {
+			removed += s.deps.CacheRegistry.ClearByPrefix("mediaproxy:")
+		}
+
+	case "cloud115", "cloud115:":
+		if s.deps.CacheRegistry != nil {
+			removed += s.deps.CacheRegistry.ClearByPrefix("cloud115:")
+		}
+
 	default:
+		if s.deps.CacheRegistry != nil {
+			if n, ok := s.deps.CacheRegistry.ClearByName(norm); ok {
+				removed += n
+			} else if strings.HasPrefix(norm, "metadata:") || strings.HasPrefix(norm, "mediaproxy:") || strings.HasPrefix(norm, "cloud115:") {
+				removed += s.deps.CacheRegistry.ClearByPrefix(norm)
+			}
+		}
 		if s.deps.Cache != nil {
 			removed += s.deps.Cache.DeleteByPrefix(prefix)
 		}

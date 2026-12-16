@@ -1,13 +1,13 @@
 package metadata
 
 import (
-	"container/list"
 	"context"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -108,125 +108,125 @@ func (g *singleflightGroup[T]) awaitCall(ctx context.Context, key string, call *
 	}
 }
 
-type ttlLRUEntry[V any] struct {
-	key       string
-	val       V
-	expiresAt time.Time
-}
-
-// ttlLRUCache 提供线程安全的有界 LRU + TTL 内存缓存，容量满时先淘汰已过期项再按最久未使用顺序淘汰。
+// ttlLRUCache 复用 L1 internal/cache（otter/v2 自适应 W-TinyLFU + 单键 TTL + 自动过期清扫）。
 type ttlLRUCache[V any] struct {
-	mu       sync.Mutex
-	capacity int
-	ll       *list.List
-	items    map[string]*list.Element
+	inner *cache.TTLCache[string, V]
 }
 
 func newTTLLRUCache[V any](capacity int) *ttlLRUCache[V] {
-	if capacity < 1 {
-		capacity = 256
-	}
 	return &ttlLRUCache[V]{
-		capacity: capacity,
-		ll:       list.New(),
-		items:    make(map[string]*list.Element, min(capacity, 256)),
+		inner: cache.NewTTLCache[string, V](capacity),
 	}
 }
 
 func (c *ttlLRUCache[V]) get(key string) (V, bool) {
 	var zero V
-	if c == nil || key == "" {
+	if c == nil || c.inner == nil || key == "" {
 		return zero, false
 	}
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.items == nil {
-		return zero, false
-	}
-	elem, ok := c.items[key]
-	if !ok {
-		return zero, false
-	}
-	ent := elem.Value.(*ttlLRUEntry[V])
-	if !ent.expiresAt.IsZero() && now.After(ent.expiresAt) {
-		c.ll.Remove(elem)
-		delete(c.items, key)
-		return zero, false
-	}
-	c.ll.MoveToFront(elem)
-	return ent.val, true
+	return c.inner.Get(key)
 }
 
 func (c *ttlLRUCache[V]) set(key string, val V, ttl time.Duration) {
-	if c == nil || key == "" || ttl <= 0 {
+	if c == nil || c.inner == nil || key == "" || ttl <= 0 {
 		return
 	}
-	now := time.Now()
-	exp := now.Add(ttl)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ll == nil {
-		c.ll = list.New()
-	}
-	if c.items == nil {
-		c.items = make(map[string]*list.Element, min(c.capacity, 256))
-	}
-	if elem, ok := c.items[key]; ok {
-		ent := elem.Value.(*ttlLRUEntry[V])
-		ent.val = val
-		ent.expiresAt = exp
-		c.ll.MoveToFront(elem)
-		return
-	}
-	// 容量满时优先清理尾部已过期条目，仍满则淘汰最久未使用条目
-	for c.ll.Len() >= c.capacity {
-		back := c.ll.Back()
-		if back == nil {
-			break
-		}
-		oldEnt := back.Value.(*ttlLRUEntry[V])
-		c.ll.Remove(back)
-		delete(c.items, oldEnt.key)
-	}
-	// 顺便清理 1 条尾部过期项防冷键占坑
-	if back := c.ll.Back(); back != nil {
-		if oldEnt := back.Value.(*ttlLRUEntry[V]); !oldEnt.expiresAt.IsZero() && now.After(oldEnt.expiresAt) {
-			c.ll.Remove(back)
-			delete(c.items, oldEnt.key)
-		}
-	}
-	elem := c.ll.PushFront(&ttlLRUEntry[V]{
-		key:       key,
-		val:       val,
-		expiresAt: exp,
-	})
-	c.items[key] = elem
+	c.inner.Set(key, val, ttl)
 }
 
-func (c *ttlLRUCache[V]) clear() {
-	if c == nil {
+func (c *ttlLRUCache[V]) clear() int {
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.Clear()
+}
+
+func (c *ttlLRUCache[V]) cleanUp() {
+	if c == nil || c.inner == nil {
 		return
 	}
-	c.mu.Lock()
-	if c.ll != nil {
-		c.ll.Init()
-	}
-	if c.items != nil {
-		clear(c.items)
-	}
-	c.mu.Unlock()
+	c.inner.CleanUp()
 }
 
 func (c *ttlLRUCache[V]) len() int {
-	if c == nil {
+	if c == nil || c.inner == nil {
 		return 0
 	}
-	c.mu.Lock()
-	n := len(c.items)
-	c.mu.Unlock()
-	return n
+	return c.inner.Len()
+}
+
+func (c *ttlLRUCache[V]) stats() cache.Stats {
+	if c == nil || c.inner == nil {
+		return cache.Stats{}
+	}
+	return c.inner.Stats()
+}
+
+func (c *ttlLRUCache[V]) close() {
+	if c == nil || c.inner == nil {
+		return
+	}
+	c.inner.Close()
+}
+
+func (c *ttlLRUCache[V]) asBucket(name, label string) cache.Bucket {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return c.inner.AsBucket(name, label)
+}
+
+func aggregateCountBucket(name, label string, parts ...cache.Bucket) cache.Bucket {
+	return &cache.FuncBucket{
+		BucketName:  name,
+		BucketLabel: label,
+		StatsFn: func() cache.BucketStats {
+			var size int
+			var capacity, hits, misses, evictions int64
+			for _, p := range parts {
+				if p == nil {
+					continue
+				}
+				st := p.BucketStats()
+				size += st.Size
+				capacity += st.Capacity
+				hits += st.Hits
+				misses += st.Misses
+				evictions += st.Evictions
+			}
+			hitRate := 0.0
+			if total := hits + misses; total > 0 {
+				hitRate = float64(hits) / float64(total)
+			}
+			return cache.BucketStats{
+				Name:      name,
+				Label:     label,
+				Backend:   cache.BackendOtterWTinyLFU,
+				Size:      size,
+				Capacity:  capacity,
+				Hits:      hits,
+				Misses:    misses,
+				Evictions: evictions,
+				HitRate:   hitRate,
+			}
+		},
+		CleanUpFn: func() {
+			for _, p := range parts {
+				if p != nil {
+					p.CleanUp()
+				}
+			}
+		},
+		ClearFn: func() int {
+			removed := 0
+			for _, p := range parts {
+				if p != nil {
+					removed += p.Clear()
+				}
+			}
+			return removed
+		},
+	}
 }
 
 var heavyExtraKeys = []string{

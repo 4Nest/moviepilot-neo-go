@@ -105,6 +105,22 @@ func (d *DB) GetConfig(ctx context.Context, key string) (any, bool, error) {
 	return cloneConfigValue(val), true, nil
 }
 
+// GetConfigRaw 直接读取 systemconfig 中指定键的原始字符串列（绕过 any/float64 二次编解码，保证 64 位整数无损反序列化）。
+func (d *DB) GetConfigRaw(ctx context.Context, key string) (string, bool, error) {
+	var raw sql.NullString
+	err := d.QueryRow(ctx, `SELECT value FROM systemconfig WHERE key = ? ORDER BY id DESC LIMIT 1`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !raw.Valid {
+		return "", false, nil
+	}
+	return raw.String, true, nil
+}
+
 // SetConfig 写入或更新 systemconfig 中指定键（按 key 原子 upsert，兼容无 UNIQUE 约束的存量表）。
 func (d *DB) SetConfig(ctx context.Context, key string, value any) error {
 	encoded, err := encodeJSONValue(value)

@@ -1,5 +1,5 @@
 // Package mediaproxy 实现 MoviePilot-Neo-Go 内置 Neo-Warp Emby/Jellyfin 极致秒开 302 反代引擎。
-// 硬边界：仅支持 Emby 与 Jellyfin，严禁支持 Plex 反代；本包位于 L2，仅依赖 L0 internal/domain 窄接口。
+// 硬边界：仅支持 Emby 与 Jellyfin，严禁支持 Plex 反代；本包位于 L2，仅依赖 L0/L1 窄接口。
 package mediaproxy
 
 import (
@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -308,13 +309,13 @@ func (c *Config) validateAndApplyDefaults() (*url.URL, []*net.IPNet, error) {
 		c.ImageCacheTTL = 24 * time.Hour
 	}
 	if c.ImageCacheMaxBytes <= 0 {
-		c.ImageCacheMaxBytes = 128 * 1024 * 1024
+		c.ImageCacheMaxBytes = cache.EffectiveMemoryBudget(128*1024*1024, 0.125, 16*1024*1024)
 	}
 	if c.SubtitleCacheTTL <= 0 {
 		c.SubtitleCacheTTL = 2 * time.Hour
 	}
 	if c.SubtitleCacheMaxBytes <= 0 {
-		c.SubtitleCacheMaxBytes = 32 * 1024 * 1024
+		c.SubtitleCacheMaxBytes = cache.EffectiveMemoryBudget(32*1024*1024, 0.042, 4*1024*1024)
 	}
 	c.ExternalPlayerURL = strings.TrimSpace(c.ExternalPlayerURL)
 	if err := ValidateExternalPlayerURL(c.ExternalPlayerURL); err != nil {

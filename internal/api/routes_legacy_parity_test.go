@@ -300,6 +300,9 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 	bus := eventbus.New(64)
 	defer bus.Close()
 	lru := cache.NewShardedLRU(256, 4)
+	defer lru.Close()
+	cacheReg := cache.NewRegistry()
+	cacheReg.Register(lru.AsBucket("core", "通用业务缓存"))
 	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
 	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
 		t.Fatal(err)
@@ -313,6 +316,8 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		HTTPClient:      tmdbSrv.Client(),
 	})
 	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{TMDB: tmdbCli})
+	defer metaAgg.Close()
+	defer metaAgg.RegisterCaches(cacheReg)()
 	lexEngine := metainfo.NewEngine(metainfo.ParseOptions{})
 	mediaChain := chain.NewMediaChain(lexEngine, chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli))
 
@@ -337,6 +342,7 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		DB:            database,
 		Logs:          logMgr,
 		Cache:         lru,
+		CacheRegistry: cacheReg,
 		Bus:           bus,
 		Auth:          authSvc,
 		Recognizer:    lexEngine,
@@ -755,15 +761,49 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			}
 		}
 
-		// 5c. Cache stats & prefix clear
+		// 5c. Cache stats & prefix clear（覆盖 core / metadata / mediaproxy / cloud115 / 大小写前缀 / ClearRuntimeCaches）
+		uploadCache := api.NewDBUploadCacheStore(ctx, database, nil)
+		_ = uploadCache.Set("hash_http_1", []byte(`{"sha1":"h1"}`), time.Hour)
+		_ = uploadCache.Set("resume_http_active", []byte(`{"upload_id":"u-live","pick_code":"pc-live"}`), time.Hour)
+		unregUpload := cacheReg.Register(uploadCache.AsBucket("cloud115:upload", "115 上传哈希与续传缓存"))
+		defer unregUpload()
+
+		fakeEdge := cache.NewWeightedCache[string, []byte](4096, func(k string, v []byte) uint32 {
+			return cache.ClampWeight(int64(len(k) + len(v)))
+		})
+		defer fakeEdge.Close()
+		fakeEdge.Set("img:1", make([]byte, 256), time.Hour)
+		unregEdge := cacheReg.Register(fakeEdge.AsBucket("mediaproxy:images", "Neo-Warp 图片边缘缓存"))
+		defer unregEdge()
+
 		lru.Set("recog:item1", "v1", time.Minute)
 		lru.Set("recog:item2", "v2", time.Minute)
 		lru.Set("cal:keep", "v3", time.Minute)
 		_, _ = lru.Get("recog:item1")
 
 		resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/system/cache/stats", adminTok, nil)
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"hits":`) || !strings.Contains(string(body), `"size":`) {
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"hits":`) || !strings.Contains(string(body), `"size":`) || !strings.Contains(string(body), `"otter/v2`) || !strings.Contains(string(body), `"metadata:tmdb"`) || !strings.Contains(string(body), `"mediaproxy:images"`) || !strings.Contains(string(body), `"cloud115:upload"`) {
 			t.Fatalf("GET /system/cache/stats 异常: status=%d body=%s", resp.StatusCode, string(body))
+		}
+
+		// 大小写混合的 bucket 名与 mediaproxy 分区清理
+		resp, body = doAuthedJSON(t, http.MethodDelete, ts.URL+"/api/v1/system/cache/clear?prefix=Cloud115:upload", adminTok, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"success":true`) {
+			t.Fatalf("DELETE /system/cache/clear?prefix=Cloud115:upload 失败: status=%d body=%s", resp.StatusCode, string(body))
+		}
+		if _, hit := uploadCache.Get("hash_http_1"); hit {
+			t.Fatalf("Cloud115:upload 大小写混合清理未清掉 hash_http_1")
+		}
+		if _, hit := uploadCache.Get("resume_http_active"); !hit {
+			t.Fatalf("清理 cloud115:upload 不得误删活跃 resume_http_active")
+		}
+
+		resp, body = doAuthedJSON(t, http.MethodDelete, ts.URL+"/api/v1/system/cache/clear?prefix=mediaproxy", adminTok, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"success":true`) {
+			t.Fatalf("DELETE /system/cache/clear?prefix=mediaproxy 失败: status=%d body=%s", resp.StatusCode, string(body))
+		}
+		if _, hit := fakeEdge.Get("img:1"); hit {
+			t.Fatalf("mediaproxy 清理未清掉 mediaproxy:images")
 		}
 
 		resp, body = doAuthedJSON(t, http.MethodDelete, ts.URL+"/api/v1/system/cache/clear?prefix=recog:", adminTok, nil)
@@ -783,6 +823,18 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		}
 		if _, hit := lru.Get("cal:keep"); hit {
 			t.Fatalf("全量清空缓存后 cal:keep 仍存在")
+		}
+		if _, hit := uploadCache.Get("resume_http_active"); !hit {
+			t.Fatalf("全量清空缓存不得误删活跃 resume_http_active")
+		}
+
+		// ClearRuntimeCaches（Telegram /clear_cache 入口）应联动清空 CacheRegistry
+		fakeEdge.Set("img:tg", make([]byte, 128), time.Hour)
+		if cleared := srv.ClearRuntimeCaches(); cleared < 1 {
+			t.Fatalf("ClearRuntimeCaches 应清理 mediaproxy:images，实际 cleared=%d", cleared)
+		}
+		if _, hit := fakeEdge.Get("img:tg"); hit {
+			t.Fatalf("ClearRuntimeCaches 后 mediaproxy:images 未清空")
 		}
 	})
 

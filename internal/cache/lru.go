@@ -1,17 +1,20 @@
-// Package cache 提供线程安全的分片 LRU 内存缓存（支持 TTL 与前缀批量失效），
-// 属于 L1 基础设施层，仅依赖标准库与 L0。
+// Package cache 提供基于 otter/v2（自适应 W-TinyLFU）的进程内内存缓存底座、
+// 泛型 TTL/按字节加权缓存与统一观测注册表，属于 L1 基础设施层，仅依赖标准库与第三方纯 Go 缓存库。
 package cache
 
 import (
-	"container/list"
-	"hash/fnv"
+	"math"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/maypok86/otter/v2"
+	"github.com/maypok86/otter/v2/stats"
 )
 
-// Store 定义统一缓存契约（便于后续平滑接入 Redis 等可选后端）。
+// NeverExpire 表示永不过期的缓存 TTL（otter/v2 文档约定的最大时长哨兵值）。
+const NeverExpire = time.Duration(math.MaxInt64)
+
+// Store 定义统一缓存契约（兼容历史调用与前缀批量失效）。
 type Store interface {
 	Get(key string) (any, bool)
 	Set(key string, val any, ttl time.Duration)
@@ -21,7 +24,7 @@ type Store interface {
 	Stats() Stats
 }
 
-// Stats 汇总缓存命中与容量统计。
+// Stats 汇总缓存命中、淘汰与容量统计。
 type Stats struct {
 	Hits      int64 `json:"hits"`
 	Misses    int64 `json:"misses"`
@@ -30,188 +33,156 @@ type Stats struct {
 	Capacity  int   `json:"capacity"`
 }
 
-type cacheEntry struct {
-	key       string
-	value     any
-	expiresAt time.Time // 零值表示永不过期
+type ttlValue[V any] struct {
+	val V
+	ttl time.Duration
 }
 
-type shard struct {
-	mu       sync.Mutex
-	capacity int
-	ll       *list.List
-	items    map[string]*list.Element
-}
-
-func newShard(capacity int) *shard {
-	if capacity < 1 {
-		capacity = 1
+func resolveExpiryDuration(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return NeverExpire
 	}
-	return &shard{
-		capacity: capacity,
-		ll:       list.New(),
-		items:    make(map[string]*list.Element, capacity),
-	}
+	return ttl
 }
 
-// ShardedLRU 实现高并发分片 LRU 内存缓存。
+// ShardedLRU 基于 otter/v2（W-TinyLFU）提供线程安全、支持单键 TTL 与前缀批量失效的内存缓存。
+// 保留原类型名与构造函数签名以保持全仓向后兼容。
 type ShardedLRU struct {
-	shards    []*shard
-	shardMask uint32
-	capacity  int
-
-	hits      atomic.Int64
-	misses    atomic.Int64
-	evictions atomic.Int64
+	inner *otter.Cache[string, ttlValue[any]]
 }
 
-// NewShardedLRU 创建分片数为 shardCount（自动圆整为 2 的幂）的 LRU 缓存。
-func NewShardedLRU(totalCapacity int, shardCount int) *ShardedLRU {
+// NewShardedLRU 创建容量上限为 totalCapacity 的高性能内存缓存（底层由 otter/v2 管理并发分桶与 W-TinyLFU 淘汰）。
+func NewShardedLRU(totalCapacity int, _ int) *ShardedLRU {
 	if totalCapacity < 16 {
 		totalCapacity = 256
 	}
-	if shardCount < 1 {
-		shardCount = 16
+	initCap := totalCapacity
+	if initCap > 128 {
+		initCap = 128
 	}
-	// 圆整到 2 的幂以使用位掩码取模
-	n := 1
-	for n < shardCount {
-		n <<= 1
-	}
-	if n > totalCapacity {
-		n = 1
-		for (n << 1) <= totalCapacity {
-			n <<= 1
-		}
-	}
-	perShard := (totalCapacity + n - 1) / n
-	shards := make([]*shard, n)
-	for i := 0; i < n; i++ {
-		shards[i] = newShard(perShard)
-	}
+	c := otter.Must(&otter.Options[string, ttlValue[any]]{
+		MaximumSize:     totalCapacity,
+		InitialCapacity: initCap,
+		StatsRecorder:   stats.NewCounter(),
+		ExpiryCalculator: otter.ExpiryWritingFunc(func(e otter.Entry[string, ttlValue[any]]) time.Duration {
+			return resolveExpiryDuration(e.Value.ttl)
+		}),
+	})
 	return &ShardedLRU{
-		shards:    shards,
-		shardMask: uint32(n - 1),
-		capacity:  perShard * n,
+		inner: c,
 	}
 }
 
-func (c *ShardedLRU) shardFor(key string) *shard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return c.shards[h.Sum32()&c.shardMask]
-}
-
-// Get 读取未过期的缓存值，命中时刷新 LRU 位置。
+// Get 读取未过期的缓存值。
 func (c *ShardedLRU) Get(key string) (any, bool) {
-	s := c.shardFor(key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	elem, ok := s.items[key]
+	if c == nil || c.inner == nil {
+		return nil, false
+	}
+	ent, ok := c.inner.GetIfPresent(key)
 	if !ok {
-		c.misses.Add(1)
 		return nil, false
 	}
-	entry := elem.Value.(*cacheEntry)
-	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
-		s.ll.Remove(elem)
-		delete(s.items, key)
-		c.misses.Add(1)
-		return nil, false
-	}
-	s.ll.MoveToFront(elem)
-	c.hits.Add(1)
-	return entry.value, true
+	return ent.val, true
 }
 
 // Set 写入缓存项；ttl <= 0 表示永不过期。
 func (c *ShardedLRU) Set(key string, val any, ttl time.Duration) {
-	s := c.shardFor(key)
-	var exp time.Time
-	if ttl > 0 {
-		exp = time.Now().Add(ttl)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if elem, ok := s.items[key]; ok {
-		entry := elem.Value.(*cacheEntry)
-		entry.value = val
-		entry.expiresAt = exp
-		s.ll.MoveToFront(elem)
+	if c == nil || c.inner == nil {
 		return
 	}
-
-	if s.ll.Len() >= s.capacity {
-		oldest := s.ll.Back()
-		if oldest != nil {
-			oldEntry := oldest.Value.(*cacheEntry)
-			s.ll.Remove(oldest)
-			delete(s.items, oldEntry.key)
-			c.evictions.Add(1)
-		}
-	}
-	elem := s.ll.PushFront(&cacheEntry{
-		key:       key,
-		value:     val,
-		expiresAt: exp,
-	})
-	s.items[key] = elem
+	c.inner.Set(key, ttlValue[any]{val: val, ttl: ttl})
 }
 
 // Delete 删除指定键。
 func (c *ShardedLRU) Delete(key string) {
-	s := c.shardFor(key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if elem, ok := s.items[key]; ok {
-		s.ll.Remove(elem)
-		delete(s.items, key)
+	if c == nil || c.inner == nil {
+		return
 	}
+	c.inner.Invalidate(key)
 }
 
 // DeleteByPrefix 删除所有以 prefix 开头的缓存键，返回清除条数。
 func (c *ShardedLRU) DeleteByPrefix(prefix string) int {
-	removed := 0
-	for _, s := range c.shards {
-		s.mu.Lock()
-		for k, elem := range s.items {
-			if strings.HasPrefix(k, prefix) {
-				s.ll.Remove(elem)
-				delete(s.items, k)
-				removed++
-			}
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	c.inner.CleanUp()
+	var keys []string
+	for k := range c.inner.Keys() {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
 		}
-		s.mu.Unlock()
+	}
+	removed := 0
+	for _, k := range keys {
+		if _, ok := c.inner.Invalidate(k); ok {
+			removed++
+		}
 	}
 	return removed
 }
 
-// Clear 清空全部分片缓存。
+// Clear 清空全部缓存项。
 func (c *ShardedLRU) Clear() {
-	for _, s := range c.shards {
-		s.mu.Lock()
-		s.ll.Init()
-		clear(s.items)
-		s.mu.Unlock()
+	if c == nil || c.inner == nil {
+		return
+	}
+	c.inner.InvalidateAll()
+}
+
+// CleanUp 立即执行挂起的淘汰与过期条目清理。
+func (c *ShardedLRU) CleanUp() {
+	if c == nil || c.inner == nil {
+		return
+	}
+	c.inner.CleanUp()
+}
+
+// Close 停止后台过期清理协程（适用于优雅停机与单测回收）。
+func (c *ShardedLRU) Close() {
+	if c == nil || c.inner == nil {
+		return
+	}
+	c.inner.StopAllGoroutines()
+}
+
+// Stats 返回缓存当前统计信息（常态 O(1) 无锁读，仅当估算条数超过容量上限时收敛挂起淘汰）。
+func (c *ShardedLRU) Stats() Stats {
+	if c == nil || c.inner == nil {
+		return Stats{}
+	}
+	maxCap := int(c.inner.GetMaximum())
+	if c.inner.EstimatedSize() > maxCap {
+		c.inner.CleanUp()
+	}
+	st := c.inner.Stats()
+	return Stats{
+		Hits:      int64(st.Hits),
+		Misses:    int64(st.Misses),
+		Evictions: int64(st.Evictions),
+		Size:      c.inner.EstimatedSize(),
+		Capacity:  maxCap,
 	}
 }
 
-// Stats 返回缓存当前统计信息。
-func (c *ShardedLRU) Stats() Stats {
-	totalSize := 0
-	for _, s := range c.shards {
-		s.mu.Lock()
-		totalSize += len(s.items)
-		s.mu.Unlock()
-	}
-	return Stats{
-		Hits:      c.hits.Load(),
-		Misses:    c.misses.Load(),
-		Evictions: c.evictions.Load(),
-		Size:      totalSize,
-		Capacity:  c.capacity,
+// AsBucket 将当前核心缓存包装为统一观测注册表的 Bucket。
+func (c *ShardedLRU) AsBucket(name, label string) Bucket {
+	return &FuncBucket{
+		BucketName:  name,
+		BucketLabel: label,
+		StatsFn: func() BucketStats {
+			st := c.Stats()
+			return makeCountBucketStats(name, label, BackendOtterWTinyLFU, st.Size, int64(st.Capacity), st.Hits, st.Misses, st.Evictions)
+		},
+		CleanUpFn: c.CleanUp,
+		ClearFn: func() int {
+			if c == nil || c.inner == nil {
+				return 0
+			}
+			c.inner.CleanUp()
+			n := c.inner.EstimatedSize()
+			c.inner.InvalidateAll()
+			return n
+		},
 	}
 }

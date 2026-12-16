@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -76,7 +77,7 @@ func (c *recognizeCache) clear() {
 	c.lru.clear()
 }
 
-// ClearRecognizeCache 清空识别缓存、详情缓存与 TMDB 底层缓存（供系统缓存清理面板调用）。
+// ClearRecognizeCache 清空识别缓存、详情缓存与 TMDB/豆瓣底层缓存（供系统缓存清理面板调用）。
 func (a *Aggregator) ClearRecognizeCache() {
 	if a == nil {
 		return
@@ -93,6 +94,77 @@ func (a *Aggregator) ClearRecognizeCache() {
 	a.clearScrapeInfoLogThrottle()
 	if a.douban != nil {
 		a.douban.ClearCache()
+	}
+	if a.streaming != nil && a.streaming.itemCache != nil {
+		a.streaming.itemCache.clear()
+	}
+}
+
+// RegisterCaches 将元数据聚合器及各源缓存注册到全局观测注册表，返回统一注销函数。
+func (a *Aggregator) RegisterCaches(reg *cache.Registry) func() {
+	if a == nil || reg == nil {
+		return func() {}
+	}
+	var unregs []func()
+	add := func(b cache.Bucket) {
+		if b != nil {
+			unregs = append(unregs, reg.Register(b))
+		}
+	}
+	if a.recogCache != nil && a.recogCache.lru != nil {
+		add(a.recogCache.lru.asBucket("metadata:recognize", "媒体识别缓存"))
+	}
+	if a.detailCache != nil {
+		add(a.detailCache.asBucket("metadata:detail", "聚合详情缓存"))
+	}
+	if a.tmdb != nil {
+		add(aggregateCountBucket(
+			"metadata:tmdb",
+			"TMDB 元数据缓存",
+			a.tmdb.detailCache.asBucket("tmdb:detail", ""),
+			a.tmdb.calendarCache.asBucket("tmdb:calendar", ""),
+			a.tmdb.epGroupCache.asBucket("tmdb:epgroup", ""),
+			a.tmdb.altTitlesCache.asBucket("tmdb:alttitles", ""),
+			a.tmdb.searchCache.asBucket("tmdb:search", ""),
+		))
+	}
+	if a.douban != nil {
+		add(aggregateCountBucket(
+			"metadata:douban",
+			"豆瓣元数据缓存",
+			a.douban.subjectCache.asBucket("douban:subject", ""),
+			a.douban.searchCache.asBucket("douban:search", ""),
+		))
+	}
+	if a.streaming != nil && a.streaming.itemCache != nil {
+		add(a.streaming.itemCache.asBucket("metadata:streaming", "流媒体发现缓存"))
+	}
+	return func() {
+		for _, fn := range unregs {
+			fn()
+		}
+	}
+}
+
+// Close 停止底层 otter/v2 缓存的后台过期清理协程（适用于优雅停机）。
+func (a *Aggregator) Close() {
+	if a == nil {
+		return
+	}
+	if a.recogCache != nil && a.recogCache.lru != nil {
+		a.recogCache.lru.close()
+	}
+	if a.detailCache != nil {
+		a.detailCache.close()
+	}
+	if a.tmdb != nil {
+		a.tmdb.Close()
+	}
+	if a.douban != nil {
+		a.douban.Close()
+	}
+	if a.streaming != nil {
+		a.streaming.Close()
 	}
 }
 

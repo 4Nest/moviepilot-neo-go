@@ -183,6 +183,16 @@ func NewStreamingDiscoverClient(httpClient *http.Client) *StreamingDiscoverClien
 	}
 }
 
+// Close 停止底层 otter/v2 缓存的后台过期清理协程。
+func (c *StreamingDiscoverClient) Close() {
+	if c == nil {
+		return
+	}
+	if c.itemCache != nil {
+		c.itemCache.close()
+	}
+}
+
 // IsShortDramaText 按标题、副标题/简介与标签判定是否为微短剧、动态漫或 AI 漫剧。
 // 优先判定显式短剧标签/关键词（避免动漫频道标志绕过过滤），再应用动漫防误杀规则保护正规番剧/国创免受模糊剧情词误伤。
 func IsShortDramaText(title, subtitle string, tags []string, isAnimation bool) bool {
