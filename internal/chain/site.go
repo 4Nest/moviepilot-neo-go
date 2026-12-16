@@ -38,6 +38,7 @@ type SiteChain struct {
 	auth       *indexer.SiteAuthManager
 	sentinel   *indexer.SiteHealthSentinel
 	userdata   *indexer.UserDataEngine
+	spiders    *indexer.SpiderRegistry
 	repo       SiteRepository
 	httpClient *http.Client
 	logger     *slog.Logger
@@ -78,6 +79,11 @@ func (c *SiteChain) SetHTTPClient(cli *http.Client) {
 	if cli != nil {
 		c.httpClient = cli
 	}
+}
+
+// SetSpiders 注入站点爬虫注册表，供 SUBSCRIBE_MODE=spider 站点列表页增量抓取复用。
+func (c *SiteChain) SetSpiders(r *indexer.SpiderRegistry) {
+	c.spiders = r
 }
 
 // GetAuthSites 对应 GET /api/v1/site/auth。
@@ -1629,6 +1635,199 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 	return all, nil
 }
 
+// FetchSpiderFeeds 并发抓取指定（或全部已启用）站点的列表页最新种子（SUBSCRIBE_MODE=spider），
+// 保留网页/API 级促销、做种数、H&R 与站点标签，同时覆盖未配置 RSS 链接的 API/网页站点。
+// 若单站非鉴权原因抓取失败且配置了可用 RSS 源，则自动降级拉取该站 RSS 并记录告警日志。
+func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxConcurrency int) ([]domain.TorrentInfo, error) {
+	startAt := time.Now()
+	sites, err := c.ResolveActiveSites(ctx, siteIDs)
+	if err != nil {
+		return nil, err
+	}
+	var targets []*indexer.ResolvedSite
+	var circuitSkipped []string
+	for _, st := range sites {
+		if st == nil {
+			continue
+		}
+		if c.sentinel != nil {
+			if open, _ := c.sentinel.IsCircuitOpen(st.Def.Domain, false); open {
+				circuitSkipped = append(circuitSkipped, firstNonEmptyStr(st.Runtime.Name, st.Def.Name, st.Def.Domain))
+				continue
+			}
+		}
+		targets = append(targets, st)
+	}
+	if len(targets) == 0 {
+		if c.logger != nil {
+			skippedPrivate := c.countAuthSkippedSites(ctx, siteIDs, false)
+			if skippedPrivate > 0 {
+				c.logger.WarnContext(ctx,
+					fmt.Sprintf("已启用 %d 个私有站点，因尚未完成站点认证被跳过（若为公开站点，请在站点编辑中开启「公开站点」）", skippedPrivate),
+					"skipped_private_sites", skippedPrivate,
+				)
+			} else if len(circuitSkipped) > 0 {
+				sort.Strings(circuitSkipped)
+				c.logger.WarnContext(ctx,
+					fmt.Sprintf("站点 Spider 抓取跳过：全部 %d 个站点处于熔断冷却期[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ",")),
+					"circuit_skipped", circuitSkipped,
+				)
+			} else {
+				c.logger.DebugContext(ctx, "无可用的 Spider 订阅站点，跳过抓取")
+			}
+		}
+		return nil, nil
+	}
+	spiders := c.spiders
+	if spiders == nil {
+		spiders = indexer.NewSpiderRegistry(c.httpClient, nil)
+	}
+	if c.logger != nil {
+		names := make([]string, 0, len(targets))
+		for _, st := range targets {
+			names = append(names, firstNonEmptyStr(st.Runtime.Name, st.Def.Name, st.Def.Domain))
+		}
+		c.logger.DebugContext(ctx, "开始抓取站点列表页 (Spider)", "site_count", len(targets), "sites", strings.Join(names, ", "))
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 4
+	}
+	sem := make(chan struct{}, maxConcurrency)
+	var (
+		mu             sync.Mutex
+		wg             sync.WaitGroup
+		all            []domain.TorrentInfo
+		succeededSites int
+		fallbackSites  int
+		failedSites    int
+		failedNames    []string
+		perSite        = make(map[string]int, len(targets))
+	)
+	for _, st := range targets {
+		wg.Add(1)
+		go func(site *indexer.ResolvedSite) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			siteStart := time.Now()
+			siteLabel := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, site.Def.Domain)
+			res, serr := spiders.SearchSite(ctx, site, "", "", "", 0)
+			authFailed := res.AuthFailed
+			if serr == nil && authFailed {
+				serr = errors.New("站点登录态已失效")
+			}
+			if serr != nil {
+				lowErr := strings.ToLower(serr.Error())
+				if !authFailed && (strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403") || strings.Contains(lowErr, "鉴权")) {
+					authFailed = true
+				}
+				safeErr := redactErrorQueryParams(serr.Error())
+				// 非鉴权失败且站点存在可用 RSS 源时，自动降级至 RSS 抓取保证订阅不中断
+				if !authFailed && ctx.Err() == nil {
+					fallbackRSS := strings.TrimSpace(site.Runtime.RSS)
+					if fallbackRSS == "" {
+						fallbackRSS = defaultPublicSiteRSS(site)
+					}
+					if fallbackRSS != "" {
+						rssSite := *site
+						rssSite.Runtime.RSS = fallbackRSS
+						if rssItems, rerr := indexer.FetchSiteRSS(ctx, c.httpClient, &rssSite); rerr == nil {
+							if c.sentinel != nil {
+								c.sentinel.RecordSuccess(site.Def.Domain)
+							}
+							if c.logger != nil {
+								c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取失败，已自动降级 RSS（%d 条）：%s", siteLabel, len(rssItems), safeErr),
+									"site", siteLabel, "domain", site.Def.Domain,
+									"count", len(rssItems), "fallback_rss", true,
+									"span_ms", time.Since(siteStart).Milliseconds(), "error", safeErr)
+							}
+							mu.Lock()
+							succeededSites++
+							fallbackSites++
+							perSite[siteLabel] = len(rssItems)
+							all = append(all, rssItems...)
+							mu.Unlock()
+							return
+						}
+					}
+				}
+				mu.Lock()
+				failedSites++
+				failedNames = append(failedNames, siteLabel)
+				mu.Unlock()
+				if c.sentinel != nil && ctx.Err() == nil {
+					c.sentinel.RecordFailure(ctx, site.Def.Domain, serr.Error(), authFailed)
+				}
+				if c.logger != nil {
+					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取失败：%s", siteLabel, safeErr),
+						"site", siteLabel, "domain", site.Def.Domain,
+						"auth_failed", authFailed,
+						"span_ms", time.Since(siteStart).Milliseconds(), "error", safeErr)
+				}
+				return
+			}
+			if c.logger != nil {
+				c.logger.DebugContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取明细", siteLabel),
+					"site", siteLabel, "count", len(res.Torrents), "span_ms", time.Since(siteStart).Milliseconds())
+			}
+			if c.sentinel != nil {
+				c.sentinel.RecordSuccess(site.Def.Domain)
+			}
+			mu.Lock()
+			succeededSites++
+			perSite[siteLabel] = len(res.Torrents)
+			all = append(all, res.Torrents...)
+			mu.Unlock()
+		}(st)
+	}
+	wg.Wait()
+	if c.logger != nil {
+		elapsedMs := time.Since(startAt).Milliseconds()
+		sort.Strings(failedNames)
+		sort.Strings(circuitSkipped)
+		attrs := []any{
+			"mode", "spider",
+			"count", len(all),
+			"succeeded", succeededSites,
+			"fallback_rss", fallbackSites,
+			"failed", failedSites,
+			"site_count", len(targets),
+			"per_site", perSite,
+			"span_ms", elapsedMs,
+		}
+		if len(failedNames) > 0 {
+			attrs = append(attrs, "failed_sites", failedNames)
+		}
+		if len(circuitSkipped) > 0 {
+			attrs = append(attrs, "circuit_skipped", circuitSkipped)
+		}
+		switch {
+		case len(all) > 0:
+			msg := fmt.Sprintf("站点 Spider 抓取完成：共获取 %d 条种子（成功 %d/%d 站）", len(all), succeededSites, len(targets))
+			if fallbackSites > 0 {
+				msg += fmt.Sprintf("，RSS 降级 %d 站", fallbackSites)
+			}
+			if len(failedNames) > 0 {
+				msg += fmt.Sprintf("，失败 %d 站[%s]", len(failedNames), strings.Join(failedNames, ","))
+			}
+			if len(circuitSkipped) > 0 {
+				msg += fmt.Sprintf("，熔断跳过 %d 站[%s]", len(circuitSkipped), strings.Join(circuitSkipped, ","))
+			}
+			c.logger.InfoContext(ctx, msg, attrs...)
+		case failedSites > 0:
+			msg := fmt.Sprintf("站点 Spider 抓取未获取到种子（失败 %d/%d 站[%s]）", failedSites, len(targets), strings.Join(failedNames, ","))
+			c.logger.WarnContext(ctx, msg, attrs...)
+		default:
+			c.logger.DebugContext(ctx, "站点 Spider 抓取无新条目", attrs...)
+		}
+	}
+	return all, nil
+}
+
 // redactErrorQueryParams 脱敏错误文本中可能携带的 URL 查询参数（如 passkey / rsskey / token），防止凭据泄露进日志。
 func redactErrorQueryParams(raw string) string {
 	if !strings.Contains(raw, "?") {
@@ -1658,6 +1857,11 @@ func redactErrorQueryParams(raw string) string {
 
 // countAuthSkippedRSSSites 统计因 authLevel < 2 未通过认证而被跳过、但实际已启用且配置了 RSS 的私有站点数量。
 func (c *SiteChain) countAuthSkippedRSSSites(ctx context.Context, filterSiteIDs []int64) int {
+	return c.countAuthSkippedSites(ctx, filterSiteIDs, true)
+}
+
+// countAuthSkippedSites 统计因 authLevel < 2 未通过认证而被跳过的私有站点数量。
+func (c *SiteChain) countAuthSkippedSites(ctx context.Context, filterSiteIDs []int64, requireRSS bool) int {
 	if c.repo == nil {
 		return 0
 	}
@@ -1678,7 +1882,10 @@ func (c *SiteChain) countAuthSkippedRSSSites(ctx context.Context, filterSiteIDs 
 	}
 	skipped := 0
 	for _, st := range sites {
-		if !st.IsActive || st.Public || strings.TrimSpace(st.RSS) == "" {
+		if !st.IsActive || st.Public {
+			continue
+		}
+		if requireRSS && strings.TrimSpace(st.RSS) == "" {
 			continue
 		}
 		if len(allowSet) > 0 {

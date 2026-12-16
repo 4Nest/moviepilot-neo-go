@@ -244,10 +244,52 @@ func (s *Server) readRssSiteIDs(ctx context.Context) ([]int64, bool) {
 	return ids, true
 }
 
+func (s *Server) resolveSubscribeMode(ctx context.Context) string {
+	parseMode := func(raw any) (string, bool) {
+		str, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		switch strings.ToLower(strings.TrimSpace(str)) {
+		case "spider":
+			return "spider", true
+		case "rss":
+			return "rss", true
+		default:
+			return "", false
+		}
+	}
+	if s.deps.DB != nil {
+		for _, key := range []string{"Env:SUBSCRIBE_MODE", "SUBSCRIBE_MODE"} {
+			if raw, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok && raw != nil {
+				if mode, valid := parseMode(raw); valid {
+					return mode
+				}
+			}
+		}
+		if raw, ok, err := s.deps.DB.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
+			if m, isMap := raw.(map[string]any); isMap {
+				if mode, valid := parseMode(m["subscribe_mode"]); valid {
+					return mode
+				}
+			}
+		}
+	}
+	if s.deps.Config != nil {
+		if raw, ok := s.deps.Config.GetRuntimeEnv(ctx, "SUBSCRIBE_MODE"); ok && raw != nil {
+			if mode, valid := parseMode(raw); valid {
+				return mode
+			}
+		}
+	}
+	return "rss"
+}
+
 func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) {
 	reaped := []string{}
 	rssFetched := 0
 	rssMatched := 0
+	subMode := s.resolveSubscribeMode(r.Context())
 	if s.deps.SubscribeChain != nil {
 		if rHashes, _ := s.deps.SubscribeChain.ReapStalledDownloads(r.Context()); len(rHashes) > 0 {
 			reaped = rHashes
@@ -259,7 +301,16 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 			if !explicitEmpty || len(rssSiteIDs) > 0 {
 				targetSiteIDs, hasActive := chain.CollectSubscribedRSSSiteIDs(subs, rssSiteIDs)
 				if hasActive {
-					if torrents, ferr := s.deps.SiteChain.FetchRSSFeeds(r.Context(), targetSiteIDs, 4); ferr == nil && len(torrents) > 0 {
+					var (
+						torrents []domain.TorrentInfo
+						ferr     error
+					)
+					if subMode == "spider" {
+						torrents, ferr = s.deps.SiteChain.FetchSpiderFeeds(r.Context(), targetSiteIDs, 4)
+					} else {
+						torrents, ferr = s.deps.SiteChain.FetchRSSFeeds(r.Context(), targetSiteIDs, 4)
+					}
+					if ferr == nil && len(torrents) > 0 {
 						rssFetched = len(torrents)
 						rssMatched, _ = s.deps.SubscribeChain.ProcessRSSBatchWithSubs(r.Context(), torrents, subs)
 					}
@@ -270,6 +321,7 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "手动触发订阅刷新完成",
+			"mode", subMode,
 			"reaped_count", len(reaped),
 			"rss_fetched", rssFetched,
 			"rss_matched", rssMatched,
@@ -279,6 +331,7 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 		Success: true,
 		Message: "订阅巡检刷新完成",
 		Data: map[string]any{
+			"mode":          subMode,
 			"reaped_count":  len(reaped),
 			"reaped_hashes": reaped,
 			"rss_fetched":   rssFetched,
