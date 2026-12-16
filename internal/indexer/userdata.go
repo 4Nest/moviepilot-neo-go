@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -297,6 +298,17 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			UpdatedAt: time.Now(),
 		}, fmt.Errorf("%s", msg)
 	}
+	if resp.Request != nil && IsLoginRedirectURL(resp.Request.URL) {
+		msg := "站点返回登录页，Cookie 可能已失效"
+		logFail(resp.StatusCode, msg, nil)
+		return &SiteUserData{
+			Domain:    site.Def.Domain,
+			SiteName:  siteName,
+			Schema:    schema,
+			ErrMsg:    msg,
+			UpdatedAt: time.Now(),
+		}, fmt.Errorf("%s", msg)
+	}
 	if looksLikeLoginRedirect(string(body)) {
 		msg := "站点返回登录页，Cookie 可能已失效"
 		logFail(resp.StatusCode, msg, nil)
@@ -313,10 +325,32 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 		logFail(resp.StatusCode, "解析用户数据失败", perr)
 		return nil, perr
 	}
-	// TJUPT v2 等渐进迁移 SPA 站点：/index.php 会重定向至空壳 /v2/，未解析出有效用户态时自动回退 /torrents.php 及 /api/v2/me
-	if isEmptyUserData(ud) && strings.HasSuffix(targetURL, "/index.php") {
-		if fbUD := e.trySPAFallbackUserData(ctx, cli, site, schema, headers); fbUD != nil {
+	// TJUPT v2 等渐进迁移 SPA 站点：/index.php 或 /torrents.php 命中空壳 SPA 时自动回退 /torrents.php 及 /api/v2/me
+	if isEmptyUserData(ud) && (strings.HasSuffix(targetURL, "/index.php") || strings.HasSuffix(targetURL, "/torrents.php")) {
+		fbUD, fbAuthFailed := e.trySPAFallbackUserData(ctx, cli, site, schema, headers, targetURL)
+		if fbAuthFailed {
+			msg := "站点返回登录页，Cookie 可能已失效"
+			logFail(resp.StatusCode, msg, nil)
+			return &SiteUserData{
+				Domain:    site.Def.Domain,
+				SiteName:  siteName,
+				Schema:    schema,
+				ErrMsg:    msg,
+				UpdatedAt: time.Now(),
+			}, fmt.Errorf("%s", msg)
+		}
+		if fbUD != nil {
 			ud = fbUD
+		} else if looksLikeSPAShell(string(body)) {
+			msg := "站点返回新版 SPA 空壳页面，未解析到有效用户数据（请检查 Cookie 是否有效）"
+			logFail(resp.StatusCode, msg, nil)
+			return &SiteUserData{
+				Domain:    site.Def.Domain,
+				SiteName:  siteName,
+				Schema:    schema,
+				ErrMsg:    msg,
+				UpdatedAt: time.Now(),
+			}, fmt.Errorf("%s", msg)
 		}
 	}
 	if l := e.getLogger(); l != nil && ud != nil {
@@ -339,13 +373,19 @@ func isEmptyUserData(ud *SiteUserData) bool {
 		ud.Seeding == 0
 }
 
-func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema string, headers map[string]string) *SiteUserData {
-	base := strings.TrimRight(firstNonEmpty(site.Runtime.URL, site.Def.URL), "/")
+func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.Client, site *ResolvedSite, schema string, headers map[string]string, triedURL string) (*SiteUserData, bool) {
+	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
+	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
 	if base == "" {
-		return nil
+		return nil, false
 	}
+	var authFailed bool
 	for _, suffix := range []string{"/torrents.php", "/api/v2/me"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+suffix, nil)
+		candURL := base + suffix
+		if candURL == triedURL {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, candURL, nil)
 		if err != nil {
 			continue
 		}
@@ -362,8 +402,16 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 			continue
 		}
 		fbBody, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		finalURL := resp.Request.URL
 		_ = resp.Body.Close()
-		if rerr != nil || resp.StatusCode != http.StatusOK || len(fbBody) == 0 {
+		if rerr != nil {
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			authFailed = true
+			continue
+		}
+		if resp.StatusCode != http.StatusOK || len(fbBody) == 0 {
 			continue
 		}
 		if suffix == "/api/v2/me" {
@@ -372,19 +420,84 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 					schemaName: schema,
 					fallback:   &htmlUserDataParser{schemaName: schema, bonusRegex: "魔力值?|Bonus|Karma|积分|積分"},
 				}).ParseHTMLOrJSON(fbBody, site); perr == nil && !isEmptyUserData(parsed) {
-					return parsed
+					// 若 /api/v2/me 仅返回基础身份（如 TJUPT v2 不含上传量/魔力值），顺手尝试 /userdetails.php?id=<uid> 补全完整流量数据
+					if parsed.UserID != "" && parsed.Upload == 0 && parsed.Bonus == 0 {
+						e.enrichUserDataFromDetailsPage(ctx, cli, base+"/userdetails.php?id="+url.QueryEscape(parsed.UserID), headers, schema, site, parsed)
+					}
+					return parsed, false
 				}
 			}
 			continue
 		}
-		if looksLikeLoginRedirect(string(fbBody)) {
+		if IsLoginRedirectURL(finalURL) || looksLikeLoginRedirect(string(fbBody)) {
+			authFailed = true
 			continue
 		}
 		if parsed, perr := e.ParsePayload(schema, fbBody, site); perr == nil && !isEmptyUserData(parsed) {
-			return parsed
+			return parsed, false
 		}
 	}
-	return nil
+	return nil, authFailed
+}
+
+func (e *UserDataEngine) enrichUserDataFromDetailsPage(ctx context.Context, cli *http.Client, detailURL string, headers map[string]string, schema string, site *ResolvedSite, dst *SiteUserData) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, detailURL, nil)
+	if err != nil {
+		return
+	}
+	for k, v := range headers {
+		if strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	finalURL := resp.Request.URL
+	_ = resp.Body.Close()
+	if rerr != nil || resp.StatusCode != http.StatusOK || IsLoginRedirectURL(finalURL) || looksLikeLoginRedirect(string(body)) {
+		return
+	}
+	extra, perr := e.ParsePayload(schema, body, site)
+	if perr != nil || extra == nil {
+		return
+	}
+	if dst.Upload == 0 && extra.Upload > 0 {
+		dst.Upload = extra.Upload
+	}
+	if dst.Download == 0 && extra.Download > 0 {
+		dst.Download = extra.Download
+	}
+	if dst.Ratio == 0 && extra.Ratio > 0 {
+		dst.Ratio = extra.Ratio
+	}
+	if dst.Bonus == 0 && extra.Bonus > 0 {
+		dst.Bonus = extra.Bonus
+	}
+	if dst.Seeding == 0 && extra.Seeding > 0 {
+		dst.Seeding = extra.Seeding
+	}
+	if dst.Leeching == 0 && extra.Leeching > 0 {
+		dst.Leeching = extra.Leeching
+	}
+	if extra.UserLevel != "" && (dst.UserLevel == "" || isNumericString(dst.UserLevel)) {
+		dst.UserLevel = extra.UserLevel
+	}
+}
+
+func isNumericString(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isTJUPTDomain(dom string) bool {
@@ -392,8 +505,34 @@ func isTJUPTDomain(dom string) bool {
 	return d == "tjupt.org" || d == "pt.tju.edu.cn"
 }
 
+// normalizeSiteBaseURL 规范化站点基址（去除尾部斜杠）；对 TJUPT 等将首页迁移至 /v2/ 子路径的站点，
+// 自动剥离 /v2 前缀还原至根域，防止用户粘贴新版浏览器地址后错误拼接出 /v2/torrents.php。
+func normalizeSiteBaseURL(raw, domainHint string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return ""
+	}
+	if !isTJUPTDomain(firstNonEmpty(domainHint, base)) {
+		return base
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return base
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if p == "/v2" || strings.HasPrefix(p, "/v2/") {
+		u.Path = ""
+		u.RawPath = ""
+		u.RawQuery = ""
+		u.Fragment = ""
+		return strings.TrimRight(u.String(), "/")
+	}
+	return base
+}
+
 func buildUserDataRequest(site *ResolvedSite, schema string) (targetURL, method string, headers map[string]string) {
-	base := strings.TrimRight(firstNonEmpty(site.Runtime.URL, site.Def.URL), "/")
+	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
+	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
 	apiBase := strings.TrimRight(firstNonEmpty(site.Def.APIURL, base), "/")
 	headers = map[string]string{
 		"User-Agent": firstNonEmpty(site.Runtime.UA, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
@@ -446,8 +585,11 @@ var (
 	reRatioText    = regexp.MustCompile(`(?i)(?:分享率|比率|Ratio)\]?\s*[:：]?\s*(无限|無限|Inf|∞|[\d,.]+)`)
 	reSeedingText  = regexp.MustCompile(`(?i)(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种中|做種中|做种|做種|Torrents\s*seeding|Seeding|Active\s*Seed)\]?\s*[:：]?\s*([\d,]+)`)
 	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
-	reUnreadText   = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
-	reLevelText    = regexp.MustCompile(`(?i)(?:等级|等級|用户组|用戶組|Class|Level)\]?\s*[:：]?\s*\[?([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
+	reUnreadText        = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
+	reUnreadInbox       = regexp.MustCompile(`(?i)\binbox\s*[:：]?\s*([\d,]+)`)
+	reTTGArrowSeeding   = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowup\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
+	reTTGArrowLeeching  = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowdown\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
+	reLevelText         = regexp.MustCompile(`(?i)(?:等级|等級|用户组|用戶組|Class|Level)\]?\s*[:：]?\s*\[?([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
 	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+(?:["']|\s)[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
 	reScriptStyle  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
 	reImgAltTitle  = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
@@ -471,11 +613,23 @@ func extractUserbarSection(cleanHTML string) string {
 			return cleanHTML[start:end]
 		}
 	}
-	// TTG (totheglory.im) 顶部用户信息栏无 info_block ID，使用「做种活动」锚点精确截取顶部用户栏防正文数字污染
-	if idx := strings.Index(cleanHTML, "做种活动"); idx >= 0 {
-		start := max(0, idx-1400)
-		end := min(len(cleanHTML), idx+1200)
-		return cleanHTML[start:end]
+	// TTG (totheglory.im) 顶部用户信息栏无 info_block ID，使用多语言锚点（含全语言通用 /pic/arrowup.gif）
+	// 并将右边界收敛至所在 </td>/</table> 闭合处，杜绝正文热门种子做种数（如 1236/1248）污染用户指标
+	for _, marker := range []string{"/pic/arrowup.gif", "做种活动", "做種活動"} {
+		if idx := strings.Index(cleanHTML, marker); idx >= 0 {
+			start := max(0, idx-1600)
+			end := min(len(cleanHTML), idx+1000)
+			if tdClose := strings.Index(strings.ToLower(cleanHTML[idx:end]), "</td>"); tdClose >= 0 {
+				// 紧邻 <td> 含语言切换与当前时间/inbox 图标，向右保留一小段但不越过所属用户栏 table
+				tailEnd := min(len(cleanHTML), idx+tdClose+600)
+				if tblClose := strings.Index(strings.ToLower(cleanHTML[idx:tailEnd]), "</table>"); tblClose >= 0 {
+					end = idx + tblClose + len("</table>")
+				} else {
+					end = idx + tdClose + len("</td>")
+				}
+			}
+			return cleanHTML[start:end]
+		}
 	}
 	return ""
 }
@@ -610,12 +764,22 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		if m := reMyTorrentSeeding.FindStringSubmatch(rawHTML); len(m) > 1 {
 			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 			gotSeeding = true
+		} else if userbarHTML != "" {
+			if m := reTTGArrowSeeding.FindStringSubmatch(userbarHTML); len(m) > 1 {
+				out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+				gotSeeding = true
+			}
 		}
 	}
 	if !gotLeeching {
 		if m := reMyTorrentLeeching.FindStringSubmatch(rawHTML); len(m) > 1 {
 			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 			gotLeeching = true
+		} else if userbarHTML != "" {
+			if m := reTTGArrowLeeching.FindStringSubmatch(userbarHTML); len(m) > 1 {
+				out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+				gotLeeching = true
+			}
 		}
 	}
 
@@ -683,6 +847,10 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 	}
 	if m := findMetric(reUnreadText); len(m) > 1 {
 		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+	} else if userbarPlain != "" {
+		if m := reUnreadInbox.FindStringSubmatch(userbarPlain); len(m) > 1 {
+			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		}
 	}
 	if out.UserLevel == "" {
 		if m := findMetric(reLevelText); len(m) > 1 {

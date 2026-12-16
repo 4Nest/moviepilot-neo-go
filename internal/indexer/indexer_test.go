@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1332,6 +1333,175 @@ func TestTJUPTv2RedirectAndTTGSeedingUserbarParsing(t *testing.T) {
 		t.Fatalf("通用 SPA 自动回退 /torrents.php 失败: ud=%+v err=%v hits=%v", genUD, err, hits)
 	}
 }
+
+func TestTTGMultilingualSeedingAndTJUPTv2FullAdaptation(t *testing.T) {
+	ude := NewUserDataEngine(nil)
+
+	// 1. TTG 英文界面（无中文「做种活动」锚点，仅靠 /pic/arrowup.gif 精准锚定与提取），正文包含热门种子「做种 1254」干扰
+	ttgEnHTML := `<html><body>
+	<table cellpadding="4" cellspacing="1" border="0"><tr><td>
+	<table style="width:100%"><tr><td class="bottom" align="left">
+	  <span class="smallfont">Welcome back, <b><a href="/userdetails.php?id=163146">chen256</a></b><br/>
+	  Ratio : 6.718 &nbsp; Uploaded : <a href="#">14.345 TB</a> &nbsp; Downloaded : <a href="#">2.135 TB</a> &nbsp;
+	  Active : <img alt="Seeding" title="Seeding" src="/pic/arrowup.gif">&nbsp;<font color=black><span class="smallfont">18</span></font>&nbsp;&nbsp;
+	  <img alt="Leeching" title="Leeching" src="/pic/arrowdown.gif">&nbsp;<font color=black><span class="smallfont">1</span></font>&nbsp;&nbsp;
+	  Bonus : <a href="/mybonus.php">250324.70</a>
+	</td><td class="bottom" align="right"><img alt=inbox title='inbox (no new messages)' src="/pic/inbox.gif"></td></tr></table>
+	</td></tr></table>
+	<div id="hot"><tr><td>做种 1254</td><td>Inception 2010 BluRay</td></tr></div>
+	</body></html>`
+	ttgEnUD, err := ude.ParsePayload("NexusPhp", []byte(ttgEnHTML), &ResolvedSite{Def: SiteDefinition{Domain: "totheglory.im", Name: "听听歌"}})
+	if err != nil || ttgEnUD == nil {
+		t.Fatalf("TTG 英文用户栏解析失败: %v", err)
+	}
+	if ttgEnUD.Username != "chen256" || ttgEnUD.Seeding != 18 || ttgEnUD.Leeching != 1 || ttgEnUD.MessageUnread != 0 {
+		t.Fatalf("TTG 英文做种/下载/未读解析异常: %+v", ttgEnUD)
+	}
+
+	// 2. TJUPT 用户误填 /v2/ 地址 + /v2/login 未登录拦截 + 新版 torrents.php 纯文本日期与 div.tag-group 标签解析 + inbox 未读数
+	tjuptTorrentsHTML := `<html><body>
+	<table id="info_block"><tr><td>
+	欢迎, <a href="userdetails.php?id=136295"><b><span>群鸟逐孤雁</span></b></a>
+	<span class="color_bonus"> 等级: </span>[<a href="/classes.php#7"><span>横扫群雄</span></a>]
+	<span class='color_bonus'> 魔力值 </span>[<a href="mybonus.php">使用</a>|<a href="mybonusapps.php">茉莉园</a>]: <a href="bonus.php?show=log">888,897.6</a>
+	<span class='color_bonus'>做种积分: </span><a href="bonus.php?show=description">1,666,902.5</a>
+	<span class='color_uploaded'>上传量:</span> 21.511 TiB
+	<span class='color_active'>活动种子:</span>
+	<img class="arrowup" alt="Torrents seeding" title="当前做种数" src="pic/trans.gif"/>0
+	<img class="arrowdown" alt="Torrents leeching" title="当前下载数" src="pic/trans.gif"/>0
+	<img class="inbox" alt="inbox" title="收件箱" src="pic/trans.gif"/> 3
+	</td></tr></table>
+	<table class="torrents"><tbody>
+	<tr class="normal_bg">
+	  <td class="rowfollow nowrap"><a href="?search=Dune&amp;cat=401"><img class="c_movies" alt="电影" title="电影" src="pic/cattrans.gif" /></a></td>
+	  <td class="rowfollow" width="100%">
+	    <table class="torrentname" width="100%">
+	      <tr class="normal_bg">
+	        <td class="embedded" width="16px"><input type="checkbox" name="checked_torrent[]" value="657388"></td>
+	        <td class="embedded"><a title="[美国][沙丘][Dune.1984.UHD.BluRay.2160p-UBits]" href="details.php?id=657388&amp;hit=1"><b>[美国][沙丘][Dune.1984.UHD.BluRay.2160p-UBits]</b></a><br />星际奇兵(港) / 沙丘魔堡(台) 简繁字幕</td>
+	        <td class="embedded" width="40"><a href='/download.php?id=657388'><img class="download" src="pic/trans.gif" alt="download" /></a></td>
+	      </tr>
+	      <tr>
+	        <td class='embedded'></td>
+	        <td class='embedded'><div id='tag' class='tag-group'><a href='?tag[]=chinese'><span class='tag tag-chinese'>中字</span></a><a href='?tag[]=exclusive'><span class='tag tag-exclusive'>禁转</span></a><a href='?tag[]=sticky'><span class='tag tag-sticky'>竞价置顶</span></a></div></td>
+	        <td class='embedded'><a href="https://www.imdb.com/title/tt0087182">NA</a></td>
+	      </tr>
+	    </table>
+	  </td>
+	  <td class="rowfollow">0</td>
+	  <td class="rowfollow nowrap">2026-12-16<br />22:27:33</td>
+	  <td class="rowfollow">25.86<br />GiB</td>
+	  <td class="rowfollow"><b><a href="details.php?id=657388#seeders">12</a></b></td>
+	  <td class="rowfollow">1</td>
+	  <td class="rowfollow"><b>49</b></td>
+	  <td class="rowfollow"><i>匿名</i></td>
+	</tr>
+	</tbody></table></body></html>`
+
+	spaShell := `<!doctype html><html><head><title>北洋园PT</title><script type="module" src="/v2/assets/index.js"></script></head><body><div id="root"></div></body></html>`
+
+	var reqPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqPaths = append(reqPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/torrents.php":
+			if !strings.Contains(r.Header.Get("Cookie"), "valid_token") {
+				http.Redirect(w, r, "/v2/login?returnto=%2Ftorrents.php", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(tjuptTorrentsHTML))
+		case "/v2/login", "/v2/", "/v2/torrents.php":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(spaShell))
+		case "/api/v2/me":
+			if !strings.Contains(r.Header.Get("Cookie"), "valid_token") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":"unauthenticated"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"id":136295,"username":"群鸟逐孤雁","class":7}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	reg, err := NewBundleRegistry("")
+	if err != nil {
+		t.Fatalf("NewBundleRegistry: %v", err)
+	}
+	// 2a. 核验 TJUPT 分类 ID（含 411 纪录片，不含 404 资料）
+	tjuSite, ok := reg.ResolveSite("tjupt.org", 2, &RuntimeSiteConfig{
+		ID: 72, Name: "北洋园", Domain: "tjupt.org", URL: srv.URL + "/v2/", Cookie: "access_token=valid_token", IsActive: true,
+	})
+	if !ok {
+		t.Fatal("ResolveSite(tjupt.org) 失败")
+	}
+	if tjuSite.Def.Category == nil {
+		t.Fatal("TJUPT Category 不得为空")
+	}
+	has411, has404 := false, false
+	for _, c := range append(append([]CategoryEntry(nil), tjuSite.Def.Category.Movie...), tjuSite.Def.Category.TV...) {
+		if fmt.Sprintf("%v", c.ID) == "411" {
+			has411 = true
+		}
+		if fmt.Sprintf("%v", c.ID) == "404" {
+			has404 = true
+		}
+	}
+	if !has411 || has404 {
+		t.Fatalf("TJUPT 分类应包含 411(纪录片) 且排除 404(资料)，实际=%+v", tjuSite.Def.Category)
+	}
+
+	// 2b. 用户填 /v2/ 地址时，UserDataEngine 自动归一化到根路径并准确解析未读消息 inbox 3
+	ud, err := ude.FetchAndParse(context.Background(), tjuSite)
+	if err != nil || ud == nil {
+		t.Fatalf("TJUPT /v2/ URL 用户数据刷新失败: %v", err)
+	}
+	if ud.Username != "群鸟逐孤雁" || ud.UserLevel != "横扫群雄" || ud.MessageUnread != 3 || ud.Seeding != 0 {
+		t.Fatalf("TJUPT 用户数据解析异常: %+v", ud)
+	}
+	if len(reqPaths) == 0 || reqPaths[0] != "/torrents.php" {
+		t.Fatalf("TJUPT 填 /v2/ 时应自动归一请求 /torrents.php，实际=%v", reqPaths)
+	}
+
+	// 2c. 用户填 /v2/ 地址时，HTMLSpider 搜种自动归一化，并准确解析发布时间、标签与下载链接
+	spider := NewHTMLSpider(tjuSite, srv.Client(), nil)
+	items, authFailed, err := spider.Search(context.Background(), "Dune", domain.MediaTypeMovie, "", 0)
+	if err != nil || authFailed || len(items) != 1 {
+		t.Fatalf("TJUPT 搜种异常: err=%v authFailed=%v count=%d", err, authFailed, len(items))
+	}
+	it := items[0]
+	if it.PubDate != "2026-12-16 22:27:33" {
+		t.Fatalf("TJUPT 纯文本 <br/> 发布时间解析失败: got=%q", it.PubDate)
+	}
+	if it.Enclosure != srv.URL+"/download.php?id=657388" {
+		t.Fatalf("TJUPT 下载链接未从 /v2/ 归一: got=%q", it.Enclosure)
+	}
+	if strings.Join(it.Labels, ",") != "中字,禁转" {
+		t.Fatalf("TJUPT div.tag-group 标签解析异常（应含中字/禁转并过滤竞价置顶）: got=%v", it.Labels)
+	}
+	if it.IMDBID != "tt0087182" || it.Seeders != 12 || it.Peers != 1 || it.Category != "电影" {
+		t.Fatalf("TJUPT 其余字段解析异常: %+v", it)
+	}
+
+	// 2d. Cookie 失效跳转 /v2/login（200 React SPA 空壳）时，UserDataEngine 与 HTMLSpider 均必须准确报鉴权失效
+	expiredSite, _ := reg.ResolveSite("tjupt.org", 2, &RuntimeSiteConfig{
+		ID: 72, Name: "北洋园", Domain: "tjupt.org", URL: srv.URL + "/v2/", Cookie: "access_token=expired", IsActive: true,
+	})
+	expUD, expErr := ude.FetchAndParse(context.Background(), expiredSite)
+	if expErr == nil || expUD == nil || expUD.ErrMsg == "" {
+		t.Fatalf("TJUPT Cookie 失效跳转 /v2/login 时 UserDataEngine 必须返回鉴权错误，实际 ud=%+v err=%v", expUD, expErr)
+	}
+	expSpider := NewHTMLSpider(expiredSite, srv.Client(), nil)
+	_, expAuthFailed, expSErr := expSpider.Search(context.Background(), "Dune", domain.MediaTypeMovie, "", 0)
+	if expSErr == nil || !expAuthFailed {
+		t.Fatalf("TJUPT Cookie 失效跳转 /v2/login 时 HTMLSpider 必须返回 authFailed=true，实际 authFailed=%v err=%v", expAuthFailed, expSErr)
+	}
+}
+
 
 
 

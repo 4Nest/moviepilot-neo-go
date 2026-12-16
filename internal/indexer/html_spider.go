@@ -69,7 +69,7 @@ func (s *HTMLSpider) BuildSearchURL(keyword string, mtype domain.MediaType, cat 
 		return "", fmt.Errorf("站点定义为空")
 	}
 	def := s.site.Def
-	baseURL := ensureTrailingSlash(firstNonEmpty(s.site.Runtime.URL, def.URL))
+	baseURL := ensureTrailingSlash(normalizeSiteBaseURL(firstNonEmpty(s.site.Runtime.URL, def.URL), firstNonEmpty(def.Domain, s.site.Runtime.Domain)))
 	if baseURL == "" {
 		return "", fmt.Errorf("站点 %s 缺少有效 URL", def.Name)
 	}
@@ -236,7 +236,7 @@ func (s *HTMLSpider) Search(ctx context.Context, keyword string, mtype domain.Me
 		return nil, false, fmt.Errorf("站点返回异常状态码（HTTP %d）", resp.StatusCode)
 	}
 
-	if looksLikeLoginRedirect(htmlBody) && !s.site.Def.Public {
+	if ((resp.Request != nil && IsLoginRedirectURL(resp.Request.URL)) || looksLikeLoginRedirect(htmlBody)) && !s.site.Def.Public {
 		return nil, true, fmt.Errorf("站点返回登录页，Cookie 可能已过期")
 	}
 
@@ -269,7 +269,7 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 	}
 
 	rows := queryAllCSS(doc, listSel)
-	baseURL := ensureTrailingSlash(firstNonEmpty(s.site.Runtime.URL, s.site.Def.URL))
+	baseURL := ensureTrailingSlash(normalizeSiteBaseURL(firstNonEmpty(s.site.Runtime.URL, s.site.Def.URL), firstNonEmpty(s.site.Def.Domain, s.site.Runtime.Domain)))
 	if len(rows) == 0 {
 		if fb := parseModernNexusFallbackRows(doc, htmlBody, s.site, baseURL); len(fb) > 0 {
 			return fb, nil
@@ -684,6 +684,39 @@ func containsFoldASCII(haystack, needleLower string) bool {
 	return false
 }
 
+// IsLoginRedirectURL 判断 HTTP 请求经 301/302 重定向后的最终落地 URL 是否为登录页
+// （适配 TJUPT v2 `/v2/login?returnto=...` 等前后端分离 SPA 登录页，其响应为 200 空壳 HTML 不含传统表单）。
+func IsLoginRedirectURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Path)), "/")
+	if p == "" {
+		return false
+	}
+	switch p {
+	case "/login", "/login.php", "/v2/login", "/auth/login", "/signin", "/user/login", "/takelogin.php":
+		return true
+	}
+	if strings.HasSuffix(p, "/login") || strings.HasSuffix(p, "/login.php") {
+		return true
+	}
+	return false
+}
+
+// looksLikeSPAShell 判断响应体是否为未渲染业务内容的前端 SPA 空壳（如 Vite/React `<div id="root"></div>`）。
+func looksLikeSPAShell(htmlBody string) bool {
+	if htmlBody == "" || len(htmlBody) > 16384 {
+		return false
+	}
+	if containsFoldASCII(htmlBody, "torrents.php") || containsFoldASCII(htmlBody, "userdetails.php") || containsFoldASCII(htmlBody, "info_block") {
+		return false
+	}
+	return containsFoldASCII(htmlBody, `<div id="root"`) ||
+		containsFoldASCII(htmlBody, `<div id="app"`) ||
+		containsFoldASCII(htmlBody, `type="module"`)
+}
+
 func looksLikeLoginRedirect(htmlBody string) bool {
 	if htmlBody == "" || containsFoldASCII(htmlBody, "torrents.php") {
 		return false
@@ -779,21 +812,28 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		return "", nil
 	}
 
-	// 2. 自动采集单元格内的站点标签（如 官方 / 国语 / 中字 / 禁转 / DIY）
+	// 2. 自动采集单元格内的站点标签（如 官方 / 国语 / 中字 / 禁转 / DIY），
+	// 并补充扫描同属 table.torrentname 内的 div.tag-group（适配 TJUPT 等将标签置于嵌套表第二行的布局）
 	var labels []string
 	seenLabel := make(map[string]struct{})
-	for _, lbl := range queryAllCSS(titleCell, `span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"]`) {
+	appendLabel := func(lbl *html.Node) {
 		txt := strings.TrimSpace(nodeText(lbl))
 		if txt == "" || len([]rune(txt)) > 16 || txt == title {
-			continue
+			return
 		}
-		if strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") {
-			continue
+		if strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") || txt == "竞价置顶" {
+			return
 		}
 		if _, dup := seenLabel[txt]; !dup {
 			seenLabel[txt] = struct{}{}
 			labels = append(labels, txt)
 		}
+	}
+	for _, lbl := range queryAllCSS(titleCell, `span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"]`) {
+		appendLabel(lbl)
+	}
+	for _, lbl := range queryAllCSS(row, `table.torrentname div.tag-group span[class*="tag"], table.torrentname div#tag span[class*="tag"]`) {
+		appendLabel(lbl)
 	}
 
 	// 3. 专门处理春天等现代 NexusPHP 的 `<div class="torrent-smalldescr">`：跳过标签与图标子元素，提取真正副标题文本
@@ -988,7 +1028,7 @@ func sanitizeLabelsAndDescPrefix(rawLabels []string, desc string) ([]string, str
 	return atomic, d
 }
 
-// extractSemanticRowDate 从种子行内提取 <time title="YYYY-MM-DD ..."> 或标准日期属性，补全 U2 等仅输出相对时间的站点。
+// extractSemanticRowDate 从种子行内提取 <time title="YYYY-MM-DD ..."> 或纯文本日期单元格（如 TJUPT 的 `2026-12-16<br/>22:27:33`）。
 func extractSemanticRowDate(row *html.Node) (stdDate, relText string) {
 	if row == nil {
 		return "", ""
@@ -999,7 +1039,40 @@ func extractSemanticRowDate(row *html.Node) (stdDate, relText string) {
 			return tv, stripInvisibleChars(nodeText(el))
 		}
 	}
+	// 兜底：扫描行直接子 <td>，提取无 span[title] 包裹的纯文本 YYYY-MM-DD<br/>HH:MM:SS（适配 TJUPT 等站点）
+	for c := row.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode || !strings.EqualFold(c.Data, "td") {
+			continue
+		}
+		if hasCSS(c, `table.torrentname`) {
+			continue
+		}
+		txt := stripInvisibleChars(nodeTextWithBRSpace(c))
+		if len(txt) <= 32 && reStdDatePrefix.MatchString(txt) {
+			return txt, ""
+		}
+	}
 	return "", ""
+}
+
+func nodeTextWithBRSpace(n *html.Node) string {
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(cur *html.Node) {
+		if cur == nil {
+			return
+		}
+		if cur.Type == html.TextNode {
+			b.WriteString(cur.Data)
+		} else if cur.Type == html.ElementNode && strings.EqualFold(cur.Data, "br") {
+			b.WriteByte(' ')
+		}
+		for ch := cur.FirstChild; ch != nil; ch = ch.NextSibling {
+			walk(ch)
+		}
+	}
+	walk(n)
+	return b.String()
 }
 
 // extractSemanticCategory 从种子行首分类列自动提取分类名（如 U2 的 BDRip/BDMV、春天的 Movies(电影)）。

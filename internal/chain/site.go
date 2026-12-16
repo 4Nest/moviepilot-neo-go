@@ -1184,6 +1184,9 @@ func (c *SiteChain) probeCookieCloudCandidateOnce(
 	}
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusInternalServerError {
+		if resp.Request != nil && indexer.IsLoginRedirectURL(resp.Request.URL) {
+			return false, false, "未检测到已登录状态（页面已跳转至登录页）"
+		}
 		switch indexer.DetectSiteLoginStateHTML(body) {
 		case indexer.SiteLoginLoggedIn:
 			return true, false, ""

@@ -1067,6 +1067,22 @@ func applySpecialSiteDefaults(domain string, def *SiteDefinition) {
 		return
 	}
 	switch domain {
+	case "tjupt.org", "pt.tju.edu.cn":
+		// 北洋园 PT 真实分类：401 电影、402 剧集、403 综艺、405 动漫、411 纪录片（404 为非影视「资料」）
+		if def.Category == nil {
+			def.Category = &CategoryConfig{
+				Movie: []CategoryEntry{
+					{ID: 401, Cat: "Movies", Desc: "电影"},
+					{ID: 411, Cat: "Documentary", Desc: "纪录片"},
+				},
+				TV: []CategoryEntry{
+					{ID: 402, Cat: "TV", Desc: "剧集"},
+					{ID: 403, Cat: "TV", Desc: "综艺"},
+					{ID: 405, Cat: "Anime", Desc: "动漫"},
+					{ID: 411, Cat: "Documentary", Desc: "纪录片"},
+				},
+			}
+		}
 	case "kamept.com":
 		// kamept 使用自定义 cat410..423，清空 NexusPhp 默认 401/404/405 避免多页探测丢种；保留 Template="NexusPhp" 以自动补全 Search/Torrents
 		if def.Category == nil {

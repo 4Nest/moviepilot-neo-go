@@ -825,11 +825,12 @@ func (m *SiteAuthManager) verifyBySiteCookie(ctx context.Context, siteKey, baseU
 		return false, ""
 	}
 	uid := firstNonEmpty(lookupAuthParam(siteKey, params, "uid"), lookupAuthParam(siteKey, params, "id"))
-	target := strings.TrimRight(baseURL, "/") + "/index.php"
+	normBase := normalizeSiteBaseURL(baseURL, dom)
+	target := normBase + "/index.php"
 	if uid != "" {
-		target = strings.TrimRight(baseURL, "/") + "/userdetails.php?id=" + url.QueryEscape(uid)
+		target = normBase + "/userdetails.php?id=" + url.QueryEscape(uid)
 	} else if isTJUPTDomain(dom) {
-		target = strings.TrimRight(baseURL, "/") + "/torrents.php"
+		target = normBase + "/torrents.php"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -843,7 +844,7 @@ func (m *SiteAuthManager) verifyBySiteCookie(ctx context.Context, siteKey, baseU
 	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK || (resp.Request != nil && IsLoginRedirectURL(resp.Request.URL)) {
 		return false, ""
 	}
 	body := string(bodyBytes)
