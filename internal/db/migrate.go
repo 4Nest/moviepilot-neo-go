@@ -574,6 +574,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		)`, idPK, bigIntType, boolFalse),
 		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_path ON cloud_file_cache (storage_slug, cloud_path)`,
 		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_parent ON cloud_file_cache (parent_cid)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_slug_parent_dir_path ON cloud_file_cache (storage_slug, parent_cid, is_dir, cloud_path)`,
 
 		// 扩展表 4: offline_task_track
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS offline_task_track (
@@ -622,6 +623,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 			legacyTableDDLs = append(legacyTableDDLs, ddl)
 		}
 	}
+	legacyIndexDDLs = append(legacyIndexDDLs,
+		`CREATE INDEX IF NOT EXISTS ix_subscribehistory_tmdbid ON subscribehistory (tmdbid)`,
+		`CREATE INDEX IF NOT EXISTS idx_strm_record_updated_id ON strm_record (updated_at DESC, id DESC)`,
+	)
 
 	if err := d.WithTx(ctx, func(tx *Tx) error {
 		for _, ddl := range legacyTableDDLs {
@@ -651,27 +656,37 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 
 	// 增量维护 strm_record.mediainfo_status 冗余状态列及部分索引（将 ListPendingMediaInfoStrms 从 2.54s 全表 HashJoin 压至 <0.1ms）
-	addedMIStatus := false
-	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err == nil {
-		addedMIStatus = true
-	} else {
+	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err != nil {
 		msg := strings.ToLower(err.Error())
 		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
 			return fmt.Errorf("扩展 strm_record.mediainfo_status 失败: %w", err)
 		}
 	}
-	if addedMIStatus {
-		// 首次加列后按 strm_mediainfo_cache 一次性同步历史 ready/failed 状态
-		_, _ = d.Exec(ctx, `
-			UPDATE strm_record
-			SET mediainfo_status = COALESCE(
-				(SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.storage_slug = strm_record.storage_slug AND c.media_rel_path = strm_record.media_rel_path AND strm_record.media_rel_path != '' ORDER BY c.id DESC LIMIT 1),
-				'pending'
-			)
-			WHERE media_rel_path != ''
-		`)
-	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_pending_mi ON strm_record (updated_at DESC) WHERE mediainfo_status = 'pending' AND media_rel_path != ''`)
+	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_mediainfo_status ON strm_record (mediainfo_status)`)
+	// 幂等对账：修复旧版本已建列但尚未回填或被历史数据遗留为 pending 的 strm_record.mediainfo_status（仅扫描滞后行，按 storage_slug 多云隔离，健康库 0 行更新）
+	_, _ = d.Exec(ctx, `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE(
+			(SELECT c.probe_status FROM strm_mediainfo_cache c
+			 WHERE c.storage_slug = strm_record.storage_slug
+			   AND c.media_rel_path = strm_record.media_rel_path
+			   AND strm_record.media_rel_path != ''
+			   AND (strm_record.pick_code = '' OR c.pick_code = '' OR c.pick_code = strm_record.pick_code)
+			 ORDER BY CASE c.probe_status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, c.id DESC
+			 LIMIT 1),
+			'pending'
+		)
+		WHERE media_rel_path != ''
+		  AND (mediainfo_status = '' OR mediainfo_status = 'pending')
+		  AND EXISTS (
+			  SELECT 1 FROM strm_mediainfo_cache c
+			  WHERE c.storage_slug = strm_record.storage_slug
+			    AND c.media_rel_path = strm_record.media_rel_path
+			    AND (strm_record.pick_code = '' OR c.pick_code = '' OR c.pick_code = strm_record.pick_code)
+			    AND c.probe_status != 'pending'
+		  )
+	`)
 
 	// 增量维护 mcpapikey.scopes 权限范围列（兼容旧版无 scopes 列的存量库）
 	if _, err := d.Exec(ctx, `ALTER TABLE mcpapikey ADD COLUMN scopes TEXT NOT NULL DEFAULT '["read","subscribe","download","admin"]'`); err != nil {

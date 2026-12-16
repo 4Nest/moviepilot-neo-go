@@ -62,6 +62,15 @@ type allSubscribeLister interface {
 	ListAllSubscribes(ctx context.Context) ([]*chain.SubscribeRecord, error)
 }
 
+type liteSubscribeLister interface {
+	ListActiveSubscribesLite(ctx context.Context) ([]*chain.SubscribeRecord, error)
+	ListAllSubscribesLite(ctx context.Context) ([]*chain.SubscribeRecord, error)
+}
+
+type compactSubscribeLister interface {
+	ListAllSubscribesCompactDecisions(ctx context.Context) ([]*chain.SubscribeRecord, error)
+}
+
 func (s *Server) listAllUnarchivedSubscribes(ctx context.Context) ([]*chain.SubscribeRecord, error) {
 	if s.deps.SubscribeRepo == nil {
 		return nil, nil
@@ -70,6 +79,45 @@ func (s *Server) listAllUnarchivedSubscribes(ctx context.Context) ([]*chain.Subs
 		return lister.ListAllSubscribes(ctx)
 	}
 	return s.deps.SubscribeRepo.ListActiveSubscribes(ctx)
+}
+
+func (s *Server) listAllUnarchivedSubscribesLite(ctx context.Context) ([]*chain.SubscribeRecord, error) {
+	if s.deps.SubscribeRepo == nil {
+		return nil, nil
+	}
+	if lister, ok := any(s.deps.SubscribeRepo).(liteSubscribeLister); ok {
+		return lister.ListAllSubscribesLite(ctx)
+	}
+	return s.listAllUnarchivedSubscribes(ctx)
+}
+
+func (s *Server) listActiveSubscribesLite(ctx context.Context) ([]*chain.SubscribeRecord, error) {
+	if s.deps.SubscribeRepo == nil {
+		return nil, nil
+	}
+	if lister, ok := any(s.deps.SubscribeRepo).(liteSubscribeLister); ok {
+		return lister.ListActiveSubscribesLite(ctx)
+	}
+	return s.deps.SubscribeRepo.ListActiveSubscribes(ctx)
+}
+
+func (s *Server) listAllUnarchivedSubscribesCompact(ctx context.Context) ([]*chain.SubscribeRecord, error) {
+	if s.deps.SubscribeRepo == nil {
+		return nil, nil
+	}
+	if lister, ok := any(s.deps.SubscribeRepo).(compactSubscribeLister); ok {
+		return lister.ListAllSubscribesCompactDecisions(ctx)
+	}
+	list, err := s.listAllUnarchivedSubscribes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, sub := range list {
+		if sub != nil && sub.DecisionSummary != nil {
+			sub.DecisionSummary = compactDecisionHistoryForList(sub.DecisionSummary)
+		}
+	}
+	return list, nil
 }
 
 func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
@@ -94,8 +142,17 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 			continue
 		}
 		if sub.DecisionSummary != nil {
-			// 返回给前端前深拷贝脱敏（不改动原记录，保证 ForceApproveCandidate 仍可使用完整下载链接）
-			sub.DecisionSummary = sanitizeDecisionHistoryForAPI(sub.DecisionSummary)
+			hasCandidates := false
+			for i := range sub.DecisionSummary.Rounds {
+				if len(sub.DecisionSummary.Rounds[i].Candidates) > 0 {
+					hasCandidates = true
+					break
+				}
+			}
+			if hasCandidates {
+				// 返回给前端前深拷贝脱敏（不改动原记录，保证 ForceApproveCandidate 仍可使用完整下载链接）
+				sub.DecisionSummary = sanitizeDecisionHistoryForAPI(sub.DecisionSummary)
+			}
 		}
 		if sub.Note != nil {
 			if sub.ReleaseGroup == "" {
@@ -186,14 +243,14 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if s.deps.SiteChain != nil && s.deps.SubscribeChain != nil && s.deps.SubscribeRepo != nil {
-		if subs, err := s.deps.SubscribeRepo.ListActiveSubscribes(r.Context()); err == nil && len(subs) > 0 {
+		if subs, err := s.listActiveSubscribesLite(r.Context()); err == nil && len(subs) > 0 {
 			rssSiteIDs, explicitEmpty := s.readRssSiteIDs(r.Context())
 			if !explicitEmpty || len(rssSiteIDs) > 0 {
 				targetSiteIDs, hasActive := chain.CollectSubscribedRSSSiteIDs(subs, rssSiteIDs)
 				if hasActive {
 					if torrents, ferr := s.deps.SiteChain.FetchRSSFeeds(r.Context(), targetSiteIDs, 4); ferr == nil && len(torrents) > 0 {
 						rssFetched = len(torrents)
-						rssMatched, _ = s.deps.SubscribeChain.ProcessRSSBatch(r.Context(), torrents)
+						rssMatched, _ = s.deps.SubscribeChain.ProcessRSSBatchWithSubs(r.Context(), torrents, subs)
 					}
 				}
 			}
@@ -242,7 +299,17 @@ func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	list, err := s.listAllUnarchivedSubscribes(r.Context())
+	includeDecisions := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_decisions")), "true")
+	var (
+		list []*chain.SubscribeRecord
+		err  error
+	)
+	if includeDecisions {
+		list, err = s.listAllUnarchivedSubscribes(r.Context())
+	} else {
+		// 先以紧凑模式加载（跳过巨型 candidates 反序列化与脱敏），再做视图补充
+		list, err = s.listAllUnarchivedSubscribesCompact(r.Context())
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询订阅列表失败")
 		return
@@ -251,14 +318,6 @@ func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 		list = []*chain.SubscribeRecord{}
 	}
 	s.enrichSubscribeViews(list)
-	includeDecisions := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_decisions")), "true")
-	if !includeDecisions {
-		for _, sub := range list {
-			if sub != nil && sub.DecisionSummary != nil {
-				sub.DecisionSummary = compactDecisionHistoryForList(sub.DecisionSummary)
-			}
-		}
-	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -1112,6 +1171,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 			"actor", actorFromContext(r.Context()),
 		)
 	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(merged.ID)
+	}
 	s.invalidateSubscribeCalendarCache()
 
 	// 从数据库重新读取已持久化的订阅记录构造响应，杜绝未落库字段回显造成 PUT 与 GET 不一致
@@ -1172,6 +1234,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Bus != nil {
@@ -1264,6 +1327,9 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 			"actor", actorFromContext(ctx),
 		)
 	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
+	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
@@ -1278,7 +1344,7 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 	season := parseIntQuery(r, "season", -1)
 	epGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
 
-	list, err := s.listAllUnarchivedSubscribes(r.Context())
+	list, err := s.listAllUnarchivedSubscribesLite(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, nil)
 		return
@@ -1320,6 +1386,9 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 		if subEG != epGroup {
 			continue
 		}
+		if full, ferr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), sub.ID); ferr == nil && full != nil {
+			sub = full
+		}
 		s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 		writeJSON(w, http.StatusOK, sub)
 		return
@@ -1354,7 +1423,7 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		}
 		s.subCalMu.RUnlock()
 	}
-	list, err := s.listAllUnarchivedSubscribes(r.Context())
+	list, err := s.listAllUnarchivedSubscribesLite(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -1431,7 +1500,7 @@ func (s *Server) handleSubscribePopular(w http.ResponseWriter, r *http.Request) 
 	}
 	// 补齐 tmdbid 与当前已订阅映射，兼容老 Neo 热门订阅卡片字段
 	subTMDB := make(map[int]bool)
-	if list, lerr := s.listAllUnarchivedSubscribes(r.Context()); lerr == nil {
+	if list, lerr := s.listAllUnarchivedSubscribesLite(r.Context()); lerr == nil {
 		for _, sub := range list {
 			if sub != nil && sub.TMDBID > 0 {
 				subTMDB[sub.TMDBID] = true
@@ -1616,6 +1685,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "已清空订阅已完成进度",
@@ -1693,6 +1763,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 			"actor", actorFromContext(r.Context()),
 		)
 	}
+	s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅进度重算完成", Data: sub})

@@ -41,6 +41,12 @@ type DoubanConfig struct {
 	HTTPClient    *http.Client
 }
 
+const (
+	doubanSubjectCacheTTL = 1 * time.Hour
+	doubanSearchCacheTTL  = 15 * time.Minute
+	doubanSearchEnrichCap = 5
+)
+
 // DoubanClient 实现豆瓣移动端 Rexxar 主通道 + Web 页面/Suggest 兜底并发补全客户端。
 type DoubanClient struct {
 	rexxarBase string
@@ -49,6 +55,11 @@ type DoubanClient struct {
 	ua         string
 	mu         sync.RWMutex
 	client     *http.Client
+
+	subjectCache *ttlLRUCache[*domain.MediaInfo]
+	subjectSF    *singleflightGroup[*domain.MediaInfo]
+	searchCache  *ttlLRUCache[[]DiscoverItem]
+	searchSF     *singleflightGroup[[]DiscoverItem]
 }
 
 // NewDoubanClient 构造豆瓣双通道客户端。
@@ -58,11 +69,15 @@ func NewDoubanClient(cfg DoubanConfig) *DoubanClient {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &DoubanClient{
-		rexxarBase: strings.TrimRight(firstNonEmpty(cfg.RexxarBaseURL, defaultDoubanRexxarBase), "/"),
-		webBase:    strings.TrimRight(firstNonEmpty(cfg.WebBaseURL, defaultDoubanWebBase), "/"),
-		cookie:     strings.TrimSpace(cfg.Cookie),
-		ua:         firstNonEmpty(cfg.UserAgent, defaultDoubanUA),
-		client:     hc,
+		rexxarBase:   strings.TrimRight(firstNonEmpty(cfg.RexxarBaseURL, defaultDoubanRexxarBase), "/"),
+		webBase:      strings.TrimRight(firstNonEmpty(cfg.WebBaseURL, defaultDoubanWebBase), "/"),
+		cookie:       strings.TrimSpace(cfg.Cookie),
+		ua:           firstNonEmpty(cfg.UserAgent, defaultDoubanUA),
+		client:       hc,
+		subjectCache: newTTLLRUCache[*domain.MediaInfo](1024),
+		subjectSF:    newSingleflightGroup[*domain.MediaInfo](),
+		searchCache:  newTTLLRUCache[[]DiscoverItem](512),
+		searchSF:     newSingleflightGroup[[]DiscoverItem](),
 	}
 }
 
@@ -101,6 +116,22 @@ func ExtractDoubanID(raw string) string {
 	return ""
 }
 
+// ErrDoubanRateLimited 表示触发了豆瓣 IP 速率限制或风控拦截（如 subject_ip_rate_limit / 1309 / 403 / 429）。
+var ErrDoubanRateLimited = errors.New("豆瓣触发 IP 速率限制 (subject_ip_rate_limit)")
+
+func looksLikeDoubanRateLimitBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "subject_ip_rate_limit") ||
+		strings.Contains(low, `"code":1309`) ||
+		strings.Contains(low, `"code": 1309`) ||
+		strings.Contains(low, "检测到有异常请求") ||
+		strings.Contains(low, "sec.douban.com") ||
+		strings.Contains(low, "misc/sorry")
+}
+
 func (c *DoubanClient) doGet(ctx context.Context, targetURL string, accept string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -128,6 +159,9 @@ func (c *DoubanClient) doGet(ctx context.Context, targetURL string, accept strin
 	if err != nil {
 		return nil, errors.New("豆瓣读取响应失败")
 	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || looksLikeDoubanRateLimitBody(body) {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrDoubanRateLimited, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("豆瓣请求失败: HTTP %d", resp.StatusCode)
 	}
@@ -146,29 +180,77 @@ func (c *DoubanClient) getJSONMap(ctx context.Context, targetURL string) (map[st
 	return m, nil
 }
 
-// GetSubject 采用「Rexxar 移动端 API -> Web subject 页面 JSON-LD 兜底」双通道拉取条目详情。
+// GetSubject 采用「Rexxar 移动端 API -> Web subject 页面 JSON-LD 兜底」双通道拉取条目详情（内置 1h LRU+Singleflight 缓存）。
+// ClearCache 清空豆瓣条目详情与搜索内存缓存（供系统缓存清理面板调用）。
+func (c *DoubanClient) ClearCache() {
+	if c == nil {
+		return
+	}
+	if c.subjectCache != nil {
+		c.subjectCache.clear()
+	}
+	if c.searchCache != nil {
+		c.searchCache.clear()
+	}
+}
+
 func (c *DoubanClient) GetSubject(ctx context.Context, idOrURL string) (*domain.MediaInfo, error) {
+	return c.GetSubjectWithOptions(ctx, idOrURL, false)
+}
+
+// GetSubjectWithOptions 获取豆瓣条目详情；forceRefresh 为 true 时跳过本地缓存重新拉取并刷新缓存。
+func (c *DoubanClient) GetSubjectWithOptions(ctx context.Context, idOrURL string, forceRefresh bool) (*domain.MediaInfo, error) {
 	subjectID := ExtractDoubanID(idOrURL)
 	if subjectID == "" {
 		return nil, errors.New("无效的豆瓣条目 ID 或链接")
 	}
 
-	// 主通道：移动端 Rexxar API
-	rexxarURL := fmt.Sprintf("%s/subject/%s", c.rexxarBase, subjectID)
-	detail, rexxarErr := c.getJSONMap(ctx, rexxarURL)
-	if rexxarErr == nil && strings.TrimSpace(anyToStr(detail["title"])) != "" {
-		return parseDoubanRexxarDetail(subjectID, detail), nil
+	if !forceRefresh {
+		if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
+			return cloneMediaInfoPtr(cached), nil
+		}
 	}
 
-	// 兜底通道：Web 详情页 JSON-LD + IMDb 解析
-	webInfo, webErr := c.fetchWebSubjectFallback(ctx, subjectID)
-	if webErr == nil && webInfo != nil {
-		return webInfo, nil
+	sfKey := subjectID
+	if forceRefresh {
+		sfKey = subjectID + "|force"
 	}
-	if rexxarErr != nil {
-		return nil, fmt.Errorf("豆瓣双通道均失败 (rexxar: %v; web: %v)", rexxarErr, webErr)
+	info, err := c.subjectSF.Do(ctx, sfKey, func(callCtx context.Context) (*domain.MediaInfo, error) {
+		if !forceRefresh {
+			if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
+				return cached, nil
+			}
+		}
+		// 主通道：移动端 Rexxar API
+		rexxarURL := fmt.Sprintf("%s/subject/%s", c.rexxarBase, subjectID)
+		detail, rexxarErr := c.getJSONMap(callCtx, rexxarURL)
+		if rexxarErr == nil && strings.TrimSpace(anyToStr(detail["title"])) != "" {
+			parsed := parseDoubanRexxarDetail(subjectID, detail)
+			c.subjectCache.set(subjectID, parsed, doubanSubjectCacheTTL)
+			return parsed, nil
+		}
+
+		// 兜底通道：Web 详情页 JSON-LD + IMDb 解析
+		webInfo, webErr := c.fetchWebSubjectFallback(callCtx, subjectID)
+		if webErr == nil && webInfo != nil {
+			c.subjectCache.set(subjectID, webInfo, doubanSubjectCacheTTL)
+			return webInfo, nil
+		}
+		if rexxarErr != nil && webErr != nil {
+			return nil, fmt.Errorf("豆瓣双通道均失败 (rexxar: %w; web: %w)", rexxarErr, webErr)
+		}
+		if rexxarErr != nil {
+			return nil, fmt.Errorf("豆瓣 Rexxar 失败: %w", rexxarErr)
+		}
+		if webErr != nil {
+			return nil, fmt.Errorf("豆瓣 Web 兜底失败: %w", webErr)
+		}
+		return nil, errors.New("豆瓣未返回可用条目详情")
+	})
+	if err != nil || info == nil {
+		return nil, err
 	}
-	return nil, errors.New("豆瓣未返回可用条目详情")
+	return cloneMediaInfoPtr(info), nil
 }
 
 func parseDoubanRexxarDetail(subjectID string, detail map[string]any) *domain.MediaInfo {
@@ -325,7 +407,20 @@ func (c *DoubanClient) fetchWebSubjectFallback(ctx context.Context, subjectID st
 
 	if m := reHTMLTitle.FindStringSubmatch(htmlStr); len(m) >= 2 {
 		title := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[1]), "(豆瓣)"))
+		lowTitle := strings.ToLower(title)
 		if title != "" {
+			if strings.Contains(lowTitle, "禁止访问") ||
+				strings.Contains(lowTitle, "异常请求") ||
+				strings.Contains(lowTitle, "登录豆瓣") ||
+				strings.Contains(lowTitle, "安全验证") ||
+				strings.Contains(lowTitle, "captcha") ||
+				strings.Contains(lowTitle, "forbidden") ||
+				strings.Contains(lowTitle, "403") {
+				return nil, fmt.Errorf("%w: Web 返回拦截页 (%s)", ErrDoubanRateLimited, title)
+			}
+			if strings.Contains(lowTitle, "页面不存在") || strings.Contains(lowTitle, "404") || strings.Contains(lowTitle, "not found") {
+				return nil, fmt.Errorf("豆瓣条目不存在 (%s)", title)
+			}
 			return &domain.MediaInfo{
 				Source:   SourceDouban,
 				Type:     domain.MediaTypeUnknown,
@@ -349,7 +444,7 @@ type doubanSearchCandidate struct {
 	subtitle      string
 }
 
-// Search 双通道搜索豆瓣（Rexxar 搜索失败自动回退 Web subject_suggest），并并发补全前 N 条详情。
+// Search 双通道搜索豆瓣（Rexxar 搜索失败自动回退 Web subject_suggest），内置 15m 缓存并限幅并发补全前 N 条详情。
 func (c *DoubanClient) Search(ctx context.Context, keyword string, limit int) ([]DiscoverItem, error) {
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
@@ -359,73 +454,96 @@ func (c *DoubanClient) Search(ctx context.Context, keyword string, limit int) ([
 		limit = 10
 	}
 
-	candidates, err := c.searchRexxar(ctx, kw, limit)
-	if err != nil {
-		candidates, err = c.searchWebSuggest(ctx, kw, limit)
+	cacheKey := fmt.Sprintf("%s|%d", strings.ToLower(kw), limit)
+	if cached, ok := c.searchCache.get(cacheKey); ok {
+		return cloneDiscoverItems(cached), nil
+	}
+
+	resItems, err := c.searchSF.Do(ctx, cacheKey, func(callCtx context.Context) ([]DiscoverItem, error) {
+		if cached, ok := c.searchCache.get(cacheKey); ok {
+			return cached, nil
+		}
+		candidates, err := c.searchRexxar(callCtx, kw, limit)
 		if err != nil {
-			return nil, err
+			candidates, err = c.searchWebSuggest(callCtx, kw, limit)
+			if err != nil {
+				return nil, err
+			}
 		}
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
+		if len(candidates) == 0 {
+			return nil, nil
+		}
 
-	// 并发补全详情（最大 4 路并发）
-	enriched := make([]*domain.MediaInfo, len(candidates))
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for i, cand := range candidates {
-		wg.Add(1)
-		go func(idx int, subjectID string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-sem }()
-			if info, derr := c.GetSubject(ctx, subjectID); derr == nil && info != nil {
-				enriched[idx] = info
-			}
-		}(i, cand.id)
-	}
-	wg.Wait()
+		// 并发补全前 min(len, doubanSearchEnrichCap) 条详情（复用 GetSubject 1h 缓存，避免搜索结果引发 20-40 次 N+1 HTTP 风暴）
+		enrichN := len(candidates)
+		if enrichN > doubanSearchEnrichCap {
+			enrichN = doubanSearchEnrichCap
+		}
+		enriched := make([]*domain.MediaInfo, enrichN)
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i := 0; i < enrichN; i++ {
+			cand := candidates[i]
+			wg.Add(1)
+			go func(idx int, subjectID string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-callCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				if info, derr := c.GetSubject(callCtx, subjectID); derr == nil && info != nil {
+					enriched[idx] = info
+				}
+			}(i, cand.id)
+		}
+		wg.Wait()
 
-	out := make([]DiscoverItem, 0, len(candidates))
-	for i, cand := range candidates {
-		info := enriched[i]
-		item := DiscoverItem{
-			Source:        SourceDouban,
-			Category:      "search",
-			Type:          cand.mediaType,
-			Title:         cand.title,
-			OriginalTitle: cand.originalTitle,
-			Year:          cand.year,
-			DoubanID:      cand.id,
-			PosterPath:    cand.poster,
-			Overview:      cand.subtitle,
-			VoteAverage:   cand.rating,
-		}
-		if info != nil {
-			item.Title = firstNonEmpty(info.Title, item.Title)
-			item.OriginalTitle = firstNonEmpty(info.OriginalTitle, item.OriginalTitle)
-			item.EnTitle = firstNonEmpty(info.EnTitle, item.EnTitle)
-			item.Year = firstNonEmpty(info.Year, item.Year)
-			item.IMDBID = firstNonEmpty(info.IMDBID, item.IMDBID)
-			item.PosterPath = firstNonEmpty(info.PosterPath, item.PosterPath)
-			item.Overview = firstNonEmpty(info.Overview, item.Overview)
-			if info.VoteAverage > 0 {
-				item.VoteAverage = info.VoteAverage
+		out := make([]DiscoverItem, 0, len(candidates))
+		for i, cand := range candidates {
+			var info *domain.MediaInfo
+			if i < enrichN {
+				info = enriched[i]
 			}
-			if info.Type != "" && info.Type != domain.MediaTypeUnknown {
-				item.Type = info.Type
+			item := DiscoverItem{
+				Source:        SourceDouban,
+				Category:      "search",
+				Type:          cand.mediaType,
+				Title:         cand.title,
+				OriginalTitle: cand.originalTitle,
+				Year:          cand.year,
+				DoubanID:      cand.id,
+				PosterPath:    cand.poster,
+				Overview:      cand.subtitle,
+				VoteAverage:   cand.rating,
 			}
-			item.Genres = info.Genres
-			item.ReleaseDate = info.ReleaseDate
+			if info != nil {
+				item.Title = firstNonEmpty(info.Title, item.Title)
+				item.OriginalTitle = firstNonEmpty(info.OriginalTitle, item.OriginalTitle)
+				item.EnTitle = firstNonEmpty(info.EnTitle, item.EnTitle)
+				item.Year = firstNonEmpty(info.Year, item.Year)
+				item.IMDBID = firstNonEmpty(info.IMDBID, item.IMDBID)
+				item.PosterPath = firstNonEmpty(info.PosterPath, item.PosterPath)
+				item.Overview = firstNonEmpty(info.Overview, item.Overview)
+				if info.VoteAverage > 0 {
+					item.VoteAverage = info.VoteAverage
+				}
+				if info.Type != "" && info.Type != domain.MediaTypeUnknown {
+					item.Type = info.Type
+				}
+				item.Genres = info.Genres
+				item.ReleaseDate = info.ReleaseDate
+			}
+			out = append(out, item)
 		}
-		out = append(out, item)
+		c.searchCache.set(cacheKey, out, doubanSearchCacheTTL)
+		return out, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return cloneDiscoverItems(resItems), nil
 }
 
 func (c *DoubanClient) searchRexxar(ctx context.Context, keyword string, limit int) ([]doubanSearchCandidate, error) {

@@ -901,11 +901,12 @@ func isContextCancelTransferError(errMsg string) bool {
 type TransferHashState struct {
 	Handled                bool
 	Succeeded              bool
-	HasPendingCloudGuard   bool               // 是否存在未成功、无致命失败、仅因 115 风控/限流失败待自动重整的文件
-	MaxCloudGuardFailCount int                // 待重整文件累计风控失败最大次数（防极端异常死循环封顶）
-	CloudGuardLogIDsBySrc  map[string][]int64 // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
-	SucceededSrcs          map[string]bool    // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
-	FatalFailedSrcs        map[string]bool    // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
+	HandledSrcs            map[string]struct{} // 规范化 src -> 已终结处理（成功或致命失败，不含取消/待风控重整）
+	HasPendingCloudGuard   bool                // 是否存在未成功、无致命失败、仅因 115 风控/限流失败待自动重整的文件
+	MaxCloudGuardFailCount int                 // 待重整文件累计风控失败最大次数（防极端异常死循环封顶）
+	CloudGuardLogIDsBySrc  map[string][]int64  // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
+	SucceededSrcs          map[string]bool     // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
+	FatalFailedSrcs        map[string]bool     // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
 }
 
 // NormalizeTransferSrcKey 规范化本地源路径作为同种子内文件匹配键。
@@ -982,10 +983,12 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			}
 
 			st := out[key]
+			rowHandled := false
 			if status {
 				st.Succeeded = true
 				st.Handled = true
 				agg.succeeded = true
+				rowHandled = true
 			} else if isContextCancelTransferError(errMsg) {
 				// 重启/上下文取消：不置 Handled，允许下轮恢复整理
 			} else if IsCloudGuardTransferError(errMsg) {
@@ -997,6 +1000,13 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			} else {
 				st.Handled = true
 				agg.fatalFailed = true
+				rowHandled = true
+			}
+			if rowHandled && srcKey != "" {
+				if st.HandledSrcs == nil {
+					st.HandledSrcs = make(map[string]struct{})
+				}
+				st.HandledSrcs[srcKey] = struct{}{}
 			}
 			out[key] = st
 		}
@@ -1735,13 +1745,9 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 			matchIdx = otherIdx
 		}
 		stats[matchIdx].Total++
-		isDead := failCnt > 0
-		if !isDead && strings.TrimSpace(strmPath) != "" {
-			if _, statErr := os.Stat(strmPath); statErr != nil && os.IsNotExist(statErr) {
-				isDead = true
-			}
-		}
-		if isDead {
+		// 仅基于数据库播放失败计数汇总失效数，杜绝在 SQLite 游标内对 3.5 万行逐条执行同步磁盘 os.Stat；
+		// 物理文件缺失巡检交由独立后台 StrmAudit 任务异步执行。
+		if failCnt > 0 {
 			stats[matchIdx].Dead++
 		}
 		if !(uploaded.Valid && uploaded.Bool) && !transferID.Valid {
@@ -1763,6 +1769,53 @@ func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord)
 		rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode, rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, now,
 	)
 	return err
+}
+
+// UpsertCloudFileCacheBatch 分批（每批最多 500 行单事务）批量写入 115 本地目录树节点，消除全量扫盘数万次单行 SQLite 写事务放大。
+func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCacheRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	const q = `INSERT INTO cloud_file_cache (storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
+		parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
+		sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at`
+	now := time.Now().UTC()
+	for start := 0; start < len(recs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(recs) {
+			end = len(recs)
+		}
+		batch := recs[start:end]
+		if err := d.WithTx(ctx, func(tx *Tx) error {
+			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(q))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, rec := range batch {
+				if rec.StorageSlug == "" || rec.RemoteFileID == "" {
+					continue
+				}
+				ts := rec.UpdatedAt
+				if ts.IsZero() {
+					ts = now
+				}
+				if _, err := stmt.ExecContext(ctx,
+					rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode,
+					rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, ts,
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID string) error {

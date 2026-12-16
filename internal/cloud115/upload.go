@@ -199,10 +199,10 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	}
 	norm := normalizeCloudPath(cloudPath, false)
 	sfKey := "getitem:" + norm
-	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
+	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		form := url.Values{}
 		form.Set("path", norm)
-		raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
+		raw, err := c.doOpenAPIRequest(sfCtx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
 		}
@@ -217,9 +217,14 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
 		}
 		if info.FileID.String() == "" {
+			c.invalidateFolderCache(norm)
 			return (*FileItem)(nil), nil
 		}
-		return info.toFileItem(c.cfg.StorageSlug, norm, 0), nil
+		item := info.toFileItem(c.cfg.StorageSlug, norm, 0)
+		if item != nil && item.IsDir {
+			c.putCachedFolder(item)
+		}
+		return item, nil
 	})
 	if err != nil {
 		return nil, err
@@ -356,8 +361,18 @@ func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority
 	}
 	normDir := normalizeCloudPath(dirPath, true)
 	sfKey := fmt.Sprintf("listdir:%s:%d", cid, maxItems)
-	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
-		return c.listDirLimitedUncached(ctx, priority, cid, normDir, maxItems)
+	sfTimeout := 60 * time.Second
+	if maxItems <= 0 {
+		// 全量无上限翻页（如 P2 全盘扫描/自愈）在低 QPS 或短暂流控退避下可能耗时较长，给予更宽裕超时避免半途中断
+		sfTimeout = 10 * time.Minute
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > sfTimeout && rem <= 15*time.Minute {
+			sfTimeout = rem
+		}
+	}
+	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, sfTimeout, func(sfCtx context.Context) (any, error) {
+		return c.listDirLimitedUncached(sfCtx, priority, cid, normDir, maxItems)
 	})
 	if err != nil {
 		return nil, err
@@ -487,7 +502,7 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	if err := unmarshalObjectOrEmpty(parsed.Data, &data); err != nil {
 		return nil, err
 	}
-	return &FileItem{
+	item := &FileItem{
 		Storage:    c.cfg.StorageSlug,
 		FileID:     data.FileID.String(),
 		ParentCID:  parentCID,
@@ -495,48 +510,117 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 		Path:       newPath,
 		IsDir:      true,
 		ModifyTime: time.Now().Unix(),
-	}, nil
+	}
+	c.putCachedFolder(item)
+	return item, nil
 }
 
-// EnsureFolder 确保多级云端目录存在（不存在逐级创建）。
+// EnsureFolder 确保多级云端目录存在（优先命中本地 TTL 目录缓存并从最深已知祖先向下创建，避免从根目录逐层 ListDir 翻页；
+// 若命中过期缓存目录导致创建/列举失败，自动失效缓存并回退无缓存重试一次）。
 func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, error) {
+	item, usedCache, err := c.ensureFolderOnce(ctx, cloudDir, true)
+	if err != nil && usedCache {
+		c.invalidateFolderCache("")
+		return c.ensureFolderUncached(ctx, cloudDir)
+	}
+	return item, err
+}
+
+func (c *Client) ensureFolderUncached(ctx context.Context, cloudDir string) (*FileItem, error) {
+	item, _, err := c.ensureFolderOnce(ctx, cloudDir, false)
+	return item, err
+}
+
+func (c *Client) ensureFolderOnce(ctx context.Context, cloudDir string, allowCache bool) (*FileItem, bool, error) {
 	if err := domain.AssertNotHTTPURL(cloudDir); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	norm := normalizeCloudPath(cloudDir, true)
 	if norm == "/" {
-		return &FileItem{Storage: c.cfg.StorageSlug, FileID: "0", Path: "/", Name: "/", IsDir: true}, nil
+		return &FileItem{Storage: c.cfg.StorageSlug, FileID: "0", Path: "/", Name: "/", IsDir: true}, false, nil
 	}
-	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil {
-		return existing, nil
+	if allowCache {
+		if cached, ok := c.getCachedFolder(norm); ok {
+			return cached, true, nil
+		}
+	}
+	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil && existing.IsDir {
+		c.putCachedFolder(existing)
+		return existing, false, nil
+	}
+
+	rawSegs := strings.Split(strings.Trim(norm, "/"), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s != "" {
+			segs = append(segs, s)
+		}
 	}
 	cur := &FileItem{Storage: c.cfg.StorageSlug, FileID: "0", Path: "/", IsDir: true}
-	for _, seg := range strings.Split(strings.Trim(norm, "/"), "/") {
-		if seg == "" {
-			continue
-		}
-		children, err := c.ListDir(ctx, domain.QoSP1Transfer, cur.FileID, cur.Path)
-		if err != nil {
-			return nil, err
-		}
-		var found *FileItem
-		for i := range children {
-			if children[i].IsDir && children[i].Name == seg {
-				found = &children[i]
+	startIdx := 0
+	usedCache := false
+
+	// 1. 优先从最深父目录向上命中内存 TTL 目录缓存（0 次 OpenAPI 请求）
+	if allowCache {
+		for i := len(segs) - 1; i >= 1; i-- {
+			prefix := "/" + strings.Join(segs[:i], "/")
+			if cached, ok := c.getCachedFolder(prefix); ok {
+				cur = cached
+				startIdx = i
+				usedCache = true
 				break
 			}
 		}
-		if found != nil {
-			cur = found
-			continue
+	}
+	// 2. 若本地缓存均未命中，再向上用轻量 GetItem 定位最深已存在祖先（免逐层全量 ListDir 翻页）
+	if startIdx == 0 {
+		for i := len(segs) - 1; i >= 1; i-- {
+			prefix := "/" + strings.Join(segs[:i], "/")
+			if found, err := c.GetItem(ctx, prefix); err == nil && found != nil && found.IsDir {
+				c.putCachedFolder(found)
+				cur = found
+				startIdx = i
+				break
+			}
+		}
+	}
+
+	for i := startIdx; i < len(segs); i++ {
+		seg := segs[i]
+		nextPath := normalizeCloudPath(path.Join(cur.Path, seg), true)
+		if allowCache {
+			if cached, ok := c.getCachedFolder(nextPath); ok {
+				cur = cached
+				usedCache = true
+				continue
+			}
 		}
 		created, err := c.CreateFolder(ctx, cur.FileID, cur.Path, seg)
-		if err != nil {
-			return nil, err
+		if err == nil && created != nil {
+			c.putCachedFolder(created)
+			cur = created
+			continue
 		}
-		cur = created
+		// 兼容未返回 20004 的异常场景：兜底通过 ListDir 查回同名子目录
+		children, lerr := c.ListDir(ctx, domain.QoSP1Transfer, cur.FileID, cur.Path)
+		if lerr != nil {
+			return nil, usedCache, err
+		}
+		var found *FileItem
+		for j := range children {
+			if children[j].IsDir && children[j].Name == seg {
+				cp := children[j]
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			return nil, usedCache, err
+		}
+		c.putCachedFolder(found)
+		cur = found
 	}
-	return cur, nil
+	return cur, usedCache, nil
 }
 
 // Rename 重命名云端单个文件或目录。
@@ -557,6 +641,7 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 重命名未确认成功")
 	}
+	c.invalidateFolderCacheByFileIDs(fileID)
 	return nil
 }
 
@@ -578,6 +663,7 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) err
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 移动未确认成功")
 	}
+	c.invalidateFolderCacheByFileIDs(fileIDs...)
 	return nil
 }
 
@@ -655,6 +741,10 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 删除未确认成功")
 	}
+	if item.Path != "" {
+		c.invalidateFolderCache(item.Path)
+	}
+	c.invalidateFolderCacheByIDs(item.IsDir && item.Path == "", fid)
 	return nil
 }
 
@@ -974,10 +1064,26 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 		Percent:    0,
 	})
 
-	// Step 1 & Step 2: 初始化与 700/701 二次挑战
-	initData, err := c.negotiateUploadSession(ctx, localPath, newName, fileSize, targetParam, fileSHA1, filePreID)
-	if err != nil {
-		return nil, err
+	// Step 1 & Step 2: 初始化与 700/701 二次挑战（若刚完成秒传探测且未命中，直接复用短期缓存的 init 会话省去重复 /open/upload/init）
+	var initData *uploadInitData
+	if !opts.RapidOnly {
+		if cached, ok := c.popPendingInitSession(rKey, 2*time.Minute); ok {
+			initData = cached
+		}
+	}
+	if initData == nil {
+		initData, err = c.negotiateUploadSession(ctx, localPath, newName, fileSize, targetParam, fileSHA1, filePreID)
+		if err != nil {
+			if ctx.Err() == nil {
+				if targetDir.Path != "" {
+					c.invalidateFolderCache(targetDir.Path)
+				}
+				if targetCID != "" && targetCID != "0" {
+					c.invalidateFolderCacheByFileIDs(targetCID)
+				}
+			}
+			return nil, err
+		}
 	}
 
 	// Step 3: 秒传命中
@@ -1009,8 +1115,9 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 		}, nil
 	}
 
-	// 仅探测秒传模式：未命中时不进入 OSS 分片上传，由上层按延迟等待或跳过策略处理
+	// 仅探测秒传模式：未命中时不进入 OSS 分片上传，暂存 init 会话供紧随其后的实传复用，由上层按延迟等待或跳过策略处理
 	if opts.RapidOnly {
+		c.savePendingInitSession(rKey, *initData)
 		return &UploadOutcome{
 			Rapid:      false,
 			NeedUpload: true,
@@ -1328,6 +1435,55 @@ func verifyOSSCallbackJSON(body []byte) error {
 		return fmt.Errorf("cloud115 OSS 回调未确认成功: %s", firstNonEmptyTip(parsed.Error, parsed.Message))
 	}
 	return nil
+}
+
+func (c *Client) savePendingInitSession(key string, data uploadInitData) {
+	if c == nil || key == "" || data.Bucket == "" || data.Object == "" {
+		return
+	}
+	now := time.Now()
+	c.pendingInitMu.Lock()
+	if c.pendingInits == nil {
+		c.pendingInits = make(map[string]pendingInitSession)
+	}
+	if len(c.pendingInits) >= 256 {
+		cutoff := now.Add(-2 * time.Minute)
+		for k, v := range c.pendingInits {
+			if v.createdAt.Before(cutoff) {
+				delete(c.pendingInits, k)
+			}
+		}
+		if len(c.pendingInits) >= 256 {
+			for k := range c.pendingInits {
+				delete(c.pendingInits, k)
+				if len(c.pendingInits) < 192 {
+					break
+				}
+			}
+		}
+	}
+	c.pendingInits[key] = pendingInitSession{
+		data:      data,
+		createdAt: now,
+	}
+	c.pendingInitMu.Unlock()
+}
+
+func (c *Client) popPendingInitSession(key string, maxAge time.Duration) (*uploadInitData, bool) {
+	if c == nil || key == "" {
+		return nil, false
+	}
+	c.pendingInitMu.Lock()
+	ent, ok := c.pendingInits[key]
+	if ok {
+		delete(c.pendingInits, key)
+	}
+	c.pendingInitMu.Unlock()
+	if !ok || time.Since(ent.createdAt) > maxAge || ent.data.Bucket == "" || ent.data.Object == "" {
+		return nil, false
+	}
+	cp := ent.data
+	return &cp, true
 }
 
 func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetName string, fileSize int64, targetParam, fileSHA1, filePreID string) (*uploadInitData, error) {

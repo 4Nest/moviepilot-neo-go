@@ -291,23 +291,33 @@ func (e *Engine) ExecuteWithProgressHook(ctx context.Context, wf *Workflow, from
 
 func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback, progressCB func(action Action, completed bool)) ExecuteResult {
 	token := NewCancelToken(ctx)
+	defer token.cancel()
+	var wrappedOnStart func()
 	if wf != nil && wf.ID > 0 {
-		e.mu.Lock()
-		e.tokens[wf.ID] = token
-		e.mu.Unlock()
+		wfID := wf.ID
+		wrappedOnStart = func() {
+			e.mu.Lock()
+			e.tokens[wfID] = token
+			e.mu.Unlock()
+			if onStart != nil {
+				onStart()
+			}
+		}
 		defer func() {
 			e.mu.Lock()
-			if e.tokens[wf.ID] == token {
-				delete(e.tokens, wf.ID)
+			if e.tokens[wfID] == token {
+				delete(e.tokens, wfID)
 			}
 			e.mu.Unlock()
 		}()
+	} else {
+		wrappedOnStart = onStart
 	}
 	return ExecuteWorkflow(ctx, wf, ExecuteOptions{
 		Registry:         e.Registry,
 		Deps:             e.Deps,
 		Locker:           e.Locker,
-		OnStart:          onStart,
+		OnStart:          wrappedOnStart,
 		StepCallback:     cb,
 		ProgressCallback: progressCB,
 		CancelToken:      token,
@@ -762,20 +772,20 @@ func (e *dagExecutor) run() ExecuteResult {
 			if e.runningTasks < e.maxWorkers && len(e.queue) > 0 {
 				nodeID := e.popDispatchableNodeLocked()
 				if nodeID != "" {
-					snapshot := cloneViaJSON(e.ctx)
-					snapshot.EnsurePartitions()
+					shallowSnap := shallowSnapshotActionContext(e.ctx)
 					action := e.actions[nodeID]
-					inputs := e.buildActionInputsLocked(action)
 					runtimeData := e.buildActionRuntimeLocked(action)
 					e.mu.Unlock()
 
 					wg.Add(1)
-					go func(act Action, snap *ActionContext, inp, rt map[string]any) {
+					go func(act Action, shallow *ActionContext, rt map[string]any) {
 						defer wg.Done()
+						snap := finishDeepCloneActionContext(shallow)
+						inputs := e.buildActionInputsFromContext(act, snap)
 						nodeStart := time.Now()
-						res := e.executeActionWithRetry(act, snap, inp, rt)
+						res := e.executeActionWithRetry(act, snap, inputs, rt)
 						e.onNodeComplete(act, res, time.Since(nodeStart).Milliseconds())
-					}(action, snapshot, inputs, runtimeData)
+					}(action, shallowSnap, runtimeData)
 					goto nextLoop
 				}
 			}
@@ -988,7 +998,7 @@ func (e *dagExecutor) runActionWithLoopAndTimeout(
 }
 
 func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapsedMs int64) {
-	var cbCtx *ActionContext
+	var cbShallow *ActionContext
 	var cbState *ExecutionState
 	var shouldCallback bool
 	var cbCompleted bool
@@ -1044,6 +1054,7 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 				e.progressCallback(action, cbCompleted)
 			}
 			if e.stepCallback != nil {
+				cbCtx := finishDeepCloneActionContext(cbShallow)
 				e.stepCallback(action, cbCtx, cbState, cbCompleted)
 			}
 		}
@@ -1101,7 +1112,7 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 		shouldCallback = true
 		cbCompleted = false
 		if e.stepCallback != nil {
-			cbCtx = cloneViaJSON(e.ctx)
+			cbShallow = shallowSnapshotActionContext(e.ctx)
 			cbState = e.buildExecutionStateLocked()
 		}
 		return
@@ -1125,7 +1136,7 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 	shouldCallback = true
 	cbCompleted = true
 	if e.stepCallback != nil {
-		cbCtx = cloneViaJSON(e.ctx)
+		cbShallow = shallowSnapshotActionContext(e.ctx)
 		cbState = e.buildExecutionStateLocked()
 	}
 }
@@ -1420,7 +1431,7 @@ func (e *dagExecutor) buildExecutionStateLocked() *ExecutionState {
 	e.updateRuntimeStateLocked()
 	nodes := make(map[string]*NodeExecutionMeta, len(e.nodeMetadata))
 	for k, v := range e.nodeMetadata {
-		nodes[k] = cloneViaJSON(v)
+		nodes[k] = cloneNodeExecutionMeta(v)
 	}
 	outputs := make(map[string]map[string]any, len(e.ctx.NodeOutputs))
 	for k, v := range e.ctx.NodeOutputs {
@@ -1441,11 +1452,11 @@ func (e *dagExecutor) buildExecutionStateLocked() *ExecutionState {
 	}
 }
 
-func (e *dagExecutor) buildActionInputsLocked(action Action) map[string]any {
+func (e *dagExecutor) buildActionInputsFromContext(action Action, ctx *ActionContext) map[string]any {
 	inputs := make(map[string]any)
 	paths := parseInputPaths(action, e.registry.Contract(action.Type))
 	for _, p := range paths {
-		if val, err := resolveActionInput(p, e.ctx); err == nil {
+		if val, err := resolveActionInput(p, ctx); err == nil {
 			inputs[p] = val
 		}
 	}

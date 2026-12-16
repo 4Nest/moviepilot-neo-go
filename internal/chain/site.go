@@ -625,6 +625,11 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 				failedSites++
 				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
+				if c.sentinel != nil && ctx.Err() == nil {
+					lowErr := strings.ToLower(ferr.Error())
+					authFailed := strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403")
+					c.sentinel.RecordFailure(ctx, site.Def.Domain, ferr.Error(), authFailed)
+				}
 				if c.logger != nil {
 					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取失败：%s", siteLabel, safeErr),
 						"site", siteLabel, "domain", site.Def.Domain,

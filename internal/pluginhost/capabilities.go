@@ -91,6 +91,11 @@ type NetFetchGateway interface {
 	NetFetch(ctx context.Context, req pluginsdk.NetFetchRequest) (*pluginsdk.NetFetchResponse, error)
 }
 
+// SubscribeHistoryReader 可选窄接口：供微信消息转发等插件按 id 倒序只读查询已完成订阅历史。
+type SubscribeHistoryReader interface {
+	ListSubscribeHistory(ctx context.Context, limit int) ([]pluginsdk.SubscribeHistoryItem, error)
+}
+
 // NotifyGateway 封装发送与原地编辑通知（含 Telegram 海报 + 三按钮及审批人鉴权）。
 type NotifyGateway interface {
 	SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error)
@@ -157,6 +162,26 @@ type MediaRecognizeGateway interface {
 // MetadataGateway 复用宿主 TMDB 缓存与代理（API Key 永不出宿主）。
 type MetadataGateway interface {
 	GetTMDB(ctx context.Context, mediaType string, tmdbID int, language string) (*pluginsdk.TMDBMetadataResponse, error)
+}
+
+// DoubanMetadataGateway 可选元数据扩展接口：复用宿主 DoubanClient 查询豆瓣条目详情与限流状态。
+type DoubanMetadataGateway interface {
+	GetDouban(ctx context.Context, doubanID string, mediaType string) (*pluginsdk.DoubanMetadataResponse, error)
+}
+
+// TMDBMatchGateway 可选元数据扩展接口：按标题/年份/类型/季数匹配最佳 TMDB 条目详情。
+type TMDBMatchGateway interface {
+	MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error)
+}
+
+// RSSFetchGateway 可选元数据扩展接口：通过宿主 HTTP 客户端（可选复用系统 PROXY_HOST）抓取 RSS XML。
+type RSSFetchGateway interface {
+	FetchRSS(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error)
+}
+
+// MediaPresenceGateway 封装媒体库存在性查询（组合实时 Emby/Jellyfin + 本地快照 + 近期整理缓冲）。
+type MediaPresenceGateway interface {
+	CheckMediaExists(ctx context.Context, req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error)
 }
 
 // TransferHistoryGateway 为插件提供按 id 递增游标分页的整理历史查询（用于事件丢失补偿）。
@@ -226,6 +251,20 @@ type DomainNotifyAdapter struct {
 	ApproverFunc func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error)
 }
 
+type skipNotifyDispatchCtxKey struct{}
+
+func withSkipNotifyDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipNotifyDispatchCtxKey{}, true)
+}
+
+func shouldSkipNotifyDispatch(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipNotifyDispatchCtxKey{}).(bool)
+	return v
+}
+
 // SendMessage 转换并发信。
 func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	if a.Sender == nil {
@@ -244,14 +283,15 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		buttons = append(buttons, drow)
 	}
 	msgID, err := a.Sender.Send(ctx, domain.NotificationMessage{
-		Channel: req.Channel,
-		MType:   req.MType,
-		Title:   req.Title,
-		Text:    req.Text,
-		Image:   req.Image,
-		Link:    req.Link,
-		UserID:  req.UserID,
-		Buttons: buttons,
+		Channel:          req.Channel,
+		MType:            req.MType,
+		Title:            req.Title,
+		Text:             req.Text,
+		Image:            req.Image,
+		Link:             req.Link,
+		UserID:           req.UserID,
+		Buttons:          buttons,
+		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
 	})
 	if err != nil {
 		return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
@@ -304,6 +344,7 @@ type Capabilities struct {
 	Directories        DirectoryGateway
 	Storage            StorageGateway
 	MediaRecognize     MediaRecognizeGateway
+	MediaPresence      MediaPresenceGateway
 	Metadata           MetadataGateway
 	MetadataOptions    MetadataOptionsGateway
 	MediaSearch        MediaSearchGateway

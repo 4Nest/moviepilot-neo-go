@@ -1325,7 +1325,7 @@ func (s *Server) handlePostWebMessage(w http.ResponseWriter, r *http.Request) {
 		Channel: "web", Source: uname, MType: "交互", Title: title, Text: content, UserID: uname, Action: 0,
 	})
 	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(r.Context(), domain.EventNoticeMessage, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
+		s.deps.Bus.Publish(r.Context(), domain.EventMessageAction, map[string]any{"channel": "web", "user": uname, "title": title, "text": content})
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
