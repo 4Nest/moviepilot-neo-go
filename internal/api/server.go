@@ -150,6 +150,12 @@ type Server struct {
 	subCalItems     []map[string]any
 	subCalExpiresAt time.Time
 
+	localStorageMu        sync.RWMutex
+	localStorageTotal     uint64
+	localStorageUsed      uint64
+	localStorageAvail     uint64
+	localStorageExpiresAt time.Time
+
 	tplSaveMu       sync.Mutex
 	tplImgMu        sync.Mutex
 	notifyReadMu    sync.Mutex

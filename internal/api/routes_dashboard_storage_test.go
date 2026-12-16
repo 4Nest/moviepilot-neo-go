@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -42,6 +43,34 @@ func TestCollectLocalDirectoryPathsAndAggregateDiskUsage(t *testing.T) {
 			"download_path":   "/media2/movies/",
 			"library_storage": "local",
 			"library_path":    "/media/library/movies/", // 重复路径应去重
+		},
+		{
+			"name":            "已停用旧盘规则",
+			"enabled":         false,
+			"storage":         "local",
+			"download_path":   "/mnt/disabled_disk",
+			"library_storage": "local",
+			"library_path":    "/mnt/disabled_lib",
+		},
+		{
+			"name":            "云盘省略目标存储",
+			"storage":         "u115",
+			"download_path":   "/云盘/待整理2",
+			"library_storage": "",       // 应继承 storage=u115，不误判为 local
+			"library_path":    "/media", // 不应被误收集
+		},
+		{
+			"name":            "不整理模式隐藏目标路径",
+			"storage":         "local",
+			"download_path":   "/media/downloads/tv",
+			"monitor_type":    "", // 前端隐藏目标栏，跳过残留默认 library_path
+			"library_storage": "local",
+			"library_path":    "/media/stale_hidden",
+		},
+		{
+			"name":          "非绝对路径忽略",
+			"storage":       "local",
+			"download_path": "relative/path",
 		},
 	}
 
@@ -84,6 +113,59 @@ func TestCollectLocalDirectoryPathsAndAggregateDiskUsage(t *testing.T) {
 	fbTotal, fbUsed, fbAvail := aggregateLocalDiskUsage([]string{"/nonexistent/a", "/nonexistent/b"}, "/config", probe)
 	if fbTotal != 2_000 || fbUsed != 500 || fbAvail != 1_500 {
 		t.Fatalf("fallback to ConfigDir failed: total=%d used=%d avail=%d", fbTotal, fbUsed, fbAvail)
+	}
+
+	// 3. 尚未创建的叶子子目录应向上落到最近已挂载的非根祖先卷，但未挂载到根分区的目录不得误算根盘
+	ancestorMounts := map[string]fsUsageSample{
+		"/":       {fsKey: "fsid:1:1", total: 500, used: 100, avail: 400},
+		"/mnt":    {fsKey: "fsid:1:1", total: 500, used: 100, avail: 400}, // 与根分区相同
+		"/media":  {fsKey: "btrfs:pool1", total: 20_000, used: 8_000, avail: 12_000},
+		"/media2": {fsKey: "zfs:tank", total: 10_000, used: 2_000, avail: 8_000},
+		"/config": {fsKey: "fsid:9:9", total: 2_000, used: 500, avail: 1_500},
+	}
+	ancestorProbe := func(p string) (fsUsageSample, bool) {
+		s, ok := ancestorMounts[p]
+		return s, ok
+	}
+	aTotal, aUsed, aAvail := aggregateLocalDiskUsage(
+		[]string{"/media/movies/new", "/media2/anime/2026", "/mnt/usb_unmounted/movies"},
+		"/config",
+		ancestorProbe,
+	)
+	if aTotal != 30_000 || aUsed != 10_000 || aAvail != 20_000 {
+		t.Fatalf("ancestor walkup aggregation wrong: total=%d used=%d avail=%d (must include /media + /media2 and ignore /mnt on rootfs)", aTotal, aUsed, aAvail)
+	}
+}
+
+func TestParseMountinfoSourceForDev_BtrfsAndZFS(t *testing.T) {
+	const sampleMountinfo = `
+128 35 0:42 /@downloads /volume1/downloads rw,relatime shared:1 - btrfs /dev/mapper/cachedev_0 rw,ssd
+129 35 0:43 /@media /volume1/media rw,relatime shared:2 - btrfs /dev/mapper/cachedev_0 rw,ssd
+210 35 0:55 / /tank/downloads rw,relatime - zfs tank/downloads rw,xattr
+211 35 0:56 / /tank/media rw,relatime - zfs tank/media rw,xattr
+`
+	// Linux dev_t encoding for minor <= 255: (major << 8) | minor
+	dev42 := uint64(42)
+	dev43 := uint64(43)
+	maj42, min42 := linuxDevMajorMinor(dev42)
+	maj43, min43 := linuxDevMajorMinor(dev43)
+	ft1, src1, ok1 := parseMountinfoSourceForDev(sampleMountinfo, maj42, min42)
+	ft2, src2, ok2 := parseMountinfoSourceForDev(sampleMountinfo, maj43, min43)
+	if !ok1 || !ok2 || ft1 != "btrfs" || ft2 != "btrfs" || src1 != src2 || src1 != "/dev/mapper/cachedev_0" {
+		t.Fatalf("btrfs subvolumes should resolve to same mount source: (%v,%q,%q) vs (%v,%q,%q)", ok1, ft1, src1, ok2, ft2, src2)
+	}
+
+	maj55, min55 := linuxDevMajorMinor(55)
+	maj56, min56 := linuxDevMajorMinor(56)
+	_, zsrc1, zok1 := parseMountinfoSourceForDev(sampleMountinfo, maj55, min55)
+	_, zsrc2, zok2 := parseMountinfoSourceForDev(sampleMountinfo, maj56, min56)
+	if !zok1 || !zok2 {
+		t.Fatalf("zfs datasets should match mountinfo")
+	}
+	pool1 := strings.SplitN(zsrc1, "/", 2)[0]
+	pool2 := strings.SplitN(zsrc2, "/", 2)[0]
+	if pool1 != "tank" || pool2 != "tank" {
+		t.Fatalf("zfs datasets should normalize to same zpool 'tank', got %q and %q", pool1, pool2)
 	}
 }
 
