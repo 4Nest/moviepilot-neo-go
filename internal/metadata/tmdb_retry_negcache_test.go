@@ -1,8 +1,11 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,6 +241,85 @@ func TestAggregatorNegCacheSkipsTransientErrorsAndCachesNotFound(t *testing.T) {
 		}
 		if searchHits.Load() != firstHits {
 			t.Fatalf("明确 not_found 应命中负缓存不重发请求，before=%d after=%d", firstHits, searchHits.Load())
+		}
+	})
+}
+
+func TestTMDBAndAggregatorSuppressWarnOnContextCanceled(t *testing.T) {
+	const v3Key = "0123456789abcdef0123456789abcdef"
+
+	t.Run("在途请求被客户端取消时保留context.Canceled且不记降级WARN", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		tmdb := NewTMDBClient(TMDBConfig{
+			APIKeyOrToken: v3Key,
+			BaseURL:       srv.URL,
+			HTTPClient:    srv.Client(),
+		})
+		agg := NewAggregator(AggregatorConfig{TMDB: tmdb, Logger: logger})
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		_, err := agg.Discover(reqCtx, DiscoverRequest{
+			Sources:   []string{SourceTMDB},
+			MediaType: domain.MediaTypeMovie,
+			Category:  "discover",
+			Limit:     20,
+		})
+		if err == nil {
+			t.Fatalf("被取消的 Discover 请求应返回错误")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("TMDB 在途取消应保留 context.Canceled 包装，实际 err=%v", err)
+		}
+		if strings.Contains(err.Error(), v3Key) || strings.Contains(err.Error(), "api_key") {
+			t.Fatalf("取消错误严禁泄露 api_key: %v", err)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("客户端主动取消不应记录元数据降级 WARN 日志，实际=%s", logBuf.String())
+		}
+	})
+
+	t.Run("真实上游500故障仍正常记录降级WARN", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		tmdb := NewTMDBClient(TMDBConfig{
+			APIKeyOrToken: v3Key,
+			BaseURL:       srv.URL,
+			HTTPClient:    srv.Client(),
+		})
+		agg := NewAggregator(AggregatorConfig{TMDB: tmdb, Logger: logger})
+
+		_, err := agg.Discover(context.Background(), DiscoverRequest{
+			Sources:   []string{SourceTMDB},
+			MediaType: domain.MediaTypeMovie,
+			Category:  "discover",
+			Limit:     20,
+		})
+		if err == nil {
+			t.Fatalf("上游 500 时 Discover 应返回错误")
+		}
+		if !strings.Contains(logBuf.String(), "元数据榜单源[tmdb]拉取失败，已降级跳过") {
+			t.Fatalf("真实上游故障仍应记录 WARN 日志，实际=%s", logBuf.String())
 		}
 	})
 }

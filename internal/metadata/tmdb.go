@@ -350,7 +350,7 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 	const retryBackoff = 300 * time.Millisecond
 	doOnce := func() (bool, error) {
 		if ctx.Err() != nil {
-			return false, fmt.Errorf("TMDB 请求已取消或超时: %s (%v)", reqPath, ctx.Err())
+			return false, fmt.Errorf("TMDB 请求已取消或超时: %s (%w)", reqPath, ctx.Err())
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if reqErr != nil {
@@ -363,6 +363,9 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 
 		resp, doErr := hc.Do(req)
 		if doErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(doErr, context.Canceled) {
+				return false, fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+			}
 			// 严禁直接返回 *url.Error，防止 ?api_key= 泄露
 			return ctx.Err() == nil, fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
 		}
@@ -370,6 +373,9 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if readErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
+				return false, fmt.Errorf("TMDB 读取响应已取消: %s (%w)", reqPath, context.Canceled)
+			}
 			return ctx.Err() == nil, fmt.Errorf("TMDB 读取响应失败: %s%s", reqPath, safeTMDBNetErrReason(readErr))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -392,6 +398,9 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 	case <-timer.C:
 	case <-ctx.Done():
 		timer.Stop()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+		}
 		return err
 	}
 	_, retryErr := doOnce()

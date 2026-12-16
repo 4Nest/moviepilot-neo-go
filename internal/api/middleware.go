@@ -127,7 +127,8 @@ func (s *Server) traceAndRecoverMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			// 统一记录 /api/ 端点的 400/403/422 与 5xx 失败日志，杜绝“前端弹出报错但日志中心一片空白”
-			if s.deps.Logs != nil && strings.HasPrefix(r.URL.Path, "/api/") {
+			// 客户端主动取消连接（如前端 SPA 切页中止在途请求）属于正常中断，不记为服务端异常，避免误点亮日志红点。
+			if s.deps.Logs != nil && strings.HasPrefix(r.URL.Path, "/api/") && !errors.Is(r.Context().Err(), context.Canceled) {
 				st := obs.status
 				spanMs := time.Since(startAt).Milliseconds()
 				switch {

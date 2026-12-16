@@ -513,7 +513,7 @@ func (a *Aggregator) scrapeUncached(
 		if isRecognizeCache && a.recogCache != nil && shouldWriteRecognizeNegCache(a.tmdb != nil && a.tmdb.IsConfigured(), q, errs, ctx) {
 			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
 		}
-		if a.logger != nil {
+		if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
 			a.logger.WarnContext(ctx, fmt.Sprintf("元数据多源识别失败：%s", queryLabel),
 				"query", queryLabel,
 				"title", queryLabel,
@@ -583,7 +583,7 @@ func (a *Aggregator) scrapeUncached(
 		}
 		a.detailCache.set(detailKey, cloneScrapeResult(result), ttl)
 	}
-	if a.logger != nil {
+	if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		elapsedMs := time.Since(startAt).Milliseconds()
 		srcText := strings.Join(usedSources, ",")
 		mediaID := primaryMediaID(merged)
@@ -1042,7 +1042,7 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 				resultsBySource[i] = items
 			}
 			mu.Unlock()
-			if err != nil && a.logger != nil {
+			if err != nil && a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
 				a.logger.WarnContext(ctx, fmt.Sprintf("元数据榜单源[%s]拉取失败，已降级跳过", source),
 					"site", source,
 					"category", req.Category,
@@ -1376,7 +1376,7 @@ func (a *Aggregator) SearchBySource(ctx context.Context, source, keyword string,
 		}
 	}
 	if err != nil {
-		if a.logger != nil {
+		if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, context.Canceled) {
 			a.logger.WarnContext(ctx, fmt.Sprintf("元数据搜索失败[%s]：%s", srcLabel, kw),
 				"source", srcLabel,
 				"query", kw,
