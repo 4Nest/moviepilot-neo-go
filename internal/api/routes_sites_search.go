@@ -1264,10 +1264,11 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 		if rows, err := s.deps.DB.ListSites(ctx); err == nil {
 			for _, row := range rows {
 				if row.Note != nil {
-					if bl, ok := row.Note["cookiecloud_blacklist"].(bool); ok && bl {
+					if bl, ok := parseCookieCloudFlexBool(row.Note["cookiecloud_blacklist"]); ok && bl {
 						if d := strings.TrimSpace(row.Domain); d != "" {
 							blacklist = append(blacklist, d)
-						} else if u := strings.TrimSpace(row.URL); u != "" {
+						}
+						if u := strings.TrimSpace(row.URL); u != "" {
 							blacklist = append(blacklist, u)
 						}
 					}
@@ -1276,13 +1277,28 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	onlyOnInvalid := true
-	if s.deps.Config != nil {
-		onlyOnInvalid = s.deps.Config.GetBool(ctx, "COOKIECLOUD_ONLY_ON_INVALID", true)
+	if s.deps.DB != nil {
+		if rawSN, ok, err := s.deps.DB.GetConfig(ctx, "SiteNetwork"); err == nil && ok && rawSN != nil {
+			if snMap, isMap := rawSN.(map[string]any); isMap {
+				if b, ok2 := parseCookieCloudFlexBool(snMap["cookiecloud_only_on_invalid"]); ok2 {
+					onlyOnInvalid = b
+				}
+			}
+		}
 	}
+	if s.deps.Config != nil {
+		if rawFlag, ok := s.deps.Config.GetRuntimeEnv(ctx, "COOKIECLOUD_ONLY_ON_INVALID"); ok && rawFlag != nil {
+			if b, ok2 := parseCookieCloudFlexBool(rawFlag); ok2 {
+				onlyOnInvalid = b
+			}
+		}
+	}
+	proxyURL := s.resolveProxyURL(ctx)
 	start := time.Now()
 	report, err := s.deps.SiteChain.SyncCookieCloudWithOptions(ctx, cfg, chain.CookieCloudSyncOptions{
 		Blacklist:     blacklist,
 		OnlyOnInvalid: onlyOnInvalid,
+		ProxyURL:      proxyURL,
 	})
 	elapsedMs := time.Since(start).Milliseconds()
 	if err != nil {
@@ -1304,19 +1320,72 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 			"updated_count", len(report.UpdatedDomains),
 			"skipped_healthy_count", len(report.SkippedHealthy),
 			"patched_cf_count", len(report.PatchedCFOnly),
+			"failed_count", len(report.FailedDomains),
+			"skipped_unauth_count", len(report.SkippedUnauthDomains),
 			"only_on_invalid", onlyOnInvalid,
 			"elapsed_ms", elapsedMs,
 			"actor", actorFromContext(ctx),
 		)
 	}
-	msg := fmt.Sprintf("CookieCloud 同步完成：新增 %d 站，更新 %d 站", len(report.CreatedDomains), len(report.UpdatedDomains))
-	if len(report.PatchedCFOnly) > 0 {
-		msg += fmt.Sprintf("，补齐 CF %d 站", len(report.PatchedCFOnly))
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: formatCookieCloudSyncMessage(report), Data: report})
+}
+
+func parseCookieCloudFlexBool(raw any) (bool, bool) {
+	switch v := raw.(type) {
+	case bool:
+		return v, true
+	case int:
+		return v != 0, true
+	case int64:
+		return v != 0, true
+	case float64:
+		return v != 0, true
+	case string:
+		low := strings.ToLower(strings.TrimSpace(v))
+		switch low {
+		case "true", "1", "yes", "on":
+			return true, true
+		case "false", "0", "no", "off":
+			return false, true
+		}
 	}
-	if len(report.SkippedHealthy) > 0 {
-		msg += fmt.Sprintf("，跳过健康 %d 站", len(report.SkippedHealthy))
+	return false, false
+}
+
+func formatCookieCloudSyncMessage(report indexer.CookieCloudSyncReport) string {
+	if report.TotalDomains == 0 {
+		return "CookieCloud 同步完成：未拉取到任何有效站点 Cookie（请确认浏览器扩展已上传数据）"
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: report})
+	created := len(report.CreatedDomains)
+	updated := len(report.UpdatedDomains)
+	cf := len(report.PatchedCFOnly)
+	skipped := len(report.SkippedHealthy)
+	failed := len(report.FailedDomains)
+	unauth := len(report.SkippedUnauthDomains)
+
+	if created == 0 && updated == 0 && cf == 0 && unauth > 0 && failed == 0 {
+		return fmt.Sprintf("CookieCloud 同步完成：未完成站点认证，已跳过 %d 个私有站点同步，请先完成站点认证", unauth)
+	}
+	var parts []string
+	if created > 0 || updated > 0 {
+		parts = append(parts, fmt.Sprintf("新增 %d 站，更新 %d 站", created, updated))
+	}
+	if cf > 0 {
+		parts = append(parts, fmt.Sprintf("补齐 CF %d 站", cf))
+	}
+	if skipped > 0 {
+		parts = append(parts, fmt.Sprintf("跳过健康 %d 站", skipped))
+	}
+	if unauth > 0 {
+		parts = append(parts, fmt.Sprintf("未认证跳过 %d 站", unauth))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("校验失败 %d 站", failed))
+	}
+	if len(parts) == 0 {
+		return "CookieCloud 同步完成"
+	}
+	return "CookieCloud 同步完成：" + strings.Join(parts, "，")
 }
 
 func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) {

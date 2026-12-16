@@ -319,6 +319,9 @@ func (d *DB) UpsertSite(ctx context.Context, s *SiteRow) (*SiteRow, error) {
 			s.Proxy, s.Filter, s.Render, s.Public, noteEnc, s.LimitInterval, s.LimitCount, s.LimitSeconds,
 			s.Timeout, s.IsActive, s.LstModDate, s.Downloader,
 		).Scan(&s.ID)
+		if err == nil {
+			d.siteCache.Store(nil)
+		}
 		return s, err
 	}
 	res, err := d.Exec(ctx,

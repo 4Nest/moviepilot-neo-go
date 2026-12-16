@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 //go:embed assets/sites.bundle.enc
@@ -228,6 +231,12 @@ type ResolvedSite struct {
 
 const hotOverlayStatInterval = 2 * time.Second
 
+type catalogLookupIndex struct {
+	byDomain    map[string]SiteDefinition
+	byURLHost   map[string][]string
+	groupHosts  map[string][]string
+}
+
 // BundleRegistry 管理内嵌站点包与 <CONFIG_DIR>/sites/neo.sites.json 校验热更新。
 type BundleRegistry struct {
 	mu            sync.RWMutex
@@ -239,6 +248,7 @@ type BundleRegistry struct {
 	hot           *HotOverlayConfig
 	lastStatNano  atomic.Int64
 	resolvedCache map[string]SiteDefinition
+	catalogIdx    *catalogLookupIndex
 }
 
 // DecodeEmbeddedBundle 解包并验证内置加密/混淆站点资产（MPNS 格式 + SHA-256 完整性校验）。
@@ -326,24 +336,28 @@ func NewBundleRegistry(configDir string) (*BundleRegistry, error) {
 	return reg, nil
 }
 
-// NormalizeDomain 归一化 URL 或主机名为小写注册域名（去除 www. 前缀）。
+// NormalizeDomain 归一化 URL 或主机名为小写注册域名（去除首尾点号与 www. 前缀）。
 func NormalizeDomain(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if !strings.Contains(s, "://") {
+		s = strings.Trim(s, ".")
+		if s == "" {
+			return ""
+		}
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
-		s = strings.ToLower(strings.TrimSpace(raw))
+		s = strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
 		s = strings.TrimPrefix(s, "www.")
-		return s
+		return strings.Trim(s, ".")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(strings.Trim(u.Hostname(), "."))
 	host = strings.TrimPrefix(host, "www.")
-	return host
+	return strings.Trim(host, ".")
 }
 
 // maybeReloadHotOverlay 节流版热更检测（每 2 秒最多 stat 一次），避免高频搜索/RSS 路径反复执行 os.Stat。
@@ -397,6 +411,7 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 		r.manifestTime = 0
 		r.hotGen++
 		r.resolvedCache = make(map[string]SiteDefinition, 64)
+		r.catalogIdx = nil
 		r.mu.Unlock()
 		return
 	}
@@ -444,6 +459,7 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 	r.manifestTime = mTime
 	r.hotGen++
 	r.resolvedCache = make(map[string]SiteDefinition, 64)
+	r.catalogIdx = nil
 	r.mu.Unlock()
 }
 
@@ -514,6 +530,246 @@ func (r *BundleRegistry) GetIndexSites() map[string]SiteDefinition {
 			}
 		}
 	}
+	return out
+}
+
+// extraMultiPartPublicSuffixes 补充 Mozilla PSL 之外常见的免费二级公共后缀（如 us.kg/dpdns.org 等），防止子域站点误合并。
+var extraMultiPartPublicSuffixes = map[string]struct{}{
+	"us.kg":       {},
+	"pp.ua":       {},
+	"eu.org":      {},
+	"dpdns.org":   {},
+	"duckdns.org": {},
+	"github.io":   {},
+	"pages.dev":   {},
+	"workers.dev": {},
+}
+
+// parentDomains 返回域名从近到远的合法父域名列表（排除 IP、顶级域与 Mozilla PSL / 常见公共后缀）。
+func parentDomains(norm string) []string {
+	if norm == "" || !strings.Contains(norm, ".") || net.ParseIP(norm) != nil {
+		return nil
+	}
+	ps, _ := publicsuffix.PublicSuffix(norm)
+	var out []string
+	cur := norm
+	for {
+		idx := strings.IndexByte(cur, '.')
+		if idx <= 0 || idx >= len(cur)-1 {
+			break
+		}
+		parent := cur[idx+1:]
+		if !strings.Contains(parent, ".") {
+			break
+		}
+		if ps != "" && parent == ps {
+			break
+		}
+		if _, isExtra := extraMultiPartPublicSuffixes[parent]; isExtra {
+			break
+		}
+		out = append(out, parent)
+		cur = parent
+	}
+	return out
+}
+
+// CatalogGroupKey 返回站点目录条目的规范归属组标识，使同站新旧多别名（如 m-team.cc/m-team.io、hddolby.com/uhddolby.com）收口至同一站点。
+func CatalogGroupKey(def SiteDefinition) string {
+	if id := strings.ToLower(strings.TrimSpace(def.ID)); id != "" {
+		return "id:" + id
+	}
+	if alias := NormalizeDomain(def.AliasOf); alias != "" {
+		return "dom:" + alias
+	}
+	if dom := firstNonEmpty(NormalizeDomain(def.URL), NormalizeDomain(def.Domain)); dom != "" {
+		return "dom:" + dom
+	}
+	return ""
+}
+
+func (r *BundleRegistry) getOrBuildCatalogIndex() *catalogLookupIndex {
+	r.maybeReloadHotOverlay()
+	r.mu.RLock()
+	if r.catalogIdx != nil {
+		idx := r.catalogIdx
+		r.mu.RUnlock()
+		return idx
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.catalogIdx != nil {
+		return r.catalogIdx
+	}
+
+	// 直接基于 r.base + r.hot 构建只读轻量目录索引，避免 GetIndexSites 逐站 JSON 编解码与并发惊群
+	byDomain := make(map[string]SiteDefinition, len(r.base.Sites)+8)
+	for rawKey, def := range r.base.Sites {
+		if def == nil {
+			continue
+		}
+		normKey := NormalizeDomain(firstNonEmpty(rawKey, def.Domain))
+		if normKey == "" {
+			continue
+		}
+		cp := *def
+		cp.Domain = normKey
+		byDomain[normKey] = cp
+	}
+	if r.hot != nil {
+		for rawKey, def := range r.hot.Supplements {
+			if def == nil {
+				continue
+			}
+			normKey := NormalizeDomain(firstNonEmpty(rawKey, def.Domain))
+			if normKey == "" {
+				continue
+			}
+			cp := *def
+			cp.Domain = normKey
+			byDomain[normKey] = cp
+		}
+		for rawKey, def := range r.hot.Overrides {
+			if def == nil {
+				continue
+			}
+			normKey := NormalizeDomain(firstNonEmpty(rawKey, def.Domain))
+			if normKey == "" {
+				continue
+			}
+			if existing, ok := byDomain[normKey]; ok {
+				merged := applyOverride(existing, *def)
+				merged.Domain = normKey
+				byDomain[normKey] = merged
+			} else {
+				cp := *def
+				cp.Domain = normKey
+				byDomain[normKey] = cp
+			}
+		}
+	}
+
+	byURLHost := make(map[string][]string, len(byDomain))
+	groupHostSet := make(map[string]map[string]struct{}, len(byDomain))
+	for normKey, def := range byDomain {
+		urlHost := NormalizeDomain(def.URL)
+		if urlHost != "" {
+			byURLHost[urlHost] = append(byURLHost[urlHost], normKey)
+		}
+		gkey := CatalogGroupKey(def)
+		if gkey == "" {
+			continue
+		}
+		set := groupHostSet[gkey]
+		if set == nil {
+			set = make(map[string]struct{}, 4)
+			groupHostSet[gkey] = set
+		}
+		set[normKey] = struct{}{}
+		if urlHost != "" {
+			set[urlHost] = struct{}{}
+		}
+		if alias := NormalizeDomain(def.AliasOf); alias != "" {
+			set[alias] = struct{}{}
+		}
+	}
+	for host := range byURLHost {
+		sort.Strings(byURLHost[host])
+	}
+	groupHosts := make(map[string][]string, len(groupHostSet))
+	for gkey, set := range groupHostSet {
+		list := make([]string, 0, len(set))
+		for h := range set {
+			list = append(list, h)
+		}
+		sort.Strings(list)
+		groupHosts[gkey] = list
+	}
+
+	built := &catalogLookupIndex{
+		byDomain:   byDomain,
+		byURLHost:  byURLHost,
+		groupHosts: groupHosts,
+	}
+	r.catalogIdx = built
+	return built
+}
+
+func pickCatalogByURLHost(idx *catalogLookupIndex, host string) (SiteDefinition, bool) {
+	keys := idx.byURLHost[host]
+	if len(keys) == 0 {
+		return SiteDefinition{}, false
+	}
+	// 优先命中与 URL 主机名完全一致或为其后缀的规范站点键（如 xp.m-team.io -> m-team.io，hdsky.my -> hdsky.my）
+	for _, k := range keys {
+		if k == host {
+			return cloneSiteDef(idx.byDomain[k]), true
+		}
+	}
+	for _, k := range keys {
+		if strings.HasSuffix(host, "."+k) {
+			return cloneSiteDef(idx.byDomain[k]), true
+		}
+	}
+	for _, k := range keys {
+		if strings.TrimSpace(idx.byDomain[k].AliasOf) == "" {
+			return cloneSiteDef(idx.byDomain[k]), true
+		}
+	}
+	return cloneSiteDef(idx.byDomain[keys[0]]), true
+}
+
+// MatchCatalogSite 根据域名或主机名在内置与热更站点目录中匹配对应站点定义（支持子域与站点 URL 主机名映射）。
+// 匹配优先级：1) 目录键精确匹配（如 u2.dmhy.org）；2) 站点 URL 主机名精确匹配（如 pt.0ff.cc -> 0ff.cc）；
+// 3) 父域名回退匹配（如 share.dmhy.org -> dmhy.org）。
+func (r *BundleRegistry) MatchCatalogSite(rawDomain string) (SiteDefinition, bool) {
+	if r == nil {
+		return SiteDefinition{}, false
+	}
+	norm := NormalizeDomain(rawDomain)
+	if norm == "" {
+		return SiteDefinition{}, false
+	}
+	idx := r.getOrBuildCatalogIndex()
+	if def, ok := idx.byDomain[norm]; ok {
+		return cloneSiteDef(def), true
+	}
+	if def, ok := pickCatalogByURLHost(idx, norm); ok {
+		return def, true
+	}
+	for _, parent := range parentDomains(norm) {
+		if def, ok := idx.byDomain[parent]; ok {
+			return cloneSiteDef(def), true
+		}
+		if def, ok := pickCatalogByURLHost(idx, parent); ok {
+			return def, true
+		}
+	}
+	return SiteDefinition{}, false
+}
+
+// CatalogAliasDomains 返回与指定域名归属同一站点组的全部规范目录域与 URL 主机名（含自身、新旧别名域等）。
+func (r *BundleRegistry) CatalogAliasDomains(rawDomain string) []string {
+	if r == nil {
+		return nil
+	}
+	def, ok := r.MatchCatalogSite(rawDomain)
+	if !ok {
+		return nil
+	}
+	gkey := CatalogGroupKey(def)
+	if gkey == "" {
+		return nil
+	}
+	idx := r.getOrBuildCatalogIndex()
+	list := idx.groupHosts[gkey]
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]string, len(list))
+	copy(out, list)
 	return out
 }
 

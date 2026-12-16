@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,24 +172,48 @@ func TestLocalCookieCloudServerAndSiteSync(t *testing.T) {
 	}
 }
 
+type apiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f apiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestLocalCookieCloudAutoCreateSitesFromEmptyDB(t *testing.T) {
 	_, database, cfgMgr, cleanup := newRichAuditAPIServer(t, nil, nil)
 	defer cleanup()
+	ctx := context.Background()
 	reg, err := indexer.NewBundleRegistry(cfgMgr.Bootstrap.ConfigDir)
 	if err != nil {
 		t.Fatalf("NewBundleRegistry failed: %v", err)
 	}
-	siteRepo := chain.NewDBSiteRepository(database)
-	siteChain := chain.NewSiteChain(reg, nil, nil, nil, siteRepo)
+	authMgr := indexer.NewSiteAuthManager(indexer.SiteAuthOptions{
+		Registry:  reg,
+		SecretKey: "test-api-cc-autocreate",
+		Verifier: func(_ context.Context, _ string, _ indexer.AuthSiteSpec, _ map[string]string) (indexer.AuthDiagCode, string) {
+			return indexer.DiagOK, "ok"
+		},
+	})
+	siteRepo := chain.NewDBSiteRepository(database).WithBundleRegistry(reg)
+	siteChain := chain.NewSiteChain(reg, authMgr, nil, nil, siteRepo)
+	siteChain.SetHTTPClient(&http.Client{
+		Transport: apiRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.EqualFold(req.URL.Hostname(), "audiences.me") && strings.Contains(req.Header.Get("Cookie"), "c_secure_uid=8801") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(`<html><body><a href="logout.php">退出</a></body></html>`)),
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+		}),
+	})
 	srv := api.NewServer(api.Dependencies{
 		Config:    cfgMgr,
 		DB:        database,
-		Auth:      auth.NewService(cfgMgr.Bootstrap, database, nil, nil, nil),
+		Auth:      auth.NewService(cfgMgr.Bootstrap, database, nil, nil, authMgr),
 		SiteChain: siteChain,
 	})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	ctx := context.Background()
 
 	uuid := "cc-auto-create-001"
 	pass := "AutoCreatePass!"
@@ -227,6 +252,32 @@ func TestLocalCookieCloudAutoCreateSitesFromEmptyDB(t *testing.T) {
 	upResp.Body.Close()
 
 	adminJWT := loginAdminJWT(t, ts.URL)
+
+	// 0. 未完成站点认证前触发同步：私有站跳过并给出明确站点认证提示
+	syncReq0, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/site/cookiecloud", nil)
+	syncReq0.Header.Set("Authorization", "Bearer "+adminJWT)
+	syncResp0, err := http.DefaultClient.Do(syncReq0)
+	if err != nil {
+		t.Fatalf("sync0 failed: %v", err)
+	}
+	var res0 struct {
+		Success bool                          `json:"success"`
+		Message string                        `json:"message"`
+		Data    indexer.CookieCloudSyncReport `json:"data"`
+	}
+	_ = json.NewDecoder(syncResp0.Body).Decode(&res0)
+	syncResp0.Body.Close()
+	if !res0.Success || len(res0.Data.CreatedDomains) != 0 || len(res0.Data.SkippedUnauthDomains) != 1 || res0.Data.SkippedUnauthDomains[0] != "audiences.me" || !strings.Contains(res0.Message, "站点认证") {
+		t.Fatalf("未完成站点认证时应跳过私有站并提示站点认证，实际 res0=%+v", res0)
+	}
+
+	// 完成站点认证后解锁 auth_level=2
+	if authRes := authMgr.Authenticate(ctx, indexer.UserSiteAuthParams{
+		Site:   "mteam",
+		Params: indexer.FlexStringMap{"apikey": "valid-api-key"},
+	}); !authRes.Success {
+		t.Fatalf("站点认证失败: %+v", authRes)
+	}
 
 	// 1. 首次同步（空站点列表）：应自动创建 audiences.me，跳过黑名单 hddolby.com 与无关站 github.com
 	syncReq1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/site/cookiecloud", nil)

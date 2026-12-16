@@ -18,9 +18,10 @@ vi.hoisted(() => {
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: createMemStorage() })
 })
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
+import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { SiteItem } from '@/lib/api/types'
 import { SiteCard } from './SiteCard'
@@ -238,5 +239,83 @@ describe('Sites external link XSS defense across Card, Table, Dialog and Page (B
     for (const a of anchors) {
       expect(a.getAttribute('href') || '').not.toMatch(/javascript:/i)
     }
+  })
+})
+
+describe('SitesPage CookieCloud sync toast feedback', () => {
+  it('shows success toast with backend summary when sites are added cleanly', async () => {
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    vi.mocked(api.post).mockResolvedValueOnce({
+      success: true,
+      message: 'CookieCloud 同步完成：新增 2 站',
+      data: { total_domains: 2, created_domains: ['audiences.me', '0ff.cc'] },
+    })
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/sites']}>
+          <SitesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('CookieCloud 同步')).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByLabelText('CookieCloud 同步'))
+
+    await waitFor(() => {
+      expect(successSpy).toHaveBeenCalledWith('CookieCloud 同步完成：新增 2 站')
+    })
+    expect(warnSpy).not.toHaveBeenCalled()
+    successSpy.mockRestore()
+    warnSpy.mockRestore()
+  })
+
+  it('shows warning toast when sync has unauth skipped sites or empty domains', async () => {
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    vi.mocked(api.post)
+      .mockResolvedValueOnce({
+        success: true,
+        message: 'CookieCloud 同步完成：新增 1 站，未认证跳过 3 站',
+        data: {
+          total_domains: 4,
+          created_domains: ['mikanani.me'],
+          skipped_unauth_domains: ['audiences.me', 'hdsky.my', '0ff.cc'],
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        message: 'CookieCloud 同步完成：未拉取到任何有效站点 Cookie（请确认浏览器扩展已上传数据）',
+        data: { total_domains: 0 },
+      })
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/sites']}>
+          <SitesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const syncBtn = await screen.findByLabelText('CookieCloud 同步')
+    fireEvent.click(syncBtn)
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalledWith('CookieCloud 同步完成：新增 1 站，未认证跳过 3 站')
+    })
+
+    fireEvent.click(syncBtn)
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalledWith(
+        'CookieCloud 同步完成：未拉取到任何有效站点 Cookie（请确认浏览器扩展已上传数据）',
+      )
+    })
+    expect(successSpy).not.toHaveBeenCalled()
+    successSpy.mockRestore()
+    warnSpy.mockRestore()
   })
 })
