@@ -62,6 +62,8 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { extractRuleProfiles } from '@/features/search/searchSelection'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
+import { CustomWordsEditor } from './CustomWordsEditor'
+import { serializeWordsDraftForSave } from './customWordsSyntax'
 
 export { ShortcutToolsMenu } from './ShortcutToolsMenu'
 
@@ -747,10 +749,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
       }
       const key = activeKey
       const raw = drafts[key]
-      const lines = raw
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean)
+      const lines = serializeWordsDraftForSave(raw)
       const res = await api.post(`system/setting/${key}`, lines)
       assertApiSuccess(res, '保存词表失败')
       return { kind: 'text' as const, key, value: raw }
@@ -812,7 +811,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   return (
     <>
     <Dialog open={open} onOpenChange={handleRequestOpenChange}>
-      <DialogContent size="lg">
+      <DialogContent className="max-w-[68rem]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <BookText className="h-4 w-4 text-[var(--accent-text)]" />
@@ -851,7 +850,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           />
 
           {/* 统一 6 分区固定高度内容容器，切换词表与远程同步时弹窗高度纹丝不动 + 柔和淡入 */}
-          <div key={`words-section-${activeKey}`} className="h-[min(440px,56vh)] min-h-[360px] flex flex-col min-w-0 mp-anim-tab-in">
+          <div key={`words-section-${activeKey}`} className="h-[min(560px,66vh)] min-h-[400px] flex flex-col min-w-0 mp-anim-tab-in">
             {loadingAll ? (
               <Skeleton className="flex-1 w-full rounded-lg" />
             ) : activeLoadError ? (
@@ -997,27 +996,35 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                 </div>
 
                 {activeKey === 'CustomIdentifiers' && syntaxHelpOpen && (
-                  <Well padding="sm" className="shrink-0 text-[11.5px] text-[var(--fg-secondary)] space-y-1 leading-5">
+                  <Well padding="sm" className="shrink-0 text-[11.5px] text-[var(--fg-secondary)] grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1 leading-5">
                     <div>
                       <strong className="text-[var(--fg-primary)]">1. 屏蔽词：</strong>直接填写正则或关键字（如 <code>某广告前缀</code>）
                     </div>
                     <div>
-                      <strong className="text-[var(--fg-primary)]">2. 替换词：</strong><code>被替换正则 =&gt; 替换文本</code>
+                      <strong className="text-[var(--fg-primary)]">2. 替换词：</strong><code>被替换正则 =&gt; 替换文本</code>（保留右侧尾空格）
                     </div>
                     <div>
                       <strong className="text-[var(--fg-primary)]">3. 集数偏移：</strong><code>前定位词 &lt;&gt; 后定位词 &gt;&gt; EP-12</code>
                     </div>
                     <div>
-                      <strong className="text-[var(--fg-primary)]">4. 指定锚点：</strong><code>{[ '{[tmdbid=12345;type=tv;s=2]}' ]}</code>
+                      <strong className="text-[var(--fg-primary)]">4. 复合规则：</strong><code>正则 =&gt; 文本 &amp;&amp; 前 &lt;&gt; 后 &gt;&gt; EP-12</code>
+                    </div>
+                    <div className="md:col-span-2">
+                      <strong className="text-[var(--fg-primary)]">5. 指定锚点：</strong><code>{'{[tmdbid=12345;type=tv;s=2]}'}</code>（支持 <code>tmdbid</code> / <code>doubanid</code> / <code>bangumiid</code> / <code>type</code> / <code>s</code> / <code>e</code> / <code>episode_group</code>）
                     </div>
                   </Well>
                 )}
 
-                <Textarea
+                <CustomWordsEditor
+                  sectionKey={activeKey}
                   value={drafts[activeKey]}
-                  onChange={e => setDrafts(prev => ({ ...prev, [activeKey]: e.target.value }))}
                   placeholder={activeTextMeta?.placeholder}
-                  className="flex-1 min-h-0 h-full resize-none font-mono text-xs leading-5"
+                  onChange={next => setDrafts(prev => ({ ...prev, [activeKey]: next }))}
+                  onSave={() => {
+                    if (!loadingAll && !activeLoadError && !saveMut.isPending) {
+                      saveMut.mutate()
+                    }
+                  }}
                 />
               </div>
             )}
