@@ -28,7 +28,7 @@ import { SiteCard } from './SiteCard'
 import { SiteTableView } from './SiteTableView'
 import { SiteResourceDialog } from './SiteResourceDialog'
 import SitesPage from './SitesPage'
-import { getSafeSiteHttpUrl, sanitizeRssUrlForExport } from './siteHelpers'
+import { SiteFavicon, clearSiteFaviconCache, getSafeSiteHttpUrl, sanitizeRssUrlForExport } from './siteHelpers'
 
 vi.mock('@/lib/api/client', () => ({
   ApiError: class ApiError extends Error {},
@@ -93,6 +93,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  clearSiteFaviconCache()
   vi.clearAllMocks()
 })
 
@@ -317,5 +318,64 @@ describe('SitesPage CookieCloud sync toast feedback', () => {
     expect(successSpy).not.toHaveBeenCalled()
     successSpy.mockRestore()
     warnSpy.mockRestore()
+  })
+})
+
+describe('SiteFavicon 图标解码占位与缓存同步', () => {
+  it('解码前保持首字母占位、收到清缓存事件以 cache:reload 刷新新图、切换 site.id 在请求返回前立即清空旧图', async () => {
+    const icon1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
+    const icon1Fresh = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgBB'
+    let callCount = 0
+    let resolveSite101: ((v: unknown) => void) | null = null
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === 'site/icon/102') {
+        callCount += 1
+        return { success: true, data: { icon: callCount === 1 ? icon1 : icon1Fresh, fallback: false } }
+      }
+      if (path === 'site/icon/101') {
+        return new Promise(resolve => {
+          resolveSite101 = resolve
+        })
+      }
+      return []
+    })
+
+    const { container, rerender } = render(<SiteFavicon site={SAFE_SITE} />)
+    // 1. 拿到 dataURI 但图片未触发 onLoad 前，仍保留首字母占位且 <img> 保持 opacity-0
+    await waitFor(() => {
+      expect(container.querySelector('img')).toBeTruthy()
+    })
+    const imgEl = container.querySelector('img') as HTMLImageElement
+    expect(imgEl.getAttribute('alt')).toBe('')
+    expect(imgEl.className).toContain('opacity-0')
+    expect(container.textContent).toContain('S')
+
+    // 模拟图片完成解码（naturalWidth > 0）-> 显示图片并隐藏占位首字母
+    Object.defineProperty(imgEl, 'naturalWidth', { configurable: true, value: 32 })
+    fireEvent.load(imgEl)
+    await waitFor(() => {
+      expect(imgEl.className).toContain('opacity-100')
+      expect(container.textContent).toBe('')
+    })
+
+    // 2. 收到全局清缓存事件 -> 挂载中的组件立即以 { cache: 'reload' } 重新拉取并换上新图
+    window.dispatchEvent(new Event('mp:site-icon-cache-cleared'))
+    await waitFor(() => {
+      expect(vi.mocked(api.get)).toHaveBeenCalledWith('site/icon/102', undefined, { cache: 'reload' })
+      expect(container.querySelector('img')?.getAttribute('src')).toBe(icon1Fresh)
+    })
+
+    // 3. 切换至新站点且其图标请求尚在挂起中 -> 在 Promise resolve 前即已清空前一个站点的 <img>，杜绝串图
+    rerender(<SiteFavicon site={MALICIOUS_SITE} />)
+    await waitFor(() => {
+      expect(container.querySelector('img')).toBeNull()
+      expect(container.textContent).toContain('X')
+    })
+    expect(resolveSite101).toBeTruthy()
+    resolveSite101!({ success: true, data: { icon: '', fallback: true } })
+    await waitFor(() => {
+      expect(container.querySelector('img')).toBeNull()
+      expect(container.textContent).toContain('X')
+    })
   })
 })

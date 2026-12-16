@@ -25,6 +25,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  InlineNote,
   Skeleton,
   Well,
   cn,
@@ -393,9 +394,16 @@ function formatCacheBytes(bytes?: number): string {
   return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`
 }
 
-function formatHitRate(raw?: number): string {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return '0.0%'
-  const pct = raw <= 1 ? raw * 100 : raw
+function normalizeHitRatePct(raw?: number, hits = 0, misses = 0): number {
+  const total = hits + misses
+  if (total > 0) {
+    return Math.min(100, Math.max(0, (hits / total) * 100))
+  }
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return 0
+  return Math.min(100, raw <= 1 ? raw * 100 : raw)
+}
+
+function formatHitRatePct(pct: number): string {
   return `${pct.toFixed(1)}%`
 }
 
@@ -414,6 +422,10 @@ function formatBucketBackend(backend?: string): string {
 export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const queryClient = useQueryClient()
   const [confirmScope, setConfirmScope] = useState<{ id: string; label: string } | null>(null)
+
+  useEffect(() => {
+    if (!open) setConfirmScope(null)
+  }, [open])
 
   const statsQ = useQuery({
     queryKey: ['system', 'cache', 'stats'],
@@ -441,6 +453,11 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
       )
       setConfirmScope(null)
       if ((prefix === 'all' || prefix === 'site_icon' || prefix === 'icon') && typeof window !== 'undefined') {
+        try {
+          sessionStorage.setItem('mp-neo-site-icon-cleared-at', String(Date.now()))
+        } catch {
+          // ignore
+        }
         window.dispatchEvent(new Event('mp:site-icon-cache-cleared'))
       }
       void queryClient.invalidateQueries({ queryKey: ['system', 'cache', 'stats'] })
@@ -456,49 +473,72 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
 
   const summary = useMemo(() => {
     if (buckets.length > 0) {
-      let totalSize = 0
+      let entrySize = 0
       let entryCapacity = 0
+      let weightedSize = 0
+      let hasEntryBucket = false
+      let hasWeightedBucket = false
       let totalHits = 0
       let totalMisses = 0
       let totalEvictions = 0
       let weightedUsedBytes = 0
       let weightedCapacityBytes = 0
       for (const b of buckets) {
-        totalSize += b.size ?? 0
         totalHits += b.hits ?? 0
         totalMisses += b.misses ?? 0
         totalEvictions += b.evictions ?? 0
         if (b.weighted) {
+          hasWeightedBucket = true
+          weightedSize += b.size ?? 0
           weightedUsedBytes += b.used_bytes ?? 0
           weightedCapacityBytes += b.capacity ?? 0
         } else {
+          hasEntryBucket = true
+          entrySize += b.size ?? 0
           entryCapacity += b.capacity ?? 0
         }
       }
-      const totalReqs = totalHits + totalMisses
-      const hitRate = totalReqs > 0 ? totalHits / totalReqs : 0
+      const hitRateVal = normalizeHitRatePct(undefined, totalHits, totalMisses)
       return {
-        size: totalSize,
+        size: entrySize,
         capacity: entryCapacity,
+        weightedSize,
+        hasEntryBucket,
+        hasWeightedBucket,
         hits: totalHits,
         misses: totalMisses,
         evictions: totalEvictions,
-        hitRatePct: formatHitRate(hitRate),
+        hitRateVal,
+        hitRatePct: formatHitRatePct(hitRateVal),
         weightedUsedBytes,
         weightedCapacityBytes,
       }
     }
+    const hits = stats?.hits ?? 0
+    const misses = stats?.misses ?? 0
+    const hitRateVal = normalizeHitRatePct(stats?.hit_rate, hits, misses)
     return {
       size: stats?.size ?? 0,
       capacity: stats?.capacity ?? 0,
-      hits: stats?.hits ?? 0,
-      misses: stats?.misses ?? 0,
+      weightedSize: 0,
+      hasEntryBucket: true,
+      hasWeightedBucket: false,
+      hits,
+      misses,
       evictions: stats?.evictions ?? 0,
-      hitRatePct: formatHitRate(stats?.hit_rate),
+      hitRateVal,
+      hitRatePct: formatHitRatePct(hitRateVal),
       weightedUsedBytes: 0,
       weightedCapacityBytes: 0,
     }
   }, [buckets, stats?.capacity, stats?.evictions, stats?.hit_rate, stats?.hits, stats?.misses, stats?.size])
+
+  const hasWeighted = summary.hasWeightedBucket
+  const onlyWeighted = summary.hasWeightedBucket && !summary.hasEntryBucket
+  const weightedSubText = hasWeighted
+    ? `边缘占用 ${formatCacheBytes(summary.weightedUsedBytes)}${summary.weightedCapacityBytes > 0 ? ` / ${formatCacheBytes(summary.weightedCapacityBytes)}` : ''}`
+    : undefined
+  const totalSummaryReqs = summary.hits + summary.misses
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -507,7 +547,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
           <DialogTitle className="flex items-center gap-2 flex-wrap">
             <Database className="h-4 w-4 text-[var(--accent-text)]" />
             <span>缓存管理</span>
-            {stats?.engine && <Badge tone="accent">{stats.engine}</Badge>}
+            {!statsQ.isError && stats?.engine && <Badge tone="accent">{stats.engine}</Badge>}
           </DialogTitle>
           <DialogDescription>查看实时内存缓存分桶命中率并按分区安全清理</DialogDescription>
         </DialogHeader>
@@ -518,23 +558,31 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                 <Skeleton key={i} className="h-16 w-full rounded-[10px]" />
               ))}
             </div>
+          ) : statsQ.isError ? (
+            <InlineNote tone="err" role="alert">
+              获取缓存统计失败，请点击下方「刷新统计」重试。
+            </InlineNote>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               {[
                 {
-                  label: '缓存条目',
-                  value: `${summary.size}${summary.capacity ? ` / ${summary.capacity}` : ''}`,
-                  sub:
-                    summary.weightedCapacityBytes > 0
-                      ? `边缘占用 ${formatCacheBytes(summary.weightedUsedBytes)} / ${formatCacheBytes(summary.weightedCapacityBytes)}`
-                      : undefined,
+                  label: onlyWeighted ? '边缘占用' : '缓存条目',
+                  value: onlyWeighted
+                    ? `${formatCacheBytes(summary.weightedUsedBytes)}${summary.weightedCapacityBytes > 0 ? ` / ${formatCacheBytes(summary.weightedCapacityBytes)}` : ''}`
+                    : `${summary.size}${summary.capacity ? ` / ${summary.capacity}` : ''}`,
+                  sub: onlyWeighted ? (summary.weightedSize > 0 ? `${summary.weightedSize} 项` : undefined) : weightedSubText,
                   tone: 'text-[var(--fg-primary)]',
                 },
                 {
                   label: '综合命中率',
                   value: summary.hitRatePct,
                   sub: summary.evictions > 0 ? `已驱逐 ${summary.evictions} 项` : undefined,
-                  tone: 'text-[var(--status-ok)]',
+                  tone:
+                    totalSummaryReqs === 0
+                      ? 'text-[var(--fg-muted)]'
+                      : summary.hitRateVal >= 50
+                        ? 'text-[var(--status-ok)]'
+                        : 'text-[var(--fg-secondary)]',
                 },
                 {
                   label: '命中 / 未命中',
@@ -549,17 +597,21 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
               ].map(card => (
                 <Well key={card.label} padding="sm" className="space-y-1">
                   <div className="text-[11px] text-[var(--fg-muted)]">{card.label}</div>
-                  <div className={cn('text-[16px] font-semibold tabular-nums truncate', card.tone)}>
+                  <div className={cn('text-[16px] font-semibold tabular-nums truncate', card.tone)} title={card.value}>
                     {card.value}
                   </div>
-                  {card.sub && <div className="text-[10.5px] text-[var(--fg-muted)] tabular-nums truncate">{card.sub}</div>}
+                  {card.sub && (
+                    <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate" title={card.sub}>
+                      {card.sub}
+                    </div>
+                  )}
                 </Well>
               ))}
             </div>
           )}
 
           {/* 分桶运行明细 */}
-          {!statsQ.isLoading && buckets.length > 0 && (
+          {!statsQ.isLoading && !statsQ.isError && buckets.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2 px-0.5">
                 <span className="text-[12px] font-semibold text-[var(--fg-secondary)]">分桶运行明细</span>
@@ -570,16 +622,16 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                   const bHits = bucket.hits ?? 0
                   const bMisses = bucket.misses ?? 0
                   const bTotal = bHits + bMisses
-                  const bHitRate = typeof bucket.hit_rate === 'number' ? bucket.hit_rate : bTotal > 0 ? bHits / bTotal : 0
-                  const bHitPct = formatHitRate(bHitRate)
+                  const bHitPctVal = normalizeHitRatePct(bucket.hit_rate, bHits, bMisses)
+                  const bHitPct = formatHitRatePct(bHitPctVal)
                   const backendTag = formatBucketBackend(bucket.backend)
                   const occupancy = bucket.weighted
-                    ? `${formatCacheBytes(bucket.used_bytes)} / ${formatCacheBytes(bucket.capacity)} (${bucket.size ?? 0} 项)`
+                    ? `${formatCacheBytes(bucket.used_bytes)}${bucket.capacity ? ` / ${formatCacheBytes(bucket.capacity)}` : ''} (${bucket.size ?? 0} 项)`
                     : `${bucket.size ?? 0}${bucket.capacity ? ` / ${bucket.capacity}` : ''}`
                   return (
                     <div
                       key={bucket.name}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-2 sm:gap-3 flex-wrap sm:flex-nowrap"
                     >
                       <div className="min-w-0 flex items-center gap-2 flex-wrap">
                         <span className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">
@@ -588,7 +640,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                         <span className="text-[11px] font-mono text-[var(--fg-muted)] truncate">{bucket.name}</span>
                         {backendTag && <Badge tone="neutral">{backendTag}</Badge>}
                       </div>
-                      <div className="flex items-center gap-3 shrink-0 text-[11.5px] tabular-nums">
+                      <div className="flex flex-wrap items-center justify-between sm:justify-end gap-x-3 gap-y-1 w-full sm:w-auto sm:shrink-0 text-[11.5px] tabular-nums">
                         <span className="text-[var(--fg-secondary)]" title="当前条目 / 容量">
                           {occupancy}
                         </span>
@@ -597,7 +649,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                             'font-semibold min-w-[44px] text-right',
                             bTotal === 0
                               ? 'text-[var(--fg-muted)]'
-                              : bHitRate >= 0.5 || bHitRate >= 50
+                              : bHitPctVal >= 50
                                 ? 'text-[var(--status-ok)]'
                                 : 'text-[var(--fg-secondary)]',
                           )}
@@ -605,7 +657,11 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                         >
                           {bHitPct}
                         </span>
-                        <span className="text-[11px] text-[var(--fg-muted)] min-w-[54px] text-right">
+                        <span
+                          className="text-[11px] text-[var(--fg-muted)] min-w-[54px] text-right"
+                          title={`命中 ${bHits} / 未命中 ${bMisses}`}
+                          aria-label={`命中 ${bHits} 次，未命中 ${bMisses} 次`}
+                        >
                           {bHits}/{bMisses}
                         </span>
                       </div>
@@ -623,13 +679,19 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
               {DEFAULT_CACHE_SCOPES.map(scope => {
                 const isDanger = scope.id === 'all'
                 const isConfirming = confirmScope?.id === scope.id
+                const scopeTitleId = `cache-scope-${scope.id}`
                 return (
-                  <div key={scope.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <div
+                    key={scope.id}
+                    className="px-3.5 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3"
+                  >
                     <div className="min-w-0">
-                      <div className="text-[13px] font-semibold text-[var(--fg-primary)]">{scope.label}</div>
+                      <div id={scopeTitleId} className="text-[13px] font-semibold text-[var(--fg-primary)]">
+                        {scope.label}
+                      </div>
                       <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">{scope.desc}</div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                       {isConfirming ? (
                         <>
                           <Button
@@ -644,6 +706,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                             size="xs"
                             variant="danger"
                             loading={clearMut.isPending}
+                            aria-describedby={scopeTitleId}
                             onClick={() => clearMut.mutate(scope.id)}
                           >
                             确认清理
@@ -653,6 +716,8 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                         <Button
                           size="xs"
                           variant={isDanger ? 'danger' : 'secondary'}
+                          disabled={clearMut.isPending}
+                          aria-describedby={scopeTitleId}
                           onClick={() => setConfirmScope({ id: scope.id, label: scope.label })}
                         >
                           <Trash2 className="h-3 w-3" />
@@ -667,7 +732,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="secondary" size="sm" onClick={() => void statsQ.refetch()}>
+          <Button variant="secondary" size="sm" loading={statsQ.isFetching} onClick={() => void statsQ.refetch()}>
             <RefreshCw className="h-3.5 w-3.5" />
             刷新统计
           </Button>

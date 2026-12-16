@@ -441,6 +441,9 @@ export default function SitesPage() {
     onSuccess: ({ savedSite, testAfterSave }) => {
       toast.success(testAfterSave ? '站点配置已保存，正在测活...' : '站点配置已保存')
       setEditing(null)
+      if (savedSite?.id && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('mp:site-icon-cache-cleared', { detail: { siteId: savedSite.id } }))
+      }
       void qc.invalidateQueries({ queryKey: ['sites'] })
       if (testAfterSave && savedSite?.id) {
         void testSite(savedSite)

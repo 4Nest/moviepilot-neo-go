@@ -963,9 +963,15 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			t.Fatalf("GET /subscribe/media/tmdb:1399 回归失败: status=%d body=%s", resp.StatusCode, string(body))
 		}
 
-		// 6e. 存量 siteicon 表非标准 data:image/ico;base64,... 按真实魔数归一化（PNG/ICO/BMP）并拒绝 HTML/SVG 脏载荷
-		icoBytes := []byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
-		bmpBytes := []byte{'B', 'M', 0x38, 0x0c, 0x00, 0x00, 0x00, 0x00}
+		// 6e. 存量 siteicon 表非标准 data:image/ico;base64,... 按真实魔数白名单归一化（PNG/ICO/BMP）并拒绝 BOM-HTML/JSON/SVG 脏载荷
+		icoBytes := make([]byte, 22+16)
+		icoBytes[2] = 1
+		binary.LittleEndian.PutUint16(icoBytes[4:6], 1)
+		icoBytes[6], icoBytes[7] = 16, 16
+		binary.LittleEndian.PutUint16(icoBytes[12:14], 32)
+		binary.LittleEndian.PutUint32(icoBytes[14:18], 16)
+		binary.LittleEndian.PutUint32(icoBytes[18:22], 22)
+		bmpBytes := []byte{'B', 'M', 0x38, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00}
 		cases := []struct {
 			domain    string
 			storedB64 string
@@ -975,6 +981,16 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			{
 				domain:    "legacy-png.test",
 				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes),
+				wantCT:    "image/png",
+			},
+			{
+				domain:    "legacy-upper-data.test",
+				storedB64: "DATA:image/ico;BASE64," + base64.RawStdEncoding.EncodeToString(samplePNGBytes),
+				wantCT:    "image/png",
+			},
+			{
+				domain:    "legacy-empty-mime.test",
+				storedB64: "data:;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes),
 				wantCT:    "image/png",
 			},
 			{
@@ -990,6 +1006,31 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			{
 				domain:    "legacy-html.test",
 				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString([]byte("<!DOCTYPE html><html>blocked</html>")),
+				wantCT:    "image/svg+xml",
+				wantFall:  true,
+			},
+			{
+				domain:    "legacy-bom-html.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString([]byte("\xef\xbb\xbf<!-- waf --><html>blocked</html>")),
+				wantCT:    "image/svg+xml",
+				wantFall:  true,
+			},
+			{
+				domain:    "legacy-json-err.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString([]byte(`{"error":403}`)),
+				wantCT:    "image/svg+xml",
+				wantFall:  true,
+			},
+			{
+				domain:    "legacy-svg.test",
+				storedB64: "data:image/ico;base64," + base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)),
+				wantCT:    "image/svg+xml",
+				wantFall:  true,
+			},
+			{
+				// UTF-8 小写扩张字符（U+023A Ⱥ -> ⱥ 占 3 字节）回归验证：不得在解析 data: 前缀时触发切片越界 panic
+				domain:    "legacy-utf8-expand.test",
+				storedB64: "data:\xc8\xba\xc8\xba\xc8\xba;base64,",
 				wantCT:    "image/svg+xml",
 				wantFall:  true,
 			},
@@ -1028,7 +1069,7 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			}
 		}
 
-		// 6f. HTTP 缓存头（ETag / Cache-Control / Vary）与 If-None-Match -> 304 Not Modified
+		// 6f. HTTP 缓存头（ETag / Cache-Control / Vary）与 If-None-Match -> 304 Not Modified（含多头与 raw 304）
 		jsonResp, _ := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10), adminTok, nil)
 		jsonETag := jsonResp.Header.Get("ETag")
 		if jsonResp.StatusCode != http.StatusOK || !strings.HasPrefix(jsonETag, `W/"si-json-`) {
@@ -1037,10 +1078,17 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		if cc := jsonResp.Header.Get("Cache-Control"); cc != "private, max-age=86400" {
 			t.Fatalf("站点图标 JSON Cache-Control 异常: got=%q", cc)
 		}
-		// 带匹配 If-None-Match -> 304 空体
+		varyJoined := strings.Join(jsonResp.Header.Values("Vary"), ", ")
+		for _, wantVary := range []string{"Authorization", "Cookie", "Accept", "Accept-Encoding"} {
+			if !strings.Contains(varyJoined, wantVary) {
+				t.Fatalf("站点图标 JSON 缺少 Vary:%s，实际=%q", wantVary, varyJoined)
+			}
+		}
+		// 带多个 If-None-Match 请求头（第 2 个命中）-> 304 空体且保留 Vary: Accept-Encoding
 		condReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10), nil)
 		condReq.Header.Set("Authorization", "Bearer "+adminTok)
-		condReq.Header.Set("If-None-Match", jsonETag)
+		condReq.Header.Add("If-None-Match", `W/"other-tag"`)
+		condReq.Header.Add("If-None-Match", jsonETag)
 		condResp, err := http.DefaultClient.Do(condReq)
 		if err != nil {
 			t.Fatal(err)
@@ -1048,9 +1096,12 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		condBody, _ := io.ReadAll(condResp.Body)
 		condResp.Body.Close()
 		if condResp.StatusCode != http.StatusNotModified || len(condBody) != 0 {
-			t.Fatalf("站点图标 If-None-Match 未返回 304 空体: status=%d len=%d", condResp.StatusCode, len(condBody))
+			t.Fatalf("站点图标多头 If-None-Match 未返回 304 空体: status=%d len=%d", condResp.StatusCode, len(condBody))
 		}
-		// 跨表示隔离：用 JSON ETag 请求 raw 模式不应误返回 304
+		if !strings.Contains(strings.Join(condResp.Header.Values("Vary"), ", "), "Accept-Encoding") {
+			t.Fatalf("站点图标 304 响应应保留 Vary: Accept-Encoding，实际=%v", condResp.Header.Values("Vary"))
+		}
+		// 跨表示隔离：用 JSON ETag 请求 raw 模式不应误返回 304；用 raw ETag 请求 raw 模式应返回 304
 		crossReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10)+"?format=raw", nil)
 		crossReq.Header.Set("Authorization", "Bearer "+adminTok)
 		crossReq.Header.Set("If-None-Match", jsonETag)
@@ -1060,8 +1111,21 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 		}
 		_, _ = io.ReadAll(crossResp.Body)
 		crossResp.Body.Close()
-		if crossResp.StatusCode != http.StatusOK || !strings.HasPrefix(crossResp.Header.Get("ETag"), `W/"si-raw-`) {
-			t.Fatalf("raw 模式 ETag 应与 JSON 隔离: status=%d etag=%q", crossResp.StatusCode, crossResp.Header.Get("ETag"))
+		rawETag := crossResp.Header.Get("ETag")
+		if crossResp.StatusCode != http.StatusOK || !strings.HasPrefix(rawETag, `W/"si-raw-`) {
+			t.Fatalf("raw 模式 ETag 应与 JSON 隔离: status=%d etag=%q", crossResp.StatusCode, rawETag)
+		}
+		raw304Req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site1.ID, 10)+"?format=raw", nil)
+		raw304Req.Header.Set("Authorization", "Bearer "+adminTok)
+		raw304Req.Header.Set("If-None-Match", `W/"miss", `+rawETag)
+		raw304Resp, err := http.DefaultClient.Do(raw304Req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw304Body, _ := io.ReadAll(raw304Resp.Body)
+		raw304Resp.Body.Close()
+		if raw304Resp.StatusCode != http.StatusNotModified || len(raw304Body) != 0 {
+			t.Fatalf("raw 模式 If-None-Match 未返回 304 空体: status=%d len=%d", raw304Resp.StatusCode, len(raw304Body))
 		}
 		// 回退 SVG 仅短缓存 5 分钟
 		fbResp, _ := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(site2.ID, 10), adminTok, nil)
@@ -1069,7 +1133,7 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			t.Fatalf("站点图标回退 SVG Cache-Control 应为 300s: got=%q", cc)
 		}
 
-		// 6g. 多帧大体积 ICO 自动精选 48x48 单帧瘦身（含内嵌 PNG 直出 image/png）
+		// 6g. 多帧大体积 ICO 自动精选 48x48 单帧瘦身（含内嵌 PNG 直出、损坏 PNG 跳过、bpp=0 PNG 胜出、CUR/越界无损透传）
 		buildMultiICO := func(frames []struct {
 			w, h byte
 			bpp  uint16
@@ -1130,15 +1194,17 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			t.Fatalf("多帧 BMP-ICO 未精选 48x48 单帧: len=%d cnt=%d w=%d off=%d", len(slimBytes), binary.LittleEndian.Uint16(slimBytes[4:6]), slimBytes[6], binary.LittleEndian.Uint32(slimBytes[18:22]))
 		}
 
-		// 场景 2：多帧 ICO 中 48x48 为内嵌 PNG -> 直接解包为 image/png
+		// 场景 2：多帧 ICO 中 48x48 内嵌有效 PNG（wBitCount=0）击败 8-bit BMP，且残缺 PNG 帧被跳过
+		valid48PNG := samplePNGBytes // 1x1 合法 PNG（测试仅需 IHDR 有效）；配合同尺寸 1x1 8-bit BMP 验证 bpp=0 默认按 32-bit 胜出
+		corruptPNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'B', 'A', 'D'}
 		multiPNGICO := buildMultiICO([]struct {
 			w, h byte
 			bpp  uint16
 			data []byte
 		}{
-			{w: 16, h: 16, bpp: 32, data: bytes.Repeat([]byte{0x11}, 64)},
-			{w: 48, h: 48, bpp: 32, data: samplePNGBytes},
-			{w: 128, h: 128, bpp: 32, data: bytes.Repeat([]byte{0x44}, 4096)},
+			{w: 48, h: 48, bpp: 32, data: corruptPNG},                 // 残缺 PNG：应被跳过
+			{w: 1, h: 1, bpp: 8, data: bytes.Repeat([]byte{0x11}, 64)}, // 同尺寸 8-bit BMP
+			{w: 1, h: 1, bpp: 0, data: valid48PNG},                     // 合法 PNG 且 bpp=0：默认 32-bit 胜出
 		})
 		if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, "multi-png", "multi-png.test", forbiddenSiteSrv.URL, "data:image/ico;base64,"+base64.StdEncoding.EncodeToString(multiPNGICO)); err != nil {
 			t.Fatal(err)
@@ -1148,8 +1214,55 @@ func TestLegacyParityAllEndpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp, body = doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(multiPNGSite.ID, 10), adminTok, nil)
-		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"content_type":"image/png"`) || !strings.Contains(string(body), "data:image/png;base64,") {
-			t.Fatalf("多帧 PNG-ICO 未直出 image/png: status=%d body=%s", resp.StatusCode, string(body))
+		wantValidPNGB64 := base64.StdEncoding.EncodeToString(valid48PNG)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"content_type":"image/png"`) || !strings.Contains(string(body), "data:image/png;base64,"+wantValidPNGB64) {
+			t.Fatalf("多帧 PNG-ICO 未跳过残缺帧并直出合法 image/png: status=%d body=%s", resp.StatusCode, string(body))
+		}
+
+		// 场景 3：CUR 文件（00 00 02 00）与目录项越界多帧 ICO 无损透传不崩溃
+		curMulti := append([]byte(nil), multiBMPICO...)
+		curMulti[2] = 2 // CUR
+		if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, "cur-multi", "cur-multi.test", forbiddenSiteSrv.URL, "data:image/ico;base64,"+base64.StdEncoding.EncodeToString(curMulti)); err != nil {
+			t.Fatal(err)
+		}
+		curSite, err := database.UpsertSite(ctx, &db.SiteRow{Name: "CurMulti", Domain: "cur-multi.test", URL: forbiddenSiteSrv.URL, Pri: 32, IsActive: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		curReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(curSite.ID, 10)+"?format=raw", nil)
+		curReq.Header.Set("Authorization", "Bearer "+adminTok)
+		curResp, err := http.DefaultClient.Do(curReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curOut, _ := io.ReadAll(curResp.Body)
+		curResp.Body.Close()
+		if curResp.StatusCode != http.StatusOK || !bytes.Equal(curOut, curMulti) {
+			t.Fatalf("CUR 多帧文件应原样透传: status=%d gotLen=%d wantLen=%d", curResp.StatusCode, len(curOut), len(curMulti))
+		}
+
+		// 越界目录项（off=0xFFFFFFFF）的多帧 ICO 无损透传且不 panic
+		oobICO := append([]byte(nil), multiBMPICO...)
+		binary.LittleEndian.PutUint32(oobICO[6+12:6+16], 0xFFFFFFFF)
+		binary.LittleEndian.PutUint32(oobICO[6+16+12:6+16+16], 0xFFFFFFF0)
+		binary.LittleEndian.PutUint32(oobICO[6+32+12:6+32+16], 0xFFFFFFE0)
+		if _, err := database.Exec(ctx, `INSERT INTO siteicon (name, domain, url, base64) VALUES (?, ?, ?, ?)`, "oob-ico", "oob-ico.test", forbiddenSiteSrv.URL, "data:image/ico;base64,"+base64.StdEncoding.EncodeToString(oobICO)); err != nil {
+			t.Fatal(err)
+		}
+		oobSite, err := database.UpsertSite(ctx, &db.SiteRow{Name: "OobICO", Domain: "oob-ico.test", URL: forbiddenSiteSrv.URL, Pri: 33, IsActive: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oobReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/site/icon/"+strconv.FormatInt(oobSite.ID, 10)+"?format=raw", nil)
+		oobReq.Header.Set("Authorization", "Bearer "+adminTok)
+		oobResp, err := http.DefaultClient.Do(oobReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oobOut, _ := io.ReadAll(oobResp.Body)
+		oobResp.Body.Close()
+		if oobResp.StatusCode != http.StatusOK || !bytes.Equal(oobOut, oobICO) {
+			t.Fatalf("越界多帧 ICO 应原样透传: status=%d gotLen=%d wantLen=%d", oobResp.StatusCode, len(oobOut), len(oobICO))
 		}
 	})
 }
