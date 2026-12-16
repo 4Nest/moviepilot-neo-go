@@ -203,11 +203,20 @@ func TestPlexLongestPrefixPartialRefresh(t *testing.T) {
 	if len(refreshedEndpoints) != 2 {
 		t.Fatalf("期望 2 次精准局部刷新，实际 %v", refreshedEndpoints)
 	}
-	if !strings.HasPrefix(refreshedEndpoints[0], "/library/sections/2/refresh?path=%2Fmedia%2Fmovies%2F4k%2FDune") {
-		t.Fatalf("嵌套目录未命中更深 Section 2: %s", refreshedEndpoints[0])
+	var hitNestedSection2, hitSiblingSection3 bool
+	for _, ep := range refreshedEndpoints {
+		if strings.HasPrefix(ep, "/library/sections/2/refresh?path=%2Fmedia%2Fmovies%2F4k%2FDune") {
+			hitNestedSection2 = true
+		}
+		if strings.HasPrefix(ep, "/library/sections/3/refresh?path=%2Fmedia%2Fmovies_4k%2FAvatar") {
+			hitSiblingSection3 = true
+		}
 	}
-	if !strings.HasPrefix(refreshedEndpoints[1], "/library/sections/3/refresh?path=%2Fmedia%2Fmovies_4k%2FAvatar") {
-		t.Fatalf("兄弟前缀路径碰撞错误: %s", refreshedEndpoints[1])
+	if !hitNestedSection2 {
+		t.Fatalf("嵌套目录未命中更深 Section 2: %v", refreshedEndpoints)
+	}
+	if !hitSiblingSection3 {
+		t.Fatalf("兄弟前缀路径碰撞错误: %v", refreshedEndpoints)
 	}
 }
 
