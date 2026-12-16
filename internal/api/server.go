@@ -62,9 +62,10 @@ type MediaProxyController interface {
 type Dependencies struct {
 	Config *config.Manager
 	DB     *db.DB
-	Logs   *logging.Manager
-	Cache  cache.Store
-	Bus    *eventbus.Bus
+	Logs          *logging.Manager
+	Cache         cache.Store
+	CacheRegistry *cache.Registry
+	Bus           *eventbus.Bus
 	Auth   *auth.Service
 
 	// Phase 2 (NeoLex v2 识别引擎 + 外置 TSLM 网关 + 三层过滤洗版引擎 + 二级分类 + 本地探测)
@@ -217,13 +218,17 @@ func (s *Server) telegramClient() *notify.TelegramClient {
 	return s.deps.TelegramClient
 }
 
-// ClearRuntimeCaches 清理订阅日历与最近一次搜索快照等服务端内存缓存，返回清理条目数。
+// ClearRuntimeCaches 清理订阅日历、最近一次搜索快照以及全局缓存注册表中的运行时缓存，返回清理条目数。
 func (s *Server) ClearRuntimeCaches() int {
 	if s == nil {
 		return 0
 	}
-	s.invalidateSubscribeCalendarCache()
-	return s.clearLastSearch()
+	removed := s.invalidateSubscribeCalendarCache()
+	removed += s.clearLastSearch()
+	if s.deps.CacheRegistry != nil {
+		removed += s.deps.CacheRegistry.ClearAll()
+	}
+	return removed
 }
 
 // transferRenameHooks 返回实现了 domain.TransferRenameHookInvoker 的运行期插件宿主（未启用时返回 nil）。

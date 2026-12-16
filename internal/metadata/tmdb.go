@@ -182,6 +182,18 @@ func (c *TMDBClient) ClearCache() {
 	c.searchCache.clear()
 }
 
+// Close 停止底层 otter/v2 缓存的后台过期清理协程。
+func (c *TMDBClient) Close() {
+	if c == nil {
+		return
+	}
+	c.detailCache.close()
+	c.calendarCache.close()
+	c.epGroupCache.close()
+	c.altTitlesCache.close()
+	c.searchCache.close()
+}
+
 func (c *TMDBClient) languageSnapshot() string {
 	if c == nil {
 		return "zh-CN"

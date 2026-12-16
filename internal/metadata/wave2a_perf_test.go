@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -749,37 +750,50 @@ func TestWave2A_NegativeCacheWithDoubanWAFAndAmplificationLimit(t *testing.T) {
 }
 
 func TestWave2A_LRUEvictionAndConcurrentStressNoRace(t *testing.T) {
-	// 1. 验证确定性 LRU 淘汰顺序（最近访问的 A 不应被淘汰，最久未使用的 B 应被淘汰）
-	lru := newTTLLRUCache[int](3)
+	// 1. 验证基于 otter/v2 (W-TinyLFU) 的有界淘汰与热点保留（高频热点 A 应被保留，容量严格不超过上限）
+	lru := newTTLLRUCache[int](16)
+	defer lru.close()
 	lru.set("A", 1, time.Hour)
-	lru.set("B", 2, time.Hour)
-	lru.set("C", 3, time.Hour)
-	if v, ok := lru.get("A"); !ok || v != 1 {
-		t.Fatalf("期望命中 A=1，实际 ok=%v v=%d", ok, v)
-	}
-	// 当前顺序（MRU -> LRU）：A, C, B；插入 D 应精确淘汰 B
-	lru.set("D", 4, time.Hour)
-	if _, ok := lru.get("B"); ok {
-		t.Fatalf("最久未使用的 B 应被 LRU 淘汰")
-	}
-	for _, k := range []string{"A", "C", "D"} {
-		if _, ok := lru.get(k); !ok {
-			t.Fatalf("活跃键 %q 不应被淘汰", k)
+	lru.cleanUp()
+	for i := 0; i < 16; i++ {
+		if v, ok := lru.get("A"); !ok || v != 1 {
+			t.Fatalf("期望命中热点键 A=1，实际 ok=%v v=%d", ok, v)
 		}
 	}
-	if lru.len() != 3 {
-		t.Fatalf("有界 LRU 大小应保持 3，实际=%d", lru.len())
+	lru.cleanUp()
+	for i := 0; i < 64; i++ {
+		lru.set(fmt.Sprintf("cold-%d", i), i+10, time.Hour)
+	}
+	if gotLen := lru.len(); gotLen == 0 || gotLen > 16 || lru.stats().Evictions == 0 {
+		t.Fatalf("有界缓存淘汰状态异常: len=%d stats=%+v", gotLen, lru.stats())
+	}
+	if v, ok := lru.get("A"); !ok || v != 1 {
+		t.Fatalf("高频热点键 A 不应被冷扫描淘汰，实际 ok=%v v=%d", ok, v)
 	}
 
-	// 验证过期键自动失效
-	lru.set("EXP", 99, 10*time.Millisecond)
-	time.Sleep(25 * time.Millisecond)
-	if _, ok := lru.get("EXP"); ok {
+	// 验证 ttl <= 0 或空键被安全忽略（避免意外写入永不过期条目泄漏内存）
+	ttlC := newTTLLRUCache[int](16)
+	defer ttlC.close()
+	ttlC.set("ZERO_TTL", 1, 0)
+	ttlC.set("NEG_TTL", 2, -time.Second)
+	ttlC.set("", 3, time.Hour)
+	if ttlC.len() != 0 {
+		t.Fatalf("非正 TTL 或空键不得写入缓存，实际 len=%d", ttlC.len())
+	}
+
+	// 验证过期键先命中、到期后自动失效
+	ttlC.set("EXP", 99, 60*time.Millisecond)
+	if v, ok := ttlC.get("EXP"); !ok || v != 99 {
+		t.Fatalf("EXP 写入后应立即可命中，实际 ok=%v v=%d", ok, v)
+	}
+	time.Sleep(95 * time.Millisecond)
+	if _, ok := ttlC.get("EXP"); ok {
 		t.Fatalf("已过期键 EXP 不应命中")
 	}
 
 	// 2. 高并发读写淘汰压测（配合 go test -race 验证零数据竞态）
 	rc := newRecognizeCacheWithCap(8)
+	defer rc.lru.close()
 	var wg sync.WaitGroup
 	for g := 0; g < 24; g++ {
 		wg.Add(1)
@@ -809,4 +823,60 @@ func TestWave2A_LRUEvictionAndConcurrentStressNoRace(t *testing.T) {
 	if rc.lru.len() > 8 {
 		t.Fatalf("并发淘汰后容量不得超出上限 8，实际=%d", rc.lru.len())
 	}
+}
+
+func TestAggregator_RegisterCachesAggregateClearAndClose(t *testing.T) {
+	tmdbCli := NewTMDBClient(TMDBConfig{APIKeyOrToken: "0123456789abcdef0123456789abcdef"})
+	doubanCli := NewDoubanClient(DoubanConfig{})
+	agg := NewAggregator(AggregatorConfig{TMDB: tmdbCli, Douban: doubanCli})
+	defer agg.Close()
+
+	reg := cache.NewRegistry()
+	unreg := agg.RegisterCaches(reg)
+
+	// 填充各子缓存并触发命中统计
+	agg.recogCache.set("rk1", &ScrapeResult{Media: &domain.MediaInfo{Title: "Frieren"}}, time.Hour)
+	_, _ = agg.recogCache.get("rk1")
+	agg.detailCache.set("dk1", &ScrapeResult{Media: &domain.MediaInfo{Title: "Frieren"}}, time.Hour)
+	tmdbCli.detailCache.set("td1", &TMDBDetailResult{}, time.Hour)
+	tmdbCli.searchCache.set("ts1", []DiscoverItem{{Title: "A"}}, time.Hour)
+	_, _ = tmdbCli.detailCache.get("td1")
+	doubanCli.subjectCache.set("db1", &domain.MediaInfo{Title: "B"}, time.Hour)
+	agg.streaming.itemCache.set("st1", StreamingCachedItem{Title: "C"}, time.Hour)
+
+	snap := reg.Snapshot()
+	byName := make(map[string]cache.BucketStats, len(snap))
+	for _, b := range snap {
+		byName[b.Name] = b
+	}
+	if len(byName) != 5 {
+		t.Fatalf("期望注册 5 个 metadata 分区，实际=%d (%+v)", len(byName), snap)
+	}
+	if byName["metadata:tmdb"].Size != 2 || byName["metadata:tmdb"].Hits < 1 {
+		t.Fatalf("metadata:tmdb 聚合统计异常: %+v", byName["metadata:tmdb"])
+	}
+	if byName["metadata:douban"].Size != 1 || byName["metadata:streaming"].Size != 1 {
+		t.Fatalf("metadata:douban/streaming 统计异常: douban=%+v streaming=%+v", byName["metadata:douban"], byName["metadata:streaming"])
+	}
+
+	// 按分区名单独清理 metadata:tmdb 不影响 douban/streaming
+	if n, ok := reg.ClearByName("metadata:tmdb"); !ok || n != 2 {
+		t.Fatalf("ClearByName(metadata:tmdb) 期望 ok=true n=2，实际 ok=%v n=%d", ok, n)
+	}
+	if _, hit := doubanCli.subjectCache.get("db1"); !hit {
+		t.Fatalf("清理 metadata:tmdb 不应误删豆瓣缓存")
+	}
+
+	// ClearRecognizeCache 应联动清理 streaming.itemCache
+	agg.ClearRecognizeCache()
+	if _, hit := agg.streaming.itemCache.get("st1"); hit {
+		t.Fatalf("ClearRecognizeCache 应一并清空 streaming.itemCache")
+	}
+
+	unreg()
+	if len(reg.Snapshot()) != 0 {
+		t.Fatalf("unreg 后应注销全部 metadata 分区，残留=%+v", reg.Snapshot())
+	}
+	// Close 应幂等安全
+	agg.Close()
 }

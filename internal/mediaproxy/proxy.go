@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 )
 
 const defaultASSHeader = `[Script Info]
@@ -131,9 +133,47 @@ func (p *Proxy) Metrics() MetricsSnapshot {
 	return p.metrics.snapshot()
 }
 
-// Close 释放上游 HTTP/2 常驻连接池。
+// RegisterCaches 将当前反代实例的直链、图片与字幕缓存注册到全局缓存观测注册表，返回统一注销函数。
+func (p *Proxy) RegisterCaches(reg *cache.Registry) func() {
+	if p == nil || reg == nil {
+		return func() {}
+	}
+	var unregs []func()
+	add := func(b cache.Bucket) {
+		if b != nil {
+			unregs = append(unregs, reg.Register(b))
+		}
+	}
+	if p.linkCache != nil {
+		add(p.linkCache.AsBucket("mediaproxy:links", "Neo-Warp 302 直链缓存"))
+	}
+	if p.imageCache != nil {
+		add(p.imageCache.AsBucket("mediaproxy:images", "Neo-Warp 图片边缘缓存"))
+	}
+	if p.subtitleCache != nil {
+		add(p.subtitleCache.AsBucket("mediaproxy:subtitles", "Neo-Warp 字幕边缘缓存"))
+	}
+	return func() {
+		for _, fn := range unregs {
+			fn()
+		}
+	}
+}
+
+// Close 释放上游 HTTP/2 常驻连接池与边缘缓存后台清理协程。
 func (p *Proxy) Close() {
-	p.transport.CloseIdleConnections()
+	if p == nil {
+		return
+	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
+	if p.imageCache != nil {
+		p.imageCache.Close()
+	}
+	if p.subtitleCache != nil {
+		p.subtitleCache.Close()
+	}
 }
 
 func (p *Proxy) saveSourceMapping(m itemSourceMapping) {

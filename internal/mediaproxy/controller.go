@@ -11,23 +11,27 @@ import (
 	"sync"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-// ControllerDeps 定义 Neo-Warp 独立端口控制器所需的 L0 窄接口依赖。
+// ControllerDeps 定义 Neo-Warp 独立端口控制器所需的 L0/L1 窄接口依赖。
 type ControllerDeps struct {
 	SigningSecret string
 	CloudResolver domain.CloudLinkResolver
 	StrmStore     domain.StrmMetaStore
 	MediaReader   domain.MediaServerReader
+	CacheRegistry *cache.Registry
 	Logger        *slog.Logger
 }
 
 // Controller 管理独立监听端口的 Neo-Warp Emby/Jellyfin 302 反代生命周期，
 // 支持 bind-new-before-stop-old 原子热重载：新地址绑定或参数校验失败时绝不中断旧运行实例。
 type Controller struct {
+	opMu          sync.Mutex // 串行化 Start / Stop 生命周期变更，不阻塞 Status / Metrics 只读快照
 	mu            sync.Mutex
 	proxy         *Proxy
+	unregCaches   func()
 	server        *http.Server
 	listener      net.Listener
 	serveDone     chan struct{}
@@ -72,6 +76,9 @@ func (c *Controller) Metrics() MetricsSnapshot {
 // 2. 若未运行或新监听地址与当前运行地址不同，先 net.Listen 绑定新端口，成功后才切换并关闭旧 listener；
 // 3. 若新监听地址与当前运行地址完全相同，则在全部配置校验通过后平滑重启同端口实例。
 func (c *Controller) Start(ctx context.Context, cfg Config) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
 	if err := ValidateConfig(cfg, true, true); err != nil {
 		return err
 	}
@@ -116,10 +123,10 @@ func (c *Controller) Start(ctx context.Context, cfg Config) error {
 			newProxy.Close()
 			return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
 		}
-		_ = c.Stop(ctx)
+		_ = c.stopLocked(ctx)
 	} else {
 		// 同端口平滑重启：配置与 NewProxy 已 100% 校验无误后再释放旧端口并重绑
-		_ = c.Stop(ctx)
+		_ = c.stopLocked(ctx)
 		newLn, err = net.Listen("tcp", cfg.ListenAddr)
 		if err != nil {
 			newProxy.Close()
@@ -134,8 +141,11 @@ func (c *Controller) Start(ctx context.Context, cfg Config) error {
 	}
 	done := make(chan struct{})
 
+	unregCaches := newProxy.RegisterCaches(c.deps.CacheRegistry)
+
 	c.mu.Lock()
 	c.proxy = newProxy
+	c.unregCaches = unregCaches
 	c.server = srv
 	c.listener = newLn
 	c.serveDone = done
@@ -171,17 +181,29 @@ func (c *Controller) Start(ctx context.Context, cfg Config) error {
 
 // Stop 优雅停止当前正在运行的 Neo-Warp 反代实例。
 func (c *Controller) Stop(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.stopLocked(ctx)
+}
+
+func (c *Controller) stopLocked(ctx context.Context) error {
 	c.mu.Lock()
 	srv := c.server
 	p := c.proxy
+	unregCaches := c.unregCaches
 	ln := c.listener
 	done := c.serveDone
 	c.server = nil
 	c.proxy = nil
+	c.unregCaches = nil
 	c.listener = nil
 	c.serveDone = nil
 	c.running = false
 	c.mu.Unlock()
+
+	if unregCaches != nil {
+		unregCaches()
+	}
 
 	var errs []error
 	if srv != nil {

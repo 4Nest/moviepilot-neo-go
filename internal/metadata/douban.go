@@ -202,6 +202,19 @@ func (c *DoubanClient) ClearCache() {
 	}
 }
 
+// Close 停止底层 otter/v2 缓存的后台过期清理协程。
+func (c *DoubanClient) Close() {
+	if c == nil {
+		return
+	}
+	if c.subjectCache != nil {
+		c.subjectCache.close()
+	}
+	if c.searchCache != nil {
+		c.searchCache.close()
+	}
+}
+
 func (c *DoubanClient) GetSubject(ctx context.Context, idOrURL string) (*domain.MediaInfo, error) {
 	return c.GetSubjectWithOptions(ctx, idOrURL, false)
 }

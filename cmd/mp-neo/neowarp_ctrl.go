@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
@@ -17,11 +18,15 @@ import (
 
 // neoWarpController 管理独立监听端口的 Neo-Warp Emby/Jellyfin 302 反代生命周期（硬红线：严禁 Plex 反代）。
 type neoWarpController struct {
+	opMu          sync.Mutex // 串行化 Start / Stop / SetCacheRegistry 生命周期操作，不阻塞 Status / Metrics
 	mu            sync.Mutex
 	proxy         *mediaproxy.Proxy
+	unregCaches   func()
+	cacheReg      *cache.Registry
 	server        *http.Server
 	listener      net.Listener
 	serveDone     chan struct{}
+	configuredRaw string
 	listenAddr    string
 	running       bool
 	serverType    string
@@ -49,6 +54,25 @@ func newNeoWarpController(
 	}
 }
 
+func (c *neoWarpController) SetCacheRegistry(reg *cache.Registry) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	c.cacheReg = reg
+	p := c.proxy
+	oldUnreg := c.unregCaches
+	var newUnreg func()
+	if p != nil && reg != nil {
+		newUnreg = p.RegisterCaches(reg)
+	}
+	c.unregCaches = newUnreg
+	c.mu.Unlock()
+	if oldUnreg != nil {
+		oldUnreg()
+	}
+}
+
 func (c *neoWarpController) Status() map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -71,6 +95,9 @@ func (c *neoWarpController) Metrics() mediaproxy.MetricsSnapshot {
 }
 
 func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
 	if strings.EqualFold(strings.TrimSpace(cfg.ServerType), "plex") {
 		return mediaproxy.ErrPlexProxyForbidden
 	}
@@ -99,13 +126,32 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		return err
 	}
 
-	// 先优雅释放旧监听端口再重新 bind，避免同端口（如 :8091）配置热重启报 address already in use
-	_ = c.Stop(ctx)
+	c.mu.Lock()
+	wasRunning := c.running
+	oldConfigured := c.configuredRaw
+	oldActual := c.listenAddr
+	reg := c.cacheReg
+	c.mu.Unlock()
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		p.Close()
-		return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
+	sameAddr := wasRunning && mediaproxy.IsSameListenEndpoint(oldConfigured, oldActual, cfg.ListenAddr)
+
+	var ln net.Listener
+	if !sameAddr {
+		// bind-new-before-stop-old：切换到新端口失败时不中断当前运行实例与缓存注册
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+		if err != nil {
+			p.Close()
+			return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
+		}
+		_ = c.stopLocked(ctx)
+	} else {
+		// 同端口平滑重启：先释放旧监听端口再重绑
+		_ = c.stopLocked(ctx)
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+		if err != nil {
+			p.Close()
+			return fmt.Errorf("Neo-Warp 监听 %s 失败: %w", cfg.ListenAddr, err)
+		}
 	}
 
 	srv := &http.Server{
@@ -114,12 +160,16 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		IdleTimeout:       120 * time.Second,
 	}
 
+	unregCaches := p.RegisterCaches(reg)
+
 	done := make(chan struct{})
 	c.mu.Lock()
 	c.proxy = p
+	c.unregCaches = unregCaches
 	c.server = srv
 	c.listener = ln
 	c.serveDone = done
+	c.configuredRaw = strings.TrimSpace(cfg.ListenAddr)
 	c.listenAddr = ln.Addr().String()
 	c.serverType = cfg.ServerType
 	c.upstreamURL = cfg.UpstreamURL
@@ -150,17 +200,30 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 }
 
 func (c *neoWarpController) Stop(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.stopLocked(ctx)
+}
+
+func (c *neoWarpController) stopLocked(ctx context.Context) error {
 	c.mu.Lock()
 	srv := c.server
 	p := c.proxy
+	unregCaches := c.unregCaches
 	ln := c.listener
 	done := c.serveDone
 	c.server = nil
 	c.proxy = nil
+	c.unregCaches = nil
 	c.listener = nil
 	c.serveDone = nil
+	c.configuredRaw = ""
 	c.running = false
 	c.mu.Unlock()
+
+	if unregCaches != nil {
+		unregCaches()
+	}
 
 	var errs []error
 	if srv != nil {

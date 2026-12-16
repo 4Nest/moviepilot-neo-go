@@ -1775,11 +1775,13 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 
 const subscribeCalendarCacheTTL = 5 * time.Minute
 
-func (s *Server) invalidateSubscribeCalendarCache() {
+func (s *Server) invalidateSubscribeCalendarCache() int {
 	s.subCalMu.Lock()
+	n := len(s.subCalItems)
 	s.subCalItems = nil
 	s.subCalExpiresAt = time.Time{}
 	s.subCalMu.Unlock()
+	return n
 }
 
 func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request) {

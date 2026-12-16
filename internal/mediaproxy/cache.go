@@ -1,7 +1,6 @@
 package mediaproxy
 
 import (
-	"container/list"
 	"context"
 	"net"
 	"net/http"
@@ -9,10 +8,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -34,6 +35,11 @@ type LinkCache struct {
 	entries     map[string]linkCacheEntry
 	sf          singleflight.Group
 	bgRefreshSF singleflight.Group
+
+	clearGen  atomic.Uint64
+	hits      atomic.Int64
+	misses    atomic.Int64
+	evictions atomic.Int64
 }
 
 func NewLinkCache(
@@ -240,23 +246,28 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 
 	if !req.ForceRefresh {
 		if hit, needBgRefresh, ok := c.lookup(key, now); ok {
+			c.hits.Add(1)
 			if c.metrics != nil {
 				c.metrics.cacheHits.Add(1)
 			}
 			// 进入提前 120s 续期窗口：立刻先返回当前仍有效的缓存（0 延迟），后台走 singleflight 折叠静默续期！
 			if needBgRefresh && c.resolver != nil {
-				go func(rCopy domain.CloudLinkRequest) {
+				gen := c.clearGen.Load()
+				go func(rCopy domain.CloudLinkRequest, expectedGen uint64) {
 					_, _, _ = c.bgRefreshSF.Do(key, func() (any, error) {
-						if _, stillNeed, ok := c.lookup(key, time.Now()); ok && !stillNeed {
+						if c.clearGen.Load() != expectedGen {
+							return nil, nil
+						}
+						if _, stillNeed, ok := c.lookup(key, time.Now()); !ok || !stillNeed {
 							return nil, nil
 						}
 						rCopy.ForceRefresh = true
 						rCopy.Priority = domain.QoSP0Realtime
 						bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 						defer cancel()
-						return c.fetchAndStore(bgCtx, key, rCopy)
+						return c.fetchAndStore(bgCtx, key, rCopy, expectedGen, true)
 					})
-				}(req)
+				}(req, gen)
 			}
 			return hit, true, nil
 		}
@@ -265,6 +276,7 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 	if c.resolver == nil {
 		return nil, false, ErrInvalidUpstreamURL
 	}
+	c.misses.Add(1)
 	if c.metrics != nil {
 		c.metrics.cacheMisses.Add(1)
 	}
@@ -275,7 +287,7 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 				return hit, nil
 			}
 		}
-		return c.fetchAndStore(ctx, key, req)
+		return c.fetchAndStore(ctx, key, req, c.clearGen.Load(), false)
 	})
 	if shared && c.metrics != nil {
 		c.metrics.singleflightCoalesce.Add(1)
@@ -305,7 +317,7 @@ func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, 
 
 const maxLinkCacheEntries = 4096
 
-func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.CloudLinkRequest, expectedGen uint64, checkGen bool) (*domain.CloudDirectLink, error) {
 	link, err := c.resolver.ResolveDirectLink(ctx, req)
 	if err != nil {
 		return nil, err
@@ -321,10 +333,15 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		refreshAt = now.Add(15 * time.Second)
 	}
 	c.mu.Lock()
-	if len(c.entries) >= maxLinkCacheEntries {
+	if checkGen && c.clearGen.Load() != expectedGen {
+		c.mu.Unlock()
+		return link, nil
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxLinkCacheEntries {
 		for k, v := range c.entries {
 			if !v.link.ExpiresAt.IsZero() && now.After(v.link.ExpiresAt) {
 				delete(c.entries, k)
+				c.evictions.Add(1)
 			}
 		}
 		for len(c.entries) >= maxLinkCacheEntries {
@@ -342,6 +359,7 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 				break
 			}
 			delete(c.entries, oldestKey)
+			c.evictions.Add(1)
 		}
 	}
 	c.entries[key] = linkCacheEntry{
@@ -350,6 +368,60 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 	}
 	c.mu.Unlock()
 	return link, nil
+}
+
+// CleanUp 主动清扫所有已过期的云盘直链条目，释放堆内存。
+func (c *LinkCache) CleanUp() {
+	if c == nil {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	for k, v := range c.entries {
+		if !v.link.ExpiresAt.IsZero() && now.After(v.link.ExpiresAt) {
+			delete(c.entries, k)
+			c.evictions.Add(1)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// Clear 清空全部直链缓存条目并返回清除数量（递增代际号阻止在途后台续期复活旧项）。
+func (c *LinkCache) Clear() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	c.clearGen.Add(1)
+	n := len(c.entries)
+	clear(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// AsBucket 将直链缓存适配为统一观测注册表的 Bucket（纯 RLock 只读统计，不持写锁争抢 302 播放热路径）。
+func (c *LinkCache) AsBucket(name, label string) cache.Bucket {
+	return &cache.FuncBucket{
+		BucketName:  name,
+		BucketLabel: label,
+		StatsFn: func() cache.BucketStats {
+			if c == nil {
+				return cache.NewMemoryBucketStats(name, label, 0, maxLinkCacheEntries, 0, 0, 0)
+			}
+			now := time.Now()
+			sz := 0
+			c.mu.RLock()
+			for _, v := range c.entries {
+				if v.link.ExpiresAt.IsZero() || !now.After(v.link.ExpiresAt) {
+					sz++
+				}
+			}
+			c.mu.RUnlock()
+			return cache.NewMemoryBucketStats(name, label, sz, maxLinkCacheEntries, c.hits.Load(), c.misses.Load(), c.evictions.Load())
+		},
+		CleanUpFn: c.CleanUp,
+		ClearFn:   c.Clear,
+	}
 }
 
 func extractDirectLinkExpiry(rawURL string, now time.Time, fallback time.Duration) time.Time {
@@ -433,21 +505,21 @@ func NormalizedCacheKey(u *url.URL) string {
 }
 
 type edgeCacheValue struct {
-	key         string
 	body        []byte
 	contentType string
 	etag        string
-	expiresAt   time.Time
 }
 
-// EdgeCache 是线程安全、按字节容量上限 LRU 淘汰的内存缓存，支撑 ImageCache 与 SubtitleCache。
+// EdgeCache 基于 L1 cache.WeightedCache（otter/v2 W-TinyLFU + 按字节权重淘汰 + 自动过期清扫），
+// 支撑 Neo-Warp 的 ImageCache 与 SubtitleCache。
 type EdgeCache struct {
-	mu       sync.Mutex
 	maxBytes int64
-	curBytes int64
 	ttl      time.Duration
-	ll       *list.List
-	items    map[string]*list.Element
+	inner    *cache.WeightedCache[string, *edgeCacheValue]
+}
+
+func edgeEntryWeight(key string, bodyLen int, contentType, etag string) int64 {
+	return int64(len(key)) + int64(bodyLen) + int64(len(contentType)) + int64(len(etag)) + 64
 }
 
 func NewEdgeCache(maxBytes int64, ttl time.Duration) *EdgeCache {
@@ -457,66 +529,74 @@ func NewEdgeCache(maxBytes int64, ttl time.Duration) *EdgeCache {
 	if ttl <= 0 {
 		ttl = 2 * time.Hour
 	}
+	inner := cache.NewWeightedCache[string, *edgeCacheValue](maxBytes, func(k string, v *edgeCacheValue) uint32 {
+		if v == nil {
+			return 1
+		}
+		return cache.ClampWeight(edgeEntryWeight(k, len(v.body), v.contentType, v.etag))
+	})
 	return &EdgeCache{
-		maxBytes: maxBytes,
+		maxBytes: inner.MaxBytes(),
 		ttl:      ttl,
-		ll:       list.New(),
-		items:    make(map[string]*list.Element),
+		inner:    inner,
 	}
 }
 
 func (c *EdgeCache) Get(key string) (body []byte, contentType, etag string, ok bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	el, exists := c.items[key]
-	if !exists {
+	if c == nil || c.inner == nil {
 		return nil, "", "", false
 	}
-	val := el.Value.(*edgeCacheValue)
-	if time.Now().After(val.expiresAt) {
-		c.removeElementLocked(el)
+	val, exists := c.inner.Get(key)
+	if !exists || val == nil {
 		return nil, "", "", false
 	}
-	c.ll.MoveToFront(el)
 	cp := make([]byte, len(val.body))
 	copy(cp, val.body)
 	return cp, val.contentType, val.etag, true
 }
 
 func (c *EdgeCache) Set(key string, body []byte, contentType, etag string) {
-	size := int64(len(body))
-	if size == 0 || size > c.maxBytes/4 {
+	if c == nil || c.inner == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if el, exists := c.items[key]; exists {
-		c.removeElementLocked(el)
-	}
-	for c.curBytes+size > c.maxBytes {
-		back := c.ll.Back()
-		if back == nil {
-			break
-		}
-		c.removeElementLocked(back)
+	if len(body) == 0 || edgeEntryWeight(key, len(body), contentType, etag) > c.maxBytes/4 {
+		return
 	}
 	cp := make([]byte, len(body))
 	copy(cp, body)
-	val := &edgeCacheValue{
-		key:         key,
+	c.inner.Set(key, &edgeCacheValue{
 		body:        cp,
 		contentType: contentType,
 		etag:        etag,
-		expiresAt:   time.Now().Add(c.ttl),
-	}
-	el := c.ll.PushFront(val)
-	c.items[key] = el
-	c.curBytes += size
+	}, c.ttl)
 }
 
-func (c *EdgeCache) removeElementLocked(el *list.Element) {
-	val := el.Value.(*edgeCacheValue)
-	c.curBytes -= int64(len(val.body))
-	delete(c.items, val.key)
-	c.ll.Remove(el)
+// CleanUp 立即触发挂起淘汰与过期项清扫。
+func (c *EdgeCache) CleanUp() {
+	if c != nil && c.inner != nil {
+		c.inner.CleanUp()
+	}
+}
+
+// Clear 清空边缘缓存并返回清除前的估算条目数。
+func (c *EdgeCache) Clear() int {
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.Clear()
+}
+
+// Close 停止底层 otter/v2 过期清理协程。
+func (c *EdgeCache) Close() {
+	if c != nil && c.inner != nil {
+		c.inner.Close()
+	}
+}
+
+// AsBucket 将边缘缓存适配为统一观测注册表的加权 Bucket。
+func (c *EdgeCache) AsBucket(name, label string) cache.Bucket {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return c.inner.AsBucket(name, label)
 }
