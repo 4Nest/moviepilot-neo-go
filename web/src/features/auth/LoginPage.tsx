@@ -44,6 +44,12 @@ function readSavedUsername(shouldRemember: boolean): string {
   }
 }
 
+function canAutoFocus(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  // 仅在桌面精细可悬停指针环境下允许无手势自动聚焦，避免 iOS Safari / 触控设备进入幽灵聚焦态干扰 1Password 自动填充
+  return window.matchMedia('(hover: hover) and (pointer: fine)').matches
+}
+
 interface AuthProviderItem {
   id: string
   type: 'system' | 'plugin'
@@ -56,7 +62,7 @@ type ErrorField = 'username' | 'password' | 'otp' | null
 type TransitionPhase = 'idle' | 'confirmed' | 'exiting'
 
 const FIELD_SHELL_CLASS =
-  'group relative flex items-center h-[42px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-[3px] focus-within:ring-[var(--accent-primary)]/22 transition-[background-color,border-color,box-shadow] duration-200'
+  'mp-login-field group flex items-center h-[42px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-[3px] focus-within:ring-[var(--accent-primary)]/22 transition-[background-color,border-color,box-shadow] duration-200'
 
 const FIELD_SHELL_ERROR_CLASS =
   'border-[var(--status-err)] focus-within:border-[var(--status-err)] focus-within:ring-[var(--status-err)]/22'
@@ -75,8 +81,9 @@ export default function LoginPage() {
   const [initialUsername] = useState<string>(() => readSavedUsername(initialRemember))
 
   const [remember, setRemember] = useState<boolean>(initialRemember)
-  const [username, setUsername] = useState<string>(initialUsername)
-  const [password, setPassword] = useState('')
+  // 仅用于两步验证回显账号与返回账密步时恢复账号；密码绝不写入 React state 或 DOM defaultValue/value 属性，
+  // 仅在进入 MFA 时短暂存入 ref 并在使用/离开/卸载时立即清零；账密输入本身保持非受控以兼容 Safari / 1Password 填充。
+  const [mfaUsername, setMfaUsername] = useState<string>(initialUsername)
   const [passwordVisible, setPasswordVisible] = useState(false)
   const [otpCode, setOtpCode] = useState('')
   const [mfaStep, setMfaStep] = useState(false)
@@ -90,29 +97,41 @@ export default function LoginPage() {
   const usernameRef = useRef<HTMLInputElement | null>(null)
   const passwordRef = useRef<HTMLInputElement | null>(null)
   const otpRef = useRef<HTMLInputElement | null>(null)
+  const mfaPasswordRef = useRef('')
   const timersRef = useRef<number[]>([])
 
   const webAuthnSupport = useMemo(() => checkWebAuthnSupport('authenticate'), [])
 
   useEffect(() => {
     return () => {
+      mfaPasswordRef.current = ''
       timersRef.current.forEach(id => window.clearTimeout(id))
       timersRef.current = []
     }
   }, [])
 
-  // 智能初始焦点：已记住用户名时直接聚焦密码框，否则聚焦账号框
+  // 智能初始焦点与 MFA 返回恢复：
+  // 1. 从 MFA 返回账密步时，将暂存密码命令式回填至 DOM 并立即清零 ref（避免明文进入 HTML value 属性）；
+  // 2. 仅在桌面精细指针环境下自动聚焦，避免移动端 iOS Safari 无手势聚焦干扰自动填充。
   useEffect(() => {
     if (mfaStep) {
-      otpRef.current?.focus()
+      if (canAutoFocus()) {
+        otpRef.current?.focus({ preventScroll: true })
+      }
       return
     }
-    if (initialUsername) {
-      passwordRef.current?.focus()
-    } else {
-      usernameRef.current?.focus()
+    if (mfaPasswordRef.current && passwordRef.current) {
+      passwordRef.current.value = mfaPasswordRef.current
+      mfaPasswordRef.current = ''
     }
-  }, [mfaStep, initialUsername])
+    if (!canAutoFocus()) return
+    const currentUser = (usernameRef.current?.value ?? mfaUsername).trim()
+    if (currentUser) {
+      passwordRef.current?.focus({ preventScroll: true })
+    } else {
+      usernameRef.current?.focus({ preventScroll: true })
+    }
+  }, [mfaStep, mfaUsername])
 
   useEffect(() => {
     let active = true
@@ -132,29 +151,51 @@ export default function LoginPage() {
     }
   }, [])
 
-  const focusField = (field: ErrorField) => {
+  const focusField = (field: ErrorField, userInitiated = true) => {
     setErrorField(field)
+    // 异步接口返回后用户手势已过期，移动端不再强行 .focus()，避免 WebKit 进入幽灵聚焦态
+    if (!userInitiated && !canAutoFocus()) return
     if (field === 'username') {
-      usernameRef.current?.focus()
+      usernameRef.current?.focus({ preventScroll: true })
     } else if (field === 'password') {
-      passwordRef.current?.focus()
+      passwordRef.current?.focus({ preventScroll: true })
     } else if (field === 'otp') {
-      otpRef.current?.focus()
+      otpRef.current?.focus({ preventScroll: true })
     }
   }
 
-  const completeLogin = (res: {
-    access_token?: string
-    super_user?: boolean
-    user_id?: number
-    user_name?: string
-    avatar?: string
-    wizard?: boolean
-  }) => {
+  const clearLoginError = () => {
+    if (errorField !== null || errorMessage) {
+      setErrorField(null)
+      setErrorMessage('')
+    }
+  }
+
+  const clearAutofillErrorIfFilled = (field: 'username' | 'password') => {
+    const filled = field === 'username' ? Boolean(usernameRef.current?.value.trim()) : Boolean(passwordRef.current?.value)
+    if (!filled) return
+    if (errorField === field || (errorField === null && errorMessage)) {
+      setErrorField(null)
+      setErrorMessage('')
+    }
+  }
+
+  const completeLogin = (
+    res: {
+      access_token?: string
+      super_user?: boolean
+      user_id?: number
+      user_name?: string
+      avatar?: string
+      wizard?: boolean
+    },
+    fallbackUsername?: string,
+  ) => {
     if (!res.access_token) return
+    mfaPasswordRef.current = ''
     const user: CurrentUser = {
       id: res.user_id || 1,
-      name: res.user_name || username.trim() || 'admin',
+      name: res.user_name || fallbackUsername || 'admin',
       is_superuser: Boolean(res.super_user),
       avatar: res.avatar,
     }
@@ -204,22 +245,25 @@ export default function LoginPage() {
     setErrorMessage('')
     setErrorField(null)
 
-    const trimmedUser = username.trim()
+    const rawUser = usernameRef.current ? usernameRef.current.value : mfaUsername
+    const rawPassword = passwordRef.current ? passwordRef.current.value : mfaPasswordRef.current
+    const trimmedUser = rawUser.trim()
     if (!trimmedUser) {
       setErrorMessage('请输入账号')
-      focusField('username')
+      focusField('username', true)
       return
     }
-    if (!password) {
+    if (!rawPassword) {
       setErrorMessage('请输入密码')
-      focusField('password')
+      focusField('password', true)
       return
     }
 
-    const cleanOtp = (otpOverride ?? otpCode).replace(/\D/g, '').slice(0, 6)
+    const rawOtp = otpOverride ?? otpRef.current?.value ?? otpCode
+    const cleanOtp = rawOtp.replace(/\D/g, '').slice(0, 6)
     if (withOtp && cleanOtp.length < 6) {
       setErrorMessage('请输入完整的 6 位动态验证码')
-      focusField('otp')
+      focusField('otp', true)
       return
     }
 
@@ -227,7 +271,7 @@ export default function LoginPage() {
     try {
       const formPayload: Record<string, string> = {
         username: trimmedUser,
-        password,
+        password: rawPassword,
       }
       if (withOtp && cleanOtp) {
         formPayload.otp_password = cleanOtp
@@ -245,6 +289,9 @@ export default function LoginPage() {
       }>('login/access-token', formPayload, { skipAuthRedirect: true })
 
       if (res.need_otp) {
+        setMfaUsername(trimmedUser)
+        mfaPasswordRef.current = rawPassword
+        setPasswordVisible(false)
         setMfaStep(true)
         setOtpCode('')
         setErrorMessage('')
@@ -252,17 +299,21 @@ export default function LoginPage() {
         return
       }
       if (!res.access_token) {
+        if (!withOtp) mfaPasswordRef.current = ''
         setErrorMessage(res.message || '账号或密码不正确')
-        focusField(withOtp ? 'otp' : 'password')
+        focusField(withOtp ? 'otp' : 'password', false)
         if (withOtp) setOtpCode('')
         return
       }
-      completeLogin(res)
+      completeLogin(res, trimmedUser)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401 && err.payload && typeof err.payload === 'object') {
         const payload = err.payload as { mfa_methods?: unknown; data?: { mfa_methods?: unknown } }
         const methods = payload.mfa_methods || payload.data?.mfa_methods
         if (Array.isArray(methods) && methods.length > 0 && !mfaStep) {
+          setMfaUsername(trimmedUser)
+          mfaPasswordRef.current = rawPassword
+          setPasswordVisible(false)
           setMfaStep(true)
           setOtpCode('')
           setErrorMessage('')
@@ -270,13 +321,14 @@ export default function LoginPage() {
           return
         }
       }
+      if (!withOtp) mfaPasswordRef.current = ''
       const msg = err instanceof Error && err.message ? err.message : '登录失败，请检查网络或凭据'
       setErrorMessage(msg)
       if (withOtp) {
         setOtpCode('')
-        focusField('otp')
+        focusField('otp', false)
       } else {
-        focusField('password')
+        focusField('password', false)
       }
     } finally {
       setSubmitting(false)
@@ -293,6 +345,7 @@ export default function LoginPage() {
     }
     setPasskeyBusy(true)
     try {
+      const currentUser = (usernameRef.current ? usernameRef.current.value : mfaUsername).trim()
       const startRes = await api.post<{
         success?: boolean
         message?: string
@@ -302,7 +355,7 @@ export default function LoginPage() {
         data?: { options?: unknown; transaction_token?: string }
       }>(
         'mfa/passkey/authenticate/start',
-        { username: username.trim() || undefined },
+        { username: currentUser || undefined },
         { skipAuthRedirect: true },
       )
       if (startRes?.success === false) {
@@ -337,7 +390,7 @@ export default function LoginPage() {
         { skipAuthRedirect: true },
       )
       if (finishRes?.access_token) {
-        completeLogin(finishRes)
+        completeLogin(finishRes, currentUser || undefined)
       } else {
         setErrorMessage('通行密钥认证未返回有效令牌')
       }
@@ -356,7 +409,7 @@ export default function LoginPage() {
     <div
       data-login-visual-profile={theme}
       data-login-phase={transitionPhase}
-      className="relative min-h-dvh flex flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-hidden pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
+      className="relative min-h-dvh flex flex-col items-center bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-x-clip pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+56px)] sm:pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
     >
       {/* 丝绒暗房顶部克制冷鸢尾穹顶柔光（随主题与强调色自动联动，零霓虹外溢） */}
       <div
@@ -374,7 +427,7 @@ export default function LoginPage() {
         onClick={toggleTheme}
         aria-label={isDark ? '切换亮色模式' : '切换暗色模式'}
         title={isDark ? '切换亮色模式' : '切换暗色模式'}
-        className="mp-touch-target fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+14px)] right-[calc(var(--safe-right)+16px)] z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[9px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+        className="mp-touch-target fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+14px)] right-[calc(var(--safe-right)+16px)] z-20 h-10 w-10 sm:h-9 sm:w-9 rounded-[9px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
       >
         {isDark ? <Sun className="h-[17px] w-[17px]" /> : <Moon className="h-[17px] w-[17px]" />}
       </button>
@@ -382,11 +435,11 @@ export default function LoginPage() {
       {/* 居中 404px 丝绒暗房聚焦登录卡片 */}
       <main
         className={cn(
-          'relative z-10 w-full max-w-[404px]',
+          'relative z-10 my-auto w-full max-w-[404px]',
           isExiting ? 'mp-login-exit' : 'mp-login-enter',
         )}
       >
-        <div className="group/card rounded-[16px] p-[28px_22px_24px] sm:p-[36px_32px_28px] overflow-hidden border border-[var(--border-hairline)] bg-[var(--login-card-bg)] [box-shadow:var(--card-shadow)]">
+        <div className="group/card rounded-[16px] p-[28px_22px_24px] sm:p-[36px_32px_28px] border border-[var(--border-hairline)] bg-[var(--login-card-bg)] [box-shadow:var(--card-shadow)]">
           {/* 温润品牌区：无框凹槽 Logo + 唯一语义 h1 + 简洁副标 */}
           <div className="flex flex-col items-center text-center mb-7">
             <span
@@ -404,7 +457,7 @@ export default function LoginPage() {
               {mfaStep ? (
                 <>
                   正在验证账号{' '}
-                  <span className="font-mono font-medium text-[var(--fg-secondary)]">{username.trim()}</span>
+                  <span className="font-mono font-medium text-[var(--fg-secondary)]">{mfaUsername.trim()}</span>
                 </>
               ) : (
                 '登录私有影音自动化工作台'
@@ -415,6 +468,7 @@ export default function LoginPage() {
           {mfaStep ? (
             /* 原地切换二次验证步骤（仅在账密校验后由后端要求触发） */
             <form
+              noValidate
               onSubmit={e => {
                 e.preventDefault()
                 void submitCredentials(true)
@@ -431,17 +485,19 @@ export default function LoginPage() {
                   动态验证码
                 </label>
                 <div className={cn(FIELD_SHELL_CLASS, errorField === 'otp' && FIELD_SHELL_ERROR_CLASS)}>
-                  <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                  <span className="pointer-events-none pl-3 pr-2 shrink-0 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                     <ShieldCheck className="h-[17px] w-[17px]" />
                   </span>
                   <input
                     ref={otpRef}
                     id="login-otp"
+                    name="otp"
                     type="text"
                     inputMode="numeric"
                     autoComplete="one-time-code"
+                    enterKeyHint="go"
                     value={otpCode}
-                    disabled={isConfirmed}
+                    readOnly={isConfirmed}
                     aria-invalid={errorField === 'otp' || undefined}
                     onChange={e => {
                       const clean = e.target.value.replace(/\D/g, '').slice(0, 6)
@@ -456,7 +512,7 @@ export default function LoginPage() {
                     }}
                     placeholder="000000"
                     required
-                    className="h-full w-full bg-transparent border-0 outline-none pl-[40px] pr-3.5 font-mono tabular-nums text-[16px] font-medium tracking-[0.3em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                    className="h-full min-w-0 flex-1 rounded-r-[9px] bg-transparent border-0 outline-none pr-3.5 font-mono tabular-nums text-[16px] font-medium tracking-[0.3em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                   />
                 </div>
               </div>
@@ -489,8 +545,9 @@ export default function LoginPage() {
 
               <button
                 type="button"
-                disabled={isConfirmed}
+                disabled={submitting || isConfirmed}
                 onClick={() => {
+                  setPasswordVisible(false)
                   setMfaStep(false)
                   setOtpCode('')
                   setErrorMessage('')
@@ -506,7 +563,6 @@ export default function LoginPage() {
             /* 账号密码主表单 */
             <form
               method="post"
-              action="/login/access-token"
               autoComplete="on"
               noValidate
               onSubmit={e => {
@@ -522,7 +578,7 @@ export default function LoginPage() {
                     账号
                   </label>
                   <div className={cn(FIELD_SHELL_CLASS, errorField === 'username' && FIELD_SHELL_ERROR_CLASS)}>
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                    <span className="pointer-events-none pl-3 pr-2 shrink-0 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                       <User className="h-[16px] w-[16px]" />
                     </span>
                     <input
@@ -530,22 +586,28 @@ export default function LoginPage() {
                       id="username"
                       name="username"
                       type="text"
-                      autoComplete="username webauthn"
+                      autoComplete="username"
                       autoCapitalize="none"
+                      autoCorrect="off"
                       spellCheck={false}
-                      value={username}
-                      disabled={isConfirmed}
+                      enterKeyHint="next"
+                      defaultValue={mfaUsername}
+                      readOnly={isConfirmed}
                       aria-invalid={errorField === 'username' || undefined}
-                      onChange={e => {
-                        setUsername(e.target.value)
-                        if (errorField === 'username') {
-                          setErrorField(null)
-                          setErrorMessage('')
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && !passwordRef.current?.value) {
+                          e.preventDefault()
+                          passwordRef.current?.focus()
                         }
+                      }}
+                      onChange={clearLoginError}
+                      onInput={clearLoginError}
+                      onAnimationStart={e => {
+                        if (e.animationName === 'mp-autofill-start') clearAutofillErrorIfFilled('username')
                       }}
                       placeholder="用户名或媒体服务器账号"
                       required
-                      className="h-full w-full bg-transparent border-0 outline-none pl-[38px] pr-3.5 text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                      className="h-full min-w-0 flex-1 rounded-r-[9px] bg-transparent border-0 outline-none pr-3.5 text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                   </div>
                 </div>
@@ -556,7 +618,7 @@ export default function LoginPage() {
                     密码
                   </label>
                   <div className={cn(FIELD_SHELL_CLASS, errorField === 'password' && FIELD_SHELL_ERROR_CLASS)}>
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-5 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
+                    <span className="pointer-events-none pl-3 pr-2 shrink-0 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                       <Lock className="h-[16px] w-[16px]" />
                     </span>
                     <input
@@ -565,27 +627,29 @@ export default function LoginPage() {
                       name="password"
                       type={passwordVisible ? 'text' : 'password'}
                       autoComplete="current-password"
-                      value={password}
-                      disabled={isConfirmed}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      readOnly={isConfirmed}
                       aria-invalid={errorField === 'password' || undefined}
-                      onChange={e => {
-                        setPassword(e.target.value)
-                        if (errorField === 'password') {
-                          setErrorField(null)
-                          setErrorMessage('')
-                        }
+                      onChange={clearLoginError}
+                      onInput={clearLoginError}
+                      onAnimationStart={e => {
+                        if (e.animationName === 'mp-autofill-start') clearAutofillErrorIfFilled('password')
                       }}
                       placeholder="输入登录密码"
                       required
-                      className="h-full w-full bg-transparent border-0 outline-none pl-[38px] pr-[42px] text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
+                      className="h-full min-w-0 flex-1 bg-transparent border-0 outline-none pr-1 text-[13.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                     <button
                       type="button"
                       disabled={isConfirmed}
+                      onMouseDown={e => e.preventDefault()}
                       onClick={() => setPasswordVisible(v => !v)}
                       aria-label={passwordVisible ? '隐藏密码' : '显示密码'}
                       aria-pressed={passwordVisible}
-                      className="mp-touch-target absolute right-[5px] top-[5px] h-[30px] w-[30px] rounded-[7px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                      className="h-full w-[40px] shrink-0 rounded-r-[9px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-50"
                     >
                       {passwordVisible ? <EyeOff className="h-[16px] w-[16px]" /> : <Eye className="h-[16px] w-[16px]" />}
                     </button>
