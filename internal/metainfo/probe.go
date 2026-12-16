@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +20,16 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-const probeLRUMaxEntries = 64
+const (
+	probeLRUMaxEntries = 64
+	probeTempDirPrefix = "mp-probe-"
+	probeOrphanMinAge  = 5 * time.Minute
+)
+
+var (
+	probeLinkFile          = os.Link
+	orphanProbeCleanupOnce sync.Once
+)
 
 type probeCacheKey struct {
 	absPath string
@@ -60,11 +68,18 @@ var (
 	reProbeDVProfile = regexp.MustCompile(`(?i)(?:dvhe|dvh1)\.0([578])|profile[\s._-]*([578])`)
 )
 
-// NewLocalProber 创建本地媒体探测实例。
+// NewLocalProber 创建本地媒体探测实例，并顺带清理历史残留的过期 mp-probe-* 孤儿临时目录。
 func NewLocalProber(opts ProbeOptions) *LocalProber {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 30 * time.Second
 	}
+	orphanProbeCleanupOnce.Do(func() {
+		defTmp := os.TempDir()
+		cleanupOrphanProbeDirs(defTmp, probeOrphanMinAge)
+		if trimmed := strings.TrimSpace(opts.TempBaseDir); trimmed != "" && filepath.Clean(trimmed) != filepath.Clean(defTmp) {
+			cleanupOrphanProbeDirs(trimmed, probeOrphanMinAge)
+		}
+	})
 	return &LocalProber{
 		opts:    opts,
 		lruList: list.New(),
@@ -81,7 +96,7 @@ func (p *LocalProber) ClearCache() {
 }
 
 // ProbeFile 探测本地媒体文件头并输出精简 domain.StrmMediaInfo。
-// 对非 ASCII 路径优先在同分区 ASCII 临时目录建立硬链零拷贝绕过 mediainfo 路径编码兼容问题，失败再退回 ffprobe。
+// 优先直接对原始路径执行 mediainfo；若非 ASCII 路径直跑失败则仅尝试零拷贝 ASCII 硬链，严禁整文件拷贝，跨挂载点失败直接降级 ffprobe。
 func (p *LocalProber) ProbeFile(ctx context.Context, filePath string) (*domain.StrmMediaInfo, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -206,20 +221,26 @@ func (p *LocalProber) probeViaMediainfo(ctx context.Context, absPath string, fil
 		return nil, fmt.Errorf("未找到 mediainfo: %w", err)
 	}
 
-	targetPath := absPath
-	var cleanup func()
-	if !isASCIIPath(filepath.ToSlash(absPath)) {
-		// 非 ASCII 路径：优先同盘零拷贝硬链，跨盘再回退安全拷贝
-		linkPath, cleanFn, err := createASCIIHardlinkOrCopy(absPath, p.opts.TempBaseDir)
-		if err == nil {
-			targetPath = linkPath
-			cleanup = cleanFn
-		}
+	// 1. 优先直接对原始路径运行 mediainfo（现代 UTF-8 容器环境原生支持中文路径，零额外 IO 与临时目录）
+	info, directErr := p.runMediainfo(ctx, bin, absPath, absPath, fileSize)
+	if directErr == nil {
+		return info, nil
 	}
-	if cleanup != nil {
-		defer cleanup()
+	if isASCIIPath(filepath.ToSlash(absPath)) || ctx.Err() != nil {
+		return nil, directErr
 	}
 
+	// 2. 仅当非 ASCII 路径直跑失败时尝试零拷贝 ASCII 硬链；跨挂载点（EXDEV）绝不退回整文件拷贝，直接交由上层降级 ffprobe
+	linkPath, cleanup, linkErr := createASCIIHardlink(absPath, p.opts.TempBaseDir)
+	if linkErr != nil {
+		return nil, fmt.Errorf("%w（ASCII 零拷贝硬链降级失败: %v）", directErr, linkErr)
+	}
+	defer cleanup()
+
+	return p.runMediainfo(ctx, bin, linkPath, absPath, fileSize)
+}
+
+func (p *LocalProber) runMediainfo(ctx context.Context, bin, targetPath, origPath string, fileSize int64) (*domain.StrmMediaInfo, error) {
 	cctx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "--Output=JSON", targetPath)
@@ -229,7 +250,7 @@ func (p *LocalProber) probeViaMediainfo(ctx context.Context, absPath string, fil
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("mediainfo 执行失败: %s", strings.TrimSpace(stderr.String()))
 	}
-	return ParseMediainfoJSON(stdout.Bytes(), absPath, fileSize)
+	return ParseMediainfoJSON(stdout.Bytes(), origPath, fileSize)
 }
 
 // ParseMediainfoJSON 解析 mediainfo --Output=JSON 输出为精简 domain.StrmMediaInfo（便于单测与本地探测复用）。
@@ -491,55 +512,72 @@ func detectFFprobeDV(sm map[string]any) (string, int) {
 	return "", 0
 }
 
-func createASCIIHardlinkOrCopy(absPath, tempBase string) (string, func(), error) {
-	// 优先同目录旁建立临时 ASCII 硬链（天然同分区，零拷贝！）
+// createASCIIHardlink 仅通过零拷贝硬链为非 ASCII 路径建立临时 ASCII 入口；
+// 严禁在跨挂载点（EXDEV）时拷贝 GB 级媒体文件，失败直接清理临时目录并返回错误以触发 ffprobe 降级。
+func createASCIIHardlink(absPath, tempBase string) (string, func(), error) {
 	ext := strings.ToLower(filepath.Ext(absPath))
-	baseDir := ""
-	if tempBase != "" && isASCIIPath(filepath.ToSlash(tempBase)) {
-		_ = os.MkdirAll(tempBase, 0o755)
-		baseDir = tempBase
+	candidates := make([]string, 0, 2)
+	if trimmed := strings.TrimSpace(tempBase); trimmed != "" && isASCIIPath(filepath.ToSlash(trimmed)) {
+		_ = os.MkdirAll(trimmed, 0o755)
+		candidates = append(candidates, trimmed)
 	}
-	tmpDir, err := os.MkdirTemp(baseDir, "mp-probe-")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup := func() { _ = os.RemoveAll(tmpDir) }
-	probePath := filepath.Join(tmpDir, "media"+ext)
-	if !isASCIIPath(filepath.ToSlash(probePath)) {
-		_ = os.RemoveAll(tmpDir)
-		tmpDir, err = os.MkdirTemp("", "mp-probe-")
-		if err != nil {
-			return "", nil, err
+	if defTmp := os.TempDir(); isASCIIPath(filepath.ToSlash(defTmp)) {
+		if len(candidates) == 0 || filepath.Clean(candidates[0]) != filepath.Clean(defTmp) {
+			candidates = append(candidates, defTmp)
 		}
-		cleanup = func() { _ = os.RemoveAll(tmpDir) }
-		probePath = filepath.Join(tmpDir, "media"+ext)
 	}
-	if err := os.Link(absPath, probePath); err == nil {
-		return probePath, cleanup, nil
+	if len(candidates) == 0 {
+		return "", nil, fmt.Errorf("无可用 ASCII 临时目录")
 	}
-	// 跨分区硬链失败时退回流式拷贝
-	if err := copyFileStream(absPath, probePath); err != nil {
-		cleanup()
-		return "", nil, err
+
+	var lastErr error
+	for _, baseDir := range candidates {
+		tmpDir, err := os.MkdirTemp(baseDir, probeTempDirPrefix)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		probePath := filepath.Join(tmpDir, "media"+ext)
+		if !isASCIIPath(filepath.ToSlash(probePath)) {
+			_ = os.RemoveAll(tmpDir)
+			lastErr = fmt.Errorf("临时路径包含非 ASCII 字符: %s", probePath)
+			continue
+		}
+		if err := probeLinkFile(absPath, probePath); err == nil {
+			cleanup := func() { _ = os.RemoveAll(tmpDir) }
+			return probePath, cleanup, nil
+		} else {
+			_ = os.RemoveAll(tmpDir)
+			lastErr = err
+		}
 	}
-	return probePath, cleanup, nil
+	return "", nil, lastErr
 }
 
-func copyFileStream(src, dst string) error {
-	in, err := os.Open(src)
+// cleanupOrphanProbeDirs 清理指定目录下历史遗留的过期 mp-probe-* 临时目录（避免影响并发运行中的极短生命周期探测目录）。
+func cleanupOrphanProbeDirs(dir string, minAge time.Duration) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return
 	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
+	now := time.Now()
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), probeTempDirPrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if minAge > 0 && now.Sub(info.ModTime()) < minAge {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Close()
 }
 
 func isASCIIPath(s string) bool {
