@@ -419,6 +419,7 @@ export interface SubscribeItem {
   best_version_full?: boolean | number
   hold_for_best_version?: boolean
   in_flight_episodes?: number[]
+  search_status?: 'queued' | 'running' | ''
   next_air_date?: string | null
   next_air_episode?: number | null
   countdown_days?: number

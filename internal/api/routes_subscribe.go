@@ -31,6 +31,7 @@ func (s *Server) registerSubscribeRoutes() {
 	s.mux.HandleFunc("GET /api/v1/subscribe/popular", s.RequireUser(s.handleSubscribePopular))
 	s.mux.HandleFunc("GET /api/v1/subscribe/preset", s.RequireUser(s.handleSubscribePreset))
 	s.mux.HandleFunc("PUT /api/v1/subscribe/status/{id}", s.RequireUser(s.handleUpdateSubscribeStatus))
+	s.mux.HandleFunc("POST /api/v1/subscribe/batch-search", s.RequireUser(s.handleSubscribeBatchSearch))
 	s.mux.HandleFunc("POST /api/v1/subscribe/{id}/force-search", s.RequireUser(s.handleSubscribeForceSearch))
 	s.mux.HandleFunc("POST /api/v1/subscribe/{id}/clear-progress", s.RequireUser(s.handleSubscribeClearProgress))
 	s.mux.HandleFunc("POST /api/v1/subscribe/{id}/recompute-progress", s.RequireUser(s.handleSubscribeRecomputeProgress))
@@ -125,7 +126,10 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 	if len(subs) == 0 {
 		return
 	}
-	var inFlightBySub map[int64]map[int]struct{}
+	var (
+		inFlightBySub map[int64]map[int]struct{}
+		activeSearch  map[int64]string
+	)
 	if s.deps.SubscribeChain != nil {
 		leases := s.deps.SubscribeChain.ActiveLeasesSnapshot()
 		if len(leases) > 0 {
@@ -137,6 +141,7 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 				inFlightBySub[l.Key.SubscribeID][l.Key.Episode] = struct{}{}
 			}
 		}
+		activeSearch = s.deps.SubscribeChain.ActiveSearchStatuses()
 	}
 	for _, sub := range subs {
 		if sub == nil {
@@ -186,6 +191,11 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 			}
 			sort.Ints(eps)
 			sub.InFlightEpisodes = eps
+		}
+		if len(activeSearch) > 0 {
+			sub.SearchStatus = activeSearch[sub.ID]
+		} else {
+			sub.SearchStatus = ""
 		}
 	}
 }
@@ -1976,6 +1986,59 @@ func (s *Server) canManageSubscribe(r *http.Request, sub *chain.SubscribeRecord)
 }
 
 func (s *Server) handleSubscribeSearchByID(w http.ResponseWriter, r *http.Request, idStr string) {
+	s.handleSubscribeSearchWithTrigger(w, r, idStr, "manual")
+}
+
+func (s *Server) handleSubscribeForceSearch(w http.ResponseWriter, r *http.Request) {
+	s.handleSubscribeSearchWithTrigger(w, r, r.PathValue("id"), "force")
+}
+
+func (s *Server) buildAsyncSubscribeSearchCallback(sub *chain.SubscribeRecord, trigger, actor string) func(int64, *chain.DecisionRoundSummary, error) {
+	subName := ""
+	subSeason := 0
+	if sub != nil {
+		subName = sub.Name
+		subSeason = sub.Season
+	}
+	return func(subID int64, round *chain.DecisionRoundSummary, err error) {
+		s.invalidateSubscribeCalendarCache()
+		if s.deps.Logs == nil {
+			return
+		}
+		actualTrigger := trigger
+		if round != nil && strings.TrimSpace(round.Trigger) != "" {
+			actualTrigger = strings.TrimSpace(round.Trigger)
+		}
+		if err != nil {
+			s.deps.Logs.Logger(domain.ScopeSubscribe).Warn("后台订阅搜索失败",
+				"sub_id", subID,
+				"name", subName,
+				"season", subSeason,
+				"trigger", actualTrigger,
+				"actor", actor,
+				"error", err.Error(),
+			)
+			return
+		}
+		selected := 0
+		total := 0
+		if round != nil {
+			selected = round.SelectedCount
+			total = round.TotalFound
+		}
+		s.deps.Logs.Logger(domain.ScopeSubscribe).Info("后台订阅搜索完成",
+			"sub_id", subID,
+			"name", subName,
+			"season", subSeason,
+			"trigger", actualTrigger,
+			"actor", actor,
+			"found", total,
+			"selected", selected,
+		)
+	}
+}
+
+func (s *Server) handleSubscribeSearchWithTrigger(w http.ResponseWriter, r *http.Request, idStr, trigger string) {
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil || id <= 0 || s.deps.SubscribeChain == nil || s.deps.SubscribeRepo == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅或订阅链不可用"})
@@ -1990,34 +2053,169 @@ func (s *Server) handleSubscribeSearchByID(w http.ResponseWriter, r *http.Reques
 		writeDetailError(w, http.StatusForbidden, "无权搜索他人订阅")
 		return
 	}
-	summary, err := s.deps.SubscribeChain.ExecuteSubscribeSearch(r.Context(), id, "manual", nil)
-	if err != nil {
+
+	actor := actorFromContext(r.Context())
+	syncMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("sync")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("sync")) == "1"
+
+	if syncMode {
+		summary, serr := s.deps.SubscribeChain.ExecuteSubscribeSearch(r.Context(), id, trigger, nil)
+		if serr != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "手动触发订阅同步搜索失败",
+					"sub_id", id,
+					"name", sub.Name,
+					"season", sub.Season,
+					"trigger", trigger,
+					"actor", actor,
+					"error", serr.Error(),
+				)
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: serr.Error()})
+			return
+		}
 		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "手动触发订阅强制搜索失败",
+			s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "手动触发订阅同步搜索完成",
 				"sub_id", id,
 				"name", sub.Name,
 				"season", sub.Season,
-				"actor", actorFromContext(r.Context()),
-				"error", err.Error(),
+				"trigger", trigger,
+				"actor", actor,
 			)
 		}
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		s.invalidateSubscribeCalendarCache()
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅搜索完成", Data: sanitizeDecisionRoundForAPI(summary)})
 		return
 	}
-	if s.deps.Logs != nil {
-		s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(r.Context(), "手动触发订阅强制搜索完成",
-			"sub_id", id,
-			"name", sub.Name,
-			"season", sub.Season,
-			"actor", actorFromContext(r.Context()),
-		)
+
+	res, qerr := s.deps.SubscribeChain.EnqueueSubscribeSearch(id, trigger, s.buildAsyncSubscribeSearchCallback(sub, trigger, actor))
+	if qerr != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: qerr.Error()})
+		return
 	}
-	s.invalidateSubscribeCalendarCache()
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅搜索完成", Data: sanitizeDecisionRoundForAPI(summary)})
+	msg := "已加入后台搜索队列"
+	if res.Trigger == "force" {
+		msg = "已加入强制重新搜索队列（跳过缓存）"
+	}
+	switch res.Status {
+	case "already_running":
+		msg = "该订阅正在搜索中，请勿重复触发"
+	case "already_queued":
+		if res.Upgraded {
+			msg = "该订阅已在搜索队列中，已升级为强制重新搜索"
+		} else {
+			msg = "该订阅已在搜索队列中等待执行"
+		}
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: res})
 }
 
-func (s *Server) handleSubscribeForceSearch(w http.ResponseWriter, r *http.Request) {
-	s.handleSubscribeSearchByID(w, r, r.PathValue("id"))
+const maxBatchSubscribeSearchIDs = 100
+
+func (s *Server) handleSubscribeBatchSearch(w http.ResponseWriter, r *http.Request) {
+	if s.deps.SubscribeChain == nil || s.deps.SubscribeRepo == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅或订阅链不可用"})
+		return
+	}
+	var req struct {
+		IDs   []int64 `json:"ids"`
+		Force bool    `json:"force"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "批量搜索参数无效")
+		return
+	}
+	if len(req.IDs) > maxBatchSubscribeSearchIDs {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("单次批量搜索最多支持 %d 条订阅", maxBatchSubscribeSearchIDs))
+		return
+	}
+	seen := make(map[int64]struct{}, len(req.IDs))
+	uniqIDs := make([]int64, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqIDs = append(uniqIDs, id)
+	}
+	if len(uniqIDs) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请选择至少一条有效订阅"})
+		return
+	}
+
+	trigger := "manual"
+	if req.Force {
+		trigger = "force"
+	}
+	actor := actorFromContext(r.Context())
+
+	queuedIDs := []int64{}
+	alreadyQueuedIDs := []int64{}
+	alreadyRunningIDs := []int64{}
+	skippedIDs := []int64{}
+	forbiddenCount := 0
+	for _, id := range uniqIDs {
+		sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+		if err != nil || sub == nil {
+			skippedIDs = append(skippedIDs, id)
+			continue
+		}
+		if !s.canManageSubscribe(r, sub) {
+			forbiddenCount++
+			skippedIDs = append(skippedIDs, id)
+			continue
+		}
+		res, qerr := s.deps.SubscribeChain.EnqueueSubscribeSearch(id, trigger, s.buildAsyncSubscribeSearchCallback(sub, trigger, actor))
+		if qerr != nil {
+			skippedIDs = append(skippedIDs, id)
+			continue
+		}
+		switch res.Status {
+		case "already_running":
+			alreadyRunningIDs = append(alreadyRunningIDs, id)
+		case "already_queued":
+			alreadyQueuedIDs = append(alreadyQueuedIDs, id)
+		default:
+			queuedIDs = append(queuedIDs, id)
+		}
+	}
+
+	if len(queuedIDs) == 0 && len(alreadyQueuedIDs) == 0 && len(alreadyRunningIDs) == 0 && forbiddenCount > 0 {
+		writeDetailError(w, http.StatusForbidden, "无权搜索他人订阅")
+		return
+	}
+
+	activeDup := len(alreadyQueuedIDs) + len(alreadyRunningIDs)
+	skippedCnt := len(skippedIDs)
+	var msg string
+	switch {
+	case len(queuedIDs) > 0 && activeDup > 0:
+		msg = fmt.Sprintf("已入队 %d 项订阅搜索（%d 项已在队列或搜索中）", len(queuedIDs), activeDup)
+	case len(queuedIDs) > 0:
+		msg = fmt.Sprintf("已将 %d 项订阅加入后台搜索队列", len(queuedIDs))
+	case activeDup > 0:
+		msg = fmt.Sprintf("选中的 %d 项订阅均已在队列或搜索中", activeDup)
+	default:
+		msg = "未找到可搜索的有效订阅"
+	}
+	if skippedCnt > 0 && (len(queuedIDs) > 0 || activeDup > 0) {
+		msg = fmt.Sprintf("%s，已跳过 %d 项无效或无权限订阅", msg, skippedCnt)
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: len(queuedIDs) > 0 || activeDup > 0,
+		Message: msg,
+		Data: map[string]any{
+			"trigger":         trigger,
+			"queued":          queuedIDs,
+			"already_queued":  alreadyQueuedIDs,
+			"already_running": alreadyRunningIDs,
+			"skipped":         skippedIDs,
+		},
+	})
 }
 
 // handleSubscribeClearProgress 真实清空订阅的已完成集与进度计数，保留原有暂停/待机状态（S/H）。

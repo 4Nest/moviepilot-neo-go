@@ -12,6 +12,7 @@ import {
   FolderOpen,
   GripVertical,
   Layers,
+  Loader2,
   MoreHorizontal,
   MoreVertical,
   Pause,
@@ -65,6 +66,7 @@ export interface SubscribeCardProps {
   onMoveDown?: (id: number) => void
   isDragOver?: boolean
   isMobile?: boolean
+  searchStatus?: 'queued' | 'running' | ''
   onSelectToggle?: (id: number) => void
   onOpenDecision: (sub: SubscribeItem) => void
   onEdit: (sub: SubscribeItem) => void
@@ -104,6 +106,7 @@ export function SubscribeCard({
   onMoveDown,
   isDragOver = false,
   isMobile = false,
+  searchStatus,
   onSelectToggle,
   onOpenDecision,
   onEdit,
@@ -142,6 +145,11 @@ export function SubscribeCard({
   }, [sub.poster])
 
   const stateMeta = getSubscribeStateMeta(sub.state)
+  const effectiveSearchStatus = searchStatus ?? sub.search_status ?? ''
+  const isSearchQueued = effectiveSearchStatus === 'queued'
+  const isSearchRunning = effectiveSearchStatus === 'running'
+  const isSearching = isSearchQueued || isSearchRunning
+  const searchBadgeLabel = isSearchRunning ? '搜索中' : isSearchQueued ? '排队中' : ''
   const progress = getSubscribeProgress(sub)
   const safeTotal = Math.max(progress.total, progress.completed)
   const segments = getBestVersionProgressSegments(sub)
@@ -243,14 +251,14 @@ export function SubscribeCard({
       <DropdownMenuContent align="end" className="min-w-48" onClick={e => e.stopPropagation()}>
         {/* 分组 1：搜索 */}
         <DropdownMenuPrimitive.Label className={menuGroupLabelClass}>搜索</DropdownMenuPrimitive.Label>
-        <DropdownMenuItem onSelect={() => onForceSearch(sub)}>
-          <Search className="h-3.5 w-3.5" />
-          仅搜索缺集
+        <DropdownMenuItem disabled={isSearching} onSelect={() => onForceSearch(sub)}>
+          {isSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+          {isSearching ? `${searchBadgeLabel}…` : '仅搜索缺集'}
         </DropdownMenuItem>
         {onForceReSearch && (
-          <DropdownMenuItem onSelect={() => onForceReSearch(sub)}>
+          <DropdownMenuItem disabled={isSearchRunning} onSelect={() => onForceReSearch(sub)}>
             <Zap className="h-3.5 w-3.5" />
-            强制重新搜索
+            {isSearchQueued ? '强制重新搜索（升级绕过缓存）' : '强制重新搜索'}
           </DropdownMenuItem>
         )}
 
@@ -364,11 +372,16 @@ export function SubscribeCard({
           </button>
           <button
             type="button"
+            disabled={isSearching}
             onClick={() => runMobileSheetAction(() => onForceSearch(sub))}
-            className={mobileSheetBtnClass}
+            className={cn(mobileSheetBtnClass, isSearching && 'opacity-50 cursor-not-allowed')}
           >
-            <Search className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-            <span className="flex-1">立即搜索（仅搜缺集）</span>
+            {isSearching ? (
+              <Loader2 aria-hidden="true" className="h-4 w-4 text-[var(--accent-text)] animate-spin shrink-0" />
+            ) : (
+              <Search className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
+            )}
+            <span className="flex-1">{isSearching ? `后台${searchBadgeLabel}…` : '立即搜索（仅搜缺集）'}</span>
           </button>
           <button
             type="button"
@@ -386,11 +399,12 @@ export function SubscribeCard({
           {onForceReSearch && (
             <button
               type="button"
+              disabled={isSearchRunning}
               onClick={() => runMobileSheetAction(() => onForceReSearch(sub))}
-              className={mobileSheetBtnClass}
+              className={cn(mobileSheetBtnClass, isSearchRunning && 'opacity-50 cursor-not-allowed')}
             >
               <Zap className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-              <span className="flex-1">强制重新搜索</span>
+              <span className="flex-1">{isSearchQueued ? '强制重新搜索（升级绕过缓存）' : '强制重新搜索'}</span>
             </button>
           )}
           {onViewFiles && (
@@ -553,7 +567,7 @@ export function SubscribeCard({
 
   // ==================== 移动端紧凑竖卡（<600px） ====================
   if (isMobile) {
-    const showMobileMetaRow = Boolean(inFlightRange.short || countdownText || roundsCount > 0)
+    const showMobileMetaRow = Boolean(isSearching || inFlightRange.short || countdownText || roundsCount > 0)
     return (
       <>
         <div
@@ -750,7 +764,15 @@ export function SubscribeCard({
               {showMobileMetaRow && (
                 <div className="flex items-center justify-between gap-1 min-w-0">
                   <div className="flex items-center gap-1 min-w-0 overflow-hidden">
-                    {inFlightRange.short ? (
+                    {isSearching ? (
+                      <span
+                        title={`后台${searchBadgeLabel}`}
+                        className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-[4px] bg-[var(--status-info-soft)] text-[11px] font-medium text-[var(--status-info)] tabular-nums truncate"
+                      >
+                        <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin shrink-0" />
+                        {searchBadgeLabel}
+                      </span>
+                    ) : inFlightRange.short ? (
                       <span
                         title={`在途 ${inFlightRange.full}`}
                         className="inline-flex items-center h-[18px] px-1.5 rounded-[4px] bg-[var(--status-info-soft)] text-[11px] font-medium text-[var(--status-info)] tabular-nums truncate"
@@ -1001,6 +1023,15 @@ export function SubscribeCard({
                   >
                     {stateMeta.isHold && <Sparkles className="h-2.5 w-2.5 shrink-0" />}
                     {stateMeta.badgeText}
+                  </span>
+                )}
+                {isSearching && (
+                  <span
+                    title={`后台${searchBadgeLabel}`}
+                    className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-[4px] bg-[var(--sub-card-info-bg)] border border-[var(--sub-card-info-border)] text-[11px] font-medium text-[var(--sub-card-info-fg)] leading-none shrink-0 whitespace-nowrap"
+                  >
+                    <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin shrink-0" />
+                    {searchBadgeLabel}
                   </span>
                 )}
                 {countdownText && (

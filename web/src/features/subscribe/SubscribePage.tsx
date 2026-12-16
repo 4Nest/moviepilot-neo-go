@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
@@ -17,6 +17,7 @@ import {
   History,
   Layers,
   LayoutGrid,
+  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -289,6 +290,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const [pendingDeleteHistory, setPendingDeleteHistory] = useState<SubscribeHistoryItem | null>(null)
   const [decisionSubRef, setDecisionSubRef] = useState<SubscribeItem | null>(null)
   const [releasingCandId, setReleasingCandId] = useState<string | null>(null)
+  const [submittingSearchIds, setSubmittingSearchIds] = useState<Record<number, number>>({})
+  const prevSearchingIdsRef = useRef<Set<number>>(new Set())
   const handledQueryIdRef = useRef<string | null>(null)
 
   const orderConfigKey = mediaTypeFilter === '电影' ? 'SubscribeMovieOrder' : 'SubscribeTvOrder'
@@ -317,7 +320,85 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       const res = await api.get<SubscribeItem[] | { data?: SubscribeItem[] }>('subscribe/')
       return Array.isArray(res) ? res : res?.data || []
     },
+    refetchInterval: query => {
+      const rows = query.state.data
+      if (!Array.isArray(rows)) return false
+      return rows.some(s => s.search_status === 'queued' || s.search_status === 'running') ? 2500 : false
+    },
   })
+
+  useEffect(() => {
+    const rows = listQuery.data
+    if (!Array.isArray(rows)) return
+    const curSearching = new Set<number>()
+    for (const s of rows) {
+      if (s.search_status === 'queued' || s.search_status === 'running') {
+        curSearching.add(s.id)
+      }
+    }
+    const finishedIds: number[] = []
+    for (const prevId of prevSearchingIdsRef.current) {
+      if (!curSearching.has(prevId)) {
+        finishedIds.push(prevId)
+      }
+    }
+    prevSearchingIdsRef.current = curSearching
+    if (finishedIds.length > 0) {
+      void queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] })
+      for (const fid of finishedIds) {
+        void queryClient.invalidateQueries({ queryKey: ['subscribe', 'decisions', fid] })
+      }
+    }
+  }, [listQuery.data, queryClient])
+
+  const getEffectiveSearchStatus = useCallback(
+    (sub: SubscribeItem): 'queued' | 'running' | '' => {
+      if (sub.search_status === 'running' || sub.search_status === 'queued') {
+        return sub.search_status
+      }
+      if ((submittingSearchIds[sub.id] || 0) > 0) {
+        return 'queued'
+      }
+      return ''
+    },
+    [submittingSearchIds],
+  )
+
+  const patchSubscribeSearchStatuses = useCallback(
+    (updates: Record<number, 'queued' | 'running'>) => {
+      const keys = Object.keys(updates)
+      if (keys.length === 0) return
+      queryClient.setQueryData<SubscribeItem[]>(['subscribe', 'list'], prev => {
+        if (!Array.isArray(prev)) return prev
+        let changed = false
+        const next = prev.map(item => {
+          const st = updates[item.id]
+          if (!st || item.search_status === st) return item
+          changed = true
+          return { ...item, search_status: st }
+        })
+        return changed ? next : prev
+      })
+    },
+    [queryClient],
+  )
+
+  const incSubmittingSearch = (subId: number) => {
+    setSubmittingSearchIds(prev => ({ ...prev, [subId]: (prev[subId] || 0) + 1 }))
+  }
+
+  const decSubmittingSearch = (subId: number) => {
+    setSubmittingSearchIds(prev => {
+      const cur = prev[subId] || 0
+      if (cur <= 1) {
+        if (!(subId in prev)) return prev
+        const next = { ...prev }
+        delete next[subId]
+        return next
+      }
+      return { ...prev, [subId]: cur - 1 }
+    })
+  }
 
   const calendarQuery = useQuery({
     queryKey: ['subscribe', 'calendar'],
@@ -379,31 +460,57 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   })
 
   const searchNowMut = useMutation({
-    mutationFn: (subId: number) => api.get<ApiWriteResult>(`subscribe/search/${subId}`),
-    onSuccess: res => {
+    mutationFn: (subId: number) =>
+      api.get<ApiWriteResult & { data?: { status?: string; trigger?: string } }>(`subscribe/search/${subId}`),
+    onMutate: subId => {
+      incSubmittingSearch(subId)
+    },
+    onSuccess: async (res, subId) => {
       const errMsg = getApiFailureMessage(res, '触发搜索失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
-      toast.success(res?.message || '已触发订阅立即搜索')
-      void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      const status = res?.data?.status
+      if (status === 'already_running') {
+        patchSubscribeSearchStatuses({ [subId]: 'running' })
+      } else if (status === 'queued' || status === 'already_queued') {
+        patchSubscribeSearchStatuses({ [subId]: 'queued' })
+      }
+      toast.success(res?.message || '已加入后台搜索队列')
+      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '触发搜索失败'),
+    onSettled: (_data, _err, subId) => {
+      decSubmittingSearch(subId)
+    },
   })
 
   const forceReSearchMut = useMutation({
-    mutationFn: (subId: number) => api.post<ApiWriteResult>(`subscribe/${subId}/force-search`),
-    onSuccess: res => {
+    mutationFn: (subId: number) =>
+      api.post<ApiWriteResult & { data?: { status?: string; trigger?: string } }>(`subscribe/${subId}/force-search`),
+    onMutate: subId => {
+      incSubmittingSearch(subId)
+    },
+    onSuccess: async (res, subId) => {
       const errMsg = getApiFailureMessage(res, '强制重新搜索失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
-      toast.success(res?.message || '已触发强制重新搜索')
-      void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      const status = res?.data?.status
+      if (status === 'already_running') {
+        patchSubscribeSearchStatuses({ [subId]: 'running' })
+      } else if (status === 'queued' || status === 'already_queued') {
+        patchSubscribeSearchStatuses({ [subId]: 'queued' })
+      }
+      toast.success(res?.message || '已加入强制重新搜索队列')
+      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '强制重新搜索失败'),
+    onSettled: (_data, _err, subId) => {
+      decSubmittingSearch(subId)
+    },
   })
 
   const recomputeProgressMut = useMutation({
@@ -687,38 +794,38 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     if (selectedIds.length === 0 || batchBusy) return
     setBatchAction('search')
     try {
-      const settled = await Promise.allSettled(
-        selectedIds.map(id => api.get<ApiWriteResult>(`subscribe/search/${id}`)),
-      )
-      let okCount = 0
-      let failCount = 0
-      let firstError = ''
-      for (const r of settled) {
-        if (r.status === 'fulfilled') {
-          const errMsg = getApiFailureMessage(r.value, '触发搜索失败')
-          if (errMsg) {
-            failCount += 1
-            firstError ||= errMsg
-          } else {
-            okCount += 1
+      const res = await api.post<
+        ApiWriteResult & {
+          data?: {
+            queued?: number[]
+            already_queued?: number[]
+            already_running?: number[]
+            skipped?: number[]
           }
-        } else {
-          failCount += 1
-          firstError ||= r.reason instanceof Error ? r.reason.message : '触发搜索失败'
         }
+      >('subscribe/batch-search', { ids: selectedIds })
+      const errMsg = getApiFailureMessage(res, '批量立即搜索失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
       }
-      if (failCount > 0) {
-        toast.error(
-          okCount > 0
-            ? `批量立即搜索部分失败：成功 ${okCount} 项，失败 ${failCount} 项（${firstError}）`
-            : firstError || '批量立即搜索失败',
-        )
+      const data = res?.data
+      const updates: Record<number, 'queued' | 'running'> = {}
+      for (const id of data?.queued || []) updates[id] = 'queued'
+      for (const id of data?.already_queued || []) updates[id] = 'queued'
+      for (const id of data?.already_running || []) updates[id] = 'running'
+      patchSubscribeSearchStatuses(updates)
+
+      const skippedCount = Array.isArray(data?.skipped) ? data.skipped.length : 0
+      if (skippedCount > 0) {
+        toast.warning(res?.message || `批量搜索已入队，但跳过 ${skippedCount} 项无效或无权限订阅`)
       } else {
-        toast.success(`已触发 ${okCount} 项订阅立即搜索`)
+        toast.success(res?.message || `已将 ${selectedIds.length} 项订阅加入后台搜索队列`)
+        setSelectedIds([])
       }
-      if (okCount > 0) {
-        await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
-      }
+      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量立即搜索失败')
     } finally {
       setBatchAction(null)
     }
@@ -1016,10 +1123,17 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         header: '状态',
         cell: ({ row }) => {
           const stateMeta = getSubscribeStateMeta(row.original.state)
+          const rowSearchStatus = getEffectiveSearchStatus(row.original)
           return (
             <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <StatusDot status={stateMeta.dot} pulse={stateMeta.pulse} />
               <span className="text-xs font-medium text-[var(--fg-primary)]">{stateMeta.label}</span>
+              {rowSearchStatus && (
+                <Badge tone="info" className="inline-flex items-center gap-1">
+                  <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin" />
+                  {rowSearchStatus === 'running' ? '搜索中' : '排队中'}
+                </Badge>
+              )}
             </div>
           )
         },
@@ -1156,6 +1270,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           const traceId = sub.last_error_trace_id || history.latest?.trace_id
           const enabledVersions = (sub.version_rules || []).filter(v => v && v.enabled !== false)
           const mediaDetailRoute = resolveSubscribeMediaRoute(sub)
+          const rowSearchStatus = getEffectiveSearchStatus(sub)
+          const rowSearching = Boolean(rowSearchStatus)
 
           return (
             <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
@@ -1171,11 +1287,12 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               <Button
                 variant="ghost"
                 size="icon-sm"
-                title="立即搜索（仅搜缺集）"
+                disabled={rowSearching}
+                title={rowSearchStatus === 'running' ? '正在搜索中…' : rowSearchStatus === 'queued' ? '排队搜索中…' : '立即搜索（仅搜缺集）'}
                 aria-label={`立即搜索 ${sub.name}`}
                 onClick={() => searchNowMut.mutate(sub.id)}
               >
-                <Search className="h-3.5 w-3.5" />
+                {rowSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin text-[var(--status-info)]" /> : <Search className="h-3.5 w-3.5" />}
               </Button>
               <Button
                 variant="ghost"
@@ -1211,13 +1328,13 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
                     搜索
                   </DropdownMenuPrimitive.Label>
-                  <DropdownMenuItem onSelect={() => searchNowMut.mutate(sub.id)}>
-                    <Search className="h-3.5 w-3.5" />
-                    仅搜索缺集
+                  <DropdownMenuItem disabled={rowSearching} onSelect={() => searchNowMut.mutate(sub.id)}>
+                    {rowSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                    {rowSearchStatus === 'running' ? '搜索中…' : rowSearchStatus === 'queued' ? '排队中…' : '仅搜索缺集'}
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => forceReSearchMut.mutate(sub.id)}>
+                  <DropdownMenuItem disabled={rowSearchStatus === 'running'} onSelect={() => forceReSearchMut.mutate(sub.id)}>
                     <Zap className="h-3.5 w-3.5" />
-                    强制重新搜索
+                    {rowSearchStatus === 'queued' ? '强制重新搜索（升级绕过缓存）' : '强制重新搜索'}
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
@@ -1275,7 +1392,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     )
 
     return cols
-  }, [batchMode, allSelected, selectedIds, filteredSubs, navigate, openLogModal])
+  }, [batchMode, allSelected, selectedIds, filteredSubs, getEffectiveSearchStatus, navigate, openLogModal])
 
   return (
     <div className="space-y-4">
@@ -1715,6 +1832,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               onMoveDown={id => handleMoveSubOrder(id, 'down')}
               isDragOver={dragOverSubId === sub.id}
               isMobile
+              searchStatus={getEffectiveSearchStatus(sub)}
               onSelectToggle={toggleSelectSub}
               onOpenDecision={openDecisionDrawer}
               onEdit={s => openEditWithVersion(s)}
@@ -1759,6 +1877,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               onMoveDown={id => handleMoveSubOrder(id, 'down')}
               isDragOver={dragOverSubId === sub.id}
               isMobile={false}
+              searchStatus={getEffectiveSearchStatus(sub)}
               onSelectToggle={toggleSelectSub}
               onOpenDecision={openDecisionDrawer}
               onEdit={s => openEditWithVersion(s)}
@@ -1794,7 +1913,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         loading={decisionDetailQuery.isLoading}
         error={decisionDetailQuery.isError}
         onRetry={() => void decisionDetailQuery.refetch()}
-        searchPending={searchNowMut.isPending}
+        searchPending={Boolean(activeDecisionSub && getEffectiveSearchStatus(activeDecisionSub))}
         togglePending={toggleStateMut.isPending}
         forceReleasePending={forceReleaseMut.isPending}
         releasingCandId={releasingCandId}

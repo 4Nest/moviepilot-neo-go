@@ -51,6 +51,8 @@ function getTriggerLabel(trigger?: string): string {
   switch ((trigger || '').toLowerCase()) {
     case 'manual':
       return '手动搜索'
+    case 'force':
+      return '强制重搜'
     case 'schedule':
     case 'scheduled':
     case 'calendar':

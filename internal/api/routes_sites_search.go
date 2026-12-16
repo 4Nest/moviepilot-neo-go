@@ -1494,39 +1494,87 @@ func (s *Server) handleGetSiteByDomain(w http.ResponseWriter, r *http.Request) {
 const (
 	lastSearchTTL      = 15 * time.Minute
 	maxLastSearchItems = 1000
+	maxLastSearchUsers = 32
 )
 
-func (s *Server) setLastSearch(items []indexer.SearchResultItem) {
+func lastSearchUserKey(ctx context.Context) string {
+	if p, ok := PrincipalFromContext(ctx); ok && p != nil {
+		actor := ""
+		if p.User != nil {
+			actor = strings.ToLower(strings.TrimSpace(p.User.Name))
+		}
+		if p.AuthMethod == "api_token" {
+			if actor == "" {
+				return "api_token:_default"
+			}
+			return "api_token:" + actor
+		}
+		if actor != "" {
+			return "user:" + actor
+		}
+	}
+	return "_default"
+}
+
+func (s *Server) setLastSearch(ctx context.Context, items []indexer.SearchResultItem) {
 	if len(items) > maxLastSearchItems {
 		items = items[:maxLastSearchItems]
 	}
 	cp := make([]indexer.SearchResultItem, len(items))
 	copy(cp, items)
+	key := lastSearchUserKey(ctx)
+	now := time.Now()
 	s.lastSearchMu.Lock()
-	s.lastSearch = cp
-	s.lastSearchAt = time.Now()
+	if s.lastSearchByUser == nil {
+		s.lastSearchByUser = make(map[string]userLastSearchEntry)
+	}
+	if _, exists := s.lastSearchByUser[key]; !exists && len(s.lastSearchByUser) >= maxLastSearchUsers {
+		for k, ent := range s.lastSearchByUser {
+			if now.Sub(ent.updatedAt) > lastSearchTTL {
+				delete(s.lastSearchByUser, k)
+			}
+		}
+		if len(s.lastSearchByUser) >= maxLastSearchUsers {
+			oldestKey := ""
+			var oldestAt time.Time
+			for k, ent := range s.lastSearchByUser {
+				if oldestKey == "" || ent.updatedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = ent.updatedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(s.lastSearchByUser, oldestKey)
+			}
+		}
+	}
+	s.lastSearchByUser[key] = userLastSearchEntry{
+		items:     cp,
+		updatedAt: now,
+	}
 	s.lastSearchMu.Unlock()
 }
 
-func (s *Server) getLastSearch() []indexer.SearchResultItem {
+func (s *Server) getLastSearch(ctx context.Context) []indexer.SearchResultItem {
+	key := lastSearchUserKey(ctx)
 	now := time.Now()
 	s.lastSearchMu.RLock()
-	if len(s.lastSearch) == 0 {
+	ent, ok := s.lastSearchByUser[key]
+	if !ok || len(ent.items) == 0 {
 		s.lastSearchMu.RUnlock()
 		return []indexer.SearchResultItem{}
 	}
-	if !s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL {
+	if !ent.updatedAt.IsZero() && now.Sub(ent.updatedAt) > lastSearchTTL {
 		s.lastSearchMu.RUnlock()
 		s.lastSearchMu.Lock()
-		if !s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL {
-			s.lastSearch = nil
-			s.lastSearchAt = time.Time{}
+		if cur, exists := s.lastSearchByUser[key]; exists && !cur.updatedAt.IsZero() && now.Sub(cur.updatedAt) > lastSearchTTL {
+			delete(s.lastSearchByUser, key)
 		}
 		s.lastSearchMu.Unlock()
 		return []indexer.SearchResultItem{}
 	}
-	items := make([]indexer.SearchResultItem, len(s.lastSearch))
-	copy(items, s.lastSearch)
+	items := make([]indexer.SearchResultItem, len(ent.items))
+	copy(items, ent.items)
 	s.lastSearchMu.RUnlock()
 	return items
 }
@@ -1534,26 +1582,34 @@ func (s *Server) getLastSearch() []indexer.SearchResultItem {
 func (s *Server) lastSearchCount() int {
 	now := time.Now()
 	s.lastSearchMu.RLock()
-	if len(s.lastSearch) == 0 || (!s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL) {
-		s.lastSearchMu.RUnlock()
-		return 0
+	total := 0
+	for _, ent := range s.lastSearchByUser {
+		if len(ent.items) == 0 || (!ent.updatedAt.IsZero() && now.Sub(ent.updatedAt) > lastSearchTTL) {
+			continue
+		}
+		total += len(ent.items)
 	}
-	n := len(s.lastSearch)
 	s.lastSearchMu.RUnlock()
-	return n
+	return total
 }
 
 func (s *Server) clearLastSearch() int {
+	now := time.Now()
 	s.lastSearchMu.Lock()
-	n := len(s.lastSearch)
-	s.lastSearch = nil
-	s.lastSearchAt = time.Time{}
+	total := 0
+	for _, ent := range s.lastSearchByUser {
+		if len(ent.items) == 0 || (!ent.updatedAt.IsZero() && now.Sub(ent.updatedAt) > lastSearchTTL) {
+			continue
+		}
+		total += len(ent.items)
+	}
+	clear(s.lastSearchByUser)
 	s.lastSearchMu.Unlock()
-	return n
+	return total
 }
 
-func (s *Server) handleSearchLast(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.getLastSearch())
+func (s *Server) handleSearchLast(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.getLastSearch(r.Context()))
 }
 
 func parseSiteIDsParam(raw string) []int64 {
@@ -1767,7 +1823,7 @@ func (s *Server) executeSyncSearch(w http.ResponseWriter, r *http.Request, media
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error(), Data: []any{}})
 		return
 	}
-	s.setLastSearch(items)
+	s.setLastSearch(r.Context(), items)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: items})
 }
 
@@ -1814,7 +1870,7 @@ func (s *Server) executeSSESearch(w http.ResponseWriter, r *http.Request, mediaI
 		emit("error", map[string]any{"message": err.Error()})
 		return
 	}
-	s.setLastSearch(items)
+	s.setLastSearch(r.Context(), items)
 	if !doneEmitted {
 		emit("done", map[string]any{"total": len(items)})
 	}
