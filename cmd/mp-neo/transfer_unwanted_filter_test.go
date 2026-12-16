@@ -46,4 +46,13 @@ func TestFilterVideoFilesByTorrentWanted(t *testing.T) {
 	if got3 := filterVideoFilesByTorrentWanted(root, allLocal, allUnwanted); !reflect.DeepEqual(got3, allLocal) {
 		t.Fatalf("异常全量 Wanted=false 时应防御性原样返回，实际=%v", got3)
 	}
+
+	// 4. 根目录在客户端被重命名（localTarget basename 与 dlFiles 首段不一致）时，仍能按 commonRoot 精准过滤
+	renamedRoot := filepath.Join("/downloads", "CustomRenamedFolder")
+	r1 := filepath.Join(renamedRoot, "Frieren.S01E01.mkv")
+	r2 := filepath.Join(renamedRoot, "Frieren.S01E03.mkv")
+	gotRenamed := filterVideoFilesByTorrentWanted(renamedRoot, []string{r1, r2}, dlFiles)
+	if !reflect.DeepEqual(gotRenamed, []string{r2}) {
+		t.Fatalf("重命名根目录后应仍能过滤未勾选残留文件，got=%v want=[%s]", gotRenamed, r2)
+	}
 }

@@ -58,22 +58,25 @@ func buildTestMultiFileTorrent(name string, files []struct {
 }
 
 type partialWantedStubDriver struct {
-	mu                 sync.Mutex
-	addOpts            []downloader.AddOptions
-	filesByAttempt     [][]downloader.TorrentFile
-	getFilesCalls      int
-	wantedCalls        []struct{ wanted, unwanted []int }
-	setWantedErr       error
-	startedHashes      []string
-	returnedHash       string
-	alreadyExists      bool
+	mu             sync.Mutex
+	addOpts        []downloader.AddOptions
+	existingItems  []downloader.TorrentItem
+	filesByAttempt [][]downloader.TorrentFile
+	getFilesCalls  int
+	wantedCalls    []struct{ wanted, unwanted []int }
+	setWantedErr   error
+	startedHashes  []string
+	returnedHash   string
+	alreadyExists  bool
 }
 
 func (d *partialWantedStubDriver) Name() string { return "qb" }
 func (d *partialWantedStubDriver) Type() string { return downloader.TypeQBittorrent }
 func (d *partialWantedStubDriver) Ping(context.Context) (string, error) { return "4.6", nil }
 func (d *partialWantedStubDriver) ListTorrents(context.Context, downloader.ListFilter) ([]downloader.TorrentItem, error) {
-	return nil, nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]downloader.TorrentItem(nil), d.existingItems...), nil
 }
 func (d *partialWantedStubDriver) AddTorrent(_ context.Context, opts downloader.AddOptions) (*downloader.AddResult, error) {
 	d.mu.Lock()
@@ -177,9 +180,11 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
 		adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database).WithHTTPClient(torrentSrv.Client())
 
+		var dispatchedEps []int
 		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
-			CompletedSet: map[int]bool{1: true, 2: true},
-			MissingSet:   map[int]bool{3: true, 4: true},
+			CompletedSet:       map[int]bool{1: true, 2: true},
+			MissingSet:         map[int]bool{3: true, 4: true},
+			DispatchedEpisodes: &dispatchedEps,
 		})
 		tor := domain.TorrentInfo{
 			Title:     packName,
@@ -189,6 +194,9 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		hash, err := adapter.DispatchDownload(dCtx, sub, tor, "")
 		if err != nil {
 			t.Fatalf("DispatchDownload failed: %v", err)
+		}
+		if !reflect.DeepEqual(dispatchedEps, []int{3, 4}) {
+			t.Fatalf("DispatchedEpisodes=%v want [3 4]", dispatchedEps)
 		}
 		if hash != drv.returnedHash {
 			t.Fatalf("hash=%q want %q", hash, drv.returnedHash)
@@ -294,6 +302,97 @@ func TestDownloaderDispatcherAdapter_PartialCoveredMultiEpisodeSelectsOnlyMissin
 		hists, _ := database.GetDownloadHistoryByHashes(ctx, []string{drv.returnedHash})
 		if row, ok := hists[drv.returnedHash]; !ok || row.Episodes != "E01-E04" {
 			t.Fatalf("回退整包时 downloadhistory.episodes 应记录 E01-E04，实际 ok=%v row=%+v", ok, row)
+		}
+	})
+
+	// 5. H&R 种子自动保护整包下载，防止 PT 站考核处罚
+	t.Run("hit_and_run_downloads_full_pack", func(t *testing.T) {
+		drv := &partialWantedStubDriver{returnedHash: "eeee111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{dlFiles}}
+		mgr := downloader.NewMultiManager(nil)
+		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+
+		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+			CompletedSet: map[int]bool{1: true, 2: true},
+			MissingSet:   map[int]bool{3: true, 4: true},
+		})
+		if _, err := adapter.DispatchDownload(dCtx, sub, domain.TorrentInfo{Title: packName, Enclosure: torrentURL, HitAndRun: true}, ""); err != nil {
+			t.Fatalf("DispatchDownload failed: %v", err)
+		}
+		if drv.addOpts[0].Paused || len(drv.wantedCalls) != 0 {
+			t.Fatalf("H&R 种子不应暂停或排除文件: paused=%v wantedCalls=%d", drv.addOpts[0].Paused, len(drv.wantedCalls))
+		}
+	})
+
+	// 6. 下载器中已存在的种子（如做种中）：严禁修改其文件优先级或强行恢复启动
+	t.Run("existing_seeding_torrent_never_mutated", func(t *testing.T) {
+		drv := &partialWantedStubDriver{
+			returnedHash:   "ffff111122223333444455556666777788889999",
+			existingItems:  []downloader.TorrentItem{{Hash: "ffff111122223333444455556666777788889999", Name: packName}},
+			filesByAttempt: [][]downloader.TorrentFile{dlFiles},
+		}
+		mgr := downloader.NewMultiManager(nil)
+		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(torrentSrv.Client())
+
+		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+			CompletedSet: map[int]bool{1: true, 2: true},
+			MissingSet:   map[int]bool{3: true, 4: true},
+		})
+		_, err := adapter.DispatchDownload(dCtx, sub, domain.TorrentInfo{Title: packName, Enclosure: torrentURL}, "")
+		if !errors.Is(err, ErrTorrentAlreadyInDownloader) {
+			t.Fatalf("已存在种子应返回 ErrTorrentAlreadyInDownloader，实际 err=%v", err)
+		}
+		if len(drv.wantedCalls) != 0 || len(drv.startedHashes) != 0 || drv.addOpts[0].Paused {
+			t.Fatalf("已存在种子严禁被暂停/改优先级/强启: paused=%v wanted=%d started=%v", drv.addOpts[0].Paused, len(drv.wantedCalls), drv.startedHashes)
+		}
+	})
+
+	// 7. 跨季合集包（含 S01 + S02）与绝对集数偏移（EP-12 前季集数 mapped<=0）：非目标季视频必须一并排除
+	t.Run("multi_season_and_episode_offset_exclude_other_season_videos", func(t *testing.T) {
+		multiSeasonBytes := buildTestMultiFileTorrent("MultiSeason.Pack", []struct {
+			pathParts []string
+			length    int64
+		}{
+			{[]string{"Season 1", "Show.S01E01.mkv"}, 500 * 1024 * 1024},
+			{[]string{"Season 1", "Show.S01E02.mkv"}, 500 * 1024 * 1024},
+			{[]string{"Season 2", "Show.S02E01.mkv"}, 500 * 1024 * 1024},
+			{[]string{"Specials", "Show.S00E01.mkv"}, 200 * 1024 * 1024},
+		})
+		msSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(multiSeasonBytes)
+		}))
+		defer msSrv.Close()
+
+		msFiles := []downloader.TorrentFile{
+			{Index: 0, Name: "MultiSeason.Pack/Season 1/Show.S01E01.mkv", Size: 500 * 1024 * 1024, Wanted: true},
+			{Index: 1, Name: "MultiSeason.Pack/Season 1/Show.S01E02.mkv", Size: 500 * 1024 * 1024, Wanted: true},
+			{Index: 2, Name: "MultiSeason.Pack/Season 2/Show.S02E01.mkv", Size: 500 * 1024 * 1024, Wanted: true},
+			{Index: 3, Name: "MultiSeason.Pack/Specials/Show.S00E01.mkv", Size: 200 * 1024 * 1024, Wanted: true},
+		}
+		drv := &partialWantedStubDriver{returnedHash: "1234111122223333444455556666777788889999", filesByAttempt: [][]downloader.TorrentFile{msFiles}}
+		mgr := downloader.NewMultiManager(nil)
+		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithHTTPClient(msSrv.Client())
+
+		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+			CompletedSet: map[int]bool{1: true},
+			MissingSet:   map[int]bool{2: true},
+		})
+		if _, err := adapter.DispatchDownload(dCtx, sub, domain.TorrentInfo{Title: "MultiSeason.Pack", Enclosure: msSrv.URL + "/ms.torrent"}, ""); err != nil {
+			t.Fatalf("DispatchDownload failed: %v", err)
+		}
+		if len(drv.wantedCalls) != 1 || !reflect.DeepEqual(drv.wantedCalls[0].unwanted, []int{0, 2, 3}) || !reflect.DeepEqual(drv.wantedCalls[0].wanted, []int{1}) {
+			t.Fatalf("跨季包应排除 S01E01(已入库) 以及 S02E01/S00E01(非目标季)，实际 wantedCalls=%+v", drv.wantedCalls)
+		}
+
+		// 验证 EpisodeOffset=EP-12 时前季集数（EP01..EP12 映射 <=0）归类为非目标季
+		offsetSub := &SubscribeRecord{ID: 102, Name: "OffsetShow", Type: domain.MediaTypeTV, Season: 2, EpisodeOffset: "EP-12"}
+		if kind, eps := classifyTVTorrentFile(ctx, "Pack/OffsetShow - EP05.mkv", 500*1024*1024, 4, offsetSub, nil); kind != tvFileOtherSeason || len(eps) != 0 {
+			t.Fatalf("EP05 经 EP-12 偏移后应归为 tvFileOtherSeason，实际 kind=%v eps=%v", kind, eps)
+		}
+		if kind, eps := classifyTVTorrentFile(ctx, "Pack/OffsetShow - EP15.mkv", 500*1024*1024, 4, offsetSub, nil); kind != tvFileTargetSeason || !reflect.DeepEqual(eps, []int{3}) {
+			t.Fatalf("EP15 经 EP-12 偏移后应为目标季 E03，实际 kind=%v eps=%v", kind, eps)
 		}
 	})
 }

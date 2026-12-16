@@ -433,11 +433,13 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     envKeys: [
       'SUBSCRIBE_MODE',
       'SUBSCRIBE_RSS_INTERVAL',
+      'SUBSCRIBE_SEARCH_INTERVAL',
+      'SUBSCRIBE_SKIP_EXISTING_EPISODES',
       'SubscribeFilterRuleGroup',
       'BestVersionFilterRuleGroup',
       'SubscribeOpenEditAfterAdd',
     ],
-    keywords: ['订阅', '洗版', 'rss', '回填', '补搜', '本地库检查', '自动弹出', '编辑详情', '弹出编辑', '快捷订阅', 'dy'],
+    keywords: ['订阅', '洗版', 'rss', '回填', '补搜', '本地库检查', '合集包', '跳过已入库', '缺集', 'h&r', '自动弹出', '编辑详情', '弹出编辑', '快捷订阅', 'dy'],
   },
   {
     id: 'sec-subscribe-sites',

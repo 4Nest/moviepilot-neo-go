@@ -84,7 +84,7 @@ import {
   type SettingJumpEntry,
   type SettingTabId,
 } from './settingsCatalog'
-import { hydrateSettingsForm, unwrapSettingValue } from './settingsHydrate'
+import { hydrateSettingsForm, normalizeSubscribeSearchIntervalValue, unwrapSettingValue } from './settingsHydrate'
 import {
   DEFAULT_NOTIFICATION_SCENARIOS,
   MEDIA_CATEGORY_PRESETS,
@@ -1310,6 +1310,11 @@ export default function SettingsPage() {
     if (env.SUBSCRIBE_RSS_INTERVAL !== undefined && env.SUBSCRIBE_RSS_INTERVAL !== null && env.SUBSCRIBE_RSS_INTERVAL !== '') {
       extraPatch.subscribe_rss_interval = Number(env.SUBSCRIBE_RSS_INTERVAL)
     }
+    const envSearchInterval = normalizeSubscribeSearchIntervalValue(env.SUBSCRIBE_SEARCH_INTERVAL)
+    if (envSearchInterval !== null) {
+      extraPatch.subscribe_search_interval = envSearchInterval
+      extraPatch.subscribe_search_schedule = envSearchInterval !== '0'
+    }
     if (typeof env.MESSAGER_TIME_RANGE === 'string' && env.MESSAGER_TIME_RANGE.includes('-')) {
       const [s, e] = env.MESSAGER_TIME_RANGE.split('-')
       if (s?.trim()) extraPatch.notify_start_time = s.trim()
@@ -1757,9 +1762,23 @@ export default function SettingsPage() {
     try {
       const primarySubGroup = subscribeFilterRuleGroups[0] || cfg.default_sub_rule_group || ''
       const primaryBestGroup = bestVersionFilterRuleGroups[0] || cfg.best_version_rule_group || ''
-      const rawInterval = Number(cfg.subscribe_search_interval)
-      const normalizedInterval = Number.isFinite(rawInterval) && rawInterval >= 0 ? rawInterval : 24
+      const normalizedIntervalStr = normalizeSubscribeSearchIntervalValue(cfg.subscribe_search_interval) ?? '24'
+      const normalizedInterval = Number(normalizedIntervalStr)
       const searchEnabled = normalizedInterval > 0
+      // 先写 FilterSubscribeStrategy 再写 system/env，避免并发双写触发热更新读到旧策略产生竞态覆盖
+      await api.post('system/setting/FilterSubscribeStrategy', {
+        subscribe_mode: cfg.subscribe_mode,
+        subscribe_rss_interval: Number(cfg.subscribe_rss_interval) || 30,
+        subscribe_search_interval: normalizedInterval,
+        subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency) || 4,
+        subscribe_search_timeout: Number(cfg.subscribe_search_timeout) || 45,
+        default_sub_rule_group: primarySubGroup,
+        best_version_rule_group: primaryBestGroup,
+        subscribe_search_schedule: searchEnabled,
+        subscribe_local_check: Boolean(cfg.subscribe_local_check),
+        subscribe_skip_existing_episodes: cfg.subscribe_skip_existing_episodes !== false,
+        first_download_backfill: Boolean(cfg.first_download_backfill),
+      })
       await Promise.all([
         api.post('system/env', {
           SUBSCRIBE_MODE: cfg.subscribe_mode,
@@ -1768,21 +1787,9 @@ export default function SettingsPage() {
         }),
         api.post('system/setting/SubscribeFilterRuleGroups', subscribeFilterRuleGroups),
         api.post('system/setting/BestVersionFilterRuleGroups', bestVersionFilterRuleGroups),
-        api.post('system/setting/FilterSubscribeStrategy', {
-          subscribe_mode: cfg.subscribe_mode,
-          subscribe_rss_interval: Number(cfg.subscribe_rss_interval) || 30,
-          subscribe_search_interval: normalizedInterval,
-          subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency) || 4,
-          subscribe_search_timeout: Number(cfg.subscribe_search_timeout) || 45,
-          default_sub_rule_group: primarySubGroup,
-          best_version_rule_group: primaryBestGroup,
-          subscribe_search_schedule: searchEnabled,
-          subscribe_local_check: Boolean(cfg.subscribe_local_check),
-          subscribe_skip_existing_episodes: cfg.subscribe_skip_existing_episodes !== false,
-          first_download_backfill: Boolean(cfg.first_download_backfill),
-        }),
         persistOpenEditAfterAddSubscribe(Boolean(cfg.subscribe_open_edit_after_add), queryClient),
       ])
+      setField('subscribe_search_interval', normalizedIntervalStr)
       setField('subscribe_search_schedule', searchEnabled)
       setField('default_sub_rule_group', primarySubGroup)
       setField('best_version_rule_group', primaryBestGroup)
@@ -3823,15 +3830,25 @@ export default function SettingsPage() {
                 </div>
                 <div>
                   <Label htmlFor={`${idPrefix}-subscribe-search-interval`}>定时补搜间隔</Label>
-                  <Select
-                    id={`${idPrefix}-subscribe-search-interval`}
-                    value={String(cfg.subscribe_search_interval ?? '24')}
-                    onValueChange={v => {
-                      setField('subscribe_search_interval', v)
-                      setField('subscribe_search_schedule', v !== '0')
-                    }}
-                    options={SUBSCRIBE_SEARCH_INTERVAL_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
-                  />
+                  {(() => {
+                    const curVal = normalizeSubscribeSearchIntervalValue(cfg.subscribe_search_interval) ?? '24'
+                    const baseOptions = SUBSCRIBE_SEARCH_INTERVAL_OPTIONS.map(o => ({ value: o.value, label: o.label }))
+                    const hasCur = baseOptions.some(o => o.value === curVal)
+                    const selectOptions = hasCur
+                      ? baseOptions
+                      : [...baseOptions, { value: curVal, label: `每 ${curVal} 小时` }]
+                    return (
+                      <Select
+                        id={`${idPrefix}-subscribe-search-interval`}
+                        value={curVal}
+                        onValueChange={v => {
+                          setField('subscribe_search_interval', v)
+                          setField('subscribe_search_schedule', v !== '0')
+                        }}
+                        options={selectOptions}
+                      />
+                    )
+                  })()}
                 </div>
                 <div>
                   <Label htmlFor="setting-subscribe-concurrency">补搜并发数</Label>
@@ -3863,11 +3880,12 @@ export default function SettingsPage() {
                   onCheckedChange={v => setField('subscribe_local_check', v)}
                 />
                 <SettingSwitchTile
+                  className="sm:col-span-2"
                   label="合集包自动跳过已入库集数"
-                  description="剧集非洗版订阅命中部分覆盖的多集合集包时，自动取消勾选媒体库已存在的集数仅下载缺集。"
+                  description="剧集非洗版订阅命中部分覆盖的多集合集包时，自动取消勾选媒体库已存在的集数仅下载缺集（H&R 种子自动整包下载以防考核风险）。"
                   help={{
                     summary: '推送含已入库集数的多集种子时，自动通过下载器排除已存在集数文件，节省流量与下载时间。',
-                    recommended: '建议保持开启；若站点对合集包有 H&R 整包保种要求可关闭此开关',
+                    recommended: '建议保持开启；站点标记 H&R 的种子会自动保护整包下载，若另有整包保种需求可关闭此开关',
                   }}
                   checked={cfg.subscribe_skip_existing_episodes !== false}
                   onCheckedChange={v => setField('subscribe_skip_existing_episodes', v)}

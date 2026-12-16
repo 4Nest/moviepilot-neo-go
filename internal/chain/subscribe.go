@@ -3085,13 +3085,38 @@ versionLoop:
 				continue
 			}
 
+			effectiveEpisodes := sel.episodes
 			if c.deps.Dispatcher != nil {
+				// 合并推送前实时复核到的最新已入库集数，确保搜索期间并发入库的集数也能在部分选文件中被排除
+				mergedCompleted := vp.CompletedSet
+				mergedMissing := vp.MissingSet
+				if len(latestCompletedSet) > 0 {
+					mergedCompleted = make(map[int]bool, len(vp.CompletedSet)+len(latestCompletedSet))
+					for ep, ok := range vp.CompletedSet {
+						if ok {
+							mergedCompleted[ep] = true
+						}
+					}
+					for ep, ok := range latestCompletedSet {
+						if ok {
+							mergedCompleted[ep] = true
+						}
+					}
+					mergedMissing = make(map[int]bool, len(vp.MissingSet))
+					for ep, ok := range vp.MissingSet {
+						if ok && !latestCompletedSet[ep] {
+							mergedMissing[ep] = true
+						}
+					}
+				}
+				var dispatchedEps []int
 				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
-					Episodes:     sel.episodes,
-					IsSeasonPack: sel.isSeasonPack,
-					MissingSet:   vp.MissingSet,
-					CompletedSet: vp.CompletedSet,
-					BestVersion:  vp.BestVersion,
+					Episodes:           sel.episodes,
+					IsSeasonPack:       sel.isSeasonPack,
+					MissingSet:         mergedMissing,
+					CompletedSet:       mergedCompleted,
+					BestVersion:        vp.BestVersion,
+					DispatchedEpisodes: &dispatchedEps,
 				})
 				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
 				if derr != nil {
@@ -3171,14 +3196,17 @@ versionLoop:
 				if dispatchedHash != "" {
 					dlHash = strings.ToLower(strings.TrimSpace(dispatchedHash))
 				}
+				if len(dispatchedEps) > 0 {
+					effectiveEpisodes = dispatchedEps
+				}
 			}
 			dispatchedDest[destKey] = true
 			if dlHash != "" {
 				roundDispatchedHashes[strings.ToLower(dlHash)] = true
 			}
 
-			// 建立在途占坑租约（按版本隔离）
-			for _, ep := range sel.episodes {
+			// 建立在途占坑租约（按版本隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
+			for _, ep := range effectiveEpisodes {
 				c.putLease(InFlightEpisodeLease{
 					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID},
 					TMDBID:          sub.TMDBID,
@@ -3225,7 +3253,7 @@ versionLoop:
 			if roundDelta.epPriority == nil {
 				roundDelta.epPriority = make(map[string]int)
 			}
-			for _, ep := range sel.episodes {
+			for _, ep := range effectiveEpisodes {
 				epKey := strconv.Itoa(ep)
 				if sel.decision.EncodedPriority > sub.EpisodePriority[epKey] {
 					sub.EpisodePriority[epKey] = sel.decision.EncodedPriority
@@ -3257,7 +3285,7 @@ versionLoop:
 				if roundDelta.verMaxPriority == nil {
 					roundDelta.verMaxPriority = make(map[string]int)
 				}
-				for _, ep := range sel.episodes {
+				for _, ep := range effectiveEpisodes {
 					epKey := strconv.Itoa(ep)
 					if sel.decision.EncodedPriority > prog.EpisodePriority[epKey] {
 						prog.EpisodePriority[epKey] = sel.decision.EncodedPriority
@@ -3287,7 +3315,7 @@ versionLoop:
 				InfoHash:        dlHash,
 				Size:            sel.item.Torrent.Size,
 				Seeders:         sel.item.Torrent.Seeders,
-				Episodes:        sel.episodes,
+				Episodes:        effectiveEpisodes,
 				IsSeasonPack:    sel.isSeasonPack,
 				Outcome:         "selected",
 				Reason:          "命中推送下载",
@@ -3315,10 +3343,10 @@ versionLoop:
 				dlEps := ""
 				if sub.Type == domain.MediaTypeTV {
 					seasonFmt = fmt.Sprintf("S%02d", sub.Season)
-					if len(sel.episodes) == 1 && sel.episodes[0] > 0 {
-						seasonEp = fmt.Sprintf("S%02dE%02d", sub.Season, sel.episodes[0])
-					} else if len(sel.episodes) > 1 {
-						dlEps = FormatEpisodesRange(sel.episodes)
+					if len(effectiveEpisodes) == 1 && effectiveEpisodes[0] > 0 {
+						seasonEp = fmt.Sprintf("S%02dE%02d", sub.Season, effectiveEpisodes[0])
+					} else if len(effectiveEpisodes) > 1 {
+						dlEps = FormatEpisodesRange(effectiveEpisodes)
 						if dlEps != "" {
 							seasonEp = seasonFmt + dlEps
 						} else {

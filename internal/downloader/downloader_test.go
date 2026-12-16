@@ -842,3 +842,68 @@ func TestQBittorrentAndTransmissionGetTransferStatsFreeSpace(t *testing.T) {
 		t.Fatalf("Transmission GetTransferStats 应返回真实 free-space，实际 st=%+v err=%v", trSt, err)
 	}
 }
+
+func TestRTorrentPartialWantedCompletedAndStartOpens(t *testing.T) {
+	ctx := context.Background()
+	var startSeq []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		text := string(body)
+		w.Header().Set("Content-Type", "text/xml")
+		switch {
+		case strings.Contains(text, "<methodName>d.multicall2</methodName>"):
+			// complete=0, completed=500MB/1000MB, dlRate=0, state=1（部分选文件已下完所需集）
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><methodResponse><params><param><value><array><data><value><array><data>` +
+				`<value><string>AABBCCDDEEFF00112233445566778899AABBCCDD</string></value>` +
+				`<value><string>Partial.Show.S01</string></value>` +
+				`<value><i8>1000000000</i8></value>` +
+				`<value><i8>500000000</i8></value>` +
+				`<value><i8>0</i8></value>` +
+				`<value><i8>0</i8></value>` +
+				`<value><i4>1</i4></value>` +
+				`<value><i4>0</i4></value>` +
+				`<value><string>/rt/downloads</string></value>` +
+				`<value><string>MoviePilot</string></value>` +
+				`<value><i4>1</i4></value>` +
+				`<value><i4>1</i4></value>` +
+				`<value><i4>1000</i4></value>` +
+				`<value><string>/rt/downloads/Partial.Show.S01</string></value>` +
+				`<value><i8>1700001234</i8></value>` +
+				`</data></array></value></data></array></value></param></params></methodResponse>`))
+		case strings.Contains(text, "<methodName>f.multicall</methodName>"):
+			// f.multicall 列顺序：[f.path, f.size_bytes, f.completed_chunks, f.size_chunks, f.priority]
+			// E01 priority=0(未勾选, 0/10 chunks), E02 priority=1(已勾选, 10/10 chunks)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><methodResponse><params><param><value><array><data>` +
+				`<value><array><data><value><string>Show.S01E01.mkv</string></value><value><i8>500000000</i8></value><value><i8>0</i8></value><value><i8>10</i8></value><value><i4>0</i4></value></data></array></value>` +
+				`<value><array><data><value><string>Show.S01E02.mkv</string></value><value><i8>500000000</i8></value><value><i8>10</i8></value><value><i8>10</i8></value><value><i4>1</i4></value></data></array></value>` +
+				`</data></array></value></param></params></methodResponse>`))
+		case strings.Contains(text, "<methodName>d.open</methodName>"):
+			startSeq = append(startSeq, "d.open")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>`))
+		case strings.Contains(text, "<methodName>d.start</methodName>"):
+			startSeq = append(startSeq, "d.start")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	rt, err := NewRTorrentClient(InstanceConfig{Name: "rt", Type: TypeRTorrent, BaseURL: srv.URL + "/RPC2"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := rt.ListTorrents(ctx, ListFilter{Status: "completed"})
+	if err != nil {
+		t.Fatalf("ListTorrents(completed) 失败: %v", err)
+	}
+	if len(items) != 1 || !items[0].IsCompleted || items[0].IsStalled || items[0].Progress != 100 {
+		t.Fatalf("rTorrent 部分选文件全部下完后应识别为已完成且非死种，实际=%+v", items)
+	}
+	if err := rt.StartTorrents(ctx, []string{items[0].Hash}); err != nil {
+		t.Fatalf("StartTorrents 失败: %v", err)
+	}
+	if len(startSeq) != 2 || startSeq[0] != "d.open" || startSeq[1] != "d.start" {
+		t.Fatalf("StartTorrents 应先 d.open 再 d.start，实际=%v", startSeq)
+	}
+}

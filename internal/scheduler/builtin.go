@@ -134,23 +134,23 @@ type BuiltinOverride struct {
 func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[string]BuiltinOverride) error {
 	for _, spec := range BuiltinJobSpecs() {
 		ov := overrides[spec.ID]
-		if ov.Disabled {
-			continue
-		}
 		fn := handlers[spec.ID]
 		if fn == nil {
 			continue
 		}
-		trigger := ov.Trigger
-		if trigger == nil {
-			var err error
-			if spec.DefaultCron != "" {
-				trigger, err = ParseCron(spec.DefaultCron, s.location)
-			} else {
-				trigger, err = NewIntervalTrigger(spec.DefaultInterval, spec.InitialDelay)
-			}
-			if err != nil {
-				return fmt.Errorf("构建内置任务 %s 默认触发器失败: %w", spec.ID, err)
+		var trigger Trigger
+		if !ov.Disabled {
+			trigger = ov.Trigger
+			if trigger == nil {
+				var err error
+				if spec.DefaultCron != "" {
+					trigger, err = ParseCron(spec.DefaultCron, s.location)
+				} else {
+					trigger, err = NewIntervalTrigger(spec.DefaultInterval, spec.InitialDelay)
+				}
+				if err != nil {
+					return fmt.Errorf("构建内置任务 %s 默认触发器失败: %w", spec.ID, err)
+				}
 			}
 		}
 		name := spec.Name
