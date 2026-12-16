@@ -4876,11 +4876,12 @@ func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Storage string `json:"storage"`
-		Path    string `json:"path"`
-		FileID  string `json:"fileid"`
-		Type    string `json:"type"`
-		NewName string `json:"new_name"`
+		Storage   string `json:"storage"`
+		Path      string `json:"path"`
+		FileID    string `json:"fileid"`
+		Type      string `json:"type"`
+		NewName   string `json:"new_name"`
+		Recursive bool   `json:"recursive"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil || strings.TrimSpace(req.NewName) == "" || (strings.TrimSpace(req.Path) == "" && strings.TrimSpace(req.FileID) == "") {
 		writeDetailError(w, http.StatusBadRequest, "重命名参数无效")
@@ -4896,6 +4897,10 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的存储类型: %s", strings.TrimSpace(req.Storage)))
 		return
 	}
+	origBaseName := strings.TrimSpace(filepath.Base(strings.TrimRight(strings.ReplaceAll(req.Path, `\`, "/"), "/")))
+	if origBaseName == "." || origBaseName == "/" {
+		origBaseName = ""
+	}
 	if storage == "u139" {
 		if s.deps.Cloud139 == nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "移动云盘客户端未初始化"})
@@ -4907,8 +4912,24 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少移动云盘文件 ID，请先刷新目录后重试"})
 			return
 		}
-		if err := s.deps.Cloud139.Rename(r.Context(), fid, newName, isDir); err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		dirRenamed := false
+		if origBaseName == "" || origBaseName != newName {
+			if err := s.deps.Cloud139.Rename(r.Context(), fid, newName, isDir); err != nil {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			dirRenamed = true
+		}
+		if req.Recursive && isDir {
+			parentDisp := path.Dir(cleanCloudDisplayPath(req.Path))
+			targetDisp := cleanCloudDisplayPath(path.Join(parentDisp, newName))
+			summary := s.autoRenameDirFilesCloud139(r.Context(), fid, targetDisp, origBaseName)
+			summary.DirRenamed = dirRenamed
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: true,
+				Message: summary.formatMessage("移动云盘目录重命名成功"),
+				Data:    summary,
+			})
 			return
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "移动云盘条目重命名成功"})
@@ -4934,8 +4955,25 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少 115 云端文件 ID，请先刷新目录后重试"})
 			return
 		}
-		if err := s.deps.Cloud115.Rename(r.Context(), fid, newName); err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		dirRenamed := false
+		if origBaseName == "" || origBaseName != newName {
+			if err := s.deps.Cloud115.Rename(r.Context(), fid, newName); err != nil {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			dirRenamed = true
+		}
+		isDir := strings.EqualFold(strings.TrimSpace(req.Type), "dir") || strings.EqualFold(strings.TrimSpace(req.Type), "directory")
+		if req.Recursive && (isDir || strings.TrimSpace(req.Type) == "") {
+			parentDisp := path.Dir(cleanCloudDisplayPath(req.Path))
+			targetDisp := cleanCloudDisplayPath(path.Join(parentDisp, newName))
+			summary := s.autoRenameDirFilesCloud115(r.Context(), fid, targetDisp, origBaseName)
+			summary.DirRenamed = dirRenamed
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: true,
+				Message: summary.formatMessage("115 云端目录重命名成功"),
+				Data:    summary,
+			})
 			return
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 云端条目重命名成功"})
@@ -4955,7 +4993,20 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusForbidden, "禁止重命名为敏感路径")
 		return
 	}
+	srcStat, srcStatErr := os.Lstat(safeSrc)
+	isLocalDir := srcStatErr == nil && srcStat.IsDir() && srcStat.Mode()&os.ModeSymlink == 0
+
 	if filepath.Clean(safeSrc) == filepath.Clean(dst) {
+		if req.Recursive && isLocalDir {
+			summary := s.autoRenameDirFilesLocal(r.Context(), safeSrc, filepath.Base(safeSrc))
+			summary.DirRenamed = false
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: true,
+				Message: summary.formatMessage(""),
+				Data:    summary,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true})
 		return
 	}
@@ -4968,7 +5019,7 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 常规文件优先采用 link+remove 无覆盖原子重命名语义，避免并发 TOCTOU 覆盖；目录或不支持硬链的文件系统回退受控 rename
-	if srcStat, serr := os.Lstat(safeSrc); serr == nil && srcStat.Mode().IsRegular() {
+	if srcStatErr == nil && srcStat.Mode().IsRegular() {
 		if lErr := os.Link(safeSrc, dst); lErr == nil {
 			if rErr := os.Remove(safeSrc); rErr != nil {
 				_ = os.Remove(dst)
@@ -4988,6 +5039,16 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := os.Rename(safeSrc, dst); err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	if req.Recursive && isLocalDir {
+		summary := s.autoRenameDirFilesLocal(r.Context(), dst, filepath.Base(safeSrc))
+		summary.DirRenamed = true
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: summary.formatMessage("目录重命名成功"),
+			Data:    summary,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})

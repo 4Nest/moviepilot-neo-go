@@ -391,10 +391,15 @@ export default function FilesPage() {
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [newDirName, setNewDirName] = useState('')
 
-  // 重命名弹窗（含自动识别推荐名）
+  // 重命名弹窗（含自动识别推荐名与目录内文件递归自动重命名）
   const [renameTarget, setRenameTarget] = useState<FileItem | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
+  const [renameRecursive, setRenameRecursive] = useState(false)
   const [autoNaming, setAutoNaming] = useState(false)
+
+  useEffect(() => {
+    setRenameRecursive(false)
+  }, [renameTarget])
 
   // 删除确认、实时进度、可中止与逐项结果汇总弹窗
   const [deleteTargets, setDeleteTargets] = useState<FileItem[]>([])
@@ -838,7 +843,9 @@ export default function FilesPage() {
         storage: target.storage || storage,
         path: target.path,
         fileid: target.fileid,
+        type: target.type,
         new_name: renameDraft.trim(),
+        recursive: target.type === 'dir' && renameRecursive,
       })
       return { res, target }
     },
@@ -863,7 +870,7 @@ export default function FilesPage() {
   const canSubmitRename =
     Boolean(renameTarget) &&
     Boolean(renameDraft.trim()) &&
-    renameDraft.trim() !== renameTarget?.name &&
+    (renameDraft.trim() !== renameTarget?.name || (renameTarget?.type === 'dir' && renameRecursive)) &&
     !renameMut.isPending
   const submitRename = () => {
     if (!canSubmitRename) return
@@ -2413,7 +2420,7 @@ export default function FilesPage() {
               {renameTarget?.path}
             </DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-2.5">
+          <DialogBody className="space-y-3">
             <div>
               <Label htmlFor={`${idPrefix}-rename-draft`}>新名称</Label>
               <Input
@@ -2430,6 +2437,28 @@ export default function FilesPage() {
                 }}
               />
             </div>
+            {renameTarget?.type === 'dir' && (
+              <label
+                htmlFor={`${idPrefix}-rename-recursive`}
+                className="flex items-start gap-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-3 py-2.5 cursor-pointer select-none"
+              >
+                <Checkbox
+                  id={`${idPrefix}-rename-recursive`}
+                  className="mt-0.5"
+                  checked={renameRecursive}
+                  disabled={renameMut.isPending}
+                  onCheckedChange={checked => setRenameRecursive(checked === true)}
+                />
+                <span className="min-w-0 flex-1 space-y-0.5">
+                  <span className="block text-xs font-medium text-[var(--fg-primary)]">
+                    自动重命名目录内文件
+                  </span>
+                  <span className="block text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                    递归识别目录内媒体文件并按当前重命名模板统一改名，同步处理同名伴生字幕
+                  </span>
+                </span>
+              </label>
+            )}
           </DialogBody>
           <DialogFooter className="justify-between">
             <Button

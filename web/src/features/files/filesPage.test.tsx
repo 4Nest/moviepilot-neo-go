@@ -419,3 +419,40 @@ describe('StoragePathPickerDialog 无障碍与隐私保护', () => {
     expect(screen.getByRole('button', { name: '进入 Movies' })).toHaveAttribute('title', '进入下级目录')
   })
 })
+
+describe('FilesPage 目录重命名支持自动重命名目录内文件', () => {
+  it('文件夹重命名弹窗提供「自动重命名目录内文件」开关，勾选后可不改目录名直接提交 recursive=true', async () => {
+    renderPage()
+    const dirNameBtn = await screen.findByRole('button', { name: 'Movies' })
+    const row = dirNameBtn.closest('div.h-\\[44px\\]') as HTMLElement
+    expect(row).toBeTruthy()
+
+    // 打开该目录行尾的重命名操作
+    const renameBtn = within(row).getByRole('button', { name: /重命名/ })
+    fireEvent.click(renameBtn)
+
+    const dialog = await screen.findByRole('dialog', { name: '重命名' })
+    const confirmBtn = within(dialog).getByRole('button', { name: '确认重命名' })
+    // 未改名且未勾选递归时禁用提交
+    expect(confirmBtn).toBeDisabled()
+
+    const recursiveCheckbox = within(dialog).getByRole('checkbox', { name: /自动重命名目录内文件/ })
+    fireEvent.click(recursiveCheckbox)
+    // 勾选后即使目录名不变也允许点击确认，直接批量重命名目录内文件
+    expect(confirmBtn).not.toBeDisabled()
+
+    fireEvent.click(confirmBtn)
+    await waitFor(() => {
+      expect(apiPostMock).toHaveBeenCalledWith(
+        'storage/rename',
+        expect.objectContaining({
+          storage: 'local',
+          path: '/Movies',
+          type: 'dir',
+          new_name: 'Movies',
+          recursive: true,
+        }),
+      )
+    })
+  })
+})
