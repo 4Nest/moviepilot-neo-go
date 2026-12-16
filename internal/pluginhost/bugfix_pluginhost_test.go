@@ -2,6 +2,9 @@ package pluginhost_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -216,3 +219,62 @@ func TestBug021_OfficialRegistrySignedIndexAndBuiltinFallback(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestMultiKeyAndMultiLineEd25519SignatureRotation 验证多公钥信任集与多行双签轮换平滑过渡机制。
+func TestMultiKeyAndMultiLineEd25519SignatureRotation(t *testing.T) {
+	oldPub, oldPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPub, newPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, otherPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = otherPub
+
+	oldHex := hex.EncodeToString(oldPub)
+	newHex := hex.EncodeToString(newPub)
+	payload := []byte(`{"schema_version":1,"plugins":[]}`)
+
+	oldSigB64 := base64.StdEncoding.EncodeToString(ed25519.Sign(oldPriv, payload))
+	newSigB64 := base64.StdEncoding.EncodeToString(ed25519.Sign(newPriv, payload))
+	otherSigB64 := base64.StdEncoding.EncodeToString(ed25519.Sign(otherPriv, payload))
+
+	trusted := []string{oldHex, newHex}
+	dualSig := []byte(oldSigB64 + "\n" + newSigB64 + "\n")
+	labeledDualSig := []byte("# key rotation\nold:" + oldSigB64 + "\nnew:" + newSigB64 + "\n")
+
+	// 旧单签、新单签、纯双行双签、带 keyid 双签均应通过多公钥信任集验签
+	for name, sig := range map[string][]byte{
+		"old-single":    []byte(oldSigB64),
+		"new-single":    []byte(newSigB64),
+		"dual-raw":      dualSig,
+		"dual-labeled":  labeledDualSig,
+	} {
+		if err := pluginhost.VerifyEd25519SignatureMulti(trusted, payload, sig); err != nil {
+			t.Fatalf("%s 验签应通过，实际失败: %v", name, err)
+		}
+	}
+
+	// 逗号分隔多公钥形式通过 VerifyEd25519Signature 也应支持
+	if err := pluginhost.VerifyEd25519Signature(oldHex+","+newHex, payload, dualSig); err != nil {
+		t.Fatalf("逗号分隔多公钥验签失败: %v", err)
+	}
+
+	// 仅持有旧公钥的客户端也能验证双签文件（通过第一行旧签名）
+	if err := pluginhost.VerifyEd25519Signature(oldHex, payload, dualSig); err != nil {
+		t.Fatalf("仅持有旧公钥应能通过双签文件，实际失败: %v", err)
+	}
+
+	// 陌生私钥签名与篡改内容必须被拒绝
+	if err := pluginhost.VerifyEd25519SignatureMulti(trusted, payload, []byte(otherSigB64)); err == nil {
+		t.Fatal("未受信任私钥签名应被拒绝")
+	}
+	if err := pluginhost.VerifyEd25519SignatureMulti(trusted, []byte(`{"schema_version":1,"plugins":[{"id":"evil"}]}`), dualSig); err == nil {
+		t.Fatal("篡改后的索引载荷必须验签失败")
+	}
+}

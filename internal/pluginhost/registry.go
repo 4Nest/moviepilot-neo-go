@@ -428,12 +428,18 @@ func (m *Manager) fetchVerifiedRegistry(ctx context.Context, src RegistrySource,
 				res.fetchedViaProxy = true
 			}
 		}
-		pubKey := src.PublicKey
+		pubKey := strings.TrimSpace(src.PublicKey)
 		if pubKey == "" {
-			pubKey = m.cfg.OfficialPublicKey
+			pubKey = strings.TrimSpace(m.cfg.OfficialPublicKey)
 		}
-		if err := VerifyEd25519Signature(pubKey, rawIndex, sigRaw); err != nil {
-			return nil, fmt.Errorf("官方源签名校验失败: %w", err)
+		var verifyErr error
+		if pubKey == "" || strings.EqualFold(pubKey, OfficialRegistryPublicKeyHex) {
+			verifyErr = VerifyEd25519SignatureMulti(OfficialRegistryTrustedPublicKeys, rawIndex, sigRaw)
+		} else {
+			verifyErr = VerifyEd25519Signature(pubKey, rawIndex, sigRaw)
+		}
+		if verifyErr != nil {
+			return nil, fmt.Errorf("官方源签名校验失败: %w", verifyErr)
 		}
 		res.trustLevel = pluginsdk.TrustLevelOfficial
 		res.publisher = "MoviePilot Official"

@@ -47,14 +47,21 @@ const (
 	// DefaultOfficialRegistryURL 是内置的官方去中心化插件源索引地址。
 	DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/4Nest/moviepilot-neo-go/main/plugins/registry.json"
 
-	// OfficialRegistryPublicKeyHex 是内置于 mp-neo 二进制的官方插件源 ed25519 公钥（hex 编码 32 字节）。
-	// 该公钥对应官方仓库签名私钥，用于校验 official registry.json 与 verified_publishers 列表完整性。
+	// OfficialRegistryPublicKeyHex 是内置于 mp-neo 二进制的官方插件源主 ed25519 公钥（hex 编码 32 字节）。
+	// 严禁在日常插件发布或常规 PR 中更换此公钥（对应 GitHub Secret PLUGIN_REGISTRY_SIGNING_KEY），
+	// 否则未升级主程序的老版本用户将出现 ed25519 验签失败。
+	// 若未来因安全事件必须轮换密钥，请将新公钥追加到 OfficialRegistryTrustedPublicKeys 并采用双行签名平稳过渡多个版本。
 	OfficialRegistryPublicKeyHex = "044ff9c184a1e61649f2add735d4d6b530016b5d066e70e13b8f8df7f03ad072"
 
 	// 安全解压默认硬上限（512MB 总量、5000 个文件）
 	MaxArchiveExtractBytes = 512 << 20
 	MaxArchiveExtractFiles = 5000
 )
+
+// OfficialRegistryTrustedPublicKeys 定义官方插件源信任的 ed25519 公钥集合（支持零中断双签平滑轮换）。
+var OfficialRegistryTrustedPublicKeys = []string{
+	OfficialRegistryPublicKeyHex,
+}
 
 // CurrentPlatformKey 返回宿主当前运行的 GOOS/GOARCH 规范平台键：
 // 支持 linux/amd64、linux/arm64、linux/arm/v7、darwin/arm64、darwin/amd64，明确不支持 Windows。
@@ -91,20 +98,82 @@ func PlatformKeyFor(goos, goarch string) (string, error) {
 }
 
 // VerifyEd25519Signature 使用 hex 编码的 32 字节 ed25519 公钥验证数据签名。
-// sigBytes 支持：原始 64 字节签名、hex 编码字符串（128 字符）或 base64 编码字符串。
+// pubKeyHex 支持单把公钥或逗号分隔的多把受信任公钥；
+// sigBytes 支持原始 64 字节签名、单行 hex/base64 签名，以及多行签名（用于密钥平滑双签轮换，可选 "<keyid>:" 前缀）。
 func VerifyEd25519Signature(pubKeyHex string, data []byte, sigBytes []byte) error {
-	pubRaw, err := hex.DecodeString(strings.TrimSpace(pubKeyHex))
-	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+	keys := splitTrustedPublicKeys(pubKeyHex)
+	if len(keys) == 0 {
 		return fmt.Errorf("无效的 ed25519 公钥（需 64 位 hex 字符串）")
 	}
-	sig, err := decodeEd25519Sig(sigBytes)
+	return VerifyEd25519SignatureMulti(keys, data, sigBytes)
+}
+
+// VerifyEd25519SignatureMulti 使用一组受信任的 hex 公钥验证单签或多行签名文件，任一受信任公钥匹配任一有效签名即通过。
+func VerifyEd25519SignatureMulti(pubKeysHex []string, data []byte, sigBytes []byte) error {
+	if len(pubKeysHex) == 0 {
+		return fmt.Errorf("无效的 ed25519 公钥（需 64 位 hex 字符串）")
+	}
+	pubKeys := make([]ed25519.PublicKey, 0, len(pubKeysHex))
+	for _, rawKey := range pubKeysHex {
+		pubRaw, err := hex.DecodeString(strings.TrimSpace(rawKey))
+		if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+			return fmt.Errorf("无效的 ed25519 公钥（需 64 位 hex 字符串）")
+		}
+		pubKeys = append(pubKeys, ed25519.PublicKey(pubRaw))
+	}
+	sigs, err := decodeEd25519Sigs(sigBytes)
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pubRaw), data, sig) {
-		return errors.New("ed25519 签名验证不通过")
+	for _, pub := range pubKeys {
+		for _, sig := range sigs {
+			if ed25519.Verify(pub, data, sig) {
+				return nil
+			}
+		}
 	}
-	return nil
+	return errors.New("ed25519 签名验证不通过")
+}
+
+func splitTrustedPublicKeys(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func decodeEd25519Sigs(raw []byte) ([][]byte, error) {
+	if len(raw) == ed25519.SignatureSize {
+		return [][]byte{raw}, nil
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return nil, errors.New("无法解码 ed25519 签名（仅支持 64B 原始/hex/base64）")
+	}
+	lines := strings.Split(text, "\n")
+	sigs := make([][]byte, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// 兼容 "<keyid>:<sig>" 多签行格式（不影响纯 base64/hex，因为两者均不含 ':'）
+		if idx := strings.IndexByte(line, ':'); idx >= 0 {
+			line = strings.TrimSpace(line[idx+1:])
+		}
+		sig, err := decodeEd25519Sig([]byte(line))
+		if err != nil {
+			continue
+		}
+		sigs = append(sigs, sig)
+	}
+	if len(sigs) == 0 {
+		return nil, errors.New("无法解码 ed25519 签名（仅支持 64B 原始/hex/base64）")
+	}
+	return sigs, nil
 }
 
 func decodeEd25519Sig(raw []byte) ([]byte, error) {
