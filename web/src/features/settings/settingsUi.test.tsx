@@ -44,7 +44,12 @@ import { NumberInput, Select, ToastViewport, TooltipProvider, toast, useToastSto
 import { useUIStore } from '@/stores/uiStore'
 import { Cloud115QrPanel } from './Cloud115QrPanel'
 import { FilterRuleGroupModal, decodeRuleSharePayload, encodeRuleShareBase64 } from './SettingModals'
-import { createDefaultFilterProfile } from './settingsTypes'
+import {
+  NOTIFICATION_TYPE_META,
+  MEDIASERVER_TYPE_META,
+  adaptDefaultInstanceName,
+  createDefaultFilterProfile,
+} from './settingsTypes'
 import SettingsPage from './SettingsPage'
 import CloudWorkbenchPage from '@/features/cloud/CloudWorkbenchPage'
 
@@ -2290,5 +2295,20 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
         ]),
       )
     })
+  })
+
+  it('新增实例切换类别时自动适配名称并避让重名，但保留用户自定义名称', () => {
+    // 默认名 Telegram-2 切到企业微信，且当前无企业微信 -> 自动变为 企业微信
+    expect(adaptDefaultInstanceName('Telegram-2', 'wechat', NOTIFICATION_TYPE_META, ['Telegram'])).toBe('企业微信')
+    // 若已存在 企业微信 -> 自动顺延 企业微信-2
+    expect(adaptDefaultInstanceName('Telegram-2', 'wechat', NOTIFICATION_TYPE_META, ['Telegram', '企业微信'])).toBe(
+      '企业微信-2',
+    )
+    // 媒体服务器 Emby 切到绿联影视 -> 自动变为 绿联影视
+    expect(adaptDefaultInstanceName('Emby', 'ugreen', MEDIASERVER_TYPE_META, ['Emby'])).toBe('绿联影视')
+    // 用户已手动自定义名称 -> 切换类别绝不覆盖
+    expect(adaptDefaultInstanceName('家庭专用推送', 'wechat', NOTIFICATION_TYPE_META, ['Telegram'])).toBe(
+      '家庭专用推送',
+    )
   })
 })

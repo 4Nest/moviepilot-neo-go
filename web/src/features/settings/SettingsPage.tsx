@@ -4567,6 +4567,7 @@ export default function SettingsPage() {
             open={dlModal.open}
             initial={dlModal.item}
             isNew={dlModal.index < 0}
+            existingNames={downloaders.map(d => d.name)}
             saving={savingSection === 'dl-modal'}
             onOpenChange={open => setDlModal(prev => ({ ...prev, open }))}
             onSave={handleSaveDownloader}
@@ -4580,6 +4581,7 @@ export default function SettingsPage() {
             open={msModal.open}
             initial={msModal.item}
             isNew={msModal.index < 0}
+            existingNames={mediaServers.map(m => m.name)}
             saving={savingSection === 'ms-modal'}
             plexLocalRefresh={Boolean(cfg.plex_local_refresh)}
             onOpenChange={open => setMsModal(prev => ({ ...prev, open }))}
@@ -4598,6 +4600,7 @@ export default function SettingsPage() {
             open={storageModal.open}
             initial={storageModal.item}
             isNew={storageModal.index < 0}
+            existingNames={storages.map(s => s.name)}
             saving={savingSection === 'storage-modal'}
             onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}
             onSave={handleSaveStorage}
@@ -4617,6 +4620,7 @@ export default function SettingsPage() {
             open={notifModal.open}
             initial={notifModal.item}
             isNew={notifModal.index < 0}
+            existingNames={notifications.map(n => n.name)}
             saving={savingSection === 'notif-modal'}
             onOpenChange={open => setNotifModal(prev => ({ ...prev, open }))}
             onSave={handleSaveNotification}

@@ -556,7 +556,7 @@ export function TorrentCard({
             {description && (
               <div
                 title={privacyMode ? undefined : description}
-                className="text-xs leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words [overflow-wrap:anywhere] mp-privacy"
+                className="text-xs leading-[1.45] text-[var(--fg-muted)] break-words [overflow-wrap:anywhere] mp-privacy"
               >
                 {description}
               </div>
@@ -930,7 +930,7 @@ export function TorrentRowItem({
             {description && (
               <div
                 title={privacyMode ? undefined : description}
-                className="text-[12px] text-[var(--fg-muted)] line-clamp-1 break-words [overflow-wrap:anywhere] mp-privacy"
+                className="text-[12px] leading-[1.45] text-[var(--fg-muted)] break-words [overflow-wrap:anywhere] mp-privacy"
               >
                 {description}
               </div>

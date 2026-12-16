@@ -50,7 +50,12 @@ import { useUIStore } from '@/stores/uiStore'
 import { parsePathMappingLines, unwrapSettingValue } from './settingsHydrate'
 import type { AdvancedSettingTabId } from './settingsCatalog'
 import {
+  DOWNLOADER_TYPE_META,
+  MEDIASERVER_TYPE_META,
+  NOTIFICATION_TYPE_META,
   SCRAPING_SECTIONS,
+  STORAGE_TYPE_META,
+  adaptDefaultInstanceName,
   type CustomFilterRule,
   type DownloaderConf,
   type L2QualityTier,
@@ -87,6 +92,7 @@ export function DownloaderModal({
   open,
   initial,
   isNew,
+  existingNames = [],
   saving,
   onOpenChange,
   onSave,
@@ -94,6 +100,7 @@ export function DownloaderModal({
   open: boolean
   initial: DownloaderConf | null
   isNew: boolean
+  existingNames?: string[]
   saving?: boolean
   onOpenChange: (open: boolean) => void
   onSave: (next: DownloaderConf) => void
@@ -155,7 +162,15 @@ export function DownloaderModal({
               <Select
                 id={`${idPrefix}-type`}
                 value={String(draft.type || 'qbittorrent')}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
+                onValueChange={v =>
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextName = isNew
+                      ? adaptDefaultInstanceName(prev.name || '', v, DOWNLOADER_TYPE_META, existingNames, '下载器')
+                      : prev.name
+                    return { ...prev, type: v, name: nextName }
+                  })
+                }
                 options={[
                   { value: 'qbittorrent', label: 'qBittorrent' },
                   { value: 'transmission', label: 'Transmission' },
@@ -313,6 +328,7 @@ export function MediaServerModal({
   open,
   initial,
   isNew,
+  existingNames = [],
   saving,
   plexLocalRefresh = true,
   onOpenChange,
@@ -322,6 +338,7 @@ export function MediaServerModal({
   open: boolean
   initial: MediaServerConf | null
   isNew: boolean
+  existingNames?: string[]
   saving?: boolean
   plexLocalRefresh?: boolean
   onOpenChange: (open: boolean) => void
@@ -453,7 +470,10 @@ export function MediaServerModal({
                       if (!nextCfg.scan_mode) nextCfg.scan_mode = 'supplement_missing'
                       if (typeof nextCfg.verify_ssl !== 'boolean') nextCfg.verify_ssl = true
                     }
-                    return { ...prev, type: v, config: nextCfg }
+                    const nextName = isNew
+                      ? adaptDefaultInstanceName(prev.name || '', v, MEDIASERVER_TYPE_META, existingNames, '媒体服务器')
+                      : prev.name
+                    return { ...prev, type: v, name: nextName, config: nextCfg }
                   })
                 }
                 options={[
@@ -729,6 +749,7 @@ export function StorageModal({
   open,
   initial,
   isNew,
+  existingNames = [],
   saving,
   onOpenChange,
   onSave,
@@ -737,6 +758,7 @@ export function StorageModal({
   open: boolean
   initial: StorageConf | null
   isNew: boolean
+  existingNames?: string[]
   saving?: boolean
   onOpenChange: (open: boolean) => void
   onSave: (next: StorageConf) => void
@@ -870,7 +892,15 @@ export function StorageModal({
                 id={`${idPrefix}-type`}
                 value={typeKey}
                 disabled={!isNew && typeKey === 'local'}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
+                onValueChange={v =>
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextName = isNew
+                      ? adaptDefaultInstanceName(prev.name || '', v, STORAGE_TYPE_META, existingNames, '存储')
+                      : prev.name
+                    return { ...prev, type: v, name: nextName }
+                  })
+                }
                 options={[
                   { value: 'local', label: '本地存储' },
                   { value: 'u115', label: '115 网盘' },
@@ -1233,6 +1263,7 @@ export function NotificationChannelModal({
   open,
   initial,
   isNew,
+  existingNames = [],
   saving,
   onOpenChange,
   onSave,
@@ -1241,6 +1272,7 @@ export function NotificationChannelModal({
   open: boolean
   initial: NotificationConf | null
   isNew: boolean
+  existingNames?: string[]
   saving?: boolean
   onOpenChange: (open: boolean) => void
   onSave: (next: NotificationConf) => void
@@ -1318,7 +1350,15 @@ export function NotificationChannelModal({
               <Select
                 id={`${idPrefix}-type`}
                 value={typeKey}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
+                onValueChange={v =>
+                  setDraft(prev => {
+                    if (!prev) return prev
+                    const nextName = isNew
+                      ? adaptDefaultInstanceName(prev.name || '', v, NOTIFICATION_TYPE_META, existingNames, '通知渠道')
+                      : prev.name
+                    return { ...prev, type: v, name: nextName }
+                  })
+                }
                 options={[
                   { value: 'telegram', label: 'Telegram' },
                   { value: 'wechat', label: '企业微信' },
