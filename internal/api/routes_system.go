@@ -384,7 +384,8 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" ||
-		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" {
+		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
+		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" {
 		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
 		return
 	}
@@ -416,7 +417,8 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if config.SensitiveWriteBlocklist[normKey] ||
-		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" {
+		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
+		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",
 				"key", key,

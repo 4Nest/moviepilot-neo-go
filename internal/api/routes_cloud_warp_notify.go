@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -84,6 +85,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("GET /api/v1/message/web", s.RequireUser(s.handleListMessages))
 	s.mux.HandleFunc("POST /api/v1/message/web", s.RequireUser(s.handlePostWebMessage))
 	s.mux.HandleFunc("GET /api/v1/message/notification", s.RequireUser(s.handleGetNotificationMessages))
+	s.mux.HandleFunc("POST /api/v1/message/notification/read", s.RequireUser(s.handleMarkNotificationRead))
 	s.mux.HandleFunc("DELETE /api/v1/message/notification", s.RequireAdmin(s.handleClearNotificationMessages))
 	s.mux.HandleFunc("GET /api/v1/notification/templates", s.RequireAdmin(s.handleListNotificationTemplates))
 	s.mux.HandleFunc("POST /api/v1/notification/preview", s.RequireAdmin(s.handlePreviewNotificationTemplate))
@@ -1200,32 +1202,120 @@ type notificationHistoryItem struct {
 	Date    string `json:"date,omitempty"`
 	Action  int    `json:"action"`
 	Note    any    `json:"note,omitempty"`
+	Read    bool   `json:"read"`
 }
 
-func (s *Server) loadNotificationClearBefore(r *http.Request) map[string]int64 {
-	out := map[string]int64{"all": 0, "system": 0, "media": 0}
-	if s.deps.DB == nil {
-		return out
-	}
-	raw, ok, err := s.deps.DB.GetConfig(r.Context(), "NotificationClearBefore")
-	if err != nil || !ok || raw == nil {
-		return out
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return out
-	}
-	for _, k := range []string{"all", "system", "media"} {
-		switch v := m[k].(type) {
-		case float64:
-			out[k] = int64(v)
-		case int64:
-			out[k] = v
-		case int:
-			out[k] = int64(v)
+const (
+	notificationReadStateConfigKey = "NotificationReadState"
+	maxTrackedReadNotificationIDs  = 200
+)
+
+type notificationUserReadState struct {
+	ReadBeforeID int64   `json:"read_before_id"`
+	ReadAt       int64   `json:"read_at"`
+	ReadIDs      []int64 `json:"read_ids,omitempty"`
+}
+
+func notificationReadUserKey(p *Principal) string {
+	if p != nil && p.User != nil {
+		if p.User.ID > 0 {
+			return "uid:" + strconv.FormatInt(p.User.ID, 10)
+		}
+		if name := strings.TrimSpace(p.User.Name); name != "" {
+			return "user:" + name
 		}
 	}
-	return out
+	return "default"
+}
+
+func isSystemNotificationMType(mtype string) bool {
+	return mtype == "" ||
+		strings.Contains(mtype, "系统") ||
+		strings.Contains(mtype, "站点") ||
+		strings.Contains(mtype, "插件") ||
+		strings.Contains(mtype, "告警")
+}
+
+func parseConfigInt64(raw any) int64 {
+	switch v := raw.(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	}
+	return 0
+}
+
+func (s *Server) loadNotificationReadStateMap(ctx context.Context) (map[string]notificationUserReadState, error) {
+	out := make(map[string]notificationUserReadState)
+	if s.deps.DB == nil {
+		return out, nil
+	}
+	raw, ok, err := s.deps.DB.GetConfigRaw(ctx, notificationReadStateConfigKey)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(strings.TrimSpace(raw)) == 0 {
+		return out, nil
+	}
+	var parsed map[string]notificationUserReadState
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return out, nil
+	}
+	for k, st := range parsed {
+		if len(st.ReadIDs) > 0 {
+			seen := make(map[int64]struct{}, len(st.ReadIDs))
+			clean := make([]int64, 0, len(st.ReadIDs))
+			for _, id := range st.ReadIDs {
+				if id > 0 && id > st.ReadBeforeID {
+					if _, dup := seen[id]; !dup {
+						seen[id] = struct{}{}
+						clean = append(clean, id)
+					}
+				}
+			}
+			st.ReadIDs = clean
+		}
+		out[k] = st
+	}
+	return out, nil
+}
+
+func (s *Server) loadNotificationClearBefore(ctx context.Context) (map[string]int64, error) {
+	out := map[string]int64{"all": 0, "system": 0, "media": 0}
+	if s.deps.DB == nil {
+		return out, nil
+	}
+	raw, ok, err := s.deps.DB.GetConfigRaw(ctx, "NotificationClearBefore")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(strings.TrimSpace(raw)) == 0 {
+		return out, nil
+	}
+	var parsed map[string]int64
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+		for _, k := range []string{"all", "system", "media"} {
+			if v, exists := parsed[k]; exists && v > 0 {
+				out[k] = v
+			}
+		}
+		return out, nil
+	}
+	var generic map[string]any
+	if err := json.Unmarshal([]byte(raw), &generic); err == nil {
+		for _, k := range []string{"all", "system", "media"} {
+			if v := parseConfigInt64(generic[k]); v > 0 {
+				out[k] = v
+			}
+		}
+	}
+	return out, nil
 }
 
 func parseMessageTimeMs(regTime string) int64 {
@@ -1245,8 +1335,10 @@ func parseMessageTimeMs(regTime string) int64 {
 	return 0
 }
 
-// handleGetNotificationMessages 对齐旧版 GET /api/v1/message/notification（供顶栏通知铃铛全站轮询）。
+// handleGetNotificationMessages 对齐旧版 GET /api/v1/message/notification（供顶栏通知铃铛全站轮询），
+// 附带按当前用户持久化的 read 状态，并在启用清理水位线时按过滤后分页补齐避免空页截断。
 func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	page := parseIntQuery(r, "page", 1)
 	count := parseIntQuery(r, "count", 20)
 	if page < 1 {
@@ -1255,47 +1347,46 @@ func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Re
 	if count <= 0 || count > 200 {
 		count = 20
 	}
-	p, _ := PrincipalFromContext(r.Context())
+	p, _ := PrincipalFromContext(ctx)
 	isAdmin := p != nil && p.User != nil && p.User.IsSuperuser
 
-	var (
-		rows []db.MessageRow
-		err  error
-	)
-	if isAdmin || p == nil || p.User == nil {
-		rows, err = s.deps.DB.ListMessages(r.Context(), page, count)
-	} else {
-		rows, err = s.deps.DB.ListMessagesForUser(r.Context(), p.User.Name, strconv.FormatInt(p.User.ID, 10), page, count)
-	}
+	clearBefore, err := s.loadNotificationClearBefore(ctx)
 	if err != nil {
-		writeDetailError(w, http.StatusInternalServerError, "查询通知消息失败")
+		writeDetailError(w, http.StatusInternalServerError, "读取通知清理水位线失败")
 		return
 	}
-	clearBefore := s.loadNotificationClearBefore(r)
 	allCutoff := clearBefore["all"]
 	sysCutoff := clearBefore["system"]
 	mediaCutoff := clearBefore["media"]
+	hasCutoff := allCutoff > 0 || sysCutoff > 0 || mediaCutoff > 0
 
-	out := make([]notificationHistoryItem, 0, len(rows))
-	for _, row := range rows {
-		// 非管理员仅可见与自身关联或未限定用户的通知
-		if !isAdmin && p != nil && p.User != nil && row.UserID != "" && row.UserID != p.User.Name && row.UserID != strconv.FormatInt(p.User.ID, 10) {
-			continue
+	readMap, err := s.loadNotificationReadStateMap(ctx)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "读取通知已读状态失败")
+		return
+	}
+	readState := readMap[notificationReadUserKey(p)]
+	readIDSet := make(map[int64]bool, len(readState.ReadIDs))
+	for _, rid := range readState.ReadIDs {
+		readIDSet[rid] = true
+	}
+
+	fetchBatch := func(batchPage, batchSize int) ([]db.MessageRow, error) {
+		if isAdmin || p == nil || p.User == nil {
+			return s.deps.DB.ListMessages(ctx, batchPage, batchSize)
 		}
-		ts := parseMessageTimeMs(row.RegTime)
-		if ts > 0 {
-			if allCutoff > 0 && ts <= allCutoff {
-				continue
-			}
-			isSystem := row.MType == "" || strings.Contains(row.MType, "系统") || strings.Contains(row.MType, "站点") || strings.Contains(row.MType, "插件")
-			if isSystem && sysCutoff > 0 && ts <= sysCutoff {
-				continue
-			}
-			if !isSystem && mediaCutoff > 0 && ts <= mediaCutoff {
-				continue
-			}
+		return s.deps.DB.ListMessagesForUser(ctx, p.User.Name, strconv.FormatInt(p.User.ID, 10), batchPage, batchSize)
+	}
+
+	toHistoryItem := func(row db.MessageRow, ts int64) notificationHistoryItem {
+		var isRead bool
+		if row.ID > 0 && readState.ReadBeforeID > 0 {
+			// 有自增主键 ID 水位线时严格按 ID 判定，彻底避免秒级 reg_time 截断导致同秒内新到达通知被误标已读
+			isRead = row.ID <= readState.ReadBeforeID || readIDSet[row.ID]
+		} else {
+			isRead = (readState.ReadAt > 0 && ts > 0 && ts <= readState.ReadAt) || readIDSet[row.ID]
 		}
-		out = append(out, notificationHistoryItem{
+		return notificationHistoryItem{
 			ID:      row.ID,
 			Channel: row.Channel,
 			Source:  row.Source,
@@ -1309,13 +1400,235 @@ func (s *Server) handleGetNotificationMessages(w http.ResponseWriter, r *http.Re
 			Date:    row.RegTime,
 			Action:  row.Action,
 			Note:    row.Note,
-		})
+			Read:    isRead,
+		}
+	}
+
+	shouldInclude := func(row db.MessageRow, ts int64) bool {
+		if !isAdmin && p != nil && p.User != nil && row.UserID != "" && row.UserID != p.User.Name && row.UserID != strconv.FormatInt(p.User.ID, 10) {
+			return false
+		}
+		if ts > 0 {
+			if allCutoff > 0 && ts <= allCutoff {
+				return false
+			}
+			isSystem := isSystemNotificationMType(row.MType)
+			if isSystem && sysCutoff > 0 && ts <= sysCutoff {
+				return false
+			}
+			if !isSystem && mediaCutoff > 0 && ts <= mediaCutoff {
+				return false
+			}
+		}
+		return true
+	}
+
+	out := make([]notificationHistoryItem, 0, count)
+	if !hasCutoff {
+		rows, err := fetchBatch(page, count)
+		if err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询通知消息失败")
+			return
+		}
+		for _, row := range rows {
+			ts := parseMessageTimeMs(row.RegTime)
+			if !shouldInclude(row, ts) {
+				continue
+			}
+			out = append(out, toHistoryItem(row, ts))
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	// 启用了按分类/全量清理水位线时，按批扫描直至凑满目标页或到达安全扫描上限，防止按分类清理后出现空页截断
+	batchSize := count * 2
+	if batchSize < 50 {
+		batchSize = 50
+	}
+	if batchSize > 200 {
+		batchSize = 200
+	}
+	const maxScanBatches = 20
+	maxTotal := maxScanBatches * batchSize
+	if page-1 > (maxTotal-1)/count {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	skip := (page - 1) * count
+	target := skip + count
+	seenIDs := make(map[int64]struct{}, target)
+	matched := 0
+	for scanPage := 1; scanPage <= maxScanBatches && matched < target; scanPage++ {
+		rows, err := fetchBatch(scanPage, batchSize)
+		if err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "查询通知消息失败")
+			return
+		}
+		allOlderThanAllCutoff := allCutoff > 0 && len(rows) > 0
+		for _, row := range rows {
+			if row.ID > 0 {
+				if _, dup := seenIDs[row.ID]; dup {
+					continue
+				}
+				seenIDs[row.ID] = struct{}{}
+			}
+			ts := parseMessageTimeMs(row.RegTime)
+			if allOlderThanAllCutoff && (ts <= 0 || ts > allCutoff) {
+				allOlderThanAllCutoff = false
+			}
+			if !shouldInclude(row, ts) {
+				continue
+			}
+			if matched >= skip && len(out) < count {
+				out = append(out, toHistoryItem(row, ts))
+			}
+			matched++
+			if matched >= target {
+				break
+			}
+		}
+		if len(rows) < batchSize || allOlderThanAllCutoff {
+			break
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleMarkNotificationRead 持久化当前用户的通知已读状态（支持单条 id 标记或全部已读水位线），跨浏览器/设备实时同步。
+func (s *Server) handleMarkNotificationRead(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.deps.DB == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	var req struct {
+		ID     int64 `json:"id"`
+		UpToID int64 `json:"up_to_id"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8*1024))
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取请求体失败")
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "无效的通知已读请求参数")
+				return
+			}
+		}
+	}
+	if req.ID < 0 || req.UpToID < 0 {
+		writeDetailError(w, http.StatusBadRequest, "通知 ID 不能为负数")
+		return
+	}
+
+	p, _ := PrincipalFromContext(ctx)
+	isAdmin := p != nil && p.User != nil && p.User.IsSuperuser
+	userKey := notificationReadUserKey(p)
+
+	var (
+		maxVisibleID int64
+		maxErr       error
+	)
+	if isAdmin || p == nil || p.User == nil {
+		maxVisibleID, maxErr = s.deps.DB.MaxMessageID(ctx)
+	} else {
+		maxVisibleID, maxErr = s.deps.DB.MaxMessageIDForUser(ctx, p.User.Name, strconv.FormatInt(p.User.ID, 10))
+	}
+	if maxErr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询最新通知水位线失败")
+		return
+	}
+
+	s.notifyReadMu.Lock()
+	stateMap, loadErr := s.loadNotificationReadStateMap(ctx)
+	if loadErr != nil {
+		s.notifyReadMu.Unlock()
+		writeDetailError(w, http.StatusInternalServerError, "读取通知已读状态失败")
+		return
+	}
+	st := stateMap[userKey]
+	changed := false
+	if req.ID > 0 {
+		// 仅记录当前已存在的合法消息 ID，防止未来 ID 污染或越界静默预标
+		if maxVisibleID > 0 && req.ID <= maxVisibleID && req.ID > st.ReadBeforeID {
+			exists := false
+			for _, id := range st.ReadIDs {
+				if id == req.ID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				st.ReadIDs = append(st.ReadIDs, req.ID)
+				if len(st.ReadIDs) > maxTrackedReadNotificationIDs {
+					st.ReadIDs = st.ReadIDs[len(st.ReadIDs)-maxTrackedReadNotificationIDs:]
+				}
+				changed = true
+			}
+		}
+	} else if maxVisibleID > 0 {
+		// 全部已读：严格封顶于服务端真实 maxVisibleID（避免伪造超大 up_to_id 永久静音），
+		// 同时尊重客户端传入的较小 up_to_id（避免将尚未展示的新到达消息误标已读）
+		targetID := maxVisibleID
+		if req.UpToID > 0 && req.UpToID < targetID {
+			targetID = req.UpToID
+		}
+		if targetID > st.ReadBeforeID {
+			st.ReadBeforeID = targetID
+			changed = true
+		}
+		nowMs := time.Now().UnixMilli()
+		if nowMs > st.ReadAt {
+			st.ReadAt = nowMs
+			changed = true
+		}
+		if len(st.ReadIDs) > 0 {
+			pruned := st.ReadIDs[:0]
+			for _, id := range st.ReadIDs {
+				if id > st.ReadBeforeID {
+					pruned = append(pruned, id)
+				}
+			}
+			if len(pruned) != len(st.ReadIDs) {
+				st.ReadIDs = pruned
+				changed = true
+			}
+		}
+	}
+	var saveErr error
+	if changed {
+		stateMap[userKey] = st
+		saveErr = s.deps.DB.SetConfig(ctx, notificationReadStateConfigKey, stateMap)
+	}
+	s.notifyReadMu.Unlock()
+
+	if saveErr != nil {
+		if errors.Is(saveErr, context.Canceled) {
+			return
+		}
+		writeDetailError(w, http.StatusInternalServerError, "保存通知已读状态失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"read_before_id": st.ReadBeforeID,
+			"read_at":        st.ReadAt,
+			"read_ids":       st.ReadIDs,
+		},
+	})
+}
+
 // handleClearNotificationMessages 对齐旧版 DELETE /api/v1/message/notification（记录清理水位线）。
 func (s *Server) handleClearNotificationMessages(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.deps.DB == nil {
+		writeDetailError(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
 	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
 	if scope == "" {
 		scope = "all"
@@ -1324,9 +1637,20 @@ func (s *Server) handleClearNotificationMessages(w http.ResponseWriter, r *http.
 		writeDetailError(w, http.StatusBadRequest, "无效的通知清理范围，仅支持 all/system/media")
 		return
 	}
-	val := s.loadNotificationClearBefore(r)
-	val[scope] = time.Now().UnixMilli()
-	if err := s.deps.DB.SetConfig(r.Context(), "NotificationClearBefore", val); err != nil {
+	s.notifyReadMu.Lock()
+	val, loadErr := s.loadNotificationClearBefore(ctx)
+	var saveErr error
+	if loadErr == nil {
+		val[scope] = time.Now().UnixMilli()
+		saveErr = s.deps.DB.SetConfig(ctx, "NotificationClearBefore", val)
+	}
+	s.notifyReadMu.Unlock()
+
+	if loadErr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "读取通知清理水位线失败")
+		return
+	}
+	if saveErr != nil {
 		writeDetailError(w, http.StatusInternalServerError, "记录通知清理水位线失败")
 		return
 	}

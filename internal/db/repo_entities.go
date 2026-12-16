@@ -1813,6 +1813,27 @@ func (d *DB) ListMessagesForUser(ctx context.Context, username, userIDStr string
 	return out, rows.Err()
 }
 
+// MaxMessageID 返回 message 表当前最大自增主键 ID（无记录时返回 0），用于严格单调的已读水位线计算。
+func (d *DB) MaxMessageID(ctx context.Context) (int64, error) {
+	var maxID int64
+	if err := d.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM message`).Scan(&maxID); err != nil {
+		return 0, err
+	}
+	return maxID, nil
+}
+
+// MaxMessageIDForUser 返回指定普通用户可见消息中的最大自增主键 ID（无记录时返回 0）。
+func (d *DB) MaxMessageIDForUser(ctx context.Context, username, userIDStr string) (int64, error) {
+	var maxID int64
+	if err := d.QueryRow(ctx,
+		`SELECT COALESCE(MAX(id), 0) FROM message WHERE COALESCE(userid,'') = '' OR userid = ? OR userid = ?`,
+		username, userIDStr,
+	).Scan(&maxID); err != nil {
+		return 0, err
+	}
+	return maxID, nil
+}
+
 func (d *DB) InsertMessage(ctx context.Context, m *MessageRow) error {
 	if m.RegTime == "" {
 		m.RegTime = time.Now().Format("2006-01-02 15:04:05")
