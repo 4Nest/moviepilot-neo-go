@@ -61,8 +61,9 @@ jobs:
 
       - name: Prepare Embedded Web Placeholder
         run: |
-          mkdir -p web/dist
-          [ -f web/dist/index.html ] || printf '<!doctype html><title>mp-neo-ci</title>\n' > web/dist/index.html
+          mkdir -p web/dist/assets
+          [ -f web/dist/index.html ] || printf '<!doctype html><title>mp-neo-ci</title><script type="module" src="/assets/ci-placeholder.js"></script>\n' > web/dist/index.html
+          [ -f web/dist/assets/ci-placeholder.js ] || printf '// ci placeholder\n' > web/dist/assets/ci-placeholder.js
 
       - name: Vet, Build & Run Go Tests
         env:
