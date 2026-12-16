@@ -5,15 +5,20 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install --frozen-lockfile
-COPY web/ ./
-RUN pnpm build
 
-# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner / RankSubscribe）
+# 必须在 web pnpm build 之前复制内置官方插件 UI 源码，确保 tokens.css 中的
+# @source "../../../plugins" 能扫描并生成全部插件独有 Tailwind utility class
 WORKDIR /src
+COPY web/ ./web/
 COPY plugins/embyusermanager/ui ./plugins/embyusermanager/ui
 COPY plugins/seedcleaner/ui ./plugins/seedcleaner/ui
 COPY plugins/ranksubscribe/ui ./plugins/ranksubscribe/ui
-RUN cd /src/plugins/embyusermanager/ui && npm run build \
+
+RUN cd /src/web && pnpm build \
+ && grep -Fq 'lg\:col-span-3' /src/web/dist/assets/*.css \
+ && grep -Fq 'lg\:col-span-9' /src/web/dist/assets/*.css \
+ && grep -Fq 'min-w-\[540px\]' /src/web/dist/assets/*.css \
+ && cd /src/plugins/embyusermanager/ui && npm run build \
  && cd /src/plugins/seedcleaner/ui && npm run build \
  && cd /src/plugins/ranksubscribe/ui && npm run build
 
