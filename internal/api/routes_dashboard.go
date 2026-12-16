@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/metrics"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -106,9 +110,119 @@ func (s *Server) resolveLocalStorageUsagePath() string {
 	return "/"
 }
 
+type fsUsageSample struct {
+	fsKey string
+	total uint64
+	used  uint64
+	avail uint64
+}
+
+// statFSUsage 采集单个本地路径所属文件系统的容量与去重标识。
+// 优先采用非零 FSID（在 Linux/Btrfs 下可将同池多子卷归并为同一物理池避免重复叠加），
+// FSID 为全零的虚拟文件系统（如 FUSE / overlayfs）则回退至 st_dev。
+func statFSUsage(path string) (fsUsageSample, bool) {
+	var statT syscall.Stat_t
+	if err := syscall.Stat(path, &statT); err != nil {
+		return fsUsageSample{}, false
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return fsUsageSample{}, false
+	}
+	bsize := uint64(st.Bsize)
+	total := st.Blocks * bsize
+	avail := st.Bavail * bsize
+	used := uint64(0)
+	if total >= avail {
+		used = total - avail
+	}
+	fsKey := ""
+	if rawFsid := fmt.Sprintf("%v", st.Fsid); rawFsid != "" && rawFsid != "{[0 0]}" {
+		fsKey = "fsid:" + rawFsid
+	} else {
+		fsKey = "dev:" + strconv.FormatUint(uint64(statT.Dev), 10)
+	}
+	return fsUsageSample{
+		fsKey: fsKey,
+		total: total,
+		used:  used,
+		avail: avail,
+	}, true
+}
+
+func collectLocalDirectoryPaths(rawDirs []map[string]any) []string {
+	seen := make(map[string]struct{}, len(rawDirs)*2)
+	out := make([]string, 0, len(rawDirs)*2)
+	addLocal := func(storageType, dirPath string) {
+		st := strings.ToLower(strings.TrimSpace(storageType))
+		if st != "" && st != "local" {
+			return
+		}
+		p := strings.TrimSpace(dirPath)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, item := range rawDirs {
+		if item == nil {
+			continue
+		}
+		addLocal(stringVal(item, "storage", "local"), stringVal(item, "download_path", ""))
+		addLocal(stringVal(item, "library_storage", "local"), stringVal(item, "library_path", ""))
+	}
+	return out
+}
+
+func aggregateLocalDiskUsage(
+	paths []string,
+	fallbackPath string,
+	probe func(string) (fsUsageSample, bool),
+) (total uint64, used uint64, avail uint64) {
+	seenFS := make(map[string]struct{}, len(paths))
+	matched := 0
+	for _, p := range paths {
+		sample, ok := probe(p)
+		if !ok {
+			continue
+		}
+		if sample.fsKey != "" {
+			if _, dup := seenFS[sample.fsKey]; dup {
+				continue
+			}
+			seenFS[sample.fsKey] = struct{}{}
+		}
+		total += sample.total
+		used += sample.used
+		avail += sample.avail
+		matched++
+	}
+	if matched == 0 && strings.TrimSpace(fallbackPath) != "" {
+		if sample, ok := probe(fallbackPath); ok {
+			return sample.total, sample.used, sample.avail
+		}
+	}
+	return total, used, avail
+}
+
+// resolveLocalStorageUsage 按目录设置（Directories）中已配置且存在的全部本地存储盘去重汇总容量，
+// 仅在未配置任何有效本地目录时回退至 ConfigDir / "/"。
+func (s *Server) resolveLocalStorageUsage(ctx context.Context) (total uint64, used uint64, avail uint64) {
+	var rawDirs []map[string]any
+	if s.deps.DB != nil {
+		rawDirs = s.loadConfigMapSlice(ctx, "Directories")
+	}
+	localPaths := collectLocalDirectoryPaths(rawDirs)
+	return aggregateLocalDiskUsage(localPaths, s.resolveLocalStorageUsagePath(), statFSUsage)
+}
+
 func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) {
-	targetPath := s.resolveLocalStorageUsagePath()
-	total, used := diskUsageBytes(targetPath)
+	total, used, _ := s.resolveLocalStorageUsage(r.Context())
 	resp := map[string]any{
 		"total_storage": total,
 		"used_storage":  used,
@@ -128,17 +242,11 @@ func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) 
 }
 
 func diskUsageBytes(path string) (total uint64, used uint64) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
+	sample, ok := statFSUsage(path)
+	if !ok {
 		return 0, 0
 	}
-	bsize := uint64(st.Bsize)
-	total = st.Blocks * bsize
-	avail := st.Bavail * bsize
-	if total >= avail {
-		used = total - avail
-	}
-	return total, used
+	return sample.total, sample.used
 }
 
 func (s *Server) handleDashboardSystem(w http.ResponseWriter, _ *http.Request) {
