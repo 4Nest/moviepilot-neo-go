@@ -291,6 +291,7 @@ type SubscribeRecord struct {
 	Note                map[string]any            `json:"note,omitempty"`
 	UserNote            string                    `json:"user_note,omitempty"`
 	InFlightEpisodes    []int                     `json:"in_flight_episodes,omitempty"`
+	SearchStatus        string                    `json:"search_status,omitempty"` // "" | "queued" | "running"（运行期内存态，不落库）
 	Date                string                    `json:"date,omitempty"`
 	LastUpdate          string                    `json:"last_update,omitempty"`
 }
@@ -510,6 +511,46 @@ type SubscribeChain struct {
 
 	searchMu       sync.Mutex
 	inFlightSearch map[int64]chan struct{}
+
+	// 有界手动订阅搜索后台池（共用 searchMu，确保 queued -> running 状态原子切换、零竞态窗口）
+	manualCond      *sync.Cond
+	manualQueue     []manualSearchJob
+	manualQueued    map[int64]string
+	manualActive    map[int64]string // subID -> 实际运行触发器（manual | force）
+	manualCtx       context.Context
+	manualCancel    context.CancelFunc
+	manualAfterStop func() bool
+	manualWG        sync.WaitGroup
+	manualStarted   bool
+	manualClosed    bool
+}
+
+const (
+	// SubscribeSearchStatusIdle / Queued / Running 描述单个订阅当前的手动/在途搜索状态。
+	SubscribeSearchStatusIdle    = ""
+	SubscribeSearchStatusQueued  = "queued"
+	SubscribeSearchStatusRunning = "running"
+
+	// DefaultManualSearchWorkers 定义手动单订阅/批量搜索后台有界 Worker 并发度，
+	// 配合底层每站域名 2 并发信号量与流控短退避，既防止击穿站点风控又避免排队过慢。
+	DefaultManualSearchWorkers = 3
+
+	// MaxManualSearchQueue 限制手动搜索待执行队列上限，防止异常请求造成内存无限增长。
+	MaxManualSearchQueue = 256
+)
+
+// SubscribeSearchEnqueueResult 描述单订阅入队结果（用于秒级响应与幂等提示）。
+type SubscribeSearchEnqueueResult struct {
+	SubID    int64  `json:"sub_id"`
+	Status   string `json:"status"`             // queued | already_queued | already_running
+	Trigger  string `json:"trigger"`            // manual | force
+	Upgraded bool   `json:"upgraded,omitempty"` // 排队中原 manual 任务本次被升级为 force
+}
+
+type manualSearchJob struct {
+	subID   int64
+	trigger string
+	onDone  func(subID int64, round *DecisionRoundSummary, err error)
 }
 
 // NewSubscribeChain 创建订阅闭环编排链。
@@ -523,7 +564,7 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 	if deps.NowFunc == nil {
 		deps.NowFunc = time.Now
 	}
-	return &SubscribeChain{
+	c := &SubscribeChain{
 		deps:           deps,
 		createMu:       keylock.NewKeyedMutex(),
 		leases:         make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
@@ -534,7 +575,273 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		rawURLs:        make(map[string]rawCandidateURL),
 		aliasCache:     make(map[string]cachedMediaAliases),
 		inFlightSearch: make(map[int64]chan struct{}),
+		manualQueued:   make(map[int64]string),
+		manualActive:   make(map[int64]string),
 	}
+	c.manualCond = sync.NewCond(&c.searchMu)
+	return c
+}
+
+// StartManualSearchWorkers 启动有界手动搜索后台工作池（幂等，仅首次调用生效），生命周期绑定至 ctx 或 Close()/CloseContext()。
+// 调用方须传入进程级长生命周期 ctx（严禁传入短超时启动 startupCtx）。
+func (c *SubscribeChain) StartManualSearchWorkers(ctx context.Context, workers int) {
+	if c == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.searchMu.Lock()
+	c.ensureManualWorkersLocked(ctx, workers)
+	c.searchMu.Unlock()
+}
+
+func (c *SubscribeChain) ensureManualWorkersLocked(parentCtx context.Context, workers int) {
+	if c.manualStarted || c.manualClosed {
+		return
+	}
+	if workers <= 0 {
+		workers = DefaultManualSearchWorkers
+	}
+	if c.manualCond == nil {
+		c.manualCond = sync.NewCond(&c.searchMu)
+	}
+	if c.manualQueued == nil {
+		c.manualQueued = make(map[int64]string)
+	}
+	if c.manualActive == nil {
+		c.manualActive = make(map[int64]string)
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	c.manualCtx, c.manualCancel = context.WithCancel(parentCtx)
+	c.manualStarted = true
+
+	// 使用 context.AfterFunc 绑定外部 ctx 取消（无常驻监听协程），CloseContext 时主动注销避免回调竞态
+	if parentCtx.Done() != nil {
+		c.manualAfterStop = context.AfterFunc(parentCtx, func() {
+			c.searchMu.Lock()
+			if !c.manualClosed {
+				c.manualClosed = true
+				clear(c.manualQueue)
+				c.manualQueue = nil
+				clear(c.manualQueued)
+				if c.manualCancel != nil {
+					c.manualCancel()
+				}
+				c.manualCond.Broadcast()
+			}
+			c.searchMu.Unlock()
+		})
+	}
+
+	for i := 0; i < workers; i++ {
+		c.manualWG.Add(1)
+		go c.runManualSearchWorker()
+	}
+}
+
+func (c *SubscribeChain) runManualSearchWorker() {
+	defer c.manualWG.Done()
+	for {
+		c.searchMu.Lock()
+		for len(c.manualQueue) == 0 && !c.manualClosed {
+			c.manualCond.Wait()
+		}
+		if c.manualClosed {
+			c.searchMu.Unlock()
+			return
+		}
+		job := c.manualQueue[0]
+		c.manualQueue[0] = manualSearchJob{} // 及时释放 onDone 闭包引用，防底层数组内存驻留
+		c.manualQueue = c.manualQueue[1:]
+		if len(c.manualQueue) == 0 {
+			c.manualQueue = nil
+		}
+		if trg, ok := c.manualQueued[job.subID]; ok {
+			job.trigger = trg
+			delete(c.manualQueued, job.subID)
+		}
+		c.manualActive[job.subID] = job.trigger
+		runCtx := c.manualCtx
+		c.searchMu.Unlock()
+
+		c.executeManualSearchJob(runCtx, job)
+	}
+}
+
+func (c *SubscribeChain) executeManualSearchJob(runCtx context.Context, job manualSearchJob) {
+	var (
+		round *DecisionRoundSummary
+		err   error
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("后台订阅搜索发生异常: %v", r)
+			if c.deps.Logger != nil {
+				c.deps.Logger.Error("后台订阅搜索 worker 捕获 panic",
+					"sub_id", job.subID,
+					"trigger", job.trigger,
+					"panic", fmt.Sprint(r),
+				)
+			}
+		}
+		c.searchMu.Lock()
+		delete(c.manualActive, job.subID)
+		c.searchMu.Unlock()
+
+		if job.onDone != nil {
+			func() {
+				defer func() {
+					if r := recover(); r != nil && c.deps.Logger != nil {
+						c.deps.Logger.Error("后台订阅搜索完成回调捕获 panic",
+							"sub_id", job.subID,
+							"panic", fmt.Sprint(r),
+						)
+					}
+				}()
+				job.onDone(job.subID, round, err)
+			}()
+		}
+	}()
+
+	round, err = c.ExecuteSubscribeSearch(runCtx, job.subID, job.trigger, nil)
+}
+
+// EnqueueSubscribeSearch 将单条订阅手动/强制搜索异步提交至有界后台队列，按 subID 严格幂等防重：
+// - 已在搜索中：返回 already_running（不重复排队、不覆盖，并回显实际运行触发器）；
+// - 已在排队中：返回 already_queued（若新触发为 force 则自动升级排队触发器为 force 并置 Upgraded=true）；
+// - 队列已满（>= MaxManualSearchQueue）：返回错误拒绝，保护内存边界；
+// - 空闲状态：立即入队并唤醒空闲 worker，返回 queued。
+func (c *SubscribeChain) EnqueueSubscribeSearch(
+	subID int64,
+	trigger string,
+	onDone func(subID int64, round *DecisionRoundSummary, err error),
+) (SubscribeSearchEnqueueResult, error) {
+	if c == nil {
+		return SubscribeSearchEnqueueResult{}, errors.New("SubscribeChain 未初始化")
+	}
+	if subID <= 0 {
+		return SubscribeSearchEnqueueResult{}, errors.New("无效的订阅 ID")
+	}
+	normTrigger := "manual"
+	if strings.EqualFold(strings.TrimSpace(trigger), "force") {
+		normTrigger = "force"
+	}
+
+	c.searchMu.Lock()
+	defer c.searchMu.Unlock()
+
+	if c.manualClosed {
+		return SubscribeSearchEnqueueResult{}, errors.New("订阅搜索队列已关闭")
+	}
+	c.ensureManualWorkersLocked(context.Background(), DefaultManualSearchWorkers)
+
+	if activeTrigger, active := c.manualActive[subID]; active {
+		if activeTrigger == "" {
+			activeTrigger = "manual"
+		}
+		return SubscribeSearchEnqueueResult{SubID: subID, Status: "already_running", Trigger: activeTrigger}, nil
+	}
+	if _, running := c.inFlightSearch[subID]; running {
+		return SubscribeSearchEnqueueResult{SubID: subID, Status: "already_running", Trigger: "manual"}, nil
+	}
+	if prevTrigger, queued := c.manualQueued[subID]; queued {
+		upgraded := false
+		if normTrigger == "force" && prevTrigger != "force" {
+			c.manualQueued[subID] = "force"
+			prevTrigger = "force"
+			upgraded = true
+		}
+		return SubscribeSearchEnqueueResult{SubID: subID, Status: "already_queued", Trigger: prevTrigger, Upgraded: upgraded}, nil
+	}
+	if len(c.manualQueue) >= MaxManualSearchQueue {
+		return SubscribeSearchEnqueueResult{}, fmt.Errorf("订阅搜索队列已满（上限 %d），请稍后再试", MaxManualSearchQueue)
+	}
+
+	c.manualQueue = append(c.manualQueue, manualSearchJob{
+		subID:   subID,
+		trigger: normTrigger,
+		onDone:  onDone,
+	})
+	c.manualQueued[subID] = normTrigger
+	c.manualCond.Signal()
+	return SubscribeSearchEnqueueResult{SubID: subID, Status: SubscribeSearchStatusQueued, Trigger: normTrigger}, nil
+}
+
+// ActiveSearchStatuses 返回当前所有处于 queued / running 状态的订阅映射快照（纯内存 O(k)，零 DB 开销）。
+func (c *SubscribeChain) ActiveSearchStatuses() map[int64]string {
+	if c == nil {
+		return nil
+	}
+	c.searchMu.Lock()
+	defer c.searchMu.Unlock()
+	total := len(c.inFlightSearch) + len(c.manualActive) + len(c.manualQueued)
+	if total == 0 {
+		return nil
+	}
+	out := make(map[int64]string, total)
+	for subID := range c.manualQueued {
+		out[subID] = SubscribeSearchStatusQueued
+	}
+	for subID := range c.manualActive {
+		out[subID] = SubscribeSearchStatusRunning
+	}
+	for subID := range c.inFlightSearch {
+		out[subID] = SubscribeSearchStatusRunning
+	}
+	return out
+}
+
+// CloseContext 优雅停止后台手动搜索工作池，并在 ctx 截止时间内等待在途任务退出。
+func (c *SubscribeChain) CloseContext(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.searchMu.Lock()
+	afterStop := c.manualAfterStop
+	c.manualAfterStop = nil
+	if !c.manualClosed {
+		c.manualClosed = true
+		clear(c.manualQueue)
+		c.manualQueue = nil
+		clear(c.manualQueued)
+		if c.manualCancel != nil {
+			c.manualCancel()
+		}
+		if c.manualCond != nil {
+			c.manualCond.Broadcast()
+		}
+	}
+	started := c.manualStarted
+	c.searchMu.Unlock()
+
+	if afterStop != nil {
+		afterStop()
+	}
+	if !started {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		c.manualWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close 优雅停止后台手动搜索工作池并等待在途任务退出。
+func (c *SubscribeChain) Close() {
+	_ = c.CloseContext(context.Background())
 }
 
 // acquireSearchSlot 轻量级同订阅搜索防重协调器（替代跨网络 IO 长持 SubLock）：
@@ -1946,15 +2253,11 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			SkipReason: "订阅已完成首搜或非新建态，跳过重复新增搜索",
 		}, nil
 	}
-	if trigger != "manual" && (sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending) {
+	if !isExplicitManualSubscribeTrigger(trigger) && (sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending) {
 		if c.deps.Logger != nil {
 			attrs := []any{"sub_id", sub.ID, "name", sub.Name, "state", sub.State, "trigger", trigger}
 			msg := fmt.Sprintf("订阅[%s]处于暂停或待定态（state=%s），跳过搜索", sub.Name, sub.State)
-			if isExplicitManualSubscribeTrigger(trigger) {
-				c.deps.Logger.InfoContext(ctx, msg, attrs...)
-			} else {
-				c.deps.Logger.DebugContext(ctx, msg, attrs...)
-			}
+			c.deps.Logger.DebugContext(ctx, msg, attrs...)
 		}
 		return &DecisionRoundSummary{
 			Trigger:    trigger,
@@ -2132,6 +2435,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			FilterProfileNames: sub.FilterGroups,
 			DisableFilter:      isMultiVersion, // 多版本订阅由各版本规则独立执行 L1-L3 过滤
 			SearchIMDBID:       sub.SearchIMDBID,
+			BypassCache:        strings.EqualFold(strings.TrimSpace(trigger), "force"),
 			Media:              searchMedia,
 		}
 		candidates, err = c.deps.SearchChain.SearchStream(ctx, searchParams, nil)

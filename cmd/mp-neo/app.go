@@ -710,6 +710,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
 	api.BindPluginLibraryChecker(pluginCaps, libraryChecker)
+	// 手动搜索后台池随整进程存活，由 ShutdownStepsFor.StopScheduler 优雅停机关闭；严禁绑定短超时启动 startupCtx
+	subChain.StartManualSearchWorkers(context.Background(), chain.DefaultManualSearchWorkers)
 	subUnbind := subChain.BindEvents(bus)
 
 	// 15. 初始化工作流 DAG 执行器、Simulate 沙盒与 11 项内置防重入调度器
@@ -1063,10 +1065,30 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			return err2
 		},
 		StopScheduler: func(ctx context.Context) error {
+			var (
+				wg       sync.WaitGroup
+				schedErr error
+				subErr   error
+			)
 			if a.Scheduler != nil {
-				return a.Scheduler.Stop(ctx)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					schedErr = a.Scheduler.Stop(ctx)
+				}()
 			}
-			return nil
+			if a.SubscribeChain != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					subErr = a.SubscribeChain.CloseContext(ctx)
+				}()
+			}
+			wg.Wait()
+			if schedErr != nil {
+				return schedErr
+			}
+			return subErr
 		},
 		Save115Resume: func(ctx context.Context) error {
 			if a.TransferChain != nil {

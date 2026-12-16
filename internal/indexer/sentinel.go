@@ -292,39 +292,119 @@ func (s *SiteHealthSentinel) ResetAll() int {
 // CheckRateLimit 检查站点滑动窗口流控（limitInterval 秒内最多 limitCount 次，每次至少间隔 limitSeconds 秒）。
 // 返回 limited=true 表示应限流跳过。
 func (s *SiteHealthSentinel) CheckRateLimit(domainRaw string, limitInterval, limitCount, limitSeconds int) (bool, string) {
-	if limitInterval <= 0 && limitCount <= 0 && limitSeconds <= 0 {
+	return s.WaitRateLimit(context.Background(), domainRaw, limitInterval, limitCount, limitSeconds, 0)
+}
+
+// WaitRateLimit 检查站点滑动窗口流控并在短窗口内平滑等待退避：
+// - 若立即可放行：记录本次时间戳并返回 limited=false；
+// - 若距下次放行时间 <= maxWait 且不超出 ctx 截止时间：在锁外按 ctx 可取消地等待后再重判；
+// - 若需等待时间超过 maxWait 或 ctx 被取消：立即返回 limited=true 及原因，避免长阻塞。
+func (s *SiteHealthSentinel) WaitRateLimit(
+	ctx context.Context,
+	domainRaw string,
+	limitInterval, limitCount, limitSeconds int,
+	maxWait time.Duration,
+) (bool, string) {
+	hasWindow := limitInterval > 0 && limitCount > 0
+	hasInterval := limitSeconds > 0
+	if !hasWindow && !hasInterval {
 		return false, ""
 	}
 	norm := NormalizeDomain(domainRaw)
 	if norm == "" {
 		return false, ""
 	}
-	now := s.nowFunc()
-
-	s.rateMu.Lock()
-	defer s.rateMu.Unlock()
-
-	logs := s.rateLogs[norm]
-	if limitSeconds > 0 && len(logs) > 0 {
-		last := logs[len(logs)-1]
-		if now.Sub(last) < time.Duration(limitSeconds)*time.Second {
-			return true, "触发站点最小请求间隔流控"
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if limitInterval > 0 && limitCount > 0 {
-		cutoff := now.Add(-time.Duration(limitInterval) * time.Second)
-		kept := logs[:0]
-		for _, ts := range logs {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
+
+	var startWall time.Time
+	for {
+		if ctx.Err() != nil {
+			return true, "context_cancelled"
+		}
+
+		s.rateMu.Lock()
+		now := s.nowFunc()
+		if startWall.IsZero() {
+			startWall = now
+		}
+		logs := s.rateLogs[norm]
+		if hasWindow {
+			cutoff := now.Add(-time.Duration(limitInterval) * time.Second)
+			kept := logs[:0]
+			for _, ts := range logs {
+				if ts.After(cutoff) {
+					kept = append(kept, ts)
+				}
+			}
+			logs = kept
+		} else if hasInterval && len(logs) > 1 {
+			// 仅配置最小间隔时原地保留最近一条，避免切片容量收缩触发反复堆分配
+			logs[0] = logs[len(logs)-1]
+			logs = logs[:1]
+		}
+
+		var wait time.Duration
+		limReason := ""
+		if hasInterval && len(logs) > 0 {
+			nextAllowed := logs[len(logs)-1].Add(time.Duration(limitSeconds) * time.Second)
+			if nextAllowed.After(now) {
+				wait = nextAllowed.Sub(now)
+				limReason = "触发站点最小请求间隔流控"
 			}
 		}
-		logs = kept
-		if len(logs) >= limitCount {
-			s.rateLogs[norm] = logs
-			return true, "触发站点时间窗口次数流控"
+		if hasWindow && len(logs) >= limitCount {
+			oldestActive := logs[len(logs)-limitCount]
+			nextAllowed := oldestActive.Add(time.Duration(limitInterval) * time.Second)
+			if nextAllowed.After(now) {
+				if w := nextAllowed.Sub(now); w > wait {
+					wait = w
+					limReason = "触发站点时间窗口次数流控"
+				}
+			}
+		}
+
+		if wait <= 0 {
+			if ctx.Err() != nil {
+				s.rateLogs[norm] = logs
+				s.rateMu.Unlock()
+				return true, "context_cancelled"
+			}
+			if !hasWindow && hasInterval {
+				s.rateLogs[norm] = append(logs[:0], now)
+			} else {
+				s.rateLogs[norm] = append(logs, now)
+			}
+			s.rateMu.Unlock()
+			return false, ""
+		}
+
+		s.rateLogs[norm] = logs
+		s.rateMu.Unlock()
+
+		if maxWait <= 0 {
+			return true, limReason
+		}
+		remaining := maxWait - now.Sub(startWall)
+		if remaining <= 0 || wait > remaining {
+			return true, limReason
+		}
+		if dl, hasDL := ctx.Deadline(); hasDL && !now.Add(wait).Before(dl) {
+			return true, limReason
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return true, "context_cancelled"
 		}
 	}
-	s.rateLogs[norm] = append(logs, now)
-	return false, ""
 }

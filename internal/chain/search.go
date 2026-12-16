@@ -25,8 +25,9 @@ type SearchChainParams struct {
 	DisableFilter      bool
 	PreserveOrder      bool
 	MaxPagesPerSite   int
-	MaxConcurrency    int
-	SearchIMDBID      bool
+	MaxConcurrency     int
+	SearchIMDBID       bool
+	BypassCache        bool
 }
 
 // SearchChain 编排多站并发 SSE 聚合搜索、关键词构造与 L1-L3 规则打分账单输出。
@@ -120,6 +121,7 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		FilterProfileNames: params.FilterProfileNames,
 		DisableFilter:      params.DisableFilter,
 		PreserveOrder:      params.PreserveOrder,
+		BypassCache:        params.BypassCache,
 		RequireSeason:     params.Season,
 		RequireEpisode:    params.Episode,
 		ExpectedTMDBID:    expectedTMDB,

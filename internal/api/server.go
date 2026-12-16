@@ -129,7 +129,12 @@ type Dependencies struct {
 	OnRestart         func() error
 }
 
-// Server 封装 L4 HTTP 路由树、中间件链与最近搜索结果缓存。
+type userLastSearchEntry struct {
+	items     []indexer.SearchResultItem
+	updatedAt time.Time
+}
+
+// Server 封装 L4 HTTP 路由树、中间件链与按用户隔离的最近搜索结果缓存。
 type Server struct {
 	deps Dependencies
 	mux  *http.ServeMux
@@ -137,9 +142,8 @@ type Server struct {
 
 	tgMu sync.RWMutex
 
-	lastSearchMu sync.RWMutex
-	lastSearch   []indexer.SearchResultItem
-	lastSearchAt time.Time
+	lastSearchMu     sync.RWMutex
+	lastSearchByUser map[string]userLastSearchEntry
 
 	subCalMu        sync.RWMutex
 	subCalItems     []map[string]any

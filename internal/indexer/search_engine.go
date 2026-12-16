@@ -66,6 +66,8 @@ type SearchRequest struct {
 	FlushBatchSize     int           // 默认 48 条
 	SiteTimeout        time.Duration // 可选单站总预算超时（默认基于 site.Runtime.Timeout 自动推导）
 	TotalTimeout       time.Duration // 可选多站聚合总超时兜底（多站且 ctx 无 deadline 时默认 90s）
+	RateLimitMaxWait   time.Duration // 可选单站短流控最大等待退避时长（==0 默认 8s；显式负值禁用等待直接跳过）
+	BypassCache        bool          // 跳过 120s 搜索结果读缓存（强制重新搜索时设为 true，仍保留并发 singleflight 与写回最新缓存）
 	FilterProfileName  string
 	FilterProfileNames []string
 	MediaCategory      string
@@ -143,18 +145,25 @@ func (e *SearchEngine) acquireSiteSlot(ctx context.Context, domainKey string) (f
 
 // cachedSearchSite 对单站单关键词单页搜索提供 120s 短期内存缓存与并发 singleflight 合并（仅缓存成功结果，绝不缓存错误）。
 func (e *SearchEngine) cachedSearchSite(ctx context.Context, site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int) (SpiderResult, error) {
+	return e.cachedSearchSiteWithBypass(ctx, site, kw, mtype, category, page, false)
+}
+
+// cachedSearchSiteWithBypass 支持按需跳过 120s 读缓存直连实时站点，仍参与并发 singleflight 合并并在成功后刷新缓存。
+func (e *SearchEngine) cachedSearchSiteWithBypass(ctx context.Context, site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int, bypassCache bool) (SpiderResult, error) {
 	if e == nil || e.spiders == nil || site == nil {
 		return SpiderResult{}, fmt.Errorf("搜索蜘蛛未初始化")
 	}
 	cacheKey := fmt.Sprintf("%d|%s|%s|%s|%s|%d", site.Runtime.ID, strings.ToLower(site.Def.Domain), strings.ToLower(strings.TrimSpace(kw)), string(mtype), strings.TrimSpace(category), page)
 
-	now := time.Now()
-	e.cacheMu.RLock()
-	if ent, ok := e.searchCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+	if !bypassCache {
+		now := time.Now()
+		e.cacheMu.RLock()
+		if ent, ok := e.searchCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+			e.cacheMu.RUnlock()
+			return ent.res, nil
+		}
 		e.cacheMu.RUnlock()
-		return ent.res, nil
 	}
-	e.cacheMu.RUnlock()
 
 	e.flightMu.Lock()
 	if e.flights == nil {
@@ -662,28 +671,6 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 		siteName: siteName,
 		domain:   site.Def.Domain,
 	}
-	if e.sentinel != nil {
-		if open, _ := e.sentinel.IsCircuitOpen(site.Def.Domain, true); open {
-			out.skippedReason = "circuit_open"
-			out.elapsedMs = time.Since(siteStart).Milliseconds()
-			if e.logger != nil {
-				e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]处于熔断冷却期，跳过搜索", siteName),
-					"site", siteName, "domain", site.Def.Domain, "reason", "circuit_open")
-			}
-			return out
-		}
-		if limited, limReason := e.sentinel.CheckRateLimit(site.Def.Domain, site.Runtime.LimitInterval, site.Runtime.LimitCount, site.Runtime.LimitSeconds); limited {
-			e.sentinel.ReleaseHalfOpen(site.Def.Domain)
-			out.skippedReason = "rate_limited"
-			out.elapsedMs = time.Since(siteStart).Milliseconds()
-			if e.logger != nil {
-				e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]触发流控跳过搜索", siteName),
-					"site", siteName, "domain", site.Def.Domain, "reason", limReason)
-			}
-			return out
-		}
-	}
-
 	siteBudget := req.SiteTimeout
 	if siteBudget <= 0 {
 		perReq := siteRequestTimeout(site)
@@ -699,6 +686,52 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 	}
 	siteCtx, siteCancel := context.WithTimeout(ctx, siteBudget)
 	defer siteCancel()
+
+	if e.sentinel != nil {
+		if open, _ := e.sentinel.IsCircuitOpen(site.Def.Domain, true); open {
+			out.skippedReason = "circuit_open"
+			out.elapsedMs = time.Since(siteStart).Milliseconds()
+			if e.logger != nil {
+				e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]处于熔断冷却期，跳过搜索", siteName),
+					"site", siteName, "domain", site.Def.Domain, "reason", "circuit_open")
+			}
+			return out
+		}
+		rateMaxWait := req.RateLimitMaxWait
+		if rateMaxWait == 0 {
+			rateMaxWait = 8 * time.Second
+			if third := siteBudget / 3; third > 0 && third < rateMaxWait {
+				rateMaxWait = third
+			}
+		} else if rateMaxWait < 0 {
+			rateMaxWait = 0
+		}
+		// 结合外层总预算剩余时间预留至少 2s 给实际 HTTP 检索，防止等完流控却无剩余时间误触发熔断
+		if rateMaxWait > 0 {
+			if dl, hasDL := siteCtx.Deadline(); hasDL {
+				avail := time.Until(dl) - 2*time.Second
+				if avail <= 0 {
+					rateMaxWait = 0
+				} else if avail < rateMaxWait {
+					rateMaxWait = avail
+				}
+			}
+		}
+		if limited, limReason := e.sentinel.WaitRateLimit(siteCtx, site.Def.Domain, site.Runtime.LimitInterval, site.Runtime.LimitCount, site.Runtime.LimitSeconds, rateMaxWait); limited {
+			e.sentinel.ReleaseHalfOpen(site.Def.Domain)
+			if limReason == "context_cancelled" {
+				out.skippedReason = "cancelled"
+			} else {
+				out.skippedReason = "rate_limited"
+			}
+			out.elapsedMs = time.Since(siteStart).Milliseconds()
+			if e.logger != nil {
+				e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]触发流控跳过搜索", siteName),
+					"site", siteName, "domain", site.Def.Domain, "reason", limReason)
+			}
+			return out
+		}
+	}
 
 	var collected []SearchResultItem
 	anySuccess := false
@@ -718,7 +751,7 @@ kwLoop:
 			if siteCtx.Err() != nil {
 				break kwLoop
 			}
-			res, err := e.cachedSearchSite(siteCtx, site, kw, req.MediaType, req.Category, page)
+			res, err := e.cachedSearchSiteWithBypass(siteCtx, site, kw, req.MediaType, req.Category, page, req.BypassCache)
 			if err != nil {
 				out.errMsg = err.Error()
 				out.authFailed = res.AuthFailed
@@ -813,6 +846,9 @@ kwLoop:
 
 	if anySuccess && e.sentinel != nil {
 		e.sentinel.RecordSuccess(site.Def.Domain)
+	} else if !anySuccess && out.errMsg == "" && e.sentinel != nil {
+		// 未实际发出或完成站点请求（如 ctx 刚好过期或英文站跳过了全部中文关键词）时释放半开试探占位
+		e.sentinel.ReleaseHalfOpen(site.Def.Domain)
 	}
 	out.items = collected
 	out.elapsedMs = time.Since(siteStart).Milliseconds()
