@@ -378,6 +378,102 @@ func (d *DB) ListSiteStatistics(ctx context.Context) ([]SiteStatisticRow, error)
 	return out, rows.Err()
 }
 
+// RecordSiteStatistic 记录一次站点访问/测活结果并持久化到 sitestatistic 表，
+// 兼容 SQLite 与 PostgreSQL 且不依赖 domain 唯一索引（一并归一更新历史可能存在的同域名重复行）。
+func (d *DB) RecordSiteStatistic(ctx context.Context, domainRaw string, ok bool, elapsedSec int, errNote string) error {
+	if d == nil {
+		return nil
+	}
+	dom := strings.ToLower(strings.TrimSpace(domainRaw))
+	if dom == "" {
+		return nil
+	}
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	lstState := 0
+	if !ok {
+		lstState = 1
+	}
+	var existingID int64
+	err := d.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		succ, fail := 0, 0
+		if ok {
+			succ = 1
+		} else {
+			fail = 1
+		}
+		sec := elapsedSec
+		if sec < 0 {
+			sec = 0
+		}
+		var noteVal any
+		if !ok && strings.TrimSpace(errNote) != "" {
+			noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
+		}
+		_, err = d.Exec(ctx,
+			`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			dom, succ, fail, sec, lstState, nowStr, noteVal,
+		)
+		return err
+	}
+
+	if ok {
+		if elapsedSec > 0 {
+			_, err = d.Exec(ctx,
+				`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, seconds = ?, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
+				elapsedSec, nowStr, dom,
+			)
+		} else {
+			_, err = d.Exec(ctx,
+				`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
+				nowStr, dom,
+			)
+		}
+		return err
+	}
+
+	var noteVal any
+	if strings.TrimSpace(errNote) != "" {
+		noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
+	}
+	if elapsedSec > 0 {
+		_, err = d.Exec(ctx,
+			`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, seconds = ?, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+			elapsedSec, nowStr, noteVal, dom,
+		)
+	} else {
+		_, err = d.Exec(ctx,
+			`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+			nowStr, noteVal, dom,
+		)
+	}
+	return err
+}
+
+// ResetSiteStatisticState 将指定站点（或全部站点）的 sitestatistic 异常状态归零，供手动解除熔断后即时恢复正常视图。
+func (d *DB) ResetSiteStatisticState(ctx context.Context, domainRaw string) error {
+	if d == nil {
+		return nil
+	}
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	dom := strings.ToLower(strings.TrimSpace(domainRaw))
+	if dom != "" {
+		_, err := d.Exec(ctx,
+			`UPDATE sitestatistic SET lst_state = 0, fail = CASE WHEN COALESCE(success,0) = 0 THEN 0 ELSE COALESCE(fail,0) END, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
+			nowStr, dom,
+		)
+		return err
+	}
+	_, err := d.Exec(ctx,
+		`UPDATE sitestatistic SET lst_state = 0, fail = CASE WHEN COALESCE(success,0) = 0 THEN 0 ELSE COALESCE(fail,0) END, lst_mod_date = ?, note = NULL WHERE lst_state != 0 OR (COALESCE(success,0) = 0 AND COALESCE(fail,0) > 0)`,
+		nowStr,
+	)
+	return err
+}
+
 // SiteUserDataRow 对应 siteuserdata 表（API 层自动将 seeding_info 投影为二维数组 [[seeders, size], ...]）。
 type SiteUserDataRow struct {
 	ID                    int64   `json:"id"`

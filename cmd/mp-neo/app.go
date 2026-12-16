@@ -230,6 +230,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	siteSentinel := indexer.NewSiteHealthSentinel(bus)
 	siteSentinel.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	siteSentinel.SetPersistHook(func(dom string, ok bool, errMsg string) {
+		pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = database.RecordSiteStatistic(pCtx, dom, ok, 0, errMsg)
+	})
 	spiderReg := indexer.NewSpiderRegistry(nil, nil)
 	userDataEng := indexer.NewUserDataEngine(nil)
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)

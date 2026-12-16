@@ -989,7 +989,30 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 		Timeout: site.Timeout, IsActive: site.IsActive,
 	})
 	elapsedMs := time.Since(start).Milliseconds()
+	elapsedSec := int((elapsedMs + 500) / 1000)
+	if elapsedSec < 1 {
+		elapsedSec = 1
+	}
+	statDomain := strings.ToLower(strings.TrimSpace(site.Domain))
+	normDomain := indexer.NormalizeDomain(firstNonEmptyStr(site.Domain, site.URL))
+	if statDomain == "" {
+		statDomain = normDomain
+	}
 	if ok {
+		if s.deps.DB != nil && statDomain != "" {
+			_ = s.deps.DB.RecordSiteStatistic(r.Context(), statDomain, true, elapsedSec, "")
+			if normDomain != "" && normDomain != statDomain {
+				_ = s.deps.DB.RecordSiteStatistic(r.Context(), normDomain, true, elapsedSec, "")
+			}
+		}
+		if s.deps.SiteSentinel != nil {
+			if statDomain != "" {
+				s.deps.SiteSentinel.ClearState(statDomain)
+			}
+			if normDomain != "" && normDomain != statDomain {
+				s.deps.SiteSentinel.ClearState(normDomain)
+			}
+		}
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "手动测活站点连接正常",
 				"site_id", site.ID,
@@ -1001,6 +1024,9 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点连接正常"})
 		return
+	}
+	if s.deps.DB != nil && statDomain != "" {
+		_ = s.deps.DB.RecordSiteStatistic(r.Context(), statDomain, false, elapsedSec, "站点测活失败或凭证已失效")
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "手动测活站点失败或凭证已失效",
@@ -1014,32 +1040,126 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "站点测活失败或凭证已失效"})
 }
 
+type siteStatisticAPIItem struct {
+	db.SiteStatisticRow
+	ConsecutiveFails int        `json:"consecutive_fails,omitempty"`
+	CircuitOpen      bool       `json:"circuit_open,omitempty"`
+	CircuitUntil     *time.Time `json:"circuit_until,omitempty"`
+	LastError        string     `json:"last_error,omitempty"`
+}
+
 func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 	list, err := s.deps.DB.ListSiteStatistics(r.Context())
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询站点统计失败")
 		return
 	}
-	// 默认仅保留当前仍存在于站点列表中的统计记录，避免早已删除的历史僵尸站点在仪表盘常驻「站点异常」红灯
-	if !parseBoolParam(r.URL.Query().Get("include_orphans")) {
+	includeOrphans := parseBoolParam(r.URL.Query().Get("include_orphans"))
+	activeDomains := make(map[string]string)
+	if !includeOrphans {
 		if sites, sErr := s.deps.DB.ListSites(r.Context()); sErr == nil {
-			activeDomains := make(map[string]struct{}, len(sites))
 			for _, st := range sites {
 				dom := strings.ToLower(strings.TrimSpace(st.Domain))
 				if dom != "" {
-					activeDomains[dom] = struct{}{}
+					activeDomains[dom] = dom
+				}
+				if norm := indexer.NormalizeDomain(firstNonEmptyStr(st.Domain, st.URL)); norm != "" {
+					if _, exists := activeDomains[norm]; !exists {
+						activeDomains[norm] = firstNonEmptyStr(dom, norm)
+					}
 				}
 			}
-			filtered := make([]db.SiteStatisticRow, 0, len(list))
-			for _, row := range list {
-				if _, ok := activeDomains[strings.ToLower(strings.TrimSpace(row.Domain))]; ok {
-					filtered = append(filtered, row)
-				}
-			}
-			list = filtered
 		}
 	}
-	writeJSON(w, http.StatusOK, list)
+
+	var sentinelSnap map[string]indexer.SentinelStatus
+	if s.deps.SiteSentinel != nil {
+		sentinelSnap = s.deps.SiteSentinel.Snapshot()
+	}
+
+	// 合并数据库统计与内存 Sentinel 熔断状态（同域名取最新记录，防止历史重复行残留红灯）
+	byDomain := make(map[string]siteStatisticAPIItem, len(list))
+	order := make([]string, 0, len(list))
+	for _, row := range list {
+		rawDom := strings.ToLower(strings.TrimSpace(row.Domain))
+		if rawDom == "" {
+			continue
+		}
+		if !includeOrphans && len(activeDomains) > 0 {
+			if _, ok := activeDomains[rawDom]; !ok {
+				continue
+			}
+		}
+		item := siteStatisticAPIItem{SiteStatisticRow: row}
+		if noteMap, ok := row.Note.(map[string]any); ok {
+			if le, ok := noteMap["last_error"].(string); ok && strings.TrimSpace(le) != "" {
+				item.LastError = strings.TrimSpace(le)
+			}
+		}
+		if sentinelSnap != nil {
+			if st, ok := sentinelSnap[rawDom]; ok {
+				item.ConsecutiveFails = st.ConsecutiveFails
+				item.CircuitOpen = st.CircuitOpen
+				item.CircuitUntil = st.CircuitUntil
+				if st.LastError != "" {
+					item.LastError = st.LastError
+				}
+			} else if norm := indexer.NormalizeDomain(rawDom); norm != "" {
+				if st, ok := sentinelSnap[norm]; ok {
+					item.ConsecutiveFails = st.ConsecutiveFails
+					item.CircuitOpen = st.CircuitOpen
+					item.CircuitUntil = st.CircuitUntil
+					if st.LastError != "" {
+						item.LastError = st.LastError
+					}
+				}
+			}
+		}
+		if _, exists := byDomain[rawDom]; !exists {
+			order = append(order, rawDom)
+		}
+		byDomain[rawDom] = item
+	}
+
+	// 补齐仅在运行期 Sentinel 发生异常/熔断、尚无 sitestatistic 行的新站点
+	for norm, st := range sentinelSnap {
+		if st.ConsecutiveFails <= 0 && !st.CircuitOpen {
+			continue
+		}
+		targetDom := norm
+		if !includeOrphans && len(activeDomains) > 0 {
+			mapped, ok := activeDomains[norm]
+			if !ok {
+				continue
+			}
+			targetDom = mapped
+		}
+		if _, exists := byDomain[targetDom]; exists {
+			continue
+		}
+		lstState := 0
+		if st.CircuitOpen || st.ConsecutiveFails > 0 {
+			lstState = 1
+		}
+		byDomain[targetDom] = siteStatisticAPIItem{
+			SiteStatisticRow: db.SiteStatisticRow{
+				Domain:   targetDom,
+				Fail:     st.ConsecutiveFails,
+				LstState: lstState,
+			},
+			ConsecutiveFails: st.ConsecutiveFails,
+			CircuitOpen:      st.CircuitOpen,
+			CircuitUntil:     st.CircuitUntil,
+			LastError:        st.LastError,
+		}
+		order = append(order, targetDom)
+	}
+
+	out := make([]siteStatisticAPIItem, 0, len(order))
+	for _, dom := range order {
+		out = append(out, byDomain[dom])
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleSiteUserDataLatest(w http.ResponseWriter, r *http.Request) {
@@ -1447,10 +1567,13 @@ func (s *Server) handleSiteCircuitReset(w http.ResponseWriter, r *http.Request) 
 	}
 	if s.deps.SiteSentinel != nil {
 		if targetDomain != "" {
-			s.deps.SiteSentinel.RecordSuccess(targetDomain)
+			s.deps.SiteSentinel.ClearState(targetDomain)
 		} else {
 			s.deps.SiteSentinel.ResetAll()
 		}
+	}
+	if s.deps.DB != nil {
+		_ = s.deps.DB.ResetSiteStatisticState(r.Context(), targetDomain)
 	}
 	if s.deps.Logs != nil {
 		siteLabel := targetDomain

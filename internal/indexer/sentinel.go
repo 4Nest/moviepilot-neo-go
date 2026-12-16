@@ -47,6 +47,7 @@ type SiteHealthSentinel struct {
 	nowFunc         func() time.Time
 	events          domain.EventPublisher
 	logger          *slog.Logger
+	persistHook     func(domain string, ok bool, errMsg string)
 	states          map[string]*siteHealthState
 
 	// 单站滑动窗口限流记录: domain -> 请求时间戳列表
@@ -93,8 +94,17 @@ func (s *SiteHealthSentinel) SetLogger(l *slog.Logger) {
 	}
 }
 
-// RecordSuccess 清除站点全部异常与熔断状态。
-func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
+// SetPersistHook 注册可选的统计持久化回调，在 RecordSuccess / RecordFailure 时将结果同步写入 sitestatistic。
+func (s *SiteHealthSentinel) SetPersistHook(fn func(domain string, ok bool, errMsg string)) {
+	if s != nil {
+		s.mu.Lock()
+		s.persistHook = fn
+		s.mu.Unlock()
+	}
+}
+
+// ClearState 仅清除内存中的异常与熔断状态（不触发统计持久化回调，供已自行写入统计的调用方使用）。
+func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 	norm := NormalizeDomain(domainRaw)
 	if norm == "" {
 		return
@@ -107,6 +117,27 @@ func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	s.mu.Unlock()
 	if hadTripped && logger != nil {
 		logger.Info(fmt.Sprintf("站点[%s]恢复健康，已解除熔断", norm), "site", norm, "reason", "recovered")
+	}
+}
+
+// RecordSuccess 清除站点全部异常与熔断状态，并同步持久化成功状态。
+func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
+	norm := NormalizeDomain(domainRaw)
+	if norm == "" {
+		return
+	}
+	s.mu.Lock()
+	prev := s.states[norm]
+	hadTripped := prev != nil && (prev.circuitUntil != nil || prev.alerted)
+	logger := s.logger
+	hook := s.persistHook
+	delete(s.states, norm)
+	s.mu.Unlock()
+	if hadTripped && logger != nil {
+		logger.Info(fmt.Sprintf("站点[%s]恢复健康，已解除熔断", norm), "site", norm, "reason", "recovered")
+	}
+	if hook != nil {
+		hook(norm, true, "")
 	}
 }
 
@@ -154,7 +185,12 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 	fails := st.consecutiveFails
 	cooldownMin := int(s.cooldown.Minutes())
 	logger := s.logger
+	hook := s.persistHook
 	s.mu.Unlock()
+
+	if hook != nil {
+		hook(norm, false, reason)
+	}
 
 	if alertDue && logger != nil {
 		logger.WarnContext(ctx, fmt.Sprintf("站点[%s]触发健康熔断（冷却 %d 分钟）", norm, cooldownMin),
@@ -276,6 +312,36 @@ func (s *SiteHealthSentinel) GetStatus(domainRaw string) SentinelStatus {
 	if open && st.circuitUntil != nil {
 		cp := *st.circuitUntil
 		out.CircuitUntil = &cp
+	}
+	return out
+}
+
+// Snapshot 返回当前所有存在失败或熔断记录的站点状态快照（按规范化域名索引）。
+func (s *SiteHealthSentinel) Snapshot() map[string]SentinelStatus {
+	if s == nil {
+		return nil
+	}
+	now := s.nowFunc()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]SentinelStatus, len(s.states))
+	for norm, st := range s.states {
+		if st == nil {
+			continue
+		}
+		open := s.enabled && st.circuitUntil != nil && now.Before(*st.circuitUntil)
+		item := SentinelStatus{
+			Domain:           norm,
+			ConsecutiveFails: st.consecutiveFails,
+			CircuitOpen:      open,
+			LastError:        st.lastError,
+			AuthFailed:       st.authFailed,
+		}
+		if open && st.circuitUntil != nil {
+			cp := *st.circuitUntil
+			item.CircuitUntil = &cp
+		}
+		out[norm] = item
 	}
 	return out
 }
