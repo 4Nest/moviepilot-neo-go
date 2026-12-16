@@ -381,3 +381,95 @@ func TestParseRSSStreamWithURL_MissingPromoDefaultsToUnknown(t *testing.T) {
 			items[3].Freeleech, items[3].DownloadVolumeFactor, items[3].UploadVolumeFactor)
 	}
 }
+
+func TestParseRSSStreamWithURL_TorznabPrecedenceAndEdgeFactors(t *testing.T) {
+	const feed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>[Free] Free.Eternal.Summer.S02E01.1080p.BluRay-Group</title>
+      <link>https://example.org/download.php?id=201</link>
+      <enclosure url="https://example.org/download.php?id=201" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="1" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+    <item>
+      <title>[免费] Movie.With.Only.UploadBonus.2024.2160p-Group</title>
+      <link>https://example.org/download.php?id=202</link>
+      <enclosure url="https://example.org/download.php?id=202" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="uploadvolumefactor" value="2" />
+    </item>
+    <item>
+      <title>Movie.2X30.2024.2160p-Group</title>
+      <link>https://example.org/download.php?id=203</link>
+      <enclosure url="https://example.org/download.php?id=203" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="uploadvolumefactor" value="2" />
+      <torznab:attr name="downloadvolumefactor" value="0.3" />
+    </item>
+    <item>
+      <title>Movie.Fractional.2024.2160p-Group</title>
+      <link>https://example.org/download.php?id=204</link>
+      <enclosure url="https://example.org/download.php?id=204" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="0.75" />
+    </item>
+    <item>
+      <title>Movie.InvalidFactors.2024.2160p-Group</title>
+      <link>https://example.org/download.php?id=205</link>
+      <enclosure url="https://example.org/download.php?id=205" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="-1" />
+      <torznab:attr name="uploadvolumefactor" value="NaN" />
+    </item>
+    <item>
+      <title>Movie.InfFactor.2024.2160p-Group</title>
+      <link>https://example.org/download.php?id=206</link>
+      <enclosure url="https://example.org/download.php?id=206" length="1024" type="application/x-bittorrent" />
+      <torznab:attr name="downloadvolumefactor" value="-Inf" />
+      <torznab:attr name="uploadvolumefactor" value="+Inf" />
+    </item>
+  </channel>
+</rss>`
+
+	site := &ResolvedSite{
+		Def:     SiteDefinition{Name: "ExamplePT", Domain: "example.org"},
+		Runtime: RuntimeSiteConfig{ID: 7, Name: "ExamplePT", Domain: "example.org"},
+	}
+	items, err := ParseRSSStreamWithURL(strings.NewReader(feed), site, "https://example.org/rss.xml")
+	if err != nil {
+		t.Fatalf("ParseRSSStreamWithURL failed: %v", err)
+	}
+	if len(items) != 6 {
+		t.Fatalf("expected 6 items, got %d", len(items))
+	}
+
+	// 1. 显式 Torznab dl=1 不得被标题 [Free] 覆写为免费
+	if items[0].Freeleech != "普通" || items[0].DownloadVolumeFactor != 1.0 {
+		t.Errorf("item[0] explicit torznab dl=1 must not be overwritten by [Free]: freeleech=%q dl=%v",
+			items[0].Freeleech, items[0].DownloadVolumeFactor)
+	}
+
+	// 2. 仅有 Torznab ul=2 且无 dl 时，标题 [免费] 应合并为 2X免费
+	if items[1].Freeleech != "2X免费" || items[1].DownloadVolumeFactor != 0 || items[1].UploadVolumeFactor != 2.0 {
+		t.Errorf("item[1] ul=2 + title [免费] should combine to 2X免费: freeleech=%q dl=%v ul=%v",
+			items[1].Freeleech, items[1].DownloadVolumeFactor, items[1].UploadVolumeFactor)
+	}
+
+	// 3. ul=2 先于 dl=0.3 到达 -> 2X 30%
+	if items[2].Freeleech != "2X 30%" || items[2].DownloadVolumeFactor != 0.3 || items[2].UploadVolumeFactor != 2.0 {
+		t.Errorf("item[2] ul=2 + dl=0.3 should produce 2X 30%%: freeleech=%q dl=%v ul=%v",
+			items[2].Freeleech, items[2].DownloadVolumeFactor, items[2].UploadVolumeFactor)
+	}
+
+	// 4. 非标准折扣 dl=0.75 -> 75%
+	if items[3].Freeleech != "75%" || items[3].DownloadVolumeFactor != 0.75 {
+		t.Errorf("item[3] dl=0.75 should produce 75%%: freeleech=%q dl=%v",
+			items[3].Freeleech, items[3].DownloadVolumeFactor)
+	}
+
+	// 5 & 6. 负数 / NaN / ±Inf 必须被拒绝，保持保守默认 1.0/1.0 与 未知
+	for _, idx := range []int{4, 5} {
+		if items[idx].Freeleech != "未知" || items[idx].DownloadVolumeFactor != 1.0 || items[idx].UploadVolumeFactor != 1.0 {
+			t.Errorf("item[%d] invalid factors must be ignored: freeleech=%q dl=%v ul=%v",
+				idx, items[idx].Freeleech, items[idx].DownloadVolumeFactor, items[idx].UploadVolumeFactor)
+		}
+	}
+}

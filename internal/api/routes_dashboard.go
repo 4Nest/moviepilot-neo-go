@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -117,37 +115,38 @@ type fsUsageSample struct {
 	avail uint64
 }
 
-// statFSUsage 采集单个本地路径所属文件系统的容量与去重标识。
-// 优先采用非零 FSID（在 Linux/Btrfs 下可将同池多子卷归并为同一物理池避免重复叠加），
-// FSID 为全零的虚拟文件系统（如 FUSE / overlayfs）则回退至 st_dev。
-func statFSUsage(path string) (fsUsageSample, bool) {
-	var statT syscall.Stat_t
-	if err := syscall.Stat(path, &statT); err != nil {
-		return fsUsageSample{}, false
+// linuxDevMajorMinor 按 Linux gnu_dev_major / gnu_dev_minor 位布局解包设备号，供 mountinfo 匹配复用。
+func linuxDevMajorMinor(dev uint64) (major uint64, minor uint64) {
+	major = ((dev >> 8) & 0xfff) | ((dev >> 32) & ^uint64(0xfff))
+	minor = (dev & 0xff) | ((dev >> 12) & ^uint64(0xff))
+	return major, minor
+}
+
+// parseMountinfoSourceForDev 解析 Linux /proc/self/mountinfo，按 major:minor 匹配对应的文件系统类型与挂载源。
+func parseMountinfoSourceForDev(content string, targetMajor, targetMinor uint64) (fsType, source string, ok bool) {
+	wantDev := strconv.FormatUint(targetMajor, 10) + ":" + strconv.FormatUint(targetMinor, 10)
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 9 || fields[2] != wantDev {
+			continue
+		}
+		sepIdx := -1
+		for i := 6; i < len(fields); i++ {
+			if fields[i] == "-" {
+				sepIdx = i
+				break
+			}
+		}
+		if sepIdx < 0 || sepIdx+2 >= len(fields) {
+			continue
+		}
+		return fields[sepIdx+1], fields[sepIdx+2], true
 	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return fsUsageSample{}, false
-	}
-	bsize := uint64(st.Bsize)
-	total := st.Blocks * bsize
-	avail := st.Bavail * bsize
-	used := uint64(0)
-	if total >= avail {
-		used = total - avail
-	}
-	fsKey := ""
-	if rawFsid := fmt.Sprintf("%v", st.Fsid); rawFsid != "" && rawFsid != "{[0 0]}" {
-		fsKey = "fsid:" + rawFsid
-	} else {
-		fsKey = "dev:" + strconv.FormatUint(uint64(statT.Dev), 10)
-	}
-	return fsUsageSample{
-		fsKey: fsKey,
-		total: total,
-		used:  used,
-		avail: avail,
-	}, true
+	return "", "", false
 }
 
 func collectLocalDirectoryPaths(rawDirs []map[string]any) []string {
@@ -163,6 +162,9 @@ func collectLocalDirectoryPaths(rawDirs []map[string]any) []string {
 			return
 		}
 		clean := filepath.Clean(p)
+		if !filepath.IsAbs(clean) {
+			return
+		}
 		if _, dup := seen[clean]; dup {
 			return
 		}
@@ -173,8 +175,35 @@ func collectLocalDirectoryPaths(rawDirs []map[string]any) []string {
 		if item == nil {
 			continue
 		}
-		addLocal(stringVal(item, "storage", "local"), stringVal(item, "download_path", ""))
-		addLocal(stringVal(item, "library_storage", "local"), stringVal(item, "library_path", ""))
+		if en, exists := item["enabled"]; exists {
+			if b, ok := en.(bool); ok && !b {
+				continue
+			}
+		}
+		dlStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(item, "storage", "download_storage")))
+		if dlStorage == "" {
+			dlStorage = "local"
+		}
+		libStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(item, "library_storage", "dir_dest_storage")))
+		if libStorage == "" {
+			// 与目录配置规范对齐：未填 library_storage 时继承 storage（避免将云盘规则的默认 /media 误判为本地盘）
+			libStorage = dlStorage
+		}
+		dlPath := firstNonEmptyMapStr(item, "download_path", "dir_src_path")
+		libPath := firstNonEmptyMapStr(item, "library_path", "dir_dest_path")
+
+		addLocal(dlStorage, dlPath)
+
+		// monitor_type 显式为空字符串（"不整理"）时前端会隐藏目标目录栏，跳过残留默认 library_path
+		skipLibrary := false
+		if rawMon, exists := item["monitor_type"]; exists {
+			if monStr, ok := rawMon.(string); ok && strings.TrimSpace(monStr) == "" {
+				skipLibrary = true
+			}
+		}
+		if !skipLibrary {
+			addLocal(libStorage, libPath)
+		}
 	}
 	return out
 }
@@ -186,8 +215,40 @@ func aggregateLocalDiskUsage(
 ) (total uint64, used uint64, avail uint64) {
 	seenFS := make(map[string]struct{}, len(paths))
 	matched := 0
+
+	var (
+		rootChecked bool
+		rootSample  fsUsageSample
+		hasRoot     bool
+	)
+	probeWithMountAncestor := func(p string) (fsUsageSample, bool) {
+		if sample, ok := probe(p); ok {
+			return sample, true
+		}
+		// 若配置的叶子目录尚未创建（如首次部署的 /media/movies），向上查找最近的已挂载非根祖先卷；
+		// 严格止步于 "/" 之前，且拒绝落回与 "/" 相同文件系统的祖先（避免未挂载目录或误填路径误算根分区）。
+		if !rootChecked {
+			rootSample, hasRoot = probe("/")
+			rootChecked = true
+		}
+		cur := p
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur || parent == "/" || parent == "." {
+				return fsUsageSample{}, false
+			}
+			if ps, pok := probe(parent); pok {
+				if hasRoot && rootSample.fsKey != "" && ps.fsKey == rootSample.fsKey {
+					return fsUsageSample{}, false
+				}
+				return ps, true
+			}
+			cur = parent
+		}
+	}
+
 	for _, p := range paths {
-		sample, ok := probe(p)
+		sample, ok := probeWithMountAncestor(p)
 		if !ok {
 			continue
 		}
@@ -210,15 +271,41 @@ func aggregateLocalDiskUsage(
 	return total, used, avail
 }
 
+func (s *Server) invalidateLocalStorageUsageCache() {
+	if s == nil {
+		return
+	}
+	s.localStorageMu.Lock()
+	s.localStorageExpiresAt = time.Time{}
+	s.localStorageMu.Unlock()
+}
+
 // resolveLocalStorageUsage 按目录设置（Directories）中已配置且存在的全部本地存储盘去重汇总容量，
-// 仅在未配置任何有效本地目录时回退至 ConfigDir / "/"。
+// 仅在未配置任何有效本地目录时回退至 ConfigDir / "/"；结果按实例短缓存 15s，修改 Directories 时即时失效。
 func (s *Server) resolveLocalStorageUsage(ctx context.Context) (total uint64, used uint64, avail uint64) {
+	now := time.Now()
+	s.localStorageMu.RLock()
+	if now.Before(s.localStorageExpiresAt) {
+		t, u, a := s.localStorageTotal, s.localStorageUsed, s.localStorageAvail
+		s.localStorageMu.RUnlock()
+		return t, u, a
+	}
+	s.localStorageMu.RUnlock()
+
 	var rawDirs []map[string]any
 	if s.deps.DB != nil {
 		rawDirs = s.loadConfigMapSlice(ctx, "Directories")
 	}
 	localPaths := collectLocalDirectoryPaths(rawDirs)
-	return aggregateLocalDiskUsage(localPaths, s.resolveLocalStorageUsagePath(), statFSUsage)
+	total, used, avail = aggregateLocalDiskUsage(localPaths, s.resolveLocalStorageUsagePath(), statFSUsage)
+
+	s.localStorageMu.Lock()
+	s.localStorageTotal = total
+	s.localStorageUsed = used
+	s.localStorageAvail = avail
+	s.localStorageExpiresAt = now.Add(15 * time.Second)
+	s.localStorageMu.Unlock()
+	return total, used, avail
 }
 
 func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) {
@@ -239,14 +326,6 @@ func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func diskUsageBytes(path string) (total uint64, used uint64) {
-	sample, ok := statFSUsage(path)
-	if !ok {
-		return 0, 0
-	}
-	return sample.total, sample.used
 }
 
 func (s *Server) handleDashboardSystem(w http.ResponseWriter, _ *http.Request) {

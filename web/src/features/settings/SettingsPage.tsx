@@ -1300,7 +1300,9 @@ export default function SettingsPage() {
     if (env.GITHUB_TOKEN !== undefined && env.GITHUB_TOKEN !== null) extraPatch.github_token = String(env.GITHUB_TOKEN)
     if (env.SEARCH_SOURCE !== undefined && env.SEARCH_SOURCE !== null) extraPatch.search_source = String(env.SEARCH_SOURCE)
     if (env.SCRAP_SOURCE !== undefined && env.SCRAP_SOURCE !== null) extraPatch.scrap_source = String(env.SCRAP_SOURCE)
-    if (env.SUBSCRIBE_MODE !== undefined && env.SUBSCRIBE_MODE !== null) extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE)
+    if (env.SUBSCRIBE_MODE !== undefined && env.SUBSCRIBE_MODE !== null) {
+      extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE).trim().toLowerCase() || 'rss'
+    }
     if (env.SUBSCRIBE_RSS_INTERVAL !== undefined && env.SUBSCRIBE_RSS_INTERVAL !== null && env.SUBSCRIBE_RSS_INTERVAL !== '') {
       extraPatch.subscribe_rss_interval = Number(env.SUBSCRIBE_RSS_INTERVAL)
     }
@@ -1585,6 +1587,9 @@ export default function SettingsPage() {
       }
       if (successMsg) toast.success(successMsg)
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      if (key === 'Directories') {
+        void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+      }
       return true
     } catch (err) {
       toast.error(err instanceof Error ? err.message : `保存 ${key} 失败`)
