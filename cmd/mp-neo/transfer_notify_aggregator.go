@@ -303,7 +303,9 @@ type aggregatedTransferFailBatch struct {
 	ReasonOrder  []string
 	ReasonCounts map[string]int
 	SampleFiles  []string
+	TransferIDs  []int64
 	seenFiles    map[string]struct{}
+	seenIDs      map[int64]struct{}
 	timer        *time.Timer
 }
 
@@ -408,8 +410,18 @@ func (a *transferFailNotifyAggregator) Add(p chain.TransferFailedEventPayload) {
 			EpisodeSet:   make(map[int]struct{}),
 			ReasonCounts: make(map[string]int),
 			seenFiles:    make(map[string]struct{}),
+			seenIDs:      make(map[int64]struct{}),
 		}
 		a.batches[key] = b
+	}
+	if p.TransferID > 0 {
+		if b.seenIDs == nil {
+			b.seenIDs = make(map[int64]struct{})
+		}
+		if _, dup := b.seenIDs[p.TransferID]; !dup {
+			b.seenIDs[p.TransferID] = struct{}{}
+			b.TransferIDs = append(b.TransferIDs, p.TransferID)
+		}
 	}
 	if b.Title == "" && strings.TrimSpace(p.Title) != "" {
 		b.Title = strings.TrimSpace(p.Title)
@@ -601,5 +613,56 @@ func buildTransferFailedNotification(batch *aggregatedTransferFailBatch, now tim
 		Title:    title,
 		Text:     strings.Join(textLines, "\n"),
 		RichHTML: strings.Join(htmlBlocks, "\n"),
+		Buttons:  buildTransferFailedRetryButtons(batch.TransferIDs),
+	}
+}
+
+// buildTransferFailedRetryButtons 为整理失败通知生成 Telegram 内联重试按钮（严格遵守 callback_data <= 64 字节上限）。
+func buildTransferFailedRetryButtons(transferIDs []int64) [][]domain.ActionButton {
+	if len(transferIDs) == 0 {
+		return [][]domain.ActionButton{
+			{{Text: "🔄 触发重新整理", CallbackData: "tg_retry:job"}},
+		}
+	}
+	const prefix = "tg_retry:"
+	var idStrs []string
+	curLen := len(prefix)
+	allFit := true
+	for _, id := range transferIDs {
+		if id <= 0 {
+			continue
+		}
+		tok := fmt.Sprintf("%d", id)
+		addLen := len(tok)
+		if len(idStrs) > 0 {
+			addLen++ // 逗号分隔符
+		}
+		if curLen+addLen > 64 {
+			allFit = false
+			break
+		}
+		idStrs = append(idStrs, tok)
+		curLen += addLen
+	}
+	if len(idStrs) == 0 {
+		return [][]domain.ActionButton{
+			{{Text: "🔄 触发重新整理", CallbackData: "tg_retry:job"}},
+		}
+	}
+	if allFit {
+		label := "🔄 重试整理"
+		if len(idStrs) > 1 {
+			label = fmt.Sprintf("🔄 重试全部 (%d)", len(idStrs))
+		}
+		return [][]domain.ActionButton{
+			{{Text: label, CallbackData: prefix + strings.Join(idStrs, ",")}},
+		}
+	}
+	// 超出 64 字节批次：提供前 N 条精准重试 + 触发全局整理双按钮
+	return [][]domain.ActionButton{
+		{
+			{Text: fmt.Sprintf("🔄 重试前 %d 条", len(idStrs)), CallbackData: prefix + strings.Join(idStrs, ",")},
+			{Text: "⚡ 整理全部", CallbackData: "tg_retry:job"},
+		},
 	}
 }

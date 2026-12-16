@@ -210,4 +210,35 @@ func TestTransferFailNotifyAggregator_CoalescesAndUnfoldsReason(t *testing.T) {
 	if strings.Contains(msg.RichHTML, "secret123") || strings.Contains(msg.Text, "secret123") {
 		t.Fatalf("失败通知严禁泄漏凭据明文: text=%s html=%s", msg.Text, msg.RichHTML)
 	}
+	// 无 TransferID 时提供兜底触发整理按钮
+	if len(msg.Buttons) == 0 || len(msg.Buttons[0]) == 0 || msg.Buttons[0][0].CallbackData != "tg_retry:job" {
+		t.Fatalf("无 TransferID 时应附带 tg_retry:job 兜底重试按钮，实际=%+v", msg.Buttons)
+	}
+}
+
+func TestTransferFailedRetryButtons(t *testing.T) {
+	// 单条记录 -> tg_retry:4821
+	single := buildTransferFailedRetryButtons([]int64{4821})
+	if len(single) != 1 || len(single[0]) != 1 || single[0][0].CallbackData != "tg_retry:4821" || !strings.Contains(single[0][0].Text, "重试") {
+		t.Fatalf("单条重试按钮不符合预期: %+v", single)
+	}
+
+	// 多条记录 -> tg_retry:101,102,103
+	multi := buildTransferFailedRetryButtons([]int64{101, 102, 103})
+	if len(multi) != 1 || len(multi[0]) != 1 || multi[0][0].CallbackData != "tg_retry:101,102,103" || !strings.Contains(multi[0][0].Text, "(3)") {
+		t.Fatalf("多条重试按钮不符合预期: %+v", multi)
+	}
+
+	// 超大批量 -> 保证每条 callback_data <= 64 字节并提供整理全部按钮
+	manyIDs := make([]int64, 0, 20)
+	for i := int64(100001); i < 100021; i++ {
+		manyIDs = append(manyIDs, i)
+	}
+	overflow := buildTransferFailedRetryButtons(manyIDs)
+	if len(overflow) != 1 || len(overflow[0]) != 2 || overflow[0][1].CallbackData != "tg_retry:job" {
+		t.Fatalf("超限批次应提供前 N 条重试 + 整理全部双按钮: %+v", overflow)
+	}
+	if len(overflow[0][0].CallbackData) > 64 {
+		t.Fatalf("callback_data 超过 Telegram 64 字节限制: len=%d val=%q", len(overflow[0][0].CallbackData), overflow[0][0].CallbackData)
+	}
 }

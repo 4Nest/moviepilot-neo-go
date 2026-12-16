@@ -842,6 +842,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				msSnapshotSyncer.TriggerAsync(0)
 			}
 		},
+		RetryTransferHistory: func(rctx context.Context, historyID int64) (string, error) {
+			if srv := apiServerRef.Load(); srv != nil {
+				return srv.RetryTransferHistoryByID(rctx, historyID)
+			}
+			return "", errors.New("API 服务尚未就绪")
+		},
 		OnClearCache: func() int {
 			if srv := apiServerRef.Load(); srv != nil {
 				return srv.ClearRuntimeCaches()

@@ -700,6 +700,59 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 	return out, total, rows.Err()
 }
 
+// GetTransferHistoryByID 按主键查询单条整理历史（含 strm_record 联合字段），不存在时返回 nil, nil。
+func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHistoryView, error) {
+	if id <= 0 {
+		return nil, nil
+	}
+	q := `SELECT t.id, COALESCE(t.src,''), COALESCE(t.src_storage,''), t.src_fileitem,
+		COALESCE(t.dest,''), COALESCE(t.dest_storage,''), t.dest_fileitem,
+		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
+		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
+		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
+		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
+		COALESCE(s.file_size, 0)
+		FROM transferhistory t
+		LEFT JOIN strm_record s ON s.transfer_id = t.id
+		WHERE t.id = ? LIMIT 1`
+	rows, err := d.Query(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	var r TransferHistoryView
+	var statusBool, uploadedBool sql.NullBool
+	var srcItemRaw, destItemRaw, filesRaw sql.NullString
+	var strmFileSize int64
+	if err := rows.Scan(
+		&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
+		&r.Dest, &r.DestStorage, &destItemRaw,
+		&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
+		&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
+		&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
+		&filesRaw, &r.EpisodeGroup, &uploadedBool, &r.CloudPath, &r.StrmPath,
+		&strmFileSize,
+	); err != nil {
+		return nil, err
+	}
+	r.Status = statusBool.Valid && statusBool.Bool
+	r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
+	r.SrcFileItem = decodeJSONValue(srcItemRaw)
+	r.DestFileItem = decodeJSONValue(destItemRaw)
+	r.Files = decodeJSONValue(filesRaw)
+	r.Size = extractSizeFromFileItem(r.SrcFileItem)
+	if r.Size <= 0 {
+		r.Size = extractSizeFromFileItem(r.DestFileItem)
+	}
+	if r.Size <= 0 && strmFileSize > 0 {
+		r.Size = strmFileSize
+	}
+	return &r, rows.Err()
+}
+
 // ClearTransferHistory 清空全部整理历史记录（仅删库记录，不删任何物理或云端文件）。
 func (d *DB) ClearTransferHistory(ctx context.Context) (int64, error) {
 	res, err := d.Exec(ctx, `DELETE FROM transferhistory`)

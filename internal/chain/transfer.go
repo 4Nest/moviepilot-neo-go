@@ -212,6 +212,7 @@ type TransferCompleteEventPayload struct {
 
 // TransferFailedEventPayload 广播至 EventBus（供 SubscribeChain 撤回完成集并拉黑坏种）。
 type TransferFailedEventPayload struct {
+	TransferID   int64            `json:"transfer_id,omitempty"`
 	SubscribeID  int64            `json:"subscribe_id,omitempty"`
 	TMDBID       int              `json:"tmdb_id,omitempty"`
 	Title        string           `json:"title,omitempty"`
@@ -900,7 +901,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			c.deps.Logger.ErrorContext(ctx, fmt.Sprintf("整理失败：目标相对路径非法 (%s): %v", srcBase, err),
 				"src", task.SrcPath, "mode", string(task.Mode), "error", err.Error())
 		}
-		c.publishFailure(ctx, task, err.Error())
+		c.publishFailure(ctx, task, 0, err.Error())
 		return nil, err
 	}
 
@@ -911,7 +912,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			c.deps.Logger.ErrorContext(ctx, fmt.Sprintf("整理失败：获取路径锁失败 (%s): %v", srcBase, err),
 				"src", task.SrcPath, "rel_path", rel.String(), "error", err.Error())
 		}
-		c.publishFailure(ctx, task, fmt.Sprintf("获取路径锁失败: %v", err))
+		c.publishFailure(ctx, task, 0, fmt.Sprintf("获取路径锁失败: %v", err))
 		return nil, err
 	}
 
@@ -1457,7 +1458,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if len(compFailures) > 0 {
 			outcome.Status = false
 			outcome.Error = compErrMsg
-			c.publishFailure(ctx, task, compErrMsg)
+			c.publishFailure(ctx, task, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
 		outcome.Status = true
@@ -1811,7 +1812,7 @@ func (c *TransferChain) failTask(ctx context.Context, task TransferTask, outcome
 			"span_ms", time.Since(startedAt).Milliseconds(),
 		)
 	}
-	c.publishFailure(ctx, task, err.Error())
+	c.publishFailure(ctx, task, tid, err.Error())
 	return outcome, err
 }
 
@@ -1839,7 +1840,7 @@ func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferT
 			"error", msg,
 		)
 	}
-	c.publishFailure(ctx, task, msg)
+	c.publishFailure(ctx, task, tid, msg)
 	return tid
 }
 
@@ -3285,11 +3286,12 @@ func writeTempLocalStrm(strmPath, localSrcPath string) error {
 	return os.Rename(tmp, strmPath)
 }
 
-func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, reason string) {
+func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, transferID int64, reason string) {
 	if c.deps.Events == nil {
 		return
 	}
 	payload := TransferFailedEventPayload{
+		TransferID:   transferID,
 		SubscribeID:  task.SubscribeID,
 		Season:       task.Season,
 		Episodes:     append([]int(nil), task.Episodes...),

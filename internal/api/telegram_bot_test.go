@@ -255,6 +255,7 @@ func TestTelegramBot_CommandsCallbacksSearchAndAuth(t *testing.T) {
 		HTTPClient:         tgSrv.Client(),
 	})
 
+	var retriedIDs []int64
 	handler := NewTelegramBotHandler(TelegramBotDeps{
 		ClientProvider: func() *notify.TelegramClient { return tgCli },
 		DB:             database,
@@ -264,6 +265,10 @@ func TestTelegramBot_CommandsCallbacksSearchAndAuth(t *testing.T) {
 		SubscribeRepo:  subRepo,
 		SubscribeChain: subChain,
 		Scheduler:      sched,
+		RetryTransferHistory: func(_ context.Context, historyID int64) (string, error) {
+			retriedIDs = append(retriedIDs, historyID)
+			return "已重新入队整理 #4821（火场追凶）", nil
+		},
 		OnClearCache: func() int {
 			extraCleared++
 			return 2
@@ -450,9 +455,43 @@ func TestTelegramBot_CommandsCallbacksSearchAndAuth(t *testing.T) {
 		t.Fatal("点击 tg_add 按钮后未在数据库中找到新增的沙丘2订阅")
 	}
 
-	// 9. 验证未授权陌生人发命令被 fail-closed 拦截
-	err = tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+	// 9. 验证整理失败内联重试按钮回调（非管理员被拦截，管理员精准重试并原地更新卡片）
+	if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
 		UpdateID: 111,
+		CallbackQuery: &notify.TelegramCallbackQuery{
+			ID:      "cb-retry-guest",
+			From:    notify.TelegramUser{ID: 20002, Username: "guest"},
+			Message: &notify.TelegramMessage{MessageID: 89, Chat: notify.TelegramChat{ID: 10001, Type: "group"}, Text: "整理失败：火场追凶 S01E10"},
+			Data:    "tg_retry:4821",
+		},
+	}, *handler); err != nil {
+		t.Fatalf("非管理员重试回调失败: %v", err)
+	}
+	if len(retriedIDs) != 0 {
+		t.Fatalf("非管理员不应触发整理重试，实际=%v", retriedIDs)
+	}
+	if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+		UpdateID: 112,
+		CallbackQuery: &notify.TelegramCallbackQuery{
+			ID:      "cb-retry-admin",
+			From:    notify.TelegramUser{ID: 10001, Username: "owner"},
+			Message: &notify.TelegramMessage{MessageID: 89, Chat: notify.TelegramChat{ID: 10001, Type: "private"}, Text: "整理失败：火场追凶 S01E10"},
+			Data:    "tg_retry:4821",
+		},
+	}, *handler); err != nil {
+		t.Fatalf("管理员重试回调失败: %v", err)
+	}
+	if len(retriedIDs) != 1 || retriedIDs[0] != 4821 {
+		t.Fatalf("管理员重试未精准命中历史 #4821，实际=%v", retriedIDs)
+	}
+	editCall := lastCall("editMessageText")
+	if editCall == nil || !strings.Contains(editCall.Payload["text"].(string), "已重新入队整理 #4821") {
+		t.Fatalf("重试后未原地更新 Telegram 卡片: %+v", editCall)
+	}
+
+	// 10. 验证未授权陌生人发命令被 fail-closed 拦截
+	err = tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+		UpdateID: 113,
 		Message: &notify.TelegramMessage{
 			MessageID: 17,
 			Chat:      notify.TelegramChat{ID: 99999, Type: "private"},

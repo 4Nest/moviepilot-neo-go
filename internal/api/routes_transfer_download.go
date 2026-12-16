@@ -4874,6 +4874,149 @@ func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
+// internalMemoryResponseWriter 轻量内存 http.ResponseWriter，供服务端内部复用 HTTP 业务编排入口（零依赖 httptest）。
+type internalMemoryResponseWriter struct {
+	header http.Header
+	code   int
+	buf    bytes.Buffer
+}
+
+func (w *internalMemoryResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *internalMemoryResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	return w.buf.Write(p)
+}
+
+func (w *internalMemoryResponseWriter) WriteHeader(statusCode int) {
+	if w.code == 0 {
+		w.code = statusCode
+	}
+}
+
+// RetryTransferHistoryByID 按整理历史主键重新触发单条整理（复用 handleTransferManual 完整路径守卫、识别、上传与旧失败记录清理逻辑）。
+func (s *Server) RetryTransferHistoryByID(ctx context.Context, historyID int64) (string, error) {
+	if s == nil || s.deps.DB == nil {
+		return "", errors.New("服务未就绪")
+	}
+	if historyID <= 0 {
+		return "", errors.New("无效的整理历史 ID")
+	}
+	rec, err := s.deps.DB.GetTransferHistoryByID(ctx, historyID)
+	if err != nil {
+		return "", fmt.Errorf("查询整理历史失败: %w", err)
+	}
+	if rec == nil {
+		return "", fmt.Errorf("未找到整理历史 #%d", historyID)
+	}
+	if rec.Status {
+		return fmt.Sprintf("#%d（%s）已整理成功，无需重试", rec.ID, strings.TrimSpace(rec.Title)), nil
+	}
+	if strings.TrimSpace(rec.Src) == "" {
+		return "", fmt.Errorf("整理历史 #%d 缺少源文件路径", historyID)
+	}
+
+	payload := map[string]any{
+		"src":           rec.Src,
+		"src_storage":   rec.SrcStorage,
+		"target_storage": rec.DestStorage,
+		"transfer_type": rec.Mode,
+		"type":          rec.Type,
+		"tmdbid":        rec.TMDBID,
+		"download_hash": rec.DownloadHash,
+		"logid":         rec.ID,
+		"reorganize":    true,
+		"background":    true,
+	}
+	if sn, ok := parseSingleSeasonNumber(rec.Seasons); ok {
+		payload["season"] = sn
+	}
+	if eps := parseEpisodeListFromText(rec.Episodes); len(eps) > 0 {
+		payload["episodes"] = eps
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/transfer/manual", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rw := &internalMemoryResponseWriter{}
+	s.handleManualTransfer(rw, req)
+
+	var resp struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	_ = json.Unmarshal(rw.buf.Bytes(), &resp)
+	if rw.code >= 400 || !resp.Success {
+		errMsg := strings.TrimSpace(resp.Message)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(resp.Detail)
+		}
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("触发重试失败 (HTTP %d)", rw.code)
+		}
+		return "", errors.New(errMsg)
+	}
+	label := strings.TrimSpace(rec.Title)
+	if label == "" {
+		label = filepath.Base(rec.Src)
+	}
+	return fmt.Sprintf("已重新入队整理 #%d（%s）", rec.ID, label), nil
+}
+
+func parseSingleSeasonNumber(raw string) (int, bool) {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(raw), "SEASON"), "S"))
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > 100 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseEpisodeListFromText(raw string) []int {
+	s := strings.TrimSpace(strings.ToUpper(raw))
+	if s == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ' ' || r == ';'
+	})
+	var out []int
+	for _, p := range parts {
+		p = strings.TrimPrefix(strings.TrimSpace(p), "E")
+		if dash := strings.IndexByte(p, '-'); dash > 0 {
+			a, err1 := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(p[:dash]), "E"))
+			b, err2 := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(p[dash+1:]), "E"))
+			if err1 == nil && err2 == nil && a > 0 && b >= a && b-a <= 200 {
+				for ep := a; ep <= b; ep++ {
+					out = append(out, ep)
+				}
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Storage   string `json:"storage"`

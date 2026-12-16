@@ -60,10 +60,11 @@ type TelegramBotDeps struct {
 	SubscribeRepo   *chain.DBSubscribeRepository
 	SubscribeChain  *chain.SubscribeChain
 	SiteChain       *chain.SiteChain
-	Scheduler       *scheduler.Scheduler
-	TriggerMediaSync func()
-	OnClearCache    func() int
-	Superuser       string
+	Scheduler            *scheduler.Scheduler
+	TriggerMediaSync     func()
+	RetryTransferHistory func(ctx context.Context, historyID int64) (string, error)
+	OnClearCache         func() int
+	Superuser            string
 }
 
 type tgBotRuntime struct {
@@ -346,7 +347,12 @@ func (rt *tgBotRuntime) handleCallback(ctx context.Context, cb *notify.TelegramC
 		return rt.handleQuickSubscribeCallback(ctx, data, &fromCopy)
 	}
 
-	// 6. 其余回调透传给 EventBus + PluginHost
+	// 6. 整理失败通知一键重试
+	if strings.HasPrefix(data, "tg_retry:") {
+		return rt.handleTransferRetryCallback(ctx, cb, data, &fromCopy)
+	}
+
+	// 7. 其余回调透传给 EventBus + PluginHost
 	payload := map[string]any{
 		"channel":       "telegram",
 		"callback_id":   cb.ID,
@@ -1132,6 +1138,115 @@ func (rt *tgBotRuntime) handleQuickSubscribeCallback(ctx context.Context, data s
 				{Text: "📋 查看订阅列表", CallbackData: "tg_nav:sub"},
 			},
 		},
+	}, nil
+}
+
+func (rt *tgBotRuntime) handleTransferRetryCallback(ctx context.Context, cb *notify.TelegramCallbackQuery, data string, from *notify.TelegramUser) (*notify.CallbackResponse, error) {
+	if !rt.isAdmin(from) {
+		return &notify.CallbackResponse{ToastText: "仅管理员可执行整理重试", ShowAlert: true}, nil
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(data, "tg_retry:"))
+	nowStr := time.Now().Format("15:04:05")
+
+	if spec == "" || spec == "job" || spec == "all" {
+		if rt.deps.Scheduler == nil {
+			return &notify.CallbackResponse{ToastText: "调度器未就绪，无法触发重新整理", ShowAlert: true}, nil
+		}
+		if err := rt.deps.Scheduler.TriggerAsync(scheduler.JobTransfer); err != nil {
+			return &notify.CallbackResponse{ToastText: "触发失败: " + truncateRunes(err.Error(), 60), ShowAlert: true}, nil
+		}
+		return &notify.CallbackResponse{
+			ToastText:    "已触发后台重新整理任务",
+			UpdateCard:   true,
+			UpdatedTitle: "🔄 已触发重新整理",
+			UpdatedText:  fmt.Sprintf("已于 %s 触发后台下载文件整理任务，请留意最新入库通知。", nowStr),
+			Buttons: [][]domain.ActionButton{
+				{{Text: "🔄 再次触发整理", CallbackData: "tg_retry:job"}},
+			},
+		}, nil
+	}
+
+	if rt.deps.RetryTransferHistory == nil {
+		return &notify.CallbackResponse{ToastText: "整理重试服务未就绪", ShowAlert: true}, nil
+	}
+	rawIDs := strings.Split(spec, ",")
+	ids := make([]int64, 0, len(rawIDs))
+	for _, tok := range rawIDs {
+		if id, err := strconv.ParseInt(strings.TrimSpace(tok), 10, 64); err == nil && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return &notify.CallbackResponse{ToastText: "无效的整理历史编号"}, nil
+	}
+
+	var (
+		queued    int
+		skipped   int
+		failed    int
+		details   []string
+		retryBtns [][]domain.ActionButton
+	)
+	for _, id := range ids {
+		msg, err := rt.deps.RetryTransferHistory(ctx, id)
+		if err != nil {
+			failed++
+			details = append(details, fmt.Sprintf("• #%d 失败：%s", id, err.Error()))
+			continue
+		}
+		if strings.Contains(msg, "无需重试") {
+			skipped++
+			details = append(details, "• "+msg)
+			continue
+		}
+		queued++
+		details = append(details, "• "+msg)
+	}
+	if failed > 0 || queued > 0 {
+		btnLabel := "🔄 再次重试"
+		if len(ids) > 1 {
+			btnLabel = fmt.Sprintf("🔄 再次重试 (%d)", len(ids))
+		}
+		retryBtns = [][]domain.ActionButton{
+			{{Text: btnLabel, CallbackData: data}},
+		}
+	}
+
+	toastMsg := fmt.Sprintf("已提交重试 %d 条", queued)
+	if queued == 0 && skipped > 0 && failed == 0 {
+		toastMsg = "对应记录已整理成功，无需重试"
+	} else if failed > 0 {
+		toastMsg = fmt.Sprintf("重试完成：成功入队 %d 条，失败 %d 条", queued, failed)
+	}
+
+	origText := ""
+	if cb != nil && cb.Message != nil {
+		origText = strings.TrimSpace(cb.Message.Text)
+	}
+	var cardLines []string
+	if origText != "" {
+		// 保留原失败卡片摘要（剔除之前附加的重试状态段避免重复堆叠）
+		if idx := strings.Index(origText, "\n\n─── 重试状态"); idx >= 0 {
+			origText = strings.TrimSpace(origText[:idx])
+		}
+		cardLines = append(cardLines, origText, "")
+	}
+	cardLines = append(cardLines, fmt.Sprintf("─── 重试状态 (%s) ───", nowStr))
+	cardLines = append(cardLines, details...)
+
+	title := "🔄 已发起整理重试"
+	if queued == 0 && failed > 0 {
+		title = "⚠️ 整理重试失败"
+	} else if queued == 0 && skipped > 0 {
+		title = "✅ 整理已完成"
+	}
+	return &notify.CallbackResponse{
+		ToastText:    toastMsg,
+		ShowAlert:    failed > 0 && queued == 0,
+		UpdateCard:   true,
+		UpdatedTitle: title,
+		UpdatedText:  strings.Join(cardLines, "\n"),
+		Buttons:      retryBtns,
 	}, nil
 }
 
