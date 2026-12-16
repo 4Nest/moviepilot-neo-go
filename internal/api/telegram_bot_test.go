@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -501,5 +502,282 @@ func TestTelegramBot_CommandsCallbacksSearchAndAuth(t *testing.T) {
 	}, *handler)
 	if err != notify.ErrUnauthorizedTelegramSender {
 		t.Fatalf("未授权陌生人应被拒绝，实际 err=%v", err)
+	}
+}
+
+func TestTelegramBotIssue32RichMessageAndCommandScopedButtons(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tg_issue32_test.db")
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	defer database.Close()
+	if _, err := database.UpsertSite(ctx, &db.SiteRow{
+		Name:     "北洋园",
+		Domain:   "tjupt.org",
+		URL:      "https://www.tjupt.org/",
+		IsActive: true,
+		Pri:      1,
+	}); err != nil {
+		t.Fatalf("写入站点失败: %v", err)
+	}
+
+	subRepo := chain.NewDBSubscribeRepository(database)
+	for i := 1; i <= 6; i++ {
+		if _, err := subRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
+			Name:         fmt.Sprintf("测试番剧%d", i),
+			Year:         "2026",
+			Type:         domain.MediaTypeTV,
+			TMDBID:       300000 + i,
+			Season:       1,
+			TotalEpisode: 12,
+			LackEpisode:  2,
+			State:        "R",
+			Username:     "admin",
+		}); err != nil {
+			t.Fatalf("写入订阅失败: %v", err)
+		}
+	}
+
+	dlMgr := downloader.NewMultiManager(nil)
+	mockDL := &tgMockDownloader{
+		name: "qB-Main",
+		torrents: []downloader.TorrentItem{
+			{Hash: "1111111111111111", Name: "Show.A.S01E01.2160p", Progress: 35.0, Size: 2 << 30, DownloadSpeed: 10 << 20, IsPaused: false},
+			{Hash: "2222222222222222", Name: "Show.B.S01E02.2160p", Progress: 70.0, Size: 3 << 30, DownloadSpeed: 0, IsPaused: true},
+		},
+	}
+	dlMgr.RegisterDriver(downloader.InstanceConfig{Name: "qB-Main", Type: downloader.TypeQBittorrent, Enabled: true, Default: true}, mockDL)
+
+	type tgCall struct {
+		Method  string
+		Payload map[string]any
+	}
+	var (
+		mu             sync.Mutex
+		calls          []tgCall
+		rejectRichEdit bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, "/botrich-token/")
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = json.Unmarshal(body, &payload)
+		mu.Lock()
+		calls = append(calls, tgCall{Method: method, Payload: payload})
+		failEdit := rejectRichEdit && method == "editMessageText" && payload["rich_message"] != nil
+		mu.Unlock()
+		if failEdit {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Bad Request: unknown field rich_message"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":777}}`))
+	}))
+	defer srv.Close()
+
+	tgCli := notify.NewTelegramClient(notify.TelegramConfig{
+		Name:               "tg-rich-bot",
+		BotToken:           "rich-token",
+		DefaultChatID:      "10001",
+		AllowedChatIDs:     []string{"10001"},
+		AllowedUserIDs:     []string{"10001"},
+		AdminUserIDs:       []string{"10001"},
+		APIBaseURL:         srv.URL,
+		RichMessageEnabled: true,
+		HTTPClient:         srv.Client(),
+	})
+
+	handler := NewTelegramBotHandler(TelegramBotDeps{
+		ClientProvider: func() *notify.TelegramClient { return tgCli },
+		DB:             database,
+		Cache:          cache.NewShardedLRU(64, 4),
+		Downloader:     dlMgr,
+		SubscribeRepo:  subRepo,
+	})
+
+	lastCall := func(method string) *tgCall {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := len(calls) - 1; i >= 0; i-- {
+			if calls[i].Method == method {
+				cp := calls[i]
+				return &cp
+			}
+		}
+		return nil
+	}
+	extractButtonCallbacks := func(payload map[string]any) []string {
+		var out []string
+		if rm, ok := payload["reply_markup"].(map[string]any); ok {
+			if kb, ok := rm["inline_keyboard"].([]any); ok {
+				for _, rowRaw := range kb {
+					row, _ := rowRaw.([]any)
+					for _, btnRaw := range row {
+						btn, _ := btnRaw.(map[string]any)
+						if cb, _ := btn["callback_data"].(string); cb != "" {
+							out = append(out, cb)
+						}
+					}
+				}
+			}
+		}
+		if richObj, ok := payload["rich_message"].(map[string]any); ok {
+			if h, ok := richObj["html"].(string); ok && h != "" {
+				// 从 Rich HTML 原生 <tg-button type="callback" data="..."> 提取回调标识
+				rest := h
+				for {
+					idx := strings.Index(rest, `data="`)
+					if idx < 0 {
+						break
+					}
+					rest = rest[idx+len(`data="`):]
+					end := strings.IndexByte(rest, '"')
+					if end < 0 {
+						break
+					}
+					if cb := rest[:end]; cb != "" {
+						out = append(out, cb)
+					}
+					rest = rest[end+1:]
+				}
+			}
+		}
+		return out
+	}
+	extractRichHTML := func(payload map[string]any) string {
+		rm, _ := payload["rich_message"].(map[string]any)
+		h, _ := rm["html"].(string)
+		return h
+	}
+
+	sendCmd := func(uid int64, cmd string) {
+		t.Helper()
+		if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+			UpdateID: uid,
+			Message: &notify.TelegramMessage{
+				MessageID: uid,
+				Chat:      notify.TelegramChat{ID: 10001, Type: "private"},
+				From:      &notify.TelegramUser{ID: 10001, Username: "owner"},
+				Text:      cmd,
+			},
+		}, *handler); err != nil {
+			t.Fatalf("命令 %s 失败: %v", cmd, err)
+		}
+	}
+
+	// 1. /version：走 sendRichMessage 表格卡片，仅保留「刷新」按钮（无订阅列表/正在下载）
+	sendCmd(201, "/version")
+	verCall := lastCall("sendRichMessage")
+	if verCall == nil {
+		t.Fatal("/version 应通过 sendRichMessage 发送 Rich 卡片")
+	}
+	verHTML := extractRichHTML(verCall.Payload)
+	if !strings.Contains(verHTML, "<table>") || !strings.Contains(verHTML, "<p><b>") || strings.Contains(verHTML, "<blockquote") {
+		t.Fatalf("/version Rich HTML 排版不合规: %s", verHTML)
+	}
+	verBtns := extractButtonCallbacks(verCall.Payload)
+	if strings.Join(verBtns, ",") != "tg_nav:ver" {
+		t.Fatalf("/version 按钮应仅有 tg_nav:ver，实际=%v", verBtns)
+	}
+
+	// 2. /downloading（有活跃+暂停任务）：底部含 刷新 + 暂停全部 + 恢复全部，且不含 订阅列表
+	sendCmd(202, "/downloading")
+	dlCall := lastCall("sendRichMessage")
+	if dlCall == nil || !strings.Contains(extractRichHTML(dlCall.Payload), "Show.A.S01E01") {
+		t.Fatalf("/downloading 应发送包含任务的 Rich 卡片: %+v", dlCall)
+	}
+	dlBtns := extractButtonCallbacks(dlCall.Payload)
+	joinedDL := strings.Join(dlBtns, ",")
+	if strings.Contains(joinedDL, "tg_nav:sub") || !strings.Contains(joinedDL, "tg_dl:refresh") ||
+		!strings.Contains(joinedDL, "tg_dl:pause_all") || !strings.Contains(joinedDL, "tg_dl:resume_all") {
+		t.Fatalf("/downloading 按钮应含刷新/暂停全部/恢复全部且不含订阅列表，实际=%v", dlBtns)
+	}
+
+	// 2b. 点击「暂停全部」回调：批量暂停并走 editMessageText(rich_message) 原地刷新
+	if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+		UpdateID: 203,
+		CallbackQuery: &notify.TelegramCallbackQuery{
+			ID:      "cb-pause-all",
+			From:    notify.TelegramUser{ID: 10001, Username: "owner"},
+			Message: &notify.TelegramMessage{MessageID: 777, Chat: notify.TelegramChat{ID: 10001, Type: "private"}},
+			Data:    "tg_dl:pause_all",
+		},
+	}, *handler); err != nil {
+		t.Fatalf("tg_dl:pause_all 失败: %v", err)
+	}
+	if !mockDL.torrents[0].IsPaused || !mockDL.torrents[1].IsPaused {
+		t.Fatalf("暂停全部后所有任务应处于 IsPaused=true: %+v", mockDL.torrents)
+	}
+	editRich := lastCall("editMessageText")
+	if editRich == nil || editRich.Payload["rich_message"] == nil {
+		t.Fatalf("启用 Rich 时回调刷新应优先通过 editMessageText(rich_message) 更新: %+v", editRich)
+	}
+	// 全暂停后按钮不应再出现「暂停全部」，应保留「刷新 + 恢复全部」
+	afterPauseBtns := strings.Join(extractButtonCallbacks(editRich.Payload), ",")
+	if strings.Contains(afterPauseBtns, "tg_dl:pause_all") || !strings.Contains(afterPauseBtns, "tg_dl:resume_all") {
+		t.Fatalf("全暂停后按钮应切换为刷新+恢复全部，实际=%s", afterPauseBtns)
+	}
+
+	// 2c. 点击「恢复全部」回调并模拟旧网关拒绝 rich_message -> 自动降级传统 editMessageText(text)
+	mu.Lock()
+	rejectRichEdit = true
+	mu.Unlock()
+	if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+		UpdateID: 204,
+		CallbackQuery: &notify.TelegramCallbackQuery{
+			ID:      "cb-resume-all",
+			From:    notify.TelegramUser{ID: 10001, Username: "owner"},
+			Message: &notify.TelegramMessage{MessageID: 777, Chat: notify.TelegramChat{ID: 10001, Type: "private"}},
+			Data:    "tg_dl:resume_all",
+		},
+	}, *handler); err != nil {
+		t.Fatalf("tg_dl:resume_all 降级编辑失败: %v", err)
+	}
+	if mockDL.torrents[0].IsPaused || mockDL.torrents[1].IsPaused {
+		t.Fatalf("恢复全部后任务应全部运行中: %+v", mockDL.torrents)
+	}
+	fallbackEdit := lastCall("editMessageText")
+	if fallbackEdit == nil || fallbackEdit.Payload["text"] == nil {
+		t.Fatalf("网关不支持 rich_message 编辑时应自动降级为 text 编辑: %+v", fallbackEdit)
+	}
+	mu.Lock()
+	rejectRichEdit = false
+	mu.Unlock()
+
+	// 2d. 无下载任务时：仅显示「刷新」按钮
+	mockDL.torrents = nil
+	sendCmd(205, "/downloading")
+	emptyDLCall := lastCall("sendRichMessage")
+	emptyDLBtns := extractButtonCallbacks(emptyDLCall.Payload)
+	if strings.Join(emptyDLBtns, ",") != "tg_dl:refresh" {
+		t.Fatalf("无下载任务时 /downloading 应仅显示刷新按钮，实际=%v", emptyDLBtns)
+	}
+
+	// 3. /subscribes（6条分2页）：底部含 刷新 + 下一页，不含其他无关入口
+	sendCmd(206, "/subscribes")
+	subCall := lastCall("sendRichMessage")
+	subBtns := extractButtonCallbacks(subCall.Payload)
+	joinedSub := strings.Join(subBtns, ",")
+	if !strings.Contains(joinedSub, "tg_sub:page:1") || !strings.Contains(joinedSub, "tg_sub:page:2") {
+		t.Fatalf("/subscribes 分页按钮缺失: %v", subBtns)
+	}
+
+	// 4. /sites：仅保留「刷新」按钮
+	sendCmd(207, "/sites")
+	sitesCall := lastCall("sendRichMessage")
+	sitesBtns := extractButtonCallbacks(sitesCall.Payload)
+	if strings.Join(sitesBtns, ",") != "tg_nav:sites" {
+		t.Fatalf("/sites 按钮应仅有 tg_nav:sites，实际=%v", sitesBtns)
+	}
+
+	// 5. /clear_cache：无需快捷按钮
+	sendCmd(208, "/clear_cache")
+	ccCall := lastCall("sendRichMessage")
+	ccBtns := extractButtonCallbacks(ccCall.Payload)
+	if len(ccBtns) != 0 {
+		t.Fatalf("/clear_cache 不应携带底部快捷按钮，实际=%v", ccBtns)
 	}
 }

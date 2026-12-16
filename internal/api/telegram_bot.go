@@ -102,18 +102,83 @@ func (rt *tgBotRuntime) isAdmin(from *notify.TelegramUser) bool {
 	return cli.IsAdminUser(from)
 }
 
+type tgBotView struct {
+	Title    string
+	Text     string
+	RichHTML string
+	Buttons  [][]domain.ActionButton
+}
+
+func (v tgBotView) toCallbackResponse(toast string) *notify.CallbackResponse {
+	return &notify.CallbackResponse{
+		ToastText:       toast,
+		UpdateCard:      true,
+		UpdatedTitle:    v.Title,
+		UpdatedText:     v.Text,
+		UpdatedRichHTML: v.RichHTML,
+		Buttons:         v.Buttons,
+	}
+}
+
+// buildSimpleRichCard 生成符合 Telegram Bot API 10.1+ 规范的简洁 Rich HTML 卡片（无衬线标题 + 键值对表或段落 + 轻页脚）。
+func buildSimpleRichCard(title string, kvRows [][2]string, paragraphs []string, footer string) string {
+	var b strings.Builder
+	if t := strings.TrimSpace(title); t != "" {
+		b.WriteString("<p><b>")
+		b.WriteString(html.EscapeString(t))
+		b.WriteString("</b></p>\n")
+	}
+	if len(kvRows) > 0 {
+		b.WriteString("<table>\n")
+		for _, row := range kvRows {
+			b.WriteString("<tr><td><b>")
+			b.WriteString(html.EscapeString(row[0]))
+			b.WriteString("</b></td><td>")
+			b.WriteString(row[1])
+			b.WriteString("</td></tr>\n")
+		}
+		b.WriteString("</table>\n")
+	}
+	if len(kvRows) > 0 && len(paragraphs) > 0 {
+		b.WriteString("<hr/>\n")
+	}
+	for _, p := range paragraphs {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		b.WriteString("<p>")
+		b.WriteString(p)
+		b.WriteString("</p>\n")
+	}
+	if f := strings.TrimSpace(footer); f != "" {
+		b.WriteString("<footer>")
+		b.WriteString(html.EscapeString(f))
+		b.WriteString("</footer>")
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (rt *tgBotRuntime) reply(ctx context.Context, chatID, title, text string, buttons [][]domain.ActionButton) error {
+	return rt.replyView(ctx, chatID, tgBotView{
+		Title:    title,
+		Text:     text,
+		RichHTML: buildSimpleRichCard(title, nil, []string{strings.ReplaceAll(html.EscapeString(text), "\n", "<br/>")}, ""),
+		Buttons:  buttons,
+	})
+}
+
+func (rt *tgBotRuntime) replyView(ctx context.Context, chatID string, view tgBotView) error {
 	cli := rt.client()
 	if cli == nil {
 		return nil
 	}
 	_, err := cli.Send(ctx, domain.NotificationMessage{
-		Channel:    cli.Name(),
-		UserID:     chatID,
-		Title:      title,
-		Text:       text,
-		Buttons:    buttons,
-		ForcePlain: true,
+		Channel:  cli.Name(),
+		UserID:   chatID,
+		Title:    view.Title,
+		Text:     view.Text,
+		RichHTML: view.RichHTML,
+		Buttons:  view.Buttons,
 	})
 	return err
 }
@@ -243,49 +308,66 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 	if cmd, args, isCmd := parseTelegramCommand(text); isCmd {
 		switch cmd {
 		case "start", "help":
-			title, body, btns := rt.buildHelpView()
-			return rt.reply(ctx, chatID, title, body, btns)
+			return rt.replyView(ctx, chatID, rt.buildHelpView())
 		case "version":
-			title, body, btns := rt.buildVersionView(ctx)
-			return rt.reply(ctx, chatID, title, body, btns)
+			return rt.replyView(ctx, chatID, rt.buildVersionView(ctx))
 		case "subscribes", "subscribe", "subs":
-			title, body, btns := rt.buildSubscribesView(ctx, 1, args, rt.isAdmin(msg.From))
-			return rt.reply(ctx, chatID, title, body, btns)
+			return rt.replyView(ctx, chatID, rt.buildSubscribesView(ctx, 1, args, rt.isAdmin(msg.From)))
 		case "downloading", "download", "dl":
-			title, body, btns := rt.buildDownloadingView(ctx)
-			return rt.reply(ctx, chatID, title, body, btns)
+			return rt.replyView(ctx, chatID, rt.buildDownloadingView(ctx))
 		case "sites", "site":
-			title, body, btns := rt.buildSitesView(ctx)
-			return rt.reply(ctx, chatID, title, body, btns)
+			return rt.replyView(ctx, chatID, rt.buildSitesView(ctx))
 		case "cookiecloud":
 			if !rt.isAdmin(msg.From) {
 				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行 CookieCloud 同步命令。", nil)
 			}
-			title, body := rt.triggerSchedulerJob(ctx, scheduler.JobCookieCloud, "CookieCloud 站点同步")
-			return rt.reply(ctx, chatID, title, body, nil)
+			return rt.replyView(ctx, chatID, rt.triggerSchedulerJob(ctx, scheduler.JobCookieCloud, "CookieCloud 站点同步"))
 		case "mediaserver_sync":
 			if !rt.isAdmin(msg.From) {
 				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行媒体服务器同步命令。", nil)
 			}
-			title, body := rt.triggerMediaServerSync(ctx)
-			return rt.reply(ctx, chatID, title, body, nil)
+			return rt.replyView(ctx, chatID, rt.triggerMediaServerSync(ctx))
 		case "transfer":
 			if !rt.isAdmin(msg.From) {
 				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行下载文件整理命令。", nil)
 			}
-			title, body := rt.triggerSchedulerJob(ctx, scheduler.JobTransfer, "下载文件整理")
-			return rt.reply(ctx, chatID, title, body, nil)
+			return rt.replyView(ctx, chatID, rt.triggerSchedulerJob(ctx, scheduler.JobTransfer, "下载文件整理"))
 		case "clear_cache":
 			if !rt.isAdmin(msg.From) {
 				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行清理缓存命令。", nil)
 			}
 			removed := rt.performClearCache()
-			return rt.reply(ctx, chatID, "🧹 缓存清理完成", fmt.Sprintf("已清理 %d 条运行内存缓存、识别缓存与订阅日历缓存。", removed), nil)
+			nowStr := time.Now().Format("15:04:05")
+			plain := fmt.Sprintf("已清理 %d 条运行内存缓存、识别缓存与订阅日历缓存。", removed)
+			rich := buildSimpleRichCard(
+				"🧹 缓存清理完成",
+				[][2]string{
+					{"清理条目", fmt.Sprintf("<code>%d</code> 条", removed)},
+					{"清理范围", "内存缓存 · 识别缓存 · 订阅日历"},
+				},
+				nil,
+				"完成于 "+nowStr,
+			)
+			return rt.replyView(ctx, chatID, tgBotView{
+				Title:    "🧹 缓存清理完成",
+				Text:     plain,
+				RichHTML: rich,
+				Buttons:  nil,
+			})
 		default:
-			return rt.reply(ctx, chatID, "❓ 未知命令", fmt.Sprintf("未识别的命令 /%s，可点击下方按钮或发送 /help 查看可用指令。", cmd), [][]domain.ActionButton{
-				{
-					{Text: "📖 查看帮助", CallbackData: "tg_nav:help"},
-					{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
+			plain := fmt.Sprintf("未识别的命令 /%s，可点击下方按钮或发送 /help 查看可用指令。", cmd)
+			rich := buildSimpleRichCard(
+				"❓ 未知命令",
+				nil,
+				[]string{fmt.Sprintf("未识别的命令 <code>/%s</code>，请查看命令菜单或点击下方帮助。", html.EscapeString(cmd))},
+				"",
+			)
+			return rt.replyView(ctx, chatID, tgBotView{
+				Title:    "❓ 未知命令",
+				Text:     plain,
+				RichHTML: rich,
+				Buttons: [][]domain.ActionButton{
+					{{Text: "📖 查看帮助", CallbackData: "tg_nav:help"}},
 				},
 			})
 		}
@@ -315,20 +397,15 @@ func (rt *tgBotRuntime) handleCallback(ctx context.Context, cb *notify.TelegramC
 		target := strings.TrimPrefix(data, "tg_nav:")
 		switch target {
 		case "help":
-			t, b, btns := rt.buildHelpView()
-			return &notify.CallbackResponse{ToastText: "已打开帮助", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+			return rt.buildHelpView().toCallbackResponse("已打开帮助"), nil
 		case "sub":
-			t, b, btns := rt.buildSubscribesView(ctx, 1, "", rt.isAdmin(&fromCopy))
-			return &notify.CallbackResponse{ToastText: "已刷新订阅列表", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+			return rt.buildSubscribesView(ctx, 1, "", rt.isAdmin(&fromCopy)).toCallbackResponse("已刷新订阅列表"), nil
 		case "dl":
-			t, b, btns := rt.buildDownloadingView(ctx)
-			return &notify.CallbackResponse{ToastText: "已刷新下载队列", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+			return rt.buildDownloadingView(ctx).toCallbackResponse("已刷新下载队列"), nil
 		case "sites":
-			t, b, btns := rt.buildSitesView(ctx)
-			return &notify.CallbackResponse{ToastText: "已刷新站点概览", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+			return rt.buildSitesView(ctx).toCallbackResponse("已刷新站点概览"), nil
 		case "ver":
-			t, b, btns := rt.buildVersionView(ctx)
-			return &notify.CallbackResponse{ToastText: "已刷新系统状态", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+			return rt.buildVersionView(ctx).toCallbackResponse("已刷新系统状态"), nil
 		}
 	}
 
@@ -378,7 +455,7 @@ func (rt *tgBotRuntime) handleCallback(ctx context.Context, cb *notify.TelegramC
 	return &notify.CallbackResponse{ToastText: "指令已接收"}, nil
 }
 
-func (rt *tgBotRuntime) buildHelpView() (string, string, [][]domain.ActionButton) {
+func (rt *tgBotRuntime) buildHelpView() tgBotView {
 	lines := []string{
 		"可用斜杠命令：",
 		"• /subscribes [关键词] — 查看与管理订阅（暂停/恢复/搜索）",
@@ -394,6 +471,19 @@ func (rt *tgBotRuntime) buildHelpView() (string, string, [][]domain.ActionButton
 		"• 直接发送影视名称即可搜索并点击按钮一键订阅",
 		"• 直接发送磁力 / ed2k / 115 分享链接将自动提交入库",
 	}
+	var rich strings.Builder
+	rich.WriteString("<p><b>🤖 MoviePilot-Neo-Go 交互指南</b></p>\n")
+	rich.WriteString("<table>\n")
+	rich.WriteString("<tr><td><code>/subscribes</code></td><td>查看与管理当前订阅（支持关键词筛选）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/downloading</code></td><td>查看正在下载任务、速率与一键启停</td></tr>\n")
+	rich.WriteString("<tr><td><code>/sites</code></td><td>查看已启用站点概览</td></tr>\n")
+	rich.WriteString("<tr><td><code>/version</code></td><td>查看版本、运行环境与模块状态</td></tr>\n")
+	rich.WriteString("<tr><td><code>/cookiecloud</code></td><td>触发 CookieCloud 站点同步（管理员）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/mediaserver_sync</code></td><td>触发媒体服务器数据同步（管理员）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/transfer</code></td><td>触发下载文件立即整理（管理员）</td></tr>\n")
+	rich.WriteString("<tr><td><code>/clear_cache</code></td><td>清理内存、识别与日历缓存（管理员）</td></tr>\n")
+	rich.WriteString("</table>\n<hr/>\n")
+	rich.WriteString("<p><b>💡 快捷交互</b><br/>• 直接发送片名即可搜片并一键订阅<br/>• 直接发送磁力 / ed2k / 115 链接自动离线入库</p>")
 	btns := [][]domain.ActionButton{
 		{
 			{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
@@ -401,13 +491,18 @@ func (rt *tgBotRuntime) buildHelpView() (string, string, [][]domain.ActionButton
 		},
 		{
 			{Text: "🌐 站点状态", CallbackData: "tg_nav:sites"},
-			{Text: "ℹ️ 版本状态", CallbackData: "tg_nav:ver"},
+			{Text: "ℹ️ 系统状态", CallbackData: "tg_nav:ver"},
 		},
 	}
-	return "🤖 MoviePilot-Neo-Go 交互指南", strings.Join(lines, "\n"), btns
+	return tgBotView{
+		Title:    "🤖 MoviePilot-Neo-Go 交互指南",
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: rich.String(),
+		Buttons:  btns,
+	}
 }
 
-func (rt *tgBotRuntime) buildVersionView(ctx context.Context) (string, string, [][]domain.ActionButton) {
+func (rt *tgBotRuntime) buildVersionView(ctx context.Context) tgBotView {
 	ver := strings.TrimSpace(config.AppVersion)
 	if ver == "" {
 		ver = "dev"
@@ -447,25 +542,42 @@ func (rt *tgBotRuntime) buildVersionView(ctx context.Context) (string, string, [
 	lines := []string{
 		fmt.Sprintf("版本：%s", ver),
 	}
+	verDisplay := fmt.Sprintf("<code>%s</code>", html.EscapeString(ver))
 	if sha != "" && sha != "dev" {
 		lines = append(lines, fmt.Sprintf("构建：%s", sha))
+		verDisplay += fmt.Sprintf(" (<code>%s</code>)", html.EscapeString(sha))
+	}
+	kvRows := [][2]string{
+		{"版本", verDisplay},
 	}
 	if bt := strings.TrimSpace(config.BuildTime); bt != "" && bt != "unknown" {
 		lines = append(lines, fmt.Sprintf("时间：%s", bt))
+		kvRows = append(kvRows, [2]string{"构建时间", fmt.Sprintf("<code>%s</code>", html.EscapeString(bt))})
 	}
+	envStr := fmt.Sprintf("%s (%s/%s)", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	lines = append(lines,
-		fmt.Sprintf("运行环境：%s (%s/%s)", runtime.Version(), runtime.GOOS, runtime.GOARCH),
+		"运行环境："+envStr,
 		fmt.Sprintf("活跃订阅：%d · 启用站点：%d", subCount, siteCount),
 		fmt.Sprintf("下载器：%d · 媒体服务器：%d · 缓存条目：%d", dlCount, msCount, cacheSize),
 	)
+	kvRows = append(kvRows,
+		[2]string{"运行环境", fmt.Sprintf("<code>%s</code>", html.EscapeString(envStr))},
+		[2]string{"活跃订阅", fmt.Sprintf("<b>%d</b> 个", subCount)},
+		[2]string{"启用站点", fmt.Sprintf("<b>%d</b> 个", siteCount)},
+		[2]string{"外设服务", fmt.Sprintf("下载器 <b>%d</b> · 媒体服 <b>%d</b>", dlCount, msCount)},
+		[2]string{"运行缓存", fmt.Sprintf("<code>%d</code> 条", cacheSize)},
+	)
+	// Issue #32：/version 仅保留与系统状态强相关的「刷新」按钮，减少重复入口
 	btns := [][]domain.ActionButton{
-		{
-			{Text: "🔄 刷新", CallbackData: "tg_nav:ver"},
-			{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
-			{Text: "⬇️ 正在下载", CallbackData: "tg_nav:dl"},
-		},
+		{{Text: "🔄 刷新", CallbackData: "tg_nav:ver"}},
 	}
-	return "ℹ️ MoviePilot-Neo-Go 系统状态", strings.Join(lines, "\n"), btns
+	title := "ℹ️ MoviePilot-Neo-Go 系统状态"
+	return tgBotView{
+		Title:    title,
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: buildSimpleRichCard(title, kvRows, nil, "更新于 "+time.Now().Format("15:04:05")),
+		Buttons:  btns,
+	}
 }
 
 func tgSubStateBadge(state string) string {
@@ -551,13 +663,22 @@ func (rt *tgBotRuntime) loadSubscribesSorted(ctx context.Context, keyword string
 	return filtered, nil
 }
 
-func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keyword string, isAdmin bool) (string, string, [][]domain.ActionButton) {
+func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keyword string, isAdmin bool) tgBotView {
 	if rt.deps.SubscribeRepo == nil {
-		return "📋 订阅列表", "订阅仓库未就绪。", nil
+		return tgBotView{
+			Title:    "📋 订阅列表",
+			Text:     "订阅仓库未就绪。",
+			RichHTML: buildSimpleRichCard("📋 订阅列表", nil, []string{"订阅仓库未就绪。"}, ""),
+		}
 	}
 	subs, err := rt.loadSubscribesSorted(ctx, keyword)
 	if err != nil {
-		return "📋 订阅列表", "读取订阅失败：" + err.Error(), nil
+		msg := "读取订阅失败：" + err.Error()
+		return tgBotView{
+			Title:    "📋 订阅列表",
+			Text:     msg,
+			RichHTML: buildSimpleRichCard("📋 订阅列表", nil, []string{html.EscapeString(msg)}, ""),
+		}
 	}
 	total := len(subs)
 	if total == 0 {
@@ -565,8 +686,13 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 		if strings.TrimSpace(keyword) != "" {
 			msg = fmt.Sprintf("未找到匹配「%s」的订阅。", strings.TrimSpace(keyword))
 		}
-		return "📋 订阅列表", msg, [][]domain.ActionButton{
-			{{Text: "🔄 刷新", CallbackData: "tg_sub:page:1"}},
+		return tgBotView{
+			Title:    "📋 订阅列表",
+			Text:     msg,
+			RichHTML: buildSimpleRichCard("📋 订阅列表", nil, []string{html.EscapeString(msg)}, "更新于 "+time.Now().Format("15:04:05")),
+			Buttons: [][]domain.ActionButton{
+				{{Text: "🔄 刷新", CallbackData: "tg_sub:page:1"}},
+			},
 		}
 	}
 	totalPages := (total + tgSubscribePageSize - 1) / tgSubscribePageSize
@@ -584,31 +710,49 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 	pageItems := subs[start:end]
 
 	var lines []string
+	var summary string
 	if strings.TrimSpace(keyword) != "" {
-		lines = append(lines, fmt.Sprintf("筛选「%s」：共 %d 条（第 %d/%d 页）", strings.TrimSpace(keyword), total, page, totalPages))
+		summary = fmt.Sprintf("筛选「%s」 · 共 %d 条 · 第 %d/%d 页", strings.TrimSpace(keyword), total, page, totalPages)
 	} else {
-		lines = append(lines, fmt.Sprintf("共 %d 条订阅（第 %d/%d 页）", total, page, totalPages))
+		summary = fmt.Sprintf("共 %d 条订阅 · 第 %d/%d 页", total, page, totalPages)
 	}
-	lines = append(lines, "")
+	lines = append(lines, summary, "")
+
+	title := fmt.Sprintf("📋 订阅列表（%d）", total)
+	var rich strings.Builder
+	rich.WriteString("<p><b>")
+	rich.WriteString(html.EscapeString(title))
+	rich.WriteString("</b></p>\n<table>\n")
+	rich.WriteString("<tr><th>#</th><th>片名</th><th>进度与状态</th></tr>\n")
 
 	var buttons [][]domain.ActionButton
 	for idx, sub := range pageItems {
+		seq := start + idx + 1
 		yearPart := ""
 		if strings.TrimSpace(sub.Year) != "" {
 			yearPart = " (" + strings.TrimSpace(sub.Year) + ")"
 		}
+		badge := tgSubStateBadge(sub.State)
+		prog := tgSubProgressText(sub)
 		lines = append(lines, fmt.Sprintf("%d. %s%s  #%d\n   %s · %s",
-			start+idx+1,
+			seq,
 			sub.Name,
 			yearPart,
 			sub.ID,
-			tgSubStateBadge(sub.State),
-			tgSubProgressText(sub),
+			badge,
+			prog,
 		))
-		shortTitle := truncateRunes(sub.Name, 10)
-		toggleLabel := fmt.Sprintf("⏸ 暂停 %s", shortTitle)
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td><b>%s</b>%s</td><td>%s<br/><code>%s</code></td></tr>\n",
+			seq,
+			html.EscapeString(sub.Name),
+			html.EscapeString(yearPart),
+			html.EscapeString(badge),
+			html.EscapeString(prog),
+		))
+		shortTitle := truncateRunes(sub.Name, 7)
+		toggleLabel := fmt.Sprintf("⏸ %d.%s", seq, shortTitle)
 		if strings.EqualFold(sub.State, "S") {
-			toggleLabel = fmt.Sprintf("▶️ 恢复 %s", shortTitle)
+			toggleLabel = fmt.Sprintf("▶️ %d.%s", seq, shortTitle)
 		}
 		row := []domain.ActionButton{
 			{Text: toggleLabel, CallbackData: fmt.Sprintf("tg_sub:toggle:%d:%d", sub.ID, page)},
@@ -622,6 +766,9 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 		}
 		buttons = append(buttons, row)
 	}
+	rich.WriteString("</table>\n<footer>")
+	rich.WriteString(html.EscapeString(summary + " · " + time.Now().Format("15:04:05")))
+	rich.WriteString("</footer>")
 
 	navRow := make([]domain.ActionButton, 0, 3)
 	if page > 1 {
@@ -633,7 +780,12 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 	}
 	buttons = append(buttons, navRow)
 
-	return fmt.Sprintf("📋 订阅列表（%d）", total), strings.Join(lines, "\n"), buttons
+	return tgBotView{
+		Title:    title,
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: rich.String(),
+		Buttons:  buttons,
+	}
 }
 
 func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string, from *notify.TelegramUser) (*notify.CallbackResponse, error) {
@@ -646,8 +798,7 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 	switch action {
 	case "page":
 		page, _ := strconv.Atoi(parts[2])
-		t, b, btns := rt.buildSubscribesView(ctx, page, "", isAdmin)
-		return &notify.CallbackResponse{ToastText: fmt.Sprintf("第 %d 页", maxInt(page, 1)), UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildSubscribesView(ctx, page, "", isAdmin).toCallbackResponse(fmt.Sprintf("第 %d 页", maxInt(page, 1))), nil
 	case "toggle":
 		if len(parts) < 4 || rt.deps.SubscribeRepo == nil {
 			return &notify.CallbackResponse{ToastText: "订阅服务未就绪"}, nil
@@ -672,8 +823,7 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 		if err := rt.deps.SubscribeRepo.SaveSubscribe(ctx, sub); err != nil {
 			return &notify.CallbackResponse{ToastText: "状态更新失败: " + err.Error(), ShowAlert: true}, nil
 		}
-		t, b, btns := rt.buildSubscribesView(ctx, page, "", isAdmin)
-		return &notify.CallbackResponse{ToastText: toast, UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildSubscribesView(ctx, page, "", isAdmin).toCallbackResponse(toast), nil
 	case "search":
 		if len(parts) < 4 || rt.deps.SubscribeChain == nil || rt.deps.SubscribeRepo == nil {
 			return &notify.CallbackResponse{ToastText: "订阅搜索引擎未就绪"}, nil
@@ -714,8 +864,7 @@ func (rt *tgBotRuntime) handleSubscribeCallback(ctx context.Context, data string
 		if err := rt.deps.SubscribeRepo.ArchiveSubscribe(ctx, sub); err != nil {
 			return &notify.CallbackResponse{ToastText: "删除订阅失败: " + err.Error(), ShowAlert: true}, nil
 		}
-		t, b, btns := rt.buildSubscribesView(ctx, page, "", isAdmin)
-		return &notify.CallbackResponse{ToastText: "已删除订阅：" + truncateRunes(sub.Name, 14), UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildSubscribesView(ctx, page, "", isAdmin).toCallbackResponse("已删除订阅：" + truncateRunes(sub.Name, 14)), nil
 	default:
 		return &notify.CallbackResponse{ToastText: "未知订阅操作"}, nil
 	}
@@ -768,20 +917,39 @@ func (rt *tgBotRuntime) collectDownloadingItems(ctx context.Context) ([]string, 
 	return names, items, totalDown, totalUp
 }
 
-func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) (string, string, [][]domain.ActionButton) {
+func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 	if rt.deps.Downloader == nil {
-		return "⬇️ 正在下载", "未配置下载器管理器。", nil
+		return tgBotView{
+			Title:    "⬇️ 正在下载",
+			Text:     "未配置下载器管理器。",
+			RichHTML: buildSimpleRichCard("⬇️ 正在下载", nil, []string{"未配置下载器管理器。"}, ""),
+		}
 	}
 	names, items, totalDown, totalUp := rt.collectDownloadingItems(ctx)
 	if len(names) == 0 {
-		return "⬇️ 正在下载", "当前未配置任何已启用的下载器。", nil
+		return tgBotView{
+			Title:    "⬇️ 正在下载",
+			Text:     "当前未配置任何已启用的下载器。",
+			RichHTML: buildSimpleRichCard("⬇️ 正在下载", nil, []string{"当前未配置任何已启用的下载器。"}, ""),
+		}
 	}
-	header := fmt.Sprintf("全局速率：↓ %s/s · ↑ %s/s（下载器 %d 台）", formatBytesHuman(totalDown), formatBytesHuman(totalUp), len(names))
+	downStr := formatBytesHuman(totalDown) + "/s"
+	upStr := formatBytesHuman(totalUp) + "/s"
+	header := fmt.Sprintf("全局速率：↓ %s · ↑ %s（下载器 %d 台）", downStr, upStr, len(names))
+	summaryRows := [][2]string{
+		{"下载速率", fmt.Sprintf("<code>↓ %s</code>", html.EscapeString(downStr))},
+		{"上传速率", fmt.Sprintf("<code>↑ %s</code>", html.EscapeString(upStr))},
+		{"下载器", fmt.Sprintf("<b>%d</b> 台 · 进行中 <b>%d</b> 项", len(names), len(items))},
+	}
+	// Issue #32：无进行中下载任务时仅显示「刷新」按钮
 	if len(items) == 0 {
-		return "⬇️ 正在下载（0）", header + "\n\n当前没有进行中的下载任务。", [][]domain.ActionButton{
-			{
-				{Text: "🔄 刷新", CallbackData: "tg_dl:refresh"},
-				{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
+		title := "⬇️ 正在下载（0）"
+		return tgBotView{
+			Title:    title,
+			Text:     header + "\n\n当前没有进行中的下载任务。",
+			RichHTML: buildSimpleRichCard(title, summaryRows, []string{"当前没有进行中的下载任务。"}, "更新于 "+time.Now().Format("15:04:05")),
+			Buttons: [][]domain.ActionButton{
+				{{Text: "🔄 刷新", CallbackData: "tg_dl:refresh"}},
 			},
 		}
 	}
@@ -790,7 +958,34 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) (string, strin
 		limit = 8
 	}
 	lines := []string{header, ""}
-	var buttons [][]domain.ActionButton
+	title := fmt.Sprintf("⬇️ 正在下载（%d）", len(items))
+
+	var rich strings.Builder
+	rich.WriteString("<p><b>")
+	rich.WriteString(html.EscapeString(title))
+	rich.WriteString("</b></p>\n<table>\n")
+	for _, r := range summaryRows {
+		rich.WriteString("<tr><td><b>")
+		rich.WriteString(html.EscapeString(r[0]))
+		rich.WriteString("</b></td><td>")
+		rich.WriteString(r[1])
+		rich.WriteString("</td></tr>\n")
+	}
+	rich.WriteString("</table>\n<hr/>\n<table>\n")
+	rich.WriteString("<tr><th>#</th><th>任务</th><th>进度与速率</th></tr>\n")
+
+	var (
+		taskBtns  []domain.ActionButton
+		hasActive bool
+		hasPaused bool
+	)
+	for _, entry := range items {
+		if entry.Item.IsPaused {
+			hasPaused = true
+		} else {
+			hasActive = true
+		}
+	}
 	for i := 0; i < limit; i++ {
 		entry := items[i]
 		tor := entry.Item
@@ -809,36 +1004,133 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) (string, strin
 			formatBytesHuman(tor.Size),
 			formatBytesHuman(tor.DownloadSpeed),
 		))
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s <b>%s</b><br/><code>%s</code></td><td><b>%.1f%%</b> · %s<br/><code>↓ %s/s</code></td></tr>\n",
+			i+1,
+			statusIcon,
+			html.EscapeString(truncateRunes(tor.Name, 32)),
+			html.EscapeString(entry.DLName),
+			tor.Progress,
+			html.EscapeString(formatBytesHuman(tor.Size)),
+			html.EscapeString(formatBytesHuman(tor.DownloadSpeed)),
+		))
 		hashKey := strings.ToLower(strings.TrimSpace(tor.Hash))
 		if len(hashKey) > 12 {
 			hashKey = hashKey[:12]
 		}
 		if hashKey != "" {
 			if tor.IsPaused {
-				buttons = append(buttons, []domain.ActionButton{
-					{Text: fmt.Sprintf("▶️ 恢复 #%d %s", i+1, truncateRunes(tor.Name, 14)), CallbackData: fmt.Sprintf("tg_dl:resume:%d:%s", entry.DLIdx, hashKey)},
+				taskBtns = append(taskBtns, domain.ActionButton{
+					Text:         fmt.Sprintf("▶️ 恢复 #%d", i+1),
+					CallbackData: fmt.Sprintf("tg_dl:resume:%d:%s", entry.DLIdx, hashKey),
 				})
 			} else {
-				buttons = append(buttons, []domain.ActionButton{
-					{Text: fmt.Sprintf("⏸ 暂停 #%d %s", i+1, truncateRunes(tor.Name, 14)), CallbackData: fmt.Sprintf("tg_dl:pause:%d:%s", entry.DLIdx, hashKey)},
+				taskBtns = append(taskBtns, domain.ActionButton{
+					Text:         fmt.Sprintf("⏸ 暂停 #%d", i+1),
+					CallbackData: fmt.Sprintf("tg_dl:pause:%d:%s", entry.DLIdx, hashKey),
 				})
 			}
 		}
 	}
+	rich.WriteString("</table>\n")
 	if len(items) > limit {
-		lines = append(lines, fmt.Sprintf("\n…其余 %d 条未展开，请前往 Web 下载页查看。", len(items)-limit))
+		moreMsg := fmt.Sprintf("其余 %d 条未展开，请前往 Web 下载页查看。", len(items)-limit)
+		lines = append(lines, "\n…"+moreMsg)
+		rich.WriteString("<p>")
+		rich.WriteString(html.EscapeString("…" + moreMsg))
+		rich.WriteString("</p>\n")
 	}
-	buttons = append(buttons, []domain.ActionButton{
-		{Text: "🔄 刷新进度", CallbackData: "tg_dl:refresh"},
-		{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
-	})
-	return fmt.Sprintf("⬇️ 正在下载（%d）", len(items)), strings.Join(lines, "\n"), buttons
+	rich.WriteString("<footer>更新于 ")
+	rich.WriteString(time.Now().Format("15:04:05"))
+	rich.WriteString("</footer>")
+
+	// 移动端每行 2 枚短按钮，避免文字截断
+	var buttons [][]domain.ActionButton
+	for i := 0; i < len(taskBtns); i += 2 {
+		end := i + 2
+		if end > len(taskBtns) {
+			end = len(taskBtns)
+		}
+		buttons = append(buttons, taskBtns[i:end])
+	}
+	// Issue #32：底部仅放与下载队列直接相关的操作（刷新 / 暂停全部 / 恢复全部），去除无关「订阅列表」
+	bottomRow := []domain.ActionButton{
+		{Text: "🔄 刷新", CallbackData: "tg_dl:refresh"},
+	}
+	if hasActive {
+		bottomRow = append(bottomRow, domain.ActionButton{Text: "⏸ 暂停全部", CallbackData: "tg_dl:pause_all"})
+	}
+	if hasPaused {
+		bottomRow = append(bottomRow, domain.ActionButton{Text: "▶️ 恢复全部", CallbackData: "tg_dl:resume_all"})
+	}
+	buttons = append(buttons, bottomRow)
+
+	return tgBotView{
+		Title:    title,
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: rich.String(),
+		Buttons:  buttons,
+	}
 }
 
 func (rt *tgBotRuntime) handleDownloadCallback(ctx context.Context, data string, _ *notify.TelegramUser) (*notify.CallbackResponse, error) {
 	if data == "tg_dl:refresh" {
-		t, b, btns := rt.buildDownloadingView(ctx)
-		return &notify.CallbackResponse{ToastText: "已刷新下载任务", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildDownloadingView(ctx).toCallbackResponse("已刷新下载任务"), nil
+	}
+	if data == "tg_dl:pause_all" || data == "tg_dl:resume_all" {
+		if rt.deps.Downloader == nil {
+			return &notify.CallbackResponse{ToastText: "下载器管理器未就绪"}, nil
+		}
+		pauseAll := data == "tg_dl:pause_all"
+		_, items, _, _ := rt.collectDownloadingItems(ctx)
+		byDL := make(map[string][]string)
+		for _, entry := range items {
+			h := strings.TrimSpace(entry.Item.Hash)
+			if h == "" {
+				continue
+			}
+			if pauseAll && !entry.Item.IsPaused {
+				byDL[entry.DLName] = append(byDL[entry.DLName], h)
+			} else if !pauseAll && entry.Item.IsPaused {
+				byDL[entry.DLName] = append(byDL[entry.DLName], h)
+			}
+		}
+		if len(byDL) == 0 {
+			msg := "当前没有可暂停的下载任务"
+			if !pauseAll {
+				msg = "当前没有可恢复的暂停任务"
+			}
+			return rt.buildDownloadingView(ctx).toCallbackResponse(msg), nil
+		}
+		var affected, failed int
+		for dlName, hashes := range byDL {
+			drv, err := rt.deps.Downloader.Get(dlName)
+			if err != nil || drv == nil {
+				failed += len(hashes)
+				continue
+			}
+			var opErr error
+			if pauseAll {
+				opErr = drv.StopTorrents(ctx, hashes)
+			} else {
+				opErr = drv.StartTorrents(ctx, hashes)
+			}
+			if opErr != nil {
+				failed += len(hashes)
+			} else {
+				affected += len(hashes)
+			}
+		}
+		verb := "暂停"
+		if !pauseAll {
+			verb = "恢复"
+		}
+		toast := fmt.Sprintf("已%s %d 个下载任务", verb, affected)
+		if failed > 0 {
+			toast = fmt.Sprintf("已%s %d 个，失败 %d 个", verb, affected, failed)
+		}
+		resp := rt.buildDownloadingView(ctx).toCallbackResponse(toast)
+		resp.ShowAlert = failed > 0 && affected == 0
+		return resp, nil
 	}
 	parts := strings.Split(data, ":")
 	if len(parts) < 4 || rt.deps.Downloader == nil {
@@ -874,34 +1166,40 @@ func (rt *tgBotRuntime) handleDownloadCallback(ctx context.Context, data string,
 		}
 	}
 	if fullHash == "" {
-		t, b, btns := rt.buildDownloadingView(ctx)
-		return &notify.CallbackResponse{ToastText: "任务已不存在或已完成", UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildDownloadingView(ctx).toCallbackResponse("任务已不存在或已完成"), nil
 	}
 	switch action {
 	case "pause":
 		if err := drv.StopTorrents(ctx, []string{fullHash}); err != nil {
 			return &notify.CallbackResponse{ToastText: "暂停失败: " + err.Error(), ShowAlert: true}, nil
 		}
-		t, b, btns := rt.buildDownloadingView(ctx)
-		return &notify.CallbackResponse{ToastText: "已暂停：" + truncateRunes(torName, 14), UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildDownloadingView(ctx).toCallbackResponse("已暂停：" + truncateRunes(torName, 14)), nil
 	case "resume":
 		if err := drv.StartTorrents(ctx, []string{fullHash}); err != nil {
 			return &notify.CallbackResponse{ToastText: "恢复失败: " + err.Error(), ShowAlert: true}, nil
 		}
-		t, b, btns := rt.buildDownloadingView(ctx)
-		return &notify.CallbackResponse{ToastText: "已恢复：" + truncateRunes(torName, 14), UpdateCard: true, UpdatedTitle: t, UpdatedText: b, Buttons: btns}, nil
+		return rt.buildDownloadingView(ctx).toCallbackResponse("已恢复：" + truncateRunes(torName, 14)), nil
 	default:
 		return &notify.CallbackResponse{ToastText: "未知下载动作"}, nil
 	}
 }
 
-func (rt *tgBotRuntime) buildSitesView(ctx context.Context) (string, string, [][]domain.ActionButton) {
+func (rt *tgBotRuntime) buildSitesView(ctx context.Context) tgBotView {
 	if rt.deps.DB == nil {
-		return "🌐 站点概览", "数据库未就绪。", nil
+		return tgBotView{
+			Title:    "🌐 站点概览",
+			Text:     "数据库未就绪。",
+			RichHTML: buildSimpleRichCard("🌐 站点概览", nil, []string{"数据库未就绪。"}, ""),
+		}
 	}
 	sites, err := rt.deps.DB.ListSites(ctx)
 	if err != nil {
-		return "🌐 站点概览", "读取站点列表失败：" + err.Error(), nil
+		msg := "读取站点列表失败：" + err.Error()
+		return tgBotView{
+			Title:    "🌐 站点概览",
+			Text:     msg,
+			RichHTML: buildSimpleRichCard("🌐 站点概览", nil, []string{html.EscapeString(msg)}, ""),
+		}
 	}
 	active := make([]db.SiteRow, 0, len(sites))
 	for _, st := range sites {
@@ -915,15 +1213,23 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) (string, string, [][
 		}
 		return active[i].ID < active[j].ID
 	})
+	title := "🌐 站点状态概览"
 	lines := []string{
 		fmt.Sprintf("站点总数：%d · 已启用：%d", len(sites), len(active)),
 	}
+	var rich strings.Builder
+	rich.WriteString("<p><b>")
+	rich.WriteString(html.EscapeString(title))
+	rich.WriteString("</b></p>\n<table>\n")
+	rich.WriteString(fmt.Sprintf("<tr><td><b>站点总数</b></td><td><b>%d</b> 个（已启用 <b>%d</b>）</td></tr>\n", len(sites), len(active)))
+	rich.WriteString("</table>\n")
 	if len(active) > 0 {
 		lines = append(lines, "")
 		limit := len(active)
 		if limit > 15 {
 			limit = 15
 		}
+		rich.WriteString("<hr/>\n<table>\n<tr><th>#</th><th>站点</th><th>类型</th></tr>\n")
 		for i := 0; i < limit; i++ {
 			st := active[i]
 			tag := "PT"
@@ -933,38 +1239,97 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) (string, string, [][
 				tag = "RSS"
 			}
 			lines = append(lines, fmt.Sprintf("%d. %s [%s] (%s)", i+1, st.Name, tag, st.Domain))
+			rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td><b>%s</b><br/><code>%s</code></td><td><code>%s</code></td></tr>\n",
+				i+1,
+				html.EscapeString(st.Name),
+				html.EscapeString(st.Domain),
+				html.EscapeString(tag),
+			))
 		}
+		rich.WriteString("</table>\n")
 		if len(active) > limit {
 			lines = append(lines, fmt.Sprintf("…其余 %d 个已启用站点已折叠", len(active)-limit))
+			rich.WriteString(fmt.Sprintf("<details><summary>展开其余 %d 个站点</summary><table>\n", len(active)-limit))
+			for i := limit; i < len(active); i++ {
+				st := active[i]
+				rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code></td></tr>\n",
+					i+1, html.EscapeString(st.Name), html.EscapeString(st.Domain)))
+			}
+			rich.WriteString("</table></details>\n")
 		}
 	}
+	rich.WriteString("<footer>更新于 ")
+	rich.WriteString(time.Now().Format("15:04:05"))
+	rich.WriteString("</footer>")
+	// Issue #32：/sites 仅保留与站点视图相关的「刷新」按钮
 	btns := [][]domain.ActionButton{
-		{
-			{Text: "🔄 刷新", CallbackData: "tg_nav:sites"},
-			{Text: "📋 订阅列表", CallbackData: "tg_nav:sub"},
-		},
+		{{Text: "🔄 刷新", CallbackData: "tg_nav:sites"}},
 	}
-	return "🌐 站点状态概览", strings.Join(lines, "\n"), btns
+	return tgBotView{
+		Title:    title,
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: rich.String(),
+		Buttons:  btns,
+	}
 }
 
-func (rt *tgBotRuntime) triggerSchedulerJob(_ context.Context, jobID, label string) (string, string) {
+func (rt *tgBotRuntime) triggerSchedulerJob(_ context.Context, jobID, label string) tgBotView {
 	if rt.deps.Scheduler == nil {
-		return "⚠️ 调度器未就绪", fmt.Sprintf("无法触发「%s」：系统定时调度器未初始化。", label)
+		plain := fmt.Sprintf("无法触发「%s」：系统定时调度器未初始化。", label)
+		return tgBotView{
+			Title:    "⚠️ 调度器未就绪",
+			Text:     plain,
+			RichHTML: buildSimpleRichCard("⚠️ 调度器未就绪", nil, []string{html.EscapeString(plain)}, ""),
+		}
 	}
 	if err := rt.deps.Scheduler.TriggerAsync(jobID); err != nil {
-		return "⚠️ 触发失败", fmt.Sprintf("触发「%s」失败：%s", label, err.Error())
+		plain := fmt.Sprintf("触发「%s」失败：%s", label, err.Error())
+		return tgBotView{
+			Title:    "⚠️ 触发失败",
+			Text:     plain,
+			RichHTML: buildSimpleRichCard("⚠️ 触发失败", [][2]string{{"任务", html.EscapeString(label)}, {"原因", html.EscapeString(err.Error())}}, nil, ""),
+		}
 	}
-	return "✅ 任务已触发", fmt.Sprintf("已在后台启动「%s」，执行进度与详情可在 Web 控制台或日志查看。", label)
+	plain := fmt.Sprintf("已在后台启动「%s」，执行进度与详情可在 Web 控制台或日志查看。", label)
+	return tgBotView{
+		Title: "✅ 任务已触发",
+		Text:  plain,
+		RichHTML: buildSimpleRichCard(
+			"✅ 任务已触发",
+			[][2]string{
+				{"任务名称", "<b>" + html.EscapeString(label) + "</b>"},
+				{"运行状态", "已转入后台异步执行"},
+			},
+			[]string{"执行进度与详情可在 Web 控制台或日志查看。"},
+			"触发于 "+time.Now().Format("15:04:05"),
+		),
+	}
 }
 
-func (rt *tgBotRuntime) triggerMediaServerSync(ctx context.Context) (string, string) {
+func (rt *tgBotRuntime) triggerMediaServerSync(ctx context.Context) tgBotView {
 	if rt.deps.TriggerMediaSync != nil {
 		rt.deps.TriggerMediaSync()
-		return "✅ 媒体库同步已触发", "已在后台触发全量媒体服务器快照同步。"
+		plain := "已在后台触发全量媒体服务器快照同步。"
+		return tgBotView{
+			Title: "✅ 媒体库同步已触发",
+			Text:  plain,
+			RichHTML: buildSimpleRichCard(
+				"✅ 媒体库同步已触发",
+				[][2]string{{"同步模式", "全量媒体服务器快照同步"}},
+				nil,
+				"触发于 "+time.Now().Format("15:04:05"),
+			),
+		}
 	}
 	if rt.deps.MediaServer == nil || len(rt.deps.MediaServer.ListClients()) == 0 {
-		return "⚠️ 未配置媒体服务器", "当前未配置任何已启用的媒体服务器。"
+		plain := "当前未配置任何已启用的媒体服务器。"
+		return tgBotView{
+			Title:    "⚠️ 未配置媒体服务器",
+			Text:     plain,
+			RichHTML: buildSimpleRichCard("⚠️ 未配置媒体服务器", nil, []string{plain}, ""),
+		}
 	}
+	cnt := len(rt.deps.MediaServer.ListClients())
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -974,7 +1339,17 @@ func (rt *tgBotRuntime) triggerMediaServerSync(ctx context.Context) (string, str
 			}
 		}
 	}()
-	return "✅ 媒体库同步已触发", fmt.Sprintf("已向 %d 台媒体服务器发起刷新请求。", len(rt.deps.MediaServer.ListClients()))
+	plain := fmt.Sprintf("已向 %d 台媒体服务器发起刷新请求。", cnt)
+	return tgBotView{
+		Title: "✅ 媒体库同步已触发",
+		Text:  plain,
+		RichHTML: buildSimpleRichCard(
+			"✅ 媒体库同步已触发",
+			[][2]string{{"目标媒体服", fmt.Sprintf("<b>%d</b> 台", cnt)}},
+			nil,
+			"触发于 "+time.Now().Format("15:04:05"),
+		),
+	}
 }
 
 func (rt *tgBotRuntime) performClearCache() int {
@@ -1016,15 +1391,22 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 		limit = 5
 	}
 	lines := []string{fmt.Sprintf("关键词「%s」匹配前 %d 条结果，点击下方按钮一键添加订阅：", query, limit), ""}
+	var rich strings.Builder
+	rich.WriteString("<p><b>🔍 影视搜索结果</b></p>\n")
+	rich.WriteString(fmt.Sprintf("<p>关键词「<b>%s</b>」匹配前 %d 条：</p>\n<table>\n", html.EscapeString(query), limit))
+	rich.WriteString("<tr><th>#</th><th>影视信息</th><th>类型与评分</th></tr>\n")
+
 	var buttons [][]domain.ActionButton
 	for i := 0; i < limit; i++ {
 		m := items[i]
 		typeTag := "电影"
 		typeCode := "m"
+		tmdbPath := "movie"
 		season := 0
 		if m.Type == domain.MediaTypeTV {
 			typeTag = "剧集"
 			typeCode = "t"
+			tmdbPath = "tv"
 			season = 1
 		}
 		yearPart := ""
@@ -1032,16 +1414,23 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			yearPart = " (" + strings.TrimSpace(m.Year) + ")"
 		}
 		votePart := ""
+		richVote := ""
 		if m.VoteAverage > 0 {
 			votePart = fmt.Sprintf(" · ⭐ %.1f", m.VoteAverage)
+			richVote = fmt.Sprintf(" ⭐ <b>%.1f</b>", m.VoteAverage)
 		}
 		idPart := ""
+		titleHTML := "<b>" + html.EscapeString(m.Title) + "</b>" + html.EscapeString(yearPart)
 		if m.TMDBID > 0 {
 			idPart = fmt.Sprintf(" · TMDB#%d", m.TMDBID)
+			titleHTML = fmt.Sprintf(`<a href="https://www.themoviedb.org/%s/%d"><b>%s</b>%s</a>`,
+				tmdbPath, m.TMDBID, html.EscapeString(m.Title), html.EscapeString(yearPart))
 		}
 		lines = append(lines, fmt.Sprintf("%d. %s%s\n   %s%s%s", i+1, m.Title, yearPart, typeTag, votePart, idPart))
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code>%s</td></tr>\n",
+			i+1, titleHTML, typeTag, richVote))
 		if m.TMDBID > 0 {
-			btnLabel := fmt.Sprintf("➕ 订阅 #%d %s", i+1, truncateRunes(m.Title, 16))
+			btnLabel := fmt.Sprintf("➕ 订阅 #%d %s", i+1, truncateRunes(m.Title, 14))
 			buttons = append(buttons, []domain.ActionButton{
 				{
 					Text:         btnLabel,
@@ -1050,7 +1439,13 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			})
 		}
 	}
-	return rt.reply(ctx, chatID, "🔍 影视搜索结果", strings.Join(lines, "\n"), buttons)
+	rich.WriteString("</table>")
+	return rt.replyView(ctx, chatID, tgBotView{
+		Title:    "🔍 影视搜索结果",
+		Text:     strings.Join(lines, "\n"),
+		RichHTML: rich.String(),
+		Buttons:  buttons,
+	})
 }
 
 func (rt *tgBotRuntime) handleQuickSubscribeCallback(ctx context.Context, data string, from *notify.TelegramUser) (*notify.CallbackResponse, error) {
@@ -1128,15 +1523,26 @@ func (rt *tgBotRuntime) handleQuickSubscribeCallback(ctx context.Context, data s
 	if mtype == domain.MediaTypeTV && season > 0 {
 		seasonDesc = fmt.Sprintf(" S%02d", season)
 	}
+	cleanTitle := html.UnescapeString(title)
+	plain := fmt.Sprintf("片名：%s%s\n类型：%s · TMDB #%d\n订阅编号：#%d\n\n已加入订阅队列并触发首次搜索。", cleanTitle, seasonDesc, mtype, tmdbID, subID)
+	rich := buildSimpleRichCard(
+		"✅ 订阅添加成功",
+		[][2]string{
+			{"片名", "<b>" + html.EscapeString(cleanTitle+seasonDesc) + "</b>"},
+			{"类型", fmt.Sprintf("<code>%s</code> · <code>TMDB #%d</code>", html.EscapeString(string(mtype)), tmdbID)},
+			{"订阅编号", fmt.Sprintf("<code>#%d</code>", subID)},
+		},
+		[]string{"已加入订阅队列并触发首次搜索。"},
+		"",
+	)
 	return &notify.CallbackResponse{
-		ToastText:    fmt.Sprintf("已添加订阅：%s%s (#%d)", truncateRunes(title, 16), seasonDesc, subID),
-		UpdateCard:   true,
-		UpdatedTitle: "✅ 订阅添加成功",
-		UpdatedText:  fmt.Sprintf("片名：%s%s\n类型：%s · TMDB #%d\n订阅编号：#%d\n\n已加入订阅队列并触发首次搜索。", html.UnescapeString(title), seasonDesc, mtype, tmdbID, subID),
+		ToastText:       fmt.Sprintf("已添加订阅：%s%s (#%d)", truncateRunes(title, 16), seasonDesc, subID),
+		UpdateCard:      true,
+		UpdatedTitle:    "✅ 订阅添加成功",
+		UpdatedText:     plain,
+		UpdatedRichHTML: rich,
 		Buttons: [][]domain.ActionButton{
-			{
-				{Text: "📋 查看订阅列表", CallbackData: "tg_nav:sub"},
-			},
+			{{Text: "📋 查看订阅", CallbackData: "tg_nav:sub"}},
 		},
 	}, nil
 }
