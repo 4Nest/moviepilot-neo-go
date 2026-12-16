@@ -255,4 +255,77 @@ describe('DownloadsPage', () => {
     expect(await screen.findByTestId('downloads-polling-error')).toBeInTheDocument()
     expect(screen.getByText('保留显示的任务')).toBeInTheDocument()
   })
+
+  it('0.01%~1.00% 起步进度严格按后端 0~100 百分数渲染与分桶，不被误放大 100 倍或误判待整理', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'download/clients') {
+        return [{ name: 'qBittorrent', type: 'qbittorrent' }]
+      }
+      if (path === 'download/') {
+        return [
+          {
+            hash: 'h-035',
+            title: '起步任务035',
+            name: 'Start.035.mkv',
+            progress: 0.35,
+            state: 'downloading',
+            size: 10_000,
+            dlspeed: 512,
+            upspeed: 0,
+          },
+          {
+            hash: 'h-05',
+            title: '起步任务05',
+            name: 'Start.05.mkv',
+            progress: 0.5,
+            state: 'downloading',
+            size: 10_000,
+            dlspeed: 1024,
+            upspeed: 0,
+          },
+          {
+            hash: 'h-100',
+            title: '起步任务100',
+            name: 'Start.100.mkv',
+            progress: 1,
+            state: 'downloading',
+            size: 10_000,
+            dlspeed: 2048,
+            upspeed: 0,
+          },
+          {
+            hash: 'h-101',
+            title: '起步任务101',
+            name: 'Start.101.mkv',
+            progress: 1.01,
+            state: 'downloading',
+            size: 10_000,
+            dlspeed: 3072,
+            upspeed: 0,
+          },
+        ]
+      }
+      return []
+    })
+
+    renderDownloads()
+
+    expect(await screen.findByText('起步任务05')).toBeInTheDocument()
+    // 四条均应归入「下载中 4」，不得将 progress=1 误归类为「待整理」（待整理数为 0 时不渲染该 Tab）
+    expect(screen.getByRole('tab', { name: /下载中\s*4/ })).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: /待整理/ })).not.toBeInTheDocument()
+
+    // 默认保留列表顺序：0.35 -> 0.5 -> 1 -> 1.01
+    const bars = screen.getAllByRole('progressbar', { name: '下载进度' })
+    expect(bars.map(b => b.getAttribute('aria-valuenow'))).toEqual(['0', '1', '1', '1'])
+    expect(bars.map(b => (b.firstElementChild as HTMLElement | null)?.style.width)).toEqual([
+      '0.35%',
+      '0.5%',
+      '1%',
+      '1.01%',
+    ])
+    expect(screen.queryByText('35%')).not.toBeInTheDocument()
+    expect(screen.queryByText('50%')).not.toBeInTheDocument()
+    expect(screen.queryByText('100%')).not.toBeInTheDocument()
+  })
 })
