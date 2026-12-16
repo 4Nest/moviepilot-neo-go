@@ -713,7 +713,7 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 
 	addedHash, accepted := isQBAddAccepted(resp, expectedHash)
 	alreadyExists := false
-	if !accepted && isQBTorrentAlreadyPresentText(resp.text()) && expectedHash != "" {
+	if !accepted && (isQBTorrentAlreadyPresentText(resp.text()) || isQBAddJSONFailed(resp.body)) && expectedHash != "" {
 		if q.torrentExistsUnlocked(ctx, expectedHash) {
 			addedHash = expectedHash
 			accepted = true
@@ -765,6 +765,14 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 func isQBTorrentAlreadyPresentText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	return lower == "fails." || lower == "fails"
+}
+
+func isQBAddJSONFailed(body []byte) bool {
+	var payload struct {
+		FailureCount    int      `json:"failure_count"`
+		AddedTorrentIDs []string `json:"added_torrent_ids"`
+	}
+	return json.Unmarshal(body, &payload) == nil && payload.FailureCount > 0 && len(payload.AddedTorrentIDs) == 0
 }
 
 func isQBAddAccepted(resp qbResponse, expectedHash string) (string, bool) {

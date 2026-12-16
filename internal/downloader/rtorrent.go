@@ -611,6 +611,30 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 
 		isPaused := state == 0
 		isCompleted := complete == 1
+		// rTorrent 的 d.complete 仅在整包 100% 块全部下完时为 1；当部分文件被置为 priority=0 时，
+		// 若已有进度且下载速率归零，检查 f.multicall 中全部 Wanted 文件是否均已 100% 完成，避免部分选文件种子永久卡在未整理/死种状态。
+		if !isCompleted && completed > 0 && dlRate == 0 && hash != "" {
+			if files, ferr := r.GetTorrentFiles(ctx, hash); ferr == nil && len(files) > 0 {
+				hasWanted := false
+				hasUnwanted := false
+				allWantedDone := true
+				for _, f := range files {
+					if !f.Wanted {
+						hasUnwanted = true
+						continue
+					}
+					hasWanted = true
+					if f.Size > 0 && f.Progress < 100 {
+						allWantedDone = false
+						break
+					}
+				}
+				if hasUnwanted && hasWanted && allWantedDone {
+					isCompleted = true
+					progress = 100
+				}
+			}
+		}
 		isStalled := !isCompleted && !isPaused && dlRate == 0
 
 		normState := "downloading"
@@ -724,10 +748,12 @@ func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddR
 	return &AddResult{Hash: expectedHash}, nil
 }
 
-// StartTorrents 调用 d.start 启动种子（对外小写 hash 自动转大写 RPC hash）。
+// StartTorrents 先尝试 d.open 打开（兼容 load.raw 暂停态加载的关闭种子），再调用 d.start 启动种子（对外小写 hash 自动转大写 RPC hash）。
 func (r *RTorrentClient) StartTorrents(ctx context.Context, hashes []string) error {
 	for _, h := range normalizeHashes(hashes) {
-		if _, err := r.callXMLRPC(ctx, "d.start", toRTorrentRPCHash(h)); err != nil {
+		rpcHash := toRTorrentRPCHash(h)
+		_, _ = r.callXMLRPC(ctx, "d.open", rpcHash)
+		if _, err := r.callXMLRPC(ctx, "d.start", rpcHash); err != nil {
 			return err
 		}
 	}

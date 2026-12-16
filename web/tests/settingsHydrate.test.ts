@@ -184,4 +184,27 @@ describe('设置中心存量 systemconfig 自动水合与无损回写', () => {
     expect(nextNotif[0].config.TELEGRAM_CHAT_ID).toBe('20001')
     expect(nextNotif[1].config.WECHAT_APP_SECRET).toBe('wc******99')
   })
+
+  it('正确归一化 SUBSCRIBE_SEARCH_INTERVAL（含 off/schedule=false 覆盖旧间隔）与合集跳过开关', () => {
+    const resOff = hydrateSettingsForm({
+      env: { SUBSCRIBE_SEARCH_INTERVAL: 'off', SUBSCRIBE_SKIP_EXISTING_EPISODES: 'false' },
+      filterSubscribeStrategy: { subscribe_search_interval: 24 },
+    })
+    expect(resOff.patch.subscribe_search_interval).toBe('0')
+    expect(resOff.patch.subscribe_search_schedule).toBe(false)
+    expect(resOff.patch.subscribe_skip_existing_episodes).toBe(false)
+
+    // FilterSubscribeStrategy.subscribe_search_schedule=false 必须压过残留非零 subscribe_search_interval
+    const resSchedOff = hydrateSettingsForm({
+      env: {},
+      filterSubscribeStrategy: {
+        subscribe_search_schedule: false,
+        subscribe_search_interval: 24,
+        subscribe_skip_existing_episodes: true,
+      },
+    })
+    expect(resSchedOff.patch.subscribe_search_interval).toBe('0')
+    expect(resSchedOff.patch.subscribe_search_schedule).toBe(false)
+    expect(resSchedOff.patch.subscribe_skip_existing_episodes).toBe(true)
+  })
 })

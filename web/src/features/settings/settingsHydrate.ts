@@ -1,3 +1,23 @@
+export function normalizeSubscribeSearchIntervalValue(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'boolean') return raw ? null : '0'
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null
+    const n = Math.floor(raw)
+    return n <= 0 ? '0' : String(n)
+  }
+  const s = String(raw).trim()
+  if (!s) return null
+  const low = s.toLowerCase()
+  if (low === '0' || low === 'off' || low === 'false' || low === 'disabled' || low === 'no') {
+    return '0'
+  }
+  const n = Number(s)
+  if (!Number.isFinite(n)) return null
+  const floored = Math.floor(n)
+  return floored <= 0 ? '0' : String(floored)
+}
+
 export interface HydratedInstanceBadge {
   name: string
   type: string
@@ -305,9 +325,18 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   if (typeof plexLocalEnv === 'boolean') patch.plex_local_refresh = plexLocalEnv
   const searchMultiEnv = envLookup('SEARCH_MULTIPLE_NAME')
   if (typeof searchMultiEnv === 'boolean') patch.search_multiple_name = searchMultiEnv
-  const subIntervalNum = envLookup('SUBSCRIBE_SEARCH_INTERVAL')
-  if (subIntervalNum !== undefined && subIntervalNum !== null && String(subIntervalNum).trim() !== '') {
-    patch.subscribe_search_interval = String(subIntervalNum).trim()
+  const subIntervalNorm = normalizeSubscribeSearchIntervalValue(envLookup('SUBSCRIBE_SEARCH_INTERVAL'))
+  if (subIntervalNorm !== null) {
+    patch.subscribe_search_interval = subIntervalNorm
+    patch.subscribe_search_schedule = subIntervalNorm !== '0'
+  }
+  const skipExistingEnv = envLookup('SUBSCRIBE_SKIP_EXISTING_EPISODES')
+  if (typeof skipExistingEnv === 'boolean') {
+    patch.subscribe_skip_existing_episodes = skipExistingEnv
+  } else if (typeof skipExistingEnv === 'string') {
+    const low = skipExistingEnv.trim().toLowerCase()
+    if (low === 'false' || low === '0' || low === 'off' || low === 'no') patch.subscribe_skip_existing_episodes = false
+    else if (low === 'true' || low === '1' || low === 'on' || low === 'yes') patch.subscribe_skip_existing_episodes = true
   }
 
   // 2. Downloaders（数组对象回显主下载器 host、路径映射与实例清单）
@@ -480,12 +509,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     }
     if (nonEmptyStr(fs.default_sub_rule_group)) patch.default_sub_rule_group = nonEmptyStr(fs.default_sub_rule_group)
     if (nonEmptyStr(fs.best_version_rule_group)) patch.best_version_rule_group = nonEmptyStr(fs.best_version_rule_group)
-    if (typeof fs.subscribe_search_schedule === 'boolean') {
-      patch.subscribe_search_schedule = fs.subscribe_search_schedule
-      if (!fs.subscribe_search_schedule) {
-        patch.subscribe_search_interval = '0'
-      }
-    }
     if (typeof fs.subscribe_local_check === 'boolean') {
       patch.subscribe_local_check = fs.subscribe_local_check
     }
@@ -495,12 +518,15 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     if (typeof fs.first_download_backfill === 'boolean') {
       patch.first_download_backfill = fs.first_download_backfill
     }
-    if (fs.subscribe_search_interval !== undefined && fs.subscribe_search_interval !== null && String(fs.subscribe_search_interval).trim() !== '') {
-      const ivStr = String(fs.subscribe_search_interval).trim()
-      patch.subscribe_search_interval = ivStr
-      if (ivStr === '0' || ivStr.toLowerCase() === 'off') {
+    const fsIntervalNorm = normalizeSubscribeSearchIntervalValue(fs.subscribe_search_interval)
+    if (fsIntervalNorm !== null && subIntervalNorm === null) {
+      patch.subscribe_search_interval = fsIntervalNorm
+      patch.subscribe_search_schedule = fsIntervalNorm !== '0'
+    }
+    if (typeof fs.subscribe_search_schedule === 'boolean') {
+      patch.subscribe_search_schedule = fs.subscribe_search_schedule
+      if (!fs.subscribe_search_schedule) {
         patch.subscribe_search_interval = '0'
-        patch.subscribe_search_schedule = false
       }
     }
   }

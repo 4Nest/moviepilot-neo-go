@@ -1557,23 +1557,44 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		// 快速短路：若已处理且非多文件目录（或目录本身已记录处理），直接沿用原整包跳过逻辑，避免无谓遍历目录
 		var videoFiles []string
 		skipWholeTorrent := false
+		localStat, localStatErr := os.Stat(localTarget)
+		localIsDir := localStatErr == nil && localStat.IsDir()
 		if !isCloudGuardRetryTorrent && hashHandled {
-			fi, serr := os.Stat(localTarget)
-			if serr != nil || !fi.IsDir() || len(hashHandledSrcs) == 0 || isSrcHandled(localTarget) {
+			if !localIsDir || len(hashHandledSrcs) == 0 || isSrcHandled(localTarget) {
 				skipWholeTorrent = true
 			} else {
-				videoFiles = filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, chain.CollectLocalVideoFilesForMedia(localTarget, boundType))
-				if len(videoFiles) <= 1 {
+				rawVideos := chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+				allRawHandled := true
+				for _, vf := range rawVideos {
+					if !isSrcHandled(vf) {
+						allRawHandled = false
+						break
+					}
+				}
+				if len(rawVideos) == 0 || allRawHandled {
 					skipWholeTorrent = true
 				} else {
-					allHandled := true
-					for _, vf := range videoFiles {
-						if !isSrcHandled(vf) {
-							allHandled = false
-							break
+					filtered, ferr := filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, rawVideos)
+					if ferr != nil {
+						if deps.Logger != nil {
+							deps.Logger.WarnContext(ctx, "查询下载器种子文件清单失败，延后至下一轮整理以防误转移未勾选残留文件",
+								"downloader", item.dlName, "hash", torHash, "name", item.tor.Name, "error", ferr.Error())
 						}
+						return nil
 					}
-					skipWholeTorrent = allHandled
+					videoFiles = filtered
+					if len(videoFiles) == 0 {
+						skipWholeTorrent = true
+					} else {
+						allHandled := true
+						for _, vf := range videoFiles {
+							if !isSrcHandled(vf) {
+								allHandled = false
+								break
+							}
+						}
+						skipWholeTorrent = allHandled
+					}
 				}
 			}
 		}
@@ -1621,7 +1642,20 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 
 		if videoFiles == nil {
-			videoFiles = filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, chain.CollectLocalVideoFilesForMedia(localTarget, boundType))
+			rawVideos := chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+			if localIsDir && len(rawVideos) > 0 {
+				filtered, ferr := filterUnwantedTorrentVideoFiles(ctx, deps.Downloader, item.dlName, torHash, localTarget, rawVideos)
+				if ferr != nil {
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "查询下载器种子文件清单失败，延后至下一轮整理以防误转移未勾选残留文件",
+							"downloader", item.dlName, "hash", torHash, "name", item.tor.Name, "error", ferr.Error())
+					}
+					return nil
+				}
+				videoFiles = filtered
+			} else {
+				videoFiles = rawVideos
+			}
 		}
 		if len(videoFiles) == 0 {
 			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
@@ -2705,24 +2739,28 @@ func collectLocalVideoFiles(localPath string) []string {
 
 // filterUnwantedTorrentVideoFiles 结合下载器文件清单的 Wanted 标志，过滤掉因关闭 qB .unwanted 目录或
 // Transmission 跨片边界产生的未勾选残留文件，避免将其误整理覆盖媒体库中的完整剧集。
+// 当下载器 GetTorrentFiles 返回瞬时错误时向上返回 error，由调用方延后到下一轮重试（fail-closed）。
 func filterUnwantedTorrentVideoFiles(
 	ctx context.Context,
 	dlMgr *downloader.MultiManager,
 	dlName, torHash, localTarget string,
 	videoFiles []string,
-) []string {
+) ([]string, error) {
 	if len(videoFiles) == 0 || dlMgr == nil || strings.TrimSpace(torHash) == "" {
-		return videoFiles
+		return videoFiles, nil
 	}
 	drv, err := dlMgr.Get(dlName)
 	if err != nil || drv == nil {
-		return videoFiles
+		return videoFiles, nil
 	}
 	dlFiles, err := drv.GetTorrentFiles(ctx, torHash)
-	if err != nil || len(dlFiles) == 0 {
-		return videoFiles
+	if err != nil {
+		return nil, err
 	}
-	return filterVideoFilesByTorrentWanted(localTarget, videoFiles, dlFiles)
+	if len(dlFiles) == 0 {
+		return videoFiles, nil
+	}
+	return filterVideoFilesByTorrentWanted(localTarget, videoFiles, dlFiles), nil
 }
 
 func filterVideoFilesByTorrentWanted(localTarget string, videoFiles []string, dlFiles []downloader.TorrentFile) []string {
@@ -2731,20 +2769,53 @@ func filterVideoFilesByTorrentWanted(localTarget string, videoFiles []string, dl
 	}
 	cleanTarget := filepath.Clean(localTarget)
 	targetBase := filepath.Base(cleanTarget)
+
+	// 计算 dlFiles 是否共享同一个顶层目录前缀（例如用户重命名根目录时 localTarget 的 basename 与 dlFiles 首段不同）
+	commonRoot := ""
+	commonRootValid := true
+	normNames := make([]string, len(dlFiles))
+	for i, f := range dlFiles {
+		norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/")), "/")
+		normNames[i] = norm
+		if !commonRootValid {
+			continue
+		}
+		slashIdx := strings.IndexByte(norm, '/')
+		if slashIdx <= 0 {
+			commonRootValid = false
+			continue
+		}
+		seg := norm[:slashIdx]
+		if commonRoot == "" {
+			commonRoot = seg
+		} else if commonRoot != seg {
+			commonRootValid = false
+		}
+	}
+	if !commonRootValid {
+		commonRoot = ""
+	}
+
 	unwantedRel := make(map[string]struct{})
 	hasAnyWanted := false
-	for _, f := range dlFiles {
+	for i, f := range dlFiles {
 		if f.Wanted {
 			hasAnyWanted = true
 			continue
 		}
-		norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/")), "/")
+		norm := normNames[i]
 		if norm == "" || norm == "." {
 			continue
 		}
 		unwantedRel[norm] = struct{}{}
 		if targetBase != "" && targetBase != "." && targetBase != "/" {
 			prefix := targetBase + "/"
+			if strings.HasPrefix(norm, prefix) {
+				unwantedRel[strings.TrimPrefix(norm, prefix)] = struct{}{}
+			}
+		}
+		if commonRoot != "" {
+			prefix := commonRoot + "/"
 			if strings.HasPrefix(norm, prefix) {
 				unwantedRel[strings.TrimPrefix(norm, prefix)] = struct{}{}
 			}
@@ -2759,12 +2830,23 @@ func filterVideoFilesByTorrentWanted(localTarget string, videoFiles []string, dl
 		rel, rerr := filepath.Rel(cleanTarget, vf)
 		if rerr == nil && rel != "" && !strings.HasPrefix(rel, "..") {
 			relSlash := filepath.ToSlash(rel)
-			if _, skip := unwantedRel[relSlash]; skip {
-				continue
-			}
-			if targetBase != "" && targetBase != "." && targetBase != "/" {
-				if _, skip := unwantedRel[targetBase+"/"+relSlash]; skip {
+			if relSlash == "." {
+				if _, skip := unwantedRel[targetBase]; skip {
 					continue
+				}
+			} else {
+				if _, skip := unwantedRel[relSlash]; skip {
+					continue
+				}
+				if targetBase != "" && targetBase != "." && targetBase != "/" {
+					if _, skip := unwantedRel[targetBase+"/"+relSlash]; skip {
+						continue
+					}
+				}
+				if commonRoot != "" {
+					if _, skip := unwantedRel[commonRoot+"/"+relSlash]; skip {
+						continue
+					}
 				}
 			}
 		}
