@@ -761,3 +761,185 @@ func TestUnpairedBracketAndUnclosedTechTail(t *testing.T) {
 			pm.Title, pm.ENName, pm.Year, pm.ResourceTeam, pm.ResourcePix, pm.ResourceType)
 	}
 }
+
+func TestIssue52OverlayExplicitAnchorPreservedBeforeBracketRules(t *testing.T) {
+	in := "[WOLF][Koroshiiya San][01][GB][720P].mp4"
+	rules := []string{
+		`Koroshiiya San => 限制级杀手.{[tmdbid=79056;type=tv]}`,
+		`\[WOLF\] => [WOLF字幕组]`,
+		`(?<=[\[【].*?(?:组|組|sub|S(?:UB|ub|tudio)|Raw(?:|s)|社)[\]】])(?:(?:\[|【|★|)\d{1,2}月新番(?:\]|】|★|)|)[\[【](.*?)[\]】] => \1`,
+	}
+
+	ov := ApplyOverlay(in, rules, nil)
+	if ov.Anchor.TMDBID == nil || *ov.Anchor.TMDBID != 79056 {
+		t.Fatalf("期望 Anchor.TMDBID == 79056，实际: %+v", ov.Anchor.TMDBID)
+	}
+	if ov.Anchor.MediaType != domain.MediaTypeTV {
+		t.Fatalf("期望 Anchor.MediaType == %q，实际: %q", domain.MediaTypeTV, ov.Anchor.MediaType)
+	}
+	lowPrep := strings.ToLower(ov.PreparedText)
+	if strings.Contains(lowPrep, "tmdbid=") || strings.Contains(lowPrep, "type=") {
+		t.Fatalf("PreparedText 不应残留显式锚点语法: %q", ov.PreparedText)
+	}
+	if len(ov.Warnings) != 0 {
+		t.Fatalf("合法显式锚点不应产生 Warnings: %v", ov.Warnings)
+	}
+
+	// 验证进一步走识别解析与 BuildRenameContext / Jinja 重命名渲染
+	pm := ParsePath(in, ParseOptions{CustomIdentifiers: rules})
+	if pm.ExplicitTMDBID == nil || *pm.ExplicitTMDBID != 79056 {
+		t.Fatalf("ParsePath ExplicitTMDBID 异常: %+v", pm.ExplicitTMDBID)
+	}
+	if pm.ExplicitType != domain.MediaTypeTV {
+		t.Fatalf("ParsePath ExplicitType 异常: %q", pm.ExplicitType)
+	}
+	if strings.Contains(strings.ToLower(pm.Title), "tmdbid") {
+		t.Fatalf("ParsedMedia.Title 不应包含 tmdbid 残渣: %q", pm.Title)
+	}
+
+	media := &domain.MediaInfo{
+		TMDBID: 79056,
+		Title:  "限制级杀手",
+		Year:   "2013",
+		Type:   domain.MediaTypeTV,
+	}
+	ctx := BuildRenameContext(pm, media, ".mp4")
+	outPath, err := RenderRenamePath(
+		`{{title}} ({{year}})/Season {{season}}/{{title}} {{season_episode}} {{videoFormat}}{% if resource_team %}.{{resource_team}}{% endif %}{{fileExt}}`,
+		ctx,
+		"/media/Anime",
+	)
+	if err != nil {
+		t.Fatalf("RenderRenamePath 失败: %v", err)
+	}
+	if strings.Contains(strings.ToLower(outPath), "tmdbid") || strings.Contains(outPath, "}") {
+		t.Fatalf("重命名输出包含锚点残渣: %q", outPath)
+	}
+	if !strings.Contains(outPath, "限制级杀手 (2013)/Season 1/限制级杀手 S01E01 720p") {
+		t.Fatalf("重命名输出不符合预期: %q", outPath)
+	}
+}
+
+func TestStage0OverlayMultiRuleAnchorMergeAndAllKeys(t *testing.T) {
+	// 多规则连续注入锚点 + 括号清洗规则穿插
+	rules := []string{
+		`Alpha => Beta {[tmdbid=100]}`,
+		`Show => Ep {[type=tv;s=2;e=5-8;epgroup=grp1]}`,
+		`\[Tag\] => Tag`,
+	}
+	ov := ApplyOverlay("[Tag] Alpha Show.mkv", rules, nil)
+	if ov.Anchor.TMDBID == nil || *ov.Anchor.TMDBID != 100 {
+		t.Fatalf("多规则合并 TMDBID 失败: %+v", ov.Anchor.TMDBID)
+	}
+	if ov.Anchor.MediaType != domain.MediaTypeTV {
+		t.Fatalf("多规则合并 MediaType 失败: %q", ov.Anchor.MediaType)
+	}
+	if ov.Anchor.BeginSeason == nil || *ov.Anchor.BeginSeason != 2 ||
+		ov.Anchor.BeginEpisode == nil || *ov.Anchor.BeginEpisode != 5 ||
+		ov.Anchor.EndEpisode == nil || *ov.Anchor.EndEpisode != 8 ||
+		ov.Anchor.EpisodeGroup != "grp1" {
+		t.Fatalf("多规则合并季集/剧集组失败: %+v", ov.Anchor)
+	}
+	if strings.Contains(ov.PreparedText, "{[") || strings.Contains(ov.PreparedText, "tmdbid") || strings.Contains(ov.PreparedText, "epgroup") {
+		t.Fatalf("PreparedText 残留锚点文本: %q", ov.PreparedText)
+	}
+
+	// 覆盖全部支持的显式锚点键与大小写变体 + 括号清洗后置规则
+	cases := []struct {
+		name  string
+		rule  string
+		check func(t *testing.T, a ExplicitAnchor)
+	}{
+		{
+			name: "braced_tmdbid_uppercase",
+			rule: `Demo => Fixed {[TMDBID=12345;Type=TV;S=3;E=10;G=grpA]}`,
+			check: func(t *testing.T, a ExplicitAnchor) {
+				if a.TMDBID == nil || *a.TMDBID != 12345 || a.MediaType != domain.MediaTypeTV ||
+					a.BeginSeason == nil || *a.BeginSeason != 3 || a.BeginEpisode == nil || *a.BeginEpisode != 10 || a.EpisodeGroup != "grpA" {
+					t.Fatalf("大小写 braced 锚点解析失败: %+v", a)
+				}
+			},
+		},
+		{
+			name: "braced_douban_bangumi_anilist",
+			rule: `Demo => Fixed {[doubanid=26608230;bangumiid=400602;anilistid=154587;epgroup=g2]}`,
+			check: func(t *testing.T, a ExplicitAnchor) {
+				if a.DoubanID != "26608230" || a.BangumiID == nil || *a.BangumiID != 400602 ||
+					a.AnilistID == nil || *a.AnilistID != 154587 || a.EpisodeGroup != "g2" {
+					t.Fatalf("douban/bangumi/anilist 锚点解析失败: %+v", a)
+				}
+			},
+		},
+		{
+			name: "bracket_tmdb_and_douban",
+			rule: `Demo => Fixed [tmdbid=778899] [doubanid=300011]`,
+			check: func(t *testing.T, a ExplicitAnchor) {
+				if a.TMDBID == nil || *a.TMDBID != 778899 || a.DoubanID != "300011" {
+					t.Fatalf("括号 tmdbid/doubanid 锚点解析失败: %+v", a)
+				}
+			},
+		},
+		{
+			name: "bracket_bangumi_and_anilist",
+			rule: `Demo => Fixed [bangumi=112233] {anilist-445566}`,
+			check: func(t *testing.T, a ExplicitAnchor) {
+				if a.BangumiID == nil || *a.BangumiID != 112233 || a.AnilistID == nil || *a.AnilistID != 445566 {
+					t.Fatalf("括号 bangumi/anilist 锚点解析失败: %+v", a)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ApplyOverlay("[Sub] Demo [01].mp4", []string{tc.rule, `\[([^\]]+)\] => \1`}, nil)
+			tc.check(t, res.Anchor)
+			if len(res.Warnings) != 0 {
+				t.Fatalf("合法锚点不应产生 Warnings: %v", res.Warnings)
+			}
+			low := strings.ToLower(res.PreparedText)
+			for _, kw := range []string{"tmdbid", "doubanid", "bangumi", "anilist", "{["} {
+				if strings.Contains(low, kw) {
+					t.Fatalf("PreparedText 不应残留 %q: %q", kw, res.PreparedText)
+				}
+			}
+		})
+	}
+}
+
+func TestStage0OverlayBrokenAnchorResidueWarnings(t *testing.T) {
+	badRules := []struct {
+		name string
+		rule string
+	}{
+		{"missing_rbracket_tmdb", `Koroshiiya San => 限制级杀手.{[tmdbid=79056;type=tv}`},
+		{"missing_lbrace_tmdb", `Koroshiiya San => 限制级杀手.tmdbid=79056;type=tv]}`},
+		{"missing_rbracket_douban", `Koroshiiya San => 限制级杀手.{[doubanid=123456}`},
+		{"missing_rbracket_imdb", `Koroshiiya San => 限制级杀手.{[imdbid=tt1234567}`},
+		{"missing_rbracket_tvdb", `Koroshiiya San => 限制级杀手.{[tvdbid=98765}`},
+		{"missing_rbracket_bangumi", `Koroshiiya San => 限制级杀手.{[bangumiid=400602;type=tv}`},
+		{"missing_rbracket_type_season", `Koroshiiya San => 限制级杀手.{[type=tv;s=1}`},
+	}
+
+	for _, tc := range badRules {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ApplyOverlay("[WOLF][Koroshiiya San][01].mp4", []string{tc.rule}, nil)
+			if len(res.Warnings) == 0 {
+				t.Fatalf("残缺锚点 %q 应触发 Warnings，实际为空; PreparedText=%q", tc.rule, res.PreparedText)
+			}
+		})
+	}
+
+	// 正常片名（含无害等号或普通方括号/花括号）不应误报
+	normalInputs := []string{
+		"A=B.2024.1080p.WEB-DL.mp4",
+		"[WOLF][Koroshiiya San][01][GB][720P].mp4",
+		"Show.Name.{x265}.[1080p].mkv",
+	}
+	for _, in := range normalInputs {
+		res := ApplyOverlay(in, []string{`\[WOLF\] => [WOLF字幕组]`}, nil)
+		if len(res.Warnings) != 0 {
+			t.Fatalf("正常输入 %q 不应误报 Warnings: %v", in, res.Warnings)
+		}
+	}
+}
