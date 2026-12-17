@@ -18,9 +18,13 @@
 - **前端设计一致性**：严格遵循 `DESIGN.md` 与 `web/src/design-system/` 原语，不硬编码裸色值；包管理仅用 `pnpm`（`web/pnpm-lock.yaml`）。
 - **词法与识别门禁**：涉及 `internal/metainfo`、`internal/indexer` 或识别逻辑，必须运行 `CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate` 且保持 0 退化。
 
-## Git、PR 与发版纪律
-- **小步原子 PR**：一个 PR 只聚焦单一主题，禁止把大规模重构、多插件新增与无关格式改动揉在同一个 PR。
-- **禁止私自发版**：除非仓库管理员明确要求，**严禁迭代版本号、打 `v*` Tag、创建 GitHub Release 或为 `.github/workflows/ci.yml` 重新加上 `on.push`**。
+## Git、多 Agent（含 Orca Bot）协作与发版纪律
+- **唯一真相源与开工必同步**：一律以 `origin/main` 为准；开始改代码、本地全测、热推 Unraid 或提交推送前，必须先 `git fetch origin --prune` 并对齐 `origin/main`（干净工作区用 `git pull --ff-only origin main`，有未提交改动用 `git pull --rebase --autostash origin main`）；推送若遇远端并发合入，自动 `rebase origin/main` 后重推，禁止脏 merge commit。
+- **Orca Bot / 自动化 PR 代理隔离铁律**：
+  - **禁止在主工作目录直接切分支**：所有自动修 Issue / 提 PR 任务必须在独立 `git worktree` 或独立克隆目录中基于最新 `origin/main` 拉分支（`fix/issue-<n>-<slug>` / `feat/<slug>`），避免踩脏主目录未提交改动；
+  - **一 Issue 一 PR + 完结即清理**：同一 Issue 重做方案时先关闭旧 PR；PR 合并后及时清理自身 worktree 与本地临时分支，不在主仓库遗留已合并僵尸分支；
+  - **小步原子 PR**：一个 PR 只聚焦单一主题，禁止把大规模重构、多插件新增与无关格式改动揉在同一个 PR。
+- **严禁私自发版与版本红线**：除非仓库管理员明确要求，**任何 Agent / Bot 严禁迭代版本号、打 `v*` Tag、创建 GitHub Release、推送镜像或为 `.github/workflows/ci.yml` 重新加上 `on.push`**；正式发版由管理员发起并按 `CONTRIBUTING.md` 第 7 节「发版 5 步闸门」执行（默认每次仅递增 `0.0.1` patch 位）。
 - **提交前必须实测**：
   - Go：`CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -v ./internal -run TestArchitecture && CGO_ENABLED=1 go test -race -p 4 -count=1 ./...`
-  - Web：`cd web && pnpm typecheck && pnpm test && pnpm build`
+  - Web：`cd web && pnpm typecheck && pnpm test && pnpm build`（修改过的文件同步 `eslint` 0 errors）

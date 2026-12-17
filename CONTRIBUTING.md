@@ -6,11 +6,15 @@
 
 ## 1. Git 分支与 PR 流程
 
-### 1.1 分支策略（轻量 GitHub Flow）
-- **`main` 是唯一受保护主干**，始终保持可构建、可测试、可部署状态。
-- **协作者（`write` 权限）**：直接在本仓库创建特性分支，严禁直接推送 `main`；所有改动通过 PR 合入，并满足 `Go & Web Quality Gates` 全绿 + 至少 1 人 Approve。
-- **仓库管理员（`admin`）**：日常小修复/UI 精修本地验收后可直推 `main`；大功能、跨模块重构或与协作者并行触及公共模块时，同样切分支提 PR。
-- 仓库已开启 **合并后自动删除特性分支**，推荐优先使用 **Squash and merge** 保持 `main` 历史线性干净。
+### 1.1 分支策略（轻量 GitHub Flow + 多 Agent 协同）
+- **`main` 是唯一受保护主干（SSOT）**，始终保持可构建、可测试、可部署状态（禁止删分支、禁止强推）。
+- **协作者与自动化 PR 代理（如 Orca Bot）**：统一在独立特性分支开发并通过 PR 合入 `main`（CI 自动校验 `Web & Plugin UI Gates` 与 `Go & Corpus Quality Gates`）；推荐优先使用 **Squash and merge** 保持 `main` 历史线性干净，合并后自动删除远端分支。
+- **Orca Bot / 并发 AI Agent 隔离铁律**：
+  1. **工作区隔离**：自动化代理必须在独立 `git worktree` 或独立克隆目录中基于最新 `origin/main` 建分支，**严禁在开发者主工作目录直接 `git checkout` 切分支**，防止污染未提交修改；
+  2. **一 Issue 一 PR**：同一 Issue 调整思路或重做时，先关闭旧 PR 再开新 PR，禁止并存多个重复 PR；
+  3. **用完即清**：PR 合并或关闭后及时移除临时 worktree 并清理本地已合并分支，保持主仓分支表干净；
+  4. **职责边界**：自动化代理只负责修 Issue / 提 PR / 跑测试 / 按指令合并，**严禁擅自改版本号、打 `v*` Tag、建 Release 或触发正式镜像构建**。
+- **仓库管理员本地主仓（含协同主 Agent）**：主目录常驻 `main`；每次改代码、跑测试、热推 Unraid 或推送前先 `git fetch origin --prune` 自动同步 `origin/main`（干净用 `--ff-only`，有本地改动用 `--rebase --autostash`），推送遇并发提交自动 `rebase` 后重推。
 
 ### 1.2 分支与提交命名
 - **分支命名**：`<type>/<short-topic>`（全小写、短横线分隔），例如：
@@ -123,8 +127,15 @@ cd web && pnpm typecheck && pnpm test && pnpm build
 
 ---
 
-## 7. 发版与 CI 边界（管理员专属）
+## 7. 发版 5 步闸门与 CI 边界（管理员专属）
 
 - **禁止在业务 PR 中擅自修改版本号、打 `v*` 标签或调整发布流水线**：推送 `v*` Tag 会自动触发双架构 Docker 镜像（Docker Hub + GHCR）推送与 `@MoviePilot_NEO` 频道正式公告。
+- **版本号递增规范**：正式版默认每次仅递增 `0.0.1`（patch 位，如 `v1.0.3` → `v1.0.4`），除非管理员明确要求升级次版本或主版本。
+- **正式发版 5 步标准流程（防漏合 Bot/协作者提交）**：
+  1. **确认合并窗口**：核查 `gh pr list --state open`，等在途必要 PR 合完或明确排到下一版，发版窗口内暂停合入新 PR；
+  2. **强对齐 `origin/main`**：执行 `git fetch origin --prune && git pull --ff-only origin main`，确保本地 `HEAD == origin/main`；
+  3. **官方插件源先行**（仅当 `plugins/` 自上一版本有新增或源码修改时）：递增受影响插件版本 → 运行 `.github/workflows/publish-official-plugins.yml` → 合入签名更新后的 `plugins/registry.json(.sig)` 与内置兜底索引至 `main`；
+  4. **合并态全量体检**：基于最终 `HEAD` 执行第 6 节全套验证（Go/SDK `-race` + NeoLex 语料门禁 + 前端构建与全官方插件 UI 构建 + `scripts/test_telegram_release.py`）；
+  5. **创建 Release 与 Tag**：更新 `Makefile` 默认 `VERSION` 推送 `main` → 创建 `v1.0.x` GitHub Release（同时生成 `v1.0.x` Tag）→ 盯防 `Build moviepilot-neo-go Image` 全绿并核验双源镜像与频道公告。
 - `.github/workflows/ci.yml` 故意不开启 `on.push` 以节约编译资源，**不要重新加回 `push: branches: [main]`**。
 - 修改 `Dockerfile`、`.github/workflows/*` 或发版脚本 `scripts/telegram_release.py` 时，须单独说明并由管理员复核。
