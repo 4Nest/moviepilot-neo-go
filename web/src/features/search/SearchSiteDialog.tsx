@@ -23,13 +23,14 @@ import {
   Skeleton,
   cn,
 } from '@/design-system'
-import { api } from '@/lib/api/client'
+import { ApiError, api } from '@/lib/api/client'
 import type { SiteItem } from '@/lib/api/types'
 
 import {
   LEGACY_RULE_NONE_TOKEN,
   SEARCH_RULE_NONE_TOKEN,
   extractRuleProfiles,
+  extractSiteIdsSetting,
   isNoFilterRule,
   loadStoredSearchSelection,
   normalizeRuleGroupsParam,
@@ -44,6 +45,7 @@ export {
   LEGACY_RULE_NONE_TOKEN,
   SEARCH_RULE_NONE_TOKEN,
   extractRuleProfiles,
+  extractSiteIdsSetting,
   isNoFilterRule,
   loadStoredSearchSelection,
   normalizeRuleGroupsParam,
@@ -79,7 +81,7 @@ export function SearchSiteDialog({
 }: SearchSiteDialogProps) {
   const [activeTab, setActiveTab] = useState<'sites' | 'rules'>('sites')
   const [selectedSiteIds, setSelectedSiteIds] = useState<number[]>([])
-  const [sitesInitialized, setSitesInitialized] = useState(false)
+  const [userTouchedSites, setUserTouchedSites] = useState(false)
   const [ruleMode, setRuleMode] = useState<SearchRuleMode>('default')
   const [selectedRuleGroups, setSelectedRuleGroups] = useState<string[]>([])
 
@@ -92,6 +94,24 @@ export function SearchSiteDialog({
     },
     enabled: open,
     staleTime: 60_000,
+  })
+
+  const defaultSitesQuery = useQuery({
+    queryKey: ['system', 'setting', 'IndexerSites'],
+    queryFn: async () => {
+      try {
+        const res = await api.get('system/setting/IndexerSites')
+        return extractSiteIdsSetting(res)
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          return []
+        }
+        throw err
+      }
+    },
+    enabled: open,
+    staleTime: 60_000,
+    retry: false,
   })
 
   const rulesQuery = useQuery({
@@ -110,11 +130,26 @@ export function SearchSiteDialog({
 
   const activeSites = useMemo(() => sitesQuery.data || [], [sitesQuery.data])
   const ruleProfiles = useMemo(() => rulesQuery.data || [], [rulesQuery.data])
+  const validSiteIdSet = useMemo(() => new Set(activeSites.map(s => s.id)), [activeSites])
+  const validInitialSiteIds = useMemo(
+    () => (initialSiteIds || []).filter(id => validSiteIdSet.has(id)),
+    [initialSiteIds, validSiteIdSet],
+  )
+  const defaultActiveSiteIds = useMemo(
+    () => (defaultSitesQuery.data || []).filter(id => validSiteIdSet.has(id)),
+    [defaultSitesQuery.data, validSiteIdSet],
+  )
+  const waitingDefaultSites =
+    !userTouchedSites &&
+    activeSites.length > 0 &&
+    validInitialSiteIds.length === 0 &&
+    (defaultSitesQuery.isLoading || defaultSitesQuery.isFetching)
+  const sitesLoading = sitesQuery.isLoading || waitingDefaultSites
 
-  // 打开弹窗时初始化规则与站点选择状态
+  // 打开弹窗时初始化规则与站点编辑状态
   useEffect(() => {
     if (!open) {
-      setSitesInitialized(false)
+      setUserTouchedSites(false)
       return
     }
     setActiveTab('sites')
@@ -136,31 +171,50 @@ export function SearchSiteDialog({
     }
   }, [open, initialRuleGroups])
 
-  // 站点列表就绪后，按入参 -> 本地记忆 -> 全选活跃站点依次初始化
+  // 站点列表与默认搜索站点就绪后，按入参（当前搜索指定站点）-> 系统「默认搜索站点」(IndexerSites) -> 全选活跃站点依次同步；
+  // 用户手动编辑后不再覆写，仅按最新有效站点集合裁剪失效 ID。
   useEffect(() => {
-    if (!open || sitesInitialized || sitesQuery.isLoading) return
-    const validIds = new Set(activeSites.map(s => s.id))
-    const fromProp = (initialSiteIds || []).filter(id => validIds.has(id))
-    if (fromProp.length > 0) {
-      setSelectedSiteIds(fromProp)
-      setSitesInitialized(true)
+    if (!open || sitesQuery.isLoading) return
+    if (userTouchedSites) {
+      setSelectedSiteIds(prev => {
+        const pruned = prev.filter(id => validSiteIdSet.has(id))
+        return pruned.length === prev.length ? prev : pruned
+      })
       return
     }
-    const stored = loadStoredSearchSelection()
-    const fromStored = (stored?.sites || []).filter(id => validIds.has(id))
-    if (fromStored.length > 0) {
-      setSelectedSiteIds(fromStored)
+    if (activeSites.length === 0) {
+      setSelectedSiteIds([])
+      return
+    }
+    if (validInitialSiteIds.length > 0) {
+      setSelectedSiteIds(validInitialSiteIds)
+      return
+    }
+    if (defaultSitesQuery.isLoading || defaultSitesQuery.isFetching) return
+    if (defaultActiveSiteIds.length > 0) {
+      setSelectedSiteIds(defaultActiveSiteIds)
     } else {
       setSelectedSiteIds(activeSites.map(s => s.id))
     }
-    setSitesInitialized(true)
-  }, [open, sitesInitialized, sitesQuery.isLoading, activeSites, initialSiteIds])
+  }, [
+    open,
+    userTouchedSites,
+    sitesQuery.isLoading,
+    defaultSitesQuery.isLoading,
+    defaultSitesQuery.isFetching,
+    activeSites,
+    validSiteIdSet,
+    validInitialSiteIds,
+    defaultActiveSiteIds,
+  ])
 
   const toggleSite = (id: number) => {
+    setUserTouchedSites(true)
     setSelectedSiteIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
   }
 
   const toggleAllSites = () => {
+    setUserTouchedSites(true)
     if (selectedSiteIds.length < activeSites.length) {
       setSelectedSiteIds(activeSites.map(s => s.id))
     } else {
@@ -194,12 +248,16 @@ export function SearchSiteDialog({
       encodedRule = selectedRuleGroups.join(',')
     }
     saveStoredSearchSelection({
-      sites: selectedSiteIds,
       ruleGroups: encodedRule,
     })
     onConfirm(selectedSiteIds, encodedRule)
     onOpenChange(false)
   }
+
+  const isDefaultSitesSelected =
+    defaultActiveSiteIds.length > 0 &&
+    selectedSiteIds.length === defaultActiveSiteIds.length &&
+    defaultActiveSiteIds.every(id => selectedSiteIds.includes(id))
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -248,7 +306,7 @@ export function SearchSiteDialog({
         <DialogBody className="h-[min(440px,56vh)] min-h-[280px]">
           <div key={`search-site-tab-${activeTab}`} className="mp-anim-tab-in">
           {activeTab === 'sites' ? (
-            sitesQuery.isLoading ? (
+            sitesLoading ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {Array.from({ length: 6 }).map((_, idx) => (
                   <Skeleton key={idx} className="h-10 w-full rounded-[9px]" />
@@ -256,8 +314,20 @@ export function SearchSiteDialog({
               </div>
             ) : activeSites.length === 0 ? (
               <div className="py-10 text-center space-y-3">
-                <p className="text-xs text-[var(--fg-muted)]">暂无已启用的搜索站点，请先在站点管理中启用索引站点。</p>
-                <Button size="sm" variant="secondary" onClick={() => void sitesQuery.refetch()}>
+                <p className="text-xs text-[var(--fg-muted)]">
+                  {sitesQuery.isError
+                    ? '加载搜索站点失败，请重试。'
+                    : '暂无已启用的搜索站点，请先在站点管理中启用索引站点。'}
+                </p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setUserTouchedSites(false)
+                    void sitesQuery.refetch()
+                    void defaultSitesQuery.refetch()
+                  }}
+                >
                   <RefreshCw className="h-3.5 w-3.5" />
                   重新加载
                 </Button>
@@ -268,9 +338,23 @@ export function SearchSiteDialog({
                   <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                     已启用 {activeSites.length} 个站点，当前选中 {selectedSiteIds.length} 个
                   </span>
-                  <Button size="xs" variant="secondary" onClick={toggleAllSites}>
-                    {selectedSiteIds.length < activeSites.length ? '全选站点' : '取消全选'}
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    {defaultActiveSiteIds.length > 0 && !isDefaultSitesSelected && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          setUserTouchedSites(true)
+                          setSelectedSiteIds(defaultActiveSiteIds)
+                        }}
+                      >
+                        恢复默认 ({defaultActiveSiteIds.length})
+                      </Button>
+                    )}
+                    <Button size="xs" variant="secondary" onClick={toggleAllSites}>
+                      {selectedSiteIds.length < activeSites.length ? '全选站点' : '取消全选'}
+                    </Button>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {activeSites.map(site => {

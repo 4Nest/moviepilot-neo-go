@@ -625,10 +625,6 @@ function NavbarInlineSearch({
     person: 'themoviedb',
   })
   const [siteDialogOpen, setSiteDialogOpen] = useState(false)
-  const [siteSelection, setSiteSelection] = useState<{ sites?: number[]; ruleGroups?: string }>(() => {
-    const stored = loadStoredSearchSelection()
-    return stored ? { sites: stored.sites, ruleGroups: stored.ruleGroups } : {}
-  })
   const [activeOptionIndex, setActiveOptionIndex] = useState(-1)
 
   const trimmedQuery = query.trim()
@@ -736,8 +732,9 @@ function NavbarInlineSearch({
     const params = new URLSearchParams()
     params.set('keyword', kw)
     params.set('area', 'title')
-    const targetSites = override?.sites ?? siteSelection.sites
-    const targetRules = override?.ruleGroups !== undefined ? override.ruleGroups : siteSelection.ruleGroups
+    const targetSites = override?.sites
+    const targetRules =
+      override && 'ruleGroups' in override ? override.ruleGroups : loadStoredSearchSelection()?.ruleGroups
     if (targetSites && targetSites.length > 0) {
       params.set('sites', targetSites.join(','))
     }
@@ -1338,9 +1335,6 @@ function NavbarInlineSearch({
                             <span className="block text-[11px] text-[var(--fg-muted)] truncate">
                               搜索 <span className="text-[var(--accent-text)] font-medium">{trimmedQuery}</span>{' '}
                               相关资源
-                              {siteSelection.sites && siteSelection.sites.length > 0
-                                ? ` · 已选 ${siteSelection.sites.length} 站`
-                                : ''}
                             </span>
                           </span>
                         </button>
@@ -1470,10 +1464,8 @@ function NavbarInlineSearch({
               }
               setSiteDialogOpen(nextOpen)
             }}
-            initialSiteIds={siteSelection.sites}
-            initialRuleGroups={siteSelection.ruleGroups}
+            initialRuleGroups={loadStoredSearchSelection()?.ruleGroups}
             onConfirm={(nextSites, nextRuleGroups) => {
-              setSiteSelection({ sites: nextSites, ruleGroups: nextRuleGroups })
               goSiteResourceSearch({ sites: nextSites, ruleGroups: nextRuleGroups })
             }}
           />

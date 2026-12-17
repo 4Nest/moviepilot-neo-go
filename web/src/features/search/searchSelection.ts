@@ -38,6 +38,41 @@ export function parseSiteIdsParam(raw?: string | null): number[] {
   return out
 }
 
+export function extractSiteIdsSetting(res: unknown): number[] {
+  let payload: unknown = res
+  if (payload && typeof payload === 'object' && 'data' in payload) {
+    const d = (payload as Record<string, unknown>).data
+    payload = d && typeof d === 'object' && 'value' in d ? (d as Record<string, unknown>).value : d
+  } else if (payload && typeof payload === 'object' && 'value' in payload) {
+    payload = (payload as Record<string, unknown>).value
+  }
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim()
+    if (!trimmed) return []
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === 'number') {
+        payload = [parsed]
+      } else if (Array.isArray(parsed)) {
+        payload = parsed
+      } else {
+        return parseSiteIdsParam(trimmed)
+      }
+    } catch {
+      return parseSiteIdsParam(trimmed)
+    }
+  }
+  if (!Array.isArray(payload)) return []
+  const out: number[] = []
+  for (const item of payload) {
+    const id = typeof item === 'number' ? item : Number.parseInt(String(item).trim(), 10)
+    if (Number.isInteger(id) && id > 0 && !out.includes(id)) {
+      out.push(id)
+    }
+  }
+  return out
+}
+
 export function extractRuleProfiles(res: unknown): RuleProfileOption[] {
   let payload: unknown = res
   if (payload && typeof payload === 'object' && 'data' in payload) {

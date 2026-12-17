@@ -1962,7 +1962,6 @@ export default function MediaDetailPage() {
             setSearchSiteDialogOpen(open)
             if (!open) setPendingSearchSeason(undefined)
           }}
-          initialSiteIds={loadStoredSearchSelection()?.sites}
           initialRuleGroups={loadStoredSearchSelection()?.ruleGroups}
           title={
             pendingSearchSeason !== undefined

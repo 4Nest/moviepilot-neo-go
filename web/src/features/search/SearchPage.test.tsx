@@ -1712,4 +1712,213 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     expect(batchSuccess).toHaveBeenCalledTimes(1)
     rBatch.unmount()
   })
+
+  it('MediaCard 选站弹窗优先读取系统「默认搜索站点」(IndexerSites)，不受历史 localStorage 站点残留覆盖，且支持一键恢复默认', async () => {
+    window.localStorage.setItem('mp-neo-search-selection', JSON.stringify({ sites: [1, 2, 3] }))
+    let indexerSites: number[] = [1, 3]
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'site/') {
+        return [
+          { id: 1, name: '观众', domain: 'audiences.me', url: 'https://audiences.me', is_active: true },
+          { id: 2, name: '猫站', domain: 'pterclub.com', url: 'https://pterclub.com', is_active: true },
+          { id: 3, name: '彩虹岛', domain: 'chdbits.co', url: 'https://chdbits.co', is_active: true },
+        ]
+      }
+      if (path === 'system/setting/IndexerSites') {
+        return { success: true, data: { value: indexerSites } }
+      }
+      if (path === 'system/setting/StructuredFilterProfiles') {
+        return { success: true, data: { value: [] } }
+      }
+      return []
+    })
+
+    const qc = makeQueryClient()
+    const { container, unmount } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/discover']}>
+          <Routes>
+            <Route
+              path="/discover"
+              element={
+                <MediaCard
+                  item={{
+                    source: 'tmdb',
+                    type: '电影',
+                    title: '以他人之名',
+                    year: '2024',
+                    tmdb_id: 999001,
+                  }}
+                />
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.mouseEnter(container.firstElementChild!)
+    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+
+    expect(await screen.findByText('已启用 3 个站点，当前选中 2 个')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '观众' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '猫站' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: '彩虹岛' })).toHaveAttribute('aria-pressed', 'true')
+
+    // 临时全选后出现「恢复默认 (2)」，点击可一键恢复系统默认搜索站点
+    fireEvent.click(screen.getByRole('button', { name: '全选站点' }))
+    expect(screen.getByText('已启用 3 个站点，当前选中 3 个')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认 (2)' }))
+    expect(screen.getByText('已启用 3 个站点，当前选中 2 个')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '开始搜索' }))
+    await waitFor(() => {
+      const loc = screen.getByTestId('location-probe').textContent || ''
+      const qs = new URLSearchParams(loc.split('?')[1])
+      expect(qs.get('sites')).toBe('1,3')
+    })
+    unmount()
+
+    // 当 IndexerSites 为空时，按设置说明自动全选所有已启用站点
+    indexerSites = []
+    const qcEmpty = makeQueryClient()
+    const rEmpty = render(
+      <QueryClientProvider client={qcEmpty}>
+        <MemoryRouter initialEntries={['/discover']}>
+          <Routes>
+            <Route
+              path="/discover"
+              element={
+                <MediaCard
+                  item={{
+                    source: 'tmdb',
+                    type: '电影',
+                    title: '以他人之名',
+                    year: '2024',
+                    tmdb_id: 999001,
+                  }}
+                />
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    fireEvent.mouseEnter(rEmpty.container.firstElementChild!)
+    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    expect(await screen.findByText('已启用 3 个站点，当前选中 3 个')).toBeInTheDocument()
+    rEmpty.unmount()
+
+    // 同一 QueryClient 中 IndexerSites 失效后再次打开选站弹窗，等待刷新并切换至最新默认站点（不锁定旧缓存）
+    const sharedQc = makeQueryClient()
+    indexerSites = [1, 3]
+    const rFirst = render(
+      <QueryClientProvider client={sharedQc}>
+        <MemoryRouter initialEntries={['/discover']}>
+          <Routes>
+            <Route
+              path="/discover"
+              element={
+                <MediaCard
+                  item={{ source: 'tmdb', type: '电影', title: '以他人之名', year: '2024', tmdb_id: 999001 }}
+                />
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    fireEvent.mouseEnter(rFirst.container.firstElementChild!)
+    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    expect(await screen.findByText('已启用 3 个站点，当前选中 2 个')).toBeInTheDocument()
+    rFirst.unmount()
+
+    indexerSites = [2]
+    await sharedQc.invalidateQueries({ queryKey: ['system', 'setting', 'IndexerSites'] })
+
+    const rSecond = render(
+      <QueryClientProvider client={sharedQc}>
+        <MemoryRouter initialEntries={['/discover']}>
+          <Routes>
+            <Route
+              path="/discover"
+              element={
+                <MediaCard
+                  item={{ source: 'tmdb', type: '电影', title: '以他人之名', year: '2024', tmdb_id: 999001 }}
+                />
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    fireEvent.mouseEnter(rSecond.container.firstElementChild!)
+    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    expect(await screen.findByText('已启用 3 个站点，当前选中 1 个')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '猫站' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '观众' })).toHaveAttribute('aria-pressed', 'false')
+    rSecond.unmount()
+  })
+
+  it('顶栏选站从「不过滤」切回「默认规则」当次搜索立即清空 rule_groups，且 extractSiteIdsSetting 兼容单数字字符串', async () => {
+    const { extractSiteIdsSetting } = await import('./searchSelection')
+    expect(extractSiteIdsSetting('1')).toEqual([1])
+    expect(extractSiteIdsSetting('1,3')).toEqual([1, 3])
+    expect(extractSiteIdsSetting('[2, "4"]')).toEqual([2, 4])
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'site/') {
+        return [{ id: 7, name: 'Mikan', domain: 'mikanani.me', url: 'https://mikanani.me', is_active: true }]
+      }
+      if (path === 'system/setting/IndexerSites') return { success: true, data: { value: [7] } }
+      if (path === 'system/setting/StructuredFilterProfiles') return { success: true, data: { value: [] } }
+      if (path.includes('logging/scopes')) return { scopes: [] }
+      return []
+    })
+
+    const qc = makeQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route path="/" element={<AppShell />}>
+              <Route index element={<LocationProbe />} />
+              <Route path="resource" element={<LocationProbe />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const input = screen.getByLabelText('搜索媒体或资源')
+    fireEvent.focus(input)
+    fireEvent.change(input, { target: { value: '沙丘' } })
+
+    // 1. 选站并切为「不过滤」-> 携带 rule_groups=none
+    fireEvent.click(screen.getByRole('button', { name: /选站/ }))
+    expect(await screen.findByText('Mikan')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /过滤规则/ }))
+    fireEvent.click(screen.getByRole('radio', { name: '不过滤' }))
+    fireEvent.click(screen.getByRole('button', { name: '开始搜索' }))
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toContain('rule_groups=none')
+    })
+
+    // 2. 再次点击搜索框选站并切回「默认规则」-> 当次立即去掉 rule_groups=none
+    fireEvent.pointerDown(input)
+    fireEvent.click(screen.getByRole('button', { name: /选站/ }))
+    expect(await screen.findByText('Mikan')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /过滤规则/ }))
+    fireEvent.click(screen.getByRole('radio', { name: '默认规则' }))
+    fireEvent.click(screen.getByRole('button', { name: '开始搜索' }))
+    await waitFor(() => {
+      const loc = screen.getByTestId('location-probe').textContent || ''
+      expect(loc).toContain('/resource?')
+      expect(loc).not.toContain('rule_groups=none')
+    })
+  })
 })

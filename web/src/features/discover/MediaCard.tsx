@@ -670,7 +670,6 @@ export function MediaCard({
         <SearchSiteDialog
           open={siteDialogOpen}
           onOpenChange={setSiteDialogOpen}
-          initialSiteIds={loadStoredSearchSelection()?.sites}
           initialRuleGroups={loadStoredSearchSelection()?.ruleGroups}
           title={`搜索「${title}」`}
           onConfirm={navigateWithSiteSelection}

@@ -365,7 +365,8 @@ var apiTokenAccessibleSettingKeys = map[string]bool{
 	"SUBSCRIBEDOWNLOADBACKFILL":   true, // 订阅下载后自动回填字段
 	"SUBSCRIBEDEFAULTSITES":       true, // 订阅默认站点
 	"RSSSITES":                    true, // RSS 站点列表
-	"SEARCHSITES":                 true, // 搜索站点列表
+	"INDEXERSITES":                true, // 默认搜索站点列表
+	"SEARCHSITES":                 true, // 搜索站点列表（兼容旧键）
 }
 
 func normalizeSettingKey(key string) string {
