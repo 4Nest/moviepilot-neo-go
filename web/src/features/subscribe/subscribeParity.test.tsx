@@ -8,6 +8,7 @@ import { api } from '@/lib/api/client'
 import type { SiteItem, SubscribeItem } from '@/lib/api/types'
 import BroadcastCalendarPage from '@/features/calendar/BroadcastCalendarPage'
 import SubscribePage from './SubscribePage'
+import { SubscribeCard } from './SubscribeCard'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
 import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
 import { SubscribeFilesDialog } from './SubscribeFilesDialog'
@@ -1060,5 +1061,115 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     await waitFor(() => {
       expect(screen.getByText('已选 0 / 3 项')).toBeInTheDocument()
     })
+  })
+
+  it('SubscribeCard 洗版徽章移出右上角按钮区并带文字提示，今日播出移至底栏防截断（桌面端与移动端）', () => {
+    const sub: SubscribeItem = {
+      id: 901,
+      name: '雪中悍刀行',
+      year: '2026',
+      type: '电视剧',
+      season: 1,
+      state: 'N',
+      total_episode: 24,
+      completed_episodes: [1, 2, 3],
+      lack_episode: 21,
+      best_version: true,
+      best_version_full: false,
+      countdown_days: 0,
+      next_air_date: '2026-12-17',
+      next_air_episode: 4,
+      last_update: '2026-12-17T01:50:00Z',
+    }
+
+    const noop = vi.fn()
+    const onEdit = vi.fn()
+    const onSelectToggle = vi.fn()
+    const { rerender } = renderWithProviders(
+      <SubscribeCard
+        subscribe={sub}
+        onOpenDecision={noop}
+        onEdit={onEdit}
+        onSelectToggle={onSelectToggle}
+        onForceSearch={noop}
+        onToggleState={noop}
+        onDelete={noop}
+        onOpenMediaDetail={noop}
+      />,
+    )
+
+    // 1. 右上角操作区仅包含纯操作按钮（暂停 + 更多），不含洗版状态标
+    const pauseBtn = screen.getByTitle('暂停订阅')
+    const topRightBar = pauseBtn.parentElement!
+    expect(topRightBar.querySelector('[title="分集洗版已开启"]')).toBeNull()
+
+    // 2. 洗版状态标移至底栏且带清晰文字「分集洗版」+ pointer-events-auto 悬停提示可用
+    const bestBadge = screen.getByTitle('分集洗版已开启')
+    expect(bestBadge).toHaveTextContent('分集洗版')
+    expect(bestBadge.className).toContain('pointer-events-auto')
+
+    // 3. 「今日播出」移至底部进度行（与 3 / 24 同行，不再与「新建」挤在窄顶行被硬截断）
+    const countdownTextEl = screen.getByText('今日播出')
+    expect(countdownTextEl.className).toContain('truncate')
+    const countdownPill = countdownTextEl.closest('[title]')!
+    expect(countdownPill.getAttribute('title')).toBe('今日播出 · 第 4 集（2026-12-17）')
+    expect(countdownPill.className).toContain('pointer-events-auto')
+    expect(countdownPill.className).toContain('leading-none')
+    const progressEl = screen.getByText('3 / 24')
+    expect(progressEl.closest('span')?.parentElement).toBe(countdownPill.parentElement)
+
+    // 4. 点击带 pointer-events-auto 的徽章及其内部 SVG 图标均单次触发 onEdit，无双触发
+    fireEvent.click(bestBadge)
+    expect(onEdit).toHaveBeenCalledTimes(1)
+    const clockSvg = countdownPill.querySelector('svg')!
+    fireEvent.click(clockSvg)
+    expect(onEdit).toHaveBeenCalledTimes(2)
+
+    // 5. 批量模式下点击徽章触发选中切换而非编辑；排序模式下点击不触发编辑
+    rerender(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <SubscribeCard
+            subscribe={sub}
+            batchMode
+            onOpenDecision={noop}
+            onEdit={onEdit}
+            onSelectToggle={onSelectToggle}
+            onForceSearch={noop}
+            onToggleState={noop}
+            onDelete={noop}
+            onOpenMediaDetail={noop}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    fireEvent.click(screen.getByTitle('分集洗版已开启'))
+    expect(onSelectToggle).toHaveBeenCalledTimes(1)
+    expect(onEdit).toHaveBeenCalledTimes(2)
+
+    // 6. 整季洗版切换为「整季洗版」文字与提示；移动端同样带 >=11px 文字且不穿透失效
+    rerender(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <SubscribeCard
+            subscribe={{ ...sub, best_version_full: true }}
+            isMobile
+            onOpenDecision={noop}
+            onEdit={onEdit}
+            onForceSearch={noop}
+            onToggleState={noop}
+            onDelete={noop}
+            onOpenMediaDetail={noop}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    const mobileBestBadge = screen.getByTitle('整季洗版已开启')
+    expect(mobileBestBadge).toHaveTextContent('整季洗版')
+    expect(mobileBestBadge.className).toContain('pointer-events-auto')
+    expect(mobileBestBadge.className).toContain('text-[11px]')
+    const mobileCountdownEl = screen.getByText('今日播出')
+    expect(mobileCountdownEl.className).toContain('truncate')
+    expect(mobileCountdownEl.closest('[title]')?.className).toContain('pointer-events-auto')
   })
 })
