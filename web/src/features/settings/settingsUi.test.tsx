@@ -2508,5 +2508,15 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     fireEvent.click(probeBtn)
     expect(await screen.findByText(/已连通 v1 · v1-default/)).toBeTruthy()
     expect(screen.queryByText(/已连通 v2 · v1-default/)).toBeNull()
+
+    // 编辑网关地址后应立即清除旧的绿色探活结果；清空地址点探活应本地提示不发请求
+    const endpointInput = screen.getByLabelText('网关地址')
+    fireEvent.change(endpointInput, { target: { value: '' } })
+    expect(screen.queryByText(/已连通/)).toBeNull()
+    const postSpy = vi.mocked(api.post)
+    const callsBefore = postSpy.mock.calls.length
+    fireEvent.click(probeBtn)
+    expect(await screen.findByText('请先填写网关地址')).toBeTruthy()
+    expect(postSpy.mock.calls.length).toBe(callsBefore)
   })
 })

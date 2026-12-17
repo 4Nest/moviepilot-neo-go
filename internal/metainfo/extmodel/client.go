@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,7 +78,12 @@ func (c *Config) withDefaults() Config {
 		out.CircuitCooldown = 60 * time.Second
 	}
 	if out.HTTPClient == nil {
-		out.HTTPClient = &http.Client{Timeout: out.Timeout}
+		out.HTTPClient = &http.Client{
+			Timeout: out.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return out
 }
@@ -146,8 +153,9 @@ type cacheEntry struct {
 
 // Client 封装 TSLM v1/v2 HTTP 通信、能力探测、LRU 缓存、singleflight 去重与 3 次失败 60s 熔断器。
 type Client struct {
-	cfg Config
-	sf  singleflight.Group
+	cfg   Config
+	sf    singleflight.Group
+	capSF singleflight.Group
 
 	capMu    sync.RWMutex
 	caps     *Capabilities
@@ -188,10 +196,59 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
-// ProbeCapabilities 探测远端模型服务能力（GET /api/capabilities）；若返回 404 则自动降级标记为 v1 (/api/predict)。
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
+}
+
+func validateEndpoint(endpoint string) error {
+	if endpoint == "" {
+		return errors.New("extmodel: endpoint is empty")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("extmodel: 网关地址无效: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("extmodel: 网关地址仅支持 http:// 或 https://")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("extmodel: 网关地址缺少主机名")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("extmodel: 网关地址不允许包含认证信息、查询参数或锚点")
+	}
+	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lowerHost == "metadata.google.internal" || lowerHost == "metadata.goog" {
+		return errors.New("extmodel: 禁止访问云元数据地址")
+	}
+	if addr, err := netip.ParseAddr(lowerHost); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+			return errors.New("extmodel: 禁止访问链路本地、未指定或组播地址")
+		}
+	}
+	return nil
+}
+
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	return string(r[:maxLen]) + "..."
+}
+
+// ProbeCapabilities 探测远端模型服务能力（GET /api/capabilities）；
+// 若返回 404，会继续以 POST /api/predict 实测校验是否为有效 TSLM v1 服务，避免任意 404 路由被误判为连通。
 func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
-	if c.cfg.Endpoint == "" {
-		return nil, errors.New("extmodel: endpoint is empty")
+	if err := validateEndpoint(c.cfg.Endpoint); err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.Endpoint+"/api/capabilities", nil)
 	if err != nil {
@@ -204,17 +261,27 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
 		c.recordFailure()
 		return nil, err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		caps := &Capabilities{
-			Protocol:   "v1",
-			ModelHash:  "v1-default",
-			SupportsV2: false,
+		drainAndClose(resp.Body)
+		caps, perr := c.probeV1Predict(ctx)
+		if perr != nil {
+			c.recordFailure()
+			return nil, perr
 		}
 		c.setCapabilities(caps)
 		c.recordSuccess()
 		return caps, nil
+	}
+	defer drainAndClose(resp.Body)
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		c.recordFailure()
+		return nil, fmt.Errorf("extmodel: /api/capabilities 鉴权失败 (HTTP %d)，请检查访问令牌", resp.StatusCode)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		c.recordFailure()
+		return nil, fmt.Errorf("extmodel: /api/capabilities 返回重定向 (HTTP %d)，请填写最终直连网关地址", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.recordFailure()
@@ -225,13 +292,34 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
 		c.recordFailure()
 		return nil, err
 	}
+	caps.Protocol = strings.ToLower(strings.TrimSpace(caps.Protocol))
+	caps.Version = strings.TrimSpace(caps.Version)
+	caps.ModelHash = strings.TrimSpace(caps.ModelHash)
+	if caps.Protocol != "" && caps.Protocol != "v1" && caps.Protocol != "v2" {
+		c.recordFailure()
+		return nil, fmt.Errorf("extmodel: capabilities 协议版本无效: %q", truncateRunes(caps.Protocol, 32))
+	}
+	hasSignal := caps.Protocol != "" || caps.SupportsV2 || caps.ModelHash != "" || caps.MaxBatchSize > 0 || len(caps.Entities) > 0
+	if !hasSignal {
+		c.recordFailure()
+		return nil, errors.New("extmodel: /api/capabilities 响应缺少有效 TSLM 能力字段，目标地址不是有效的 TSLM 服务")
+	}
 	if caps.Protocol == "" {
-		if caps.SupportsV2 || strings.HasPrefix(caps.Version, "2") {
+		trimmedVer := strings.TrimPrefix(strings.ToLower(caps.Version), "v")
+		if caps.SupportsV2 || strings.HasPrefix(trimmedVer, "2") {
 			caps.Protocol = "v2"
 			caps.SupportsV2 = true
 		} else {
 			caps.Protocol = "v1"
+			caps.SupportsV2 = false
 		}
+	} else if caps.Protocol == "v2" {
+		caps.SupportsV2 = true
+	} else if caps.Protocol == "v1" {
+		caps.SupportsV2 = false
+	}
+	if caps.Version == "" {
+		caps.Version = caps.Protocol
 	}
 	if caps.ModelHash == "" {
 		caps.ModelHash = caps.Protocol + "-default"
@@ -239,6 +327,82 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (*Capabilities, error) {
 	c.setCapabilities(capsPtr(caps))
 	c.recordSuccess()
 	return &caps, nil
+}
+
+type v1ProbeResp struct {
+	Entities  *[]EntitySpan `json:"entities"`
+	Results   *[]EntitySpan `json:"results"`
+	ModelHash string        `json:"model_hash"`
+}
+
+func hasValidProbeEntity(spans []EntitySpan) bool {
+	if len(spans) == 0 {
+		return true
+	}
+	for _, sp := range spans {
+		if strings.TrimSpace(sp.Label) != "" && (strings.TrimSpace(sp.Text) != "" || sp.End > sp.Start) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) probeV1Predict(ctx context.Context) (*Capabilities, error) {
+	const sampleTitle = "The.Matrix.1999.1080p.BluRay.x264-GRP"
+	body, _ := json.Marshal(v1PredictReq{
+		Text:  sampleTitle,
+		Title: sampleTitle,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint+"/api/predict", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	c.attachHeaders(req)
+
+	resp, err := c.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("extmodel: /api/capabilities 返回 404，降级探测 /api/predict 失败: %w", err)
+	}
+	defer drainAndClose(resp.Body)
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("extmodel: /api/predict 鉴权失败 (HTTP %d)，请检查访问令牌", resp.StatusCode)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("extmodel: /api/predict 返回重定向 (HTTP %d)，请填写最终直连网关地址", resp.StatusCode)
+	}
+	if resp.StatusCode >= 500 {
+		return nil, fmt.Errorf("extmodel: /api/predict 上游服务异常 (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("extmodel: /api/capabilities 返回 404，降级探测 /api/predict 失败 (HTTP %d)，目标地址不是有效的 TSLM 服务", resp.StatusCode)
+	}
+	var out v1ProbeResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("extmodel: /api/predict 响应非有效 JSON: %w", err)
+	}
+	var spans []EntitySpan
+	switch {
+	case out.Entities != nil:
+		spans = *out.Entities
+	case out.Results != nil:
+		spans = *out.Results
+	default:
+		return nil, errors.New("extmodel: /api/predict 响应缺少 entities/results 字段，目标地址不是有效的 TSLM 服务")
+	}
+	if !hasValidProbeEntity(spans) {
+		return nil, errors.New("extmodel: /api/predict 实体结构不符合 TSLM 协议，目标地址不是有效的 TSLM 服务")
+	}
+	modelHash := strings.TrimSpace(out.ModelHash)
+	if modelHash == "" {
+		modelHash = "v1-default"
+	}
+	return &Capabilities{
+		Version:    "v1",
+		Protocol:   "v1",
+		ModelHash:  modelHash,
+		SupportsV2: false,
+	}, nil
 }
 
 func capsPtr(c Capabilities) *Capabilities { return &c }
@@ -250,20 +414,30 @@ func (c *Client) setCapabilities(caps *Capabilities) {
 	c.capMu.Unlock()
 }
 
-func (c *Client) ensureCapabilities(ctx context.Context) *Capabilities {
+func (c *Client) ensureCapabilities(ctx context.Context) (*Capabilities, error) {
 	c.capMu.RLock()
 	if c.capsDone && c.caps != nil {
 		cp := *c.caps
 		c.capMu.RUnlock()
-		return &cp
+		return &cp, nil
 	}
 	c.capMu.RUnlock()
 
-	caps, err := c.ProbeCapabilities(ctx)
+	v, err, _ := c.capSF.Do("caps", func() (any, error) {
+		c.capMu.RLock()
+		if c.capsDone && c.caps != nil {
+			cp := *c.caps
+			c.capMu.RUnlock()
+			return &cp, nil
+		}
+		c.capMu.RUnlock()
+		return c.ProbeCapabilities(ctx)
+	})
 	if err != nil {
-		return &Capabilities{Protocol: "v1", ModelHash: "v1-fallback", SupportsV2: false}
+		return nil, err
 	}
-	return caps
+	cp := *(v.(*Capabilities))
+	return &cp, nil
 }
 
 func (c *Client) isCircuitOpen() bool {
@@ -355,7 +529,14 @@ func (c *Client) Predict(ctx context.Context, title, subtitle string) (*Predicti
 	if c.isCircuitOpen() {
 		return nil, ErrCircuitOpen
 	}
-	caps := c.ensureCapabilities(ctx)
+	caps, err := c.ensureCapabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.predictWithCaps(ctx, title, subtitle, caps)
+}
+
+func (c *Client) predictWithCaps(ctx context.Context, title, subtitle string, caps *Capabilities) (*Prediction, error) {
 	cacheKey := c.makeCacheKey(title, subtitle, caps.ModelHash)
 	if hit := c.getCache(cacheKey); hit != nil {
 		return hit, nil
@@ -403,7 +584,10 @@ func (c *Client) PredictBatch(ctx context.Context, items []domain.RecognizeInput
 	if c.isCircuitOpen() {
 		return nil, ErrCircuitOpen
 	}
-	caps := c.ensureCapabilities(ctx)
+	caps, err := c.ensureCapabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
 	results := make([]*Prediction, len(items))
 	var missIdx []int
 	var missItems []domain.RecognizeInput
@@ -442,9 +626,9 @@ func (c *Client) PredictBatch(ctx context.Context, items []domain.RecognizeInput
 		return results, nil
 	}
 
-	// v1 兼容逐条预测
+	// v1 兼容逐条预测（复用已探测的 caps，避免重复探活）
 	for k, it := range missItems {
-		p, err := c.Predict(ctx, it.Title, it.Subtitle)
+		p, err := c.predictWithCaps(ctx, it.Title, it.Subtitle, caps)
 		if err != nil {
 			return nil, err
 		}
@@ -491,7 +675,7 @@ func (c *Client) callV1Single(ctx context.Context, title, subtitle, modelHash st
 		c.recordFailure()
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.recordFailure()
@@ -558,7 +742,7 @@ func (c *Client) callV2Batch(ctx context.Context, items []domain.RecognizeInput,
 		c.recordFailure()
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.recordFailure()

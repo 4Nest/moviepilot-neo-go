@@ -790,6 +790,7 @@ export default function SettingsPage() {
     message?: string
     latency_ms?: number
   } | null>(null)
+  const tslmProbeSeqRef = useRef(0)
 
   // 点击外部关闭搜索跳板下拉
   useEffect(() => {
@@ -2487,7 +2488,7 @@ export default function SettingsPage() {
 
   // 其它专项 Mutation（TSLM 探活 / 定时任务运行）
   const probeTslmMut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (seq: number) => {
       const t0 = performance.now()
       const res: any = await api.post('system/tslm/probe', {
         endpoint: cfg.tslm_endpoint,
@@ -2497,8 +2498,12 @@ export default function SettingsPage() {
       const protocol = res?.protocol || d?.protocol || ''
       const version = res?.version || d?.version || protocol || ''
       const modelHash = res?.model_hash || d?.model_hash || ''
-      const rawMsg = typeof res?.message === 'string' ? res.message.trim() : typeof d?.message === 'string' ? d.message.trim() : ''
+      const rawMsg =
+        (typeof res?.message === 'string' && res.message.trim()) ||
+        (typeof d?.message === 'string' && d.message.trim()) ||
+        ''
       return {
+        seq,
         ok: res?.ok === true && d?.ok !== false,
         model_hash: modelHash,
         version: version || 'unknown',
@@ -2508,16 +2513,31 @@ export default function SettingsPage() {
       }
     },
     onSuccess: res => {
+      if (res.seq !== tslmProbeSeqRef.current) return
       setTslmProbeResult(res)
       if (res.ok) toast.success(`外置识别模型（TSLM）连通正常（${res.version} · ${Math.round(res.latency_ms || 0)}ms）`)
       else toast.error(res.message || '外置识别模型（TSLM）探测未通过')
     },
-    onError: err => {
+    onError: (err, seq) => {
+      if (seq !== tslmProbeSeqRef.current) return
       const message = err instanceof Error ? err.message : '探活失败，已回退内置词法识别（NeoLex v2）'
       setTslmProbeResult({ ok: false, message })
       toast.error(message)
     },
   })
+
+  const triggerTslmProbe = () => {
+    if (!String(cfg.tslm_endpoint || '').trim()) {
+      tslmProbeSeqRef.current += 1
+      const message = '请先填写网关地址'
+      setTslmProbeResult({ ok: false, message })
+      toast.error(message)
+      return
+    }
+    const seq = ++tslmProbeSeqRef.current
+    setTslmProbeResult(null)
+    probeTslmMut.mutate(seq)
+  }
 
   const runSchedulerMut = useMutation({
     mutationFn: async (job: { id: string; name?: string }) => {
@@ -3070,7 +3090,7 @@ export default function SettingsPage() {
               highlighted={pulseSectionId === 'sec-system-tslm'}
               actions={
                 <>
-                  <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={() => probeTslmMut.mutate()}>
+                  <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={triggerTslmProbe}>
                     <Activity className="h-3.5 w-3.5" /> 连通探活
                   </Button>
                   <Button
@@ -3092,14 +3112,26 @@ export default function SettingsPage() {
                     <Input
                       id="setting-tslm-endpoint"
                       value={cfg.tslm_endpoint}
-                      onChange={e => setField('tslm_endpoint', e.target.value)}
+                      onChange={e => {
+                        tslmProbeSeqRef.current += 1
+                        setTslmProbeResult(null)
+                        setField('tslm_endpoint', e.target.value)
+                      }}
                       placeholder="http://127.0.0.1:8765"
                       className="font-mono text-xs mp-privacy"
                     />
                   </div>
                   <div>
                     <Label htmlFor="setting-tslm-token">访问令牌</Label>
-                    <SecretInput id="setting-tslm-token" value={cfg.tslm_token} onChange={v => setField('tslm_token', v)} />
+                    <SecretInput
+                      id="setting-tslm-token"
+                      value={cfg.tslm_token}
+                      onChange={v => {
+                        tslmProbeSeqRef.current += 1
+                        setTslmProbeResult(null)
+                        setField('tslm_token', v)
+                      }}
+                    />
                   </div>
                   <div>
                     <Label htmlFor={`${idPrefix}-tslm-mode`}>协同模式</Label>
@@ -3139,9 +3171,14 @@ export default function SettingsPage() {
                   </div>
                 </div>
                 {tslmProbeResult && (
-                  <div className="mp-well px-3.5 py-2 flex items-center gap-2 text-xs">
-                    <StatusDot status={tslmProbeResult.ok ? 'ok' : 'err'} />
-                    <span className={tslmProbeResult.ok ? 'text-[var(--fg-primary)]' : 'text-[var(--status-err)]'}>
+                  <div className="mp-well px-3.5 py-2 flex items-start gap-2 text-xs">
+                    <StatusDot className="mt-1.5 shrink-0" status={tslmProbeResult.ok ? 'ok' : 'err'} />
+                    <span
+                      className={cn(
+                        'min-w-0 flex-1 leading-5 break-words [overflow-wrap:anywhere]',
+                        tslmProbeResult.ok ? 'text-[var(--fg-primary)]' : 'text-[var(--status-err)] mp-privacy',
+                      )}
+                    >
                       {tslmProbeResult.ok
                         ? `已连通 ${tslmProbeResult.version}${tslmProbeResult.model_hash ? ` · ${tslmProbeResult.model_hash}` : ''} (${Math.round(tslmProbeResult.latency_ms || 0)}ms)`
                         : tslmProbeResult.message || '探活失败，已回退内置词法识别（NeoLex v2）'}
