@@ -31,8 +31,9 @@ func (s *Server) registerPluginEcosystemRoutes() {
 
 	// 沙箱 iframe 静态资产签名路径前缀（仅校验绑定单插件的 HMAC 资产令牌，支持 opaque origin 子资源加载）
 	s.mux.HandleFunc("GET /api/v1/plugin/assets-signed/{token}/{id}/{rest...}", s.handlePluginSignedAsset)
-	// 社区沙箱 iframe 官方零依赖 postMessage Bridge 客户端 SDK（公共只读脚本）
+	// 社区沙箱 iframe 官方零依赖 postMessage Bridge 客户端 SDK（公共只读脚本，同时兼容 /plugin-bridge.js 别名）
 	s.mux.HandleFunc("GET /api/v1/plugin/bridge.js", s.handlePluginBridgeJS)
+	s.mux.HandleFunc("GET /plugin-bridge.js", s.handlePluginBridgeJS)
 
 	// C3：去中心化源管理、安装、本地导入、授权审批、回滚、卸载 —— 全部强制 RequireInteractiveAdmin（严禁 API_TOKEN）
 	s.mux.HandleFunc("GET /api/v1/plugin/registries", s.RequireInteractiveAdmin(s.handleListPluginRegistries))

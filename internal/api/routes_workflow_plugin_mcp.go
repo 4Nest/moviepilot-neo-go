@@ -1682,7 +1682,14 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 			if req.Method == http.MethodGet && isPluginHTMLAssetPath(rest) {
 				if token, err := s.deps.PluginManager.SignAssetToken(seg2, 0); err == nil {
 					rw.Header().Set("Cache-Control", "private, no-store")
-					target := "/api/v1/plugin/assets-signed/" + url.PathEscape(token) + "/" + url.PathEscape(seg2) + "/" + strings.TrimLeft(rest, "/")
+					rawSegs := strings.Split(strings.TrimLeft(rest, "/"), "/")
+					escapedSegs := make([]string, 0, len(rawSegs))
+					for _, seg := range rawSegs {
+						if seg != "" {
+							escapedSegs = append(escapedSegs, url.PathEscape(seg))
+						}
+					}
+					target := "/api/v1/plugin/assets-signed/" + url.PathEscape(token) + "/" + url.PathEscape(seg2) + "/" + strings.Join(escapedSegs, "/")
 					if req.URL.RawQuery != "" {
 						target += "?" + req.URL.RawQuery
 					}

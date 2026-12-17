@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -48,23 +47,6 @@ func isBuiltinOfficialPlugin(pluginID string) bool {
 	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "RankSubscribe" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward" || pluginID == "SmartRename" || pluginID == "FeishuWebhook"
 }
 
-// isEnvTrustedLocalPlugin 判断是否由管理员通过环境变量 MP_TRUSTED_LOCAL_PLUGINS 显式信任的本地插件。
-// 默认关闭（空字符串返回 false），且仅提升信任等级至 verified，绝不绕过 PluginGrants 显式授权门禁。
-func isEnvTrustedLocalPlugin(pluginID string) bool {
-	raw := strings.TrimSpace(os.Getenv("MP_TRUSTED_LOCAL_PLUGINS"))
-	if raw == "" || strings.TrimSpace(pluginID) == "" {
-		return false
-	}
-	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == ' ' || r == '\t'
-	}) {
-		if tok == pluginID {
-			return true
-		}
-	}
-	return false
-}
-
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；
 // 仅对首次升级且尚未落盘 PluginGrants:<id> 的仓内内置官方插件执行一次性自动授权迁移。
 func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlugin) {
@@ -97,8 +79,6 @@ func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlu
 		trust := pluginsdk.TrustLevelCommunity
 		if isBuiltinOfficialPlugin(pluginID) {
 			trust = pluginsdk.TrustLevelOfficial
-		} else if isEnvTrustedLocalPlugin(pluginID) {
-			trust = pluginsdk.TrustLevelVerified
 		}
 		metaRec = &InstalledPluginMeta{
 			PluginID:   pluginID,

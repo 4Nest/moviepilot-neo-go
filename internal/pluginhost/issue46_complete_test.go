@@ -44,9 +44,65 @@ func TestIssue46_ComputeAssetsVersion_IncludesIframeEntry(t *testing.T) {
 	if idx1 == idx2 {
 		t.Fatalf("修改默认 ui/index.html 后资产指纹必须变化，实际均为 %q", idx1)
 	}
+
+	// 越界 .. 路径与目录等非常规文件必须被安全跳过，不得读取或阻塞
+	outsideDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outsideDir, "outside.html"), []byte("secret"), 0o644)
+	_ = os.MkdirAll(filepath.Join(uiDir, "subdir.html"), 0o755)
+	relOutside, _ := filepath.Rel(dir, filepath.Join(outsideDir, "outside.html"))
+	baseVer := ComputePluginAssetsVersion(dir, "1.0.0", "", "", "ui/subdir.html")
+	withEscape := ComputePluginAssetsVersion(dir, "1.0.0", "", "", relOutside)
+	if baseVer != withEscape {
+		t.Fatalf("ComputePluginAssetsVersion 不得读取越界路径或目录: base=%q escape=%q", baseVer, withEscape)
+	}
 }
 
-func TestIssue46_BuiltinFeishuWebhookAndEnvTrustedLocalPlugins(t *testing.T) {
+func TestIssue46_PluginDetail_ReturnsIframeEntry(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	pluginsDir := filepath.Join(tmpDir, "plugins")
+
+	// 1. 纯 iframe 插件（仅配置 ui.iframe_entry，无 esm_entry）
+	pureDir := filepath.Join(pluginsDir, "PureIframePlug")
+	_ = os.MkdirAll(filepath.Join(pureDir, "ui"), 0o755)
+	_ = os.WriteFile(filepath.Join(pureDir, "manifest.yaml"), []byte("api_version: 1\nruntime: binary\nid: PureIframePlug\nname: PureIframePlug\nversion: 1.0.0\nbinary: bin/p\nui:\n  mode: hybrid\n  iframe_entry: ui/panel.html\n  mount_protocol: iframe\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pureDir, "ui", "panel.html"), []byte("<html>panel</html>"), 0o644)
+
+	// 2. 未显式配置 iframe_entry 但存在默认 ui/index.html
+	defaultDir := filepath.Join(pluginsDir, "DefaultIframePlug")
+	_ = os.MkdirAll(filepath.Join(defaultDir, "ui"), 0o755)
+	_ = os.WriteFile(filepath.Join(defaultDir, "manifest.yaml"), []byte("api_version: 1\nruntime: binary\nid: DefaultIframePlug\nname: DefaultIframePlug\nversion: 1.0.0\nbinary: bin/p\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(defaultDir, "ui", "index.html"), []byte("<html>index</html>"), 0o644)
+
+	// 3. 配置了不存在的 iframe_entry 时不得返回假路径
+	missingDir := filepath.Join(pluginsDir, "MissingIframePlug")
+	_ = os.MkdirAll(filepath.Join(missingDir, "ui"), 0o755)
+	_ = os.WriteFile(filepath.Join(missingDir, "manifest.yaml"), []byte("api_version: 1\nruntime: binary\nid: MissingIframePlug\nname: MissingIframePlug\nversion: 1.0.0\nbinary: bin/p\nui:\n  mode: hybrid\n  iframe_entry: ui/missing.html\n"), 0o644)
+
+	mgr, err := NewManager(Config{
+		PluginsDir: pluginsDir,
+		ConfigDir:  tmpDir,
+	}, Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(ctx)
+	if _, err := mgr.Discover(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if det := mgr.GetPluginDetail("PureIframePlug"); det == nil || det.IframeEntry != "/api/v1/plugin/assets/PureIframePlug/ui/panel.html" {
+		t.Fatalf("PureIframePlug 必须返回真实存在的 iframe_entry，实际=%+v", det)
+	}
+	if det := mgr.GetPluginDetail("DefaultIframePlug"); det == nil || det.IframeEntry != "/api/v1/plugin/assets/DefaultIframePlug/ui/index.html" {
+		t.Fatalf("DefaultIframePlug 必须返回默认 ui/index.html，实际=%+v", det)
+	}
+	if det := mgr.GetPluginDetail("MissingIframePlug"); det == nil || det.IframeEntry != "" {
+		t.Fatalf("MissingIframePlug 磁盘文件不存在时 iframe_entry 必须为空，实际=%+v", det)
+	}
+}
+
+func TestIssue46_BuiltinFeishuWebhookAndCommunityDefault(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	pluginsDir := filepath.Join(tmpDir, "plugins")
@@ -56,7 +112,7 @@ func TestIssue46_BuiltinFeishuWebhookAndEnvTrustedLocalPlugins(t *testing.T) {
 	_ = os.MkdirAll(feishuDir, 0o755)
 	_ = os.WriteFile(filepath.Join(feishuDir, "manifest.yaml"), []byte("api_version: 1\nruntime: binary\nid: FeishuWebhook\nname: FeishuWebhook\nversion: 1.0.0\nbinary: bin/feishu\n"), 0o644)
 
-	// 2. 本地社区插件默认 community；配置 MP_TRUSTED_LOCAL_PLUGINS 后提升为 verified（仍保持 pending_grant，不绕过授权）
+	// 2. 本地社区插件必须严格保持 community 与 pending_grant 安全边界
 	localDir := filepath.Join(pluginsDir, "LocalCustomUI")
 	_ = os.MkdirAll(localDir, 0o755)
 	_ = os.WriteFile(filepath.Join(localDir, "manifest.yaml"), []byte("api_version: 1\nruntime: binary\nid: LocalCustomUI\nname: LocalCustomUI\nversion: 1.0.0\nbinary: bin/local\npermissions:\n  - ui:esm\n"), 0o644)
@@ -80,16 +136,10 @@ func TestIssue46_BuiltinFeishuWebhookAndEnvTrustedLocalPlugins(t *testing.T) {
 
 	localDetDefault := mgr.GetPluginDetail("LocalCustomUI")
 	if localDetDefault == nil || localDetDefault.TrustLevel != pluginsdk.TrustLevelCommunity {
-		t.Fatalf("未配置环境变量时本地插件必须保持 community，实际=%+v", localDetDefault)
+		t.Fatalf("本地插件必须保持 community，实际=%+v", localDetDefault)
 	}
-
-	t.Setenv("MP_TRUSTED_LOCAL_PLUGINS", "OtherPlugin, LocalCustomUI")
-	localDetTrusted := mgr.GetPluginDetail("LocalCustomUI")
-	if localDetTrusted == nil || localDetTrusted.TrustLevel != pluginsdk.TrustLevelVerified {
-		t.Fatalf("配置 MP_TRUSTED_LOCAL_PLUGINS 后本地插件应提升为 verified，实际=%+v", localDetTrusted)
-	}
-	if localDetTrusted.GrantStatus != GrantStatusPendingGrant {
-		t.Fatalf("提升信任等级绝不能绕过 PluginGrants 显式授权，期望 pending_grant，实际=%q", localDetTrusted.GrantStatus)
+	if localDetDefault.GrantStatus != GrantStatusPendingGrant {
+		t.Fatalf("本地插件未授权前必须保持 pending_grant，实际=%q", localDetDefault.GrantStatus)
 	}
 }
 

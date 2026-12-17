@@ -255,7 +255,8 @@ func isPublicCookieCloudEndpointPath(p string) bool {
 func isPluginReadonlyAssetCORSPath(p string) bool {
 	return strings.HasPrefix(p, "/api/v1/plugin/assets-signed/") ||
 		strings.HasPrefix(p, "/api/v1/plugin/assets/") ||
-		p == "/api/v1/plugin/bridge.js"
+		p == "/api/v1/plugin/bridge.js" ||
+		p == "/plugin-bridge.js"
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {

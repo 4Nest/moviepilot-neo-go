@@ -35,6 +35,9 @@ ui:
 	if err := os.WriteFile(filepath.Join(plugDir, "ui", "panel.html"), []byte(`<!doctype html><html><head><script type="module" crossorigin src="./assets/index.mjs"></script><link rel="stylesheet" href="./style.css"></head><body>ok</body></html>`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(plugDir, "ui", "my panel.html"), []byte(`<!doctype html><body>space ok</body>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(plugDir, "ui", "assets", "index.mjs"), []byte(`console.log("loaded");`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -189,5 +192,35 @@ ui:
 	}
 	if !bytes.Equal(docCopy, rrBridge.Body.Bytes()) {
 		t.Fatalf("docs/plugin-sdk/bridge.js 与 /api/v1/plugin/bridge.js 源码副本不一致，请同步更新")
+	}
+
+	// 7b. 兼容 /plugin-bridge.js 别名路由
+	reqBridgeAlias := httptest.NewRequest(http.MethodGet, "/plugin-bridge.js", nil)
+	reqBridgeAlias.Header.Set("Origin", "null")
+	rrBridgeAlias := httptest.NewRecorder()
+	env.handler.ServeHTTP(rrBridgeAlias, reqBridgeAlias)
+	if rrBridgeAlias.Code != http.StatusOK || !bytes.Equal(rrBridgeAlias.Body.Bytes(), rrBridge.Body.Bytes()) {
+		t.Fatalf("GET /plugin-bridge.js 别名响应异常: code=%d", rrBridgeAlias.Code)
+	}
+	if rrBridgeAlias.Header().Get("Access-Control-Allow-Origin") != "*" || rrBridgeAlias.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" {
+		t.Fatalf("/plugin-bridge.js 缺少跨域头: acao=%q corp=%q", rrBridgeAlias.Header().Get("Access-Control-Allow-Origin"), rrBridgeAlias.Header().Get("Cross-Origin-Resource-Policy"))
+	}
+
+	// 8. 带空格文件名的 302 重定向必须按分段转义，且跟随重定向后正常返回 200
+	reqSpace := httptest.NewRequest(http.MethodGet, "/api/v1/plugin/assets/HyruleCommunity/ui/my%20panel.html", nil)
+	reqSpace.AddCookie(&http.Cookie{Name: "MoviePilot", Value: env.adminResTk})
+	rrSpace := httptest.NewRecorder()
+	env.handler.ServeHTTP(rrSpace, reqSpace)
+	if rrSpace.Code != http.StatusFound {
+		t.Fatalf("带空格 HTML 入口应返回 302，实际 %d", rrSpace.Code)
+	}
+	spaceLoc := rrSpace.Header().Get("Location")
+	if !strings.HasSuffix(spaceLoc, "/HyruleCommunity/ui/my%20panel.html") {
+		t.Fatalf("302 Location 必须对含空格分段执行 PathEscape，实际=%q", spaceLoc)
+	}
+	rrSpaceFollow := httptest.NewRecorder()
+	env.handler.ServeHTTP(rrSpaceFollow, httptest.NewRequest(http.MethodGet, spaceLoc, nil))
+	if rrSpaceFollow.Code != http.StatusOK || !strings.Contains(rrSpaceFollow.Body.String(), "space ok") {
+		t.Fatalf("跟随带空格签名重定向失败: code=%d body=%q", rrSpaceFollow.Code, rrSpaceFollow.Body.String())
 	}
 }

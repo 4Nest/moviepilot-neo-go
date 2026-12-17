@@ -69,12 +69,13 @@ type managedPlugin struct {
 	eventDone       chan struct{}
 
 	// 静态资产探测缓存（避免高频详情/列表读取反复 os.Stat 与文件 SHA-256 哈希）
-	assetsCached   bool
-	cachedHasESM   bool
-	cachedESMEntry string
-	cachedESMCSS   string
-	cachedAssetsV  string
-	cachedIcon     string
+	assetsCached      bool
+	cachedHasESM      bool
+	cachedESMEntry    string
+	cachedESMCSS      string
+	cachedIframeEntry string
+	cachedAssetsV     string
+	cachedIcon        string
 }
 
 func newManagedPlugin(dir string, m pluginsdk.Manifest) *managedPlugin {

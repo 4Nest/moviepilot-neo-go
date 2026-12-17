@@ -89,6 +89,7 @@ type PluginDetail struct {
 	Enabled            bool                           `json:"enabled"`
 	RenderMode         string                         `json:"render_mode"`
 	ESMCSS             string                         `json:"esm_css,omitempty"`
+	IframeEntry        string                         `json:"iframe_entry,omitempty"`
 	MountProtocol      string                         `json:"mount_protocol,omitempty"`
 	AssetsVersion      string                         `json:"assets_version,omitempty"`
 	TrustLevel         string                         `json:"trust_level"`                   // official | verified | community
@@ -1090,12 +1091,13 @@ type pluginRuntimeSnapshot struct {
 }
 
 // resolvePluginAssetsCached 懒探测并缓存插件静态 UI 资源与版本哈希，避免高频读取重复 os.Stat 与 SHA-256。
-func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS, assetsVer, icon string) {
+func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS, iframeEntry, assetsVer, icon string) {
 	mp.mu.RLock()
 	if mp.assetsCached {
 		hasESM = mp.cachedHasESM
 		esmEntry = mp.cachedESMEntry
 		esmCSS = mp.cachedESMCSS
+		iframeEntry = mp.cachedIframeEntry
 		assetsVer = mp.cachedAssetsV
 		icon = mp.cachedIcon
 		mp.mu.RUnlock()
@@ -1106,14 +1108,26 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 	mp.mu.RUnlock()
 
 	if manifest.UI.ESMEntry != "" {
-		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMEntry))); err == nil {
+		if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMEntry))); err == nil && info.Mode().IsRegular() {
 			hasESM = true
 			esmEntry = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMEntry
 		}
 	}
 	if manifest.UI.ESMCSS != "" {
-		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMCSS))); err == nil {
+		if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMCSS))); err == nil && info.Mode().IsRegular() {
 			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMCSS
+		}
+	}
+	if manifest.UI.IframeEntry != "" {
+		cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+manifest.UI.IframeEntry)), "/")
+		if cleanRel != "" && cleanRel != "." && !strings.HasPrefix(cleanRel, "..") {
+			if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(cleanRel))); err == nil && info.Mode().IsRegular() {
+				iframeEntry = "/api/v1/plugin/assets/" + manifest.ID + "/" + cleanRel
+			}
+		}
+	} else {
+		if info, err := os.Stat(filepath.Join(pluginDir, "ui", "index.html")); err == nil && info.Mode().IsRegular() {
+			iframeEntry = "/api/v1/plugin/assets/" + manifest.ID + "/ui/index.html"
 		}
 	}
 	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS, manifest.UI.IframeEntry)
@@ -1123,6 +1137,7 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 	mp.cachedHasESM = hasESM
 	mp.cachedESMEntry = esmEntry
 	mp.cachedESMCSS = esmCSS
+	mp.cachedIframeEntry = iframeEntry
 	mp.cachedAssetsV = assetsVer
 	mp.cachedIcon = icon
 	mp.assetsCached = true
@@ -1154,7 +1169,7 @@ func (m *Manager) listPluginRuntimeSnapshots() []pluginRuntimeSnapshot {
 
 		hasESM, esmEntry := cachedHasESM, cachedESMEntry
 		if !assetsCached {
-			hasESM, esmEntry, _, _, _ = resolvePluginAssetsCached(mp)
+			hasESM, esmEntry, _, _, _, _ = resolvePluginAssetsCached(mp)
 		}
 		grantStatus, _, _ := computeGrantState(manifest, grants)
 		out = append(out, pluginRuntimeSnapshot{
@@ -1276,18 +1291,14 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	lastErr := mp.lastError
 	mp.mu.RUnlock()
 
-	hasESM, esmEntry, esmCSS, assetsVer, icon := resolvePluginAssetsCached(mp)
+	hasESM, esmEntry, esmCSS, iframeEntry, assetsVer, icon := resolvePluginAssetsCached(mp)
 	trustLevel := meta.TrustLevel
 	if trustLevel == "" {
 		if isBuiltinOfficialPlugin(manifest.ID) {
 			trustLevel = pluginsdk.TrustLevelOfficial
-		} else if isEnvTrustedLocalPlugin(manifest.ID) {
-			trustLevel = pluginsdk.TrustLevelVerified
 		} else {
 			trustLevel = pluginsdk.TrustLevelCommunity
 		}
-	} else if trustLevel == pluginsdk.TrustLevelCommunity && isEnvTrustedLocalPlugin(manifest.ID) {
-		trustLevel = pluginsdk.TrustLevelVerified
 	}
 	mountProtocol := manifest.UI.MountProtocol
 	if mountProtocol == "" {
@@ -1334,6 +1345,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		Enabled:            enabled,
 		RenderMode:         manifest.UI.Mode,
 		ESMCSS:             esmCSS,
+		IframeEntry:        iframeEntry,
 		MountProtocol:      mountProtocol,
 		AssetsVersion:      assetsVer,
 		TrustLevel:         trustLevel,

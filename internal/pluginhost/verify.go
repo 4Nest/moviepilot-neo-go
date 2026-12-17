@@ -584,7 +584,16 @@ func ComputePluginAssetsVersion(pluginDir, version, esmEntry, esmCSS string, ext
 		addPath(uiIndex)
 	}
 	sort.Strings(paths)
+	cleanBase := filepath.Clean(pluginDir)
 	for _, p := range paths {
+		rel, err := filepath.Rel(cleanBase, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		if raw, err := os.ReadFile(p); err == nil {
 			_, _ = h.Write([]byte(filepath.Base(p)))
 			_, _ = h.Write(raw)

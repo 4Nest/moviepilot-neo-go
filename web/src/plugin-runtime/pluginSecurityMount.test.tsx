@@ -13,6 +13,7 @@ import {
   resolvePluginEsmUrl,
   resolvePluginIframeUrl,
 } from '@/plugin-runtime/resolvePluginUrl'
+import { normalizeInstalledPlugin } from '@/api/plugins'
 import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useToastStore } from '@/design-system'
@@ -491,6 +492,34 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(await res.json()).toEqual({ ok: true })
       expect(await toastPromise).toEqual({ shown: true })
       client.destroy()
+    })
+
+    it('normalizeInstalledPlugin 保留后端返回的 iframe_entry 并驱动 EsmPluginMount 挂载 ui/panel.html', () => {
+      const normalized = normalizeInstalledPlugin({
+        id: 'PureIframe',
+        name: 'PureIframe',
+        version: '1.0.0',
+        trust_level: 'community',
+        render_mode: 'hybrid',
+        iframe_entry: '/api/v1/plugin/assets/PureIframe/ui/panel.html',
+        assets_version: '1.0.0-pure01',
+      })
+      expect(normalized.esm_entry).toBeUndefined()
+      expect(normalized.iframe_entry).toBe('/api/v1/plugin/assets/PureIframe/ui/panel.html')
+
+      const { container } = render(
+        <EsmPluginMount
+          pluginId={normalized.id}
+          trustLevel={normalized.trust_level}
+          mountProtocol={normalized.mount_protocol}
+          esmUrl={normalized.esm_entry}
+          iframeUrl={normalized.iframe_entry}
+          assetsVersion={normalized.assets_version}
+        />,
+      )
+      const iframe = container.querySelector('iframe')
+      expect(iframe).not.toBeNull()
+      expect(iframe?.getAttribute('src')).toBe('/api/v1/plugin/assets/PureIframe/ui/panel.html?v=1.0.0-pure01')
     })
   })
 })
