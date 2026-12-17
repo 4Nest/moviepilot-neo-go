@@ -1693,34 +1693,53 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTSLMProbe(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		Endpoint string `json:"endpoint"`
-		Token    string `json:"token"`
+		Endpoint    string `json:"endpoint"`
+		Token       string `json:"token"`
+		BearerToken string `json:"bearer_token"`
 	}
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeDetailError(w, http.StatusBadRequest, "请求体 JSON 格式无效")
+		return
+	}
 	endpoint := strings.TrimRight(strings.TrimSpace(req.Endpoint), "/")
-	if endpoint == "" {
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		token = strings.TrimSpace(req.BearerToken)
+	}
+
+	var savedEndpoint, savedToken string
+	if s.deps.DB != nil {
 		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "ExtModelConfig"); ok {
 			if m, ok := raw.(map[string]any); ok {
 				if ep, ok := m["endpoint"].(string); ok {
-					endpoint = strings.TrimRight(strings.TrimSpace(ep), "/")
+					savedEndpoint = strings.TrimRight(strings.TrimSpace(ep), "/")
 				}
-				if req.Token == "" {
-					if tok, ok := m["bearer_token"].(string); ok {
-						req.Token = tok
-					} else {
-						req.Token, _ = m["token"].(string)
-					}
+				if tok, ok := m["bearer_token"].(string); ok && strings.TrimSpace(tok) != "" {
+					savedToken = strings.TrimSpace(tok)
+				} else if tok, ok := m["token"].(string); ok && strings.TrimSpace(tok) != "" {
+					savedToken = strings.TrimSpace(tok)
 				}
 			}
 		}
 	}
 	if endpoint == "" {
+		endpoint = savedEndpoint
+	}
+	if endpoint == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "未配置外置 TSLM Endpoint"})
 		return
 	}
+	if token == "" || isMaskedInputPlaceholder(token) {
+		if savedEndpoint != "" && endpoint == savedEndpoint {
+			token = savedToken
+		} else if isMaskedInputPlaceholder(token) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "更改网关地址后请重新输入访问令牌"})
+			return
+		}
+	}
 	probeCli := extmodel.NewClient(extmodel.Config{
 		Endpoint:    endpoint,
-		BearerToken: req.Token,
+		BearerToken: token,
 		Mode:        extmodel.ModeIngestAndFallback,
 		Timeout:     5 * time.Second,
 	})

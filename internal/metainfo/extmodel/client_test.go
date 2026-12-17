@@ -248,3 +248,260 @@ func TestExtModelCircuitBreakerTripsAndRecovers(t *testing.T) {
 		t.Fatalf("冷却后应自动恢复外置模型: err=%v pm=%+v metrics=%+v", err, pmRec, client.Metrics())
 	}
 }
+
+func TestProbeCapabilitiesRejects404FalsePositiveAndNonTSLM(t *testing.T) {
+	t.Run("404 on both capabilities and predict (e.g. OpenAI proxy) must fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"Invalid URL"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		caps, err := client.ProbeCapabilities(context.Background())
+		if err == nil || caps != nil {
+			t.Fatalf("任意 404 路由严禁假连通: err=%v caps=%+v", err, caps)
+		}
+		if client.Metrics().Failures != 1 {
+			t.Fatalf("探测失败应记录失败次数, got %d", client.Metrics().Failures)
+		}
+	})
+
+	t.Run("404 capabilities with non-TSLM 200 JSON on predict must fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/capabilities" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{}, "error": "not tslm"})
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		if caps, err := client.ProbeCapabilities(context.Background()); err == nil || caps != nil {
+			t.Fatalf("非 TSLM JSON 响应严禁通过探活: err=%v caps=%+v", err, caps)
+		}
+	})
+
+	t.Run("200 non-TSLM JSON on capabilities must fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		if caps, err := client.ProbeCapabilities(context.Background()); err == nil || caps != nil {
+			t.Fatalf("缺少 TSLM 能力字段的 200 JSON 严禁通过探活: err=%v caps=%+v", err, caps)
+		}
+	})
+
+	t.Run("valid v1 server (404 capabilities + valid predict) succeeds with version v1", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/capabilities":
+				w.WriteHeader(http.StatusNotFound)
+			case "/api/predict":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"entities":   []any{},
+					"model_hash": "v1-real-hash",
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		caps, err := client.ProbeCapabilities(context.Background())
+		if err != nil || caps == nil {
+			t.Fatalf("有效 TSLM v1 服务应探测成功: err=%v caps=%+v", err, caps)
+		}
+		if caps.Version != "v1" || caps.Protocol != "v1" || caps.ModelHash != "v1-real-hash" || caps.SupportsV2 {
+			t.Fatalf("TSLM v1 探测元数据异常: %+v", caps)
+		}
+	})
+
+	t.Run("valid v1 server returning results without model_hash defaults to v1-default", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/capabilities" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		caps, err := client.ProbeCapabilities(context.Background())
+		if err != nil || caps == nil || caps.Version != "v1" || caps.Protocol != "v1" || caps.ModelHash != "v1-default" {
+			t.Fatalf("TSLM v1 results 格式探测失败: err=%v caps=%+v", err, caps)
+		}
+	})
+
+	t.Run("404 capabilities + generic results array without entity label must fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/capabilities" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{{"id": 1, "name": "not-an-entity"}},
+			})
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		if caps, err := client.ProbeCapabilities(context.Background()); err == nil || caps != nil {
+			t.Fatalf("非实体对象数组严禁通过 v1 探活: err=%v caps=%+v", err, caps)
+		}
+	})
+
+	t.Run("404 capabilities + 401 predict returns auth error instead of invalid service", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/capabilities" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		_, err := client.ProbeCapabilities(context.Background())
+		if err == nil || !containsAll(err.Error(), "鉴权失败", "401") {
+			t.Fatalf("401 应返回鉴权失败提示, got: %v", err)
+		}
+	})
+
+	t.Run("redirect 302 is rejected and not followed", func(t *testing.T) {
+		var redirectedHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				redirectedHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"protocol": "v2", "supports_v2": true})
+				return
+			}
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, BearerToken: "secret", Mode: ModeIngestAndFallback, Timeout: 2 * time.Second})
+		if caps, err := client.ProbeCapabilities(context.Background()); err == nil || caps != nil {
+			t.Fatalf("302 重定向严禁通过探活: err=%v caps=%+v", err, caps)
+		}
+		if redirectedHits.Load() != 0 {
+			t.Fatalf("不应跟随 302 重定向, hits=%d", redirectedHits.Load())
+		}
+	})
+
+	t.Run("protocol v2 without supports_v2 still enables v2 batch routing", func(t *testing.T) {
+		var v2Hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/capabilities":
+				_ = json.NewEncoder(w).Encode(map[string]any{"protocol": "v2", "version": "v2.0.0", "model_hash": "h2"})
+			case "/api/v2/predict/batch":
+				v2Hits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model_hash": "h2",
+					"items":      []map[string]any{{"confidence": 0.9, "entities": []any{}}},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{Endpoint: srv.URL, Mode: ModePreferModel, Timeout: 2 * time.Second})
+		caps, err := client.ProbeCapabilities(context.Background())
+		if err != nil || !caps.SupportsV2 {
+			t.Fatalf("protocol=v2 应自动开启 SupportsV2: err=%v caps=%+v", err, caps)
+		}
+		if _, err := client.Predict(context.Background(), "Dune.2021.1080p", ""); err != nil || v2Hits.Load() != 1 {
+			t.Fatalf("应走 v2 批量接口: err=%v v2Hits=%d", err, v2Hits.Load())
+		}
+	})
+
+	t.Run("invalid/metadata/query/fragment endpoints are rejected before dialing", func(t *testing.T) {
+		badEndpoints := []string{
+			"ftp://127.0.0.1:8765",
+			"http://169.254.169.254/latest/meta-data",
+			"http://metadata.google.internal",
+			"http://127.0.0.1:8765?api_key=secret",
+			"http://127.0.0.1:8765#frag",
+			"http://user:pass@127.0.0.1:8765",
+		}
+		for _, ep := range badEndpoints {
+			client := NewClient(Config{Endpoint: ep, Mode: ModeIngestAndFallback})
+			if _, err := client.ProbeCapabilities(context.Background()); err == nil {
+				t.Fatalf("非法网关地址应被拒绝: %q", ep)
+			}
+		}
+	})
+
+	t.Run("ensureCapabilities singleflight dedup and single failure per Predict/PredictBatch", func(t *testing.T) {
+		var capHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/capabilities" {
+				capHits.Add(1)
+				time.Sleep(25 * time.Millisecond)
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		client := NewClient(Config{
+			Endpoint:         srv.URL,
+			Mode:             ModePreferModel,
+			CircuitThreshold: 3,
+			Timeout:          2 * time.Second,
+		})
+
+		// 1. 冷启动 12 并发 Predict 只触发 1 次探活且仅计 1 次失败
+		var wg sync.WaitGroup
+		for i := 0; i < 12; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = client.Predict(context.Background(), "Title.A.2024", "")
+			}()
+		}
+		wg.Wait()
+		if capHits.Load() != 1 || client.Metrics().Failures != 1 || client.Metrics().CircuitOpen {
+			t.Fatalf("并发冷启动探活应 singleflight 去重并仅计 1 次失败: capHits=%d metrics=%+v", capHits.Load(), client.Metrics())
+		}
+
+		// 2. 单次 PredictBatch 仅计第 2 次失败（不提前击穿 3 次熔断）
+		_, err := client.PredictBatch(context.Background(), []domain.RecognizeInput{
+			{Title: "Movie.1.2024"},
+			{Title: "Movie.2.2024"},
+		})
+		if err == nil || client.Metrics().Failures != 2 || client.Metrics().CircuitOpen {
+			t.Fatalf("单次 PredictBatch 探活失败应仅计 1 次失败: err=%v metrics=%+v", err, client.Metrics())
+		}
+
+		// 3. 第 3 次失败后熔断器精准开启
+		_, err = client.Predict(context.Background(), "Title.B.2024", "")
+		if err == nil || client.Metrics().Failures != 3 || !client.Metrics().CircuitOpen {
+			t.Fatalf("第 3 次失败后应精准开启熔断: err=%v metrics=%+v", err, client.Metrics())
+		}
+	})
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if len(sub) > 0 && !containsStr(s, sub) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsStr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
