@@ -382,5 +382,27 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(screen.getByText(/已拦截非本地插件资产地址/)).toBeInTheDocument()
       expect(container.querySelector('iframe')).toBeNull()
     })
+
+    it('community 声明非 iframe mount_protocol 时输出非破坏性告警并仍使用沙箱 iframe', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const { container } = render(
+          <EsmPluginMount
+            pluginId="HyruleCommunity"
+            trustLevel="community"
+            mountProtocol="legacy_react"
+            iframeUrl="/api/v1/plugin/assets/HyruleCommunity/ui/panel.html"
+          />,
+        )
+        const iframe = container.querySelector('iframe')
+        expect(iframe).not.toBeNull()
+        expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts allow-forms')
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('community 插件 HyruleCommunity 将强制使用沙箱 iframe，忽略声明的 mount_protocol=legacy_react'),
+        )
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
   })
 })
