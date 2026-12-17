@@ -1752,6 +1752,227 @@ func (c *SubscribeChain) acquireCreateLocks(ctx context.Context, sub *SubscribeR
 	}, nil
 }
 
+func applyDetailToNewSubscribe(sub *SubscribeRecord, detail *domain.MediaInfo, effectiveCategory *string) error {
+	if sub == nil || detail == nil {
+		return nil
+	}
+	if sub.Type == domain.MediaTypeTV && sub.Season > 0 && len(detail.Seasons) > 0 && normalizeSubscribeEpisodeGroup(sub.EpisodeGroup) == "" {
+		if _, ok := detail.Seasons[sub.Season]; !ok {
+			maxKnownSeason := detail.NumberOfSeasons
+			for sn := range detail.Seasons {
+				if sn > maxKnownSeason {
+					maxKnownSeason = sn
+				}
+			}
+			if maxKnownSeason > 0 && sub.Season > maxKnownSeason+1 {
+				return fmt.Errorf("%w: 季号 S%02d 超出该剧已知最大季数(第 %d 季)", ErrInvalidSubscribeParam, sub.Season, maxKnownSeason)
+			}
+		}
+	}
+	if sub.Name == "" && detail.Title != "" {
+		sub.Name = detail.Title
+	}
+	if sub.Poster == "" && detail.PosterPath != "" {
+		sub.Poster = detail.PosterPath
+	}
+	if sub.Backdrop == "" && detail.BackdropPath != "" {
+		sub.Backdrop = detail.BackdropPath
+	}
+	if sub.Description == "" && detail.Overview != "" {
+		sub.Description = detail.Overview
+	}
+	if sub.Year == "" && detail.Year != "" {
+		sub.Year = detail.Year
+	}
+	if sub.Vote == 0 && detail.VoteAverage > 0 {
+		sub.Vote = detail.VoteAverage
+	}
+	if sub.IMDBID == "" && detail.IMDBID != "" {
+		sub.IMDBID = detail.IMDBID
+	}
+	if sub.DoubanID == "" && detail.DoubanID != "" {
+		sub.DoubanID = detail.DoubanID
+	}
+	if sub.BangumiID <= 0 && detail.BangumiID > 0 {
+		sub.BangumiID = detail.BangumiID
+	}
+	if effectiveCategory != nil && *effectiveCategory == "" && strings.TrimSpace(detail.Category) != "" {
+		*effectiveCategory = strings.TrimSpace(detail.Category)
+	}
+	if effectiveCategory != nil && strings.TrimSpace(sub.MediaCategory) == "" && *effectiveCategory != "" {
+		sub.MediaCategory = *effectiveCategory
+	}
+	if sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0 {
+		targetSeason := sub.Season
+		if !isExplicitSpecialSeason(sub) && targetSeason <= 0 {
+			targetSeason = 1
+		}
+		if remoteTotal := extractSeasonTotalFromDetail(detail, targetSeason); remoteTotal > 0 {
+			sub.TotalEpisode = remoteTotal
+		}
+	}
+	return nil
+}
+
+func extractDetailNamesAliases(detail *domain.MediaInfo) []string {
+	if detail == nil || detail.Extra == nil {
+		return nil
+	}
+	var out []string
+	switch v := detail.Extra["names"].(type) {
+	case []string:
+		for _, s := range v {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (c *SubscribeChain) resolveSubscribeSearchMediaContext(
+	ctx context.Context,
+	sub *SubscribeRecord,
+) (*domain.MediaInfo, []string, *SubscribeRecord) {
+	if sub == nil {
+		return &domain.MediaInfo{}, nil, nil
+	}
+	searchMedia := &domain.MediaInfo{
+		Type:     sub.Type,
+		Category: strings.TrimSpace(sub.MediaCategory),
+		Title:    sub.Name,
+		Year:     sub.Year,
+		TMDBID:   sub.TMDBID,
+		IMDBID:   sub.IMDBID,
+	}
+	if c == nil || c.deps.MediaChain == nil {
+		return searchMedia, nil, nil
+	}
+
+	var detail *domain.MediaInfo
+	authoritativeTMDB := false
+	dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	if sub.TMDBID > 0 {
+		if d, derr := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); derr == nil && d != nil {
+			detail = d
+		}
+	} else if doubanID := strings.TrimSpace(sub.DoubanID); doubanID != "" {
+		if d, derr := c.deps.MediaChain.GetDetail(dCtx, "douban", doubanID, sub.Type); derr == nil && d != nil {
+			detail = d
+			authoritativeTMDB = true
+		}
+	} else if sub.BangumiID > 0 {
+		if d, derr := c.deps.MediaChain.GetDetail(dCtx, "bangumi", strconv.Itoa(sub.BangumiID), sub.Type); derr == nil && d != nil {
+			detail = d
+			authoritativeTMDB = true
+		}
+	} else if strings.TrimSpace(sub.Name) != "" {
+		if d, derr := c.deps.MediaChain.RecognizeMedia(dCtx, &domain.ParsedMedia{
+			Title: strings.TrimSpace(sub.Name),
+			Year:  strings.TrimSpace(sub.Year),
+			Type:  sub.Type,
+		}); derr == nil && d != nil {
+			detail = d
+		}
+	}
+	cancel()
+
+	if detail == nil {
+		return searchMedia, nil, nil
+	}
+
+	var extraTitleAliases []string
+	seenAlias := make(map[string]struct{}, 8)
+	addAlias := func(raw string) {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return
+		}
+		key := strings.ToLower(t)
+		if _, exists := seenAlias[key]; exists {
+			return
+		}
+		seenAlias[key] = struct{}{}
+		extraTitleAliases = append(extraTitleAliases, t)
+	}
+
+	if detail.EnTitle != "" {
+		searchMedia.EnTitle = detail.EnTitle
+		addAlias(detail.EnTitle)
+	}
+	if detail.OriginalTitle != "" {
+		searchMedia.OriginalTitle = detail.OriginalTitle
+		addAlias(detail.OriginalTitle)
+	}
+	if detail.Title != "" && !strings.EqualFold(strings.TrimSpace(detail.Title), strings.TrimSpace(sub.Name)) {
+		addAlias(detail.Title)
+	}
+	for _, alias := range extractDetailNamesAliases(detail) {
+		addAlias(alias)
+	}
+	if searchMedia.Category == "" && strings.TrimSpace(detail.Category) != "" {
+		searchMedia.Category = strings.TrimSpace(detail.Category)
+		if strings.TrimSpace(sub.MediaCategory) == "" {
+			sub.MediaCategory = searchMedia.Category
+		}
+	}
+	if searchMedia.IMDBID == "" && detail.IMDBID != "" {
+		searchMedia.IMDBID = detail.IMDBID
+		if sub.IMDBID == "" {
+			sub.IMDBID = detail.IMDBID
+		}
+	}
+	if detail.Extra != nil {
+		searchMedia.Extra = detail.Extra
+	}
+
+	var healedSub *SubscribeRecord
+	if sub.TMDBID <= 0 && detail.TMDBID > 0 {
+		searchMedia.TMDBID = detail.TMDBID
+		if authoritativeTMDB && sub.ID > 0 && c.deps.Repo != nil && c.deps.SubLock != nil {
+			if unlockHeal, lerr := c.deps.SubLock.Acquire(ctx, sub.ID); lerr == nil {
+				if latest, gerr := c.getSubscribeLite(ctx, sub.ID); gerr == nil && latest != nil && latest.TMDBID <= 0 {
+					probe := *latest
+					probe.TMDBID = detail.TMDBID
+					dup, derr := c.FindDuplicateSubscribeExcluding(ctx, &probe, latest.ID)
+					if derr == nil && dup == nil {
+						healSnap := cloneSubscribeUserSnapshot(latest)
+						latest.TMDBID = detail.TMDBID
+						if latest.IMDBID == "" && detail.IMDBID != "" {
+							latest.IMDBID = detail.IMDBID
+						}
+						if strings.TrimSpace(latest.MediaCategory) == "" && strings.TrimSpace(detail.Category) != "" {
+							latest.MediaCategory = strings.TrimSpace(detail.Category)
+						}
+						if serr := c.rebaseAndSaveStateOnlyLocked(ctx, latest, healSnap); serr == nil {
+							healedSub = latest
+							if c.deps.Logger != nil {
+								c.deps.Logger.InfoContext(ctx, "订阅搜种前通过外部源权威关联自愈回填 TMDBID",
+									"sub_id", latest.ID,
+									"name", latest.Name,
+									"douban_id", latest.DoubanID,
+									"bangumi_id", latest.BangumiID,
+									"tmdbid", latest.TMDBID,
+								)
+							}
+						}
+					}
+				}
+				unlockHeal()
+			}
+		}
+	}
+	return searchMedia, extraTitleAliases, healedSub
+}
+
 // AddSubscribe 新建订阅：
 // 1. 严格校验媒体类型、标识与季集边界；
 // 2. 同步调用插件 subscribe.intercept Hook（超管豁免，800ms 熔断自动放行，支撑 EmbyUserManager 求片审批）；
@@ -1792,10 +2013,42 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
 	}
 
-	// 若提供 TMDBID 且缺少基础详情、二级分类或需核验季号，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
+	// 若未提供 TMDBID 但提供了 DoubanID / BangumiID，优先通过 MediaChain 跨源反向消歧联动补全 TMDBID 与基础详情
 	categoryRules := c.resolveCategoryRules(ctx)
 	effectiveCategory := strings.TrimSpace(sub.MediaCategory)
 	prevDoubanID := strings.TrimSpace(sub.DoubanID)
+	if sub.TMDBID <= 0 && c.deps.MediaChain != nil && (prevDoubanID != "" || sub.BangumiID > 0) {
+		var crossDetail *domain.MediaInfo
+		if prevDoubanID != "" {
+			detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			d, derr := c.deps.MediaChain.GetDetail(detailCtx, "douban", prevDoubanID, sub.Type)
+			cancel()
+			if derr == nil && d != nil {
+				crossDetail = d
+			}
+		}
+		if (crossDetail == nil || crossDetail.TMDBID <= 0) && sub.BangumiID > 0 {
+			detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			d, derr := c.deps.MediaChain.GetDetail(detailCtx, "bangumi", strconv.Itoa(sub.BangumiID), sub.Type)
+			cancel()
+			if derr == nil && d != nil {
+				crossDetail = d
+			}
+		}
+		if crossDetail != nil {
+			if crossDetail.TMDBID > 0 {
+				sub.TMDBID = crossDetail.TMDBID
+				if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
+					return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
+				}
+			}
+			if err := applyDetailToNewSubscribe(sub, crossDetail, &effectiveCategory); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	// 若提供 TMDBID 且缺少基础详情、二级分类或需核验季号，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
 	needDetail := sub.Poster == "" || sub.Year == "" || effectiveCategory == "" ||
 		(sub.Type == domain.MediaTypeTV && (sub.TotalEpisode <= 0 || sub.Season > 1))
 	if sub.TMDBID > 0 && c.deps.MediaChain != nil && needDetail {
@@ -1803,57 +2056,8 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
 		cancel()
 		if derr == nil && detail != nil {
-			if sub.Type == domain.MediaTypeTV && sub.Season > 0 && len(detail.Seasons) > 0 && normalizeSubscribeEpisodeGroup(sub.EpisodeGroup) == "" {
-				if _, ok := detail.Seasons[sub.Season]; !ok {
-					maxKnownSeason := detail.NumberOfSeasons
-					for sn := range detail.Seasons {
-						if sn > maxKnownSeason {
-							maxKnownSeason = sn
-						}
-					}
-					if maxKnownSeason > 0 && sub.Season > maxKnownSeason+1 {
-						return 0, fmt.Errorf("%w: 季号 S%02d 超出该剧已知最大季数(第 %d 季)", ErrInvalidSubscribeParam, sub.Season, maxKnownSeason)
-					}
-				}
-			}
-			if sub.Name == "" && detail.Title != "" {
-				sub.Name = detail.Title
-			}
-			if sub.Poster == "" && detail.PosterPath != "" {
-				sub.Poster = detail.PosterPath
-			}
-			if sub.Backdrop == "" && detail.BackdropPath != "" {
-				sub.Backdrop = detail.BackdropPath
-			}
-			if sub.Description == "" && detail.Overview != "" {
-				sub.Description = detail.Overview
-			}
-			if sub.Year == "" && detail.Year != "" {
-				sub.Year = detail.Year
-			}
-			if sub.Vote == 0 && detail.VoteAverage > 0 {
-				sub.Vote = detail.VoteAverage
-			}
-			if sub.IMDBID == "" && detail.IMDBID != "" {
-				sub.IMDBID = detail.IMDBID
-			}
-			if sub.DoubanID == "" && detail.DoubanID != "" {
-				sub.DoubanID = detail.DoubanID
-			}
-			if effectiveCategory == "" && strings.TrimSpace(detail.Category) != "" {
-				effectiveCategory = strings.TrimSpace(detail.Category)
-			}
-			if strings.TrimSpace(sub.MediaCategory) == "" && effectiveCategory != "" {
-				sub.MediaCategory = effectiveCategory
-			}
-			if sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0 {
-				targetSeason := sub.Season
-				if !isExplicitSpecialSeason(sub) && targetSeason <= 0 {
-					targetSeason = 1
-				}
-				if remoteTotal := extractSeasonTotalFromDetail(detail, targetSeason); remoteTotal > 0 {
-					sub.TotalEpisode = remoteTotal
-				}
+			if err := applyDetailToNewSubscribe(sub, detail, &effectiveCategory); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -2727,9 +2931,16 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		profileName = sub.FilterGroups[0]
 	}
 
+	// 补全英文名 / 原名 / 别名 / IMDbID / 二级分类，并在存量 TMDBID==0 时按 Douban/Bangumi/片名多源联动补全与自愈回填
+	searchMedia, extraTitleAliases, healedSub := c.resolveSubscribeSearchMediaContext(ctx, sub)
+	if healedSub != nil {
+		sub = healedSub
+		initSnap = cloneSubscribeUserSnapshot(sub)
+		initSitesEmpty = len(sub.Sites) == 0
+	}
+
 	// 拉取候选列表（若外部未提供则走 SearchChain）
 	candidates := providedCandidates
-	var extraTitleAliases []string
 	if candidates == nil && c.deps.SearchChain != nil {
 		seasonCopy := sub.Season
 		var seasonPtr *int
@@ -2737,44 +2948,6 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			seasonPtr = &seasonCopy
 		}
 		siteIDs := collectEffectiveSearchSiteIDs(ctx, sub, versionPlans, c.deps.DefaultSiteIDs)
-		searchMedia := &domain.MediaInfo{
-			Type:     sub.Type,
-			Category: strings.TrimSpace(sub.MediaCategory),
-			Title:    sub.Name,
-			Year:     sub.Year,
-			TMDBID:   sub.TMDBID,
-			IMDBID:   sub.IMDBID,
-		}
-		// 补全英文名 / 原名 / IMDbID / 二级分类，确保 PT 站英文种子标题能准确检索并自动路由分类规则组
-		if c.deps.MediaChain != nil && sub.TMDBID > 0 {
-			dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			if detail, derr := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); derr == nil && detail != nil {
-				if detail.EnTitle != "" {
-					searchMedia.EnTitle = detail.EnTitle
-					extraTitleAliases = append(extraTitleAliases, detail.EnTitle)
-				}
-				if detail.OriginalTitle != "" {
-					searchMedia.OriginalTitle = detail.OriginalTitle
-					extraTitleAliases = append(extraTitleAliases, detail.OriginalTitle)
-				}
-				if searchMedia.Category == "" && strings.TrimSpace(detail.Category) != "" {
-					searchMedia.Category = strings.TrimSpace(detail.Category)
-					if strings.TrimSpace(sub.MediaCategory) == "" {
-						sub.MediaCategory = searchMedia.Category
-					}
-				}
-				if searchMedia.IMDBID == "" && detail.IMDBID != "" {
-					searchMedia.IMDBID = detail.IMDBID
-					if sub.IMDBID == "" {
-						sub.IMDBID = detail.IMDBID
-					}
-				}
-				if detail.Extra != nil {
-					searchMedia.Extra = detail.Extra
-				}
-			}
-			cancel()
-		}
 		searchParams := SearchChainParams{
 			Keywords:           buildSubscribeKeywords(sub),
 			MediaType:          sub.Type,
@@ -5645,6 +5818,10 @@ type filterProfileProvider interface {
 
 type subscribeUserSnapshot struct {
 	State              string
+	TMDBID             int
+	IMDBID             string
+	DoubanID           string
+	BangumiID          int
 	Keyword            string
 	UserNote           string
 	Quality            string
@@ -5664,6 +5841,10 @@ func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
 	}
 	return subscribeUserSnapshot{
 		State:              sub.State,
+		TMDBID:             sub.TMDBID,
+		IMDBID:             sub.IMDBID,
+		DoubanID:           sub.DoubanID,
+		BangumiID:          sub.BangumiID,
 		Keyword:            sub.Keyword,
 		UserNote:           sub.UserNote,
 		Quality:            sub.Quality,
@@ -5684,6 +5865,18 @@ func applyUserSnapshotRebase(sub, latest *SubscribeRecord, initSnap subscribeUse
 	}
 	if latest.State == SubscribeStatePaused || latest.State == SubscribeStatePending {
 		sub.State = latest.State
+	}
+	if latest.TMDBID != initSnap.TMDBID && sub.TMDBID == initSnap.TMDBID {
+		sub.TMDBID = latest.TMDBID
+	}
+	if latest.IMDBID != initSnap.IMDBID && sub.IMDBID == initSnap.IMDBID {
+		sub.IMDBID = latest.IMDBID
+	}
+	if latest.DoubanID != initSnap.DoubanID && sub.DoubanID == initSnap.DoubanID {
+		sub.DoubanID = latest.DoubanID
+	}
+	if latest.BangumiID != initSnap.BangumiID && sub.BangumiID == initSnap.BangumiID {
+		sub.BangumiID = latest.BangumiID
 	}
 	if latest.Keyword != initSnap.Keyword && sub.Keyword == initSnap.Keyword {
 		sub.Keyword = latest.Keyword

@@ -4,6 +4,7 @@ import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { MediaItem, SubscribeItem } from '@/lib/api/types'
+import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
 
 /**
  * 持久化于 `/api/v1/user/config/SubscribeOpenEditAfterAdd` 的用户偏好键：
@@ -120,24 +121,25 @@ function resolveMediaPoster(raw?: string | null): string | undefined {
 }
 
 function resolveMediaDedupKey(media: MediaItem): string {
-  if (media.tmdb_id) return `tmdb:${media.tmdb_id}`
-  if (media.douban_id) return `douban:${media.douban_id}`
-  if (media.bangumi_id) return `bangumi:${media.bangumi_id}`
+  const ids = resolveMediaExternalIds(media)
+  if (ids.tmdb_id) return `tmdb:${ids.tmdb_id}`
+  if (ids.douban_id) return `douban:${ids.douban_id}`
+  if (ids.bangumi_id) return `bangumi:${ids.bangumi_id}`
   return `title:${(media.title || media.original_title || '').trim().toLowerCase()}:${media.year || ''}`
 }
 
 /** 构造直接一键添加电影订阅的最小完整载荷（默认规则与二级分类填充由后端自动套用）。 */
 export function buildQuickMovieSubscribePayload(media: MediaItem): Record<string, unknown> {
   const title = (media.title || media.original_title || '未命名影片').trim()
-  const rawBangumi = media.bangumi_id ? Number(media.bangumi_id) : undefined
+  const ids = resolveMediaExternalIds(media)
   return {
     name: title,
     year: media.year ? String(media.year).trim() : '',
     type: '电影',
-    tmdbid: media.tmdb_id || undefined,
-    imdbid: media.imdb_id || undefined,
-    doubanid: media.douban_id || undefined,
-    bangumiid: rawBangumi && Number.isFinite(rawBangumi) ? rawBangumi : undefined,
+    tmdbid: ids.tmdb_id || undefined,
+    imdbid: ids.imdb_id || undefined,
+    doubanid: ids.douban_id || undefined,
+    bangumiid: ids.bangumi_id || undefined,
     poster: resolveMediaPoster(media.poster_path),
     backdrop: media.backdrop_path || undefined,
     vote: media.vote_average,
