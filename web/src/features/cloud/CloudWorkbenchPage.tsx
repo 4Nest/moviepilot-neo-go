@@ -75,7 +75,30 @@ import {
 } from '@/features/settings/Cloud115QrPanel'
 import { StrmManagementTab } from './StrmManagementTab'
 import { SyncDeleteTab } from './SyncDeleteTab'
-import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
+import { StoragePathPickerDialog, type PathPickerPreset } from '@/features/files/StoragePathPickerDialog'
+
+const SHARE_TARGET_PATH_STORAGE_KEY = 'mp-neo-cloud115-share-target-path'
+
+function loadStoredShareTargetPath(): string {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') return ''
+    const raw = (window.localStorage.getItem(SHARE_TARGET_PATH_STORAGE_KEY) || '').trim()
+    return raw && raw !== '/' ? raw : ''
+  } catch {
+    return ''
+  }
+}
+
+function saveStoredShareTargetPath(path: string): void {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') return
+    if (path && path !== '/') {
+      window.localStorage.setItem(SHARE_TARGET_PATH_STORAGE_KEY, path)
+    }
+  } catch {
+    // 忽略存储不可用错误
+  }
+}
 
 type CloudTabId = 'cloud115' | 'strm' | 'neowarp' | 'sync-delete' | 'settings'
 
@@ -345,6 +368,9 @@ export default function CloudWorkbenchPage() {
   const [shareCode, setShareCode] = useState('')
   const [shareNodes, setShareNodes] = useState<ShareTreeNode[]>([])
   const [selectedShareIds, setSelectedShareIds] = useState<Record<string, boolean>>({})
+  const [shareTargetPath, setShareTargetPath] = useState<string>(() => loadStoredShareTargetPath())
+  const [shareTargetPickerOpen, setShareTargetPickerOpen] = useState(false)
+  const [lastTransferredPath, setLastTransferredPath] = useState('')
   const [cleanOrphanOpen, setCleanOrphanOpen] = useState(false)
   const [stopWarpConfirmOpen, setStopWarpConfirmOpen] = useState(false)
   const [resetGuardConfirmOpen, setResetGuardConfirmOpen] = useState(false)
@@ -1033,27 +1059,96 @@ export default function CloudWorkbenchPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '解析分享链接失败'),
   })
 
+  const u115DirsQ = useQuery({
+    queryKey: ['cloud', 'u115-directories'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<any>('system/setting/Directories')
+        const raw = res?.data?.value ?? res?.value ?? res?.data ?? res
+        const list = Array.isArray(raw) ? raw : []
+        const presets: PathPickerPreset[] = []
+        const seen = new Set<string>()
+        const pushPreset = (pathVal: unknown, labelPrefix: string, nameVal: unknown) => {
+          const p = typeof pathVal === 'string' ? pathVal.trim() : ''
+          if (!p || p === '/' || seen.has(p)) return
+          seen.add(p)
+          const dirName = typeof nameVal === 'string' && nameVal.trim() ? nameVal.trim() : labelPrefix
+          presets.push({ value: p, label: `${dirName} (${p})`, storage: 'u115' })
+        }
+        for (const item of list) {
+          if (!item || typeof item !== 'object') continue
+          const dlStorage = String(item.storage || item.download_storage || '').trim().toLowerCase()
+          if (dlStorage === 'u115' || dlStorage === '115') {
+            pushPreset(item.download_path || item.dir_src_path, '115 下载目录', item.name)
+          }
+          const libStorage = String(item.library_storage || item.dir_dest_storage || '').trim().toLowerCase()
+          if (libStorage === 'u115' || libStorage === '115') {
+            pushPreset(item.library_path || item.dir_dest_path, '115 媒体库', item.name)
+          }
+        }
+        return presets
+      } catch {
+        return [] as PathPickerPreset[]
+      }
+    },
+    enabled: activeTab === 'cloud115',
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  useEffect(() => {
+    if (!shareTargetPath && u115DirsQ.data && u115DirsQ.data.length > 0) {
+      setShareTargetPath(u115DirsQ.data[0].value)
+    }
+  }, [shareTargetPath, u115DirsQ.data])
+
   const transferShareMut = useMutation({
-    mutationFn: (mode: 'transfer' | 'share_mount') =>
-      api.post<ApiWriteResult>(mode === 'share_mount' ? 'cloud/share/mount' : 'cloud/share/transfer', {
+    mutationFn: (mode: 'transfer' | 'share_mount') => {
+      const fileIds = Object.entries(selectedShareIds)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id)
+      const payload: Record<string, unknown> = {
         share_url: shareUrl.trim(),
         receive_code: shareCode.trim() || undefined,
-        file_ids: Object.entries(selectedShareIds)
-          .filter(([, checked]) => checked)
-          .map(([id]) => id),
-      }),
+        file_ids: fileIds,
+      }
+      if (mode === 'transfer') {
+        payload.target_path = shareTargetPath.trim()
+      }
+      return api.post<ApiWriteResult & { data?: { target_path?: string } }>(
+        mode === 'share_mount' ? 'cloud/share/mount' : 'cloud/share/transfer',
+        payload,
+      )
+    },
     onSuccess: (res, mode) => {
-      const errMsg = getApiFailureMessage(res, mode === 'share_mount' ? '直挂 STRM 失败' : '转存整理失败')
+      const errMsg = getApiFailureMessage(res, mode === 'share_mount' ? '直挂 STRM 失败' : '转存到 115 失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
-      toast.success(res?.message || (mode === 'share_mount' ? '已直挂 STRM' : '已提交转存并整理'))
+      if (mode === 'transfer') {
+        const finalPath = res?.data?.target_path || shareTargetPath.trim()
+        if (finalPath && finalPath !== '/') {
+          setLastTransferredPath(finalPath)
+          saveStoredShareTargetPath(finalPath)
+        }
+      }
+      toast.success(res?.message || (mode === 'share_mount' ? '已直挂 STRM' : '分享文件已转存到 115'))
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
     onError: (err, mode) =>
-      toast.error(err instanceof Error ? err.message : mode === 'share_mount' ? '直挂 STRM 失败' : '转存整理失败'),
+      toast.error(err instanceof Error ? err.message : mode === 'share_mount' ? '直挂 STRM 失败' : '转存到 115 失败'),
   })
+
+  const handleShareTransferClick = () => {
+    const cleanTarget = shareTargetPath.trim()
+    if (!cleanTarget || cleanTarget === '/') {
+      toast.error('请先选择 115 转存目标目录（不能为根目录）')
+      setShareTargetPickerOpen(true)
+      return
+    }
+    transferShareMut.mutate('transfer')
+  }
 
   const lifeEventMut = useMutation({
     mutationFn: () => api.post<ApiWriteResult>('cloud/lifeevent/sync'),
@@ -1926,7 +2021,7 @@ export default function CloudWorkbenchPage() {
                     </span>
                     <div className="min-w-0">
                       <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-4">分享转存 / 直挂</h2>
-                      <p className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">解析分享目录后可直挂 STRM 或转存整理</p>
+                      <p className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">解析分享目录后可直挂 STRM 或转存到 115 指定目录</p>
                     </div>
                   </div>
                   <Button
@@ -1993,36 +2088,80 @@ export default function CloudWorkbenchPage() {
                           </label>
                         ))}
                       </div>
-                      <div className="flex items-center justify-end gap-2">
-                        {(() => {
-                          const selectedCount = Object.values(selectedShareIds).filter(Boolean).length
-                          return (
-                            <>
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                className="mp-touch-target"
-                                loading={transferShareMut.isPending && transferShareMut.variables === 'share_mount'}
-                                disabled={transferShareMut.isPending || selectedCount === 0}
-                                title={selectedCount === 0 ? '请先勾选至少一个文件或目录' : undefined}
-                                onClick={() => transferShareMut.mutate('share_mount')}
-                              >
-                                直挂 STRM
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="primary"
-                                className="mp-touch-target"
-                                loading={transferShareMut.isPending && transferShareMut.variables === 'transfer'}
-                                disabled={transferShareMut.isPending || selectedCount === 0}
-                                title={selectedCount === 0 ? '请先勾选至少一个文件或目录' : undefined}
-                                onClick={() => transferShareMut.mutate('transfer')}
-                              >
-                                转存并整理
-                              </Button>
-                            </>
-                          )
-                        })()}
+                      <div className="mp-well px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <FolderOpen className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+                          <span className="text-[var(--fg-muted)] shrink-0">转存目标</span>
+                          <span
+                            className={cn(
+                              'font-mono truncate',
+                              shareTargetPath ? 'text-[var(--fg-primary)] mp-privacy' : 'text-[var(--fg-muted)]',
+                            )}
+                            title={shareTargetPath || '请选择 115 子目录'}
+                          >
+                            {shareTargetPath || '未选择（请选择 115 子目录）'}
+                          </span>
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          className="shrink-0"
+                          onClick={() => setShareTargetPickerOpen(true)}
+                        >
+                          选择目录
+                        </Button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="min-w-0">
+                          {lastTransferredPath && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() =>
+                                navigate(`/files?storage=u115&path=${encodeURIComponent(lastTransferredPath)}`)
+                              }
+                            >
+                              前往文件管理整理
+                            </Button>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          {(() => {
+                            const selectedCount = Object.values(selectedShareIds).filter(Boolean).length
+                            return (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  className="mp-touch-target"
+                                  loading={transferShareMut.isPending && transferShareMut.variables === 'share_mount'}
+                                  disabled={transferShareMut.isPending || selectedCount === 0}
+                                  title={selectedCount === 0 ? '请先勾选至少一个文件或目录' : undefined}
+                                  onClick={() => transferShareMut.mutate('share_mount')}
+                                >
+                                  直挂 STRM
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="primary"
+                                  className="mp-touch-target"
+                                  loading={transferShareMut.isPending && transferShareMut.variables === 'transfer'}
+                                  disabled={transferShareMut.isPending || selectedCount === 0}
+                                  title={
+                                    selectedCount === 0
+                                      ? '请先勾选至少一个文件或目录'
+                                      : !shareTargetPath
+                                        ? '点击选择 115 转存目标目录'
+                                        : `转存到 115：${shareTargetPath}`
+                                  }
+                                  onClick={handleShareTransferClick}
+                                >
+                                  转存到 115
+                                </Button>
+                              </>
+                            )
+                          })()}
+                        </div>
                       </div>
                     </div>
                   )}
@@ -3450,6 +3589,28 @@ export default function CloudWorkbenchPage() {
           />
         </div>
       )}
+
+      <StoragePathPickerDialog
+        open={shareTargetPickerOpen}
+        onOpenChange={setShareTargetPickerOpen}
+        storage="u115"
+        initialPath={shareTargetPath.trim() || '/'}
+        storageOptions={[{ value: 'u115', label: '115 网盘' }]}
+        presets={u115DirsQ.data || []}
+        title="选择 115 分享转存目标目录"
+        description="请选择 115 网盘子目录（不支持直接转存到根目录 /），支持原地新建文件夹。"
+        allowClear={false}
+        onSelect={({ path }) => {
+          const clean = path.trim()
+          if (!clean || clean === '/') {
+            toast.error('不支持直接转存到 115 根目录，请选择子目录')
+            return
+          }
+          setShareTargetPath(clean)
+          saveStoredShareTargetPath(clean)
+          setShareTargetPickerOpen(false)
+        }}
+      />
 
       <StoragePathPickerDialog
         open={strmOutputPickerOpen}
