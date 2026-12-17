@@ -10,7 +10,9 @@ import (
 	"io"
 	"math"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -19,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -60,6 +64,7 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/env", s.RequireInteractiveAdmin(s.handleGetEnv))
 	s.mux.HandleFunc("POST /api/v1/system/env", s.RequireInteractiveAdmin(s.handleSetEnv))
 	s.mux.HandleFunc("GET /api/v1/system/settings/domains", s.RequireInteractiveAdmin(s.handleSettingsDomains))
+	s.mux.HandleFunc("GET /api/v1/system/settings/batch", s.RequireAdmin(s.handleGetSettingsBatch))
 
 	s.mux.HandleFunc("GET /api/v1/system/setting/public/{key}", s.RequireUser(s.handleGetPublicSetting))
 	s.mux.HandleFunc("GET /api/v1/system/setting/{key}", s.RequireAdmin(s.handleGetSetting))
@@ -374,24 +379,18 @@ func isAPITokenAllowedSettingKey(key string) bool {
 
 const maxSystemSettingBodyBytes = 4 * 1024 * 1024
 
-func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	key := strings.TrimSpace(r.PathValue("key"))
+func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal, key string, reveal bool) (any, int, string) {
 	normKey := normalizeSettingKey(key)
-	p, _ := PrincipalFromContext(ctx)
 	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
-		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置")
-		return
+		return nil, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置"
 	}
 	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" ||
 		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
 		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" {
-		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
-		return
+		return nil, http.StatusForbidden, "敏感安全配置不支持直接读取"
 	}
 	if config.IsDeprecatedKey(normKey) {
-		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"value": nil}})
-		return
+		return nil, http.StatusOK, ""
 	}
 	var val any
 	fromDB := false
@@ -410,10 +409,55 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 默认对任意嵌套结构化配置执行递归脱敏；仅交互式超管前端显式请求 ?reveal=1/all 时返回原文（API 令牌永不解掩码）
-	if val != nil && (!p.Interactive || !isRevealParam(r.URL.Query().Get("reveal"))) {
+	if val != nil && (!p.Interactive || !reveal) {
 		val = config.MaskStructuredValue(key, val)
 	}
+	return val, http.StatusOK, ""
+}
+
+func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	key := strings.TrimSpace(r.PathValue("key"))
+	p, _ := PrincipalFromContext(ctx)
+	val, status, errMsg := s.readSettingValueForPrincipal(ctx, p, key, isRevealParam(r.URL.Query().Get("reveal")))
+	if status != http.StatusOK {
+		writeDetailError(w, status, errMsg)
+		return
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"value": val}})
+}
+
+func (s *Server) handleGetSettingsBatch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, _ := PrincipalFromContext(ctx)
+	rawKeys := strings.TrimSpace(r.URL.Query().Get("keys"))
+	if rawKeys == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"values": map[string]any{}}})
+		return
+	}
+	parts := strings.Split(rawKeys, ",")
+	if len(parts) > 64 {
+		writeDetailError(w, http.StatusBadRequest, "单次批量读取配置键数量不能超过 64 个")
+		return
+	}
+	reveal := isRevealParam(r.URL.Query().Get("reveal"))
+	values := make(map[string]any, len(parts))
+	for _, raw := range parts {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		if _, dup := values[key]; dup {
+			continue
+		}
+		val, status, errMsg := s.readSettingValueForPrincipal(ctx, p, key, reveal)
+		if status != http.StatusOK {
+			writeDetailError(w, status, errMsg)
+			return
+		}
+		values[key] = val
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"values": values}})
 }
 
 func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
@@ -1938,10 +1982,12 @@ func (s *Server) handleSystemImageProxyEntry(w http.ResponseWriter, r *http.Requ
 		imgURL = strings.TrimSpace(r.URL.Query().Get("url"))
 	}
 	if isTrustedPosterCDN(imgURL) {
-		s.handleSystemImageProxy(w, r)
+		s.serveSystemImageProxy(w, r, true)
 		return
 	}
-	s.RequireResourceAdmin(s.handleSystemImageProxy)(w, r)
+	s.RequireResourceAdmin(func(rw http.ResponseWriter, req *http.Request) {
+		s.serveSystemImageProxy(rw, req, false)
+	})(w, r)
 }
 
 var doubanImgShardHostRe = regexp.MustCompile(`^img\d+\.doubanio\.com$`)
@@ -2006,12 +2052,14 @@ type cachedImageEntry struct {
 }
 
 var (
-	imgProxyPoolMu      sync.RWMutex
-	imgProxyPoolClients = make(map[string]*http.Client)
+	imgProxyPoolMu         sync.RWMutex
+	imgProxyPoolTransports = make(map[string]*http.Transport)
 
 	imgMemCacheMu    sync.RWMutex
 	imgMemCache      = make(map[string]cachedImageEntry)
 	imgMemCacheBytes int64
+	imgMemCacheGen   uint64
+	imgProxyFetchSF  singleflight.Group
 )
 
 const (
@@ -2021,51 +2069,73 @@ const (
 )
 
 func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
+	return s.getImageProxyClientWithPolicy(ctx, false)
+}
+
+func (s *Server) getImageProxyClientWithPolicy(ctx context.Context, requireTrustedCDN bool) *http.Client {
+	var tr http.RoundTripper
 	if s != nil {
-		// 优先按当前系统 PROXY_HOST 复用长连接池（修复先前被 s.imgProxyClient 遮蔽的代理配置死代码）
-		if proxyStr := s.resolveProxyURL(ctx); proxyStr != "" {
+		// 优先按当前系统 PROXY_HOST 复用长连接池（仅池化 Transport，CheckRedirect 始终绑定当前 *Server 实例）
+		if proxyStr := strings.TrimSpace(s.resolveProxyURL(ctx)); proxyStr != "" {
 			imgProxyPoolMu.RLock()
-			if cli, ok := imgProxyPoolClients[proxyStr]; ok && cli != nil {
-				imgProxyPoolMu.RUnlock()
-				return cli
+			if existing, ok := imgProxyPoolTransports[proxyStr]; ok && existing != nil {
+				tr = existing
 			}
 			imgProxyPoolMu.RUnlock()
-			if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
-				tr := http.DefaultTransport.(*http.Transport).Clone()
-				tr.MaxIdleConnsPerHost = 16
-				tr.IdleConnTimeout = 90 * time.Second
-				// 所有经图片代理的出站目标均已通过 ValidateExternalURL 校验，严禁将回环地址放行直连本机
-				tr.Proxy = http.ProxyURL(pu)
-				cli := &http.Client{
-					Timeout:   10 * time.Second,
-					Transport: tr,
-					CheckRedirect: func(req *http.Request, via []*http.Request) error {
-						if len(via) >= 5 {
-							return errors.New("重定向次数过多")
+			if tr == nil {
+				if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
+					candTr := http.DefaultTransport.(*http.Transport).Clone()
+					candTr.MaxIdleConnsPerHost = 16
+					candTr.IdleConnTimeout = 90 * time.Second
+					// 所有经图片代理的出站目标均已通过 ValidateExternalURL 校验，严禁将回环地址放行直连本机
+					candTr.Proxy = http.ProxyURL(pu)
+					imgProxyPoolMu.Lock()
+					if existing, ok := imgProxyPoolTransports[proxyStr]; ok && existing != nil {
+						imgProxyPoolMu.Unlock()
+						candTr.CloseIdleConnections()
+						tr = existing
+					} else {
+						if len(imgProxyPoolTransports) > 8 {
+							for _, oldTr := range imgProxyPoolTransports {
+								if oldTr != nil {
+									oldTr.CloseIdleConnections()
+								}
+							}
+							clear(imgProxyPoolTransports)
 						}
-						if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
-							return err
-						}
-						if !s.isAllowedImageProxyDomain(req.Context(), req.URL.String()) {
-							return fmt.Errorf("%w: 重定向目标域名不在安全图片白名单中", notify.ErrSSRFBlocked)
-						}
-						return nil
-					},
+						imgProxyPoolTransports[proxyStr] = candTr
+						imgProxyPoolMu.Unlock()
+						tr = candTr
+					}
 				}
-				imgProxyPoolMu.Lock()
-				if len(imgProxyPoolClients) > 8 {
-					clear(imgProxyPoolClients)
-				}
-				imgProxyPoolClients[proxyStr] = cli
-				imgProxyPoolMu.Unlock()
-				return cli
 			}
 		}
-		if s.imgProxyClient != nil {
-			return s.imgProxyClient
+		if tr == nil && s.imgProxyClient != nil && s.imgProxyClient.Transport != nil {
+			tr = s.imgProxyClient.Transport
 		}
 	}
-	return notify.NewSSRFSafeHTTPClient(10*time.Second, false)
+	if tr == nil {
+		tr = notify.NewSSRFSafeHTTPClient(10*time.Second, false).Transport
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("重定向次数过多")
+			}
+			if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+				return err
+			}
+			if !s.isAllowedImageProxyDomain(req.Context(), req.URL.String()) {
+				return fmt.Errorf("%w: 重定向目标域名不在安全图片白名单中", notify.ErrSSRFBlocked)
+			}
+			if requireTrustedCDN && !isTrustedPosterCDN(req.URL.String()) {
+				return fmt.Errorf("%w: 未鉴权海报代理禁止重定向至非受信任 CDN 域名", notify.ErrSSRFBlocked)
+			}
+			return nil
+		},
+	}
 }
 
 // isAllowedImageProxyDomain 检查图片代理目标 URL 是否符合 SECURITY_IMAGE_DOMAINS 白名单。
@@ -2164,7 +2234,56 @@ func parseSecurityImageDomains(raw any) []string {
 	}
 }
 
+func clearImageProxyMemCache() int {
+	imgMemCacheMu.Lock()
+	n := len(imgMemCache)
+	clear(imgMemCache)
+	imgMemCacheBytes = 0
+	imgMemCacheGen++
+	imgMemCacheMu.Unlock()
+	return n
+}
+
+func isLocalOrNonCanonicalIPHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	if net.ParseIP(h) != nil {
+		return true
+	}
+	// 非规范 IPv4 字面量（如十进制 2130706433、十六进制 0x7f000001、简写 127.1、八进制 0177.0.0.1）需强制走 ValidateExternalURL
+	allNumericOrHex := true
+	for _, part := range strings.Split(h, ".") {
+		if part == "" {
+			allNumericOrHex = false
+			break
+		}
+		if _, err := strconv.ParseUint(part, 0, 32); err != nil {
+			allNumericOrHex = false
+			break
+		}
+	}
+	return allNumericOrHex
+}
+
+type imgProxyFetchResult struct {
+	contentType string
+	etag        string
+	body        []byte
+	statusCode  int
+	errStatus   int
+	errMsg      string
+}
+
 func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) {
+	s.serveSystemImageProxy(w, r, false)
+}
+
+func (s *Server) serveSystemImageProxy(w http.ResponseWriter, r *http.Request, requireTrustedCDN bool) {
 	imgURL := strings.TrimSpace(r.URL.Query().Get("imgurl"))
 	if imgURL == "" {
 		imgURL = strings.TrimSpace(r.URL.Query().Get("url"))
@@ -2173,7 +2292,8 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusBadRequest, "无效图片地址")
 		return
 	}
-	if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
+	parsedImgURL, parseErr := url.Parse(imgURL)
+	if parseErr != nil || parsedImgURL.User != nil || strings.TrimSpace(parsedImgURL.Hostname()) == "" {
 		writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
 		return
 	}
@@ -2181,11 +2301,23 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusForbidden, "目标图片域名不在安全图片白名单中")
 		return
 	}
+	// IP/非规范 IP/本地后缀无需外网 DNS 或属高危本地主机，始终在查缓存前实时执行完整安全校验
+	needsPreCacheValidate := isLocalOrNonCanonicalIPHost(parsedImgURL.Hostname())
+	if needsPreCacheValidate {
+		if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
+			writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
+			return
+		}
+	}
 
-	// 命中内存海报热缓存（支持 ETag 304 零字节返回，消除滚屏海报墙重复穿透 TMDB CDN）
+	proxyStr := strings.TrimSpace(s.resolveProxyURL(r.Context()))
+	cacheKey := proxyStr + "\x00" + imgURL
+
+	// 优先命中内存海报热缓存（域名命中时无任何外网出站连接，跳过同步 DNS 查询；支持 ETag 304 零字节返回）
 	now := time.Now()
 	imgMemCacheMu.RLock()
-	cached, hit := imgMemCache[imgURL]
+	startGen := imgMemCacheGen
+	cached, hit := imgMemCache[cacheKey]
 	imgMemCacheMu.RUnlock()
 	if hit && now.Before(cached.expiresAt) {
 		w.Header().Set("Content-Type", cached.contentType)
@@ -2204,96 +2336,146 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cli := s.getImageProxyClient(r.Context())
-	candidates := BuildImageProxyCandidates(imgURL)
-	var lastErrStatus = http.StatusBadGateway
-	var lastErrMsg = "获取远程图片失败"
+	// 缓存未命中时再执行完整 SSRF + DNS 校验（避免每次热缓存命中都产生同步 DNS 往返）
+	if !needsPreCacheValidate {
+		if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
+			writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
+			return
+		}
+	}
 
-	for _, candURL := range candidates {
-		if candURL != imgURL {
-			if err := notify.ValidateExternalURL(r.Context(), candURL, false); err != nil {
+	// 单飞合并同代际、同代理配置与同 URL 的并发穿透请求；含代际号防止配置撤销后在途请求写回旧缓存
+	cdnScope := "0"
+	if requireTrustedCDN {
+		cdnScope = "1"
+	}
+	sfKey := fmt.Sprintf("%d\x00%s\x00%s", startGen, cdnScope, cacheKey)
+	sfCh := imgProxyFetchSF.DoChan(sfKey, func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 12*time.Second)
+		defer cancel()
+
+		cli := s.getImageProxyClientWithPolicy(fetchCtx, requireTrustedCDN)
+		candidates := BuildImageProxyCandidates(imgURL)
+		res := &imgProxyFetchResult{
+			errStatus: http.StatusBadGateway,
+			errMsg:    "获取远程图片失败",
+		}
+
+		for _, candURL := range candidates {
+			if candURL != imgURL {
+				if err := notify.ValidateExternalURL(fetchCtx, candURL, false); err != nil {
+					continue
+				}
+			}
+			req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, candURL, nil)
+			if err != nil {
+				res.errStatus = http.StatusBadRequest
+				res.errMsg = "构造图片请求失败"
 				continue
 			}
-		}
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, candURL, nil)
-		if err != nil {
-			lastErrStatus = http.StatusBadRequest
-			lastErrMsg = "构造图片请求失败"
-			continue
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-		lowCand := strings.ToLower(candURL)
-		switch {
-		case strings.Contains(lowCand, "doubanio.com"):
-			req.Header.Set("Referer", "https://movie.douban.com/")
-		case strings.Contains(lowCand, "hdslb.com"):
-			req.Header.Set("Referer", "https://www.bilibili.com/")
-		case strings.Contains(lowCand, "qpic.cn") || strings.Contains(lowCand, "gtimg.com"):
-			req.Header.Set("Referer", "https://v.qq.com/")
-		case strings.Contains(lowCand, "hitv.com") || strings.Contains(lowCand, "mgtv.com") || strings.Contains(lowCand, "hunantv.com"):
-			req.Header.Set("Referer", "https://www.mgtv.com/")
-		}
-		resp, err := cli.Do(req)
-		if err != nil {
-			lastErrStatus = http.StatusBadGateway
-			lastErrMsg = "获取远程图片失败"
-			continue
-		}
-		ct := resp.Header.Get("Content-Type")
-		ctLow := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
-		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !strings.HasPrefix(ctLow, "image/") || strings.Contains(ctLow, "svg") {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+			req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+			lowCand := strings.ToLower(candURL)
+			switch {
+			case strings.Contains(lowCand, "doubanio.com"):
+				req.Header.Set("Referer", "https://movie.douban.com/")
+			case strings.Contains(lowCand, "hdslb.com"):
+				req.Header.Set("Referer", "https://www.bilibili.com/")
+			case strings.Contains(lowCand, "qpic.cn") || strings.Contains(lowCand, "gtimg.com"):
+				req.Header.Set("Referer", "https://v.qq.com/")
+			case strings.Contains(lowCand, "hitv.com") || strings.Contains(lowCand, "mgtv.com") || strings.Contains(lowCand, "hunantv.com"):
+				req.Header.Set("Referer", "https://www.mgtv.com/")
+			}
+			resp, err := cli.Do(req)
+			if err != nil {
+				res.errStatus = http.StatusBadGateway
+				res.errMsg = "获取远程图片失败"
+				continue
+			}
+			ct := resp.Header.Get("Content-Type")
+			ctLow := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !strings.HasPrefix(ctLow, "image/") || strings.Contains(ctLow, "svg") {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				res.errStatus = http.StatusBadGateway
+				res.errMsg = "目标响应非有效安全图片"
+				continue
+			}
+			data, rerr := io.ReadAll(io.LimitReader(resp.Body, 15*1024*1024))
 			resp.Body.Close()
-			lastErrStatus = http.StatusBadGateway
-			lastErrMsg = "目标响应非有效安全图片"
-			continue
-		}
-		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 15*1024*1024))
-		resp.Body.Close()
-		if rerr != nil || len(data) == 0 {
-			lastErrStatus = http.StatusBadGateway
-			lastErrMsg = "读取远程图片失败"
-			continue
-		}
-		etag := fmt.Sprintf(`"%x-%d"`, fnv32aBytes(data), len(data))
-		if len(data) <= imgMemCacheMaxItem {
-			imgMemCacheMu.Lock()
-			if imgMemCacheBytes+int64(len(data)) > imgMemCacheMaxBytes {
-				// 优先清理过期或半数旧条目维持 32MB 预算上限
-				for k, v := range imgMemCache {
-					delete(imgMemCache, k)
-					imgMemCacheBytes -= int64(len(v.body))
-					if imgMemCacheBytes+int64(len(data)) <= imgMemCacheMaxBytes/2 {
-						break
+			if rerr != nil || len(data) == 0 {
+				res.errStatus = http.StatusBadGateway
+				res.errMsg = "读取远程图片失败"
+				continue
+			}
+			etag := fmt.Sprintf(`"%x-%d"`, fnv32aBytes(data), len(data))
+			if len(data) <= imgMemCacheMaxItem {
+				imgMemCacheMu.Lock()
+				if imgMemCacheGen == startGen {
+					if imgMemCacheBytes+int64(len(data)) > imgMemCacheMaxBytes {
+						// 优先清理过期或半数旧条目维持 32MB 预算上限
+						for k, v := range imgMemCache {
+							delete(imgMemCache, k)
+							imgMemCacheBytes -= int64(len(v.body))
+							if imgMemCacheBytes+int64(len(data)) <= imgMemCacheMaxBytes/2 {
+								break
+							}
+						}
+						if imgMemCacheBytes < 0 {
+							imgMemCacheBytes = 0
+						}
 					}
+					if old, exists := imgMemCache[cacheKey]; exists {
+						imgMemCacheBytes -= int64(len(old.body))
+					}
+					imgMemCache[cacheKey] = cachedImageEntry{
+						contentType: ct,
+						etag:        etag,
+						body:        data,
+						expiresAt:   time.Now().Add(imgMemCacheTTL),
+					}
+					imgMemCacheBytes += int64(len(data))
 				}
-				if imgMemCacheBytes < 0 {
-					imgMemCacheBytes = 0
-				}
+				imgMemCacheMu.Unlock()
 			}
-			if old, exists := imgMemCache[imgURL]; exists {
-				imgMemCacheBytes -= int64(len(old.body))
-			}
-			imgMemCache[imgURL] = cachedImageEntry{
-				contentType: ct,
-				etag:        etag,
-				body:        data,
-				expiresAt:   time.Now().Add(imgMemCacheTTL),
-			}
-			imgMemCacheBytes += int64(len(data))
-			imgMemCacheMu.Unlock()
+			res.contentType = ct
+			res.etag = etag
+			res.body = data
+			res.statusCode = resp.StatusCode
+			res.errStatus = 0
+			res.errMsg = ""
+			return res, nil
 		}
-		w.Header().Set("Content-Type", ct)
+		return res, nil
+	})
+
+	select {
+	case <-r.Context().Done():
+		return
+	case sfRes := <-sfCh:
+		res, ok := sfRes.Val.(*imgProxyFetchResult)
+		if !ok || res == nil || len(res.body) == 0 {
+			status := http.StatusBadGateway
+			msg := "获取远程图片失败"
+			if res != nil && res.errStatus != 0 {
+				status = res.errStatus
+				msg = res.errMsg
+			}
+			writeDetailError(w, status, msg)
+			return
+		}
+		w.Header().Set("Content-Type", res.contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
-		w.Header().Set("ETag", etag)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(data)
-		return
+		w.Header().Set("ETag", res.etag)
+		if res.etag != "" && r.Header.Get("If-None-Match") == res.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(res.statusCode)
+		_, _ = w.Write(res.body)
 	}
-	writeDetailError(w, lastErrStatus, lastErrMsg)
 }
 
 func fnv32aBytes(b []byte) uint32 {

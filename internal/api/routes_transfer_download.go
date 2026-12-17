@@ -1704,22 +1704,9 @@ var errMagnetRedirect = errors.New("magnet redirect")
 
 func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
 	var capturedMagnet string
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if useProxy && s.deps.DB != nil {
-		for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
-			if raw, ok, _ := s.deps.DB.GetConfig(ctx, k); ok {
-				if ps, ok := raw.(string); ok && strings.TrimSpace(ps) != "" {
-					if pu, perr := url.Parse(strings.TrimSpace(ps)); perr == nil {
-						transport.Proxy = http.ProxyURL(pu)
-					}
-					break
-				}
-			}
-		}
-	}
 	httpCli := &http.Client{
 		Timeout:   25 * time.Second,
-		Transport: transport,
+		Transport: s.sharedHTTPTransport(ctx, useProxy),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") {
 				capturedMagnet = req.URL.String()
@@ -5779,6 +5766,10 @@ func (s *Server) handleMediaServerLatest(w http.ResponseWriter, r *http.Request)
 				}
 			} else if ug, ok := cli.(*mediaserver.UgreenClient); ok {
 				if items, lerr := ug.GetLatestItems(ctx, 20); lerr == nil && len(items) > 0 {
+					liveFetched = append(liveFetched, items...)
+				}
+			} else if px, ok := cli.(*mediaserver.PlexClient); ok {
+				if items, lerr := px.GetLatestItems(ctx, 20); lerr == nil && len(items) > 0 {
 					liveFetched = append(liveFetched, items...)
 				}
 			} else if syncer, ok := cli.(mediaserver.MediaLibrarySyncer); ok {
