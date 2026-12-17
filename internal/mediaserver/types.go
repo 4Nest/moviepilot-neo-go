@@ -258,6 +258,11 @@ type MediaLibrarySyncer interface {
 	ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error)
 }
 
+// MediaStatisticProvider 定义媒体服务器轻量实时统计拉取能力（Emby / Jellyfin 等实现）。
+type MediaStatisticProvider interface {
+	GetStatistic(ctx context.Context) (Statistic, error)
+}
+
 var safeItemIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // SanitizeItemID 校验单段媒体服条目 ID，阻断路径穿越与查询参数注入。

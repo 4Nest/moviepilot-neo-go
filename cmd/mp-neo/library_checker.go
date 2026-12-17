@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -93,7 +95,11 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	return out, nil
 }
 
-// syncAllMediaServersToDB 全量同步已启用 Emby/Jellyfin/Plex 媒体服务器的电影与剧集季集快照至 mediaserveritem。
+// msFullSyncMu 串行化全量媒体库快照同步与陈旧条目清理，防止定时任务与事件触发并发交叉误删新入库条目。
+var msFullSyncMu sync.Mutex
+
+// syncAllMediaServersToDB 全量同步已启用 Emby/Jellyfin/Plex/绿联 媒体服务器的电影与剧集季集快照至 mediaserveritem，
+// 并在单服全量拉取完整无误时精准清理已删片/移出同步库/已停用服务器的陈旧快照（超时或失败绝不误删）。
 func syncAllMediaServersToDB(
 	ctx context.Context,
 	msMgr *mediaserver.Manager,
@@ -106,33 +112,77 @@ func syncAllMediaServersToDB(
 	if msMgr == nil || database == nil {
 		return 0
 	}
+	msFullSyncMu.Lock()
+	defer msFullSyncMu.Unlock()
+
+	clients := msMgr.ListClients()
 	totalSynced := 0
-	for _, cli := range msMgr.ListClients() {
+	var totalPruned int64
+	syncedServers := 0
+	for _, cli := range clients {
 		syncer, ok := cli.(mediaserver.MediaLibrarySyncer)
 		if !ok {
 			continue
 		}
+		srvName := strings.TrimSpace(cli.Config().Name)
 		items, err := syncer.ListAllMediaItemsWithSeasons(ctx)
 		if err != nil {
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", cli.Config().Name, "error", err.Error())
+				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", srvName, "error", err.Error())
 			}
 			continue
 		}
+		syncedServers++
 		if len(items) == 0 {
 			continue
 		}
 		rows := convertMediaItemsToDBRows(items)
 		if uerr := database.UpsertMediaServerItems(ctx, rows); uerr != nil {
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", cli.Config().Name, "error", uerr.Error())
+				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", srvName, "error", uerr.Error())
 			}
 			continue
 		}
 		totalSynced += len(rows)
+
+		keepIDs := make([]string, 0, len(rows))
+		for _, r := range rows {
+			if id := strings.TrimSpace(r.ItemID); id != "" {
+				keepIDs = append(keepIDs, id)
+			}
+		}
+		if pruned, perr := database.PruneMediaServerItemsForServer(ctx, srvName, keepIDs); perr != nil {
+			if sysLog != nil {
+				sysLog.WarnContext(ctx, "清理已删除媒体服务器条目快照失败", "server", srvName, "error", perr.Error())
+			}
+		} else {
+			totalPruned += pruned
+		}
 	}
-	if totalSynced > 0 && sysLog != nil {
-		sysLog.InfoContext(ctx, "媒体服务器全库条目同步完成", "synced_items", totalSynced)
+	// 清理停用服前重新读取当前活跃服务器列表，防止长耗时同步期间新添加的服务器被陈旧快照误删。
+	if syncedServers > 0 {
+		latestClients := msMgr.ListClients()
+		activeServers := make([]string, 0, len(latestClients))
+		for _, cli := range latestClients {
+			if cli == nil {
+				continue
+			}
+			if name := strings.TrimSpace(cli.Config().Name); name != "" {
+				activeServers = append(activeServers, name)
+			}
+		}
+		if len(activeServers) > 0 {
+			if prunedSrv, perr := database.PruneRemovedMediaServers(ctx, activeServers); perr != nil {
+				if sysLog != nil {
+					sysLog.WarnContext(ctx, "清理停用媒体服务器残留快照失败", "error", perr.Error())
+				}
+			} else {
+				totalPruned += prunedSrv
+			}
+		}
+	}
+	if (totalSynced > 0 || totalPruned > 0) && sysLog != nil {
+		sysLog.InfoContext(ctx, "媒体服务器全库条目同步完成", "synced_items", totalSynced, "pruned_items", totalPruned)
 	}
 	return totalSynced
 }

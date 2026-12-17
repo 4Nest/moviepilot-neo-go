@@ -77,6 +77,49 @@ func TestMediaServerItemUpsertAndPresenceQuery(t *testing.T) {
 		t.Fatalf("期望 Upsert 后更新为 [1..6]: pres=%+v err=%v", tvPres2, err)
 	}
 
+	// 验证局部同步（如 GetLatestItems）未携带 SeasonInfo 时绝不覆盖清空库里已有 seasoninfo
+	if err := d.UpsertMediaServerItems(ctx, []MediaServerItemRow{
+		{
+			Server:   "Emby",
+			Library:  "动漫",
+			ItemID:   "tv1",
+			ItemType: "电视剧",
+			Title:    "吞噬星空",
+			Year:     "2020",
+			TMDBID:   101172,
+		},
+	}); err != nil {
+		t.Fatalf("空 SeasonInfo Upsert 失败: %v", err)
+	}
+	tvPresKeep, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 101172, "", "", "")
+	if err != nil || !reflect.DeepEqual(tvPresKeep.SeasonEpisodes[1], []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("空 SeasonInfo Upsert 不应清空已有季集: pres=%+v err=%v", tvPresKeep, err)
+	}
+
+	// 验证 PruneMediaServerItemsForServer 与 PruneRemovedMediaServers 精准清理删片与停用服残留
+	if err := d.UpsertMediaServerItems(ctx, []MediaServerItemRow{
+		{Server: "Emby", Library: "电影", ItemID: "mv-deleted", ItemType: "电影", Title: "已删电影", TMDBID: 999001},
+		{Server: "OldPlex", Library: "电影", ItemID: "p1", ItemType: "电影", Title: "旧服残留", TMDBID: 999002},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := d.PruneMediaServerItemsForServer(ctx, "Emby", []string{"mv1", "tv1"})
+	if err != nil || pruned != 1 {
+		t.Fatalf("期望清理 Emby 已删条目 1 条，实际 pruned=%d err=%v", pruned, err)
+	}
+	prunedAgain, err := d.PruneMediaServerItemsForServer(ctx, "Emby", []string{"mv1", "tv1"})
+	if err != nil || prunedAgain != 0 {
+		t.Fatalf("二次清理应为 0（无多余写入），实际 pruned=%d err=%v", prunedAgain, err)
+	}
+	prunedSrv, err := d.PruneRemovedMediaServers(ctx, []string{"Emby"})
+	if err != nil || prunedSrv != 1 {
+		t.Fatalf("期望清理停用服 OldPlex 残留 1 条，实际 pruned=%d err=%v", prunedSrv, err)
+	}
+	stAfterPrune, err := d.CountMediaServerItemStats(ctx)
+	if err != nil || stAfterPrune.MovieCount != 1 || stAfterPrune.TVCount != 1 || stAfterPrune.EpisodeCount != 6 {
+		t.Fatalf("清理后统计异常: got %+v err=%v", stAfterPrune, err)
+	}
+
 	// 验证近期整理成功记录兜底解析 S01 / E07-E09
 	_, err = d.Exec(ctx, `INSERT INTO transferhistory (src, dest, mode, type, title, year, tmdbid, seasons, episodes, status, date) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		"/src/ep.mkv", "/dest/ep.mkv", "copy", "电视剧", "吞噬星空", "2020", 101172, "S01", "E07-E09", true, time.Now().Format("2006-01-02 15:04:05"))

@@ -1168,38 +1168,61 @@ export function MediaStatisticWidget({
           ))}
         </div>
       ) : (
-        <div className="my-auto grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-0 md:divide-x md:divide-[var(--mp-hairline)]">
-          {cells.map((cell, idx) => {
-            const Icon = cell.icon
-            return (
-              <div
-                key={cell.label}
-                className={cn(
-                  'flex items-center gap-3 rounded-[10px] md:rounded-none bg-[var(--surface-recessed)] md:bg-transparent p-3 md:py-2',
-                  idx === 0 ? 'md:pr-4 md:pl-0' : idx === cells.length - 1 ? 'md:pl-4 md:pr-0' : 'md:px-4',
-                )}
-              >
-                <span className={cn('h-9 w-9 rounded-[9px] flex items-center justify-center shrink-0', cell.iconBox)}>
-                  <Icon className="h-[18px] w-[18px]" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[12px] text-[var(--fg-muted)] leading-4">{cell.label}</div>
-                  <div className="mt-0.5 text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] leading-7 mp-privacy">
-                    {cell.value === null ? '—' : cell.value.toLocaleString()}
-                  </div>
-                  <div className="text-[12px] tabular-nums leading-4 min-h-[16px]">
-                    {cell.value === null ? (
-                      <span className="text-[var(--fg-muted)]">暂未统计</span>
-                    ) : typeof cell.monthDelta === 'number' && cell.monthDelta > 0 ? (
-                      <span className="text-[var(--status-ok)] mp-privacy">+{cell.monthDelta} 本月</span>
-                    ) : (
-                      <span className="text-[var(--fg-muted)]">&nbsp;</span>
-                    )}
+        <div className="@container my-auto">
+          <div className="grid grid-cols-2 @[540px]:grid-cols-4 gap-2.5 @[540px]:gap-0 @[540px]:divide-x @[540px]:divide-[var(--mp-hairline)]">
+            {cells.map((cell, idx) => {
+              const Icon = cell.icon
+              const formattedValue = cell.value === null ? '—' : cell.value.toLocaleString()
+              const hasMonthDelta = cell.value !== null && typeof cell.monthDelta === 'number' && cell.monthDelta > 0
+              const monthDeltaText = hasMonthDelta ? `+${cell.monthDelta!.toLocaleString()} 本月` : ''
+              const hasSubline = cell.value === null || hasMonthDelta
+              return (
+                <div
+                  key={cell.label}
+                  className={cn(
+                    'flex items-center gap-2.5 @[540px]:gap-3 rounded-[10px] @[540px]:rounded-none bg-[var(--surface-recessed)] @[540px]:bg-transparent p-2.5 @[540px]:py-2',
+                    idx === 0
+                      ? '@[540px]:pr-3 @[540px]:pl-0'
+                      : idx === cells.length - 1
+                        ? '@[540px]:pl-3 @[540px]:pr-0'
+                        : '@[540px]:px-3',
+                  )}
+                >
+                  <span className={cn('h-9 w-9 rounded-[9px] flex items-center justify-center shrink-0', cell.iconBox)}>
+                    <Icon className="h-[18px] w-[18px]" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] text-[var(--fg-muted)] leading-4">{cell.label}</div>
+                    <div
+                      title={cell.value === null ? '暂未统计' : formattedValue}
+                      className={cn(
+                        'mt-0.5 text-[18px] sm:text-[20px] @[640px]:text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] leading-7 truncate',
+                        cell.value !== null && 'mp-privacy',
+                      )}
+                    >
+                      {formattedValue}
+                    </div>
+                    <div
+                      className={cn(
+                        'text-[12px] tabular-nums leading-4',
+                        hasSubline ? 'mt-0.5 min-h-[16px]' : 'hidden @[540px]:block @[540px]:mt-0.5 @[540px]:min-h-[16px]',
+                      )}
+                    >
+                      {cell.value === null ? (
+                        <span className="block truncate text-[var(--fg-muted)]">暂未统计</span>
+                      ) : hasMonthDelta ? (
+                        <span title={monthDeltaText} className="block truncate text-[var(--status-ok)] mp-privacy">
+                          {monthDeltaText}
+                        </span>
+                      ) : (
+                        <span className="text-[var(--fg-muted)]">&nbsp;</span>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )
-          })}
+              )
+            })}
+          </div>
         </div>
       )}
     </DashboardCard>

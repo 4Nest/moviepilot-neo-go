@@ -816,7 +816,16 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DefaultMediaRoot:  defaultMediaRoot,
 		Logger:            logMgr.Logger(domain.ScopeTransfer),
 	}
-	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, cacheReg, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
+	var (
+		apiServerRef atomic.Pointer[api.Server]
+		tgPollCtrl   *telegramPollingController
+	)
+	onMediaServerSynced := func() {
+		if srv := apiServerRef.Load(); srv != nil {
+			srv.InvalidateDashboardStatCache()
+		}
+	}
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, cacheReg, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay, onMediaServerSynced)
 	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
 	if cloudClient != nil {
@@ -833,10 +842,6 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		})
 	}
 
-	var (
-		apiServerRef atomic.Pointer[api.Server]
-		tgPollCtrl   *telegramPollingController
-	)
 	msSnapshotSyncer := newMediaServerSnapshotSyncer(msMgr, database, logMgr.Logger(domain.ScopeMediaServer))
 
 	// 16. 初始化 Telegram 双向交互与命令管理分发器（斜杠命令 + 搜片一键订阅 + 订阅/下载控制 + 删片/审批/入库链接）
@@ -1035,6 +1040,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		tgPollCtrl,
 	))
 
+	msSnapshotSyncer.SetOnSynced(func() {
+		apiServer.InvalidateDashboardStatCache()
+	})
+
 	// 启动完成后后台异步同步一次在线媒体服快照至 mediaserveritem（带超时与优雅停机保护，不阻塞启动）
 	if msMgr != nil && len(msMgr.ListClients()) > 0 {
 		msSnapshotSyncer.TriggerAsync(0)
@@ -1216,6 +1225,7 @@ func registerBuiltinSchedulerJobs(
 	subNowFunc func() time.Time,
 	newSubCooldown time.Duration,
 	scheduleSearchDelay func(context.Context) error,
+	onMediaServerSynced func(),
 ) {
 	handlers := map[string]scheduler.JobFunc{
 		scheduler.JobCookieCloud: func(ctx context.Context, _ scheduler.ProgressReporter) error {
@@ -1596,6 +1606,9 @@ func registerBuiltinSchedulerJobs(
 			}
 			// 1. 先同步 Emby/Jellyfin 媒体服务器最新全库条目与季集至 mediaserveritem，确保库快照持续鲜活
 			msSynced := syncAllMediaServersToDB(ctx, msMgr, database, nil)
+			if msSynced > 0 && onMediaServerSynced != nil {
+				onMediaServerSynced()
+			}
 			// 2. 将全部活跃订阅与媒体库对齐（刚同步完本地快照时直接查表，避免逐订阅重敲 Emby 实时 HTTP）
 			libUpdated, libArchived := 0, 0
 			if subChain != nil {
@@ -1821,6 +1834,9 @@ func registerBuiltinSchedulerJobs(
 					return nil
 				}
 				synced := syncAllMediaServersToDB(ctx, msMgr, database, nil)
+				if synced > 0 && onMediaServerSynced != nil {
+					onMediaServerSynced()
+				}
 				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 					Changed: synced > 0,
 					Summary: fmt.Sprintf("已同步媒体服务器条目快照 %d 条", synced),
@@ -3287,8 +3303,15 @@ func bindConfigHotReload(
 				loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
 			case "MediaServers":
 				loadMediaServersFromDB(ctx, database, msMgr, sysLog)
-				if msSnapshotSyncer != nil && msMgr != nil && len(msMgr.ListClients()) > 0 {
-					msSnapshotSyncer.TriggerAsync(0)
+				if msMgr != nil && len(msMgr.ListClients()) > 0 {
+					if msSnapshotSyncer != nil {
+						msSnapshotSyncer.TriggerAsync(0)
+					}
+				} else if database != nil {
+					_, _ = database.ClearMediaServerItems(ctx)
+				}
+				if apiServer != nil {
+					apiServer.InvalidateDashboardStatCache()
 				}
 			case "Notifications", "NotificationSwitchs":
 				reloadNotifiers = true
@@ -5169,9 +5192,19 @@ type mediaServerSnapshotSyncer struct {
 	running bool
 	pending bool
 	closed  bool
-	stopCtx context.Context
-	stopFn  context.CancelFunc
-	wg      sync.WaitGroup
+	stopCtx  context.Context
+	stopFn   context.CancelFunc
+	onSynced func()
+	wg       sync.WaitGroup
+}
+
+func (s *mediaServerSnapshotSyncer) SetOnSynced(fn func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onSynced = fn
+	s.mu.Unlock()
 }
 
 func newMediaServerSnapshotSyncer(msMgr *mediaserver.Manager, database *db.DB, logger *slog.Logger) *mediaServerSnapshotSyncer {
@@ -5226,12 +5259,24 @@ func (s *mediaServerSnapshotSyncer) runWorker() {
 			s.mu.Unlock()
 			return
 		}
+		didSync := false
 		if len(s.msMgr.ListClients()) > 0 {
-			syncCtx, cancel := context.WithTimeout(s.stopCtx, 90*time.Second)
-			_ = syncAllMediaServersToDB(syncCtx, s.msMgr, s.database, s.logger)
+			syncCtx, cancel := context.WithTimeout(s.stopCtx, 5*time.Minute)
+			synced := syncAllMediaServersToDB(syncCtx, s.msMgr, s.database, s.logger)
+			syncOK := synced > 0 && syncCtx.Err() == nil && s.stopCtx.Err() == nil
 			cancel()
+			didSync = syncOK
 		}
+		var onSynced func()
 		s.mu.Lock()
+		if didSync && !s.closed {
+			onSynced = s.onSynced
+		}
+		if onSynced != nil {
+			s.mu.Unlock()
+			onSynced()
+			s.mu.Lock()
+		}
 		if !s.pending || s.closed {
 			s.running = false
 			s.pending = false

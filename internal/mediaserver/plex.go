@@ -885,5 +885,8 @@ func (c *PlexClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaI
 		}
 		wg.Wait()
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return all, nil
 }

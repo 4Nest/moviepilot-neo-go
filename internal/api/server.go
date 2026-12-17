@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -156,9 +158,20 @@ type Server struct {
 	localStorageAvail     uint64
 	localStorageExpiresAt time.Time
 
-	dashStatMu     sync.RWMutex
-	dashStatData   map[string]any
-	dashStatExpiry time.Time
+	dashStatGroup     singleflight.Group
+	dashStatMu        sync.RWMutex
+	dashStatData      map[string]any
+	dashStatExpiry    time.Time
+	dashStatGen       uint64
+	dashMSCacheMu     sync.RWMutex
+	dashMSUsers       int
+	dashMSStat        mediaserver.Statistic
+	dashMSHasStat     bool
+	dashMSStatFetched bool
+	dashMSHasResult   bool
+	dashMSExpiry      time.Time
+	dashMSRefreshing  bool
+	dashMSGen         uint64
 
 	logDownloadWriteErrors atomic.Int64
 
@@ -242,6 +255,7 @@ func (s *Server) ClearRuntimeCaches() int {
 	}
 	removed := s.invalidateSubscribeCalendarCache()
 	removed += s.clearLastSearch()
+	removed += s.invalidateDashboardStatCache()
 	if s.deps.CacheRegistry != nil {
 		removed += s.deps.CacheRegistry.ClearAll()
 	}

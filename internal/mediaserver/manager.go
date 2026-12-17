@@ -208,6 +208,100 @@ func (m *Manager) ListUsers(ctx context.Context, serverName string) ([]domain.Me
 	return cli.ListUsers(ctx)
 }
 
+// CountUsers 并发汇总全部已启用媒体服务器上的去重用户数（跨服按小写用户名去重；若无启用服务器或均不支持则返回 0）。
+func (m *Manager) CountUsers(ctx context.Context) int {
+	if m == nil {
+		return 0
+	}
+	clients := m.ListClients()
+	if len(clients) == 0 {
+		return 0
+	}
+	var (
+		mu   sync.Mutex
+		seen = make(map[string]struct{})
+		wg   sync.WaitGroup
+	)
+	for _, cli := range clients {
+		if cli == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(c ServerClient) {
+			defer wg.Done()
+			users, err := c.ListUsers(ctx)
+			if err != nil || len(users) == 0 {
+				return
+			}
+			srvName := strings.ToLower(strings.TrimSpace(c.Config().Name))
+			mu.Lock()
+			for _, u := range users {
+				key := strings.ToLower(strings.TrimSpace(u.Name))
+				if key == "" {
+					uid := strings.TrimSpace(u.UserID)
+					if uid == "" {
+						continue
+					}
+					key = srvName + ":" + uid
+				}
+				seen[key] = struct{}{}
+			}
+			mu.Unlock()
+		}(cli)
+	}
+	wg.Wait()
+	return len(seen)
+}
+
+// GetStatistics 并发向已启用且支持实时计数的媒体服务器（如 Emby/Jellyfin）拉取库统计，
+// 供本地 mediaserveritem 为空或缺少季集快照时兜底补全电影/剧集/总集数。
+func (m *Manager) GetStatistics(ctx context.Context) (Statistic, bool) {
+	if m == nil {
+		return Statistic{}, false
+	}
+	clients := m.ListClients()
+	if len(clients) == 0 {
+		return Statistic{}, false
+	}
+	var (
+		mu       sync.Mutex
+		merged   Statistic
+		gotAny   bool
+		wg       sync.WaitGroup
+	)
+	for _, cli := range clients {
+		if cli == nil {
+			continue
+		}
+		provider, ok := cli.(MediaStatisticProvider)
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(p MediaStatisticProvider) {
+			defer wg.Done()
+			st, err := p.GetStatistic(ctx)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			gotAny = true
+			if st.MovieCount > merged.MovieCount {
+				merged.MovieCount = st.MovieCount
+			}
+			if st.TVCount > merged.TVCount {
+				merged.TVCount = st.TVCount
+			}
+			if st.EpisodeCount > merged.EpisodeCount {
+				merged.EpisodeCount = st.EpisodeCount
+			}
+			mu.Unlock()
+		}(provider)
+	}
+	wg.Wait()
+	return merged, gotAny
+}
+
 // ScheduleRefresh 实现 domain.MediaServerRefresher.ScheduleRefresh：
 // - Emby / Jellyfin / Plex 统一进入异步路径防抖批量局部刷新队列（UpdateType=Created；Plex 刷盘时执行最长前缀匹配），绝不在整理/写 STRM 主路径上同步阻塞发 HTTP；
 // - 若 serverName 为空，则向全部已注册媒体服分别调度。
