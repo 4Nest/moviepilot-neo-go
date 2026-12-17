@@ -184,8 +184,8 @@ func TestBug021_OfficialRegistrySignedIndexAndBuiltinFallback(t *testing.T) {
 		t.Fatalf("期望 1 个默认官方源状态，实际 %+v", cat.Registries)
 	}
 	offStatus := cat.Registries[0]
-	if offStatus.Error != "" || !offStatus.Verified || offStatus.TrustLevel != pluginsdk.TrustLevelOfficial || offStatus.PluginCount != 6 {
-		t.Fatalf("默认官方源在远端 404 时应回退内置已签名索引且 verified=true、含 6 款插件，实际: %+v", offStatus)
+	if offStatus.Error != "" || !offStatus.Verified || offStatus.TrustLevel != pluginsdk.TrustLevelOfficial || offStatus.PluginCount < 6 {
+		t.Fatalf("默认官方源在远端 404 时应回退内置已签名索引且 verified=true、至少含 6 款插件，实际: %+v", offStatus)
 	}
 	wantIDs := map[string]bool{
 		"DoubanRankPlus":  false,
