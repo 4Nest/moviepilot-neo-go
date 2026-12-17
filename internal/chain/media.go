@@ -93,6 +93,21 @@ func (c *MediaChain) Recognize(ctx context.Context, title, subtitle string, dirC
 	return parsed, info, nil
 }
 
+// RecognizeMedia 直接根据已解析媒体元数据执行跨源识别刮削（不依赖词法解析器）。
+func (c *MediaChain) RecognizeMedia(ctx context.Context, parsed *domain.ParsedMedia) (*domain.MediaInfo, error) {
+	if c == nil || c.metadata == nil || parsed == nil {
+		return nil, nil
+	}
+	info, err := c.metadata.RecognizeMedia(ctx, parsed)
+	if err != nil {
+		return nil, err
+	}
+	if info != nil && info.Category == "" && c.categorizer != nil {
+		info.Category = c.categorizer(info)
+	}
+	return info, nil
+}
+
 // Search 跨源搜索影视词条。
 func (c *MediaChain) Search(ctx context.Context, keyword string, mtype domain.MediaType, page int) ([]domain.MediaInfo, error) {
 	if c.metadata == nil {

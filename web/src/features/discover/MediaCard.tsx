@@ -10,9 +10,15 @@ import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import { useUIStore } from '@/stores/uiStore'
 import { MediaSourceBadge, normalizeMediaSource } from './MediaSourceBadge'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
-import { buildMediaDetailHref, normalizeMediaTypeText, resolveMediaRouteId } from './mediaHref'
+import {
+  buildMediaDetailHref,
+  doesSubscribeMatchMedia,
+  normalizeMediaTypeText,
+  resolveMediaExternalIds,
+  resolveMediaRouteId,
+} from './mediaHref'
 
-export { buildMediaDetailHref, normalizeMediaTypeText, resolveMediaRouteId }
+export { buildMediaDetailHref, doesSubscribeMatchMedia, normalizeMediaTypeText, resolveMediaExternalIds, resolveMediaRouteId }
 
 export const TMDB_GENRE_ID_MAP: Record<number, string> = {
   12: '冒险',
@@ -60,13 +66,17 @@ export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null):
   const set = new Set<string>()
   if (!Array.isArray(subscribes)) return set
   for (const sub of subscribes) {
+    const hasExternalId = Boolean(sub.tmdbid || sub.doubanid || sub.bangumiid || sub.imdbid)
     if (sub.tmdbid) set.add(`tmdb:${sub.tmdbid}`)
     if (sub.doubanid) set.add(`douban:${sub.doubanid}`)
     if (sub.bangumiid) set.add(`bangumi:${sub.bangumiid}`)
-    if (sub.imdbid) set.add(`imdb:${sub.imdbid}`)
+    if (sub.imdbid) set.add(`imdb:${String(sub.imdbid).trim().toLowerCase()}`)
     if (sub.name) {
       const k = safeTrim(sub.name).toLowerCase()
-      if (k) set.add(`title:${k}`)
+      if (k) {
+        set.add(`title:${k}`)
+        if (!hasExternalId) set.add(`title-no-id:${k}`)
+      }
     }
   }
   return set
@@ -74,13 +84,18 @@ export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null):
 
 export function isMediaInSubscribedSet(item: MediaItem, subSet?: Set<string>): boolean {
   if (!subSet || subSet.size === 0) return false
-  if (item.tmdb_id && subSet.has(`tmdb:${item.tmdb_id}`)) return true
-  if (item.douban_id && subSet.has(`douban:${item.douban_id}`)) return true
-  if (item.bangumi_id && subSet.has(`bangumi:${item.bangumi_id}`)) return true
-  if (item.imdb_id && subSet.has(`imdb:${item.imdb_id}`)) return true
+  const ids = resolveMediaExternalIds(item)
+  if (ids.tmdb_id && subSet.has(`tmdb:${ids.tmdb_id}`)) return true
+  if (ids.douban_id && subSet.has(`douban:${ids.douban_id}`)) return true
+  if (ids.bangumi_id && subSet.has(`bangumi:${ids.bangumi_id}`)) return true
+  if (ids.imdb_id && subSet.has(`imdb:${ids.imdb_id.toLowerCase()}`)) return true
   const t = safeTrim(item.title).toLowerCase()
-  if (t && subSet.has(`title:${t}`)) return true
-  return false
+  if (!t) return false
+  const itemHasExternalId = Boolean(ids.tmdb_id || ids.douban_id || ids.bangumi_id || ids.imdb_id)
+  if (itemHasExternalId) {
+    return subSet.has(`title-no-id:${t}`)
+  }
+  return subSet.has(`title:${t}`)
 }
 
 export function findMatchingSubscribe(
@@ -89,15 +104,7 @@ export function findMatchingSubscribe(
   season?: number,
 ): SubscribeItem | undefined {
   if (!Array.isArray(subscribes) || subscribes.length === 0) return undefined
-  const titleKey = safeTrim(item.title).toLowerCase()
-  const matched = subscribes.filter(sub => {
-    if (item.tmdb_id && sub.tmdbid && sub.tmdbid === item.tmdb_id) return true
-    if (item.douban_id && sub.doubanid && String(sub.doubanid) === String(item.douban_id)) return true
-    if (item.bangumi_id && sub.bangumiid && String(sub.bangumiid) === String(item.bangumi_id)) return true
-    if (item.imdb_id && sub.imdbid && sub.imdbid === item.imdb_id) return true
-    if (titleKey && safeTrim(sub.name).toLowerCase() === titleKey) return true
-    return false
-  })
+  const matched = subscribes.filter(sub => doesSubscribeMatchMedia(sub, item))
   if (matched.length === 0) return undefined
   if (season !== undefined) {
     return matched.find(sub => sub.season === season)
@@ -134,7 +141,8 @@ function runWithExistsConcurrency<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function buildExistsCacheKey(item: MediaItem, typeLabel: string): string | null {
-  if (item.tmdb_id) return `tmdb:${item.tmdb_id}:${typeLabel}`
+  const ids = resolveMediaExternalIds(item)
+  if (ids.tmdb_id) return `tmdb:${ids.tmdb_id}:${typeLabel}`
   const title = safeTrim(item.title).toLowerCase()
   if (!title) return null
   return `title:${title}:${item.year || ''}:${typeLabel}`
@@ -152,8 +160,9 @@ async function queryMediaExistsThrottled(item: MediaItem, typeLabel: string): Pr
 
   const promise = runWithExistsConcurrency(async () => {
     try {
+      const ids = resolveMediaExternalIds(item)
       const res = await api.get<{ item?: { id?: string | number } | null; exists?: boolean }>('mediaserver/exists', {
-        tmdbid: item.tmdb_id || undefined,
+        tmdbid: ids.tmdb_id || undefined,
         title: item.title || undefined,
         year: item.year || undefined,
         mtype: typeLabel === '其他' ? undefined : typeLabel,

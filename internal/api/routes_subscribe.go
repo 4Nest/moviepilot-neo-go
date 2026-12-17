@@ -444,6 +444,151 @@ func coerceFlexInt(v any) (int, bool) {
 	return 0, false
 }
 
+func coerceSubscribePositiveInt(val any) (int, bool) {
+	switch v := val.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v <= 0 {
+			return 0, false
+		}
+		return int(v), true
+	case int:
+		if v <= 0 {
+			return 0, false
+		}
+		return v, true
+	case int64:
+		if v <= 0 {
+			return 0, false
+		}
+		return int(v), true
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func coerceSubscribeString(val any) string {
+	switch v := val.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return ""
+		}
+		return strconv.FormatInt(int64(v), 10)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		return ""
+	}
+}
+
+func normalizeSubscribeMediaSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "themoviedb", "tmdb":
+		return "tmdb"
+	case "douban":
+		return "douban"
+	case "bangumi":
+		return "bangumi"
+	case "imdb":
+		return "imdb"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// normalizeSubscribeExternalIDAliases 兼容 tmdb_id / douban_id / bangumi_id / imdb_id 别名键
+// 以及 media_source / mediaid_prefix + media_id / mediaid 组合输入。
+func normalizeSubscribeExternalIDAliases(raw map[string]any, present map[string]bool) {
+	if raw == nil {
+		return
+	}
+	if cur, ok := coerceSubscribePositiveInt(raw["tmdbid"]); !ok || cur <= 0 {
+		if v, ok2 := coerceSubscribePositiveInt(raw["tmdb_id"]); ok2 && v > 0 {
+			raw["tmdbid"] = v
+			present["tmdbid"] = true
+		}
+	}
+	if coerceSubscribeString(raw["doubanid"]) == "" {
+		if s := coerceSubscribeString(raw["douban_id"]); s != "" {
+			raw["doubanid"] = s
+			present["doubanid"] = true
+		}
+	}
+	if cur, ok := coerceSubscribePositiveInt(raw["bangumiid"]); !ok || cur <= 0 {
+		if v, ok2 := coerceSubscribePositiveInt(raw["bangumi_id"]); ok2 && v > 0 {
+			raw["bangumiid"] = v
+			present["bangumiid"] = true
+		}
+	}
+	if coerceSubscribeString(raw["imdbid"]) == "" {
+		if s := coerceSubscribeString(raw["imdb_id"]); s != "" {
+			raw["imdbid"] = s
+			present["imdbid"] = true
+		}
+	}
+
+	rawMediaID := coerceSubscribeString(raw["media_id"])
+	if rawMediaID == "" {
+		rawMediaID = coerceSubscribeString(raw["mediaid"])
+	}
+	if rawMediaID == "" {
+		return
+	}
+	source := normalizeSubscribeMediaSource(coerceSubscribeString(raw["media_source"]))
+	if source == "" {
+		source = normalizeSubscribeMediaSource(coerceSubscribeString(raw["mediaid_prefix"]))
+	}
+	idBody := rawMediaID
+	if idx := strings.IndexByte(rawMediaID, ':'); idx > 0 {
+		if prefix := normalizeSubscribeMediaSource(rawMediaID[:idx]); prefix != "" {
+			source = prefix
+			idBody = strings.TrimSpace(rawMediaID[idx+1:])
+		}
+	}
+	if idBody == "" {
+		return
+	}
+	switch source {
+	case "tmdb":
+		if cur, ok := coerceSubscribePositiveInt(raw["tmdbid"]); !ok || cur <= 0 {
+			if v, ok2 := coerceSubscribePositiveInt(idBody); ok2 && v > 0 {
+				raw["tmdbid"] = v
+				present["tmdbid"] = true
+			}
+		}
+	case "douban":
+		if coerceSubscribeString(raw["doubanid"]) == "" {
+			raw["doubanid"] = idBody
+			present["doubanid"] = true
+		}
+	case "bangumi":
+		if cur, ok := coerceSubscribePositiveInt(raw["bangumiid"]); !ok || cur <= 0 {
+			if v, ok2 := coerceSubscribePositiveInt(idBody); ok2 && v > 0 {
+				raw["bangumiid"] = v
+				present["bangumiid"] = true
+			}
+		}
+	case "imdb":
+		if coerceSubscribeString(raw["imdbid"]) == "" {
+			raw["imdbid"] = idBody
+			present["imdbid"] = true
+		}
+	}
+}
+
 // decodeSubscribeRecordWithMask 兼容存量 SQLite/旧前端传入 0/1 与 true/false 混合布尔、
 // note 为纯文本或数组/对象载荷，同时返回请求体中实际出现的字段掩码供 PUT 增量合并。
 func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[string]bool, error) {
@@ -455,6 +600,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 	for k := range raw {
 		present[k] = true
 	}
+	normalizeSubscribeExternalIDAliases(raw, present)
 
 	var manualTotalEp *bool
 	if rawYear, hasYear := raw["year"]; hasYear && rawYear != nil {

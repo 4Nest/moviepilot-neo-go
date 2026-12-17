@@ -48,8 +48,10 @@ import {
   type ExtendedMediaItem,
   MediaRail,
   buildSubscribedMediaKeySet,
+  doesSubscribeMatchMedia,
   findMatchingSubscribe,
   normalizeMediaTypeText,
+  resolveMediaExternalIds,
 } from '@/features/discover/MediaCard'
 import { type NotExistMediaInfo, SubscribeSeasonDialog } from '@/features/discover/SubscribeSeasonDialog'
 import { useUIStore } from '@/stores/uiStore'
@@ -655,12 +657,7 @@ export default function MediaDetailPage() {
     if (!media || !Array.isArray(subscribesQ.data)) return []
     const normGroup = selectedEpisodeGroup.trim()
     return subscribesQ.data.filter(sub => {
-      const idMatched =
-        (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
-        (media.douban_id && String(sub.doubanid) === String(media.douban_id)) ||
-        (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) ||
-        (media.title && sub.name?.toLowerCase() === media.title.toLowerCase())
-      if (!idMatched) return false
+      if (!doesSubscribeMatchMedia(sub, media)) return false
       if (isTV) {
         const subGroup = typeof sub.episode_group === 'string' ? sub.episode_group.trim() : ''
         if (subGroup !== normGroup) return false
@@ -1131,7 +1128,8 @@ export default function MediaDetailPage() {
     seasonNum?: number,
   ) => {
     const params = new URLSearchParams()
-    const targetMediaId = media.tmdb_id ? `tmdb:${media.tmdb_id}` : decodedId || media.imdb_id || ''
+    const mediaIds = resolveMediaExternalIds(media)
+    const targetMediaId = mediaIds.tmdb_id ? `tmdb:${mediaIds.tmdb_id}` : decodedId || mediaIds.imdb_id || ''
     if (targetMediaId) params.set('mediaid', targetMediaId)
     params.set('type', isTV ? '电视剧' : '电影')
     if (media.title) params.set('title', media.title)

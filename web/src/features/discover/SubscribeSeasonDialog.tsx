@@ -21,6 +21,7 @@ import {
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { EpisodeGroup, MediaItem, MediaSeason, SubscribeItem } from '@/lib/api/types'
+import { doesSubscribeMatchMedia, resolveMediaExternalIds } from './mediaHref'
 import {
   extractCreatedSubscribeId,
   fetchCreatedSubscribeForEdit,
@@ -182,13 +183,15 @@ export function SubscribeSeasonDialog({
   )
 
   // 可用剧集组
+  const mediaIds = useMemo(() => resolveMediaExternalIds(media), [media])
+
   const groupsQ = useQuery({
-    queryKey: ['media', 'groups', media?.tmdb_id],
+    queryKey: ['media', 'groups', mediaIds.tmdb_id],
     queryFn: async () => {
-      const res = await api.get<EpisodeGroup[]>(`media/groups/${media?.tmdb_id}`)
+      const res = await api.get<EpisodeGroup[]>(`media/groups/${mediaIds.tmdb_id}`)
       return Array.isArray(res) ? res : []
     },
-    enabled: open && Boolean(media?.tmdb_id),
+    enabled: open && Boolean(mediaIds.tmdb_id),
     staleTime: 5 * 60_000,
     retry: false,
   })
@@ -205,14 +208,8 @@ export function SubscribeSeasonDialog({
     if (!media) return map
     const safeStr = (v: unknown) => (typeof v === 'string' ? v.trim() : typeof v === 'number' ? String(v) : '')
     const normGroup = safeStr(episodeGroup)
-    const mediaTitleKey = safeStr(media.title).toLowerCase()
     for (const sub of allSubscribes) {
-      const idMatch =
-        (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
-        (media.douban_id && String(sub.doubanid) === String(media.douban_id)) ||
-        (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) ||
-        (mediaTitleKey && safeStr(sub.name).toLowerCase() === mediaTitleKey)
-      if (!idMatch) continue
+      if (!doesSubscribeMatchMedia(sub, media)) continue
       const subGroup = safeStr(sub.episode_group)
       if (subGroup !== normGroup) continue
       if (typeof sub.season === 'number') {
@@ -243,28 +240,28 @@ export function SubscribeSeasonDialog({
     const loadSeasons = async (): Promise<SeasonEntry[]> => {
       if (episodeGroup) {
         const res = await api.get<MediaSeason[]>(`media/group/seasons/${encodeURIComponent(episodeGroup)}`, {
-          tmdbid: media.tmdb_id,
+          tmdbid: mediaIds.tmdb_id,
         })
         return normalizeSeasonList(res)
       }
       if (Array.isArray(media.season_info) && media.season_info.length > 0) {
         return normalizeSeasonList(media.season_info)
       }
-      if (media.tmdb_id) {
+      if (mediaIds.tmdb_id) {
         const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
-          `media/${encodeURIComponent(`tmdb:${media.tmdb_id}`)}`,
+          `media/${encodeURIComponent(`tmdb:${mediaIds.tmdb_id}`)}`,
           { type_name: '电视剧' },
         )
         const fromInfo = normalizeSeasonList(detail?.season_info)
         if (fromInfo.length > 0) return fromInfo
         const fromMap = normalizeSeasonList(detail?.seasons)
         if (fromMap.length > 0) return fromMap
-        const rawMap = await api.get<Record<string, number[]>>(`tmdb/seasons/${media.tmdb_id}`)
+        const rawMap = await api.get<Record<string, number[]>>(`tmdb/seasons/${mediaIds.tmdb_id}`)
         const normalized = normalizeSeasonList(rawMap)
         if (normalized.length > 0) return normalized
       }
-      if (media.douban_id || media.bangumi_id) {
-        const routeId = media.douban_id ? `douban:${media.douban_id}` : `bangumi:${media.bangumi_id}`
+      if (mediaIds.douban_id || mediaIds.bangumi_id) {
+        const routeId = mediaIds.douban_id ? `douban:${mediaIds.douban_id}` : `bangumi:${mediaIds.bangumi_id}`
         const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
           `media/${encodeURIComponent(routeId)}`,
           { type_name: '电视剧' },
@@ -302,8 +299,8 @@ export function SubscribeSeasonDialog({
         }))
         void api
           .post<NotExistMediaInfo[]>('mediaserver/notexists', {
-            tmdbid: media.tmdb_id,
-            imdbid: media.imdb_id,
+            tmdbid: mediaIds.tmdb_id,
+            imdbid: mediaIds.imdb_id,
             title: media.title,
             year: media.year,
             type: '电视剧',
@@ -447,10 +444,10 @@ export function SubscribeSeasonDialog({
             name: media.title || media.original_title || '未命名剧集',
             year: media.year || '',
             type: '电视剧',
-            tmdbid: media.tmdb_id,
-            imdbid: media.imdb_id,
-            doubanid: media.douban_id,
-            bangumiid: media.bangumi_id ? Number(media.bangumi_id) : undefined,
+            tmdbid: mediaIds.tmdb_id,
+            imdbid: mediaIds.imdb_id,
+            doubanid: mediaIds.douban_id,
+            bangumiid: mediaIds.bangumi_id,
             season: sn,
             total_episode: seasonMeta?.episode_count || undefined,
             episode_group: episodeGroup || '',

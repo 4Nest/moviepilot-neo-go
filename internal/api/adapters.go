@@ -2475,6 +2475,9 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	case s.BangumiID > 0:
 		mediaSource = "bangumi"
 		mediaID = strconv.Itoa(s.BangumiID)
+	default:
+		mediaSource = strings.TrimSpace(s.MediaSource)
+		mediaID = strings.TrimSpace(s.MediaID)
 	}
 	return mcp.SubscribeRecord{
 		ID:                  s.ID,

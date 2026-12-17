@@ -46,6 +46,7 @@ import {
 import { api } from '@/lib/api/client'
 import type { EpisodeGroup, MediaItem, SiteItem, SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
+import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
 import { buildFilterGroupOptions, extractFilterProfileNames, extractUserNote } from './normalizeSubscribe'
 import {
   SUBSCRIBE_EFFECT_OPTIONS,
@@ -1523,7 +1524,8 @@ export function SubscribeFormDialog({
   }
 
   // 自动探测番剧多剧集组
-  const probeTmdbId = activeMedia?.tmdb_id || subscribe?.tmdbid
+  const activeMediaIds = useMemo(() => resolveMediaExternalIds(activeMedia), [activeMedia])
+  const probeTmdbId = activeMediaIds.tmdb_id || subscribe?.tmdbid
   const presetEpisodeGroups = useMemo(() => {
     if (subscribe?.episode_groups_hint && subscribe.episode_groups_hint.length > 0) {
       return subscribe.episode_groups_hint
@@ -1888,10 +1890,10 @@ export function SubscribeFormDialog({
         year: effectiveYear.trim(),
         type: mediaType,
         keyword: optionalString(keyword),
-        tmdbid: subscribe?.tmdbid || activeMedia?.tmdb_id,
-        imdbid: subscribe?.imdbid || activeMedia?.imdb_id,
-        doubanid: subscribe?.doubanid || activeMedia?.douban_id,
-        bangumiid: subscribe?.bangumiid || activeMedia?.bangumi_id,
+        tmdbid: subscribe?.tmdbid || activeMediaIds.tmdb_id,
+        imdbid: subscribe?.imdbid || activeMediaIds.imdb_id,
+        doubanid: subscribe?.doubanid || activeMediaIds.douban_id,
+        bangumiid: subscribe?.bangumiid || activeMediaIds.bangumi_id,
         poster: subscribe?.poster || activeMedia?.poster_path || undefined,
         backdrop: subscribe?.backdrop || activeMedia?.backdrop_path || undefined,
         season: mediaType === '电影' ? undefined : Number(season) || 1,
@@ -2306,13 +2308,15 @@ export function SubscribeFormDialog({
                         ) : (
                           searchResults.slice(0, 10).map((item, idx) => {
                             const mType = normalizeMediaTypeValue(item.type)
+                            const itemIds = resolveMediaExternalIds(item)
+                            const pickedIds = resolveMediaExternalIds(pickedMedia)
                             const isPicked =
                               pickedMedia &&
-                              ((pickedMedia.tmdb_id && pickedMedia.tmdb_id === item.tmdb_id) ||
+                              ((pickedIds.tmdb_id && pickedIds.tmdb_id === itemIds.tmdb_id) ||
                                 (pickedMedia.title === item.title && pickedMedia.year === item.year))
                             return (
                               <button
-                                key={`${item.tmdb_id || item.douban_id || item.title}-${idx}`}
+                                key={`${itemIds.tmdb_id || itemIds.douban_id || item.title}-${idx}`}
                                 type="button"
                                 onClick={() => handleSelectSearchMedia(item)}
                                 className={cn(
@@ -2349,9 +2353,9 @@ export function SubscribeFormDialog({
                                     <Badge tone={mType === '电影' ? 'neutral' : 'accent'}>
                                       {mType}
                                     </Badge>
-                                    {item.tmdb_id ? (
+                                    {itemIds.tmdb_id ? (
                                       <span className="text-[11px] font-mono text-[var(--fg-muted)]">
-                                        TMDB #{item.tmdb_id}
+                                        TMDB #{itemIds.tmdb_id}
                                       </span>
                                     ) : null}
                                     {item.vote_average && item.vote_average > 0 ? (
@@ -2388,7 +2392,7 @@ export function SubscribeFormDialog({
                           </div>
                           <div className="text-[11px] text-[var(--fg-secondary)] flex items-center gap-2 flex-wrap">
                             <span>{normalizeMediaTypeValue(pickedMedia.type)}</span>
-                            {pickedMedia.tmdb_id ? <span className="font-mono">TMDB #{pickedMedia.tmdb_id}</span> : null}
+                            {activeMediaIds.tmdb_id ? <span className="font-mono">TMDB #{activeMediaIds.tmdb_id}</span> : null}
                             {episodeGroupsQuery.isFetching && <span>正在探测剧集组...</span>}
                           </div>
                         </div>

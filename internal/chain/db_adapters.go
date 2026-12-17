@@ -274,7 +274,7 @@ func NewDBSubscribeRepository(database *db.DB) *DBSubscribeRepository {
 }
 
 const subscribeSelectCols = `
-	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
+	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 	poster, backdrop, description, vote, custom_words,
 	total_episode, start_episode, lack_episode, note, state, last_update, date,
 	username, sites, downloader, best_version, best_version_full, current_priority,
@@ -284,7 +284,7 @@ const subscribeSelectCols = `
 
 // subscribeLiteSelectCols 省略巨型 decision_summary JSON 列，供定时任务、RSS 匹配、日历、入库回消等无需决策明细的路径零开销读取。
 const subscribeLiteSelectCols = `
-	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
+	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 	poster, backdrop, description, vote, custom_words,
 	total_episode, start_episode, lack_episode, note, state, last_update, date,
 	username, sites, downloader, best_version, best_version_full, current_priority,
@@ -377,7 +377,7 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscribeScanMode) (*SubscribeRecord, error) {
 	var (
 		rec                                                                                                  SubscribeRecord
-		year, mtype, keyword, imdb, douban, poster, backdrop, desc, customWords                              sql.NullString
+		year, mtype, keyword, imdb, douban, mediaSource, mediaID, poster, backdrop, desc, customWords              sql.NullString
 		noteRaw, lastUpdate, createdDate, username, sitesRaw, downloader                                     sql.NullString
 		epPriRaw, verRulesRaw, verProgRaw, decSumRaw, verMode, savePath, incVarTypesRaw                      sql.NullString
 		inc, exc, qual, res, eff, mediaCat, filterGroupsRaw, epGroup                                         sql.NullString
@@ -388,7 +388,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 	)
 	if mode == subscribeScanLite {
 		err = row.Scan(
-			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
+			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &mediaSource, &mediaID, &season,
 			&poster, &backdrop, &desc, &vote, &customWords,
 			&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
 			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
@@ -398,7 +398,7 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 		)
 	} else {
 		err = row.Scan(
-			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
+			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &mediaSource, &mediaID, &season,
 			&poster, &backdrop, &desc, &vote, &customWords,
 			&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
 			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
@@ -417,6 +417,9 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 	rec.IMDBID = imdb.String
 	rec.DoubanID = douban.String
 	rec.BangumiID = int(bangumiID.Int64)
+	rec.MediaSource = mediaSource.String
+	rec.MediaID = mediaID.String
+	NormalizeSubscribeMediaIdentity(&rec)
 	rec.Season = int(season.Int64)
 	rec.Poster = poster.String
 	rec.Backdrop = backdrop.String
@@ -653,8 +656,9 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 		createdDate = nowStr
 		sub.Date = createdDate
 	}
+	NormalizeSubscribeMediaIdentity(sub)
 	args := []any{
-		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
+		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 		sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
 		sub.TotalEpisode, sub.StartEpisode, sub.LackEpisode, noteStr, sub.State, nowStr, createdDate,
 		sub.Username, sitesStr, sub.Downloader, boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority,
@@ -663,14 +667,14 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 		sub.Include, sub.Exclude, sub.Quality, sub.Resolution, sub.Effect, sub.MediaCategory, filterGroupsStr, epGroupArg,
 	}
 	q := `INSERT INTO subscribe (
-		name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
+		name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 		poster, backdrop, description, vote, custom_words,
 		total_episode, start_episode, lack_episode, note, state, last_update, date,
 		username, sites, downloader, best_version, best_version_full, current_priority,
 		episode_priority, version_rules, version_progress, decision_summary, version_mode,
 		save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
 		include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 	if r.db.Dialect == db.DialectPostgres {
 		var id int64
@@ -685,6 +689,7 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 }
 
 func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *SubscribeRecord) error {
+	NormalizeSubscribeMediaIdentity(sub)
 	noteStr := encodeSubscribeNote(sub)
 	var epGroupArg any
 	if sub.EpisodeGroup != nil {
@@ -692,7 +697,7 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 	}
 	_, err := r.db.Exec(ctx, `
 		UPDATE subscribe SET
-			name = ?, year = ?, type = ?, keyword = ?, tmdbid = ?, imdbid = ?, doubanid = ?, bangumiid = ?, season = ?,
+			name = ?, year = ?, type = ?, keyword = ?, tmdbid = ?, imdbid = ?, doubanid = ?, bangumiid = ?, media_source = ?, media_id = ?, season = ?,
 			poster = ?, backdrop = ?, description = ?, vote = ?, custom_words = ?,
 			total_episode = ?, start_episode = ?,
 			lack_episode = ?, note = ?, state = ?, last_update = ?, sites = ?, downloader = ?,
@@ -702,7 +707,7 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 			include_variant_types = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
 			effect = ?, media_category = ?, filter_groups = ?, episode_group = ?
 		WHERE id = ?`,
-		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
+		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 		sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
 		sub.TotalEpisode, sub.StartEpisode,
 		sub.LackEpisode, noteStr, sub.State, sub.LastUpdate, marshalJSONStr(sub.Sites), sub.Downloader,
@@ -718,6 +723,7 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 
 // SaveSubscribeWithoutDecision 更新订阅主体字段但保留数据库现有的 decision_summary 列，避免普通状态/缺集更新重写巨型决策 JSON。
 func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context, sub *SubscribeRecord) error {
+	NormalizeSubscribeMediaIdentity(sub)
 	noteStr := encodeSubscribeNote(sub)
 	var epGroupArg any
 	if sub.EpisodeGroup != nil {
@@ -725,7 +731,7 @@ func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context
 	}
 	_, err := r.db.Exec(ctx, `
 		UPDATE subscribe SET
-			name = ?, year = ?, type = ?, keyword = ?, tmdbid = ?, imdbid = ?, doubanid = ?, bangumiid = ?, season = ?,
+			name = ?, year = ?, type = ?, keyword = ?, tmdbid = ?, imdbid = ?, doubanid = ?, bangumiid = ?, media_source = ?, media_id = ?, season = ?,
 			poster = ?, backdrop = ?, description = ?, vote = ?, custom_words = ?,
 			total_episode = ?, start_episode = ?,
 			lack_episode = ?, note = ?, state = ?, last_update = ?, sites = ?, downloader = ?,
@@ -735,7 +741,7 @@ func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context
 			include_variant_types = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
 			effect = ?, media_category = ?, filter_groups = ?, episode_group = ?
 		WHERE id = ?`,
-		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
+		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 		sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
 		sub.TotalEpisode, sub.StartEpisode,
 		sub.LackEpisode, noteStr, sub.State, sub.LastUpdate, marshalJSONStr(sub.Sites), sub.Downloader,
@@ -810,6 +816,7 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 	if r == nil || r.db == nil || sub == nil {
 		return nil
 	}
+	NormalizeSubscribeMediaIdentity(sub)
 	bestVerFullArg := r.subscribeHistoryBestVersionFullArg(ctx, sub.BestVersionFull)
 	return r.db.WithTx(ctx, func(tx *db.Tx) error {
 		var epGroupArg any
@@ -818,13 +825,13 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO subscribehistory (
-				name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
+				name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, media_source, media_id, season,
 				poster, backdrop, description, vote, custom_words,
 				total_episode, start_episode, date, username, sites, best_version, best_version_full,
 				episode_priority, version_rules, version_progress, version_mode, save_path,
 				search_imdbid, media_category, filter_groups, episode_group
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.MediaSource, sub.MediaID, sub.Season,
 			sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
 			sub.TotalEpisode, sub.StartEpisode, time.Now().Format("2006-01-02 15:04:05"), sub.Username,
 			marshalJSONStr(sub.Sites), boolToInt(sub.BestVersion), bestVerFullArg,
