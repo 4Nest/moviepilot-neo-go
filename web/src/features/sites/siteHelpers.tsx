@@ -373,8 +373,7 @@ export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
     siteIconReloadedAllGen.set(siteId, siteIconForceReloadAllGen)
   }
 
-  let task!: Promise<string>
-  task = (async () => {
+  const task: Promise<string> = (async () => {
     try {
       const res = shouldBypassHttpCache
         ? await api.get<{ success?: boolean; data?: { icon?: string; fallback?: boolean }; icon?: string }>(
@@ -401,14 +400,15 @@ export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
       return icon
     } catch {
       return ''
-    } finally {
-      if (siteIconInflight.get(siteId) === task) {
-        siteIconInflight.delete(siteId)
-      }
     }
   })()
 
   siteIconInflight.set(siteId, task)
+  void task.finally(() => {
+    if (siteIconInflight.get(siteId) === task) {
+      siteIconInflight.delete(siteId)
+    }
+  })
   return task
 }
 

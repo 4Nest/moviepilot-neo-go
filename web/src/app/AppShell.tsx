@@ -393,7 +393,11 @@ function getNotificationCategoryMeta(msg: NotificationRecord): {
 function isSafeExternalHttpUrl(raw?: string): boolean {
   if (!raw) return false
   const trimmed = raw.trim()
-  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false
+  if (!trimmed || /\s/.test(trimmed)) return false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
   try {
     const u = new URL(trimmed)
     return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname)

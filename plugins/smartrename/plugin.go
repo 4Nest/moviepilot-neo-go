@@ -75,7 +75,7 @@ func (p *SmartRenamePlugin) Manifest() pluginsdk.Manifest {
 		ID:               "SmartRename",
 		StorageNamespace: "SmartRename",
 		Name:             "智能重命名",
-		Version:          "2.0.0",
+		Version:          "2.0.1",
 		MinCoreVersion:   "1.0.2",
 		Description:      "自定义适配多场景重命名：按二级分类与 TMDB ID 覆写重命名模板、字段级分隔符统一、customization 自定义占位符分隔符与正则前后瞻词替换。",
 		Author:           "InfinityPacer (Go port)",
