@@ -71,13 +71,18 @@ func TestIssue60_SubscribeCreateDecodesTMDBIDAliasesAndMediaSource(t *testing.T)
 				t.Fatalf("查询订阅失败: status=%d body=%s", getResp.StatusCode, string(getBody))
 			}
 			var sub struct {
-				TMDBID int `json:"tmdbid"`
+				TMDBID      int    `json:"tmdbid"`
+				MediaSource string `json:"media_source"`
+				MediaID     string `json:"media_id"`
 			}
 			if err := json.Unmarshal(getBody, &sub); err != nil {
 				t.Fatalf("解析订阅详情失败: %v", err)
 			}
 			if sub.TMDBID != tc.want {
 				t.Fatalf("预期 tmdbid=%d，实际=%d", tc.want, sub.TMDBID)
+			}
+			if sub.MediaSource != "themoviedb" || sub.MediaID != strconv.Itoa(tc.want) {
+				t.Fatalf("预期 media_source=themoviedb media_id=%d，实际=%q/%q", tc.want, sub.MediaSource, sub.MediaID)
 			}
 		})
 	}

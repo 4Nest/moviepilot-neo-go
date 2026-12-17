@@ -246,6 +246,8 @@ type SubscribeRecord struct {
 	IMDBID              string                    `json:"imdbid,omitempty"`
 	DoubanID            string                    `json:"doubanid,omitempty"`
 	BangumiID           int                       `json:"bangumiid,omitempty"`
+	MediaSource         string                    `json:"media_source,omitempty"`
+	MediaID             string                    `json:"media_id,omitempty"`
 	Season              int                       `json:"season,omitempty"`
 	Poster              string                    `json:"poster,omitempty"`
 	Backdrop            string                    `json:"backdrop,omitempty"`
@@ -297,6 +299,27 @@ type SubscribeRecord struct {
 	SearchStatus        string                    `json:"search_status,omitempty"` // "" | "queued" | "running"（运行期内存态，不落库）
 	Date                string                    `json:"date,omitempty"`
 	LastUpdate          string                    `json:"last_update,omitempty"`
+}
+
+// NormalizeSubscribeMediaIdentity 按权威外部标识归一化并回填订阅记录的 MediaSource / MediaID。
+func NormalizeSubscribeMediaIdentity(sub *SubscribeRecord) {
+	if sub == nil {
+		return
+	}
+	switch {
+	case sub.TMDBID > 0:
+		sub.MediaSource = "themoviedb"
+		sub.MediaID = strconv.Itoa(sub.TMDBID)
+	case strings.TrimSpace(sub.DoubanID) != "":
+		sub.MediaSource = "douban"
+		sub.MediaID = strings.TrimSpace(sub.DoubanID)
+	case sub.BangumiID > 0:
+		sub.MediaSource = "bangumi"
+		sub.MediaID = strconv.Itoa(sub.BangumiID)
+	default:
+		sub.MediaSource = strings.TrimSpace(sub.MediaSource)
+		sub.MediaID = strings.TrimSpace(sub.MediaID)
+	}
 }
 
 // EpisodeLeaseKey 唯一标识一条在途下载占坑锁。
@@ -7286,8 +7309,21 @@ func (c *SubscribeChain) collectSubscribeRSSAliases(ctx context.Context, sub *Su
 	for _, a := range extractCustomWordTargetAliases(sub.CustomWords) {
 		add(a)
 	}
-	if c != nil && c.deps.MediaChain != nil && sub.TMDBID > 0 {
-		cacheKey := fmt.Sprintf("%s:%d", sub.Type, sub.TMDBID)
+	var source, mediaID, cacheKey string
+	if sub.TMDBID > 0 {
+		source = "tmdb"
+		mediaID = strconv.Itoa(sub.TMDBID)
+		cacheKey = fmt.Sprintf("%s:tmdb:%d", sub.Type, sub.TMDBID)
+	} else if doubanID := strings.TrimSpace(sub.DoubanID); doubanID != "" {
+		source = "douban"
+		mediaID = doubanID
+		cacheKey = fmt.Sprintf("%s:douban:%s", sub.Type, doubanID)
+	} else if sub.BangumiID > 0 {
+		source = "bangumi"
+		mediaID = strconv.Itoa(sub.BangumiID)
+		cacheKey = fmt.Sprintf("%s:bangumi:%d", sub.Type, sub.BangumiID)
+	}
+	if c != nil && c.deps.MediaChain != nil && source != "" {
 		now := c.deps.NowFunc()
 		c.aliasMu.RLock()
 		entry, hit := c.aliasCache[cacheKey]
@@ -7298,27 +7334,43 @@ func (c *SubscribeChain) collectSubscribeRSSAliases(ctx context.Context, sub *Su
 			}
 		} else {
 			dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			var fetched []string
-			if detail, err := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); err == nil && detail != nil {
-				if t := strings.TrimSpace(detail.EnTitle); t != "" {
-					fetched = append(fetched, t)
-				}
-				if t := strings.TrimSpace(detail.OriginalTitle); t != "" {
-					fetched = append(fetched, t)
-				}
-			}
+			detail, err := c.deps.MediaChain.GetDetail(dCtx, source, mediaID, sub.Type)
 			cancel()
-			c.aliasMu.Lock()
-			if c.aliasCache == nil {
-				c.aliasCache = make(map[string]cachedMediaAliases)
-			}
-			c.aliasCache[cacheKey] = cachedMediaAliases{
-				aliases:   fetched,
-				expiresAt: now.Add(6 * time.Hour),
-			}
-			c.aliasMu.Unlock()
-			for _, a := range fetched {
-				add(a)
+			if err == nil && detail != nil {
+				var fetched []string
+				fetchedSeen := make(map[string]struct{}, 8)
+				appendFetched := func(raw string) {
+					t := strings.TrimSpace(raw)
+					if t == "" {
+						return
+					}
+					low := strings.ToLower(t)
+					if _, exists := fetchedSeen[low]; exists {
+						return
+					}
+					fetchedSeen[low] = struct{}{}
+					fetched = append(fetched, t)
+				}
+				appendFetched(detail.EnTitle)
+				appendFetched(detail.OriginalTitle)
+				if detail.Title != "" && !strings.EqualFold(strings.TrimSpace(detail.Title), strings.TrimSpace(sub.Name)) {
+					appendFetched(detail.Title)
+				}
+				for _, alias := range extractDetailNamesAliases(detail) {
+					appendFetched(alias)
+				}
+				c.aliasMu.Lock()
+				if c.aliasCache == nil {
+					c.aliasCache = make(map[string]cachedMediaAliases)
+				}
+				c.aliasCache[cacheKey] = cachedMediaAliases{
+					aliases:   fetched,
+					expiresAt: now.Add(6 * time.Hour),
+				}
+				c.aliasMu.Unlock()
+				for _, a := range fetched {
+					add(a)
+				}
 			}
 		}
 	}
