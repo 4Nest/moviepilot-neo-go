@@ -2,7 +2,7 @@
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
   "description": "MoviePilot-Neo-Go 官方认证插件源索引",
-  "updated_at": "2026-12-16T10:20:49Z",
+  "updated_at": "2026-12-17T14:48:36Z",
   "plugins": [
     {
       "id": "DoubanRankPlus",
@@ -100,6 +100,54 @@
           "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/EmbyUserManager-2.0.0-linux-arm64.tar.gz",
           "sha256": "1a96ed6483a8e3916ae0815ecf3acff1db62563bb5a51722d630e2b88730ab91",
           "size": 3050425
+        }
+      }
+    },
+    {
+      "id": "FeishuWebhook",
+      "name": "飞书 Webhook 机器人",
+      "version": "1.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "飞书自定义群机器人 Webhook 插件：对齐内置通知场景开关矩阵与免打扰时段，支持多群分流、HMAC-SHA256 加签验签、飞书交互卡片/富文本/纯文本、@提醒、正则过滤、Web 端普通用户求片审批提醒、规则推演测试、工作流节点与 MCP 工具。",
+      "author": "gideonsenku",
+      "author_url": "https://github.com/gideonsenku",
+      "icon": "icon.png",
+      "label": "消息通知,飞书,Webhook,场景开关,求片审批",
+      "min_core_version": "1.0.0",
+      "permissions": [
+        "kv:read",
+        "kv:write",
+        "config:read",
+        "config:write",
+        "notify:read",
+        "subscribe:write",
+        "ui:esm"
+      ],
+      "hooks": [
+        "subscribe.intercept"
+      ],
+      "requires": {},
+      "artifacts": {
+        "darwin/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/FeishuWebhook-1.0.0-darwin-arm64.tar.gz",
+          "sha256": "db2d90c70297613b1d9f5ecd78d09a96cb21e658bfaa663aea357b04b84c7d82",
+          "size": 3201675
+        },
+        "linux/amd64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-amd64.tar.gz",
+          "sha256": "5a13caa1bcc4779fc7dc0e5e011ee7265e154a33bf2f9388861a6e22e8a11b77",
+          "size": 3416717
+        },
+        "linux/arm/v7": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-armv7.tar.gz",
+          "sha256": "c75ed2e62e445fa3bf8d86e7cefb665371c9369524d3aefce83d073f6f0a0d92",
+          "size": 3302237
+        },
+        "linux/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-arm64.tar.gz",
+          "sha256": "679ca9c3bca15d654e8ac411abedbfaca29fe2c0d3238d3007dc30145993d5dc",
+          "size": 3085596
         }
       }
     },
@@ -205,7 +253,7 @@
     {
       "id": "SmartRename",
       "name": "智能重命名",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "自定义适配多场景重命名（Go 原生移植）：支持按二级分类与 TMDB ID 覆写重命名模板、字段级分隔符统一、customization 自定义占位符分隔符、正则前后瞻词替换及实时重命名沙盒试跑。",
@@ -227,24 +275,24 @@
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-darwin-arm64.tar.gz",
-          "sha256": "b1e096a373afc7529809168f74c1049715383f58e26ee31ab852d79c961fe862",
-          "size": 4134313
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.1-darwin-arm64.tar.gz",
+          "sha256": "58f3d38b00de3f275c593ea57390000cb3c6739b9ccb78f2dddb05da889d6438",
+          "size": 3279885
         },
         "linux/amd64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-amd64.tar.gz",
-          "sha256": "2f32782d6483f556231c040c79d21f00fa596204491b76a47fe4056663c92001",
-          "size": 4421093
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.1-linux-amd64.tar.gz",
+          "sha256": "d1b862b3573f7def2ac8f38034416a3cfc204a9a8178436dd8ac7377fbd5cda8",
+          "size": 3506767
         },
         "linux/arm/v7": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-armv7.tar.gz",
-          "sha256": "d88dc7c5e3b12b474b65c058733dc60abe9d1e669d0959974c71adbf7549bfa7",
-          "size": 4227755
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.1-linux-armv7.tar.gz",
+          "sha256": "102813476ef3449ba8c5e589554c91b0f15ff61038372309ba19383ea1e05590",
+          "size": 3387845
         },
         "linux/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.0-linux-arm64.tar.gz",
-          "sha256": "f60a47b1589fdb194a29a703970a627592a342997c85023d8858e1521627a663",
-          "size": 3987674
+          "url": "https://github.com/4Nest/moviepilot-neo-go/releases/download/plugins-dist/SmartRename-2.0.1-linux-arm64.tar.gz",
+          "sha256": "5cd67e8be8c44c24296ce9f8ee2506f0b216f8b01ad13afded5cbee65290cae6",
+          "size": 3168409
         }
       }
     },
