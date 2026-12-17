@@ -1043,35 +1043,7 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 	// 对齐老 Neo TransferHistoryOper.add_force：同一源文件（src + src_storage）再次整理或重新整理时，
 	// 仅在本次成功（status=true）时清理全部旧记录避免重复堆叠；
 	// 若本次失败（status=false），仅覆盖同源旧失败记录，绝不删除既有的成功入库历史（保留旧目标快照以便后续重试与清理）。
-	srcTrim := strings.TrimSpace(rec.Src)
-	if srcTrim != "" {
-		normSrcStorage := strings.ToLower(strings.TrimSpace(rec.SrcStorage))
-		if normSrcStorage == "" {
-			normSrcStorage = "local"
-		}
-		if rec.Status {
-			_, _ = s.db.Exec(ctx,
-				`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?`,
-				srcTrim, normSrcStorage,
-			)
-		} else {
-			if db.IsCloudGuardTransferError(rec.ErrMsg) {
-				var prevErr string
-				if err := s.db.QueryRow(ctx,
-					`SELECT COALESCE(errmsg, '') FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ? ORDER BY id DESC LIMIT 1`,
-					srcTrim, normSrcStorage, false,
-				).Scan(&prevErr); err == nil {
-					if prevCnt := db.ParseCloudGuardRetryCount(prevErr); prevCnt > 0 {
-						rec.ErrMsg = db.FormatCloudGuardRetryErrMsg(rec.ErrMsg, prevCnt+1)
-					}
-				}
-			}
-			_, _ = s.db.Exec(ctx,
-				`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?`,
-				srcTrim, normSrcStorage, false,
-			)
-		}
-	}
+	// 将读取重试次数、删除旧记录与插入新记录收口在单事务内，避免跨 ReadPool/WritePool 竞态或 INSERT 失败时永久丢失旧历史。
 	var srcItemJSON, destItemJSON sql.NullString
 	if len(rec.SrcFileItem) > 0 {
 		if b, err := json.Marshal(rec.SrcFileItem); err == nil {
@@ -1083,28 +1055,69 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 			destItemJSON = sql.NullString{String: string(b), Valid: true}
 		}
 	}
-	q := `INSERT INTO transferhistory (
-		src, src_storage, src_fileitem, dest, dest_storage, dest_fileitem,
-		mode, type, category, title, year,
-		tmdbid, imdbid, seasons, episodes, episode_group, image, download_hash, status, errmsg, date
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-	args := []any{
-		rec.Src, rec.SrcStorage, srcItemJSON, rec.Dest, rec.DestStorage, destItemJSON,
-		rec.Mode, string(rec.Type), strings.TrimSpace(rec.Category), rec.Title, rec.Year,
-		rec.TMDBID, rec.IMDBID, rec.Seasons, rec.Episodes, strings.TrimSpace(rec.EpisodeGroup), strings.TrimSpace(rec.Image),
-		strings.ToLower(strings.TrimSpace(rec.DownloadHash)),
-		rec.Status, rec.ErrMsg, rec.Date,
+	srcTrim := strings.TrimSpace(rec.Src)
+	normSrcStorage := strings.ToLower(strings.TrimSpace(rec.SrcStorage))
+	if normSrcStorage == "" {
+		normSrcStorage = "local"
 	}
-	if s.db.Dialect == db.DialectPostgres {
-		var id int64
-		err := s.db.QueryRowWrite(ctx, q+` RETURNING id`, args...).Scan(&id)
-		return id, err
-	}
-	res, err := s.db.Exec(ctx, q, args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+
+	var insertedID int64
+	err := s.db.WithTx(ctx, func(tx *db.Tx) error {
+		if srcTrim != "" {
+			if rec.Status {
+				if _, derr := tx.Exec(ctx,
+					`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?`,
+					srcTrim, normSrcStorage,
+				); derr != nil {
+					return derr
+				}
+			} else {
+				if db.IsCloudGuardTransferError(rec.ErrMsg) {
+					var prevErr string
+					if qerr := tx.QueryRow(ctx,
+						`SELECT COALESCE(errmsg, '') FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ? ORDER BY id DESC LIMIT 1`,
+						srcTrim, normSrcStorage, false,
+					).Scan(&prevErr); qerr == nil {
+						if prevCnt := db.ParseCloudGuardRetryCount(prevErr); prevCnt > 0 {
+							rec.ErrMsg = db.FormatCloudGuardRetryErrMsg(rec.ErrMsg, prevCnt+1)
+						}
+					}
+				}
+				if _, derr := tx.Exec(ctx,
+					`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?`,
+					srcTrim, normSrcStorage, false,
+				); derr != nil {
+					return derr
+				}
+			}
+		}
+		q := `INSERT INTO transferhistory (
+			src, src_storage, src_fileitem, dest, dest_storage, dest_fileitem,
+			mode, type, category, title, year,
+			tmdbid, imdbid, seasons, episodes, episode_group, image, download_hash, status, errmsg, date
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+		args := []any{
+			rec.Src, rec.SrcStorage, srcItemJSON, rec.Dest, rec.DestStorage, destItemJSON,
+			rec.Mode, string(rec.Type), strings.TrimSpace(rec.Category), rec.Title, rec.Year,
+			rec.TMDBID, rec.IMDBID, rec.Seasons, rec.Episodes, strings.TrimSpace(rec.EpisodeGroup), strings.TrimSpace(rec.Image),
+			strings.ToLower(strings.TrimSpace(rec.DownloadHash)),
+			rec.Status, rec.ErrMsg, rec.Date,
+		}
+		if s.db.Dialect == db.DialectPostgres {
+			return tx.QueryRow(ctx, q+` RETURNING id`, args...).Scan(&insertedID)
+		}
+		res, ierr := tx.Exec(ctx, q, args...)
+		if ierr != nil {
+			return ierr
+		}
+		id, lerr := res.LastInsertId()
+		if lerr != nil {
+			return lerr
+		}
+		insertedID = id
+		return nil
+	})
+	return insertedID, err
 }
 
 // DeleteTransferHistoryByID 按 ID 删除单条整理历史记录（供异步重新整理完成后清理旧 ID）。

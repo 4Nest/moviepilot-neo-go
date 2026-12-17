@@ -455,4 +455,48 @@ describe('FilesPage 目录重命名支持自动重命名目录内文件', () => 
       )
     })
   })
+
+  it('支持 URL 查询参数 ?storage=u115&path=... 直达目标存储与目录，且 StoragePathPickerDialog disallowRoot 禁用根目录提交', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/files?storage=u115&path=%2F%E4%BA%91%E4%B8%8B%E8%BD%BD%2F%E8%BD%AC%E5%AD%98']}>
+          <FilesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(apiPostMock).toHaveBeenCalledWith(
+        'storage/list',
+        expect.objectContaining({
+          storage: 'u115',
+          path: '/云下载/转存',
+        }),
+      )
+    })
+
+    // disallowRoot=true 时处于根目录 / 禁用「选择此目录」且不会误关闭弹窗
+    const onOpenChange = vi.fn()
+    const onSelect = vi.fn()
+    render(
+      <QueryClientProvider client={client}>
+        <StoragePathPickerDialog
+          open
+          onOpenChange={onOpenChange}
+          storage="u115"
+          initialPath="/"
+          storageOptions={[{ value: 'u115', label: '115 网盘' }]}
+          allowClear={false}
+          disallowRoot
+          onSelect={onSelect}
+        />
+      </QueryClientProvider>,
+    )
+    const selectBtn = await screen.findByRole('button', { name: '选择此目录' })
+    expect(selectBtn).toBeDisabled()
+    fireEvent.click(selectBtn)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalled()
+  })
 })
