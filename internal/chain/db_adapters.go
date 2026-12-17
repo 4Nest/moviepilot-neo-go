@@ -1186,6 +1186,8 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 	}
 	if sub.ManualTotalEpisode {
 		note["manual_total_episode"] = true
+	} else {
+		delete(note, "manual_total_episode")
 	}
 	raw, _ := json.Marshal(note)
 	return string(raw)

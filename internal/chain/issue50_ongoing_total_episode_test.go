@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -15,8 +16,17 @@ type issue50DynamicMetaGW struct {
 	mu          sync.Mutex
 	detail      *domain.MediaInfo
 	err         error
+	airDates    []EpisodeAirDate
+	airErr      error
 	detailHits  atomic.Int32
 	refreshHits atomic.Int32
+}
+
+func (g *issue50DynamicMetaGW) setAirDates(dates []EpisodeAirDate, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.airDates = append([]EpisodeAirDate(nil), dates...)
+	g.airErr = err
 }
 
 func (g *issue50DynamicMetaGW) setState(detail *domain.MediaInfo, err error) {
@@ -54,7 +64,12 @@ func (g *issue50DynamicMetaGW) RefreshMediaDetail(ctx context.Context, source, i
 }
 
 func (g *issue50DynamicMetaGW) GetEpisodeAirDates(_ context.Context, _, _, _ int, _ string) ([]EpisodeAirDate, error) {
-	return nil, nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.airErr != nil {
+		return nil, g.airErr
+	}
+	return append([]EpisodeAirDate(nil), g.airDates...), nil
 }
 
 func (g *issue50DynamicMetaGW) GetEpisodeGroups(_ context.Context, _ int) ([]EpisodeGroupSummary, error) {
@@ -495,5 +510,163 @@ func TestIssue50_MonotonicTotalAndTMDBFailureSafeDegrade(t *testing.T) {
 	}
 	if sub.TotalEpisode != 6 {
 		t.Fatalf("expected total_episode to remain 6 on TMDB failure, got %d", sub.TotalEpisode)
+	}
+}
+
+// 6. 锁定 EpisodeGroup 的订阅不被标准 TMDB 季集数跨坐标系污染，且支持剧集组自身日历与过往组判定。
+func TestIssue50_EpisodeGroupNotPollutedByStandardSeason(t *testing.T) {
+	ctx := context.Background()
+	repo := newRaceSubscribeRepo()
+	metaGW := &issue50DynamicMetaGW{}
+	// 标准季 Season 1 有 28 集，且主剧集仍在连载中
+	metaGW.setState(makeTVDetail(900507, map[int][]int{
+		1: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28},
+	}, 1, "Returning Series", true), nil)
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:       repo,
+		MediaChain: NewMediaChain(nil, metaGW),
+	})
+
+	epGroup := "grp-part1"
+	subID, err := sc.AddSubscribe(ctx, &SubscribeRecord{
+		Name:         "EpisodeGroup Show",
+		Type:         domain.MediaTypeTV,
+		TMDBID:       900507,
+		Season:       1,
+		TotalEpisode: 12,
+		EpisodeGroup: &epGroup,
+		State:        SubscribeStateRunning,
+	}, true, false)
+	if err != nil {
+		t.Fatalf("AddSubscribe failed: %v", err)
+	}
+
+	// 场景 A：无法获取剧集组日历时，不得用标准季 28 集覆盖扩容，且保留连载防误归档
+	metaGW.setAirDates(nil, nil)
+	if err := sc.HandleIngestEvent(ctx, TransferCompleteEventPayload{
+		SubscribeID: subID,
+		TMDBID:      900507,
+		Season:      1,
+		Episodes:    []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+	}); err != nil {
+		t.Fatalf("ingest group ep 1-12 failed: %v", err)
+	}
+	sub, _ := repo.GetSubscribe(ctx, subID)
+	if sub == nil {
+		t.Fatalf("ongoing episode_group subscribe without later group should not archive")
+	}
+	if sub.TotalEpisode != 12 {
+		t.Fatalf("episode_group total_episode=12 must NOT be polluted by standard season(28), got %d", sub.TotalEpisode)
+	}
+
+	// 场景 B：剧集组日历中已有分组 2（> targetSeason=1），说明分组 1 为过往组，第 12 集入库后应正常归档且不被标准季 28 集污染
+	var grpDates []EpisodeAirDate
+	for ep := 1; ep <= 12; ep++ {
+		grpDates = append(grpDates, EpisodeAirDate{SeasonNumber: 1, EpisodeNumber: ep})
+	}
+	grpDates = append(grpDates, EpisodeAirDate{SeasonNumber: 2, EpisodeNumber: 1})
+	metaGW.setAirDates(grpDates, nil)
+
+	if err := sc.HandleIngestEvent(ctx, TransferCompleteEventPayload{
+		SubscribeID: subID,
+		TMDBID:      900507,
+		Season:      1,
+		Episodes:    []int{12},
+	}); err != nil {
+		t.Fatalf("ingest group ep 12 with later group failed: %v", err)
+	}
+	if s, _ := repo.GetSubscribe(ctx, subID); s != nil {
+		t.Fatalf("episode_group with later group season 2 should archive once ep 1-12 collected, got total=%d", s.TotalEpisode)
+	}
+}
+
+// 7. LackEpisode == 0 且开启 BestVersion 时，单轮搜种只触发 1 次 ForceRefresh TMDB 请求。
+func TestIssue50_SingleSearchRoundRefreshesTMDBOnceForBestVersion(t *testing.T) {
+	ctx := context.Background()
+	repo := newRaceSubscribeRepo()
+	metaGW := &issue50DynamicMetaGW{}
+	metaGW.setState(makeTVDetail(900508, map[int][]int{1: {1, 2, 3, 4}}, 1, "Returning Series", true), nil)
+	lib := &issue50StubLibraryChecker{}
+	lib.setEpisodes(1, 2, 3, 4)
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:           repo,
+		MediaChain:     NewMediaChain(nil, metaGW),
+		LibraryChecker: lib,
+	})
+
+	subID, err := sc.AddSubscribe(ctx, &SubscribeRecord{
+		Name:        "BestVersion Ongoing",
+		Type:        domain.MediaTypeTV,
+		TMDBID:      900508,
+		Season:      1,
+		BestVersion: true,
+		State:       SubscribeStateRunning,
+	}, true, false)
+	if err != nil {
+		t.Fatalf("AddSubscribe failed: %v", err)
+	}
+	metaGW.refreshHits.Store(0)
+
+	if _, err := sc.ExecuteSubscribeSearch(ctx, subID, "manual", nil); err != nil {
+		t.Fatalf("ExecuteSubscribeSearch failed: %v", err)
+	}
+	if got := metaGW.refreshHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 RefreshMediaDetail call in single search round, got %d", got)
+	}
+}
+
+// 8. applyUserSnapshotRebase 并发修改 ManualTotalEpisode 保留最新值，encodeSubscribeNote 置 false 时清理旧键。
+func TestIssue50_RebaseAndEncodeNoteManualTotalEpisode(t *testing.T) {
+	sub := &SubscribeRecord{
+		ID:                 1,
+		ManualTotalEpisode: false,
+		Note:               map[string]any{},
+	}
+	initSnap := cloneSubscribeUserSnapshot(sub)
+
+	// 并发 PUT 将 ManualTotalEpisode 设为 true
+	latestTrue := &SubscribeRecord{
+		ID:                 1,
+		ManualTotalEpisode: true,
+		Note:               map[string]any{"manual_total_episode": true},
+	}
+	applyUserSnapshotRebase(sub, latestTrue, initSnap)
+	if !sub.ManualTotalEpisode || sub.Note["manual_total_episode"] != true {
+		t.Fatalf("expected rebase to preserve ManualTotalEpisode=true, got %v note=%v", sub.ManualTotalEpisode, sub.Note)
+	}
+
+	// 再次并发 PUT 将 ManualTotalEpisode 清回 false
+	initSnap2 := cloneSubscribeUserSnapshot(sub)
+	latestFalse := &SubscribeRecord{
+		ID:                 1,
+		ManualTotalEpisode: false,
+		Note:               map[string]any{},
+	}
+	applyUserSnapshotRebase(sub, latestFalse, initSnap2)
+	if sub.ManualTotalEpisode {
+		t.Fatalf("expected rebase to clear ManualTotalEpisode=false")
+	}
+	if _, exists := sub.Note["manual_total_episode"]; exists {
+		t.Fatalf("expected rebase to delete note.manual_total_episode when false")
+	}
+
+	// encodeSubscribeNote 在 ManualTotalEpisode=false 时应清理旧 note.manual_total_episode
+	dirty := &SubscribeRecord{
+		UserNote:           "keep",
+		ManualTotalEpisode: false,
+		Note:               map[string]any{"manual_total_episode": true, "user_note": "keep"},
+	}
+	encoded := encodeSubscribeNote(dirty)
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil {
+		t.Fatalf("unmarshal encoded note failed: %v", err)
+	}
+	if _, exists := decoded["manual_total_episode"]; exists {
+		t.Fatalf("encodeSubscribeNote should delete manual_total_episode when false, got %s", encoded)
+	}
+	if decoded["user_note"] != "keep" {
+		t.Fatalf("encodeSubscribeNote should preserve user_note, got %s", encoded)
 	}
 }

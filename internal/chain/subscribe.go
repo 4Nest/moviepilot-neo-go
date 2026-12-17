@@ -2567,6 +2567,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		Timestamp: now,
 	}
 
+	seasonRefreshed := false
+
 	// 0. 媒体库实时查重与缺集对齐（网络查询在无锁态执行，仅在落盘/归档时短持 SubLock）
 	if !sub.SkipLibraryCheck && c.deps.LibraryChecker != nil {
 		if presence, ok := c.fetchLibraryPresenceUnlocked(ctx, sub); ok {
@@ -2593,6 +2595,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					}
 					unlockLib()
 					refreshRes := c.fetchTVSeasonRefresh(ctx, latest)
+					seasonRefreshed = true
 					unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, subID)
 					if rerr != nil {
 						return nil, rerr
@@ -2697,7 +2700,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	}
 
 	// 若跳过媒体库查重或库查重不可用，但订阅已无缺集（连载中待更），在搜种前先刷新 TMDB 最新季集数以便及时发现新集
-	if sub.LackEpisode == 0 && c.shouldRefreshBeforeCompletion(sub) {
+	if !seasonRefreshed && sub.LackEpisode == 0 && c.shouldRefreshBeforeCompletion(sub) {
 		refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
 		if refreshRes.RemoteTotal > sub.TotalEpisode {
 			if unlockRef, lerr := c.deps.SubLock.Acquire(ctx, subID); lerr == nil {
@@ -5641,17 +5644,18 @@ type filterProfileProvider interface {
 }
 
 type subscribeUserSnapshot struct {
-	State         string
-	Keyword       string
-	UserNote      string
-	Quality       string
-	Resolution    string
-	Effect        string
-	Include       string
-	Exclude       string
-	ReleaseGroup  string
-	EpisodeOffset string
-	TargetStorage string
+	State              string
+	Keyword            string
+	UserNote           string
+	Quality            string
+	Resolution         string
+	Effect             string
+	Include            string
+	Exclude            string
+	ReleaseGroup       string
+	EpisodeOffset      string
+	TargetStorage      string
+	ManualTotalEpisode bool
 }
 
 func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
@@ -5659,17 +5663,18 @@ func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
 		return subscribeUserSnapshot{}
 	}
 	return subscribeUserSnapshot{
-		State:         sub.State,
-		Keyword:       sub.Keyword,
-		UserNote:      sub.UserNote,
-		Quality:       sub.Quality,
-		Resolution:    sub.Resolution,
-		Effect:        sub.Effect,
-		Include:       sub.Include,
-		Exclude:       sub.Exclude,
-		ReleaseGroup:  sub.ReleaseGroup,
-		EpisodeOffset: sub.EpisodeOffset,
-		TargetStorage: sub.TargetStorage,
+		State:              sub.State,
+		Keyword:            sub.Keyword,
+		UserNote:           sub.UserNote,
+		Quality:            sub.Quality,
+		Resolution:         sub.Resolution,
+		Effect:             sub.Effect,
+		Include:            sub.Include,
+		Exclude:            sub.Exclude,
+		ReleaseGroup:       sub.ReleaseGroup,
+		EpisodeOffset:      sub.EpisodeOffset,
+		TargetStorage:      sub.TargetStorage,
+		ManualTotalEpisode: isManualTotalEpisode(sub),
 	}
 }
 
@@ -5717,6 +5722,19 @@ func applyUserSnapshotRebase(sub, latest *SubscribeRecord, initSnap subscribeUse
 	}
 	if latest.TargetStorage != initSnap.TargetStorage && sub.TargetStorage == initSnap.TargetStorage {
 		sub.TargetStorage = latest.TargetStorage
+	}
+	latestManualTotal := isManualTotalEpisode(latest)
+	subManualTotal := isManualTotalEpisode(sub)
+	if latestManualTotal != initSnap.ManualTotalEpisode && subManualTotal == initSnap.ManualTotalEpisode {
+		sub.ManualTotalEpisode = latestManualTotal
+		if sub.Note == nil {
+			sub.Note = make(map[string]any)
+		}
+		if latestManualTotal {
+			sub.Note["manual_total_episode"] = true
+		} else {
+			delete(sub.Note, "manual_total_episode")
+		}
 	}
 }
 
@@ -9307,7 +9325,48 @@ func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *Subscrib
 	if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
 		targetSeason = 1
 	}
-	remoteTotal := extractSeasonTotalFromDetail(detail, targetSeason)
+
+	remoteTotal := 0
+	isPastSeason := false
+	if epGroup := normalizeSubscribeEpisodeGroup(sub.EpisodeGroup); epGroup != "" {
+		// 锁定剧集组时不得使用标准季集数跨坐标系扩容；仅从对应剧集组日历估算本组集数与过往组判定
+		epCtx, epCancel := context.WithTimeout(ctx, 5*time.Second)
+		airDates, airErr := c.deps.MediaChain.GetEpisodeAirDates(epCtx, sub.TMDBID, sub.BangumiID, targetSeason, epGroup)
+		epCancel()
+		if airErr == nil && len(airDates) > 0 {
+			hasSubSeason := targetSeason > 0 && airDatesHasSeason(airDates, targetSeason)
+			maxEp := 0
+			for _, ad := range airDates {
+				if targetSeason > 0 && ad.SeasonNumber > targetSeason {
+					isPastSeason = true
+				}
+				if targetSeason > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != targetSeason && !(ad.SeasonNumber == 0 && !hasSubSeason) {
+					continue
+				}
+				if targetSeason == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
+					continue
+				}
+				if ad.EpisodeNumber > maxEp {
+					maxEp = ad.EpisodeNumber
+				}
+			}
+			remoteTotal = maxEp
+		}
+	} else {
+		remoteTotal = extractSeasonTotalFromDetail(detail, targetSeason)
+		if targetSeason > 0 {
+			if detail.NumberOfSeasons > targetSeason {
+				isPastSeason = true
+			} else {
+				for sn, eps := range detail.Seasons {
+					if sn > targetSeason && len(eps) > 0 {
+						isPastSeason = true
+						break
+					}
+				}
+			}
+		}
+	}
 
 	statusStr := ""
 	inProduction := false
@@ -9322,20 +9381,6 @@ func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *Subscrib
 		if rawInProd, ok := detail.Extra["in_production"].(bool); ok {
 			inProduction = rawInProd
 			hasStatusSignal = true
-		}
-	}
-
-	isPastSeason := false
-	if targetSeason > 0 {
-		if detail.NumberOfSeasons > targetSeason {
-			isPastSeason = true
-		} else {
-			for sn, eps := range detail.Seasons {
-				if sn > targetSeason && len(eps) > 0 {
-					isPastSeason = true
-					break
-				}
-			}
 		}
 	}
 
