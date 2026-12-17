@@ -777,7 +777,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		if (r.Type == "电影" || strings.EqualFold(r.Type, "movie")) && isZeroEpisodePlaceholder(r.Episodes) {
 			r.Episodes = ""
 		}
-		// 体积多级回填：src_fileitem.size -> dest_fileitem.size -> strm_record.file_size -> 本地文件 os.Stat
+		// 体积多级回填（游标内仅使用零 I/O 的库内字段，本地 os.Stat 延迟至 rows.Close() 之后执行以避免钉住 SQLite WAL 读快照与连接池）
 		r.Size = extractSizeFromFileItem(r.SrcFileItem)
 		if r.Size <= 0 {
 			r.Size = extractSizeFromFileItem(r.DestFileItem)
@@ -785,21 +785,30 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		if r.Size <= 0 && strmFileSize > 0 {
 			r.Size = strmFileSize
 		}
-		if r.Size <= 0 {
-			if (r.DestStorage == "" || strings.EqualFold(r.DestStorage, "local")) && strings.TrimSpace(r.Dest) != "" {
-				if fi, statErr := os.Stat(r.Dest); statErr == nil && !fi.IsDir() {
-					r.Size = fi.Size()
-				}
-			}
-			if r.Size <= 0 && (r.SrcStorage == "" || strings.EqualFold(r.SrcStorage, "local")) && strings.TrimSpace(r.Src) != "" {
-				if fi, statErr := os.Stat(r.Src); statErr == nil && !fi.IsDir() {
-					r.Size = fi.Size()
-				}
-			}
-		}
 		out = append(out, r)
 	}
-	return out, total, rows.Err()
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, 0, rowsErr
+	}
+	for i := range out {
+		r := &out[i]
+		if r.Size > 0 {
+			continue
+		}
+		if (r.DestStorage == "" || strings.EqualFold(r.DestStorage, "local")) && strings.TrimSpace(r.Dest) != "" {
+			if fi, statErr := os.Stat(r.Dest); statErr == nil && !fi.IsDir() {
+				r.Size = fi.Size()
+			}
+		}
+		if r.Size <= 0 && (r.SrcStorage == "" || strings.EqualFold(r.SrcStorage, "local")) && strings.TrimSpace(r.Src) != "" {
+			if fi, statErr := os.Stat(r.Src); statErr == nil && !fi.IsDir() {
+				r.Size = fi.Size()
+			}
+		}
+	}
+	return out, total, nil
 }
 
 // GetTransferHistoryByID 按主键查询单条整理历史（含 strm_record 联合字段），不存在时返回 nil, nil。

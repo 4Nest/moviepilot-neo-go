@@ -77,7 +77,7 @@ func TestMediaServerItemUpsertAndPresenceQuery(t *testing.T) {
 		t.Fatalf("期望 Upsert 后更新为 [1..6]: pres=%+v err=%v", tvPres2, err)
 	}
 
-	// 验证局部同步（如 GetLatestItems）未携带 SeasonInfo 时绝不覆盖清空库里已有 seasoninfo
+	// 验证局部同步（如 GetLatestItems）未携带 SeasonInfo 或外部 ID 时绝不覆盖清空库里已有季集与 TMDBID
 	if err := d.UpsertMediaServerItems(ctx, []MediaServerItemRow{
 		{
 			Server:   "Emby",
@@ -86,14 +86,14 @@ func TestMediaServerItemUpsertAndPresenceQuery(t *testing.T) {
 			ItemType: "电视剧",
 			Title:    "吞噬星空",
 			Year:     "2020",
-			TMDBID:   101172,
+			TMDBID:   0,
 		},
 	}); err != nil {
-		t.Fatalf("空 SeasonInfo Upsert 失败: %v", err)
+		t.Fatalf("空 SeasonInfo/TMDBID Upsert 失败: %v", err)
 	}
 	tvPresKeep, err := d.QueryMediaServerPresence(ctx, domain.MediaTypeTV, 101172, "", "", "")
 	if err != nil || !reflect.DeepEqual(tvPresKeep.SeasonEpisodes[1], []int{1, 2, 3, 4, 5, 6}) {
-		t.Fatalf("空 SeasonInfo Upsert 不应清空已有季集: pres=%+v err=%v", tvPresKeep, err)
+		t.Fatalf("空 SeasonInfo/TMDBID Upsert 不应清空已有季集与 TMDBID: pres=%+v err=%v", tvPresKeep, err)
 	}
 
 	// 验证 PruneMediaServerItemsForServer 与 PruneRemovedMediaServers 精准清理删片与停用服残留
