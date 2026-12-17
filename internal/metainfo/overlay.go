@@ -1069,6 +1069,8 @@ var (
 	reNonEpSuffix     = regexp.MustCompile(`(?i)^(?:[pik]|fps|bits?|hz|audios?)(?:$|[^A-Za-z0-9])`)
 	reNonEpPrefix     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|dts|flac|opus|lpcm|hevc|avc|truehd)$`)
 	reExplicitEpPref  = regexp.MustCompile(`(?i)(?:EP?|第|-)\s*$`)
+	reBrokenBracedAnchor = regexp.MustCompile(`(?i)\{\[[^\]]*(?:tmdbid|tmdb|doubanid|douban|bangumiid|bangumi|anilistid|anilist|type|epgroup|episode_group|ep_group|s|e)\s*=`)
+	reBrokenExplicitID   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])(?:tmdbid|doubanid|bangumiid|anilistid)\s*=`)
 )
 
 var explicitAnchorHintAC = newACAutomaton(buildHintPatterns([]string{
@@ -1288,11 +1290,13 @@ func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayR
 	}
 
 	if bundle == nil || len(bundle.rules) == 0 {
+		warnIfBrokenAnchor(res.PreparedText, &res.Warnings)
 		return res
 	}
 
 	// 快速短路：若既无必须执行的无字面量规则，且 AC 预检也未命中任何必需字面量，直接 O(N) 零分配返回！
 	if bundle.prefilterAC != nil && len(bundle.alwaysRunIdx) == 0 && !bundle.prefilterAC.ContainsAny(res.PreparedText) {
+		warnIfBrokenAnchor(res.PreparedText, &res.Warnings)
 		return res
 	}
 
@@ -1346,19 +1350,32 @@ func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayR
 			cur = next
 			res.AppliedWords = append(res.AppliedWords, rule.raw)
 			res.SpanMaps = append(res.SpanMaps, spans...)
+			// 规则命中后若注入了显式锚点，立即提取并剥离，防止后续规则破坏锚点括号结构
+			if hasExplicitAnchorDelimiter(cur) && explicitAnchorHintAC.ContainsAny(cur) {
+				if stripped, anc := ExtractExplicitAnchor(cur); anc.HasAny() {
+					mergeAnchor(&res.Anchor, anc)
+					cur = stripped
+				}
+			}
 		}
 	}
 
-	// 若替换阶段注入了新的显式锚点（例如 `旧词 => {[tmdbid=123;type=tv]}`），再提取一次
-	if cur != res.PreparedText && hasExplicitAnchorDelimiter(cur) {
-		stripped, anchor2 := ExtractExplicitAnchor(cur)
-		if anchor2.HasAny() {
-			mergeAnchor(&res.Anchor, anchor2)
-			cur = stripped
-		}
-	}
 	res.PreparedText = cur
+	warnIfBrokenAnchor(res.PreparedText, &res.Warnings)
 	return res
+}
+
+func warnIfBrokenAnchor(text string, warnings *[]string) {
+	if !explicitAnchorHintAC.ContainsAny(text) {
+		return
+	}
+	if m := reBrokenBracedAnchor.FindString(text); m != "" {
+		*warnings = append(*warnings, fmt.Sprintf("检测到残缺或无效的显式锚点片段，未能提取: %q", m))
+		return
+	}
+	if m := reBrokenExplicitID.FindString(text); m != "" {
+		*warnings = append(*warnings, fmt.Sprintf("检测到残留的显式锚点 ID 片段，未能提取: %q", strings.TrimSpace(m)))
+	}
 }
 
 func mergeAnchor(dst *ExplicitAnchor, src ExplicitAnchor) {
