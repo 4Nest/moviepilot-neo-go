@@ -756,13 +756,44 @@ func TestTelegramBotIssue32RichMessageAndCommandScopedButtons(t *testing.T) {
 		t.Fatalf("无下载任务时 /downloading 应仅显示刷新按钮，实际=%v", emptyDLBtns)
 	}
 
-	// 3. /subscribes（6条分2页）：底部含 刷新 + 下一页，不含其他无关入口
+	// 3. /subscribes（6条分2页）：无 <th> 灰表头、无大绿球、仅 2 行紧凑按钮（序号快选 + 翻页刷新）
 	sendCmd(206, "/subscribes")
 	subCall := lastCall("sendRichMessage")
+	subHTML := extractRichHTML(subCall.Payload)
+	if strings.Contains(subHTML, "<th") || strings.Contains(subHTML, "🟢") {
+		t.Fatalf("/subscribes 不应包含 <th> 灰表头或大绿球: %s", subHTML)
+	}
 	subBtns := extractButtonCallbacks(subCall.Payload)
 	joinedSub := strings.Join(subBtns, ",")
-	if !strings.Contains(joinedSub, "tg_sub:page:1") || !strings.Contains(joinedSub, "tg_sub:page:2") {
-		t.Fatalf("/subscribes 分页按钮缺失: %v", subBtns)
+	if !strings.Contains(joinedSub, "tg_sub:detail:") || !strings.Contains(joinedSub, "tg_sub:page:1") || !strings.Contains(joinedSub, "tg_sub:page:2") {
+		t.Fatalf("/subscribes 应为序号快选+分页按钮，实际=%v", subBtns)
+	}
+	// 点击序号快选进入单条详情管理卡，并验证暂停/恢复按钮原地刷新详情卡
+	var firstDetailCB string
+	for _, cb := range subBtns {
+		if strings.HasPrefix(cb, "tg_sub:detail:") {
+			firstDetailCB = cb
+			break
+		}
+	}
+	if err := tgCli.DispatchUpdate(ctx, notify.TelegramUpdate{
+		UpdateID: 2061,
+		CallbackQuery: &notify.TelegramCallbackQuery{
+			ID:      "cb-sub-detail",
+			From:    notify.TelegramUser{ID: 10001, Username: "owner"},
+			Message: &notify.TelegramMessage{MessageID: 777, Chat: notify.TelegramChat{ID: 10001, Type: "private"}},
+			Data:    firstDetailCB,
+		},
+	}, *handler); err != nil {
+		t.Fatalf("tg_sub:detail 回调失败: %v", err)
+	}
+	detailEdit := lastCall("editMessageText")
+	detailHTML := extractRichHTML(detailEdit.Payload)
+	detailBtns := strings.Join(extractButtonCallbacks(detailEdit.Payload), ",")
+	if !strings.Contains(detailBtns, "tg_sub:toggle:") || !strings.Contains(detailBtns, "tg_sub:search:") ||
+		!strings.Contains(detailBtns, "tg_sub:del:") || !strings.Contains(detailBtns, "tg_sub:page:1") ||
+		!strings.Contains(detailHTML, `style="danger"`) {
+		t.Fatalf("订阅详情卡按钮与危险样式不完整: btns=%s html=%s", detailBtns, detailHTML)
 	}
 
 	// 4. /sites：仅保留「刷新」按钮

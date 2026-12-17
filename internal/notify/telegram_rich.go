@@ -729,6 +729,7 @@ func ActionButtonsToRich(buttons [][]domain.ActionButton) [][]RichButton {
 				Text:         b.Text,
 				CallbackData: b.CallbackData,
 				URL:          b.URL,
+				Style:        b.Style,
 			})
 		}
 		if len(r) > 0 {

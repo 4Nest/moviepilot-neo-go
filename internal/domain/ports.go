@@ -202,6 +202,7 @@ type ActionButton struct {
 	Text         string `json:"text"`
 	CallbackData string `json:"callback_data,omitempty"`
 	URL          string `json:"url,omitempty"`
+	Style        string `json:"style,omitempty"` // 可选语义色：primary | success | danger
 }
 
 // NotificationSender 跨 L2 窄接口：供各业务模块异步发信与回调原地更新。
