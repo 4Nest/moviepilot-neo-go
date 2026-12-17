@@ -282,6 +282,9 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
     return serializeComparable(config) !== serializeComparable(savedConfig)
   }, [config, savedConfig])
 
+  const activeEnabled = savedConfig ? savedConfig.enabled : config.enabled
+  const enabledPendingSave = Boolean(savedConfig && config.enabled !== savedConfig.enabled)
+
   const draftReplCount = useMemo(() => countEffectiveLines(config.word_replacements), [config.word_replacements])
   const draftTplCount = useMemo(() => countEffectiveLines(config.template_groups), [config.template_groups])
 
@@ -463,14 +466,18 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-[var(--fg-primary)]">智能重命名</span>
-              <Badge tone={config.enabled ? 'ok' : 'neutral'}>
-                <StatusDot tone={config.enabled ? 'ok' : 'muted'} />
-                {config.enabled ? '已启用' : '未启用'}
+              <Badge tone={activeEnabled ? 'ok' : 'neutral'}>
+                <StatusDot tone={activeEnabled ? 'ok' : 'muted'} />
+                {activeEnabled ? '已启用' : '未启用'}
               </Badge>
-              {isDirty && <Badge tone="warn">有未保存修改</Badge>}
+              {enabledPendingSave ? (
+                <Badge tone="warn">{config.enabled ? '待保存启用' : '待保存停用'}</Badge>
+              ) : isDirty ? (
+                <Badge tone="warn">有未保存修改</Badge>
+              ) : null}
             </div>
             <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-              替换词 {draftReplCount} 条 · 模板分组 {draftTplCount} 组 · 累计生效 {stats.updated_calls ?? 0} /{' '}
+              替换词 {draftReplCount} 条 · 模板分组 {draftTplCount} 组 · 实际整理生效 {stats.updated_calls ?? 0} /{' '}
               {stats.total_calls ?? 0} 次
             </p>
           </div>
@@ -739,17 +746,6 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
               className="font-mono text-xs leading-relaxed"
             />
           </Surface>
-
-          <UnsavedChangesBar
-            visible={isDirty}
-            saving={busy === 'save'}
-            saveText="保存并即时生效"
-            discardText="放弃修改"
-            onSave={() => void saveConfig()}
-            onDiscard={() => {
-              if (savedConfig) setConfig(normalizeConfig(savedConfig))
-            }}
-          />
         </TabsContent>
 
         {/* Tab 2: 沙盒试跑 */}
@@ -1000,7 +996,7 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
               <div>
                 <h3 className="text-sm font-semibold text-[var(--fg-primary)]">近期命中改写记录</h3>
                 <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  保留最近 30 条实际整理/预览触发的改写明细
+                  保留最近 30 条实际整理入库触发的改写明细（名称识别预览与试跑不计入统计）
                   {stats.last_hit_at ? ` · 最近生效于 ${stats.last_hit_at}` : ''}
                 </p>
               </div>
@@ -1030,7 +1026,7 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
               <EmptyState
                 icon={<CheckCircle2 className="h-6 w-6" />}
                 title="暂无智能重命名命中记录"
-                description="启用插件并在媒体整理或名称预览命中改写后，此处将实时展示改写前后路径对比。"
+                description="启用并保存后，在实际媒体整理入库命中改写时，此处将实时展示改写前后路径对比；如需即时验证规则请使用「沙盒试跑」。"
               />
             ) : (
               <div className="space-y-2.5">
@@ -1061,6 +1057,17 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
           </Surface>
         </TabsContent>
       </Tabs>
+
+      <UnsavedChangesBar
+        visible={isDirty}
+        saving={busy === 'save'}
+        saveText="保存并即时生效"
+        discardText="放弃修改"
+        onSave={() => void saveConfig()}
+        onDiscard={() => {
+          if (savedConfig) setConfig(normalizeConfig(savedConfig))
+        }}
+      />
 
       <ConfirmDialog
         open={confirmReset}
