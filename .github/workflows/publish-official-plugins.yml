@@ -54,6 +54,12 @@ jobs:
       - name: Install web dependencies for plugin UI Vite builds
         run: cd web && pnpm install --frozen-lockfile
 
+      - name: Prepare Embedded Web Placeholder
+        run: |
+          mkdir -p web/dist/assets
+          [ -f web/dist/index.html ] || printf '<!doctype html><title>mp-neo-ci</title><script type="module" src="/assets/ci-placeholder.js"></script>\n' > web/dist/index.html
+          [ -f web/dist/assets/ci-placeholder.js ] || printf '// ci placeholder\n' > web/dist/assets/ci-placeholder.js
+
       - name: Build mp-neo CLI
         run: CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo && chmod +x /tmp/mp-neo
 
