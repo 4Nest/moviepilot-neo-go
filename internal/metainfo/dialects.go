@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -168,6 +169,21 @@ var (
 			`招募.*|(?:整理|个人|個人|自用|补档|補檔|合集|全集|转发|轉發)?(?:搬运|搬運|转载|轉載)(?:自.*)?|检索用[:：].*|檢索用[:：].*|Fin|END|OVA|OAD|OAV|TV|TV\s*Series|Animations?(?:\([^)]*\))?|Movies?|Anime|WEB-DL|WebRip|BDRip|HEVC|AVC|H\.?26[45]|x26[45]|MP4|MKV|GB|BIG5|CHS|CHT|SC|TC|简繁.*|簡繁.*|简体.*|簡體.*|繁体.*|繁體.*|简日.*|簡日.*|繁日.*|中日.*|中英.*|双语.*|雙語.*|内封.*|內封.*|外挂.*|外掛.*|粤语.*|粵語.*|国语.*|國語.*|无字幕|無字幕|TVB粤语|TVB粵語)[★☆\s]*$`,
 	)
 	reTrailingRSSSub = regexp.MustCompile(`\[([^\[\]]+)\](?:\[([^\[\]]*)\])?$`)
+	reDirBracketTag  = regexp.MustCompile(`[\[【]([^\[\]【】]{1,40})[\]】]`)
+	reDirNonGroupIDOrEp = regexp.MustCompile(`(?i)^(?:\d{1,4}(?:[-~]\d{1,4})?(?:v\d+)?|[Ee][Pp]?\d{1,4}(?:[-~]\d{1,4})?|[Ss]\d{1,2}(?:[Ee]\d{1,4})?|SP\d*|OVA\d*|OAD\d*|OAV\d*|v\d+|tmdb(?:id)?[-_=]\d+|imdb[-_=]tt\d+|douban[-_=]\d+|bgm[-_=]\d+|tvdb[-_=]\d+)$`)
+	reDirNonGroupToken  = regexp.MustCompile(
+		`(?i)^(?:[248]K|\d{3,4}[pi]|\d{3,4}x\d{3,4}|UHD|FHD|QHD|HD|SD|` +
+			`H\.?26[45]|x\.?26[45]|HEVC|AVC|AV1|VP9|VC-?1|MPEG-?[24]?|` +
+			`\d{1,2}bits?|Hi10P?|Ma10p|\d{2,3}fps|` +
+			`AAC\d*|FLAC|AC3|EAC3|DDP\d*|DD\+\d*|DD\d*|DTS|DTS-?HD|MA|HR|TrueHD|Atmos|LPCM|PCM|OPUS|ALAC|MP[234]|MKV|AVI|TS|ISO|` +
+			`HDR\d*|HDR10\+|HDR10P|Dolby|DoVi|DV|HLG|SDR|3D|HQ|` +
+			`WEB-?DL|WEB|DL|WEBRip|Blu-?Ray|BDRip|BDRemux|BD|BDMV|DVD|DVDRip|HDTV|UHDTV|HDRip|REMUX|SDTV|` +
+			`REPACK|PROPER|RERIP|UNCUT|UNRATED|EXTENDED|INTERNAL|COMPLETE|LIMITED|BATCH|FIN|END|TV|RAW|RAWS|` +
+			`ASS|SRT|PGS|SUP|SUB|SUBS|` +
+			`CHS|CHT|SC|TC|GB|BIG5|JPSC|JPTC|JPN|ENG|CN|JP|` +
+			`简中|繁中|简繁|简体|繁体|简日|繁日|中日|中英|双语|雙語|中字|内封|內封|外挂|外掛|国语|國語|粤语|粵語|` +
+			`合集|全集|完结|完結|连载|連載|特典|剧场版|劇場版|番外|无修|無修)$`,
+	)
 )
 
 // routeDialect 根据 LexTree 与路径/括号特征，将输入路由至四大正交命名方言之一。
@@ -269,16 +285,116 @@ func parseTitleWithDialectCfg(tree LexTree, raw string, cfg dialectParseCfg) dia
 		cfg.variantMatcher = defaultVariantMatcher
 	}
 	dialect := routeDialect(tree, raw)
+	var ev dialectEvidence
 	switch dialect {
 	case domain.DialectArchive:
-		return parseDialectDArchiveCfg(tree, raw, cfg)
+		ev = parseDialectDArchiveCfg(tree, raw, cfg)
 	case domain.DialectAnime:
-		return parseDialectBAnimeCfg(tree, raw, cfg)
+		ev = parseDialectBAnimeCfg(tree, raw, cfg)
 	case domain.DialectDomestic:
-		return parseDialectCDomesticCfg(tree, raw, cfg)
+		ev = parseDialectCDomesticCfg(tree, raw, cfg)
 	default:
-		return parseDialectASceneCfg(tree, raw, cfg)
+		ev = parseDialectASceneCfg(tree, raw, cfg)
 	}
+	// 目录字幕组兜底：仅在文件名未解析出组名时，从紧邻作品目录提取字幕组/压制组
+	if !cfg.skipHeavyMeta && ev.ResourceTeam == "" && len(tree.DirChain) > 0 {
+		if dirRes := dirReleaseGroupFallback(tree.DirChain, cfg.groupMatcher); dirRes.Team != "" {
+			ev.ResourceTeam = dirRes.Team
+			ev.ReleaseGroupSource = dirRes.Source
+		}
+	}
+	return ev
+}
+
+// dirReleaseGroupFallback 自底向上跳过结构目录后，从紧邻作品目录提取字幕组/压制组。
+func dirReleaseGroupFallback(dirChain []string, matcher *releaseGroupMatcher) ReleaseGroupResult {
+	for i := len(dirChain) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(dirChain[i])
+		if seg == "" {
+			continue
+		}
+		if strings.EqualFold(seg, "BDMV") || strings.EqualFold(seg, "STREAM") ||
+			strings.EqualFold(seg, "VIDEO_TS") || strings.EqualFold(seg, "CERTIFICATE") {
+			continue
+		}
+		if _, ok := parseSeasonDirFast(seg); ok {
+			continue
+		}
+
+		stripped := seg
+		if hasExplicitAnchorDelimiter(seg) {
+			stripped, _ = ExtractExplicitAnchor(seg)
+		}
+		stripped = strings.TrimSpace(stripped)
+		if stripped == "" {
+			return ReleaseGroupResult{}
+		}
+
+		brackets := reDirBracketTag.FindAllStringSubmatch(stripped, -1)
+
+		// 1. 优先复用已有组名匹配器（支持已知组、压制者@官组及 A&B 联合组）
+		if matcher != nil && (strings.ContainsAny(stripped, "-[@&【") || strings.Contains(stripped, "￡")) {
+			if res := matcher.Match(stripped); res.Team != "" {
+				inBracket := false
+				for _, m := range brackets {
+					if strings.Contains(m[1], res.Team) {
+						inBracket = true
+						break
+					}
+				}
+				atSuffix := (strings.HasSuffix(stripped, "-"+res.Team) || strings.HasSuffix(stripped, "-"+res.Source)) &&
+					(strings.Contains(stripped, ".") || containsPixFullCandidate(stripped) || containsYear4TokenFast(stripped))
+				if inBracket || atSuffix {
+					return res
+				}
+			}
+		}
+
+		// 2. 兜底扫描方括号内未知新组名，严格过滤资源/语言/年份/集数/显式锚点标签
+		for _, m := range brackets {
+			tag := strings.TrimSpace(m[1])
+			if isNonGroupDirBracketTag(tag) {
+				continue
+			}
+			return ReleaseGroupResult{Team: tag, Source: tag}
+		}
+
+		// 仅检查紧邻作品的第一层非结构目录，防止向上误抓分类或挂载目录
+		return ReleaseGroupResult{}
+	}
+	return ReleaseGroupResult{}
+}
+
+func isNonGroupDirBracketTag(tag string) bool {
+	if tag == "" || utf8.RuneCountInString(tag) > 24 {
+		return true
+	}
+	if reCRC32Hex.MatchString(tag) || reFileSize.MatchString(tag) || reDirNonGroupIDOrEp.MatchString(tag) {
+		return true
+	}
+	if reAnimePromoBracket.MatchString(tag) || isAnimeTechNode(tag) || isTJUPTRegionOrMetaBracket(tag) || isNonGroupChineseTail(tag) {
+		return true
+	}
+	parts := strings.FieldsFunc(tag, func(r rune) bool {
+		return r == '&' || r == '/' || r == '+' || r == '_' || r == ' ' || r == '.'
+	})
+	if len(parts) > 0 {
+		allNonGroup := true
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !reDirNonGroupToken.MatchString(p) && !reDirNonGroupIDOrEp.MatchString(p) {
+				allNonGroup = false
+				break
+			}
+		}
+		if allNonGroup {
+			return true
+		}
+	}
+	return false
 }
 
 // =========================================================================
