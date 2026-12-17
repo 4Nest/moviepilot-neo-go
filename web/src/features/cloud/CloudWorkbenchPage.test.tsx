@@ -717,4 +717,59 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       )
     })
   })
+
+  it('Issue #37: 115 分享转存自动读取默认 115 目录并提交 target_path，按钮改名为「转存到 115」且支持未选目录拦截', async () => {
+    window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
+    mockDefaultCloudApis()
+    const origGet = vi.mocked(api.get).getMockImplementation()
+    vi.mocked(api.get).mockImplementation((async (endpoint: string, params?: any) => {
+      if (endpoint === 'system/setting/Directories') {
+        return {
+          data: {
+            value: [{ name: '115 待整理', storage: 'u115', download_path: '/云下载/转存' }],
+          },
+        }
+      }
+      return origGet ? origGet(endpoint, params) : { data: {} }
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/share/tree') {
+        return {
+          success: true,
+          nodes: [{ file_id: 'f101', name: 'Dune.2021.mkv', is_dir: false, size: 1024 }],
+        }
+      }
+      if (endpoint === 'cloud/share/transfer') {
+        return {
+          success: true,
+          message: '已转存 1 项到 115：/云下载/转存',
+          data: { target_cid: '778899', target_path: '/云下载/转存', count: 1 },
+        }
+      }
+      return { success: true }
+    }) as any)
+
+    renderCloud('/cloud')
+    const urlInput = await screen.findByLabelText('115 分享链接')
+    fireEvent.change(urlInput, { target: { value: 'https://115cdn.com/s/sw3abc123?password=9x8y' } })
+    fireEvent.click(screen.getByRole('button', { name: '解析目录' }))
+
+    expect(await screen.findByText('Dune.2021.mkv')).toBeTruthy()
+    expect(await screen.findByText('/云下载/转存')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '转存并整理' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '转存到 115' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'cloud/share/transfer',
+        expect.objectContaining({
+          share_url: 'https://115cdn.com/s/sw3abc123?password=9x8y',
+          file_ids: ['f101'],
+          target_path: '/云下载/转存',
+        }),
+      )
+    })
+    expect(await screen.findByRole('button', { name: '前往文件管理整理' })).toBeTruthy()
+  })
 })

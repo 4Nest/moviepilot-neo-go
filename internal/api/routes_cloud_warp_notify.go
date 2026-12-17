@@ -5,11 +5,13 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -567,6 +569,56 @@ func (s *Server) handleCloudShareTree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "nodes": nodes, "data": nodes})
 }
 
+func (s *Server) defaultCloud115ShareTargetPath(ctx context.Context) string {
+	if s == nil || s.deps.DB == nil {
+		return ""
+	}
+	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		if b, merr := json.Marshal(raw); merr == nil {
+			_ = json.Unmarshal(b, &arr)
+		}
+	}
+	var fallbackLibrary string
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		dlStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "storage", "download_storage")))
+		if dlStorage == "u115" || dlStorage == "115" {
+			if p := normalizeCloudShareTargetPath(firstNonEmptyMapStr(m, "download_path", "dir_src_path")); p != "" && p != "/" {
+				return p
+			}
+		}
+		if fallbackLibrary == "" {
+			libStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "library_storage", "dir_dest_storage")))
+			if libStorage == "u115" || libStorage == "115" {
+				if p := normalizeCloudShareTargetPath(firstNonEmptyMapStr(m, "library_path", "dir_dest_path")); p != "" && p != "/" {
+					fallbackLibrary = p
+				}
+			}
+		}
+	}
+	return fallbackLibrary
+}
+
+func normalizeCloudShareTargetPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	return path.Clean(slashed)
+}
+
 func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Cloud115 == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
@@ -579,6 +631,7 @@ func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request
 		ReceiveCode string   `json:"receive_code"`
 		FileIDs     []string `json:"file_ids"`
 		TargetCID   string   `json:"target_cid"`
+		TargetPath  string   `json:"target_path"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "分享转存参数无效")
@@ -601,11 +654,71 @@ func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少有效分享码或分享链接"})
 		return
 	}
-	if err := s.deps.Cloud115.ReceiveShareFiles(r.Context(), sc, rc, req.FileIDs, req.TargetCID); err != nil {
+
+	fileIDs := make([]string, 0, len(req.FileIDs))
+	for _, fid := range req.FileIDs {
+		if clean := strings.TrimSpace(fid); clean != "" {
+			fileIDs = append(fileIDs, clean)
+		}
+	}
+	if len(fileIDs) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请先勾选至少一个要转存的文件或目录"})
+		return
+	}
+
+	targetCID := strings.TrimSpace(req.TargetCID)
+	rawTargetPath := strings.TrimSpace(req.TargetPath)
+	resolvedPath := ""
+	if targetCID == "0" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持直接转存到 115 根目录，请选择子目录"})
+		return
+	}
+	if targetCID == "" {
+		if rawTargetPath == "" {
+			rawTargetPath = s.defaultCloud115ShareTargetPath(r.Context())
+		}
+		if rawTargetPath == "" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请先选择转存目标目录"})
+			return
+		}
+		if domain.HasDotDotSegment(rawTargetPath) {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标目录路径非法"})
+			return
+		}
+		resolvedPath = normalizeCloudShareTargetPath(rawTargetPath)
+		if resolvedPath == "" || resolvedPath == "/" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持直接转存到 115 根目录，请选择子目录"})
+			return
+		}
+		folder, err := s.deps.Cloud115.EnsureFolder(r.Context(), resolvedPath)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "定位或创建 115 目标目录失败: " + err.Error()})
+			return
+		}
+		if folder == nil || strings.TrimSpace(folder.FileID) == "" || strings.TrimSpace(folder.FileID) == "0" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "无法解析 115 目标目录，请重新选择子目录"})
+			return
+		}
+		targetCID = strings.TrimSpace(folder.FileID)
+	}
+
+	if err := s.deps.Cloud115.ReceiveShareFiles(r.Context(), sc, rc, fileIDs, targetCID); err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "分享文件转存成功"})
+	msg := fmt.Sprintf("已转存 %d 项到 115 网盘", len(fileIDs))
+	if resolvedPath != "" {
+		msg = fmt.Sprintf("已转存 %d 项到 115：%s", len(fileIDs), resolvedPath)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"target_cid":  targetCID,
+			"target_path": resolvedPath,
+			"count":       len(fileIDs),
+		},
+	})
 }
 
 func (s *Server) handleCloudShareMount(w http.ResponseWriter, r *http.Request) {
