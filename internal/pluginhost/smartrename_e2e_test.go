@@ -140,4 +140,37 @@ func TestSmartRenameRealSubprocessHookE2E(t *testing.T) {
 	if gotAnime != wantAnime {
 		t.Fatalf("日番分类模板 E2E 路径不符合预期:\n got: %s\nwant: %s", gotAnime, wantAnime)
 	}
+
+	// 4. 验证真实生产环境复杂 Jinja2 模板（{% set %} / 三元 if/else / [list]|select|join / customization @ / TrueHD Atmos）跨 UDS 完整生效
+	complexMovieTpl := `{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}{% set aud = audioCodec | replace('DDP ', 'DDP') | replace('TrueHD ', 'TrueHD') | replace('DTS-HD MA ', 'DTS-HD.MA') if audioCodec else '' %}{% if videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization or releaseGroup %} - {% if videoFormat %}[{{videoFormat}}]{% if webSource or resourceType or videoCodec or videoBit or effect or aud or customization %} {% endif %}{% endif %}{{ [webSource, resourceType, videoCodec, videoBit, effect, aud, customization] | select | join('.') | replace(' ', '.') }}{% if releaseGroup %}{% if videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization %}-{% endif %}{{releaseGroup}}{% endif %}{% endif %}{{fileExt}}`
+	complexCtx := map[string]any{
+		"title":         "沙丘2",
+		"year":          "2024",
+		"tmdbid":        "693134",
+		"videoFormat":   "2160p",
+		"resourceType":  "BluRay REMUX",
+		"videoCodec":    "H265",
+		"videoBit":      "10bit",
+		"effect":        "HDR DV",
+		"audioCodec":    "TrueHD Atmos 7.1",
+		"customization": "HQ.中字",
+		"releaseGroup":  "WiKi",
+		"fileExt":       ".mkv",
+		"category":      "欧美电影",
+	}
+	baseComplex, err := metainfo.RenderRenamePath(complexMovieTpl, complexCtx, "")
+	if err != nil {
+		t.Fatalf("复杂 Jinja2 初始渲染失败: %v", err)
+	}
+	gotComplex := metainfo.ApplyTransferRenameHook(ctx, mgr, complexMovieTpl, complexCtx, &domain.MediaInfo{
+		Title:    "沙丘2",
+		Year:     "2024",
+		TMDBID:   693134,
+		Category: "欧美电影",
+		Type:     domain.MediaTypeMovie,
+	}, baseComplex, "")
+	wantComplex := "沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) {tmdb-693134} - [2160p] REMUX.x265.10bit.DoVi.HDR.TrueHD.7.1.HQ@中字-WiKi.mkv"
+	if gotComplex != wantComplex {
+		t.Fatalf("复杂 Jinja2 电影 SmartRename E2E 路径不符合预期:\n got: %s\nwant: %s", gotComplex, wantComplex)
+	}
 }

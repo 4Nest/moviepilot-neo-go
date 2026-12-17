@@ -349,3 +349,86 @@ func TestSmartRenameBugReportSR001ToSR005(t *testing.T) {
 		t.Fatalf("SR-005: 仅提供 render_str 的纯替换试跑应正常工作，实际=%s", string(renderOnly.Body))
 	}
 }
+
+func TestSmartRenameEngine_ComplexMoviePilotJinja2Templates(t *testing.T) {
+	// 真实生产环境 MoviePilot 电影 / 剧集复杂 Jinja2 模板：含 {% set %}、三元 if/else、[list]|select|join|replace、~、(season|string).zfill(2)、.isdigit()
+	movieTpl := `{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}{% set aud = audioCodec | replace('DDP ', 'DDP') | replace('TrueHD ', 'TrueHD') | replace('DTS-HD MA ', 'DTS-HD.MA') if audioCodec else '' %}{% if videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization or releaseGroup %} - {% if videoFormat %}[{{videoFormat}}]{% if webSource or resourceType or videoCodec or videoBit or effect or aud or customization %} {% endif %}{% endif %}{{ [webSource, resourceType, videoCodec, videoBit, effect, aud, customization] | select | join('.') | replace(' ', '.') }}{% if releaseGroup %}{% if videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization %}-{% endif %}{{releaseGroup}}{% endif %}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}`
+
+	tvTpl := `{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% set aud = audioCodec | replace('DDP ', 'DDP') | replace('AAC ', 'AAC') if audioCodec else '' %}{% if variant or videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization or releaseGroup %} - {% if variant %}{{ ('[' ~ variant ~ ']') if (variant|string).isdigit() else variant }}{% if videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization %} {% endif %}{% endif %}{% if videoFormat %}[{{videoFormat}}]{% if webSource or resourceType or videoCodec or videoBit or effect or aud or customization %} {% endif %}{% endif %}{{ [webSource, resourceType, videoCodec, videoBit, effect, aud, customization] | select | join('.') | replace(' ', '.') }}{% if releaseGroup %}{% if variant or videoFormat or webSource or resourceType or videoCodec or videoBit or effect or aud or customization %}-{% endif %}{{releaseGroup}}{% endif %}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}`
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	// 同时验证自定义模板分组也能合法编译并执行复杂 Jinja2 模板
+	cfg.TemplateGroups = "欧美剧:" + tvTpl
+	rules, err := CompileConfig(cfg)
+	if err != nil {
+		t.Fatalf("复杂 Jinja2 模板组编译失败: %v", err)
+	}
+
+	// 1. 电影模板：字段分隔符 + customization @ + videoCodec/videoBit 去重 + 正则词替换，且零 Warning
+	movieDict := map[string]any{
+		"title":         "沙丘2",
+		"year":          "2024",
+		"tmdbid":        "693134",
+		"videoFormat":   "2160p",
+		"resourceType":  "BluRay REMUX",
+		"videoCodec":    "H265 10bit",
+		"videoBit":      "10bit",
+		"effect":        "HDR DV",
+		"audioCodec":    "TrueHD Atmos 7.1",
+		"customization": "HQ.中字",
+		"releaseGroup":  "WiKi",
+		"fileExt":       ".mkv",
+	}
+	baseMovie, err := RenderRenameTemplate(movieTpl, movieDict)
+	if err != nil {
+		t.Fatalf("复杂电影初始模板渲染失败: %v", err)
+	}
+	trMovie := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: movieTpl,
+		RenameDict:     movieDict,
+		RenderStr:      baseMovie,
+		Category:       "欧美电影",
+		TMDBID:         693134,
+	})
+	if trMovie.Warning != "" {
+		t.Fatalf("复杂电影模板重渲不应产生任何告警，实际 Warning=%q", trMovie.Warning)
+	}
+	wantMovie := "沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) {tmdb-693134} - [2160p] REMUX.x265.10bit.DoVi.HDR.TrueHD.7.1.HQ@中字-WiKi.mkv"
+	if !trMovie.Updated || trMovie.FinalStr != wantMovie {
+		t.Fatalf("复杂电影模板重渲结果不符:\n got: %s\nwant: %s\ntrace=%+v", trMovie.FinalStr, wantMovie, trMovie)
+	}
+
+	// 2. 剧集模板分组：验证 JSON float64 season=2 -> Season 02、数字 variant -> [2026]、NF -> Netflix、customization @
+	tvDict := map[string]any{
+		"title":          "双城之战",
+		"year":           "2021",
+		"tmdbid":         float64(94605),
+		"season":         float64(2),
+		"season_episode": "S02E05",
+		"variant":        "2026",
+		"videoFormat":    "2160p",
+		"webSource":      "NF",
+		"resourceType":   "WEB-DL",
+		"videoCodec":     "H264",
+		"effect":         "DV",
+		"audioCodec":     "DDP 5.1 Atmos",
+		"customization":  "中字.特效字幕",
+		"releaseGroup":   "ADWeb",
+		"fileExt":        ".mkv",
+	}
+	trTV := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: "{{title}}/{{title}}{{fileExt}}",
+		RenameDict:     tvDict,
+		RenderStr:      "双城之战/双城之战.mkv",
+		Category:       "欧美剧",
+		TMDBID:         94605,
+	})
+	if trTV.Warning != "" {
+		t.Fatalf("复杂剧集模板重渲不应产生任何告警，实际 Warning=%q", trTV.Warning)
+	}
+	wantTV := "双城之战 (2021) {tmdb-94605}/Season 02/双城之战 - S02E05 - [2026] [2160p] Netflix.WEB-DL.x264.DoVi.DDP.5.1.中字@特效字幕-ADWeb.mkv"
+	if !trTV.Updated || trTV.TemplateMatchedBy != "category:欧美剧" || trTV.FinalStr != wantTV {
+		t.Fatalf("复杂剧集模板分组结果不符:\n got: %s\nwant: %s\ntrace=%+v", trTV.FinalStr, wantTV, trTV)
+	}
+}

@@ -241,6 +241,7 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 	// 3. 决策候选串：字段改写 -> 模板覆盖 -> 沿用链上基础串
 	candidate := baseStr
 	if (len(changedFields) > 0 || templateOverride) && tplStr != "" {
+		dedupeVideoCodecBit(tplStr, dictCopy)
 		rendered, err := RenderRenameTemplate(tplStr, dictCopy)
 		if err != nil || strings.TrimSpace(rendered) == "" {
 			if err != nil {
@@ -341,4 +342,16 @@ func applyCustomizationSeparator(raw, sep string) string {
 		return raw
 	}
 	return strings.Join(parts, sep)
+}
+
+// dedupeVideoCodecBit 与宿主 internal/metainfo 保持一致：模板同时引用 videoCodec 与 videoBit 且前者已含位深时去重。
+func dedupeVideoCodecBit(tpl string, ctx map[string]any) {
+	if !strings.Contains(tpl, "videoBit") {
+		return
+	}
+	codec, _ := ctx["videoCodec"].(string)
+	bit, _ := ctx["videoBit"].(string)
+	if codec != "" && bit != "" && strings.Contains(strings.ToLower(codec), strings.ToLower(bit)) {
+		ctx["videoBit"] = ""
+	}
 }

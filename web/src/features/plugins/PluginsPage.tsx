@@ -393,7 +393,7 @@ export default function PluginsPage() {
           />
         </div>
       ) : (
-        <ProgressiveGrid minItemWidth={310} gap={14}>
+        <ProgressiveGrid minItemWidth={340} gap={14}>
           {filteredPlugins.map(plugin => {
             const health = getPluginHealthMeta(plugin)
             const detailPath = `/plugins/${encodeURIComponent(plugin.id)}`
@@ -411,17 +411,20 @@ export default function PluginsPage() {
                 )}
               >
                 {/* 头部：图标 + 名称/版本/信任徽章 + 启停开关 & 更多 */}
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
                     <PluginIcon
                       id={plugin.id}
                       name={displayName}
                       icon={plugin.icon}
                       assetsVersion={plugin.assets_version || plugin.version}
                     />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-nowrap">
-                        <h2 className="text-sm font-semibold text-[var(--fg-primary)] min-w-0 truncate leading-snug">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <h2
+                          title={displayName}
+                          className="text-sm font-semibold text-[var(--fg-primary)] min-w-0 truncate leading-snug"
+                        >
                           {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
                           <Link
                             to={detailPath}
@@ -435,15 +438,17 @@ export default function PluginsPage() {
                             v{plugin.version}
                           </span>
                         )}
-                        <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
-                        <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
-                        <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] min-w-0">
+                        <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
+                        <span className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
+                          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
+                          <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
+                        </span>
                         {plugin.author && (
                           <>
-                            <span className="text-[var(--border-strong)]">·</span>
-                            <span className="inline-flex items-center gap-1 text-[var(--fg-muted)] truncate">
+                            <span className="text-[var(--border-strong)] shrink-0">·</span>
+                            <span className="inline-flex items-center gap-1 text-[var(--fg-muted)] min-w-0 truncate">
                               <User className="h-3 w-3 shrink-0" />
                               <span className="truncate">{plugin.author}</span>
                             </span>

@@ -876,7 +876,12 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
 
       renderWithProviders(<PluginsPage />)
 
-      expect(await screen.findByText('运行中 · 业务停用')).toBeInTheDocument()
+      const statusText = await screen.findByText('运行中 · 业务停用')
+      expect(statusText).toBeInTheDocument()
+      expect(statusText.parentElement?.className).toContain('whitespace-nowrap')
+      expect(statusText.parentElement?.className).toContain('shrink-0')
+      const heading = screen.getByRole('heading', { name: '超长插件名称榜单自动订阅助手正式版' })
+      expect(heading).toHaveAttribute('title', '超长插件名称榜单自动订阅助手正式版')
       const toggle = screen.getByRole('switch', { name: /切换 .* 启用状态/ })
       expect(toggle).toHaveAttribute('aria-checked', 'true')
 
