@@ -56,6 +56,9 @@ html.dark {
   --accent-fg: #FFFFFF;
   /* 紫色文本提示色（在深色表面保持 ≥5.5:1 可读性，区别于纯实底按钮用的深紫） */
   --accent-text: #A78BFA;
+  /* 文本选区高辨识色：深色表面需足够饱和度以清晰区分输入框与正文中的选中范围 */
+  --selection-bg: color-mix(in srgb, var(--accent-primary) 42%, transparent);
+  --selection-fg: #FFFFFF;
 
   --surface-recessed: #14161b;
   --tile-bg: #1c1f26;
@@ -191,6 +194,8 @@ html.light {
   --accent-soft: color-mix(in srgb, var(--accent-primary) 11%, transparent);
   --accent-fg: #FFFFFF;
   --accent-text: #5B47C2;
+  --selection-bg: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+  --selection-fg: var(--fg-primary);
 
   --surface-recessed: rgba(15, 23, 42, 0.035);
   --tile-bg: rgba(15, 23, 42, 0.035);
@@ -692,8 +697,8 @@ html.light {
   }
 
   ::selection {
-    background-color: var(--accent-soft);
-    color: var(--fg-primary);
+    background-color: var(--selection-bg);
+    color: var(--selection-fg);
   }
 
   a {

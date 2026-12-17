@@ -283,7 +283,8 @@
 }
 
 .words-textarea::selection {
-  background: color-mix(in srgb, var(--accent-primary) 30%, transparent);
+  background: var(--selection-bg);
+  color: transparent;
 }
 
 .words-textarea::placeholder {
