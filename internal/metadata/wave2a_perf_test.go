@@ -840,6 +840,8 @@ func TestAggregator_RegisterCachesAggregateClearAndClose(t *testing.T) {
 	agg.recogCache.set("rk1", &ScrapeResult{Media: &domain.MediaInfo{Title: "Frieren"}}, time.Hour)
 	_, _ = agg.recogCache.get("rk1")
 	agg.detailCache.set("dk1", &ScrapeResult{Media: &domain.MediaInfo{Title: "Frieren"}}, time.Hour)
+	agg.discoverCache.set("disc1", []DiscoverItem{{Title: "D"}}, time.Hour)
+	_, _ = agg.discoverCache.get("disc1")
 	tmdbCli.detailCache.set("td1", &TMDBDetailResult{}, time.Hour)
 	tmdbCli.searchCache.set("ts1", []DiscoverItem{{Title: "A"}}, time.Hour)
 	_, _ = tmdbCli.detailCache.get("td1")
@@ -851,8 +853,11 @@ func TestAggregator_RegisterCachesAggregateClearAndClose(t *testing.T) {
 	for _, b := range snap {
 		byName[b.Name] = b
 	}
-	if len(byName) != 5 {
-		t.Fatalf("期望注册 5 个 metadata 分区，实际=%d (%+v)", len(byName), snap)
+	if len(byName) != 6 {
+		t.Fatalf("期望注册 6 个 metadata 分区，实际=%d (%+v)", len(byName), snap)
+	}
+	if byName["metadata:discover"].Size != 1 || byName["metadata:discover"].Hits < 1 {
+		t.Fatalf("metadata:discover 统计异常: %+v", byName["metadata:discover"])
 	}
 	if byName["metadata:tmdb"].Size != 2 || byName["metadata:tmdb"].Hits < 1 {
 		t.Fatalf("metadata:tmdb 聚合统计异常: %+v", byName["metadata:tmdb"])
@@ -869,10 +874,13 @@ func TestAggregator_RegisterCachesAggregateClearAndClose(t *testing.T) {
 		t.Fatalf("清理 metadata:tmdb 不应误删豆瓣缓存")
 	}
 
-	// ClearRecognizeCache 应联动清理 streaming.itemCache
+	// ClearRecognizeCache 应联动清理 streaming.itemCache 与 discoverCache
 	agg.ClearRecognizeCache()
 	if _, hit := agg.streaming.itemCache.get("st1"); hit {
 		t.Fatalf("ClearRecognizeCache 应一并清空 streaming.itemCache")
+	}
+	if _, hit := agg.discoverCache.get("disc1"); hit {
+		t.Fatalf("ClearRecognizeCache 应一并清空 discoverCache")
 	}
 
 	unreg()
@@ -881,4 +889,118 @@ func TestAggregator_RegisterCachesAggregateClearAndClose(t *testing.T) {
 	}
 	// Close 应幂等安全
 	agg.Close()
+}
+
+func TestAggregator_DiscoverCacheAndSingleflight(t *testing.T) {
+	var hits atomic.Int32
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/trending/") {
+			hits.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[{"id":101,"title":"Dune","media_type":"movie","release_date":"2024-03-01"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tmdbSrv.Close()
+
+	tmdbCli := NewTMDBClient(TMDBConfig{
+		APIKeyOrToken: "0123456789abcdef0123456789abcdef",
+		BaseURL:       tmdbSrv.URL,
+		HTTPClient:    tmdbSrv.Client(),
+	})
+	agg := NewAggregator(AggregatorConfig{TMDB: tmdbCli})
+	defer agg.Close()
+
+	req := DiscoverRequest{
+		Sources:   []string{SourceTMDB},
+		Category:  "trending",
+		MediaType: domain.MediaTypeMovie,
+		Page:      1,
+		Limit:     10,
+	}
+
+	const concurrency = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items, err := agg.Recommend(context.Background(), req)
+			if err != nil || len(items) != 1 || items[0].TMDBID != 101 {
+				errs <- fmt.Errorf("unexpected items=%+v err=%v", items, err)
+			}
+		}()
+	}
+	<-entered
+	// 确定性等待全部并发方均进入 singleflight 队列后再放行上游
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		agg.discoverSF.mu.Lock()
+		waiters := 0
+		for _, c := range agg.discoverSF.calls {
+			waiters += c.waiters
+		}
+		agg.discoverSF.mu.Unlock()
+		if waiters >= concurrency {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("期望 6 路并发 Recommend 经 singleflight 合并为 1 次上游请求，实际=%d", hits.Load())
+	}
+
+	// 二次请求应直接命中 discoverCache，不增加上游调用
+	items, err := agg.Recommend(context.Background(), req)
+	if err != nil || len(items) != 1 || hits.Load() != 1 {
+		t.Fatalf("二次 Recommend 应命中 discoverCache: len=%d hits=%d err=%v", len(items), hits.Load(), err)
+	}
+
+	// ClearDiscoverCache 后应重新触发上游请求
+	agg.ClearDiscoverCache()
+	items2, err := agg.Recommend(context.Background(), req)
+	if err != nil || len(items2) != 1 || hits.Load() != 2 {
+		t.Fatalf("ClearDiscoverCache 后应重新回源: len=%d hits=%d err=%v", len(items2), hits.Load(), err)
+	}
+
+	// 验证流媒体 12 个细分筛选字段全部参与 buildDiscoverCacheKey 区分，避免跨频道/跨筛选撞缓存
+	baseReq := DiscoverRequest{Sources: []string{SourceBilibili}, Page: 1, Limit: 20}
+	baseKey := buildDiscoverCacheKey(baseReq, false, "zh-CN")
+	variants := []DiscoverRequest{
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, Channel: "2"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, Area: "japan"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, Kind: "tv"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, YearRaw: "2024"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, StyleID: "10010"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, SeasonVersion: "1"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, SpokenLanguage: "2"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, SeasonStatus: "4"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, IsFinish: "1"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, Copyright: "3"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, PayType: "vip"},
+		{Sources: []string{SourceBilibili}, Page: 1, Limit: 20, ExcludeShortDrama: true},
+	}
+	seenKeys := map[string]bool{baseKey: true}
+	for i, v := range variants {
+		k := buildDiscoverCacheKey(v, false, "zh-CN")
+		if seenKeys[k] {
+			t.Fatalf("流媒体筛选变体 #%d 与基础或其他变体缓存键碰撞: %s", i, k)
+		}
+		seenKeys[k] = true
+	}
 }

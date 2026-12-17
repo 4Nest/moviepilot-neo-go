@@ -88,6 +88,7 @@ func (a *Aggregator) ClearRecognizeCache() {
 	if a.detailCache != nil {
 		a.detailCache.clear()
 	}
+	a.ClearDiscoverCache()
 	if a.tmdb != nil {
 		a.tmdb.ClearCache()
 	}
@@ -116,6 +117,20 @@ func (a *Aggregator) RegisterCaches(reg *cache.Registry) func() {
 	}
 	if a.detailCache != nil {
 		add(a.detailCache.asBucket("metadata:detail", "聚合详情缓存"))
+	}
+	if a.discoverCache != nil {
+		if rawBucket := a.discoverCache.asBucket("metadata:discover", "探索与推荐榜单缓存"); rawBucket != nil {
+			add(&cache.FuncBucket{
+				BucketName:  "metadata:discover",
+				BucketLabel: "探索与推荐榜单缓存",
+				StatsFn:     rawBucket.BucketStats,
+				ClearFn: func() int {
+					before := rawBucket.BucketStats().Size
+					a.ClearDiscoverCache()
+					return before
+				},
+			})
+		}
 	}
 	if a.tmdb != nil {
 		add(aggregateCountBucket(
@@ -156,6 +171,9 @@ func (a *Aggregator) Close() {
 	}
 	if a.detailCache != nil {
 		a.detailCache.close()
+	}
+	if a.discoverCache != nil {
+		a.discoverCache.close()
 	}
 	if a.tmdb != nil {
 		a.tmdb.Close()

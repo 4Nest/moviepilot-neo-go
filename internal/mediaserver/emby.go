@@ -51,12 +51,15 @@ func newEmbyJellyfinClient(cfg ServerConfig, prefix string) *EmbyJellyfinClient 
 	if prefix != "" && len(baseURL) >= len(prefix) && strings.EqualFold(baseURL[len(baseURL)-len(prefix):], prefix) {
 		baseURL = strings.TrimRight(baseURL[:len(baseURL)-len(prefix)], "/")
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 16
 	return &EmbyJellyfinClient{
 		cfg:       cfg,
 		baseURL:   baseURL,
 		apiPrefix: prefix,
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: tr,
 		},
 	}
 }

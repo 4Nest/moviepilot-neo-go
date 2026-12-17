@@ -305,13 +305,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	bangumiCli := metadata.NewBangumiClient(metadata.BangumiConfig{})
 	anilistCli := metadata.NewAniListClient(metadata.AniListConfig{})
 	var metaReloadMu sync.Mutex
+	var metaAgg *metadata.Aggregator
 	reloadMetadataLocked := func(c context.Context) {
 		metaReloadMu.Lock()
 		defer metaReloadMu.Unlock()
 		applyMetadataHTTPAndDomainConfig(c, cfgMgr, database, tmdbCli, tvdbCli, doubanCli, bangumiCli, anilistCli)
+		if metaAgg != nil {
+			metaAgg.ClearDiscoverCache()
+		}
 	}
 	reloadMetadataLocked(ctx)
-	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{
+	metaAgg = metadata.NewAggregator(metadata.AggregatorConfig{
 		TMDB:    tmdbCli,
 		TVDB:    tvdbCli,
 		Douban:  doubanCli,
@@ -831,14 +835,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if cloudClient != nil {
 		transferLog := logMgr.Logger(domain.ScopeTransfer)
 		cloudClient.SetOnTransferGuardRecovered(func(reason string) {
-			if ctx.Err() != nil {
-				return
-			}
 			if transferLog != nil {
-				transferLog.InfoContext(ctx, "115 风控冷却已结束，自动触发下载文件整理以重整受阻任务",
+				transferLog.Info("115 风控冷却已结束，自动触发下载文件整理以重整受阻任务",
 					"reason", reason, "job_id", scheduler.JobTransfer)
 			}
-			_ = sched.RunNow(ctx, scheduler.JobTransfer)
+			// 交由调度器 TriggerAsync 纳入 baseCtx 与 inFlightWG，保证停机 Step 2 确定性排空且自动防重入合并
+			_ = sched.TriggerAsync(scheduler.JobTransfer)
 		})
 	}
 
@@ -1008,7 +1010,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	if bus != nil {
 		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventMediaServerRefresh, func(_ context.Context, _ domain.Event) {
-			msSnapshotSyncer.TriggerAsync(4 * time.Second)
+			// 入库高峰期合并全库快照拉取：至少防抖 5s 且距上次全库同步完成至少间隔 60s，避免连续多集入库反复全量拖垮媒体服
+			msSnapshotSyncer.TriggerAsyncThrottled(5*time.Second, 60*time.Second)
 		}))
 	}
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
@@ -3934,9 +3937,74 @@ func (g *workflowSearchGateway) SearchByMedia(ctx context.Context, media domain.
 
 type workflowRSSGateway struct {
 	database *db.DB
+
+	trMu       sync.Mutex
+	directTr   *http.Transport
+	envProxyTr *http.Transport
+	proxyTr    *http.Transport
+	proxyTrKey string
 }
 
 var _ workflow.RSSGateway = (*workflowRSSGateway)(nil)
+
+func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *http.Transport {
+	proxyStr := ""
+	if useProxy {
+		proxyStr = strings.TrimSpace(resolveProxyHostFromDB(ctx, g.database))
+	}
+	g.trMu.Lock()
+	defer g.trMu.Unlock()
+
+	if !useProxy {
+		if g.directTr == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = nil
+			tr.MaxIdleConnsPerHost = 16
+			g.directTr = tr
+		}
+		return g.directTr
+	}
+	if proxyStr == "" {
+		if ctx.Err() == nil && g.proxyTr != nil {
+			g.proxyTr.CloseIdleConnections()
+			g.proxyTr = nil
+			g.proxyTrKey = ""
+		}
+		if g.envProxyTr == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = http.ProxyFromEnvironment
+			tr.MaxIdleConnsPerHost = 16
+			g.envProxyTr = tr
+		}
+		return g.envProxyTr
+	}
+	cand := proxyStr
+	if !strings.Contains(cand, "://") {
+		cand = "http://" + cand
+	}
+	if g.proxyTr != nil && g.proxyTrKey == cand {
+		return g.proxyTr
+	}
+	pu, err := url.Parse(cand)
+	if err != nil || pu.Host == "" {
+		if g.envProxyTr == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = http.ProxyFromEnvironment
+			tr.MaxIdleConnsPerHost = 16
+			g.envProxyTr = tr
+		}
+		return g.envProxyTr
+	}
+	if g.proxyTr != nil {
+		g.proxyTr.CloseIdleConnections()
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(pu)
+	tr.MaxIdleConnsPerHost = 16
+	g.proxyTr = tr
+	g.proxyTrKey = cand
+	return tr
+}
 
 func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSRequest) ([]workflow.RSSItem, error) {
 	rssURL := strings.TrimSpace(req.URL)
@@ -3947,24 +4015,7 @@ func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSReque
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if req.Proxy {
-		proxyStr := resolveProxyHostFromDB(ctx, g.database)
-		if proxyStr != "" {
-			cand := proxyStr
-			if !strings.Contains(cand, "://") {
-				cand = "http://" + cand
-			}
-			if pu, err := url.Parse(cand); err == nil && pu.Host != "" {
-				tr.Proxy = http.ProxyURL(pu)
-			}
-		} else {
-			tr.Proxy = http.ProxyFromEnvironment
-		}
-	} else {
-		tr.Proxy = nil
-	}
-	cli := &http.Client{Timeout: timeout, Transport: tr}
+	cli := &http.Client{Timeout: timeout, Transport: g.transportFor(ctx, req.Proxy)}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rssURL, nil)
 	if err != nil {
 		return nil, err
@@ -5187,15 +5238,19 @@ type mediaServerSnapshotSyncer struct {
 	database *db.DB
 	logger   *slog.Logger
 
-	mu      sync.Mutex
-	timer   *time.Timer
-	running bool
-	pending bool
-	closed  bool
-	stopCtx  context.Context
-	stopFn   context.CancelFunc
-	onSynced func()
-	wg       sync.WaitGroup
+	mu             sync.Mutex
+	timer          *time.Timer
+	timerGen       uint64
+	running        bool
+	pending        bool
+	pendingDelay   time.Duration
+	pendingMinWait time.Duration
+	lastFinishedAt time.Time
+	closed         bool
+	stopCtx        context.Context
+	stopFn         context.CancelFunc
+	onSynced       func()
+	wg             sync.WaitGroup
 }
 
 func (s *mediaServerSnapshotSyncer) SetOnSynced(fn func()) {
@@ -5219,6 +5274,41 @@ func newMediaServerSnapshotSyncer(msMgr *mediaserver.Manager, database *db.DB, l
 }
 
 func (s *mediaServerSnapshotSyncer) TriggerAsync(delay time.Duration) {
+	s.TriggerAsyncThrottled(delay, 0)
+}
+
+func (s *mediaServerSnapshotSyncer) armTimerLocked(wait time.Duration) {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = time.AfterFunc(wait, func() {
+		s.fireTimer(gen)
+	})
+}
+
+func (s *mediaServerSnapshotSyncer) fireTimer(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || gen != s.timerGen {
+		return
+	}
+	s.timer = nil
+	if s.running {
+		s.pending = true
+		s.pendingDelay = 0
+		s.pendingMinWait = 0
+		return
+	}
+	s.running = true
+	s.wg.Add(1)
+	go s.runWorker()
+}
+
+// TriggerAsyncThrottled 在防抖 delay 基础上叠加最小冷却间隔 minInterval，
+// 防止多集连续入库触发背靠背全量媒体库同步；更紧急的立即触发（minInterval=0）优先级高于后台节流等待。
+func (s *mediaServerSnapshotSyncer) TriggerAsyncThrottled(delay, minInterval time.Duration) {
 	if s == nil || s.msMgr == nil || s.database == nil {
 		return
 	}
@@ -5227,23 +5317,36 @@ func (s *mediaServerSnapshotSyncer) TriggerAsync(delay time.Duration) {
 	if s.closed {
 		return
 	}
-	if delay > 0 {
-		if s.timer != nil {
-			s.timer.Stop()
+	if s.running {
+		if !s.pending {
+			s.pending = true
+			s.pendingDelay = delay
+			s.pendingMinWait = minInterval
+		} else {
+			if minInterval < s.pendingMinWait {
+				s.pendingMinWait = minInterval
+			}
+			if delay < s.pendingDelay {
+				s.pendingDelay = delay
+			}
 		}
-		s.timer = time.AfterFunc(delay, func() {
-			s.TriggerAsync(0)
-		})
+		return
+	}
+	effDelay := delay
+	if minInterval > 0 && !s.lastFinishedAt.IsZero() {
+		if remain := minInterval - time.Since(s.lastFinishedAt); remain > effDelay {
+			effDelay = remain
+		}
+	}
+	if effDelay > 0 {
+		s.armTimerLocked(effDelay)
 		return
 	}
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
-	if s.running {
-		s.pending = true
-		return
-	}
+	s.timerGen++
 	s.running = true
 	s.wg.Add(1)
 	go s.runWorker()
@@ -5256,6 +5359,8 @@ func (s *mediaServerSnapshotSyncer) runWorker() {
 			s.mu.Lock()
 			s.running = false
 			s.pending = false
+			s.pendingDelay = 0
+			s.pendingMinWait = 0
 			s.mu.Unlock()
 			return
 		}
@@ -5270,6 +5375,7 @@ func (s *mediaServerSnapshotSyncer) runWorker() {
 		var onSynced func()
 		s.mu.Lock()
 		if didSync && !s.closed {
+			s.lastFinishedAt = time.Now()
 			onSynced = s.onSynced
 		}
 		if onSynced != nil {
@@ -5280,10 +5386,24 @@ func (s *mediaServerSnapshotSyncer) runWorker() {
 		if !s.pending || s.closed {
 			s.running = false
 			s.pending = false
+			s.pendingDelay = 0
+			s.pendingMinWait = 0
 			s.mu.Unlock()
 			return
 		}
+		wait := s.pendingDelay
+		if s.pendingMinWait > wait {
+			wait = s.pendingMinWait
+		}
 		s.pending = false
+		s.pendingDelay = 0
+		s.pendingMinWait = 0
+		if wait > 0 {
+			s.running = false
+			s.armTimerLocked(wait)
+			s.mu.Unlock()
+			return
+		}
 		s.mu.Unlock()
 	}
 }

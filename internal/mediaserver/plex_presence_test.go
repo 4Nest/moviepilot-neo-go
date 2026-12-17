@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,5 +130,103 @@ func TestPlexFindMediaPresenceAndSyncAndEmbySuffixDedup(t *testing.T) {
 	}
 	if strings.Contains(seenPath, "/emby/emby") {
 		t.Fatalf("出现了重复的 /emby/emby 路径: %q", seenPath)
+	}
+}
+
+func TestPlexClientGetLatestItemsUsesRecentlyAdded(t *testing.T) {
+	var mu sync.Mutex
+	var seenPath string
+	var fullLibraryHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPath = r.URL.RequestURI()
+		if strings.HasPrefix(r.URL.Path, "/library/sections") {
+			fullLibraryHits++
+		}
+		mu.Unlock()
+		if r.URL.Path == "/library/recentlyAdded" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"Metadata": []map[string]any{
+						{
+							"ratingKey":           "101",
+							"type":                "movie",
+							"title":               "Dune: Part Two",
+							"year":                2024,
+							"librarySectionTitle": "Movies",
+							"librarySectionID":    "1",
+							"Guid":                []map[string]any{{"id": "tmdb://693134"}},
+						},
+						{
+							"ratingKey":            "202",
+							"grandparentRatingKey": "200",
+							"grandparentTitle":     "Frieren",
+							"type":                 "episode",
+							"title":                "Episode 1",
+							"year":                 2023,
+							"librarySectionTitle":  "Anime",
+							"librarySectionID":     "2",
+							// 分集级 tmdb://999999 绝不能污染剧集级 TMDBID
+							"Guid": []map[string]any{{"id": "tmdb://999999"}},
+						},
+						{
+							// 同剧第 2 集应去重
+							"ratingKey":            "203",
+							"grandparentRatingKey": "200",
+							"grandparentTitle":     "Frieren",
+							"type":                 "episode",
+							"title":                "Episode 2",
+							"year":                 2023,
+							"librarySectionTitle":  "Anime",
+							"librarySectionID":     "2",
+						},
+						{
+							// 音乐专辑必须被过滤，不可误标为电影
+							"ratingKey":           "301",
+							"type":                "album",
+							"title":               "OST Album",
+							"librarySectionTitle": "Music",
+							"librarySectionID":    "3",
+						},
+						{
+							// 不在 SyncLibraries 白名单内的媒体库应被跳过
+							"ratingKey":           "401",
+							"type":                "movie",
+							"title":               "Excluded Movie",
+							"librarySectionTitle": "Private",
+							"librarySectionID":    "4",
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	px := NewPlexClient(ServerConfig{
+		Name:          "PlexMain",
+		Host:          srv.URL,
+		APIKey:        "tok",
+		Enabled:       true,
+		SyncLibraries: []string{"Movies", "Anime"},
+	})
+	items, err := px.GetLatestItems(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("Plex GetLatestItems 失败: %v", err)
+	}
+	mu.Lock()
+	gotPath := seenPath
+	gotFull := fullLibraryHits
+	mu.Unlock()
+	if gotFull != 0 || !strings.HasPrefix(gotPath, "/library/recentlyAdded?") {
+		t.Fatalf("Plex GetLatestItems 应走轻量 /library/recentlyAdded 而非全库拉取: seen=%q fullHits=%d", gotPath, gotFull)
+	}
+	if len(items) != 2 {
+		t.Fatalf("期望去重并过滤非视频与未同步媒体库后剩 2 条，实际=%d (%+v)", len(items), items)
+	}
+	if items[0].TMDBID != 693134 || items[1].ItemID != "200" || items[1].Title != "Frieren" || items[1].TMDBID != 0 {
+		t.Fatalf("Plex GetLatestItems 解析或分集 GUID 隔离异常: %+v", items)
 	}
 }

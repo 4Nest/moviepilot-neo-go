@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -43,7 +44,10 @@ type Aggregator struct {
 	priority      []string
 	recogCache    *recognizeCache
 	detailCache   *ttlLRUCache[*ScrapeResult]
+	discoverCache *ttlLRUCache[[]DiscoverItem]
+	discoverGen   atomic.Uint64
 	scrapeSF      *singleflightGroup[*ScrapeResult]
+	discoverSF    *singleflightGroup[[]DiscoverItem]
 	logger        *slog.Logger
 	infoLogMu     sync.Mutex
 	infoLogRecent map[string]time.Time
@@ -66,7 +70,9 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		priority:      prio,
 		recogCache:    newRecognizeCache(),
 		detailCache:   newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
+		discoverCache: newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
 		scrapeSF:      newSingleflightGroup[*ScrapeResult](),
+		discoverSF:    newSingleflightGroup[[]DiscoverItem](),
 		logger:        cfg.Logger,
 		infoLogRecent: make(map[string]time.Time),
 		infoLogWindow: scrapeInfoLogThrottleWindow,
@@ -852,7 +858,67 @@ func (a *Aggregator) Recommend(ctx context.Context, req DiscoverRequest) ([]Disc
 	return a.aggregateLists(ctx, req, true)
 }
 
+const (
+	discoverCacheMax = 256
+	discoverCacheTTL = 5 * time.Minute
+)
+
+func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang string) string {
+	normSrcs := make([]string, 0, len(req.Sources))
+	for _, s := range req.Sources {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			normSrcs = append(normSrcs, t)
+		}
+	}
+	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|nosd=%t|p=%d|l=%d|tl=%s",
+		isRecommend,
+		strings.Join(normSrcs, ","),
+		req.MediaType,
+		strings.ToLower(strings.TrimSpace(req.Category)),
+		strings.TrimSpace(req.SortBy),
+		strings.TrimSpace(req.Genre),
+		strings.TrimSpace(req.Networks),
+		strings.TrimSpace(req.Language),
+		strings.TrimSpace(req.Tags),
+		strings.ToUpper(strings.TrimSpace(req.AnimeSeason)),
+		req.Year,
+		strings.TrimSpace(req.YearRaw),
+		strings.TrimSpace(req.DateGte),
+		strings.TrimSpace(req.DateLte),
+		strings.TrimSpace(req.VoteAvgGte),
+		strings.TrimSpace(req.VoteCountGte),
+		strings.TrimSpace(req.Channel),
+		strings.TrimSpace(req.Area),
+		strings.TrimSpace(req.Kind),
+		strings.TrimSpace(req.StyleID),
+		strings.TrimSpace(req.SeasonVersion),
+		strings.TrimSpace(req.SpokenLanguage),
+		strings.TrimSpace(req.SeasonStatus),
+		strings.TrimSpace(req.IsFinish),
+		strings.TrimSpace(req.Copyright),
+		strings.TrimSpace(req.PayType),
+		req.ExcludeShortDrama,
+		req.Page,
+		req.Limit,
+		tmdbLang,
+	)
+}
+
+// ClearDiscoverCache 清空探索与推荐榜单缓存（供元数据域名/密钥/代理热重载时同步失效）。
+func (a *Aggregator) ClearDiscoverCache() {
+	if a == nil {
+		return
+	}
+	a.discoverGen.Add(1)
+	if a.discoverCache != nil {
+		a.discoverCache.clear()
+	}
+}
+
 func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sources := req.Sources
 	if len(sources) == 0 {
 		sources = []string{SourceTMDB, SourceDouban, SourceBangumi, SourceAniList}
@@ -869,6 +935,49 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	if mt == "" {
 		mt = domain.MediaTypeUnknown
 	}
+
+	normReq := req
+	normReq.Sources = sources
+	normReq.Page = page
+	normReq.Limit = limit
+	normReq.MediaType = mt
+
+	tmdbLang := ""
+	if a.tmdb != nil {
+		tmdbLang = a.tmdb.languageSnapshot()
+	}
+	cacheKey := buildDiscoverCacheKey(normReq, isRecommend, tmdbLang)
+	startGen := a.discoverGen.Load()
+	if a.discoverCache != nil {
+		if cached, ok := a.discoverCache.get(cacheKey); ok && len(cached) > 0 {
+			return append([]DiscoverItem(nil), cached...), nil
+		}
+	}
+
+	fetchFn := func(callCtx context.Context) ([]DiscoverItem, error) {
+		res, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
+		// 仅在全部源无报错、结果非空且期间未发生缓存失效/配置重载时入缓存，避免降级或过期结果滞留 5 分钟
+		if err == nil && !hadPartialErr && len(res) > 0 && a.discoverCache != nil && a.discoverGen.Load() == startGen {
+			a.discoverCache.set(cacheKey, append([]DiscoverItem(nil), res...), discoverCacheTTL)
+		}
+		return res, err
+	}
+	if a.discoverSF != nil {
+		sfKey := fmt.Sprintf("%d\x00%s", startGen, cacheKey)
+		res, err := a.discoverSF.Do(ctx, sfKey, fetchFn)
+		if err != nil {
+			return nil, err
+		}
+		return append([]DiscoverItem(nil), res...), nil
+	}
+	return fetchFn(ctx)
+}
+
+func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, bool, error) {
+	sources := req.Sources
+	page := req.Page
+	limit := req.Limit
+	mt := req.MediaType
 
 	resultsBySource := make([][]DiscoverItem, len(sources))
 	errCount := 0
@@ -1101,9 +1210,9 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 		}
 	}
 	if len(merged) == 0 && lastErr != nil && errCount > 0 {
-		return nil, lastErr
+		return nil, true, lastErr
 	}
-	return merged, nil
+	return merged, errCount > 0, nil
 }
 
 // ResolveStreamingItem 查询内置流媒体探索条目缓存，未命中时回查 B 站/腾讯视频单条详情接口。
