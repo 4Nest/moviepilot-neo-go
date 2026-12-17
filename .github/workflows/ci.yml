@@ -39,7 +39,7 @@ jobs:
           pnpm typecheck
           pnpm test
           pnpm build
-          for p in embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename; do
+          for p in embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename feishuwebhook; do
             (cd "../plugins/$p/ui" && npm run build)
           done
 
