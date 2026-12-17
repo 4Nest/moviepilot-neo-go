@@ -1,8 +1,10 @@
-import React from 'react'
-import { describe, expect, it } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import React, { useState } from 'react'
+import { describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { initHostPluginSDK } from '@/plugin-runtime/hostBridge'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
+import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
 import { resolvePluginEsmUrl } from '@/plugin-runtime/resolvePluginUrl'
 
 describe('Host Singleton Bridge & Declarative JSON UI', () => {
@@ -62,5 +64,68 @@ describe('Host Singleton Bridge & Declarative JSON UI', () => {
     expect(resolvePluginEsmUrl('SeedCleaner', '/api/v1/plugin/assets/SeedCleaner/ui/dist/index.mjs')).toBe(
       '/api/v1/plugin/assets/SeedCleaner/ui/dist/index.mjs',
     )
+  })
+
+  it('父组件重渲染时 EsmPluginMount 不会因 navigate 闭包变化卸载重建 Shadow DOM 插件，且无 Router 时保留 pushState 降级', async () => {
+    const mountSpy = vi.fn()
+    const cleanupSpy = vi.fn()
+    let capturedCtx: { navigate?: (to: string) => void } | undefined
+    const loader = vi.fn(async () => ({
+      mount: (_el: HTMLElement, ctx: { navigate?: (to: string) => void }) => {
+        capturedCtx = ctx
+        mountSpy()
+        return cleanupSpy
+      },
+    }))
+
+    function HostWrapper() {
+      const [tick, setTick] = useState(0)
+      return (
+        <div>
+          <button type="button" onClick={() => setTick(v => v + 1)}>
+            rerender-{tick}
+          </button>
+          <EsmPluginMount
+            pluginId="SeedCleaner"
+            esmUrl="ui/dist/index.mjs"
+            trustLevel="official"
+            moduleLoader={loader}
+          />
+        </div>
+      )
+    }
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <HostWrapper />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(mountSpy).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByRole('button', { name: 'rerender-0' }))
+    fireEvent.click(screen.getByRole('button', { name: 'rerender-1' }))
+    expect(screen.getByRole('button', { name: 'rerender-2' })).toBeInTheDocument()
+    expect(mountSpy).toHaveBeenCalledTimes(1)
+    expect(cleanupSpy).toHaveBeenCalledTimes(0)
+    unmount()
+
+    // 在 Router 外渲染时，ctx.navigate 仍能降级触发 window.history.pushState
+    const pushSpy = vi.spyOn(window.history, 'pushState').mockImplementation(() => {})
+    try {
+      capturedCtx = undefined
+      render(
+        <EsmPluginMount
+          pluginId="SeedCleaner"
+          esmUrl="ui/dist/index.mjs"
+          trustLevel="official"
+          moduleLoader={loader}
+        />,
+      )
+      await waitFor(() => expect(capturedCtx?.navigate).toBeTypeOf('function'))
+      capturedCtx!.navigate!('/subscribe')
+      expect(pushSpy).toHaveBeenCalledWith({}, '', '/subscribe')
+    } finally {
+      pushSpy.mockRestore()
+    }
   })
 })

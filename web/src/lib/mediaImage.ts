@@ -25,7 +25,7 @@ export function resolveCloud115AvatarUrl(raw?: string | null): string | undefine
  */
 export function resolveMediaImageUrl(
   raw?: string | null,
-  tmdbSize: 'w185' | 'w342' | 'w500' | 'w780' | 'original' = 'w500',
+  tmdbSize: 'w185' | 'w342' | 'w500' | 'w780' | 'w1280' | 'original' = 'w500',
 ): string | undefined {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()

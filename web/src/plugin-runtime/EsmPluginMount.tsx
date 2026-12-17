@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
@@ -55,7 +55,10 @@ const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'Ran
 
 function RouterNavigateBridge({ children }: { children: (nav: (to: string) => void) => React.ReactNode }) {
   const navigate = useNavigate()
-  return <>{children(to => navigate(to))}</>
+  const stableNavigate = useCallback((to: string) => {
+    navigate(to)
+  }, [navigate])
+  return <>{children(stableNavigate)}</>
 }
 
 const IFRAME_LOAD_TIMEOUT_MS = 12_000
@@ -169,8 +172,14 @@ function ShadowDomPluginContainer({
   navigate?: (to: string) => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const navigateRef = useRef(navigate)
+  const hasNavigate = Boolean(navigate)
   const [mountError, setMountError] = useState<string | null>(null)
   const [mountNonce, setMountNonce] = useState(0)
+
+  useEffect(() => {
+    navigateRef.current = navigate
+  }, [navigate])
 
   useEffect(() => {
     const hostEl = hostRef.current
@@ -213,7 +222,7 @@ function ShadowDomPluginContainer({
       pluginId,
       trustLevel,
       portalRoot,
-      navigate,
+      navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
     })
 
     const unsubHostTheme = managed.ctx.onThemeChange(nextTheme => {
@@ -257,7 +266,7 @@ function ShadowDomPluginContainer({
       managed.dispose()
       shadowRoot.replaceChildren()
     }
-  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrls, navigate, mountNonce])
+  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrls, hasNavigate, mountNonce])
 
   const handleRemount = () => {
     setMountError(null)
@@ -308,7 +317,13 @@ function CommunityIframeMount({
   navigate?: (to: string) => void
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const navigateRef = useRef(navigate)
+  const hasNavigate = Boolean(navigate)
   const [height, setHeight] = useState(420)
+
+  useEffect(() => {
+    navigateRef.current = navigate
+  }, [navigate])
   const [reloadNonce, setReloadNonce] = useState(0)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [loadTimedOut, setLoadTimedOut] = useState(false)
@@ -335,7 +350,7 @@ function CommunityIframeMount({
       pluginId,
       trustLevel: 'community',
       portalRoot: null,
-      navigate,
+      navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
     })
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
@@ -350,7 +365,7 @@ function CommunityIframeMount({
       detach()
       managed.dispose()
     }
-  }, [pluginId, effectiveSrc, navigate])
+  }, [pluginId, effectiveSrc, hasNavigate])
 
   const handleReload = () => {
     setIframeLoaded(false)

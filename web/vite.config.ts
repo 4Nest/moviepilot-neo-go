@@ -39,8 +39,8 @@ export default defineConfig({
         ],
       },
       workbox: {
-        // 仅预缓存带内容哈希的静态资源与图标；严禁预缓存 index.html 避免发版后 SW 锁死旧壳
-        globPatterns: ['assets/**/*.{js,css,svg,png,woff2}', 'icons/*.{svg,png}'],
+        // 仅预缓存轻量图标，不预缓存全部 50+ 懒加载路由 chunk（由下方 CacheFirst 按需缓存带哈希静态资源，避免首屏/发版全量拉取 3MB+）
+        globPatterns: ['icons/*.{svg,png}'],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
@@ -51,6 +51,32 @@ export default defineConfig({
             // 对完整 URL 的 pathname 匹配，确保 http(s)://host/api/... /redirect /emby /Videos /Items 100% 走 NetworkOnly
             urlPattern: ({ url }: { url: URL }) => /^\/(api\/|redirect|emby|Videos\/|Items\/)/.test(url.pathname),
             handler: 'NetworkOnly',
+          },
+          {
+            // 同源带内容哈希的静态 JS/CSS/字体按需 CacheFirst 缓存，排除 HTML 响应防止反代/SSO 登录页投毒缓存
+            urlPattern: ({ sameOrigin, url, request }: { sameOrigin: boolean; url: URL; request: Request }) =>
+              sameOrigin &&
+              request.mode !== 'navigate' &&
+              /^\/assets\/.*\.(?:js|css|svg|png|woff2)$/.test(url.pathname),
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'mp-hashed-assets',
+              cacheableResponse: {
+                statuses: [200],
+              },
+              plugins: [
+                {
+                  cacheWillUpdate: async ({ response }: { response: Response }) => {
+                    const ct = (response.headers.get('content-type') || '').toLowerCase()
+                    return response.status === 200 && !ct.includes('text/html') ? response : null
+                  },
+                },
+              ],
+              expiration: {
+                maxEntries: 200,
+                maxAgeSeconds: 30 * 24 * 60 * 60,
+              },
+            },
           },
           {
             // 页面导航请求始终优先走网络获取最新 index.html
@@ -89,21 +115,29 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
-          'query-vendor': ['@tanstack/react-query', 'zustand'],
-          'xyflow-vendor': ['@xyflow/react'],
-          'radix-vendor': [
-            '@radix-ui/react-dialog',
-            '@radix-ui/react-dropdown-menu',
-            '@radix-ui/react-popover',
-            '@radix-ui/react-select',
-            '@radix-ui/react-switch',
-            '@radix-ui/react-tabs',
-            '@radix-ui/react-tooltip',
-            '@radix-ui/react-checkbox',
-          ],
-          'icons-vendor': ['lucide-react'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/scheduler/') ||
+            id.includes('/node_modules/react-router/') ||
+            id.includes('/node_modules/react-router-dom/')
+          ) {
+            return 'react-vendor'
+          }
+          if (id.includes('/node_modules/@tanstack/react-query/') || id.includes('/node_modules/zustand/')) {
+            return 'query-vendor'
+          }
+          if (id.includes('/node_modules/@xyflow/')) {
+            return 'xyflow-vendor'
+          }
+          if (id.includes('/node_modules/@radix-ui/')) {
+            return 'radix-vendor'
+          }
+          if (id.includes('/node_modules/lucide-react/')) {
+            return 'icons-vendor'
+          }
         },
       },
     },

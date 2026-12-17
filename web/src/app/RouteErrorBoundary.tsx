@@ -34,7 +34,7 @@ function parseUnknownError(err: unknown): ParsedErrorInfo {
 
   const stack = err instanceof Error && err.stack ? err.stack : String(err ?? '')
   const isChunkError =
-    /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk/i.test(
+    /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk|Unable to preload CSS/i.test(
       message,
     )
 

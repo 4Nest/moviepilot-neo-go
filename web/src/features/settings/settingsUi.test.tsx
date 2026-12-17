@@ -1307,7 +1307,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
       </MemoryRouter>,
     )
     const img = screen.getByAltText('沙丘 2') as HTMLImageElement
-    expect(img.src).toBe('https://image.tmdb.org/t/p/original/dune2.jpg')
+    expect(img.src).toBe('https://image.tmdb.org/t/p/w1280/dune2.jpg')
     cleanup()
 
     render(
@@ -2398,5 +2398,115 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
     expect(storedServers[0].config?.path_mappings).toBeUndefined()
     errSpy.mockRestore()
+  })
+
+  it('SettingsPage 优先使用 system/settings/batch 一次水合，500 故障直接告警阻断保存，404 兼容回退单键', async () => {
+    let batchMode: 'ok' | '500' | '404' = 'ok'
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, string>) => {
+      if (url === 'system/env') {
+        return { data: { APP_DOMAIN: 'https://mp.local' } }
+      }
+      if (url === 'system/settings/batch') {
+        if (batchMode === '500') {
+          throw new ApiError('内部数据库繁忙', 500)
+        }
+        if (batchMode === '404') {
+          throw new ApiError('Not Found', 404)
+        }
+        const keys = String(params?.keys || '').split(',').filter(Boolean)
+        const values: Record<string, any> = {}
+        for (const k of keys) values[k] = null
+        values.Downloaders = [
+          {
+            name: 'qB-Batch',
+            type: 'qbittorrent',
+            default: true,
+            enabled: true,
+            config: { host: 'http://10.0.0.8:8080' },
+          },
+        ]
+        return { success: true, data: { values } }
+      }
+      if (url === 'system/setting/Downloaders') {
+        return {
+          data: {
+            value: [
+              {
+                name: 'qB-LegacyFallback',
+                type: 'qbittorrent',
+                default: true,
+                enabled: true,
+                config: { host: 'http://10.0.0.9:8080' },
+              },
+            ],
+          },
+        }
+      }
+      return { data: { value: null } }
+    }) as any)
+
+    const { unmount } = renderSettings('/settings?tab=system')
+    expect(await screen.findByText('qB-Batch')).toBeTruthy()
+    const singleKeyCalls = getSpy.mock.calls.filter(([u]) => String(u).startsWith('system/setting/'))
+    expect(singleKeyCalls.length).toBe(0)
+    unmount()
+
+    // batch 返回 500 时直接展示故障横幅、阻断保存且不向故障后端追加 32 路单键回退
+    getSpy.mockClear()
+    postSpy.mockClear()
+    batchMode = '500'
+    const view500 = renderSettings('/settings?tab=system')
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('部分系统配置加载失败')
+    const fallbackCalls = getSpy.mock.calls.filter(([u]) => String(u).startsWith('system/setting/'))
+    expect(fallbackCalls.length).toBe(0)
+    fireEvent.click(screen.getAllByRole('button', { name: /添加下载器/ })[0])
+    const nameInput = await screen.findByPlaceholderText('如：qB-Main')
+    fireEvent.change(nameInput, { target: { value: 'Blocked-qB' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存下载器/ }))
+    await waitFor(() => {
+      expect(useToastStore.getState().items.some(item => item.title.includes('已暂停保存'))).toBe(true)
+    })
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/Downloaders', expect.anything())
+    view500.unmount()
+
+    // 旧版后端 batch 返回 404 时兼容回退单键拉取
+    getSpy.mockClear()
+    batchMode = '404'
+    renderSettings('/settings?tab=system')
+    expect(await screen.findByText('qB-LegacyFallback')).toBeTruthy()
+    const legacyFallbackCalls = getSpy.mock.calls.filter(([u]) => String(u).startsWith('system/setting/'))
+    expect(legacyFallbackCalls.length).toBeGreaterThan(0)
+  })
+
+  it('外置识别模型（TSLM）探活：失败时展示具体错误原因，v1 服务不误显示为 v2', async () => {
+    mockSettingsApi()
+    let probeResp: Record<string, any> = {
+      ok: false,
+      message: '连接外置 TSLM 失败: 目标地址不是有效的 TSLM 服务',
+    }
+    vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
+      if (url === 'system/tslm/probe') return probeResp
+      return { success: true }
+    }) as any)
+
+    renderSettings('/settings?tab=system')
+    const probeBtn = await screen.findByRole('button', { name: /连通探活/ })
+    fireEvent.click(probeBtn)
+
+    expect(await screen.findByText('连接外置 TSLM 失败: 目标地址不是有效的 TSLM 服务')).toBeTruthy()
+    expect(screen.queryByText(/已连通/)).toBeNull()
+
+    probeResp = {
+      ok: true,
+      protocol: 'v1',
+      version: '',
+      model_hash: 'v1-default',
+      data: { protocol: 'v1', model_hash: 'v1-default' },
+    }
+    fireEvent.click(probeBtn)
+    expect(await screen.findByText(/已连通 v1 · v1-default/)).toBeTruthy()
+    expect(screen.queryByText(/已连通 v2 · v1-default/)).toBeNull()
   })
 })

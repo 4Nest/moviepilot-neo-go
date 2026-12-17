@@ -786,6 +786,8 @@ export default function SettingsPage() {
     ok: boolean
     model_hash?: string
     version?: string
+    protocol?: string
+    message?: string
     latency_ms?: number
   } | null>(null)
 
@@ -910,8 +912,11 @@ export default function SettingsPage() {
   const settingsBundleQ = useQuery({
     queryKey: ['system', 'settings-hydration'],
     queryFn: async () => {
-      const isNotFoundError = (err: unknown): boolean =>
-        Boolean(err && typeof err === 'object' && 'status' in err && (err as { status?: unknown }).status === 404)
+      const getErrorStatus = (err: unknown): number | null =>
+        err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : null
+      const isNotFoundError = (err: unknown): boolean => getErrorStatus(err) === 404
       const failedKeys: string[] = []
       const fetchKey = async (key: string) => {
         try {
@@ -943,77 +948,136 @@ export default function SettingsPage() {
           return null
         }
       }
-      const [
-        downloaders,
-        mediaServers,
-        storages,
-        u115StrmConfig,
-        cloud115Config,
-        extModelConfig,
-        notifications,
-        directories,
-        customIdentifiers,
-        customReleaseGroups,
-        wordsSyncSources,
-        transferExcludeTags,
-        transferExcludeWords,
-        structuredFilterProfiles,
-        customFilterRules,
-        torrentsPriority,
-        indexerSites,
-        rssSites,
-        notificationSwitchs,
-        subscribeCategoryRules,
-        subscribeBackfillFields,
-        siteNetwork,
-        mountedLocalDiskDeleteEmptyDirs,
-        transferMediaInfoProbe,
-        searchStrategy,
-        filterSubscribeStrategy,
-        searchSourceSetting,
-        searchFilterRuleGroups,
-        subscribeFilterRuleGroups,
-        bestVersionFilterRuleGroups,
-        notificationTemplates,
-        plexPartialRefresh,
-        mediaProxyConfig,
-        subscribeOpenEditAfterAdd,
-      ] = await Promise.all([
-        fetchKey('Downloaders'),
-        fetchKey('MediaServers'),
-        fetchKey('Storages'),
-        fetchKey('U115StrmConfig'),
-        fetchKey('Cloud115Config'),
-        fetchKey('ExtModelConfig'),
-        fetchKey('Notifications'),
-        fetchKey('Directories'),
-        fetchKey('CustomIdentifiers'),
-        fetchKey('CustomReleaseGroups'),
-        fetchKey('WordsSyncSources'),
-        fetchKey('TransferExcludeTags'),
-        fetchKey('TransferExcludeWords'),
-        fetchKey('StructuredFilterProfiles'),
-        fetchKey('CustomFilterRules'),
-        fetchKey('TorrentsPriority'),
-        fetchKey('IndexerSites'),
-        fetchKey('RssSites'),
-        fetchKey('NotificationSwitchs'),
-        fetchKey('SubscribeCategoryRules'),
-        fetchKey('SubscribeDownloadBackfill'),
-        fetchKey('SiteNetwork'),
-        fetchKey('MountedLocalDiskDeleteEmptyDirs'),
-        fetchKey('TransferMediaInfoProbe'),
-        fetchKey('SearchStrategy'),
-        fetchKey('FilterSubscribeStrategy'),
-        fetchKey('SEARCH_SOURCE'),
-        fetchKey('SearchFilterRuleGroups'),
-        fetchKey('SubscribeFilterRuleGroups'),
-        fetchKey('BestVersionFilterRuleGroups'),
-        fetchKey('NotificationTemplates'),
-        fetchKey('PlexPartialRefresh'),
+      const hydrationKeys = [
+        'Downloaders',
+        'MediaServers',
+        'Storages',
+        'U115StrmConfig',
+        'Cloud115Config',
+        'ExtModelConfig',
+        'Notifications',
+        'Directories',
+        'CustomIdentifiers',
+        'CustomReleaseGroups',
+        'WordsSyncSources',
+        'TransferExcludeTags',
+        'TransferExcludeWords',
+        'StructuredFilterProfiles',
+        'CustomFilterRules',
+        'TorrentsPriority',
+        'IndexerSites',
+        'RssSites',
+        'NotificationSwitchs',
+        'SubscribeCategoryRules',
+        'SubscribeDownloadBackfill',
+        'SiteNetwork',
+        'MountedLocalDiskDeleteEmptyDirs',
+        'TransferMediaInfoProbe',
+        'SearchStrategy',
+        'FilterSubscribeStrategy',
+        'SEARCH_SOURCE',
+        'SearchFilterRuleGroups',
+        'SubscribeFilterRuleGroups',
+        'BestVersionFilterRuleGroups',
+        'NotificationTemplates',
+        'PlexPartialRefresh',
+      ] as const
+
+      type BatchOutcome =
+        | { kind: 'ok'; values: Record<string, any> }
+        | { kind: 'fallback' }
+        | { kind: 'error'; error: Error }
+
+      const fetchSettingsBatch = async (): Promise<BatchOutcome> => {
+        try {
+          const res = await api.get<{
+            success?: boolean
+            message?: string
+            data?: { values?: Record<string, any> }
+            values?: Record<string, any>
+          }>('system/settings/batch', { keys: hydrationKeys.join(','), reveal: '1' })
+          if (res && typeof res === 'object' && 'success' in res && res.success === false) {
+            return { kind: 'error', error: new Error(res.message || '系统配置批量加载失败') }
+          }
+          const rawValues =
+            res && typeof res === 'object' && 'data' in res && res.data && typeof res.data === 'object' && 'values' in res.data
+              ? res.data.values
+              : res && typeof res === 'object' && 'values' in res
+                ? res.values
+                : null
+          if (rawValues && typeof rawValues === 'object' && !Array.isArray(rawValues)) {
+            return { kind: 'ok', values: rawValues }
+          }
+          // 旧版后端或测试桩未实现 batch 返回形态时回退逐键查询
+          return { kind: 'fallback' }
+        } catch (err) {
+          const status = getErrorStatus(err)
+          if (status === 404 || status === 405) {
+            return { kind: 'fallback' }
+          }
+          // 非 404/405 故障（5xx/403/断网）直接抛出交由 React Query 保留上次有效缓存并进入错误态阻断保存，避免 32 路回退风暴
+          return {
+            kind: 'error',
+            error: err instanceof Error ? err : new Error('系统配置批量加载失败'),
+          }
+        }
+      }
+
+      const [batchOutcome, mediaProxyConfig, subscribeOpenEditAfterAdd] = await Promise.all([
+        fetchSettingsBatch(),
         fetchMediaProxyConfig(),
         fetchOptionalUserConfig(SUBSCRIBE_OPEN_EDIT_AFTER_ADD_KEY),
       ])
+
+      let resolvedValues: Record<string, any> = {}
+      if (batchOutcome.kind === 'error') {
+        throw batchOutcome.error
+      } else if (batchOutcome.kind === 'ok') {
+        resolvedValues = batchOutcome.values
+        for (const k of hydrationKeys) {
+          if (!Object.prototype.hasOwnProperty.call(resolvedValues, k)) {
+            failedKeys.push(k)
+          }
+        }
+      } else {
+        const list = await Promise.all(hydrationKeys.map(k => fetchKey(k)))
+        hydrationKeys.forEach((k, idx) => {
+          resolvedValues[k] = list[idx]
+        })
+      }
+
+      const downloaders = resolvedValues.Downloaders
+      const mediaServers = resolvedValues.MediaServers
+      const storages = resolvedValues.Storages
+      const u115StrmConfig = resolvedValues.U115StrmConfig
+      const cloud115Config = resolvedValues.Cloud115Config
+      const extModelConfig = resolvedValues.ExtModelConfig
+      const notifications = resolvedValues.Notifications
+      const directories = resolvedValues.Directories
+      const customIdentifiers = resolvedValues.CustomIdentifiers
+      const customReleaseGroups = resolvedValues.CustomReleaseGroups
+      const wordsSyncSources = resolvedValues.WordsSyncSources
+      const transferExcludeTags = resolvedValues.TransferExcludeTags
+      const transferExcludeWords = resolvedValues.TransferExcludeWords
+      const structuredFilterProfiles = resolvedValues.StructuredFilterProfiles
+      const customFilterRules = resolvedValues.CustomFilterRules
+      const torrentsPriority = resolvedValues.TorrentsPriority
+      const indexerSites = resolvedValues.IndexerSites
+      const rssSites = resolvedValues.RssSites
+      const notificationSwitchs = resolvedValues.NotificationSwitchs
+      const subscribeCategoryRules = resolvedValues.SubscribeCategoryRules
+      const subscribeBackfillFields = resolvedValues.SubscribeDownloadBackfill
+      const siteNetwork = resolvedValues.SiteNetwork
+      const mountedLocalDiskDeleteEmptyDirs = resolvedValues.MountedLocalDiskDeleteEmptyDirs
+      const transferMediaInfoProbe = resolvedValues.TransferMediaInfoProbe
+      const searchStrategy = resolvedValues.SearchStrategy
+      const filterSubscribeStrategy = resolvedValues.FilterSubscribeStrategy
+      const searchSourceSetting = resolvedValues.SEARCH_SOURCE
+      const searchFilterRuleGroups = resolvedValues.SearchFilterRuleGroups
+      const subscribeFilterRuleGroups = resolvedValues.SubscribeFilterRuleGroups
+      const bestVersionFilterRuleGroups = resolvedValues.BestVersionFilterRuleGroups
+      const notificationTemplates = resolvedValues.NotificationTemplates
+      const plexPartialRefresh = resolvedValues.PlexPartialRefresh
       return {
         values: {
           downloaders,
@@ -1273,7 +1337,7 @@ export default function SettingsPage() {
   })
 
   const bundleValues = settingsBundleQ.data?.values
-  const failedSettingKeys = settingsBundleQ.data?.failedKeys || []
+  const failedSettingKeys = useMemo(() => settingsBundleQ.data?.failedKeys ?? [], [settingsBundleQ.data?.failedKeys])
   const failedKeySet = useMemo(() => new Set(failedSettingKeys), [failedSettingKeys])
   const hasLoadFailure = envQ.isError || settingsBundleQ.isError || failedSettingKeys.length > 0
 
@@ -1302,7 +1366,9 @@ export default function SettingsPage() {
     if (env.APP_DOMAIN !== undefined && env.APP_DOMAIN !== null) extraPatch.app_domain = String(env.APP_DOMAIN)
     if (env.API_TOKEN !== undefined && env.API_TOKEN !== null) extraPatch.api_token = String(env.API_TOKEN)
     if (env.GITHUB_TOKEN !== undefined && env.GITHUB_TOKEN !== null) extraPatch.github_token = String(env.GITHUB_TOKEN)
-    if (env.SEARCH_SOURCE !== undefined && env.SEARCH_SOURCE !== null) extraPatch.search_source = String(env.SEARCH_SOURCE)
+    if (!failedKeySet.has('SEARCH_SOURCE') && env.SEARCH_SOURCE !== undefined && env.SEARCH_SOURCE !== null) {
+      extraPatch.search_source = String(env.SEARCH_SOURCE)
+    }
     if (env.SCRAP_SOURCE !== undefined && env.SCRAP_SOURCE !== null) extraPatch.scrap_source = String(env.SCRAP_SOURCE)
     if (env.SUBSCRIBE_MODE !== undefined && env.SUBSCRIBE_MODE !== null) {
       extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE).trim().toLowerCase() || 'rss'
@@ -1311,7 +1377,7 @@ export default function SettingsPage() {
       extraPatch.subscribe_rss_interval = Number(env.SUBSCRIBE_RSS_INTERVAL)
     }
     const envSearchInterval = normalizeSubscribeSearchIntervalValue(env.SUBSCRIBE_SEARCH_INTERVAL)
-    if (envSearchInterval !== null) {
+    if (!failedKeySet.has('FilterSubscribeStrategy') && envSearchInterval !== null) {
       extraPatch.subscribe_search_interval = envSearchInterval
       extraPatch.subscribe_search_schedule = envSearchInterval !== '0'
     }
@@ -2428,21 +2494,28 @@ export default function SettingsPage() {
         token: cfg.tslm_token,
       })
       const d = res?.data || res || {}
+      const protocol = res?.protocol || d?.protocol || ''
+      const version = res?.version || d?.version || protocol || ''
+      const modelHash = res?.model_hash || d?.model_hash || ''
+      const rawMsg = typeof res?.message === 'string' ? res.message.trim() : typeof d?.message === 'string' ? d.message.trim() : ''
       return {
-        ok: res?.ok !== false && d?.ok !== false,
-        model_hash: res?.model_hash || d?.model_hash || 'tslm-v2',
-        version: res?.version || d?.version || 'v2',
+        ok: res?.ok === true && d?.ok !== false,
+        model_hash: modelHash,
+        version: version || 'unknown',
+        protocol,
+        message: rawMsg || undefined,
         latency_ms: performance.now() - t0,
       }
     },
     onSuccess: res => {
       setTslmProbeResult(res)
       if (res.ok) toast.success(`外置识别模型（TSLM）连通正常（${res.version} · ${Math.round(res.latency_ms || 0)}ms）`)
-      else toast.error('外置识别模型（TSLM）探测未通过')
+      else toast.error(res.message || '外置识别模型（TSLM）探测未通过')
     },
     onError: err => {
-      setTslmProbeResult({ ok: false })
-      toast.error(err instanceof Error ? err.message : '探活失败，已回退内置词法识别（NeoLex v2）')
+      const message = err instanceof Error ? err.message : '探活失败，已回退内置词法识别（NeoLex v2）'
+      setTslmProbeResult({ ok: false, message })
+      toast.error(message)
     },
   })
 
@@ -3070,8 +3143,8 @@ export default function SettingsPage() {
                     <StatusDot status={tslmProbeResult.ok ? 'ok' : 'err'} />
                     <span className={tslmProbeResult.ok ? 'text-[var(--fg-primary)]' : 'text-[var(--status-err)]'}>
                       {tslmProbeResult.ok
-                        ? `已连通 ${tslmProbeResult.version} · ${tslmProbeResult.model_hash} (${Math.round(tslmProbeResult.latency_ms || 0)}ms)`
-                        : '探活失败，已回退内置词法识别（NeoLex v2）'}
+                        ? `已连通 ${tslmProbeResult.version}${tslmProbeResult.model_hash ? ` · ${tslmProbeResult.model_hash}` : ''} (${Math.round(tslmProbeResult.latency_ms || 0)}ms)`
+                        : tslmProbeResult.message || '探活失败，已回退内置词法识别（NeoLex v2）'}
                     </span>
                   </div>
                 )}
