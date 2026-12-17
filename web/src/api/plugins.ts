@@ -173,7 +173,7 @@ export interface PluginInstallRequest {
   upload_token?: string
 }
 
-const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe', 'DoubanRankPlus', 'WeChatForward', 'SmartRename'])
+import { isBuiltinOfficialPlugin } from '@/plugin-runtime/builtinOfficialPlugins'
 
 // 100% 对齐 pkg/pluginsdk/manifest.go knownStaticPermRisks
 const BUILTIN_PERMISSION_CATALOG: Record<
@@ -375,7 +375,7 @@ function normalizeTrustLevel(raw: unknown, pluginId?: string): PluginTrustLevel 
   if (s === 'official' || s === 'verified' || s === 'community') {
     return s
   }
-  if (pluginId && OFFICIAL_BUILTIN_IDS.has(pluginId)) {
+  if (pluginId && isBuiltinOfficialPlugin(pluginId)) {
     return 'official'
   }
   return 'community'

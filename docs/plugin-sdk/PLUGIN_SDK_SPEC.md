@@ -406,6 +406,7 @@ export interface PluginMountContext {
   - iframe -> 宿主就绪/高度：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready' }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height }`
   - 宿主 -> iframe 主题推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light' }`
   - 文件上传：`fetch` payload 支持 `headers: { 'Content-Type': 'multipart/form-data; boundary=...' }` + `body: '<base64>'` + `bodyEncoding: 'base64'`，由宿主还原二进制 `ArrayBuffer` 代发至 `/api/v1/plugin/proxy/<id>/...`，返回 `{ status, statusText, ok, headers, body, bodyEncoding: 'text' | 'base64' }`。
+- **开箱即用客户端与接入示例**：仓库提供零依赖浏览器客户端 [`pkg/pluginsdk/ui/bridge.js`](../../pkg/pluginsdk/ui/bridge.js)（宿主同步托管于 `/plugin-bridge.js`），完整 `window.mpBridge` API 与最小 HTML 示例见 [`docs/plugin-sdk/COMMUNITY_IFRAME_BRIDGE.md`](COMMUNITY_IFRAME_BRIDGE.md)。
 
 ---
 

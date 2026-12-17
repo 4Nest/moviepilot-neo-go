@@ -18,7 +18,7 @@
 | **WeChatForward**（微信消息转发） | 监听宿主系统通知事件，支持多企业微信应用正则分流转发、长文本分段与订阅额外消息增强 | `notify:read` 权限门禁、宿主保留事件防伪造、防环保护、禁重定向建连期 SSRF 校验与单应用 Token 串行刷新 |
 | **SmartRename**（智能重命名） | 通过 `transfer.rename` 同步链式拦截整理与预览重命名，支持二级分类/TMDB ID 分组模板、12 字段分隔符、`customization` 连接符与 PCRE 前后瞻正则词替换 | 800ms Hook 超时熔断降级、50ms ReDoS 正则超时保护、受限 Pongo2 模板沙盒与实时沙盒试跑 |
 
-如需开发第三方插件，请参阅仓库内完整规范 [`docs/plugin-sdk/PLUGIN_SDK_SPEC.md`](../plugin-sdk/PLUGIN_SDK_SPEC.md) 及脚手架 `docs/plugin-sdk/templates/hyrule-starter/`。
+如需开发第三方插件，请参阅仓库内完整规范 [`docs/plugin-sdk/PLUGIN_SDK_SPEC.md`](../plugin-sdk/PLUGIN_SDK_SPEC.md)、社区插件沙箱桥接客户端指南 [`docs/plugin-sdk/COMMUNITY_IFRAME_BRIDGE.md`](../plugin-sdk/COMMUNITY_IFRAME_BRIDGE.md) 及脚手架 `docs/plugin-sdk/templates/hyrule-starter/`。
 
 ## 3. MCP 服务端接入（`/api/v1/mcp`）
 

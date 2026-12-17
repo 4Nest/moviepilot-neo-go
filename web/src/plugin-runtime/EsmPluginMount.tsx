@@ -51,7 +51,7 @@ export interface EsmPluginMountProps {
   moduleLoader?: (url: string) => Promise<EsmModuleExports>
 }
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe', 'DoubanRankPlus', 'WeChatForward', 'SmartRename'])
+import { isBuiltinOfficialPlugin } from './builtinOfficialPlugins'
 
 function RouterNavigateBridge({ children }: { children: (nav: (to: string) => void) => React.ReactNode }) {
   const navigate = useNavigate()
@@ -116,7 +116,7 @@ function resolveEffectiveTrustLevel(pluginId: string, trustLevel?: PluginTrustLe
   if (trustLevel === 'official' || trustLevel === 'verified' || trustLevel === 'community') {
     return trustLevel
   }
-  if (OFFICIAL_BUILTIN_PLUGINS.has(pluginId)) {
+  if (isBuiltinOfficialPlugin(pluginId)) {
     return 'official'
   }
   return 'community'

@@ -42,9 +42,34 @@ type InstalledPluginMeta struct {
 	InstalledBy     string `json:"installed_by,omitempty"`
 }
 
-// isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
+// builtinOfficialPlugins 为仓内内置官方插件的唯一权威白名单（单一真相源）。
+var builtinOfficialPlugins = map[string]struct{}{
+	"SeedCleaner":     {},
+	"EmbyUserManager": {},
+	"RankSubscribe":   {},
+	"DoubanRankPlus":  {},
+	"WeChatForward":   {},
+	"SmartRename":     {},
+}
+
+// BuiltinOfficialPluginIDs 返回排序后的仓内内置官方插件 ID 列表。
+func BuiltinOfficialPluginIDs() []string {
+	ids := make([]string, 0, len(builtinOfficialPlugins))
+	for id := range builtinOfficialPlugins {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// IsBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
+func IsBuiltinOfficialPlugin(pluginID string) bool {
+	_, ok := builtinOfficialPlugins[pluginID]
+	return ok
+}
+
 func isBuiltinOfficialPlugin(pluginID string) bool {
-	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "RankSubscribe" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward" || pluginID == "SmartRename"
+	return IsBuiltinOfficialPlugin(pluginID)
 }
 
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；

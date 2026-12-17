@@ -5,7 +5,7 @@
  * 并自动附加 ?v=<version>-<sha8> 防止浏览器 HTTP 缓存命中旧版 ESM/CSS/HTML。
  */
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe', 'DoubanRankPlus', 'WeChatForward', 'SmartRename'])
+import { isBuiltinOfficialPlugin } from './builtinOfficialPlugins'
 
 export type PluginAssetVersionInput =
   | string
@@ -185,7 +185,7 @@ export function resolvePluginEsmUrl(
 ): string | undefined {
   const trimmed = (rawEntry || '').trim()
   if (!trimmed) {
-    if (OFFICIAL_BUILTIN_PLUGINS.has(pluginId)) {
+    if (isBuiltinOfficialPlugin(pluginId)) {
       return resolvePluginAssetUrl(pluginId, 'ui/dist/index.mjs', versionInput)
     }
     return undefined
