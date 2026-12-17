@@ -20,6 +20,18 @@ const (
 	secretMaskSentinel = "******"
 )
 
+var (
+	// allowLoopbackWebhook 生产环境恒为 false；仅在 E2E 子进程测试使用 -tags feishuwebhook_e2e_loopback 编译时启用。
+	allowLoopbackWebhook  = false
+	reNumericLegacyHost   = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)(?:\.(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*))*$`)
+	blockedFeishuPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),     // AWS/GCP/Azure IMDS & IPv4 链路本地
+		netip.MustParsePrefix("100.100.100.200/32"), // 阿里云元数据
+		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDSv2 IPv6
+		netip.MustParsePrefix("fe80::/10"),          // IPv6 链路本地
+	}
+)
+
 // Config 描述纯飞书 Webhook 插件的持久化配置（与内置 Telegram 通知渠道对齐）。
 type Config struct {
 	Enabled         bool        `json:"enabled"`
@@ -40,10 +52,11 @@ type BotConfig struct {
 	WebhookURL   string   `json:"webhook_url"`
 	Secret       string   `json:"secret,omitempty"`
 	HasSecret    bool     `json:"has_secret,omitempty"`
+	ClearSecret  bool     `json:"clear_secret,omitempty"`
 	MsgFormat    string   `json:"msg_format"`    // interactive | post | text
 	CardTemplate string   `json:"card_template"` // auto | blue | green | orange | red | purple | wathet | indigo
 	Switches     []string `json:"switches"`      // 对齐内置通知场景开关：全部 | 资源下载 | 整理入库 | 订阅 | 站点 | 115风控 | 媒体服务器 | 系统 | 求片审批
-	EventTypes   []string `json:"event_types"`   // all | notice.message | transfer.complete | download.added | subscribe.matched
+	EventTypes   []string `json:"event_types"`   // 默认 notice.message；可选 all | notice.message | transfer.complete | download.added | subscribe.matched
 	IncludeRegex string   `json:"include_regex,omitempty"`
 	ExcludeRegex string   `json:"exclude_regex,omitempty"`
 	AtAll        bool     `json:"at_all"`
@@ -159,11 +172,21 @@ func NormalizeAndValidate(in Config, existing Config) (Config, error) {
 		}
 
 		rawSecret := strings.TrimSpace(b.Secret)
-		if rawSecret == secretMaskSentinel || (rawSecret == "" && b.HasSecret) {
+		switch {
+		case b.ClearSecret:
+			b.Secret = ""
+		case rawSecret == secretMaskSentinel:
+			oldSec, ok := existingSecrets[b.ID]
+			if !ok {
+				return Config{}, fmt.Errorf("机器人「%s」的加签密钥为脱敏占位符，修改 ID 或新增机器人时请重新填写完整密钥", b.Name)
+			}
+			b.Secret = oldSec
+		case rawSecret == "" && b.HasSecret:
 			b.Secret = existingSecrets[b.ID]
-		} else {
+		default:
 			b.Secret = rawSecret
 		}
+		b.ClearSecret = false
 		b.HasSecret = b.Secret != ""
 
 		switch strings.ToLower(strings.TrimSpace(b.MsgFormat)) {
@@ -253,7 +276,18 @@ func isBlockedFeishuIP(addr netip.Addr) bool {
 		return true
 	}
 	a := addr.WithZone("").Unmap()
-	return a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast()
+	if !allowLoopbackWebhook && a.IsLoopback() {
+		return true
+	}
+	if a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() {
+		return true
+	}
+	for _, pfx := range blockedFeishuPrefixes {
+		if pfx.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateWebhookURL(raw string) error {
@@ -264,18 +298,42 @@ func validateWebhookURL(raw string) error {
 	if err != nil {
 		return err
 	}
-	if u.Scheme != "https" && u.Scheme != "http" {
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "https" && scheme != "http" {
 		return fmt.Errorf("协议必须为 https 或 http")
 	}
 	if u.User != nil {
 		return fmt.Errorf("URL 严禁嵌入用户名或密码凭据")
 	}
+	if u.Fragment != "" {
+		return fmt.Errorf("URL 禁止包含锚点 (#)")
+	}
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("缺少主机名")
 	}
-	if ipAddr, perr := netip.ParseAddr(host); perr == nil && isBlockedFeishuIP(ipAddr) {
-		return fmt.Errorf("禁止连接链路本地或云元数据地址: %s", ipAddr.String())
+	if portStr := strings.TrimSpace(u.Port()); portStr != "" {
+		portNum, perr := strconv.Atoi(portStr)
+		if perr != nil || portNum <= 0 || portNum > 65535 {
+			return fmt.Errorf("端口无效: %q", portStr)
+		}
+	}
+	lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !allowLoopbackWebhook && (lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost")) {
+		return fmt.Errorf("禁止使用本机回环域名作为 Webhook 地址: %q", host)
+	}
+	if lowHost == "metadata" || lowHost == "instance-data" || lowHost == "metadata.goog" || lowHost == "metadata.google.internal" || strings.HasSuffix(lowHost, ".internal") {
+		return fmt.Errorf("禁止使用云元数据域名作为 Webhook 地址: %q", host)
+	}
+	if ipAddr, perr := netip.ParseAddr(host); perr == nil {
+		if isBlockedFeishuIP(ipAddr) {
+			return fmt.Errorf("禁止连接回环、链路本地、云元数据或未指定地址: %s", ipAddr.String())
+		}
+		return nil
+	}
+	// 拦截非标准整数/八进制/十六进制/缩略变形 IPv4（如 2130706433 / 0x7f000001 / 0177.0.0.1 / 127.1 / 0xa9fea9fe / 0）
+	if reNumericLegacyHost.MatchString(lowHost) {
+		return fmt.Errorf("禁止使用非标准数值 IP 作为 Webhook 主机: %q", host)
 	}
 	return nil
 }
@@ -313,7 +371,9 @@ func normalizeSwitches(in []string) []string {
 
 func normalizeEventTypes(in []string) []string {
 	if len(in) == 0 {
-		return []string{"all"}
+		// 宿主已对入库（含整季聚合）、下载与订阅统一投递 notice.message；
+		// 默认仅消费 notice.message，避免同时消费原始业务事件导致重复卡片或整季入库刷屏。
+		return []string{"notice.message"}
 	}
 	allowed := map[string]bool{
 		"all":               true,
@@ -332,7 +392,10 @@ func normalizeEventTypes(in []string) []string {
 		seen[k] = true
 		out = append(out, k)
 	}
-	if len(out) == 0 || seen["all"] {
+	if len(out) == 0 {
+		return []string{"notice.message"}
+	}
+	if seen["all"] {
 		return []string{"all"}
 	}
 	return out
@@ -402,7 +465,7 @@ func compileBots(bots []BotConfig) []compiledBot {
 			cb.EventSet[ev] = true
 		}
 		if len(b.EventTypes) == 0 {
-			cb.AllowAllEv = true
+			cb.EventSet["notice.message"] = true
 		}
 		for _, sw := range b.Switches {
 			if sw == "全部" {

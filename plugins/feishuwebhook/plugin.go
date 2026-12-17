@@ -295,6 +295,90 @@ func (p *FeishuWebhookPlugin) OnEvent(_ context.Context, ev pluginsdk.PluginEven
 	return nil
 }
 
+// normalizeMediaTypeLabel 将外部/宿主媒体类型（如 tv/movie/电视剧/电影）归一化为标准中文标签；空串保持空串。
+func normalizeMediaTypeLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "tv", "series", "show", "drama", "anime", "电视剧", "剧集", "番剧", "动漫":
+		return "电视剧"
+	case "movie", "film", "电影":
+		return "电影"
+	default:
+		return s
+	}
+}
+
+// normalizeMediaType 归一化媒体类型（兼容 tv/movie 与 电视剧/电影），缺失时按季号或默认「电影」兜底。
+func normalizeMediaType(raw string, season int) string {
+	if label := normalizeMediaTypeLabel(raw); label != "" {
+		return label
+	}
+	if season > 0 {
+		return "电视剧"
+	}
+	return "电影"
+}
+
+func samePendingMediaRequest(a, b MediaRequestRecord) bool {
+	if a.Status != "pending" {
+		return false
+	}
+	mtA := normalizeMediaType(a.MediaType, a.Season)
+	mtB := normalizeMediaType(b.MediaType, b.Season)
+	if mtA != mtB {
+		return false
+	}
+	sA, sB := 0, 0
+	if mtA == "电视剧" {
+		sA = a.Season
+		sB = b.Season
+	}
+	if sA != sB {
+		return false
+	}
+	if a.TMDBID > 0 && b.TMDBID > 0 {
+		return a.TMDBID == b.TMDBID
+	}
+	if a.DoubanID != "" && b.DoubanID != "" {
+		return a.DoubanID == b.DoubanID
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Title), strings.TrimSpace(b.Title)) &&
+		strings.TrimSpace(a.Year) == strings.TrimSpace(b.Year)
+}
+
+// trimMediaRequests 控制审批历史体积，但严禁因为已处理单增长而挤掉任何 pending 待审批单。
+func trimMediaRequests(in []MediaRequestRecord, limit int) []MediaRequestRecord {
+	if limit <= 0 || len(in) <= limit {
+		return in
+	}
+	pendingCount := 0
+	for _, r := range in {
+		if r.Status == "pending" {
+			pendingCount++
+		}
+	}
+	maxProcessed := limit - pendingCount
+	if maxProcessed < 0 {
+		maxProcessed = 0
+	}
+	out := make([]MediaRequestRecord, 0, max(limit, pendingCount))
+	processedKept := 0
+	for _, r := range in {
+		if r.Status == "pending" {
+			out = append(out, r)
+			continue
+		}
+		if processedKept < maxProcessed {
+			out = append(out, r)
+			processedKept++
+		}
+	}
+	return out
+}
+
 // OnSubscribeIntercept 同步拦截 Web 端普通用户求片订阅并推送飞书审批卡片（800ms 硬超时内完成）。
 func (p *FeishuWebhookPlugin) OnSubscribeIntercept(ctx context.Context, req pluginsdk.SubscribeInterceptRequest) (pluginsdk.HookResponse, error) {
 	if req.IsSuperuser {
@@ -307,32 +391,53 @@ func (p *FeishuWebhookPlugin) OnSubscribeIntercept(ctx context.Context, req plug
 
 	title := strings.TrimSpace(anyToString(req.Payload["name"]))
 	if title == "" {
+		title = strings.TrimSpace(anyToString(req.Payload["title"]))
+	}
+	if title == "" {
 		title = strings.TrimSpace(anyToString(req.MediaInfo["title"]))
 	}
 	year := strings.TrimSpace(anyToString(req.Payload["year"]))
 	if year == "" {
 		year = strings.TrimSpace(anyToString(req.MediaInfo["year"]))
 	}
-	mtype := strings.TrimSpace(anyToString(req.Payload["type"]))
-	if mtype == "" {
-		mtype = strings.TrimSpace(anyToString(req.MediaInfo["type"]))
+	season := 0
+	if req.Season != nil && *req.Season > 0 {
+		season = *req.Season
+	} else if s, ok := anyToInt64(req.Payload["season"]); ok && s > 0 {
+		season = int(s)
+	} else if s, ok := anyToInt64(req.MediaInfo["season"]); ok && s > 0 {
+		season = int(s)
 	}
-	if mtype == "" {
-		mtype = "电影"
+	rawType := strings.TrimSpace(anyToString(req.Payload["type"]))
+	if rawType == "" {
+		rawType = strings.TrimSpace(anyToString(req.Payload["media_type"]))
 	}
+	if rawType == "" {
+		rawType = strings.TrimSpace(anyToString(req.MediaInfo["type"]))
+	}
+	mtype := normalizeMediaType(rawType, season)
+
 	var tmdbID int
-	if v, ok := req.Payload["tmdbid"].(float64); ok {
-		tmdbID = int(v)
-	} else if v, ok := req.MediaInfo["tmdb_id"].(float64); ok {
-		tmdbID = int(v)
+	for _, cand := range []any{
+		req.Payload["tmdbid"],
+		req.Payload["tmdb_id"],
+		req.MediaInfo["tmdb_id"],
+		req.MediaInfo["tmdbid"],
+	} {
+		if iv, ok := anyToInt64(cand); ok && iv > 0 {
+			tmdbID = int(iv)
+			break
+		}
 	}
 	doubanID := strings.TrimSpace(anyToString(req.Payload["doubanid"]))
-	season := 0
-	if req.Season != nil {
-		season = *req.Season
+	if doubanID == "" {
+		doubanID = strings.TrimSpace(anyToString(req.Payload["douban_id"]))
+	}
+	if doubanID == "" {
+		doubanID = strings.TrimSpace(anyToString(req.MediaInfo["douban_id"]))
 	}
 
-	rec := p.CreateMediaRequest(ctx, MediaRequestRecord{
+	rec, reused := p.CreateMediaRequest(ctx, MediaRequestRecord{
 		Source:        "web",
 		RequesterName: req.Username,
 		Title:         nonEmpty(title, "未命名媒体"),
@@ -343,58 +448,107 @@ func (p *FeishuWebhookPlugin) OnSubscribeIntercept(ctx context.Context, req plug
 		Season:        season,
 	})
 
-	go func(r MediaRequestRecord) {
-		pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		c, _ := p.snapshotConfig()
-		approvalLink := c.WebBaseURL
-		if approvalLink != "" {
-			approvalLink = approvalLink + "/plugins/" + pluginID
-		}
-		p.DispatchMessage(pushCtx, FeishuMessage{
-			EventType: "approval",
-			MType:     "求片审批",
-			Title:     fmt.Sprintf("🎬 新求片待审批：%s %s", r.Title, r.Year),
-			Text:      fmt.Sprintf("**单号**：`%s`\n**类型**：%s\n**提交人**：%s\n点击下方按钮前往 MoviePilot 飞书插件「求片审批队列」一键批准或拒绝。", r.ID, r.MediaType, r.RequesterName),
-			Link:      approvalLink,
-			Username:  r.RequesterName,
-			Timestamp: p.now(),
-		}, "", "approval")
-	}(rec)
+	if !reused {
+		go func(r MediaRequestRecord) {
+			pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			c, _ := p.snapshotConfig()
+			approvalLink := c.WebBaseURL
+			if approvalLink != "" {
+				approvalLink = approvalLink + "/plugins/" + pluginID
+			}
+			typeLine := r.MediaType
+			if r.MediaType == "电视剧" && r.Season > 0 {
+				typeLine = fmt.Sprintf("%s（第 %d 季）", r.MediaType, r.Season)
+			}
+			p.DispatchMessage(pushCtx, FeishuMessage{
+				EventType: "approval",
+				MType:     "求片审批",
+				Title:     strings.TrimSpace(fmt.Sprintf("🎬 新求片待审批：%s %s", r.Title, r.Year)),
+				Text:      fmt.Sprintf("**单号**：`%s`\n**类型**：%s\n**提交人**：%s\n点击下方按钮前往 MoviePilot 飞书插件「求片审批队列」一键批准或拒绝。", r.ID, typeLine, r.RequesterName),
+				Link:      approvalLink,
+				Username:  r.RequesterName,
+				Timestamp: p.now(),
+			}, "", "approval")
+		}(rec)
+	}
 
+	reason := fmt.Sprintf("求片已提交审核（单号 %s），已通过飞书通知管理员审批", rec.ID)
+	if reused {
+		reason = fmt.Sprintf("该媒体已有待审批求片单（单号 %s），请等待管理员审批", rec.ID)
+	}
 	return pluginsdk.HookResponse{
 		Allow:  false,
 		Source: pluginID,
-		Reason: fmt.Sprintf("求片已提交审核（单号 %s），已通过飞书通知管理员审批", rec.ID),
+		Reason: reason,
+		ModifiedPayload: map[string]any{
+			"pending_approval": true,
+			"request_id":       rec.ID,
+			"deduplicated":     reused,
+		},
 	}, nil
 }
 
-func (p *FeishuWebhookPlugin) loadHistoryOnce(ctx context.Context) {
+func (p *FeishuWebhookPlugin) loadHistoryOnce(ctx context.Context) bool {
 	p.histMu.Lock()
 	if p.histLoaded {
 		p.histMu.Unlock()
-		return
+		return true
 	}
 	p.histMu.Unlock()
 
 	host := p.getHost()
 	if host == nil {
-		return
+		return true
 	}
 	var list []DeliveryRecord
 	found, err := host.KVGet(ctx, kvKeyHistory, &list)
+	if err != nil {
+		pluginsdk.LogWarn("读取飞书推送历史 KV 失败，暂跳过持久化覆盖以保护存量记录", map[string]any{"err": err.Error()})
+		return false
+	}
+
 	p.histMu.Lock()
 	defer p.histMu.Unlock()
 	if !p.histLoaded {
-		p.histLoaded = true
-		if err == nil && found && len(list) > 0 {
-			p.history = list
+		if found && len(list) > 0 {
+			if len(p.history) == 0 {
+				p.history = list
+			} else {
+				// 将 KV 读取失败期间内存新产生的记录与存量记录按 ID 合并去重
+				seen := make(map[string]bool, len(p.history)+len(list))
+				merged := make([]DeliveryRecord, 0, len(p.history)+len(list))
+				for _, item := range p.history {
+					if item.ID != "" && seen[item.ID] {
+						continue
+					}
+					if item.ID != "" {
+						seen[item.ID] = true
+					}
+					merged = append(merged, item)
+				}
+				for _, item := range list {
+					if item.ID != "" && seen[item.ID] {
+						continue
+					}
+					if item.ID != "" {
+						seen[item.ID] = true
+					}
+					merged = append(merged, item)
+				}
+				if len(merged) > maxHistoryRecords {
+					merged = merged[:maxHistoryRecords]
+				}
+				p.history = merged
+			}
 		}
+		p.histLoaded = true
 	}
+	return true
 }
 
 func (p *FeishuWebhookPlugin) appendHistory(ctx context.Context, rec DeliveryRecord) {
-	p.loadHistoryOnce(ctx)
+	loaded := p.loadHistoryOnce(ctx)
 	p.histMu.Lock()
 	p.history = append([]DeliveryRecord{rec}, p.history...)
 	if len(p.history) > maxHistoryRecords {
@@ -403,7 +557,7 @@ func (p *FeishuWebhookPlugin) appendHistory(ctx context.Context, rec DeliveryRec
 	snapshot := append([]DeliveryRecord(nil), p.history...)
 	p.histMu.Unlock()
 
-	if host := p.getHost(); host != nil {
+	if host := p.getHost(); host != nil && loaded {
 		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = host.KVSet(saveCtx, kvKeyHistory, snapshot)
@@ -420,38 +574,73 @@ func (p *FeishuWebhookPlugin) getHistory(ctx context.Context) []DeliveryRecord {
 }
 
 func (p *FeishuWebhookPlugin) clearHistory(ctx context.Context) error {
+	if host := p.getHost(); host != nil {
+		if err := host.KVSet(ctx, kvKeyHistory, []DeliveryRecord{}); err != nil {
+			return err
+		}
+	}
 	p.histMu.Lock()
 	p.history = nil
 	p.histLoaded = true
 	p.histMu.Unlock()
-	if host := p.getHost(); host != nil {
-		return host.KVSet(ctx, kvKeyHistory, []DeliveryRecord{})
-	}
 	return nil
 }
 
-func (p *FeishuWebhookPlugin) loadRequestsOnce(ctx context.Context) {
+func (p *FeishuWebhookPlugin) loadRequestsOnce(ctx context.Context) bool {
 	p.reqMu.Lock()
 	if p.reqLoaded {
 		p.reqMu.Unlock()
-		return
+		return true
 	}
 	p.reqMu.Unlock()
 
 	host := p.getHost()
 	if host == nil {
-		return
+		return true
 	}
 	var list []MediaRequestRecord
 	found, err := host.KVGet(ctx, kvKeyRequests, &list)
+	if err != nil {
+		pluginsdk.LogWarn("读取求片审批单 KV 失败，暂跳过持久化覆盖以保护存量数据", map[string]any{"err": err.Error()})
+		return false
+	}
+
 	p.reqMu.Lock()
 	defer p.reqMu.Unlock()
 	if !p.reqLoaded {
-		p.reqLoaded = true
-		if err == nil && found && len(list) > 0 {
-			p.requests = list
+		if found && len(list) > 0 {
+			for i := range list {
+				list[i].MediaType = normalizeMediaType(list[i].MediaType, list[i].Season)
+			}
+			if len(p.requests) == 0 {
+				p.requests = trimMediaRequests(list, maxRequestRecords)
+			} else {
+				seen := make(map[string]bool, len(p.requests)+len(list))
+				merged := make([]MediaRequestRecord, 0, len(p.requests)+len(list))
+				for _, item := range p.requests {
+					if item.ID != "" && seen[item.ID] {
+						continue
+					}
+					if item.ID != "" {
+						seen[item.ID] = true
+					}
+					merged = append(merged, item)
+				}
+				for _, item := range list {
+					if item.ID != "" && seen[item.ID] {
+						continue
+					}
+					if item.ID != "" {
+						seen[item.ID] = true
+					}
+					merged = append(merged, item)
+				}
+				p.requests = trimMediaRequests(merged, maxRequestRecords)
+			}
 		}
+		p.reqLoaded = true
 	}
+	return true
 }
 
 func (p *FeishuWebhookPlugin) ListMediaRequests(ctx context.Context) []MediaRequestRecord {
@@ -463,8 +652,12 @@ func (p *FeishuWebhookPlugin) ListMediaRequests(ctx context.Context) []MediaRequ
 	return out
 }
 
-func (p *FeishuWebhookPlugin) CreateMediaRequest(ctx context.Context, rec MediaRequestRecord) MediaRequestRecord {
-	p.loadRequestsOnce(ctx)
+func (p *FeishuWebhookPlugin) CreateMediaRequest(ctx context.Context, rec MediaRequestRecord) (MediaRequestRecord, bool) {
+	loaded := p.loadRequestsOnce(ctx)
+	rec.MediaType = normalizeMediaType(rec.MediaType, rec.Season)
+	if rec.MediaType != "电视剧" {
+		rec.Season = 0
+	}
 	if rec.ID == "" {
 		rec.ID = fmt.Sprintf("req-%d-%d", p.now().Unix(), p.reqSeq.Add(1))
 	}
@@ -476,23 +669,30 @@ func (p *FeishuWebhookPlugin) CreateMediaRequest(ctx context.Context, rec MediaR
 	}
 
 	p.reqMu.Lock()
-	p.requests = append([]MediaRequestRecord{rec}, p.requests...)
-	if len(p.requests) > maxRequestRecords {
-		p.requests = p.requests[:maxRequestRecords]
+	// 同媒体待审批去重：若已存在相同媒体的 pending 审批单，直接复用原单号避免刷屏与挤占队列
+	if rec.Status == "pending" {
+		for _, existing := range p.requests {
+			if samePendingMediaRequest(existing, rec) {
+				p.reqMu.Unlock()
+				return existing, true
+			}
+		}
 	}
+	p.requests = append([]MediaRequestRecord{rec}, p.requests...)
+	p.requests = trimMediaRequests(p.requests, maxRequestRecords)
 	snapshot := append([]MediaRequestRecord(nil), p.requests...)
 	p.reqMu.Unlock()
 
-	if host := p.getHost(); host != nil {
+	if host := p.getHost(); host != nil && loaded {
 		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = host.KVSet(saveCtx, kvKeyRequests, snapshot)
 	}
-	return rec
+	return rec, false
 }
 
 func (p *FeishuWebhookPlugin) ReviewMediaRequest(ctx context.Context, reqID string, approve bool, reviewer, note string) (MediaRequestRecord, string, bool) {
-	p.loadRequestsOnce(ctx)
+	loaded := p.loadRequestsOnce(ctx)
 	p.approveMu.Lock()
 	defer p.approveMu.Unlock()
 
@@ -515,6 +715,8 @@ func (p *FeishuWebhookPlugin) ReviewMediaRequest(ctx context.Context, reqID stri
 	}
 	p.reqMu.Unlock()
 
+	rec.MediaType = normalizeMediaType(rec.MediaType, rec.Season)
+
 	if approve {
 		host := p.getHost()
 		if host == nil {
@@ -523,7 +725,7 @@ func (p *FeishuWebhookPlugin) ReviewMediaRequest(ctx context.Context, reqID stri
 		addReq := pluginsdk.AddSubscribeRequest{
 			Title:         rec.Title,
 			Year:          rec.Year,
-			Type:          nonEmpty(rec.MediaType, "电影"),
+			Type:          rec.MediaType,
 			DoubanID:      rec.DoubanID,
 			Username:      rec.RequesterName,
 			UserNote:      fmt.Sprintf("求片审批通过(%s by %s)", rec.ID, reviewer),
@@ -569,10 +771,11 @@ func (p *FeishuWebhookPlugin) ReviewMediaRequest(ctx context.Context, reqID stri
 			break
 		}
 	}
+	p.requests = trimMediaRequests(p.requests, maxRequestRecords)
 	snapshot := append([]MediaRequestRecord(nil), p.requests...)
 	p.reqMu.Unlock()
 
-	if host := p.getHost(); host != nil {
+	if host := p.getHost(); host != nil && loaded {
 		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = host.KVSet(saveCtx, kvKeyRequests, snapshot)
@@ -718,11 +921,12 @@ func (p *FeishuWebhookPlugin) handleRoute(ctx context.Context, method, path stri
 			"bot_id":                  "feishu-main",
 			"webhook_url":             "",
 			"secret":                  "",
+			"clear_secret":            false,
 			"keyword_hint":            "",
 			"msg_format":              "interactive",
 			"card_template":           "auto",
 			"switches":                []string{"全部"},
-			"event_types":             []string{"all"},
+			"event_types":             []string{"notice.message"},
 			"include_regex":           "",
 			"exclude_regex":           "",
 			"at_all":                  false,
@@ -938,6 +1142,7 @@ func (p *FeishuWebhookPlugin) handleSavePrimaryConfig(ctx context.Context, body 
 		BotName         string   `json:"bot_name"`
 		WebhookURL      string   `json:"webhook_url"`
 		Secret          string   `json:"secret"`
+		ClearSecret     bool     `json:"clear_secret"`
 		KeywordHint     string   `json:"keyword_hint"`
 		MsgFormat       string   `json:"msg_format"`
 		CardTemplate    string   `json:"card_template"`
@@ -984,8 +1189,12 @@ func (p *FeishuWebhookPlugin) handleSavePrimaryConfig(ctx context.Context, body 
 		}
 		botID := nonEmpty(req.BotID, "feishu-main")
 		secretVal := strings.TrimSpace(req.Secret)
-		if secretVal == "" && len(cur.Bots) > 0 && cur.Bots[0].Secret != "" {
+		hasExistingSecret := len(cur.Bots) > 0 && cur.Bots[0].ID == botID && cur.Bots[0].Secret != ""
+		if !req.ClearSecret && secretVal == "" && hasExistingSecret {
 			secretVal = cur.Bots[0].Secret
+		}
+		if req.ClearSecret {
+			secretVal = ""
 		}
 		primary := BotConfig{
 			ID:           botID,
@@ -993,7 +1202,8 @@ func (p *FeishuWebhookPlugin) handleSavePrimaryConfig(ctx context.Context, body 
 			Enabled:      botEnabled,
 			WebhookURL:   req.WebhookURL,
 			Secret:       secretVal,
-			HasSecret:    secretVal != "",
+			HasSecret:    !req.ClearSecret && secretVal != "",
+			ClearSecret:  req.ClearSecret,
 			KeywordHint:  req.KeywordHint,
 			MsgFormat:    req.MsgFormat,
 			CardTemplate: req.CardTemplate,
@@ -1027,14 +1237,16 @@ func (p *FeishuWebhookPlugin) handleUpsertBot(ctx context.Context, body []byte) 
 	if strings.TrimSpace(b.ID) == "" {
 		return pluginsdk.Fail("机器人 ID 不能为空")
 	}
-	b.ShowLinkBtn = true
 
 	cur, _ := p.snapshotConfig()
 	next := cur.Clone()
 	replaced := false
 	for i := range next.Bots {
 		if next.Bots[i].ID == strings.TrimSpace(b.ID) {
-			if (strings.TrimSpace(b.Secret) == "" || strings.TrimSpace(b.Secret) == secretMaskSentinel) && next.Bots[i].Secret != "" {
+			if b.ClearSecret {
+				b.Secret = ""
+				b.HasSecret = false
+			} else if (strings.TrimSpace(b.Secret) == secretMaskSentinel || (strings.TrimSpace(b.Secret) == "" && b.HasSecret)) && next.Bots[i].Secret != "" {
 				b.Secret = next.Bots[i].Secret
 				b.HasSecret = true
 			}

@@ -12,6 +12,7 @@ interface BotConfig {
   webhook_url: string
   secret?: string
   has_secret?: boolean
+  clear_secret?: boolean
   msg_format: 'interactive' | 'post' | 'text'
   card_template: string
   switches: string[]
@@ -58,6 +59,7 @@ interface MediaRequestRecord {
   title: string
   year?: string
   media_type: string
+  season?: number
   requester_name: string
   created_at: string
   reviewed_by?: string
@@ -135,10 +137,11 @@ function emptyBot(idx: number): BotConfig {
     webhook_url: '',
     secret: '',
     has_secret: false,
+    clear_secret: false,
     msg_format: 'interactive',
     card_template: 'auto',
     switches: ['全部'],
-    event_types: ['all'],
+    event_types: ['notice.message'],
     include_regex: '',
     exclude_regex: '',
     at_all: false,
@@ -251,7 +254,8 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
         ...nextCfg,
         bots: nextCfg.bots.map((b) => ({
           ...b,
-          secret: b.secret ? b.secret : b.has_secret ? secretSentinel : '',
+          secret: b.clear_secret ? '' : b.secret ? b.secret : b.has_secret ? secretSentinel : '',
+          clear_secret: Boolean(b.clear_secret),
         })),
       }
       const res: any = await api.post(`${base}/config`, payload)
@@ -281,8 +285,9 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
     setDraftBot({
       ...b,
       secret: '',
+      clear_secret: false,
       switches: Array.isArray(b.switches) && b.switches.length ? [...b.switches] : ['全部'],
-      event_types: Array.isArray(b.event_types) && b.event_types.length ? [...b.event_types] : ['all'],
+      event_types: Array.isArray(b.event_types) && b.event_types.length ? [...b.event_types] : ['notice.message'],
     })
   }
 
@@ -300,11 +305,13 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
   const commitDraftBot = async () => {
     if (!draftBot) return
     const existing = editingIdx !== null && editingIdx >= 0 ? config.bots[editingIdx] : null
-    const keepOldSecret = !draftBot.secret && Boolean(existing?.has_secret)
+    const wantClear = Boolean(draftBot.clear_secret) && !draftBot.secret
+    const keepOldSecret = !wantClear && !draftBot.secret && Boolean(existing?.has_secret)
     const botToSave: BotConfig = {
       ...draftBot,
-      secret: keepOldSecret ? secretSentinel : draftBot.secret || '',
-      has_secret: Boolean(draftBot.secret || keepOldSecret),
+      secret: wantClear ? '' : keepOldSecret ? secretSentinel : draftBot.secret || '',
+      has_secret: wantClear ? false : Boolean(draftBot.secret || keepOldSecret),
+      clear_secret: wantClear,
     }
     const nextBots = [...config.bots]
     if (editingIdx !== null && editingIdx >= 0) nextBots[editingIdx] = botToSave
@@ -522,12 +529,41 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label>签名校验密钥 Secret（可选）</Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label>签名校验密钥 Secret（可选）</Label>
+                    {editingIdx !== null && editingIdx >= 0 && config.bots[editingIdx]?.has_secret && !draftBot.secret && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraftBot({
+                            ...draftBot,
+                            clear_secret: !draftBot.clear_secret,
+                            has_secret: draftBot.clear_secret ? true : false,
+                          })
+                        }
+                        className="text-xs text-[var(--accent)] hover:underline"
+                      >
+                        {draftBot.clear_secret ? '取消清空' : '清空已存密钥'}
+                      </button>
+                    )}
+                  </div>
                   <Input
                     type="password"
                     value={draftBot.secret || ''}
-                    placeholder={draftBot.has_secret ? '已保存密钥（留空保持不变）' : '飞书安全设置中的签名校验密钥'}
-                    onChange={(e: any) => setDraftBot({ ...draftBot, secret: e.target.value })}
+                    placeholder={
+                      draftBot.clear_secret
+                        ? '保存后将清空已存密钥（切回无验签模式）'
+                        : draftBot.has_secret
+                          ? '已保存密钥（留空保持不变，可点右上清空）'
+                          : '飞书安全设置中的签名校验密钥'
+                    }
+                    onChange={(e: any) =>
+                      setDraftBot({
+                        ...draftBot,
+                        secret: e.target.value,
+                        clear_secret: e.target.value ? false : draftBot.clear_secret,
+                      })
+                    }
                   />
                 </div>
                 <div className="space-y-1">
@@ -798,7 +834,10 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                         <span className="text-sm font-medium text-[var(--fg-primary)]">
                           {r.title} {r.year}
                         </span>
-                        <Badge tone="neutral">{r.media_type}</Badge>
+                        <Badge tone="neutral">
+                          {r.media_type}
+                          {r.media_type === '电视剧' && r.season && r.season > 0 ? ` · 第 ${r.season} 季` : ''}
+                        </Badge>
                         <Badge tone={r.status === 'approved' ? 'ok' : r.status === 'rejected' ? 'err' : 'warn'}>
                           {r.status === 'approved' ? '已批准' : r.status === 'rejected' ? '已拒绝' : '待审批'}
                         </Badge>

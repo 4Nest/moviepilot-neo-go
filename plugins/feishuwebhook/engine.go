@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,10 +59,145 @@ func anyToString(v any) string {
 	switch t := v.(type) {
 	case string:
 		return t
+	case json.Number:
+		return t.String()
+	case int:
+		return strconv.Itoa(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case uint64:
+		return strconv.FormatUint(t, 10)
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return ""
+		}
+		if math.Trunc(t) == t && t >= math.MinInt64 && t <= math.MaxInt64 {
+			return strconv.FormatInt(int64(t), 10)
+		}
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case float32:
+		f := float64(t)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return ""
+		}
+		if math.Trunc(f) == f {
+			return strconv.FormatInt(int64(f), 10)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 32)
 	case fmt.Stringer:
 		return t.String()
 	default:
 		return fmt.Sprintf("%v", v)
+	}
+}
+
+func anyToInt64(v any) (int64, bool) {
+	if v == nil {
+		return 0, false
+	}
+	switch t := v.(type) {
+	case int:
+		return int64(t), true
+	case int32:
+		return int64(t), true
+	case int64:
+		return t, true
+	case uint:
+		return int64(t), true
+	case uint64:
+		return int64(t), true
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return 0, false
+		}
+		return int64(t), true
+	case float32:
+		return int64(t), true
+	case json.Number:
+		if iv, err := t.Int64(); err == nil {
+			return iv, true
+		}
+		if fv, err := t.Float64(); err == nil {
+			return int64(fv), true
+		}
+		return 0, false
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return 0, false
+		}
+		iv, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return iv, true
+	default:
+		return 0, false
+	}
+}
+
+func anyToBool(v any, def bool) bool {
+	if v == nil {
+		return def
+	}
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "true", "1", "yes", "on":
+			return true
+		case "false", "0", "no", "off":
+			return false
+		default:
+			return def
+		}
+	case float64:
+		return t != 0
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	default:
+		return def
+	}
+}
+
+func formatByteSize(bytes int64) string {
+	if bytes <= 0 {
+		return ""
+	}
+	const (
+		kb = 1024.0
+		mb = kb * 1024.0
+		gb = mb * 1024.0
+		tb = gb * 1024.0
+	)
+	b := float64(bytes)
+	switch {
+	case b >= tb:
+		return fmt.Sprintf("%.2f TB", b/tb)
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", b/gb)
+	case b >= mb:
+		return fmt.Sprintf("%.2f MB", b/mb)
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", b/kb)
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}
+
+func formatSeasonEpisode(season int64, hasSeason bool, episode int64, hasEpisode bool) string {
+	switch {
+	case hasSeason && season > 0 && hasEpisode && episode > 0:
+		return fmt.Sprintf("S%02dE%02d", season, episode)
+	case hasSeason && season > 0:
+		return fmt.Sprintf("第 %d 季", season)
+	case hasEpisode && episode > 0:
+		return fmt.Sprintf("第 %d 集", episode)
+	default:
+		return ""
 	}
 }
 
@@ -121,13 +259,21 @@ func BuildMessageFromEvent(evType string, payload map[string]any, now time.Time)
 		}
 
 	case "transfer.complete":
+		// 对齐 pluginsdk.TransferCompleteEventData 标准字段
 		title := strings.TrimSpace(anyToString(payload["title"]))
 		year := strings.TrimSpace(anyToString(payload["year"]))
-		mediaType := strings.TrimSpace(anyToString(payload["type"]))
-		dest := strings.TrimSpace(anyToString(payload["dest"]))
-		seasons := strings.TrimSpace(anyToString(payload["seasons"]))
-		episodes := strings.TrimSpace(anyToString(payload["episodes"]))
+		mediaType := normalizeMediaTypeLabel(anyToString(payload["media_type"]))
+		destPath := strings.TrimSpace(anyToString(payload["dest_path"]))
+		if destPath == "" {
+			destPath = strings.TrimSpace(anyToString(payload["cloud_path"]))
+		}
+		if destPath == "" {
+			destPath = strings.TrimSpace(anyToString(payload["strm_path"]))
+		}
 		storage := strings.TrimSpace(anyToString(payload["dest_storage"]))
+		season, hasSeason := anyToInt64(payload["season"])
+		episode, hasEpisode := anyToInt64(payload["episode"])
+		success := anyToBool(payload["success"], true)
 
 		msg.MType = "整理入库"
 		displayTitle := title
@@ -137,17 +283,24 @@ func BuildMessageFromEvent(evType string, payload map[string]any, now time.Time)
 		if displayTitle == "" {
 			displayTitle = "媒体文件"
 		}
-		msg.Title = fmt.Sprintf("入库完成：%s", displayTitle)
+		if success {
+			msg.Title = fmt.Sprintf("入库完成：%s", displayTitle)
+		} else {
+			msg.Title = fmt.Sprintf("入库失败：%s", displayTitle)
+		}
 
 		var lines []string
+		if !success {
+			lines = append(lines, "**状态**：整理失败，请前往 MoviePilot 历史记录排查")
+		}
 		if mediaType != "" {
 			lines = append(lines, fmt.Sprintf("**类型**：%s", mediaType))
 		}
-		if seasons != "" || episodes != "" {
-			lines = append(lines, fmt.Sprintf("**季集**：%s %s", seasons, episodes))
+		if se := formatSeasonEpisode(season, hasSeason, episode, hasEpisode); se != "" {
+			lines = append(lines, fmt.Sprintf("**季集**：%s", se))
 		}
-		if dest != "" {
-			lines = append(lines, fmt.Sprintf("**入库路径**：`%s`", dest))
+		if destPath != "" {
+			lines = append(lines, fmt.Sprintf("**入库路径**：`%s`", destPath))
 		}
 		if storage != "" {
 			lines = append(lines, fmt.Sprintf("**目标存储**：%s", storage))
@@ -155,57 +308,66 @@ func BuildMessageFromEvent(evType string, payload map[string]any, now time.Time)
 		msg.Text = strings.Join(lines, "\n")
 
 	case "download.added":
+		// 对齐 pluginsdk.DownloadAddedEventData 标准字段
 		title := strings.TrimSpace(anyToString(payload["title"]))
-		torrentName := strings.TrimSpace(anyToString(payload["torrent_name"]))
-		size := strings.TrimSpace(anyToString(payload["size"]))
 		downloader := strings.TrimSpace(anyToString(payload["downloader"]))
-		username := strings.TrimSpace(anyToString(payload["username"]))
+		savePath := strings.TrimSpace(anyToString(payload["save_path"]))
+		var sizeDisplay string
+		if szBytes, ok := anyToInt64(payload["size"]); ok && szBytes > 0 {
+			sizeDisplay = formatByteSize(szBytes)
+		} else if rawSize, ok := payload["size"].(string); ok {
+			sizeDisplay = strings.TrimSpace(rawSize)
+		}
 
 		msg.MType = "资源下载"
-		msg.Username = username
-		if title == "" {
-			title = torrentName
-		}
 		if title == "" {
 			title = "新下载任务"
 		}
 		msg.Title = fmt.Sprintf("开始下载：%s", title)
 
 		var lines []string
-		if torrentName != "" && torrentName != title {
-			lines = append(lines, fmt.Sprintf("**种子**：%s", torrentName))
-		}
-		if size != "" {
-			lines = append(lines, fmt.Sprintf("**体积**：%s", size))
+		if sizeDisplay != "" {
+			lines = append(lines, fmt.Sprintf("**体积**：%s", sizeDisplay))
 		}
 		if downloader != "" {
 			lines = append(lines, fmt.Sprintf("**下载器**：%s", downloader))
 		}
+		if savePath != "" {
+			lines = append(lines, fmt.Sprintf("**保存路径**：`%s`", savePath))
+		}
 		msg.Text = strings.Join(lines, "\n")
 
 	case "subscribe.matched":
+		// 对齐 pluginsdk.SubscribeMatchedEventData 标准字段
 		title := strings.TrimSpace(anyToString(payload["title"]))
-		season := strings.TrimSpace(anyToString(payload["season"]))
+		year := strings.TrimSpace(anyToString(payload["year"]))
+		mediaType := normalizeMediaTypeLabel(anyToString(payload["media_type"]))
+		season, hasSeason := anyToInt64(payload["season"])
 		site := strings.TrimSpace(anyToString(payload["site"]))
-		torrent := strings.TrimSpace(anyToString(payload["torrent_name"]))
-		username := strings.TrimSpace(anyToString(payload["username"]))
+		torrentTitle := strings.TrimSpace(anyToString(payload["torrent_title"]))
 
 		msg.MType = "订阅"
-		msg.Username = username
-		if title == "" {
-			title = "订阅任务"
+		displayTitle := title
+		if year != "" && !strings.Contains(displayTitle, year) {
+			displayTitle = fmt.Sprintf("%s (%s)", displayTitle, year)
 		}
-		msg.Title = fmt.Sprintf("订阅命中：%s", title)
+		if displayTitle == "" {
+			displayTitle = "订阅任务"
+		}
+		msg.Title = fmt.Sprintf("订阅命中：%s", displayTitle)
 
 		var lines []string
-		if season != "" {
-			lines = append(lines, fmt.Sprintf("**季数**：第 %s 季", season))
+		if mediaType != "" {
+			lines = append(lines, fmt.Sprintf("**类型**：%s", mediaType))
+		}
+		if hasSeason && season > 0 {
+			lines = append(lines, fmt.Sprintf("**季数**：第 %d 季", season))
 		}
 		if site != "" {
 			lines = append(lines, fmt.Sprintf("**站点**：%s", site))
 		}
-		if torrent != "" {
-			lines = append(lines, fmt.Sprintf("**命中资源**：%s", torrent))
+		if torrentTitle != "" {
+			lines = append(lines, fmt.Sprintf("**命中资源**：%s", torrentTitle))
 		}
 		msg.Text = strings.Join(lines, "\n")
 
@@ -299,7 +461,7 @@ func (p *FeishuWebhookPlugin) DispatchMessage(ctx context.Context, msg FeishuMes
 	targetBotID = strings.TrimSpace(targetBotID)
 	for _, cb := range compiled {
 		if targetBotID != "" {
-			if cb.Bot.ID != targetBotID {
+			if cb.Bot.ID != targetBotID || !cb.Bot.Enabled {
 				continue
 			}
 		} else {

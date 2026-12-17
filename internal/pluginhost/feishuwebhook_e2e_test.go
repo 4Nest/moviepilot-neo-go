@@ -61,7 +61,7 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 	}
 
 	binOut := filepath.Join(pluginDir, "feishuwebhook")
-	cmd := exec.Command("go", "build", "-o", binOut, "./plugins/feishuwebhook")
+	cmd := exec.Command("go", "build", "-tags", "feishuwebhook_e2e_loopback", "-o", binOut, "./plugins/feishuwebhook")
 	cmd.Dir = repoRoot
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("编译 FeishuWebhook 二进制失败: %v\n%s", err, string(out))
@@ -167,7 +167,6 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 				"msg_format":    "interactive",
 				"card_template": "auto",
 				"switches":      []string{"整理入库", "求片审批"},
-				"event_types":   []string{"all"},
 				"show_link_btn": true,
 			},
 		},
@@ -177,7 +176,15 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 		t.Fatalf("保存配置失败: status=%d err=%v body=%s", status, err, string(raw))
 	}
 
-	// 2. 经 notify.Dispatcher 发出「整理入库」广播（无主渠道时照常送达插件）
+	// 2. 经 notify.Dispatcher 发出「整理入库」广播（无主渠道时照常送达插件），同时派发 transfer.complete 验证默认不双发
+	bus.Publish(ctx, domain.EventTransferComplete, map[string]any{
+		"transfer_id": 1,
+		"title":       "沙丘2",
+		"year":        "2024",
+		"media_type":  "movie",
+		"dest_path":   "/media/movies/Dune.mkv",
+		"success":     true,
+	})
 	if err := notifier.Enqueue(domain.NotificationMessage{
 		MType: "整理入库",
 		Title: "沙丘2 (2024) 已入库",
@@ -209,15 +216,26 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 		t.Fatalf("飞书载荷缺少交互卡片或加签字段: %+v", first)
 	}
 
-	// 3. 验证同步 subscribe.intercept Hook + 后台审批自动调用宿主 AddSubscribe
+	// 3. 验证同步 subscribe.intercept Hook（含 tv 类型归一化、季号保留与同媒体去重）+ 后台审批自动调用宿主 AddSubscribe
 	dec := mgr.InvokeSubscribeIntercept(ctx, "bob", false, map[string]any{
-		"name":   "星际穿越",
-		"year":   "2014",
-		"type":   "电影",
-		"tmdbid": float64(157336),
+		"name":   "三体",
+		"year":   "2024",
+		"type":   "tv",
+		"tmdbid": float64(108545),
+		"season": 2,
 	})
 	if dec.Allow {
 		t.Fatalf("期望普通用户求片被 FeishuWebhook 拦截，实际 Allow=true")
+	}
+	dupDec := mgr.InvokeSubscribeIntercept(ctx, "bob", false, map[string]any{
+		"name":   "三体",
+		"year":   "2024",
+		"type":   "电视剧",
+		"tmdbid": float64(108545),
+		"season": 2,
+	})
+	if dupDec.Allow || dupDec.ModifiedPayload["deduplicated"] != true {
+		t.Fatalf("期望同剧同季重复求片去重，实际: %+v", dupDec)
 	}
 
 	_, reqRaw, _, err := mgr.InvokeAction(ctx, "FeishuWebhook", "/requests", http.MethodGet, nil, nil)
@@ -233,7 +251,7 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 	}
 	_ = json.Unmarshal(reqRaw, &reqResp)
 	if len(reqResp.Data.Items) != 1 {
-		t.Fatalf("期望 1 条待审批求片，实际: %s", string(reqRaw))
+		t.Fatalf("期望去重后仍为 1 条待审批求片，实际: %s", string(reqRaw))
 	}
 
 	revBody, _ := json.Marshal(map[string]any{
@@ -246,9 +264,9 @@ func TestFeishuWebhookRealSubprocessEventBusE2E(t *testing.T) {
 		t.Fatalf("审批失败: err=%v body=%s", err, string(revRaw))
 	}
 	subGW.mu.Lock()
-	addedCount := len(subGW.added)
+	added := append([]pluginsdk.AddSubscribeRequest(nil), subGW.added...)
 	subGW.mu.Unlock()
-	if addedCount != 1 {
-		t.Fatalf("期望审批通过后自动调用宿主 AddSubscribe 1 次，实际 %d", addedCount)
+	if len(added) != 1 || added[0].Type != "电视剧" || added[0].Season == nil || *added[0].Season != 2 {
+		t.Fatalf("期望审批通过后自动调用宿主 AddSubscribe（Type=电视剧 Season=2），实际 %+v", added)
 	}
 }
