@@ -410,7 +410,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5">
+            <div className="flex items-center gap-2 rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5">
               <span className="text-xs text-[var(--fg-secondary)]">启用转发</span>
               <Switch
                 checked={config.enabled}
@@ -447,21 +447,21 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
         </div>
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+          <div className="rounded-lg bg-[var(--surface-recessed)] p-3">
             <div className="text-[11px] text-[var(--fg-muted)]">已配置 Webhook</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--fg-primary)]">{stats.totalBots}</div>
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-[var(--fg-primary)]">{stats.totalBots}</div>
           </div>
-          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+          <div className="rounded-lg bg-[var(--surface-recessed)] p-3">
             <div className="text-[11px] text-[var(--fg-muted)]">启用中</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--status-ok)]">{stats.activeBots}</div>
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-[var(--status-ok)]">{stats.activeBots}</div>
           </div>
-          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+          <div className="rounded-lg bg-[var(--surface-recessed)] p-3">
             <div className="text-[11px] text-[var(--fg-muted)]">待审批求片</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--status-warn)]">{stats.pendingReqs}</div>
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-[var(--status-warn)]">{stats.pendingReqs}</div>
           </div>
-          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+          <div className="rounded-lg bg-[var(--surface-recessed)] p-3">
             <div className="text-[11px] text-[var(--fg-muted)]">推送成功 / 失败</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--fg-primary)]">
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-[var(--fg-primary)]">
               <span className="text-[var(--status-ok)]">{stats.sent}</span>
               <span className="mx-1 text-[var(--fg-muted)]">/</span>
               <span className="text-[var(--status-err)]">{stats.failed}</span>
@@ -493,7 +493,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
           </div>
 
           {draftBot && (
-            <Surface padding="md" className="space-y-4 border-[var(--accent)]/50">
+            <Surface padding="md" className="space-y-4 border-[var(--accent-primary)]/50">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-[var(--fg-primary)]">
                   {editingIdx === -1 ? '新增飞书群 Webhook 机器人' : `编辑机器人：${draftBot.name}`}
@@ -541,7 +541,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                             has_secret: draftBot.clear_secret ? true : false,
                           })
                         }
-                        className="text-xs text-[var(--accent)] hover:underline"
+                        className="text-xs text-[var(--accent-text)] hover:underline"
                       >
                         {draftBot.clear_secret ? '取消清空' : '清空已存密钥'}
                       </button>
@@ -579,7 +579,9 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   <Select
                     value={draftBot.msg_format}
                     options={FORMAT_OPTIONS}
-                    onChange={(v: any) => setDraftBot({ ...draftBot, msg_format: typeof v === 'string' ? v : v.target.value })}
+                    onValueChange={(v: string) =>
+                      setDraftBot({ ...draftBot, msg_format: v as BotConfig['msg_format'] })
+                    }
                   />
                 </div>
                 <div className="space-y-1">
@@ -587,7 +589,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   <Select
                     value={draftBot.card_template}
                     options={TEMPLATE_OPTIONS}
-                    onChange={(v: any) => setDraftBot({ ...draftBot, card_template: typeof v === 'string' ? v : v.target.value })}
+                    onValueChange={(v: string) => setDraftBot({ ...draftBot, card_template: v })}
                   />
                 </div>
                 <div className="space-y-1.5 md:col-span-2">
@@ -602,8 +604,8 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                           onClick={() => toggleDraftSwitch(sw)}
                           className={`rounded-md border px-2.5 py-1 text-xs transition ${
                             active
-                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
-                              : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--fg-secondary)]'
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
+                              : 'border-transparent bg-[var(--surface-recessed)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]'
                           }`}
                         >
                           {sw}
@@ -699,7 +701,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                 <Surface key={b.id} padding="md" className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <StatusDot tone={b.enabled ? 'ok' : 'idle'} />
+                      <StatusDot status={b.enabled ? 'ok' : 'idle'} />
                       <span className="text-sm font-semibold text-[var(--fg-primary)]">{b.name}</span>
                       <Badge tone="neutral">{b.id}</Badge>
                       <Badge tone="info">{b.msg_format}</Badge>
@@ -764,7 +766,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   value={config.dedup_window_sec}
                   min={0}
                   max={300}
-                  onChange={(v: any) => setConfig((c) => ({ ...c, dedup_window_sec: Number(v) || 0 }))}
+                  onValueChange={(v: number) => setConfig((c) => ({ ...c, dedup_window_sec: Number.isFinite(v) ? v : 0 }))}
                 />
               </div>
               <div className="space-y-1">
@@ -773,7 +775,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   value={config.timeout_sec}
                   min={2}
                   max={30}
-                  onChange={(v: any) => setConfig((c) => ({ ...c, timeout_sec: Number(v) || 10 }))}
+                  onValueChange={(v: number) => setConfig((c) => ({ ...c, timeout_sec: Number.isFinite(v) ? v : 10 }))}
                 />
               </div>
               <div className="space-y-1">
@@ -782,10 +784,10 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   value={config.max_retries}
                   min={0}
                   max={5}
-                  onChange={(v: any) => setConfig((c) => ({ ...c, max_retries: Number(v) || 0 }))}
+                  onValueChange={(v: number) => setConfig((c) => ({ ...c, max_retries: Number.isFinite(v) ? v : 0 }))}
                 />
               </div>
-              <div className="flex items-center justify-between rounded-lg border border-[var(--border-hairline)] p-3">
+              <div className="flex items-center justify-between rounded-lg bg-[var(--surface-recessed)] p-3">
                 <div>
                   <div className="text-xs font-medium text-[var(--fg-primary)]">开启 Web 端普通用户求片审批</div>
                   <div className="text-[11px] text-[var(--fg-muted)]">拦截非管理员订阅请求并推飞书 Webhook 审批卡片</div>
@@ -827,7 +829,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                 {requests.map((r) => (
                   <div
                     key={r.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-recessed)] p-3"
                   >
                     <div className="space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
@@ -842,7 +844,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                           {r.status === 'approved' ? '已批准' : r.status === 'rejected' ? '已拒绝' : '待审批'}
                         </Badge>
                       </div>
-                      <div className="text-xs text-[var(--fg-muted)]">
+                      <div className="text-xs tabular-nums text-[var(--fg-muted)]">
                         单号 <span className="font-mono">{r.id}</span> · 提交人{' '}
                         <span className="mp-privacy">{r.requester_name}</span> · {r.created_at}
                         {r.subscribe_id ? ` · 订阅 #${r.subscribe_id}` : ''}
@@ -876,7 +878,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                 <Select
                   value={simMType}
                   options={ALL_SWITCHES.filter((s) => s !== '全部').map((s) => ({ value: s, label: s }))}
-                  onChange={(v: any) => setSimMType(typeof v === 'string' ? v : v.target.value)}
+                  onValueChange={(v: string) => setSimMType(v)}
                 />
               </div>
               <div className="space-y-1">
@@ -889,7 +891,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                     { value: 'download.added', label: 'download.added（新增下载）' },
                     { value: 'subscribe.matched', label: 'subscribe.matched（订阅命中）' },
                   ]}
-                  onChange={(v: any) => setSimEvent(typeof v === 'string' ? v : v.target.value)}
+                  onValueChange={(v: string) => setSimEvent(v)}
                 />
               </div>
               <div className="space-y-1 md:col-span-2">
@@ -908,7 +910,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
 
             {simResult && (
               <div className="space-y-2 pt-2">
-                <div className="flex items-center gap-2 text-xs text-[var(--fg-secondary)]">
+                <div className="flex items-center gap-2 text-xs tabular-nums text-[var(--fg-secondary)]">
                   <FlaskConical className="h-3.5 w-3.5" />
                   <span>
                     场景：{simResult.mtype} · 时段内：{simResult.in_time_range ? '是' : '否（免打扰）'} · 命中{' '}
@@ -918,7 +920,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                 {simResult.results.map((r) => (
                   <div
                     key={r.bot_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-recessed)] px-3 py-2 text-xs"
                   >
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-[var(--fg-primary)]">{r.bot_name}</span>
@@ -971,7 +973,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   <tbody>
                     {history.map((h) => (
                       <tr key={h.id} className="border-b border-[var(--border-hairline)]/60">
-                        <td className="whitespace-nowrap py-2 pr-3 font-mono text-[var(--fg-muted)]">{h.time}</td>
+                        <td className="whitespace-nowrap py-2 pr-3 font-mono tabular-nums text-[var(--fg-muted)]">{h.time}</td>
                         <td className="py-2 pr-3 text-[var(--fg-primary)]">{h.bot_name}</td>
                         <td className="py-2 pr-3">
                           <Badge tone="neutral">{h.mtype || h.event_type}</Badge>
@@ -982,7 +984,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                         </td>
                         <td className="whitespace-nowrap py-2">
                           <Badge tone={h.success ? 'ok' : 'err'}>{h.success ? '成功' : '失败'}</Badge>
-                          <span className="ml-1.5 font-mono text-[var(--fg-muted)]">{h.latency_ms}ms</span>
+                          <span className="ml-1.5 font-mono tabular-nums text-[var(--fg-muted)]">{h.latency_ms}ms</span>
                         </td>
                       </tr>
                     ))}
@@ -1000,7 +1002,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
         title="清空推送历史"
         description="确认清空全部飞书 Webhook 推送历史记录？"
         confirmText="确认清空"
-        variant="danger"
+        tone="danger"
         onConfirm={() => void clearHistory()}
       />
     </div>
