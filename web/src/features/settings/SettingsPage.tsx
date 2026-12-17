@@ -1662,7 +1662,14 @@ export default function SettingsPage() {
         return false
       }
       if (successMsg) toast.success(successMsg)
+      if (key === 'IndexerSites' && Array.isArray(payload)) {
+        const parsedIds = payload
+          .map(v => Number(v))
+          .filter(id => Number.isInteger(id) && id > 0)
+        queryClient.setQueryData(['system', 'setting', 'IndexerSites'], parsedIds)
+      }
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'setting', key] })
       if (key === 'Directories') {
         void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
       }
@@ -3892,7 +3899,7 @@ export default function SettingsPage() {
                       )}
                     >
                       <StatusDot status={site.is_active === false ? 'idle' : 'ok'} />
-                      <span>{site.name}</span>
+                      <span className="mp-privacy">{site.name}</span>
                     </button>
                   )
                 })}
@@ -4122,7 +4129,7 @@ export default function SettingsPage() {
                       )}
                     >
                       <StatusDot status={site.is_active === false ? 'idle' : 'ok'} />
-                      <span>{site.name}</span>
+                      <span className="mp-privacy">{site.name}</span>
                     </button>
                   )
                 })}
