@@ -202,6 +202,9 @@ type Manager struct {
 	cronTickInterval time.Duration // 默认 30s，测试可覆写
 	cronInFlightMu   sync.Mutex
 	cronInFlight     map[string]context.CancelFunc // key: lower(pluginID)+":"+jobID 单飞表（BUG-256）
+
+	httpClientOnce    sync.Once
+	defaultHTTPClient *http.Client
 }
 
 // NewManager 创建插件宿主，启动宿主侧 /host/v1/* UDS 能力桥，回收上次残留孤儿进程组并清理过期临时文件。

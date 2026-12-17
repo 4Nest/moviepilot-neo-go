@@ -49,6 +49,11 @@ func (s *Server) registerSPAFallback() {
 				fileServer.ServeHTTP(w, r)
 				return
 			}
+			// 缺失的带哈希构建产物严禁回退 200 index.html（防止 MIME 报错及 Service Worker CacheFirst 缓存毒化）
+			if strings.HasPrefix(clean, "assets/") {
+				http.NotFound(w, r)
+				return
+			}
 		}
 
 		// 前端 History 模式路由统一回退到 index.html（永不缓存 HTML 防止发版旧壳）

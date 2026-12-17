@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -193,18 +194,9 @@ func normalizeDomainToBaseURL(raw, suffix string) string {
 }
 
 func (s *Server) newConfiguredHTTPClient(ctx context.Context, timeout time.Duration, useProxy bool) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if useProxy {
-		proxyStr := s.resolveProxyURL(ctx)
-		if proxyStr != "" {
-			if pu, err := url.Parse(proxyStr); err == nil {
-				transport.Proxy = http.ProxyURL(pu)
-			}
-		}
-	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: s.sharedHTTPTransport(ctx, useProxy),
 	}
 }
 
@@ -2203,12 +2195,18 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 始终拦截云主机元数据地址与链路本地/未指定 IP
-	lowHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	lowHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
 	if lowHost == "169.254.169.254" || lowHost == "metadata.google.internal" {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "禁止探测云元数据地址"})
 		return
 	}
-	if ip := net.ParseIP(lowHost); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()) {
+	if addr, aerr := netip.ParseAddr(lowHost); aerr == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
+			return
+		}
+	} else if ip := net.ParseIP(lowHost); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标地址被 SSRF 安全策略拦截"})
 		return
 	}
@@ -2339,8 +2337,17 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var cli *http.Client
-	if !isConfiguredInternalTarget && !useProxy {
-		cli = notify.NewSSRFSafeHTTPClient(8*time.Second, false)
+	hasProxy := useProxy && strings.TrimSpace(s.resolveProxyURL(testCtx)) != ""
+	if !isConfiguredInternalTarget && !hasProxy {
+		if s.imgProxyClient != nil && s.imgProxyClient.Transport != nil {
+			cli = &http.Client{
+				Timeout:       8 * time.Second,
+				Transport:     s.imgProxyClient.Transport,
+				CheckRedirect: s.imgProxyClient.CheckRedirect,
+			}
+		} else {
+			cli = notify.NewSSRFSafeHTTPClient(8*time.Second, false)
+		}
 	} else {
 		cli = s.newConfiguredHTTPClient(testCtx, 8*time.Second, useProxy)
 	}
@@ -2357,11 +2364,16 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		} else {
-			rh := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.URL.Hostname()), "."))
+			rh := strings.ToLower(strings.TrimRight(strings.TrimSpace(req.URL.Hostname()), "."))
 			if rh == "169.254.169.254" || rh == "metadata.google.internal" {
 				return notify.ErrSSRFBlocked
 			}
-			if ip := net.ParseIP(rh); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+			if addr, aerr := netip.ParseAddr(rh); aerr == nil {
+				unmapped := addr.Unmap()
+				if unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+					return notify.ErrSSRFBlocked
+				}
+			} else if ip := net.ParseIP(rh); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
 				return notify.ErrSSRFBlocked
 			}
 		}

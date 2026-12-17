@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -183,6 +184,22 @@ func IsRestrictedIP(ip net.IP) bool {
 	return false
 }
 
+func isNonCanonicalNumericIPv4Host(lowHost string) bool {
+	parts := strings.Split(lowHost, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(part, 0, 32); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateExternalURL 校验推送目标 URL 合法性并阻断内网/元数据/回环 SSRF 目标。
 func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) error {
 	trimmed := strings.TrimSpace(rawURL)
@@ -208,16 +225,27 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 		return nil
 	}
 
-	lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
-	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
+	lowHost := strings.ToLower(strings.TrimRight(host, "."))
+	if lowHost == "" || lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".internal") {
 		return fmt.Errorf("%w: 禁止访问本机或内网域名 %q", ErrSSRFBlocked, host)
 	}
 
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		if isBlockedExternalIP(ctx, net.IP(unmapped.AsSlice())) {
+			return fmt.Errorf("%w: 禁止访问受限 IP %s", ErrSSRFBlocked, unmapped.String())
+		}
+		return nil
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if isBlockedExternalIP(ctx, ip) {
 			return fmt.Errorf("%w: 禁止访问受限 IP %s", ErrSSRFBlocked, ip.String())
 		}
 		return nil
+	}
+	// 显式阻断八进制/十六进制/十进制整数等非规范 IPv4 字面量（如 0177.0.0.1、2130706433、0x7f000001、127.1）
+	if isNonCanonicalNumericIPv4Host(lowHost) {
+		return fmt.Errorf("%w: 禁止非规范数字 IP 主机名 %q", ErrSSRFBlocked, host)
 	}
 
 	// DNS 解析后逐一校验全部返回 IP
@@ -244,7 +272,13 @@ func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Clien
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {

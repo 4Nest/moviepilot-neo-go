@@ -418,10 +418,14 @@ func (m *Manager) httpClient() *http.Client {
 	if m.cfg.HTTPClient != nil {
 		return m.cfg.HTTPClient
 	}
-	if m.cfg.AllowLocalRegistryForTest {
-		return &http.Client{Timeout: 30 * time.Second}
-	}
-	return newSSRFSafeHTTPClient(30 * time.Second)
+	m.httpClientOnce.Do(func() {
+		if m.cfg.AllowLocalRegistryForTest {
+			m.defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+			return
+		}
+		m.defaultHTTPClient = newSSRFSafeHTTPClient(30 * time.Second)
+	})
+	return m.defaultHTTPClient
 }
 
 func applyDownloadProxy(proxyPrefix, rawURL string) string {
