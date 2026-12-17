@@ -120,7 +120,7 @@ func (v tgBotView) toCallbackResponse(toast string) *notify.CallbackResponse {
 	}
 }
 
-// buildSimpleRichCard 生成克制紧凑的无表头 Telegram Rich HTML 卡片（无衬线标题 + 轻键值对表/段落 + 轻页脚）。
+// buildSimpleRichCard 生成与旧版 Neo 一致的紧凑型 Telegram Rich HTML 卡片（<table bordered striped compact> 双栏键-值表 + 轻段落 + 页脚）。
 func buildSimpleRichCard(title string, kvRows [][2]string, paragraphs []string, footer string) string {
 	var b strings.Builder
 	if t := strings.TrimSpace(title); t != "" {
@@ -129,15 +129,8 @@ func buildSimpleRichCard(title string, kvRows [][2]string, paragraphs []string, 
 		b.WriteString("</b></p>\n")
 	}
 	if len(kvRows) > 0 {
-		b.WriteString("<table>\n")
-		for _, row := range kvRows {
-			b.WriteString("<tr><td>")
-			b.WriteString(html.EscapeString(row[0]))
-			b.WriteString("</td><td>")
-			b.WriteString(row[1])
-			b.WriteString("</td></tr>\n")
-		}
-		b.WriteString("</table>\n")
+		b.WriteString(renderCompactKVTable(kvRows))
+		b.WriteByte('\n')
 	}
 	if len(kvRows) > 0 && len(paragraphs) > 0 {
 		b.WriteString("<hr/>\n")
@@ -156,6 +149,80 @@ func buildSimpleRichCard(title string, kvRows [][2]string, paragraphs []string, 
 		b.WriteString("</footer>")
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// renderCompactKVTable 按旧版 Neo 紧凑表规范渲染键值对：
+// 当键值对 >= 4 且短值 >= 2 时自动成对排布为 4 列 <table bordered striped compact>，宽项自动 colspan="3" 跨列。
+func renderCompactKVTable(rows [][2]string) string {
+	var shortRows, wideRows [][2]string
+	for _, r := range rows {
+		plainVal := stripSimpleHTMLTags(r[1])
+		if len([]rune(r[0])) <= 6 && len([]rune(plainVal)) <= 16 {
+			shortRows = append(shortRows, r)
+		} else {
+			wideRows = append(wideRows, r)
+		}
+	}
+	var sb strings.Builder
+	if len(rows) >= 4 && len(shortRows) >= 2 {
+		sb.WriteString("<table bordered striped compact>\n")
+		pairEnd := (len(shortRows) / 2) * 2
+		for i := 0; i < pairEnd; i += 2 {
+			r1, r2 := shortRows[i], shortRows[i+1]
+			sb.WriteString("<tr><td>")
+			sb.WriteString(html.EscapeString(r1[0]))
+			sb.WriteString("</td><td>")
+			sb.WriteString(r1[1])
+			sb.WriteString("</td><td>")
+			sb.WriteString(html.EscapeString(r2[0]))
+			sb.WriteString("</td><td>")
+			sb.WriteString(r2[1])
+			sb.WriteString("</td></tr>\n")
+		}
+		for _, w := range wideRows {
+			sb.WriteString(`<tr><td>`)
+			sb.WriteString(html.EscapeString(w[0]))
+			sb.WriteString(`</td><td colspan="3">`)
+			sb.WriteString(w[1])
+			sb.WriteString("</td></tr>\n")
+		}
+		if pairEnd < len(shortRows) {
+			rem := shortRows[len(shortRows)-1]
+			sb.WriteString(`<tr><td>`)
+			sb.WriteString(html.EscapeString(rem[0]))
+			sb.WriteString(`</td><td colspan="3">`)
+			sb.WriteString(rem[1])
+			sb.WriteString("</td></tr>\n")
+		}
+		sb.WriteString("</table>")
+		return sb.String()
+	}
+	sb.WriteString("<table bordered striped compact>\n")
+	for _, r := range rows {
+		sb.WriteString("<tr><td>")
+		sb.WriteString(html.EscapeString(r[0]))
+		sb.WriteString("</td><td>")
+		sb.WriteString(r[1])
+		sb.WriteString("</td></tr>\n")
+	}
+	sb.WriteString("</table>")
+	return sb.String()
+}
+
+func stripSimpleHTMLTags(s string) string {
+	var b strings.Builder
+	inTag := false
+	for _, r := range s {
+		switch {
+		case r == '<':
+			inTag = true
+		case r == '>':
+			inTag = false
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(html.UnescapeString(b.String()))
 }
 
 func (rt *tgBotRuntime) reply(ctx context.Context, chatID, title, text string, buttons [][]domain.ActionButton) error {
@@ -473,7 +540,7 @@ func (rt *tgBotRuntime) buildHelpView() tgBotView {
 	}
 	var rich strings.Builder
 	rich.WriteString("<p><b>MoviePilot-Neo-Go</b> · 交互指南</p>\n")
-	rich.WriteString("<table>\n")
+	rich.WriteString("<table bordered striped compact>\n")
 	rich.WriteString("<tr><td><code>/subscribes</code></td><td>查看与管理当前订阅（支持关键词）</td></tr>\n")
 	rich.WriteString("<tr><td><code>/downloading</code></td><td>查看下载任务、速率与批量启停</td></tr>\n")
 	rich.WriteString("<tr><td><code>/sites</code></td><td>查看已启用站点状态</td></tr>\n")
@@ -558,22 +625,18 @@ func (rt *tgBotRuntime) buildVersionView(ctx context.Context) tgBotView {
 		fmt.Sprintf("下载器：%d · 媒体服务器：%d · 缓存条目：%d", dlCount, msCount, cacheSize),
 	)
 	kvRows = append(kvRows,
-		[2]string{"运行环境", fmt.Sprintf("<code>%s</code>", html.EscapeString(envStr))},
 		[2]string{"活跃订阅", fmt.Sprintf("<b>%d</b> 条", subCount)},
 		[2]string{"启用站点", fmt.Sprintf("<b>%d</b> 个", siteCount)},
-		[2]string{"外设服务", fmt.Sprintf("下载器 <b>%d</b> · 媒体服 <b>%d</b>", dlCount, msCount)},
+		[2]string{"下载器", fmt.Sprintf("<b>%d</b> 台", dlCount)},
+		[2]string{"媒体服", fmt.Sprintf("<b>%d</b> 台", msCount)},
 		[2]string{"运行缓存", fmt.Sprintf("<code>%d</code> 条", cacheSize)},
+		[2]string{"架构", fmt.Sprintf("<code>%s/%s</code>", html.EscapeString(runtime.GOOS), html.EscapeString(runtime.GOARCH))},
+		[2]string{"运行环境", fmt.Sprintf("<code>%s</code>", html.EscapeString(envStr))},
 	)
 	var rich strings.Builder
-	rich.WriteString(fmt.Sprintf("<p><b>系统状态</b> · <code>%s</code></p>\n<table>\n", html.EscapeString(ver)))
-	for _, r := range kvRows {
-		rich.WriteString("<tr><td>")
-		rich.WriteString(html.EscapeString(r[0]))
-		rich.WriteString("</td><td>")
-		rich.WriteString(r[1])
-		rich.WriteString("</td></tr>\n")
-	}
-	rich.WriteString("</table>\n<footer>更新于 ")
+	rich.WriteString(fmt.Sprintf("<p><b>系统状态</b> · <code>%s</code></p>\n", html.EscapeString(ver)))
+	rich.WriteString(renderCompactKVTable(kvRows))
+	rich.WriteString("\n<footer>更新于 ")
 	rich.WriteString(time.Now().Format("15:04:05"))
 	rich.WriteString("</footer>")
 	// Issue #32：/version 仅保留与系统状态强相关的「刷新」按钮，减少重复入口
@@ -739,9 +802,9 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 	}
 	lines = append(lines, fmt.Sprintf("%s · 第 %d/%d 页", headerMeta, page, totalPages), "")
 
-	// 极简段落流卡片：去灰表头、去大绿球、去 18 颗胶囊阵，列表页仅留「序号快选 + 翻页/刷新」两行清爽按钮
+	// 紧凑单行表格（对齐旧版 Neo <table bordered striped compact> 无灰表头风格）+ 底部两行极简按钮
 	var rich strings.Builder
-	rich.WriteString(fmt.Sprintf("<p><b>订阅列表</b> · %s</p>\n<hr/>\n", html.EscapeString(headerMeta)))
+	rich.WriteString(fmt.Sprintf("<p><b>订阅列表</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(headerMeta)))
 
 	pickRow := make([]domain.ActionButton, 0, len(pageItems))
 	for idx, sub := range pageItems {
@@ -760,12 +823,13 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 			badge,
 			prog,
 		))
-		displayTitle := truncateRunes(sub.Name, 22)
-		rich.WriteString(fmt.Sprintf("<p><b>%d.</b> <b>%s</b>%s<br/><code>%s</code> · %s</p>\n",
+		displayTitle := truncateRunes(sub.Name, 16)
+		compactProg := strings.ReplaceAll(prog, " · ", " ")
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td><b>%s</b>%s</td><td><code>%s</code></td><td>%s</td></tr>\n",
 			seq,
 			html.EscapeString(displayTitle),
 			html.EscapeString(yearPart),
-			html.EscapeString(prog),
+			html.EscapeString(compactProg),
 			tgSubStateHTML(sub.State),
 		))
 		pickRow = append(pickRow, domain.ActionButton{
@@ -773,7 +837,7 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 			CallbackData: fmt.Sprintf("tg_sub:detail:%d:%d", sub.ID, page),
 		})
 	}
-	rich.WriteString(fmt.Sprintf("<footer>第 %d/%d 页 · 点击序号管理单条 · %s</footer>", page, totalPages, time.Now().Format("15:04:05")))
+	rich.WriteString(fmt.Sprintf("</table>\n<footer>第 %d/%d 页 · 点击序号管理单条 · %s</footer>", page, totalPages, time.Now().Format("15:04:05")))
 
 	navRow := make([]domain.ActionButton, 0, 3)
 	if page > 1 {
@@ -1033,8 +1097,10 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 	upStr := formatBytesHuman(totalUp) + "/s"
 	header := fmt.Sprintf("全局速率：↓ %s · ↑ %s（下载器 %d 台）", downStr, upStr, len(names))
 	summaryRows := [][2]string{
-		{"全局速率", fmt.Sprintf("<code>↓ %s</code> · <code>↑ %s</code>", html.EscapeString(downStr), html.EscapeString(upStr))},
-		{"下载器", fmt.Sprintf("<b>%d</b> 台 · 队列 <b>%d</b> 项", len(names), len(items))},
+		{"下载速率", fmt.Sprintf("<code>↓ %s</code>", html.EscapeString(downStr))},
+		{"上传速率", fmt.Sprintf("<code>↑ %s</code>", html.EscapeString(upStr))},
+		{"下载器", fmt.Sprintf("<b>%d</b> 台", len(names))},
+		{"进行中", fmt.Sprintf("<b>%d</b> 项", len(items))},
 	}
 	// Issue #32：无进行中下载任务时仅显示「刷新」按钮
 	if len(items) == 0 {
@@ -1056,15 +1122,9 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 	title := fmt.Sprintf("正在下载（%d）", len(items))
 
 	var rich strings.Builder
-	rich.WriteString(fmt.Sprintf("<p><b>正在下载</b> · %d 项</p>\n<table>\n", len(items)))
-	for _, r := range summaryRows {
-		rich.WriteString("<tr><td>")
-		rich.WriteString(html.EscapeString(r[0]))
-		rich.WriteString("</td><td>")
-		rich.WriteString(r[1])
-		rich.WriteString("</td></tr>\n")
-	}
-	rich.WriteString("</table>\n<hr/>\n")
+	rich.WriteString(fmt.Sprintf("<p><b>正在下载</b> · %d 项</p>\n", len(items)))
+	rich.WriteString(renderCompactKVTable(summaryRows))
+	rich.WriteString("\n<hr/>\n<table bordered striped compact>\n")
 
 	var (
 		taskBtns  []domain.ActionButton
@@ -1096,21 +1156,18 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 			formatBytesHuman(tor.DownloadSpeed),
 			statusText,
 		))
-		metaLine := fmt.Sprintf("<code>%s</code> · <b>%.1f%%</b> · %s · <code>↓ %s/s</code>",
-			html.EscapeString(entry.DLName),
+		speedCell := fmt.Sprintf("<code>↓ %s/s</code>", html.EscapeString(formatBytesHuman(tor.DownloadSpeed)))
+		if tor.IsPaused {
+			speedCell = "<i>已暂停</i>"
+		} else if tor.IsStalled {
+			speedCell = "<i>等待</i>"
+		}
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td><b>%s</b></td><td><code>%.1f%%</code> · %s</td><td>%s</td></tr>\n",
+			i+1,
+			html.EscapeString(truncateRunes(tor.Name, 22)),
 			tor.Progress,
 			html.EscapeString(formatBytesHuman(tor.Size)),
-			html.EscapeString(formatBytesHuman(tor.DownloadSpeed)),
-		)
-		if tor.IsPaused {
-			metaLine += " · <i>已暂停</i>"
-		} else if tor.IsStalled {
-			metaLine += " · <i>等待</i>"
-		}
-		rich.WriteString(fmt.Sprintf("<p><b>%d.</b> <b>%s</b><br/>%s</p>\n",
-			i+1,
-			html.EscapeString(truncateRunes(tor.Name, 34)),
-			metaLine,
+			speedCell,
 		))
 		hashKey := strings.ToLower(strings.TrimSpace(tor.Hash))
 		if len(hashKey) > 12 {
@@ -1130,6 +1187,7 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 			}
 		}
 	}
+	rich.WriteString("</table>\n")
 	if len(items) > limit {
 		moreMsg := fmt.Sprintf("其余 %d 条请前往 Web 下载页查看。", len(items)-limit)
 		lines = append(lines, "\n…"+moreMsg)
@@ -1323,7 +1381,7 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) tgBotView {
 		if limit > 15 {
 			limit = 15
 		}
-		rich.WriteString("<hr/>\n<table>\n")
+		rich.WriteString("<table bordered striped compact>\n")
 		for i := 0; i < limit; i++ {
 			st := active[i]
 			tag := "PT"
@@ -1333,7 +1391,8 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) tgBotView {
 				tag = "RSS"
 			}
 			lines = append(lines, fmt.Sprintf("%d. %s [%s] (%s)", i+1, st.Name, tag, st.Domain))
-			rich.WriteString(fmt.Sprintf("<tr><td><b>%s</b><br/><code>%s</code></td><td><code>%s</code></td></tr>\n",
+			rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td><b>%s</b></td><td><code>%s</code></td><td><code>%s</code></td></tr>\n",
+				i+1,
 				html.EscapeString(st.Name),
 				html.EscapeString(st.Domain),
 				html.EscapeString(tag),
@@ -1342,11 +1401,11 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) tgBotView {
 		rich.WriteString("</table>\n")
 		if len(active) > limit {
 			lines = append(lines, fmt.Sprintf("…其余 %d 个已启用站点已折叠", len(active)-limit))
-			rich.WriteString(fmt.Sprintf("<details><summary>展开其余 %d 个站点</summary><table>\n", len(active)-limit))
+			rich.WriteString(fmt.Sprintf("<details><summary>展开其余 %d 个站点</summary><table bordered striped compact>\n", len(active)-limit))
 			for i := limit; i < len(active); i++ {
 				st := active[i]
-				rich.WriteString(fmt.Sprintf("<tr><td>%s</td><td><code>%s</code></td></tr>\n",
-					html.EscapeString(st.Name), html.EscapeString(st.Domain)))
+				rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code></td></tr>\n",
+					i+1, html.EscapeString(st.Name), html.EscapeString(st.Domain)))
 			}
 			rich.WriteString("</table></details>\n")
 		}
@@ -1485,7 +1544,7 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 	}
 	lines := []string{fmt.Sprintf("关键词「%s」匹配前 %d 条结果，点击下方按钮一键添加订阅：", query, limit), ""}
 	var rich strings.Builder
-	rich.WriteString(fmt.Sprintf("<p><b>影视搜索</b> · %s</p>\n<hr/>\n", html.EscapeString(query)))
+	rich.WriteString(fmt.Sprintf("<p><b>影视搜索</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(query)))
 
 	var addRow []domain.ActionButton
 	for i := 0; i < limit; i++ {
@@ -1505,20 +1564,20 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			yearPart = " (" + strings.TrimSpace(m.Year) + ")"
 		}
 		votePart := ""
-		richVote := ""
+		richVote := "-"
 		if m.VoteAverage > 0 {
 			votePart = fmt.Sprintf(" · 评分 %.1f", m.VoteAverage)
-			richVote = fmt.Sprintf(" · 评分 <b>%.1f</b>", m.VoteAverage)
+			richVote = fmt.Sprintf("<b>%.1f</b>", m.VoteAverage)
 		}
 		idPart := ""
-		titleHTML := "<b>" + html.EscapeString(m.Title) + "</b>" + html.EscapeString(yearPart)
+		titleHTML := "<b>" + html.EscapeString(truncateRunes(m.Title, 18)) + "</b>" + html.EscapeString(yearPart)
 		if m.TMDBID > 0 {
 			idPart = fmt.Sprintf(" · TMDB#%d", m.TMDBID)
 			titleHTML = fmt.Sprintf(`<a href="https://www.themoviedb.org/%s/%d"><b>%s</b></a>%s`,
-				tmdbPath, m.TMDBID, html.EscapeString(m.Title), html.EscapeString(yearPart))
+				tmdbPath, m.TMDBID, html.EscapeString(truncateRunes(m.Title, 18)), html.EscapeString(yearPart))
 		}
 		lines = append(lines, fmt.Sprintf("%d. %s%s\n   %s%s%s", i+1, m.Title, yearPart, typeTag, votePart, idPart))
-		rich.WriteString(fmt.Sprintf("<p><b>%d.</b> %s<br/><code>%s</code>%s</p>\n",
+		rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>\n",
 			i+1, titleHTML, typeTag, richVote))
 		if m.TMDBID > 0 {
 			addRow = append(addRow, domain.ActionButton{
@@ -1527,7 +1586,7 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			})
 		}
 	}
-	rich.WriteString("<footer>点击对应序号一键添加订阅</footer>")
+	rich.WriteString("</table>\n<footer>点击对应序号一键添加订阅</footer>")
 	var buttons [][]domain.ActionButton
 	if len(addRow) > 0 {
 		buttons = append(buttons, addRow)
