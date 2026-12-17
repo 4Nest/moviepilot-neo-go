@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/dlclark/regexp2"
+
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -31,9 +33,11 @@ const (
 )
 
 type compiledCustomMarker struct {
-	raw    string
-	lowRaw string
-	re     *regexp.Regexp
+	raw             string
+	lowRaw          string
+	re              *regexp.Regexp
+	re2             *regexp2.Regexp
+	explicitBracket bool
 }
 
 type compiledParseOptions struct {
@@ -172,16 +176,27 @@ func compileCustomizationMarkers(markers []string) []compiledCustomMarker {
 		if m == "" || strings.HasPrefix(m, "#") || hasOverlayReDoSRisk(m) {
 			continue
 		}
-		re, err := regexp.Compile("(?i)" + m)
-		cm := compiledCustomMarker{raw: m}
-		if err != nil {
-			cm.lowRaw = strings.ToLower(m)
-		} else {
-			cm.re = re
-		}
-		out = append(out, cm)
+		out = append(out, compileSingleCustomMarker(m))
 	}
 	return out
+}
+
+func compileSingleCustomMarker(m string) compiledCustomMarker {
+	cm := compiledCustomMarker{
+		raw:             m,
+		explicitBracket: markerContainsExplicitBracket(m),
+	}
+	if re, err := regexp.Compile("(?i)" + m); err == nil {
+		cm.re = re
+		return cm
+	}
+	// 兼容含 PCRE lookaround（如 (?<=^|\s)简繁日内封(?=\s|$)）的自定义占位符正则
+	if re2, err := compileSafeRegexp2(m, regexp2.IgnoreCase); err == nil {
+		cm.re2 = re2
+		return cm
+	}
+	cm.lowRaw = strings.ToLower(m)
+	return cm
 }
 
 func fnv64AddUint(h, v uint64) uint64 {
@@ -1407,86 +1422,345 @@ func containsAmbiguityFlag(flags []domain.AmbiguityFlag, target domain.Ambiguity
 }
 
 var (
-	customMarkerRegexCache       sync.Map // pattern -> *regexp.Regexp (nil sentinel not stored; only valid)
+	customMarkerRegexCache       sync.Map // pattern -> compiledCustomMarker
 	customMarkerRegexCacheMu     sync.Mutex
 	customMarkerRegexCacheRing   []string
 	customMarkerRegexCacheCursor int
+
+	// 仅用于 customization 匹配文本副本的分组符号边界归一，绝不修改 ParsedMedia 其它字段。
+	customizeBoundaryReplacer = strings.NewReplacer(
+		"[", " ", "]", " ", "(", " ", ")", " ",
+		"{", " ", "}", " ", "【", " ", "】", " ",
+		"<", " ", ">", " ", "《", " ", "》", " ",
+	)
 )
 
 const maxCustomMarkerRegexCache = 512
 
-func matchCompiledCustomization(text string, markers []compiledCustomMarker) string {
-	var hits []string
-	var lowText string
-	for _, cm := range markers {
-		if cm.re == nil {
-			if cm.lowRaw != "" {
-				if lowText == "" {
-					lowText = strings.ToLower(text)
-				}
-				if strings.Contains(lowText, cm.lowRaw) {
-					hits = appendUnique(hits, cm.raw)
-				}
+const (
+	custLangSC uint8 = 1 << iota // 简体
+	custLangTC                   // 繁体
+	custLangJP                   // 日语
+	custLangEN                   // 英语
+	custLangZH                   // 泛中文（中字/中文）
+)
+
+var (
+	// 裸语言标记表：不带承载方式词的泛称，可被同语言维度且带承载方式的更具体标记覆盖。
+	customizationBareLanguageAxes = map[string]uint8{
+		"简体": custLangSC,
+		"簡體": custLangSC,
+		"简中": custLangSC,
+		"簡中": custLangSC,
+		"繁体": custLangTC,
+		"繁體": custLangTC,
+		"繁中": custLangTC,
+		"简繁": custLangSC | custLangTC,
+		"簡繁": custLangSC | custLangTC,
+		"简日": custLangSC | custLangJP,
+		"簡日": custLangSC | custLangJP,
+		"繁日": custLangTC | custLangJP,
+		"中日": custLangZH | custLangJP,
+		"简英": custLangSC | custLangEN,
+		"簡英": custLangSC | custLangEN,
+		"繁英": custLangTC | custLangEN,
+		"中英": custLangZH | custLangEN,
+		"中字": custLangZH,
+		"中文": custLangZH,
+	}
+
+	// 承载方式提示词：标识比裸语言更具体的字幕标记（简体内嵌 + 繁体内嵌均含承载词，互不覆盖）。
+	customizationCarrierHints = []string{
+		"内封", "內封",
+		"内嵌", "內嵌",
+		"外挂", "外掛",
+		"双", "雙",
+		"特效",
+		"官字",
+		"硬字幕", "软字幕", "軟字幕",
+		"硬字", "软字", "軟字",
+	}
+)
+
+// normalizeCustomizationBoundaries 将分组符号归一为空格，解决紧贴 ][ / () / 【】 导致词边界失效的问题。
+func normalizeCustomizationBoundaries(text string) string {
+	if text == "" {
+		return text
+	}
+	return customizeBoundaryReplacer.Replace(text)
+}
+
+func markerContainsExplicitBracket(raw string) bool {
+	if strings.Contains(raw, `\[`) || strings.Contains(raw, `\]`) ||
+		strings.Contains(raw, `\(`) || strings.Contains(raw, `\)`) ||
+		strings.Contains(raw, `\{`) || strings.Contains(raw, `\}`) ||
+		strings.ContainsAny(raw, "【】《》") {
+		return true
+	}
+	if (strings.Contains(raw, "<") || strings.Contains(raw, ">")) && !strings.Contains(raw, "(?<") {
+		return true
+	}
+	return false
+}
+
+func hasCustomizationCarrier(s string) bool {
+	for _, hint := range customizationCarrierHints {
+		if strings.Contains(s, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func customizationMarkerLangAxes(s string) uint8 {
+	if axes, ok := customizationBareLanguageAxes[s]; ok {
+		if axes&(custLangSC|custLangTC) != 0 {
+			axes |= custLangZH
+		}
+		return axes
+	}
+	var axes uint8
+	if strings.Contains(s, "简体") || strings.Contains(s, "簡體") || strings.Contains(s, "简中") || strings.Contains(s, "簡中") {
+		axes |= custLangSC
+	}
+	if strings.Contains(s, "繁体") || strings.Contains(s, "繁體") || strings.Contains(s, "繁中") {
+		axes |= custLangTC
+	}
+	if strings.Contains(s, "简繁") || strings.Contains(s, "簡繁") {
+		axes |= custLangSC | custLangTC
+	}
+	if strings.Contains(s, "简日") || strings.Contains(s, "簡日") {
+		axes |= custLangSC | custLangJP
+	}
+	if strings.Contains(s, "繁日") {
+		axes |= custLangTC | custLangJP
+	}
+	if strings.Contains(s, "中日") {
+		axes |= custLangZH | custLangJP
+	}
+	if strings.Contains(s, "简英") || strings.Contains(s, "簡英") {
+		axes |= custLangSC | custLangEN
+	}
+	if strings.Contains(s, "繁英") {
+		axes |= custLangTC | custLangEN
+	}
+	if strings.Contains(s, "中英") {
+		axes |= custLangZH | custLangEN
+	}
+	if strings.Contains(s, "简繁日") || strings.Contains(s, "簡繁日") {
+		axes |= custLangSC | custLangTC | custLangJP
+	}
+	if strings.Contains(s, "简繁英") || strings.Contains(s, "簡繁英") {
+		axes |= custLangSC | custLangTC | custLangEN
+	}
+	if strings.Contains(s, "中字") || strings.Contains(s, "中文") {
+		axes |= custLangZH
+	}
+	if axes&(custLangSC|custLangTC) != 0 {
+		axes |= custLangZH
+	}
+	return axes
+}
+
+func isASCIIOnlyString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILetterByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// containsASCIIWordBounded 区分大小写检查纯 ASCII 标记是否以非字母边界出现在更长标记中，
+// 避免 DVD 误覆盖 DV、BDRip 误覆盖 BD、Atmos 误覆盖 AT。
+func containsASCIIWordBounded(haystack, needle string) bool {
+	if needle == "" || len(needle) >= len(haystack) {
+		return false
+	}
+	start := 0
+	for start < len(haystack) {
+		idx := strings.Index(haystack[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isASCIILetterByte(haystack[pos-1])
+		rightOK := end == len(haystack) || !isASCIILetterByte(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+// customizationMarkerCovers 判断 other 是否在字面包含或语言维度上严格覆盖 h。
+func customizationMarkerCovers(other, h string) bool {
+	if other == h || h == "" || other == "" {
+		return false
+	}
+	// 1. 字面包含：other 比 h 长且完整包含 h（英文区分大小写并校验字母边界）
+	if len(other) > len(h) {
+		if isASCIIOnlyString(h) {
+			if containsASCIIWordBounded(other, h) {
+				return true
 			}
+		} else if strings.Contains(other, h) {
+			return true
+		}
+	}
+	// 2. 同语言维度更具体：h 为裸语言泛称，other 覆盖其全部语言轴且带承载方式词
+	bareAxes, isBare := customizationBareLanguageAxes[h]
+	if isBare && hasCustomizationCarrier(other) {
+		otherAxes := customizationMarkerLangAxes(other)
+		if otherAxes != 0 && (otherAxes&bareAxes) == bareAxes {
+			return true
+		}
+	}
+	return false
+}
+
+// dropCoveredLanguageMarkers 去掉语言维度已被更具体标记覆盖的冗余泛称，保留合法双语并存（如 简体内嵌 + 繁体内嵌）。
+func dropCoveredLanguageMarkers(hits []string) ([]string, bool) {
+	if len(hits) <= 1 {
+		return hits, false
+	}
+	kept := make([]string, 0, len(hits))
+	changed := false
+	for i, h := range hits {
+		drop := false
+		for j, other := range hits {
+			if i == j || other == h {
+				continue
+			}
+			if customizationMarkerCovers(other, h) {
+				drop = true
+				break
+			}
+		}
+		if drop {
+			changed = true
 			continue
 		}
-		if loc := cm.re.FindString(text); loc != "" {
-			hits = appendUnique(hits, loc)
+		kept = append(kept, h)
+	}
+	return kept, changed
+}
+
+func matchSingleCompiledCustomMarker(cm compiledCustomMarker, normText, rawText string, lowNorm, lowRaw *string) string {
+	if cm.re != nil {
+		if loc := strings.TrimSpace(cm.re.FindString(normText)); loc != "" {
+			return loc
 		}
+		if normText != rawText && cm.explicitBracket {
+			if loc := strings.TrimSpace(cm.re.FindString(rawText)); loc != "" {
+				return loc
+			}
+		}
+		return ""
+	}
+	if cm.re2 != nil {
+		if m, err := cm.re2.FindStringMatch(normText); err == nil && m != nil {
+			if loc := strings.TrimSpace(m.String()); loc != "" {
+				return loc
+			}
+		}
+		if normText != rawText && cm.explicitBracket {
+			if m, err := cm.re2.FindStringMatch(rawText); err == nil && m != nil {
+				if loc := strings.TrimSpace(m.String()); loc != "" {
+					return loc
+				}
+			}
+		}
+		return ""
+	}
+	if cm.lowRaw != "" {
+		if *lowNorm == "" {
+			*lowNorm = strings.ToLower(normText)
+		}
+		if strings.Contains(*lowNorm, cm.lowRaw) {
+			return cm.raw
+		}
+		if normText != rawText && strings.ContainsAny(cm.raw, "[](){}【】<>《》") {
+			if *lowRaw == "" {
+				*lowRaw = strings.ToLower(rawText)
+			}
+			if strings.Contains(*lowRaw, cm.lowRaw) {
+				return cm.raw
+			}
+		}
+	}
+	return ""
+}
+
+func matchCompiledCustomization(text string, markers []compiledCustomMarker) string {
+	if text == "" || len(markers) == 0 {
+		return ""
+	}
+	normText := normalizeCustomizationBoundaries(text)
+	var hits []string
+	var lowNorm, lowRaw string
+	for _, cm := range markers {
+		if hit := matchSingleCompiledCustomMarker(cm, normText, text, &lowNorm, &lowRaw); hit != "" {
+			hits = appendUnique(hits, hit)
+		}
+	}
+	if len(hits) > 1 {
+		hits, _ = dropCoveredLanguageMarkers(hits)
 	}
 	return strings.Join(hits, ".")
 }
 
 func matchCustomization(text string, markers []string) string {
+	if text == "" || len(markers) == 0 {
+		return ""
+	}
+	normText := normalizeCustomizationBoundaries(text)
 	var hits []string
-	var lowText string
+	var lowNorm, lowRaw string
 	for _, raw := range markers {
 		m := strings.TrimSpace(raw)
 		if m == "" || strings.HasPrefix(m, "#") {
 			continue
 		}
-		var re *regexp.Regexp
+		var cm compiledCustomMarker
 		if v, ok := customMarkerRegexCache.Load(m); ok {
-			re = v.(*regexp.Regexp)
+			cm = v.(compiledCustomMarker)
 		} else {
 			if hasOverlayReDoSRisk(m) {
 				continue
 			}
-			compiled, err := regexp.Compile("(?i)" + m)
-			if err == nil {
-				customMarkerRegexCacheMu.Lock()
-				if _, exists := customMarkerRegexCache.Load(m); !exists {
-					if customMarkerRegexCacheRing == nil {
-						customMarkerRegexCacheRing = make([]string, 0, maxCustomMarkerRegexCache)
-					}
-					if len(customMarkerRegexCacheRing) >= maxCustomMarkerRegexCache {
-						customMarkerRegexCache.Delete(customMarkerRegexCacheRing[customMarkerRegexCacheCursor])
-						customMarkerRegexCacheRing[customMarkerRegexCacheCursor] = m
-						customMarkerRegexCacheCursor++
-						if customMarkerRegexCacheCursor >= maxCustomMarkerRegexCache {
-							customMarkerRegexCacheCursor = 0
-						}
-					} else {
-						customMarkerRegexCacheRing = append(customMarkerRegexCacheRing, m)
-					}
-					customMarkerRegexCache.Store(m, compiled)
+			cm = compileSingleCustomMarker(m)
+			customMarkerRegexCacheMu.Lock()
+			if _, exists := customMarkerRegexCache.Load(m); !exists {
+				if customMarkerRegexCacheRing == nil {
+					customMarkerRegexCacheRing = make([]string, 0, maxCustomMarkerRegexCache)
 				}
-				customMarkerRegexCacheMu.Unlock()
-				re = compiled
+				if len(customMarkerRegexCacheRing) >= maxCustomMarkerRegexCache {
+					customMarkerRegexCache.Delete(customMarkerRegexCacheRing[customMarkerRegexCacheCursor])
+					customMarkerRegexCacheRing[customMarkerRegexCacheCursor] = m
+					customMarkerRegexCacheCursor++
+					if customMarkerRegexCacheCursor >= maxCustomMarkerRegexCache {
+						customMarkerRegexCacheCursor = 0
+					}
+				} else {
+					customMarkerRegexCacheRing = append(customMarkerRegexCacheRing, m)
+				}
+				customMarkerRegexCache.Store(m, cm)
 			}
+			customMarkerRegexCacheMu.Unlock()
 		}
-		if re == nil {
-			if lowText == "" {
-				lowText = strings.ToLower(text)
-			}
-			if strings.Contains(lowText, strings.ToLower(m)) {
-				hits = appendUnique(hits, m)
-			}
-			continue
+		if hit := matchSingleCompiledCustomMarker(cm, normText, text, &lowNorm, &lowRaw); hit != "" {
+			hits = appendUnique(hits, hit)
 		}
-		if loc := re.FindString(text); loc != "" {
-			hits = appendUnique(hits, loc)
-		}
+	}
+	if len(hits) > 1 {
+		hits, _ = dropCoveredLanguageMarkers(hits)
 	}
 	return strings.Join(hits, ".")
 }

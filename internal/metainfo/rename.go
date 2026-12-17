@@ -79,7 +79,7 @@ var (
 		"title": {}, "en_title": {}, "original_title": {}, "title_year": {},
 		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
 		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
-		"audioCodec": {}, "edition": {},
+		"audioCodec": {}, "edition": {}, "wordRewrittenName": {},
 	}
 	strictPathRenameFields = map[string]struct{}{
 		"variant": {}, "customization": {}, "part": {},
@@ -206,25 +206,112 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 		}
 		ctx["episode_format"] = FormatEpisodeString(pm)
 		ctx["season_episode"] = FormatSeasonEpisode(pm)
-		ctx["videoFormat"] = pm.ResourcePix
-		ctx["resourceType"] = pm.ResourceType
-		ctx["edition"] = FormatEditionCombined(pm)
-		ctx["videoCodec"] = pm.VideoEncode
-		ctx["videoBit"] = pm.VideoBit
-		ctx["effect"] = pm.ResourceEffect
-		ctx["audioCodec"] = pm.AudioEncode
-		ctx["webSource"] = pm.WebSource
+
+		rewrittenRaw, rewrittenClean := resolveWordRewrittenText(pm)
+		videoFormat := pm.ResourcePix
+		resourceType := pm.ResourceType
+		videoCodec := pm.VideoEncode
+		videoBit := pm.VideoBit
+		effect := pm.ResourceEffect
+		audioCodec := pm.AudioEncode
+		webSource := pm.WebSource
+		releaseGroup := pm.ReleaseGroupSource
+		if releaseGroup == "" {
+			releaseGroup = pm.ResourceTeam
+		}
+		// 词替换生效后，若上游传入的 ParsedMedia 仍有未填充的技术字段，基于词替换后的最新文本补齐（不覆写已有值）
+		if len(pm.ApplyWords) > 0 && rewrittenRaw != "" &&
+			(videoCodec == "" || audioCodec == "" || resourceType == "" || videoFormat == "" || releaseGroup == "") {
+			reTree := ScanLexTree(rewrittenRaw, pm.DirChain, pm.IsFile)
+			reEv := parseTitleWithDialectCfg(reTree, rewrittenRaw, dialectParseCfg{})
+			if videoFormat == "" {
+				videoFormat = reEv.ResourcePix
+			}
+			if resourceType == "" {
+				resourceType = reEv.ResourceType
+			}
+			if videoCodec == "" {
+				videoCodec = reEv.VideoEncode
+			}
+			if videoBit == "" {
+				videoBit = reEv.VideoBit
+			}
+			if effect == "" {
+				effect = reEv.ResourceEffect
+			}
+			if audioCodec == "" {
+				audioCodec = reEv.AudioEncode
+			}
+			if webSource == "" {
+				webSource = reEv.WebSource
+			}
+			if releaseGroup == "" {
+				if reEv.ReleaseGroupSource != "" {
+					releaseGroup = reEv.ReleaseGroupSource
+				} else {
+					releaseGroup = reEv.ResourceTeam
+				}
+			}
+		}
+
+		edition := FormatEditionCombined(pm)
+		if edition == "" {
+			if resourceType != "" && effect != "" {
+				edition = resourceType + " " + effect
+			} else if resourceType != "" {
+				edition = resourceType
+			} else {
+				edition = effect
+			}
+		}
+
+		ctx["videoFormat"] = videoFormat
+		ctx["resourceType"] = resourceType
+		ctx["edition"] = edition
+		ctx["videoCodec"] = videoCodec
+		ctx["videoBit"] = videoBit
+		ctx["effect"] = effect
+		ctx["audioCodec"] = audioCodec
+		ctx["webSource"] = webSource
 		ctx["part"] = pm.Part
 		ctx["customization"] = pm.Customization
 		ctx["variant"] = string(pm.ContentVariant)
-		// 优先使用 ReleaseGroupSource 保留完整 `压制者@官组` 或 `A&B`
-		if pm.ReleaseGroupSource != "" {
-			ctx["releaseGroup"] = pm.ReleaseGroupSource
-		} else {
-			ctx["releaseGroup"] = pm.ResourceTeam
-		}
+		ctx["releaseGroup"] = releaseGroup
+		ctx["wordRewrittenName"] = rewrittenClean
 	}
 	return ctx
+}
+
+// resolveWordRewrittenText 还原 Stage 0 词表改写后的文本及其去路径/去扩展名清洗版（供模板 wordRewrittenName 使用）。
+// 当未触发任何自定义识别词时，返回清洗后的原始输入名，保证模板始终可用且行为一致。
+func resolveWordRewrittenText(pm *domain.ParsedMedia) (rawRewritten string, cleanName string) {
+	if pm == nil {
+		return "", ""
+	}
+	raw := strings.TrimSpace(pm.OrgString)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.Contains(raw, "{@}") {
+		raw = unescapeTTGDotToken(raw)
+	}
+	if len(pm.ApplyWords) > 0 {
+		rawRewritten = ApplyOverlay(raw, pm.ApplyWords, nil).PreparedText
+	} else if hasExplicitAnchorDelimiter(raw) && explicitAnchorHintAC.ContainsAny(raw) {
+		rawRewritten, _ = ExtractExplicitAnchor(raw)
+	} else {
+		rawRewritten = raw
+	}
+
+	seg := strings.TrimSpace(rawRewritten)
+	if idx := strings.LastIndexAny(seg, `/\`); idx >= 0 && idx+1 < len(seg) {
+		seg = seg[idx+1:]
+	}
+	if ext := ExtractSafeMediaExt(seg); ext != "" && len(seg) > len(ext) {
+		seg = seg[:len(seg)-len(ext)]
+	}
+	cleanName = collapseSpaces(sanitizeControlChars(seg))
+	return rawRewritten, cleanName
 }
 
 var knownSafeMediaExts = map[string]bool{
