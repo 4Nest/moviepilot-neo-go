@@ -103,7 +103,7 @@ jobs:
           if [ -n "$INPUT_PLUGINS" ]; then
             IFS=',' read -ra TARGET_PLUGINS <<< "$INPUT_PLUGINS"
           else
-            TARGET_PLUGINS=(embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename)
+            TARGET_PLUGINS=(embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename feishuwebhook)
           fi
 
           for raw in "${TARGET_PLUGINS[@]}"; do

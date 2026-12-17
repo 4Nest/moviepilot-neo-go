@@ -26,7 +26,7 @@ build-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(APP_NAME)-linux-amd64 ./cmd/mp-neo
 
 build-plugins:
-	@mkdir -p bin/plugins/EmbyUserManager bin/plugins/SeedCleaner bin/plugins/RankSubscribe bin/plugins/DoubanRankPlus bin/plugins/WeChatForward bin/plugins/SmartRename
+	@mkdir -p bin/plugins/EmbyUserManager bin/plugins/SeedCleaner bin/plugins/RankSubscribe bin/plugins/DoubanRankPlus bin/plugins/WeChatForward bin/plugins/SmartRename bin/plugins/FeishuWebhook
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/EmbyUserManager/embyusermanager ./plugins/embyusermanager
 	cp plugins/embyusermanager/manifest.yaml bin/plugins/EmbyUserManager/
 	@if [ -d plugins/embyusermanager/ui/dist ]; then rm -rf bin/plugins/EmbyUserManager/ui/dist && mkdir -p bin/plugins/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins/EmbyUserManager/ui/; fi
@@ -45,9 +45,12 @@ build-plugins:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/SmartRename/smartrename ./plugins/smartrename
 	cp plugins/smartrename/manifest.yaml plugins/smartrename/icon.png bin/plugins/SmartRename/
 	@if [ -d plugins/smartrename/ui/dist ]; then rm -rf bin/plugins/SmartRename/ui/dist && mkdir -p bin/plugins/SmartRename/ui && cp -R plugins/smartrename/ui/dist bin/plugins/SmartRename/ui/; fi
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/FeishuWebhook/feishuwebhook ./plugins/feishuwebhook
+	cp plugins/feishuwebhook/manifest.yaml plugins/feishuwebhook/icon.png bin/plugins/FeishuWebhook/
+	@if [ -d plugins/feishuwebhook/ui/dist ]; then rm -rf bin/plugins/FeishuWebhook/ui/dist && mkdir -p bin/plugins/FeishuWebhook/ui && cp -R plugins/feishuwebhook/ui/dist bin/plugins/FeishuWebhook/ui/; fi
 
 build-plugins-linux:
-	@mkdir -p bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/RankSubscribe bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/WeChatForward bin/plugins-linux-amd64/SmartRename
+	@mkdir -p bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/RankSubscribe bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/WeChatForward bin/plugins-linux-amd64/SmartRename bin/plugins-linux-amd64/FeishuWebhook
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/EmbyUserManager/embyusermanager ./plugins/embyusermanager
 	cp plugins/embyusermanager/manifest.yaml bin/plugins-linux-amd64/EmbyUserManager/
 	@if [ -d plugins/embyusermanager/ui/dist ]; then rm -rf bin/plugins-linux-amd64/EmbyUserManager/ui/dist && mkdir -p bin/plugins-linux-amd64/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins-linux-amd64/EmbyUserManager/ui/; fi
@@ -66,6 +69,9 @@ build-plugins-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/SmartRename/smartrename ./plugins/smartrename
 	cp plugins/smartrename/manifest.yaml plugins/smartrename/icon.png bin/plugins-linux-amd64/SmartRename/
 	@if [ -d plugins/smartrename/ui/dist ]; then rm -rf bin/plugins-linux-amd64/SmartRename/ui/dist && mkdir -p bin/plugins-linux-amd64/SmartRename/ui && cp -R plugins/smartrename/ui/dist bin/plugins-linux-amd64/SmartRename/ui/; fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/FeishuWebhook/feishuwebhook ./plugins/feishuwebhook
+	cp plugins/feishuwebhook/manifest.yaml plugins/feishuwebhook/icon.png bin/plugins-linux-amd64/FeishuWebhook/
+	@if [ -d plugins/feishuwebhook/ui/dist ]; then rm -rf bin/plugins-linux-amd64/FeishuWebhook/ui/dist && mkdir -p bin/plugins-linux-amd64/FeishuWebhook/ui && cp -R plugins/feishuwebhook/ui/dist bin/plugins-linux-amd64/FeishuWebhook/ui/; fi
 
 test-sdk:
 	cd pkg/pluginsdk && CGO_ENABLED=1 go test -race -count=1 ./...
@@ -102,7 +108,7 @@ unraid-hot:
 
 unraid-hot-plugins: build-plugins-linux
 	@echo "[unraid-hot-plugins] 正在同步内置插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
-	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/RankSubscribe $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/WeChatForward $(UNRAID_CONFIG_DIR)/plugins/SmartRename 2>/dev/null || true'
+	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/RankSubscribe $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/WeChatForward $(UNRAID_CONFIG_DIR)/plugins/SmartRename $(UNRAID_CONFIG_DIR)/plugins/FeishuWebhook 2>/dev/null || true'
 	@ssh $(UNRAID_HOST) 'docker restart $(UNRAID_CONTAINER) >/dev/null'
 	@echo "[unraid-hot-plugins] 插件已同步并重启 $(UNRAID_CONTAINER)"
 
@@ -114,6 +120,7 @@ unraid-hot-full:
 	cd plugins/doubanrankplus/ui && npm run build
 	cd plugins/wechatforward/ui && npm run build
 	cd plugins/smartrename/ui && npm run build
+	cd plugins/feishuwebhook/ui && npm run build
 	$(MAKE) unraid-hot-plugins
 	$(MAKE) unraid-hot
 
