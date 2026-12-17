@@ -675,8 +675,8 @@ func TestTelegramBotIssue32RichMessageAndCommandScopedButtons(t *testing.T) {
 		t.Fatal("/version 应通过 sendRichMessage 发送 Rich 卡片")
 	}
 	verHTML := extractRichHTML(verCall.Payload)
-	if !strings.Contains(verHTML, "<table bordered striped compact>") || !strings.Contains(verHTML, "<p><b>") || strings.Contains(verHTML, "<blockquote") {
-		t.Fatalf("/version Rich HTML 应采用 <table bordered striped compact>: %s", verHTML)
+	if !strings.Contains(verHTML, "<table bordered striped compact>") || !strings.Contains(verHTML, "<p><b>") || strings.Contains(verHTML, "<blockquote") || strings.Contains(verHTML, "<footer>") {
+		t.Fatalf("/version Rich HTML 应采用 <table bordered striped compact> 且不含冗余 footer: %s", verHTML)
 	}
 	verBtns := extractButtonCallbacks(verCall.Payload)
 	if strings.Join(verBtns, ",") != "tg_nav:ver" {
@@ -760,8 +760,8 @@ func TestTelegramBotIssue32RichMessageAndCommandScopedButtons(t *testing.T) {
 	sendCmd(206, "/subscribes")
 	subCall := lastCall("sendRichMessage")
 	subHTML := extractRichHTML(subCall.Payload)
-	if !strings.Contains(subHTML, "<table bordered striped compact>") || strings.Contains(subHTML, "<th") || strings.Contains(subHTML, "🟢") {
-		t.Fatalf("/subscribes 应采用无 <th> 的 <table bordered striped compact> 且不含大绿球: %s", subHTML)
+	if !strings.Contains(subHTML, "<table bordered striped compact>") || strings.Contains(subHTML, "<th") || strings.Contains(subHTML, "🟢") || !strings.Contains(subHTML, "<footer><sub>第 1/2 页") {
+		t.Fatalf("/subscribes 应采用无 <th> 的 <table bordered striped compact> 与小号分页 footer: %s", subHTML)
 	}
 	subBtns := extractButtonCallbacks(subCall.Payload)
 	joinedSub := strings.Join(subBtns, ",")

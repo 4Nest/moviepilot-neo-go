@@ -144,9 +144,9 @@ func buildSimpleRichCard(title string, kvRows [][2]string, paragraphs []string, 
 		b.WriteString("</p>\n")
 	}
 	if f := strings.TrimSpace(footer); f != "" {
-		b.WriteString("<footer>")
+		b.WriteString("<footer><sub>")
 		b.WriteString(html.EscapeString(f))
-		b.WriteString("</footer>")
+		b.WriteString("</sub></footer>")
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -404,7 +404,6 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 				return rt.reply(ctx, chatID, "🔒 权限不足", "仅管理员可执行清理缓存命令。", nil)
 			}
 			removed := rt.performClearCache()
-			nowStr := time.Now().Format("15:04:05")
 			plain := fmt.Sprintf("已清理 %d 条运行内存缓存、识别缓存与订阅日历缓存。", removed)
 			rich := buildSimpleRichCard(
 				"缓存清理完成",
@@ -413,7 +412,7 @@ func (rt *tgBotRuntime) handleTextMessage(ctx context.Context, msg *notify.Teleg
 					{"清理范围", "内存缓存 · 识别缓存 · 订阅日历"},
 				},
 				nil,
-				"完成于 "+nowStr,
+				"",
 			)
 			return rt.replyView(ctx, chatID, tgBotView{
 				Title:    "缓存清理完成",
@@ -636,9 +635,6 @@ func (rt *tgBotRuntime) buildVersionView(ctx context.Context) tgBotView {
 	var rich strings.Builder
 	rich.WriteString(fmt.Sprintf("<p><b>系统状态</b> · <code>%s</code></p>\n", html.EscapeString(ver)))
 	rich.WriteString(renderCompactKVTable(kvRows))
-	rich.WriteString("\n<footer>更新于 ")
-	rich.WriteString(time.Now().Format("15:04:05"))
-	rich.WriteString("</footer>")
 	// Issue #32：/version 仅保留与系统状态强相关的「刷新」按钮，减少重复入口
 	btns := [][]domain.ActionButton{
 		{{Text: "刷新", CallbackData: "tg_nav:ver"}},
@@ -773,7 +769,7 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 		return tgBotView{
 			Title:    "订阅列表",
 			Text:     msg,
-			RichHTML: buildSimpleRichCard("订阅列表", nil, []string{html.EscapeString(msg)}, "更新于 "+time.Now().Format("15:04:05")),
+			RichHTML: buildSimpleRichCard("订阅列表", nil, []string{html.EscapeString(msg)}, ""),
 			Buttons: [][]domain.ActionButton{
 				{{Text: "刷新", CallbackData: "tg_sub:page:1"}},
 			},
@@ -837,7 +833,11 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 			CallbackData: fmt.Sprintf("tg_sub:detail:%d:%d", sub.ID, page),
 		})
 	}
-	rich.WriteString(fmt.Sprintf("</table>\n<footer>第 %d/%d 页 · 点击序号管理单条 · %s</footer>", page, totalPages, time.Now().Format("15:04:05")))
+	if totalPages > 1 {
+		rich.WriteString(fmt.Sprintf("</table>\n<footer><sub>第 %d/%d 页 · 点击序号管理单条</sub></footer>", page, totalPages))
+	} else {
+		rich.WriteString("</table>\n<footer><sub>点击序号管理单条</sub></footer>")
+	}
 
 	navRow := make([]domain.ActionButton, 0, 3)
 	if page > 1 {
@@ -899,7 +899,7 @@ func (rt *tgBotRuntime) buildSubscribeDetailView(sub *chain.SubscribeRecord, pag
 	}
 
 	plain := fmt.Sprintf("状态：%s\n进度：%s\n编号：#%d", badge, prog, sub.ID)
-	rich := buildSimpleRichCard(title, kvRows, nil, "更新于 "+time.Now().Format("15:04:05"))
+	rich := buildSimpleRichCard(title, kvRows, nil, "")
 
 	toggleBtn := domain.ActionButton{
 		Text:         "暂停",
@@ -1108,7 +1108,7 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 		return tgBotView{
 			Title:    title,
 			Text:     header + "\n\n当前没有进行中的下载任务。",
-			RichHTML: buildSimpleRichCard("正在下载 · 0 项", summaryRows, []string{"当前没有进行中的下载任务。"}, "更新于 "+time.Now().Format("15:04:05")),
+			RichHTML: buildSimpleRichCard("正在下载 · 0 项", summaryRows, []string{"当前没有进行中的下载任务。"}, ""),
 			Buttons: [][]domain.ActionButton{
 				{{Text: "刷新", CallbackData: "tg_dl:refresh"}},
 			},
@@ -1187,17 +1187,14 @@ func (rt *tgBotRuntime) buildDownloadingView(ctx context.Context) tgBotView {
 			}
 		}
 	}
-	rich.WriteString("</table>\n")
+	rich.WriteString("</table>")
 	if len(items) > limit {
 		moreMsg := fmt.Sprintf("其余 %d 条请前往 Web 下载页查看。", len(items)-limit)
 		lines = append(lines, "\n…"+moreMsg)
-		rich.WriteString("<p>")
+		rich.WriteString("\n<p>")
 		rich.WriteString(html.EscapeString("…" + moreMsg))
-		rich.WriteString("</p>\n")
+		rich.WriteString("</p>")
 	}
-	rich.WriteString("<footer>更新于 ")
-	rich.WriteString(time.Now().Format("15:04:05"))
-	rich.WriteString("</footer>")
 
 	// 移动端每行最多 3 枚极短按钮，保持紧凑不截断
 	var buttons [][]domain.ActionButton
@@ -1398,21 +1395,18 @@ func (rt *tgBotRuntime) buildSitesView(ctx context.Context) tgBotView {
 				html.EscapeString(tag),
 			))
 		}
-		rich.WriteString("</table>\n")
+		rich.WriteString("</table>")
 		if len(active) > limit {
 			lines = append(lines, fmt.Sprintf("…其余 %d 个已启用站点已折叠", len(active)-limit))
-			rich.WriteString(fmt.Sprintf("<details><summary>展开其余 %d 个站点</summary><table bordered striped compact>\n", len(active)-limit))
+			rich.WriteString(fmt.Sprintf("\n<details><summary>展开其余 %d 个站点</summary><table bordered striped compact>\n", len(active)-limit))
 			for i := limit; i < len(active); i++ {
 				st := active[i]
 				rich.WriteString(fmt.Sprintf("<tr><td><code>%d</code></td><td>%s</td><td><code>%s</code></td></tr>\n",
 					i+1, html.EscapeString(st.Name), html.EscapeString(st.Domain)))
 			}
-			rich.WriteString("</table></details>\n")
+			rich.WriteString("</table></details>")
 		}
 	}
-	rich.WriteString("<footer>更新于 ")
-	rich.WriteString(time.Now().Format("15:04:05"))
-	rich.WriteString("</footer>")
 	// Issue #32：/sites 仅保留与站点视图相关的「刷新」按钮
 	btns := [][]domain.ActionButton{
 		{{Text: "刷新", CallbackData: "tg_nav:sites"}},
@@ -1453,7 +1447,7 @@ func (rt *tgBotRuntime) triggerSchedulerJob(_ context.Context, jobID, label stri
 				{"运行状态", "已转入后台异步执行"},
 			},
 			[]string{"执行进度与详情可在 Web 控制台或日志查看。"},
-			"触发于 "+time.Now().Format("15:04:05"),
+			"",
 		),
 	}
 }
@@ -1469,7 +1463,7 @@ func (rt *tgBotRuntime) triggerMediaServerSync(ctx context.Context) tgBotView {
 				"✅ 媒体库同步已触发",
 				[][2]string{{"同步模式", "全量媒体服务器快照同步"}},
 				nil,
-				"触发于 "+time.Now().Format("15:04:05"),
+				"",
 			),
 		}
 	}
@@ -1499,7 +1493,7 @@ func (rt *tgBotRuntime) triggerMediaServerSync(ctx context.Context) tgBotView {
 			"✅ 媒体库同步已触发",
 			[][2]string{{"目标媒体服", fmt.Sprintf("<b>%d</b> 台", cnt)}},
 			nil,
-			"触发于 "+time.Now().Format("15:04:05"),
+			"",
 		),
 	}
 }
@@ -1586,7 +1580,7 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			})
 		}
 	}
-	rich.WriteString("</table>\n<footer>点击对应序号一键添加订阅</footer>")
+	rich.WriteString("</table>\n<footer><sub>点击对应序号一键添加订阅</sub></footer>")
 	var buttons [][]domain.ActionButton
 	if len(addRow) > 0 {
 		buttons = append(buttons, addRow)
