@@ -1067,8 +1067,10 @@ var (
 	}
 	reOffsetNum       = regexp.MustCompile(`[0-9一二三四五六七八九十两兩〇]+`)
 	reNonEpSuffix     = regexp.MustCompile(`(?i)^(?:[pik]|fps|bits?|hz|audios?)(?:$|[^A-Za-z0-9])`)
-	reNonEpPrefix     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|dts|flac|opus|lpcm|hevc|avc|truehd)$`)
-	reExplicitEpPref  = regexp.MustCompile(`(?i)(?:EP?|第|-)\s*$`)
+	reNonEpPrefix        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|dts|flac|opus|lpcm|hevc|avc|truehd)$`)
+	reExplicitEpPref     = regexp.MustCompile(`(?i)(?:EP?|第|-)\s*$`)
+	reBrokenAnchorKV     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:tmdbid|tmdb|doubanid|douban|imdbid|tvdbid|bangumiid|bangumi|anilistid|anilist)\s*=\s*[a-z0-9_-]+`)
+	reBrokenAnchorSemiKV = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:type|epgroup|episode_group|ep_group|s|e)\s*=\s*[a-z0-9_-]+\s*;\s*(?:type|epgroup|episode_group|ep_group|s|e|tmdbid|tmdb|doubanid|douban|imdbid|tvdbid|bangumiid|bangumi|anilistid|anilist)\s*=`)
 )
 
 var explicitAnchorHintAC = newACAutomaton(buildHintPatterns([]string{
@@ -1288,11 +1290,13 @@ func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayR
 	}
 
 	if bundle == nil || len(bundle.rules) == 0 {
+		warnBrokenExplicitAnchorResidue(res.PreparedText, &res.Warnings)
 		return res
 	}
 
 	// 快速短路：若既无必须执行的无字面量规则，且 AC 预检也未命中任何必需字面量，直接 O(N) 零分配返回！
 	if bundle.prefilterAC != nil && len(bundle.alwaysRunIdx) == 0 && !bundle.prefilterAC.ContainsAny(res.PreparedText) {
+		warnBrokenExplicitAnchorResidue(res.PreparedText, &res.Warnings)
 		return res
 	}
 
@@ -1346,11 +1350,20 @@ func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayR
 			cur = next
 			res.AppliedWords = append(res.AppliedWords, rule.raw)
 			res.SpanMaps = append(res.SpanMaps, spans...)
+
+			// 规则命中并注入显式锚点后立即剥离并合并入 res.Anchor，
+			// 防止后续括号处理等规则破坏 {[...]} 结构，同时保留规则表原有执行顺序。
+			if hasExplicitAnchorDelimiter(cur) && explicitAnchorHintAC.ContainsAny(cur) {
+				if stripped, anc := ExtractExplicitAnchor(cur); anc.HasAny() {
+					mergeAnchor(&res.Anchor, anc)
+					cur = stripped
+				}
+			}
 		}
 	}
 
-	// 若替换阶段注入了新的显式锚点（例如 `旧词 => {[tmdbid=123;type=tv]}`），再提取一次
-	if cur != res.PreparedText && hasExplicitAnchorDelimiter(cur) {
+	// 兜底：若循环结束后仍存在未抽取的显式锚点，再提取一次
+	if cur != res.PreparedText && hasExplicitAnchorDelimiter(cur) && explicitAnchorHintAC.ContainsAny(cur) {
 		stripped, anchor2 := ExtractExplicitAnchor(cur)
 		if anchor2.HasAny() {
 			mergeAnchor(&res.Anchor, anchor2)
@@ -1358,7 +1371,34 @@ func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayR
 		}
 	}
 	res.PreparedText = cur
+	warnBrokenExplicitAnchorResidue(res.PreparedText, &res.Warnings)
 	return res
+}
+
+func warnBrokenExplicitAnchorResidue(text string, warnings *[]string) {
+	if reason := detectBrokenExplicitAnchorResidue(text); reason != "" {
+		*warnings = append(*warnings, fmt.Sprintf("检测到疑似残缺的显式锚点语法残留（%s），请检查自定义识别词中的 {[...]} 括号是否完整配对", reason))
+	}
+}
+
+func detectBrokenExplicitAnchorResidue(text string) string {
+	// 纳秒级快速预检：正常片名几乎不含 {[、]} 或 =
+	if !strings.Contains(text, "{[") && !strings.Contains(text, "]}") && strings.IndexByte(text, '=') < 0 {
+		return ""
+	}
+	if m := reBrokenAnchorKV.FindString(text); m != "" {
+		return strings.TrimSpace(m)
+	}
+	if m := reBrokenAnchorSemiKV.FindString(text); m != "" {
+		return strings.TrimSpace(m)
+	}
+	if strings.Contains(text, "{[") && !reBracedMetaAnchor.MatchString(text) {
+		return "未闭合的 {["
+	}
+	if strings.Contains(text, "]}") && (strings.IndexByte(text, '=') >= 0 || explicitAnchorHintAC.ContainsAny(text)) {
+		return "未配对的 ]}"
+	}
+	return ""
 }
 
 func mergeAnchor(dst *ExplicitAnchor, src ExplicitAnchor) {
