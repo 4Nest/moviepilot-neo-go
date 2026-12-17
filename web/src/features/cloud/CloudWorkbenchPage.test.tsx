@@ -176,6 +176,7 @@ function mockDefaultCloudApis() {
 
 describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
   afterEach(() => {
+    window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
     useUIStore.setState({ privacyMode: false })
     cleanup()
     vi.restoreAllMocks()
@@ -771,5 +772,66 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       )
     })
     expect(await screen.findByRole('button', { name: '前往文件管理整理' })).toBeTruthy()
+
+    // 隐私模式下目标路径与按钮 tooltip 均不泄露明文路径
+    useUIStore.setState({ privacyMode: true })
+    await waitFor(() => {
+      const pathSpan = screen.getByText('/云下载/转存')
+      expect(pathSpan.getAttribute('title')).toBeNull()
+      const transferBtn = screen.getByRole('button', { name: '转存到 115' })
+      expect(transferBtn.getAttribute('title')).toBe('转存到 115')
+    })
+  })
+
+  it('Issue #37 Review: u115DirsQ 优先下载目录高于媒体库目录，未配置目录时拦截转存并弹出禁止根目录的目录选择器', async () => {
+    window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
+    mockDefaultCloudApis()
+    const origGet = vi.mocked(api.get).getMockImplementation()
+    vi.mocked(api.get).mockImplementation((async (endpoint: string, params?: any) => {
+      if (endpoint === 'system/setting/Directories') {
+        return {
+          data: {
+            value: [
+              { name: '本地入115库', storage: 'local', library_storage: 'u115', library_path: '/媒体库/电影' },
+              { name: '115待整理', storage: 'u115', download_path: '/云下载/待整理' },
+            ],
+          },
+        }
+      }
+      return origGet ? origGet(endpoint, params) : { data: {} }
+    }) as any)
+    vi.spyOn(api, 'post').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/share/tree') {
+        return {
+          success: true,
+          nodes: [{ file_id: 'f201', name: 'Arrival.2016.mkv', is_dir: false, size: 2048 }],
+        }
+      }
+      return { success: true }
+    }) as any)
+
+    const r1 = renderCloud('/cloud')
+    const urlInput = await screen.findByLabelText('115 分享链接')
+    fireEvent.change(urlInput, { target: { value: 'https://115cdn.com/s/sw3abc123?password=9x8y' } })
+    fireEvent.click(screen.getByRole('button', { name: '解析目录' }))
+    // 优先选中 download_path (/云下载/待整理) 而非排在前面的 library_path (/媒体库/电影)
+    expect(await screen.findByText('/云下载/待整理')).toBeTruthy()
+    r1.unmount()
+
+    // 未配置任何 115 目录时，点击「转存到 115」自动拦截并打开选择器，且根目录 / 禁止直接提交
+    window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
+    vi.mocked(api.get).mockImplementation((async (endpoint: string, params?: any) => {
+      if (endpoint === 'system/setting/Directories') return { data: { value: [] } }
+      return origGet ? origGet(endpoint, params) : { data: {} }
+    }) as any)
+    renderCloud('/cloud')
+    fireEvent.change(await screen.findByLabelText('115 分享链接'), {
+      target: { value: 'https://115cdn.com/s/sw3abc123?password=9x8y' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '解析目录' }))
+    expect(await screen.findByText('Arrival.2016.mkv')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '转存到 115' }))
+    const pickerDialog = await screen.findByRole('dialog', { name: '选择 115 分享转存目标目录' })
+    expect(within(pickerDialog).getByRole('button', { name: '选择此目录' })).toBeDisabled()
   })
 })

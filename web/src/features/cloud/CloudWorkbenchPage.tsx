@@ -1066,27 +1066,34 @@ export default function CloudWorkbenchPage() {
         const res = await api.get<any>('system/setting/Directories')
         const raw = res?.data?.value ?? res?.value ?? res?.data ?? res
         const list = Array.isArray(raw) ? raw : []
-        const presets: PathPickerPreset[] = []
+        const downloadPresets: PathPickerPreset[] = []
+        const libraryPresets: PathPickerPreset[] = []
         const seen = new Set<string>()
-        const pushPreset = (pathVal: unknown, labelPrefix: string, nameVal: unknown) => {
+        const pushPreset = (
+          bucket: PathPickerPreset[],
+          pathVal: unknown,
+          labelPrefix: string,
+          nameVal: unknown,
+        ) => {
           const p = typeof pathVal === 'string' ? pathVal.trim() : ''
           if (!p || p === '/' || seen.has(p)) return
           seen.add(p)
           const dirName = typeof nameVal === 'string' && nameVal.trim() ? nameVal.trim() : labelPrefix
-          presets.push({ value: p, label: `${dirName} (${p})`, storage: 'u115' })
+          bucket.push({ value: p, label: `${dirName} (${p})`, storage: 'u115' })
         }
         for (const item of list) {
           if (!item || typeof item !== 'object') continue
           const dlStorage = String(item.storage || item.download_storage || '').trim().toLowerCase()
           if (dlStorage === 'u115' || dlStorage === '115') {
-            pushPreset(item.download_path || item.dir_src_path, '115 下载目录', item.name)
+            pushPreset(downloadPresets, item.download_path || item.dir_src_path, '115 下载目录', item.name)
           }
-          const libStorage = String(item.library_storage || item.dir_dest_storage || '').trim().toLowerCase()
+          const rawLibStorage = String(item.library_storage || item.dir_dest_storage || '').trim().toLowerCase()
+          const libStorage = rawLibStorage || dlStorage
           if (libStorage === 'u115' || libStorage === '115') {
-            pushPreset(item.library_path || item.dir_dest_path, '115 媒体库', item.name)
+            pushPreset(libraryPresets, item.library_path || item.dir_dest_path, '115 媒体库', item.name)
           }
         }
-        return presets
+        return [...downloadPresets, ...libraryPresets]
       } catch {
         return [] as PathPickerPreset[]
       }
@@ -2097,7 +2104,7 @@ export default function CloudWorkbenchPage() {
                               'font-mono truncate',
                               shareTargetPath ? 'text-[var(--fg-primary)] mp-privacy' : 'text-[var(--fg-muted)]',
                             )}
-                            title={shareTargetPath || '请选择 115 子目录'}
+                            title={privacyMode ? undefined : shareTargetPath || '请选择 115 子目录'}
                           >
                             {shareTargetPath || '未选择（请选择 115 子目录）'}
                           </span>
@@ -2152,7 +2159,9 @@ export default function CloudWorkbenchPage() {
                                       ? '请先勾选至少一个文件或目录'
                                       : !shareTargetPath
                                         ? '点击选择 115 转存目标目录'
-                                        : `转存到 115：${shareTargetPath}`
+                                        : privacyMode
+                                          ? '转存到 115'
+                                          : `转存到 115：${shareTargetPath}`
                                   }
                                   onClick={handleShareTransferClick}
                                 >
@@ -3600,11 +3609,12 @@ export default function CloudWorkbenchPage() {
         title="选择 115 分享转存目标目录"
         description="请选择 115 网盘子目录（不支持直接转存到根目录 /），支持原地新建文件夹。"
         allowClear={false}
+        disallowRoot
         onSelect={({ path }) => {
           const clean = path.trim()
           if (!clean || clean === '/') {
             toast.error('不支持直接转存到 115 根目录，请选择子目录')
-            return
+            return false
           }
           setShareTargetPath(clean)
           saveStoredShareTargetPath(clean)

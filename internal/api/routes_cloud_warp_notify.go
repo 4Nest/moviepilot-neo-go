@@ -591,14 +591,19 @@ func (s *Server) defaultCloud115ShareTargetPath(ctx context.Context) string {
 		}
 		dlStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "storage", "download_storage")))
 		if dlStorage == "u115" || dlStorage == "115" {
-			if p := normalizeCloudShareTargetPath(firstNonEmptyMapStr(m, "download_path", "dir_src_path")); p != "" && p != "/" {
+			rawDL := firstNonEmptyMapStr(m, "download_path", "dir_src_path")
+			if p, ok := sanitizeCloudShareTargetPath(rawDL); ok && p != "" && p != "/" {
 				return p
 			}
 		}
 		if fallbackLibrary == "" {
 			libStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "library_storage", "dir_dest_storage")))
+			if libStorage == "" {
+				libStorage = dlStorage
+			}
 			if libStorage == "u115" || libStorage == "115" {
-				if p := normalizeCloudShareTargetPath(firstNonEmptyMapStr(m, "library_path", "dir_dest_path")); p != "" && p != "/" {
+				rawLib := firstNonEmptyMapStr(m, "library_path", "dir_dest_path")
+				if p, ok := sanitizeCloudShareTargetPath(rawLib); ok && p != "" && p != "/" {
 					fallbackLibrary = p
 				}
 			}
@@ -607,16 +612,57 @@ func (s *Server) defaultCloud115ShareTargetPath(ctx context.Context) string {
 	return fallbackLibrary
 }
 
-func normalizeCloudShareTargetPath(raw string) string {
+// sanitizeCloudShareTargetPath 在规范化前拒绝 HTTP(S) URL、控制字符、.. 穿越段与纯空白路径段。
+func sanitizeCloudShareTargetPath(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return ""
+		return "", true
+	}
+	if domain.AssertNotHTTPURL(trimmed) != nil {
+		return "", false
+	}
+	if strings.ContainsAny(trimmed, "\x00\r\n") || domain.HasDotDotSegment(trimmed) {
+		return "", false
 	}
 	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg != "" && strings.TrimSpace(seg) == "" {
+			return "", false
+		}
+	}
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}
-	return path.Clean(slashed)
+	cleaned := path.Clean(slashed)
+	if cleaned == "." {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// parseCloud115TargetCID 严格校验显式传入的 115 目录 CID（拒绝 0 / 00 / 负数 / 非数字）。
+func parseCloud115TargetCID(raw string) (normalized string, isRoot bool, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, false
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return "", false, false
+	}
+	if n == 0 {
+		return "0", true, true
+	}
+	if n < 0 {
+		return "", false, false
+	}
+	// 仅允许纯 ASCII 十进制数字，避免 "+123" 等非规范格式透传给上游
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return "", false, false
+		}
+	}
+	return strconv.FormatInt(n, 10), false, true
 }
 
 func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request) {
@@ -642,9 +688,11 @@ func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request
 	if rawURL == "" {
 		rawURL = strings.TrimSpace(req.URL)
 	}
-	if sc == "" && rawURL != "" {
+	if (sc == "" || rc == "") && rawURL != "" {
 		if parsed, err := cloud115.ParseShareLink(rawURL); err == nil {
-			sc = parsed.ShareCode
+			if sc == "" {
+				sc = parsed.ShareCode
+			}
 			if rc == "" {
 				rc = parsed.ReceiveCode
 			}
@@ -669,11 +717,18 @@ func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request
 	targetCID := strings.TrimSpace(req.TargetCID)
 	rawTargetPath := strings.TrimSpace(req.TargetPath)
 	resolvedPath := ""
-	if targetCID == "0" {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持直接转存到 115 根目录，请选择子目录"})
-		return
-	}
-	if targetCID == "" {
+	if targetCID != "" {
+		normCID, isRoot, valid := parseCloud115TargetCID(targetCID)
+		if !valid {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标目录 CID 无效"})
+			return
+		}
+		if isRoot {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持直接转存到 115 根目录，请选择子目录"})
+			return
+		}
+		targetCID = normCID
+	} else {
 		if rawTargetPath == "" {
 			rawTargetPath = s.defaultCloud115ShareTargetPath(r.Context())
 		}
@@ -681,25 +736,54 @@ func (s *Server) handleCloudShareTransfer(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请先选择转存目标目录"})
 			return
 		}
-		if domain.HasDotDotSegment(rawTargetPath) {
+		cleaned, validPath := sanitizeCloudShareTargetPath(rawTargetPath)
+		if !validPath {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标目录路径非法"})
 			return
 		}
-		resolvedPath = normalizeCloudShareTargetPath(rawTargetPath)
+		resolvedPath = cleaned
 		if resolvedPath == "" || resolvedPath == "/" {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持直接转存到 115 根目录，请选择子目录"})
 			return
 		}
-		folder, err := s.deps.Cloud115.EnsureFolder(r.Context(), resolvedPath)
-		if err != nil {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "定位或创建 115 目标目录失败: " + err.Error()})
-			return
+		var (
+			folder *cloud115.FileItem
+			err    error
+		)
+		if s.deps.Cloud115.HasOpenAPIChannel() {
+			folder, err = s.deps.Cloud115.EnsureFolder(r.Context(), resolvedPath)
 		}
-		if folder == nil || strings.TrimSpace(folder.FileID) == "" || strings.TrimSpace(folder.FileID) == "0" {
-			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "无法解析 115 目标目录，请重新选择子目录"})
-			return
+		if folder == nil || !folder.IsDir || strings.TrimSpace(folder.FileID) == "" || strings.TrimSpace(folder.FileID) == "0" {
+			// 纯 Cookie 通道或 OpenAPI 不可用时，尝试从本地目录缓存解析已浏览目录的 CID（文件冲突或请求取消时不回退旧缓存）
+			canUseCacheFallback := !s.deps.Cloud115.HasOpenAPIChannel() ||
+				(err != nil && r.Context().Err() == nil && !strings.Contains(err.Error(), "同名文件"))
+			if canUseCacheFallback {
+				if cached := s.lookupCloud115CachedNode(r.Context(), resolvedPath); cached != nil && cached.IsDir {
+					if normCID, isRoot, valid := parseCloud115TargetCID(cached.RemoteFileID); valid && !isRoot {
+						targetCID = normCID
+					}
+				}
+			}
+			if targetCID == "" {
+				if err != nil {
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "定位或创建 115 目标目录失败: " + err.Error()})
+					return
+				}
+				if !s.deps.Cloud115.HasOpenAPIChannel() {
+					writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "当前仅启用 115 Cookie 通道且未缓存该目录，请先在目录选择器中打开目标目录或配置 115 OpenAPI"})
+					return
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "无法解析 115 目标目录，请重新选择子目录"})
+				return
+			}
+		} else {
+			normCID, isRoot, valid := parseCloud115TargetCID(folder.FileID)
+			if !valid || isRoot {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "无法解析 115 目标目录，请重新选择子目录"})
+				return
+			}
+			targetCID = normCID
 		}
-		targetCID = strings.TrimSpace(folder.FileID)
 	}
 
 	if err := s.deps.Cloud115.ReceiveShareFiles(r.Context(), sc, rc, fileIDs, targetCID); err != nil {

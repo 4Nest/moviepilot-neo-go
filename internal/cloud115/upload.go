@@ -492,7 +492,14 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	}
 	if !bool(parsed.State) {
 		if parsed.Code == 20004 {
-			return c.GetItem(ctx, newPath)
+			existing, gerr := c.GetItem(ctx, newPath)
+			if gerr != nil {
+				return nil, gerr
+			}
+			if existing != nil && !existing.IsDir {
+				return nil, fmt.Errorf("cloud115 目标路径已存在同名文件: %s", newPath)
+			}
+			return existing, nil
 		}
 		return nil, fmt.Errorf("cloud115 创建目录失败 (%d): %s %s", parsed.Code, newPath, strings.TrimSpace(parsed.Message))
 	}
@@ -519,7 +526,7 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 // 若命中过期缓存目录导致创建/列举失败，自动失效缓存并回退无缓存重试一次）。
 func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, error) {
 	item, usedCache, err := c.ensureFolderOnce(ctx, cloudDir, true)
-	if err != nil && usedCache {
+	if err != nil && usedCache && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		c.invalidateFolderCache("")
 		return c.ensureFolderUncached(ctx, cloudDir)
 	}
@@ -544,7 +551,10 @@ func (c *Client) ensureFolderOnce(ctx context.Context, cloudDir string, allowCac
 			return cached, true, nil
 		}
 	}
-	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil && existing.IsDir {
+	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil {
+		if !existing.IsDir {
+			return nil, false, fmt.Errorf("cloud115 目标路径已存在同名文件: %s", norm)
+		}
 		c.putCachedFolder(existing)
 		return existing, false, nil
 	}
@@ -597,6 +607,9 @@ func (c *Client) ensureFolderOnce(ctx context.Context, cloudDir string, allowCac
 		}
 		created, err := c.CreateFolder(ctx, cur.FileID, cur.Path, seg)
 		if err == nil && created != nil {
+			if !created.IsDir {
+				return nil, usedCache, fmt.Errorf("cloud115 目标路径已存在同名文件: %s", nextPath)
+			}
 			c.putCachedFolder(created)
 			cur = created
 			continue

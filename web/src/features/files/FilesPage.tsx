@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useInRouterContext, useNavigate } from 'react-router-dom'
+import { useInRouterContext, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   ArrowDown,
@@ -333,20 +333,63 @@ interface RowAction {
   onSelect: () => void
 }
 
-export default function FilesPage() {
+function parseFilesQueryParams(search: string): { storage?: string; path?: string } {
+  if (!search) return {}
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
+  const rawStorage = params.get('storage')?.trim().toLowerCase()
+  const rawPath = params.get('path')?.trim()
+  let normPath: string | undefined
+  if (rawPath) {
+    const slashed = rawPath.replace(/\\/g, '/')
+    normPath = slashed.startsWith('/') ? slashed : `/${slashed}`
+    if (normPath.length > 1) normPath = normPath.replace(/\/+$/, '') || '/'
+  }
+  return {
+    storage: rawStorage || undefined,
+    path: normPath,
+  }
+}
+
+function FilesPageInner({ querySearch }: { querySearch: string }) {
   const idPrefix = useId()
   const queryClient = useQueryClient()
   const privacyMode = useUIStore(s => s.privacyMode)
 
-  // 存储与路径（含 115 目录钻取 fileid 缓存映射）
-  const [storage, setStorage] = useState<string>('local')
-  const [currentPath, setCurrentPath] = useState<string>(() => loadDefaultPath('local') || '/')
+  const initialQuery = parseFilesQueryParams(querySearch)
+  // 存储与路径（含 URL 查询参数直达 ?storage=u115&path=... 与 115 目录钻取 fileid 缓存映射）
+  const [storage, setStorage] = useState<string>(() => initialQuery.storage || 'local')
+  const [currentPath, setCurrentPath] = useState<string>(
+    () => initialQuery.path || loadDefaultPath(initialQuery.storage || 'local') || '/',
+  )
+  const explicitQueryPathRef = useRef<boolean>(Boolean(initialQuery.path))
+  const lastAppliedQueryRef = useRef<string>(querySearch)
   const [currentFileId, setCurrentFileId] = useState<string>('')
   const pathFileIdMapRef = useRef<Record<string, string>>({})
   const [editingPath, setEditingPath] = useState(false)
   const [pathDraft, setPathDraft] = useState('/')
-  const [defaultPathDraft, setDefaultPathDraft] = useState(() => loadDefaultPath('local'))
+  const [defaultPathDraft, setDefaultPathDraft] = useState(() => loadDefaultPath(initialQuery.storage || 'local'))
   const [shortcutOpen, setShortcutOpen] = useState(false)
+
+  // 当从其他页面带 ?storage=...&path=... 跳转或查询参数变化时同步切换存储与目录
+  useEffect(() => {
+    if (querySearch === lastAppliedQueryRef.current) return
+    lastAppliedQueryRef.current = querySearch
+    const next = parseFilesQueryParams(querySearch)
+    if (!next.storage && !next.path) return
+    if (next.storage) {
+      setStorage(next.storage)
+      setDefaultPathDraft(loadDefaultPath(next.storage))
+    }
+    if (next.path) {
+      explicitQueryPathRef.current = true
+      setCurrentPath(next.path)
+    } else if (next.storage) {
+      explicitQueryPathRef.current = false
+      setCurrentPath(loadDefaultPath(next.storage) || '/')
+    }
+    setCurrentFileId('')
+    setSelectedPaths({})
+  }, [querySearch])
 
   // 排序、筛选与多选
   const [sortBy, setSortBy] = useState<'name' | 'time'>('name')
@@ -494,7 +537,7 @@ export default function FilesPage() {
     if (remoteForCurrent) {
       saveDefaultPath(storage, remoteForCurrent)
       setDefaultPathDraft(remoteForCurrent)
-      if (!remoteDefaultAppliedRef.current && currentPath === '/' && !loadDefaultPath(storage)) {
+      if (!remoteDefaultAppliedRef.current && !explicitQueryPathRef.current && currentPath === '/' && !loadDefaultPath(storage)) {
         setCurrentPath(remoteForCurrent)
       }
     }
@@ -2965,4 +3008,15 @@ export default function FilesPage() {
       />
     </div>
   )
+}
+
+function FilesPageRouterBridge() {
+  const [searchParams] = useSearchParams()
+  return <FilesPageInner querySearch={searchParams.toString()} />
+}
+
+export default function FilesPage() {
+  const inRouter = useInRouterContext()
+  if (inRouter) return <FilesPageRouterBridge />
+  return <FilesPageInner querySearch={typeof window !== 'undefined' ? window.location.search : ''} />
 }

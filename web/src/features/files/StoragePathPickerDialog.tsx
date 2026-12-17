@@ -57,7 +57,9 @@ export interface StoragePathPickerDialogProps {
   title?: string
   description?: string
   allowClear?: boolean
-  onSelect: (result: { storage: string; path: string }) => void
+  /** 禁止选择根目录 /（如 115 分享转存必须选择子目录） */
+  disallowRoot?: boolean
+  onSelect: (result: { storage: string; path: string }) => boolean | void
 }
 
 function normalizeBrowsePath(p?: string): string {
@@ -97,6 +99,7 @@ export function StoragePathPickerDialog({
   title = '选择目标目录',
   description = '浏览本地存储或云盘目录，单击选中文件夹，双击进入下级目录。',
   allowClear = true,
+  disallowRoot = false,
   onSelect,
 }: StoragePathPickerDialogProps) {
   const selectableStorages = useMemo(() => {
@@ -578,9 +581,14 @@ export function StoragePathPickerDialog({
               type="button"
               variant="primary"
               size="sm"
+              disabled={disallowRoot && selectedPath === '/'}
+              title={disallowRoot && selectedPath === '/' ? '不支持选择根目录 /，请选择或进入子目录' : undefined}
               onClick={() => {
-                onSelect({ storage: activeStorage, path: selectedPath })
-                onOpenChange(false)
+                if (disallowRoot && selectedPath === '/') return
+                const res = onSelect({ storage: activeStorage, path: selectedPath })
+                if (res !== false) {
+                  onOpenChange(false)
+                }
               }}
             >
               <Check className="h-3.5 w-3.5" />
