@@ -404,5 +404,93 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
         warnSpy.mockRestore()
       }
     })
+
+    it('FeishuWebhook 已纳入内置官方插件白名单，默认走同源 ESM 挂载而非社区 iframe', async () => {
+      const mountFn = vi.fn(() => () => {})
+      const loader = vi.fn(async () => ({ mount: mountFn }))
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="FeishuWebhook"
+          assetsVersion="1.0.0-feishu01"
+          moduleLoader={loader}
+        />,
+      )
+      await waitFor(() => {
+        expect(mountFn).toHaveBeenCalledTimes(1)
+      })
+      expect(container.querySelector('iframe')).toBeNull()
+      expect(loader).toHaveBeenCalledWith('/api/v1/plugin/assets/FeishuWebhook/ui/dist/index.mjs?v=1.0.0-feishu01')
+    })
+
+    it('docs/plugin-sdk/bridge.js 客户端 SDK 自动完成 ready/resize 握手与并发 request 关联', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      const posted: unknown[] = []
+      const listeners = new Map<string, Set<(e: unknown) => void>>()
+      const fakeParent = {
+        postMessage: (msg: unknown) => {
+          posted.push(msg)
+        },
+      }
+      const fakeWin = {
+        parent: fakeParent,
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set())
+          listeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          listeners.get(type)?.delete(fn)
+        },
+      }
+      const fakeDoc = {
+        readyState: 'complete',
+        documentElement: { scrollHeight: 420, offsetHeight: 420, setAttribute: vi.fn() },
+        body: { scrollHeight: 420, offsetHeight: 420 },
+      }
+      const client = bridgeMod.createBridge(fakeWin, fakeDoc)
+      expect(posted).toEqual(
+        expect.arrayContaining([
+          { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+          { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'resize', height: 420 },
+        ]),
+      )
+
+      // 并发发起 fetch 与 toast 请求并按 id 精确回传响应
+      const fetchPromise = client.fetch('/status')
+      const toastPromise = client.toast.success('完成')
+      const reqs = posted.filter((m): m is { type: string; id: string; method: string } =>
+        Boolean(m && typeof m === 'object' && (m as { type?: string }).type === 'request'),
+      )
+      expect(reqs).toHaveLength(2)
+
+      const dispatch = (payload: unknown) => {
+        for (const fn of listeners.get('message') ?? []) {
+          fn({ source: fakeParent, data: payload })
+        }
+      }
+      dispatch({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'response',
+        id: reqs[1].id,
+        ok: true,
+        data: { shown: true },
+      })
+      dispatch({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'response',
+        id: reqs[0].id,
+        ok: true,
+        data: { status: 200, statusText: 'OK', ok: true, headers: {}, body: '{"ok":true}', bodyEncoding: 'text' },
+      })
+
+      const res = await fetchPromise
+      expect(res.ok).toBe(true)
+      expect(await res.json()).toEqual({ ok: true })
+      expect(await toastPromise).toEqual({ shown: true })
+      client.destroy()
+    })
   })
 })

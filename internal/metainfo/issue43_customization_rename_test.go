@@ -371,6 +371,33 @@ func TestIssue43_WordRewritePreservesInjectedCodecAndContext(t *testing.T) {
 			t.Fatalf("transfer.rename Hook 入参 rename_dict 缺失 org_string: ok=%v got=%q want=%q", ok, got, pm.OrgString)
 		}
 	})
+
+	t.Run("org_string单段模板安全清洗且不破坏Hook原始入参", func(t *testing.T) {
+		pm := &domain.ParsedMedia{
+			OrgString: "Anime/2024/Season 01/Frieren.S01E01.1080p.mkv",
+			Title:     "葬送的芙莉莲",
+			Year:      "2023",
+		}
+		ctx := BuildRenameContext(pm, &domain.MediaInfo{Title: "葬送的芙莉莲", Year: "2023"}, ".mkv")
+		rendered, err := RenderRenamePath("{{ org_string }}", ctx, "")
+		if err != nil {
+			t.Fatalf("RenderRenamePath({{ org_string }}) 失败: %v", err)
+		}
+		if strings.Contains(rendered, "/") || strings.Contains(rendered, `\`) {
+			t.Fatalf("org_string 作为模板单段变量必须清洗斜杠，防止拆分成子目录，实际=%q", rendered)
+		}
+
+		// 验证 ApplyTransferRenameHook 仍收到未经模板清洗的原始 org_string
+		var hookOrg string
+		invoker := stubTransferRenameInvoker{fn: func(in domain.TransferRenameHookInput) domain.TransferRenameHookResult {
+			hookOrg, _ = in.RenameDict["org_string"].(string)
+			return domain.TransferRenameHookResult{Updated: false}
+		}}
+		_ = ApplyTransferRenameHook(t.Context(), invoker, "{{title}}{{fileExt}}", ctx, &domain.MediaInfo{Title: "葬送的芙莉莲"}, rendered, "")
+		if hookOrg != pm.OrgString {
+			t.Fatalf("ApplyTransferRenameHook 应保留原始 org_string=%q，实际=%q", pm.OrgString, hookOrg)
+		}
+	})
 }
 
 type stubTransferRenameInvoker struct {

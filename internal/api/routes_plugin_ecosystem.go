@@ -1,6 +1,7 @@
 package api
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,11 @@ func (s *Server) registerPluginEcosystemRoutes() {
 	// Stage B：115 5 分钟短时 Range 流代理端点（GET 自动涵盖 HEAD；仅校验 HMAC 短时令牌，115 Cookie 永不出宿主）
 	s.mux.HandleFunc("GET /api/v1/plugin/storage-stream", s.handlePluginStorageStream)
 
+	// 沙箱 iframe 静态资产签名路径前缀（仅校验绑定单插件的 HMAC 资产令牌，支持 opaque origin 子资源加载）
+	s.mux.HandleFunc("GET /api/v1/plugin/assets-signed/{token}/{id}/{rest...}", s.handlePluginSignedAsset)
+	// 社区沙箱 iframe 官方零依赖 postMessage Bridge 客户端 SDK（公共只读脚本）
+	s.mux.HandleFunc("GET /api/v1/plugin/bridge.js", s.handlePluginBridgeJS)
+
 	// C3：去中心化源管理、安装、本地导入、授权审批、回滚、卸载 —— 全部强制 RequireInteractiveAdmin（严禁 API_TOKEN）
 	s.mux.HandleFunc("GET /api/v1/plugin/registries", s.RequireInteractiveAdmin(s.handleListPluginRegistries))
 	s.mux.HandleFunc("POST /api/v1/plugin/registries", s.RequireInteractiveAdmin(s.handleAddOrUpdatePluginRegistry))
@@ -42,6 +48,33 @@ func (s *Server) registerPluginEcosystemRoutes() {
 	s.mux.HandleFunc("POST /api/v1/plugin/{id}/grants", s.RequireInteractiveAdmin(s.handleUpdatePluginGrants))
 	s.mux.HandleFunc("POST /api/v1/plugin/{id}/rollback", s.RequireInteractiveAdmin(s.handleRollbackPlugin))
 	s.mux.HandleFunc("DELETE /api/v1/plugin/{id}", s.RequireInteractiveAdmin(s.handleUninstallPlugin))
+}
+
+//go:embed plugin_bridge.js
+var pluginBridgeJS []byte
+
+func (s *Server) handlePluginBridgeJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(pluginBridgeJS)
+}
+
+func (s *Server) handlePluginSignedAsset(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.PathValue("token"))
+	id := strings.TrimSpace(r.PathValue("id"))
+	rest := strings.TrimSpace(r.PathValue("rest"))
+	if s.deps.PluginManager == nil || !s.deps.PluginManager.VerifyAssetToken(id, token) {
+		writeDetailError(w, http.StatusUnauthorized, "无效或已过期的插件资产令牌")
+		return
+	}
+	s.deps.PluginManager.ServeAsset(w, r, id, rest)
 }
 
 // ==================== A6：透明代理与短时签名 ====================

@@ -1116,7 +1116,7 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMCSS
 		}
 	}
-	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS)
+	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS, manifest.UI.IframeEntry)
 	icon = resolvePluginIcon(pluginDir, manifest.Icon)
 
 	mp.mu.Lock()
@@ -1281,9 +1281,13 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	if trustLevel == "" {
 		if isBuiltinOfficialPlugin(manifest.ID) {
 			trustLevel = pluginsdk.TrustLevelOfficial
+		} else if isEnvTrustedLocalPlugin(manifest.ID) {
+			trustLevel = pluginsdk.TrustLevelVerified
 		} else {
 			trustLevel = pluginsdk.TrustLevelCommunity
 		}
+	} else if trustLevel == pluginsdk.TrustLevelCommunity && isEnvTrustedLocalPlugin(manifest.ID) {
+		trustLevel = pluginsdk.TrustLevelVerified
 	}
 	mountProtocol := manifest.UI.MountProtocol
 	if mountProtocol == "" {
@@ -1723,6 +1727,14 @@ func (m *Manager) InvokeTransferRename(ctx context.Context, in domain.TransferRe
 		err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/hook/transfer-rename", req, &resp)
 		cancel()
 		if err != nil {
+			var httpErr *pluginHTTPStatusError
+			if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed) {
+				m.logHost("WARN", "plugin:"+pid, "插件未实现 /_internal/hook/transfer-rename 端点（请检查插件 SDK 版本或路由注册）", map[string]any{
+					"status_code": httpErr.StatusCode,
+					"error":       err.Error(),
+				})
+				continue
+			}
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hCtx.Err(), context.DeadlineExceeded)
 			m.logHost("WARN", "plugin:"+pid, "TransferRename Hook 超时或异常，熔断跳过该插件", map[string]any{
 				"timed_out": timedOut,
@@ -2066,10 +2078,15 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 		}
 	}
 
-	assetsVer := ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS)
+	assetsVer := ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS, manifest.UI.IframeEntry)
 	etag := fmt.Sprintf(`W/"%s-%d-%d"`, assetsVer, info.Size(), info.ModTime().Unix())
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		// 仅允许匿名跨域读取只读静态资产，严禁设置 Access-Control-Allow-Credentials: true
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
 	// BUG-091：HTML 允许 inline 供沙箱 iframe 渲染并运行 bridge 脚本，但严格保持无 allow-same-origin 的 opaque origin CSP（即使直接新标签打开也无法执行主站同源脚本）；
 	// SVG/XML 等其他主动内容仍强制隔离沙盒与附件下载；正常 .mjs/.js/.css/图片不受影响。
 	if isHTML {

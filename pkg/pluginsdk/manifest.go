@@ -301,6 +301,7 @@ type UISpec struct {
 	Mode          string `yaml:"mode" json:"mode"`                                         // json_schema | esm | hybrid
 	ESMEntry      string `yaml:"esm_entry,omitempty" json:"esm_entry,omitempty"`           // 相对插件目录，如 ui/dist/index.mjs
 	ESMCSS        string `yaml:"esm_css,omitempty" json:"esm_css,omitempty"`               // 相对插件目录，如 ui/dist/style.css
+	IframeEntry   string `yaml:"iframe_entry,omitempty" json:"iframe_entry,omitempty"`     // 相对插件目录，如 ui/panel.html 或 ui/index.html
 	MountProtocol string `yaml:"mount_protocol,omitempty" json:"mount_protocol,omitempty"` // mount | legacy_react | iframe
 }
 
