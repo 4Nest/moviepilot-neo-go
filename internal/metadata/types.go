@@ -154,6 +154,8 @@ type DiscoverRequest struct {
 	IsFinish          string           `json:"is_finish,omitempty"`
 	Copyright         string           `json:"copyright,omitempty"`
 	PayType           string           `json:"pay_type,omitempty"` // 腾讯 ipay / 芒果 chargeInfo
+	SubjectType       int              `json:"subject_type,omitempty"`
+	SubjectCat        string           `json:"subject_cat,omitempty"`
 	ExcludeShortDrama bool             `json:"exclude_short_drama,omitempty"`
 }
 

@@ -490,9 +490,32 @@ function normalizeDedupYear(year?: string | number): string {
   return match ? match[0] : ''
 }
 
-function extractIdDedupKeys(item: MediaItem, fallbackSource: RecommendPlatformKey): string[] {
+function normalizeDedupMediaType(raw?: string, fallbackType?: '电影' | '电视剧'): string {
+  const s = (raw || fallbackType || '').trim().toLowerCase()
+  if (s === '电影' || s === 'movie' || s === 'movies' || s === 'film') return 'movie'
+  if (s === '电视剧' || s === '剧集' || s === 'tv' || s === 'series' || s === 'anime' || s === '动漫') return 'tv'
+  return ''
+}
+
+function extractTitleDedupKeys(item: MediaItem): string[] {
+  const set = new Set<string>()
+  for (const raw of [item.title, item.original_title]) {
+    const norm = normalizeDedupTitle(raw)
+    if (norm) set.add(norm)
+  }
+  return Array.from(set)
+}
+
+function extractIdDedupKeys(
+  item: MediaItem,
+  fallbackSource: RecommendPlatformKey,
+  fallbackType?: '电影' | '电视剧',
+): string[] {
   const keys: string[] = []
-  if (item.tmdb_id) keys.push(`tmdb:${item.tmdb_id}`)
+  if (item.tmdb_id) {
+    const normType = normalizeDedupMediaType(item.type, fallbackType)
+    keys.push(normType ? `tmdb:${normType}:${item.tmdb_id}` : `tmdb:${item.tmdb_id}`)
+  }
   if (item.douban_id) keys.push(`douban:${String(item.douban_id).trim()}`)
   if (item.bangumi_id) keys.push(`bangumi:${String(item.bangumi_id).trim()}`)
   if (item.anilist_id) keys.push(`anilist:${item.anilist_id}`)
@@ -506,14 +529,23 @@ function extractIdDedupKeys(item: MediaItem, fallbackSource: RecommendPlatformKe
   return keys
 }
 
+function hasNonEmptyMediaPath(p?: string): boolean {
+  return typeof p === 'string' && p.trim().length > 0
+}
+
 function isValidSlideCandidate(item: MediaItem): boolean {
-  return Boolean(item && item.title && item.title.trim() && (item.backdrop_path || item.poster_path))
+  return Boolean(
+    item &&
+      item.title &&
+      item.title.trim() &&
+      (hasNonEmptyMediaPath(item.backdrop_path) || hasNonEmptyMediaPath(item.poster_path)),
+  )
 }
 
 function orderBucketByVisualPriority(items: MediaItem[]): MediaItem[] {
   const valid = items.filter(isValidSlideCandidate)
-  const withBackdrop = valid.filter(it => Boolean(it.backdrop_path))
-  const posterOnly = valid.filter(it => !it.backdrop_path)
+  const withBackdrop = valid.filter(it => hasNonEmptyMediaPath(it.backdrop_path))
+  const posterOnly = valid.filter(it => !hasNonEmptyMediaPath(it.backdrop_path))
   return [...withBackdrop, ...posterOnly]
 }
 
@@ -525,7 +557,7 @@ export interface RecommendSourceBucket {
 /**
  * 合并单源或多源推荐条目：
  * - 单源：保持横图优先排序并取前 5 帧；
- * - 多源：按选中源顺序 Round-Robin 轮询交错拉平，基于跨平台 ID 与规范化「片名 + 年份」自动去重，
+ * - 多源：按选中源顺序 Round-Robin 轮询交错拉平，基于跨平台 ID（TMDB 按电影/剧集分命名空间）与规范化「片名/原名 + 年份」自动去重，
  *   保留每帧所属源元信息（fallbackSource / fallbackType / label）以便正确跳转详情页，最多输出 8 帧。
  */
 export function mergeRecommendSlides(
@@ -545,19 +577,19 @@ export function mergeRecommendSlides(
   }))
 
   const seenIds = new Set<string>()
-  // 记录已出现片名对应的年份集合（空字符串表示缺失年份）
+  // 记录已出现片名（含原名）对应的年份集合（空字符串表示缺失年份）
   const seenTitleYears = new Map<string, Set<string>>()
   const result: DashboardRecommendSlideItem[] = []
 
   const tryAccept = (item: MediaItem, source: DashboardRecommendSource): boolean => {
-    const idKeys = extractIdDedupKeys(item, source.fallbackSource)
+    const idKeys = extractIdDedupKeys(item, source.fallbackSource, source.fallbackType)
     for (const key of idKeys) {
       if (seenIds.has(key)) return false
     }
 
-    const normTitle = normalizeDedupTitle(item.title)
-    const normYear = normalizeDedupYear(item.year)
-    if (normTitle) {
+    const titleKeys = extractTitleDedupKeys(item)
+    const normYear = normalizeDedupYear(item.year || item.release_date || item.first_air_date)
+    for (const normTitle of titleKeys) {
       const existingYears = seenTitleYears.get(normTitle)
       if (existingYears) {
         // 同片名同年份，或至少一方缺年份时视为同一作品去重；两者都有不同年份（如翻拍）保留
@@ -570,7 +602,7 @@ export function mergeRecommendSlides(
     for (const key of idKeys) {
       seenIds.add(key)
     }
-    if (normTitle) {
+    for (const normTitle of titleKeys) {
       let years = seenTitleYears.get(normTitle)
       if (!years) {
         years = new Set<string>()

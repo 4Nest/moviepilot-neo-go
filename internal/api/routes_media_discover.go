@@ -514,6 +514,8 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		IsFinish:          strings.TrimSpace(r.URL.Query().Get("is_finish")),
 		Copyright:         firstNonEmptyQuery(r, "copyright", "_copyright"),
 		PayType:           firstNonEmptyQuery(r, "ipay", "chargeInfo"),
+		SubjectType:       parseIntQuery(r, "type", 0),
+		SubjectCat:        strings.TrimSpace(r.URL.Query().Get("cat")),
 		ExcludeShortDrama: excludeShort,
 	}
 	if req.DateGte == "" {
@@ -615,7 +617,11 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		}
 	case strings.HasPrefix(source, "bangumi"):
 		req.Sources = []string{metadata.SourceBangumi}
-		req.Category = "calendar"
+		if isRecommend || strings.Contains(source, "calendar") {
+			req.Category = "calendar"
+		} else {
+			req.Category = "discover"
+		}
 	case strings.HasPrefix(source, "anilist"):
 		req.Sources = []string{metadata.SourceAniList}
 		req.Category = "trending"

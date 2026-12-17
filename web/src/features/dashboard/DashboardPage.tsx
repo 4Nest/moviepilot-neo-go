@@ -484,6 +484,7 @@ export default function DashboardPage() {
   const recommendDirtyRef = useRef(false)
   const recommendVersionRef = useRef(0)
   const recommendRemoteAbortRef = useRef<AbortController | null>(null)
+  const pendingRecommendPayloadRef = useRef<{ mode: 'single' | 'multi'; sources: string[] } | null>(null)
 
   const [cpuHistory, setCpuHistory] = useState<number[]>([0, 0])
   const [memHistory, setMemHistory] = useState<number[]>([0, 0])
@@ -560,6 +561,16 @@ export default function DashboardPage() {
         window.clearTimeout(recommendSaveTimerRef.current)
         recommendSaveTimerRef.current = null
       }
+      // 卸载前若存在尚未发出的防抖偏好保存，立即 keepalive 补发，避免刷新/跳详情返回时被远端旧值回滚
+      if (pendingRecommendPayloadRef.current) {
+        const pendingPayload = pendingRecommendPayloadRef.current
+        pendingRecommendPayloadRef.current = null
+        void api
+          .post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, pendingPayload, { keepalive: true })
+          .catch(() => {
+            // 卸载补发失败时本地 localStorage 仍已保存
+          })
+      }
       resizeCleanupRef.current?.()
       resizeCleanupRef.current = null
       if (undoTimerRef.current) {
@@ -591,8 +602,12 @@ export default function DashboardPage() {
         }
         const parsed = parsePersistedRecommendSources(res?.data?.value)
         if (!parsed) return
-        setRecommendSources(parsed)
-        saveLocalRecommendSources(parsed)
+        setRecommendSources(prev => {
+          const same = prev.length === parsed.length && prev.every((id, idx) => id === parsed[idx])
+          if (same) return prev
+          saveLocalRecommendSources(parsed)
+          return parsed
+        })
       })
       .catch(() => {
         // 远端无配置或请求已中止时保持本地兜底
@@ -1082,7 +1097,7 @@ export default function DashboardPage() {
   const recommendQueries = useQueries({
     queries: activeRecommendSourceConfigs.map(src => ({
       queryKey: ['dashboard', 'recommend', src.id] as const,
-      queryFn: async () => unwrapArray<MediaItem>(await api.get(src.apiPath, src.apiParams)),
+      queryFn: async ({ signal }) => unwrapArray<MediaItem>(await api.get(src.apiPath, src.apiParams, { signal })),
       enabled: visibleSet.has('mediaRecommend'),
       staleTime: 5 * 60_000,
       retry: false,
@@ -1117,7 +1132,8 @@ export default function DashboardPage() {
   const recommendError =
     recommendQueries.length > 0 &&
     mergedRecommendItems.length === 0 &&
-    recommendQueries.every(q => q.isError)
+    !recommendLoading &&
+    recommendQueries.some(q => q.isError)
   const displayRecommendItems =
     mergedRecommendItems.length > 0
       ? mergedRecommendItems
@@ -1327,13 +1343,17 @@ export default function DashboardPage() {
     recommendRemoteAbortRef.current = null
     setRecommendSources(normalized)
 
+    const payload = {
+      mode: (normalized.length > 1 ? 'multi' : 'single') as 'single' | 'multi',
+      sources: normalized,
+    }
+    pendingRecommendPayloadRef.current = payload
     if (recommendSaveTimerRef.current) window.clearTimeout(recommendSaveTimerRef.current)
     recommendSaveTimerRef.current = window.setTimeout(() => {
+      recommendSaveTimerRef.current = null
+      pendingRecommendPayloadRef.current = null
       void api
-        .post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, {
-          mode: normalized.length > 1 ? 'multi' : 'single',
-          sources: normalized,
-        })
+        .post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, payload)
         .then(() => {
           if (unmountedRef.current) return
           if (saveVersion === recommendVersionRef.current) {

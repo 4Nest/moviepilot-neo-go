@@ -1286,14 +1286,16 @@ export function MediaRecommendHeroWidget({
   const supportsMultiMode = Boolean(onChangeSources)
 
   const slides = useMemo<DashboardRecommendSlideItem[]>(() => {
-    const valid = items.filter(it => Boolean(it.title && (it.backdrop_path || it.poster_path)))
+    const valid = items.filter(it =>
+      Boolean(it.title?.trim() && (it.backdrop_path?.trim() || it.poster_path?.trim())),
+    )
     const limit = isMultiSelected ? MULTI_SOURCE_MAX_SLIDES : SINGLE_SOURCE_MAX_SLIDES
     // 若调用方已通过 mergeRecommendSlides 做好多源交错排序（携带 _sourceId），保留交错顺序
     if (isMultiSelected && valid.some(it => Boolean(it._sourceId))) {
       return valid.slice(0, limit)
     }
-    const withBackdrop = valid.filter(it => Boolean(it.backdrop_path))
-    const posterOnly = valid.filter(it => !it.backdrop_path)
+    const withBackdrop = valid.filter(it => Boolean(it.backdrop_path?.trim()))
+    const posterOnly = valid.filter(it => !it.backdrop_path?.trim())
     return [...withBackdrop, ...posterOnly].slice(0, limit)
   }, [items, isMultiSelected])
 
@@ -1412,21 +1414,26 @@ export function MediaRecommendHeroWidget({
     `${sourceKey}-${item._sourceId || ''}-${item.tmdb_id || item.douban_id || item.bangumi_id || item.anilist_id || item.media_id || item.title || idx}-${idx}`
 
   const resolveSlideImg = (item: DashboardRecommendSlideItem, key: string): string => {
-    const stage = imgStage[key] || (item.backdrop_path ? 'backdrop' : 'poster')
+    const backdrop = item.backdrop_path?.trim() || ''
+    const poster = item.poster_path?.trim() || ''
+    const stage = imgStage[key] || (backdrop ? 'backdrop' : 'poster')
     if (stage === 'failed') return ''
-    if (stage === 'backdrop' && item.backdrop_path) {
-      return resolveMediaImageUrl(item.backdrop_path, 'w1280') || ''
+    if (stage === 'backdrop' && backdrop) {
+      return resolveMediaImageUrl(backdrop, 'w1280') || ''
     }
-    if (item.poster_path) {
-      return resolveMediaImageUrl(item.poster_path, 'w780') || ''
+    if (poster) {
+      return resolveMediaImageUrl(poster, 'w780') || ''
     }
     return ''
   }
 
   const handleSlideImgError = (item: DashboardRecommendSlideItem, key: string) => {
+    const backdrop = item.backdrop_path?.trim() || ''
+    const poster = item.poster_path?.trim() || ''
     setImgStage(prev => {
-      const cur = prev[key] || (item.backdrop_path ? 'backdrop' : 'poster')
-      if (cur === 'backdrop' && item.poster_path) {
+      const cur = prev[key] || (backdrop ? 'backdrop' : 'poster')
+      if (cur === 'failed') return prev
+      if (cur === 'backdrop' && poster) {
         return { ...prev, [key]: 'poster' }
       }
       return { ...prev, [key]: 'failed' }
@@ -1438,7 +1445,7 @@ export function MediaRecommendHeroWidget({
   const activeIsPosterFallback = Boolean(
     active &&
       activeImgUrl &&
-      (imgStage[activeSlideKey] || (active.backdrop_path ? 'backdrop' : 'poster')) === 'poster',
+      (imgStage[activeSlideKey] || (active.backdrop_path?.trim() ? 'backdrop' : 'poster')) === 'poster',
   )
 
   const triggerLabel = isMultiSelected ? `混合推荐 · ${selectedSources.length} 源` : primarySource.label
@@ -1467,7 +1474,7 @@ export function MediaRecommendHeroWidget({
         goToSlide(cur => (dx > 0 ? cur - 1 : cur + 1))
       }}
       className={cn(
-        'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
+        '@container group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
         hasCustomHeight ? 'h-full min-h-0 flex-1' : 'h-full min-h-[260px] flex-1',
       )}
     >
@@ -1560,7 +1567,7 @@ export function MediaRecommendHeroWidget({
             </div>
 
             {/* 按平台分组的紧凑数据源列表 */}
-            <div className="max-h-[380px] overflow-y-auto px-2 py-2 space-y-2.5">
+            <div className="max-h-[min(380px,calc(var(--radix-popover-content-available-height,420px)-52px))] overflow-y-auto px-2 py-2 space-y-2.5">
               {DASHBOARD_RECOMMEND_GROUPS.map(group => (
                 <div key={group.platform} role="group" aria-label={group.label}>
                   <div className="px-1.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-[var(--fg-muted)] flex items-center justify-between">
@@ -1584,6 +1591,7 @@ export function MediaRecommendHeroWidget({
                           key={src.id}
                           type="button"
                           disabled={isDisabledInMulti}
+                          aria-disabled={isLastRemaining || undefined}
                           aria-pressed={isSelected}
                           title={
                             isDisabledInMulti
@@ -1598,7 +1606,10 @@ export function MediaRecommendHeroWidget({
                             isDisabledInMulti
                               ? 'opacity-45 cursor-not-allowed text-[var(--fg-muted)]'
                               : isSelected
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium cursor-pointer'
+                                ? cn(
+                                    'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium',
+                                    isLastRemaining ? 'cursor-not-allowed' : 'cursor-pointer',
+                                  )
                                 : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer',
                           )}
                         >
@@ -1633,16 +1644,17 @@ export function MediaRecommendHeroWidget({
       {loading && slides.length === 0 ? (
         <Skeleton className="w-full h-full min-h-[160px] rounded-none" />
       ) : slides.length === 0 ? (
-        <div className="w-full h-full min-h-[160px] flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)] px-4">
+        <div className="w-full h-full min-h-[160px] pt-10 flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)] px-4">
           <ImageOff className="h-8 w-8 opacity-60" />
           <span>{error ? '推荐媒体加载失败' : '暂无推荐媒体'}</span>
           {onRetry && (
             <button
               type="button"
+              disabled={fetching}
               onClick={onRetry}
-              className="mt-0.5 h-7 px-3 rounded-full mp-touch-target bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] inline-flex items-center gap-1.5 text-xs cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
+              className="mt-0.5 h-7 px-3 rounded-full mp-touch-target bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-60 disabled:cursor-not-allowed text-[var(--fg-primary)] inline-flex items-center gap-1.5 text-xs cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
             >
-              <RefreshCw className="h-3 w-3" /> 重新加载
+              <RefreshCw className={cn('h-3 w-3', fetching && 'animate-spin')} /> 重新加载
             </button>
           )}
         </div>
@@ -1654,7 +1666,7 @@ export function MediaRecommendHeroWidget({
             const slideKey = getSlideKey(item, idx)
             const isCurrent = idx === safeIndex
             const imgUrl = resolveSlideImg(item, slideKey)
-            const isPosterFallback = (imgStage[slideKey] || (item.backdrop_path ? 'backdrop' : 'poster')) === 'poster'
+            const isPosterFallback = (imgStage[slideKey] || (item.backdrop_path?.trim() ? 'backdrop' : 'poster')) === 'poster'
             return (
               <div
                 key={slideKey}
@@ -1674,11 +1686,12 @@ export function MediaRecommendHeroWidget({
                         aria-hidden="true"
                         loading={isCurrent ? 'eager' : 'lazy'}
                         decoding="async"
-                        className="w-full h-full object-cover object-[50%_22%] sm:object-center sm:scale-110 sm:blur-2xl sm:opacity-65 sm:saturate-125"
+                        onError={() => handleSlideImgError(item, slideKey)}
+                        className="w-full h-full object-cover object-[50%_22%] @[480px]:object-center @[480px]:scale-110 @[480px]:blur-2xl @[480px]:opacity-65 @[480px]:saturate-125"
                       />
                       <div
                         data-testid="hero-poster-card"
-                        className="hidden sm:flex items-center justify-end absolute right-[24px] top-[44px] bottom-[44px] z-[1] pointer-events-none"
+                        className="hidden @[480px]:flex items-center justify-end absolute right-[24px] top-[44px] bottom-[44px] z-[1] pointer-events-none"
                       >
                         <div className="h-full max-h-[224px] aspect-[2/3] rounded-[10px] overflow-hidden border border-white/18 bg-black/35 shadow-[0_14px_34px_rgba(0,0,0,0.58)]">
                           <img
@@ -1728,8 +1741,8 @@ export function MediaRecommendHeroWidget({
           >
             <div
               className={cn(
-                'absolute left-4 sm:left-[20px] bottom-8 sm:bottom-9 max-w-[calc(100%-32px)]',
-                activeIsPosterFallback ? 'sm:max-w-[calc(100%-210px)]' : 'sm:max-w-[min(640px,68%)]',
+                'absolute left-4 @[480px]:left-[20px] bottom-8 @[480px]:bottom-9 max-w-[calc(100%-32px)]',
+                activeIsPosterFallback ? '@[480px]:max-w-[calc(100%-210px)]' : '@[480px]:max-w-[min(640px,68%)]',
               )}
             >
               {isMultiSelected && active?._sourceLabel && (
@@ -1757,7 +1770,7 @@ export function MediaRecommendHeroWidget({
               {activeIsPosterFallback && (
                 <span
                   aria-hidden="true"
-                  className="mt-2.5 hidden sm:inline-flex items-center justify-center gap-1 h-7 px-3 rounded-full bg-[var(--media-pill-bg)] group-hover/link:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-xs font-medium transition-colors"
+                  className="mt-2.5 hidden @[480px]:inline-flex items-center justify-center gap-1 h-7 px-3 rounded-full bg-[var(--media-pill-bg)] group-hover/link:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-xs font-medium transition-colors"
                 >
                   <span>查看详情</span>
                   <ChevronRight className="h-3.5 w-3.5" />
