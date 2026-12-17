@@ -909,8 +909,16 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 	handleIngest := func(ctx context.Context, ev domain.Event) {
 		switch p := ev.Payload.(type) {
 		case TransferCompleteEventPayload:
+			// TransferChain 对云盘整理会连续发布 EventTransferComplete 与 EventCloudUploaded（同载荷），
+			// 跳过 EventCloudUploaded 上的重复结构体载荷，避免每次上云执行两遍 HandleIngestEvent。
+			if ev.Type == domain.EventCloudUploaded {
+				return
+			}
 			_ = c.HandleIngestEvent(ctx, p)
 		case *TransferCompleteEventPayload:
+			if ev.Type == domain.EventCloudUploaded {
+				return
+			}
 			if p != nil {
 				_ = c.HandleIngestEvent(ctx, *p)
 			}

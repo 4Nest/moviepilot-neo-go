@@ -88,6 +88,7 @@ func NewUgreenClient(cfg ServerConfig) *UgreenClient {
 	explicit, resolvedMode := resolveUgreenConnectionMode(baseURL, cfg.Mode)
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 16
 	if !verifySSL {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // 仅在用户显式关闭自签证书校验时启用
 	}
@@ -1627,6 +1628,9 @@ func (c *UgreenClient) listAllMediaServiceItems(ctx context.Context, libs []Libr
 					Path:          it.Path,
 				})
 			}
+			if len(resp.Items) == 0 && resp.TotalRecordCount > 0 && start < resp.TotalRecordCount {
+				return all, fmt.Errorf("ugreen 媒体服务分页返回空页（start=%d, total=%d），中止本次全量同步以防误删", start, resp.TotalRecordCount)
+			}
 			if len(resp.Items) < pageSize || (resp.TotalRecordCount > 0 && start+len(resp.Items) >= resp.TotalRecordCount) {
 				break
 			}
@@ -1747,7 +1751,13 @@ func (c *UgreenClient) walkInternalFolderVideos(ctx context.Context, rootPath st
 			if pageData.IsLastPage || (len(pageData.VideoArr) == 0 && len(pageData.FolderArr) == 0) {
 				break
 			}
+			if page == ugreenFolderPageLimit {
+				return out, fmt.Errorf("ugreen 目录 %s 达到单目录分页上限 (%d)，中止本次全量同步以防误删", cur, ugreenFolderPageLimit)
+			}
 		}
+	}
+	if len(queue) > 0 {
+		return out, fmt.Errorf("ugreen 媒体库遍历达到目录上限 (%d)，仍有 %d 个待遍历目录，中止本次全量同步以防误删", ugreenMaxWalkPaths, len(queue))
 	}
 	return out, nil
 }

@@ -309,7 +309,10 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 				}
 				all = append(all, it)
 			}
-			if len(items) < pageSize || start+len(items) >= total {
+			if len(items) == 0 && total > 0 && start < total {
+				return all, fmt.Errorf("emby/jellyfin 媒体库 %s 分页返回空页（start=%d, total=%d），中止本次全量同步以防误删", lib.ID, start, total)
+			}
+			if len(items) < pageSize || (total > 0 && start+len(items) >= total) {
 				break
 			}
 		}
@@ -356,6 +359,9 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 		if len(seasonErrs) > 0 {
 			return all, fmt.Errorf("mediaserver: 拉取剧集季集信息失败(%d/%d): %w", len(seasonErrs), len(seriesIndices), errors.Join(seasonErrs...))
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return all, nil
 }

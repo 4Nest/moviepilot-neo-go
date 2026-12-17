@@ -49,11 +49,14 @@ func NewPlexClient(cfg ServerConfig) *PlexClient {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 16
 	return &PlexClient{
 		cfg:     cfg,
 		baseURL: standardizeBaseURL(cfg.Host),
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: tr,
 		},
 	}
 }
@@ -564,6 +567,181 @@ func parsePlexProviderIDs(primaryGUID string, guids []struct {
 	return tmdbID, imdbID, tvdbID
 }
 
+func parsePlexSectionID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var n json.Number
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err == nil {
+		return strings.TrimSpace(n.String())
+	}
+	return strings.Trim(trimmed, `"`)
+}
+
+// GetLatestItems 调用 Plex 原生轻量端点 /library/recentlyAdded 获取最近入库条目（避免全库扫描）。
+func (c *PlexClient) GetLatestItems(ctx context.Context, limit int) ([]MediaItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var resp struct {
+		MediaContainer struct {
+			Metadata []struct {
+				RatingKey            string          `json:"ratingKey"`
+				ParentRatingKey      string          `json:"parentRatingKey"`
+				GrandparentRatingKey string          `json:"grandparentRatingKey"`
+				Type                 string          `json:"type"`
+				Title                string          `json:"title"`
+				ParentTitle          string          `json:"parentTitle"`
+				GrandparentTitle     string          `json:"grandparentTitle"`
+				OriginalTitle        string          `json:"originalTitle"`
+				Year                 int             `json:"year"`
+				ParentYear           int             `json:"parentYear"`
+				GrandparentYear      int             `json:"grandparentYear"`
+				GUID                 string          `json:"guid"`
+				Guid                 []struct {
+					ID string `json:"id"`
+				} `json:"Guid"`
+				LibrarySectionTitle string          `json:"librarySectionTitle"`
+				LibrarySectionID    json.RawMessage `json:"librarySectionID"`
+				Media               []struct {
+					Part []struct {
+						File string `json:"file"`
+					} `json:"Part"`
+				} `json:"Media"`
+			} `json:"Metadata"`
+		} `json:"MediaContainer"`
+	}
+	// 请求适度余量以补偿同剧多集去重和非视频媒体库过滤
+	fetchSize := limit * 2
+	if fetchSize < 20 {
+		fetchSize = 20
+	}
+	q := fmt.Sprintf("/library/recentlyAdded?includeGuids=1&X-Plex-Container-Start=0&X-Plex-Container-Size=%d", fetchSize)
+	if err := c.doRequest(ctx, http.MethodGet, q, &resp); err != nil {
+		return nil, err
+	}
+
+	restrictLibs := !isSyncAllLibraries(c.cfg.SyncLibraries)
+	var allowedLibs map[string]struct{}
+	if restrictLibs {
+		allowedLibs = make(map[string]struct{}, len(c.cfg.SyncLibraries))
+		for _, id := range c.cfg.SyncLibraries {
+			if t := strings.TrimSpace(id); t != "" {
+				allowedLibs[t] = struct{}{}
+			}
+		}
+		if len(allowedLibs) == 0 {
+			restrictLibs = false
+		}
+	}
+
+	out := make([]MediaItem, 0, min(limit, len(resp.MediaContainer.Metadata)))
+	seenIDs := make(map[string]struct{}, limit)
+	for _, md := range resp.MediaContainer.Metadata {
+		itemType := strings.ToLower(strings.TrimSpace(md.Type))
+		// 仅接受影视类条目，过滤音乐专辑/音轨/相册等非视频媒体库条目
+		if itemType != "movie" && itemType != "show" && itemType != "season" && itemType != "episode" {
+			continue
+		}
+		libTitle := strings.TrimSpace(md.LibrarySectionTitle)
+		libID := parsePlexSectionID(md.LibrarySectionID)
+		if restrictLibs {
+			_, okTitle := allowedLibs[libTitle]
+			_, okID := allowedLibs[libID]
+			if !okTitle && !okID {
+				continue
+			}
+		}
+
+		itemID := strings.TrimSpace(md.RatingKey)
+		title := strings.TrimSpace(md.Title)
+		originalTitle := md.OriginalTitle
+		yearNum := md.Year
+		fallbackType := domain.MediaTypeMovie
+		isShowLevelGUID := true
+		switch itemType {
+		case "show":
+			fallbackType = domain.MediaTypeTV
+		case "episode":
+			fallbackType = domain.MediaTypeTV
+			isShowLevelGUID = false
+			// episode 必须归并到父剧集 ratingKey，缺失 grandparentRatingKey 时跳过避免向 mediaserveritem 写入单集脏主键
+			itemID = strings.TrimSpace(md.GrandparentRatingKey)
+			if strings.TrimSpace(md.GrandparentTitle) != "" {
+				title = strings.TrimSpace(md.GrandparentTitle)
+				originalTitle = ""
+			}
+			if md.GrandparentYear > 0 {
+				yearNum = md.GrandparentYear
+			} else if md.ParentYear > 0 {
+				yearNum = md.ParentYear
+			}
+		case "season":
+			fallbackType = domain.MediaTypeTV
+			isShowLevelGUID = false
+			// season 必须归并到父剧集 ratingKey，缺失 parentRatingKey 时跳过避免写入季级脏主键
+			itemID = strings.TrimSpace(md.ParentRatingKey)
+			if strings.TrimSpace(md.ParentTitle) != "" {
+				title = strings.TrimSpace(md.ParentTitle)
+				originalTitle = ""
+			}
+			if md.ParentYear > 0 {
+				yearNum = md.ParentYear
+			}
+		}
+		if itemID == "" {
+			continue
+		}
+		if _, dup := seenIDs[itemID]; dup {
+			continue
+		}
+		seenIDs[itemID] = struct{}{}
+
+		// 仅 movie/show 本身的 Guid 属于作品级外部 ID；episode/season 的 Guid 是分集级命名空间，严禁污染剧集级 TMDBID/IMDBID/TVDBID
+		var tmdbID int
+		var imdbID, tvdbID string
+		if isShowLevelGUID {
+			tmdbID, imdbID, tvdbID = parsePlexProviderIDs(md.GUID, md.Guid)
+		}
+		yr := ""
+		if yearNum > 0 {
+			yr = strconv.Itoa(yearNum)
+		}
+		itemPath := ""
+		if len(md.Media) > 0 && len(md.Media[0].Part) > 0 {
+			itemPath = md.Media[0].Part[0].File
+		}
+		libName := libTitle
+		if libName == "" {
+			libName = libID
+		}
+		out = append(out, MediaItem{
+			Server:        c.cfg.Name,
+			LibraryID:     libName,
+			ItemID:        itemID,
+			ItemType:      normalizeCanonicalMediaItemType(itemType, fallbackType),
+			Title:         title,
+			OriginalTitle: originalTitle,
+			Year:          yr,
+			TMDBID:        tmdbID,
+			IMDBID:        imdbID,
+			TVDBID:        tvdbID,
+			Path:          itemPath,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // listSectionItems 拉取单个 Plex 分区的全部顶级条目（带 includeGuids=1 以识别 TMDB/IMDb/TVDB）。
 func (c *PlexClient) listSectionItems(ctx context.Context, sec PlexSection, useCache bool) ([]MediaItem, error) {
 	now := time.Now()
@@ -652,6 +830,9 @@ func (c *PlexClient) listSectionItems(ctx context.Context, sec PlexSection, useC
 			})
 		}
 		got := len(resp.MediaContainer.Metadata)
+		if got == 0 && resp.MediaContainer.TotalSize > 0 && start < resp.MediaContainer.TotalSize {
+			return all, fmt.Errorf("plex 分区 %s 分页返回空页（start=%d, total=%d），中止本次全量同步以防误删", sec.Key, start, resp.MediaContainer.TotalSize)
+		}
 		if got < pageSize || (resp.MediaContainer.TotalSize > 0 && start+got >= resp.MediaContainer.TotalSize) {
 			break
 		}
