@@ -398,64 +398,66 @@ func (d *DB) RecordSiteStatistic(ctx context.Context, domainRaw string, ok bool,
 	if !ok {
 		lstState = 1
 	}
-	var existingID int64
-	err := d.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		succ, fail := 0, 0
+	return d.WithTx(ctx, func(tx *Tx) error {
+		var existingID int64
+		err := tx.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			succ, fail := 0, 0
+			if ok {
+				succ = 1
+			} else {
+				fail = 1
+			}
+			sec := elapsedSec
+			if sec < 0 {
+				sec = 0
+			}
+			var noteVal any
+			if !ok && strings.TrimSpace(errNote) != "" {
+				noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
+			}
+			_, err = tx.Exec(ctx,
+				`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				dom, succ, fail, sec, lstState, nowStr, noteVal,
+			)
+			return err
+		}
+
 		if ok {
-			succ = 1
-		} else {
-			fail = 1
+			if elapsedSec > 0 {
+				_, err = tx.Exec(ctx,
+					`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, seconds = ?, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
+					elapsedSec, nowStr, dom,
+				)
+			} else {
+				_, err = tx.Exec(ctx,
+					`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
+					nowStr, dom,
+				)
+			}
+			return err
 		}
-		sec := elapsedSec
-		if sec < 0 {
-			sec = 0
-		}
+
 		var noteVal any
-		if !ok && strings.TrimSpace(errNote) != "" {
+		if strings.TrimSpace(errNote) != "" {
 			noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
 		}
-		_, err = d.Exec(ctx,
-			`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			dom, succ, fail, sec, lstState, nowStr, noteVal,
-		)
-		return err
-	}
-
-	if ok {
 		if elapsedSec > 0 {
-			_, err = d.Exec(ctx,
-				`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, seconds = ?, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
-				elapsedSec, nowStr, dom,
+			_, err = tx.Exec(ctx,
+				`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, seconds = ?, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+				elapsedSec, nowStr, noteVal, dom,
 			)
 		} else {
-			_, err = d.Exec(ctx,
-				`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
-				nowStr, dom,
+			_, err = tx.Exec(ctx,
+				`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+				nowStr, noteVal, dom,
 			)
 		}
 		return err
-	}
-
-	var noteVal any
-	if strings.TrimSpace(errNote) != "" {
-		noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
-	}
-	if elapsedSec > 0 {
-		_, err = d.Exec(ctx,
-			`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, seconds = ?, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-			elapsedSec, nowStr, noteVal, dom,
-		)
-	} else {
-		_, err = d.Exec(ctx,
-			`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-			nowStr, noteVal, dom,
-		)
-	}
-	return err
+	})
 }
 
 // ResetSiteStatisticState 将指定站点（或全部站点）的 sitestatistic 异常状态归零，供手动解除熔断后即时恢复正常视图。

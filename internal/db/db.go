@@ -320,7 +320,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 			readers := min(max(4, runtime.NumCPU()), 8)
 			readDB.SetMaxOpenConns(readers)
 			readDB.SetMaxIdleConns(min(readers, 2))
-			readDB.SetConnMaxLifetime(0)
+			readDB.SetConnMaxLifetime(10 * time.Minute)
 			readDB.SetConnMaxIdleTime(2 * time.Minute)
 		}
 
