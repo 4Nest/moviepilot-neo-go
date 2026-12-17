@@ -339,5 +339,44 @@ func TestIssue43_WordRewritePreservesInjectedCodecAndContext(t *testing.T) {
 		if ctx["wordRewrittenName"] != "Sousou.no.Frieren.S01E01.2023.1080p.ADE" {
 			t.Fatalf("无词替换时 wordRewrittenName 期望清洗后原名，实际=%v", ctx["wordRewrittenName"])
 		}
+		if ctx["org_string"] != pm.OrgString {
+			t.Fatalf("BuildRenameContext 必须透传 org_string，期望=%q 实际=%v", pm.OrgString, ctx["org_string"])
+		}
 	})
+
+	t.Run("BuildRenameContext与ApplyTransferRenameHook透传org_string", func(t *testing.T) {
+		pm := &domain.ParsedMedia{
+			OrgString: "Dune.Part.Two.2024.2160p.BluRay.REMUX.TrueHD.7.1.x265-ADE.mkv",
+			Title:     "Dune Part Two",
+			Year:      "2024",
+		}
+		ctx := BuildRenameContext(pm, &domain.MediaInfo{Title: "沙丘2", Year: "2024"}, ".mkv")
+		if got, ok := ctx["org_string"].(string); !ok || got != pm.OrgString {
+			t.Fatalf("BuildRenameContext org_string 不匹配: ok=%v got=%q want=%q", ok, got, pm.OrgString)
+		}
+
+		// 空 OrgString 时也应保持 string 类型空值
+		emptyCtx := BuildRenameContext(&domain.ParsedMedia{Title: "Test"}, nil, ".mkv")
+		if got, ok := emptyCtx["org_string"].(string); !ok || got != "" {
+			t.Fatalf("空 OrgString 应返回空字符串，实际: ok=%v got=%q", ok, got)
+		}
+
+		var captured domain.TransferRenameHookInput
+		invoker := stubTransferRenameInvoker{fn: func(in domain.TransferRenameHookInput) domain.TransferRenameHookResult {
+			captured = in
+			return domain.TransferRenameHookResult{Updated: false}
+		}}
+		_ = ApplyTransferRenameHook(t.Context(), invoker, "{{title}} ({{year}}){{fileExt}}", ctx, &domain.MediaInfo{Title: "沙丘2"}, "沙丘2 (2024).mkv", "")
+		if got, ok := captured.RenameDict["org_string"].(string); !ok || got != pm.OrgString {
+			t.Fatalf("transfer.rename Hook 入参 rename_dict 缺失 org_string: ok=%v got=%q want=%q", ok, got, pm.OrgString)
+		}
+	})
+}
+
+type stubTransferRenameInvoker struct {
+	fn func(in domain.TransferRenameHookInput) domain.TransferRenameHookResult
+}
+
+func (s stubTransferRenameInvoker) InvokeTransferRename(_ context.Context, in domain.TransferRenameHookInput) domain.TransferRenameHookResult {
+	return s.fn(in)
 }

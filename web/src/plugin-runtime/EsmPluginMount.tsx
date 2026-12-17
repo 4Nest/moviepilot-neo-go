@@ -477,6 +477,14 @@ function EsmPluginMountInner({
   const effectiveTrust = resolveEffectiveTrustLevel(pluginId, trustLevel)
   const useSandboxIframe = effectiveTrust === 'community' || mountProtocol === 'iframe'
 
+  useEffect(() => {
+    if (effectiveTrust === 'community' && mountProtocol && mountProtocol !== 'iframe') {
+      console.warn(
+        `[PluginMount] community 插件 ${pluginId} 将强制使用沙箱 iframe，忽略声明的 mount_protocol=${mountProtocol}`,
+      )
+    }
+  }, [pluginId, effectiveTrust, mountProtocol])
+
   const rawRequestedUrl = useSandboxIframe ? iframeUrl || esmUrl : esmUrl
   const resolvedIframeUrl = useMemo(
     () => (useSandboxIframe ? resolvePluginIframeUrl(pluginId, iframeUrl || esmUrl, assetsVersion) : undefined),

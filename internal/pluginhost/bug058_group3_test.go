@@ -117,19 +117,35 @@ ui:
 		t.Fatal(err)
 	}
 
-	for _, rel := range []string{"ui/evil.html", "ui/evil.svg"} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/plugin/assets/AssetSecDemo/"+rel, nil)
-		mgr.ServeAsset(rec, req, "AssetSecDemo", rel)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("ServeAsset %s 异常: %d", rel, rec.Code)
-		}
-		if got := rec.Header().Get("Content-Security-Policy"); got != "sandbox" {
-			t.Fatalf("BUG-091: %s 必须返回 Content-Security-Policy: sandbox，实际=%q", rel, got)
-		}
-		if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment;") {
-			t.Fatalf("BUG-091: %s 必须返回 Content-Disposition: attachment，实际=%q", rel, got)
-		}
+	// HTML 面板需 inline 渲染以支持沙箱 iframe，但 CSP 严格不含 allow-same-origin，防止直接新标签访问触发主站同源 XSS
+	recHTML := httptest.NewRecorder()
+	reqHTML := httptest.NewRequest(http.MethodGet, "/api/v1/plugin/assets/AssetSecDemo/ui/evil.html", nil)
+	mgr.ServeAsset(recHTML, reqHTML, "AssetSecDemo", "ui/evil.html")
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("ServeAsset ui/evil.html 异常: %d", recHTML.Code)
+	}
+	if got := recHTML.Header().Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" || strings.Contains(got, "allow-same-origin") {
+		t.Fatalf("BUG-091: ui/evil.html 必须返回无 allow-same-origin 的 sandbox CSP，实际=%q", got)
+	}
+	if got := recHTML.Header().Get("Content-Disposition"); got != "inline" {
+		t.Fatalf("ui/evil.html 必须返回 Content-Disposition: inline 以支持 iframe 渲染，实际=%q", got)
+	}
+	if got := recHTML.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("ui/evil.html 必须保留 X-Content-Type-Options: nosniff，实际=%q", got)
+	}
+
+	// SVG 等非 HTML 主动内容继续强制 sandbox + attachment
+	recSVG := httptest.NewRecorder()
+	reqSVG := httptest.NewRequest(http.MethodGet, "/api/v1/plugin/assets/AssetSecDemo/ui/evil.svg", nil)
+	mgr.ServeAsset(recSVG, reqSVG, "AssetSecDemo", "ui/evil.svg")
+	if recSVG.Code != http.StatusOK {
+		t.Fatalf("ServeAsset ui/evil.svg 异常: %d", recSVG.Code)
+	}
+	if got := recSVG.Header().Get("Content-Security-Policy"); got != "sandbox" {
+		t.Fatalf("BUG-091: ui/evil.svg 必须返回 Content-Security-Policy: sandbox，实际=%q", got)
+	}
+	if got := recSVG.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment;") {
+		t.Fatalf("BUG-091: ui/evil.svg 必须返回 Content-Disposition: attachment，实际=%q", got)
 	}
 
 	// 正常 ESM .mjs 必须保留内联加载能力

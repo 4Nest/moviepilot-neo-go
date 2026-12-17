@@ -2040,6 +2040,7 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 
 	ext := strings.ToLower(filepath.Ext(realFile))
 	ct := mime.TypeByExtension(ext)
+	isHTML := false
 	isActiveContent := false
 	switch ext {
 	case ".js", ".mjs":
@@ -2048,7 +2049,7 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 		ct = "text/css; charset=utf-8"
 	case ".html", ".htm", ".xhtml", ".shtml":
 		ct = "text/html; charset=utf-8"
-		isActiveContent = true
+		isHTML = true
 	case ".json", ".map":
 		ct = "application/json; charset=utf-8"
 	case ".svg", ".svgz":
@@ -2069,8 +2070,12 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	etag := fmt.Sprintf(`W/"%s-%d-%d"`, assetsVer, info.Size(), info.ModTime().Unix())
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	// BUG-091：HTML/SVG 等可执行主动内容强制隔离沙盒与附件下载，防止插件包资产与主站同源执行脚本；正常 .mjs/.js/.css/图片不受影响
-	if isActiveContent {
+	// BUG-091：HTML 允许 inline 供沙箱 iframe 渲染并运行 bridge 脚本，但严格保持无 allow-same-origin 的 opaque origin CSP（即使直接新标签打开也无法执行主站同源脚本）；
+	// SVG/XML 等其他主动内容仍强制隔离沙盒与附件下载；正常 .mjs/.js/.css/图片不受影响。
+	if isHTML {
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms")
+		w.Header().Set("Content-Disposition", "inline")
+	} else if isActiveContent {
 		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(realFile)))
 	}

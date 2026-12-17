@@ -191,6 +191,7 @@ func BuildRenameContext(pm *domain.ParsedMedia, media *domain.MediaInfo, fileExt
 	if pm != nil {
 		ctx["name"] = pm.Title
 		ctx["en_name"] = pm.ENName
+		ctx["org_string"] = pm.OrgString
 		if pm.BeginSeason != nil {
 			ctx["season"] = *pm.BeginSeason
 			ctx["season_format"] = FormatSeasonString(pm)
