@@ -4,9 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/net/html"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -259,5 +262,254 @@ func TestHTMLSpider_SpringSundayAndU2PromoSubtitleDateCategory(t *testing.T) {
 	}
 	if u2.Category != "BDRip" {
 		t.Fatalf("U2 分类未提取: %q", u2.Category)
+	}
+}
+
+func TestHTMLSpider_PtchdbitsTagsAndHRBadgeExtraction(t *testing.T) {
+	// 贴合彩虹岛（ptchdbits.co）真实列表 DOM：
+	// font.subtitle 内嵌 div[style] > div.tag（官方/中字/限转）+ 真实副标题 + div.circle > div.circle-text（h3/h5）
+	chdHTML := `<html><body><table class="torrents"><tbody>
+	<tr>
+		<td class="rowfollow"><a href="?cat=401"><img alt="Movies" title="Movies"/></a></td>
+		<td class="rowfollow">
+			<table class="torrentname"><tr><td class="embedded">
+				<a title="The.Long.Walk.2025.2160p.WEB-DL.H265.HDR.DDP5.1-CHDWEB" href="details.php?id=601001"><b>The.Long.Walk.2025.2160p.WEB-DL.H265.HDR.DDP5.1-CHDWEB</b></a>
+				<br/>
+				<font class="subtitle">
+					<div style="display:inline-flex;gap:4px;">
+						<div class="tag tag-gf">官方</div>
+						<div class="tag tag-zz">中字</div>
+						<div class="tag tag-xz">限转</div>
+					</div>
+					漫漫长路 / 大竞走 / 2025 惊悚科幻 4K 中文字幕
+					<div class="circle"><div class="circle-text">h3</div></div>
+				</font>
+			</td></tr></table>
+		</td>
+		<td>0</td><td><span title="2026-12-16 20:00:00">1时</span></td><td>12.4 GB</td><td>52</td><td>3</td><td>140</td>
+	</tr>
+	<tr>
+		<td class="rowfollow"><a href="?cat=402"><img alt="TV Series" title="TV Series"/></a></td>
+		<td class="rowfollow">
+			<table class="torrentname"><tr><td class="embedded">
+				<a title="Severance.S02.2025.2160p.ATVP.WEB-DL.H265.DV-CHDWEB" href="details.php?id=601002"><b>Severance.S02.2025.2160p.ATVP.WEB-DL.H265.DV-CHDWEB</b></a>
+				<br/>
+				<font class="subtitle">
+					<div style="display:inline-flex;">
+						<div class="tag">官方</div>
+						<div class="tag">中字</div>
+						<div class="tag">限转</div>
+					</div>
+					人生切割术 第二季 全10集 杜比视界
+					<div class="circle"><div class="circle-text">h5</div></div>
+				</font>
+			</td></tr></table>
+		</td>
+		<td>0</td><td><span title="2026-12-16 19:00:00">2时</span></td><td>42.8 GB</td><td>91</td><td>5</td><td>320</td>
+	</tr>
+	</tbody></table></body></html>`
+
+	cases := []struct {
+		name       string
+		descField  FieldConfig
+		labelField *FieldConfig
+	}{
+		{
+			name:      "default_NexusPhp_without_remove",
+			descField: FieldConfig{Selector: "table.torrentname td.embedded"},
+		},
+		{
+			name:      "explicit_font_subtitle_with_remove_div",
+			descField: FieldConfig{Selector: "table.torrentname font.subtitle", Remove: "div"},
+		},
+		{
+			name:      "explicit_font_subtitle_without_remove",
+			descField: FieldConfig{Selector: "table.torrentname font.subtitle"},
+		},
+	}
+
+	wantDescs := []string{
+		"漫漫长路 / 大竞走 / 2025 惊悚科幻 4K 中文字幕",
+		"人生切割术 第二季 全10集 杜比视界",
+	}
+	wantLabels := []string{"官方", "中字", "限转"}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]FieldConfig{
+				"title":       {Selector: "table.torrentname a[href*='details.php']", Attribute: "title"},
+				"description": tc.descField,
+				"details":     {Selector: "table.torrentname a[href*='details.php']", Attribute: "href"},
+				"download":    {Selector: "a[href*='download.php']", Attribute: "href"},
+				"size":        {Selector: "td:nth-child(5)"},
+				"seeders":     {Selector: "td:nth-child(6)"},
+				"leechers":    {Selector: "td:nth-child(7)"},
+				"grabs":       {Selector: "td:nth-child(8)"},
+				"hr":          {Selector: "img.hitandrun, span.hitandrun, img[title*='H&R']"},
+			}
+			if tc.labelField != nil {
+				fields["labels"] = *tc.labelField
+			}
+			site := &ResolvedSite{
+				Def: SiteDefinition{
+					Name:   "彩虹岛",
+					Domain: "ptchdbits.co",
+					URL:    "https://ptchdbits.co/",
+					Torrents: &TorrentsConfig{
+						List:   ListSelectorConfig{Selector: "table.torrents > tbody > tr:has(table.torrentname)"},
+						Fields: fields,
+					},
+				},
+			}
+			sp := NewHTMLSpider(site, nil, nil)
+			items, err := sp.ParseHTML(chdHTML, false)
+			if err != nil {
+				t.Fatalf("ParseHTML 失败: %v", err)
+			}
+			if len(items) != 2 {
+				t.Fatalf("期望 2 条种子，实际 %d", len(items))
+			}
+
+			for i, it := range items {
+				if it.Description != wantDescs[i] {
+					t.Fatalf("row[%d] 副标题不干净: got=%q want=%q", i, it.Description, wantDescs[i])
+				}
+				for _, bad := range []string{"官方", "中字", "限转", "h3", "h5"} {
+					if strings.Contains(strings.ToLower(it.Description), bad) {
+						t.Fatalf("row[%d] 副标题混入标签/HR %q: %q", i, bad, it.Description)
+					}
+				}
+				if !reflect.DeepEqual(it.Labels, wantLabels) {
+					t.Fatalf("row[%d] 标签提取异常: got=%v want=%v", i, it.Labels, wantLabels)
+				}
+				for _, lb := range it.Labels {
+					low := strings.ToLower(lb)
+					if low == "h3" || low == "h5" {
+						t.Fatalf("row[%d] H&R 徽章不应混入 Labels: %v", i, it.Labels)
+					}
+				}
+				if !it.HitAndRun {
+					t.Fatalf("row[%d] 未识别 div.circle H&R 徽章: HitAndRun=%v", i, it.HitAndRun)
+				}
+			}
+		})
+	}
+}
+
+func TestFieldConfigRemove_SingleAndMultiSelectorNonDestructive(t *testing.T) {
+	rawHTML := `<div class="row">
+		<font class="subtitle">
+			<div style="display:flex"><div class="tag">官方</div><div class="tag">中字</div></div>
+			<span class="badge">限时</span>
+			纯净副标题正文
+			<a class="extra" href="#x">附加链接</a>
+			<div class="circle"><div class="circle-text">h3</div></div>
+		</font>
+	</div>`
+	doc, err := html.Parse(strings.NewReader(rawHTML))
+	if err != nil {
+		t.Fatalf("html.Parse 失败: %v", err)
+	}
+	row := queryFirstCSS(doc, "div.row")
+	if row == nil {
+		t.Fatal("未找到 div.row")
+	}
+
+	fields := map[string]FieldConfig{
+		"desc_single": {Selector: "font.subtitle", Remove: "div"},
+		"desc_multi":  {Selector: "font.subtitle", Remove: "div.tag, div.circle, span.badge, a.extra"},
+		"tag_after":   {Selector: "font.subtitle div.tag"},
+		"hr_after":    {Selector: "font.subtitle div.circle > div.circle-text"},
+		"badge_after": {Selector: "font.subtitle span.badge"},
+	}
+
+	// 1. 单选择器 Remove="div" 仅剔除 div 子树，保留正文与 span/a
+	gotSingle := normalizeInlineWhitespace(extractFieldValue(row, fields, "desc_single"))
+	if strings.Contains(gotSingle, "官方") || strings.Contains(gotSingle, "中字") || strings.Contains(gotSingle, "h3") {
+		t.Fatalf("单选择器 Remove=div 未剔除 div 子树: %q", gotSingle)
+	}
+	if !strings.Contains(gotSingle, "纯净副标题正文") || !strings.Contains(gotSingle, "限时") {
+		t.Fatalf("单选择器 Remove=div 误删非 div 文本: %q", gotSingle)
+	}
+
+	// 2. 逗号分隔多选择器 Remove="div.tag, div.circle, span.badge, a.extra" 精准剥离全部噪声节点
+	gotMulti := normalizeInlineWhitespace(extractFieldValue(row, fields, "desc_multi"))
+	if gotMulti != "纯净副标题正文" {
+		t.Fatalf("多选择器 Remove 结果异常: got=%q want=%q", gotMulti, "纯净副标题正文")
+	}
+
+	// 3. 验证原始 DOM 未被修改破坏，后续字段提取均仍可命中原节点
+	if got := extractFieldValue(row, fields, "tag_after"); got != "官方" {
+		t.Fatalf("Remove 破坏了原 DOM 中的 div.tag: got=%q", got)
+	}
+	if got := extractFieldValue(row, fields, "hr_after"); got != "h3" {
+		t.Fatalf("Remove 破坏了原 DOM 中的 div.circle-text: got=%q", got)
+	}
+	if got := extractFieldValue(row, fields, "badge_after"); got != "限时" {
+		t.Fatalf("Remove 破坏了原 DOM 中的 span.badge: got=%q", got)
+	}
+}
+
+func TestHTMLSpider_HitAndRunNegativeNoFalsePositiveOnH265HDR(t *testing.T) {
+	site := &ResolvedSite{
+		Def: SiteDefinition{
+			Name:   "彩虹岛",
+			Domain: "ptchdbits.co",
+			URL:    "https://ptchdbits.co/",
+			Torrents: &TorrentsConfig{
+				List: ListSelectorConfig{Selector: "table.torrents > tbody > tr:has(table.torrentname)"},
+				Fields: map[string]FieldConfig{
+					"title":       {Selector: "table.torrentname a[href*='details.php']", Attribute: "title"},
+					"description": {Selector: "table.torrentname td.embedded"},
+					"details":     {Selector: "table.torrentname a[href*='details.php']", Attribute: "href"},
+					"download":    {Selector: "a[href*='download.php']", Attribute: "href"},
+					"size":        {Selector: "td:nth-child(5)"},
+					"seeders":     {Selector: "td:nth-child(6)"},
+					"leechers":    {Selector: "td:nth-child(7)"},
+					"grabs":       {Selector: "td:nth-child(8)"},
+					"hr":          {Selector: "img.hitandrun, span.hitandrun, img[title*='H&R']"},
+				},
+			},
+		},
+	}
+
+	// 标题、标签与副标题均含 H264 / H265 / HDR，但行内无任何 H&R 徽章（含普通非 H&R circle 数字）
+	sampleHTML := `<html><body><table class="torrents"><tbody>
+	<tr>
+		<td class="rowfollow"><a href="?cat=401">Movies</a></td>
+		<td class="rowfollow">
+			<table class="torrentname"><tr><td class="embedded">
+				<a title="Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.H265.HDR10+.TrueHD.Atmos-CHD" href="details.php?id=602001">
+					<b>Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HEVC.H265.HDR10+.TrueHD.Atmos-CHD</b>
+				</a>
+				<br/>
+				<font class="subtitle">
+					<div style="display:inline-flex;">
+						<div class="tag">官方</div>
+						<div class="tag">HDR</div>
+						<div class="tag">H265</div>
+					</div>
+					沙丘2 / 4K H265 HDR10+ 原盘压制 无HR考核
+					<div class="circle"><div class="circle-text">H265</div></div>
+				</font>
+			</td></tr></table>
+		</td>
+		<td>0</td><td><span title="2026-12-16 18:00:00">3时</span></td><td>68.5 GB</td><td>120</td><td>8</td><td>500</td>
+	</tr>
+	</tbody></table></body></html>`
+
+	sp := NewHTMLSpider(site, nil, nil)
+	items, err := sp.ParseHTML(sampleHTML, false)
+	if err != nil {
+		t.Fatalf("ParseHTML 失败: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("期望 1 条种子，实际 %d", len(items))
+	}
+	if items[0].HitAndRun {
+		t.Fatalf("标题/标签含 H265/HDR 但无 H&R 徽章时不应误判为 HitAndRun=true")
+	}
+	if !strings.Contains(items[0].Description, "沙丘2") {
+		t.Fatalf("副标题异常: %q", items[0].Description)
 	}
 }

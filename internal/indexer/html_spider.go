@@ -29,6 +29,7 @@ var (
 	reFirstInt            = regexp.MustCompile(`\d+`)
 	reStdDatePrefix       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?`)
 	reInlineLimit         = regexp.MustCompile(`(?:限时|限時|剩余时间|剩餘時間)\s*[:：]?\s*([0-9]+\s*[天日时時分秒dhms]+(?:\s*[0-9]+\s*[天日时時分秒dhms]+)*)`)
+	reHRBadgeText         = regexp.MustCompile(`(?i)^(?:h\d{1,3}|h\s*&\s*r|hr)$`)
 	invisibleCharReplacer = strings.NewReplacer("\u00ad", "", "\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
 )
 
@@ -294,7 +295,16 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 		var labels []string
 		if lblCfg, ok := fields["labels"]; ok && lblCfg.Selector != "" {
 			for _, ln := range queryAllCSS(row, lblCfg.Selector) {
-				if txt := strings.TrimSpace(nodeText(ln)); txt != "" {
+				if isHitAndRunBadgeNode(ln) {
+					continue
+				}
+				var txt string
+				if strings.TrimSpace(lblCfg.Remove) != "" {
+					txt = strings.TrimSpace(nodeTextExcluding(ln, lblCfg.Remove))
+				} else {
+					txt = strings.TrimSpace(nodeText(ln))
+				}
+				if txt != "" {
 					labels = append(labels, txt)
 				}
 			}
@@ -302,7 +312,8 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 
 		desc := strings.TrimSpace(extractFieldValue(row, fields, "description"))
 		descCfg := fields["description"]
-		descSel := strings.ToLower(firstNonEmpty(descCfg.Selector, descCfg.Selectors))
+		descSelRaw := firstNonEmpty(descCfg.Selector, descCfg.Selectors)
+		descSel := strings.ToLower(descSelRaw)
 		// 判断提取到的副标题是否被单个站点标签污染（如春天旧规则把 `span` 抓成 `"中字"`）
 		descIsOnlyLabel := false
 		if desc != "" && len([]rune(desc)) <= 12 {
@@ -332,6 +343,31 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 				semanticLabels = semLbls
 			} else if descIsOnlyLabel {
 				desc = ""
+			}
+		} else {
+			// 当规则显式命中了 font.subtitle / div.subtitle 等节点（needSemanticDesc=false）时，
+			// 若命中节点内部嵌套了标签（如彩虹岛 div.tag）或 H&R 徽章（如 div.circle > div.circle-text），
+			// 仍需从原始 DOM 剥离标签/徽章并补充采集语义标签，避免混入副标题或丢失 labels。
+			var descNode *html.Node
+			if descSelRaw != "" && descCfg.Attribute == "" {
+				descNode = queryFirstCSS(row, descSelRaw)
+			}
+			if descNode != nil && strings.TrimSpace(descCfg.Remove) == "" && hasEmbeddedTagOrHR(descNode) {
+				attrTitle := strings.TrimSpace(getAttr(descNode, "title"))
+				cleaned := extractSubtitleElementText(descNode)
+				if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(cleaned)) && attrTitle != title {
+					cleaned = attrTitle
+				}
+				desc = cleaned
+			}
+			if len(labels) == 0 {
+				seenLbl := make(map[string]struct{})
+				if descNode != nil {
+					collectAtomicLabelsFromNode(descNode, title, seenLbl, &semanticLabels)
+				}
+				if len(semanticLabels) == 0 {
+					_, semanticLabels = extractNexusSemanticSubtitleAndLabels(row, title)
+				}
 			}
 		}
 		if len(labels) == 0 && len(semanticLabels) > 0 {
@@ -378,6 +414,9 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 		hr := false
 		if hrCfg, ok := fields["hr"]; ok && hrCfg.Selector != "" {
 			hr = hasCSS(row, hrCfg.Selector)
+		}
+		if !hr {
+			hr = detectSemanticHitAndRun(row)
 		}
 
 		sizeBytes := ParseFileSizeBytes(sizeStr)
@@ -459,6 +498,8 @@ func extractFieldValue(root *html.Node, fields map[string]FieldConfig, key strin
 		if n := queryFirstCSS(root, sel); n != nil {
 			if cfg.Attribute != "" {
 				val = getAttr(n, cfg.Attribute)
+			} else if strings.TrimSpace(cfg.Remove) != "" {
+				val = nodeTextExcluding(n, cfg.Remove)
 			} else {
 				val = nodeText(n)
 			}
@@ -812,31 +853,17 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		return "", nil
 	}
 
-	// 2. 自动采集单元格内的站点标签（如 官方 / 国语 / 中字 / 禁转 / DIY），
+	// 2. 自动采集单元格内的站点标签（如 官方 / 国语 / 中字 / 禁转 / 限转 / DIY），
+	// 支持 span/a/div 标签节点（防容器 div 与 H&R 圆圈徽章误入 labels），
 	// 并补充扫描同属 table.torrentname 内的 div.tag-group（适配 TJUPT 等将标签置于嵌套表第二行的布局）
 	var labels []string
 	seenLabel := make(map[string]struct{})
-	appendLabel := func(lbl *html.Node) {
-		txt := strings.TrimSpace(nodeText(lbl))
-		if txt == "" || len([]rune(txt)) > 16 || txt == title {
-			return
-		}
-		if strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") || txt == "竞价置顶" {
-			return
-		}
-		if _, dup := seenLabel[txt]; !dup {
-			seenLabel[txt] = struct{}{}
-			labels = append(labels, txt)
-		}
-	}
-	for _, lbl := range queryAllCSS(titleCell, `span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"]`) {
-		appendLabel(lbl)
-	}
-	for _, lbl := range queryAllCSS(row, `table.torrentname div.tag-group span[class*="tag"], table.torrentname div#tag span[class*="tag"]`) {
-		appendLabel(lbl)
+	collectAtomicLabelsFromNode(titleCell, title, seenLabel, &labels)
+	for _, lbl := range queryAllCSS(row, `table.torrentname div.tag-group span[class*="tag"], table.torrentname div#tag span[class*="tag"], table.torrentname div.tag-group div[class*="tag"], table.torrentname div#tag div[class*="tag"]`) {
+		appendAtomicLabel(lbl, title, seenLabel, &labels)
 	}
 
-	// 3. 专门处理春天等现代 NexusPHP 的 `<div class="torrent-smalldescr">`：跳过标签与图标子元素，提取真正副标题文本
+	// 3. 专门处理春天等现代 NexusPHP 的 `<div class="torrent-smalldescr">`：跳过标签、图标与 H&R 徽章子元素，提取真正副标题文本
 	if sd := queryFirstCSS(titleCell, `div.torrent-smalldescr`); sd != nil {
 		var sdBuf strings.Builder
 		for c := sd.FirstChild; c != nil; c = c.NextSibling {
@@ -849,11 +876,12 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 			}
 			cTag := strings.ToLower(c.Data)
 			cCls := strings.ToLower(getAttr(c, "class"))
-			if cTag == "a" || strings.Contains(cCls, "tag") || strings.Contains(cCls, "label") || strings.Contains(cCls, "icon") {
+			if cTag == "a" || strings.Contains(cCls, "tag") || strings.Contains(cCls, "label") || strings.Contains(cCls, "icon") ||
+				isHitAndRunBadgeNode(c) || isOnlyTagOrBadgeContainer(c, 0) {
 				continue
 			}
 			attrTitle := strings.TrimSpace(getAttr(c, "title"))
-			visText := strings.TrimSpace(nodeText(c))
+			visText := extractSubtitleElementText(c)
 			chosen := visText
 			if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(visText)) && attrTitle != title {
 				chosen = attrTitle
@@ -868,11 +896,12 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		}
 	}
 
-	// 3b. 若存在显式副标题节点（font.subtitle / div.torrent-subtitle / span.subtitle 等），优先取完整 title 属性或文本
+	// 3b. 若存在显式副标题节点（font.subtitle / div.torrent-subtitle / span.subtitle 等），
+	// 优先取完整 title 属性或跳过内嵌标签/H&R 徽章后的干净文本
 	for _, sel := range []string{`font.subtitle`, `div.torrent-subtitle`, `span.torrent-subtitle`, `div.subtitle`, `span.subtitle`, `p.subtitle`, `div[class*="subtitle"]`, `span[class*="subtitle"]`} {
 		for _, el := range queryAllCSS(titleCell, sel) {
 			attrTitle := strings.TrimSpace(getAttr(el, "title"))
-			visText := strings.TrimSpace(nodeText(el))
+			visText := extractSubtitleElementText(el)
 			chosen := visText
 			if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(visText)) && attrTitle != title {
 				chosen = attrTitle
@@ -883,7 +912,7 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		}
 	}
 
-	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点与已采集的站点标签节点，保留干净副标题
+	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点、H&R 徽章与站点标签节点，保留干净副标题
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
@@ -897,6 +926,9 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 			}
 			if tag == "br" {
 				b.WriteByte('\n')
+				return
+			}
+			if isHitAndRunBadgeNode(cur) || isAtomicTagNode(cur) || isOnlyTagOrBadgeContainer(cur, 0) {
 				return
 			}
 			cls := strings.ToLower(getAttr(cur, "class"))
@@ -953,6 +985,282 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 	}
 	walk(titleCell)
 	return strings.TrimSpace(b.String()), labels
+}
+
+// isHRBadgeText 判断徽章节点文本是否为 H&R 标记（如彩虹岛 h3 / h5、常见 H&R / HR），
+// 显式排除视频编码 H264 / H265 防止误判。
+func isHRBadgeText(raw string) bool {
+	t := strings.TrimSpace(stripInvisibleChars(raw))
+	if t == "" || len(t) > 8 {
+		return false
+	}
+	low := strings.ToLower(t)
+	if low == "h264" || low == "h265" {
+		return false
+	}
+	return reHRBadgeText.MatchString(t)
+}
+
+// hasTagClassToken 判断 class 属性是否包含真正的标签类 token（如 tag / tags / tag-gf / torrent-tag / tag1），
+// 避免 contains("tag") 误命中 stage / footage / vintage 等无关英文类名。
+func hasTagClassToken(cls string) bool {
+	if cls == "" {
+		return false
+	}
+	for _, rawTok := range strings.Fields(cls) {
+		tok := strings.ToLower(rawTok)
+		if tok == "tag" || tok == "tags" ||
+			strings.HasPrefix(tok, "tag-") || strings.HasPrefix(tok, "tag_") ||
+			strings.HasSuffix(tok, "-tag") || strings.HasSuffix(tok, "_tag") ||
+			strings.HasSuffix(tok, "-tags") || strings.HasSuffix(tok, "_tags") ||
+			strings.Contains(tok, "-tag-") || strings.Contains(tok, "_tag_") {
+			return true
+		}
+		if strings.HasPrefix(tok, "tag") && len(tok) > 3 {
+			allDigits := true
+			for i := 3; i < len(tok); i++ {
+				if tok[i] < '0' || tok[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isHitAndRunBadgeNode 判断单个 DOM 元素是否为 H&R 徽章节点（彩虹岛 div.circle > div.circle-text、
+// NexusPHP img.hitandrun / span.hitandrun / title 含 H&R 等），严防普通标题中的 H265 / HDR 误判。
+func isHitAndRunBadgeNode(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	tag := strings.ToLower(n.Data)
+	cls := getAttr(n, "class")
+
+	// 1. 通用 hitandrun 类名（img.hitandrun / span.hitandrun / div.hitandrun 等）
+	if cls != "" && containsFoldASCII(cls, "hitandrun") {
+		return true
+	}
+
+	// 2. 图片 H&R 图标（独立 class "hr" 或 title/alt 含 H&R / Hit & Run / Hit and Run）
+	if tag == "img" {
+		if hasHTMLClassFold(cls, "hr") {
+			return true
+		}
+		for _, attrVal := range []string{getAttr(n, "title"), getAttr(n, "alt")} {
+			if attrVal != "" && (containsFoldASCII(attrVal, "h&r") ||
+				containsFoldASCII(attrVal, "hit and run") ||
+				containsFoldASCII(attrVal, "hit & run")) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 3. 彩虹岛等魔改 NexusPHP 的圆圈 H&R 徽章：div.circle / div.circle-text（文本如 h3 / h5 / H&R）
+	if (tag == "div" || tag == "span") && (hasHTMLClassFold(cls, "circle") || hasHTMLClassFold(cls, "circle-text")) {
+		if isHRBadgeText(nodeText(n)) {
+			return true
+		}
+	}
+
+	// 4. 明确标注为 hr 类名的短徽章节点，或 tag/label/badge 内明确写 H&R / HR 的徽章节点
+	if tag == "span" || tag == "div" || tag == "font" || tag == "a" || tag == "b" {
+		if hasHTMLClassFold(cls, "hr") ||
+			hasHTMLClassFold(cls, "hr-tag") ||
+			hasHTMLClassFold(cls, "tag-hr") ||
+			hasHTMLClassFold(cls, "hr-badge") ||
+			hasHTMLClassFold(cls, "hr_badge") {
+			if isHRBadgeText(nodeText(n)) {
+				return true
+			}
+		}
+		if hasTagClassToken(cls) || hasHTMLClassFold(cls, "label") || hasHTMLClassFold(cls, "badge") {
+			t := strings.ToLower(strings.TrimSpace(stripInvisibleChars(nodeText(n))))
+			if t == "h&r" || t == "h & r" || t == "hr" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// detectSemanticHitAndRun 兜底检测种子行内是否存在 H&R 徽章（彩虹岛 h3/h5 圆圈徽章及常见 H&R 图标/标签）。
+func detectSemanticHitAndRun(row *html.Node) bool {
+	if row == nil {
+		return false
+	}
+	found := false
+	walkElementsUntil(row, func(n *html.Node) bool {
+		if n == row {
+			return false
+		}
+		if isHitAndRunBadgeNode(n) {
+			found = true
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+// isAtomicTagNode 判断元素是否为原子种子标签节点（如 span.tag / a.tag / div.tag），
+// 自动排除嵌套标签容器、含详情链接的容器、长副标题节点与 H&R 徽章节点。
+func isAtomicTagNode(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	tag := strings.ToLower(n.Data)
+	if tag != "span" && tag != "a" && tag != "div" {
+		return false
+	}
+	cls := getAttr(n, "class")
+	if cls == "" {
+		return false
+	}
+	if tag == "div" {
+		if !hasTagClassToken(cls) {
+			return false
+		}
+	} else {
+		clsLow := strings.ToLower(cls)
+		if !strings.Contains(clsLow, "tag") && !strings.Contains(clsLow, "label") {
+			return false
+		}
+	}
+	if isHitAndRunBadgeNode(n) {
+		return false
+	}
+	if hasCSS(n, `a[href*="details.php"], a[href*="/t/"]`) {
+		return false
+	}
+	if hasCSS(n, `div[class*="tag"], span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"]`) {
+		return false
+	}
+	txt := strings.TrimSpace(nodeText(n))
+	if txt == "" || len([]rune(txt)) > 16 || isHRBadgeText(txt) {
+		return false
+	}
+	return true
+}
+
+// isOnlyTagOrBadgeContainer 判断元素是否仅包裹原子标签节点或 H&R 徽章节点（如彩虹岛 font.subtitle > div[style] > div.tag），
+// 不含任何真实副标题文本，以便在提取副标题时整块跳过且绝不误删包含真实文本的容器。
+func isOnlyTagOrBadgeContainer(n *html.Node, depth int) bool {
+	if n == nil || n.Type != html.ElementNode || depth > 4 {
+		return false
+	}
+	foundBadge := false
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch c.Type {
+		case html.TextNode:
+			if strings.TrimSpace(stripInvisibleChars(c.Data)) != "" {
+				return false
+			}
+		case html.ElementNode:
+			if isHitAndRunBadgeNode(c) || isAtomicTagNode(c) || isOnlyTagOrBadgeContainer(c, depth+1) {
+				foundBadge = true
+				continue
+			}
+			return false
+		}
+	}
+	return foundBadge
+}
+
+// appendAtomicLabel 将单个原子标签节点安全写入去重标签列表，过滤促销倒计时、竞价置顶与 H&R 徽章。
+func appendAtomicLabel(lbl *html.Node, title string, seen map[string]struct{}, labels *[]string) {
+	if !isAtomicTagNode(lbl) {
+		return
+	}
+	txt := strings.TrimSpace(stripInvisibleChars(nodeText(lbl)))
+	if txt == "" || len([]rune(txt)) > 16 || txt == title || isHRBadgeText(txt) {
+		return
+	}
+	if strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") || txt == "竞价置顶" {
+		return
+	}
+	if _, dup := seen[txt]; !dup {
+		seen[txt] = struct{}{}
+		*labels = append(*labels, txt)
+	}
+}
+
+// collectAtomicLabelsFromNode 从指定 DOM 子树采集全部原子标签（支持 span/a/div 标签节点）。
+func collectAtomicLabelsFromNode(root *html.Node, title string, seen map[string]struct{}, labels *[]string) {
+	if root == nil {
+		return
+	}
+	for _, lbl := range queryAllCSS(root, `span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"], div[class*="tag"]`) {
+		appendAtomicLabel(lbl, title, seen, labels)
+	}
+}
+
+// hasEmbeddedTagOrHR 判断节点子树内是否嵌套了原子标签节点或 H&R 徽章节点。
+func hasEmbeddedTagOrHR(root *html.Node) bool {
+	if root == nil {
+		return false
+	}
+	found := false
+	walkElementsUntil(root, func(n *html.Node) bool {
+		if n == root {
+			return false
+		}
+		if isHitAndRunBadgeNode(n) || isAtomicTagNode(n) {
+			found = true
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+// extractSubtitleElementText 从显式副标题节点（如 font.subtitle / div.torrent-subtitle）提取纯净副标题文本，
+// 跳过内嵌的原子标签、纯标签容器 div 与 H&R 圆圈徽章，不修改原始 DOM。
+func extractSubtitleElementText(el *html.Node) string {
+	if el == nil {
+		return ""
+	}
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(cur *html.Node) {
+		if cur == nil {
+			return
+		}
+		if cur != el && cur.Type == html.ElementNode {
+			tag := strings.ToLower(cur.Data)
+			if tag == "script" || tag == "style" || tag == "img" || tag == "svg" {
+				return
+			}
+			if tag == "br" {
+				b.WriteByte(' ')
+				return
+			}
+			if isHitAndRunBadgeNode(cur) || isAtomicTagNode(cur) || isOnlyTagOrBadgeContainer(cur, 0) {
+				return
+			}
+			cls := strings.ToLower(getAttr(cur, "class"))
+			if strings.Contains(cls, "pro_") ||
+				strings.Contains(cls, "torrent-pro") ||
+				strings.Contains(cls, "sticky") ||
+				strings.Contains(cls, "countdown") ||
+				strings.Contains(cls, "torrent-tag") ||
+				strings.Contains(cls, "torrent-icon") {
+				return
+			}
+		} else if cur.Type == html.TextNode {
+			b.WriteString(cur.Data)
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(el)
+	return normalizeInlineWhitespace(b.String())
 }
 
 // stripInvisibleChars 清除网页文本中的软连字符（&shy; / \u00ad）、零宽空格（\u200b）与首尾空白。
@@ -1766,6 +2074,36 @@ func hasHTMLClass(classAttr, want string) bool {
 	return false
 }
 
+func hasHTMLClassFold(classAttr, want string) bool {
+	if classAttr == "" || want == "" {
+		return false
+	}
+	n := len(classAttr)
+	i := 0
+	for i < n {
+		for i < n && (classAttr[i] == ' ' || classAttr[i] == '\t' || classAttr[i] == '\n' || classAttr[i] == '\r' || classAttr[i] == '\f') {
+			i++
+		}
+		start := i
+		for i < n && classAttr[i] != ' ' && classAttr[i] != '\t' && classAttr[i] != '\n' && classAttr[i] != '\r' && classAttr[i] != '\f' {
+			i++
+		}
+		if i > start && strings.EqualFold(classAttr[start:i], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchCompiledSelectorGroup(node, root *html.Node, groups compiledSelectorGroup) bool {
+	for _, chain := range groups {
+		if matchSelectorChain(node, root, chain) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchSimpleCheap(n *html.Node, s *simpleSelector) bool {
 	if s.tag != "" && !strings.EqualFold(n.Data, s.tag) {
 		return false
@@ -2004,6 +2342,38 @@ func nodeText(n *html.Node) string {
 	return strings.TrimSpace(b.String())
 }
 
+// nodeTextExcluding 提取节点文本并跳过匹配 removeSel（支持逗号分隔多 CSS 选择器）的后代子树，
+// 全程只读遍历，不修改/破坏原始 *html.Node DOM 树。
+func nodeTextExcluding(root *html.Node, removeSel string) string {
+	if root == nil {
+		return ""
+	}
+	groups := compileSelectorGroup(removeSel)
+	if len(groups) == 0 {
+		return nodeText(root)
+	}
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(cur *html.Node) {
+		if cur == nil {
+			return
+		}
+		if cur != root && cur.Type == html.ElementNode && matchCompiledSelectorGroup(cur, root, groups) {
+			return
+		}
+		if cur.Type == html.TextNode {
+			b.WriteString(cur.Data)
+		} else if cur.Type == html.ElementNode && strings.EqualFold(cur.Data, "br") {
+			b.WriteByte(' ')
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return strings.TrimSpace(b.String())
+}
+
 // parseModernNexusFallbackRows 为现代重构皮肤站点（如 HHanclub Tailwind 卡片布局或异构 NexusPHP 表格）
 // 提供无标准 table.torrentname 时的兜底结构化解析：以每条唯一种子详情链接为锚点向上寻找最小独立行容器。
 func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *ResolvedSite, baseURL string) []domain.TorrentInfo {
@@ -2119,6 +2489,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 			DownloadVolumeFactor: dlFactor,
 			UploadVolumeFactor:   ulFactor,
 			Freeleech:            formatVolumeFactorLabel(dlFactor, ulFactor),
+			HitAndRun:            detectSemanticHitAndRun(row),
 			Labels:               labels,
 			Category:             catTextFromFallbackRow(row),
 		}
