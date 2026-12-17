@@ -800,7 +800,11 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 
 	// 紧凑单行表格（对齐旧版 Neo <table bordered striped compact> 无灰表头风格）+ 底部两行极简按钮
 	var rich strings.Builder
-	rich.WriteString(fmt.Sprintf("<p><b>订阅列表</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(headerMeta)))
+	richHeader := headerMeta
+	if totalPages > 1 {
+		richHeader = fmt.Sprintf("%s · 第 %d/%d 页", headerMeta, page, totalPages)
+	}
+	rich.WriteString(fmt.Sprintf("<p><b>订阅列表</b> · %s</p>\n<table bordered striped compact>\n", html.EscapeString(richHeader)))
 
 	pickRow := make([]domain.ActionButton, 0, len(pageItems))
 	for idx, sub := range pageItems {
@@ -833,11 +837,7 @@ func (rt *tgBotRuntime) buildSubscribesView(ctx context.Context, page int, keywo
 			CallbackData: fmt.Sprintf("tg_sub:detail:%d:%d", sub.ID, page),
 		})
 	}
-	if totalPages > 1 {
-		rich.WriteString(fmt.Sprintf("</table>\n<footer><sub>第 %d/%d 页 · 点击序号管理单条</sub></footer>", page, totalPages))
-	} else {
-		rich.WriteString("</table>\n<footer><sub>点击序号管理单条</sub></footer>")
-	}
+	rich.WriteString("</table>")
 
 	navRow := make([]domain.ActionButton, 0, 3)
 	if page > 1 {
@@ -1580,7 +1580,7 @@ func (rt *tgBotRuntime) handleSearchText(ctx context.Context, chatID, query stri
 			})
 		}
 	}
-	rich.WriteString("</table>\n<footer><sub>点击对应序号一键添加订阅</sub></footer>")
+	rich.WriteString("</table>")
 	var buttons [][]domain.ActionButton
 	if len(addRow) > 0 {
 		buttons = append(buttons, addRow)

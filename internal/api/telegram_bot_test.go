@@ -760,8 +760,8 @@ func TestTelegramBotIssue32RichMessageAndCommandScopedButtons(t *testing.T) {
 	sendCmd(206, "/subscribes")
 	subCall := lastCall("sendRichMessage")
 	subHTML := extractRichHTML(subCall.Payload)
-	if !strings.Contains(subHTML, "<table bordered striped compact>") || strings.Contains(subHTML, "<th") || strings.Contains(subHTML, "🟢") || !strings.Contains(subHTML, "<footer><sub>第 1/2 页") {
-		t.Fatalf("/subscribes 应采用无 <th> 的 <table bordered striped compact> 与小号分页 footer: %s", subHTML)
+	if !strings.Contains(subHTML, "<table bordered striped compact>") || strings.Contains(subHTML, "<th") || strings.Contains(subHTML, "🟢") || strings.Contains(subHTML, "<footer>") || !strings.Contains(subHTML, "第 1/2 页") {
+		t.Fatalf("/subscribes 应采用无 <th>/无 <footer> 的 <table bordered striped compact> 并在顶部显示页码: %s", subHTML)
 	}
 	subBtns := extractButtonCallbacks(subCall.Payload)
 	joinedSub := strings.Join(subBtns, ",")
