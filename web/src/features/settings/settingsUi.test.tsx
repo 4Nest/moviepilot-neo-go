@@ -43,7 +43,7 @@ import DashboardPage from '@/features/dashboard/DashboardPage'
 import { Cloud115Widget, MediaRecommendHeroWidget } from '@/features/dashboard/DashboardWidgets'
 import { NumberInput, Select, ToastViewport, TooltipProvider, toast, useToastStore } from '@/design-system'
 import { useUIStore } from '@/stores/uiStore'
-import { Cloud115QrPanel } from './Cloud115QrPanel'
+import { Cloud115QrPanel, inferCloud115CookieApp } from './Cloud115QrPanel'
 import { FilterRuleGroupModal, decodeRuleSharePayload, encodeRuleShareBase64 } from './SettingModals'
 import {
   NOTIFICATION_TYPE_META,
@@ -855,6 +855,99 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(postSpy).toHaveBeenCalledWith('cloud/auth/cookie/qrcode', { app: 'web' })
     expect(getSpy).toHaveBeenCalledWith('cloud/auth/cookie/poll?uid=test-qr-uid-001')
     expect(screen.getByText('已授权')).toBeTruthy()
+  })
+
+  it('Cloud115QrPanel 支持 Cookie 手动填写、已保存明文回显复制、终端自动识别与保存更新状态', async () => {
+    // 1. 纯函数验证 ssoent 自动识别
+    expect(inferCloud115CookieApp('Cookie: UID=1001_A1_1700; CID=c; SEID=s')).toBe('web')
+    expect(inferCloud115CookieApp('UID=1001_F2_1700; CID=c; SEID=s')).toBe('android')
+    expect(inferCloud115CookieApp('UID=1001_I1_1700; CID=c; SEID=s')).toBe('tv')
+    expect(inferCloud115CookieApp('UID=1001_R2_1700; CID=c; SEID=s')).toBe('alipaymini')
+    expect(inferCloud115CookieApp('UID=1001_Z9_1700; CID=c; SEID=s')).toBeNull()
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    })
+
+    const savedWebCookie = 'UID=10001_A1_1700; CID=cid_web_old; SEID=seid_web_old'
+    const newTvCookie = 'UID=10001_I1_1799; CID=cid_tv_new; SEID=seid_tv_new; KID=kid_tv'
+    let currentCookies: Record<string, string> = { web: savedWebCookie }
+
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'cloud/guard') {
+        return {
+          has_openapi: false,
+          has_cookie: true,
+        }
+      }
+      if (url === 'system/setting/Cloud115Credentials?reveal=all') {
+        return {
+          success: true,
+          data: {
+            value: {
+              openapi: {},
+              cookies: currentCookies,
+            },
+          },
+        }
+      }
+      return { success: true, data: {} }
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string, body?: any) => {
+      if (url === 'cloud/auth/cookie/manual') {
+        currentCookies = { ...currentCookies, [body.app]: body.cookie }
+        return {
+          success: true,
+          message: '115 (tv) Cookie 已校验并保存生效',
+          data: {
+            app: body.app,
+            verified: body.verify,
+            account: { user_id: '10001', user_name: 'TVUser' },
+          },
+        }
+      }
+      return { success: true, data: {} }
+    }) as any)
+
+    const onAuthorized = vi.fn()
+    render(<Cloud115QrPanel defaultMode="cookie" onAuthorized={onAuthorized} />)
+
+    // 切换至「手动填写」子模式，校验已保存 Web Cookie 自动回显且遵循 mp-privacy 规范
+    fireEvent.click(screen.getByRole('tab', { name: '手动填写' }))
+    const textarea = (await screen.findByLabelText('115 Cookie 明文')) as HTMLTextAreaElement
+    await waitFor(() => {
+      expect(textarea.value).toBe(savedWebCookie)
+    })
+    expect(textarea.className).toContain('mp-privacy')
+    expect(getSpy).toHaveBeenCalledWith('system/setting/Cloud115Credentials?reveal=all')
+
+    // 点击「复制当前 Cookie」按钮，确认复制了明文
+    fireEvent.click(screen.getByRole('button', { name: /复制当前 Cookie/ }))
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(savedWebCookie)
+    })
+
+    // 粘贴 TV 端 Cookie，自动识别并切换终端槽位为电视端
+    fireEvent.change(textarea, { target: { value: newTvCookie } })
+    expect(await screen.findByText(/已识别为电视端 Cookie/)).toBeTruthy()
+    expect(screen.getByText('手动填写 Cookie（电视端）')).toBeTruthy()
+
+    // 点击「校验并保存」，触发后端手动保存接口、回调并更新顶部状态条
+    fireEvent.click(screen.getByRole('button', { name: /校验并保存/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('cloud/auth/cookie/manual', {
+        app: 'tv',
+        cookie: newTvCookie,
+        verify: true,
+      })
+    })
+    await waitFor(() => {
+      expect(onAuthorized).toHaveBeenCalledWith({ mode: 'cookie', app: 'tv' })
+    })
+    expect(await screen.findByText(/已登录 \(网页端 \/ 电视端\)/)).toBeTruthy()
   })
 
   it('SubscribeSeasonDialog 选中/取消季度时三态模式栏常驻渲染避免高度跳动', async () => {

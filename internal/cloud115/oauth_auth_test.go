@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -358,5 +359,259 @@ func TestUploadInitHandlesEmptyArrayCallback(t *testing.T) {
 	}
 	if item.FileID != "7788990011" || item.PickCode != "pc_done" {
 		t.Fatalf("unexpected uploaded item: %+v", item)
+	}
+}
+
+func TestCookieQRCodeTVUsesWebTokenEndpointAndTVLoginExchange(t *testing.T) {
+	var webTokenCalls atomic.Int32
+	var tvLoginCalls atomic.Int32
+	var gotLoginApp atomic.Value
+	var persistedApp atomic.Value
+	var persistedCookie atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/1.0/web/1.0/token":
+			webTokenCalls.Add(1)
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"message":"","data":{"uid":"tv_session_uid","time":1790000100,"sign":"tv_sign","qrcode":"https://115.com/scan/dg-tv_session_uid"}}`))
+		case "/api/1.0/tv/1.0/token":
+			t.Errorf("TV 端扫码不得请求 /api/1.0/tv/1.0/token（115 服务端会判二维码已过期）")
+			w.WriteHeader(http.StatusBadRequest)
+		case "/get/status/":
+			if r.URL.Query().Get("uid") != "tv_session_uid" {
+				t.Errorf("unexpected poll uid: %s", r.URL.Query().Get("uid"))
+			}
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"message":"","data":{"status":2,"msg":"确认登录"}}`))
+		case "/app/1.0/tv/1.0/login/qrcode":
+			tvLoginCalls.Add(1)
+			_ = r.ParseForm()
+			gotLoginApp.Store(r.FormValue("app"))
+			if r.FormValue("account") != "tv_session_uid" {
+				t.Errorf("unexpected account: %s", r.FormValue("account"))
+			}
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"message":"","data":{"cookie":{"UID":"654321_I1_1790000200","CID":"cid_tv","SEID":"seid_tv","KID":"kid_tv"}}}`))
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		StorageSlug:     "u115",
+		QRCodeBaseURL:   srv.URL,
+		PassportBaseURL: srv.URL,
+		OnCookieUpdate: func(app CookieChannelApp, cookie string) {
+			persistedApp.Store(app)
+			persistedCookie.Store(cookie)
+		},
+	})
+	defer cli.Close()
+
+	sess, err := cli.GenerateCookieQRCode(context.Background(), AppTV)
+	if err != nil {
+		t.Fatalf("GenerateCookieQRCode(AppTV) failed: %v", err)
+	}
+	if sess.App != AppTV || sess.UID != "tv_session_uid" || sess.QRCode != "https://115.com/scan/dg-tv_session_uid" {
+		t.Fatalf("unexpected TV QR session: %+v", sess)
+	}
+	if webTokenCalls.Load() != 1 {
+		t.Fatalf("expected 1 call to /api/1.0/web/1.0/token, got %d", webTokenCalls.Load())
+	}
+
+	poll, err := cli.PollCookieQRCode(context.Background(), sess.UID)
+	if err != nil || poll.Status != 2 || !poll.Authenticated || poll.App != string(AppTV) {
+		t.Fatalf("PollCookieQRCode(AppTV) failed: poll=%+v err=%v", poll, err)
+	}
+	if tvLoginCalls.Load() != 1 {
+		t.Fatalf("expected 1 call to /app/1.0/tv/1.0/login/qrcode, got %d", tvLoginCalls.Load())
+	}
+	if appVal, _ := gotLoginApp.Load().(string); appVal != "tv" {
+		t.Fatalf("login form app=%q, want tv", appVal)
+	}
+	if pApp, _ := persistedApp.Load().(CookieChannelApp); pApp != AppTV {
+		t.Fatalf("persistedApp=%q, want tv", pApp)
+	}
+	if pCk, _ := persistedCookie.Load().(string); pCk != "UID=654321_I1_1790000200; CID=cid_tv; SEID=seid_tv; KID=kid_tv" {
+		t.Fatalf("persistedCookie=%q", pCk)
+	}
+}
+
+func TestParseAndNormalizeCookieAndInferApp(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantNorm  string
+		wantApp   CookieChannelApp
+		wantError string
+	}{
+		{
+			name:     "browser_full_cookie_with_prefix_and_extra_fields",
+			raw:      `  "Cookie: acw_tc=xyz; uid=10086_A1_1700000000; CID=cid001; foo=bar; seid=seid001; KID=kid001"  `,
+			wantNorm: "UID=10086_A1_1700000000; CID=cid001; SEID=seid001; KID=kid001",
+			wantApp:  AppWeb,
+		},
+		{
+			name:     "tv_cookie_multiline_without_kid",
+			raw:      "UID=10086_I1_1700000001\nCID=cid_tv\r\nSEID=seid_tv",
+			wantNorm: "UID=10086_I1_1700000001; CID=cid_tv; SEID=seid_tv",
+			wantApp:  AppTV,
+		},
+		{
+			name:     "android_f2_single_quoted",
+			raw:      `'UID=10086_F2_1700000002; CID=cid_and; SEID=seid_and'`,
+			wantNorm: "UID=10086_F2_1700000002; CID=cid_and; SEID=seid_and",
+			wantApp:  AppAndroid,
+		},
+		{
+			name:     "alipaymini_r2",
+			raw:      "UID=10086_R2_1700000003; CID=cid_ali; SEID=seid_ali",
+			wantNorm: "UID=10086_R2_1700000003; CID=cid_ali; SEID=seid_ali",
+			wantApp:  AppAlipayMini,
+		},
+		{
+			name:     "unknown_ssoent_returns_empty_inferred_app",
+			raw:      "UID=10086_Z9_1700000004; CID=cid_x; SEID=seid_x",
+			wantNorm: "UID=10086_Z9_1700000004; CID=cid_x; SEID=seid_x",
+			wantApp:  "",
+		},
+		{
+			name:      "missing_seid_and_cid",
+			raw:       "UID=10086_A1_1700000000",
+			wantError: "缺少必需字段：CID、SEID",
+		},
+		{
+			name:      "masked_cookie_rejected",
+			raw:       "UID=10086_A1_1700000000; CID=******; SEID=seid_x",
+			wantError: "脱敏占位符",
+		},
+		{
+			name:      "empty_cookie",
+			raw:       "   ",
+			wantError: "请输入 115 Cookie",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm, app, err := ParseAndNormalizeCookie(tc.raw)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected error containing %q, got err=%v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if norm != tc.wantNorm {
+				t.Fatalf("normalized=%q, want %q", norm, tc.wantNorm)
+			}
+			if app != tc.wantApp {
+				t.Fatalf("inferredApp=%q, want %q", app, tc.wantApp)
+			}
+		})
+	}
+}
+
+func TestSetManualCookieVerifyAndFallbackAndPersist(t *testing.T) {
+	var userInfoMode atomic.Value
+	userInfoMode.Store("ok")
+	var verifyCalls atomic.Int32
+	var ssoCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/info":
+			verifyCalls.Add(1)
+			mode, _ := userInfoMode.Load().(string)
+			switch mode {
+			case "ok":
+				_, _ = w.Write([]byte(`{"state":true,"data":{"user_id":8888115,"user_name":"NeoUser","vip_name":"VIP"}}`))
+			case "errno99":
+				_, _ = w.Write([]byte(`{"state":false,"errno":99,"error":"当前客户端不支持此接口"}`))
+			default:
+				_, _ = w.Write([]byte(`{"state":false,"errno":990001,"error":"登录超时，请重新登录。"}`))
+			}
+		case "/app/1.0/tv/1.0/check/sso":
+			ssoCalls.Add(1)
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"message":""}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var persistCount atomic.Int32
+	var lastPersistedApp atomic.Value
+	var lastPersistedCookie atomic.Value
+
+	cli := NewClient(Config{
+		StorageSlug:     "u115",
+		WebAPIBaseURL:   srv.URL,
+		PassportBaseURL: srv.URL,
+		Cookies: []CookieCredential{
+			{ID: "ck-web", App: AppWeb, Cookie: "UID=old_A1_1; CID=old_cid; SEID=old_seid", Disabled: true},
+		},
+		OnCookieUpdate: func(app CookieChannelApp, cookie string) {
+			persistCount.Add(1)
+			lastPersistedApp.Store(app)
+			lastPersistedCookie.Store(cookie)
+		},
+	})
+	defer cli.Close()
+	cli.QoS().CoolChannel("cookie:ck-web", 10*time.Minute)
+
+	// 1. 验活失败：拒绝保存，不污染已有 Cookie 池，不触发持久化回调
+	userInfoMode.Store("expired")
+	_, _, err := cli.SetManualCookie(context.Background(), AppWeb, "UID=new_A1_2; CID=bad_cid; SEID=bad_seid", true)
+	if err == nil || !strings.Contains(err.Error(), "登录超时") {
+		t.Fatalf("expected verify failure, got err=%v", err)
+	}
+	if persistCount.Load() != 0 {
+		t.Fatalf("failed verify must not persist, got %d calls", persistCount.Load())
+	}
+	if cli.HasCookieChannel() {
+		t.Fatalf("old disabled cookie must remain unchanged after failed verify")
+	}
+
+	// 2. 验活成功：更新 web 槽位、重置 Disabled 与冷却、触发持久化回调
+	userInfoMode.Store("ok")
+	savedApp, acc, err := cli.SetManualCookie(context.Background(), "auto", "Cookie: UID=8888115_A1_1700; CID=cid_ok; SEID=seid_ok; KID=kid_ok", true)
+	if err != nil {
+		t.Fatalf("SetManualCookie verify=true failed: %v", err)
+	}
+	if savedApp != AppWeb || acc == nil || acc.UserName != "NeoUser" || acc.UserID != "8888115" {
+		t.Fatalf("unexpected result: app=%s acc=%+v", savedApp, acc)
+	}
+	if !cli.HasHealthyCookieChannel() {
+		t.Fatalf("expected web cookie slot to be enabled and cooldown cleared")
+	}
+	if persistCount.Load() != 1 || lastPersistedApp.Load() != AppWeb ||
+		lastPersistedCookie.Load() != "UID=8888115_A1_1700; CID=cid_ok; SEID=seid_ok; KID=kid_ok" {
+		t.Fatalf("unexpected persist callback: count=%d app=%v ck=%v", persistCount.Load(), lastPersistedApp.Load(), lastPersistedCookie.Load())
+	}
+
+	// 3. TV 端 Cookie 在 webapi 返回 errno=99 时自动回退 /app/1.0/tv/1.0/check/sso 验活成功
+	userInfoMode.Store("errno99")
+	savedApp2, acc2, err := cli.SetManualCookie(context.Background(), "auto", "UID=8888115_I1_1701; CID=cid_tv; SEID=seid_tv", true)
+	if err != nil {
+		t.Fatalf("TV fallback verify failed: %v", err)
+	}
+	if savedApp2 != AppTV || ssoCalls.Load() != 1 || acc2 == nil || acc2.UserID != "8888115" {
+		t.Fatalf("unexpected TV fallback result: app=%s ssoCalls=%d acc=%+v", savedApp2, ssoCalls.Load(), acc2)
+	}
+
+	// 4. verify=false 跳过在线验活直接保存，零远端调用
+	beforeCalls := verifyCalls.Load()
+	savedApp3, acc3, err := cli.SetManualCookie(context.Background(), "auto", "UID=8888115_F1_1702; CID=cid_and; SEID=seid_and", false)
+	if err != nil {
+		t.Fatalf("SetManualCookie verify=false failed: %v", err)
+	}
+	if savedApp3 != AppAndroid || acc3 != nil {
+		t.Fatalf("unexpected verify=false result: app=%s acc=%+v", savedApp3, acc3)
+	}
+	if verifyCalls.Load() != beforeCalls {
+		t.Fatalf("verify=false should not make remote verify calls")
 	}
 }

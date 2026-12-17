@@ -1573,7 +1573,7 @@ export default function CloudWorkbenchPage() {
                       {hasCookie ? '115 Cookie 通道已就绪' : '未连接 115 网盘'}
                     </div>
                     <div className="text-xs text-[var(--fg-muted)]">
-                      {hasCookie ? '补充 OpenAPI 授权以查看容量与稳定上传' : '扫码完成 OpenAPI 或 Cookie 授权'}
+                      {hasCookie ? '补充 OpenAPI 授权以查看容量与稳定上传' : '扫码或手动填写完成 OpenAPI / Cookie 授权'}
                     </div>
                   </div>
                 </div>
@@ -1604,7 +1604,7 @@ export default function CloudWorkbenchPage() {
                 <button
                   type="button"
                   onClick={() => openQrModal('cookie')}
-                  title="点击扫码管理 115 Cookie 通道"
+                  title="点击扫码或手动管理 115 Cookie 通道"
                   className={cn(
                     'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
                     hasCookie
@@ -2840,14 +2840,14 @@ export default function CloudWorkbenchPage() {
 
                   <div className="pt-1 border-t border-[var(--mp-hairline)] text-xs text-[var(--fg-muted)]">
                     {hasCookie
-                      ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，302 直链优先走 Cookie 通道并支持多端轮转。`
-                      : '扫码登录网页/安卓/电视端 Cookie 后，302 起播响应更快且降低接口限频压力。'}
+                      ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，302 直链优先走 Cookie 通道，支持多端轮转与明文复制共用。`
+                      : '支持多端扫码或手动填写 Cookie（可与其他服务共用），302 起播更快且降低接口限频压力。'}
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                <span className="text-[11px] text-[var(--fg-muted)]">支持多端并存，互不挤占</span>
+                <span className="text-[11px] text-[var(--fg-muted)]">支持扫码 / 手动 Cookie，多端互不挤占</span>
                 <Button
                   size="sm"
                   variant={hasCookie ? 'secondary' : 'primary'}
@@ -2855,7 +2855,7 @@ export default function CloudWorkbenchPage() {
                   onClick={() => openQrModal('cookie')}
                 >
                   <QrCode className="h-3.5 w-3.5" />
-                  {hasCookie ? '管理 Cookie' : '扫码登录'}
+                  {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
                 </Button>
               </div>
             </section>

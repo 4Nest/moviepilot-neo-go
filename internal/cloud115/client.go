@@ -1207,13 +1207,15 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 // ============================
 
 // GenerateCookieQRCode 为指定客户端类型（web/android/tv/alipaymini）生成多端 Cookie 扫码令牌。
+// 115 服务端仅 /api/1.0/web/1.0/token 会稳定签发带合法 qrcode 且绑定扫码会话池的 token；
+// 轮询走 /get/status/，手机确认后再按 sess.App 走 /app/1.0/{app}/1.0/login/qrcode 换取对应端独立 Cookie。
 func (c *Client) GenerateCookieQRCode(ctx context.Context, app CookieChannelApp) (*CookieQRSession, error) {
 	switch app {
 	case AppWeb, AppAndroid, AppTV, AppAlipayMini:
 	default:
 		app = AppWeb
 	}
-	u := fmt.Sprintf("%s/api/1.0/%s/1.0/token", strings.TrimRight(c.cfg.QRCodeBaseURL, "/"), app)
+	u := fmt.Sprintf("%s/api/1.0/web/1.0/token", strings.TrimRight(c.cfg.QRCodeBaseURL, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -1389,17 +1391,27 @@ func (c *Client) exchangeCookieFromQR(ctx context.Context, sess *CookieQRSession
 
 	c.credMu.Lock()
 	replaced := false
+	var slotID string
 	for i := range c.cookies {
 		if c.cookies[i].App == sess.App {
 			c.cookies[i].Cookie = cookieStr
 			c.cookies[i].Disabled = false
+			c.cookies[i].CooldownTo = time.Time{}
+			slotID = c.cookies[i].ID
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
+		slotID = fmt.Sprintf("ck-%s", sess.App)
+		for _, existing := range c.cookies {
+			if existing.ID == slotID {
+				slotID = fmt.Sprintf("ck-%s-%d", sess.App, len(c.cookies)+1)
+				break
+			}
+		}
 		c.cookies = append(c.cookies, CookieCredential{
-			ID:     fmt.Sprintf("ck-%s-%d", sess.App, len(c.cookies)+1),
+			ID:     slotID,
 			App:    sess.App,
 			Cookie: cookieStr,
 		})
@@ -1407,10 +1419,352 @@ func (c *Client) exchangeCookieFromQR(ctx context.Context, sess *CookieQRSession
 	delete(c.cookieQRs, sess.UID)
 	onCookieUpdate := c.cfg.OnCookieUpdate
 	c.credMu.Unlock()
+	if c.qos != nil && slotID != "" {
+		c.qos.RecordChannelSuccess("cookie:" + slotID)
+	}
+	c.invalidateAccountCache()
 	if onCookieUpdate != nil {
 		onCookieUpdate(sess.App, cookieStr)
 	}
 	return nil
+}
+
+// InferCookieChannelApp 根据 115 Cookie 中 UID 字段的设备标识（ssoent）推断所属终端类型。
+// UID 通常形如 "<user_id>_<ssoent>_<timestamp>"：
+// A1 -> web；F1/F2/F3 -> android；I1/I2 -> tv；R2 -> alipaymini；其余返回空表示无法确定。
+func InferCookieChannelApp(uid string) CookieChannelApp {
+	parts := strings.Split(strings.TrimSpace(uid), "_")
+	if len(parts) < 2 {
+		return ""
+	}
+	switch strings.ToUpper(strings.TrimSpace(parts[1])) {
+	case "A1":
+		return AppWeb
+	case "F1", "F2", "F3":
+		return AppAndroid
+	case "I1", "I2":
+		return AppTV
+	case "R2":
+		return AppAlipayMini
+	default:
+		return ""
+	}
+}
+
+func trimOuterQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		break
+	}
+	return s
+}
+
+// ParseAndNormalizeCookie 清洗、校验并规范化手动粘贴的 115 Cookie 字符串。
+// 支持整串浏览器/curl Cookie（自动去除首尾空白、外层引号、换行与可选 "Cookie:" 前缀），
+// 至少要求包含非空的 UID、CID、SEID（可选保留 KID），并返回由 UID 设备标识自动推断的终端类型。
+func ParseAndNormalizeCookie(raw string) (normalized string, inferredApp CookieChannelApp, err error) {
+	s := trimOuterQuotes(raw)
+	if len(s) >= len("cookie:") && strings.EqualFold(s[:len("cookie:")], "cookie:") {
+		s = trimOuterQuotes(s[len("cookie:"):])
+	}
+	if s == "" {
+		return "", "", errors.New("请输入 115 Cookie（至少包含 UID、CID、SEID）")
+	}
+
+	s = strings.NewReplacer("\r\n", ";", "\n", ";", "\r", ";").Replace(s)
+	fields := make(map[string]string, 4)
+	for _, seg := range strings.Split(s, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(k))
+		if key != "UID" && key != "CID" && key != "SEID" && key != "KID" {
+			continue
+		}
+		val := trimOuterQuotes(v)
+		if val == "" {
+			continue
+		}
+		fields[key] = val
+	}
+
+	for _, key := range []string{"UID", "CID", "SEID", "KID"} {
+		if strings.Contains(fields[key], "******") {
+			return "", "", errors.New("检测到脱敏占位符（******），请粘贴完整的 115 Cookie 明文")
+		}
+	}
+
+	var missing []string
+	for _, reqKey := range []string{"UID", "CID", "SEID"} {
+		if fields[reqKey] == "" {
+			missing = append(missing, reqKey)
+		}
+	}
+	if len(missing) > 0 {
+		return "", "", fmt.Errorf("115 Cookie 缺少必需字段：%s（需至少包含 UID、CID、SEID）", strings.Join(missing, "、"))
+	}
+
+	pairs := []string{
+		"UID=" + fields["UID"],
+		"CID=" + fields["CID"],
+		"SEID=" + fields["SEID"],
+	}
+	if fields["KID"] != "" {
+		pairs = append(pairs, "KID="+fields["KID"])
+	}
+	return strings.Join(pairs, "; "), InferCookieChannelApp(fields["UID"]), nil
+}
+
+func extractCookieUID(normalizedCookie string) string {
+	for _, seg := range strings.Split(normalizedCookie, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(seg), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "UID") {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func extractUserIDFromCookieUID(uid string) string {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return ""
+	}
+	if head, _, ok := strings.Cut(uid, "_"); ok {
+		return strings.TrimSpace(head)
+	}
+	return uid
+}
+
+// verifyCookieViaCheckSSO 在非 web 端 Cookie 访问 webapi 返回端限制（errno=99）时，
+// 回退调用对应端的 passportapi /app/1.0/{app}/1.0/check/sso 验证会话有效性。
+func (c *Client) verifyCookieViaCheckSSO(ctx context.Context, app CookieChannelApp, cookieStr string) (*AccountInfo, error) {
+	base := strings.TrimRight(strings.TrimSpace(c.cfg.PassportBaseURL), "/")
+	if base == "" {
+		return nil, errors.New("115 Passport 接口地址未配置")
+	}
+	u := fmt.Sprintf("%s/app/1.0/%s/1.0/check/sso", base, url.PathEscape(string(app)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", cookieStr)
+	req.Header.Set("User-Agent", DefaultOpenAPIUA)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("115 Cookie 连通性校验请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, errors.New("115 接口触发限流，请稍后重试或选择跳过在线验活直接保存")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("115 Cookie 校验接口返回 HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		State   flexInt64 `json:"state"`
+		Code    flexInt64 `json:"code"`
+		Errno   flexInt64 `json:"errno"`
+		Message string    `json:"message"`
+		Error   string    `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("115 Cookie 校验响应解析失败: %w", err)
+	}
+	errCode := parsed.Code
+	if errCode == 0 {
+		errCode = parsed.Errno
+	}
+	if parsed.State == 0 || errCode != 0 {
+		tip := firstNonEmptyTip(parsed.Message, parsed.Error, "Cookie 已过期或登录态失效")
+		return nil, fmt.Errorf("115 Cookie 校验未通过：%s", tip)
+	}
+	return &AccountInfo{
+		UserID: extractUserIDFromCookieUID(extractCookieUID(cookieStr)),
+	}, nil
+}
+
+// verifyCookieConnectivity 使用临时 Cookie 校验 115 账号连通性，严禁修改或污染现有运行凭据与风控状态。
+func (c *Client) verifyCookieConnectivity(ctx context.Context, app CookieChannelApp, cookieStr string) (*AccountInfo, error) {
+	verifyCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		verifyCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(c.cfg.WebAPIBaseURL), "/")
+	if base == "" {
+		return nil, errors.New("115 WebAPI 接口地址未配置")
+	}
+	u := base + "/user/info"
+	req, err := http.NewRequestWithContext(verifyCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Cookie", cookieStr)
+	req.Header.Set("User-Agent", DefaultOpenAPIUA)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("115 Cookie 在线验活失败，请检查网络连接（或选择跳过验活保存）: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, errors.New("115 接口触发限流，请稍后重试或选择跳过在线验活直接保存")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("115 Cookie 校验接口返回 HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		State   flexBool        `json:"state"`
+		Errno   flexInt64       `json:"errno"`
+		ErrNo   flexInt64       `json:"errNo"`
+		Code    flexInt64       `json:"code"`
+		Error   string          `json:"error"`
+		Message string          `json:"message"`
+		Msg     string          `json:"msg"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("115 Cookie 校验响应解析失败: %w", err)
+	}
+	if !parsed.State {
+		errno := parsed.Errno
+		if errno == 0 {
+			errno = parsed.ErrNo
+		}
+		if errno == 0 {
+			errno = parsed.Code
+		}
+		// 非 web 端 Cookie 在 webapi 上可能返回端受限（errno=99），回退至对应端 check/sso 验活
+		if errno == 99 && app != "" && app != AppWeb {
+			return c.verifyCookieViaCheckSSO(verifyCtx, app, cookieStr)
+		}
+		tip := firstNonEmptyTip(parsed.Error, parsed.Message, parsed.Msg, "登录超时或凭证已失效")
+		return nil, fmt.Errorf("115 Cookie 校验未通过：%s", tip)
+	}
+
+	var data struct {
+		UserID    flexString `json:"user_id"`
+		UserName  string     `json:"user_name"`
+		Name      string     `json:"name"`
+		Face      string     `json:"face"`
+		UserFaceS string     `json:"user_face_s"`
+		UserFaceM string     `json:"user_face_m"`
+		UserFaceL string     `json:"user_face_l"`
+		VIPName   string     `json:"vip_name"`
+		VIP       flexInt64  `json:"vip"`
+		VIPInfo   struct {
+			LevelName string    `json:"level_name"`
+			Expire    flexInt64 `json:"expire"`
+		} `json:"vip_info"`
+	}
+	_ = unmarshalObjectOrEmpty(parsed.Data, &data)
+	userID := strings.TrimSpace(data.UserID.String())
+	if userID == "" {
+		userID = extractUserIDFromCookieUID(extractCookieUID(cookieStr))
+	}
+	vipLevel := firstNonEmptyTip(data.VIPInfo.LevelName, data.VIPName)
+	if vipLevel == "" && data.VIP > 0 {
+		vipLevel = "VIP"
+	}
+	return &AccountInfo{
+		UserID:    userID,
+		UserName:  firstNonEmptyTip(data.UserName, data.Name),
+		Avatar:    firstNonEmptyTip(data.UserFaceM, data.Face, data.UserFaceS, data.UserFaceL),
+		VIPLevel:  vipLevel,
+		VIPExpire: int64(data.VIPInfo.Expire),
+	}, nil
+}
+
+// SetManualCookie 解析、可选在线验活并热保存指定终端槽位的 115 Cookie。
+// 当 app 为空或 "auto" 时，优先采用从 UID 设备标识推断出的终端类型，未识别则兜底 web 端；
+// 若 verify 为 true 且连通性校验失败，不会修改现有 Cookie 池或触发持久化回调。
+func (c *Client) SetManualCookie(ctx context.Context, app CookieChannelApp, rawCookie string, verify bool) (savedApp CookieChannelApp, account *AccountInfo, err error) {
+	normalized, inferredApp, err := ParseAndNormalizeCookie(rawCookie)
+	if err != nil {
+		return "", nil, err
+	}
+
+	rawApp := strings.ToLower(strings.TrimSpace(string(app)))
+	switch rawApp {
+	case "", "auto":
+		if inferredApp != "" {
+			savedApp = inferredApp
+		} else {
+			savedApp = AppWeb
+		}
+	case string(AppWeb):
+		savedApp = AppWeb
+	case string(AppAndroid):
+		savedApp = AppAndroid
+	case string(AppTV):
+		savedApp = AppTV
+	case string(AppAlipayMini):
+		savedApp = AppAlipayMini
+	default:
+		return "", nil, fmt.Errorf("不支持的 115 Cookie 终端类型: %s", rawApp)
+	}
+
+	if verify {
+		info, verifyErr := c.verifyCookieConnectivity(ctx, savedApp, normalized)
+		if verifyErr != nil {
+			return savedApp, nil, verifyErr
+		}
+		account = info
+	}
+
+	c.credMu.Lock()
+	replaced := false
+	var slotID string
+	for i := range c.cookies {
+		if c.cookies[i].App == savedApp {
+			c.cookies[i].Cookie = normalized
+			c.cookies[i].Disabled = false
+			c.cookies[i].CooldownTo = time.Time{}
+			slotID = c.cookies[i].ID
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		slotID = "ck-" + string(savedApp)
+		for _, existing := range c.cookies {
+			if existing.ID == slotID {
+				slotID = fmt.Sprintf("ck-%s-%d", savedApp, len(c.cookies)+1)
+				break
+			}
+		}
+		c.cookies = append(c.cookies, CookieCredential{
+			ID:     slotID,
+			App:    savedApp,
+			Cookie: normalized,
+		})
+	}
+	onCookieUpdate := c.cfg.OnCookieUpdate
+	c.credMu.Unlock()
+
+	if c.qos != nil && slotID != "" {
+		c.qos.RecordChannelSuccess("cookie:" + slotID)
+	}
+	c.invalidateAccountCache()
+	if onCookieUpdate != nil {
+		onCookieUpdate(savedApp, normalized)
+	}
+	return savedApp, account, nil
 }
 
 // flexInt64 兼容 115 PHP 接口返回整数、数字字符串、布尔或空字符串。

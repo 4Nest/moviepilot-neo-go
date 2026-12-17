@@ -42,6 +42,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("GET /api/v1/cloud/auth/pkce/poll", s.RequireInteractiveAdmin(s.handleCloud115PKCEPoll))
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/cookie/qrcode", s.RequireInteractiveAdmin(s.handleCloud115CookieQR))
 	s.mux.HandleFunc("GET /api/v1/cloud/auth/cookie/poll", s.RequireInteractiveAdmin(s.handleCloud115CookiePoll))
+	s.mux.HandleFunc("POST /api/v1/cloud/auth/cookie/manual", s.RequireInteractiveAdmin(s.handleCloud115CookieManual))
 	s.mux.HandleFunc("GET /api/v1/cloud/offline/tasks", s.RequireAdmin(s.handleCloudOfflineTasks))
 	s.mux.HandleFunc("POST /api/v1/cloud/offline/submit", s.RequireAdmin(s.handleCloudOfflineSubmit))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/tree", s.RequireAdmin(s.handleCloudShareTree))
@@ -466,6 +467,83 @@ func (s *Server) handleCloud115CookiePoll(w http.ResponseWriter, r *http.Request
 			"uid_ref", shortAuthRef(uid), "app", res.App, "status", res.Status, "authenticated", res.Authenticated, "tip", res.Tip)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: res})
+}
+
+func shortCookieUIDRef(raw string) string {
+	normalized, _, err := cloud115.ParseAndNormalizeCookie(raw)
+	if err != nil {
+		return ""
+	}
+	for _, seg := range strings.Split(normalized, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(seg), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "UID") {
+			v = strings.TrimSpace(v)
+			if len(v) > 8 {
+				return v[:8] + "..."
+			}
+			if len(v) > 4 {
+				return v[:4] + "..."
+			}
+			if v != "" {
+				return "***"
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleCloud115CookieManual(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.deps.Cloud115 == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
+		return
+	}
+	var req struct {
+		App    string `json:"app"`
+		Cookie string `json:"cookie"`
+		Verify *bool  `json:"verify"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "请求参数无效")
+		return
+	}
+	if strings.TrimSpace(req.Cookie) == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请输入 115 Cookie（至少包含 UID、CID、SEID）"})
+		return
+	}
+	verify := true
+	if req.Verify != nil {
+		verify = *req.Verify
+	}
+
+	reqApp := cloud115.CookieChannelApp(strings.TrimSpace(req.App))
+	uidRef := shortCookieUIDRef(req.Cookie)
+	savedApp, account, err := s.deps.Cloud115.SetManualCookie(r.Context(), reqApp, req.Cookie, verify)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(r.Context(), "手动配置 115 Cookie 失败",
+				"app", strings.TrimSpace(req.App), "verified", verify, "uid_ref", uidRef, "error", err.Error())
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeCloud115).InfoContext(r.Context(), "已手动保存 115 Cookie 凭证并热生效",
+			"app", string(savedApp), "verified", verify, "uid_ref", uidRef)
+	}
+	msg := fmt.Sprintf("115 (%s) Cookie 已校验并保存生效", savedApp)
+	if !verify {
+		msg = fmt.Sprintf("115 (%s) Cookie 已保存生效", savedApp)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"app":      string(savedApp),
+			"verified": verify,
+			"account":  account,
+		},
+	})
 }
 
 func (s *Server) handleCloudOfflineTasks(w http.ResponseWriter, r *http.Request) {

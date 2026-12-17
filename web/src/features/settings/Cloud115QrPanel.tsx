@@ -11,12 +11,15 @@ import {
   Loader2,
   QrCode,
   RefreshCw,
+  Save,
   Smartphone,
+  Sparkles,
   XCircle,
 } from 'lucide-react'
 import {
   Badge,
   Button,
+  Checkbox,
   Dialog,
   DialogBody,
   DialogContent,
@@ -27,6 +30,7 @@ import {
   Input,
   SegmentedControl,
   Select,
+  Textarea,
   cn,
   toast,
 } from '@/design-system'
@@ -69,6 +73,45 @@ export function normalizeCloud115CookieApp(raw?: string | null): Cloud115CookieA
   return null
 }
 
+/**
+ * 从 115 Cookie 文本中解析 UID 字段的设备标识（ssoent），自动推断终端槽位。
+ * A1 -> web；F1/F2/F3 -> android；I1/I2 -> tv；R2 -> alipaymini。
+ */
+export function inferCloud115CookieApp(raw?: string | null): Cloud115CookieApp | null {
+  let s = String(raw || '').trim()
+  while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    s = s.slice(1, -1).trim()
+  }
+  if (/^cookie\s*:/i.test(s)) {
+    s = s.replace(/^cookie\s*:/i, '').trim()
+  }
+  if (!s) return null
+
+  const parts = s.replace(/\r?\n/g, ';').split(';')
+  let uid = ''
+  for (const seg of parts) {
+    const idx = seg.indexOf('=')
+    if (idx < 0) continue
+    const key = seg.slice(0, idx).trim().toUpperCase()
+    if (key !== 'UID') continue
+    const val = seg
+      .slice(idx + 1)
+      .trim()
+      .replace(/^["']|["']$/g, '')
+    if (val) uid = val
+  }
+  if (!uid) return null
+
+  const tokens = uid.split('_')
+  if (tokens.length < 2) return null
+  const ssoent = tokens[1].trim().toUpperCase()
+  if (ssoent === 'A1') return 'web'
+  if (ssoent === 'F1' || ssoent === 'F2' || ssoent === 'F3') return 'android'
+  if (ssoent === 'I1' || ssoent === 'I2') return 'tv'
+  if (ssoent === 'R2') return 'alipaymini'
+  return null
+}
+
 function unwrapSettingPayload(res: unknown): any {
   if (!res || typeof res !== 'object') return null
   const obj = res as Record<string, any>
@@ -80,8 +123,10 @@ function unwrapSettingPayload(res: unknown): any {
 export function extractCloud115CredentialMeta(credsRaw: unknown, storagesRaw?: unknown): {
   appId: string
   cookieApps: Cloud115CookieApp[]
+  cookies: Partial<Record<Cloud115CookieApp, string>>
 } {
   const apps = new Set<Cloud115CookieApp>()
+  const cookies: Partial<Record<Cloud115CookieApp, string>> = {}
   let appId = ''
 
   const creds = credsRaw && typeof credsRaw === 'object' ? (credsRaw as Record<string, any>) : null
@@ -94,7 +139,13 @@ export function extractCloud115CredentialMeta(credsRaw: unknown, storagesRaw?: u
       for (const [k, v] of Object.entries(creds.cookies as Record<string, unknown>)) {
         if (typeof v === 'string' && v.trim()) {
           const norm = normalizeCloud115CookieApp(k)
-          if (norm) apps.add(norm)
+          if (norm) {
+            apps.add(norm)
+            const trimmed = v.trim()
+            if (!trimmed.includes('******')) {
+              cookies[norm] = trimmed
+            }
+          }
         }
       }
     }
@@ -114,12 +165,15 @@ export function extractCloud115CredentialMeta(credsRaw: unknown, storagesRaw?: u
       if (ck) {
         const norm = normalizeCloud115CookieApp(String((cfg as Record<string, any>).cookie_app || 'web')) || 'web'
         apps.add(norm)
+        if (!cookies[norm] && !ck.includes('******')) {
+          cookies[norm] = ck
+        }
       }
     }
   }
 
   const orderedApps = COOKIE_APP_ORDER.filter(a => apps.has(a))
-  return { appId, cookieApps: orderedApps }
+  return { appId, cookieApps: orderedApps, cookies }
 }
 
 function formatCountdown(totalSec: number): string {
@@ -156,12 +210,21 @@ export function Cloud115QrPanel({
 }) {
   const queryClient = useContext(QueryClientContext)
   const [mode, setMode] = useState<Cloud115QrMode>(defaultMode)
+  const [cookieSubMode, setCookieSubMode] = useState<'qr' | 'manual'>('qr')
   const [cookieApp, setCookieApp] = useState<Cloud115CookieApp>('web')
   const [customAppId, setCustomAppId] = useState('')
   const [loading, setLoading] = useState(false)
   const [session, setSession] = useState<AuthSessionState | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+
+  const [savedCookies, setSavedCookies] = useState<Partial<Record<Cloud115CookieApp, string>>>({})
+  const [manualCookieInput, setManualCookieInput] = useState('')
+  const [manualDirty, setManualDirty] = useState(false)
+  const [manualSkipVerify, setManualSkipVerify] = useState(false)
+  const [manualSaving, setManualSaving] = useState(false)
+  const [manualError, setManualError] = useState<string | null>(null)
+  const [manualSuccessTip, setManualSuccessTip] = useState<string | null>(null)
 
   const [fetchedStatus, setFetchedStatus] = useState<Cloud115ChannelStatusSnapshot | null>(null)
   const [optimisticPatch, setOptimisticPatch] = useState<{
@@ -174,6 +237,16 @@ export function Cloud115QrPanel({
   const popupRef = useRef<Window | null>(null)
   const mountedRef = useRef(true)
   const activeRunIdRef = useRef(0)
+  const manualDirtyRef = useRef(false)
+  const cookieAppRef = useRef<Cloud115CookieApp>('web')
+
+  useEffect(() => {
+    manualDirtyRef.current = manualDirty
+  }, [manualDirty])
+
+  useEffect(() => {
+    cookieAppRef.current = cookieApp
+  }, [cookieApp])
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current) {
@@ -197,7 +270,7 @@ export function Cloud115QrPanel({
     try {
       const [guardRes, credsRes] = await Promise.all([
         api.get<any>('cloud/guard').catch(() => null),
-        api.get<any>('system/setting/Cloud115Credentials').catch(() => null),
+        api.get<any>('system/setting/Cloud115Credentials?reveal=all').catch(() => null),
       ])
       if (!mountedRef.current) return
       const guardPayload =
@@ -212,6 +285,12 @@ export function Cloud115QrPanel({
           Boolean(guardPayload.account && typeof guardPayload.account === 'object'))
       const credsVal = unwrapSettingPayload(credsRes)
       const meta = extractCloud115CredentialMeta(credsVal)
+      if (Object.keys(meta.cookies).length > 0) {
+        setSavedCookies(meta.cookies)
+        if (!manualDirtyRef.current) {
+          setManualCookieInput(meta.cookies[cookieAppRef.current] || '')
+        }
+      }
       if (!isValidGuard && meta.cookieApps.length === 0 && !meta.appId) return
 
       setFetchedStatus({
@@ -570,6 +649,122 @@ export function Cloud115QrPanel({
     setLoading(false)
     setSession(null)
     setErrorMsg(null)
+    setManualError(null)
+  }
+
+  const switchCookieSubMode = (nextSubMode: 'qr' | 'manual') => {
+    setCookieSubMode(nextSubMode)
+    setManualError(null)
+    setManualSuccessTip(null)
+    if (nextSubMode === 'manual') {
+      stopPolling()
+      activeRunIdRef.current += 1
+      setLoading(false)
+      setSession(null)
+      setErrorMsg(null)
+      if (!manualDirtyRef.current) {
+        setManualCookieInput(savedCookies[cookieApp] || '')
+      }
+    }
+  }
+
+  const handleCookieAppChange = (nextApp: Cloud115CookieApp) => {
+    setCookieApp(nextApp)
+    setManualError(null)
+    setManualSuccessTip(null)
+    if (cookieSubMode === 'manual') {
+      const currentVal = manualCookieInput.trim()
+      if (!manualDirtyRef.current || !currentVal) {
+        setManualCookieInput(savedCookies[nextApp] || '')
+        setManualDirty(false)
+      }
+      return
+    }
+    if (session && session.mode === 'cookie') {
+      void startAuth('cookie', { app: nextApp })
+    }
+  }
+
+  const handleManualCookieChange = (nextVal: string) => {
+    const prevEmptyOrSaved = !manualDirtyRef.current || !manualCookieInput.trim()
+    setManualCookieInput(nextVal)
+    setManualError(null)
+    setManualSuccessTip(null)
+    const detected = inferCloud115CookieApp(nextVal)
+    if (prevEmptyOrSaved && detected && detected !== cookieApp) {
+      setCookieApp(detected)
+    }
+    setManualDirty(nextVal.trim() !== (savedCookies[detected && prevEmptyOrSaved ? detected : cookieApp] || '').trim())
+  }
+
+  const detectedCookieApp = useMemo(() => inferCloud115CookieApp(manualCookieInput), [manualCookieInput])
+  const currentSavedCookie = savedCookies[cookieApp] || ''
+
+  const handleCopySavedCookie = async () => {
+    if (!currentSavedCookie) return
+    const ok = await copyTextToClipboard(currentSavedCookie)
+    if (ok) {
+      toast.success(`已复制${COOKIE_APP_SHORT_LABELS[cookieApp]} Cookie，可直接粘贴至其他服务共用`)
+    } else {
+      toast.error('复制失败，请聚焦输入框手动全选复制')
+    }
+  }
+
+  const handleSaveManualCookie = async () => {
+    const trimmed = manualCookieInput.trim()
+    if (!trimmed) {
+      const msg = '请输入 115 Cookie（至少包含 UID、CID、SEID）'
+      setManualError(msg)
+      toast.error(msg)
+      return
+    }
+    setManualSaving(true)
+    setManualError(null)
+    setManualSuccessTip(null)
+    try {
+      const res: any = await api.post('cloud/auth/cookie/manual', {
+        app: cookieApp,
+        cookie: trimmed,
+        verify: !manualSkipVerify,
+      })
+      if (!mountedRef.current) return
+      if (res && typeof res === 'object' && res.success === false) {
+        const msg = String(res.message || '115 Cookie 保存失败')
+        setManualError(msg)
+        toast.error(msg)
+        return
+      }
+      const data = res?.data ?? {}
+      const savedApp = normalizeCloud115CookieApp(data.app) || cookieApp
+      const accountName = typeof data.account?.user_name === 'string' ? data.account.user_name.trim() : ''
+      const successTip =
+        String(res?.message || '').trim() ||
+        `115 ${COOKIE_APP_SHORT_LABELS[savedApp]} Cookie 已保存并热生效${accountName ? `（${accountName}）` : ''}`
+
+      setCookieApp(savedApp)
+      setManualDirty(false)
+      setManualError(null)
+      setManualSuccessTip(successTip)
+      setSavedCookies(prev => ({ ...prev, [savedApp]: trimmed }))
+      setOptimisticPatch(prev => ({
+        openAPI: prev.openAPI,
+        cookie: true,
+        addedApps: prev.addedApps.includes(savedApp) ? prev.addedApps : [...prev.addedApps, savedApp],
+      }))
+      toast.success(successTip)
+      invalidateAllCloudQueries()
+      void refreshChannelStatus()
+      onAuthorized?.({ mode: 'cookie', app: savedApp })
+    } catch (err) {
+      if (!mountedRef.current) return
+      const msg = err instanceof Error ? err.message : '保存 115 Cookie 失败'
+      setManualError(msg)
+      toast.error(msg)
+    } finally {
+      if (mountedRef.current) {
+        setManualSaving(false)
+      }
+    }
   }
 
   const copyAuthUrl = async (url: string) => {
@@ -710,7 +905,7 @@ export function Cloud115QrPanel({
               },
               {
                 value: 'cookie' as const,
-                label: 'Cookie 扫码',
+                label: 'Cookie 通道',
                 extra: effectiveStatus.hasCookie ? (
                   <span
                     className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
@@ -736,20 +931,28 @@ export function Cloud115QrPanel({
           />
 
           {mode === 'cookie' && (
-            <div className="w-[144px]">
-              <Select
-                aria-label="115 Cookie 终端类型"
-                value={cookieApp}
-                onValueChange={v => {
-                  const nextApp = v as Cloud115CookieApp
-                  setCookieApp(nextApp)
-                  if (session && session.mode === 'cookie') {
-                    void startAuth('cookie', { app: nextApp })
-                  }
-                }}
-                options={COOKIE_APP_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
+            <>
+              <div className="w-[144px]">
+                <Select
+                  aria-label="115 Cookie 终端类型"
+                  value={cookieApp}
+                  onValueChange={v => handleCookieAppChange(v as Cloud115CookieApp)}
+                  options={COOKIE_APP_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
+                />
+              </div>
+
+              <SegmentedControl
+                size="sm"
+                roleMode="tab"
+                ariaLabel="115 Cookie 配置方式"
+                value={cookieSubMode}
+                onValueChange={switchCookieSubMode}
+                options={[
+                  { value: 'qr' as const, label: '扫码登录' },
+                  { value: 'manual' as const, label: '手动填写' },
+                ]}
               />
-            </div>
+            </>
           )}
 
           {mode === 'pkce' && (
@@ -765,8 +968,8 @@ export function Cloud115QrPanel({
           )}
         </div>
 
-        {/* 仅在已生成会话时显示刷新按钮，未生成时主按钮聚焦在扫码框内避免视觉重复 */}
-        {session && (
+        {/* 仅在扫码模式下且已生成会话时显示刷新按钮，避免视觉重复 */}
+        {session && !(mode === 'cookie' && cookieSubMode === 'manual') && (
           <Button type="button" size="xs" variant="secondary" loading={loading} onClick={triggerStart}>
             <RefreshCw className="h-3 w-3" />
             {mode === 'oauth' ? '重新发起' : '刷新二维码'}
@@ -775,7 +978,101 @@ export function Cloud115QrPanel({
       </div>
 
       {/* 授权舞台：无框凹槽容器，固定最小高度避免模式切换抖动 */}
-      <div className="mp-well rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-4 min-h-[192px]">
+      {mode === 'cookie' && cookieSubMode === 'manual' ? (
+        <div className="mp-well rounded-xl p-3.5 space-y-2.5 min-h-[192px]">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">
+                手动填写 Cookie（{COOKIE_APP_SHORT_LABELS[cookieApp]}）
+              </span>
+              {currentSavedCookie && <Badge tone="ok">已保存</Badge>}
+            </div>
+
+            {currentSavedCookie && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleCopySavedCookie()}
+              >
+                <Copy className="h-3 w-3" /> 复制当前 Cookie
+              </Button>
+            )}
+          </div>
+
+          <Textarea
+            aria-label="115 Cookie 明文"
+            rows={3}
+            value={manualCookieInput}
+            onChange={e => handleManualCookieChange(e.target.value)}
+            placeholder="UID=...; CID=...; SEID=...; KID=..."
+            className="font-mono text-xs leading-5 min-h-[82px] resize-none mp-privacy"
+          />
+
+          {detectedCookieApp && (
+            <div className="flex items-center justify-between gap-2 flex-wrap text-[11.5px]">
+              <span className="inline-flex items-center gap-1.5 text-[var(--status-info)]">
+                <Sparkles className="h-3 w-3 shrink-0" />
+                {detectedCookieApp === cookieApp
+                  ? `已识别为${COOKIE_APP_SHORT_LABELS[detectedCookieApp]} Cookie`
+                  : `检测到${COOKIE_APP_SHORT_LABELS[detectedCookieApp]} Cookie，与当前槽位不同`}
+              </span>
+              {detectedCookieApp !== cookieApp && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setCookieApp(detectedCookieApp)}
+                >
+                  切换至{COOKIE_APP_SHORT_LABELS[detectedCookieApp]}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {manualError && (
+            <div className="flex items-start gap-1.5 text-[var(--status-err)] text-xs leading-5">
+              <XCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              <span>{manualError}</span>
+            </div>
+          )}
+
+          {manualSuccessTip && !manualError && (
+            <div className="flex items-start gap-1.5 text-[var(--status-ok)] text-xs leading-5">
+              <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              <span>{manualSuccessTip}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
+            <label className="inline-flex items-center gap-2 text-[11.5px] text-[var(--fg-secondary)] cursor-pointer select-none">
+              <Checkbox
+                aria-label="仅校验格式保存（跳过在线验活）"
+                checked={manualSkipVerify}
+                onCheckedChange={checked => setManualSkipVerify(checked === true)}
+              />
+              <span>仅校验格式保存（跳过在线验活）</span>
+            </label>
+
+            <Button
+              type="button"
+              size="xs"
+              variant="primary"
+              loading={manualSaving}
+              disabled={!manualCookieInput.trim()}
+              onClick={() => void handleSaveManualCookie()}
+            >
+              <Save className="h-3 w-3" />
+              {manualSkipVerify ? '保存 Cookie' : '校验并保存'}
+            </Button>
+          </div>
+
+          <p className="text-[11px] text-[var(--fg-muted)] leading-4">
+            支持直接粘贴浏览器或其他服务正在使用的同一份 Cookie（自动清洗冗余字段），避免多端重复登录互踢。
+          </p>
+        </div>
+      ) : (
+        <div className="mp-well rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-4 min-h-[192px]">
         {loading ? (
           <div
             className={cn(
@@ -907,7 +1204,8 @@ export function Cloud115QrPanel({
             </div>
           )}
         </div>
-      </div>
+        </div>
+      )}
     </div>
   )
 }

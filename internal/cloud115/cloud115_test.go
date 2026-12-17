@@ -110,7 +110,7 @@ func TestDualChannelAuthHotSwitchAndDirectLinkCache(t *testing.T) {
 				"code": 0,
 				"data": map[string]any{"access_token": "tok_refreshed", "refresh_token": "ref_2", "expires_in": 7200},
 			})
-		case "/api/1.0/tv/1.0/token":
+		case "/api/1.0/web/1.0/token":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"state": 1,
 				"data":  map[string]any{"uid": "tv_uid", "time": 2000, "sign": "tv_s", "qrcode": "qr://tv"},
