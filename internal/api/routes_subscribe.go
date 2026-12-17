@@ -576,6 +576,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 		}
 	}
 	if manualTotalEp != nil {
+		rec.ManualTotalEpisode = *manualTotalEp
 		if rec.Note == nil {
 			rec.Note = map[string]any{}
 		}
@@ -1447,11 +1448,23 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if present["manual_total_episode"] && rec.Note != nil {
+	if present["manual_total_episode"] {
+		merged.ManualTotalEpisode = rec.ManualTotalEpisode
 		if merged.Note == nil {
 			merged.Note = map[string]any{}
 		}
-		merged.Note["manual_total_episode"] = rec.Note["manual_total_episode"]
+		if merged.ManualTotalEpisode {
+			merged.Note["manual_total_episode"] = true
+		} else {
+			delete(merged.Note, "manual_total_episode")
+		}
+	}
+	// 编辑态显式清空总集数（total_episode: 0）且未同时锁定 manual_total_episode: true 时，恢复自动从 TMDB 追更
+	if present["total_episode"] && merged.TotalEpisode == 0 && !(present["manual_total_episode"] && merged.ManualTotalEpisode) {
+		merged.ManualTotalEpisode = false
+		if merged.Note != nil {
+			delete(merged.Note, "manual_total_episode")
+		}
 	}
 
 	mediaIdentityChanged := (present["type"] && merged.Type != existing.Type) ||
@@ -1540,8 +1553,11 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if mediaSwitched {
-		if !present["total_episode"] && merged.Note != nil {
-			delete(merged.Note, "manual_total_episode")
+		if !present["total_episode"] {
+			merged.ManualTotalEpisode = false
+			if merged.Note != nil {
+				delete(merged.Note, "manual_total_episode")
+			}
 		}
 		if s.deps.SubscribeChain != nil {
 			s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, true)

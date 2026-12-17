@@ -187,10 +187,24 @@ func (a *MetadataAggregatorAdapter) RecognizeMedia(ctx context.Context, parsed *
 }
 
 func (a *MetadataAggregatorAdapter) GetMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	return a.getMediaDetail(ctx, source, mediaID, mtype, false)
+}
+
+func (a *MetadataAggregatorAdapter) RefreshMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
 	if a.agg == nil {
 		return nil, nil
 	}
-	q := metadata.ScrapeQuery{MediaType: mtype, IncludeCalendar: true}
+	if strings.EqualFold(strings.TrimSpace(source), metadata.SourceTMDB) && !a.agg.HasTMDB() {
+		return nil, nil
+	}
+	return a.getMediaDetail(ctx, source, mediaID, mtype, true)
+}
+
+func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType, forceRefresh bool) (*domain.MediaInfo, error) {
+	if a.agg == nil {
+		return nil, nil
+	}
+	q := metadata.ScrapeQuery{MediaType: mtype, IncludeCalendar: true, ForceRefresh: forceRefresh}
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case metadata.SourceTMDB, "themoviedb", "tmdb_id":
 		q.TMDBID, _ = strconv.Atoi(mediaID)

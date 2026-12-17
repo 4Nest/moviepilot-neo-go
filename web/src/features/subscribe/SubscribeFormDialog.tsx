@@ -790,6 +790,7 @@ export function SubscribeFormDialog({
   const [keyword, setKeyword] = useState('')
   const [season, setSeason] = useState('1')
   const [totalEpisode, setTotalEpisode] = useState('')
+  const [totalEpisodeManualEdited, setTotalEpisodeManualEdited] = useState(false)
   const [startEpisode, setStartEpisode] = useState('')
   const [quality, setQuality] = useState('')
   const [resolution, setResolution] = useState('')
@@ -1068,6 +1069,7 @@ export function SubscribeFormDialog({
     setSubmitAttempted(false)
 
     if (defaultConfigMode) {
+      setTotalEpisodeManualEdited(false)
       setInitialSnapshot(null)
       return
     }
@@ -1121,6 +1123,7 @@ export function SubscribeFormDialog({
       setKeyword(initKeyword)
       setSeason(initSeason)
       setTotalEpisode(initTotalEp)
+      setTotalEpisodeManualEdited(false)
       setStartEpisode(initStartEp)
       setQuality(initQuality)
       setResolution(initResolution)
@@ -1208,6 +1211,7 @@ export function SubscribeFormDialog({
       setKeyword('')
       setSeason(initSeason)
       setTotalEpisode(initTotalEp)
+      setTotalEpisodeManualEdited(false)
       setStartEpisode('')
       setQuality('')
       setResolution('')
@@ -1289,6 +1293,7 @@ export function SubscribeFormDialog({
       setKeyword('')
       setSeason('1')
       setTotalEpisode('')
+      setTotalEpisodeManualEdited(false)
       setStartEpisode('')
       setQuality('')
       setResolution('')
@@ -1767,6 +1772,7 @@ export function SubscribeFormDialog({
     setManualType(mType)
     setSeason(String(initSeason))
     setTotalEpisode(resolveInitialTotalEpisode(item, initSeason))
+    setTotalEpisodeManualEdited(false)
     setBestVersion(mType === '电影')
     setBestVersionFull(false)
     if (mType !== '电影') {
@@ -1839,10 +1845,32 @@ export function SubscribeFormDialog({
       }
 
       const parsedTotalEp = Number(totalEpisode)
+      const isTotalEpCleared = mediaType !== '电影' && totalEpisode.trim() === ''
       const validTotalEp =
-        mediaType !== '电影' && totalEpisode.trim() !== '' && Number.isFinite(parsedTotalEp) && parsedTotalEp > 0
+        mediaType !== '电影' && !isTotalEpCleared && Number.isFinite(parsedTotalEp) && parsedTotalEp > 0
           ? Math.trunc(parsedTotalEp)
           : undefined
+      const wasManualTotalEp = Boolean(
+        subscribe &&
+          (subscribe.manual_total_episode === true ||
+            (subscribe.note &&
+              typeof subscribe.note === 'object' &&
+              (subscribe.note as Record<string, unknown>).manual_total_episode)),
+      )
+      // 仅当用户手动填写/修改了正整数总集数（或编辑态原本已手动锁定且未清空）时标记 manual_total_episode；
+      // 编辑态清空总集数时显式传 total_episode: 0 与 manual_total_episode: false 以恢复自动从 TMDB 追更。
+      let submitTotalEp: number | undefined = validTotalEp
+      let submitManualTotalEp: boolean | undefined = undefined
+      if (mediaType !== '电影') {
+        if (validTotalEp !== undefined) {
+          if (totalEpisodeManualEdited || (isEdit && wasManualTotalEp)) {
+            submitManualTotalEp = true
+          }
+        } else if (isEdit && isTotalEpCleared) {
+          submitTotalEp = 0
+          submitManualTotalEp = false
+        }
+      }
 
       const parsedStartEp = Number(startEpisode)
       const validStartEp =
@@ -1867,7 +1895,8 @@ export function SubscribeFormDialog({
         poster: subscribe?.poster || activeMedia?.poster_path || undefined,
         backdrop: subscribe?.backdrop || activeMedia?.backdrop_path || undefined,
         season: mediaType === '电影' ? undefined : Number(season) || 1,
-        total_episode: validTotalEp,
+        total_episode: submitTotalEp,
+        ...(submitManualTotalEp !== undefined ? { manual_total_episode: submitManualTotalEp } : {}),
         start_episode: validStartEp,
         quality: optionalString(quality),
         resolution: optionalString(resolution),
@@ -2414,6 +2443,7 @@ export function SubscribeFormDialog({
                           setManualType(next)
                           if (next === '电影') {
                             setTotalEpisode('')
+                            setTotalEpisodeManualEdited(false)
                             setStartEpisode('')
                           }
                         }}
@@ -2521,8 +2551,14 @@ export function SubscribeFormDialog({
                           min={1}
                           allowEmpty
                           value={totalEpisode}
-                          onValueChange={v => setTotalEpisode(String(v))}
-                          onEmpty={() => setTotalEpisode('')}
+                          onValueChange={v => {
+                            setTotalEpisode(String(v))
+                            setTotalEpisodeManualEdited(true)
+                          }}
+                          onEmpty={() => {
+                            setTotalEpisode('')
+                            setTotalEpisodeManualEdited(true)
+                          }}
                           placeholder="自动识别"
                         />
                       </div>

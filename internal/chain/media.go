@@ -44,6 +44,11 @@ type MetadataGateway interface {
 	Discover(ctx context.Context, provider string, category string, params map[string]string) ([]domain.MediaInfo, error)
 }
 
+// MediaDetailRefresher 为 MetadataGateway 的可选扩展接口，支持在订阅完结判定前绕过本地缓存强制刷新最新元数据。
+type MediaDetailRefresher interface {
+	RefreshMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error)
+}
+
 // MediaChain 编排影视识别、刮削、多剧集组检测与发现榜单聚合。
 type MediaChain struct {
 	recognizer  domain.MediaRecognizer
@@ -138,6 +143,26 @@ func (c *MediaChain) GetDetail(ctx context.Context, source, mediaID string, mtyp
 		return nil, nil
 	}
 	info, err := c.metadata.GetMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+	if err == nil && info != nil && info.Category == "" && c.categorizer != nil {
+		info.Category = c.categorizer(info)
+	}
+	return info, err
+}
+
+// RefreshDetail 绕过本地缓存强制拉取最新影视详情（供订阅完结/归档判定前核验最新季集数与连载状态）。
+func (c *MediaChain) RefreshDetail(ctx context.Context, source, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	if c.metadata == nil {
+		return nil, nil
+	}
+	var (
+		info *domain.MediaInfo
+		err  error
+	)
+	if refresher, ok := c.metadata.(MediaDetailRefresher); ok {
+		info, err = refresher.RefreshMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+	} else {
+		info, err = c.metadata.GetMediaDetail(ctx, strings.TrimSpace(source), strings.TrimSpace(mediaID), mtype)
+	}
 	if err == nil && info != nil && info.Category == "" && c.categorizer != nil {
 		info.Category = c.categorizer(info)
 	}

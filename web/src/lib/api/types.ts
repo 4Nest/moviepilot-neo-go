@@ -406,6 +406,7 @@ export interface SubscribeItem {
   vote?: number
   description?: string
   total_episode?: number | null
+  manual_total_episode?: boolean
   start_episode?: number | null
   lack_episode?: number
   completed_episode?: number

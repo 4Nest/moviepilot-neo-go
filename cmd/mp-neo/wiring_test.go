@@ -273,16 +273,17 @@ func TestJobTransferAutoOrganizeAndSubscribeBackfill(t *testing.T) {
 
 	// 创建一条包含 2 集缺集的剧集订阅（TMDBID=108545, Season=1, 缺集 [1, 2]）
 	subID, err := app.SubscribeRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
-		Name:            "Three Body",
-		Year:            "2024",
-		Type:            domain.MediaTypeTV,
-		TMDBID:          108545,
-		Season:          1,
-		TotalEpisode:    2,
-		StartEpisode:    1,
-		LackEpisode:     2,
-		State:           chain.SubscribeStateRunning,
-		MissingEpisodes: map[string][]int{"1": {1, 2}},
+		Name:               "Three Body",
+		Year:               "2024",
+		Type:               domain.MediaTypeTV,
+		TMDBID:             108545,
+		Season:             1,
+		TotalEpisode:       2,
+		ManualTotalEpisode: true,
+		StartEpisode:       1,
+		LackEpisode:        2,
+		State:              chain.SubscribeStateRunning,
+		MissingEpisodes:    map[string][]int{"1": {1, 2}},
 	})
 	if err != nil || subID <= 0 {
 		t.Fatalf("创建测试订阅失败: id=%d err=%v", subID, err)
