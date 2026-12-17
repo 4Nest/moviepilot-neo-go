@@ -122,6 +122,58 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(screen.getByText('暂未统计')).toBeInTheDocument()
   })
 
+  it('MediaStatisticWidget 展示完整集数、千分位本月增量、隐私模糊不裁切与 0 集显式展示', () => {
+    const { rerender } = render(
+      wrapQuery(
+        <MediaStatisticWidget
+          loading={false}
+          stat={{
+            movie_count: 1147,
+            tv_count: 2376,
+            episode_count: 42815,
+            user_count: 3,
+            movie_count_month: 0,
+            tv_count_month: 31,
+            episode_count_month: 1240,
+          }}
+        />,
+      ),
+    )
+
+    const epVal = screen.getByText('42,815')
+    expect(epVal.getAttribute('title')).toBe('42,815')
+    expect(epVal.className).toContain('truncate')
+    expect(screen.getByText('+31 本月')).toBeInTheDocument()
+    const epDelta = screen.getByText('+1,240 本月')
+    expect(epDelta.getAttribute('title')).toBe('+1,240 本月')
+    expect(epDelta.className).toContain('truncate')
+    expect(epDelta.className).toContain('mp-privacy')
+    expect(screen.queryByText('暂未统计')).toBeNull()
+
+    // 无本月增量的卡片（电影、用户）在窄容器下隐藏空占位行，避免图标与主数字垂直偏位
+    const movieVal = screen.getByText('1,147')
+    const movieSubline = movieVal.nextElementSibling as HTMLElement | null
+    expect(movieSubline?.className).toContain('hidden')
+    expect(movieSubline?.className).toContain('@[540px]:block')
+
+    // episode_count 为 0 时应显示数字 "0" 而非 "—" / "暂未统计"
+    rerender(
+      wrapQuery(
+        <MediaStatisticWidget
+          loading={false}
+          stat={{
+            movie_count: 10,
+            tv_count: 0,
+            episode_count: 0,
+            user_count: 1,
+          }}
+        />,
+      ),
+    )
+    expect(screen.queryByText('暂未统计')).toBeNull()
+    expect(screen.getAllByText('0').length).toBeGreaterThanOrEqual(2)
+  })
+
   it('RecentImportsWidget 标题消歧为「整理入库记录」，支持失败行原地展开错因与直达 /history，并补齐状态图标 aria-label', () => {
     render(
       wrapQuery(

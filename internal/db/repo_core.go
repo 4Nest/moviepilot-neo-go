@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -713,45 +714,247 @@ func mediaTypeSQLCondition(col string, mtype domain.MediaType) (string, []any) {
 	}
 }
 
-// GetMonthlyTransferStats 统计本月电影与电视剧整理数量（统一归一化中英文 type，兼容 "电影"/"movie"/"电视剧"/"tv"/"动漫" 等）。
+// parseTransferSeasonAndEpisodes 解析 transferhistory.seasons / episodes（支持 S01 / E05 / E01-E02 / E00-E02），返回季号与展开的正集号列表。
+func parseTransferSeasonAndEpisodes(seasonsRaw, episodesRaw string) (int, []int) {
+	season := 1
+	if sm := reTransferSeasonNum.FindStringSubmatch(seasonsRaw); len(sm) >= 2 {
+		if v, err := strconv.Atoi(sm[1]); err == nil && v >= 0 {
+			season = v
+		}
+	}
+	matches := reTransferEpisodeNum.FindAllStringSubmatch(episodesRaw, -1)
+	var eps []int
+	for _, em := range matches {
+		startEp, err1 := strconv.Atoi(em[1])
+		if err1 != nil || startEp < 0 {
+			continue
+		}
+		endEp := startEp
+		if len(em) >= 3 && em[2] != "" {
+			if v2, err2 := strconv.Atoi(em[2]); err2 == nil && v2 >= startEp && v2-startEp <= 500 {
+				endEp = v2
+			}
+		}
+		for ep := startEp; ep <= endEp; ep++ {
+			if ep > 0 {
+				eps = append(eps, ep)
+			}
+		}
+	}
+	return season, eps
+}
+
+func first4YearRunes(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	r := []rune(trimmed)
+	if len(r) > 4 {
+		return string(r[:4])
+	}
+	return trimmed
+}
+
+// GetMonthlyTransferStats 统计本月去重后的电影部数、更新/入库剧集部数与唯一剧集集数（统一归一化中英文 type，避免洗版重整重复叠加）。
 func (d *DB) GetMonthlyTransferStats(ctx context.Context) (MonthlyTransferStats, error) {
-	monthStart := time.Now().Format("2006-01") + "-01"
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
+	nextMonthStart := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
 	var stats MonthlyTransferStats
-	rows, err := d.Query(ctx,
-		`SELECT type, COUNT(*) FROM transferhistory WHERE status = ? AND date >= ? GROUP BY type`,
-		true, monthStart,
-	)
+	rows, err := d.Query(ctx, `
+		SELECT
+			COALESCE(type, ''),
+			COALESCE(title, ''),
+			COALESCE(year, ''),
+			COALESCE(CAST(tmdbid AS TEXT), ''),
+			COALESCE(seasons, ''),
+			COALESCE(episodes, ''),
+			COALESCE(dest, ''),
+			id
+		FROM transferhistory
+		WHERE status = ? AND date >= ? AND date < ?
+	`, true, monthStart, nextMonthStart)
 	if err != nil {
 		return stats, err
 	}
 	defer rows.Close()
+
+	movieSeen := make(map[string]struct{})
+	tvSeen := make(map[string]struct{})
+	epSeen := make(map[string]struct{})
+
 	for rows.Next() {
-		var mtype sql.NullString
-		var cnt int
-		if err := rows.Scan(&mtype, &cnt); err != nil {
+		var (
+			rawType, title, year, tmdbRaw, seasons, episodes, dest string
+			id                                                     int64
+		)
+		if err := rows.Scan(&rawType, &title, &year, &tmdbRaw, &seasons, &episodes, &dest, &id); err != nil {
 			return stats, err
 		}
-		switch normalizeTransferMediaType(mtype.String) {
-		case domain.MediaTypeMovie:
-			stats.MovieCount += cnt
-		case domain.MediaTypeTV:
-			stats.EpisodeCount += cnt
+		mtype := normalizeTransferMediaType(rawType)
+		if mtype != domain.MediaTypeMovie && mtype != domain.MediaTypeTV {
+			continue
+		}
+		tmdbID, _ := strconv.Atoi(strings.TrimSpace(tmdbRaw))
+		yr := first4YearRunes(year)
+		var mediaKey string
+		switch {
+		case tmdbID > 0:
+			mediaKey = "tmdb:" + strconv.Itoa(tmdbID)
+		case strings.TrimSpace(title) != "":
+			mediaKey = "title:" + strings.ToLower(strings.TrimSpace(title)) + ":" + yr
+		case strings.TrimSpace(dest) != "":
+			mediaKey = "dest:" + strings.ToLower(strings.TrimSpace(dest))
+		default:
+			mediaKey = "row:" + strconv.FormatInt(id, 10)
+		}
+
+		if mtype == domain.MediaTypeMovie {
+			movieSeen[mediaKey] = struct{}{}
+			continue
+		}
+
+		tvSeen[mediaKey] = struct{}{}
+		season, eps := parseTransferSeasonAndEpisodes(seasons, episodes)
+		if len(eps) > 0 {
+			for _, ep := range eps {
+				epSeen[fmt.Sprintf("%s#s%d#e%d", mediaKey, season, ep)] = struct{}{}
+			}
+		} else if cleanDest := strings.ToLower(strings.TrimSpace(dest)); cleanDest != "" {
+			epSeen["dest:"+cleanDest] = struct{}{}
+		} else {
+			epSeen["row:"+strconv.FormatInt(id, 10)] = struct{}{}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return stats, err
 	}
-	// 按不同剧集标题估算本月入库剧集部数（统一匹配中文与英文剧集/动漫类型别名）
-	tvCond, tvArgs := mediaTypeSQLCondition("type", domain.MediaTypeTV)
-	tvQueryArgs := make([]any, 0, 2+len(tvArgs))
-	tvQueryArgs = append(tvQueryArgs, true)
-	tvQueryArgs = append(tvQueryArgs, tvArgs...)
-	tvQueryArgs = append(tvQueryArgs, monthStart)
-	if err := d.QueryRow(ctx,
-		`SELECT COUNT(DISTINCT title) FROM transferhistory WHERE status = ? AND `+tvCond+` AND date >= ?`,
-		tvQueryArgs...,
-	).Scan(&stats.TVCount); err != nil {
+	stats.MovieCount = len(movieSeen)
+	stats.TVCount = len(tvSeen)
+	stats.EpisodeCount = len(epSeen)
+	return stats, nil
+}
+
+// MediaServerItemStats 汇总 mediaserveritem 去重后的电影数、剧集部数与唯一剧集总集数。
+type MediaServerItemStats struct {
+	MovieCount        int
+	TVCount           int
+	EpisodeCount      int
+	TVWithSeasonCount int
+	HasSeasonStats    bool
+}
+
+// CountMediaServerItemStats 单次扫描汇总 mediaserveritem 去重后的唯一电影、剧集与总集数（PG17 + SQLite 双兼容）。
+// 多台媒体服务器（如 Emby + Plex）同步相同剧集时，按唯一 media_key 合并其 seasoninfo 季集集合（(season<<32)|ep 打包为 uint64 去重），
+// 跳过无用排序与多层嵌套 map，显著降低大库下的内存分配与 GC 压力。
+func (d *DB) CountMediaServerItemStats(ctx context.Context) (MediaServerItemStats, error) {
+	var stats MediaServerItemStats
+	if d == nil {
+		return stats, nil
+	}
+	rows, err := d.Query(ctx, `
+		SELECT
+			id,
+			COALESCE(item_type, ''),
+			COALESCE(CAST(tmdbid AS TEXT), ''),
+			COALESCE(title, ''),
+			COALESCE(year, ''),
+			CASE
+				WHEN LOWER(TRIM(COALESCE(item_type, ''))) IN ('电视剧', 'tv', 'series', 'show', 'anime', '动漫')
+					THEN COALESCE(CAST(seasoninfo AS TEXT), '')
+				ELSE ''
+			END AS season_raw
+		FROM mediaserveritem
+		WHERE LOWER(TRIM(COALESCE(item_type, ''))) IN ('电影', 'movie', 'films', 'film', '电视剧', 'tv', 'series', 'show', 'anime', '动漫')
+	`)
+	if err != nil {
 		return stats, err
+	}
+	defer rows.Close()
+
+	movieSeen := make(map[string]struct{})
+	tvSeen := make(map[string]struct{})
+	tvEpSets := make(map[string]map[uint64]struct{})
+	rawSeasonMap := make(map[string][]int, 8)
+
+	for rows.Next() {
+		var (
+			id                                        int64
+			itemType, tmdbRaw, title, year, seasonRaw string
+		)
+		if err := rows.Scan(&id, &itemType, &tmdbRaw, &title, &year, &seasonRaw); err != nil {
+			return stats, err
+		}
+		mtype := normalizeTransferMediaType(itemType)
+		if mtype != domain.MediaTypeMovie && mtype != domain.MediaTypeTV {
+			continue
+		}
+		tmdbID, _ := strconv.Atoi(strings.TrimSpace(tmdbRaw))
+		var mediaKey string
+		switch {
+		case tmdbID > 0:
+			mediaKey = "tmdb:" + strconv.Itoa(tmdbID)
+		case strings.TrimSpace(title) != "":
+			mediaKey = "title:" + strings.ToLower(strings.TrimSpace(title)) + ":" + first4YearRunes(year)
+		default:
+			mediaKey = "row:" + strconv.FormatInt(id, 10)
+		}
+		if mtype == domain.MediaTypeMovie {
+			movieSeen[mediaKey] = struct{}{}
+			continue
+		}
+		tvSeen[mediaKey] = struct{}{}
+
+		trimmed := strings.TrimSpace(seasonRaw)
+		if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+			continue
+		}
+		clear(rawSeasonMap)
+		if err := json.Unmarshal([]byte(trimmed), &rawSeasonMap); err != nil || len(rawSeasonMap) == 0 {
+			continue
+		}
+
+		var totalHint int
+		for _, eps := range rawSeasonMap {
+			totalHint += len(eps)
+		}
+		if totalHint == 0 {
+			continue
+		}
+
+		epSet := tvEpSets[mediaKey]
+		for k, eps := range rawSeasonMap {
+			if len(eps) == 0 {
+				continue
+			}
+			s, perr := strconv.Atoi(strings.TrimSpace(k))
+			if perr != nil || s < 0 {
+				continue
+			}
+			seasonPrefix := uint64(s) << 32
+			for _, ep := range eps {
+				if ep <= 0 {
+					continue
+				}
+				if epSet == nil {
+					epSet = make(map[uint64]struct{}, totalHint)
+					tvEpSets[mediaKey] = epSet
+				}
+				epSet[seasonPrefix|uint64(uint32(ep))] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return stats, err
+	}
+
+	stats.MovieCount = len(movieSeen)
+	stats.TVCount = len(tvSeen)
+	stats.TVWithSeasonCount = len(tvEpSets)
+	stats.HasSeasonStats = stats.TVWithSeasonCount > 0
+	for _, epSet := range tvEpSets {
+		stats.EpisodeCount += len(epSet)
 	}
 	return stats, nil
 }

@@ -1633,6 +1633,9 @@ func (c *UgreenClient) listAllMediaServiceItems(ctx context.Context, libs []Libr
 		}
 	}
 	c.fillSeriesSeasonsConcurrent(ctx, all, seriesIndices, c.getMediaServiceSeriesEpisodes)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return all, nil
 }
 
@@ -1646,6 +1649,9 @@ func (c *UgreenClient) listAllInternalItems(ctx context.Context, libs []Library,
 			continue
 		}
 		if len(lib.Paths) == 0 {
+			if lib.ItemCount > 0 {
+				return nil, fmt.Errorf("绿联媒体库 %s 未解析到目录路径，跳过本次全量同步", firstNonEmptyString(lib.Name, lib.ID))
+			}
 			continue
 		}
 		rootPath := strings.TrimSpace(lib.Paths[0])
@@ -1683,6 +1689,9 @@ func (c *UgreenClient) listAllInternalItems(ctx context.Context, libs []Library,
 		}
 	}
 	c.fillSeriesSeasonsConcurrent(ctx, all, seriesIndices, c.getInternalSeriesEpisodes)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return all, nil
 }
 

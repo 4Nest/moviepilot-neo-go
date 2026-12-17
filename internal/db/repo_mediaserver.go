@@ -260,6 +260,9 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		}
 		key := srv + "\x00" + iid
 		if prevIdx, exists := idxByKey[key]; exists {
+			if len(it.SeasonInfo) == 0 && len(valid[prevIdx].SeasonInfo) > 0 {
+				it.SeasonInfo = valid[prevIdx].SeasonInfo
+			}
 			valid[prevIdx] = it
 		} else {
 			idxByKey[key] = len(valid)
@@ -279,7 +282,12 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR mediaserveritem.imdbid IS NOT excluded.imdbid
 		OR mediaserveritem.tvdbid IS NOT excluded.tvdbid
 		OR mediaserveritem.path IS NOT excluded.path
-		OR mediaserveritem.seasoninfo IS NOT excluded.seasoninfo`
+		OR (excluded.seasoninfo NOT IN ('', '{}') AND mediaserveritem.seasoninfo IS NOT excluded.seasoninfo)`
+	seasonUpdateExpr := `CASE
+			WHEN excluded.seasoninfo IN ('', '{}') AND COALESCE(mediaserveritem.seasoninfo, '') NOT IN ('', '{}', 'null')
+			THEN mediaserveritem.seasoninfo
+			ELSE excluded.seasoninfo
+		END`
 	if d.Dialect == DialectPostgres {
 		diffCond = `mediaserveritem.library IS DISTINCT FROM excluded.library
 		OR mediaserveritem.item_type IS DISTINCT FROM excluded.item_type
@@ -290,7 +298,12 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid
 		OR mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid
 		OR mediaserveritem.path IS DISTINCT FROM excluded.path
-		OR mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text`
+		OR (excluded.seasoninfo::text NOT IN ('', '{}') AND mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text)`
+		seasonUpdateExpr = `CASE
+			WHEN excluded.seasoninfo::text IN ('', '{}') AND COALESCE(mediaserveritem.seasoninfo::text, '') NOT IN ('', '{}', 'null')
+			THEN mediaserveritem.seasoninfo
+			ELSE excluded.seasoninfo
+		END`
 	}
 
 	const batchSize = 200
@@ -359,7 +372,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				imdbid = excluded.imdbid,
 				tvdbid = excluded.tvdbid,
 				path = excluded.path,
-				seasoninfo = excluded.seasoninfo,
+				seasoninfo = ` + seasonUpdateExpr + `,
 				lst_mod_date = excluded.lst_mod_date
 			WHERE ` + diffCond
 			if _, err := tx.Exec(ctx, q, args...); err != nil {
@@ -368,6 +381,186 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		}
 		return nil
 	})
+}
+
+// PruneMediaServerItemsForServer 在单台媒体服务器完成全量同步后，清理本地 mediaserveritem 中已从该服删除或移出同步库的陈旧条目。
+// 仅在调用方确认本次全量拉取成功且 keepItemIDs 非空时执行，先读差集再分批删除，无变更时零写入。
+func (d *DB) PruneMediaServerItemsForServer(ctx context.Context, serverName string, keepItemIDs []string) (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	srv := strings.TrimSpace(serverName)
+	if srv == "" || len(keepItemIDs) == 0 {
+		return 0, nil
+	}
+	keepSet := make(map[string]struct{}, len(keepItemIDs))
+	for _, id := range keepItemIDs {
+		if clean := strings.TrimSpace(id); clean != "" {
+			keepSet[clean] = struct{}{}
+		}
+	}
+	if len(keepSet) == 0 {
+		return 0, nil
+	}
+
+	rows, err := d.Query(ctx, `SELECT COALESCE(item_id, '') FROM mediaserveritem WHERE server = ?`, srv)
+	if err != nil {
+		return 0, err
+	}
+	staleSeen := make(map[string]struct{})
+	var stale []string
+	hasEmptyID := false
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if id == "" {
+			hasEmptyID = true
+			continue
+		}
+		if _, ok := keepSet[id]; !ok {
+			if _, dup := staleSeen[id]; !dup {
+				staleSeen[id] = struct{}{}
+				stale = append(stale, id)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(stale) == 0 && !hasEmptyID {
+		return 0, nil
+	}
+
+	var deleted int64
+	const batchSize = 200
+	err = d.WithTx(ctx, func(tx *Tx) error {
+		if hasEmptyID {
+			res, err := tx.Exec(ctx, `DELETE FROM mediaserveritem WHERE server = ? AND (item_id IS NULL OR item_id = '')`, srv)
+			if err != nil {
+				return err
+			}
+			if n, nerr := res.RowsAffected(); nerr == nil {
+				deleted += n
+			}
+		}
+		for start := 0; start < len(stale); start += batchSize {
+			end := start + batchSize
+			if end > len(stale) {
+				end = len(stale)
+			}
+			chunk := stale[start:end]
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, srv)
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			res, err := tx.Exec(
+				ctx,
+				`DELETE FROM mediaserveritem WHERE server = ? AND item_id IN (`+strings.Join(placeholders, ",")+`)`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			if n, nerr := res.RowsAffected(); nerr == nil {
+				deleted += n
+			}
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+// PruneRemovedMediaServers 清理本地 mediaserveritem 中已停用、删除、改名或带前后空白的旧媒体服务器残留孤儿条目。
+func (d *DB) PruneRemovedMediaServers(ctx context.Context, activeServers []string) (int64, error) {
+	if d == nil || len(activeServers) == 0 {
+		return 0, nil
+	}
+	activeSet := make(map[string]struct{}, len(activeServers))
+	for _, s := range activeServers {
+		if clean := strings.TrimSpace(s); clean != "" {
+			activeSet[clean] = struct{}{}
+		}
+	}
+	if len(activeSet) == 0 {
+		return 0, nil
+	}
+
+	rows, err := d.Query(ctx, `SELECT DISTINCT COALESCE(server, '') FROM mediaserveritem`)
+	if err != nil {
+		return 0, err
+	}
+	var removed []string
+	hasEmptyServer := false
+	for rows.Next() {
+		var srv string
+		if err := rows.Scan(&srv); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if srv == "" {
+			hasEmptyServer = true
+			continue
+		}
+		// 严格按精确匹配检查：UpsertMediaServerItems 恒写入 TrimSpace 后的 server 名，带空白的历史脏行也一并清理。
+		if _, ok := activeSet[srv]; !ok {
+			removed = append(removed, srv)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(removed) == 0 && !hasEmptyServer {
+		return 0, nil
+	}
+
+	var deleted int64
+	err = d.WithTx(ctx, func(tx *Tx) error {
+		if hasEmptyServer {
+			res, err := tx.Exec(ctx, `DELETE FROM mediaserveritem WHERE server IS NULL OR server = ''`)
+			if err != nil {
+				return err
+			}
+			if n, nerr := res.RowsAffected(); nerr == nil {
+				deleted += n
+			}
+		}
+		for _, srv := range removed {
+			res, err := tx.Exec(ctx, `DELETE FROM mediaserveritem WHERE server = ?`, srv)
+			if err != nil {
+				return err
+			}
+			if n, nerr := res.RowsAffected(); nerr == nil {
+				deleted += n
+			}
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+// ClearMediaServerItems 仅在用户显式删除或停用全部媒体服务器配置时清空本地 mediaserveritem 快照。
+func (d *DB) ClearMediaServerItems(ctx context.Context) (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	res, err := d.Exec(ctx, `DELETE FROM mediaserveritem`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 func parseSeasonInfoJSON(raw string) map[int][]int {

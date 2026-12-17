@@ -213,6 +213,23 @@ func (c *EmbyJellyfinClient) TestConnection(ctx context.Context) error {
 	return err
 }
 
+// GetStatistic 通过 Emby/Jellyfin 标准轻量接口 GET /Items/Counts 拉取电影、剧集与总集数统计。
+func (c *EmbyJellyfinClient) GetStatistic(ctx context.Context) (Statistic, error) {
+	var raw struct {
+		MovieCount   int `json:"MovieCount"`
+		SeriesCount  int `json:"SeriesCount"`
+		EpisodeCount int `json:"EpisodeCount"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, "/Items/Counts", nil, nil, &raw); err != nil {
+		return Statistic{}, err
+	}
+	return Statistic{
+		MovieCount:   raw.MovieCount,
+		TVCount:      raw.SeriesCount,
+		EpisodeCount: raw.EpisodeCount,
+	}, nil
+}
+
 // ListUsers 获取媒体服全部用户列表（供 L0 MediaServerReader 与 EmbyUserManager 插件联动）。
 func (c *EmbyJellyfinClient) ListUsers(ctx context.Context) ([]domain.MediaServerUser, error) {
 	var rawUsers []struct {

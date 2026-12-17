@@ -9,11 +9,13 @@ import (
 	"runtime/metrics"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 )
 
 var (
@@ -65,6 +67,171 @@ func (s *Server) registerDashboardRoutes() {
 	s.mux.HandleFunc("GET /api/v1/dashboard/network2", s.RequireAPITokenQuery(s.handleDashboardNetwork))
 }
 
+const (
+	dashStatCacheTTL         = 15 * time.Second
+	dashMSLiveSuccessTTL     = 2 * time.Minute
+	dashMSLiveFailureBackoff = 30 * time.Second
+	dashMSLiveTimeout        = 1500 * time.Millisecond
+)
+
+type dashboardStatHTTPError struct {
+	status  int
+	message string
+}
+
+func (e *dashboardStatHTTPError) Error() string {
+	return e.message
+}
+
+// InvalidateDashboardStatCache 供媒体库全量快照同步完成后主动失效仪表盘统计短缓存与媒体服实时元数据缓存。
+func (s *Server) InvalidateDashboardStatCache() int {
+	return s.invalidateDashboardStatCache()
+}
+
+func (s *Server) invalidateDashboardStatCache() int {
+	if s == nil {
+		return 0
+	}
+	// 先清理二级媒体服缓存再清主缓存、最后 Forget singleflight，防止失效间隙中并发请求将旧 dashMS* 写回新 dashStatData。
+	removed := 0
+	s.dashMSCacheMu.Lock()
+	if s.dashMSHasResult {
+		removed++
+	}
+	s.dashMSGen++
+	s.dashMSUsers = 0
+	s.dashMSStat = mediaserver.Statistic{}
+	s.dashMSHasStat = false
+	s.dashMSStatFetched = false
+	s.dashMSHasResult = false
+	s.dashMSExpiry = time.Time{}
+	s.dashMSCacheMu.Unlock()
+
+	s.dashStatMu.Lock()
+	if s.dashStatData != nil {
+		removed++
+	}
+	s.dashStatGen++
+	s.dashStatData = nil
+	s.dashStatExpiry = time.Time{}
+	s.dashStatMu.Unlock()
+
+	s.dashStatGroup.Forget("stat")
+	return removed
+}
+
+func (s *Server) fetchAndStoreDashboardLiveMediaServer(ctx context.Context, needLiveCounts bool, expectedGen uint64) (mediaserver.Statistic, bool, int) {
+	msCtx, cancel := context.WithTimeout(ctx, dashMSLiveTimeout)
+	defer cancel()
+
+	var (
+		liveStat mediaserver.Statistic
+		hasLive  bool
+		msUsers  int
+		wg       sync.WaitGroup
+	)
+	if needLiveCounts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			liveStat, hasLive = s.deps.MediaServer.GetStatistics(msCtx)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		msUsers = s.deps.MediaServer.CountUsers(msCtx)
+	}()
+	wg.Wait()
+
+	now := time.Now()
+	s.dashMSCacheMu.Lock()
+	defer s.dashMSCacheMu.Unlock()
+	if s.dashMSGen != expectedGen {
+		return liveStat, hasLive, msUsers
+	}
+
+	if msUsers > 0 {
+		s.dashMSUsers = msUsers
+	}
+	if needLiveCounts {
+		if hasLive {
+			s.dashMSStat = liveStat
+			s.dashMSHasStat = true
+			s.dashMSStatFetched = true
+		}
+	} else {
+		// 本地库已完备不再需要实时 /Items/Counts 兜底时，释放旧实时快照，防止后续误覆盖本地统计。
+		s.dashMSStat = mediaserver.Statistic{}
+		s.dashMSHasStat = false
+		s.dashMSStatFetched = false
+	}
+
+	s.dashMSHasResult = true
+	gotFresh := msUsers > 0
+	if needLiveCounts {
+		gotFresh = hasLive
+	}
+	if gotFresh {
+		s.dashMSExpiry = now.Add(dashMSLiveSuccessTTL)
+	} else {
+		s.dashMSExpiry = now.Add(dashMSLiveFailureBackoff)
+	}
+	if !needLiveCounts {
+		return mediaserver.Statistic{}, false, s.dashMSUsers
+	}
+	return s.dashMSStat, s.dashMSHasStat, s.dashMSUsers
+}
+
+func (s *Server) resolveDashboardLiveMediaServer(ctx context.Context, needLiveCounts bool) (mediaserver.Statistic, bool, int) {
+	if s == nil || s.deps.MediaServer == nil || len(s.deps.MediaServer.ListClients()) == 0 {
+		return mediaserver.Statistic{}, false, 0
+	}
+
+	now := time.Now()
+	s.dashMSCacheMu.RLock()
+	gen := s.dashMSGen
+	hasResult := s.dashMSHasResult
+	statReady := !needLiveCounts || s.dashMSStatFetched
+	fresh := hasResult && statReady && now.Before(s.dashMSExpiry)
+	cachedStat := s.dashMSStat
+	cachedHasStat := s.dashMSHasStat
+	cachedUsers := s.dashMSUsers
+	s.dashMSCacheMu.RUnlock()
+
+	if fresh {
+		if !needLiveCounts {
+			return mediaserver.Statistic{}, false, cachedUsers
+		}
+		return cachedStat, cachedHasStat, cachedUsers
+	}
+
+	// 已有缓存且满足本次字段需求时采用 Stale-While-Revalidate：0ms 立即返回旧值，后台单协程异步刷新，杜绝离线/慢服阻塞首屏。
+	if hasResult && statReady {
+		s.dashMSCacheMu.Lock()
+		if !s.dashMSRefreshing && s.dashMSGen == gen {
+			s.dashMSRefreshing = true
+			refreshGen := gen
+			go func() {
+				defer func() {
+					s.dashMSCacheMu.Lock()
+					s.dashMSRefreshing = false
+					s.dashMSCacheMu.Unlock()
+				}()
+				_, _, _ = s.fetchAndStoreDashboardLiveMediaServer(context.Background(), needLiveCounts, refreshGen)
+			}()
+		}
+		s.dashMSCacheMu.Unlock()
+		if !needLiveCounts {
+			return mediaserver.Statistic{}, false, cachedUsers
+		}
+		return cachedStat, cachedHasStat, cachedUsers
+	}
+
+	// 冷启动或首次需要补拉 /Items/Counts 时同步执行一次（受 1.5s 超时与外层 singleflight 并发合流保护）。
+	return s.fetchAndStoreDashboardLiveMediaServer(ctx, needLiveCounts, gen)
+}
+
 func (s *Server) handleDashboardStatistic(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	s.dashStatMu.RLock()
@@ -76,52 +243,103 @@ func (s *Server) handleDashboardStatistic(w http.ResponseWriter, r *http.Request
 	}
 	s.dashStatMu.RUnlock()
 
-	ctx := r.Context()
 	if s.deps.DB == nil {
 		writeJSON(w, http.StatusServiceUnavailable, APIResponse{Success: false, Message: "数据库未初始化"})
 		return
 	}
-	// BUG-260: 严格检查三项数据库统计查询错误，任一失败返回 HTTP 500（success=false）且绝不写入 15 秒零值缓存。
-	movies, tvs, err := s.deps.DB.CountMediaServerItems(ctx)
-	if err != nil {
-		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘媒体库统计失败", "error", err.Error())
+
+	// 通过 singleflight 合并并发穿透请求，并使用独立有界上下文避免单个客户端断连取消影响其他合流请求。
+	val, err, _ := s.dashStatGroup.Do("stat", func() (any, error) {
+		nowInner := time.Now()
+		s.dashStatMu.RLock()
+		startGen := s.dashStatGen
+		if s.dashStatData != nil && nowInner.Before(s.dashStatExpiry) {
+			cached := s.dashStatData
+			s.dashStatMu.RUnlock()
+			return cached, nil
 		}
-		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询媒体库统计失败"})
-		return
-	}
-	userCount, err := s.deps.DB.CountUsers(ctx)
-	if err != nil {
-		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘用户统计失败", "error", err.Error())
+		s.dashStatMu.RUnlock()
+
+		queryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// BUG-260: 严格检查三项数据库统计查询错误，任一失败返回 HTTP 500（success=false）且绝不写入 15 秒零值缓存。
+		dbStats, err := s.deps.DB.CountMediaServerItemStats(queryCtx)
+		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(queryCtx, "查询仪表盘媒体库统计失败", "error", err.Error())
+			}
+			return nil, &dashboardStatHTTPError{status: http.StatusInternalServerError, message: "查询媒体库统计失败"}
 		}
-		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询用户统计失败"})
-		return
-	}
-	monthly, err := s.deps.DB.GetMonthlyTransferStats(ctx)
-	if err != nil {
-		if s.deps.Logs != nil {
-			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "查询仪表盘本月整理统计失败", "error", err.Error())
+		userCount, err := s.deps.DB.CountUsers(queryCtx)
+		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(queryCtx, "查询仪表盘用户统计失败", "error", err.Error())
+			}
+			return nil, &dashboardStatHTTPError{status: http.StatusInternalServerError, message: "查询用户统计失败"}
 		}
-		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "查询本月整理统计失败"})
+		monthly, err := s.deps.DB.GetMonthlyTransferStats(queryCtx)
+		if err != nil {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(queryCtx, "查询仪表盘本月整理统计失败", "error", err.Error())
+			}
+			return nil, &dashboardStatHTTPError{status: http.StatusInternalServerError, message: "查询本月整理统计失败"}
+		}
+
+		movies := dbStats.MovieCount
+		tvs := dbStats.TVCount
+		var episodeCount any
+		if dbStats.HasSeasonStats {
+			episodeCount = dbStats.EpisodeCount
+		} else if tvs == 0 {
+			episodeCount = 0
+		}
+
+		needLiveCounts := (movies == 0 && tvs == 0) ||
+			(tvs > 0 && (!dbStats.HasSeasonStats || dbStats.TVWithSeasonCount*2 < tvs))
+		liveStat, hasLive, msUsers := s.resolveDashboardLiveMediaServer(queryCtx, needLiveCounts)
+		if needLiveCounts && hasLive {
+			if movies == 0 && tvs == 0 {
+				movies = liveStat.MovieCount
+				tvs = liveStat.TVCount
+				episodeCount = liveStat.EpisodeCount
+			} else if tvs > 0 && (!dbStats.HasSeasonStats || liveStat.EpisodeCount > dbStats.EpisodeCount) {
+				episodeCount = liveStat.EpisodeCount
+			}
+		}
+		if msUsers > 0 {
+			userCount = int64(msUsers)
+		}
+
+		payload := map[string]any{
+			"movie_count":         movies,
+			"tv_count":            tvs,
+			"episode_count":       episodeCount,
+			"user_count":          userCount,
+			"movie_count_month":   monthly.MovieCount,
+			"tv_count_month":      monthly.TVCount,
+			"episode_count_month": monthly.EpisodeCount,
+		}
+		s.dashStatMu.Lock()
+		if s.dashStatGen == startGen {
+			s.dashStatData = payload
+			s.dashStatExpiry = time.Now().Add(dashStatCacheTTL)
+		}
+		s.dashStatMu.Unlock()
+		return payload, nil
+	})
+	if err != nil {
+		status := http.StatusInternalServerError
+		msg := err.Error()
+		if he, ok := err.(*dashboardStatHTTPError); ok {
+			status = he.status
+			msg = he.message
+		}
+		writeJSON(w, status, APIResponse{Success: false, Message: msg})
 		return
 	}
 
-	payload := map[string]any{
-		"movie_count":         movies,
-		"tv_count":            tvs,
-		"episode_count":       nil,
-		"user_count":          userCount,
-		"movie_count_month":   monthly.MovieCount,
-		"tv_count_month":      monthly.TVCount,
-		"episode_count_month": monthly.EpisodeCount,
-	}
-	s.dashStatMu.Lock()
-	s.dashStatData = payload
-	s.dashStatExpiry = now.Add(15 * time.Second)
-	s.dashStatMu.Unlock()
-
-	writeJSON(w, http.StatusOK, payload)
+	writeJSON(w, http.StatusOK, val)
 }
 
 func (s *Server) resolveLocalStorageUsagePath() string {
