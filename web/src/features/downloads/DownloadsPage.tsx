@@ -454,6 +454,27 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
   )
 }
 
+const DOWNLOAD_DELETE_FILES_PREF_KEY = 'mp-neo-download-delete-files'
+
+function readDeleteFilesPreference(): boolean {
+  try {
+    const saved = window.localStorage.getItem(DOWNLOAD_DELETE_FILES_PREF_KEY)
+    if (saved === '0' || saved === 'false') return false
+    if (saved === '1' || saved === 'true') return true
+  } catch {
+    // 忽略无痕模式或受限存储读取异常
+  }
+  return true
+}
+
+function saveDeleteFilesPreference(next: boolean): void {
+  try {
+    window.localStorage.setItem(DOWNLOAD_DELETE_FILES_PREF_KEY, next ? '1' : '0')
+  } catch {
+    // 忽略受限存储写入异常
+  }
+}
+
 export default function DownloadsPage() {
   const queryClient = useQueryClient()
   const privacyMode = useUIStore(s => s.privacyMode)
@@ -467,9 +488,9 @@ export default function DownloadsPage() {
   const [optimisticRemoved, setOptimisticRemoved] = useState<Record<string, number>>({})
   const [mutationVersion, setMutationVersion] = useState(0)
 
-  // 删除确认弹窗
+  // 删除确认弹窗（默认勾选「同时删除本地已下载文件」，并记忆用户最近一次勾选偏好）
   const [deleteTarget, setDeleteTarget] = useState<ExtendedDownloadingTask | null>(null)
-  const [deleteFiles, setDeleteFiles] = useState(false)
+  const [deleteFiles, setDeleteFiles] = useState<boolean>(() => readDeleteFilesPreference())
   const [deleteHistoryTarget, setDeleteHistoryTarget] = useState<DownloadHistoryItem | null>(null)
 
   // 添加种子弹窗（复用升级后的 AddDownloadDialog）
@@ -588,7 +609,6 @@ export default function DownloadsPage() {
         setMutationVersion(nextVer)
         setOptimisticRemoved(prev => ({ ...prev, [vars.hash]: Date.now() }))
         setDeleteTarget(null)
-        setDeleteFiles(false)
         toast.success('已删除下载任务')
       } else {
         toast.success(vars.action === 'stop' ? '已暂停下载任务' : '已恢复下载任务')
@@ -1045,7 +1065,7 @@ export default function DownloadsPage() {
                   })
                 }
                 onRequestDelete={t => {
-                  setDeleteFiles(false)
+                  setDeleteFiles(readDeleteFilesPreference())
                   setDeleteTarget(t)
                 }}
               />
@@ -1112,7 +1132,11 @@ export default function DownloadsPage() {
               <Checkbox
                 checked={deleteFiles}
                 disabled={deletePending}
-                onCheckedChange={v => setDeleteFiles(Boolean(v))}
+                onCheckedChange={v => {
+                  const next = Boolean(v)
+                  setDeleteFiles(next)
+                  saveDeleteFilesPreference(next)
+                }}
               />
               <span>同时删除本地已下载文件</span>
             </label>
