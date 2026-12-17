@@ -278,9 +278,9 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR mediaserveritem.title IS NOT excluded.title
 		OR mediaserveritem.original_title IS NOT excluded.original_title
 		OR mediaserveritem.year IS NOT excluded.year
-		OR mediaserveritem.tmdbid IS NOT excluded.tmdbid
-		OR mediaserveritem.imdbid IS NOT excluded.imdbid
-		OR mediaserveritem.tvdbid IS NOT excluded.tvdbid
+		OR (excluded.tmdbid IS NOT NULL AND mediaserveritem.tmdbid IS NOT excluded.tmdbid)
+		OR (COALESCE(excluded.imdbid, '') != '' AND mediaserveritem.imdbid IS NOT excluded.imdbid)
+		OR (COALESCE(excluded.tvdbid, '') != '' AND mediaserveritem.tvdbid IS NOT excluded.tvdbid)
 		OR mediaserveritem.path IS NOT excluded.path
 		OR (excluded.seasoninfo NOT IN ('', '{}') AND mediaserveritem.seasoninfo IS NOT excluded.seasoninfo)`
 	seasonUpdateExpr := `CASE
@@ -294,9 +294,9 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR mediaserveritem.title IS DISTINCT FROM excluded.title
 		OR mediaserveritem.original_title IS DISTINCT FROM excluded.original_title
 		OR mediaserveritem.year IS DISTINCT FROM excluded.year
-		OR mediaserveritem.tmdbid IS DISTINCT FROM excluded.tmdbid
-		OR mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid
-		OR mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid
+		OR (excluded.tmdbid IS NOT NULL AND mediaserveritem.tmdbid IS DISTINCT FROM excluded.tmdbid)
+		OR (COALESCE(excluded.imdbid, '') != '' AND mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid)
+		OR (COALESCE(excluded.tvdbid, '') != '' AND mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid)
 		OR mediaserveritem.path IS DISTINCT FROM excluded.path
 		OR (excluded.seasoninfo::text NOT IN ('', '{}') AND mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text)`
 		seasonUpdateExpr = `CASE
@@ -368,9 +368,9 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				title = excluded.title,
 				original_title = excluded.original_title,
 				year = excluded.year,
-				tmdbid = excluded.tmdbid,
-				imdbid = excluded.imdbid,
-				tvdbid = excluded.tvdbid,
+				tmdbid = COALESCE(excluded.tmdbid, mediaserveritem.tmdbid),
+				imdbid = COALESCE(NULLIF(excluded.imdbid, ''), mediaserveritem.imdbid),
+				tvdbid = COALESCE(NULLIF(excluded.tvdbid, ''), mediaserveritem.tvdbid),
 				path = excluded.path,
 				seasoninfo = ` + seasonUpdateExpr + `,
 				lst_mod_date = excluded.lst_mod_date
@@ -476,7 +476,10 @@ func (d *DB) PruneMediaServerItemsForServer(ctx context.Context, serverName stri
 		}
 		return nil
 	})
-	return deleted, err
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 // PruneRemovedMediaServers 清理本地 mediaserveritem 中已停用、删除、改名或带前后空白的旧媒体服务器残留孤儿条目。
@@ -547,7 +550,10 @@ func (d *DB) PruneRemovedMediaServers(ctx context.Context, activeServers []strin
 		}
 		return nil
 	})
-	return deleted, err
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 // ClearMediaServerItems 仅在用户显式删除或停用全部媒体服务器配置时清空本地 mediaserveritem 快照。

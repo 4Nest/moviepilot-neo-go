@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -905,5 +907,186 @@ func TestRTorrentPartialWantedCompletedAndStartOpens(t *testing.T) {
 	}
 	if len(startSeq) != 2 || startSeq[0] != "d.open" || startSeq[1] != "d.start" {
 		t.Fatalf("StartTorrents 应先 d.open 再 d.start，实际=%v", startSeq)
+	}
+}
+
+func TestQBittorrentIncrementalMaindataRidAndNonBlockingConcurrency(t *testing.T) {
+	ctx := context.Background()
+	var seenRids []string
+	var ridMu sync.Mutex
+	maindataEntered := make(chan struct{}, 1)
+	releaseMaindata := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMaindata) }) }
+	t.Cleanup(release)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/transfer/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{"dl_info_speed": 100, "up_info_speed": 200})
+		case "/api/v2/sync/maindata":
+			rid := r.URL.Query().Get("rid")
+			ridMu.Lock()
+			seenRids = append(seenRids, rid)
+			ridMu.Unlock()
+			if rid == "0" {
+				select {
+				case maindataEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseMaindata:
+				case <-r.Context().Done():
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"rid":          42,
+					"full_update":  true,
+					"server_state": map[string]any{"free_space_on_disk": int64(999_000)},
+				})
+				return
+			}
+			// 增量同步未返回 free_space_on_disk，表示磁盘空间无变化
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rid":          43,
+				"server_state": map[string]any{},
+			})
+		case "/api/v2/torrents/info":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "Demo", "size": 100, "progress": 1, "state": "uploading"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	qb, err := NewQBittorrentClient(InstanceConfig{Name: "Main", Type: TypeQBittorrent, Host: srv.URL, Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动缓慢的 GetTransferStats（阻塞在 sync/maindata?rid=0），验证并发 ListTorrents 不被客户端锁阻塞
+	statsDone := make(chan *TransferStats, 1)
+	go func() {
+		st, _ := qb.GetTransferStats(ctx)
+		statsDone <- st
+	}()
+	select {
+	case <-maindataEntered:
+	case st := <-statsDone:
+		t.Fatalf("GetTransferStats 未进入 sync/maindata 即提前返回: %+v", st)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("等待 GetTransferStats 进入 sync/maindata 超时")
+	}
+
+	listCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	items, err := qb.ListTorrents(listCtx, ListFilter{})
+	if err != nil || len(items) != 1 {
+		release()
+		t.Fatalf("sync/maindata 在途时 ListTorrents 不应被阻塞: items=%d err=%v", len(items), err)
+	}
+	release()
+
+	st1 := <-statsDone
+	if st1 == nil || !st1.HasFreeSpace || st1.FreeSpace != 999_000 {
+		t.Fatalf("首次 GetTransferStats 异常: %+v", st1)
+	}
+
+	// 模拟 TTL 过期后触发增量同步，应发送 rid=42 且在增量响应省略 free_space_on_disk 时沿用已知剩余空间并推进 rid=43
+	qb.stateMu.Lock()
+	qb.freeSpaceCachedAt = time.Now().Add(-time.Minute)
+	qb.stateMu.Unlock()
+
+	st2, err := qb.GetTransferStats(ctx)
+	if err != nil || !st2.HasFreeSpace || st2.FreeSpace != 999_000 {
+		t.Fatalf("增量同步后应保留已知 free_space_on_disk: st=%+v err=%v", st2, err)
+	}
+
+	ridMu.Lock()
+	defer ridMu.Unlock()
+	if len(seenRids) != 2 || seenRids[0] != "0" || seenRids[1] != "42" {
+		t.Fatalf("期望 sync/maindata 依次使用 rid=0 与增量 rid=42，实际=%v", seenRids)
+	}
+	qb.stateMu.RLock()
+	gotRid := qb.maindataRid
+	qb.stateMu.RUnlock()
+	if gotRid != 43 {
+		t.Fatalf("期望推进 maindataRid=43，实际=%d", gotRid)
+	}
+}
+
+func TestQBittorrentConcurrent403ReloginCoalescesByEpoch(t *testing.T) {
+	ctx := context.Background()
+	var loginHits atomic.Int32
+	var forceExpire atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			n := loginHits.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: fmt.Sprintf("sid-%d", n), Path: "/"})
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			c, _ := r.Cookie("SID")
+			if forceExpire.Load() && (c == nil || c.Value == "sid-1") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "ReloginDemo", "size": 100, "progress": 1, "state": "uploading"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	qb, err := NewQBittorrentClient(InstanceConfig{
+		Name:     "Main",
+		Type:     TypeQBittorrent,
+		Host:     srv.URL,
+		Username: "admin",
+		Password: "secret",
+		Enabled:  true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 初次登录取得 sid-1
+	if _, err := qb.ListTorrents(ctx, ListFilter{}); err != nil {
+		t.Fatalf("首次 ListTorrents 失败: %v", err)
+	}
+	if loginHits.Load() != 1 {
+		t.Fatalf("期望首次登录次数=1，实际=%d", loginHits.Load())
+	}
+
+	// 模拟服务端使 sid-1 过期，6 路并发同时收到 403 -> loginEpoch 合流为仅再登录 1 次（总计 2 次）
+	forceExpire.Store(true)
+	const workers = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items, lerr := qb.ListTorrents(ctx, ListFilter{})
+			if lerr != nil {
+				errCh <- lerr
+				return
+			}
+			if len(items) != 1 {
+				errCh <- fmt.Errorf("expected 1 torrent, got %d", len(items))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("并发 403 重登后请求失败: %v", err)
+	}
+	if got := loginHits.Load(); got != 2 {
+		t.Fatalf("期望 6 路并发 403 按 loginEpoch 合流仅触发 1 次重登（总登录=2），实际=%d", got)
 	}
 }

@@ -36,18 +36,28 @@ type QBittorrentClient struct {
 	cfg     InstanceConfig
 	baseURL string
 
-	mu                sync.Mutex
-	client            *http.Client
-	transport         http.RoundTripper
-	loggedIn          bool
+	// sessionMu 仅保护 CookieJar 会话初始化与登录/重登协调，绝不在普通 HTTP 业务往返期间持有。
+	sessionMu  sync.Mutex
+	client     *http.Client
+	transport  http.RoundTripper
+	loggedIn   bool
+	loginEpoch uint64
+
+	// stateMu 仅保护内存中的短期缓存与 API 风格探测结果（微秒级临界区，永不跨网络持锁）。
+	stateMu           sync.RWMutex
 	freeSpaceCached   int64
 	freeSpaceKnown    bool
 	freeSpaceCachedAt time.Time
+	maindataRid       int64
+	maindataEpoch     uint64
 	tagsCached        []string
 	tagsKnown         bool
 	tagsCachedAt      time.Time
 	startStyle        qbControlStyle
 	stopStyle         qbControlStyle
+
+	// freeSpaceMu 仅合并并发的 /api/v2/sync/maindata 增量探针，保证 rid 单调推进且不阻塞其它接口。
+	freeSpaceMu sync.Mutex
 }
 
 // NewQBittorrentClient 构造 qBittorrent 驱动实例。
@@ -76,6 +86,7 @@ func (q *QBittorrentClient) Type() string { return TypeQBittorrent }
 type qbResponse struct {
 	statusCode int
 	body       []byte
+	epoch      uint64
 }
 
 func (r qbResponse) text() string {
@@ -101,11 +112,14 @@ func (q *QBittorrentClient) hasCredentials() bool {
 	return strings.TrimSpace(q.cfg.Username) != "" || strings.TrimSpace(q.cfg.Password) != ""
 }
 
-func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogin bool) (*http.Client, error) {
+func (q *QBittorrentClient) ensureSession(ctx context.Context, failedEpoch uint64) (*http.Client, uint64, error) {
+	q.sessionMu.Lock()
+	defer q.sessionMu.Unlock()
+
 	if q.client == nil {
 		jar, err := cookiejar.New(nil)
 		if err != nil {
-			return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("初始化 CookieJar 失败: %v", err)}
+			return nil, 0, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("初始化 CookieJar 失败: %v", err)}
 		}
 		q.client = &http.Client{
 			Jar:       jar,
@@ -117,15 +131,21 @@ func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogi
 	// API Key 认证模式（qBittorrent 5.x 原生 Authorization: Bearer）：绝不调用 /api/v2/auth/login，避免 403 时误触发 IP 封禁
 	if q.useAPIKey() {
 		q.loggedIn = true
-		return q.client, nil
+		if q.loginEpoch == 0 {
+			q.loginEpoch = 1
+		}
+		return q.client, q.loginEpoch, nil
 	}
 	// 未配置账密时（如本地白名单免认证）直接放行
 	if !q.hasCredentials() {
 		q.loggedIn = true
-		return q.client, nil
+		if q.loginEpoch == 0 {
+			q.loginEpoch = 1
+		}
+		return q.client, q.loginEpoch, nil
 	}
-	if q.loggedIn && !forceLogin {
-		return q.client, nil
+	if q.loggedIn && (failedEpoch == 0 || q.loginEpoch != failedEpoch) {
+		return q.client, q.loginEpoch, nil
 	}
 
 	form := url.Values{}
@@ -134,14 +154,15 @@ func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogi
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.baseURL+"/api/v2/auth/login", strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, &DriverError{Driver: TypeQBittorrent, Message: "构造登录请求失败"}
+		return nil, 0, &DriverError{Driver: TypeQBittorrent, Message: "构造登录请求失败"}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Referer", q.baseURL+"/")
 
 	resp, err := q.client.Do(req)
 	if err != nil {
-		return nil, &DriverError{Driver: TypeQBittorrent, Message: "qBittorrent 连接失败"}
+		q.loggedIn = false
+		return nil, 0, &DriverError{Driver: TypeQBittorrent, Message: "qBittorrent 连接失败"}
 	}
 	defer resp.Body.Close()
 
@@ -153,14 +174,19 @@ func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogi
 		if detail == "" {
 			detail = strconv.Itoa(resp.StatusCode)
 		}
-		return nil, &DriverError{
+		return nil, 0, &DriverError{
 			Driver:     TypeQBittorrent,
 			Message:    "qBittorrent 登录失败: " + detail,
 			StatusCode: resp.StatusCode,
 		}
 	}
 	q.loggedIn = true
-	return q.client, nil
+	q.loginEpoch++
+	q.stateMu.Lock()
+	q.maindataRid = 0
+	q.maindataEpoch = q.loginEpoch
+	q.stateMu.Unlock()
+	return q.client, q.loginEpoch, nil
 }
 
 func (q *QBittorrentClient) requestUnlocked(
@@ -171,8 +197,9 @@ func (q *QBittorrentClient) requestUnlocked(
 	bodyBytes []byte,
 ) (qbResponse, error) {
 	didRelogin := false
+	var failedEpoch uint64
 	for {
-		client, err := q.ensureSessionUnlocked(ctx, didRelogin)
+		client, epoch, err := q.ensureSession(ctx, failedEpoch)
 		if err != nil {
 			return qbResponse{}, err
 		}
@@ -221,7 +248,15 @@ func (q *QBittorrentClient) requestUnlocked(
 
 		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized) && !didRelogin && !q.useAPIKey() && q.hasCredentials() {
 			didRelogin = true
-			q.loggedIn = false
+			failedEpoch = epoch
+			if reqPath == "/api/v2/sync/maindata" && len(queryParams) > 0 {
+				cloned := make(url.Values, len(queryParams))
+				for k, v := range queryParams {
+					cloned[k] = append([]string(nil), v...)
+				}
+				cloned.Set("rid", "0")
+				queryParams = cloned
+			}
 			continue
 		}
 		if resp.StatusCode >= 400 {
@@ -231,7 +266,7 @@ func (q *QBittorrentClient) requestUnlocked(
 				StatusCode: resp.StatusCode,
 			}
 		}
-		return qbResponse{statusCode: resp.StatusCode, body: rawBody}, nil
+		return qbResponse{statusCode: resp.StatusCode, body: rawBody, epoch: epoch}, nil
 	}
 }
 
@@ -311,9 +346,6 @@ func (q *QBittorrentClient) requestWithFallbackUnlocked(ctx context.Context, att
 
 // Ping 返回 qBittorrent 版本号。
 func (q *QBittorrentClient) Ping(ctx context.Context) (string, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/app/version", nil, "", nil)
 	if err != nil {
 		return "", err
@@ -446,15 +478,22 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 }
 
 func (q *QBittorrentClient) invalidateTagsCacheUnlocked() {
+	q.stateMu.Lock()
 	q.tagsCached = nil
 	q.tagsKnown = false
 	q.tagsCachedAt = time.Time{}
+	q.stateMu.Unlock()
 }
 
 func (q *QBittorrentClient) fetchServerTagsUnlocked(ctx context.Context) ([]string, bool) {
+	q.stateMu.RLock()
 	if q.tagsKnown && time.Since(q.tagsCachedAt) < qbTagsCacheTTL {
-		return q.tagsCached, true
+		cached := q.tagsCached
+		q.stateMu.RUnlock()
+		return cached, true
 	}
+	q.stateMu.RUnlock()
+
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/tags", nil, "", nil)
 	if err != nil {
 		return nil, false
@@ -463,9 +502,11 @@ func (q *QBittorrentClient) fetchServerTagsUnlocked(ctx context.Context) ([]stri
 	if err := json.Unmarshal(resp.body, &tags); err != nil {
 		return nil, false
 	}
+	q.stateMu.Lock()
 	q.tagsCached = tags
 	q.tagsKnown = true
 	q.tagsCachedAt = time.Now()
+	q.stateMu.Unlock()
 	return tags, true
 }
 
@@ -551,9 +592,7 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 
 // ListTorrents 查询种子列表并按状态、哈希、标签做本地精确过滤。
 func (q *QBittorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([]TorrentItem, error) {
-	q.mu.Lock()
 	rows, err := q.fetchRawTorrentsUnlocked(ctx, filter)
-	q.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -695,19 +734,16 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 		return nil, &DriverError{Driver: TypeQBittorrent, Message: "封装 multipart 请求体失败"}
 	}
 
-	q.mu.Lock()
 	resp, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/add", nil, mw.FormDataContentType(), bodyBuf.Bytes())
 	if err != nil {
 		// qBittorrent 5.x 对已存在于队列中的种子可能直接返回 HTTP 409 Conflict
 		var dErr *DriverError
 		if errors.As(err, &dErr) && dErr.StatusCode == http.StatusConflict && expectedHash != "" && q.torrentExistsUnlocked(ctx, expectedHash) {
-			q.mu.Unlock()
 			return &AddResult{
 				Hash:          NormalizeHash(expectedHash),
 				AlreadyExists: true,
 			}, nil
 		}
-		q.mu.Unlock()
 		return nil, err
 	}
 
@@ -733,7 +769,6 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 	if accepted {
 		q.invalidateTagsCacheUnlocked()
 	}
-	q.mu.Unlock()
 
 	if !accepted {
 		detail := resp.text()
@@ -761,10 +796,8 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 				return nil, ctx.Err()
 			}
 		}
-		q.mu.Lock()
 		form := url.Values{"hashes": {addedHash}, "value": {"true"}}
 		_, serr := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/setSuperSeeding", nil, "application/x-www-form-urlencoded", []byte(form.Encode()))
-		q.mu.Unlock()
 		if serr != nil {
 			return nil, serr
 		}
@@ -869,11 +902,14 @@ func (q *QBittorrentClient) StartTorrents(ctx context.Context, hashes []string) 
 		{method: http.MethodGet, path: "/command/resume", params: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
 		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hash": {pipe}}, style: qbControlStyleLegacy},
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, q.startStyle))
+	q.stateMu.RLock()
+	preferred := q.startStyle
+	q.stateMu.RUnlock()
+	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, preferred))
 	if err == nil && style != qbControlStyleUnknown {
+		q.stateMu.Lock()
 		q.startStyle = style
+		q.stateMu.Unlock()
 	}
 	return err
 }
@@ -896,11 +932,14 @@ func (q *QBittorrentClient) StopTorrents(ctx context.Context, hashes []string) e
 		{method: http.MethodGet, path: "/command/pause", params: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
 		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hash": {pipe}}, style: qbControlStyleLegacy},
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, q.stopStyle))
+	q.stateMu.RLock()
+	preferred := q.stopStyle
+	q.stateMu.RUnlock()
+	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, preferred))
 	if err == nil && style != qbControlStyleUnknown {
+		q.stateMu.Lock()
 		q.stopStyle = style
+		q.stateMu.Unlock()
 	}
 	return err
 }
@@ -911,9 +950,6 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 	if len(clean) == 0 {
 		return &DeleteResult{}, nil
 	}
-
-	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	var cleanupDirs []string
 	if deleteFiles && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
@@ -963,9 +999,6 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 	}
 	normTags := NormalizeTags(tags)
 	pipe := strings.Join(clean, "|")
-
-	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	if !appendMode {
 		// 先查出现有标签再删除不需要的旧标签，避免 qB addTags 仅追加的问题（BUG-238：读旧标签失败必须返回错误，严禁跳过删旧）
@@ -1022,9 +1055,6 @@ func (q *QBittorrentClient) SetTorrentCategory(ctx context.Context, hashes []str
 	pipe := strings.Join(clean, "|")
 	form := url.Values{"hashes": {pipe}, "category": {cat}}
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/setCategory", nil, "application/x-www-form-urlencoded", []byte(form.Encode()))
 	if err != nil && cat != "" {
 		var dErr *DriverError
@@ -1040,9 +1070,6 @@ func (q *QBittorrentClient) SetTorrentCategory(ctx context.Context, hashes []str
 
 // SetSpeedLimit 设置 qBittorrent 全局下载/上传限速（KB/s 转为 B/s）。
 func (q *QBittorrentClient) SetSpeedLimit(ctx context.Context, limit SpeedLimit) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if limit.DownloadKBps != nil {
 		val := max(int64(0), *limit.DownloadKBps) * 1024
 		form := url.Values{"limit": {strconv.FormatInt(val, 10)}}
@@ -1061,12 +1088,9 @@ func (q *QBittorrentClient) SetSpeedLimit(ctx context.Context, limit SpeedLimit)
 }
 
 // GetTransferStats 获取 qBittorrent 全局传输速率、累计流量与磁盘剩余空间。
-// 注：qBittorrent 的 /api/v2/transfer/info 不包含 free_space_on_disk，因此附加带 15s 缓存的
-// /api/v2/sync/maindata?rid=0 探测 server_state.free_space_on_disk，失败时静默降级为未知。
+// 注：qBittorrent 的 /api/v2/transfer/info 不包含 free_space_on_disk，因此附加带 30s 缓存与增量 rid 的
+// /api/v2/sync/maindata 探测 server_state.free_space_on_disk（首次 rid=0，后续增量 rid 仅拉取变更差量），失败时静默降级。
 func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStats, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/transfer/info", nil, "", nil)
 	if err != nil {
 		return nil, err
@@ -1082,7 +1106,7 @@ func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStat
 		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析传输状态失败: %v", err)}
 	}
 
-	freeSpace, hasFreeSpace := q.fetchFreeSpaceUnlocked(ctx)
+	freeSpace, hasFreeSpace := q.fetchFreeSpace(ctx)
 	return &TransferStats{
 		DownloadSpeed:    raw.DlInfoSpeed,
 		UploadSpeed:      raw.UpInfoSpeed,
@@ -1094,34 +1118,107 @@ func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStat
 	}, nil
 }
 
-const qbFreeSpaceCacheTTL = 15 * time.Second
+const qbFreeSpaceCacheTTL = 30 * time.Second
 
-func (q *QBittorrentClient) fetchFreeSpaceUnlocked(ctx context.Context) (int64, bool) {
+func (q *QBittorrentClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
+	q.stateMu.RLock()
 	if q.freeSpaceKnown && time.Since(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
-		return q.freeSpaceCached, true
+		v := q.freeSpaceCached
+		q.stateMu.RUnlock()
+		return v, true
 	}
-	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {"0"}}, "", nil)
+	q.stateMu.RUnlock()
+
+	q.freeSpaceMu.Lock()
+	defer q.freeSpaceMu.Unlock()
+
+	// 二次检查，合并并发 GetTransferStats 的探针请求
+	q.stateMu.RLock()
+	if q.freeSpaceKnown && time.Since(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
+		v := q.freeSpaceCached
+		q.stateMu.RUnlock()
+		return v, true
+	}
+	curRid := q.maindataRid
+	prevSpace := q.freeSpaceCached
+	prevKnown := q.freeSpaceKnown
+	q.stateMu.RUnlock()
+
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {strconv.FormatInt(curRid, 10)}}, "", nil)
 	if err != nil {
-		if q.freeSpaceKnown {
-			return q.freeSpaceCached, true
+		if curRid > 0 {
+			q.stateMu.Lock()
+			q.maindataRid = 0
+			q.stateMu.Unlock()
+		}
+		if prevKnown {
+			return prevSpace, true
 		}
 		return 0, false
 	}
 	var md struct {
+		Rid         int64 `json:"rid"`
+		FullUpdate  bool  `json:"full_update"`
 		ServerState struct {
 			FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
 		} `json:"server_state"`
 	}
-	if err := json.Unmarshal(resp.body, &md); err != nil || md.ServerState.FreeSpaceOnDisk == nil || *md.ServerState.FreeSpaceOnDisk < 0 {
-		if q.freeSpaceKnown {
-			return q.freeSpaceCached, true
+	if err := json.Unmarshal(resp.body, &md); err != nil {
+		if curRid > 0 {
+			q.stateMu.Lock()
+			q.maindataRid = 0
+			q.stateMu.Unlock()
+		}
+		if prevKnown {
+			return prevSpace, true
 		}
 		return 0, false
 	}
-	q.freeSpaceCached = *md.ServerState.FreeSpaceOnDisk
-	q.freeSpaceKnown = true
-	q.freeSpaceCachedAt = time.Now()
-	return q.freeSpaceCached, true
+
+	now := time.Now()
+	if md.ServerState.FreeSpaceOnDisk != nil && *md.ServerState.FreeSpaceOnDisk >= 0 {
+		val := *md.ServerState.FreeSpaceOnDisk
+		q.stateMu.Lock()
+		q.freeSpaceCached = val
+		q.freeSpaceKnown = true
+		q.freeSpaceCachedAt = now
+		if md.Rid > 0 && (q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch) {
+			q.maindataRid = md.Rid
+			q.maindataEpoch = resp.epoch
+		}
+		q.stateMu.Unlock()
+		return val, true
+	}
+	// 仅在非 full_update 且增量响应省略 free_space_on_disk（而非返回 -1 不可用）时沿用已知剩余空间并推进 rid
+	if curRid > 0 && prevKnown && md.Rid > 0 && !md.FullUpdate && md.ServerState.FreeSpaceOnDisk == nil {
+		q.stateMu.Lock()
+		if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
+			q.maindataRid = md.Rid
+			q.maindataEpoch = resp.epoch
+		}
+		q.freeSpaceCachedAt = now
+		q.stateMu.Unlock()
+		return prevSpace, true
+	}
+	// full_update 缺字段或 free_space_on_disk=-1 时仍推进 rid 并设置短退避，防止下轮反复触发全量 multi-MB dump
+	q.stateMu.Lock()
+	if q.maindataEpoch == 0 || q.maindataEpoch == resp.epoch {
+		if md.Rid > 0 {
+			q.maindataRid = md.Rid
+			q.maindataEpoch = resp.epoch
+		} else {
+			q.maindataRid = 0
+		}
+	}
+	if prevKnown {
+		// 保留旧缓存并退避 10s 再重试，避免每次 GetTransferStats 都打满全量同步
+		q.freeSpaceCachedAt = now.Add(-qbFreeSpaceCacheTTL + 10*time.Second)
+	}
+	q.stateMu.Unlock()
+	if prevKnown {
+		return prevSpace, true
+	}
+	return 0, false
 }
 
 // GetTorrentFiles 获取单个种子的文件列表。
@@ -1130,8 +1227,6 @@ func (q *QBittorrentClient) GetTorrentFiles(ctx context.Context, hash string) ([
 	if nh == "" {
 		return nil, &DriverError{Driver: TypeQBittorrent, Message: "缺少种子 hash"}
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/files", url.Values{"hash": {nh}}, "", nil)
 	if err != nil {
@@ -1171,8 +1266,6 @@ func (q *QBittorrentClient) SetWantedFiles(ctx context.Context, hash string, wan
 	if nh == "" {
 		return &DriverError{Driver: TypeQBittorrent, Message: "缺少种子 hash"}
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	if len(unwantedIDs) > 0 {
 		form := url.Values{"hash": {nh}, "id": {joinIntIDs(unwantedIDs, "|")}, "priority": {"0"}}
@@ -1204,8 +1297,6 @@ func (q *QBittorrentClient) Reannounce(ctx context.Context, hashes []string) err
 		{method: http.MethodPost, path: "/command/reannounce", form: url.Values{"hashes": {csv}}},
 		{method: http.MethodGet, path: "/command/reannounce", params: url.Values{"hashes": {pipe}}},
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	_, _, err := q.requestWithFallbackUnlocked(ctx, attempts)
 	return err
 }
@@ -1230,11 +1321,9 @@ func (q *QBittorrentClient) FetchTrackerMessages(ctx context.Context, hashes []s
 		if ctx.Err() != nil {
 			break
 		}
-		q.mu.Lock()
 		params := url.Values{}
 		params.Set("hash", h)
 		resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/trackers", params, "", nil)
-		q.mu.Unlock()
 		if err != nil {
 			continue
 		}

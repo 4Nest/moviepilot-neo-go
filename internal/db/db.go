@@ -317,10 +317,11 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 				_ = writeDB.Close()
 				return nil, fmt.Errorf("打开 SQLite 读连接池失败: %w", err)
 			}
-			readers := max(4, runtime.NumCPU())
+			readers := min(max(4, runtime.NumCPU()), 8)
 			readDB.SetMaxOpenConns(readers)
-			readDB.SetMaxIdleConns(readers)
+			readDB.SetMaxIdleConns(min(readers, 2))
 			readDB.SetConnMaxLifetime(0)
+			readDB.SetConnMaxIdleTime(2 * time.Minute)
 		}
 
 		d := &DB{
@@ -373,6 +374,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		}
 		pool.SetMaxOpenConns(maxOpen)
 		pool.SetMaxIdleConns(poolSize)
+		pool.SetConnMaxIdleTime(5 * time.Minute)
 		if cfg.PoolRecycleSec > 0 {
 			pool.SetConnMaxLifetime(time.Duration(cfg.PoolRecycleSec) * time.Second)
 		} else {
@@ -405,17 +407,16 @@ func buildSQLiteDSN(path string, readOnly bool, walEnable bool) string {
 	}
 	pragmas := []string{
 		"_pragma=busy_timeout(30000)",
-		"_pragma=synchronous(NORMAL)",
 		"_pragma=cache_size(-16000)",
 		"_pragma=temp_store(MEMORY)",
-	}
-	if walEnable {
-		pragmas = append([]string{"_pragma=journal_mode(WAL)"}, pragmas...)
 	}
 	if readOnly {
 		pragmas = append(pragmas, "_pragma=query_only(1)")
 	} else {
-		pragmas = append(pragmas, "_pragma=foreign_keys(1)", "_txlock=immediate")
+		pragmas = append(pragmas, "_pragma=synchronous(NORMAL)", "_pragma=foreign_keys(1)", "_txlock=immediate")
+		if walEnable {
+			pragmas = append([]string{"_pragma=journal_mode(WAL)"}, pragmas...)
+		}
 	}
 	return "file:" + filepath.ToSlash(path) + "?" + strings.Join(pragmas, "&")
 }
