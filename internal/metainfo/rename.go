@@ -79,7 +79,7 @@ var (
 		"title": {}, "en_title": {}, "original_title": {}, "title_year": {},
 		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
 		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
-		"audioCodec": {}, "edition": {}, "wordRewrittenName": {},
+		"audioCodec": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},
 	}
 	strictPathRenameFields = map[string]struct{}{
 		"variant": {}, "customization": {}, "part": {},

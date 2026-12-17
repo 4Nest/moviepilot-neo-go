@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1655,6 +1657,15 @@ func (s *Server) handleResetPlugin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
+func isPluginHTMLAssetPath(relPath string) bool {
+	switch strings.ToLower(path.Ext(strings.TrimSpace(relPath))) {
+	case ".html", ".htm", ".xhtml", ".shtml":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 	seg1 := strings.TrimSpace(r.PathValue("seg1"))
 	seg2 := strings.TrimSpace(r.PathValue("seg2"))
@@ -1665,6 +1676,26 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 			if s.deps.PluginManager == nil {
 				writeDetailError(rw, http.StatusNotFound, "插件资产不可用")
 				return
+			}
+			// 对 GET 请求的 HTML 面板入口透明签发插件作用域短时资产令牌并 302 重定向到 /api/v1/plugin/assets-signed/{token}/{id}/{rest}，
+			// 使无 allow-same-origin 沙箱 iframe 内的相对子资源（.mjs/.js/.css/字体/图片）自动继承该令牌前缀而无需依赖 Cookie。
+			if req.Method == http.MethodGet && isPluginHTMLAssetPath(rest) {
+				if token, err := s.deps.PluginManager.SignAssetToken(seg2, 0); err == nil {
+					rw.Header().Set("Cache-Control", "private, no-store")
+					rawSegs := strings.Split(strings.TrimLeft(rest, "/"), "/")
+					escapedSegs := make([]string, 0, len(rawSegs))
+					for _, seg := range rawSegs {
+						if seg != "" {
+							escapedSegs = append(escapedSegs, url.PathEscape(seg))
+						}
+					}
+					target := "/api/v1/plugin/assets-signed/" + url.PathEscape(token) + "/" + url.PathEscape(seg2) + "/" + strings.Join(escapedSegs, "/")
+					if req.URL.RawQuery != "" {
+						target += "?" + req.URL.RawQuery
+					}
+					http.Redirect(rw, req, target, http.StatusFound)
+					return
+				}
 			}
 			s.deps.PluginManager.ServeAsset(rw, req, seg2, rest)
 		}

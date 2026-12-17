@@ -400,12 +400,49 @@ export interface PluginMountContext {
 ```
 
 - **不含 `allow-same-origin`**：iframe 处于独立 opaque origin，无法访问主站 `localStorage`、Cookie 或父页面 DOM。
+- **同插件静态子资源自动签名通行**：宿主在加载 `.html` 入口时透明签发插件作用域短时资产令牌，重定向至 `/api/v1/plugin/assets-signed/{token}/{id}/...` 并附带 `Access-Control-Allow-Origin: *` 与 `Cross-Origin-Resource-Policy: cross-origin`（不含 `Access-Control-Allow-Credentials`）。HTML 内相对引用的 `./assets/*.mjs`、`./style.css`、字体与图片均自动继承 `{token}`，无需修改构建产物源码。
+- **官方 Bridge 客户端 SDK**：宿主在 `/api/v1/plugin/bridge.js` 提供零构建依赖的客户端脚本（同源源码与 TS 类型定义见 `docs/plugin-sdk/bridge.js` 与 `docs/plugin-sdk/bridge.d.ts`）。引入后会自动发送 `ready`、挂载 `ResizeObserver` 持续上报 `resize`（消除加载超时遮罩），并暴露 `window.mpPluginBridge`（`fetch` / `signUrl` / `toast` / `navigate` / `getTheme` / `openLogModal` / `onThemeChange`）。
 - **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道）：
   - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'openLogModal', payload }`
   - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`
   - iframe -> 宿主就绪/高度：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready' }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height }`
   - 宿主 -> iframe 主题推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light' }`
   - 文件上传：`fetch` payload 支持 `headers: { 'Content-Type': 'multipart/form-data; boundary=...' }` + `body: '<base64>'` + `bodyEncoding: 'base64'`，由宿主还原二进制 `ArrayBuffer` 代发至 `/api/v1/plugin/proxy/<id>/...`，返回 `{ status, statusText, ok, headers, body, bodyEncoding: 'text' | 'base64' }`。
+
+最小可用社区插件 `ui/panel.html` 示例（约 30 行）：
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="/api/v1/plugin/bridge.js"></script>
+</head>
+<body style="margin:0;padding:16px;font-family:system-ui,sans-serif">
+  <h3 style="margin:0 0 8px">社区插件沙箱面板</h3>
+  <pre id="out">加载中...</pre>
+  <button id="ping">测试代理请求</button>
+  <script>
+    const bridge = window.mpPluginBridge
+    bridge.onThemeChange((theme) => {
+      document.body.style.color = theme === 'light' ? '#111' : '#eee'
+    })
+    async function loadStatus() {
+      const res = await bridge.fetch('/status')
+      document.getElementById('out').textContent = await res.text()
+    }
+    document.getElementById('ping').onclick = async () => {
+      await loadStatus()
+      await bridge.toast.success('已刷新插件状态')
+    }
+    loadStatus().catch((e) => {
+      document.getElementById('out').textContent = String(e)
+    })
+  </script>
+</body>
+</html>
+```
 
 ---
 

@@ -551,23 +551,49 @@ func extractZipSafe(archivePath, cleanDest string, maxBytes int64, maxFiles int)
 	return nil
 }
 
-// ComputePluginAssetsVersion 生成供前端拼接 ?v=<version>-<sha8> 的稳定资产版本指纹，防浏览器缓存命中旧版 ESM。
-func ComputePluginAssetsVersion(pluginDir, version, esmEntry, esmCSS string) string {
+// ComputePluginAssetsVersion 生成供前端拼接 ?v=<version>-<sha8> 的稳定资产版本指纹，防浏览器缓存命中旧版 ESM/HTML。
+func ComputePluginAssetsVersion(pluginDir, version, esmEntry, esmCSS string, extraEntries ...string) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(version))
+	seen := make(map[string]struct{}, 4+len(extraEntries))
 	var paths []string
+	addPath := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
 	if esmEntry != "" {
-		paths = append(paths, filepath.Join(pluginDir, filepath.FromSlash(esmEntry)))
+		addPath(filepath.Join(pluginDir, filepath.FromSlash(esmEntry)))
 	}
 	if esmCSS != "" {
-		paths = append(paths, filepath.Join(pluginDir, filepath.FromSlash(esmCSS)))
+		addPath(filepath.Join(pluginDir, filepath.FromSlash(esmCSS)))
+	}
+	for _, extra := range extraEntries {
+		if strings.TrimSpace(extra) != "" {
+			addPath(filepath.Join(pluginDir, filepath.FromSlash(strings.TrimSpace(extra))))
+		}
 	}
 	uiIndex := filepath.Join(pluginDir, "ui", "index.html")
 	if _, err := os.Stat(uiIndex); err == nil {
-		paths = append(paths, uiIndex)
+		addPath(uiIndex)
 	}
 	sort.Strings(paths)
+	cleanBase := filepath.Clean(pluginDir)
 	for _, p := range paths {
+		rel, err := filepath.Rel(cleanBase, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
 		if raw, err := os.ReadFile(p); err == nil {
 			_, _ = h.Write([]byte(filepath.Base(p)))
 			_, _ = h.Write(raw)

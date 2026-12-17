@@ -252,8 +252,27 @@ func isPublicCookieCloudEndpointPath(p string) bool {
 		p == "/api/v1/cookiecloud" || strings.HasPrefix(p, "/api/v1/cookiecloud/")
 }
 
+func isPluginReadonlyAssetCORSPath(p string) bool {
+	return strings.HasPrefix(p, "/api/v1/plugin/assets-signed/") ||
+		strings.HasPrefix(p, "/api/v1/plugin/assets/") ||
+		p == "/api/v1/plugin/bridge.js" ||
+		p == "/plugin-bridge.js"
+}
+
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPluginReadonlyAssetCORSPath(r.URL.Path) {
+			// 允许无 allow-same-origin 沙箱 iframe（Origin: null）加载只读静态资产，严禁携带 Credentials
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
 		if isPublicCookieCloudEndpointPath(r.URL.Path) {
 			// 允许浏览器 CookieCloud 扩展（chrome-extension:// / moz-extension:// 等）跨域推送，严禁携带本站凭证
 			w.Header().Set("Access-Control-Allow-Origin", "*")

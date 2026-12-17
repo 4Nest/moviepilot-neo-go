@@ -301,6 +301,7 @@ type UISpec struct {
 	Mode          string `yaml:"mode" json:"mode"`                                         // json_schema | esm | hybrid
 	ESMEntry      string `yaml:"esm_entry,omitempty" json:"esm_entry,omitempty"`           // 相对插件目录，如 ui/dist/index.mjs
 	ESMCSS        string `yaml:"esm_css,omitempty" json:"esm_css,omitempty"`               // 相对插件目录，如 ui/dist/style.css
+	IframeEntry   string `yaml:"iframe_entry,omitempty" json:"iframe_entry,omitempty"`     // 相对插件目录，如 ui/panel.html 或 ui/index.html
 	MountProtocol string `yaml:"mount_protocol,omitempty" json:"mount_protocol,omitempty"` // mount | legacy_react | iframe
 }
 
@@ -585,11 +586,14 @@ func (m *Manifest) Validate() error {
 	default:
 		return fmt.Errorf("插件 %s 的 ui.mode 无效: %q", m.ID, m.UI.Mode)
 	}
-	if m.UI.ESMEntry != "" && (strings.Contains(m.UI.ESMEntry, "..") || strings.HasPrefix(m.UI.ESMEntry, "/") || strings.Contains(m.UI.ESMEntry, "://")) {
+	if m.UI.ESMEntry != "" && (strings.Contains(m.UI.ESMEntry, "..") || strings.HasPrefix(m.UI.ESMEntry, "/") || strings.Contains(m.UI.ESMEntry, `\`) || strings.Contains(m.UI.ESMEntry, "://")) {
 		return fmt.Errorf("插件 %s 的 ui.esm_entry 路径不安全: %q", m.ID, m.UI.ESMEntry)
 	}
-	if m.UI.ESMCSS != "" && (strings.Contains(m.UI.ESMCSS, "..") || strings.HasPrefix(m.UI.ESMCSS, "/") || strings.Contains(m.UI.ESMCSS, "://")) {
+	if m.UI.ESMCSS != "" && (strings.Contains(m.UI.ESMCSS, "..") || strings.HasPrefix(m.UI.ESMCSS, "/") || strings.Contains(m.UI.ESMCSS, `\`) || strings.Contains(m.UI.ESMCSS, "://")) {
 		return fmt.Errorf("插件 %s 的 ui.esm_css 路径不安全: %q", m.ID, m.UI.ESMCSS)
+	}
+	if m.UI.IframeEntry != "" && (strings.Contains(m.UI.IframeEntry, "..") || strings.HasPrefix(m.UI.IframeEntry, "/") || strings.Contains(m.UI.IframeEntry, `\`) || strings.Contains(m.UI.IframeEntry, "://")) {
+		return fmt.Errorf("插件 %s 的 ui.iframe_entry 路径不安全: %q", m.ID, m.UI.IframeEntry)
 	}
 	switch m.UI.MountProtocol {
 	case "", MountProtocolMount, MountProtocolLegacyReact, MountProtocolIframe:

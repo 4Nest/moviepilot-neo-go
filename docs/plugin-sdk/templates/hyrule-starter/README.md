@@ -11,7 +11,7 @@
   - 一致性测试接入（`main_test.go`）：一行 `conformance.Assert(t, ...)`。
 - **Vue 3 前端（`ui/`）**：
   - **Shadow DOM 入口**（`ui/dist/index.mjs` + `ui/dist/style.css`，源码见 `ui/src/main-shadow.ts` & `App.vue`）：`official` / `verified` 信任等级加载，演示 `<Teleport :to="ctx.portalRoot">` 弹窗与主题同步；
-  - **Sandbox iframe 入口**（`ui/index.html`，源码见 `ui/src/main-iframe.ts`）：`community` 信任等级在无 `allow-same-origin` 沙箱内运行，通过 `mp-plugin-bridge` v1 `postMessage` 完成代理请求、Multipart 上传、短时签名与 `ResizeObserver` 高度自适应。
+  - **Sandbox iframe 入口**（`ui/index.html`，源码见 `ui/src/main-iframe.ts`）：`community` 信任等级在无 `allow-same-origin` 沙箱内运行，通过 `mp-plugin-bridge` v1 `postMessage` 完成代理请求、Multipart 上传、短时签名与 `ResizeObserver` 高度自适应；纯静态 HTML 社区插件亦可直接引入 `<script src="/api/v1/plugin/bridge.js"></script>`（源码与类型声明见 `docs/plugin-sdk/bridge.js` 与 `bridge.d.ts`）零构建接入。
 
 ## 本地验证与打包命令
 

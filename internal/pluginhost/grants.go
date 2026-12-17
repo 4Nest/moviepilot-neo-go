@@ -44,7 +44,7 @@ type InstalledPluginMeta struct {
 
 // isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
 func isBuiltinOfficialPlugin(pluginID string) bool {
-	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "RankSubscribe" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward" || pluginID == "SmartRename"
+	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "RankSubscribe" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward" || pluginID == "SmartRename" || pluginID == "FeishuWebhook"
 }
 
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；

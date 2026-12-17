@@ -24,6 +24,9 @@ const (
 	// DefaultProxySignTTL 是短时代理签名 URL 的默认有效期（60 秒）。
 	DefaultProxySignTTL = 60 * time.Second
 	maxProxySignTTL     = 300 * time.Second
+	// DefaultAssetSignTTL 是沙箱 iframe 静态资产作用域令牌的默认有效期（12 小时）。
+	DefaultAssetSignTTL = 12 * time.Hour
+	maxAssetSignTTL     = 24 * time.Hour
 )
 
 // ProxyActor 表示发起插件透明代理调用的已认证操作者身份（由 L4 API 鉴权层填充）。
@@ -47,6 +50,12 @@ type proxySignClaims struct {
 	Actor    string `json:"a"`
 	Role     string `json:"r"`
 	Super    bool   `json:"s,omitempty"`
+	Exp      int64  `json:"exp"`
+}
+
+type assetSignClaims struct {
+	PluginID string `json:"p"`
+	Purpose  string `json:"purpose"`
 	Exp      int64  `json:"exp"`
 }
 
@@ -198,6 +207,71 @@ func (m *Manager) VerifyProxySignature(pluginID, restPath, sig string) (ProxyAct
 		Role:        claims.Role,
 		IsSuperuser: claims.Super,
 	}, true
+}
+
+// SignAssetToken 为无 allow-same-origin 沙箱 iframe 签发绑定单插件只读静态资产的短时 HMAC 令牌。
+func (m *Manager) SignAssetToken(pluginID string, ttl time.Duration) (string, error) {
+	if m == nil {
+		return "", errors.New("插件宿主未启用")
+	}
+	mp := m.findPlugin(pluginID)
+	if mp == nil {
+		return "", fmt.Errorf("未找到插件: %s", pluginID)
+	}
+	if ttl <= 0 {
+		ttl = DefaultAssetSignTTL
+	}
+	if ttl > maxAssetSignTTL {
+		ttl = maxAssetSignTTL
+	}
+	claims := assetSignClaims{
+		PluginID: mp.getManifest().ID,
+		Purpose:  "asset",
+		Exp:      time.Now().Add(ttl).Unix(),
+	}
+	payloadRaw, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadRaw)
+	// 使用域分离前缀 "asset:"，确保资产令牌与透明代理令牌不可互用
+	mac := computeProxyHMAC(m.proxySignKey, "asset:"+payloadB64)
+	return payloadB64 + "." + mac, nil
+}
+
+// VerifyAssetToken 校验沙箱静态资产令牌是否合法、未过期且精确绑定目标 pluginID。
+func (m *Manager) VerifyAssetToken(pluginID, token string) bool {
+	if m == nil {
+		return false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	expectedMAC := computeProxyHMAC(m.proxySignKey, "asset:"+parts[0])
+	if !hmac.Equal([]byte(expectedMAC), []byte(parts[1])) {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var claims assetSignClaims
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return false
+	}
+	if claims.Purpose != "asset" || time.Now().Unix() > claims.Exp {
+		return false
+	}
+	mp := m.findPlugin(pluginID)
+	if mp == nil {
+		return false
+	}
+	return claims.PluginID == mp.getManifest().ID
 }
 
 func computeProxyHMAC(secret []byte, payload string) string {

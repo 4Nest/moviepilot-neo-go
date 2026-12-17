@@ -69,12 +69,13 @@ type managedPlugin struct {
 	eventDone       chan struct{}
 
 	// 静态资产探测缓存（避免高频详情/列表读取反复 os.Stat 与文件 SHA-256 哈希）
-	assetsCached   bool
-	cachedHasESM   bool
-	cachedESMEntry string
-	cachedESMCSS   string
-	cachedAssetsV  string
-	cachedIcon     string
+	assetsCached      bool
+	cachedHasESM      bool
+	cachedESMEntry    string
+	cachedESMCSS      string
+	cachedIframeEntry string
+	cachedAssetsV     string
+	cachedIcon        string
 }
 
 func newManagedPlugin(dir string, m pluginsdk.Manifest) *managedPlugin {
@@ -709,6 +710,15 @@ func (m *Manager) stopChildProcess(mp *managedPlugin, waitCh chan error) {
 	removePIDRecord(m.pidDir, pluginID)
 }
 
+type pluginHTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *pluginHTTPStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Body)
+}
+
 func callPluginJSON(ctx context.Context, client *http.Client, token, method, path string, reqBody any, respOut any) error {
 	if client == nil {
 		return errors.New("插件客户端未就绪")
@@ -743,7 +753,10 @@ func callPluginJSON(ctx context.Context, client *http.Client, token, method, pat
 		return fmt.Errorf("插件内部 RPC 响应体超过上限 (%d bytes)", MaxActionResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))
+		return &pluginHTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       string(raw),
+		}
 	}
 	if respOut != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, respOut)

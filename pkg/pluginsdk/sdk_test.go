@@ -545,3 +545,48 @@ func TestHostClientReadStorageStreamControlledByContext(t *testing.T) {
 		t.Fatalf("传入 40ms ctx 读取 120ms 慢流应触发超时中止")
 	}
 }
+
+func TestManifestValidate_RejectsUnsafeIframeEntry(t *testing.T) {
+	badEntries := []string{
+		"../secret.html",
+		"ui/../../evil.html",
+		"/etc/passwd",
+		`ui\panel.html`,
+		"https://evil.example/panel.html",
+	}
+	for _, entry := range badEntries {
+		m := pluginsdk.Manifest{
+			APIVersion:       1,
+			Runtime:          pluginsdk.RuntimeBinary,
+			ID:               "IframeSecTest",
+			StorageNamespace: "IframeSecTest",
+			Name:             "IframeSecTest",
+			Version:          "1.0.0",
+			Binary:           "bin/plugin",
+			UI: pluginsdk.UISpec{
+				Mode:        pluginsdk.RenderModeHybrid,
+				IframeEntry: entry,
+			},
+		}
+		if err := m.Validate(); err == nil {
+			t.Fatalf("非法 ui.iframe_entry %q 必须被 Validate() 拒绝", entry)
+		}
+	}
+
+	okManifest := pluginsdk.Manifest{
+		APIVersion:       1,
+		Runtime:          pluginsdk.RuntimeBinary,
+		ID:               "IframeSecTest",
+		StorageNamespace: "IframeSecTest",
+		Name:             "IframeSecTest",
+		Version:          "1.0.0",
+		Binary:           "bin/plugin",
+		UI: pluginsdk.UISpec{
+			Mode:        pluginsdk.RenderModeHybrid,
+			IframeEntry: "ui/panel.html",
+		},
+	}
+	if err := okManifest.Validate(); err != nil {
+		t.Fatalf("合法 ui.iframe_entry 应通过校验，实际报错: %v", err)
+	}
+}

@@ -12,6 +12,7 @@ import {
   type PluginTrustLevel,
 } from './hostBridge'
 import {
+  OFFICIAL_BUILTIN_PLUGINS,
   isAllowedPluginAssetUrl,
   resolvePluginCssUrl,
   resolvePluginEsmUrl,
@@ -51,7 +52,7 @@ export interface EsmPluginMountProps {
   moduleLoader?: (url: string) => Promise<EsmModuleExports>
 }
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe', 'DoubanRankPlus', 'WeChatForward', 'SmartRename'])
+// 官方内置插件列表统一从 resolvePluginUrl.ts 导入，避免多处硬编码漂移
 
 function RouterNavigateBridge({ children }: { children: (nav: (to: string) => void) => React.ReactNode }) {
   const navigate = useNavigate()

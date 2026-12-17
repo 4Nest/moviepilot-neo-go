@@ -2,6 +2,7 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { WorkflowItem } from '@/lib/api/types'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
+import { OFFICIAL_BUILTIN_PLUGINS } from '@/plugin-runtime/resolvePluginUrl'
 
 export type PluginGrantStatus = 'granted' | 'pending_grant' | 'pending' | 'partial' | 'none'
 export type PluginPermissionRiskLevel = 'low' | 'medium' | 'high' | 'critical'
@@ -173,7 +174,7 @@ export interface PluginInstallRequest {
   upload_token?: string
 }
 
-const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager', 'RankSubscribe', 'DoubanRankPlus', 'WeChatForward', 'SmartRename'])
+const OFFICIAL_BUILTIN_IDS = OFFICIAL_BUILTIN_PLUGINS
 
 // 100% 对齐 pkg/pluginsdk/manifest.go knownStaticPermRisks
 const BUILTIN_PERMISSION_CATALOG: Record<
