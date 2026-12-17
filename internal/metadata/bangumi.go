@@ -369,3 +369,66 @@ func (c *BangumiClient) GetDailyCalendar(ctx context.Context) ([]BangumiCalendar
 	}
 	return days, nil
 }
+
+// BrowseSubjects 使用 Bangumi API v0 GET /v0/subjects 按排名/日期与分类浏览番剧条目。
+func (c *BangumiClient) BrowseSubjects(ctx context.Context, subjectType int, cat, sortBy string, year, limit, offset int) ([]DiscoverItem, error) {
+	if subjectType <= 0 {
+		subjectType = 2 // 默认动画
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := url.Values{
+		"type":   {strconv.Itoa(subjectType)},
+		"limit":  {strconv.Itoa(limit)},
+		"offset": {strconv.Itoa(offset)},
+	}
+	if s := strings.TrimSpace(sortBy); s != "" {
+		q.Set("sort", s)
+	} else {
+		q.Set("sort", "rank")
+	}
+	if cVal := strings.TrimSpace(cat); cVal != "" {
+		q.Set("cat", cVal)
+	}
+	if year > 0 {
+		q.Set("year", strconv.Itoa(year))
+	}
+	var resp struct {
+		Data []bgmSubject `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/v0/subjects", q, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]DiscoverItem, 0, len(resp.Data))
+	for idx, s := range resp.Data {
+		rel := firstNonEmpty(s.Date, s.AirDate)
+		rank := s.Rating.Rank
+		if rank <= 0 {
+			rank = offset + idx + 1
+		}
+		out = append(out, DiscoverItem{
+			Source:        SourceBangumi,
+			Category:      "discover",
+			Type:          bgmMediaType(s),
+			Title:         firstNonEmpty(s.NameCN, s.Name),
+			OriginalTitle: strings.TrimSpace(s.Name),
+			Year:          extractYearStr(rel),
+			BangumiID:     s.ID,
+			PosterPath:    s.Images.best(),
+			Overview:      strings.TrimSpace(s.Summary),
+			VoteAverage:   s.Rating.Score,
+			VoteCount:     s.Rating.Total,
+			Genres:        []string{"动画"},
+			ReleaseDate:   rel,
+			Rank:          rank,
+		})
+	}
+	return out, nil
+}

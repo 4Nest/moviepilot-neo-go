@@ -196,4 +196,64 @@ describe('recommendSources 分组目录、持久化兼容与多源去重合并',
     expect(biliHref).toContain('title=%E5%87%A1%E4%BA%BA%E4%BF%AE%E4%BB%99%E4%BC%A0')
     expect(biliHref).toContain('year=2026')
   })
+
+  it('去重区分 TMDB 电影/剧集 ID 命名空间、识别 original_title 跨语言去重（AniList vs TMDB），且空白 backdrop_path 视为无效横图', () => {
+    const tmdbMovies = getRecommendSourceById('recommend/tmdb_movies')!
+    const tmdbTvs = getRecommendSourceById('recommend/tmdb_tvs')!
+    const anilistTrending = getRecommendSourceById('anilist/trending')!
+
+    const slides = mergeRecommendSlides([
+      {
+        source: tmdbMovies,
+        items: [
+          // TMDB 电影 ID=1396 与 TMDB 剧集 ID=1396（绝命毒师）属不同命名空间，均应保留
+          { title: '电影1396', year: '2020', type: '电影', tmdb_id: 1396, backdrop_path: '/m1396.jpg' },
+        ],
+      },
+      {
+        source: tmdbTvs,
+        items: [
+          { title: '绝命毒师', year: '2008', type: '电视剧', tmdb_id: 1396, backdrop_path: '/tv1396.jpg' },
+          // 空白 backdrop_path 应自动按仅 poster_path 排序保留，不因空白串误判为横图
+          {
+            title: '仅海报剧集',
+            first_air_date: '2025-04-01',
+            type: '电视剧',
+            tmdb_id: 209999,
+            backdrop_path: '   ',
+            poster_path: '/only-poster.jpg',
+          },
+          {
+            title: '葬送的芙莉莲',
+            original_title: '葬送のフリーレン',
+            first_air_date: '2023-09-29',
+            type: '电视剧',
+            tmdb_id: 209867,
+            backdrop_path: '/frieren-bg.jpg',
+          },
+        ],
+      },
+      {
+        source: anilistTrending,
+        items: [
+          // Round 1 被选中后，Round 2 中 TMDB 的「葬送的芙莉莲」(original_title=葬送のフリーレン, first_air_date=2023) 应命中跨语言去重
+          {
+            title: '葬送のフリーレン',
+            year: '2023',
+            anilist_id: 154587,
+            poster_path: 'https://s4.anilist.co/frieren.jpg',
+          },
+          {
+            title: '独自番剧',
+            year: '2026',
+            anilist_id: 999999,
+            poster_path: 'https://s4.anilist.co/solo.jpg',
+          },
+        ],
+      },
+    ])
+
+    expect(slides.map(s => s.title)).toEqual(['电影1396', '绝命毒师', '葬送のフリーレン', '仅海报剧集', '独自番剧'])
+    expect(slides.some(s => s.title === '葬送的芙莉莲')).toBe(false)
+  })
 })

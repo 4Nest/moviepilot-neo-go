@@ -870,7 +870,7 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 			normSrcs = append(normSrcs, t)
 		}
 	}
-	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|nosd=%t|p=%d|l=%d|tl=%s",
+	return fmt.Sprintf("rec=%t|src=%s|mt=%s|cat=%s|sort=%s|genre=%s|net=%s|lang=%s|tags=%s|season=%s|yr=%d|yraw=%s|gte=%s|lte=%s|vg=%s|vc=%s|ch=%s|area=%s|kind=%s|style=%s|sver=%s|slang=%s|sst=%s|fin=%s|cr=%s|pay=%s|st=%d|scat=%s|nosd=%t|p=%d|l=%d|tl=%s",
 		isRecommend,
 		strings.Join(normSrcs, ","),
 		req.MediaType,
@@ -897,6 +897,8 @@ func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang strin
 		strings.TrimSpace(req.IsFinish),
 		strings.TrimSpace(req.Copyright),
 		strings.TrimSpace(req.PayType),
+		req.SubjectType,
+		strings.TrimSpace(req.SubjectCat),
 		req.ExcludeShortDrama,
 		req.Page,
 		req.Limit,
@@ -1106,11 +1108,23 @@ func (a *Aggregator) aggregateListsUncached(ctx context.Context, req DiscoverReq
 				if a.bangumi == nil {
 					return
 				}
-				days, derr := a.bangumi.GetDailyCalendar(ctx)
-				err = derr
-				if derr == nil {
-					for _, d := range days {
-						items = append(items, d.Items...)
+				if strings.EqualFold(strings.TrimSpace(req.Category), "discover") {
+					items, err = a.bangumi.BrowseSubjects(
+						ctx,
+						req.SubjectType,
+						req.SubjectCat,
+						req.SortBy,
+						req.Year,
+						limit,
+						(page-1)*limit,
+					)
+				} else {
+					days, derr := a.bangumi.GetDailyCalendar(ctx)
+					err = derr
+					if derr == nil {
+						for _, d := range days {
+							items = append(items, d.Items...)
+						}
 					}
 				}
 

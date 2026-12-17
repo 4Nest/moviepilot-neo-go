@@ -883,11 +883,12 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     const txTvBtn = Array.from(txGroup.querySelectorAll('button')).find(b => b.textContent?.includes('热门电视剧'))!
     fireEvent.click(txTvBtn)
 
-    // 3. 并行拉取 discover/tencentvideo 并自动去重，仅产出 2 帧（好东西 + 庆余年第二季）
+    // 3. 并行拉取 discover/tencentvideo（透传 AbortSignal）并自动去重，仅产出 2 帧（好东西 + 庆余年第二季）
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith(
         'discover/tencentvideo',
         expect.objectContaining({ mtype: 'tv', sort: '75', exclude_short_drama: true }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
       )
     })
     expect(screen.getByRole('button', { name: /选择推荐数据源，当前：混合推荐 · 2 源/ })).toBeInTheDocument()
@@ -912,6 +913,72 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
         })
       },
       { timeout: 1500 },
+    )
+  })
+
+  it('Issue #33 Review: 350ms 内卸载补发 keepalive 保存、混合空源与 502 错误不误判为空态、移动端海报底图 onError 兜底', async () => {
+    // 1. 移动端竖图海报背景 <img> 具备 onError，失败后切换降级背景不留裂图
+    const rHero = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['discover/bilibili?mtype=bangumi&order=2']}
+          onChangeSources={() => undefined}
+          items={[
+            {
+              title: '失败海报测试',
+              year: '2026',
+              media_id: 'md99',
+              poster_path: 'https://i0.hdslb.com/broken.jpg',
+              _sourceId: 'discover/bilibili?mtype=bangumi&order=2',
+              _sourceLabel: 'B站热门番剧',
+              _fallbackSource: 'bilibili',
+            },
+          ]}
+        />,
+      ),
+    )
+    const bgImg = rHero.container.querySelector('img[aria-hidden="true"]') as HTMLImageElement | null
+    expect(bgImg).toBeTruthy()
+    fireEvent.error(bgImg!)
+    await waitFor(() => {
+      expect(rHero.container.querySelectorAll('img')).toHaveLength(0)
+    })
+    rHero.unmount()
+
+    // 2. 切换源后 350ms 内立即卸载，keepalive 补发远端偏好避免下次挂载被旧配置回滚；混合空源 + 502 错误如实展示加载失败
+    localStorage.setItem(
+      'mp-neo-dashboard-recommend-source',
+      JSON.stringify({
+        mode: 'multi',
+        sources: ['recommend/douban_movie_hot', 'discover/bilibili?mtype=bangumi&order=2'],
+      }),
+    )
+    useUIStore.getState().setBentoWidgetsVisible(['mediaRecommend'])
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'recommend/douban_movie_hot') return []
+      if (url === 'discover/bilibili') throw new Error('502 Bad Gateway')
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'storage/usage/u115') return { configured: false }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    const rDash = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByText('推荐媒体加载失败')).toBeInTheDocument()
+
+    // 切到「豆瓣正在热映」并在防抖定时器触发前立即卸载，应通过 keepalive 补发保存
+    fireEvent.click(screen.getByRole('button', { name: /选择推荐数据源，当前：混合推荐 · 2 源/ }))
+    fireEvent.click(screen.getByRole('tab', { name: '单源快切' }))
+    fireEvent.click(screen.getByRole('button', { name: '正在热映' }))
+    rDash.unmount()
+
+    expect(postSpy).toHaveBeenCalledWith(
+      'user/config/DashboardRecommendSources',
+      { mode: 'single', sources: ['recommend/douban_showing'] },
+      { keepalive: true },
     )
   })
 })

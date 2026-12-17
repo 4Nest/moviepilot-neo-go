@@ -920,6 +920,9 @@ func (c *DoubanClient) Discover(ctx context.Context, mediaType domain.MediaType,
 		kind = "tv"
 		defaultType = domain.MediaTypeTV
 		fallbackChart = "tv_hot"
+		if strings.Contains(tags, "综艺") {
+			fallbackChart = "tv_variety_show"
+		}
 	}
 	sortVal := strings.TrimSpace(sortBy)
 	if sortVal == "" {
