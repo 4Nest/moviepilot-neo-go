@@ -654,12 +654,17 @@ export default function MediaDetailPage() {
   const matchedSubscribes = useMemo(() => {
     if (!media || !Array.isArray(subscribesQ.data)) return []
     const normGroup = selectedEpisodeGroup.trim()
+    const mediaHasExternalId = Boolean(media.tmdb_id || media.douban_id || media.bangumi_id || media.imdb_id)
     return subscribesQ.data.filter(sub => {
-      const idMatched =
-        (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
-        (media.douban_id && String(sub.doubanid) === String(media.douban_id)) ||
-        (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) ||
-        (media.title && sub.name?.toLowerCase() === media.title.toLowerCase())
+      const subHasExternalId = Boolean(sub.tmdbid || sub.doubanid || sub.bangumiid || sub.imdbid)
+      const idMatched = mediaHasExternalId
+        ? Boolean(
+            (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
+              (media.douban_id && sub.doubanid && String(sub.doubanid) === String(media.douban_id)) ||
+              (media.bangumi_id && sub.bangumiid && String(sub.bangumiid) === String(media.bangumi_id)) ||
+              (media.imdb_id && sub.imdbid && sub.imdbid === media.imdb_id),
+          )
+        : !subHasExternalId && Boolean(media.title && sub.name?.toLowerCase() === media.title.toLowerCase())
       if (!idMatched) return false
       if (isTV) {
         const subGroup = typeof sub.episode_group === 'string' ? sub.episode_group.trim() : ''

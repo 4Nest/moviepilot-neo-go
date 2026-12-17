@@ -56,6 +56,7 @@ import {
   formatSeasonBadge,
   type SubscribeBestVersionPreset,
 } from './subscribeHelpers'
+import { resolveSubscribeMediaIdentity } from './subscribePreferences'
 
 type ExtendedSubscribeItem = SubscribeItem & {
   quality?: string
@@ -1882,6 +1883,14 @@ export function SubscribeFormDialog({
       // 确保 Go 后端 `if present[...]` 增量更新掩码能真正把数据库旧值清空。
       const optionalString = (raw: string) => (isEdit ? raw.trim() : raw.trim() || undefined)
 
+      const mediaIdentity = resolveSubscribeMediaIdentity({
+        tmdbid: subscribe?.tmdbid || activeMedia?.tmdb_id,
+        doubanid: subscribe?.doubanid || activeMedia?.douban_id,
+        bangumiid: subscribe?.bangumiid || activeMedia?.bangumi_id,
+        media_source: subscribe?.media_source,
+        media_id: subscribe?.media_id,
+      })
+
       const payload: Record<string, unknown> = {
         id: subscribe?.id,
         name: trimmedTitle,
@@ -1892,6 +1901,7 @@ export function SubscribeFormDialog({
         imdbid: subscribe?.imdbid || activeMedia?.imdb_id,
         doubanid: subscribe?.doubanid || activeMedia?.douban_id,
         bangumiid: subscribe?.bangumiid || activeMedia?.bangumi_id,
+        ...mediaIdentity,
         poster: subscribe?.poster || activeMedia?.poster_path || undefined,
         backdrop: subscribe?.backdrop || activeMedia?.backdrop_path || undefined,
         season: mediaType === '电影' ? undefined : Number(season) || 1,

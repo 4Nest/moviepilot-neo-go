@@ -126,10 +126,44 @@ function resolveMediaDedupKey(media: MediaItem): string {
   return `title:${(media.title || media.original_title || '').trim().toLowerCase()}:${media.year || ''}`
 }
 
+/** 根据媒体外部 ID 推导规范化的 media_source 与 media_id。 */
+export function resolveSubscribeMediaIdentity(media?: {
+  tmdb_id?: number | null
+  tmdbid?: number | null
+  douban_id?: string | number | null
+  doubanid?: string | number | null
+  bangumi_id?: number | string | null
+  bangumiid?: number | string | null
+  media_source?: string | null
+  media_id?: string | null
+}): { media_source?: string; media_id?: string } {
+  if (!media) return {}
+  const tmdbId = Number(media.tmdb_id ?? media.tmdbid ?? 0)
+  if (Number.isFinite(tmdbId) && tmdbId > 0) {
+    return { media_source: 'themoviedb', media_id: String(tmdbId) }
+  }
+  const doubanRaw = media.douban_id ?? media.doubanid
+  const doubanId = doubanRaw !== undefined && doubanRaw !== null ? String(doubanRaw).trim() : ''
+  if (doubanId) {
+    return { media_source: 'douban', media_id: doubanId }
+  }
+  const bangumiId = Number(media.bangumi_id ?? media.bangumiid ?? 0)
+  if (Number.isFinite(bangumiId) && bangumiId > 0) {
+    return { media_source: 'bangumi', media_id: String(bangumiId) }
+  }
+  const src = typeof media.media_source === 'string' ? media.media_source.trim().toLowerCase() : ''
+  const mid = typeof media.media_id === 'string' ? media.media_id.trim() : ''
+  if (src && mid) {
+    return { media_source: src === 'tmdb' ? 'themoviedb' : src, media_id: mid }
+  }
+  return {}
+}
+
 /** 构造直接一键添加电影订阅的最小完整载荷（默认规则与二级分类填充由后端自动套用）。 */
 export function buildQuickMovieSubscribePayload(media: MediaItem): Record<string, unknown> {
   const title = (media.title || media.original_title || '未命名影片').trim()
   const rawBangumi = media.bangumi_id ? Number(media.bangumi_id) : undefined
+  const identity = resolveSubscribeMediaIdentity(media)
   return {
     name: title,
     year: media.year ? String(media.year).trim() : '',
@@ -138,6 +172,7 @@ export function buildQuickMovieSubscribePayload(media: MediaItem): Record<string
     imdbid: media.imdb_id || undefined,
     doubanid: media.douban_id || undefined,
     bangumiid: rawBangumi && Number.isFinite(rawBangumi) ? rawBangumi : undefined,
+    ...identity,
     poster: resolveMediaPoster(media.poster_path),
     backdrop: media.backdrop_path || undefined,
     vote: media.vote_average,

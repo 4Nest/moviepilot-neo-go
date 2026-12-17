@@ -246,6 +246,8 @@ type SubscribeRecord struct {
 	IMDBID              string                    `json:"imdbid,omitempty"`
 	DoubanID            string                    `json:"doubanid,omitempty"`
 	BangumiID           int                       `json:"bangumiid,omitempty"`
+	MediaSource         string                    `json:"media_source,omitempty"`
+	MediaID             string                    `json:"media_id,omitempty"`
 	Season              int                       `json:"season,omitempty"`
 	Poster              string                    `json:"poster,omitempty"`
 	Backdrop            string                    `json:"backdrop,omitempty"`
@@ -297,6 +299,73 @@ type SubscribeRecord struct {
 	SearchStatus        string                    `json:"search_status,omitempty"` // "" | "queued" | "running"（运行期内存态，不落库）
 	Date                string                    `json:"date,omitempty"`
 	LastUpdate          string                    `json:"last_update,omitempty"`
+}
+
+// NormalizeSubscribeMediaIdentity 双向对齐订阅的强外部 ID（tmdbid/doubanid/bangumiid）与 media_source/media_id。
+func NormalizeSubscribeMediaIdentity(sub *SubscribeRecord) {
+	if sub == nil {
+		return
+	}
+	sub.DoubanID = strings.TrimSpace(sub.DoubanID)
+	sub.IMDBID = strings.TrimSpace(sub.IMDBID)
+	src := strings.ToLower(strings.TrimSpace(sub.MediaSource))
+	if src == "tmdb" || src == "tmdb_id" {
+		src = "themoviedb"
+	}
+	mid := strings.TrimSpace(sub.MediaID)
+	if src != "" && mid != "" {
+		switch src {
+		case "themoviedb":
+			if sub.TMDBID <= 0 {
+				if n, err := strconv.Atoi(mid); err == nil && n > 0 {
+					sub.TMDBID = n
+				}
+			}
+		case "douban":
+			if sub.DoubanID == "" {
+				sub.DoubanID = mid
+			}
+		case "bangumi":
+			if sub.BangumiID <= 0 {
+				if n, err := strconv.Atoi(mid); err == nil && n > 0 {
+					sub.BangumiID = n
+				}
+			}
+		}
+	}
+	switch {
+	case sub.TMDBID > 0:
+		// 只要存在明确 TMDB ID，主媒体来源即统一归一为 themoviedb，防止被旧豆瓣/空来源占位覆盖
+		sub.MediaSource = "themoviedb"
+		sub.MediaID = strconv.Itoa(sub.TMDBID)
+	case sub.DoubanID != "":
+		sub.MediaSource = "douban"
+		sub.MediaID = sub.DoubanID
+	case sub.BangumiID > 0:
+		sub.MediaSource = "bangumi"
+		sub.MediaID = strconv.Itoa(sub.BangumiID)
+	default:
+		sub.MediaSource = src
+		sub.MediaID = mid
+	}
+}
+
+func resolveSubscribeDetailQuery(sub *SubscribeRecord) (string, string) {
+	if sub == nil {
+		return "", ""
+	}
+	switch {
+	case sub.TMDBID > 0:
+		return "tmdb", strconv.Itoa(sub.TMDBID)
+	case strings.TrimSpace(sub.DoubanID) != "":
+		return "douban", strings.TrimSpace(sub.DoubanID)
+	case sub.BangumiID > 0:
+		return "bangumi", strconv.Itoa(sub.BangumiID)
+	case strings.TrimSpace(sub.MediaSource) != "" && strings.TrimSpace(sub.MediaID) != "":
+		return strings.TrimSpace(sub.MediaSource), strings.TrimSpace(sub.MediaID)
+	default:
+		return "", ""
+	}
 }
 
 // EpisodeLeaseKey 唯一标识一条在途下载占坑锁。
@@ -1761,6 +1830,7 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 	if sub == nil || c.deps.Repo == nil {
 		return 0, errors.New("订阅参数或仓库未初始化")
 	}
+	NormalizeSubscribeMediaIdentity(sub)
 	if err := validateSubscribeCoreBounds(sub); err != nil {
 		return 0, err
 	}
@@ -1792,17 +1862,23 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
 	}
 
-	// 若提供 TMDBID 且缺少基础详情、二级分类或需核验季号，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
+	// 若提供外部媒体标识且缺少基础详情、二级分类、TMDBID 或需核验季号，自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
 	categoryRules := c.resolveCategoryRules(ctx)
 	effectiveCategory := strings.TrimSpace(sub.MediaCategory)
+	prevTMDBID := sub.TMDBID
 	prevDoubanID := strings.TrimSpace(sub.DoubanID)
-	needDetail := sub.Poster == "" || sub.Year == "" || effectiveCategory == "" ||
+	needDetail := sub.TMDBID <= 0 || sub.Poster == "" || sub.Year == "" || effectiveCategory == "" ||
 		(sub.Type == domain.MediaTypeTV && (sub.TotalEpisode <= 0 || sub.Season > 1))
-	if sub.TMDBID > 0 && c.deps.MediaChain != nil && needDetail {
+	detailSource, detailID := resolveSubscribeDetailQuery(sub)
+	if detailSource != "" && c.deps.MediaChain != nil && needDetail {
 		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
+		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, detailSource, detailID, sub.Type)
 		cancel()
 		if derr == nil && detail != nil {
+			if sub.TMDBID <= 0 && detail.TMDBID > 0 {
+				sub.TMDBID = detail.TMDBID
+				NormalizeSubscribeMediaIdentity(sub)
+			}
 			if sub.Type == domain.MediaTypeTV && sub.Season > 0 && len(detail.Seasons) > 0 && normalizeSubscribeEpisodeGroup(sub.EpisodeGroup) == "" {
 				if _, ok := detail.Seasons[sub.Season]; !ok {
 					maxKnownSeason := detail.NumberOfSeasons
@@ -1858,7 +1934,7 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	if prevDoubanID == "" && strings.TrimSpace(sub.DoubanID) != "" {
+	if (prevTMDBID <= 0 && sub.TMDBID > 0) || (prevDoubanID == "" && strings.TrimSpace(sub.DoubanID) != "") {
 		if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
 			return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
 		}
@@ -2745,10 +2821,13 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			TMDBID:   sub.TMDBID,
 			IMDBID:   sub.IMDBID,
 		}
-		// 补全英文名 / 原名 / IMDbID / 二级分类，确保 PT 站英文种子标题能准确检索并自动路由分类规则组
-		if c.deps.MediaChain != nil && sub.TMDBID > 0 {
+		// 补全英文名 / 原名 / IMDbID / TMDBID / 二级分类，确保仅绑定豆瓣或 Bangumi ID 的订阅在 PT 站英文种子标题下也能准确通过相关性校验并自动路由分类规则组
+		if detailSource, detailID := resolveSubscribeDetailQuery(sub); c.deps.MediaChain != nil && detailSource != "" {
 			dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			if detail, derr := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); derr == nil && detail != nil {
+			if detail, derr := c.deps.MediaChain.GetDetail(dCtx, detailSource, detailID, sub.Type); derr == nil && detail != nil {
+				if searchMedia.TMDBID <= 0 && detail.TMDBID > 0 {
+					searchMedia.TMDBID = detail.TMDBID
+				}
 				if detail.EnTitle != "" {
 					searchMedia.EnTitle = detail.EnTitle
 					extraTitleAliases = append(extraTitleAliases, detail.EnTitle)

@@ -2464,17 +2464,20 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	if s.EpisodeGroup != nil {
 		eg = *s.EpisodeGroup
 	}
-	var mediaSource, mediaID string
-	switch {
-	case s.TMDBID > 0:
-		mediaSource = "themoviedb"
-		mediaID = strconv.Itoa(s.TMDBID)
-	case s.DoubanID != "":
-		mediaSource = "douban"
-		mediaID = s.DoubanID
-	case s.BangumiID > 0:
-		mediaSource = "bangumi"
-		mediaID = strconv.Itoa(s.BangumiID)
+	mediaSource := strings.TrimSpace(s.MediaSource)
+	mediaID := strings.TrimSpace(s.MediaID)
+	if mediaSource == "" || mediaID == "" {
+		switch {
+		case s.TMDBID > 0:
+			mediaSource = "themoviedb"
+			mediaID = strconv.Itoa(s.TMDBID)
+		case s.DoubanID != "":
+			mediaSource = "douban"
+			mediaID = s.DoubanID
+		case s.BangumiID > 0:
+			mediaSource = "bangumi"
+			mediaID = strconv.Itoa(s.BangumiID)
+		}
 	}
 	return mcp.SubscribeRecord{
 		ID:                  s.ID,

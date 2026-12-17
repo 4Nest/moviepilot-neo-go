@@ -1204,6 +1204,17 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["bangumiid"] {
 		merged.BangumiID = rec.BangumiID
 	}
+	if present["media_source"] {
+		merged.MediaSource = rec.MediaSource
+	} else if tmdbChanged && merged.TMDBID > 0 {
+		merged.MediaSource = "themoviedb"
+	}
+	if present["media_id"] {
+		merged.MediaID = rec.MediaID
+	} else if tmdbChanged && merged.TMDBID > 0 {
+		merged.MediaID = strconv.Itoa(merged.TMDBID)
+	}
+	chain.NormalizeSubscribeMediaIdentity(&merged)
 	if present["season"] {
 		merged.Season = rec.Season
 		if merged.Type == domain.MediaTypeTV {
@@ -1769,19 +1780,31 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 	tmdbID := 0
 	doubanID := ""
 	bangumiID := 0
+	wantSource := ""
+	wantMediaID := ""
 	lowMediaID := strings.ToLower(mediaID)
 	switch {
 	case strings.HasPrefix(lowMediaID, "themoviedb:"):
 		tmdbID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("themoviedb:"):]))
+		wantSource = "themoviedb"
+		wantMediaID = strings.TrimSpace(mediaID[len("themoviedb:"):])
 	case strings.HasPrefix(lowMediaID, "tmdb:"):
 		tmdbID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("tmdb:"):]))
+		wantSource = "themoviedb"
+		wantMediaID = strings.TrimSpace(mediaID[len("tmdb:"):])
 	case strings.HasPrefix(lowMediaID, "douban:"):
 		doubanID = strings.TrimSpace(mediaID[len("douban:"):])
+		wantSource = "douban"
+		wantMediaID = doubanID
 	case strings.HasPrefix(lowMediaID, "bangumi:"):
 		bangumiID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("bangumi:"):]))
+		wantSource = "bangumi"
+		wantMediaID = strings.TrimSpace(mediaID[len("bangumi:"):])
 	default:
 		if n, err := strconv.Atoi(mediaID); err == nil {
 			tmdbID = n
+			wantSource = "themoviedb"
+			wantMediaID = strconv.Itoa(n)
 		}
 	}
 
@@ -1792,7 +1815,8 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 		matchedID := (tmdbID > 0 && sub.TMDBID == tmdbID) ||
 			(doubanID != "" && sub.DoubanID == doubanID) ||
 			(sub.IMDBID != "" && strings.EqualFold(sub.IMDBID, mediaID)) ||
-			(bangumiID > 0 && sub.BangumiID == bangumiID)
+			(bangumiID > 0 && sub.BangumiID == bangumiID) ||
+			(wantSource != "" && wantMediaID != "" && strings.EqualFold(strings.TrimSpace(sub.MediaSource), wantSource) && strings.TrimSpace(sub.MediaID) == wantMediaID)
 		if !matchedID {
 			continue
 		}

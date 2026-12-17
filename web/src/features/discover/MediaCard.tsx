@@ -56,6 +56,18 @@ function safeTrim(raw: unknown): string {
   return ''
 }
 
+export function hasExternalMediaId(item?: Pick<MediaItem, 'tmdb_id' | 'douban_id' | 'bangumi_id' | 'imdb_id'> | null): boolean {
+  if (!item) return false
+  return Boolean(item.tmdb_id || item.douban_id || item.bangumi_id || item.imdb_id)
+}
+
+export function hasExternalSubscribeId(
+  sub?: Pick<SubscribeItem, 'tmdbid' | 'doubanid' | 'bangumiid' | 'imdbid'> | null,
+): boolean {
+  if (!sub) return false
+  return Boolean(sub.tmdbid || sub.doubanid || sub.bangumiid || sub.imdbid)
+}
+
 export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null): Set<string> {
   const set = new Set<string>()
   if (!Array.isArray(subscribes)) return set
@@ -64,7 +76,7 @@ export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null):
     if (sub.doubanid) set.add(`douban:${sub.doubanid}`)
     if (sub.bangumiid) set.add(`bangumi:${sub.bangumiid}`)
     if (sub.imdbid) set.add(`imdb:${sub.imdbid}`)
-    if (sub.name) {
+    if (!hasExternalSubscribeId(sub) && sub.name) {
       const k = safeTrim(sub.name).toLowerCase()
       if (k) set.add(`title:${k}`)
     }
@@ -74,10 +86,13 @@ export function buildSubscribedMediaKeySet(subscribes?: SubscribeItem[] | null):
 
 export function isMediaInSubscribedSet(item: MediaItem, subSet?: Set<string>): boolean {
   if (!subSet || subSet.size === 0) return false
-  if (item.tmdb_id && subSet.has(`tmdb:${item.tmdb_id}`)) return true
-  if (item.douban_id && subSet.has(`douban:${item.douban_id}`)) return true
-  if (item.bangumi_id && subSet.has(`bangumi:${item.bangumi_id}`)) return true
-  if (item.imdb_id && subSet.has(`imdb:${item.imdb_id}`)) return true
+  if (hasExternalMediaId(item)) {
+    if (item.tmdb_id && subSet.has(`tmdb:${item.tmdb_id}`)) return true
+    if (item.douban_id && subSet.has(`douban:${item.douban_id}`)) return true
+    if (item.bangumi_id && subSet.has(`bangumi:${item.bangumi_id}`)) return true
+    if (item.imdb_id && subSet.has(`imdb:${item.imdb_id}`)) return true
+    return false
+  }
   const t = safeTrim(item.title).toLowerCase()
   if (t && subSet.has(`title:${t}`)) return true
   return false
@@ -90,11 +105,16 @@ export function findMatchingSubscribe(
 ): SubscribeItem | undefined {
   if (!Array.isArray(subscribes) || subscribes.length === 0) return undefined
   const titleKey = safeTrim(item.title).toLowerCase()
+  const itemHasExternalId = hasExternalMediaId(item)
   const matched = subscribes.filter(sub => {
-    if (item.tmdb_id && sub.tmdbid && sub.tmdbid === item.tmdb_id) return true
-    if (item.douban_id && sub.doubanid && String(sub.doubanid) === String(item.douban_id)) return true
-    if (item.bangumi_id && sub.bangumiid && String(sub.bangumiid) === String(item.bangumi_id)) return true
-    if (item.imdb_id && sub.imdbid && sub.imdbid === item.imdb_id) return true
+    if (itemHasExternalId) {
+      if (item.tmdb_id && sub.tmdbid && sub.tmdbid === item.tmdb_id) return true
+      if (item.douban_id && sub.doubanid && String(sub.doubanid) === String(item.douban_id)) return true
+      if (item.bangumi_id && sub.bangumiid && String(sub.bangumiid) === String(item.bangumi_id)) return true
+      if (item.imdb_id && sub.imdbid && sub.imdbid === item.imdb_id) return true
+      return false
+    }
+    if (hasExternalSubscribeId(sub)) return false
     if (titleKey && safeTrim(sub.name).toLowerCase() === titleKey) return true
     return false
   })
@@ -374,9 +394,12 @@ export function MediaCard({
   const handleSubscribeClick = (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
+    const resolvedSource =
+      item.source || (fallbackSource ? (fallbackSource === 'tmdb' ? 'themoviedb' : fallbackSource) : undefined)
     if (onSubscribe) {
       onSubscribe({
         ...item,
+        source: resolvedSource,
         type: typeLabel === '其他' ? fallbackType || '电影' : typeLabel,
       })
     } else if (typeLabel === '电视剧') {

@@ -24,6 +24,7 @@ import type { EpisodeGroup, MediaItem, MediaSeason, SubscribeItem } from '@/lib/
 import {
   extractCreatedSubscribeId,
   fetchCreatedSubscribeForEdit,
+  resolveSubscribeMediaIdentity,
   useOpenEditAfterAddSubscribe,
 } from '@/features/subscribe/subscribePreferences'
 
@@ -206,12 +207,17 @@ export function SubscribeSeasonDialog({
     const safeStr = (v: unknown) => (typeof v === 'string' ? v.trim() : typeof v === 'number' ? String(v) : '')
     const normGroup = safeStr(episodeGroup)
     const mediaTitleKey = safeStr(media.title).toLowerCase()
+    const mediaHasExternalId = Boolean(media.tmdb_id || media.douban_id || media.bangumi_id || media.imdb_id)
     for (const sub of allSubscribes) {
-      const idMatch =
-        (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
-        (media.douban_id && String(sub.doubanid) === String(media.douban_id)) ||
-        (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) ||
-        (mediaTitleKey && safeStr(sub.name).toLowerCase() === mediaTitleKey)
+      const subHasExternalId = Boolean(sub.tmdbid || sub.doubanid || sub.bangumiid || sub.imdbid)
+      const idMatch = mediaHasExternalId
+        ? Boolean(
+            (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
+              (media.douban_id && sub.doubanid && String(sub.doubanid) === String(media.douban_id)) ||
+              (media.bangumi_id && sub.bangumiid && String(sub.bangumiid) === String(media.bangumi_id)) ||
+              (media.imdb_id && sub.imdbid && sub.imdbid === media.imdb_id),
+          )
+        : !subHasExternalId && Boolean(mediaTitleKey && safeStr(sub.name).toLowerCase() === mediaTitleKey)
       if (!idMatch) continue
       const subGroup = safeStr(sub.episode_group)
       if (subGroup !== normGroup) continue
@@ -443,6 +449,7 @@ export function SubscribeSeasonDialog({
         const seasonMeta = seasons.find(s => s.season_number === sn)
 
         if (wantSelected && !existing) {
+          const identity = resolveSubscribeMediaIdentity(media)
           const payload = {
             name: media.title || media.original_title || '未命名剧集',
             year: media.year || '',
@@ -451,6 +458,7 @@ export function SubscribeSeasonDialog({
             imdbid: media.imdb_id,
             doubanid: media.douban_id,
             bangumiid: media.bangumi_id ? Number(media.bangumi_id) : undefined,
+            ...identity,
             season: sn,
             total_episode: seasonMeta?.episode_count || undefined,
             episode_group: episodeGroup || '',
