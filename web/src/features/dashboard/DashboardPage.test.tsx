@@ -731,4 +731,187 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
       expect(refreshBtn).toHaveAttribute('aria-busy', 'false')
     })
   })
+
+  it('MediaRecommendHeroWidget 支持 7 大平台分组选择、单源快切、多源混合勾选与竖图海报优雅适配', async () => {
+    const onChangeSources = vi.fn()
+    const { rerender } = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['discover/bilibili?mtype=bangumi&order=2']}
+          onChangeSources={onChangeSources}
+          items={[
+            {
+              title: '凡人修仙传',
+              year: '2026',
+              type: '电视剧',
+              media_id: 'md28223043',
+              poster_path: 'https://i0.hdslb.com/bfs/bangumi/fanren.jpg',
+              _sourceId: 'discover/bilibili?mtype=bangumi&order=2',
+              _sourceLabel: 'B站热门番剧',
+              _fallbackSource: 'bilibili',
+              _fallbackType: '电视剧',
+            },
+          ]}
+        />,
+      ),
+    )
+
+    // 1. 仅竖图 poster_path 时渲染右侧高清竖版海报卡 + 走防盗链代理 + 正确构造 B站详情跳转链接（带 title/year）
+    expect(screen.getByTestId('hero-poster-card')).toBeInTheDocument()
+    const posterImg = screen.getByAltText('凡人修仙传') as HTMLImageElement
+    expect(posterImg.src).toContain(encodeURIComponent('https://i0.hdslb.com/bfs/bangumi/fanren.jpg'))
+    const detailLink = screen.getByRole('link', { name: '查看 凡人修仙传 详情' })
+    expect(detailLink.getAttribute('href')).toContain('/media/bilibili%3Amd28223043?')
+    expect(detailLink.getAttribute('href')).toContain('year=2026')
+
+    // 2. 打开分组数据源选择器，确认 7 大平台分组全部呈现
+    const triggerBtn = screen.getByRole('button', { name: /选择推荐数据源，当前：B站热门番剧/ })
+    fireEvent.click(triggerBtn)
+    for (const groupName of ['TheMovieDb', '豆瓣', 'Bangumi', 'AniList', '哔哩哔哩', '腾讯视频', '芒果TV']) {
+      expect(screen.getByRole('group', { name: groupName })).toBeInTheDocument()
+    }
+
+    // 3. 单源快切模式点击「每日放送」立即切换并关闭浮层
+    fireEvent.click(screen.getByRole('button', { name: '每日放送' }))
+    expect(onChangeSources).toHaveBeenCalledWith(['recommend/bangumi_calendar'])
+    await waitFor(() => {
+      expect(screen.queryByRole('group', { name: 'TheMovieDb' })).toBeNull()
+    })
+
+    // 4. 多源混合模式勾选第 2 个源，触发标签切换为「混合推荐 · 2 源」并展示来源角标
+    rerender(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['recommend/bangumi_calendar']}
+          onChangeSources={onChangeSources}
+          items={[
+            {
+              title: '葬送的芙莉莲',
+              year: '2026',
+              bangumi_id: 400602,
+              poster_path: 'https://lain.bgm.tv/frieren.jpg',
+              _sourceId: 'recommend/bangumi_calendar',
+              _sourceLabel: 'Bangumi 每日放送',
+              _fallbackSource: 'bangumi',
+              _fallbackType: '电视剧',
+            },
+          ]}
+        />,
+      ),
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /选择推荐数据源，当前：Bangumi 每日放送/ }))
+    fireEvent.click(screen.getByRole('tab', { name: '多源混合' }))
+    fireEvent.click(screen.getByRole('button', { name: '热门趋势' }))
+    expect(onChangeSources).toHaveBeenLastCalledWith(['recommend/bangumi_calendar', 'recommend/tmdb_trending'])
+    // 多源勾选时弹窗保持开启便于继续多选
+    expect(screen.getByRole('group', { name: 'TheMovieDb' })).toBeInTheDocument()
+
+    // 重新渲染为 2 源混合态，验证触发按钮文案与来源徽标
+    rerender(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['recommend/bangumi_calendar', 'recommend/tmdb_trending']}
+          onChangeSources={onChangeSources}
+          items={[
+            {
+              title: '葬送的芙莉莲',
+              year: '2026',
+              bangumi_id: 400602,
+              poster_path: 'https://lain.bgm.tv/frieren.jpg',
+              _sourceId: 'recommend/bangumi_calendar',
+              _sourceLabel: 'Bangumi 每日放送',
+              _fallbackSource: 'bangumi',
+              _fallbackType: '电视剧',
+            },
+            {
+              title: '沙丘 2',
+              year: '2024',
+              tmdb_id: 693134,
+              backdrop_path: '/dune2.jpg',
+              _sourceId: 'recommend/tmdb_trending',
+              _sourceLabel: '热门趋势',
+              _fallbackSource: 'tmdb',
+            },
+          ]}
+        />,
+      ),
+    )
+    expect(screen.getByRole('button', { name: /选择推荐数据源，当前：混合推荐 · 2 源/ })).toBeInTheDocument()
+    expect(screen.getByText('Bangumi 每日放送')).toBeInTheDocument()
+  })
+
+  it('DashboardPage 推荐媒体支持旧 localStorage 兼容、并行拉取多源去重轮播与持久化保存', async () => {
+    // 预设老用户 localStorage 单字符串路径 + 开启推荐媒体卡片
+    localStorage.setItem('mp-neo-dashboard-recommend-source', 'recommend/douban_movie_hot')
+    useUIStore.getState().setBentoWidgetsVisible(['mediaRecommend'])
+
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, unknown>) => {
+      if (url === 'recommend/douban_movie_hot') {
+        return [
+          { title: '好东西', year: '2024', type: '电影', douban_id: '36151692', poster_path: 'https://img.douban.com/a.jpg' },
+        ]
+      }
+      if (url === 'discover/tencentvideo' && params?.mtype === 'tv') {
+        return [
+          // 与豆瓣同名同年份，测试跨源去重
+          { title: '好东西', year: '2024', media_id: 'tx001', poster_path: 'https://v.qq.com/dup.jpg' },
+          { title: '庆余年第二季', year: '2024', type: '电视剧', media_id: 'tx002', poster_path: 'https://v.qq.com/qyn2.jpg' },
+        ]
+      }
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'storage/usage/u115') return { configured: false }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    render(wrapQuery(<DashboardPage />))
+
+    // 1. 平滑恢复旧 localStorage 中的豆瓣热门电影
+    expect(await screen.findByRole('heading', { name: '好东西' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /选择推荐数据源，当前：豆瓣热门电影/ })).toBeInTheDocument()
+
+    // 2. 打开菜单切到多源混合，追加勾选腾讯视频「热门电视剧」
+    fireEvent.click(screen.getByRole('button', { name: /选择推荐数据源，当前：豆瓣热门电影/ }))
+    fireEvent.click(screen.getByRole('tab', { name: '多源混合' }))
+    const txGroup = screen.getByRole('group', { name: '腾讯视频' })
+    const txTvBtn = Array.from(txGroup.querySelectorAll('button')).find(b => b.textContent?.includes('热门电视剧'))!
+    fireEvent.click(txTvBtn)
+
+    // 3. 并行拉取 discover/tencentvideo 并自动去重，仅产出 2 帧（好东西 + 庆余年第二季）
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith(
+        'discover/tencentvideo',
+        expect.objectContaining({ mtype: 'tv', sort: '75', exclude_short_drama: true }),
+      )
+    })
+    expect(screen.getByRole('button', { name: /选择推荐数据源，当前：混合推荐 · 2 源/ })).toBeInTheDocument()
+
+    // 点击「下一条推荐」验证第 2 帧为去重后的「庆余年第二季」且链接指向 tencentvideo
+    fireEvent.click(screen.getByRole('button', { name: '下一条推荐' }))
+    expect(await screen.findByRole('heading', { name: '庆余年第二季' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '查看 庆余年第二季 详情' }).getAttribute('href')).toContain(
+      '/media/tencentvideo%3Atx002?',
+    )
+
+    // 4. localStorage 与服务端 user/config 均持久化了多源选择
+    expect(JSON.parse(localStorage.getItem('mp-neo-dashboard-recommend-source') || '{}')).toEqual({
+      mode: 'multi',
+      sources: ['recommend/douban_movie_hot', 'discover/tencentvideo?mtype=tv&sort=75'],
+    })
+    await waitFor(
+      () => {
+        expect(postSpy).toHaveBeenCalledWith('user/config/DashboardRecommendSources', {
+          mode: 'multi',
+          sources: ['recommend/douban_movie_hot', 'discover/tencentvideo?mtype=tv&sort=75'],
+        })
+      },
+      { timeout: 1500 },
+    )
+  })
 })

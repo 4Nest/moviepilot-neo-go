@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -51,7 +51,6 @@ import {
   AiringTodayWidget,
   Cloud115Widget,
   CpuWidget,
-  DASHBOARD_RECOMMEND_SOURCES,
   type DashboardMemoryPayload,
   type DashboardScheduleItem,
   type DashboardSystemPayload,
@@ -75,8 +74,17 @@ import {
   SystemInfoWidget,
   WeeklyOverviewWidget,
 } from './DashboardWidgets'
+import {
+  RECOMMEND_SOURCE_REMOTE_CONFIG_KEY,
+  type DashboardRecommendSlideItem,
+  type DashboardRecommendSource,
+  getRecommendSourceById,
+  loadLocalRecommendSources,
+  mergeRecommendSlides,
+  parsePersistedRecommendSources,
+  saveLocalRecommendSources,
+} from './recommendSources'
 
-const RECOMMEND_SOURCE_KEY = 'mp-neo-dashboard-recommend-source'
 const GRID_LAYOUT_STORAGE_KEY = 'mp-neo-dashboard-grid-layout'
 
 type WidgetColSpan = 4 | 6 | 8 | 12
@@ -470,15 +478,12 @@ export default function DashboardPage() {
   const cardBodyRefs = useRef<Partial<Record<BentoWidgetId, HTMLDivElement | null>>>({})
   const undoTimerRef = useRef<number | null>(null)
 
-  const [recommendSource, setRecommendSource] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(RECOMMEND_SOURCE_KEY)
-      if (saved && DASHBOARD_RECOMMEND_SOURCES.some(s => s.id === saved)) return saved
-    } catch {
-      // ignore
-    }
-    return DASHBOARD_RECOMMEND_SOURCES[0].id
-  })
+  const [recommendSources, setRecommendSources] = useState<string[]>(() => loadLocalRecommendSources())
+  const [cachedRecommendItems, setCachedRecommendItems] = useState<DashboardRecommendSlideItem[]>([])
+  const recommendSaveTimerRef = useRef<number | null>(null)
+  const recommendDirtyRef = useRef(false)
+  const recommendVersionRef = useRef(0)
+  const recommendRemoteAbortRef = useRef<AbortController | null>(null)
 
   const [cpuHistory, setCpuHistory] = useState<number[]>([0, 0])
   const [memHistory, setMemHistory] = useState<number[]>([0, 0])
@@ -549,11 +554,59 @@ export default function DashboardPage() {
       unmountedRef.current = true
       remoteLoadAbortRef.current?.abort()
       remoteLoadAbortRef.current = null
+      recommendRemoteAbortRef.current?.abort()
+      recommendRemoteAbortRef.current = null
+      if (recommendSaveTimerRef.current) {
+        window.clearTimeout(recommendSaveTimerRef.current)
+        recommendSaveTimerRef.current = null
+      }
       resizeCleanupRef.current?.()
       resizeCleanupRef.current = null
       if (undoTimerRef.current) {
         window.clearTimeout(undoTimerRef.current)
         undoTimerRef.current = null
+      }
+    }
+  }, [])
+
+  // 跨设备/重新登录同步推荐数据源偏好（本地 localStorage 优先初始化，服务端有合法配置时平滑对齐）
+  useEffect(() => {
+    let cancelled = false
+    const controller = new AbortController()
+    recommendRemoteAbortRef.current = controller
+    const loadStartVersion = recommendVersionRef.current
+    void api
+      .get<{ data?: { value?: unknown } }>(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, undefined, {
+        signal: controller.signal,
+      })
+      .then(res => {
+        if (
+          cancelled ||
+          unmountedRef.current ||
+          controller.signal.aborted ||
+          recommendDirtyRef.current ||
+          recommendVersionRef.current !== loadStartVersion
+        ) {
+          return
+        }
+        const parsed = parsePersistedRecommendSources(res?.data?.value)
+        if (!parsed) return
+        setRecommendSources(parsed)
+        saveLocalRecommendSources(parsed)
+      })
+      .catch(() => {
+        // 远端无配置或请求已中止时保持本地兜底
+      })
+      .finally(() => {
+        if (recommendRemoteAbortRef.current === controller) {
+          recommendRemoteAbortRef.current = null
+        }
+      })
+    return () => {
+      cancelled = true
+      controller.abort()
+      if (recommendRemoteAbortRef.current === controller) {
+        recommendRemoteAbortRef.current = null
       }
     }
   }, [])
@@ -1018,14 +1071,59 @@ export default function DashboardPage() {
     enabled: visibleSet.has('mediaStatistic'),
   })
 
-  const recommendQ = useQuery({
-    queryKey: ['dashboard', 'recommend', recommendSource],
-    queryFn: async () => unwrapArray<MediaItem>(await api.get(recommendSource)),
-    enabled: visibleSet.has('mediaRecommend'),
-    placeholderData: keepPreviousData,
-    staleTime: 5 * 60_000,
-    retry: false,
+  const activeRecommendSourceConfigs = useMemo<DashboardRecommendSource[]>(
+    () =>
+      recommendSources
+        .map(id => getRecommendSourceById(id))
+        .filter((s): s is DashboardRecommendSource => Boolean(s)),
+    [recommendSources],
+  )
+
+  const recommendQueries = useQueries({
+    queries: activeRecommendSourceConfigs.map(src => ({
+      queryKey: ['dashboard', 'recommend', src.id] as const,
+      queryFn: async () => unwrapArray<MediaItem>(await api.get(src.apiPath, src.apiParams)),
+      enabled: visibleSet.has('mediaRecommend'),
+      staleTime: 5 * 60_000,
+      retry: false,
+    })),
   })
+
+  const recommendDataSignature = recommendQueries
+    .map((q, idx) => `${activeRecommendSourceConfigs[idx]?.id || idx}:${q.dataUpdatedAt}:${q.data?.length ?? 0}`)
+    .join('|')
+
+  const mergedRecommendItems = useMemo(() => {
+    const buckets = activeRecommendSourceConfigs.map((source, idx) => ({
+      source,
+      items: recommendQueries[idx]?.data || [],
+    }))
+    return mergeRecommendSlides(buckets)
+    // 仅在选中源配置或任一查询数据更新时重算，避免 useQueries 每次返回新数组引用触发无效重渲染
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRecommendSourceConfigs, recommendDataSignature])
+
+  useEffect(() => {
+    if (mergedRecommendItems.length > 0) {
+      setCachedRecommendItems(prev => (prev === mergedRecommendItems ? prev : mergedRecommendItems))
+    }
+  }, [mergedRecommendItems])
+
+  const recommendLoading =
+    recommendQueries.length > 0 &&
+    mergedRecommendItems.length === 0 &&
+    recommendQueries.some(q => q.isLoading)
+  const recommendFetching = recommendQueries.some(q => q.isFetching)
+  const recommendError =
+    recommendQueries.length > 0 &&
+    mergedRecommendItems.length === 0 &&
+    recommendQueries.every(q => q.isError)
+  const displayRecommendItems =
+    mergedRecommendItems.length > 0
+      ? mergedRecommendItems
+      : recommendLoading
+        ? cachedRecommendItems
+        : []
 
   const recentImportsQ = useQuery({
     queryKey: ['history', 'transfer', 'dashboard'],
@@ -1221,14 +1319,32 @@ export default function DashboardPage() {
     [runningJobIds, triggerJobMut],
   )
 
-  const handleChangeRecommendSource = (next: string) => {
-    setRecommendSource(next)
-    try {
-      localStorage.setItem(RECOMMEND_SOURCE_KEY, next)
-    } catch {
-      // ignore
-    }
-  }
+  const handleChangeRecommendSources = useCallback((nextIds: string[]) => {
+    const normalized = saveLocalRecommendSources(nextIds)
+    const saveVersion = ++recommendVersionRef.current
+    recommendDirtyRef.current = true
+    recommendRemoteAbortRef.current?.abort()
+    recommendRemoteAbortRef.current = null
+    setRecommendSources(normalized)
+
+    if (recommendSaveTimerRef.current) window.clearTimeout(recommendSaveTimerRef.current)
+    recommendSaveTimerRef.current = window.setTimeout(() => {
+      void api
+        .post(`user/config/${RECOMMEND_SOURCE_REMOTE_CONFIG_KEY}`, {
+          mode: normalized.length > 1 ? 'multi' : 'single',
+          sources: normalized,
+        })
+        .then(() => {
+          if (unmountedRef.current) return
+          if (saveVersion === recommendVersionRef.current) {
+            recommendDirtyRef.current = false
+          }
+        })
+        .catch(() => {
+          // 远端同步失败时保留本地 localStorage 持久化，静默降级
+        })
+    }, 350)
+  }, [])
 
   const openGlobalShortcut = (modal: ActiveShortcutModal) => {
     if (typeof window !== 'undefined') {
@@ -1320,14 +1436,20 @@ export default function DashboardPage() {
       case 'mediaRecommend':
         return (
           <MediaRecommendHeroWidget
-            items={recommendQ.data || []}
-            loading={recommendQ.isLoading}
-            fetching={recommendQ.isFetching && !recommendQ.isLoading}
-            error={recommendQ.isError}
+            items={displayRecommendItems}
+            loading={recommendLoading && displayRecommendItems.length === 0}
+            fetching={recommendFetching && (!recommendLoading || displayRecommendItems.length > 0)}
+            error={recommendError}
             hasCustomHeight={hasCustomHeight}
-            sourcePath={recommendSource}
-            onChangeSource={handleChangeRecommendSource}
-            onRetry={() => void recommendQ.refetch()}
+            sourcePath={recommendSources[0]}
+            selectedSourceIds={recommendSources}
+            onChangeSource={path => handleChangeRecommendSources([path])}
+            onChangeSources={handleChangeRecommendSources}
+            onRetry={() => {
+              for (const q of recommendQueries) {
+                void q.refetch()
+              }
+            }}
           />
         )
       case 'recentImports':

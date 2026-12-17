@@ -8,6 +8,7 @@ import {
   ArrowUpRight,
   BookText,
   CalendarDays,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -21,6 +22,7 @@ import {
   Film,
   FlaskConical,
   FolderOpen,
+  Layers,
   ListVideo,
   HardDrive,
   ImageOff,
@@ -45,10 +47,9 @@ import type { ActiveShortcutModal } from '@/app/ShortcutModals'
 import {
   Badge,
   Button,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   ProgressiveGrid,
   Skeleton,
   StatusDot,
@@ -69,7 +70,6 @@ import type {
   Cloud139StatusInfo,
   CloudGuardStatus,
   DownloaderInfo,
-  MediaItem,
   MediaStatistic,
   StorageStat,
   SubscribeCalendarEpisode,
@@ -78,6 +78,19 @@ import type {
   TransferHistoryItem,
 } from '@/lib/api/types'
 import { buildMediaDetailHref } from '@/features/discover/mediaHref'
+import {
+  DASHBOARD_RECOMMEND_GROUPS,
+  DASHBOARD_RECOMMEND_SOURCES,
+  DEFAULT_RECOMMEND_SOURCE_ID,
+  MAX_RECOMMEND_SOURCES,
+  MULTI_SOURCE_MAX_SLIDES,
+  SINGLE_SOURCE_MAX_SLIDES,
+  type DashboardRecommendSlideItem,
+  getRecommendSourceById,
+  normalizeRecommendSourceIds,
+} from './recommendSources'
+
+export { DASHBOARD_RECOMMEND_SOURCES }
 
 export interface MediaServerLatestItem {
   id?: string | number
@@ -1230,14 +1243,6 @@ export function MediaStatisticWidget({
 }
 
 /* ==================== 3. 2:1 宽银幕轮播 Hero (mediaRecommend) ==================== */
-export const DASHBOARD_RECOMMEND_SOURCES = [
-  { id: 'recommend/tmdb_trending', label: '热门趋势', fallbackSource: 'tmdb' as const },
-  { id: 'recommend/tmdb_movies', label: 'TMDB 电影', fallbackSource: 'tmdb' as const },
-  { id: 'recommend/tmdb_tvs', label: 'TMDB 剧集', fallbackSource: 'tmdb' as const },
-  { id: 'recommend/douban_movie_hot', label: '豆瓣热门电影', fallbackSource: 'douban' as const },
-  { id: 'recommend/douban_tv_hot', label: '豆瓣热门剧集', fallbackSource: 'douban' as const },
-] as const
-
 export function MediaRecommendHeroWidget({
   items,
   loading,
@@ -1245,30 +1250,62 @@ export function MediaRecommendHeroWidget({
   error = false,
   hasCustomHeight = false,
   sourcePath,
+  selectedSourceIds,
   onChangeSource,
+  onChangeSources,
   onRetry,
 }: {
-  items: MediaItem[]
+  items: DashboardRecommendSlideItem[]
   loading: boolean
   fetching?: boolean
   error?: boolean
   hasCustomHeight?: boolean
-  sourcePath: string
-  onChangeSource: (path: string) => void
+  sourcePath?: string
+  selectedSourceIds?: string[]
+  onChangeSource?: (path: string) => void
+  onChangeSources?: (paths: string[]) => void
   onRetry?: () => void
 }) {
-  const slides = useMemo(() => {
+  const effectiveSourceIds = useMemo(
+    () =>
+      normalizeRecommendSourceIds(
+        selectedSourceIds && selectedSourceIds.length > 0 ? selectedSourceIds : sourcePath || DEFAULT_RECOMMEND_SOURCE_ID,
+      ),
+    [selectedSourceIds, sourcePath],
+  )
+  const isMultiSelected = effectiveSourceIds.length > 1
+  const selectedSourceSet = useMemo(() => new Set(effectiveSourceIds), [effectiveSourceIds])
+  const selectedSources = useMemo(
+    () =>
+      effectiveSourceIds
+        .map(id => getRecommendSourceById(id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s)),
+    [effectiveSourceIds],
+  )
+  const primarySource = selectedSources[0] || DASHBOARD_RECOMMEND_SOURCES[0]
+  const supportsMultiMode = Boolean(onChangeSources)
+
+  const slides = useMemo<DashboardRecommendSlideItem[]>(() => {
     const valid = items.filter(it => Boolean(it.title && (it.backdrop_path || it.poster_path)))
+    const limit = isMultiSelected ? MULTI_SOURCE_MAX_SLIDES : SINGLE_SOURCE_MAX_SLIDES
+    // 若调用方已通过 mergeRecommendSlides 做好多源交错排序（携带 _sourceId），保留交错顺序
+    if (isMultiSelected && valid.some(it => Boolean(it._sourceId))) {
+      return valid.slice(0, limit)
+    }
     const withBackdrop = valid.filter(it => Boolean(it.backdrop_path))
     const posterOnly = valid.filter(it => !it.backdrop_path)
-    return [...withBackdrop, ...posterOnly].slice(0, 5)
-  }, [items])
+    return [...withBackdrop, ...posterOnly].slice(0, limit)
+  }, [items, isMultiSelected])
 
+  const sourceKey = effectiveSourceIds.join(',')
   const slideSignature = useMemo(
-    () => slides.map(s => `${s.tmdb_id || s.douban_id || s.title || ''}`).join('|'),
+    () =>
+      slides
+        .map(s => `${s._sourceId || ''}:${s.tmdb_id || s.douban_id || s.bangumi_id || s.anilist_id || s.media_id || s.title || ''}`)
+        .join('|'),
     [slides],
   )
-  const slideResetKey = `${sourcePath}::${slideSignature}`
+  const slideResetKey = `${sourceKey}::${slideSignature}`
 
   const [slideState, setSlideState] = useState<{ key: string; active: number; prev: number }>({
     key: slideResetKey,
@@ -1277,6 +1314,7 @@ export function MediaRecommendHeroWidget({
   })
   const [paused, setPaused] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [menuMode, setMenuMode] = useState<'single' | 'multi'>(() => (isMultiSelected ? 'multi' : 'single'))
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -1293,7 +1331,38 @@ export function MediaRecommendHeroWidget({
     return () => mq.removeEventListener?.('change', onChange)
   }, [])
 
-  // 切换数据源或推荐列表刷新时同步回退到第 0 帧，避免首帧闪现旧索引并误触发 5 张海报并发拉取
+  const handleMenuOpenChange = (open: boolean) => {
+    setMenuOpen(open)
+    if (open) {
+      setMenuMode(supportsMultiMode && isMultiSelected ? 'multi' : 'single')
+    }
+  }
+
+  const commitSources = (nextIds: string[]) => {
+    const normalized = normalizeRecommendSourceIds(nextIds)
+    if (onChangeSources) {
+      onChangeSources(normalized)
+    } else if (onChangeSource) {
+      onChangeSource(normalized[0])
+    }
+  }
+
+  const handleSelectSourceItem = (sourceId: string) => {
+    if (menuMode === 'multi' && supportsMultiMode) {
+      if (selectedSourceSet.has(sourceId)) {
+        if (effectiveSourceIds.length <= 1) return
+        commitSources(effectiveSourceIds.filter(id => id !== sourceId))
+      } else {
+        if (effectiveSourceIds.length >= MAX_RECOMMEND_SOURCES) return
+        commitSources([...effectiveSourceIds, sourceId])
+      }
+      return
+    }
+    commitSources([sourceId])
+    setMenuOpen(false)
+  }
+
+  // 切换数据源或推荐列表刷新时同步回退到第 0 帧，避免首帧闪现旧索引并误触发全量海报并发拉取
   const effectiveSlideState =
     slideState.key === slideResetKey ? slideState : { key: slideResetKey, active: 0, prev: -1 }
   const safeIndex = slides.length > 0 ? effectiveSlideState.active % slides.length : 0
@@ -1331,15 +1400,18 @@ export function MediaRecommendHeroWidget({
   }, [paused, menuOpen, prefersReducedMotion, slides.length, slideResetKey])
 
   const active = slides[safeIndex]
-  const currentSource =
-    DASHBOARD_RECOMMEND_SOURCES.find(s => s.id === sourcePath) || DASHBOARD_RECOMMEND_SOURCES[0]
+  const detailHref = active
+    ? buildMediaDetailHref(
+        active,
+        active._fallbackSource || primarySource.fallbackSource,
+        active._fallbackType || primarySource.fallbackType,
+      )
+    : '/discover'
 
-  const detailHref = active ? buildMediaDetailHref(active, currentSource.fallbackSource) : '/discover'
+  const getSlideKey = (item: DashboardRecommendSlideItem, idx: number) =>
+    `${sourceKey}-${item._sourceId || ''}-${item.tmdb_id || item.douban_id || item.bangumi_id || item.anilist_id || item.media_id || item.title || idx}-${idx}`
 
-  const getSlideKey = (item: MediaItem, idx: number) =>
-    `${sourcePath}-${item.tmdb_id || item.douban_id || item.bangumi_id || item.title || idx}-${idx}`
-
-  const resolveSlideImg = (item: MediaItem, key: string): string => {
+  const resolveSlideImg = (item: DashboardRecommendSlideItem, key: string): string => {
     const stage = imgStage[key] || (item.backdrop_path ? 'backdrop' : 'poster')
     if (stage === 'failed') return ''
     if (stage === 'backdrop' && item.backdrop_path) {
@@ -1351,7 +1423,7 @@ export function MediaRecommendHeroWidget({
     return ''
   }
 
-  const handleSlideImgError = (item: MediaItem, key: string) => {
+  const handleSlideImgError = (item: DashboardRecommendSlideItem, key: string) => {
     setImgStage(prev => {
       const cur = prev[key] || (item.backdrop_path ? 'backdrop' : 'poster')
       if (cur === 'backdrop' && item.poster_path) {
@@ -1360,6 +1432,19 @@ export function MediaRecommendHeroWidget({
       return { ...prev, [key]: 'failed' }
     })
   }
+
+  const activeSlideKey = active ? getSlideKey(active, safeIndex) : ''
+  const activeImgUrl = active ? resolveSlideImg(active, activeSlideKey) : ''
+  const activeIsPosterFallback = Boolean(
+    active &&
+      activeImgUrl &&
+      (imgStage[activeSlideKey] || (active.backdrop_path ? 'backdrop' : 'poster')) === 'poster',
+  )
+
+  const triggerLabel = isMultiSelected ? `混合推荐 · ${selectedSources.length} 源` : primarySource.label
+  const triggerTitle = isMultiSelected
+    ? `混合数据源：${selectedSources.map(s => s.label).join('、')}`
+    : `${primarySource.platformLabel} · ${primarySource.shortLabel}`
 
   return (
     <section
@@ -1383,38 +1468,166 @@ export function MediaRecommendHeroWidget({
       }}
       className={cn(
         'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
-        hasCustomHeight
-          ? 'h-full min-h-0 flex-1'
-          : 'h-full min-h-[260px] flex-1',
+        hasCustomHeight ? 'h-full min-h-0 flex-1' : 'h-full min-h-[260px] flex-1',
       )}
     >
-      {/* 顶部悬浮栏：常驻柔和可见，避免打开 Radix 下拉菜单时失去 hover 导致消失 */}
+      {/* 顶部悬浮栏：常驻柔和可见，避免打开浮层菜单时失去 hover 导致消失 */}
       <div className="absolute top-2.5 inset-x-3.5 z-[4] flex items-center justify-between gap-3 pointer-events-none">
         <span className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full bg-[var(--media-pill-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-semibold">
           <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
           <span>推荐媒体</span>
         </span>
 
-        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-          <DropdownMenuTrigger asChild>
+        <Popover open={menuOpen} onOpenChange={handleMenuOpenChange}>
+          <PopoverTrigger asChild>
             <button
               type="button"
+              title={triggerTitle}
+              aria-label={`选择推荐数据源，当前：${triggerLabel}`}
               onClick={e => e.stopPropagation()}
-              className="pointer-events-auto mp-touch-target ml-auto h-[28px] px-2.5 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
+              className="pointer-events-auto mp-touch-target ml-auto h-[28px] max-w-[190px] sm:max-w-[230px] px-2.5 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
             >
-              {fetching && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-text)]" />}
-              <span>{currentSource.label}</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+              {fetching ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-text)]" />
+              ) : isMultiSelected ? (
+                <Layers className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
+              ) : null}
+              <span className="truncate">{triggerLabel}</span>
+              <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 opacity-80 transition-transform duration-150', menuOpen && 'rotate-180')} />
             </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            {DASHBOARD_RECOMMEND_SOURCES.map(src => (
-              <DropdownMenuItem key={src.id} onSelect={() => onChangeSource(src.id)}>
-                {src.label}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+          </PopoverTrigger>
+          <PopoverContent
+            align="end"
+            sideOffset={6}
+            onClick={e => e.stopPropagation()}
+            className="w-[min(308px,calc(100vw-24px))] p-0 overflow-hidden"
+          >
+            {/* 顶部模式切换与计数条 */}
+            <div className="px-2.5 py-2 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 bg-[var(--bg-elevated)]">
+              {supportsMultiMode ? (
+                <div role="tablist" aria-label="推荐源选择模式" className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={menuMode === 'single'}
+                    onClick={() => setMenuMode('single')}
+                    className={cn(
+                      'h-6 px-2.5 rounded-[5px] text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
+                      menuMode === 'single'
+                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] shadow-xs'
+                        : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                    )}
+                  >
+                    单源快切
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={menuMode === 'multi'}
+                    onClick={() => setMenuMode('multi')}
+                    className={cn(
+                      'h-6 px-2.5 rounded-[5px] text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
+                      menuMode === 'multi'
+                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] shadow-xs'
+                        : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                    )}
+                  >
+                    多源混合
+                  </button>
+                </div>
+              ) : (
+                <span className="text-[12px] font-semibold text-[var(--fg-primary)] px-0.5">推荐数据源</span>
+              )}
+
+              {menuMode === 'multi' && supportsMultiMode ? (
+                <div className="flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] tabular-nums">
+                  <span>
+                    已选 {effectiveSourceIds.length}/{MAX_RECOMMEND_SOURCES}
+                  </span>
+                  {effectiveSourceIds.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => commitSources([primarySource.id])}
+                      className="text-[var(--accent-text)] hover:underline cursor-pointer rounded px-1 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+                    >
+                      仅留首项
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <span className="text-[11px] text-[var(--fg-muted)]">点击即切换</span>
+              )}
+            </div>
+
+            {/* 按平台分组的紧凑数据源列表 */}
+            <div className="max-h-[380px] overflow-y-auto px-2 py-2 space-y-2.5">
+              {DASHBOARD_RECOMMEND_GROUPS.map(group => (
+                <div key={group.platform} role="group" aria-label={group.label}>
+                  <div className="px-1.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-[var(--fg-muted)] flex items-center justify-between">
+                    <span>{group.label}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {group.sources.map(src => {
+                      const isSelected = selectedSourceSet.has(src.id)
+                      const isDisabledInMulti =
+                        menuMode === 'multi' &&
+                        supportsMultiMode &&
+                        !isSelected &&
+                        effectiveSourceIds.length >= MAX_RECOMMEND_SOURCES
+                      const isLastRemaining =
+                        menuMode === 'multi' &&
+                        supportsMultiMode &&
+                        isSelected &&
+                        effectiveSourceIds.length <= 1
+                      return (
+                        <button
+                          key={src.id}
+                          type="button"
+                          disabled={isDisabledInMulti}
+                          aria-pressed={isSelected}
+                          title={
+                            isDisabledInMulti
+                              ? `最多同时混合 ${MAX_RECOMMEND_SOURCES} 个数据源`
+                              : isLastRemaining
+                                ? '至少保留 1 个数据源'
+                                : `${group.label} · ${src.shortLabel}`
+                          }
+                          onClick={() => handleSelectSourceItem(src.id)}
+                          className={cn(
+                            'h-8 px-2 rounded-[7px] text-[12px] leading-none flex items-center gap-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
+                            isDisabledInMulti
+                              ? 'opacity-45 cursor-not-allowed text-[var(--fg-muted)]'
+                              : isSelected
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium cursor-pointer'
+                                : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer',
+                          )}
+                        >
+                          {menuMode === 'multi' && supportsMultiMode && (
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                'h-3.5 w-3.5 rounded-[4px] border shrink-0 inline-flex items-center justify-center transition-colors',
+                                isSelected
+                                  ? 'bg-[var(--accent-primary)] border-[var(--accent-primary)] text-[var(--accent-fg)]'
+                                  : 'border-[var(--border-strong)] bg-transparent',
+                              )}
+                            >
+                              {isSelected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                            </span>
+                          )}
+                          <span className="truncate flex-1">{src.shortLabel}</span>
+                          {menuMode === 'single' && isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </PopoverContent>
+        </Popover>
       </div>
 
       {loading && slides.length === 0 ? (
@@ -1435,7 +1648,7 @@ export function MediaRecommendHeroWidget({
         </div>
       ) : (
         <>
-          {/* 仅挂载当前帧、上一帧（淡出过渡）与下一帧（预热），避免首屏并发拉取 5 张全尺寸横幅图 */}
+          {/* 仅挂载当前帧、上一帧（淡出过渡）与下一帧（预热），避免首屏并发拉取全量横幅图 */}
           {slides.map((item, idx) => {
             if (idx !== safeIndex && idx !== nextIndex && idx !== prevIndex) return null
             const slideKey = getSlideKey(item, idx)
@@ -1452,17 +1665,43 @@ export function MediaRecommendHeroWidget({
                 )}
               >
                 {imgUrl ? (
-                  <img
-                    src={imgUrl}
-                    alt={item.title || ''}
-                    loading={isCurrent ? 'eager' : 'lazy'}
-                    decoding="async"
-                    onError={() => handleSlideImgError(item, slideKey)}
-                    className={cn(
-                      'w-full h-full object-cover',
-                      isPosterFallback ? 'object-center' : 'object-top',
-                    )}
-                  />
+                  isPosterFallback ? (
+                    <>
+                      {/* 竖图适配：宽屏柔焦氛围底图 + 右侧高清 2:3 竖版海报卡，避免人脸裁切失真 */}
+                      <img
+                        src={imgUrl}
+                        alt=""
+                        aria-hidden="true"
+                        loading={isCurrent ? 'eager' : 'lazy'}
+                        decoding="async"
+                        className="w-full h-full object-cover object-[50%_22%] sm:object-center sm:scale-110 sm:blur-2xl sm:opacity-65 sm:saturate-125"
+                      />
+                      <div
+                        data-testid="hero-poster-card"
+                        className="hidden sm:flex items-center justify-end absolute right-[24px] top-[44px] bottom-[44px] z-[1] pointer-events-none"
+                      >
+                        <div className="h-full max-h-[224px] aspect-[2/3] rounded-[10px] overflow-hidden border border-white/18 bg-black/35 shadow-[0_14px_34px_rgba(0,0,0,0.58)]">
+                          <img
+                            src={imgUrl}
+                            alt={item.title || ''}
+                            loading={isCurrent ? 'eager' : 'lazy'}
+                            decoding="async"
+                            onError={() => handleSlideImgError(item, slideKey)}
+                            className="w-full h-full object-cover object-top"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <img
+                      src={imgUrl}
+                      alt={item.title || ''}
+                      loading={isCurrent ? 'eager' : 'lazy'}
+                      decoding="async"
+                      onError={() => handleSlideImgError(item, slideKey)}
+                      className="w-full h-full object-cover object-top"
+                    />
+                  )
                 ) : (
                   <div className="w-full h-full [background:var(--media-stage-fallback)]" />
                 )}
@@ -1475,18 +1714,29 @@ export function MediaRecommendHeroWidget({
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 z-[1]"
             style={{
-              background:
-                'linear-gradient(180deg, rgba(6,10,18,0.28) 0%, rgba(6,10,18,0.06) 36%, rgba(6,10,18,0.86) 100%), linear-gradient(90deg, rgba(6,10,18,0.62) 0%, rgba(6,10,18,0.22) 48%, transparent 72%)',
+              background: activeIsPosterFallback
+                ? 'linear-gradient(180deg, rgba(6,10,18,0.34) 0%, rgba(6,10,18,0.16) 36%, rgba(6,10,18,0.86) 100%), linear-gradient(90deg, rgba(6,10,18,0.72) 0%, rgba(6,10,18,0.38) 54%, rgba(6,10,18,0.18) 100%)'
+                : 'linear-gradient(180deg, rgba(6,10,18,0.28) 0%, rgba(6,10,18,0.06) 36%, rgba(6,10,18,0.86) 100%), linear-gradient(90deg, rgba(6,10,18,0.62) 0%, rgba(6,10,18,0.22) 48%, transparent 72%)',
             }}
           />
 
-          {/* 单一语义主链接：承载左下标题简介与右下查看详情胶囊，键盘焦点唯一且清晰可见 */}
+          {/* 单一语义主链接：承载左下标题简介与查看详情胶囊，键盘焦点唯一且清晰可见 */}
           <Link
             to={detailHref}
             aria-label={active?.title ? `查看 ${active.title} 详情` : '查看推荐媒体详情'}
             className="group/link absolute inset-0 z-[2] block focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-[var(--accent-primary)] rounded-[inherit]"
           >
-            <div className="absolute left-4 sm:left-[20px] bottom-8 sm:bottom-9 max-w-[calc(100%-32px)] sm:max-w-[min(640px,68%)]">
+            <div
+              className={cn(
+                'absolute left-4 sm:left-[20px] bottom-8 sm:bottom-9 max-w-[calc(100%-32px)]',
+                activeIsPosterFallback ? 'sm:max-w-[calc(100%-210px)]' : 'sm:max-w-[min(640px,68%)]',
+              )}
+            >
+              {isMultiSelected && active?._sourceLabel && (
+                <span className="mb-1 inline-flex items-center h-[20px] px-2 rounded-full bg-white/12 border border-white/14 text-[11px] font-medium text-white/90">
+                  {active._sourceLabel}
+                </span>
+              )}
               <h3 className="text-[18px] sm:text-[21px] font-semibold tracking-[-0.02em] leading-[1.2] text-white [text-shadow:0_2px_16px_rgba(0,0,0,0.82)] line-clamp-1">
                 {active?.title}
               </h3>
@@ -1504,18 +1754,29 @@ export function MediaRecommendHeroWidget({
                   {active.overview}
                 </p>
               )}
+              {activeIsPosterFallback && (
+                <span
+                  aria-hidden="true"
+                  className="mt-2.5 hidden sm:inline-flex items-center justify-center gap-1 h-7 px-3 rounded-full bg-[var(--media-pill-bg)] group-hover/link:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-xs font-medium transition-colors"
+                >
+                  <span>查看详情</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </span>
+              )}
             </div>
 
-            <span
-              aria-hidden="true"
-              className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[20px] bottom-9 h-8 px-3.5 rounded-full bg-[var(--media-pill-bg)] group-hover/link:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-xs font-medium transition-colors"
-            >
-              <span>查看详情</span>
-              <ChevronRight className="h-3.5 w-3.5" />
-            </span>
+            {!activeIsPosterFallback && (
+              <span
+                aria-hidden="true"
+                className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[20px] bottom-9 h-8 px-3.5 rounded-full bg-[var(--media-pill-bg)] group-hover/link:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-xs font-medium transition-colors"
+              >
+                <span>查看详情</span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </span>
+            )}
           </Link>
 
-          {/* 底部 5 条宽热区指示条 + 左右翻页箭（焦点可达） */}
+          {/* 底部宽热区指示条 + 左右翻页箭（焦点可达，自动适配 5/8 帧宽度） */}
           {slides.length > 1 && (
             <>
               <button
@@ -1530,9 +1791,10 @@ export function MediaRecommendHeroWidget({
                 <ChevronLeft className="h-4 w-4" />
               </button>
 
-              <div className="absolute bottom-[4px] sm:bottom-[6px] inset-x-[14%] sm:inset-x-[24%] z-[3] flex items-center justify-center gap-1 sm:gap-1.5">
+              <div className="absolute bottom-[4px] sm:bottom-[6px] inset-x-[12%] sm:inset-x-[20%] z-[3] flex items-center justify-center gap-0.5 sm:gap-1.5">
                 {slides.map((_, idx) => {
                   const isActive = idx === safeIndex
+                  const compactDots = slides.length > 5
                   return (
                     <button
                       key={idx}
@@ -1543,14 +1805,18 @@ export function MediaRecommendHeroWidget({
                         e.stopPropagation()
                         goToSlide(idx)
                       }}
-                      className="group/dot mp-touch-target min-w-6 min-h-6 px-1 inline-flex items-center justify-center cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
+                      className="group/dot mp-touch-target min-w-5 sm:min-w-6 min-h-6 px-0.5 sm:px-1 inline-flex items-center justify-center cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                     >
                       <span
                         className={cn(
                           'block h-[3px] rounded-full transition-[width,background-color] duration-200 motion-reduce:transition-none',
                           isActive
-                            ? 'w-[24px] sm:w-[44px] bg-[var(--accent-primary)]'
-                            : 'w-[16px] sm:w-[26px] bg-white/32 group-hover/dot:bg-white/65',
+                            ? compactDots
+                              ? 'w-[20px] sm:w-[32px] bg-[var(--accent-primary)]'
+                              : 'w-[24px] sm:w-[44px] bg-[var(--accent-primary)]'
+                            : compactDots
+                              ? 'w-[12px] sm:w-[18px] bg-white/32 group-hover/dot:bg-white/65'
+                              : 'w-[16px] sm:w-[26px] bg-white/32 group-hover/dot:bg-white/65',
                         )}
                       />
                     </button>
