@@ -836,4 +836,54 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
       expect(screen.queryByTestId('log-load-older-bar')).toBeNull()
     })
   })
+
+  it('SSE 80ms 合批窗口内点击暂停不丢失在途日志', async () => {
+    let capturedOnEvent: ((evt: { id?: string; data: string }) => void) | undefined
+    vi.spyOn(sseModule, 'createFetchSSE').mockImplementation((_url, opts) => {
+      capturedOnEvent = opts?.onEvent as ((evt: { id?: string; data: string }) => void) | undefined
+      opts?.onOpen?.()
+      return {
+        close: vi.fn(),
+        getLastEventId: vi.fn(() => '505'),
+      }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('多站聚合搜索完成：保留 12 条')).toBeTruthy()
+      expect(capturedOnEvent).toBeTypeOf('function')
+    })
+
+    // 启用 fake timers 彻底消除真实 80ms 定时器与 CI 负载的竞态，并同步验证暂停 cleanup 立即刷空合批队列
+    vi.useFakeTimers()
+    try {
+      act(() => {
+        capturedOnEvent!({
+          id: '505',
+          data: JSON.stringify({
+            seq: 505,
+            ts_ms: 1760000005000,
+            level: 'INFO',
+            scope: 'search',
+            msg: '暂停前 80ms 窗口内到达的日志不应丢失',
+          }),
+        })
+      })
+
+      // 80ms 窗口尚未到期，此时日志暂存在合批队列中尚未渲染
+      expect(screen.queryByText('暂停前 80ms 窗口内到达的日志不应丢失')).toBeNull()
+
+      // 不推进定时器，立即点击「实时」按钮暂停，cleanup 必须同步刷空合批队列
+      fireEvent.click(screen.getByRole('button', { name: /实时/ }))
+      expect(screen.getByText('暂停前 80ms 窗口内到达的日志不应丢失')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

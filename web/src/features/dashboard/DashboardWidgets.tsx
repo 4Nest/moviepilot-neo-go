@@ -77,7 +77,7 @@ import type {
   SubscribeItem,
   TransferHistoryItem,
 } from '@/lib/api/types'
-import { buildMediaDetailHref } from '@/features/discover/MediaCard'
+import { buildMediaDetailHref } from '@/features/discover/mediaHref'
 
 export interface MediaServerLatestItem {
   id?: string | number
@@ -1264,7 +1264,17 @@ export function MediaRecommendHeroWidget({
     return [...withBackdrop, ...posterOnly].slice(0, 5)
   }, [items])
 
-  const [activeIndex, setActiveIndex] = useState(0)
+  const slideSignature = useMemo(
+    () => slides.map(s => `${s.tmdb_id || s.douban_id || s.title || ''}`).join('|'),
+    [slides],
+  )
+  const slideResetKey = `${sourcePath}::${slideSignature}`
+
+  const [slideState, setSlideState] = useState<{ key: string; active: number; prev: number }>({
+    key: slideResetKey,
+    active: 0,
+    prev: -1,
+  })
   const [paused, setPaused] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(() => {
@@ -1283,24 +1293,42 @@ export function MediaRecommendHeroWidget({
     return () => mq.removeEventListener?.('change', onChange)
   }, [])
 
-  const slideSignature = useMemo(
-    () => slides.map(s => `${s.tmdb_id || s.douban_id || s.title || ''}`).join('|'),
-    [slides],
-  )
+  // 切换数据源或推荐列表刷新时同步回退到第 0 帧，避免首帧闪现旧索引并误触发 5 张海报并发拉取
+  const effectiveSlideState =
+    slideState.key === slideResetKey ? slideState : { key: slideResetKey, active: 0, prev: -1 }
+  const safeIndex = slides.length > 0 ? effectiveSlideState.active % slides.length : 0
+  const nextIndex = slides.length > 1 ? (safeIndex + 1) % slides.length : safeIndex
+  const prevIndex =
+    slides.length > 1 &&
+    effectiveSlideState.prev >= 0 &&
+    effectiveSlideState.prev < slides.length &&
+    effectiveSlideState.prev !== safeIndex
+      ? effectiveSlideState.prev
+      : -1
 
-  useEffect(() => {
-    setActiveIndex(0)
-  }, [sourcePath, slideSignature])
-
-  const safeIndex = slides.length > 0 ? activeIndex % slides.length : 0
+  const goToSlide = (target: number | ((current: number) => number)) => {
+    setSlideState(st => {
+      if (slides.length === 0) return { key: slideResetKey, active: 0, prev: -1 }
+      const base = st.key === slideResetKey ? st : { key: slideResetKey, active: 0, prev: -1 }
+      const cur = base.active % slides.length
+      const nextRaw = typeof target === 'function' ? target(cur) : target
+      const next = ((nextRaw % slides.length) + slides.length) % slides.length
+      if (next === cur && st.key === slideResetKey) return st
+      return { key: slideResetKey, active: next, prev: cur }
+    })
+  }
 
   useEffect(() => {
     if (paused || menuOpen || prefersReducedMotion || slides.length < 2) return
     const timer = window.setInterval(() => {
-      setActiveIndex(prev => (prev + 1) % slides.length)
+      setSlideState(st => {
+        const base = st.key === slideResetKey ? st : { key: slideResetKey, active: 0, prev: -1 }
+        const cur = base.active % slides.length
+        return { key: slideResetKey, active: (cur + 1) % slides.length, prev: cur }
+      })
     }, 8000)
     return () => window.clearInterval(timer)
-  }, [paused, menuOpen, prefersReducedMotion, slides.length])
+  }, [paused, menuOpen, prefersReducedMotion, slides.length, slideResetKey])
 
   const active = slides[safeIndex]
   const currentSource =
@@ -1315,7 +1343,7 @@ export function MediaRecommendHeroWidget({
     const stage = imgStage[key] || (item.backdrop_path ? 'backdrop' : 'poster')
     if (stage === 'failed') return ''
     if (stage === 'backdrop' && item.backdrop_path) {
-      return resolveMediaImageUrl(item.backdrop_path, 'original') || ''
+      return resolveMediaImageUrl(item.backdrop_path, 'w1280') || ''
     }
     if (item.poster_path) {
       return resolveMediaImageUrl(item.poster_path, 'w780') || ''
@@ -1351,7 +1379,7 @@ export function MediaRecommendHeroWidget({
         const dx = (e.changedTouches[0]?.clientX ?? touchStartX.current) - touchStartX.current
         touchStartX.current = null
         if (Math.abs(dx) < 44) return
-        setActiveIndex(prev => (dx > 0 ? (prev - 1 + slides.length) % slides.length : (prev + 1) % slides.length))
+        goToSlide(cur => (dx > 0 ? cur - 1 : cur + 1))
       }}
       className={cn(
         'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
@@ -1407,8 +1435,9 @@ export function MediaRecommendHeroWidget({
         </div>
       ) : (
         <>
-          {/* 叠层预挂载全部幻灯片背景，丝滑交叉淡入淡出，彻底消除切图闪黑 */}
+          {/* 仅挂载当前帧、上一帧（淡出过渡）与下一帧（预热），避免首屏并发拉取 5 张全尺寸横幅图 */}
           {slides.map((item, idx) => {
+            if (idx !== safeIndex && idx !== nextIndex && idx !== prevIndex) return null
             const slideKey = getSlideKey(item, idx)
             const isCurrent = idx === safeIndex
             const imgUrl = resolveSlideImg(item, slideKey)
@@ -1426,7 +1455,8 @@ export function MediaRecommendHeroWidget({
                   <img
                     src={imgUrl}
                     alt={item.title || ''}
-                    loading={idx === 0 ? 'eager' : 'lazy'}
+                    loading={isCurrent ? 'eager' : 'lazy'}
+                    decoding="async"
                     onError={() => handleSlideImgError(item, slideKey)}
                     className={cn(
                       'w-full h-full object-cover',
@@ -1493,7 +1523,7 @@ export function MediaRecommendHeroWidget({
                 aria-label="上一条推荐"
                 onClick={e => {
                   e.stopPropagation()
-                  setActiveIndex(prev => (prev - 1 + slides.length) % slides.length)
+                  goToSlide(cur => cur - 1)
                 }}
                 className="mp-touch-target hidden sm:inline-flex items-center justify-center absolute left-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] md:opacity-0 md:group-hover/hero:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2 transition-opacity cursor-pointer"
               >
@@ -1511,7 +1541,7 @@ export function MediaRecommendHeroWidget({
                       aria-current={isActive ? 'true' : undefined}
                       onClick={e => {
                         e.stopPropagation()
-                        setActiveIndex(idx)
+                        goToSlide(idx)
                       }}
                       className="group/dot mp-touch-target min-w-6 min-h-6 px-1 inline-flex items-center justify-center cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                     >
@@ -1533,7 +1563,7 @@ export function MediaRecommendHeroWidget({
                 aria-label="下一条推荐"
                 onClick={e => {
                   e.stopPropagation()
-                  setActiveIndex(prev => (prev + 1) % slides.length)
+                  goToSlide(cur => cur + 1)
                 }}
                 className="mp-touch-target hidden sm:inline-flex items-center justify-center absolute right-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] md:opacity-0 md:group-hover/hero:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2 transition-opacity cursor-pointer"
               >

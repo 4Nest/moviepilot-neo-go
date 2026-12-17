@@ -448,10 +448,38 @@ export function LogConsolePanel({
   const reverseOrderRef = useRef<boolean>(reverseOrder)
   const viewModeRef = useRef<'stream' | 'trace'>(viewMode)
   const pendingBufferRef = useRef<NeoLogRecord[]>(pendingBuffer)
+  const sseBatchQueueRef = useRef<NeoLogRecord[]>([])
+  const sseFlushTimerRef = useRef<number | null>(null)
+  const sseStreamKeyRef = useRef<string>(`${scope}\0${traceIdFilter}`)
+  const historyHydratedForKeyRef = useRef<string | null>(null)
 
   reverseOrderRef.current = reverseOrder
   viewModeRef.current = viewMode
   pendingBufferRef.current = pendingBuffer
+  sseStreamKeyRef.current = `${scope}\0${traceIdFilter}`
+
+  const discardSseBatchQueue = useCallback(() => {
+    if (sseFlushTimerRef.current !== null) {
+      window.clearTimeout(sseFlushTimerRef.current)
+      sseFlushTimerRef.current = null
+    }
+    sseBatchQueueRef.current = []
+  }, [])
+
+  const flushSseBatchQueue = useCallback(() => {
+    if (sseFlushTimerRef.current !== null) {
+      window.clearTimeout(sseFlushTimerRef.current)
+      sseFlushTimerRef.current = null
+    }
+    if (sseBatchQueueRef.current.length === 0) return
+    const chunk = sseBatchQueueRef.current
+    sseBatchQueueRef.current = []
+    if (viewModeRef.current === 'stream' && isReadingHistoryRef.current) {
+      setPendingBuffer(prev => mergeLogBatchAsc(prev, chunk))
+    } else {
+      setRecords(prev => mergeLogBatchAsc(prev, chunk))
+    }
+  }, [])
 
   useEffect(() => {
     if (initialScope) setScope(initialScope)
@@ -473,6 +501,8 @@ export function LogConsolePanel({
 
   // 切换板块或链路筛选时复位续传游标、翻页状态与未读暂存区，防止跨板块串日志
   useEffect(() => {
+    discardSseBatchQueue()
+    historyHydratedForKeyRef.current = null
     loadMoreEpochRef.current += 1
     lastEventIdRef.current = undefined
     isReadingHistoryRef.current = false
@@ -483,7 +513,7 @@ export function LogConsolePanel({
     setLoadingMoreHistory(false)
     setExpandedRows({})
     setSelectedGroupSeqs({})
-  }, [scope, traceIdFilter])
+  }, [scope, traceIdFilter, discardSseBatchQueue])
 
   const scopesQuery = useQuery({
     queryKey: ['logging', 'scopes'],
@@ -570,7 +600,19 @@ export function LogConsolePanel({
   useEffect(() => {
     if (historyQuery.data) {
       const normalized = normalizeRecordsAsc(historyQuery.data.items)
-      setRecords(normalized)
+      const curKey = `${scope}\0${traceIdFilter}`
+      const isInitialHydration = historyHydratedForKeyRef.current !== curKey
+      historyHydratedForKeyRef.current = curKey
+      setRecords(prev => {
+        if (prev.length === 0) return normalized
+        if (normalized.length === 0) {
+          // 首次加载前 SSE 抢先到达时保留实时日志；已水合后的再次拉取若后端为空（如跨面板清空）则同步清空
+          return isInitialHydration ? prev : []
+        }
+        const maxNormSeq = normalized[normalized.length - 1]?.seq ?? -Infinity
+        const newerLive = prev.filter(r => typeof r.seq === 'number' && r.seq > maxNormSeq)
+        return newerLive.length > 0 ? mergeLogBatchAsc(normalized, newerLive) : normalized
+      })
       setHasMoreHistory(historyQuery.data.hasMore)
       setOldestCursor(historyQuery.data.oldestCursor ?? normalized[0]?.seq)
       const latest = normalized[normalized.length - 1]
@@ -578,7 +620,7 @@ export function LogConsolePanel({
         lastEventIdRef.current = String(latest.seq)
       }
     }
-  }, [historyQuery.data])
+  }, [historyQuery.data, scope, traceIdFilter])
 
   const effectiveBeforeSeq = useMemo(() => {
     let minLoaded: number | undefined
@@ -635,6 +677,17 @@ export function LogConsolePanel({
       return
     }
     let effectClosed = false
+    const myStreamKey = `${scope}\0${traceIdFilter}`
+
+    const scheduleFlush = () => {
+      if (sseFlushTimerRef.current !== null) return
+      sseFlushTimerRef.current = window.setTimeout(() => {
+        sseFlushTimerRef.current = null
+        if (effectClosed || sseStreamKeyRef.current !== myStreamKey) return
+        flushSseBatchQueue()
+      }, 80)
+    }
+
     setSseState('connecting')
     const handle = createFetchSSE('system/logging/stream', {
       params: { scope },
@@ -644,6 +697,7 @@ export function LogConsolePanel({
         if (!effectClosed) setSseState('live')
       },
       onEvent: evt => {
+        if (effectClosed || sseStreamKeyRef.current !== myStreamKey) return
         if (evt.id !== undefined) {
           lastEventIdRef.current = evt.id
         }
@@ -662,11 +716,8 @@ export function LogConsolePanel({
             lastEventIdRef.current = String(maxBatchSeq)
           }
 
-          if (viewModeRef.current === 'stream' && isReadingHistoryRef.current) {
-            setPendingBuffer(prev => mergeLogBatchAsc(prev, batch))
-          } else {
-            setRecords(prev => mergeLogBatchAsc(prev, batch))
-          }
+          sseBatchQueueRef.current.push(...batch)
+          scheduleFlush()
         } catch {
           // 忽略心跳事件
         }
@@ -680,6 +731,12 @@ export function LogConsolePanel({
     })
     return () => {
       effectClosed = true
+      if (sseStreamKeyRef.current === myStreamKey) {
+        // 同板块暂停或重连前先刷空 80ms 合批队列，避免 lastEventId 已推进而丢失未提交日志
+        flushSseBatchQueue()
+      } else {
+        discardSseBatchQueue()
+      }
       const lastId = handle.getLastEventId()
       if (lastId) {
         const curNum = Number(lastEventIdRef.current)
@@ -690,7 +747,7 @@ export function LogConsolePanel({
       }
       handle.close()
     }
-  }, [scope, streaming, traceIdFilter, sseReconnectNonce])
+  }, [scope, streaming, traceIdFilter, sseReconnectNonce, flushSseBatchQueue, discardSseBatchQueue])
 
   const handleLiveBadgeClick = () => {
     if (traceIdFilter.trim()) return
@@ -704,10 +761,24 @@ export function LogConsolePanel({
   }
 
   const flushPendingLogs = useCallback(() => {
-    const queued = pendingBufferRef.current
-    if (queued.length > 0) {
-      setRecords(prev => mergeLogBatchAsc(prev, queued))
-      setPendingBuffer([])
+    if (sseFlushTimerRef.current !== null) {
+      window.clearTimeout(sseFlushTimerRef.current)
+      sseFlushTimerRef.current = null
+    }
+    const queuedPending = pendingBufferRef.current
+    const queuedSse = sseBatchQueueRef.current
+    sseBatchQueueRef.current = []
+    const combined =
+      queuedPending.length > 0 && queuedSse.length > 0
+        ? [...queuedPending, ...queuedSse]
+        : queuedPending.length > 0
+          ? queuedPending
+          : queuedSse
+    if (combined.length > 0) {
+      setRecords(prev => mergeLogBatchAsc(prev, combined))
+      if (queuedPending.length > 0) {
+        setPendingBuffer([])
+      }
     }
     isReadingHistoryRef.current = false
   }, [])
@@ -735,12 +806,16 @@ export function LogConsolePanel({
     }
   }, [flushPendingLogs])
 
-  // 切回链路树或修改排序方向时，若暂存区有新日志则合并以免遗漏
+  // 切回链路树或修改排序方向时，统一刷空暂存/合批队列并解除历史滚动锁，避免切回流视图时误卡在未读缓冲态
   useEffect(() => {
-    if (viewMode === 'trace' && pendingBufferRef.current.length > 0) {
+    if (viewMode === 'trace') {
       flushPendingLogs()
     }
   }, [viewMode, flushPendingLogs])
+
+  useEffect(() => {
+    flushPendingLogs()
+  }, [reverseOrder, flushPendingLogs])
 
   const filteredRecords = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -761,8 +836,9 @@ export function LogConsolePanel({
     [filteredRecords, collapseRepeats],
   )
 
-  // 按 trace_id 聚合
+  // 按 trace_id 聚合（仅在 trace 视图激活时计算，避免默认 stream 模式下每次日志刷入白跑 O(N log N) 分组排序）
   const traceGroups = useMemo(() => {
+    if (viewMode !== 'trace') return []
     const map = new Map<
       string,
       {
@@ -799,7 +875,7 @@ export function LogConsolePanel({
       if ((rec.ts_ms || 0) > group.latestTs) group.latestTs = rec.ts_ms || 0
     }
     return Array.from(map.values()).sort((a, b) => b.latestTs - a.latestTs)
-  }, [filteredRecords])
+  }, [filteredRecords, viewMode])
 
   // 虚拟滚动（固定行高 34px，展开自适应）
   const rowVirtualizer = useVirtualizer({
@@ -868,6 +944,7 @@ export function LogConsolePanel({
         toast.error(res.message || '清空日志失败')
         return
       }
+      discardSseBatchQueue()
       loadMoreEpochRef.current += 1
       lastEventIdRef.current = undefined
       isReadingHistoryRef.current = false

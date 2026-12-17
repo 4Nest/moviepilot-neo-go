@@ -151,7 +151,7 @@ export function createFetchSSE(path: string, options: FetchSSEOptions): FetchSSE
 
       while (!closed) {
         const { done, value } = await reader.read()
-        if (done) break
+        if (done || closed) break
         buffer += decoder.decode(value, { stream: true })
         const { events, remainder } = parseSSEBuffer(buffer)
         buffer = remainder
