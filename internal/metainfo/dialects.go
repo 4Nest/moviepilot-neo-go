@@ -269,16 +269,24 @@ func parseTitleWithDialectCfg(tree LexTree, raw string, cfg dialectParseCfg) dia
 		cfg.variantMatcher = defaultVariantMatcher
 	}
 	dialect := routeDialect(tree, raw)
+	var ev dialectEvidence
 	switch dialect {
 	case domain.DialectArchive:
-		return parseDialectDArchiveCfg(tree, raw, cfg)
+		ev = parseDialectDArchiveCfg(tree, raw, cfg)
 	case domain.DialectAnime:
-		return parseDialectBAnimeCfg(tree, raw, cfg)
+		ev = parseDialectBAnimeCfg(tree, raw, cfg)
 	case domain.DialectDomestic:
-		return parseDialectCDomesticCfg(tree, raw, cfg)
+		ev = parseDialectCDomesticCfg(tree, raw, cfg)
 	default:
-		return parseDialectASceneCfg(tree, raw, cfg)
+		ev = parseDialectASceneCfg(tree, raw, cfg)
 	}
+	if !cfg.skipHeavyMeta && ev.ResourceTeam == "" && len(tree.DirChain) > 0 {
+		if dg := extractWorkDirReleaseGroup(tree.DirChain, cfg.groupMatcher); dg.Team != "" {
+			ev.ResourceTeam = dg.Team
+			ev.ReleaseGroupSource = dg.Source
+		}
+	}
+	return ev
 }
 
 // =========================================================================
