@@ -576,6 +576,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 		}
 	}
 	if manualTotalEp != nil {
+		rec.ManualTotalEpisode = *manualTotalEp
 		if rec.Note == nil {
 			rec.Note = map[string]any{}
 		}
@@ -1448,6 +1449,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if present["manual_total_episode"] && rec.Note != nil {
+		merged.ManualTotalEpisode = rec.ManualTotalEpisode
 		if merged.Note == nil {
 			merged.Note = map[string]any{}
 		}
@@ -1540,8 +1542,11 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if mediaSwitched {
-		if !present["total_episode"] && merged.Note != nil {
-			delete(merged.Note, "manual_total_episode")
+		if !present["total_episode"] {
+			merged.ManualTotalEpisode = false
+			if merged.Note != nil {
+				delete(merged.Note, "manual_total_episode")
+			}
 		}
 		if s.deps.SubscribeChain != nil {
 			s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, true)

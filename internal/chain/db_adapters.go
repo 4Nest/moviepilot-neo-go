@@ -538,6 +538,11 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 				if ts, ok := noteObj["target_storage"].(string); ok {
 					rec.TargetStorage = strings.TrimSpace(ts)
 				}
+				if mte, ok := noteObj["manual_total_episode"].(bool); ok {
+					rec.ManualTotalEpisode = mte
+				} else if mten, ok := noteObj["manual_total_episode"].(float64); ok {
+					rec.ManualTotalEpisode = mten != 0
+				}
 				if rawMissing, ok := noteObj["missing_episodes"]; ok {
 					rec.MissingEpisodes = extractIntSliceMapFromAny(rawMissing)
 				}
@@ -1178,6 +1183,9 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 		note["target_storage"] = strings.TrimSpace(sub.TargetStorage)
 	} else {
 		delete(note, "target_storage")
+	}
+	if sub.ManualTotalEpisode {
+		note["manual_total_episode"] = true
 	}
 	raw, _ := json.Marshal(note)
 	return string(raw)

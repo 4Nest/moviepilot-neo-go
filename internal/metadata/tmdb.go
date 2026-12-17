@@ -478,6 +478,8 @@ type tmdbDetailPayload struct {
 	EpisodeRunTime   []int   `json:"episode_run_time"`
 	NumberOfSeasons  int     `json:"number_of_seasons"`
 	NumberOfEpisodes int     `json:"number_of_episodes"`
+	Status           string  `json:"status"`
+	InProduction     bool    `json:"in_production"`
 	Genres           []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
@@ -976,12 +978,18 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 	}
 
 	if lite {
-		extra := make(map[string]any, 2)
+		extra := make(map[string]any, 4)
 		if len(allNames) > 0 {
 			extra["names"] = allNames
 		}
 		if len(seasonAirDates) > 0 {
 			extra["seasons_air_dates"] = seasonAirDates
+		}
+		if s := strings.TrimSpace(detail.Status); s != "" {
+			extra["status"] = s
+		}
+		if kind == "tv" {
+			extra["in_production"] = detail.InProduction
 		}
 		media := domain.MediaInfo{
 			Source:           SourceTMDB,
@@ -1133,18 +1141,27 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		OriginCountry:    originCountries,
 		ReleaseDate:      releaseDate,
 		Runtime:          runtimeMin,
-		Extra: map[string]any{
-			"certification":     certification,
-			"directors":         directors,
-			"directors_info":    directorsInfo,
-			"writers":           writers,
-			"cast":              cast,
-			"actors":            actors,
-			"recommendations":   recommendations,
-			"episode_groups":    epGroups.Results,
-			"names":             allNames,
-			"seasons_air_dates": seasonAirDates,
-		},
+		Extra: func() map[string]any {
+			extra := map[string]any{
+				"certification":     certification,
+				"directors":         directors,
+				"directors_info":    directorsInfo,
+				"writers":           writers,
+				"cast":              cast,
+				"actors":            actors,
+				"recommendations":   recommendations,
+				"episode_groups":    epGroups.Results,
+				"names":             allNames,
+				"seasons_air_dates": seasonAirDates,
+			}
+			if s := strings.TrimSpace(detail.Status); s != "" {
+				extra["status"] = s
+			}
+			if kind == "tv" {
+				extra["in_production"] = detail.InProduction
+			}
+			return extra
+		}(),
 	}
 
 	res := &TMDBDetailResult{

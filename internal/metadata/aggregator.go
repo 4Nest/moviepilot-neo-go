@@ -87,6 +87,11 @@ func (a *Aggregator) SetLogger(l *slog.Logger) {
 }
 
 // Scrape 执行多源并发刮削：外部 ID 互查 -> 各源并发抓取 -> 按优先级合并 domain.MediaInfo 与单集播出日历。
+// HasTMDB 返回聚合器是否已配置有效的 TMDB 数据源。
+func (a *Aggregator) HasTMDB() bool {
+	return a != nil && a.tmdb != nil && a.tmdb.IsConfigured()
+}
+
 func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

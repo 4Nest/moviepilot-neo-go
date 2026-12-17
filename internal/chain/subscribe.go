@@ -253,6 +253,7 @@ type SubscribeRecord struct {
 	Vote                float64                   `json:"vote,omitempty"`
 	CustomWords         string                    `json:"custom_words,omitempty"`
 	TotalEpisode        int                       `json:"total_episode,omitempty"`
+	ManualTotalEpisode  bool                      `json:"manual_total_episode,omitempty"`
 	StartEpisode        int                       `json:"start_episode,omitempty"`
 	LackEpisode         int                       `json:"lack_episode"`
 	State               string                    `json:"state"` // N | R | P | S | H
@@ -1677,10 +1678,8 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
 		cancel()
 		if derr == nil && detail != nil {
-			if eps, ok := detail.Seasons[season]; ok && len(eps) > 0 {
-				sub.TotalEpisode = len(eps)
-			} else if len(detail.Seasons) == 0 && season <= 1 && detail.NumberOfEpisodes > 0 {
-				sub.TotalEpisode = detail.NumberOfEpisodes
+			if remoteTotal := extractSeasonTotalFromDetail(detail, season); remoteTotal > 0 {
+				sub.TotalEpisode = remoteTotal
 			}
 		}
 	}
@@ -1852,10 +1851,8 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 				if !isExplicitSpecialSeason(sub) && targetSeason <= 0 {
 					targetSeason = 1
 				}
-				if eps, ok := detail.Seasons[targetSeason]; ok && len(eps) > 0 {
-					sub.TotalEpisode = len(eps)
-				} else if len(detail.Seasons) == 0 && targetSeason <= 1 && detail.NumberOfEpisodes > 0 {
-					sub.TotalEpisode = detail.NumberOfEpisodes
+				if remoteTotal := extractSeasonTotalFromDetail(detail, targetSeason); remoteTotal > 0 {
+					sub.TotalEpisode = remoteTotal
 				}
 			}
 		}
@@ -2589,40 +2586,71 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			libSnap := cloneSubscribeUserSnapshot(latest)
 			changed, alreadyComplete := c.applyPresenceResultToSub(ctx, latest, presence)
 			if alreadyComplete {
-				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
-				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-					if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
-						if changed {
-							_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+				blockCompletion := false
+				if c.shouldRefreshBeforeCompletion(latest) {
+					if changed {
+						_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+					}
+					unlockLib()
+					refreshRes := c.fetchTVSeasonRefresh(ctx, latest)
+					unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, subID)
+					if rerr != nil {
+						return nil, rerr
+					}
+					unlockLib = unlockReacq
+					latest, gerr = c.getSubscribeLite(ctx, subID)
+					if gerr != nil || latest == nil {
+						unlockLib()
+						if gerr != nil {
+							return nil, gerr
+						}
+						round.SkipReason = "订阅已归档或被删除"
+						return round, nil
+					}
+					libSnap = cloneSubscribeUserSnapshot(latest)
+					changed = false
+					if expanded := c.applyTVSeasonRefreshLocked(ctx, latest, refreshRes); expanded {
+						changed = true
+					}
+					alreadyComplete = latest.TotalEpisode > 0 && latest.LackEpisode == 0 && len(latest.CompletedEpisodes) > 0
+					blockCompletion = refreshRes.BlockCompletion
+				}
+				if alreadyComplete && !blockCompletion {
+					allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
+					if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
+						if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
+							if changed {
+								_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+							}
+							unlockLib()
+							if c.deps.Logger != nil {
+								c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
+									"sub_id", latest.ID,
+									"name", latest.Name,
+									"type", string(latest.Type),
+									"season", latest.Season,
+									"trigger", trigger,
+									"error", aerr.Error(),
+								)
+							}
+							return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
 						}
 						unlockLib()
+						if c.deps.Events != nil {
+							c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
+						}
 						if c.deps.Logger != nil {
-							c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
+							c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
 								"sub_id", latest.ID,
 								"name", latest.Name,
 								"type", string(latest.Type),
 								"season", latest.Season,
 								"trigger", trigger,
-								"error", aerr.Error(),
 							)
 						}
-						return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
+						round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+						return round, nil
 					}
-					unlockLib()
-					if c.deps.Events != nil {
-						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
-					}
-					if c.deps.Logger != nil {
-						c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
-							"sub_id", latest.ID,
-							"name", latest.Name,
-							"type", string(latest.Type),
-							"season", latest.Season,
-							"trigger", trigger,
-						)
-					}
-					round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
-					return round, nil
 				}
 				if changed {
 					_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
@@ -2631,19 +2659,21 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				sub = latest
 				initSnap = cloneSubscribeUserSnapshot(sub)
 				initSitesEmpty = len(sub.Sites) == 0
-				// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
-				_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
-				if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
-					if c.deps.Logger != nil && isManualSubscribeTrigger(trigger) {
-						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("订阅[%s]跳过搜索：媒体库已覆盖全部订阅集数", sub.Name),
-							"sub_id", sub.ID,
-							"name", sub.Name,
-							"season", sub.Season,
-							"trigger", trigger,
-						)
+				if alreadyComplete {
+					// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
+					_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
+					if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
+						if c.deps.Logger != nil && isManualSubscribeTrigger(trigger) {
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("订阅[%s]跳过搜索：媒体库已覆盖全部订阅集数", sub.Name),
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"trigger", trigger,
+							)
+						}
+						round.SkipReason = "媒体库已覆盖全部订阅集数，跳过重复搜索与下载"
+						return round, nil
 					}
-					round.SkipReason = "媒体库已覆盖全部订阅集数，跳过重复搜索与下载"
-					return round, nil
 				}
 			} else {
 				if changed {
@@ -2662,6 +2692,25 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				sub = latest
 				initSnap = cloneSubscribeUserSnapshot(sub)
 				initSitesEmpty = len(sub.Sites) == 0
+			}
+		}
+	}
+
+	// 若跳过媒体库查重或库查重不可用，但订阅已无缺集（连载中待更），在搜种前先刷新 TMDB 最新季集数以便及时发现新集
+	if sub.LackEpisode == 0 && c.shouldRefreshBeforeCompletion(sub) {
+		refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+		if refreshRes.RemoteTotal > sub.TotalEpisode {
+			if unlockRef, lerr := c.deps.SubLock.Acquire(ctx, subID); lerr == nil {
+				if latest, gerr := c.getSubscribeLite(ctx, subID); gerr == nil && latest != nil {
+					refSnap := cloneSubscribeUserSnapshot(latest)
+					if c.applyTVSeasonRefreshLocked(ctx, latest, refreshRes) {
+						_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, refSnap)
+					}
+					sub = latest
+					initSnap = cloneSubscribeUserSnapshot(sub)
+					initSitesEmpty = len(sub.Sites) == 0
+				}
+				unlockRef()
 			}
 		}
 	}
@@ -4630,7 +4679,7 @@ func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int
 	defer unlock()
 
 	sub, err := c.getSubscribeLite(ctx, subID)
-	if err != nil || sub == nil || sub.Type != domain.MediaTypeTV || sub.TotalEpisode <= 0 {
+	if err != nil || sub == nil || sub.Type != domain.MediaTypeTV || sub.TotalEpisode <= 0 || isManualTotalEpisode(sub) {
 		return
 	}
 	initSnap := cloneSubscribeUserSnapshot(sub)
@@ -4761,8 +4810,30 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 
 		// 判断是否全部集齐、是否需要转入洗版待机或达到顶档自动归档
 		allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
+		blockCompletion := false
+		if (allCollected || sub.LackEpisode == 0) && c.shouldRefreshBeforeCompletion(sub) {
+			// 完成/归档判定前先落盘当前回消进度并释放锁，在无锁态向 TMDB 核验最新季集数与连载状态
+			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+			unlock()
+			refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+			unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
+			if rerr != nil {
+				continue
+			}
+			unlock = unlockReacq
+			latest, gerr := c.getSubscribeLite(ctx, ref.ID)
+			if gerr != nil || latest == nil {
+				unlock()
+				continue
+			}
+			sub = latest
+			initSnap = cloneSubscribeUserSnapshot(sub)
+			_ = c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes)
+			allCollected, wantHold, wantKeepBest, topTierReached = c.evaluateCollectionCompletion(ctx, sub)
+			blockCompletion = refreshRes.BlockCompletion
+		}
 
-		if allCollected {
+		if allCollected && !blockCompletion {
 			if wantHold && !topTierReached {
 				// 升级 3：完结转洗版待机，不销毁归档，等待 BDRip / UHD REMUX / 特效全季包
 				sub.State = SubscribeStateHold
@@ -4823,6 +4894,15 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 				}
 			}
 		} else {
+			if allCollected && blockCompletion && c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "剧集仍在连载或元数据刷新未确认完结，保留订阅继续追踪后续集数",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"season", sub.Season,
+					"total_episode", sub.TotalEpisode,
+					"episodes", eps,
+				)
+			}
 			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, "订阅入库自动回消完成",
@@ -8847,12 +8927,13 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 				frontier = ep
 			}
 		}
-		// 仅当超界集号与 frontier 连续（跳档 <= MaxLibraryExpandGap）且未超单次扩容/绝对上限时，才视为长番自然加更
+		// 仅当非手动设置总集数且超界集号与 frontier 连续（跳档 <= MaxLibraryExpandGap）且未超单次扩容/绝对上限时，才视为长番自然加更
+		allowLibExpand := !isManualTotalEpisode(sub)
 		for _, ep := range sortedLibEps {
 			if ep <= origTotal {
 				continue
 			}
-			if frontier > 0 && ep-frontier <= MaxLibraryExpandGap && ep <= origTotal+MaxAutoExpandEpisodes && ep <= 2000 {
+			if allowLibExpand && frontier > 0 && ep-frontier <= MaxLibraryExpandGap && ep <= origTotal+MaxAutoExpandEpisodes && ep <= 2000 {
 				if !doneSet[ep] {
 					doneSet[ep] = true
 					completedAdded = true
@@ -9072,22 +9153,49 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 		initSnap := cloneSubscribeUserSnapshot(sub)
 		changed, alreadyComplete := c.applyPresenceResultToSub(ctx, sub, presence)
 		if alreadyComplete {
-			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
-			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-				if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
-					archived++
-					if c.deps.Events != nil {
-						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+			blockCompletion := false
+			if c.shouldRefreshBeforeCompletion(sub) {
+				if changed {
+					if serr := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); serr == nil {
+						updated++
 					}
-					if c.deps.Logger != nil {
-						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
-							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
-					}
+				}
+				unlock()
+				refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+				unlockReacq, rerr := c.deps.SubLock.Acquire(ctx, ref.ID)
+				if rerr != nil {
+					continue
+				}
+				unlock = unlockReacq
+				latest, gerr := c.getSubscribeLite(ctx, ref.ID)
+				if gerr != nil || latest == nil || latest.SkipLibraryCheck {
 					unlock()
 					continue
-				} else if c.deps.Logger != nil {
-					c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
-						"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
+				}
+				sub = latest
+				initSnap = cloneSubscribeUserSnapshot(sub)
+				changed = c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes)
+				alreadyComplete = sub.TotalEpisode > 0 && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0
+				blockCompletion = refreshRes.BlockCompletion
+			}
+			if alreadyComplete && !blockCompletion {
+				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
+				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
+					if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
+						archived++
+						if c.deps.Events != nil {
+							c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+						}
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
+								"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
+						}
+						unlock()
+						continue
+					} else if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
+							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
+					}
 				}
 			}
 		}
@@ -9109,6 +9217,194 @@ func intSliceEqual(a, b []int) bool {
 		if a[i] != b[i] {
 			return false
 		}
+	}
+	return true
+}
+
+type tvSeasonRefreshResult struct {
+	RemoteTotal     int
+	BlockCompletion bool
+	FetchFailed     bool
+	SeriesStatus    string
+}
+
+func isManualTotalEpisode(sub *SubscribeRecord) bool {
+	if sub == nil {
+		return false
+	}
+	if sub.ManualTotalEpisode {
+		return true
+	}
+	if sub.Note == nil {
+		return false
+	}
+	switch v := sub.Note["manual_total_episode"].(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s == "true" || s == "1" || s == "yes"
+	default:
+		return false
+	}
+}
+
+func extractSeasonTotalFromDetail(detail *domain.MediaInfo, targetSeason int) int {
+	if detail == nil {
+		return 0
+	}
+	if eps, ok := detail.Seasons[targetSeason]; ok && len(eps) > 0 {
+		return len(eps)
+	}
+	if len(detail.Seasons) == 0 && targetSeason <= 1 && detail.NumberOfEpisodes > 0 {
+		return detail.NumberOfEpisodes
+	}
+	return 0
+}
+
+func (c *SubscribeChain) shouldRefreshBeforeCompletion(sub *SubscribeRecord) bool {
+	return c != nil &&
+		c.deps.MediaChain != nil &&
+		sub != nil &&
+		sub.Type == domain.MediaTypeTV &&
+		sub.TMDBID > 0 &&
+		!isManualTotalEpisode(sub)
+}
+
+func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *SubscribeRecord) tvSeasonRefreshResult {
+	if !c.shouldRefreshBeforeCompletion(sub) {
+		return tvSeasonRefreshResult{}
+	}
+	detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	detail, err := c.deps.MediaChain.RefreshDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
+	cancel()
+	if err != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "刷新 TMDB 季集数与连载状态失败，安全降级暂不归档",
+				"sub_id", sub.ID,
+				"name", sub.Name,
+				"tmdbid", sub.TMDBID,
+				"season", sub.Season,
+				"error", err.Error(),
+			)
+		}
+		return tvSeasonRefreshResult{
+			BlockCompletion: true,
+			FetchFailed:     true,
+		}
+	}
+	if detail == nil {
+		return tvSeasonRefreshResult{}
+	}
+
+	targetSeason := sub.Season
+	if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
+		targetSeason = 1
+	}
+	remoteTotal := extractSeasonTotalFromDetail(detail, targetSeason)
+
+	statusStr := ""
+	inProduction := false
+	hasStatusSignal := false
+	if detail.Extra != nil {
+		if rawStatus, ok := detail.Extra["status"].(string); ok {
+			statusStr = strings.ToLower(strings.TrimSpace(rawStatus))
+			if statusStr != "" {
+				hasStatusSignal = true
+			}
+		}
+		if rawInProd, ok := detail.Extra["in_production"].(bool); ok {
+			inProduction = rawInProd
+			hasStatusSignal = true
+		}
+	}
+
+	isPastSeason := false
+	if targetSeason > 0 {
+		if detail.NumberOfSeasons > targetSeason {
+			isPastSeason = true
+		} else {
+			for sn, eps := range detail.Seasons {
+				if sn > targetSeason && len(eps) > 0 {
+					isPastSeason = true
+					break
+				}
+			}
+		}
+	}
+
+	isEndedStatus := statusStr == "ended" || statusStr == "canceled" || statusStr == "cancelled"
+	isOngoingStatus := statusStr == "returning series" ||
+		statusStr == "in production" ||
+		statusStr == "planned" ||
+		statusStr == "pilot" ||
+		(inProduction && !isEndedStatus)
+
+	return tvSeasonRefreshResult{
+		RemoteTotal:     remoteTotal,
+		BlockCompletion: hasStatusSignal && isOngoingStatus && !isPastSeason,
+		SeriesStatus:    statusStr,
+	}
+}
+
+func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *SubscribeRecord, res tvSeasonRefreshResult) bool {
+	if sub == nil || sub.Type != domain.MediaTypeTV || isManualTotalEpisode(sub) {
+		return false
+	}
+	// 连载中剧集总集数只增不减，不因数据源临时减少或请求失败而回退
+	if res.RemoteTotal <= sub.TotalEpisode || res.RemoteTotal > 2000 {
+		return false
+	}
+	origTotal := sub.TotalEpisode
+	sub.TotalEpisode = res.RemoteTotal
+	seasonKey := subscribeSeasonKey(sub)
+	if sub.MissingEpisodes == nil {
+		sub.MissingEpisodes = make(map[string][]int)
+	}
+	doneSet := intSliceToSet(sub.CompletedEpisodes)
+	startEp := sub.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	fromEp := origTotal + 1
+	if origTotal <= 0 {
+		fromEp = startEp
+	}
+	if fromEp < startEp {
+		fromEp = startEp
+	}
+	for ep := fromEp; ep <= res.RemoteTotal; ep++ {
+		if !doneSet[ep] {
+			sub.MissingEpisodes[seasonKey] = appendUniqueInt(sub.MissingEpisodes[seasonKey], ep)
+		}
+	}
+	sort.Ints(sub.MissingEpisodes[seasonKey])
+	if len(sub.VersionRules) > 0 {
+		reconcileMultiVersionAggregate(sub, seasonKey)
+	}
+	cleanEmptyMissingSeasonKeys(sub)
+	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	if sub.State == SubscribeStateHold && sub.LackEpisode > 0 {
+		sub.State = SubscribeStateRunning
+		if sub.DecisionSummary != nil {
+			sub.DecisionSummary.HoldMode = false
+		}
+	}
+	if c != nil && c.deps.Logger != nil {
+		c.deps.Logger.InfoContext(ctx, "刷新 TMDB 元数据发现新集，自动扩展订阅总集数",
+			"sub_id", sub.ID,
+			"name", sub.Name,
+			"season", sub.Season,
+			"original_total_episode", origTotal,
+			"new_total_episode", sub.TotalEpisode,
+			"lack_episode", sub.LackEpisode,
+		)
 	}
 	return true
 }
