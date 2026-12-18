@@ -91,7 +91,7 @@ func (d *DB) QueryMediaServerPresence(
 		}
 	}
 	if iid := strings.TrimSpace(imdbID); iid != "" {
-		if found, err := queryRows(`LOWER(COALESCE(imdbid,'')) = LOWER(?)`, iid); err != nil {
+		if found, err := queryRows(`LOWER(COALESCE(imdbid,'')) = ?`, strings.ToLower(iid)); err != nil {
 			return out, err
 		} else if found {
 			return out, nil
