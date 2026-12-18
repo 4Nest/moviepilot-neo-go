@@ -14,6 +14,7 @@ import {
 import {
   OFFICIAL_BUILTIN_PLUGINS,
   isAllowedPluginAssetUrl,
+  resolvePluginAssetUrl,
   resolvePluginCssUrl,
   resolvePluginEsmUrl,
   resolvePluginIframeUrl,
@@ -463,6 +464,34 @@ function SecurityBlockedCard({ pluginId, rawUrl }: { pluginId: string; rawUrl: s
   )
 }
 
+function CommunityMissingHtmlEntryCard({ pluginId, rawEntry }: { pluginId: string; rawEntry?: string }) {
+  return (
+    <Surface padding="md" className="border-[var(--status-warn)]/40">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-[var(--status-warn)]" />
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-[var(--fg-primary)]">
+              社区沙箱模式缺少 HTML 入口 ({pluginId})
+            </p>
+            <p className="mt-1 text-xs text-[var(--fg-secondary)]">
+              沙箱 iframe 隔离模式需要插件提供有效的 HTML 入口（<code className="font-mono">iframe_entry</code> 或{' '}
+              <code className="font-mono">ui/index.html</code>），当前仅检测到非 HTML 入口。出于安全隔离约束，宿主不会降级在主站上下文中执行该脚本。
+            </p>
+            {rawEntry && (
+              <p className="mt-1 text-xs text-[var(--fg-muted)] font-mono break-all">{rawEntry}</p>
+            )}
+          </div>
+        </div>
+        <Button size="xs" variant="secondary" onClick={() => openPluginLogs(pluginId)} className="shrink-0">
+          <ScrollText className="h-3 w-3" />
+          查看插件日志
+        </Button>
+      </div>
+    </Surface>
+  )
+}
+
 function EsmPluginMountInner({
   pluginId,
   esmUrl,
@@ -486,10 +515,12 @@ function EsmPluginMountInner({
     }
   }, [pluginId, effectiveTrust, mountProtocol])
 
-  const rawRequestedUrl = useSandboxIframe ? iframeUrl || esmUrl : esmUrl
+  const trimmedIframeUrl = (iframeUrl || '').trim()
+  const trimmedEsmUrl = (esmUrl || '').trim()
+  const rawRequestedUrl = useSandboxIframe ? trimmedIframeUrl || trimmedEsmUrl : trimmedEsmUrl
   const resolvedIframeUrl = useMemo(
-    () => (useSandboxIframe ? resolvePluginIframeUrl(pluginId, iframeUrl || esmUrl, assetsVersion) : undefined),
-    [useSandboxIframe, pluginId, iframeUrl, esmUrl, assetsVersion],
+    () => (useSandboxIframe ? resolvePluginIframeUrl(pluginId, trimmedIframeUrl || trimmedEsmUrl || undefined, assetsVersion) : undefined),
+    [useSandboxIframe, pluginId, trimmedIframeUrl, trimmedEsmUrl, assetsVersion],
   )
   const resolvedEsmUrl = useMemo(
     () => (!useSandboxIframe ? resolvePluginEsmUrl(pluginId, esmUrl, assetsVersion) : undefined),
@@ -501,10 +532,19 @@ function EsmPluginMountInner({
   )
 
   // 显式传入了远程或越界地址时立即安全拦截，绝不回退加载或发起 import()
-  const blockedUrl =
-    rawRequestedUrl && rawRequestedUrl.trim() && (useSandboxIframe ? !resolvedIframeUrl : !resolvedEsmUrl)
-      ? rawRequestedUrl.trim()
-      : null
+  const blockedUrl = useMemo(() => {
+    if (!rawRequestedUrl) return null
+    if (useSandboxIframe) {
+      if (trimmedIframeUrl && !resolvePluginAssetUrl(pluginId, trimmedIframeUrl, assetsVersion)) {
+        return trimmedIframeUrl
+      }
+      if (!trimmedIframeUrl && trimmedEsmUrl && !resolvePluginAssetUrl(pluginId, trimmedEsmUrl, assetsVersion)) {
+        return trimmedEsmUrl
+      }
+      return null
+    }
+    return !resolvedEsmUrl ? rawRequestedUrl : null
+  }, [rawRequestedUrl, useSandboxIframe, trimmedIframeUrl, trimmedEsmUrl, pluginId, assetsVersion, resolvedEsmUrl])
 
   const [loadedMod, setLoadedMod] = useState<{
     mountFn?: PluginMountFn
@@ -579,7 +619,7 @@ function EsmPluginMountInner({
 
   if (useSandboxIframe) {
     if (!resolvedIframeUrl) {
-      return fallback ? <PluginErrorBoundary pluginId={pluginId}>{fallback}</PluginErrorBoundary> : null
+      return <CommunityMissingHtmlEntryCard pluginId={pluginId} rawEntry={rawRequestedUrl || undefined} />
     }
     return <CommunityIframeMount pluginId={pluginId} iframeSrc={resolvedIframeUrl} navigate={navigate} />
   }

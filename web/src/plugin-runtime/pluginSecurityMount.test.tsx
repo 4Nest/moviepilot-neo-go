@@ -8,6 +8,7 @@ import {
   resolveScopedProxyUrl,
 } from '@/plugin-runtime/hostBridge'
 import {
+  OFFICIAL_BUILTIN_PLUGINS,
   isAllowedPluginAssetUrl,
   resolvePluginCssUrl,
   resolvePluginEsmUrl,
@@ -66,6 +67,10 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
 
       // 显式传入远程 iframe URL 也必须拒绝
       expect(resolvePluginIframeUrl('SubtitleMaster', 'https://evil.example.com/frame.html')).toBeUndefined()
+
+      // 传入非 HTML 的 .mjs/.js 入口时不得盲目改写为 ui/index.html
+      expect(resolvePluginIframeUrl('ExampleCommunity', '/api/v1/plugin/assets/ExampleCommunity/ui/dist/index.mjs')).toBeUndefined()
+      expect(resolvePluginIframeUrl('ExampleCommunity', 'ui/dist/index.mjs')).toBeUndefined()
     })
   })
 
@@ -520,6 +525,41 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       const iframe = container.querySelector('iframe')
       expect(iframe).not.toBeNull()
       expect(iframe?.getAttribute('src')).toBe('/api/v1/plugin/assets/PureIframe/ui/panel.html?v=1.0.0-pure01')
+    })
+
+    it('AutoSignIn 已纳入 OFFICIAL_BUILTIN_PLUGINS，默认走同源 ESM 挂载而非社区 iframe', async () => {
+      expect(OFFICIAL_BUILTIN_PLUGINS.has('AutoSignIn')).toBe(true)
+      const mountFn = vi.fn(() => () => {})
+      const loader = vi.fn(async () => ({ mount: mountFn }))
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="AutoSignIn"
+          assetsVersion="1.0.0-sign0001"
+          moduleLoader={loader}
+        />,
+      )
+      await waitFor(() => {
+        expect(mountFn).toHaveBeenCalledTimes(1)
+      })
+      expect(container.querySelector('iframe')).toBeNull()
+      expect(loader).toHaveBeenCalledWith('/api/v1/plugin/assets/AutoSignIn/ui/dist/index.mjs?v=1.0.0-sign0001')
+    })
+
+    it('community 纯 ESM 插件缺失 iframe_entry 时展示明确安全提示卡片，不请求缺失 ui/index.html 也不绕过沙箱执行 ESM', () => {
+      const loader = vi.fn(async () => ({ mount: vi.fn() }))
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="ExampleCommunity"
+          trustLevel="community"
+          esmUrl="/api/v1/plugin/assets/ExampleCommunity/ui/dist/index.mjs"
+          assetsVersion="1.0.0-comm0001"
+          moduleLoader={loader}
+        />,
+      )
+      expect(container.querySelector('iframe')).toBeNull()
+      expect(loader).not.toHaveBeenCalled()
+      expect(screen.getByText(/社区沙箱模式缺少 HTML 入口 \(ExampleCommunity\)/)).toBeInTheDocument()
+      expect(screen.getByText(/不会降级在主站上下文中执行该脚本/)).toBeInTheDocument()
     })
   })
 })

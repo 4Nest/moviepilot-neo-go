@@ -13,6 +13,7 @@ export const OFFICIAL_BUILTIN_PLUGINS = new Set([
   'WeChatForward',
   'SmartRename',
   'FeishuWebhook',
+  'AutoSignIn',
 ])
 
 export type PluginAssetVersionInput =
@@ -214,9 +215,9 @@ export function resolvePluginCssUrl(
 
 /**
  * 解析 community 级插件的 sandbox iframe 入口 URL。
- * - 默认为 /api/v1/plugin/assets/<id>/ui/index.html?v=...
+ * - 未传任何入口时默认回退为 /api/v1/plugin/assets/<id>/ui/index.html?v=...
  * - 若显式传入非法远程 URL（如 https://...），直接返回 undefined 以触发安全拦截。
- * - 若传入合法的同插件 .mjs/.js 入口路径，自动映射到该插件的 ui/index.html。
+ * - 若传入 .mjs/.js 等非 HTML 入口，返回 undefined，由挂载器展示缺失 HTML 入口提示而不盲目请求不存在的 ui/index.html。
  */
 export function resolvePluginIframeUrl(
   pluginId: string,
@@ -239,5 +240,5 @@ export function resolvePluginIframeUrl(
     return resolved
   }
 
-  return resolvePluginAssetUrl(pluginId, 'ui/index.html', versionInput)
+  return undefined
 }
