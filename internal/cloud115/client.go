@@ -2643,6 +2643,18 @@ func (c *Client) doOpenAPIRequestInternal(
 		if msg == "" {
 			msg = head.Error
 		}
+		// 115 OpenAPI 在 access_token 过期/失效时常返回 HTTP 200 + JSON code=40140125/40140126/40140123，
+		// 必须与 HTTP 401 一致触发一次强制刷新令牌重试，避免直接将可恢复的失效 token 抛给前端。
+		if isOpenAPITokenInvalidCode(head.Code, msg) {
+			if !tokenRefreshed {
+				if _, rerr := c.ensureOpenAPIToken(ctx, true); rerr == nil {
+					return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft, rateLimitWaited)
+				} else {
+					return nil, fmt.Errorf("%w: cloud115 %s code=%d (%s); 刷新令牌失败: %v", ErrNotAuthenticated, endpoint, head.Code, msg, rerr)
+				}
+			}
+			return nil, fmt.Errorf("%w: cloud115 %s 业务错误 code=%d msg=%s", ErrNotAuthenticated, endpoint, head.Code, msg)
+		}
 		if strings.Contains(msg, "已达到当前访问上限") {
 			return c.handleOpenAPIRateLimited(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft, rateLimitWaited, "OpenAPI 触发访问上限风控")
 		}
@@ -2651,6 +2663,15 @@ func (c *Client) doOpenAPIRequestInternal(
 	// 请求正常成功，重置 OpenAPI 阶梯冷却档位
 	c.qos.RecordChannelSuccess("openapi")
 	return raw, nil
+}
+
+func isOpenAPITokenInvalidCode(code int, msg string) bool {
+	switch code {
+	case 40140123, 40140124, 40140125, 40140126:
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(low, "access_token") && (strings.Contains(low, "无效") || strings.Contains(low, "过期") || strings.Contains(low, "invalid") || strings.Contains(low, "expired"))
 }
 
 func (c *Client) hasAnyHealthyCookie() bool {

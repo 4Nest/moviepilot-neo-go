@@ -4471,7 +4471,7 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 				cid = rawTrimPath
 			} else if cached := s.lookupCloud115CachedNode(ctx, displayPath); cached != nil {
 				cid = cached.RemoteFileID
-			} else if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() {
+			} else if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
 				pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				item, gErr := s.deps.Cloud115.GetItem(pCtx, displayPath)
 				cancel()
@@ -4532,8 +4532,8 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// 115 OpenAPI 已授权时，直接实时拉取目录列表并回写本地 cloud_file_cache 缓存
-		if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() && cid != "" {
+		// 115 OpenAPI 或多端 Cookie 已授权时，直接实时拉取目录列表并回写本地 cloud_file_cache 缓存
+		if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) && cid != "" {
 			listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			remoteItems, err := s.deps.Cloud115.ListDirLimited(listCtx, domain.QoSP0Realtime, cid, displayPath, 2000)
 			cancel()

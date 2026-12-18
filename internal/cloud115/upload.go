@@ -200,10 +200,18 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	norm := normalizeCloudPath(cloudPath, false)
 	sfKey := "getitem:" + norm
 	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
+		if (!c.HasOpenAPIChannel() || c.channelPriority() == PriorityCookieOnly) && c.HasHealthyCookieChannel() {
+			return c.getItemStrictCookie(sfCtx, norm)
+		}
 		form := url.Values{}
 		form.Set("path", norm)
 		raw, err := c.doOpenAPIRequest(sfCtx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
 		if err != nil {
+			if c.shouldFallbackToCookieRead(err) {
+				if ckItem, ckErr := c.getItemStrictCookie(sfCtx, norm); ckErr == nil {
+					return ckItem, nil
+				}
+			}
 			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
 		}
 		var parsed struct {
@@ -384,6 +392,9 @@ func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority
 }
 
 func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoSPriority, cid string, normDir string, maxItems int) ([]FileItem, error) {
+	if (!c.HasOpenAPIChannel() || c.channelPriority() == PriorityCookieOnly) && c.HasHealthyCookieChannel() {
+		return c.listDirCookieUncached(ctx, priority, cid, normDir, maxItems)
+	}
 	var all []FileItem
 	offset := 0
 	for {
@@ -406,6 +417,11 @@ func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoS
 
 		raw, err := c.doOpenAPIRequest(ctx, priority, BucketAPI, http.MethodGet, "/open/ufile/files", q, nil, "", defaultAcceptedCodes)
 		if err != nil {
+			if offset == 0 && c.shouldFallbackToCookieRead(err) {
+				if ckItems, ckErr := c.listDirCookieUncached(ctx, priority, cid, normDir, maxItems); ckErr == nil {
+					return ckItems, nil
+				}
+			}
 			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
 		}
 		var parsed struct {
