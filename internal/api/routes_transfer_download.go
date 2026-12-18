@@ -2155,14 +2155,15 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type manualResolveResult struct {
-		rawTarget   string
-		destStorage string
-		destRoot    string
-		parsed      *domain.ParsedMedia
-		media       *domain.MediaInfo
-		isBlurayDir bool
-		recognized  bool
-		metaErr     error
+		rawTarget    string
+		destStorage  string
+		destRoot     string
+		transferType string
+		parsed       *domain.ParsedMedia
+		media        *domain.MediaInfo
+		isBlurayDir  bool
+		recognized   bool
+		metaErr      error
 	}
 
 	resolveRelPath := func(runCtx context.Context, srcPath string, primarySnap *transferHistoryDestSnapshot) manualResolveResult {
@@ -2284,8 +2285,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(media))
 		}
 
-		// 逐项解析目标存储与根目录：显式 target_storage → Directories 目录规则 → 旧历史 dest_storage → local
-		itemDestStorage, itemDestRoot := s.resolveManualItemDestStorageAndRoot(
+		// 逐项解析目标存储、根目录与目录默认整理方式：显式 target_storage → Directories 目录规则 → 旧历史 dest_storage → local
+		itemDestStorage, itemDestRoot, itemDirTransferType := s.resolveManualItemTransferPolicy(
 			runCtx, srcPath, mType, media.Category, explicitTargetStorage, explicitDestRoot, primarySnap,
 		)
 
@@ -2342,14 +2343,15 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return manualResolveResult{
-			rawTarget:   rawTarget,
-			destStorage: itemDestStorage,
-			destRoot:    itemDestRoot,
-			parsed:      parsed,
-			media:       media,
-			isBlurayDir: isBlurayDir,
-			recognized:  recognized,
-			metaErr:     metaErr,
+			rawTarget:    rawTarget,
+			destStorage:  itemDestStorage,
+			destRoot:     itemDestRoot,
+			transferType: itemDirTransferType,
+			parsed:       parsed,
+			media:        media,
+			isBlurayDir:  isBlurayDir,
+			recognized:   recognized,
+			metaErr:      metaErr,
 		}
 	}
 
@@ -2586,7 +2588,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			effectiveSrcPath := it.Path
 			effectiveSearchRoot := it.SearchRoot
 			rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
+			if rawMode == "" {
+				rawMode = strings.ToLower(strings.TrimSpace(resolved.transferType))
+			}
 			mode := resolveManualTransferMode(srcStorage, itemDestStorage, rawMode)
+			deleteSource := rawMode == "move" && srcStorage == "local" && IsSupportedCloudStorage(itemDestStorage)
 			remoteFileID := strings.TrimSpace(it.FileID)
 			fileSize := it.Size
 			adoptedLocalOldDest := false
@@ -2952,6 +2958,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			outcome, err := s.deps.TransferChain.Execute(itemCtx, chain.TransferTask{
 				Mode:                     mode,
+				DeleteSource:             deleteSource && !adoptedLocalOldDest,
 				OverwriteMode:            itemOverwriteMode,
 				CompanionFiles:           companions,
 				StagingPrefixes:          manualStagingPrefixes,
@@ -3076,10 +3083,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if len(itemSnaps) > 0 {
 				primarySnap = itemSnaps[0]
 			}
-			hintDestStorage, _ := s.resolveManualItemDestStorageAndRoot(
+			hintDestStorage, _, hintDirTransferType := s.resolveManualItemTransferPolicy(
 				ctx, it.Path, domain.NormalizeMediaType(req.MediaType), "", explicitTargetStorage, explicitDestRoot, primarySnap,
 			)
-			mode := resolveManualTransferMode(srcStorage, hintDestStorage, rawMode)
+			itemRawMode := rawMode
+			if itemRawMode == "" {
+				itemRawMode = strings.ToLower(strings.TrimSpace(hintDirTransferType))
+			}
+			mode := resolveManualTransferMode(srcStorage, hintDestStorage, itemRawMode)
 			s.deps.TransferChain.EnqueuePendingTask(qKey, chain.ActiveTransferTask{
 				Key:         qKey,
 				Title:       title,
@@ -6420,18 +6431,33 @@ func (s *Server) resolveManualItemDestStorageAndRoot(
 	explicitTargetStorage, explicitDestRoot string,
 	oldSnap *transferHistoryDestSnapshot,
 ) (destStorage string, destRoot string) {
+	destStorage, destRoot, _ = s.resolveManualItemTransferPolicy(
+		ctx, srcPath, mediaType, mediaCategory, explicitTargetStorage, explicitDestRoot, oldSnap,
+	)
+	return destStorage, destRoot
+}
+
+func (s *Server) resolveManualItemTransferPolicy(
+	ctx context.Context,
+	srcPath string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	explicitTargetStorage, explicitDestRoot string,
+	oldSnap *transferHistoryDestSnapshot,
+) (destStorage string, destRoot string, dirTransferType string) {
 	destStorage = normalizeManualStorageSlug(explicitTargetStorage)
 	destRoot = strings.TrimSpace(explicitDestRoot)
 
-	if destStorage == "" || destRoot == "" {
-		ruleStorage, ruleRoot, matched := s.matchDirectoryRuleForManual(ctx, srcPath, mediaType, mediaCategory)
-		if matched {
-			if destStorage == "" && ruleStorage != "" {
-				destStorage = ruleStorage
-			}
-			if destRoot == "" && ruleRoot != "" && (destStorage == "" || destStorage == ruleStorage) {
-				destRoot = ruleRoot
-			}
+	ruleStorage, ruleRoot, ruleTransferType, matched := s.matchDirectoryRuleWithTransferTypeForManual(ctx, srcPath, mediaType, mediaCategory)
+	if matched {
+		if destStorage == "" && ruleStorage != "" {
+			destStorage = ruleStorage
+		}
+		if destRoot == "" && ruleRoot != "" && (destStorage == "" || destStorage == ruleStorage) {
+			destRoot = ruleRoot
+		}
+		if ruleTransferType != "" {
+			dirTransferType = ruleTransferType
 		}
 	}
 
@@ -6449,7 +6475,7 @@ func (s *Server) resolveManualItemDestStorageAndRoot(
 	if destRoot == "" && destStorage == "local" {
 		destRoot = s.resolveDefaultLocalLibraryRoot(ctx)
 	}
-	return destStorage, destRoot
+	return destStorage, destRoot, dirTransferType
 }
 
 // resolveDirectoryFolderFlagsForItem 结合具体源路径、媒体类型、二级分类与目标根目录，
@@ -6495,9 +6521,19 @@ func (s *Server) matchDirectoryRuleForManual(
 	mediaType domain.MediaType,
 	mediaCategory string,
 ) (storage string, root string, ok bool) {
+	st, lp, _, matched := s.matchDirectoryRuleWithTransferTypeForManual(ctx, srcPath, mediaType, mediaCategory)
+	return st, lp, matched
+}
+
+func (s *Server) matchDirectoryRuleWithTransferTypeForManual(
+	ctx context.Context,
+	srcPath string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+) (storage string, root string, transferType string, ok bool) {
 	chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, "")
 	if chosen == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	strField := func(m map[string]any, keys ...string) string {
 		for _, k := range keys {
@@ -6512,7 +6548,8 @@ func (s *Server) matchDirectoryRuleForManual(
 	}
 	st := normalizeManualStorageSlug(strField(chosen, "library_storage", "dir_dest_storage"))
 	lp := strField(chosen, "library_path", "dir_dest_path")
-	return st, lp, st != "" || lp != ""
+	tt := strings.ToLower(strField(chosen, "transfer_type", "dir_transfer_type"))
+	return st, lp, tt, st != "" || lp != "" || tt != ""
 }
 
 func (s *Server) matchDirectoryRuleEntryForManual(

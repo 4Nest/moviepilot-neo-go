@@ -126,14 +126,23 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		}
 		return mode, "", nil
 	}
-	if sameLocalFile(src, dst, srcInfo) {
+	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
+	// 若目标路径是指向源文件的符号链接（例如旧软链模式切为移动模式），
+	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
+	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
+	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
+		if normMode == "move" && isDistinctHardlinkPair(src, dst) {
+			if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+				return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+			}
+			return chain.TransferModeLocalMove, "", nil
+		}
 		return mode, "", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", "", fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
-	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
 	switch normMode {
 	case "link", "hardlink":
 		fellBack, lerr := hardlinkOrFallbackCopy(ctx, src, dst)
@@ -367,6 +376,50 @@ func sameLocalFile(src, dst string, srcInfo os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+// isSymlinkTargetFromRegularSource 判断 src 是否为常规文件且 dst 为已存在的符号链接，
+// 用于在移动模式下放行 os.Rename/copyFileAtomic 原子替换目标软链而非误删源文件。
+func isSymlinkTargetFromRegularSource(src, dst string) bool {
+	srcLInfo, err := os.Lstat(src)
+	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
+		return false
+	}
+	dstLInfo, err := os.Lstat(dst)
+	if err != nil || dstLInfo.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	return true
+}
+
+// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
+// 排除符号链接文件与父目录 symlink 别名，任何解析失败均保守返回 false。
+func isDistinctHardlinkPair(src, dst string) bool {
+	absSrc, err1 := filepath.Abs(src)
+	absDst, err2 := filepath.Abs(dst)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	srcLInfo, err := os.Lstat(absSrc)
+	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
+		return false
+	}
+	dstLInfo, err := os.Lstat(absDst)
+	if err != nil || dstLInfo.Mode()&os.ModeSymlink != 0 || dstLInfo.IsDir() {
+		return false
+	}
+	if !os.SameFile(srcLInfo, dstLInfo) {
+		return false
+	}
+	realSrcDir, err := filepath.EvalSymlinks(filepath.Dir(absSrc))
+	if err != nil {
+		return false
+	}
+	realDstDir, err := filepath.EvalSymlinks(filepath.Dir(absDst))
+	if err != nil {
+		return false
+	}
+	return filepath.Join(realSrcDir, filepath.Base(absSrc)) != filepath.Join(realDstDir, filepath.Base(absDst))
 }
 
 func tempSiblingPath(dst string) string {
@@ -926,7 +979,9 @@ var _ chain.CloudOverwriteHelper = (*cloudExecAdapter)(nil)
 type resolvedDirectoryPolicy struct {
 	DestStorage    string
 	DestRoot       string
+	SourceRoot     string
 	Mode           chain.TransferMode
+	DeleteSource   bool
 	OverwriteMode  string
 	UseTypeFolder  bool
 	UseCatFolder   bool
@@ -942,12 +997,15 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	if destRoot == "" && destStorage == "local" {
 		destRoot = fallbackRoot
 	}
+	sourceRoot := strings.TrimSpace(firstMapString(entry, "download_path", "dir_src_path"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 
 	var mode chain.TransferMode
+	deleteSource := false
 	if isCloudStorageLabel(destStorage) {
 		mode = chain.TransferModeLocalUpload115
+		deleteSource = transferType == "move"
 	} else {
 		switch transferType {
 		case "copy":
@@ -979,7 +1037,9 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	return resolvedDirectoryPolicy{
 		DestStorage:    destStorage,
 		DestRoot:       destRoot,
+		SourceRoot:     sourceRoot,
 		Mode:           mode,
+		DeleteSource:   deleteSource,
 		OverwriteMode:  overwriteMode,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1036,12 +1096,13 @@ func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, med
 // 当多条规则共享同一 download_path（如日番/国漫/欧美漫共用 /media/Raw/Anime，或 BT-Anime/BT-Movie 共用 /Seed/BT）时，
 // 优先命中媒体类型与二级分类匹配的规则，杜绝全落入 priority=0 第一条目录。
 func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
-	defaultMode, defaultStorage, defaultOverwrite := resolveTransferPolicyForDest(ctx, database, fallbackLocalRoot)
+	defaultMode, defaultStorage, defaultOverwrite, defaultDeleteSource := resolveTransferPolicyDetailForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
 	fallback := resolvedDirectoryPolicy{
 		DestStorage:    defaultStorage,
 		DestRoot:       fallbackLocalRoot,
 		Mode:           defaultMode,
+		DeleteSource:   defaultDeleteSource,
 		OverwriteMode:  defaultOverwrite,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1233,12 +1294,17 @@ func resolveDefaultTransferPolicy(ctx context.Context, database *db.DB) (chain.T
 }
 
 func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot string) (chain.TransferMode, string, string) {
+	mode, storage, overwrite, _ := resolveTransferPolicyDetailForDest(ctx, database, destRoot)
+	return mode, storage, overwrite
+}
+
+func resolveTransferPolicyDetailForDest(ctx context.Context, database *db.DB, destRoot string) (chain.TransferMode, string, string, bool) {
 	if database == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	raw, ok, err := database.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	var entry map[string]any
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
@@ -1266,23 +1332,25 @@ func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot
 		entry = v
 	}
 	if entry == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 	if isCloudStorageLabel(destStorage) {
-		return chain.TransferModeLocalUpload115, destStorage, overwriteMode
+		return chain.TransferModeLocalUpload115, destStorage, overwriteMode, transferType == "move"
 	}
 	switch transferType {
 	case "copy":
-		return chain.TransferModeLocalCopy, "local", overwriteMode
+		return chain.TransferModeLocalCopy, "local", overwriteMode, false
 	case "move":
-		return chain.TransferModeLocalMove, "local", overwriteMode
+		return chain.TransferModeLocalMove, "local", overwriteMode, false
+	case "softlink", "symlink":
+		return chain.TransferModeLocalSoftlink, "local", overwriteMode, false
 	case "link", "hardlink":
-		return chain.TransferModeLocalLink, "local", overwriteMode
+		return chain.TransferModeLocalLink, "local", overwriteMode, false
 	default:
-		return chain.TransferModeLocalLink, "local", overwriteMode
+		return chain.TransferModeLocalLink, "local", overwriteMode, false
 	}
 }
 
@@ -2157,6 +2225,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				StorageSlug:       targetSlug,
 				MediaRelPath:      relPath,
 				Mode:              dirRule.Mode,
+				DeleteSource:      dirRule.DeleteSource,
+				SourceRoot:        dirRule.SourceRoot,
 				OverwriteMode:     dirRule.OverwriteMode,
 				CompanionFiles:    companions,
 				Media:             media,
