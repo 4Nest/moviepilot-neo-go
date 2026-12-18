@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -12,14 +13,194 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 )
 
-// dbAndMediaServerLibraryChecker 组合实时媒体服务器（Emby/Jellyfin）、本地 mediaserveritem 快照与近期成功整理记录，
-// 为 SubscribeChain 提供毫秒级高准确度媒体库查重，彻底阻断“库里已有却重复下载”，同时尊重删片后重下。
+const (
+	defaultLivePresenceCacheTTL = 90 * time.Second
+	maxLivePresenceCacheEntries = 512
+)
+
+type livePresenceCacheEntry struct {
+	presence  mediaserver.MediaPresence
+	expiresAt time.Time
+}
+
+type livePresenceFlight struct {
+	done     chan struct{}
+	presence mediaserver.MediaPresence
+}
+
+// dbAndMediaServerLibraryChecker 组合实时媒体服务器（Emby/Jellyfin/Plex）、本地 mediaserveritem 快照与近期成功整理记录，
+// 为 SubscribeChain 提供高准确度媒体库查重，并通过短 TTL 缓存与 singleflight 避免批量补搜/RSS 反复击穿媒体服。
 type dbAndMediaServerLibraryChecker struct {
 	database *db.DB
 	msMgr    *mediaserver.Manager
 	logger   interface {
 		InfoContext(context.Context, string, ...any)
 		WarnContext(context.Context, string, ...any)
+	}
+	cacheTTL time.Duration // <=0 默认 90s
+
+	liveMu      sync.RWMutex
+	liveCache   map[string]livePresenceCacheEntry
+	liveGen     uint64
+	flightMu    sync.Mutex
+	liveFlights map[string]*livePresenceFlight
+}
+
+// InvalidatePresenceCache 在入库、全量媒体库同步或媒体服配置变更时清空实时查重短缓存与在途去重表，并推进代际号防止在途旧请求回写脏缓存或复活已清理快照。
+func (c *dbAndMediaServerLibraryChecker) InvalidatePresenceCache() {
+	if c == nil {
+		return
+	}
+	// 严格按 flightMu -> liveMu 顺序加锁，保证失效操作对在途请求与缓存原子可见
+	c.flightMu.Lock()
+	clear(c.liveFlights)
+	c.liveMu.Lock()
+	c.liveGen++
+	clear(c.liveCache)
+	c.liveMu.Unlock()
+	c.flightMu.Unlock()
+}
+
+func cloneLiveMediaPresence(src mediaserver.MediaPresence) mediaserver.MediaPresence {
+	cp := mediaserver.MediaPresence{
+		QueriedAny:     src.QueriedAny,
+		MovieExists:    src.MovieExists,
+		SeasonEpisodes: make(map[int][]int, len(src.SeasonEpisodes)),
+	}
+	for s, eps := range src.SeasonEpisodes {
+		if len(eps) > 0 {
+			cp.SeasonEpisodes[s] = append([]int(nil), eps...)
+		}
+	}
+	return cp
+}
+
+func livePresenceCacheKey(sub *chain.SubscribeRecord) string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s",
+		sub.Type,
+		sub.TMDBID,
+		strings.ToLower(strings.TrimSpace(sub.IMDBID)),
+		strings.ToLower(strings.TrimSpace(sub.Name)),
+		strings.TrimSpace(sub.Year),
+	)
+}
+
+func (c *dbAndMediaServerLibraryChecker) queryLiveMediaPresenceCached(ctx context.Context, sub *chain.SubscribeRecord) mediaserver.MediaPresence {
+	if c == nil || c.msMgr == nil || sub == nil {
+		return mediaserver.MediaPresence{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ttl := c.cacheTTL
+	if ttl <= 0 {
+		ttl = defaultLivePresenceCacheTTL
+	}
+	// 提前按值拷贝只读查询参数，避免调用方取消后并发修改 sub 结构体引发数据竞态
+	subType := sub.Type
+	tmdbID := sub.TMDBID
+	imdbID := sub.IMDBID
+	subName := sub.Name
+	subYear := sub.Year
+	key := livePresenceCacheKey(sub)
+	now := time.Now()
+
+	c.liveMu.RLock()
+	if ent, ok := c.liveCache[key]; ok && now.Before(ent.expiresAt) {
+		cp := cloneLiveMediaPresence(ent.presence)
+		c.liveMu.RUnlock()
+		return cp
+	}
+	c.liveMu.RUnlock()
+
+	c.flightMu.Lock()
+	c.liveMu.RLock()
+	if ent, ok := c.liveCache[key]; ok && time.Now().Before(ent.expiresAt) {
+		cp := cloneLiveMediaPresence(ent.presence)
+		c.liveMu.RUnlock()
+		c.flightMu.Unlock()
+		return cp
+	}
+	startGen := c.liveGen
+	c.liveMu.RUnlock()
+	if c.liveFlights == nil {
+		c.liveFlights = make(map[string]*livePresenceFlight)
+	}
+	if fl, ok := c.liveFlights[key]; ok {
+		c.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return cloneLiveMediaPresence(fl.presence)
+		case <-ctx.Done():
+			return mediaserver.MediaPresence{}
+		}
+	}
+	fl := &livePresenceFlight{done: make(chan struct{})}
+	c.liveFlights[key] = fl
+	c.flightMu.Unlock()
+
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fl.presence = mediaserver.MediaPresence{}
+				if c.logger != nil {
+					c.logger.WarnContext(flightCtx, "实时媒体库查重协程发生异常", "key", key, "panic", fmt.Sprint(r))
+				}
+			}
+			c.flightMu.Lock()
+			if c.liveFlights[key] == fl {
+				delete(c.liveFlights, key)
+			}
+			c.flightMu.Unlock()
+			close(fl.done)
+			cancel()
+		}()
+		live := c.msMgr.FindMediaPresence(flightCtx, subType, tmdbID, imdbID, subName, subYear)
+		fl.presence = live
+		if !live.QueriedAny {
+			return
+		}
+		// 仅在代际号仍新鲜时回写 mediaserveritem，避免在途旧请求在全量清理后复活已删片快照
+		if c.database != nil && len(live.MatchedItems) > 0 {
+			c.liveMu.RLock()
+			stillFresh := c.liveGen == startGen
+			c.liveMu.RUnlock()
+			if stillFresh {
+				rows := convertMediaItemsToDBRows(live.MatchedItems)
+				_ = c.database.UpsertMediaServerItems(flightCtx, rows)
+			}
+		}
+		cachedVal := cloneLiveMediaPresence(live)
+		c.liveMu.Lock()
+		if c.liveGen == startGen {
+			if c.liveCache == nil {
+				c.liveCache = make(map[string]livePresenceCacheEntry)
+			}
+			if len(c.liveCache) >= maxLivePresenceCacheEntries {
+				cutoff := time.Now()
+				for k, v := range c.liveCache {
+					if cutoff.After(v.expiresAt) {
+						delete(c.liveCache, k)
+					}
+				}
+				if len(c.liveCache) >= maxLivePresenceCacheEntries {
+					clear(c.liveCache)
+				}
+			}
+			c.liveCache[key] = livePresenceCacheEntry{
+				presence:  cachedVal,
+				expiresAt: time.Now().Add(ttl),
+			}
+		}
+		c.liveMu.Unlock()
+	}()
+
+	select {
+	case <-fl.done:
+		return cloneLiveMediaPresence(fl.presence)
+	case <-ctx.Done():
+		return mediaserver.MediaPresence{}
 	}
 }
 
@@ -51,7 +232,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	liveQueried := false
 	localOnly := isLocalLibrarySnapshotOnly(ctx) && c.database != nil
 	if !localOnly && c.msMgr != nil {
-		live := c.msMgr.FindMediaPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year)
+		live := c.queryLiveMediaPresenceCached(ctx, sub)
 		if live.QueriedAny {
 			liveQueried = true
 			out.LiveQueried = true
@@ -59,11 +240,6 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 				out.MovieExists = true
 			}
 			mergeSeasonMapInto(out.SeasonEpisodes, live.SeasonEpisodes)
-			// 顺手将实时命中结果异步/就地回写 mediaserveritem 保持本地缓存鲜活
-			if c.database != nil && len(live.MatchedItems) > 0 {
-				rows := convertMediaItemsToDBRows(live.MatchedItems)
-				_ = c.database.UpsertMediaServerItems(ctx, rows)
-			}
 		}
 	}
 
