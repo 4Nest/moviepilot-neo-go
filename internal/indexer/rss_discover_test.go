@@ -38,7 +38,7 @@ func TestNeedsAutoRSSDiscoveryAndValidation(t *testing.T) {
 		"",
 		"   ",
 		"not-a-url",
-		"https://ubits.club/attendance.php",
+		"https://tracker-b.example/attendance.php",
 		"https://example.org/login.php?returnto=getrss.php",
 		"https://example.org/getrss.php",
 		"https://example.org/",
@@ -51,12 +51,12 @@ func TestNeedsAutoRSSDiscoveryAndValidation(t *testing.T) {
 	}
 
 	validExisting := []string{
-		"https://audiences.me/torrentrss.php?rows=50&cat401=1&linktype=dl&rsskey=mock_key",
-		"https://totheglory.im/putrssde.php?par=mock_b64",
-		"https://rss.m-team.cc/api/rss/fetch?dl=1&pageSize=25&sign=mock_sig",
+		"https://tracker-a.example/torrentrss.php?rows=50&cat401=1&linktype=dl&rsskey=mock_key",
+		"https://tracker-c.example/putrssde.php?par=mock_b64",
+		"https://rss.tracker-m.example/api/rss/fetch?dl=1&pageSize=25&sign=mock_sig",
 		"https://mikanani.me/RSS/Classic",
 		"https://nyaa.si/?page=rss&c=1_0",
-		"https://api.sunnypt.top/rss?token=mock_tok&categories=0",
+		"https://api.tracker-d.example/rss?token=mock_tok&categories=0",
 	}
 	for _, raw := range validExisting {
 		if NeedsAutoRSSDiscovery(raw) {
@@ -64,12 +64,12 @@ func TestNeedsAutoRSSDiscoveryAndValidation(t *testing.T) {
 		}
 	}
 
-	allowed := map[string]struct{}{"example.org": {}, "m-team.cc": {}}
+	allowed := map[string]struct{}{"example.org": {}, "tracker-m.example": {}}
 	if !IsValidDiscoveredRSSURL("https://example.org/torrentrss.php?rows=50&linktype=dl&passkey=pk", allowed) {
 		t.Fatal("同域标准 torrentrss.php 应通过校验")
 	}
-	if !IsValidDiscoveredRSSURL("https://rss.m-team.cc/api/rss/fetch?dl=1&sign=abc", allowed) {
-		t.Fatal("同主域 rss.m-team.cc 应通过校验")
+	if !IsValidDiscoveredRSSURL("https://rss.tracker-m.example/api/rss/fetch?dl=1&sign=abc", allowed) {
+		t.Fatal("同主域 rss.tracker-m.example 应通过校验")
 	}
 	badURLs := []string{
 		"https://example.org/attendance.php",
@@ -175,7 +175,7 @@ func TestDiscoverSiteRSS_NexusPHPClientJSFormVerifiedXML(t *testing.T) {
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.Path {
 			case "/getrss.php":
-				// 模拟 OurBits：无 submit 按钮，含隐藏 passkey 与 JS gen_link()
+				// 模拟客户端 JS 拼链：无 submit 按钮，含隐藏 passkey 与 JS gen_link()
 				html := `<html><body>
 					<form method="post" action="getrss.php" id="getrss_form">
 						<input type="checkbox" name="cat[]" value="401">
@@ -186,7 +186,7 @@ func TestDiscoverSiteRSS_NexusPHPClientJSFormVerifiedXML(t *testing.T) {
 						<input type="checkbox" name="ismalldescr" value="1">
 						<input type="checkbox" name="isize" value="1">
 						<select name="rows"><option value="10">10</option><option value="50">50</option></select>
-						<input style="display:none" name="passkey" value="mock_ourbits_pk">
+						<input style="display:none" name="passkey" value="mock_client_pk">
 						<a href="#" id="dl_link" class="gen_rsslink"></a>
 					</form>
 					<script>const url_prefix = location.origin + '/torrentrss.php?';</script>
@@ -194,7 +194,7 @@ func TestDiscoverSiteRSS_NexusPHPClientJSFormVerifiedXML(t *testing.T) {
 				return makeTextResp(req, 200, "text/html", html, nil), nil
 			case "/torrentrss.php":
 				verifiedRSSQuery = req.URL.RawQuery
-				xmlBody := `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>OurBits</title></channel></rss>`
+				xmlBody := `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>TestSite</title></channel></rss>`
 				return makeTextResp(req, 200, "application/rss+xml", xmlBody, nil), nil
 			default:
 				return makeTextResp(req, 404, "text/plain", "not found", nil), nil
@@ -204,20 +204,20 @@ func TestDiscoverSiteRSS_NexusPHPClientJSFormVerifiedXML(t *testing.T) {
 
 	res := DiscoverSiteRSS(context.Background(), cli, RSSDiscoverInput{
 		Site: RuntimeSiteConfig{
-			Domain: "ourbits.example.org",
-			URL:    "https://ourbits.example.org/",
+			Domain: "client-js.example.org",
+			URL:    "https://client-js.example.org/",
 			Cookie: "c_secure_uid=2002",
 		},
 		Def: &SiteDefinition{
-			Domain: "ourbits.example.org",
-			URL:    "https://ourbits.example.org/",
+			Domain: "client-js.example.org",
+			URL:    "https://client-js.example.org/",
 			Schema: "NexusPhp",
 		},
 	})
 	if res.RSSURL == "" || !res.VerifiedXML || res.Strategy != "nexusphp_client_form" {
 		t.Fatalf("期望客户端表单策略并通过 XML 实测校验，实际: %+v", res)
 	}
-	for _, mustContain := range []string{"passkey=mock_ourbits_pk", "rows=50", "icat=1", "ismalldescr=1", "isize=1", "linktype=dl", "inclbookmarked=0"} {
+	for _, mustContain := range []string{"passkey=mock_client_pk", "rows=50", "icat=1", "ismalldescr=1", "isize=1", "linktype=dl", "inclbookmarked=0"} {
 		if !strings.Contains(verifiedRSSQuery, mustContain) {
 			t.Errorf("生成的全资源 RSS 缺少 %s，实际 query=%s", mustContain, verifiedRSSQuery)
 		}
@@ -270,10 +270,10 @@ func TestDiscoverSiteRSS_NexusPHPFallbackSelectAllCats(t *testing.T) {
 	}
 }
 
-func TestDiscoverSiteRSS_MTeamAPIAndUnsupportedSchemaNeverGuess(t *testing.T) {
+func TestDiscoverSiteRSS_MTorrentAPIAndUnsupportedSchemaNeverGuess(t *testing.T) {
 	cli := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.String() != "https://api.m-team.cc/api/rss/genlink" {
+			if req.URL.String() != "https://api.tracker-m.example/api/rss/genlink" {
 				return makeTextResp(req, 404, "application/json", `{}`, nil), nil
 			}
 			if req.Header.Get("x-api-key") != "mock_mt_apikey" {
@@ -283,55 +283,55 @@ func TestDiscoverSiteRSS_MTeamAPIAndUnsupportedSchemaNeverGuess(t *testing.T) {
 				"code":    "0",
 				"message": "SUCCESS",
 				"data": map[string]string{
-					"dlUrl":   "https://rss.m-team.cc/api/rss/fetch?dl=1&pageSize=50&sign=mock_sig&t=1700000000&uid=100",
-					"readUrl": "https://rss.m-team.cc/api/rss/fetch?pageSize=50&sign=mock_sig&t=1700000000&uid=100",
+					"dlUrl":   "https://rss.tracker-m.example/api/rss/fetch?dl=1&pageSize=50&sign=mock_sig&t=1700000000&uid=100",
+					"readUrl": "https://rss.tracker-m.example/api/rss/fetch?pageSize=50&sign=mock_sig&t=1700000000&uid=100",
 				},
 			})
 			return makeTextResp(req, 200, "application/json", string(respBytes), nil), nil
 		}),
 	}
 
-	// 1. 有 APIKey 时通过官方 /api/rss/genlink 精准拿到 dlUrl
+	// 1. 有 APIKey 时通过 MTorrent /api/rss/genlink 精准拿到 dlUrl（通过 Schema + APIURL 驱动）
 	res := DiscoverSiteRSS(context.Background(), cli, RSSDiscoverInput{
 		Site: RuntimeSiteConfig{
-			Domain: "m-team.cc",
-			URL:    "https://kp.m-team.cc/",
+			Domain: "tracker-m.example",
+			URL:    "https://portal.tracker-m.example/",
 			APIKey: "mock_mt_apikey",
 		},
 		Def: &SiteDefinition{
-			Domain: "m-team.cc",
+			Domain: "tracker-m.example",
 			Schema: "MTorrent",
-			APIURL: "https://api.m-team.cc/api",
+			APIURL: "https://api.tracker-m.example/api",
 		},
 	})
-	if res.Strategy != "mtorrent_api" || !strings.Contains(res.RSSURL, "rss.m-team.cc/api/rss/fetch?dl=1") {
-		t.Fatalf("M-Team 官方 API 生成失败: %+v", res)
+	if res.Strategy != "mtorrent_api" || !strings.Contains(res.RSSURL, "rss.tracker-m.example/api/rss/fetch?dl=1") {
+		t.Fatalf("MTorrent API 生成失败: %+v", res)
 	}
 
 	// 2. 无 APIKey 时安全跳过，绝不瞎生成
 	resNoKey := DiscoverSiteRSS(context.Background(), cli, RSSDiscoverInput{
 		Site: RuntimeSiteConfig{
-			Domain: "m-team.cc",
-			URL:    "https://kp.m-team.cc/",
+			Domain: "tracker-m.example",
+			URL:    "https://portal.tracker-m.example/",
 		},
-		Def: &SiteDefinition{Domain: "m-team.cc", Schema: "MTorrent"},
+		Def: &SiteDefinition{Domain: "tracker-m.example", Schema: "MTorrent"},
 	})
 	if resNoKey.RSSURL != "" {
-		t.Fatalf("M-Team 缺 APIKey 不应瞎生成 RSS，实际: %+v", resNoKey)
+		t.Fatalf("MTorrent 缺 APIKey 不应瞎生成 RSS，实际: %+v", resNoKey)
 	}
 
-	// 3. 无官方自动 RSS 接口的 API 专站（如 RousiPro / SunnyPT）必须安全跳过，绝不瞎拼
+	// 3. 无官方自动 RSS 接口的 API 专站必须安全跳过，绝不瞎拼
 	resUnsupported := DiscoverSiteRSS(context.Background(), cli, RSSDiscoverInput{
 		Site: RuntimeSiteConfig{
-			Domain: "sunnypt.top",
-			URL:    "https://sunnypt.top/",
+			Domain: "tracker-api.example",
+			URL:    "https://tracker-api.example/",
 			APIKey: "some_key",
 			Cookie: "some_ck=1",
 		},
-		Def: &SiteDefinition{Domain: "sunnypt.top", Schema: "SunnyPT"},
+		Def: &SiteDefinition{Domain: "tracker-api.example", Schema: "SunnyPT"},
 	})
 	if resUnsupported.RSSURL != "" {
-		t.Fatalf("SunnyPT 等专站无官方自动生成接口，绝不能瞎拼 RSS，实际: %+v", resUnsupported)
+		t.Fatalf("无官方自动生成接口的 API 专站绝不能瞎拼 RSS，实际: %+v", resUnsupported)
 	}
 }
 

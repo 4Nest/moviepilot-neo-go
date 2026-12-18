@@ -13,7 +13,7 @@ import (
 func TestSubscribeTMDBBidirectionalAnchorAndPriority(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. 电影订阅：生僻译名 + 无年份，靠观众站 RSS TMDBID 直接命中，且 TMDB 优先于冲突 IMDb
+	// 1. 电影订阅：生僻译名 + 无年份，靠站点 RSS TMDBID 直接命中，且 TMDB 优先于冲突 IMDb
 	movieSub := &SubscribeRecord{
 		ID:     101,
 		Name:   "夺宝奇兵2",
@@ -140,54 +140,54 @@ func TestSubscribeTMDBBidirectionalAnchorAndPriority(t *testing.T) {
 	}
 }
 
-func TestAudiencesRSSEndToEndProcessBatchTMDBAnchor(t *testing.T) {
+func TestRSSEndToEndProcessBatchTMDBAnchor(t *testing.T) {
 	ctx := context.Background()
 	xmlDoc := `<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0">
   <channel>
-    <title>Audiences Torrents</title>
+    <title>TestSiteA Torrents</title>
     <item>
       <title><![CDATA[[电影]Obscure Title Without Year 2160p WEB-DL H265-XEBEC[冷门别名][20.92 GB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=800001</link>
+      <link>https://tracker-a.example/details.php?id=800001</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/movie/87">TMDB</a> · <a href="https://movie.douban.com/subject/1301434/">豆瓣</a></p>]]></description>
       <category>电影</category>
-      <enclosure url="https://audiences.me/download.php?id=800001" length="22460382197" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=800001" length="22460382197" type="application/x-bittorrent" />
     </item>
     <item>
       <title><![CDATA[[电影]Indiana Jones and the Temple of Doom 1984 2160p WEB-DL H265-FAKE[夺宝奇兵2][20.92 GB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=800002</link>
+      <link>https://tracker-a.example/details.php?id=800002</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/movie/999999">TMDB</a></p>]]></description>
       <category>电影</category>
-      <enclosure url="https://audiences.me/download.php?id=800002" length="22460382197" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=800002" length="22460382197" type="application/x-bittorrent" />
     </item>
     <item>
       <title><![CDATA[[剧集]Unrelated English Title S01E14 2026 1080p WEB-DL H265-ADWeb[打歌2026 第14期][267.04 MB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=800003</link>
+      <link>https://tracker-a.example/details.php?id=800003</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/tv/296785">TMDB</a></p>]]></description>
       <category>剧集</category>
-      <enclosure url="https://audiences.me/download.php?id=800003" length="280012345" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=800003" length="280012345" type="application/x-bittorrent" />
     </item>
     <item>
       <title><![CDATA[[剧集]Unrelated English Title S02E01 2026 1080p WEB-DL H265-ADWeb[打歌2026 第二季 第1期][267.04 MB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=800004</link>
+      <link>https://tracker-a.example/details.php?id=800004</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/tv/296785">TMDB</a></p>]]></description>
       <category>剧集</category>
-      <enclosure url="https://audiences.me/download.php?id=800004" length="280012345" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=800004" length="280012345" type="application/x-bittorrent" />
     </item>
   </channel>
 </rss>`
 
 	site := &indexer.ResolvedSite{
-		Def:     indexer.SiteDefinition{Name: "观众", Domain: "audiences.me"},
-		Runtime: indexer.RuntimeSiteConfig{ID: 5, Name: "观众", Domain: "audiences.me"},
+		Def:     indexer.SiteDefinition{Name: "TestSiteA", Domain: "tracker-a.example"},
+		Runtime: indexer.RuntimeSiteConfig{ID: 5, Name: "TestSiteA", Domain: "tracker-a.example"},
 	}
 	torrents, err := indexer.ParseRSSStreamWithURL(
 		strings.NewReader(xmlDoc),
 		site,
-		"https://audiences.me/torrentrss.php?rows=50&icat=1&ismalldescr=1&isize=1&itags=1",
+		"https://tracker-a.example/torrentrss.php?rows=50&icat=1&ismalldescr=1&isize=1&itags=1",
 	)
 	if err != nil || len(torrents) != 4 {
-		t.Fatalf("解析观众站 RSS 失败: len=%d err=%v", len(torrents), err)
+		t.Fatalf("解析站点 RSS 失败: len=%d err=%v", len(torrents), err)
 	}
 
 	repo := newMockSubRepo()
@@ -232,7 +232,7 @@ func TestAudiencesRSSEndToEndProcessBatchTMDBAnchor(t *testing.T) {
 	for _, d := range dl.dispatched {
 		gotURLs[d.PageURL] = true
 	}
-	if !gotURLs["https://audiences.me/details.php?id=800001"] || !gotURLs["https://audiences.me/details.php?id=800003"] {
+	if !gotURLs["https://tracker-a.example/details.php?id=800001"] || !gotURLs["https://tracker-a.example/details.php?id=800003"] {
 		t.Fatalf("下单命中列表不符，期望 800001 & 800003，实际=%v", gotURLs)
 	}
 }

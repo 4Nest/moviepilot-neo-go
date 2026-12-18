@@ -159,7 +159,7 @@ func isHostAllowedForRSS(host string, allowedHosts map[string]struct{}) bool {
 		if strings.HasSuffix(norm, "."+allowed) || strings.HasSuffix(allowed, "."+norm) {
 			return true
 		}
-		// 同主域的跨子域允许（例如 xp.m-team.io / kp.m-team.cc 与 rss.m-team.cc、pt.keepfrds.com 与 keepfrds.com）
+		// 同主域的跨子域允许（例如 sub-a.tracker.example / sub-b.tracker.example 与 rss.tracker.example、pt.site.example 与 site.example）
 		for _, p := range parentDomains(norm) {
 			if p == allowed {
 				return true
