@@ -28,6 +28,7 @@ func (s *Server) registerSubscribeRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/subscribe/{$}", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("PUT /api/v1/subscribe/{id}", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("GET /api/v1/subscribe/refresh", s.RequireUser(s.handleSubscribeRefresh))
+	s.mux.HandleFunc("GET /api/v1/subscribe/search-statuses", s.RequireUser(s.handleSubscribeSearchStatuses))
 	s.mux.HandleFunc("GET /api/v1/subscribe/calendar", s.RequireUser(s.handleSubscribeCalendar))
 	s.mux.HandleFunc("GET /api/v1/subscribe/popular", s.RequireUser(s.handleSubscribePopular))
 	s.mux.HandleFunc("GET /api/v1/subscribe/preset", s.RequireUser(s.handleSubscribePreset))
@@ -180,25 +181,39 @@ func (s *Server) listAllUnarchivedSubscribesCompact(ctx context.Context) ([]*cha
 	return list, nil
 }
 
+func buildInFlightEpisodesBySub(leases []chain.InFlightEpisodeLease) map[int64][]int {
+	if len(leases) == 0 {
+		return nil
+	}
+	epSets := make(map[int64]map[int]struct{})
+	for _, l := range leases {
+		if epSets[l.Key.SubscribeID] == nil {
+			epSets[l.Key.SubscribeID] = make(map[int]struct{})
+		}
+		epSets[l.Key.SubscribeID][l.Key.Episode] = struct{}{}
+	}
+	out := make(map[int64][]int, len(epSets))
+	for subID, epSet := range epSets {
+		eps := make([]int, 0, len(epSet))
+		for ep := range epSet {
+			eps = append(eps, ep)
+		}
+		sort.Ints(eps)
+		out[subID] = eps
+	}
+	return out
+}
+
 func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 	if len(subs) == 0 {
 		return
 	}
 	var (
-		inFlightBySub map[int64]map[int]struct{}
+		inFlightBySub map[int64][]int
 		activeSearch  map[int64]string
 	)
 	if s.deps.SubscribeChain != nil {
-		leases := s.deps.SubscribeChain.ActiveLeasesSnapshot()
-		if len(leases) > 0 {
-			inFlightBySub = make(map[int64]map[int]struct{})
-			for _, l := range leases {
-				if inFlightBySub[l.Key.SubscribeID] == nil {
-					inFlightBySub[l.Key.SubscribeID] = make(map[int]struct{})
-				}
-				inFlightBySub[l.Key.SubscribeID][l.Key.Episode] = struct{}{}
-			}
-		}
+		inFlightBySub = buildInFlightEpisodesBySub(s.deps.SubscribeChain.ActiveLeasesSnapshot())
 		activeSearch = s.deps.SubscribeChain.ActiveSearchStatuses()
 	}
 	for _, sub := range subs {
@@ -242,13 +257,10 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 				}
 			}
 		}
-		if epSet, ok := inFlightBySub[sub.ID]; ok && len(epSet) > 0 {
-			eps := make([]int, 0, len(epSet))
-			for ep := range epSet {
-				eps = append(eps, ep)
-			}
-			sort.Ints(eps)
+		if eps := inFlightBySub[sub.ID]; len(eps) > 0 {
 			sub.InFlightEpisodes = eps
+		} else {
+			sub.InFlightEpisodes = nil
 		}
 		if len(activeSearch) > 0 {
 			sub.SearchStatus = activeSearch[sub.ID]
@@ -379,17 +391,162 @@ func compactDecisionHistoryForList(h *chain.SubscribeDecisionHistory) *chain.Sub
 	return &cp
 }
 
+type subscribeSearchStatusesResponse struct {
+	Statuses         map[int64]string `json:"statuses"`
+	InFlightEpisodes map[int64][]int  `json:"in_flight_episodes,omitempty"`
+	Version          uint64           `json:"version"`
+}
+
+func parsePositiveIDsQuery(raw string) []int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[int64]struct{}, len(parts))
+	out := make([]int64, 0, len(parts))
+	for _, part := range parts {
+		id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= 200 {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Server) handleSubscribeSearchStatuses(w http.ResponseWriter, r *http.Request) {
+	if s.deps.SubscribeChain == nil {
+		writeJSON(w, http.StatusOK, subscribeSearchStatusesResponse{
+			Statuses: map[int64]string{},
+		})
+		return
+	}
+	activeSearch, version := s.deps.SubscribeChain.ActiveSearchStatusSnapshot()
+	inFlightBySub := buildInFlightEpisodesBySub(s.deps.SubscribeChain.ActiveLeasesSnapshot())
+
+	var filterSet map[int64]struct{}
+	if filterIDs := parsePositiveIDsQuery(r.URL.Query().Get("ids")); len(filterIDs) > 0 {
+		filterSet = make(map[int64]struct{}, len(filterIDs))
+		for _, id := range filterIDs {
+			filterSet[id] = struct{}{}
+		}
+	}
+
+	statuses := make(map[int64]string, len(activeSearch))
+	for id, st := range activeSearch {
+		if filterSet != nil {
+			if _, ok := filterSet[id]; !ok {
+				continue
+			}
+		}
+		statuses[id] = st
+	}
+	var inFlightFiltered map[int64][]int
+	if len(inFlightBySub) > 0 {
+		inFlightFiltered = make(map[int64][]int, len(inFlightBySub))
+		for id, eps := range inFlightBySub {
+			if filterSet != nil {
+				if _, ok := filterSet[id]; !ok {
+					continue
+				}
+			}
+			inFlightFiltered[id] = eps
+		}
+	}
+
+	// 普通用户仅返回自身有权管理的订阅状态；仅对活跃 ID 批量轻量查询，零全表开销。
+	if p, ok := PrincipalFromContext(r.Context()); !ok || !p.IsAdmin() {
+		idSet := make(map[int64]struct{}, len(statuses)+len(inFlightFiltered))
+		for id := range statuses {
+			idSet[id] = struct{}{}
+		}
+		for id := range inFlightFiltered {
+			idSet[id] = struct{}{}
+		}
+		if len(idSet) > 0 {
+			ids := make([]int64, 0, len(idSet))
+			for id := range idSet {
+				ids = append(ids, id)
+			}
+			subsByID, err := s.getSubscribesLiteByIDs(r.Context(), ids)
+			if err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "查询订阅状态失败")
+				return
+			}
+			for id := range statuses {
+				if !s.canManageSubscribe(r, subsByID[id]) {
+					delete(statuses, id)
+				}
+			}
+			for id := range inFlightFiltered {
+				if !s.canManageSubscribe(r, subsByID[id]) {
+					delete(inFlightFiltered, id)
+				}
+			}
+		}
+	}
+
+	if len(inFlightFiltered) == 0 {
+		inFlightFiltered = nil
+	}
+	writeJSON(w, http.StatusOK, subscribeSearchStatusesResponse{
+		Statuses:         statuses,
+		InFlightEpisodes: inFlightFiltered,
+		Version:          version,
+	})
+}
+
+func (s *Server) listSubscribesByIDs(ctx context.Context, ids []int64, includeDecisions bool) ([]*chain.SubscribeRecord, error) {
+	if len(ids) == 0 {
+		return []*chain.SubscribeRecord{}, nil
+	}
+	if !includeDecisions {
+		byID, err := s.getSubscribesLiteByIDs(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]*chain.SubscribeRecord, 0, len(ids))
+		for _, id := range ids {
+			if sub := byID[id]; sub != nil {
+				s.attachCompactDecision(ctx, sub)
+				out = append(out, sub)
+			}
+		}
+		return out, nil
+	}
+	out := make([]*chain.SubscribeRecord, 0, len(ids))
+	for _, id := range ids {
+		sub, err := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+		if err != nil || sub == nil {
+			continue
+		}
+		out = append(out, sub)
+	}
+	return out, nil
+}
+
 func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 	if s.deps.SubscribeRepo == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
 	includeDecisions := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_decisions")), "true")
+	filterIDs := parsePositiveIDsQuery(r.URL.Query().Get("ids"))
 	var (
 		list []*chain.SubscribeRecord
 		err  error
 	)
-	if includeDecisions {
+	if len(filterIDs) > 0 {
+		list, err = s.listSubscribesByIDs(r.Context(), filterIDs, includeDecisions)
+	} else if includeDecisions {
 		list, err = s.listAllUnarchivedSubscribes(r.Context())
 	} else {
 		// 先以紧凑模式加载（跳过巨型 candidates 反序列化与脱敏），再做视图补充
