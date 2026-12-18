@@ -1293,7 +1293,9 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 
 	hasESM, esmEntry, esmCSS, iframeEntry, assetsVer, icon := resolvePluginAssetsCached(mp)
 	trustLevel := meta.TrustLevel
-	if trustLevel == "" {
+	if shouldPromoteBuiltinOfficialMeta(manifest.ID, &meta) {
+		trustLevel = pluginsdk.TrustLevelOfficial
+	} else if trustLevel == "" {
 		if isBuiltinOfficialPlugin(manifest.ID) {
 			trustLevel = pluginsdk.TrustLevelOfficial
 		} else {

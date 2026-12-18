@@ -44,7 +44,42 @@ type InstalledPluginMeta struct {
 
 // isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
 func isBuiltinOfficialPlugin(pluginID string) bool {
-	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "RankSubscribe" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward" || pluginID == "SmartRename" || pluginID == "FeishuWebhook"
+	switch pluginID {
+	case "SeedCleaner",
+		"EmbyUserManager",
+		"RankSubscribe",
+		"DoubanRankPlus",
+		"WeChatForward",
+		"SmartRename",
+		"FeishuWebhook",
+		"AutoSignIn":
+		return true
+	default:
+		return false
+	}
+}
+
+// shouldPromoteBuiltinOfficialMeta 判断历史持久化为 community/空的官方内置插件元数据是否应自动校正为 official。
+// 仅在来源为空（本地热部署/旧版直放目录）或来源为官方仓库时校正，绝不提权显式第三方非官方来源或本地上传包。
+func shouldPromoteBuiltinOfficialMeta(pluginID string, meta *InstalledPluginMeta) bool {
+	if !isBuiltinOfficialPlugin(pluginID) || meta == nil {
+		return false
+	}
+	if meta.TrustLevel != "" && meta.TrustLevel != pluginsdk.TrustLevelCommunity {
+		return false
+	}
+	regID := strings.TrimSpace(meta.RegistryID)
+	regURL := strings.TrimSpace(meta.RegistryURL)
+	if regID == "" && regURL == "" {
+		return true
+	}
+	if regID == officialRegistryID {
+		return true
+	}
+	if regID == "" && regURL != "" && normalizeRegistryURL(regURL) == normalizeRegistryURL(DefaultOfficialRegistryURL) {
+		return true
+	}
+	return false
 }
 
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；
@@ -86,6 +121,15 @@ func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlu
 		}
 		if isBuiltinOfficialPlugin(pluginID) {
 			_ = m.savePluginMeta(ctx, metaRec)
+		}
+	} else if shouldPromoteBuiltinOfficialMeta(pluginID, metaRec) {
+		metaRec.TrustLevel = pluginsdk.TrustLevelOfficial
+		if saveErr := m.savePluginMeta(ctx, metaRec); saveErr != nil {
+			m.logHost("WARN", "plugin:"+pluginID, "内置官方插件历史信任元数据自动校正落盘失败", map[string]any{"error": saveErr.Error()})
+		} else {
+			m.logHost("INFO", "plugin:"+pluginID, "已将内置官方插件历史信任元数据自动校正为 official", map[string]any{
+				"registry_id": metaRec.RegistryID,
+			})
 		}
 	}
 
