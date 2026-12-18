@@ -1588,16 +1588,24 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		opts.Magnet = uri
 	} else {
 		cookie := ""
+		apiKey := ""
 		ua := ""
 		referer := ""
 		useProxy := false
 		siteName := ""
+		hasSiteCtx := siteRow != nil || req.TorrentIn != nil
+		isPublicSite := false
 		if siteRow != nil {
 			cookie = siteRow.Cookie
+			apiKey = strings.TrimSpace(siteRow.APIKey)
+			if apiKey == "" {
+				apiKey = strings.TrimSpace(siteRow.Token)
+			}
 			ua = siteRow.UA
 			referer = siteRow.URL
 			useProxy = siteRow.Proxy > 0
 			siteName = siteRow.Name
+			isPublicSite = siteRow.Public != 0
 		}
 		if req.TorrentIn != nil {
 			if cookie == "" && strings.TrimSpace(string(req.TorrentIn.SiteCookie)) != "" && !isMaskedSecretValue(string(req.TorrentIn.SiteCookie)) {
@@ -1615,11 +1623,21 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if siteName == "" {
 				siteName = strings.TrimSpace(string(req.TorrentIn.SiteName))
 			}
+			if siteRow == nil && bool(req.TorrentIn.SitePublic) {
+				isPublicSite = true
+			}
 		}
-		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, ua, referer, useProxy, siteName)
+		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, apiKey, ua, referer, useProxy, siteName)
 		if fetchErr != nil {
-			// 无站点 Cookie 的公开直链若后端抓取受限，允许回退由下载器直拉；私有 PT 站必须返回真实错误
-			if strings.TrimSpace(cookie) != "" || errors.Is(fetchErr, errTorrentNotBencodeHTML) {
+			// 仅无认证公开直链允许回退交由下载器直拉；私有站、API Key/Cookie 认证、genDlToken 换票接口或非法种子内容必须直接报错
+			if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
+				URL:        uri,
+				Cookie:     cookie,
+				APIKey:     apiKey,
+				HasSite:    hasSiteCtx,
+				SitePublic: isPublicSite,
+				FetchErr:   fetchErr,
+			}) {
 				if s.deps.Logs != nil {
 					logTitle := strings.TrimSpace(string(req.TName))
 					if logTitle == "" && req.TorrentIn != nil {
@@ -1652,6 +1670,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
 	startAt := time.Now()
 	res, err := drv.AddTorrent(r.Context(), opts)
 	if err != nil {
@@ -1666,8 +1685,47 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	if res != nil && res.AlreadyExists && strings.TrimSpace(res.Hash) != "" && len(opts.Tags) > 0 {
-		_ = drv.SetTorrentTags(r.Context(), []string{strings.TrimSpace(res.Hash)}, opts.Tags, true)
+	resHash := ""
+	resAlreadyExists := false
+	resUnconfirmed := false
+	if res != nil {
+		resHash = strings.TrimSpace(res.Hash)
+		resAlreadyExists = res.AlreadyExists
+		resUnconfirmed = res.Unconfirmed
+	}
+	if (submittedRemoteURLOnly && resHash == "" && !resAlreadyExists) || (resUnconfirmed && resHash == "" && !resAlreadyExists) {
+		msg := fmt.Sprintf("链接已提交给 %s，但未确认下载任务创建（目标链接可能无法访问或不是有效的 .torrent 文件）", dlName)
+		if s.deps.Logs != nil {
+			logTitle := strings.TrimSpace(string(req.TName))
+			if logTitle == "" && req.TorrentIn != nil {
+				logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
+			}
+			logSite := ""
+			if req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.SiteName)) != "" {
+				logSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
+			} else if siteRow != nil {
+				logSite = siteRow.Name
+			}
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "下载链接已提交但未确认下载器创建任务，跳过历史落库与开始下载通知",
+				"downloader", dlName,
+				"site", logSite,
+				"title", logTitle,
+				"reason", "download_task_unconfirmed",
+				"span_ms", time.Since(startAt).Milliseconds(),
+			)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: msg,
+			Data: map[string]any{
+				"downloader":  dlName,
+				"unconfirmed": true,
+			},
+		})
+		return
+	}
+	if resAlreadyExists && resHash != "" && len(opts.Tags) > 0 {
+		_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
 	}
 
 	// 5. 推送成功后写入存量 downloadhistory 表，确保「下载历史」与后续整理联动闭环
@@ -1920,7 +1978,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-var errTorrentNotBencodeHTML = errors.New("站点返回登录/拦截页而非种子文件，请检查站点 Cookie 或认证状态")
+var errTorrentNotBencodeHTML = indexer.ErrTorrentNotBencodeHTML
 
 func hostMatchesSiteDomain(host, siteDom string) bool {
 	if host == "" || siteDom == "" {
@@ -1930,10 +1988,14 @@ func hostMatchesSiteDomain(host, siteDom string) bool {
 }
 
 func (s *Server) matchSiteForDownload(ctx context.Context, uri, pageURL string, siteIDRaw any, siteNameHint string) *db.SiteRow {
-	if s.deps.DB == nil {
+	return matchSiteForDownloadWithDB(ctx, s.deps.DB, uri, pageURL, siteIDRaw, siteNameHint)
+}
+
+func matchSiteForDownloadWithDB(ctx context.Context, database *db.DB, uri, pageURL string, siteIDRaw any, siteNameHint string) *db.SiteRow {
+	if database == nil {
 		return nil
 	}
-	sites, err := s.deps.DB.ListSites(ctx)
+	sites, err := database.ListSites(ctx)
 	if err != nil || len(sites) == 0 {
 		return nil
 	}
@@ -1960,17 +2022,25 @@ func (s *Server) matchSiteForDownload(ctx context.Context, uri, pageURL string, 
 			}
 		}
 	}
-	for i := range sites {
-		st := sites[i]
-		if wantID > 0 && st.ID == wantID {
-			cp := st
-			return &cp
+	if wantID > 0 {
+		for i := range sites {
+			if sites[i].ID == wantID {
+				cp := sites[i]
+				return &cp
+			}
 		}
-		if wantName != "" && strings.EqualFold(st.Name, wantName) {
-			cp := st
-			return &cp
+	}
+	if wantName != "" {
+		for i := range sites {
+			if strings.EqualFold(sites[i].Name, wantName) {
+				cp := sites[i]
+				return &cp
+			}
 		}
-		if len(candidateHosts) > 0 {
+	}
+	if len(candidateHosts) > 0 {
+		for i := range sites {
+			st := sites[i]
 			dom := indexer.NormalizeDomain(st.Domain)
 			urlDom := indexer.NormalizeDomain(st.URL)
 			for _, host := range candidateHosts {
@@ -1984,77 +2054,27 @@ func (s *Server) matchSiteForDownload(ctx context.Context, uri, pageURL string, 
 	return nil
 }
 
-var errMagnetRedirect = errors.New("magnet redirect")
-
-func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
-	var capturedMagnet string
+func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
 	httpCli := &http.Client{
 		Timeout:   25 * time.Second,
 		Transport: s.sharedHTTPTransport(ctx, useProxy),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") {
-				capturedMagnet = req.URL.String()
-				return errMagnetRedirect
-			}
-			if len(via) >= 6 {
-				return errors.New("种子重定向次数过多")
-			}
-			// 跨跳保持同域 Cookie
-			if cookie != "" && len(via) > 0 && strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				req.Header.Set("Cookie", cookie)
-			}
-			return nil
+	}
+	res, err := indexer.FetchTorrent(ctx, httpCli, indexer.TorrentFetchOptions{
+		URL:      uri,
+		Cookie:   cookie,
+		APIKey:   apiKey,
+		UA:       ua,
+		Referer:  referer,
+		SiteName: siteName,
+		ValidateTorrent: func(b []byte) error {
+			_, verr := downloader.ExtractRawInfoBytes(b)
+			return verr
 		},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	})
 	if err != nil {
-		return nil, "", fmt.Errorf("种子地址无效: %w", err)
+		return nil, "", err
 	}
-	if strings.TrimSpace(ua) == "" {
-		ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	}
-	req.Header.Set("User-Agent", ua)
-	if strings.TrimSpace(cookie) != "" {
-		req.Header.Set("Cookie", cookie)
-	}
-	if strings.TrimSpace(referer) != "" {
-		req.Header.Set("Referer", referer)
-	}
-	resp, err := httpCli.Do(req)
-	if err != nil {
-		if capturedMagnet != "" {
-			return nil, capturedMagnet, nil
-		}
-		return nil, "", fmt.Errorf("下载种子文件失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	label := siteName
-	if label == "" {
-		label = "站点"
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("%s 返回 HTTP %d，无法获取种子文件", label, resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return nil, "", fmt.Errorf("读取种子内容失败: %w", err)
-	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return nil, "", fmt.Errorf("%s 返回空种子文件", label)
-	}
-	lowerPrefix := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
-	if strings.HasPrefix(lowerPrefix, "magnet:") {
-		return nil, string(trimmed), nil
-	}
-	if strings.HasPrefix(lowerPrefix, "<!doctype") || strings.HasPrefix(lowerPrefix, "<html") || strings.HasPrefix(lowerPrefix, "<?xml") {
-		return nil, "", fmt.Errorf("%w (%s)", errTorrentNotBencodeHTML, label)
-	}
-	if trimmed[0] != 'd' {
-		return nil, "", fmt.Errorf("%s 返回内容不是有效的 .torrent 文件", label)
-	}
-	return data, "", nil
+	return res.TorrentBytes, res.Magnet, nil
 }
 
 func (s *Server) handleStartDownload(w http.ResponseWriter, r *http.Request) {

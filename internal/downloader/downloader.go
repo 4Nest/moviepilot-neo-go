@@ -157,6 +157,7 @@ type AddOptions struct {
 type AddResult struct {
 	Hash          string `json:"hash"`
 	AlreadyExists bool   `json:"already_exists,omitempty"`
+	Unconfirmed   bool   `json:"unconfirmed,omitempty"`
 	Name          string `json:"name,omitempty"`
 	Warning       string `json:"warning,omitempty"`
 	TagError      string `json:"tag_error,omitempty"`

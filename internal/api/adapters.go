@@ -25,6 +25,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/filter"
+	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
@@ -2661,16 +2662,93 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 		}
 		opts.FileName = fn
 	}
-	if enclosure != "" {
+	if enclosure != "" && len(opts.TorrentBytes) == 0 {
 		if strings.HasPrefix(strings.ToLower(enclosure), "magnet:") {
 			opts.Magnet = enclosure
+		} else if strings.HasPrefix(strings.ToLower(enclosure), "http://") || strings.HasPrefix(strings.ToLower(enclosure), "https://") {
+			pageURL, _ := args["page_url"].(string)
+			siteNameHint, _ := args["site_name"].(string)
+			siteRow := matchSiteForDownloadWithDB(ctx, a.deps.DB, enclosure, pageURL, args["site_id"], siteNameHint)
+			cookie := ""
+			apiKey := ""
+			ua := ""
+			referer := strings.TrimSpace(pageURL)
+			siteName := strings.TrimSpace(siteNameHint)
+			hasSiteCtx := siteRow != nil || strings.TrimSpace(siteNameHint) != "" || args["site_id"] != nil
+			isPublicSite := false
+			if siteRow != nil {
+				cookie = siteRow.Cookie
+				apiKey = strings.TrimSpace(siteRow.APIKey)
+				if apiKey == "" {
+					apiKey = strings.TrimSpace(siteRow.Token)
+				}
+				ua = siteRow.UA
+				if referer == "" {
+					referer = siteRow.URL
+				}
+				if siteName == "" {
+					siteName = siteRow.Name
+				}
+				isPublicSite = siteRow.Public != 0
+			}
+			fetched, ferr := indexer.FetchTorrent(ctx, nil, indexer.TorrentFetchOptions{
+				URL:      enclosure,
+				Cookie:   cookie,
+				APIKey:   apiKey,
+				UA:       ua,
+				Referer:  referer,
+				SiteName: siteName,
+				ValidateTorrent: func(b []byte) error {
+					_, verr := downloader.ExtractRawInfoBytes(b)
+					return verr
+				},
+			})
+			if ferr != nil {
+				if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
+					URL:        enclosure,
+					Cookie:     cookie,
+					APIKey:     apiKey,
+					HasSite:    hasSiteCtx,
+					SitePublic: isPublicSite,
+					FetchErr:   ferr,
+				}) {
+					return false, ferr.Error(), nil, ferr
+				}
+				opts.URL = enclosure
+			} else if fetched.Magnet != "" {
+				opts.Magnet = fetched.Magnet
+			} else if len(fetched.TorrentBytes) > 0 {
+				opts.TorrentBytes = fetched.TorrentBytes
+				fn := strings.TrimSpace(title)
+				if fn == "" {
+					fn = "moviepilot.torrent"
+				} else if !strings.HasSuffix(strings.ToLower(fn), ".torrent") {
+					fn += ".torrent"
+				}
+				opts.FileName = fn
+			} else {
+				opts.URL = enclosure
+			}
 		} else {
 			opts.URL = enclosure
 		}
 	}
+	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
 	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
 		return false, err.Error(), nil, err
+	}
+	resHash := ""
+	resAlreadyExists := false
+	resUnconfirmed := false
+	if res != nil {
+		resHash = strings.TrimSpace(res.Hash)
+		resAlreadyExists = res.AlreadyExists
+		resUnconfirmed = res.Unconfirmed
+	}
+	if (submittedRemoteURLOnly && resHash == "" && !resAlreadyExists) || (resUnconfirmed && resHash == "" && !resAlreadyExists) {
+		msg := "链接已提交给下载器，但未确认下载任务创建（目标链接可能无法访问或不是有效的 .torrent 文件）"
+		return false, msg, res, errors.New(msg)
 	}
 	return true, "已添加下载任务", res, nil
 }
