@@ -132,7 +132,9 @@ func (s *Server) initDownloadBackfill() {
 // CloseDownloadBackfill 停止并等待下载列表后台海报/识别回填协程退出，防止测试或关闭阶段竞态。
 func (s *Server) CloseDownloadBackfill() {
 	s.initDownloadBackfill()
+	s.dlBackfillMu.Lock()
 	s.dlBackfillClosed.Store(true)
+	s.dlBackfillMu.Unlock()
 	s.dlBackfillCloseOnce.Do(func() {
 		close(s.dlBackfillDone)
 	})
@@ -225,6 +227,9 @@ func (s *Server) enqueueDownloadBackfill(taskKey string, fn func(ctx context.Con
 			s.dlBackfillMu.Lock()
 			delete(s.dlBackfillQueued, taskKey)
 			s.dlBackfillMu.Unlock()
+		}()
+		defer func() {
+			_ = recover()
 		}()
 
 		select {

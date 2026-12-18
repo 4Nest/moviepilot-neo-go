@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -434,4 +435,108 @@ func TestDownloadList_NonBlockingAsyncBackfillAndNegativeCache(t *testing.T) {
 	if got := failHits.Load(); got != failAfterBackfill {
 		t.Fatalf("503 负缓存退避期内后续刷新应为 0 次回源: before=%d after=%d", failAfterBackfill, got)
 	}
+}
+
+func TestDownloadBackfill_ConcurrentEnqueueCloseAndPanicRecovery(t *testing.T) {
+	t.Run("多goroutine高频并发enqueue与CloseDownloadBackfill无竞态", func(t *testing.T) {
+		for round := range 60 {
+			srv := NewServer(Dependencies{
+				Cache: cache.NewShardedLRU(32, 4),
+			})
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+
+			// 多生产者高频并发入队
+			for g := range 8 {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					<-start
+					for i := range 20 {
+						key := fmt.Sprintf("race-key-%d-%d", round, (worker*20+i)%12)
+						srv.enqueueDownloadBackfill(key, func(bgCtx context.Context) {
+							select {
+							case <-bgCtx.Done():
+							case <-time.After(2 * time.Millisecond):
+							}
+						})
+					}
+				}(g)
+			}
+
+			// 多个关闭调用者并发触发 CloseDownloadBackfill
+			for range 3 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					time.Sleep(time.Duration(round%3) * 100 * time.Microsecond)
+					srv.CloseDownloadBackfill()
+				}()
+			}
+
+			close(start)
+			wg.Wait()
+			srv.CloseDownloadBackfill()
+		}
+	})
+
+	t.Run("任务fn发生panic时正常恢复并释放信号量与队列", func(t *testing.T) {
+		srv := NewServer(Dependencies{
+			Cache: cache.NewShardedLRU(32, 4),
+		})
+		t.Cleanup(srv.CloseDownloadBackfill)
+
+		// 连续触发超过并发上限（downloadOverlayBackfillMaxCon）的 panic 任务，验证信号量无泄漏
+		totalPanicTasks := downloadOverlayBackfillMaxCon + 3
+		for i := range totalPanicTasks {
+			done := make(chan struct{})
+			key := fmt.Sprintf("panic-task-%d", i)
+			srv.enqueueDownloadBackfill(key, func(context.Context) {
+				defer close(done)
+				panic("simulated backfill panic")
+			})
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("第 %d 个 panic 任务未执行完成（疑似信号量泄漏）", i)
+			}
+		}
+
+		// 等待后台 goroutine 完成 defer 队列清理后，同 key 应可再次入队并正常执行
+		const reuseKey = "panic-task-0"
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.dlBackfillMu.Lock()
+			_, stillQueued := srv.dlBackfillQueued[reuseKey]
+			srv.dlBackfillMu.Unlock()
+			if !stillQueued {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		ranAfterPanic := make(chan struct{})
+		srv.enqueueDownloadBackfill(reuseKey, func(context.Context) {
+			close(ranAfterPanic)
+		})
+		select {
+		case <-ranAfterPanic:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("panic 后同 key 未能重新入队执行（dlBackfillQueued 未清理或信号量未释放）")
+		}
+
+		// 最终 CloseDownloadBackfill 必须正常等待并退出
+		closedCh := make(chan struct{})
+		go func() {
+			srv.CloseDownloadBackfill()
+			close(closedCh)
+		}()
+		select {
+		case <-closedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("CloseDownloadBackfill 阻塞超时（疑似 WaitGroup 未 Done）")
+		}
+	})
 }
