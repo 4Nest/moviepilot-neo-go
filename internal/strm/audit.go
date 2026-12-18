@@ -52,6 +52,7 @@ type PartitionAuditSummary struct {
 	DeadLinks   int            `json:"dead_links"`
 	Cleaned     int            `json:"cleaned"`
 	Protected   int            `json:"protected_companions"`
+	CheckErrors int            `json:"check_errors,omitempty"`
 	Findings    []AuditFinding `json:"findings,omitempty"`
 }
 
@@ -64,6 +65,8 @@ type AuditReport struct {
 	TotalDead   int                     `json:"total_dead"`
 	TotalClean  int                     `json:"total_clean"`
 	TotalHealed int                     `json:"total_healed,omitempty"`
+	TotalErrors int                     `json:"total_errors,omitempty"`
+	Errors      []string                `json:"errors,omitempty"`
 	Partitions  []PartitionAuditSummary `json:"partitions"`
 }
 
@@ -236,6 +239,25 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	}
 
 	var walkErrFinal error
+	var firstCheckErr error
+	recordCheckError := func(pIdx int, strmPath string, cerr error) {
+		if cerr == nil {
+			return
+		}
+		report.TotalErrors++
+		report.Partitions[pIdx].CheckErrors++
+		if firstCheckErr == nil {
+			firstCheckErr = cerr
+		}
+		if len(report.Errors) < 20 {
+			report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", strmPath, cerr))
+		}
+		if logger != nil && report.TotalErrors <= 5 {
+			logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检校验异常（已保守保留文件）：%s", filepath.Base(strmPath)),
+				"strm_path", strmPath, "error", cerr.Error())
+		}
+	}
+
 	// 批量预加载全部 strm_record 至内存 Map（1 条 SQL 消除 3.55 万次 GetStrmByPath N+1 查询）
 	var batchStrmMap map[string]*domain.StrmRecord
 	if loader, ok := a.store.(AuditBatchStrmLoader); ok && loader != nil {
@@ -245,6 +267,8 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				recCopy := allRecs[i]
 				batchStrmMap[filepath.Clean(recCopy.StrmPath)] = &recCopy
 			}
+		} else if logger != nil {
+			logger.WarnContext(ctx, "STRM 审计批量预加载索引失败，回退逐条实时查询", "error", lerr.Error())
 		}
 	}
 	a.mu.RLock()
@@ -289,21 +313,64 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			report.TotalStrm++
 			report.Partitions[pIdx].TotalStrm++
 
+			expectedInfo, statErr := os.Lstat(cleanP)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					return nil
+				}
+				recordCheckError(pIdx, cleanP, fmt.Errorf("读取 STRM 文件信息失败: %w", statErr))
+				return nil
+			}
+			if a.writer != nil && a.writer.IsPendingCommit(cleanP) {
+				report.Partitions[pIdx].Healthy++
+				return nil
+			}
+
 			var rec *domain.StrmRecord
 			if batchStrmMap != nil {
 				rec = batchStrmMap[cleanP]
-			} else if a.store != nil {
-				rec, _ = a.store.GetStrmByPath(ctx, p)
 			}
-			if rec == nil {
-				finding := AuditFinding{Partition: partName, StrmPath: p, Reason: "missing_record"}
-				if !dryRun && a.writer != nil {
-					if err := a.writer.SafeDeleteStrm(ctx, p); err == nil {
-						finding.Cleaned = true
-						report.TotalClean++
-						report.Partitions[pIdx].Cleaned++
+			// 快照未命中或无快照时，必须通过实时 GetStrmByPath 二次复核，且绝不忽略读库错误
+			if rec == nil && a.store != nil {
+				var rerr error
+				rec, rerr = a.store.GetStrmByPath(ctx, cleanP)
+				if rerr != nil {
+					recordCheckError(pIdx, cleanP, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
+					return nil
+				}
+				if rec == nil && cleanP != p {
+					rec, rerr = a.store.GetStrmByPath(ctx, p)
+					if rerr != nil {
+						recordCheckError(pIdx, cleanP, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
+						return nil
 					}
 				}
+			}
+			if rec == nil {
+				if a.writer != nil && a.writer.IsPendingCommit(cleanP) {
+					report.Partitions[pIdx].Healthy++
+					return nil
+				}
+				if !dryRun && a.writer != nil {
+					deleted, derr := a.writer.SafeDeleteOrphanStrm(ctx, cleanP, expectedInfo)
+					if derr != nil {
+						recordCheckError(pIdx, cleanP, fmt.Errorf("清理孤儿 STRM 复核/删除失败: %w", derr))
+						return nil
+					}
+					if !deleted {
+						// 复核时发现已有新有效记录、文件已被替换、或处于在途提交窗口，已安全中止删除
+						report.Partitions[pIdx].Healthy++
+						return nil
+					}
+					finding := AuditFinding{Partition: partName, StrmPath: p, Reason: "missing_record", Cleaned: true}
+					report.TotalClean++
+					report.Partitions[pIdx].Cleaned++
+					report.TotalDead++
+					report.Partitions[pIdx].DeadLinks++
+					report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
+					return nil
+				}
+				finding := AuditFinding{Partition: partName, StrmPath: p, Reason: "missing_record"}
 				report.TotalDead++
 				report.Partitions[pIdx].DeadLinks++
 				report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
@@ -367,6 +434,9 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 	err := walkErrFinal
+	if err == nil && firstCheckErr != nil {
+		err = fmt.Errorf("STRM 审计存在 %d 处索引或文件校验异常: %w", report.TotalErrors, firstCheckErr)
+	}
 	report.FinishedAt = time.Now()
 	if logger != nil {
 		elapsedMs := report.FinishedAt.Sub(report.StartedAt).Milliseconds()
