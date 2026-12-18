@@ -605,9 +605,42 @@ func (d *DB) GetStrmByID(ctx context.Context, id int64) (*domain.StrmRecord, err
 
 // ListPendingMediaInfoStrms 查询尚未探测或未就绪 MediaInfo 缓存的 STRM 记录（直接命中 strm_record 部分索引 ix_strm_record_pending_mi，消除 7 万行全表 Hash Join）。
 func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain.StrmRecord, error) {
+	return d.queryPendingMediaInfoStrms(ctx, "", nil, limit)
+}
+
+// ListPendingMediaInfoStrmsForStorages 按可用 storage_slug 列表筛选待探测 MediaInfo 的 STRM 记录，
+// 先按可用网盘过滤再执行 ORDER BY updated_at DESC LIMIT，避免不可用或熔断网盘占满批次导致健康网盘饥饿；
+// allowedSlugs 经空白与小写归一化去重后若为空，直接返回空切片且不查询数据库。
+func (d *DB) ListPendingMediaInfoStrmsForStorages(ctx context.Context, allowedSlugs []string, limit int) ([]domain.StrmRecord, error) {
+	seen := make(map[string]struct{}, len(allowedSlugs))
+	placeholders := make([]string, 0, len(allowedSlugs))
+	args := make([]any, 0, len(allowedSlugs)+1)
+	for _, raw := range allowedSlugs {
+		slug := strings.ToLower(strings.TrimSpace(raw))
+		if slug == "" {
+			continue
+		}
+		if _, ok := seen[slug]; ok {
+			continue
+		}
+		seen[slug] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, slug)
+	}
+	if len(placeholders) == 0 {
+		return []domain.StrmRecord{}, nil
+	}
+	extraWhere := `AND LOWER(TRIM(storage_slug)) IN (` + strings.Join(placeholders, ",") + `)`
+	return d.queryPendingMediaInfoStrms(ctx, extraWhere, args, limit)
+}
+
+func (d *DB) queryPendingMediaInfoStrms(ctx context.Context, extraWhere string, args []any, limit int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
+	queryArgs := make([]any, 0, len(args)+1)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, limit)
 	q := `
 		SELECT id, strm_path, media_rel_path, storage_slug, remote_file_id, pick_code,
 		       share_code, share_receive_code, cloud_path, file_size, sha1, source,
@@ -616,10 +649,11 @@ func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain
 		WHERE mediainfo_status = 'pending'
 		  AND media_rel_path != ''
 		  AND (pick_code != '' OR remote_file_id != '')
+		  ` + extraWhere + `
 		ORDER BY updated_at DESC
 		LIMIT ?
 	`
-	rows, err := d.Query(ctx, q, limit)
+	rows, err := d.Query(ctx, q, queryArgs...)
 	if err != nil {
 		return nil, err
 	}

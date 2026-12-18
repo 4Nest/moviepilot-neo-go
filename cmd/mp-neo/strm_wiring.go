@@ -556,13 +556,19 @@ func runPendingMediaInfoBackfill(
 	}
 	has115 := cloudClient != nil && (cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel())
 	has139 := cloud139Client != nil && cloud139Client.HasAuth()
-	if !has115 && !has139 {
+
+	availableSlugs := make([]string, 0, 7)
+	if has115 && !cloudClient.GuardState(ctx, "u115").Tripped {
+		availableSlugs = append(availableSlugs, "u115", "115")
+	}
+	if has139 && !cloud139Client.GuardState(ctx, "u139").Tripped {
+		availableSlugs = append(availableSlugs, "u139", "139", "139yun", "cloud139", "mobile139")
+	}
+	if len(availableSlugs) == 0 {
 		return 0, 0
 	}
-	if (!has115 || cloudClient.GuardState(ctx, "u115").Tripped) && !has139 {
-		return 0, 0
-	}
-	pending, err := database.ListPendingMediaInfoStrms(ctx, maxBatch)
+
+	pending, err := database.ListPendingMediaInfoStrmsForStorages(ctx, availableSlugs, maxBatch)
 	if err != nil || len(pending) == 0 {
 		return 0, 0
 	}
@@ -573,7 +579,7 @@ func runPendingMediaInfoBackfill(
 		rec := pending[i]
 		slug := normalizeCloudStorageSlug(rec.StorageSlug)
 		if slug == "u139" {
-			if !has139 {
+			if !has139 || cloud139Client.GuardState(ctx, "u139").Tripped {
 				continue
 			}
 		} else {
