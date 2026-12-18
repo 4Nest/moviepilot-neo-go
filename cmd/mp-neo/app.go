@@ -807,24 +807,26 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			subChain: subChain,
 			subRepo:  subRepo,
 		},
-		Storage: &workflowStorageGateway{
-			cloudClient:    cloudClient,
-			cloud139Client: cloud139Client,
-			configDir:      boot.ConfigDir,
-			dbPath:         boot.DBSQLitePath,
-		},
-		Transfer: &workflowTransferGateway{
-			database:         database,
-			transferChain:    transferChain,
-			mediaChain:       mediaChain,
-			recognizer:       recognizer,
-			catMatcher:       catMatcher,
-			renameHooks:      pluginMgr,
-			defaultMediaRoot: defaultMediaRoot,
-			configDir:        boot.ConfigDir,
-			dbPath:           boot.DBSQLitePath,
-		},
 		Superuser: boot.Superuser,
+	}
+	wfStorageGW := &workflowStorageGateway{
+		cloudClient:    cloudClient,
+		cloud139Client: cloud139Client,
+		configDir:      boot.ConfigDir,
+		dbPath:         boot.DBSQLitePath,
+	}
+	wfDeps.Storage = wfStorageGW
+	wfDeps.Transfer = &workflowTransferGateway{
+		database:         database,
+		transferChain:    transferChain,
+		mediaChain:       mediaChain,
+		recognizer:       recognizer,
+		catMatcher:       catMatcher,
+		renameHooks:      pluginMgr,
+		storageGW:        wfStorageGW,
+		defaultMediaRoot: defaultMediaRoot,
+		configDir:        boot.ConfigDir,
+		dbPath:           boot.DBSQLitePath,
 	}
 	wfEngine := workflow.NewEngine(wfReg, wfDeps)
 	wfSim := workflow.NewSimulator(wfReg, wfDeps)
@@ -5041,6 +5043,7 @@ type workflowTransferGateway struct {
 	recognizer       domain.MediaRecognizer
 	catMatcher       *metainfo.CategoryMatcher
 	renameHooks      domain.TransferRenameHookInvoker
+	storageGW        workflow.StorageGateway
 	defaultMediaRoot string
 	configDir        string
 	dbPath           string
@@ -5086,7 +5089,7 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	if g.transferChain == nil || g.mediaChain == nil {
 		return errors.New("整理链未初始化")
 	}
-	srcStorage := strings.ToLower(strings.TrimSpace(item.Storage))
+	srcStorage := normalizeCloudStorageSlug(item.Storage)
 	if srcStorage == "" {
 		srcStorage = "local"
 	}
@@ -5096,8 +5099,104 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 			return fmt.Errorf("工作流整理源路径安全校验未通过(%s): %s", item.Path, msg)
 		}
 		item.Path = cleanSrc
+		// 本地普通目录（非 BDMV 原盘）自动递归展开正片视频，严禁把目录当成单个 .mkv 文件整理
+		if st, serr := os.Stat(cleanSrc); serr == nil && st.IsDir() && !chain.IsLocalBlurayDir(cleanSrc) {
+			found := chain.CollectLocalVideoFilesForMedia(cleanSrc, domain.MediaTypeUnknown)
+			if len(found) == 0 {
+				return fmt.Errorf("工作流整理目录内未发现可整理的正片视频文件: %s", cleanSrc)
+			}
+			var firstErr error
+			for _, fp := range found {
+				subItem := workflow.FileItem{
+					Storage: "local",
+					Type:    "file",
+					Path:    fp,
+					Name:    filepath.Base(fp),
+				}
+				if fi, ferr := os.Stat(fp); ferr == nil && !fi.IsDir() {
+					subItem.Size = fi.Size()
+				}
+				if terr := g.transferSingleFile(ctx, subItem); terr != nil && firstErr == nil {
+					firstErr = terr
+				}
+			}
+			return firstErr
+		}
+		return g.transferSingleFile(ctx, item)
 	}
-	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), true)
+
+	// 云端存储（u115 / u139）：严格区分文件与文件夹，文件夹递归展开正片视频，无法确认类型时阻断
+	isDir := strings.EqualFold(strings.TrimSpace(item.Type), "dir")
+	hasVideoExt := chain.IsSupportedLocalVideoExt(path.Ext(strings.TrimSpace(item.Path)))
+	if g.storageGW != nil && (isDir || !hasVideoExt || strings.TrimSpace(item.FileID) == "") {
+		if meta, merr := g.storageGW.GetFileItem(ctx, srcStorage, item.Path); merr == nil && meta != nil {
+			isDir = strings.EqualFold(strings.TrimSpace(meta.Type), "dir")
+			if strings.TrimSpace(item.FileID) == "" {
+				item.FileID = meta.FileID
+			}
+			if strings.TrimSpace(item.PickCode) == "" {
+				item.PickCode = meta.PickCode
+			}
+			if item.Size <= 0 {
+				item.Size = meta.Size
+			}
+		} else if isDir || !hasVideoExt {
+			return fmt.Errorf("工作流无法确认云端路径类型（可能是文件夹，已阻止按单文件整理）: %s", item.Path)
+		}
+	} else if isDir || !hasVideoExt {
+		return fmt.Errorf("工作流云端存储网关未就绪，无法展开目录（已阻止按单文件整理）: %s", item.Path)
+	}
+	if isDir {
+		if g.storageGW == nil {
+			return fmt.Errorf("工作流云端存储网关未就绪，无法展开目录: %s", item.Path)
+		}
+		dirItem := item
+		dirItem.Storage = srcStorage
+		dirItem.Type = "dir"
+		listed, lerr := g.storageGW.ListFiles(ctx, dirItem, true)
+		if lerr != nil {
+			return fmt.Errorf("工作流扫描云端目录失败(%s): %w", item.Path, lerr)
+		}
+		rawPaths := make([]string, 0, len(listed))
+		byPath := make(map[string]workflow.FileItem, len(listed))
+		for _, child := range listed {
+			if strings.EqualFold(strings.TrimSpace(child.Type), "dir") {
+				continue
+			}
+			if !chain.IsSupportedLocalVideoExt(path.Ext(strings.TrimSpace(child.Path))) {
+				continue
+			}
+			if _, dup := byPath[child.Path]; dup {
+				continue
+			}
+			byPath[child.Path] = child
+			rawPaths = append(rawPaths, child.Path)
+		}
+		kept := chain.FilterFeatureVideoFiles(rawPaths, item.Path)
+		if len(kept) == 0 {
+			return fmt.Errorf("工作流云端目录内未发现可整理的正片视频文件: %s", item.Path)
+		}
+		var firstErr error
+		for _, kp := range kept {
+			child := byPath[kp]
+			child.Storage = srcStorage
+			child.Type = "file"
+			if terr := g.transferSingleFile(ctx, child); terr != nil && firstErr == nil {
+				firstErr = terr
+			}
+		}
+		return firstErr
+	}
+	return g.transferSingleFile(ctx, item)
+}
+
+func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item workflow.FileItem) error {
+	srcStorage := normalizeCloudStorageSlug(item.Storage)
+	if srcStorage == "" {
+		srcStorage = "local"
+	}
+	isBlurayDir := srcStorage == "local" && chain.IsLocalBlurayDir(item.Path)
+	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), !isBlurayDir)
 	if err != nil && media == nil {
 		reason := fmt.Sprintf("工作流整理识别媒体失败：%v", err)
 		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
@@ -5129,6 +5228,15 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	}
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
 	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path, g.renameHooks)
+	if relErr == nil && isBlurayDir {
+		partHint := ""
+		if parsed != nil {
+			partHint = strings.TrimSpace(parsed.Part)
+		}
+		if bdRel, berr := chain.BuildBlurayTargetRelPath(rel, media.Type, partHint, 1, item.Path); berr == nil {
+			rel = bdRel
+		}
+	}
 	if relErr != nil {
 		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
 			SrcStorage:      srcStorage,
@@ -5169,6 +5277,10 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		hasSeason = true
 	}
 	wfTargetSlug := normalizeCloudStorageSlug(dirPol.DestStorage)
+	mode := dirPol.Mode
+	if isCloudStorageLabel(srcStorage) && isCloudStorageLabel(wfTargetSlug) && srcStorage == wfTargetSlug {
+		mode = chain.TransferModeCloud115Move
+	}
 	if !isCloudStorageLabel(wfTargetSlug) {
 		wfTargetSlug = "u115"
 	}
@@ -5181,7 +5293,7 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		DestRoot:        dirPol.DestRoot,
 		StorageSlug:     wfTargetSlug,
 		MediaRelPath:    rel,
-		Mode:            dirPol.Mode,
+		Mode:            mode,
 		OverwriteMode:   dirPol.OverwriteMode,
 		Media:           media,
 		Parsed:          parsed,

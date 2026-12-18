@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -306,5 +309,71 @@ func TestTransferChain_CloudMoveBlocksCloudDirectory(t *testing.T) {
 	}
 	if exec.renameCalled || exec.moveCalled {
 		t.Fatalf("拦截后严禁调用 RenameCloudFile/MoveCloudFile: rename=%v move=%v", exec.renameCalled, exec.moveCalled)
+	}
+}
+
+func TestTransferChain_LocalMoveBlocksPlainLocalDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	plainDir := filepath.Join(tmpDir, "JOJO的奇妙冒险 (2012)")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localExec := &reorgAPILocalExec{}
+	tc := chain.NewTransferChain(chain.TransferChainDeps{
+		LocalExec: localExec,
+	})
+	rel, err := domain.NewMediaRelPath("日番/JOJO的奇妙冒险 (2012)/Season 01/JOJO的奇妙冒险.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tc.Execute(context.Background(), chain.TransferTask{
+		Mode:         chain.TransferModeLocalMove,
+		SrcStorage:   "local",
+		SrcPath:      plainDir,
+		DestStorage:  "local",
+		DestRoot:     filepath.Join(tmpDir, "library"),
+		MediaRelPath: rel,
+	})
+	if err == nil || !strings.Contains(err.Error(), "普通目录") {
+		t.Fatalf("TransferChain 本地整理遇到非 BDMV 普通目录必须拦截，实际 err=%v", err)
+	}
+	if _, statErr := os.Stat(plainDir); statErr != nil {
+		t.Fatalf("拦截后源目录必须保持原样未被移动: %v", statErr)
+	}
+}
+
+func TestTransferNamePreview_AutoDetectsLocalPlainDir(t *testing.T) {
+	media := &domain.MediaInfo{
+		Title:  "败犬女主太多了！",
+		Year:   "2024",
+		Type:   domain.MediaTypeTV,
+		TMDBID: 241535,
+	}
+	tmpDir, _, _, ts, tok := setupReorgE2EEnv(t, media, nil)
+	defer ts.Close()
+
+	plainDir := filepath.Join(tmpDir, "downloads", "败犬女主太多了！(2024)")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/transfer/name?path="+url.QueryEscape(plainDir), nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name  string `json:"name"`
+			IsDir bool   `json:"is_dir"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Success || !out.Data.IsDir || strings.HasSuffix(strings.ToLower(out.Data.Name), ".mkv") {
+		t.Fatalf("本地普通目录预览未显式传 is_dir 时也应自动识别为目录且不附带 .mkv，实际=%+v", out)
 	}
 }

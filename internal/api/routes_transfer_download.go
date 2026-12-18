@@ -3815,9 +3815,14 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if strings.HasPrefix(filename, "/") && !IsSupportedCloudStorage(srcStorQuery) {
-		if _, status, msg := s.validateManualLocalPath(filename, false, false); status != 0 {
+		if cleanLocal, status, msg := s.validateManualLocalPath(filename, false, false); status != 0 {
 			writeDetailError(w, status, "非法的源文件路径: "+msg)
 			return
+		} else if !isDir && rawIsDir == "" && rawEntryType == "" {
+			// 调用方未显式传 is_dir 且本地路径确为普通目录（非 BDMV 原盘）时，自动按目录预览避免误拼 .mkv
+			if fi, serr := os.Stat(cleanLocal); serr == nil && fi.IsDir() && !chain.IsLocalBlurayDir(cleanLocal) {
+				isDir = true
+			}
 		}
 	}
 	if destRoot != "" {
@@ -5320,14 +5325,14 @@ func (s *Server) RetryTransferHistoryByID(ctx context.Context, historyID int64) 
 	}
 
 	payload := map[string]any{
-		"src":           rec.Src,
-		"src_storage":   rec.SrcStorage,
+		"src":            rec.Src,
+		"src_storage":    rec.SrcStorage,
 		"target_storage": rec.DestStorage,
-		"transfer_type": rec.Mode,
-		"type":          rec.Type,
-		"tmdbid":        rec.TMDBID,
-		"download_hash": rec.DownloadHash,
-		"logid":         rec.ID,
+		"transfer_type":  rec.Mode,
+		"type_name":      rec.Type,
+		"tmdbid":         rec.TMDBID,
+		"download_hash":  rec.DownloadHash,
+		"logid":          rec.ID,
 		"reorganize":    true,
 		"background":    true,
 	}
@@ -5480,14 +5485,23 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fid := strings.TrimSpace(req.FileID)
+		isDirKnown := false
+		isDir := strings.EqualFold(strings.TrimSpace(req.Type), "dir") || strings.EqualFold(strings.TrimSpace(req.Type), "directory")
+		if strings.TrimSpace(req.Type) != "" {
+			isDirKnown = true
+		}
 		if fid == "" {
 			if cached := s.lookupCloud115CachedNode(r.Context(), req.Path); cached != nil {
 				fid = cached.RemoteFileID
 			}
 		}
-		if fid == "" && s.deps.Cloud115.HasOpenAPIChannel() && strings.TrimSpace(req.Path) != "" {
+		if strings.TrimSpace(req.Path) != "" && (fid == "" || (req.Recursive && !isDirKnown)) {
 			if item, gErr := s.deps.Cloud115.GetItem(r.Context(), cleanCloudDisplayPath(req.Path)); gErr == nil && item != nil {
-				fid = strings.TrimSpace(item.FileID)
+				if fid == "" {
+					fid = strings.TrimSpace(item.FileID)
+				}
+				isDir = item.IsDir
+				isDirKnown = true
 			}
 		}
 		if fid == "" {
@@ -5502,8 +5516,7 @@ func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
 			}
 			dirRenamed = true
 		}
-		isDir := strings.EqualFold(strings.TrimSpace(req.Type), "dir") || strings.EqualFold(strings.TrimSpace(req.Type), "directory")
-		if req.Recursive && (isDir || strings.TrimSpace(req.Type) == "") {
+		if req.Recursive && isDir {
 			parentDisp := path.Dir(cleanCloudDisplayPath(req.Path))
 			targetDisp := cleanCloudDisplayPath(path.Join(parentDisp, newName))
 			summary := s.autoRenameDirFilesCloud115(r.Context(), fid, targetDisp, origBaseName)

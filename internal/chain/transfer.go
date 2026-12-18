@@ -1049,7 +1049,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		)
 	}
 
-	isBlurayDir := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local") && IsLocalBlurayDir(task.SrcPath)
+	srcIsLocal := strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local")
+	isBlurayDir := srcIsLocal && IsLocalBlurayDir(task.SrcPath)
+	// 底线护栏：本地普通文件夹（非 BDMV 蓝光原盘）严禁按单文件执行整理/上传，防止目录被当成 .mkv 重命名或移动失败
+	if srcIsLocal && !isBlurayDir && strings.TrimSpace(task.SrcPath) != "" {
+		if st, serr := os.Stat(task.SrcPath); serr == nil && st.IsDir() {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("源本地路径是普通目录（非蓝光原盘），禁止按单文件整理: %s", task.SrcPath), startedAt)
+		}
+	}
 
 	switch task.Mode {
 	case TransferModeLocalUpload115, TransferModeLocalRapid115, TransferModeLocalUpload139, TransferModeLocalRapid139:
