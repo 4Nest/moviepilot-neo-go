@@ -2,6 +2,7 @@ package mediaproxy
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,19 @@ type linkCacheEntry struct {
 	refreshAt time.Time
 }
 
+const defaultSingleflightTimeout = 30 * time.Second
+
+type resolveFlight struct {
+	key       string
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	coalesced bool
+	finished  bool
+	link      *domain.CloudDirectLink
+	err       error
+}
+
 // LinkCache 实现 UA/IP 亲和直链缓存、按 URL t=/x-oss-expires 提前 120s 续期与 singleflight 并发 Range 折叠。
 type LinkCache struct {
 	resolver       domain.CloudLinkResolver
@@ -33,7 +47,8 @@ type LinkCache struct {
 
 	mu          sync.RWMutex
 	entries     map[string]linkCacheEntry
-	sf          singleflight.Group
+	flightMu    sync.Mutex
+	flights     map[string]*resolveFlight
 	bgRefreshSF singleflight.Group
 
 	clearGen  atomic.Uint64
@@ -66,6 +81,7 @@ func NewLinkCache(
 		fallbackTTL:    fallbackTTL,
 		metrics:        metrics,
 		entries:        make(map[string]linkCacheEntry),
+		flights:        make(map[string]*resolveFlight),
 	}
 }
 
@@ -276,27 +292,106 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 	if c.resolver == nil {
 		return nil, false, ErrInvalidUpstreamURL
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	c.misses.Add(1)
 	if c.metrics != nil {
 		c.metrics.cacheMisses.Add(1)
 	}
 
-	val, err, shared := c.sf.Do(key, func() (any, error) {
-		if !req.ForceRefresh {
-			if hit, _, ok := c.lookup(key, time.Now()); ok {
-				return hit, nil
+	c.flightMu.Lock()
+	if c.flights == nil {
+		c.flights = make(map[string]*resolveFlight)
+	}
+	fl, exists := c.flights[key]
+	if !exists {
+		timeout := defaultSingleflightTimeout
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > timeout {
+				timeout = rem
 			}
 		}
-		return c.fetchAndStore(ctx, key, req, c.clearGen.Load(), false)
-	})
-	if shared && c.metrics != nil {
-		c.metrics.singleflightCoalesce.Add(1)
+		flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		fl = &resolveFlight{
+			key:     key,
+			done:    make(chan struct{}),
+			cancel:  flightCancel,
+			waiters: 1,
+		}
+		c.flights[key] = fl
+		c.flightMu.Unlock()
+
+		go c.runResolveFlight(flightCtx, fl, req)
+	} else {
+		fl.waiters++
+		fl.coalesced = true
+		c.flightMu.Unlock()
+		if c.metrics != nil {
+			c.metrics.singleflightCoalesce.Add(1)
+		}
 	}
-	if err != nil {
-		return nil, false, err
+
+	select {
+	case <-fl.done:
+		if fl.err != nil {
+			return nil, false, fl.err
+		}
+		if fl.link == nil {
+			return nil, false, ErrInvalidUpstreamURL
+		}
+		c.flightMu.Lock()
+		coalesced := fl.coalesced
+		c.flightMu.Unlock()
+		link := *fl.link
+		return &link, coalesced, nil
+	case <-ctx.Done():
+		c.flightMu.Lock()
+		fl.waiters--
+		shouldCancel := !fl.finished && fl.waiters == 0
+		if shouldCancel && c.flights[fl.key] == fl {
+			delete(c.flights, fl.key)
+		}
+		c.flightMu.Unlock()
+		if shouldCancel {
+			fl.cancel()
+		}
+		return nil, false, ctx.Err()
 	}
-	link := *(val.(*domain.CloudDirectLink))
-	return &link, shared, nil
+}
+
+func (c *LinkCache) runResolveFlight(flightCtx context.Context, fl *resolveFlight, req domain.CloudLinkRequest) {
+	var (
+		link *domain.CloudDirectLink
+		err  error
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mediaproxy resolve panic: %v", r)
+		}
+		fl.cancel()
+
+		c.flightMu.Lock()
+		fl.link = link
+		fl.err = err
+		fl.finished = true
+		if c.flights[fl.key] == fl {
+			delete(c.flights, fl.key)
+		}
+		close(fl.done)
+		c.flightMu.Unlock()
+	}()
+
+	if !req.ForceRefresh {
+		if hit, _, ok := c.lookup(fl.key, time.Now()); ok {
+			link = hit
+			return
+		}
+	}
+	if err = flightCtx.Err(); err != nil {
+		return
+	}
+	link, err = c.fetchAndStore(flightCtx, fl.key, req, c.clearGen.Load(), false)
 }
 
 func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, bool, bool) {
@@ -320,6 +415,9 @@ const maxLinkCacheEntries = 4096
 func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.CloudLinkRequest, expectedGen uint64, checkGen bool) (*domain.CloudDirectLink, error) {
 	link, err := c.resolver.ResolveDirectLink(ctx, req)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := time.Now()

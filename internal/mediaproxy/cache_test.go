@@ -3,6 +3,7 @@ package mediaproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -239,5 +240,281 @@ func TestController_CacheRegistryHotReloadAndFailedBindPreservesBuckets(t *testi
 	}
 	if snap := reg.Snapshot(); len(snap) != 0 {
 		t.Fatalf("Stop 后应注销全部 mediaproxy 缓存分区，实际残留=%+v", snap)
+	}
+}
+
+func waitForFlightWaiters(t *testing.T, lc *LinkCache, key string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lc.flightMu.Lock()
+		fl := lc.flights[key]
+		var got int
+		if fl != nil {
+			got = fl.waiters
+		}
+		lc.flightMu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("等待 flight=%q waiters=%d 超时", key, want)
+}
+
+func TestLinkCache_GetOrResolve_FirstCallerCancelDoesNotPoisonPeer(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	var upstreamCanceled atomic.Bool
+
+	resolver := &stubCloudResolver{
+		fn: func(ctx context.Context, _ domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+			calls.Add(1)
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				upstreamCanceled.Store(true)
+				return nil, ctx.Err()
+			}
+			return &domain.CloudDirectLink{
+				URL:       "https://cdn.example.invalid/video.mkv",
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+			}, nil
+		},
+	}
+
+	lc := NewLinkCache(resolver, IPBucketServerEgress, nil, 120*time.Second, 10*time.Minute, nil)
+	req := domain.CloudLinkRequest{StorageSlug: "u115", PickCode: "pc_sf_a", UserAgent: "Player"}
+	key := lc.cacheKey(req, "egress")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	type res struct {
+		link *domain.CloudDirectLink
+		err  error
+	}
+	ch1 := make(chan res, 1)
+	ch2 := make(chan res, 1)
+
+	go func() {
+		l, _, err := lc.GetOrResolve(ctx1, req, "egress")
+		ch1 <- res{l, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("上游 resolver 未启动")
+	}
+
+	go func() {
+		l, _, err := lc.GetOrResolve(ctx2, req, "egress")
+		ch2 <- res{l, err}
+	}()
+	waitForFlightWaiters(t, lc, key, 2)
+
+	// 取消首个调用者：首个立即返回 Canceled，共享上游不被取消
+	cancel1()
+	select {
+	case r1 := <-ch1:
+		if !errors.Is(r1.err, context.Canceled) {
+			t.Fatalf("首个调用者应返回 context.Canceled，实际=%v", r1.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("首个调用者取消后未立即退出")
+	}
+
+	if upstreamCanceled.Load() {
+		t.Fatalf("首个调用者取消不应取消共享上游")
+	}
+
+	close(release)
+	select {
+	case r2 := <-ch2:
+		if r2.err != nil || r2.link == nil || r2.link.URL != "https://cdn.example.invalid/video.mkv" {
+			t.Fatalf("第二个调用者应正常拿到直链，实际 link=%+v err=%v", r2.link, r2.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("第二个调用者未收到结果")
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("上游应仅被调用 1 次，实际=%d", got)
+	}
+}
+
+func TestLinkCache_GetOrResolve_SecondCallerCancelExitsImmediately(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	resolver := &stubCloudResolver{
+		fn: func(ctx context.Context, _ domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+			calls.Add(1)
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &domain.CloudDirectLink{
+				URL:       "https://cdn.example.invalid/video2.mkv",
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+			}, nil
+		},
+	}
+
+	lc := NewLinkCache(resolver, IPBucketServerEgress, nil, 120*time.Second, 10*time.Minute, nil)
+	req := domain.CloudLinkRequest{StorageSlug: "u115", PickCode: "pc_sf_b", UserAgent: "Player"}
+	key := lc.cacheKey(req, "egress")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	type res struct {
+		link *domain.CloudDirectLink
+		err  error
+	}
+	ch1 := make(chan res, 1)
+	ch2 := make(chan res, 1)
+
+	go func() {
+		l, _, err := lc.GetOrResolve(ctx1, req, "egress")
+		ch1 <- res{l, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("上游 resolver 未启动")
+	}
+
+	go func() {
+		l, _, err := lc.GetOrResolve(ctx2, req, "egress")
+		ch2 <- res{l, err}
+	}()
+	waitForFlightWaiters(t, lc, key, 2)
+
+	// 取消第二个调用者：在上游仍阻塞时立即独立退出
+	cancel2()
+	select {
+	case r2 := <-ch2:
+		if !errors.Is(r2.err, context.Canceled) {
+			t.Fatalf("第二个调用者应返回 context.Canceled，实际=%v", r2.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("第二个调用者取消后未立即退出")
+	}
+
+	close(release)
+	select {
+	case r1 := <-ch1:
+		if r1.err != nil || r1.link == nil || r1.link.URL != "https://cdn.example.invalid/video2.mkv" {
+			t.Fatalf("首个调用者应正常拿到直链，实际 link=%+v err=%v", r1.link, r1.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("首个调用者未收到结果")
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("上游应仅被调用 1 次，实际=%d", got)
+	}
+}
+
+func TestLinkCache_GetOrResolve_AllCallersCancelCancelsUpstreamAndNoCachePoison(t *testing.T) {
+	started := make(chan struct{})
+	upstreamDone := make(chan struct{})
+	upstreamFinished := make(chan struct{})
+	var calls atomic.Int32
+
+	resolver := &stubCloudResolver{
+		fn: func(ctx context.Context, _ domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started)
+				<-ctx.Done()
+				close(upstreamDone)
+				defer close(upstreamFinished)
+				// 故意返回非 nil 结果，验证已取消的上游结果不会误写入缓存
+				return &domain.CloudDirectLink{
+					URL:       "https://cdn.example.invalid/poison.mkv",
+					ExpiresAt: time.Now().Add(10 * time.Minute),
+				}, nil
+			}
+			return &domain.CloudDirectLink{
+				URL:       "https://cdn.example.invalid/fresh.mkv",
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+			}, nil
+		},
+	}
+
+	lc := NewLinkCache(resolver, IPBucketServerEgress, nil, 120*time.Second, 10*time.Minute, nil)
+	req := domain.CloudLinkRequest{StorageSlug: "u115", PickCode: "pc_sf_c", UserAgent: "Player"}
+	key := lc.cacheKey(req, "egress")
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+
+	go func() {
+		_, _, err := lc.GetOrResolve(ctx1, req, "egress")
+		errCh1 <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("上游 resolver 未启动")
+	}
+
+	go func() {
+		_, _, err := lc.GetOrResolve(ctx2, req, "egress")
+		errCh2 <- err
+	}()
+	waitForFlightWaiters(t, lc, key, 2)
+
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("首个调用者应返回 context.Canceled，实际=%v", err)
+	}
+	// 仍有 1 个等待者，上游此时不应被取消
+	select {
+	case <-upstreamDone:
+		t.Fatalf("仍有等待者时不应取消上游")
+	default:
+	}
+
+	// 最后一个等待者取消后，立即触发共享上游 flightCtx 取消
+	cancel2()
+	if err := <-errCh2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("第二个调用者应返回 context.Canceled，实际=%v", err)
+	}
+	select {
+	case <-upstreamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("所有等待者离开后未取消共享上游")
+	}
+	<-upstreamFinished
+
+	// 确认未污染缓存，且后续新请求可正常重新解析
+	lc.mu.RLock()
+	entriesLen := len(lc.entries)
+	lc.mu.RUnlock()
+	if entriesLen != 0 {
+		t.Fatalf("已取消的上游结果不应写入缓存，entries=%d", entriesLen)
+	}
+
+	link, fromCache, err := lc.GetOrResolve(context.Background(), req, "egress")
+	if err != nil || fromCache || link == nil || link.URL != "https://cdn.example.invalid/fresh.mkv" {
+		t.Fatalf("后续新请求应正常重新解析: link=%+v fromCache=%v err=%v", link, fromCache, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("总上游调用次数应为 2，实际=%d", got)
 	}
 }
