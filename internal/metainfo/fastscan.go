@@ -348,8 +348,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		firstPixVal                                                                  string
 		firstPlatformPos                                                             = -1
 		firstPlatformVal                                                             string
-		firstNonUpperCRStart                                                         = -1
-		firstNonUpperCREnd                                                           = -1
+		firstNonUpperCRPos                                                           = -1
 		effects                                                                      [6]string
 		effectCount                                                                  int
 	)
@@ -563,9 +562,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				return true
 			}
 			if e.upperOnly && !isAllASCIIUpper(rawTok) {
-				if e.raw == "cr" && firstNonUpperCRStart < 0 {
-					firstNonUpperCRStart = start
-					firstNonUpperCREnd = end
+				if e.raw == "cr" && firstNonUpperCRPos < 0 && isCRInTechContext(scope, start, end) {
+					firstNonUpperCRPos = start
 				}
 				return true
 			}
@@ -689,7 +687,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	// 7. 流媒体平台
 	if firstPlatformVal != "" {
 		ev.WebSource = firstPlatformVal
-	} else if firstNonUpperCRStart >= 0 && isCRInTechContext(scope, firstNonUpperCRStart, firstNonUpperCREnd) {
+	} else if firstNonUpperCRPos >= 0 {
 		ev.WebSource = "CR"
 	}
 }
@@ -820,6 +818,28 @@ func isCRInTechContext(scope string, start, end int) bool {
 		}
 		if tokEnd > tokStart && hasStrongTechInSlice(scope[tokStart:tokEnd]) {
 			return true
+		}
+		// 兼容带点号声道小数尾段（如 DDP5.1.cr / AAC2.0.cr / AC3.5.1.cr）：
+		// 若紧邻前词为单数字声道小数且其前为 '.'，继续跨越 '.' 向前检查强音频技术词。
+		if tokEnd-tokStart == 1 && scope[tokStart] >= '0' && scope[tokStart] <= '9' && tokStart > 0 && scope[tokStart-1] == '.' {
+			m := tokStart - 2
+			for m >= 0 && !isTechSep(scope[m]) {
+				m--
+			}
+			prevStart := m + 1
+			if tokStart-1 > prevStart && hasStrongTechInSlice(scope[prevStart:tokStart-1]) {
+				return true
+			}
+			if (tokStart-1)-prevStart == 1 && scope[prevStart] >= '0' && scope[prevStart] <= '9' && prevStart > 0 && scope[prevStart-1] == '.' {
+				n := prevStart - 2
+				for n >= 0 && !isTechSep(scope[n]) {
+					n--
+				}
+				prev2Start := n + 1
+				if prevStart-1 > prev2Start && hasStrongTechInSlice(scope[prev2Start:prevStart-1]) {
+					return true
+				}
+			}
 		}
 	}
 	// 向后跳过分隔符，截取紧邻的后一个技术词（支持连字符组合如 WEB-DL）

@@ -209,6 +209,38 @@ func TestIssue98CRWebSourceMatrix(t *testing.T) {
 			wantWeb:     "B-Global",
 			wantResType: "WEB-DL",
 		},
+		{
+			name:        "anime title cr does not shadow bracketed [cr]",
+			title:       "[TestSub] Foo cr Bar - 11 [1080p][cr][WEB-DL].mkv",
+			dirChain:    []string{"downloads", "anime"},
+			isFile:      true,
+			wantWeb:     "CR",
+			wantResType: "WEB-DL",
+		},
+		{
+			name:        "non-tech cr before Special does not shadow 1080p.cr.WEB-DL",
+			title:       "Foo.S01E11.cr.Special.1080p.cr.WEB-DL.H264-TestWeb.mkv",
+			dirChain:    []string{"downloads", "anime"},
+			isFile:      true,
+			wantWeb:     "CR",
+			wantResType: "WEB-DL",
+		},
+		{
+			name:        "dotted audio channel DDP5.1.cr",
+			title:       "Foo.Bar.S01E11.2026.DDP5.1.cr.mkv",
+			dirChain:    []string{"downloads", "anime"},
+			isFile:      true,
+			wantWeb:     "CR",
+			wantResType: "",
+		},
+		{
+			name:        "dotted audio channel AAC2.0.cr",
+			title:       "Foo.Bar.S01E11.2026.AAC2.0.cr.mkv",
+			dirChain:    []string{"downloads", "anime"},
+			isFile:      true,
+			wantWeb:     "CR",
+			wantResType: "",
+		},
 	}
 
 	for _, tc := range cases {
