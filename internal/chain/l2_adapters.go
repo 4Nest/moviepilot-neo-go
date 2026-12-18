@@ -315,6 +315,7 @@ type DownloaderDispatcherAdapter struct {
 	logger              *slog.Logger
 	recognizer          domain.MediaRecognizer
 	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
+	onDownloadCanceled  func(downloadHash string)
 }
 
 // NewDownloaderDispatcherAdapter 创建下载器多实例分发适配器。
@@ -1177,9 +1178,20 @@ func parseEpisodesFallbackForHistory(ctx context.Context, rec domain.MediaRecogn
 	return nil
 }
 
+// SetOnDownloadCanceled 注册下载取消/洗版删旧种回调，用于同步静默终止正在延迟秒传或排队上传的旧任务。
+func (d *DownloaderDispatcherAdapter) SetOnDownloadCanceled(fn func(downloadHash string)) {
+	if d == nil {
+		return
+	}
+	d.onDownloadCanceled = fn
+}
+
 func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downloaderName, downloadHash string, deleteFiles bool) error {
 	if d.mgr == nil || strings.TrimSpace(downloadHash) == "" {
 		return nil
+	}
+	if d.onDownloadCanceled != nil {
+		d.onDownloadCanceled(downloadHash)
 	}
 	drv, err := d.mgr.Get(downloaderName)
 	if err != nil {

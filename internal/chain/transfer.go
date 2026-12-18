@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -431,8 +432,9 @@ type ActiveTransferTask struct {
 }
 
 type activeTaskControl struct {
-	cancel      context.CancelFunc
-	forceUpload chan struct{}
+	cancel       context.CancelFunc
+	forceUpload  chan struct{}
+	silentCancel atomic.Bool
 }
 
 // TransferChain 统一本地上传、115 秒传/延迟秒传调度与云端先改名后秒移整理状态机。
@@ -546,6 +548,45 @@ func (c *TransferChain) CancelTask(key string) bool {
 	}
 	ctrl.cancel()
 	return true
+}
+
+// CancelByDownloadHashSilently 按 download_hash 静默取消正在延迟秒传或排队上传的旧任务（用于订阅洗版删旧种或超时清种）。
+// 静默取消不写入假失败整理历史、不推送失败告警通知，仅记录 INFO 日志并立即释放队列占位。
+func (c *TransferChain) CancelByDownloadHashSilently(hash string, reason string) int {
+	if c == nil {
+		return 0
+	}
+	want := strings.ToLower(strings.TrimSpace(hash))
+	if want == "" {
+		return 0
+	}
+	var targets []*activeTaskControl
+	var keys []string
+	c.mu.RLock()
+	for key, task := range c.active {
+		if strings.ToLower(strings.TrimSpace(task.DownloadHash)) != want {
+			continue
+		}
+		if ctrl := c.controls[key]; ctrl != nil && ctrl.cancel != nil {
+			targets = append(targets, ctrl)
+			keys = append(keys, key)
+		}
+	}
+	c.mu.RUnlock()
+
+	for _, ctrl := range targets {
+		ctrl.silentCancel.Store(true)
+		ctrl.cancel()
+	}
+	if len(targets) > 0 && c.deps.Logger != nil {
+		c.deps.Logger.Info("检测到旧版种子被洗版替换或移除，已静默取消关联的后台延迟秒传/上传任务",
+			"download_hash", want,
+			"canceled_count", len(targets),
+			"keys", strings.Join(keys, ","),
+			"reason", strings.TrimSpace(reason),
+		)
+	}
+	return len(targets)
 }
 
 func (c *TransferChain) acquireUploadSlot(ctx context.Context) (func(), error) {
@@ -1273,8 +1314,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				c.asyncPaths[trackKey] = task.SrcPath
 				c.mu.Unlock()
 
+				srcExistedAtEnqueue := false
+				if strings.TrimSpace(task.SrcPath) != "" {
+					if _, statErr := os.Stat(task.SrcPath); statErr == nil {
+						srcExistedAtEnqueue = true
+					}
+				}
 				handedOff = true
-				go c.runAsyncCloud115Upload(bgCtx, bgCancel, trackKey, forceCh, shouldDelay, policy,
+				go c.runAsyncCloud115Upload(bgCtx, bgCancel, trackKey, forceCh, shouldDelay, srcExistedAtEnqueue, policy,
 					task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, progressExec, startedAt)
 
 				outcome.Status = true
@@ -2251,6 +2298,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	trackKey string,
 	forceCh <-chan struct{},
 	shouldDelay bool,
+	srcExistedAtEnqueue bool,
 	policy domain.Cloud115UploadPolicy,
 	task TransferTask,
 	rel domain.MediaRelPath,
@@ -2282,6 +2330,14 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
 		if isShutdown {
 			// 服务优雅停机/热更新重启时不写假失败历史，亦不提前贴「已整理」标签，重启后由自动整理巡检自动接管续跑
+			finalErr = context.Canceled
+			return
+		}
+		c.mu.RLock()
+		ctrl := c.controls[trackKey]
+		c.mu.RUnlock()
+		if ctrl != nil && ctrl.silentCancel.Load() {
+			// 洗版删旧种或源文件已被替换移除触发的静默取消：不写假失败历史、不推失败告警通知
 			finalErr = context.Canceled
 			return
 		}
@@ -2355,6 +2411,16 @@ func (c *TransferChain) runAsyncCloud115Upload(
 				break
 			}
 			if willCheckRapid && time.Now().Before(deadline) {
+				if srcExistedAtEnqueue && strings.TrimSpace(task.SrcPath) != "" {
+					if _, statErr := os.Stat(task.SrcPath); errors.Is(statErr, os.ErrNotExist) {
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("本地源文件已在延迟等待期间被移除（洗版删旧种或手动删除），自动终止过期延迟秒传任务：%s", srcBase),
+								"src", task.SrcPath, "download_hash", task.DownloadHash)
+						}
+						finalErr = context.Canceled
+						return
+					}
+				}
 				checksDone++
 				c.updateActive(trackKey, func(at *ActiveTransferTask) {
 					at.State = "rapid_checking"
@@ -2382,6 +2448,18 @@ func (c *TransferChain) runAsyncCloud115Upload(
 						"src", task.SrcPath, "storage", storageSlug, "checks_done", checksDone, "max_checks", maxChecks)
 				}
 			}
+		}
+	}
+
+	// 延迟等待结束后准备实传前再做一次源文件存在性检查：若入队时文件存在但在等待期间已被洗版删旧种或人工清理，立即静默止损，避免无效 4 次重试与误报失败通知
+	if shouldDelay && srcExistedAtEnqueue && strings.TrimSpace(task.SrcPath) != "" {
+		if _, statErr := os.Stat(task.SrcPath); errors.Is(statErr, os.ErrNotExist) {
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("本地源文件已在延迟等待期间被移除（洗版删旧种或手动删除），跳过过期实传：%s", srcBase),
+					"src", task.SrcPath, "download_hash", task.DownloadHash)
+			}
+			finalErr = context.Canceled
+			return
 		}
 	}
 
@@ -2470,6 +2548,10 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			return
 		}
 		lastErr = uerr
+		// 本地源文件已不存在属于永久性错误，绝不进入无意义的 60s 退避重试循环
+		if errors.Is(uerr, os.ErrNotExist) {
+			break
+		}
 		if attempt < maxAttempts {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("%s上传第 %d/%d 次失败，%ds 后自动续传重试：%s（%v）",
@@ -2528,6 +2610,14 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
 		if isShutdown {
 			// 服务优雅停机/热更新重启时不写假失败历史，重启后由自动整理巡检接管续跑
+			finalErr = context.Canceled
+			return
+		}
+		c.mu.RLock()
+		ctrl := c.controls[trackKey]
+		c.mu.RUnlock()
+		if ctrl != nil && ctrl.silentCancel.Load() {
+			// 洗版删旧种或源文件已被替换移除触发的静默取消：不写假失败历史、不推失败告警通知
 			finalErr = context.Canceled
 			return
 		}
