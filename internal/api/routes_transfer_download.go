@@ -102,109 +102,436 @@ type downloadMediaOverlay struct {
 	SiteName      string
 }
 
-func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, dlName, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
+type downloadPosterCacheEntry struct {
+	poster   string
+	backdrop string
+	found    bool // true 表示上游正常返回（即使海报为空也已查过）；false 表示上游失败/退避负缓存
+}
+
+type downloadRecogCacheEntry struct {
+	overlay *downloadMediaOverlay
+	found   bool // true 表示识别命中有效结果；false 表示失败或无结果退避负缓存
+}
+
+const (
+	downloadOverlayHitTTL         = 30 * time.Minute
+	downloadOverlayNegTTL         = 5 * time.Minute
+	downloadOverlayBackfillMaxCon = 4
+	downloadOverlayBackfillMaxQ   = 64
+	downloadOverlayFallbackCap    = 512
+)
+
+func (s *Server) initDownloadBackfill() {
+	s.dlBackfillInitOnce.Do(func() {
+		s.dlBackfillSem = make(chan struct{}, downloadOverlayBackfillMaxCon)
+		s.dlBackfillDone = make(chan struct{})
+		s.dlBackfillQueued = make(map[string]struct{})
+	})
+}
+
+// CloseDownloadBackfill 停止并等待下载列表后台海报/识别回填协程退出，防止测试或关闭阶段竞态。
+func (s *Server) CloseDownloadBackfill() {
+	s.initDownloadBackfill()
+	s.dlBackfillMu.Lock()
+	s.dlBackfillClosed.Store(true)
+	s.dlBackfillMu.Unlock()
+	s.dlBackfillCloseOnce.Do(func() {
+		close(s.dlBackfillDone)
+	})
+	s.dlBackfillWG.Wait()
+}
+
+func (s *Server) getDownloadOverlayCache(key string) (any, bool) {
+	if s.deps.Cache != nil {
+		return s.deps.Cache.Get(key)
+	}
+	now := time.Now()
+	s.dlFallbackCacheMu.RLock()
+	item, ok := s.dlFallbackCache[key]
+	s.dlFallbackCacheMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if now.After(item.expiresAt) {
+		s.dlFallbackCacheMu.Lock()
+		if cur, exists := s.dlFallbackCache[key]; exists && now.After(cur.expiresAt) {
+			delete(s.dlFallbackCache, key)
+		}
+		s.dlFallbackCacheMu.Unlock()
+		return nil, false
+	}
+	return item.val, true
+}
+
+func (s *Server) setDownloadOverlayCache(key string, val any, ttl time.Duration) {
+	if s.deps.Cache != nil {
+		s.deps.Cache.Set(key, val, ttl)
+		return
+	}
+	now := time.Now()
+	s.dlFallbackCacheMu.Lock()
+	if s.dlFallbackCache == nil {
+		s.dlFallbackCache = make(map[string]dlFallbackCacheItem)
+	}
+	if len(s.dlFallbackCache) >= downloadOverlayFallbackCap {
+		for k, it := range s.dlFallbackCache {
+			if now.After(it.expiresAt) {
+				delete(s.dlFallbackCache, k)
+			}
+		}
+		if len(s.dlFallbackCache) >= downloadOverlayFallbackCap {
+			clear(s.dlFallbackCache)
+		}
+	}
+	s.dlFallbackCache[key] = dlFallbackCacheItem{
+		val:       val,
+		expiresAt: now.Add(ttl),
+	}
+	s.dlFallbackCacheMu.Unlock()
+}
+
+func downloadPosterCacheKey(mediaType string, tmdbID int) string {
+	normType := string(domain.NormalizeMediaType(mediaType))
+	if normType == "" {
+		normType = strings.TrimSpace(mediaType)
+	}
+	return fmt.Sprintf("dl_poster:%s:%d", normType, tmdbID)
+}
+
+func (s *Server) enqueueDownloadBackfill(taskKey string, fn func(ctx context.Context)) {
+	if s.dlBackfillClosed.Load() || taskKey == "" || fn == nil {
+		return
+	}
+	s.initDownloadBackfill()
+
+	s.dlBackfillMu.Lock()
+	if s.dlBackfillClosed.Load() {
+		s.dlBackfillMu.Unlock()
+		return
+	}
+	if _, exists := s.dlBackfillQueued[taskKey]; exists {
+		s.dlBackfillMu.Unlock()
+		return
+	}
+	if len(s.dlBackfillQueued) >= downloadOverlayBackfillMaxQ {
+		s.dlBackfillMu.Unlock()
+		return
+	}
+	s.dlBackfillQueued[taskKey] = struct{}{}
+	s.dlBackfillWG.Add(1)
+	s.dlBackfillMu.Unlock()
+
+	go func() {
+		defer s.dlBackfillWG.Done()
+		defer func() {
+			s.dlBackfillMu.Lock()
+			delete(s.dlBackfillQueued, taskKey)
+			s.dlBackfillMu.Unlock()
+		}()
+		defer func() {
+			_ = recover()
+		}()
+
+		select {
+		case s.dlBackfillSem <- struct{}{}:
+			defer func() { <-s.dlBackfillSem }()
+		case <-s.dlBackfillDone:
+			return
+		}
+		if s.dlBackfillClosed.Load() {
+			return
+		}
+
+		bgCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		doneCh := make(chan struct{})
+		defer close(doneCh)
+		go func() {
+			select {
+			case <-s.dlBackfillDone:
+				cancel()
+			case <-doneCh:
+			}
+		}()
+
+		fn(bgCtx)
+	}()
+}
+
+func (s *Server) fetchDownloadPoster(ctx context.Context, h db.DownloadHistoryRow) (string, string) {
+	if s.deps.Metadata == nil || h.TMDBID <= 0 {
+		return "", ""
+	}
+	cacheKey := downloadPosterCacheKey(h.Type, h.TMDBID)
+	if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+		if entry, ok := cached.(downloadPosterCacheEntry); ok {
+			return entry.poster, entry.backdrop
+		}
+	}
+
+	val, _, _ := s.dlPosterGroup.Do(cacheKey, func() (any, error) {
+		if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+			if entry, ok := cached.(downloadPosterCacheEntry); ok {
+				return entry, nil
+			}
+		}
+
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+			TMDBID:    h.TMDBID,
+			MediaType: domain.NormalizeMediaType(h.Type),
+		})
+		cancel()
+
+		if err == nil && res != nil && res.Media != nil {
+			poster := strings.TrimSpace(res.Media.PosterPath)
+			backdrop := strings.TrimSpace(res.Media.BackdropPath)
+			if backdrop == "" {
+				backdrop = poster
+			}
+			if poster == "" && backdrop != "" {
+				poster = backdrop
+			}
+			entry := downloadPosterCacheEntry{
+				poster:   poster,
+				backdrop: backdrop,
+				found:    true,
+			}
+			s.setDownloadOverlayCache(cacheKey, entry, downloadOverlayHitTTL)
+			if poster != "" && s.deps.DB != nil && h.ID > 0 {
+				_ = s.deps.DB.UpdateDownloadHistoryImages(ctx, h.ID, backdrop, poster)
+			}
+			return entry, nil
+		}
+
+		entry := downloadPosterCacheEntry{found: false}
+		s.setDownloadOverlayCache(cacheKey, entry, downloadOverlayNegTTL)
+		return entry, nil
+	})
+
+	if entry, ok := val.(downloadPosterCacheEntry); ok {
+		return entry.poster, entry.backdrop
+	}
+	return "", ""
+}
+
+func (s *Server) resolveDownloadHistorySeasonEpisodes(ctx context.Context, dlName, normHash, torrentName string, h db.DownloadHistoryRow) (string, string) {
+	seasonStr := strings.TrimSpace(h.Seasons)
+	epStr := strings.TrimSpace(h.Episodes)
+	isTV := domain.NormalizeMediaType(h.Type) == domain.MediaTypeTV || seasonStr != ""
+	if !isTV || epStr != "" {
+		return seasonStr, epStr
+	}
+
+	// 回退 1：从存量历史的种子名+副标题重新词法解析集号（修复历史订阅漏落盘 episodes）
+	candTitle := strings.TrimSpace(h.TorrentName)
+	if candTitle == "" {
+		candTitle = strings.TrimSpace(torrentName)
+	}
+	if candTitle != "" && s.deps.Recognizer != nil {
+		if pm, perr := s.deps.Recognizer.Parse(ctx, candTitle, h.TorrentDescription, nil, false); perr == nil && pm != nil {
+			pS, pE := formatParsedSeasonEpisodes(pm)
+			if seasonStr == "" && pS != "" {
+				seasonStr = pS
+			}
+			if pE != "" {
+				epStr = pE
+			}
+		}
+	}
+	// 回退 2：对裸季号（如 `S01`）活跃下载任务，查询下载器内选中的视频文件清单实时推导精确集号（带 5 分钟缓存）
+	if epStr == "" && dlName != "" && normHash != "" {
+		fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr)
+		if seasonStr == "" && fS != "" {
+			seasonStr = fS
+		}
+		if fE != "" {
+			epStr = fE
+		}
+	}
+	// 补全成功后回写 downloadhistory，后续刷新零额外开销
+	if epStr != "" && s.deps.DB != nil && h.ID > 0 {
+		_ = s.deps.DB.UpdateDownloadHistorySeasonEpisodes(ctx, h.ID, seasonStr, epStr)
+	}
+	return seasonStr, epStr
+}
+
+func (s *Server) buildDownloadHistoryOverlay(ctx context.Context, dlName, normHash, torrentName string, h db.DownloadHistoryRow, asyncPoster bool) *downloadMediaOverlay {
+	poster := strings.TrimSpace(h.Poster)
+	backdrop := strings.TrimSpace(h.Image)
+	if poster == "" && backdrop != "" {
+		poster = backdrop
+	}
+	// 存量历史记录若缺海报且有 TMDBID，先查内存缓存（含负缓存退避），未命中时按同步/异步模式回源补齐
+	if poster == "" && h.TMDBID > 0 && s.deps.Metadata != nil {
+		cacheKey := downloadPosterCacheKey(h.Type, h.TMDBID)
+		if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+			if entry, ok := cached.(downloadPosterCacheEntry); ok {
+				poster = entry.poster
+				backdrop = entry.backdrop
+				if poster == "" && backdrop != "" {
+					poster = backdrop
+				}
+			}
+		} else if asyncPoster {
+			hCopy := h
+			s.enqueueDownloadBackfill(cacheKey, func(bgCtx context.Context) {
+				_, _ = s.fetchDownloadPoster(bgCtx, hCopy)
+			})
+		} else {
+			poster, backdrop = s.fetchDownloadPoster(ctx, h)
+		}
+	}
+
+	seasonStr, epStr := s.resolveDownloadHistorySeasonEpisodes(ctx, dlName, normHash, torrentName, h)
+	se := strings.TrimSpace(seasonStr + " " + epStr)
+	return &downloadMediaOverlay{
+		TMDBID:        h.TMDBID,
+		Type:          h.Type,
+		Title:         h.Title,
+		Year:          h.Year,
+		Season:        seasonStr,
+		Episode:       epStr,
+		SeasonEpisode: se,
+		Poster:        poster,
+		Backdrop:      backdrop,
+		SiteName:      h.TorrentSite,
+	}
+}
+
+func (s *Server) fetchDownloadRecog(ctx context.Context, dlName, normHash, torrentName string) *downloadMediaOverlay {
+	if strings.TrimSpace(torrentName) == "" {
+		return nil
+	}
+	cacheKey := "dl_recog:" + normHash
+	if normHash != "" {
+		if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+			if entry, ok := cached.(downloadRecogCacheEntry); ok {
+				return entry.overlay
+			}
+		}
+	}
+
+	flightKey := cacheKey
+	if normHash == "" {
+		flightKey = "dl_recog_name:" + strings.TrimSpace(torrentName)
+	}
+	val, _, _ := s.dlRecogGroup.Do(flightKey, func() (any, error) {
+		if normHash != "" {
+			if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+				if entry, ok := cached.(downloadRecogCacheEntry); ok {
+					return entry, nil
+				}
+			}
+		}
+
+		var parsed *domain.ParsedMedia
+		var media *domain.MediaInfo
+		if s.deps.MediaChain != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, torrentName, "", nil, false)
+			cancel()
+		} else if s.deps.Recognizer != nil {
+			parsed, _ = s.deps.Recognizer.Parse(ctx, torrentName, "", nil, false)
+		}
+		seasonStr, epStr := formatParsedSeasonEpisodes(parsed)
+		var ov *downloadMediaOverlay
+		if media != nil && strings.TrimSpace(media.Title) != "" {
+			if media.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
+				if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
+					if seasonStr == "" && fS != "" {
+						seasonStr = fS
+					}
+					epStr = fE
+				}
+			}
+			ov = &downloadMediaOverlay{
+				TMDBID:        media.TMDBID,
+				Type:          string(media.Type),
+				Title:         media.Title,
+				Year:          media.Year,
+				Season:        seasonStr,
+				Episode:       epStr,
+				SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
+				Poster:        strings.TrimSpace(media.PosterPath),
+				Backdrop:      strings.TrimSpace(media.BackdropPath),
+			}
+		} else if parsed != nil && strings.TrimSpace(parsed.Title) != "" {
+			if parsed.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
+				if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
+					if seasonStr == "" && fS != "" {
+						seasonStr = fS
+					}
+					epStr = fE
+				}
+			}
+			ov = &downloadMediaOverlay{
+				Type:          string(parsed.Type),
+				Title:         parsed.Title,
+				Year:          parsed.Year,
+				Season:        seasonStr,
+				Episode:       epStr,
+				SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
+			}
+		}
+
+		entry := downloadRecogCacheEntry{
+			overlay: ov,
+			found:   ov != nil,
+		}
+		if normHash != "" {
+			ttl := downloadOverlayHitTTL
+			if !entry.found {
+				ttl = downloadOverlayNegTTL
+			}
+			s.setDownloadOverlayCache(cacheKey, entry, ttl)
+		}
+		return entry, nil
+	})
+
+	if entry, ok := val.(downloadRecogCacheEntry); ok {
+		return entry.overlay
+	}
+	return nil
+}
+
+func (s *Server) buildLocalDownloadRecogOverlay(ctx context.Context, torrentName string) *downloadMediaOverlay {
+	if s.deps.Recognizer == nil || strings.TrimSpace(torrentName) == "" {
+		return nil
+	}
+	parsed, err := s.deps.Recognizer.Parse(ctx, torrentName, "", nil, false)
+	if err != nil || parsed == nil || strings.TrimSpace(parsed.Title) == "" {
+		return nil
+	}
+	seasonStr, epStr := formatParsedSeasonEpisodes(parsed)
+	return &downloadMediaOverlay{
+		Type:          string(parsed.Type),
+		Title:         parsed.Title,
+		Year:          parsed.Year,
+		Season:        seasonStr,
+		Episode:       epStr,
+		SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
+	}
+}
+
+func (s *Server) resolveDownloadMediaOverlayWithMode(ctx context.Context, dlName, hash, torrentName string, histMap map[string]db.DownloadHistoryRow, asyncRemote bool) *downloadMediaOverlay {
 	normHash := strings.ToLower(strings.TrimSpace(hash))
 
 	// 1. 优先复用 downloadhistory 真实记录（1:1 对齐老 Neo _attach_download_history）
 	if h, ok := histMap[normHash]; ok {
-		poster := strings.TrimSpace(h.Poster)
-		backdrop := strings.TrimSpace(h.Image)
-		if poster == "" && backdrop != "" {
-			poster = backdrop
-		}
-		// 存量历史记录若缺海报且有 TMDBID，自动刮削补齐一次并回写数据库（加缓存防 5s 轮询刷接口）
-		if poster == "" && h.TMDBID > 0 && s.deps.Metadata != nil {
-			cacheKey := fmt.Sprintf("dl_poster:%s:%d", h.Type, h.TMDBID)
-			if s.deps.Cache != nil {
-				if cached, hit := s.deps.Cache.Get(cacheKey); hit {
-					if pair, ok := cached.([2]string); ok {
-						poster = pair[0]
-						backdrop = pair[1]
-					}
-				}
-			}
-			if poster == "" {
-				qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
-					TMDBID:    h.TMDBID,
-					MediaType: domain.NormalizeMediaType(h.Type),
-				})
-				cancel()
-				if err == nil && res != nil && res.Media != nil {
-					poster = strings.TrimSpace(res.Media.PosterPath)
-					backdrop = strings.TrimSpace(res.Media.BackdropPath)
-					if backdrop == "" {
-						backdrop = poster
-					}
-					if s.deps.Cache != nil {
-						s.deps.Cache.Set(cacheKey, [2]string{poster, backdrop}, 30*time.Minute)
-					}
-					if poster != "" && s.deps.DB != nil && h.ID > 0 {
-						_ = s.deps.DB.UpdateDownloadHistoryImages(ctx, h.ID, backdrop, poster)
-					}
-				} else if s.deps.Cache != nil {
-					s.deps.Cache.Set(cacheKey, [2]string{"", ""}, 5*time.Minute)
-				}
-			}
-		}
-
-		seasonStr := strings.TrimSpace(h.Seasons)
-		epStr := strings.TrimSpace(h.Episodes)
-		isTV := domain.NormalizeMediaType(h.Type) == domain.MediaTypeTV || seasonStr != ""
-		if isTV && epStr == "" {
-			// 回退 1：从存量历史的种子名+副标题重新词法解析集号（修复历史订阅漏落盘 episodes）
-			candTitle := strings.TrimSpace(h.TorrentName)
-			if candTitle == "" {
-				candTitle = strings.TrimSpace(torrentName)
-			}
-			if candTitle != "" && s.deps.Recognizer != nil {
-				if pm, perr := s.deps.Recognizer.Parse(ctx, candTitle, h.TorrentDescription, nil, false); perr == nil && pm != nil {
-					pS, pE := formatParsedSeasonEpisodes(pm)
-					if seasonStr == "" && pS != "" {
-						seasonStr = pS
-					}
-					if pE != "" {
-						epStr = pE
-					}
-				}
-			}
-			// 回退 2：对裸季号（如 `S01`）活跃下载任务，查询下载器内选中的视频文件清单实时推导精确集号（带 5 分钟缓存）
-			if epStr == "" && dlName != "" && normHash != "" {
-				fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr)
-				if seasonStr == "" && fS != "" {
-					seasonStr = fS
-				}
-				if fE != "" {
-					epStr = fE
-				}
-			}
-			// 补全成功后回写 downloadhistory，后续刷新零额外开销
-			if epStr != "" && s.deps.DB != nil && h.ID > 0 {
-				_ = s.deps.DB.UpdateDownloadHistorySeasonEpisodes(ctx, h.ID, seasonStr, epStr)
-			}
-		}
-
-		se := strings.TrimSpace(seasonStr + " " + epStr)
-		return &downloadMediaOverlay{
-			TMDBID:        h.TMDBID,
-			Type:          h.Type,
-			Title:         h.Title,
-			Year:          h.Year,
-			Season:        seasonStr,
-			Episode:       epStr,
-			SeasonEpisode: se,
-			Poster:        poster,
-			Backdrop:      backdrop,
-			SiteName:      h.TorrentSite,
-		}
+		return s.buildDownloadHistoryOverlay(ctx, dlName, normHash, torrentName, h, asyncRemote)
 	}
 
 	// 2. 不在 downloadhistory（如用户手动加入下载器的外部任务）：按 hash 缓存 30 分钟即时识别媒体与海报
 	cacheKey := "dl_recog:" + normHash
-	if normHash != "" && s.deps.Cache != nil {
-		if cached, hit := s.deps.Cache.Get(cacheKey); hit {
-			if ov, ok := cached.(*downloadMediaOverlay); ok {
-				if ov != nil && domain.NormalizeMediaType(ov.Type) == domain.MediaTypeTV && ov.Episode == "" && dlName != "" && normHash != "" {
+	if normHash != "" {
+		if cached, hit := s.getDownloadOverlayCache(cacheKey); hit {
+			if entry, ok := cached.(downloadRecogCacheEntry); ok {
+				ov := entry.overlay
+				if !entry.found || ov == nil {
+					return nil
+				}
+				if domain.NormalizeMediaType(ov.Type) == domain.MediaTypeTV && ov.Episode == "" && dlName != "" {
 					if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, ov.Season); fE != "" {
 						cp := *ov
 						if cp.Season == "" && fS != "" {
@@ -212,7 +539,7 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, dlName, hash, 
 						}
 						cp.Episode = fE
 						cp.SeasonEpisode = strings.TrimSpace(cp.Season + " " + cp.Episode)
-						s.deps.Cache.Set(cacheKey, &cp, 30*time.Minute)
+						s.setDownloadOverlayCache(cacheKey, downloadRecogCacheEntry{overlay: &cp, found: true}, downloadOverlayHitTTL)
 						return &cp
 					}
 				}
@@ -223,63 +550,21 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, dlName, hash, 
 	if strings.TrimSpace(torrentName) == "" {
 		return nil
 	}
-	var parsed *domain.ParsedMedia
-	var media *domain.MediaInfo
-	if s.deps.MediaChain != nil {
-		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, torrentName, "", nil, false)
-		cancel()
-	} else if s.deps.Recognizer != nil {
-		parsed, _ = s.deps.Recognizer.Parse(ctx, torrentName, "", nil, false)
+	if asyncRemote && s.deps.MediaChain != nil && normHash != "" {
+		s.enqueueDownloadBackfill(cacheKey, func(bgCtx context.Context) {
+			_ = s.fetchDownloadRecog(bgCtx, dlName, normHash, torrentName)
+		})
+		return s.buildLocalDownloadRecogOverlay(ctx, torrentName)
 	}
-	seasonStr, epStr := formatParsedSeasonEpisodes(parsed)
-	var ov *downloadMediaOverlay
-	if media != nil && strings.TrimSpace(media.Title) != "" {
-		if media.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
-			if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
-				if seasonStr == "" && fS != "" {
-					seasonStr = fS
-				}
-				epStr = fE
-			}
-		}
-		ov = &downloadMediaOverlay{
-			TMDBID:        media.TMDBID,
-			Type:          string(media.Type),
-			Title:         media.Title,
-			Year:          media.Year,
-			Season:        seasonStr,
-			Episode:       epStr,
-			SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
-			Poster:        strings.TrimSpace(media.PosterPath),
-			Backdrop:      strings.TrimSpace(media.BackdropPath),
-		}
-	} else if parsed != nil && strings.TrimSpace(parsed.Title) != "" {
-		if parsed.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
-			if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
-				if seasonStr == "" && fS != "" {
-					seasonStr = fS
-				}
-				epStr = fE
-			}
-		}
-		ov = &downloadMediaOverlay{
-			Type:          string(parsed.Type),
-			Title:         parsed.Title,
-			Year:          parsed.Year,
-			Season:        seasonStr,
-			Episode:       epStr,
-			SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
-		}
-	}
-	if normHash != "" && s.deps.Cache != nil {
-		ttl := 30 * time.Minute
-		if ov == nil {
-			ttl = 5 * time.Minute
-		}
-		s.deps.Cache.Set(cacheKey, ov, ttl)
-	}
-	return ov
+	return s.fetchDownloadRecog(ctx, dlName, normHash, torrentName)
+}
+
+func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, dlName, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
+	return s.resolveDownloadMediaOverlayWithMode(ctx, dlName, hash, torrentName, histMap, false)
+}
+
+func (s *Server) resolveDownloadMediaOverlayForList(ctx context.Context, dlName, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
+	return s.resolveDownloadMediaOverlayWithMode(ctx, dlName, hash, torrentName, histMap, true)
 }
 
 var downloadOverlayVideoExts = map[string]bool{
@@ -532,7 +817,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 			"content_path": t.ContentPath,
 			"ratio":        t.Ratio,
 		}
-		if ov := s.resolveDownloadMediaOverlay(r.Context(), e.dlName, t.Hash, t.Name, histMap); ov != nil {
+		if ov := s.resolveDownloadMediaOverlayForList(r.Context(), e.dlName, t.Hash, t.Name, histMap); ov != nil {
 			mediaMap := map[string]any{
 				"tmdbid":    ov.TMDBID,
 				"type":      ov.Type,
