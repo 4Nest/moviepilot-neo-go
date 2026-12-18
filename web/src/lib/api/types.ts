@@ -329,6 +329,12 @@ export interface SubscribeCalendarEpisode {
   name?: string
 }
 
+export interface SubscribeSearchStatusesResponse {
+  statuses: Record<string, 'queued' | 'running'>
+  in_flight_episodes?: Record<string, number[]>
+  version: number
+}
+
 export interface SubscribeCalendarItem {
   subscribe_id: number
   name: string

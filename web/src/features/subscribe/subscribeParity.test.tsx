@@ -1172,4 +1172,99 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(mobileCountdownEl.className).toContain('truncate')
     expect(mobileCountdownEl.closest('[title]')?.className).toContain('pointer-events-auto')
   })
+
+  it('存在排队/运行订阅时 2.5s 仅轮询轻量状态接口不重拉全量列表，完成后按需增量刷新受影响行', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const initialSubs: SubscribeItem[] = [
+        {
+          id: 951,
+          name: 'TestMovie001',
+          year: '2026',
+          type: '电视剧',
+          season: 1,
+          state: 'R',
+          total_episode: 10,
+          lack_episode: 5,
+          search_status: 'running',
+        },
+        {
+          id: 952,
+          name: 'TestMovie002',
+          year: '2026',
+          type: '电视剧',
+          season: 1,
+          state: 'R',
+          total_episode: 10,
+          lack_episode: 3,
+          search_status: '',
+        },
+      ]
+
+      let statusPollCount = 0
+      let fullListCalls = 0
+      const deltaCalls: Array<Record<string, unknown> | undefined> = []
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string, params?: Record<string, unknown>) => {
+        if (path === 'subscribe/') {
+          if (params && typeof params.ids === 'string' && params.ids.length > 0) {
+            deltaCalls.push(params)
+            return [
+              {
+                ...initialSubs[0],
+                lack_episode: 2,
+                search_status: '',
+              },
+            ]
+          }
+          fullListCalls += 1
+          return initialSubs
+        }
+        if (path === 'subscribe/search-statuses') {
+          statusPollCount += 1
+          if (statusPollCount <= 2) {
+            return { statuses: { '951': 'running' }, version: statusPollCount }
+          }
+          return { statuses: {}, version: statusPollCount }
+        }
+        if (path === 'subscribe/calendar') return []
+        if (path.startsWith('user/config/')) return []
+        return []
+      })
+
+      renderWithProviders(<SubscribePage />)
+
+      expect(await screen.findByText('TestMovie001')).toBeInTheDocument()
+      expect(screen.getByText('搜索中')).toBeInTheDocument()
+      expect(fullListCalls).toBe(1)
+
+      await waitFor(() => {
+        expect(statusPollCount).toBeGreaterThanOrEqual(1)
+      })
+      const pollsBeforeFinish = statusPollCount
+
+      // 推进 2.5s 轮询周期：只调用 subscribe/search-statuses，绝不重拉全量 subscribe/
+      await vi.advanceTimersByTimeAsync(2550)
+      await waitFor(() => {
+        expect(statusPollCount).toBeGreaterThan(pollsBeforeFinish)
+      })
+      expect(fullListCalls).toBe(1)
+      expect(deltaCalls).toHaveLength(0)
+
+      // 再推进 2.5s 周期，状态从 running 变为完成：触发 ?ids=951 增量刷新并更新 UI
+      await vi.advanceTimersByTimeAsync(2550)
+      await waitFor(() => {
+        expect(screen.queryByText('搜索中')).not.toBeInTheDocument()
+      })
+      await waitFor(() => {
+        expect(deltaCalls).toHaveLength(1)
+      })
+      expect(deltaCalls[0]).toEqual({ ids: '951' })
+      expect(fullListCalls).toBe(1)
+      // 进度从 5 / 10 更新为 8 / 10（lack_episode: 5 -> 2）
+      expect(await screen.findByText('8 / 10')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

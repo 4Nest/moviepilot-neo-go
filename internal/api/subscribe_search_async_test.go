@@ -278,3 +278,254 @@ func TestSubscribeSearchAsyncQueueBatchAndPerUserLastSearch(t *testing.T) {
 		t.Fatalf("初始 alice lastSearch 应为空，实际=%d", len(got))
 	}
 }
+
+func TestSubscribeSearchStatusesLightweightPollingAndDeltaRefresh(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	database, err := db.Open(ctx, db.Config{SQLitePath: filepath.Join(tmpDir, "sub_api_polling.db"), WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	logMgr, err := logging.NewManager(logging.Config{LogDir: filepath.Join(tmpDir, "logs"), DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close(ctx)
+
+	boot := &config.BootstrapConfig{
+		ConfigDir:                tmpDir,
+		SecretKey:                "test-secret-key-for-polling",
+		ResourceSecretKey:        "test-res-secret-key-for-polling",
+		APIToken:                 "test-api-token-polling",
+		Superuser:                "admin",
+		SuperuserPassword:        "AdminPass123!",
+		AccessTokenExpireMinutes: 60,
+	}
+	cfgMgr := config.NewManager(boot, database)
+
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	aliceHash, err := auth.HashPassword("AlicePass123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = database.CreateUser(ctx, &db.User{Name: "alice", Email: "alice@example.com", HashedPassword: aliceHash, IsActive: true, IsSuperuser: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subRepo := chain.NewDBSubscribeRepository(database)
+
+	// 构造 200 个合成订阅（每个含 10 轮 × 50 候选），全部使用占位名称与 example.com
+	rounds := make([]chain.DecisionRoundSummary, 10)
+	for r := 0; r < 10; r++ {
+		cands := make([]chain.CandidateDecisionRecord, 50)
+		for c := 0; c < 50; c++ {
+			cands[c] = chain.CandidateDecisionRecord{
+				CandidateID: fmt.Sprintf("cand-%d-%d", r, c),
+				Title:       fmt.Sprintf("TestShow.S01E01.1080p.WEB-DL-%02d", c),
+				SiteName:    "TestSite",
+				SiteDomain:  "example.com",
+				Enclosure:   fmt.Sprintf("https://example.com/download.php?id=%d", r*100+c),
+				Outcome:     "rejected_l1",
+				Reason:      "synthetic test candidate",
+			}
+		}
+		rounds[r] = chain.DecisionRoundSummary{
+			RoundID:         fmt.Sprintf("round-%d", r),
+			Trigger:         "schedule",
+			Timestamp:       time.Now().Add(-time.Duration(r) * time.Hour),
+			TotalFound:      50,
+			RejectedL1Count: 50,
+			Candidates:      cands,
+		}
+	}
+	history := &chain.SubscribeDecisionHistory{Rounds: rounds}
+
+	subIDs := make([]int64, 0, 200)
+	var aliceSubID int64
+	for i := 1; i <= 200; i++ {
+		owner := "admin"
+		if i == 2 {
+			owner = "alice"
+		}
+		id, err := subRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
+			Name:            fmt.Sprintf("TestMovie%03d", i),
+			Type:            domain.MediaTypeTV,
+			TMDBID:          90000 + i,
+			Season:          1,
+			TotalEpisode:    24,
+			LackEpisode:     12,
+			MissingEpisodes: map[string][]int{"1": {1, 2, 3, 4, 5, 6}},
+			State:           chain.SubscribeStateRunning,
+			Username:        owner,
+			Description:     "Synthetic benchmark description for TestMovie polling payload comparison.",
+			DecisionSummary: history,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subIDs = append(subIDs, id)
+		if i == 2 {
+			aliceSubID = id
+		}
+	}
+
+	blocker := &apiBlockingLibChecker{
+		started: make(chan int64, 8),
+		release: make(chan struct{}),
+	}
+	subChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
+		Repo:           subRepo,
+		LibraryChecker: blocker,
+		Logger:         logMgr.Logger(domain.ScopeSubscribe),
+	})
+	// 仅启动 1 个 worker，使第 1 条处于 running、第 2 条处于 queued
+	subChain.StartManualSearchWorkers(ctx, 1)
+	defer subChain.Close()
+
+	srv := api.NewServer(api.Dependencies{
+		DB:             database,
+		Config:         cfgMgr,
+		Auth:           authSvc,
+		Logs:           logMgr,
+		SubscribeRepo:  subRepo,
+		SubscribeChain: subChain,
+	})
+	h := srv.Handler()
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	adminTok := loginTestToken(t, ts.URL, "admin", "AdminPass123!")
+	aliceTok := loginTestToken(t, ts.URL, "alice", "AlicePass123!")
+
+	// 先查一次空状态版本号
+	emptyReq := httptest.NewRequest(http.MethodGet, "/api/v1/subscribe/search-statuses", nil)
+	emptyReq.Header.Set("Authorization", "Bearer "+adminTok)
+	emptyRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("轻量状态接口期望 200，实际 %d", emptyRec.Code)
+	}
+	var emptyResp struct {
+		Statuses map[string]string `json:"statuses"`
+		Version  uint64            `json:"version"`
+	}
+	if err := json.Unmarshal(emptyRec.Body.Bytes(), &emptyResp); err != nil {
+		t.Fatalf("解析轻量状态响应失败: %v", err)
+	}
+
+	// 触发第 1 个（admin）和第 2 个（alice）订阅进入搜索队列
+	for _, id := range []int64{subIDs[0], aliceSubID} {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/subscribe/search/%d", id), nil)
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("触发订阅 %d 搜索失败: %d", id, rec.Code)
+		}
+	}
+	select {
+	case <-blocker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待搜索 worker 启动超时")
+	}
+
+	// 1. 对比 200 订阅全量列表 vs 轻量状态轮询字节数
+	fullReq := httptest.NewRequest(http.MethodGet, "/api/v1/subscribe/", nil)
+	fullReq.Header.Set("Authorization", "Bearer "+adminTok)
+	fullRec := httptest.NewRecorder()
+	h.ServeHTTP(fullRec, fullReq)
+	if fullRec.Code != http.StatusOK {
+		t.Fatalf("全量列表接口期望 200，实际 %d", fullRec.Code)
+	}
+	fullBytes := fullRec.Body.Len()
+
+	var fullSubs []chain.SubscribeRecord
+	if err := json.Unmarshal(fullRec.Body.Bytes(), &fullSubs); err != nil || len(fullSubs) != 200 {
+		t.Fatalf("全量列表应向后兼容返回 200 条记录，实际=%d err=%v", len(fullSubs), err)
+	}
+
+	liteReq := httptest.NewRequest(http.MethodGet, "/api/v1/subscribe/search-statuses", nil)
+	liteReq.Header.Set("Authorization", "Bearer "+adminTok)
+	liteRec := httptest.NewRecorder()
+	h.ServeHTTP(liteRec, liteReq)
+	if liteRec.Code != http.StatusOK {
+		t.Fatalf("轻量状态接口期望 200，实际 %d", liteRec.Code)
+	}
+	liteBytes := liteRec.Body.Len()
+
+	t.Logf("200 订阅全量列表 JSON=%d bytes, 轻量状态轮询 JSON=%d bytes (缩小 %.1fx)", fullBytes, liteBytes, float64(fullBytes)/float64(liteBytes))
+	if liteBytes >= 2048 || fullBytes < liteBytes*20 {
+		t.Fatalf("轻量状态响应体积未达预期降幅: full=%d bytes, lite=%d bytes", fullBytes, liteBytes)
+	}
+
+	var liteResp struct {
+		Statuses map[string]string `json:"statuses"`
+		Version  uint64            `json:"version"`
+	}
+	if err := json.Unmarshal(liteRec.Body.Bytes(), &liteResp); err != nil {
+		t.Fatalf("解析轻量状态响应失败: %v", err)
+	}
+	if liteResp.Version <= emptyResp.Version {
+		t.Fatalf("轻量状态版本号应单调递增: before=%d after=%d", emptyResp.Version, liteResp.Version)
+	}
+	if liteResp.Statuses[fmt.Sprintf("%d", subIDs[0])] != chain.SubscribeSearchStatusRunning ||
+		liteResp.Statuses[fmt.Sprintf("%d", aliceSubID)] != chain.SubscribeSearchStatusQueued {
+		t.Fatalf("轻量状态映射不符: %+v", liteResp.Statuses)
+	}
+
+	// 2. 验证普通用户 alice 仅能看到自身订阅状态，不泄露 admin 订阅
+	aliceLiteReq := httptest.NewRequest(http.MethodGet, "/api/v1/subscribe/search-statuses", nil)
+	aliceLiteReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	aliceLiteRec := httptest.NewRecorder()
+	h.ServeHTTP(aliceLiteRec, aliceLiteReq)
+	var aliceLiteResp struct {
+		Statuses map[string]string `json:"statuses"`
+	}
+	_ = json.Unmarshal(aliceLiteRec.Body.Bytes(), &aliceLiteResp)
+	if _, leaked := aliceLiteResp.Statuses[fmt.Sprintf("%d", subIDs[0])]; leaked {
+		t.Fatalf("普通用户不应看到他人订阅状态: %+v", aliceLiteResp.Statuses)
+	}
+	if aliceLiteResp.Statuses[fmt.Sprintf("%d", aliceSubID)] != chain.SubscribeSearchStatusQueued {
+		t.Fatalf("普通用户应看到自身订阅 queued 状态: %+v", aliceLiteResp.Statuses)
+	}
+
+	// 3. 验证 ?ids= 按需增量拉取仅返回受影响的订阅行
+	deltaReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/subscribe/?ids=%d,%d", subIDs[0], aliceSubID), nil)
+	deltaReq.Header.Set("Authorization", "Bearer "+adminTok)
+	deltaRec := httptest.NewRecorder()
+	h.ServeHTTP(deltaRec, deltaReq)
+	if deltaRec.Code != http.StatusOK {
+		t.Fatalf("增量订阅接口期望 200，实际 %d", deltaRec.Code)
+	}
+	var deltaSubs []chain.SubscribeRecord
+	if err := json.Unmarshal(deltaRec.Body.Bytes(), &deltaSubs); err != nil || len(deltaSubs) != 2 {
+		t.Fatalf("增量拉取应精确返回 2 条订阅，实际=%d err=%v", len(deltaSubs), err)
+	}
+	if deltaRec.Body.Len() >= fullBytes/10 {
+		t.Fatalf("增量拉取体积应远小于全量列表: delta=%d full=%d", deltaRec.Body.Len(), fullBytes)
+	}
+
+	// 放行并等待后台队列排空，验证版本号再次递增且状态清空
+	close(blocker.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(subChain.ActiveSearchStatuses()) > 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	doneReq := httptest.NewRequest(http.MethodGet, "/api/v1/subscribe/search-statuses", nil)
+	doneReq.Header.Set("Authorization", "Bearer "+adminTok)
+	doneRec := httptest.NewRecorder()
+	h.ServeHTTP(doneRec, doneReq)
+	var doneResp struct {
+		Statuses map[string]string `json:"statuses"`
+		Version  uint64            `json:"version"`
+	}
+	_ = json.Unmarshal(doneRec.Body.Bytes(), &doneResp)
+	if len(doneResp.Statuses) != 0 || doneResp.Version <= liteResp.Version {
+		t.Fatalf("排空后状态应为空且版本号继续递增: %+v (prevVer=%d)", doneResp, liteResp.Version)
+	}
+}

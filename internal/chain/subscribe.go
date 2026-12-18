@@ -554,8 +554,9 @@ type SubscribeChain struct {
 	aliasMu    sync.RWMutex
 	aliasCache map[string]cachedMediaAliases
 
-	searchMu       sync.Mutex
-	inFlightSearch map[int64]chan struct{}
+	searchMu            sync.Mutex
+	inFlightSearch      map[int64]chan struct{}
+	searchStatusVersion uint64
 
 	// 有界手动订阅搜索后台池（共用 searchMu，确保 queued -> running 状态原子切换、零竞态窗口）
 	manualCond      *sync.Cond
@@ -672,6 +673,9 @@ func (c *SubscribeChain) ensureManualWorkersLocked(parentCtx context.Context, wo
 				c.manualClosed = true
 				clear(c.manualQueue)
 				c.manualQueue = nil
+				if len(c.manualQueued) > 0 {
+					c.searchStatusVersion++
+				}
 				clear(c.manualQueued)
 				if c.manualCancel != nil {
 					c.manualCancel()
@@ -710,6 +714,7 @@ func (c *SubscribeChain) runManualSearchWorker() {
 			delete(c.manualQueued, job.subID)
 		}
 		c.manualActive[job.subID] = job.trigger
+		c.searchStatusVersion++
 		runCtx := c.manualCtx
 		c.searchMu.Unlock()
 
@@ -734,7 +739,10 @@ func (c *SubscribeChain) executeManualSearchJob(runCtx context.Context, job manu
 			}
 		}
 		c.searchMu.Lock()
-		delete(c.manualActive, job.subID)
+		if _, existed := c.manualActive[job.subID]; existed {
+			delete(c.manualActive, job.subID)
+			c.searchStatusVersion++
+		}
 		c.searchMu.Unlock()
 
 		if job.onDone != nil {
@@ -812,20 +820,28 @@ func (c *SubscribeChain) EnqueueSubscribeSearch(
 		onDone:  onDone,
 	})
 	c.manualQueued[subID] = normTrigger
+	c.searchStatusVersion++
 	c.manualCond.Signal()
 	return SubscribeSearchEnqueueResult{SubID: subID, Status: SubscribeSearchStatusQueued, Trigger: normTrigger}, nil
 }
 
 // ActiveSearchStatuses 返回当前所有处于 queued / running 状态的订阅映射快照（纯内存 O(k)，零 DB 开销）。
 func (c *SubscribeChain) ActiveSearchStatuses() map[int64]string {
+	statuses, _ := c.ActiveSearchStatusSnapshot()
+	return statuses
+}
+
+// ActiveSearchStatusSnapshot 返回当前所有处于 queued / running 状态的订阅映射快照及单调递增版本号（纯内存 O(k)，零 DB 开销）。
+func (c *SubscribeChain) ActiveSearchStatusSnapshot() (map[int64]string, uint64) {
 	if c == nil {
-		return nil
+		return nil, 0
 	}
 	c.searchMu.Lock()
 	defer c.searchMu.Unlock()
+	ver := c.searchStatusVersion
 	total := len(c.inFlightSearch) + len(c.manualActive) + len(c.manualQueued)
 	if total == 0 {
-		return nil
+		return nil, ver
 	}
 	out := make(map[int64]string, total)
 	for subID := range c.manualQueued {
@@ -837,7 +853,7 @@ func (c *SubscribeChain) ActiveSearchStatuses() map[int64]string {
 	for subID := range c.inFlightSearch {
 		out[subID] = SubscribeSearchStatusRunning
 	}
-	return out
+	return out, ver
 }
 
 // CloseContext 优雅停止后台手动搜索工作池，并在 ctx 截止时间内等待在途任务退出。
@@ -902,6 +918,7 @@ func (c *SubscribeChain) acquireSearchSlot(ctx context.Context, subID int64, tri
 		if !busy {
 			done := make(chan struct{})
 			c.inFlightSearch[subID] = done
+			c.searchStatusVersion++
 			c.searchMu.Unlock()
 			var once sync.Once
 			return func() {
@@ -909,6 +926,7 @@ func (c *SubscribeChain) acquireSearchSlot(ctx context.Context, subID int64, tri
 					c.searchMu.Lock()
 					if c.inFlightSearch[subID] == done {
 						delete(c.inFlightSearch, subID)
+						c.searchStatusVersion++
 					}
 					c.searchMu.Unlock()
 					close(done)

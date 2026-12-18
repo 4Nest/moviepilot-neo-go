@@ -68,7 +68,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import type { MediaItem, SubscribeCalendarItem, SubscribeItem } from '@/lib/api/types'
+import type { MediaItem, SubscribeCalendarItem, SubscribeItem, SubscribeSearchStatusesResponse } from '@/lib/api/types'
 import { formatEpisodeNumbersRange } from '@/lib/formatEpisodes'
 import { useUIStore } from '@/stores/uiStore'
 import { SubscribeCard } from './SubscribeCard'
@@ -320,12 +320,59 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       const res = await api.get<SubscribeItem[] | { data?: SubscribeItem[] }>('subscribe/')
       return Array.isArray(res) ? res : res?.data || []
     },
-    refetchInterval: query => {
-      const rows = query.state.data
-      if (!Array.isArray(rows)) return false
-      return rows.some(s => s.search_status === 'queued' || s.search_status === 'running') ? 2500 : false
-    },
   })
+
+  const hasActiveSearch = useMemo(() => {
+    if (Object.keys(submittingSearchIds).length > 0) return true
+    const rows = listQuery.data
+    return Array.isArray(rows) && rows.some(s => s.search_status === 'queued' || s.search_status === 'running')
+  }, [listQuery.data, submittingSearchIds])
+
+  const searchStatusQuery = useQuery({
+    queryKey: ['subscribe', 'search-statuses'],
+    queryFn: () => api.get<SubscribeSearchStatusesResponse>('subscribe/search-statuses'),
+    enabled: hasActiveSearch,
+    refetchInterval: hasActiveSearch ? 2500 : false,
+  })
+
+  useEffect(() => {
+    const data = searchStatusQuery.data
+    if (!data || typeof data.statuses !== 'object' || data.statuses === null) return
+    const statuses = data.statuses
+    const inFlightMap = data.in_flight_episodes || {}
+
+    const sameIntArray = (a?: number[], b?: number[]) => {
+      const aa = a || []
+      const bb = b || []
+      if (aa.length !== bb.length) return false
+      for (let i = 0; i < aa.length; i += 1) {
+        if (aa[i] !== bb[i]) return false
+      }
+      return true
+    }
+
+    queryClient.setQueryData<SubscribeItem[]>(['subscribe', 'list'], prev => {
+      if (!Array.isArray(prev)) return prev
+      let changed = false
+      const next = prev.map(item => {
+        const key = String(item.id)
+        const nextStatus: 'queued' | 'running' | '' =
+          statuses[key] === 'running' || statuses[key] === 'queued' ? statuses[key] : ''
+        const prevStatus = item.search_status || ''
+        const nextInFlight = Array.isArray(inFlightMap[key]) ? inFlightMap[key] : undefined
+        const statusChanged = prevStatus !== nextStatus
+        const inFlightChanged = !sameIntArray(item.in_flight_episodes, nextInFlight)
+        if (!statusChanged && !inFlightChanged) return item
+        changed = true
+        return {
+          ...item,
+          search_status: nextStatus,
+          in_flight_episodes: nextInFlight,
+        }
+      })
+      return changed ? next : prev
+    })
+  }, [searchStatusQuery.data, queryClient])
 
   useEffect(() => {
     const rows = listQuery.data
@@ -348,6 +395,33 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       for (const fid of finishedIds) {
         void queryClient.invalidateQueries({ queryKey: ['subscribe', 'decisions', fid] })
       }
+      void (async () => {
+        try {
+          const res = await api.get<SubscribeItem[] | { data?: SubscribeItem[] }>('subscribe/', {
+            ids: finishedIds.join(','),
+          })
+          const updated = Array.isArray(res) ? res : res?.data
+          if (Array.isArray(updated)) {
+            const byId = new Map(updated.map(item => [item.id, item]))
+            queryClient.setQueryData<SubscribeItem[]>(['subscribe', 'list'], prev => {
+              if (!Array.isArray(prev)) return prev
+              let changed = false
+              const next = prev.map(item => {
+                const fresh = byId.get(item.id)
+                if (!fresh) return item
+                changed = true
+                return fresh
+              })
+              return changed ? next : prev
+            })
+            if (updated.length < finishedIds.length) {
+              void queryClient.invalidateQueries({ queryKey: ['subscribe', 'list'] })
+            }
+          }
+        } catch {
+          void queryClient.invalidateQueries({ queryKey: ['subscribe', 'list'] })
+        }
+      })()
     }
   }, [listQuery.data, queryClient])
 
@@ -478,7 +552,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         patchSubscribeSearchStatuses({ [subId]: 'queued' })
       }
       toast.success(res?.message || '已加入后台搜索队列')
-      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      void queryClient.invalidateQueries({ queryKey: ['subscribe', 'search-statuses'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '触发搜索失败'),
     onSettled: (_data, _err, subId) => {
@@ -505,7 +579,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         patchSubscribeSearchStatuses({ [subId]: 'queued' })
       }
       toast.success(res?.message || '已加入强制重新搜索队列')
-      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      void queryClient.invalidateQueries({ queryKey: ['subscribe', 'search-statuses'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '强制重新搜索失败'),
     onSettled: (_data, _err, subId) => {
@@ -823,7 +897,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         toast.success(res?.message || `已将 ${selectedIds.length} 项订阅加入后台搜索队列`)
         setSelectedIds([])
       }
-      await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      await queryClient.invalidateQueries({ queryKey: ['subscribe', 'search-statuses'] })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '批量立即搜索失败')
     } finally {
