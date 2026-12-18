@@ -183,8 +183,8 @@ export default function PluginDetailPage() {
               )}
               {plugin && <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />}
               {isBusinessDisabled && (
-                <Badge tone="warn" className="shrink-0" title="插件子进程已运行以便访问界面，但插件内业务总开关处于关闭状态">
-                  业务已停用
+                <Badge tone="warn" className="shrink-0" title="插件进程已运行以便访问配置界面，但插件内启用开关尚未开启">
+                  已运行 · 未启用
                 </Badge>
               )}
             </div>
@@ -194,7 +194,7 @@ export default function PluginDetailPage() {
         <div className="flex items-center gap-2 shrink-0">
           {plugin && (
             <label className="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-              <span>{isActive ? (plugin.enabled ? '运行中' : '进程运行中') : '已停用'}</span>
+              <span>{isActive ? (plugin.enabled ? '运行中' : '已运行 · 未启用') : '已停用'}</span>
               <Switch
                 aria-label={`切换 ${title} 进程启停`}
                 checked={isActive}
@@ -324,6 +324,12 @@ export default function PluginDetailPage() {
           宿主机缺少该插件声明的外部二进制依赖：
           <span className="font-mono font-semibold ml-1">{plugin.missing_binaries.join(', ')}</span>
           ，请在运行环境安装后重载插件。
+        </InlineNote>
+      )}
+
+      {isBusinessDisabled && (
+        <InlineNote tone="warn" icon={<AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />}>
+          插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。
         </InlineNote>
       )}
 

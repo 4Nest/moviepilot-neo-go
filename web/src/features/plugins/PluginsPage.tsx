@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowRight,
   History,
   MoreHorizontal,
@@ -109,7 +110,7 @@ function getPluginHealthMeta(plugin: InstalledPlugin): {
   if (plugin.running && !plugin.enabled) {
     return {
       dotClass: 'bg-[var(--status-warn)]',
-      statusText: '运行中 · 业务停用',
+      statusText: '已运行 · 未启用',
       textClass: 'text-[var(--status-warn)]',
     }
   }
@@ -235,7 +236,11 @@ export default function PluginsPage() {
     },
     onSuccess: (_, plugin) => {
       const wasRunning = plugin.running
-      toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启动 ${plugin.name || plugin.id}`)
+      if (!wasRunning && !plugin.enabled) {
+        toast.success(`已启动 ${plugin.name || plugin.id} 进程，请进入配置开启启用开关`)
+      } else {
+        toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启动 ${plugin.name || plugin.id}`)
+      }
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: (err, plugin) => {
@@ -401,6 +406,7 @@ export default function PluginsPage() {
             const pendingGrant = isPendingGrant(plugin)
             const hasMissingBins = plugin.missing_binaries.length > 0
             const isActive = plugin.running
+            const isBusinessDisabled = plugin.running && !plugin.enabled
 
             return (
               <div
@@ -521,9 +527,15 @@ export default function PluginsPage() {
                   </div>
                 </div>
 
-                {/* 待授权 / 依赖缺失内联提示条（无硬边框反套娃风格） */}
-                {(pendingGrant || hasMissingBins) && (
+                {/* 待授权 / 依赖缺失 / 已运行未启用内联提示条（无硬边框反套娃风格） */}
+                {(pendingGrant || hasMissingBins || isBusinessDisabled) && (
                   <div className="relative z-10 space-y-1.5">
+                    {isBusinessDisabled && (
+                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-xs text-[var(--status-warn)] pointer-events-none">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">需进入配置开启启用开关，功能方可生效</span>
+                      </div>
+                    )}
                     {pendingGrant && (
                       <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-xs text-[var(--status-warn)]">
                         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
