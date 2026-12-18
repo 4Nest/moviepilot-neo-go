@@ -14,10 +14,8 @@ import {
   ShieldAlert,
   Terminal,
   Trash2,
-  User,
 } from 'lucide-react'
 import {
-  Badge,
   Button,
   ConfirmDialog,
   DangerConfirmDialog,
@@ -28,7 +26,6 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
-  ProgressiveGrid,
   QueryErrorState,
   SearchInput,
   Skeleton,
@@ -52,22 +49,18 @@ import { PluginRegistryDrawer } from './PluginRegistryDrawer'
 import { PluginTrustBadge } from './PluginTrustBadge'
 import { PluginUninstallDialog } from './PluginUninstallDialog'
 
-const ICON_TONE_PALETTE = [
-  'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]',
-  'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]',
-  'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]',
-  'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]',
-  'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]',
-  'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]',
-]
-
-function hashString(input: string): number {
-  let h = 2166136261
-  for (let i = 0; i < input.length; i += 1) {
-    h ^= input.charCodeAt(i)
-    h = Math.imul(h, 16777619)
+function getPluginSortOrder(plugin: InstalledPlugin): number {
+  if (
+    plugin.missing_binaries.length > 0 ||
+    isPendingGrant(plugin) ||
+    plugin.health === 'circuit_open' ||
+    plugin.health === 'degraded'
+  ) {
+    return 0
   }
-  return Math.abs(h)
+  if (plugin.running && plugin.enabled) return 1
+  if (plugin.running) return 2
+  return 3
 }
 
 function isPendingGrant(plugin: InstalledPlugin): boolean {
@@ -160,29 +153,23 @@ function PluginIcon({
 
   const displayName = (name || id).trim()
   const initial = displayName.slice(0, 2).toUpperCase()
-  const toneClass = ICON_TONE_PALETTE[hashString(id) % ICON_TONE_PALETTE.length]
 
   if (!imgFailed && src) {
     return (
-      <div className="h-10 w-10 rounded-[10px] bg-[var(--surface-recessed)] p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
+      <div className="h-9 w-9 rounded-[9px] bg-[var(--surface-recessed)] p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
         <img
           src={src}
           alt={displayName}
           loading="lazy"
           onError={() => setImgFailed(true)}
-          className="h-full w-full object-contain rounded-[5px]"
+          className="h-full w-full object-contain rounded-[4px]"
         />
       </div>
     )
   }
 
   return (
-    <div
-      className={cn(
-        'h-10 w-10 rounded-[10px] flex items-center justify-center shrink-0 select-none font-semibold text-xs tracking-tight',
-        toneClass,
-      )}
-    >
+    <div className="h-9 w-9 rounded-[9px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0 select-none font-semibold text-xs tracking-tight">
       {initial}
     </div>
   )
@@ -312,22 +299,29 @@ export default function PluginsPage() {
 
   const filteredPlugins = useMemo(() => {
     const q = search.trim().toLowerCase()
-    return plugins.filter(p => {
-      const active = p.running
-      if (stateFilter === 'enabled' && !active) return false
-      if (stateFilter === 'disabled' && active) return false
-      if (
-        stateFilter === 'attention' &&
-        !isPendingGrant(p) &&
-        p.missing_binaries.length === 0 &&
-        p.health !== 'circuit_open' &&
-        p.health !== 'degraded'
-      ) {
-        return false
-      }
-      if (!q) return true
-      return `${p.name} ${p.id} ${p.description} ${p.author}`.toLowerCase().includes(q)
-    })
+    return plugins
+      .filter(p => {
+        const active = p.running
+        if (stateFilter === 'enabled' && !active) return false
+        if (stateFilter === 'disabled' && active) return false
+        if (
+          stateFilter === 'attention' &&
+          !isPendingGrant(p) &&
+          p.missing_binaries.length === 0 &&
+          p.health !== 'circuit_open' &&
+          p.health !== 'degraded'
+        ) {
+          return false
+        }
+        if (!q) return true
+        return `${p.name} ${p.id} ${p.description} ${p.author}`.toLowerCase().includes(q)
+      })
+      .sort((a, b) => {
+        const oa = getPluginSortOrder(a)
+        const ob = getPluginSortOrder(b)
+        if (oa !== ob) return oa - ob
+        return (a.name || a.id).localeCompare(b.name || b.id, 'zh-CN')
+      })
   }, [plugins, search, stateFilter])
 
   return (
@@ -371,13 +365,13 @@ export default function PluginsPage() {
         }
       />
 
-      {/* 插件网格 */}
+      {/* 插件网格（统一 1/2/3 列齐整网格 + 等高三段式卡片，消除高矮错落与色块噪音） */}
       {listQ.isLoading ? (
-        <ProgressiveGrid minItemWidth={300} gap={14}>
-          {Array.from({ length: 4 }).map((_, i) => (
-            <Skeleton key={i} className="h-[144px] w-full rounded-xl" />
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <Skeleton key={i} className="h-[148px] w-full rounded-xl" />
           ))}
-        </ProgressiveGrid>
+        </div>
       ) : listQ.isError ? (
         <QueryErrorState
           title="加载插件列表失败"
@@ -398,7 +392,7 @@ export default function PluginsPage() {
           />
         </div>
       ) : (
-        <ProgressiveGrid minItemWidth={340} gap={14}>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {filteredPlugins.map(plugin => {
             const health = getPluginHealthMeta(plugin)
             const detailPath = `/plugins/${encodeURIComponent(plugin.id)}`
@@ -407,6 +401,7 @@ export default function PluginsPage() {
             const hasMissingBins = plugin.missing_binaries.length > 0
             const isActive = plugin.running
             const isBusinessDisabled = plugin.running && !plugin.enabled
+            const hasIssue = pendingGrant || hasMissingBins || isBusinessDisabled
 
             return (
               <div
@@ -416,176 +411,166 @@ export default function PluginsPage() {
                   !isActive && !pendingGrant && !hasMissingBins && 'opacity-75 hover:opacity-100',
                 )}
               >
-                {/* 头部：图标 + 名称/版本/信任徽章 + 启停开关 & 更多 */}
-                <div className="flex items-start justify-between gap-2.5">
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <PluginIcon
-                      id={plugin.id}
-                      name={displayName}
-                      icon={plugin.icon}
-                      assetsVersion={plugin.assets_version || plugin.version}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <h2
-                          title={displayName}
-                          className="text-sm font-semibold text-[var(--fg-primary)] min-w-0 truncate leading-snug"
-                        >
-                          {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
-                          <Link
-                            to={detailPath}
-                            className="outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-['']"
+                {/* 上段：图标 + 单行名称/版本 + 启停开关与更多 */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <PluginIcon
+                        id={plugin.id}
+                        name={displayName}
+                        icon={plugin.icon}
+                        assetsVersion={plugin.assets_version || plugin.version}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline gap-1.5 min-w-0">
+                          <h2
+                            title={displayName}
+                            className="text-sm font-semibold text-[var(--fg-primary)] min-w-0 truncate leading-snug"
                           >
-                            {displayName}
-                          </Link>
-                        </h2>
-                        {plugin.version && (
-                          <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
-                            v{plugin.version}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-[11px] min-w-0">
-                        <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
-                        <span className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
-                          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
-                          <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
-                        </span>
-                        {plugin.author && (
-                          <>
-                            <span className="text-[var(--border-strong)] shrink-0">·</span>
-                            <span className="inline-flex items-center gap-1 text-[var(--fg-muted)] min-w-0 truncate">
-                              <User className="h-3 w-3 shrink-0" />
-                              <span className="truncate">{plugin.author}</span>
+                            {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
+                            <Link
+                              to={detailPath}
+                              className="outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-['']"
+                            >
+                              {displayName}
+                            </Link>
+                          </h2>
+                          {plugin.version && (
+                            <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
+                              v{plugin.version}
                             </span>
-                          </>
+                          )}
+                        </div>
+                        {plugin.author && (
+                          <div className="text-[11px] text-[var(--fg-muted)] truncate mt-0.5">{plugin.author}</div>
                         )}
                       </div>
                     </div>
+
+                    <div className="relative z-10 flex items-center gap-1 shrink-0">
+                      <Switch
+                        aria-label={`切换 ${displayName} 启用状态`}
+                        checked={isActive}
+                        disabled={togglingId === plugin.id}
+                        onCheckedChange={() => toggleMut.mutate(plugin)}
+                      />
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={`${displayName} 更多操作`}
+                            className="h-7 w-7 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+                          >
+                            <MoreHorizontal className="h-4 w-4" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          {pendingGrant && (
+                            <>
+                              <DropdownMenuItem onSelect={() => setGrantTarget(plugin)}>
+                                <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-warn)]" />
+                                去授权 ({plugin.pending_permissions.length || plugin.permissions.length})
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                            </>
+                          )}
+                          <DropdownMenuItem
+                            disabled={reloadingId === plugin.id}
+                            onSelect={() => {
+                              if (reloadingId === plugin.id) return
+                              reloadMut.mutate(plugin.id)
+                            }}
+                          >
+                            <RefreshCw className={cn('h-3.5 w-3.5', reloadingId === plugin.id && 'animate-spin')} />
+                            {reloadingId === plugin.id ? '重载中...' : '热重载'}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => openLogModal({ scope: `plugin:${plugin.id}` })}>
+                            <ScrollText className="h-3.5 w-3.5" />
+                            查看日志
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={!plugin.can_rollback && plugin.backup_versions.length === 0}
+                            onSelect={() => setRollbackTarget(plugin)}
+                          >
+                            <History className="h-3.5 w-3.5" />
+                            回滚上一版本
+                            {plugin.backup_versions[0] ? ` (v${plugin.backup_versions[0]})` : ''}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem onSelect={() => setResetTarget(plugin)}>
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            重置状态
+                          </DropdownMenuItem>
+                          <DropdownMenuItem danger onSelect={() => setUninstallTarget(plugin)}>
+                            <Trash2 className="h-3.5 w-3.5" />
+                            卸载插件
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
                   </div>
 
-                  <div className="relative z-10 flex items-center gap-1.5 shrink-0 pt-0.5">
-                    <Switch
-                      aria-label={`切换 ${displayName} 启用状态`}
-                      checked={isActive}
-                      disabled={togglingId === plugin.id}
-                      onCheckedChange={() => toggleMut.mutate(plugin)}
-                    />
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label={`${displayName} 更多操作`}
-                          className="h-7 w-7 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
-                        >
-                          <MoreHorizontal className="h-4 w-4" />
-                        </button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        {pendingGrant && (
-                          <>
-                            <DropdownMenuItem onSelect={() => setGrantTarget(plugin)}>
-                              <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-warn)]" />
-                              去授权 ({plugin.pending_permissions.length || plugin.permissions.length})
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                          </>
-                        )}
-                        <DropdownMenuItem
-                          disabled={reloadingId === plugin.id}
-                          onSelect={() => {
-                            if (reloadingId === plugin.id) return
-                            reloadMut.mutate(plugin.id)
-                          }}
-                        >
-                          <RefreshCw className={cn('h-3.5 w-3.5', reloadingId === plugin.id && 'animate-spin')} />
-                          {reloadingId === plugin.id ? '重载中...' : '热重载'}
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onSelect={() => openLogModal({ scope: `plugin:${plugin.id}` })}>
-                          <ScrollText className="h-3.5 w-3.5" />
-                          查看日志
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          disabled={!plugin.can_rollback && plugin.backup_versions.length === 0}
-                          onSelect={() => setRollbackTarget(plugin)}
-                        >
-                          <History className="h-3.5 w-3.5" />
-                          回滚上一版本
-                          {plugin.backup_versions[0] ? ` (v${plugin.backup_versions[0]})` : ''}
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem onSelect={() => setResetTarget(plugin)}>
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          重置状态
-                        </DropdownMenuItem>
-                        <DropdownMenuItem danger onSelect={() => setUninstallTarget(plugin)}>
-                          <Trash2 className="h-3.5 w-3.5" />
-                          卸载插件
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                </div>
-
-                {/* 待授权 / 依赖缺失 / 已运行未启用内联提示条（无硬边框反套娃风格） */}
-                {(pendingGrant || hasMissingBins || isBusinessDisabled) && (
-                  <div className="relative z-10 space-y-1.5">
-                    {isBusinessDisabled && (
-                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-xs text-[var(--status-warn)] pointer-events-none">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">需进入配置开启启用开关，功能方可生效</span>
-                      </div>
-                    )}
-                    {pendingGrant && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-xs text-[var(--status-warn)]">
-                        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                          <span className="truncate">
-                            待授权：{plugin.pending_permissions.length || plugin.permissions.length} 项权限未确认
-                          </span>
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="tonal"
-                          onClick={() => setGrantTarget(plugin)}
-                          className="shrink-0 h-6 px-2 text-[11px]"
-                        >
-                          去授权
-                        </Button>
-                      </div>
-                    )}
-                    {hasMissingBins && (
-                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 text-xs text-[var(--status-err)]">
-                        <Terminal className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">
-                          依赖缺失：<span className="font-mono">{plugin.missing_binaries.join(', ')}</span>
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* 简介与进入引导 */}
-                <div className="flex items-end justify-between gap-3">
-                  <p className="text-xs text-[var(--fg-secondary)] leading-[1.55] line-clamp-2 flex-1 min-w-0">
+                  {/* 中段：固定两行简介（或轻量化异常提示行，零彩色砖块叠罗汉） */}
+                  <p className="text-xs text-[var(--fg-secondary)] leading-[1.55] line-clamp-2 min-h-[2.325rem]">
                     {plugin.description || '点击进入插件面板与设置'}
                   </p>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {plugin.can_rollback && (
-                      <Badge tone="neutral" className="text-[11px]">
-                        可回滚
-                      </Badge>
-                    )}
-                    <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-text)] transition-colors">
-                      进入
-                      <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+
+                  {hasIssue && (
+                    <div className="relative z-10 space-y-1 text-[11px]">
+                      {hasMissingBins && (
+                        <div className="flex items-center gap-1.5 text-[var(--status-err)]">
+                          <Terminal className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">
+                            依赖缺失：<span className="font-mono">{plugin.missing_binaries.join(', ')}</span>
+                          </span>
+                        </div>
+                      )}
+                      {pendingGrant && (
+                        <div className="flex items-center justify-between gap-2 text-[var(--status-warn)]">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">
+                              待授权：{plugin.pending_permissions.length || plugin.permissions.length} 项权限未确认
+                            </span>
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="tonal"
+                            onClick={() => setGrantTarget(plugin)}
+                            className="shrink-0 h-5.5 px-2 text-[11px]"
+                          >
+                            去授权
+                          </Button>
+                        </div>
+                      )}
+                      {isBusinessDisabled && !pendingGrant && !hasMissingBins && (
+                        <div className="flex items-center gap-1.5 text-[var(--status-warn)] pointer-events-none">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">需进入配置开启启用开关，功能方可生效</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* 底段：发丝分隔统一状态栏，保证所有卡片底线齐平 */}
+                <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                      <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
+                      <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
                     </span>
+                    <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
                   </div>
+                  <ArrowRight
+                    className="h-3.5 w-3.5 text-[var(--fg-muted)] opacity-45 group-hover:opacity-100 group-hover:text-[var(--accent-text)] group-hover:translate-x-0.5 transition-all shrink-0"
+                    aria-hidden="true"
+                  />
                 </div>
               </div>
             )
           })}
-        </ProgressiveGrid>
+        </div>
       )}
 
       {/* 插件源与安装抽屉 */}

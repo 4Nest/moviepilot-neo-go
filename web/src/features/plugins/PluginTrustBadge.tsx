@@ -6,14 +6,16 @@ const TRUST_META: Record<
   PluginTrustLevel,
   {
     label: string
-    tone: 'ok' | 'info' | 'warn' | 'err'
+    tone: 'neutral' | 'ok' | 'info' | 'warn' | 'err'
+    iconClass?: string
     Icon: typeof ShieldCheck
     title: string
   }
 > = {
   official: {
     label: '官方',
-    tone: 'ok',
+    tone: 'neutral',
+    iconClass: 'text-[var(--status-ok)]',
     Icon: ShieldCheck,
     title: '官方签名源（内置 ed25519 公钥验证），同源 Shadow DOM 运行',
   },
@@ -48,7 +50,7 @@ export function PluginTrustBadge({
 
   return (
     <Badge tone={tone} title={meta.title} className={cn('shrink-0', className)}>
-      <Icon className="h-3 w-3 shrink-0" />
+      <Icon className={cn('h-3 w-3 shrink-0', meta.iconClass)} />
       <span>{meta.label}</span>
       {level === 'verified' && author && (
         <span className="opacity-80 font-normal max-w-[96px] truncate">· {author}</span>

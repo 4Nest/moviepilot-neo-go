@@ -369,122 +369,129 @@ export function PluginRegistryDrawer({
                   />
                 </Well>
               ) : (
-                <div className="space-y-2.5">
-                  {filteredCatalog.map(entry => (
-                    <Well key={`${entry.registry_id}:${entry.id}:${entry.version}`} padding="sm" className="space-y-2.5">
-                      <div className="flex items-start justify-between gap-2.5">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
-                              {entry.name}
-                            </span>
-                            {entry.version && (
-                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
-                                v{entry.version}
+                <div className="divide-y divide-[var(--mp-hairline)] border-t border-[var(--mp-hairline)]">
+                  {filteredCatalog.map(entry => {
+                    const hasExtraBadges =
+                      entry.versionRelation === 'upgrade' ||
+                      entry.versionRelation === 'switch' ||
+                      entry.versionRelation === 'same' ||
+                      entry.fetched_via_proxy ||
+                      !entry.platform_supported ||
+                      !entry.compatible
+                    return (
+                      <div
+                        key={`${entry.registry_id}:${entry.id}:${entry.version}`}
+                        className="py-3 space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
+                                {entry.name}
                               </span>
-                            )}
-                            <PluginTrustBadge level={entry.trust_level} author={entry.publisher || entry.author} />
+                              {entry.version && (
+                                <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                                  v{entry.version}
+                                </span>
+                              )}
+                              <PluginTrustBadge level={entry.trust_level} author={entry.publisher || entry.author} />
+                              {entry.versionRelation === 'same' && (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--status-ok)]">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  已安装
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--fg-muted)]">
+                              {entry.author && <span>{entry.author}</span>}
+                              {registries.length > 1 && entry.registry_name && (
+                                <>
+                                  {entry.author && <span>·</span>}
+                                  <span>{entry.registry_name}</span>
+                                </>
+                              )}
+                              {entry.sourceLink && (
+                                <>
+                                  {(entry.author || registries.length > 1) && <span>·</span>}
+                                  <a
+                                    href={entry.sourceLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-0.5 text-[var(--accent-text)] hover:underline"
+                                    title={`核验来源：${entry.sourceLink}`}
+                                  >
+                                    <span>核验来源</span>
+                                    <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                                  </a>
+                                </>
+                              )}
+                            </div>
                           </div>
-                          <div className="mt-1 flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--fg-muted)]">
-                            <span className="font-mono">{entry.id}</span>
-                            <span>·</span>
-                            <span>源：{entry.registry_name}</span>
-                            {entry.author && (
-                              <>
-                                <span>·</span>
-                                <span>{entry.author}</span>
-                              </>
-                            )}
-                            {entry.sourceLink && (
-                              <>
-                                <span>·</span>
-                                <a
-                                  href={entry.sourceLink}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-0.5 text-[var(--accent-text)] hover:underline"
-                                  title={`核验来源：${entry.sourceLink}`}
-                                >
-                                  <span>核验来源</span>
-                                  <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-                                </a>
-                              </>
+
+                          <div className="shrink-0 pt-0.5">
+                            {!entry.compatible || !entry.platform_supported ? (
+                              <Button size="xs" variant="secondary" disabled>
+                                {!entry.platform_supported ? '架构不符' : '不兼容'}
+                              </Button>
+                            ) : entry.versionRelation === 'upgrade' ? (
+                              <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
+                                <ArrowUpCircle className="h-3.5 w-3.5" />
+                                升级
+                              </Button>
+                            ) : entry.versionRelation === 'switch' ? (
+                              <Button size="xs" variant="secondary" onClick={() => openCatalogInstall(entry)}>
+                                <ArrowLeftRight className="h-3.5 w-3.5" />
+                                切换版本
+                              </Button>
+                            ) : entry.installed ? (
+                              <Button size="xs" variant="outline" onClick={() => openCatalogInstall(entry)}>
+                                重装
+                              </Button>
+                            ) : (
+                              <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
+                                <Download className="h-3.5 w-3.5" />
+                                安装
+                              </Button>
                             )}
                           </div>
                         </div>
 
-                        <div className="shrink-0">
-                          {!entry.compatible || !entry.platform_supported ? (
-                            <Button size="xs" variant="secondary" disabled>
-                              {!entry.platform_supported ? '架构不符' : '不兼容'}
-                            </Button>
-                          ) : entry.versionRelation === 'upgrade' ? (
-                            <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
-                              <ArrowUpCircle className="h-3.5 w-3.5" />
-                              升级
-                            </Button>
-                          ) : entry.versionRelation === 'switch' ? (
-                            <Button size="xs" variant="secondary" onClick={() => openCatalogInstall(entry)}>
-                              <ArrowLeftRight className="h-3.5 w-3.5" />
-                              切换版本
-                            </Button>
-                          ) : entry.installed ? (
-                            <Button size="xs" variant="outline" onClick={() => openCatalogInstall(entry)}>
-                              重装
-                            </Button>
-                          ) : (
-                            <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
-                              <Download className="h-3.5 w-3.5" />
-                              安装
-                            </Button>
-                          )}
-                        </div>
-                      </div>
+                        {entry.description && (
+                          <p className="text-xs text-[var(--fg-secondary)] leading-relaxed line-clamp-2">
+                            {entry.description}
+                          </p>
+                        )}
 
-                      {entry.description && (
-                        <p className="text-xs text-[var(--fg-secondary)] leading-relaxed line-clamp-2">
-                          {entry.description}
-                        </p>
-                      )}
+                        {hasExtraBadges && entry.versionRelation !== 'same' && (
+                          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                            {entry.versionRelation === 'upgrade' && entry.installed_version && (
+                              <Badge tone="accent">
+                                可升级 v{entry.installed_version} → v{entry.version}
+                              </Badge>
+                            )}
+                            {entry.versionRelation === 'switch' && entry.installed_version && (
+                              <Badge tone="warn">
+                                已装 v{entry.installed_version} · 目标 v{entry.version}
+                              </Badge>
+                            )}
+                            {entry.fetched_via_proxy && <Badge tone="warn">经代理获取</Badge>}
+                            {!entry.platform_supported && (
+                              <Badge tone="err">不支持当前平台</Badge>
+                            )}
+                            {!entry.compatible && (
+                              <Badge tone="err" title={entry.compat_reason}>
+                                不兼容{entry.min_core_version ? ` (需 ≥${entry.min_core_version})` : ''}
+                              </Badge>
+                            )}
+                          </div>
+                        )}
 
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {entry.versionRelation === 'upgrade' && entry.installed_version && (
-                          <Badge tone="accent">
-                            可升级 v{entry.installed_version} → v{entry.version}
-                          </Badge>
-                        )}
-                        {entry.versionRelation === 'switch' && entry.installed_version && (
-                          <Badge tone="warn">
-                            已装 v{entry.installed_version} · 目标 v{entry.version}
-                          </Badge>
-                        )}
-                        {entry.versionRelation === 'same' && (
-                          <Badge tone="ok">
-                            <CheckCircle2 className="h-3 w-3" />
-                            已安装
-                          </Badge>
-                        )}
-                        {entry.fetched_via_proxy && <Badge tone="warn">经代理获取</Badge>}
-                        {!entry.platform_supported && (
-                          <Badge tone="err">不支持当前平台</Badge>
-                        )}
-                        {!entry.compatible && (
-                          <Badge tone="err" title={entry.compat_reason}>
-                            不兼容{entry.min_core_version ? ` (需 ≥${entry.min_core_version})` : ''}
-                          </Badge>
-                        )}
-                        {entry.compatible && (entry.min_core_version || entry.max_core_version) && (
-                          <Badge tone="neutral">
-                            核心 {entry.min_core_version || '*'}~{entry.max_core_version || '*'}
-                          </Badge>
+                        {!entry.compatible && entry.compat_reason && (
+                          <p className="text-[11px] text-[var(--status-err)]">{entry.compat_reason}</p>
                         )}
                       </div>
-
-                      {!entry.compatible && entry.compat_reason && (
-                        <p className="text-[11px] text-[var(--status-err)]">{entry.compat_reason}</p>
-                      )}
-                    </Well>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>
