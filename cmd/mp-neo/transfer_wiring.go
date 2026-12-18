@@ -1540,7 +1540,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				targetSubID = matchedLeases[0].Key.SubscribeID
 			}
 			if targetSubID > 0 {
-				leaseSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, targetSubID)
+				if lr, ok := any(deps.SubscribeRepo).(interface {
+					GetSubscribeLite(context.Context, int64) (*chain.SubscribeRecord, error)
+				}); ok {
+					leaseSub, _ = lr.GetSubscribeLite(ctx, targetSubID)
+				} else {
+					leaseSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, targetSubID)
+				}
 			}
 		}
 
@@ -2116,7 +2122,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			// 注意：严禁将旧历史 ID 写入 ReplaceLogIDs（同源风控失败行在成功写入时已由 InsertTransferHistory 按 src 自动清理，避免并发 ROWID 复用误删）。
 			targetSub := leaseSub
 			if targetSub == nil && subID > 0 && deps.SubscribeRepo != nil {
-				targetSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, subID)
+				if lr, ok := any(deps.SubscribeRepo).(interface {
+					GetSubscribeLite(context.Context, int64) (*chain.SubscribeRecord, error)
+				}); ok {
+					targetSub, _ = lr.GetSubscribeLite(ctx, subID)
+				} else {
+					targetSub, _ = deps.SubscribeRepo.GetSubscribe(ctx, subID)
+				}
 			}
 			if subID == 0 && targetSub != nil {
 				subID = targetSub.ID

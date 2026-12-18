@@ -151,7 +151,16 @@ export function getTorrentTeam(meta?: ParsedMetaInfo | null): string {
   return safeTrim(meta?.resource_team) || safeTrim(meta?.release_group)
 }
 
-export function getDimensionValues(key: TorrentFilterDimension, ctx: SearchResultContext): string[] {
+interface PrecomputedTorrentMeta {
+  dims: Record<TorrentFilterDimension, string[]>
+  pubTimestamp: number
+}
+
+const precomputedMetaCache = new WeakMap<SearchResultContext, PrecomputedTorrentMeta>()
+const siteNameCollator = new Intl.Collator(undefined)
+const EMPTY_MORE_ITEMS: SearchResultContext[] = []
+
+function computeDimensionValuesUncached(key: TorrentFilterDimension, ctx: SearchResultContext): string[] {
   switch (key) {
     case 'site': {
       const v = safeTrim(ctx.torrent_info?.site_name)
@@ -186,9 +195,35 @@ export function getDimensionValues(key: TorrentFilterDimension, ctx: SearchResul
   }
 }
 
-function matchesDimension(selected: string[], values: string[]): boolean {
-  if (selected.length === 0) return true
-  return values.some(v => selected.includes(v))
+function getPrecomputedMeta(ctx: SearchResultContext): PrecomputedTorrentMeta {
+  const cached = precomputedMetaCache.get(ctx)
+  if (cached) return cached
+  const meta: PrecomputedTorrentMeta = {
+    dims: {
+      site: computeDimensionValuesUncached('site', ctx),
+      season: computeDimensionValuesUncached('season', ctx),
+      freeState: computeDimensionValuesUncached('freeState', ctx),
+      videoCode: computeDimensionValuesUncached('videoCode', ctx),
+      edition: computeDimensionValuesUncached('edition', ctx),
+      resolution: computeDimensionValuesUncached('resolution', ctx),
+      releaseGroup: computeDimensionValuesUncached('releaseGroup', ctx),
+      subtitle: computeDimensionValuesUncached('subtitle', ctx),
+    },
+    pubTimestamp: toSafeTimestamp(ctx.torrent_info?.pubdate),
+  }
+  precomputedMetaCache.set(ctx, meta)
+  return meta
+}
+
+export function getDimensionValues(key: TorrentFilterDimension, ctx: SearchResultContext): string[] {
+  return getPrecomputedMeta(ctx).dims[key]
+}
+
+function matchesDimensionSet(selected: Set<string>, values: string[]): boolean {
+  for (let i = 0; i < values.length; i++) {
+    if (selected.has(values[i])) return true
+  }
+  return false
 }
 
 export function matchesTorrentFilters(
@@ -196,11 +231,20 @@ export function matchesTorrentFilters(
   filterForm: TorrentFilterForm,
   excludeKey?: TorrentFilterDimension,
 ): boolean {
+  const dims = getPrecomputedMeta(ctx).dims
   for (const dim of TORRENT_FILTER_DIMENSIONS) {
     if (dim === excludeKey) continue
-    if (!matchesDimension(filterForm[dim] || [], getDimensionValues(dim, ctx))) {
-      return false
+    const selected = filterForm[dim]
+    if (!selected || selected.length === 0) continue
+    const values = dims[dim]
+    let hit = false
+    for (let i = 0; i < values.length; i++) {
+      if (selected.includes(values[i])) {
+        hit = true
+        break
+      }
     }
+    if (!hit) return false
   }
   return true
 }
@@ -246,37 +290,85 @@ export function sortSeasonFilterOptions(options: string[]): string[] {
 }
 
 /**
- * 8 维级联收敛：每个维度的可选项收敛于其余 7 维已选条件，自身维度不限制自身，且已选值始终保留。
+ * 8 维级联收敛：单遍 O(8N) 扫描，按每条种子违背已选维度数（0 -> 贡献全部维度，1 -> 仅贡献该违背维度，>=2 -> 跳过）
+ * 精确收敛其余 7 维条件，且已选值始终保留。
  */
 export function computeCascadingFilterOptions(
   items: SearchResultContext[],
   filterForm: TorrentFilterForm,
 ): TorrentFilterForm {
-  const result: TorrentFilterForm = {
-    site: [],
-    season: [],
-    freeState: [],
-    videoCode: [],
-    edition: [],
-    resolution: [],
-    releaseGroup: [],
-    subtitle: [],
+  const optionSets: Record<TorrentFilterDimension, Set<string>> = {
+    site: new Set<string>(),
+    season: new Set<string>(),
+    freeState: new Set<string>(),
+    videoCode: new Set<string>(),
+    edition: new Set<string>(),
+    resolution: new Set<string>(),
+    releaseGroup: new Set<string>(),
+    subtitle: new Set<string>(),
   }
 
+  const activeDims: Array<{ dim: TorrentFilterDimension; set: Set<string> }> = []
   for (const dim of TORRENT_FILTER_DIMENSIONS) {
-    const set = new Set<string>()
-    for (const item of items) {
-      if (!matchesTorrentFilters(item, filterForm, dim)) continue
-      for (const val of getDimensionValues(dim, item)) set.add(val)
+    const sel = filterForm[dim]
+    if (sel && sel.length > 0) {
+      activeDims.push({ dim, set: new Set<string>(sel) })
     }
-    for (const sel of filterForm[dim] || []) {
-      set.add(sel)
-    }
-    const list = Array.from(set)
-    result[dim] = dim === 'season' ? sortSeasonFilterOptions(list) : list
   }
 
-  return result
+  const activeCount = activeDims.length
+  for (let i = 0; i < items.length; i++) {
+    const dims = getPrecomputedMeta(items[i]).dims
+    if (activeCount === 0) {
+      for (const dim of TORRENT_FILTER_DIMENSIONS) {
+        const vals = dims[dim]
+        const target = optionSets[dim]
+        for (let k = 0; k < vals.length; k++) target.add(vals[k])
+      }
+      continue
+    }
+
+    let failedCount = 0
+    let soleFailedDim: TorrentFilterDimension | null = null
+    for (let a = 0; a < activeCount; a++) {
+      const { dim, set } = activeDims[a]
+      if (!matchesDimensionSet(set, dims[dim])) {
+        failedCount++
+        if (failedCount > 1) break
+        soleFailedDim = dim
+      }
+    }
+
+    if (failedCount === 0) {
+      for (const dim of TORRENT_FILTER_DIMENSIONS) {
+        const vals = dims[dim]
+        const target = optionSets[dim]
+        for (let k = 0; k < vals.length; k++) target.add(vals[k])
+      }
+    } else if (failedCount === 1 && soleFailedDim) {
+      const vals = dims[soleFailedDim]
+      const target = optionSets[soleFailedDim]
+      for (let k = 0; k < vals.length; k++) target.add(vals[k])
+    }
+  }
+
+  // 扫描完 items 后再补入尚未出现的已选值，既保证已选条件始终可取消，又避免点击胶囊时已选项突然跳到首位
+  for (let a = 0; a < activeCount; a++) {
+    const { dim, set } = activeDims[a]
+    const target = optionSets[dim]
+    for (const v of set) target.add(v)
+  }
+
+  return {
+    site: Array.from(optionSets.site),
+    season: sortSeasonFilterOptions(Array.from(optionSets.season)),
+    freeState: Array.from(optionSets.freeState),
+    videoCode: Array.from(optionSets.videoCode),
+    edition: Array.from(optionSets.edition),
+    resolution: Array.from(optionSets.resolution),
+    releaseGroup: Array.from(optionSets.releaseGroup),
+    subtitle: Array.from(optionSets.subtitle),
+  }
 }
 
 function toSafeTimestamp(value?: string): number {
@@ -301,7 +393,7 @@ export function compareTorrentContexts(
   let cmp = 0
   switch (sortField) {
     case 'site':
-      cmp = (infoA?.site_name || '').localeCompare(infoB?.site_name || '')
+      cmp = siteNameCollator.compare(infoA?.site_name || '', infoB?.site_name || '')
       break
     case 'size':
       cmp = (infoA?.size || 0) - (infoB?.size || 0)
@@ -310,7 +402,7 @@ export function compareTorrentContexts(
       cmp = (infoA?.seeders || 0) - (infoB?.seeders || 0)
       break
     case 'publishTime':
-      cmp = toSafeTimestamp(infoA?.pubdate) - toSafeTimestamp(infoB?.pubdate)
+      cmp = getPrecomputedMeta(a).pubTimestamp - getPrecomputedMeta(b).pubTimestamp
       break
     case 'default':
     default: {
@@ -367,6 +459,6 @@ export function groupTorrentsForCards(sortedItems: SearchResultContext[]): Group
   return Array.from(groupMap.entries()).map(([key, list]) => ({
     key,
     primary: list[0],
-    more: list.slice(1),
+    more: list.length > 1 ? list.slice(1) : EMPTY_MORE_ITEMS,
   }))
 }

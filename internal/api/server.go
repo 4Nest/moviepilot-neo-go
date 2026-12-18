@@ -319,6 +319,9 @@ func (s *Server) ClearRuntimeCaches() int {
 	removed += s.clearLastSearch()
 	removed += s.invalidateDashboardStatCache()
 	removed += clearImageProxyMemCache()
+	if s.deps.SubscribeRepo != nil {
+		s.deps.SubscribeRepo.ClearCompactDecisionCache()
+	}
 	if s.deps.CacheRegistry != nil {
 		removed += s.deps.CacheRegistry.ClearAll()
 	}

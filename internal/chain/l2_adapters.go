@@ -204,7 +204,14 @@ func (a *MetadataAggregatorAdapter) getMediaDetail(ctx context.Context, source s
 	if a.agg == nil {
 		return nil, nil
 	}
-	q := metadata.ScrapeQuery{MediaType: mtype, IncludeCalendar: true, ForceRefresh: forceRefresh}
+	// GetMediaDetail/RefreshMediaDetail 仅返回 MediaInfo（丢弃 Calendar），启用 Lightweight 且关闭日历拉取，
+	// 避免每次订阅搜索/别名补全触发额外 /tv/{id}/season/1 请求、拉回巨型演职员/图片 JSON 并将缓存 TTL 折半为 3h。
+	q := metadata.ScrapeQuery{
+		MediaType:       mtype,
+		Lightweight:     true,
+		IncludeCalendar: false,
+		ForceRefresh:    forceRefresh,
+	}
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case metadata.SourceTMDB, "themoviedb", "tmdb_id":
 		q.TMDBID, _ = strconv.Atoi(mediaID)

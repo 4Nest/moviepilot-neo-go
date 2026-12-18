@@ -697,7 +697,7 @@ func (r *BundleRegistry) getOrBuildCatalogIndex() *catalogLookupIndex {
 	return built
 }
 
-func pickCatalogByURLHost(idx *catalogLookupIndex, host string) (SiteDefinition, bool) {
+func pickCatalogByURLHostRef(idx *catalogLookupIndex, host string) (SiteDefinition, bool) {
 	keys := idx.byURLHost[host]
 	if len(keys) == 0 {
 		return SiteDefinition{}, false
@@ -705,26 +705,23 @@ func pickCatalogByURLHost(idx *catalogLookupIndex, host string) (SiteDefinition,
 	// 优先命中与 URL 主机名完全一致或为其后缀的规范站点键（如 xp.m-team.io -> m-team.io，hdsky.my -> hdsky.my）
 	for _, k := range keys {
 		if k == host {
-			return cloneSiteDef(idx.byDomain[k]), true
+			return idx.byDomain[k], true
 		}
 	}
 	for _, k := range keys {
 		if strings.HasSuffix(host, "."+k) {
-			return cloneSiteDef(idx.byDomain[k]), true
+			return idx.byDomain[k], true
 		}
 	}
 	for _, k := range keys {
 		if strings.TrimSpace(idx.byDomain[k].AliasOf) == "" {
-			return cloneSiteDef(idx.byDomain[k]), true
+			return idx.byDomain[k], true
 		}
 	}
-	return cloneSiteDef(idx.byDomain[keys[0]]), true
+	return idx.byDomain[keys[0]], true
 }
 
-// MatchCatalogSite 根据域名或主机名在内置与热更站点目录中匹配对应站点定义（支持子域与站点 URL 主机名映射）。
-// 匹配优先级：1) 目录键精确匹配（如 u2.dmhy.org）；2) 站点 URL 主机名精确匹配（如 pt.0ff.cc -> 0ff.cc）；
-// 3) 父域名回退匹配（如 share.dmhy.org -> dmhy.org）。
-func (r *BundleRegistry) MatchCatalogSite(rawDomain string) (SiteDefinition, bool) {
+func (r *BundleRegistry) matchCatalogSiteNoClone(rawDomain string) (SiteDefinition, bool) {
 	if r == nil {
 		return SiteDefinition{}, false
 	}
@@ -734,20 +731,38 @@ func (r *BundleRegistry) MatchCatalogSite(rawDomain string) (SiteDefinition, boo
 	}
 	idx := r.getOrBuildCatalogIndex()
 	if def, ok := idx.byDomain[norm]; ok {
-		return cloneSiteDef(def), true
+		return def, true
 	}
-	if def, ok := pickCatalogByURLHost(idx, norm); ok {
+	if def, ok := pickCatalogByURLHostRef(idx, norm); ok {
 		return def, true
 	}
 	for _, parent := range parentDomains(norm) {
 		if def, ok := idx.byDomain[parent]; ok {
-			return cloneSiteDef(def), true
+			return def, true
 		}
-		if def, ok := pickCatalogByURLHost(idx, parent); ok {
+		if def, ok := pickCatalogByURLHostRef(idx, parent); ok {
 			return def, true
 		}
 	}
 	return SiteDefinition{}, false
+}
+
+// IsCatalogSitePublic 零拷贝只读判断给定域名或 URL 在站点目录中是否为公开站，
+// 避免高频 ListActiveSites / ResolveActiveSites 为了读取单个布尔字段执行全量 SiteDefinition JSON 编解码。
+func (r *BundleRegistry) IsCatalogSitePublic(rawDomain string) bool {
+	def, ok := r.matchCatalogSiteNoClone(rawDomain)
+	return ok && def.Public
+}
+
+// MatchCatalogSite 根据域名或主机名在内置与热更站点目录中匹配对应站点定义（支持子域与站点 URL 主机名映射）。
+// 匹配优先级：1) 目录键精确匹配（如 u2.dmhy.org）；2) 站点 URL 主机名精确匹配（如 pt.0ff.cc -> 0ff.cc）；
+// 3) 父域名回退匹配（如 share.dmhy.org -> dmhy.org）。
+func (r *BundleRegistry) MatchCatalogSite(rawDomain string) (SiteDefinition, bool) {
+	def, ok := r.matchCatalogSiteNoClone(rawDomain)
+	if !ok {
+		return SiteDefinition{}, false
+	}
+	return cloneSiteDef(def), true
 }
 
 // CatalogAliasDomains 返回与指定域名归属同一站点组的全部规范目录域与 URL 主机名（含自身、新旧别名域等）。

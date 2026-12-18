@@ -1289,6 +1289,9 @@ func (a *pluginSubscribeAdapter) RemoveSubscribes(ctx context.Context, ids []int
 			res.FailedIDs[id] = err.Error()
 			continue
 		}
+		if a.repo != nil {
+			a.repo.InvalidateCompactDecisionCache(id)
+		}
 		res.DeletedIDs = append(res.DeletedIDs, id)
 	}
 	return res, nil
@@ -1361,6 +1364,9 @@ func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, usern
 	var ids []int64
 	for _, it := range items {
 		if err := a.db.DeleteSubscribeByID(ctx, it.ID); err == nil {
+			if a.repo != nil {
+				a.repo.InvalidateCompactDecisionCache(it.ID)
+			}
 			ids = append(ids, it.ID)
 		}
 	}
@@ -2377,7 +2383,11 @@ func (a *mcpSubscribeAdapter) Update(ctx context.Context, id int64, safePatch ma
 }
 
 func (a *mcpSubscribeAdapter) Delete(ctx context.Context, id int64) error {
-	return a.deps.DB.DeleteSubscribeByID(ctx, id)
+	err := a.deps.DB.DeleteSubscribeByID(ctx, id)
+	if err == nil && a.deps.SubscribeRepo != nil {
+		a.deps.SubscribeRepo.InvalidateCompactDecisionCache(id)
+	}
+	return err
 }
 
 func (a *mcpSubscribeAdapter) TriggerSearch(ctx context.Context, id *int64, forceSearch bool) error {

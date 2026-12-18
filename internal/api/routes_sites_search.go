@@ -1877,9 +1877,7 @@ func (s *Server) buildSearchParams(r *http.Request, mediaID string) chain.Search
 	if len(siteIDs) == 0 && !strings.EqualFold(rawSites, "all") {
 		if defSites := s.loadDefaultIndexerSiteIDs(ctx); len(defSites) > 0 {
 			// 仅当默认索引站点中至少有 1 个当前可用站点时才应用，避免启动瞬态认证未完成导致返回空列表
-			if s.deps.SiteChain == nil {
-				siteIDs = defSites
-			} else if resolved, rerr := s.deps.SiteChain.ResolveActiveSites(ctx, defSites); rerr == nil && len(resolved) > 0 {
+			if s.deps.SiteChain == nil || s.deps.SiteChain.HasAnyActiveSite(ctx, defSites) {
 				siteIDs = defSites
 			}
 		}

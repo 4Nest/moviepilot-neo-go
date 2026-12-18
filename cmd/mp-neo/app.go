@@ -231,11 +231,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	siteSentinel := indexer.NewSiteHealthSentinel(bus)
 	siteSentinel.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	siteStatFlush := newSiteStatFlusher(database, 3*time.Second)
 	siteSentinel.SetPersistHook(func(dom string, ok bool, errMsg string) {
-		pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = database.RecordSiteStatistic(pCtx, dom, ok, 0, errMsg)
+		siteStatFlush.Record(dom, ok, errMsg)
 	})
+	siteSentinel.SetResetHook(siteStatFlush.Discard)
 	spiderReg := indexer.NewSpiderRegistry(nil, nil)
 	userDataEng := indexer.NewUserDataEngine(nil)
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
@@ -825,6 +825,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		tgPollCtrl   *telegramPollingController
 	)
 	onMediaServerSynced := func() {
+		libraryChecker.InvalidatePresenceCache()
 		if srv := apiServerRef.Load(); srv != nil {
 			srv.InvalidateDashboardStatCache()
 		}
@@ -1010,8 +1011,25 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	if bus != nil {
 		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventMediaServerRefresh, func(_ context.Context, _ domain.Event) {
+			libraryChecker.InvalidatePresenceCache()
 			// 入库高峰期合并全库快照拉取：至少防抖 5s 且距上次全库同步完成至少间隔 60s，避免连续多集入库反复全量拖垮媒体服
 			msSnapshotSyncer.TriggerAsyncThrottled(5*time.Second, 60*time.Second)
+		}))
+		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventTransferComplete, func(_ context.Context, _ domain.Event) {
+			libraryChecker.InvalidatePresenceCache()
+		}))
+		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventCloudUploaded, func(_ context.Context, _ domain.Event) {
+			libraryChecker.InvalidatePresenceCache()
+		}))
+		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventConfigUpdated, func(_ context.Context, ev domain.Event) {
+			if m, ok := ev.Payload.(map[string]any); ok {
+				if key, _ := m["key"].(string); key == "MediaServers" {
+					libraryChecker.InvalidatePresenceCache()
+				}
+			}
+		}))
+		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventSubscribeComplete, func(_ context.Context, _ domain.Event) {
+			apiServer.InvalidateSubscribeCalendarCache()
 		}))
 	}
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
@@ -1042,8 +1060,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		msSnapshotSyncer,
 		tgPollCtrl,
 	))
+	// 置于事件解绑之后关闭，确保停机阶段不再涌入新统计并完成最后一次刷盘（早于 DB TruncateAndClose）
+	eventUnsubs = append(eventUnsubs, siteStatFlush.Close)
 
 	msSnapshotSyncer.SetOnSynced(func() {
+		libraryChecker.InvalidatePresenceCache()
 		apiServer.InvalidateDashboardStatCache()
 	})
 
@@ -2088,7 +2109,7 @@ func loadRssSiteIDsFromDB(ctx context.Context, database *db.DB, siteChain *chain
 		return nil, true
 	}
 	if siteChain != nil {
-		if resolved, rerr := siteChain.ResolveActiveSites(ctx, ids); rerr == nil && len(resolved) > 0 {
+		if siteChain.HasAnyActiveSite(ctx, ids) {
 			return ids, true
 		}
 		return nil, true
@@ -2109,7 +2130,7 @@ func loadIndexerSiteIDsFromDB(ctx context.Context, database *db.DB, siteChain *c
 		return nil
 	}
 	if siteChain != nil {
-		if resolved, rerr := siteChain.ResolveActiveSites(ctx, ids); rerr == nil && len(resolved) > 0 {
+		if siteChain.HasAnyActiveSite(ctx, ids) {
 			return ids
 		}
 		return nil
@@ -5533,4 +5554,151 @@ func (s *mediaServerSnapshotSyncer) Close() {
 	s.stopFn()
 	s.mu.Unlock()
 	s.wg.Wait()
+}
+
+// siteStatFlusher 在内存中聚合站点成功/失败统计增量并按短周期单事务批量刷盘，
+// 避免并发搜索与批量补搜在 SQLite 单写连接上触发高频同步写锁竞争。
+type siteStatFlusher struct {
+	database *db.DB
+	interval time.Duration
+
+	flushMu  sync.Mutex // 严格在 mu 之外获取，串行化刷盘与 Discard 防止旧批回写覆盖手动重置
+	mu       sync.Mutex
+	pending  map[string]*db.SiteStatisticDelta
+	timer    *time.Timer
+	timerGen uint64
+	closed   bool
+	wg       sync.WaitGroup
+}
+
+func newSiteStatFlusher(database *db.DB, interval time.Duration) *siteStatFlusher {
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	return &siteStatFlusher{
+		database: database,
+		interval: interval,
+		pending:  make(map[string]*db.SiteStatisticDelta),
+	}
+}
+
+func (f *siteStatFlusher) Record(dom string, ok bool, errMsg string) {
+	if f == nil || f.database == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(dom))
+	if norm == "" {
+		return
+	}
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	ent := f.pending[norm]
+	if ent == nil {
+		ent = &db.SiteStatisticDelta{Domain: norm}
+		f.pending[norm] = ent
+	}
+	if ok {
+		ent.SuccessDelta++
+		ent.LastOK = true
+		ent.LastErr = ""
+	} else {
+		ent.FailDelta++
+		ent.LastOK = false
+		if strings.TrimSpace(errMsg) != "" {
+			ent.LastErr = strings.TrimSpace(errMsg)
+		}
+	}
+	if f.timer == nil {
+		f.timerGen++
+		gen := f.timerGen
+		f.timer = time.AfterFunc(f.interval, func() {
+			f.fireTimer(gen)
+		})
+	}
+	f.mu.Unlock()
+}
+
+func (f *siteStatFlusher) fireTimer(gen uint64) {
+	f.mu.Lock()
+	if f.closed || gen != f.timerGen {
+		f.mu.Unlock()
+		return
+	}
+	f.timer = nil
+	f.wg.Add(1)
+	f.mu.Unlock()
+
+	defer f.wg.Done()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f.Flush(ctx)
+}
+
+// Discard 在手动解除熔断或站点测试成功后丢弃内存缓冲中尚未刷盘的旧统计增量，并等待在途刷盘结束，避免旧失败回写覆盖重置状态。
+func (f *siteStatFlusher) Discard(dom string) {
+	if f == nil {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(dom))
+	f.flushMu.Lock()
+	defer f.flushMu.Unlock()
+	f.mu.Lock()
+	if norm == "" {
+		clear(f.pending)
+	} else {
+		delete(f.pending, norm)
+	}
+	f.mu.Unlock()
+}
+
+func (f *siteStatFlusher) Flush(ctx context.Context) {
+	if f == nil || f.database == nil {
+		return
+	}
+	f.flushMu.Lock()
+	defer f.flushMu.Unlock()
+
+	f.mu.Lock()
+	if f.timer != nil {
+		f.timer.Stop()
+		f.timer = nil
+	}
+	f.timerGen++
+	if len(f.pending) == 0 {
+		f.mu.Unlock()
+		return
+	}
+	batch := make([]db.SiteStatisticDelta, 0, len(f.pending))
+	for _, d := range f.pending {
+		batch = append(batch, *d)
+	}
+	f.pending = make(map[string]*db.SiteStatisticDelta)
+	f.mu.Unlock()
+
+	_ = f.database.BatchRecordSiteStatistics(ctx, batch)
+}
+
+func (f *siteStatFlusher) Close() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
+	f.closed = true
+	f.timerGen++
+	if f.timer != nil {
+		f.timer.Stop()
+		f.timer = nil
+	}
+	f.mu.Unlock()
+	f.wg.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	f.Flush(ctx)
 }

@@ -100,12 +100,9 @@ func (r *DBSiteRepository) siteRowToRuntimeConfig(row db.SiteRow) indexer.Runtim
 	}
 	if !cfg.Public {
 		if reg := r.getRegistry(); reg != nil {
-			if def, ok := reg.MatchCatalogSite(firstNonEmptyStr(cfg.Domain, cfg.URL)); ok && def.Public {
+			if reg.IsCatalogSitePublic(firstNonEmptyStr(cfg.Domain, cfg.URL)) ||
+				(cfg.URL != "" && reg.IsCatalogSitePublic(cfg.URL)) {
 				cfg.Public = true
-			} else if cfg.URL != "" {
-				if def, ok := reg.MatchCatalogSite(cfg.URL); ok && def.Public {
-					cfg.Public = true
-				}
 			}
 		}
 	}
@@ -266,11 +263,164 @@ type DBSubscribeRepository struct {
 	pgHistBestVerFullResolved bool
 	pgHistBestVerFullIsText   bool
 	pgHistBestVerFullIsBool   bool
+
+	compactDecMu    sync.RWMutex
+	compactDecCache map[int64]*SubscribeDecisionHistory
+	compactDecGen   uint64
 }
 
 // NewDBSubscribeRepository 创建基于 internal/db 的订阅仓库适配器。
 func NewDBSubscribeRepository(database *db.DB) *DBSubscribeRepository {
-	return &DBSubscribeRepository{db: database}
+	return &DBSubscribeRepository{
+		db:              database,
+		compactDecCache: make(map[int64]*SubscribeDecisionHistory),
+	}
+}
+
+func compactDecisionFromFull(h *SubscribeDecisionHistory) *SubscribeDecisionHistory {
+	if h == nil {
+		return nil
+	}
+	cp := &SubscribeDecisionHistory{
+		HoldMode: h.HoldMode,
+	}
+	if len(h.Rounds) > 0 {
+		cp.Rounds = make([]DecisionRoundSummary, len(h.Rounds))
+		for i, r := range h.Rounds {
+			r.Candidates = nil
+			r.transientFailedFingerprints = nil
+			cp.Rounds[i] = r
+		}
+	}
+	return cp
+}
+
+func cloneCompactDecisionHistory(h *SubscribeDecisionHistory) *SubscribeDecisionHistory {
+	if h == nil {
+		return nil
+	}
+	cp := &SubscribeDecisionHistory{
+		HoldMode: h.HoldMode,
+	}
+	if len(h.Rounds) > 0 {
+		cp.Rounds = make([]DecisionRoundSummary, len(h.Rounds))
+		copy(cp.Rounds, h.Rounds)
+	}
+	return cp
+}
+
+func parseCompactDecisionSummaryJSON(raw string) *SubscribeDecisionHistory {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var compact compactDecisionHistoryStruct
+	if json.Unmarshal([]byte(trimmed), &compact) != nil {
+		return nil
+	}
+	hist := &SubscribeDecisionHistory{
+		HoldMode: compact.HoldMode,
+	}
+	if len(compact.Rounds) > 0 {
+		hist.Rounds = make([]DecisionRoundSummary, len(compact.Rounds))
+		for i, r := range compact.Rounds {
+			hist.Rounds[i] = DecisionRoundSummary{
+				RoundID:            r.RoundID,
+				Trigger:            r.Trigger,
+				Timestamp:          r.Timestamp,
+				TotalFound:         r.TotalFound,
+				SelectedCount:      r.SelectedCount,
+				RejectedL1Count:    r.RejectedL1Count,
+				RejectedBlacklist:  r.RejectedBlacklist,
+				CoveredInFlight:    r.CoveredInFlight,
+				CoveredExisting:    r.CoveredExisting,
+				DeltaInsufficient:  r.DeltaInsufficient,
+				FoldedBySeasonPack: r.FoldedBySeasonPack,
+				SeasonPackUsed:     r.SeasonPackUsed,
+				SkipReason:         r.SkipReason,
+			}
+		}
+	}
+	return hist
+}
+
+func (r *DBSubscribeRepository) setCompactDecisionCache(id int64, h *SubscribeDecisionHistory) {
+	if r == nil || id <= 0 {
+		return
+	}
+	compact := compactDecisionFromFull(h)
+	r.compactDecMu.Lock()
+	r.compactDecGen++
+	if r.compactDecCache == nil {
+		r.compactDecCache = make(map[int64]*SubscribeDecisionHistory)
+	}
+	r.compactDecCache[id] = compact
+	r.compactDecMu.Unlock()
+}
+
+func (r *DBSubscribeRepository) deleteCompactDecisionCache(id int64) {
+	if r == nil || id <= 0 {
+		return
+	}
+	r.compactDecMu.Lock()
+	r.compactDecGen++
+	delete(r.compactDecCache, id)
+	r.compactDecMu.Unlock()
+}
+
+// InvalidateCompactDecisionCache 在绕过 Repository 直接删除订阅时主动失效紧凑决策摘要缓存。
+func (r *DBSubscribeRepository) InvalidateCompactDecisionCache(id int64) {
+	r.deleteCompactDecisionCache(id)
+}
+
+// ClearCompactDecisionCache 清空全部紧凑决策摘要缓存（供全局缓存清理调用）。
+func (r *DBSubscribeRepository) ClearCompactDecisionCache() {
+	if r == nil {
+		return
+	}
+	r.compactDecMu.Lock()
+	r.compactDecGen++
+	clear(r.compactDecCache)
+	r.compactDecMu.Unlock()
+}
+
+// GetSubscribeCompactDecision 优先命中内存紧凑决策摘要缓存，未命中时仅按单行读取并解析 decision_summary 列。
+func (r *DBSubscribeRepository) GetSubscribeCompactDecision(ctx context.Context, id int64) (*SubscribeDecisionHistory, error) {
+	if r == nil || r.db == nil || id <= 0 {
+		return nil, nil
+	}
+	r.compactDecMu.RLock()
+	if cached, ok := r.compactDecCache[id]; ok {
+		cp := cloneCompactDecisionHistory(cached)
+		r.compactDecMu.RUnlock()
+		return cp, nil
+	}
+	snapGen := r.compactDecGen
+	r.compactDecMu.RUnlock()
+
+	var decSumRaw sql.NullString
+	err := r.db.QueryRow(ctx, `SELECT decision_summary FROM subscribe WHERE id = ? LIMIT 1`, id).Scan(&decSumRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var h *SubscribeDecisionHistory
+	if decSumRaw.Valid {
+		h = parseCompactDecisionSummaryJSON(decSumRaw.String)
+	}
+	r.compactDecMu.Lock()
+	if r.compactDecGen == snapGen {
+		if r.compactDecCache == nil {
+			r.compactDecCache = make(map[int64]*SubscribeDecisionHistory)
+		}
+		if _, exists := r.compactDecCache[id]; !exists {
+			r.compactDecCache[id] = h
+		}
+	}
+	r.compactDecMu.Unlock()
+	return cloneCompactDecisionHistory(h), nil
 }
 
 const subscribeSelectCols = `
@@ -581,6 +731,39 @@ func (r *DBSubscribeRepository) GetSubscribeLite(ctx context.Context, id int64) 
 	return rec, err
 }
 
+// GetSubscribesLiteByIDs 按 ID 集合批量轻量查询订阅记录（省略 decision_summary），消除批量操作 N+1 全量读。
+func (r *DBSubscribeRepository) GetSubscribesLiteByIDs(ctx context.Context, ids []int64) (map[int64]*SubscribeRecord, error) {
+	out := make(map[int64]*SubscribeRecord, len(ids))
+	if r == nil || r.db == nil || len(ids) == 0 {
+		return out, nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		q := `SELECT ` + subscribeLiteSelectCols + ` FROM subscribe WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+		list, err := r.listSubscribesQuery(ctx, q, subscribeScanLite, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range list {
+			if rec != nil {
+				out[rec.ID] = rec
+			}
+		}
+	}
+	return out, nil
+}
+
 func (r *DBSubscribeRepository) ListActiveSubscribes(ctx context.Context) ([]*SubscribeRecord, error) {
 	return r.listSubscribesQuery(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe WHERE state IN ('N', 'R', 'H') ORDER BY id ASC`, subscribeScanFull)
 }
@@ -615,9 +798,127 @@ func (r *DBSubscribeRepository) ListAllSubscribesLite(ctx context.Context) ([]*S
 	return r.listSubscribesQuery(ctx, `SELECT `+subscribeLiteSelectCols+` FROM subscribe ORDER BY id ASC`, subscribeScanLite)
 }
 
-// ListAllSubscribesCompactDecisions 查询全部未归档订阅，仅反序列化决策历史轮次统计摘要并跳过巨型 candidates 数组。
+// ListAllSubscribesCompactDecisions 查询全部未归档订阅，优先复用内存紧凑决策摘要缓存避免每次列表刷新都从磁盘读取并反序列化巨型 decision_summary JSON。
 func (r *DBSubscribeRepository) ListAllSubscribesCompactDecisions(ctx context.Context) ([]*SubscribeRecord, error) {
-	return r.listSubscribesQuery(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe ORDER BY id ASC`, subscribeScanCompactDecision)
+	r.compactDecMu.RLock()
+	listStartGen := r.compactDecGen
+	r.compactDecMu.RUnlock()
+
+	list, err := r.ListAllSubscribesLite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		r.compactDecMu.Lock()
+		if r.compactDecGen == listStartGen && len(r.compactDecCache) > 0 {
+			clear(r.compactDecCache)
+		}
+		r.compactDecMu.Unlock()
+		return list, nil
+	}
+
+	var missedIDs []int64
+	r.compactDecMu.RLock()
+	lookupGen := r.compactDecGen
+	for _, rec := range list {
+		if rec == nil {
+			continue
+		}
+		if cached, ok := r.compactDecCache[rec.ID]; ok {
+			rec.DecisionSummary = cloneCompactDecisionHistory(cached)
+		} else {
+			missedIDs = append(missedIDs, rec.ID)
+		}
+	}
+	needPrune := len(r.compactDecCache) > len(list)+64
+	r.compactDecMu.RUnlock()
+
+	if len(missedIDs) > 0 {
+		loaded := make(map[int64]*SubscribeDecisionHistory, len(missedIDs))
+		const chunkSize = 100
+		for start := 0; start < len(missedIDs); start += chunkSize {
+			end := start + chunkSize
+			if end > len(missedIDs) {
+				end = len(missedIDs)
+			}
+			chunk := missedIDs[start:end]
+			placeholders := make([]string, len(chunk))
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args[i] = id
+			}
+			rows, qerr := r.db.Query(ctx,
+				`SELECT id, decision_summary FROM subscribe WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+				args...,
+			)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var (
+					id        int64
+					decSumRaw sql.NullString
+				)
+				if serr := rows.Scan(&id, &decSumRaw); serr != nil {
+					_ = rows.Close()
+					return nil, serr
+				}
+				if decSumRaw.Valid {
+					loaded[id] = parseCompactDecisionSummaryJSON(decSumRaw.String)
+				} else {
+					loaded[id] = nil
+				}
+			}
+			if rerr := rows.Err(); rerr != nil {
+				_ = rows.Close()
+				return nil, rerr
+			}
+			_ = rows.Close()
+		}
+
+		r.compactDecMu.Lock()
+		// 仅在代际号未发生并发写/删变动时回填，且仅回填 DB 真实存在的行，杜绝旧快照覆盖或复活已删订阅 ID
+		if r.compactDecGen == lookupGen {
+			if r.compactDecCache == nil {
+				r.compactDecCache = make(map[int64]*SubscribeDecisionHistory, len(list))
+			}
+			for id, h := range loaded {
+				if _, exists := r.compactDecCache[id]; !exists {
+					r.compactDecCache[id] = h
+				}
+			}
+		}
+		r.compactDecMu.Unlock()
+
+		for _, rec := range list {
+			if rec == nil {
+				continue
+			}
+			if h, ok := loaded[rec.ID]; ok {
+				rec.DecisionSummary = cloneCompactDecisionHistory(h)
+			}
+		}
+	}
+
+	if needPrune {
+		liveIDs := make(map[int64]struct{}, len(list))
+		for _, rec := range list {
+			if rec != nil {
+				liveIDs[rec.ID] = struct{}{}
+			}
+		}
+		r.compactDecMu.Lock()
+		if r.compactDecGen == listStartGen {
+			for id := range r.compactDecCache {
+				if _, ok := liveIDs[id]; !ok {
+					delete(r.compactDecCache, id)
+				}
+			}
+		}
+		r.compactDecMu.Unlock()
+	}
+	return list, nil
 }
 
 func (r *DBSubscribeRepository) listSubscribesQuery(ctx context.Context, query string, mode subscribeScanMode, args ...any) ([]*SubscribeRecord, error) {
@@ -679,13 +980,20 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 	if r.db.Dialect == db.DialectPostgres {
 		var id int64
 		err := r.db.QueryRowWrite(ctx, q+` RETURNING id`, args...).Scan(&id)
+		if err == nil && id > 0 {
+			r.setCompactDecisionCache(id, sub.DecisionSummary)
+		}
 		return id, err
 	}
 	res, err := r.db.Exec(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err == nil && id > 0 {
+		r.setCompactDecisionCache(id, sub.DecisionSummary)
+	}
+	return id, err
 }
 
 func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *SubscribeRecord) error {
@@ -718,6 +1026,9 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 		sub.Effect, sub.MediaCategory, marshalJSONStr(sub.FilterGroups), epGroupArg,
 		sub.ID,
 	)
+	if err == nil {
+		r.setCompactDecisionCache(sub.ID, sub.DecisionSummary)
+	}
 	return err
 }
 
@@ -818,7 +1129,7 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 	}
 	NormalizeSubscribeMediaIdentity(sub)
 	bestVerFullArg := r.subscribeHistoryBestVersionFullArg(ctx, sub.BestVersionFull)
-	return r.db.WithTx(ctx, func(tx *db.Tx) error {
+	err := r.db.WithTx(ctx, func(tx *db.Tx) error {
 		var epGroupArg any
 		if sub.EpisodeGroup != nil {
 			epGroupArg = *sub.EpisodeGroup
@@ -845,6 +1156,10 @@ func (r *DBSubscribeRepository) ArchiveSubscribe(ctx context.Context, sub *Subsc
 		_, err = tx.Exec(ctx, `DELETE FROM subscribe WHERE id = ?`, sub.ID)
 		return err
 	})
+	if err == nil {
+		r.deleteCompactDecisionCache(sub.ID)
+	}
+	return err
 }
 
 func (r *DBSubscribeRepository) RecordDownloadFailure(ctx context.Context, rec DownloadFailureRecord) error {

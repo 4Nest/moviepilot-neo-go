@@ -5,11 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 )
 
@@ -112,4 +115,144 @@ func TestSyncAllMediaServersToDBPrunesDeletedAndProtectsOnTimeout(t *testing.T) 
 	if err != nil || st3.TVCount != 1 || st3.EpisodeCount != 3 {
 		t.Fatalf("超时后不应丢失原有 3 集季集数据: got %+v err=%v", st3, err)
 	}
+}
+
+func TestLibraryCheckerLivePresenceCacheSingleflightAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, db.Config{
+		Type:       "sqlite",
+		SQLitePath: filepath.Join(t.TempDir(), "presence_cache.db"),
+		WALEnable:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+
+	var itemQueries atomic.Int32
+	embyMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/emby/Users":
+			_, _ = w.Write([]byte(`[{"Id":"u1","Name":"admin","Policy":{"IsAdministrator":true}}]`))
+		case "/emby/Users/u1/Items":
+			time.Sleep(25 * time.Millisecond)
+			itemQueries.Add(1)
+			_, _ = w.Write([]byte(`{"TotalRecordCount":1,"Items":[{"Id":"m1","Type":"Movie","Name":"Dune","ProductionYear":2024,"ProviderIds":{"Tmdb":"693134"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer embyMock.Close()
+
+	msMgr := mediaserver.NewManager(50*time.Millisecond, nil)
+	defer func() { _ = msMgr.Close(context.Background()) }()
+	if _, err := msMgr.Register(mediaserver.ServerConfig{
+		Name:    "CacheEmby",
+		Type:    mediaserver.ServerTypeEmby,
+		Host:    embyMock.URL,
+		APIKey:  "k1",
+		Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checker := &dbAndMediaServerLibraryChecker{
+		database: database,
+		msMgr:    msMgr,
+		cacheTTL: 2 * time.Minute,
+	}
+	sub := &chain.SubscribeRecord{
+		Type:   domain.MediaTypeMovie,
+		TMDBID: 693134,
+		Name:   "Dune",
+		Year:   "2024",
+	}
+
+	// 6 路并发查询同一电影：singleflight 应合并为 1 次 Emby HTTP 请求
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pres, cerr := checker.CheckLibraryPresence(ctx, sub)
+			if cerr != nil || !pres.MovieExists {
+				t.Errorf("CheckLibraryPresence 异常: pres=%+v err=%v", pres, cerr)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := itemQueries.Load(); got != 1 {
+		t.Fatalf("6 路并发查重应合并为 1 次 Emby 请求，实际=%d", got)
+	}
+
+	// 再次串行查重应直接命中短 TTL 缓存
+	pres2, err := checker.CheckLibraryPresence(ctx, sub)
+	if err != nil || !pres2.MovieExists || itemQueries.Load() != 1 {
+		t.Fatalf("缓存期内再次查重不应打 Emby: pres=%+v err=%v hits=%d", pres2, err, itemQueries.Load())
+	}
+
+	// 触发失效后应重新实时查库
+	checker.InvalidatePresenceCache()
+	pres3, err := checker.CheckLibraryPresence(ctx, sub)
+	if err != nil || !pres3.MovieExists || itemQueries.Load() != 2 {
+		t.Fatalf("失效缓存后应重新实时查询 Emby: pres=%+v err=%v hits=%d", pres3, err, itemQueries.Load())
+	}
+}
+
+func TestSiteStatFlusherBatchedPersist(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, db.Config{
+		Type:       "sqlite",
+		SQLitePath: filepath.Join(t.TempDir(), "stat_flush.db"),
+		WALEnable:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+
+	flusher := newSiteStatFlusher(database, time.Hour)
+	flusher.Record("alpha.pt", true, "")
+	flusher.Record("alpha.pt", true, "")
+	flusher.Record("alpha.pt", false, "timeout")
+	flusher.Record("beta.pt", true, "")
+	flusher.Close()
+
+	rows, err := database.ListSiteStatistics(ctx)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("批量刷盘后统计行数异常: len=%d err=%v", len(rows), err)
+	}
+	byDom := make(map[string]db.SiteStatisticRow, len(rows))
+	for _, r := range rows {
+		byDom[r.Domain] = r
+	}
+	if byDom["alpha.pt"].Success != 2 || byDom["alpha.pt"].Fail != 1 || byDom["alpha.pt"].LstState != 1 {
+		t.Fatalf("alpha.pt 聚合统计不符: %+v", byDom["alpha.pt"])
+	}
+	if byDom["beta.pt"].Success != 1 || byDom["beta.pt"].Fail != 0 || byDom["beta.pt"].LstState != 0 {
+		t.Fatalf("beta.pt 聚合统计不符: %+v", byDom["beta.pt"])
+	}
+
+	// 并发压力测试：极短周期下高频并发 Record / Discard / Flush / Close 不得触发 WaitGroup 竞态或 panic
+	flusher2 := newSiteStatFlusher(database, 2*time.Millisecond)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				flusher2.Record("race.pt", j%2 == 0, "err")
+				if j%5 == 0 {
+					flusher2.Discard("race.pt")
+				}
+				if j%7 == 0 {
+					flusher2.Flush(ctx)
+				}
+			}
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	flusher2.Close()
+	wg.Wait()
 }

@@ -709,6 +709,14 @@ func (c *TMDBClient) getDetailWithOptions(
 		if err != nil {
 			return nil, err
 		}
+		if forceRefresh && c.detailCache != nil {
+			// 强制刷新成功后同步失效另一形态（full/lite）缓存键，防止旧 fullKey 长期遮蔽刚刷新的 lite 结果
+			if lite {
+				c.detailCache.delete(fullKey)
+			} else {
+				c.detailCache.delete(fmt.Sprintf("%s:%d:%s:true", kind, tmdbID, lang))
+			}
+		}
 		res = cloneTMDBDetailResult(fetched)
 	}
 

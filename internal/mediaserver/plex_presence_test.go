@@ -230,3 +230,155 @@ func TestPlexClientGetLatestItemsUsesRecentlyAdded(t *testing.T) {
 		t.Fatalf("Plex GetLatestItems 解析或分集 GUID 隔离异常: %+v", items)
 	}
 }
+
+func TestPlexFindMediaPresenceSingleflightAndSectionsCache(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		sectionHits int
+		allItemHits int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/library/sections":
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			sectionHits++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"Directory": []map[string]any{
+						{"key": "1", "title": "Movies", "type": "movie"},
+					},
+				},
+			})
+		case "/library/sections/1/all":
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			allItemHits++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"totalSize": 2,
+					"size":      2,
+					"Metadata": []map[string]any{
+						{
+							"ratingKey": "m1",
+							"type":      "movie",
+							"title":     "Dune",
+							"year":      2021,
+							"Guid":      []map[string]any{{"id": "tmdb://438631"}, {"id": "imdb://tt1160419"}},
+						},
+						{
+							"ratingKey": "m2",
+							"type":      "movie",
+							"title":     "Arrival",
+							"year":      2016,
+							"Guid":      []map[string]any{{"id": "tmdb://329865"}},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	px := NewPlexClient(ServerConfig{
+		Name:    "PlexSF",
+		Host:    srv.URL,
+		APIKey:  "tok",
+		Enabled: true,
+	})
+
+	// 8 路并发冷启 FindMediaPresence：/library/sections 与 /library/sections/1/all 各只应发 1 次 HTTP
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tmdb := 438631
+			if idx%2 == 1 {
+				tmdb = 329865
+			}
+			pres, err := px.FindMediaPresence(context.Background(), domain.MediaTypeMovie, tmdb, "", "", "")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !pres.MovieExists {
+				errs <- context.DeadlineExceeded
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("并发 Plex FindMediaPresence 失败: %v", err)
+	}
+
+	// 再串行查一次 IMDb 索引命中：也必须全部命中缓存，不增加 HTTP 次数
+	presIMDB, err := px.FindMediaPresence(context.Background(), domain.MediaTypeMovie, 0, "TT1160419", "", "")
+	if err != nil || !presIMDB.MovieExists {
+		t.Fatalf("Plex IMDb O(1) 索引命中失败: pres=%+v err=%v", presIMDB, err)
+	}
+
+	mu.Lock()
+	gotSec := sectionHits
+	gotAll := allItemHits
+	mu.Unlock()
+	if gotSec != 1 || gotAll != 1 {
+		t.Fatalf("Plex singleflight + sections 缓存应将 9 次查询合并为 1+1 次 HTTP，实际 sections=%d all=%d", gotSec, gotAll)
+	}
+}
+
+func TestPlexFindMediaPresencePropagatesOutageErrorsWhenSectionsCached(t *testing.T) {
+	var failSectionsAll bool
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/library/sections":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{
+					"Directory": []map[string]any{
+						{"key": "1", "title": "Movies", "type": "movie"},
+					},
+				},
+			})
+		case "/library/sections/1/all":
+			mu.Lock()
+			fail := failSectionsAll
+			mu.Unlock()
+			if fail {
+				http.Error(w, "plex unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaContainer": map[string]any{"totalSize": 0, "size": 0, "Metadata": []any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	px := NewPlexClient(ServerConfig{
+		Name:    "PlexOutage",
+		Host:    srv.URL,
+		APIKey:  "tok",
+		Enabled: true,
+	})
+	// 先预热 /library/sections 5m 缓存
+	if _, err := px.getSectionsCached(context.Background()); err != nil {
+		t.Fatalf("预热 sections 缓存失败: %v", err)
+	}
+	// 随后模拟 Plex 分区请求故障：FindMediaPresence 必须向上返回错误，绝不能返回 QueriedAny=true, MovieExists=false 的假阴性！
+	mu.Lock()
+	failSectionsAll = true
+	mu.Unlock()
+	pres, err := px.FindMediaPresence(context.Background(), domain.MediaTypeMovie, 693134, "", "Dune", "2024")
+	if err == nil || pres.QueriedAny {
+		t.Fatalf("sections 缓存命中但分区拉取失败时必须返回错误且 QueriedAny=false，实际 pres=%+v err=%v", pres, err)
+	}
+}

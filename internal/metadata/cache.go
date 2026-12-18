@@ -134,6 +134,13 @@ func (c *ttlLRUCache[V]) set(key string, val V, ttl time.Duration) {
 	c.inner.Set(key, val, ttl)
 }
 
+func (c *ttlLRUCache[V]) delete(key string) {
+	if c == nil || c.inner == nil || key == "" {
+		return
+	}
+	c.inner.Delete(key)
+}
+
 func (c *ttlLRUCache[V]) clear() int {
 	if c == nil || c.inner == nil {
 		return 0

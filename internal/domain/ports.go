@@ -164,6 +164,7 @@ type RecognizeInput struct {
 	Subtitle string   `json:"subtitle,omitempty"`
 	DirChain []string `json:"dir_chain,omitempty"`
 	IsFile   bool     `json:"isfile,omitempty"`
+	Labels   []string `json:"labels,omitempty"`
 }
 
 // TorrentFilter 跨 L2 窄接口：封装 L1+L2+L3 三层过滤与洗版裁决。

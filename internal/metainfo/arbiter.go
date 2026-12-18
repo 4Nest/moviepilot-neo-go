@@ -676,7 +676,7 @@ func (e *Engine) ParseWithExtra(_ context.Context, title string, subtitle string
 	return parseWithCompiled(title, subtitle, nil, false, snap.compiled, effLabels, wordBundle), nil
 }
 
-// ParseBatch 实现 domain.MediaRecognizer 接口：批量无锁识别（共享单次快照 + 命中缓存自动深拷贝隔离）。
+// ParseBatch 实现 domain.MediaRecognizer 接口：批量无锁识别（共享单次快照 + 透传站点标签 + 命中缓存自动深拷贝隔离）。
 func (e *Engine) ParseBatch(ctx context.Context, items []domain.RecognizeInput) ([]*domain.ParsedMedia, error) {
 	snap := e.loadSnapshot()
 	out := make([]*domain.ParsedMedia, len(items))
@@ -687,17 +687,25 @@ func (e *Engine) ParseBatch(ctx context.Context, items []domain.RecognizeInput) 
 			}
 		}
 		if len(item.Title)+len(item.Subtitle) <= 2048 {
-			fp := computeParseCacheKeyFP(snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, nil, nil)
-			if cached, ok := e.lookupParseCache(fp, snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, nil, nil); ok {
+			fp := computeParseCacheKeyFP(snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, item.Labels, nil)
+			if cached, ok := e.lookupParseCache(fp, snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, item.Labels, nil); ok {
 				out[i] = cached
 				continue
 			}
-			pm := parseWithCompiled(item.Title, item.Subtitle, item.DirChain, item.IsFile, snap.compiled, snap.compiled.siteLabels, snap.compiled.wordBundle)
-			e.storeParseCache(fp, snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, nil, nil, pm)
+			effLabels := snap.compiled.siteLabels
+			if len(item.Labels) > 0 {
+				effLabels = mergeEffectiveLabels(snap.compiled.siteLabels, item.Labels)
+			}
+			pm := parseWithCompiled(item.Title, item.Subtitle, item.DirChain, item.IsFile, snap.compiled, effLabels, snap.compiled.wordBundle)
+			e.storeParseCache(fp, snap.version, item.IsFile, item.Title, item.Subtitle, item.DirChain, item.Labels, nil, pm)
 			out[i] = pm
 			continue
 		}
-		out[i] = parseWithCompiled(item.Title, item.Subtitle, item.DirChain, item.IsFile, snap.compiled, snap.compiled.siteLabels, snap.compiled.wordBundle)
+		effLabels := snap.compiled.siteLabels
+		if len(item.Labels) > 0 {
+			effLabels = mergeEffectiveLabels(snap.compiled.siteLabels, item.Labels)
+		}
+		out[i] = parseWithCompiled(item.Title, item.Subtitle, item.DirChain, item.IsFile, snap.compiled, effLabels, snap.compiled.wordBundle)
 	}
 	return out, nil
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -457,6 +458,115 @@ func (d *DB) RecordSiteStatistic(ctx context.Context, domainRaw string, ok bool,
 			)
 		}
 		return err
+	})
+}
+
+// SiteStatisticDelta 表示内存聚合后的单站点统计增量，供批量单事务落盘。
+type SiteStatisticDelta struct {
+	Domain       string
+	SuccessDelta int
+	FailDelta    int
+	LastOK       bool
+	LastErr      string
+	ElapsedSec   int
+}
+
+// BatchRecordSiteStatistics 在单事务内批量合并写入多个站点的成功/失败统计增量，
+// 避免并发搜索或批量补搜对 SQLite 单写连接制造数百次同步写锁争用，并按域名升序加锁防止 PG 死锁。
+func (d *DB) BatchRecordSiteStatistics(ctx context.Context, deltas []SiteStatisticDelta) error {
+	if d == nil || len(deltas) == 0 {
+		return nil
+	}
+	merged := make(map[string]*SiteStatisticDelta, len(deltas))
+	for _, raw := range deltas {
+		dom := strings.ToLower(strings.TrimSpace(raw.Domain))
+		if dom == "" {
+			continue
+		}
+		succ := raw.SuccessDelta
+		if succ < 0 {
+			succ = 0
+		}
+		fail := raw.FailDelta
+		if fail < 0 {
+			fail = 0
+		}
+		if succ == 0 && fail == 0 {
+			continue
+		}
+		sec := raw.ElapsedSec
+		if sec < 0 {
+			sec = 0
+		}
+		ent := merged[dom]
+		if ent == nil {
+			ent = &SiteStatisticDelta{Domain: dom}
+			merged[dom] = ent
+		}
+		ent.SuccessDelta += succ
+		ent.FailDelta += fail
+		if sec > 0 {
+			ent.ElapsedSec = sec
+		}
+		ent.LastOK = raw.LastOK
+		if raw.LastOK {
+			ent.LastErr = ""
+		} else if trimmed := strings.TrimSpace(raw.LastErr); trimmed != "" {
+			ent.LastErr = trimmed
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	domains := make([]string, 0, len(merged))
+	for dom := range merged {
+		domains = append(domains, dom)
+	}
+	sort.Strings(domains)
+
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	return d.WithTx(ctx, func(tx *Tx) error {
+		for _, dom := range domains {
+			item := merged[dom]
+			lstState := 0
+			if !item.LastOK {
+				lstState = 1
+			}
+			var noteVal any
+			if !item.LastOK && strings.TrimSpace(item.LastErr) != "" {
+				noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(item.LastErr)})
+			}
+			var existingID int64
+			err := tx.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, sql.ErrNoRows) {
+				if _, err = tx.Exec(ctx,
+					`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					dom, item.SuccessDelta, item.FailDelta, item.ElapsedSec, lstState, nowStr, noteVal,
+				); err != nil {
+					return err
+				}
+				continue
+			}
+			if item.ElapsedSec > 0 {
+				if _, err = tx.Exec(ctx,
+					`UPDATE sitestatistic SET success = COALESCE(success,0) + ?, fail = COALESCE(fail,0) + ?, seconds = ?, lst_state = ?, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+					item.SuccessDelta, item.FailDelta, item.ElapsedSec, lstState, nowStr, noteVal, dom,
+				); err != nil {
+					return err
+				}
+			} else {
+				if _, err = tx.Exec(ctx,
+					`UPDATE sitestatistic SET success = COALESCE(success,0) + ?, fail = COALESCE(fail,0) + ?, lst_state = ?, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
+					item.SuccessDelta, item.FailDelta, lstState, nowStr, noteVal, dom,
+				); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 

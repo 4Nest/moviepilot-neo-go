@@ -32,15 +32,58 @@ type PlexClient struct {
 	baseURL    string
 	httpClient *http.Client
 
-	mu            sync.RWMutex
-	sections      []PlexSection
-	machineID     string
-	sectionCache  map[string]plexSectionCacheEntry
+	mu           sync.RWMutex
+	sections     []PlexSection
+	sectionsExp  time.Time
+	machineID    string
+	sectionCache map[string]*plexSectionCacheEntry
+
+	flightMu       sync.Mutex
+	sectionsFlight *plexSectionsFlight
+	sectionFlights map[string]*plexSectionFlight
 }
 
 type plexSectionCacheEntry struct {
 	items     []MediaItem
+	byTMDB    map[int][]int
+	byIMDB    map[string][]int
 	expiresAt time.Time
+}
+
+type plexSectionsFlight struct {
+	done chan struct{}
+	secs []PlexSection
+	err  error
+}
+
+type plexSectionFlight struct {
+	done chan struct{}
+	ent  *plexSectionCacheEntry
+	err  error
+}
+
+const (
+	plexSectionsCacheTTL = 5 * time.Minute
+	plexSectionItemsTTL  = 60 * time.Second
+)
+
+func buildPlexSectionEntry(items []MediaItem, expiresAt time.Time) *plexSectionCacheEntry {
+	byTMDB := make(map[int][]int, len(items))
+	byIMDB := make(map[string][]int, len(items))
+	for i, it := range items {
+		if it.TMDBID > 0 {
+			byTMDB[it.TMDBID] = append(byTMDB[it.TMDBID], i)
+		}
+		if imdb := strings.ToLower(strings.TrimSpace(it.IMDBID)); imdb != "" {
+			byIMDB[imdb] = append(byIMDB[imdb], i)
+		}
+	}
+	return &plexSectionCacheEntry{
+		items:     items,
+		byTMDB:    byTMDB,
+		byIMDB:    byIMDB,
+		expiresAt: expiresAt,
+	}
 }
 
 func NewPlexClient(cfg ServerConfig) *PlexClient {
@@ -128,8 +171,70 @@ func (c *PlexClient) FetchSections(ctx context.Context) ([]PlexSection, error) {
 	}
 	c.mu.Lock()
 	c.sections = secs
+	c.sectionsExp = time.Now().Add(plexSectionsCacheTTL)
 	c.mu.Unlock()
 	return secs, nil
+}
+
+// getSectionsCached 带 5 分钟 TTL 缓存与 singleflight 合并获取 Plex 分区列表，供高频 FindMediaPresence 复用。
+func (c *PlexClient) getSectionsCached(ctx context.Context) ([]PlexSection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+	c.mu.RLock()
+	if len(c.sections) > 0 && now.Before(c.sectionsExp) {
+		secs := c.sections
+		c.mu.RUnlock()
+		return secs, nil
+	}
+	c.mu.RUnlock()
+
+	c.flightMu.Lock()
+	c.mu.RLock()
+	if len(c.sections) > 0 && time.Now().Before(c.sectionsExp) {
+		secs := c.sections
+		c.mu.RUnlock()
+		c.flightMu.Unlock()
+		return secs, nil
+	}
+	c.mu.RUnlock()
+	if fl := c.sectionsFlight; fl != nil {
+		c.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.secs, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &plexSectionsFlight{done: make(chan struct{})}
+	c.sectionsFlight = fl
+	c.flightMu.Unlock()
+
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fl.err = fmt.Errorf("plex sections singleflight panic: %v", r)
+			}
+			c.flightMu.Lock()
+			if c.sectionsFlight == fl {
+				c.sectionsFlight = nil
+			}
+			c.flightMu.Unlock()
+			close(fl.done)
+			cancel()
+		}()
+		fl.secs, fl.err = c.FetchSections(flightCtx)
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.secs, fl.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *PlexClient) ensureMachineID(ctx context.Context) string {
@@ -744,23 +849,86 @@ func (c *PlexClient) GetLatestItems(ctx context.Context, limit int) ([]MediaItem
 
 // listSectionItems 拉取单个 Plex 分区的全部顶级条目（带 includeGuids=1 以识别 TMDB/IMDb/TVDB）。
 func (c *PlexClient) listSectionItems(ctx context.Context, sec PlexSection, useCache bool) ([]MediaItem, error) {
+	ent, err := c.listSectionEntry(ctx, sec, useCache)
+	if err != nil || ent == nil {
+		return nil, err
+	}
+	cp := make([]MediaItem, len(ent.items))
+	copy(cp, ent.items)
+	return cp, nil
+}
+
+// listSectionEntry 返回带 TMDB/IMDb 只读索引的分区快照；useCache=true 时复用 60s 缓存并通过 singleflight 阻断并发全库分页惊群。
+func (c *PlexClient) listSectionEntry(ctx context.Context, sec PlexSection, useCache bool) (*plexSectionCacheEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := time.Now()
 	if useCache {
 		c.mu.RLock()
-		if ent, ok := c.sectionCache[sec.Key]; ok && now.Before(ent.expiresAt) {
-			cp := make([]MediaItem, len(ent.items))
-			copy(cp, ent.items)
+		if ent, ok := c.sectionCache[sec.Key]; ok && ent != nil && now.Before(ent.expiresAt) {
 			c.mu.RUnlock()
-			return cp, nil
+			return ent, nil
 		}
 		c.mu.RUnlock()
-	}
 
+		c.flightMu.Lock()
+		c.mu.RLock()
+		if ent, ok := c.sectionCache[sec.Key]; ok && ent != nil && time.Now().Before(ent.expiresAt) {
+			c.mu.RUnlock()
+			c.flightMu.Unlock()
+			return ent, nil
+		}
+		c.mu.RUnlock()
+		if c.sectionFlights == nil {
+			c.sectionFlights = make(map[string]*plexSectionFlight)
+		}
+		if fl, ok := c.sectionFlights[sec.Key]; ok {
+			c.flightMu.Unlock()
+			select {
+			case <-fl.done:
+				return fl.ent, fl.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		fl := &plexSectionFlight{done: make(chan struct{})}
+		c.sectionFlights[sec.Key] = fl
+		c.flightMu.Unlock()
+
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fl.err = fmt.Errorf("plex section singleflight panic: %v", r)
+				}
+				c.flightMu.Lock()
+				if c.sectionFlights[sec.Key] == fl {
+					delete(c.sectionFlights, sec.Key)
+				}
+				c.flightMu.Unlock()
+				close(fl.done)
+				cancel()
+			}()
+			fl.ent, fl.err = c.fetchSectionEntryUncached(flightCtx, sec)
+		}()
+
+		select {
+		case <-fl.done:
+			return fl.ent, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return c.fetchSectionEntryUncached(ctx, sec)
+}
+
+func (c *PlexClient) fetchSectionEntryUncached(ctx context.Context, sec PlexSection) (*plexSectionCacheEntry, error) {
 	const pageSize = 200
 	var all []MediaItem
 	for start := 0; ; start += pageSize {
 		if ctx.Err() != nil {
-			return all, ctx.Err()
+			return nil, ctx.Err()
 		}
 		var resp struct {
 			MediaContainer struct {
@@ -831,25 +999,21 @@ func (c *PlexClient) listSectionItems(ctx context.Context, sec PlexSection, useC
 		}
 		got := len(resp.MediaContainer.Metadata)
 		if got == 0 && resp.MediaContainer.TotalSize > 0 && start < resp.MediaContainer.TotalSize {
-			return all, fmt.Errorf("plex 分区 %s 分页返回空页（start=%d, total=%d），中止本次全量同步以防误删", sec.Key, start, resp.MediaContainer.TotalSize)
+			return nil, fmt.Errorf("plex 分区 %s 分页返回空页（start=%d, total=%d），中止本次全量同步以防误删", sec.Key, start, resp.MediaContainer.TotalSize)
 		}
 		if got < pageSize || (resp.MediaContainer.TotalSize > 0 && start+got >= resp.MediaContainer.TotalSize) {
 			break
 		}
 	}
 
+	ent := buildPlexSectionEntry(all, time.Now().Add(plexSectionItemsTTL))
 	c.mu.Lock()
 	if c.sectionCache == nil {
-		c.sectionCache = make(map[string]plexSectionCacheEntry)
+		c.sectionCache = make(map[string]*plexSectionCacheEntry)
 	}
-	cp := make([]MediaItem, len(all))
-	copy(cp, all)
-	c.sectionCache[sec.Key] = plexSectionCacheEntry{
-		items:     cp,
-		expiresAt: now.Add(60 * time.Second),
-	}
+	c.sectionCache[sec.Key] = ent
 	c.mu.Unlock()
-	return all, nil
+	return ent, nil
 }
 
 // GetShowSeasonEpisodes 实时拉取 Plex 指定剧集的全部已入库单集，返回季号 -> 升序去重集号映射。
@@ -937,7 +1101,7 @@ func (c *PlexClient) FindMediaPresence(
 	title string,
 	year string,
 ) (MediaPresence, error) {
-	secs, err := c.FetchSections(ctx)
+	secs, err := c.getSectionsCached(ctx)
 	if err != nil {
 		return MediaPresence{}, err
 	}
@@ -945,7 +1109,7 @@ func (c *PlexClient) FindMediaPresence(
 	if mtype == domain.MediaTypeTV {
 		wantSecType = "show"
 	}
-	wantIMDB := strings.TrimSpace(imdbID)
+	wantIMDB := strings.ToLower(strings.TrimSpace(imdbID))
 	wantTitle := strings.ToLower(strings.TrimSpace(title))
 	wantYear := strings.TrimSpace(year)
 	if len(wantYear) > 4 {
@@ -958,38 +1122,53 @@ func (c *PlexClient) FindMediaPresence(
 	}
 	var matched []MediaItem
 	seen := make(map[string]struct{})
+	addMatch := func(it MediaItem) {
+		if _, dup := seen[it.ItemID]; dup {
+			return
+		}
+		seen[it.ItemID] = struct{}{}
+		matched = append(matched, it)
+	}
+	var firstErr error
 	for _, sec := range c.allowedSyncSections(secs) {
 		if sec.Type != wantSecType {
 			continue
 		}
-		items, lerr := c.listSectionItems(ctx, sec, true)
+		ent, lerr := c.listSectionEntry(ctx, sec, true)
 		if lerr != nil {
+			if firstErr == nil {
+				firstErr = lerr
+			}
 			continue
 		}
-		for _, it := range items {
-			hit := false
-			if tmdbID > 0 && it.TMDBID == tmdbID {
-				hit = true
-			} else if wantIMDB != "" && strings.EqualFold(it.IMDBID, wantIMDB) {
-				hit = true
-			} else if tmdbID <= 0 && wantTitle != "" {
+		if ent == nil {
+			continue
+		}
+		// 优先使用 O(1) TMDB / IMDb 倒排索引，避免对整库切片深拷贝与线性扫描
+		if tmdbID > 0 {
+			for _, idx := range ent.byTMDB[tmdbID] {
+				addMatch(ent.items[idx])
+			}
+		}
+		if wantIMDB != "" {
+			for _, idx := range ent.byIMDB[wantIMDB] {
+				addMatch(ent.items[idx])
+			}
+		}
+		if tmdbID <= 0 && wantTitle != "" {
+			for _, it := range ent.items {
 				if (strings.EqualFold(strings.TrimSpace(it.Title), wantTitle) ||
 					strings.EqualFold(strings.TrimSpace(it.OriginalTitle), wantTitle)) &&
 					(wantYear == "" || it.Year == "" || it.Year == wantYear) {
-					hit = true
+					addMatch(it)
 				}
 			}
-			if !hit {
-				continue
-			}
-			if _, dup := seen[it.ItemID]; dup {
-				continue
-			}
-			seen[it.ItemID] = struct{}{}
-			matched = append(matched, it)
 		}
 	}
 	if len(matched) == 0 {
+		if firstErr != nil {
+			return MediaPresence{}, firstErr
+		}
 		return res, nil
 	}
 	if mtype == domain.MediaTypeMovie {
@@ -998,10 +1177,12 @@ func (c *PlexClient) FindMediaPresence(
 		return res, nil
 	}
 	for i := range matched {
-		if eps, eerr := c.GetShowSeasonEpisodes(ctx, matched[i].ItemID); eerr == nil {
-			matched[i].SeasonInfo = eps
-			mergeSeasonEpisodesMap(res.SeasonEpisodes, eps)
+		eps, eerr := c.GetShowSeasonEpisodes(ctx, matched[i].ItemID)
+		if eerr != nil {
+			return MediaPresence{}, eerr
 		}
+		matched[i].SeasonInfo = eps
+		mergeSeasonEpisodesMap(res.SeasonEpisodes, eps)
 	}
 	res.MatchedItems = matched
 	return res, nil

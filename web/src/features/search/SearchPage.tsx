@@ -538,10 +538,10 @@ export default function SearchPage() {
     setRefreshNonce(n => n + 1)
   }
 
-  const openSingleDownloadDialog = (ctx: SearchResultContext) => {
+  const openSingleDownloadDialog = useCallback((ctx: SearchResultContext) => {
     setDownloadDialogFromBatch(false)
     setDownloadDialogItems([ctx])
-  }
+  }, [])
 
   const handleDownloadSuccess = (downloadedItems: SearchResultContext[]) => {
     setDownloadedEnclosures(prev => {
@@ -604,8 +604,14 @@ export default function SearchPage() {
   const visibleRows = useMemo(() => filteredSorted.slice(0, visibleCount), [filteredSorted, visibleCount])
   const remainingRows = Math.max(0, filteredSorted.length - visibleRows.length)
 
-  // 诊断聚合统计（站点分布 + L1 过滤原因计数）
+  // 诊断聚合统计（站点分布 + L1 过滤原因计数；弹窗关闭态惰性跳过，避免 SSE progress 每帧全量空扫）
   const diagnosticsSummary = useMemo(() => {
+    if (!diagExpanded) {
+      return {
+        sites: [] as Array<[string, number]>,
+        reasons: [] as Array<[string, number]>,
+      }
+    }
     const siteCounts = new Map<string, number>()
     for (const item of results) {
       const siteName = item.torrent_info?.site_name?.trim() || '未知站点'
@@ -629,9 +635,12 @@ export default function SearchPage() {
       sites: Array.from(siteCounts.entries()).sort((a, b) => b[1] - a[1]),
       reasons: Array.from(rejectReasonCounts.entries()).sort((a, b) => b[1] - a[1]),
     }
-  }, [results, rejectedResults, progress.sites])
+  }, [diagExpanded, results, rejectedResults, progress.sites])
+
+  const selectedKeySet = useMemo(() => new Set(selectedKeys), [selectedKeys])
 
   const visibleSelectableContexts = useMemo(() => {
+    if (!batchMode) return [] as Array<{ key: string; ctx: SearchResultContext }>
     if (viewType === 'card') {
       return groupedCards.map((g, idx) => ({
         key: getTorrentUniqueKey(g.primary, idx),
@@ -642,15 +651,24 @@ export default function SearchPage() {
       key: getTorrentUniqueKey(ctx, idx),
       ctx,
     }))
-  }, [viewType, groupedCards, filteredSorted])
+  }, [batchMode, viewType, groupedCards, filteredSorted])
 
-  const toggleSelectKey = (key: string) => {
+  const toggleSelectKey = useCallback((key?: string) => {
+    if (!key) return
     setSelectedKeys(prev => (prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]))
-  }
+  }, [])
 
-  const toggleTraceExpand = (key: string) => {
+  const toggleTraceExpand = useCallback((key?: string) => {
+    if (!key) return
     setExpandedTraces(prev => ({ ...prev, [key]: !prev[key] }))
-  }
+  }, [])
+
+  const handleOpenMoreSources = useCallback((primary: SearchResultContext, more: SearchResultContext[]) => {
+    setMoreSourcesModal({
+      title: getTorrentMediaTitle(primary),
+      items: [primary, ...more],
+    })
+  }, [])
 
   const handleBatchDownload = () => {
     if (selectedKeys.length === 0) return
@@ -1146,22 +1164,18 @@ export default function SearchPage() {
               return (
                 <TorrentCard
                   key={group.key}
+                  itemKey={key}
                   ctx={group.primary}
                   more={group.more}
                   batchMode={batchMode}
-                  selected={selectedKeys.includes(key)}
+                  selected={selectedKeySet.has(key)}
                   isDownloaded={isDownloaded}
                   downloading={false}
                   traceExpanded={Boolean(expandedTraces[key])}
-                  onSelectToggle={() => toggleSelectKey(key)}
-                  onDownload={ctx => openSingleDownloadDialog(ctx)}
-                  onToggleTrace={() => toggleTraceExpand(key)}
-                  onOpenMoreSources={() =>
-                    setMoreSourcesModal({
-                      title: getTorrentMediaTitle(group.primary),
-                      items: [group.primary, ...group.more],
-                    })
-                  }
+                  onSelectToggle={toggleSelectKey}
+                  onDownload={openSingleDownloadDialog}
+                  onToggleTrace={toggleTraceExpand}
+                  onOpenMoreSources={handleOpenMoreSources}
                 />
               )
             })}
@@ -1188,15 +1202,16 @@ export default function SearchPage() {
             return (
               <TorrentRowItem
                 key={key}
+                itemKey={key}
                 ctx={ctx}
                 batchMode={batchMode}
-                selected={selectedKeys.includes(key)}
+                selected={selectedKeySet.has(key)}
                 isDownloaded={isDownloaded}
                 downloading={false}
                 traceExpanded={Boolean(expandedTraces[key])}
-                onSelectToggle={() => toggleSelectKey(key)}
-                onDownload={c => openSingleDownloadDialog(c)}
-                onToggleTrace={() => toggleTraceExpand(key)}
+                onSelectToggle={toggleSelectKey}
+                onDownload={openSingleDownloadDialog}
+                onToggleTrace={toggleTraceExpand}
               />
             )
           })}
@@ -1238,13 +1253,14 @@ export default function SearchPage() {
                 return (
                   <TorrentCard
                     key={key}
+                    itemKey={key}
                     ctx={ctx}
                     rejectedStyle
                     isDownloaded={isDownloaded}
                     downloading={false}
                     traceExpanded={Boolean(expandedTraces[key])}
-                    onDownload={c => openSingleDownloadDialog(c)}
-                    onToggleTrace={() => toggleTraceExpand(key)}
+                    onDownload={openSingleDownloadDialog}
+                    onToggleTrace={toggleTraceExpand}
                   />
                 )
               })}
@@ -1259,13 +1275,14 @@ export default function SearchPage() {
                 return (
                   <TorrentRowItem
                     key={key}
+                    itemKey={key}
                     ctx={ctx}
                     rejectedStyle
                     isDownloaded={isDownloaded}
                     downloading={false}
                     traceExpanded={Boolean(expandedTraces[key])}
-                    onDownload={c => openSingleDownloadDialog(c)}
-                    onToggleTrace={() => toggleTraceExpand(key)}
+                    onDownload={openSingleDownloadDialog}
+                    onToggleTrace={toggleTraceExpand}
                   />
                 )
               })}

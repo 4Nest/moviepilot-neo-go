@@ -509,7 +509,15 @@ type rssMissKey struct {
 	fpHash [20]byte
 }
 
-const maxRSSMissEntries = 50000
+type rssGlobalMissEntry struct {
+	ruleHash [20]byte
+	expUnix  int64
+}
+
+const (
+	maxRSSMissEntries       = 50000
+	maxRSSGlobalMissEntries = 20000
+)
 
 // SubscribeChain 实现全面升级的订阅闭环与全部存量成熟状态机契约。
 type SubscribeChain struct {
@@ -520,13 +528,14 @@ type SubscribeChain struct {
 	leaseMu sync.Mutex
 	leases  map[EpisodeLeaseKey]*InFlightEpisodeLease
 
-	rssMu        sync.Mutex
-	rssSeenOrder []rssSeenKey
-	rssSeenMap   map[rssSeenKey]time.Time
-	rssMissOrder []rssMissKey
-	rssMissMap   map[rssMissKey]int64 // expiry unix seconds（无堆指针，降低 GC 扫描负担）
-	rssSubSig    map[int64]string
-	rssSubGen    map[int64]uint64
+	rssMu         sync.Mutex
+	rssSeenOrder  []rssSeenKey
+	rssSeenMap    map[rssSeenKey]time.Time
+	rssMissOrder  []rssMissKey
+	rssMissMap    map[rssMissKey]int64 // expiry unix seconds（无堆指针，降低 GC 扫描负担）
+	rssGlobalMiss map[[20]byte]rssGlobalMissEntry
+	rssSubSig     map[int64]string
+	rssSubGen     map[int64]uint64
 
 	rawURLMu    sync.Mutex
 	rawURLs     map[string]rawCandidateURL
@@ -596,6 +605,7 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		leases:         make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
 		rssSeenMap:     make(map[rssSeenKey]time.Time),
 		rssMissMap:     make(map[rssMissKey]int64),
+		rssGlobalMiss:  make(map[[20]byte]rssGlobalMissEntry),
 		rssSubSig:      make(map[int64]string),
 		rssSubGen:      make(map[int64]uint64),
 		rawURLs:        make(map[string]rawCandidateURL),
@@ -4562,10 +4572,13 @@ func (c *SubscribeChain) markRSSSeenWithGen(subID int64, fps []string, now time.
 			}
 		}
 		c.rssSeenOrder = kept
-		for len(c.rssSeenMap) > MaxRSSSeenEntries && len(c.rssSeenOrder) > 0 {
-			evict := c.rssSeenOrder[0]
-			c.rssSeenOrder = c.rssSeenOrder[1:]
-			delete(c.rssSeenMap, evict)
+		if excess := len(c.rssSeenMap) - MaxRSSSeenEntries; excess > 0 && len(c.rssSeenOrder) > 0 {
+			drop := 0
+			for drop < len(c.rssSeenOrder) && len(c.rssSeenMap) > MaxRSSSeenEntries {
+				delete(c.rssSeenMap, c.rssSeenOrder[drop])
+				drop++
+			}
+			c.rssSeenOrder = append([]rssSeenKey(nil), c.rssSeenOrder[drop:]...)
 		}
 	}
 }
@@ -4605,10 +4618,78 @@ func (c *SubscribeChain) markRSSMissWithGen(subID int64, fpHashes [][20]byte, no
 			}
 		}
 		c.rssMissOrder = kept
-		for len(c.rssMissMap) > maxRSSMissEntries && len(c.rssMissOrder) > 0 {
-			evict := c.rssMissOrder[0]
-			c.rssMissOrder = c.rssMissOrder[1:]
-			delete(c.rssMissMap, evict)
+		if len(c.rssMissMap) > maxRSSMissEntries && len(c.rssMissOrder) > 0 {
+			drop := 0
+			for drop < len(c.rssMissOrder) && len(c.rssMissMap) > maxRSSMissEntries {
+				delete(c.rssMissMap, c.rssMissOrder[drop])
+				drop++
+			}
+			c.rssMissOrder = append([]rssMissKey(nil), c.rssMissOrder[drop:]...)
+		}
+	}
+}
+
+func (c *SubscribeChain) filterRSSGlobalMissed(entries []batchRSSEntry, ruleHash [20]byte, now time.Time) []batchRSSEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	nowUnix := now.Unix()
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	if len(c.rssGlobalMiss) == 0 {
+		return entries
+	}
+	kept := entries[:0]
+	for i := range entries {
+		ent := entries[i]
+		if gm, ok := c.rssGlobalMiss[ent.globalMissHash]; ok {
+			if nowUnix >= gm.expUnix {
+				delete(c.rssGlobalMiss, ent.globalMissHash)
+			} else if gm.ruleHash == ruleHash {
+				continue
+			}
+		}
+		kept = append(kept, ent)
+	}
+	return kept
+}
+
+func (c *SubscribeChain) markRSSGlobalMiss(fpHashes [][20]byte, ruleHash [20]byte, expectedGens map[int64]uint64, now time.Time) {
+	if len(fpHashes) == 0 {
+		return
+	}
+	nowUnix := now.Unix()
+	expUnix := now.Add(DefaultRSSSeenTTL).Unix()
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	// 校验所有活跃订阅的代际号未被并发失效/修改，防止过期快照写回毒化新规则
+	for subID, gen := range expectedGens {
+		if gen != 0 && c.rssSubGen[subID] != gen {
+			return
+		}
+	}
+	if c.rssGlobalMiss == nil {
+		c.rssGlobalMiss = make(map[[20]byte]rssGlobalMissEntry, len(fpHashes))
+	}
+	if len(c.rssGlobalMiss)+len(fpHashes) > maxRSSGlobalMissEntries {
+		for k, v := range c.rssGlobalMiss {
+			if nowUnix >= v.expUnix || v.ruleHash != ruleHash {
+				delete(c.rssGlobalMiss, k)
+			}
+		}
+		if len(c.rssGlobalMiss)+len(fpHashes) > maxRSSGlobalMissEntries {
+			for k := range c.rssGlobalMiss {
+				delete(c.rssGlobalMiss, k)
+				if len(c.rssGlobalMiss)+len(fpHashes) <= maxRSSGlobalMissEntries*3/4 {
+					break
+				}
+			}
+		}
+	}
+	for _, h := range fpHashes {
+		c.rssGlobalMiss[h] = rssGlobalMissEntry{
+			ruleHash: ruleHash,
+			expUnix:  expUnix,
 		}
 	}
 }
@@ -4628,6 +4709,7 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 type batchRSSEntry struct {
 	fp             string
 	fpHash         [20]byte
+	globalMissHash [20]byte
 	imdbLower      string
 	torrent        domain.TorrentInfo
 	parsed         *domain.ParsedMedia
@@ -4707,10 +4789,11 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			continue
 		}
 		entries = append(entries, batchRSSEntry{
-			fp:        fp,
-			fpHash:    sha1.Sum([]byte(fp)),
-			imdbLower: strings.ToLower(strings.TrimSpace(t.IMDBID)),
-			torrent:   t,
+			fp:             fp,
+			fpHash:         sha1.Sum([]byte(fp)),
+			globalMissHash: sha1.Sum([]byte(fmt.Sprintf("%d|%s", t.SiteID, fp))),
+			imdbLower:      strings.ToLower(strings.TrimSpace(t.IMDBID)),
+			torrent:        t,
 		})
 	}
 	if len(entries) == 0 {
@@ -4725,9 +4808,13 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		)
 	}
 
-	matchedDownloads := 0
-	matchedSubs := 0
-	evaluatedCount := 0
+	type preparedRSSSub struct {
+		sub    *SubscribeRecord
+		subGen uint64
+		subSig string
+		subCtx *rssSubMatchCtx
+	}
+	activeSubs := make([]preparedRSSSub, 0, len(subs))
 	for _, sub := range subs {
 		if sub == nil {
 			continue
@@ -4738,33 +4825,91 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			continue
 		}
 		subAliases := c.collectSubscribeRSSAliases(ctx, sub)
-		// 同步订阅状态、规则、名称与别名签名并捕获代际号：任意字段变化或并发失效自动丢弃过期缓存回写
-		subGen := c.syncSubscribeRSSSignature(sub.ID, subscribeRSSRuleSignatureWithAliases(sub, subAliases))
-		subCtx := buildRSSSubMatchCtx(sub, subAliases)
+		subSig := subscribeRSSRuleSignatureWithAliases(sub, subAliases)
+		subGen := c.syncSubscribeRSSSignature(sub.ID, subSig)
+		activeSubs = append(activeSubs, preparedRSSSub{
+			sub:    sub,
+			subGen: subGen,
+			subSig: subSig,
+			subCtx: buildRSSSubMatchCtx(sub, subAliases),
+		})
+	}
+	if len(activeSubs) == 0 {
+		return 0, nil
+	}
+
+	// 计算本轮活跃订阅集合的稳定规则快照摘要，用于 O(T) 条目级全局负缓存（消除 S×T 笛卡尔积上限颠簸）
+	sortedOrder := make([]int, len(activeSubs))
+	for i := range sortedOrder {
+		sortedOrder[i] = i
+	}
+	sort.Slice(sortedOrder, func(i, j int) bool {
+		return activeSubs[sortedOrder[i]].sub.ID < activeSubs[sortedOrder[j]].sub.ID
+	})
+	ruleHasher := sha1.New()
+	expectedGens := make(map[int64]uint64, len(activeSubs))
+	for _, idx := range sortedOrder {
+		ps := activeSubs[idx]
+		expectedGens[ps.sub.ID] = ps.subGen
+		_, _ = fmt.Fprintf(ruleHasher, "%d:%d:%d:%s\n", ps.sub.ID, ps.subGen, len(ps.subSig), ps.subSig)
+	}
+	var batchRuleHash [20]byte
+	copy(batchRuleHash[:], ruleHasher.Sum(nil))
+
+	entries = c.filterRSSGlobalMissed(entries, batchRuleHash, now)
+	if len(entries) == 0 {
+		if c.deps.Logger != nil {
+			c.deps.Logger.DebugContext(ctx, "RSS 增量匹配完成（全部命中条目级负缓存，无新增下载）",
+				"count", len(torrents),
+				"evaluated", 0,
+				"matched", 0,
+				"selected", 0,
+				"span_ms", time.Since(startAt).Milliseconds(),
+			)
+		}
+		return 0, nil
+	}
+
+	type rssMatchedWork struct {
+		subID       int64
+		subGen      uint64
+		matching    []indexer.SearchResultItem
+		matchingFPs []string
+	}
+	var (
+		matchedWork     []rssMatchedWork
+		evaluatedCount  int
+		entryMatchedAny = make([]bool, len(entries))
+		entryHadSkip    = make([]bool, len(entries))
+		perSubMissedIdx = make([][]int, len(activeSubs))
+	)
+	for sIdx, ps := range activeSubs {
+		sub := ps.sub
+		subCtx := ps.subCtx
 		skipMask := c.rssBatchSkipMask(sub.ID, entries, now)
 
 		var (
-			matching     []indexer.SearchResultItem
-			matchingFPs  []string
-			missedHashes [][20]byte
+			matching    []indexer.SearchResultItem
+			matchingFPs []string
+			missedIdx   []int
 		)
 		for i := range entries {
 			if skipMask[i] {
+				entryHadSkip[i] = true
 				continue
 			}
 			ent := &entries[i]
 			evaluatedCount++
 
-			// 1. 站点白名单前置短路（免词法解析与 CustomWords 重解析）
+			// 1. 站点白名单前置短路（免词法解析与 CustomWords 重解析；不写入不含 SiteID 的 per-sub rssMissMap，防止跨站同 InfoHash 误杀允许站点）
 			if !subCtx.allowsSite(ent.torrent.SiteID) {
-				missedHashes = append(missedHashes, ent.fpHash)
 				continue
 			}
 
 			// 2. 强 IMDb 快速路径
 			if subCtx.imdbLower != "" && ent.imdbLower != "" {
 				if subCtx.imdbLower != ent.imdbLower {
-					missedHashes = append(missedHashes, ent.fpHash)
+					missedIdx = append(missedIdx, i)
 					continue
 				}
 				candParsed := ent.parsed
@@ -4781,6 +4926,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 						candParsed = ent.parsed
 					}
 				}
+				entryMatchedAny[i] = true
 				matching = append(matching, indexer.SearchResultItem{Torrent: ent.torrent, Parsed: candParsed})
 				matchingFPs = append(matchingFPs, ent.fp)
 				continue
@@ -4810,38 +4956,117 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 				parsedNames = ent.ensureBaseParsedNames()
 			}
 			if rssItemMatchesPrepared(subCtx, candItem, parsedNames, ent.ensureSubAliasSegs()) {
+				entryMatchedAny[i] = true
 				matching = append(matching, candItem)
 				matchingFPs = append(matchingFPs, ent.fp)
 			} else {
-				missedHashes = append(missedHashes, ent.fpHash)
+				missedIdx = append(missedIdx, i)
 			}
 		}
-		if len(missedHashes) > 0 {
-			c.markRSSMissWithGen(sub.ID, missedHashes, now, subGen)
+		perSubMissedIdx[sIdx] = missedIdx
+		if len(matching) > 0 {
+			matchedWork = append(matchedWork, rssMatchedWork{
+				subID:       sub.ID,
+				subGen:      ps.subGen,
+				matching:    matching,
+				matchingFPs: matchingFPs,
+			})
 		}
-		if len(matching) == 0 {
-			continue
+	}
+
+	// 仅在调用未取消时写入负缓存，避免中途取消将未完整评估的条目误写 24h 负缓存。
+	// 全批未命中任何订阅且本轮全部新鲜评估的条目仅写入一维条目级负缓存（按 SiteID|fp 分隔，O(T)），不占用 S×T 的 rssMissMap；
+	// 仅对命中过至少一个订阅（或部分订阅已有旧缓存跳过）的条目写入其余订阅的 rssMissMap。
+	if ctx == nil || ctx.Err() == nil {
+		var globalMissed [][20]byte
+		for i := range entries {
+			if !entryMatchedAny[i] && !entryHadSkip[i] {
+				globalMissed = append(globalMissed, entries[i].globalMissHash)
+			}
 		}
-		matchedSubs++
-		c.expandTotalEpisodeForRSS(ctx, sub.ID, matching)
-		round, serr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss", matching)
+		if len(globalMissed) > 0 {
+			c.markRSSGlobalMiss(globalMissed, batchRuleHash, expectedGens, now)
+		}
+		for sIdx, ps := range activeSubs {
+			missedIdx := perSubMissedIdx[sIdx]
+			if len(missedIdx) == 0 {
+				continue
+			}
+			var subMissed [][20]byte
+			for _, i := range missedIdx {
+				if entryMatchedAny[i] || entryHadSkip[i] {
+					subMissed = append(subMissed, entries[i].fpHash)
+				}
+			}
+			if len(subMissed) > 0 {
+				c.markRSSMissWithGen(ps.sub.ID, subMissed, now, ps.subGen)
+			}
+		}
+	}
+
+	// 对命中的订阅采用有界并发执行（最多 4 路），避免单个正在定时补搜的订阅队头阻塞整轮 RSS 下单
+	matchedSubs := len(matchedWork)
+	matchedDownloads := 0
+	runWork := func(w rssMatchedWork) int {
+		c.expandTotalEpisodeForRSS(ctx, w.subID, w.matching)
+		round, serr := c.ExecuteSubscribeSearch(ctx, w.subID, "rss", w.matching)
 		if serr != nil || round == nil {
-			continue
+			return 0
 		}
-		matchedDownloads += round.SelectedCount
 		// 订阅并发切换至暂停/待定/已删归档跳过时不写入 seen，等待恢复后重评
 		if round.SkipReason == "订阅处于暂停或待定态" || round.SkipReason == "订阅搜索期间已被删除或归档" {
-			continue
+			return round.SelectedCount
 		}
 		// 仅将推送成功或确定性业务跳过的条目写入该订阅的 seen；临时下载器推送失败的条目绝不写入 seen
-		settledFPs := make([]string, 0, len(matchingFPs))
-		for _, fp := range matchingFPs {
+		settledFPs := make([]string, 0, len(w.matchingFPs))
+		for _, fp := range w.matchingFPs {
 			if _, transientFail := round.transientFailedFingerprints[fp]; transientFail {
 				continue
 			}
 			settledFPs = append(settledFPs, fp)
 		}
-		c.markRSSSeenWithGen(sub.ID, settledFPs, now, subGen)
+		c.markRSSSeenWithGen(w.subID, settledFPs, now, w.subGen)
+		return round.SelectedCount
+	}
+	if len(matchedWork) == 1 {
+		matchedDownloads = runWork(matchedWork[0])
+	} else if len(matchedWork) > 1 {
+		workers := 4
+		if len(matchedWork) < workers {
+			workers = len(matchedWork)
+		}
+		jobs := make(chan rssMatchedWork, len(matchedWork))
+		for _, w := range matchedWork {
+			jobs <- w
+		}
+		close(jobs)
+		var (
+			wg    sync.WaitGroup
+			dlMu  sync.Mutex
+		)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil && c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "RSS 并发订阅调度协程异常", "panic", fmt.Sprint(r))
+					}
+				}()
+				for w := range jobs {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					n := runWork(w)
+					if n > 0 {
+						dlMu.Lock()
+						matchedDownloads += n
+						dlMu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	if c.deps.Logger != nil {
 		if matchedDownloads > 0 {
@@ -5319,7 +5544,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	}
 	defer unlock()
 
-	sub, err := c.deps.Repo.GetSubscribe(opCtx, payload.SubscribeID)
+	sub, err := c.getSubscribeLite(opCtx, payload.SubscribeID)
 	if err != nil || sub == nil {
 		return err
 	}
@@ -7362,6 +7587,16 @@ func (c *SubscribeChain) collectSubscribeRSSAliases(ctx context.Context, sub *Su
 				c.aliasMu.Lock()
 				if c.aliasCache == nil {
 					c.aliasCache = make(map[string]cachedMediaAliases)
+				}
+				if len(c.aliasCache) >= 512 {
+					for k, ent := range c.aliasCache {
+						if !now.Before(ent.expiresAt) {
+							delete(c.aliasCache, k)
+						}
+					}
+					if len(c.aliasCache) >= 512 {
+						clear(c.aliasCache)
+					}
 				}
 				c.aliasCache[cacheKey] = cachedMediaAliases{
 					aliases:   fetched,
