@@ -695,3 +695,160 @@ func TestIssue97_ConcurrentStateMutationPreservesAllFingerprints(t *testing.T) {
 		}
 	}
 }
+
+func TestIssue97_SelfLoopOverlapDownloadAndLibraryPathsSkipped(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("same_download_and_library_path", func(t *testing.T) {
+		app, _, _, cleanup := newTestAppAndAuth(t)
+		defer cleanup()
+
+		base := t.TempDir()
+		sharedSameDir := filepath.Join(base, "library", "anime")
+		if err := os.MkdirAll(sharedSameDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sharedSameDir, "Loop.Guard.S01E01.1080p.mkv"), []byte("loop-guard-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := app.DB.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":                    "same_dir_loop",
+				"priority":                0,
+				"download_path":           sharedSameDir,
+				"library_storage":         "local",
+				"library_path":            sharedSameDir,
+				"monitor_type":            "monitor",
+				"transfer_type":           "copy",
+				"media_type":              "电视剧",
+				"library_type_folder":     false,
+				"library_category_folder": false,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		offlineMC := chain.NewMediaChain(
+			app.APIServer.Deps().Recognizer,
+			&offlineMetadataGateway{
+				byTitle: map[string]*domain.MediaInfo{
+					"loop guard": {Type: domain.MediaTypeTV, Title: "Loop Guard", Year: "2025", TMDBID: 990401},
+				},
+			},
+		)
+		tfDeps := transferJobDeps{
+			DB:               app.DB,
+			Config:           app.Config,
+			MediaChain:       offlineMC,
+			Recognizer:       app.APIServer.Deps().Recognizer,
+			CategoryMatcher:  app.APIServer.Deps().CategoryMatcher,
+			TransferChain:    app.TransferChain,
+			DefaultMediaRoot: filepath.Join(app.Bootstrap.ConfigDir, "media"),
+		}
+
+		var outcome scheduler.JobOutcome
+		if err := runDirectoryMonitorWithOptions(ctx, tfDeps, nil, directoryMonitorOptions{
+			NowFn:        func() time.Time { return time.Now().Add(2 * time.Minute) },
+			StableWindow: 30 * time.Second,
+			OnOutcome:    func(o scheduler.JobOutcome) { outcome = o },
+		}); err != nil {
+			t.Fatalf("执行目录监控失败: %v", err)
+		}
+		if outcome.Changed {
+			t.Fatalf("download_path == library_path 时必须跳过防自循环，实际 outcome=%+v", outcome)
+		}
+		if _, total, err := app.DB.ListTransferHistory(ctx, "", nil, 1, 20); err != nil || total != 0 {
+			t.Fatalf("download_path == library_path 不应产生 transferhistory，实际 total=%d err=%v", total, err)
+		}
+	})
+
+	t.Run("download_path_inside_other_library_subtree_including_symlink", func(t *testing.T) {
+		app, _, _, cleanup := newTestAppAndAuth(t)
+		defer cleanup()
+
+		base := t.TempDir()
+		otherMoviesDL := filepath.Join(base, "downloads", "movies")
+		otherMoviesLib := filepath.Join(base, "library", "movies")
+		nestedSubDL := filepath.Join(otherMoviesLib, "incoming_anime")
+		nestedSubLib := filepath.Join(base, "library", "anime")
+		symlinkAliasDL := filepath.Join(base, "downloads", "alias_inside_lib")
+
+		for _, d := range []string{otherMoviesDL, otherMoviesLib, nestedSubDL, nestedSubLib} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(nestedSubDL, symlinkAliasDL); err != nil {
+			t.Fatalf("创建测试 symlink 失败: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedSubDL, "Subtree.Guard.S01E01.1080p.mkv"), []byte("subtree-guard-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := app.DB.SetConfig(ctx, "Directories", []any{
+			map[string]any{
+				"name":            "movies",
+				"priority":        0,
+				"download_path":   otherMoviesDL,
+				"library_storage": "local",
+				"library_path":    otherMoviesLib,
+				"monitor_type":    "downloader",
+				"transfer_type":   "copy",
+			},
+			map[string]any{
+				"name":            "nested_inside_movies_lib",
+				"priority":        1,
+				"download_path":   nestedSubDL,
+				"library_storage": "local",
+				"library_path":    nestedSubLib,
+				"monitor_type":    "monitor",
+				"transfer_type":   "copy",
+			},
+			map[string]any{
+				"name":            "symlink_alias_inside_movies_lib",
+				"priority":        2,
+				"download_path":   symlinkAliasDL,
+				"library_storage": "local",
+				"library_path":    nestedSubLib,
+				"monitor_type":    "monitor",
+				"transfer_type":   "copy",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		offlineMC := chain.NewMediaChain(
+			app.APIServer.Deps().Recognizer,
+			&offlineMetadataGateway{
+				byTitle: map[string]*domain.MediaInfo{
+					"subtree guard": {Type: domain.MediaTypeTV, Title: "Subtree Guard", Year: "2025", TMDBID: 990402},
+				},
+			},
+		)
+		tfDeps := transferJobDeps{
+			DB:               app.DB,
+			Config:           app.Config,
+			MediaChain:       offlineMC,
+			Recognizer:       app.APIServer.Deps().Recognizer,
+			CategoryMatcher:  app.APIServer.Deps().CategoryMatcher,
+			TransferChain:    app.TransferChain,
+			DefaultMediaRoot: filepath.Join(app.Bootstrap.ConfigDir, "media"),
+		}
+
+		var outcome scheduler.JobOutcome
+		if err := runDirectoryMonitorWithOptions(ctx, tfDeps, nil, directoryMonitorOptions{
+			NowFn:        func() time.Time { return time.Now().Add(2 * time.Minute) },
+			StableWindow: 30 * time.Second,
+			OnOutcome:    func(o scheduler.JobOutcome) { outcome = o },
+		}); err != nil {
+			t.Fatalf("执行目录监控失败: %v", err)
+		}
+		if outcome.Changed {
+			t.Fatalf("位于其他规则 library_path 子树内的 download_path（含 symlink 别名）必须被跳过，实际 outcome=%+v", outcome)
+		}
+		if _, total, err := app.DB.ListTransferHistory(ctx, "", nil, 1, 20); err != nil || total != 0 {
+			t.Fatalf("子树重叠规则不应产生 transferhistory，实际 total=%d err=%v", total, err)
+		}
+	})
+}

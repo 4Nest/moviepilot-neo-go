@@ -39,9 +39,15 @@ type directoryMonitorOptions struct {
 	OnOutcome    func(scheduler.JobOutcome)
 }
 
+type overlappingMonitorRoot struct {
+	DownloadPath string
+	LibraryRoot  string
+}
+
 type directoryMonitorScanPlan struct {
 	ScanRoots            []string
 	ExcludedLibraryRoots map[string]struct{}
+	SkippedOverlaps      []overlappingMonitorRoot
 }
 
 var (
@@ -130,6 +136,14 @@ func runDirectoryMonitorWithOptions(
 	}
 
 	plan := collectDirectoryMonitorScanPlan(ctx, deps.DB, localRoot)
+	for _, ov := range plan.SkippedOverlaps {
+		if deps.Logger != nil {
+			deps.Logger.WarnContext(ctx, "跳过与媒体库目录重叠的监控根目录，防止自循环",
+				"download_path", ov.DownloadPath,
+				"library_root", ov.LibraryRoot,
+			)
+		}
+	}
 	if len(plan.ScanRoots) == 0 {
 		emitOutcome(scheduler.JobOutcome{
 			Changed: false,
@@ -192,6 +206,11 @@ func runDirectoryMonitorWithOptions(
 					}
 					if _, isLib := plan.ExcludedLibraryRoots[cleanPath]; isLib {
 						return filepath.SkipDir
+					}
+					if canonDir := canonicalMonitorPath(cleanPath); canonDir != "" {
+						if _, isLib := plan.ExcludedLibraryRoots[canonDir]; isLib {
+							return filepath.SkipDir
+						}
 					}
 				}
 				return nil
@@ -557,15 +576,47 @@ func runDirectoryMonitorWithOptions(
 	return nil
 }
 
+func canonicalMonitorPath(raw string) string {
+	clean := filepath.Clean(strings.TrimSpace(raw))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func isSameOrSubPath(target, root string) bool {
+	if target == "" || root == "" {
+		return false
+	}
+	if target == root {
+		return true
+	}
+	if root == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, root+string(filepath.Separator))
+}
+
+func addExcludedLibraryRoot(dst map[string]struct{}, raw string) {
+	cleanRoot := filepath.Clean(strings.TrimSpace(raw))
+	if cleanRoot == "" || cleanRoot == "." {
+		return
+	}
+	dst[cleanRoot] = struct{}{}
+	if canon := canonicalMonitorPath(cleanRoot); canon != "" {
+		dst[canon] = struct{}{}
+	}
+}
+
 func collectDirectoryMonitorScanPlan(ctx context.Context, database *db.DB, localRoot string) directoryMonitorScanPlan {
 	plan := directoryMonitorScanPlan{
 		ExcludedLibraryRoots: make(map[string]struct{}),
 	}
 	if localRoot != "" {
-		cleanRoot := filepath.Clean(localRoot)
-		if cleanRoot != "" && cleanRoot != "." {
-			plan.ExcludedLibraryRoots[cleanRoot] = struct{}{}
-		}
+		addExcludedLibraryRoot(plan.ExcludedLibraryRoots, localRoot)
 	}
 	if database == nil {
 		return plan
@@ -580,6 +631,7 @@ func collectDirectoryMonitorScanPlan(ctx context.Context, database *db.DB, local
 	}
 
 	seenScan := make(map[string]struct{})
+	var rawScanRoots []string
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -595,10 +647,7 @@ func collectDirectoryMonitorScanPlan(ctx context.Context, database *db.DB, local
 		destStorage := strings.ToLower(strings.TrimSpace(firstMapString(m, "library_storage", "dir_dest_storage")))
 		if destStorage == "" || destStorage == "local" {
 			if libRaw := strings.TrimSpace(firstMapString(m, "library_path", "dir_dest_path")); libRaw != "" {
-				cleanLib := filepath.Clean(libRaw)
-				if cleanLib != "" && cleanLib != "." {
-					plan.ExcludedLibraryRoots[cleanLib] = struct{}{}
-				}
+				addExcludedLibraryRoot(plan.ExcludedLibraryRoots, libRaw)
 			}
 		}
 
@@ -623,7 +672,27 @@ func collectDirectoryMonitorScanPlan(ctx context.Context, database *db.DB, local
 			continue
 		}
 		seenScan[cleanDL] = struct{}{}
-		plan.ScanRoots = append(plan.ScanRoots, cleanDL)
+		rawScanRoots = append(rawScanRoots, cleanDL)
+	}
+
+	// 过滤掉与任一 ExcludedLibraryRoots 重叠（相等或位于其子树内，含 symlink 规范路径比对）的 scanRoot，阻断自循环
+	for _, scanRoot := range rawScanRoots {
+		canonScan := canonicalMonitorPath(scanRoot)
+		overlappedLib := ""
+		for libRoot := range plan.ExcludedLibraryRoots {
+			if isSameOrSubPath(scanRoot, libRoot) || isSameOrSubPath(canonScan, libRoot) {
+				overlappedLib = libRoot
+				break
+			}
+		}
+		if overlappedLib != "" {
+			plan.SkippedOverlaps = append(plan.SkippedOverlaps, overlappingMonitorRoot{
+				DownloadPath: scanRoot,
+				LibraryRoot:  overlappedLib,
+			})
+			continue
+		}
+		plan.ScanRoots = append(plan.ScanRoots, scanRoot)
 	}
 	return plan
 }
