@@ -649,7 +649,7 @@ export default function LoginPage() {
                       onClick={() => setPasswordVisible(v => !v)}
                       aria-label={passwordVisible ? '隐藏密码' : '显示密码'}
                       aria-pressed={passwordVisible}
-                      className="h-full w-[40px] shrink-0 rounded-r-[9px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-50"
+                      className="mp-touch-target h-full w-[44px] sm:w-[40px] shrink-0 rounded-r-[9px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-50"
                     >
                       {passwordVisible ? <EyeOff className="h-[16px] w-[16px]" /> : <Eye className="h-[16px] w-[16px]" />}
                     </button>
@@ -661,7 +661,7 @@ export default function LoginPage() {
               <div className="flex items-center justify-between mt-3 mb-4">
                 <label
                   htmlFor="login-remember"
-                  className="inline-flex items-center gap-2 min-h-[30px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer select-none"
+                  className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[30px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer select-none"
                 >
                   <Checkbox
                     id="login-remember"

@@ -43,6 +43,7 @@ import {
   cn,
   formatBytes,
   toast,
+  useSearchShortcut,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type {
@@ -116,6 +117,7 @@ export default function SitesPage() {
   const [statusFilter, setStatusFilter] = useState<SiteStatusFilter>('all')
   const [typeFilter, setTypeFilter] = useState<SiteTypeFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [sortMode, setSortMode] = useState(false)
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
@@ -601,6 +603,7 @@ export default function SitesPage() {
     SITE_STATUS_FILTER_OPTIONS.find(o => o.value === statusFilter)?.label || '全部状态'
 
   const canDragSort = sortMode && viewMode === 'card' && statusFilter === 'all' && typeFilter === 'all' && !searchQuery.trim()
+  useSearchShortcut(searchInputRef, activeTab === 'list' && sites.length > 0)
   const mobileActiveFilterCount = (statusFilter !== 'all' ? 1 : 0) + (typeFilter !== 'all' ? 1 : 0) + (sortMode ? 1 : 0)
   const selectedSites = useMemo(() => filteredSites.filter(s => selectedIds.has(s.id)), [filteredSites, selectedIds])
 
@@ -687,10 +690,12 @@ export default function SitesPage() {
             <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2">
               <div className="flex items-center gap-2 md:flex-none">
                 <SearchInput
+                  ref={searchInputRef}
                   size="sm"
                   value={searchQuery}
                   onValueChange={setSearchQuery}
                   placeholder="搜索站点或域名..."
+                  title="按 / 快捷聚焦搜索"
                   aria-label="搜索站点或域名"
                   className="flex-1 min-w-0 md:w-52"
                 />
@@ -764,7 +769,7 @@ export default function SitesPage() {
                             />
                             {opt.label}
                           </span>
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="text-xs text-[var(--fg-secondary)] tabular-nums">
                             {filterCounts[opt.value]}
                           </span>
                         </DropdownMenuItem>
@@ -936,7 +941,7 @@ export default function SitesPage() {
                 <span className="font-medium text-[var(--fg-primary)]">
                   正在批量测活 ({batchTestProgress.done} / {batchTestProgress.total})
                 </span>
-                <span className="text-[11px] text-[var(--fg-secondary)]">
+                <span className="text-xs text-[var(--fg-secondary)]">
                   正常 <strong className="text-[var(--status-ok)]">{batchTestProgress.ok}</strong>
                   {batchTestProgress.fail > 0 && (
                     <>

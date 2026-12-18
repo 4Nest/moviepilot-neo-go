@@ -1878,10 +1878,15 @@ export default function SetupWizardPage() {
                               options={[
                                 { value: 'emby', label: 'Emby' },
                                 { value: 'jellyfin', label: 'Jellyfin' },
-                                { value: 'plex', label: 'Plex（只刷新新入库目录，不支持播放加速）' },
+                                { value: 'plex', label: 'Plex' },
                                 { value: 'ugreen', label: '绿联影视（UGOS Pro）' },
                               ]}
                             />
+                            {msType === 'plex' && (
+                              <p className="mt-1 text-xs text-[var(--fg-muted)]">
+                                提示：Plex 仅支持新入库目录刷新，不支持 302 直链播放加速。
+                              </p>
+                            )}
                           </div>
                           <div>
                             <Label htmlFor="wizard-ms-name">实例名称（可选）</Label>

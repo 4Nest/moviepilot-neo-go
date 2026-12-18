@@ -20,7 +20,7 @@ vi.hoisted(() => {
   }
 })
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { TooltipProvider, useToastStore } from '@/design-system'
@@ -91,7 +91,7 @@ describe('添加订阅后是否自动弹出编辑详情偏好设置与全站交�
 
     const secCard = document.getElementById('sec-subscribe-basic')
     expect(secCard).not.toBeNull()
-    const saveBtn = within(secCard!).getByRole('button', { name: /保存/ })
+    const saveBtn = await screen.findByRole('button', { name: /全部保存/ })
     expect(saveBtn).not.toBeDisabled()
     fireEvent.click(saveBtn)
 

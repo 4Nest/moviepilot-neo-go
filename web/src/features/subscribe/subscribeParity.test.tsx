@@ -1267,4 +1267,44 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
       vi.useRealTimers()
     }
   })
+
+  it('明置移动端 2 段类型切换、接入 / 快捷聚焦，且异常订阅自动呈现 4 步内联排障链路条', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') {
+        return [
+          {
+            id: 960,
+            name: '排障剧集示例',
+            year: '2026',
+            type: '电视剧',
+            season: 1,
+            state: 'R',
+            total_episode: 12,
+            lack_episode: 4,
+            last_error_trace_id: 'trace-err-960',
+          },
+        ]
+      }
+      if (path === 'subscribe/calendar') return []
+      return []
+    })
+
+    renderWithProviders(<SubscribePage />)
+    expect(await screen.findAllByText('排障剧集示例')).toBeTruthy()
+
+    // 页头下方存在明置 2 段类型切换 SegmentedControl
+    expect(screen.getByRole('radiogroup', { name: '切换订阅类型' })).toBeInTheDocument()
+
+    // 按 `/` 聚焦桌面搜索框
+    const searchInput = screen.getByRole('textbox', { name: '搜索订阅片名、备注或规则组' })
+    fireEvent.keyDown(window, { key: '/' })
+    expect(document.activeElement).toBe(searchInput)
+
+    // 异常订阅渲染 4 步排障链路条（订阅 → 搜索/匹配 → 下载 → 入库）
+    const strip = screen.getByTestId('subscribe-pipeline-strip')
+    expect(strip.textContent).toContain('排障链路')
+    expect(strip.textContent).toContain('匹配异常')
+    expect(strip.textContent).toContain('站点搜种')
+    expect(strip.textContent).toContain('订阅日志')
+  })
 })

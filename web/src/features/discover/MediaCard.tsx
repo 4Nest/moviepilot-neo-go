@@ -426,8 +426,8 @@ export function MediaCard({
             className={cn(
               'absolute inset-0 flex flex-col items-center justify-center pb-10',
               isLightFallback
-                ? 'bg-[radial-gradient(circle_at_50%_30%,color-mix(in_srgb,var(--accent-primary)_12%,transparent),transparent_65%),linear-gradient(180deg,var(--bg-surface)_0%,var(--bg-sidebar)_100%)] text-[var(--fg-muted)]'
-                : 'bg-[radial-gradient(circle_at_50%_30%,color-mix(in_srgb,var(--accent-primary)_16%,transparent),transparent_65%),var(--media-stage-fallback)] text-white/30',
+                ? 'bg-[linear-gradient(180deg,var(--bg-surface)_0%,var(--bg-sidebar)_100%)] text-[var(--fg-muted)]'
+                : 'bg-[var(--media-stage-fallback)] text-white/30',
             )}
           >
             {typeLabel === '电视剧' ? <Tv className="h-9 w-9" /> : <Film className="h-9 w-9" />}

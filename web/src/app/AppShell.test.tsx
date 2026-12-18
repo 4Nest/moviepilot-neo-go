@@ -142,6 +142,8 @@ describe('AppShell 全局外框整改验证', () => {
     expect(await screen.findByText('账号')).toBeInTheDocument()
     expect(screen.getByText('界面外观')).toBeInTheDocument()
     expect(screen.getByText('系统维护')).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: '设定' })).toBeInTheDocument()
+    expect(screen.queryByText('系统设定')).toBeNull()
     expect(screen.queryByText('隐私保护模式')).toBeNull()
     await waitFor(() => {
       expect(screen.queryByText('初始化向导')).toBeNull()
@@ -155,43 +157,63 @@ describe('AppShell 全局外框整改验证', () => {
     expect(await screen.findByText('初始化向导')).toBeInTheDocument()
   })
 
-  it('折叠侧栏展示分组分隔与中文 aria-label，移动端底部 5 格显示「仪表板 / 订阅 / 下载 / 整理 / 更多」且热区 ≥40px', async () => {
+  it('折叠侧栏展示分组分隔与中文 aria-label，移动端底部 5 格显示「订阅 / 搜索 / 仪表板 / 日历 / 更多」、活跃任务徽点与收敛顶栏', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'download/') {
+        return [{ hash: 'h-active-1', state: 'downloading' }]
+      }
+      if (path === 'transfer/queue') {
+        return []
+      }
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+
     const { container } = renderAppShell()
     fireEvent.click(screen.getByRole('button', { name: '折叠侧边栏' }))
 
-    // 折叠侧栏：隐藏文字标签，保留分组分隔符（发现/订阅/整理/系统）与链接 aria-label
+    // 折叠侧栏：隐藏文字标签，保留分组分隔符（发现/订阅/整理/系统）与链接 aria-label（术语统一为「整理历史」「设定」）
     const sidebar = container.querySelector('aside')
     expect(sidebar).not.toBeNull()
     expect(sidebar?.querySelector('nav a[href="/"]')?.getAttribute('aria-label')).toBe('仪表板')
+    expect(sidebar?.querySelector('nav a[href="/resource"]')?.getAttribute('aria-label')).toBe('搜索结果')
+    expect(sidebar?.querySelector('nav a[href="/history"]')?.getAttribute('aria-label')).toBe('整理历史')
+    expect(sidebar?.querySelector('nav a[href="/settings"]')?.getAttribute('aria-label')).toBe('设定')
     expect(sidebar?.textContent).toContain('发现')
     expect(sidebar?.textContent).toContain('系统')
     expect(sidebar?.querySelector('nav a[href="/logs"]')?.getAttribute('aria-label')).toBe('日志')
 
-    // 移动端主导航 5 格
+    // 移动端主导航 5 格：订阅(/subscribe/tv) | 搜索(/resource) | 仪表板(/) | 日历(/calendar) | 更多
     const mobileNav = screen.getByLabelText('移动端主导航')
-    expect(mobileNav).toHaveTextContent('仪表板')
-    expect(mobileNav).toHaveTextContent('订阅')
-    expect(mobileNav).toHaveTextContent('下载')
-    expect(mobileNav).toHaveTextContent('整理')
-    expect(mobileNav).toHaveTextContent('更多')
-    expect(mobileNav).not.toHaveTextContent('推荐')
-    expect(mobileNav).not.toHaveTextContent('探索')
+    expect(mobileNav.textContent).toBe('订阅搜索仪表板日历更多')
+    expect(mobileNav.querySelector('a[href="/subscribe/tv"]')).not.toBeNull()
+    expect(mobileNav.querySelector('a[href="/resource"]')).not.toBeNull()
+    expect(mobileNav.querySelector('a[href="/"]')).not.toBeNull()
+    expect(mobileNav.querySelector('a[href="/calendar"]')).not.toBeNull()
 
-    // 移动顶栏图标热区 >= 40px (h-10 w-10)
+    // 存在活跃下载任务时，「更多」Tab 展示紧凑徽点
+    expect(await screen.findByTestId('mobile-more-activity-dot')).toBeInTheDocument()
+
+    // 移动顶栏图标热区 >= 40px (h-10 w-10)，且 < sm 移动端顶栏收敛实时日志与隐私开关（收进「更多」抽屉）
     expect(screen.getByRole('button', { name: '打开导航菜单' }).className).toContain('h-10 w-10')
     expect(screen.getByRole('button', { name: '展开搜索' }).className).toContain('h-10 w-10')
-    expect(screen.getByRole('button', { name: '打开实时日志弹窗' }).className).toContain('h-10 w-10')
+    expect(screen.getByRole('button', { name: '打开实时日志弹窗' }).className).toContain('hidden sm:inline-flex')
+    expect(screen.getByRole('button', { name: /隐私模式/ }).className).toContain('hidden sm:inline-flex')
     expect(screen.getByRole('button', { name: '打开通知中心' }).className).toContain('h-10 w-10')
     expect(screen.getByRole('button', { name: '用户菜单' }).className).toContain('h-10 w-10')
 
-    // 打开「更多」抽屉：包含完整分组导航与快捷工具
+    // 打开「更多」抽屉：第一分组为下载与整理，顶部快捷条含隐私模式与实时日志
     fireEvent.click(screen.getByRole('button', { name: '更多' }))
     const drawer = screen.getByRole('dialog', { name: '全部功能' })
-    expect(drawer).toHaveTextContent('推荐')
-    expect(drawer).toHaveTextContent('探索')
-    expect(drawer).toHaveTextContent('播出日历')
+    expect(drawer).toHaveTextContent('下载与整理')
+    expect(drawer).toHaveTextContent('下载管理')
+    expect(drawer).toHaveTextContent('整理历史')
     expect(drawer).toHaveTextContent('文件管理')
     expect(drawer).toHaveTextContent('STRM')
+    expect(drawer).toHaveTextContent('推荐')
+    expect(drawer).toHaveTextContent('探索')
+    expect(drawer).toHaveTextContent('隐私模式')
+    expect(drawer).toHaveTextContent('实时日志')
     expect(drawer).toHaveTextContent('快捷工具')
     expect(drawer).toHaveTextContent('名称识别')
   })

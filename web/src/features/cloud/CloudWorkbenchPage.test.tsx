@@ -239,7 +239,7 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
 
     // 点继续编辑停留在 302 反代 Tab
     fireEvent.click(screen.getByRole('button', { name: '继续编辑' }))
-    expect(screen.getByText('Neo-Warp 302 反代')).toBeTruthy()
+    expect(screen.getByText('Neo-Warp 极速直链引擎')).toBeTruthy()
 
     // 再次切 Tab 并放弃更改后成功切走
     fireEvent.click(screen.getByRole('tab', { name: /云盘总览/ }))
@@ -346,9 +346,27 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
 
     renderCloud('/cloud?tab=settings')
 
-    // 1. 删除语义矛盾的「STRM 访问基址」冗余输入框
+    // 0. 校验三个手风琴分区默认展开/折叠态（仅「115 播放与请求限速」默认展开），以及去工程行话标签与设置直达入口
+    const rateAccordion = await screen.findByRole('button', { name: /115 播放与请求限速/ })
+    const strmAccordion = screen.getByRole('button', { name: /STRM 生成与路径模板/ })
+    const uploadAccordion = screen.getByRole('button', { name: /云端上传与秒传策略/ })
+    expect(rateAccordion.getAttribute('aria-expanded')).toBe('true')
+    expect(strmAccordion.getAttribute('aria-expanded')).toBe('false')
+    expect(uploadAccordion.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.getByLabelText('直链请求速率上限')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /管理 115 \/ 移动云盘账号授权/ })).toBeTruthy()
+
+    // 展开「STRM 生成与路径模板」与「云端上传与秒传策略」分区
+    fireEvent.click(strmAccordion)
+    expect(strmAccordion.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(uploadAccordion)
+    expect(uploadAccordion.getAttribute('aria-expanded')).toBe('true')
+
+    // 1. 删除语义矛盾的「STRM 访问基址」冗余输入框，并验证通俗化标签
     await screen.findByLabelText(/URL 模板表达式/)
     expect(screen.queryByLabelText(/STRM 访问基址/)).toBeNull()
+    expect(screen.getByLabelText('云盘变更实时监听')).toBeTruthy()
+    expect(screen.getByLabelText('云盘定时巡检')).toBeTruthy()
 
     // 2. 模板预设与秒传方案均补齐 radiogroup / radio / aria-checked
     const presetGroup = screen.getByRole('radiogroup', { name: 'STRM URL 模板预设' })
@@ -363,12 +381,13 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     fireEvent.click(advTrigger)
     expect(advTrigger.getAttribute('aria-expanded')).toBe('true')
 
-    // 4. 光标处精准插入变量芯片
+    // 4. 光标处精准插入变量芯片，并在分区头展示未保存提示徽标
     const tplInput = screen.getByLabelText(/URL 模板表达式/) as HTMLInputElement
     fireEvent.change(tplInput, { target: { value: 'https://host/abc' } })
     tplInput.setSelectionRange(13, 13)
     fireEvent.click(screen.getByRole('button', { name: /\{\{filename\}\}/ }))
     expect(tplInput.value).toBe('https://host/{{filename}}abc')
+    expect(within(strmAccordion).getByText('未保存 1 项')).toBeTruthy()
 
     // 5. 转换存量 STRM 先弹出 DangerConfirmDialog，确认后接入 AbortController 且支持取消
     fireEvent.click(screen.getByRole('button', { name: /转换存量 STRM/ }))

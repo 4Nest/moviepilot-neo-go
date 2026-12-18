@@ -128,10 +128,20 @@ describe('FilesPage 行交互与无障碍', () => {
       expect(screen.getByRole('button', { name: '收起 Movies' })).toHaveAttribute('aria-expanded', 'true')
     })
 
-    expect(screen.getByRole('textbox', { name: /按名称过滤/ })).toBeInTheDocument()
-    for (const name of ['根目录', '输入路径跳转', '新建文件夹', '默认路径与快捷目录', '刷新目录树', '区分大小写', '刷新目录']) {
+    const filterInput = screen.getByRole('textbox', { name: /按名称过滤/ })
+    expect(filterInput).toBeInTheDocument()
+    // 按 `/` 快捷聚焦目录过滤框
+    fireEvent.keyDown(window, { key: '/' })
+    expect(document.activeElement).toBe(filterInput)
+
+    for (const name of ['根目录', '输入路径跳转', '新建文件夹', '刷新目录树', '区分大小写', '更多目录操作']) {
       expect(screen.getByRole('button', { name })).toBeInTheDocument()
     }
+    // 低频目录动作收敛进「更多目录操作」菜单
+    fireEvent.keyDown(screen.getByRole('button', { name: '更多目录操作' }), { key: 'Enter' })
+    const moreMenu = await screen.findByRole('menu')
+    expect(within(moreMenu).getByRole('menuitem', { name: /刷新目录/ })).toBeInTheDocument()
+    expect(within(moreMenu).getByRole('menuitem', { name: /默认路径与快捷目录/ })).toBeInTheDocument()
   })
 
   it('隐私模式全覆盖 .mp-privacy 且抑制敏感原生 title', async () => {

@@ -45,7 +45,7 @@ export const toast = {
   warning: (title: string, description?: string) =>
     useToastStore.getState().push({ title, description, tone: 'warn', duration: 3600 }),
   error: (title: string, description?: string) =>
-    useToastStore.getState().push({ title, description, tone: 'err', duration: 5000 }),
+    useToastStore.getState().push({ title, description, tone: 'err', duration: 6000 }),
 }
 
 const TONE_META: Record<
@@ -127,9 +127,12 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: strin
   const { Icon, iconClass, barClass } = TONE_META[item.tone] || TONE_META.accent
   const hasDesc = Boolean(item.description)
 
+  const isErr = item.tone === 'err'
+
   return (
     <div
-      role="status"
+      role={isErr ? 'alert' : 'status'}
+      aria-live={isErr ? 'assertive' : 'polite'}
       data-toast-state={leaving ? 'leaving' : 'open'}
       style={{ '--mp-toast-duration': `${duration}ms` } as React.CSSProperties}
       onMouseEnter={() => {

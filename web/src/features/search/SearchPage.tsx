@@ -5,18 +5,19 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
-  ChevronRight,
   Compass,
   Download,
   Filter,
   LayoutGrid,
   List,
   Loader2,
+  MoreHorizontal,
   RefreshCw,
   Search,
   ShieldAlert,
   SlidersHorizontal,
   Square,
+  Stethoscope,
 } from 'lucide-react'
 import {
   Badge,
@@ -726,7 +727,7 @@ export default function SearchPage() {
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 shrink-0">
-            站点资源
+            搜索结果
           </h1>
 
           {contextLabel && (
@@ -773,15 +774,6 @@ export default function SearchPage() {
                     />
                   </label>
                 )}
-                <button
-                  type="button"
-                  aria-label="查看搜索诊断"
-                  onClick={() => setDiagExpanded(true)}
-                  className="inline-flex items-center gap-0.5 h-[22px] px-1.5 rounded-[6px] mp-touch-target text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
-                >
-                  <span>诊断</span>
-                  <ChevronRight className="h-3 w-3" />
-                </button>
               </div>
             </>
           )}
@@ -917,55 +909,61 @@ export default function SearchPage() {
               <span className="hidden sm:inline">批量</span>
             </Button>
 
-            {/* 卡片 / 列表双视图切换 */}
-            <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px] rounded-lg">
-              <button
-                type="button"
-                aria-label="卡片视图"
-                title="卡片视图"
-                onClick={() => persistViewType('card')}
-                className={cn(
-                  'h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
-                  viewType === 'card'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label="列表视图"
-                title="列表视图"
-                onClick={() => persistViewType('row')}
-                className={cn(
-                  'h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
-                  viewType === 'row'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                <List className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {/* 搜索中显示「停止」，常态原位显示「重新搜索」，避免移动端多出一个按钮折成孤岛 */}
+            {/* 4. 搜索中显示「停止」，常态收敛为「更多」菜单（收纳视图切换、重新搜索、搜索诊断，确保页头 ≤4 主控点） */}
             {searching ? (
               <Button variant="danger" size="sm" onClick={stopSearch}>
                 <Square className="h-3.5 w-3.5" />
                 停止
               </Button>
             ) : (
-              <Button
-                size="icon"
-                variant="secondary"
-                title="重新搜索"
-                aria-label="重新搜索"
-                disabled={!canResearch}
-                onClick={handleRefreshSearch}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    aria-label="更多搜索操作"
+                    title="更多搜索操作"
+                    className="mp-touch-target"
+                  >
+                    <MoreHorizontal className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">更多</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[180px]">
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">视图模式</div>
+                  <DropdownMenuItem
+                    onSelect={() => persistViewType('card')}
+                    className="justify-between"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <LayoutGrid className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      卡片视图
+                    </span>
+                    {viewType === 'card' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => persistViewType('row')}
+                    className="justify-between"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <List className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      列表视图
+                    </span>
+                    {viewType === 'row' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem disabled={!canResearch} onSelect={handleRefreshSearch}>
+                    <RefreshCw className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    重新搜索
+                  </DropdownMenuItem>
+                  {(results.length > 0 || progress.sites.length > 0) && (
+                    <DropdownMenuItem onSelect={() => setDiagExpanded(true)}>
+                      <Stethoscope className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      查看搜索诊断
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             )}
           </div>
         )}

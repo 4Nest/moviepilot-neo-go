@@ -39,7 +39,6 @@ import {
   MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
-  Pause,
   Play,
   Plus,
   Redo2,
@@ -85,10 +84,12 @@ import {
   SegmentedControl,
   Select,
   Skeleton,
+  Switch,
   Textarea,
   cn,
   formatRelativeTime,
   toast,
+  useSearchShortcut,
   useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -2392,6 +2393,9 @@ export default function WorkflowsPage() {
   }
 
   // 计数与过滤
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  useSearchShortcut(searchInputRef, !editorWf && !metaDialogWf && !templateDialogOpen && !transferDialogMode)
+
   const stateCounts = useMemo(() => {
     const counts: Record<'all' | WfStateCode, number> = { all: workflows.length, R: 0, W: 0, S: 0, F: 0, P: 0 }
     for (const w of workflows) {
@@ -2448,19 +2452,16 @@ export default function WorkflowsPage() {
                   />
                 </div>
                 <SearchInput
+                  ref={searchInputRef}
                   size="sm"
                   value={search}
                   onValueChange={setSearch}
-                  placeholder="搜索工作流..."
+                  placeholder="搜索工作流 (按 / 聚焦)"
                   aria-label="搜索工作流"
-                  className="w-full sm:w-40 lg:w-48"
+                  className="w-full sm:w-44 lg:w-52"
                 />
               </>
             )}
-            <Button size="sm" variant="secondary" className="h-9 sm:h-8" onClick={() => setTemplateDialogOpen(true)}>
-              <Sparkles className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">模板</span>
-            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -2474,6 +2475,10 @@ export default function WorkflowsPage() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setTemplateDialogOpen(true)}>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  从模板创建
+                </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => void listQ.refetch()}>
                   <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
                   刷新工作流
@@ -2633,21 +2638,18 @@ export default function WorkflowsPage() {
                             <Edit3 className="h-3.5 w-3.5" />
                             编辑基本信息
                           </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => openCanvasEditor(wf)}>
-                            <Sliders className="h-3.5 w-3.5" />
-                            编排画布
-                          </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => openCanvasEditor(wf, true)}>
                             <FlaskConical className="h-3.5 w-3.5" />
                             Dry-Run 模拟推演
                           </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => setResetTarget(wf)}>
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            重置状态
-                          </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => openLogModal({ scope: 'workflow', search: wf.name })}>
                             <ScrollText className="h-3.5 w-3.5" />
                             查看运行日志
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem onSelect={() => setResetTarget(wf)}>
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            重置状态
                           </DropdownMenuItem>
                           <DropdownMenuItem onSelect={() => openExportWorkflows([wf])}>
                             <Download className="h-3.5 w-3.5" />
@@ -2749,25 +2751,17 @@ export default function WorkflowsPage() {
                       )}
                     </div>
 
-                    <div className="relative z-10 flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
+                    <div className="relative z-10 flex items-center gap-1.5 shrink-0">
+                      <Switch
+                        checked={!isPaused}
                         disabled={isWfBusy}
-                        onClick={() => {
-                          if (isWfBusy) return
-                          runActionMut.mutate({ id: wf.id, op: isPaused ? 'start' : 'pause' })
-                        }}
+                        aria-label={isPaused ? `启用工作流：${wf.name}` : `暂停工作流：${wf.name}`}
                         title={isPaused ? '启用工作流' : '暂停工作流'}
-                        className={cn(
-                          'h-10 px-3 sm:h-[26px] sm:px-2 rounded-[7px] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
-                          isPaused
-                            ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] hover:brightness-110'
-                            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                        )}
-                      >
-                        {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-                        {isPaused ? '启用' : '暂停'}
-                      </button>
+                        onCheckedChange={checked => {
+                          if (isWfBusy) return
+                          runActionMut.mutate({ id: wf.id, op: checked ? 'start' : 'pause' })
+                        }}
+                      />
 
                       <button
                         type="button"
@@ -2776,21 +2770,22 @@ export default function WorkflowsPage() {
                           if (isWfBusy) return
                           runActionMut.mutate({ id: wf.id, op: 'run' })
                         }}
-                        title="立即执行"
+                        title="立即运行"
                         aria-label={`立即执行：${wf.name}`}
-                        className="h-10 w-10 sm:h-[26px] sm:w-[26px] rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        <Play className="h-3 w-3" />
+                        <Play className="h-3 w-3 shrink-0" />
+                        <span>立即运行</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => openCanvasEditor(wf)}
-                        title="编排画布"
-                        className="h-10 px-3 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        title="编辑画布"
+                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                       >
-                        <Sliders className="h-3 w-3" />
-                        编排
+                        <Sliders className="h-3 w-3 shrink-0" />
+                        <span>编辑画布</span>
                       </button>
                     </div>
                   </div>

@@ -174,7 +174,9 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
 
     const { unmount } = renderWithRouter(<DiscoverPage />, ['/discover'])
     fireEvent.click(screen.getByRole('button', { name: '电视剧' }))
-    fireEvent.click(screen.getByRole('button', { name: '首播时间' }))
+    const sortTrigger = screen.getByRole('button', { name: 'TMDB 排序方式' })
+    fireEvent.keyDown(sortTrigger, { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /首播时间/ }))
     fireEvent.click(screen.getByRole('button', { name: /^筛选/ }))
     fireEvent.click(screen.getByRole('button', { name: '动作冒险' }))
     fireEvent.click(screen.getByRole('button', { name: '2010s' }))

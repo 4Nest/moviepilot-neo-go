@@ -31,6 +31,7 @@ import {
   Info,
   Loader2,
   MinusCircle,
+  MoreHorizontal,
   MoreVertical,
   PanelLeft,
   Pencil,
@@ -64,14 +65,12 @@ import {
   Input,
   Label,
   PageTitle,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
   ProgressBar,
   Skeleton,
   cn,
   formatBytes,
   toast,
+  useSearchShortcut,
 } from '@/design-system'
 import { api, apiRequest } from '@/lib/api/client'
 import type { Cloud115AccountInfo, FileItem, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
@@ -735,6 +734,10 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
       stopTreeDrag()
     }
   }, [stopTreeDrag])
+
+  // 全局 `/` 快捷键聚焦目录过滤输入框
+  const filterInputRef = useRef<HTMLInputElement | null>(null)
+  useSearchShortcut(filterInputRef, !editingPath)
 
   // Esc 退出多选或路径编辑
   useEffect(() => {
@@ -1481,9 +1484,9 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
           </div>
         )}
 
-        {/* 一级 52px 主工具栏 */}
-        <div className="min-h-[52px] px-4 py-1.5 sm:py-0 border-b border-[var(--mp-hairline)] flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
-          {/* 左：存储切换胶囊 */}
+        {/* 单层 52px 主工具栏（≤4 核心组：存储切换 / 路径面包屑 / 目录过滤 / 高频操作与更多） */}
+        <div className="min-h-[52px] px-4 py-2 sm:py-1.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center gap-2 shrink-0">
+          {/* 1. 存储切换胶囊 */}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -1514,8 +1517,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* 中：可编辑面包屑 / 路径直输栏（移动端独占一行避免被左右操作按钮挤压裁切） */}
-          <div className="flex-1 min-w-0 max-sm:order-last max-sm:basis-full max-sm:w-full h-8 max-sm:h-10 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
+          {/* 2. 可编辑面包屑 / 路径直输栏（内置根目录、返回上级、路径编辑） */}
+          <div className="flex-1 min-w-[200px] max-sm:order-last max-sm:basis-full max-sm:w-full h-8 max-sm:h-10 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
             {editingPath ? (
               <form
                 className="flex items-center gap-1 w-full"
@@ -1597,6 +1600,18 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   })}
                 </div>
 
+                {currentPath !== '/' && (
+                  <button
+                    type="button"
+                    onClick={() => navigateTo(parentPathOf(currentPath))}
+                    title="返回上级目录"
+                    aria-label="返回上级目录"
+                    className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -1613,138 +1628,173 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
             )}
           </div>
 
-          {/* 右操作按钮组：排序 / 返回上级 / 新建文件夹 / 默认路径与快捷目录 */}
-          <div className="flex items-center gap-1 shrink-0 max-sm:ml-auto">
-            <Button
-              size="icon"
-              variant="ghost"
-              className="max-sm:h-10 max-sm:w-10"
-              onClick={() => toggleSort(sortBy === 'name' ? 'time' : 'name')}
-              title={sortBy === 'name' ? '当前按名称排序，点击切按时间排序' : '当前按时间排序，点击切按名称排序'}
-              aria-label={sortBy === 'name' ? '当前按名称排序，切换为按时间排序' : '当前按时间排序，切换为按名称排序'}
-            >
-              {sortBy === 'name' ? <ArrowDownAZ className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
-            </Button>
-
-            {currentPath !== '/' && (
-              <Button
-                size="icon"
-                variant="ghost"
-                className="max-sm:h-10 max-sm:w-10"
-                onClick={() => navigateTo(parentPathOf(currentPath))}
-                title="返回上级目录"
-                aria-label="返回上级目录"
-              >
-                <ArrowUp className="h-4 w-4" />
-              </Button>
+          {/* 3. 目录名称过滤框（支持 * / ? 通配符，`/` 快捷聚焦，内置大小写切换） */}
+          <div className="relative w-[180px] lg:w-[228px] max-sm:flex-1 max-sm:min-w-[140px] shrink-0">
+            {isWildcard ? (
+              <Asterisk className="h-3.5 w-3.5 text-[var(--accent-text)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            ) : (
+              <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             )}
-
-            <Button
-              size="icon"
-              variant="ghost"
-              className="max-sm:h-10 max-sm:w-10"
-              onClick={() => setMkdirOpen(true)}
-              title="新建文件夹"
-              aria-label="新建文件夹"
+            <Input
+              ref={filterInputRef}
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="过滤名称 (* 通配符，/ 聚焦)"
+              aria-label="按名称过滤当前目录（支持 * 与 ? 通配符）"
+              className="pl-8 pr-8 h-8 max-sm:h-10 text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => setCaseSensitive(prev => !prev)}
+              title={caseSensitive ? '区分大小写（已开启）' : '忽略大小写（点击开启区分大小写）'}
+              aria-label="区分大小写"
+              aria-pressed={caseSensitive}
+              className={cn(
+                'mp-touch-target absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer',
+                caseSensitive
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+              )}
             >
-              <FolderPlus className="h-4 w-4" />
-            </Button>
+              <CaseSensitive className="h-3.5 w-3.5" />
+            </button>
+          </div>
 
-            <Popover open={shortcutOpen} onOpenChange={setShortcutOpen}>
-              <PopoverTrigger asChild>
+          {/* 4. 右侧动作组：多选批量条 / 高频带标签按钮（新建 + 多选 + 更多） */}
+          <div className="flex items-center gap-1.5 shrink-0 max-sm:ml-auto">
+            {multiSelectMode ? (
+              <>
                 <Button
-                  size="icon"
+                  size="xs"
                   variant="ghost"
-                  className={cn(
-                    'max-sm:h-10 max-sm:w-10',
-                    isCurrentDefault && 'text-[var(--accent-text)] bg-[var(--accent-soft)]',
-                  )}
-                  title="默认路径与快捷目录"
-                  aria-label="默认路径与快捷目录"
+                  className="max-sm:h-9"
+                  onClick={() => {
+                    if (allFilteredSelected) {
+                      setSelectedPaths({})
+                    } else {
+                      const next: Record<string, FileItem> = {}
+                      for (const i of filteredItems) next[i.path] = i
+                      setSelectedPaths(next)
+                    }
+                  }}
                 >
-                  <Home className="h-4 w-4" />
+                  {allFilteredSelected ? '取消全选' : '全选'}
                 </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-72 space-y-3">
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-[var(--fg-primary)]">
-                    {currentStorageMeta.name} · 默认打开路径
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      value={defaultPathDraft}
-                      onChange={e => setDefaultPathDraft(e.target.value)}
-                      placeholder="/downloads"
-                      aria-label={`${currentStorageMeta.name}默认打开路径`}
-                      className="h-7.5 text-xs font-mono mp-privacy"
-                    />
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      onClick={() => {
-                        void persistDefaultPathRemote(storage, defaultPathDraft)
-                        toast.success('已保存默认路径')
-                      }}
-                    >
-                      保存
+                {selectedArray.length > 0 && (
+                  <div className="hidden sm:flex items-center gap-1.5">
+                    <Badge tone="neutral">已选 {selectedArray.length} 项</Badge>
+                    <Button size="xs" variant="secondary" onClick={() => openScrapeDialog(selectedArray)}>
+                      <Sparkles className="h-3 w-3" />
+                      批量刮削
+                    </Button>
+                    <Button size="xs" variant="primary" onClick={() => openTransferDialog(selectedArray)}>
+                      <Wand2 className="h-3 w-3" />
+                      批量整理
+                    </Button>
+                    <span className="mx-0.5 h-4 w-px bg-[var(--mp-hairline)]" aria-hidden="true" />
+                    <Button size="xs" variant="danger" onClick={() => openDeleteDialog(selectedArray)}>
+                      <Trash2 className="h-3 w-3" />
+                      删除
                     </Button>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      className="flex-1"
-                      onClick={() => {
-                        setDefaultPathDraft(currentPath)
-                        void persistDefaultPathRemote(storage, currentPath)
-                        toast.success(`已设当前目录为默认：${currentPath}`)
-                      }}
-                    >
-                      设为当前目录
-                    </Button>
-                    {savedDefaultPath && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => {
-                          setDefaultPathDraft('')
-                          void persistDefaultPathRemote(storage, '')
-                          toast.info('已清除默认路径')
-                        }}
-                      >
-                        清除
-                      </Button>
-                    )}
-                  </div>
-                </div>
+                )}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="max-sm:h-9"
+                  onClick={() => {
+                    setMultiSelectMode(false)
+                    setSelectedPaths({})
+                  }}
+                >
+                  完成
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="max-sm:h-10"
+                  onClick={() => setMkdirOpen(true)}
+                  title="新建文件夹"
+                  aria-label="新建文件夹"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  <span className="hidden lg:inline">新建</span>
+                </Button>
 
-                <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-1 max-h-56 overflow-y-auto">
-                  <div className="text-[11px] font-medium text-[var(--fg-muted)] px-1">快捷目录</div>
-                  {dynamicQuickDirs.map(sc => (
-                    <button
-                      key={`${sc.label}-${sc.path}`}
-                      type="button"
-                      onClick={() => {
-                        navigateTo(sc.path)
-                        setShortcutOpen(false)
-                      }}
-                      className={cn(
-                        'mp-tile w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs cursor-pointer',
-                        currentPath === sc.path && 'is-selected',
-                      )}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="max-sm:h-10"
+                  onClick={() => setMultiSelectMode(true)}
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  <span>多选</span>
+                </Button>
+
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="max-sm:h-10"
+                      title="更多目录操作"
+                      aria-label="更多目录操作"
                     >
-                      <span className="font-medium text-[var(--fg-primary)] truncate">{sc.label}</span>
-                      <span
-                        className="font-mono text-[11px] text-[var(--fg-muted)] truncate max-w-[140px] mp-privacy"
-                        title={privacyMode ? undefined : sc.path}
-                      >
-                        {sc.path}
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">更多</span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="min-w-[196px]">
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        void listQ.refetch()
+                        if (isCloudStorage) void u115UsageQ.refetch()
+                      }}
+                    >
+                      <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+                      刷新目录
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setShortcutOpen(true)}>
+                      <Home className="h-3.5 w-3.5" />
+                      <span>默认路径与快捷目录</span>
+                      {isCurrentDefault && <Check className="h-3.5 w-3.5 ml-auto text-[var(--accent-text)]" />}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="hidden md:flex"
+                      onSelect={() => setTreeOpen(prev => !prev)}
+                    >
+                      <PanelLeft className="h-3.5 w-3.5" />
+                      {treeOpen ? '收起目录树' : '展开目录树'}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">排序方式</div>
+                    <DropdownMenuItem
+                      onSelect={() => toggleSort('name')}
+                      className="justify-between"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <ArrowDownAZ className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                        按名称排序
                       </span>
-                    </button>
-                  ))}
-                </div>
-              </PopoverContent>
-            </Popover>
+                      {sortBy === 'name' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => toggleSort('time')}
+                      className="justify-between"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Clock className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                        按修改时间排序
+                      </span>
+                      {sortBy === 'time' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </>
+            )}
           </div>
         </div>
 
@@ -1855,67 +1905,12 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
           {/* 右侧文件舞台 */}
           <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-            {/* 二级 48px 子工具栏 */}
-            <div className="min-h-[48px] px-4 py-2 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-1.5 flex-wrap flex-1 min-w-0">
-                {/* 目录树显隐键 */}
-                <button
-                  type="button"
-                  onClick={() => setTreeOpen(prev => !prev)}
-                  title={treeOpen ? '收起目录树' : '展开目录树'}
-                  aria-label={treeOpen ? '收起目录树' : '展开目录树'}
-                  aria-pressed={treeOpen}
-                  className={cn(
-                    'mp-touch-target hidden md:inline-flex h-8 w-8 rounded-lg items-center justify-center border transition-colors cursor-pointer shrink-0',
-                    treeOpen
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
-                      : 'bg-[var(--surface-recessed)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                  )}
-                >
-                  <PanelLeft className="h-4 w-4" />
-                </button>
-
-                {/* 名称过滤框（支持 * / ? 通配符） */}
-                <div className="relative flex-1 max-w-[260px] min-w-[140px]">
-                  {isWildcard ? (
-                    <Asterisk className="h-3.5 w-3.5 text-[var(--accent-text)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  ) : (
-                    <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  )}
-                  <Input
-                    value={search}
-                    onChange={e => setSearch(e.target.value)}
-                    placeholder="过滤名称（支持 * 通配符）..."
-                    aria-label="按名称过滤当前目录（支持 * 与 ? 通配符）"
-                    className="pl-8 h-8 max-sm:h-10 text-xs"
-                  />
-                </div>
-
-                {/* 大小写敏感开关 */}
-                <button
-                  type="button"
-                  onClick={() => setCaseSensitive(prev => !prev)}
-                  title={caseSensitive ? '区分大小写（已开启）' : '忽略大小写'}
-                  aria-label="区分大小写"
-                  aria-pressed={caseSensitive}
-                  className={cn(
-                    'mp-touch-target h-8 w-8 max-sm:h-10 max-sm:w-10 rounded-lg inline-flex items-center justify-center border transition-colors cursor-pointer shrink-0',
-                    caseSensitive
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
-                      : 'bg-transparent text-[var(--fg-muted)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  <CaseSensitive className="h-4 w-4" />
-                </button>
-
-                {/* 目录统计文案 */}
-                <span className="text-xs text-[var(--fg-muted)] tabular-nums ml-1 hidden sm:inline">
-                  {statsText}
-                </span>
-
-                {/* 云盘账号与余量胶囊（115 / 移动云盘） */}
+            {/* 极简状态条（仅展示目录统计与云盘余量，消除冗余二级工具栏按钮堆叠） */}
+            {(statsText || (isCloudStorage && u115UsageQ.data?.configured)) && (
+              <div className="min-h-[30px] px-4 py-1 border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)] shrink-0">
+                <span className="tabular-nums">{statsText}</span>
                 {isCloudStorage && u115UsageQ.data?.configured && (
-                  <div className="hidden lg:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] border border-[var(--mp-hairline)] text-[11px] text-[var(--fg-secondary)]">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
                     <Cloud className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
                     {u115UsageQ.data.user_name && (
                       <span className="font-medium text-[var(--fg-primary)] max-w-[110px] truncate mp-privacy">
@@ -1936,85 +1931,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   </div>
                 )}
               </div>
-
-              {/* 右侧多选批量操作 / 常规操作（移动端批量动作收口至底部吸底拇指栏，保持顶部简洁） */}
-              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                {multiSelectMode ? (
-                  <>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="max-sm:h-9"
-                      onClick={() => {
-                        if (allFilteredSelected) {
-                          setSelectedPaths({})
-                        } else {
-                          const next: Record<string, FileItem> = {}
-                          for (const i of filteredItems) next[i.path] = i
-                          setSelectedPaths(next)
-                        }
-                      }}
-                    >
-                      {allFilteredSelected ? '取消全选' : '全选'}
-                    </Button>
-                    {selectedArray.length > 0 && (
-                      <div className="hidden sm:flex items-center gap-1.5">
-                        <Badge tone="neutral">已选 {selectedArray.length} 项</Badge>
-                        <Button size="xs" variant="secondary" onClick={() => openScrapeDialog(selectedArray)}>
-                          <Sparkles className="h-3 w-3" />
-                          批量刮削
-                        </Button>
-                        <Button size="xs" variant="primary" onClick={() => openTransferDialog(selectedArray)}>
-                          <Wand2 className="h-3 w-3" />
-                          批量整理
-                        </Button>
-                        <span className="mx-1 h-4 w-px bg-[var(--mp-hairline)]" aria-hidden="true" />
-                        <Button size="xs" variant="danger" onClick={() => openDeleteDialog(selectedArray)}>
-                          <Trash2 className="h-3 w-3" />
-                          删除
-                        </Button>
-                      </div>
-                    )}
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="max-sm:h-9"
-                      onClick={() => {
-                        setMultiSelectMode(false)
-                        setSelectedPaths({})
-                      }}
-                    >
-                      完成
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="max-sm:h-10 max-sm:w-10"
-                      onClick={() => {
-                        void listQ.refetch()
-                        if (isCloudStorage) void u115UsageQ.refetch()
-                      }}
-                      title="刷新目录"
-                      aria-label="刷新目录"
-                    >
-                      <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="max-sm:h-10"
-                      onClick={() => setMultiSelectMode(true)}
-                    >
-                      <CheckSquare className="h-3.5 w-3.5" />
-                      多选
-                    </Button>
-                  </>
-                )}
-              </div>
-            </div>
+            )}
 
             {/* 桌面 36px 常驻列头（切路径保持挂载不闪烁） */}
             <div className="hidden sm:flex h-9 px-4 border-b border-[var(--mp-hairline)] items-center gap-3 text-xs font-medium text-[var(--fg-muted)] shrink-0 select-none">
@@ -2066,7 +1983,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
                     description={
                       storage === 'u139'
-                        ? '请前往「系统设置 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
+                        ? '请前往「设定 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
                         : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
                     }
                     action={
@@ -2997,6 +2914,97 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
           void queryClient.invalidateQueries({ queryKey: ['storage', 'list', storage, currentPath] })
         }}
       />
+
+      {/* 默认路径与快捷目录弹窗（从主栏「更多」菜单进入，消除纯图标猜谜） */}
+      <Dialog open={shortcutOpen} onOpenChange={setShortcutOpen}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>{currentStorageMeta.name} · 默认路径与快捷目录</DialogTitle>
+            <DialogDescription>配置当前存储默认打开的目录路径，或一键跳转至常用媒体目录</DialogDescription>
+          </DialogHeader>
+          <DialogBody className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="files-default-path-input">默认打开路径</Label>
+                {isCurrentDefault && <Badge tone="accent">当前目录已是默认</Badge>}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  id="files-default-path-input"
+                  value={defaultPathDraft}
+                  onChange={e => setDefaultPathDraft(e.target.value)}
+                  placeholder="/downloads"
+                  aria-label={`${currentStorageMeta.name}默认打开路径`}
+                  className="h-8 text-xs font-mono mp-privacy"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    void persistDefaultPathRemote(storage, defaultPathDraft)
+                    toast.success('已保存默认路径')
+                  }}
+                >
+                  保存
+                </Button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className="flex-1"
+                  onClick={() => {
+                    setDefaultPathDraft(currentPath)
+                    void persistDefaultPathRemote(storage, currentPath)
+                    toast.success(`已设当前目录为默认：${currentPath}`)
+                  }}
+                >
+                  设为当前目录
+                </Button>
+                {savedDefaultPath && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setDefaultPathDraft('')
+                      void persistDefaultPathRemote(storage, '')
+                      toast.info('已清除默认路径')
+                    }}
+                  >
+                    清除
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-1.5 max-h-60 overflow-y-auto">
+              <div className="text-[11px] font-medium text-[var(--fg-muted)] px-1">快捷目录</div>
+              {dynamicQuickDirs.map(sc => (
+                <button
+                  key={`${sc.label}-${sc.path}`}
+                  type="button"
+                  onClick={() => {
+                    navigateTo(sc.path)
+                    setShortcutOpen(false)
+                  }}
+                  className={cn(
+                    'mp-tile w-full px-2.5 py-2 text-left flex items-center justify-between gap-2 text-xs cursor-pointer',
+                    currentPath === sc.path && 'is-selected',
+                  )}
+                >
+                  <span className="font-medium text-[var(--fg-primary)] truncate">{sc.label}</span>
+                  <span
+                    className="font-mono text-[11px] text-[var(--fg-muted)] truncate max-w-[180px] mp-privacy"
+                    title={privacyMode ? undefined : sc.path}
+                  >
+                    {sc.path}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
 
       {/* 独立原地刮削弹窗（调用 POST media/scrape/{storage} 原地生成 NFO/海报，不移动文件） */}
       <ScrapeDialog

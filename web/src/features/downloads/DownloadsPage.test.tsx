@@ -328,4 +328,72 @@ describe('DownloadsPage', () => {
     expect(screen.queryByText('50%')).not.toBeInTheDocument()
     expect(screen.queryByText('100%')).not.toBeInTheDocument()
   })
+
+  it('支持 / 快捷聚焦筛选、多选模式底部浮动批量操作栏及 DangerConfirmDialog 批量删种', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async path => {
+      if (path === 'download/clients') {
+        return [{ name: 'qBittorrent', type: 'qbittorrent' }]
+      }
+      if (path === 'download/') {
+        return [
+          {
+            hash: 'h-batch-1',
+            title: '批量片A',
+            name: 'Batch.A.2025.mkv',
+            progress: 40,
+            state: 'downloading',
+            size: 1024 * 1024 * 100,
+            downloader: 'qBittorrent',
+            dlspeed: 1024,
+            upspeed: 0,
+          },
+          {
+            hash: 'h-batch-2',
+            title: '批量片B',
+            name: 'Batch.B.2025.mkv',
+            progress: 60,
+            state: 'pausedDL',
+            size: 1024 * 1024 * 200,
+            downloader: 'qBittorrent',
+            dlspeed: 0,
+            upspeed: 0,
+          },
+        ]
+      }
+      return []
+    })
+
+    const deleteSpy = vi.spyOn(api, 'delete').mockResolvedValue({ success: true })
+
+    renderDownloads()
+    expect(await screen.findByText('批量片A')).toBeInTheDocument()
+
+    // 1. 按 / 快捷聚焦搜索筛选框
+    const searchInput = screen.getByLabelText('筛选种子名称、站点或路径')
+    fireEvent.keyDown(window, { key: '/' })
+    expect(document.activeElement).toBe(searchInput)
+    searchInput.blur()
+
+    // 2. 开启多选模式，勾选两个任务后显示底部浮动批量操作栏
+    fireEvent.click(screen.getByRole('button', { name: '多选' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择任务 批量片A' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择任务 批量片B' }))
+
+    const batchBar = await screen.findByTestId('downloads-batch-bar')
+    expect(batchBar).toHaveTextContent('已选 2 项')
+    expect(batchBar).toHaveTextContent('批量暂停')
+    expect(batchBar).toHaveTextContent('批量恢复')
+    expect(batchBar).toHaveTextContent('批量删除')
+    expect(batchBar).toHaveTextContent('取消')
+
+    // 3. 点击「批量删除」走 DangerConfirmDialog 二次确认并并发删除
+    fireEvent.click(screen.getByRole('button', { name: '批量删除' }))
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('批量删除 2 个下载任务？')
+    expect(deleteSpy).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: /批量删除并删文件 \(2\)|仅删除任务 \(2\)/ }))
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledTimes(2)
+    })
+  })
 })

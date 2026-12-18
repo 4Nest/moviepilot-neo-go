@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -7,6 +7,7 @@ import {
   ArrowDownUp,
   ArrowUp,
   Check,
+  CheckSquare,
   ChevronDown,
   Clock,
   Copy,
@@ -24,6 +25,7 @@ import {
   Settings2,
   Trash2,
   Tv,
+  X,
 } from 'lucide-react'
 import {
   Badge,
@@ -53,6 +55,7 @@ import {
   formatRelativeTime,
   formatSpeed,
   toast,
+  useSearchShortcut,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
@@ -214,11 +217,23 @@ interface DownloadingCardProps {
   task: ExtendedDownloadingTask
   pendingAction?: TaskActionType
   privacyMode: boolean
+  selectable?: boolean
+  selected?: boolean
+  onToggleSelect?: (hash: string) => void
   onToggle: (task: ExtendedDownloadingTask, paused: boolean) => void
   onRequestDelete: (task: ExtendedDownloadingTask) => void
 }
 
-function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequestDelete }: DownloadingCardProps) {
+function DownloadingCard({
+  task,
+  pendingAction,
+  privacyMode,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
+  onToggle,
+  onRequestDelete,
+}: DownloadingCardProps) {
   const [posterFailed, setPosterFailed] = useState(false)
   const [pathExpanded, setPathExpanded] = useState(false)
 
@@ -244,7 +259,9 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
   return (
     <div
       className={cn(
-        'mp-card p-[14px] flex flex-col gap-3 h-full transition-opacity',
+        'mp-card p-[14px] flex flex-col gap-3 h-full transition-[opacity,border-color,background-color]',
+        selected &&
+          'border-[color-mix(in_srgb,var(--accent-primary)_48%,transparent)] bg-[color-mix(in_srgb,var(--accent-soft)_32%,var(--bg-surface))]',
         deleting && 'opacity-60 pointer-events-none',
       )}
     >
@@ -263,21 +280,32 @@ function DownloadingCard({ task, pendingAction, privacyMode, onToggle, onRequest
         )}
 
         <div className="flex-1 min-w-0 flex flex-col gap-2">
-          {/* 标题行：左标题 + 内联年份季集，右胶囊状态标 */}
+          {/* 标题行：多选复选框 + 左标题 + 内联年份季集，右胶囊状态标 */}
           <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-baseline gap-1.5 flex-wrap">
-                <h3
-                  className="text-[15px] font-semibold text-[var(--fg-primary)] leading-snug line-clamp-1"
-                  title={displayTitle}
-                >
-                  {displayTitle}
-                </h3>
-                {inlineMeta && (
-                  <span className="text-[12px] font-medium text-[var(--fg-muted)] tabular-nums shrink-0">
-                    {inlineMeta}
-                  </span>
-                )}
+            <div className="min-w-0 flex-1 flex items-start gap-2">
+              {selectable && (
+                <Checkbox
+                  checked={selected}
+                  disabled={taskBusy}
+                  onCheckedChange={() => onToggleSelect?.(task.hash)}
+                  aria-label={`选择任务 ${displayTitle}`}
+                  className="mt-[2px] shrink-0"
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-baseline gap-1.5 flex-wrap">
+                  <h3
+                    className="text-[15px] font-semibold text-[var(--fg-primary)] leading-snug line-clamp-1"
+                    title={displayTitle}
+                  >
+                    {displayTitle}
+                  </h3>
+                  {inlineMeta && (
+                    <span className="text-[12px] font-medium text-[var(--fg-muted)] tabular-nums shrink-0">
+                      {inlineMeta}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -484,6 +512,10 @@ export default function DownloadsPage() {
   const [stateFilter, setStateFilter] = useState<'all' | 'downloading' | 'pending' | 'paused'>('all')
   const [sortBy, setSortBy] = useState<DownloadSortKey>('default')
   const [filterText, setFilterText] = useState('')
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const [selectMode, setSelectMode] = useState(false)
+  const [selectedHashes, setSelectedHashes] = useState<Set<string>>(() => new Set())
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
   const [pendingHashes, setPendingHashes] = useState<Record<string, TaskActionType>>({})
   const [optimisticRemoved, setOptimisticRemoved] = useState<Record<string, number>>({})
   const [mutationVersion, setMutationVersion] = useState(0)
@@ -681,6 +713,82 @@ export default function DownloadsPage() {
     },
   })
 
+  const batchDeleteMut = useMutation({
+    mutationFn: async ({
+      targets,
+      removeFiles,
+    }: {
+      targets: ExtendedDownloadingTask[]
+      removeFiles: boolean
+    }) => {
+      const results = await Promise.allSettled(
+        targets.map(async task => {
+          const params: Record<string, string | boolean | undefined> = {
+            name: task.downloader || activeClient || undefined,
+          }
+          if (removeFiles) params.delete_files = true
+          const res = await api.delete<ApiWriteResult>(`download/${encodeURIComponent(task.hash)}`, { params })
+          const errMsg = getApiFailureMessage(res, '删除任务失败')
+          if (errMsg) throw new Error(errMsg)
+          return task.hash
+        }),
+      )
+      const succeededHashes: string[] = []
+      let failed = 0
+      for (const r of results) {
+        if (r.status === 'fulfilled') succeededHashes.push(r.value)
+        else failed += 1
+      }
+      return { succeededHashes, failed }
+    },
+    onMutate: vars => {
+      setPendingHashes(prev => {
+        const next = { ...prev }
+        for (const t of vars.targets) {
+          next[t.hash] = 'delete'
+        }
+        return next
+      })
+    },
+    onSuccess: ({ succeededHashes, failed }) => {
+      const succeeded = succeededHashes.length
+      if (succeeded > 0) {
+        const now = Date.now()
+        setMutationVersion(v => v + 1)
+        setOptimisticRemoved(prev => {
+          const next = { ...prev }
+          for (const h of succeededHashes) next[h] = now
+          return next
+        })
+        setSelectedHashes(prev => {
+          const next = new Set(prev)
+          for (const h of succeededHashes) next.delete(h)
+          return next
+        })
+      }
+      setBatchDeleteOpen(false)
+      if (failed === 0) {
+        toast.success(`已批量删除 ${succeeded} 个任务`)
+        setSelectMode(false)
+      } else if (succeeded > 0) {
+        toast.warning(`已删除 ${succeeded} 个任务，${failed} 个失败`)
+      } else {
+        toast.error('批量删除失败，请检查下载器连接')
+      }
+      void queryClient.invalidateQueries({ queryKey: ['download', 'tasks'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '批量删除失败'),
+    onSettled: (_, __, vars) => {
+      setPendingHashes(prev => {
+        const next = { ...prev }
+        for (const t of vars.targets) {
+          delete next[t.hash]
+        }
+        return next
+      })
+    },
+  })
+
   const deleteHistoryMut = useMutation({
     mutationFn: (id: number) => api.delete<ApiWriteResult>('history/download', { params: { id } }),
     onSuccess: (res, id) => {
@@ -780,6 +888,46 @@ export default function DownloadsPage() {
   const visibleTasks = useMemo(() => tasks.slice(0, visibleCount), [tasks, visibleCount])
   const remainingTasks = Math.max(0, tasks.length - visibleTasks.length)
 
+  useSearchShortcut(searchInputRef, rawTasks.length > 0 || Boolean(filterText))
+
+  // 任务列表或筛选变化时自动清理已不存在的僵尸选中项
+  useEffect(() => {
+    if (selectedHashes.size === 0) return
+    const validHashes = new Set(tasks.map(t => t.hash))
+    setSelectedHashes(prev => {
+      let changed = false
+      const next = new Set<string>()
+      for (const h of prev) {
+        if (validHashes.has(h)) next.add(h)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [tasks, selectedHashes.size])
+
+  const selectedTasks = useMemo(() => tasks.filter(t => selectedHashes.has(t.hash)), [tasks, selectedHashes])
+  const selectedPausable = useMemo(() => selectedTasks.filter(t => !isTaskPaused(t.state)), [selectedTasks])
+  const selectedResumable = useMemo(() => selectedTasks.filter(t => isTaskPaused(t.state)), [selectedTasks])
+  const selectedTotalSize = useMemo(
+    () => selectedTasks.reduce((sum, t) => sum + (Number(t.size) || 0), 0),
+    [selectedTasks],
+  )
+  const allTasksSelected = tasks.length > 0 && selectedTasks.length === tasks.length
+
+  const toggleSelectHash = (hash: string) => {
+    setSelectedHashes(prev => {
+      const next = new Set(prev)
+      if (next.has(hash)) next.delete(hash)
+      else next.add(hash)
+      return next
+    })
+  }
+
+  const exitSelectMode = () => {
+    setSelectMode(false)
+    setSelectedHashes(new Set())
+  }
+
   const pausableTasks = useMemo(() => rawTasks.filter(t => !isTaskPaused(t.state)), [rawTasks])
   const resumableTasks = useMemo(() => rawTasks.filter(t => isTaskPaused(t.state)), [rawTasks])
   const currentSortLabel = SORT_OPTIONS.find(o => o.value === sortBy)?.label || '默认状态'
@@ -796,10 +944,12 @@ export default function DownloadsPage() {
           <>
             {(rawTasks.length > 0 || filterText) && (
               <SearchInput
+                ref={searchInputRef}
                 size="sm"
                 value={filterText}
                 onValueChange={setFilterText}
                 placeholder="筛选任务..."
+                title="按 / 快捷聚焦筛选"
                 aria-label="筛选种子名称、站点或路径"
                 className="w-full sm:w-44 lg:w-52"
               />
@@ -966,6 +1116,37 @@ export default function DownloadsPage() {
               </DropdownMenuContent>
             </DropdownMenu>
 
+            <Button
+              size="xs"
+              variant={selectMode ? 'tonal' : 'secondary'}
+              className="mp-touch-target"
+              aria-pressed={selectMode}
+              onClick={() => {
+                if (selectMode) exitSelectMode()
+                else setSelectMode(true)
+              }}
+            >
+              <CheckSquare className="h-3 w-3" />
+              {selectMode ? '退出多选' : '多选'}
+            </Button>
+
+            {selectMode && tasks.length > 0 && (
+              <Button
+                size="xs"
+                variant="secondary"
+                className="mp-touch-target"
+                onClick={() => {
+                  if (allTasksSelected) {
+                    setSelectedHashes(new Set())
+                  } else {
+                    setSelectedHashes(new Set(tasks.map(t => t.hash)))
+                  }
+                }}
+              >
+                {allTasksSelected ? '取消全选' : `全选当前 (${tasks.length})`}
+              </Button>
+            )}
+
             {pausableTasks.length > 0 && (
               <Button
                 size="xs"
@@ -1057,6 +1238,9 @@ export default function DownloadsPage() {
                 task={task}
                 pendingAction={pendingHashes[task.hash]}
                 privacyMode={privacyMode}
+                selectable={selectMode}
+                selected={selectedHashes.has(task.hash)}
+                onToggleSelect={toggleSelectHash}
                 onToggle={(t, paused) =>
                   actionMut.mutate({
                     hash: t.hash,
@@ -1085,6 +1269,105 @@ export default function DownloadsPage() {
           )}
         </div>
       )}
+
+      {/* 底部浮动批量操作栏（多选模式下已选 ≥1 项时浮起，支持批量暂停 / 恢复 / 删除 / 取消） */}
+      {selectMode && selectedTasks.length > 0 && (
+        <div
+          role="region"
+          aria-label="批量操作栏"
+          data-testid="downloads-batch-bar"
+          className="fixed bottom-[calc(4.75rem+var(--safe-bottom))] lg:bottom-5 left-1/2 lg:left-[calc(50%+var(--mp-sidebar-offset,0px)/2)] -translate-x-1/2 z-[var(--z-popover)] max-w-[calc(100vw-2rem)] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] px-3.5 py-2 flex flex-wrap items-center justify-center gap-2 text-xs mp-anim-popover-in"
+        >
+          <span className="font-medium text-[var(--fg-primary)] tabular-nums pr-1">
+            已选 <strong className="text-[var(--accent-text)]">{selectedTasks.length}</strong> 项
+          </span>
+          <span aria-hidden="true" className="hidden sm:inline-block h-3.5 w-px bg-[var(--border-hairline)]" />
+          <div className="flex items-center gap-1.5 flex-wrap justify-center">
+            <Button
+              size="xs"
+              variant="secondary"
+              className="mp-touch-target"
+              disabled={selectedPausable.length === 0 || batchMut.isPending || batchDeleteMut.isPending}
+              loading={batchMut.isPending && batchMut.variables?.action === 'stop'}
+              onClick={() => batchMut.mutate({ action: 'stop', targets: selectedPausable })}
+            >
+              <Pause className="h-3 w-3" />
+              批量暂停
+            </Button>
+            <Button
+              size="xs"
+              variant="tonal"
+              className="mp-touch-target"
+              disabled={selectedResumable.length === 0 || batchMut.isPending || batchDeleteMut.isPending}
+              loading={batchMut.isPending && batchMut.variables?.action === 'start'}
+              onClick={() => batchMut.mutate({ action: 'start', targets: selectedResumable })}
+            >
+              <Play className="h-3 w-3" />
+              批量恢复
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              className="mp-touch-target"
+              disabled={batchMut.isPending || batchDeleteMut.isPending}
+              onClick={() => {
+                setDeleteFiles(readDeleteFilesPreference())
+                setBatchDeleteOpen(true)
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+              批量删除
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="mp-touch-target"
+              disabled={batchMut.isPending || batchDeleteMut.isPending}
+              onClick={exitSelectMode}
+            >
+              <X className="h-3 w-3" />
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* 批量删除下载任务确认弹窗（走 DangerConfirmDialog 统一高危确认） */}
+      <DangerConfirmDialog
+        open={batchDeleteOpen}
+        onOpenChange={open => {
+          if (!open && !batchDeleteMut.isPending) setBatchDeleteOpen(false)
+        }}
+        title={`批量删除 ${selectedTasks.length} 个下载任务？`}
+        description={`共选中 ${selectedTasks.length} 项任务（总计 ${formatBytes(selectedTotalSize)}），此操作不可撤销。`}
+        impacts={[
+          `从下载器移除已选的 ${selectedTasks.length} 个任务`,
+          deleteFiles
+            ? '同时永久删除磁盘上对应的本地已下载文件（请确认无保种或播放依赖）'
+            : '仅移除下载器任务记录，保留本地磁盘已下载文件',
+          <label
+            key="batch-delete-files-toggle"
+            className="inline-flex items-center gap-2 cursor-pointer text-xs text-[var(--fg-secondary)] select-none"
+          >
+            <Checkbox
+              checked={deleteFiles}
+              disabled={batchDeleteMut.isPending}
+              onCheckedChange={v => {
+                const next = Boolean(v)
+                setDeleteFiles(next)
+                saveDeleteFilesPreference(next)
+              }}
+            />
+            <span>同时删除本地已下载文件</span>
+          </label>,
+        ]}
+        confirmText={deleteFiles ? `批量删除并删文件 (${selectedTasks.length})` : `仅删除任务 (${selectedTasks.length})`}
+        loading={batchDeleteMut.isPending}
+        onConfirm={() => {
+          if (selectedTasks.length === 0) return
+          batchDeleteMut.mutate({ targets: selectedTasks, removeFiles: deleteFiles })
+        }}
+      />
 
       {/* 删除任务确认弹窗 */}
       <Dialog

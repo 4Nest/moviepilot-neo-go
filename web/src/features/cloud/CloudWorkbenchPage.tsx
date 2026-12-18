@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -17,7 +18,6 @@ import {
   Power,
   QrCode,
   RefreshCw,
-  Save,
   ScrollText,
   Settings,
   ShieldAlert,
@@ -387,6 +387,19 @@ export default function CloudWorkbenchPage() {
   const [strmOutputPickerOpen, setStrmOutputPickerOpen] = useState(false)
   const [rewriteConfirmOpen, setRewriteConfirmOpen] = useState(false)
   const [uploadAdvancedOpen, setUploadAdvancedOpen] = useState(false)
+  // 参数设置 Tab 三个手风琴分区的展开态：仅「115 播放与请求限速」默认展开，其余两区默认折叠
+  const [settingsOpenSections, setSettingsOpenSections] = useState<{
+    rate: boolean
+    strm: boolean
+    upload: boolean
+  }>({
+    rate: true,
+    strm: false,
+    upload: false,
+  })
+  const toggleSettingsSection = (section: 'rate' | 'strm' | 'upload') => {
+    setSettingsOpenSections(prev => ({ ...prev, [section]: !prev[section] }))
+  }
   const [savingCombinedSettings, setSavingCombinedSettings] = useState(false)
   const privacyMode = useUIStore(s => s.privacyMode)
 
@@ -871,6 +884,7 @@ export default function CloudWorkbenchPage() {
       }
     },
     enabled: activeTab === 'settings' || activeTab === 'strm',
+    placeholderData: prev => prev,
   })
 
   useEffect(() => {
@@ -2324,17 +2338,29 @@ export default function CloudWorkbenchPage() {
           )}
           {/* 1. 顶部主控与实时指标总览（无框数据带，零嵌套指标盒） */}
           <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Zap className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                  Neo-Warp 302 反代
-                </h2>
-                <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
-                  {warp?.enabled ? (
-                    warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
-                  ) : '已停止'}
-                </Badge>
+            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)]">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Zap className="h-4 w-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                      Neo-Warp 极速直链引擎
+                    </h2>
+                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
+                      {warp?.enabled ? (
+                        warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
+                      ) : '已停止'}
+                    </Badge>
+                    {neoWarpDirtyCount > 0 && (
+                      <Badge tone="warn" className="tabular-nums">
+                        未保存 {neoWarpDirtyCount} 项
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                    拦截 Emby / Jellyfin 播放请求，将云盘视频通过 302 反代直连转交给播放器原画秒开
+                  </p>
+                </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <Button
@@ -2351,17 +2377,6 @@ export default function CloudWorkbenchPage() {
                 >
                   <Power className="h-3.5 w-3.5" />
                   {warp?.enabled ? '停止反代' : '启动反代'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant={neoWarpDirtyCount > 0 ? 'primary' : 'secondary'}
-                  disabled={neoWarpDirtyCount === 0 || neoWarpConfigQ.isError}
-                  title={neoWarpConfigQ.isError ? '配置加载失败，请先重试' : neoWarpDirtyCount === 0 ? '当前配置未修改' : undefined}
-                  loading={saveNeoWarpMut.isPending}
-                  onClick={() => saveNeoWarpMut.mutate()}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  保存
                 </Button>
               </div>
             </header>
@@ -2496,7 +2511,7 @@ export default function CloudWorkbenchPage() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[var(--mp-hairline)]">
                   <div>
-                    <Label htmlFor={`${formId}-neowarp-ip-bucket`}>直链分桶模式</Label>
+                    <Label htmlFor={`${formId}-neowarp-ip-bucket`}>直链缓存隔离策略</Label>
                     <Select
                       id={`${formId}-neowarp-ip-bucket`}
                       value={neoWarpForm.ip_bucket_mode}
@@ -2523,7 +2538,7 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label htmlFor={`${formId}-neowarp-ua-mode`}>客户端 UA 策略</Label>
+                    <Label htmlFor={`${formId}-neowarp-ua-mode`}>播放器客户端放行策略（UA）</Label>
                     <Select
                       id={`${formId}-neowarp-ua-mode`}
                       value={neoWarpForm.ua_mode}
@@ -2541,7 +2556,7 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label htmlFor={`${formId}-neowarp-ua-list`}>UA 匹配关键词（逗号分隔）</Label>
+                    <Label htmlFor={`${formId}-neowarp-ua-list`}>客户端标识关键词（逗号分隔）</Label>
                     <Input
                       id={`${formId}-neowarp-ua-list`}
                       value={neoWarpForm.ua_list}
@@ -2568,8 +2583,8 @@ export default function CloudWorkbenchPage() {
                     },
                     {
                       key: 'block_ffprobe' as const,
-                      title: '命中缓存时阻断 ffprobe',
-                      desc: '已具备 MediaInfo 缓存时跳过二次探测，消除起播卡顿',
+                      title: '命中缓存跳过媒体探测（ffprobe）',
+                      desc: '已有媒体信息缓存时跳过二次探测，消除起播卡顿',
                     },
                     {
                       key: 'detail_preheat' as const,
@@ -2583,7 +2598,7 @@ export default function CloudWorkbenchPage() {
                     },
                     {
                       key: 'subtitle_srt_to_ass' as const,
-                      title: 'Emby SRT 自动增强 ASS',
+                      title: 'Emby 外挂字幕自动美化（SRT → ASS）',
                       desc: '动态将纯文本 SRT 外挂字幕增强渲染为统一居中样式 ASS',
                     },
                     {
@@ -2637,8 +2652,24 @@ export default function CloudWorkbenchPage() {
         </div>
       )}
 
-      {/* ==================== Tab 5：115 设置（双通道授权 + 速率防风控 + 秒传上传策略） ==================== */}
-      {activeTab === 'settings' && (
+      {/* ==================== Tab 5：参数设置（顶部双通道授权 + 3 组可折叠手风琴分区） ==================== */}
+      {activeTab === 'settings' && (() => {
+        const activeStrmPresetLabel =
+          STRM_TEMPLATE_PRESETS.find(p => strmPolicy.strm_url_template.trim() === p.template)?.label.replace(
+            '（推荐）',
+            '',
+          ) || '自定义模板'
+        const activeUploadStrategyLabel =
+          uploadPolicy.non_rapid_strategy === 'delay_then_upload'
+            ? '延迟等待秒传'
+            : uploadPolicy.non_rapid_strategy === 'rapid_only'
+              ? '仅允许秒传'
+              : '立即上传'
+        const ratePanelId = `${formId}-settings-panel-rate`
+        const strmPanelId = `${formId}-settings-panel-strm`
+        const uploadPanelId = `${formId}-settings-panel-upload`
+
+        return (
         <div key="cloud-tab-settings" className="space-y-4 mp-anim-tab-in">
           {(rateConfigQ.isError || uploadPolicyQ.isError) && (
             <div className="mp-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-err)]">
@@ -2661,106 +2692,147 @@ export default function CloudWorkbenchPage() {
               </Button>
             </div>
           )}
-          {/* 1. 双通道授权紧凑状态条（去除与概览页重复的巨型卡片堆叠） */}
-          <section className="mp-setting-card grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
-            <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-semibold text-[var(--fg-primary)]">115 OpenAPI</span>
-                    <Badge tone={hasOpenAPI ? 'ok' : 'neutral'}>{hasOpenAPI ? '已登录' : '未授权'}</Badge>
-                  </div>
-                  <div className="text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
-                    {account?.user_name || (hasOpenAPI ? '令牌有效' : '用于稳定上传与目录同步')}
-                    {openApiAppId ? ` · AppID ${openApiAppId}` : ''}
+
+          {/* 1. 双通道授权紧凑状态条 + 存储账号设置直达链接 */}
+          <section className="mp-setting-card overflow-hidden">
+            <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
+              <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-[var(--fg-primary)]">115 OpenAPI</span>
+                      <Badge tone={hasOpenAPI ? 'ok' : 'neutral'}>{hasOpenAPI ? '已登录' : '未授权'}</Badge>
+                    </div>
+                    <div className="text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
+                      {account?.user_name || (hasOpenAPI ? '令牌有效' : '用于稳定上传与目录同步')}
+                      {openApiAppId ? ` · AppID ${openApiAppId}` : ''}
+                    </div>
                   </div>
                 </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button size="xs" variant="ghost" className="mp-touch-target" onClick={() => openQrModal('pkce')}>
+                    PKCE 自建
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={hasOpenAPI ? 'secondary' : 'primary'}
+                    className="mp-touch-target"
+                    onClick={() => openQrModal('oauth')}
+                  >
+                    <QrCode className="h-3 w-3" />
+                    {hasOpenAPI ? '重新授权' : '扫码登录'}
+                  </Button>
+                </div>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <Button size="xs" variant="ghost" className="mp-touch-target" onClick={() => openQrModal('pkce')}>
-                  PKCE 自建
-                </Button>
+
+              <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Cookie className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-[var(--fg-primary)]">115 Cookie</span>
+                      <Badge tone={hasCookie ? 'ok' : 'warn'}>
+                        {hasCookie ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}` : '未登录'}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] text-[var(--fg-muted)] truncate">
+                      {hasCookie ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，优先承担 302 极速直链` : '302 极速直链主通道，支持多端扫码或手动填写'}
+                    </div>
+                  </div>
+                </div>
                 <Button
                   size="xs"
-                  variant={hasOpenAPI ? 'secondary' : 'primary'}
-                  className="mp-touch-target"
-                  onClick={() => openQrModal('oauth')}
+                  variant={hasCookie ? 'secondary' : 'primary'}
+                  className="mp-touch-target shrink-0"
+                  onClick={() => openQrModal('cookie')}
                 >
                   <QrCode className="h-3 w-3" />
-                  {hasOpenAPI ? '重新授权' : '扫码登录'}
+                  {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
                 </Button>
               </div>
             </div>
 
-            <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Cookie className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-semibold text-[var(--fg-primary)]">115 Cookie</span>
-                    <Badge tone={hasCookie ? 'ok' : 'warn'}>
-                      {hasCookie ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}` : '未登录'}
-                    </Badge>
-                  </div>
-                  <div className="text-[11px] text-[var(--fg-muted)] truncate">
-                    {hasCookie ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，优先承担 302 极速直链` : '302 极速直链主通道，支持多端扫码或手动填写'}
-                  </div>
-                </div>
-              </div>
-              <Button
-                size="xs"
-                variant={hasCookie ? 'secondary' : 'primary'}
-                className="mp-touch-target shrink-0"
-                onClick={() => openQrModal('cookie')}
+            <div className="px-4 sm:px-[18px] py-2 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--fg-muted)]">
+                添加或编辑多网盘存储凭据（115 / 移动云盘 / 阿里云盘 / OpenList）请前往系统存储设置。
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  confirmLeave(() => {
+                    if (activeDirtyCount > 0) discardActiveTabChanges()
+                    navigate('/settings?tab=storage')
+                  })
+                }
+                className="mp-touch-target inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
               >
-                <QrCode className="h-3 w-3" />
-                {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
-              </Button>
+                <span>管理 115 / 移动云盘账号授权</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
             </div>
           </section>
 
-          {/* 2 & 3. 宽屏一行两列：115 速率与防风控 | STRM 与云端变更同步 */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
-            {/* 左卡：115 速率与防风控 */}
-            <section className="mp-setting-card overflow-hidden flex flex-col">
-              <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                    115 速率与防风控
-                  </h2>
-                  <Badge tone={guardTripped ? 'err' : hasOpenAPI || hasCookie ? 'info' : 'neutral'}>
-                    {guardTripped ? '429 冷却中' : formatActiveChannelBadge(guard?.active_channel)}
-                  </Badge>
+          {/* 分区 1（默认展开）：115 播放与请求限速 */}
+          <section className="mp-setting-card overflow-hidden">
+            <header className="flex items-center justify-between gap-2 px-4 sm:px-[18px] py-3">
+              <button
+                type="button"
+                aria-expanded={settingsOpenSections.rate}
+                aria-controls={ratePanelId}
+                onClick={() => toggleSettingsSection('rate')}
+                className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                        115 播放与请求限速
+                      </h2>
+                      <Badge tone={guardTripped ? 'err' : hasOpenAPI || hasCookie ? 'info' : 'neutral'}>
+                        {guardTripped ? '限流冷却中' : formatActiveChannelBadge(guard?.active_channel)}
+                      </Badge>
+                      <Badge tone="neutral" className="tabular-nums">
+                        直链 {rateForm.downurl_qps} QPS · 目录 {rateForm.api_qps} QPS · {rateForm.multi_playback ? '多端分身已开' : '单端直链'}
+                      </Badge>
+                      {rateDirtyCount > 0 && (
+                        <Badge tone="warn" className="tabular-nums">
+                          未保存 {rateDirtyCount} 项
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                      管理直链通道优先级、请求限流阈值与多设备同时播放分身目录
+                    </p>
+                  </div>
                 </div>
-                {rateDirtyCount > 0 && (
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    disabled={rateConfigQ.isError}
-                    loading={saveRateMut.isPending}
-                    onClick={() => saveRateMut.mutate()}
-                  >
-                    <Save className="h-3 w-3" />
-                    保存本区
-                  </Button>
-                )}
-              </header>
+                <span className="shrink-0 text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                  {settingsOpenSections.rate ? (
+                    <ChevronDown className="h-4 w-4" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4" />
+                  )}
+                </span>
+              </button>
+            </header>
 
-              <div className="p-4 sm:p-[18px] space-y-4 flex-1">
+            <Collapsible open={settingsOpenSections.rate}>
+              <div
+                id={ratePanelId}
+                className="px-4 sm:px-[18px] pb-4 sm:pb-[18px] pt-3.5 border-t border-[var(--mp-hairline)] space-y-4"
+              >
                 {guardTripped && (
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--mp-hairline)] text-xs text-[var(--status-err)]">
                     <span className="inline-flex items-center gap-1.5 min-w-0">
                       <StatusDot status="err" pulse />
-                      <span className="truncate">{guard?.reason || '429 冷却保护中'}</span>
+                      <span className="truncate">{guard?.reason || '当前处于限流冷却保护中'}</span>
                     </span>
                     {guardCooldownText && <span className="tabular-nums text-[11px] shrink-0">冷却至 {guardCooldownText}</span>}
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <div>
                     <Label htmlFor={`${formId}-rate-channel-priority`}>直链通道优先级</Label>
                     <Select
@@ -2776,9 +2848,12 @@ export default function CloudWorkbenchPage() {
                         { value: 'cookie_only', label: '仅 Cookie' },
                       ]}
                     />
+                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      播放获取直链时的首选通道与异常回退顺序
+                    </p>
                   </div>
                   <div>
-                    <Label htmlFor={`${formId}-rate-cooldown`}>风控最大冷却（阶梯封顶）</Label>
+                    <Label htmlFor={`${formId}-rate-cooldown`}>触发限流冷却上限</Label>
                     <NumberInput
                       id={`${formId}-rate-cooldown`}
                       min={1}
@@ -2787,46 +2862,55 @@ export default function CloudWorkbenchPage() {
                       value={rateForm.cloudguard_cooldown_min}
                       onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
                     />
+                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      遇到 115 频率风控时的阶梯冷却封顶时长
+                    </p>
                   </div>
                   <div>
-                    <Label htmlFor={`${formId}-rate-api-qps`}>目录 QPS 限流（平滑单发）</Label>
+                    <Label htmlFor={`${formId}-rate-api-qps`}>目录浏览速率上限</Label>
                     <NumberInput
                       id={`${formId}-rate-api-qps`}
                       min={0.5}
                       max={10}
                       step={0.5}
-                      unit="/s"
+                      unit="QPS"
                       value={rateForm.api_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
                     />
+                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      每秒目录列表请求上限（平滑单发，建议 2–3 QPS）
+                    </p>
                   </div>
                   <div>
-                    <Label htmlFor={`${formId}-rate-downurl-qps`}>直链 QPS 限流</Label>
+                    <Label htmlFor={`${formId}-rate-downurl-qps`}>直链请求速率上限</Label>
                     <NumberInput
                       id={`${formId}-rate-downurl-qps`}
                       min={0.5}
                       max={10}
                       step={0.5}
-                      unit="/s"
+                      unit="QPS"
                       value={rateForm.downurl_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
                     />
+                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      每秒获取播放直链上限（原 downurl QPS）
+                    </p>
                   </div>
                 </div>
 
-                {/* 多端播放独立直链（分身播放，参考 Muvyo multi_playback） */}
+                {/* 多端播放独立直链（分身播放） */}
                 <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-[var(--fg-primary)]">多端播放独立直链</div>
-                      <p className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4">
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)]">多端同时播放分身</div>
+                      <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
                         多台设备同时播同一文件时，自动在 115 临时目录秒复制副本签发独立直链并定时清理
                       </p>
                     </div>
                     <Switch
                       checked={rateForm.multi_playback}
                       onCheckedChange={checked => setRateForm(prev => ({ ...prev, multi_playback: checked }))}
-                      aria-label="多端播放独立直链"
+                      aria-label="多端同时播放分身"
                     />
                   </div>
                   {rateForm.multi_playback && (
@@ -2844,7 +2928,7 @@ export default function CloudWorkbenchPage() {
                         />
                       </div>
                       <div>
-                        <Label htmlFor={`${formId}-multi-delete-delay`}>副本清理延迟（0 = 60s 后清理）</Label>
+                        <Label htmlFor={`${formId}-multi-delete-delay`}>副本清理延迟（填 0 表示 60 秒后自动清理）</Label>
                         <NumberInput
                           id={`${formId}-multi-delete-delay`}
                           min={0}
@@ -2860,554 +2944,594 @@ export default function CloudWorkbenchPage() {
                   )}
                 </div>
               </div>
-            </section>
-
-            {/* 右卡：STRM 与云端变更同步策略 */}
-            <section className="mp-setting-card overflow-hidden flex flex-col">
-              <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <RefreshCw className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                    STRM 与云端变更同步（LifeEvent）
-                  </h2>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    loading={lifeEventMut.isPending}
-                    onClick={() => lifeEventMut.mutate()}
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    立即同步
-                  </Button>
-                  {strmDirtyCount > 0 && (
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      className="mp-touch-target"
-                      disabled={rateConfigQ.isError}
-                      loading={saveStrmPolicyMut.isPending}
-                      onClick={() => saveStrmPolicyMut.mutate()}
-                    >
-                      <Save className="h-3 w-3" />
-                      保存本区
-                    </Button>
-                  )}
-                </div>
-              </header>
-
-              <div className="p-4 sm:p-[18px] space-y-4 flex-1">
-                <div>
-                  <Label htmlFor={`${formId}-strm-output-dir`}>STRM 本地输出根目录</Label>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      id={`${formId}-strm-output-dir`}
-                      value={strmPolicy.strm_output_dir}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, strm_output_dir: e.target.value }))}
-                      placeholder="/media/strm"
-                      className="font-mono text-xs flex-1 min-w-0 mp-privacy"
-                    />
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="secondary"
-                      title="浏览并选择本地 STRM 输出根目录"
-                      aria-label="浏览并选择本地 STRM 输出根目录"
-                      className="h-8.5 w-8.5 shrink-0"
-                      onClick={() => setStrmOutputPickerOpen(true)}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <Label htmlFor={`${formId}-strm-lifeevent-interval`}>云端变更轮询间隔（LifeEvent）</Label>
-                    <NumberInput
-                      id={`${formId}-strm-lifeevent-interval`}
-                      min={30}
-                      unit="秒"
-                      value={strmPolicy.lifeevent_interval_sec}
-                      onValueChange={v => setStrmPolicy(prev => ({ ...prev, lifeevent_interval_sec: v }))}
-                    />
-                  </div>
-                  <div>
-                    <Label htmlFor={`${formId}-strm-audit-cron`}>分类子库定时巡检（Cron）</Label>
-                    <Input
-                      id={`${formId}-strm-audit-cron`}
-                      value={strmPolicy.audit_12libs_cron}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
-                      placeholder="0 4 * * *"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                </div>
-
-                <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                  <span className="text-[13px] font-medium text-[var(--fg-primary)]">
-                    上传云盘时伴生外挂字幕同步至 STRM 同目录
-                  </span>
-                  <Switch
-                    checked={strmPolicy.strm_follow_subtitles}
-                    onCheckedChange={checked => setStrmPolicy(prev => ({ ...prev, strm_follow_subtitles: checked }))}
-                  />
-                </label>
-              </div>
-            </section>
-          </div>
-
-          {/* 3.5 STRM 命名与直链格式 */}
-          <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-2 min-w-0">
-                <FileCode2 className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                  STRM 命名与直链格式
-                </h2>
-              </div>
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                {rewriteStrmMut.isPending ? (
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    className="mp-touch-target"
-                    onClick={handleCancelRewriteStrm}
-                  >
-                    <Square className="h-3.5 w-3.5" />
-                    取消转换
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    onClick={() => setRewriteConfirmOpen(true)}
-                    title="保存当前格式并原地原子重写存量 .strm（保留原有 mtime 不触发 Emby 全库重扫）"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    转换存量 STRM
-                  </Button>
-                )}
-                {strmDirtyCount > 0 && !rewriteStrmMut.isPending && (
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    disabled={rateConfigQ.isError}
-                    loading={saveStrmPolicyMut.isPending}
-                    onClick={() => saveStrmPolicyMut.mutate()}
-                  >
-                    <Save className="h-3 w-3" />
-                    保存格式
-                  </Button>
-                )}
-              </div>
-            </header>
-
-            <div className="p-4 sm:p-[18px] grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-              <div className="xl:col-span-7 space-y-3">
-                <div
-                  role="radiogroup"
-                  aria-label="STRM URL 模板预设"
-                  onKeyDown={e => {
-                    const idx = STRM_TEMPLATE_PRESETS.findIndex(
-                      p => strmPolicy.strm_url_template.trim() === p.template,
-                    )
-                    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-                      e.preventDefault()
-                      const next = STRM_TEMPLATE_PRESETS[(idx + 1) % STRM_TEMPLATE_PRESETS.length]
-                      setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
-                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-                      e.preventDefault()
-                      const next =
-                        STRM_TEMPLATE_PRESETS[(idx <= 0 ? STRM_TEMPLATE_PRESETS.length - 1 : idx - 1)]
-                      setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
-                    }
-                  }}
-                  className="grid grid-cols-1 sm:grid-cols-3 gap-2"
-                >
-                  {STRM_TEMPLATE_PRESETS.map(preset => {
-                    const active = strmPolicy.strm_url_template.trim() === preset.template
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))}
-                        title={preset.desc}
-                        className={cn(
-                          'rounded-[10px] px-3 py-2 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
-                          active
-                            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45 text-[var(--accent-text)]'
-                            : 'bg-[var(--surface-recessed)] border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="text-[12px] font-semibold truncate">{preset.label}</span>
-                          {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{preset.desc}</div>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor={`${formId}-strm-url-template`} className="mb-0">
-                      URL 模板表达式（留空默认输出精简直读直链）
-                    </Label>
-                    {strmPolicy.strm_url_template.includes('{{') &&
-                      !strmPolicy.strm_url_template.includes('{{sig}}') && (
-                        <span className="text-[11px] text-[var(--status-warn)]">
-                          建议包含 {'{{sig}}'} 以通过重定向签名校验
-                        </span>
-                      )}
-                  </div>
-                  <Input
-                    ref={strmTemplateInputRef}
-                    id={`${formId}-strm-url-template`}
-                    value={strmPolicy.strm_url_template}
-                    onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
-                    placeholder="留空默认极简直链；点击下方变量或选择上方预设快速填充"
-                    className="font-mono text-xs mp-privacy"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-[var(--fg-muted)] mr-0.5">可用变量：</span>
-                  {STRM_TEMPLATE_TOKENS.map(item => (
-                    <button
-                      key={item.token}
-                      type="button"
-                      onClick={() => insertStrmTemplateToken(item.token)}
-                      title={`在光标处插入 ${item.token}（${item.label}）`}
-                      className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <code className="font-mono text-[var(--accent-text)]">{item.token}</code>
-                      <span className="text-[11px] text-[var(--fg-muted)]">{item.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="xl:col-span-5 mp-well p-3.5 space-y-2.5 flex flex-col justify-between">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-[var(--fg-secondary)]">写入内容实时预览（沙丘2 样例）</span>
-                    {strmDraftPreview && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const ok = await copyTextToClipboard(strmDraftPreview)
-                          if (ok) toast.success('已复制预览 STRM URL')
-                          else toast.error('复制预览 STRM URL 失败，请手动选中复制')
-                        }}
-                        className="mp-touch-target inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
-                      >
-                        <Copy className="h-3 w-3" />
-                        复制
-                      </button>
-                    )}
-                  </div>
-                  <div className="rounded-lg bg-[var(--field-bg)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--fg-primary)] break-all select-all min-h-[58px] mp-privacy">
-                    {strmDraftPreview || '正在生成实时预览...'}
-                  </div>
-                </div>
-
-                {rewriteStrmMut.isPending ? (
-                  <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--accent-text)]">
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <StatusDot status="accent" pulse />
-                        正在原子重写存量 .strm（保留原 mtime）…
-                      </span>
-                      <span className="tabular-nums text-[var(--fg-muted)]">
-                        {strmOverviewTotal > 0 ? `共约 ${strmOverviewTotal} 项` : '处理中'}
-                      </span>
-                    </div>
-                    <div
-                      role="progressbar"
-                      aria-label="正在转换存量 STRM"
-                      className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
-                    >
-                      <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
-                    </div>
-                  </div>
-                ) : strmRewriteResult ? (
-                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span>
-                      转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保 mtime）：
-                    </span>
-                    <span className="text-[var(--status-ok)]">更新 {strmRewriteResult.updated}</span>
-                    <span>未变 {strmRewriteResult.unchanged}</span>
-                    {strmRewriteResult.skipped_missing > 0 && (
-                      <span className="text-[var(--fg-muted)]">缺失 {strmRewriteResult.skipped_missing}</span>
-                    )}
-                    {strmRewriteResult.failed > 0 && (
-                      <span className="text-[var(--status-err)]">失败 {strmRewriteResult.failed}</span>
-                    )}
-                  </div>
-                ) : (
-                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)]">
-                    转换存量 .strm 时将原地原子写入并严格恢复原文件修改时间，不会触发 Emby / Jellyfin 重新刮削或全库重扫。
-                  </div>
-                )}
-              </div>
-            </div>
+            </Collapsible>
           </section>
 
-          {/* 4. 115 秒传与上传策略 */}
+          {/* 分区 2（默认折叠）：STRM 生成与路径模板 */}
           <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-2 min-w-0">
-                <Upload className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                  115 秒传与上传策略
-                </h2>
-              </div>
-              {uploadDirtyCount > 0 && (
+            <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-3">
+              <button
+                type="button"
+                aria-expanded={settingsOpenSections.strm}
+                aria-controls={strmPanelId}
+                onClick={() => toggleSettingsSection('strm')}
+                className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <FileCode2 className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                        STRM 生成与路径模板
+                      </h2>
+                      <Badge tone="neutral" className="tabular-nums">
+                        {activeStrmPresetLabel} · 监听 {strmPolicy.lifeevent_interval_sec}s · {strmPolicy.strm_follow_subtitles ? '同步外挂字幕' : '仅视频'}
+                      </Badge>
+                      {strmDirtyCount > 0 && (
+                        <Badge tone="warn" className="tabular-nums">
+                          未保存 {strmDirtyCount} 项
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                      配置本地 STRM 根目录、云盘变更实时监听、定时巡检与直链路径模板
+                    </p>
+                  </div>
+                </div>
+                <span className="shrink-0 text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                  {settingsOpenSections.strm ? (
+                    <ChevronDown className="h-4 w-4" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4" />
+                  )}
+                </span>
+              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
                 <Button
                   size="xs"
                   variant="secondary"
                   className="mp-touch-target"
-                  disabled={uploadPolicyQ.isError}
-                  loading={saveUploadPolicyMut.isPending}
-                  onClick={() => saveUploadPolicyMut.mutate()}
+                  loading={lifeEventMut.isPending}
+                  onClick={() => lifeEventMut.mutate()}
                 >
-                  <Save className="h-3 w-3" />
-                  保存本区
+                  <RefreshCw className="h-3 w-3" />
+                  立即同步
                 </Button>
-              )}
+              </div>
             </header>
 
-            <div className="p-4 sm:p-[18px] space-y-4">
-              {/* 未命中秒传处理方案三选卡片 */}
-              <div className="space-y-2">
-                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">未命中秒传处理方案</div>
-                <div
-                  role="radiogroup"
-                  aria-label="未命中秒传处理方案"
-                  onKeyDown={e => {
-                    const order = ['direct', 'delay_then_upload', 'rapid_only'] as const
-                    const curIdx = order.indexOf(uploadPolicy.non_rapid_strategy)
-                    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-                      e.preventDefault()
-                      setUploadPolicy(prev => ({
-                        ...prev,
-                        non_rapid_strategy: order[(curIdx + 1) % order.length],
-                      }))
-                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-                      e.preventDefault()
-                      setUploadPolicy(prev => ({
-                        ...prev,
-                        non_rapid_strategy: order[(curIdx - 1 + order.length) % order.length],
-                      }))
-                    }
-                  }}
-                  className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
-                >
-                  {(
-                    [
-                      { value: 'direct', title: '立即上传', desc: '未命中秒传即刻走分片上传' },
-                      { value: 'delay_then_upload', title: '延迟等待秒传', desc: '先挂起复检秒传，超时后再上传' },
-                      { value: 'rapid_only', title: '仅允许秒传', desc: '未命中跳过，不消耗上行带宽' },
-                    ] as const
-                  ).map(opt => {
-                    const active = uploadPolicy.non_rapid_strategy === opt.value
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))}
+            <Collapsible open={settingsOpenSections.strm}>
+              <div
+                id={strmPanelId}
+                className="px-4 sm:px-[18px] pb-4 sm:pb-[18px] pt-3.5 border-t border-[var(--mp-hairline)] space-y-5"
+              >
+                {/* 2.1 STRM 根目录与云盘同步巡检 */}
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                    <div className="lg:col-span-6">
+                      <Label htmlFor={`${formId}-strm-output-dir`}>STRM 本地输出根目录</Label>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          id={`${formId}-strm-output-dir`}
+                          value={strmPolicy.strm_output_dir}
+                          onChange={e => setStrmPolicy(prev => ({ ...prev, strm_output_dir: e.target.value }))}
+                          placeholder="/media/strm"
+                          className="font-mono text-xs flex-1 min-w-0 mp-privacy"
+                        />
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="secondary"
+                          title="浏览并选择本地 STRM 输出根目录"
+                          aria-label="浏览并选择本地 STRM 输出根目录"
+                          className="h-8.5 w-8.5 shrink-0"
+                          onClick={() => setStrmOutputPickerOpen(true)}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                        本地存放 .strm 镜像目录树的根文件夹
+                      </p>
+                    </div>
+                    <div className="lg:col-span-3">
+                      <Label htmlFor={`${formId}-strm-lifeevent-interval`}>云盘变更实时监听</Label>
+                      <NumberInput
+                        id={`${formId}-strm-lifeevent-interval`}
+                        min={30}
+                        unit="秒"
+                        value={strmPolicy.lifeevent_interval_sec}
+                        onValueChange={v => setStrmPolicy(prev => ({ ...prev, lifeevent_interval_sec: v }))}
+                      />
+                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                        按间隔拉取云盘新增与删改记录（LifeEvent 监听机制）
+                      </p>
+                    </div>
+                    <div className="lg:col-span-3">
+                      <Label htmlFor={`${formId}-strm-audit-cron`}>云盘定时巡检</Label>
+                      <Input
+                        id={`${formId}-strm-audit-cron`}
+                        value={strmPolicy.audit_12libs_cron}
+                        onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
+                        placeholder="0 4 * * *"
+                        className="font-mono text-xs"
+                      />
+                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                        Cron 定时核对云盘文件与本地 STRM 一致性
+                      </p>
+                    </div>
+                  </div>
+
+                  <label className="mp-switch-card min-h-[38px] flex items-center justify-between gap-3 px-3 py-2 cursor-pointer select-none">
+                    <span className="text-[13px] font-medium text-[var(--fg-primary)]">
+                      上传云盘时伴生外挂字幕同步至 STRM 同目录
+                    </span>
+                    <Switch
+                      checked={strmPolicy.strm_follow_subtitles}
+                      onCheckedChange={checked => setStrmPolicy(prev => ({ ...prev, strm_follow_subtitles: checked }))}
+                    />
+                  </label>
+                </div>
+
+                {/* 2.2 STRM 路径与直链模板 */}
+                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">STRM 路径与直链模板</h3>
+                      <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                        选择推荐模板或自定义写入 .strm 文件的直链格式
+                      </p>
+                    </div>
+                    {rewriteStrmMut.isPending ? (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        className="mp-touch-target"
+                        onClick={handleCancelRewriteStrm}
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        取消转换
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="mp-touch-target"
+                        onClick={() => setRewriteConfirmOpen(true)}
+                        title="保存当前格式并原地原子重写存量 .strm（保留原有修改时间不触发 Emby 全库重扫）"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        转换存量 STRM
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+                    <div className="xl:col-span-7 space-y-3">
+                      <div
+                        role="radiogroup"
+                        aria-label="STRM URL 模板预设"
+                        onKeyDown={e => {
+                          const idx = STRM_TEMPLATE_PRESETS.findIndex(
+                            p => strmPolicy.strm_url_template.trim() === p.template,
+                          )
+                          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                            e.preventDefault()
+                            const next = STRM_TEMPLATE_PRESETS[(idx + 1) % STRM_TEMPLATE_PRESETS.length]
+                            setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
+                          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                            e.preventDefault()
+                            const next =
+                              STRM_TEMPLATE_PRESETS[(idx <= 0 ? STRM_TEMPLATE_PRESETS.length - 1 : idx - 1)]
+                            setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
+                          }
+                        }}
+                        className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                      >
+                        {STRM_TEMPLATE_PRESETS.map(preset => {
+                          const active = strmPolicy.strm_url_template.trim() === preset.template
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))}
+                              title={preset.desc}
+                              className={cn(
+                                'rounded-[10px] px-3 py-2 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+                                active
+                                  ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45 text-[var(--accent-text)]'
+                                  : 'bg-[var(--surface-recessed)] border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-[12px] font-semibold truncate">{preset.label}</span>
+                                {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{preset.desc}</div>
+                            </button>
+                          )
+                        })}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor={`${formId}-strm-url-template`} className="mb-0">
+                            URL 模板表达式（留空默认输出精简直读直链）
+                          </Label>
+                          {strmPolicy.strm_url_template.includes('{{') &&
+                            !strmPolicy.strm_url_template.includes('{{sig}}') && (
+                              <span className="text-[11px] text-[var(--status-warn)]">
+                                建议包含 {'{{sig}}'} 以通过重定向签名校验
+                              </span>
+                            )}
+                        </div>
+                        <Input
+                          ref={strmTemplateInputRef}
+                          id={`${formId}-strm-url-template`}
+                          value={strmPolicy.strm_url_template}
+                          onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
+                          placeholder="留空默认极简直链；点击下方变量或选择上方预设快速填充"
+                          className="font-mono text-xs mp-privacy"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-[var(--fg-muted)] mr-0.5">可用变量：</span>
+                        {STRM_TEMPLATE_TOKENS.map(item => (
+                          <button
+                            key={item.token}
+                            type="button"
+                            onClick={() => insertStrmTemplateToken(item.token)}
+                            title={`在光标处插入 ${item.token}（${item.label}）`}
+                            className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <code className="font-mono text-[var(--accent-text)]">{item.token}</code>
+                            <span className="text-[11px] text-[var(--fg-muted)]">{item.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="xl:col-span-5 mp-well p-3.5 space-y-2.5 flex flex-col justify-between">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[var(--fg-secondary)]">写入内容实时预览（沙丘2 样例）</span>
+                          {strmDraftPreview && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const ok = await copyTextToClipboard(strmDraftPreview)
+                                if (ok) toast.success('已复制预览 STRM URL')
+                                else toast.error('复制预览 STRM URL 失败，请手动选中复制')
+                              }}
+                              className="mp-touch-target inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            >
+                              <Copy className="h-3 w-3" />
+                              复制
+                            </button>
+                          )}
+                        </div>
+                        <div className="rounded-lg bg-[var(--field-bg)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--fg-primary)] break-all select-all min-h-[58px] mp-privacy">
+                          {strmDraftPreview || '正在生成实时预览...'}
+                        </div>
+                      </div>
+
+                      {rewriteStrmMut.isPending ? (
+                        <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--accent-text)]">
+                            <span className="inline-flex items-center gap-1.5 font-medium">
+                              <StatusDot status="accent" pulse />
+                              正在原地重写存量 .strm（保留原修改时间）…
+                            </span>
+                            <span className="tabular-nums text-[var(--fg-muted)]">
+                              {strmOverviewTotal > 0 ? `共约 ${strmOverviewTotal} 项` : '处理中'}
+                            </span>
+                          </div>
+                          <div
+                            role="progressbar"
+                            aria-label="正在转换存量 STRM"
+                            className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
+                          >
+                            <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
+                          </div>
+                        </div>
+                      ) : strmRewriteResult ? (
+                        <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保留修改时间）：
+                          </span>
+                          <span className="text-[var(--status-ok)]">更新 {strmRewriteResult.updated}</span>
+                          <span>未变 {strmRewriteResult.unchanged}</span>
+                          {strmRewriteResult.skipped_missing > 0 && (
+                            <span className="text-[var(--fg-muted)]">缺失 {strmRewriteResult.skipped_missing}</span>
+                          )}
+                          {strmRewriteResult.failed > 0 && (
+                            <span className="text-[var(--status-err)]">失败 {strmRewriteResult.failed}</span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)]">
+                          转换存量 .strm 时将原地原子写入并严格恢复原文件修改时间，不会触发 Emby / Jellyfin 重新刮削或全库重扫。
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Collapsible>
+          </section>
+
+          {/* 分区 3（默认折叠）：云端上传与秒传策略 */}
+          <section className="mp-setting-card overflow-hidden">
+            <header className="flex items-center justify-between gap-2 px-4 sm:px-[18px] py-3">
+              <button
+                type="button"
+                aria-expanded={settingsOpenSections.upload}
+                aria-controls={uploadPanelId}
+                onClick={() => toggleSettingsSection('upload')}
+                className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Upload className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                        云端上传与秒传策略
+                      </h2>
+                      <Badge tone="neutral" className="tabular-nums">
+                        {activeUploadStrategyLabel} · 并发 {uploadPolicy.max_upload_tasks} · {uploadPolicy.check_instant_upload ? '预检秒传' : '直接上传'}
+                      </Badge>
+                      {uploadDirtyCount > 0 && (
+                        <Badge tone="warn" className="tabular-nums">
+                          未保存 {uploadDirtyCount} 项
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                      控制未命中秒传时的处理策略、分片上传并发数与失败重试机制
+                    </p>
+                  </div>
+                </div>
+                <span className="shrink-0 text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                  {settingsOpenSections.upload ? (
+                    <ChevronDown className="h-4 w-4" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4" />
+                  )}
+                </span>
+              </button>
+            </header>
+
+            <Collapsible open={settingsOpenSections.upload}>
+              <div
+                id={uploadPanelId}
+                className="px-4 sm:px-[18px] pb-4 sm:pb-[18px] pt-3.5 border-t border-[var(--mp-hairline)] space-y-4"
+              >
+                {/* 未命中秒传处理方案三选卡片 */}
+                <div className="space-y-2">
+                  <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">未命中秒传处理方案</div>
+                  <div
+                    role="radiogroup"
+                    aria-label="未命中秒传处理方案"
+                    onKeyDown={e => {
+                      const order = ['direct', 'delay_then_upload', 'rapid_only'] as const
+                      const curIdx = order.indexOf(uploadPolicy.non_rapid_strategy)
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                        e.preventDefault()
+                        setUploadPolicy(prev => ({
+                          ...prev,
+                          non_rapid_strategy: order[(curIdx + 1) % order.length],
+                        }))
+                      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                        e.preventDefault()
+                        setUploadPolicy(prev => ({
+                          ...prev,
+                          non_rapid_strategy: order[(curIdx - 1 + order.length) % order.length],
+                        }))
+                      }
+                    }}
+                    className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+                  >
+                    {(
+                      [
+                        { value: 'direct', title: '立即上传', desc: '未命中秒传即刻走分片上传' },
+                        { value: 'delay_then_upload', title: '延迟等待秒传', desc: '先挂起复检秒传，超时后再上传' },
+                        { value: 'rapid_only', title: '仅允许秒传', desc: '未命中跳过，不消耗上行带宽' },
+                      ] as const
+                    ).map(opt => {
+                      const active = uploadPolicy.non_rapid_strategy === opt.value
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))}
+                          className={cn(
+                            'rounded-[10px] px-3.5 py-2.5 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+                            active
+                              ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45'
+                              : 'bg-[var(--surface-recessed)] border-transparent hover:bg-[var(--tile-hover-bg)]',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={cn(
+                                'text-[13px] font-semibold',
+                                active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
+                              )}
+                            >
+                              {opt.title}
+                            </span>
+                            {opt.value === 'delay_then_upload' && (
+                              <Badge tone={active ? 'accent' : 'neutral'} className="text-[11px]">
+                                推荐
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-[var(--fg-muted)]">{opt.desc}</p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* 常显核心控制：并发数 + 预校验秒传 */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                  <div>
+                    <Label htmlFor={`${formId}-upload-max-tasks`}>分片上传并发数</Label>
+                    <NumberInput
+                      id={`${formId}-upload-max-tasks`}
+                      min={1}
+                      max={6}
+                      value={uploadPolicy.max_upload_tasks}
+                      onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
+                    />
+                  </div>
+                  <label className="mp-switch-card h-8.5 flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
+                    <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
+                      上传前预校验秒传
+                    </span>
+                    <Switch
+                      checked={uploadPolicy.check_instant_upload}
+                      onCheckedChange={checked =>
+                        setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))
+                      }
+                    />
+                  </label>
+                </div>
+
+                {/* 渐进披露：低频高级参数（延迟等待秒传、复检间隔与失败重试）默认折叠 */}
+                <div className="border-t border-[var(--mp-hairline)] pt-3">
+                  <button
+                    type="button"
+                    aria-expanded={uploadAdvancedOpen}
+                    onClick={() => setUploadAdvancedOpen(v => !v)}
+                    className="mp-touch-target w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {uploadAdvancedOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      )}
+                      高级参数（延迟等待秒传与失败重试）
+                    </span>
+                    <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                      重试 {uploadPolicy.upload_retry_count} 次 · 延迟 {uploadPolicy.delay_upload_seconds}s
+                    </span>
+                  </button>
+
+                  <Collapsible open={uploadAdvancedOpen}>
+                    <div className="mt-3 mp-well p-3.5 space-y-4">
+                      <div
+                        inert={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
+                        aria-disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
                         className={cn(
-                          'rounded-[10px] px-3.5 py-2.5 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
-                          active
-                            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45'
-                            : 'bg-[var(--surface-recessed)] border-transparent hover:bg-[var(--tile-hover-bg)]',
+                          'space-y-3 transition-opacity',
+                          uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && 'opacity-50 pointer-events-none',
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={cn(
-                              'text-[13px] font-semibold',
-                              active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
-                            )}
-                          >
-                            {opt.title}
-                          </span>
-                          {opt.value === 'delay_then_upload' && (
-                            <Badge tone={active ? 'accent' : 'neutral'} className="text-[11px]">
-                              推荐
-                            </Badge>
+                          <span className="text-xs font-semibold text-[var(--fg-secondary)]">延迟等待与秒传复检</span>
+                          {uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && (
+                            <span className="text-[11px] text-[var(--fg-muted)]">仅「延迟等待秒传」方案生效</span>
                           )}
                         </div>
-                        <p className="mt-1 text-xs text-[var(--fg-muted)]">{opt.desc}</p>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* 常显核心控制：并发数 + 预校验秒传 */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
-                <div>
-                  <Label htmlFor={`${formId}-upload-max-tasks`}>分片上传并发数</Label>
-                  <NumberInput
-                    id={`${formId}-upload-max-tasks`}
-                    min={1}
-                    max={6}
-                    value={uploadPolicy.max_upload_tasks}
-                    onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
-                  />
-                </div>
-                <label className="mp-switch-card h-8.5 flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                  <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
-                    上传前预校验秒传
-                  </span>
-                  <Switch
-                    checked={uploadPolicy.check_instant_upload}
-                    onCheckedChange={checked =>
-                      setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))
-                    }
-                  />
-                </label>
-              </div>
-
-              {/* 渐进披露：低频高级参数（延迟等待秒传、复检间隔与失败重试）默认折叠 */}
-              <div className="border-t border-[var(--mp-hairline)] pt-3">
-                <button
-                  type="button"
-                  aria-expanded={uploadAdvancedOpen}
-                  onClick={() => setUploadAdvancedOpen(v => !v)}
-                  className="mp-touch-target w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    {uploadAdvancedOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                    )}
-                    高级参数（延迟等待秒传与失败重试）
-                  </span>
-                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
-                    重试 {uploadPolicy.upload_retry_count} 次 · 延迟 {uploadPolicy.delay_upload_seconds}s
-                  </span>
-                </button>
-
-                <Collapsible open={uploadAdvancedOpen}>
-                  <div className="mt-3 mp-well p-3.5 space-y-4">
-                    <div
-                      inert={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
-                      aria-disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
-                      className={cn(
-                        'space-y-3 transition-opacity',
-                        uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && 'opacity-50 pointer-events-none',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-[var(--fg-secondary)]">延迟等待与秒传复检</span>
-                        {uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && (
-                          <span className="text-[11px] text-[var(--fg-muted)]">仅「延迟等待秒传」方案生效</span>
-                        )}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          <div>
+                            <Label htmlFor={`${formId}-upload-delay-sec`}>延迟等待时长</Label>
+                            <NumberInput
+                              id={`${formId}-upload-delay-sec`}
+                              min={0}
+                              unit="秒"
+                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              value={uploadPolicy.delay_upload_seconds}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
+                            />
+                          </div>
+                          <div>
+                            <Label htmlFor={`${formId}-upload-instant-interval`}>秒传重试间隔</Label>
+                            <NumberInput
+                              id={`${formId}-upload-instant-interval`}
+                              min={10}
+                              unit="秒"
+                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              value={uploadPolicy.instant_check_interval}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
+                            />
+                          </div>
+                          <div>
+                            <Label htmlFor={`${formId}-upload-instant-count`}>最大秒传重试</Label>
+                            <NumberInput
+                              id={`${formId}-upload-instant-count`}
+                              min={0}
+                              max={50}
+                              unit="次"
+                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              value={uploadPolicy.instant_check_count}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
+                            />
+                          </div>
+                          <div>
+                            <Label htmlFor={`${formId}-upload-small-threshold`}>小文件直传阈值</Label>
+                            <NumberInput
+                              id={`${formId}-upload-small-threshold`}
+                              min={0}
+                              unit="MB"
+                              disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                              value={uploadPolicy.small_file_threshold_mb}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
+                            />
+                          </div>
+                        </div>
+                        <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer select-none">
+                          <span className="text-[12.5px] text-[var(--fg-secondary)]">
+                            等待上传期间先生成本地 STRM
+                          </span>
+                          <Switch
+                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            checked={uploadPolicy.pre_upload_local_strm}
+                            onCheckedChange={checked =>
+                              setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))
+                            }
+                          />
+                        </label>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <div>
-                          <Label htmlFor={`${formId}-upload-delay-sec`}>延迟等待时长</Label>
-                          <NumberInput
-                            id={`${formId}-upload-delay-sec`}
-                            min={0}
-                            unit="秒"
-                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                            value={uploadPolicy.delay_upload_seconds}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
-                          />
-                        </div>
-                        <div>
-                          <Label htmlFor={`${formId}-upload-instant-interval`}>秒传重试间隔</Label>
-                          <NumberInput
-                            id={`${formId}-upload-instant-interval`}
-                            min={10}
-                            unit="秒"
-                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                            value={uploadPolicy.instant_check_interval}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
-                          />
-                        </div>
-                        <div>
-                          <Label htmlFor={`${formId}-upload-instant-count`}>最大秒传重试</Label>
-                          <NumberInput
-                            id={`${formId}-upload-instant-count`}
-                            min={0}
-                            max={50}
-                            unit="次"
-                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                            value={uploadPolicy.instant_check_count}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
-                          />
-                        </div>
-                        <div>
-                          <Label htmlFor={`${formId}-upload-small-threshold`}>小文件直传阈值</Label>
-                          <NumberInput
-                            id={`${formId}-upload-small-threshold`}
-                            min={0}
-                            unit="MB"
-                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                            value={uploadPolicy.small_file_threshold_mb}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
-                          />
-                        </div>
-                      </div>
-                      <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer select-none">
-                        <span className="text-[12.5px] text-[var(--fg-secondary)]">
-                          等待上传期间先生成本地 STRM
-                        </span>
-                        <Switch
-                          disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                          checked={uploadPolicy.pre_upload_local_strm}
-                          onCheckedChange={checked =>
-                            setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))
-                          }
-                        />
-                      </label>
-                    </div>
 
-                    <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
-                      <div className="text-xs font-semibold text-[var(--fg-secondary)]">分片上传失败重试</div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <Label htmlFor={`${formId}-upload-retry-count`}>失败自动重试</Label>
-                          <NumberInput
-                            id={`${formId}-upload-retry-count`}
-                            min={0}
-                            max={10}
-                            unit="次"
-                            value={uploadPolicy.upload_retry_count}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
-                          />
-                        </div>
-                        <div>
-                          <Label htmlFor={`${formId}-upload-retry-interval`}>失败重试间隔</Label>
-                          <NumberInput
-                            id={`${formId}-upload-retry-interval`}
-                            min={5}
-                            unit="秒"
-                            value={uploadPolicy.upload_retry_interval}
-                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
-                          />
+                      <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
+                        <div className="text-xs font-semibold text-[var(--fg-secondary)]">分片上传失败重试</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <Label htmlFor={`${formId}-upload-retry-count`}>失败自动重试</Label>
+                            <NumberInput
+                              id={`${formId}-upload-retry-count`}
+                              min={0}
+                              max={10}
+                              unit="次"
+                              value={uploadPolicy.upload_retry_count}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
+                            />
+                          </div>
+                          <div>
+                            <Label htmlFor={`${formId}-upload-retry-interval`}>失败重试间隔</Label>
+                            <NumberInput
+                              id={`${formId}-upload-retry-interval`}
+                              min={5}
+                              unit="秒"
+                              value={uploadPolicy.upload_retry_interval}
+                              onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
+                            />
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                </Collapsible>
+                  </Collapsible>
+                </div>
               </div>
-            </div>
+            </Collapsible>
           </section>
 
           <UnsavedChangesBar
@@ -3419,7 +3543,8 @@ export default function CloudWorkbenchPage() {
             onDiscard={discardActiveTabChanges}
           />
         </div>
-      )}
+        )
+      })()}
 
       <StoragePathPickerDialog
         open={shareTargetPickerOpen}

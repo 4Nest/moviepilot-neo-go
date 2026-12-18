@@ -76,6 +76,9 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     expect(screen.getByRole('textbox', { name: '搜索工作流' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '更多工作流操作' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '立即执行：新番追更' })).toBeTruthy()
+    // 卡片底栏收敛为启用开关 + 立即运行 + 编辑画布
+    expect(screen.getByRole('switch', { name: '暂停工作流：新番追更' })).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: '编辑画布' }).length).toBeGreaterThanOrEqual(1)
 
     const moreBtn = screen.getByRole('button', { name: '更多操作：新番追更' })
     fireEvent.pointerDown(moreBtn)

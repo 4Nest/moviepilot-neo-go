@@ -825,7 +825,7 @@ export default function ProfilePage() {
                     </Button>
                   )}
                 </div>
-                <p className="mt-2 text-xs text-[var(--fg-muted)]">支持 PNG / JPG / WebP，最大 2MB</p>
+                <p className="mt-2 text-xs text-[var(--fg-secondary)]">支持 PNG / JPG / WebP，最大 2MB</p>
               </div>
 
               {/* 快捷外观与退出入口 */}
@@ -1120,7 +1120,7 @@ export default function ProfilePage() {
                         onClick={() => navigate('/settings')}
                         className="mp-touch-target text-xs text-[var(--accent-text)] hover:underline cursor-pointer"
                       >
-                        去系统设置管理
+                        去设定管理
                       </button>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -1277,7 +1277,7 @@ export default function ProfilePage() {
                         {remember ? '持久登录' : '本次浏览器会话'}
                       </Badge>
                     </div>
-                    <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
+                    <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
                       {remember
                         ? '令牌保存在本地存储，关闭浏览器后仍保持登录状态；公共设备使用后请退出登录。'
                         : '令牌仅保存在当前会话（未写入持久存储），关闭标签页或浏览器后自动退出。'}
@@ -1539,7 +1539,7 @@ export default function ProfilePage() {
                       )
                     })}
                   </div>
-                  <p className="mt-1.5 text-[11px] text-[var(--fg-muted)]">
+                  <p className="mt-1.5 text-xs text-[var(--fg-secondary)]">
                     按最小权限原则授予工具调用范围，只读查询（read）常驻开启。
                   </p>
                 </div>

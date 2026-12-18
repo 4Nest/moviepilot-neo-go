@@ -3359,7 +3359,7 @@ function InteractiveSvgAreaChart({
                 top: `${topPct}%`,
                 borderColor: s.stroke,
               }}
-              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-2.5 w-2.5 rounded-full bg-[var(--bg-surface)] border-[2.5px] shadow-sm"
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-2.5 w-2.5 rounded-full bg-[var(--bg-surface)] border-[2.5px]"
             />
           )
         })}

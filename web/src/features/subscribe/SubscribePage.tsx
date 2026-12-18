@@ -5,11 +5,13 @@ import type { ColumnDef } from '@tanstack/react-table'
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import {
   Activity,
+  ArrowRight,
   ArrowUpDown,
   Check,
   CheckSquare,
-  ChevronDown,
+  Clapperboard,
   ClipboardList,
+  Download,
   Edit3,
   ExternalLink,
   Film,
@@ -66,6 +68,7 @@ import {
   cn,
   formatRelativeTime,
   toast,
+  useSearchShortcut,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { MediaItem, SubscribeCalendarItem, SubscribeItem, SubscribeSearchStatusesResponse } from '@/lib/api/types'
@@ -1043,29 +1046,15 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     }
   }
 
-  // 全局 `/` 快捷键聚焦桌面外置搜索框
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
-      if (createOpen || editingSub || defaultRuleOpen || historyOpen || activeDecisionSub || confirmDialog) return
-      const target = e.target as HTMLElement | null
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return
-      }
-      const inputEl = desktopSearchRef.current
-      if (!inputEl || inputEl.offsetParent === null) return
-      e.preventDefault()
-      inputEl.focus()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [createOpen, editingSub, defaultRuleOpen, historyOpen, activeDecisionSub, confirmDialog])
+  // 全局 `/` 快捷键聚焦桌面外置搜索框（接入共享 useSearchShortcut）
+  const hasAnyModalOpen = Boolean(
+    createOpen || editingSub || defaultRuleOpen || historyOpen || activeDecisionSub || confirmDialog,
+  )
+  useSearchShortcut(desktopSearchRef, !hasAnyModalOpen)
+
+  // 排障内联串联：记录用户主动展开排障的目标订阅（或默认聚焦异常/搜索中/在途订阅）
+  const [pipelineSubId, setPipelineSubId] = useState<number | null>(null)
+  const [pipelineDismissedId, setPipelineDismissedId] = useState<number | null>(null)
 
   const mediaTypeCounts = useMemo(() => {
     let movie = 0
@@ -1430,16 +1419,41 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                     <Plus className="h-3.5 w-3.5" />
                     新增版本
                   </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setPipelineSubId(sub.id)}>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                    链路排障追踪
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      const qs = new URLSearchParams({ keyword: sub.name, area: 'title' })
+                      navigate(`/resource?${qs.toString()}`)
+                    }}
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    站点搜索资源
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => navigate(`/history?search=${encodeURIComponent(sub.name)}`)}
+                  >
+                    <Clapperboard className="h-3.5 w-3.5" />
+                    关联整理历史
+                  </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => navigate(mediaDetailRoute)}>
                     <ExternalLink className="h-3.5 w-3.5" />
                     查看媒体详情
                   </DropdownMenuItem>
-                  {traceId && (
-                    <DropdownMenuItem onSelect={() => openLogModal({ scope: 'subscribe', traceId })}>
-                      <ScrollText className="h-3.5 w-3.5" />
-                      查看追踪日志
-                    </DropdownMenuItem>
-                  )}
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      openLogModal({
+                        scope: 'subscribe',
+                        traceId: traceId || undefined,
+                        search: traceId ? undefined : sub.name,
+                      })
+                    }
+                  >
+                    <ScrollText className="h-3.5 w-3.5" />
+                    {traceId ? '查看追踪日志' : '查看订阅日志'}
+                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
                     维护
@@ -1468,80 +1482,53 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     return cols
   }, [batchMode, allSelected, selectedIds, filteredSubs, getEffectiveSearchStatus, navigate, openLogModal])
 
+  // 排障串联目标订阅：优先用户点选「链路排障追踪」，否则仅在存在真实异常（last_error_trace_id）时自动展示，平时保持工作台安静
+  const pipelineTargetSub = useMemo(() => {
+    if (pipelineSubId !== null) {
+      return filteredSubs.find(s => s.id === pipelineSubId) ?? allSubs.find(s => s.id === pipelineSubId) ?? null
+    }
+    const autoCandidate = filteredSubs.find(sub => Boolean(sub.last_error_trace_id))
+    if (!autoCandidate || autoCandidate.id === pipelineDismissedId) return null
+    return autoCandidate
+  }, [pipelineSubId, pipelineDismissedId, filteredSubs, allSubs])
+
+  const currentSortLabel = useMemo(
+    () => SORT_OPTIONS.find(opt => opt.value === sortBy)?.label || '最近更新',
+    [sortBy],
+  )
+
   return (
-    <div className="space-y-4">
-      {/* 精简独立页头：全断点共用单一语义 <h1>（桌面端 >=xl 静态展示，移动/平板端 <xl 叠加轻量下拉切换电影 / 剧集） */}
+    <div className="space-y-3.5">
+      {/* 精简独立页头：静默语义 <h1> + 右侧主控（桌面端零冗余筛选按钮，≤2 决策点） */}
       <div className="flex items-center justify-between gap-2.5 min-w-0">
-        <div className="flex items-center min-w-0">
-          <DropdownMenu>
-            <div className="relative inline-flex items-center gap-2 min-w-0 h-9 pl-1.5 pr-2.5 xl:h-auto xl:px-0 rounded-[10px] xl:rounded-none hover:bg-[var(--tile-bg)] xl:hover:bg-transparent transition-colors">
-              <span className="h-7 w-7 xl:h-8 xl:w-8 rounded-[8px] xl:rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-                {isMovieView ? (
-                  <Film className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
-                ) : (
-                  <Tv className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
-                )}
-              </span>
-              <h1 className="text-[17px] xl:text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
-                {currentTypeTitle}
-              </h1>
-              <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
-                {currentTypeCount}
-              </span>
-              <ChevronDown
-                aria-hidden="true"
-                className="xl:hidden h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0"
-              />
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="切换订阅类型"
-                  className="xl:hidden absolute inset-0 rounded-[10px] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))]"
-                />
-              </DropdownMenuTrigger>
-            </div>
-            <DropdownMenuContent align="start" className="min-w-[172px]">
-              <DropdownMenuItem
-                onSelect={() => handleSwitchMediaType('电影')}
-                className="justify-between"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Film className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <span>电影订阅</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
-                  <span>{mediaTypeCounts.movie}</span>
-                  {isMovieView && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => handleSwitchMediaType('电视剧')}
-                className="justify-between"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Tv className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <span>剧集订阅</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
-                  <span>{mediaTypeCounts.tv}</span>
-                  {!isMovieView && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
-                </span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="h-7 w-7 xl:h-8 xl:w-8 rounded-[8px] xl:rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
+            {isMovieView ? (
+              <Film className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+            ) : (
+              <Tv className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+            )}
+          </span>
+          <h1 className="text-[18px] xl:text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
+            {currentTypeTitle}
+          </h1>
+          <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
+            {currentTypeCount}
+          </span>
         </div>
 
         <div className="inline-flex items-center gap-1.5 shrink-0">
-          {/* 筛选与排序 Popover（供窄屏与综合排序/筛选使用） */}
+          {/* 移动端专用筛选与排序 Popover（桌面端 >=md 直接使用外置筛选条，彻底消除重复入口） */}
           <Popover open={filterOpen} onOpenChange={setFilterOpen}>
             <PopoverTrigger asChild>
               <Button
                 variant={activeFilterCount > 0 ? 'tonal' : 'secondary'}
                 size="sm"
                 title="筛选与排序"
+                className="md:hidden"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">筛选</span>
+                <span>筛选</span>
                 {activeFilterCount > 0 && (
                   <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
                     {activeFilterCount}
@@ -1676,7 +1663,22 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         </div>
       </div>
 
-      {/* 桌面端外置搜索、紧凑状态分段与卡片/表格双视图切换 */}
+      {/* 移动与平板端（<xl）明置 2 段式类型切换，不再隐藏在 H1 旁下拉箭头 */}
+      <div className="xl:hidden">
+        <SegmentedControl<'电视剧' | '电影'>
+          size="sm"
+          fullWidth
+          value={isMovieView ? '电影' : '电视剧'}
+          onValueChange={handleSwitchMediaType}
+          ariaLabel="切换订阅类型"
+          options={[
+            { value: '电视剧', label: `电视剧 (${mediaTypeCounts.tv})`, icon: <Tv /> },
+            { value: '电影', label: `电影 (${mediaTypeCounts.movie})`, icon: <Film /> },
+          ]}
+        />
+      </div>
+
+      {/* 桌面端外置控制条（≤4 决策组：搜索框 / 状态分段 / 排序下拉 / 视图切换） */}
       <div className="hidden md:flex items-center justify-between gap-2.5 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <SearchInput
@@ -1686,7 +1688,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             onValueChange={setSearchKeyword}
             aria-label="搜索订阅片名、备注或规则组"
             placeholder="搜索片名 / 备注 / 规则组 (按 / 聚焦)"
-            className="w-[232px] lg:w-[272px]"
+            className="w-[224px] lg:w-[264px]"
           />
           <SegmentedControl<SubscribeStateFilter>
             size="sm"
@@ -1697,17 +1699,187 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           />
         </div>
 
-        <SegmentedControl<SubscribeViewMode>
-          size="sm"
-          value={viewMode}
-          onValueChange={handleViewModeChange}
-          ariaLabel="切换订阅视图模式"
-          options={[
-            { value: 'card', label: '卡片', icon: <LayoutGrid /> },
-            { value: 'table', label: '表格', icon: <Table2 /> },
-          ]}
-        />
+        <div className="flex items-center gap-1.5 shrink-0">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="sm" variant="secondary" aria-label="排序方式" title="排序方式">
+                <ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                <span>{currentSortLabel}</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-[160px]">
+              {SORT_OPTIONS.map(opt => (
+                <DropdownMenuItem
+                  key={opt.value}
+                  onSelect={() => setSortBy(opt.value)}
+                  className="justify-between"
+                >
+                  <span>{opt.label}</span>
+                  {sortBy === opt.value && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <SegmentedControl<SubscribeViewMode>
+            size="sm"
+            value={viewMode}
+            onValueChange={handleViewModeChange}
+            ariaLabel="切换订阅视图模式"
+            options={[
+              { value: 'card', label: '卡片', icon: <LayoutGrid /> },
+              { value: 'table', label: '表格', icon: <Table2 /> },
+            ]}
+          />
+        </div>
       </div>
+
+      {/* 排障内联串联子条（订阅 → 搜索/匹配 → 下载 → 入库，不增加单卡冗余高度） */}
+      {pipelineTargetSub && (() => {
+        const pSub = pipelineTargetSub
+        const pState = getSubscribeStateMeta(pSub.state)
+        const pSearchStatus = getEffectiveSearchStatus(pSub)
+        const pHistory = normalizeDecisionHistory(pSub.decision_summary)
+        const pProgress = getSubscribeProgress(pSub)
+        const pInFlight = getInFlightEpisodes(pSub)
+        const pTraceId = pSub.last_error_trace_id || pHistory.latest?.trace_id
+        const pHasError = Boolean(pSub.last_error_trace_id)
+
+        return (
+          <div
+            data-testid="subscribe-pipeline-strip"
+            className="mp-well px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="text-[11px] font-medium text-[var(--fg-muted)] shrink-0">排障链路</span>
+              <span className="font-semibold text-[var(--fg-primary)] truncate max-w-[150px] mp-privacy" title={pSub.name}>
+                {pSub.name}
+              </span>
+              <span aria-hidden="true" className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 hidden sm:inline-block" />
+
+              {/* 1. 订阅状态 */}
+              <button
+                type="button"
+                onClick={() => openEditWithVersion(pSub)}
+                className="mp-tile mp-touch-target h-[24px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-primary)] cursor-pointer"
+              >
+                <StatusDot status={pState.dot} pulse={pState.pulse} />
+                <span>订阅 · {pState.label}</span>
+              </button>
+              <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
+
+              {/* 2. 搜索/匹配 */}
+              <button
+                type="button"
+                onClick={() => openDecisionDrawer(pSub)}
+                className={cn(
+                  'mp-touch-target h-[24px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors',
+                  pHasError
+                    ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                    : pSearchStatus
+                      ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                      : 'mp-tile text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                {pSearchStatus ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Activity className="h-3 w-3" />
+                )}
+                <span>
+                  {pHasError
+                    ? '匹配异常'
+                    : pSearchStatus === 'running'
+                      ? '搜索中'
+                      : pSearchStatus === 'queued'
+                        ? '排队搜索'
+                        : pHistory.rounds.length > 0
+                          ? `决策 ${pHistory.rounds.length} 轮`
+                          : '搜索/匹配'}
+                </span>
+              </button>
+              <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
+
+              {/* 3. 下载 */}
+              <button
+                type="button"
+                onClick={() => navigate('/downloads')}
+                className={cn(
+                  'mp-touch-target h-[24px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors tabular-nums',
+                  pInFlight.length > 0
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'mp-tile text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                <Download className="h-3 w-3" />
+                <span>{pInFlight.length > 0 ? `下载中 ${pInFlight.length} 集` : '下载队列'}</span>
+              </button>
+              <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
+
+              {/* 4. 入库 */}
+              <button
+                type="button"
+                onClick={() => navigate(`/history?search=${encodeURIComponent(pSub.name)}`)}
+                className={cn(
+                  'mp-touch-target h-[24px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors tabular-nums',
+                  pProgress.completed > 0
+                    ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                    : 'mp-tile text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                <Clapperboard className="h-3 w-3" />
+                <span>
+                  {pSub.type === '电影'
+                    ? '整理历史'
+                    : pProgress.total > 0
+                      ? `已入库 ${pProgress.completed}/${pProgress.total}`
+                      : '整理历史'}
+                </span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  const qs = new URLSearchParams({ keyword: pSub.name, area: 'title' })
+                  navigate(`/resource?${qs.toString()}`)
+                }}
+              >
+                <Search className="h-3 w-3" />
+                站点搜种
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() =>
+                  openLogModal({
+                    scope: 'subscribe',
+                    traceId: pTraceId || undefined,
+                    search: pTraceId ? undefined : pSub.name,
+                  })
+                }
+              >
+                <ScrollText className="h-3 w-3" />
+                订阅日志
+              </Button>
+              <button
+                type="button"
+                aria-label="收起排障链路"
+                title="收起排障链路"
+                onClick={() => {
+                  setPipelineDismissedId(pSub.id)
+                  setPipelineSubId(null)
+                }}
+                className="mp-touch-target h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )
+      })()}
 
       {/* 拖拽排序提示条 */}
       {sortMode && (

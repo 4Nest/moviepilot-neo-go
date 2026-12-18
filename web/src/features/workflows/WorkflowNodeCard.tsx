@@ -374,7 +374,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
           grouped.map(group => (
             <div key={group.category} className="space-y-1">
               <div className="px-1.5 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">
                   <span className={cn('h-1.5 w-1.5 rounded-full', group.meta.dotClass)} />
                   {group.meta.label}
                 </span>

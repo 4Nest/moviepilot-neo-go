@@ -104,9 +104,14 @@ describe('BroadcastCalendarPage', () => {
     expect(screen.getByText('已追平')).toBeInTheDocument()
     expect(screen.getByText('缺 2 集')).toBeInTheDocument()
 
-    // 7 天 tablist 键盘导航（ArrowRight / End / Home）
+    // 7 天 tablist 键盘导航（ArrowRight / End / Home）与 aria-controls 面板关联
     const tabs = screen.getAllByRole('tab')
     expect(tabs).toHaveLength(7)
+    const schedulePanel = screen.getByRole('tabpanel')
+    expect(schedulePanel.id).toBe('calendar-schedule-panel')
+    for (const tab of tabs) {
+      expect(tab).toHaveAttribute('aria-controls', 'calendar-schedule-panel')
+    }
     tabs[0].focus()
     const tablist = screen.getByRole('tablist')
     fireEvent.keyDown(tablist, { key: 'ArrowRight' })

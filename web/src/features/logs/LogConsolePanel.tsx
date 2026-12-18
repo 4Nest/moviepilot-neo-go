@@ -60,6 +60,7 @@ import {
   formatBytes,
   formatTimeMs,
   toast,
+  useSearchShortcut,
 } from '@/design-system'
 import { api, apiRequest } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
@@ -443,6 +444,8 @@ export function LogConsolePanel({
 
   const listParentRef = useRef<HTMLDivElement>(null)
   const virtualListRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  useSearchShortcut(searchInputRef)
   const lastEventIdRef = useRef<string | undefined>(undefined)
   const loadMoreEpochRef = useRef<number>(0)
   const isReadingHistoryRef = useRef<boolean>(false)
@@ -1326,11 +1329,13 @@ export function LogConsolePanel({
 
           {/* 3. 设计系统 SearchInput 搜索框 */}
           <SearchInput
+            ref={searchInputRef}
             size="sm"
             value={search}
             onValueChange={setSearch}
             aria-label="搜索日志"
             placeholder="搜索日志内容、字段..."
+            title="按 / 快捷聚焦搜索"
             className="flex-1 min-w-[140px]"
           />
 
@@ -1870,10 +1875,11 @@ export function LogConsolePanel({
                         ? 'bg-[var(--tile-bg)]/45'
                         : 'bg-[var(--bg-surface)] hover:bg-[var(--tile-bg)]/55'
 
+                  const resolvedHint = isExpanded ? resolveLogTroubleshootingHint(activeRec) : null
                   const actionHint =
-                    isExpanded && (lvlKey === 'ERROR' || lvlKey === 'WARN')
-                      ? resolveLogTroubleshootingHint(activeRec)
-                      : null
+                    resolvedHint && (lvlKey === 'ERROR' || lvlKey === 'WARN') ? resolvedHint : null
+                  const contextLinkHint =
+                    resolvedHint && !actionHint ? resolvedHint : null
 
                   return (
                     <div
@@ -1971,7 +1977,8 @@ export function LogConsolePanel({
                         <button
                           type="button"
                           onClick={() => setScope(rec.scope)}
-                          title={`切换到 ${resolveScopeLabel(rec.scope)} 板块`}
+                          aria-label={`筛选「${resolveScopeLabel(rec.scope)}」板块日志`}
+                          title={`点击切换至「${resolveScopeLabel(rec.scope)}」板块，展开日志可直达对应排障入口`}
                           className="mp-touch-target max-w-[96px] sm:w-[76px] truncate text-center px-1.5 h-[20px] rounded bg-[var(--tile-bg)]/75 hover:bg-[var(--tile-hover-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer transition-colors"
                         >
                           {resolveScopeLabel(rec.scope)}
@@ -2031,7 +2038,16 @@ export function LogConsolePanel({
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                               <span>序号：#{activeRec.seq}</span>
                               <span>时间：{activeTs.full}</span>
-                              {activeRec.source && <span>来源：{activeRec.source}</span>}
+                              {activeRec.source && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSearch(activeRec.source || '')}
+                                  title={`按来源「${activeRec.source}」筛选日志`}
+                                  className="mp-touch-target inline-flex items-center gap-1 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:underline cursor-pointer"
+                                >
+                                  来源：{activeRec.source}
+                                </button>
+                              )}
                               {activeRec.trace_id && (
                                 <button
                                   type="button"
@@ -2047,15 +2063,24 @@ export function LogConsolePanel({
                               )}
                             </div>
 
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="mp-touch-target font-sans shrink-0"
-                              onClick={() => handleCopyLogRecord(activeRec)}
-                            >
-                              <Copy className="h-3 w-3" />
-                              复制日志
-                            </Button>
+                            <div className="flex items-center gap-1.5 shrink-0 font-sans">
+                              {contextLinkHint && (
+                                <RouterActionButton
+                                  to={contextLinkHint.to}
+                                  label={contextLinkHint.actionLabel}
+                                  className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                />
+                              )}
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="mp-touch-target shrink-0"
+                                onClick={() => handleCopyLogRecord(activeRec)}
+                              >
+                                <Copy className="h-3 w-3" />
+                                复制日志
+                              </Button>
+                            </div>
                           </div>
 
                           {row.count > 1 && (

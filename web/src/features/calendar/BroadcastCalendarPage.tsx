@@ -726,12 +726,14 @@ export function BroadcastCalendarPage() {
               return (
                 <button
                   key={day.dateKey}
+                  id={`calendar-day-tab-${day.dateKey}`}
                   ref={el => {
                     tabRefs.current[idx] = el
                   }}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
+                  aria-controls="calendar-schedule-panel"
                   tabIndex={idx === focusedTabIdx ? 0 : -1}
                   onFocus={() => setFocusedTabIdx(idx)}
                   onClick={() => handleSelectDay(day.dateKey, idx)}
@@ -834,27 +836,33 @@ export function BroadcastCalendarPage() {
             </div>
           )}
 
-          {/* 未来 7 天按日分组海报卡片墙 */}
-          {totalScheduledSlots === 0 && !selectedDayKey ? (
-            <Surface>
-              <EmptyState
-                icon={<CalendarDays className="h-9 w-9" />}
-                title="未来 7 天暂无更新排期"
-                description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
-                action={
-                  <Button asChild variant="secondary" size="sm">
-                    <Link to="/discover">
-                      <Compass className="h-3.5 w-3.5" />
-                      前往探索
-                    </Link>
-                  </Button>
-                }
-              />
-            </Surface>
-          ) : (
-            <div key={`cal-days-${selectedDayKey || 'all'}`} className="space-y-6 mp-anim-tab-in">
-              {visibleDays.map(day => (
-                <section key={day.dateKey} className="space-y-3">
+          {/* 未来 7 天按日分组海报卡片墙（与 7 天周历 tablist 通过 aria-controls 关联） */}
+          <div
+            id="calendar-schedule-panel"
+            role="tabpanel"
+            aria-labelledby={selectedDayKey ? `calendar-day-tab-${selectedDayKey}` : undefined}
+            aria-label={selectedDayKey ? undefined : '未来 7 天播出排期'}
+          >
+            {totalScheduledSlots === 0 && !selectedDayKey ? (
+              <Surface>
+                <EmptyState
+                  icon={<CalendarDays className="h-9 w-9" />}
+                  title="未来 7 天暂无更新排期"
+                  description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
+                  action={
+                    <Button asChild variant="secondary" size="sm">
+                      <Link to="/discover">
+                        <Compass className="h-3.5 w-3.5" />
+                        前往探索
+                      </Link>
+                    </Button>
+                  }
+                />
+              </Surface>
+            ) : (
+              <div key={`cal-days-${selectedDayKey || 'all'}`} className="space-y-6 mp-anim-tab-in">
+                {visibleDays.map(day => (
+                  <section key={day.dateKey} id={`calendar-day-panel-${day.dateKey}`} className="space-y-3">
                   <div className="flex items-center justify-between gap-2 px-0.5">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -904,10 +912,11 @@ export function BroadcastCalendarPage() {
                       ))}
                     </div>
                   )}
-                </section>
-              ))}
-            </div>
-          )}
+                  </section>
+                ))}
+              </div>
+            )}
+          </div>
         </>
       )}
 

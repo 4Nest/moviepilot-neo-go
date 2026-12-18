@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -32,6 +32,7 @@ import {
   Switch,
   cn,
   toast,
+  useSearchShortcut,
   type HeaderTabItem,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -180,6 +181,8 @@ export default function PluginsPage() {
   const openLogModal = useUIStore(s => s.openLogModal)
 
   const [search, setSearch] = useState('')
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  useSearchShortcut(searchInputRef)
   const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'attention'>('all')
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [reloadingId, setReloadingId] = useState<string | null>(null)
@@ -335,10 +338,12 @@ export default function PluginsPage() {
         append={
           <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap justify-end">
             <SearchInput
+              ref={searchInputRef}
               size="sm"
               value={search}
               onValueChange={setSearch}
               placeholder="搜索插件..."
+              title="按 / 快捷聚焦搜索"
               aria-label="搜索插件"
               className="w-40 sm:w-48"
             />

@@ -85,27 +85,43 @@ export function DataTable<TData>({
               {headerGroup.headers.map(header => {
                 const canSort = header.column.getCanSort()
                 const sorted = header.column.getIsSorted()
+                const ariaSort = !canSort
+                  ? undefined
+                  : sorted === 'asc'
+                    ? 'ascending'
+                    : sorted === 'desc'
+                      ? 'descending'
+                      : 'none'
                 return (
                   <th
                     key={header.id}
-                    onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
+                    scope="col"
+                    aria-sort={ariaSort}
                     className={cn(
                       'text-[11px] font-medium text-[var(--fg-muted)] whitespace-nowrap select-none',
                       compact ? 'px-3 py-2.5' : 'px-4 py-3',
-                      canSort && 'cursor-pointer hover:text-[var(--fg-primary)] transition-colors',
                     )}
                   >
-                    <div className="inline-flex items-center gap-1">
-                      {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
-                      {canSort &&
-                        (sorted === 'asc' ? (
-                          <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" />
+                    {canSort ? (
+                      <button
+                        type="button"
+                        onClick={header.column.getToggleSortingHandler()}
+                        className="inline-flex items-center gap-1 rounded-[5px] text-left font-medium text-inherit hover:text-[var(--fg-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] transition-colors cursor-pointer"
+                      >
+                        {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
+                        {sorted === 'asc' ? (
+                          <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" aria-hidden="true" />
                         ) : sorted === 'desc' ? (
-                          <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" />
+                          <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" aria-hidden="true" />
                         ) : (
-                          <ArrowUpDown className="h-3 w-3 opacity-45" />
-                        ))}
-                    </div>
+                          <ArrowUpDown className="h-3 w-3 opacity-45" aria-hidden="true" />
+                        )}
+                      </button>
+                    ) : (
+                      <div className="inline-flex items-center gap-1">
+                        {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
+                      </div>
+                    )}
                   </th>
                 )
               })}

@@ -369,7 +369,7 @@ function CardHoverActions({ children, className }: { children: React.ReactNode; 
       className={cn(
         'flex items-center gap-0.5 shrink-0 transition-opacity duration-150',
         '[@media(hover:hover)]:absolute [@media(hover:hover)]:top-2.5 [@media(hover:hover)]:right-2.5 [@media(hover:hover)]:z-10',
-        '[@media(hover:hover)]:rounded-lg [@media(hover:hover)]:bg-[var(--bg-elevated)]/95 [@media(hover:hover)]:border [@media(hover:hover)]:border-[var(--border-hairline)] [@media(hover:hover)]:px-1 [@media(hover:hover)]:py-0.5 [@media(hover:hover)]:shadow-xs [@media(hover:hover)]:backdrop-blur-xs',
+        '[@media(hover:hover)]:rounded-lg [@media(hover:hover)]:bg-[var(--bg-elevated)] [@media(hover:hover)]:border [@media(hover:hover)]:border-[var(--border-hairline)] [@media(hover:hover)]:px-1 [@media(hover:hover)]:py-0.5 [@media(hover:hover)]:[box-shadow:var(--menu-shadow)]',
         '[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:pointer-events-none',
         '[@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:pointer-events-auto',
         '[@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-focus-within:pointer-events-auto',

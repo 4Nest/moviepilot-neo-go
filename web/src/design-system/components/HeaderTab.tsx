@@ -201,16 +201,24 @@ export function HeaderTab({
             const idx = enabled.findIndex(it => it.value === value)
             if (e.key === 'ArrowRight') {
               e.preventDefault()
-              onChange(enabled[(idx + 1) % enabled.length].value)
+              const nextVal = enabled[(idx + 1) % enabled.length].value
+              onChange(nextVal)
+              itemRefs.current[nextVal]?.focus()
             } else if (e.key === 'ArrowLeft') {
               e.preventDefault()
-              onChange(enabled[(idx - 1 + enabled.length) % enabled.length].value)
+              const nextVal = enabled[(idx - 1 + enabled.length) % enabled.length].value
+              onChange(nextVal)
+              itemRefs.current[nextVal]?.focus()
             } else if (e.key === 'Home') {
               e.preventDefault()
-              onChange(enabled[0].value)
+              const nextVal = enabled[0].value
+              onChange(nextVal)
+              itemRefs.current[nextVal]?.focus()
             } else if (e.key === 'End') {
               e.preventDefault()
-              onChange(enabled[enabled.length - 1].value)
+              const nextVal = enabled[enabled.length - 1].value
+              onChange(nextVal)
+              itemRefs.current[nextVal]?.focus()
             }
           }}
           role="tablist"
@@ -248,6 +256,7 @@ export function HeaderTab({
                 }}
                 type="button"
                 role="tab"
+                tabIndex={active ? 0 : -1}
                 aria-selected={active}
                 disabled={item.disabled}
                 onClick={() => onChange(item.value)}

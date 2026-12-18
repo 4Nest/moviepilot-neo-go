@@ -6,6 +6,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   Bell,
   Bot,
@@ -13,6 +14,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Cloud,
   Download,
   FileCode2,
   FolderCog,
@@ -27,7 +29,6 @@ import {
   Plus,
   RefreshCw,
   Rss,
-  Save,
   Search,
   Server,
   Share2,
@@ -65,6 +66,7 @@ import {
   UnsavedChangesBar,
   cn,
   toast,
+  useSearchShortcut,
   useUnsavedGuard,
   type HeaderTabItem,
 } from '@/design-system'
@@ -693,9 +695,10 @@ export default function SettingsPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  // 当前吸顶主分类 Tab
+  // 当前吸顶主分类 Tab（兼容 ?tab=storage 快捷定位至存储实例）
   const initialTab = (() => {
     const rawTab = searchParams.get('tab')
+    if (rawTab === 'storage') return 'directory'
     if (rawTab && VALID_TABS.has(rawTab)) return rawTab as SettingTabId
     const legacyMod = searchParams.get('module')
     if (legacyMod && LEGACY_MODULE_TO_SECTION[legacyMod]) return LEGACY_MODULE_TO_SECTION[legacyMod].tab
@@ -831,6 +834,11 @@ export default function SettingsPage() {
     const qMod = searchParams.get('module')
     if (qTab === 'cloud') {
       navigate(qSec === 'sec-cloud-neowarp' ? '/cloud?tab=neowarp' : '/cloud?tab=settings', { replace: true })
+      return
+    }
+    if (qTab === 'storage') {
+      setActiveTab('directory')
+      triggerScrollPulse(qSec || 'sec-dir-storage')
       return
     }
     if (qTab && VALID_TABS.has(qTab)) {
@@ -1984,7 +1992,10 @@ export default function SettingsPage() {
   const handleSaveAllDirtyRef = useRef(handleSaveAllDirty)
   handleSaveAllDirtyRef.current = handleSaveAllDirty
 
-  // 全局 Cmd/Ctrl+S 跨 Tab 一键保存 + `/` 呼出全局配置搜索跳板
+  // 复用共享 `/` 快捷搜索 Hook（聚焦搜索跳板，触发 onFocus 打开候选项）
+  useSearchShortcut(searchInputRef)
+
+  // 全局 Cmd/Ctrl+S 跨 Tab 一键保存
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') {
@@ -1992,16 +2003,6 @@ export default function SettingsPage() {
         if (document.querySelector('[role="dialog"]')) return
         e.preventDefault()
         void handleSaveAllDirtyRef.current()
-        return
-      }
-      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        const target = e.target as HTMLElement | null
-        const tag = target?.tagName?.toLowerCase()
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return
-        if (document.querySelector('[role="dialog"]')) return
-        e.preventDefault()
-        searchInputRef.current?.focus()
-        setJumpOpen(true)
       }
     }
     window.addEventListener('keydown', onGlobalKeyDown)
@@ -2988,24 +2989,13 @@ export default function SettingsPage() {
               dirty={dirtyFlags.basic}
               highlighted={pulseSectionId === 'sec-system-basic'}
               actions={
-                <>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant={dirtyFlags.basic ? 'primary' : 'secondary'}
-                    disabled={!dirtyFlags.basic && savingSection !== 'sec-system-basic'}
-                    loading={savingSection === 'sec-system-basic'}
-                    onClick={() => void saveBasicSection()}
-                  >
-                    <Save className="h-3.5 w-3.5" /> 保存
-                  </Button>
-                </>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
+                </Button>
               }
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -3096,20 +3086,9 @@ export default function SettingsPage() {
               }}
               highlighted={pulseSectionId === 'sec-system-tslm'}
               actions={
-                <>
-                  <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={triggerTslmProbe}>
-                    <Activity className="h-3.5 w-3.5" /> 连通探活
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant={dirtyFlags.tslm ? 'primary' : 'secondary'}
-                    disabled={!dirtyFlags.tslm && savingSection !== 'sec-system-tslm'}
-                    loading={savingSection === 'sec-system-tslm'}
-                    onClick={() => void saveTslmSection()}
-                  >
-                    <Save className="h-3.5 w-3.5" /> 保存
-                  </Button>
-                </>
+                <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={triggerTslmProbe}>
+                  <Activity className="h-3.5 w-3.5" /> 连通探活
+                </Button>
               }
             >
               <div className="space-y-3.5">
@@ -3203,6 +3182,7 @@ export default function SettingsPage() {
               icon={<Download />}
               tone="info"
               title="下载器"
+              instant
               count={downloaders.length}
               highlighted={pulseSectionId === 'sec-system-downloaders'}
               actions={
@@ -3257,32 +3237,23 @@ export default function SettingsPage() {
               icon={<Tv />}
               tone="ok"
               title="媒体服务器"
+              subtitle="实例增删与排序即时生效；下方防抖窗口随底栏统一保存"
+              instant={!dirtyFlags.mediaservers}
               count={mediaServers.length}
               dirty={dirtyFlags.mediaservers}
               highlighted={pulseSectionId === 'sec-system-mediaservers'}
               actions={
-                <>
-                  {mediaServers.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() =>
-                        setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
-                      }
-                    >
-                      <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
-                    </Button>
-                  )}
+                mediaServers.length > 0 ? (
                   <Button
                     size="sm"
-                    variant={dirtyFlags.mediaservers ? 'primary' : 'secondary'}
-                    disabled={!dirtyFlags.mediaservers && savingSection !== 'sec-system-mediaservers'}
-                    loading={savingSection === 'sec-system-mediaservers'}
-                    onClick={() => void saveMediaServerDebounceSection()}
+                    variant="secondary"
+                    onClick={() =>
+                      setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                    }
                   >
-                    <Save className="h-3.5 w-3.5" /> 保存
+                    <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
                   </Button>
-                </>
+                ) : undefined
               }
             >
               <div className="space-y-4">
@@ -3357,20 +3328,44 @@ export default function SettingsPage() {
             icon={<HardDrive />}
             tone="info"
             title="存储实例"
+            subtitle="管理本地与网盘账号授权；离线下载、STRM 与同步删除请前往云盘作业台"
+            instant
             count={storages.length}
             highlighted={pulseSectionId === 'sec-dir-storage'}
             actions={
-              storages.length > 0 ? (
+              <>
                 <Button
                   size="sm"
-                  variant="secondary"
+                  variant="ghost"
                   onClick={() =>
-                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                    confirmLeave(() => {
+                      if (isDirty) {
+                        resetDirtyToBaseline()
+                        if (dirtyDirectoryCount > 0) {
+                          setDirtyDirDrafts({})
+                          setDirResetVersion(v => v + 1)
+                        }
+                      }
+                      navigate('/cloud')
+                    })
                   }
                 >
-                  <Plus className="h-3.5 w-3.5" /> 添加存储
+                  <Cloud className="h-3.5 w-3.5" />
+                  <span>云盘作业台</span>
+                  <ArrowRight className="h-3.5 w-3.5 opacity-70" />
                 </Button>
-              ) : undefined
+                {storages.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                    }
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 添加存储
+                  </Button>
+                )}
+              </>
             }
           >
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -3423,6 +3418,8 @@ export default function SettingsPage() {
             icon={<FolderCog />}
             tone="accent"
             title="目录整理流水线"
+            subtitle="拖拽排序与删除即时生效；展开编辑规则后可单独保存或随底栏统一提交"
+            instant={dirtyDirectoryCount === 0}
             count={directories.length}
             dirty={dirtyDirectoryCount > 0}
             highlighted={pulseSectionId === 'sec-dir-list'}
@@ -3485,24 +3482,13 @@ export default function SettingsPage() {
             dirty={dirtyFlags.organize}
             highlighted={pulseSectionId === 'sec-dir-organize'}
             actions={
-              <>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setAdvancedModal({ open: true, tab: 'media' })}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" /> 刮削策略
-                </Button>
-                <Button
-                  size="sm"
-                  variant={dirtyFlags.organize ? 'primary' : 'secondary'}
-                  disabled={!dirtyFlags.organize && savingSection !== 'sec-dir-organize'}
-                  loading={savingSection === 'sec-dir-organize'}
-                  onClick={() => void saveOrganizeSection()}
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setAdvancedModal({ open: true, tab: 'media' })}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" /> 刮削策略
+              </Button>
             }
           >
             <div className="space-y-4">
@@ -3572,6 +3558,7 @@ export default function SettingsPage() {
             tone="accent"
             title="过滤规则组"
             subtitle="三层过滤（L1-L3）：硬门槛淘汰 · 品质分档洗版 · 特征加权择优"
+            instant
             count={filterProfiles.length}
             highlighted={pulseSectionId === 'sec-rule-groups'}
             actions={
@@ -3670,17 +3657,6 @@ export default function SettingsPage() {
             dirty={dirtyFlags.search}
             highlighted={pulseSectionId === 'sec-search-basic'}
             className="xl:col-span-7"
-            actions={
-              <Button
-                size="sm"
-                variant={dirtyFlags.search ? 'primary' : 'secondary'}
-                disabled={!dirtyFlags.search && savingSection !== 'sec-search-basic'}
-                loading={savingSection === 'sec-search-basic'}
-                onClick={() => void saveSearchSection()}
-              >
-                <Save className="h-3.5 w-3.5" /> 保存
-              </Button>
-            }
           >
             <div className="space-y-4">
               {/* 多选媒体数据源芯片（含 AniList） */}
@@ -3920,17 +3896,6 @@ export default function SettingsPage() {
             dirty={dirtyFlags.subscribe}
             highlighted={pulseSectionId === 'sec-subscribe-basic'}
             className="xl:col-span-7"
-            actions={
-              <Button
-                size="sm"
-                variant={dirtyFlags.subscribe ? 'primary' : 'secondary'}
-                disabled={!dirtyFlags.subscribe && savingSection !== 'sec-subscribe-basic'}
-                loading={savingSection === 'sec-subscribe-basic'}
-                onClick={() => void saveSubscribeSection()}
-              >
-                <Save className="h-3.5 w-3.5" /> 保存
-              </Button>
-            }
           >
             <div className="space-y-4">
               {/* 2 列紧凑网格，在 7/12 宽屏列与中小屏下自然整齐对齐 */}
@@ -4144,6 +4109,8 @@ export default function SettingsPage() {
             tone="ok"
             title="订阅规则自动填充"
             subtitle="按二级分类自动填充新订阅配置，并支持下载后回填"
+            instant
+            instantSaved={Boolean(instantSavedMap['autofill-rules'])}
             count={subCategoryRules.length}
             highlighted={pulseSectionId === 'sec-subscribe-autofill'}
           >
@@ -4259,7 +4226,12 @@ export default function SettingsPage() {
                       summary="电视剧订阅首次下载后，将资源的规格、流媒体平台、制作组或站点自动回填至订阅的空字段，使后续剧集沿用同一版本源。仅填充空字段，洗版订阅跳过回填。"
                       recommended="建议勾选分辨率、质量、特效、制作组与站点"
                     />
-                    <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none">
+                    <span
+                      className={cn(
+                        'text-[11px] font-medium leading-none transition-colors',
+                        instantSavedMap.backfill ? 'text-[var(--status-ok)]' : 'text-[var(--fg-muted)]',
+                      )}
+                    >
                       {instantSavedMap.backfill ? '✓ 已保存' : '即时生效'}
                     </span>
                   </div>
@@ -4309,6 +4281,7 @@ export default function SettingsPage() {
               icon={<Bell />}
               tone="accent"
               title="通知渠道"
+              instant
               count={notifications.length}
               highlighted={pulseSectionId === 'sec-notif-channels'}
               actions={
@@ -4372,6 +4345,7 @@ export default function SettingsPage() {
               icon={<MessageSquareText />}
               tone="ok"
               title="通知消息模板"
+              instant
               count={NOTIFICATION_TEMPLATE_METAS.length}
               highlighted={pulseSectionId === 'sec-notif-templates'}
               actions={
@@ -4464,17 +4438,6 @@ export default function SettingsPage() {
               subtitle="时段外静默免打扰"
               dirty={dirtyFlags.notifSchedule}
               highlighted={pulseSectionId === 'sec-notif-schedule'}
-              actions={
-                <Button
-                  size="sm"
-                  variant={dirtyFlags.notifSchedule ? 'primary' : 'secondary'}
-                  disabled={!dirtyFlags.notifSchedule && savingSection !== 'sec-notif-schedule'}
-                  loading={savingSection === 'sec-notif-schedule'}
-                  onClick={() => void saveNotifScheduleSection()}
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              }
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>

@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppErrorBoundary } from './RouteErrorBoundary'
-import { TransferQueueNavbarIndicator } from '@/features/history/TransferQueuePanel'
+import { TransferQueueNavbarIndicator, useTransferQueue } from '@/features/history/TransferQueuePanel'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bell,
@@ -167,7 +167,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: '整理',
     items: [
       { to: '/downloads', label: '下载管理', icon: Download },
-      { to: '/history', label: '媒体整理', icon: Clapperboard },
+      { to: '/history', label: '整理历史', icon: Clapperboard },
       { to: '/files', label: '文件管理', icon: FolderOpen },
       { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
     ],
@@ -186,26 +186,37 @@ const NAV_GROUPS: NavGroup[] = [
 
 const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap(g => g.items)
 
-const MOBILE_PRIMARY_TABS: NavItem[] = [
-  { to: '/', label: '仪表板', icon: Home, exact: true },
-  { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
-  { to: '/downloads', label: '下载', icon: Download },
-  { to: '/history', label: '整理', icon: Clapperboard },
+const QUICK_JUMP_PAGES: NavItem[] = [
+  ...ALL_NAV_ITEMS,
+  { to: '/profile', label: '个人资料', icon: User },
 ]
 
-// 移动端「更多」抽屉分组（剔除底部主导航已直达的仪表板/订阅/下载/整理，避免重复堆砌）
-const MOBILE_MORE_MEDIA_ITEMS: Array<NavItem & { desc: string }> = [
-  { to: '/recommend', label: '推荐', desc: '热门榜单', icon: Star },
-  { to: '/discover', label: '探索', desc: '按条件找片', icon: Compass },
-  { to: '/calendar', label: '播出日历', desc: '追剧排期', icon: CalendarDays },
-  { to: '/resource', label: '搜索结果', desc: '站点检索', icon: Search, matchPrefixes: ['/resource', '/search'] },
+// 移动端底部主导航（PWA 订阅、搜索优先：订阅 | 搜索 | 仪表板 | 日历 | 更多）
+const MOBILE_PRIMARY_TABS: NavItem[] = [
+  { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
+  { to: '/resource', label: '搜索', icon: Search, matchPrefixes: ['/resource', '/search'] },
+  { to: '/', label: '仪表板', icon: Home, exact: true, matchPrefixes: ['/dashboard'] },
+  { to: '/calendar', label: '日历', icon: CalendarDays },
+]
+
+// 移动端「更多」抽屉第一分组：原底栏下载/整理及文件与云盘
+const MOBILE_MORE_TASK_ITEMS: Array<NavItem & { desc: string }> = [
+  { to: '/downloads', label: '下载管理', desc: '活跃任务与队列', icon: Download },
+  { to: '/history', label: '整理历史', desc: '入库记录与重试', icon: Clapperboard },
   { to: '/files', label: '文件管理', desc: '本地与网盘', icon: FolderOpen },
   { to: '/cloud', label: '云盘与 STRM', desc: '多云盘与直链', icon: Cloud },
 ]
 
+// 移动端「更多」抽屉第二分组：发现与订阅（剔除底部主导航已直达的订阅/搜索/仪表板/日历）
+const MOBILE_MORE_MEDIA_ITEMS: Array<NavItem & { desc: string }> = [
+  { to: '/recommend', label: '推荐', desc: '热门榜单', icon: Star },
+  { to: '/discover', label: '探索', desc: '按条件找片', icon: Compass },
+  { to: '/subscribe/movie', label: '电影订阅', desc: '电影追更管理', icon: Film },
+  { to: '/workflows', label: '工作流', desc: '自动化编排', icon: Workflow },
+]
+
 const MOBILE_MORE_SYSTEM_ITEMS: NavItem[] = [
   { to: '/sites', label: '站点', icon: Globe },
-  { to: '/workflows', label: '工作流', icon: Workflow },
   { to: '/plugins', label: '插件', icon: Puzzle },
   { to: '/settings', label: '设定', icon: Settings },
   { to: '/logs', label: '日志', icon: ScrollText },
@@ -266,7 +277,13 @@ function getContentWidthClass(mode: ContentWidthMode): string {
 }
 
 function isNavItemActive(item: NavItem, pathname: string): boolean {
-  if (item.exact) return pathname === item.to
+  if (item.exact) {
+    if (pathname === item.to) return true
+    if (item.matchPrefixes) {
+      return item.matchPrefixes.some(p => pathname === p || pathname.startsWith(`${p}/`))
+    }
+    return false
+  }
   if (item.matchPrefixes) {
     return item.matchPrefixes.some(p => pathname === p || pathname.startsWith(`${p}/`))
   }
@@ -575,6 +592,7 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
   '/sites': ['站点', '索引', 'pt', 'site'],
   '/settings': ['设定', '设置', '系统设置', '配置', '规则', 'setting'],
   '/logs': ['日志', '实时日志', 'log'],
+  '/profile': ['个人资料', '个人中心', '账号', '密码', 'mcp', 'api', 'passkey', 'otp', 'profile'],
 }
 
 /**
@@ -700,7 +718,7 @@ function NavbarInlineSearch({
   const matchedMenus = useMemo(() => {
     if (!trimmedQuery) return []
     const lower = trimmedQuery.toLowerCase()
-    return ALL_NAV_ITEMS.filter(item => {
+    return QUICK_JUMP_PAGES.filter(item => {
       if (item.label.toLowerCase().includes(lower) || item.to.toLowerCase().includes(lower)) return true
       const aliases = NAV_ITEM_KEYWORDS[item.to] || []
       return aliases.some(alias => alias.toLowerCase().includes(lower))
@@ -819,7 +837,7 @@ function NavbarInlineSearch({
     { to: '/discover', label: '探索', icon: Compass },
     { to: '/subscribe/tv', label: '剧集订阅', icon: Tv },
     { to: '/downloads', label: '下载管理', icon: Download },
-    { to: '/history', label: '媒体整理', icon: Clapperboard },
+    { to: '/history', label: '整理历史', icon: Clapperboard },
     { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
   ] as const
 
@@ -2604,6 +2622,26 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     retry: false,
   })
 
+  // 共享活跃整理队列与低频活跃下载任务探测，用于移动端「更多」Tab 紧凑徽点提示
+  const transferQueueQuery = useTransferQueue(isAuthenticated)
+  const activeDownloadsQuery = useQuery({
+    queryKey: ['download', 'active-indicator'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<Array<{ hash?: string; state?: string }>>('download/', { status: 'active' })
+        return Array.isArray(res) ? res : []
+      } catch {
+        return []
+      }
+    },
+    enabled: isAuthenticated,
+    refetchInterval: isAuthenticated ? 30000 : false,
+    retry: false,
+  })
+  const activeTransferCount = transferQueueQuery.data?.length ?? 0
+  const activeDownloadCount = activeDownloadsQuery.data?.length ?? 0
+  const hasMoreActivity = activeDownloadCount > 0 || activeTransferCount > 0
+
   // 仅在打开用户菜单时惰性查询初始化向导状态（未登录或用户菜单关闭时不额外发请求）
   const setupWizardQuery = useQuery({
     queryKey: ['system', 'setup-wizard', 'menu-check'],
@@ -3071,25 +3109,25 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               <NavbarInlineSearch onRunTool={runShortcutTool} />
             </div>
 
-            {/* 顶栏右侧动作区：带文字标签「工具」下拉 | 实时日志 + 隐私模式 + 通知中心 + 用户头像菜单 */}
+            {/* 顶栏右侧动作区：桌面端展示工具/日志/隐私/通知/头像；< sm 移动端收敛为清爽的「通知 + 头像」 */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-              {/* 1. 「工具」下拉与自定义固定图标（桌面端外显全部 Pin，移动端外显前 2 个 Pin + 工具扳手菜单） */}
-              <ShortcutToolsMenu onRunTool={runShortcutTool} className="inline-flex" />
+              {/* 1. 「工具」下拉与自定义固定图标（桌面/平板外显，移动端收纳于「更多」抽屉） */}
+              <ShortcutToolsMenu onRunTool={runShortcutTool} className="hidden sm:inline-flex" />
 
               {/* 快捷工具与系统状态图标组之间的 1px 竖向发丝分隔线 */}
               <span
                 aria-hidden="true"
                 data-testid="navbar-tools-divider"
-                className="h-4 w-px bg-[var(--border-hairline)] mx-0.5 shrink-0"
+                className="hidden sm:block h-4 w-px bg-[var(--border-hairline)] mx-0.5 shrink-0"
               />
 
-              {/* 2. 实时日志弹窗 */}
+              {/* 2. 实时日志弹窗（桌面/平板外显，移动端收纳于「更多」抽屉） */}
               <IconTooltip label="实时日志">
                 <button
                   type="button"
                   onClick={() => openLogModal({ scope: 'all' })}
                   aria-label="打开实时日志弹窗"
-                  className="relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  className="relative hidden sm:inline-flex h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                 >
                   <ScrollText className="h-[18px] w-[18px]" />
                   {errorCount1h > 0 && (
@@ -3106,7 +3144,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               {/* 2.2 全局 115 上传与秒传进度胶囊（仅已认证且活跃时显现） */}
               {isAuthenticated && <TransferQueueNavbarIndicator />}
 
-              {/* 3. 全局隐私高斯模糊开关 */}
+              {/* 3. 全局隐私高斯模糊开关（桌面/平板外显，移动端收纳于「更多」抽屉） */}
               <IconTooltip label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}>
                 <button
                   type="button"
@@ -3114,7 +3152,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   aria-pressed={privacyMode}
                   aria-label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}
                   className={cn(
-                    'relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center transition-colors cursor-pointer',
+                    'relative hidden sm:inline-flex h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] items-center justify-center transition-colors cursor-pointer',
                     privacyMode
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[color-mix(in_srgb,var(--accent-primary)_35%,transparent)]'
                       : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -3264,7 +3302,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                   <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)]">系统维护</div>
                   <DropdownMenuItem onSelect={() => navigate('/settings')}>
                     <Settings className="h-4 w-4 text-[var(--fg-muted)]" />
-                    系统设定
+                    设定
                   </DropdownMenuItem>
                   {showSetupWizardEntry && (
                     <DropdownMenuItem onSelect={() => navigate('/setup')}>
@@ -3363,6 +3401,11 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               <button
                 type="button"
                 onClick={() => setMobileMoreOpen(true)}
+                title={
+                  hasMoreActivity
+                    ? `有 ${activeDownloadCount + activeTransferCount} 个活跃下载或整理任务`
+                    : undefined
+                }
                 className={cn(
                   'h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] border transition-colors cursor-pointer',
                   moreActive
@@ -3370,7 +3413,16 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                     : 'border-transparent text-[var(--fg-muted)]',
                 )}
               >
-                <Menu className="h-[20px] w-[20px]" />
+                <span className="relative inline-flex">
+                  <Menu className="h-[20px] w-[20px]" />
+                  {hasMoreActivity && (
+                    <span
+                      data-testid="mobile-more-activity-dot"
+                      aria-hidden="true"
+                      className="absolute -right-1 -top-0.5 h-[7px] w-[7px] rounded-full bg-[var(--accent-primary)] ring-2 ring-[var(--bg-surface)] mp-dot-pulse"
+                    />
+                  )}
+                </span>
                 <span>更多</span>
               </button>
             )
@@ -3379,17 +3431,17 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       </nav>
       )}
 
-      {/* 移动端「更多」中心（去重底部主导航，清晰分「快捷状态 / 发现与媒体 / 系统与运维 / 快捷工具」） */}
+      {/* 移动端「更多」中心（去重底部主导航，清晰分「快捷状态 / 下载与整理 / 发现与订阅 / 系统与运维 / 快捷工具」） */}
       <Drawer
         open={mobileMoreOpen}
         onOpenChange={setMobileMoreOpen}
         side="bottom"
         title="全部功能"
-        description="更多页面、系统运维与快捷工具"
+        description="下载与整理、发现、系统运维与快捷工具"
       >
         <div className="space-y-5 pb-[var(--safe-bottom)]">
-          {/* 1. 单手快捷控制条 */}
-          <div className="grid grid-cols-3 gap-2">
+          {/* 1. 单手快捷控制条（含移动端收敛进抽屉的隐私模式与实时日志） */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <button
               type="button"
               onClick={() => {
@@ -3412,19 +3464,92 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               {privacyMode ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />}
               <span>{privacyMode ? '隐私已开' : '隐私模式'}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false)
+                openLogModal({ scope: 'all' })
+              }}
+              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer"
+            >
+              <ScrollText className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+              <span>实时日志</span>
+              {errorCount1h > 0 && (
+                <span className="min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err-solid)] text-white text-[11px] leading-none font-semibold tabular-nums inline-flex items-center justify-center">
+                  {errorCount1h > 99 ? '99+' : errorCount1h}
+                </span>
+              )}
+            </button>
             <Link
               to="/profile"
               onClick={() => setMobileMoreOpen(false)}
               className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)]"
             >
               <User className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-              <span>个人中心</span>
+              <span>个人资料</span>
             </Link>
           </div>
 
-          {/* 2. 发现与媒体（2 列带说明卡片，触控宽敞） */}
+          {/* 2. 第一分组：下载与整理（展示活跃任务计数徽标） */}
           <div>
-            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">发现与媒体</div>
+            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">下载与整理</div>
+            <div className="grid grid-cols-2 gap-2">
+              {MOBILE_MORE_TASK_ITEMS.map(item => {
+                const Icon = item.icon
+                const active = isNavItemActive(item, location.pathname)
+                const badgeCount =
+                  item.to === '/downloads'
+                    ? activeDownloadCount
+                    : item.to === '/history'
+                      ? activeTransferCount
+                      : 0
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    onClick={() => setMobileMoreOpen(false)}
+                    className={cn(
+                      'mp-tile min-h-[54px] px-3 py-2.5 flex items-center gap-2.5 text-left',
+                      active && 'is-selected',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'bg-[var(--bg-elevated)] text-[var(--fg-secondary)]',
+                      )}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center justify-between gap-1.5">
+                        <span
+                          className={cn(
+                            'block text-[13px] font-medium leading-tight truncate',
+                            active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
+                          )}
+                        >
+                          {item.label}
+                        </span>
+                        {badgeCount > 0 && (
+                          <Badge tone="accent" className="shrink-0">
+                            {badgeCount}
+                          </Badge>
+                        )}
+                      </span>
+                      <span className="block mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{item.desc}</span>
+                    </span>
+                  </Link>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* 3. 第二分组：发现与订阅（2 列带说明卡片，触控宽敞） */}
+          <div>
+            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">发现与订阅</div>
             <div className="grid grid-cols-2 gap-2">
               {MOBILE_MORE_MEDIA_ITEMS.map(item => {
                 const Icon = item.icon

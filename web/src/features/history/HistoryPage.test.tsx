@@ -459,4 +459,68 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
   })
+
+  it('勾选记录后呈现底部浮动批量栏，展开单条记录渲染 3 步状态生命线与 /logs?domain=transfer 直达入口', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 951,
+                src: '/downloads/Frieren.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/media/Anime/Frieren/S01E01.mkv',
+                dest_storage: 'u115',
+                strm_path: '/strm/Anime/Frieren/S01E01.strm',
+                mode: 'rapid_115',
+                type: '电视剧',
+                title: '葬送的芙莉莲',
+                seasons: 'S01',
+                episodes: 'E01',
+                status: true,
+                date: '2026-12-18 12:00:00',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('葬送的芙莉莲')
+
+    // 勾选记录 -> 底部浮动批量栏出现
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 葬送的芙莉莲' }))
+    const floatingBar = await screen.findByTestId('history-floating-batch-bar')
+    expect(within(floatingBar).getByText('已选 1 项')).toBeTruthy()
+    expect(within(floatingBar).getByRole('button', { name: /重新整理/ })).toBeTruthy()
+    expect(within(floatingBar).getByRole('button', { name: /删除/ })).toBeTruthy()
+    fireEvent.click(within(floatingBar).getByRole('button', { name: '取消' }))
+    expect(screen.queryByTestId('history-floating-batch-bar')).toBeNull()
+
+    // 展开单条记录 -> 渲染 3 步状态生命线（源文件 → 整理/移动 → STRM/入库）及 /logs?domain=transfer 链接
+    const expandButtons = screen.getAllByRole('button', { name: '展开完整路径' })
+    fireEvent.click(expandButtons[0])
+    const lifeline = await screen.findByTestId('transfer-lifeline-951')
+    expect(within(lifeline).getByText('源文件')).toBeTruthy()
+    expect(within(lifeline).getByText('整理/移动')).toBeTruthy()
+    expect(within(lifeline).getByText('STRM/入库')).toBeTruthy()
+    expect(within(lifeline).getByText(/已生成 STRM/)).toBeTruthy()
+    const logLink = within(lifeline).getByRole('link', { name: /查看相关日志/ })
+    expect(logLink.getAttribute('href')).toContain('/logs?domain=transfer')
+
+    getSpy.mockRestore()
+  })
 })

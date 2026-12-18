@@ -1,9 +1,11 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronLeft,
@@ -27,6 +29,7 @@ import {
   List,
   ListOrdered,
   Loader2,
+  MinusCircle,
   MoreHorizontal,
   MoreVertical,
   Play,
@@ -37,6 +40,7 @@ import {
   Square,
   Trash2,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react'
 import {
@@ -852,6 +856,114 @@ export default function HistoryPage() {
     })
   }
 
+  /**
+   * 单条整理记录的水平 3 步排障生命线（源文件 → 整理/移动 → STRM/入库）
+   * 仅在记录展开时渲染，标明成功/失败/跳过卡点，并附一键直达 /logs?domain=transfer 与重新整理。
+   */
+  const renderTransferLifeline = (item: TransferHistoryItem) => {
+    const srcOk = Boolean(item.src)
+    const transferOk = Boolean(item.status)
+    const hasStrm = Boolean(item.strm_path)
+    const modeLabel = getModeLabel(item.mode, item.dest_storage)
+    const srcName = splitPathDirAndName(item.src).name
+    const logParams = new URLSearchParams({
+      domain: 'transfer',
+      scope: 'transfer',
+    })
+    if (item.trace_id) {
+      logParams.set('trace_id', item.trace_id)
+    } else if (item.title || srcName) {
+      logParams.set('q', item.title || srcName)
+    }
+    const logHref = `/logs?${logParams.toString()}`
+
+    const steps: Array<{
+      key: string
+      title: string
+      detail: string
+      tone: 'ok' | 'err' | 'skip'
+    }> = [
+      {
+        key: 'src',
+        title: '源文件',
+        detail: srcOk ? getStorageLabel(item.src_storage) : '缺失',
+        tone: srcOk ? 'ok' : 'skip',
+      },
+      {
+        key: 'transfer',
+        title: '整理/移动',
+        detail: transferOk ? modeLabel : `${modeLabel}失败`,
+        tone: transferOk ? 'ok' : 'err',
+      },
+      {
+        key: 'strm',
+        title: 'STRM/入库',
+        detail: !transferOk ? '跳过' : hasStrm ? '已生成 STRM' : '已入库',
+        tone: !transferOk ? 'skip' : 'ok',
+      },
+    ]
+
+    return (
+      <div
+        data-testid={`transfer-lifeline-${item.id}`}
+        onClick={e => e.stopPropagation()}
+        className="mt-1.5 pt-2 border-t border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+      >
+        <ol className="flex flex-wrap items-center gap-1.5 min-w-0" aria-label="整理状态生命线">
+          {steps.map((step, idx) => (
+            <React.Fragment key={step.key}>
+              <li
+                className={cn(
+                  'inline-flex items-center gap-1 h-[22px] px-2 rounded-[6px] font-medium whitespace-nowrap',
+                  step.tone === 'ok'
+                    ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                    : step.tone === 'err'
+                      ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                      : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                )}
+              >
+                {step.tone === 'ok' ? (
+                  <CheckCircle2 className="h-3 w-3 shrink-0" />
+                ) : step.tone === 'err' ? (
+                  <XCircle className="h-3 w-3 shrink-0" />
+                ) : (
+                  <MinusCircle className="h-3 w-3 shrink-0" />
+                )}
+                <span>{step.title}</span>
+                <span className="opacity-80">· {step.detail}</span>
+              </li>
+              {idx < steps.length - 1 && (
+                <ArrowRight aria-hidden="true" className="h-3 w-3 text-[var(--fg-muted)] shrink-0 opacity-65" />
+              )}
+            </React.Fragment>
+          ))}
+        </ol>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <Link
+            to={logHref}
+            onClick={e => e.stopPropagation()}
+            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors whitespace-nowrap"
+          >
+            <ScrollText className="h-3 w-3" />
+            查看相关日志
+          </Link>
+          <button
+            type="button"
+            onClick={e => {
+              e.stopPropagation()
+              setReorganizeTargets([item])
+            }}
+            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <RotateCcw className="h-3 w-3" />
+            重新整理
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   const renderDesktopRow = (item: TransferHistoryItem) => {
     const checked = Boolean(selectedIds[item.id])
     const srcSplit = splitPathDirAndName(item.src)
@@ -1115,6 +1227,9 @@ export default function HistoryPage() {
                 </div>
               </div>
             )}
+
+            {/* 展开时渲染水平 3 步排障生命线（源文件 → 整理/移动 → STRM/入库） */}
+            {pathExpanded && renderTransferLifeline(item)}
           </div>
           {hasAnyPath && (
             <button
@@ -1632,42 +1747,8 @@ export default function HistoryPage() {
             />
           </div>
 
-          {/* 右：批量条（选中才显） + 整理队列 + 分组/展开折叠 + 更多 */}
+          {/* 右：顶栏恒定 ≤3 个决策点（整理队列 / 分组视图 / 更多），多选态操作统一迁至底部浮动栏 */}
           <div className="flex items-center gap-1.5 flex-wrap">
-            {selectedArray.length > 0 && (
-              <>
-                <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center gap-1.5">
-                  <span>已选 {selectedArray.length} 项</span>
-                  {otherPageSelectedCount > 0 && (
-                    <span className="text-[11px] opacity-85">含其他页 {otherPageSelectedCount} 项</span>
-                  )}
-                </span>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => {
-                    setSelectedIds({})
-                    lastSelectedIdRef.current = null
-                  }}
-                >
-                  清空全部选中
-                </Button>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => setReorganizeTargets(selectedArray)}
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  批量重新整理
-                </Button>
-                <Button size="xs" variant="danger" onClick={() => setDeleteTargets(selectedArray)}>
-                  <Trash2 className="h-3 w-3" />
-                  批量删除
-                </Button>
-                <span className="h-4 w-px bg-[var(--border-hairline)] mx-1" />
-              </>
-            )}
-
             <Button size="sm" variant="secondary" onClick={() => setQueueOpen(true)}>
               <Hourglass className="h-3.5 w-3.5" />
               整理队列
@@ -1677,22 +1758,6 @@ export default function HistoryPage() {
                 </span>
               )}
             </Button>
-
-            {groupMode && groupedRows.length > 0 && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={toggleAllGroups}
-                aria-label={allGroupsCollapsed ? '全部展开分组' : '全部折叠分组'}
-              >
-                {allGroupsCollapsed ? (
-                  <ChevronsUpDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronsDownUp className="h-3.5 w-3.5" />
-                )}
-                {allGroupsCollapsed ? '全部展开' : '全部折叠'}
-              </Button>
-            )}
 
             <Button
               size="sm"
@@ -1719,6 +1784,16 @@ export default function HistoryPage() {
                   <Play className="h-3.5 w-3.5" />
                   立即触发整理
                 </DropdownMenuItem>
+                {groupMode && groupedRows.length > 0 && (
+                  <DropdownMenuItem onSelect={toggleAllGroups}>
+                    {allGroupsCollapsed ? (
+                      <ChevronsUpDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronsDownUp className="h-3.5 w-3.5" />
+                    )}
+                    {allGroupsCollapsed ? '全部展开分组' : '全部折叠分组'}
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   danger
@@ -2011,7 +2086,7 @@ export default function HistoryPage() {
           </div>
         </div>
 
-        {/* 移动端独立状态分段筛选 */}
+        {/* 移动端独立状态分段筛选（多选批量操作已统一迁至页面底部浮动上下文操作栏） */}
         <SegmentedControl
           size="sm"
           fullWidth
@@ -2023,54 +2098,6 @@ export default function HistoryPage() {
           }}
           options={STATUS_FILTER_OPTIONS}
         />
-
-        {mobileBatchMode && (
-          <div className="mp-batch-bar flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-medium text-[var(--fg-primary)] tabular-nums">
-                已选 {selectedArray.length} 项
-              </span>
-              {otherPageSelectedCount > 0 && (
-                <span className="text-[11px] text-[var(--accent-text)] tabular-nums">
-                  含其他页 {otherPageSelectedCount} 项
-                </span>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button size="xs" variant="ghost" disabled={rows.length === 0} onClick={toggleAllSelect}>
-                {allRowsSelected ? '取消本页' : '全选本页'}
-              </Button>
-              {selectedArray.length > 0 && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => {
-                    setSelectedIds({})
-                    lastSelectedIdRef.current = null
-                  }}
-                >
-                  清空全部选中
-                </Button>
-              )}
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={selectedArray.length === 0}
-                onClick={() => setReorganizeTargets(selectedArray)}
-              >
-                重新整理
-              </Button>
-              <Button
-                size="xs"
-                variant="danger"
-                disabled={selectedArray.length === 0}
-                onClick={() => setDeleteTargets(selectedArray)}
-              >
-                删除
-              </Button>
-            </div>
-          </div>
-        )}
 
         {historyQ.isLoading && !historyQ.data && visibleActiveQueueItems.length === 0 ? (
           <div className="space-y-2.5">
@@ -2452,6 +2479,7 @@ export default function HistoryPage() {
                         </button>
                       </div>
                     )}
+                    {expanded && renderTransferLifeline(item)}
                   </div>
 
                   {!item.status && item.errmsg && (
@@ -3012,6 +3040,61 @@ export default function HistoryPage() {
           })
         }}
       />
+      {/* 多选态底部浮动上下文操作栏（桌面与移动端共用，保持顶栏始终 ≤4 主控点） */}
+      {(selectedArray.length > 0 || mobileBatchMode) && (
+        <div
+          role="region"
+          aria-label="批量操作栏"
+          data-testid="history-floating-batch-bar"
+          className="fixed bottom-[max(16px,var(--safe-bottom))] left-1/2 -translate-x-1/2 z-[var(--z-popover,70)] w-[min(calc(100vw-24px),640px)] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--menu-shadow)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span>已选 {selectedArray.length} 项</span>
+              {otherPageSelectedCount > 0 && (
+                <span className="text-[11px] opacity-85">含其他页 {otherPageSelectedCount} 项</span>
+              )}
+            </span>
+            {mobileBatchMode && (
+              <Button size="xs" variant="ghost" disabled={rows.length === 0} onClick={toggleAllSelect}>
+                {allRowsSelected ? '取消本页' : '全选本页'}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={selectedArray.length === 0}
+              onClick={() => setReorganizeTargets(selectedArray)}
+            >
+              <RotateCcw className="h-3 w-3" />
+              重新整理
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              disabled={selectedArray.length === 0}
+              onClick={() => setDeleteTargets(selectedArray)}
+            >
+              <Trash2 className="h-3 w-3" />
+              删除
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setSelectedIds({})
+                lastSelectedIdRef.current = null
+                if (mobileBatchMode) setMobileBatchMode(false)
+              }}
+            >
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

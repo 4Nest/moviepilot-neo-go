@@ -924,7 +924,7 @@ export function SubscribeCard({
               className={cn(
                 'h-[22px] w-[22px] rounded-full flex items-center justify-center border transition-colors',
                 selected
-                  ? 'bg-[var(--accent-primary)] border-transparent text-white shadow-sm'
+                  ? 'bg-[var(--accent-primary)] border-transparent text-white'
                   : 'bg-[var(--sub-card-pill-bg)] border-[var(--sub-card-pill-border)] text-transparent',
               )}
             >
@@ -1002,7 +1002,7 @@ export function SubscribeCard({
             )}
           >
             {posterSrc && (
-              <div className="w-[48px] h-[72px] rounded-[7px] overflow-hidden shrink-0 border border-[var(--sub-card-poster-border)] bg-[var(--bg-elevated)] shadow-sm">
+              <div className="w-[48px] h-[72px] rounded-[7px] overflow-hidden shrink-0 border border-[var(--sub-card-poster-border)] bg-[var(--bg-elevated)]">
                 <img
                   src={posterSrc}
                   alt={sub.name}

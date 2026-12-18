@@ -5,18 +5,26 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   Calendar,
   CalendarCheck2,
   CalendarClock,
+  Check,
   ChevronDown,
   Film,
   Filter,
   RefreshCw,
   RotateCcw,
+  Tv,
   X,
 } from 'lucide-react'
 import {
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
   InfiniteScrollSentinel,
@@ -785,32 +793,81 @@ function optionLabel(options: Array<{ value: string | number; label: string }>, 
   return options.find(o => o.value === value)?.label ?? String(value)
 }
 
-/** 收起态的已激活筛选摘要：逐个 × 移除 */
+/** 收起态的已激活筛选摘要：紧贴紧凑顶条下方，逐个 × 移除 */
 function ActiveFilterSummary({ pills }: { pills: ActiveFilterPill[] }) {
   return (
-    <div className="flex items-start gap-2.5 min-h-[28px] flex-wrap sm:flex-nowrap">
-      <span className="w-[44px] shrink-0 text-[12px] font-medium text-[var(--fg-muted)] h-[30px] inline-flex items-center">
-        已选
-      </span>
-      <div className="flex-1 min-w-0 flex items-center gap-1 py-0.5 flex-wrap">
-        {pills.map(p => (
-          <span
-            key={p.key}
-            className="h-[26px] pl-2.5 pr-1 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-medium whitespace-nowrap inline-flex items-center gap-1"
+    <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center gap-1.5 flex-wrap">
+      <span className="text-[11px] font-medium text-[var(--fg-muted)] mr-0.5 shrink-0">已选</span>
+      {pills.map(p => (
+        <span
+          key={p.key}
+          className="h-[24px] pl-2 pr-0.5 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1"
+        >
+          <span>{p.label}</span>
+          <button
+            type="button"
+            onClick={p.onRemove}
+            aria-label={`移除筛选：${p.label}`}
+            className="h-5 w-5 mp-touch-target rounded-[4px] inline-flex items-center justify-center hover:bg-[var(--accent-primary)]/18 transition-colors duration-150 cursor-pointer"
           >
-            <span>{p.label}</span>
-            <button
-              type="button"
-              onClick={p.onRemove}
-              aria-label={`移除筛选：${p.label}`}
-              className="h-6 w-6 mp-touch-target rounded-[4px] inline-flex items-center justify-center hover:bg-[var(--accent-primary)]/18 transition-colors duration-150 cursor-pointer"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </span>
-        ))}
-      </div>
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
     </div>
+  )
+}
+
+/** 紧凑下拉选择器（用于首屏单行顶条收敛排序与多频道入口） */
+function CompactMenuSelect({
+  prefix,
+  ariaLabel,
+  icon,
+  value,
+  options,
+  onChange,
+  footer,
+}: {
+  prefix?: string
+  ariaLabel: string
+  icon?: React.ReactNode
+  value: string
+  options: Array<{ value: string; label: string }>
+  onChange: (val: string) => void
+  footer?: React.ReactNode
+}) {
+  const currentLabel = options.find(o => o.value === value)?.label ?? options[0]?.label ?? ''
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={ariaLabel}
+          className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer whitespace-nowrap"
+        >
+          {icon}
+          {prefix && <span className="text-[var(--fg-muted)] font-normal">{prefix}</span>}
+          <span>{currentLabel}</span>
+          <ChevronDown className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-[168px]">
+        {options.map(opt => {
+          const active = opt.value === value
+          return (
+            <DropdownMenuItem
+              key={opt.value}
+              onSelect={() => onChange(opt.value)}
+              className="justify-between"
+            >
+              <span>{opt.label}</span>
+              {active && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+            </DropdownMenuItem>
+          )
+        })}
+        {footer}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
@@ -1030,10 +1087,6 @@ export default function DiscoverPage() {
   const handleTmdbSortFieldChange = (field: string) => {
     if (field === sortField) return
     setSortBy(`${field}.desc`)
-  }
-
-  const handleToggleTmdbSortDir = () => {
-    setSortBy(`${sortField}.${sortDir === 'desc' ? 'asc' : 'desc'}`)
   }
 
   const handleTmdbTypeChange = (nextType: 'movie' | 'tv') => {
@@ -1513,10 +1566,26 @@ export default function DiscoverPage() {
     if (doubanZone) collapsedPills.push({ key: 'zone', label: `地区：${doubanZone}`, onRemove: () => setDoubanZone('') })
     if (doubanYear) collapsedPills.push({ key: 'year', label: `年代：${doubanYear}`, onRemove: () => setDoubanYear('') })
   } else if (source === 'bangumi') {
-    if (bangumiMode === 'index' && bangumiYear) {
-      collapsedPills.push({ key: 'year', label: `年份：${bangumiYear}`, onRemove: () => setBangumiYear('') })
+    if (bangumiMode === 'index') {
+      if (bangumiCat) {
+        collapsedPills.push({
+          key: 'cat',
+          label: `分类：${optionLabel(BANGUMI_CAT_OPTIONS, bangumiCat)}`,
+          onRemove: () => setBangumiCat(''),
+        })
+      }
+      if (bangumiYear) {
+        collapsedPills.push({ key: 'year', label: `年份：${bangumiYear}`, onRemove: () => setBangumiYear('') })
+      }
     }
   } else if (source === 'anilist') {
+    if (anilistFormat) {
+      collapsedPills.push({
+        key: 'format',
+        label: `格式：${optionLabel(ANILIST_FORMAT_OPTIONS, anilistFormat)}`,
+        onRemove: () => setAnilistFormat(''),
+      })
+    }
     if (anilistGenre) {
       collapsedPills.push({
         key: 'genre',
@@ -1582,7 +1651,7 @@ export default function DiscoverPage() {
   const renderCollapsible = (rows: React.ReactNode) => (
     <>
       <FilterCollapse open={filtersExpanded} id={filterPanelId}>
-        {rows}
+        <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-1.5">{rows}</div>
       </FilterCollapse>
       <FilterCollapse open={!filtersExpanded && collapsedCount > 0}>
         <ActiveFilterSummary pills={collapsedPills} />
@@ -1594,17 +1663,17 @@ export default function DiscoverPage() {
   const hasMore = Boolean(listQuery.hasNextPage)
 
   const renderToolbarTrailing = (showShortDramaToggle: boolean, canCollapse = true) => (
-    <>
+    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
       {showShortDramaToggle && (
         <button
           type="button"
           aria-pressed={excludeShortDrama}
           onClick={() => setExcludeShortDrama(v => !v)}
           className={cn(
-            'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+            'mp-touch-target h-[28px] px-2.5 rounded-[7px] border inline-flex items-center gap-1 text-xs transition-colors duration-150 cursor-pointer whitespace-nowrap',
             excludeShortDrama
-              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-              : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+              : 'mp-tile border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
           )}
         >
           <Filter className="h-3 w-3" />
@@ -1615,11 +1684,11 @@ export default function DiscoverPage() {
         <button
           type="button"
           onClick={resetFilters}
-          className="mp-touch-target h-[26px] px-2 rounded-[6px] border border-[var(--border-hairline)] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer"
+          className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer whitespace-nowrap"
         >
           <RotateCcw className="h-3 w-3" />
           <span>重置</span>
-          <span className="h-[16px] min-w-[16px] px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center">
+          <span className="h-[16px] min-w-[16px] px-1 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center">
             {activeFilterCount}
           </span>
         </button>
@@ -1631,10 +1700,10 @@ export default function DiscoverPage() {
           aria-controls={filterPanelId}
           onClick={() => setFiltersExpanded(v => !v)}
           className={cn(
-            'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+            'mp-touch-target h-[28px] px-2.5 rounded-[7px] border inline-flex items-center gap-1.5 text-xs transition-colors duration-150 cursor-pointer whitespace-nowrap',
             filtersExpanded || collapsedCount > 0
-              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-              : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+              : 'mp-tile border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
           )}
         >
           <Filter className="h-3 w-3" />
@@ -1647,70 +1716,125 @@ export default function DiscoverPage() {
           />
         </button>
       )}
-    </>
+    </div>
   )
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       <h1 className="sr-only">探索发现</h1>
       {/* 顶栏动态 Source HeaderTab */}
       <HeaderTab items={DISCOVER_SOURCE_TABS} value={source} onChange={handleSourceChange} />
 
-      {/* 1. TMDB 多维筛选面板 */}
+      {/* 1. TMDB 紧凑单行顶条 + 可折叠高维筛选 */}
       {source === 'tmdb' && (
-        <div key="discover-tmdb" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="类型" trailing={renderToolbarTrailing(tmdbType === 'tv', true)}>
-            <FilterChip active={tmdbType === 'movie'} label="电影" onClick={() => handleTmdbTypeChange('movie')} />
-            <FilterChip active={tmdbType === 'tv'} label="电视剧" onClick={() => handleTmdbTypeChange('tv')} />
-          </FilterRow>
+        <div key="discover-tmdb" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+                <button
+                  type="button"
+                  aria-pressed={tmdbType === 'movie'}
+                  onClick={() => handleTmdbTypeChange('movie')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    tmdbType === 'movie'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  电影
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={tmdbType === 'tv'}
+                  onClick={() => handleTmdbTypeChange('tv')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    tmdbType === 'tv'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  电视剧
+                </button>
+              </div>
 
-          <FilterRow
-            label="排序"
-            trailing={
-              isTmdbDateDesc ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="TMDB 排序方式"
+                    className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer whitespace-nowrap"
+                  >
+                    <ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    <span>{optionLabel(sortFields, sortField)}</span>
+                    {sortDir === 'asc' ? (
+                      <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" />
+                    ) : (
+                      <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" />
+                    )}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="min-w-[180px]">
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">排序方式</div>
+                  {sortFields.map(opt => (
+                    <DropdownMenuItem
+                      key={opt.value}
+                      onSelect={() => handleTmdbSortFieldChange(opt.value)}
+                      className="justify-between"
+                    >
+                      <span>{opt.label}</span>
+                      {sortField === opt.value && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <div className="px-2 py-1 grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setSortBy(`${sortField}.desc`)}
+                      className={cn(
+                        'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
+                        sortDir === 'desc' && 'is-selected text-[var(--accent-text)] font-medium',
+                      )}
+                    >
+                      <ArrowDown className="h-3 w-3" />
+                      降序
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSortBy(`${sortField}.asc`)}
+                      className={cn(
+                        'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
+                        sortDir === 'asc' && 'is-selected text-[var(--accent-text)] font-medium',
+                      )}
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      升序
+                    </button>
+                  </div>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              {isTmdbDateDesc && (
                 <button
                   type="button"
                   aria-pressed={includeUpcoming}
                   onClick={() => setIncludeUpcoming(v => !v)}
                   className={cn(
-                    'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+                    'mp-touch-target h-[28px] px-2.5 rounded-[7px] border inline-flex items-center gap-1 text-xs transition-colors duration-150 cursor-pointer whitespace-nowrap',
                     includeUpcoming
-                      ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                      : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                      ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                      : 'mp-tile border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                   )}
                 >
                   {includeUpcoming ? <CalendarCheck2 className="h-3 w-3" /> : <CalendarClock className="h-3 w-3" />}
                   <span>包含未上映</span>
                 </button>
-              ) : undefined
-            }
-          >
-            {sortFields.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={sortField === opt.value}
-                label={opt.label}
-                onClick={() => handleTmdbSortFieldChange(opt.value)}
-              />
-            ))}
-            <span aria-hidden="true" className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 shrink-0" />
-            <button
-              type="button"
-              onClick={handleToggleTmdbSortDir}
-              aria-pressed={sortDir === 'asc'}
-              aria-label={sortDir === 'desc' ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
-              title={sortDir === 'desc' ? '切换为升序' : '切换为降序'}
-              className={cn(
-                'mp-touch-target h-[26px] px-2 rounded-[6px] border text-[12px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
-                sortDir === 'asc'
-                  ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                  : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
               )}
-            >
-              {sortDir === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />}
-              <span>{sortDir === 'desc' ? '降序' : '升序'}</span>
-            </button>
-          </FilterRow>
+            </div>
+
+            {renderToolbarTrailing(tmdbType === 'tv', true)}
+          </div>
 
           {renderCollapsible(
             <>
@@ -1800,24 +1924,51 @@ export default function DiscoverPage() {
         </div>
       )}
 
-      {/* 2. 豆瓣 6 维筛选面板 */}
+      {/* 2. 豆瓣 紧凑单行顶条 + 可折叠 6 维筛选 */}
       {source === 'douban' && (
-        <div key="discover-douban" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="类型" trailing={renderToolbarTrailing(true, true)}>
-            <FilterChip active={doubanType === 'movies'} label="电影" onClick={() => setDoubanType('movies')} />
-            <FilterChip active={doubanType === 'tvs'} label="剧集" onClick={() => setDoubanType('tvs')} />
-          </FilterRow>
+        <div key="discover-douban" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+                <button
+                  type="button"
+                  aria-pressed={doubanType === 'movies'}
+                  onClick={() => setDoubanType('movies')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    doubanType === 'movies'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  电影
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={doubanType === 'tvs'}
+                  onClick={() => setDoubanType('tvs')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    doubanType === 'tvs'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  剧集
+                </button>
+              </div>
 
-          <FilterRow label="排序">
-            {DOUBAN_SORT_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={doubanSort === opt.value}
-                label={opt.label}
-                onClick={() => setDoubanSort(opt.value)}
+              <CompactMenuSelect
+                ariaLabel="豆瓣排序方式"
+                icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={doubanSort}
+                options={DOUBAN_SORT_OPTIONS}
+                onChange={setDoubanSort}
               />
-            ))}
-          </FilterRow>
+            </div>
+
+            {renderToolbarTrailing(true, true)}
+          </div>
 
           {renderCollapsible(
             <>
@@ -1858,78 +2009,83 @@ export default function DiscoverPage() {
         </div>
       )}
 
-      {/* 3. Bangumi 双模筛选面板（索引筛选 + 每日放送） */}
+      {/* 3. Bangumi 紧凑单行顶条（索引筛选 + 每日放送双模） */}
       {source === 'bangumi' && (
-        <div key="discover-bangumi" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="模式" trailing={renderToolbarTrailing(false, bangumiMode === 'index')}>
-            <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-              <button
-                type="button"
-                aria-pressed={bangumiMode === 'index'}
-                onClick={() => setBangumiMode('index')}
-                className={cn(
-                  'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-[12px] cursor-pointer transition-all',
-                  bangumiMode === 'index'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                索引筛选
-              </button>
-              <button
-                type="button"
-                aria-pressed={bangumiMode === 'calendar'}
-                onClick={() => setBangumiMode('calendar')}
-                className={cn(
-                  'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-[12px] inline-flex items-center gap-1 cursor-pointer transition-all',
-                  bangumiMode === 'calendar'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                <Calendar className="h-3 w-3" />
-                <span>每日放送</span>
-              </button>
+        <div key="discover-bangumi" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+                <button
+                  type="button"
+                  aria-pressed={bangumiMode === 'index'}
+                  onClick={() => setBangumiMode('index')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    bangumiMode === 'index'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  索引筛选
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={bangumiMode === 'calendar'}
+                  onClick={() => setBangumiMode('calendar')}
+                  className={cn(
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs inline-flex items-center gap-1 cursor-pointer transition-all',
+                    bangumiMode === 'calendar'
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  <Calendar className="h-3 w-3" />
+                  <span>每日放送</span>
+                </button>
+              </div>
+
+              {bangumiMode === 'index' && (
+                <CompactMenuSelect
+                  ariaLabel="Bangumi 排序方式"
+                  icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                  value={bangumiSort}
+                  options={BANGUMI_SORT_OPTIONS}
+                  onChange={setBangumiSort}
+                />
+              )}
             </div>
-          </FilterRow>
+
+            {renderToolbarTrailing(false, bangumiMode === 'index')}
+          </div>
 
           {bangumiMode === 'calendar' ? (
-            <FilterRow label="星期">
-              {BANGUMI_WEEKDAY_OPTIONS.map(opt => (
-                <FilterChip
-                  key={opt.value}
-                  active={bangumiWeekday === opt.value}
-                  label={opt.label}
-                  badge={opt.value === TODAY_WEEKDAY ? '今日' : undefined}
-                  onClick={() => setBangumiWeekday(opt.value)}
-                />
-              ))}
-            </FilterRow>
+            <div className="pt-2 border-t border-[var(--mp-hairline)]">
+              <FilterRow label="星期">
+                {BANGUMI_WEEKDAY_OPTIONS.map(opt => (
+                  <FilterChip
+                    key={opt.value}
+                    active={bangumiWeekday === opt.value}
+                    label={opt.label}
+                    badge={opt.value === TODAY_WEEKDAY ? '今日' : undefined}
+                    onClick={() => setBangumiWeekday(opt.value)}
+                  />
+                ))}
+              </FilterRow>
+            </div>
           ) : (
-            <>
-              <FilterRow label="分类">
-                {BANGUMI_CAT_OPTIONS.map(opt => (
-                  <FilterChip
-                    key={opt.value}
-                    active={bangumiCat === opt.value}
-                    label={opt.label}
-                    onClick={() => setBangumiCat(opt.value)}
-                  />
-                ))}
-              </FilterRow>
+            renderCollapsible(
+              <>
+                <FilterRow label="分类">
+                  {BANGUMI_CAT_OPTIONS.map(opt => (
+                    <FilterChip
+                      key={opt.value}
+                      active={bangumiCat === opt.value}
+                      label={opt.label}
+                      onClick={() => setBangumiCat(opt.value)}
+                    />
+                  ))}
+                </FilterRow>
 
-              <FilterRow label="排序">
-                {BANGUMI_SORT_OPTIONS.map(opt => (
-                  <FilterChip
-                    key={opt.value}
-                    active={bangumiSort === opt.value}
-                    label={opt.label}
-                    onClick={() => setBangumiSort(opt.value)}
-                  />
-                ))}
-              </FilterRow>
-
-              {renderCollapsible(
                 <FilterRow label="年份">
                   {BANGUMI_YEAR_OPTIONS.map(opt => (
                     <FilterChip
@@ -1940,39 +2096,42 @@ export default function DiscoverPage() {
                     />
                   ))}
                 </FilterRow>
-              )}
-            </>
+              </>
+            )
           )}
         </div>
       )}
 
-      {/* 4. AniList 7 维筛选面板 */}
+      {/* 4. AniList 紧凑单行顶条 + 可折叠 7 维筛选 */}
       {source === 'anilist' && (
-        <div key="discover-anilist" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="排序" trailing={renderToolbarTrailing(false, true)}>
-            {ANILIST_SORT_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={anilistSort === opt.value}
-                label={opt.label}
-                onClick={() => setAnilistSort(opt.value)}
+        <div key="discover-anilist" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <CompactMenuSelect
+                ariaLabel="AniList 排序方式"
+                icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={anilistSort}
+                options={ANILIST_SORT_OPTIONS}
+                onChange={setAnilistSort}
               />
-            ))}
-          </FilterRow>
+            </div>
 
-          <FilterRow label="格式">
-            {ANILIST_FORMAT_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={anilistFormat === opt.value}
-                label={opt.label}
-                onClick={() => setAnilistFormat(opt.value)}
-              />
-            ))}
-          </FilterRow>
+            {renderToolbarTrailing(false, true)}
+          </div>
 
           {renderCollapsible(
             <>
+              <FilterRow label="格式">
+                {ANILIST_FORMAT_OPTIONS.map(opt => (
+                  <FilterChip
+                    key={opt.value}
+                    active={anilistFormat === opt.value}
+                    label={opt.label}
+                    onClick={() => setAnilistFormat(opt.value)}
+                  />
+                ))}
+              </FilterRow>
+
               <FilterRow label="风格">
                 {ANILIST_GENRE_OPTIONS.map(opt => (
                   <FilterChip
@@ -2032,30 +2191,30 @@ export default function DiscoverPage() {
         </div>
       )}
 
-      {/* 5. 哔哩哔哩筛选面板 */}
+      {/* 5. 哔哩哔哩 紧凑单行顶条 + 可折叠筛选 */}
       {source === 'bilibili' && (
-        <div key="discover-bilibili" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
-            {BILI_CHANNEL_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={biliChannel === opt.value}
-                label={opt.label}
-                onClick={() => handleBiliChannelChange(opt.value)}
+        <div key="discover-bilibili" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <CompactMenuSelect
+                prefix="频道"
+                ariaLabel="哔哩哔哩频道"
+                icon={<Tv className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={biliChannel}
+                options={BILI_CHANNEL_OPTIONS}
+                onChange={handleBiliChannelChange}
               />
-            ))}
-          </FilterRow>
+              <CompactMenuSelect
+                ariaLabel="哔哩哔哩排序方式"
+                icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={biliOrder}
+                options={BILI_ORDER_OPTIONS}
+                onChange={setBiliOrder}
+              />
+            </div>
 
-          <FilterRow label="排序">
-            {BILI_ORDER_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={biliOrder === opt.value}
-                label={opt.label}
-                onClick={() => setBiliOrder(opt.value)}
-              />
-            ))}
-          </FilterRow>
+            {renderToolbarTrailing(true, true)}
+          </div>
 
           {renderCollapsible(
             <>
@@ -2150,30 +2309,30 @@ export default function DiscoverPage() {
         </div>
       )}
 
-      {/* 6. 腾讯视频筛选面板 */}
+      {/* 6. 腾讯视频 紧凑单行顶条 + 可折叠筛选 */}
       {source === 'tencentvideo' && (
-        <div key="discover-tencentvideo" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
-            {TENCENT_CHANNEL_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={txChannel === opt.value}
-                label={opt.label}
-                onClick={() => handleTxChannelChange(opt.value)}
+        <div key="discover-tencentvideo" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <CompactMenuSelect
+                prefix="频道"
+                ariaLabel="腾讯视频频道"
+                icon={<Tv className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={txChannel}
+                options={TENCENT_CHANNEL_OPTIONS}
+                onChange={handleTxChannelChange}
               />
-            ))}
-          </FilterRow>
+              <CompactMenuSelect
+                ariaLabel="腾讯视频排序方式"
+                icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={txSort}
+                options={TENCENT_SORT_BY_CHANNEL[txChannel] || TENCENT_SORT_BY_CHANNEL.tv}
+                onChange={setTxSort}
+              />
+            </div>
 
-          <FilterRow label="排序">
-            {(TENCENT_SORT_BY_CHANNEL[txChannel] || TENCENT_SORT_BY_CHANNEL.tv).map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={txSort === opt.value}
-                label={opt.label}
-                onClick={() => setTxSort(opt.value)}
-              />
-            ))}
-          </FilterRow>
+            {renderToolbarTrailing(true, true)}
+          </div>
 
           {renderCollapsible(
             <>
@@ -2231,30 +2390,30 @@ export default function DiscoverPage() {
         </div>
       )}
 
-      {/* 7. 芒果TV筛选面板 */}
+      {/* 7. 芒果TV 紧凑单行顶条 + 可折叠筛选 */}
       {source === 'mangguo' && (
-        <div key="discover-mangguo" className={FILTER_PANEL_CLASS}>
-          <FilterRow label="频道" trailing={renderToolbarTrailing(true, true)}>
-            {MANGGUO_CHANNEL_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={mgChannel === opt.value}
-                label={opt.label}
-                onClick={() => handleMgChannelChange(opt.value)}
+        <div key="discover-mangguo" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <CompactMenuSelect
+                prefix="频道"
+                ariaLabel="芒果TV频道"
+                icon={<Tv className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={mgChannel}
+                options={MANGGUO_CHANNEL_OPTIONS}
+                onChange={handleMgChannelChange}
               />
-            ))}
-          </FilterRow>
+              <CompactMenuSelect
+                ariaLabel="芒果TV排序方式"
+                icon={<ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+                value={mgSort}
+                options={MANGGUO_SORT_OPTIONS}
+                onChange={setMgSort}
+              />
+            </div>
 
-          <FilterRow label="排序">
-            {MANGGUO_SORT_OPTIONS.map(opt => (
-              <FilterChip
-                key={opt.value}
-                active={mgSort === opt.value}
-                label={opt.label}
-                onClick={() => setMgSort(opt.value)}
-              />
-            ))}
-          </FilterRow>
+            {renderToolbarTrailing(true, true)}
+          </div>
 
           {renderCollapsible(
             <>

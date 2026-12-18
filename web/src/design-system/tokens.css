@@ -138,7 +138,8 @@ html.dark {
   --media-pill-hover-bg: rgba(11, 16, 27, 0.94);
   --media-stage-fg: #f8fafc;
   --login-card-bg: var(--bg-surface);
-  --login-dome-glow: radial-gradient(ellipse 68% 46% at 50% -6%, color-mix(in srgb, var(--accent-primary) 13%, transparent) 0%, color-mix(in srgb, var(--accent-primary) 3%, transparent) 46%, transparent 74%);
+  /* 丝绒暗房顶部克制中性线性漫射，彻底消除 LightningCSS color-mix 全饱和紫光 fallback 与 radial-halo */
+  --login-dome-glow: linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.008) 38%, transparent 72%);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -284,7 +285,7 @@ html.light {
   --media-pill-hover-bg: rgba(11, 16, 27, 0.94);
   --media-stage-fg: #f8fafc;
   --login-card-bg: var(--bg-surface);
-  --login-dome-glow: radial-gradient(ellipse 68% 46% at 50% -6%, color-mix(in srgb, var(--accent-primary) 9%, transparent) 0%, color-mix(in srgb, var(--accent-primary) 2%, transparent) 48%, transparent 76%);
+  --login-dome-glow: linear-gradient(180deg, rgba(15, 23, 42, 0.03) 0%, rgba(15, 23, 42, 0.006) 38%, transparent 72%);
   --scrollbar-thumb: rgba(15, 23, 42, 0.16);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);

@@ -393,13 +393,13 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(screen.getByText('定时补搜间隔')).toBeTruthy()
     expect(screen.queryByText('启用定时补搜缺集')).toBeNull()
 
-    // 3. 搜索 Tab：多选 AniList 数据源 + 选择 SearchFilterRuleGroups 并保存
+    // 3. 搜索 Tab：多选 AniList 数据源 + 选择 SearchFilterRuleGroups 并通过底部统一吸底条保存
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
     const anilistBtn = await screen.findByRole('button', { name: /AniList/ })
     fireEvent.click(anilistBtn)
     const ruleGroupBtn = await screen.findByRole('button', { name: /默认 4K 洗版/ })
     fireEvent.click(ruleGroupBtn)
-    fireEvent.click(screen.getByRole('button', { name: /^保存$/ }))
+    fireEvent.click(screen.getByRole('button', { name: '全部保存' }))
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
@@ -465,13 +465,20 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(await screen.findByText('过滤规则组')).toBeTruthy()
     expect(screen.queryByText('自定义识别词（NeoLex v2）')).toBeNull()
 
-    // 5. 搜索 / 订阅 / 通知 Tab：即时生效标记展示清晰
+    // 5. 规则 / 系统 / 存储 / 搜索 / 订阅 / 通知 Tab：即时生效标记统一展示清晰，且表单卡片无互相打架的局部保存按钮
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
+    fireEvent.click(screen.getByRole('tab', { name: '系统' }))
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByRole('button', { name: /^保存$/ })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: '存储 & 目录' }))
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByRole('button', { name: /云盘作业台/ })).toBeTruthy()
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
     expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
     fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
-    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(3)
     fireEvent.click(screen.getByRole('tab', { name: '通知' }))
-    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(3)
   })
 
   it('过滤规则组分享码 Base64 编解码无损往返', () => {
@@ -567,10 +574,11 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
 
   it('设置页移除 115 & 302 反代 Tab 且存储区不再展示冗余跳转提示条，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', async () => {
     mockSettingsApi()
-    renderSettings('/settings?tab=directory')
+    renderSettings('/settings?tab=storage')
 
-    // 存储区域保留 115 存储卡片，不再展示底部「云盘授权、速率防风控...」冗余跳转横幅
+    // ?tab=storage 兼容定位至存储 & 目录页，保留 115 存储卡片与精简「云盘作业台」快捷按钮，不再展示冗余横幅
     expect(await screen.findByText('115主盘')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /云盘作业台/ })).toBeTruthy()
     expect(screen.queryByText(/云盘授权、速率防风控、STRM 与 302 反代已统一整合/)).toBeNull()
     expect(screen.queryByRole('button', { name: /前往云盘与 STRM 管理网盘、STRM 与 302 反代/ })).toBeNull()
     expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
@@ -587,14 +595,17 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     )
 
     // 302 反代 Tab：一体化展示实时指标与配置，不含冲突的「启用 Neo-Warp 302 反代」开关及废弃「直链前缀地址」
-    expect(await screen.findByText('Neo-Warp 302 反代')).toBeTruthy()
+    expect(await screen.findByText('Neo-Warp 极速直链引擎')).toBeTruthy()
     expect(screen.getByText('监听端口')).toBeTruthy()
     expect(screen.queryByText('直链前缀地址')).toBeNull()
     expect(screen.queryByText('启用 Neo-Warp 302 反代')).toBeNull()
 
-    // 切换到「参数设置」Tab：承接 115 + STRM 与云端变更同步（LifeEvent），不含已删的 BDMV 主流 STRM 开关
+    // 切换到「参数设置」Tab：承接 115 播放与请求限速 + STRM 生成与路径模板（折叠展开），不含已删的 BDMV 主流 STRM 开关
     fireEvent.click(screen.getByRole('tab', { name: /参数设置/ }))
-    expect(await screen.findByText('STRM 与云端变更同步（LifeEvent）')).toBeTruthy()
+    const strmBtn = await screen.findByRole('button', { name: /STRM 生成与路径模板/ })
+    expect(strmBtn.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(strmBtn)
+    expect(screen.getByLabelText('云盘变更实时监听')).toBeTruthy()
     expect(screen.getByText('上传云盘时伴生外挂字幕同步至 STRM 同目录')).toBeTruthy()
     expect(screen.queryByText(/为单正片 BDMV 生成主 m2ts/)).toBeNull()
   })

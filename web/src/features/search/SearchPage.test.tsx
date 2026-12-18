@@ -198,10 +198,18 @@ describe('SearchPage 1:1 复刻：清爽页头、双接口精准搜索、8 维�
     expect(screen.getByText('中文字幕加分')).toBeInTheDocument()
     expect(screen.getByText('+45')).toBeInTheDocument()
 
-    // 切换到列表视图并验证渲染与按钮高亮态
-    const rowViewBtn = screen.getByRole('button', { name: '列表视图' })
-    fireEvent.click(rowViewBtn)
-    expect(rowViewBtn.className).toContain('text-[var(--accent-text)]')
+    // 页头主标题对齐侧栏为「搜索结果」，筛选条默认仅平铺核心 4 项并折叠次要维度
+    expect(screen.getByRole('heading', { level: 1, name: '搜索结果' })).toBeInTheDocument()
+    const moreFilterBtn = screen.getByRole('button', { name: /更多筛选/ })
+    expect(moreFilterBtn).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(moreFilterBtn)
+    expect(moreFilterBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: /全部筛选/ })).toBeInTheDocument()
+
+    // 通过页头「更多」菜单切换到列表视图并验证渲染与持久化
+    fireEvent.keyDown(screen.getByRole('button', { name: '更多搜索操作' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /列表视图/ }))
+    expect(window.localStorage.getItem('MPTorrentsViewType')).toBe('row')
     expect(screen.getByText('[ANi] Sousou no Frieren - 28 [1080P][WEB-DL][CHT]')).toBeInTheDocument()
 
     // 打开「查看已过滤资源」开关展示被 L1 拦截的资源及原因
@@ -525,7 +533,7 @@ describe('顶栏搜索栏双通道交互、MediaBrowsePage 与 MediaCard/MediaDe
     expect(screen.getByText('合集')).toBeInTheDocument()
     expect(screen.getByText('人物')).toBeInTheDocument()
     expect(screen.getByText('站点资源')).toBeInTheDocument()
-    expect(screen.getByText('整理历史')).toBeInTheDocument()
+    expect(screen.getAllByText('整理历史').length).toBeGreaterThanOrEqual(2)
     expect(await screen.findByText('匹配的订阅')).toBeInTheDocument()
     expect(getSpy).not.toHaveBeenCalledWith('media/search', expect.anything())
 
@@ -883,8 +891,9 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     expect(await screen.findByText('中字加分')).toBeInTheDocument()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
-    // 切列表视图后，点击列表行本体同样直接弹出 AddDownloadDialog，且站点图标命中内存缓存不再重复请求
-    fireEvent.click(screen.getByRole('button', { name: '列表视图' }))
+    // 通过页头「更多」菜单切列表视图后，点击列表行本体同样直接弹出 AddDownloadDialog，且站点图标命中内存缓存不再重复请求
+    fireEvent.keyDown(screen.getByRole('button', { name: '更多搜索操作' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /列表视图/ }))
     const rowTitle = await screen.findByText('[ANi] Frieren - 01 [1080P]')
     fireEvent.click(rowTitle)
     expect(await screen.findByRole('dialog')).toBeInTheDocument()

@@ -139,7 +139,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(screen.getByText('电视剧')).toBeInTheDocument()
     expect(screen.getByText('工作流')).toBeInTheDocument()
     expect(screen.getByText('下载管理')).toBeInTheDocument()
-    expect(screen.getByText('媒体整理')).toBeInTheDocument()
+    expect(screen.getAllByText('整理历史').length).toBeGreaterThan(0)
     expect(screen.getByText('文件管理')).toBeInTheDocument()
     expect(screen.getByText('云盘与 STRM')).toBeInTheDocument()
     expect(screen.getByText('插件')).toBeInTheDocument()
@@ -616,7 +616,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(await screen.findByText('剔除短剧')).toBeInTheDocument()
     expect(screen.getByText('平台')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Netflix' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '首播时间' }))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'TMDB 排序方式' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: '首播时间' }))
     expect(await screen.findByText('包含未上映')).toBeInTheDocument()
 
     // 切换到豆瓣：6 维筛选 + 剔除短剧
@@ -800,7 +801,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         </MemoryRouter>
       </QueryClientProvider>,
     )
-    const drawerEl = screen.getByRole('dialog', { name: '外观与布局' })
+    const drawerEl = await screen.findByRole('dialog', { name: '外观与布局' })
     const drawerHost = drawerEl.parentElement
     expect(drawerHost?.className ?? drawerEl.className).toContain('z-[var(--z-drawer)]')
     expect(drawerEl.className).not.toContain('z-[2102]')

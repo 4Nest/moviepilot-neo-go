@@ -149,9 +149,11 @@ describe('ProfilePage', () => {
     fireEvent.change(screen.getByLabelText('确认新密码'), { target: { value: '12345678' } })
     expect(screen.getByText('两次输入的新密码不一致')).toBeInTheDocument()
 
-    // 已过期令牌显示「删除」，有效令牌显示「吊销」
+    // 已过期令牌显示「删除」，有效令牌显示「吊销」；超管卡片链接对齐「设定」术语
     expect(await screen.findByRole('button', { name: '吊销' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '去设定管理' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '去系统设置管理' })).not.toBeInTheDocument()
   })
 
   it('一次性 mpm_ 明文弹窗防 Esc/外点误关、带 mp-privacy、未复制点击我已保存需二次确认，且附可折叠配置片段', async () => {
