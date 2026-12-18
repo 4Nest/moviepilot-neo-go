@@ -88,10 +88,10 @@ function getFailureMsg(res: unknown, fallback: string): string | null {
   return null
 }
 
-const MODE_OPTIONS: Array<{ value: SyncDeleteMode; title: string; desc: string; danger?: boolean }> = [
-  { value: 'confirm', title: '删前确认', desc: '进入待确认列表并推送 TG 审批，防误删' },
-  { value: 'auto_strm', title: '自动仅删本地 STRM', desc: '自动移除本地 .strm，保留云端源文件与字幕' },
-  { value: 'auto_both', title: '自动同时删云端源文件', desc: '同时删除本地 .strm 与云端源文件', danger: true },
+const MODE_OPTIONS: Array<{ value: SyncDeleteMode; title: string; shortTitle: string; desc: string; danger?: boolean }> = [
+  { value: 'confirm', title: '删前确认', shortTitle: '删前确认', desc: '进入待确认列表并推送通知审批，防误删' },
+  { value: 'auto_strm', title: '自动仅删本地 STRM', shortTitle: '自动仅删 STRM', desc: '自动移除本地 .strm，保留云端源文件与字幕' },
+  { value: 'auto_both', title: '自动同时删云端源文件', shortTitle: '自动删 STRM + 云端', desc: '同时删除本地 .strm 与云端源文件，删除后不可撤销', danger: true },
 ]
 
 interface SyncDeleteFormSnapshot {
@@ -421,18 +421,213 @@ export function SyncDeleteTab({
     }
   }
 
+  const activeModeOpt = MODE_OPTIONS.find(o => o.value === mode) || MODE_OPTIONS[0]
+
+  const recordsSection = (
+    <div className="mp-card overflow-hidden">
+      <div className="px-4 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Trash2 className="h-4 w-4 text-[var(--fg-muted)]" />
+          <h2 className="text-sm font-semibold text-[var(--fg-primary)]">同步删除记录</h2>
+          <Badge tone={pendingCount > 0 ? 'warn' : 'ok'}>
+            {pendingCount > 0 ? `${pendingCount} 条待确认` : '全部已处理'}
+          </Badge>
+        </div>
+        <Button
+          size="xs"
+          variant="ghost"
+          className="mp-touch-target"
+          loading={recordsFetching}
+          onClick={onRefreshRecords}
+        >
+          <RefreshCw className="h-3 w-3" />
+          刷新
+        </Button>
+      </div>
+
+      {/* 待确认多选批量审批工具条 */}
+      {!recordsLoading && !recordsError && pendingCount > 0 && (
+        <div className="px-4 py-2 border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/55 flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
+            <Checkbox
+              aria-label="全选待确认记录"
+              checked={allPendingSelected}
+              onCheckedChange={v => toggleSelectAllPending(Boolean(v))}
+            />
+            <span className="tabular-nums">
+              全选待确认（已选 {selectedPendingItems.length} / {pendingCount}）
+            </span>
+          </label>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <Button
+              size="xs"
+              variant="secondary"
+              className="mp-touch-target"
+              disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
+              loading={batchBusyAction === 'strm'}
+              onClick={() => void runBatchDecision('strm')}
+            >
+              <Check className="h-3 w-3" />
+              批量仅删 STRM{selectedPendingItems.length > 0 ? ` (${selectedPendingItems.length})` : ''}
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              className="mp-touch-target"
+              disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
+              loading={batchBusyAction === 'both'}
+              onClick={() => setBatchBothConfirmOpen(true)}
+            >
+              <Trash2 className="h-3 w-3" />
+              批量删 STRM + 云端{selectedPendingItems.length > 0 ? ` (${selectedPendingItems.length})` : ''}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              className="mp-touch-target"
+              disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
+              loading={batchBusyAction === 'reject'}
+              onClick={() => void runBatchDecision('reject')}
+            >
+              <X className="h-3 w-3" />
+              批量保留
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {recordsLoading ? (
+        <div className="p-4 space-y-3" aria-label="正在加载同步删除记录">
+          {[0, 1, 2].map(idx => (
+            <div key={idx} className="flex items-center justify-between gap-3">
+              <div className="flex-1 space-y-1.5">
+                <Skeleton className="h-4 w-48" />
+                <Skeleton className="h-3.5 w-3/4" />
+              </div>
+              <Skeleton className="h-6.5 w-36 shrink-0" />
+            </div>
+          ))}
+        </div>
+      ) : recordsError ? (
+        <QueryErrorState
+          framed={false}
+          title="加载同步删除记录失败"
+          error={recordsError}
+          retrying={recordsFetching}
+          onRetry={onRefreshRecords}
+          className="py-6"
+        />
+      ) : records.length === 0 ? (
+        <div className="px-4 py-6 text-center text-xs text-[var(--fg-muted)]">暂无同步删除记录</div>
+      ) : (
+        <div className="divide-y divide-[var(--mp-hairline)] max-h-[420px] overflow-y-auto">
+          {records.map(item => {
+            const isPending = item.status === 'pending'
+            const rowBusy =
+              batchBusyAction !== null ||
+              (pendingDecisionKey !== null && pendingDecisionKey.startsWith(`${item.id}:`))
+            return (
+              <div
+                key={item.id}
+                className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-[var(--tile-bg)]/35 transition-colors"
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  {isPending && (
+                    <div className="pt-0.5 shrink-0">
+                      <Checkbox
+                        aria-label={`选择待删条目 ${item.item_name}`}
+                        checked={Boolean(selectedRecordIds[item.id])}
+                        disabled={batchBusyAction !== null}
+                        onCheckedChange={v =>
+                          setSelectedRecordIds(prev => ({ ...prev, [item.id]: Boolean(v) }))
+                        }
+                      />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Badge tone={isPending ? 'warn' : item.status === 'executed' ? 'err' : 'ok'}>
+                        {isPending ? '待确认' : item.status === 'executed' ? '已删除' : '已保留'}
+                      </Badge>
+                      <span className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy">
+                        {item.item_name}
+                      </span>
+                      {item.server_name && <span className="text-[11px] text-[var(--fg-muted)]">{item.server_name}</span>}
+                    </div>
+                    <div
+                      className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
+                      title={privacyMode ? undefined : item.strm_path || item.item_path}
+                    >
+                      {item.strm_path || item.item_path}
+                      {item.cloud_path ? ` · 云端: ${item.cloud_path}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                {isPending ? (
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target"
+                      loading={pendingDecisionKey === `${item.id}:strm`}
+                      disabled={rowBusy}
+                      onClick={() => deleteDecisionMut.mutate({ id: item.id, action: 'strm' })}
+                    >
+                      <Check className="h-3 w-3" />
+                      仅删 STRM
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      className="mp-touch-target"
+                      loading={pendingDecisionKey === `${item.id}:both`}
+                      disabled={rowBusy}
+                      onClick={() => setDeleteBothTarget(item)}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      删 STRM + 云端
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="mp-touch-target"
+                      loading={pendingDecisionKey === `${item.id}:reject`}
+                      disabled={rowBusy}
+                      onClick={() => deleteDecisionMut.mutate({ id: item.id, action: 'reject' })}
+                    >
+                      <X className="h-3 w-3" />
+                      保留
+                    </Button>
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
+                    {formatRelativeTime(item.created_at)}
+                  </span>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <div className="space-y-4">
-      {/* 1 & 2. 上排宽屏一行两列：Emby Scripter-X 一键配置 | 同步删除策略 */}
+      {/* 有待确认删片任务时优先置顶，零滚动即可处置 */}
+      {pendingCount > 0 && recordsSection}
+
+      {/* 上排宽屏一行两列：Emby Scripter-X 回调 | 同步删除策略 */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
         {/* 左卡：Emby Scripter-X 一键配置 */}
         <div className="mp-card overflow-hidden flex flex-col">
-          <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
+          <div className="px-4 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <Wand2 className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-              <h2 className="text-[14px] font-semibold text-[var(--fg-primary)] truncate">Emby 删片回调（Scripter-X）</h2>
+              <Wand2 className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+              <h2 className="text-sm font-semibold text-[var(--fg-primary)] truncate">Emby 删片回调（Scripter-X）</h2>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               <Button
                 size="xs"
                 variant="ghost"
@@ -450,14 +645,14 @@ export function SyncDeleteTab({
                 onClick={() => void scripterXQ.refetch()}
               >
                 <RefreshCw className="h-3 w-3" />
-                检测状态
+                检测
               </Button>
             </div>
           </div>
 
-          <div className="p-4 space-y-3.5 flex-1">
+          <div className="p-4 space-y-3 flex-1">
             <div>
-              <Label htmlFor={`${idPrefix}-callback-url`}>回调地址（Emby 可访问的 MoviePilot 地址）</Label>
+              <Label htmlFor={`${idPrefix}-callback-url`}>回调地址</Label>
               <Input
                 id={`${idPrefix}-callback-url`}
                 value={callbackBaseURL}
@@ -469,9 +664,9 @@ export function SyncDeleteTab({
             </div>
 
             {scripterXQ.isLoading ? (
-              <div className="mp-well p-3 space-y-2.5" aria-label="正在检测 Emby Scripter-X 状态">
+              <div className="space-y-2.5" aria-label="正在检测 Emby Scripter-X 状态">
                 {[0, 1].map(idx => (
-                  <div key={idx} className="flex items-center justify-between gap-3">
+                  <div key={idx} className="flex items-center justify-between gap-3 py-1">
                     <div className="flex-1 space-y-1.5">
                       <Skeleton className="h-4 w-36" />
                       <Skeleton className="h-3.5 w-3/4" />
@@ -490,18 +685,18 @@ export function SyncDeleteTab({
                 className="py-5"
               />
             ) : servers.length === 0 ? (
-              <div className="mp-well px-3.5 py-3 flex items-center justify-between gap-3 text-xs text-[var(--fg-muted)]">
-                <span>尚未配置 Emby 服务器，请先在媒体服务器设置中添加 Emby。</span>
+              <div className="pt-1 flex items-center justify-between gap-3 text-xs text-[var(--fg-muted)]">
+                <span>尚未配置 Emby 服务器，请先在媒体服务器设置中添加。</span>
                 <Button size="xs" variant="secondary" className="mp-touch-target shrink-0" asChild>
                   <Link to="/settings?tab=system">去配置 Emby</Link>
                 </Button>
               </div>
             ) : (
-              <div className="mp-well divide-y divide-[var(--mp-hairline)] overflow-hidden">
+              <div className="divide-y divide-[var(--mp-hairline)] border-t border-[var(--mp-hairline)]">
                 {servers.map(srv => (
                   <div
                     key={srv.server_name}
-                    className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2 flex-wrap">
@@ -523,14 +718,14 @@ export function SyncDeleteTab({
                           <span className="tabular-nums text-[11px] text-[var(--fg-muted)]">v{srv.plugin_version}</span>
                         )}
                         {srv.other_action_count > 0 && (
-                          <Badge tone="neutral">共存 {srv.other_action_count} 条其他脚本</Badge>
+                          <span className="text-[11px] text-[var(--fg-muted)]">+{srv.other_action_count} 其他脚本</span>
                         )}
                       </div>
                       <div className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
                         {srv.error
                           ? srv.error
                           : srv.configured && srv.callback_base_url
-                            ? `${srv.host} · 回调 → ${srv.callback_base_url}`
+                            ? `${srv.host} → ${srv.callback_base_url}`
                             : srv.host}
                       </div>
                     </div>
@@ -564,7 +759,7 @@ export function SyncDeleteTab({
             )}
 
             {showManualURLs && scripterXQ.data && (
-              <div className="mp-well p-3 space-y-2 text-xs">
+              <div className="pt-2.5 border-t border-[var(--mp-hairline)] space-y-2 text-xs">
                 {[
                   { label: 'Movie / Series (web:get)', url: scripterXQ.data.manual_movie_series_url },
                   { label: 'Season / Episode (web:get)', url: scripterXQ.data.manual_season_episode_url },
@@ -595,16 +790,16 @@ export function SyncDeleteTab({
           </div>
         </div>
 
-        {/* 右卡：同步删除策略 */}
+        {/* 右卡：同步删除策略（紧凑分段单选条替代三张重卡片） */}
         <div className="mp-card overflow-hidden flex flex-col">
-          <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
+          <div className="px-4 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
-              <ShieldAlert className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
-              <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">同步删除策略</h2>
+              <ShieldAlert className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">同步删除策略</h2>
               <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="启用同步删除" />
             </div>
             <Button
-              size="sm"
+              size="xs"
               variant={dirtyCount > 0 ? 'primary' : 'secondary'}
               className="mp-touch-target"
               disabled={dirtyCount === 0}
@@ -612,23 +807,19 @@ export function SyncDeleteTab({
               loading={saveCfgMut.isPending}
               onClick={handleSaveStrategy}
             >
-              <Save className="h-3.5 w-3.5" />
+              <Save className="h-3 w-3" />
               保存策略
             </Button>
           </div>
 
           {cfgQ.isLoading && !hydrated ? (
-            <div className="p-4 space-y-3.5 flex-1" aria-label="正在加载同步删除策略">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {[0, 1, 2].map(idx => (
-                  <Skeleton key={idx} className="h-20 w-full" />
-                ))}
-              </div>
+            <div className="p-4 space-y-3 flex-1" aria-label="正在加载同步删除策略">
+              <Skeleton className="h-9 w-full" />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <Skeleton className="h-9 w-full" />
                 <Skeleton className="h-9 w-full" />
               </div>
-              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-12 w-full" />
             </div>
           ) : cfgQ.isError && !hydrated ? (
             <QueryErrorState
@@ -641,54 +832,54 @@ export function SyncDeleteTab({
             />
           ) : (
             <div
-              className={cn('p-4 space-y-3.5 flex-1', !enabled && 'opacity-50 pointer-events-none')}
+              className={cn('p-4 space-y-3 flex-1', !enabled && 'opacity-50 pointer-events-none')}
               inert={!enabled || undefined}
               aria-disabled={!enabled || undefined}
             >
-              <div
-                role="radiogroup"
-                aria-label="同步删除执行模式"
-                onKeyDown={handleModeKeyDown}
-                className="grid grid-cols-1 sm:grid-cols-3 gap-2"
-              >
-                {MODE_OPTIONS.map(opt => {
-                  const active = mode === opt.value
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={!enabled}
-                      onClick={() => setMode(opt.value)}
-                      className={cn(
-                        'text-left rounded-[10px] px-3 py-2.5 border transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
-                        active
-                          ? opt.danger
-                            ? 'border-[var(--status-err)]/55 bg-[var(--status-err-soft)]'
-                            : 'border-[var(--accent-primary)]/45 bg-[var(--accent-soft)]'
-                          : 'border-transparent bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)]',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="text-xs font-semibold text-[var(--fg-primary)]">{opt.title}</span>
-                        {active && (
-                          <Check
-                            className={cn(
-                              'h-3.5 w-3.5 shrink-0',
-                              opt.danger ? 'text-[var(--status-err)]' : 'text-[var(--accent-text)]',
-                            )}
-                          />
+              <div className="space-y-1.5">
+                <div
+                  role="radiogroup"
+                  aria-label="同步删除执行模式"
+                  onKeyDown={handleModeKeyDown}
+                  className="mp-tab-groove grid grid-cols-1 sm:grid-cols-3 gap-1"
+                >
+                  {MODE_OPTIONS.map(opt => {
+                    const active = mode === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-label={opt.title}
+                        aria-checked={active}
+                        disabled={!enabled}
+                        onClick={() => setMode(opt.value)}
+                        className={cn(
+                          'h-7.5 px-2.5 rounded-[6px] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+                          active
+                            ? opt.danger
+                              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                              : 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)]'
+                            : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
                         )}
-                      </div>
-                      <div className="mt-1 text-[11px] leading-4 text-[var(--fg-muted)]">{opt.desc}</div>
-                    </button>
-                  )
-                })}
+                      >
+                        <span className="truncate">{opt.shortTitle}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p
+                  className={cn(
+                    'text-[11px] leading-4',
+                    activeModeOpt.danger ? 'text-[var(--status-err)]' : 'text-[var(--fg-muted)]',
+                  )}
+                >
+                  {activeModeOpt.desc}
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <label className="mp-switch-card h-[36px] px-3 flex items-center justify-between gap-2.5 cursor-pointer select-none">
+                <label className="mp-switch-card h-[34px] px-3 flex items-center justify-between gap-2.5 cursor-pointer select-none">
                   <span className="text-xs font-medium text-[var(--fg-primary)] truncate">发送 Telegram 通知</span>
                   <Switch
                     checked={notifyTG}
@@ -697,8 +888,8 @@ export function SyncDeleteTab({
                     onCheckedChange={setNotifyTG}
                   />
                 </label>
-                <label className="mp-switch-card h-[36px] px-3 flex items-center justify-between gap-2.5 cursor-pointer select-none">
-                  <span className="text-xs font-medium text-[var(--fg-primary)] truncate">自动忽略 Emby 虚拟条目</span>
+                <label className="mp-switch-card h-[34px] px-3 flex items-center justify-between gap-2.5 cursor-pointer select-none">
+                  <span className="text-xs font-medium text-[var(--fg-primary)] truncate">忽略 Emby 虚拟条目</span>
                   <Switch
                     checked={skipVirtual}
                     disabled={!enabled}
@@ -716,7 +907,7 @@ export function SyncDeleteTab({
                   disabled={!enabled}
                   aria-label="Emby 路径前缀"
                   onChange={e => setEmbyPathPrefix(e.target.value)}
-                  placeholder="如 Emby 容器挂载前缀与本地不同时填写，如 /media/strm"
+                  placeholder="容器挂载前缀与本机不同时填写，如 /media/strm"
                   className="font-mono text-xs mp-privacy"
                 />
               </div>
@@ -725,194 +916,8 @@ export function SyncDeleteTab({
         </div>
       </div>
 
-      {/* 3. 同步删除记录 */}
-      <div className="mp-card overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Trash2 className="h-4 w-4 text-[var(--fg-muted)]" />
-            <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">同步删除记录</h2>
-            <Badge tone={pendingCount > 0 ? 'warn' : 'ok'}>
-              {pendingCount > 0 ? `${pendingCount} 条待确认` : '全部已处理'}
-            </Badge>
-          </div>
-          <Button
-            size="xs"
-            variant="ghost"
-            className="mp-touch-target"
-            loading={recordsFetching}
-            onClick={onRefreshRecords}
-          >
-            <RefreshCw className="h-3 w-3" />
-            刷新
-          </Button>
-        </div>
-
-        {/* 待确认多选批量审批工具条 */}
-        {!recordsLoading && !recordsError && pendingCount > 0 && (
-          <div className="px-4 py-2 border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/55 flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-              <Checkbox
-                aria-label="全选待确认记录"
-                checked={allPendingSelected}
-                onCheckedChange={v => toggleSelectAllPending(Boolean(v))}
-              />
-              <span className="tabular-nums">
-                全选待确认（已选 {selectedPendingItems.length} / {pendingCount}）
-              </span>
-            </label>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <Button
-                size="xs"
-                variant="secondary"
-                className="mp-touch-target"
-                disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
-                loading={batchBusyAction === 'strm'}
-                onClick={() => void runBatchDecision('strm')}
-              >
-                <Check className="h-3 w-3" />
-                批量仅删 STRM{selectedPendingItems.length > 0 ? ` (${selectedPendingItems.length})` : ''}
-              </Button>
-              <Button
-                size="xs"
-                variant="danger"
-                className="mp-touch-target"
-                disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
-                loading={batchBusyAction === 'both'}
-                onClick={() => setBatchBothConfirmOpen(true)}
-              >
-                <Trash2 className="h-3 w-3" />
-                批量删 STRM + 云端{selectedPendingItems.length > 0 ? ` (${selectedPendingItems.length})` : ''}
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="mp-touch-target"
-                disabled={selectedPendingItems.length === 0 || batchBusyAction !== null}
-                loading={batchBusyAction === 'reject'}
-                onClick={() => void runBatchDecision('reject')}
-              >
-                <X className="h-3 w-3" />
-                批量保留
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {recordsLoading ? (
-          <div className="p-4 space-y-3" aria-label="正在加载同步删除记录">
-            {[0, 1, 2].map(idx => (
-              <div key={idx} className="flex items-center justify-between gap-3">
-                <div className="flex-1 space-y-1.5">
-                  <Skeleton className="h-4 w-48" />
-                  <Skeleton className="h-3.5 w-3/4" />
-                </div>
-                <Skeleton className="h-6.5 w-36 shrink-0" />
-              </div>
-            ))}
-          </div>
-        ) : recordsError ? (
-          <QueryErrorState
-            framed={false}
-            title="加载同步删除记录失败"
-            error={recordsError}
-            retrying={recordsFetching}
-            onRetry={onRefreshRecords}
-            className="py-6"
-          />
-        ) : records.length === 0 ? (
-          <div className="px-4 py-6 text-center text-xs text-[var(--fg-muted)]">暂无同步删除记录</div>
-        ) : (
-          <div className="divide-y divide-[var(--mp-hairline)] max-h-[420px] overflow-y-auto">
-            {records.map(item => {
-              const isPending = item.status === 'pending'
-              const rowBusy =
-                batchBusyAction !== null ||
-                (pendingDecisionKey !== null && pendingDecisionKey.startsWith(`${item.id}:`))
-              return (
-                <div
-                  key={item.id}
-                  className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-[var(--tile-bg)]/35 transition-colors"
-                >
-                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    {isPending && (
-                      <div className="pt-0.5 shrink-0">
-                        <Checkbox
-                          aria-label={`选择待删条目 ${item.item_name}`}
-                          checked={Boolean(selectedRecordIds[item.id])}
-                          disabled={batchBusyAction !== null}
-                          onCheckedChange={v =>
-                            setSelectedRecordIds(prev => ({ ...prev, [item.id]: Boolean(v) }))
-                          }
-                        />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <Badge tone={isPending ? 'warn' : item.status === 'executed' ? 'err' : 'ok'}>
-                          {isPending ? '待确认' : item.status === 'executed' ? '已删除' : '已保留'}
-                        </Badge>
-                        <span className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy">
-                          {item.item_name}
-                        </span>
-                        {item.server_name && <span className="text-[11px] text-[var(--fg-muted)]">{item.server_name}</span>}
-                      </div>
-                      <div
-                        className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
-                        title={privacyMode ? undefined : item.strm_path || item.item_path}
-                      >
-                        {item.strm_path || item.item_path}
-                        {item.cloud_path ? ` · 云端: ${item.cloud_path}` : ''}
-                      </div>
-                    </div>
-                  </div>
-
-                  {isPending ? (
-                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        className="mp-touch-target"
-                        loading={pendingDecisionKey === `${item.id}:strm`}
-                        disabled={rowBusy}
-                        onClick={() => deleteDecisionMut.mutate({ id: item.id, action: 'strm' })}
-                      >
-                        <Check className="h-3 w-3" />
-                        仅删 STRM
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        className="mp-touch-target"
-                        loading={pendingDecisionKey === `${item.id}:both`}
-                        disabled={rowBusy}
-                        onClick={() => setDeleteBothTarget(item)}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        删 STRM + 云端
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="mp-touch-target"
-                        loading={pendingDecisionKey === `${item.id}:reject`}
-                        disabled={rowBusy}
-                        onClick={() => deleteDecisionMut.mutate({ id: item.id, action: 'reject' })}
-                      >
-                        <X className="h-3 w-3" />
-                        保留
-                      </Button>
-                    </div>
-                  ) : (
-                    <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                      {formatRelativeTime(item.created_at)}
-                    </span>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
+      {/* 无待确认任务时历史记录保持在下方 */}
+      {pendingCount === 0 && recordsSection}
 
       {/* 切换为同时删除 115 云端源文件（auto_both）前的高危二次确认 */}
       <DangerConfirmDialog
@@ -950,7 +955,7 @@ export function SyncDeleteTab({
                 <span className="mp-privacy">{`本地文件：${deleteBothTarget.strm_path || deleteBothTarget.item_path}`}</span>,
                 ...(deleteBothTarget.cloud_path
                   ? [<span className="mp-privacy">{`云端源文件：${deleteBothTarget.cloud_path}`}</span>]
-                  : ['云端对应原始媒体文件（删除后不可撤销）']),
+                  : ['未关联云端源文件记录（仅安全清理本地残余 STRM/目录）']),
               ]
             : undefined
         }

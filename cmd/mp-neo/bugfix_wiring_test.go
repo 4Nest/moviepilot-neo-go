@@ -139,6 +139,52 @@ func TestBugfixWiring_Bug011_ApproveDeleteDoesNotSwallowUnlinkErrorAndHotReloadS
 		t.Fatalf("删除失败后确认单状态必须保持 pending，实际=%+v err=%v", afterRec, err)
 	}
 
+	// 1b. 合法 STRM 根目录内已不存在的剧集目录（历史确认单 StrmPath 为空，ItemPath 位于 StrmRoot 下）应幂等审批通过，不再误报未映射
+	validStrmRoot := app.APIServer.Deps().DefaultStrmRoot
+	goneSeriesDir := filepath.Join(validStrmRoot, "Anime", "日番", "灵境行者 (2026) {tmdb-297923}")
+	recID2, err := webhookProc.ConfirmStore.Create(ctx, &mediaserver.DeleteConfirmRecord{
+		ServerName: "Emby",
+		ItemID:     "1000",
+		ItemName:   "灵境行者",
+		ItemPath:   goneSeriesDir,
+		StrmPath:   "",
+		CloudPath:  "",
+		Status:     "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := webhookProc.ApproveDelete(ctx, recID2, true); err != nil {
+		t.Fatalf("合法 STRM 根目录内已不存在的残余目录应幂等通过审批，实际失败: %v", err)
+	}
+	afterRec2, err := webhookProc.ConfirmStore.GetByID(ctx, recID2)
+	if err != nil || afterRec2 == nil || afterRec2.Status != "executed" {
+		t.Fatalf("合法目录幂等清理后状态应为 executed，实际=%+v err=%v", afterRec2, err)
+	}
+
+	// 1c. 合法 STRM 根目录内若存在真实本地视频文件（.mkv），安全护栏必须拒绝删除
+	protectedDir := filepath.Join(validStrmRoot, "Anime", "日番", "本地真视频保护")
+	if err := os.MkdirAll(protectedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(protectedDir, "ep01.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recID3, err := webhookProc.ConfirmStore.Create(ctx, &mediaserver.DeleteConfirmRecord{
+		ServerName: "Emby",
+		ItemID:     "1001",
+		ItemName:   "本地真视频保护",
+		ItemPath:   protectedDir,
+		StrmPath:   "",
+		Status:     "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := webhookProc.ApproveDelete(ctx, recID3, false); err == nil {
+		t.Fatalf("包含本地 .mkv 视频文件的目录必须拒绝删除")
+	}
+
 	// 2. BUG-005: 热更新 MediaServers 配置后自动异步触发媒体库快照同步写入 mediaserveritem
 	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

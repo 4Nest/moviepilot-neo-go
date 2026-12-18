@@ -63,12 +63,12 @@ import { resolveMediaServerPathMappings } from './settingsHydrate'
 
 type AccentTone = 'accent' | 'info' | 'ok' | 'warn' | 'neutral'
 
-const TONE_BADGE_MAP: Record<AccentTone, string> = {
-  accent: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
-  info: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
-  ok: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
-  warn: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
-  neutral: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+const TONE_ICON_COLOR_MAP: Record<AccentTone, string> = {
+  accent: 'text-[var(--fg-secondary)]',
+  info: 'text-[var(--fg-secondary)]',
+  ok: 'text-[var(--status-ok)]',
+  warn: 'text-[var(--status-warn)]',
+  neutral: 'text-[var(--fg-muted)]',
 }
 
 export interface FieldHelpConfig {
@@ -154,16 +154,16 @@ export function SettingSectionCard({
         className,
       )}
     >
-      <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-        <div className="flex items-center gap-3 min-w-0">
-          <div
+      <header className="flex flex-wrap items-center justify-between gap-2.5 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
             className={cn(
-              'h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center [&>svg]:h-[17px] [&>svg]:w-[17px]',
-              TONE_BADGE_MAP[tone],
+              'shrink-0 inline-flex items-center justify-center [&>svg]:h-4 [&>svg]:w-4',
+              TONE_ICON_COLOR_MAP[tone],
             )}
           >
             {icon}
-          </div>
+          </span>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5 truncate">
@@ -171,12 +171,17 @@ export function SettingSectionCard({
               </h2>
               {help && <FieldHelpTip label={help.label || title} summary={help.summary} recommended={help.recommended} />}
               {count !== undefined && count !== '' && (
-                <span className="px-1.5 h-[19px] rounded-full text-[11px] font-medium tabular-nums inline-flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
+                <span className="px-1.5 h-[18px] rounded-full text-[11px] font-medium tabular-nums inline-flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
                   {count}
                 </span>
               )}
               {instant && (
-                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0 transition-opacity">
+                <span
+                  className={cn(
+                    'text-[11px] font-medium leading-none shrink-0 transition-colors',
+                    instantSaved ? 'text-[var(--status-ok)]' : 'text-[var(--fg-muted)]',
+                  )}
+                >
                   {instantSaved ? '✓ 已保存' : '即时生效'}
                 </span>
               )}
@@ -186,12 +191,12 @@ export function SettingSectionCard({
                 </Badge>
               )}
             </div>
-            {subtitle && <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
+            {subtitle && <p className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
           </div>
         </div>
         {actions && <div className="flex items-center gap-1.5 flex-wrap shrink-0 ml-auto">{actions}</div>}
       </header>
-      <div className="p-4 sm:p-[18px] flex-1">{children}</div>
+      <div className="p-4 flex-1">{children}</div>
     </section>
   )
 }
@@ -231,7 +236,7 @@ export function SettingSwitchTile({
           <span className="text-[13px] font-medium text-[var(--fg-primary)] leading-4 truncate">{label}</span>
           {help && <FieldHelpTip label={help.label || label} summary={help.summary} recommended={help.recommended} />}
           {instant && (
-            <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none shrink-0">
+            <span className="text-[11px] text-[var(--fg-muted)] leading-none shrink-0">
               即时生效
             </span>
           )}

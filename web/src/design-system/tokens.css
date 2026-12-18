@@ -824,9 +824,15 @@ html.light {
 }
 
 .mp-switch-card {
-  border-radius: 10px;
-  background-color: var(--surface-recessed);
+  border-radius: 8px;
+  background-color: transparent;
+  border: 1px solid var(--border-hairline);
   padding: 4px 12px;
+  transition: background-color 140ms var(--mp-motion-ease-standard);
+}
+
+.mp-switch-card:hover {
+  background-color: var(--surface-recessed);
 }
 
 .mp-hover-area {

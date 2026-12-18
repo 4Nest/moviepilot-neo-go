@@ -460,15 +460,11 @@ export function SiteSettingsTab({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Card 1: CookieCloud 同步 */}
         <section className="mp-setting-card overflow-hidden xl:col-span-7 flex flex-col">
-          <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-info-soft)] text-[var(--status-info)] inline-flex items-center justify-center shrink-0">
-                <KeyRound className="h-[17px] w-[17px]" aria-hidden="true" />
-              </div>
-              <div className="flex items-center gap-2 min-w-0">
-                <h2 className="text-sm font-semibold text-[var(--fg-primary)]">CookieCloud 同步</h2>
-                {ccDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
-              </div>
+          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">CookieCloud 同步</h2>
+              {ccDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <Button size="sm" variant="secondary" loading={cookieCloudSyncing} onClick={onTriggerCookieCloudSync}>
@@ -487,18 +483,17 @@ export function SiteSettingsTab({
             </div>
           </header>
 
-          <div className="p-[18px] space-y-4 flex-1">
-            <div className="mp-switch-card flex items-center justify-between gap-3 min-h-[42px] px-3.5 py-2">
+          <div className="p-4 space-y-3.5 flex-1">
+            <div className="mp-switch-card flex items-center justify-between gap-3 min-h-[38px] px-3 py-1.5">
               <label
                 htmlFor={`${formId}-cc-enable-local`}
                 className="cursor-pointer select-none flex-1 min-w-0"
               >
-                <span className="flex items-center gap-2 text-xs font-medium text-[var(--fg-primary)]">
+                <span className="text-xs font-medium text-[var(--fg-primary)]">
                   启用内置本地 CookieCloud 服务
-                  {ccEnableLocal && <Badge tone="ok">已启用</Badge>}
                 </span>
                 <span className="block text-[11px] text-[var(--fg-muted)] mt-0.5">
-                  无需外部服务端，浏览器 CookieCloud 扩展可直接加密推送至本机
+                  浏览器 CookieCloud 扩展可直接加密推送至本机
                 </span>
               </label>
               <Switch
@@ -656,11 +651,9 @@ export function SiteSettingsTab({
 
         {/* Card 2: 站点认证 */}
         <section className="mp-setting-card overflow-hidden xl:col-span-5 flex flex-col">
-          <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-                <ShieldCheck className="h-[17px] w-[17px]" aria-hidden="true" />
-              </div>
+          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-sm font-semibold text-[var(--fg-primary)]">站点认证</h2>
@@ -756,18 +749,14 @@ export function SiteSettingsTab({
 
       {/* 行 2：健康与熔断保护（左阈值配置｜右异常熔断列表） */}
       <section className="mp-setting-card overflow-hidden">
-        <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] inline-flex items-center justify-center shrink-0">
-              <ShieldAlert className="h-[17px] w-[17px]" aria-hidden="true" />
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康熔断与站点推送</h2>
-              <Badge tone={circuitSites.length > 0 ? 'err' : 'ok'}>
-                {circuitSites.length > 0 ? `${circuitSites.length} 异常` : '全部正常'}
-              </Badge>
-              {sentinelDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
-            </div>
+        <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <ShieldAlert className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康熔断与站点推送</h2>
+            <Badge tone={circuitSites.length > 0 ? 'err' : 'ok'}>
+              {circuitSites.length > 0 ? `${circuitSites.length} 异常` : '全部正常'}
+            </Badge>
+            {sentinelDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
           </div>
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
             <Button

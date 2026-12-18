@@ -530,6 +530,11 @@ func isVirtualDeleteEvent(ev *WebhookEvent) bool {
 	return false
 }
 
+// MapEmbyPathToLocal 将媒体服上报路径按 EmbyPathPrefix -> LocalStrmRoot 规则映射为本机路径。
+func MapEmbyPathToLocal(itemPath, embyPrefix, localRoot string) string {
+	return mapEmbyPathToLocal(itemPath, embyPrefix, localRoot)
+}
+
 func mapEmbyPathToLocal(itemPath, embyPrefix, localRoot string) string {
 	p := strings.TrimSpace(itemPath)
 	if p == "" || embyPrefix == "" || localRoot == "" {
@@ -638,6 +643,13 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 					// 多文件目录场景：取共同父目录作为云端目录展示
 					cloudPath = filepath.ToSlash(filepath.Dir(matches[0].CloudPath))
 				}
+			}
+		}
+		// 若目录路径本身严格落入允许的本地 STRM 根目录内（如已迁移/已清理的残余剧集目录），
+		// 即使 strm_record 中已无前缀记录也绑定 strmPath，避免后续审批误报「未映射到允许的本地 STRM 根目录」。
+		if strmPath == "" && len(allowedRoots) > 0 {
+			if validDir, boundErr := domain.ValidatePathStrictlyUnderRoots(mappedPath, allowedRoots...); boundErr == nil {
+				strmPath = validDir
 			}
 		}
 		if strmPath != "" && len(allowedRoots) > 0 {

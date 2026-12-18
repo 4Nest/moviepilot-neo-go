@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -427,14 +428,23 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:               logMgr.Logger(domain.ScopeMediaServer),
 		OnExecuteDelete: func(delCtx context.Context, rec *mediaserver.DeleteConfirmRecord, deleteCloud bool) error {
 			// 执行删除前同步刷新 STRM 写入器允许根目录，消除配置刚落库或异步 EventConfigUpdated 尚未执行完毕时的路径守卫竞态
+			latestRoots := collectAllowedStrmRoots(delCtx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
 			if strmWriter != nil {
-				latestRoots := collectAllowedStrmRoots(delCtx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
 				strmWriter.SetPathGuard(latestRoots, nonEmptyStrings(boot.ConfigDir), nonEmptyStrings(boot.DBSQLitePath))
+			}
+			// 若历史确认单（如整剧/整季目录或迁移后空壳目录）未写入 StrmPath，按最新路径映射与白名单根目录兜底解析
+			effectiveStrmPath := strings.TrimSpace(rec.StrmPath)
+			if effectiveStrmPath == "" && strings.TrimSpace(rec.ItemPath) != "" && len(latestRoots) > 0 {
+				pol := api.LoadSyncDeleteRuntimeConfig(delCtx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy()
+				mapped := mediaserver.MapEmbyPathToLocal(rec.ItemPath, pol.EmbyPathPrefix, pol.LocalStrmRoot)
+				if validPath, boundErr := domain.ValidatePathStrictlyUnderRoots(mapped, latestRoots...); boundErr == nil {
+					effectiveStrmPath = validPath
+				}
 			}
 			// 支持单条 .strm 以及整季/整剧/电影目录前缀批量同步删除（多云路由：115 / 移动云盘）
 			var targets []domain.StrmRecord
-			if rec.StrmPath != "" {
-				if list, err := database.ListStrmByPathPrefix(delCtx, rec.StrmPath); err == nil && len(list) > 0 {
+			if effectiveStrmPath != "" {
+				if list, err := database.ListStrmByPathPrefix(delCtx, effectiveStrmPath); err == nil && len(list) > 0 {
 					targets = list
 				}
 			}
@@ -547,15 +557,21 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				}
 				return firstErr
 			}
-			if rec.StrmPath != "" {
-				if sErr := safeRemoveStrmOnly(rec.StrmPath); sErr != nil {
-					return sErr
+			if effectiveStrmPath != "" {
+				if strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm") {
+					if sErr := safeRemoveStrmOnly(effectiveStrmPath); sErr != nil {
+						return sErr
+					}
+				} else {
+					if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots); dErr != nil {
+						return dErr
+					}
 				}
 			}
 			if deleteCloud && rec.CloudPath != "" {
-				return deleteCloudTarget(resolveFallbackStorage(rec.StrmPath, rec.CloudPath), rec.CloudPath, "")
+				return deleteCloudTarget(resolveFallbackStorage(effectiveStrmPath, rec.CloudPath), rec.CloudPath, "")
 			}
-			if rec.StrmPath == "" && (!deleteCloud || rec.CloudPath == "") {
+			if effectiveStrmPath == "" && (!deleteCloud || rec.CloudPath == "") {
 				return errors.New("目标路径未映射到允许的本地 STRM 根目录内，请先核对路径映射后再执行删除")
 			}
 			return nil
@@ -5421,6 +5437,89 @@ func syncStrmPathGuardsAndDeletePolicy(
 		pol.AllowedStrmRoots = allowedRoots
 		webhookProc.SetSyncDeletePolicy(pol)
 	}
+}
+
+// safeRemoveStrmDirectoryInRoots 在严格白名单 STRM 根目录内安全清理剧集/电影残余目录：
+// - 目录本身已不存在（例如 Emby 删片时已先行清理或已迁移至其他分类）时幂等返回 nil；
+// - 严禁删除 STRM 根目录本身，且若目录内存在真实本地视频文件（.mkv/.mp4/.iso 等）则拒绝删除防误伤；
+// - 仅清理目录内的 .strm、常见字幕/Emby 刮削附属文件与随之变空的子目录。
+func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer, dirPath string, allowedRoots []string) error {
+	validDir, err := domain.ValidatePathStrictlyUnderRoots(dirPath, allowedRoots...)
+	if err != nil {
+		return errors.New("目标路径未映射到允许的本地 STRM 根目录内，请先核对路径映射后再执行删除")
+	}
+	for _, root := range allowedRoots {
+		if filepath.Clean(root) == filepath.Clean(validDir) {
+			return errors.New("拒绝直接删除 STRM 根目录本身")
+		}
+	}
+	st, statErr := os.Lstat(validDir)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		return statErr
+	}
+	if !st.IsDir() {
+		if strmWriter != nil && strings.HasSuffix(strings.ToLower(validDir), ".strm") {
+			if err := strmWriter.SafeDeleteStrm(ctx, validDir); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		return errors.New("目标路径不是允许删除的 STRM 文件或目录")
+	}
+
+	var strmFiles []string
+	var sidecarFiles []string
+	var subDirs []string
+	var protectedVideo string
+	walkErr := filepath.WalkDir(validDir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			subDirs = append(subDirs, p)
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		switch ext {
+		case ".strm":
+			strmFiles = append(strmFiles, p)
+		case ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".iso", ".rmvb", ".webm":
+			protectedVideo = p
+			return filepath.SkipAll
+		case ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx", ".sup", ".bif":
+			sidecarFiles = append(sidecarFiles, p)
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return walkErr
+	}
+	if protectedVideo != "" {
+		return fmt.Errorf("目录内包含本地视频文件（%s），已拒绝自动删除", filepath.Base(protectedVideo))
+	}
+	for _, sf := range strmFiles {
+		if strmWriter != nil {
+			if err := strmWriter.SafeDeleteStrm(ctx, sf); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if err := os.Remove(sf); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	for _, sc := range sidecarFiles {
+		_ = os.Remove(sc)
+	}
+	// 由深到浅移除已变空的子目录与目标目录本身（os.Remove 仅在目录完全为空时成功）
+	sort.Slice(subDirs, func(i, j int) bool {
+		return len(subDirs[i]) > len(subDirs[j])
+	})
+	for _, d := range subDirs {
+		_ = os.Remove(d)
+	}
+	return nil
 }
 
 type mediaServerSnapshotSyncer struct {

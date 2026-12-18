@@ -343,15 +343,15 @@ export function OpsStatusStrip({
       <Link
         to="/downloads"
         className={cn(
-          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          'group flex items-center gap-2.5 px-2 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
           isFullRow && 'lg:pr-3 lg:rounded-none lg:hover:bg-transparent',
         )}
       >
-        <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
-          <Activity className="h-4 w-4" />
-        </span>
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">实时速率</div>
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)] leading-tight">
+            <Activity className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+            <span>实时速率</span>
+          </div>
           <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[13px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <span className="inline-flex items-center gap-0.5 text-[var(--status-info)] whitespace-nowrap mp-privacy">
               <ArrowUp className="h-3 w-3 shrink-0" />
@@ -367,12 +367,12 @@ export function OpsStatusStrip({
       </Link>
 
       {/* 2. 活跃订阅 / 在途下载 */}
-      <div className={cn('flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] min-w-0', isFullRow && 'lg:px-3 lg:rounded-none')}>
-        <span className="h-8 w-8 rounded-[8px] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
-          <Download className="h-4 w-4" />
-        </span>
+      <div className={cn('flex items-center gap-2.5 px-2 py-1 rounded-[8px] min-w-0', isFullRow && 'lg:px-3 lg:rounded-none')}>
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">活跃任务</div>
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)] leading-tight">
+            <Download className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+            <span>活跃任务</span>
+          </div>
           <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[13px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <Link
               to="/subscribe"
@@ -396,22 +396,19 @@ export function OpsStatusStrip({
       <Link
         to={alertTarget}
         className={cn(
-          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          'group flex items-center gap-2.5 px-2 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
           isFullRow && 'lg:px-3 lg:rounded-none lg:hover:bg-transparent',
         )}
       >
-        <span
-          className={cn(
-            'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
-            alertCount > 0
-              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
-              : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
-          )}
-        >
-          {alertCount > 0 ? <AlertTriangle className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}
-        </span>
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">异常告警</div>
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)] leading-tight">
+            {alertCount > 0 ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)] shrink-0" />
+            )}
+            <span>异常告警</span>
+          </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[13px] font-semibold tabular-nums truncate">
             <span className={alertCount > 0 ? 'text-[var(--status-err)] shrink-0' : 'text-[var(--status-ok)] shrink-0'}>
               {alertCount} 项
@@ -425,24 +422,24 @@ export function OpsStatusStrip({
       <Link
         to="/files"
         className={cn(
-          'group flex items-center gap-2.5 px-1.5 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
+          'group flex items-center gap-2.5 px-2 py-1 rounded-[8px] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] transition-colors min-w-0',
           isFullRow && 'lg:pl-3 lg:rounded-none lg:hover:bg-transparent',
         )}
       >
-        <span
-          className={cn(
-            'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
-            localPct !== null && localPct > 90
-              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
-              : localPct !== null && localPct > 80
-                ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
-          )}
-        >
-          <HardDrive className="h-4 w-4" />
-        </span>
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">存储水位</div>
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)] leading-tight">
+            <HardDrive
+              className={cn(
+                'h-3.5 w-3.5 shrink-0',
+                localPct !== null && localPct > 90
+                  ? 'text-[var(--status-err)]'
+                  : localPct !== null && localPct > 80
+                    ? 'text-[var(--status-warn)]'
+                    : 'text-[var(--fg-muted)]',
+              )}
+            />
+            <span>存储水位</span>
+          </div>
           <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[13px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <span className="whitespace-nowrap">
               本地 <span className="mp-privacy">{localPct !== null ? `${localPct.toFixed(1)}%` : '—'}</span>

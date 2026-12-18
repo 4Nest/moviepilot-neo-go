@@ -66,7 +66,6 @@ import type {
 } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import {
-  COOKIE_APP_OPTIONS,
   COOKIE_APP_SHORT_LABELS,
   Cloud115QrModal,
   extractCloud115CredentialMeta,
@@ -1787,6 +1786,22 @@ export default function CloudWorkbenchPage() {
                       重试
                     </Button>
                   </div>
+                ) : !c139Configured ? (
+                  <div className="px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Cloud className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
+                      <span className="font-medium text-[var(--fg-primary)]">中国移动云盘</span>
+                      <span className="text-[var(--fg-muted)]">未配置 · 绑定后支持多云 302 直链与 STRM</span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target shrink-0"
+                      onClick={() => navigate('/settings?tab=directory')}
+                    >
+                      去配置
+                    </Button>
+                  </div>
                 ) : (
                   <div className={CLOUD_HERO_GRID_CLASS}>
                     {/* 第 1 列：移动云盘身份与账号信息 */}
@@ -2307,28 +2322,19 @@ export default function CloudWorkbenchPage() {
               </Button>
             </div>
           )}
-          {/* 1. 顶部主控与实时指标总览 */}
+          {/* 1. 顶部主控与实时指标总览（无框数据带，零嵌套指标盒） */}
           <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                  <Zap className="h-[17px] w-[17px]" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                      Neo-Warp 302 反代
-                    </h2>
-                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
-                      {warp?.enabled ? (
-                        warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
-                      ) : '已停止'}
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                    Emby / Jellyfin 直链播放与预热，启停同步开机自启
-                  </p>
-                </div>
+            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Zap className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
+                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                  Neo-Warp 302 反代
+                </h2>
+                <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
+                  {warp?.enabled ? (
+                    warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
+                  ) : '已停止'}
+                </Badge>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <Button
@@ -2360,46 +2366,44 @@ export default function CloudWorkbenchPage() {
               </div>
             </header>
 
-            <div className="p-4 sm:p-[18px]">
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">今日 302</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                    {warp?.requests_today ?? 0}
-                  </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">今日 302</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  {warp?.requests_today ?? 0}
                 </div>
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">缓存命中率</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                    {formatPercentSafe(warp?.redirect_hit_rate)}
-                  </div>
+              </div>
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">缓存命中率</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  {formatPercentSafe(warp?.redirect_hit_rate)}
                 </div>
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">预热命中率</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--status-ok)] mp-privacy">
-                    {formatPercentSafe(warp?.preheat_hit_rate)}
-                  </div>
+              </div>
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">预热命中率</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--status-ok)] mp-privacy">
+                  {formatPercentSafe(warp?.preheat_hit_rate)}
                 </div>
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--accent-text)] mp-privacy">
-                    {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
-                  </div>
+              </div>
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--accent-text)] mp-privacy">
+                  {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
                 </div>
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 缓存</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                    {warp?.mediainfo_cached ?? 0}
-                    {warp && warp.mediainfo_pending > 0 ? (
-                      <span className="text-xs text-[var(--fg-muted)] ml-1">/{warp.mediainfo_pending}</span>
-                    ) : null}
-                  </div>
+              </div>
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 缓存</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  {warp?.mediainfo_cached ?? 0}
+                  {warp && warp.mediainfo_pending > 0 ? (
+                    <span className="text-xs text-[var(--fg-muted)] ml-1">/{warp.mediainfo_pending}</span>
+                  ) : null}
                 </div>
-                <div className="mp-well px-3 py-2.5">
-                  <div className="text-[11px] text-[var(--fg-muted)]">阻断探测</div>
-                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                    {warp?.ffprobe_blocked_today ?? 0}
-                  </div>
+              </div>
+              <div className="px-4 py-3">
+                <div className="text-[11px] text-[var(--fg-muted)]">阻断探测</div>
+                <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  {warp?.ffprobe_blocked_today ?? 0}
                 </div>
               </div>
             </div>
@@ -2408,9 +2412,8 @@ export default function CloudWorkbenchPage() {
           {/* 2. 宽屏两列 Bento：左 7 列接入与路由策略 | 右 5 列直连与播放增强 */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             <section className="mp-setting-card overflow-hidden xl:col-span-7 flex flex-col">
-              <header className="px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
-                <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">接入与路由策略</h3>
-                <span className="text-[11px] text-[var(--fg-muted)]">上游绑定、缓存分桶与 UA 过滤</span>
+              <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">接入与路由策略</h3>
               </header>
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -2658,226 +2661,78 @@ export default function CloudWorkbenchPage() {
               </Button>
             </div>
           )}
-          {/* 1. 双通道授权状态卡片区（最顶部，左右等高双卡，一眼看清登录态） */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
-            {/* 左卡：115 OpenAPI 通道 */}
-            <section className="mp-setting-card p-4 sm:p-[18px] flex flex-col justify-between gap-3.5">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div
-                      className={cn(
-                        'h-9 w-9 rounded-[9px] shrink-0 flex items-center justify-center',
-                        hasOpenAPI
-                          ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                          : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
-                      )}
-                    >
-                      <KeyRound className="h-[17px] w-[17px]" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-5">
-                        115 OpenAPI 通道
-                      </h2>
-                      <p className="mt-0.5 text-xs text-[var(--fg-muted)]">稳定上传与目录同步</p>
-                    </div>
+          {/* 1. 双通道授权紧凑状态条（去除与概览页重复的巨型卡片堆叠） */}
+          <section className="mp-setting-card grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
+            <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-[var(--fg-primary)]">115 OpenAPI</span>
+                    <Badge tone={hasOpenAPI ? 'ok' : 'neutral'}>{hasOpenAPI ? '已登录' : '未授权'}</Badge>
                   </div>
-                  <span
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0',
-                      hasOpenAPI
-                        ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                        : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'h-1.5 w-1.5 rounded-full shrink-0',
-                        hasOpenAPI ? 'bg-[var(--status-ok)]' : 'bg-[var(--fg-muted)]',
-                      )}
-                    />
-                    {hasOpenAPI ? '已登录' : '未授权'}
-                  </span>
-                </div>
-
-                <div className="mp-well p-3 space-y-2.5 text-xs">
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--fg-muted)]">当前账号</div>
-                      <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
-                        <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">
-                          {account?.user_name || (hasOpenAPI ? '已授权账号' : '未绑定')}
-                        </span>
-                        {account?.vip_level && (
-                          <Badge tone="info" className="shrink-0">
-                            {account.vip_level}
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--fg-muted)]">AppID</div>
-                      <div
-                        className={cn(
-                          'mt-0.5 text-[var(--fg-primary)] truncate',
-                          openApiAppId && 'font-mono mp-privacy',
-                        )}
-                      >
-                        {openApiAppId || (hasOpenAPI ? '默认公用应用' : '—')}
-                      </div>
-                    </div>
+                  <div className="text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
+                    {account?.user_name || (hasOpenAPI ? '令牌有效' : '用于稳定上传与目录同步')}
+                    {openApiAppId ? ` · AppID ${openApiAppId}` : ''}
                   </div>
-
-                  {(account?.total || 0) > 0 ? (
-                    <div className="space-y-1.5 pt-1 border-t border-[var(--mp-hairline)]">
-                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                        <span className="text-[var(--fg-secondary)]">
-                          剩余 <strong className="text-[var(--fg-primary)]">{account?.remain_format || formatBytes(account?.available || 0)}</strong>
-                        </span>
-                        <span className="text-[var(--fg-muted)]">
-                          {account?.used_format || formatBytes(account?.used || 0)} /{' '}
-                          {account?.total_format || formatBytes(account?.total || 0)}
-                        </span>
-                      </div>
-                      <ProgressBar value={spaceUsedPct} tone={spaceUsedPct > 90 ? 'warn' : 'accent'} />
-                    </div>
-                  ) : (
-                    <div className="pt-1 border-t border-[var(--mp-hairline)] text-xs text-[var(--fg-muted)]">
-                      {hasOpenAPI
-                        ? '令牌运行正常，支持自动续期与秒传上传。'
-                        : '授权后解锁网盘空间统计、目录树同步与高可靠分片上传。'}
-                    </div>
-                  )}
                 </div>
               </div>
-
-              <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <Button size="xs" variant="ghost" className="mp-touch-target" onClick={() => openQrModal('pkce')}>
-                  PKCE 自建应用
+                  PKCE 自建
                 </Button>
                 <Button
-                  size="sm"
+                  size="xs"
                   variant={hasOpenAPI ? 'secondary' : 'primary'}
                   className="mp-touch-target"
                   onClick={() => openQrModal('oauth')}
                 >
-                  <QrCode className="h-3.5 w-3.5" />
+                  <QrCode className="h-3 w-3" />
                   {hasOpenAPI ? '重新授权' : '扫码登录'}
                 </Button>
               </div>
-            </section>
+            </div>
 
-            {/* 右卡：115 Cookie 通道 */}
-            <section className="mp-setting-card p-4 sm:p-[18px] flex flex-col justify-between gap-3.5">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div
-                      className={cn(
-                        'h-9 w-9 rounded-[9px] shrink-0 flex items-center justify-center',
-                        hasCookie
-                          ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                          : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
-                      )}
-                    >
-                      <Cookie className="h-[17px] w-[17px]" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-5">
-                        115 Cookie 通道
-                      </h2>
-                      <p className="mt-0.5 text-xs text-[var(--fg-muted)]">302 极速直链主通道</p>
-                    </div>
+            <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Cookie className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-[var(--fg-primary)]">115 Cookie</span>
+                    <Badge tone={hasCookie ? 'ok' : 'warn'}>
+                      {hasCookie ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}` : '未登录'}
+                    </Badge>
                   </div>
-                  <span
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0',
-                      hasCookie
-                        ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                        : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'h-1.5 w-1.5 rounded-full shrink-0',
-                        hasCookie ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]',
-                      )}
-                    />
-                    {hasCookie
-                      ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}`
-                      : '未登录（扫码提速 302）'}
-                  </span>
-                </div>
-
-                <div className="mp-well p-3 space-y-2.5 text-xs">
-                  <div>
-                    <div className="text-[11px] text-[var(--fg-muted)]">已绑定客户端</div>
-                    <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-                      {COOKIE_APP_OPTIONS.map(opt => {
-                        const bound = cookieApps.includes(opt.value)
-                        return (
-                          <span
-                            key={opt.value}
-                            className={cn(
-                              'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium',
-                              bound
-                                ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                                : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
-                            )}
-                          >
-                            {bound ? (
-                              <Check className="h-3 w-3 stroke-[2.5]" />
-                            ) : (
-                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--fg-muted)]/50" />
-                            )}
-                            {opt.shortLabel}
-                          </span>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="pt-1 border-t border-[var(--mp-hairline)] text-xs text-[var(--fg-muted)]">
-                    {hasCookie
-                      ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，302 直链优先走 Cookie 通道，支持多端轮转与明文复制共用。`
-                      : '支持多端扫码或手动填写 Cookie（可与其他服务共用），302 起播更快且降低接口限频压力。'}
+                  <div className="text-[11px] text-[var(--fg-muted)] truncate">
+                    {hasCookie ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，优先承担 302 极速直链` : '302 极速直链主通道，支持多端扫码或手动填写'}
                   </div>
                 </div>
               </div>
-
-              <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                <span className="text-[11px] text-[var(--fg-muted)]">支持扫码 / 手动 Cookie，多端互不挤占</span>
-                <Button
-                  size="sm"
-                  variant={hasCookie ? 'secondary' : 'primary'}
-                  className="mp-touch-target"
-                  onClick={() => openQrModal('cookie')}
-                >
-                  <QrCode className="h-3.5 w-3.5" />
-                  {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
-                </Button>
-              </div>
-            </section>
-          </div>
+              <Button
+                size="xs"
+                variant={hasCookie ? 'secondary' : 'primary'}
+                className="mp-touch-target shrink-0"
+                onClick={() => openQrModal('cookie')}
+              >
+                <QrCode className="h-3 w-3" />
+                {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
+              </Button>
+            </div>
+          </section>
 
           {/* 2 & 3. 宽屏一行两列：115 速率与防风控 | STRM 与云端变更同步 */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
             {/* 左卡：115 速率与防风控 */}
             <section className="mp-setting-card overflow-hidden flex flex-col">
-              <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--status-info-soft)] text-[var(--status-info)]">
-                    <ShieldCheck className="h-[17px] w-[17px]" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                      115 速率与防风控
-                    </h2>
-                    <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                      直链通道优先级、限流与 429 冷却
-                    </p>
-                  </div>
+              <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    115 速率与防风控
+                  </h2>
+                  <Badge tone={guardTripped ? 'err' : hasOpenAPI || hasCookie ? 'info' : 'neutral'}>
+                    {guardTripped ? '429 冷却中' : formatActiveChannelBadge(guard?.active_channel)}
+                  </Badge>
                 </div>
                 {rateDirtyCount > 0 && (
                   <Button
@@ -2895,27 +2750,15 @@ export default function CloudWorkbenchPage() {
               </header>
 
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
-                {/* 风控保护实时状态指示 */}
-                <div className="mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 flex-wrap min-w-0">
-                    <StatusDot status={guardStatusTone} pulse={guardTripped} />
-                    <span className="font-medium text-[var(--fg-primary)]">
-                      风控保护（CloudGuard）：{guardTripped ? '429 冷却保护中' : guard?.state === 'degraded' ? '降级运行' : '正常'}
+                {guardTripped && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--mp-hairline)] text-xs text-[var(--status-err)]">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <StatusDot status="err" pulse />
+                      <span className="truncate">{guard?.reason || '429 冷却保护中'}</span>
                     </span>
-                    <Badge tone={hasOpenAPI || hasCookie ? 'info' : 'neutral'}>
-                      {formatActiveChannelBadge(guard?.active_channel)}
-                    </Badge>
-                    {guardTripped && guard?.reason && (
-                      <span className="text-[var(--status-err)] truncate">{guard.reason}</span>
-                    )}
+                    {guardCooldownText && <span className="tabular-nums text-[11px] shrink-0">冷却至 {guardCooldownText}</span>}
                   </div>
-                  <div className="flex items-center gap-2.5 text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                    {guardTripped && guardCooldownText && (
-                      <span className="text-[var(--status-err)]">冷却至 {guardCooldownText}</span>
-                    )}
-                    <span title={channelQueueTitle}>{channelQueueSummary}</span>
-                  </div>
-                </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -3021,19 +2864,12 @@ export default function CloudWorkbenchPage() {
 
             {/* 右卡：STRM 与云端变更同步策略 */}
             <section className="mp-setting-card overflow-hidden flex flex-col">
-              <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-                    <RefreshCw className="h-[17px] w-[17px]" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                      STRM 与云端变更同步（LifeEvent）
-                    </h2>
-                    <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                      输出根目录、伴生字幕、定时巡检与增量轮询
-                    </p>
-                  </div>
+              <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <RefreshCw className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    STRM 与云端变更同步（LifeEvent）
+                  </h2>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Button
@@ -3123,21 +2959,14 @@ export default function CloudWorkbenchPage() {
             </section>
           </div>
 
-          {/* 3.5 STRM 命名与直链格式（自定义模板 + 光标变量插入 + 实时预览 + 防呆原子转换） */}
+          {/* 3.5 STRM 命名与直链格式 */}
           <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                  <FileCode2 className="h-[17px] w-[17px]" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                    STRM 命名与直链格式
-                  </h2>
-                  <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                    自定义 .strm 写入 URL 模板或一键将存量文件原子转为新格式（严格保留原文件修改时间）
-                  </p>
-                </div>
+            <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileCode2 className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                  STRM 命名与直链格式
+                </h2>
               </div>
               <div className="flex items-center gap-2 shrink-0 flex-wrap">
                 {rewriteStrmMut.isPending ? (
@@ -3332,21 +3161,14 @@ export default function CloudWorkbenchPage() {
             </div>
           </section>
 
-          {/* 4. 115 秒传与上传策略（核心常显 + 高级延迟/重试参数渐进披露） */}
+          {/* 4. 115 秒传与上传策略 */}
           <section className="mp-setting-card overflow-hidden">
-            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                  <Upload className="h-[17px] w-[17px]" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
-                    115 秒传与上传策略
-                  </h2>
-                  <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                    未命中秒传的处理方案、延迟复检阈值与上传并发控制
-                  </p>
-                </div>
+            <header className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Upload className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                  115 秒传与上传策略
+                </h2>
               </div>
               {uploadDirtyCount > 0 && (
                 <Button

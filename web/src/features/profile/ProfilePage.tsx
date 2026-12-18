@@ -854,15 +854,10 @@ export default function ProfilePage() {
                 saveProfileMut.mutate()
               }}
             >
-              <div className="px-[18px] py-[14px] border-b border-[var(--mp-hairline)] flex items-center justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-                    <UserIcon className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-[var(--fg-primary)]">个人资料</h2>
-                    <p className="text-xs text-[var(--fg-muted)] mt-0.5">更新显示昵称、联系邮箱与定向通知账号</p>
-                  </div>
+              <div className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2.5 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <UserIcon className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <h2 className="text-sm font-semibold text-[var(--fg-primary)]">个人资料</h2>
                 </div>
                 <Button
                   type="submit"
@@ -973,15 +968,10 @@ export default function ProfilePage() {
                 updatePasswordMut.mutate()
               }}
             >
-              <div className="px-[18px] py-[14px] border-b border-[var(--mp-hairline)] flex items-center justify-between gap-3 flex-wrap">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] inline-flex items-center justify-center shrink-0">
-                    <Lock className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-[var(--fg-primary)]">修改登录密码</h2>
-                    <p className="text-xs text-[var(--fg-muted)] mt-0.5">定期更换强密码可提升账号安全性</p>
-                  </div>
+              <div className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2.5 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Lock className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                  <h2 className="text-sm font-semibold text-[var(--fg-primary)]">修改登录密码</h2>
                 </div>
               </div>
 
@@ -1071,18 +1061,11 @@ export default function ProfilePage() {
 
           {/* Card 2: API Key 与 mpm_ MCP 个人令牌 */}
           <Surface padding="none" className="overflow-hidden">
-            <div className="px-[18px] py-[14px] border-b border-[var(--mp-hairline)] flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-info-soft)] text-[var(--status-info)] inline-flex items-center justify-center shrink-0">
-                  <KeyRound className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-sm font-semibold text-[var(--fg-primary)]">API Key 与 MCP 令牌</h2>
-                    <Badge tone="neutral">{mcpKeys.length}</Badge>
-                  </div>
-                  <p className="text-xs text-[var(--fg-muted)] mt-0.5">管理外部集成 API Key 与 mpm_ 个人 MCP 访问密钥</p>
-                </div>
+            <div className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2.5 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <h2 className="text-sm font-semibold text-[var(--fg-primary)]">API Key 与 MCP 令牌</h2>
+                <Badge tone="neutral">{mcpKeys.length}</Badge>
               </div>
               <Button
                 size="sm"
@@ -1249,21 +1232,14 @@ export default function ProfilePage() {
 
           {/* Card 3: 账号安全（当前登录会话摘要 + OTP 与 Passkey 设备） */}
           <Surface padding="none" className="overflow-hidden">
-            <div className="px-[18px] py-[14px] border-b border-[var(--mp-hairline)] flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] inline-flex items-center justify-center shrink-0">
-                  <Shield className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-sm font-semibold text-[var(--fg-primary)]">双重认证与 Passkey 设备</h2>
-                    <Badge tone={activeUser?.is_otp ? 'ok' : 'neutral'}>
-                      {activeUser?.is_otp ? 'OTP 已开启' : 'OTP 未开启'}
-                    </Badge>
-                    <Badge tone={passkeys.length > 0 ? 'ok' : 'neutral'}>Passkey {passkeys.length} 台</Badge>
-                  </div>
-                  <p className="text-xs text-[var(--fg-muted)] mt-0.5">管理登录会话状态、TOTP 验证器与 Passkey 凭证</p>
-                </div>
+            <div className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2.5 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <Shield className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+                <h2 className="text-sm font-semibold text-[var(--fg-primary)]">双重认证与 Passkey 设备</h2>
+                <Badge tone={activeUser?.is_otp ? 'ok' : 'neutral'}>
+                  {activeUser?.is_otp ? 'OTP 已开启' : 'OTP 未开启'}
+                </Badge>
+                <Badge tone={passkeys.length > 0 ? 'ok' : 'neutral'}>Passkey {passkeys.length} 台</Badge>
               </div>
               <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                 <Button
