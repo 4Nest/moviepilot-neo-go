@@ -509,6 +509,13 @@ type rssMissKey struct {
 	fpHash [20]byte
 }
 
+type rssMissEntry struct {
+	key     rssMissKey
+	expUnix int64
+	prev    int32
+	next    int32
+}
+
 type rssGlobalMissEntry struct {
 	ruleHash [20]byte
 	expUnix  int64
@@ -531,8 +538,11 @@ type SubscribeChain struct {
 	rssMu         sync.Mutex
 	rssSeenOrder  []rssSeenKey
 	rssSeenMap    map[rssSeenKey]time.Time
-	rssMissOrder  []rssMissKey
-	rssMissMap    map[rssMissKey]int64 // expiry unix seconds（无堆指针，降低 GC 扫描负担）
+	rssMissNodes  []rssMissEntry       // 1-based 侵入式双向链表节点池（0 表示空指针，零堆指针）
+	rssMissHead   int32                // 最老节点索引（0 表示空）
+	rssMissTail   int32                // 最新节点索引（0 表示空）
+	rssMissFree   int32                // 空闲槽位单链表头（0 表示空）
+	rssMissMap    map[rssMissKey]int32 // key -> rssMissNodes 索引（无堆指针，降低 GC 扫描负担）
 	rssGlobalMiss map[[20]byte]rssGlobalMissEntry
 	rssSubSig     map[int64]string
 	rssSubGen     map[int64]uint64
@@ -604,7 +614,7 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		createMu:       keylock.NewKeyedMutex(),
 		leases:         make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
 		rssSeenMap:     make(map[rssSeenKey]time.Time),
-		rssMissMap:     make(map[rssMissKey]int64),
+		rssMissMap:     make(map[rssMissKey]int32),
 		rssGlobalMiss:  make(map[[20]byte]rssGlobalMissEntry),
 		rssSubSig:      make(map[int64]string),
 		rssSubGen:      make(map[int64]uint64),
@@ -4309,20 +4319,12 @@ func (c *SubscribeChain) clearRSSCacheForSubscribeLocked(subID int64) int {
 		c.rssSeenOrder = kept
 	}
 	removedMiss := 0
-	for k := range c.rssMissMap {
+	for k, idx := range c.rssMissMap {
 		if k.subID == subID {
 			delete(c.rssMissMap, k)
+			c.unlinkRSSMissLocked(idx)
 			removedMiss++
 		}
-	}
-	if removedMiss > 0 && len(c.rssMissOrder) > 0 {
-		kept := c.rssMissOrder[:0]
-		for _, k := range c.rssMissOrder {
-			if k.subID != subID {
-				kept = append(kept, k)
-			}
-		}
-		c.rssMissOrder = kept
 	}
 	return removed + removedMiss
 }
@@ -4583,6 +4585,77 @@ func (c *SubscribeChain) markRSSSeenWithGen(subID int64, fps []string, now time.
 	}
 }
 
+func (c *SubscribeChain) allocRSSMissSlotLocked() int32 {
+	if len(c.rssMissNodes) == 0 {
+		c.rssMissNodes = append(c.rssMissNodes, rssMissEntry{})
+	}
+	if c.rssMissFree != 0 {
+		idx := c.rssMissFree
+		c.rssMissFree = c.rssMissNodes[idx].next
+		c.rssMissNodes[idx].next = 0
+		return idx
+	}
+	c.rssMissNodes = append(c.rssMissNodes, rssMissEntry{})
+	return int32(len(c.rssMissNodes) - 1)
+}
+
+func (c *SubscribeChain) unlinkRSSMissLocked(idx int32) {
+	if idx <= 0 || int(idx) >= len(c.rssMissNodes) {
+		return
+	}
+	node := &c.rssMissNodes[idx]
+	if node.prev != 0 {
+		c.rssMissNodes[node.prev].next = node.next
+	} else {
+		c.rssMissHead = node.next
+	}
+	if node.next != 0 {
+		c.rssMissNodes[node.next].prev = node.prev
+	} else {
+		c.rssMissTail = node.prev
+	}
+	node.prev = 0
+	node.next = c.rssMissFree
+	node.key = rssMissKey{}
+	node.expUnix = 0
+	c.rssMissFree = idx
+}
+
+func (c *SubscribeChain) appendRSSMissTailLocked(idx int32) {
+	node := &c.rssMissNodes[idx]
+	node.prev = c.rssMissTail
+	node.next = 0
+	if c.rssMissTail != 0 {
+		c.rssMissNodes[c.rssMissTail].next = idx
+	} else {
+		c.rssMissHead = idx
+	}
+	c.rssMissTail = idx
+}
+
+func (c *SubscribeChain) moveRSSMissToTailLocked(idx int32) {
+	if idx <= 0 || idx == c.rssMissTail || int(idx) >= len(c.rssMissNodes) {
+		return
+	}
+	node := &c.rssMissNodes[idx]
+	if node.prev != 0 {
+		c.rssMissNodes[node.prev].next = node.next
+	} else {
+		c.rssMissHead = node.next
+	}
+	if node.next != 0 {
+		c.rssMissNodes[node.next].prev = node.prev
+	}
+	node.prev = c.rssMissTail
+	node.next = 0
+	if c.rssMissTail != 0 {
+		c.rssMissNodes[c.rssMissTail].next = idx
+	} else {
+		c.rssMissHead = idx
+	}
+	c.rssMissTail = idx
+}
+
 func (c *SubscribeChain) markRSSMiss(subID int64, fpHashes [][20]byte, now time.Time) {
 	c.markRSSMissWithGen(subID, fpHashes, now, 0)
 }
@@ -4599,33 +4672,35 @@ func (c *SubscribeChain) markRSSMissWithGen(subID int64, fpHashes [][20]byte, no
 		return
 	}
 	if c.rssMissMap == nil {
-		c.rssMissMap = make(map[rssMissKey]int64)
+		c.rssMissMap = make(map[rssMissKey]int32)
+	}
+	// 有界分批清理头部过期条目（O(1) 均摊，避免超限时全量扫描 50,000 项切片）
+	const maxExpiredSweepPerCall = 64
+	for swept := 0; swept < maxExpiredSweepPerCall && c.rssMissHead != 0; swept++ {
+		headIdx := c.rssMissHead
+		if nowUnix < c.rssMissNodes[headIdx].expUnix {
+			break
+		}
+		delete(c.rssMissMap, c.rssMissNodes[headIdx].key)
+		c.unlinkRSSMissLocked(headIdx)
 	}
 	for _, h := range fpHashes {
 		key := rssMissKey{subID: subID, fpHash: h}
-		if _, exists := c.rssMissMap[key]; !exists {
-			c.rssMissOrder = append(c.rssMissOrder, key)
+		if idx, exists := c.rssMissMap[key]; exists {
+			c.rssMissNodes[idx].expUnix = expUnix
+			c.moveRSSMissToTailLocked(idx)
+			continue
 		}
-		c.rssMissMap[key] = expUnix
-	}
-	if len(c.rssMissMap) > maxRSSMissEntries || len(c.rssMissOrder) > maxRSSMissEntries*2 {
-		kept := c.rssMissOrder[:0]
-		for _, k := range c.rssMissOrder {
-			if curExp, ok := c.rssMissMap[k]; ok && nowUnix < curExp {
-				kept = append(kept, k)
-			} else {
-				delete(c.rssMissMap, k)
-			}
+		for len(c.rssMissMap) >= maxRSSMissEntries && c.rssMissHead != 0 {
+			headIdx := c.rssMissHead
+			delete(c.rssMissMap, c.rssMissNodes[headIdx].key)
+			c.unlinkRSSMissLocked(headIdx)
 		}
-		c.rssMissOrder = kept
-		if len(c.rssMissMap) > maxRSSMissEntries && len(c.rssMissOrder) > 0 {
-			drop := 0
-			for drop < len(c.rssMissOrder) && len(c.rssMissMap) > maxRSSMissEntries {
-				delete(c.rssMissMap, c.rssMissOrder[drop])
-				drop++
-			}
-			c.rssMissOrder = append([]rssMissKey(nil), c.rssMissOrder[drop:]...)
-		}
+		idx := c.allocRSSMissSlotLocked()
+		c.rssMissNodes[idx].key = key
+		c.rssMissNodes[idx].expUnix = expUnix
+		c.appendRSSMissTailLocked(idx)
+		c.rssMissMap[key] = idx
 	}
 }
 
@@ -4754,12 +4829,13 @@ func (c *SubscribeChain) rssBatchSkipMask(subID int64, entries []batchRSSEntry, 
 			delete(c.rssSeenMap, sKey)
 		}
 		mKey := rssMissKey{subID: subID, fpHash: entries[i].fpHash}
-		if expUnix, ok := c.rssMissMap[mKey]; ok {
-			if nowUnix < expUnix {
+		if idx, ok := c.rssMissMap[mKey]; ok {
+			if nowUnix < c.rssMissNodes[idx].expUnix {
 				skip[i] = true
 				continue
 			}
 			delete(c.rssMissMap, mKey)
+			c.unlinkRSSMissLocked(idx)
 		}
 	}
 	return skip
@@ -4808,6 +4884,18 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		)
 	}
 
+	// 预统计本批 RSS 条目实际出现的站点集合；若存在 SiteID<=0 的未知站点，保留原有全放行语义
+	batchHasUnknownSite := false
+	batchSites := make(map[int64]struct{}, 8)
+	for i := range entries {
+		sid := entries[i].torrent.SiteID
+		if sid <= 0 {
+			batchHasUnknownSite = true
+			break
+		}
+		batchSites[sid] = struct{}{}
+	}
+
 	type preparedRSSSub struct {
 		sub    *SubscribeRecord
 		subGen uint64
@@ -4824,6 +4912,10 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			c.syncSubscribeRSSSignature(sub.ID, subscribeRSSRuleSignatureWithAliases(sub, nil))
 			continue
 		}
+		restrictSites, allowedSites := buildRSSSiteFilter(sub)
+		if !batchAllowsSiteFilter(batchSites, batchHasUnknownSite, restrictSites, allowedSites) {
+			continue
+		}
 		subAliases := c.collectSubscribeRSSAliases(ctx, sub)
 		subSig := subscribeRSSRuleSignatureWithAliases(sub, subAliases)
 		subGen := c.syncSubscribeRSSSignature(sub.ID, subSig)
@@ -4831,7 +4923,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			sub:    sub,
 			subGen: subGen,
 			subSig: subSig,
-			subCtx: buildRSSSubMatchCtx(sub, subAliases),
+			subCtx: buildRSSSubMatchCtxWithSiteFilter(sub, subAliases, restrictSites, allowedSites),
 		})
 	}
 	if len(activeSubs) == 0 {
@@ -8458,16 +8550,14 @@ func compileRSSCustomWordFilter(raw string) (alwaysRun bool, patterns []*regexp.
 	return false, patterns
 }
 
-func buildRSSSubMatchCtx(sub *SubscribeRecord, extraAliases []string) *rssSubMatchCtx {
-	ctx := &rssSubMatchCtx{
-		sub:       sub,
-		imdbLower: strings.ToLower(strings.TrimSpace(sub.IMDBID)),
+func buildRSSSiteFilter(sub *SubscribeRecord) (restrictSites bool, allowedSites map[int64]struct{}) {
+	if sub == nil {
+		return false, nil
 	}
 	// 预构建站点白名单集合，O(1) 判定替代每条种子遍历 VersionRules
 	if len(sub.VersionRules) > 0 {
 		enabled := enabledVersionRules(sub)
 		if len(enabled) > 0 {
-			anyUnrestricted := false
 			sitesMap := make(map[int64]struct{})
 			for _, r := range enabled {
 				sites := r.resolvedSites()
@@ -8475,28 +8565,61 @@ func buildRSSSubMatchCtx(sub *SubscribeRecord, extraAliases []string) *rssSubMat
 					sites = sub.Sites
 				}
 				if len(sites) == 0 {
-					anyUnrestricted = true
-					break
+					return false, nil
 				}
 				for _, sid := range sites {
 					sitesMap[sid] = struct{}{}
 				}
 			}
-			if !anyUnrestricted {
-				ctx.restrictSites = true
-				ctx.allowedSites = sitesMap
-			}
-		} else {
-			// 全部版本均被禁用：不允许任何显式站点命中（与原循环 allowed=false 保持一致）
-			ctx.restrictSites = true
-			ctx.allowedSites = map[int64]struct{}{}
+			return true, sitesMap
 		}
-	} else if len(sub.Sites) > 0 {
-		ctx.restrictSites = true
-		ctx.allowedSites = make(map[int64]struct{}, len(sub.Sites))
+		// 全部版本均被禁用：不允许任何显式站点命中（与原循环 allowed=false 保持一致）
+		return true, map[int64]struct{}{}
+	}
+	if len(sub.Sites) > 0 {
+		sitesMap := make(map[int64]struct{}, len(sub.Sites))
 		for _, sid := range sub.Sites {
-			ctx.allowedSites[sid] = struct{}{}
+			sitesMap[sid] = struct{}{}
 		}
+		return true, sitesMap
+	}
+	return false, nil
+}
+
+func batchAllowsSiteFilter(batchSites map[int64]struct{}, batchHasUnknownSite bool, restrictSites bool, allowedSites map[int64]struct{}) bool {
+	if batchHasUnknownSite || !restrictSites {
+		return true
+	}
+	if len(allowedSites) == 0 || len(batchSites) == 0 {
+		return false
+	}
+	if len(batchSites) <= len(allowedSites) {
+		for sid := range batchSites {
+			if _, ok := allowedSites[sid]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for sid := range allowedSites {
+		if _, ok := batchSites[sid]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func buildRSSSubMatchCtx(sub *SubscribeRecord, extraAliases []string) *rssSubMatchCtx {
+	restrictSites, allowedSites := buildRSSSiteFilter(sub)
+	return buildRSSSubMatchCtxWithSiteFilter(sub, extraAliases, restrictSites, allowedSites)
+}
+
+func buildRSSSubMatchCtxWithSiteFilter(sub *SubscribeRecord, extraAliases []string, restrictSites bool, allowedSites map[int64]struct{}) *rssSubMatchCtx {
+	ctx := &rssSubMatchCtx{
+		sub:           sub,
+		imdbLower:     strings.ToLower(strings.TrimSpace(sub.IMDBID)),
+		restrictSites: restrictSites,
+		allowedSites:  allowedSites,
 	}
 
 	// 预归一化订阅主名、关键词与扩展别名，消除内层 T 次重复 normalizeRSSMatchText
