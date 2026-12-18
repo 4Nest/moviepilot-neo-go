@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -442,6 +442,7 @@ export function LogConsolePanel({
   const [exportBusy, setExportBusy] = useState(false)
 
   const listParentRef = useRef<HTMLDivElement>(null)
+  const virtualListRef = useRef<HTMLDivElement>(null)
   const lastEventIdRef = useRef<string | undefined>(undefined)
   const loadMoreEpochRef = useRef<number>(0)
   const isReadingHistoryRef = useRef<boolean>(false)
@@ -877,17 +878,54 @@ export function LogConsolePanel({
     return Array.from(map.values()).sort((a, b) => b.latestTs - a.latestTs)
   }, [filteredRecords, viewMode])
 
-  // 虚拟滚动（固定行高 34px，展开自适应）
+  const getRowItemKey = useCallback(
+    (idx: number) => displayRows[idx]?.key ?? idx,
+    [displayRows],
+  )
+
+  const measureRowElement = useCallback((element: Element, entry?: ResizeObserverEntry) => {
+    if (entry?.borderBoxSize?.[0]) {
+      return Math.round(entry.borderBoxSize[0].blockSize)
+    }
+    const rectHeight = element.getBoundingClientRect().height
+    return rectHeight > 0 ? Math.round(rectHeight) : (element as HTMLElement).offsetHeight
+  }, [])
+
+  // 虚拟滚动（基于 row.key 稳定缓存并实测 DOM 高度，防止展开/筛选/实时追加后行重叠）
   const rowVirtualizer = useVirtualizer({
     count: displayRows.length,
     getScrollElement: () => listParentRef.current,
+    getItemKey: getRowItemKey,
     estimateSize: idx => {
       const row = displayRows[idx]
-      if (!row || !expandedRows[row.key]) return 34
+      if (!row || !expandedRows[row.key]) return 35
       return row.count > 1 ? 240 : 168
     },
+    measureElement: measureRowElement,
     overscan: 18,
   })
+
+  // 展开态、筛选结果或行内展示项变化后同步重测已挂载虚拟行，确保后续行 translateY 与总高度即时收敛
+  useLayoutEffect(() => {
+    const container = virtualListRef.current
+    if (!container) return
+    const nodes = container.querySelectorAll<HTMLElement>('[data-index]')
+    nodes.forEach(node => {
+      rowVirtualizer.measureElement(node)
+    })
+  }, [
+    rowVirtualizer,
+    expandedRows,
+    displayRows,
+    levelFilter,
+    search,
+    traceIdFilter,
+    collapseRepeats,
+    reverseOrder,
+    showFieldPills,
+    compact,
+    selectedGroupSeqs,
+  ])
 
   const toggleTempDebug = async () => {
     setDebugBusy(true)
@@ -1803,7 +1841,7 @@ export function LogConsolePanel({
             >
               {/* 正序（最早在前）时，更早的历史日志位于顶部 */}
               {!reverseOrder && loadOlderBar}
-              <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
+              <div ref={virtualListRef} style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
                 {rowVirtualizer.getVirtualItems().map(vRow => {
                   const row = displayRows[vRow.index]
                   if (!row) return null
