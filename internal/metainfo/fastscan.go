@@ -348,6 +348,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		firstPixVal                                                                  string
 		firstPlatformPos                                                             = -1
 		firstPlatformVal                                                             string
+		firstNonUpperCRPos                                                           = -1
 		effects                                                                      [6]string
 		effectCount                                                                  int
 	)
@@ -561,6 +562,9 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				return true
 			}
 			if e.upperOnly && !isAllASCIIUpper(rawTok) {
+				if e.raw == "cr" && firstNonUpperCRPos < 0 && isCRInTechContext(scope, start, end) {
+					firstNonUpperCRPos = start
+				}
 				return true
 			}
 			// 跳过 DTS-HD MA 中的 MA
@@ -683,6 +687,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	// 7. 流媒体平台
 	if firstPlatformVal != "" {
 		ev.WebSource = firstPlatformVal
+	} else if firstNonUpperCRPos >= 0 {
+		ev.WebSource = "CR"
 	}
 }
 
@@ -754,6 +760,102 @@ func hasNegDIYPrefix(scope string, start int) bool {
 	if start >= 3 {
 		prev := scope[start-3 : start]
 		if prev == "非" || prev == "无" || prev == "無" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCRInTechContext(scope string, start, end int) bool {
+	if start > 0 && end < len(scope) {
+		if (scope[start-1] == '[' && scope[end] == ']') ||
+			(start >= 3 && end+3 <= len(scope) && scope[start-3:start] == "【" && scope[end:end+3] == "】") {
+			return true
+		}
+	}
+	isTechSep := func(b byte) bool {
+		return b == '.' || b == '_' || b == '-' || b == ' ' || b == '[' || b == ']' || b == '(' || b == ')'
+	}
+	hasStrongTechInSlice := func(sub string) bool {
+		matched := false
+		fastTechAC.Walk(sub, func(s, e, id int) bool {
+			ent := fastTechEntries[id]
+			switch ent.kind {
+			case tkResolution, tkSource, tkVideoCodec, tkBitExact, tkDynamic:
+				if hasASCIIWordBoundary(sub, s, e) {
+					matched = true
+					return false
+				}
+			case tkAudioCodec:
+				if (s == 0 || !isASCIIAlphaNum(sub[s-1])) && (e == len(sub) || !isASCIILetter(sub[e])) {
+					matched = true
+					return false
+				}
+			}
+			return true
+		})
+		return matched
+	}
+	// 向前跳过分隔符，截取紧邻的前一个技术词（支持连字符组合如 WEB-DL）
+	j := start - 1
+	for j >= 0 && isTechSep(scope[j]) {
+		j--
+	}
+	if j >= 0 {
+		tokEnd := j + 1
+		for j >= 0 && !isTechSep(scope[j]) {
+			j--
+		}
+		tokStart := j + 1
+		k := tokStart - 1
+		for k >= 0 && scope[k] == '-' {
+			k--
+			for k >= 0 && !isTechSep(scope[k]) {
+				k--
+			}
+			tokStart = k + 1
+			k = tokStart - 1
+		}
+		if tokEnd > tokStart && hasStrongTechInSlice(scope[tokStart:tokEnd]) {
+			return true
+		}
+		// 兼容带点号声道小数尾段（如 DDP5.1.cr / AAC2.0.cr / AC3.5.1.cr）：
+		// 若紧邻前词为单数字声道小数且其前为 '.'，继续跨越 '.' 向前检查强音频技术词。
+		if tokEnd-tokStart == 1 && scope[tokStart] >= '0' && scope[tokStart] <= '9' && tokStart > 0 && scope[tokStart-1] == '.' {
+			m := tokStart - 2
+			for m >= 0 && !isTechSep(scope[m]) {
+				m--
+			}
+			prevStart := m + 1
+			if tokStart-1 > prevStart && hasStrongTechInSlice(scope[prevStart:tokStart-1]) {
+				return true
+			}
+			if (tokStart-1)-prevStart == 1 && scope[prevStart] >= '0' && scope[prevStart] <= '9' && prevStart > 0 && scope[prevStart-1] == '.' {
+				n := prevStart - 2
+				for n >= 0 && !isTechSep(scope[n]) {
+					n--
+				}
+				prev2Start := n + 1
+				if prevStart-1 > prev2Start && hasStrongTechInSlice(scope[prev2Start:prevStart-1]) {
+					return true
+				}
+			}
+		}
+	}
+	// 向后跳过分隔符，截取紧邻的后一个技术词（支持连字符组合如 WEB-DL）
+	p := end
+	for p < len(scope) && isTechSep(scope[p]) {
+		p++
+	}
+	if p < len(scope) {
+		tokStart := p
+		for p < len(scope) && (scope[p] == '-' || !isTechSep(scope[p])) {
+			p++
+		}
+		for p > tokStart && scope[p-1] == '-' {
+			p--
+		}
+		if p > tokStart && hasStrongTechInSlice(scope[tokStart:p]) {
 			return true
 		}
 	}
