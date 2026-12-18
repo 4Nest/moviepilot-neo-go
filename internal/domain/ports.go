@@ -88,6 +88,16 @@ type StrmRecord struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
+// StrmAuditEntry 是 STRM 死链审计所需的最小字段投影，避免全量预加载完整 StrmRecord 放大内存分配。
+type StrmAuditEntry struct {
+	StrmPath     string
+	StorageSlug  string
+	RemoteFileID string
+	PickCode     string
+	ShareCode    string
+	CloudPath    string
+}
+
 // StrmPlayOutcomeDelta 表示内存聚合的 STRM 播放统计增量，供定时批量刷库避免阻塞 P0 /redirect。
 type StrmPlayOutcomeDelta struct {
 	StrmPath   string

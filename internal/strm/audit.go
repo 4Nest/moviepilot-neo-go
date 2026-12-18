@@ -94,12 +94,28 @@ func (a *Auditor) RunManual(ctx context.Context, dryRun bool) (*AuditReport, err
 	return a.Run(WithManualAudit(ctx), dryRun)
 }
 
-// AuditBatchStrmLoader 可选批量预加载接口（由 internal/db.DB 实现），用于将全盘审计的 3.55 万次单条 SQL 压缩为 1 次批量加载。
+// AuditBatchStrmLoader 可选批量预加载接口（已由 AuditStrmBatchStore 分批轻量查询替代，保留类型定义兼容旧引用）。
 type AuditBatchStrmLoader interface {
 	LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error)
 }
 
-// CloudExistenceCheckerFactory 为单次全盘审计动态构建带内存批量快照的云端存在性校验器（1 次 SQL 替代 3.55 万次查询）。
+// AuditStrmBatchStore 可选按批次路径集合批量查询 STRM 轻量投影接口（由 internal/db.DB 实现），
+// 仅加载审计所需最小字段且严格将内存占用限制在单批之内。
+type AuditStrmBatchStore interface {
+	LookupStrmAuditBatch(ctx context.Context, strmPaths []string) (map[string]domain.StrmAuditEntry, error)
+}
+
+// CloudBatchCheckResult 表示批量云端存在性校验的单条结果。
+type CloudBatchCheckResult struct {
+	Exists      bool
+	NewPickCode string
+	Err         error
+}
+
+// CloudBatchExistenceChecker 支持按批次核验一批 STRM 投影条目的云端存在性，避免全量预加载 cloud_file_cache。
+type CloudBatchExistenceChecker func(ctx context.Context, entries []domain.StrmAuditEntry) ([]CloudBatchCheckResult, error)
+
+// CloudExistenceCheckerFactory 为单次全盘审计动态构建云端存在性校验器（兼容旧钩子，新路径优先使用 CloudBatchExistenceChecker）。
 type CloudExistenceCheckerFactory func(ctx context.Context) CloudExistenceChecker
 
 // Auditor 实现多根目录 + 子库分区死链审计（StrmAudit）与漂移 pick_code 自愈。
@@ -111,15 +127,25 @@ type Auditor struct {
 	extraRoots     []string
 	partitions     []string
 	checker        CloudExistenceChecker
+	batchChecker   CloudBatchExistenceChecker
 	checkerFactory CloudExistenceCheckerFactory
 	logger         *slog.Logger
 }
 
-// SetBatchCheckerFactory 注入批量预加载云端缓存校验工厂（将单次全盘审计的数万次云端缓存查询压缩为 1 次 SQL）。
+// SetBatchCheckerFactory 注入云端缓存校验工厂（兼容旧钩子；生产路径请优先使用 SetCloudBatchChecker 分批校验）。
 func (a *Auditor) SetBatchCheckerFactory(fn CloudExistenceCheckerFactory) {
 	if a != nil {
 		a.mu.Lock()
 		a.checkerFactory = fn
+		a.mu.Unlock()
+	}
+}
+
+// SetCloudBatchChecker 注入按批次查询 cloud_file_cache 的云端存在性校验器，彻底避免全量预加载十万级云文件映射。
+func (a *Auditor) SetCloudBatchChecker(fn CloudBatchExistenceChecker) {
+	if a != nil {
+		a.mu.Lock()
+		a.batchChecker = fn
 		a.mu.Unlock()
 	}
 }
@@ -187,6 +213,8 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	mainRoot := strings.TrimSpace(a.projector.StrmRoot)
 	extraRoots := append([]string(nil), a.extraRoots...)
 	checker := a.checker
+	batchChecker := a.batchChecker
+	factory := a.checkerFactory
 	logger := a.logger
 	a.mu.RUnlock()
 
@@ -258,29 +286,254 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 
-	// 批量预加载全部 strm_record 至内存 Map（1 条 SQL 消除 3.55 万次 GetStrmByPath N+1 查询）
-	var batchStrmMap map[string]*domain.StrmRecord
-	if loader, ok := a.store.(AuditBatchStrmLoader); ok && loader != nil {
-		if allRecs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
-			batchStrmMap = make(map[string]*domain.StrmRecord, len(allRecs))
-			for i := range allRecs {
-				recCopy := allRecs[i]
-				batchStrmMap[filepath.Clean(recCopy.StrmPath)] = &recCopy
-			}
-		} else if logger != nil {
-			logger.WarnContext(ctx, "STRM 审计批量预加载索引失败，回退逐条实时查询", "error", lerr.Error())
-		}
-	}
-	a.mu.RLock()
-	factory := a.checkerFactory
-	a.mu.RUnlock()
 	if factory != nil {
 		if batchChk := factory(ctx); batchChk != nil {
 			checker = batchChk
 		}
 	}
 
-	seenPaths := make(map[string]bool)
+	const auditBatchSize = 500
+	batchStore, hasBatchStore := a.store.(AuditStrmBatchStore)
+
+	type auditPendingItem struct {
+		rawPath      string
+		cleanPath    string
+		partName     string
+		pIdx         int
+		expectedInfo os.FileInfo
+	}
+	type auditResolvedItem struct {
+		item    auditPendingItem
+		entry   domain.StrmAuditEntry
+		fullRec *domain.StrmRecord
+	}
+
+	batch := make([]auditPendingItem, 0, auditBatchSize)
+	queryPaths := make([]string, 0, auditBatchSize)
+	resolved := make([]auditResolvedItem, 0, auditBatchSize)
+	checkEntries := make([]domain.StrmAuditEntry, 0, auditBatchSize)
+
+	handleMissingRecord := func(item auditPendingItem) {
+		if a.writer != nil && a.writer.IsPendingCommit(item.cleanPath) {
+			report.Partitions[item.pIdx].Healthy++
+			return
+		}
+		if !dryRun && a.writer != nil {
+			deleted, derr := a.writer.SafeDeleteOrphanStrm(ctx, item.cleanPath, item.expectedInfo)
+			if derr != nil {
+				recordCheckError(item.pIdx, item.cleanPath, fmt.Errorf("清理孤儿 STRM 复核/删除失败: %w", derr))
+				return
+			}
+			if !deleted {
+				// 复核时发现已有新有效记录、文件已被替换、或处于在途提交窗口，已安全中止删除
+				report.Partitions[item.pIdx].Healthy++
+				return
+			}
+			finding := AuditFinding{Partition: item.partName, StrmPath: item.rawPath, Reason: "missing_record", Cleaned: true}
+			report.TotalClean++
+			report.Partitions[item.pIdx].Cleaned++
+			report.TotalDead++
+			report.Partitions[item.pIdx].DeadLinks++
+			report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
+			return
+		}
+		finding := AuditFinding{Partition: item.partName, StrmPath: item.rawPath, Reason: "missing_record"}
+		report.TotalDead++
+		report.Partitions[item.pIdx].DeadLinks++
+		report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
+	}
+
+	applyCloudCheckResult := func(resItem auditResolvedItem, exists bool, newPickCode string, chkErr error) {
+		item := resItem.item
+		entry := resItem.entry
+		if chkErr == nil && !exists {
+			finding := AuditFinding{
+				Partition: item.partName,
+				StrmPath:  item.rawPath,
+				CloudPath: entry.CloudPath,
+				Reason:    "cloud_missing",
+			}
+			if !dryRun && a.writer != nil {
+				if err := a.writer.SafeDeleteStrm(ctx, item.rawPath); err == nil {
+					finding.Cleaned = true
+					report.TotalClean++
+					report.Partitions[item.pIdx].Cleaned++
+				}
+			}
+			report.TotalDead++
+			report.Partitions[item.pIdx].DeadLinks++
+			report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
+			return
+		}
+		// 云端存在但 pick_code 发生漂移时，按需读取完整记录后原子重建 .strm 自愈
+		if chkErr == nil && exists && newPickCode != "" && newPickCode != entry.PickCode && a.writer != nil {
+			rec := resItem.fullRec
+			if rec == nil && a.store != nil {
+				var rerr error
+				rec, rerr = a.store.GetStrmByPath(ctx, entry.StrmPath)
+				if rerr != nil {
+					recordCheckError(item.pIdx, item.cleanPath, fmt.Errorf("查询 STRM 自愈完整记录失败: %w", rerr))
+					return
+				}
+			}
+			if rec != nil {
+				if mediaRel, merr := domain.NewMediaRelPath(rec.MediaRelPath); merr == nil {
+					if _, werr := a.writer.WriteAtomic(ctx, WriteInput{
+						MediaRelPath:     mediaRel,
+						TargetStrmPath:   rec.StrmPath,
+						StorageSlug:      rec.StorageSlug,
+						RemoteFileID:     rec.RemoteFileID,
+						PickCode:         newPickCode,
+						ShareCode:        rec.ShareCode,
+						ShareReceiveCode: rec.ShareReceiveCode,
+						CloudPath:        rec.CloudPath,
+						FileSize:         rec.FileSize,
+						SHA1:             rec.SHA1,
+						Source:           rec.Source,
+						TransferID:       rec.TransferID,
+						CloudUploaded:    rec.CloudUploaded,
+					}); werr == nil {
+						report.TotalHealed++
+					} else if logger != nil {
+						logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检自愈重建失败：%s", filepath.Base(rec.StrmPath)),
+							"strm_path", rec.StrmPath, "pick_code", newPickCode, "error", werr.Error())
+					}
+				}
+			}
+		}
+		report.Partitions[item.pIdx].Healthy++
+	}
+
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		defer func() {
+			batch = batch[:0]
+			queryPaths = queryPaths[:0]
+			resolved = resolved[:0]
+			checkEntries = checkEntries[:0]
+		}()
+
+		var batchMap map[string]domain.StrmAuditEntry
+		if hasBatchStore && batchStore != nil {
+			queryPaths = queryPaths[:0]
+			for _, it := range batch {
+				queryPaths = append(queryPaths, it.cleanPath)
+				if it.rawPath != it.cleanPath {
+					queryPaths = append(queryPaths, it.rawPath)
+				}
+			}
+			var berr error
+			batchMap, berr = batchStore.LookupStrmAuditBatch(ctx, queryPaths)
+			if berr != nil {
+				batchMap = nil
+				if logger != nil {
+					logger.WarnContext(ctx, "STRM 审计分批查询索引失败，回退逐条实时复核", "error", berr.Error())
+				}
+			}
+		}
+
+		resolved = resolved[:0]
+		checkEntries = checkEntries[:0]
+		for _, item := range batch {
+			var (
+				entry   domain.StrmAuditEntry
+				fullRec *domain.StrmRecord
+				found   bool
+			)
+			if batchMap != nil {
+				if e, ok := batchMap[item.cleanPath]; ok {
+					entry = e
+					found = true
+				} else if item.rawPath != item.cleanPath {
+					if e, ok := batchMap[item.rawPath]; ok {
+						entry = e
+						found = true
+					}
+				}
+			}
+			// 批量查询未命中或回退时，必须通过实时 GetStrmByPath 二次复核，且绝不忽略读库错误
+			if !found && a.store != nil {
+				rec, rerr := a.store.GetStrmByPath(ctx, item.cleanPath)
+				if rerr != nil {
+					recordCheckError(item.pIdx, item.cleanPath, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
+					continue
+				}
+				if rec == nil && item.rawPath != item.cleanPath {
+					rec, rerr = a.store.GetStrmByPath(ctx, item.rawPath)
+					if rerr != nil {
+						recordCheckError(item.pIdx, item.cleanPath, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
+						continue
+					}
+				}
+				if rec != nil {
+					fullRec = rec
+					entry = domain.StrmAuditEntry{
+						StrmPath:     rec.StrmPath,
+						StorageSlug:  rec.StorageSlug,
+						RemoteFileID: rec.RemoteFileID,
+						PickCode:     rec.PickCode,
+						ShareCode:    rec.ShareCode,
+						CloudPath:    rec.CloudPath,
+					}
+					found = true
+				}
+			}
+			if !found {
+				handleMissingRecord(item)
+				continue
+			}
+			resolved = append(resolved, auditResolvedItem{
+				item:    item,
+				entry:   entry,
+				fullRec: fullRec,
+			})
+			checkEntries = append(checkEntries, entry)
+		}
+
+		if len(resolved) == 0 {
+			return
+		}
+		if batchChecker != nil {
+			results, cerr := batchChecker(ctx, checkEntries)
+			if cerr == nil && len(results) == len(resolved) {
+				for i, r := range results {
+					applyCloudCheckResult(resolved[i], r.Exists, r.NewPickCode, r.Err)
+				}
+				return
+			}
+			if cerr != nil && logger != nil {
+				logger.WarnContext(ctx, "STRM 审计批量云端校验失败，回退逐条校验", "error", cerr.Error())
+			}
+		}
+		if checker != nil {
+			for _, resItem := range resolved {
+				rec := resItem.fullRec
+				if rec == nil {
+					rec = &domain.StrmRecord{
+						StrmPath:     resItem.entry.StrmPath,
+						StorageSlug:  resItem.entry.StorageSlug,
+						RemoteFileID: resItem.entry.RemoteFileID,
+						PickCode:     resItem.entry.PickCode,
+						ShareCode:    resItem.entry.ShareCode,
+						CloudPath:    resItem.entry.CloudPath,
+					}
+				}
+				exists, newPickCode, chkErr := checker(ctx, rec)
+				applyCloudCheckResult(resItem, exists, newPickCode, chkErr)
+			}
+			return
+		}
+		for _, resItem := range resolved {
+			report.Partitions[resItem.item.pIdx].Healthy++
+		}
+	}
+
+	var seenPaths map[string]bool
+	if len(scanRoots) > 1 {
+		seenPaths = make(map[string]bool)
+	}
 	for _, root := range scanRoots {
 		werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -293,10 +546,12 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				return nil
 			}
 			cleanP := filepath.Clean(p)
-			if seenPaths[cleanP] {
-				return nil
+			if seenPaths != nil {
+				if seenPaths[cleanP] {
+					return nil
+				}
+				seenPaths[cleanP] = true
 			}
-			seenPaths[cleanP] = true
 
 			rel, _ := filepath.Rel(root, p)
 			partName := classify(rel)
@@ -326,108 +581,19 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				return nil
 			}
 
-			var rec *domain.StrmRecord
-			if batchStrmMap != nil {
-				rec = batchStrmMap[cleanP]
+			batch = append(batch, auditPendingItem{
+				rawPath:      p,
+				cleanPath:    cleanP,
+				partName:     partName,
+				pIdx:         pIdx,
+				expectedInfo: expectedInfo,
+			})
+			if len(batch) >= auditBatchSize {
+				flushBatch()
 			}
-			// 快照未命中或无快照时，必须通过实时 GetStrmByPath 二次复核，且绝不忽略读库错误
-			if rec == nil && a.store != nil {
-				var rerr error
-				rec, rerr = a.store.GetStrmByPath(ctx, cleanP)
-				if rerr != nil {
-					recordCheckError(pIdx, cleanP, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
-					return nil
-				}
-				if rec == nil && cleanP != p {
-					rec, rerr = a.store.GetStrmByPath(ctx, p)
-					if rerr != nil {
-						recordCheckError(pIdx, cleanP, fmt.Errorf("查询 STRM 索引失败: %w", rerr))
-						return nil
-					}
-				}
-			}
-			if rec == nil {
-				if a.writer != nil && a.writer.IsPendingCommit(cleanP) {
-					report.Partitions[pIdx].Healthy++
-					return nil
-				}
-				if !dryRun && a.writer != nil {
-					deleted, derr := a.writer.SafeDeleteOrphanStrm(ctx, cleanP, expectedInfo)
-					if derr != nil {
-						recordCheckError(pIdx, cleanP, fmt.Errorf("清理孤儿 STRM 复核/删除失败: %w", derr))
-						return nil
-					}
-					if !deleted {
-						// 复核时发现已有新有效记录、文件已被替换、或处于在途提交窗口，已安全中止删除
-						report.Partitions[pIdx].Healthy++
-						return nil
-					}
-					finding := AuditFinding{Partition: partName, StrmPath: p, Reason: "missing_record", Cleaned: true}
-					report.TotalClean++
-					report.Partitions[pIdx].Cleaned++
-					report.TotalDead++
-					report.Partitions[pIdx].DeadLinks++
-					report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
-					return nil
-				}
-				finding := AuditFinding{Partition: partName, StrmPath: p, Reason: "missing_record"}
-				report.TotalDead++
-				report.Partitions[pIdx].DeadLinks++
-				report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
-				return nil
-			}
-
-			if checker != nil {
-				exists, newPickCode, chkErr := checker(ctx, rec)
-				if chkErr == nil && !exists {
-					finding := AuditFinding{
-						Partition: partName,
-						StrmPath:  p,
-						CloudPath: rec.CloudPath,
-						Reason:    "cloud_missing",
-					}
-					if !dryRun && a.writer != nil {
-						if err := a.writer.SafeDeleteStrm(ctx, p); err == nil {
-							finding.Cleaned = true
-							report.TotalClean++
-							report.Partitions[pIdx].Cleaned++
-						}
-					}
-					report.TotalDead++
-					report.Partitions[pIdx].DeadLinks++
-					report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
-					return nil
-				}
-				// 云端存在但 pick_code 发生漂移时，自动原子重建 .strm 自愈
-				if chkErr == nil && exists && newPickCode != "" && newPickCode != rec.PickCode && a.writer != nil {
-					if mediaRel, merr := domain.NewMediaRelPath(rec.MediaRelPath); merr == nil {
-						if _, werr := a.writer.WriteAtomic(ctx, WriteInput{
-							MediaRelPath:     mediaRel,
-							TargetStrmPath:   rec.StrmPath,
-							StorageSlug:      rec.StorageSlug,
-							RemoteFileID:     rec.RemoteFileID,
-							PickCode:         newPickCode,
-							ShareCode:        rec.ShareCode,
-							ShareReceiveCode: rec.ShareReceiveCode,
-							CloudPath:        rec.CloudPath,
-							FileSize:         rec.FileSize,
-							SHA1:             rec.SHA1,
-							Source:           rec.Source,
-							TransferID:       rec.TransferID,
-							CloudUploaded:    rec.CloudUploaded,
-						}); werr == nil {
-							report.TotalHealed++
-						} else if logger != nil {
-							logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检自愈重建失败：%s", filepath.Base(rec.StrmPath)),
-								"strm_path", rec.StrmPath, "pick_code", newPickCode, "error", werr.Error())
-						}
-					}
-				}
-			}
-
-			report.Partitions[pIdx].Healthy++
 			return nil
 		})
+		flushBatch()
 		if werr != nil {
 			walkErrFinal = werr
 			break

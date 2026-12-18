@@ -138,56 +138,103 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 	}
 }
 
-// newBatchCloudExistenceCheckerFactory 为全盘 STRM 审计构建批量预加载内存 Map 校验器：
-// 每次 RunAudit 启动时仅用 1 条 SQL 将全部云盘 cloud_file_cache 按 (storage_slug, id/path) 载入内存双索引。
-func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudExistenceCheckerFactory {
+// newBatchCloudExistenceChecker 为全盘 STRM 审计构建按批次查询 cloud_file_cache 的云端存在性校验器：
+// 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map。
+func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudBatchExistenceChecker {
 	fallback := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
-	return func(ctx context.Context) strm.CloudExistenceChecker {
+	return func(ctx context.Context, entries []domain.StrmAuditEntry) ([]strm.CloudBatchCheckResult, error) {
+		results := make([]strm.CloudBatchCheckResult, len(entries))
+		if len(entries) == 0 {
+			return results, nil
+		}
 		if database == nil {
-			return fallback
+			for i, entry := range entries {
+				exists, pc, err := fallback(ctx, &domain.StrmRecord{
+					StrmPath:     entry.StrmPath,
+					StorageSlug:  entry.StorageSlug,
+					RemoteFileID: entry.RemoteFileID,
+					PickCode:     entry.PickCode,
+					ShareCode:    entry.ShareCode,
+					CloudPath:    entry.CloudPath,
+				})
+				results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Err: err}
+			}
+			return results, nil
 		}
-		rows, err := database.LoadAllCloudFileCache(ctx, "")
-		if err != nil {
-			return fallback
+
+		type slugKeys struct {
+			ids   []string
+			paths []string
 		}
-		byID := make(map[string]string, len(rows))
-		byPath := make(map[string]string, len(rows))
-		for _, r := range rows {
-			s := normalizeCloudStorageSlug(r.StorageSlug)
-			if s == "" {
-				s = "u115"
+		bySlugReq := make(map[string]*slugKeys, 2)
+		for _, entry := range entries {
+			if entry.ShareCode != "" {
+				continue
 			}
-			if r.RemoteFileID != "" {
-				byID[s+"|"+r.RemoteFileID] = r.PickCode
-			}
-			if r.CloudPath != "" {
-				byPath[s+"|"+r.CloudPath] = r.PickCode
-			}
-		}
-		return func(c context.Context, rec *domain.StrmRecord) (bool, string, error) {
-			if rec == nil {
-				return false, "", nil
-			}
-			if rec.ShareCode != "" {
-				return true, rec.PickCode, nil
-			}
-			slug := normalizeCloudStorageSlug(rec.StorageSlug)
+			slug := normalizeCloudStorageSlug(entry.StorageSlug)
 			if slug == "" {
 				slug = "u115"
 			}
-			if rec.RemoteFileID != "" {
-				if pc, ok := byID[slug+"|"+rec.RemoteFileID]; ok {
-					return true, pc, nil
-				}
+			sk := bySlugReq[slug]
+			if sk == nil {
+				sk = &slugKeys{}
+				bySlugReq[slug] = sk
 			}
-			if rec.CloudPath != "" {
-				if pc, ok := byPath[slug+"|"+rec.CloudPath]; ok {
-					return true, pc, nil
-				}
+			if entry.RemoteFileID != "" {
+				sk.ids = append(sk.ids, entry.RemoteFileID)
 			}
-			// 内存快照未命中时回退云端实时校验（仅占极少比例死链/漂移条目）
-			return fallback(c, rec)
+			if entry.CloudPath != "" {
+				sk.paths = append(sk.paths, entry.CloudPath)
+			}
 		}
+
+		type slugLookup struct {
+			byID   map[string]string
+			byPath map[string]string
+		}
+		lookups := make(map[string]slugLookup, len(bySlugReq))
+		for slug, sk := range bySlugReq {
+			byID, byPath, err := database.LookupCloudFileCacheBatch(ctx, slug, sk.ids, sk.paths)
+			if err != nil {
+				return nil, err
+			}
+			lookups[slug] = slugLookup{byID: byID, byPath: byPath}
+		}
+
+		for i, entry := range entries {
+			if entry.ShareCode != "" {
+				results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: entry.PickCode}
+				continue
+			}
+			slug := normalizeCloudStorageSlug(entry.StorageSlug)
+			if slug == "" {
+				slug = "u115"
+			}
+			lk := lookups[slug]
+			if entry.RemoteFileID != "" {
+				if pc, ok := lk.byID[entry.RemoteFileID]; ok {
+					results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: pc}
+					continue
+				}
+			}
+			if entry.CloudPath != "" {
+				if pc, ok := lk.byPath[entry.CloudPath]; ok {
+					results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: pc}
+					continue
+				}
+			}
+			// 批次缓存未命中时回退云端实时校验（仅占极少比例死链/漂移条目）
+			exists, pc, err := fallback(ctx, &domain.StrmRecord{
+				StrmPath:     entry.StrmPath,
+				StorageSlug:  slug,
+				RemoteFileID: entry.RemoteFileID,
+				PickCode:     entry.PickCode,
+				ShareCode:    entry.ShareCode,
+				CloudPath:    entry.CloudPath,
+			})
+			results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Err: err}
+		}
+		return results, nil
 	}
 }
 
