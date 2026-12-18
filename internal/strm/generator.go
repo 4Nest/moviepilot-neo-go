@@ -408,6 +408,19 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 	aggByRoot := make(map[string]*rootCleanAgg)
 	var orderedRoots []string
 
+	var existingByPath map[string]*domain.StrmRecord
+	if loader, ok := any(g.store).(strmRecordLoader); ok {
+		if recs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
+			existingByPath = make(map[string]*domain.StrmRecord, len(recs))
+			for i := range recs {
+				r := recs[i]
+				if r.StrmPath != "" {
+					existingByPath[filepath.Clean(r.StrmPath)] = &r
+				}
+			}
+		}
+	}
+
 	for _, m := range req.Mappings {
 		if err := ctx.Err(); err != nil {
 			firstErr = err
@@ -415,7 +428,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			return err
 		}
 		beforeErrCount := g.Status().Errors
-		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes)
+		strmRoot, generated, hadListErr, err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes, existingByPath)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -688,11 +701,45 @@ type strmRecordBatchUpserter interface {
 	UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error
 }
 
+type strmRecordLoader interface {
+	LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error)
+}
+
 type strmMediaInfoPendingBatcher interface {
 	EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domain.StrmMediaInfo) error
 }
 
-func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string) (string, map[string]bool, bool, error) {
+func strmRecordMatches(existing, want *domain.StrmRecord) bool {
+	if existing == nil || want == nil {
+		return false
+	}
+	if existing.MediaRelPath != want.MediaRelPath ||
+		existing.StorageSlug != want.StorageSlug ||
+		existing.RemoteFileID != want.RemoteFileID ||
+		existing.PickCode != want.PickCode ||
+		existing.ShareCode != want.ShareCode ||
+		existing.ShareReceiveCode != want.ShareReceiveCode ||
+		existing.CloudPath != want.CloudPath ||
+		existing.FileSize != want.FileSize ||
+		existing.SHA1 != want.SHA1 ||
+		existing.CloudUploaded != want.CloudUploaded {
+		return false
+	}
+	if want.Source != "" && want.Source != "full_scan" && existing.Source != want.Source {
+		return false
+	}
+	if existing.Source == "" && want.Source != "" {
+		return false
+	}
+	if want.TransferID != nil {
+		if existing.TransferID == nil || *existing.TransferID != *want.TransferID {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string, existingByPath map[string]*domain.StrmRecord) (string, map[string]bool, bool, error) {
 	slug := strings.TrimSpace(m.StorageSlug)
 	if slug == "" {
 		slug = "u115"
@@ -867,7 +914,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			if strings.HasPrefix(ch.Name, ".") || !IsSupportedStrmVideoExt(ch.Name) {
 				continue
 			}
-			strmOut, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI)
+			strmOut, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI, existingByPath)
 			if werr != nil {
 				recordMappingErr(werr)
 				continue
@@ -904,7 +951,7 @@ func (g *Generator) writeEntryStrm(
 	mode GenerateMode,
 	overrideSubRel string,
 ) (string, error) {
-	out, _, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false)
+	out, _, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false, nil)
 	return out, err
 }
 
@@ -918,6 +965,7 @@ func (g *Generator) writeEntryStrmBatched(
 	overrideSubRel string,
 	batchStrm bool,
 	batchMI bool,
+	existingByPath map[string]*domain.StrmRecord,
 ) (string, *domain.StrmRecord, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
 	subRel := overrideSubRel
 	if subRel == "" {
@@ -995,7 +1043,9 @@ func (g *Generator) writeEntryStrmBatched(
 	var pendingRec *domain.StrmRecord
 	var notifyRec *domain.StrmRecord
 	if batchStrm {
-		pendingRec = res.Record
+		if !res.Unchanged || existingByPath == nil || !strmRecordMatches(existingByPath[filepath.Clean(res.StrmPath)], res.Record) {
+			pendingRec = res.Record
+		}
 		if !res.Unchanged {
 			notifyRec = res.Record
 		}
@@ -1025,7 +1075,12 @@ func (g *Generator) writeEntryStrmBatched(
 			pendingMI = mi
 		} else {
 			existingMI, _ := g.store.GetStrmMediaInfo(ctx, slug, mediaKey)
-			if existingMI == nil || existingMI.ProbeStatus != "ready" {
+			if existingMI == nil || (existingMI.ProbeStatus != "ready" &&
+				(existingMI.ProbeStatus != "pending" ||
+					existingMI.MediaRelPath != mi.MediaRelPath ||
+					existingMI.PickCode != mi.PickCode ||
+					existingMI.FileSize != mi.FileSize ||
+					existingMI.ProbedSource != mi.ProbedSource)) {
 				_ = g.store.UpsertStrmMediaInfo(ctx, mi)
 			}
 		}
