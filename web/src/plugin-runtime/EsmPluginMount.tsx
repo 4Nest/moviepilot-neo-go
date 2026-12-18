@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
@@ -6,6 +7,7 @@ import { useUIStore } from '@/stores/uiStore'
 import {
   attachCommunityIframeBridge,
   createPluginMountContext,
+  createScopedPluginSdkApi,
   initHostPluginSDK,
   type MPPluginSDK,
   type PluginMountContext,
@@ -51,6 +53,8 @@ export interface EsmPluginMountProps {
   fallback?: React.ReactNode
   /** 仅测试或自定义加载器注入使用，生产默认使用原生动态 import() */
   moduleLoader?: (url: string) => Promise<EsmModuleExports>
+  /** 插件面板写请求成功后的宿主回调 */
+  onPluginMutated?: () => void
 }
 
 // 官方内置插件列表统一从 resolvePluginUrl.ts 导入，避免多处硬编码漂移
@@ -165,6 +169,7 @@ function ShadowDomPluginContainer({
   unmountFn,
   cssUrls,
   navigate,
+  onPluginMutated,
 }: {
   pluginId: string
   trustLevel: 'official' | 'verified'
@@ -172,9 +177,11 @@ function ShadowDomPluginContainer({
   unmountFn?: (container: HTMLElement) => void
   cssUrls: string[]
   navigate?: (to: string) => void
+  onPluginMutated?: () => void
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const navigateRef = useRef(navigate)
+  const onPluginMutatedRef = useRef(onPluginMutated)
   const hasNavigate = Boolean(navigate)
   const [mountError, setMountError] = useState<string | null>(null)
   const [mountNonce, setMountNonce] = useState(0)
@@ -182,6 +189,10 @@ function ShadowDomPluginContainer({
   useEffect(() => {
     navigateRef.current = navigate
   }, [navigate])
+
+  useEffect(() => {
+    onPluginMutatedRef.current = onPluginMutated
+  }, [onPluginMutated])
 
   useEffect(() => {
     const hostEl = hostRef.current
@@ -225,6 +236,7 @@ function ShadowDomPluginContainer({
       trustLevel,
       portalRoot,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
+      onMutated: () => onPluginMutatedRef.current?.(),
     })
 
     const unsubHostTheme = managed.ctx.onThemeChange(nextTheme => {
@@ -313,19 +325,26 @@ function CommunityIframeMount({
   pluginId,
   iframeSrc,
   navigate,
+  onPluginMutated,
 }: {
   pluginId: string
   iframeSrc: string
   navigate?: (to: string) => void
+  onPluginMutated?: () => void
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const navigateRef = useRef(navigate)
+  const onPluginMutatedRef = useRef(onPluginMutated)
   const hasNavigate = Boolean(navigate)
   const [height, setHeight] = useState(420)
 
   useEffect(() => {
     navigateRef.current = navigate
   }, [navigate])
+
+  useEffect(() => {
+    onPluginMutatedRef.current = onPluginMutated
+  }, [onPluginMutated])
   const [reloadNonce, setReloadNonce] = useState(0)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [loadTimedOut, setLoadTimedOut] = useState(false)
@@ -353,6 +372,7 @@ function CommunityIframeMount({
       trustLevel: 'community',
       portalRoot: null,
       navigate: hasNavigate ? to => navigateRef.current?.(to) : undefined,
+      onMutated: () => onPluginMutatedRef.current?.(),
     })
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
@@ -503,7 +523,40 @@ function EsmPluginMountInner({
   fallback,
   moduleLoader,
   navigate,
+  onPluginMutated,
 }: EsmPluginMountProps & { navigate?: (to: string) => void }) {
+  const queryClient = useContext(QueryClientContext)
+  const onPluginMutatedRef = useRef(onPluginMutated)
+  const mutationTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    onPluginMutatedRef.current = onPluginMutated
+  }, [onPluginMutated])
+
+  useEffect(() => {
+    return () => {
+      if (mutationTimerRef.current !== null) {
+        window.clearTimeout(mutationTimerRef.current)
+        mutationTimerRef.current = null
+      }
+    }
+  }, [pluginId])
+
+  const notifyPluginMutated = useCallback(() => {
+    if (mutationTimerRef.current !== null) {
+      window.clearTimeout(mutationTimerRef.current)
+    }
+    mutationTimerRef.current = window.setTimeout(() => {
+      mutationTimerRef.current = null
+      onPluginMutatedRef.current?.()
+      if (queryClient) {
+        void queryClient.invalidateQueries({ queryKey: ['plugin', 'detail', pluginId] })
+        void queryClient.invalidateQueries({ queryKey: ['plugin', 'installed'] })
+        void queryClient.invalidateQueries({ queryKey: ['plugin', pluginId] })
+      }
+    }, 40)
+  }, [pluginId, queryClient])
+
   const effectiveTrust = resolveEffectiveTrustLevel(pluginId, trustLevel)
   const useSandboxIframe = effectiveTrust === 'community' || mountProtocol === 'iframe'
 
@@ -555,7 +608,14 @@ function EsmPluginMountInner({
   const [failed, setFailed] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
-  const sdk = effectiveTrust === 'official' ? initHostPluginSDK() : undefined
+  const baseSdk = effectiveTrust === 'official' ? initHostPluginSDK() : undefined
+  const sdk = useMemo(() => {
+    if (!baseSdk) return undefined
+    return {
+      ...baseSdk,
+      api: createScopedPluginSdkApi(baseSdk.api, notifyPluginMutated),
+    }
+  }, [baseSdk, notifyPluginMutated])
 
   useEffect(() => {
     if (useSandboxIframe || blockedUrl || !resolvedEsmUrl) {
@@ -621,7 +681,7 @@ function EsmPluginMountInner({
     if (!resolvedIframeUrl) {
       return <CommunityMissingHtmlEntryCard pluginId={pluginId} rawEntry={rawRequestedUrl || undefined} />
     }
-    return <CommunityIframeMount pluginId={pluginId} iframeSrc={resolvedIframeUrl} navigate={navigate} />
+    return <CommunityIframeMount pluginId={pluginId} iframeSrc={resolvedIframeUrl} navigate={navigate} onPluginMutated={notifyPluginMutated} />
   }
 
   if (loading) {
@@ -643,6 +703,7 @@ function EsmPluginMountInner({
           unmountFn={loadedMod.unmountFn}
           cssUrls={resolvedCssUrls}
           navigate={navigate}
+          onPluginMutated={notifyPluginMutated}
         />
       </PluginErrorBoundary>
     )
