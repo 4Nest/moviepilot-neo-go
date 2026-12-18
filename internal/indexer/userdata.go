@@ -65,6 +65,7 @@ type SiteUserData struct {
 	MessageUnread         int         `json:"message_unread"`
 	MessageUnreadContents [][]string  `json:"message_unread_contents,omitempty"` // 存量表契约 [[title, date, content], ...]
 	ErrMsg                string      `json:"err_msg,omitempty"`
+	AuthFailed            bool        `json:"auth_failed,omitempty"`
 	UpdatedAt             time.Time   `json:"updated_at"`
 }
 
@@ -281,12 +282,13 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 		msg := fmt.Sprintf("站点鉴权失效（HTTP %d）", resp.StatusCode)
 		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
-			Domain:    site.Def.Domain,
-			SiteName:  siteName,
-			Schema:    schema,
-			ErrMsg:    msg,
-			UpdatedAt: time.Now(),
-		}, fmt.Errorf("%s", msg)
+			Domain:     site.Def.Domain,
+			SiteName:   siteName,
+			Schema:     schema,
+			ErrMsg:     msg,
+			AuthFailed: true,
+			UpdatedAt:  time.Now(),
+		}, &HTTPStatusError{StatusCode: resp.StatusCode, Message: msg}
 	}
 	if resp.StatusCode >= 400 {
 		msg := fmt.Sprintf("站点返回异常状态码（HTTP %d）", resp.StatusCode)
@@ -297,28 +299,30 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			Schema:    schema,
 			ErrMsg:    msg,
 			UpdatedAt: time.Now(),
-		}, fmt.Errorf("%s", msg)
+		}, &HTTPStatusError{StatusCode: resp.StatusCode, Message: msg}
 	}
 	if resp.Request != nil && IsLoginRedirectURL(resp.Request.URL) {
 		msg := "站点返回登录页，Cookie 可能已失效"
 		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
-			Domain:    site.Def.Domain,
-			SiteName:  siteName,
-			Schema:    schema,
-			ErrMsg:    msg,
-			UpdatedAt: time.Now(),
+			Domain:     site.Def.Domain,
+			SiteName:   siteName,
+			Schema:     schema,
+			ErrMsg:     msg,
+			AuthFailed: true,
+			UpdatedAt:  time.Now(),
 		}, fmt.Errorf("%s", msg)
 	}
 	if looksLikeLoginRedirect(string(body)) {
 		msg := "站点返回登录页，Cookie 可能已失效"
 		logFail(resp.StatusCode, msg, nil)
 		return &SiteUserData{
-			Domain:    site.Def.Domain,
-			SiteName:  siteName,
-			Schema:    schema,
-			ErrMsg:    msg,
-			UpdatedAt: time.Now(),
+			Domain:     site.Def.Domain,
+			SiteName:   siteName,
+			Schema:     schema,
+			ErrMsg:     msg,
+			AuthFailed: true,
+			UpdatedAt:  time.Now(),
 		}, fmt.Errorf("%s", msg)
 	}
 	ud, perr := e.ParsePayload(schema, body, site)
@@ -333,11 +337,12 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			msg := "站点返回登录页，Cookie 可能已失效"
 			logFail(resp.StatusCode, msg, nil)
 			return &SiteUserData{
-				Domain:    site.Def.Domain,
-				SiteName:  siteName,
-				Schema:    schema,
-				ErrMsg:    msg,
-				UpdatedAt: time.Now(),
+				Domain:     site.Def.Domain,
+				SiteName:   siteName,
+				Schema:     schema,
+				ErrMsg:     msg,
+				AuthFailed: true,
+				UpdatedAt:  time.Now(),
 			}, fmt.Errorf("%s", msg)
 		}
 		if fbUD != nil {

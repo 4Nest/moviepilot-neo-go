@@ -1438,7 +1438,8 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			ud, uerr := c.userdata.FetchAndParseWithClient(ctx, cli, site)
 			if uerr != nil {
 				if c.sentinel != nil {
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")
+					authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
+					c.sentinel.RecordFailure(ctx, site.Def.Domain, redactErrorQueryParams(uerr.Error()), authFailed)
 				}
 				if c.logger != nil && !c.userdata.HasLogger() {
 					c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", label),
@@ -1531,7 +1532,8 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	ud, uerr := c.userdata.FetchAndParseWithClient(ctx, c.selectSiteClient(matched, proxyCli), matched)
 	if uerr != nil {
 		if c.sentinel != nil {
-			c.sentinel.RecordFailure(ctx, matched.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")
+			authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
+			c.sentinel.RecordFailure(ctx, matched.Def.Domain, redactErrorQueryParams(uerr.Error()), authFailed)
 		}
 		if c.logger != nil && !c.userdata.HasLogger() {
 			c.logger.WarnContext(ctx, fmt.Sprintf("刷新站点[%s]用户数据失败", siteLabel),
@@ -1644,9 +1646,8 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
 				if c.sentinel != nil && ctx.Err() == nil {
-					lowErr := strings.ToLower(ferr.Error())
-					authFailed := strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403")
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, ferr.Error(), authFailed)
+					authFailed := indexer.IsAuthFailedError(ferr)
+					c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
 				}
 				if c.logger != nil {
 					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取失败：%s", siteLabel, safeErr),
@@ -1871,7 +1872,7 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 				// 避免将 Cloudflare 质询 403 或无凭据公开站 WAF 403 误判为私有站 Cookie 失效
 				isCFChallenge := strings.Contains(lowErr, "cloudflare") || strings.Contains(lowErr, "质询") || strings.Contains(lowErr, "challenge")
 				if !authFailed && (!isPublic || hasCreds) && !isCFChallenge &&
-					(strings.Contains(lowErr, "未登录") || strings.Contains(lowErr, "401") || strings.Contains(lowErr, "403") || strings.Contains(lowErr, "鉴权")) {
+					indexer.IsAuthFailedError(serr) {
 					authFailed = true
 				}
 				safeErr := redactErrorQueryParams(serr.Error())
