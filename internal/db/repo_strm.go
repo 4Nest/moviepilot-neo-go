@@ -226,6 +226,19 @@ const upsertStrmRecordSQL = `
 		cloud_uploaded = excluded.cloud_uploaded,
 		mediainfo_status = excluded.mediainfo_status,
 		updated_at = excluded.updated_at
+	WHERE strm_record.media_rel_path IS DISTINCT FROM excluded.media_rel_path
+	   OR strm_record.storage_slug IS DISTINCT FROM excluded.storage_slug
+	   OR strm_record.remote_file_id IS DISTINCT FROM excluded.remote_file_id
+	   OR strm_record.pick_code IS DISTINCT FROM excluded.pick_code
+	   OR strm_record.share_code IS DISTINCT FROM excluded.share_code
+	   OR strm_record.share_receive_code IS DISTINCT FROM excluded.share_receive_code
+	   OR strm_record.cloud_path IS DISTINCT FROM excluded.cloud_path
+	   OR strm_record.file_size IS DISTINCT FROM excluded.file_size
+	   OR strm_record.sha1 IS DISTINCT FROM excluded.sha1
+	   OR strm_record.source IS DISTINCT FROM excluded.source
+	   OR strm_record.transfer_id IS DISTINCT FROM COALESCE(excluded.transfer_id, strm_record.transfer_id)
+	   OR strm_record.cloud_uploaded IS DISTINCT FROM excluded.cloud_uploaded
+	   OR strm_record.mediainfo_status IS DISTINCT FROM excluded.mediainfo_status
 `
 
 // UpsertStrmRecord 写入或更新 strm_record（强断言 cloud_path 严禁写入 HTTP/HTTPS URL）。
@@ -474,6 +487,17 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 			probe_status = excluded.probe_status,
 			last_error = excluded.last_error,
 			updated_at = excluded.updated_at
+		WHERE strm_mediainfo_cache.media_rel_path IS DISTINCT FROM excluded.media_rel_path
+		   OR strm_mediainfo_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		   OR strm_mediainfo_cache.file_size IS DISTINCT FROM excluded.file_size
+		   OR strm_mediainfo_cache.container IS DISTINCT FROM excluded.container
+		   OR strm_mediainfo_cache.runtime_ticks IS DISTINCT FROM excluded.runtime_ticks
+		   OR strm_mediainfo_cache.video_range IS DISTINCT FROM excluded.video_range
+		   OR strm_mediainfo_cache.dv_profile IS DISTINCT FROM excluded.dv_profile
+		   OR strm_mediainfo_cache.media_streams_zst IS DISTINCT FROM excluded.media_streams_zst
+		   OR strm_mediainfo_cache.probed_source IS DISTINCT FROM excluded.probed_source
+		   OR strm_mediainfo_cache.probe_status IS DISTINCT FROM excluded.probe_status
+		   OR strm_mediainfo_cache.last_error IS DISTINCT FROM excluded.last_error
 	`
 	_, err = d.Exec(ctx, q,
 		info.StorageSlug, info.MediaKey, info.MediaRelPath, info.PickCode, info.FileSize,
@@ -511,6 +535,13 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 			probe_status = 'pending',
 			updated_at = excluded.updated_at
 		WHERE strm_mediainfo_cache.probe_status != 'ready'
+		  AND (
+		      strm_mediainfo_cache.probe_status IS DISTINCT FROM 'pending'
+		      OR strm_mediainfo_cache.media_rel_path IS DISTINCT FROM excluded.media_rel_path
+		      OR strm_mediainfo_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		      OR strm_mediainfo_cache.file_size IS DISTINCT FROM excluded.file_size
+		      OR strm_mediainfo_cache.probed_source IS DISTINCT FROM excluded.probed_source
+		  )
 	`
 	const qSyncStatus = `UPDATE strm_record SET mediainfo_status = 'pending' WHERE storage_slug = ? AND media_rel_path = ? AND (? = '' OR pick_code = '' OR pick_code = ?) AND mediainfo_status != 'ready' AND mediainfo_status != 'pending'`
 	now := time.Now().UTC()

@@ -2127,7 +2127,13 @@ func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord)
 		 VALUES (?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
 		 parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
-		 sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at`,
+		 sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at
+		 WHERE cloud_file_cache.parent_cid IS DISTINCT FROM excluded.parent_cid
+		    OR cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		    OR cloud_file_cache.cloud_path IS DISTINCT FROM excluded.cloud_path
+		    OR cloud_file_cache.sha1 IS DISTINCT FROM excluded.sha1
+		    OR cloud_file_cache.file_size IS DISTINCT FROM excluded.file_size
+		    OR cloud_file_cache.is_dir IS DISTINCT FROM excluded.is_dir`,
 		rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode, rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, now,
 	)
 	return err
@@ -2143,7 +2149,13 @@ func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCach
 		VALUES (?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
 		parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
-		sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at`
+		sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at
+		WHERE cloud_file_cache.parent_cid IS DISTINCT FROM excluded.parent_cid
+		   OR cloud_file_cache.pick_code IS DISTINCT FROM excluded.pick_code
+		   OR cloud_file_cache.cloud_path IS DISTINCT FROM excluded.cloud_path
+		   OR cloud_file_cache.sha1 IS DISTINCT FROM excluded.sha1
+		   OR cloud_file_cache.file_size IS DISTINCT FROM excluded.file_size
+		   OR cloud_file_cache.is_dir IS DISTINCT FROM excluded.is_dir`
 	now := time.Now().UTC()
 	for start := 0; start < len(recs); start += chunkSize {
 		end := start + chunkSize
