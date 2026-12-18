@@ -772,9 +772,10 @@ type SiteFetchRequest struct {
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
-// SiteFetchResponse 返回站点代发响应（已剥离 Set-Cookie 等敏感响应头）。
+// SiteFetchResponse 返回站点代发响应（已剥离 Set-Cookie 等敏感响应头；FinalURL 仅含脱敏后的 scheme://host/path）。
 type SiteFetchResponse struct {
 	StatusCode  int               `json:"status_code"`
+	FinalURL    string            `json:"final_url,omitempty"`
 	ContentType string            `json:"content_type,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	Body        string            `json:"body"`

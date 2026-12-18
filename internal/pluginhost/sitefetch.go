@@ -151,8 +151,18 @@ func executeSiteFetch(ctx context.Context, provider SiteProfileProvider, req plu
 		}
 	}
 
+	finalURL := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		u := *resp.Request.URL
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		finalURL = u.String()
+	}
+
 	return &pluginsdk.SiteFetchResponse{
 		StatusCode:  resp.StatusCode,
+		FinalURL:    finalURL,
 		ContentType: resp.Header.Get("Content-Type"),
 		Headers:     outHeaders,
 		Body:        string(raw),
