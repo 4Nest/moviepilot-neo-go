@@ -9,11 +9,17 @@
 ### 1.1 分支策略（轻量 GitHub Flow + 多 Agent 协同）
 - **`main` 是唯一受保护主干（SSOT）**，始终保持可构建、可测试、可部署状态（禁止删分支、禁止强推）。
 - **协作者与自动化 PR 代理（如 Orca Bot）**：统一在独立特性分支开发并通过 PR 合入 `main`（CI 自动校验 `Web & Plugin UI Gates` 与 `Go & Corpus Quality Gates`）；推荐优先使用 **Squash and merge** 保持 `main` 历史线性干净，合并后自动删除远端分支。
-- **Orca Bot / 并发 AI Agent 隔离铁律**：
-  1. **工作区隔离**：自动化代理必须在独立 `git worktree` 或独立克隆目录中基于最新 `origin/main` 建分支，**严禁在开发者主工作目录直接 `git checkout` 切分支**，防止污染未提交修改；
-  2. **一 Issue 一 PR**：同一 Issue 调整思路或重做时，先关闭旧 PR 再开新 PR，禁止并存多个重复 PR；
-  3. **用完即清**：PR 合并或关闭后及时移除临时 worktree 并清理本地已合并分支，保持主仓分支表干净；
-  4. **职责边界**：自动化代理只负责修 Issue / 提 PR / 跑测试 / 按指令合并，**严禁擅自改版本号、打 `v*` Tag、建 Release 或触发正式镜像构建**。
+- **Orca Bot / 并发 AI Agent 隔离铁律与 4-Bot 协同流水线**：
+  1. **单总控防冲突分工**：
+     - `neo-go-reviewer`（唯一 GitHub 事件总控）：Issue 准入审批 → 隔离修复提 PR → 静态审查/脱敏/供应链审计 → 并行派发门禁与 QA 复测 → 五项全绿自动合并并清分支；
+     - `neo-go-gatekeeper`（只读代码门禁）：执行五层架构、`go vet`、`pkg/pluginsdk`、`-race`、语料门禁、前端构建与 `DESIGN.md` 校验；
+     - `neo-go-qa-verifier`（只读 Issue 实盘复测官）：对照关联 Issue 全文与评论拆解验收清单，在隔离临时 worktree 中执行真实场景/API/边界/UI 双主题复测并输出 `PASS` / `PARTIAL` / `FAIL`（详见 `docs/qa/ISSUE_QA_VERIFICATION.md`）；若为 `FAIL` 则硬阻塞合并并打回自动返修；
+     - `neo-go-bug-finder`（按需缺陷前置复现与根因定位）；
+     - 除 `neo-go-reviewer` 外，其余 Bot 不单独绑定 GitHub 事件，彻底消除多 Bot 抢跑与重复评论冲突。
+  2. **工作区隔离**：自动化修复与复测代理必须在独立 `git worktree` 或独立克隆目录中执行，**严禁在开发者主工作目录直接 `git checkout` 切分支**，防止污染未提交修改；
+  3. **一 Issue 一 PR**：同一 Issue 调整思路或重做时，先关闭旧 PR 再开新 PR，禁止并存多个重复 PR；
+  4. **用完即清**：PR 合并、关闭或复测完成后及时移除临时 worktree 并清理本地已合并分支，保持主仓分支表干净；
+  5. **职责边界**：自动化代理只负责修 Issue / 提 PR / 跑测试 / 复测验收 / 按指令合并，**严禁擅自改版本号、打 `v*` Tag、建 Release、触发正式镜像构建或操作生产 Unraid 容器**。
 - **仓库管理员本地主仓（含协同主 Agent）**：主目录常驻 `main`；每次改代码、跑测试、热推 Unraid 或推送前先 `git fetch origin --prune` 自动同步 `origin/main`（干净用 `--ff-only`，有本地改动用 `--rebase --autostash`），推送遇并发提交自动 `rebase` 后重推。
 
 ### 1.2 分支与提交命名
@@ -47,9 +53,9 @@
 | `cmd/mp-neo/`、`cmd/mp-corpus/` | 二进制入口、装配与语料压测 CLI，不堆积核心业务算法 |
 | `internal/` | 后端核心代码，**严格遵守五层单向 DAG**（见第 3 节） |
 | `pkg/pluginsdk/` | 对外公开的独立插件 Go SDK 子模块（含 `conformance` 一致性套件），**零依赖 `internal/*`** |
-| `plugins/<id>/` | 官方内置独立插件（各自独立 `manifest.yaml`、Go 源码与 `ui/`），**零依赖 `internal/*`** |
+| `plugins/` | 兼容镜像目录（仅保留 `registry.json(.sig)`；官方插件源码与四架构分发已迁至独立仓 `4Nest/moviepilot-neo-go-plugins`） |
 | `web/` | 主站 React 19 + Vite 6 + Tailwind v4 前端（遵循根目录 `DESIGN.md`） |
-| `docs/` | 架构/接口/SDK 规范与 Wiki（`docs/bugs/` 仅限本地排障记录，不纳入正式功能 PR） |
+| `docs/` | 架构/接口/SDK/QA 复测规范（`docs/qa/ISSUE_QA_VERIFICATION.md`）与 Wiki（`docs/bugs/` 仅限本地排障记录，不纳入正式功能 PR） |
 | `scripts/`、`testdata/` | 发布脚本与脱敏测试语料/夹具 |
 
 ### 2.2 严禁提交到 Git 的内容
