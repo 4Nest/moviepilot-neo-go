@@ -126,13 +126,26 @@ func TestFetchUnreadMessagesAndDetail_NexusPHPAndSSRFGuard(t *testing.T) {
 }
 
 func TestFetchUnreadMessages_MTeamJSONAndAuthFail(t *testing.T) {
-	var authFailMode bool
+	var mode string // "", "msg_denied_profile_ok", "all_auth_fail"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if authFailMode {
-			w.WriteHeader(http.StatusUnauthorized)
+		switch r.URL.Path {
+		case "/api/member/profile":
+			if mode == "all_auth_fail" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "0", "data": map[string]any{"id": "1"}})
 			return
-		}
-		if r.URL.Path != "/api/msg/search" {
+		case "/api/msg/search":
+			if mode == "msg_denied_profile_ok" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "data": nil, "message": "Access Denied"})
+				return
+			}
+			if mode == "all_auth_fail" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -186,10 +199,33 @@ func TestFetchUnreadMessages_MTeamJSONAndAuthFail(t *testing.T) {
 		t.Fatalf("M-Team 正文提取异常: %q", res.Messages[0].Content)
 	}
 
-	authFailMode = true
+	// API Key 有效但无 /msg/search 权限：应标 Unsupported，绝不触发 AuthFailed 误熔断
+	mode = "msg_denied_profile_ok"
+	resDenied, errDenied := eng.FetchUnreadMessages(context.Background(), srv.Client(), site)
+	if errDenied != nil || resDenied == nil || !resDenied.Unsupported || resDenied.AuthFailed {
+		t.Fatalf("M-Team API Key 正常但无站内信权限应跳过而非报 AuthFailed: res=%+v err=%v", resDenied, errDenied)
+	}
+
+	// profile 与 msg 均返回 401：真正凭据失效
+	mode = "all_auth_fail"
 	res2, err2 := eng.FetchUnreadMessages(context.Background(), srv.Client(), site)
 	if err2 == nil || res2 == nil || !res2.AuthFailed {
 		t.Fatalf("HTTP 401 应返回 AuthFailed=true，实际 res=%+v err=%v", res2, err2)
+	}
+}
+
+func TestUserDataParser_InboxTotalVsUnreadCount(t *testing.T) {
+	eng := NewUserDataEngine(nil)
+	zeroHTML := `<div id="info_block"><a href="messages.php"><img class="inbox" alt="inbox" title="收件箱 (无新短讯)" /></a> 41 (0 新)</div>`
+	ud0, err := eng.ParsePayload("NexusPhp", []byte(zeroHTML), nil)
+	if err != nil || ud0.MessageUnread != 0 {
+		t.Fatalf("41 (0 新) 不应将总短讯 41 误判为未读，实际 %d err=%v", ud0.MessageUnread, err)
+	}
+
+	threeHTML := `<div id="info_block"><a href="messages.php"><img class="inbox" alt="inbox" title="收件箱 (有新短讯)" /></a> 41 (3 新)</div>`
+	ud3, err := eng.ParsePayload("NexusPhp", []byte(threeHTML), nil)
+	if err != nil || ud3.MessageUnread != 3 {
+		t.Fatalf("41 (3 新) 应精准解析为 3 条未读，实际 %d err=%v", ud3.MessageUnread, err)
 	}
 }
 

@@ -69,14 +69,22 @@ func newAuthenticatedTestSiteAuth(t *testing.T, reg *indexer.BundleRegistry) *in
 			return indexer.DiagOK, "ok"
 		},
 	})
-	var firstKey string
-	for k := range mgr.GetAuthSites() {
+	var (
+		firstKey  string
+		firstSpec indexer.AuthSiteSpec
+	)
+	for k, spec := range mgr.GetAuthSites() {
 		firstKey = k
+		firstSpec = spec
 		break
+	}
+	params := make(map[string]string, len(firstSpec.Params))
+	for pk := range firstSpec.Params {
+		params[pk] = "demo-val"
 	}
 	res := mgr.Authenticate(context.Background(), indexer.UserSiteAuthParams{
 		Site:   firstKey,
-		Params: map[string]string{"uid": "1", "passkey": "demo"},
+		Params: params,
 	})
 	if !res.Success || res.AuthLevel < 2 {
 		t.Fatalf("测试站点认证解锁失败: %+v", res)

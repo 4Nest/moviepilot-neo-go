@@ -56,6 +56,8 @@ type SiteMessageFetchResult struct {
 	Messages    []SiteMessage `json:"messages"`
 	TotalUnread int           `json:"total_unread"`
 	AuthFailed  bool          `json:"auth_failed,omitempty"`
+	Unsupported bool          `json:"unsupported,omitempty"`
+	SkipReason  string        `json:"skip_reason,omitempty"`
 	InboxURL    string        `json:"inbox_url,omitempty"`
 }
 
@@ -255,7 +257,21 @@ func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http
 			return nil, rerr
 		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			if e.verifyMTeamAPIKeyHealthy(ctx, cli, site, apiBase, apiKey) {
+				return &SiteMessageFetchResult{
+					Unsupported: true,
+					SkipReason:  "M-Team API Key 无站内信接口权限，已跳过",
+					InboxURL:    inboxURL,
+				}, nil
+			}
 			return &SiteMessageFetchResult{AuthFailed: true, InboxURL: inboxURL}, fmt.Errorf("M-Team 鉴权失效（HTTP %d）", resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return &SiteMessageFetchResult{
+				Unsupported: true,
+				SkipReason:  "站点未开放站内信接口",
+				InboxURL:    inboxURL,
+			}, nil
 		}
 		if resp.StatusCode >= 400 {
 			lastErr = fmt.Errorf("M-Team 站内信接口返回 HTTP %d", resp.StatusCode)
@@ -268,6 +284,15 @@ func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http
 		}
 		if code != "" && code != "0" {
 			if code == "401" || code == "403" {
+				// M-Team 开放 API Key 默认仅授权种子与个人资料接口，调用 /msg/search 会返回 code=401 Access Denied；
+				// 交叉探测 /member/profile 确认 API Key 有效时视为接口不支持而非凭据失效，严防误熔断！
+				if e.verifyMTeamAPIKeyHealthy(ctx, cli, site, apiBase, apiKey) {
+					return &SiteMessageFetchResult{
+						Unsupported: true,
+						SkipReason:  "M-Team API Key 无站内信接口权限，已跳过",
+						InboxURL:    inboxURL,
+					}, nil
+				}
 				return &SiteMessageFetchResult{AuthFailed: true, InboxURL: inboxURL}, fmt.Errorf("M-Team 返回鉴权错误码 %s", code)
 			}
 			lastErr = fmt.Errorf("M-Team 返回业务码 %s", code)
@@ -283,6 +308,35 @@ func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http
 		return nil, lastErr
 	}
 	return &SiteMessageFetchResult{InboxURL: inboxURL}, nil
+}
+
+// verifyMTeamAPIKeyHealthy 通过 /member/profile 交叉验证 M-Team API Key 是否仍然有效，
+// 用于区分「开放 API Key 不支持 /msg/search」与「API Key 真失效」，避免误熔断。
+func (e *UserDataEngine) verifyMTeamAPIKeyHealthy(ctx context.Context, cli *http.Client, site *ResolvedSite, apiBase, apiKey string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/member/profile", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"))
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if rerr != nil {
+		return false
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return false
+	}
+	return jsonStr(root, "code") == "0"
 }
 
 // ParseMTeamMessagesJSON 解析 M-Team /api/msg/search 返回 JSON 并仅筛选未读消息。
@@ -646,8 +700,15 @@ func (e *UserDataEngine) fetchNexusPHPUnreadMessages(ctx context.Context, cli *h
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return &SiteMessageFetchResult{AuthFailed: true, InboxURL: inboxURL}, fmt.Errorf("站点鉴权失效（HTTP %d）", resp.StatusCode)
 		}
-		if resp.StatusCode == http.StatusNotFound && idx == 0 {
-			continue
+		if resp.StatusCode == http.StatusNotFound {
+			if idx == 0 {
+				continue
+			}
+			return &SiteMessageFetchResult{
+				Unsupported: true,
+				SkipReason:  "站点未提供标准 messages.php 站内信页",
+				InboxURL:    inboxURL,
+			}, nil
 		}
 		if resp.StatusCode >= 400 {
 			lastErr = fmt.Errorf("站点站内信页面返回 HTTP %d", resp.StatusCode)

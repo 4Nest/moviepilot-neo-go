@@ -587,6 +587,8 @@ var (
 	reSeedingText  = regexp.MustCompile(`(?i)(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种中|做種中|做种|做種|Torrents\s*seeding|Seeding|Active\s*Seed)\]?\s*[:：]?\s*([\d,]+)`)
 	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadText        = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
+	reUnreadInboxNew    = regexp.MustCompile(`(?i)(?:inbox|收件箱)[^()\r\n]{0,40}\(\s*([\d,]+)\s*(?:新|new|未读|未讀)`)
+	reUnreadNoNew       = regexp.MustCompile(`(?i)(?:无新短讯|無新短訊|no\s+new\s+messages?)`)
 	reUnreadInbox       = regexp.MustCompile(`(?i)\binbox\s*[:：]?\s*([\d,]+)`)
 	reTTGArrowSeeding   = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowup\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
 	reTTGArrowLeeching  = regexp.MustCompile(`(?i)<img\b[^>]*src=["']?/pic/arrowdown\.gif["']?[^>]*>(?:(?:\s|&nbsp;|<[^>]+>)*?)([\d,]+)`)
@@ -849,7 +851,11 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 	if m := findMetric(reUnreadText); len(m) > 1 {
 		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 	} else if userbarPlain != "" {
-		if m := reUnreadInbox.FindStringSubmatch(userbarPlain); len(m) > 1 {
+		if m := reUnreadInboxNew.FindStringSubmatch(userbarPlain); len(m) > 1 {
+			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+		} else if reUnreadNoNew.MatchString(userbarPlain) {
+			out.MessageUnread = 0
+		} else if m := reUnreadInbox.FindStringSubmatch(userbarPlain); len(m) > 1 {
 			out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 		}
 	}

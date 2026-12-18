@@ -258,6 +258,18 @@ func (c *SiteChain) CheckUnreadMessages(ctx context.Context, targetDomainOrID st
 				c.sentinel.RecordSuccess(domainKey)
 			}
 
+			if fetchRes != nil && fetchRes.Unsupported {
+				mu.Lock()
+				report.SkippedSites++
+				report.Details = append(report.Details, SiteMessageSiteResult{
+					Domain:        domainKey,
+					SiteName:      label,
+					SkippedReason: firstNonEmptyStr(fetchRes.SkipReason, "站点不支持站内信巡检"),
+				})
+				mu.Unlock()
+				return
+			}
+
 			msgs := fetchRes.Messages
 			// 在锁内快照该站点去重基线，判定待推清单与静默归档基线
 			mu.Lock()
