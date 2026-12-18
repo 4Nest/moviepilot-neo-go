@@ -7,31 +7,31 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-func TestAudiencesRSSAndTorznabTMDBExtraction(t *testing.T) {
+func TestRSSAndTorznabTMDBExtraction(t *testing.T) {
 	xmlDoc := `<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
   <channel>
-    <title>Audiences Torrents</title>
+    <title>TestSiteA Torrents</title>
     <item>
       <title><![CDATA[[电影]The Human Centipede 2 2011 1080p Blu-ray AVC-BLoz[人体蜈蚣2 | 类型：恐怖][43.26 GB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=760959</link>
+      <link>https://tracker-a.example/details.php?id=760959</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/movie/74997">TMDB</a> · <a href="https://movie.douban.com/subject/4099277/">豆瓣</a></p>]]></description>
       <category>电影</category>
-      <enclosure url="https://audiences.me/download.php?id=760959" length="46448001484" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=760959" length="46448001484" type="application/x-bittorrent" />
     </item>
     <item>
       <title><![CDATA[[剧集]Show Without Subtitle S01E05 2026 1080p WEB-DL H265-ADWeb[1.20 GB][官方]]]></title>
-      <link>https://audiences.me/details.php?id=760960</link>
+      <link>https://tracker-a.example/details.php?id=760960</link>
       <description><![CDATA[<p><a href="https://www.themoviedb.org/tv/296785">TMDB</a> · <a href="https://movie.douban.com/subject/37862630/">豆瓣</a> · <a href="https://www.imdb.com/title/tt31234567/">IMDb</a></p>]]></description>
       <category>剧集</category>
-      <enclosure url="https://audiences.me/download.php?id=760960" length="1288490188" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=760960" length="1288490188" type="application/x-bittorrent" />
     </item>
     <item>
       <title><![CDATA[[剧集]Little Busters S02 2013 1080p BluRay x264-ADE[19.36 GB][官方 | 动画]]]></title>
-      <link>https://audiences.me/details.php?id=760957</link>
+      <link>https://tracker-a.example/details.php?id=760957</link>
       <description><![CDATA[<p><a href="https://movie.douban.com/subject/23712033/">豆瓣</a></p>]]></description>
       <category>剧集</category>
-      <enclosure url="https://audiences.me/download.php?id=760957" length="20787866206" type="application/x-bittorrent" />
+      <enclosure url="https://tracker-a.example/download.php?id=760957" length="20787866206" type="application/x-bittorrent" />
     </item>
     <item>
       <title>Custom XML Tag Release 2026 2160p WEB-DL</title>
@@ -56,10 +56,10 @@ func TestAudiencesRSSAndTorznabTMDBExtraction(t *testing.T) {
 </rss>`
 
 	site := &ResolvedSite{
-		Def:     SiteDefinition{Name: "观众", Domain: "audiences.me"},
-		Runtime: RuntimeSiteConfig{ID: 1, Name: "观众", Domain: "audiences.me"},
+		Def:     SiteDefinition{Name: "TestSiteA", Domain: "tracker-a.example"},
+		Runtime: RuntimeSiteConfig{ID: 1, Name: "TestSiteA", Domain: "tracker-a.example"},
 	}
-	rssURL := "https://audiences.me/torrentrss.php?rows=50&icat=1&ismalldescr=1&isize=1&itags=1"
+	rssURL := "https://tracker-a.example/torrentrss.php?rows=50&icat=1&ismalldescr=1&isize=1&itags=1"
 	items, err := ParseRSSStreamWithURL(strings.NewReader(xmlDoc), site, rssURL)
 	if err != nil {
 		t.Fatalf("ParseRSSStreamWithURL 失败: %v", err)
@@ -108,19 +108,19 @@ func TestAudiencesRSSAndTorznabTMDBExtraction(t *testing.T) {
 	}
 }
 
-func TestAudiencesHTMLSpiderTMDBExtraction(t *testing.T) {
+func TestHTMLSpiderTMDBExtraction(t *testing.T) {
 	reg, err := NewBundleRegistry(t.TempDir())
 	if err != nil {
 		t.Fatalf("加载站点包失败: %v", err)
 	}
-	rs, ok := reg.ResolveSite("audiences.me", 2, &RuntimeSiteConfig{
+	rs, ok := reg.ResolveSite("tracker-a.example", 2, &RuntimeSiteConfig{
 		ID:     3,
-		Name:   "观众",
-		Domain: "audiences.me",
-		URL:    "https://audiences.me/",
+		Name:   "TestSiteA",
+		Domain: "tracker-a.example",
+		URL:    "https://tracker-a.example/",
 	})
 	if !ok {
-		t.Fatal("无法解析 audiences.me")
+		t.Fatal("无法解析 tracker-a.example")
 	}
 
 	htmlDoc := `<html><body><table class="torrents"><tbody>
