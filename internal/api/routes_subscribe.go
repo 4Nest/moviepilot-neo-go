@@ -74,6 +74,63 @@ type compactSubscribeLister interface {
 	ListAllSubscribesCompactDecisions(ctx context.Context) ([]*chain.SubscribeRecord, error)
 }
 
+type liteSubscribeSingleReader interface {
+	GetSubscribeLite(ctx context.Context, id int64) (*chain.SubscribeRecord, error)
+}
+
+type liteSubscribeBatchReader interface {
+	GetSubscribesLiteByIDs(ctx context.Context, ids []int64) (map[int64]*chain.SubscribeRecord, error)
+}
+
+type subscribeWithoutDecisionSaver interface {
+	SaveSubscribeWithoutDecision(ctx context.Context, sub *chain.SubscribeRecord) error
+}
+
+func (s *Server) getSubscribeLite(ctx context.Context, id int64) (*chain.SubscribeRecord, error) {
+	if s.deps.SubscribeRepo == nil {
+		return nil, nil
+	}
+	if lr, ok := any(s.deps.SubscribeRepo).(liteSubscribeSingleReader); ok {
+		return lr.GetSubscribeLite(ctx, id)
+	}
+	return s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+}
+
+func (s *Server) getSubscribesLiteByIDs(ctx context.Context, ids []int64) (map[int64]*chain.SubscribeRecord, error) {
+	out := make(map[int64]*chain.SubscribeRecord, len(ids))
+	if s.deps.SubscribeRepo == nil || len(ids) == 0 {
+		return out, nil
+	}
+	if br, ok := any(s.deps.SubscribeRepo).(liteSubscribeBatchReader); ok {
+		return br.GetSubscribesLiteByIDs(ctx, ids)
+	}
+	for _, id := range ids {
+		if sub, err := s.getSubscribeLite(ctx, id); err == nil && sub != nil {
+			out[id] = sub
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) saveSubscribeWithoutDecision(ctx context.Context, sub *chain.SubscribeRecord) error {
+	if s.deps.SubscribeRepo == nil {
+		return nil
+	}
+	if sw, ok := any(s.deps.SubscribeRepo).(subscribeWithoutDecisionSaver); ok {
+		return sw.SaveSubscribeWithoutDecision(ctx, sub)
+	}
+	return s.deps.SubscribeRepo.SaveSubscribe(ctx, sub)
+}
+
+func (s *Server) attachCompactDecision(ctx context.Context, sub *chain.SubscribeRecord) {
+	if s == nil || sub == nil || sub.ID <= 0 || sub.DecisionSummary != nil || s.deps.SubscribeRepo == nil {
+		return
+	}
+	if h, err := s.deps.SubscribeRepo.GetSubscribeCompactDecision(ctx, sub.ID); err == nil && h != nil {
+		sub.DecisionSummary = h
+	}
+}
+
 func (s *Server) listAllUnarchivedSubscribes(ctx context.Context) ([]*chain.SubscribeRecord, error) {
 	if s.deps.SubscribeRepo == nil {
 		return nil, nil
@@ -237,7 +294,7 @@ func (s *Server) readRssSiteIDs(ctx context.Context) ([]int64, bool) {
 		return nil, true
 	}
 	if s.deps.SiteChain != nil {
-		if resolved, rerr := s.deps.SiteChain.ResolveActiveSites(ctx, ids); rerr == nil && len(resolved) > 0 {
+		if s.deps.SiteChain.HasAnyActiveSite(ctx, ids) {
 			return ids, true
 		}
 		return nil, true
@@ -1300,7 +1357,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		defer unlock()
 	}
-	existing, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), rec.ID)
+	existing, err := s.getSubscribeLite(r.Context(), rec.ID)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询存量订阅失败")
 		return
@@ -1712,7 +1769,7 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, false)
 	}
 
-	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), &merged); err != nil {
+	if err := s.saveSubscribeWithoutDecision(r.Context(), &merged); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "更新订阅配置失败",
 				"sub_id", merged.ID,
@@ -1741,9 +1798,10 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 
 	// 从数据库重新读取已持久化的订阅记录构造响应，杜绝未落库字段回显造成 PUT 与 GET 不一致
 	outRec := &merged
-	if persisted, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), merged.ID); gerr == nil && persisted != nil {
+	if persisted, gerr := s.getSubscribeLite(r.Context(), merged.ID); gerr == nil && persisted != nil {
 		outRec = persisted
 	}
+	s.attachCompactDecision(r.Context(), outRec)
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{outRec})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: outRec})
 }
@@ -1758,7 +1816,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	var subName string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
-		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+		sub, gerr := s.getSubscribeLite(ctx, id)
 		if gerr != nil {
 			writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
 			return
@@ -1794,6 +1852,9 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeDetailError(w, http.StatusNotFound, "订阅不存在")
 		return
+	}
+	if s.deps.SubscribeRepo != nil {
+		s.deps.SubscribeRepo.InvalidateCompactDecisionCache(id)
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
@@ -1841,7 +1902,7 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 	var subName, prevState string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
-		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(ctx, id)
+		sub, gerr := s.getSubscribeLite(ctx, id)
 		if gerr != nil {
 			writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
 			return
@@ -1963,6 +2024,14 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 }
 
 const subscribeCalendarCacheTTL = 5 * time.Minute
+
+// InvalidateSubscribeCalendarCache 供外部事件监听（如 EventSubscribeComplete 自动归档）主动失效剧集播出日历缓存。
+func (s *Server) InvalidateSubscribeCalendarCache() int {
+	if s == nil {
+		return 0
+	}
+	return s.invalidateSubscribeCalendarCache()
+}
 
 func (s *Server) invalidateSubscribeCalendarCache() int {
 	s.subCalMu.Lock()
@@ -2177,12 +2246,20 @@ func (s *Server) handleSubscribeForceSearch(w http.ResponseWriter, r *http.Reque
 func (s *Server) buildAsyncSubscribeSearchCallback(sub *chain.SubscribeRecord, trigger, actor string) func(int64, *chain.DecisionRoundSummary, error) {
 	subName := ""
 	subSeason := 0
+	subType := domain.MediaTypeUnknown
+	subState := ""
 	if sub != nil {
 		subName = sub.Name
 		subSeason = sub.Season
+		subType = sub.Type
+		subState = sub.State
 	}
 	return func(subID int64, round *chain.DecisionRoundSummary, err error) {
-		s.invalidateSubscribeCalendarCache()
+		// 仅在剧集/动漫订阅状态或进度发生变化（首轮切换、下载命中或自动归档）时失效播出日历缓存，避免空跑批搜反复击穿 5m 缓存
+		if err == nil && subType != domain.MediaTypeMovie &&
+			(round == nil || round.SelectedCount > 0 || subState == chain.SubscribeStateNew || strings.Contains(round.SkipReason, "归档")) {
+			s.invalidateSubscribeCalendarCache()
+		}
 		if s.deps.Logs == nil {
 			return
 		}
@@ -2225,7 +2302,7 @@ func (s *Server) handleSubscribeSearchWithTrigger(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅或订阅链不可用"})
 		return
 	}
-	sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+	sub, err := s.getSubscribeLite(r.Context(), id)
 	if err != nil || sub == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅不存在"})
 		return
@@ -2338,9 +2415,14 @@ func (s *Server) handleSubscribeBatchSearch(w http.ResponseWriter, r *http.Reque
 	alreadyRunningIDs := []int64{}
 	skippedIDs := []int64{}
 	forbiddenCount := 0
+	subsByID, berr := s.getSubscribesLiteByIDs(r.Context(), uniqIDs)
+	if berr != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询订阅失败")
+		return
+	}
 	for _, id := range uniqIDs {
-		sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
-		if err != nil || sub == nil {
+		sub := subsByID[id]
+		if sub == nil {
 			skippedIDs = append(skippedIDs, id)
 			continue
 		}
@@ -2406,7 +2488,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅不可用"})
 		return
 	}
-	sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+	sub, err := s.getSubscribeLite(r.Context(), id)
 	if err != nil || sub == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅不存在"})
 		return
@@ -2440,7 +2522,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 	} else {
 		sub.LackEpisode = 0
 	}
-	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub); err != nil {
+	if err := s.saveSubscribeWithoutDecision(r.Context(), sub); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "清空订阅已完成进度失败",
 				"sub_id", id,
@@ -2467,6 +2549,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		)
 	}
 	s.invalidateSubscribeCalendarCache()
+	s.attachCompactDecision(r.Context(), sub)
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已清空订阅进度", Data: sub})
 }
@@ -2478,7 +2561,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅或订阅链不可用"})
 		return
 	}
-	sub, err := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+	sub, err := s.getSubscribeLite(r.Context(), id)
 	if err != nil || sub == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "订阅不存在"})
 		return
@@ -2510,7 +2593,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 		}
 		sub.LackEpisode = lack
 	}
-	if err := s.deps.SubscribeRepo.SaveSubscribe(r.Context(), sub); err != nil {
+	if err := s.saveSubscribeWithoutDecision(r.Context(), sub); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(r.Context(), "重算订阅进度失败",
 				"sub_id", id,
@@ -2535,6 +2618,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 	}
 	s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	s.invalidateSubscribeCalendarCache()
+	s.attachCompactDecision(r.Context(), sub)
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅进度重算完成", Data: sub})
 }
@@ -2566,7 +2650,15 @@ func (s *Server) handleSubscribeForceRelease(w http.ResponseWriter, r *http.Requ
 	var subName string
 	var subSeason int
 	if s.deps.SubscribeRepo != nil {
-		sub, gerr := s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+		var (
+			sub  *chain.SubscribeRecord
+			gerr error
+		)
+		if candID == "" {
+			sub, gerr = s.deps.SubscribeRepo.GetSubscribe(r.Context(), id)
+		} else {
+			sub, gerr = s.getSubscribeLite(r.Context(), id)
+		}
 		if gerr == nil && sub != nil {
 			subName = sub.Name
 			subSeason = sub.Season
