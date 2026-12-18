@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -387,6 +387,7 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
 }
 
 export interface TorrentCardProps {
+  itemKey?: string
   ctx: SearchResultContext
   more?: SearchResultContext[]
   batchMode?: boolean
@@ -395,10 +396,10 @@ export interface TorrentCardProps {
   downloading?: boolean
   traceExpanded?: boolean
   rejectedStyle?: boolean
-  onSelectToggle?: () => void
+  onSelectToggle?: (key?: string) => void
   onDownload: (ctx: SearchResultContext) => void
-  onToggleTrace: () => void
-  onOpenMoreSources?: () => void
+  onToggleTrace: (key?: string) => void
+  onOpenMoreSources?: (primary: SearchResultContext, more: SearchResultContext[]) => void
 }
 
 /**
@@ -422,9 +423,12 @@ function cleanTorrentDescription(raw?: string): string {
     .trim()
 }
 
-export function TorrentCard({
+const EMPTY_MORE_LIST: SearchResultContext[] = []
+
+function TorrentCardInner({
+  itemKey,
   ctx,
-  more = [],
+  more = EMPTY_MORE_LIST,
   batchMode = false,
   selected = false,
   isDownloaded = false,
@@ -449,7 +453,7 @@ export function TorrentCard({
 
   const handlePrimaryAction = () => {
     if (batchMode) {
-      onSelectToggle?.()
+      onSelectToggle?.(itemKey)
       return
     }
     onDownload(ctx)
@@ -473,7 +477,7 @@ export function TorrentCard({
             role="checkbox"
             aria-checked={selected}
             aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
-            onClick={() => onSelectToggle?.()}
+            onClick={() => onSelectToggle?.(itemKey)}
             className={cn(
               'mp-touch-target absolute top-3 left-3 z-10 h-5 w-5 rounded-full flex items-center justify-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
               selected
@@ -645,7 +649,7 @@ export function TorrentCard({
               {ft ? (
                 <button
                   type="button"
-                  onClick={onToggleTrace}
+                  onClick={() => onToggleTrace(itemKey)}
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
@@ -710,7 +714,7 @@ export function TorrentCard({
               {onOpenMoreSources && (
                 <button
                   type="button"
-                  onClick={onOpenMoreSources}
+                  onClick={() => onOpenMoreSources(ctx, more)}
                   className="mp-touch-target text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
                   弹窗查看全部
@@ -794,11 +798,44 @@ export function TorrentCard({
   )
 }
 
+function areSearchResultArraysEqual(a?: SearchResultContext[], b?: SearchResultContext[]): boolean {
+  if (a === b) return true
+  const lenA = a?.length ?? 0
+  const lenB = b?.length ?? 0
+  if (lenA !== lenB) return false
+  if (lenA === 0) return true
+  for (let i = 0; i < lenA; i++) {
+    if (a![i] !== b![i]) return false
+  }
+  return true
+}
+
+function areTorrentCardPropsEqual(prev: TorrentCardProps, next: TorrentCardProps): boolean {
+  return (
+    prev.itemKey === next.itemKey &&
+    prev.ctx === next.ctx &&
+    prev.batchMode === next.batchMode &&
+    prev.selected === next.selected &&
+    prev.isDownloaded === next.isDownloaded &&
+    prev.downloading === next.downloading &&
+    prev.traceExpanded === next.traceExpanded &&
+    prev.rejectedStyle === next.rejectedStyle &&
+    prev.onSelectToggle === next.onSelectToggle &&
+    prev.onDownload === next.onDownload &&
+    prev.onToggleTrace === next.onToggleTrace &&
+    prev.onOpenMoreSources === next.onOpenMoreSources &&
+    areSearchResultArraysEqual(prev.more, next.more)
+  )
+}
+
+export const TorrentCard = memo(TorrentCardInner, areTorrentCardPropsEqual)
+
 /**
  * 1:1 复刻旧版 MoviePilot-Neo `TorrentItem.vue`（列表视图横排三段式卡片）：
  * 左 56px `.mp-well` 站点徽章盒 + 中四行内容与降噪胶囊簇 + 右竖发丝线分隔两行统计与操作。
  */
-export function TorrentRowItem({
+function TorrentRowItemInner({
+  itemKey,
   ctx,
   batchMode = false,
   selected = false,
@@ -822,7 +859,7 @@ export function TorrentRowItem({
 
   const handlePrimaryAction = () => {
     if (batchMode) {
-      onSelectToggle?.()
+      onSelectToggle?.(itemKey)
       return
     }
     onDownload(ctx)
@@ -848,7 +885,7 @@ export function TorrentRowItem({
                 role="checkbox"
                 aria-checked={selected}
                 aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
-                onClick={() => onSelectToggle?.()}
+                onClick={() => onSelectToggle?.(itemKey)}
                 className={cn(
                   'mp-touch-target h-5 w-5 rounded-full flex items-center justify-center border shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
                   selected
@@ -982,7 +1019,7 @@ export function TorrentRowItem({
               {ft && (
                 <button
                   type="button"
-                  onClick={onToggleTrace}
+                  onClick={() => onToggleTrace(itemKey)}
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
@@ -1039,6 +1076,8 @@ export function TorrentRowItem({
     </div>
   )
 }
+
+export const TorrentRowItem = memo(TorrentRowItemInner)
 
 /**
  * 聚合卡片「更多来源」选择弹窗。
