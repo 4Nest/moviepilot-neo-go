@@ -1513,6 +1513,7 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 			"total_domains", report.TotalDomains,
 			"created_count", len(report.CreatedDomains),
 			"updated_count", len(report.UpdatedDomains),
+			"rss_updated_count", len(report.RSSUpdatedDomains),
 			"skipped_healthy_count", len(report.SkippedHealthy),
 			"patched_cf_count", len(report.PatchedCFOnly),
 			"failed_count", len(report.FailedDomains),
@@ -1553,17 +1554,21 @@ func formatCookieCloudSyncMessage(report indexer.CookieCloudSyncReport) string {
 	}
 	created := len(report.CreatedDomains)
 	updated := len(report.UpdatedDomains)
+	rssUpdated := len(report.RSSUpdatedDomains)
 	cf := len(report.PatchedCFOnly)
 	skipped := len(report.SkippedHealthy)
 	failed := len(report.FailedDomains)
 	unauth := len(report.SkippedUnauthDomains)
 
-	if created == 0 && updated == 0 && cf == 0 && unauth > 0 && failed == 0 {
+	if created == 0 && updated == 0 && rssUpdated == 0 && cf == 0 && unauth > 0 && failed == 0 {
 		return fmt.Sprintf("CookieCloud 同步完成：未完成站点认证，已跳过 %d 个私有站点同步，请先完成站点认证", unauth)
 	}
 	var parts []string
 	if created > 0 || updated > 0 {
 		parts = append(parts, fmt.Sprintf("新增 %d 站，更新 %d 站", created, updated))
+	}
+	if rssUpdated > 0 {
+		parts = append(parts, fmt.Sprintf("补齐 RSS %d 站", rssUpdated))
 	}
 	if cf > 0 {
 		parts = append(parts, fmt.Sprintf("补齐 CF %d 站", cf))

@@ -788,6 +788,92 @@ func (r *BundleRegistry) CatalogAliasDomains(rawDomain string) []string {
 	return out
 }
 
+// GetRSSLinkConf 按域名或同站组别名查询内置与热更站点包中的专属 RSS 生成配置（深拷贝返回）。
+func (r *BundleRegistry) GetRSSLinkConf(rawDomain string) (map[string]any, bool) {
+	if r == nil {
+		return nil, false
+	}
+	norm := NormalizeDomain(rawDomain)
+	if norm == "" {
+		return nil, false
+	}
+	r.maybeReloadHotOverlay()
+
+	candidates := []string{norm}
+	for _, alias := range r.CatalogAliasDomains(norm) {
+		if a := NormalizeDomain(alias); a != "" && a != norm {
+			candidates = append(candidates, a)
+		}
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var matched map[string]any
+	for _, cand := range candidates {
+		if r.hot != nil && len(r.hot.RSSLinkConf) > 0 {
+			if cfg, ok := r.hot.RSSLinkConf[cand]; ok && len(cfg) > 0 {
+				matched = cfg
+				break
+			}
+		}
+		if r.base != nil && len(r.base.RSSLinkConf) > 0 {
+			if cfg, ok := r.base.RSSLinkConf[cand]; ok && len(cfg) > 0 {
+				matched = cfg
+				break
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return nil, false
+	}
+	raw, err := json.Marshal(matched)
+	if err != nil {
+		return nil, false
+	}
+	var cp map[string]any
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil, false
+	}
+	return cp, true
+}
+
+// GetAPIKeyRSSTemplate 按域名或同站组别名查询内置与热更站点包中的 APIKey RSS 模板。
+func (r *BundleRegistry) GetAPIKeyRSSTemplate(rawDomain string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	norm := NormalizeDomain(rawDomain)
+	if norm == "" {
+		return "", false
+	}
+	r.maybeReloadHotOverlay()
+
+	candidates := []string{norm}
+	for _, alias := range r.CatalogAliasDomains(norm) {
+		if a := NormalizeDomain(alias); a != "" && a != norm {
+			candidates = append(candidates, a)
+		}
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, cand := range candidates {
+		if r.hot != nil && len(r.hot.APIKeyRSSTemplates) > 0 {
+			if tpl := strings.TrimSpace(r.hot.APIKeyRSSTemplates[cand]); tpl != "" {
+				return tpl, true
+			}
+		}
+		if r.base != nil && len(r.base.APIKeyRSSTemplates) > 0 {
+			if tpl := strings.TrimSpace(r.base.APIKeyRSSTemplates[cand]); tpl != "" {
+				return tpl, true
+			}
+		}
+	}
+	return "", false
+}
+
 // ResolveSite 根据域名查找并展开站点定义（应用热更覆盖 + 通用模板继承 + 缓存复用，严禁污染共享模板）。
 // 注意：返回的 ResolvedSite.Def 嵌套字段（Search/Torrents/Browse/Category/Headers）由缓存只读共享，调用方严禁就地修改。
 // 未通过站点认证（authLevel < 2）时仅允许访问 public == true 的公开站。

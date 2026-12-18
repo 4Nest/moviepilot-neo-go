@@ -49,6 +49,7 @@ type CookieCloudSyncReport struct {
 	TotalDomains         int      `json:"total_domains"`
 	CreatedDomains       []string `json:"created_domains,omitempty"`
 	UpdatedDomains       []string `json:"updated_domains,omitempty"`
+	RSSUpdatedDomains    []string `json:"rss_updated_domains,omitempty"`
 	SkippedHealthy       []string `json:"skipped_healthy,omitempty"`
 	PatchedCFOnly        []string `json:"patched_cf_only,omitempty"`
 	SkippedBlacklisted   []string `json:"skipped_blacklisted,omitempty"`

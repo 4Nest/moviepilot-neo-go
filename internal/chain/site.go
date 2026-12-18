@@ -32,6 +32,11 @@ type SiteAutoSyncRepository interface {
 	UpdateSiteFromCookieCloud(ctx context.Context, siteID int64, cookie, ua string, proxy bool) error
 }
 
+// SiteRSSUpdateRepository 可选扩展接口，支持在 CookieCloud 同步期间为缺失/无效 RSS 的站点写回按规范生成的全资源 RSS 链接。
+type SiteRSSUpdateRepository interface {
+	UpdateSiteRSS(ctx context.Context, siteID int64, rss string) error
+}
+
 // SiteChain 编排站点认证、CookieCloud 安全增量同步、24 解析器数据刷新与健康熔断。
 type SiteChain struct {
 	registry      *indexer.BundleRegistry
@@ -409,6 +414,7 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		return indexer.LookupCookieCloudForSite(dl, site.Domain, site.URL, catPtr, isOtherCatalog, extraAliases...)
 	}
 
+	updatedCreds := make(map[int64]struct{ cookie, ua string })
 	report := indexer.SyncDownloadedSites(
 		ctx,
 		downloaded,
@@ -416,11 +422,14 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		checker,
 		func(updCtx context.Context, siteID int64, cookie, ua string) error {
 			err := c.repo.UpdateSiteCredentials(updCtx, siteID, cookie, ua)
-			if err == nil && c.sentinel != nil {
-				for _, s := range filteredActive {
-					if s.ID == siteID {
-						c.sentinel.RecordSuccess(s.Domain)
-						break
+			if err == nil {
+				updatedCreds[siteID] = struct{ cookie, ua string }{cookie: cookie, ua: ua}
+				if c.sentinel != nil {
+					for _, s := range filteredActive {
+						if s.ID == siteID {
+							c.sentinel.RecordSuccess(s.Domain)
+							break
+						}
 					}
 				}
 			}
@@ -429,9 +438,22 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		siteMatcher,
 	)
 
+	// 将本轮同步后的最新 Cookie/UA 写回内存快照，确保后续 RSS 自动补齐使用最新凭据
+	if len(updatedCreds) > 0 {
+		for i := range filteredActive {
+			if upd, ok := updatedCreds[filteredActive[i].ID]; ok {
+				filteredActive[i].Cookie = upd.cookie
+				if upd.ua != "" {
+					filteredActive[i].UA = upd.ua
+				}
+			}
+		}
+	}
+
 	// 2. 自动识别新增站点与更新停用站点（需已挂载站点目录且仓库实现 SiteAutoSyncRepository）
+	var updatedInactiveSites []indexer.RuntimeSiteConfig
 	if supportsAutoCreate && c.registry != nil && len(downloaded) > 0 {
-		c.syncMissingAndInactiveCookieCloudSites(
+		updatedInactiveSites = c.syncMissingAndInactiveCookieCloudSites(
 			ctx,
 			autoRepo,
 			downloaded,
@@ -442,6 +464,25 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			sharedProxyTransport,
 			&report,
 		)
+	}
+
+	// 3. 自动为缺失或明显无效（如误填 attendance.php）RSS 的启用站点按站点规范生成全资源默认 RSS
+	// （停用站点不参与后台 RSS 轮询，保持停用站幂等最小探测，不额外发起 getrss.php 请求）
+	_ = updatedInactiveSites
+	if rssRepo, supportsRSSUpdate := c.repo.(SiteRSSUpdateRepository); supportsRSSUpdate {
+		rssCandidates := make([]indexer.RuntimeSiteConfig, 0, len(filteredActive))
+		for _, s := range filteredActive {
+			if indexer.NeedsAutoRSSDiscovery(s.RSS) {
+				rssCandidates = append(rssCandidates, s)
+			}
+		}
+		if len(rssCandidates) > 0 {
+			c.autoBackfillMissingSiteRSS(ctx, rssRepo, rssCandidates, sharedProxyTransport, &report)
+		}
+	}
+
+	if len(report.RSSUpdatedDomains) > 1 {
+		sort.Strings(report.RSSUpdatedDomains)
 	}
 
 	if len(blacklistedSet) > 0 {
@@ -456,6 +497,7 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		elapsedMs := time.Since(startAt).Milliseconds()
 		createdCnt := len(report.CreatedDomains)
 		updatedCnt := len(report.UpdatedDomains)
+		rssCnt := len(report.RSSUpdatedDomains)
 		cfCnt := len(report.PatchedCFOnly)
 		skippedCnt := len(report.SkippedHealthy)
 		failedCnt := len(report.FailedDomains)
@@ -465,6 +507,7 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 			"checked", len(filteredActive),
 			"created", createdCnt,
 			"succeeded", updatedCnt,
+			"rss_updated", rssCnt,
 			"cf_patched", cfCnt,
 			"skipped", skippedCnt,
 			"failed", failedCnt,
@@ -479,6 +522,9 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		if len(report.UpdatedDomains) > 0 {
 			attrs = append(attrs, "updated_domains", report.UpdatedDomains)
 		}
+		if len(report.RSSUpdatedDomains) > 0 {
+			attrs = append(attrs, "rss_updated_domains", report.RSSUpdatedDomains)
+		}
 		if len(report.PatchedCFOnly) > 0 {
 			attrs = append(attrs, "cf_domains", report.PatchedCFOnly)
 		}
@@ -488,21 +534,25 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 		if len(report.SkippedUnauthDomains) > 0 {
 			attrs = append(attrs, "skipped_unauth_domains", report.SkippedUnauthDomains)
 		}
+		rssHint := ""
+		if rssCnt > 0 {
+			rssHint = fmt.Sprintf("，补齐 RSS %d 站", rssCnt)
+		}
 		switch {
 		case failedCnt > 0:
 			if createdCnt > 0 {
-				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
-					len(filteredActive), createdCnt, updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，新增 %d 站，更新 %d 站%s，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+					len(filteredActive), createdCnt, updatedCnt, rssHint, cfCnt, failedCnt, blacklistedCnt), attrs...)
 			} else {
-				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，更新 %d 站，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
-					len(filteredActive), updatedCnt, cfCnt, failedCnt, blacklistedCnt), attrs...)
+				c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成（部分失败）：检查 %d 站，更新 %d 站%s，补齐 CF %d 站，失败 %d 站，跳过黑名单 %d 站",
+					len(filteredActive), updatedCnt, rssHint, cfCnt, failedCnt, blacklistedCnt), attrs...)
 			}
 		case createdCnt > 0:
-			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
-				len(filteredActive), createdCnt, updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
-		case updatedCnt > 0 || cfCnt > 0:
-			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 %d 站，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
-				len(filteredActive), updatedCnt, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 %d 站，更新 %d 站%s，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
+				len(filteredActive), createdCnt, updatedCnt, rssHint, cfCnt, skippedCnt, blacklistedCnt), attrs...)
+		case updatedCnt > 0 || cfCnt > 0 || rssCnt > 0:
+			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，更新 %d 站%s，补齐 CF %d 站，跳过健康 %d 站，跳过黑名单 %d 站",
+				len(filteredActive), updatedCnt, rssHint, cfCnt, skippedCnt, blacklistedCnt), attrs...)
 		case unauthCnt > 0:
 			c.logger.WarnContext(ctx, fmt.Sprintf("CookieCloud 同步完成：检查 %d 站，新增 0 站，更新 0 站，跳过未认证私有站 %d 站（请先完成站点认证），跳过黑名单 %d 站",
 				len(filteredActive), unauthCnt, blacklistedCnt), attrs...)
@@ -579,7 +629,7 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 	blacklistedSet map[string]struct{},
 	sharedProxyTransport *http.Transport,
 	report *indexer.CookieCloudSyncReport,
-) {
+) []indexer.RuntimeSiteConfig {
 	authLevel := 1
 	if c.auth != nil {
 		authLevel = c.auth.AuthLevel(ctx)
@@ -754,7 +804,7 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 	}
 
 	if len(candidateOrder) == 0 {
-		return
+		return nil
 	}
 
 	// 构建整轮复用的直连 SSRF 传输层（若 c.httpClient 注入了非 *http.Transport 的测试桩则保持该桩以便离线单测）
@@ -825,7 +875,7 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 	}
 
 	if len(tasks) == 0 {
-		return
+		return nil
 	}
 
 	// 并发验证候选站点登录态（有界并发 4，单次尝试独立超时，直连超时后代理仍享有完整独立超时预算）
@@ -872,6 +922,7 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 	wg.Wait()
 
 	// 按确定顺序落库（先更新已有停用站点，再新增未入库站点）
+	var updatedInactive []indexer.RuntimeSiteConfig
 	for _, out := range outcomes {
 		cand := out.task.cand
 		canonDomain := indexer.NormalizeDomain(cand.def.Domain)
@@ -902,6 +953,13 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 				c.sentinel.RecordSuccess(firstNonEmptyStr(cand.existing.Domain, canonDomain))
 			}
 			report.UpdatedDomains = append(report.UpdatedDomains, firstNonEmptyStr(indexer.NormalizeDomain(cand.existing.Domain), canonDomain))
+			cp := *cand.existing
+			cp.Cookie = out.task.cookie
+			if out.task.ua != "" {
+				cp.UA = out.task.ua
+			}
+			cp.Proxy = finalProxy
+			updatedInactive = append(updatedInactive, cp)
 			if c.logger != nil {
 				c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 已更新停用站点[%s]凭据", siteName),
 					"site", siteName, "domain", canonDomain, "proxy", finalProxy)
@@ -909,23 +967,20 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 			continue
 		}
 
-		rssURL := ""
-		if cand.def.Public {
-			if resolved, ok := c.registry.ResolveSite(canonDomain, authLevel, nil); ok {
-				rssURL = defaultPublicSiteRSS(resolved)
-			}
-		}
 		newSite := indexer.RuntimeSiteConfig{
 			Name:     siteName,
 			Domain:   canonDomain,
 			URL:      out.task.targetURL,
-			RSS:      rssURL,
 			Cookie:   out.task.cookie,
 			UA:       out.task.ua,
 			Proxy:    out.usedProxy,
 			Public:   cand.def.Public,
 			Timeout:  15,
 			IsActive: true,
+		}
+		rssRes := c.discoverSiteRSSWithTransport(ctx, newSite, &cand.def, sharedDirectTransport, sharedProxyTransport)
+		if rssRes.RSSURL != "" {
+			newSite.RSS = rssRes.RSSURL
 		}
 		if _, err := autoRepo.CreateSiteFromCookieCloud(ctx, newSite); err != nil {
 			report.FailedDomains = append(report.FailedDomains, canonDomain)
@@ -939,11 +994,242 @@ func (c *SiteChain) syncMissingAndInactiveCookieCloudSites(
 			c.sentinel.RecordSuccess(canonDomain)
 		}
 		report.CreatedDomains = append(report.CreatedDomains, canonDomain)
+		if newSite.RSS != "" {
+			report.RSSUpdatedDomains = append(report.RSSUpdatedDomains, canonDomain)
+		}
 		if c.logger != nil {
 			c.logger.InfoContext(ctx, fmt.Sprintf("CookieCloud 自动识别并新增站点[%s]", siteName),
-				"site", siteName, "domain", canonDomain, "public", cand.def.Public, "proxy", out.usedProxy)
+				"site", siteName, "domain", canonDomain, "public", cand.def.Public, "proxy", out.usedProxy,
+				"rss_discovered", newSite.RSS != "", "rss_strategy", rssRes.Strategy)
 		}
 	}
+	return updatedInactive
+}
+
+// DiscoverSiteRSS 按站点真实规范自动获取覆盖所有资源的默认 RSS 链接（含代理回退与 SSRF 边界保护）。
+func (c *SiteChain) DiscoverSiteRSS(ctx context.Context, site indexer.RuntimeSiteConfig, proxyURL string) indexer.RSSDiscoverResult {
+	directTr, ownsDirect := buildCookieCloudDirectTransport(c.httpClient)
+	if ownsDirect {
+		if dt, ok := directTr.(*http.Transport); ok && dt != nil {
+			defer dt.CloseIdleConnections()
+		}
+	}
+	effProxy := strings.TrimSpace(proxyURL)
+	if effProxy == "" && c.proxyURLFn != nil {
+		effProxy = strings.TrimSpace(c.proxyURLFn(ctx))
+	}
+	proxyTr := buildCookieCloudProxyTransport(c.httpClient, effProxy)
+	if proxyTr != nil {
+		defer proxyTr.CloseIdleConnections()
+	}
+	return c.discoverSiteRSSWithTransport(ctx, site, nil, directTr, proxyTr)
+}
+
+func (c *SiteChain) autoBackfillMissingSiteRSS(
+	ctx context.Context,
+	rssRepo SiteRSSUpdateRepository,
+	sites []indexer.RuntimeSiteConfig,
+	sharedProxyTransport *http.Transport,
+	report *indexer.CookieCloudSyncReport,
+) {
+	if len(sites) == 0 {
+		return
+	}
+	sharedDirectTransport, ownsDirectTransport := buildCookieCloudDirectTransport(c.httpClient)
+	if ownsDirectTransport {
+		if dt, ok := sharedDirectTransport.(*http.Transport); ok && dt != nil {
+			defer dt.CloseIdleConnections()
+		}
+	}
+
+	type rssOutcome struct {
+		site indexer.RuntimeSiteConfig
+		res  indexer.RSSDiscoverResult
+	}
+	outcomes := make([]rssOutcome, len(sites))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, st := range sites {
+		wg.Add(1)
+		go func(i int, item indexer.RuntimeSiteConfig) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				outcomes[i] = rssOutcome{site: item, res: indexer.RSSDiscoverResult{Reason: ctx.Err().Error()}}
+				return
+			}
+			outcomes[i] = rssOutcome{
+				site: item,
+				res:  c.discoverSiteRSSWithTransport(ctx, item, nil, sharedDirectTransport, sharedProxyTransport),
+			}
+		}(idx, st)
+	}
+	wg.Wait()
+
+	for _, out := range outcomes {
+		dom := firstNonEmptyStr(indexer.NormalizeDomain(out.site.Domain), indexer.NormalizeDomain(out.site.URL))
+		siteName := firstNonEmptyStr(out.site.Name, dom)
+		if out.res.RSSURL == "" {
+			if c.logger != nil && out.res.Reason != "" {
+				c.logger.InfoContext(ctx, fmt.Sprintf("站点[%s]跳过自动生成 RSS：%s", siteName, out.res.Reason),
+					"site", siteName, "domain", dom, "reason", out.res.Reason)
+			}
+			continue
+		}
+		if err := rssRepo.UpdateSiteRSS(ctx, out.site.ID, out.res.RSSURL); err != nil {
+			if c.logger != nil {
+				c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s]写回自动生成的 RSS 失败", siteName),
+					"site", siteName, "domain", dom, "error", err.Error())
+			}
+			continue
+		}
+		if dom != "" {
+			report.RSSUpdatedDomains = append(report.RSSUpdatedDomains, dom)
+		}
+		if c.logger != nil {
+			c.logger.InfoContext(ctx, fmt.Sprintf("站点[%s]已按站点规范自动生成并写入全资源 RSS", siteName),
+				"site", siteName, "domain", dom, "strategy", out.res.Strategy, "verified_xml", out.res.VerifiedXML)
+		}
+	}
+}
+
+func (c *SiteChain) discoverSiteRSSWithTransport(
+	ctx context.Context,
+	site indexer.RuntimeSiteConfig,
+	knownDef *indexer.SiteDefinition,
+	directTransport http.RoundTripper,
+	proxyTransport *http.Transport,
+) indexer.RSSDiscoverResult {
+	var defPtr *indexer.SiteDefinition
+	if knownDef != nil {
+		cp := *knownDef
+		defPtr = &cp
+	} else if c.registry != nil {
+		if d, ok := c.registry.MatchCatalogSite(firstNonEmptyStr(site.Domain, site.URL)); ok {
+			defPtr = &d
+		} else if site.URL != "" {
+			if d, ok := c.registry.MatchCatalogSite(site.URL); ok {
+				defPtr = &d
+			}
+		}
+	}
+
+	dom := firstNonEmptyStr(indexer.NormalizeDomain(site.Domain), indexer.NormalizeDomain(site.URL))
+	if dom == "" && defPtr != nil {
+		dom = firstNonEmptyStr(indexer.NormalizeDomain(defPtr.Domain), indexer.NormalizeDomain(defPtr.URL))
+	}
+
+	allowedHosts := make(map[string]struct{}, 8)
+	for _, h := range []string{dom, indexer.NormalizeDomain(site.URL)} {
+		if h != "" {
+			allowedHosts[h] = struct{}{}
+		}
+	}
+	if defPtr != nil {
+		for _, h := range []string{indexer.NormalizeDomain(defPtr.Domain), indexer.NormalizeDomain(defPtr.URL), indexer.NormalizeDomain(defPtr.APIURL)} {
+			if h != "" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+	}
+	if c.registry != nil && dom != "" {
+		for _, alias := range c.registry.CatalogAliasDomains(dom) {
+			if h := indexer.NormalizeDomain(alias); h != "" {
+				allowedHosts[h] = struct{}{}
+			}
+		}
+	}
+
+	var rssConf map[string]any
+	var apiKeyTpl string
+	if c.registry != nil && dom != "" {
+		if cfg, ok := c.registry.GetRSSLinkConf(dom); ok {
+			rssConf = cfg
+		}
+		if tpl, ok := c.registry.GetAPIKeyRSSTemplate(dom); ok {
+			apiKeyTpl = tpl
+		}
+	}
+
+	in := indexer.RSSDiscoverInput{
+		Site:              site,
+		Def:               defPtr,
+		RSSLinkConf:       rssConf,
+		APIKeyRSSTemplate: apiKeyTpl,
+		AllowedHosts:      allowedHosts,
+	}
+
+	// 公开站无需发网络请求即可得到规范默认 RSS
+	if site.Public || (defPtr != nil && defPtr.Public) {
+		return indexer.DiscoverSiteRSS(ctx, nil, in)
+	}
+
+	baseTimeout := 12 * time.Second
+	if c.httpClient != nil && c.httpClient.Timeout > 0 {
+		baseTimeout = c.httpClient.Timeout
+	}
+	directTimeout := baseTimeout
+	if proxyTransport != nil && directTimeout > 10*time.Second {
+		directTimeout = 10 * time.Second
+	}
+	proxyTimeout := baseTimeout
+	if proxyTimeout < 12*time.Second {
+		proxyTimeout = 12 * time.Second
+	}
+
+	type attempt struct {
+		tr      http.RoundTripper
+		timeout time.Duration
+		isProxy bool
+	}
+	var attempts []attempt
+	if site.Proxy && proxyTransport != nil {
+		attempts = append(attempts,
+			attempt{tr: proxyTransport, timeout: proxyTimeout, isProxy: true},
+			attempt{tr: directTransport, timeout: directTimeout, isProxy: false},
+		)
+	} else {
+		attempts = append(attempts, attempt{tr: directTransport, timeout: directTimeout, isProxy: false})
+		if proxyTransport != nil {
+			attempts = append(attempts, attempt{tr: proxyTransport, timeout: proxyTimeout, isProxy: true})
+		}
+	}
+
+	var lastRes indexer.RSSDiscoverResult
+	for idx, att := range attempts {
+		if ctx.Err() != nil {
+			return indexer.RSSDiscoverResult{Reason: ctx.Err().Error()}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, att.timeout)
+		cli := buildCandidateProbeClient(att.tr, att.timeout, allowedHosts)
+		res := indexer.DiscoverSiteRSS(attemptCtx, cli, in)
+		cancel()
+		if res.RSSURL != "" {
+			return res
+		}
+		lastRes = res
+		// 仅在网络异常/超时（或首轮走代理失败）时回退另一连接方式，避免明确凭据不足/不支持架构重复请求
+		if !isRetryableRSSDiscoverReason(res.Reason) && !(idx == 0 && att.isProxy) {
+			break
+		}
+	}
+	return lastRes
+}
+
+func isRetryableRSSDiscoverReason(reason string) bool {
+	if reason == "" {
+		return false
+	}
+	low := strings.ToLower(reason)
+	return strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline") ||
+		strings.Contains(low, "connection") ||
+		strings.Contains(low, "eof") ||
+		strings.Contains(low, "reset") ||
+		strings.Contains(low, "tls") ||
+		strings.Contains(low, "失败")
 }
 
 var errCandidateSSRFOrRedirectBlocked = errors.New("候选站点地址或重定向被安全策略拦截")

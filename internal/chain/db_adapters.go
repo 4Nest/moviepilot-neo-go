@@ -229,6 +229,13 @@ func (r *DBSiteRepository) UpdateSiteFromCookieCloud(ctx context.Context, siteID
 	return err
 }
 
+// UpdateSiteRSS 更新站点的 RSS 订阅地址（供 CookieCloud 自动补全全资源 RSS 落库使用）。
+func (r *DBSiteRepository) UpdateSiteRSS(ctx context.Context, siteID int64, rss string) error {
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	_, err := r.db.Exec(ctx, `UPDATE site SET rss = ?, lst_mod_date = ? WHERE id = ?`, strings.TrimSpace(rss), nowStr, siteID)
+	return err
+}
+
 func (r *DBSiteRepository) SaveSiteUserData(ctx context.Context, data *indexer.SiteUserData) error {
 	if data == nil {
 		return nil

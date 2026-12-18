@@ -1365,11 +1365,12 @@ func registerBuiltinSchedulerJobs(
 			}
 			created := len(rep.CreatedDomains)
 			updated := len(rep.UpdatedDomains)
+			rssUpdated := len(rep.RSSUpdatedDomains)
 			cfPatched := len(rep.PatchedCFOnly)
 			skipped := len(rep.SkippedHealthy)
 			failed := len(rep.FailedDomains)
 			unauth := len(rep.SkippedUnauthDomains)
-			changed := created > 0 || updated > 0 || cfPatched > 0
+			changed := created > 0 || updated > 0 || rssUpdated > 0 || cfPatched > 0
 			var summary string
 			if rep.TotalDomains == 0 {
 				summary = "未拉取到任何有效站点 Cookie，已跳过"
@@ -1380,6 +1381,9 @@ func registerBuiltinSchedulerJobs(
 				}
 				if updated > 0 {
 					parts = append(parts, fmt.Sprintf("更新 %d 个站点 Cookie", updated))
+				}
+				if rssUpdated > 0 {
+					parts = append(parts, fmt.Sprintf("补齐 RSS %d 个站点", rssUpdated))
 				}
 				if cfPatched > 0 {
 					parts = append(parts, fmt.Sprintf("补齐 CF %d 个", cfPatched))
