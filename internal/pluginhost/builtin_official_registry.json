@@ -1,8 +1,54 @@
 {
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
-  "updated_at": "2026-12-18T00:44:41Z",
+  "updated_at": "2026-12-18T01:05:13Z",
   "plugins": [
+    {
+      "id": "AutoSignIn",
+      "name": "站点自动签到",
+      "version": "1.0.0",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "PT 站点每日自动签到与登录保活助手：通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理（凭据永不出宿主），支持 NexusPHP / TTG / 自定义规则签到、连续天数与魔力值提取、Cookie 失效告警与汇总通知。",
+      "author": "4Nest",
+      "author_url": "https://github.com/4Nest/moviepilot-neo-go-plugins",
+      "icon": "icon.png",
+      "label": "站点,签到,保活",
+      "min_core_version": "1.0.4",
+      "permissions": [
+        "config:read",
+        "config:write",
+        "kv:read",
+        "kv:write",
+        "site:read",
+        "site:fetch",
+        "notify:send",
+        "ui:esm"
+      ],
+      "requires": {},
+      "artifacts": {
+        "darwin/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-darwin-arm64.tar.gz",
+          "sha256": "3ed25e5c1ddb37625096d7e89f01b51be3d62a0ac99c08edfebf0c3e8982ad63",
+          "size": 3188519
+        },
+        "linux/amd64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-amd64.tar.gz",
+          "sha256": "2f308313c135ea6ad6420924f5a562ff71b9816a5141b92bef6aeaa2f7e99b8c",
+          "size": 3397465
+        },
+        "linux/arm/v7": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-armv7.tar.gz",
+          "sha256": "96f5db9d57b96894d448fb0a10182da5b78cc130386f364fd81b410d4b48aeac",
+          "size": 3284180
+        },
+        "linux/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-arm64.tar.gz",
+          "sha256": "ac5d25719e0c50cb1a6f629ea68c42ad5a8c3fa9672171d52b3e73094136bc48",
+          "size": 3071450
+        }
+      }
+    },
     {
       "id": "DoubanRankPlus",
       "name": "豆瓣榜单Plus",
