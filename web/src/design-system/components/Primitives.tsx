@@ -536,3 +536,111 @@ export function Collapsible({
     </div>
   )
 }
+
+export interface MetricTileProps extends React.HTMLAttributes<HTMLDivElement> {
+  label: string
+  value: React.ReactNode
+  hint?: React.ReactNode
+  tone?: 'neutral' | 'accent' | 'info' | 'ok' | 'warn' | 'err'
+  icon?: React.ReactNode
+}
+
+/**
+ * 统一 KPI 指标砖（主站与插件共用）：L2 哑光表面 + 4px 栅格 + tabular-nums 数值对齐。
+ */
+export function MetricTile({
+  label,
+  value,
+  hint,
+  tone = 'neutral',
+  icon,
+  className,
+  ...props
+}: MetricTileProps) {
+  const valueToneClass = {
+    neutral: 'text-[var(--fg-primary)]',
+    accent: 'text-[var(--accent-text)]',
+    info: 'text-[var(--status-info)]',
+    ok: 'text-[var(--status-ok)]',
+    warn: 'text-[var(--status-warn)]',
+    err: 'text-[var(--status-err)]',
+  }[tone]
+  return (
+    <Surface padding="sm" className={cn('min-w-0', className)} {...props}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</span>
+        {icon && <span className="text-[var(--fg-muted)] shrink-0">{icon}</span>}
+      </div>
+      <div className={cn('mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate', valueToneClass)}>
+        {value}
+      </div>
+      {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
+    </Surface>
+  )
+}
+
+export interface SettingRowProps extends Omit<React.HTMLAttributes<HTMLDivElement>, 'title'> {
+  title: React.ReactNode
+  description?: React.ReactNode
+  control: React.ReactNode
+  disabled?: boolean
+}
+
+/**
+ * 统一配置项开关/动作行（L3 无边框凹槽 Well，左说明 + 右控件对齐，彻底消除卡片套娃）。
+ */
+export function SettingRow({
+  title,
+  description,
+  control,
+  disabled = false,
+  className,
+  ...props
+}: SettingRowProps) {
+  return (
+    <div
+      className={cn(
+        'mp-well flex items-center justify-between gap-3 px-3.5 py-2.5 min-h-[44px]',
+        disabled && 'opacity-60',
+        className,
+      )}
+      {...props}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-5">{title}</div>
+        {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{description}</div>}
+      </div>
+      <div className="shrink-0 flex items-center gap-2">{control}</div>
+    </div>
+  )
+}
+
+export interface ChoiceChipProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  selected?: boolean
+  size?: 'sm' | 'md'
+}
+
+/**
+ * 统一筛选/多选芯片原语（主站与插件共用）：杜绝散写 <button> 与废弃变量。
+ */
+export const ChoiceChip = React.forwardRef<HTMLButtonElement, ChoiceChipProps>(
+  ({ selected = false, size = 'md', className, type = 'button', children, ...props }, ref) => (
+    <button
+      ref={ref}
+      type={type}
+      aria-pressed={selected}
+      className={cn(
+        'mp-touch-target inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
+        size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
+        selected
+          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
+          : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+        className,
+      )}
+      {...props}
+    >
+      {children}
+    </button>
+  ),
+)
+ChoiceChip.displayName = 'ChoiceChip'

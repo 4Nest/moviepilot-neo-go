@@ -290,8 +290,11 @@ MoviePilot Neo 的界面是为长时间高密度 NAS 影音运维打造的哑光
 
 ### Signature Components
 - **DataTable:** 基于 `Surface` 外壳（`12px` 圆角），表头采用 `recessed-well` 底色与 `11px` 弱色标签，行高紧凑、行间以 `1px --border-subtle` 分隔，悬停高亮为 `tile-neutral`，支持排序指示与整行键盘 `Enter/Space` 操作。
+- **MetricTile / SettingRow / ChoiceChip:** 面向主站与官方/社区插件统一导出的业务原语（同步经 `sdk.ui` 透传）——`MetricTile` 统一 KPI 概览砖（`12px` 标签 + `20px tabular-nums` 主数值 + 语义色）；`SettingRow` 统一无边框凹槽开关/动作行（`min-h-[44px]` 左说明右控件）；`ChoiceChip` 统一圆角 `8px` 多选/单选筛选芯片（`aria-pressed` + `--accent-soft`/`--accent-text`）。
 - **InlineNote:** `9px` 圆角柔和淡底内联提示条（无硬描边），用于替代卡片和弹窗内笨重的实线框 Alert。
 - **Global Privacy Blur (`.mp-privacy`):** 开启隐私模式（`html[data-privacy="true"]`）后对敏感站点/凭据/海报施加 `6.5px–9px` 柔和高斯模糊；桌面端悬停停留 `180ms` 或聚焦输入框时自动平滑清晰预览，移开即刻恢复，兼顾自用效率与防截屏泄露。
+
+> 完整组件矩阵、4px 间距标尺、圆角阶梯与插件面板 5 层标准骨架见 [`docs/UI_SPEC.md`](docs/UI_SPEC.md)。
 
 ## Do's and Don'ts
 

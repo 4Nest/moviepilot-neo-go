@@ -15,7 +15,7 @@
 
 ## 关键构建与 UI 陷阱
 - **外部插件共享 Tailwind 安全白名单**：主站 `web/src/design-system/tokens.css` 通过 `@source inline(...)` 显式保留官方/社区 ESM 插件共享的栅格与语义样式类（如 `lg:col-span-3/9`、`min-w-[540px]`），主仓 `Dockerfile` / CI 零依赖插件源码。
-- **前端设计一致性**：严格遵循 `DESIGN.md` 与 `web/src/design-system/` 原语，不硬编码裸色值；包管理仅用 `pnpm`（`web/pnpm-lock.yaml`）。
+- **前端与插件 UI 统一规范**：严格遵循 `DESIGN.md`、`docs/UI_SPEC.md` 与 `web/src/design-system/` 原语（`Surface`、`Well`、`SectionHeader`、`MetricTile`、`SettingRow`、`ChoiceChip`、`SegmentedControl`、`DataTable`、`UnsavedChangesBar`），严禁硬编码色值、`<11px` 微字、废弃变量 `--accent`/`--accent-subtle` 或卡片套娃；包管理仅用 `pnpm`（`web/pnpm-lock.yaml`）。
 - **词法与识别门禁**：涉及 `internal/metainfo`、`internal/indexer` 或识别逻辑，必须运行 `CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate` 且保持 0 退化。
 
 ## Git、多 Agent（含 Orca Bot）协作与发版纪律
