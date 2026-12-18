@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -116,6 +116,17 @@ interface RawStrmSubLibraryAudit extends Partial<StrmSubLibraryAudit> {
   orphaned?: number
 }
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      ((err as { name?: string }).name === 'AbortError' ||
+        (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError')),
+  )
+}
+
+const STRM_SEARCH_DEBOUNCE_MS = 280
+
 function getFailureMsg(res: unknown, fallback: string): string | null {
   if (res && typeof res === 'object' && (res as ApiWriteResult).success === false) {
     const msg = (res as ApiWriteResult).message
@@ -194,9 +205,52 @@ export function StrmManagementTab({
   const privacyMode = useUIStore(s => s.privacyMode)
   const STRM_PAGE_SIZE = 20
   const [strmSearch, setStrmSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  const debouncedSearchRef = useRef('')
+  const isComposingRef = useRef(false)
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const recordsAbortRef = useRef<AbortController | null>(null)
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'pending' | 'failed'>('all')
   const [strmPage, setStrmPage] = useState(0)
   const [genMode, setGenMode] = useState<StrmGenMode>('incremental')
+
+  const clearSearchTimer = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = null
+    }
+  }, [])
+
+  const commitSearch = useCallback((rawVal: string) => {
+    const next = rawVal.trim()
+    if (next !== debouncedSearchRef.current) {
+      debouncedSearchRef.current = next
+      setDebouncedSearch(next)
+      setStrmPage(0)
+    }
+  }, [])
+
+  const scheduleSearchCommit = useCallback(
+    (rawVal: string) => {
+      clearSearchTimer()
+      if (rawVal === '') {
+        commitSearch('')
+        return
+      }
+      searchTimerRef.current = setTimeout(() => {
+        searchTimerRef.current = null
+        commitSearch(rawVal)
+      }, STRM_SEARCH_DEBOUNCE_MS)
+    },
+    [clearSearchTimer, commitSearch],
+  )
+
+  useEffect(() => {
+    return () => {
+      clearSearchTimer()
+      recordsAbortRef.current?.abort()
+    }
+  }, [clearSearchTimer])
 
   // 添加自定义监控目录弹窗
   const [addMappingOpen, setAddMappingOpen] = useState(false)
@@ -230,20 +284,55 @@ export function StrmManagementTab({
     },
   })
 
+  const defaultQueryRetry = queryClient.getDefaultOptions().queries?.retry
+
   const strmRecordsQ = useQuery({
-    queryKey: ['cloud', 'strm', 'records', strmSearch, statusFilter, strmPage],
-    queryFn: async () => {
-      const res = await api.get<{ items?: StrmRecordViewItem[]; data?: StrmRecordViewItem[] }>('cloud/strm/records', {
-        q: strmSearch.trim() || undefined,
-        status: statusFilter === 'all' ? undefined : statusFilter,
-        limit: STRM_PAGE_SIZE + 1,
-        offset: strmPage * STRM_PAGE_SIZE,
-      })
-      const raw = res?.items || res?.data || (Array.isArray(res) ? res : [])
-      const hasMore = raw.length > STRM_PAGE_SIZE
-      return {
-        items: hasMore ? raw.slice(0, STRM_PAGE_SIZE) : raw,
-        hasMore,
+    queryKey: ['cloud', 'strm', 'records', debouncedSearch, statusFilter, strmPage],
+    retry:
+      defaultQueryRetry === false || defaultQueryRetry === 0
+        ? false
+        : (failureCount, error) => !isAbortError(error) && failureCount < (typeof defaultQueryRetry === 'number' ? defaultQueryRetry : 1),
+    queryFn: async ({ signal: rqSignal }) => {
+      recordsAbortRef.current?.abort()
+      const controller = new AbortController()
+      recordsAbortRef.current = controller
+
+      const onRqAbort = () => controller.abort()
+      if (rqSignal) {
+        if (rqSignal.aborted) {
+          controller.abort()
+        } else {
+          rqSignal.addEventListener('abort', onRqAbort, { once: true })
+        }
+      }
+
+      try {
+        const res = await api.get<{ items?: StrmRecordViewItem[]; data?: StrmRecordViewItem[] }>(
+          'cloud/strm/records',
+          {
+            q: debouncedSearch || undefined,
+            status: statusFilter === 'all' ? undefined : statusFilter,
+            limit: STRM_PAGE_SIZE + 1,
+            offset: strmPage * STRM_PAGE_SIZE,
+          },
+          { signal: controller.signal },
+        )
+        if (controller.signal.aborted) {
+          const abortErr = new Error('Aborted')
+          abortErr.name = 'AbortError'
+          throw abortErr
+        }
+        const raw = res?.items || res?.data || (Array.isArray(res) ? res : [])
+        const hasMore = raw.length > STRM_PAGE_SIZE
+        return {
+          items: hasMore ? raw.slice(0, STRM_PAGE_SIZE) : raw,
+          hasMore,
+        }
+      } finally {
+        rqSignal?.removeEventListener('abort', onRqAbort)
+        if (recordsAbortRef.current === controller) {
+          recordsAbortRef.current = null
+        }
       }
     },
   })
@@ -805,7 +894,24 @@ export function StrmManagementTab({
               value={strmSearch}
               onValueChange={val => {
                 setStrmSearch(val)
-                setStrmPage(0)
+                if (isComposingRef.current) return
+                scheduleSearchCommit(val)
+              }}
+              onCompositionStart={() => {
+                isComposingRef.current = true
+                clearSearchTimer()
+              }}
+              onCompositionEnd={e => {
+                isComposingRef.current = false
+                const val = e.currentTarget.value
+                setStrmSearch(val)
+                scheduleSearchCommit(val)
+              }}
+              onClear={() => {
+                isComposingRef.current = false
+                clearSearchTimer()
+                setStrmSearch('')
+                commitSearch('')
               }}
               placeholder="搜索片名、路径或 pick_code..."
               className="sm:w-60"
@@ -823,7 +929,7 @@ export function StrmManagementTab({
                 </div>
               ))}
             </div>
-          ) : strmRecordsQ.isError ? (
+          ) : strmRecordsQ.isError && !isAbortError(strmRecordsQ.error) ? (
             <QueryErrorState
               framed={false}
               title="加载 STRM 索引失败"
@@ -972,7 +1078,7 @@ export function StrmManagementTab({
               <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 text-xs">
                 <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条
-                  {totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? (
+                  {totalStrm > 0 && !debouncedSearch && statusFilter === 'all' ? (
                     <> / 共 <span className="mp-privacy">{totalStrm}</span> 条</>
                   ) : null}
                 </span>
