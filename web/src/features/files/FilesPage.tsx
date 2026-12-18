@@ -1145,15 +1145,20 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     }
   }, [imagePreviewTarget, storage])
 
-  // 重命名弹窗：调 GET transfer/name 自动识别推荐名称（文件夹透传 is_dir=true，避免被误拼 .mkv 等视频扩展名）
+  // 重命名弹窗：调 GET transfer/name 自动识别推荐名称（透传完整 path 与 src_storage 以保留父目录字幕组/季号/锚点上下文，文件夹附带 is_dir=true）
   const handleAutoRenameSuggest = async () => {
     if (!renameTarget || autoNaming) return
     setAutoNaming(true)
     try {
       const isDir = renameTarget.type === 'dir'
+      const targetStorage = (renameTarget.storage || storage || 'local').toLowerCase()
+      const params: Record<string, string> = renameTarget.path
+        ? { path: renameTarget.path, src_storage: targetStorage }
+        : { filename: renameTarget.name, src_storage: targetStorage }
+      if (isDir) params.is_dir = 'true'
       const res = await api.get<{ success?: boolean; message?: string; data?: { name?: string } }>(
         'transfer/name',
-        isDir ? { filename: renameTarget.name, is_dir: 'true' } : { filename: renameTarget.name },
+        params,
       )
       if (res && res.success === false) {
         toast.error(res.message || '自动识别推荐名失败')

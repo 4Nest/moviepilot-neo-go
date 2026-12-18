@@ -278,6 +278,41 @@ func TestDownloadListHidesCompletedAndRenameComplexJinjaEndToEnd(t *testing.T) {
 		t.Fatalf("文件夹重命名预览应保留识别年份，实际=%q", dirNameResp.Data.Name)
 	}
 
+	// 2c. 完整路径（path）优先于裸 filename：保留父目录中的字幕组/上下文信息（Issue #55 补充）
+	parentDirWithGroup := filepath.Join(tmpDir, "downloads", "[BDrip] Example Show (2024) [TestSub]")
+	if err := os.MkdirAll(parentDirWithGroup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bareFile := "Example Show S01E01-[1080p][BDRIP][x265].mkv"
+	fullPathWithGroup := filepath.Join(parentDirWithGroup, bareFile)
+	reqPathPriority, _ := http.NewRequest(
+		http.MethodGet,
+		ts.URL+"/api/v1/transfer/name?filename="+url.QueryEscape(bareFile)+"&path="+url.QueryEscape(fullPathWithGroup),
+		nil,
+	)
+	reqPathPriority.Header.Set("Authorization", "Bearer "+adminToken)
+	respPathPriority, err := http.DefaultClient.Do(reqPathPriority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respPathPriority.Body.Close()
+	if respPathPriority.StatusCode != http.StatusOK {
+		t.Fatalf("path 优先预览返回非 200: %d", respPathPriority.StatusCode)
+	}
+	var pathPriorityResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name   string `json:"name"`
+			Parsed struct {
+				ResourceTeam string `json:"resource_team"`
+			} `json:"parsed"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(respPathPriority.Body).Decode(&pathPriorityResp)
+	if !pathPriorityResp.Success || pathPriorityResp.Data.Parsed.ResourceTeam != "TestSub" {
+		t.Fatalf("传 path 时应优先读取目录字幕组 TestSub，实际=%+v", pathPriorityResp)
+	}
+
 	// 3. 验证 POST /api/v1/transfer/manual (dry_run=true) 支持目录展开与复杂 Jinja2 重命名
 	srcDir := filepath.Join(tmpDir, "downloads", "Your.Name.2016.2160p.UHD.BluRay.Remux.HEVC.HDR.DTS-HD.MA.5.1-Kibo@ADE")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {

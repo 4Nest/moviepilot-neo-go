@@ -499,4 +499,37 @@ describe('FilesPage 目录重命名支持自动重命名目录内文件', () => 
     expect(onSelect).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalled()
   })
+
+  it('重命名弹窗点击「自动识别推荐名」时透传完整 path 与 src_storage（保留目录上下文）', async () => {
+    apiGetMock.mockImplementation(async (path: string) => {
+      if (path === 'system/setting/public/Storages') return { data: { value: [] } }
+      if (path === 'system/setting/Directories') return { data: { value: [] } }
+      if (path.startsWith('user/config/')) return {}
+      if (path === 'storage/usage/u115') return { configured: false }
+      if (path.startsWith('media/groups/')) return []
+      if (path === 'transfer/name') {
+        return { success: true, data: { name: 'Example Show (2024)/Season 1/Example Show S01E01 1080p.TestSub.mkv' } }
+      }
+      return null
+    })
+
+    renderPage()
+    const fileBtn = await screen.findByRole('button', { name: 'Demo.2024.1080p.mkv' })
+    const row = fileBtn.closest('div.h-\\[44px\\]') as HTMLElement
+    expect(row).toBeTruthy()
+
+    fireEvent.click(within(row).getByRole('button', { name: /重命名/ }))
+    const dialog = await screen.findByRole('dialog', { name: '重命名' })
+    fireEvent.click(within(dialog).getByRole('button', { name: /自动识别推荐名/ }))
+
+    await waitFor(() => {
+      expect(apiGetMock).toHaveBeenCalledWith(
+        'transfer/name',
+        expect.objectContaining({
+          path: '/Demo.2024.1080p.mkv',
+          src_storage: 'local',
+        }),
+      )
+    })
+  })
 })

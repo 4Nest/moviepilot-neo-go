@@ -3441,7 +3441,8 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	ctx := r.Context()
 	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
 	rawPathQuery := strings.TrimSpace(r.URL.Query().Get("path"))
-	if filename == "" && rawPathQuery != "" {
+	// 优先保留完整 path（含父目录上下文：字幕组/季号/年份/显式锚点），仅在未传 path 时回退裸 filename
+	if rawPathQuery != "" {
 		filename = rawPathQuery
 	}
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
