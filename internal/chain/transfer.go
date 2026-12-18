@@ -1389,6 +1389,15 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		normTargetCloud := normalizeCloudPathStr(cloudPath)
 		sameCloudTarget := normSrcCloud != "" && normSrcCloud == normTargetCloud
 
+		// 底线护栏：云端单文件改名移动严禁作用于云端文件夹（防止整季/剧集目录被误改名为 .mkv 并生成假 STRM）
+		if !sameCloudTarget && normSrcCloud != "" {
+			if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+				if srcStat, serr := ovHelper.StatCloudPath(ctx, storageSlug, normSrcCloud); serr == nil && srcStat != nil && srcStat.IsDir {
+					return c.failTask(ctx, task, outcome, fmt.Errorf("源云端路径是文件夹，禁止按单文件改名移动: %s", normSrcCloud), startedAt)
+				}
+			}
+		}
+
 		var (
 			finalCloudPath = normTargetCloud
 			compFailures   []string

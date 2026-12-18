@@ -2155,14 +2155,7 @@ func (s *Server) controlDownload(w http.ResponseWriter, r *http.Request, action 
 
 func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	type manualFileItem struct {
-		Storage    string `json:"storage"`
-		Path       string `json:"path"`
-		FileID     string `json:"fileid"`
-		Name       string `json:"name"`
-		Size       int64  `json:"size"`
-		SearchRoot string `json:"-"`
-	}
+	type manualFileItem = manualTransferFileItem
 	var req struct {
 		Path                  string           `json:"path"`
 		Src                   string           `json:"src"`
@@ -2284,11 +2277,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 若用户选中本地 BDMV 原盘（根目录 / BDMV / STREAM / 00001.m2ts 任一层），统一归位为整盘根目录并去重；
-	// 普通本地目录则复用共享的原盘/除杂护栏递归展开正片视频或子盘目录。
+	// 普通本地目录与云盘（u115 / u139）目录均复用共享的原盘/除杂护栏递归展开正片视频，严禁把文件夹当单文件重命名成 .mkv。
 	hintType := domain.NormalizeMediaType(req.MediaType)
 	expanded := make([]manualFileItem, 0, len(items))
 	seenBlurayRoots := make(map[string]bool)
+	preloadedU115Dirs := make(map[string][]cloud115.FileItem)
+	preloadedU139Dirs := make(map[string][]cloud139.FileItem)
 	dirExpanded := false
+	skippedCloudBlurays := 0
 	for _, it := range items {
 		stName := strings.ToLower(strings.TrimSpace(it.Storage))
 		if stName == "" || stName == "local" {
@@ -2326,12 +2322,37 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			it.SearchRoot = filepath.Dir(it.Path)
+			expanded = append(expanded, it)
+			continue
+		}
+
+		// 云端存储（115 / 移动云盘等）：区分文件夹与文件，文件夹递归展开正片视频并预热目录缓存
+		cloudRes, cloudErr := s.expandCloudManualTransferItem(ctx, stName, it)
+		if cloudErr != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: cloudErr.Error()})
+			return
+		}
+		if cloudRes != nil && cloudRes.Expanded {
+			dirExpanded = true
+			skippedCloudBlurays += cloudRes.SkippedBlurays
+			for k, v := range cloudRes.PreloadedU115 {
+				preloadedU115Dirs[k] = v
+			}
+			for k, v := range cloudRes.PreloadedU139 {
+				preloadedU139Dirs[k] = v
+			}
+			expanded = append(expanded, cloudRes.Items...)
+			continue
 		}
 		expanded = append(expanded, it)
 	}
 	items = expanded
 	if len(items) == 0 && dirExpanded {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目录内未发现可整理的正片视频文件"})
+		msg := "目录内未发现可整理的正片视频文件"
+		if skippedCloudBlurays > 0 {
+			msg = "目录内仅检测到云端蓝光原盘（BDMV），暂不支持拆散单文件整理"
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
 	}
 
@@ -2732,8 +2753,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	executeBatch := func(runCtx context.Context, queueKeys []string, itemCtxs []context.Context, itemCancels []context.CancelFunc) manualBatchSummary {
 		usedManualCompanions := make(map[string]bool, len(items)*2)
 		usedManualBlurayTargets := make(map[string]int, len(items))
-		cloudDirItemsCache := make(map[string][]cloud115.FileItem)
-		cloud139DirItemsCache := make(map[string][]cloud139.FileItem)
+		cloudDirItemsCache := make(map[string][]cloud115.FileItem, len(preloadedU115Dirs))
+		for k, v := range preloadedU115Dirs {
+			cloudDirItemsCache[k] = v
+		}
+		cloud139DirItemsCache := make(map[string][]cloud139.FileItem, len(preloadedU139Dirs))
+		for k, v := range preloadedU139Dirs {
+			cloud139DirItemsCache[k] = v
+		}
 		loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
 			if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
 				return nil
@@ -3013,6 +3040,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}
 			var cloudDirItems []cloud115.FileItem
 			var cloud139DirItems []cloud139.FileItem
+			cloudSrcIsDir := false
 			if srcStorage == "local" {
 				if isBlurayDir {
 					fileSize = chain.CalcBlurayDirSize(effectiveSrcPath)
@@ -3021,63 +3049,77 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if srcStorage == "u115" && s.deps.Cloud115 != nil && strings.TrimSpace(effectiveSrcPath) != "" {
 				cloudDirItems = loadCloudDirItems(effectiveSrcPath)
-				if remoteFileID == "" || fileSize <= 0 {
-					targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
-					for _, ci := range cloudDirItems {
+				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				for _, ci := range cloudDirItems {
+					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
 						if ci.IsDir {
-							continue
-						}
-						if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-							if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-								remoteFileID = strings.TrimSpace(ci.FileID)
-							}
-							if fileSize <= 0 && ci.Size > 0 {
-								fileSize = ci.Size
-							}
+							cloudSrcIsDir = true
 							break
 						}
+						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
+							remoteFileID = strings.TrimSpace(ci.FileID)
+						}
+						if fileSize <= 0 && ci.Size > 0 {
+							fileSize = ci.Size
+						}
+						break
 					}
 				}
-				if remoteFileID == "" || fileSize <= 0 {
+				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
 					if item, ierr := s.deps.Cloud115.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
-						if fileSize <= 0 && item.Size > 0 {
-							fileSize = item.Size
-						}
-						if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-							remoteFileID = strings.TrimSpace(item.FileID)
+						if item.IsDir {
+							cloudSrcIsDir = true
+						} else {
+							if fileSize <= 0 && item.Size > 0 {
+								fileSize = item.Size
+							}
+							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
+								remoteFileID = strings.TrimSpace(item.FileID)
+							}
 						}
 					}
 				}
 			} else if srcStorage == "u139" && s.deps.Cloud139 != nil && strings.TrimSpace(effectiveSrcPath) != "" {
 				// BUG-097：u139→u139 手动整理仅传路径时，同样严格反查 FileID、size 与同目录伴生文件列表
 				cloud139DirItems = loadCloud139DirItems(effectiveSrcPath)
-				if remoteFileID == "" || fileSize <= 0 {
-					targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
-					for _, ci := range cloud139DirItems {
+				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/")))
+				for _, ci := range cloud139DirItems {
+					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
 						if ci.IsDir {
-							continue
-						}
-						if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-							if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-								remoteFileID = strings.TrimSpace(ci.FileID)
-							}
-							if fileSize <= 0 && ci.Size > 0 {
-								fileSize = ci.Size
-							}
+							cloudSrcIsDir = true
 							break
 						}
+						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
+							remoteFileID = strings.TrimSpace(ci.FileID)
+						}
+						if fileSize <= 0 && ci.Size > 0 {
+							fileSize = ci.Size
+						}
+						break
 					}
 				}
-				if remoteFileID == "" || fileSize <= 0 {
+				if !cloudSrcIsDir && (remoteFileID == "" || fileSize <= 0) {
 					if item, ierr := s.deps.Cloud139.GetItemStrict(itemCtx, effectiveSrcPath); ierr == nil && item != nil {
-						if fileSize <= 0 && item.Size > 0 {
-							fileSize = item.Size
-						}
-						if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-							remoteFileID = strings.TrimSpace(item.FileID)
+						if item.IsDir {
+							cloudSrcIsDir = true
+						} else {
+							if fileSize <= 0 && item.Size > 0 {
+								fileSize = item.Size
+							}
+							if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
+								remoteFileID = strings.TrimSpace(item.FileID)
+							}
 						}
 					}
 				}
+			}
+			// 硬护栏：严禁对云端文件夹执行单文件云端改名/移动（防止把整个剧集目录重命名成 .mkv 并写入假 STRM）
+			if cloudSrcIsDir {
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": 源路径是云端文件夹，已阻止按单文件整理重命名")
+				continue
 			}
 			// 硬护栏：实际执行整理且未命中任何有效外部元数据 ID（且未由调用方显式指定外部 ID）时，
 			// 严禁静默降级用裸文件名上传 115 或写入媒体库/STRM，拦截为整理失败并写入 status=0 历史。

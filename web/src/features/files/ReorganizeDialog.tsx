@@ -659,6 +659,7 @@ export function ReorganizeDialog({
       api
         .get<TransferNamePreviewResp>('transfer/name', {
           filename: sampleFileName,
+          is_dir: activeSampleItem?.type === 'dir' ? true : undefined,
           dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
           tmdbid: validTmdbIdNum > 0 ? validTmdbIdNum : undefined,
@@ -711,6 +712,7 @@ export function ReorganizeDialog({
   }, [
     open,
     sampleFileName,
+    activeSampleItem?.type,
     targetPath,
     mediaType,
     validTmdbIdNum,
@@ -742,6 +744,8 @@ export function ReorganizeDialog({
         path: it.path,
         fileid: it.fileid || '',
         name: it.name || extractBaseName(it.path),
+        type: it.type || undefined,
+        is_dir: it.type === 'dir' ? true : undefined,
       }))
       const first = normalizedItems[0]
       const cleanDestRoot = targetPath.trim()
