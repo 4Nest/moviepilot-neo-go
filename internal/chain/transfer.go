@@ -207,6 +207,18 @@ type TransferCompleteEventPayload struct {
 	FileSize      int64               `json:"file_size,omitempty"`
 	TotalSize     int64               `json:"total_size,omitempty"`
 	ResourceTerm  string              `json:"resource_term,omitempty"`
+	ReleaseGroup  string              `json:"release_group,omitempty"`
+	ResourceType  string              `json:"resource_type,omitempty"`
+	VideoFormat   string              `json:"video_format,omitempty"`
+	VideoCodec    string              `json:"video_codec,omitempty"`
+	VideoBit      string              `json:"video_bit,omitempty"`
+	AudioCodec    string              `json:"audio_codec,omitempty"`
+	TorrentTitle  string              `json:"torrent_title,omitempty"`
+	OriginalTitle string              `json:"original_title,omitempty"`
+	Overview      string              `json:"overview,omitempty"`
+	IMDBID        string              `json:"imdb_id,omitempty"`
+	DoubanID      string              `json:"douban_id,omitempty"`
+	BangumiID     int                 `json:"bangumi_id,omitempty"`
 	Image         string              `json:"image,omitempty"`
 }
 
@@ -1658,7 +1670,16 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 	if fileSize <= 0 && strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local") && strings.TrimSpace(task.SrcPath) != "" {
 		fileSize = calcLocalPathSize(task.SrcPath)
 	}
-	var resTerm string
+	var (
+		resTerm      string
+		releaseGroup string
+		resourceType string
+		videoFormat  string
+		videoCodec   string
+		videoBit     string
+		audioCodec   string
+		torrentTitle string
+	)
 	if task.Parsed != nil {
 		var parts []string
 		for _, p := range []string{task.Parsed.ResourcePix, task.Parsed.ResourceType, task.Parsed.VideoEncode, task.Parsed.AudioEncode} {
@@ -1667,6 +1688,13 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 			}
 		}
 		resTerm = strings.Join(parts, " ")
+		releaseGroup = firstNonEmptyStr(strings.TrimSpace(task.Parsed.ResourceTeam), strings.TrimSpace(task.Parsed.ReleaseGroupSource))
+		resourceType = strings.TrimSpace(task.Parsed.ResourceType)
+		videoFormat = strings.TrimSpace(task.Parsed.ResourcePix)
+		videoCodec = strings.TrimSpace(task.Parsed.VideoEncode)
+		videoBit = strings.TrimSpace(task.Parsed.VideoBit)
+		audioCodec = strings.TrimSpace(task.Parsed.AudioEncode)
+		torrentTitle = strings.TrimSpace(task.Parsed.OriginalName)
 	}
 	payload := TransferCompleteEventPayload{
 		TransferID:    transferID,
@@ -1683,14 +1711,26 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		FileSize:      fileSize,
 		TotalSize:     fileSize,
 		ResourceTerm:  resTerm,
+		ReleaseGroup:  releaseGroup,
+		ResourceType:  resourceType,
+		VideoFormat:   videoFormat,
+		VideoCodec:    videoCodec,
+		VideoBit:      videoBit,
+		AudioCodec:    audioCodec,
+		TorrentTitle:  torrentTitle,
 	}
 	if task.Media != nil {
 		payload.TMDBID = task.Media.TMDBID
 		payload.Title = task.Media.Title
+		payload.OriginalTitle = strings.TrimSpace(task.Media.OriginalTitle)
 		payload.Year = strings.TrimSpace(task.Media.Year)
 		payload.VoteAverage = task.Media.VoteAverage
 		payload.Category = strings.TrimSpace(task.Media.Category)
 		payload.MediaType = task.Media.Type
+		payload.Overview = strings.TrimSpace(task.Media.Overview)
+		payload.IMDBID = strings.TrimSpace(task.Media.IMDBID)
+		payload.DoubanID = strings.TrimSpace(task.Media.DoubanID)
+		payload.BangumiID = task.Media.BangumiID
 		payload.Image = firstNonEmptyStr(task.Media.BackdropPath, task.Media.PosterPath)
 	}
 	return payload
