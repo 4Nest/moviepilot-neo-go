@@ -34,15 +34,19 @@ type SiteAutoSyncRepository interface {
 
 // SiteChain 编排站点认证、CookieCloud 安全增量同步、24 解析器数据刷新与健康熔断。
 type SiteChain struct {
-	registry   *indexer.BundleRegistry
-	auth       *indexer.SiteAuthManager
-	sentinel   *indexer.SiteHealthSentinel
-	userdata   *indexer.UserDataEngine
-	spiders    *indexer.SpiderRegistry
-	repo       SiteRepository
-	httpClient *http.Client
-	logger     *slog.Logger
-	ccSyncMu   sync.Mutex
+	registry      *indexer.BundleRegistry
+	auth          *indexer.SiteAuthManager
+	sentinel      *indexer.SiteHealthSentinel
+	userdata      *indexer.UserDataEngine
+	spiders       *indexer.SpiderRegistry
+	repo          SiteRepository
+	events        domain.EventPublisher
+	msgStateStore SiteMessageStateStore
+	proxyURLFn    func(context.Context) string
+	httpClient    *http.Client
+	logger        *slog.Logger
+	ccSyncMu      sync.Mutex
+	msgCheckMu    sync.Mutex
 }
 
 // SetLogger 注入站点与 RSS 抓取日志记录器，并透传至认证管理器与用户数据引擎。
@@ -84,6 +88,21 @@ func (c *SiteChain) SetHTTPClient(cli *http.Client) {
 // SetSpiders 注入站点爬虫注册表，供 SUBSCRIBE_MODE=spider 站点列表页增量抓取复用。
 func (c *SiteChain) SetSpiders(r *indexer.SpiderRegistry) {
 	c.spiders = r
+}
+
+// SetEventPublisher 注入事件总线发布器，用于广播站内信新到达事件。
+func (c *SiteChain) SetEventPublisher(pub domain.EventPublisher) {
+	c.events = pub
+}
+
+// SetMessageStateStore 注入站内信去重持久化存储（L4 通常直接注入 DBSiteRepository）。
+func (c *SiteChain) SetMessageStateStore(store SiteMessageStateStore) {
+	c.msgStateStore = store
+}
+
+// SetProxyURLResolver 注入系统全局代理地址读取回调，使启用单站代理（site.Proxy=true）的站点自动走代理。
+func (c *SiteChain) SetProxyURLResolver(fn func(context.Context) string) {
+	c.proxyURLFn = fn
 }
 
 // GetAuthSites 对应 GET /api/v1/site/auth。
@@ -1391,6 +1410,10 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 		sem            = make(chan struct{}, maxConcurrency)
 		wg             sync.WaitGroup
 	)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+	if closeProxy != nil {
+		defer closeProxy()
+	}
 	for _, st := range sites {
 		if st.Def.Public {
 			continue
@@ -1411,7 +1434,8 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			case <-ctx.Done():
 				return
 			}
-			ud, uerr := c.userdata.FetchAndParse(ctx, site)
+			cli := c.selectSiteClient(site, proxyCli)
+			ud, uerr := c.userdata.FetchAndParseWithClient(ctx, cli, site)
 			if uerr != nil {
 				if c.sentinel != nil {
 					c.sentinel.RecordFailure(ctx, site.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")
@@ -1500,7 +1524,11 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	}
 	startAt := time.Now()
 	siteLabel := firstNonEmptyStr(matched.Runtime.Name, matched.Def.Name, matched.Def.Domain)
-	ud, uerr := c.userdata.FetchAndParse(ctx, matched)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+	if closeProxy != nil {
+		defer closeProxy()
+	}
+	ud, uerr := c.userdata.FetchAndParseWithClient(ctx, c.selectSiteClient(matched, proxyCli), matched)
 	if uerr != nil {
 		if c.sentinel != nil {
 			c.sentinel.RecordFailure(ctx, matched.Def.Domain, uerr.Error(), ud != nil && ud.ErrMsg != "")

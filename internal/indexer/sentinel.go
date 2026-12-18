@@ -135,6 +135,7 @@ func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 }
 
 // RecordSuccess 清除站点全部异常与熔断状态，并同步持久化成功状态。
+// 若该站点此前曾触发熔断告警，则广播 EventSiteHealthRecovered 恢复事件。
 func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	norm := NormalizeDomain(domainRaw)
 	if norm == "" {
@@ -143,12 +144,30 @@ func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	s.mu.Lock()
 	prev := s.states[norm]
 	hadTripped := prev != nil && (prev.circuitUntil != nil || prev.alerted)
+	prevAlerted := prev != nil && prev.alerted
+	prevAuthFailed := prev != nil && prev.authFailed
+	prevReason := ""
+	prevFails := 0
+	if prev != nil {
+		prevReason = prev.lastError
+		prevFails = prev.consecutiveFails
+	}
 	logger := s.logger
 	hook := s.persistHook
+	events := s.events
 	delete(s.states, norm)
 	s.mu.Unlock()
 	if hadTripped && logger != nil {
 		logger.Info(fmt.Sprintf("站点[%s]恢复健康，已解除熔断", norm), "site", norm, "reason", "recovered")
+	}
+	if prevAlerted && events != nil {
+		events.Publish(context.Background(), domain.EventSiteHealthRecovered, map[string]any{
+			"domain":            norm,
+			"prev_auth_failed":  prevAuthFailed,
+			"prev_reason":       prevReason,
+			"consecutive_fails": prevFails,
+			"recovered_at":      time.Now().UTC().Format(time.RFC3339),
+		})
 	}
 	if hook != nil {
 		hook(norm, true, "")
@@ -222,6 +241,7 @@ func (s *SiteHealthSentinel) RecordFailure(ctx context.Context, domainRaw, reaso
 			"auth_failed":       authFailed,
 			"consecutive_fails": fails,
 			"circuit_until":     untilCopy,
+			"cooldown_minutes":  cooldownMin,
 		})
 	}
 	return alertDue

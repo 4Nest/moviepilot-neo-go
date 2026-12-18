@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Copy,
   KeyRound,
+  Mail,
   RefreshCw,
   RotateCcw,
   Save,
@@ -118,8 +119,11 @@ export function SiteSettingsTab({
     return `${window.location.origin}/cookiecloud`
   }, [])
 
-  // 健康与熔断保护卡字段
+  // 健康与熔断保护 & 站点消息推送卡字段
   const [failThreshold, setFailThreshold] = useState(3)
+  const [healthAlertEnabled, setHealthAlertEnabled] = useState(true)
+  const [siteMessageEnabled, setSiteMessageEnabled] = useState(true)
+  const [siteMessageInterval, setSiteMessageInterval] = useState(30)
   const [resetAllConfirmOpen, setResetAllConfirmOpen] = useState(false)
 
   // 服务端基线值（用于精确计算各卡脏态与「放弃」回滚）
@@ -144,6 +148,18 @@ export function SiteSettingsTab({
         Number.isFinite(Number(sn.sentinel_fail_threshold)) && Number(sn.sentinel_fail_threshold) > 0
           ? Number(sn.sentinel_fail_threshold)
           : 3,
+      healthAlertEnabled:
+        typeof sn.site_health_alert_enabled === 'boolean'
+          ? sn.site_health_alert_enabled
+          : parseEnvBool(sn.site_health_alert_enabled, true),
+      siteMessageEnabled:
+        typeof sn.site_message_enabled === 'boolean'
+          ? sn.site_message_enabled
+          : parseEnvBool(sn.site_message_enabled, true),
+      siteMessageInterval:
+        Number.isFinite(Number(sn.site_message_interval)) && Number(sn.site_message_interval) >= 5
+          ? Math.min(1440, Number(sn.site_message_interval))
+          : 30,
     }
   }, [envQ.data, siteNetQ.data])
 
@@ -171,7 +187,18 @@ export function SiteSettingsTab({
     setCcEnableLocal(baseline.ccEnableLocal)
     setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
     setFailThreshold(baseline.failThreshold)
-  }, [siteNetQ.data, baseline.ccEnableLocal, baseline.ccOnlyOnInvalid, baseline.failThreshold])
+    setHealthAlertEnabled(baseline.healthAlertEnabled)
+    setSiteMessageEnabled(baseline.siteMessageEnabled)
+    setSiteMessageInterval(baseline.siteMessageInterval)
+  }, [
+    siteNetQ.data,
+    baseline.ccEnableLocal,
+    baseline.ccOnlyOnInvalid,
+    baseline.failThreshold,
+    baseline.healthAlertEnabled,
+    baseline.siteMessageEnabled,
+    baseline.siteMessageInterval,
+  ])
 
   const selectedAuthSpec = useMemo(() => {
     const list = siteAuthQ.data?.available_sites || []
@@ -196,8 +223,23 @@ export function SiteSettingsTab({
 
   const sentinelDirtyCount = useMemo(() => {
     if (!dataReady) return 0
-    return (failThreshold || 3) !== baseline.failThreshold ? 1 : 0
-  }, [dataReady, failThreshold, baseline.failThreshold])
+    let n = 0
+    if ((failThreshold || 3) !== baseline.failThreshold) n += 1
+    if (healthAlertEnabled !== baseline.healthAlertEnabled) n += 1
+    if (siteMessageEnabled !== baseline.siteMessageEnabled) n += 1
+    if ((siteMessageInterval || 30) !== baseline.siteMessageInterval) n += 1
+    return n
+  }, [
+    dataReady,
+    failThreshold,
+    healthAlertEnabled,
+    siteMessageEnabled,
+    siteMessageInterval,
+    baseline.failThreshold,
+    baseline.healthAlertEnabled,
+    baseline.siteMessageEnabled,
+    baseline.siteMessageInterval,
+  ])
 
   const totalDirtyCount = ccDirtyCount + sentinelDirtyCount
   const isDirty = totalDirtyCount > 0
@@ -220,6 +262,9 @@ export function SiteSettingsTab({
     setGlobalUa(baseline.globalUa)
     setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
     setFailThreshold(baseline.failThreshold)
+    setHealthAlertEnabled(baseline.healthAlertEnabled)
+    setSiteMessageEnabled(baseline.siteMessageEnabled)
+    setSiteMessageInterval(baseline.siteMessageInterval)
   }
 
   const siteAuthMut = useMutation({
@@ -294,15 +339,32 @@ export function SiteSettingsTab({
       const res = await api.post<unknown>('system/setting/SiteNetwork', {
         ...serverNet,
         sentinel_fail_threshold: Math.max(1, failThreshold || 3),
+        site_health_alert_enabled: healthAlertEnabled,
+        site_message_enabled: siteMessageEnabled,
+        site_message_interval: Math.min(1440, Math.max(5, siteMessageInterval || 30)),
       })
-      const fail = getApiFailureMessage(res, '保存熔断阈值失败，请稍后重试')
+      const fail = getApiFailureMessage(res, '保存站点健康与消息推送配置失败，请稍后重试')
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
-      toast.success('熔断阈值已保存')
+      toast.success('站点健康与消息推送配置已保存')
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存熔断阈值失败，请稍后重试'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存站点健康与消息推送配置失败，请稍后重试'),
+  })
+
+  const checkSiteMessagesMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.post<{ success?: boolean; message?: string }>('site/messages/check', {})
+      const fail = getApiFailureMessage(res, '巡检站点站内信失败，请稍后重试')
+      if (fail) throw new Error(fail)
+      return res
+    },
+    onSuccess: res => {
+      toast.success(res?.message || '站点站内信巡检已完成')
+      void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '巡检站点站内信失败，请稍后重试'),
   })
 
   // 底部 UnsavedChangesBar 统一保存全部脏卡（合并单次 SiteNetwork 提交，避免并发覆写）
@@ -334,6 +396,9 @@ export function SiteSettingsTab({
 
       if (sentinelDirtyCount > 0) {
         nextNet.sentinel_fail_threshold = Math.max(1, failThreshold || 3)
+        nextNet.site_health_alert_enabled = healthAlertEnabled
+        nextNet.site_message_enabled = siteMessageEnabled
+        nextNet.site_message_interval = Math.min(1440, Math.max(5, siteMessageInterval || 30))
         needUpdateNet = true
       }
 
@@ -697,14 +762,24 @@ export function SiteSettingsTab({
               <ShieldAlert className="h-[17px] w-[17px]" aria-hidden="true" />
             </div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康与熔断保护</h2>
+              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康熔断与站点推送</h2>
               <Badge tone={circuitSites.length > 0 ? 'err' : 'ok'}>
                 {circuitSites.length > 0 ? `${circuitSites.length} 异常` : '全部正常'}
               </Badge>
               {sentinelDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={checkSiteMessagesMut.isPending}
+              loading={checkSiteMessagesMut.isPending}
+              onClick={() => checkSiteMessagesMut.mutate()}
+            >
+              <Mail className="h-3.5 w-3.5" />
+              巡检站内信
+            </Button>
             <Button
               size="sm"
               variant="secondary"
@@ -727,17 +802,60 @@ export function SiteSettingsTab({
           </div>
         </header>
 
-        <div className="p-[18px] grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4 items-end">
-          <div>
-            <Label htmlFor={`${formId}-fail-threshold`}>连续失败熔断阈值</Label>
-            <NumberInput
-              id={`${formId}-fail-threshold`}
-              min={1}
-              max={20}
-              unit="次"
-              value={failThreshold}
-              onValueChange={setFailThreshold}
-            />
+        <div className="p-[18px] space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-end">
+            <div>
+              <Label htmlFor={`${formId}-fail-threshold`}>连续失败熔断阈值</Label>
+              <NumberInput
+                id={`${formId}-fail-threshold`}
+                min={1}
+                max={20}
+                unit="次"
+                value={failThreshold}
+                onValueChange={setFailThreshold}
+              />
+            </div>
+
+            <div className="mp-switch-card flex items-center justify-between h-8.5">
+              <label
+                htmlFor={`${formId}-health-alert`}
+                className="text-xs font-medium text-[var(--fg-primary)] cursor-pointer select-none flex-1"
+              >
+                站点异常告警推送
+              </label>
+              <Switch
+                id={`${formId}-health-alert`}
+                checked={healthAlertEnabled}
+                onCheckedChange={setHealthAlertEnabled}
+              />
+            </div>
+
+            <div className="mp-switch-card flex items-center justify-between h-8.5">
+              <label
+                htmlFor={`${formId}-site-msg`}
+                className="text-xs font-medium text-[var(--fg-primary)] cursor-pointer select-none flex-1"
+              >
+                站内信定时巡检推送
+              </label>
+              <Switch
+                id={`${formId}-site-msg`}
+                checked={siteMessageEnabled}
+                onCheckedChange={setSiteMessageEnabled}
+              />
+            </div>
+
+            <div>
+              <Label htmlFor={`${formId}-site-msg-interval`}>站内信巡检间隔</Label>
+              <NumberInput
+                id={`${formId}-site-msg-interval`}
+                min={5}
+                max={1440}
+                unit="分钟"
+                disabled={!siteMessageEnabled}
+                value={siteMessageInterval}
+                onValueChange={setSiteMessageInterval}
+              />
+            </div>
           </div>
 
           {circuitSites.length === 0 ? (

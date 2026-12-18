@@ -236,6 +236,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		siteStatFlush.Record(dom, ok, errMsg)
 	})
 	siteSentinel.SetResetHook(siteStatFlush.Discard)
+	applySiteNetworkConfig(ctx, database, cfgMgr, siteSentinel, nil)
 	spiderReg := indexer.NewSpiderRegistry(nil, nil)
 	userDataEng := indexer.NewUserDataEngine(nil)
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
@@ -575,6 +576,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	siteChain := chain.NewSiteChain(siteReg, siteAuthMgr, siteSentinel, userDataEng, siteRepo)
 	siteChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	siteChain.SetSpiders(spiderReg)
+	siteChain.SetEventPublisher(bus)
+	siteChain.SetMessageStateStore(siteRepo)
+	siteChain.SetProxyURLResolver(func(rctx context.Context) string {
+		if p := resolveProxyHostFromDB(rctx, database); p != "" {
+			return p
+		}
+		if cfgMgr != nil {
+			return strings.TrimSpace(cfgMgr.GetString(rctx, "PROXY_HOST", ""))
+		}
+		return ""
+	})
 	metaAdapter := chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli)
 	mediaChain := chain.NewMediaChain(recognizer, metaAdapter)
 	if catMatcher != nil {
@@ -998,6 +1010,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "NeoWarpConfig":
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
+		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL":
+			applySiteNetworkConfig(c, database, cfgMgr, siteSentinel, sched)
 		}
 	})
 
@@ -1011,6 +1025,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	eventUnsubs = append(eventUnsubs, msSnapshotSyncer.Close)
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
 	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain))
+	eventUnsubs = append(eventUnsubs, bindSiteNotificationEvents(bus, database, notifier))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	if bus != nil {
 		eventUnsubs = append(eventUnsubs, bus.Subscribe(domain.EventMediaServerRefresh, func(_ context.Context, _ domain.Event) {
@@ -1418,6 +1433,41 @@ func registerBuiltinSchedulerJobs(
 				Changed: len(res) > 0,
 				Summary: fmt.Sprintf("已刷新 %d 个站点用户数据", len(res)),
 				Metrics: map[string]any{"count": len(res), "succeeded": len(res)},
+			})
+			return nil
+		},
+		scheduler.JobSiteMessageCheck: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if siteChain == nil {
+				return nil
+			}
+			policy := loadSiteNotificationPolicy(ctx, database, cfgMgr)
+			if !policy.SiteMessageEnabled {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "站点站内信巡检已关闭，跳过本次检查",
+				})
+				return nil
+			}
+			rep, err := siteChain.CheckUnreadMessages(ctx, "", 4)
+			if err != nil {
+				return err
+			}
+			summary := fmt.Sprintf("巡检 %d 站，发现 %d 条新站内信", rep.CheckedSites, rep.NewMessages)
+			if rep.BaselinedCount > 0 {
+				summary += fmt.Sprintf("，建基线归档 %d 条历史未读", rep.BaselinedCount)
+			}
+			if rep.FailedSites > 0 {
+				summary += fmt.Sprintf("，异常 %d 站", rep.FailedSites)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: rep.NewMessages > 0 || rep.BaselinedCount > 0 || rep.FailedSites > 0,
+				Summary: summary,
+				Metrics: map[string]any{
+					"checked":      rep.CheckedSites,
+					"new_messages": rep.NewMessages,
+					"baselined":    rep.BaselinedCount,
+					"failed":       rep.FailedSites,
+				},
 			})
 			return nil
 		},
@@ -1842,6 +1892,14 @@ func registerBuiltinSchedulerJobs(
 			if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
 				overrides[scheduler.JobCookieCloud] = scheduler.BuiltinOverride{Trigger: trig}
 			}
+		}
+	}
+	sitePolicy := loadSiteNotificationPolicy(context.Background(), database, cfgMgr)
+	if !sitePolicy.SiteMessageEnabled {
+		overrides[scheduler.JobSiteMessageCheck] = scheduler.BuiltinOverride{Disabled: true}
+	} else if sitePolicy.SiteMessageInterval != defaultSiteMessageIntervalMinutes {
+		if trig, err := scheduler.NewIntervalTrigger(time.Duration(sitePolicy.SiteMessageInterval)*time.Minute, 3*time.Minute); err == nil {
+			overrides[scheduler.JobSiteMessageCheck] = scheduler.BuiltinOverride{Trigger: trig}
 		}
 	}
 	_ = sched.RegisterBuiltins(handlers, overrides)

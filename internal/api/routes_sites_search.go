@@ -40,6 +40,7 @@ func (s *Server) registerSiteAndSearchRoutes() {
 	s.mux.HandleFunc("GET /api/v1/site/rss", s.RequireAdmin(s.handleListRssSites))
 	s.mux.HandleFunc("GET /api/v1/site/userdata/latest", s.RequireAdmin(s.handleSiteUserDataLatest))
 	s.mux.HandleFunc("POST /api/v1/site/userdata/refresh", s.RequireAdmin(s.handleSiteUserDataRefresh))
+	s.mux.HandleFunc("POST /api/v1/site/messages/check", s.RequireAdmin(s.handleSiteMessagesCheck))
 	s.mux.HandleFunc("POST /api/v1/site/cookiecloud", s.RequireInteractiveAdmin(s.handleSiteCookieCloudSync))
 	s.mux.HandleFunc("POST /api/v1/site/{id}/cookiecloud-blacklist", s.RequireInteractiveAdmin(s.handleSiteCookieCloudBlacklist))
 	s.mux.HandleFunc("POST /api/v1/site/circuit/reset", s.RequireInteractiveAdmin(s.handleSiteCircuitReset))
@@ -1275,6 +1276,57 @@ func (s *Server) handleSiteUserDataRefresh(w http.ResponseWriter, r *http.Reques
 		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: fmt.Sprintf("已刷新 %d 个站点数据", len(list)), Data: list})
+}
+
+// handleSiteMessagesCheck 手动触发全部或单个站点的未读站内信巡检与增量推送。
+func (s *Server) handleSiteMessagesCheck(w http.ResponseWriter, r *http.Request) {
+	if s.deps.SiteChain == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "站点链未初始化"})
+		return
+	}
+	var req struct {
+		Domain string `json:"domain"`
+		SiteID int64  `json:"site_id"`
+	}
+	_ = decodeJSONBody(r, &req)
+	target := strings.TrimSpace(req.Domain)
+	if target == "" && req.SiteID > 0 {
+		target = strconv.FormatInt(req.SiteID, 10)
+	}
+	start := time.Now()
+	report, err := s.deps.SiteChain.CheckUnreadMessages(r.Context(), target, 4)
+	elapsedMs := time.Since(start).Milliseconds()
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSearch).WarnContext(r.Context(), "手动巡检站点站内信失败",
+				"site", target,
+				"elapsed_ms", elapsedMs,
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	msg := fmt.Sprintf("已巡检 %d 个站点，发现 %d 条新站内信", report.CheckedSites, report.NewMessages)
+	if report.BaselinedCount > 0 {
+		msg += fmt.Sprintf("（首次建基线归档 %d 条历史未读）", report.BaselinedCount)
+	}
+	if report.FailedSites > 0 {
+		msg += fmt.Sprintf("，异常 %d 站", report.FailedSites)
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSearch).InfoContext(r.Context(), "手动巡检站点站内信完成",
+			"site", target,
+			"checked", report.CheckedSites,
+			"new_messages", report.NewMessages,
+			"baselined", report.BaselinedCount,
+			"failed", report.FailedSites,
+			"elapsed_ms", elapsedMs,
+			"actor", actorFromContext(r.Context()),
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: report})
 }
 
 // handleSiteCookieCloudBlacklist 切换站点 CookieCloud 同步黑名单（对齐老 Neo site/{id}/cookiecloud-blacklist）。

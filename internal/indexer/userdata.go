@@ -61,10 +61,11 @@ type SiteUserData struct {
 	Leeching       int         `json:"leeching"`
 	SeedingSize    int64       `json:"seeding_size"`
 	LeechingSize   int64       `json:"leeching_size"`
-	SeedingInfo    [][]float64 `json:"seeding_info"` // API 投影二维数组 [[seeders, size], ...]
-	MessageUnread  int         `json:"message_unread"`
-	ErrMsg         string      `json:"err_msg,omitempty"`
-	UpdatedAt      time.Time   `json:"updated_at"`
+	SeedingInfo           [][]float64 `json:"seeding_info"` // API 投影二维数组 [[seeders, size], ...]
+	MessageUnread         int         `json:"message_unread"`
+	MessageUnreadContents [][]string  `json:"message_unread_contents,omitempty"` // 存量表契约 [[title, date, content], ...]
+	ErrMsg                string      `json:"err_msg,omitempty"`
+	UpdatedAt             time.Time   `json:"updated_at"`
 }
 
 // SeedingInfoDBMap 兼容存量数据库 siteuserdata.seeding_info JSON 对象 `{}` 存储约束。

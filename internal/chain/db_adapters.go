@@ -239,18 +239,62 @@ func (r *DBSiteRepository) SaveSiteUserData(ctx context.Context, data *indexer.S
 	}
 	// 严格兼容存量 siteuserdata.seeding_info 表存 JSON 对象 {} 约束
 	seedingJSON, _ := json.Marshal(data.SeedingInfoDBMap())
+	var unreadContents any
+	if len(data.MessageUnreadContents) > 0 {
+		if b, err := json.Marshal(data.MessageUnreadContents); err == nil {
+			unreadContents = string(b)
+		}
+	}
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO siteuserdata (
 			domain, name, username, userid, user_level, join_at, bonus,
 			upload, download, ratio, seeding, leeching, seeding_size, leeching_size,
-			seeding_info, message_unread, err_msg, updated_day, updated_time
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			seeding_info, message_unread, message_unread_contents, err_msg, updated_day, updated_time
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		data.Domain, data.SiteName, data.Username, data.UserID, data.UserLevel, data.JoinAt, data.Bonus,
 		float64(data.Upload), float64(data.Download), data.Ratio, float64(data.Seeding), float64(data.Leeching),
-		float64(data.SeedingSize), float64(data.LeechingSize), string(seedingJSON), data.MessageUnread, data.ErrMsg,
+		float64(data.SeedingSize), float64(data.LeechingSize), string(seedingJSON), data.MessageUnread, unreadContents, data.ErrMsg,
 		now.Format("2006-01-02"), now.Format("15:04:05"),
 	)
 	return err
+}
+
+const siteMessageStateConfigKey = "SiteMessageSentState"
+
+// LoadSiteMessageState 从 systemconfig 读取持久化的站点站内信去重基线状态。
+func (r *DBSiteRepository) LoadSiteMessageState(ctx context.Context) (*SiteMessageState, error) {
+	if r == nil || r.db == nil {
+		return newEmptySiteMessageState(), nil
+	}
+	raw, ok, err := r.db.GetConfig(ctx, siteMessageStateConfigKey)
+	if err != nil || !ok || raw == nil {
+		return newEmptySiteMessageState(), err
+	}
+	b, merr := json.Marshal(raw)
+	if merr != nil {
+		return newEmptySiteMessageState(), merr
+	}
+	var st SiteMessageState
+	if uerr := json.Unmarshal(b, &st); uerr != nil {
+		return newEmptySiteMessageState(), uerr
+	}
+	if st.Domains == nil {
+		st.Domains = make(map[string]*SiteDomainMessageState)
+	}
+	for _, ds := range st.Domains {
+		if ds != nil && ds.Seen == nil {
+			ds.Seen = make(map[string]int64)
+		}
+	}
+	return &st, nil
+}
+
+// SaveSiteMessageState 将站点站内信去重基线状态原子写回 systemconfig。
+func (r *DBSiteRepository) SaveSiteMessageState(ctx context.Context, state *SiteMessageState) error {
+	if r == nil || r.db == nil || state == nil {
+		return nil
+	}
+	return r.db.SetConfig(ctx, siteMessageStateConfigKey, state)
 }
 
 // ==================== DBSubscribeRepository ====================

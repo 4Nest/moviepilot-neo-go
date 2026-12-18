@@ -61,8 +61,8 @@ func TestCronParsingAndNext(t *testing.T) {
 
 func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 	specs := BuiltinJobSpecs()
-	if len(specs) != 11 {
-		t.Fatalf("应预置 11 项内置核心任务，实际 %d", len(specs))
+	if len(specs) != 12 {
+		t.Fatalf("应预置 12 项内置核心任务，实际 %d", len(specs))
 	}
 	expectedIDs := []string{
 		JobCookieCloud,
@@ -75,6 +75,7 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		JobDataCleanup,
 		JobUserAuth,
 		JobSiteDataRefresh,
+		JobSiteMessageCheck,
 		JobStrmAuditAndLifeSync,
 	}
 
@@ -84,11 +85,11 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		handlers[id] = func(context.Context, ProgressReporter) error { return nil }
 	}
 	if err := sched.RegisterBuiltins(handlers, nil); err != nil {
-		t.Fatalf("批量注册 11 项内置任务失败: %v", err)
+		t.Fatalf("批量注册 12 项内置任务失败: %v", err)
 	}
 	list := sched.List()
-	if len(list) != 11 {
-		t.Fatalf("已注册任务数应为 11，实际 %d", len(list))
+	if len(list) != 12 {
+		t.Fatalf("已注册任务数应为 12，实际 %d", len(list))
 	}
 }
 

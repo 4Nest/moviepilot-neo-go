@@ -7,7 +7,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-// 11 项内置核心定时任务唯一 ID 常量。
+// 12 项内置核心定时任务唯一 ID 常量。
 const (
 	JobCookieCloud          = "cookiecloud"
 	JobNewSubscribeSearch   = "new_subscribe_search"
@@ -19,6 +19,7 @@ const (
 	JobDataCleanup          = "data_cleanup"
 	JobUserAuth             = "user_auth"
 	JobSiteDataRefresh      = "sitedata_refresh"
+	JobSiteMessageCheck     = "site_message_check"
 	JobStrmAuditAndLifeSync = "strm_audit_and_life_event"
 )
 
@@ -35,7 +36,7 @@ type BuiltinJobSpec struct {
 	CoalesceTriggers bool
 }
 
-// BuiltinJobSpecs 返回全部 11 项内置核心定时任务的默认定义列表。
+// BuiltinJobSpecs 返回全部 12 项内置核心定时任务的默认定义列表。
 func BuiltinJobSpecs() []BuiltinJobSpec {
 	return []BuiltinJobSpec{
 		{
@@ -109,6 +110,14 @@ func BuiltinJobSpecs() []BuiltinJobSpec {
 			Provider:        "[系统]",
 			LogScope:        domain.ScopeSearch,
 			DefaultInterval: 6 * time.Hour,
+		},
+		{
+			ID:              JobSiteMessageCheck,
+			Name:            "站点站内信巡检",
+			Provider:        "[系统]",
+			LogScope:        domain.ScopeSearch,
+			DefaultInterval: 30 * time.Minute,
+			InitialDelay:    3 * time.Minute,
 		},
 		{
 			ID:              JobStrmAuditAndLifeSync,

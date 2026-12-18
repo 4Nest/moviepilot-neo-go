@@ -109,7 +109,7 @@ SUPERUSER_PASSWORD=FullAdmin@2026!
 		t.Fatalf("SPA 首页未嵌入真实 React 19 Vite 构建脚本: %s", string(spaHTML))
 	}
 
-	// 3. 验证站点认证状态与内置 11 项定时任务已全部就绪
+	// 3. 验证站点认证状态与内置 12 项定时任务已全部就绪
 	siteAuthRes := authReq(http.MethodGet, "/api/v1/site/auth", nil)
 	if siteAuthRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/site/auth 失败: %d", siteAuthRes.StatusCode)
@@ -120,8 +120,8 @@ SUPERUSER_PASSWORD=FullAdmin@2026!
 	var schedList []map[string]any
 	_ = json.NewDecoder(schedRes.Body).Decode(&schedList)
 	schedRes.Body.Close()
-	if len(schedList) < 11 {
-		t.Fatalf("内置调度器应注册 11 项核心任务，实际=%d", len(schedList))
+	if len(schedList) < 12 {
+		t.Fatalf("内置调度器应注册 12 项核心任务，实际=%d", len(schedList))
 	}
 
 	// 4. 验证工作流 CRUD 与保存画布不覆盖 execution_state

@@ -33,8 +33,10 @@ const (
 	EventWebhookReceived    EventType = "webhook.received"
 
 	// 站点与认证事件
-	EventSiteAuthChanged   EventType = "site.auth_changed"
-	EventSiteHealthTripped EventType = "site.health_tripped"
+	EventSiteAuthChanged     EventType = "site.auth_changed"
+	EventSiteHealthTripped   EventType = "site.health_tripped"
+	EventSiteHealthRecovered EventType = "site.health_recovered"
+	EventSiteMessageReceived EventType = "site.message_received"
 
 	// 插件、消息交互与系统事件
 	EventAuthIntercept      EventType = "auth.intercept"
