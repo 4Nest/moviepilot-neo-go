@@ -3314,6 +3314,9 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 		return
 	}
 	cleanSrc := filepath.Clean(strings.TrimSpace(task.SrcPath))
+	if strings.TrimSpace(strmPath) != "" && sameLocalPathString(cleanSrc, strmPath) {
+		return
+	}
 	if !isSafeDeletableLocalSource(cleanSrc, proj) {
 		if c.deps.Logger != nil && cleanSrc != "" && cleanSrc != "." {
 			c.deps.Logger.WarnContext(ctx, "移动模式跳过不安全的本地源路径清理", "src", task.SrcPath)

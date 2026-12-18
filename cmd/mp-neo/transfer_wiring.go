@@ -127,16 +127,15 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		return mode, "", nil
 	}
 	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
-	if sameLocalFile(src, dst, srcInfo) {
-		if normMode == "move" {
-			absSrc, err1 := filepath.Abs(src)
-			absDst, err2 := filepath.Abs(dst)
-			if err1 == nil && err2 == nil && absSrc != absDst {
-				if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
-					return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
-				}
-				return chain.TransferModeLocalMove, "", nil
+	// 若目标路径是指向源文件的符号链接（例如旧软链模式切为移动模式），
+	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
+	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
+	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
+		if normMode == "move" && isDistinctHardlinkPair(src, dst) {
+			if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+				return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
 			}
+			return chain.TransferModeLocalMove, "", nil
 		}
 		return mode, "", nil
 	}
@@ -377,6 +376,50 @@ func sameLocalFile(src, dst string, srcInfo os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+// isSymlinkTargetFromRegularSource 判断 src 是否为常规文件且 dst 为已存在的符号链接，
+// 用于在移动模式下放行 os.Rename/copyFileAtomic 原子替换目标软链而非误删源文件。
+func isSymlinkTargetFromRegularSource(src, dst string) bool {
+	srcLInfo, err := os.Lstat(src)
+	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
+		return false
+	}
+	dstLInfo, err := os.Lstat(dst)
+	if err != nil || dstLInfo.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	return true
+}
+
+// isDistinctHardlinkPair 严格判断 src 与 dst 是否为指向同一 inode 的两个不同真实目录项（硬链接对），
+// 排除符号链接文件与父目录 symlink 别名，任何解析失败均保守返回 false。
+func isDistinctHardlinkPair(src, dst string) bool {
+	absSrc, err1 := filepath.Abs(src)
+	absDst, err2 := filepath.Abs(dst)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	srcLInfo, err := os.Lstat(absSrc)
+	if err != nil || srcLInfo.Mode()&os.ModeSymlink != 0 || srcLInfo.IsDir() {
+		return false
+	}
+	dstLInfo, err := os.Lstat(absDst)
+	if err != nil || dstLInfo.Mode()&os.ModeSymlink != 0 || dstLInfo.IsDir() {
+		return false
+	}
+	if !os.SameFile(srcLInfo, dstLInfo) {
+		return false
+	}
+	realSrcDir, err := filepath.EvalSymlinks(filepath.Dir(absSrc))
+	if err != nil {
+		return false
+	}
+	realDstDir, err := filepath.EvalSymlinks(filepath.Dir(absDst))
+	if err != nil {
+		return false
+	}
+	return filepath.Join(realSrcDir, filepath.Base(absSrc)) != filepath.Join(realDstDir, filepath.Base(absDst))
 }
 
 func tempSiblingPath(dst string) string {
