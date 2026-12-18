@@ -751,10 +751,16 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	miBatcher, canBatchMI := any(g.store).(strmMediaInfoPendingBatcher)
 	const dbFlushBatch = 500
 	pendingStrms := make([]*domain.StrmRecord, 0, dbFlushBatch)
+	pendingCommitPaths := make([]string, 0, dbFlushBatch)
 	pendingNotifies := make([]*domain.StrmRecord, 0, dbFlushBatch)
 	pendingMIs := make([]*domain.StrmMediaInfo, 0, dbFlushBatch)
+	defer func() {
+		for _, p := range pendingCommitPaths {
+			g.writer.UnmarkPendingCommit(p)
+		}
+	}()
 	flushDBBatches := func() {
-		if len(pendingStrms) == 0 && len(pendingMIs) == 0 && len(pendingNotifies) == 0 {
+		if len(pendingStrms) == 0 && len(pendingMIs) == 0 && len(pendingNotifies) == 0 && len(pendingCommitPaths) == 0 {
 			return
 		}
 		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -767,6 +773,10 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			}
 			pendingStrms = pendingStrms[:0]
 		}
+		for _, p := range pendingCommitPaths {
+			g.writer.UnmarkPendingCommit(p)
+		}
+		pendingCommitPaths = pendingCommitPaths[:0]
 		if len(pendingMIs) > 0 && canBatchMI {
 			if err := miBatcher.EnsurePendingStrmMediaInfoBatch(flushCtx, pendingMIs); err != nil {
 				recordMappingErr(fmt.Errorf("批量写入待探测媒体信息失败: %w", err))
@@ -865,6 +875,9 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			generatedStrms[filepath.Clean(strmOut)] = true
 			if strmRec != nil {
 				pendingStrms = append(pendingStrms, strmRec)
+				pendingCommitPaths = append(pendingCommitPaths, strmOut)
+			} else if canBatchStrm {
+				g.writer.UnmarkPendingCommit(strmOut)
 			}
 			if notifyRec != nil {
 				pendingNotifies = append(pendingNotifies, notifyRec)
@@ -944,6 +957,9 @@ func (g *Generator) writeEntryStrmBatched(
 	targetStrm = validTarget
 	_, existedBefore := os.Stat(targetStrm)
 
+	if batchStrm {
+		g.writer.MarkPendingCommit(targetStrm)
+	}
 	res, err := g.writer.WriteAtomic(ctx, WriteInput{
 		MediaRelPath:   mediaRel,
 		TargetStrmPath: targetStrm,
@@ -960,6 +976,9 @@ func (g *Generator) writeEntryStrmBatched(
 		SkipDBWrite:    batchStrm,
 	})
 	if err != nil {
+		if batchStrm {
+			g.writer.UnmarkPendingCommit(targetStrm)
+		}
 		return "", nil, nil, nil, err
 	}
 

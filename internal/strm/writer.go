@@ -252,10 +252,100 @@ type WriteResult struct {
 	Record    *domain.StrmRecord `json:"-"`
 }
 
+type pathLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Writer 负责基于单一真相源 domain.PathProjector 原子生成、更新与安全清理 .strm 文件。
 type Writer struct {
 	mu  sync.RWMutex
 	cfg WriterConfig
+
+	pathLocksMu sync.Mutex
+	pathLocks   map[string]*pathLockEntry
+
+	pendingMu    sync.Mutex
+	pendingPaths map[string]int
+}
+
+func (w *Writer) lockPath(strmPath string) func() {
+	if w == nil {
+		return func() {}
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	w.pathLocksMu.Lock()
+	if w.pathLocks == nil {
+		w.pathLocks = make(map[string]*pathLockEntry)
+	}
+	entry := w.pathLocks[cleanPath]
+	if entry == nil {
+		entry = &pathLockEntry{}
+		w.pathLocks[cleanPath] = entry
+	}
+	entry.refs++
+	w.pathLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		w.pathLocksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(w.pathLocks, cleanPath)
+		}
+		w.pathLocksMu.Unlock()
+	}
+}
+
+// MarkPendingCommit 标记指定 STRM 路径正在批量写入但尚未提交 strm_record 索引，防止并发孤儿审计误删。
+func (w *Writer) MarkPendingCommit(strmPath string) {
+	if w == nil {
+		return
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	if cleanPath == "" || cleanPath == "." {
+		return
+	}
+	w.pendingMu.Lock()
+	if w.pendingPaths == nil {
+		w.pendingPaths = make(map[string]int)
+	}
+	w.pendingPaths[cleanPath]++
+	w.pendingMu.Unlock()
+}
+
+// UnmarkPendingCommit 解除指定 STRM 路径的批量待提交保护标记。
+func (w *Writer) UnmarkPendingCommit(strmPath string) {
+	if w == nil {
+		return
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	if cleanPath == "" || cleanPath == "." {
+		return
+	}
+	w.pendingMu.Lock()
+	if cur := w.pendingPaths[cleanPath]; cur <= 1 {
+		delete(w.pendingPaths, cleanPath)
+	} else {
+		w.pendingPaths[cleanPath] = cur - 1
+	}
+	w.pendingMu.Unlock()
+}
+
+// IsPendingCommit 判断指定 STRM 路径是否处于已写盘待批量提交索引的窗口期。
+func (w *Writer) IsPendingCommit(strmPath string) bool {
+	if w == nil {
+		return false
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(strmPath))
+	if cleanPath == "" || cleanPath == "." {
+		return false
+	}
+	w.pendingMu.Lock()
+	pending := w.pendingPaths[cleanPath] > 0
+	w.pendingMu.Unlock()
+	return pending
 }
 
 func NewWriter(cfg WriterConfig) *Writer {
@@ -831,38 +921,6 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	content := redirectURL + "\n"
 	unchanged := false
 
-	// BUG-233：写盘前捕获旧 .strm 备份快照，确保 UpsertStrmRecord 失败时可精确回滚（恢复旧文件或删除新建文件）
-	var (
-		prevContent []byte
-		hadPrev     bool
-		prevPerm    os.FileMode = 0o644
-		prevMtime   time.Time
-	)
-	if existing, rerr := os.ReadFile(strmPath); rerr == nil {
-		prevContent = existing
-		hadPrev = true
-		if st, serr := os.Stat(strmPath); serr == nil {
-			prevPerm = st.Mode().Perm()
-			if prevPerm == 0 {
-				prevPerm = 0o644
-			}
-			prevMtime = st.ModTime()
-		}
-		if !in.ForceOverwrite && bytes.Equal(existing, []byte(content)) {
-			unchanged = true
-		}
-	}
-
-	if !unchanged {
-		if err := atomicWriteFileOpts(strmPath, []byte(content), 0o644, time.Time{}, !in.SkipFsync); err != nil {
-			if cfg.Logger != nil {
-				cfg.Logger.WarnContext(ctx, "原子写入 STRM 文件失败",
-					"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error())
-			}
-			return nil, err
-		}
-	}
-
 	source := in.Source
 	if source == "" {
 		source = "organize"
@@ -872,48 +930,89 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		slug = "u115"
 	}
 
-	rec := &domain.StrmRecord{
-		StrmPath:         strmPath,
-		MediaRelPath:     in.MediaRelPath.String(),
-		StorageSlug:      slug,
-		RemoteFileID:     in.RemoteFileID,
-		PickCode:         in.PickCode,
-		ShareCode:        in.ShareCode,
-		ShareReceiveCode: in.ShareReceiveCode,
-		CloudPath:        cloudPath,
-		FileSize:         in.FileSize,
-		SHA1:             in.SHA1,
-		Source:           source,
-		TransferID:       in.TransferID,
-		CloudUploaded:    in.CloudUploaded,
-		UpdatedAt:        time.Now(),
-	}
-	if cfg.Store != nil && !in.SkipDBWrite {
-		if err := cfg.Store.UpsertStrmRecord(ctx, rec); err != nil {
-			var rollbackErr error
-			if !unchanged {
-				if hadPrev {
-					if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, !in.SkipFsync); rerr != nil {
-						rollbackErr = fmt.Errorf("回滚恢复旧 STRM 文件失败(%s): %w", strmPath, rerr)
-					}
-				} else {
-					if rerr := os.Remove(strmPath); rerr != nil && !os.IsNotExist(rerr) {
-						rollbackErr = fmt.Errorf("回滚删除新建 STRM 文件失败(%s): %w", strmPath, rerr)
-					}
+	var rec *domain.StrmRecord
+	if err := func() error {
+		unlockPath := w.lockPath(strmPath)
+		defer unlockPath()
+
+		// BUG-233：写盘前捕获旧 .strm 备份快照，确保 UpsertStrmRecord 失败时可精确回滚（恢复旧文件或删除新建文件）
+		var (
+			prevContent []byte
+			hadPrev     bool
+			prevPerm    os.FileMode = 0o644
+			prevMtime   time.Time
+		)
+		if existing, rerr := os.ReadFile(strmPath); rerr == nil {
+			prevContent = existing
+			hadPrev = true
+			if st, serr := os.Stat(strmPath); serr == nil {
+				prevPerm = st.Mode().Perm()
+				if prevPerm == 0 {
+					prevPerm = 0o644
 				}
+				prevMtime = st.ModTime()
 			}
-			if cfg.Logger != nil {
-				attrs := []any{"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error()}
-				if rollbackErr != nil {
-					attrs = append(attrs, "rollback_error", rollbackErr.Error())
-				}
-				cfg.Logger.WarnContext(ctx, "保存 STRM 索引记录失败，已回滚本地文件变更", attrs...)
+			if !in.ForceOverwrite && bytes.Equal(existing, []byte(content)) {
+				unchanged = true
 			}
-			if rollbackErr != nil {
-				return nil, errors.Join(err, rollbackErr)
-			}
-			return nil, err
 		}
+
+		if !unchanged {
+			if err := atomicWriteFileOpts(strmPath, []byte(content), 0o644, time.Time{}, !in.SkipFsync); err != nil {
+				if cfg.Logger != nil {
+					cfg.Logger.WarnContext(ctx, "原子写入 STRM 文件失败",
+						"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error())
+				}
+				return err
+			}
+		}
+
+		rec = &domain.StrmRecord{
+			StrmPath:         strmPath,
+			MediaRelPath:     in.MediaRelPath.String(),
+			StorageSlug:      slug,
+			RemoteFileID:     in.RemoteFileID,
+			PickCode:         in.PickCode,
+			ShareCode:        in.ShareCode,
+			ShareReceiveCode: in.ShareReceiveCode,
+			CloudPath:        cloudPath,
+			FileSize:         in.FileSize,
+			SHA1:             in.SHA1,
+			Source:           source,
+			TransferID:       in.TransferID,
+			CloudUploaded:    in.CloudUploaded,
+			UpdatedAt:        time.Now(),
+		}
+		if cfg.Store != nil && !in.SkipDBWrite {
+			if err := cfg.Store.UpsertStrmRecord(ctx, rec); err != nil {
+				var rollbackErr error
+				if !unchanged {
+					if hadPrev {
+						if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, !in.SkipFsync); rerr != nil {
+							rollbackErr = fmt.Errorf("回滚恢复旧 STRM 文件失败(%s): %w", strmPath, rerr)
+						}
+					} else {
+						if rerr := os.Remove(strmPath); rerr != nil && !os.IsNotExist(rerr) {
+							rollbackErr = fmt.Errorf("回滚删除新建 STRM 文件失败(%s): %w", strmPath, rerr)
+						}
+					}
+				}
+				if cfg.Logger != nil {
+					attrs := []any{"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error()}
+					if rollbackErr != nil {
+						attrs = append(attrs, "rollback_error", rollbackErr.Error())
+					}
+					cfg.Logger.WarnContext(ctx, "保存 STRM 索引记录失败，已回滚本地文件变更", attrs...)
+				}
+				if rollbackErr != nil {
+					return errors.Join(err, rollbackErr)
+				}
+				return err
+			}
+		}
+		return nil
+	}(); err != nil {
+		return nil, err
 	}
 
 	if !unchanged {
@@ -1064,21 +1163,16 @@ func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) error {
 	return errors.Join(renameErrs...)
 }
 
-// SafeDeleteStrm 仅安全删除指定的 .strm 文件，严格保护同级 .ass/.srt/.nfo/-mediainfo.json 等伴生文件，并向上清理空目录。
-func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
-	w.mu.RLock()
-	cfg := w.cfg
-	w.mu.RUnlock()
-
+func (w *Writer) validateDeleteTarget(ctx context.Context, cfg WriterConfig, strmPath string) (string, string, error) {
 	if IsProtectedCompanionPath(strmPath) || !strings.HasSuffix(strings.ToLower(strmPath), ".strm") {
 		if cfg.Logger != nil {
 			cfg.Logger.WarnContext(ctx, "拦截非法 STRM 删除请求（命中伴生文件保护）",
 				"strm_path", strmPath, "reason", "protected_companion")
 		}
-		return fmt.Errorf("%w: %s", ErrProtectedCompanion, strmPath)
+		return "", "", fmt.Errorf("%w: %s", ErrProtectedCompanion, strmPath)
 	}
 	if domain.HasDotDotSegment(strmPath) || !filepath.IsAbs(filepath.Clean(strings.TrimSpace(strmPath))) {
-		return fmt.Errorf("strm: 非法的 STRM 删除路径 %q", strmPath)
+		return "", "", fmt.Errorf("strm: 非法的 STRM 删除路径 %q", strmPath)
 	}
 	guardOpts := cfg.pathGuardOptions()
 	cleanStrmPath, status, msg := domain.ValidateSafeLocalPath(strmPath, guardOpts)
@@ -1087,7 +1181,7 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 			cfg.Logger.WarnContext(ctx, "拦截受保护路径的 STRM 删除请求",
 				"strm_path", strmPath, "status", status, "reason", msg)
 		}
-		return fmt.Errorf("strm: 拒绝删除受保护或非法路径 %q: %s", strmPath, msg)
+		return "", "", fmt.Errorf("strm: 拒绝删除受保护或非法路径 %q: %s", strmPath, msg)
 	}
 	roots := cfg.effectiveStrmRoots()
 	stopRoot := cfg.Projector.StrmRoot
@@ -1098,7 +1192,7 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 				cfg.Logger.WarnContext(ctx, "拦截越界 STRM 删除请求（不在允许的 STRM 根目录内）",
 					"strm_path", strmPath, "allowed_roots", roots, "reason", rErr.Error())
 			}
-			return fmt.Errorf("strm: 禁止删除 STRM 根目录范围外的文件 %q: %w", strmPath, rErr)
+			return "", "", fmt.Errorf("strm: 禁止删除 STRM 根目录范围外的文件 %q: %w", strmPath, rErr)
 		}
 		cleanStrmPath = validPath
 		bestRoot := ""
@@ -1111,53 +1205,76 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 			stopRoot = bestRoot
 		}
 	}
-	strmPath = cleanStrmPath
-	// BUG-233：删除本地 .strm 前记录旧快照，若 DeleteStrmByPath 失败则尽力恢复文件、返回明确错误且不发布 strm.deleted
-	var (
-		prevContent []byte
-		hadPrev     bool
-		prevPerm    os.FileMode = 0o644
-		prevMtime   time.Time
-	)
-	if existing, rerr := os.ReadFile(strmPath); rerr == nil {
-		prevContent = existing
-		hadPrev = true
-		if st, serr := os.Stat(strmPath); serr == nil {
-			prevPerm = st.Mode().Perm()
-			if prevPerm == 0 {
-				prevPerm = 0o644
-			}
-			prevMtime = st.ModTime()
-		}
-	}
-	if err := os.Remove(strmPath); err != nil && !os.IsNotExist(err) {
-		if cfg.Logger != nil {
-			cfg.Logger.WarnContext(ctx, "删除 STRM 文件失败", "strm_path", strmPath, "error", err.Error())
-		}
+	return cleanStrmPath, stopRoot, nil
+}
+
+// SafeDeleteStrm 仅安全删除指定的 .strm 文件，严格保护同级 .ass/.srt/.nfo/-mediainfo.json 等伴生文件，并向上清理空目录。
+func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
+	w.mu.RLock()
+	cfg := w.cfg
+	w.mu.RUnlock()
+
+	cleanStrmPath, stopRoot, err := w.validateDeleteTarget(ctx, cfg, strmPath)
+	if err != nil {
 		return err
 	}
-	if cfg.Store != nil {
-		if derr := cfg.Store.DeleteStrmByPath(ctx, strmPath); derr != nil {
-			var rollbackErr error
-			if hadPrev {
-				if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, true); rerr != nil {
-					rollbackErr = fmt.Errorf("回滚恢复已删除 STRM 文件失败(%s): %w", strmPath, rerr)
+	strmPath = cleanStrmPath
+
+	if err := func() error {
+		unlockPath := w.lockPath(strmPath)
+		defer unlockPath()
+
+		// BUG-233：删除本地 .strm 前记录旧快照，若 DeleteStrmByPath 失败则尽力恢复文件、返回明确错误且不发布 strm.deleted
+		var (
+			prevContent []byte
+			hadPrev     bool
+			prevPerm    os.FileMode = 0o644
+			prevMtime   time.Time
+		)
+		if existing, rerr := os.ReadFile(strmPath); rerr == nil {
+			prevContent = existing
+			hadPrev = true
+			if st, serr := os.Stat(strmPath); serr == nil {
+				prevPerm = st.Mode().Perm()
+				if prevPerm == 0 {
+					prevPerm = 0o644
 				}
+				prevMtime = st.ModTime()
 			}
-			if cfg.Logger != nil {
-				attrs := []any{"strm_path", strmPath, "error", derr.Error()}
-				if rollbackErr != nil {
-					attrs = append(attrs, "rollback_error", rollbackErr.Error())
-				}
-				cfg.Logger.WarnContext(ctx, "删除 STRM 索引记录失败，已中止删除事件广播", attrs...)
-			}
-			if rollbackErr != nil {
-				return errors.Join(derr, rollbackErr)
-			}
-			return derr
 		}
+		if err := os.Remove(strmPath); err != nil && !os.IsNotExist(err) {
+			if cfg.Logger != nil {
+				cfg.Logger.WarnContext(ctx, "删除 STRM 文件失败", "strm_path", strmPath, "error", err.Error())
+			}
+			return err
+		}
+		if cfg.Store != nil {
+			if derr := cfg.Store.DeleteStrmByPath(ctx, strmPath); derr != nil {
+				var rollbackErr error
+				if hadPrev {
+					if rerr := atomicWriteFileOpts(strmPath, prevContent, prevPerm, prevMtime, true); rerr != nil {
+						rollbackErr = fmt.Errorf("回滚恢复已删除 STRM 文件失败(%s): %w", strmPath, rerr)
+					}
+				}
+				if cfg.Logger != nil {
+					attrs := []any{"strm_path", strmPath, "error", derr.Error()}
+					if rollbackErr != nil {
+						attrs = append(attrs, "rollback_error", rollbackErr.Error())
+					}
+					cfg.Logger.WarnContext(ctx, "删除 STRM 索引记录失败，已中止删除事件广播", attrs...)
+				}
+				if rollbackErr != nil {
+					return errors.Join(derr, rollbackErr)
+				}
+				return derr
+			}
+		}
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
+		return nil
+	}(); err != nil {
+		return err
 	}
-	cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
+
 	if cfg.Logger != nil {
 		cfg.Logger.InfoContext(ctx, fmt.Sprintf("已安全清理 STRM 文件：%s", filepath.Base(strmPath)),
 			"action", "delete_strm", "strm_path", strmPath)
@@ -1175,6 +1292,97 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 		}
 	}
 	return nil
+}
+
+// SafeDeleteOrphanStrm 在同路径互斥锁保护下复核并安全清理孤儿 .strm 文件：
+// 1. 若路径处于批量写入待提交索引窗口，直接中止不删；
+// 2. 若磁盘文件已被替换或身份与 expectedInfo 不一致，直接中止不删；
+// 3. 实时复核数据库：若读库报错或已存在有效 strm_record，直接中止不删；
+// 4. 仅删除确认无记录的孤儿 .strm 文件本身，绝不顺带删除任何有效 strm_record 或伴生文件。
+func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expectedInfo os.FileInfo) (bool, error) {
+	w.mu.RLock()
+	cfg := w.cfg
+	w.mu.RUnlock()
+
+	cleanStrmPath, stopRoot, err := w.validateDeleteTarget(ctx, cfg, strmPath)
+	if err != nil {
+		return false, err
+	}
+	strmPath = cleanStrmPath
+
+	var deleted bool
+	if err := func() error {
+		unlockPath := w.lockPath(strmPath)
+		defer unlockPath()
+
+		if w.IsPendingCommit(strmPath) {
+			return nil
+		}
+
+		curInfo, lerr := os.Lstat(strmPath)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return nil
+			}
+			return lerr
+		}
+		if !curInfo.Mode().IsRegular() {
+			return nil
+		}
+		if expectedInfo != nil {
+			if !os.SameFile(expectedInfo, curInfo) ||
+				expectedInfo.Size() != curInfo.Size() ||
+				!expectedInfo.ModTime().Equal(curInfo.ModTime()) {
+				return nil
+			}
+		}
+
+		if cfg.Store != nil {
+			rec, rerr := cfg.Store.GetStrmByPath(ctx, strmPath)
+			if rerr != nil {
+				return rerr
+			}
+			if rec != nil {
+				return nil
+			}
+		}
+
+		if rerr := os.Remove(strmPath); rerr != nil {
+			if os.IsNotExist(rerr) {
+				return nil
+			}
+			if cfg.Logger != nil {
+				cfg.Logger.WarnContext(ctx, "清理孤儿 STRM 文件失败", "strm_path", strmPath, "error", rerr.Error())
+			}
+			return rerr
+		}
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
+		deleted = true
+		return nil
+	}(); err != nil {
+		return false, err
+	}
+	if !deleted {
+		return false, nil
+	}
+
+	if cfg.Logger != nil {
+		cfg.Logger.InfoContext(ctx, fmt.Sprintf("已安全清理孤儿 STRM 文件：%s", filepath.Base(strmPath)),
+			"action", "delete_orphan_strm", "strm_path", strmPath)
+	}
+	if cfg.Publisher != nil {
+		cfg.Publisher.Publish(ctx, domain.EventStrmDeleted, map[string]any{"strm_path": strmPath})
+	}
+	if cfg.Refresher != nil {
+		if dr, ok := cfg.Refresher.(interface {
+			ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
+		}); ok {
+			_ = dr.ScheduleDeleteRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+		} else {
+			_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, domain.MediaTypeUnknown)
+		}
+	}
+	return true, nil
 }
 
 func cleanupEmptyParentDirs(dir, stopRoot string) {

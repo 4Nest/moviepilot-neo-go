@@ -1035,7 +1035,7 @@ func (s *Server) handleCloudStrmAuditRun(w http.ResponseWriter, r *http.Request)
 	_ = decodeJSONBody(r, &req)
 	report, err := s.deps.StrmAuditor.Run(r.Context(), !req.CleanOrphans)
 	if err != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error(), Data: report})
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: report})
