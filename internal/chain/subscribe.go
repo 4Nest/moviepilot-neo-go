@@ -8222,7 +8222,19 @@ func matchSubscribeFilters(sub *SubscribeRecord, tor domain.TorrentInfo, parsed 
 		return false, msg
 	}
 
-	fullText := strings.TrimSpace(tor.Title + " " + tor.Description)
+	fullParts := make([]string, 0, 3)
+	if t := strings.TrimSpace(tor.Title); t != "" {
+		fullParts = append(fullParts, t)
+	}
+	if d := strings.TrimSpace(tor.Description); d != "" {
+		fullParts = append(fullParts, d)
+	}
+	if len(tor.Labels) > 0 {
+		if lbls := strings.TrimSpace(strings.Join(tor.Labels, " ")); lbls != "" {
+			fullParts = append(fullParts, lbls)
+		}
+	}
+	fullText := strings.Join(fullParts, " ")
 
 	// 2. 排除正则（任何模式均生效）
 	if strings.TrimSpace(sub.Exclude) != "" && matchSubscribeRegex(sub.Exclude, fullText) {

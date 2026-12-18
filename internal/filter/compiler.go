@@ -1275,10 +1275,30 @@ type filterEvalCtx struct {
 	upRTDone     bool
 	upVC         string
 	upVCDone     bool
-	lowCombined  string
-	lowCombDone  bool
-	camTSChecked bool
-	camTSResult  bool
+	lowCombined     string
+	lowCombDone     bool
+	patternText     string
+	patternTextDone bool
+	camTSChecked    bool
+	camTSResult     bool
+}
+
+func (c *filterEvalCtx) getPatternText() string {
+	if !c.patternTextDone {
+		c.patternTextDone = true
+		if c.ti == nil || len(c.ti.Labels) == 0 {
+			c.patternText = c.combined
+		} else if lbls := strings.TrimSpace(strings.Join(c.ti.Labels, " ")); lbls != "" {
+			if c.combined == "" {
+				c.patternText = lbls
+			} else {
+				c.patternText = c.combined + " " + lbls
+			}
+		} else {
+			c.patternText = c.combined
+		}
+	}
+	return c.patternText
 }
 
 func (c *filterEvalCtx) getHasNegZH() bool {
@@ -1681,7 +1701,7 @@ func evaluateCompiledL1(
 		if pat.err != nil {
 			return reject("l1_exclude_regex_invalid", "排除正则安全拦截", pat.err.Error())
 		}
-		matched, err := pat.matcher.MatchString(ctx.combined)
+		matched, err := pat.matcher.MatchString(ctx.getPatternText())
 		if err != nil {
 			return reject("l1_exclude_regex_invalid", "排除正则安全拦截", err.Error())
 		}
@@ -1694,7 +1714,7 @@ func evaluateCompiledL1(
 		if pat.err != nil {
 			return reject("l1_include_regex_invalid", "必含正则安全拦截", pat.err.Error())
 		}
-		matched, err := pat.matcher.MatchString(ctx.combined)
+		matched, err := pat.matcher.MatchString(ctx.getPatternText())
 		if err != nil {
 			return reject("l1_include_regex_invalid", "必含正则安全拦截", err.Error())
 		}
@@ -2146,7 +2166,7 @@ func matchesExcludeCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalC
 		if rule.excludeRe.err != nil {
 			return false
 		}
-		hit, err := rule.excludeRe.matcher.MatchString(ctx.combined)
+		hit, err := rule.excludeRe.matcher.MatchString(ctx.getPatternText())
 		return err == nil && hit
 	}
 	hit, _ := matchCompiledCustomRule(rule, ctx)
@@ -2161,7 +2181,7 @@ func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool
 		if rule.includeRe.err != nil {
 			return false, "包含正则无效"
 		}
-		ok, err := rule.includeRe.matcher.MatchString(ctx.combined)
+		ok, err := rule.includeRe.matcher.MatchString(ctx.getPatternText())
 		if err != nil {
 			return false, "包含正则无效"
 		}
@@ -2173,7 +2193,7 @@ func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool
 		if rule.excludeRe.err != nil {
 			return false, "排除正则无效"
 		}
-		if hit, err := rule.excludeRe.matcher.MatchString(ctx.combined); err != nil {
+		if hit, err := rule.excludeRe.matcher.MatchString(ctx.getPatternText()); err != nil {
 			return false, "排除正则无效"
 		} else if hit {
 			return false, "命中排除表达式"

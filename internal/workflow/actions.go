@@ -1832,7 +1832,19 @@ func (filterTorrentsAction) Execute(ctx context.Context, req ActionRequest) Acti
 			continue
 		}
 		title := tc.TorrentInfo.Title
-		fullText := strings.TrimSpace(title + " " + tc.TorrentInfo.Description)
+		fullParts := make([]string, 0, 3)
+		if t := strings.TrimSpace(title); t != "" {
+			fullParts = append(fullParts, t)
+		}
+		if d := strings.TrimSpace(tc.TorrentInfo.Description); d != "" {
+			fullParts = append(fullParts, d)
+		}
+		if len(tc.TorrentInfo.Labels) > 0 {
+			if lbls := strings.TrimSpace(strings.Join(tc.TorrentInfo.Labels, " ")); lbls != "" {
+				fullParts = append(fullParts, lbls)
+			}
+		}
+		fullText := strings.Join(fullParts, " ")
 
 		// 1. 发布时效窗口过滤
 		if minPubTime != nil {
