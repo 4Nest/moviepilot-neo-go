@@ -1766,6 +1766,9 @@ func registerBuiltinSchedulerJobs(
 		scheduler.JobTransfer: func(ctx context.Context, report scheduler.ProgressReporter) error {
 			return runTransferJob(ctx, tfDeps, report)
 		},
+		scheduler.JobDirectoryMonitor: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			return runDirectoryMonitorJob(ctx, tfDeps, report)
+		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
 			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
 			has139Creds, hasU139Storage := check139AuditAvailability(ctx, database, cloud139Client)

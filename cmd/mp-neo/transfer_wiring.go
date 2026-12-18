@@ -1144,8 +1144,7 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 				continue
 			}
 		}
-		monType := strings.ToLower(strings.TrimSpace(firstMapString(m, "monitor_type")))
-		if monType != "" && monType != "downloader" && monType != "all" {
+		if !domain.IsDirectoryRuleEnabledForTransfer(firstMapString(m, "monitor_type")) {
 			continue
 		}
 		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
@@ -1225,8 +1224,7 @@ func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType 
 				continue
 			}
 		}
-		monType := strings.ToLower(strings.TrimSpace(firstMapString(m, "monitor_type")))
-		if monType == "manual" {
+		if !domain.IsDownloaderMonitorType(firstMapString(m, "monitor_type")) {
 			continue
 		}
 		dlPath := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))

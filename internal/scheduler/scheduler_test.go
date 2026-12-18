@@ -61,8 +61,8 @@ func TestCronParsingAndNext(t *testing.T) {
 
 func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 	specs := BuiltinJobSpecs()
-	if len(specs) != 12 {
-		t.Fatalf("应预置 12 项内置核心任务，实际 %d", len(specs))
+	if len(specs) != 13 {
+		t.Fatalf("应预置 13 项内置核心任务，实际 %d", len(specs))
 	}
 	expectedIDs := []string{
 		JobCookieCloud,
@@ -72,6 +72,7 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		JobSubscribeSearch,
 		JobSubscribeRefresh,
 		JobTransfer,
+		JobDirectoryMonitor,
 		JobDataCleanup,
 		JobUserAuth,
 		JobSiteDataRefresh,
@@ -85,11 +86,11 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		handlers[id] = func(context.Context, ProgressReporter) error { return nil }
 	}
 	if err := sched.RegisterBuiltins(handlers, nil); err != nil {
-		t.Fatalf("批量注册 12 项内置任务失败: %v", err)
+		t.Fatalf("批量注册 13 项内置任务失败: %v", err)
 	}
 	list := sched.List()
-	if len(list) != 12 {
-		t.Fatalf("已注册任务数应为 12，实际 %d", len(list))
+	if len(list) != 13 {
+		t.Fatalf("已注册任务数应为 13，实际 %d", len(list))
 	}
 }
 
@@ -531,13 +532,15 @@ func TestSchedulerIdleNoiseSuppressionAndRichSummary(t *testing.T) {
 }
 
 func TestSchedulerCoalesceTriggersForTransferJob(t *testing.T) {
-	// 1. 验证内置 JobTransfer 默认开启 CoalesceTriggers，其他任务默认关闭
+	// 1. 验证内置 JobTransfer 与 JobDirectoryMonitor 默认开启 CoalesceTriggers，其他任务默认关闭
 	var transferSpecFound bool
 	for _, spec := range BuiltinJobSpecs() {
-		if spec.ID == JobTransfer {
-			transferSpecFound = true
+		if spec.ID == JobTransfer || spec.ID == JobDirectoryMonitor {
+			if spec.ID == JobTransfer {
+				transferSpecFound = true
+			}
 			if !spec.CoalesceTriggers {
-				t.Fatalf("内置 JobTransfer 应默认开启 CoalesceTriggers")
+				t.Fatalf("内置 %s 应默认开启 CoalesceTriggers", spec.ID)
 			}
 		} else if spec.CoalesceTriggers {
 			t.Fatalf("非事件驱动内置任务 %s 不应开启 CoalesceTriggers", spec.ID)
