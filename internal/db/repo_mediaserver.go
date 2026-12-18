@@ -309,8 +309,12 @@ func (d *DB) QueryVerifiedTransferPresence(
 			continue
 		}
 		stor := strings.ToLower(strings.TrimSpace(destStorage))
-		if (stor == "" || stor == "local" || stor == "本地") && strings.TrimSpace(destPath) != "" {
-			if _, statErr := os.Stat(strings.TrimSpace(destPath)); statErr != nil {
+		if stor == "" || stor == "local" || stor == "本地" {
+			cleanDest := strings.TrimSpace(destPath)
+			if cleanDest == "" {
+				continue
+			}
+			if _, statErr := os.Stat(cleanDest); statErr != nil {
 				continue
 			}
 		}

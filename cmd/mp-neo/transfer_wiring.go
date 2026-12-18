@@ -131,14 +131,11 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 	// 移动时必须进入 case "move" 原子替换目标符号链接，绝不能在 sameLocalFile 处误删源文件。
 	skipSameFileForSymlinkTarget := normMode == "move" && isSymlinkTargetFromRegularSource(src, dst)
 	if !skipSameFileForSymlinkTarget && sameLocalFile(src, dst, srcInfo) {
-		if normMode == "move" {
-			// 仅当源与目标规范化后不是同一个目录项（含硬链接对或容器挂载别名）时才解绑源文件，防止自删
-			if isDistinctHardlinkPair(src, dst) || !sameCanonicalLocalPath(src, dst) {
-				if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
-					return "", "", fmt.Errorf("同文件移动解绑源文件失败: %w", rerr)
-				}
-				return chain.TransferModeLocalMove, "", nil
+		if normMode == "move" && isDistinctHardlinkPair(src, dst) {
+			if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+				return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
 			}
+			return chain.TransferModeLocalMove, "", nil
 		}
 		return mode, "", nil
 	}
@@ -414,6 +411,9 @@ func isDistinctHardlinkPair(src, dst string) bool {
 	if !os.SameFile(srcLInfo, dstLInfo) {
 		return false
 	}
+	if !hasMultipleHardlinks(srcLInfo) || !hasMultipleHardlinks(dstLInfo) {
+		return false
+	}
 	realSrcDir, err := filepath.EvalSymlinks(filepath.Dir(absSrc))
 	if err != nil {
 		return false
@@ -423,23 +423,6 @@ func isDistinctHardlinkPair(src, dst string) bool {
 		return false
 	}
 	return filepath.Join(realSrcDir, filepath.Base(absSrc)) != filepath.Join(realDstDir, filepath.Base(absDst))
-}
-
-func sameCanonicalLocalPath(src, dst string) bool {
-	absSrc, err1 := filepath.Abs(src)
-	absDst, err2 := filepath.Abs(dst)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	if absSrc == absDst {
-		return true
-	}
-	realSrcDir, err1 := filepath.EvalSymlinks(filepath.Dir(absSrc))
-	realDstDir, err2 := filepath.EvalSymlinks(filepath.Dir(absDst))
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return filepath.Join(realSrcDir, filepath.Base(absSrc)) == filepath.Join(realDstDir, filepath.Base(absDst))
 }
 
 func tempSiblingPath(dst string) string {
@@ -1008,14 +991,26 @@ type resolvedDirectoryPolicy struct {
 	HasFolderFlags bool
 }
 
-func resolveEnvDefaultTransferType() string {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("TRANSFER_TYPE")))
-	switch raw {
+func normalizeDefaultTransferType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "move", "copy", "link", "hardlink", "softlink", "symlink":
-		return raw
+		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return ""
 	}
+}
+
+func resolveEnvDefaultTransferType(ctx context.Context, database *db.DB) string {
+	if database != nil {
+		for _, key := range []string{"Env:TRANSFER_TYPE", "TRANSFER_TYPE"} {
+			if raw, ok, err := database.GetConfig(ctx, key); err == nil && ok && raw != nil {
+				if norm := normalizeDefaultTransferType(fmt.Sprint(raw)); norm != "" {
+					return norm
+				}
+			}
+		}
+	}
+	return normalizeDefaultTransferType(os.Getenv("TRANSFER_TYPE"))
 }
 
 func transferModeFromType(transferType string, fallback chain.TransferMode) chain.TransferMode {
@@ -1034,6 +1029,10 @@ func transferModeFromType(transferType string, fallback chain.TransferMode) chai
 }
 
 func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolvedDirectoryPolicy {
+	return parseDirectoryEntryPolicyWithDefault(entry, fallbackRoot, resolveEnvDefaultTransferType(context.Background(), nil))
+}
+
+func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, defaultTransferType string) resolvedDirectoryPolicy {
 	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	if destStorage == "" {
 		destStorage = "local"
@@ -1045,7 +1044,7 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	sourceRoot := strings.TrimSpace(firstMapString(entry, "download_path", "dir_src_path"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	if transferType == "" {
-		transferType = resolveEnvDefaultTransferType()
+		transferType = defaultTransferType
 	}
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 
@@ -1244,7 +1243,7 @@ func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, sr
 	if bestEntry == nil {
 		return fallback
 	}
-	pol := parseDirectoryEntryPolicy(bestEntry, fallbackLocalRoot)
+	pol := parseDirectoryEntryPolicyWithDefault(bestEntry, fallbackLocalRoot, resolveEnvDefaultTransferType(ctx, database))
 	if !pol.HasFolderFlags {
 		pol.UseTypeFolder = useType
 		pol.UseCatFolder = useCat
@@ -1354,7 +1353,8 @@ func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot
 }
 
 func resolveTransferPolicyDetailForDest(ctx context.Context, database *db.DB, destRoot string) (chain.TransferMode, string, string, bool) {
-	defaultMode := transferModeFromType(resolveEnvDefaultTransferType(), chain.TransferModeLocalLink)
+	envDefaultType := resolveEnvDefaultTransferType(ctx, database)
+	defaultMode := transferModeFromType(envDefaultType, chain.TransferModeLocalLink)
 	if database == nil {
 		return defaultMode, "local", "", false
 	}
@@ -1393,7 +1393,7 @@ func resolveTransferPolicyDetailForDest(ctx context.Context, database *db.DB, de
 	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	if transferType == "" {
-		transferType = resolveEnvDefaultTransferType()
+		transferType = envDefaultType
 	}
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 	if isCloudStorageLabel(destStorage) {

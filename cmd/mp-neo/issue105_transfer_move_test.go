@@ -78,6 +78,16 @@ func TestIssue105DirectoryRuleMoveResolutionAndEnvFallback(t *testing.T) {
 	if polEnv.Mode != chain.TransferModeLocalMove {
 		t.Fatalf("env fallback mode = %q, want %q", polEnv.Mode, chain.TransferModeLocalMove)
 	}
+
+	// 3. 当进程环境变量未设置时，DB 中的 Env:TRANSFER_TYPE="move" 也应生效
+	t.Setenv("TRANSFER_TYPE", "")
+	if err := database.SetConfig(ctx, "Env:TRANSFER_TYPE", "move"); err != nil {
+		t.Fatalf("set Env:TRANSFER_TYPE: %v", err)
+	}
+	polDBEnv := resolveDirectoryRuleForMediaSource(ctx, database, tvSrc, domain.MediaTypeTV, "", tvLib)
+	if polDBEnv.Mode != chain.TransferModeLocalMove {
+		t.Fatalf("DB Env:TRANSFER_TYPE fallback mode = %q, want %q", polDBEnv.Mode, chain.TransferModeLocalMove)
+	}
 }
 
 func TestIssue105LocalTransferMoveDeletesSourceAndCopyPreservesSource(t *testing.T) {
@@ -152,5 +162,42 @@ func TestIssue105LocalTransferMoveDeletesSourceAndCopyPreservesSource(t *testing
 	}
 	if _, statErr := os.Stat(dstCopy); statErr != nil {
 		t.Fatalf("copy 模式下目标文件应存在: %v", statErr)
+	}
+
+	// 4. 父目录 symlink 别名指向同一物理文件 (Nlink==1) 时，move 绝不能误删唯一物理文件
+	realDir := filepath.Join(tmp, "real_storage")
+	aliasDir := filepath.Join(tmp, "alias_storage")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatalf("create dir symlink: %v", err)
+	}
+	realFile := filepath.Join(realDir, "Example.Show.S01E04.mkv")
+	aliasFile := filepath.Join(aliasDir, "Example.Show.S01E04.mkv")
+	if err := os.WriteFile(realFile, []byte("unique-physical-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if isDistinctHardlinkPair(realFile, aliasFile) {
+		t.Fatalf("Nlink==1 的 symlink 目录别名不应被判定为硬链接对")
+	}
+	if _, _, err := exec.TransferLocalWithOutcome(ctx, realFile, aliasFile, chain.TransferModeLocalMove); err != nil {
+		t.Fatalf("symlink alias move failed: %v", err)
+	}
+	if _, statErr := os.Stat(realFile); statErr != nil {
+		t.Fatalf("symlink 目录别名指向同一唯一物理文件 (Nlink==1) 时绝不能删毁源文件: %v", statErr)
+	}
+
+	// 5. 符号链接文件指向同文件：isDistinctHardlinkPair 返回 false，且 move 时安全替换软链而不删源物理文件
+	symTarget := filepath.Join(tmp, "downloads", "Example.Show.S01E05.mkv")
+	symDst := filepath.Join(tmp, "media", "TV", "Example Show (2025)", "Season 01", "Example Show - S01E05.mkv")
+	if err := os.WriteFile(symTarget, []byte("symlink-source-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symTarget, symDst); err != nil {
+		t.Fatalf("create file symlink: %v", err)
+	}
+	if isDistinctHardlinkPair(symTarget, symDst) {
+		t.Fatalf("符号链接指向源文件不应被判定为硬链接对")
 	}
 }

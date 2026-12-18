@@ -108,6 +108,11 @@ func TestIssue105SubscribeClearAndRecomputeProgress(t *testing.T) {
 		"/downloads/ep3.mkv", ep3DeletedPath, true); err != nil {
 		t.Fatal(err)
 	}
+	// 残缺记录：dest_storage='local' 且 dest=''，绝不能计为已完成集数
+	if _, err := database.Exec(ctx, `INSERT INTO transferhistory (src, src_storage, dest, dest_storage, mode, type, title, tmdbid, seasons, episodes, status, date) VALUES (?, 'local', '', 'local', 'copy', '电视剧', 'Example Show', 88001, 'S01', 'E04', ?, '2026-12-01 10:10:00')`,
+		"/downloads/ep4.mkv", true); err != nil {
+		t.Fatal(err)
+	}
 
 	sub := &chain.SubscribeRecord{
 		Name:              "Example Show",
