@@ -2,8 +2,14 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -511,4 +517,89 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 			return true, "context_cancelled"
 		}
 	}
+}
+
+// HTTPStatusError 表示远端站点返回非预期 HTTP 状态码，供健康哨兵精确区分 401/403 鉴权失效与 5xx/404 故障。
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// AuthFailed 仅 HTTP 401/403 视为鉴权失效；5xx/404/429 等均不属于鉴权失败。
+func (e *HTTPStatusError) AuthFailed() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden
+}
+
+// IsAuthFailedError 精确判定错误是否属于明确的站点鉴权失效（HTTP 401/403、登录页跳转或明确未登录业务错误）。
+// 先检查结构化错误并剥离 *url.Error，严禁对包含完整 URL 的错误文本做裸 "401"/"403" 子串匹配，防止 ?cat401=1 等参数在超时/EOF 时误判。
+func IsAuthFailedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var authErr interface{ AuthFailed() bool }
+	if errors.As(err, &authErr) {
+		return authErr.AuthFailed()
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return false
+		}
+		return IsAuthFailedError(urlErr.Err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false
+	}
+
+	low := strings.ToLower(stripURLsFromErrorText(err.Error()))
+	if strings.Contains(low, "cloudflare") || strings.Contains(low, "质询") || strings.Contains(low, "challenge") {
+		return false
+	}
+	return strings.Contains(low, "未登录") ||
+		strings.Contains(low, "鉴权失效") ||
+		strings.Contains(low, "鉴权失败") ||
+		strings.Contains(low, "cookie 可能已失效") ||
+		strings.Contains(low, "http 401") ||
+		strings.Contains(low, "http 403") ||
+		strings.Contains(low, "status 401") ||
+		strings.Contains(low, "status 403") ||
+		strings.Contains(low, "401 unauthorized") ||
+		strings.Contains(low, "403 forbidden")
+}
+
+func stripURLsFromErrorText(raw string) string {
+	if !strings.Contains(raw, "http://") && !strings.Contains(raw, "https://") {
+		return raw
+	}
+	parts := strings.Fields(raw)
+	for i, p := range parts {
+		if !strings.Contains(p, "http://") && !strings.Contains(p, "https://") {
+			continue
+		}
+		trimmed := strings.Trim(p, `"'():;,`)
+		if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+			u.User = nil
+			u.RawQuery = ""
+			u.Fragment = ""
+			parts[i] = strings.Replace(p, trimmed, u.String(), 1)
+		}
+	}
+	return strings.Join(parts, " ")
 }

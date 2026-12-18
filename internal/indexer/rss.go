@@ -124,7 +124,10 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 		return cloneTorrentItems(condEnt.items), nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode)
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSBodyBytes+1))
 	if err != nil {
