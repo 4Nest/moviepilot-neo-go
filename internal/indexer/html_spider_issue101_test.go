@@ -257,3 +257,160 @@ func TestIssue101ClassicAndModernProRegression(t *testing.T) {
 		})
 	}
 }
+
+func TestIssue101FallbackPromoNegativeFalsePositiveMatrix(t *testing.T) {
+	site := newIssue101TestSite()
+	cases := []struct {
+		name string
+		row  string
+	}{
+		{
+			name: "inline-style-width-50-and-30",
+			row: `<div class="torrent-card">
+			  <a href="details.php?id=2001">Example Show S01E01 1080p-TestGroup</a>
+			  <div class="progress-bar" style="width: 50%"></div>
+			  <div style="width: 30%"></div>
+			  <span class="size">1.50 GB</span><span class="seeders">10</span>
+			  <a href="download.php?id=2001">下载</a>
+			</div>`,
+		},
+		{
+			name: "retina-icon-srcset-and-scale-2x-class",
+			row: `<div class="torrent-card">
+			  <a href="details.php?id=2002">Example Show S01E02 1080p-TestGroup</a>
+			  <img src="/static/icon@2x.png" srcset="/static/icon@2x.png 2x" class="scale-2x" alt="icon" />
+			  <span class="size">2.00 GB</span><span class="seeders">12</span>
+			  <a href="download.php?id=2002">下载</a>
+			</div>`,
+		},
+		{
+			name: "anchor-title-and-text-with-2x-50-30",
+			row: `<div class="torrent-card">
+			  <a href="details.php?id=2003" title="Example Show 02x01 2xDVD 50% 30% Special 1080p-TestGroup">Example Show 02x01 2xDVD</a>
+			  <span class="size">4.20 GB</span><span class="seeders">22</span>
+			  <a href="download.php?id=2003" title="Download 50%">下载</a>
+			</div>`,
+		},
+		{
+			name: "subtitle-and-container-text-boundaries",
+			row: `<div class="torrent-card">
+			  <a href="details.php?id=2004">Example Show S01E04 1080p-TestGroup</a>
+			  <div class="grid-2x2">
+			    <span class="sub">150%</span>
+			    <span class="sub">130%</span>
+			    <span class="sub">2x1080p</span>
+			    <span class="sub">已完成 50%</span>
+			    <span class="sub">非免费</span>
+			  </div>
+			  <span class="size">3.10 GB</span><span class="seeders">8</span>
+			  <a href="download.php?id=2004">下载</a>
+			</div>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			htmlDoc := `<html><body><div class="torrent-list">` + tc.row + `</div></body></html>`
+			doc, err := html.Parse(strings.NewReader(htmlDoc))
+			if err != nil {
+				t.Fatalf("html.Parse failed: %v", err)
+			}
+			row := queryFirstCSS(doc, "div.torrent-card")
+			anchor := queryFirstCSS(row, `a[href*="details.php?id="]`)
+
+			if dl, ul := detectFallbackPromoFactorsWithAnchor(row, anchor); dl != 1.0 || ul != 1.0 {
+				t.Fatalf("detectFallbackPromoFactorsWithAnchor = (%v, %v), want (1.0, 1.0)", dl, ul)
+			}
+			if dl, ul := detectFallbackPromoFactors(row); dl != 1.0 || ul != 1.0 {
+				t.Fatalf("detectFallbackPromoFactors = (%v, %v), want (1.0, 1.0)", dl, ul)
+			}
+
+			items := parseModernNexusFallbackRows(doc, htmlDoc, site, "https://testsite.example.com")
+			if len(items) != 1 {
+				t.Fatalf("expected 1 fallback item, got %d", len(items))
+			}
+			if items[0].DownloadVolumeFactor != 1.0 || items[0].UploadVolumeFactor != 1.0 || items[0].Freeleech != "普通" {
+				t.Fatalf("item promo mismatch: dl=%v ul=%v factor=%q", items[0].DownloadVolumeFactor, items[0].UploadVolumeFactor, items[0].Freeleech)
+			}
+		})
+	}
+}
+
+func TestIssue101FallbackPromoPositiveCompatibilityMatrix(t *testing.T) {
+	cases := []struct {
+		name   string
+		badge  string
+		wantDL float64
+		wantUL float64
+	}{
+		{
+			name:   "split-free-and-2x",
+			badge:  `<span class="badge">Free</span><span>2X</span>`,
+			wantDL: 0.0,
+			wantUL: 2.0,
+		},
+		{
+			name:   "2x-free-space-cn",
+			badge:  `<span class="badge">2X 免费</span>`,
+			wantDL: 0.0,
+			wantUL: 2.0,
+		},
+		{
+			name:   "2-times-free-cn",
+			badge:  `<span class="badge">2×免费</span>`,
+			wantDL: 0.0,
+			wantUL: 2.0,
+		},
+		{
+			name:   "50-percent",
+			badge:  `<span class="badge">50%</span>`,
+			wantDL: 0.5,
+			wantUL: 1.0,
+		},
+		{
+			name:   "2x-50-percent",
+			badge:  `<span class="badge">2X 50%</span>`,
+			wantDL: 0.5,
+			wantUL: 2.0,
+		},
+		{
+			name:   "30-percent",
+			badge:  `<span class="badge">30%</span>`,
+			wantDL: 0.3,
+			wantUL: 1.0,
+		},
+		{
+			name:   "classic-icon-pro_free2up-src-and-alt",
+			badge:  `<img src="/pic/pro_free2up.gif" alt="2X Free">`,
+			wantDL: 0.0,
+			wantUL: 2.0,
+		},
+		{
+			name:   "classic-icon-pro_free-src-and-alt",
+			badge:  `<img src="/pic/pro_free.gif" alt="Free">`,
+			wantDL: 0.0,
+			wantUL: 1.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rowHTML := `<div class="torrent-card"><a href="details.php?id=3001">Example Show S01 1080p-TestGroup</a>` + tc.badge + `<a href="download.php?id=3001">下载</a></div>`
+			doc, err := html.Parse(strings.NewReader(rowHTML))
+			if err != nil {
+				t.Fatalf("html.Parse failed: %v", err)
+			}
+			row := queryFirstCSS(doc, "div.torrent-card")
+			anchor := queryFirstCSS(row, `a[href*="details.php?id="]`)
+
+			dl, ul := detectFallbackPromoFactorsWithAnchor(row, anchor)
+			if dl != tc.wantDL || ul != tc.wantUL {
+				t.Fatalf("%s: detectFallbackPromoFactorsWithAnchor = (%v, %v), want (%v, %v)", tc.name, dl, ul, tc.wantDL, tc.wantUL)
+			}
+			dl2, ul2 := detectFallbackPromoFactors(row)
+			if dl2 != tc.wantDL || ul2 != tc.wantUL {
+				t.Fatalf("%s: detectFallbackPromoFactors = (%v, %v), want (%v, %v)", tc.name, dl2, ul2, tc.wantDL, tc.wantUL)
+			}
+		})
+	}
+}

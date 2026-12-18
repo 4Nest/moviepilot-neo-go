@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/flosch/pongo2/v6"
 	"golang.org/x/net/html"
@@ -2531,7 +2532,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 			sizeBytes, seeders, peers, grabs, pubDate = extractModernDivMetrics(row, anchor)
 		}
 
-		dlFactor, ulFactor := detectFallbackPromoFactors(row)
+		dlFactor, ulFactor := detectFallbackPromoFactorsWithAnchor(row, anchor)
 		var labels []string
 		for _, lbl := range queryAllCSS(row, `span[class*="tag"], span[class*="label"], div[class*="tag"], a[class*="tag"]`) {
 			if txt := strings.TrimSpace(nodeText(lbl)); txt != "" && len([]rune(txt)) <= 18 && txt != title {
@@ -2749,9 +2750,139 @@ func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, 
 	return sizeBytes, seeders, peers, grabs, pubDate
 }
 
-// detectFallbackPromoFactors 优先识别语义促销徽章，再单遍 DOM 扫描可见属性与文本识别促销因子；
-// 遍历时自动跳过 <style>/<script>/<noscript>/<template> 非内容子树，避免内嵌样式表或脚本定义误触发促销标记。
+// detectFallbackPromoFactors 优先识别语义促销徽章，再单遍 DOM 扫描白名单促销属性与短徽章文本识别促销因子；
+// 保持向后兼容的包装入口，内部委托 detectFallbackPromoFactorsWithAnchor(row, nil)。
 func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
+	return detectFallbackPromoFactorsWithAnchor(row, nil)
+}
+
+type promoMatchFlags struct {
+	hasFree2Up bool
+	hasFree    bool
+	has50      bool
+	has30      bool
+	has2Up     bool
+}
+
+func (f *promoMatchFlags) matchClassTokens(clsRaw string) {
+	if clsRaw == "" {
+		return
+	}
+	for _, tok := range strings.Fields(strings.ToLower(clsRaw)) {
+		switch tok {
+		case "pro_free2up", "twoupfree", "2xfree":
+			f.hasFree2Up = true
+		case "pro_free", "freeleech":
+			f.hasFree = true
+		case "pro_50pctdown2up", "2x50pctdown":
+			f.has50 = true
+			f.has2Up = true
+		case "pro_50pctdown", "50pctdown":
+			f.has50 = true
+		case "pro_30pctdown", "30pctdown":
+			f.has30 = true
+		case "pro_2up":
+			f.has2Up = true
+		}
+	}
+}
+
+func (f *promoMatchFlags) matchNexusIconSrc(src string) {
+	if src == "" {
+		return
+	}
+	switch {
+	case containsFoldASCII(src, "pro_free2up"):
+		f.hasFree2Up = true
+	case containsFoldASCII(src, "pro_free"):
+		f.hasFree = true
+	}
+	switch {
+	case containsFoldASCII(src, "pro_50pctdown2up"):
+		f.has50 = true
+		f.has2Up = true
+	case containsFoldASCII(src, "pro_50pctdown"):
+		f.has50 = true
+	}
+	if containsFoldASCII(src, "pro_30pctdown") {
+		f.has30 = true
+	}
+	if containsFoldASCII(src, "pro_2up") {
+		f.has2Up = true
+	}
+}
+
+func (f *promoMatchFlags) matchPromoPhrase(raw string, maxRunes int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > maxRunes {
+		return
+	}
+	normalized := strings.ReplaceAll(strings.ToLower(trimmed), "×", "x")
+	normalized = strings.Join(strings.Fields(normalized), " ")
+	if normalized == "" ||
+		strings.Contains(normalized, "进度") ||
+		strings.Contains(normalized, "完成") ||
+		strings.Contains(normalized, "ratio") {
+		return
+	}
+	switch normalized {
+	case "2xfree", "2x free", "2x免费", "2x 免费", "twoupfree":
+		f.hasFree2Up = true
+	case "free", "freeleech", "免费", "全免":
+		f.hasFree = true
+	case "2x50%", "2x 50%", "2x50%免费", "2x 50%免费":
+		f.has50 = true
+		f.has2Up = true
+	case "50%", "50%off", "50% off", "50%免费", "半价":
+		f.has50 = true
+	case "30%", "30%off", "30% off", "30%免费":
+		f.has30 = true
+	case "2x", "2xup", "2x up", "2x上传", "2倍上传":
+		f.has2Up = true
+	}
+}
+
+func isSkippedPromoAnchor(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode || !strings.EqualFold(n.Data, "a") {
+		return false
+	}
+	href := strings.ToLower(getAttr(n, "href"))
+	if href == "" {
+		return false
+	}
+	return strings.Contains(href, "details.php") ||
+		strings.Contains(href, "download.php") ||
+		strings.Contains(href, "imdb.com") ||
+		strings.Contains(href, "themoviedb.org") ||
+		strings.Contains(href, "douban.com")
+}
+
+func isPromoBadgeElement(n, row *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	switch strings.ToLower(n.Data) {
+	case "img", "span", "i", "b", "em", "strong", "small", "svg", "font", "label":
+		return true
+	case "div":
+		if n == row {
+			return false
+		}
+		// 仅允许不含子元素（或仅含纯文本）的紧凑 div 徽章，避免大容器 title 误命中
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// detectFallbackPromoFactorsWithAnchor 优先识别语义促销徽章，再单遍 DOM 扫描白名单促销属性与短徽章文本识别促销因子；
+// 遍历时自动跳过非内容子树、主标题 anchor 及详情/下载/外链锚点，并严禁扫描 style/href/srcset 等非促销属性。
+func detectFallbackPromoFactorsWithAnchor(row, anchor *html.Node) (dlFactor, ulFactor float64) {
 	dlFactor, ulFactor = 1.0, 1.0
 	if row == nil {
 		return dlFactor, ulFactor
@@ -2759,42 +2890,30 @@ func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
 	if dl, ul, ok := detectSemanticVolumeFactor(row); ok {
 		return dl, ul
 	}
-	var hasFree2Up, hasFree, has50, has30, has2Up bool
-	checkVal := func(val string, isText bool) {
-		if val == "" {
-			return
-		}
-		if !hasFree2Up && (containsFoldASCII(val, "pro_free2up") || containsFoldASCII(val, "2xfree") || containsFoldASCII(val, "2x free")) {
-			hasFree2Up = true
-		}
-		if !hasFree {
-			if containsFoldASCII(val, "pro_free") || containsFoldASCII(val, "freeleech") {
-				hasFree = true
-			} else if isText && strings.EqualFold(strings.TrimSpace(val), "free") {
-				hasFree = true
-			}
-		}
-		if !has50 && (containsFoldASCII(val, "pro_50pctdown") || strings.Contains(val, "50%")) {
-			has50 = true
-		}
-		if !has30 && (containsFoldASCII(val, "pro_30pctdown") || strings.Contains(val, "30%")) {
-			has30 = true
-		}
-		if !has2Up && (containsFoldASCII(val, "pro_2up") || containsFoldASCII(val, "2x")) {
-			has2Up = true
-		}
-	}
+	var flags promoMatchFlags
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n == nil || (n != row && isIgnoredNonContentElement(n)) {
 			return
 		}
+		if n != row && (n == anchor || isSkippedPromoAnchor(n)) {
+			return
+		}
 		if n.Type == html.ElementNode {
-			for _, a := range n.Attr {
-				checkVal(a.Val, false)
+			if cls := getAttr(n, "class"); cls != "" {
+				flags.matchClassTokens(cls)
+			}
+			if strings.EqualFold(n.Data, "img") {
+				flags.matchNexusIconSrc(getAttr(n, "src"))
+				flags.matchNexusIconSrc(getAttr(n, "data-src"))
+			}
+			if isPromoBadgeElement(n, row) {
+				flags.matchPromoPhrase(getAttr(n, "alt"), 32)
+				flags.matchPromoPhrase(getAttr(n, "title"), 32)
+				flags.matchPromoPhrase(getAttr(n, "aria-label"), 32)
 			}
 		} else if n.Type == html.TextNode {
-			checkVal(n.Data, true)
+			flags.matchPromoPhrase(n.Data, 16)
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			walk(c)
@@ -2802,16 +2921,16 @@ func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
 	}
 	walk(row)
 	switch {
-	case hasFree2Up:
+	case flags.hasFree2Up:
 		dlFactor, ulFactor = 0.0, 2.0
-	case hasFree:
+	case flags.hasFree:
 		dlFactor = 0.0
-	case has50:
+	case flags.has50:
 		dlFactor = 0.5
-	case has30:
+	case flags.has30:
 		dlFactor = 0.3
 	}
-	if has2Up {
+	if flags.has2Up {
 		ulFactor = 2.0
 	}
 	return dlFactor, ulFactor
