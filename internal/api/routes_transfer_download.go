@@ -1158,8 +1158,7 @@ func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, me
 			v, _ := m[k].(string)
 			return strings.TrimSpace(v)
 		}
-		monType := strings.ToLower(strFromMap("monitor_type"))
-		if monType == "manual" {
+		if !domain.IsDownloaderMonitorType(strFromMap("monitor_type")) {
 			continue
 		}
 		dlPath := strFromMap("download_path")
@@ -6910,8 +6909,7 @@ func (s *Server) matchDirectoryRuleEntryForManual(
 				continue
 			}
 		}
-		monType := strings.ToLower(strField(m, "monitor_type"))
-		if monType == "disabled" || monType == "off" {
+		if !domain.IsDirectoryRuleEnabledForTransfer(strField(m, "monitor_type")) {
 			continue
 		}
 		ruleType := strField(m, "media_type")
