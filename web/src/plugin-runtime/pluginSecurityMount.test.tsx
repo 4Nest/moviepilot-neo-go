@@ -1,10 +1,13 @@
 import React from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { api } from '@/lib/api/client'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
 import {
   MP_PLUGIN_BRIDGE_CHANNEL,
   createPluginMountContext,
+  createScopedPluginSdkApi,
   resolveScopedProxyUrl,
 } from '@/plugin-runtime/hostBridge'
 import {
@@ -560,6 +563,100 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(loader).not.toHaveBeenCalled()
       expect(screen.getByText(/社区沙箱模式缺少 HTML 入口 \(ExampleCommunity\)/)).toBeInTheDocument()
       expect(screen.getByText(/不会降级在主站上下文中执行该脚本/)).toBeInTheDocument()
+    })
+  })
+
+  describe('hostBridge 写请求触发宿主状态同步与防抖去重', () => {
+    it('createPluginMountContext 仅在 POST/PUT/PATCH/DELETE 且响应 ok 时触发 onMutated，GET/HEAD/失败响应不触发', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        const method = (init?.method || 'GET').toUpperCase()
+        if (method === 'DELETE') {
+          return new Response(JSON.stringify({ error: 'bad' }), { status: 400 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      })
+
+      const onMutated = vi.fn()
+      const managed = createPluginMountContext({
+        pluginId: 'HyruleSub',
+        trustLevel: 'verified',
+        portalRoot: null,
+        onMutated,
+      })
+
+      await managed.ctx.fetch('config', { method: 'GET' })
+      await managed.ctx.fetch('config', { method: 'HEAD' })
+      await managed.ctx.fetch('config', { method: 'DELETE' })
+      expect(onMutated).not.toHaveBeenCalled()
+
+      await managed.ctx.fetch('config', { method: 'POST', body: '{}' })
+      await managed.ctx.fetch('config', { method: 'PUT', body: '{}' })
+      await managed.ctx.fetch('config', { method: 'PATCH', body: '{}' })
+      expect(onMutated).toHaveBeenCalledTimes(3)
+    })
+
+    it('createScopedPluginSdkApi 仅在 post/put/delete/postForm 成功时触发 onMutated，get 或异常不触发', async () => {
+      const onMutated = vi.fn()
+      const getSpy = vi.spyOn(api, 'get').mockResolvedValue({ ok: true })
+      const postSpy = vi
+        .spyOn(api, 'post')
+        .mockResolvedValueOnce({ success: true })
+        .mockRejectedValueOnce(new Error('save failed'))
+
+      const scopedApi = createScopedPluginSdkApi(api, onMutated)
+
+      await scopedApi.get('/api/v1/plugin/proxy/SmartRename/overview')
+      expect(getSpy).toHaveBeenCalledTimes(1)
+      expect(onMutated).not.toHaveBeenCalled()
+
+      await scopedApi.post('/api/v1/plugin/proxy/SmartRename/config', { enabled: true })
+      expect(postSpy).toHaveBeenCalledTimes(1)
+      expect(onMutated).toHaveBeenCalledTimes(1)
+
+      await expect(scopedApi.post('/api/v1/plugin/proxy/SmartRename/config', { enabled: false })).rejects.toThrow(
+        'save failed',
+      )
+      expect(onMutated).toHaveBeenCalledTimes(1)
+    })
+
+    it('EsmPluginMount 对短时间连续多次写请求做防抖合并，仅触发一次插件缓存失效', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries')
+
+      let capturedCtx: any
+      const loader = vi.fn(async (): Promise<EsmModuleExports> => ({
+        mount: (_container, ctx) => {
+          capturedCtx = ctx
+          return () => {}
+        },
+      }))
+
+      render(
+        <QueryClientProvider client={qc}>
+          <EsmPluginMount pluginId="VerifiedSub" trustLevel="verified" esmUrl="ui/dist/index.mjs" moduleLoader={loader} />
+        </QueryClientProvider>,
+      )
+
+      await waitFor(() => expect(capturedCtx).toBeDefined())
+
+      await act(async () => {
+        await capturedCtx.fetch('config', { method: 'POST', body: '{}' })
+        await capturedCtx.fetch('rules', { method: 'PUT', body: '{}' })
+      })
+
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['plugin', 'detail', 'VerifiedSub'] })
+      })
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['plugin', 'installed'] })
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['plugin', 'VerifiedSub'] })
+      expect(invalidateSpy).toHaveBeenCalledTimes(3)
     })
   })
 })

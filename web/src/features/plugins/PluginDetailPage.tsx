@@ -358,12 +358,28 @@ export default function PluginDetailPage() {
             assetsVersion={plugin?.assets_version || plugin?.version}
             fallback={
               schema ? (
-                <DeclarativeRenderer pluginId={pluginId} schema={schema} onRefresh={() => void pageSchemaQ.refetch()} />
+                <DeclarativeRenderer
+                  pluginId={pluginId}
+                  schema={schema}
+                  onRefresh={() => {
+                    void pageSchemaQ.refetch()
+                    void queryClient.invalidateQueries({ queryKey: ['plugin', 'detail', pluginId] })
+                    void queryClient.invalidateQueries({ queryKey: ['plugin', 'installed'] })
+                  }}
+                />
               ) : undefined
             }
           />
         ) : schema ? (
-          <DeclarativeRenderer pluginId={pluginId} schema={schema} onRefresh={() => void pageSchemaQ.refetch()} />
+          <DeclarativeRenderer
+            pluginId={pluginId}
+            schema={schema}
+            onRefresh={() => {
+              void pageSchemaQ.refetch()
+              void queryClient.invalidateQueries({ queryKey: ['plugin', 'detail', pluginId] })
+              void queryClient.invalidateQueries({ queryKey: ['plugin', 'installed'] })
+            }}
+          />
         ) : (
           <div className="mp-card">
             {plugin && !isActive ? (

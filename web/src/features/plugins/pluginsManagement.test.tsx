@@ -16,7 +16,8 @@ import PluginDetailPage from '@/features/plugins/PluginDetailPage'
 import { PluginUninstallDialog } from '@/features/plugins/PluginUninstallDialog'
 import PluginsPage from '@/features/plugins/PluginsPage'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
-import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
+import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
+import { MP_PLUGIN_BRIDGE_CHANNEL } from '@/plugin-runtime/hostBridge'
 import { useUIStore } from '@/stores/uiStore'
 
 function renderWithProviders(ui: React.ReactElement) {
@@ -1007,6 +1008,298 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       expect(
         screen.queryByText('插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。'),
       ).toBeNull()
+    })
+
+    it('Shadow DOM 插件通过 hostBridge 发起 POST/PUT 保存配置后，PluginDetailPage 自动同步徽章与横幅，GET 请求不触发循环刷新', async () => {
+      let enabledOnServer = false
+      let detailFetchCount = 0
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/VerifiedSub') {
+          detailFetchCount += 1
+          return {
+            id: 'VerifiedSub',
+            name: '海拉鲁字幕增强',
+            version: '1.2.0',
+            enabled: enabledOnServer,
+            state: 'running',
+            trust_level: 'verified',
+            grant_status: 'granted',
+            permissions: [],
+            granted_permissions: [],
+            pending_permissions: [],
+            missing_binaries: [],
+          }
+        }
+        return { schema_version: 1, title: '海拉鲁字幕增强', kpis: [], tabs: [] }
+      })
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        const method = (init?.method || 'GET').toUpperCase()
+        if (method === 'POST' || method === 'PUT') {
+          enabledOnServer = true
+        }
+        return new Response(JSON.stringify({ ok: true, enabled: enabledOnServer }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      })
+
+      let shadowCtx: any
+      const loader = vi.fn(async (): Promise<EsmModuleExports> => ({
+        mount: (container, ctx) => {
+          shadowCtx = ctx
+          const btn = document.createElement('button')
+          btn.textContent = '保存插件配置'
+          btn.onclick = () => {
+            void ctx.fetch('config', { method: 'POST', body: JSON.stringify({ enabled: true }) })
+          }
+          container.appendChild(btn)
+          return () => {}
+        },
+      }))
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/plugins/VerifiedSub']}>
+            <Routes>
+              <Route
+                path="/plugins/:id"
+                element={
+                  <>
+                    <PluginDetailPage />
+                    <EsmPluginMount
+                      pluginId="VerifiedSub"
+                      trustLevel="verified"
+                      esmUrl="ui/dist/index.mjs"
+                      moduleLoader={loader}
+                    />
+                  </>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findAllByText('已运行 · 未启用')).toHaveLength(2)
+      expect(
+        screen.getByText('插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。'),
+      ).toBeInTheDocument()
+      await waitFor(() => expect(shadowCtx).toBeDefined())
+      expect(detailFetchCount).toBe(1)
+
+      // 普通 GET 请求不得触发刷新循环
+      await shadowCtx.fetch('config', { method: 'GET' })
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(detailFetchCount).toBe(1)
+
+      // 发起 POST 保存配置后，无需刷新页面即同步更新头部徽章与引导横幅
+      await shadowCtx.fetch('config', { method: 'POST', body: JSON.stringify({ enabled: true }) })
+
+      await waitFor(() => {
+        expect(screen.getByText('运行中')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('已运行 · 未启用')).toBeNull()
+      expect(
+        screen.queryByText('插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。'),
+      ).toBeNull()
+      expect(detailFetchCount).toBe(2)
+    })
+
+    it('official 插件通过 sdk.api.post 保存配置后，PluginDetailPage 自动同步头部状态徽章与引导横幅', async () => {
+      let enabledOnServer = false
+      let detailFetchCount = 0
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/SmartRename') {
+          detailFetchCount += 1
+          return {
+            id: 'SmartRename',
+            name: '智能重命名',
+            version: '1.0.0',
+            enabled: enabledOnServer,
+            state: 'running',
+            trust_level: 'official',
+            grant_status: 'granted',
+            permissions: [],
+            granted_permissions: [],
+            pending_permissions: [],
+            missing_binaries: [],
+          }
+        }
+        if (path.startsWith('/api/v1/plugin/proxy/SmartRename/')) {
+          return { success: true, data: { config: { enabled: enabledOnServer } } }
+        }
+        return { schema_version: 1, title: '智能重命名', kpis: [], tabs: [] }
+      })
+
+      vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+        if (path === '/api/v1/plugin/proxy/SmartRename/config') {
+          enabledOnServer = true
+          return { success: true, data: { config: { enabled: true } } }
+        }
+        return { success: true }
+      })
+
+      const LegacySmartRename: React.FC<{ pluginId: string; sdk: any }> = ({ pluginId, sdk }) => (
+        <div>
+          <button
+            type="button"
+            onClick={() => void sdk.api.get(`/api/v1/plugin/proxy/${pluginId}/overview`)}
+          >
+            读取概览
+          </button>
+          <button
+            type="button"
+            onClick={() => void sdk.api.post(`/api/v1/plugin/proxy/${pluginId}/config`, { enabled: true })}
+          >
+            保存官方插件配置
+          </button>
+        </div>
+      )
+
+      const loader = vi.fn(async (): Promise<EsmModuleExports> => ({
+        default: LegacySmartRename,
+      }))
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/plugins/SmartRename']}>
+            <Routes>
+              <Route
+                path="/plugins/:id"
+                element={
+                  <>
+                    <PluginDetailPage />
+                    <EsmPluginMount
+                      pluginId="SmartRename"
+                      trustLevel="official"
+                      esmUrl="ui/dist/index.mjs"
+                      moduleLoader={loader}
+                    />
+                  </>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findAllByText('已运行 · 未启用')).toHaveLength(2)
+      const saveBtn = await screen.findByRole('button', { name: '保存官方插件配置' })
+      expect(detailFetchCount).toBe(1)
+
+      // GET 不触发重复拉取
+      fireEvent.click(screen.getByRole('button', { name: '读取概览' }))
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(detailFetchCount).toBe(1)
+
+      // POST 保存配置后自动切换为「运行中」
+      fireEvent.click(saveBtn)
+      await waitFor(() => {
+        expect(screen.getByText('运行中')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('已运行 · 未启用')).toBeNull()
+      expect(detailFetchCount).toBe(2)
+    })
+
+    it('community 沙箱 iframe 插件通过 postMessage bridge 发起 POST 保存配置后，PluginDetailPage 自动同步状态', async () => {
+      let enabledOnServer = false
+      let detailFetchCount = 0
+
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/CommunitySync') {
+          detailFetchCount += 1
+          return {
+            id: 'CommunitySync',
+            name: '社区同步插件',
+            version: '1.0.0',
+            enabled: enabledOnServer,
+            state: 'running',
+            trust_level: 'community',
+            grant_status: 'granted',
+            permissions: [],
+            granted_permissions: [],
+            pending_permissions: [],
+            missing_binaries: [],
+            iframe_entry: '/api/v1/plugin/assets/CommunitySync/ui/index.html',
+          }
+        }
+        return { schema_version: 1, title: '社区同步插件', kpis: [], tabs: [] }
+      })
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        const method = (init?.method || 'GET').toUpperCase()
+        if (method === 'POST' || method === 'PUT') {
+          enabledOnServer = true
+        }
+        return new Response(JSON.stringify({ ok: true, enabled: enabledOnServer }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      })
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const { container } = render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/plugins/CommunitySync']}>
+            <Routes>
+              <Route path="/plugins/:id" element={<PluginDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findAllByText('已运行 · 未启用')).toHaveLength(2)
+      const iframe = container.querySelector('iframe[data-plugin-iframe="CommunitySync"]') as HTMLIFrameElement
+      expect(iframe).not.toBeNull()
+
+      const fakeContentWindow = { postMessage: vi.fn() }
+      Object.defineProperty(iframe, 'contentWindow', {
+        configurable: true,
+        value: fakeContentWindow,
+      })
+
+      // 模拟 bridge GET 请求，不应触发刷新循环
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeContentWindow as unknown as Window,
+          data: {
+            channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            version: 1,
+            type: 'request',
+            id: 'req-get-1',
+            method: 'fetch',
+            payload: { path: 'config', method: 'GET' },
+          },
+        }),
+      )
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(detailFetchCount).toBe(1)
+
+      // 模拟 bridge POST 保存配置
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeContentWindow as unknown as Window,
+          data: {
+            channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            version: 1,
+            type: 'request',
+            id: 'req-post-1',
+            method: 'fetch',
+            payload: { path: 'config', method: 'POST', body: { enabled: true } },
+          },
+        }),
+      )
+
+      await waitFor(() => {
+        expect(screen.getByText('运行中')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('已运行 · 未启用')).toBeNull()
+      expect(detailFetchCount).toBe(2)
     })
   })
 })

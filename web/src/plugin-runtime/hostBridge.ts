@@ -291,13 +291,55 @@ export function resolveScopedProxyUrl(pluginId: string, input: string): string {
   return `${parsed.pathname}${parsed.search}`
 }
 
+const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * 判断 HTTP 方法是否为会改变后端状态的写请求。
+ */
+export function isPluginMutatingMethod(method?: string): boolean {
+  return MUTATING_HTTP_METHODS.has((method || 'GET').trim().toUpperCase())
+}
+
+/**
+ * 包装宿主 api 客户端，仅在插件写请求（POST/PUT/DELETE/postForm）成功后触发宿主状态刷新。
+ */
+export function createScopedPluginSdkApi(baseApi: typeof api, onMutated?: () => void): typeof api {
+  return {
+    get: (...args) => baseApi.get(...args),
+    post: async (...args) => {
+      const res = await baseApi.post(...args)
+      onMutated?.()
+      return res
+    },
+    put: async (...args) => {
+      const res = await baseApi.put(...args)
+      onMutated?.()
+      return res
+    },
+    delete: async (...args) => {
+      const res = await baseApi.delete(...args)
+      onMutated?.()
+      return res
+    },
+    postForm: async (...args) => {
+      const res = await baseApi.postForm(...args)
+      onMutated?.()
+      return res
+    },
+  }
+}
+
 /**
  * 构造限定在 /api/v1/plugin/proxy/<id> 前缀内的受限 fetch。
  * 自动附带当前宿主会话令牌，并清除插件试图伪造的 X-MP-* 头。
  */
-export function createScopedPluginFetch(pluginId: string): (input: string, init?: RequestInit) => Promise<Response> {
+export function createScopedPluginFetch(
+  pluginId: string,
+  opts: { onMutated?: () => void } = {},
+): (input: string, init?: RequestInit) => Promise<Response> {
   return async (input: string, init?: RequestInit) => {
     const scopedUrl = resolveScopedProxyUrl(pluginId, input)
+    const method = (init?.method || 'GET').toUpperCase()
     const headers = new Headers(init?.headers)
     // 防御性清洗插件侧伪造的宿主身份头
     for (const key of Array.from(headers.keys())) {
@@ -309,11 +351,15 @@ export function createScopedPluginFetch(pluginId: string): (input: string, init?
     if (token) {
       headers.set('Authorization', `Bearer ${token}`)
     }
-    return fetch(scopedUrl, {
+    const res = await fetch(scopedUrl, {
       ...init,
       headers,
       credentials: 'same-origin',
     })
+    if (res.ok && isPluginMutatingMethod(method)) {
+      opts.onMutated?.()
+    }
+    return res
   }
 }
 
@@ -374,10 +420,11 @@ export function createPluginMountContext(opts: {
   trustLevel: PluginTrustLevel
   portalRoot: HTMLElement | null
   navigate?: (to: string) => void
+  onMutated?: () => void
 }): ManagedPluginMountContext {
-  const { pluginId, trustLevel, portalRoot, navigate: routerNavigate } = opts
+  const { pluginId, trustLevel, portalRoot, navigate: routerNavigate, onMutated } = opts
   const proxyBaseUrl = getPluginProxyBaseUrl(pluginId)
-  const scopedFetch = createScopedPluginFetch(pluginId)
+  const scopedFetch = createScopedPluginFetch(pluginId, { onMutated })
   const unsubscribers = new Set<() => void>()
 
   const ctx: PluginMountContext = {
