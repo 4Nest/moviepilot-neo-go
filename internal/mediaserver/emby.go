@@ -653,19 +653,23 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 	q.Set("IncludeItemTypes", "Movie,Series")
 	q.Set("StartIndex", strconv.Itoa(startIndex))
 	q.Set("Limit", strconv.Itoa(limit))
-	q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId")
+	q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId,DateLastMediaAdded,ChildCount,RecursiveItemCount,Etag")
 
 	var resp struct {
 		TotalRecordCount int `json:"TotalRecordCount"`
 		Items            []struct {
-			ID             string            `json:"Id"`
-			ParentID       string            `json:"ParentId"`
-			Type           string            `json:"Type"`
-			Name           string            `json:"Name"`
-			OriginalTitle  string            `json:"OriginalTitle"`
-			ProductionYear int               `json:"ProductionYear"`
-			Path           string            `json:"Path"`
-			ProviderIds    map[string]string `json:"ProviderIds"`
+			ID                 string            `json:"Id"`
+			ParentID           string            `json:"ParentId"`
+			Type               string            `json:"Type"`
+			Name               string            `json:"Name"`
+			OriginalTitle      string            `json:"OriginalTitle"`
+			ProductionYear     int               `json:"ProductionYear"`
+			Path               string            `json:"Path"`
+			ProviderIds        map[string]string `json:"ProviderIds"`
+			DateLastMediaAdded string            `json:"DateLastMediaAdded"`
+			ChildCount         int               `json:"ChildCount"`
+			RecursiveItemCount int               `json:"RecursiveItemCount"`
+			Etag               string            `json:"Etag"`
 		} `json:"Items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); err != nil {
@@ -682,20 +686,30 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 			yr = strconv.Itoa(it.ProductionYear)
 		}
 		items = append(items, MediaItem{
-			Server:        c.cfg.Name,
-			LibraryID:     it.ParentID,
-			ItemID:        it.ID,
-			ItemType:      it.Type,
-			Title:         it.Name,
-			OriginalTitle: it.OriginalTitle,
-			Year:          yr,
-			TMDBID:        tmdb,
-			IMDBID:        lookupProviderID(it.ProviderIds, "Imdb"),
-			TVDBID:        lookupProviderID(it.ProviderIds, "Tvdb"),
-			Path:          it.Path,
+			Server:          c.cfg.Name,
+			LibraryID:       it.ParentID,
+			ItemID:          it.ID,
+			ItemType:        it.Type,
+			Title:           it.Name,
+			OriginalTitle:   it.OriginalTitle,
+			Year:            yr,
+			TMDBID:          tmdb,
+			IMDBID:          lookupProviderID(it.ProviderIds, "Imdb"),
+			TVDBID:          lookupProviderID(it.ProviderIds, "Tvdb"),
+			Path:            it.Path,
+			SyncFingerprint: buildEmbySyncFingerprint(it.DateLastMediaAdded, it.Etag, it.ChildCount, it.RecursiveItemCount),
 		})
 	}
 	return items, resp.TotalRecordCount, nil
+}
+
+func buildEmbySyncFingerprint(dateLastMediaAdded, etag string, childCount, recursiveItemCount int) string {
+	dla := strings.TrimSpace(dateLastMediaAdded)
+	et := strings.TrimSpace(etag)
+	if dla == "" && et == "" && childCount <= 0 && recursiveItemCount <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("dla=%s|cc=%d|rc=%d|etag=%s", dla, childCount, recursiveItemCount, et)
 }
 
 // cachedLibraries 获取带 5 分钟 TTL 缓存的媒体库列表（用于局部刷新路径归属校验，避免每次刷新重复拉取）。

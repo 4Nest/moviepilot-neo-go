@@ -271,11 +271,39 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	return out, nil
 }
 
-// msFullSyncMu 串行化全量媒体库快照同步与陈旧条目清理，防止定时任务与事件触发并发交叉误删新入库条目。
-var msFullSyncMu sync.Mutex
+const defaultFullReconcileInterval = 6 * time.Hour
 
-// syncAllMediaServersToDB 全量同步已启用 Emby/Jellyfin/Plex/绿联 媒体服务器的电影与剧集季集快照至 mediaserveritem，
-// 并在单服全量拉取完整无误时精准清理已删片/移出同步库/已停用服务器的陈旧快照（超时或失败绝不误删）。
+type msFullSyncFlightKey struct {
+	msMgr    *mediaserver.Manager
+	database *db.DB
+}
+
+type msFullSyncFlight struct {
+	done   chan struct{}
+	synced int
+}
+
+type msServerSyncStateKey struct {
+	database *db.DB
+	server   string
+}
+
+type msServerSyncState struct {
+	lastFullReconcileAt time.Time
+	fingerprints        map[string]string
+}
+
+// msFullSyncMu 串行化全量媒体库快照同步与陈旧条目清理，防止定时任务与事件触发并发交叉误删新入库条目。
+var (
+	msFullSyncMu       sync.Mutex
+	msFullSyncFlightMu sync.Mutex
+	msFullSyncFlights  = make(map[msFullSyncFlightKey]*msFullSyncFlight)
+	msSyncStateMu      sync.Mutex
+	msSyncStates       = make(map[msServerSyncStateKey]*msServerSyncState)
+)
+
+// syncAllMediaServersToDB 全量/增量同步已启用 Emby/Jellyfin/Plex/绿联 媒体服务器的电影与剧集季集快照至 mediaserveritem，
+// 并发触发时自动单飞合并为单次执行，并在单服拉取完整无误时精准清理已删片/移出同步库/已停用服务器的陈旧快照（超时或失败绝不误删）。
 func syncAllMediaServersToDB(
 	ctx context.Context,
 	msMgr *mediaserver.Manager,
@@ -284,6 +312,125 @@ func syncAllMediaServersToDB(
 		InfoContext(context.Context, string, ...any)
 		WarnContext(context.Context, string, ...any)
 	},
+) int {
+	return syncAllMediaServersToDBWithOptions(ctx, msMgr, database, sysLog, defaultFullReconcileInterval, false)
+}
+
+func syncAllMediaServersToDBWithOptions(
+	ctx context.Context,
+	msMgr *mediaserver.Manager,
+	database *db.DB,
+	sysLog interface {
+		InfoContext(context.Context, string, ...any)
+		WarnContext(context.Context, string, ...any)
+	},
+	reconcileInterval time.Duration,
+	forceFullReconcile bool,
+) int {
+	if msMgr == nil || database == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0
+	}
+	key := msFullSyncFlightKey{msMgr: msMgr, database: database}
+	msFullSyncFlightMu.Lock()
+	if fl, ok := msFullSyncFlights[key]; ok {
+		msFullSyncFlightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.synced
+		case <-ctx.Done():
+			return 0
+		}
+	}
+	fl := &msFullSyncFlight{done: make(chan struct{})}
+	msFullSyncFlights[key] = fl
+	msFullSyncFlightMu.Unlock()
+
+	defer func() {
+		msFullSyncFlightMu.Lock()
+		if msFullSyncFlights[key] == fl {
+			delete(msFullSyncFlights, key)
+		}
+		msFullSyncFlightMu.Unlock()
+		close(fl.done)
+	}()
+
+	fl.synced = doSyncAllMediaServersToDB(ctx, msMgr, database, sysLog, reconcileInterval, forceFullReconcile)
+	return fl.synced
+}
+
+func getServerSyncSnapshot(ctx context.Context, database *db.DB, srvName string, reconcileInterval time.Duration, forceFull bool) (map[string]mediaserver.MediaSeriesSnapshot, bool) {
+	if reconcileInterval <= 0 {
+		reconcileInterval = defaultFullReconcileInterval
+	}
+	key := msServerSyncStateKey{database: database, server: srvName}
+	msSyncStateMu.Lock()
+	st := msSyncStates[key]
+	if st == nil || forceFull || st.lastFullReconcileAt.IsZero() || time.Since(st.lastFullReconcileAt) >= reconcileInterval || len(st.fingerprints) == 0 {
+		msSyncStateMu.Unlock()
+		return nil, true
+	}
+	fps := make(map[string]string, len(st.fingerprints))
+	for k, v := range st.fingerprints {
+		fps[k] = v
+	}
+	msSyncStateMu.Unlock()
+
+	dbSeasons, err := database.QueryMediaServerSeriesSeasons(ctx, srvName)
+	if err != nil || len(dbSeasons) == 0 {
+		return nil, true
+	}
+	known := make(map[string]mediaserver.MediaSeriesSnapshot, len(fps))
+	for itemID, fp := range fps {
+		if eps := dbSeasons[itemID]; len(eps) > 0 && fp != "" {
+			known[itemID] = mediaserver.MediaSeriesSnapshot{
+				Fingerprint: fp,
+				SeasonInfo:  eps,
+			}
+		}
+	}
+	if len(known) == 0 {
+		return nil, true
+	}
+	return known, false
+}
+
+func saveServerSyncState(database *db.DB, srvName string, items []mediaserver.MediaItem, reconciledFull bool) {
+	fps := make(map[string]string)
+	for _, it := range items {
+		if it.SyncFingerprint != "" && strings.TrimSpace(it.ItemID) != "" {
+			fps[strings.TrimSpace(it.ItemID)] = it.SyncFingerprint
+		}
+	}
+	key := msServerSyncStateKey{database: database, server: srvName}
+	msSyncStateMu.Lock()
+	defer msSyncStateMu.Unlock()
+	st := msSyncStates[key]
+	if st == nil {
+		st = &msServerSyncState{}
+		msSyncStates[key] = st
+	}
+	st.fingerprints = fps
+	if reconciledFull {
+		st.lastFullReconcileAt = time.Now()
+	}
+}
+
+func doSyncAllMediaServersToDB(
+	ctx context.Context,
+	msMgr *mediaserver.Manager,
+	database *db.DB,
+	sysLog interface {
+		InfoContext(context.Context, string, ...any)
+		WarnContext(context.Context, string, ...any)
+	},
+	reconcileInterval time.Duration,
+	forceFullReconcile bool,
 ) int {
 	if msMgr == nil || database == nil {
 		return 0
@@ -301,7 +448,20 @@ func syncAllMediaServersToDB(
 			continue
 		}
 		srvName := strings.TrimSpace(cli.Config().Name)
-		items, err := syncer.ListAllMediaItemsWithSeasons(ctx)
+		var (
+			items          []mediaserver.MediaItem
+			err            error
+			isIncremental  bool
+			reconciledFull bool
+		)
+		if incSyncer, hasInc := cli.(mediaserver.IncrementalMediaLibrarySyncer); hasInc {
+			isIncremental = true
+			known, forceFull := getServerSyncSnapshot(ctx, database, srvName, reconcileInterval, forceFullReconcile)
+			reconciledFull = forceFull
+			items, err = incSyncer.ListAllMediaItemsIncremental(ctx, known, forceFull)
+		} else {
+			items, err = syncer.ListAllMediaItemsWithSeasons(ctx)
+		}
 		if err != nil {
 			if sysLog != nil {
 				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", srvName, "error", err.Error())
@@ -318,6 +478,9 @@ func syncAllMediaServersToDB(
 				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", srvName, "error", uerr.Error())
 			}
 			continue
+		}
+		if isIncremental {
+			saveServerSyncState(database, srvName, items, reconciledFull)
 		}
 		totalSynced += len(rows)
 
