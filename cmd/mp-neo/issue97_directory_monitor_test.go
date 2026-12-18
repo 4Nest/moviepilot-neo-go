@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 )
@@ -431,5 +434,264 @@ func TestIssue97_SharedDownloadPathScanOnceAndRouteByMediaType(t *testing.T) {
 	}
 	if !gotMovieDest || !gotTVDest {
 		t.Fatalf("共享目录未按媒体类型正确分流: movie=%v tv=%v", gotMovieDest, gotTVDest)
+	}
+}
+
+func TestIssue97_NestedMonitorDirectoriesDeduplicateAndPreferSpecificRoot(t *testing.T) {
+	ctx := context.Background()
+	app, _, _, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	base := t.TempDir()
+	parentDL := filepath.Join(base, "downloads")
+	parentLib := filepath.Join(base, "library", "general")
+	childDL := filepath.Join(parentDL, "anime")
+	childLib := filepath.Join(base, "library", "anime")
+	for _, d := range []string{parentDL, parentLib, childDL, childLib} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := app.DB.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "parent_general",
+			"priority":                0,
+			"download_path":           parentDL,
+			"library_storage":         "local",
+			"library_path":            parentLib,
+			"monitor_type":            "monitor",
+			"transfer_type":           "copy",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+		map[string]any{
+			"name":                    "child_anime",
+			"priority":                1,
+			"download_path":           childDL,
+			"library_storage":         "local",
+			"library_path":            childLib,
+			"monitor_type":            "monitor",
+			"transfer_type":           "copy",
+			"media_type":              "电视剧",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srcFile := filepath.Join(childDL, "Dawn.Patrol.S01E01.1080p.mkv")
+	if err := os.WriteFile(srcFile, []byte("nested-monitor-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	offlineMC := chain.NewMediaChain(
+		app.APIServer.Deps().Recognizer,
+		&offlineMetadataGateway{
+			byTitle: map[string]*domain.MediaInfo{
+				"dawn patrol": {
+					Type:   domain.MediaTypeTV,
+					Title:  "Dawn Patrol",
+					Year:   "2025",
+					TMDBID: 990201,
+				},
+			},
+		},
+	)
+	tfDeps := transferJobDeps{
+		DB:               app.DB,
+		Config:           app.Config,
+		MediaChain:       offlineMC,
+		Recognizer:       app.APIServer.Deps().Recognizer,
+		CategoryMatcher:  app.APIServer.Deps().CategoryMatcher,
+		TransferChain:    app.TransferChain,
+		DefaultMediaRoot: filepath.Join(app.Bootstrap.ConfigDir, "media"),
+	}
+
+	var outcome scheduler.JobOutcome
+	if err := runDirectoryMonitorWithOptions(ctx, tfDeps, nil, directoryMonitorOptions{
+		NowFn:        func() time.Time { return time.Now().Add(2 * time.Minute) },
+		StableWindow: 30 * time.Second,
+		OnOutcome:    func(o scheduler.JobOutcome) { outcome = o },
+	}); err != nil {
+		t.Fatalf("嵌套目录监控扫描失败: %v", err)
+	}
+	if !outcome.Changed {
+		t.Fatalf("嵌套目录应整理 1 个文件: %+v", outcome)
+	}
+	if count, _ := outcome.Metrics["count"].(int); count != 1 {
+		t.Fatalf("嵌套目录同轮应仅整理 1 次，实际 count=%v", outcome.Metrics["count"])
+	}
+
+	rows, total, err := app.DB.ListTransferHistory(ctx, "", nil, 1, 20)
+	if err != nil || total != 1 {
+		t.Fatalf("transferhistory 应仅有 1 条记录，实际 total=%d err=%v", total, err)
+	}
+	if !strings.HasPrefix(rows[0].Dest, childLib) {
+		t.Fatalf("应命中更具体的子目录规则 %q，实际 Dest=%q", childLib, rows[0].Dest)
+	}
+}
+
+func TestIssue97_LegacySucceededTransferHistoryBackfillAndOverwriteRetrigger(t *testing.T) {
+	ctx := context.Background()
+	app, _, _, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	base := t.TempDir()
+	animeDL := filepath.Join(base, "downloads", "anime")
+	animeLib := filepath.Join(base, "library", "anime")
+	for _, d := range []string{animeDL, animeLib} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := app.DB.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "anime",
+			"priority":                0,
+			"download_path":           animeDL,
+			"library_storage":         "local",
+			"library_path":            animeLib,
+			"monitor_type":            "all",
+			"transfer_type":           "copy",
+			"media_type":              "电视剧",
+			"library_type_folder":     false,
+			"library_category_folder": false,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	legacySrc := filepath.Join(animeDL, "Legacy.Horizon.S01E01.1080p.mkv")
+	if err := os.WriteFile(legacySrc, []byte("legacy-v1-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(legacySrc, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 预置一条历史成功记录（模拟升级前或由下载器整理写入的 transferhistory，此时 DirectoryMonitorProcessedState 为空）
+	if _, err := chain.NewDBTransferHistoryStore(app.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+		Src:         legacySrc,
+		SrcStorage:  "local",
+		Dest:        filepath.Join(animeLib, "Legacy Horizon (2025)", "Season 01", "Legacy Horizon - S01E01.mkv"),
+		DestStorage: "local",
+		Mode:        "copy",
+		Status:      true,
+		Date:        "2026-12-18 10:00:00",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	offlineMC := chain.NewMediaChain(
+		app.APIServer.Deps().Recognizer,
+		&offlineMetadataGateway{
+			byTitle: map[string]*domain.MediaInfo{
+				"legacy horizon": {
+					Type:   domain.MediaTypeTV,
+					Title:  "Legacy Horizon",
+					Year:   "2025",
+					TMDBID: 990301,
+				},
+			},
+		},
+	)
+	tfDeps := transferJobDeps{
+		DB:               app.DB,
+		Config:           app.Config,
+		MediaChain:       offlineMC,
+		Recognizer:       app.APIServer.Deps().Recognizer,
+		CategoryMatcher:  app.APIServer.Deps().CategoryMatcher,
+		TransferChain:    app.TransferChain,
+		DefaultMediaRoot: filepath.Join(app.Bootstrap.ConfigDir, "media"),
+	}
+
+	// 1. 首次扫描：命中 transferhistory 成功记录 -> 自动补录指纹并跳过（0 次重复整理）
+	var out1 scheduler.JobOutcome
+	if err := runDirectoryMonitorWithOptions(ctx, tfDeps, nil, directoryMonitorOptions{
+		NowFn:        func() time.Time { return t0.Add(2 * time.Minute) },
+		StableWindow: 30 * time.Second,
+		OnOutcome:    func(o scheduler.JobOutcome) { out1 = o },
+	}); err != nil {
+		t.Fatalf("存量兼容扫描失败: %v", err)
+	}
+	if out1.Changed {
+		t.Fatalf("存量已有成功历史不应重复整理: %+v", out1)
+	}
+	stateAfterBackfill := loadDirectoryMonitorState(ctx, app.DB)
+	if _, ok := stateAfterBackfill[db.NormalizeTransferSrcKey(legacySrc)]; !ok {
+		t.Fatalf("存量文件应已自动补录指纹至 DirectoryMonitorProcessedState")
+	}
+
+	// 2. 源文件覆盖更新（size 与 mtime 改变）并满足稳定窗口 -> 必须重新触发整理
+	if err := os.WriteFile(legacySrc, []byte("legacy-v2-upgraded-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t0.Add(5 * time.Minute)
+	if err := os.Chtimes(legacySrc, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	var out2 scheduler.JobOutcome
+	if err := runDirectoryMonitorWithOptions(ctx, tfDeps, nil, directoryMonitorOptions{
+		NowFn:        func() time.Time { return t1.Add(45 * time.Second) },
+		StableWindow: 30 * time.Second,
+		OnOutcome:    func(o scheduler.JobOutcome) { out2 = o },
+	}); err != nil {
+		t.Fatalf("覆盖更新后重整扫描失败: %v", err)
+	}
+	if !out2.Changed {
+		t.Fatalf("源文件覆盖更新后应重新触发整理: %+v", out2)
+	}
+	if count, _ := out2.Metrics["count"].(int); count != 1 {
+		t.Fatalf("覆盖更新后应重新入库 1 个文件，实际 count=%v", out2.Metrics["count"])
+	}
+	stateAfterUpdate := loadDirectoryMonitorState(ctx, app.DB)
+	fpAfterUpdate, ok := stateAfterUpdate[db.NormalizeTransferSrcKey(legacySrc)]
+	if !ok || fpAfterUpdate.Size != int64(len("legacy-v2-upgraded-payload")) {
+		t.Fatalf("覆盖更新后应刷新指纹 Size=%d，实际=%+v ok=%v", len("legacy-v2-upgraded-payload"), fpAfterUpdate, ok)
+	}
+}
+
+func TestIssue97_ConcurrentStateMutationPreservesAllFingerprints(t *testing.T) {
+	ctx := context.Background()
+	app, _, _, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	const workers = 12
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("/downloads/anime/concurrent_%02d.mkv", idx)
+			if err := mutateDirectoryMonitorState(ctx, app.DB, func(state map[string]directoryMonitorFileFingerprint) bool {
+				state[key] = directoryMonitorFileFingerprint{
+					Path:          key,
+					Size:          int64(1024 + idx),
+					MtimeUnixNano: int64(1700000000000000000 + idx),
+					ProcessedAt:   1700000000 + int64(idx),
+				}
+				return true
+			}); err != nil {
+				t.Errorf("并发状态更新失败: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	finalState := loadDirectoryMonitorState(ctx, app.DB)
+	if len(finalState) != workers {
+		t.Fatalf("并发状态更新不应互相覆盖，期望 %d 条指纹，实际 %d 条", workers, len(finalState))
+	}
+	for i := 0; i < workers; i++ {
+		key := fmt.Sprintf("/downloads/anime/concurrent_%02d.mkv", i)
+		fp, ok := finalState[key]
+		if !ok || fp.Size != int64(1024+i) {
+			t.Fatalf("缺失或损坏指纹 key=%s fp=%+v ok=%v", key, fp, ok)
+		}
 	}
 }

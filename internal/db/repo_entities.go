@@ -1390,6 +1390,71 @@ func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) 
 	return st.Handled && !st.HasPendingCloudGuard, nil
 }
 
+// FindSucceededTransferSrcs 批量查询 transferhistory 中 status=true 的源文件路径集合（key 为 NormalizeTransferSrcKey）。
+func (d *DB) FindSucceededTransferSrcs(ctx context.Context, srcs []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(srcs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(srcs)*2)
+	uniq := make([]string, 0, len(srcs)*2)
+	addCandidate := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		uniq = append(uniq, s)
+	}
+	for _, raw := range srcs {
+		addCandidate(raw)
+		addCandidate(NormalizeTransferSrcKey(raw))
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, true)
+		for i, s := range chunk {
+			placeholders[i] = "?"
+			args = append(args, s)
+		}
+		q := `SELECT DISTINCT COALESCE(src, '') FROM transferhistory WHERE status = ? AND src IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var src string
+			if err := rows.Scan(&src); err != nil {
+				_ = rows.Close()
+				return out, err
+			}
+			if norm := NormalizeTransferSrcKey(src); norm != "" {
+				out[norm] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return out, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // ==================== DownloadHistory ====================
 
 // DownloadHistoryRow 对应 downloadhistory 表。
