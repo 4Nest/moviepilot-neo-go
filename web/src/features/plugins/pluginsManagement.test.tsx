@@ -876,10 +876,11 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
 
       renderWithProviders(<PluginsPage />)
 
-      const statusText = await screen.findByText('运行中 · 业务停用')
+      const statusText = await screen.findByText('已运行 · 未启用')
       expect(statusText).toBeInTheDocument()
       expect(statusText.parentElement?.className).toContain('whitespace-nowrap')
       expect(statusText.parentElement?.className).toContain('shrink-0')
+      expect(screen.getByText('需进入配置开启启用开关，功能方可生效')).toBeInTheDocument()
       const heading = screen.getByRole('heading', { name: '超长插件名称榜单自动订阅助手正式版' })
       expect(heading).toHaveAttribute('title', '超长插件名称榜单自动订阅助手正式版')
       const toggle = screen.getByRole('switch', { name: /切换 .* 启用状态/ })
@@ -890,6 +891,122 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
         expect(postSpy).toHaveBeenCalledWith('plugin/RankSubscribe/stop')
       })
       expect(putSpy).not.toHaveBeenCalled()
+    })
+
+    it('PluginsPage 清晰区分 running+!enabled 与 running+enabled 两种状态渲染', async () => {
+      vi.spyOn(api, 'get').mockResolvedValueOnce([
+        {
+          id: 'SmartRename',
+          name: '智能重命名',
+          version: '1.0.0',
+          author: 'Official',
+          enabled: false,
+          state: 'running',
+          trust_level: 'official',
+          grant_status: 'granted',
+          permissions: [],
+          granted_permissions: [],
+          pending_permissions: [],
+          missing_binaries: [],
+        },
+        {
+          id: 'SeedCleaner',
+          name: '自动删种',
+          version: '2.0.0',
+          author: 'Official',
+          enabled: true,
+          state: 'running',
+          trust_level: 'official',
+          grant_status: 'granted',
+          permissions: [],
+          granted_permissions: [],
+          pending_permissions: [],
+          missing_binaries: [],
+        },
+      ])
+
+      renderWithProviders(<PluginsPage />)
+
+      expect(await screen.findByText('已运行 · 未启用')).toBeInTheDocument()
+      expect(screen.getByText('需进入配置开启启用开关，功能方可生效')).toBeInTheDocument()
+      // 卡片上「运行中」状态文本与 HeaderTab 的「运行中」标签共同存在，精确校验至少存在卡片状态文案
+      expect(screen.getAllByText('运行中').length).toBeGreaterThanOrEqual(2)
+      expect(screen.getAllByText('需进入配置开启启用开关，功能方可生效')).toHaveLength(1)
+    })
+
+    it('PluginDetailPage 区分 running+!enabled 与 running+enabled 头部徽章与引导横幅', async () => {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/SmartRename') {
+          return {
+            id: 'SmartRename',
+            name: '智能重命名',
+            version: '1.0.0',
+            enabled: false,
+            state: 'running',
+            trust_level: 'official',
+            grant_status: 'granted',
+            permissions: [],
+            granted_permissions: [],
+            pending_permissions: [],
+            missing_binaries: [],
+          }
+        }
+        return { schema_version: 1, title: '智能重命名', kpis: [], tabs: [] }
+      })
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={['/plugins/SmartRename']}>
+            <Routes>
+              <Route path="/plugins/:id" element={<PluginDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findAllByText('已运行 · 未启用')).toHaveLength(2)
+      expect(
+        screen.getByText('插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。'),
+      ).toBeInTheDocument()
+
+      cleanup()
+      vi.restoreAllMocks()
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'plugin/SeedCleaner') {
+          return {
+            id: 'SeedCleaner',
+            name: '自动删种',
+            version: '2.0.0',
+            enabled: true,
+            state: 'running',
+            trust_level: 'official',
+            grant_status: 'granted',
+            permissions: [],
+            granted_permissions: [],
+            pending_permissions: [],
+            missing_binaries: [],
+          }
+        }
+        return { schema_version: 1, title: '自动删种', kpis: [], tabs: [] }
+      })
+
+      const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={qc2}>
+          <MemoryRouter initialEntries={['/plugins/SeedCleaner']}>
+            <Routes>
+              <Route path="/plugins/:id" element={<PluginDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(await screen.findByText('运行中')).toBeInTheDocument()
+      expect(screen.queryByText('已运行 · 未启用')).toBeNull()
+      expect(
+        screen.queryByText('插件进程已运行，但启用开关尚未开启；请在下方配置中开启启用开关并保存，Hook 与后台功能才会生效。'),
+      ).toBeNull()
     })
   })
 })

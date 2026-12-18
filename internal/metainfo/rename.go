@@ -16,6 +16,7 @@ import (
 	"github.com/flosch/pongo2/v6"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 const (
@@ -49,7 +50,6 @@ var (
 	pongoSetOnce sync.Once
 	pongoSet     *pongo2.TemplateSet
 
-	reControlChars       = regexp.MustCompile(`[\x01-\x1f\x7f]+`)
 	rePureDots           = regexp.MustCompile(`^\.+$`)
 	reBareDrivePart      = regexp.MustCompile(`^[A-Za-z]:$`)
 	reDriveTraversalPart = regexp.MustCompile(`^[A-Za-z]:\.\.`)
@@ -61,8 +61,6 @@ var (
 	reLeadingDashGap     = regexp.MustCompile(`^\s*-\s+`)
 	reDashBeforeDot      = regexp.MustCompile(`\s+-\s+\.([^\s.])`)
 	reDashBeforeHyphen   = regexp.MustCompile(`\s+-\s+-([^\s-])`)
-	reMultiSpace         = regexp.MustCompile(`\s{2,}`)
-	reAudioDTSColon      = regexp.MustCompile(`(?i)\bDTS:X\b`)
 
 	dirTrailingTagCore = `(?:\((?:18|19|20)\d{2}\)|\{(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^}]+\}|\[(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^\]]+\])`
 	reDirTrailingMeta  = regexp.MustCompile(`(?i)((?:\s*` + dirTrailingTagCore + `)+)$`)
@@ -74,16 +72,6 @@ var (
 	reJinjaReplaceCall  = regexp.MustCompile(`\|replace\(\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*\)`)
 	rePongoReplacePair  = regexp.MustCompile(`\|replace:\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]`)
 	reJinjaZfillCall    = regexp.MustCompile(`\(\s*([A-Za-z0-9_]+)\s*\|\s*string\s*\)\.zfill\((\d+)\)`)
-
-	singleSegmentRenameFields = map[string]struct{}{
-		"title": {}, "en_title": {}, "original_title": {}, "title_year": {},
-		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
-		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
-		"audioCodec": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},
-	}
-	strictPathRenameFields = map[string]struct{}{
-		"variant": {}, "customization": {}, "part": {},
-	}
 )
 
 type denyAllLoader struct{}
@@ -510,35 +498,11 @@ func normalizeJinjaToPongo(tpl string) string {
 }
 
 func sanitizeControlChars(s string) string {
-	s = strings.ReplaceAll(s, "\x00", "")
-	s = reControlChars.ReplaceAllString(s, " ")
-	return strings.TrimSpace(s)
+	return pluginsdk.SanitizeControlChars(s)
 }
 
-func sanitizeRenameDict(dict map[string]any, isWindows bool) map[string]any {
-	out := make(map[string]any, len(dict))
-	for k, v := range dict {
-		if strings.HasPrefix(k, "_") {
-			continue
-		}
-		if s, ok := v.(string); ok {
-			cleaned := sanitizeControlChars(s)
-			if _, isStrict := strictPathRenameFields[k]; isStrict {
-				cleaned = strings.NewReplacer("/", " ", `\`, " ", "..", "").Replace(cleaned)
-				cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
-			} else if _, isSingle := singleSegmentRenameFields[k]; isSingle {
-				cleaned = strings.NewReplacer("/", " ", `\`, " ").Replace(cleaned)
-				cleaned = sanitizeIllegalColon(cleaned)
-				cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
-			} else {
-				cleaned = sanitizeIllegalColon(cleaned)
-			}
-			out[k] = cleaned
-		} else {
-			out[k] = v
-		}
-	}
-	return out
+func sanitizeRenameDict(dict map[string]any, _ bool) map[string]any {
+	return pluginsdk.SanitizeRenameDict(dict)
 }
 
 func dedupeVideoCodecBit(tpl string, ctx map[string]any) {
@@ -553,12 +517,7 @@ func dedupeVideoCodecBit(tpl string, ctx map[string]any) {
 }
 
 func sanitizeIllegalColon(s string) string {
-	if !strings.ContainsRune(s, ':') {
-		return s
-	}
-	// 先将 DTS:X 规范为 DTS-X，再将片名中残余半角冒号（如 Top Gun: Maverick）统一转为全角冒号，彻底杜绝 SMB/Windows 非法文件名
-	s = reAudioDTSColon.ReplaceAllString(s, "DTS-X")
-	return strings.ReplaceAll(s, ":", "：")
+	return pluginsdk.SanitizeIllegalColon(s)
 }
 
 func normalizeRenderedSegment(seg string, isFile, _ bool) string {
