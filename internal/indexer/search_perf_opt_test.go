@@ -52,12 +52,6 @@ func TestSearchEngine_RateLimitWaitOutsideSemAndCacheHitSkipsPersistAndBatchPars
 	var fastDoneAt atomic.Int64
 	var slowCalls atomic.Int32
 	var fastCalls atomic.Int32
-	stub := &countingStubSpider{
-		schema: "stub_perf_opt",
-		fn: func(_ int32, kw string) SpiderResult {
-			return SpiderResult{PageSize: 50}
-		},
-	}
 	spiders := NewSpiderRegistry(nil, nil)
 	spiders.register(&funcSpider{
 		schema: "stub_perf_opt",
@@ -83,7 +77,6 @@ func TestSearchEngine_RateLimitWaitOutsideSemAndCacheHitSkipsPersistAndBatchPars
 			}, nil
 		},
 	})
-	_ = stub
 
 	eng := NewSearchEngine(spiders, sentinel)
 	rec := &batchTrackingRecognizer{}
@@ -262,15 +255,31 @@ func TestSearchEngine_CacheHitPlusLiveAuthFailurePreservesCircuit(t *testing.T) 
 }
 
 func TestBundleRegistry_IsCatalogSitePublicMatchesCatalogWithoutCloning(t *testing.T) {
-	reg, err := NewBundleRegistry("")
-	if err != nil {
-		t.Fatalf("NewBundleRegistry 失败: %v", err)
+	reg := &BundleRegistry{
+		base: &SitesBundle{
+			Sites: map[string]*SiteDefinition{
+				"public.example.com": {
+					ID:     "public-example",
+					Name:   "PublicExample",
+					Domain: "public.example.com",
+					URL:    "https://public.example.com",
+					Public: true,
+				},
+				"private.example.com": {
+					ID:     "private-example",
+					Name:   "PrivateExample",
+					Domain: "private.example.com",
+					URL:    "https://private.example.com",
+					Public: false,
+				},
+			},
+		},
 	}
-	if !reg.IsCatalogSitePublic("mikanani.me") {
-		t.Fatal("mikanani.me 应被零拷贝识别为公开站")
+	if !reg.IsCatalogSitePublic("public.example.com") {
+		t.Fatal("public.example.com 应被零拷贝识别为公开站")
 	}
-	if reg.IsCatalogSitePublic("m-team.cc") {
-		t.Fatal("m-team.cc 为私有站，不应被判为公开站")
+	if reg.IsCatalogSitePublic("private.example.com") {
+		t.Fatal("private.example.com 为私有站，不应被判为公开站")
 	}
 	if reg.IsCatalogSitePublic("definitely-not-in-catalog.invalid") {
 		t.Fatal("未知域名不应被判为公开站")

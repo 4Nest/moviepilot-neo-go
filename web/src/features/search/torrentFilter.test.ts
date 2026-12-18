@@ -161,7 +161,7 @@ describe('torrentFilter 促销分类、8 维级联筛选、排序与卡片聚合
     const main = makeItem({ site: 'Audiences', pix: '2160p', resourceType: 'WEB-DL', team: 'ADWeb', seasonEp: 'S01', size: 40_000, seeders: 100 })
     const dup = makeItem({ site: 'MTeam', pix: '2160p', resourceType: 'WEB-DL', team: 'ADWeb', seasonEp: 'S01', size: 40_000, seeders: 30 })
     const other = makeItem({ site: 'Mikan', pix: '1080p', resourceType: 'WEB-DL', team: 'ANi', seasonEp: 'S01 E01', size: 700, seeders: 60 })
-    const other2 = makeItem({ site: 'HDSky', pix: '1080p', resourceType: 'BluRay', team: 'HDS', seasonEp: 'S01 E02', size: 900, seeders: 20 })
+    const other2 = makeItem({ site: 'TestSiteB', pix: '1080p', resourceType: 'BluRay', team: 'GroupB', seasonEp: 'S01 E02', size: 900, seeders: 20 })
 
     const grouped = groupTorrentsForCards([main, dup, other, other2])
     expect(grouped).toHaveLength(3)
@@ -174,26 +174,26 @@ describe('torrentFilter 促销分类、8 维级联筛选、排序与卡片聚合
 
   it('单遍 O(8N) 级联收敛保持选项原始顺序不跳动、支持多值字幕且保留无命中已选值', () => {
     const items = [
-      makeItem({ site: 'Audiences', pix: '1080p', dl: 1, resourceType: 'WEB-DL', team: 'ADWeb', labels: [] }),
-      makeItem({ site: 'HDSky', pix: '2160p', dl: 0, resourceType: 'BluRay', team: 'HDS', labels: ['中字'] }),
-      makeItem({ site: 'MTeam', pix: '2160p', dl: 0, resourceType: 'REMUX', team: 'WiKi', labels: ['中字', '特效'] }),
-      makeItem({ site: 'MTeam', pix: '1080p', dl: 0.5, resourceType: 'WEB-DL', team: 'ADWeb', labels: ['特效'] }),
+      makeItem({ site: 'TestSiteA', pix: '1080p', dl: 1, resourceType: 'WEB-DL', team: 'GroupA', labels: [] }),
+      makeItem({ site: 'TestSiteB', pix: '2160p', dl: 0, resourceType: 'BluRay', team: 'GroupB', labels: ['中字'] }),
+      makeItem({ site: 'TestSiteC', pix: '2160p', dl: 0, resourceType: 'REMUX', team: 'GroupC', labels: ['中字', '特效'] }),
+      makeItem({ site: 'TestSiteC', pix: '1080p', dl: 0.5, resourceType: 'WEB-DL', team: 'GroupA', labels: ['特效'] }),
     ]
     const form = {
       ...EMPTY_TORRENT_FILTER,
-      site: ['MTeam'],
+      site: ['TestSiteC'],
       resolution: ['2160p'],
       freeState: ['Free'],
     }
     const opts = computeCascadingFilterOptions(items, form)
-    // 排除 site 后满足 2160p+Free 的站点保持出现顺序：HDSky 在 MTeam 之前（选中 MTeam 不跳到首位）
-    expect(opts.site).toEqual(['HDSky', 'MTeam'])
-    // 排除 resolution 后满足 MTeam+Free 的分辨率：仅 2160p（MTeam 1080p 是 50%）
+    // 排除 site 后满足 2160p+Free 的站点保持出现顺序：TestSiteB 在 TestSiteC 之前（选中 TestSiteC 不跳到首位）
+    expect(opts.site).toEqual(['TestSiteB', 'TestSiteC'])
+    // 排除 resolution 后满足 TestSiteC+Free 的分辨率：仅 2160p（TestSiteC 1080p 是 50%）
     expect(opts.resolution).toEqual(['2160p'])
-    // 排除 freeState 后满足 MTeam+2160p 的促销：仅 Free
+    // 排除 freeState 后满足 TestSiteC+2160p 的促销：仅 Free
     expect(opts.freeState).toEqual(['Free'])
-    // 其余维度（同时满足全部 3 个已选条件）：仅 MTeam+2160p+Free 对应条目
-    expect(opts.releaseGroup).toEqual(['WiKi'])
+    // 其余维度（同时满足全部 3 个已选条件）：仅 TestSiteC+2160p+Free 对应条目
+    expect(opts.releaseGroup).toEqual(['GroupC'])
     expect(opts.edition).toEqual(['REMUX'])
     expect(opts.subtitle).toEqual(['中字', '特效'])
 
@@ -204,7 +204,7 @@ describe('torrentFilter 促销分类、8 维级联筛选、排序与卡片聚合
       subtitle: ['特效'],
     }
     const unmatchedOpts = computeCascadingFilterOptions(items, unmatchedForm)
-    expect(unmatchedOpts.site).toEqual(['MTeam', 'GhostSite'])
+    expect(unmatchedOpts.site).toEqual(['TestSiteC', 'GhostSite'])
     expect(unmatchedOpts.subtitle).toEqual(['特效'])
   })
 })
