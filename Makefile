@@ -9,15 +9,15 @@ LDFLAGS := -s -w \
 	-X '$(MODULE)/internal/config.BuildSHA=$(BUILD_SHA)' \
 	-X '$(MODULE)/internal/config.BuildTime=$(BUILD_TIME)'
 
-.PHONY: all build build-all build-linux build-plugins build-plugins-linux test test-sdk test-arch test-race clean web-build unraid-hot unraid-hot-plugins unraid-hot-full
+.PHONY: all build build-all build-linux test test-sdk test-arch test-race clean web-build unraid-hot unraid-hot-plugins unraid-hot-full
 
 UNRAID_HOST ?= unraid
 UNRAID_CONTAINER ?= moviepilot-neo
-UNRAID_CONFIG_DIR ?= /mnt/user/appdata/moviepilot-neo/config
+PLUGINS_REPO_DIR ?= ../moviepilot-neo-go-plugins
 
 all: build
 
-build-all: build build-plugins
+build-all: build
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(APP_NAME) ./cmd/mp-neo
@@ -25,71 +25,23 @@ build:
 build-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(APP_NAME)-linux-amd64 ./cmd/mp-neo
 
-build-plugins:
-	@mkdir -p bin/plugins/EmbyUserManager bin/plugins/SeedCleaner bin/plugins/RankSubscribe bin/plugins/DoubanRankPlus bin/plugins/WeChatForward bin/plugins/SmartRename bin/plugins/FeishuWebhook
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/EmbyUserManager/embyusermanager ./plugins/embyusermanager
-	cp plugins/embyusermanager/manifest.yaml bin/plugins/EmbyUserManager/
-	@if [ -d plugins/embyusermanager/ui/dist ]; then rm -rf bin/plugins/EmbyUserManager/ui/dist && mkdir -p bin/plugins/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins/EmbyUserManager/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/SeedCleaner/seedcleaner ./plugins/seedcleaner
-	cp plugins/seedcleaner/manifest.yaml bin/plugins/SeedCleaner/
-	@if [ -d plugins/seedcleaner/ui/dist ]; then rm -rf bin/plugins/SeedCleaner/ui/dist && mkdir -p bin/plugins/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist bin/plugins/SeedCleaner/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/RankSubscribe/ranksubscribe ./plugins/ranksubscribe
-	cp plugins/ranksubscribe/manifest.yaml bin/plugins/RankSubscribe/
-	@if [ -d plugins/ranksubscribe/ui/dist ]; then rm -rf bin/plugins/RankSubscribe/ui/dist && mkdir -p bin/plugins/RankSubscribe/ui && cp -R plugins/ranksubscribe/ui/dist bin/plugins/RankSubscribe/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus
-	cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png bin/plugins/DoubanRankPlus/
-	@if [ -d plugins/doubanrankplus/ui/dist ]; then rm -rf bin/plugins/DoubanRankPlus/ui/dist && mkdir -p bin/plugins/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins/DoubanRankPlus/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/WeChatForward/wechatforward ./plugins/wechatforward
-	cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png bin/plugins/WeChatForward/
-	@if [ -d plugins/wechatforward/ui/dist ]; then rm -rf bin/plugins/WeChatForward/ui/dist && mkdir -p bin/plugins/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist bin/plugins/WeChatForward/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/SmartRename/smartrename ./plugins/smartrename
-	cp plugins/smartrename/manifest.yaml plugins/smartrename/icon.png bin/plugins/SmartRename/
-	@if [ -d plugins/smartrename/ui/dist ]; then rm -rf bin/plugins/SmartRename/ui/dist && mkdir -p bin/plugins/SmartRename/ui && cp -R plugins/smartrename/ui/dist bin/plugins/SmartRename/ui/; fi
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/FeishuWebhook/feishuwebhook ./plugins/feishuwebhook
-	cp plugins/feishuwebhook/manifest.yaml plugins/feishuwebhook/icon.png bin/plugins/FeishuWebhook/
-	@if [ -d plugins/feishuwebhook/ui/dist ]; then rm -rf bin/plugins/FeishuWebhook/ui/dist && mkdir -p bin/plugins/FeishuWebhook/ui && cp -R plugins/feishuwebhook/ui/dist bin/plugins/FeishuWebhook/ui/; fi
-
-build-plugins-linux:
-	@mkdir -p bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/RankSubscribe bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/WeChatForward bin/plugins-linux-amd64/SmartRename bin/plugins-linux-amd64/FeishuWebhook
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/EmbyUserManager/embyusermanager ./plugins/embyusermanager
-	cp plugins/embyusermanager/manifest.yaml bin/plugins-linux-amd64/EmbyUserManager/
-	@if [ -d plugins/embyusermanager/ui/dist ]; then rm -rf bin/plugins-linux-amd64/EmbyUserManager/ui/dist && mkdir -p bin/plugins-linux-amd64/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins-linux-amd64/EmbyUserManager/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/SeedCleaner/seedcleaner ./plugins/seedcleaner
-	cp plugins/seedcleaner/manifest.yaml bin/plugins-linux-amd64/SeedCleaner/
-	@if [ -d plugins/seedcleaner/ui/dist ]; then rm -rf bin/plugins-linux-amd64/SeedCleaner/ui/dist && mkdir -p bin/plugins-linux-amd64/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist bin/plugins-linux-amd64/SeedCleaner/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/RankSubscribe/ranksubscribe ./plugins/ranksubscribe
-	cp plugins/ranksubscribe/manifest.yaml bin/plugins-linux-amd64/RankSubscribe/
-	@if [ -d plugins/ranksubscribe/ui/dist ]; then rm -rf bin/plugins-linux-amd64/RankSubscribe/ui/dist && mkdir -p bin/plugins-linux-amd64/RankSubscribe/ui && cp -R plugins/ranksubscribe/ui/dist bin/plugins-linux-amd64/RankSubscribe/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus
-	cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png bin/plugins-linux-amd64/DoubanRankPlus/
-	@if [ -d plugins/doubanrankplus/ui/dist ]; then rm -rf bin/plugins-linux-amd64/DoubanRankPlus/ui/dist && mkdir -p bin/plugins-linux-amd64/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins-linux-amd64/DoubanRankPlus/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/WeChatForward/wechatforward ./plugins/wechatforward
-	cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png bin/plugins-linux-amd64/WeChatForward/
-	@if [ -d plugins/wechatforward/ui/dist ]; then rm -rf bin/plugins-linux-amd64/WeChatForward/ui/dist && mkdir -p bin/plugins-linux-amd64/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist bin/plugins-linux-amd64/WeChatForward/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/SmartRename/smartrename ./plugins/smartrename
-	cp plugins/smartrename/manifest.yaml plugins/smartrename/icon.png bin/plugins-linux-amd64/SmartRename/
-	@if [ -d plugins/smartrename/ui/dist ]; then rm -rf bin/plugins-linux-amd64/SmartRename/ui/dist && mkdir -p bin/plugins-linux-amd64/SmartRename/ui && cp -R plugins/smartrename/ui/dist bin/plugins-linux-amd64/SmartRename/ui/; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/FeishuWebhook/feishuwebhook ./plugins/feishuwebhook
-	cp plugins/feishuwebhook/manifest.yaml plugins/feishuwebhook/icon.png bin/plugins-linux-amd64/FeishuWebhook/
-	@if [ -d plugins/feishuwebhook/ui/dist ]; then rm -rf bin/plugins-linux-amd64/FeishuWebhook/ui/dist && mkdir -p bin/plugins-linux-amd64/FeishuWebhook/ui && cp -R plugins/feishuwebhook/ui/dist bin/plugins-linux-amd64/FeishuWebhook/ui/; fi
-
 test-sdk:
 	cd pkg/pluginsdk && CGO_ENABLED=1 go test -race -count=1 ./...
 
 test: test-sdk
-	CGO_ENABLED=0 go test ./internal/... ./cmd/... ./plugins/...
+	CGO_ENABLED=0 go test ./internal/... ./cmd/...
 
 test-arch:
 	CGO_ENABLED=0 go test -v ./internal -run TestArchitecture
 
 test-race: test-sdk
-	CGO_ENABLED=1 go test -race ./internal/... ./cmd/mp-neo/... ./plugins/...
+	CGO_ENABLED=1 go test -race ./internal/... ./cmd/mp-neo/...
 
 web-build:
 	cd web && pnpm install --frozen-lockfile && pnpm build
 
 unraid-hot:
-	@if [ ! -f web/dist/index.html ] || [ -n "$$(find web/src plugins/*/ui/src -newer web/dist/index.html -print -quit 2>/dev/null)" ]; then \
+	@if [ ! -f web/dist/index.html ] || [ -n "$$(find web/src -newer web/dist/index.html -print -quit 2>/dev/null)" ]; then \
 		echo "[unraid-hot] 检测到前端变更或缺少 dist，先构建 web/dist..."; \
 		cd web && pnpm build; \
 	fi
@@ -106,21 +58,14 @@ unraid-hot:
 	done; \
 	ssh $(UNRAID_HOST) "docker ps --filter name=$(UNRAID_CONTAINER) --format '{{.Names}} {{.Status}}'"
 
-unraid-hot-plugins: build-plugins-linux
-	@echo "[unraid-hot-plugins] 正在同步内置插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
-	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/RankSubscribe $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/WeChatForward $(UNRAID_CONFIG_DIR)/plugins/SmartRename $(UNRAID_CONFIG_DIR)/plugins/FeishuWebhook 2>/dev/null || true'
+unraid-hot-plugins:
+	@test -d "$(PLUGINS_REPO_DIR)" || (echo "官方插件已拆离至独立仓库 $(PLUGINS_REPO_DIR)，请先检出 4Nest/moviepilot-neo-go-plugins" >&2; exit 1)
+	$(MAKE) -C "$(PLUGINS_REPO_DIR)" unraid-hot-plugins
 	@ssh $(UNRAID_HOST) 'docker restart $(UNRAID_CONTAINER) >/dev/null'
-	@echo "[unraid-hot-plugins] 插件已同步并重启 $(UNRAID_CONTAINER)"
+	@echo "[unraid-hot-plugins] 独立插件仓产物已同步并重启 $(UNRAID_CONTAINER)"
 
 unraid-hot-full:
 	cd web && pnpm build
-	cd plugins/embyusermanager/ui && npm run build
-	cd plugins/seedcleaner/ui && npm run build
-	cd plugins/ranksubscribe/ui && npm run build
-	cd plugins/doubanrankplus/ui && npm run build
-	cd plugins/wechatforward/ui && npm run build
-	cd plugins/smartrename/ui && npm run build
-	cd plugins/feishuwebhook/ui && npm run build
 	$(MAKE) unraid-hot-plugins
 	$(MAKE) unraid-hot
 

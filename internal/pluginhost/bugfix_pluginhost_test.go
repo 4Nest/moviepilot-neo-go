@@ -138,8 +138,8 @@ func TestBug020_RegistryAndDownloadProxySSRFGuard(t *testing.T) {
 // 1. 仓库根目录 plugins/registry.json + plugins/registry.json.sig 与内置 OfficialRegistryPublicKeyHex 真实匹配验签通过；
 // 2. 当默认官方源在线返回 404（例如离线环境或未推分支）时自动回退内置已签名快照并通过 ed25519 验签，返回全部 3 款官方插件。
 func TestBug021_OfficialRegistrySignedIndexAndBuiltinFallback(t *testing.T) {
-	if !strings.Contains(pluginhost.DefaultOfficialRegistryURL, "4Nest/moviepilot-neo-go/main/plugins/registry.json") {
-		t.Fatalf("DefaultOfficialRegistryURL 未更新为 moviepilot-neo-go 仓库路径: %s", pluginhost.DefaultOfficialRegistryURL)
+	if !strings.Contains(pluginhost.DefaultOfficialRegistryURL, "4Nest/moviepilot-neo-go-plugins/main/registry.json") {
+		t.Fatalf("DefaultOfficialRegistryURL 未更新为独立插件仓 moviepilot-neo-go-plugins 路径: %s", pluginhost.DefaultOfficialRegistryURL)
 	}
 
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))

@@ -1,9 +1,0 @@
-{
-  "name": "smartrename-ui",
-  "private": true,
-  "version": "2.0.1",
-  "type": "module",
-  "scripts": {
-    "build": "node ../../../web/node_modules/vite/bin/vite.js build --config ./vite.config.ts"
-  }
-}

@@ -44,8 +44,8 @@ func ValidatePluginID(id string) error {
 }
 
 const (
-	// DefaultOfficialRegistryURL 是内置的官方去中心化插件源索引地址。
-	DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/4Nest/moviepilot-neo-go/main/plugins/registry.json"
+	// DefaultOfficialRegistryURL 是内置的官方去中心化插件源索引地址（指向独立官方插件仓库）。
+	DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/4Nest/moviepilot-neo-go-plugins/main/registry.json"
 
 	// OfficialRegistryPublicKeyHex 是内置于 mp-neo 二进制的官方插件源主 ed25519 公钥（hex 编码 32 字节）。
 	// 严禁在日常插件发布或常规 PR 中更换此公钥（对应 GitHub Secret PLUGIN_REGISTRY_SIGNING_KEY），

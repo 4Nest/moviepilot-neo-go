@@ -1,5 +1,6 @@
 @import "tailwindcss";
-@source "../../../plugins";
+/* 独立插件仓 ESM UI 共享主站 CSS：显式保留外部官方/社区插件使用的栅格与语义样式白名单，彻底解除主仓对插件源码的构建耦合 */
+@source inline("{md:,lg:}col-span-{1..12} bg-[var(--accent)] bg-[var(--accent-subtle)] border-[color-mix(in_srgb,var(--status-ok)_35%,transparent)] border-[var(--accent)] border-[var(--accent)]/40 h-[110px] hover:border-[var(--border-subtle)] hover:text-[var(--accent-primary)] max-h-24 max-w-[420px] min-h-[36px] min-w-[540px] pr-5 py-7 self-end text-2xl w-[74px]");
 
 @theme {
   --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;

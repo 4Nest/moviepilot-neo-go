@@ -32,16 +32,16 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: web/pnpm-lock.yaml
 
-      - name: Typecheck, Test & Build Web + Official Plugin UIs
+      - name: Typecheck, Test & Build Web
         run: |
           cd web
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
           pnpm build
-          for p in embyusermanager seedcleaner ranksubscribe doubanrankplus wechatforward smartrename feishuwebhook; do
-            (cd "../plugins/$p/ui" && npm run build)
-          done
+          grep -Fq 'lg\:col-span-3' dist/assets/*.css
+          grep -Fq 'lg\:col-span-9' dist/assets/*.css
+          grep -Fq 'min-w-\[540px\]' dist/assets/*.css
 
   go-quality:
     runs-on: ubuntu-latest

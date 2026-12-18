@@ -1,25 +1,16 @@
 # syntax=docker/dockerfile:1.7
 
-# ==================== Stage 1: 前端与内置官方插件 UI 构建 ====================
+# ==================== Stage 1: 前端静态资源构建 ====================
 FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install --frozen-lockfile
-# 必须在 web pnpm build 之前复制全部官方插件 UI 源码，确保 tokens.css 中的
-# @source "../../../plugins" 能扫描并生成全部官方插件独有 Tailwind utility class
-# （官方插件通过插件商店远程分发，不再内置硬塞进 Docker 镜像）
-WORKDIR /src
-COPY web/ ./web/
-COPY plugins/embyusermanager/ui ./plugins/embyusermanager/ui
-COPY plugins/seedcleaner/ui ./plugins/seedcleaner/ui
-COPY plugins/ranksubscribe/ui ./plugins/ranksubscribe/ui
-COPY plugins/doubanrankplus/ui ./plugins/doubanrankplus/ui
-COPY plugins/wechatforward/ui ./plugins/wechatforward/ui
-COPY plugins/smartrename/ui ./plugins/smartrename/ui
-COPY plugins/feishuwebhook/ui ./plugins/feishuwebhook/ui
+# 官方插件源码已拆离至独立仓库 4Nest/moviepilot-neo-go-plugins；
+# 主站 tokens.css 通过 @source inline(...) 显式声明外部插件共享安全样式类，主镜像构建零依赖插件源码。
+COPY web/ ./
 
-# 构建主站前端并校验官方插件独有样式类已生成
-RUN cd /src/web && pnpm build \
+# 构建主站前端并校验外部插件共享样式类已生成
+RUN pnpm build \
  && grep -Fq 'lg\:col-span-3' /src/web/dist/assets/*.css \
  && grep -Fq 'lg\:col-span-9' /src/web/dist/assets/*.css \
  && grep -Fq 'min-w-\[540px\]' /src/web/dist/assets/*.css

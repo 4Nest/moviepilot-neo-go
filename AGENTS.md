@@ -10,11 +10,11 @@
    - `L3` (`chain` / `workflow` / `scheduler`) 仅导 L0~L2；
    - `L4` (`api` / `mcp` / `cmd/*`) 可导 L0~L3。
 2. **纯 Go 无 CGO**：主程序与内置插件必须保持 `CGO_ENABLED=0` 可静态构建。
-3. **插件完全隔离**：`pkg/pluginsdk/` 与 `plugins/*/` **严禁导入 `internal/*`**，严禁直连宿主数据库或读取 `app.env`/站点 Cookie/网盘凭据；一律经 UDS `/host/v1/*` 能力桥通信（规范见 `docs/plugin-sdk/PLUGIN_SDK_SPEC.md`）。
+3. **插件完全隔离与独立仓库**：官方插件源码与多架构分发包已拆离至独立仓库 `4Nest/moviepilot-neo-go-plugins`（本仓 `plugins/` 仅保留兼容镜像 `registry.json(.sig)`）；`pkg/pluginsdk/` 与外部插件 **严禁导入 `internal/*`**，严禁直连宿主数据库或读取 `app.env`/站点 Cookie/网盘凭据；一律经 UDS `/host/v1/*` 能力桥通信（规范见 `docs/plugin-sdk/PLUGIN_SDK_SPEC.md`）。
 4. **安全护栏**：路径操作遵循 `internal/domain/pathguard.go`；外部拉取校验 SSRF；敏感字段在前端接入 `.mp-privacy` / `.mp-privacy-media`；严禁提交任何密钥、Cookie、`.db`、`.env` 或构建产物。
 
 ## 关键构建与 UI 陷阱
-- **Dockerfile Tailwind 扫描顺序红线**：`web/src/design-system/tokens.css` 依赖 `@source "../../../plugins"`，新增或修改内置插件 UI 时，`Dockerfile` Stage 1 必须在 `pnpm build` **之前** `COPY plugins/<id>/ui`，并同步更新 `Makefile` 与 `.github/workflows/ci.yml`。
+- **外部插件共享 Tailwind 安全白名单**：主站 `web/src/design-system/tokens.css` 通过 `@source inline(...)` 显式保留官方/社区 ESM 插件共享的栅格与语义样式类（如 `lg:col-span-3/9`、`min-w-[540px]`），主仓 `Dockerfile` / CI 零依赖插件源码。
 - **前端设计一致性**：严格遵循 `DESIGN.md` 与 `web/src/design-system/` 原语，不硬编码裸色值；包管理仅用 `pnpm`（`web/pnpm-lock.yaml`）。
 - **词法与识别门禁**：涉及 `internal/metainfo`、`internal/indexer` 或识别逻辑，必须运行 `CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate` 且保持 0 退化。
 
