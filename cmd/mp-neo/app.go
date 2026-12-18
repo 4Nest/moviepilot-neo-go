@@ -406,7 +406,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
 	healChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, false)
 	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
-	strmAuditor.SetBatchCheckerFactory(newBatchCloudExistenceCheckerFactory(database, cloudClient, cloud139Client))
+	strmAuditor.SetCloudBatchChecker(newBatchCloudExistenceChecker(database, cloudClient, cloud139Client))
 	strmAuditor.SetLogger(cloud115Log)
 	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud139Client, cloud115Log)
 	shareMounter := strm.NewShareMounter(strmWriter, database)

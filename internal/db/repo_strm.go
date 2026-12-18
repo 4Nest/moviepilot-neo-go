@@ -702,7 +702,7 @@ func (d *DB) queryPendingMediaInfoStrms(ctx context.Context, extraWhere string, 
 	return out, rows.Err()
 }
 
-// LoadAllStrmRecords 一次性批量加载全部 STRM 记录（供全盘审计内存 HashMap 差集比对，将 3.5 万次 N+1 查询降为 1 次）。
+// LoadAllStrmRecords 一次性批量加载全部 STRM 记录（已由分批轻量查询 LookupStrmAuditBatch 替代，保留兼容）。
 func (d *DB) LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error) {
 	rows, err := d.Query(ctx, `SELECT `+strmRecordCols+` FROM strm_record`)
 	if err != nil {
@@ -720,6 +720,137 @@ func (d *DB) LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error
 		}
 	}
 	return out, rows.Err()
+}
+
+// LookupStrmAuditBatch 按 strm_path 列表分片批量查询审计所需的最小投影字段，避免全量预加载放大内存分配。
+func (d *DB) LookupStrmAuditBatch(ctx context.Context, strmPaths []string) (map[string]domain.StrmAuditEntry, error) {
+	out := make(map[string]domain.StrmAuditEntry, len(strmPaths))
+	if len(strmPaths) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	seen := make(map[string]struct{}, len(strmPaths))
+	unique := make([]string, 0, len(strmPaths))
+	for _, p := range strmPaths {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		unique = append(unique, p)
+	}
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, p := range chunk {
+			placeholders[i] = "?"
+			args[i] = p
+		}
+		q := `SELECT strm_path, storage_slug, remote_file_id, pick_code, share_code, cloud_path FROM strm_record WHERE strm_path IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var e domain.StrmAuditEntry
+			var remoteID, pickCode, shareCode sql.NullString
+			if serr := rows.Scan(&e.StrmPath, &e.StorageSlug, &remoteID, &pickCode, &shareCode, &e.CloudPath); serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			e.RemoteFileID = remoteID.String
+			e.PickCode = pickCode.String
+			e.ShareCode = shareCode.String
+			out[e.StrmPath] = e
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return nil, rerr
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// LookupCloudFileCacheBatch 按存储标识与当前批次涉及的 remote_file_id / cloud_path 分批查询最小字段 (key -> pick_code)，
+// 避免全量加载十万级 cloud_file_cache 建大 map。
+func (d *DB) LookupCloudFileCacheBatch(ctx context.Context, storageSlug string, remoteFileIDs, cloudPaths []string) (byID map[string]string, byPath map[string]string, err error) {
+	slug := strings.TrimSpace(storageSlug)
+	if slug == "" || (len(remoteFileIDs) == 0 && len(cloudPaths) == 0) {
+		return map[string]string{}, map[string]string{}, nil
+	}
+	byID, err = d.lookupCloudFileCacheColBatch(ctx, slug, "remote_file_id", remoteFileIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	byPath, err = d.lookupCloudFileCacheColBatch(ctx, slug, "cloud_path", cloudPaths)
+	if err != nil {
+		return nil, nil, err
+	}
+	return byID, byPath, nil
+}
+
+func (d *DB) lookupCloudFileCacheColBatch(ctx context.Context, slug, keyCol string, values []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(values) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	seen := make(map[string]struct{}, len(values))
+	unique := make([]string, 0, len(values))
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		unique = append(unique, v)
+	}
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, 2+len(chunk))
+		args = append(args, slug, false)
+		for i, v := range chunk {
+			placeholders[i] = "?"
+			args = append(args, v)
+		}
+		q := `SELECT ` + keyCol + `, pick_code FROM cloud_file_cache WHERE storage_slug = ? AND is_dir = ? AND ` + keyCol + ` IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key string
+			var pc sql.NullString
+			if serr := rows.Scan(&key, &pc); serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			if key != "" {
+				out[key] = pc.String
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return nil, rerr
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // LoadAllCloudFileCache 一次性批量加载指定存储（传空字符串表示全部云盘）全部非目录云盘文件缓存（供全盘审计内存 Map 比对）。
