@@ -625,6 +625,15 @@ func (c *HostClient) ListSites(ctx context.Context) ([]SiteSummary, error) {
 	return out.Sites, nil
 }
 
+// SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（自动注入站点 Cookie、UA 与代理，严格同域与 SSRF 校验，凭据永不出宿主）。
+func (c *HostClient) SiteFetch(ctx context.Context, req SiteFetchRequest) (*SiteFetchResponse, error) {
+	var out SiteFetchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CheckMediaExists 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在指定影片或各季集数。
 func (c *HostClient) CheckMediaExists(ctx context.Context, req MediaExistsRequest) (*MediaExistsResponse, error) {
 	var out MediaExistsResponse

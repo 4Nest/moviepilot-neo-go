@@ -90,6 +90,7 @@ permissions:
   - media:recognize
   - metadata:read
   - site:read
+  - site:fetch
   - transfer:read
   - mediaserver:write
   - ui:esm
@@ -166,6 +167,9 @@ ui:
 	}
 	if info := pluginsdk.DescribePermission(pluginsdk.PermUIESM); !info.HighRisk {
 		t.Fatalf("ui:esm 必须标注为高危权限")
+	}
+	if info := pluginsdk.DescribePermission(pluginsdk.PermSiteFetch); !info.HighRisk || info.RiskLevel != pluginsdk.RiskLevelHigh {
+		t.Fatalf("site:fetch 必须标注为高危权限: %+v", info)
 	}
 
 	// 非法清单必须全部拦截

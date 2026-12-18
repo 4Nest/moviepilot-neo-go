@@ -1388,6 +1388,34 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": clean})
 	}))
 
+	mux.HandleFunc("/host/v1/sites/fetch", withAuth(pluginsdk.PermSiteFetch, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		provider, ok := m.caps.Sites.(SiteProfileProvider)
+		if !ok || provider == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "站点代发网关未配置"})
+			return
+		}
+		var req pluginsdk.SiteFetchRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := executeSiteFetch(r.Context(), provider, req)
+		if err != nil {
+			status := http.StatusBadGateway
+			var sfe *siteFetchError
+			if errors.As(err, &sfe) && sfe.status > 0 {
+				status = sfe.status
+			}
+			writeBridgeJSON(w, status, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
 	// ==================== 11. 阶段 B：跨插件 RPC（exports 白名单 + 深度上限 4 + 30s 超时） ====================
 	mux.HandleFunc("/host/v1/plugins/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

@@ -133,7 +133,8 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 		db: deps.DB,
 	}
 	caps.Sites = &pluginSiteAdapter{
-		db: deps.DB,
+		db:               deps.DB,
+		proxyURLProvider: deps.ProxyURLProvider,
 	}
 	caps.MediaServerRefresh = &pluginMediaServerRefreshAdapter{
 		ms: deps.MediaServer,
@@ -1663,7 +1664,8 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 // ==================== 6. 站点脱敏列表适配器（结构级杜绝 Cookie/UA/Token 泄露） ====================
 
 type pluginSiteAdapter struct {
-	db *db.DB
+	db               *db.DB
+	proxyURLProvider func(ctx context.Context) string
 }
 
 func (a *pluginSiteAdapter) ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error) {
@@ -1686,6 +1688,32 @@ func (a *pluginSiteAdapter) ListSites(ctx context.Context) ([]pluginsdk.SiteSumm
 		})
 	}
 	return out, nil
+}
+
+func (a *pluginSiteAdapter) GetSiteFetchProfile(ctx context.Context, siteID int64) (*pluginhost.SiteFetchProfile, error) {
+	if a.db == nil || siteID <= 0 {
+		return nil, nil
+	}
+	row, err := a.db.GetSiteByID(ctx, siteID)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	var proxyURL string
+	if row.Proxy != 0 && a.proxyURLProvider != nil {
+		proxyURL = strings.TrimSpace(a.proxyURLProvider(ctx))
+	}
+	return &pluginhost.SiteFetchProfile{
+		ID:       row.ID,
+		Name:     row.Name,
+		Domain:   row.Domain,
+		URL:      row.URL,
+		UA:       row.UA,
+		Cookie:   row.Cookie,
+		Proxy:    row.Proxy != 0,
+		ProxyURL: proxyURL,
+		Timeout:  row.Timeout,
+		Enabled:  row.IsActive,
+	}, nil
 }
 
 // ==================== 7. MediaServer 刷新适配器（by_path / item / library / scheduled_task） ====================
