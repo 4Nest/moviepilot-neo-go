@@ -348,6 +348,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		firstPixVal                                                                  string
 		firstPlatformPos                                                             = -1
 		firstPlatformVal                                                             string
+		firstNonUpperCRStart                                                         = -1
+		firstNonUpperCREnd                                                           = -1
 		effects                                                                      [6]string
 		effectCount                                                                  int
 	)
@@ -561,6 +563,10 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				return true
 			}
 			if e.upperOnly && !isAllASCIIUpper(rawTok) {
+				if e.raw == "cr" && firstNonUpperCRStart < 0 {
+					firstNonUpperCRStart = start
+					firstNonUpperCREnd = end
+				}
 				return true
 			}
 			// 跳过 DTS-HD MA 中的 MA
@@ -683,6 +689,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	// 7. 流媒体平台
 	if firstPlatformVal != "" {
 		ev.WebSource = firstPlatformVal
+	} else if firstNonUpperCRStart >= 0 && isCRInTechContext(scope, firstNonUpperCRStart, firstNonUpperCREnd) {
+		ev.WebSource = "CR"
 	}
 }
 
@@ -754,6 +762,80 @@ func hasNegDIYPrefix(scope string, start int) bool {
 	if start >= 3 {
 		prev := scope[start-3 : start]
 		if prev == "非" || prev == "无" || prev == "無" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCRInTechContext(scope string, start, end int) bool {
+	if start > 0 && end < len(scope) {
+		if (scope[start-1] == '[' && scope[end] == ']') ||
+			(start >= 3 && end+3 <= len(scope) && scope[start-3:start] == "【" && scope[end:end+3] == "】") {
+			return true
+		}
+	}
+	isTechSep := func(b byte) bool {
+		return b == '.' || b == '_' || b == '-' || b == ' ' || b == '[' || b == ']' || b == '(' || b == ')'
+	}
+	hasStrongTechInSlice := func(sub string) bool {
+		matched := false
+		fastTechAC.Walk(sub, func(s, e, id int) bool {
+			ent := fastTechEntries[id]
+			switch ent.kind {
+			case tkResolution, tkSource, tkVideoCodec, tkBitExact, tkDynamic:
+				if hasASCIIWordBoundary(sub, s, e) {
+					matched = true
+					return false
+				}
+			case tkAudioCodec:
+				if (s == 0 || !isASCIIAlphaNum(sub[s-1])) && (e == len(sub) || !isASCIILetter(sub[e])) {
+					matched = true
+					return false
+				}
+			}
+			return true
+		})
+		return matched
+	}
+	// 向前跳过分隔符，截取紧邻的前一个技术词（支持连字符组合如 WEB-DL）
+	j := start - 1
+	for j >= 0 && isTechSep(scope[j]) {
+		j--
+	}
+	if j >= 0 {
+		tokEnd := j + 1
+		for j >= 0 && !isTechSep(scope[j]) {
+			j--
+		}
+		tokStart := j + 1
+		k := tokStart - 1
+		for k >= 0 && scope[k] == '-' {
+			k--
+			for k >= 0 && !isTechSep(scope[k]) {
+				k--
+			}
+			tokStart = k + 1
+			k = tokStart - 1
+		}
+		if tokEnd > tokStart && hasStrongTechInSlice(scope[tokStart:tokEnd]) {
+			return true
+		}
+	}
+	// 向后跳过分隔符，截取紧邻的后一个技术词（支持连字符组合如 WEB-DL）
+	p := end
+	for p < len(scope) && isTechSep(scope[p]) {
+		p++
+	}
+	if p < len(scope) {
+		tokStart := p
+		for p < len(scope) && (scope[p] == '-' || !isTechSep(scope[p])) {
+			p++
+		}
+		for p > tokStart && scope[p-1] == '-' {
+			p--
+		}
+		if p > tokStart && hasStrongTechInSlice(scope[tokStart:p]) {
 			return true
 		}
 	}
