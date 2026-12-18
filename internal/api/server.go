@@ -187,6 +187,24 @@ type Server struct {
 	proxyTransURL   string
 	restartInFlight atomic.Bool
 	restartDelay    time.Duration
+
+	dlPosterGroup       singleflight.Group
+	dlRecogGroup        singleflight.Group
+	dlBackfillInitOnce  sync.Once
+	dlBackfillCloseOnce sync.Once
+	dlBackfillSem       chan struct{}
+	dlBackfillDone      chan struct{}
+	dlBackfillMu        sync.Mutex
+	dlBackfillQueued    map[string]struct{}
+	dlBackfillWG        sync.WaitGroup
+	dlBackfillClosed    atomic.Bool
+	dlFallbackCacheMu   sync.RWMutex
+	dlFallbackCache     map[string]dlFallbackCacheItem
+}
+
+type dlFallbackCacheItem struct {
+	val       any
+	expiresAt time.Time
 }
 
 // NewServer 构造并装配完整 HTTP 服务处理器。
