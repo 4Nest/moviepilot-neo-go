@@ -48,6 +48,7 @@ type SiteHealthSentinel struct {
 	events          domain.EventPublisher
 	logger          *slog.Logger
 	persistHook     func(domain string, ok bool, errMsg string)
+	resetHook       func(domain string)
 	states          map[string]*siteHealthState
 
 	// 单站滑动窗口限流记录: domain -> 请求时间戳列表
@@ -103,6 +104,15 @@ func (s *SiteHealthSentinel) SetPersistHook(fn func(domain string, ok bool, errM
 	}
 }
 
+// SetResetHook 注册可选的重置回调，在 ClearState / ResetAll 时同步丢弃尚未刷盘的旧站点统计增量。
+func (s *SiteHealthSentinel) SetResetHook(fn func(domain string)) {
+	if s != nil {
+		s.mu.Lock()
+		s.resetHook = fn
+		s.mu.Unlock()
+	}
+}
+
 // ClearState 仅清除内存中的异常与熔断状态（不触发统计持久化回调，供已自行写入统计的调用方使用）。
 func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 	norm := NormalizeDomain(domainRaw)
@@ -113,8 +123,12 @@ func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 	prev := s.states[norm]
 	hadTripped := prev != nil && (prev.circuitUntil != nil || prev.alerted)
 	logger := s.logger
+	resetHook := s.resetHook
 	delete(s.states, norm)
 	s.mu.Unlock()
+	if resetHook != nil {
+		resetHook(norm)
+	}
 	if hadTripped && logger != nil {
 		logger.Info(fmt.Sprintf("站点[%s]恢复健康，已解除熔断", norm), "site", norm, "reason", "recovered")
 	}
@@ -349,9 +363,13 @@ func (s *SiteHealthSentinel) Snapshot() map[string]SentinelStatus {
 // ResetAll 清空全部站点的熔断状态，返回清理数量。
 func (s *SiteHealthSentinel) ResetAll() int {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := len(s.states)
+	resetHook := s.resetHook
 	s.states = make(map[string]*siteHealthState)
+	s.mu.Unlock()
+	if resetHook != nil {
+		resetHook("")
+	}
 	return n
 }
 

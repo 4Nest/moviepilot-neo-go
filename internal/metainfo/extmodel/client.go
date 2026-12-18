@@ -852,8 +852,9 @@ func (c *Client) ShadowDiffs() []ShadowDiffRecord {
 
 // HybridRecognizer 实现 domain.MediaRecognizer，按配置的 5 档模式协调 NeoLex v2 与外置 TSLM。
 type HybridRecognizer struct {
-	neolex *metainfo.Engine
-	client *Client
+	neolex    *metainfo.Engine
+	client    *Client
+	shadowSem chan struct{}
 }
 
 // NewHybridRecognizer 创建混合识别器（client 为 nil 或模式为 off 时纯走 NeoLex v2）。
@@ -862,9 +863,97 @@ func NewHybridRecognizer(neolex *metainfo.Engine, client *Client) *HybridRecogni
 		neolex = metainfo.NewEngine(metainfo.ParseOptions{})
 	}
 	return &HybridRecognizer{
-		neolex: neolex,
-		client: client,
+		neolex:    neolex,
+		client:    client,
+		shadowSem: make(chan struct{}, 4),
 	}
+}
+
+func snapshotParsedForShadow(base *domain.ParsedMedia) domain.ParsedMedia {
+	if base == nil {
+		return domain.ParsedMedia{}
+	}
+	cp := *base
+	if base.BeginSeason != nil {
+		v := *base.BeginSeason
+		cp.BeginSeason = &v
+	}
+	if base.EndSeason != nil {
+		v := *base.EndSeason
+		cp.EndSeason = &v
+	}
+	if base.BeginEpisode != nil {
+		v := *base.BeginEpisode
+		cp.BeginEpisode = &v
+	}
+	if base.EndEpisode != nil {
+		v := *base.EndEpisode
+		cp.EndEpisode = &v
+	}
+	cp.Tokens = nil
+	cp.SpanMaps = nil
+	return cp
+}
+
+func (h *HybridRecognizer) dispatchShadowSingle(title, subtitle string, base *domain.ParsedMedia) {
+	if h == nil || h.client == nil || base == nil || h.client.isCircuitOpen() {
+		return
+	}
+	sem := h.shadowSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			// 影子流量超限时主动丢弃，绝不阻塞主链或堆积协程
+			return
+		}
+	}
+	snap := snapshotParsedForShadow(base)
+	go func() {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		defer func() { _ = recover() }()
+		shadowCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if pred, perr := h.client.Predict(shadowCtx, title, subtitle); perr == nil && pred != nil {
+			h.recordShadowDiff(title, subtitle, &snap, pred)
+		}
+	}()
+}
+
+func (h *HybridRecognizer) dispatchShadowBatch(items []domain.RecognizeInput, bases []*domain.ParsedMedia) {
+	if h == nil || h.client == nil || len(items) == 0 || len(bases) != len(items) || h.client.isCircuitOpen() {
+		return
+	}
+	sem := h.shadowSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			return
+		}
+	}
+	itemsCopy := append([]domain.RecognizeInput(nil), items...)
+	snaps := make([]domain.ParsedMedia, len(bases))
+	for i, b := range bases {
+		snaps[i] = snapshotParsedForShadow(b)
+	}
+	go func() {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		defer func() { _ = recover() }()
+		shadowCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if preds, perr := h.client.PredictBatch(shadowCtx, itemsCopy); perr == nil {
+			for i, pred := range preds {
+				if pred != nil && i < len(snaps) {
+					h.recordShadowDiff(itemsCopy[i].Title, itemsCopy[i].Subtitle, &snaps[i], pred)
+				}
+			}
+		}
+	}()
 }
 
 // Parse 实现 domain.MediaRecognizer。
@@ -893,10 +982,8 @@ func (h *HybridRecognizer) applyExtModel(ctx context.Context, title, subtitle st
 	mode := h.client.cfg.Mode
 	switch mode {
 	case ModeShadowCompare:
-		// 影子模式：比对并记录差异，但严禁改动线上返回结果
-		if pred, perr := h.client.Predict(ctx, title, subtitle); perr == nil && pred != nil {
-			h.recordShadowDiff(title, subtitle, base, pred)
-		}
+		// 影子模式：有界异步比对记录 Diff 指标，严禁阻塞主链或改动线上返回结果
+		h.dispatchShadowSingle(title, subtitle, base)
 		return base, nil
 
 	case ModeIngestAndFallback:
@@ -945,13 +1032,7 @@ func (h *HybridRecognizer) ParseBatch(ctx context.Context, items []domain.Recogn
 		return bases, nil
 
 	case ModeShadowCompare:
-		if preds, perr := h.client.PredictBatch(ctx, items); perr == nil {
-			for i, pred := range preds {
-				if pred != nil {
-					h.recordShadowDiff(items[i].Title, items[i].Subtitle, bases[i], pred)
-				}
-			}
-		}
+		h.dispatchShadowBatch(items, bases)
 		return bases, nil
 
 	case ModeIngestAndFallback:

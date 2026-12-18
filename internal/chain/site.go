@@ -159,6 +159,48 @@ func (c *SiteChain) ResolveActiveSites(ctx context.Context, filterSiteIDs []int6
 	return out, nil
 }
 
+// HasAnyActiveSite 轻量探测 filterSiteIDs 中是否至少存在 1 个当前认证等级下可用的活跃站点，
+// 命中首条即返回，避免为判空而把全部站点完整解析并深拷贝一遍 SiteDefinition。
+func (c *SiteChain) HasAnyActiveSite(ctx context.Context, filterSiteIDs []int64) bool {
+	if c == nil || c.repo == nil || c.registry == nil {
+		return false
+	}
+	authLevel := 1
+	if c.auth != nil {
+		authLevel = c.auth.AuthLevel(ctx)
+	}
+	sites, err := c.repo.ListActiveSites(ctx)
+	if err != nil {
+		return false
+	}
+	var allowSet map[int64]struct{}
+	if len(filterSiteIDs) > 0 {
+		allowSet = make(map[int64]struct{}, len(filterSiteIDs))
+		for _, id := range filterSiteIDs {
+			allowSet[id] = struct{}{}
+		}
+	}
+	for i := range sites {
+		st := sites[i]
+		if !st.IsActive {
+			continue
+		}
+		if allowSet != nil {
+			if _, ok := allowSet[st.ID]; !ok {
+				continue
+			}
+		}
+		key := firstNonEmptyStr(st.Domain, st.URL)
+		if authLevel < 2 && !st.Public && !c.registry.IsCatalogSitePublic(key) {
+			continue
+		}
+		if _, ok := c.registry.ResolveSite(key, authLevel, &st); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // CookieCloudSyncOptions 控制 CookieCloud 同步的域名黑名单、仅失效覆盖与自动建站代理回退策略。
 type CookieCloudSyncOptions struct {
 	// Blacklist 需要跳过同步的站点域名列表（支持大小写无关与子域名匹配）。
