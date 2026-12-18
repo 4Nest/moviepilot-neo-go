@@ -172,6 +172,16 @@ type TransferSafetyItem struct {
 	Status        bool   `json:"status"`
 }
 
+// TransferSafetyPage 表示 /host/v1/transfer/safety-index 分页与一致快照响应。
+// 保留 items 字段名以兼容历史单次响应解析逻辑。
+type TransferSafetyPage struct {
+	Items      []TransferSafetyItem `json:"items"`
+	SnapshotID string               `json:"snapshot_id,omitempty"`
+	NextCursor string               `json:"next_cursor,omitempty"`
+	HasMore    bool                 `json:"has_more"`
+	Total      int                  `json:"total,omitempty"`
+}
+
 // EmbyFolder 表示 Emby 媒体库文件夹信息。
 type EmbyFolder struct {
 	ID    string `json:"id"`

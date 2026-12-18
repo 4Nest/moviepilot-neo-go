@@ -204,6 +204,8 @@ type Manager struct {
 	cronInFlightMu   sync.Mutex
 	cronInFlight     map[string]context.CancelFunc // key: lower(pluginID)+":"+jobID 单飞表（BUG-256）
 
+	safetySnapshots *transferSafetySnapshotStore
+
 	httpClientOnce    sync.Once
 	defaultHTTPClient *http.Client
 }
@@ -239,6 +241,7 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		inFlightInstalls: make(map[string]struct{}),
 		cronTickInterval: 30 * time.Second,
 		cronInFlight:     make(map[string]context.CancelFunc),
+		safetySnapshots:  newTransferSafetySnapshotStore(),
 	}
 
 	// A5 启动时安全回收前次崩溃残留的孤儿插件进程组

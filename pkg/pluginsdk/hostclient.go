@@ -20,14 +20,27 @@ import (
 // ErrForbidden 表示宿主拒绝了未声明或未获用户授权的能力调用。
 var ErrForbidden = errors.New("宿主拒绝访问：插件未声明所需权限、尚未获用户授权或令牌无效")
 
+// DefaultMaxHostResponseBytes 为单次宿主 JSON 响应体的默认读取上限（24 MiB）。
+const DefaultMaxHostResponseBytes int64 = 24 << 20
+
+const (
+	defaultTransferSafetyPageLimit    = 2000
+	defaultTransferSafetyPageMaxBytes = 4 << 20
+	maxTransferSafetyPages            = 10000
+)
+
+// ErrResponseTooLarge 表示宿主单次 JSON 响应体超过客户端安全读取上限。
+var ErrResponseTooLarge = errors.New("宿主响应体超过单次读取上限")
+
 // HostClient 封装插件通过 Unix Domain Socket + Scoped Token 访问宿主 /host/v1/* 受权能力的客户端。
 // 插件进程严禁直接连接 SQLite / PostgreSQL，必须经由本客户端调用受权 API。
 type HostClient struct {
-	socketPath   string
-	token        string
-	transport    *http.Transport
-	httpClient   *http.Client
-	streamClient *http.Client // 流式大文件读取专用客户端：不设固定整请求 Timeout，由调用方 ctx 全权控制
+	socketPath       string
+	token            string
+	transport        *http.Transport
+	httpClient       *http.Client
+	streamClient     *http.Client // 流式大文件读取专用客户端：不设固定整请求 Timeout，由调用方 ctx 全权控制
+	maxResponseBytes int64        // 可选单次 JSON 响应上限覆盖（<=0 时使用 DefaultMaxHostResponseBytes）
 }
 
 // NewHostClient 构造基于 Unix Domain Socket 的受权宿主客户端。
@@ -54,6 +67,21 @@ func NewHostClient(socketPath, token string) *HostClient {
 			Timeout:   0,
 		},
 	}
+}
+
+// SetMaxResponseBytes 设置单次 JSON 响应体的读取上限（字节）；传入 <=0 时恢复默认 24 MiB。
+func (c *HostClient) SetMaxResponseBytes(limit int64) {
+	if c == nil {
+		return
+	}
+	c.maxResponseBytes = limit
+}
+
+func (c *HostClient) responseByteLimit() int64 {
+	if c != nil && c.maxResponseBytes > 0 {
+		return c.maxResponseBytes
+	}
+	return DefaultMaxHostResponseBytes
 }
 
 func (c *HostClient) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
@@ -99,9 +127,13 @@ func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, met
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 24<<20))
+	limit := c.responseByteLimit()
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return fmt.Errorf("读取宿主响应失败: %w", err)
+	}
+	if int64(len(rawResp)) > limit {
+		return fmt.Errorf("%w: %s %s 响应体超过上限 %d 字节", ErrResponseTooLarge, method, path, limit)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("%w: %s", ErrForbidden, strings.TrimSpace(string(rawResp)))
@@ -197,15 +229,91 @@ func (c *HostClient) DeleteTorrent(ctx context.Context, req DeleteTorrentRequest
 
 // ---------------- 整理与上云安全锁 / 游标历史 ----------------
 
-// ListTransferSafetyItems 通过宿主单次 SQL 查询获取已整理且已上云安全记录列表。
+// ListTransferSafetyItems 通过宿主一致快照分页接口完整拉取已整理且已上云安全记录列表。
+// 任一分页请求失败、响应超限或快照/总数不一致时 fail-closed 返回错误，绝不返回部分残缺列表。
 func (c *HostClient) ListTransferSafetyItems(ctx context.Context) ([]TransferSafetyItem, error) {
-	var out struct {
-		Items []TransferSafetyItem `json:"items"`
+	pageBytes := int64(defaultTransferSafetyPageMaxBytes)
+	if respLimit := c.responseByteLimit(); respLimit/2 < pageBytes {
+		pageBytes = respLimit / 2
+		if pageBytes < 1024 {
+			pageBytes = 1024
+		}
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/transfer/safety-index", nil, &out); err != nil {
+
+	var (
+		all           []TransferSafetyItem
+		snapshotID    string
+		cursor        = "0"
+		expectedTotal = -1
+	)
+	for pageNum := 0; pageNum < maxTransferSafetyPages; pageNum++ {
+		page, err := c.ListTransferSafetyPage(ctx, snapshotID, cursor, defaultTransferSafetyPageLimit, pageBytes)
+		if err != nil {
+			return nil, err
+		}
+		if page == nil {
+			return nil, errors.New("宿主返回空安全索引分页响应")
+		}
+		if pageNum == 0 {
+			snapshotID = strings.TrimSpace(page.SnapshotID)
+			if page.Total > 0 {
+				expectedTotal = page.Total
+			}
+		} else if snapshotID != "" && strings.TrimSpace(page.SnapshotID) != "" && strings.TrimSpace(page.SnapshotID) != snapshotID {
+			return nil, fmt.Errorf("安全索引分页快照不一致: 期望 %q, 实际 %q", snapshotID, page.SnapshotID)
+		}
+
+		if len(page.Items) > 0 {
+			if all == nil && expectedTotal > 0 {
+				all = make([]TransferSafetyItem, 0, expectedTotal)
+			}
+			all = append(all, page.Items...)
+		}
+		if expectedTotal > 0 && len(all) > expectedTotal {
+			return nil, fmt.Errorf("安全索引分页条数异常: 已接收 %d 超过声明总数 %d", len(all), expectedTotal)
+		}
+		if !page.HasMore {
+			if expectedTotal > 0 && len(all) != expectedTotal {
+				return nil, fmt.Errorf("安全索引分页结果不完整: 已接收 %d, 期望总数 %d", len(all), expectedTotal)
+			}
+			if all == nil {
+				return []TransferSafetyItem{}, nil
+			}
+			return all, nil
+		}
+		nextCursor := strings.TrimSpace(page.NextCursor)
+		if len(page.Items) == 0 || nextCursor == "" || nextCursor == cursor {
+			return nil, fmt.Errorf("安全索引分页游标未推进: cursor=%q next=%q items=%d", cursor, nextCursor, len(page.Items))
+		}
+		cursor = nextCursor
+	}
+	return nil, fmt.Errorf("安全索引分页超过最大页数限制 (%d)", maxTransferSafetyPages)
+}
+
+// ListTransferSafetyPage 按一致快照游标与条数/字节预算拉取单页安全索引记录。
+func (c *HostClient) ListTransferSafetyPage(ctx context.Context, snapshotID, cursor string, limit int, maxBytes int64) (*TransferSafetyPage, error) {
+	q := url.Values{}
+	if strings.TrimSpace(snapshotID) != "" {
+		q.Set("snapshot_id", strings.TrimSpace(snapshotID))
+	}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if maxBytes > 0 {
+		q.Set("max_bytes", strconv.FormatInt(maxBytes, 10))
+	}
+	path := "/host/v1/transfer/safety-index"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out TransferSafetyPage
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
-	return out.Items, nil
+	return &out, nil
 }
 
 // ListTransferHistorySince 按 since_id 游标增量拉取整理历史（用于重启后补拉丢弃的 transfer.complete 事件）。
