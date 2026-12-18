@@ -1032,6 +1032,14 @@ func executeGenericJSONList(
 		t.Grabs = jsonInt(firstAny(row["times_completed"], row["grabs"], row["completed"], row["snatched"]))
 		t.PubDate = jsonStr(row, "added", "created_at", "pubdate", "createdDate")
 		t.IMDBID = jsonStr(row, "imdb_id", "imdbid", "imdb")
+		if rawTMDB := jsonStr(row, "tmdb_id", "tmdbid", "tmdb", "tmdb_url"); rawTMDB != "" {
+			if id, mt := ParseTMDBValue(rawTMDB); id > 0 {
+				if mt == "" {
+					mt = NormalizeTMDBMediaType(jsonStr(row, "tmdb_type", "media_type"))
+				}
+				ApplyTorrentTMDB(&t, id, mt)
+			}
+		}
 		t.InfoHash = strings.ToLower(jsonStr(row, "info_hash", "infoHash", "hash"))
 		t.HitAndRun = jsonBool(firstAny(row["hr"], row["hit_and_run"], row["is_hr"]))
 

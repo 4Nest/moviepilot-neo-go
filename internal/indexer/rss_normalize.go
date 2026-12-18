@@ -719,6 +719,11 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags, promoState *rs
 
 	title := normalizeRSSTitlePlaceholders(sanitizeRSSTitle(cur.Title))
 	rawDesc := sanitizeRSSText(cur.Description)
+	// 先于 HTML 剥离提取 <description> 中的 TMDB / IMDb 外链标识（如 Audiences RSS 中的 themoviedb.org/(movie|tv)/<id>）
+	ApplyTorrentExternalIDsFromText(cur, rawDesc)
+	if isPureExternalLinkDescription(rawDesc) {
+		rawDesc = ""
+	}
 	cur.PubDate = NormalizeRSSPubDate(cur.PubDate)
 	if cur.FreeDate != "" {
 		cur.FreeDate = NormalizeRSSPubDate(cur.FreeDate)

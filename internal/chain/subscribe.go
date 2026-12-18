@@ -4803,6 +4803,8 @@ type batchRSSEntry struct {
 	fp             string
 	fpHash         [20]byte
 	globalMissHash [20]byte
+	tmdbID         int
+	tmdbType       domain.MediaType
 	imdbLower      string
 	torrent        domain.TorrentInfo
 	parsed         *domain.ParsedMedia
@@ -4886,6 +4888,8 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			fp:             fp,
 			fpHash:         sha1.Sum([]byte(fp)),
 			globalMissHash: sha1.Sum([]byte(fmt.Sprintf("%d|%s", t.SiteID, fp))),
+			tmdbID:         t.TMDBID,
+			tmdbType:       indexer.NormalizeTMDBMediaType(string(t.TMDBMediaType)),
 			imdbLower:      strings.ToLower(strings.TrimSpace(t.IMDBID)),
 			torrent:        t,
 		})
@@ -5016,7 +5020,43 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 				continue
 			}
 
-			// 2. 强 IMDb 快速路径
+			// 2a. 强 TMDB 双向快速路径（优先于 IMDb；TMDBID/类型不符时零解析直接短路，命中后剧集仍保留季号校验）
+			if sub.TMDBID > 0 && ent.tmdbID > 0 {
+				if ent.tmdbID != sub.TMDBID || (ent.tmdbType != "" && sub.Type != "" && ent.tmdbType != sub.Type) {
+					missedIdx = append(missedIdx, i)
+					continue
+				}
+				candParsed := ent.parsed
+				if c.deps.Recognizer != nil {
+					if subCtx.mightApplyCustomWords(ent.torrent.Title, ent.torrent.Description) {
+						if reParsed := c.parseCandidate(ctx, ent.torrent, sub); reParsed != nil {
+							candParsed = reParsed
+						}
+					} else {
+						if !ent.hasBase {
+							ent.parsed = c.parseCandidate(ctx, ent.torrent, nil)
+							ent.hasBase = true
+						}
+						candParsed = ent.parsed
+					}
+				}
+				if matched, decided, _ := indexer.MatchTorrentTMDB(ent.torrent, candParsed, sub.TMDBID, sub.Type); decided && !matched {
+					missedIdx = append(missedIdx, i)
+					continue
+				}
+				if sub.Type == domain.MediaTypeTV && candParsed != nil {
+					if okSeason, _ := checkSeasonOnly(sub, ent.torrent, candParsed); !okSeason {
+						missedIdx = append(missedIdx, i)
+						continue
+					}
+				}
+				entryMatchedAny[i] = true
+				matching = append(matching, indexer.SearchResultItem{Torrent: ent.torrent, Parsed: candParsed})
+				matchingFPs = append(matchingFPs, ent.fp)
+				continue
+			}
+
+			// 2b. 强 IMDb 快速路径（任一方无 TMDBID 时生效）
 			if subCtx.imdbLower != "" && ent.imdbLower != "" {
 				if subCtx.imdbLower != ent.imdbLower {
 					missedIdx = append(missedIdx, i)
@@ -8209,6 +8249,10 @@ func matchSubscribeFilters(sub *SubscribeRecord, tor domain.TorrentInfo, parsed 
 	if indexer.IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
 		return false, "非影视/纯音频资源（有声读物/原声大碟/音乐/电子书），已自动拦截"
 	}
+	// 0a.5 强 TMDB 双向护栏（优先于 IMDb 与片名猜测：TMDBID 或电影/剧集类型冲突直接一票否决防错下）
+	if matched, decided, reason := indexer.MatchTorrentTMDB(tor, parsed, sub.TMDBID, sub.Type); decided && !matched {
+		return false, reason
+	}
 	// 0b. 电影订阅跨类型与年份硬护栏（对齐原版 Neo TorrentHelper.match_torrent）
 	if okMovie, msg := checkMovieTypeAndYear(sub, tor, parsed); !okMovie {
 		return false, msg
@@ -8711,6 +8755,17 @@ func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.Searc
 	if !subCtx.allowsSite(item.Torrent.SiteID) {
 		return false
 	}
+	// TMDBID 优先于 IMDb：双向强锚定（剧集仍保留季号校验，防同剧多季串季）
+	if matched, decided, _ := indexer.MatchTorrentTMDB(item.Torrent, item.Parsed, sub.TMDBID, sub.Type); decided {
+		if !matched {
+			return false
+		}
+		if sub.Type == domain.MediaTypeTV && item.Parsed != nil {
+			okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed)
+			return okSeason
+		}
+		return true
+	}
 	if subCtx.imdbLower != "" && item.Torrent.IMDBID != "" {
 		return strings.EqualFold(subCtx.imdbLower, strings.TrimSpace(item.Torrent.IMDBID))
 	}
@@ -8724,15 +8779,14 @@ func rssItemMatchesPrepared(subCtx *rssSubMatchCtx, item indexer.SearchResultIte
 		return false
 	}
 	sub := subCtx.sub
-	// 2. 强外部 ID 匹配（TMDB 电影/剧集 ID 空间独立，不可跨类型命中）
-	if item.Parsed != nil && sub.TMDBID > 0 && item.Parsed.ExplicitTMDBID != nil && *item.Parsed.ExplicitTMDBID > 0 {
-		if *item.Parsed.ExplicitTMDBID != sub.TMDBID {
+	// 2. 强外部 ID 匹配（TMDB 电影/剧集 ID 空间独立，不可跨类型命中；剧集仍须通过季号校验）
+	if matched, decided, _ := indexer.MatchTorrentTMDB(item.Torrent, item.Parsed, sub.TMDBID, sub.Type); decided {
+		if !matched {
 			return false
 		}
-		if (item.Parsed.Type == domain.MediaTypeMovie || item.Parsed.Type == domain.MediaTypeTV) &&
-			(sub.Type == domain.MediaTypeMovie || sub.Type == domain.MediaTypeTV) &&
-			item.Parsed.Type != sub.Type {
-			return false
+		if sub.Type == domain.MediaTypeTV && item.Parsed != nil {
+			okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed)
+			return okSeason
 		}
 		return true
 	}
@@ -9227,6 +9281,12 @@ func checkRemakeYearAndMegaPack(sub *SubscribeRecord, tor domain.TorrentInfo, pa
 	if sub == nil || sub.TMDBID <= 0 || sub.Type != domain.MediaTypeTV {
 		return true, ""
 	}
+	if matched, decided, reason := indexer.MatchTorrentTMDB(tor, parsed, sub.TMDBID, sub.Type); decided {
+		if !matched {
+			return false, reason
+		}
+		return true, ""
+	}
 	subYear := parseValidMediaYear(sub.Year)
 	if subYear <= 0 {
 		return true, ""
@@ -9298,20 +9358,15 @@ func checkMovieTypeAndYear(sub *SubscribeRecord, tor domain.TorrentInfo, parsed 
 	if sub == nil || sub.Type != domain.MediaTypeMovie {
 		return true, ""
 	}
+	// TMDBID 优先于 IMDb：双向强锚定
+	if matched, decided, reason := indexer.MatchTorrentTMDB(tor, parsed, sub.TMDBID, sub.Type); decided {
+		return matched, reason
+	}
 	if sub.IMDBID != "" && tor.IMDBID != "" {
 		if strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(tor.IMDBID)) {
 			return true, ""
 		}
 		return false, fmt.Sprintf("候选 IMDb (%s) 与电影订阅 (%s) 不符", tor.IMDBID, sub.IMDBID)
-	}
-	if parsed != nil && sub.TMDBID > 0 && parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
-		if *parsed.ExplicitTMDBID != sub.TMDBID {
-			return false, fmt.Sprintf("候选显式 TMDB#%d 与订阅 TMDB#%d 不符", *parsed.ExplicitTMDBID, sub.TMDBID)
-		}
-		if parsed.Type == domain.MediaTypeTV {
-			return false, "候选显式标注为电视剧，与电影订阅类型冲突"
-		}
-		return true, ""
 	}
 	if indexer.IsSeriesTorrentForMovie(tor, parsed) {
 		return false, "候选属于剧集/番剧资源（含季集或 TVRip 特征），电影订阅已拦截"
@@ -9367,11 +9422,11 @@ func (c *SubscribeChain) verifyCandidateSameWorkWithBudget(
 	if c == nil || c.deps.MediaChain == nil || sub == nil || sub.TMDBID <= 0 || parsed == nil {
 		return true, ""
 	}
-	// 强外部 ID 命中免二次消歧
-	if sub.IMDBID != "" && tor.IMDBID != "" && strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(tor.IMDBID)) {
-		return true, ""
+	// 强外部 ID 命中免二次消歧（TMDBID 优先于 IMDb；TMDBID 明确不符直接拦截）
+	if matched, decided, reason := indexer.MatchTorrentTMDB(tor, parsed, sub.TMDBID, sub.Type); decided {
+		return matched, reason
 	}
-	if parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID == sub.TMDBID {
+	if sub.IMDBID != "" && tor.IMDBID != "" && strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(tor.IMDBID)) {
 		return true, ""
 	}
 

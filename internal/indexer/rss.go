@@ -353,6 +353,28 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 					if cur.Category == "" && val != "" {
 						cur.Category = val
 					}
+				case "imdb", "imdbid", "imdb_id":
+					if cur.IMDBID == "" && val != "" {
+						if extracted := ExtractIMDbFromText(val); extracted != "" {
+							cur.IMDBID = extracted
+						} else {
+							v := strings.TrimSpace(val)
+							if !strings.HasPrefix(strings.ToLower(v), "tt") {
+								v = "tt" + v
+							}
+							cur.IMDBID = strings.ToLower(v)
+						}
+					}
+				case "tmdb", "tmdbid", "tmdb_id", "tmdburl", "tmdb_url":
+					if id, mt := ParseTMDBValue(val); id > 0 {
+						ApplyTorrentTMDB(&cur, id, mt)
+					}
+				case "tmdbtype", "tmdb_type":
+					if cur.TMDBMediaType == "" {
+						if mt := NormalizeTMDBMediaType(val); mt != "" {
+							cur.TMDBMediaType = mt
+						}
+					}
 				case "promotion_until":
 					if cur.FreeDate == "" && val != "" && !strings.HasPrefix(val, "0000-00-00") {
 						cur.FreeDate = val
@@ -498,6 +520,16 @@ func applyTorznabAttr(cur *domain.TorrentInfo, state *rssPromoState, name, val s
 				v = "tt" + v
 			}
 			cur.IMDBID = v
+		}
+	case "tmdb", "tmdbid", "tmdb_id":
+		if id, mt := ParseTMDBValue(val); id > 0 {
+			ApplyTorrentTMDB(cur, id, mt)
+		}
+	case "tmdbtype", "tmdb_type":
+		if cur.TMDBMediaType == "" {
+			if mt := NormalizeTMDBMediaType(val); mt != "" {
+				cur.TMDBMediaType = mt
+			}
 		}
 	case "category":
 		if cur.Category == "" {

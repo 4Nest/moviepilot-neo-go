@@ -283,9 +283,11 @@ type TorrentInfo struct {
 	HitAndRun            bool     `json:"hit_and_run,omitempty"`
 	Labels               []string `json:"labels,omitempty"`
 	PriOrder             int      `json:"pri_order,omitempty"`
-	Category             string   `json:"category,omitempty"`
-	IMDBID               string   `json:"imdbid,omitempty"`
-	InfoHash             string   `json:"info_hash,omitempty"`
+	Category             string    `json:"category,omitempty"`
+	IMDBID               string    `json:"imdbid,omitempty"`
+	TMDBID               int       `json:"tmdbid,omitempty"`
+	TMDBMediaType        MediaType `json:"tmdb_type,omitempty"`
+	InfoHash             string    `json:"info_hash,omitempty"`
 }
 
 // MediaStream 表示精简后的单条音/视频/字幕流元数据（兼容 Emby MediaStreams 字段，压缩存于 strm_mediainfo_cache）。

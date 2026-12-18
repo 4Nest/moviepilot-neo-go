@@ -3,6 +3,7 @@ package chain
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -45,11 +46,14 @@ func (g *disambigStubMetaGateway) Discover(_ context.Context, _ string, _ string
 }
 
 type captureSubscribeDispatcher struct {
+	mu         sync.Mutex
 	dispatched []domain.TorrentInfo
 }
 
 func (d *captureSubscribeDispatcher) DispatchDownload(_ context.Context, _ *SubscribeRecord, tor domain.TorrentInfo, _ string) (string, error) {
+	d.mu.Lock()
 	d.dispatched = append(d.dispatched, tor)
+	d.mu.Unlock()
 	return tor.InfoHash, nil
 }
 func (d *captureSubscribeDispatcher) CancelDownload(_ context.Context, _, _ string, _ bool) error {

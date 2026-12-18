@@ -383,6 +383,20 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 		dateAdded := stripInvisibleChars(extractFieldValue(row, fields, "date_added"))
 		dateElapsed := stripInvisibleChars(extractFieldValue(row, fields, "date_elapsed"))
 		imdb := strings.TrimSpace(extractFieldValue(row, fields, "imdbid"))
+		if imdb == "" {
+			imdb = extractSemanticIMDbFromNode(row)
+		}
+		tmdbID, tmdbType := ParseTMDBValue(extractFieldValue(row, fields, "tmdbid"))
+		if tmdbID <= 0 || tmdbType == "" {
+			if semID, semType := extractSemanticTMDBFromNode(row); semID > 0 {
+				if tmdbID <= 0 {
+					tmdbID = semID
+					tmdbType = semType
+				} else if tmdbID == semID && tmdbType == "" {
+					tmdbType = semType
+				}
+			}
+		}
 		catVal := strings.TrimSpace(extractFieldValue(row, fields, "category"))
 		if catVal == "" {
 			catVal = extractSemanticCategory(row)
@@ -466,6 +480,8 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 			Labels:               labels,
 			Category:             catVal,
 			IMDBID:               imdb,
+			TMDBID:               tmdbID,
+			TMDBMediaType:        tmdbType,
 		}
 		out = append(out, info)
 	}
@@ -2465,6 +2481,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 				break
 			}
 		}
+		tmdbID, tmdbType := extractSemanticTMDBFromNode(row)
 
 		item := domain.TorrentInfo{
 			SiteID:               site.Runtime.ID,
@@ -2479,6 +2496,8 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 			Title:                title,
 			Description:          cleanDescription(desc, title),
 			IMDBID:               imdb,
+			TMDBID:               tmdbID,
+			TMDBMediaType:        tmdbType,
 			Enclosure:            resolveRelURL(baseURL, dlHref),
 			PageURL:              resolveRelURL(baseURL, href),
 			Size:                 sizeBytes,

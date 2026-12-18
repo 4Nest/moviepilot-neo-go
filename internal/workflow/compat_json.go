@@ -679,6 +679,14 @@ func decodeCompatTorrentInfo(raw json.RawMessage) (*domain.TorrentInfo, error) {
 	ti.PriOrder, _ = decodeFlexInt(obj["pri_order"])
 	ti.Category = decodeFlexString(obj["category"])
 	ti.IMDBID = decodeFlexString(obj["imdbid"])
+	if v, ok := decodeFlexInt(obj["tmdbid"]); ok && v > 0 {
+		ti.TMDBID = v
+	} else if v, ok := decodeFlexInt(obj["tmdb_id"]); ok && v > 0 {
+		ti.TMDBID = v
+	}
+	if tt := strings.ToLower(strings.TrimSpace(decodeFlexString(obj["tmdb_type"]))); tt == string(domain.MediaTypeMovie) || tt == string(domain.MediaTypeTV) {
+		ti.TMDBMediaType = domain.MediaType(tt)
+	}
 	ti.InfoHash = decodeFlexString(obj["info_hash"])
 	return ti, nil
 }

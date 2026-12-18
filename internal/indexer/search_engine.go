@@ -1308,23 +1308,15 @@ func matchesExpectedMediaChecked(tor domain.TorrentInfo, parsed *domain.ParsedMe
 	if !alreadyCheckedVideo && IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
 		return false
 	}
-	// 1. 强外部 ID 匹配（IMDb 精确匹配；TMDB 电影/剧集 ID 空间相互独立，不可跨类型命中）
+	// 1. 强外部 ID 匹配（TMDBID 优先于 IMDb；TMDB 电影/剧集 ID 空间相互独立，不可跨类型命中）
+	if matched, decided, _ := MatchTorrentTMDB(tor, parsed, media.TMDBID, media.Type); decided {
+		return matched
+	}
 	if media.IMDBID != "" && tor.IMDBID != "" {
 		if strings.EqualFold(strings.TrimSpace(media.IMDBID), strings.TrimSpace(tor.IMDBID)) {
 			return true
 		}
 		return false
-	}
-	if media.TMDBID > 0 && parsed != nil && parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
-		if *parsed.ExplicitTMDBID != media.TMDBID {
-			return false
-		}
-		if (parsed.Type == domain.MediaTypeMovie || parsed.Type == domain.MediaTypeTV) &&
-			(media.Type == domain.MediaTypeMovie || media.Type == domain.MediaTypeTV) &&
-			parsed.Type != media.Type {
-			return false
-		}
-		return true
 	}
 
 	// 2. 媒体类型硬互斥（完全对齐原版 Neo match_torrent）：
@@ -1837,14 +1829,20 @@ func isQualifiedHit(item SearchResultItem, req SearchRequest) bool {
 	if item.Decision != nil && !item.Decision.Passed {
 		return false
 	}
-	// 身份消歧校验（若指定了 IMDb/TMDB 且种子声明了不同 ID 则不算命中）
-	if req.ExpectedIMDBID != "" && item.Torrent.IMDBID != "" && !strings.EqualFold(req.ExpectedIMDBID, item.Torrent.IMDBID) {
+	// 身份消歧校验（TMDBID 优先于 IMDb；若双方具备 TMDBID 则以 TMDBID 为权威，否则回退 IMDb 校验）
+	tmdbMatched := false
+	if req.ExpectedTMDBID > 0 {
+		if matched, decided, _ := MatchTorrentTMDB(item.Torrent, item.Parsed, req.ExpectedTMDBID, req.MediaType); decided {
+			if !matched {
+				return false
+			}
+			tmdbMatched = true
+		}
+	}
+	if !tmdbMatched && req.ExpectedIMDBID != "" && item.Torrent.IMDBID != "" && !strings.EqualFold(req.ExpectedIMDBID, item.Torrent.IMDBID) {
 		return false
 	}
 	if item.Parsed != nil {
-		if req.ExpectedTMDBID > 0 && item.Parsed.ExplicitTMDBID != nil && *item.Parsed.ExplicitTMDBID != req.ExpectedTMDBID {
-			return false
-		}
 		if req.RequireSeason != nil && item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason != *req.RequireSeason {
 			return false
 		}
