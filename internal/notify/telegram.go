@@ -11,12 +11,14 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -380,32 +382,28 @@ func (t *TelegramClient) callAPI(ctx context.Context, method string, payload map
 	return t.callAPIWithClient(ctx, t.client, method, payload)
 }
 
+func unwrapSanitizedNetErr(err error, botToken string) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
+	msg := err.Error()
+	if botToken != "" && strings.Contains(msg, botToken) {
+		msg = strings.ReplaceAll(msg, botToken, "***REDACTED***")
+		return errors.New(msg)
+	}
+	return err
+}
+
 func (t *TelegramClient) callAPIWithClient(ctx context.Context, hc *http.Client, method string, payload map[string]any) (json.RawMessage, error) {
-	if t.botToken == "" {
-		return nil, errors.New("Telegram bot_token 未配置")
-	}
-	if hc == nil {
-		hc = t.client
-	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return nil, errors.New("Telegram 请求序列化失败")
 	}
-	endpoint := fmt.Sprintf("%s/bot%s/%s", t.apiBaseURL, t.botToken, method)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
-	if err != nil {
-		return nil, errors.New("Telegram 请求构造失败")
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := hc.Do(req)
-	if err != nil {
-		// 严禁直接包装 *url.Error，避免泄露 /bot<token>/
-		return nil, fmt.Errorf("Telegram %s 网络请求失败", method)
-	}
-	defer resp.Body.Close()
-
-	return t.parseAPIResponse(method, resp)
+	return t.doAPIRequest(ctx, hc, method, "application/json", encoded)
 }
 
 func (t *TelegramClient) callAPIMultipart(
@@ -447,26 +445,67 @@ func (t *TelegramClient) callAPIMultipart(
 		return nil, errors.New("Telegram multipart 封装失败")
 	}
 
+	return t.doAPIRequest(ctx, t.client, method, writer.FormDataContentType(), body.Bytes())
+}
+
+func (t *TelegramClient) doAPIRequest(ctx context.Context, hc *http.Client, method, contentType string, body []byte) (json.RawMessage, error) {
+	if t.botToken == "" {
+		return nil, errors.New("Telegram bot_token 未配置")
+	}
+	if hc == nil {
+		hc = t.client
+	}
 	endpoint := fmt.Sprintf("%s/bot%s/%s", t.apiBaseURL, t.botToken, method)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	var wroteRequest atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest.Store(true)
+			}
+		},
+	}
+	tracedCtx := httptrace.WithClientTrace(ctx, trace)
+	req, err := http.NewRequestWithContext(tracedCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("Telegram 请求构造失败")
 	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 
-	resp, err := t.client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
+		if wroteRequest.Load() {
+			return nil, &AmbiguousDeliveryError{
+				Channel: t.name,
+				Method:  method,
+				Err:     unwrapSanitizedNetErr(err, t.botToken),
+			}
+		}
 		// 严禁直接包装 *url.Error，避免泄露 /bot<token>/
 		return nil, fmt.Errorf("Telegram %s 网络请求失败", method)
 	}
 	defer resp.Body.Close()
 
-	return t.parseAPIResponse(method, resp)
+	return t.parseAPIResponse(method, resp, wroteRequest.Load())
 }
 
-func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response) (json.RawMessage, error) {
+func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response, wroteRequest bool) (json.RawMessage, error) {
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if rerr != nil {
+		if wroteRequest && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, &AmbiguousDeliveryError{
+				Channel: t.name,
+				Method:  method,
+				Err:     unwrapSanitizedNetErr(rerr, t.botToken),
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &HTTPStatusError{
+				Channel:    t.name,
+				StatusCode: resp.StatusCode,
+				Body:       fmt.Sprintf("读取响应失败: %v", unwrapSanitizedNetErr(rerr, t.botToken)),
+				RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), t.nowFn()),
+			}
+		}
 		return nil, fmt.Errorf("Telegram %s 读取响应失败", method)
 	}
 
@@ -479,18 +518,31 @@ func (t *TelegramClient) parseAPIResponse(method string, resp *http.Response) (j
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
-	_ = json.Unmarshal(raw, &envelope)
+	uerr := json.Unmarshal(raw, &envelope)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !envelope.OK {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && uerr != nil {
+			if wroteRequest {
+				return nil, &AmbiguousDeliveryError{
+					Channel: t.name,
+					Method:  method,
+					Err:     fmt.Errorf("响应解析失败: %w", uerr),
+				}
+			}
+			return nil, fmt.Errorf("Telegram %s 响应解析失败", method)
+		}
 		code := resp.StatusCode
-		if envelope.ErrorCode > 0 {
+		if uerr == nil && envelope.ErrorCode > 0 {
 			code = envelope.ErrorCode
 		}
 		retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), t.nowFn())
-		if retryAfter == 0 && envelope.Parameters.RetryAfter > 0 {
+		if retryAfter == 0 && uerr == nil && envelope.Parameters.RetryAfter > 0 {
 			retryAfter = time.Duration(envelope.Parameters.RetryAfter) * time.Second
 		}
-		desc := strings.TrimSpace(envelope.Description)
+		var desc string
+		if uerr == nil {
+			desc = strings.TrimSpace(envelope.Description)
+		}
 		if desc == "" {
 			desc = strings.TrimSpace(string(raw))
 		}
@@ -705,6 +757,18 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 		if isRateLimitErr(rerr) {
 			return "", rerr
 		}
+		// 请求已写出但响应丢失（结果不明）：严禁自动降级为传统 HTML，避免重复通知
+		if isAmbiguousDeliveryError(rerr) {
+			if t.logger != nil {
+				t.logger.WarnContext(ctx, "Telegram Rich Message 请求已写出但响应丢失，为防重复通知已跳过降级",
+					"channel", t.name,
+					"sent_segments", sentCount,
+					"total_segments", totalSegments,
+					"reason", rerr.Error(),
+				)
+			}
+			return "", rerr
+		}
 		// 404/501/不支持 Rich -> 触发 10 分钟熔断冷却
 		tripped := false
 		if isRichUnsupportedErr(rerr) {
@@ -838,8 +902,8 @@ func (t *TelegramClient) sendRichSegments(
 				break
 			}
 
-			// 429 或明确不支持 sendRichMessage 直接上抛给调用方处理
-			if isRateLimitErr(err) || isRichUnsupportedErr(err) {
+			// 429、明确不支持 sendRichMessage 或投递结果不明（请求已写出但响应丢失）直接上抛，严禁剥离重试
+			if isRateLimitErr(err) || isRichUnsupportedErr(err) || isAmbiguousDeliveryError(err) {
 				return lastMsgID, sentCount, len(segments), err
 			}
 
@@ -937,8 +1001,8 @@ func (t *TelegramClient) sendLegacySegments(
 				}
 				return lastMsgID, nil
 			}
-			// 429 限流不回退，避免重复轰炸
-			if isRateLimitErr(photoErr) {
+			// 429 限流或投递结果不明不回退，避免重复轰炸
+			if isRateLimitErr(photoErr) || isAmbiguousDeliveryError(photoErr) {
 				return "", photoErr
 			}
 			// sendPhoto 失败：自动回退纯 sendMessage 发送全部段落

@@ -87,6 +87,51 @@ func (e *PartialSendError) Unwrap() error {
 	return e.Err
 }
 
+// AmbiguousDeliveryError 表示请求已完整写出到服务端传输层，但未收到完整可判定的响应
+// （例如响应超时、连接被重置或响应体读取/解析中断）。
+// 此时服务端可能已完成投递，严禁自动降级重发或由队列自动重放，以免产生重复通知。
+type AmbiguousDeliveryError struct {
+	Channel string
+	Method  string
+	Err     error
+}
+
+func (e *AmbiguousDeliveryError) Error() string {
+	prefix := "通知投递结果不明（请求已写出但响应丢失）"
+	if strings.TrimSpace(e.Channel) != "" && strings.TrimSpace(e.Method) != "" {
+		prefix = fmt.Sprintf("[%s] %s %s", e.Channel, e.Method, prefix)
+	} else if strings.TrimSpace(e.Method) != "" {
+		prefix = fmt.Sprintf("%s %s", e.Method, prefix)
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", prefix, e.Err)
+	}
+	return prefix
+}
+
+func (e *AmbiguousDeliveryError) Unwrap() error {
+	return e.Err
+}
+
+// AmbiguousDelivery 标记该错误属于投递结果不明场景，供上层降级与重试分类器识别。
+func (e *AmbiguousDeliveryError) AmbiguousDelivery() bool {
+	return true
+}
+
+func isAmbiguousDeliveryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var marker interface {
+		AmbiguousDelivery() bool
+	}
+	if errors.As(err, &marker) && marker.AmbiguousDelivery() {
+		return true
+	}
+	var ade *AmbiguousDeliveryError
+	return errors.As(err, &ade)
+}
+
 // ParseRetryAfter 解析 HTTP Retry-After 响应头（兼容纯秒数与 RFC1123 HTTP-Date）。
 func ParseRetryAfter(headerVal string, now time.Time) time.Duration {
 	v := strings.TrimSpace(headerVal)
@@ -1023,6 +1068,10 @@ func (d *Dispatcher) editWithRetry(ctx context.Context, driver ChannelDriver, ms
 // classifyRetry 按铁律判定：4xx（除 429）绝不重试；429 严格尊重 Retry-After；网络错误与 5xx 指数退避重试。
 func (d *Dispatcher) classifyRetry(err error, attempt int) (bool, time.Duration) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, 0
+	}
+	if isAmbiguousDeliveryError(err) {
+		// 请求已写出但响应丢失（结果不明）：严禁自动重试重放，防止重复通知
 		return false, 0
 	}
 
