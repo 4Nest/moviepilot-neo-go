@@ -204,13 +204,27 @@ func ParseHTTPWebhook(r *http.Request) (*WebhookEvent, error) {
 
 	// POST x-www-form-urlencoded 中的 data=<json> 或 payload=<json>
 	if strings.Contains(ct, "application/x-www-form-urlencoded") {
-		if vals, err := url.ParseQuery(string(body)); err == nil {
+		trimmed := strings.TrimSpace(string(body))
+		if trimmed != "" {
+			// 兼容误传 x-www-form-urlencoded Content-Type 但正文为原样 JSON 对象的请求
+			if strings.HasPrefix(trimmed, "{") {
+				return parseWebhookJSON([]byte(trimmed), source)
+			}
+			// 兼容 Emby ScripterX web:post 等直接拼接 <field>=<rawJSON>（未 URL 编码）的单字段表单
+			if rawJSON, ok := extractUnencodedFormJSON(trimmed); ok {
+				return parseWebhookJSON([]byte(rawJSON), source)
+			}
+			vals, err := url.ParseQuery(string(body))
+			if err != nil {
+				return nil, fmt.Errorf("解析 x-www-form-urlencoded webhook 表单失败: %w", err)
+			}
 			if data := vals.Get("data"); data != "" {
 				return parseWebhookJSON([]byte(data), source)
 			}
 			if payload := vals.Get("payload"); payload != "" {
 				return parseWebhookJSON([]byte(payload), source)
 			}
+			return nil, fmt.Errorf("webhook 表单缺少 data 或 payload 字段")
 		}
 	}
 	// 默认按 POST JSON 解析
@@ -226,6 +240,25 @@ func ParseHTTPWebhook(r *http.Request) (*WebhookEvent, error) {
 		return ev, err
 	}
 	return nil, nil
+}
+
+// extractUnencodedFormJSON 识别并提取未 URL 编码的单字段原样 JSON（如 Emby ScripterX web:post 的 data={...}）。
+// 仅当表单为单个已知 JSON 字段（data 或 payload）且值以 '{' 开头并通过 json.Valid 校验时才原样提取，
+// 以免破坏标准 URL 编码表单与多字段表单。
+func extractUnencodedFormJSON(trimmedBody string) (string, bool) {
+	eq := strings.IndexByte(trimmedBody, '=')
+	if eq <= 0 {
+		return "", false
+	}
+	field := strings.TrimSpace(trimmedBody[:eq])
+	if field != "data" && field != "payload" {
+		return "", false
+	}
+	candidate := strings.TrimSpace(trimmedBody[eq+1:])
+	if !strings.HasPrefix(candidate, "{") || !json.Valid([]byte(candidate)) {
+		return "", false
+	}
+	return candidate, true
 }
 
 // ParseEmbyGetRawQuery 无损解析 Emby GET Webhook RawQuery，
