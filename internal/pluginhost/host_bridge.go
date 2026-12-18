@@ -3,8 +3,10 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -330,28 +333,143 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	// ==================== 4. 整理安全索引 & 游标历史补偿 ====================
-	mux.HandleFunc("/host/v1/transfer/safety-index", withAuth(pluginsdk.PermTransferRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+	mux.HandleFunc("/host/v1/transfer/safety-index", withAuth(pluginsdk.PermTransferRead, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodGet {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
 		if m.caps.TransferSafety == nil {
-			writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.TransferSafetyItem{}})
+			writeBridgeJSON(w, http.StatusOK, pluginsdk.TransferSafetyPage{
+				Items:   []pluginsdk.TransferSafetyItem{},
+				HasMore: false,
+				Total:   0,
+			})
 			return
 		}
-		rawItems, err := m.caps.TransferSafety.ListSafeTransferredItems(r.Context())
+
+		q := r.URL.Query()
+		rawSnapshotID := strings.TrimSpace(q.Get("snapshot_id"))
+		rawCursor := strings.TrimSpace(q.Get("cursor"))
+		rawLimit := strings.TrimSpace(q.Get("limit"))
+		rawMaxBytes := strings.TrimSpace(q.Get("max_bytes"))
+
+		pagingRequested := rawSnapshotID != "" || rawCursor != "" || rawLimit != "" || rawMaxBytes != ""
+		if !pagingRequested {
+			safe, err := m.loadFilteredSafetyItems(r.Context())
+			if err != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			payload := pluginsdk.TransferSafetyPage{
+				Items:   safe,
+				HasMore: false,
+				Total:   len(safe),
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			if int64(len(raw)) > maxTransferSafetyMaxBytes {
+				writeBridgeJSON(w, http.StatusRequestEntityTooLarge, pluginsdk.APIResponse{
+					Success: false,
+					Message: fmt.Sprintf("安全索引体积 (%d 字节) 超过单次响应上限，请使用分页参数 (limit/cursor) 拉取", len(raw)),
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+			return
+		}
+
+		offset := 0
+		if rawCursor != "" {
+			v, err := strconv.Atoi(rawCursor)
+			if err != nil || v < 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "cursor 必须为非负整数"})
+				return
+			}
+			offset = v
+		}
+
+		limit := defaultTransferSafetyPageLimit
+		if rawLimit != "" {
+			v, err := strconv.Atoi(rawLimit)
+			if err != nil || v <= 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "limit 必须为正整数"})
+				return
+			}
+			if v > maxTransferSafetyPageLimit {
+				v = maxTransferSafetyPageLimit
+			}
+			limit = v
+		}
+
+		maxBytes := int64(defaultTransferSafetyMaxBytes)
+		if rawMaxBytes != "" {
+			v, err := strconv.ParseInt(rawMaxBytes, 10, 64)
+			if err != nil || v <= 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "max_bytes 必须为正整数"})
+				return
+			}
+			if v > maxTransferSafetyMaxBytes {
+				v = maxTransferSafetyMaxBytes
+			}
+			maxBytes = v
+		}
+
+		pluginID := mp.getManifest().ID
+		store := m.safetySnapshots
+		if store == nil {
+			store = newTransferSafetySnapshotStore()
+			m.safetySnapshots = store
+		}
+
+		var snap *transferSafetySnapshot
+		if rawSnapshotID == "" {
+			if offset > 0 {
+				writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "分页续拉必须提供 snapshot_id"})
+				return
+			}
+			safe, err := m.loadFilteredSafetyItems(r.Context())
+			if err != nil {
+				writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+				return
+			}
+			snap = store.create(pluginID, safe, time.Now())
+		} else {
+			var ok bool
+			snap, ok = store.get(pluginID, rawSnapshotID, time.Now())
+			if !ok {
+				writeBridgeJSON(w, http.StatusConflict, pluginsdk.APIResponse{
+					Success: false,
+					Message: "安全索引快照已过期或不存在，请从头重新分页拉取",
+				})
+				return
+			}
+		}
+
+		pageItems, nextOffset, hasMore, err := sliceSafetyPage(snap.items, offset, limit, maxBytes)
 		if err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		safe := make([]pluginsdk.TransferSafetyItem, 0, len(rawItems))
-		for _, it := range rawItems {
-			if !it.Status {
-				continue
-			}
-			ds := strings.ToLower(strings.TrimSpace(it.DestStorage))
-			if ds != "u115" && ds != "u139" && !it.CloudUploaded {
-				continue
-			}
-			safe = append(safe, it)
+		if !hasMore {
+			store.delete(snap.id)
 		}
-		writeBridgeJSON(w, http.StatusOK, map[string]any{"items": safe})
+
+		nextCursor := ""
+		if hasMore {
+			nextCursor = strconv.Itoa(nextOffset)
+		}
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.TransferSafetyPage{
+			Items:      pageItems,
+			SnapshotID: snap.id,
+			NextCursor: nextCursor,
+			HasMore:    hasMore,
+			Total:      len(snap.items),
+		})
 	}))
 
 	mux.HandleFunc("/host/v1/transfer/history", withAuth(pluginsdk.PermTransferRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
@@ -1893,4 +2011,152 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 			return validateExternalFetchURL(req.Context(), req.URL.String())
 		},
 	}
+}
+
+const (
+	defaultTransferSafetyPageLimit = 2000
+	maxTransferSafetyPageLimit     = 5000
+	defaultTransferSafetyMaxBytes  = 4 << 20 // 4 MiB，远低于 SDK 24 MiB 上限
+	maxTransferSafetyMaxBytes      = 8 << 20 // 8 MiB 单页硬上限
+	transferSafetySnapshotTTL      = 5 * time.Minute
+	maxTransferSafetySnapshots     = 16
+)
+
+type transferSafetySnapshot struct {
+	id        string
+	pluginID  string
+	items     []pluginsdk.TransferSafetyItem
+	createdAt time.Time
+	expiresAt time.Time
+}
+
+type transferSafetySnapshotStore struct {
+	mu        sync.Mutex
+	seq       uint64
+	snapshots map[string]*transferSafetySnapshot
+}
+
+func newTransferSafetySnapshotStore() *transferSafetySnapshotStore {
+	return &transferSafetySnapshotStore{
+		snapshots: make(map[string]*transferSafetySnapshot),
+	}
+}
+
+func (s *transferSafetySnapshotStore) create(pluginID string, items []pluginsdk.TransferSafetyItem, now time.Time) *transferSafetySnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked(now)
+	for len(s.snapshots) >= maxTransferSafetySnapshots {
+		var oldestID string
+		var oldestAt time.Time
+		for id, sn := range s.snapshots {
+			if oldestID == "" || sn.createdAt.Before(oldestAt) {
+				oldestID = id
+				oldestAt = sn.createdAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.snapshots, oldestID)
+	}
+	s.seq++
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	id := fmt.Sprintf("ss-%d-%s", s.seq, hex.EncodeToString(rnd[:]))
+	sn := &transferSafetySnapshot{
+		id:        id,
+		pluginID:  pluginID,
+		items:     items,
+		createdAt: now,
+		expiresAt: now.Add(transferSafetySnapshotTTL),
+	}
+	s.snapshots[id] = sn
+	return sn
+}
+
+func (s *transferSafetySnapshotStore) get(pluginID, snapshotID string, now time.Time) (*transferSafetySnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked(now)
+	sn, ok := s.snapshots[snapshotID]
+	if !ok || sn.pluginID != pluginID {
+		return nil, false
+	}
+	sn.expiresAt = now.Add(transferSafetySnapshotTTL)
+	return sn, true
+}
+
+func (s *transferSafetySnapshotStore) delete(snapshotID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.snapshots, snapshotID)
+}
+
+func (s *transferSafetySnapshotStore) pruneExpiredLocked(now time.Time) {
+	for id, sn := range s.snapshots {
+		if !sn.expiresAt.After(now) {
+			delete(s.snapshots, id)
+		}
+	}
+}
+
+func (m *Manager) loadFilteredSafetyItems(ctx context.Context) ([]pluginsdk.TransferSafetyItem, error) {
+	rawItems, err := m.caps.TransferSafety.ListSafeTransferredItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	safe := make([]pluginsdk.TransferSafetyItem, 0, len(rawItems))
+	for _, it := range rawItems {
+		if !it.Status {
+			continue
+		}
+		ds := strings.ToLower(strings.TrimSpace(it.DestStorage))
+		if ds != "u115" && ds != "u139" && !it.CloudUploaded {
+			continue
+		}
+		safe = append(safe, it)
+	}
+	sort.SliceStable(safe, func(i, j int) bool {
+		return safe[i].TransferID < safe[j].TransferID
+	})
+	return safe, nil
+}
+
+func sliceSafetyPage(items []pluginsdk.TransferSafetyItem, offset, limit int, maxBytes int64) ([]pluginsdk.TransferSafetyItem, int, bool, error) {
+	if offset < 0 || offset > len(items) {
+		return nil, offset, false, errors.New("cursor 游标越界")
+	}
+	if offset == len(items) {
+		return []pluginsdk.TransferSafetyItem{}, offset, false, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	const envelopeOverhead int64 = 256
+	budget := maxBytes - envelopeOverhead
+	if budget < 512 {
+		budget = 512
+	}
+	var used int64
+	page := make([]pluginsdk.TransferSafetyItem, 0, end-offset)
+	for i := offset; i < end; i++ {
+		raw, err := json.Marshal(items[i])
+		if err != nil {
+			return nil, offset, false, fmt.Errorf("序列化安全索引条目失败: %w", err)
+		}
+		itemCost := int64(len(raw))
+		if len(page) > 0 {
+			itemCost++
+		}
+		if len(page) > 0 && used+itemCost > budget {
+			break
+		}
+		page = append(page, items[i])
+		used += itemCost
+	}
+	nextOffset := offset + len(page)
+	hasMore := nextOffset < len(items)
+	return page, nextOffset, hasMore, nil
 }
