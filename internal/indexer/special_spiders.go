@@ -301,6 +301,7 @@ func baseTorrentMeta(site *ResolvedSite) domain.TorrentInfo {
 		SiteName:             firstNonEmpty(site.Runtime.Name, site.Def.Name),
 		SiteDomain:           site.Def.Domain,
 		SiteCookie:           site.Runtime.Cookie,
+		SiteAPIKey:           firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		SiteUA:               site.Runtime.UA,
 		SiteProxy:            site.Runtime.Proxy,
 		SitePublic:           site.Runtime.Public || site.Def.Public,

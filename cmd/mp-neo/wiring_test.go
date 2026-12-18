@@ -1028,8 +1028,8 @@ func TestConfigHotReloadDownloadersAndNotifiers(t *testing.T) {
 // 2. JobSubscribeRefresh 与 GET /api/v1/subscribe/refresh 真实拉取站点 RSS、带 Cookie 预拉 .torrent 字节推送下载器并写入 downloadhistory，再次刷新幂等不重下。
 func TestSubscribeAddAutoSearchAndRSSRefreshEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	validTorrentE01 := []byte("d8:announce25:http://tracker.local/ann4:infod6:lengthi22222e4:name16:Signal.S02E01.ts12:piece lengthi16384e6:pieces20:11111111111111111111ee")
-	validTorrentE02 := []byte("d8:announce25:http://tracker.local/ann4:infod6:lengthi33333e4:name16:Signal.S02E02.ts12:piece lengthi16384e6:pieces20:22222222222222222222ee")
+	validTorrentE01 := []byte("d8:announce24:http://tracker.local/ann4:infod6:lengthi22222e4:name16:Signal.S02E01.ts12:piece lengthi16384e6:pieces20:11111111111111111111ee")
+	validTorrentE02 := []byte("d8:announce24:http://tracker.local/ann4:infod6:lengthi33333e4:name16:Signal.S02E02.ts12:piece lengthi16384e6:pieces20:22222222222222222222ee")
 
 	var mu sync.Mutex
 	rssIncludeE02 := false
@@ -1515,7 +1515,7 @@ func TestSubscribeDecisionSanitizeHistoryLimitAndRefreshArray(t *testing.T) {
 	app, _, authReq, cleanup := newTestAppAndAuth(t)
 	defer cleanup()
 
-	rawEnc := "https://springsunday.net/download.php?id=5566&passkey=SUPERSECRET999&uid=42&sign=abc123&token=tok9&authkey=ak1&secret=s1&key=k1"
+	rawEnc := "https://tracker.invalid/download.php?id=5566&passkey=SUPERSECRET999&uid=42&sign=abc123&token=tok9&authkey=ak1&secret=s1&key=k1"
 	rawDesc := "春天站副标题" + strings.Repeat(" ", 120) + "\t\n  中英双语   特效字幕  "
 
 	subID, err := app.SubscribeRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
@@ -1594,7 +1594,7 @@ func TestSubscribeDecisionSanitizeHistoryLimitAndRefreshArray(t *testing.T) {
 	app.Downloader.RegisterDriver(downloader.InstanceConfig{
 		Name: "qb-san", Type: downloader.TypeQBittorrent, Default: true, Enabled: true,
 	}, stubDL)
-	sanitizedEnc := "https://springsunday.net/download.php?id=5566"
+	sanitizedEnc := "https://tracker.invalid/download.php?id=5566"
 	forceRes := authReq(http.MethodPost, "/api/v1/subscribe/"+strconv.FormatInt(subID, 10)+"/force-release", map[string]any{
 		"title":     "Secret.Movie.2025.2160p.WEB-DL-CMCT",
 		"enclosure": sanitizedEnc,

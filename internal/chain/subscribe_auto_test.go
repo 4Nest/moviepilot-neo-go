@@ -429,7 +429,7 @@ func TestSiteChainFetchRSSFeedsAndSubscribeSiteSeasonFiltering(t *testing.T) {
 
 func TestDownloaderDispatcherPreFetchTorrentAndHistoryPersistence(t *testing.T) {
 	ctx := context.Background()
-	validTorrent := []byte("d8:announce25:http://tracker.local/ann4:infod6:lengthi12345e4:name16:Signal.S02E01.ts12:piece lengthi16384e6:pieces20:12345678901234567890ee")
+	validTorrent := []byte("d8:announce24:http://tracker.local/ann4:infod6:lengthi12345e4:name16:Signal.S02E01.ts12:piece lengthi16384e6:pieces20:12345678901234567890ee")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

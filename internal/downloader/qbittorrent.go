@@ -22,6 +22,14 @@ import (
 
 const qbTagsCacheTTL = 60 * time.Second
 
+// qbURLConfirmIntervals 控制通过远程 URL 异步添加种子后短轮询确认任务创建的间隔序列（包内变量便于单测加速）。
+var qbURLConfirmIntervals = []time.Duration{
+	100 * time.Millisecond,
+	150 * time.Millisecond,
+	250 * time.Millisecond,
+	300 * time.Millisecond,
+}
+
 type qbControlStyle uint8
 
 const (
@@ -650,6 +658,14 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 	mw := multipart.NewWriter(&bodyBuf)
 
 	expectedHash, _ := ExtractInfoHash(opts.TorrentBytes, firstNonEmpty(opts.Magnet, opts.URL))
+	isRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
+	var (
+		beforeHashes map[string]struct{}
+		beforeOK     bool
+	)
+	if isRemoteURLOnly && expectedHash == "" {
+		beforeHashes, beforeOK = q.snapshotTorrentHashesUnlocked(ctx)
+	}
 
 	switch {
 	case len(opts.TorrentBytes) > 0:
@@ -786,6 +802,21 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 		}
 	}
 
+	addedName := ""
+	unconfirmed := false
+	if isRemoteURLOnly && addedHash == "" && !alreadyExists {
+		if beforeOK {
+			if h, n, ok := q.confirmURLAddedTorrentUnlocked(ctx, beforeHashes, savePath, category, opts.Tags); ok {
+				addedHash = h
+				addedName = n
+			} else {
+				unconfirmed = true
+			}
+		} else {
+			unconfirmed = true
+		}
+	}
+
 	if opts.SuperSeeding && addedHash != "" {
 		if opts.ActionDelay > 0 {
 			timer := time.NewTimer(opts.ActionDelay)
@@ -806,7 +837,86 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 	return &AddResult{
 		Hash:          NormalizeHash(addedHash),
 		AlreadyExists: alreadyExists,
+		Unconfirmed:   unconfirmed,
+		Name:          addedName,
 	}, nil
+}
+
+func (q *QBittorrentClient) snapshotTorrentHashesUnlocked(ctx context.Context) (map[string]struct{}, bool) {
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", nil, "", nil)
+	if err != nil {
+		return nil, false
+	}
+	var rows []qbRawTorrent
+	if json.Unmarshal(resp.body, &rows) != nil {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		if h := NormalizeHash(r.Hash); h != "" {
+			seen[h] = struct{}{}
+		}
+	}
+	return seen, true
+}
+
+func (q *QBittorrentClient) confirmURLAddedTorrentUnlocked(ctx context.Context, before map[string]struct{}, savePath, category string, tags []string) (string, string, bool) {
+	wantTags := NormalizeTags(tags)
+	for _, wait := range qbURLConfirmIntervals {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return "", "", false
+			}
+		}
+		resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", nil, "", nil)
+		if err != nil {
+			continue
+		}
+		var rows []qbRawTorrent
+		if json.Unmarshal(resp.body, &rows) != nil {
+			continue
+		}
+		var newlyAdded []qbRawTorrent
+		for _, r := range rows {
+			h := NormalizeHash(r.Hash)
+			if h == "" {
+				continue
+			}
+			if _, existed := before[h]; !existed {
+				newlyAdded = append(newlyAdded, r)
+			}
+		}
+		if len(newlyAdded) == 0 {
+			continue
+		}
+		if len(newlyAdded) == 1 {
+			return NormalizeHash(newlyAdded[0].Hash), strings.TrimSpace(newlyAdded[0].Name), true
+		}
+		best := newlyAdded[0]
+		bestScore := -1
+		for _, cand := range newlyAdded {
+			score := 0
+			if category != "" && strings.EqualFold(strings.TrimSpace(cand.Category), strings.TrimSpace(category)) {
+				score += 2
+			}
+			if savePath != "" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(cand.SavePath), "/"), strings.TrimRight(strings.TrimSpace(savePath), "/")) {
+				score += 2
+			}
+			if len(wantTags) > 0 && HasAllTags(NormalizeTags([]string{cand.Tags}), wantTags) {
+				score += 3
+			}
+			if score > bestScore || (score == bestScore && cand.AddedOn > best.AddedOn) {
+				best = cand
+				bestScore = score
+			}
+		}
+		return NormalizeHash(best.Hash), strings.TrimSpace(best.Name), true
+	}
+	return "", "", false
 }
 
 func isQBTorrentAlreadyPresentText(text string) bool {

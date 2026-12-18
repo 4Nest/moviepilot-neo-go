@@ -260,6 +260,7 @@ type TorrentInfo struct {
 	SiteName             string   `json:"site_name,omitempty"`
 	SiteDomain           string   `json:"site_domain,omitempty"`
 	SiteCookie           string   `json:"-"` // 严禁序列化输出
+	SiteAPIKey           string   `json:"-"` // 严禁序列化输出
 	SiteUA               string   `json:"site_ua,omitempty"`
 	SiteProxy            bool     `json:"site_proxy,omitempty"`
 	SitePublic           bool     `json:"site_public,omitempty"`

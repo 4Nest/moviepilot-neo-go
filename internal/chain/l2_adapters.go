@@ -1,14 +1,13 @@
 package chain
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -20,6 +19,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
 
@@ -354,97 +354,111 @@ func (d *DownloaderDispatcherAdapter) WithRecognizer(r domain.MediaRecognizer) *
 }
 
 func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Context, tor domain.TorrentInfo) ([]byte, string, error) {
-	uri := strings.TrimSpace(tor.Enclosure)
-	if uri == "" {
-		return nil, "", errors.New("种子下载链接为空")
+	res, err := indexer.FetchTorrent(ctx, d.httpClient, indexer.TorrentFetchOptions{
+		URL:      tor.Enclosure,
+		Cookie:   tor.SiteCookie,
+		APIKey:   tor.SiteAPIKey,
+		UA:       tor.SiteUA,
+		Referer:  tor.PageURL,
+		SiteName: tor.SiteName,
+		ValidateTorrent: func(b []byte) error {
+			_, verr := downloader.ExtractRawInfoBytes(b)
+			return verr
+		},
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	var magnetRedirect string
-	cli := d.httpClient
-	if cli == nil {
-		cli = &http.Client{
-			Timeout: 20 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
-					magnetRedirect = req.URL.String()
-					return http.ErrUseLastResponse
-				}
-				if len(via) >= 6 {
-					return errors.New("下载种子重定向次数过多")
-				}
-				return nil
-			},
+	return res.TorrentBytes, res.Magnet, nil
+}
+
+func hostMatchesSubscribeSiteDomain(host, siteDom string) bool {
+	if host == "" || siteDom == "" {
+		return false
+	}
+	return host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host)
+}
+
+func matchSubscribeSiteRow(sites []db.SiteRow, tor domain.TorrentInfo) *db.SiteRow {
+	if len(sites) == 0 {
+		return nil
+	}
+	if tor.SiteID > 0 {
+		for i := range sites {
+			if sites[i].ID == tor.SiteID {
+				cp := sites[i]
+				return &cp
+			}
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	ua := strings.TrimSpace(tor.SiteUA)
-	if ua == "" {
-		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	}
-	req.Header.Set("User-Agent", ua)
-	if cookie := strings.TrimSpace(tor.SiteCookie); cookie != "" {
-		req.Header.Set("Cookie", cookie)
-	}
-	if ref := strings.TrimSpace(tor.PageURL); ref != "" {
-		req.Header.Set("Referer", ref)
-	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		if magnetRedirect != "" {
-			return nil, magnetRedirect, nil
+	wantName := strings.TrimSpace(tor.SiteName)
+	if wantName != "" {
+		for i := range sites {
+			if strings.EqualFold(strings.TrimSpace(sites[i].Name), wantName) {
+				cp := sites[i]
+				return &cp
+			}
 		}
-		return nil, "", err
 	}
-	defer resp.Body.Close()
-	if loc := strings.TrimSpace(resp.Header.Get("Location")); strings.HasPrefix(strings.ToLower(loc), "magnet:") {
-		return nil, loc, nil
+	candidateHosts := make([]string, 0, 3)
+	if dom := indexer.NormalizeDomain(tor.SiteDomain); dom != "" {
+		candidateHosts = append(candidateHosts, dom)
 	}
-	if magnetRedirect != "" {
-		return nil, magnetRedirect, nil
+	for _, rawURL := range []string{tor.Enclosure, tor.PageURL} {
+		if pu, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && pu != nil && pu.Hostname() != "" {
+			h := strings.ToLower(strings.TrimPrefix(pu.Hostname(), "www."))
+			if h != "" {
+				candidateHosts = append(candidateHosts, h)
+			}
+		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("抓取种子返回 HTTP %d", resp.StatusCode)
+	if len(candidateHosts) > 0 {
+		for i := range sites {
+			dom := indexer.NormalizeDomain(sites[i].Domain)
+			urlDom := indexer.NormalizeDomain(sites[i].URL)
+			for _, host := range candidateHosts {
+				if hostMatchesSubscribeSiteDomain(host, dom) || hostMatchesSubscribeSiteDomain(host, urlDom) {
+					cp := sites[i]
+					return &cp
+				}
+			}
+		}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-	if err != nil {
-		return nil, "", err
-	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != 'd' {
-		return nil, "", errors.New("抓取结果非有效 .torrent（可能站点未登录或被风控拦截）")
-	}
-	return data, "", nil
+	return nil
 }
 
 func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo, versionID string) (string, error) {
 	if d.mgr == nil {
 		return "", fmt.Errorf("MultiManager 未初始化")
 	}
-	// 先从数据库回补站点 Cookie/UA、站点专属下载器及公开 BT 属性（支持 ForceApproveCandidate 等脱敏决策卡场景）
-	if d.db != nil && (tor.SiteID > 0 || strings.TrimSpace(tor.SiteDomain) != "" || strings.TrimSpace(tor.SiteName) != "") {
+	// 先从数据库回补站点 Cookie/APIKey/UA、站点专属下载器及公开 BT 属性（支持 ForceApproveCandidate 等脱敏决策卡场景）
+	var matchedSite *db.SiteRow
+	if d.db != nil {
 		if sites, serr := d.db.ListSites(ctx); serr == nil {
-			for _, st := range sites {
-				if (tor.SiteID > 0 && st.ID == tor.SiteID) ||
-					(tor.SiteDomain != "" && strings.EqualFold(strings.TrimSpace(st.Domain), strings.TrimSpace(tor.SiteDomain))) ||
-					(tor.SiteName != "" && strings.EqualFold(strings.TrimSpace(st.Name), strings.TrimSpace(tor.SiteName))) {
-					if strings.TrimSpace(tor.SiteCookie) == "" && strings.TrimSpace(st.Cookie) != "" {
-						tor.SiteCookie = st.Cookie
-					}
-					if strings.TrimSpace(tor.SiteUA) == "" && strings.TrimSpace(st.UA) != "" {
-						tor.SiteUA = st.UA
-					}
-					if strings.TrimSpace(tor.SiteDownloader) == "" && strings.TrimSpace(st.Downloader) != "" {
-						tor.SiteDownloader = strings.TrimSpace(st.Downloader)
-					}
-					if st.Public != 0 {
-						tor.SitePublic = true
-					}
-					break
+			if st := matchSubscribeSiteRow(sites, tor); st != nil {
+				matchedSite = st
+				if strings.TrimSpace(tor.SiteCookie) == "" && strings.TrimSpace(st.Cookie) != "" {
+					tor.SiteCookie = st.Cookie
+				}
+				if strings.TrimSpace(tor.SiteAPIKey) == "" {
+					tor.SiteAPIKey = firstNonEmptyStr(strings.TrimSpace(st.APIKey), strings.TrimSpace(st.Token))
+				}
+				if strings.TrimSpace(tor.SiteUA) == "" && strings.TrimSpace(st.UA) != "" {
+					tor.SiteUA = st.UA
+				}
+				if strings.TrimSpace(tor.SiteDownloader) == "" && strings.TrimSpace(st.Downloader) != "" {
+					tor.SiteDownloader = strings.TrimSpace(st.Downloader)
+				}
+				if st.Public != 0 {
+					tor.SitePublic = true
 				}
 			}
 		}
+	}
+	hasSiteCtx := matchedSite != nil || tor.SiteID > 0 || strings.TrimSpace(tor.SiteName) != "" || strings.TrimSpace(tor.SiteDomain) != ""
+	isPublicSite := tor.SitePublic
+	if matchedSite != nil {
+		isPublicSite = matchedSite.Public != 0
 	}
 
 	explicitDL := ""
@@ -491,8 +505,15 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				}
 				d.logger.WarnContext(ctx, "预拉取种子文件失败", "sub_id", subID, "site", tor.SiteName, "title", tor.Title, "error", ferr.Error())
 			}
-			// 私有站（带 Cookie）拉取到 HTML/鉴权失败时直接报错，防止把假 HTML 推给下载器；无 Cookie 公开直链允许回退交由下载器直拉
-			if strings.TrimSpace(tor.SiteCookie) != "" {
+			// 私有站、API Key/Cookie 认证、genDlToken 换票接口或非法种子响应严禁回退交由下载器直拉
+			if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
+				URL:        enc,
+				Cookie:     tor.SiteCookie,
+				APIKey:     tor.SiteAPIKey,
+				HasSite:    hasSiteCtx,
+				SitePublic: isPublicSite,
+				FetchErr:   ferr,
+			}) {
 				return "", ferr
 			}
 			opts.URL = enc
@@ -617,6 +638,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		opts.Paused = true
 	}
 
+	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
 	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
 		if d.logger != nil {
@@ -631,16 +653,31 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	resHash := ""
 	resName := ""
 	resAlreadyExists := alreadyPresentBeforeAdd
+	resUnconfirmed := false
 	if res != nil {
 		resHash = res.Hash
 		resName = res.Name
 		if res.AlreadyExists {
 			resAlreadyExists = true
 		}
+		if res.Unconfirmed {
+			resUnconfirmed = true
+		}
 	}
 	dlHash := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(resHash, preHash)))
-	if dlHash == "" && prefetchErr != nil {
-		return "", prefetchErr
+	if (submittedRemoteURLOnly && dlHash == "" && !resAlreadyExists) || (resUnconfirmed && dlHash == "" && !resAlreadyExists) {
+		if d.logger != nil {
+			var subID int64
+			if sub != nil {
+				subID = sub.ID
+			}
+			d.logger.WarnContext(ctx, "下载链接已提交但未确认下载器创建任务，中止历史落库与通知",
+				"sub_id", subID, "downloader", dlName, "site", tor.SiteName, "title", tor.Title, "reason", "download_task_unconfirmed")
+		}
+		if prefetchErr != nil {
+			return "", prefetchErr
+		}
+		return "", fmt.Errorf("链接已提交给 %s，但未确认下载任务创建（目标链接可能无法访问或不是有效的 .torrent 文件）", dlName)
 	}
 	if resAlreadyExists && dlHash != "" && len(opts.Tags) > 0 {
 		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
