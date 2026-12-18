@@ -457,7 +457,108 @@
   .words-main-pane--split {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* 词表 6 分区工作区宿主（支持 CSS 变量高度覆盖与底部拖拽把手） */
+.words-section-host {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 260px;
+  height: var(--words-workbench-h, min(560px, 66vh));
+}
+
+/* 底部高度拖拽把手：仅把手自身禁用触控滚动手势，保证窄屏同样可调且不抢占页面滚动 */
+.words-resize-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 12px;
+  margin-top: 2px;
+  border-radius: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+  transition: background-color 0.14s ease;
+}
+
+.words-resize-handle:hover,
+.words-resize-handle[data-resizing='true'] {
+  background: var(--tile-hover-bg);
+}
+
+.words-resize-handle:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+  background: var(--tile-hover-bg);
+}
+
+.words-resize-pill {
+  width: 36px;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--border-strong);
+  transition:
+    background-color 0.14s ease,
+    width 0.14s ease;
+}
+
+.words-resize-handle:hover .words-resize-pill,
+.words-resize-handle:focus-visible .words-resize-pill,
+.words-resize-handle[data-resizing='true'] .words-resize-pill {
+  width: 48px;
+  background: var(--accent-text);
+}
+
+@media (max-width: 820px) {
+  /* 两行写法确保未拖拽时按视口自适应，拖拽后仍由 --words-workbench-h 主导 */
+  .words-section-host {
+    height: clamp(260px, calc(100dvh - 260px), 780px);
+    height: var(--words-workbench-h, clamp(260px, calc(100dvh - 260px), 780px));
+  }
+
+  .words-section-tabs button {
+    padding-inline: 8px;
+    font-size: 12px;
+  }
+
+  .words-toolbar {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .words-toolbar-group:first-child {
+    flex: 1 1 100%;
+  }
+
+  .words-search-box {
+    flex: 1 1 100%;
+  }
+
   .words-search-input {
-    width: 112px;
+    width: auto;
+    flex: 1 1 auto;
+  }
+
+  .words-toolbar-group:last-child {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .words-gutter {
+    flex: 0 0 36px;
+    inline-size: 36px;
+  }
+
+  .words-gutter-line {
+    padding-inline: 3px 6px;
+  }
+
+  .words-statusbar {
+    padding: 6px 8px;
+    gap: 4px 8px;
+    font-size: 12px;
   }
 }

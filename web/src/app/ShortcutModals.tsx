@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -649,10 +658,59 @@ function normalizeSyncSources(val: unknown): WordsSyncSourceItem[] {
     })
 }
 
+export const WORDS_WORKBENCH_HEIGHT_STORAGE_KEY = 'mp.words.workbench.height'
+export const MIN_WORDS_WORKBENCH_HEIGHT = 260
+const DEFAULT_WORDS_WORKBENCH_FALLBACK_HEIGHT = 560
+const WORDS_WORKBENCH_STEP = 16
+const WORDS_WORKBENCH_FAST_STEP = 40
+
+function getMaxWordsWorkbenchHeight(): number {
+  const vh =
+    typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : 900
+  return Math.max(520, Math.round(vh * 1.6))
+}
+
+export function clampWordsWorkbenchHeight(px: number): number {
+  const maxHeight = getMaxWordsWorkbenchHeight()
+  const rounded = Math.round(px)
+  if (!Number.isFinite(rounded)) return DEFAULT_WORDS_WORKBENCH_FALLBACK_HEIGHT
+  return Math.max(MIN_WORDS_WORKBENCH_HEIGHT, Math.min(rounded, maxHeight))
+}
+
+function readStoredWordsWorkbenchHeight(): number | null {
+  try {
+    const raw = window.localStorage.getItem(WORDS_WORKBENCH_HEIGHT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) return null
+    return clampWordsWorkbenchHeight(parsed)
+  } catch {
+    return null
+  }
+}
+
+function writeStoredWordsWorkbenchHeight(height: number): void {
+  try {
+    window.localStorage.setItem(WORDS_WORKBENCH_HEIGHT_STORAGE_KEY, String(clampWordsWorkbenchHeight(height)))
+  } catch {
+    // 忽略受限存储环境异常
+  }
+}
+
+function clearStoredWordsWorkbenchHeight(): void {
+  try {
+    window.localStorage.removeItem(WORDS_WORKBENCH_HEIGHT_STORAGE_KEY)
+  } catch {
+    // 忽略受限存储环境异常
+  }
+}
+
 /**
- * 自定义词表弹窗（完整 6 大分区 + 条数统计 + 未保存脏标 + 可折叠识别词语法指南）
+ * 自定义词表弹窗（完整 6 大分区 + 条数统计 + 未保存脏标 + 可折叠识别词语法指南 + 可拖拽调节高度）
  */
-function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+export function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const queryClient = useQueryClient()
   const [activeKey, setActiveKey] = useState<WordSectionKey>('CustomIdentifiers')
   const [syntaxHelpOpen, setSyntaxHelpOpen] = useState(false)
@@ -676,6 +734,94 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
   const [sectionErrors, setSectionErrors] = useState<Partial<Record<WordSectionKey, string>>>({})
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false)
   const loadSeqRef = useRef(0)
+
+  const [customHeight, setCustomHeight] = useState<number | null>(() => readStoredWordsWorkbenchHeight())
+  const [isResizingHeight, setIsResizingHeight] = useState(false)
+  const sectionHostRef = useRef<HTMLDivElement | null>(null)
+  const latestHeightRef = useRef<number | null>(customHeight)
+  const dragStateRef = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null)
+
+  const commitHeight = useCallback((nextPx: number, persist: boolean) => {
+    const clamped = clampWordsWorkbenchHeight(nextPx)
+    latestHeightRef.current = clamped
+    setCustomHeight(clamped)
+    if (persist) {
+      writeStoredWordsWorkbenchHeight(clamped)
+    }
+  }, [])
+
+  const resetHeight = useCallback(() => {
+    latestHeightRef.current = null
+    setCustomHeight(null)
+    clearStoredWordsWorkbenchHeight()
+  }, [])
+
+  const getCurrentMeasuredHeight = useCallback(() => {
+    if (latestHeightRef.current !== null) return latestHeightRef.current
+    const rectH = sectionHostRef.current?.getBoundingClientRect().height
+    if (rectH && Number.isFinite(rectH) && rectH > 0) return Math.round(rectH)
+    return DEFAULT_WORDS_WORKBENCH_FALLBACK_HEIGHT
+  }, [])
+
+  useEffect(() => {
+    if (!isResizingHeight) return
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = dragStateRef.current
+      if (!drag) return
+      if (e.pointerId !== undefined && drag.pointerId !== undefined && e.pointerId !== drag.pointerId) return
+      if (!Number.isFinite(e.clientY)) return
+      commitHeight(drag.startHeight + (e.clientY - drag.startY), false)
+    }
+    const finishDrag = (e: PointerEvent) => {
+      const drag = dragStateRef.current
+      if (!drag) return
+      if (e.pointerId !== undefined && drag.pointerId !== undefined && e.pointerId !== drag.pointerId) return
+      dragStateRef.current = null
+      setIsResizingHeight(false)
+      if (latestHeightRef.current !== null) {
+        writeStoredWordsWorkbenchHeight(latestHeightRef.current)
+      }
+    }
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', finishDrag)
+    window.addEventListener('pointercancel', finishDrag)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', finishDrag)
+      window.removeEventListener('pointercancel', finishDrag)
+    }
+  }, [isResizingHeight, commitHeight])
+
+  const handleResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return
+    e.preventDefault()
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight: getCurrentMeasuredHeight(),
+    }
+    setIsResizingHeight(true)
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId)
+    } catch {
+      // 忽略不支持或非活跃 pointerId 异常
+    }
+  }
+
+  const handleResizeKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Home') {
+      e.preventDefault()
+      resetHeight()
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      const step = e.shiftKey ? WORDS_WORKBENCH_FAST_STEP : WORDS_WORKBENCH_STEP
+      commitHeight(getCurrentMeasuredHeight() - step, true)
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      const step = e.shiftKey ? WORDS_WORKBENCH_FAST_STEP : WORDS_WORKBENCH_STEP
+      commitHeight(getCurrentMeasuredHeight() + step, true)
+    }
+  }
 
   const loadAllSections = useCallback(async () => {
     const seq = ++loadSeqRef.current
@@ -819,7 +965,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           </DialogTitle>
           <DialogDescription>6 大词表分区修改后实时热更新至 NeoLex v2 词法与整理引擎，无需重启</DialogDescription>
         </DialogHeader>
-        <DialogBody className="flex flex-col gap-3.5 overflow-hidden">
+        <DialogBody className="flex flex-col gap-2.5 sm:gap-3.5 overflow-y-auto">
           {/* 6 分区切换条（平滑滑块指示器 + 条数统计 + 脏标） */}
           <SegmentedControl<WordSectionKey>
             size="md"
@@ -827,7 +973,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
             ariaLabel="自定义词表分区"
             value={activeKey}
             onValueChange={setActiveKey}
-            className="shrink-0"
+            className="shrink-0 words-section-tabs"
             options={[
               ...TEXT_WORD_TABS.map(t => ({ key: t.key as WordSectionKey, label: t.shortLabel })),
               { key: 'WordsSyncSources' as WordSectionKey, label: '远程同步' },
@@ -849,8 +995,18 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
             }))}
           />
 
-          {/* 统一 6 分区固定高度内容容器，切换词表与远程同步时弹窗高度纹丝不动 + 柔和淡入 */}
-          <div key={`words-section-${activeKey}`} className="h-[min(560px,66vh)] min-h-[400px] flex flex-col min-w-0 mp-anim-tab-in">
+          {/* 统一 6 分区工作区容器：默认自适应、支持 CSS 变量与底部把手拖拽调高 + 柔和淡入 */}
+          <div
+            ref={sectionHostRef}
+            data-testid="words-section-host"
+            className="words-section-host"
+            style={
+              customHeight !== null
+                ? ({ '--words-workbench-h': `${customHeight}px` } as CSSProperties)
+                : undefined
+            }
+          >
+            <div key={`words-section-${activeKey}`} className="flex-1 min-h-0 flex flex-col min-w-0 mp-anim-tab-in">
             {loadingAll ? (
               <Skeleton className="flex-1 w-full rounded-lg" />
             ) : activeLoadError ? (
@@ -1028,9 +1184,28 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                 />
               </div>
             )}
+            </div>
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="horizontal"
+              aria-label="调节词表工作区高度"
+              aria-valuemin={MIN_WORDS_WORKBENCH_HEIGHT}
+              aria-valuemax={getMaxWordsWorkbenchHeight()}
+              aria-valuenow={customHeight ?? undefined}
+              data-testid="words-resize-handle"
+              data-resizing={isResizingHeight ? 'true' : undefined}
+              title="拖拽调节高度，双击或按 Home 键恢复默认高度"
+              onPointerDown={handleResizePointerDown}
+              onDoubleClick={resetHeight}
+              onKeyDown={handleResizeKeyDown}
+              className="words-resize-handle"
+            >
+              <span className="words-resize-pill" aria-hidden="true" />
+            </div>
           </div>
         </DialogBody>
-        <DialogFooter className="justify-between">
+        <DialogFooter className="justify-between flex-wrap gap-y-2">
           <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)] tabular-nums">
             <span>当前共 {getSectionCount(activeKey)} 条</span>
             {activeDirty && <Badge tone="warn">未保存</Badge>}
