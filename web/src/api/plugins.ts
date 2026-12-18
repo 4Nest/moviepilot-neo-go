@@ -289,6 +289,12 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     description: '读取站点 ID、名称、域名与启用态（严禁包含 Cookie、UA、Token 或代理凭据）。',
     risk: 'low',
   },
+  'site:fetch': {
+    name: '代表站点发起受控请求',
+    description: '高危：允许宿主代为向已配置站点域名发起 HTTP 请求并自动注入站点 Cookie 与代理（凭据永不出宿主，严格限制同域与 SSRF 防护）。',
+    risk: 'high',
+    high_risk: true,
+  },
   'ui:esm': {
     name: '加载自定义前端界面',
     description: '高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。',
@@ -299,7 +305,7 @@ const BUILTIN_PERMISSION_CATALOG: Record<
 
 /**
  * 按计划 C4 与 pkg/pluginsdk 判定是否为高危权限：
- * storage:write、downloader:write、plugin:call:*、ui:esm、user:write 或后端 high_risk/risk_level=high。
+ * storage:write、downloader:write、plugin:call:*、ui:esm、user:write、site:fetch 或后端 high_risk/risk_level=high。
  */
 export function isHighRiskPermission(
   permission: string,
@@ -310,7 +316,7 @@ export function isHighRiskPermission(
     return true
   }
   const p = (permission || '').trim()
-  if (p === 'storage:write' || p === 'downloader:write' || p === 'ui:esm' || p === 'user:write') {
+  if (p === 'storage:write' || p === 'downloader:write' || p === 'ui:esm' || p === 'user:write' || p === 'site:fetch') {
     return true
   }
   if (p === 'plugin:call:*' || p.startsWith('plugin:call:')) {

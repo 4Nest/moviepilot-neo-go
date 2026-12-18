@@ -194,6 +194,25 @@ type SiteGateway interface {
 	ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error)
 }
 
+// SiteFetchProfile 描述宿主内部用于站点代发的站点配置与凭据（严禁序列化或暴露给插件）。
+type SiteFetchProfile struct {
+	ID       int64
+	Name     string
+	Domain   string
+	URL      string
+	UA       string
+	Cookie   string
+	Proxy    bool
+	ProxyURL string
+	Timeout  int
+	Enabled  bool
+}
+
+// SiteProfileProvider 为 SiteGateway 的可选扩展接口，供宿主内部代发引擎按 site_id 读取站点配置与凭据。
+type SiteProfileProvider interface {
+	GetSiteFetchProfile(ctx context.Context, siteID int64) (*SiteFetchProfile, error)
+}
+
 // MediaServerRefreshGateway 封装 Emby / Jellyfin / Plex 刷新能力（API Key 永不出宿主）。
 type MediaServerRefreshGateway interface {
 	Refresh(ctx context.Context, req pluginsdk.MediaServerRefreshRequest) (*pluginsdk.MediaServerRefreshResponse, error)

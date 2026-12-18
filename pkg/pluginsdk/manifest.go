@@ -61,6 +61,7 @@ const (
 	PermMediaRecognize = "media:recognize"
 	PermMetadataRead   = "metadata:read"
 	PermSiteRead       = "site:read"
+	PermSiteFetch      = "site:fetch"
 	PermUIESM          = "ui:esm"
 
 	// 动态跨插件调用权限前缀：仅允许精确目标 ID（plugin:call:<TargetID>），严禁通配符！
@@ -132,6 +133,7 @@ var (
 		{Permission: PermMediaRecognize, Label: "调用媒体名称识别", RiskLevel: RiskLevelLow, Description: "调用宿主 NeoLex v2 媒体解析引擎识别文件名与路径。"},
 		{Permission: PermMetadataRead, Label: "查询元数据缓存", RiskLevel: RiskLevelLow, Description: "复用宿主 TMDB 缓存与代理查询影视元数据（不暴露 API Key）。"},
 		{Permission: PermSiteRead, Label: "读取站点脱敏列表", RiskLevel: RiskLevelLow, Description: "读取站点 ID、名称、域名与启用态（严禁包含 Cookie、UA、Token 或代理凭据）。"},
+		{Permission: PermSiteFetch, Label: "代表站点发起受控请求", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许宿主代为向已配置站点域名发起 HTTP 请求并自动注入站点 Cookie 与代理（凭据永不出宿主，严格限制同域与 SSRF 防护）。"},
 		{Permission: PermUIESM, Label: "加载自定义前端界面", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。"},
 	}
 	knownPerms      map[string]PermissionRiskInfo
