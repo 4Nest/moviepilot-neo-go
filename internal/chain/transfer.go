@@ -138,6 +138,8 @@ type TransferTask struct {
 	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理/洗版前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
 	ReplaceReason            string                   `json:"-"`                            // 替旧原因："upgrade"（洗版自动替旧）| "reorganize"（默认，手动重新整理）
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
+	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
+	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
 	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
 	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
 }
@@ -2205,6 +2207,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.StrmPath = strmPath
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
+	c.cleanupMovedLocalSource(ctx, task, proj, strmPath)
 
 	// 触发媒体服精准局部刷新
 	if c.deps.Refresher != nil {
@@ -2807,6 +2810,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
+	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath)
 
 	if c.deps.Refresher != nil {
 		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
@@ -3249,6 +3253,131 @@ func cleanupOldCompanionSubtitles(oldTargetPath, newTargetPath, srcPath string, 
 		}
 	}
 	return removed
+}
+
+func isSafeDeletableLocalSource(cleanPath string, proj domain.PathProjector) bool {
+	if cleanPath == "" || !filepath.IsAbs(cleanPath) || cleanPath == "/" || cleanPath == "." {
+		return false
+	}
+	parts := strings.Split(strings.Trim(filepath.ToSlash(cleanPath), "/"), "/")
+	if len(parts) < 2 {
+		return false
+	}
+	if strings.TrimSpace(proj.LocalRoot) != "" && sameLocalPathString(cleanPath, proj.LocalRoot) {
+		return false
+	}
+	if strings.TrimSpace(proj.StrmRoot) != "" && sameLocalPathString(cleanPath, proj.StrmRoot) {
+		return false
+	}
+	return true
+}
+
+func cleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProjector) {
+	stopRoot := filepath.Clean(strings.TrimSpace(sourceRoot))
+	if stopRoot == "" || !filepath.IsAbs(stopRoot) || stopRoot == "/" || stopRoot == "." {
+		// 未明确指定来源下载根目录时，绝不向上清理父目录，防止误删用户下载挂载根目录
+		return
+	}
+	cur := filepath.Clean(strings.TrimSpace(dir))
+	for i := 0; i < 6; i++ {
+		if !isSafeDeletableLocalSource(cur, proj) {
+			return
+		}
+		if sameLocalPathString(cur, stopRoot) {
+			return
+		}
+		rel, rerr := filepath.Rel(stopRoot, cur)
+		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			return
+		}
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return
+		}
+		cur = parent
+	}
+}
+
+// cleanupMovedLocalSource 在跨存储「移动模式」上传并落盘成功后，安全删除本地源文件及伴生文件。
+func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task TransferTask, proj domain.PathProjector, strmPath string) {
+	if !task.DeleteSource {
+		return
+	}
+	if !strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local") {
+		return
+	}
+	cleanSrc := filepath.Clean(strings.TrimSpace(task.SrcPath))
+	if !isSafeDeletableLocalSource(cleanSrc, proj) {
+		if c.deps.Logger != nil && cleanSrc != "" && cleanSrc != "." {
+			c.deps.Logger.WarnContext(ctx, "移动模式跳过不安全的本地源路径清理", "src", task.SrcPath)
+		}
+		return
+	}
+	fi, err := os.Lstat(cleanSrc)
+	if err != nil {
+		if !os.IsNotExist(err) && c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "移动模式检查本地源文件失败", "src", cleanSrc, "error", err.Error())
+		}
+		return
+	}
+	if fi.IsDir() {
+		if !IsLocalBlurayDir(cleanSrc) {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "移动模式拒绝递归删除非 BDMV 本地目录", "src", cleanSrc)
+			}
+			return
+		}
+		if rerr := os.RemoveAll(cleanSrc); rerr != nil {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "移动模式删除本地 BDMV 源目录失败", "src", cleanSrc, "error", rerr.Error())
+			}
+			return
+		}
+		cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+		if c.deps.Logger != nil {
+			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("移动模式已清理本地 BDMV 源目录：%s", cleanSrc), "src", cleanSrc)
+		}
+		return
+	}
+
+	if rerr := os.Remove(cleanSrc); rerr != nil && !os.IsNotExist(rerr) {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "移动模式删除本地源文件失败", "src", cleanSrc, "error", rerr.Error())
+		}
+		return
+	}
+	strmDir := ""
+	if strings.TrimSpace(strmPath) != "" {
+		strmDir = filepath.Dir(filepath.Clean(strmPath))
+	}
+	removedComps := 0
+	for _, comp := range task.CompanionFiles {
+		cleanComp := filepath.Clean(strings.TrimSpace(comp.SrcPath))
+		if !isSafeDeletableLocalSource(cleanComp, proj) || sameLocalPathString(cleanComp, cleanSrc) {
+			continue
+		}
+		if strmDir != "" && strings.TrimSpace(comp.TargetName) != "" {
+			compDest := filepath.Join(strmDir, filepath.Base(comp.TargetName))
+			if sameLocalPathString(cleanComp, compDest) {
+				continue
+			}
+		}
+		if cerr := os.Remove(cleanComp); cerr == nil {
+			removedComps++
+		}
+	}
+	cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+	if c.deps.Logger != nil {
+		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("移动模式已清理本地源文件：%s", cleanSrc),
+			"src", cleanSrc, "removed_companions", removedComps)
+	}
 }
 
 func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {

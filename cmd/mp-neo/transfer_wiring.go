@@ -126,14 +126,24 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		}
 		return mode, "", nil
 	}
+	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
 	if sameLocalFile(src, dst, srcInfo) {
+		if normMode == "move" {
+			absSrc, err1 := filepath.Abs(src)
+			absDst, err2 := filepath.Abs(dst)
+			if err1 == nil && err2 == nil && absSrc != absDst {
+				if rerr := os.Remove(src); rerr != nil && !os.IsNotExist(rerr) {
+					return "", "", fmt.Errorf("同文件硬链接移动解绑源文件失败: %w", rerr)
+				}
+				return chain.TransferModeLocalMove, "", nil
+			}
+		}
 		return mode, "", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", "", fmt.Errorf("创建目标目录失败: %w", err)
 	}
 
-	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
 	switch normMode {
 	case "link", "hardlink":
 		fellBack, lerr := hardlinkOrFallbackCopy(ctx, src, dst)
@@ -926,7 +936,9 @@ var _ chain.CloudOverwriteHelper = (*cloudExecAdapter)(nil)
 type resolvedDirectoryPolicy struct {
 	DestStorage    string
 	DestRoot       string
+	SourceRoot     string
 	Mode           chain.TransferMode
+	DeleteSource   bool
 	OverwriteMode  string
 	UseTypeFolder  bool
 	UseCatFolder   bool
@@ -942,12 +954,15 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	if destRoot == "" && destStorage == "local" {
 		destRoot = fallbackRoot
 	}
+	sourceRoot := strings.TrimSpace(firstMapString(entry, "download_path", "dir_src_path"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 
 	var mode chain.TransferMode
+	deleteSource := false
 	if isCloudStorageLabel(destStorage) {
 		mode = chain.TransferModeLocalUpload115
+		deleteSource = transferType == "move"
 	} else {
 		switch transferType {
 		case "copy":
@@ -979,7 +994,9 @@ func parseDirectoryEntryPolicy(entry map[string]any, fallbackRoot string) resolv
 	return resolvedDirectoryPolicy{
 		DestStorage:    destStorage,
 		DestRoot:       destRoot,
+		SourceRoot:     sourceRoot,
 		Mode:           mode,
+		DeleteSource:   deleteSource,
 		OverwriteMode:  overwriteMode,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1036,12 +1053,13 @@ func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, med
 // 当多条规则共享同一 download_path（如日番/国漫/欧美漫共用 /media/Raw/Anime，或 BT-Anime/BT-Movie 共用 /Seed/BT）时，
 // 优先命中媒体类型与二级分类匹配的规则，杜绝全落入 priority=0 第一条目录。
 func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
-	defaultMode, defaultStorage, defaultOverwrite := resolveTransferPolicyForDest(ctx, database, fallbackLocalRoot)
+	defaultMode, defaultStorage, defaultOverwrite, defaultDeleteSource := resolveTransferPolicyDetailForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
 	fallback := resolvedDirectoryPolicy{
 		DestStorage:    defaultStorage,
 		DestRoot:       fallbackLocalRoot,
 		Mode:           defaultMode,
+		DeleteSource:   defaultDeleteSource,
 		OverwriteMode:  defaultOverwrite,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1233,12 +1251,17 @@ func resolveDefaultTransferPolicy(ctx context.Context, database *db.DB) (chain.T
 }
 
 func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot string) (chain.TransferMode, string, string) {
+	mode, storage, overwrite, _ := resolveTransferPolicyDetailForDest(ctx, database, destRoot)
+	return mode, storage, overwrite
+}
+
+func resolveTransferPolicyDetailForDest(ctx context.Context, database *db.DB, destRoot string) (chain.TransferMode, string, string, bool) {
 	if database == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	raw, ok, err := database.GetConfig(ctx, "Directories")
 	if err != nil || !ok || raw == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	var entry map[string]any
 	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
@@ -1266,23 +1289,25 @@ func resolveTransferPolicyForDest(ctx context.Context, database *db.DB, destRoot
 		entry = v
 	}
 	if entry == nil {
-		return chain.TransferModeLocalLink, "local", ""
+		return chain.TransferModeLocalLink, "local", "", false
 	}
 	destStorage := normalizeCloudStorageSlug(firstMapString(entry, "library_storage", "dir_dest_storage"))
 	transferType := strings.ToLower(strings.TrimSpace(firstMapString(entry, "transfer_type", "dir_transfer_type")))
 	overwriteMode := strings.ToLower(strings.TrimSpace(firstMapString(entry, "overwrite_mode")))
 	if isCloudStorageLabel(destStorage) {
-		return chain.TransferModeLocalUpload115, destStorage, overwriteMode
+		return chain.TransferModeLocalUpload115, destStorage, overwriteMode, transferType == "move"
 	}
 	switch transferType {
 	case "copy":
-		return chain.TransferModeLocalCopy, "local", overwriteMode
+		return chain.TransferModeLocalCopy, "local", overwriteMode, false
 	case "move":
-		return chain.TransferModeLocalMove, "local", overwriteMode
+		return chain.TransferModeLocalMove, "local", overwriteMode, false
+	case "softlink", "symlink":
+		return chain.TransferModeLocalSoftlink, "local", overwriteMode, false
 	case "link", "hardlink":
-		return chain.TransferModeLocalLink, "local", overwriteMode
+		return chain.TransferModeLocalLink, "local", overwriteMode, false
 	default:
-		return chain.TransferModeLocalLink, "local", overwriteMode
+		return chain.TransferModeLocalLink, "local", overwriteMode, false
 	}
 }
 
@@ -2157,6 +2182,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				StorageSlug:       targetSlug,
 				MediaRelPath:      relPath,
 				Mode:              dirRule.Mode,
+				DeleteSource:      dirRule.DeleteSource,
+				SourceRoot:        dirRule.SourceRoot,
 				OverwriteMode:     dirRule.OverwriteMode,
 				CompanionFiles:    companions,
 				Media:             media,
