@@ -45,31 +45,38 @@ func (c *EmbyJellyfinClient) GetSeriesSeasonEpisodes(ctx context.Context, series
 
 	seasonSets := make(map[int]map[int]struct{})
 	for _, ep := range resp.Items {
-		if strings.EqualFold(strings.TrimSpace(ep.LocationType), "Virtual") {
-			continue
-		}
-		if ep.IndexNumber == nil || *ep.IndexNumber <= 0 {
-			continue
-		}
-		season := 1
-		if ep.ParentIndexNumber != nil && *ep.ParentIndexNumber >= 0 {
-			season = *ep.ParentIndexNumber
-		}
-		startEp := *ep.IndexNumber
-		endEp := startEp
-		if ep.IndexNumberEnd != nil && *ep.IndexNumberEnd >= startEp && *ep.IndexNumberEnd-startEp <= 50 {
-			endEp = *ep.IndexNumberEnd
-		}
-		set := seasonSets[season]
-		if set == nil {
-			set = make(map[int]struct{})
-			seasonSets[season] = set
-		}
-		for e := startEp; e <= endEp; e++ {
-			set[e] = struct{}{}
-		}
+		addEpisodeToSeasonSets(seasonSets, ep.LocationType, ep.ParentIndexNumber, ep.IndexNumber, ep.IndexNumberEnd)
 	}
+	return finalizeSeasonSets(seasonSets), nil
+}
 
+func addEpisodeToSeasonSets(seasonSets map[int]map[int]struct{}, locationType string, parentIndex, index, indexEnd *int) {
+	if strings.EqualFold(strings.TrimSpace(locationType), "Virtual") {
+		return
+	}
+	if index == nil || *index <= 0 {
+		return
+	}
+	season := 1
+	if parentIndex != nil && *parentIndex >= 0 {
+		season = *parentIndex
+	}
+	startEp := *index
+	endEp := startEp
+	if indexEnd != nil && *indexEnd >= startEp && *indexEnd-startEp <= 50 {
+		endEp = *indexEnd
+	}
+	set := seasonSets[season]
+	if set == nil {
+		set = make(map[int]struct{})
+		seasonSets[season] = set
+	}
+	for e := startEp; e <= endEp; e++ {
+		set[e] = struct{}{}
+	}
+}
+
+func finalizeSeasonSets(seasonSets map[int]map[int]struct{}) map[int][]int {
 	out := make(map[int][]int, len(seasonSets))
 	for s, set := range seasonSets {
 		list := make([]int, 0, len(set))
@@ -79,7 +86,20 @@ func (c *EmbyJellyfinClient) GetSeriesSeasonEpisodes(ctx context.Context, series
 		sort.Ints(list)
 		out[s] = list
 	}
-	return out, nil
+	return out
+}
+
+func cloneSeasonEpisodesMap(src map[int][]int) map[int][]int {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[int][]int, len(src))
+	for s, eps := range src {
+		if len(eps) > 0 {
+			cp[s] = append([]int(nil), eps...)
+		}
+	}
+	return cp
 }
 
 // FindMediaPresence 按 TMDBID / IMDbID（无外部 ID 时回退精确标题+年份）实时探测 Emby/Jellyfin 媒体库存在状态。
@@ -259,6 +279,18 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 
 // ListAllMediaItemsWithSeasons 拉取 Emby/Jellyfin 全部启用的同步库条目与剧集季集映射（供定时同步写入 mediaserveritem）。
 func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error) {
+	return c.ListAllMediaItemsIncremental(ctx, nil, true)
+}
+
+// ListAllMediaItemsIncremental 增量拉取 Emby/Jellyfin 全库条目与剧集季集映射：
+// 1. 剧集变更指纹与本地快照一致且未强制全量校准时，直接复用本地 SeasonInfo，跳过 Episodes 请求；
+// 2. 需要刷新的剧集优先按媒体库批量拉取 IncludeItemTypes=Episode 并按 SeriesId 聚合，消除 N+1 逐剧请求；
+// 3. 若批量接口不可用或被忽略，优雅降级为 12 路有界并发逐剧拉取，并保留失败中止保护。
+func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
+	ctx context.Context,
+	knownSeries map[string]MediaSeriesSnapshot,
+	forceFullReconcile bool,
+) ([]MediaItem, error) {
 	libs, err := c.GetLibraries(ctx)
 	if err != nil {
 		return nil, err
@@ -273,7 +305,8 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 	}
 
 	var all []MediaItem
-	var seriesIndices []int
+	var needFetchIndices []int
+	seriesLibIDs := make(map[int]string)
 	seen := make(map[string]struct{})
 	for _, lib := range libs {
 		if len(allowed) > 0 {
@@ -303,7 +336,16 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 				}
 				if strings.EqualFold(it.ItemType, "Series") || it.ItemType == "电视剧" {
 					it.ItemType = string(domain.MediaTypeTV)
-					seriesIndices = append(seriesIndices, len(all))
+					idx := len(all)
+					if !forceFullReconcile && it.SyncFingerprint != "" && len(knownSeries) > 0 {
+						if snap, ok := knownSeries[it.ItemID]; ok && snap.Fingerprint != "" && snap.Fingerprint == it.SyncFingerprint && len(snap.SeasonInfo) > 0 {
+							it.SeasonInfo = cloneSeasonEpisodesMap(snap.SeasonInfo)
+							all = append(all, it)
+							continue
+						}
+					}
+					seriesLibIDs[idx] = lib.ID
+					needFetchIndices = append(needFetchIndices, idx)
 				} else {
 					it.ItemType = string(domain.MediaTypeMovie)
 				}
@@ -317,53 +359,164 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 			}
 		}
 	}
-	// 12 路有界并发拉取剧集季集信息（将 Emby/Jellyfin 全库同步从 62-178s 压降至数秒）
-	if len(seriesIndices) > 0 {
-		workers := 12
-		if len(seriesIndices) < workers {
-			workers = len(seriesIndices)
-		}
-		ch := make(chan int, len(seriesIndices))
-		for _, idx := range seriesIndices {
-			ch <- idx
-		}
-		close(ch)
-		var (
-			wg         sync.WaitGroup
-			errMu      sync.Mutex
-			seasonErrs []error
-		)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for idx := range ch {
-					if cerr := ctx.Err(); cerr != nil {
-						errMu.Lock()
-						seasonErrs = append(seasonErrs, cerr)
-						errMu.Unlock()
-						return
-					}
-					eps, eerr := c.GetSeriesSeasonEpisodes(ctx, all[idx].ItemID)
-					if eerr != nil {
-						errMu.Lock()
-						seasonErrs = append(seasonErrs, fmt.Errorf("series %s(%s): %w", all[idx].Title, all[idx].ItemID, eerr))
-						errMu.Unlock()
-						continue
-					}
+
+	if len(needFetchIndices) > 0 {
+		// 按媒体库优先尝试批量拉取 IncludeItemTypes=Episode，消除 N+1 逐剧请求
+		batchByLib := make(map[string]map[string]map[int][]int)
+		batchSupported := make(map[string]bool)
+		var fallbackIndices []int
+		for _, idx := range needFetchIndices {
+			libID := seriesLibIDs[idx]
+			if _, checked := batchSupported[libID]; !checked {
+				if cerr := ctx.Err(); cerr != nil {
+					return all, cerr
+				}
+				bySeries, supported, berr := c.getLibraryEpisodesBatch(ctx, libID)
+				if berr != nil {
+					return all, berr
+				}
+				batchSupported[libID] = supported
+				if supported {
+					batchByLib[libID] = bySeries
+				}
+			}
+			if batchSupported[libID] {
+				if eps, ok := batchByLib[libID][all[idx].ItemID]; ok {
 					all[idx].SeasonInfo = eps
 				}
-			}()
+				continue
+			}
+			fallbackIndices = append(fallbackIndices, idx)
 		}
-		wg.Wait()
-		if len(seasonErrs) > 0 {
-			return all, fmt.Errorf("mediaserver: 拉取剧集季集信息失败(%d/%d): %w", len(seasonErrs), len(seriesIndices), errors.Join(seasonErrs...))
+
+		// 批量不可用的库优雅降级为 12 路有界并发逐剧拉取剧集季集信息
+		if len(fallbackIndices) > 0 {
+			workers := 12
+			if len(fallbackIndices) < workers {
+				workers = len(fallbackIndices)
+			}
+			ch := make(chan int, len(fallbackIndices))
+			for _, idx := range fallbackIndices {
+				ch <- idx
+			}
+			close(ch)
+			var (
+				wg         sync.WaitGroup
+				errMu      sync.Mutex
+				seasonErrs []error
+			)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range ch {
+						if cerr := ctx.Err(); cerr != nil {
+							errMu.Lock()
+							seasonErrs = append(seasonErrs, cerr)
+							errMu.Unlock()
+							return
+						}
+						eps, eerr := c.GetSeriesSeasonEpisodes(ctx, all[idx].ItemID)
+						if eerr != nil {
+							errMu.Lock()
+							seasonErrs = append(seasonErrs, fmt.Errorf("series %s(%s): %w", all[idx].Title, all[idx].ItemID, eerr))
+							errMu.Unlock()
+							continue
+						}
+						all[idx].SeasonInfo = eps
+					}
+				}()
+			}
+			wg.Wait()
+			if len(seasonErrs) > 0 {
+				return all, fmt.Errorf("mediaserver: 拉取剧集季集信息失败(%d/%d): %w", len(seasonErrs), len(fallbackIndices), errors.Join(seasonErrs...))
+			}
 		}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return all, nil
+}
+
+// getLibraryEpisodesBatch 尝试按库分页批量拉取全部 Episode 并按 SeriesId 聚合季集映射。
+// 若服务端不支持或忽略 IncludeItemTypes=Episode，返回 supported=false 以便上层降级。
+func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parentID string) (map[string]map[int][]int, bool, error) {
+	uid, err := c.ensureUserID(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, false, nil
+	}
+	const batchPageSize = 500
+	seasonSetsBySeries := make(map[string]map[int]map[int]struct{})
+	for start := 0; ; start += batchPageSize {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
+		q := url.Values{}
+		q.Set("ParentId", parentID)
+		q.Set("Recursive", "true")
+		q.Set("IncludeItemTypes", "Episode")
+		q.Set("IsMissing", "false")
+		q.Set("IsVirtualUnaired", "false")
+		q.Set("Fields", "Path")
+		q.Set("StartIndex", strconv.Itoa(start))
+		q.Set("Limit", strconv.Itoa(batchPageSize))
+
+		var resp struct {
+			TotalRecordCount int `json:"TotalRecordCount"`
+			Items            []struct {
+				Type              string `json:"Type"`
+				SeriesID          string `json:"SeriesId"`
+				ParentIndexNumber *int   `json:"ParentIndexNumber"`
+				IndexNumber       *int   `json:"IndexNumber"`
+				IndexNumberEnd    *int   `json:"IndexNumberEnd"`
+				LocationType      string `json:"LocationType"`
+			} `json:"Items"`
+		}
+		if _, derr := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); derr != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, nil
+		}
+		if len(resp.Items) == 0 {
+			if start == 0 || (resp.TotalRecordCount > 0 && start < resp.TotalRecordCount) {
+				return nil, false, nil
+			}
+			break
+		}
+		for _, ep := range resp.Items {
+			// 若服务端/mock 忽略 IncludeItemTypes 返回 Movie/Series，或 Episode 缺失 SeriesId，则降级逐剧拉取
+			if (ep.Type != "" && !strings.EqualFold(strings.TrimSpace(ep.Type), "Episode")) ||
+				(ep.IndexNumber != nil && strings.TrimSpace(ep.SeriesID) == "") {
+				return nil, false, nil
+			}
+			sid := strings.TrimSpace(ep.SeriesID)
+			if sid == "" {
+				continue
+			}
+			sets := seasonSetsBySeries[sid]
+			if sets == nil {
+				sets = make(map[int]map[int]struct{})
+				seasonSetsBySeries[sid] = sets
+			}
+			addEpisodeToSeasonSets(sets, ep.LocationType, ep.ParentIndexNumber, ep.IndexNumber, ep.IndexNumberEnd)
+		}
+		if len(resp.Items) < batchPageSize || (resp.TotalRecordCount > 0 && start+len(resp.Items) >= resp.TotalRecordCount) {
+			break
+		}
+	}
+	if len(seasonSetsBySeries) == 0 {
+		return nil, false, nil
+	}
+	out := make(map[string]map[int][]int, len(seasonSetsBySeries))
+	for sid, sets := range seasonSetsBySeries {
+		out[sid] = finalizeSeasonSets(sets)
+	}
+	return out, true, nil
 }
 
 // FindMediaPresence 并发查询所有已启用的媒体服务器实例并合并实时存在结果。

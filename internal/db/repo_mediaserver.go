@@ -111,6 +111,43 @@ func (d *DB) QueryMediaServerPresence(
 	return out, nil
 }
 
+// QueryMediaServerSeriesSeasons 查询指定媒体服务器已落库的剧集 item_id -> seasoninfo 映射，
+// 供增量全库同步复用未变化剧集的季集信息。
+func (d *DB) QueryMediaServerSeriesSeasons(ctx context.Context, serverName string) (map[string]map[int][]int, error) {
+	out := make(map[string]map[int][]int)
+	srv := strings.TrimSpace(serverName)
+	if d == nil || srv == "" {
+		return out, nil
+	}
+	rows, err := d.Query(ctx,
+		`SELECT COALESCE(item_id,''), COALESCE(CAST(seasoninfo AS TEXT),'')
+		 FROM mediaserveritem
+		 WHERE server = ? AND item_type IN ('电视剧','Series','TV','tv','show')`,
+		srv,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID, seasonRaw string
+		if serr := rows.Scan(&itemID, &seasonRaw); serr != nil {
+			continue
+		}
+		itemID = strings.TrimSpace(itemID)
+		if itemID == "" {
+			continue
+		}
+		if parsed := parseSeasonInfoJSON(seasonRaw); len(parsed) > 0 {
+			out[itemID] = parsed
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 var (
 	reTransferSeasonNum  = regexp.MustCompile(`(?i)S(\d{1,3})`)
 	reTransferEpisodeNum = regexp.MustCompile(`(?i)E(\d{1,4})(?:\s*-\s*E?(\d{1,4}))?`)

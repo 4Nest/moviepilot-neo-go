@@ -84,8 +84,9 @@ type MediaItem struct {
 	TMDBID        int           `json:"tmdbid,omitempty"`
 	IMDBID        string        `json:"imdbid,omitempty"`
 	TVDBID        string        `json:"tvdbid,omitempty"`
-	Path          string        `json:"path,omitempty"`
-	SeasonInfo    map[int][]int `json:"seasoninfo,omitempty"`
+	Path            string        `json:"path,omitempty"`
+	SeasonInfo      map[int][]int `json:"seasoninfo,omitempty"`
+	SyncFingerprint string        `json:"-"` // 仅用于增量全库同步比对，不落库序列化
 }
 
 // MediaPresence 描述单部作品在实时媒体服务器中的存在性快照。
@@ -256,6 +257,17 @@ type MediaPresenceFinder interface {
 // MediaLibrarySyncer 定义媒体服务器全库条目与剧集季集拉取能力（Emby / Jellyfin / Plex 统一实现）。
 type MediaLibrarySyncer interface {
 	ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error)
+}
+
+// MediaSeriesSnapshot 描述本地已缓存的剧集季集与变更指纹快照，供增量同步跳过未变化剧集的 Episodes 请求。
+type MediaSeriesSnapshot struct {
+	Fingerprint string
+	SeasonInfo  map[int][]int
+}
+
+// IncrementalMediaLibrarySyncer 支持基于已知快照增量同步全库条目，未变化剧集直接复用本地 SeasonInfo。
+type IncrementalMediaLibrarySyncer interface {
+	ListAllMediaItemsIncremental(ctx context.Context, knownSeries map[string]MediaSeriesSnapshot, forceFullReconcile bool) ([]MediaItem, error)
 }
 
 // MediaStatisticProvider 定义媒体服务器轻量实时统计拉取能力（Emby / Jellyfin 等实现）。
