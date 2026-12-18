@@ -1163,7 +1163,7 @@ export function DirectoryCard({
 
   const scopeLabel = [draft.media_type, draft.media_category].filter(Boolean).join(' · ') || '全部'
   const monitorLabel = MONITOR_TYPE_LABELS[draft.monitor_type ?? ''] || draft.monitor_type || '不整理'
-  const transferLabel = TRANSFER_TYPE_LABELS[draft.transfer_type || ''] || draft.transfer_type || '移动'
+  const transferLabel = TRANSFER_TYPE_LABELS[draft.transfer_type || ''] || draft.transfer_type || '硬链接'
 
   const updateDraft = <K extends keyof TransferDirectoryConf>(key: K, value: TransferDirectoryConf[K]) => {
     setDraft(prev => ({ ...prev, [key]: value }))

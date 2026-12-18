@@ -3340,6 +3340,7 @@ versionLoop:
 			rejectOutcome := ""
 			rejectReason := ""
 			maxExisting := 0
+			var roundCoveredEps []int
 
 			for _, ep := range eps {
 				// 起播集护栏：低于 start_episode 的历史旧集不补下、不误触发洗版
@@ -3385,6 +3386,7 @@ versionLoop:
 				if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
 					rejectOutcome = "rejected_existing"
 					rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
+					roundCoveredEps = append(roundCoveredEps, ep)
 					continue
 				}
 				bKey := baselineCacheKey{versionID: vp.VersionID, profileName: vp.ProfileName, ep: ep}
@@ -3407,6 +3409,20 @@ versionLoop:
 
 			rec.ExistingScore = maxExisting
 			if !needDownload {
+				if rejectOutcome == "rejected_existing" && len(roundCoveredEps) > 0 {
+					if effSub.Type == domain.MediaTypeMovie {
+						roundDelta.coveredMovie = true
+					} else {
+						if roundDelta.coveredEpisodes == nil {
+							roundDelta.coveredEpisodes = make(map[int]bool, len(roundCoveredEps))
+						}
+						for _, cep := range roundCoveredEps {
+							if cep > 0 {
+								roundDelta.coveredEpisodes[cep] = true
+							}
+						}
+					}
+				}
 				rec.Outcome = firstNonEmptyStr(rejectOutcome, "rejected_existing")
 				rec.Reason = firstNonEmptyStr(rejectReason, "已被已入库或在途任务覆盖")
 				recordCandOutcome(pc.idx, rec.Outcome)
@@ -6417,11 +6433,13 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 }
 
 type searchRoundOutcomeDelta struct {
-	epPriority     map[string]int
-	maxPriority    int
-	verEpPriority  map[string]map[string]int
-	verMaxPriority map[string]int
-	didBackfill    bool
+	epPriority      map[string]int
+	maxPriority     int
+	verEpPriority   map[string]map[string]int
+	verMaxPriority  map[string]int
+	didBackfill     bool
+	coveredEpisodes map[int]bool
+	coveredMovie    bool
 }
 
 // rebaseSearchOutcomeAndSaveLocked 面向无锁网络搜索阶段的写前 Rebase：
@@ -6528,7 +6546,36 @@ func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
 			}
 		}
 	}
-	// 5. 合并本轮决策摘要（保留并发写入的历史轮次，避免重复脱敏存量轮次）
+	// 5. 同步本轮探测到的媒体库/已入库覆盖集数，避免出现「媒体库已覆盖 N」但进度未同步落库
+	if (delta.coveredMovie || len(delta.coveredEpisodes) > 0) && !(len(latest.CompletedEpisodes) == 0 && len(sub.CompletedEpisodes) > 0) {
+		targetSeason := latest.Season
+		if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(latest)) {
+			targetSeason = 1
+		}
+		var eps []int
+		for ep := range delta.coveredEpisodes {
+			if ep > 0 {
+				eps = append(eps, ep)
+			}
+		}
+		sort.Ints(eps)
+		pres := LibraryPresence{
+			MovieExists: delta.coveredMovie,
+			SeasonEpisodes: map[int][]int{
+				targetSeason: eps,
+			},
+		}
+		if changed, _ := c.applyPresenceResultToSub(ctx, latest, pres); changed && c.deps.Logger != nil {
+			c.deps.Logger.InfoContext(ctx, "订阅调度同步媒体库已覆盖进度",
+				"sub_id", latest.ID,
+				"name", latest.Name,
+				"season", latest.Season,
+				"completed_count", len(latest.CompletedEpisodes),
+				"lack_episode", latest.LackEpisode,
+			)
+		}
+	}
+	// 6. 合并本轮决策摘要（保留并发写入的历史轮次，避免重复脱敏存量轮次）
 	if appendedRound != nil {
 		appendDecisionRound(latest, *appendedRound)
 	}
@@ -9512,6 +9559,16 @@ func (c *SubscribeChain) verifyCandidateSameWorkWithBudget(
 		candMedia.Title, candMedia.Year, string(candMedia.Type), candMedia.TMDBID,
 		sub.Name, sub.Year, string(sub.Type), sub.TMDBID,
 	)
+}
+
+// ApplyLibraryPresenceToSub 查询媒体库存在状态并原地合并进 sub 的已完成集与缺集状态。
+func (c *SubscribeChain) ApplyLibraryPresenceToSub(ctx context.Context, sub *SubscribeRecord) (changed bool, alreadyComplete bool) {
+	return c.applyLibraryPresenceToSub(ctx, sub)
+}
+
+// ApplyPresenceResultToSub 将给定的媒体库存在快照合并进 sub 的已完成集、缺集与版本进度。
+func (c *SubscribeChain) ApplyPresenceResultToSub(ctx context.Context, sub *SubscribeRecord, presence LibraryPresence) (changed bool, alreadyComplete bool) {
+	return c.applyPresenceResultToSub(ctx, sub, presence)
 }
 
 // applyLibraryPresenceToSub 查询媒体库存在状态并原地合并进 sub 的已完成集与缺集状态。

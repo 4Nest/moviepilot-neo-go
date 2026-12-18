@@ -4413,27 +4413,38 @@ func extractFileIDFromJSON(raw string) string {
 func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := parseInt64Query(r, "id", 0)
-	deleteSrc := parseBoolParam(r.URL.Query().Get("deletesrc")) || parseBoolParam(r.URL.Query().Get("delete_src"))
-	deleteDest := parseBoolParam(r.URL.Query().Get("deletedest")) || parseBoolParam(r.URL.Query().Get("delete_dest"))
+	q := r.URL.Query()
+	deleteSrc := parseBoolParam(q.Get("deletesrc")) || parseBoolParam(q.Get("delete_src")) || parseBoolParam(q.Get("deleteSrc"))
+	deleteDest := parseBoolParam(q.Get("deletedest")) || parseBoolParam(q.Get("delete_dest")) || parseBoolParam(q.Get("deleteDest"))
 
 	if r.Body != nil {
 		var body struct {
-			ID         int64 `json:"id"`
-			DeleteSrc  any   `json:"deletesrc"`
-			DeleteDest any   `json:"deletedest"`
+			ID            int64 `json:"id"`
+			LogID         int64 `json:"logid"`
+			DeleteSrc     any   `json:"deletesrc"`
+			DeleteSrcAlt  any   `json:"delete_src"`
+			DeleteDest    any   `json:"deletedest"`
+			DeleteDestAlt any   `json:"delete_dest"`
 		}
 		if decodeJSONBody(r, &body) == nil {
 			if id <= 0 && body.ID > 0 {
 				id = body.ID
 			}
-			if !deleteSrc && body.DeleteSrc != nil {
-				if b, ok := coerceFlexBool(body.DeleteSrc); ok && b {
-					deleteSrc = true
+			if id <= 0 && body.LogID > 0 {
+				id = body.LogID
+			}
+			for _, v := range []any{body.DeleteSrc, body.DeleteSrcAlt} {
+				if !deleteSrc && v != nil {
+					if b, ok := coerceFlexBool(v); ok && b {
+						deleteSrc = true
+					}
 				}
 			}
-			if !deleteDest && body.DeleteDest != nil {
-				if b, ok := coerceFlexBool(body.DeleteDest); ok && b {
-					deleteDest = true
+			for _, v := range []any{body.DeleteDest, body.DeleteDestAlt} {
+				if !deleteDest && v != nil {
+					if b, ok := coerceFlexBool(v); ok && b {
+						deleteDest = true
+					}
 				}
 			}
 		}
@@ -4443,17 +4454,36 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	transferLog := s.transferLogger()
 	var (
 		srcDeleted  bool
 		destDeleted bool
 		warnings    []string
+		fileErrs    []string
 	)
+	recordFileWarn := func(msg string, attrs ...any) {
+		if msg == "" {
+			return
+		}
+		warnings = append(warnings, msg)
+		fileErrs = append(fileErrs, msg)
+		if transferLog != nil {
+			transferLog.WarnContext(ctx, msg, attrs...)
+		}
+	}
 
 	// 删除数据库记录前先查出源/目标路径及关联 115 云端 / STRM 信息，按需安全删除物理与云端文件
 	if (deleteSrc || deleteDest) && s.deps.DB != nil {
 		snap, rowErr := s.loadTransferHistoryDestSnapshot(ctx, id)
 		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
-			warnings = append(warnings, "查询整理记录路径失败: "+rowErr.Error())
+			if transferLog != nil {
+				transferLog.WarnContext(ctx, fmt.Sprintf("删除整理历史记录 #%d 失败：查询文件路径失败", id),
+					"transfer_id", id,
+					"error", rowErr.Error(),
+				)
+			}
+			writeDetailError(w, http.StatusInternalServerError, "查询整理记录文件路径失败: "+rowErr.Error())
+			return
 		} else if rowErr == nil && snap != nil {
 			src := snap.Src
 			srcFileItem := snap.SrcFileItem
@@ -4479,15 +4509,18 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							}
 						}
 						if fid == "" {
-							warnings = append(warnings, "未定位到移动云盘源文件 ID，未删除")
+							recordFileWarn("未定位到移动云盘源文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(src))
 						} else if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
-							warnings = append(warnings, "删除移动云盘源文件失败: "+err.Error())
+							recordFileWarn("删除移动云盘源文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(src), "error", err.Error())
 						} else {
 							srcDeleted = true
 							_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
+							if transferLog != nil {
+								transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘源文件：%s", filepath.Base(src)), "transfer_id", id, "storage", "u139")
+							}
 						}
 					} else {
-						warnings = append(warnings, "移动云盘客户端未初始化，未删除云端源文件")
+						recordFileWarn("移动云盘客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u139")
 					}
 				} else if srcStor == "u115" {
 					if s.deps.Cloud115 != nil {
@@ -4498,21 +4531,30 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							}
 						}
 						if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: src}); err != nil {
-							warnings = append(warnings, "删除 115 源文件失败: "+err.Error())
+							recordFileWarn("删除 115 源文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(src), "error", err.Error())
 						} else {
 							srcDeleted = true
 							if fid != "" {
 								_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
 							}
+							if transferLog != nil {
+								transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 源文件：%s", filepath.Base(src)), "transfer_id", id, "storage", "u115")
+							}
 						}
 					} else {
-						warnings = append(warnings, "115 客户端未初始化，未删除云端源文件")
+						recordFileWarn("115 客户端未初始化，未删除云端源文件", "transfer_id", id, "storage", "u115")
 					}
 				} else {
 					ok, warn := s.safeDeleteLocalTransferPath(src)
 					srcDeleted = ok
-					if warn != "" {
-						warnings = append(warnings, warn)
+					if ok {
+						if transferLog != nil {
+							transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地源文件：%s", filepath.Base(src)), "transfer_id", id, "storage", "local")
+						}
+					} else if warn != "" {
+						recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "src", "file", filepath.Base(src))
+					} else if transferLog != nil {
+						transferLog.InfoContext(ctx, fmt.Sprintf("本地源文件已不存在，跳过删除：%s", filepath.Base(src)), "transfer_id", id, "storage", "local")
 					}
 				}
 			}
@@ -4534,45 +4576,59 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							}
 							if fid != "" {
 								if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
-									warnings = append(warnings, "删除移动云盘目标文件失败: "+err.Error())
+									recordFileWarn("删除移动云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", err.Error())
 								} else {
 									destDeleted = true
 									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
+									if transferLog != nil {
+										transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u139")
+									}
 								}
+							} else {
+								recordFileWarn("未定位到移动云盘目标文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath))
 							}
 						} else {
-							warnings = append(warnings, "移动云盘客户端未初始化，未删除云端目标文件")
+							recordFileWarn("移动云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u139")
 						}
 					} else if s.deps.Cloud115 != nil {
 						if fid != "" || targetCloudPath != "" {
 							if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: targetCloudPath}); err != nil {
-								warnings = append(warnings, "删除 115 目标文件失败: "+err.Error())
+								recordFileWarn("删除 115 目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", err.Error())
 							} else {
 								destDeleted = true
 								if fid != "" {
 									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
 								}
+								if transferLog != nil {
+									transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u115")
+								}
 							}
 						}
 					} else {
-						warnings = append(warnings, "115 客户端未初始化，未删除云端目标文件")
+						recordFileWarn("115 客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u115")
 					}
 
 					if strings.TrimSpace(strmPath) != "" {
 						if s.deps.StrmWriter != nil {
 							if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, strmPath); serr != nil {
-								warnings = append(warnings, "清理本地 STRM 失败: "+serr.Error())
+								recordFileWarn("清理本地 STRM 失败: "+serr.Error(), "transfer_id", id, "storage", "local", "file", filepath.Base(strmPath), "error", serr.Error())
 							} else {
 								destDeleted = true
+								if transferLog != nil {
+									transferLog.InfoContext(ctx, fmt.Sprintf("已清理本地 STRM 文件：%s", filepath.Base(strmPath)), "transfer_id", id, "storage", "local")
+								}
 							}
 						} else {
 							if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
 								destDeleted = true
+								if transferLog != nil {
+									transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地 STRM 文件：%s", filepath.Base(strmPath)), "transfer_id", id, "storage", "local")
+								}
 								if s.deps.MediaServer != nil {
 									_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", strmPath, domain.MediaTypeUnknown)
 								}
 							} else if warn != "" {
-								warnings = append(warnings, warn)
+								recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(strmPath))
 							}
 							_ = s.deps.DB.DeleteStrmByPath(ctx, strmPath)
 						}
@@ -4580,15 +4636,35 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 				} else if strings.TrimSpace(dest) != "" {
 					ok, warn := s.safeDeleteLocalTransferPath(dest)
 					destDeleted = ok
-					if ok && s.deps.MediaServer != nil {
-						_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", dest, domain.MediaTypeUnknown)
-					}
-					if warn != "" {
-						warnings = append(warnings, warn)
+					if ok {
+						if transferLog != nil {
+							transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地媒体库文件：%s", filepath.Base(dest)), "transfer_id", id, "storage", "local")
+						}
+						if s.deps.MediaServer != nil {
+							_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", dest, domain.MediaTypeUnknown)
+						}
+					} else if warn != "" {
+						recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "dest", "file", filepath.Base(dest))
+					} else if transferLog != nil {
+						transferLog.InfoContext(ctx, fmt.Sprintf("本地媒体库文件已不存在，跳过删除：%s", filepath.Base(dest)), "transfer_id", id, "storage", "local")
 					}
 				}
 			}
 		}
+	}
+
+	if len(fileErrs) > 0 {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: false,
+			Message: strings.Join(fileErrs, "；"),
+			Data: map[string]any{
+				"id":           id,
+				"src_deleted":  srcDeleted,
+				"dest_deleted": destDeleted,
+				"warnings":     warnings,
+			},
+		})
+		return
 	}
 
 	deleted, err := s.deps.DB.DeleteTransferHistoryChecked(ctx, id)
@@ -4600,7 +4676,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusNotFound, "整理历史记录不存在")
 		return
 	}
-	if transferLog := s.transferLogger(); transferLog != nil {
+	if transferLog != nil {
 		transferLog.InfoContext(ctx, fmt.Sprintf("已删除整理历史记录 #%d", id),
 			"transfer_id", id,
 			"delete_src", deleteSrc,
@@ -6690,6 +6766,8 @@ func normalizeManualStorageSlug(raw string) string {
 	switch s {
 	case "", "auto", "<nil>":
 		return ""
+	case "local", "本地":
+		return "local"
 	case "115", "u115":
 		return "u115"
 	case "139", "u139", "139yun", "cloud139", "mobile139":
