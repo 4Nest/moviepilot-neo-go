@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -243,6 +244,75 @@ func (d *DB) QueryAnySuccessfulTransferPresence(
 		var sRaw, eRaw string
 		if serr := rows.Scan(&sRaw, &eRaw); serr != nil {
 			continue
+		}
+		out.HasRows = true
+		if mtype == domain.MediaTypeMovie {
+			out.MovieExists = true
+			continue
+		}
+		season := 1
+		if sm := reTransferSeasonNum.FindStringSubmatch(sRaw); len(sm) >= 2 {
+			if v, cerr := strconv.Atoi(sm[1]); cerr == nil && v >= 0 {
+				season = v
+			}
+		}
+		matches := reTransferEpisodeNum.FindAllStringSubmatch(eRaw, -1)
+		var eps []int
+		for _, em := range matches {
+			startEp, cerr1 := strconv.Atoi(em[1])
+			if cerr1 != nil || startEp <= 0 {
+				continue
+			}
+			endEp := startEp
+			if len(em) >= 3 && em[2] != "" {
+				if v2, cerr2 := strconv.Atoi(em[2]); cerr2 == nil && v2 >= startEp && v2-startEp <= 500 {
+					endEp = v2
+				}
+			}
+			for ep := startEp; ep <= endEp; ep++ {
+				eps = append(eps, ep)
+			}
+		}
+		if len(eps) > 0 {
+			mergeIntSliceMap(out.SeasonEpisodes, map[int][]int{season: eps})
+		}
+	}
+	return out, rows.Err()
+}
+
+// QueryVerifiedTransferPresence 不限时间窗查询 transferhistory 中已成功整理入库且目标仍有效的记录
+// （本地目标校验磁盘文件存在，云端目标信任成功记录），用于订阅进度重算。
+func (d *DB) QueryVerifiedTransferPresence(
+	ctx context.Context,
+	mtype domain.MediaType,
+	tmdbID int,
+) (MediaServerPresenceResult, error) {
+	out := MediaServerPresenceResult{SeasonEpisodes: make(map[int][]int)}
+	if d == nil || tmdbID <= 0 {
+		return out, nil
+	}
+	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
+	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(dest_storage,'local'), COALESCE(dest,'')
+		FROM transferhistory
+		WHERE status = ? AND tmdbid = ? AND ` + typeCond
+	queryArgs := make([]any, 0, 2+len(typeArgs))
+	queryArgs = append(queryArgs, true, tmdbID)
+	queryArgs = append(queryArgs, typeArgs...)
+	rows, err := d.Query(ctx, q, queryArgs...)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sRaw, eRaw, destStorage, destPath string
+		if serr := rows.Scan(&sRaw, &eRaw, &destStorage, &destPath); serr != nil {
+			continue
+		}
+		stor := strings.ToLower(strings.TrimSpace(destStorage))
+		if (stor == "" || stor == "local" || stor == "本地") && strings.TrimSpace(destPath) != "" {
+			if _, statErr := os.Stat(strings.TrimSpace(destPath)); statErr != nil {
+				continue
+			}
 		}
 		out.HasRows = true
 		if mtype == domain.MediaTypeMovie {

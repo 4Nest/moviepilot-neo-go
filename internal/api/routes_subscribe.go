@@ -2732,12 +2732,34 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 			sub.TotalEpisode = maxEp
 		}
 	}
+	// 1. 优先从媒体服务器实时查询 / mediaserveritem 快照 / 近期整理历史恢复已完成集数
+	_, _ = s.deps.SubscribeChain.ApplyLibraryPresenceToSub(r.Context(), sub)
+
+	// 2. 补充从 transferhistory 中所有已成功整理且目标仍有效的历史记录恢复（不限 2h/48h 窗口）
+	if s.deps.DB != nil && sub.TMDBID > 0 {
+		if tfPres, qerr := s.deps.DB.QueryVerifiedTransferPresence(r.Context(), sub.Type, sub.TMDBID); qerr == nil && (tfPres.MovieExists || len(tfPres.SeasonEpisodes) > 0) {
+			_, _ = s.deps.SubscribeChain.ApplyPresenceResultToSub(r.Context(), sub, chain.LibraryPresence{
+				MovieExists:    tfPres.MovieExists,
+				SeasonEpisodes: tfPres.SeasonEpisodes,
+			})
+		}
+	}
+
+	// 3. 兜底对齐 MissingEpisodes 与 LackEpisode（包括仍为 0 集已完成的场景）
 	completedSet := make(map[int]bool, len(sub.CompletedEpisodes))
 	for _, ep := range sub.CompletedEpisodes {
-		completedSet[ep] = true
+		if ep > 0 || sub.Type == domain.MediaTypeMovie {
+			completedSet[ep] = true
+		}
 	}
 	sub.MissingEpisodes = rebuildSubscribeMissingMap(sub, completedSet)
-	if sub.TotalEpisode > 0 {
+	if sub.Type == domain.MediaTypeMovie {
+		if len(completedSet) > 0 {
+			sub.LackEpisode = 0
+		} else {
+			sub.LackEpisode = 1
+		}
+	} else if sub.TotalEpisode > 0 {
 		start := sub.StartEpisode
 		if start <= 0 {
 			start = 1
@@ -2768,6 +2790,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 			"sub_id", id,
 			"name", sub.Name,
 			"season", sub.Season,
+			"completed_count", len(sub.CompletedEpisodes),
 			"total_episode", sub.TotalEpisode,
 			"lack_episode", sub.LackEpisode,
 			"actor", actorFromContext(r.Context()),
