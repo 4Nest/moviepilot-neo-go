@@ -25,13 +25,25 @@ type aggregatedTransferBatch struct {
 	Key            string
 	FirstAt        time.Time
 	TMDBID         int
+	IMDBID         string
+	DoubanID       string
+	BangumiID      int
 	Title          string
+	OriginalTitle  string
+	Overview       string
 	Year           string
 	Category       string
 	MediaType      domain.MediaType
 	Season         int
 	VoteAverage    float64
 	ResourceTerm   string
+	ReleaseGroup   string
+	ResourceType   string
+	VideoFormat    string
+	VideoCodec     string
+	VideoBit       string
+	AudioCodec     string
+	TorrentTitle   string
 	Image          string
 	FirstRelPath   domain.MediaRelPath
 	DownloadHashes map[string]struct{}
@@ -146,13 +158,25 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 			Key:            key,
 			FirstAt:        now,
 			TMDBID:         p.TMDBID,
+			IMDBID:         strings.TrimSpace(p.IMDBID),
+			DoubanID:       strings.TrimSpace(p.DoubanID),
+			BangumiID:      p.BangumiID,
 			Title:          strings.TrimSpace(p.Title),
+			OriginalTitle:  strings.TrimSpace(p.OriginalTitle),
+			Overview:       strings.TrimSpace(p.Overview),
 			Year:           strings.TrimSpace(p.Year),
 			Category:       strings.TrimSpace(p.Category),
 			MediaType:      p.MediaType,
 			Season:         p.Season,
 			VoteAverage:    p.VoteAverage,
 			ResourceTerm:   strings.TrimSpace(p.ResourceTerm),
+			ReleaseGroup:   strings.TrimSpace(p.ReleaseGroup),
+			ResourceType:   strings.TrimSpace(p.ResourceType),
+			VideoFormat:    strings.TrimSpace(p.VideoFormat),
+			VideoCodec:     strings.TrimSpace(p.VideoCodec),
+			VideoBit:       strings.TrimSpace(p.VideoBit),
+			AudioCodec:     strings.TrimSpace(p.AudioCodec),
+			TorrentTitle:   strings.TrimSpace(p.TorrentTitle),
 			Image:          strings.TrimSpace(p.Image),
 			FirstRelPath:   p.MediaRelPath,
 			DownloadHashes: make(map[string]struct{}),
@@ -160,8 +184,26 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 		}
 		a.batches[key] = b
 	}
+	if b.TMDBID <= 0 && p.TMDBID > 0 {
+		b.TMDBID = p.TMDBID
+	}
+	if b.IMDBID == "" && strings.TrimSpace(p.IMDBID) != "" {
+		b.IMDBID = strings.TrimSpace(p.IMDBID)
+	}
+	if b.DoubanID == "" && strings.TrimSpace(p.DoubanID) != "" {
+		b.DoubanID = strings.TrimSpace(p.DoubanID)
+	}
+	if b.BangumiID <= 0 && p.BangumiID > 0 {
+		b.BangumiID = p.BangumiID
+	}
 	if b.Title == "" && strings.TrimSpace(p.Title) != "" {
 		b.Title = strings.TrimSpace(p.Title)
+	}
+	if b.OriginalTitle == "" && strings.TrimSpace(p.OriginalTitle) != "" {
+		b.OriginalTitle = strings.TrimSpace(p.OriginalTitle)
+	}
+	if b.Overview == "" && strings.TrimSpace(p.Overview) != "" {
+		b.Overview = strings.TrimSpace(p.Overview)
 	}
 	if b.Year == "" && strings.TrimSpace(p.Year) != "" {
 		b.Year = strings.TrimSpace(p.Year)
@@ -171,6 +213,27 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 	}
 	if b.ResourceTerm == "" && strings.TrimSpace(p.ResourceTerm) != "" {
 		b.ResourceTerm = strings.TrimSpace(p.ResourceTerm)
+	}
+	if b.ReleaseGroup == "" && strings.TrimSpace(p.ReleaseGroup) != "" {
+		b.ReleaseGroup = strings.TrimSpace(p.ReleaseGroup)
+	}
+	if b.ResourceType == "" && strings.TrimSpace(p.ResourceType) != "" {
+		b.ResourceType = strings.TrimSpace(p.ResourceType)
+	}
+	if b.VideoFormat == "" && strings.TrimSpace(p.VideoFormat) != "" {
+		b.VideoFormat = strings.TrimSpace(p.VideoFormat)
+	}
+	if b.VideoCodec == "" && strings.TrimSpace(p.VideoCodec) != "" {
+		b.VideoCodec = strings.TrimSpace(p.VideoCodec)
+	}
+	if b.VideoBit == "" && strings.TrimSpace(p.VideoBit) != "" {
+		b.VideoBit = strings.TrimSpace(p.VideoBit)
+	}
+	if b.AudioCodec == "" && strings.TrimSpace(p.AudioCodec) != "" {
+		b.AudioCodec = strings.TrimSpace(p.AudioCodec)
+	}
+	if b.TorrentTitle == "" && strings.TrimSpace(p.TorrentTitle) != "" {
+		b.TorrentTitle = strings.TrimSpace(p.TorrentTitle)
 	}
 	if b.Image == "" && strings.TrimSpace(p.Image) != "" {
 		b.Image = strings.TrimSpace(p.Image)

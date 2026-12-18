@@ -2882,6 +2882,83 @@ func formatCompactSeasonEpisode(season int, episodes []int) string {
 	return sb.String()
 }
 
+func buildTMDBWebURL(mtype domain.MediaType, tmdbID int, seasonHint ...int) string {
+	if tmdbID <= 0 {
+		return ""
+	}
+	norm := domain.NormalizeMediaType(string(mtype))
+	kind := "movie"
+	if norm == domain.MediaTypeTV {
+		kind = "tv"
+	} else if norm != domain.MediaTypeMovie {
+		for _, s := range seasonHint {
+			if s > 0 {
+				kind = "tv"
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("https://www.themoviedb.org/%s/%d", kind, tmdbID)
+}
+
+func buildSubscribeNotifyContext(sub *chain.SubscribeRecord, titleYear, seasonFmt, category, img, tmdbURL string) map[string]any {
+	var voteArg any = ""
+	if sub.Vote > 0 {
+		voteArg = sub.Vote
+	}
+	mtype := string(sub.Type)
+	if norm := domain.NormalizeMediaType(mtype); norm != domain.MediaTypeUnknown {
+		mtype = string(norm)
+	}
+	releaseGroup := strings.TrimSpace(sub.ReleaseGroup)
+	ctxMap := map[string]any{
+		"title":          sub.Name,
+		"name":           sub.Name,
+		"year":           sub.Year,
+		"title_year":     titleYear,
+		"season":         sub.Season,
+		"season_fmt":     seasonFmt,
+		"type":           mtype,
+		"category":       category,
+		"vote_average":   voteArg,
+		"username":       sub.Username,
+		"overview":       sub.Description,
+		"poster":         sub.Poster,
+		"backdrop":       sub.Backdrop,
+		"image":          img,
+		"total_episodes": sub.TotalEpisode,
+		"lack_episode":   sub.LackEpisode,
+		"releaseGroup":   releaseGroup,
+		"resource_team":  releaseGroup,
+		"release_group":  releaseGroup,
+		"current_time":   time.Now().Format("2006-01-02 15:04:05"),
+	}
+	if sub.TMDBID > 0 {
+		ctxMap["tmdbid"] = sub.TMDBID
+		ctxMap["tmdb_id"] = sub.TMDBID
+	}
+	if tmdbURL != "" {
+		ctxMap["tmdb_url"] = tmdbURL
+		ctxMap["link"] = tmdbURL
+		ctxMap["page_url"] = tmdbURL
+	}
+	if imdbID := strings.TrimSpace(sub.IMDBID); imdbID != "" {
+		ctxMap["imdbid"] = imdbID
+	}
+	if doubanID := strings.TrimSpace(sub.DoubanID); doubanID != "" {
+		ctxMap["doubanid"] = doubanID
+		if tmdbURL == "" {
+			doubanURL := "https://movie.douban.com/subject/" + doubanID + "/"
+			ctxMap["link"] = doubanURL
+			ctxMap["page_url"] = doubanURL
+		}
+	}
+	if sub.BangumiID > 0 {
+		ctxMap["bangumiid"] = sub.BangumiID
+	}
+	return ctxMap
+}
+
 func resolveNotifyCategory(
 	ctx context.Context,
 	mediaChain *chain.MediaChain,
@@ -3000,33 +3077,79 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				lines = append(lines, "入库路径："+batch.FirstRelPath.String())
 			}
 			img := strings.TrimSpace(batch.Image)
+			tmdbURL := buildTMDBWebURL(batch.MediaType, batch.TMDBID, batch.Season, len(eps))
+			seasonFmt := ""
+			if (domain.NormalizeMediaType(string(batch.MediaType)) == domain.MediaTypeTV || batch.Season > 0) && batch.Season > 0 {
+				seasonFmt = fmt.Sprintf("S%02d", batch.Season)
+			}
 			msg := domain.NotificationMessage{
 				MType: "整理入库",
 				Title: fallbackTitle,
 				Text:  strings.Join(lines, "\n"),
 				Image: img,
+				Link:  tmdbURL,
 			}
 			var voteArg any = ""
 			if batch.VoteAverage > 0 {
 				voteArg = batch.VoteAverage
 			}
+			mtype := string(batch.MediaType)
+			if norm := domain.NormalizeMediaType(mtype); norm != domain.MediaTypeUnknown {
+				mtype = string(norm)
+			}
+			releaseGroup := strings.TrimSpace(batch.ReleaseGroup)
 			tplVars := map[string]any{
 				"title":          name,
+				"name":           name,
+				"original_title": batch.OriginalTitle,
+				"en_title":       batch.OriginalTitle,
+				"en_name":        batch.OriginalTitle,
 				"year":           year,
 				"title_year":     titleYear,
 				"season":         batch.Season,
+				"season_fmt":     seasonFmt,
+				"episode":        chain.FormatEpisodesRange(eps),
 				"season_episode": seCompact,
-				"type":           string(batch.MediaType),
+				"type":           mtype,
 				"category":       category,
 				"vote_average":   voteArg,
+				"overview":       batch.Overview,
 				"resource_term":  resTerm,
+				"releaseGroup":   releaseGroup,
+				"resource_team":  releaseGroup,
+				"release_group":  releaseGroup,
+				"team":           releaseGroup,
+				"resourceType":   batch.ResourceType,
+				"videoFormat":    batch.VideoFormat,
+				"videoCodec":     batch.VideoCodec,
+				"videoBit":       batch.VideoBit,
+				"audioCodec":     batch.AudioCodec,
+				"torrent_title":  batch.TorrentTitle,
 				"file_count":     fileCount,
+				"size":           totalSizeText,
 				"total_size":     totalSizeText,
 				"poster":         img,
 				"backdrop":       img,
 				"image":          img,
 				"err_msg":        "",
 				"current_time":   time.Now().Format("2006-01-02 15:04:05"),
+			}
+			if batch.TMDBID > 0 {
+				tplVars["tmdbid"] = batch.TMDBID
+				tplVars["tmdb_id"] = batch.TMDBID
+			}
+			if tmdbURL != "" {
+				tplVars["tmdb_url"] = tmdbURL
+				tplVars["link"] = tmdbURL
+			}
+			if batch.IMDBID != "" {
+				tplVars["imdbid"] = batch.IMDBID
+			}
+			if batch.DoubanID != "" {
+				tplVars["doubanid"] = batch.DoubanID
+			}
+			if batch.BangumiID > 0 {
+				tplVars["bangumiid"] = batch.BangumiID
 			}
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeOrganizeSuccess, tplVars, &msg)
 			enqueue(msg)
@@ -3064,28 +3187,20 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if img == "" {
 				img = strings.TrimSpace(sub.Poster)
 			}
+			tmdbURL := buildTMDBWebURL(sub.Type, sub.TMDBID, sub.Season)
+			msgLink := tmdbURL
+			if msgLink == "" && strings.TrimSpace(sub.DoubanID) != "" {
+				msgLink = "https://movie.douban.com/subject/" + strings.TrimSpace(sub.DoubanID) + "/"
+			}
 			msg := domain.NotificationMessage{
 				MType:    "订阅",
 				Title:    fallbackTitle,
 				Text:     strings.Join(lines, "\n"),
 				Image:    img,
+				Link:     msgLink,
 				Username: sub.Username,
 			}
-			tplVars := map[string]any{
-				"title":        sub.Name,
-				"year":         sub.Year,
-				"title_year":   titleYear,
-				"season":       sub.Season,
-				"season_fmt":   seasonFmt,
-				"type":         string(sub.Type),
-				"category":     category,
-				"vote_average": sub.Vote,
-				"username":     sub.Username,
-				"overview":     sub.Description,
-				"poster":       sub.Poster,
-				"backdrop":     sub.Backdrop,
-				"current_time": time.Now().Format("2006-01-02 15:04:05"),
-			}
+			tplVars := buildSubscribeNotifyContext(sub, titleYear, seasonFmt, category, img, tmdbURL)
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeAdded, tplVars, &msg)
 			enqueue(msg)
 		}),
@@ -3099,6 +3214,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
 				seasonFmt = fmt.Sprintf("S%02d", sub.Season)
 			}
+			category := resolveNotifyCategory(ctx, mediaChain, catMatcher, sub.MediaCategory, sub.Type, sub.TMDBID)
 			fallbackTitle := fmt.Sprintf("✅ 订阅完成：%s", titleYear)
 			var lines []string
 			lines = append(lines, fmt.Sprintf("类型：%s", sub.Type))
@@ -3114,29 +3230,21 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if img == "" {
 				img = strings.TrimSpace(sub.Poster)
 			}
+			tmdbURL := buildTMDBWebURL(sub.Type, sub.TMDBID, sub.Season)
+			msgLink := tmdbURL
+			if msgLink == "" && strings.TrimSpace(sub.DoubanID) != "" {
+				msgLink = "https://movie.douban.com/subject/" + strings.TrimSpace(sub.DoubanID) + "/"
+			}
 			msg := domain.NotificationMessage{
 				MType:    "订阅",
 				Title:    fallbackTitle,
 				Text:     strings.Join(lines, "\n"),
 				Image:    img,
+				Link:     msgLink,
 				Username: sub.Username,
 			}
-			tplVars := map[string]any{
-				"title":        sub.Name,
-				"year":         sub.Year,
-				"title_year":   titleYear,
-				"season":       sub.Season,
-				"season_fmt":   seasonFmt,
-				"type":         string(sub.Type),
-				"category":     sub.MediaCategory,
-				"vote_average": sub.Vote,
-				"username":     sub.Username,
-				"overview":     sub.Description,
-				"msgstr":       "订阅",
-				"poster":       sub.Poster,
-				"backdrop":     sub.Backdrop,
-				"current_time": time.Now().Format("2006-01-02 15:04:05"),
-			}
+			tplVars := buildSubscribeNotifyContext(sub, titleYear, seasonFmt, category, img, tmdbURL)
+			tplVars["msgstr"] = "订阅"
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeComplete, tplVars, &msg)
 			enqueue(msg)
 		}),
