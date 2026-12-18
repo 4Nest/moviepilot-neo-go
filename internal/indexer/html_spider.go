@@ -1105,23 +1105,28 @@ func isHitAndRunBadgeNode(n *html.Node) bool {
 	return false
 }
 
-// detectSemanticHitAndRun 兜底检测种子行内是否存在 H&R 徽章（彩虹岛 h3/h5 圆圈徽章及常见 H&R 图标/标签）。
+// detectSemanticHitAndRun 兜底检测种子行内是否存在 H&R 徽章（彩虹岛 h3/h5 圆圈徽章及常见 H&R 图标/标签），
+// 遍历时自动跳过 <style>/<script>/<noscript>/<template> 非内容子树。
 func detectSemanticHitAndRun(row *html.Node) bool {
 	if row == nil {
 		return false
 	}
-	found := false
-	walkElementsUntil(row, func(n *html.Node) bool {
-		if n == row {
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n == nil || (n != row && isIgnoredNonContentElement(n)) {
 			return false
 		}
-		if isHitAndRunBadgeNode(n) {
-			found = true
+		if n != row && n.Type == html.ElementNode && isHitAndRunBadgeNode(n) {
 			return true
 		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
 		return false
-	})
-	return found
+	}
+	return walk(row)
 }
 
 // isAtomicTagNode 判断元素是否为原子种子标签节点（如 span.tag / a.tag / div.tag），
@@ -1383,7 +1388,7 @@ func nodeTextWithBRSpace(n *html.Node) string {
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
-		if cur == nil {
+		if cur == nil || (cur != n && isIgnoredNonContentElement(cur)) {
 			return
 		}
 		if cur.Type == html.TextNode {
@@ -1417,7 +1422,59 @@ func extractSemanticCategory(row *html.Node) string {
 	return ""
 }
 
-// detectSemanticVolumeFactor 针对现代 NexusPHP（如春天 torrent-pro-*）与 U2（span.halfdown/free/twoupfree 等）提供单遍精准促销因子兜底识别。
+// isIgnoredNonContentElement 判断节点是否为 <style>/<script>/<noscript>/<template> 等非可见/非内容元素，
+// 遍历 DOM 提取文本或扫描属性时应直接跳过其整棵子树，避免样式表或脚本片段污染解析结果。
+func isIgnoredNonContentElement(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	return strings.EqualFold(n.Data, "style") ||
+		strings.EqualFold(n.Data, "script") ||
+		strings.EqualFold(n.Data, "noscript") ||
+		strings.EqualFold(n.Data, "template")
+}
+
+// detectPromotionTagFactor 按空白分词精确匹配现代卡片布局中的通用 promotion-tag-* 促销徽章类。
+func detectPromotionTagFactor(clsRaw string) (dl, ul float64, ok bool) {
+	if !containsFoldASCII(clsRaw, "promotion-tag-") {
+		return 1.0, 1.0, false
+	}
+	var has2xFree, hasFree, has2x50, has50, has30, has2x bool
+	for _, tok := range strings.Fields(strings.ToLower(clsRaw)) {
+		switch tok {
+		case "promotion-tag-2xfree", "promotion-tag-twoupfree":
+			has2xFree = true
+		case "promotion-tag-free":
+			hasFree = true
+		case "promotion-tag-2x50", "promotion-tag-2x50pctdown", "promotion-tag-twouphalfdown":
+			has2x50 = true
+		case "promotion-tag-50", "promotion-tag-50pctdown", "promotion-tag-halfdown":
+			has50 = true
+		case "promotion-tag-30", "promotion-tag-30pctdown", "promotion-tag-thirtypercent":
+			has30 = true
+		case "promotion-tag-2x", "promotion-tag-2xup", "promotion-tag-twoup":
+			has2x = true
+		}
+	}
+	switch {
+	case has2xFree:
+		return 0.0, 2.0, true
+	case hasFree:
+		return 0.0, 1.0, true
+	case has2x50:
+		return 0.5, 2.0, true
+	case has50:
+		return 0.5, 1.0, true
+	case has30:
+		return 0.3, 1.0, true
+	case has2x:
+		return 1.0, 2.0, true
+	default:
+		return 1.0, 1.0, false
+	}
+}
+
+// detectSemanticVolumeFactor 针对现代 NexusPHP（如春天 torrent-pro-*）、通用 promotion-tag-* 徽章与 U2（span.halfdown/free/twoupfree 等）提供单遍精准促销因子兜底识别。
 func detectSemanticVolumeFactor(row *html.Node) (dl, ul float64, ok bool) {
 	if row == nil {
 		return 1.0, 1.0, false
@@ -1428,7 +1485,7 @@ func detectSemanticVolumeFactor(row *html.Node) (dl, ul float64, ok bool) {
 	)
 	var walk func(n *html.Node, inTorrentName bool) bool
 	walk = func(n *html.Node, inTorrentName bool) bool {
-		if n == nil {
+		if n == nil || (n != row && isIgnoredNonContentElement(n)) {
 			return false
 		}
 		nextInTN := inTorrentName
@@ -1462,6 +1519,11 @@ func detectSemanticVolumeFactor(row *html.Node) (dl, ul float64, ok bool) {
 						dl, ul, ok = 1.0, 2.0, true
 						return true
 					}
+				}
+				// 2. 现代卡片布局通用 promotion-tag-* 语义促销徽章
+				if pDL, pUL, pOK := detectPromotionTagFactor(clsRaw); pOK {
+					dl, ul, ok = pDL, pUL, true
+					return true
 				}
 				// 2. U2 动漫花园等在 table.torrentname 内使用 <span class="free|twoupfree|halfdown|thirtypercent|twoup|twouphalfdown">
 				if !u2Found && inTorrentName && strings.EqualFold(n.Data, "span") {
@@ -2345,6 +2407,9 @@ func nodeText(n *html.Node) string {
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
+		if cur == nil || (cur != n && isIgnoredNonContentElement(cur)) {
+			return
+		}
 		if cur.Type == html.TextNode {
 			b.WriteString(cur.Data)
 		} else if cur.Type == html.ElementNode && strings.EqualFold(cur.Data, "br") {
@@ -2371,7 +2436,7 @@ func nodeTextExcluding(root *html.Node, removeSel string) string {
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
-		if cur == nil {
+		if cur == nil || (cur != root && isIgnoredNonContentElement(cur)) {
 			return
 		}
 		if cur != root && cur.Type == html.ElementNode && matchCompiledSelectorGroup(cur, root, groups) {
@@ -2640,7 +2705,7 @@ func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, 
 	var intCandidates []int
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
-		if cur == anchor {
+		if cur == nil || cur == anchor || (cur != row && isIgnoredNonContentElement(cur)) {
 			return
 		}
 		if cur.Type == html.ElementNode {
@@ -2684,11 +2749,15 @@ func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, 
 	return sizeBytes, seeders, peers, grabs, pubDate
 }
 
-// detectFallbackPromoFactors 单遍 DOM 扫描属性与文本识别促销因子，消除 html.Render 整行重序列化与 strings.ToLower 分配。
+// detectFallbackPromoFactors 优先识别语义促销徽章，再单遍 DOM 扫描可见属性与文本识别促销因子；
+// 遍历时自动跳过 <style>/<script>/<noscript>/<template> 非内容子树，避免内嵌样式表或脚本定义误触发促销标记。
 func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
 	dlFactor, ulFactor = 1.0, 1.0
 	if row == nil {
 		return dlFactor, ulFactor
+	}
+	if dl, ul, ok := detectSemanticVolumeFactor(row); ok {
+		return dl, ul
 	}
 	var hasFree2Up, hasFree, has50, has30, has2Up bool
 	checkVal := func(val string, isText bool) {
@@ -2717,7 +2786,7 @@ func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
 	}
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
-		if n == nil {
+		if n == nil || (n != row && isIgnoredNonContentElement(n)) {
 			return
 		}
 		if n.Type == html.ElementNode {
