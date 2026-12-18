@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -385,4 +386,153 @@ func TestIssue88_ExplicitRejectionAndUnwrittenFailurePreserveFallbackAndRetry(t 
 			t.Fatalf("请求未写出时的普通网络错误应保留可重试语义")
 		}
 	})
+}
+
+// TestIssue88_UnwrapSanitizedNetErrRedactsNestedAndEscapedTokens 验证 unwrapSanitizedNetErr：
+// 1. 循环展开多层嵌套 *url.Error；
+// 2. ue.Err == nil 时返回泛化 "transport error"；
+// 3. 对 raw token、PathEscape token 与 QueryEscape token 均 100% 脱敏。
+func TestIssue88_UnwrapSanitizedNetErrRedactsNestedAndEscapedTokens(t *testing.T) {
+	const token = "123456:ABC+DEF/GHI=TEST"
+	escapedPath := url.PathEscape(token)
+	escapedQuery := url.QueryEscape(token)
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "nil_inner_url_error",
+			err:  &url.Error{Op: "Post", URL: "https://example.com/bot" + token + "/sendRichMessage", Err: nil},
+			want: "transport error",
+		},
+		{
+			name: "nested_url_error_with_raw_and_escaped_tokens",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://example.com/bot" + token + "/sendRichMessage",
+				Err: &url.Error{
+					Op:  "Dial",
+					URL: "https://example.com/bot" + escapedPath + "?t=" + escapedQuery,
+					Err: errors.New("connect failed raw=" + token + " path=" + escapedPath + " query=" + escapedQuery),
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := unwrapSanitizedNetErr(tc.err, token)
+			if got == nil {
+				t.Fatalf("期望返回非 nil 错误")
+			}
+			msg := got.Error()
+			if tc.want != "" && msg != tc.want {
+				t.Fatalf("期望 %q，实际 %q", tc.want, msg)
+			}
+			for _, secret := range []string{token, escapedPath, escapedQuery} {
+				if strings.Contains(msg, secret) {
+					t.Fatalf("脱敏后仍泄露敏感片段 %q: %s", secret, msg)
+				}
+			}
+		})
+	}
+}
+
+// TestIssue88_MediaStripOnlyOnExplicitClientRejection 验证 sendRichSegments 降级层 (b)：
+// 带图 Rich Message 遇到 HTTP 502/503（网关错误）或未写出拨号失败时，绝不触发媒体剥离重试。
+func TestIssue88_MediaStripOnlyOnExplicitClientRejection(t *testing.T) {
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(samplePNGBytes)
+	}))
+	defer imgSrv.Close()
+
+	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var richCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/sendRichMessage") {
+					richCalls.Add(1)
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte(`{"ok":false,"description":"upstream gateway error"}`))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			tg := NewTelegramClient(TelegramConfig{
+				BotToken:           "123456:TEST_TOKEN",
+				DefaultChatID:      "10001",
+				APIBaseURL:         srv.URL,
+				RichMessageEnabled: true,
+				AllowPrivateCover:  true,
+				HTTPClient:         srv.Client(),
+			})
+
+			msg := domain.NotificationMessage{
+				Title:    "网关错误不剥离媒体",
+				Text:     "正文",
+				Image:    imgSrv.URL + "/poster.png",
+				RichHTML: `<p>正文</p><img src="` + imgSrv.URL + `/poster.png"/>`,
+			}
+			prepared := BuildRichMessageContent(msg, true, nil, true)
+			_, _, _, err := tg.sendRichSegments(context.Background(), "10001", prepared, nil, samplePNGBytes, "cover.png", "image/png")
+			if err == nil {
+				t.Fatalf("HTTP %d 必须返回错误", code)
+			}
+			if got := richCalls.Load(); got != 1 {
+				t.Fatalf("HTTP %d 非明确客户端拒绝，绝不能剥离媒体重试，期望 sendRichMessage=1 次，实际=%d", code, got)
+			}
+		})
+	}
+
+	t.Run("unwritten_dial_failure_does_not_strip_media", func(t *testing.T) {
+		var attempts atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("分配临时端口失败: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		baseTransport := &http.Transport{}
+		countingClient := &http.Client{
+			Timeout: 2 * time.Second,
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return baseTransport.RoundTrip(req)
+			}),
+		}
+
+		tg := NewTelegramClient(TelegramConfig{
+			BotToken:           "123456:TEST_TOKEN",
+			DefaultChatID:      "10001",
+			APIBaseURL:         "http://" + closedAddr,
+			RichMessageEnabled: true,
+			HTTPClient:         countingClient,
+		})
+
+		msg := domain.NotificationMessage{
+			Title:    "未写出拨号失败不剥离媒体",
+			Text:     "正文",
+			RichHTML: `<p>正文</p><img src="tg://photo?id=cover"/>`,
+		}
+		prepared := BuildRichMessageContent(msg, true, nil, true)
+		_, _, _, sendErr := tg.sendRichSegments(context.Background(), "10001", prepared, nil, samplePNGBytes, "cover.png", "image/png")
+		if sendErr == nil {
+			t.Fatalf("未写出拨号失败必须返回错误")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("未写出拨号失败绝不能剥离媒体重试，期望请求=1 次，实际=%d", got)
+		}
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

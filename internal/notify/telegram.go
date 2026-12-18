@@ -386,14 +386,32 @@ func unwrapSanitizedNetErr(err error, botToken string) error {
 	if err == nil {
 		return nil
 	}
-	var ue *url.Error
-	if errors.As(err, &ue) && ue.Err != nil {
+	for {
+		var ue *url.Error
+		if !errors.As(err, &ue) {
+			break
+		}
+		if ue.Err == nil {
+			return errors.New("transport error")
+		}
 		err = ue.Err
 	}
+	if botToken == "" {
+		return err
+	}
 	msg := err.Error()
-	if botToken != "" && strings.Contains(msg, botToken) {
-		msg = strings.ReplaceAll(msg, botToken, "***REDACTED***")
-		return errors.New(msg)
+	sanitized := msg
+	for _, secret := range []string{
+		botToken,
+		url.PathEscape(botToken),
+		url.QueryEscape(botToken),
+	} {
+		if secret != "" {
+			sanitized = strings.ReplaceAll(sanitized, secret, "***REDACTED***")
+		}
+	}
+	if sanitized != msg {
+		return errors.New(sanitized)
 	}
 	return err
 }
@@ -669,6 +687,17 @@ func isLegacyHTMLRejectedErr(err error) bool {
 	return false
 }
 
+func isExplicitTelegramClientRejection(err error) bool {
+	var se *HTTPStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.StatusCode >= 400 &&
+		se.StatusCode < 500 &&
+		se.StatusCode != http.StatusTooManyRequests &&
+		se.StatusCode != http.StatusNotFound
+}
+
 func isExtendedButtonRejectedErr(err error) bool {
 	var se *HTTPStatusError
 	if errors.As(err, &se) && se.StatusCode == http.StatusBadRequest {
@@ -921,8 +950,8 @@ func (t *TelegramClient) sendRichSegments(
 				continue
 			}
 
-			// 降级层 (b)：含图片或 media 附件被拒 -> 剥离图片标签与 media 附件重试纯 Rich
-			if !strippedMedia && (useMultipart || HasRichMediaContent(segContent, prepared.IsMarkdown)) {
+			// 降级层 (b)：仅在 Telegram 明确客户端拒绝（非 404/429 的 4xx）时，剥离图片标签与 media 附件重试纯 Rich
+			if !strippedMedia && isExplicitTelegramClientRejection(err) && (useMultipart || HasRichMediaContent(segContent, prepared.IsMarkdown)) {
 				strippedMedia = true
 				if prepared.IsMarkdown {
 					segContent = StripRichMediaMarkdown(segContent)
