@@ -7247,30 +7247,41 @@ func normalizeManualStorageSlug(raw string) string {
 }
 
 // loadTransferHistoryDestSnapshot 联合 transferhistory、strm_record 与 cloud_file_cache 查出旧记录的完整目标快照。
+// 严格通过路径/文件一致性校验关联 strm_record，防止历史 ID 复用导致删除/重新整理误触其他作品的云端或 STRM 文件。
 func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int64) (*transferHistoryDestSnapshot, error) {
 	if s.deps.DB == nil || logID <= 0 {
 		return nil, sql.ErrNoRows
 	}
 	snap := &transferHistoryDestSnapshot{LogID: logID}
+	var statusBool sql.NullBool
 	// PostgreSQL 中 src_fileitem / dest_fileitem 为 json 类型，必须显式 CAST AS TEXT 后再 COALESCE，避免 SQLSTATE 22P02
 	err := s.deps.DB.QueryRow(ctx, `
 		SELECT COALESCE(t.src,''), COALESCE(t.src_storage,'local'), COALESCE(CAST(t.src_fileitem AS TEXT),''),
 		       COALESCE(t.dest,''), COALESCE(t.dest_storage,'local'), COALESCE(CAST(t.dest_fileitem AS TEXT),''),
-		       COALESCE(t.download_hash,''),
-		       COALESCE(s.remote_file_id,''), COALESCE(s.cloud_path,''), COALESCE(s.strm_path,'')
+		       COALESCE(t.download_hash,''), t.status
 		FROM transferhistory t
-		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE t.id = ? LIMIT 1`, logID).Scan(
 		&snap.Src, &snap.SrcStorage, &snap.SrcFileItem,
 		&snap.Dest, &snap.DestStorage, &snap.DestFileItem,
-		&snap.DownloadHash,
-		&snap.RemoteFileID, &snap.CloudPath, &snap.StrmPath,
+		&snap.DownloadHash, &statusBool,
 	)
 	if err != nil {
 		return nil, err
 	}
+	if matched, merr := s.deps.DB.GetMatchedStrmForTransferHistory(ctx, db.TransferHistoryStrmKey{
+		ID:           logID,
+		Status:       statusBool.Valid && statusBool.Bool,
+		Dest:         snap.Dest,
+		DestStorage:  snap.DestStorage,
+		DestFileItem: snap.DestFileItem,
+		Src:          snap.Src,
+	}); merr == nil && matched != nil {
+		snap.RemoteFileID = strings.TrimSpace(matched.RemoteFileID)
+		snap.CloudPath = strings.TrimSpace(matched.CloudPath)
+		snap.StrmPath = strings.TrimSpace(matched.StrmPath)
+	}
 	destStor := normalizeManualStorageSlug(snap.DestStorage)
-	if destStor == "u115" || strings.TrimSpace(snap.CloudPath) != "" {
+	if destStor == "u115" || destStor == "u139" || strings.TrimSpace(snap.CloudPath) != "" {
 		targetCloudPath := strings.TrimSpace(snap.CloudPath)
 		if targetCloudPath == "" {
 			targetCloudPath = strings.TrimSpace(snap.Dest)
@@ -7284,7 +7295,7 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 			var fbFID, fbStrm string
 			if fbErr := s.deps.DB.QueryRow(ctx, `
 				SELECT COALESCE(remote_file_id,''), COALESCE(strm_path,'')
-				FROM strm_record WHERE cloud_path = ? LIMIT 1`, targetCloudPath).Scan(&fbFID, &fbStrm); fbErr == nil {
+				FROM strm_record WHERE cloud_path = ? ORDER BY id DESC LIMIT 1`, targetCloudPath).Scan(&fbFID, &fbStrm); fbErr == nil {
 				if fid == "" {
 					fid = strings.TrimSpace(fbFID)
 				}
@@ -7294,7 +7305,11 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 			}
 		}
 		if fid == "" && targetCloudPath != "" {
-			if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", targetCloudPath); cerr == nil && cached != nil {
+			cacheSlug := destStor
+			if cacheSlug != "u115" && cacheSlug != "u139" {
+				cacheSlug = "u115"
+			}
+			if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, cacheSlug, targetCloudPath); cerr == nil && cached != nil {
 				fid = strings.TrimSpace(cached.RemoteFileID)
 			}
 		}
