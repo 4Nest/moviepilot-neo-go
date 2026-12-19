@@ -16,7 +16,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-// SubscribeUpdatableFields 精确对齐 Python 版 subscribe.update 的 20 个允许修改字段白名单，
+// SubscribeUpdatableFields 精确对齐 Python 版 subscribe_update 的 21 个允许修改字段白名单，
 // 拒绝随意篡改内部状态、归属用户（username）或主键身份字段。
 var SubscribeUpdatableFields = map[string]struct{}{
 	"state":                 {},
@@ -60,6 +60,7 @@ type toolHandler func(ctx context.Context, args map[string]any, principal *Princ
 
 type registeredTool struct {
 	name          string
+	aliases       []string
 	description   string
 	inputSchema   map[string]any
 	annotations   ToolAnnotations
@@ -70,9 +71,10 @@ type registeredTool struct {
 
 func (s *Server) registerAllTools() {
 	tools := []*registeredTool{
-		// 1. media.search
+		// 1. media_search
 		{
-			name:        "media.search",
+			name:        "media_search",
+			aliases:     []string{"media.search"},
 			description: "按标题搜索电影、电视剧等媒体信息，返回候选列表（含 TMDB/豆瓣/Bangumi ID 与初步解析的 content_variant）",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -87,9 +89,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolMediaSearch,
 		},
-		// 2. media.recognize
+		// 2. media_recognize
 		{
-			name:        "media.recognize",
+			name:        "media_recognize",
+			aliases:     []string{"media.recognize"},
 			description: "识别种子名、副标题或文件路径，返回完整解析元数据（季集、分卷、content_variant、编码、制作组）与匹配媒体信息",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -105,9 +108,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolMediaRecognize,
 		},
-		// 3. media.exists
+		// 3. media_exists
 		{
-			name:        "media.exists",
+			name:        "media_exists",
+			aliases:     []string{"media.exists"},
 			description: "检查指定电影或剧集（及特定季）是否已入库 Emby/Jellyfin/Plex 媒体服务器并返回已存在集数",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -124,9 +128,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolMediaExists,
 		},
-		// 4. torrent.search
+		// 4. torrent_search
 		{
-			name:        "torrent.search",
+			name:        "torrent_search",
+			aliases:     []string{"torrent.search"},
 			description: "在已配置的索引站点中搜索种子资源，返回体积、做种、促销、下载链接与 content_variant 变体标签",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -147,9 +152,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolTorrentSearch,
 		},
-		// 5. subscribe.list
+		// 5. subscribe_list
 		{
-			name:        "subscribe.list",
+			name:        "subscribe_list",
+			aliases:     []string{"subscribe.list"},
 			description: "查询订阅列表，支持按状态/类型/关键词筛选与 compact 精简投影",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -166,10 +172,11 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolSubscribeList,
 		},
-		// 6. subscribe.add
+		// 6. subscribe_add
 		{
-			name:        "subscribe.add",
-			description: "添加订阅。可先用 media.search 获取 tmdbid 等身份信息；支持综艺衍生开关 include_variants 与白名单 include_variant_types",
+			name:        "subscribe_add",
+			aliases:     []string{"subscribe.add"},
+			description: "添加订阅。可先用 media_search 获取 tmdbid 等身份信息；支持综艺衍生开关 include_variants 与白名单 include_variant_types",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -212,14 +219,15 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeSubscribe,
 			handler:       s.toolSubscribeAdd,
 		},
-		// 7. subscribe.update
+		// 7. subscribe_update
 		{
-			name:        "subscribe.update",
+			name:        "subscribe_update",
+			aliases:     []string{"subscribe.update"},
 			description: "按订阅 ID 修改订阅配置（暂停/恢复、衍生开关与白名单、洗版、清晰度、包含/排除正则、规则组等）",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id":                    map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe.list 获取"},
+					"id":                    map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe_list 获取"},
 					"state":                 map[string]any{"type": "string", "enum": []string{"R", "P", "S", "N", "H"}, "description": "订阅状态：R 运行 / P 暂停 / S 完成 / N 新建 / H 待定"},
 					"include_variants":      map[string]any{"type": "boolean", "description": "是否包含衍生内容"},
 					"include_variant_types": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "衍生类型白名单"},
@@ -249,9 +257,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeSubscribe,
 			handler:       s.toolSubscribeUpdate,
 		},
-		// 8. subscribe.search
+		// 8. subscribe_search
 		{
-			name:        "subscribe.search",
+			name:        "subscribe_search",
+			aliases:     []string{"subscribe.search"},
 			description: "立即在后台触发指定订阅或全部运行中订阅执行站点搜索补全",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -265,14 +274,15 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeSubscribe,
 			handler:       s.toolSubscribeSearch,
 		},
-		// 9. subscribe.delete
+		// 9. subscribe_delete
 		{
-			name:        "subscribe.delete",
+			name:        "subscribe_delete",
+			aliases:     []string{"subscribe.delete"},
 			description: "按订阅 ID 删除订阅（不可逆）",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id": map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe.list 获取"},
+					"id": map[string]any{"type": "integer", "description": "订阅 ID，可通过 subscribe_list 获取"},
 				},
 				"required": []string{"id"},
 			},
@@ -281,9 +291,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeSubscribe,
 			handler:       s.toolSubscribeDelete,
 		},
-		// 10. download.list
+		// 10. download_list
 		{
-			name:        "download.list",
+			name:        "download_list",
+			aliases:     []string{"download.list"},
 			description: "查询正在下载的任务列表",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -296,14 +307,15 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolDownloadList,
 		},
-		// 11. download.control
+		// 11. download_control
 		{
-			name:        "download.control",
+			name:        "download_control",
+			aliases:     []string{"download.control"},
 			description: "控制下载任务：开始（start）、停止（stop）或删除（delete）",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"hash":   map[string]any{"type": "string", "description": "下载任务 hash，可通过 download.list 获取"},
+					"hash":   map[string]any{"type": "string", "description": "下载任务 hash，可通过 download_list 获取"},
 					"action": map[string]any{"type": "string", "enum": []string{"start", "stop", "delete"}, "description": "操作类型"},
 					"name":   map[string]any{"type": "string", "description": "指定下载器名称，省略时操作默认下载器"},
 				},
@@ -314,21 +326,22 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeDownload,
 			handler:       s.toolDownloadControl,
 		},
-		// 12. download.add
+		// 12. download_add
 		{
-			name:        "download.add",
-			description: "手动添加种子或磁力链接下载，自动识别媒体信息并分配下载目录",
+			name:        "download_add",
+			aliases:     []string{"download.add"},
+			description: "手动添加种子或磁力链接到 BT/PT 下载器，自动按站点认证与代理预拉 .torrent、分配下载目录并记录下载历史（115 离线请使用 cloud_offline_submit）",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"enclosure":          map[string]any{"type": "string", "description": "磁力链接或 .torrent HTTP(S) URL"},
 					"torrent_content":    map[string]any{"type": "string", "description": "Base64 编码的 .torrent 文件内容"},
-					"site":               map[string]any{"type": "integer", "description": "可选来源站点 ID"},
+					"site":               map[string]any{"type": "integer", "description": "可选来源站点 ID（兼容 site_id）"},
 					"site_name":          map[string]any{"type": "string", "description": "可选来源站点名称"},
 					"page_url":           map[string]any{"type": "string", "description": "可选种子详情页 URL"},
 					"title":              map[string]any{"type": "string", "description": "自定义识别标题，省略时自动提取"},
 					"description":        map[string]any{"type": "string", "description": "种子副标题"},
-					"downloader":         map[string]any{"type": "string", "description": "指定下载器名称，省略时使用默认下载器"},
+					"downloader":         map[string]any{"type": "string", "description": "指定下载器名称，省略时按站点绑定与系统默认解析"},
 					"save_path":          map[string]any{"type": "string", "description": "保存目录，省略时按识别结果自动分配"},
 					"tmdbid":             map[string]any{"type": "integer", "description": "TMDB ID"},
 					"media_source":       map[string]any{"type": "string", "enum": []string{"themoviedb", "douban", "bangumi", "anilist"}, "description": "媒体识别来源"},
@@ -341,9 +354,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeDownload,
 			handler:       s.toolDownloadAdd,
 		},
-		// 13. download.history
+		// 13. download_history
 		{
-			name:        "download.history",
+			name:        "download_history",
+			aliases:     []string{"download.history"},
 			description: "分页查询近期下载历史记录",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -357,9 +371,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolDownloadHistory,
 		},
-		// 14. transfer.preview
+		// 14. transfer_preview
 		{
-			name:        "transfer.preview",
+			name:        "transfer_preview",
+			aliases:     []string{"transfer.preview"},
 			description: "按当前重命名格式与分类配置预览整理后的目录、文件名、完整路径与 content_variant（不移动文件）",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -378,9 +393,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolTransferPreview,
 		},
-		// 15. transfer.history
+		// 15. transfer_history
 		{
-			name:        "transfer.history",
+			name:        "transfer_history",
+			aliases:     []string{"transfer.history"},
 			description: "分页查询文件整理历史记录，支持按片名关键词与成功/失败状态（status=false 排查失败原因）过滤",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -396,9 +412,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolTransferHistory,
 		},
-		// 16. transfer.queue
+		// 16. transfer_queue
 		{
-			name:        "transfer.queue",
+			name:        "transfer_queue",
+			aliases:     []string{"transfer.queue"},
 			description: "查询当前正在等待或执行中的文件整理队列",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			annotations:   ToolAnnotations{Title: "查询整理队列", ReadOnlyHint: true, IdempotentHint: true},
@@ -406,9 +423,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolTransferQueue,
 		},
-		// 17. transfer.run
+		// 17. transfer_run
 		{
-			name:        "transfer.run",
+			name:        "transfer_run",
+			aliases:     []string{"transfer.run"},
 			description: "立即在后台触发一次下载器已完成任务的扫描与整理",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			annotations:   ToolAnnotations{Title: "触发立即整理", ReadOnlyHint: false, DestructiveHint: false},
@@ -416,9 +434,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeAdmin,
 			handler:       s.toolTransferRun,
 		},
-		// 18. site.list
+		// 18. site_list
 		{
-			name:        "site.list",
+			name:        "site_list",
+			aliases:     []string{"site.list"},
 			description: "列出站点名称、域名、启用状态、优先级与流控配置（已脱敏，不含 Cookie/Token）",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -431,9 +450,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolSiteList,
 		},
-		// 19. workflow.list
+		// 19. workflow_list
 		{
-			name:        "workflow.list",
+			name:        "workflow_list",
+			aliases:     []string{"workflow.list"},
 			description: "查询全部工作流及其触发器、状态与最近执行结果",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			annotations:   ToolAnnotations{Title: "查询工作流列表", ReadOnlyHint: true, IdempotentHint: true},
@@ -441,14 +461,15 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolWorkflowList,
 		},
-		// 20. workflow.run
+		// 20. workflow_run
 		{
-			name:        "workflow.run",
+			name:        "workflow_run",
+			aliases:     []string{"workflow.run"},
 			description: "按工作流 ID 执行指定工作流",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id":         map[string]any{"type": "integer", "description": "工作流 ID，可通过 workflow.list 获取"},
+					"id":         map[string]any{"type": "integer", "description": "工作流 ID，可通过 workflow_list 获取"},
 					"from_begin": map[string]any{"type": "boolean", "default": true, "description": "是否从头开始执行"},
 				},
 				"required": []string{"id"},
@@ -458,9 +479,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeAdmin,
 			handler:       s.toolWorkflowRun,
 		},
-		// 21. system.status
+		// 21. system_status
 		{
-			name:        "system.status",
+			name:        "system_status",
+			aliases:     []string{"system.status"},
 			description: "查询系统运行状态摘要：版本、订阅数、下载中任务数、启用站点数、整理队列与重命名变体状态",
 			inputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			annotations:   ToolAnnotations{Title: "查询系统状态", ReadOnlyHint: true, IdempotentHint: true},
@@ -468,9 +490,10 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolSystemStatus,
 		},
-		// 22. system.logs
+		// 22. system_logs
 		{
-			name:        "system.logs",
+			name:        "system_logs",
+			aliases:     []string{"system.logs"},
 			description: "按板块（all/subscribe/transfer/download/cloud115/mediaproxy/search/mediaserver/workflow/plugin/system）、级别与关键词查询结构化日志",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -488,14 +511,103 @@ func (s *Server) registerAllTools() {
 			requiredScope: ScopeRead,
 			handler:       s.toolSystemLogs,
 		},
+		// 23. cloud_offline_submit
+		{
+			name:        "cloud_offline_submit",
+			description: "向 115 云盘提交 magnet/ed2k 离线下载任务（支持批量最多 20 条、指定离线目录 wp_path_id/save_path 与整理目标 target_cid）。私有 PT HTTP .torrent 请改用 download_add",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"url":        map[string]any{"type": "string", "description": "单条 magnet: 或 ed2k:// 离线链接"},
+					"urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 20, "description": "批量 magnet:/ed2k:// 离线链接（单次最多 20 条）"},
+					"wp_path_id": map[string]any{"type": "string", "description": "可选 115 离线下载落地目录 CID（可通过 cloud_files_list 获取）"},
+					"save_path":  map[string]any{"type": "string", "description": "可选 115 离线下载落地目录路径（未传 wp_path_id 时自动解析为 CID）"},
+					"target_cid": map[string]any{"type": "string", "description": "可选离线完成后目标整理目录 CID"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "提交 115 离线任务", ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeDownload,
+			handler:       s.toolCloudOfflineSubmit,
+		},
+		// 24. cloud_offline_tasks
+		{
+			name:        "cloud_offline_tasks",
+			description: "查询 115 离线下载任务追踪列表，支持按状态过滤；refresh=true 时受 30 秒节流保护同步一次远端进度",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status":  map[string]any{"type": "string", "enum": []string{"pending", "completed", "failed", "transferred"}, "description": "可选状态过滤"},
+					"refresh": map[string]any{"type": "boolean", "default": false, "description": "是否触发远端同步（受至少 30 秒节流保护）"},
+					"limit":   map[string]any{"type": "integer", "default": 20, "minimum": 1, "maximum": 100, "description": "返回最大条数（1-100）"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "查询 115 离线任务", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolCloudOfflineTasks,
+		},
+		// 25. cloud_files_list
+		{
+			name:        "cloud_files_list",
+			description: "只读浏览 115（u115）或移动云盘（u139）目录内容，返回脱敏 fileid、路径、类型与体积（严禁访问 local 本地文件系统）",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"storage": map[string]any{"type": "string", "enum": []string{"u115", "u139"}, "default": "u115", "description": "云盘类型：仅允许 u115 或 u139"},
+					"path":    map[string]any{"type": "string", "default": "/", "description": "云盘目录路径（严禁包含 ..）"},
+					"fileid":  map[string]any{"type": "string", "description": "可选云盘目录 CID/FileID"},
+					"limit":   map[string]any{"type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "返回最大条数（1-200）"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "浏览云盘文件", ReadOnlyHint: true, IdempotentHint: true},
+			adminOnly:     true,
+			requiredScope: ScopeRead,
+			handler:       s.toolCloudFilesList,
+		},
+		// 26. cloud_files_delete
+		{
+			name:        "cloud_files_delete",
+			description: "受控移入回收站删除单个 115（u115）或移动云盘（u139）条目：强制两阶段确认（先 dry_run=true 获取 120s 一次性 confirm_token，再以 dry_run=false + 精确 fileid + confirm_token 执行），默认禁删目录且严禁删除根目录与配置媒体库/下载根",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"storage":       map[string]any{"type": "string", "enum": []string{"u115", "u139"}, "default": "u115", "description": "云盘类型：仅允许 u115 或 u139（严禁 local）"},
+					"fileid":        map[string]any{"type": "string", "description": "目标云盘文件/目录 FileID（dry_run=false 时必填且须与令牌精确匹配）"},
+					"path":          map[string]any{"type": "string", "description": "目标云盘路径（dry_run=true 时与 fileid 至少提供一个）"},
+					"allow_dir":     map[string]any{"type": "boolean", "default": false, "description": "是否允许删除目录（默认 false 禁删目录）"},
+					"dry_run":       map[string]any{"type": "boolean", "default": true, "description": "true 为第一阶段预览并签发一次性 confirm_token；false 为第二阶段执行移入回收站"},
+					"confirm_token": map[string]any{"type": "string", "description": "第一阶段 dry_run=true 返回的 120s 一次性确认令牌（dry_run=false 时必填）"},
+				},
+			},
+			annotations:   ToolAnnotations{Title: "受控删除云盘条目", ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false},
+			adminOnly:     true,
+			requiredScope: ScopeAdmin,
+			handler:       s.toolCloudFilesDelete,
+		},
 	}
 
 	s.tools = tools
 	s.toolMap = make(map[string]*registeredTool, len(tools))
 	s.toolAliasMap = make(map[string]*registeredTool, len(tools))
 	for _, t := range tools {
+		if !IsValidMCPToolName(t.name) {
+			panic(fmt.Sprintf("mcp: 内建工具名 %q 违反 ^[a-zA-Z0-9_-]{1,64}$ 规范", t.name))
+		}
+		if _, dup := s.toolMap[t.name]; dup {
+			panic(fmt.Sprintf("mcp: 重复注册内建工具名 %q", t.name))
+		}
 		s.toolMap[t.name] = t
-		s.toolAliasMap[strings.ReplaceAll(t.name, ".", "_")] = t
+		for _, alias := range t.aliases {
+			alias = strings.TrimSpace(alias)
+			if alias == "" || alias == t.name {
+				continue
+			}
+			if _, dup := s.toolAliasMap[alias]; dup {
+				panic(fmt.Sprintf("mcp: 重复注册内建工具别名 %q", alias))
+			}
+			s.toolAliasMap[alias] = t
+		}
 	}
 }
 
@@ -995,7 +1107,7 @@ func (s *Server) toolSubscribeUpdate(ctx context.Context, args map[string]any, p
 		}
 		// 严格字段白名单拦截
 		if _, allowed := SubscribeUpdatableFields[k]; !allowed {
-			return "", invalidArg("不支持通过 subscribe.update 修改字段：%s", k)
+			return "", invalidArg("不支持通过 subscribe_update 修改字段：%s", k)
 		}
 		if k == "state" {
 			st, isStr := v.(string)
@@ -1194,6 +1306,9 @@ func (s *Server) toolDownloadAdd(ctx context.Context, args map[string]any, princ
 		return "", err
 	}
 	if _, _, err := optionalPositiveInt(args, "site"); err != nil {
+		return "", err
+	}
+	if _, _, err := optionalPositiveInt(args, "site_id"); err != nil {
 		return "", err
 	}
 	if _, err := optionalBool(args, "allow_unrecognized", false); err != nil {
@@ -1484,6 +1599,323 @@ func (s *Server) toolSystemLogs(ctx context.Context, args map[string]any, _ *Pri
 	}), nil
 }
 
+func normalizeMCPCloudStorage(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "u115", nil
+	}
+	switch s {
+	case "u115", "115":
+		return "u115", nil
+	case "u139", "139", "139yun", "cloud139":
+		return "u139", nil
+	case "local":
+		return "", invalidArg("云盘工具严禁访问 local 本地存储，仅允许 u115 或 u139")
+	default:
+		return "", invalidArg("不支持的云盘存储类型：%s（仅允许 u115 或 u139）", raw)
+	}
+}
+
+func hasCloudParentTraversal(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCloudGuardPath(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" || s == "/" || s == "0" {
+		return "/"
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return "/"
+	}
+	return s
+}
+
+func (s *Server) toolCloudOfflineSubmit(ctx context.Context, args map[string]any, _ *Principal) (string, error) {
+	singleURL, err := optionalString(args, "url")
+	if err != nil {
+		return "", err
+	}
+	batchURLs, err := optionalStringSlice(args, "urls")
+	if err != nil {
+		return "", err
+	}
+	wpPathID, err := optionalString(args, "wp_path_id")
+	if err != nil {
+		return "", err
+	}
+	savePath, err := optionalString(args, "save_path")
+	if err != nil {
+		return "", err
+	}
+	targetCID, err := optionalString(args, "target_cid")
+	if err != nil {
+		return "", err
+	}
+	if savePath != "" && hasCloudParentTraversal(savePath) {
+		return "", invalidArg("save_path 不能包含路径穿越（..）或非法字符")
+	}
+
+	links := make([]string, 0, 1+len(batchURLs))
+	if singleURL != "" {
+		links = append(links, singleURL)
+	}
+	for _, u := range batchURLs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			links = append(links, trimmed)
+		}
+	}
+	if len(links) == 0 {
+		return "", invalidArg("url 与 urls 至少提供一条有效 magnet: 或 ed2k:// 链接")
+	}
+	if len(links) > 20 {
+		return "", invalidArg("单次最多提交 20 条 115 离线链接，当前=%d", len(links))
+	}
+	for _, link := range links {
+		lower := strings.ToLower(link)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			return "", invalidArg("115 离线下载仅支持 magnet: 或 ed2k:// 链接；私有 PT 站或 HTTP .torrent 链接请使用 download_add 推送至 BT/PT 下载器")
+		}
+		if !strings.HasPrefix(lower, "magnet:?") && !strings.HasPrefix(lower, "ed2k://") {
+			return "", invalidArg("不支持的离线链接协议（仅支持 magnet: 与 ed2k://）")
+		}
+	}
+	if s.backend.Cloud == nil {
+		return "", errors.New("云盘离线后端未装配")
+	}
+	res, err := s.backend.Cloud.SubmitOffline(ctx, links, wpPathID, savePath, targetCID)
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		res = &CloudOfflineSubmitResult{}
+	}
+	if res.Submitted == nil {
+		res.Submitted = []CloudOfflineSubmitItem{}
+	}
+	if res.Duplicated == nil {
+		res.Duplicated = []CloudOfflineSubmitItem{}
+	}
+	if res.Failed == nil {
+		res.Failed = []CloudOfflineSubmitItem{}
+	}
+	return mustJSON(map[string]any{
+		"success":    len(res.Submitted) > 0 || (len(res.Duplicated) > 0 && len(res.Failed) == 0),
+		"total":      len(links),
+		"submitted":  res.Submitted,
+		"duplicated": res.Duplicated,
+		"failed":     res.Failed,
+		"wp_path_id": res.WPPathID,
+		"target_cid": res.TargetCID,
+		"quota":      res.Quota,
+	}), nil
+}
+
+func (s *Server) toolCloudOfflineTasks(ctx context.Context, args map[string]any, _ *Principal) (string, error) {
+	status, err := optionalString(args, "status")
+	if err != nil {
+		return "", err
+	}
+	status = strings.ToLower(status)
+	if status != "" && status != "pending" && status != "completed" && status != "failed" && status != "transferred" {
+		return "", invalidArg("status 仅支持 pending/completed/failed/transferred")
+	}
+	refresh, err := optionalBool(args, "refresh", false)
+	if err != nil {
+		return "", err
+	}
+	limit, err := clampIntArg(args, "limit", 20, 1, 100)
+	if err != nil {
+		return "", err
+	}
+	if s.backend.Cloud == nil {
+		return "", errors.New("云盘离线后端未装配")
+	}
+	items, refreshed, quota, err := s.backend.Cloud.ListOfflineTasks(ctx, status, refresh, limit)
+	if err != nil {
+		return "", err
+	}
+	if items == nil {
+		items = []CloudOfflineTask{}
+	}
+	out := map[string]any{
+		"total":     len(items),
+		"refreshed": refreshed,
+		"items":     items,
+	}
+	if quota != nil {
+		out["quota"] = quota
+	}
+	return mustJSON(out), nil
+}
+
+func (s *Server) toolCloudFilesList(ctx context.Context, args map[string]any, _ *Principal) (string, error) {
+	storageRaw, err := optionalString(args, "storage")
+	if err != nil {
+		return "", err
+	}
+	storage, err := normalizeMCPCloudStorage(storageRaw)
+	if err != nil {
+		return "", err
+	}
+	cloudPath, err := optionalString(args, "path")
+	if err != nil {
+		return "", err
+	}
+	if hasCloudParentTraversal(cloudPath) {
+		return "", invalidArg("path 不能包含路径穿越（..）或非法字符")
+	}
+	fileID, err := optionalString(args, "fileid")
+	if err != nil {
+		return "", err
+	}
+	limit, err := clampIntArg(args, "limit", 50, 1, 200)
+	if err != nil {
+		return "", err
+	}
+	if s.backend.Cloud == nil {
+		return "", errors.New("云盘文件后端未装配")
+	}
+	items, err := s.backend.Cloud.ListCloudFiles(ctx, storage, cloudPath, fileID, limit)
+	if err != nil {
+		return "", err
+	}
+	if items == nil {
+		items = []CloudFileItem{}
+	}
+	return mustJSON(map[string]any{
+		"storage":  storage,
+		"path":     normalizeCloudGuardPath(cloudPath),
+		"fileid":   fileID,
+		"returned": len(items),
+		"items":    items,
+	}), nil
+}
+
+func (s *Server) toolCloudFilesDelete(ctx context.Context, args map[string]any, principal *Principal) (string, error) {
+	// 严格单目标：禁止任何批量数组参数
+	for _, forbidden := range []string{"fileids", "file_ids", "paths", "items", "targets"} {
+		if _, exists := args[forbidden]; exists {
+			return "", invalidArg("cloud_files_delete 每次仅允许操作单个目标，禁止批量删除参数：%s", forbidden)
+		}
+	}
+	storageRaw, err := optionalString(args, "storage")
+	if err != nil {
+		return "", err
+	}
+	storage, err := normalizeMCPCloudStorage(storageRaw)
+	if err != nil {
+		return "", err
+	}
+	fileID, err := optionalString(args, "fileid")
+	if err != nil {
+		return "", err
+	}
+	cloudPath, err := optionalString(args, "path")
+	if err != nil {
+		return "", err
+	}
+	if hasCloudParentTraversal(cloudPath) {
+		return "", invalidArg("path 不能包含路径穿越（..）或非法字符")
+	}
+	if fileID == "0" || (cloudPath != "" && normalizeCloudGuardPath(cloudPath) == "/") {
+		return "", invalidArg("禁止删除云盘根目录（/ 或 0）")
+	}
+	allowDir, err := optionalBool(args, "allow_dir", false)
+	if err != nil {
+		return "", err
+	}
+	dryRun, err := optionalBool(args, "dry_run", true)
+	if err != nil {
+		return "", err
+	}
+	confirmToken, err := optionalString(args, "confirm_token")
+	if err != nil {
+		return "", err
+	}
+	if s.backend.Cloud == nil {
+		return "", errors.New("云盘文件后端未装配")
+	}
+
+	if dryRun {
+		if fileID == "" && cloudPath == "" {
+			return "", invalidArg("dry_run=true 预览时 fileid 与 path 至少提供一个")
+		}
+		preview, err := s.backend.Cloud.PreviewDeleteCloudFile(ctx, storage, cloudPath, fileID, allowDir)
+		if err != nil {
+			return "", err
+		}
+		if preview == nil || strings.TrimSpace(preview.FileID) == "" || strings.TrimSpace(preview.FileID) == "0" {
+			return "", invalidArg("未能解析出合法的非根云盘目标 fileid")
+		}
+		if normalizeCloudGuardPath(preview.Path) == "/" {
+			return "", invalidArg("禁止删除云盘根目录")
+		}
+		if preview.IsDir && !allowDir {
+			return "", invalidArg("目标 %q 为目录，默认禁止删除目录；如确需删除请显式传入 allow_dir=true 并二次确认", preview.Path)
+		}
+		token, expiresAt, err := s.issueCloudDeleteToken(principal, preview)
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(map[string]any{
+			"dry_run":               true,
+			"storage":               preview.Storage,
+			"fileid":                preview.FileID,
+			"name":                  preview.Name,
+			"path":                  preview.Path,
+			"is_dir":                preview.IsDir,
+			"size":                  preview.Size,
+			"child_count":           preview.ChildCount,
+			"child_count_truncated": preview.ChildCountTruncate,
+			"recycle_bin":           true,
+			"confirm_token":         token,
+			"expires_at":            expiresAt.Format("2006-01-02T15:04:05Z07:00"),
+			"message":               "预览通过：请向用户核对目标路径、类型与影响范围后，携带精确 fileid 与 confirm_token（120 秒内一次性有效）以 dry_run=false 执行移入回收站",
+		}), nil
+	}
+
+	// 第二阶段：必须提供精确 fileid + 一次性 confirm_token
+	if fileID == "" {
+		return "", invalidArg("执行真实删除（dry_run=false）必须显式提供与预览完全一致的 fileid")
+	}
+	consumed, err := s.consumeCloudDeleteToken(principal, confirmToken, storage, fileID, cloudPath, allowDir)
+	if err != nil {
+		return "", err
+	}
+	res, err := s.backend.Cloud.DeleteCloudFile(ctx, principal.Username, principal.KeyID, consumed.storage, consumed.fileID, consumed.path, consumed.isDir)
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		res = &CloudDeleteResult{
+			Success:    true,
+			Storage:    consumed.storage,
+			FileID:     consumed.fileID,
+			Path:       consumed.path,
+			IsDir:      consumed.isDir,
+			RecycleBin: true,
+			Message:    "已移入云盘回收站",
+		}
+	}
+	return mustJSON(res), nil
+}
+
 // ==================== 序列化与参数校验工具 ====================
 
 func serializeSubscribeCompact(sub SubscribeRecord) map[string]any {
@@ -1702,6 +2134,9 @@ func optionalStringSlice(args map[string]any, key string) ([]string, error) {
 	raw, ok := args[key]
 	if !ok || raw == nil {
 		return nil, nil
+	}
+	if ss, isStrSlice := raw.([]string); isStrSlice {
+		return append([]string(nil), ss...), nil
 	}
 	arr, isArr := raw.([]any)
 	if !isArr {

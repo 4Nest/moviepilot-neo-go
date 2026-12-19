@@ -2007,6 +2007,10 @@ func matchSiteForDownloadWithDB(ctx context.Context, database *db.DB, uri, pageU
 		wantID = int64(v)
 	case int64:
 		wantID = v
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			wantID = n
+		}
 	case string:
 		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
 			wantID = n
@@ -2059,17 +2063,13 @@ func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, apiKey, ua,
 		Timeout:   25 * time.Second,
 		Transport: s.sharedHTTPTransport(ctx, useProxy),
 	}
-	res, err := indexer.FetchTorrent(ctx, httpCli, indexer.TorrentFetchOptions{
+	res, err := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
 		URL:      uri,
 		Cookie:   cookie,
 		APIKey:   apiKey,
 		UA:       ua,
 		Referer:  referer,
 		SiteName: siteName,
-		ValidateTorrent: func(b []byte) error {
-			_, verr := downloader.ExtractRawInfoBytes(b)
-			return verr
-		},
 	})
 	if err != nil {
 		return nil, "", err
@@ -5364,9 +5364,19 @@ func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
 			return
 		}
-		if err := s.deps.Cloud115.Delete(r.Context(), cloud115.FileItem{FileID: strings.TrimSpace(req.FileID), Path: strings.TrimSpace(req.Path)}); err != nil {
+		fid := strings.TrimSpace(req.FileID)
+		reqPath := strings.TrimSpace(req.Path)
+		if fid == "" && reqPath != "" {
+			if cached := s.lookupCloud115CachedNode(r.Context(), reqPath); cached != nil {
+				fid = strings.TrimSpace(cached.RemoteFileID)
+			}
+		}
+		if err := s.deps.Cloud115.Delete(r.Context(), cloud115.FileItem{FileID: strings.TrimSpace(req.FileID), Path: reqPath}); err != nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
+		}
+		if s.deps.DB != nil && fid != "" {
+			_ = s.deps.DB.DeleteCloudFileCache(r.Context(), "u115", fid)
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 云端条目已删除"})
 		return

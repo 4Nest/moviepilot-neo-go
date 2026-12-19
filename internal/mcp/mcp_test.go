@@ -345,13 +345,14 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 		t.Fatalf("GET /api/v1/mcp 期望 405，实际 %d", rrGet.Code)
 	}
 
-	// 2. 验证管理员可见全部 22 工具、4 资源、3 提示词
+	// 2. 验证管理员可见全部 26 个下划线规范工具、4 资源、3 提示词，且全量符合 ^[a-zA-Z0-9_-]{1,64}$
 	expectedTools := []string{
-		"media.search", "media.recognize", "media.exists", "torrent.search",
-		"subscribe.list", "subscribe.add", "subscribe.update", "subscribe.search", "subscribe.delete",
-		"download.list", "download.control", "download.add", "download.history",
-		"transfer.preview", "transfer.history", "transfer.queue", "transfer.run",
-		"site.list", "workflow.list", "workflow.run", "system.status", "system.logs",
+		"media_search", "media_recognize", "media_exists", "torrent_search",
+		"subscribe_list", "subscribe_add", "subscribe_update", "subscribe_search", "subscribe_delete",
+		"download_list", "download_control", "download_add", "download_history",
+		"transfer_preview", "transfer_history", "transfer_queue", "transfer_run",
+		"site_list", "workflow_list", "workflow_run", "system_status", "system_logs",
+		"cloud_offline_submit", "cloud_offline_tasks", "cloud_files_list", "cloud_files_delete",
 	}
 	rrTools := doRPC(t, env.server, "X-API-KEY", env.adminKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/list",
@@ -364,11 +365,17 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 	if err := json.Unmarshal(rrTools.Body.Bytes(), &toolsResp); err != nil {
 		t.Fatalf("解码 tools/list 失败: %v", err)
 	}
-	if len(toolsResp.Result.Tools) != 22 {
-		t.Fatalf("管理员应看到全部 22 个工具，实际 %d", len(toolsResp.Result.Tools))
+	if len(toolsResp.Result.Tools) != 26 {
+		t.Fatalf("管理员应看到全部 26 个工具，实际 %d", len(toolsResp.Result.Tools))
 	}
 	toolSet := make(map[string]bool)
 	for _, tl := range toolsResp.Result.Tools {
+		if !IsValidMCPToolName(tl.Name) {
+			t.Fatalf("tools/list 返回的工具名 %q 不满足 ^[a-zA-Z0-9_-]{1,64}$ 规范", tl.Name)
+		}
+		if strings.Contains(tl.Name, ".") {
+			t.Fatalf("tools/list 严禁暴露含点号的工具名: %q", tl.Name)
+		}
 		toolSet[tl.Name] = true
 	}
 	for _, want := range expectedTools {
@@ -403,7 +410,7 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 		t.Fatalf("管理员应看到全部 3 个提示词，实际 %d", len(prResp.Result.Prompts))
 	}
 
-	// 验证下划线别名解析（media_search -> media.search）与 structuredContent
+	// 验证规范下划线主名（media_search）与历史旧点号别名（media.search）在 JSON-RPC / REST 均透明兼容且返回 structuredContent
 	rrCall := doRPC(t, env.server, "X-API-KEY", env.adminKey, "", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      5,
@@ -411,7 +418,42 @@ func TestMCPProtocolAndFull22Tools4Resources3Prompts(t *testing.T) {
 		"params":  map[string]any{"name": "media_search", "arguments": map[string]any{"title": "庆余年"}},
 	}, "")
 	if rrCall.Code != http.StatusOK || !strings.Contains(rrCall.Body.String(), `"structuredContent"`) {
-		t.Fatalf("下划线别名 tools/call 失败: code=%d body=%s", rrCall.Code, rrCall.Body.String())
+		t.Fatalf("规范下划线名 tools/call 失败: code=%d body=%s", rrCall.Code, rrCall.Body.String())
+	}
+	rrLegacyCall := doRPC(t, env.server, "X-API-KEY", env.adminKey, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "media.search", "arguments": map[string]any{"title": "庆余年"}},
+	}, "")
+	if rrLegacyCall.Code != http.StatusOK || !strings.Contains(rrLegacyCall.Body.String(), `"structuredContent"`) {
+		t.Fatalf("旧点号别名 tools/call 透明兼容失败: code=%d body=%s", rrLegacyCall.Code, rrLegacyCall.Body.String())
+	}
+	// REST /tools/call 与 GET /tools/{name} 同样透明兼容旧点号别名并返回规范主名
+	restLegacyBody, _ := json.Marshal(map[string]any{"tool_name": "media.search", "arguments": map[string]any{"title": "庆余年"}})
+	reqRestLegacy := httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/call", bytes.NewReader(restLegacyBody))
+	reqRestLegacy.Header.Set("X-API-KEY", env.adminKey)
+	rrRestLegacy := httptest.NewRecorder()
+	env.server.ServeHTTP(rrRestLegacy, reqRestLegacy)
+	if rrRestLegacy.Code != http.StatusOK || !strings.Contains(rrRestLegacy.Body.String(), `"success":true`) {
+		t.Fatalf("REST /tools/call 旧点号别名兼容失败: code=%d body=%s", rrRestLegacy.Code, rrRestLegacy.Body.String())
+	}
+	reqGetLegacy := httptest.NewRequest(http.MethodGet, "/api/v1/mcp/tools/media.search", nil)
+	reqGetLegacy.Header.Set("X-API-KEY", env.adminKey)
+	rrGetLegacy := httptest.NewRecorder()
+	env.server.ServeHTTP(rrGetLegacy, reqGetLegacy)
+	if rrGetLegacy.Code != http.StatusOK || !strings.Contains(rrGetLegacy.Body.String(), `"name":"media_search"`) {
+		t.Fatalf("REST GET /tools/media.search 应返回规范主名 media_search，实际 code=%d body=%s", rrGetLegacy.Code, rrGetLegacy.Body.String())
+	}
+	// 新增云盘工具不得注册多余的点号别名
+	rrNoCloudDot := doRPC(t, env.server, "X-API-KEY", env.adminKey, "", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "cloud.offline.tasks", "arguments": map[string]any{}},
+	}, "")
+	if rrNoCloudDot.Code != http.StatusBadRequest {
+		t.Fatalf("新增云盘工具不得产生多余点号别名 cloud.offline.tasks，实际 code=%d body=%s", rrNoCloudDot.Code, rrNoCloudDot.Body.String())
 	}
 }
 
@@ -460,8 +502,12 @@ func TestMCPAdminVsUserRealtimePruningAndOwnership(t *testing.T) {
 		t.Fatalf("非管理员应仅见 2 个提示词，实际 %d", len(prResp.Result.Prompts))
 	}
 
-	// 非管理员尝试直接调用管理员工具、资源、提示词一律 HTTP 403 + -32003
-	for _, forbiddenTool := range []string{"system.status", "torrent.search", "site.list", "workflow.run", "download.list"} {
+	// 非管理员尝试直接调用管理员工具（含规范下划线名、旧点号别名与新增云盘工具）一律 HTTP 403 + -32003
+	for _, forbiddenTool := range []string{
+		"system_status", "torrent_search", "site_list", "workflow_run", "download_list",
+		"system.status", "download.list",
+		"cloud_offline_submit", "cloud_offline_tasks", "cloud_files_list", "cloud_files_delete",
+	} {
 		rr := doRPC(t, env.server, "X-API-KEY", env.userKey, "", map[string]any{
 			"jsonrpc": "2.0", "id": 10, "method": "tools/call",
 			"params": map[string]any{"name": forbiddenTool, "arguments": map[string]any{}},
@@ -487,19 +533,19 @@ func TestMCPAdminVsUserRealtimePruningAndOwnership(t *testing.T) {
 		t.Fatalf("非管理员使用管理员提示词应 403，实际 %d", rrAdminPrompt.Code)
 	}
 
-	// 非管理员 subscribe.list 仅返回自己的订阅（id=2），绝不泄漏 admin 的订阅（id=1）
+	// 非管理员 subscribe_list 仅返回自己的订阅（id=2），绝不泄漏 admin 的订阅（id=1）
 	rrList := doRPC(t, env.server, "X-API-KEY", env.userKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 13, "method": "tools/call",
-		"params": map[string]any{"name": "subscribe.list", "arguments": map[string]any{}},
+		"params": map[string]any{"name": "subscribe_list", "arguments": map[string]any{}},
 	}, "")
 	if rrList.Code != http.StatusOK || strings.Contains(rrList.Body.String(), "管理员的剧") || !strings.Contains(rrList.Body.String(), "Alice的剧") {
-		t.Fatalf("非管理员 subscribe.list 越权或遗漏: %s", rrList.Body.String())
+		t.Fatalf("非管理员 subscribe_list 越权或遗漏: %s", rrList.Body.String())
 	}
 
 	// 非管理员修改/删除他人订阅（id=1）被 403 拒绝
 	rrSteal := doRPC(t, env.server, "X-API-KEY", env.userKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 14, "method": "tools/call",
-		"params": map[string]any{"name": "subscribe.delete", "arguments": map[string]any{"id": 1}},
+		"params": map[string]any{"name": "subscribe_delete", "arguments": map[string]any{"id": 1}},
 	}, "")
 	if rrSteal.Code != http.StatusForbidden {
 		t.Fatalf("非管理员删除他人订阅应 403，实际 %d", rrSteal.Code)
@@ -599,12 +645,12 @@ func TestSubscribeUpdateWhitelistAndConcurrency(t *testing.T) {
 			"id":      20,
 			"method":  "tools/call",
 			"params": map[string]any{
-				"name":      "subscribe.update",
+				"name":      "subscribe_update",
 				"arguments": map[string]any{"id": 2, badField: "hacked"},
 			},
 		}, "")
 		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "-32602") {
-			t.Fatalf("subscribe.update 越权字段 %s 应返回 400/-32602，实际 code=%d body=%s", badField, rr.Code, rr.Body.String())
+			t.Fatalf("subscribe_update 越权字段 %s 应返回 400/-32602，实际 code=%d body=%s", badField, rr.Code, rr.Body.String())
 		}
 	}
 	if env.subBackend.updateCalls.Load() != 0 {
@@ -617,7 +663,7 @@ func TestSubscribeUpdateWhitelistAndConcurrency(t *testing.T) {
 		"id":      21,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name": "subscribe.update",
+			"name": "subscribe_update",
 			"arguments": map[string]any{
 				"id":               2,
 				"state":            "P",
@@ -723,25 +769,28 @@ func TestPersonalKeyScopeIsolation(t *testing.T) {
 	// 只读调用放行
 	rrReadOK := doRPC(t, env.server, "X-API-KEY", adminReadOnlyKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 101, "method": "tools/call",
-		"params": map[string]any{"name": "subscribe.list", "arguments": map[string]any{}},
+		"params": map[string]any{"name": "subscribe_list", "arguments": map[string]any{}},
 	}, "")
 	if rrReadOK.Code != http.StatusOK {
-		t.Fatalf("只读密钥调用 subscribe.list 应成功，实际 %d body=%s", rrReadOK.Code, rrReadOK.Body.String())
+		t.Fatalf("只读密钥调用 subscribe_list 应成功，实际 %d body=%s", rrReadOK.Code, rrReadOK.Body.String())
 	}
 
-	// 越权调用 subscribe.delete（JSON-RPC & REST /tools/call 两个入口均必须拦截）
+	// 越权调用写工具（含旧点号别名与新增云盘写工具，JSON-RPC & REST /tools/call 均必须拦截）
 	for _, writeTool := range []struct {
 		name string
 		args map[string]any
 	}{
+		{"subscribe_delete", map[string]any{"id": 1}},
 		{"subscribe.delete", map[string]any{"id": 1}},
-		{"subscribe.add", map[string]any{"title": "黑客帝国", "type": "电影"}},
-		{"subscribe.update", map[string]any{"id": 1, "state": "P"}},
-		{"subscribe.search", map[string]any{"id": 1}},
-		{"download.add", map[string]any{"enclosure": "magnet:?xt=urn:btih:1234"}},
-		{"download.control", map[string]any{"hash": "abc123", "action": "stop"}},
-		{"transfer.run", map[string]any{}},
-		{"workflow.run", map[string]any{"id": 1}},
+		{"subscribe_add", map[string]any{"title": "黑客帝国", "type": "电影"}},
+		{"subscribe_update", map[string]any{"id": 1, "state": "P"}},
+		{"subscribe_search", map[string]any{"id": 1}},
+		{"download_add", map[string]any{"enclosure": "magnet:?xt=urn:btih:1234"}},
+		{"download_control", map[string]any{"hash": "abc123", "action": "stop"}},
+		{"transfer_run", map[string]any{}},
+		{"workflow_run", map[string]any{"id": 1}},
+		{"cloud_offline_submit", map[string]any{"url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"}},
+		{"cloud_files_delete", map[string]any{"storage": "u115", "fileid": "12345", "dry_run": true}},
 	} {
 		rrDeny := doRPC(t, env.server, "X-API-KEY", adminReadOnlyKey, "", map[string]any{
 			"jsonrpc": "2.0", "id": 102, "method": "tools/call",
@@ -753,13 +802,13 @@ func TestPersonalKeyScopeIsolation(t *testing.T) {
 	}
 
 	// REST /api/v1/mcp/tools/call 便捷入口同样严格拦截
-	restBody, _ := json.Marshal(map[string]any{"tool_name": "subscribe.delete", "arguments": map[string]any{"id": 1}})
+	restBody, _ := json.Marshal(map[string]any{"tool_name": "subscribe_delete", "arguments": map[string]any{"id": 1}})
 	restReq := httptest.NewRequest(http.MethodPost, "/api/v1/mcp/tools/call", bytes.NewReader(restBody))
 	restReq.Header.Set("X-API-KEY", adminReadOnlyKey)
 	restRec := httptest.NewRecorder()
 	env.server.ServeHTTP(restRec, restReq)
 	if restRec.Code != http.StatusForbidden {
-		t.Fatalf("REST /tools/call 携只读密钥调用 subscribe.delete 必须返回 403，实际 %d", restRec.Code)
+		t.Fatalf("REST /tools/call 携只读密钥调用 subscribe_delete 必须返回 403，实际 %d", restRec.Code)
 	}
 
 	// 验证底层写操作 0 次调用，且订阅 id=1 完好无损
@@ -771,20 +820,20 @@ func TestPersonalKeyScopeIsolation(t *testing.T) {
 		t.Fatalf("订阅 id=1 不应被只读密钥删除")
 	}
 
-	// 3. scopes=["read","subscribe"] 的密钥可以管理订阅，但仍禁止调用 download.control 与 workflow.run
+	// 3. scopes=["read","subscribe"] 的密钥可以管理订阅，但仍禁止调用 download_control 与 workflow_run
 	adminSubKey := issueScopedKey(1, "admin", true, []string{ScopeRead, ScopeSubscribe})
 	rrSubDel := doRPC(t, env.server, "X-API-KEY", adminSubKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 103, "method": "tools/call",
-		"params": map[string]any{"name": "subscribe.delete", "arguments": map[string]any{"id": 1}},
+		"params": map[string]any{"name": "subscribe_delete", "arguments": map[string]any{"id": 1}},
 	}, "")
 	if rrSubDel.Code != http.StatusOK || env.subBackend.deleteCalls.Load() != 1 {
 		t.Fatalf("拥有 subscribe scope 的密钥删除订阅应成功，实际 code=%d body=%s", rrSubDel.Code, rrSubDel.Body.String())
 	}
 	rrDlDeny := doRPC(t, env.server, "X-API-KEY", adminSubKey, "", map[string]any{
 		"jsonrpc": "2.0", "id": 104, "method": "tools/call",
-		"params": map[string]any{"name": "download.control", "arguments": map[string]any{"hash": "abc123", "action": "stop"}},
+		"params": map[string]any{"name": "download_control", "arguments": map[string]any{"hash": "abc123", "action": "stop"}},
 	}, "")
 	if rrDlDeny.Code != http.StatusForbidden {
-		t.Fatalf("无 download scope 的密钥调用 download.control 必须返回 403，实际 %d", rrDlDeny.Code)
+		t.Fatalf("无 download scope 的密钥调用 download_control 必须返回 403，实际 %d", rrDlDeny.Code)
 	}
 }

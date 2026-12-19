@@ -22,10 +22,17 @@
 
 ## 3. MCP 服务端接入（`/api/v1/mcp`）
 
-MoviePilot-Neo-Go 内置标准 Streamable HTTP MCP 服务端，可供支持 MCP 的 AI 客户端直接查询媒体库、搜索资源或管理订阅：
+MoviePilot-Neo-Go 内置标准 Streamable HTTP MCP 服务端，可供支持 MCP 的 AI 客户端直接查询媒体库、搜索资源、管理订阅、推送下载及操作 115/139 云盘离线与文件浏览：
 
 1. 进入 **个人资料（Profile）→ MCP 个人密钥**，创建一枚以 `mpm_` 开头的个人密钥并按需勾选权限（`read` / `subscribe` / `download` / `admin`）。
 2. 在你的 MCP 客户端中配置端点：
    - **URL**：`http://<host>:<port>/api/v1/mcp`
    - **Header**：`Authorization: Bearer mpm_<your_key>`（亦兼容 `X-API-KEY`）
 3. 所有 MCP 调用均遵循与 Web 用户一致的归属隔离与权限边界（例如普通用户密钥不可操作他人订阅）。
+4. **工具命名规范与平滑兼容**：
+   - `tools/list` 对外暴露的全部内建工具名与插件动态工具名均采用下划线规范（满足 `^[a-zA-Z0-9_-]{1,64}$`，如 `media_search`、`subscribe_list`、`torrent_search`、`download_add`、`cloud_offline_submit`、`cloud_offline_tasks`、`cloud_files_list`、`cloud_files_delete`）。
+   - 历史 22 个旧版点号工具名（如 `media.search`、`download.add`）在 `tools/call` 与 REST `/tools/call`、`/tools/{name}` 中保持透明别名兼容并执行同一套权限校验。
+5. **云盘离线与受控删除护栏**：
+   - `cloud_offline_submit`（`admin` + `download`）仅接受 `magnet:` / `ed2k://` 链接（单次 ≤ 20 条）；私有 PT 站或 HTTP `.torrent` 请使用 `download_add` 推送至 BT/PT 下载器。
+   - `cloud_files_list`（`admin` + `read`）仅限 `u115` / `u139`，严禁访问 `local` 本地存储。
+   - `cloud_files_delete`（`admin` + `admin` scope）实施 5 层护栏：单次仅 1 个目标、仅限 `u115`/`u139` 移入回收站、强制两阶段确认（先 `dry_run=true` 获取绑定主体与 `fileid` 的 120 秒一次性 `confirm_token`，再 `dry_run=false` 执行）、默认禁删目录（需显式 `allow_dir=true`）且严禁删除根目录（`/`、`0`）及已配置的云盘媒体库/下载根及其祖先目录。
