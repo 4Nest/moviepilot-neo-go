@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -422,7 +423,8 @@ func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal,
 	}
 	if config.SensitiveReadBlocklist[normKey] || normKey == "APPPUSHCREDENTIALS" ||
 		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
-		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" {
+		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" ||
+		normKey == strings.ToUpper(auth.RevokedTokensConfigKey) {
 		return nil, http.StatusForbidden, "敏感安全配置不支持直接读取"
 	}
 	if config.IsDeprecatedKey(normKey) {
@@ -508,7 +510,8 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	if config.SensitiveWriteBlocklist[normKey] ||
 		normKey == "CLOUD115PENDINGRESUMES" || normKey == "CLOUD115UPLOADHASHCACHE" ||
-		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" {
+		normKey == "NOTIFICATIONREADSTATE" || normKey == "NOTIFICATIONCLEARBEFORE" ||
+		normKey == strings.ToUpper(auth.RevokedTokensConfigKey) {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "修改受保护系统配置被拒绝",
 				"key", key,

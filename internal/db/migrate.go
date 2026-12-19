@@ -670,6 +670,12 @@ func (d *DB) Migrate(ctx context.Context) error {
 		}
 	}
 
+	// BUG-P1-02 根治迁移：对 userconfig / plugindata / systemconfig / sitestatistic 先幂等清理历史重复行，
+	// 再确保唯一索引就位，支撑 SQLite 3.24+ 与 PostgreSQL 17 原子 ON CONFLICT DO UPDATE（兼容 LegacyPythonMigratedSchema）。
+	if err := d.dedupeAndEnsureUniqueIndexes(ctx); err != nil {
+		return err
+	}
+
 	// 增量维护 strm_record.mediainfo_status 冗余状态列及部分索引（将 ListPendingMediaInfoStrms 从 2.54s 全表 HashJoin 压至 <0.1ms）
 	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err != nil {
 		msg := strings.ToLower(err.Error())
@@ -948,4 +954,199 @@ func (d *DB) healOrphanStrmTransferLinks(ctx context.Context) error {
 		  AND NOT EXISTS (SELECT 1 FROM transferhistory t WHERE t.id = strm_record.transfer_id)
 	`)
 	return err
+}
+
+func isMissingColumnOrTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such column") ||
+		strings.Contains(msg, "no such table") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "42703") ||
+		strings.Contains(msg, "42p01")
+}
+
+// dedupeAndEnsureUniqueIndexes 幂等清理存量重复行并为 4 张高频键值/统计表建立唯一索引，
+// 确保 SQLite 与 PostgreSQL 17（含 LegacyPythonMigratedSchema）均支持原子 ON CONFLICT DO UPDATE。
+func (d *DB) dedupeAndEnsureUniqueIndexes(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+
+	type simpleUniqueSpec struct {
+		name      string
+		dedupeSQL string
+		indexSQL  string
+	}
+	specs := []simpleUniqueSpec{
+		{
+			name: "userconfig(username, key)",
+			dedupeSQL: `DELETE FROM userconfig WHERE EXISTS (
+				SELECT 1 FROM userconfig u2
+				WHERE u2.username = userconfig.username
+				  AND u2.key = userconfig.key
+				  AND u2.id > userconfig.id
+			)`,
+			indexSQL: `CREATE UNIQUE INDEX IF NOT EXISTS ux_userconfig_username_key ON userconfig (username, key)`,
+		},
+		{
+			name: "plugindata(plugin_id, key)",
+			dedupeSQL: `DELETE FROM plugindata WHERE EXISTS (
+				SELECT 1 FROM plugindata p2
+				WHERE p2.plugin_id = plugindata.plugin_id
+				  AND p2.key = plugindata.key
+				  AND p2.id > plugindata.id
+			)`,
+			indexSQL: `CREATE UNIQUE INDEX IF NOT EXISTS ux_plugindata_plugin_id_key ON plugindata (plugin_id, key)`,
+		},
+		{
+			name: "systemconfig(key)",
+			dedupeSQL: `DELETE FROM systemconfig WHERE EXISTS (
+				SELECT 1 FROM systemconfig s2
+				WHERE s2.key = systemconfig.key
+				  AND s2.id > systemconfig.id
+			)`,
+			indexSQL: `CREATE UNIQUE INDEX IF NOT EXISTS ux_systemconfig_key ON systemconfig (key)`,
+		},
+	}
+
+	for _, sp := range specs {
+		if _, err := d.Exec(ctx, sp.dedupeSQL); err != nil {
+			if isMissingColumnOrTableErr(err) {
+				continue
+			}
+			return fmt.Errorf("清理 %s 历史重复行失败: %w", sp.name, err)
+		}
+		if _, err := d.Exec(ctx, sp.indexSQL); err != nil {
+			if isMissingColumnOrTableErr(err) {
+				continue
+			}
+			return fmt.Errorf("创建 %s 唯一索引失败: %w", sp.name, err)
+		}
+	}
+
+	if err := d.dedupeAndNormalizeSiteStatistic(ctx); err != nil {
+		return err
+	}
+	if _, err := d.Exec(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS ux_sitestatistic_domain ON sitestatistic (domain)`); err != nil {
+		if !isMissingColumnOrTableErr(err) {
+			return fmt.Errorf("创建 sitestatistic(domain) 唯一索引失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// dedupeAndNormalizeSiteStatistic 将 sitestatistic.domain 归一化为去空白小写并合并历史重复行：
+// 保留最新 lst_mod_date（同时间保留最大 id）行的状态与 note，累加同域名所有行的 success/fail 计数，
+// 避免修改 LegacyPythonMigratedSchema 中的原生 JSON note 列，且完全幂等。
+func (d *DB) dedupeAndNormalizeSiteStatistic(ctx context.Context) error {
+	type statMergeRow struct {
+		id         int64
+		rawDomain  string
+		normDomain string
+		success    int
+		fail       int
+		seconds    int
+		lstModDate string
+	}
+
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, domain, COALESCE(success, 0), COALESCE(fail, 0), COALESCE(seconds, 0), COALESCE(lst_mod_date, '')
+			FROM sitestatistic
+			WHERE domain IS NOT NULL
+			ORDER BY id ASC
+		`)
+		if err != nil {
+			return err
+		}
+		var all []statMergeRow
+		for rows.Next() {
+			var r statMergeRow
+			if serr := rows.Scan(&r.id, &r.rawDomain, &r.success, &r.fail, &r.seconds, &r.lstModDate); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			r.normDomain = strings.ToLower(strings.TrimSpace(r.rawDomain))
+			all = append(all, r)
+		}
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return rowsErr
+		}
+		if len(all) == 0 {
+			return nil
+		}
+
+		groups := make(map[string][]statMergeRow, len(all))
+		order := make([]string, 0, len(all))
+		for _, r := range all {
+			if _, exists := groups[r.normDomain]; !exists {
+				order = append(order, r.normDomain)
+			}
+			groups[r.normDomain] = append(groups[r.normDomain], r)
+		}
+
+		for _, normDom := range order {
+			grp := groups[normDom]
+			if len(grp) == 1 && grp[0].rawDomain == normDom {
+				continue
+			}
+
+			keeperIdx := 0
+			totalSuccess := 0
+			totalFail := 0
+			for i, item := range grp {
+				totalSuccess += item.success
+				totalFail += item.fail
+				cur := grp[keeperIdx]
+				if item.lstModDate > cur.lstModDate || (item.lstModDate == cur.lstModDate && item.id > cur.id) {
+					keeperIdx = i
+				}
+			}
+			keeper := grp[keeperIdx]
+			bestSeconds := keeper.seconds
+			if bestSeconds <= 0 {
+				var bestSecMod string
+				var bestSecID int64
+				for _, item := range grp {
+					if item.seconds <= 0 {
+						continue
+					}
+					if bestSeconds <= 0 || item.lstModDate > bestSecMod || (item.lstModDate == bestSecMod && item.id > bestSecID) {
+						bestSeconds = item.seconds
+						bestSecMod = item.lstModDate
+						bestSecID = item.id
+					}
+				}
+			}
+
+			// 先删除多余重复行，再归一更新保留行，防止更新 domain 时撞到已有唯一索引
+			for i, item := range grp {
+				if i == keeperIdx {
+					continue
+				}
+				if _, derr := tx.Exec(ctx, `DELETE FROM sitestatistic WHERE id = ?`, item.id); derr != nil {
+					return derr
+				}
+			}
+			if _, uerr := tx.Exec(ctx,
+				`UPDATE sitestatistic SET domain = ?, success = ?, fail = ?, seconds = ? WHERE id = ?`,
+				normDom, totalSuccess, totalFail, bestSeconds, keeper.id,
+			); uerr != nil {
+				return uerr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if isMissingColumnOrTableErr(err) {
+			return nil
+		}
+		return fmt.Errorf("归一合并 sitestatistic 历史重复行失败: %w", err)
+	}
+	return nil
 }

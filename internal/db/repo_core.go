@@ -127,29 +127,17 @@ func (d *DB) GetConfigRaw(ctx context.Context, key string) (string, bool, error)
 	return raw.String, true, nil
 }
 
-// SetConfig 写入或更新 systemconfig 中指定键（按 key 原子 upsert，兼容无 UNIQUE 约束的存量表）。
+// SetConfig 写入或更新 systemconfig 中指定键（按 key 原子 ON CONFLICT DO UPDATE，兼容 SQLite 3.24+ 与 PostgreSQL 17）。
 func (d *DB) SetConfig(ctx context.Context, key string, value any) error {
 	encoded, err := encodeJSONValue(value)
 	if err != nil {
 		return err
 	}
-	return d.WithTx(ctx, func(tx *Tx) error {
-		var existingID int64
-		err := tx.QueryRow(ctx, `SELECT id FROM systemconfig WHERE key = ? ORDER BY id DESC LIMIT 1`, key).Scan(&existingID)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.Exec(ctx, `INSERT INTO systemconfig (key, value) VALUES (?, ?)`, key, encoded)
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE systemconfig SET value = ? WHERE id = ?`, encoded, existingID); err != nil {
-			return err
-		}
-		// 清理历史无 UNIQUE 约束产生的同名旧重复行，避免读取分裂
-		_, err = tx.Exec(ctx, `DELETE FROM systemconfig WHERE key = ? AND id != ?`, key, existingID)
-		return err
-	})
+	_, err = d.Exec(ctx,
+		`INSERT INTO systemconfig (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+		key, encoded,
+	)
+	return err
 }
 
 // DeleteConfig 删除 systemconfig 中指定键。
@@ -366,25 +354,17 @@ func (d *DB) GetUserConfig(ctx context.Context, username, key string) (any, bool
 	return decodeJSONValue(raw), true, nil
 }
 
-// SetUserConfig 写入或更新 userconfig 中指定用户的配置值。
+// SetUserConfig 写入或更新 userconfig 中指定用户的配置值（原子 ON CONFLICT DO UPDATE，消除 PG17 并发 23505 报错）。
 func (d *DB) SetUserConfig(ctx context.Context, username, key string, value any) error {
 	enc, err := encodeJSONValue(value)
 	if err != nil {
 		return err
 	}
-	return d.WithTx(ctx, func(tx *Tx) error {
-		var existingID int64
-		err := tx.QueryRow(ctx, `SELECT id FROM userconfig WHERE username = ? AND key = ? LIMIT 1`, username, key).Scan(&existingID)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.Exec(ctx, `INSERT INTO userconfig (username, key, value) VALUES (?, ?, ?)`, username, key, enc)
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE userconfig SET value = ? WHERE id = ?`, enc, existingID)
-		return err
-	})
+	_, err = d.Exec(ctx,
+		`INSERT INTO userconfig (username, key, value) VALUES (?, ?, ?) ON CONFLICT (username, key) DO UPDATE SET value = excluded.value`,
+		username, key, enc,
+	)
+	return err
 }
 
 // ==================== PassKey ====================
@@ -505,25 +485,17 @@ func (d *DB) GetPluginData(ctx context.Context, pluginID, key string) (any, bool
 	return decodeJSONValue(raw), true, nil
 }
 
-// SetPluginData 写入指定插件命名空间下的键值。
+// SetPluginData 写入指定插件命名空间下的键值（原子 ON CONFLICT DO UPDATE，兼容 SQLite 3.24+ 与 PostgreSQL 17）。
 func (d *DB) SetPluginData(ctx context.Context, pluginID, key string, value any) error {
 	enc, err := encodeJSONValue(value)
 	if err != nil {
 		return err
 	}
-	return d.WithTx(ctx, func(tx *Tx) error {
-		var existingID int64
-		err := tx.QueryRow(ctx, `SELECT id FROM plugindata WHERE plugin_id = ? AND key = ? ORDER BY id DESC LIMIT 1`, pluginID, key).Scan(&existingID)
-		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.Exec(ctx, `INSERT INTO plugindata (plugin_id, key, value) VALUES (?, ?, ?)`, pluginID, key, enc)
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE plugindata SET value = ? WHERE id = ?`, enc, existingID)
-		return err
-	})
+	_, err = d.Exec(ctx,
+		`INSERT INTO plugindata (plugin_id, key, value) VALUES (?, ?, ?) ON CONFLICT (plugin_id, key) DO UPDATE SET value = excluded.value`,
+		pluginID, key, enc,
+	)
+	return err
 }
 
 // DeletePluginData 删除插件某键（key 为空时删除整个插件命名空间）。

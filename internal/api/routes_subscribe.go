@@ -27,7 +27,7 @@ func (s *Server) registerSubscribeRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/subscribe", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("PUT /api/v1/subscribe/{$}", s.RequireUser(s.handleUpdateSubscribe))
 	s.mux.HandleFunc("PUT /api/v1/subscribe/{id}", s.RequireUser(s.handleUpdateSubscribe))
-	s.mux.HandleFunc("GET /api/v1/subscribe/refresh", s.RequireUser(s.handleSubscribeRefresh))
+	s.mux.HandleFunc("GET /api/v1/subscribe/refresh", s.RequireAdmin(s.handleSubscribeRefresh))
 	s.mux.HandleFunc("GET /api/v1/subscribe/search-statuses", s.RequireUser(s.handleSubscribeSearchStatuses))
 	s.mux.HandleFunc("GET /api/v1/subscribe/calendar", s.RequireUser(s.handleSubscribeCalendar))
 	s.mux.HandleFunc("GET /api/v1/subscribe/popular", s.RequireUser(s.handleSubscribePopular))

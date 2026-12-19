@@ -385,8 +385,20 @@ func (d *DB) ListSiteStatistics(ctx context.Context) ([]SiteStatisticRow, error)
 	return out, rows.Err()
 }
 
+const upsertSiteStatisticSQL = `
+INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (domain) DO UPDATE SET
+	success = COALESCE(sitestatistic.success, 0) + excluded.success,
+	fail = COALESCE(sitestatistic.fail, 0) + excluded.fail,
+	seconds = CASE WHEN excluded.seconds > 0 THEN excluded.seconds ELSE COALESCE(sitestatistic.seconds, 0) END,
+	lst_state = excluded.lst_state,
+	lst_mod_date = excluded.lst_mod_date,
+	note = excluded.note
+`
+
 // RecordSiteStatistic 记录一次站点访问/测活结果并持久化到 sitestatistic 表，
-// 兼容 SQLite 与 PostgreSQL 且不依赖 domain 唯一索引（一并归一更新历史可能存在的同域名重复行）。
+// 采用原子 ON CONFLICT (domain) DO UPDATE 累加成功/失败计数并更新最近延迟与状态，兼容 SQLite 3.24+ 与 PostgreSQL 17。
 func (d *DB) RecordSiteStatistic(ctx context.Context, domainRaw string, ok bool, elapsedSec int, errNote string) error {
 	if d == nil {
 		return nil
@@ -396,70 +408,22 @@ func (d *DB) RecordSiteStatistic(ctx context.Context, domainRaw string, ok bool,
 		return nil
 	}
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
-	lstState := 0
+	succ, fail, lstState := 1, 0, 0
+	var noteVal sql.NullString
 	if !ok {
-		lstState = 1
+		succ, fail, lstState = 0, 1, 1
+		if trimmed := strings.TrimSpace(errNote); trimmed != "" {
+			if encoded, err := encodeJSONValue(map[string]any{"last_error": trimmed}); err == nil {
+				noteVal = encoded
+			}
+		}
 	}
-	return d.WithTx(ctx, func(tx *Tx) error {
-		var existingID int64
-		err := tx.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			succ, fail := 0, 0
-			if ok {
-				succ = 1
-			} else {
-				fail = 1
-			}
-			sec := elapsedSec
-			if sec < 0 {
-				sec = 0
-			}
-			var noteVal any
-			if !ok && strings.TrimSpace(errNote) != "" {
-				noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
-			}
-			_, err = tx.Exec(ctx,
-				`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				dom, succ, fail, sec, lstState, nowStr, noteVal,
-			)
-			return err
-		}
-
-		if ok {
-			if elapsedSec > 0 {
-				_, err = tx.Exec(ctx,
-					`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, seconds = ?, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
-					elapsedSec, nowStr, dom,
-				)
-			} else {
-				_, err = tx.Exec(ctx,
-					`UPDATE sitestatistic SET success = COALESCE(success,0) + 1, lst_state = 0, lst_mod_date = ?, note = NULL WHERE LOWER(domain) = ?`,
-					nowStr, dom,
-				)
-			}
-			return err
-		}
-
-		var noteVal any
-		if strings.TrimSpace(errNote) != "" {
-			noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(errNote)})
-		}
-		if elapsedSec > 0 {
-			_, err = tx.Exec(ctx,
-				`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, seconds = ?, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-				elapsedSec, nowStr, noteVal, dom,
-			)
-		} else {
-			_, err = tx.Exec(ctx,
-				`UPDATE sitestatistic SET fail = COALESCE(fail,0) + 1, lst_state = 1, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-				nowStr, noteVal, dom,
-			)
-		}
-		return err
-	})
+	sec := elapsedSec
+	if sec < 0 {
+		sec = 0
+	}
+	_, err := d.Exec(ctx, upsertSiteStatisticSQL, dom, succ, fail, sec, lstState, nowStr, noteVal)
+	return err
 }
 
 // SiteStatisticDelta 表示内存聚合后的单站点统计增量，供批量单事务落盘。
@@ -533,38 +497,16 @@ func (d *DB) BatchRecordSiteStatistics(ctx context.Context, deltas []SiteStatist
 			if !item.LastOK {
 				lstState = 1
 			}
-			var noteVal any
+			var noteVal sql.NullString
 			if !item.LastOK && strings.TrimSpace(item.LastErr) != "" {
-				noteVal, _ = encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(item.LastErr)})
+				if encoded, err := encodeJSONValue(map[string]any{"last_error": strings.TrimSpace(item.LastErr)}); err == nil {
+					noteVal = encoded
+				}
 			}
-			var existingID int64
-			err := tx.QueryRow(ctx, `SELECT id FROM sitestatistic WHERE LOWER(domain) = ? ORDER BY id ASC LIMIT 1`, dom).Scan(&existingID)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if _, err := tx.Exec(ctx, upsertSiteStatisticSQL,
+				dom, item.SuccessDelta, item.FailDelta, item.ElapsedSec, lstState, nowStr, noteVal,
+			); err != nil {
 				return err
-			}
-			if errors.Is(err, sql.ErrNoRows) {
-				if _, err = tx.Exec(ctx,
-					`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-					dom, item.SuccessDelta, item.FailDelta, item.ElapsedSec, lstState, nowStr, noteVal,
-				); err != nil {
-					return err
-				}
-				continue
-			}
-			if item.ElapsedSec > 0 {
-				if _, err = tx.Exec(ctx,
-					`UPDATE sitestatistic SET success = COALESCE(success,0) + ?, fail = COALESCE(fail,0) + ?, seconds = ?, lst_state = ?, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-					item.SuccessDelta, item.FailDelta, item.ElapsedSec, lstState, nowStr, noteVal, dom,
-				); err != nil {
-					return err
-				}
-			} else {
-				if _, err = tx.Exec(ctx,
-					`UPDATE sitestatistic SET success = COALESCE(success,0) + ?, fail = COALESCE(fail,0) + ?, lst_state = ?, lst_mod_date = ?, note = ? WHERE LOWER(domain) = ?`,
-					item.SuccessDelta, item.FailDelta, lstState, nowStr, noteVal, dom,
-				); err != nil {
-					return err
-				}
 			}
 		}
 		return nil

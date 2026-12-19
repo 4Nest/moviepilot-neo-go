@@ -22,12 +22,33 @@ func (s *Server) registerAuthRoutes() {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	revokedCount := 0
 	if s.deps.Auth != nil {
+		ctx := r.Context()
+		if bearer := extractBearerToken(r); bearer != "" {
+			if s.deps.Auth.RevokeToken(ctx, bearer, auth.PurposeAuthentication) {
+				revokedCount++
+			} else if s.deps.Auth.RevokeToken(ctx, bearer, auth.PurposeResource) {
+				revokedCount++
+			}
+		}
+		cookieName := "MoviePilot"
+		if s.deps.Config != nil && s.deps.Config.Bootstrap != nil && s.deps.Config.Bootstrap.ProjectName != "" {
+			cookieName = s.deps.Config.Bootstrap.ProjectName
+		}
+		if c, err := r.Cookie(cookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+			if s.deps.Auth.RevokeToken(ctx, c.Value, auth.PurposeResource) {
+				revokedCount++
+			} else if s.deps.Auth.RevokeToken(ctx, c.Value, auth.PurposeAuthentication) {
+				revokedCount++
+			}
+		}
 		s.deps.Auth.ClearResourceCookie(r, w)
 	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "用户已退出登录并清除会话 Cookie",
 			"client_ip", clientIPFromRequest(r),
+			"revoked_tokens", revokedCount,
 		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{

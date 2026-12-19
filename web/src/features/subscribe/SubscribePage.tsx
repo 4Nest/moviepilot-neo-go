@@ -73,6 +73,7 @@ import {
 import { api } from '@/lib/api/client'
 import type { MediaItem, SubscribeCalendarItem, SubscribeItem, SubscribeSearchStatusesResponse } from '@/lib/api/types'
 import { formatEpisodeNumbersRange } from '@/lib/formatEpisodes'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
 import { isSiteAuthRequiredSignal } from '@/features/sites/useSiteAuthStatus'
@@ -500,6 +501,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     enabled: historyOpen,
     placeholderData: keepPreviousData,
   })
+
+  const isAdmin = Boolean(useAuthStore(s => s.user?.is_superuser))
 
   const refreshMut = useMutation({
     mutationFn: () =>
@@ -1619,10 +1622,12 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
-                <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
-                刷新订阅
-              </DropdownMenuItem>
+              {isAdmin && (
+                <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
+                  <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
+                  刷新订阅
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={() => setDefaultRuleOpen(true)}>
                 <ClipboardList className="h-3.5 w-3.5" />
                 默认订阅规则
