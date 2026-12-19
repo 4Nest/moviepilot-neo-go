@@ -1984,7 +1984,27 @@ func hostMatchesSiteDomain(host, siteDom string) bool {
 	if host == "" || siteDom == "" {
 		return false
 	}
-	return host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host)
+	if host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host) {
+		return true
+	}
+	// 兼容 API 域名（如 api.m-team.cc）与站点表存的兄弟子域（如 kp.m-team.cc / next.m-team.cc）同根匹配
+	if parent, ok := strings.CutPrefix(host, "api."); ok && isRegistrableBaseDomain(parent) {
+		return siteDom == parent || strings.HasSuffix(siteDom, "."+parent)
+	}
+	return false
+}
+
+func isRegistrableBaseDomain(dom string) bool {
+	if !strings.Contains(dom, ".") {
+		return false
+	}
+	switch dom {
+	case "co.uk", "org.uk", "ac.uk", "gov.uk",
+		"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+		"com.hk", "com.tw", "com.au", "co.jp", "ne.jp", "or.jp":
+		return false
+	}
+	return true
 }
 
 func (s *Server) matchSiteForDownload(ctx context.Context, uri, pageURL string, siteIDRaw any, siteNameHint string) *db.SiteRow {

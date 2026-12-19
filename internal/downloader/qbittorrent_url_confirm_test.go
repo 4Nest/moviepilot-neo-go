@@ -163,4 +163,164 @@ func TestQBittorrentAddTorrent_URLConfirmation(t *testing.T) {
 			t.Fatalf("TorrentBytes 正常返回 Ok. 时不应触发多余 /torrents/info 轮询，实际=%d", infoCalls.Load())
 		}
 	})
+
+	t.Run("qBittorrent 5.2+ 远程 URL 返回 HTTP 202 pending_count=1 且轮询确认到新任务", func(t *testing.T) {
+		const newHash = "3333333333333333333333333333333333333333"
+		var infoCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				_, _ = w.Write([]byte("Ok."))
+			case "/api/v2/torrents/add":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`))
+			case "/api/v2/torrents/info":
+				n := infoCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				rows := []map[string]any{
+					{"hash": "1111111111111111111111111111111111111111", "name": "Existing.mkv", "added_on": 1700000000},
+				}
+				if n >= 3 {
+					rows = append(rows, map[string]any{
+						"hash":      newHash,
+						"name":      "QB52.Async.2160p.mkv",
+						"save_path": "/downloads/movies",
+						"tags":      "MOVIEPILOT",
+						"added_on":  1700000020,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(rows)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qb, err := NewQBittorrentClient(InstanceConfig{
+			Name: "qb-52-pending-ok", Type: TypeQBittorrent, Host: srv.URL, Username: "admin", Password: "pwd",
+		}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := qb.AddTorrent(context.Background(), AddOptions{
+			URL:      "https://dl.tracker.example/public/52001.torrent",
+			SavePath: "/downloads/movies",
+			Tags:     []string{"MOVIEPILOT"},
+		})
+		if err != nil {
+			t.Fatalf("qB 5.2+ HTTP 202 pending_count=1 不应误判拒绝: %v", err)
+		}
+		if res == nil || res.Hash != newHash || res.Unconfirmed || res.Name != "QB52.Async.2160p.mkv" {
+			t.Fatalf("轮询确认后应返回真实 Hash 且 Unconfirmed=false，实际=%+v", res)
+		}
+	})
+
+	t.Run("qBittorrent 5.2+ 远程 URL 返回 HTTP 202 pending_count=1 但队列无新任务时标记 Unconfirmed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				_, _ = w.Write([]byte("Ok."))
+			case "/api/v2/torrents/add":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`))
+			case "/api/v2/torrents/info":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qb, err := NewQBittorrentClient(InstanceConfig{
+			Name: "qb-52-pending-unconfirmed", Type: TypeQBittorrent, Host: srv.URL, Username: "admin", Password: "pwd",
+		}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := qb.AddTorrent(context.Background(), AddOptions{
+			URL: "https://dl.tracker.example/public/broken.torrent",
+		})
+		if err != nil {
+			t.Fatalf("qB 5.2+ HTTP 202 pending_count=1 应交由轮询确认而非直接协议报错: %v", err)
+		}
+		if res == nil || res.Hash != "" || !res.Unconfirmed {
+			t.Fatalf("后台拉取未落地时应返回 Unconfirmed=true，实际=%+v", res)
+		}
+	})
+
+	t.Run("qBittorrent 5.2+ 磁力与字节上传返回 HTTP 202 pending_count=1 返回预期 Hash 且不破坏拒绝逻辑", func(t *testing.T) {
+		const magHash = "4444444444444444444444444444444444444444"
+		var mode atomic.Int32 // 0=pending, 1=success_no_ids, 2=failure, 3=all_zero, 4=mismatch_with_pending
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				_, _ = w.Write([]byte("Ok."))
+			case "/api/v2/torrents/add":
+				w.Header().Set("Content-Type", "application/json")
+				switch mode.Load() {
+				case 0:
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`))
+				case 1:
+					_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":0,"success_count":1}`))
+				case 2:
+					_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":1,"pending_count":0,"success_count":0}`))
+				case 3:
+					_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":0,"success_count":0}`))
+				case 4:
+					_, _ = w.Write([]byte(`{"added_torrent_ids":["5555555555555555555555555555555555555555"],"failure_count":0,"pending_count":1,"success_count":0}`))
+				}
+			case "/api/v2/torrents/info":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qb, err := NewQBittorrentClient(InstanceConfig{
+			Name: "qb-52-modes", Type: TypeQBittorrent, Host: srv.URL, Username: "admin", Password: "pwd",
+		}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// mode 0: pending_count=1 -> 接受并返回 expectedHash
+		mode.Store(0)
+		res, err := qb.AddTorrent(context.Background(), AddOptions{Magnet: "magnet:?xt=urn:btih:" + magHash})
+		if err != nil || res == nil || res.Hash != magHash || res.Unconfirmed {
+			t.Fatalf("pending_count=1 磁力应接受并返回 expectedHash，err=%v res=%+v", err, res)
+		}
+
+		// mode 1: success_count=1（无 added_torrent_ids）-> 接受并返回 expectedHash
+		mode.Store(1)
+		res, err = qb.AddTorrent(context.Background(), AddOptions{Magnet: "magnet:?xt=urn:btih:" + magHash})
+		if err != nil || res == nil || res.Hash != magHash {
+			t.Fatalf("success_count=1 应接受并返回 expectedHash，err=%v res=%+v", err, res)
+		}
+
+		// mode 2: failure_count=1 且队列不存在 -> 拒绝报错
+		mode.Store(2)
+		if _, err := qb.AddTorrent(context.Background(), AddOptions{Magnet: "magnet:?xt=urn:btih:" + magHash}); err == nil {
+			t.Fatalf("failure_count=1 且队列无任务时必须报错")
+		}
+
+		// mode 3: 全 0 -> 拒绝报错
+		mode.Store(3)
+		if _, err := qb.AddTorrent(context.Background(), AddOptions{Magnet: "magnet:?xt=urn:btih:" + magHash}); err == nil {
+			t.Fatalf("added/pending/success 全 0 时必须报错")
+		}
+
+		// mode 4: added_torrent_ids 不匹配 expectedHash（即使 pending_count=1）-> 严守 BUG-237 拒绝
+		mode.Store(4)
+		if _, err := qb.AddTorrent(context.Background(), AddOptions{Magnet: "magnet:?xt=urn:btih:" + magHash}); err == nil {
+			t.Fatalf("BUG-237：added_torrent_ids 不包含 expectedHash 时即使 pending_count>0 也必须拒绝")
+		}
+	})
 }

@@ -924,11 +924,15 @@ func isQBTorrentAlreadyPresentText(text string) bool {
 	return lower == "fails." || lower == "fails"
 }
 
+type qbAddJSONResponse struct {
+	FailureCount    int      `json:"failure_count"`
+	PendingCount    int      `json:"pending_count"`
+	SuccessCount    int      `json:"success_count"`
+	AddedTorrentIDs []string `json:"added_torrent_ids"`
+}
+
 func isQBAddJSONFailed(body []byte) bool {
-	var payload struct {
-		FailureCount    int      `json:"failure_count"`
-		AddedTorrentIDs []string `json:"added_torrent_ids"`
-	}
+	var payload qbAddJSONResponse
 	return json.Unmarshal(body, &payload) == nil && payload.FailureCount > 0 && len(payload.AddedTorrentIDs) == 0
 }
 
@@ -937,10 +941,7 @@ func isQBAddJSONMismatched(body []byte, expectedHash string) bool {
 	if normExpected == "" {
 		return false
 	}
-	var payload struct {
-		FailureCount    int      `json:"failure_count"`
-		AddedTorrentIDs []string `json:"added_torrent_ids"`
-	}
+	var payload qbAddJSONResponse
 	if json.Unmarshal(body, &payload) != nil || payload.FailureCount != 0 || len(payload.AddedTorrentIDs) == 0 {
 		return false
 	}
@@ -957,22 +958,26 @@ func isQBAddAccepted(resp qbResponse, expectedHash string) (string, bool) {
 	if resp.statusCode == http.StatusNoContent || text == "" || text == "ok" || text == "ok." {
 		return expectedHash, true
 	}
-	var payload struct {
-		FailureCount    int      `json:"failure_count"`
-		AddedTorrentIDs []string `json:"added_torrent_ids"`
-	}
-	if json.Unmarshal(resp.body, &payload) == nil && payload.FailureCount == 0 && len(payload.AddedTorrentIDs) > 0 {
-		normExpected := NormalizeHash(expectedHash)
-		if normExpected == "" {
-			return NormalizeHash(payload.AddedTorrentIDs[0]), true
-		}
-		for _, id := range payload.AddedTorrentIDs {
-			if NormalizeHash(id) == normExpected {
-				return normExpected, true
+	var payload qbAddJSONResponse
+	if json.Unmarshal(resp.body, &payload) == nil && payload.FailureCount == 0 {
+		if len(payload.AddedTorrentIDs) > 0 {
+			normExpected := NormalizeHash(expectedHash)
+			if normExpected == "" {
+				return NormalizeHash(payload.AddedTorrentIDs[0]), true
 			}
+			for _, id := range payload.AddedTorrentIDs {
+				if NormalizeHash(id) == normExpected {
+					return normExpected, true
+				}
+			}
+			// BUG-237：响应中的 added_torrent_ids 未包含 expectedHash，严禁静默取首项冒充本次请求
+			return "", false
 		}
-		// BUG-237：响应中的 added_torrent_ids 未包含 expectedHash，严禁静默取首项冒充本次请求
-		return "", false
+		// qBittorrent 5.2+ 对远程 URL/磁力等异步受理返回 HTTP 202 + {"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}
+		// （或无 ID 列表但 success_count > 0）；此时并非拒绝，远程 URL 将交由后续 confirmURLAddedTorrentUnlocked 轮询确认。
+		if payload.PendingCount > 0 || payload.SuccessCount > 0 {
+			return NormalizeHash(expectedHash), true
+		}
 	}
 	return "", false
 }

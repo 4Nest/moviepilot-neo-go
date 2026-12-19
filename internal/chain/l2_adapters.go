@@ -376,7 +376,19 @@ func hostMatchesSubscribeSiteDomain(host, siteDom string) bool {
 	if host == "" || siteDom == "" {
 		return false
 	}
-	return host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host)
+	if host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host) {
+		return true
+	}
+	if parent, ok := strings.CutPrefix(host, "api."); ok && strings.Contains(parent, ".") {
+		switch parent {
+		case "co.uk", "org.uk", "ac.uk", "gov.uk",
+			"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+			"com.hk", "com.tw", "com.au", "co.jp", "ne.jp", "or.jp":
+			return false
+		}
+		return siteDom == parent || strings.HasSuffix(siteDom, "."+parent)
+	}
+	return false
 }
 
 func matchSubscribeSiteRow(sites []db.SiteRow, tor domain.TorrentInfo) *db.SiteRow {
