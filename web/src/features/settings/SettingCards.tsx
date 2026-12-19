@@ -1164,6 +1164,19 @@ export function DirectoryCard({
   const scopeLabel = [draft.media_type, draft.media_category].filter(Boolean).join(' · ') || '全部'
   const monitorLabel = MONITOR_TYPE_LABELS[draft.monitor_type ?? ''] || draft.monitor_type || '不整理'
   const transferLabel = TRANSFER_TYPE_LABELS[draft.transfer_type || ''] || draft.transfer_type || '硬链接'
+  const useTypeFolder = draft.library_type_folder !== false
+  const useCategoryFolder = draft.library_category_folder !== false
+  const folderLayoutLabel =
+    useTypeFolder && useCategoryFolder
+      ? '类型+二级目录'
+      : useTypeFolder
+        ? '按类型目录'
+        : useCategoryFolder
+          ? '仅二级目录'
+          : '直出目标目录'
+  const folderLayoutTitle = useTypeFolder
+    ? '已开启按类型分类建目录（自动追加 电影/、电视剧/）'
+    : '已关闭按类型分类建目录（直接整理到目标路径下，不追加 电影/、电视剧/）'
 
   const updateDraft = <K extends keyof TransferDirectoryConf>(key: K, value: TransferDirectoryConf[K]) => {
     setDraft(prev => ({ ...prev, [key]: value }))
@@ -1198,7 +1211,15 @@ export function DirectoryCard({
     if (saving || submitting) return
     setSubmitting(true)
     try {
-      const ok = await onSave(draft)
+      const normalizedDraft: TransferDirectoryConf = {
+        ...draft,
+        library_type_folder: Boolean(draft.library_type_folder !== false),
+        library_category_folder: Boolean(draft.library_category_folder !== false),
+        renaming: Boolean(draft.renaming !== false),
+        scraping: Boolean(draft.scraping !== false),
+        notify: Boolean(draft.notify !== false),
+      }
+      const ok = await onSave(normalizedDraft)
       if (ok) {
         setExpanded(false)
       }
@@ -1290,9 +1311,14 @@ export function DirectoryCard({
         </div>
 
         {/* 模式与整理方式胶囊 */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           <Badge tone="neutral">{monitorLabel}</Badge>
           {draft.monitor_type && <Badge tone="accent">{transferLabel}</Badge>}
+          {draft.monitor_type && (
+            <Badge tone="neutral" title={folderLayoutTitle}>
+              {folderLayoutLabel}
+            </Badge>
+          )}
         </div>
 
         {/* 尾操作 */}
@@ -1536,7 +1562,7 @@ export function DirectoryCard({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                 <SettingSwitchTile
                   label="重命名入库"
                   checked={draft.renaming !== false}
@@ -1548,7 +1574,21 @@ export function DirectoryCard({
                   onCheckedChange={v => updateDraft('scraping', v)}
                 />
                 <SettingSwitchTile
+                  label="按类型分类建目录"
+                  help={{
+                    summary:
+                      '开启后自动在目标路径下追加一级类型目录（如 电影/、电视剧/）；关闭时直接整理到目标路径下。',
+                    recommended: '通用总库建议开启；已指向具体分类目录时建议关闭',
+                  }}
+                  checked={draft.library_type_folder !== false}
+                  onCheckedChange={v => updateDraft('library_type_folder', v)}
+                />
+                <SettingSwitchTile
                   label="按二级分类建目录"
+                  help={{
+                    summary:
+                      '开启后按二级分类规则自动追加子目录（如 日番/、华语电影/）；若目标路径已精确到具体分类目录可关闭。',
+                  }}
                   checked={draft.library_category_folder !== false}
                   onCheckedChange={v => updateDraft('library_category_folder', v)}
                 />
