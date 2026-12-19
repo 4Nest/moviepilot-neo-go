@@ -38,6 +38,7 @@ import {
   Save,
   ScrollText,
   Search,
+  Send,
   Settings,
   Shield,
   ShieldAlert,
@@ -97,6 +98,7 @@ export const pluginIconRegistry = {
   Save,
   ScrollText,
   Search,
+  Send,
   Settings,
   Shield,
   ShieldAlert,
@@ -111,6 +113,47 @@ export const pluginIconRegistry = {
   X,
   XCircle,
   Zap,
+}
+
+const LUCIDE_ICON_NAME_PATTERN = /^[A-Z][A-Za-z0-9]*$/
+const LUCIDE_PASSTHROUGH_PROPS = new Set<string>([
+  '__esModule',
+  'default',
+  'then',
+  'toJSON',
+  '$$typeof',
+])
+
+/**
+ * 为插件 SDK 暴露的 lucide 图标表包裹轻量安全 Proxy 兜底：
+ * - 已登记图标、Symbol、原型方法、模块互操作与特殊属性及非大写开头属性按原生行为透传；
+ * - 未登记的大写开头 Lucide 图标名降级返回兜底图标（默认 Puzzle），且每图标名仅告警一次，
+ *   避免插件因单个缺失图标触发 React error #130 整页崩溃。
+ */
+export function createPluginLucideProxy<T extends Record<string, unknown>>(
+  registry: T,
+  fallbackIcon: T[keyof T],
+): T {
+  const warnedMissingIcons = new Set<string>()
+  return new Proxy(registry, {
+    get(target, prop, receiver) {
+      if (
+        typeof prop !== 'string' ||
+        prop in target ||
+        LUCIDE_PASSTHROUGH_PROPS.has(prop) ||
+        !LUCIDE_ICON_NAME_PATTERN.test(prop)
+      ) {
+        return Reflect.get(target, prop, receiver)
+      }
+      if (!warnedMissingIcons.has(prop)) {
+        warnedMissingIcons.add(prop)
+        console.warn(
+          `[MPPluginSDK] 未登记的 Lucide 图标 "${prop}"，已降级为兜底图标 Puzzle，请补充至 pluginIconRegistry`,
+        )
+      }
+      return fallbackIcon
+    },
+  })
 }
 
 export interface MPPluginSDK {
@@ -238,7 +281,7 @@ function buildSDK(): MPPluginSDK {
     React,
     ReactDOM,
     ReactQuery,
-    lucide: pluginIconRegistry,
+    lucide: createPluginLucideProxy(pluginIconRegistry, Puzzle),
     ui: DesignSystem,
     api,
     createFetchSSE,

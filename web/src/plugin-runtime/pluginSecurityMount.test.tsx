@@ -9,6 +9,8 @@ import {
   attachCommunityIframeBridge,
   createPluginMountContext,
   createScopedPluginSdkApi,
+  initHostPluginSDK,
+  pluginIconRegistry,
   resolveScopedProxyUrl,
 } from '@/plugin-runtime/hostBridge'
 import {
@@ -1036,6 +1038,97 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       act(() => {
         useUIStore.getState().resetAppearance()
       })
+    })
+  })
+
+  describe('hostBridge sdk.lucide 图标补齐与防崩溃 Proxy 兜底', () => {
+    beforeEach(() => {
+      delete window.__MP_PLUGIN_SDK__
+    })
+
+    afterEach(() => {
+      delete window.__MP_PLUGIN_SDK__
+    })
+
+    it('sdk.lucide.Send 已登记并可被 React 正常渲染，且在 EsmPluginMount 旧协议面板中无崩溃', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const sdk = initHostPluginSDK()
+
+      expect(sdk.lucide.Send).toBe(pluginIconRegistry.Send)
+      expect(sdk.lucide.Send).toBeDefined()
+
+      const SendIcon = sdk.lucide.Send
+      const { container } = render(<SendIcon data-testid="sdk-send-icon" className="h-4 w-4" />)
+      const svg = container.querySelector('svg[data-testid="sdk-send-icon"]')
+      expect(svg).not.toBeNull()
+      expect(warnSpy).not.toHaveBeenCalled()
+
+      // 端到端验证官方插件通过 EsmPluginMount 直挂渲染 sdk.lucide.Send
+      const FeishuPanel: React.FC<{ pluginId: string; sdk: typeof sdk }> = ({ sdk: panelSdk }) => {
+        const PanelSend = panelSdk.lucide.Send
+        return (
+          <div data-testid="feishu-send-panel">
+            <PanelSend data-testid="feishu-send-svg" />
+          </div>
+        )
+      }
+      const loader = vi.fn(async (): Promise<EsmModuleExports> => ({
+        default: FeishuPanel,
+      }))
+      const mounted = render(
+        <EsmPluginMount
+          pluginId="FeishuWebhook"
+          trustLevel="official"
+          esmUrl="ui/dist/index.mjs"
+          moduleLoader={loader}
+        />,
+      )
+      expect(await screen.findByTestId('feishu-send-panel')).toBeInTheDocument()
+      expect(mounted.container.querySelector('svg[data-testid="feishu-send-svg"]')).not.toBeNull()
+      expect(warnSpy).not.toHaveBeenCalled()
+    })
+
+    it('访问未登记 Lucide 图标降级返回可渲染兜底组件且每图标名仅 warn 一次，特殊属性与原型方法不被 Proxy 劫持', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const sdk = initHostPluginSDK()
+      const lucideAny = sdk.lucide as unknown as Record<PropertyKey, unknown>
+
+      // 1) 未登记大写开头图标降级返回 Puzzle，且可正常被 React 渲染（无 React error #130）
+      const FallbackFirst = lucideAny.NonExistentIconXyz as React.ComponentType<React.SVGProps<SVGSVGElement>>
+      const FallbackSecond = lucideAny.NonExistentIconXyz as React.ComponentType<React.SVGProps<SVGSVGElement>>
+      expect(FallbackFirst).toBe(pluginIconRegistry.Puzzle)
+      expect(FallbackSecond).toBe(pluginIconRegistry.Puzzle)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('NonExistentIconXyz'))
+
+      const { container } = render(<FallbackFirst data-testid="fallback-icon-svg" className="h-4 w-4" />)
+      expect(container.querySelector('svg[data-testid="fallback-icon-svg"]')).not.toBeNull()
+
+      // 访问另一个未登记图标，单独再 warn 一次
+      const AnotherFallback = lucideAny.AnotherMissingIcon2
+      expect(AnotherFallback).toBe(pluginIconRegistry.Puzzle)
+      expect(warnSpy).toHaveBeenCalledTimes(2)
+      expect(warnSpy).toHaveBeenLastCalledWith(expect.stringContaining('AnotherMissingIcon2'))
+
+      // 2) 特殊互操作属性、Symbol、非大写开头属性不被劫持，也不触发 warn
+      expect(lucideAny.then).toBeUndefined()
+      expect(lucideAny.__esModule).toBeUndefined()
+      expect(lucideAny.default).toBeUndefined()
+      expect(lucideAny.toJSON).toBeUndefined()
+      expect(lucideAny.$$typeof).toBeUndefined()
+      expect(lucideAny[Symbol.toStringTag]).toBeUndefined()
+      expect(lucideAny[Symbol.iterator]).toBeUndefined()
+      expect(lucideAny.nonUppercaseProp).toBeUndefined()
+      expect(lucideAny._privateField).toBeUndefined()
+      expect(lucideAny['123Invalid']).toBeUndefined()
+      expect(warnSpy).toHaveBeenCalledTimes(2)
+
+      // 3) 原型方法与 Promise.resolve 不受影响（无 thenable 陷阱）
+      expect(Object.prototype.toString.call(sdk.lucide)).toBe('[object Object]')
+      expect(Object.prototype.hasOwnProperty.call(sdk.lucide, 'Send')).toBe(true)
+      expect(typeof sdk.lucide.hasOwnProperty).toBe('function')
+      await expect(Promise.resolve(sdk.lucide)).resolves.toBe(sdk.lucide)
+      expect(warnSpy).toHaveBeenCalledTimes(2)
     })
   })
 })
