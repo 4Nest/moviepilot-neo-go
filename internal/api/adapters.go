@@ -3025,12 +3025,16 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 	rawType, _ := args["type"].(string)
 	explicitType := domain.NormalizeMediaType(rawType)
 
-	dirChain := extractDirChain(title)
+	var dirChain []string
 	baseInput := title
-	if strings.Contains(title, "/") {
-		baseInput = filepath.Base(title)
+	looksLikePath := metainfo.LooksLikeFilePath(title)
+	if looksLikePath {
+		dirChain = extractDirChain(title)
+		if strings.Contains(title, "/") {
+			baseInput = filepath.Base(title)
+		}
 	}
-	isFile := metainfo.ExtractSafeMediaExt(title) != "" || strings.Contains(title, "/")
+	isFile := metainfo.ExtractSafeMediaExt(title) != "" || looksLikePath
 
 	var (
 		parsed *domain.ParsedMedia

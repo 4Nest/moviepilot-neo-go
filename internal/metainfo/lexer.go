@@ -90,8 +90,8 @@ func scanLexTree(raw string, dirChain []string, isFile bool, withStaticTokens bo
 		}
 		trailingSlash := strings.HasSuffix(slash, "/")
 		slash = strings.TrimRight(slash, "/")
-		// 统计 `/` 数量一次预分配 DirChain，避免 strings.Split + 二次 append 分配
-		nSlash := strings.Count(slash, "/")
+		// 统计顶层 `/` 数量一次预分配 DirChain，跳过成对闭合括号内的 `/`（如 `(12/60)` / `[12/60]`）
+		_, _, nSlash := findTopLevelSlashBounds(slash)
 		needDirs := len(tree.DirChain) == 0
 		var dirs []string
 		if needDirs && (trailingSlash || nSlash > 0) {
@@ -103,16 +103,51 @@ func scanLexTree(raw string, dirChain []string, isFile bool, withStaticTokens bo
 		}
 		start := 0
 		lastSeg := ""
-		for i := 0; i <= len(slash); i++ {
-			if i == len(slash) || slash[i] == '/' {
+		var bStack [16]rune
+		bSp := 0
+		for i := 0; i <= len(slash); {
+			if i == len(slash) {
 				seg := strings.TrimSpace(slash[start:i])
-				if i == len(slash) && !trailingSlash {
+				if !trailingSlash {
 					lastSeg = slash[start:i]
 				} else if needDirs && seg != "" {
 					dirs = append(dirs, seg)
 				}
-				start = i + 1
+				break
 			}
+			b := slash[i]
+			if b < utf8.RuneSelf {
+				switch b {
+				case '(', '[', '{':
+					if bSp < len(bStack) {
+						bStack[bSp] = rune(b)
+						bSp++
+					}
+				case ')', ']', '}':
+					bSp = popMatchingBracket(bStack[:bSp], rune(b))
+				case '/':
+					if bSp == 0 || !hasAnyClosingBracketAfter(slash[i+1:], bStack[:bSp]) {
+						seg := strings.TrimSpace(slash[start:i])
+						if needDirs && seg != "" {
+							dirs = append(dirs, seg)
+						}
+						start = i + 1
+					}
+				}
+				i++
+				continue
+			}
+			r, sz := utf8.DecodeRuneInString(slash[i:])
+			switch r {
+			case '（', '【':
+				if bSp < len(bStack) {
+					bStack[bSp] = r
+					bSp++
+				}
+			case '）', '】':
+				bSp = popMatchingBracket(bStack[:bSp], r)
+			}
+			i += sz
 		}
 		if needDirs && len(dirs) > 0 {
 			tree.DirChain = dirs
@@ -149,6 +184,78 @@ func scanLexTree(raw string, dirChain []string, isFile bool, withStaticTokens bo
 	return tree
 }
 
+// LooksLikeFilePath 判断输入文本是否像真实文件路径（导出供 API/MCP 入口复用，避免将含括号斜杠如 `(12/60)` 或多语斜杠的标题误切为目录）。
+func LooksLikeFilePath(s string) bool {
+	return looksLikeFilePath(strings.TrimSpace(stripZeroWidthChars(s)))
+}
+
+func popMatchingBracket(stack []rune, closeRune rune) int {
+	for k := len(stack) - 1; k >= 0; k-- {
+		if want, ok := matchingCloseBracket(stack[k]); ok && want == closeRune {
+			return k
+		}
+		if alt, ok := altMatchingCloseBracket(stack[k]); ok && alt == closeRune {
+			return k
+		}
+	}
+	return len(stack)
+}
+
+func hasAnyClosingBracketAfter(rest string, openStack []rune) bool {
+	for _, op := range openStack {
+		if want, ok := matchingCloseBracket(op); ok && strings.IndexRune(rest, want) >= 0 {
+			return true
+		}
+		if alt, ok := altMatchingCloseBracket(op); ok && strings.IndexRune(rest, alt) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// findTopLevelSlashBounds 零堆分配扫描不在完整闭合括号 `()`/`[]`/`{}`/`（）`/`【】` 内的顶层 `/` 边界与计数。
+func findTopLevelSlashBounds(s string) (first, last, count int) {
+	first, last = -1, -1
+	var stack [16]rune
+	sp := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '(', '[', '{':
+				if sp < len(stack) {
+					stack[sp] = rune(b)
+					sp++
+				}
+			case ')', ']', '}':
+				sp = popMatchingBracket(stack[:sp], rune(b))
+			case '/':
+				if sp == 0 || !hasAnyClosingBracketAfter(s[i+1:], stack[:sp]) {
+					if first < 0 {
+						first = i
+					}
+					last = i
+					count++
+				}
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		switch r {
+		case '（', '【':
+			if sp < len(stack) {
+				stack[sp] = r
+				sp++
+			}
+		case '）', '】':
+			sp = popMatchingBracket(stack[:sp], r)
+		}
+		i += sz
+	}
+	return first, last, count
+}
+
 func looksLikeFilePath(s string) bool {
 	if s == "" {
 		return false
@@ -173,17 +280,20 @@ func looksLikeFilePath(s string) bool {
 			return true
 		}
 	}
+	// 仅考察位于闭合括号外的顶层 `/`（保护 `(12/60)`、`[12/60]`、`（12/60）`、`【12/60】`、`[CHS/CHT]` 等括号内斜杠）
+	firstSlash, lastSlash, slashCount := findTopLevelSlashBounds(s)
+	if slashCount == 0 {
+		return false
+	}
 	// 区分 "中文名 / English" 或 "简/繁" 与真实路径 "Anime/日番/Title (2026)/Season 01/file.mkv"
 	if strings.Contains(s, " / ") {
 		// 若首段明显是媒体库目录或末尾含 Season xx / 扩展名，则仍是路径
 		if strings.Contains(s, "/Season ") || strings.Contains(s, "/BDMV/") || strings.Contains(s, "/VIDEO_TS/") {
 			return true
 		}
-		if _, _, _, ok := splitMediaExtFast(s); ok && strings.Count(s, "/") >= 2 {
-			lastSlash := strings.LastIndexByte(s, '/')
+		if _, _, _, ok := splitMediaExtFast(s); ok && slashCount >= 2 {
 			if lastSlash > 0 {
 				parent := s[:lastSlash]
-				firstSlash := strings.IndexByte(s, '/')
 				if strings.Contains(parent, "{tmdb") || strings.Contains(parent, "Season") || (firstSlash > 0 && strings.IndexByte(s[:firstSlash], ' ') < 0) {
 					return true
 				}
@@ -192,7 +302,6 @@ func looksLikeFilePath(s string) bool {
 		return false
 	}
 	// 无空格斜杠：零分配检查末尾扩展名或目录关键词
-	lastSlash := strings.LastIndexByte(s, '/')
 	if lastSlash > 0 {
 		last := s[lastSlash+1:]
 		if _, _, _, ok := splitMediaExtFast(last); ok {

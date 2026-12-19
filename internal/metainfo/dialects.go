@@ -496,6 +496,11 @@ func findSceneWatershed(s string) int {
 			consider(advancePastSep(s, loc[0]))
 		}
 	}
+	if strings.IndexByte(s, '/') >= 0 {
+		if start, _, _, ok := findBracketFractionEpisodeFast(s); ok {
+			consider(start)
+		}
+	}
 
 	// 2. 年份锚点（零正则纯字节扫描 1890..2039 年份）
 	var yBuf [8][2]int
@@ -1020,6 +1025,14 @@ func extractSeasonEpisodeFromScene(full, scope string, ev *dialectEvidence) {
 				_ = parseAnimeBracketSpecialEpisode(m[1], ev)
 			}
 		}
+		// 括号内分数集号（如 `(12/60)`、`[12/60]`、`（12/60）`、`【12/60】`），取前者为单集集号
+		if ev.BeginEpisode == nil && strings.IndexByte(scope, '/') >= 0 {
+			if _, _, e1, ok := findBracketFractionEpisodeFast(scope); ok {
+				ev.BeginEpisode = &e1
+				ev.TotalEpisode = 1
+				ev.Type = domain.MediaTypeTV
+			}
+		}
 	}
 
 	// Part / Disc 提取
@@ -1513,8 +1526,10 @@ func extractReleaseGroupDualWithMatcher(text string, matcher *releaseGroupMatche
 				ev.ResourceTeam = cand[strings.LastIndex(cand, "@")+1:]
 				ev.ReleaseGroupSource = cand
 			} else {
-				ev.ResourceTeam = cand
-				ev.ReleaseGroupSource = cand
+				if resolved, ok := matcher.resolveTailHyphenCandidate(text, m[2], m[3], cand); ok && resolved != "" {
+					ev.ResourceTeam = resolved
+					ev.ReleaseGroupSource = resolved
+				}
 			}
 		}
 	}
@@ -1635,8 +1650,9 @@ func parseDialectBAnimeCfg(tree LexTree, _ string, cfg dialectParseCfg) dialectE
 				roles[i] = roleTech
 				continue
 			}
-			// 仅当 i==0 或紧邻前一个跳过括号（无正文分隔）时参与组名竞选
-			if i == 0 || strings.TrimSpace(tree.FileStem[tree.Nodes[0].EndByte:node.StartByte]) == "" {
+			// 仅当第 0 个括号位于行首（无前导正文，避免把 `某番剧 - 12 (12/60)` 中的括号误当字幕组），或紧邻前一个跳过括号时参与组名竞选
+			if (i == 0 && strings.TrimSpace(tree.FileStem[:node.StartByte]) == "") ||
+				(i > 0 && strings.TrimSpace(tree.FileStem[tree.Nodes[0].EndByte:node.StartByte]) == "") {
 				if i == 0 && isFirstBracketTitle(tree, inner) {
 					roles[i] = roleTitle
 					seenTitleOrEp = true
@@ -3253,6 +3269,11 @@ func hasSeasonOrEpisodeAnchor(s string) bool {
 	}
 	if strings.Contains(s, "季") && reCNSeason.MatchString(s) {
 		return true
+	}
+	if strings.IndexByte(s, '/') >= 0 {
+		if _, _, _, ok := findBracketFractionEpisodeFast(s); ok {
+			return true
+		}
 	}
 	return false
 }
