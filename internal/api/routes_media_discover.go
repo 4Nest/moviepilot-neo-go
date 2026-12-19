@@ -342,7 +342,7 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 			Title:       streamingFallback.Title,
 			Year:        streamingFallback.Year,
 			PosterPath:  streamingFallback.PosterPath,
-			Overview:    streamingFallback.Overview,
+			Overview:    metadata.SanitizePlainTextOverview(streamingFallback.Overview),
 			VoteAverage: streamingFallback.VoteAvg,
 			Genres:      streamingFallback.Genres,
 			Extra: map[string]any{

@@ -73,6 +73,7 @@ import {
   useSearchShortcut,
 } from '@/design-system'
 import { api, apiRequest } from '@/lib/api/client'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { Cloud115AccountInfo, FileItem, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import { FileInfoDrawer } from './FileInfoDrawer'
@@ -2698,11 +2699,14 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                           </Badge>
                         )}
                       </div>
-                      {recognizeData.media_info.overview && (
-                        <p className="text-xs text-[var(--fg-secondary)] line-clamp-3 leading-5 mp-privacy">
-                          {recognizeData.media_info.overview}
-                        </p>
-                      )}
+                      {(() => {
+                        const recOverview = stripHtmlToPlainText(recognizeData.media_info.overview)
+                        return recOverview ? (
+                          <p className="text-xs text-[var(--fg-secondary)] line-clamp-3 leading-5 mp-privacy">
+                            {recOverview}
+                          </p>
+                        ) : null
+                      })()}
                     </div>
                   </div>
                 )}

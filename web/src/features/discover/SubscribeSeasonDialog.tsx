@@ -20,6 +20,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { EpisodeGroup, MediaItem, MediaSeason, SubscribeItem } from '@/lib/api/types'
 import { doesSubscribeMatchMedia, resolveMediaExternalIds } from './mediaHref'
 import {
@@ -456,7 +457,7 @@ export function SubscribeSeasonDialog({
             poster: resolvePoster(seasonMeta?.poster_path, media.poster_path) || undefined,
             backdrop: media.backdrop_path || undefined,
             vote: media.vote_average,
-            description: seasonMeta?.overview || media.overview,
+            description: stripHtmlToPlainText(seasonMeta?.overview || media.overview) || undefined,
           }
           const res = await api.post<{ success?: boolean; message?: string; data?: { id?: number } }>(
             'subscribe/',

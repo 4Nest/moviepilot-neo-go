@@ -437,4 +437,28 @@ describe('MediaDetailPage & PersonDetailPage 真实数据接通验证', () => {
       useUIStore.setState({ privacyMode: false })
     }
   })
+
+  it('MediaDetailPage 渲染含原始 HTML 标签的简介时展示干净纯文本且不裸露标签', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path.startsWith('media/anilist%3A195515')) {
+        return {
+          source: 'anilist',
+          type: '电视剧',
+          title: 'サイバーパンク: エッジランナーズ 2',
+          year: '2026',
+          anilist_id: 195515,
+          overview: '<i>Cyberpunk: Edgerunners 2</i><br><br>Night City &amp; survival.',
+          genres: ['Action', 'Drama', 'Sci-Fi'],
+          poster_path: 'https://s4.anilist.co/poster.jpg',
+        }
+      }
+      return []
+    })
+
+    const { container } = renderWithRouter(<MediaDetailPage />, '/media/anilist%3A195515?type=%E7%94%B5%E8%A7%86%E5%89%A7')
+
+    expect(await screen.findByText('Cyberpunk: Edgerunners 2 Night City & survival.')).toBeInTheDocument()
+    expect(container.textContent).not.toContain('<i>')
+    expect(container.textContent).not.toContain('<br>')
+  })
 })

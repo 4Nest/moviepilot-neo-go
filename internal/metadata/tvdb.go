@@ -340,7 +340,7 @@ func (c *TVDBClient) GetSeriesExtended(ctx context.Context, tvdbID string) (*dom
 		TMDBID:           tmdbID,
 		IMDBID:           imdbID,
 		TVDBID:           strconv.Itoa(d.ID),
-		Overview:         overview,
+		Overview:         SanitizePlainTextOverview(overview),
 		PosterPath:       strings.TrimSpace(d.Image),
 		VoteAverage:      d.Score,
 		Genres:           genres,
@@ -388,7 +388,7 @@ func (c *TVDBClient) GetSeriesEpisodesCalendar(ctx context.Context, tvdbID strin
 			Episode:       ep.Number,
 			AbsoluteIndex: ep.AbsoluteNumber,
 			Name:          strings.TrimSpace(ep.Name),
-			Overview:      strings.TrimSpace(ep.Overview),
+			Overview:      SanitizePlainTextOverview(ep.Overview),
 			AirDate:       strings.TrimSpace(ep.Aired),
 			Runtime:       ep.Runtime,
 			StillPath:     strings.TrimSpace(ep.Image),
@@ -443,7 +443,7 @@ func (c *TVDBClient) Search(ctx context.Context, query string, mediaType domain.
 			Year:          firstNonEmpty(extractYearStr(item.Year), extractYearStr(item.FirstAirTime)),
 			TVDBID:        strings.TrimSpace(item.TVDBID),
 			PosterPath:    strings.TrimSpace(item.ImageURL),
-			Overview:      strings.TrimSpace(item.Overview),
+			Overview:      SanitizePlainTextOverview(item.Overview),
 			ReleaseDate:   strings.TrimSpace(item.FirstAirTime),
 		})
 	}

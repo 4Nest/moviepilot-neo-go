@@ -65,6 +65,7 @@ import {
 import { formatCloudChannelLabel, formatGenreName, formatMediaTypeLabel } from '@/lib/displayLabels'
 import { formatPercentSafe, type NormalizedNeoWarpMetrics } from '@/lib/formatMetrics'
 import { resolveCloud115AvatarUrl, resolveMediaImageUrl } from '@/lib/mediaImage'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type {
   Cloud115AccountInfo,
   Cloud139StatusInfo,
@@ -1759,11 +1760,14 @@ export function MediaRecommendHeroWidget({
                   .filter(Boolean)
                   .join(' · ')}
               </div>
-              {active?.overview && (
-                <p className="mt-1 text-[12px] leading-[1.45] text-white/78 line-clamp-1 sm:line-clamp-2">
-                  {active.overview}
-                </p>
-              )}
+              {(() => {
+                const overviewText = stripHtmlToPlainText(active?.overview)
+                return overviewText ? (
+                  <p className="mt-1 text-[12px] leading-[1.45] text-white/78 line-clamp-1 sm:line-clamp-2">
+                    {overviewText}
+                  </p>
+                ) : null
+              })()}
               {activeIsPosterFallback && (
                 <span
                   aria-hidden="true"

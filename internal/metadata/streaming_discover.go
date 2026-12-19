@@ -594,7 +594,7 @@ func (c *StreamingDiscoverClient) DiscoverBilibili(ctx context.Context, req Disc
 		if indexShow != "" {
 			ovParts = append(ovParts, indexShow)
 		}
-		overview := strings.Join(ovParts, " · ")
+		overview := SanitizePlainTextOverview(strings.Join(ovParts, " · "))
 
 		if req.ExcludeShortDrama && IsShortDramaText(rawTitle, overview, nil, spec.IsAnimation) {
 			continue
@@ -836,7 +836,7 @@ func (c *StreamingDiscoverClient) DiscoverTencentVideo(ctx context.Context, req 
 				if timelong != "" {
 					ovParts = append(ovParts, timelong)
 				}
-				overview := strings.Join(ovParts, " · ")
+				overview := SanitizePlainTextOverview(strings.Join(ovParts, " · "))
 
 				areaTag := toString(p["area_name"])
 				if areaTag == "" {
@@ -1009,7 +1009,7 @@ func (c *StreamingDiscoverClient) DiscoverMangguo(ctx context.Context, req Disco
 		story := toString(doc["story"])
 		subtitle := toString(doc["subtitle"])
 		updateInfo := toString(doc["updateInfo"])
-		overview := story
+		overview := SanitizePlainTextOverview(story)
 		if overview == "" {
 			var ovParts []string
 			if subtitle != "" {
@@ -1018,7 +1018,7 @@ func (c *StreamingDiscoverClient) DiscoverMangguo(ctx context.Context, req Disco
 			if updateInfo != "" {
 				ovParts = append(ovParts, updateInfo)
 			}
-			overview = strings.Join(ovParts, " · ")
+			overview = SanitizePlainTextOverview(strings.Join(ovParts, " · "))
 		}
 
 		kindTags := cleanTokenList(doc["kind"])
