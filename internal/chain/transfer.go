@@ -4145,6 +4145,88 @@ func IsSupportedLocalVideoExt(ext string) bool {
 	return supportedLocalVideoExts[strings.ToLower(strings.TrimSpace(ext))]
 }
 
+// IsSupportedLocalCompanionExt 判断扩展名是否属于本地视频伴生字幕/外挂音轨文件。
+func IsSupportedLocalCompanionExt(ext string) bool {
+	return supportedCompanionExts[strings.ToLower(strings.TrimSpace(ext))]
+}
+
+// FindSiblingLocalCompanions 扫描与单个本地视频文件同目录、严格同 stem 的伴生字幕/音轨文件。
+// 复用 supportedCompanionExts 与 matchCompanionStemPrefix 规则，并排除属于同目录其他更长主视频/STRM 文件的伴生文件，
+// 绝不误匹配诸如 Movie-part2.srt、Movie (Director Cut).srt 或其他集数的字幕文件。
+func FindSiblingLocalCompanions(videoPath string) []string {
+	cleanVideo := filepath.Clean(strings.TrimSpace(videoPath))
+	if !filepath.IsAbs(cleanVideo) || cleanVideo == "/" || cleanVideo == "." {
+		return nil
+	}
+	base := filepath.Base(cleanVideo)
+	ext := filepath.Ext(base)
+	if !IsSupportedLocalVideoExt(ext) {
+		return nil
+	}
+	videoStem := strings.TrimSuffix(base, ext)
+	if videoStem == "" {
+		return nil
+	}
+	dir := filepath.Dir(cleanVideo)
+	if dir == "" || dir == "/" || dir == "." {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+
+	// 收集同目录其他存活主文件（视频 / .strm）基础名，防止当前 stem 恰好是另一更长主文件名的前缀时误删对方伴生文件
+	var otherPrimaryStems []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.EqualFold(name, base) || strings.HasPrefix(name, ".") {
+			continue
+		}
+		entExt := filepath.Ext(name)
+		if strings.EqualFold(entExt, ".strm") || IsSupportedLocalVideoExt(entExt) {
+			if st := strings.TrimSuffix(name, entExt); st != "" && !strings.EqualFold(st, videoStem) {
+				otherPrimaryStems = append(otherPrimaryStems, st)
+			}
+		}
+	}
+
+	var matched []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !IsSupportedLocalCompanionExt(filepath.Ext(name)) {
+			continue
+		}
+		if _, ok := matchCompanionStemPrefix(name, videoStem); !ok {
+			continue
+		}
+		belongsToOther := false
+		for _, otherStem := range otherPrimaryStems {
+			if len(otherStem) > len(videoStem) {
+				if _, ok := matchCompanionStemPrefix(name, otherStem); ok {
+					belongsToOther = true
+					break
+				}
+			}
+		}
+		if belongsToOther {
+			continue
+		}
+		matched = append(matched, filepath.Join(dir, name))
+	}
+	sort.Strings(matched)
+	return matched
+}
+
 // CollectLocalVideoFilesForMedia 安全扫描本地路径下待整理的正片视频/光盘实体：
 // - BDMV 蓝光原盘（单碟或多碟）统一返回包含 BDMV/ 的原盘根目录，整文件夹原样迁移并补齐 15 个标准目录；
 // - DVD (VIDEO_TS) 保持剔除菜单挑主正片，.iso 镜像原样保留；
