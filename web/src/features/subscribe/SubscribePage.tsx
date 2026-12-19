@@ -45,7 +45,6 @@ import {
   Dialog,
   DialogBody,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -75,7 +74,7 @@ import type { MediaItem, SubscribeCalendarItem, SubscribeItem, SubscribeSearchSt
 import { formatEpisodeNumbersRange } from '@/lib/formatEpisodes'
 import { useUIStore } from '@/stores/uiStore'
 import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
-import { isSiteAuthRequiredSignal } from '@/features/sites/useSiteAuthStatus'
+import { isSiteAuthRequiredSignal, useSiteAuthStatus } from '@/features/sites/useSiteAuthStatus'
 import { SubscribeCard } from './SubscribeCard'
 import { SubscribeDecisionDialog } from './SubscribeDecisionDialog'
 import { SubscribeFilesDialog } from './SubscribeFilesDialog'
@@ -117,19 +116,19 @@ interface SubscribeHistoryItem {
   total_episode?: number
 }
 
-const STATE_FILTER_OPTIONS: Array<{ value: SubscribeStateFilter; label: string }> = [
+const STATE_FILTER_OPTIONS: Array<{ value: SubscribeStateFilter; label: string; title?: string }> = [
   { value: 'all', label: '全部状态' },
   { value: 'R', label: '订阅中' },
-  { value: 'H', label: '完结洗版待机' },
+  { value: 'H', label: '洗版待机', title: '已完结，持续监控更优画质' },
   { value: 'S', label: '已暂停' },
   { value: 'P', label: '待定' },
   { value: 'completed', label: '已完成' },
 ]
 
-const DESKTOP_STATE_SEGMENTS: Array<{ value: SubscribeStateFilter; label: string }> = [
+const DESKTOP_STATE_SEGMENTS: Array<{ value: SubscribeStateFilter; label: string; title?: string }> = [
   { value: 'all', label: '全部' },
   { value: 'R', label: '订阅中' },
-  { value: 'H', label: '完结洗版待机' },
+  { value: 'H', label: '洗版待机', title: '已完结，持续监控更优画质' },
   { value: 'S', label: '已暂停' },
 ]
 
@@ -260,6 +259,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const [draggingSubId, setDraggingSubId] = useState<number | null>(null)
   const [dragOverSubId, setDragOverSubId] = useState<number | null>(null)
   const desktopSearchRef = useRef<HTMLInputElement | null>(null)
+  const siteAuth = useSiteAuthStatus()
 
   const handleViewModeChange = (next: SubscribeViewMode) => {
     setViewMode(next)
@@ -1503,20 +1503,15 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     () => SORT_OPTIONS.find(opt => opt.value === sortBy)?.label || '最近更新',
     [sortBy],
   )
+  const hasActiveListFilter = allSubs.length > 0 && Boolean(searchKeyword.trim() || stateFilter !== 'all')
+  const showEmptyCreateCta = !listQuery.isLoading && !listQuery.isError && filteredSubs.length === 0 && !hasActiveListFilter
 
   return (
     <div className="space-y-3.5">
-      {/* 精简独立页头：静默语义 <h1> + 右侧主控（桌面端零冗余筛选按钮，≤2 决策点） */}
+      {/* 精简独立页头：对齐 DashboardPage 纯字 PageHeader 风格 + 右侧主控（单屏唯一主按钮） */}
       <div className="flex items-center justify-between gap-2.5 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="h-7 w-7 xl:h-8 xl:w-8 rounded-[8px] xl:rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-            {isMovieView ? (
-              <Film className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
-            ) : (
-              <Tv className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
-            )}
-          </span>
-          <h1 className="text-[18px] xl:text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
             {currentTypeTitle}
           </h1>
           <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
@@ -1561,6 +1556,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                     <button
                       key={opt.value}
                       type="button"
+                      title={opt.title}
                       onClick={() => setStateFilter(opt.value)}
                       className={cn(
                         'mp-tile h-7 px-2 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
@@ -1662,8 +1658,12 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* 页内主操作：新建订阅 */}
-          <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+          {/* 页内主操作：新建订阅（未认证/空态/排序态自动降级为 secondary，确保单屏唯一实底主按钮） */}
+          <Button
+            variant={siteAuth.unauthenticated || showEmptyCreateCta || sortMode ? 'secondary' : 'primary'}
+            size="sm"
+            onClick={() => setCreateOpen(true)}
+          >
             <Plus className="h-3.5 w-3.5" />
             <span>新建订阅</span>
           </Button>
@@ -1698,7 +1698,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             value={searchKeyword}
             onValueChange={setSearchKeyword}
             aria-label="搜索订阅片名、备注或规则组"
-            placeholder="搜索片名 / 备注 / 规则组 (按 / 聚焦)"
+            placeholder="搜索片名、备注或规则组"
+            shortcutHint="/"
             className="w-[224px] lg:w-[264px]"
           />
           <SegmentedControl<SubscribeStateFilter>
@@ -2061,7 +2062,11 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 </Button>
               ) : (
                 <div className="flex items-center justify-center gap-2 flex-wrap">
-                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                  <Button
+                    variant={siteAuth.unauthenticated ? 'secondary' : 'primary'}
+                    size="sm"
+                    onClick={() => setCreateOpen(true)}
+                  >
                     <Plus className="h-3.5 w-3.5" />
                     新建订阅
                   </Button>
@@ -2186,7 +2191,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle>订阅历史</DialogTitle>
-            <DialogDescription>查看已完成或归档的历史订阅记录，支持按类型筛选与清理</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">

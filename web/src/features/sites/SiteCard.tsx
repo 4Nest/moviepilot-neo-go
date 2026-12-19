@@ -309,7 +309,7 @@ export function SiteCard({
                   <div className="h-3.5 flex items-center justify-end text-[11px] text-[var(--fg-muted)] leading-none mb-1.5">
                     <span>分享率</span>
                   </div>
-                  <div className={cn('text-[13.5px] font-semibold leading-none mp-privacy', ratioToneCls)}>
+                  <div className={cn('text-[13.5px] font-semibold leading-none tabular-nums mp-privacy', ratioToneCls)}>
                     {formatRatio(userData?.ratio)}
                   </div>
                 </div>

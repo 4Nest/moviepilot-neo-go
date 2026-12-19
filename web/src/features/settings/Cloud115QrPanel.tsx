@@ -704,7 +704,7 @@ export function Cloud115QrPanel({
     if (!currentSavedCookie) return
     const ok = await copyTextToClipboard(currentSavedCookie)
     if (ok) {
-      toast.success(`已复制${COOKIE_APP_SHORT_LABELS[cookieApp]} Cookie，可直接粘贴至其他服务共用`)
+      toast.success(`已复制 ${COOKIE_APP_SHORT_LABELS[cookieApp]} Cookie`)
     } else {
       toast.error('复制失败，请聚焦输入框手动全选复制')
     }
@@ -1230,7 +1230,7 @@ export function Cloud115QrModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>115 双通道授权管理</DialogTitle>
-          <DialogDescription>分别管理 OpenAPI（上传/同步）与 Cookie（302 直链）通道凭证，授权后立即热生效。</DialogDescription>
+          <DialogDescription>OpenAPI 用于上传同步，Cookie 用于 302 直链，授权即生效</DialogDescription>
         </DialogHeader>
         <DialogBody>
           {open && (

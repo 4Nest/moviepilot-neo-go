@@ -64,6 +64,7 @@ import {
 } from './SiteEditDialog'
 import { SiteSettingsTab } from './SiteSettingsTab'
 import { SiteAuthRequiredNotice } from './SiteAuthRequiredNotice'
+import { useSiteAuthStatus } from './useSiteAuthStatus'
 import {
   SITE_STATUS_FILTER_OPTIONS,
   getApiFailureMessage,
@@ -89,6 +90,7 @@ function loadSiteViewMode(): SiteViewMode {
 
 export default function SitesPage() {
   const qc = useQueryClient()
+  const siteAuth = useSiteAuthStatus()
   const [searchParams, setSearchParams] = useSearchParams()
   const activeTab: 'list' | 'setting' = searchParams.get('tab') === 'setting' ? 'setting' : 'list'
   const settingsConfirmLeaveRef = useRef<((proceed: () => void) => void) | null>(null)
@@ -676,7 +678,16 @@ export default function SitesPage() {
               <CloudDownload className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">CookieCloud 同步</span>
             </Button>
-            <Button size="sm" variant="primary" onClick={openCreateDialog}>
+            <Button
+              size="sm"
+              variant={
+                siteAuth.unauthenticated ||
+                (activeTab === 'list' && !sitesQ.isLoading && !sitesQ.isError && sites.length === 0)
+                  ? 'secondary'
+                  : 'primary'
+              }
+              onClick={openCreateDialog}
+            >
               <Plus className="h-3.5 w-3.5" />
               新增站点
             </Button>
@@ -1036,7 +1047,7 @@ export default function SitesPage() {
                 title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
                 description={
                   sites.length === 0
-                    ? '可点击右上角「新增站点」手动配置，或通过 CookieCloud 一键同步站点'
+                    ? '手动添加站点或通过 CookieCloud 同步'
                     : '可尝试清空关键词或切换筛选条件'
                 }
                 action={
@@ -1052,7 +1063,16 @@ export default function SitesPage() {
                     >
                       重置筛选
                     </Button>
-                  ) : undefined
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant={siteAuth.unauthenticated ? 'secondary' : 'primary'}
+                      onClick={openCreateDialog}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      新增站点
+                    </Button>
+                  )
                 }
               />
             </div>

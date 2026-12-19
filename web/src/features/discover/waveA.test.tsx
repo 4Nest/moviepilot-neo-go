@@ -1009,9 +1009,9 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(screen.queryByText('Emby 删片二次确认')).not.toBeInTheDocument()
     expect((screen.getByLabelText('反代监听端口') as HTMLInputElement).value).toBe('8197')
 
-    // 点击「跳过引导，直接进入」→ 弹出确认框点击「确认跳过」→ 调用 POST system/setup-wizard { skip: true }
+    // 点击「跳过引导」→ 弹出确认框点击「确认跳过」→ 调用 POST system/setup-wizard { skip: true }
     mockedPost.mockResolvedValueOnce({ success: true })
-    const skipButtons = screen.getAllByRole('button', { name: /跳过引导，直接进入/ })
+    const skipButtons = screen.getAllByRole('button', { name: /跳过引导/ })
     fireEvent.click(skipButtons[0])
     fireEvent.click(await screen.findByRole('button', { name: '确认跳过' }))
     await waitFor(() => {

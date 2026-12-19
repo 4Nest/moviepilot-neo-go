@@ -1258,7 +1258,11 @@ export default function SetupWizardPage() {
                   </Badge>
                 )}
               </div>
-              <p className="text-xs text-[var(--fg-muted)]">仅填写需要变更的项目，已配置项将无损保留</p>
+              <p className="text-xs text-[var(--fg-muted)]">
+                {meta.completed || meta.autoDetected
+                  ? '未修改项将保持原配置'
+                  : '完成基础配置后即可开始追更，可随时跳过'}
+              </p>
             </div>
           </div>
 
@@ -1271,7 +1275,7 @@ export default function SetupWizardPage() {
               onClick={() => setSkipConfirmOpen(true)}
             >
               <SkipForward className="h-3.5 w-3.5" />
-              跳过引导，直接进入
+              跳过引导
             </Button>
             <Badge tone="accent" className="tabular-nums">
               {step} / {STEPS.length}
@@ -1528,7 +1532,7 @@ export default function SetupWizardPage() {
                   ) : siteAuthMode === 'skip' ? (
                     <div className="space-y-3">
                       <InlineNote tone="warn">
-                        已选择暂时跳过站点认证。跳过后仍可顺利进入系统，但私有站点管理、资源搜索与自动订阅等功能需完成认证方可使用；之后可随时前往「站点 → 站点配置」完成认证。
+                        已跳过认证；站点、搜索与自动订阅需在「站点配置」认证后启用。
                       </InlineNote>
                       <div>
                         <Button
@@ -1586,10 +1590,6 @@ export default function SetupWizardPage() {
                       />
 
                       <FieldError message={fieldErrors.siteAuth} />
-
-                      <InlineNote tone="neutral">
-                        若暂未准备好站点凭据，可点击「暂时跳过，稍后配置」继续完成向导；跳过后站点管理、搜索与订阅等功能需完成认证方可使用。
-                      </InlineNote>
                     </div>
                   )}
                 </div>

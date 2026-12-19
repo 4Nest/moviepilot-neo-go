@@ -16,7 +16,6 @@ import {
   Dialog,
   DialogBody,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -349,7 +348,6 @@ export function WorkflowTemplateDialog({
             <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
             从内置模板创建工作流
           </DialogTitle>
-          <DialogDescription>选择一个高频自动化场景模板一键生成编排画布，创建后可继续微调节点参数。</DialogDescription>
         </DialogHeader>
 
         <DialogBody className="space-y-4">

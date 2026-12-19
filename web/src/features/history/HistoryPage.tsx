@@ -989,7 +989,7 @@ export default function HistoryPage() {
         <span className={nameClass}>{split.name || split.dir}</span>
       )
     const pathTextClass = cn(
-      'flex-1 min-w-0 text-[12px] leading-[1.42]',
+      'flex-1 min-w-0 text-[12px] leading-[1.42] tabular-nums',
       pathExpanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
     )
     const copyBtnClass =
@@ -1287,7 +1287,7 @@ export default function HistoryPage() {
                   <span className="opacity-45">·</span>
                 </>
               )}
-              <span title={timeMeta.full}>{timeMeta.compact}</span>
+              <span title={timeMeta.full} className="tabular-nums">{timeMeta.compact}</span>
             </div>
           </div>
         </td>
@@ -1666,12 +1666,12 @@ export default function HistoryPage() {
                     }
                   }
                 }}
-                placeholder="搜索 (支持 * ?，按 / 聚焦)"
+                placeholder="搜索片名或路径（支持 * ?）"
                 aria-label="搜索 (支持 * ? 通配符)"
                 className="pl-8 pr-14 h-8 text-xs"
               />
               <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
-                {searchInput && (
+                {searchInput ? (
                   <button
                     type="button"
                     onClick={() => applySearchValue('')}
@@ -1681,6 +1681,13 @@ export default function HistoryPage() {
                   >
                     <X className="h-3 w-3" />
                   </button>
+                ) : (
+                  <kbd
+                    aria-hidden="true"
+                    className="pointer-events-none hidden sm:inline-flex items-center justify-center h-[18px] min-w-[18px] px-1 mr-0.5 rounded-[4px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]"
+                  >
+                    /
+                  </kbd>
                 )}
                 {searchSuggestions.length > 0 && (
                   <button
@@ -2389,7 +2396,7 @@ export default function HistoryPage() {
                       <span
                         title={safeTitle(item.src)}
                         className={cn(
-                          'flex-1 min-w-0 text-[var(--fg-secondary)] mp-privacy',
+                          'flex-1 min-w-0 text-[var(--fg-secondary)] tabular-nums mp-privacy',
                           expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
                         )}
                       >
@@ -2420,7 +2427,7 @@ export default function HistoryPage() {
                       <span
                         title={safeTitle(item.dest)}
                         className={cn(
-                          'flex-1 min-w-0 text-[var(--fg-primary)] font-medium mp-privacy',
+                          'flex-1 min-w-0 text-[var(--fg-primary)] font-medium tabular-nums mp-privacy',
                           expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
                         )}
                       >
@@ -2970,7 +2977,6 @@ export default function HistoryPage() {
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle>整理与云盘上传队列</DialogTitle>
-            <DialogDescription>实时展示云盘秒传校验、延迟等待秒传及分片上传进度</DialogDescription>
           </DialogHeader>
           <DialogBody className="p-0">
             {queueQ.isLoading && activeQueueItems.length === 0 ? (
@@ -3030,7 +3036,7 @@ export default function HistoryPage() {
             </span>
           ) : undefined
         }
-        confirmText="确认取消"
+        confirmText="取消上传"
         tone="danger"
         loading={cancelMut.isPending}
         onConfirm={() => {

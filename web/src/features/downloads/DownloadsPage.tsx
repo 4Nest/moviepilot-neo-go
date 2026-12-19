@@ -444,12 +444,12 @@ function DownloadingCard({
           <span className="inline-flex items-center gap-0.5 text-[var(--status-info)]">
             <ArrowDown className="h-[14px] w-[14px] shrink-0" aria-hidden="true" />
             <span className="sr-only">下载速率 </span>
-            <span className="mp-privacy">{formatTaskSpeed(task.dlspeed)}</span>
+            <span className="mp-privacy tabular-nums">{formatTaskSpeed(task.dlspeed)}</span>
           </span>
           <span className="inline-flex items-center gap-0.5 text-[var(--status-ok)]">
             <ArrowUp className="h-[14px] w-[14px] shrink-0" aria-hidden="true" />
             <span className="sr-only">上传速率 </span>
-            <span className="mp-privacy">{formatTaskSpeed(task.upspeed)}</span>
+            <span className="mp-privacy tabular-nums">{formatTaskSpeed(task.upspeed)}</span>
           </span>
         </div>
 
@@ -1005,7 +1005,11 @@ export default function DownloadsPage() {
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', tasksQ.isFetching && 'animate-spin')} />
               </Button>
-              <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
+              <Button
+                size="sm"
+                variant={!tasksQ.isLoading && !tasksQ.isError && rawTasks.length === 0 ? 'secondary' : 'primary'}
+                onClick={() => setAddOpen(true)}
+              >
                 <Plus className="h-3.5 w-3.5" />
                 添加种子
               </Button>
@@ -1076,12 +1080,12 @@ export default function DownloadsPage() {
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-info)]">
               <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总下载速率 </span>
-              <span className="mp-privacy">{formatSpeed(counts.totalDlSpeed)}</span>
+              <span className="mp-privacy tabular-nums">{formatSpeed(counts.totalDlSpeed)}</span>
             </span>
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-ok)]">
               <ArrowUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总上传速率 </span>
-              <span className="mp-privacy">{formatSpeed(counts.totalUlSpeed)}</span>
+              <span className="mp-privacy tabular-nums">{formatSpeed(counts.totalUlSpeed)}</span>
             </span>
             <span className="text-[var(--fg-muted)]">
               共 <strong className="font-semibold text-[var(--fg-secondary)]">{rawTasks.length}</strong> 项活跃任务
@@ -1206,7 +1210,7 @@ export default function DownloadsPage() {
             }
             description={
               rawTasks.length === 0
-                ? '可点击右上角「添加种子」提交磁力链接或种子文件'
+                ? '暂无进行中的下载任务'
                 : '可切换上方状态页签或清空关键词查看其余任务'
             }
             action={
@@ -1221,11 +1225,19 @@ export default function DownloadsPage() {
                 >
                   清除筛选
                 </Button>
-              ) : activeClient ? (
-                <Button size="sm" variant="secondary" onClick={() => setActiveClient('')}>
-                  查看全部下载器
-                </Button>
-              ) : undefined
+              ) : (
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    添加种子
+                  </Button>
+                  {activeClient && (
+                    <Button size="sm" variant="secondary" onClick={() => setActiveClient('')}>
+                      查看全部下载器
+                    </Button>
+                  )}
+                </div>
+              )
             }
           />
         </div>

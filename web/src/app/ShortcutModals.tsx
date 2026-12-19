@@ -303,7 +303,7 @@ function RecognizeModal({
             <ScanText className="h-4 w-4 text-[var(--accent-text)]" />
             名称识别
           </DialogTitle>
-          <DialogDescription>输入标题或文件名并可叠加临时识别词，实时查看 NeoLex v2 解析与整理路径预览</DialogDescription>
+          <DialogDescription>输入片名或文件名，实时预览识别与重命名路径</DialogDescription>
         </DialogHeader>
         <DialogBody className="p-0 flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden">
           <div className="flex flex-col lg:flex-row flex-1 min-h-0 lg:overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
@@ -967,7 +967,7 @@ export function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpen
             <BookText className="h-4 w-4 text-[var(--accent-text)]" />
             自定义词表
           </DialogTitle>
-          <DialogDescription>6 大词表分区修改后实时热更新至 NeoLex v2 词法与整理引擎，无需重启</DialogDescription>
+          <DialogDescription>保存后立即生效，无需重启</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-2.5 sm:gap-3.5 overflow-y-auto">
           {/* 6 分区切换条（平滑滑块指示器 + 条数统计 + 脏标） */}
@@ -1356,7 +1356,7 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
             <FlaskConical className="h-4 w-4 text-[var(--accent-text)]" />
             过滤规则测试
           </DialogTitle>
-          <DialogDescription>验证单条种子标题在 L1-L3 结构化过滤与优先级打分引擎中的裁决账单</DialogDescription>
+          <DialogDescription>输入种子标题，查看过滤命中与优先级打分</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4 max-h-[68vh]">
           <div className="space-y-3">
@@ -1504,7 +1504,6 @@ function SchedulerModal({ open, onOpenChange }: { open: boolean; onOpenChange: (
             <Clock className="h-4 w-4 text-[var(--accent-text)]" />
             定时服务
           </DialogTitle>
-          <DialogDescription>查看当前全部调度作业并按需手动立即触发</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-2 max-h-[60vh]">
           {jobsQ.isLoading ? (

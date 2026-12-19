@@ -2509,7 +2509,8 @@ export default function WorkflowsPage() {
                   size="sm"
                   value={search}
                   onValueChange={setSearch}
-                  placeholder="搜索工作流 (按 / 聚焦)"
+                  placeholder="搜索工作流"
+                  shortcutHint="/"
                   aria-label="搜索工作流"
                   className="w-full sm:w-44 lg:w-52"
                 />

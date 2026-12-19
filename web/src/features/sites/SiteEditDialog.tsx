@@ -1009,7 +1009,7 @@ export function SiteImportDialog({
         }
       }
       if (created === 0 && failed > 0) {
-        toast.error(`导入失败：共 ${failed} 条全部写入失败，请检查配置格式或服务端状态后重试`)
+        toast.error(`${failed} 条站点导入失败，请检查格式后重试`)
         return
       }
       toast.success(`导入完成：新增 ${created}，跳过 ${skipped}${failed > 0 ? `，失败 ${failed}` : ''}`)

@@ -1640,25 +1640,35 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
               ref={filterInputRef}
               value={search}
               onChange={e => setSearch(e.target.value)}
-              placeholder="过滤名称 (* 通配符，/ 聚焦)"
+              placeholder="过滤当前目录（支持 *）"
               aria-label="按名称过滤当前目录（支持 * 与 ? 通配符）"
-              className="pl-8 pr-8 h-8 max-sm:h-10 text-xs"
+              className={cn('pl-8 h-8 max-sm:h-10 text-xs', search ? 'pr-8' : 'pr-14 sm:pr-14')}
             />
-            <button
-              type="button"
-              onClick={() => setCaseSensitive(prev => !prev)}
-              title={caseSensitive ? '区分大小写（已开启）' : '忽略大小写（点击开启区分大小写）'}
-              aria-label="区分大小写"
-              aria-pressed={caseSensitive}
-              className={cn(
-                'mp-touch-target absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer',
-                caseSensitive
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                  : 'text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+            <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-1">
+              {!search && (
+                <kbd
+                  aria-hidden="true"
+                  className="pointer-events-none hidden sm:inline-flex items-center justify-center h-[18px] min-w-[18px] px-1 rounded-[4px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]"
+                >
+                  /
+                </kbd>
               )}
-            >
-              <CaseSensitive className="h-3.5 w-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() => setCaseSensitive(prev => !prev)}
+                title={caseSensitive ? '区分大小写（已开启）' : '忽略大小写（点击开启区分大小写）'}
+                aria-label="区分大小写"
+                aria-pressed={caseSensitive}
+                className={cn(
+                  'mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer',
+                  caseSensitive
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                <CaseSensitive className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           {/* 4. 右侧动作组：多选批量条 / 高频带标签按钮（新建 + 多选 + 更多） */}
@@ -2924,7 +2934,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>{currentStorageMeta.name} · 默认路径与快捷目录</DialogTitle>
-            <DialogDescription>配置当前存储默认打开的目录路径，或一键跳转至常用媒体目录</DialogDescription>
+            <DialogDescription>设置默认打开路径或快速跳转常用目录</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-4">
             <div className="space-y-2">

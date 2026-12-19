@@ -222,7 +222,6 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
             <Wifi className="h-4 w-4 text-[var(--accent-text)]" />
             网络连通性测试
           </DialogTitle>
-          <DialogDescription>检测元数据服务、下载器、媒体服务器及外部接口连通性与耗时</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3 max-h-[64vh]">
           <Well padding="sm" className="flex items-center justify-between gap-3 flex-wrap">
@@ -549,7 +548,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
             <span>缓存管理</span>
             {!statsQ.isError && stats?.engine && <Badge tone="accent">{stats.engine}</Badge>}
           </DialogTitle>
-          <DialogDescription>查看实时内存缓存分桶命中率并按分区安全清理</DialogDescription>
+          <DialogDescription>清理缓存不影响数据库与已入库文件</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4 max-h-[68vh]">
           {statsQ.isLoading ? (

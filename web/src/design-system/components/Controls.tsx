@@ -138,6 +138,7 @@ export function Select({
 export interface SegmentedOption<T extends string = string> {
   value: T
   label: string
+  title?: string
   icon?: React.ReactNode
   badge?: number | string
   extra?: React.ReactNode
@@ -273,6 +274,7 @@ export function SegmentedControl<T extends string = string>({
             }}
             type="button"
             role={roleMode === 'tab' ? 'tab' : 'radio'}
+            title={opt.title}
             aria-checked={roleMode === 'radio' ? active : undefined}
             aria-selected={roleMode === 'tab' ? active : undefined}
             disabled={opt.disabled}

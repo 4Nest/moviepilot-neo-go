@@ -482,9 +482,9 @@ export function StoragePathPickerDialog({
                   <div className="text-xs font-medium text-[var(--fg-secondary)]">
                     {search.trim() ? '无匹配子文件夹' : '当前目录下无子文件夹'}
                   </div>
-                  <div className="text-[11px] text-[var(--fg-muted)]">
+                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                     {fileCount > 0
-                      ? `包含 ${fileCount} 个文件，可直接点击右下角「选择此目录」`
+                      ? `含 ${fileCount} 个文件`
                       : '可直接选择当前目录，或点击上方新建文件夹'}
                   </div>
                 </div>

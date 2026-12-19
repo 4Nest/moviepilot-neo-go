@@ -825,7 +825,7 @@ export default function ProfilePage() {
                     </Button>
                   )}
                 </div>
-                <p className="mt-2 text-xs text-[var(--fg-secondary)]">支持 PNG / JPG / WebP，最大 2MB</p>
+                <p className="mt-2 text-xs text-[var(--fg-secondary)] tabular-nums">PNG / JPG / WebP · 最大 2MB</p>
               </div>
 
               {/* 快捷外观与退出入口 */}
@@ -925,7 +925,7 @@ export default function ProfilePage() {
                     <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3">
                       <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-secondary)]">
                         <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        通知渠道账号绑定（用于精准定向推送）
+                        通知渠道账号绑定
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                         <div>
@@ -1616,7 +1616,7 @@ export default function ProfilePage() {
         >
           <DialogHeader>
             <DialogTitle>绑定身份验证器 (OTP)</DialogTitle>
-            <DialogDescription>使用手机验证器扫描下方二维码或手动录入密钥，并输入 6 位动态验证码</DialogDescription>
+            <DialogDescription>扫码或录入密钥，输入 6 位动态码完成绑定</DialogDescription>
           </DialogHeader>
           <form
             onSubmit={e => {
@@ -1704,7 +1704,7 @@ export default function ProfilePage() {
               <Fingerprint className="h-4 w-4 text-[var(--accent-text)]" />
               注册 Passkey 通行密钥
             </DialogTitle>
-            <DialogDescription>绑定本机 Touch ID / Face ID / Windows Hello 或硬件安全密钥实现无密码登录</DialogDescription>
+            <DialogDescription>绑定本机生物识别或硬件密钥，支持无密码登录</DialogDescription>
           </DialogHeader>
           <form
             onSubmit={e => {
@@ -1830,7 +1830,7 @@ export default function ProfilePage() {
         onOpenChange={setLogoutOpen}
         title="退出登录"
         description="确定退出当前账号会话并返回登录页？"
-        confirmText="确认退出"
+        confirmText="退出登录"
         cancelText="取消"
         tone="danger"
         onConfirm={async () => {
