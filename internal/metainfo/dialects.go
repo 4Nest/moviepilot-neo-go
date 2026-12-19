@@ -3384,6 +3384,25 @@ var (
 	reBDMVStreamFile  = regexp.MustCompile(`^\d{5}$`)
 )
 
+// isGenericContainerDirName 判断目录名是否属于常见的泛化媒体库/下载根容器目录（不含年份或显式 ID），
+// 防止回溯作品目录时把监控根目录名（如 Movie / Downloads / 电影）误当唯一片名发起无年份盲搜。
+func isGenericContainerDirName(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "电影", "電影", "电视剧", "電視劇", "剧集", "劇集", "下载", "下載":
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "movie", "movies", "tv", "tvs", "tv show", "tv shows", "tvshow", "tvshows", "series", "download", "downloads":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseDialectDArchiveCfg(tree LexTree, raw string, cfg dialectParseCfg) dialectEvidence {
 	ev := dialectEvidence{Dialect: domain.DialectArchive, Type: domain.MediaTypeUnknown}
 
@@ -3418,6 +3437,13 @@ func parseDialectDArchiveCfg(tree LexTree, raw string, cfg dialectParseCfg) dial
 				mergeAnchor(&dirAnchor, anc)
 			}
 		}
+		_, _, isArchDir := parseArchiveDirFast(stripped)
+		// 跳过裸泛化媒体库/下载根容器目录（如 Movie / Movies / TV / Downloads / 电影 / 电视剧），
+		// 严禁把监控根目录名当成唯一片名回退盲搜（例如裸 Movie 误命中《电影43》）；
+		// 注意带 (Year) 或显式锚点的同名作品目录（如 `Movie (2020)`）不受影响。
+		if !anc.HasAny() && !isArchDir && isGenericContainerDirName(stripped) {
+			continue
+		}
 		// 目录本身若是标准归档命名 `Title (Year)` 或含显式 ID，即为作品根目录
 		if workDir == "" {
 			workDir = stripped
@@ -3426,7 +3452,6 @@ func parseDialectDArchiveCfg(tree LexTree, raw string, cfg dialectParseCfg) dial
 				dirGroup = cfg.groupMatcher.Match(stripped)
 			}
 		}
-		_, _, isArchDir := parseArchiveDirFast(stripped)
 		if anc.HasAny() || isArchDir {
 			workDir = stripped
 			break

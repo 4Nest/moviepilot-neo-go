@@ -184,7 +184,7 @@ func (d *ActionDeps) now() time.Time {
 
 func (d *ActionDeps) allowedMediaExts() map[string]struct{} {
 	exts := []string{
-		".mp4", ".mkv", ".ts", ".iso", ".rmvb", ".avi", ".mov", ".mpeg", ".mpg", ".wmv", ".3gp", ".asf", ".m4v", ".flv", ".m2ts", ".strm", ".tp", ".f4v",
+		".mp4", ".mkv", ".ts", ".iso", ".rmvb", ".avi", ".mov", ".mpeg", ".mpg", ".wmv", ".3gp", ".asf", ".m4v", ".flv", ".m2ts", ".bdmv", ".strm", ".tp", ".f4v",
 		".srt", ".ass", ".ssa", ".sup", ".sub", ".vtt",
 		".flac", ".mp3", ".aac", ".m4a", ".wav", ".ogg",
 	}

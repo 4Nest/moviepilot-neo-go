@@ -36,6 +36,7 @@ type cloudDirExpandResult struct {
 	PreloadedU115   map[string][]cloud115.FileItem
 	PreloadedU139   map[string][]cloud139.FileItem
 	SkippedBlurays  int
+	ExcludedByWords int
 }
 
 func isExplicitManualDirItem(it manualTransferFileItem) bool {
@@ -110,7 +111,8 @@ func (s *Server) expandCloudManualTransferItem(
 			return nil, fmt.Errorf("遍历 115 目录 %s 失败: %w", normPath, err)
 		}
 		res.SkippedBlurays = skippedBD
-		res.Items = filterAndBuildCloudManualItems("u115", normPath, collected)
+		matcher := chain.LoadTransferExcludeMatcher(ctx, s.deps.DB)
+		res.Items, res.ExcludedByWords = filterAndBuildCloudManualItems("u115", normPath, collected, matcher)
 		return res, nil
 
 	case "u139":
@@ -153,7 +155,8 @@ func (s *Server) expandCloudManualTransferItem(
 			return nil, fmt.Errorf("遍历移动云盘目录 %s 失败: %w", normPath, err)
 		}
 		res.SkippedBlurays = skippedBD
-		res.Items = filterAndBuildCloudManualItems("u139", normPath, collected)
+		matcher := chain.LoadTransferExcludeMatcher(ctx, s.deps.DB)
+		res.Items, res.ExcludedByWords = filterAndBuildCloudManualItems("u139", normPath, collected, matcher)
 		return res, nil
 
 	default:
@@ -354,10 +357,10 @@ func (s *Server) walkCloud139VideoFiles(
 	return out, skippedBlurays, nil
 }
 
-// filterAndBuildCloudManualItems 复用 TransferChain 正片除杂逻辑，剔除云端目录中的 Sample/Menu/NCOP/PV 等噪音文件并按路径排序。
-func filterAndBuildCloudManualItems(storageSlug, rootPath string, raw []rawCloudVideoCandidate) []manualTransferFileItem {
+// filterAndBuildCloudManualItems 复用 TransferChain 正片除杂逻辑与整理屏蔽词匹配器，剔除云端目录中的噪音及屏蔽文件并按路径排序。
+func filterAndBuildCloudManualItems(storageSlug, rootPath string, raw []rawCloudVideoCandidate, excludeMatcher *chain.TransferExcludeMatcher) ([]manualTransferFileItem, int) {
 	if len(raw) == 0 {
-		return nil
+		return nil, 0
 	}
 	byPath := make(map[string]rawCloudVideoCandidate, len(raw))
 	paths := make([]string, 0, len(raw))
@@ -370,6 +373,12 @@ func filterAndBuildCloudManualItems(storageSlug, rootPath string, raw []rawCloud
 	}
 	sort.Strings(paths)
 	keptPaths := chain.FilterFeatureVideoFiles(paths, rootPath)
+	excludedCount := 0
+	if excludeMatcher != nil && !excludeMatcher.IsEmpty() {
+		var excluded []chain.ExcludedTransferPath
+		keptPaths, excluded = excludeMatcher.FilterPaths(keptPaths, rootPath)
+		excludedCount = len(excluded)
+	}
 	out := make([]manualTransferFileItem, 0, len(keptPaths))
 	for _, p := range keptPaths {
 		c, ok := byPath[p]
@@ -387,5 +396,5 @@ func filterAndBuildCloudManualItems(storageSlug, rootPath string, raw []rawCloud
 			SearchRoot: rootPath,
 		})
 	}
-	return out
+	return out, excludedCount
 }

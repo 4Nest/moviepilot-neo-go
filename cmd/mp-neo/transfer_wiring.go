@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -1472,7 +1473,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		return nil
 	}
 
-	// 动态刷新本地媒体库根目录、默认整理策略与下载器标签过滤策略（确保修改 Directories / TORRENT_TAG / TransferExcludeTags 后零重启生效）
+	// 动态刷新本地媒体库根目录、默认整理策略、整理屏蔽词与下载器标签过滤策略（确保修改配置后零重启生效）
 	localRoot := deps.DefaultMediaRoot
 	if deps.DB != nil {
 		loadDownloaderTagPoliciesFromDB(ctx, deps.DB, deps.Config, deps.Downloader, deps.Logger)
@@ -1483,6 +1484,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			deps.TransferChain.SetProjector(curProj)
 		}
 	}
+	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, deps.DB, asSlogLogger(deps.Logger))
 
 	// 快照当前活跃在途租约，按 download_hash 建索引供精准反查 SubscribeID / Season / Episodes / VersionID
 	leasesByHash := make(map[string][]chain.InFlightEpisodeLease)
@@ -1736,6 +1738,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						return nil
 					}
 					videoFiles = filtered
+					if !excludeMatcher.IsEmpty() && len(videoFiles) > 0 {
+						videoFiles, _ = excludeMatcher.FilterPaths(videoFiles, localTarget)
+					}
 					if len(videoFiles) == 0 {
 						skipWholeTorrent = true
 					} else {
@@ -1794,6 +1799,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			return nil
 		}
 
+		var excludedByWords []chain.ExcludedTransferPath
 		if videoFiles == nil {
 			rawVideos := chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
 			if localIsDir && len(rawVideos) > 0 {
@@ -1809,8 +1815,21 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			} else {
 				videoFiles = rawVideos
 			}
+			if !excludeMatcher.IsEmpty() && len(videoFiles) > 0 {
+				videoFiles, excludedByWords = excludeMatcher.FilterPaths(videoFiles, localTarget)
+				if len(excludedByWords) > 0 && deps.Logger != nil {
+					for _, ex := range excludedByWords {
+						deps.Logger.InfoContext(ctx, "下载器自动整理命中整理屏蔽词，已跳过文件",
+							"downloader", item.dlName, "hash", torHash, "file", filepath.Base(ex.Path), "path", ex.Path, "rule", ex.Rule)
+					}
+				}
+			}
 		}
 		if len(videoFiles) == 0 {
+			noVideoReason := "下载目录未发现可整理视频文件"
+			if len(excludedByWords) > 0 {
+				noVideoReason = fmt.Sprintf("整理屏蔽词已过滤全部 %d 个视频文件", len(excludedByWords))
+			}
 			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
 				_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 					Src:          localTarget,
@@ -1819,7 +1838,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					Mode:         "organize",
 					DownloadHash: torHash,
 					Status:       false,
-					ErrMsg:       "下载目录未发现可整理视频文件",
+					ErrMsg:       noVideoReason,
 					Date:         time.Now().Format("2006-01-02 15:04:05"),
 				})
 			}
@@ -1838,12 +1857,12 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						VersionID:    ml.Key.VersionID,
 						DownloadHash: torHash,
 						SrcPath:      localTarget,
-						Reason:       "下载目录未发现可整理视频文件",
+						Reason:       noVideoReason,
 					})
 				}
 				deps.SubscribeChain.ReleaseLeasesByHash(torHash)
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "已完成种子缺少可整理视频文件，已释放租约", "hash", torHash, "name", item.tor.Name, "target", localTarget)
+					deps.Logger.WarnContext(ctx, "已完成种子无可用视频文件（已释放租约）", "hash", torHash, "name", item.tor.Name, "target", localTarget, "reason", noVideoReason)
 				}
 			}
 			return nil
@@ -3305,6 +3324,13 @@ func enrichParsedFromTorrentName(dst, src *domain.ParsedMedia, isSimOrBare, isSi
 	}
 }
 
+func asSlogLogger(v any) *slog.Logger {
+	if l, ok := v.(*slog.Logger); ok {
+		return l
+	}
+	return nil
+}
+
 func isSupportedVideoFile(p string) bool {
 	base := filepath.Base(p)
 	if strings.HasPrefix(base, ".") {
@@ -3337,16 +3363,10 @@ func buildDirChainForFile(filePath, rootPath string) []string {
 		return chainDirs
 	}
 	if strings.Contains(slash, "/BDMV/") || strings.HasSuffix(slash, "/BDMV") {
-		if rBase != "" {
-			return []string{"BDMV", rBase}
-		}
-		return []string{"BDMV"}
+		return extractDiscDirChainForFile(filePath, "BDMV", rBase)
 	}
 	if strings.Contains(slash, "/VIDEO_TS/") || strings.HasSuffix(slash, "/VIDEO_TS") {
-		if rBase != "" {
-			return []string{"VIDEO_TS", rBase}
-		}
-		return []string{"VIDEO_TS"}
+		return extractDiscDirChainForFile(filePath, "VIDEO_TS", rBase)
 	}
 	dir := filepath.Dir(filePath)
 	var chainDirs []string
@@ -3357,6 +3377,81 @@ func buildDirChainForFile(filePath, rootPath string) []string {
 		chainDirs = append(chainDirs, rBase)
 	}
 	return chainDirs
+}
+
+// extractDiscDirChainForFile 在路径包含 /BDMV/ 或 /VIDEO_TS/ 时，沿路径向上越过光盘内部结构目录
+// （STREAM / PLAYLIST / CLIPINF / BDMV / VIDEO_TS / CERTIFICATE）提取真实作品目录名，
+// 绝不丢弃真实作品父目录去盲用 rootPath 基名（防止监控根目录名如 Movie 污染识别）。
+func extractDiscDirChainForFile(filePath, marker, fallbackRootBase string) []string {
+	clean := filepath.Clean(strings.TrimSpace(filePath))
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	markerIdx := -1
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(parts[i]), marker) {
+			markerIdx = i
+			break
+		}
+	}
+	var out []string
+	if markerIdx > 0 {
+		workBase := strings.TrimSpace(parts[markerIdx-1])
+		// 若原盘直接父目录仅为纯分碟名（如 Disc 1 / Vol 2），再向上提取一层真实合集/作品名放到更内侧供优先识别
+		if workBase != "" && workBase != "." && workBase != "/" {
+			isBareDisc := chain.NormalizeBlurayDiscFolder(workBase) != "" && len(workBase) <= 16
+			if isBareDisc && markerIdx >= 2 {
+				grandBase := strings.TrimSpace(parts[markerIdx-2])
+				if grandBase != "" && grandBase != "." && grandBase != "/" {
+					out = append(out, workBase, grandBase, marker)
+					return out
+				}
+			}
+			out = append(out, workBase, marker)
+			return out
+		}
+	}
+	if fallbackRootBase != "" {
+		return []string{fallbackRootBase, marker}
+	}
+	return []string{marker}
+}
+
+// buildDirChainUnderMonitorRoot 专为目录监控构造相对父目录链：
+// 严格仅截取 scanRoot 之下（不含 filepath.Base(scanRoot)）的相对路径段，
+// 彻底杜绝监控根目录名（如 Movie / TV / Downloads）泄漏进识别器 DirChain。
+func buildDirChainUnderMonitorRoot(filePath, scanRoot string) []string {
+	cleanFile := filepath.Clean(strings.TrimSpace(filePath))
+	cleanRoot := filepath.Clean(strings.TrimSpace(scanRoot))
+	if cleanFile == "" || cleanFile == "." || cleanFile == "/" {
+		return nil
+	}
+	if cleanRoot != "" && cleanRoot != "." && cleanFile == cleanRoot {
+		return nil
+	}
+	parentDir := filepath.Dir(cleanFile)
+	if cleanRoot == "" || cleanRoot == "." {
+		base := strings.TrimSpace(filepath.Base(parentDir))
+		if base == "" || base == "." || base == "/" {
+			return nil
+		}
+		return []string{base}
+	}
+	rel, err := filepath.Rel(cleanRoot, parentDir)
+	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+		return nil
+	}
+	rawSegs := strings.Split(filepath.ToSlash(rel), "/")
+	out := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		s := strings.TrimSpace(seg)
+		if s == "" || s == "." {
+			continue
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func buildFallbackMediaInfo(

@@ -1056,6 +1056,10 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if st, serr := os.Stat(task.SrcPath); serr == nil && st.IsDir() {
 			return c.failTask(ctx, task, outcome, fmt.Errorf("源本地路径是普通目录（非蓝光原盘），禁止按单文件整理: %s", task.SrcPath), startedAt)
 		}
+		// 底线护栏：严禁将蓝光 BDMV 原盘内部单文件（如 BDMV/STREAM/00006.m2ts）拆散按单文件整理入库
+		if bdRoot, ok := ResolveBlurayRootDir(task.SrcPath); ok {
+			return c.failTask(ctx, task, outcome, fmt.Errorf("源本地路径属于蓝光原盘（BDMV）内部文件，禁止拆散按单文件整理（请整盘整理根目录 %s）: %s", bdRoot, task.SrcPath), startedAt)
+		}
 	}
 
 	switch task.Mode {
