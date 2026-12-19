@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
-  "updated_at": "2026-12-19T04:31:14Z",
+  "updated_at": "2026-12-19T05:31:22Z",
   "plugins": [
     {
       "id": "AutoSignIn",
       "name": "站点自动签到",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "api_version": 1,
       "runtime": "binary",
-      "description": "PT 站点每日自动签到与登录保活助手：通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理（凭据永不出宿主），支持 NexusPHP / TTG / 自定义规则签到、连续天数与魔力值提取、Cookie 失效告警与汇总通知。",
+      "description": "PT 站点每日自动签到与模拟登录保活助手：支持每站独立勾选「签到」与「模拟登录」双模式，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理（凭据永不出宿主），支持 NexusPHP / TTG / 自定义规则签到、连续天数与魔力值提取、Cookie 失效告警与汇总通知。",
       "author": "4Nest",
       "author_url": "https://github.com/4Nest/moviepilot-neo-go-plugins",
       "icon": "icon.png",
@@ -28,24 +28,24 @@
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-darwin-arm64.tar.gz",
-          "sha256": "926a95df4516b9dcfc6c61e13640b0de76dcf4130ebd223c844306df55ad5f87",
-          "size": 3191602
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.1.0-darwin-arm64.tar.gz",
+          "sha256": "d9a99fe71a2a53e6d89eed783ff656fd250c3792483d2a1f8f9a38202926261b",
+          "size": 3206084
         },
         "linux/amd64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-amd64.tar.gz",
-          "sha256": "ae4d4c383c3f11f4050f2c5a8ee73facd0bc526b7ee8201b6961c74aac9b0d5b",
-          "size": 3399946
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.1.0-linux-amd64.tar.gz",
+          "sha256": "3f2804dbe268836595421f9dbcdf9e417300ed0638e677690e49ec68b6c03d69",
+          "size": 3420511
         },
         "linux/arm/v7": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-armv7.tar.gz",
-          "sha256": "b54d1c3b7ebf7645efbb96dc9727d3f5bb5fbb40e68a5494be24e654f187228d",
-          "size": 3288909
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.1.0-linux-armv7.tar.gz",
+          "sha256": "a048799b5953ddc03bd4f76e4d012e3853f155a43aa1cced8e23201a2de1dd93",
+          "size": 3303192
         },
         "linux/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.0.0-linux-arm64.tar.gz",
-          "sha256": "fb815b3241d49db671519613818e9823ec5b5a5a27fefc60a3b9cf29612e3d80",
-          "size": 3074041
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.1.0-linux-arm64.tar.gz",
+          "sha256": "32ce63a23c0b509c84300c4451c2396209d1fb3745cd9f927a5f23325fed027d",
+          "size": 3090157
         }
       }
     },
