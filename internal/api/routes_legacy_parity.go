@@ -3402,6 +3402,21 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "站点不存在")
 		return
 	}
+	isPublic := site.Public != 0
+	if s.deps.SiteChain != nil {
+		isPublic = s.deps.SiteChain.IsSitePublic(site.Domain, site.URL, site.Public != 0)
+	}
+	if authenticated, _, _, managed := s.siteAuthSummary(ctx); managed && !authenticated && !isPublic {
+		msg := "尚未完成站点认证，暂无法浏览私有站点资源，请先前往「站点 → 站点配置」完成站点认证"
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":            false,
+			"code":               errCodeSiteAuthRequired,
+			"site_authenticated": false,
+			"detail":             msg,
+			"message":            msg,
+		})
+		return
+	}
 
 	keyword := strings.TrimSpace(r.URL.Query().Get("keyword"))
 	cat := strings.TrimSpace(r.URL.Query().Get("cat"))

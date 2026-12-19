@@ -8,6 +8,7 @@ import {
   Compass,
   Download,
   Filter,
+  KeyRound,
   LayoutGrid,
   List,
   Loader2,
@@ -48,6 +49,8 @@ import { api } from '@/lib/api/client'
 import { createFetchSSE, type FetchSSEHandle } from '@/lib/api/sse'
 import type { SearchResultContext } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
+import { SITE_AUTH_SETTINGS_PATH, SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
+import { isSiteAuthRequiredSignal, useSiteAuthStatus } from '@/features/sites/useSiteAuthStatus'
 import {
   normalizeSearchContext,
   normalizeSearchProgress,
@@ -226,6 +229,7 @@ export default function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const privacyMode = useUIStore(s => s.privacyMode)
+  const siteAuth = useSiteAuthStatus()
 
   const searchQueryKey = searchParams.toString()
   const urlParams = useMemo(() => parseResourceSearchParams(new URLSearchParams(searchQueryKey)), [searchQueryKey])
@@ -969,6 +973,11 @@ export default function SearchPage() {
         )}
       </div>
 
+      {/* ==================== 未完成站点认证明确引导 ==================== */}
+      <SiteAuthRequiredNotice
+        description="当前尚未完成站点认证，私有站点资源暂无法检索（仅已启用的公开站点可直接搜索），请先完成站点认证以解锁全站资源搜索。"
+      />
+
       {/* ==================== 单行紧凑 SSE 流式搜索进度条（默认折叠逐站明细） ==================== */}
       {searching && (
         <div className="mp-well px-3.5 py-2.5 space-y-2">
@@ -1060,11 +1069,29 @@ export default function SearchPage() {
           </div>
         )
       ) : searchError && results.length === 0 ? (
-        <QueryErrorState
-          title={hasUrlTarget ? '资源搜索失败' : '加载上次搜索缓存失败'}
-          error={searchError}
-          onRetry={handleRetrySearch}
-        />
+        <Surface>
+          <div className="flex flex-col items-center justify-center py-6 px-4 gap-3">
+            <QueryErrorState
+              framed={false}
+              title={
+                isSiteAuthRequiredSignal(searchError)
+                  ? '尚未完成站点认证'
+                  : hasUrlTarget
+                    ? '资源搜索失败'
+                    : '加载上次搜索缓存失败'
+              }
+              error={searchError}
+              onRetry={handleRetrySearch}
+              className="py-2"
+            />
+            {isSiteAuthRequiredSignal(searchError) && (
+              <Button variant="primary" size="sm" onClick={() => navigate(SITE_AUTH_SETTINGS_PATH)}>
+                <KeyRound className="h-3.5 w-3.5" />
+                前往站点认证
+              </Button>
+            )}
+          </div>
+        </Surface>
       ) : filteredSorted.length === 0 ? (
         <Surface>
           <EmptyState
@@ -1074,18 +1101,22 @@ export default function SearchPage() {
                 ? '没有符合当前筛选条件的资源'
                 : results.length > 0
                   ? '全部命中资源已被当前规则过滤'
-                  : hasNoActiveSites
-                    ? '尚未配置可用索引站点'
-                    : '暂无搜索结果'
+                  : siteAuth.unauthenticated
+                    ? '尚未完成站点认证'
+                    : hasNoActiveSites
+                      ? '尚未配置可用索引站点'
+                      : '暂无搜索结果'
             }
             description={
               passedResults.length > 0
                 ? '尝试清除部分维度筛选条件，或切换到其他站点/分辨率'
                 : results.length > 0
                   ? '可开启上方「查看已过滤资源」核对拦截原因，或切换为「不过滤重搜」'
-                  : hasNoActiveSites
-                    ? '请先前往站点管理添加并启用至少一个 PT/BT 站点后再执行检索'
-                    : '输入关键词直接搜种，或前往探索页选片'
+                  : siteAuth.unauthenticated
+                    ? '私有站点需要完成站点认证后才能参与资源检索，请先前往站点配置完成认证'
+                    : hasNoActiveSites
+                      ? '请先前往站点管理添加并启用至少一个 PT/BT 站点后再执行检索'
+                      : '输入关键词直接搜种，或前往探索页选片'
             }
             action={
               passedResults.length > 0 ? (
@@ -1142,8 +1173,12 @@ export default function SearchPage() {
                       <Compass className="h-3.5 w-3.5" />
                       去探索影视
                     </Button>
-                    <Button variant={hasNoActiveSites ? 'primary' : 'ghost'} size="sm" onClick={() => navigate('/sites')}>
-                      {hasNoActiveSites ? '前往配置站点' : '按站点浏览'}
+                    <Button
+                      variant={siteAuth.unauthenticated || hasNoActiveSites ? 'primary' : 'ghost'}
+                      size="sm"
+                      onClick={() => navigate(siteAuth.unauthenticated ? SITE_AUTH_SETTINGS_PATH : '/sites')}
+                    >
+                      {siteAuth.unauthenticated ? '前往站点认证' : hasNoActiveSites ? '前往配置站点' : '按站点浏览'}
                     </Button>
                   </div>
                 </div>

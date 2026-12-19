@@ -170,13 +170,30 @@ func (s *Server) handleSystemGlobal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: info})
 }
 
+func (s *Server) siteAuthSummary(ctx context.Context) (authenticated bool, authLevel int, primarySite string, managed bool) {
+	if s.deps.SiteChain != nil && s.deps.SiteChain.HasAuthManager() {
+		st := s.deps.SiteChain.AuthStatus()
+		return st.Authenticated, st.AuthLevel, strings.TrimSpace(st.PrimarySite), true
+	}
+	if s.deps.SiteAuth != nil {
+		lvl := s.deps.SiteAuth.AuthLevel(ctx)
+		return lvl >= 2, lvl, "", true
+	}
+	return true, 2, "", false
+}
+
 func (s *Server) handleSystemGlobalUser(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tvFmt := s.deps.Config.GetString(ctx, "TV_RENAME_FORMAT", "")
+	siteAuthenticated, siteAuthLevel, primarySite, siteAuthManaged := s.siteAuthSummary(ctx)
 	info := map[string]any{
 		"RECOGNIZE_SOURCE":            s.deps.Config.GetString(ctx, "RECOGNIZE_SOURCE", "themoviedb"),
 		"SEARCH_SOURCE":               s.deps.Config.GetString(ctx, "SEARCH_SOURCE", "themoviedb"),
 		"TV_RENAME_FORMAT_HAS_VARIANT": strings.Contains(tvFmt, "variant"),
+		"site_authenticated":          siteAuthenticated,
+		"site_auth_level":             siteAuthLevel,
+		"site_auth_primary_site":      primarySite,
+		"site_auth_managed":           siteAuthManaged,
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: info})
 }
@@ -2992,6 +3009,47 @@ func (s *Server) handleGetSetupWizard(w http.ResponseWriter, r *http.Request) {
 		activeProfile = profiles[0].Name
 	}
 
+	siteAuthSummary := map[string]any{
+		"authenticated":   false,
+		"auth_level":      1,
+		"primary_site":    "",
+		"backup_site":     "",
+		"in_grace_mode":   false,
+		"sites":           map[string]any{},
+		"available_sites": []any{},
+	}
+	if s.deps.SiteChain != nil {
+		st := s.deps.SiteChain.AuthStatus()
+		authSites := s.deps.SiteChain.GetAuthSites()
+		avail := make([]map[string]any, 0, len(authSites))
+		for key, spec := range authSites {
+			avail = append(avail, map[string]any{
+				"key":   key,
+				"name":  spec.Name,
+				"label": spec.Name,
+			})
+		}
+		sort.Slice(avail, func(i, j int) bool {
+			return fmt.Sprint(avail[i]["key"]) < fmt.Sprint(avail[j]["key"])
+		})
+		siteAuthSummary = map[string]any{
+			"authenticated":    st.Authenticated,
+			"auth_level":       st.AuthLevel,
+			"primary_site":     st.PrimarySite,
+			"backup_site":      st.BackupSite,
+			"in_grace_mode":    st.InGraceMode,
+			"grace_until":      st.GraceUntil,
+			"last_verified_at": st.LastVerifiedAt,
+			"last_message":     st.LastMessage,
+			"sites":            authSites,
+			"available_sites":  avail,
+		}
+	} else if authenticated, authLevel, primarySite, managed := s.siteAuthSummary(ctx); managed {
+		siteAuthSummary["authenticated"] = authenticated
+		siteAuthSummary["auth_level"] = authLevel
+		siteAuthSummary["primary_site"] = primarySite
+	}
+
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data: map[string]any{
@@ -3007,6 +3065,7 @@ func (s *Server) handleGetSetupWizard(w http.ResponseWriter, r *http.Request) {
 				"tmdb_api_key_masked":     config.MaskSecretValue(rawTMDBKey),
 				"site_count":              siteCount,
 				"active_site_count":       activeSiteCount,
+				"site_auth":               siteAuthSummary,
 				"downloaders":             dlSummaries,
 				"media_servers":           msSummaries,
 				"directories":             dirSummaries,

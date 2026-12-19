@@ -48,6 +48,7 @@ import type {
   TransferHistoryItem,
 } from '@/lib/api/types'
 import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
+import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
 import {
   AiringTodayWidget,
   Cloud115Widget,
@@ -1759,6 +1760,14 @@ export default function DashboardPage() {
           </>
         }
       />
+
+      {!editLayout && (
+        <SiteAuthRequiredNotice
+          variant="compact"
+          description="站点管理、资源搜索与自动订阅等功能需完成站点认证后方可使用。"
+          actionLabel="前往认证"
+        />
+      )}
 
       {/* 布局变更撤销浮动 Toast（支持一键回滚预设 / 自动排版 / 恢复默认） */}
       {undoToast && (
