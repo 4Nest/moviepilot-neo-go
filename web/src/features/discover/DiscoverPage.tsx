@@ -1723,7 +1723,7 @@ export default function DiscoverPage() {
     <div className="space-y-3.5">
       <h1 className="sr-only">探索发现</h1>
       {/* 顶栏动态 Source HeaderTab */}
-      <HeaderTab items={DISCOVER_SOURCE_TABS} value={source} onChange={handleSourceChange} />
+      <HeaderTab heading={false} items={DISCOVER_SOURCE_TABS} value={source} onChange={handleSourceChange} />
 
       {/* 1. TMDB 紧凑单行顶条 + 可折叠高维筛选 */}
       {source === 'tmdb' && (
@@ -1886,7 +1886,7 @@ export default function DiscoverPage() {
                       onValueChange={setMinScore}
                       aria-label="最低评分"
                       formatTooltip={v => (v > 0 ? `≥ ${v.toFixed(1)}` : '不限')}
-                      className="flex-1"
+                      className="flex-1 min-h-[36px] sm:min-h-0"
                     />
                     <span className="text-[12px] tabular-nums text-[var(--fg-secondary)] w-11 text-right shrink-0">
                       {minScore > 0 ? `≥ ${minScore.toFixed(1)}` : '不限'}
@@ -1902,7 +1902,7 @@ export default function DiscoverPage() {
                       onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
                       aria-label="最低评分数滑块"
                       formatTooltip={v => (v > 0 ? `${v} 人起` : '不限')}
-                      className="flex-1"
+                      className="flex-1 min-h-[36px] sm:min-h-0"
                     />
                     <NumberInput
                       size="sm"
@@ -1911,7 +1911,7 @@ export default function DiscoverPage() {
                       value={minVoteCount}
                       onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
                       aria-label="最低评分数"
-                      className="w-[82px] shrink-0"
+                      className="w-[96px] min-h-[36px] sm:min-h-0 shrink-0"
                     />
                     <span className="text-[12px] text-[var(--fg-muted)] w-8 shrink-0">
                       {minVoteCount === 0 ? '不限' : '人起'}

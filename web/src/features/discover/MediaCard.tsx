@@ -767,7 +767,7 @@ export function MediaRail({
         {moreHref && (
           <Link
             to={moreHref}
-            className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
+            className="mp-touch-target py-1 px-1.5 -mr-1.5 inline-flex items-center gap-0.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
           >
             <span>更多</span>
             <ChevronRight className="h-3.5 w-3.5" />

@@ -952,7 +952,7 @@ export function DeclarativeRenderer({
         }}
         title={pendingConfirm?.btn.confirm_title || `确认执行「${pendingConfirm?.btn.label || '此操作'}」`}
         description={pendingConfirm?.btn.confirm_message}
-        confirmText={pendingConfirm?.btn.label || '确认执行'}
+        confirmText={pendingConfirm?.btn.label || '继续执行'}
         tone={pendingConfirm?.btn.variant === 'danger' ? 'danger' : 'primary'}
         loading={Boolean(
           pendingConfirm && busyAction === (pendingConfirm.btn.id || pendingConfirm.btn.action),

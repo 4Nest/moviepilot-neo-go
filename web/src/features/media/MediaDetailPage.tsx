@@ -1241,7 +1241,7 @@ export default function MediaDetailPage() {
                   className={cn(
                     'inline-flex items-center gap-1 h-[22px] px-2 rounded-full border text-[11px] font-semibold',
                     hasBackdrop
-                      ? 'bg-[color-mix(in_srgb,var(--tone-emerald)_24%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--tone-emerald)_40%,transparent)] text-[color-mix(in_srgb,var(--tone-emerald)_52%,white)]'
+                      ? 'bg-[var(--media-stage-ok-soft)] border-[color-mix(in_srgb,var(--media-stage-ok)_40%,transparent)] text-[var(--media-stage-ok)]'
                       : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_28%,transparent)] text-[var(--status-ok)]',
                   )}
                 >
@@ -1403,8 +1403,12 @@ export default function MediaDetailPage() {
                 'mp-touch-target h-9 px-4 rounded-full text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 border transition-colors duration-150 cursor-pointer',
                 isSubscribed
                   ? heroSubHover
-                    ? 'bg-[var(--accent-soft)] border-[var(--tile-selected-border)] text-[var(--accent-text)]'
-                    : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_42%,transparent)] text-[var(--status-ok)]'
+                    ? hasBackdrop
+                      ? 'bg-[color-mix(in_srgb,var(--accent-primary)_28%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--accent-primary)_48%,transparent)] text-[var(--media-stage-fg)]'
+                      : 'bg-[var(--accent-soft)] border-[var(--tile-selected-border)] text-[var(--accent-text)]'
+                    : hasBackdrop
+                      ? 'bg-[var(--media-stage-ok-soft)] border-[color-mix(in_srgb,var(--media-stage-ok)_42%,transparent)] text-[var(--media-stage-ok)]'
+                      : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_42%,transparent)] text-[var(--status-ok)]'
                   : 'bg-[var(--accent-primary)] border-transparent text-[var(--accent-fg)] [box-shadow:var(--primary-btn-shadow)] hover:brightness-105',
               )}
             >

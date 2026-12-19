@@ -390,7 +390,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                     onDragStart={e => handleDragStart(e, item)}
                     onClick={() => onAddNode(item.type)}
                     title={`${item.name}：${item.description}（单击添加或拖入画布）`}
-                    className="group w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-all cursor-pointer active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-1"
+                    className="group w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-all cursor-pointer active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                   >
                     <div
                       className={cn(

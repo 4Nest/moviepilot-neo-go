@@ -404,7 +404,7 @@ export function Slider({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       className={cn(
-        'group/slider relative flex h-6 w-full items-center select-none touch-none',
+        'group/slider relative flex h-9 sm:h-6 w-full items-center select-none touch-none',
         disabled && 'opacity-45 pointer-events-none',
         className,
       )}
@@ -565,7 +565,7 @@ export function NumberInput({
       className={cn(
         'mp-number-input group flex w-full items-center overflow-hidden rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-colors duration-150',
         controls !== 'none' && 'min-w-[96px]',
-        size === 'sm' ? 'h-8' : 'h-8.5',
+        size === 'sm' ? 'h-9 sm:h-8' : 'h-9 sm:h-8.5',
         disabled && 'opacity-50 pointer-events-none',
         className,
       )}
@@ -633,7 +633,7 @@ export function NumberInput({
           }
         }}
         className={cn(
-          'min-w-0 flex-1 bg-transparent tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
+          'h-full min-h-[36px] sm:min-h-0 min-w-0 flex-1 bg-transparent tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
           controls === 'stepper' ? 'px-2 text-center' : size === 'sm' ? 'px-1.5' : 'px-2.5',
           size === 'sm' ? 'text-xs' : 'text-[13px]',
           inputClassName,

@@ -2563,7 +2563,7 @@ export default function WorkflowsPage() {
               <div key={wf.id} className="mp-hover-area">
                 <article
                   className={cn(
-                    'mp-card mp-hover-lift relative min-h-[188px] flex flex-col overflow-hidden focus-within:ring-2 focus-within:ring-[var(--focus-ring,var(--accent-primary))]/40',
+                    'mp-card mp-hover-lift relative min-h-[188px] flex flex-col overflow-hidden focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
                     isPaused && 'opacity-85',
                   )}
                 >
@@ -2585,16 +2585,16 @@ export default function WorkflowsPage() {
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold text-[var(--fg-primary)] truncate leading-snug">
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] truncate leading-7">
                         <button
                           type="button"
                           onClick={() => openCanvasEditor(wf)}
                           aria-label={`编排工作流：${wf.name}`}
-                          className="block max-w-full text-left truncate outline-none cursor-pointer after:absolute after:inset-0 after:rounded-[inherit] after:content-[''] focus-visible:underline"
+                          className="mp-touch-target !static block max-w-full min-h-[28px] leading-7 text-left truncate outline-none cursor-pointer before:absolute before:inset-0 before:rounded-[inherit] before:content-[''] focus-visible:underline"
                         >
                           {wf.name}
                         </button>
-                      </h3>
+                      </h2>
                       <div className="mt-1 flex items-center gap-1.5 min-w-0">
                         <span className="px-1.5 py-[1px] rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
                           {trig.label}
@@ -2751,12 +2751,13 @@ export default function WorkflowsPage() {
                       )}
                     </div>
 
-                    <div className="relative z-10 flex items-center gap-1.5 shrink-0">
+                    <div className="relative z-10 flex items-center gap-1.5 min-h-[28px] shrink-0">
                       <Switch
                         checked={!isPaused}
                         disabled={isWfBusy}
                         aria-label={isPaused ? `启用工作流：${wf.name}` : `暂停工作流：${wf.name}`}
                         title={isPaused ? '启用工作流' : '暂停工作流'}
+                        className="mp-touch-target"
                         onCheckedChange={checked => {
                           if (isWfBusy) return
                           runActionMut.mutate({ id: wf.id, op: checked ? 'start' : 'pause' })

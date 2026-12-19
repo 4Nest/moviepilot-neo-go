@@ -249,6 +249,7 @@ export default function MediaBrowsePage() {
       {/* 仅在搜索路由渲染数据源切换 HeaderTab；榜单「更多」路由不展示无关切源栏 */}
       {isMediaSearchRoute && (
         <HeaderTab
+          heading={false}
           items={BROWSE_SOURCE_TABS}
           value={source}
           onChange={handleSourceChange}

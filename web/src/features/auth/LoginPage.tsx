@@ -661,12 +661,13 @@ export default function LoginPage() {
               <div className="flex items-center justify-between mt-3 mb-4">
                 <label
                   htmlFor="login-remember"
-                  className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[30px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer select-none"
+                  className="mp-touch-target inline-flex items-center gap-2 min-h-[36px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer select-none"
                 >
                   <Checkbox
                     id="login-remember"
                     name="remember"
                     aria-label="保持登录"
+                    className="mp-touch-target"
                     checked={remember}
                     disabled={isConfirmed}
                     onCheckedChange={checked => {

@@ -329,9 +329,15 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     renderPage()
     await screen.findByText('新番追更')
 
-    // 1. 列表卡片主标题按钮采用非嵌套兄弟结构，不存在嵌套 button
+    // 1. 列表卡片主标题为 h2（与 h1 连续无跳级），按钮与启停开关均带 mp-touch-target 且无嵌套 button
     const cardTitleBtn = screen.getByRole('button', { name: '编排工作流：新番追更' })
     expect(cardTitleBtn.querySelectorAll('button').length).toBe(0)
+    expect(cardTitleBtn.closest('h2')).toBeTruthy()
+    expect(cardTitleBtn.closest('h3')).toBeNull()
+    expect(cardTitleBtn.className).toContain('mp-touch-target')
+    expect(cardTitleBtn.className).toContain('min-h-[28px]')
+    const toggleSwitch = screen.getByRole('switch', { name: /新番追更/ })
+    expect(toggleSwitch.className).toContain('mp-touch-target')
 
     // 2. 删除工作流弹出 DangerConfirmDialog 并列明停用触发器与不可恢复影响
     const moreBtn = screen.getByRole('button', { name: '更多操作：新番追更' })

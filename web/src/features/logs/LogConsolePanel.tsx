@@ -1286,7 +1286,7 @@ export function LogConsolePanel({
           >
             {LEVEL_SEGMENTS.map(lvl => {
               const active = levelFilter === lvl
-              const colorClass =
+              const activeColorClass =
                 lvl === 'ERROR'
                   ? 'text-[var(--status-err)]'
                   : lvl === 'WARN'
@@ -1295,7 +1295,17 @@ export function LogConsolePanel({
                       ? 'text-[var(--accent-text)]'
                       : lvl === 'INFO'
                         ? 'text-[var(--status-info)]'
-                        : 'text-[var(--fg-secondary)]'
+                        : 'text-[var(--fg-primary)]'
+              const dotClass =
+                lvl === 'ERROR'
+                  ? 'bg-[var(--status-err)]'
+                  : lvl === 'WARN'
+                    ? 'bg-[var(--status-warn)]'
+                    : lvl === 'DEBUG'
+                      ? 'bg-[var(--accent-text)]'
+                      : lvl === 'INFO'
+                        ? 'bg-[var(--status-info)]'
+                        : null
               return (
                 <button
                   key={lvl}
@@ -1304,13 +1314,16 @@ export function LogConsolePanel({
                   title={lvl === 'ALL' ? '筛选级别：显示全部日志' : `筛选级别：仅显示 ${lvl} 日志`}
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
-                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11px] font-semibold cursor-pointer transition-all border',
+                    'mp-touch-target h-[26px] px-2 rounded-[5px] inline-flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer transition-colors border',
                     active
-                      ? 'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'border-transparent opacity-75 hover:opacity-100',
-                    colorClass,
+                      ? cn(
+                          'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]',
+                          activeColorClass,
+                        )
+                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                   )}
                 >
+                  {dotClass && <span aria-hidden="true" className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotClass)} />}
                   {lvl}
                 </button>
               )

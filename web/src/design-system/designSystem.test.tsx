@@ -2,7 +2,18 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import React from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Link, RouterProvider, createMemoryRouter } from 'react-router-dom'
-import { DangerConfirmDialog, HeaderTab, PageTitle, UnsavedChangesBar, useUnsavedGuard } from '@/design-system'
+import {
+  ConfirmDialog,
+  DangerConfirmDialog,
+  DataTable,
+  Drawer,
+  HeaderTab,
+  NumberInput,
+  PageTitle,
+  Slider,
+  UnsavedChangesBar,
+  useUnsavedGuard,
+} from '@/design-system'
 
 afterEach(() => cleanup())
 
@@ -229,6 +240,87 @@ describe('tokens.css 对比度与热区底线', () => {
     expect(monoLine).toContain('PingFang SC')
     expect(monoLine.indexOf('Microsoft YaHei')).toBeLessThan(monoLine.indexOf('ui-monospace'))
     expect(css).toContain('textarea::placeholder')
+    // Batch UI 1: Motion Tokens、深暗舞台成功色、亮色禁用色、排版均衡、防抖动悬停与降级动效
+    expect(css).toContain('--mp-dur-instant: 120ms')
+    expect(css).toContain('--mp-dur-fast: 160ms')
+    expect(css).toContain('--mp-dur-normal: 200ms')
+    expect(css).toContain('--mp-dur-overlay: 240ms')
+    expect(css).toContain('--mp-ease-out:')
+    expect(css).toContain('--mp-ease-in:')
+    expect(css).toContain('--mp-ease-std:')
+    expect(css).toContain('--media-stage-ok: #34D399')
+    expect(css).toContain('--media-stage-ok-soft: rgba(52, 211, 153, 0.18)')
+    expect(css).toContain('--fg-disabled: #6E778B')
+    expect(css).toContain('text-wrap: balance')
+    expect(css).toContain('text-wrap: pretty')
+    expect(css).toContain('.mp-hover-area:hover .mp-hover-lift')
+    expect(css).not.toContain('.mp-hover-lift:hover')
+    expect(css).toContain('@keyframes mp-dialog-out')
+    expect(css).toContain('@keyframes mp-drawer-bottom-out')
+    expect(css).toContain('[class*="group-hover:scale-"]')
+    expect(css).toContain('[class*="active:scale-"]:active')
+  })
+})
+
+describe('Batch UI 1 原语无障碍与退场动效回归', () => {
+  it('ConfirmDialog 必填 confirmText 渲染具体动作文案且绑定 Dialog 退场动画类', () => {
+    const onConfirm = vi.fn()
+    render(
+      <ConfirmDialog
+        open
+        onOpenChange={() => {}}
+        title="删除站点"
+        description="删除后不可恢复"
+        confirmText="删除站点"
+        onConfirm={onConfirm}
+      />,
+    )
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.className).toContain('data-[state=closed]:mp-anim-dialog-out')
+    const overlay = document.querySelector('[class*="mp-anim-fade-out"]')
+    expect(overlay).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '删除站点' }))
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('Drawer 右侧与底部抽屉均绑定 data-[state=closed] 退场动画类', () => {
+    const { rerender } = render(
+      <Drawer open onOpenChange={() => {}} title="右侧抽屉" side="right">
+        内容
+      </Drawer>,
+    )
+    expect(screen.getByRole('dialog').className).toContain('data-[state=closed]:mp-anim-drawer-right-out')
+    rerender(
+      <Drawer open onOpenChange={() => {}} title="底部抽屉" side="bottom">
+        内容
+      </Drawer>,
+    )
+    expect(screen.getByRole('dialog').className).toContain('data-[state=closed]:mp-anim-drawer-bottom-out')
+  })
+
+  it('DataTable 排序表头按钮使用已定义的 var(--accent-primary) 焦点环', () => {
+    render(
+      <DataTable
+        data={[{ id: 1, name: 'Demo' }]}
+        columns={[{ accessorKey: 'name', header: '名称', enableSorting: true }]}
+      />,
+    )
+    const sortBtn = screen.getByRole('button', { name: '名称' })
+    expect(sortBtn.className).toContain('focus-visible:ring-[var(--accent-primary)]')
+    expect(sortBtn.className).not.toContain('--focus-ring')
+  })
+
+  it('NumberInput 与 Slider 在移动端满足 >=36px 触控高度基线', () => {
+    render(
+      <div>
+        <NumberInput size="sm" value={10} onValueChange={() => {}} aria-label="最低评分数" />
+        <Slider value={7} min={0} max={9} onValueChange={() => {}} aria-label="最低评分" />
+      </div>,
+    )
+    const numInput = screen.getByRole('textbox', { name: '最低评分数' })
+    expect(numInput.className).toContain('min-h-[36px]')
+    const slider = screen.getByRole('slider', { name: '最低评分' })
+    expect(slider.parentElement?.className).toContain('h-9')
   })
 })
 

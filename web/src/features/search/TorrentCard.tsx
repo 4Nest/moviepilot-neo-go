@@ -479,7 +479,7 @@ function TorrentCardInner({
             aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
             onClick={() => onSelectToggle?.(itemKey)}
             className={cn(
-              'mp-touch-target absolute top-3 left-3 z-10 h-5 w-5 rounded-full flex items-center justify-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
+              'mp-touch-target absolute top-3 left-3 z-10 h-5 w-5 rounded-full flex items-center justify-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2',
               selected
                 ? 'bg-[var(--accent-primary)] border-transparent text-white'
                 : 'bg-[var(--field-bg)] border-[var(--border-strong)] text-transparent',
@@ -552,7 +552,7 @@ function TorrentCardInner({
               type="button"
               onClick={handlePrimaryAction}
               title={privacyMode ? undefined : t.title || mediaTitle}
-              className="w-full text-left text-xs font-medium leading-[1.4] text-[var(--fg-primary)]/86 hover:text-[var(--accent-text)] transition-colors line-clamp-2 min-h-[2.2rem] break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:rounded-sm"
+              className="w-full text-left text-xs font-medium leading-[1.4] text-[var(--fg-primary)]/86 hover:text-[var(--accent-text)] transition-colors line-clamp-2 min-h-[2.2rem] break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:rounded-sm"
             >
               {t.title || mediaTitle}
             </button>
@@ -887,7 +887,7 @@ function TorrentRowItemInner({
                 aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
                 onClick={() => onSelectToggle?.(itemKey)}
                 className={cn(
-                  'mp-touch-target h-5 w-5 rounded-full flex items-center justify-center border shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
+                  'mp-touch-target h-5 w-5 rounded-full flex items-center justify-center border shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2',
                   selected
                     ? 'bg-[var(--accent-primary)] border-transparent text-white'
                     : 'bg-[var(--field-bg)] border-[var(--border-strong)] text-transparent',
@@ -958,7 +958,7 @@ function TorrentRowItemInner({
               type="button"
               onClick={handlePrimaryAction}
               title={privacyMode ? undefined : t.title || mediaTitle}
-              className="w-full text-left text-xs font-medium leading-[1.45] text-[var(--fg-primary)]/84 hover:text-[var(--accent-text)] transition-colors break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:rounded-sm"
+              className="w-full text-left text-xs font-medium leading-[1.45] text-[var(--fg-primary)]/84 hover:text-[var(--accent-text)] transition-colors break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:rounded-sm"
             >
               {t.title || mediaTitle}
             </button>
