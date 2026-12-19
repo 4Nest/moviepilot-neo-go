@@ -126,14 +126,17 @@ var (
 			`HDR\d*|HDR10\+|HDR10P|HDR10Plus|HDRVivid|Dolby|DolbyVision|DoVi|DV|HLG|SDR|3D|HQ|EDR|VIVID|` +
 			`WEB-?DL|WEB|DL|WEBRip|Blu-?Ray|Blu|Ray|BDRip|BDRemux|BD|DVD|DVDRip|HDTV|UHDTV|HDRip|REMUX|SDTV|` +
 			`REPACK|PROPER|RERIP|UNCUT|UNRATED|EXTENDED|INTERNAL|COMPLETE|LIMITED|` +
-			`MKV|MP4|AVI|TS|ISO|ASS|SRT|PGS|SUP|` +
+			`MKV|MP4|AVI|TS|M2TS|MOV|WMV|FLV|WEBM|STRM|ISO|RMVB|ASS|SSA|SRT|PGS|SUP|VTT|SUB|` +
 			`CHS|CHT|SC|TC|GB|BIG5|JPSC|JPTC|JPN|ENG)$`,
 	)
+	reGroupSeasonEpToken   = regexp.MustCompile(`(?i)^(?:S\d{1,4}(?:[\s._\-]?EP?\d{1,4})?|EP?\d{1,4})$`)
+	reGroupAudioChanToken  = regexp.MustCompile(`(?i)^(?:AAC|FLAC|AC3|E-?AC-?3|EAC3|DDPA|DDP|DD\+|DD|DTS(?:-?HD)?(?:MA|HR)?|TrueHD|LPCM|PCM|OPUS|MP[23]|ALAC|AV[3S]A)(?:x[1-9])?[12567]\.[01]$`)
 	reAtCompoundTechPrefix = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:WEB|Blu|DTS|H|x)[-._]$`)
-	rePartAfterGroup       = regexp.MustCompile(`(?i)^-(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{1,3})(?:[^A-Za-z0-9]|$)`)
 	reVersionAfterGroup    = regexp.MustCompile(`(?i)^-(?:v\d+|fix|(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{1,3}))(?:[^A-Za-z0-9]|$)`)
 	reTailGroup            = regexp.MustCompile(`-([A-Za-z0-9_@#.\p{Han}&]+)(?:\.[A-Za-z0-9]{2,4})?$`)
 )
+
+const maxAtChainSegments = 6
 
 func getReleaseGroupMatcher(customGroups []string) *releaseGroupMatcher {
 	if len(customGroups) == 0 {
@@ -231,7 +234,7 @@ func isGroupRightDelim(s string, pos int) bool {
 	if strings.HasPrefix(s[pos:], "】") || strings.HasPrefix(s[pos:], "）") {
 		return true
 	}
-	if ch == '-' && rePartAfterGroup.MatchString(s[pos:]) {
+	if ch == '-' && reVersionAfterGroup.MatchString(s[pos:]) {
 		return true
 	}
 	return false
@@ -326,7 +329,7 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 		if len(filtered) == 1 {
 			team = filtered[0].text
 		} else {
-			// 仅在紧邻 `&` 或 `@` 时拼接联合/子组；若两个命中相隔较远（如片名 `Bruce-Lee` 与末尾 `-WiKi`），
+			// 仅在紧邻 `&`、`@` 或合法 `@Mid@` 多段链桥接时拼接联合/子组；若两个命中相隔较远（如片名 `Bruce-Lee` 与末尾 `-WiKi`），
 			// 严禁误拼为 `Lee@WiKi`！此时保留最靠后的有效组（如 `-WiKi`）所在紧邻簇。
 			type groupCluster struct {
 				hits []spanHit
@@ -336,8 +339,9 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 				if len(clusters) > 0 {
 					lastC := &clusters[len(clusters)-1]
 					prev := lastC.hits[len(lastC.hits)-1]
-					between := strings.TrimSpace(title[prev.end:h.start])
-					if between == "&" || between == "@" {
+					rawBetween := title[prev.end:h.start]
+					between := strings.TrimSpace(rawBetween)
+					if between == "&" || between == "@" || isValidAtBridge(rawBetween) {
 						lastC.hits = append(lastC.hits, h)
 						continue
 					}
@@ -366,9 +370,12 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 						continue
 					}
 					if teamBuf.Len() > 0 {
-						between := strings.TrimSpace(title[prevEnd:h.start])
+						rawBetween := title[prevEnd:h.start]
+						between := strings.TrimSpace(rawBetween)
 						if between == "&" || between == "@" {
 							teamBuf.WriteString(between)
+						} else if isValidAtBridge(rawBetween) {
+							teamBuf.WriteString(rawBetween)
 						} else {
 							teamBuf.WriteByte('@')
 						}
@@ -390,10 +397,17 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 			source = joint
 		}
 	}
-	// 检查 压制者@官组 双轨还原（仅当标题中确实含 `@` 时扫描）
+	// 检查 压制者@官组 及多段 A@B@C 链双轨还原（仅当标题中确实含 `@` 时扫描）
 	if strings.IndexByte(title, '@') >= 0 {
-		if atGrp := extractOriginalAtGroup(title, team); atGrp != "" {
+		if atGrp := m.extractOriginalAtGroup(title, team); atGrp != "" {
 			source = atGrp
+		}
+	}
+	// 检查尾部 `-KnownGroupA-KnownGroupB` 双已知复合组（不含 @/& 避免干涉）
+	if strings.IndexByte(title, '-') >= 0 && !strings.ContainsAny(source, "@&") {
+		if composite := m.extractTailHyphenGroup(title); composite != "" {
+			team = composite
+			source = composite
 		}
 	}
 	return ReleaseGroupResult{
@@ -402,12 +416,22 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 	}
 }
 
+func isGroupTechOrSeasonToken(tok string) bool {
+	cleaned := strings.TrimSpace(tok)
+	if cleaned == "" {
+		return true
+	}
+	return reAtEncoderTech.MatchString(cleaned) ||
+		reGroupSeasonEpToken.MatchString(cleaned) ||
+		reGroupAudioChanToken.MatchString(cleaned)
+}
+
 func isValidAtEncoder(encoder string, prefixCtx string) bool {
 	cleaned := strings.TrimSpace(encoder)
 	if cleaned == "" || reAtInvalidChar.MatchString(cleaned) {
 		return false
 	}
-	if reAtEncoderTech.MatchString(cleaned) {
+	if isGroupTechOrSeasonToken(cleaned) {
 		return false
 	}
 	if prefixCtx != "" && reAtCompoundTechPrefix.MatchString(prefixCtx) {
@@ -416,9 +440,252 @@ func isValidAtEncoder(encoder string, prefixCtx string) bool {
 	return true
 }
 
-// extractOriginalAtGroup 从标题提取紧邻在已知官组左侧的 <encoder>@<group> 原始串。
-func extractOriginalAtGroup(title, resourceTeam string) string {
-	if title == "" || resourceTeam == "" || !strings.Contains(title, "@") {
+func (m *releaseGroupMatcher) isKnownGroupLiteral(tok string) bool {
+	if m == nil || tok == "" {
+		return false
+	}
+	_, ok := m.knownSet[strings.ToLower(strings.TrimSpace(tok))]
+	return ok
+}
+
+func (m *releaseGroupMatcher) isKnownHyphenGroupOrPlatform(tok string) bool {
+	cleaned := strings.TrimSpace(tok)
+	if cleaned == "" || !strings.Contains(cleaned, "-") || isGroupTechOrSeasonToken(cleaned) {
+		return false
+	}
+	low := strings.ToLower(cleaned)
+	if m != nil {
+		if _, ok := m.knownSet[low]; ok {
+			return true
+		}
+	}
+	_, ok := streamingPlatformMap[low]
+	return ok
+}
+
+func (m *releaseGroupMatcher) canMergeHyphenAtSegment(prevSeg, curSeg, combined, beforePrevCtx string) bool {
+	if isGroupTechOrSeasonToken(combined) {
+		return false
+	}
+	if m.isKnownHyphenGroupOrPlatform(combined) {
+		return true
+	}
+	if m.isKnownGroupLiteral(prevSeg) && m.isKnownGroupLiteral(curSeg) &&
+		!isGroupTechOrSeasonToken(prevSeg) && !isGroupTechOrSeasonToken(curSeg) &&
+		(beforePrevCtx == "" || !reAtCompoundTechPrefix.MatchString(beforePrevCtx)) {
+		return true
+	}
+	return false
+}
+
+func (m *releaseGroupMatcher) isValidAtChainSegment(seg, prefixCtx string) bool {
+	cleaned := strings.TrimSpace(seg)
+	if cleaned == "" || reAtInvalidChar.MatchString(cleaned) {
+		return false
+	}
+	if m.isKnownGroupLiteral(cleaned) || m.isKnownHyphenGroupOrPlatform(cleaned) {
+		return !isGroupTechOrSeasonToken(cleaned)
+	}
+	return isValidAtEncoder(cleaned, prefixCtx)
+}
+
+// isValidAtBridge 判断两个已知组命中之间的片段是否为合法的 `@Mid@`（或 `@Mid1@Mid2@`）多段链桥接。
+func isValidAtBridge(rawBetween string) bool {
+	if len(rawBetween) < 3 || rawBetween[0] != '@' || rawBetween[len(rawBetween)-1] != '@' {
+		return false
+	}
+	inner := rawBetween[1 : len(rawBetween)-1]
+	segs := strings.Split(inner, "@")
+	if len(segs) == 0 || len(segs) > maxAtChainSegments-2 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || strings.ContainsAny(seg, ".[]()【】（）") {
+			return false
+		}
+		if !isValidAtEncoder(seg, "") {
+			return false
+		}
+	}
+	return true
+}
+
+func isAtChainRightBoundary(title string, pos int) bool {
+	if pos >= len(title) {
+		return true
+	}
+	return isGroupRightDelim(title, pos) || (title[pos] == '-' && reVersionAfterGroup.MatchString(title[pos:]))
+}
+
+func scanBasicAtTokenLeft(title string, end int) int {
+	j := end
+	for j > 0 {
+		b := title[j-1]
+		if b == '-' || b == '.' || b == ' ' || b == '\t' || b == '[' || b == '(' || b == '&' || b == '@' || b == '/' || b == '\\' {
+			break
+		}
+		if j >= 2 && strings.HasSuffix(title[:j], "￡") {
+			break
+		}
+		if j >= 3 && (strings.HasSuffix(title[:j], "【") || strings.HasSuffix(title[:j], "（")) {
+			break
+		}
+		j--
+	}
+	return j
+}
+
+func scanBasicAtTokenRight(title string, start int) int {
+	j := start
+	for j < len(title) {
+		b := title[j]
+		if b == '@' || b == '.' || b == ' ' || b == '\t' || b == ']' || b == '[' || b == '&' || b == ')' || b == '/' || b == '\\' || b == '-' {
+			break
+		}
+		if strings.HasPrefix(title[j:], "】") || strings.HasPrefix(title[j:], "）") {
+			break
+		}
+		j++
+	}
+	return j
+}
+
+func (m *releaseGroupMatcher) scanAtSegmentLeft(title string, segEnd int) int {
+	segStart := scanBasicAtTokenLeft(title, segEnd)
+	if segStart >= segEnd {
+		return segEnd
+	}
+	// 仅在构成已知含连字符组/平台名或双已知组时跨越组内 '-'，严禁误吞技术参数前缀
+	for hops := 0; hops < 2 && segStart > 0 && title[segStart-1] == '-'; hops++ {
+		prevEnd := segStart - 1
+		prevStart := scanBasicAtTokenLeft(title, prevEnd)
+		if prevStart >= prevEnd {
+			break
+		}
+		combined := title[prevStart:segEnd]
+		prevSeg := title[prevStart:prevEnd]
+		curSeg := title[segStart:segEnd]
+		if m.canMergeHyphenAtSegment(prevSeg, curSeg, combined, title[:prevStart]) {
+			segStart = prevStart
+		} else {
+			break
+		}
+	}
+	return segStart
+}
+
+func (m *releaseGroupMatcher) scanAtSegmentRight(title string, segStart int) int {
+	segEnd := scanBasicAtTokenRight(title, segStart)
+	if segEnd <= segStart {
+		return segStart
+	}
+	for hops := 0; hops < 2 && segEnd < len(title) && title[segEnd] == '-'; hops++ {
+		if reVersionAfterGroup.MatchString(title[segEnd:]) {
+			break
+		}
+		nextStart := segEnd + 1
+		nextEnd := scanBasicAtTokenRight(title, nextStart)
+		if nextEnd <= nextStart {
+			break
+		}
+		combined := title[segStart:nextEnd]
+		curSeg := title[segStart:segEnd]
+		nextSeg := title[nextStart:nextEnd]
+		if m.canMergeHyphenAtSegment(curSeg, nextSeg, combined, "") {
+			segEnd = nextEnd
+		} else {
+			break
+		}
+	}
+	return segEnd
+}
+
+// expandAtChain 以已命中的已知组锚点 [anchorStart, anchorEnd) 为中心，双向展开整条连续 `@` 发布组链。
+func (m *releaseGroupMatcher) expandAtChain(title string, anchorStart, anchorEnd int, hyphenSuffixes map[string]struct{}) (string, int) {
+	anchor := title[anchorStart:anchorEnd]
+
+	leftPos := anchorStart
+	var leftSegs [maxAtChainSegments]string
+	leftN := 0
+	for leftPos > 0 && title[leftPos-1] == '@' && leftN+1 < maxAtChainSegments {
+		segEnd := leftPos - 1
+		segStart := m.scanAtSegmentLeft(title, segEnd)
+		if segStart >= segEnd {
+			break
+		}
+		seg := title[segStart:segEnd]
+		prefixCtx := title[:segStart]
+		if _, isHyphenTail := hyphenSuffixes[strings.ToLower(seg)]; isHyphenTail {
+			// 避免将 A&B-C@Group 截断为 C@Group
+			lastSpace := strings.LastIndexAny(prefixCtx, " [【(")
+			head := prefixCtx[lastSpace+1:]
+			if strings.Contains(head, "&") {
+				break
+			}
+		}
+		if !m.isValidAtChainSegment(seg, prefixCtx) {
+			break
+		}
+		nextSeg := anchor
+		if leftN > 0 {
+			nextSeg = leftSegs[leftN-1]
+		}
+		if strings.EqualFold(seg, nextSeg) {
+			break
+		}
+		leftSegs[leftN] = seg
+		leftN++
+		leftPos = segStart
+	}
+
+	rightPos := anchorEnd
+	var rightSegs [maxAtChainSegments]string
+	rightN := 0
+	for rightPos < len(title) && title[rightPos] == '@' && leftN+1+rightN < maxAtChainSegments {
+		segStart := rightPos + 1
+		segEnd := m.scanAtSegmentRight(title, segStart)
+		if segEnd <= segStart {
+			break
+		}
+		if !isAtChainRightBoundary(title, segEnd) {
+			break
+		}
+		seg := title[segStart:segEnd]
+		if !m.isValidAtChainSegment(seg, "") {
+			break
+		}
+		prevSeg := anchor
+		if rightN > 0 {
+			prevSeg = rightSegs[rightN-1]
+		}
+		if strings.EqualFold(seg, prevSeg) {
+			break
+		}
+		rightSegs[rightN] = seg
+		rightN++
+		rightPos = segEnd
+	}
+
+	if leftN == 0 && rightN == 0 {
+		return "", anchorEnd
+	}
+
+	var b strings.Builder
+	for k := leftN - 1; k >= 0; k-- {
+		b.WriteString(leftSegs[k])
+		b.WriteByte('@')
+	}
+	b.WriteString(anchor)
+	for k := 0; k < rightN; k++ {
+		b.WriteByte('@')
+		b.WriteString(rightSegs[k])
+	}
+	return b.String(), rightPos
+}
+
+// extractOriginalAtGroup 从标题提取包含已知官组的完整连续 `@` 链原始串（支持任意多段 A@B@C 及组内连字符如 B-Global@Group）。
+func (m *releaseGroupMatcher) extractOriginalAtGroup(title, resourceTeam string) string {
+	if title == "" || resourceTeam == "" || strings.IndexByte(title, '@') < 0 {
 		return ""
 	}
 	rawMembers := strings.FieldsFunc(resourceTeam, func(r rune) bool { return r == '@' || r == '&' })
@@ -434,60 +701,149 @@ func extractOriginalAtGroup(title, resourceTeam string) string {
 	}
 
 	best := ""
+	bestEnd := -1
+	consider := func(chain string, endPos int) {
+		if chain == "" {
+			return
+		}
+		if endPos > bestEnd || (endPos == bestEnd && len(chain) > len(best)) {
+			best = chain
+			bestEnd = endPos
+		}
+	}
+
 	for i := 0; i < len(title); i++ {
 		if title[i] != '@' {
 			continue
 		}
-		// 匹配右侧已知官组
+		// 1. 优先检查 '@' 右侧是否命中已知组成员
 		rest := title[i+1:]
-		matchedGroup := ""
+		matchedRight := false
 		for _, mb := range rawMembers {
 			if len(rest) >= len(mb) && strings.EqualFold(rest[:len(mb)], mb) {
 				afterPos := i + 1 + len(mb)
-				if afterPos == len(title) || isGroupRightDelim(title, afterPos) || (title[afterPos] == '-' && reVersionAfterGroup.MatchString(title[afterPos:])) {
-					matchedGroup = title[i+1 : afterPos]
+				if isAtChainRightBoundary(title, afterPos) {
+					chain, endPos := m.expandAtChain(title, i+1, afterPos, hyphenSuffixes)
+					consider(chain, endPos)
+					matchedRight = true
 					break
 				}
 			}
 		}
-		if matchedGroup == "" {
+		if matchedRight {
 			continue
 		}
-
-		// 向左扫描压制者名称
-		j := i
-		for j > 0 {
-			b := title[j-1]
-			if b == '-' || b == '.' || b == ' ' || b == '\t' || b == '[' || b == '(' || b == '&' {
-				break
-			}
-			if j >= 2 && strings.HasSuffix(title[:j], "￡") {
-				break
-			}
-			if j >= 3 && (strings.HasSuffix(title[:j], "【") || strings.HasSuffix(title[:j], "（")) {
-				break
-			}
-			j--
-		}
-		encoder := title[j:i]
-		prefixCtx := title[:j]
-		if _, isHyphenTail := hyphenSuffixes[strings.ToLower(encoder)]; isHyphenTail {
-			// 避免将 A&B-C@Group 截断为 C@Group
-			lastSpace := strings.LastIndexAny(prefixCtx, " [【(")
-			head := prefixCtx[lastSpace+1:]
-			if strings.Contains(head, "&") {
-				continue
+		// 2. 兼容已知组位于 '@' 链首的情况（如 KnownGroup@SubB@SubC）
+		for _, mb := range rawMembers {
+			if i >= len(mb) && strings.EqualFold(title[i-len(mb):i], mb) {
+				startPos := i - len(mb)
+				if isGroupLeftDelim(title, startPos) {
+					chain, endPos := m.expandAtChain(title, startPos, i, hyphenSuffixes)
+					consider(chain, endPos)
+					break
+				}
 			}
 		}
-		if !isValidAtEncoder(encoder, prefixCtx) {
-			continue
-		}
-		if strings.EqualFold(encoder, matchedGroup) {
-			continue
-		}
-		best = encoder + "@" + matchedGroup
 	}
 	return best
+}
+
+// restoreLeadingHyphenAtPrefix 供尾部兜底正则使用：当兜底提取的 `@` 链左侧紧邻 `-` 且可构成已知含连字符组/平台名（如 B-Global@UnknownGroup）时补回前缀。
+func (m *releaseGroupMatcher) restoreLeadingHyphenAtPrefix(text string, candStart int, cand string) string {
+	atIdx := strings.IndexByte(cand, '@')
+	if atIdx <= 0 || candStart <= 0 || text[candStart-1] != '-' {
+		return cand
+	}
+	firstSegEnd := candStart + atIdx
+	expandedStart := m.scanAtSegmentLeft(text, firstSegEnd)
+	if expandedStart < candStart {
+		return text[expandedStart:candStart] + cand
+	}
+	return cand
+}
+
+// extractTailHyphenGroup 识别位于标题尾部组位的 `-GroupA-GroupB` 双已知复合组。
+// 严格要求 GroupA 与 GroupB 均为已知非技术发布组（排除任意未知后缀词如 -Chinese/-Final/-Bonus/-Dual 及技术/版本/分卷后缀）。
+func (m *releaseGroupMatcher) extractTailHyphenGroup(title string) string {
+	s := strings.TrimSpace(title)
+	if s == "" || strings.IndexByte(s, '-') < 0 {
+		return ""
+	}
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		if last == ']' || last == ')' {
+			s = strings.TrimSpace(s[:len(s)-1])
+			continue
+		}
+		if strings.HasSuffix(s, "】") {
+			s = strings.TrimSpace(s[:len(s)-len("】")])
+			continue
+		}
+		if strings.HasSuffix(s, "）") {
+			s = strings.TrimSpace(s[:len(s)-len("）")])
+			continue
+		}
+		break
+	}
+	// 轻量剥离尾部扩展名（仅当末 6 字节内存在 '.' 时才查表，避免热路径调用 filepath.Ext）
+	if dotIdx := strings.LastIndexByte(s, '.'); dotIdx > 0 && len(s)-dotIdx <= 5 {
+		if knownSafeMediaExts[strings.ToLower(s[dotIdx:])] {
+			s = s[:dotIdx]
+		}
+	}
+	if dashIdx := strings.LastIndexByte(s, '-'); dashIdx > 0 && dashIdx+1 < len(s) {
+		switch s[dashIdx+1] {
+		case 'v', 'V', 'f', 'F', 'p', 'P', 'c', 'C', 'd', 'D':
+			if reVersionAfterGroup.MatchString(s[dashIdx:]) {
+				s = s[:dashIdx]
+			}
+		}
+	}
+
+	lastDash := strings.LastIndexByte(s, '-')
+	if lastDash <= 0 || lastDash+1 >= len(s) {
+		return ""
+	}
+	groupB := s[lastDash+1:]
+	// 纯字节快筛：含 @/&/./空白/括号 的直接短路，无需查表或跑正则
+	for i := 0; i < len(groupB); i++ {
+		switch groupB[i] {
+		case '@', '&', '.', ' ', '\t', '[', ']', '(', ')', '/', '\\':
+			return ""
+		}
+	}
+	// 严格要求 GroupB 必须是已知非技术发布组（防止误吞 -Chinese/-Final/-Bonus/-Dual 等普通后缀词）
+	if !m.isKnownGroupLiteral(groupB) || isGroupTechOrSeasonToken(groupB) || reVersionAfterGroup.MatchString("-"+groupB) {
+		return ""
+	}
+
+	// O(1) 哈希表检查 GroupA 是否为已知非技术发布组
+	prefix := s[:lastDash]
+	groupA := ""
+	searchPos := len(prefix)
+	for segs := 1; segs <= 2; segs++ {
+		prevDash := strings.LastIndexByte(prefix[:searchPos], '-')
+		if prevDash <= 0 {
+			break
+		}
+		// 排除 " - " 归档字段分隔符（前一个 '-' 紧贴空白）
+		if prefix[prevDash-1] == ' ' || prefix[prevDash-1] == '\t' {
+			searchPos = prevDash
+			continue
+		}
+		candA := prefix[prevDash+1:]
+		if m.isKnownGroupLiteral(candA) && !isGroupTechOrSeasonToken(candA) {
+			if !reAtCompoundTechPrefix.MatchString(prefix[:prevDash+1]) {
+				groupA = candA
+				break
+			}
+		}
+		searchPos = prevDash
+	}
+	if groupA == "" || strings.EqualFold(groupA, groupB) {
+		return ""
+	}
+	return groupA + "-" + groupB
 }
 
 // extractOriginalJointGroup 验证标题中的联合组标签（如 [银色子弹字幕组&VCB-Studio] / [LoliHouse&VCB-Studio]），保留完整 & 原始名。
