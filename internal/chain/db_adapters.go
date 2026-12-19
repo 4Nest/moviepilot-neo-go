@@ -252,13 +252,14 @@ func (r *DBSiteRepository) SaveSiteUserData(ctx context.Context, data *indexer.S
 			unreadContents = string(b)
 		}
 	}
+	userIDArg := r.db.SiteUserDataUserIDArg(ctx, data.UserID)
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO siteuserdata (
 			domain, name, username, userid, user_level, join_at, bonus,
 			upload, download, ratio, seeding, leeching, seeding_size, leeching_size,
 			seeding_info, message_unread, message_unread_contents, err_msg, updated_day, updated_time
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		data.Domain, data.SiteName, data.Username, data.UserID, data.UserLevel, data.JoinAt, data.Bonus,
+		data.Domain, data.SiteName, data.Username, userIDArg, data.UserLevel, data.JoinAt, data.Bonus,
 		float64(data.Upload), float64(data.Download), data.Ratio, float64(data.Seeding), float64(data.Leeching),
 		float64(data.SeedingSize), float64(data.LeechingSize), string(seedingJSON), data.MessageUnread, unreadContents, data.ErrMsg,
 		now.Format("2006-01-02"), now.Format("15:04:05"),

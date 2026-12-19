@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -616,15 +617,102 @@ type SiteUserDataRow struct {
 	UpdatedTime           string  `json:"updated_time"`
 }
 
-// ListLatestSiteUserData 获取各站点最新一天的用户数据快照，并将 seeding_info 投影为二维数组契约。
-func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, error) {
-	const q = `
-		SELECT u.id, COALESCE(u.domain,''), COALESCE(u.name,''), COALESCE(u.username,''), COALESCE(u.userid,''),
-		       COALESCE(u.user_level,''), COALESCE(u.join_at,''), COALESCE(u.bonus,0), COALESCE(u.upload,0),
+// classifyPGIntColumnType 将 PostgreSQL information_schema.columns.data_type / format_type 归一化为整型宽窄或文本类型。
+func classifyPGIntColumnType(dataType string) int32 {
+	switch strings.ToLower(strings.TrimSpace(dataType)) {
+	case "bigint", "int8":
+		return pgColKindBigInt
+	case "integer", "int", "int4":
+		return pgColKindInteger
+	case "smallint", "int2":
+		return pgColKindSmallInt
+	default:
+		return pgColKindText
+	}
+}
+
+// adaptPGIntOrTextArg 按已探测的 PG 列类型将字符串写入参数适配为安全 SQL 参数：
+// - 目标列为 bigint/integer/smallint 时，空串/非数字/超界值转为 nil(SQL NULL)，合法数字转为 int64；
+// - 目标列为文本或非 PG 方言时原样返回字符串。
+func adaptPGIntOrTextArg(colKind int32, raw string) any {
+	switch colKind {
+	case pgColKindBigInt, pgColKindInteger, pgColKindSmallInt:
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		n, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return nil
+		}
+		if colKind == pgColKindSmallInt && (n < math.MinInt16 || n > math.MaxInt16) {
+			return nil
+		}
+		if colKind == pgColKindInteger && (n < math.MinInt32 || n > math.MaxInt32) {
+			return nil
+		}
+		return n
+	default:
+		return raw
+	}
+}
+
+// probePGColumnIntKind 探测 PostgreSQL 下指定表列是否为存量/迁移遗留的整型列。
+// 仅在查询成功后写入无锁原子缓存，避免瞬态失败锁死错误结果；SQLite 下直接返回文本类型且不查库、不写缓存。
+func (d *DB) probePGColumnIntKind(ctx context.Context, tableName, columnName string, state *atomic.Int32) int32 {
+	if d == nil || d.Dialect != DialectPostgres {
+		return pgColKindText
+	}
+	if cached := state.Load(); cached != pgColKindUnknown {
+		return cached
+	}
+	if d.ReadPool == nil {
+		return pgColKindUnknown
+	}
+	var dataType string
+	err := d.QueryRow(
+		ctx,
+		`SELECT COALESCE(data_type, '')
+		 FROM information_schema.columns
+		 WHERE table_schema = ANY(current_schemas(false))
+		   AND table_name = ?
+		   AND column_name = ?
+		 ORDER BY array_position(current_schemas(false), table_schema) ASC
+		 LIMIT 1`,
+		tableName, columnName,
+	).Scan(&dataType)
+	if err != nil {
+		return pgColKindUnknown
+	}
+	kind := classifyPGIntColumnType(dataType)
+	state.Store(kind)
+	return kind
+}
+
+// SiteUserDataUserIDArg 将待写入 siteuserdata.userid 的字符串适配为兼容 PG 存量整型列（bigint/integer/smallint）
+// 与标准 VARCHAR/TEXT 列的 SQL 绑定参数，避免空字符串或非数字触发 PostgreSQL SQLSTATE 22P02。
+func (d *DB) SiteUserDataUserIDArg(ctx context.Context, raw string) any {
+	if d == nil || d.Dialect != DialectPostgres {
+		return raw
+	}
+	return adaptPGIntOrTextArg(d.probePGColumnIntKind(ctx, "siteuserdata", "userid", &d.pgSiteUserIDColKind), raw)
+}
+
+// messageUserIDArg 将待写入 message.userid 的字符串适配为兼容 PG 存量整型列与标准 VARCHAR/TEXT 列的 SQL 绑定参数。
+func (d *DB) messageUserIDArg(ctx context.Context, raw string) any {
+	if d == nil || d.Dialect != DialectPostgres {
+		return raw
+	}
+	return adaptPGIntOrTextArg(d.probePGColumnIntKind(ctx, "message", "userid", &d.pgMsgUserIDColKind), raw)
+}
+
+const listLatestSiteUserDataSQL = `
+		SELECT u.id, COALESCE(u.domain,''), COALESCE(u.name,''), COALESCE(u.username,''), COALESCE(CAST(u.userid AS TEXT),''),
+		       COALESCE(u.user_level,''), COALESCE(CAST(u.join_at AS TEXT),''), COALESCE(u.bonus,0), COALESCE(u.upload,0),
 		       COALESCE(u.download,0), COALESCE(u.ratio,0), COALESCE(u.seeding,0), COALESCE(u.leeching,0),
-		       COALESCE(u.seeding_size,0), COALESCE(u.leeching_size,0), u.seeding_info,
-		       COALESCE(u.message_unread,0), u.message_unread_contents, COALESCE(u.err_msg,''),
-		       COALESCE(u.updated_day,''), COALESCE(u.updated_time,'')
+		       COALESCE(u.seeding_size,0), COALESCE(u.leeching_size,0), CAST(u.seeding_info AS TEXT),
+		       COALESCE(u.message_unread,0), CAST(u.message_unread_contents AS TEXT), COALESCE(u.err_msg,''),
+		       COALESCE(CAST(u.updated_day AS TEXT),''), COALESCE(CAST(u.updated_time AS TEXT),'')
 		FROM siteuserdata u
 		INNER JOIN (
 			SELECT domain, MAX(updated_day) AS latest_day
@@ -635,7 +723,10 @@ func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, err
 		WHERE u.err_msg IS NULL OR u.err_msg = ''
 		ORDER BY u.updated_time DESC, u.id DESC
 	`
-	rows, err := d.Query(ctx, q)
+
+// ListLatestSiteUserData 获取各站点最新一天的用户数据快照，并将 seeding_info 投影为二维数组契约。
+func (d *DB) ListLatestSiteUserData(ctx context.Context) ([]SiteUserDataRow, error) {
+	rows, err := d.Query(ctx, listLatestSiteUserDataSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -1938,7 +2029,7 @@ func (d *DB) ListMessages(ctx context.Context, page, count int) ([]MessageRow, e
 	}
 	rows, err := d.Query(ctx,
 		`SELECT id, COALESCE(channel,''), COALESCE(source,''), COALESCE(mtype,''), COALESCE(title,''),
-		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(userid,''), COALESCE(reg_time,''),
+		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(CAST(userid AS TEXT),''), COALESCE(reg_time,''),
 		 COALESCE(action,1), note FROM message ORDER BY reg_time DESC, id DESC LIMIT ? OFFSET ?`,
 		count, offset,
 	)
@@ -1973,9 +2064,9 @@ func (d *DB) ListMessagesForUser(ctx context.Context, username, userIDStr string
 	}
 	rows, err := d.Query(ctx,
 		`SELECT id, COALESCE(channel,''), COALESCE(source,''), COALESCE(mtype,''), COALESCE(title,''),
-		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(userid,''), COALESCE(reg_time,''),
+		 COALESCE(text,''), COALESCE(image,''), COALESCE(link,''), COALESCE(CAST(userid AS TEXT),''), COALESCE(reg_time,''),
 		 COALESCE(action,1), note FROM message
-		 WHERE COALESCE(userid,'') = '' OR userid = ? OR userid = ?
+		 WHERE COALESCE(CAST(userid AS TEXT),'') = '' OR CAST(userid AS TEXT) = ? OR CAST(userid AS TEXT) = ?
 		 ORDER BY reg_time DESC, id DESC LIMIT ? OFFSET ?`,
 		username, userIDStr, count, offset,
 	)
@@ -2009,7 +2100,7 @@ func (d *DB) MaxMessageID(ctx context.Context) (int64, error) {
 func (d *DB) MaxMessageIDForUser(ctx context.Context, username, userIDStr string) (int64, error) {
 	var maxID int64
 	if err := d.QueryRow(ctx,
-		`SELECT COALESCE(MAX(id), 0) FROM message WHERE COALESCE(userid,'') = '' OR userid = ? OR userid = ?`,
+		`SELECT COALESCE(MAX(id), 0) FROM message WHERE COALESCE(CAST(userid AS TEXT),'') = '' OR CAST(userid AS TEXT) = ? OR CAST(userid AS TEXT) = ?`,
 		username, userIDStr,
 	).Scan(&maxID); err != nil {
 		return 0, err
@@ -2022,10 +2113,11 @@ func (d *DB) InsertMessage(ctx context.Context, m *MessageRow) error {
 		m.RegTime = time.Now().Format("2006-01-02 15:04:05")
 	}
 	noteEnc, _ := encodeJSONValue(m.Note)
+	userIDArg := d.messageUserIDArg(ctx, m.UserID)
 	_, err := d.Exec(ctx,
 		`INSERT INTO message (channel, source, mtype, title, text, image, link, userid, reg_time, action, note)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-		m.Channel, m.Source, m.MType, m.Title, m.Text, m.Image, m.Link, m.UserID, m.RegTime, m.Action, noteEnc,
+		m.Channel, m.Source, m.MType, m.Title, m.Text, m.Image, m.Link, userIDArg, m.RegTime, m.Action, noteEnc,
 	)
 	return err
 }
