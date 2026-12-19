@@ -460,6 +460,8 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 	return TorrentItem{
 		Downloader:    q.cfg.Name,
 		Hash:          NormalizeHash(r.Hash),
+		InfoHashV1:    NormalizeHash(r.InfohashV1),
+		InfoHashV2:    NormalizeHash(r.InfohashV2),
 		Name:          r.Name,
 		Size:          size,
 		Completed:     r.Completed,
