@@ -4904,10 +4904,41 @@ func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.Fi
 				return ctx.Err()
 			}
 			if p == cleanRoot {
+				if chain.IsLocalBlurayDir(cleanRoot) {
+					name := filepath.Base(cleanRoot)
+					out = append(out, workflow.FileItem{
+						Storage:   "local",
+						Type:      "file",
+						Path:      cleanRoot,
+						Name:      name,
+						Basename:  name,
+						Extension: "bdmv",
+						Size:      chain.CalcBlurayDirSize(cleanRoot),
+					})
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if d.IsDir() {
 				if domain.IsBlockedSensitivePath(p, guardOpts) {
+					return filepath.SkipDir
+				}
+				if chain.IsLocalBlurayDir(p) {
+					if _, stCode, _ := domain.ValidateSafeLocalPath(p, guardOpts); stCode == domain.PathStatusOK {
+						name := d.Name()
+						out = append(out, workflow.FileItem{
+							Storage:   "local",
+							Type:      "file",
+							Path:      p,
+							Name:      name,
+							Basename:  name,
+							Extension: "bdmv",
+							Size:      chain.CalcBlurayDirSize(p),
+						})
+					}
+					return filepath.SkipDir
+				}
+				if strings.EqualFold(d.Name(), "BDMV") || strings.EqualFold(d.Name(), "CERTIFICATE") {
 					return filepath.SkipDir
 				}
 				if !recursive {
@@ -5103,21 +5134,37 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 			return fmt.Errorf("工作流整理源路径安全校验未通过(%s): %s", item.Path, msg)
 		}
 		item.Path = cleanSrc
+		excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
+		// 若传入的是蓝光 BDMV 原盘内部子目录/流文件（如 BDMV/STREAM/00006.m2ts），先归位到原盘根目录防拆散
+		if bdRoot, ok := chain.ResolveBlurayRootDir(cleanSrc); ok {
+			cleanSrc = filepath.Clean(bdRoot)
+			item.Path = cleanSrc
+			item.Name = filepath.Base(cleanSrc)
+			item.Type = "dir"
+			item.Size = chain.CalcBlurayDirSize(cleanSrc)
+		}
 		// 本地普通目录（非 BDMV 原盘）自动递归展开正片视频，严禁把目录当成单个 .mkv 文件整理
 		if st, serr := os.Stat(cleanSrc); serr == nil && st.IsDir() && !chain.IsLocalBlurayDir(cleanSrc) {
 			found := chain.CollectLocalVideoFilesForMedia(cleanSrc, domain.MediaTypeUnknown)
 			if len(found) == 0 {
 				return fmt.Errorf("工作流整理目录内未发现可整理的正片视频文件: %s", cleanSrc)
 			}
+			kept, excluded := excludeMatcher.FilterPaths(found, cleanSrc)
+			if len(kept) == 0 && len(excluded) > 0 {
+				return nil
+			}
 			var firstErr error
-			for _, fp := range found {
+			for _, fp := range kept {
 				subItem := workflow.FileItem{
 					Storage: "local",
 					Type:    "file",
 					Path:    fp,
 					Name:    filepath.Base(fp),
 				}
-				if fi, ferr := os.Stat(fp); ferr == nil && !fi.IsDir() {
+				if chain.IsLocalBlurayDir(fp) {
+					subItem.Type = "dir"
+					subItem.Size = chain.CalcBlurayDirSize(fp)
+				} else if fi, ferr := os.Stat(fp); ferr == nil && !fi.IsDir() {
 					subItem.Size = fi.Size()
 				}
 				if terr := g.transferSingleFile(ctx, subItem); terr != nil && firstErr == nil {
@@ -5125,6 +5172,9 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 				}
 			}
 			return firstErr
+		}
+		if matched, _ := excludeMatcher.Match(cleanSrc, filepath.Dir(cleanSrc)); matched {
+			return nil
 		}
 		return g.transferSingleFile(ctx, item)
 	}
@@ -5180,6 +5230,11 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		if len(kept) == 0 {
 			return fmt.Errorf("工作流云端目录内未发现可整理的正片视频文件: %s", item.Path)
 		}
+		excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
+		kept, excluded := excludeMatcher.FilterPaths(kept, item.Path)
+		if len(kept) == 0 && len(excluded) > 0 {
+			return nil
+		}
 		var firstErr error
 		for _, kp := range kept {
 			child := byPath[kp]
@@ -5190,6 +5245,10 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 			}
 		}
 		return firstErr
+	}
+	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
+	if matched, _ := excludeMatcher.Match(item.Path, path.Dir(item.Path)); matched {
+		return nil
 	}
 	return g.transferSingleFile(ctx, item)
 }

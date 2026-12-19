@@ -40,7 +40,32 @@ type WordsSyncSource struct {
 	Name    string   `json:"name,omitempty"`
 	URL     string   `json:"url,omitempty"`
 	Enabled bool     `json:"enabled"`
+	Tables  []string `json:"tables,omitempty"`
 	Words   []string `json:"words,omitempty"`
+}
+
+// IncludesIdentifiers 判断远程词表同步源是否面向自定义识别词（未显式限定 Tables 时兼容默认包含 identifiers）。
+func (s WordsSyncSource) IncludesIdentifiers() bool {
+	if len(s.Tables) == 0 {
+		return true
+	}
+	for _, t := range s.Tables {
+		if strings.EqualFold(strings.TrimSpace(t), "identifiers") {
+			return true
+		}
+	}
+	return false
+}
+
+// IncludesExcludeWords 判断远程词表同步源是否勾选了整理屏蔽词（excludeWords）。
+func (s WordsSyncSource) IncludesExcludeWords() bool {
+	for _, t := range s.Tables {
+		norm := strings.ToLower(strings.TrimSpace(t))
+		if norm == "excludewords" || norm == "exclude_words" || norm == "transferexcludewords" {
+			return true
+		}
+	}
+	return false
 }
 
 // OverlayConfig 汇总 Stage 0 非破坏性词表 Overlay 的全部可热更新配置。
@@ -169,7 +194,7 @@ func MergeCustomWords(cfg OverlayConfig) []string {
 	var synced []string
 	synced = append(synced, cfg.SyncedWords...)
 	for _, src := range cfg.WordsSyncSources {
-		if src.Enabled && len(src.Words) > 0 {
+		if src.Enabled && len(src.Words) > 0 && src.IncludesIdentifiers() {
 			synced = append(synced, src.Words...)
 		}
 	}

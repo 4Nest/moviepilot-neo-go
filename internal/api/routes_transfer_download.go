@@ -2305,6 +2305,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	preloadedU139Dirs := make(map[string][]cloud139.FileItem)
 	dirExpanded := false
 	skippedCloudBlurays := 0
+	excludedByWords := 0
+	var excludeMatcher *chain.TransferExcludeMatcher
+	getExcludeMatcher := func() *chain.TransferExcludeMatcher {
+		if excludeMatcher == nil {
+			excludeMatcher = chain.LoadTransferExcludeMatcher(ctx, s.deps.DB)
+		}
+		return excludeMatcher
+	}
 	for _, it := range items {
 		stName := strings.ToLower(strings.TrimSpace(it.Storage))
 		if stName == "" || stName == "local" {
@@ -2324,8 +2332,13 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if info, statErr := os.Stat(it.Path); statErr == nil && info.IsDir() {
 				dirExpanded = true
 				foundPaths := chain.CollectLocalVideoFilesForMedia(it.Path, hintType)
+				matcher := getExcludeMatcher()
 				for _, p := range foundPaths {
 					cleanP := filepath.Clean(p)
+					if matched, _ := matcher.Match(cleanP, it.Path); matched {
+						excludedByWords++
+						continue
+					}
 					if chain.IsLocalBlurayDir(cleanP) {
 						if seenBlurayRoots[cleanP] {
 							continue
@@ -2355,6 +2368,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if cloudRes != nil && cloudRes.Expanded {
 			dirExpanded = true
 			skippedCloudBlurays += cloudRes.SkippedBlurays
+			excludedByWords += cloudRes.ExcludedByWords
 			for k, v := range cloudRes.PreloadedU115 {
 				preloadedU115Dirs[k] = v
 			}
@@ -2369,7 +2383,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	items = expanded
 	if len(items) == 0 && dirExpanded {
 		msg := "目录内未发现可整理的正片视频文件"
-		if skippedCloudBlurays > 0 {
+		if excludedByWords > 0 && skippedCloudBlurays == 0 {
+			msg = fmt.Sprintf("目录内 %d 个视频文件均命中整理屏蔽词，已跳过", excludedByWords)
+		} else if skippedCloudBlurays > 0 {
 			msg = "目录内仅检测到云端蓝光原盘（BDMV），暂不支持拆散单文件整理"
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})

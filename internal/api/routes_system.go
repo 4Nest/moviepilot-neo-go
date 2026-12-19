@@ -353,6 +353,7 @@ var apiTokenAccessibleSettingKeys = map[string]bool{
 	"WORDSSYNCSOURCES":            true, // 远程词表同步源
 	"CUSTOMIZATION":               true, // 自定义占位符
 	"CUSTOMIZATIONMARKERS":        true, // 自定义标记词
+	"TRANSFEREXCLUDEWORDS":        true, // 整理屏蔽词
 	"DEFAULTFILTERRULES":          true, // 默认过滤规则
 	"CUSTOMFILTERRULES":           true, // 自定义过滤规则
 	"STRUCTUREDFILTERPROFILES":    true, // 结构化过滤策略组

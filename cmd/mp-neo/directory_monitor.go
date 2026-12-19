@@ -160,21 +160,55 @@ func runDirectoryMonitorWithOptions(
 	initialState := loadDirectoryMonitorState(ctx, deps.DB)
 	directoryMonitorStateMu.Unlock()
 
+	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, deps.DB, asSlogLogger(deps.Logger))
+
 	type candidateFile struct {
-		path     string
-		scanRoot string
-		stateKey string
-		size     int64
-		mtime    int64
-		hadState bool
+		path        string
+		scanRoot    string
+		stateKey    string
+		size        int64
+		mtime       int64
+		hadState    bool
+		isBlurayDir bool
+		fromVideoTS bool
 	}
 	var (
 		candidates         []candidateFile
 		candidateIdxByKey  = make(map[string]int)
 		existingRoots      []string
 		unstableSkipped    int
+		excludedSkipped    int
 		untrackedCandPaths []string
 	)
+
+	addCandidate := func(cleanPath, scanRoot string, size, mtimeNano int64, isBlurayDir, fromVideoTS bool) {
+		stateKey := db.NormalizeTransferSrcKey(cleanPath)
+		fp, exists := initialState[stateKey]
+		if exists && fp.Size == size && fp.MtimeUnixNano == mtimeNano {
+			return
+		}
+		if prevIdx, dup := candidateIdxByKey[stateKey]; dup {
+			// 嵌套 download_path 时同轮去重，并优先保留更长前缀（更具体）的 scanRoot
+			if len(scanRoot) > len(candidates[prevIdx].scanRoot) {
+				candidates[prevIdx].scanRoot = scanRoot
+			}
+			return
+		}
+		candidateIdxByKey[stateKey] = len(candidates)
+		candidates = append(candidates, candidateFile{
+			path:        cleanPath,
+			scanRoot:    scanRoot,
+			stateKey:    stateKey,
+			size:        size,
+			mtime:       mtimeNano,
+			hadState:    exists,
+			isBlurayDir: isBlurayDir,
+			fromVideoTS: fromVideoTS,
+		})
+		if !exists {
+			untrackedCandPaths = append(untrackedCandPaths, cleanPath)
+		}
+	}
 
 	for _, scanRoot := range plan.ScanRoots {
 		if err := ctx.Err(); err != nil {
@@ -184,6 +218,12 @@ func runDirectoryMonitorWithOptions(
 		if err != nil || !rootInfo.IsDir() {
 			if deps.Logger != nil {
 				deps.Logger.DebugContext(ctx, "目录监控根目录不可用，跳过本次扫描", "dir", scanRoot)
+			}
+			continue
+		}
+		if chain.IsLocalBlurayDir(scanRoot) {
+			if deps.Logger != nil {
+				deps.Logger.WarnContext(ctx, "监控根目录本身是蓝光 BDMV 原盘目录，已跳过扫描以防拆散入库", "dir", scanRoot)
 			}
 			continue
 		}
@@ -212,6 +252,60 @@ func runDirectoryMonitorWithOptions(
 							return filepath.SkipDir
 						}
 					}
+					// BDMV 蓝光原盘目录：整盘校验稳定性与屏蔽词并入队，绝不穿透 BDMV/STREAM 拆散 m2ts
+					if chain.IsLocalBlurayDir(cleanPath) {
+						if matched, rule := excludeMatcher.Match(cleanPath, scanRoot); matched {
+							excludedSkipped++
+							if deps.Logger != nil {
+								deps.Logger.InfoContext(ctx, "目录监控命中整理屏蔽词，跳过蓝光原盘",
+									"dir", filepath.Base(cleanPath), "path", cleanPath, "rule", rule)
+							}
+							return filepath.SkipDir
+						}
+						bdSize, bdMaxMtime, stable, hasIncomplete := inspectMonitorBlurayDir(cleanPath, nowFn(), stableWindow)
+						if hasIncomplete || !stable {
+							unstableSkipped++
+							return filepath.SkipDir
+						}
+						if bdSize <= 0 {
+							return filepath.SkipDir
+						}
+						addCandidate(cleanPath, scanRoot, bdSize, bdMaxMtime, true, false)
+						return filepath.SkipDir
+					}
+					// DVD VIDEO_TS 原盘目录：仅收纳主正片（自动剔除 VIDEO_TS.VOB / VTS_XX_0.VOB 菜单）并跳过内部穿透
+					if strings.EqualFold(name, "VIDEO_TS") {
+						mainVOBs := chain.CollectLocalVideoFilesForMedia(cleanPath, domain.MediaTypeUnknown)
+						for _, vobPath := range mainVOBs {
+							cleanVOB := filepath.Clean(vobPath)
+							vobName := filepath.Base(cleanVOB)
+							if isIncompleteOrHiddenMonitorFile(vobName) {
+								continue
+							}
+							if matched, rule := excludeMatcher.Match(cleanVOB, scanRoot); matched {
+								excludedSkipped++
+								if deps.Logger != nil {
+									deps.Logger.InfoContext(ctx, "目录监控命中整理屏蔽词，跳过 DVD 主片",
+										"file", vobName, "path", cleanVOB, "rule", rule)
+								}
+								continue
+							}
+							vInfo, verr := os.Stat(cleanVOB)
+							if verr != nil || vInfo.IsDir() || vInfo.Size() <= 0 {
+								continue
+							}
+							if nowFn().Sub(vInfo.ModTime()) < stableWindow {
+								unstableSkipped++
+								continue
+							}
+							addCandidate(cleanVOB, scanRoot, vInfo.Size(), vInfo.ModTime().UnixNano(), false, true)
+						}
+						return filepath.SkipDir
+					}
+					// 防御孤立/损坏的游离 BDMV 或 CERTIFICATE 目录穿透拆散
+					if strings.EqualFold(name, "BDMV") || strings.EqualFold(name, "CERTIFICATE") {
+						return filepath.SkipDir
+					}
 				}
 				return nil
 			}
@@ -229,33 +323,7 @@ func runDirectoryMonitorWithOptions(
 				return nil
 			}
 
-			stateKey := db.NormalizeTransferSrcKey(cleanPath)
-			mtimeNano := info.ModTime().UnixNano()
-			fp, exists := initialState[stateKey]
-			if exists && fp.Size == info.Size() && fp.MtimeUnixNano == mtimeNano {
-				return nil
-			}
-
-			if prevIdx, dup := candidateIdxByKey[stateKey]; dup {
-				// 嵌套 download_path 时同轮去重，并优先保留更长前缀（更具体）的 scanRoot
-				if len(scanRoot) > len(candidates[prevIdx].scanRoot) {
-					candidates[prevIdx].scanRoot = scanRoot
-				}
-				return nil
-			}
-
-			candidateIdxByKey[stateKey] = len(candidates)
-			candidates = append(candidates, candidateFile{
-				path:     cleanPath,
-				scanRoot: scanRoot,
-				stateKey: stateKey,
-				size:     info.Size(),
-				mtime:    mtimeNano,
-				hadState: exists,
-			})
-			if !exists {
-				untrackedCandPaths = append(untrackedCandPaths, cleanPath)
-			}
+			addCandidate(cleanPath, scanRoot, info.Size(), info.ModTime().UnixNano(), false, false)
 			return nil
 		})
 		if walkErr != nil && !errors.Is(walkErr, context.Canceled) && !errors.Is(walkErr, context.DeadlineExceeded) && deps.Logger != nil {
@@ -264,6 +332,48 @@ func runDirectoryMonitorWithOptions(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+
+	// 统一对非 BDMV/VIDEO_TS 的普通候选执行内置噪音过滤（Sample/Menu/NCOP/NCED/PV/Preview）与用户整理屏蔽词过滤
+	if len(candidates) > 0 {
+		regularByRoot := make(map[string][]string)
+		for _, cand := range candidates {
+			if !cand.isBlurayDir && !cand.fromVideoTS {
+				regularByRoot[cand.scanRoot] = append(regularByRoot[cand.scanRoot], cand.path)
+			}
+		}
+		featureKept := make(map[string]struct{}, len(candidates))
+		for root, paths := range regularByRoot {
+			for _, kp := range chain.FilterFeatureVideoFiles(paths, root) {
+				featureKept[kp] = struct{}{}
+			}
+		}
+		filteredCands := make([]candidateFile, 0, len(candidates))
+		untrackedCandPaths = untrackedCandPaths[:0]
+		for _, cand := range candidates {
+			if !cand.isBlurayDir && !cand.fromVideoTS {
+				if _, ok := featureKept[cand.path]; !ok {
+					excludedSkipped++
+					if deps.Logger != nil {
+						deps.Logger.DebugContext(ctx, "目录监控过滤内置噪音视频文件", "file", filepath.Base(cand.path), "path", cand.path)
+					}
+					continue
+				}
+				if matched, rule := excludeMatcher.Match(cand.path, cand.scanRoot); matched {
+					excludedSkipped++
+					if deps.Logger != nil {
+						deps.Logger.InfoContext(ctx, "目录监控命中整理屏蔽词，已跳过文件",
+							"file", filepath.Base(cand.path), "path", cand.path, "rule", rule)
+					}
+					continue
+				}
+			}
+			filteredCands = append(filteredCands, cand)
+			if !cand.hadState {
+				untrackedCandPaths = append(untrackedCandPaths, cand.path)
+			}
+		}
+		candidates = filteredCands
 	}
 
 	// 自动裁剪已不存在的旧记录（锁内读取最新状态并仅删确认不存在的条目，防止覆盖其他并发写入）
@@ -314,11 +424,13 @@ func runDirectoryMonitorWithOptions(
 		summary := "目录监控 0 变更"
 		if unstableSkipped > 0 {
 			summary = fmt.Sprintf("目录监控暂跳过 %d 个写入未稳定文件", unstableSkipped)
+		} else if excludedSkipped > 0 {
+			summary = fmt.Sprintf("目录监控 0 变更（屏蔽/过滤 %d 个）", excludedSkipped)
 		}
 		emitOutcome(scheduler.JobOutcome{
 			Changed: false,
 			Summary: summary,
-			Metrics: map[string]any{"count": 0, "unstable": unstableSkipped},
+			Metrics: map[string]any{"count": 0, "unstable": unstableSkipped, "excluded": excludedSkipped},
 		})
 		if report != nil {
 			report(100, summary, nil)
@@ -370,15 +482,29 @@ func runDirectoryMonitorWithOptions(
 				return
 			}
 
-			dirChain := buildDirChainForFile(cand.path, cand.scanRoot)
+			dirChain := buildDirChainUnderMonitorRoot(cand.path, cand.scanRoot)
+			baseName := filepath.Base(cand.path)
+			recogTitle := baseName
+			discPartHint := ""
+			// 多碟蓝光原盘子目录为纯盘号名（如 Disc 1 / Vol 2）且位于合集父目录下时，以合集父目录作为主识别标题并保留盘号
+			if cand.isBlurayDir {
+				if normDisc := chain.NormalizeBlurayDiscFolder(baseName); normDisc != "" && len(baseName) <= 16 {
+					discPartHint = normDisc
+					parentDir := filepath.Clean(filepath.Dir(cand.path))
+					if parentDir != filepath.Clean(cand.scanRoot) && parentDir != "." && parentDir != "/" {
+						recogTitle = filepath.Base(parentDir)
+						dirChain = buildDirChainUnderMonitorRoot(parentDir, cand.scanRoot)
+					}
+				}
+			}
 			var (
 				parsed *domain.ParsedMedia
 				media  *domain.MediaInfo
 			)
 			if deps.MediaChain != nil {
-				parsed, media, _ = deps.MediaChain.Recognize(ctx, filepath.Base(cand.path), "", dirChain, true)
+				parsed, media, _ = deps.MediaChain.Recognize(ctx, recogTitle, "", dirChain, !cand.isBlurayDir)
 			} else if deps.Recognizer != nil {
-				parsed, _ = deps.Recognizer.Parse(ctx, filepath.Base(cand.path), "", dirChain, true)
+				parsed, _ = deps.Recognizer.Parse(ctx, recogTitle, "", dirChain, !cand.isBlurayDir)
 			}
 			if parsed == nil {
 				parsed = metainfo.ParsePath(cand.path)
@@ -386,9 +512,18 @@ func runDirectoryMonitorWithOptions(
 			if parsed == nil {
 				failedFiles++
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "目录监控无法解析视频文件名，跳过", "file", filepath.Base(cand.path))
+					deps.Logger.WarnContext(ctx, "目录监控无法解析视频文件名，跳过", "file", baseName)
 				}
 				return
+			}
+			if cand.isBlurayDir {
+				if strings.TrimSpace(parsed.Part) == "" {
+					if discPartHint != "" {
+						parsed.Part = discPartHint
+					} else if part := extractDiscPartFromRelPath(cand.path, cand.scanRoot); part != "" {
+						parsed.Part = part
+					}
+				}
 			}
 
 			if media == nil {
@@ -431,12 +566,27 @@ func runDirectoryMonitorWithOptions(
 			if rerr != nil {
 				failedFiles++
 				if deps.Logger != nil {
-					deps.Logger.WarnContext(ctx, "目录监控渲染标准整理路径失败，跳过文件", "file", filepath.Base(cand.path), "error", rerr.Error())
+					deps.Logger.WarnContext(ctx, "目录监控渲染标准整理路径失败，跳过文件", "file", baseName, "error", rerr.Error())
 				}
 				return
 			}
+			if cand.isBlurayDir {
+				discTotal := countSiblingBlurayDirsForMonitor(cand.path, cand.scanRoot)
+				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, cand.path)
+				if berr != nil {
+					failedFiles++
+					if deps.Logger != nil {
+						deps.Logger.WarnContext(ctx, "目录监控构建 BDMV 原盘目标目录失败，跳过", "dir", baseName, "error", berr.Error())
+					}
+					return
+				}
+				relPath = bdRel
+			}
 			relPath = ensureUniqueBatchRelPath(relPath, usedBatchRelPaths, cand.path, cand.scanRoot)
-			companions := chain.CollectLocalCompanionFiles(cand.path, cand.scanRoot, relPath.Base(), usedBatchCompanions)
+			var companions []chain.CompanionFile
+			if !cand.isBlurayDir {
+				companions = chain.CollectLocalCompanionFiles(cand.path, cand.scanRoot, relPath.Base(), usedBatchCompanions)
+			}
 
 			if strings.EqualFold(strings.TrimSpace(dirRule.DestStorage), "u115") {
 				if cooling, until, reason := checkTransferCloudGuard(deps); cooling {
@@ -548,6 +698,9 @@ func runDirectoryMonitorWithOptions(
 	if unstableSkipped > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("跳过未稳定 %d 个", unstableSkipped))
 	}
+	if excludedSkipped > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("屏蔽/过滤 %d 个", excludedSkipped))
+	}
 	if guardDeferred > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("风控暂缓 %d 个", guardDeferred))
 	}
@@ -566,6 +719,7 @@ func runDirectoryMonitorWithOptions(
 			"count":    transferredFiles,
 			"queued":   queuedFiles,
 			"unstable": unstableSkipped,
+			"excluded": excludedSkipped,
 			"deferred": guardDeferred,
 			"failed":   failedFiles,
 		},
@@ -714,6 +868,10 @@ func isIncompleteOrHiddenMonitorFile(name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true
 	}
+	return hasIncompleteMonitorSuffix(name)
+}
+
+func hasIncompleteMonitorSuffix(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	for _, suffix := range []string{
 		".part",
@@ -731,6 +889,83 @@ func isIncompleteOrHiddenMonitorFile(name string) bool {
 		}
 	}
 	return false
+}
+
+// inspectMonitorBlurayDir 整盘检查 BDMV 原盘的写入稳定性与有效体积：
+// 盘内若存在任意未完成下载临时文件（.part/.!qB/.tmp 等）或任一非垃圾文件的 ModTime 处于 stableWindow 内，
+// 则整盘暂缓，防止下载未完成时提前搬运残盘；稳定后返回 CalcBlurayDirSize 与盘内最新 mtimeNano 作为整盘指纹。
+func inspectMonitorBlurayDir(blurayRoot string, now time.Time, stableWindow time.Duration) (size int64, maxMtimeNano int64, stable bool, hasIncomplete bool) {
+	stable = true
+	var fileCount int
+	_ = filepath.WalkDir(blurayRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != blurayRoot && isIgnoredMonitorDirName(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if chain.IsBlurayJunkFileName(name) {
+			return nil
+		}
+		if hasIncompleteMonitorSuffix(name) {
+			hasIncomplete = true
+			stable = false
+			return fs.SkipAll
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		info, serr := os.Stat(p)
+		if serr != nil || info.IsDir() {
+			return nil
+		}
+		fileCount++
+		mt := info.ModTime()
+		if now.Sub(mt) < stableWindow {
+			stable = false
+		}
+		if ns := mt.UnixNano(); ns > maxMtimeNano {
+			maxMtimeNano = ns
+		}
+		return nil
+	})
+	if hasIncomplete || !stable || fileCount == 0 {
+		return 0, maxMtimeNano, false, hasIncomplete
+	}
+	size = chain.CalcBlurayDirSize(blurayRoot)
+	return size, maxMtimeNano, size > 0, false
+}
+
+// countSiblingBlurayDirsForMonitor 统计同合集父目录下的 BDMV 碟片数量。
+// 当原盘直接位于 scanRoot 顶层时（多部独立单碟电影平铺在同一监控根下）恒返回 1，防止给单碟电影误加 Disc 1 目录。
+func countSiblingBlurayDirsForMonitor(blurayRoot, scanRoot string) int {
+	cleanBD := filepath.Clean(blurayRoot)
+	cleanRoot := filepath.Clean(scanRoot)
+	parentDir := filepath.Dir(cleanBD)
+	if parentDir == "" || parentDir == "." || parentDir == "/" || parentDir == cleanRoot {
+		return 1
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return 1
+	}
+	count := 0
+	for _, ent := range entries {
+		if !ent.IsDir() || isIgnoredMonitorDirName(ent.Name()) {
+			continue
+		}
+		if chain.IsLocalBlurayDir(filepath.Join(parentDir, ent.Name())) {
+			count++
+		}
+	}
+	if count < 1 {
+		return 1
+	}
+	return count
 }
 
 func loadDirectoryMonitorState(ctx context.Context, database *db.DB) map[string]directoryMonitorFileFingerprint {
