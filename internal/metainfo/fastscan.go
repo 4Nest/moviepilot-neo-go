@@ -1667,6 +1667,172 @@ func isValidBracketSeasonTotalEpisode(rawE1, rawE2 string) (int, bool) {
 	return e1, true
 }
 
+// isValidBracketFractionEpisode 校验括号内分数集号（如 `(12/60)`、`[12/60]`、`[01/24]`、`[12/12]`）双数字合法性，
+// 严格排除 0 集、倒序对（`60/12`、`16/9`、`1080/60`、`1920/1080`）、年份（>=1900）、分辨率与 `1/1`。
+func isValidBracketFractionEpisode(rawE1, rawE2 string) (int, bool) {
+	e1, ok1 := parseSmallPositiveInt(rawE1)
+	e2, ok2 := parseSmallPositiveInt(rawE2)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	if e1 <= 0 || e1 >= 1900 || e2 < 2 || e2 >= 1900 || e1 > e2 {
+		return 0, false
+	}
+	if isPixNumericFast(rawE1) || isPixNumericFast(rawE2) {
+		return 0, false
+	}
+	if e1 == 1280 || e2 == 1280 {
+		return 0, false
+	}
+	return e1, true
+}
+
+// parseBracketFractionEpisodeInner 零分配解析括号内 `12/60`、`01/24`、`12/60v2`、`12/60 Fin`、`12 / 60` 等分数集号，
+// 返回当前集号 `e1`。
+func parseBracketFractionEpisodeInner(inner string) (int, bool) {
+	inner = strings.TrimSpace(inner)
+	n := len(inner)
+	if n < 3 || n > 28 || inner[0] < '0' || inner[0] > '9' {
+		return 0, false
+	}
+	p := 0
+	for p < n && inner[p] >= '0' && inner[p] <= '9' {
+		p++
+	}
+	if p == 0 || p > 4 || p >= n {
+		return 0, false
+	}
+	rawE1 := inner[:p]
+	for p < n && (inner[p] == ' ' || inner[p] == '\t') {
+		p++
+	}
+	if p >= n || inner[p] != '/' {
+		return 0, false
+	}
+	p++
+	for p < n && (inner[p] == ' ' || inner[p] == '\t') {
+		p++
+	}
+	e2Start := p
+	for p < n && inner[p] >= '0' && inner[p] <= '9' {
+		p++
+	}
+	if p == e2Start || p-e2Start > 4 {
+		return 0, false
+	}
+	rawE2 := inner[e2Start:p]
+	rest := inner[p:]
+	if len(rest) >= 2 && (rest[0] == 'v' || rest[0] == 'V') && rest[1] >= '0' && rest[1] <= '9' {
+		vEnd := 2
+		for vEnd < len(rest) && vEnd <= 3 && rest[vEnd] >= '0' && rest[vEnd] <= '9' {
+			vEnd++
+		}
+		rest = rest[vEnd:]
+	}
+	tail := strings.TrimSpace(strings.TrimLeft(rest, " \t._-"))
+	if tail != "" && !strings.EqualFold(tail, "fin") && !strings.EqualFold(tail, "end") && tail != "完结" && tail != "完結" {
+		return 0, false
+	}
+	return isValidBracketFractionEpisode(rawE1, rawE2)
+}
+
+// findBracketFractionEpisodeFast 零堆分配在串中定位首个合法括号分数集号（如 `(12/60)`、`[12/60]`、`（12/60）`、`【12/60】`）。
+func findBracketFractionEpisodeFast(s string) (start, end, ep int, ok bool) {
+	if strings.IndexByte(s, '/') < 0 {
+		return 0, 0, 0, false
+	}
+	n := len(s)
+	for pos := 0; pos < n; {
+		rel := strings.IndexByte(s[pos:], '/')
+		if rel < 0 {
+			break
+		}
+		slashIdx := pos + rel
+		pos = slashIdx + 1
+
+		// 向左跳过空格与数字，定位紧邻开括号 `(`/`[`/`（`/`【`
+		l := slashIdx - 1
+		for l >= 0 && (s[l] == ' ' || s[l] == '\t') {
+			l--
+		}
+		dEnd := l + 1
+		for l >= 0 && s[l] >= '0' && s[l] <= '9' {
+			l--
+		}
+		if dEnd-(l+1) == 0 || dEnd-(l+1) > 4 {
+			continue
+		}
+		for l >= 0 && (s[l] == ' ' || s[l] == '\t') {
+			l--
+		}
+		if l < 0 {
+			continue
+		}
+		var openRune rune
+		var openStart, innerStart int
+		switch s[l] {
+		case '(', '[':
+			openRune = rune(s[l])
+			openStart = l
+			innerStart = l + 1
+		default:
+			if l >= 2 && s[l-2:l+1] == "（" {
+				openRune = '（'
+				openStart = l - 2
+				innerStart = l + 1
+			} else if l >= 2 && s[l-2:l+1] == "【" {
+				openRune = '【'
+				openStart = l - 2
+				innerStart = l + 1
+			} else {
+				continue
+			}
+		}
+		wantClose, hasClose := matchingCloseBracket(openRune)
+		if !hasClose {
+			continue
+		}
+		altClose, hasAlt := altMatchingCloseBracket(openRune)
+
+		// 向右在有限窗口（<=28 字节）内查找匹配闭括号
+		limit := innerStart + 32
+		if limit > n {
+			limit = n
+		}
+		closeStart, closeEnd := -1, -1
+		for r := slashIdx + 1; r < limit; {
+			if s[r] < 0x80 {
+				ch := rune(s[r])
+				if ch == wantClose || (hasAlt && ch == altClose) {
+					closeStart = r
+					closeEnd = r + 1
+					break
+				}
+				r++
+				continue
+			}
+			// 全角闭括号固定 3 字节 `）` / `】`
+			if r+3 <= limit {
+				seg := s[r : r+3]
+				if (wantClose == '）' && seg == "）") || (wantClose == '】' && seg == "】") ||
+					(hasAlt && ((altClose == '）' && seg == "）") || (altClose == '】' && seg == "】"))) {
+					closeStart = r
+					closeEnd = r + 3
+					break
+				}
+			}
+			r++
+		}
+		if closeStart <= innerStart {
+			continue
+		}
+		if e1, valid := parseBracketFractionEpisodeInner(s[innerStart:closeStart]); valid {
+			return openStart, closeEnd, e1, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
 // parseAnimeBracketEpisodeFast 零正则极速解析最常见的 `[01]` / `[01v2]` / `[12_60]` / `[12_60v2]` / `[01-12]` / `[01-12Fin]` / `[EP05]` / `[TV 08]`，
 // 覆盖 90%+ Anime 括号集号节点；复杂格式交由原正则回退。
 func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bool, handled bool) {
@@ -1789,6 +1955,17 @@ func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bo
 				return false, true
 			}
 		}
+	}
+	// `12/60` / `12/60v2` / `12/60 Fin` / `12 / 60`：括号「当前集/总集」格式，取前者为单集集号
+	if (nxt == '/' || nxt == ' ' || nxt == '\t') && p <= 4 && strings.IndexByte(inner[p:], '/') >= 0 {
+		if e1, ok := parseBracketFractionEpisodeInner(inner); ok {
+			if ev.BeginEpisode == nil {
+				ev.BeginEpisode = &e1
+				ev.TotalEpisode = 1
+			}
+			return true, true
+		}
+		return false, true
 	}
 	// `01-12` 或 `01-12Fin` / `01-12_Fin` / `01-12End`
 	if (nxt == '-' || nxt == '~') && p <= 4 {

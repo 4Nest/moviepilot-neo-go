@@ -779,6 +779,33 @@ func (m *releaseGroupMatcher) restoreLeadingHyphenAtPrefix(text string, candStar
 	return cand
 }
 
+// resolveTailHyphenCandidate 供无 `@` 尾部兜底正则使用：
+// 当 `reTailGroup` 命中已知含连字符平台/发布组名的后半段（如 `B-Global` 中的 `Global`、`B-Intl` 中的 `Intl`、
+// `AT-X` 中的 `X`、`U-NEXT` 中的 `NEXT`）时：
+// 1. 若完整词左侧紧邻 `-`（处于 0day 尾部 `-Group` 槽位，如 `WEB-DL-B-Global` / `AAC-B-Intl`），完整还原为 `B-Global` / `B-Intl`；
+// 2. 若完整词左侧非 `-`（如 `.B-Global` / ` B-Global`），说明 `-` 为词内连字符而非发布组分隔符：
+//    仅当完整词属于已知发布组时完整还原，孤立流媒体平台则直接抑制，避免将 `Global`/`Intl` 误判为 `team`。
+func (m *releaseGroupMatcher) resolveTailHyphenCandidate(text string, candStart, candEnd int, cand string) (string, bool) {
+	if candStart <= 0 || candEnd > len(text) || text[candStart-1] != '-' {
+		return cand, true
+	}
+	expandedStart := m.scanAtSegmentLeft(text, candEnd)
+	if expandedStart >= candStart {
+		return cand, true
+	}
+	full := text[expandedStart:candEnd]
+	if isGroupTechOrSeasonToken(full) {
+		return "", false
+	}
+	if expandedStart > 0 && text[expandedStart-1] == '-' {
+		return full, true
+	}
+	if m.isKnownGroupLiteral(full) {
+		return full, true
+	}
+	return "", false
+}
+
 // extractTailHyphenGroup 识别位于标题尾部组位的 `-GroupA-GroupB` 双已知复合组。
 // 严格要求 GroupA 与 GroupB 均为已知非技术发布组（排除任意未知后缀词如 -Chinese/-Final/-Bonus/-Dual 及技术/版本/分卷后缀）。
 func (m *releaseGroupMatcher) extractTailHyphenGroup(title string) string {
