@@ -722,16 +722,28 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		// 416 常见于云端文件本身已为 0 字节（损坏或被网盘屏蔽置空），补发一次 HEAD 精准判因
+		// 416 常见于云端文件本身已为 0 字节（损坏或被网盘屏蔽置空），补发一次 HEAD 精准判因；
+		// 必须校验 HEAD 状态码为 200，避免 403/404/405/502 等带 Content-Length: 0 的错误响应被误判为空文件。
 		if headReq, herr := http.NewRequestWithContext(ctx, http.MethodHead, link.URL, nil); herr == nil {
 			for k, v := range link.Headers {
 				headReq.Header.Set(k, v)
 			}
 			if headResp, herr := p.HTTPClient.Do(headReq); herr == nil {
+				headStatus := headResp.StatusCode
 				cl := headResp.ContentLength
 				_ = headResp.Body.Close()
-				if cl == 0 {
+				if headStatus == http.StatusOK && cl == 0 {
+					expectedSize := link.FileSize
+					if expectedSize <= 0 {
+						expectedSize = rec.FileSize
+					}
+					if expectedSize > 0 {
+						return fail("empty_cloud_file", fmt.Errorf("云端实际文件为空（0 字节，元数据仍为 %s，可能已损坏或被网盘屏蔽）", formatProbeBytes(expectedSize)))
+					}
 					return fail("empty_cloud_file", errors.New("云端文件为空（0 字节，可能已损坏或被网盘屏蔽）"))
+				}
+				if headStatus != http.StatusOK {
+					return fail("http_status", fmt.Errorf("云端探测 HTTP 416（HEAD 校验返回 HTTP %d）", headStatus))
 				}
 			}
 		}
@@ -915,4 +927,20 @@ func floatField(m map[string]any, key string) float64 {
 	}
 	f, _ := strconv.ParseFloat(s, 64)
 	return f
+}
+
+func formatProbeBytes(n int64) string {
+	const unit = 1024.0
+	v := float64(n)
+	if v < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	for _, u := range units {
+		v /= unit
+		if v < unit || u == "TB" {
+			return fmt.Sprintf("%.1f %s", v, u)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
 }

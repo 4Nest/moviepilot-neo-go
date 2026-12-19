@@ -2066,9 +2066,9 @@ func (d *DB) ListStrmRecordsFiltered(ctx context.Context, keyword, statusFilter 
 	case "ready":
 		where = append(where, `mediainfo_status = 'ready'`)
 	case "pending":
-		where = append(where, `mediainfo_status <> 'ready'`)
+		where = append(where, `(mediainfo_status = '' OR mediainfo_status = 'pending')`)
 	case "failed":
-		where = append(where, `(mediainfo_status = 'failed' OR play_fail_count > 0)`)
+		where = append(where, `((mediainfo_status <> '' AND mediainfo_status <> 'ready' AND mediainfo_status <> 'pending') OR play_fail_count > 0)`)
 	}
 	if len(where) > 0 {
 		q += ` WHERE ` + strings.Join(where, ` AND `)

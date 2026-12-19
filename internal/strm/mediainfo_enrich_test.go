@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,5 +98,101 @@ func TestBackfillCloudMediaInfoReturnsPersistError(t *testing.T) {
 	_, err := prober.BackfillCloudMediaInfo(context.Background(), rec)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("持久化失败必须返回错误(%v)，实际=%v", wantErr, err)
+	}
+}
+
+func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
+	cases := []struct {
+		name        string
+		headStatus  int
+		headLength  string
+		recFileSize int64
+		wantContain string
+		notContain  string
+	}{
+		{
+			name:        "true_empty_cloud_file_with_metadata_size",
+			headStatus:  http.StatusOK,
+			headLength:  "0",
+			recFileSize: 595265947,
+			wantContain: "567.7 MB",
+		},
+		{
+			name:        "true_empty_cloud_file_without_metadata_size",
+			headStatus:  http.StatusOK,
+			headLength:  "0",
+			recFileSize: 0,
+			wantContain: "云端文件为空（0 字节",
+		},
+		{
+			name:        "head_403_with_zero_length_not_empty_file",
+			headStatus:  http.StatusForbidden,
+			headLength:  "0",
+			recFileSize: 595265947,
+			wantContain: "HEAD 校验返回 HTTP 403",
+			notContain:  "云端文件为空",
+		},
+		{
+			name:        "head_502_with_zero_length_not_empty_file",
+			headStatus:  http.StatusBadGateway,
+			headLength:  "0",
+			recFileSize: 595265947,
+			wantContain: "HEAD 校验返回 HTTP 502",
+			notContain:  "云端文件为空",
+		},
+		{
+			name:        "head_200_with_nonzero_length_reports_416",
+			headStatus:  http.StatusOK,
+			headLength:  "1024",
+			recFileSize: 1024,
+			wantContain: "云端探测 HTTP 416（文件大小异常或不支持 Range 读取）",
+			notContain:  "云端文件为空",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", tc.headLength)
+					w.WriteHeader(tc.headStatus)
+					return
+				}
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			}))
+			defer srv.Close()
+
+			store := NewMemoryStore()
+			prober := &MediaInfoProber{
+				Store: store,
+				CloudResolver: &mockCloudResolver{fn: func(_ context.Context, _ domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+					return &domain.CloudDirectLink{
+						URL: srv.URL, FileSize: tc.recFileSize, ExpiresAt: time.Now().Add(time.Hour),
+					}, nil
+				}},
+				HTTPClient:     srv.Client(),
+				CloudHeadBytes: 1024,
+			}
+			rec := &domain.StrmRecord{
+				StorageSlug:  "u115",
+				PickCode:     "pc_" + tc.name,
+				MediaRelPath: "Anime/Test.mkv",
+				FileSize:     tc.recFileSize,
+			}
+			_, err := prober.BackfillCloudMediaInfo(context.Background(), rec)
+			if err == nil {
+				t.Fatalf("期望返回探测错误，实际 nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("错误信息期望包含 %q，实际=%q", tc.wantContain, err.Error())
+			}
+			if tc.notContain != "" && strings.Contains(err.Error(), tc.notContain) {
+				t.Fatalf("错误信息不应包含 %q，实际=%q", tc.notContain, err.Error())
+			}
+			stored, serr := store.GetStrmMediaInfo(context.Background(), "u115", MediaKeyForRecord(rec))
+			if serr != nil || stored == nil || stored.ProbeStatus != "failed" {
+				t.Fatalf("应落库 failed 状态，实际 stored=%+v err=%v", stored, serr)
+			}
+		})
 	}
 }

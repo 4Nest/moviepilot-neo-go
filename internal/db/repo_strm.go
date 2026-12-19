@@ -928,19 +928,21 @@ func (d *DB) ListStrmMediaInfoStatusDetailMap(ctx context.Context, relPaths []st
 	if len(unique) == 0 {
 		return out, nil
 	}
-	q := `SELECT storage_slug, media_rel_path, probe_status, last_error FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
+	q := `SELECT storage_slug, media_rel_path, pick_code, probe_status, last_error FROM strm_mediainfo_cache WHERE media_rel_path IN (` + strings.Join(placeholders, ",") + `)`
 	rows, err := d.Query(ctx, q, unique...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var slug, rp, st string
+		var slug, rp, pickCode, st string
 		var lastErr sql.NullString
-		if err := rows.Scan(&slug, &rp, &st, &lastErr); err != nil || rp == "" {
+		if err := rows.Scan(&slug, &rp, &pickCode, &st, &lastErr); err != nil || rp == "" {
 			continue
 		}
-		for _, key := range []string{slug + "\x00" + rp, rp} {
+		// 同时写入带 pick_code 的精确键，供 STRM 列表按版本精确匹配，防止洗版后旧缓存状态串轨。
+		keys := []string{slug + "\x00" + rp + "\x00" + strings.TrimSpace(pickCode), slug + "\x00" + rp, rp}
+		for _, key := range keys {
 			cur, exists := out[key]
 			newPrio := mediaInfoStatusPriority(st)
 			curPrio := mediaInfoStatusPriority(cur.Status)

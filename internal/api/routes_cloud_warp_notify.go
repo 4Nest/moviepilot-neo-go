@@ -1348,9 +1348,22 @@ func (s *Server) handleCloudStrmRecords(w http.ResponseWriter, r *http.Request) 
 	}
 	items := make([]strmRecordView, 0, len(list))
 	for _, rec := range list {
-		detail, ok := miDetailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath]
-		if !ok {
-			detail = miDetailMap[rec.MediaRelPath]
+		var (
+			detail db.StrmMediaInfoStatusDetail
+			ok     bool
+		)
+		pc := strings.TrimSpace(rec.PickCode)
+		if pc != "" {
+			// 有 pick_code 时优先精确匹配当前版本缓存，仅回退无 pick_code 的历史缓存，避免洗版后串入旧版本状态。
+			detail, ok = miDetailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"+pc]
+			if !ok {
+				detail, ok = miDetailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"]
+			}
+		} else {
+			detail, ok = miDetailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath]
+			if !ok {
+				detail = miDetailMap[rec.MediaRelPath]
+			}
 		}
 		miStatus := detail.Status
 		if miStatus == "" {
