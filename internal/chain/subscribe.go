@@ -6614,6 +6614,46 @@ func (c *SubscribeChain) getActiveLease(key EpisodeLeaseKey, now time.Time) (*In
 	return &cp, true
 }
 
+// activeInFlightEpisodesForSub 收集指定订阅在当前季内仍处于活跃在途下载租约中的集号（全局及按版本隔离），
+// 用于媒体库同步自愈清理陈旧幽灵 episode_priority 时严格保护在途下载集不被误删。
+func (c *SubscribeChain) activeInFlightEpisodesForSub(subID int64, subSeason int, targetSeason int, now time.Time) (map[int]bool, map[string]map[int]bool) {
+	if c == nil || subID <= 0 {
+		return nil, nil
+	}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	var (
+		anyVer map[int]bool
+		byVer  map[string]map[int]bool
+	)
+	for k, l := range c.leases {
+		if l == nil || now.After(l.ExpiresAt) {
+			delete(c.leases, k)
+			continue
+		}
+		if k.SubscribeID != subID || k.Episode <= 0 {
+			continue
+		}
+		if k.Season != subSeason && k.Season != targetSeason {
+			continue
+		}
+		if anyVer == nil {
+			anyVer = make(map[int]bool)
+		}
+		anyVer[k.Episode] = true
+		if k.VersionID != "" {
+			if byVer == nil {
+				byVer = make(map[string]map[int]bool)
+			}
+			if byVer[k.VersionID] == nil {
+				byVer[k.VersionID] = make(map[int]bool)
+			}
+			byVer[k.VersionID][k.Episode] = true
+		}
+	}
+	return anyVer, byVer
+}
+
 func (c *SubscribeChain) putLease(l InFlightEpisodeLease) {
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
@@ -7160,10 +7200,12 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 		}
 		vCompletedSet := intSliceToSet(vp.CompletedEpisodes)
 		// 兼容旧版/迁移数据与 skip_library_check=1 场景：
-		// 非洗版模式下，若 version_progress.episode_priority（或单版本时的父行 episode_priority）
-		// 已记录历史下过的集号，但 completed_episodes 未补齐，视作该版本已完成，彻底防止历史已下集反复重下；
-		// 失败/死种场景会通过 HandleTransferFailed 主动清理对应 episode_priority，不影响换源重试。
-		if !eff.BestVersion {
+		// 1. 仅当 skip_library_check=true（跳过媒体库查重）且非洗版模式下，才将 episode_priority 直接视作历史已完成集，
+		//    彻底防止跳过媒体库检查的旧订阅反复重下（失败/死种会通过 HandleTransferFailed 主动清理对应 episode_priority）；
+		// 2. 开启媒体库查重（skip_library_check=false）时，媒体库与入库回消得到的 CompletedEpisodes 为已入库唯一真源：
+		//    绝不把不在真实 CompletedEpisodes 中的陈旧/虚胖幽灵 episode_priority 误判为已入库；
+		//    仅在多版本旧迁移数据缺少 vp.CompletedEpisodes 时，严格与父行 sub.CompletedEpisodes 取交集推导。
+		if sub.SkipLibraryCheck && !eff.BestVersion {
 			for epStr, prio := range vp.EpisodePriority {
 				if prio <= 0 {
 					continue
@@ -9870,6 +9912,54 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 			}
 			if len(inferred) > 0 {
 				syncVersionProgressWithSet(vid, inferred)
+			}
+		}
+	}
+
+	// 3c. 自愈清理陈旧幽灵 episode_priority：
+	// 在开启媒体库查重（!sub.SkipLibraryCheck）的前提下，对于既不在真实媒体库/已完成集（doneSet）
+	// 也不在活跃在途下载租约中的陈旧 episode_priority 键（例如历史全季包虚胖展开、手工取消下载或删片重追遗留），
+	// 安全清理父行与各版本进度中的幽灵键，确保线上存量脏数据在升级后首次媒体库刷新即自动自愈。
+	now := time.Now().UTC()
+	if c != nil && c.deps.NowFunc != nil {
+		now = c.deps.NowFunc().UTC()
+	}
+	inFlightAny, inFlightByVer := c.activeInFlightEpisodesForSub(sub.ID, sub.Season, targetSeason, now)
+	if len(sub.EpisodePriority) > 0 {
+		for epStr := range sub.EpisodePriority {
+			ep, err := strconv.Atoi(strings.TrimSpace(epStr))
+			if err != nil || ep <= 0 {
+				continue
+			}
+			if !doneSet[ep] && !inFlightAny[ep] {
+				delete(sub.EpisodePriority, epStr)
+				changed = true
+			}
+		}
+	}
+	if len(sub.VersionProgress) > 0 {
+		singleEnabled := len(enabledIndexedVersionRules(sub)) == 1
+		for vid, vp := range sub.VersionProgress {
+			if len(vp.EpisodePriority) == 0 {
+				continue
+			}
+			vpDone := intSliceToSet(vp.CompletedEpisodes)
+			vpChanged := false
+			verInFlight := inFlightByVer[vid]
+			for epStr := range vp.EpisodePriority {
+				ep, err := strconv.Atoi(strings.TrimSpace(epStr))
+				if err != nil || ep <= 0 {
+					continue
+				}
+				inFlight := verInFlight[ep] || (singleEnabled && inFlightAny[ep])
+				if !doneSet[ep] && !vpDone[ep] && !inFlight {
+					delete(vp.EpisodePriority, epStr)
+					vpChanged = true
+				}
+			}
+			if vpChanged {
+				sub.VersionProgress[vid] = vp
+				changed = true
 			}
 		}
 	}

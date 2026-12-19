@@ -5,8 +5,11 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -838,5 +841,287 @@ func TestSubscribeLibrarySync_GuardAgainstMisidentifiedOutlierEpisodesAndMissing
 	mixSub, _ := repo.GetSubscribe(ctx, subMixID)
 	if mixSub.TotalEpisode != 19 || len(mixSub.CompletedEpisodes) != 19 || mixSub.LackEpisode != 0 {
 		t.Fatalf("混合场景应扩至 19 并拦截 59: total=%d completed=%v lack=%d", mixSub.TotalEpisode, mixSub.CompletedEpisodes, mixSub.LackEpisode)
+	}
+}
+
+func TestSubscribeDedup_GhostEpisodePriorityNotTreatedAsCompletedWhenLibraryCheckEnabled(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSubRepo()
+	rec := metainfo.NewEngine(metainfo.ParseOptions{})
+	dl := &captureSubscribeDispatcher{}
+
+	completed := make([]int, 0, 52)
+	for ep := 1; ep <= 52; ep++ {
+		completed = append(completed, ep)
+	}
+	missing := make([]int, 0, 48)
+	for ep := 53; ep <= 100; ep++ {
+		missing = append(missing, ep)
+	}
+	parentPrio := make(map[string]int, 100)
+	verPrio := make(map[string]int, 100)
+	for ep := 1; ep <= 100; ep++ {
+		k := strconv.Itoa(ep)
+		parentPrio[k] = 4550
+		verPrio[k] = 4550
+	}
+	verPrio["52"] = 4500
+
+	const vid = "v-default-01"
+	sub := &SubscribeRecord{
+		Name:              "星光纪元",
+		Year:              "2025",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            990531,
+		Season:            1,
+		TotalEpisode:      100,
+		LackEpisode:       48,
+		CompletedEpisodes: completed,
+		MissingEpisodes:   map[string][]int{"1": missing},
+		EpisodePriority:   parentPrio,
+		CurrentPriority:   4550,
+		SkipLibraryCheck:  false,
+		BestVersion:       false,
+		State:             SubscribeStateRunning,
+		VersionMode:       "all",
+		VersionRules: []VersionRule{
+			{ID: vid, Name: "默认版本", Enabled: dedupBoolPtr(true), BestVersion: false},
+		},
+		VersionProgress: map[string]VersionProgress{
+			vid: {
+				CompletedEpisodes: append([]int(nil), completed...),
+				EpisodePriority:   verPrio,
+				CurrentPriority:   4550,
+				LackEpisode:       48,
+			},
+		},
+	}
+
+	// 1. 直接验证 buildEffectiveVersionPlans：开启媒体库查重时，幽灵 episode_priority (53..100) 不得污染 CompletedSet
+	plans := buildEffectiveVersionPlans(sub, getEffectiveMissingEpisodes(sub))
+	if len(plans) != 1 {
+		t.Fatalf("期望生成 1 条版本计划，实际=%d", len(plans))
+	}
+	plan := plans[0]
+	for ep := 1; ep <= 52; ep++ {
+		if !plan.CompletedSet[ep] || plan.MissingSet[ep] {
+			t.Fatalf("真实已入库第 %d 集集合异常: completed=%v missing=%v", ep, plan.CompletedSet[ep], plan.MissingSet[ep])
+		}
+	}
+	for ep := 53; ep <= 100; ep++ {
+		if plan.CompletedSet[ep] || !plan.MissingSet[ep] {
+			t.Fatalf("未入库第 %d 集被幽灵 episode_priority 误判: completed=%v missing=%v", ep, plan.CompletedSet[ep], plan.MissingSet[ep])
+		}
+	}
+
+	// 2. 端到端搜索决策验证：S01E53 必须被选中下载，绝不报「第 53 集已入库且未开启洗版」；已入库的 S01E52 仍正常跳过
+	subID, err := repo.CreateSubscribe(ctx, sub)
+	if err != nil {
+		t.Fatalf("CreateSubscribe 失败: %v", err)
+	}
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:       repo,
+		Recognizer: rec,
+		Dispatcher: dl,
+	})
+
+	round, err := sc.ExecuteSubscribeSearch(ctx, subID, "rss", []indexer.SearchResultItem{
+		{Torrent: domain.TorrentInfo{
+			SiteName:    "TestSite",
+			Title:       "Chronicles.of.Starlight.S01E52.2025.2160p.HQ.WEB-DL.H265.AAC-TestGrp",
+			Description: "星光纪元 第52集",
+			InfoHash:    "aaaa000000000000000000000000000000000052",
+			Size:        2800 * 1024 * 1024,
+		}},
+		{Torrent: domain.TorrentInfo{
+			SiteName:    "TestSite",
+			Title:       "Chronicles.of.Starlight.S01E53.2025.2160p.HQ.WEB-DL.H265.HDR.AAC-TestGrp",
+			Description: "星光纪元 第53集",
+			InfoHash:    "aaaa000000000000000000000000000000000053",
+			Size:        2900 * 1024 * 1024,
+		}},
+		{Torrent: domain.TorrentInfo{
+			SiteName:    "TestSite",
+			Title:       "Chronicles.of.Starlight.S01E53.2025.2160p.HQ.WEB-DL.H265.AAC-TestGrp",
+			Description: "星光纪元 第53集",
+			InfoHash:    "bbbb000000000000000000000000000000000053",
+			Size:        2700 * 1024 * 1024,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSubscribeSearch 失败: %v", err)
+	}
+	if round.SelectedCount != 1 || len(dl.dispatched) != 1 {
+		t.Fatalf("期望选中 1 条 S01E53 候选下载，实际 selected=%d dispatched=%+v", round.SelectedCount, dl.dispatched)
+	}
+	if !strings.HasSuffix(dl.dispatched[0].InfoHash, "53") {
+		t.Fatalf("期望下载 S01E53，实际下载 hash=%s", dl.dispatched[0].InfoHash)
+	}
+	var sawE52Skipped bool
+	for _, c := range round.Candidates {
+		if strings.Contains(c.Title, "S01E53") && (c.Outcome == "rejected_existing" || strings.Contains(c.Reason, "第 53 集已入库且未开启洗版")) {
+			t.Fatalf("S01E53 不得再被误判为已入库跳过: outcome=%s reason=%q", c.Outcome, c.Reason)
+		}
+		if strings.Contains(c.Title, "S01E52") && c.Outcome == "rejected_existing" && strings.Contains(c.Reason, "第 52 集已入库且未开启洗版") {
+			sawE52Skipped = true
+		}
+	}
+	if !sawE52Skipped {
+		t.Fatalf("已入库的 S01E52 应仍被标记为第 52 集已入库且未开启洗版，候选记录=%+v", round.Candidates)
+	}
+}
+
+func TestSubscribeLibrarySync_SelfHealsGhostEpisodePriorityWhilePreservingInFlight(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSubRepo()
+	fixedNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	libEps52 := make([]int, 0, 52)
+	for ep := 1; ep <= 52; ep++ {
+		libEps52 = append(libEps52, ep)
+	}
+	libEps10 := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+	lib := &stubLibraryChecker{
+		byTMDB: map[int]LibraryPresence{
+			990532: {SeasonEpisodes: map[int][]int{1: libEps52}},
+			990533: {SeasonEpisodes: map[int][]int{1: libEps10}},
+		},
+	}
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:           repo,
+		LibraryChecker: lib,
+		NowFunc:        func() time.Time { return fixedNow },
+	})
+
+	parentPrio := make(map[string]int, 100)
+	verPrio := make(map[string]int, 100)
+	for ep := 1; ep <= 100; ep++ {
+		k := strconv.Itoa(ep)
+		parentPrio[k] = 4550
+		verPrio[k] = 4550
+	}
+	const vid = "v-default-01"
+	subID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "星海漫游",
+		Year:              "2025",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            990532,
+		Season:            1,
+		TotalEpisode:      100,
+		LackEpisode:       48,
+		CompletedEpisodes: append([]int(nil), libEps52...),
+		EpisodePriority:   parentPrio,
+		CurrentPriority:   4550,
+		SkipLibraryCheck:  false,
+		BestVersion:       false,
+		State:             SubscribeStateRunning,
+		VersionMode:       "all",
+		VersionRules: []VersionRule{
+			{ID: vid, Name: "默认版本", Enabled: dedupBoolPtr(true), BestVersion: false},
+		},
+		VersionProgress: map[string]VersionProgress{
+			vid: {
+				CompletedEpisodes: append([]int(nil), libEps52...),
+				EpisodePriority:   verPrio,
+				CurrentPriority:   4550,
+				LackEpisode:       48,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscribe 星海漫游失败: %v", err)
+	}
+
+	// 第 53 集持有活跃未过期在途租约，必须保留；第 54 集租约已过期，应随 54..100 一并自愈清理
+	sc.putLease(InFlightEpisodeLease{
+		Key:             EpisodeLeaseKey{SubscribeID: subID, Season: 1, Episode: 53, VersionID: vid},
+		TMDBID:          990532,
+		DownloadHash:    "inflight_ep53_active",
+		EncodedPriority: 8602,
+		CreatedAt:       fixedNow.Add(-10 * time.Minute),
+		ExpiresAt:       fixedNow.Add(2 * time.Hour),
+	})
+	sc.putLease(InFlightEpisodeLease{
+		Key:             EpisodeLeaseKey{SubscribeID: subID, Season: 1, Episode: 54, VersionID: vid},
+		TMDBID:          990532,
+		DownloadHash:    "inflight_ep54_expired",
+		EncodedPriority: 8602,
+		CreatedAt:       fixedNow.Add(-24 * time.Hour),
+		ExpiresAt:       fixedNow.Add(-1 * time.Minute),
+	})
+
+	// 同时覆盖洗版订阅（best_version=true）：保留已入库 1..10 与在途 11，清理幽灵 12..20
+	bestPrio := make(map[string]int, 20)
+	for ep := 1; ep <= 20; ep++ {
+		bestPrio[strconv.Itoa(ep)] = 6200
+	}
+	bestSubID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "星云物语",
+		Year:              "2025",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            990533,
+		Season:            1,
+		TotalEpisode:      20,
+		LackEpisode:       10,
+		CompletedEpisodes: append([]int(nil), libEps10...),
+		EpisodePriority:   bestPrio,
+		CurrentPriority:   6200,
+		SkipLibraryCheck:  false,
+		BestVersion:       true,
+		State:             SubscribeStateRunning,
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscribe 星云物语失败: %v", err)
+	}
+	sc.putLease(InFlightEpisodeLease{
+		Key:             EpisodeLeaseKey{SubscribeID: bestSubID, Season: 1, Episode: 11, VersionID: "default"},
+		TMDBID:          990533,
+		DownloadHash:    "inflight_best_ep11",
+		EncodedPriority: 8200,
+		CreatedAt:       fixedNow.Add(-5 * time.Minute),
+		ExpiresAt:       fixedNow.Add(2 * time.Hour),
+	})
+
+	updated, archived := sc.SyncActiveSubscribesWithLibrary(ctx)
+	if updated != 2 || archived != 0 {
+		t.Fatalf("期望自愈更新 2 条订阅且归档 0，实际 updated=%d archived=%d", updated, archived)
+	}
+
+	healed, _ := repo.GetSubscribe(ctx, subID)
+	if len(healed.EpisodePriority) != 53 {
+		t.Fatalf("父行 EpisodePriority 应仅剩 1..52 与在途 53（共 53 项），实际=%d", len(healed.EpisodePriority))
+	}
+	if len(healed.VersionProgress[vid].EpisodePriority) != 53 {
+		t.Fatalf("版本 EpisodePriority 应仅剩 1..52 与在途 53（共 53 项），实际=%d", len(healed.VersionProgress[vid].EpisodePriority))
+	}
+	for ep := 1; ep <= 53; ep++ {
+		k := strconv.Itoa(ep)
+		if healed.EpisodePriority[k] == 0 || healed.VersionProgress[vid].EpisodePriority[k] == 0 {
+			t.Fatalf("已入库/在途第 %d 集优先级不应被误删: parent=%d ver=%d", ep, healed.EpisodePriority[k], healed.VersionProgress[vid].EpisodePriority[k])
+		}
+	}
+	for ep := 54; ep <= 100; ep++ {
+		k := strconv.Itoa(ep)
+		if _, ok := healed.EpisodePriority[k]; ok {
+			t.Fatalf("父行幽灵集 %d 未被自愈清理", ep)
+		}
+		if _, ok := healed.VersionProgress[vid].EpisodePriority[k]; ok {
+			t.Fatalf("版本幽灵集 %d 未被自愈清理", ep)
+		}
+	}
+
+	healedBest, _ := repo.GetSubscribe(ctx, bestSubID)
+	if len(healedBest.EpisodePriority) != 11 {
+		t.Fatalf("洗版订阅应保留已入库 1..10 与在途 11（共 11 项），实际=%d (%v)", len(healedBest.EpisodePriority), healedBest.EpisodePriority)
+	}
+	if healedBest.EpisodePriority["11"] != 6200 {
+		t.Fatalf("洗版订阅在途第 11 集优先级不应被误删: got=%d", healedBest.EpisodePriority["11"])
+	}
+	for ep := 12; ep <= 20; ep++ {
+		if _, ok := healedBest.EpisodePriority[strconv.Itoa(ep)]; ok {
+			t.Fatalf("洗版订阅未入库幽灵集 %d 未被清理", ep)
+		}
 	}
 }
