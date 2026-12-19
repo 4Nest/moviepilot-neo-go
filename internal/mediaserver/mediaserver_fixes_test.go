@@ -509,3 +509,124 @@ func TestWebhookJellyfinPlexMultipartAndVirtualDelete(t *testing.T) {
 		t.Fatalf("不应为虚拟条目创建待确认记录: %+v", pending)
 	}
 }
+
+// TestEmbySyncNoteMetadataAndFetchImageWithTag 验证 Issue #133：
+// 1. Emby/Jellyfin 同步分页拉取提取轻量 overview（超长裁剪）、vote_average 与 backdrop_image_tags/primary_image_tag 并序列化为兼容 JSON note；
+// 2. 区分显式空 BackdropImageTags:[] 与未返回字段；
+// 3. FetchImageWithTag 优先请求 Backdrop/0 并附带 tag，拦截非 image/* 响应与非法参数。
+func TestEmbySyncNoteMetadataAndFetchImageWithTag(t *testing.T) {
+	longOverview := strings.Repeat("星海冒险简介", 120) // 720 runes > 500 裁剪上限
+	var seenFields string
+	var seenImgPath, seenImgTag string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/emby/Users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "u1", "Name": "admin", "Policy": map[string]any{"IsAdministrator": true}},
+			})
+		case "/emby/Users/u1/Items":
+			seenFields = r.URL.Query().Get("Fields")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 2,
+				"Items": []map[string]any{
+					{
+						"Id":                "s101",
+						"ParentId":          "lib-anime",
+						"Type":              "Series",
+						"Name":              "星尘物语",
+						"ProductionYear":    2026,
+						"Path":              "/media/Anime/星尘物语",
+						"Overview":          "  " + longOverview + "  ",
+						"CommunityRating":   8.6,
+						"ImageTags":         map[string]string{"Primary": "ptag_101"},
+						"BackdropImageTags": []string{"bgtag_101", "bgtag_102", "bgtag_103"},
+						"ProviderIds":       map[string]string{"Tmdb": "284580"},
+					},
+					{
+						"Id":                "s102",
+						"ParentId":          "lib-anime",
+						"Type":              "Series",
+						"Name":              "无横图番剧",
+						"ProductionYear":    2025,
+						"Path":              "/media/Anime/无横图番剧",
+						"Overview":          "简短中文简介",
+						"ImageTags":         map[string]string{"Primary": "ptag_102"},
+						"BackdropImageTags": []string{},
+					},
+				},
+			})
+		case "/emby/Items/s101/Images/Backdrop/0":
+			seenImgPath = r.URL.Path
+			seenImgTag = r.URL.Query().Get("tag")
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("jpeg-ok"))
+		case "/emby/Items/badct/Images/Primary":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>oops</html>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewEmbyClient(ServerConfig{
+		Name:    "MainEmby",
+		Host:    srv.URL,
+		APIKey:  "synthetic_emby_key",
+		Enabled: true,
+	})
+	items, total, err := cli.GetItemsPage(context.Background(), "lib-anime", 0, 50)
+	if err != nil || total != 2 || len(items) != 2 {
+		t.Fatalf("GetItemsPage 失败: len=%d total=%d err=%v", len(items), total, err)
+	}
+	if !strings.Contains(seenFields, "Overview") || !strings.Contains(seenFields, "CommunityRating") {
+		t.Fatalf("GetItemsPage Fields 缺少 Overview/CommunityRating: %q", seenFields)
+	}
+
+	// 验证裁剪上限与最多保留 2 个 Backdrop tag
+	if runeLen := len([]rune(items[0].Overview)); runeLen != maxMediaItemNoteOverviewRunes {
+		t.Fatalf("超长 Overview 应裁剪到 %d 字符，实际=%d", maxMediaItemNoteOverviewRunes, runeLen)
+	}
+	if items[0].PrimaryImageTag != "ptag_101" || len(items[0].BackdropImageTags) != 2 || items[0].BackdropImageTags[0] != "bgtag_101" || !items[0].HasBackdropTags {
+		t.Fatalf("items[0] 图片标签提取异常: %+v", items[0])
+	}
+	note0 := BuildMediaItemNoteJSON(items[0])
+	var parsed0 map[string]any
+	if err := json.Unmarshal([]byte(note0), &parsed0); err != nil {
+		t.Fatalf("note0 非合法 JSON: %v raw=%s", err, note0)
+	}
+	if parsed0["primary_image_tag"] != "ptag_101" || parsed0["vote_average"] != 8.6 {
+		t.Fatalf("note0 字段异常: %+v", parsed0)
+	}
+
+	// 验证显式空 BackdropImageTags:[] 被准确持久化
+	if !items[1].HasBackdropTags || len(items[1].BackdropImageTags) != 0 {
+		t.Fatalf("items[1] 应保留 HasBackdropTags=true 且空列表: %+v", items[1])
+	}
+	note1 := BuildMediaItemNoteJSON(items[1])
+	if !strings.Contains(note1, `"backdrop_image_tags":[]`) || !strings.Contains(note1, `"primary_image_tag":"ptag_102"`) {
+		t.Fatalf("note1 应显式包含空 backdrop_image_tags 与 primary_image_tag: %s", note1)
+	}
+
+	// 验证 FetchImageWithTag 优先请求 Backdrop/0 并附带 tag
+	body, ct, code, err := cli.FetchImageWithTag(context.Background(), "s101", "Backdrop", "bgtag_101", 1280)
+	if err != nil || code != http.StatusOK || ct != "image/jpeg" || string(body) != "jpeg-ok" {
+		t.Fatalf("FetchImageWithTag 失败: code=%d ct=%q err=%v", code, ct, err)
+	}
+	if seenImgPath != "/emby/Items/s101/Images/Backdrop/0" || seenImgTag != "bgtag_101" {
+		t.Fatalf("FetchImageWithTag 路径或 tag 不匹配: path=%q tag=%q", seenImgPath, seenImgTag)
+	}
+
+	// 非法参数与非 image/* 响应必须被拦截，且错误消息不含 Host/Key
+	if _, _, code, err := cli.FetchImageWithTag(context.Background(), "s101", "Backdrop", "../bad", 1280); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("非法 tag 应返回 400: code=%d err=%v", code, err)
+	}
+	if _, _, code, err := cli.FetchImageWithTag(context.Background(), "s101", "UnknownType", "", 1280); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("非法 imageType 应返回 400: code=%d err=%v", code, err)
+	}
+	if _, _, code, err := cli.FetchImageWithTag(context.Background(), "badct", "Primary", "", 400); err == nil || code != http.StatusBadGateway {
+		t.Fatalf("上游 text/html 应被拒绝返回 502: code=%d err=%v", code, err)
+	} else if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), "synthetic_emby_key") {
+		t.Fatalf("错误消息不应泄露上游 Host 或 Key: %v", err)
+	}
+}

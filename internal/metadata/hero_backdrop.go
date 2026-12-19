@@ -177,12 +177,15 @@ func (a *Aggregator) lookupHeroBackdrop(ctx context.Context, target HeroBackdrop
 		if err != nil || detail == nil {
 			return heroBackdropCacheEntry{}
 		}
+		backdrop := strings.TrimSpace(detail.Media.BackdropPath)
+		poster := strings.TrimSpace(detail.Media.PosterPath)
+		overview := SanitizePlainTextOverview(detail.Media.Overview)
 		return heroBackdropCacheEntry{
-			BackdropPath: strings.TrimSpace(detail.Media.BackdropPath),
-			PosterPath:   strings.TrimSpace(detail.Media.PosterPath),
-			Overview:     SanitizePlainTextOverview(detail.Media.Overview),
+			BackdropPath: backdrop,
+			PosterPath:   poster,
+			Overview:     overview,
 			VoteAverage:  detail.Media.VoteAverage,
-			Found:        strings.TrimSpace(detail.Media.BackdropPath) != "" || strings.TrimSpace(detail.Media.PosterPath) != "",
+			Found:        backdrop != "" || poster != "" || overview != "" || detail.Media.VoteAverage > 0,
 		}
 	}
 

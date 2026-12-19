@@ -1320,4 +1320,56 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(screen.getByText('登录超时，请重新登录 (errno=990001)')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /重新登录/ })).toHaveAttribute('href', '/cloud')
   })
+
+  it('Issue #133: 本地库源带站内媒体服务器代理 backdrop_path 与中文简介时渲染非模糊宽屏背景，代理图失败平滑降级', async () => {
+    const proxyBackdrop = '/api/v1/mediaserver/image/item-anime-1?maxWidth=1280&server=MainEmby&tag=bgTag01&type=Backdrop'
+    const proxyPoster = '/api/v1/mediaserver/image/item-anime-1?maxWidth=500&server=MainEmby&tag=pTag01&type=Primary'
+    const { container } = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['library:Anime']}
+          librarySources={[{ id: 'lib-anime', name: 'Anime', media_type: '电视剧', storage: 'local' }]}
+          libraryOrder="recent"
+          onChangeSources={() => undefined}
+          items={[
+            {
+              source: 'library',
+              title: '冷门独立番剧',
+              year: '2026',
+              type: '电视剧',
+              tmdb_id: 0,
+              backdrop_path: proxyBackdrop,
+              poster_path: proxyPoster,
+              overview: '库内保留的中文简介文本，不应为空也不被英文覆盖。',
+              from_library: true,
+              library_name: 'Anime',
+              _sourceId: 'library:Anime',
+              _sourceLabel: '我的媒体库 · Anime',
+              _fallbackSource: 'library',
+            },
+          ]}
+        />,
+      ),
+    )
+
+    // 1. 站内代理 backdrop_path 走宽屏非模糊分支，直接展示中文简介，不渲染竖版 poster 回退卡
+    expect(screen.getByRole('heading', { name: '冷门独立番剧' })).toBeInTheDocument()
+    expect(screen.getByText('库内保留的中文简介文本，不应为空也不被英文覆盖。')).toBeInTheDocument()
+    expect(screen.queryByTestId('hero-poster-card')).toBeNull()
+    const heroImg = screen.getByAltText('冷门独立番剧') as HTMLImageElement
+    expect(heroImg.getAttribute('src')).toBe(proxyBackdrop)
+    expect(heroImg.className).not.toContain('blur-2xl')
+
+    // 2. 当上游 Backdrop 代理返回 404 时平滑切换到 poster 阶段（展示高清竖版海报卡）
+    fireEvent.error(heroImg)
+    expect(await screen.findByTestId('hero-poster-card')).toBeInTheDocument()
+    const posterImg = screen.getByAltText('冷门独立番剧') as HTMLImageElement
+    expect(posterImg.getAttribute('src')).toBe(proxyPoster)
+
+    // 3. 当 poster 代理也失败时平滑降级到本地库干净占位卡，无裂图残留
+    fireEvent.error(posterImg)
+    expect(await screen.findByTestId('hero-library-placeholder')).toBeInTheDocument()
+    expect(container.querySelectorAll('img')).toHaveLength(0)
+  })
 })

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -129,15 +130,28 @@ func (c *EmbyJellyfinClient) doJSON(ctx context.Context, method, path string, qu
 // FetchImage 拉取 Emby / Jellyfin 条目图片（自动复用去重后的 apiPrefix 与认证头，
 // 兼容 Jellyfin 无 /emby 前缀及 Emby Host 已含 /emby 后缀的场景）。
 func (c *EmbyJellyfinClient) FetchImage(ctx context.Context, itemID, imgType string, maxWidth int) (body []byte, contentType string, statusCode int, err error) {
+	return c.FetchImageWithTag(ctx, itemID, imgType, "", maxWidth)
+}
+
+// FetchImageWithTag 拉取 Emby / Jellyfin 条目图片并支持可选 tag 校验与 Backdrop/0 优先兼容回退。
+func (c *EmbyJellyfinClient) FetchImageWithTag(ctx context.Context, itemID, imgType, tag string, maxWidth int) (body []byte, contentType string, statusCode int, err error) {
 	safeID, err := SanitizeItemID(itemID)
 	if err != nil {
 		return nil, "", http.StatusBadRequest, err
 	}
-	switch strings.TrimSpace(imgType) {
+	safeTag, err := SanitizeImageTag(tag)
+	if err != nil {
+		return nil, "", http.StatusBadRequest, err
+	}
+	trimmedType := strings.TrimSpace(imgType)
+	if trimmedType == "" {
+		trimmedType = "Primary"
+	}
+	switch trimmedType {
 	case "Primary", "Backdrop", "Thumb", "Banner", "Logo":
-		imgType = strings.TrimSpace(imgType)
+		imgType = trimmedType
 	default:
-		imgType = "Primary"
+		return nil, "", http.StatusBadRequest, fmt.Errorf("%s unsupported image type", c.cfg.Type)
 	}
 	if maxWidth <= 0 {
 		maxWidth = 400
@@ -145,30 +159,72 @@ func (c *EmbyJellyfinClient) FetchImage(ctx context.Context, itemID, imgType str
 	q := url.Values{}
 	q.Set("maxWidth", strconv.Itoa(maxWidth))
 	q.Set("quality", "88")
+	if safeTag != "" {
+		q.Set("tag", safeTag)
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items/"+safeID+"/Images/"+imgType, q), nil)
-	if err != nil {
-		return nil, "", 0, err
+	paths := []string{"/Items/" + safeID + "/Images/" + imgType}
+	if imgType == "Backdrop" {
+		// Emby/Jellyfin 标准多图索引端点优先走 Backdrop/0，若上游仅实现无索引路径则返回 404 时平滑回退
+		paths = []string{
+			"/Items/" + safeID + "/Images/Backdrop/0",
+			"/Items/" + safeID + "/Images/Backdrop",
+		}
 	}
-	c.applyAuthHeaders(req)
 
-	resp, err := c.httpClient.Do(req)
+	var (
+		lastBody []byte
+		lastCT   string
+		lastCode int
+		lastErr  error
+	)
+	for idx, relPath := range paths {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint(relPath, q), nil)
+		if rerr != nil {
+			return nil, "", 0, fmt.Errorf("%s image request build failed", c.cfg.Type)
+		}
+		c.applyAuthHeaders(req)
+
+		resp, derr := c.httpClient.Do(req)
+		if derr != nil {
+			return nil, "", 0, fmt.Errorf("%s image request failed", c.cfg.Type)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, "", resp.StatusCode, fmt.Errorf("%s image read failed", c.cfg.Type)
+		}
+		rawCT := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if resp.StatusCode == http.StatusNotFound && idx+1 < len(paths) {
+			lastBody, lastCT, lastCode, lastErr = data, rawCT, resp.StatusCode, fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return data, rawCT, resp.StatusCode, fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
+		}
+		safeCT, ok := sanitizeSafeImageContentType(rawCT)
+		if !ok {
+			return nil, rawCT, http.StatusBadGateway, fmt.Errorf("%s upstream non-image content type", c.cfg.Type)
+		}
+		return data, safeCT, resp.StatusCode, nil
+	}
+	return lastBody, lastCT, lastCode, lastErr
+}
+
+func sanitizeSafeImageContentType(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
 	if err != nil {
-		return nil, "", 0, err
+		return "", false
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, "", resp.StatusCode, err
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !strings.HasPrefix(mediaType, "image/") || mediaType == "image/svg+xml" {
+		return "", false
 	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "image/jpeg"
-	}
-	if resp.StatusCode != http.StatusOK {
-		return data, ct, resp.StatusCode, fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
-	}
-	return data, ct, resp.StatusCode, nil
+	return mediaType, true
 }
 
 func (c *EmbyJellyfinClient) ensureUserID(ctx context.Context) (string, error) {
@@ -653,7 +709,7 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 	q.Set("IncludeItemTypes", "Movie,Series")
 	q.Set("StartIndex", strconv.Itoa(startIndex))
 	q.Set("Limit", strconv.Itoa(limit))
-	q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId,DateLastMediaAdded,ChildCount,RecursiveItemCount,Etag")
+	q.Set("Fields", "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId,DateLastMediaAdded,ChildCount,RecursiveItemCount,Etag,Overview,CommunityRating")
 
 	var resp struct {
 		TotalRecordCount int `json:"TotalRecordCount"`
@@ -670,6 +726,10 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 			ChildCount         int               `json:"ChildCount"`
 			RecursiveItemCount int               `json:"RecursiveItemCount"`
 			Etag               string            `json:"Etag"`
+			Overview           string            `json:"Overview"`
+			CommunityRating    float64           `json:"CommunityRating"`
+			ImageTags          map[string]string `json:"ImageTags"`
+			BackdropImageTags  []string          `json:"BackdropImageTags"`
 		} `json:"Items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); err != nil {
@@ -685,19 +745,45 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 		if it.ProductionYear > 0 {
 			yr = strconv.Itoa(it.ProductionYear)
 		}
+		primaryTag := ""
+		if len(it.ImageTags) > 0 {
+			if rawTag := lookupProviderID(it.ImageTags, "Primary"); rawTag != "" {
+				if clean, serr := SanitizeImageTag(rawTag); serr == nil {
+					primaryTag = clean
+				}
+			}
+		}
+		var backdropTags []string
+		hasBackdropTags := it.BackdropImageTags != nil
+		if len(it.BackdropImageTags) > 0 {
+			backdropTags = make([]string, 0, min(len(it.BackdropImageTags), maxMediaItemNoteBackdropTags))
+			for _, rawTag := range it.BackdropImageTags {
+				if len(backdropTags) >= maxMediaItemNoteBackdropTags {
+					break
+				}
+				if clean, serr := SanitizeImageTag(rawTag); serr == nil && clean != "" {
+					backdropTags = append(backdropTags, clean)
+				}
+			}
+		}
 		items = append(items, MediaItem{
-			Server:          c.cfg.Name,
-			LibraryID:       it.ParentID,
-			ItemID:          it.ID,
-			ItemType:        it.Type,
-			Title:           it.Name,
-			OriginalTitle:   it.OriginalTitle,
-			Year:            yr,
-			TMDBID:          tmdb,
-			IMDBID:          lookupProviderID(it.ProviderIds, "Imdb"),
-			TVDBID:          lookupProviderID(it.ProviderIds, "Tvdb"),
-			Path:            it.Path,
-			SyncFingerprint: buildEmbySyncFingerprint(it.DateLastMediaAdded, it.Etag, it.ChildCount, it.RecursiveItemCount),
+			Server:            c.cfg.Name,
+			LibraryID:         it.ParentID,
+			ItemID:            it.ID,
+			ItemType:          it.Type,
+			Title:             it.Name,
+			OriginalTitle:     it.OriginalTitle,
+			Year:              yr,
+			TMDBID:            tmdb,
+			IMDBID:            lookupProviderID(it.ProviderIds, "Imdb"),
+			TVDBID:            lookupProviderID(it.ProviderIds, "Tvdb"),
+			Path:              it.Path,
+			Overview:          trimMediaItemOverview(it.Overview, maxMediaItemNoteOverviewRunes),
+			VoteAverage:       it.CommunityRating,
+			PrimaryImageTag:   primaryTag,
+			BackdropImageTags: backdropTags,
+			HasBackdropTags:   hasBackdropTags,
+			SyncFingerprint:   buildEmbySyncFingerprint(it.DateLastMediaAdded, it.Etag, it.ChildCount, it.RecursiveItemCount),
 		})
 	}
 	return items, resp.TotalRecordCount, nil

@@ -178,3 +178,75 @@ func TestEnrichHeroBackdrops_AllSourcesAndCaching(t *testing.T) {
 		t.Fatalf("缓存命中结果异常: %+v", enriched2[1])
 	}
 }
+
+func TestEnrichHeroBackdrops_PreserveExistingOverviewAndChineseFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tv/70001":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            70001,
+				"name":          "Show A",
+				"backdrop_path": "/a-bg.jpg",
+				"poster_path":   "/a-poster.jpg",
+				"overview":      "English overview from TMDB",
+				"vote_average":  7.5,
+				"external_ids":  map[string]any{},
+			})
+		case "/tv/70002":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            70002,
+				"name":          "Show B",
+				"backdrop_path": "/b-bg.jpg",
+				"overview":      "",
+				"vote_average":  8.4,
+				"external_ids":  map[string]any{},
+				"translations": map[string]any{
+					"translations": []map[string]any{
+						{"iso_3166_1": "US", "iso_639_1": "en", "data": map[string]any{"overview": "English summary"}},
+						{"iso_3166_1": "CN", "iso_639_1": "zh", "data": map[string]any{"overview": "简体中文翻译简介"}},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmdb := NewTMDBClient(TMDBConfig{
+		APIKeyOrToken:   "0123456789abcdef0123456789abcdef",
+		BaseURL:         srv.URL,
+		ImageBaseURL:    "https://img.example/w500",
+		BackdropBaseURL: "https://img.example/original",
+		HTTPClient:      srv.Client(),
+	})
+	agg := NewAggregator(AggregatorConfig{TMDB: tmdb})
+	defer agg.Close()
+
+	targets := []HeroBackdropTarget{
+		{
+			Type:        domain.MediaTypeTV,
+			Title:       "中文库内剧集",
+			TMDBID:      70001,
+			Overview:    "库内已有中文简介，必须优先保留。",
+			VoteAverage: 9.0,
+		},
+		{
+			Type:   domain.MediaTypeTV,
+			Title:  "空简介剧集",
+			TMDBID: 70002,
+		},
+	}
+	agg.EnrichHeroBackdrops(context.Background(), targets, 10)
+
+	if targets[0].Overview != "库内已有中文简介，必须优先保留。" || targets[0].VoteAverage != 9.0 {
+		t.Fatalf("已有中文简介或评分被 TMDB 覆盖: %+v", targets[0])
+	}
+	if targets[0].BackdropPath != "https://img.example/original/a-bg.jpg" {
+		t.Fatalf("应正常补全缺失的 BackdropPath: %+v", targets[0])
+	}
+	if targets[1].Overview != "简体中文翻译简介" || targets[1].BackdropPath != "https://img.example/original/b-bg.jpg" {
+		t.Fatalf("空简介应按中文优先从 translations 补全: %+v", targets[1])
+	}
+}

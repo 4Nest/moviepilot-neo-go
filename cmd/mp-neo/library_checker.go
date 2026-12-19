@@ -611,6 +611,7 @@ func convertMediaItemsToDBRows(items []mediaserver.MediaItem) []db.MediaServerIt
 			TVDBID:        it.TVDBID,
 			Path:          it.Path,
 			SeasonInfo:    it.SeasonInfo,
+			Note:          mediaserver.BuildMediaItemNoteJSON(it),
 			LstModDate:    nowStr,
 		})
 	}

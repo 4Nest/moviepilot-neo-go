@@ -450,8 +450,9 @@ type tmdbTranslationsPayload struct {
 		ISO3166_1 string `json:"iso_3166_1"`
 		ISO639_1  string `json:"iso_639_1"`
 		Data      struct {
-			Title string `json:"title"`
-			Name  string `json:"name"`
+			Title    string `json:"title"`
+			Name     string `json:"name"`
+			Overview string `json:"overview"`
 		} `json:"data"`
 	} `json:"translations"`
 }
@@ -984,6 +985,10 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 	if externalIDs.TVDBID > 0 {
 		tvdbStr = strconv.Itoa(externalIDs.TVDBID)
 	}
+	overview := SanitizePlainTextOverview(detail.Overview)
+	if overview == "" && len(trans.Translations) > 0 {
+		overview = pickPreferredTMDBTranslationOverview(trans)
+	}
 
 	if lite {
 		extra := make(map[string]any, 4)
@@ -1010,7 +1015,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 			TMDBID:           detail.ID,
 			IMDBID:           strings.TrimSpace(externalIDs.IMDbID),
 			TVDBID:           tvdbStr,
-			Overview:         SanitizePlainTextOverview(detail.Overview),
+			Overview:         overview,
 			PosterPath:       c.fullPosterURL(detail.PosterPath),
 			BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
 			VoteAverage:      detail.VoteAverage,
@@ -1136,7 +1141,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		TMDBID:           detail.ID,
 		IMDBID:           strings.TrimSpace(externalIDs.IMDbID),
 		TVDBID:           tvdbStr,
-		Overview:         SanitizePlainTextOverview(detail.Overview),
+		Overview:         overview,
 		PosterPath:       c.fullPosterURL(detail.PosterPath),
 		BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
 		VoteAverage:      detail.VoteAverage,
@@ -1963,4 +1968,47 @@ func (c *TMDBClient) SearchCollections(ctx context.Context, query string, page i
 		})
 	}
 	return out, nil
+}
+
+// pickPreferredTMDBTranslationOverview 在 TMDB 主语言简介为空时，按中文优先（zh-CN > zh-SG > zh-TW > zh-HK > 其它 zh）再回退 en 选取简介。
+func pickPreferredTMDBTranslationOverview(trans tmdbTranslationsPayload) string {
+	var zhCN, zhSG, zhTW, zhHK, zhOther, enFallback string
+	for _, tr := range trans.Translations {
+		ov := SanitizePlainTextOverview(tr.Data.Overview)
+		if ov == "" {
+			continue
+		}
+		lang := strings.ToLower(strings.TrimSpace(tr.ISO639_1))
+		region := strings.ToUpper(strings.TrimSpace(tr.ISO3166_1))
+		switch lang {
+		case "zh":
+			switch region {
+			case "CN":
+				if zhCN == "" {
+					zhCN = ov
+				}
+			case "SG":
+				if zhSG == "" {
+					zhSG = ov
+				}
+			case "TW":
+				if zhTW == "" {
+					zhTW = ov
+				}
+			case "HK":
+				if zhHK == "" {
+					zhHK = ov
+				}
+			default:
+				if zhOther == "" {
+					zhOther = ov
+				}
+			}
+		case "en":
+			if enFallback == "" {
+				enFallback = ov
+			}
+		}
+	}
+	return firstNonEmpty(zhCN, zhSG, zhTW, zhHK, zhOther, enFallback)
 }
