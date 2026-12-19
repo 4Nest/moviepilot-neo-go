@@ -35,6 +35,7 @@ var ErrTorrentEpisodesAlreadyCovered = errors.New("种子内实际视频集号�
 type SubscribeDispatchMeta struct {
 	Episodes           []int
 	IsSeasonPack       bool
+	ContentVariant     domain.ContentVariant
 	MissingSet         map[int]bool
 	CompletedSet       map[int]bool
 	BestVersion        bool
@@ -595,9 +596,17 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	)
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
+		isDerivative := dispatchMeta != nil && dispatchMeta.ContentVariant != "" && dispatchMeta.ContentVariant != domain.VariantMain
 		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion && len(dispatchMeta.CompletedSet) > 0 {
 			allCovered := true
 			for _, ep := range torrentFileEpisodes {
+				if isDerivative {
+					if !dispatchMeta.CompletedSet[ep] {
+						allCovered = false
+						break
+					}
+					continue
+				}
 				if dispatchMeta.MissingSet[ep] || !dispatchMeta.CompletedSet[ep] {
 					allCovered = false
 					break
@@ -609,6 +618,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 						"sub_id", sub.ID,
 						"name", sub.Name,
 						"season", sub.Season,
+						"variant", string(dispatchMeta.ContentVariant),
 						"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
 						"site", tor.SiteName,
 						"title", tor.Title,
@@ -617,19 +627,21 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
 			}
 			// 部分覆盖（既有已入库集又有缺集）：开启跳过已存在集数开关且非 H&R 种子时，预计算排除计划并以暂停态添加后精准选文件；
-			// 若种子标记为 H&R，自动保护整包下载以避免 PT 站考核违规。
-			if tor.HitAndRun {
-				if d.logger != nil {
-					d.logger.InfoContext(ctx, "命中 H&R 多集种子，跳过部分排除集数以保障整包考核安全",
-						"sub_id", sub.ID,
-						"name", sub.Name,
-						"site", tor.SiteName,
-						"title", tor.Title,
-					)
-				}
-			} else if d.isSkipExistingEpisodesEnabled(ctx) {
-				if plan := planPartialTVTorrentSkip(ctx, opts.TorrentBytes, sub, d.recognizer, dispatchMeta.CompletedSet, dispatchMeta.MissingSet); plan != nil {
-					partialSkipPlan = plan
+			// 衍生变体不依赖正片 MissingSet，不对其套用正片部分选文件排除。
+			if !isDerivative {
+				if tor.HitAndRun {
+					if d.logger != nil {
+						d.logger.InfoContext(ctx, "命中 H&R 多集种子，跳过部分排除集数以保障整包考核安全",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"site", tor.SiteName,
+							"title", tor.Title,
+						)
+					}
+				} else if d.isSkipExistingEpisodesEnabled(ctx) {
+					if plan := planPartialTVTorrentSkip(ctx, opts.TorrentBytes, sub, d.recognizer, dispatchMeta.CompletedSet, dispatchMeta.MissingSet); plan != nil {
+						partialSkipPlan = plan
+					}
 				}
 			}
 		}

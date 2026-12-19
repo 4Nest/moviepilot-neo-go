@@ -1786,20 +1786,23 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 							subID     int64
 							season    int
 							versionID string
+							variant   string
 						}
 						grouped := make(map[subVerKey][]int)
 						for _, ml := range matched {
-							k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID}
+							k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID, variant: ml.Key.Variant}
 							if ml.Key.Episode > 0 {
 								grouped[k] = append(grouped[k], ml.Key.Episode)
 							}
 						}
 						for k, eps := range grouped {
 							_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
-								SubscribeID: k.subID,
-								Season:      k.season,
-								Episodes:    eps,
-								VersionID:   k.versionID,
+								SubscribeID:    k.subID,
+								Season:         k.season,
+								Episodes:       eps,
+								VersionID:      k.versionID,
+								ContentVariant: domain.ContentVariant(k.variant),
+								DownloadHash:   torHash,
 							})
 						}
 					}

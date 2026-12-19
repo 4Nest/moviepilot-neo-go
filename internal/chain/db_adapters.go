@@ -753,6 +753,9 @@ func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscrib
 				if rawComp, ok := noteObj["completed_episodes"]; ok {
 					rec.CompletedEpisodes = extractIntSliceFromAny(rawComp)
 				}
+				if rawCompVar, ok := noteObj["completed_variants"]; ok {
+					rec.CompletedVariants = extractIntSliceMapFromAny(rawCompVar)
+				}
 				if rawRel, ok := noteObj["existing_rel_paths"]; ok {
 					rec.ExistingRelPaths = extractIntStringMapFromAny(rawRel)
 				}
@@ -1528,6 +1531,11 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 		note["completed_episodes"] = sub.CompletedEpisodes
 	} else {
 		delete(note, "completed_episodes")
+	}
+	if len(sub.CompletedVariants) > 0 {
+		note["completed_variants"] = sub.CompletedVariants
+	} else {
+		delete(note, "completed_variants")
 	}
 	if len(sub.ExistingRelPaths) > 0 {
 		note["existing_rel_paths"] = sub.ExistingRelPaths

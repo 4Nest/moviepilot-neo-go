@@ -175,19 +175,21 @@ func (r VersionRule) resolvedBestVersion() bool {
 
 // VersionProgress 记录多版本订阅下每个版本的独立完成与洗版优先级进度。
 type VersionProgress struct {
-	CompletedEpisodes []int          `json:"completed_episodes,omitempty"`
-	EpisodePriority   map[string]int `json:"episode_priority,omitempty"`
-	ExistingRelPaths  map[int]string `json:"existing_rel_paths,omitempty"`
-	CurrentPriority   int            `json:"current_priority,omitempty"`
-	LackEpisode       int            `json:"lack_episode,omitempty"`
-	Completed         bool           `json:"completed,omitempty"`
-	State             string         `json:"state,omitempty"`
+	CompletedEpisodes []int            `json:"completed_episodes,omitempty"`
+	CompletedVariants map[string][]int `json:"completed_variants,omitempty"`
+	EpisodePriority   map[string]int   `json:"episode_priority,omitempty"`
+	ExistingRelPaths  map[int]string   `json:"existing_rel_paths,omitempty"`
+	CurrentPriority   int              `json:"current_priority,omitempty"`
+	LackEpisode       int              `json:"lack_episode,omitempty"`
+	Completed         bool             `json:"completed,omitempty"`
+	State             string           `json:"state,omitempty"`
 }
 
 // CandidateDecisionRecord 记录单轮搜索中某个候选种的决策结果（供决策追踪卡展示与一键强制放行）。
 type CandidateDecisionRecord struct {
 	CandidateID     string                   `json:"candidate_id"`
 	VersionID       string                   `json:"version_id,omitempty"`
+	ContentVariant  string                   `json:"content_variant,omitempty"`
 	Title           string                   `json:"title"`
 	Description     string                   `json:"description,omitempty"`
 	SiteName        string                   `json:"site_name,omitempty"`
@@ -291,6 +293,7 @@ type SubscribeRecord struct {
 	BackfillOnFirstDL   bool                      `json:"backfill_on_first_download"`
 	MissingEpisodes     map[string][]int          `json:"missing_episodes,omitempty"` // 季号字符串 -> 缺集列表（写前自动清理空键）
 	CompletedEpisodes   []int                     `json:"completed_episodes,omitempty"`
+	CompletedVariants   map[string][]int          `json:"completed_variants,omitempty"` // 衍生变体名（如 Pure/Plus/Special）-> 已入库集号（零改表落盘 note，不扣正片进度）
 	ExistingRelPaths    map[int]string            `json:"existing_rel_paths,omitempty"` // 集号 -> MediaRelPath（电影用 0）供真实 MediaInfo 洗版
 	DecisionSummary     *SubscribeDecisionHistory `json:"decision_summary,omitempty"`
 	Note                map[string]any            `json:"note,omitempty"`
@@ -322,12 +325,13 @@ func NormalizeSubscribeMediaIdentity(sub *SubscribeRecord) {
 	}
 }
 
-// EpisodeLeaseKey 唯一标识一条在途下载占坑锁。
+// EpisodeLeaseKey 唯一标识一条在途下载占坑锁（按版本与内容变体严格隔离，正片 Variant=""）。
 type EpisodeLeaseKey struct {
 	SubscribeID int64
 	Season      int
-	Episode     int // 电影为 0
+	Episode     int    // 电影为 0
 	VersionID   string
+	Variant     string // "" 表示正片；"Pure"/"Plus"/"Special" 等表示衍生内容
 }
 
 // InFlightEpisodeLease 表示某集在下载器或 115 离线中的在途占坑租约。
@@ -1137,7 +1141,7 @@ func decodeIngestMapPayload(m map[string]any) (TransferCompleteEventPayload, err
 			if ok && strings.TrimSpace(s) != "" {
 				normalized[k] = string(domain.NormalizeMediaType(s))
 			}
-		case "title", "category", "version_id", "download_hash", "media_rel_path", "cloud_path", "strm_path", "resource_term", "image":
+		case "title", "category", "version_id", "content_variant", "download_hash", "media_rel_path", "cloud_path", "strm_path", "resource_term", "image":
 			s, ok, err := coerceIngestString(k, v)
 			if err != nil {
 				return TransferCompleteEventPayload{}, err
@@ -1703,6 +1707,7 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 	}
 	if resetCompleted {
 		sub.CompletedEpisodes = nil
+		sub.CompletedVariants = nil
 		sub.MissingEpisodes = nil
 		sub.ExistingRelPaths = nil
 		sub.EpisodePriority = nil
@@ -1713,6 +1718,7 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 		if sub.Note != nil {
 			delete(sub.Note, "missing_episodes")
 			delete(sub.Note, "completed_episodes")
+			delete(sub.Note, "completed_variants")
 			delete(sub.Note, "existing_rel_paths")
 			delete(sub.Note, "rss_unlocked_episodes")
 		}
@@ -2726,20 +2732,21 @@ func buildSyntheticMediaInfoDescription(pm *domain.ParsedMedia) string {
 
 // effectiveVersionPlan 描述单个版本（或单版本模式下的默认版本）在本轮搜索中的生效参数与运行态视图。
 type effectiveVersionPlan struct {
-	VersionID       string
-	RuleName        string
-	MultiVersion    bool
-	EffectiveSub    *SubscribeRecord
-	ProfileName     string
-	Sites           []int64
-	Downloader      string
-	SavePath        string
-	BestVersion     bool
-	BestVersionFull bool
-	HoldForBest     bool
-	UpgradeMinDelta int
-	MissingSet      map[int]bool
-	CompletedSet    map[int]bool
+	VersionID         string
+	RuleName          string
+	MultiVersion      bool
+	EffectiveSub      *SubscribeRecord
+	ProfileName       string
+	Sites             []int64
+	Downloader        string
+	SavePath          string
+	BestVersion       bool
+	BestVersionFull   bool
+	HoldForBest       bool
+	UpgradeMinDelta   int
+	MissingSet        map[int]bool
+	CompletedSet      map[int]bool
+	CompletedVariants map[string]map[int]bool
 }
 
 // ExecuteSubscribeSearch 对指定订阅执行单轮核心匹配、多版本并行洗版比对、全季包折叠、在途占坑锁、首次下载回填与决策追踪卡持久化。
@@ -3094,6 +3101,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		decision        *domain.FilterDecision
 		episodes        []int
 		isSeasonPack    bool
+		variant         string // "" 表示正片；非空为规范化衍生变体键（如 "Pure"/"Plus"/"Special"）
 		fingerprint     string
 		candidateID     string
 		existingEncoded int
@@ -3301,6 +3309,9 @@ versionLoop:
 			}
 
 			// 5. 提取覆盖集数（自动应用 EpisodeOffset 集数偏移）与是否全季包
+			candVariant := candidateVariantKey(parsed)
+			isDerivative := candVariant != ""
+			rec.ContentVariant = candVariant
 			eps, isPack := extractCandidateEpisodesForTorrent(effSub, cand.Torrent, parsed)
 			rec.Episodes = eps
 			rec.IsSeasonPack = isPack
@@ -3316,8 +3327,8 @@ versionLoop:
 				continue
 			}
 
-			// 只洗全集整包开关 (best_version_full)
-			if effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && len(vp.MissingSet) == 0 && !isPack {
+			// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）
+			if !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && len(vp.MissingSet) == 0 && !isPack {
 				rec.Outcome = "rejected_existing"
 				rec.Reason = "仅洗全集整包模式，跳过零散单集"
 				recordCandOutcome(pc.idx, rec.Outcome)
@@ -3326,6 +3337,7 @@ versionLoop:
 			}
 
 			// 6. 检查每集相对「起播集 / 未播护栏 / 在途占坑锁 / 真实 MediaInfo 基线」是否可下或可洗版
+			// 正片与衍生变体严格分轨：衍生变体只对照自身变体的在途锁与已完成集，不被正片已入库集阻挡，也不回写正片进度。
 			upgradeDelta := vp.UpgradeMinDelta
 			if upgradeDelta <= 0 {
 				upgradeDelta = 10
@@ -3341,10 +3353,14 @@ versionLoop:
 			rejectReason := ""
 			maxExisting := 0
 			var roundCoveredEps []int
+			var variantDoneSet map[int]bool
+			if isDerivative && vp.CompletedVariants != nil {
+				variantDoneSet = vp.CompletedVariants[candVariant]
+			}
 
 			for _, ep := range eps {
 				// 起播集护栏：低于 start_episode 的历史旧集不补下、不误触发洗版
-				if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && !vp.MissingSet[ep] && !vp.CompletedSet[ep] {
+				if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && (isDerivative || (!vp.MissingSet[ep] && !vp.CompletedSet[ep])) {
 					if rejectOutcome == "" {
 						rejectOutcome = "rejected_existing"
 						rejectReason = fmt.Sprintf("第 %d 集低于订阅起播集（从第 %d 集起追）", ep, startEp)
@@ -3352,21 +3368,37 @@ versionLoop:
 					continue
 				}
 
-				isMissing := vp.MissingSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) == 0)
-				isCompleted := vp.CompletedSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) > 0)
-
-				// 6a. 检查在途下载占坑锁（升级 4，按版本严格隔离）
-				leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID}
+				// 6a. 检查在途下载占坑锁（按版本 + 变体严格隔离）
+				leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: candVariant}
 				if lease, hasLease := c.getActiveLease(leaseKey, now); hasLease {
 					if !domain.ShouldUpgrade(*dec, lease.EncodedPriority, upgradeDelta) {
 						rejectOutcome = "rejected_inflight"
-						rejectReason = fmt.Sprintf("第 %d 集已有更高或相近优先级在途下载 (%s)", ep, lease.TorrentTitle)
+						if isDerivative {
+							rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已有更高或相近优先级在途下载 (%s)", ep, candVariant, lease.TorrentTitle)
+						} else {
+							rejectReason = fmt.Sprintf("第 %d 集已有更高或相近优先级在途下载 (%s)", ep, lease.TorrentTitle)
+						}
 						continue
 					}
 					needDownload = true
 					isUpgrade = true
 					continue
 				}
+
+				if isDerivative {
+					if variantDoneSet[ep] {
+						if rejectOutcome == "" {
+							rejectOutcome = "rejected_existing"
+							rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已入库", ep, candVariant)
+						}
+						continue
+					}
+					needDownload = true
+					continue
+				}
+
+				isMissing := vp.MissingSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) == 0)
+				isCompleted := vp.CompletedSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) > 0)
 
 				if isMissing {
 					needDownload = true
@@ -3448,6 +3480,7 @@ versionLoop:
 				decision:        dec,
 				episodes:        eps,
 				isSeasonPack:    isPack,
+				variant:         candVariant,
 				fingerprint:     pc.fp,
 				candidateID:     candID,
 				existingEncoded: maxExisting,
@@ -3466,37 +3499,64 @@ versionLoop:
 			return qualified[i].item.Torrent.Seeders > qualified[j].item.Torrent.Seeders
 		})
 
-		// 升级 3：全季包折叠——若同轮存在高分全季包，自动抑制同轮零散单集重复下载
+		// 按内容变体分轨执行全季包折叠、单集按最高优先级去重与多集包覆盖折叠：
+		// 正片 ("") 与各衍生变体 ("Pure"/"Plus"/"Special" 等) 互不覆盖、互不折叠，正片优先推送。
 		var selected []evaluatedCand
-		var chosenPack *evaluatedCand
-		for i := range qualified {
-			if qualified[i].isSeasonPack {
-				chosenPack = &qualified[i]
-				break
+		groupedQualified := make(map[string][]evaluatedCand)
+		var variantOrder []string
+		hasMainGroup := false
+		for _, q := range qualified {
+			if _, ok := groupedQualified[q.variant]; !ok {
+				if q.variant == "" {
+					hasMainGroup = true
+				} else {
+					variantOrder = append(variantOrder, q.variant)
+				}
 			}
+			groupedQualified[q.variant] = append(groupedQualified[q.variant], q)
 		}
-		if chosenPack != nil {
-			selected = append(selected, *chosenPack)
-			round.SeasonPackUsed = true
-			for _, q := range qualified {
-				if q.candidateID == chosenPack.candidateID {
-					continue
+		if hasMainGroup {
+			variantOrder = append([]string{""}, variantOrder...)
+		}
+
+		for _, vKey := range variantOrder {
+			group := groupedQualified[vKey]
+			// 升级 3：同变体内全季包折叠——若同变体同轮存在高分全季包，自动抑制同变体零散单集重复下载
+			var chosenPack *evaluatedCand
+			for i := range group {
+				if group[i].isSeasonPack {
+					chosenPack = &group[i]
+					break
 				}
-				recordCandOutcome(q.candIdx, "folded_by_pack")
-				reason := fmt.Sprintf("已由同轮高分全季完整包 (%s) 折叠覆盖", chosenPack.item.Torrent.Title)
-				if q.isSeasonPack {
-					reason = fmt.Sprintf("已由同轮更高分全季完整包 (%s) 替代", chosenPack.item.Torrent.Title)
-				}
-				foldedRec := buildCandidateDecisionRecord(
-					q.candidateID, vp, q.item.Torrent, q.episodes, q.isSeasonPack,
-					"folded_by_pack", reason, q.decision, 0,
-				)
-				round.Candidates = append(round.Candidates, foldedRec)
 			}
-		} else {
-			// 单集按集号去重，每集仅选最高优先级的 1 个候选，杜绝同轮同集双下
+			if chosenPack != nil {
+				selected = append(selected, *chosenPack)
+				if vKey == "" {
+					round.SeasonPackUsed = true
+				}
+				for _, q := range group {
+					if q.candidateID == chosenPack.candidateID {
+						continue
+					}
+					recordCandOutcome(q.candIdx, "folded_by_pack")
+					reason := fmt.Sprintf("已由同轮高分全季完整包 (%s) 折叠覆盖", chosenPack.item.Torrent.Title)
+					if q.isSeasonPack {
+						reason = fmt.Sprintf("已由同轮更高分全季完整包 (%s) 替代", chosenPack.item.Torrent.Title)
+					}
+					foldedRec := buildCandidateDecisionRecord(
+						q.candidateID, vp, q.item.Torrent, q.episodes, q.isSeasonPack,
+						"folded_by_pack", reason, q.decision, 0,
+					)
+					foldedRec.ContentVariant = q.variant
+					round.Candidates = append(round.Candidates, foldedRec)
+				}
+				continue
+			}
+
+			// 同变体内单集按集号去重，每集仅选最高优先级的 1 个候选，杜绝同轮同变体同集双下
+			var groupSelected []evaluatedCand
 			claimedEp := make(map[int]bool)
-			for _, q := range qualified {
+			for _, q := range group {
 				coversNew := false
 				for _, ep := range q.episodes {
 					if !claimedEp[ep] {
@@ -3510,32 +3570,32 @@ versionLoop:
 						q.candidateID, vp, q.item.Torrent, q.episodes, q.isSeasonPack,
 						"rejected_inflight", "同轮已被更高优先级候选覆盖", q.decision, 0,
 					)
+					dupRec.ContentVariant = q.variant
 					round.Candidates = append(round.Candidates, dupRec)
 					continue
 				}
 				for _, ep := range q.episodes {
 					claimedEp[ep] = true
 				}
-				selected = append(selected, q)
+				groupSelected = append(groupSelected, q)
 			}
 
-			// 推送下载器前先做同轮多集包覆盖折叠：若某多集范围包涵盖了已选小范围/单集（同档或更低档）的全部目标集数，
+			// 推送下载器前先做同变体同轮多集包覆盖折叠：若某多集范围包涵盖了已选小范围/单集（同档或更低档）的全部目标集数，
 			// 则在定案阶段折叠淘汰冗余单集，杜绝先推送 qB 再取消抖动及 SelectedCount 虚高。
-			if len(selected) > 1 {
-				foldedIdx := make(map[int]string) // selected slice index -> covering pack title
-				// 先按覆盖目标集数降序，优先让大合集包充当覆盖者
-				order := make([]int, len(selected))
-				for i := range selected {
+			if len(groupSelected) > 1 {
+				foldedIdx := make(map[int]string) // groupSelected slice index -> covering pack title
+				order := make([]int, len(groupSelected))
+				for i := range groupSelected {
 					order[i] = i
 				}
 				sort.SliceStable(order, func(a, b int) bool {
-					return len(selected[order[a]].episodes) > len(selected[order[b]].episodes)
+					return len(groupSelected[order[a]].episodes) > len(groupSelected[order[b]].episodes)
 				})
 				for _, pIdx := range order {
 					if _, alreadyFolded := foldedIdx[pIdx]; alreadyFolded {
 						continue
 					}
-					pack := selected[pIdx]
+					pack := groupSelected[pIdx]
 					if len(pack.episodes) < 2 {
 						continue
 					}
@@ -3543,7 +3603,7 @@ versionLoop:
 					for _, ep := range pack.episodes {
 						packEpSet[ep] = true
 					}
-					for sIdx, small := range selected {
+					for sIdx, small := range groupSelected {
 						if sIdx == pIdx {
 							continue
 						}
@@ -3553,7 +3613,6 @@ versionLoop:
 						if len(small.episodes) == 0 || len(small.episodes) >= len(pack.episodes) {
 							continue
 						}
-						// 若单集/小包属于明显更高品质档位，不因同轮合集被折叠
 						if small.decision != nil && pack.decision != nil && small.decision.TierIndex < pack.decision.TierIndex {
 							continue
 						}
@@ -3570,27 +3629,32 @@ versionLoop:
 					}
 				}
 				if len(foldedIdx) > 0 {
-					filtered := make([]evaluatedCand, 0, len(selected)-len(foldedIdx))
-					for i, s := range selected {
+					filtered := make([]evaluatedCand, 0, len(groupSelected)-len(foldedIdx))
+					for i, s := range groupSelected {
 						if coverTitle, folded := foldedIdx[i]; folded {
 							recordCandOutcome(s.candIdx, "folded_by_pack")
 							foldedRec := buildCandidateDecisionRecord(
 								s.candidateID, vp, s.item.Torrent, s.episodes, s.isSeasonPack,
 								"folded_by_pack", fmt.Sprintf("已由同轮多集覆盖合集 (%s) 折叠，未推入下载器", coverTitle), s.decision, 0,
 							)
+							foldedRec.ContentVariant = s.variant
 							round.Candidates = append(round.Candidates, foldedRec)
 							continue
 						}
 						filtered = append(filtered, s)
 					}
-					selected = filtered
+					groupSelected = filtered
 				}
 			}
+			selected = append(selected, groupSelected...)
 		}
 
 		// 推送前实时复核订阅最新状态：无锁网络检索期间若订阅已被删除/归档/暂停/待定，严禁推送下载或写入孤儿租约；
-		// 若某集已在搜索期间并发入库，非洗版候选直接跳过防重复下载。
-		var latestCompletedSet map[int]bool
+		// 若某集已在搜索期间并发入库，非洗版候选直接跳过防重复下载（正片与衍生变体分别复核各自已完成集合）。
+		var (
+			latestCompletedSet      map[int]bool
+			latestCompletedVariants map[string]map[int]bool
+		)
 		if len(selected) > 0 && c.deps.Repo != nil {
 			if latest, lerr := c.getSubscribeLite(ctx, sub.ID); lerr == nil {
 				if latest == nil {
@@ -3603,13 +3667,18 @@ versionLoop:
 					round.SkipReason = "订阅处于暂停或待定态"
 					break versionLoop
 				}
-				var compEps []int
+				var (
+					compEps  []int
+					compVars map[string][]int
+				)
 				if vp.MultiVersion {
 					if lvp, ok := latest.VersionProgress[vp.VersionID]; ok {
 						compEps = lvp.CompletedEpisodes
+						compVars = lvp.CompletedVariants
 					}
 				} else {
 					compEps = latest.CompletedEpisodes
+					compVars = latest.CompletedVariants
 				}
 				if len(compEps) > 0 {
 					latestCompletedSet = make(map[int]bool, len(compEps))
@@ -3617,16 +3686,28 @@ versionLoop:
 						latestCompletedSet[ep] = true
 					}
 				}
+				if len(compVars) > 0 {
+					latestCompletedVariants = completedVariantsToSetMap(compVars)
+				}
 			}
 		}
 
 		roundDispatchedHashes := make(map[string]bool)
 		// 推送下载 + 建立在途占坑锁 + 抢占取消旧在途 + 压制者@官组自动回填
 		for _, sel := range selected {
-			if !sel.isUpgrade && len(latestCompletedSet) > 0 && len(sel.episodes) > 0 {
+			selIsDerivative := sel.variant != ""
+			var checkCompletedSet map[int]bool
+			if selIsDerivative {
+				if latestCompletedVariants != nil {
+					checkCompletedSet = latestCompletedVariants[sel.variant]
+				}
+			} else {
+				checkCompletedSet = latestCompletedSet
+			}
+			if !sel.isUpgrade && len(checkCompletedSet) > 0 && len(sel.episodes) > 0 {
 				allCompletedNow := true
 				for _, ep := range sel.episodes {
-					if !latestCompletedSet[ep] {
+					if !checkCompletedSet[ep] {
 						allCompletedNow = false
 						break
 					}
@@ -3636,6 +3717,7 @@ versionLoop:
 						sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 						"rejected_existing", "搜索期间该集已并发入库，跳过重复推送", sel.decision, sel.existingEncoded,
 					)
+					covRec.ContentVariant = sel.variant
 					recordCandOutcome(sel.candIdx, covRec.Outcome)
 					round.Candidates = append(round.Candidates, covRec)
 					continue
@@ -3648,13 +3730,14 @@ versionLoop:
 					sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 					"rejected_inflight", "同轮相同种子已推送至同下载目标，避免重复添加", sel.decision, 0,
 				)
+				dupRec.ContentVariant = sel.variant
 				recordCandOutcome(sel.candIdx, dupRec.Outcome)
 				round.Candidates = append(round.Candidates, dupRec)
 				continue
 			}
 
-			// 若正在抢占跨轮旧在途租约，先取消旧下载任务防双下（跳过同轮刚选中任务，且仅在满足升级门槛时取消）
-			c.cancelSupersededLeases(ctx, sub, vp.VersionID, sel.episodes, sel.item.Torrent.Title, sel.decision, vp.UpgradeMinDelta, roundDispatchedHashes)
+			// 若正在抢占跨轮旧在途租约，先取消同变体旧下载任务防双下（正片与衍生变体互不抢占）
+			c.cancelSupersededLeases(ctx, sub, vp.VersionID, sel.variant, sel.episodes, sel.item.Torrent.Title, sel.decision, vp.UpgradeMinDelta, roundDispatchedHashes)
 
 			dispatchSub := sub
 			if vp.Downloader != sub.Downloader || vp.SavePath != sub.SavePath {
@@ -3687,25 +3770,50 @@ versionLoop:
 
 			effectiveEpisodes := sel.episodes
 			if c.deps.Dispatcher != nil {
-				// 合并推送前实时复核到的最新已入库集数，确保搜索期间并发入库的集数也能在部分选文件中被排除
-				mergedCompleted := vp.CompletedSet
-				mergedMissing := vp.MissingSet
-				if len(latestCompletedSet) > 0 {
-					mergedCompleted = make(map[int]bool, len(vp.CompletedSet)+len(latestCompletedSet))
-					for ep, ok := range vp.CompletedSet {
-						if ok {
-							mergedCompleted[ep] = true
+				// 合并推送前实时复核到的最新已入库集数，确保搜索期间并发入库的集数也能在部分选文件中被排除；
+				// 衍生变体仅传入自身变体已完成集集合，严禁用正片已完成集误拦衍生内容。
+				var (
+					mergedCompleted map[int]bool
+					mergedMissing   map[int]bool
+				)
+				if selIsDerivative {
+					var baseVarDone map[int]bool
+					if vp.CompletedVariants != nil {
+						baseVarDone = vp.CompletedVariants[sel.variant]
+					}
+					if len(baseVarDone) > 0 || len(checkCompletedSet) > 0 {
+						mergedCompleted = make(map[int]bool, len(baseVarDone)+len(checkCompletedSet))
+						for ep, ok := range baseVarDone {
+							if ok {
+								mergedCompleted[ep] = true
+							}
+						}
+						for ep, ok := range checkCompletedSet {
+							if ok {
+								mergedCompleted[ep] = true
+							}
 						}
 					}
-					for ep, ok := range latestCompletedSet {
-						if ok {
-							mergedCompleted[ep] = true
+				} else {
+					mergedCompleted = vp.CompletedSet
+					mergedMissing = vp.MissingSet
+					if len(latestCompletedSet) > 0 {
+						mergedCompleted = make(map[int]bool, len(vp.CompletedSet)+len(latestCompletedSet))
+						for ep, ok := range vp.CompletedSet {
+							if ok {
+								mergedCompleted[ep] = true
+							}
 						}
-					}
-					mergedMissing = make(map[int]bool, len(vp.MissingSet))
-					for ep, ok := range vp.MissingSet {
-						if ok && !latestCompletedSet[ep] {
-							mergedMissing[ep] = true
+						for ep, ok := range latestCompletedSet {
+							if ok {
+								mergedCompleted[ep] = true
+							}
+						}
+						mergedMissing = make(map[int]bool, len(vp.MissingSet))
+						for ep, ok := range vp.MissingSet {
+							if ok && !latestCompletedSet[ep] {
+								mergedMissing[ep] = true
+							}
 						}
 					}
 				}
@@ -3713,6 +3821,7 @@ versionLoop:
 				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 					Episodes:           sel.episodes,
 					IsSeasonPack:       sel.isSeasonPack,
+					ContentVariant:     domain.ContentVariant(sel.variant),
 					MissingSet:         mergedMissing,
 					CompletedSet:       mergedCompleted,
 					BestVersion:        vp.BestVersion,
@@ -3725,6 +3834,7 @@ versionLoop:
 							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 							"rejected_existing", derr.Error(), sel.decision, sel.existingEncoded,
 						)
+						existRec.ContentVariant = sel.variant
 						recordCandOutcome(sel.candIdx, existRec.Outcome)
 						round.Candidates = append(round.Candidates, existRec)
 						continue
@@ -3737,7 +3847,7 @@ versionLoop:
 						dispatchedDest[destKey] = true
 						for _, ep := range sel.episodes {
 							c.putLease(InFlightEpisodeLease{
-								Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID},
+								Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 								TMDBID:          sub.TMDBID,
 								DownloadHash:    dlHash,
 								Downloader:      vp.Downloader,
@@ -3755,6 +3865,7 @@ versionLoop:
 								"name", sub.Name,
 								"season", sub.Season,
 								"version_id", vp.VersionID,
+								"variant", sel.variant,
 								"site", sel.item.Torrent.SiteName,
 								"downloader", vp.Downloader,
 								"title", sel.item.Torrent.Title,
@@ -3765,6 +3876,7 @@ versionLoop:
 							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 							"rejected_inflight", "种子已存在于下载器，跳过重复推送与通知", sel.decision, sel.existingEncoded,
 						)
+						existRec.ContentVariant = sel.variant
 						recordCandOutcome(sel.candIdx, existRec.Outcome)
 						round.Candidates = append(round.Candidates, existRec)
 						continue
@@ -3775,6 +3887,7 @@ versionLoop:
 							"name", sub.Name,
 							"season", sub.Season,
 							"version_id", vp.VersionID,
+							"variant", sel.variant,
 							"site", sel.item.Torrent.SiteName,
 							"downloader", vp.Downloader,
 							"title", sel.item.Torrent.Title,
@@ -3785,6 +3898,7 @@ versionLoop:
 						sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 						"rejected_l1", fmt.Sprintf("推送下载器失败: %v", derr), sel.decision, 0,
 					)
+					errRec.ContentVariant = sel.variant
 					if round.transientFailedFingerprints == nil {
 						round.transientFailedFingerprints = make(map[string]struct{})
 					}
@@ -3805,10 +3919,10 @@ versionLoop:
 				roundDispatchedHashes[strings.ToLower(dlHash)] = true
 			}
 
-			// 建立在途占坑租约（按版本隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
+			// 建立在途占坑租约（按版本 + 变体隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
 			for _, ep := range effectiveEpisodes {
 				c.putLease(InFlightEpisodeLease{
-					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID},
+					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 					TMDBID:          sub.TMDBID,
 					DownloadHash:    dlHash,
 					Downloader:      vp.Downloader,
@@ -3821,91 +3935,94 @@ versionLoop:
 				})
 			}
 
-			// 下载后自动回填（对齐原版 SubscribeDownloadBackfill：仅对非洗版单版本剧集生效，只填原本为空的字段）
-			if !vp.MultiVersion && sel.parsed != nil {
-				if c.deps.BackfillFieldsProvider != nil {
-					if fields := c.deps.BackfillFieldsProvider(ctx); len(fields) > 0 {
-						var rssSites []int64
-						if c.deps.DefaultSiteIDs != nil {
-							rssSites = c.deps.DefaultSiteIDs(ctx)
-						}
-						if updatedFields := BackfillSubscribeFromDownload(sub, sel.item.Torrent, sel.parsed, fields, rssSites); len(updatedFields) > 0 {
-							roundDelta.didBackfill = true
-							if c.deps.Logger != nil {
-								c.deps.Logger.InfoContext(ctx, "订阅已根据下载资源自动回填",
-									"sub_id", sub.ID,
-									"name", sub.Name,
-									"fields", strings.Join(updatedFields, ","),
-								)
+			// 下载后自动回填与正片集优先级仅由正片触发，防止衍生变体（Pure/Plus/Special）污染正片优先级或回填规则
+			if !selIsDerivative {
+				if !vp.MultiVersion && sel.parsed != nil {
+					if c.deps.BackfillFieldsProvider != nil {
+						if fields := c.deps.BackfillFieldsProvider(ctx); len(fields) > 0 {
+							var rssSites []int64
+							if c.deps.DefaultSiteIDs != nil {
+								rssSites = c.deps.DefaultSiteIDs(ctx)
+							}
+							if updatedFields := BackfillSubscribeFromDownload(sub, sel.item.Torrent, sel.parsed, fields, rssSites); len(updatedFields) > 0 {
+								roundDelta.didBackfill = true
+								if c.deps.Logger != nil {
+									c.deps.Logger.InfoContext(ctx, "订阅已根据下载资源自动回填",
+										"sub_id", sub.ID,
+										"name", sub.Name,
+										"fields", strings.Join(updatedFields, ","),
+									)
+								}
 							}
 						}
+					} else if sub.BackfillOnFirstDL {
+						BackfillSubscribeFromParsed(sub, sel.parsed)
+						roundDelta.didBackfill = true
 					}
-				} else if sub.BackfillOnFirstDL {
-					BackfillSubscribeFromParsed(sub, sel.parsed)
-					roundDelta.didBackfill = true
 				}
-			}
 
-			// 仅记录本轮实际推送的优先级增量 delta，写回 Rebase 时严禁用搜索前旧快照复活被清空/降级的历史优先级
-			if sub.EpisodePriority == nil {
-				sub.EpisodePriority = make(map[string]int)
-			}
-			if roundDelta.epPriority == nil {
-				roundDelta.epPriority = make(map[string]int)
-			}
-			for _, ep := range effectiveEpisodes {
-				epKey := strconv.Itoa(ep)
-				if sel.decision.EncodedPriority > sub.EpisodePriority[epKey] {
-					sub.EpisodePriority[epKey] = sel.decision.EncodedPriority
+				// 仅记录本轮实际推送的优先级增量 delta，写回 Rebase 时严禁用搜索前旧快照复活被清空/降级的历史优先级
+				if sub.EpisodePriority == nil {
+					sub.EpisodePriority = make(map[string]int)
 				}
-				if sel.decision.EncodedPriority > roundDelta.epPriority[epKey] {
-					roundDelta.epPriority[epKey] = sel.decision.EncodedPriority
-				}
-			}
-			if sel.decision.EncodedPriority > sub.CurrentPriority {
-				sub.CurrentPriority = sel.decision.EncodedPriority
-			}
-			if sel.decision.EncodedPriority > roundDelta.maxPriority {
-				roundDelta.maxPriority = sel.decision.EncodedPriority
-			}
-			if vp.MultiVersion {
-				if sub.VersionProgress == nil {
-					sub.VersionProgress = make(map[string]VersionProgress)
-				}
-				prog := sub.VersionProgress[vp.VersionID]
-				if prog.EpisodePriority == nil {
-					prog.EpisodePriority = make(map[string]int)
-				}
-				if roundDelta.verEpPriority == nil {
-					roundDelta.verEpPriority = make(map[string]map[string]int)
-				}
-				if roundDelta.verEpPriority[vp.VersionID] == nil {
-					roundDelta.verEpPriority[vp.VersionID] = make(map[string]int)
-				}
-				if roundDelta.verMaxPriority == nil {
-					roundDelta.verMaxPriority = make(map[string]int)
+				if roundDelta.epPriority == nil {
+					roundDelta.epPriority = make(map[string]int)
 				}
 				for _, ep := range effectiveEpisodes {
 					epKey := strconv.Itoa(ep)
-					if sel.decision.EncodedPriority > prog.EpisodePriority[epKey] {
-						prog.EpisodePriority[epKey] = sel.decision.EncodedPriority
+					if sel.decision.EncodedPriority > sub.EpisodePriority[epKey] {
+						sub.EpisodePriority[epKey] = sel.decision.EncodedPriority
 					}
-					if sel.decision.EncodedPriority > roundDelta.verEpPriority[vp.VersionID][epKey] {
-						roundDelta.verEpPriority[vp.VersionID][epKey] = sel.decision.EncodedPriority
+					if sel.decision.EncodedPriority > roundDelta.epPriority[epKey] {
+						roundDelta.epPriority[epKey] = sel.decision.EncodedPriority
 					}
 				}
-				if sel.decision.EncodedPriority > prog.CurrentPriority {
-					prog.CurrentPriority = sel.decision.EncodedPriority
+				if sel.decision.EncodedPriority > sub.CurrentPriority {
+					sub.CurrentPriority = sel.decision.EncodedPriority
 				}
-				if sel.decision.EncodedPriority > roundDelta.verMaxPriority[vp.VersionID] {
-					roundDelta.verMaxPriority[vp.VersionID] = sel.decision.EncodedPriority
+				if sel.decision.EncodedPriority > roundDelta.maxPriority {
+					roundDelta.maxPriority = sel.decision.EncodedPriority
 				}
-				sub.VersionProgress[vp.VersionID] = prog
+				if vp.MultiVersion {
+					if sub.VersionProgress == nil {
+						sub.VersionProgress = make(map[string]VersionProgress)
+					}
+					prog := sub.VersionProgress[vp.VersionID]
+					if prog.EpisodePriority == nil {
+						prog.EpisodePriority = make(map[string]int)
+					}
+					if roundDelta.verEpPriority == nil {
+						roundDelta.verEpPriority = make(map[string]map[string]int)
+					}
+					if roundDelta.verEpPriority[vp.VersionID] == nil {
+						roundDelta.verEpPriority[vp.VersionID] = make(map[string]int)
+					}
+					if roundDelta.verMaxPriority == nil {
+						roundDelta.verMaxPriority = make(map[string]int)
+					}
+					for _, ep := range effectiveEpisodes {
+						epKey := strconv.Itoa(ep)
+						if sel.decision.EncodedPriority > prog.EpisodePriority[epKey] {
+							prog.EpisodePriority[epKey] = sel.decision.EncodedPriority
+						}
+						if sel.decision.EncodedPriority > roundDelta.verEpPriority[vp.VersionID][epKey] {
+							roundDelta.verEpPriority[vp.VersionID][epKey] = sel.decision.EncodedPriority
+						}
+					}
+					if sel.decision.EncodedPriority > prog.CurrentPriority {
+						prog.CurrentPriority = sel.decision.EncodedPriority
+					}
+					if sel.decision.EncodedPriority > roundDelta.verMaxPriority[vp.VersionID] {
+						roundDelta.verMaxPriority[vp.VersionID] = sel.decision.EncodedPriority
+					}
+					sub.VersionProgress[vp.VersionID] = prog
+				}
 			}
 
 			recordCandOutcome(sel.candIdx, "selected")
 			selRec := CandidateDecisionRecord{
 				CandidateID:     sel.candidateID,
+				ContentVariant:  sel.variant,
 				Title:           sel.item.Torrent.Title,
 				Description:     sel.item.Torrent.Description,
 				SiteName:        sel.item.Torrent.SiteName,
@@ -4277,9 +4394,13 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 	if len(eps) == 0 {
 		eps = []int{0}
 	}
+	forcedVariant := normalizeVariantKey(domain.ContentVariant(found.ContentVariant))
+	if forcedVariant == "" {
+		forcedVariant = c.detectVariantFromText(sub, found.Title, found.Description)
+	}
 	for _, ep := range eps {
 		c.putLease(InFlightEpisodeLease{
-			Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID},
+			Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: forcedVariant},
 			TMDBID:          sub.TMDBID,
 			DownloadHash:    dlHash,
 			Downloader:      sub.Downloader,
@@ -5276,7 +5397,8 @@ func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int
 
 	maxObservedEp := 0
 	for _, item := range matching {
-		if item.Parsed != nil && !isVariantAllowed(sub, item.Parsed.ContentVariant) {
+		// 衍生内容（Pure/Plus/Special 等）编号独立于正片总集数，绝不误把正片 total_episode 撑大
+		if item.Parsed != nil && candidateVariantKey(item.Parsed) != "" {
 			continue
 		}
 		if okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed); !okSeason {
@@ -5387,6 +5509,26 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		isMultiVersion := len(sub.VersionRules) > 0
 		if sub.ExistingRelPaths == nil {
 			sub.ExistingRelPaths = make(map[int]string)
+		}
+
+		// 衍生变体（Pure/Plus/Special 等）入库只记录到 CompletedVariants 并释放对应变体租约，
+		// 绝不扣除正片 MissingEpisodes/LackEpisode，也不触发正片完结归档。
+		if eventVariant := c.resolveIngestEventVariant(sub, payload); eventVariant != "" {
+			c.applyVariantIngestLocked(sub, versionID, eventVariant, eps, isMultiVersion)
+			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "衍生内容入库记录完成（不扣正片进度）",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"season", sub.Season,
+					"version_id", versionID,
+					"variant", eventVariant,
+					"episodes", eps,
+					"lack_episode", sub.LackEpisode,
+				)
+			}
+			unlock()
+			continue
 		}
 
 		if isMultiVersion {
@@ -5727,6 +5869,43 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	eps := payload.Episodes
 	if len(eps) == 0 && sub.Type == domain.MediaTypeMovie {
 		eps = []int{0}
+	}
+
+	eventVariant := normalizeVariantKey(payload.ContentVariant)
+	if eventVariant == "" && strings.TrimSpace(payload.DownloadHash) != "" {
+		eventVariant = c.lookupLeaseVariantByHash(sub.ID, payload.DownloadHash)
+	}
+	if eventVariant == "" {
+		eventVariant = c.detectVariantFromText(sub, payload.SrcPath, "")
+	}
+	if eventVariant != "" {
+		if len(sub.VersionRules) > 0 {
+			if sub.VersionProgress != nil {
+				if vp, ok := sub.VersionProgress[versionID]; ok {
+					for _, ep := range eps {
+						c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
+						if vp.CompletedVariants != nil {
+							vp.CompletedVariants[eventVariant] = removeInt(vp.CompletedVariants[eventVariant], ep)
+							if len(vp.CompletedVariants[eventVariant]) == 0 {
+								delete(vp.CompletedVariants, eventVariant)
+							}
+						}
+					}
+					sub.VersionProgress[versionID] = vp
+				}
+			}
+		} else {
+			for _, ep := range eps {
+				c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: eventVariant})
+				if sub.CompletedVariants != nil {
+					sub.CompletedVariants[eventVariant] = removeInt(sub.CompletedVariants[eventVariant], ep)
+					if len(sub.CompletedVariants[eventVariant]) == 0 {
+						delete(sub.CompletedVariants, eventVariant)
+					}
+				}
+			}
+		}
+		return c.rebaseAndSaveStateOnlyLocked(opCtx, sub, initSnap)
 	}
 
 	if len(sub.VersionRules) > 0 {
@@ -6631,7 +6810,7 @@ func (c *SubscribeChain) activeInFlightEpisodesForSub(subID int64, subSeason int
 			delete(c.leases, k)
 			continue
 		}
-		if k.SubscribeID != subID || k.Episode <= 0 {
+		if k.SubscribeID != subID || k.Episode <= 0 || k.Variant != "" {
 			continue
 		}
 		if k.Season != subSeason && k.Season != targetSeason {
@@ -6685,6 +6864,7 @@ func (c *SubscribeChain) cancelSupersededLeases(
 	ctx context.Context,
 	sub *SubscribeRecord,
 	versionID string,
+	variant string,
 	eps []int,
 	newTitle string,
 	newDec *domain.FilterDecision,
@@ -6699,7 +6879,7 @@ func (c *SubscribeChain) cancelSupersededLeases(
 	}
 	cancelled := make(map[string]struct{})
 	for _, ep := range eps {
-		key := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID}
+		key := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variant}
 		if old, ok := c.getActiveLease(key, c.deps.NowFunc().UTC()); ok && old.DownloadHash != "" {
 			lowHash := strings.ToLower(strings.TrimSpace(old.DownloadHash))
 			if protectedHashes != nil && protectedHashes[lowHash] {
@@ -7134,9 +7314,10 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 				BestVersion:     sub.BestVersion,
 				BestVersionFull: sub.BestVersionFull,
 				HoldForBest:     sub.HoldForBestVersion,
-				UpgradeMinDelta: sub.UpgradeMinDelta,
-				MissingSet:      intSliceToSet(targetEpisodes),
-				CompletedSet:    intSliceToSet(sub.CompletedEpisodes),
+				UpgradeMinDelta:   sub.UpgradeMinDelta,
+				MissingSet:        intSliceToSet(targetEpisodes),
+				CompletedSet:      intSliceToSet(sub.CompletedEpisodes),
+				CompletedVariants: completedVariantsToSetMap(sub.CompletedVariants),
 			},
 		}
 	}
@@ -7273,12 +7454,156 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 			BestVersion:     eff.BestVersion,
 			BestVersionFull: eff.BestVersionFull,
 			HoldForBest:     eff.HoldForBestVersion,
-			UpgradeMinDelta: eff.UpgradeMinDelta,
-			MissingSet:      vMissingSet,
-			CompletedSet:    vCompletedSet,
+			UpgradeMinDelta:   eff.UpgradeMinDelta,
+			MissingSet:        vMissingSet,
+			CompletedSet:      vCompletedSet,
+			CompletedVariants: completedVariantsToSetMap(vp.CompletedVariants),
 		})
 	}
 	return plans
+}
+
+func normalizeVariantKey(v domain.ContentVariant) string {
+	raw := strings.TrimSpace(string(v))
+	if raw == "" || strings.EqualFold(raw, string(domain.VariantMain)) {
+		return ""
+	}
+	if canon, ok := supportedSubscribeVariantTypes[strings.ToLower(raw)]; ok {
+		return canon
+	}
+	return raw
+}
+
+func candidateVariantKey(parsed *domain.ParsedMedia) string {
+	if parsed == nil {
+		return ""
+	}
+	return normalizeVariantKey(parsed.ContentVariant)
+}
+
+func completedVariantsToSetMap(src map[string][]int) map[string]map[int]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]map[int]bool, len(src))
+	for rawKey, eps := range src {
+		k := normalizeVariantKey(domain.ContentVariant(rawKey))
+		if k == "" || len(eps) == 0 {
+			continue
+		}
+		if out[k] == nil {
+			out[k] = make(map[int]bool, len(eps))
+		}
+		for _, ep := range eps {
+			out[k][ep] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (c *SubscribeChain) lookupLeaseVariantByHash(subID int64, hash string) string {
+	norm := strings.ToLower(strings.TrimSpace(hash))
+	if norm == "" {
+		return ""
+	}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	for k, l := range c.leases {
+		if l == nil {
+			continue
+		}
+		if (subID <= 0 || k.SubscribeID == subID) && strings.EqualFold(l.DownloadHash, norm) && k.Variant != "" {
+			return k.Variant
+		}
+	}
+	return ""
+}
+
+func (c *SubscribeChain) detectVariantFromText(sub *SubscribeRecord, primary, secondary string) string {
+	text := strings.TrimSpace(primary)
+	if text == "" {
+		text = strings.TrimSpace(secondary)
+	}
+	if text == "" {
+		return ""
+	}
+	var detected domain.ContentVariant
+	sec := strings.TrimSpace(secondary)
+	if c.deps.Recognizer != nil {
+		if pm, perr := c.deps.Recognizer.Parse(context.Background(), text, sec, nil, false); perr == nil && pm != nil {
+			detected = pm.ContentVariant
+		}
+	}
+	if detected == "" || detected == domain.VariantMain {
+		m := metainfo.GetContentVariantMatcher(nil)
+		detected = m.Match(text)
+		if detected == "" || detected == domain.VariantMain {
+			detected = m.MatchSubtitleSafe(sec)
+		}
+	}
+	if detected == "" || detected == domain.VariantMain {
+		return ""
+	}
+	if sub != nil {
+		pm := &domain.ParsedMedia{ContentVariant: detected}
+		norm := c.normalizeSelfTitleVariant(context.Background(), sub, domain.TorrentInfo{Title: text, Description: strings.TrimSpace(secondary)}, pm, nil)
+		if norm != nil {
+			detected = norm.ContentVariant
+		}
+	}
+	return normalizeVariantKey(detected)
+}
+
+func (c *SubscribeChain) resolveIngestEventVariant(sub *SubscribeRecord, payload TransferCompleteEventPayload) string {
+	if v := normalizeVariantKey(payload.ContentVariant); v != "" {
+		return v
+	}
+	if v := c.lookupLeaseVariantByHash(sub.ID, payload.DownloadHash); v != "" {
+		return v
+	}
+	if v := c.detectVariantFromText(sub, payload.TorrentTitle, payload.MediaRelPath.String()); v != "" {
+		return v
+	}
+	return ""
+}
+
+func (c *SubscribeChain) applyVariantIngestLocked(
+	sub *SubscribeRecord,
+	versionID string,
+	variantKey string,
+	eps []int,
+	isMultiVersion bool,
+) {
+	if variantKey == "" {
+		return
+	}
+	if isMultiVersion {
+		if sub.VersionProgress == nil {
+			sub.VersionProgress = make(map[string]VersionProgress)
+		}
+		vp := sub.VersionProgress[versionID]
+		if vp.CompletedVariants == nil {
+			vp.CompletedVariants = make(map[string][]int)
+		}
+		for _, ep := range eps {
+			c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variantKey})
+			vp.CompletedVariants[variantKey] = appendUniqueInt(vp.CompletedVariants[variantKey], ep)
+		}
+		sort.Ints(vp.CompletedVariants[variantKey])
+		sub.VersionProgress[versionID] = vp
+		return
+	}
+	if sub.CompletedVariants == nil {
+		sub.CompletedVariants = make(map[string][]int)
+	}
+	for _, ep := range eps {
+		c.deleteLease(EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variantKey})
+		sub.CompletedVariants[variantKey] = appendUniqueInt(sub.CompletedVariants[variantKey], ep)
+	}
+	sort.Ints(sub.CompletedVariants[variantKey])
 }
 
 func collectEffectiveSearchSiteIDs(

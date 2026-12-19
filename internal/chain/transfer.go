@@ -200,8 +200,9 @@ type TransferCompleteEventPayload struct {
 	MediaType     domain.MediaType    `json:"media_type"`
 	Season        int                 `json:"season,omitempty"`
 	Episodes      []int               `json:"episodes,omitempty"`
-	VersionID     string              `json:"version_id,omitempty"`
-	DownloadHash  string              `json:"download_hash,omitempty"`
+	VersionID      string                `json:"version_id,omitempty"`
+	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
+	DownloadHash   string                `json:"download_hash,omitempty"`
 	MediaRelPath  domain.MediaRelPath `json:"media_rel_path"`
 	CloudPath     string              `json:"cloud_path,omitempty"`
 	StrmPath      string              `json:"strm_path,omitempty"`
@@ -234,8 +235,9 @@ type TransferFailedEventPayload struct {
 	MediaType    domain.MediaType `json:"media_type"`
 	Season       int              `json:"season,omitempty"`
 	Episodes     []int            `json:"episodes,omitempty"`
-	VersionID    string           `json:"version_id,omitempty"`
-	DownloadHash string           `json:"download_hash,omitempty"`
+	VersionID      string                `json:"version_id,omitempty"`
+	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
+	DownloadHash   string                `json:"download_hash,omitempty"`
 	SrcPath      string           `json:"src_path"`
 	Reason       string           `json:"reason"`
 }
@@ -1748,6 +1750,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		videoBit     string
 		audioCodec   string
 		torrentTitle string
+		variant      domain.ContentVariant
 	)
 	if task.Parsed != nil {
 		var parts []string
@@ -1764,14 +1767,18 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		videoBit = strings.TrimSpace(task.Parsed.VideoBit)
 		audioCodec = strings.TrimSpace(task.Parsed.AudioEncode)
 		torrentTitle = strings.TrimSpace(task.Parsed.OriginalName)
+		if task.Parsed.ContentVariant != "" && task.Parsed.ContentVariant != domain.VariantMain {
+			variant = task.Parsed.ContentVariant
+		}
 	}
 	payload := TransferCompleteEventPayload{
-		TransferID:    transferID,
-		SubscribeID:   task.SubscribeID,
-		Season:        task.Season,
-		Episodes:      append([]int(nil), task.Episodes...),
-		VersionID:     task.VersionID,
-		DownloadHash:  strings.ToLower(strings.TrimSpace(task.DownloadHash)),
+		TransferID:     transferID,
+		SubscribeID:    task.SubscribeID,
+		Season:         task.Season,
+		Episodes:       append([]int(nil), task.Episodes...),
+		VersionID:      task.VersionID,
+		ContentVariant: variant,
+		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
 		MediaRelPath:  rel,
 		CloudPath:     cloudPath,
 		StrmPath:      strmPath,

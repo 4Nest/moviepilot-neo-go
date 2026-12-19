@@ -187,6 +187,9 @@ func buildInFlightEpisodesBySub(leases []chain.InFlightEpisodeLease) map[int64][
 	}
 	epSets := make(map[int64]map[int]struct{})
 	for _, l := range leases {
+		if l.Key.Variant != "" {
+			continue
+		}
 		if epSets[l.Key.SubscribeID] == nil {
 			epSets[l.Key.SubscribeID] = make(map[int]struct{})
 		}
