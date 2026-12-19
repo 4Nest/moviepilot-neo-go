@@ -438,6 +438,41 @@ func (d *DB) QueryVerifiedTransferPresence(
 	return out, rows.Err()
 }
 
+// isPGMediaServerTVDBInteger 探测 PostgreSQL 下 mediaserveritem.tvdbid 是否为存量 Python 遗留的整型列。
+// 仅在查询成功后写入无锁三态缓存（0=未知，1=非整型，2=整型），避免瞬态查询失败锁死错误结果。
+func (d *DB) isPGMediaServerTVDBInteger(ctx context.Context) bool {
+	if d == nil || d.Dialect != DialectPostgres {
+		return false
+	}
+	switch d.pgTVDBIsIntState.Load() {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	var dataType string
+	err := d.QueryRow(
+		ctx,
+		`SELECT COALESCE(data_type, '')
+		 FROM information_schema.columns
+		 WHERE table_schema = current_schema()
+		   AND table_name = 'mediaserveritem'
+		   AND column_name = 'tvdbid'
+		 LIMIT 1`,
+	).Scan(&dataType)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(dataType)) {
+	case "integer", "bigint", "smallint":
+		d.pgTVDBIsIntState.Store(2)
+		return true
+	default:
+		d.pgTVDBIsIntState.Store(1)
+		return false
+	}
+}
+
 // UpsertMediaServerItems 将媒体服务器条目按每批 200 行 multi-row 批量安全 upsert 至 mediaserveritem，
 // 并带变更保护（PG: IS DISTINCT FROM / SQLite: IS NOT），零变更条目零 WAL 写放大、零死元组。
 func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItemRow) error {
@@ -492,7 +527,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR mediaserveritem.year IS DISTINCT FROM excluded.year
 		OR (excluded.tmdbid IS NOT NULL AND mediaserveritem.tmdbid IS DISTINCT FROM excluded.tmdbid)
 		OR (COALESCE(excluded.imdbid, '') != '' AND mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid)
-		OR (COALESCE(excluded.tvdbid, '') != '' AND mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid)
+		OR (COALESCE(CAST(excluded.tvdbid AS TEXT), '') != '' AND mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid)
 		OR mediaserveritem.path IS DISTINCT FROM excluded.path
 		OR (excluded.seasoninfo::text NOT IN ('', '{}') AND mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text)`
 		seasonUpdateExpr = `CASE
@@ -502,6 +537,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		END`
 	}
 
+	pgTVDBInt := d.isPGMediaServerTVDBInteger(ctx)
 	const batchSize = 200
 	return d.WithTx(ctx, func(tx *Tx) error {
 		for start := 0; start < len(valid); start += batchSize {
@@ -530,8 +566,15 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				}
 				var tvdbArg any
 				if tv := strings.TrimSpace(it.TVDBID); tv != "" {
-					// mediaserveritem.tvdbid 建表为 VARCHAR 字符串列，双后端统一按 string 绑定避免 PG17 类型编码冲突与非数字 ID 丢失
-					tvdbArg = tv
+					if pgTVDBInt {
+						// 兼容存量 Python PG17 库 mediaserveritem.tvdbid 为 INTEGER 列，避免非数字/空字符串触发 SQLSTATE 22P02
+						if n, nerr := strconv.Atoi(tv); nerr == nil && n > 0 {
+							tvdbArg = n
+						}
+					} else {
+						// mediaserveritem.tvdbid 建表为 VARCHAR 字符串列，统一按 string 绑定保留数字与非数字 ID
+						tvdbArg = tv
+					}
 				}
 				modDate := strings.TrimSpace(it.LstModDate)
 				if modDate == "" {
@@ -566,7 +609,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				year = excluded.year,
 				tmdbid = COALESCE(excluded.tmdbid, mediaserveritem.tmdbid),
 				imdbid = COALESCE(NULLIF(excluded.imdbid, ''), mediaserveritem.imdbid),
-				tvdbid = COALESCE(NULLIF(excluded.tvdbid, ''), mediaserveritem.tvdbid),
+				tvdbid = COALESCE(excluded.tvdbid, mediaserveritem.tvdbid),
 				path = excluded.path,
 				seasoninfo = ` + seasonUpdateExpr + `,
 				lst_mod_date = excluded.lst_mod_date

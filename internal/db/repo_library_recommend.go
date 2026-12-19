@@ -40,7 +40,7 @@ type MediaServerLibraryCandidate struct {
 	Year          string
 	TMDBID        int
 	IMDBID        string
-	TVDBID        string // mediaserveritem.tvdbid 固定为 VARCHAR 字符串列
+	TVDBID        string // 存量 Python PG 库可能为 INTEGER，新建表为 VARCHAR，统一通过 CAST(... AS TEXT) 读取
 	Path          string
 	Note          string
 	LstModDate    string
@@ -148,9 +148,9 @@ func (d *DB) ListMediaServerLibraryCandidates(ctx context.Context, limit int) ([
 		       COALESCE(year, ''),
 		       COALESCE(tmdbid, 0),
 		       COALESCE(imdbid, ''),
-		       COALESCE(tvdbid, ''),
+		       COALESCE(CAST(tvdbid AS TEXT), ''),
 		       COALESCE(path, ''),
-		       COALESCE(note, ''),
+		       COALESCE(CAST(note AS TEXT), ''),
 		       COALESCE(lst_mod_date, '')
 		FROM mediaserveritem
 		ORDER BY COALESCE(lst_mod_date, '') DESC, id DESC

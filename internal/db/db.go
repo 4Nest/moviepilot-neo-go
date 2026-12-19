@@ -85,9 +85,10 @@ type DB struct {
 	userCacheGen   atomic.Uint64
 	userCacheMu    sync.Mutex
 	configCache    atomic.Pointer[configCacheSnapshot]
-	configCacheGen atomic.Uint64
-	configCacheMu  sync.Mutex
-	schedWrites    atomic.Int64
+	configCacheGen   atomic.Uint64
+	configCacheMu    sync.Mutex
+	schedWrites      atomic.Int64
+	pgTVDBIsIntState atomic.Int32 // 0=未探测，1=非整型(VARCHAR)，2=整型(存量 Python PG INTEGER)
 }
 
 // nextSQLToken 从 lowSQL[pos:] 读取下一个轻量 SQL 词元（保留引号剥离与 '.' 分隔符），用于精确识别 DML/DDL 目标表名。
