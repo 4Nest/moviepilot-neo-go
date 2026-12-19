@@ -131,10 +131,10 @@ func promptDiagnoseSubscribe(args map[string]any) map[string]any {
 					"type": "text",
 					"text": fmt.Sprintf(
 						"请帮我排查 MoviePilot 订阅「%s」的运行状态与异常原因：\n"+
-							"1. 先调用 subscribe.list(compact=true, keyword=...) 确认订阅 ID、状态、start_episode/lack_episode、include_variants 与 include_variant_types 配置；\n"+
-							"2. 调用 media.exists 检查媒体库实际入库集数；\n"+
-							"3. 调用 torrent.search 对比当前站点可搜到的正片与衍生资源（注意 content_variant 字段）；\n"+
-							"4. 调用 system.logs(scope='subscribe', subscribe_id=...) 查看最近订阅日志，汇总根因与修复建议。",
+							"1. 先调用 subscribe_list(compact=true, keyword=...) 确认订阅 ID、状态、start_episode/lack_episode、include_variants 与 include_variant_types 配置；\n"+
+							"2. 调用 media_exists 检查媒体库实际入库集数；\n"+
+							"3. 调用 torrent_search 对比当前站点可搜到的正片与衍生资源（注意 content_variant 字段）；\n"+
+							"4. 调用 system_logs(scope='subscribe', subscribe_id=...) 查看最近订阅日志，汇总根因与修复建议。",
 						target,
 					),
 				},
@@ -165,9 +165,9 @@ func promptSearchAndSubscribe(args map[string]any) map[string]any {
 					"type": "text",
 					"text": fmt.Sprintf(
 						"我想在 MoviePilot 中订阅「%s」%s：\n"+
-							"1. 先调用 media.search 精确获取 TMDB ID、年份、类型与季号；\n"+
-							"2. 调用 media.exists 确认媒体库是否已有部分集数；\n"+
-							"3. 确认无误后调用 subscribe.add 创建订阅并返回订阅 ID 与策略摘要。",
+							"1. 先调用 media_search 精确获取 TMDB ID、年份、类型与季号；\n"+
+							"2. 调用 media_exists 确认媒体库是否已有部分集数；\n"+
+							"3. 确认无误后调用 subscribe_add 创建订阅并返回订阅 ID 与策略摘要。",
 						title, hint,
 					),
 				},
@@ -194,9 +194,9 @@ func promptCheckTransferFailures(args map[string]any) map[string]any {
 					"type": "text",
 					"text": fmt.Sprintf(
 						"请排查 MoviePilot %s整理失败记录：\n"+
-							"1. 调用 transfer.history(status=false) 获取失败记录与 errmsg；\n"+
-							"2. 对失败源文件调用 transfer.preview 检查识别结果、content_variant 与目标路径；\n"+
-							"3. 调用 system.logs(scope='transfer', level='WARNING') 核对详细上下文，给出具体处理方案。",
+							"1. 调用 transfer_history(status=false) 获取失败记录与 errmsg；\n"+
+							"2. 对失败源文件调用 transfer_preview 检查识别结果、content_variant 与目标路径；\n"+
+							"3. 调用 system_logs(scope='transfer', level='WARNING') 核对详细上下文，给出具体处理方案。",
 						scopeDesc,
 					),
 				},

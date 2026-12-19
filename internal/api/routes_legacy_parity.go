@@ -201,27 +201,7 @@ func (s *Server) newConfiguredHTTPClient(ctx context.Context, timeout time.Durat
 }
 
 func (s *Server) resolveProxyURL(ctx context.Context) string {
-	raw := ""
-	if s.deps.Config != nil {
-		raw = strings.TrimSpace(s.deps.Config.GetString(ctx, "PROXY_HOST", ""))
-	}
-	if raw == "" && s.deps.Config == nil && s.deps.DB != nil {
-		for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
-			if v, ok, _ := s.deps.DB.GetConfig(ctx, k); ok {
-				if ps, ok := v.(string); ok {
-					raw = strings.TrimSpace(ps)
-					break
-				}
-			}
-		}
-	}
-	if raw == "" {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	return raw
+	return resolveProxyURLFromDeps(ctx, s.deps)
 }
 
 func airInfoToEpisodeView(ep metadata.EpisodeAirInfo) tmdbSeasonEpisodeView {

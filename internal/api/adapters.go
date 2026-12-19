@@ -1455,7 +1455,7 @@ func dispatchEmbyDeleteCallback(ctx context.Context, proc *mediaserver.WebhookPr
 
 // ==================== 8. MCP 2.0 Backend 适配器 ====================
 
-// NewMCPBackend 将真实 L2/L3 能力注入 MCP 2.0 Server（支撑全部 22 工具 / 4 资源 / 3 提示词）。
+// NewMCPBackend 将真实 L2/L3 能力注入 MCP 2.0 Server（支撑全部 26 工具 / 4 资源 / 3 提示词）。
 func NewMCPBackend(deps Dependencies) *mcp.Backend {
 	superuser := "admin"
 	if deps.Config != nil && deps.Config.Bootstrap != nil && deps.Config.Bootstrap.Superuser != "" {
@@ -1473,11 +1473,12 @@ func NewMCPBackend(deps Dependencies) *mcp.Backend {
 		Media:     &mcpMediaAdapter{deps: deps},
 		Torrent:   &mcpTorrentAdapter{deps: deps},
 		Subscribe: &mcpSubscribeAdapter{deps: deps},
-		Download:  &mcpDownloadAdapter{deps: deps},
+		Download:  &mcpDownloadAdapter{deps: deps, httpPool: &sharedProxyTransportPool{}},
 		Transfer:  &mcpTransferAdapter{deps: deps},
 		Site:      &mcpSiteAdapter{deps: deps},
 		Workflow:  &mcpWorkflowAdapter{deps: deps},
 		Logs:      &mcpLogAdapter{logs: deps.Logs},
+		Cloud:     newMCPCloudAdapter(deps),
 		Events:    deps.Bus,
 		Plugins:   NewMCPPluginToolAdapter(deps.PluginManager),
 	}
@@ -2529,7 +2530,10 @@ func toMCPSubscribe(s *chain.SubscribeRecord) mcp.SubscribeRecord {
 	}
 }
 
-type mcpDownloadAdapter struct{ deps Dependencies }
+type mcpDownloadAdapter struct {
+	deps     Dependencies
+	httpPool *sharedProxyTransportPool
+}
 
 func (a *mcpDownloadAdapter) List(ctx context.Context, dlName string) ([]mcp.DownloadItem, error) {
 	if a.deps.Downloader == nil {
@@ -2611,7 +2615,7 @@ func decodeMCPTorrentContent(raw string) ([]byte, error) {
 	return nil, errors.New("torrent_content 不是有效的 Base64 编码")
 }
 
-func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]any) (bool, string, any, error) {
+func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[string]any) (bool, string, any, error) {
 	if a.deps.Downloader == nil {
 		return false, "下载器未初始化", nil, errors.New("下载器未初始化")
 	}
@@ -2623,15 +2627,125 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 	if enclosure == "" && torrentContent == "" {
 		return false, "enclosure 与 torrent_content 不能同时为空", nil, errors.New("enclosure 与 torrent_content 不能同时为空")
 	}
-	dlName, _ := args["downloader"].(string)
-	savePath, _ := args["save_path"].(string)
+	dlNameHint, _ := args["downloader"].(string)
+	rawSavePath, _ := args["save_path"].(string)
 	title, _ := args["title"].(string)
+	description, _ := args["description"].(string)
 	category, _ := args["category"].(string)
+	pageURL, _ := args["page_url"].(string)
+	siteNameHint, _ := args["site_name"].(string)
+	mediaSource, _ := args["media_source"].(string)
+	mediaID, _ := args["media_id"].(string)
+	tmdbID, _ := mcpArgInt(args["tmdbid"])
 
-	drv, err := a.deps.Downloader.Get(strings.TrimSpace(dlName))
+	// 1. 站点参数优先读取 Schema 声明的 site，向后兼容历史调用方传入的 site_id
+	siteIDRaw := args["site"]
+	if siteIDRaw == nil {
+		siteIDRaw = args["site_id"]
+	}
+	siteRow := matchSiteForDownloadWithDB(ctx, a.deps.DB, enclosure, pageURL, siteIDRaw, siteNameHint)
+
+	// 2. 复用 ResolveTargetStrict：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统默认 > 首个可用
+	siteDownloader := ""
+	sitePublic := false
+	if siteRow != nil {
+		siteDownloader = strings.TrimSpace(siteRow.Downloader)
+		sitePublic = siteRow.Public != 0
+	}
+	explicitDL := strings.TrimSpace(dlNameHint)
+	dlName, btSavePath, resolveErr := a.deps.Downloader.ResolveTargetStrict(explicitDL, siteDownloader, sitePublic)
+	if resolveErr != nil {
+		if explicitDL != "" {
+			msg := fmt.Sprintf("指定的下载器不存在: %s", explicitDL)
+			return false, msg, nil, errors.New(msg)
+		}
+		return false, "未找到可用下载器", nil, errors.New("未找到可用下载器")
+	}
+	drv, err := a.deps.Downloader.Get(dlName)
 	if err != nil || drv == nil {
 		return false, "未找到可用下载器", nil, errors.New("未找到可用下载器")
 	}
+
+	// 3. 轻量识别媒体上下文（供自动分配下载目录、downloadhistory 落库与 EventDownloadAdded 通知使用）
+	var (
+		mediaTitle  = strings.TrimSpace(title)
+		mediaYear   string
+		mediaType   = "未知"
+		mediaCat    string
+		seasons     string
+		episodes    string
+		posterURL   string
+		backdropURL string
+	)
+	if a.deps.Recognizer != nil && mediaTitle != "" {
+		if pm, perr := a.deps.Recognizer.Parse(ctx, mediaTitle, description, nil, false); perr == nil && pm != nil {
+			if pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
+				mediaType = string(pm.Type)
+			}
+			if pm.Year != "" {
+				mediaYear = pm.Year
+			}
+			if domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV {
+				pS, pE := formatParsedSeasonEpisodes(pm)
+				seasons = pS
+				episodes = pE
+			}
+		}
+	}
+	if a.deps.MediaChain != nil && (tmdbID > 0 || (strings.TrimSpace(mediaSource) != "" && strings.TrimSpace(mediaID) != "")) {
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var med *domain.MediaInfo
+		if strings.TrimSpace(mediaSource) != "" && strings.TrimSpace(mediaID) != "" {
+			med, _ = a.deps.MediaChain.GetDetail(qCtx, strings.TrimSpace(mediaSource), strings.TrimSpace(mediaID), domain.NormalizeMediaType(mediaType))
+		} else if tmdbID > 0 {
+			med, _ = a.deps.MediaChain.GetDetail(qCtx, "themoviedb", strconv.Itoa(tmdbID), domain.NormalizeMediaType(mediaType))
+		}
+		cancel()
+		if med != nil {
+			if strings.TrimSpace(med.Title) != "" {
+				mediaTitle = strings.TrimSpace(med.Title)
+			}
+			if strings.TrimSpace(med.Year) != "" {
+				mediaYear = strings.TrimSpace(med.Year)
+			}
+			if med.Type != "" && med.Type != domain.MediaTypeUnknown {
+				mediaType = string(med.Type)
+			}
+			if strings.TrimSpace(med.Category) != "" {
+				mediaCat = strings.TrimSpace(med.Category)
+			}
+			if med.TMDBID > 0 {
+				tmdbID = med.TMDBID
+			}
+			posterURL = strings.TrimSpace(med.PosterPath)
+			backdropURL = strings.TrimSpace(med.BackdropPath)
+			if backdropURL == "" {
+				backdropURL = posterURL
+			}
+		}
+	}
+
+	// 4. save_path 安全守卫（拦截敏感目录与 ..），为空时回退 btSavePath -> Directories 自动目录分配
+	savePath := ""
+	if strings.TrimSpace(rawSavePath) != "" {
+		cleanSP, spErr := validateSafeSavePathForDeps(a.deps, rawSavePath)
+		if spErr != nil {
+			return false, spErr.Error(), nil, spErr
+		}
+		savePath = cleanSP
+	} else {
+		if btSavePath != "" {
+			savePath = btSavePath
+		}
+		if savePath == "" && a.deps.DB != nil {
+			mType := ""
+			if mediaType != "" && mediaType != "未知" {
+				mType = normalizeMediaTypeLabel(mediaType)
+			}
+			savePath = resolveDownloadPathFromDirectories(ctx, a.deps.DB, mType, mediaCat)
+		}
+	}
+
 	var extraTags []string
 	if rawTags, exists := args["tags"]; exists && rawTags != nil {
 		if tags, terr := mcpArgStringSlice(rawTags); terr == nil {
@@ -2648,10 +2762,16 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 			opts.Paused = b
 		}
 	}
+
+	// 5. 解码并校验 torrent_content Bencode 合法性，或带站点认证与代理 Transport 预拉 HTTP(S) .torrent
 	if torrentContent != "" {
 		rawBytes, derr := decodeMCPTorrentContent(torrentContent)
 		if derr != nil {
 			return false, derr.Error(), nil, derr
+		}
+		if _, verr := downloader.ExtractRawInfoBytes(rawBytes); verr != nil {
+			msg := fmt.Sprintf("torrent_content 不是有效的 .torrent 文件: %v", verr)
+			return false, msg, nil, errors.New(msg)
 		}
 		opts.TorrentBytes = rawBytes
 		fn := strings.TrimSpace(title)
@@ -2666,15 +2786,13 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 		if strings.HasPrefix(strings.ToLower(enclosure), "magnet:") {
 			opts.Magnet = enclosure
 		} else if strings.HasPrefix(strings.ToLower(enclosure), "http://") || strings.HasPrefix(strings.ToLower(enclosure), "https://") {
-			pageURL, _ := args["page_url"].(string)
-			siteNameHint, _ := args["site_name"].(string)
-			siteRow := matchSiteForDownloadWithDB(ctx, a.deps.DB, enclosure, pageURL, args["site_id"], siteNameHint)
 			cookie := ""
 			apiKey := ""
 			ua := ""
 			referer := strings.TrimSpace(pageURL)
 			siteName := strings.TrimSpace(siteNameHint)
-			hasSiteCtx := siteRow != nil || strings.TrimSpace(siteNameHint) != "" || args["site_id"] != nil
+			useProxy := false
+			hasSiteCtx := siteRow != nil || strings.TrimSpace(siteNameHint) != "" || siteIDRaw != nil
 			isPublicSite := false
 			if siteRow != nil {
 				cookie = siteRow.Cookie
@@ -2683,6 +2801,7 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 					apiKey = strings.TrimSpace(siteRow.Token)
 				}
 				ua = siteRow.UA
+				useProxy = siteRow.Proxy > 0
 				if referer == "" {
 					referer = siteRow.URL
 				}
@@ -2691,17 +2810,18 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 				}
 				isPublicSite = siteRow.Public != 0
 			}
-			fetched, ferr := indexer.FetchTorrent(ctx, nil, indexer.TorrentFetchOptions{
+			pool := a.httpPool
+			if pool == nil {
+				pool = &sharedProxyTransportPool{}
+			}
+			httpCli := pool.newHTTPClient(ctx, a.deps, 25*time.Second, useProxy)
+			fetched, ferr := fetchTorrentWithSiteClient(ctx, httpCli, indexer.TorrentFetchOptions{
 				URL:      enclosure,
 				Cookie:   cookie,
 				APIKey:   apiKey,
 				UA:       ua,
 				Referer:  referer,
 				SiteName: siteName,
-				ValidateTorrent: func(b []byte) error {
-					_, verr := downloader.ExtractRawInfoBytes(b)
-					return verr
-				},
 			})
 			if ferr != nil {
 				if indexer.ShouldBlockDirectURLFallback(indexer.FallbackBlockCheck{
@@ -2712,6 +2832,10 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 					SitePublic: isPublicSite,
 					FetchErr:   ferr,
 				}) {
+					if a.deps.Logs != nil {
+						a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 预拉取私有站点种子失败，禁止回退裸链",
+							"channel", "MCP", "downloader", dlName, "site", siteName, "title", strings.TrimSpace(title), "error", ferr.Error())
+					}
 					return false, ferr.Error(), nil, ferr
 				}
 				opts.URL = enclosure
@@ -2733,22 +2857,121 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, _ string, args map[string]
 			opts.URL = enclosure
 		}
 	}
+
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
+	startAt := time.Now()
 	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
 		return false, err.Error(), nil, err
 	}
 	resHash := ""
+	resName := ""
 	resAlreadyExists := false
 	resUnconfirmed := false
 	if res != nil {
 		resHash = strings.TrimSpace(res.Hash)
+		resName = strings.TrimSpace(res.Name)
 		resAlreadyExists = res.AlreadyExists
 		resUnconfirmed = res.Unconfirmed
 	}
 	if (submittedRemoteURLOnly && resHash == "" && !resAlreadyExists) || (resUnconfirmed && resHash == "" && !resAlreadyExists) {
 		msg := "链接已提交给下载器，但未确认下载任务创建（目标链接可能无法访问或不是有效的 .torrent 文件）"
+		if a.deps.Logs != nil {
+			a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 下载链接已提交但未确认下载器创建任务，跳过历史落库与开始下载通知",
+				"channel", "MCP", "downloader", dlName, "title", strings.TrimSpace(title), "reason", "download_task_unconfirmed",
+				"span_ms", time.Since(startAt).Milliseconds())
+		}
 		return false, msg, res, errors.New(msg)
+	}
+	if resAlreadyExists && resHash != "" && len(opts.Tags) > 0 {
+		_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+	}
+
+	// 6. 写入 downloadhistory 表、广播 EventDownloadAdded 并记录 ScopeDownload 结构化日志
+	torrentName := strings.TrimSpace(title)
+	if torrentName == "" {
+		torrentName = resName
+	}
+	if mediaTitle == "" {
+		mediaTitle = torrentName
+	}
+	torrentSite := strings.TrimSpace(siteNameHint)
+	if torrentSite == "" && siteRow != nil {
+		torrentSite = siteRow.Name
+	}
+	histSavePath := opts.SavePath
+	if histSavePath == "" {
+		histSavePath = "/"
+	}
+	if a.deps.DB != nil {
+		skipHistInsert := false
+		if resAlreadyExists && resHash != "" {
+			if existingHist, herr := a.deps.DB.GetDownloadHistoryByHashes(ctx, []string{resHash}); herr == nil {
+				if _, found := existingHist[strings.ToLower(resHash)]; found {
+					skipHistInsert = true
+				}
+			}
+		}
+		if !skipHistInsert {
+			_, _ = a.deps.DB.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
+				Path:               histSavePath,
+				Type:               mediaType,
+				Title:              mediaTitle,
+				Year:               mediaYear,
+				TMDBID:             tmdbID,
+				Seasons:            seasons,
+				Episodes:           episodes,
+				Image:              backdropURL,
+				Poster:             posterURL,
+				Downloader:         dlName,
+				DownloadHash:       resHash,
+				TorrentName:        torrentName,
+				TorrentDescription: strings.TrimSpace(description),
+				TorrentSite:        torrentSite,
+				Username:           strings.TrimSpace(username),
+				Channel:            "MCP",
+			})
+		}
+	}
+	if a.deps.Bus != nil && !resAlreadyExists {
+		titleYear := mediaTitle
+		if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
+			titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
+		}
+		dlPayload := map[string]any{
+			"title_year":        titleYear,
+			"type":              mediaType,
+			"category":          mediaCat,
+			"season_fmt":        seasons,
+			"season_episode":    strings.TrimSpace(seasons + episodes),
+			"download_episodes": episodes,
+			"site_name":         torrentSite,
+			"original_name":     torrentName,
+			"torrent_title":     torrentName,
+			"page_url":          strings.TrimSpace(pageURL),
+			"description":       indexer.CleanTorrentDescriptionForDisplay(description, torrentName, mediaTitle),
+			"image":             backdropURL,
+			"username":          strings.TrimSpace(username),
+			"channel":           "MCP",
+		}
+		if tmdbID > 0 {
+			dlPayload["tmdbid"] = tmdbID
+		}
+		a.deps.Bus.Publish(ctx, domain.EventDownloadAdded, dlPayload)
+	}
+	if a.deps.Logs != nil {
+		a.deps.Logs.Logger(domain.ScopeDownload).InfoContext(ctx, fmt.Sprintf("MCP 已推送下载任务至 %s", dlName),
+			"channel", "MCP",
+			"downloader", dlName,
+			"site", torrentSite,
+			"title", torrentName,
+			"hash", resHash,
+			"save_path", opts.SavePath,
+			"category", opts.Category,
+			"tags", strings.Join(opts.Tags, ","),
+			"username", strings.TrimSpace(username),
+			"span_ms", time.Since(startAt).Milliseconds(),
+		)
 	}
 	return true, "已添加下载任务", res, nil
 }

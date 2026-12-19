@@ -755,7 +755,7 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 		}
 		fid = resolved.FileID
 	}
-	if fid == "" {
+	if fid == "" || fid == "0" {
 		return ErrInvalidPath
 	}
 	form := url.Values{}
