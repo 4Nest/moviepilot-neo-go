@@ -61,8 +61,8 @@ func TestCronParsingAndNext(t *testing.T) {
 
 func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 	specs := BuiltinJobSpecs()
-	if len(specs) != 13 {
-		t.Fatalf("应预置 13 项内置核心任务，实际 %d", len(specs))
+	if len(specs) != 14 {
+		t.Fatalf("应预置 14 项内置核心任务，实际 %d", len(specs))
 	}
 	expectedIDs := []string{
 		JobCookieCloud,
@@ -78,6 +78,7 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		JobSiteDataRefresh,
 		JobSiteMessageCheck,
 		JobStrmAuditAndLifeSync,
+		JobCloud115OfflineSync,
 	}
 
 	sched := New(Options{})
@@ -86,11 +87,26 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 		handlers[id] = func(context.Context, ProgressReporter) error { return nil }
 	}
 	if err := sched.RegisterBuiltins(handlers, nil); err != nil {
-		t.Fatalf("批量注册 13 项内置任务失败: %v", err)
+		t.Fatalf("批量注册 14 项内置任务失败: %v", err)
 	}
 	list := sched.List()
-	if len(list) != 13 {
-		t.Fatalf("已注册任务数应为 13，实际 %d", len(list))
+	if len(list) != 14 {
+		t.Fatalf("已注册任务数应为 14，实际 %d", len(list))
+	}
+
+	var offlineSpec *BuiltinJobSpec
+	for _, spec := range specs {
+		if spec.ID == JobCloud115OfflineSync {
+			cp := spec
+			offlineSpec = &cp
+			break
+		}
+	}
+	if offlineSpec == nil {
+		t.Fatalf("BuiltinJobSpecs 缺少 %s", JobCloud115OfflineSync)
+	}
+	if offlineSpec.DefaultInterval != 2*time.Minute || !offlineSpec.CoalesceTriggers || offlineSpec.LogScope != domain.ScopeCloud115 {
+		t.Fatalf("JobCloud115OfflineSync 默认规格不符: %+v", offlineSpec)
 	}
 }
 
@@ -574,10 +590,10 @@ func TestSchedulerIdleNoiseSuppressionAndRichSummary(t *testing.T) {
 }
 
 func TestSchedulerCoalesceTriggersForTransferJob(t *testing.T) {
-	// 1. 验证内置 JobTransfer 与 JobDirectoryMonitor 默认开启 CoalesceTriggers，其他任务默认关闭
+	// 1. 验证事件驱动型整理任务（JobTransfer / JobDirectoryMonitor / JobCloud115OfflineSync）默认开启 CoalesceTriggers，其他任务默认关闭
 	var transferSpecFound bool
 	for _, spec := range BuiltinJobSpecs() {
-		if spec.ID == JobTransfer || spec.ID == JobDirectoryMonitor {
+		if spec.ID == JobTransfer || spec.ID == JobDirectoryMonitor || spec.ID == JobCloud115OfflineSync {
 			if spec.ID == JobTransfer {
 				transferSpecFound = true
 			}

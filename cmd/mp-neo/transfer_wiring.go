@@ -830,8 +830,27 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 	if info, ierr := a.client.GetInfoByID(ctx, domain.QoSP1Transfer, remoteFileID); ierr == nil && info != nil {
 		res.PickCode = info.PickCode
 		res.SHA1 = info.SHA1
+		if sz := parseOfflineAnyInt64(info.SizeByte); sz > 0 {
+			res.FileSize = sz
+		} else if sz := parseOfflineAnyInt64(info.Size); sz > 0 {
+			res.FileSize = sz
+		}
 		if strings.TrimSpace(info.FileName) != "" {
 			res.CloudPath = path.Join(normDir, strings.TrimSpace(info.FileName))
+		}
+		// 移动成功后单点刷新 cloud_file_cache 至最终媒体库路径（零全盘扫树）
+		if ts := a.client.TreeStore(); ts != nil && res.CloudPath != "" {
+			_ = ts.UpsertNode(ctx, cloud115.CloudTreeNode{
+				StorageSlug:  "u115",
+				RemoteFileID: remoteFileID,
+				ParentCID:    dirItem.FileID,
+				PickCode:     res.PickCode,
+				CloudPath:    res.CloudPath,
+				SHA1:         res.SHA1,
+				FileSize:     res.FileSize,
+				IsDir:        info.FileCategory.String() == "0",
+				UpdatedAt:    time.Now().UTC(),
+			})
 		}
 	}
 	return res, nil

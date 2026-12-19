@@ -291,21 +291,28 @@ type OfflineTaskRecord struct {
 	StorageSlug   string    `json:"storage_slug"`
 	InfoHash      string    `json:"info_hash"`
 	Name          string    `json:"name"`
+	FileID        string    `json:"file_id,omitempty"`
 	WPPathID      string    `json:"wp_path_id,omitempty"`
 	TargetCID     string    `json:"target_cid,omitempty"`
-	Status        int       `json:"status"` // 0=排队/下载中, 1=失败, 2=完成
+	Status        int       `json:"status"` // -1=失败, 0=排队/等待, 1=下载中, 2=完成
 	Percent       float64   `json:"percent"`
-	TransferState string    `json:"transfer_state"` // pending | transferred | failed | manual
+	TransferState string    `json:"transfer_state"` // pending | transferred | skipped | failed | manual
 	Retries       int       `json:"retries"`
 	LastError     string    `json:"last_error,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// OfflineTaskStore 窄存储接口：防重跟踪离线任务。
+// OfflineTaskStore 窄存储接口：防重跟踪离线任务（保持向后兼容）。
 type OfflineTaskStore interface {
 	GetByInfoHash(ctx context.Context, storageSlug, infoHash string) (*OfflineTaskRecord, error)
 	UpsertTask(ctx context.Context, rec OfflineTaskRecord) error
 	ListTasks(ctx context.Context, storageSlug string) ([]OfflineTaskRecord, error)
+}
+
+// OfflineTaskStoreExt 是 OfflineTaskStore 的可选扩展接口：提供活跃计数与按 Hash 删除能力。
+type OfflineTaskStoreExt interface {
+	CountActive(ctx context.Context, storageSlug string) (int, error)
+	DeleteByInfoHash(ctx context.Context, storageSlug, infoHash string) error
 }
 
 // UploadCacheStore 窄缓存接口：保存 7 天强身份哈希缓存与 OSS 分片续传断点。
@@ -569,6 +576,25 @@ func (s *MemoryOfflineStore) ListTasks(_ context.Context, storageSlug string) ([
 		}
 	}
 	return out, nil
+}
+
+func (s *MemoryOfflineStore) CountActive(_ context.Context, storageSlug string) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cnt := 0
+	for _, r := range s.tasks {
+		if (storageSlug == "" || r.StorageSlug == storageSlug) && r.TransferState == "pending" {
+			cnt++
+		}
+	}
+	return cnt, nil
+}
+
+func (s *MemoryOfflineStore) DeleteByInfoHash(_ context.Context, storageSlug, infoHash string) error {
+	s.mu.Lock()
+	delete(s.tasks, offlineKey(storageSlug, infoHash))
+	s.mu.Unlock()
+	return nil
 }
 
 var sensitiveParamRe = regexp.MustCompile(`(?i)([?&](?:k|sign|t|key|token|seid|uid|cid|access_token|refresh_token|security-token|x-oss-signature|x-oss-security-token)=)([^&\s]+)`)

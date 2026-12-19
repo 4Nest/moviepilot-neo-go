@@ -541,9 +541,12 @@ export interface OfflineTaskTrack {
   storage_slug: string
   info_hash: string
   name: string
+  file_id?: string
+  wp_path_id?: string
+  target_cid?: string
   status: string
   percent: number
-  transfer_state: 'pending' | 'transferred' | 'failed' | 'manual'
+  transfer_state: 'pending' | 'transferred' | 'skipped' | 'failed' | 'manual'
   retries: number
   last_error?: string
   updated_at: string

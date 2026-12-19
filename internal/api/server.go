@@ -200,6 +200,13 @@ type Server struct {
 	dlBackfillClosed    atomic.Bool
 	dlFallbackCacheMu   sync.RWMutex
 	dlFallbackCache     map[string]dlFallbackCacheItem
+
+	offlineSyncMu         sync.Mutex
+	offlineLastSyncAt     time.Time
+	offlineSyncCooldown   time.Duration
+	offlineSyncGroup      singleflight.Group
+	offlineDelayedTimerMu sync.Mutex
+	offlineDelayedTimer   *time.Timer
 }
 
 type dlFallbackCacheItem struct {

@@ -106,10 +106,14 @@ type Client struct {
 	uploadCache     UploadCacheStore
 	pendingInitMu   sync.Mutex
 	pendingInits    map[string]pendingInitSession
-	folderMu        sync.RWMutex
-	folderCache     map[string]cachedFolderItem
-	treeStore       CloudTreeStore
-	offlineStore    OfflineTaskStore
+	folderMu            sync.RWMutex
+	folderCache         map[string]cachedFolderItem
+	treeStore           CloudTreeStore
+	offlineStore        OfflineTaskStore
+	offlineQuotaMu      sync.RWMutex
+	offlineQuotaCache   *OfflineQuota
+	offlineQuotaValidTo time.Time
+	offlineMissingGrace time.Duration
 }
 
 const (

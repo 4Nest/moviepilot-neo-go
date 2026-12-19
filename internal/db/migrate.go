@@ -583,6 +583,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			storage_slug TEXT NOT NULL,
 			info_hash TEXT NOT NULL,
 			name TEXT DEFAULT '',
+			file_id TEXT DEFAULT '',
 			wp_path_id TEXT DEFAULT '',
 			target_cid TEXT DEFAULT '',
 			status TEXT DEFAULT '',
@@ -593,6 +594,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			UNIQUE(storage_slug, info_hash)
 		)`, idPK),
+		`CREATE INDEX IF NOT EXISTS idx_offline_task_track_slug_state ON offline_task_track (storage_slug, transfer_state)`,
 
 		// 扩展表 5: emby_delete_confirm
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS emby_delete_confirm (
@@ -706,5 +708,14 @@ func (d *DB) Migrate(ctx context.Context) error {
 			return fmt.Errorf("扩展 mcpapikey.scopes 失败: %w", err)
 		}
 	}
+
+	// 增量维护 offline_task_track.file_id 列及活跃状态索引（兼容旧版存量库，SQLite & PostgreSQL 通用）
+	if _, err := d.Exec(ctx, `ALTER TABLE offline_task_track ADD COLUMN file_id TEXT DEFAULT ''`); err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+			return fmt.Errorf("扩展 offline_task_track.file_id 失败: %w", err)
+		}
+	}
+	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS idx_offline_task_track_slug_state ON offline_task_track (storage_slug, transfer_state)`)
 	return nil
 }
