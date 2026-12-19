@@ -34,7 +34,7 @@ const (
 	MovieLibraryFormat   = "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}"
 	MovieCollectorFormat = "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if videoFormat %} - [{{videoFormat}}]{% endif %}{% if webSource %}.{{webSource}}{% endif %}{% if resourceType %}.{{resourceType|replace:' =>.'}}{% endif %}{% if videoCodec %}.{{videoCodec|replace:' =>.'}}{% endif %}{% if videoBit %}.{{videoBit}}{% endif %}{% if effect %}.{{effect|replace:' =>.'}}{% endif %}{% if audioCodec %}.{{audioCodec|replace:' =>.'}}{% endif %}{% if customization %}.{{customization}}{% endif %}{% if releaseGroup %}-{{releaseGroup}}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}"
 
-	TVStandardFormat  = "{{title}}{% if year %} ({{year}}){% endif %}/Season {{season|zfill:2}}/{{title}} - {{season_episode}}{% if part %}-{{part}}{% endif %}{{fileExt}}"
+	TVStandardFormat  = "{{title}}{% if year %} ({{year}}){% endif %}/Season {{season|zfill:2}}/{{title}} - {{season_episode}}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}"
 	TVLibraryFormat   = "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/Season {{season|zfill:2}}/{{title}} - {{season_episode}}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}"
 	TVCollectorFormat = "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/Season {{season|zfill:2}}/{{title}} - {{season_episode}}{% if videoFormat %} - [{{videoFormat}}]{% endif %}{% if variant %} [{{variant}}]{% endif %}{% if webSource %}.{{webSource}}{% endif %}{% if resourceType %}.{{resourceType|replace:' =>.'}}{% endif %}{% if videoCodec %}.{{videoCodec|replace:' =>.'}}{% endif %}{% if videoBit %}.{{videoBit}}{% endif %}{% if effect %}.{{effect|replace:' =>.'}}{% endif %}{% if audioCodec %}.{{audioCodec|replace:' =>.'}}{% endif %}{% if customization %}.{{customization}}{% endif %}{% if releaseGroup %}-{{releaseGroup}}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}"
 )
@@ -351,7 +351,108 @@ func RenderRenamePath(templateStr string, renameDict map[string]any, baseDir str
 		}
 	}
 
+	// 硬兜底：当 ParsedMedia 携带非正片变体且模板未引用 variant（渲染结果也未包含该变体后缀）时，
+	// 自动在扩展名前追加 " [<Variant>]"，彻底杜绝正片与 Pure/Plus/Special 落盘同名覆盖或跳过。
+	rendered = ensureVariantSuffixInRendered(rendered, safeCtx, templateStr)
+
 	return SanitizeRenderedPath(rendered, baseDir, opts...)
+}
+
+func ensureVariantSuffixInRendered(rendered string, safeCtx map[string]any, templateStr string) string {
+	if safeCtx == nil || strings.Contains(strings.ToLower(templateStr), "variant") {
+		return rendered
+	}
+	rawVar, ok := safeCtx["variant"]
+	if !ok || rawVar == nil {
+		return rendered
+	}
+	variant := strings.TrimSpace(fmt.Sprint(rawVar))
+	if variant == "" || strings.EqualFold(variant, "Main") {
+		return rendered
+	}
+	// 先去除可能影响路径分段的危险字符，仅用于文件名后缀
+	variant = sanitizeControlChars(variant)
+	variant = strings.NewReplacer("/", "-", "\\", "-", "[", "(", "]", ")").Replace(variant)
+	variant = strings.TrimSpace(variant)
+	if variant == "" || strings.EqualFold(variant, "Main") {
+		return rendered
+	}
+	trimmed := strings.TrimSpace(rendered)
+	if trimmed == "" {
+		return rendered
+	}
+	// 仅检查与改写最后一段（文件名），避免误判剧名目录
+	lastSep := strings.LastIndexAny(trimmed, `/\`)
+	dirPrefix := ""
+	fileName := trimmed
+	if lastSep >= 0 {
+		dirPrefix = trimmed[:lastSep+1]
+		fileName = trimmed[lastSep+1:]
+	}
+	if fileName == "" {
+		return rendered
+	}
+	tag := "[" + variant + "]"
+	// 拆分扩展名（仅认安全媒体/字幕扩展名，避免误拆带点号剧名或制作组）
+	stem := fileName
+	ext := ""
+	if safeExt := ExtractSafeMediaExt(fileName); safeExt != "" && len(fileName) > len(safeExt) {
+		ext = fileName[len(fileName)-len(safeExt):]
+		stem = fileName[:len(fileName)-len(safeExt)]
+	}
+	lowStem := strings.ToLower(stem)
+	if strings.Contains(lowStem, strings.ToLower(tag)) {
+		return rendered
+	}
+	// 若主干（剧集优先检查 SxxExx 锚点之后尾段，避免把剧名自带词误认作后缀）
+	// 已以独立分隔 token 形式包含该变体词（如 "-Bonus" / " - Bonus"），不再重复追加。
+	checkScope := stem
+	if seLoc := reVariantSEAnchor.FindStringIndex(stem); seLoc != nil && seLoc[1] <= len(stem) {
+		checkScope = stem[seLoc[1]:]
+	}
+	if hasDelimitedVariantToken(checkScope, variant) {
+		return rendered
+	}
+	return dirPrefix + strings.TrimRight(stem, " ") + " " + tag + ext
+}
+
+func hasDelimitedVariantToken(text, variant string) bool {
+	lowText := strings.ToLower(text)
+	lowVar := strings.ToLower(variant)
+	if lowText == "" || lowVar == "" {
+		return false
+	}
+	isDelim := func(r rune) bool {
+		switch r {
+		case ' ', '\t', '.', '-', '_', '[', ']', '(', ')', '【', '】', '（', '）':
+			return true
+		default:
+			return false
+		}
+	}
+	offset := 0
+	for {
+		idx := strings.Index(lowText[offset:], lowVar)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(lowVar)
+		leftOK := start == 0
+		if !leftOK {
+			r, _ := utf8.DecodeLastRuneInString(lowText[:start])
+			leftOK = isDelim(r)
+		}
+		rightOK := end == len(lowText)
+		if !rightOK {
+			r, _ := utf8.DecodeRuneInString(lowText[end:])
+			rightOK = isDelim(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
 }
 
 // SanitizeRenderedPath 对模板或插件重命名 Hook 产出的原始相对路径执行统一安全清洗、防穿越、防盘符与保尾截断校验。

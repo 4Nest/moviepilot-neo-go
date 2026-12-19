@@ -22,12 +22,13 @@ import (
 
 const qbTagsCacheTTL = 60 * time.Second
 
-// qbURLConfirmIntervals 控制通过远程 URL 异步添加种子后短轮询确认任务创建的间隔序列（包内变量便于单测加速）。
+// qbURLConfirmIntervals 控制通过远程 URL 异步添加种子后短轮询确认任务创建的间隔序列（总计约 3s，包内变量便于单测加速）。
 var qbURLConfirmIntervals = []time.Duration{
-	100 * time.Millisecond,
 	150 * time.Millisecond,
-	250 * time.Millisecond,
 	300 * time.Millisecond,
+	500 * time.Millisecond,
+	800 * time.Millisecond,
+	1200 * time.Millisecond,
 }
 
 type qbControlStyle uint8
@@ -862,6 +863,7 @@ func (q *QBittorrentClient) snapshotTorrentHashesUnlocked(ctx context.Context) (
 
 func (q *QBittorrentClient) confirmURLAddedTorrentUnlocked(ctx context.Context, before map[string]struct{}, savePath, category string, tags []string) (string, string, bool) {
 	wantTags := NormalizeTags(tags)
+	hasConstraints := strings.TrimSpace(category) != "" || strings.TrimSpace(savePath) != "" || len(wantTags) > 0
 	for _, wait := range qbURLConfirmIntervals {
 		if wait > 0 {
 			timer := time.NewTimer(wait)
@@ -897,7 +899,7 @@ func (q *QBittorrentClient) confirmURLAddedTorrentUnlocked(ctx context.Context, 
 			return NormalizeHash(newlyAdded[0].Hash), strings.TrimSpace(newlyAdded[0].Name), true
 		}
 		best := newlyAdded[0]
-		bestScore := -1
+		bestScore := 0
 		for _, cand := range newlyAdded {
 			score := 0
 			if category != "" && strings.EqualFold(strings.TrimSpace(cand.Category), strings.TrimSpace(category)) {
@@ -913,6 +915,10 @@ func (q *QBittorrentClient) confirmURLAddedTorrentUnlocked(ctx context.Context, 
 				best = cand
 				bestScore = score
 			}
+		}
+		// 多候选且无一命中传入的 savePath/category/tags 约束时继续轮询，避免并发加种张冠李戴
+		if hasConstraints && bestScore == 0 {
+			continue
 		}
 		return NormalizeHash(best.Hash), strings.TrimSpace(best.Name), true
 	}

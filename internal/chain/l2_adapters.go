@@ -313,6 +313,7 @@ type DownloaderDispatcherAdapter struct {
 	mgr                 *downloader.MultiManager
 	db                  *db.DB
 	httpClient          *http.Client
+	httpClientFactory   func(ctx context.Context, useProxy bool) *http.Client
 	logger              *slog.Logger
 	recognizer          domain.MediaRecognizer
 	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
@@ -342,6 +343,13 @@ func (d *DownloaderDispatcherAdapter) WithHTTPClient(cli *http.Client) *Download
 	return d
 }
 
+// WithHTTPClientFactory 注入按站点 proxy 标志与最新 PROXY_HOST 返回 HTTP 客户端的工厂（支持热更新）；
+// 未注入或返回 nil 时回退使用 WithHTTPClient 注入的静态客户端。
+func (d *DownloaderDispatcherAdapter) WithHTTPClientFactory(fn func(ctx context.Context, useProxy bool) *http.Client) *DownloaderDispatcherAdapter {
+	d.httpClientFactory = fn
+	return d
+}
+
 // WithDownloadDirResolver 注入基于 Directories 规则的下载目录解析器（当订阅未显式配置 save_path 且未命中 BT 默认路径时自动匹配 download_path）。
 func (d *DownloaderDispatcherAdapter) WithDownloadDirResolver(fn func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string) *DownloaderDispatcherAdapter {
 	d.downloadDirResolver = fn
@@ -355,7 +363,13 @@ func (d *DownloaderDispatcherAdapter) WithRecognizer(r domain.MediaRecognizer) *
 }
 
 func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Context, tor domain.TorrentInfo) ([]byte, string, error) {
-	res, err := indexer.FetchTorrent(ctx, d.httpClient, indexer.TorrentFetchOptions{
+	cli := d.httpClient
+	if d.httpClientFactory != nil {
+		if dynamic := d.httpClientFactory(ctx, tor.SiteProxy); dynamic != nil {
+			cli = dynamic
+		}
+	}
+	res, err := indexer.FetchTorrent(ctx, cli, indexer.TorrentFetchOptions{
 		URL:      tor.Enclosure,
 		Cookie:   tor.SiteCookie,
 		APIKey:   tor.SiteAPIKey,
@@ -465,6 +479,9 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				if st.Public != 0 {
 					tor.SitePublic = true
 				}
+				if st.Proxy > 0 {
+					tor.SiteProxy = true
+				}
 			}
 		}
 	}
@@ -498,9 +515,9 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		// 兼容未通过 app 装配 TORRENT_TAG 的独立单测上下文
 		mergedTags = []string{downloader.DefaultTorrentTag}
 	}
+	// 预拉失败遇 Cookie/APIKey 已阻断回退，下载器无需接触站点登录 Cookie（与 Web/MCP 入口保持一致）。
 	opts := downloader.AddOptions{
 		SavePath: savePath,
-		Cookie:   tor.SiteCookie,
 		Tags:     mergedTags,
 	}
 	enc := strings.TrimSpace(tor.Enclosure)

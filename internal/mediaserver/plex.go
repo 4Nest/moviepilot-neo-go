@@ -1032,6 +1032,11 @@ func (c *PlexClient) GetShowSeasonEpisodes(ctx context.Context, ratingKey string
 				Type        string `json:"type"`
 				ParentIndex *int   `json:"parentIndex"`
 				Index       *int   `json:"index"`
+				Media       []struct {
+					Part []struct {
+						File string `json:"file"`
+					} `json:"Part"`
+				} `json:"Media"`
 			} `json:"Metadata"`
 		} `json:"MediaContainer"`
 	}
@@ -1041,6 +1046,26 @@ func (c *PlexClient) GetShowSeasonEpisodes(ctx context.Context, ratingKey string
 	seasonSets := make(map[int]map[int]struct{})
 	for _, ep := range resp.MediaContainer.Metadata {
 		if ep.Index == nil || *ep.Index <= 0 {
+			continue
+		}
+		// 若返回了媒体文件路径列表，仅当全部文件均为衍生变体时排除该集（同集存在正片+变体时必须保留）
+		hasAnyFile := false
+		hasMainFile := false
+		for _, m := range ep.Media {
+			for _, pt := range m.Part {
+				if fp := strings.TrimSpace(pt.File); fp != "" {
+					hasAnyFile = true
+					if !isDerivativeVariantEpisodePath(fp) {
+						hasMainFile = true
+						break
+					}
+				}
+			}
+			if hasMainFile {
+				break
+			}
+		}
+		if hasAnyFile && !hasMainFile {
 			continue
 		}
 		season := 1

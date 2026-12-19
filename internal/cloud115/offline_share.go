@@ -82,7 +82,7 @@ func ParseOfflineURL(raw string) (*ParsedOfflineLink, error) {
 			RawURL:   s,
 		}, nil
 	}
-	return nil, errors.New("不支持的离线链接协议（仅支持 magnet / ed2k / torrent）")
+	return nil, errors.New("不支持的离线链接协议（当前仅支持磁力链接 magnet 与电驴链接 ed2k）")
 }
 
 // ParseTorrentBytes 纯 Go 零依赖解析 .torrent Bencode 原始 info 字典字节，精确计算 40 hex InfoHash 并构造磁力链。

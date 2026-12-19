@@ -1359,11 +1359,13 @@ func (c *UgreenClient) getMediaServiceSeriesEpisodes(ctx context.Context, series
 	}
 	q := url.Values{}
 	q.Set("IsMissing", "false")
+	q.Set("Fields", "Path")
 	var resp struct {
 		Items []struct {
 			ParentIndexNumber *int   `json:"ParentIndexNumber"`
 			IndexNumber       *int   `json:"IndexNumber"`
 			LocationType      string `json:"LocationType"`
+			Path              string `json:"Path"`
 		} `json:"Items"`
 	}
 	if _, err := c.doMediaServiceJSON(ctx, http.MethodGet, "emby/Shows/"+safeID+"/Episodes", q, nil, &resp); err != nil {
@@ -1375,6 +1377,9 @@ func (c *UgreenClient) getMediaServiceSeriesEpisodes(ctx context.Context, series
 			continue
 		}
 		if ep.IndexNumber == nil || *ep.IndexNumber <= 0 {
+			continue
+		}
+		if isDerivativeVariantEpisodePath(ep.Path) {
 			continue
 		}
 		s := 1
@@ -1482,8 +1487,10 @@ func (c *UgreenClient) getInternalSeriesEpisodes(ctx context.Context, itemID str
 			SeasonNum  int `json:"season_num"`
 		} `json:"season_info"`
 		TVInfo []struct {
-			CategoryID any `json:"category_id"`
-			Episode    int `json:"episode"`
+			CategoryID any    `json:"category_id"`
+			Episode    int    `json:"episode"`
+			Path       string `json:"path"`
+			FileName   string `json:"file_name"`
 		} `json:"tv_info"`
 	}
 	if err := json.Unmarshal(apiRes.Data, &detail); err != nil {
@@ -1499,6 +1506,14 @@ func (c *UgreenClient) getInternalSeriesEpisodes(ctx context.Context, itemID str
 	sets := make(map[int]map[int]struct{})
 	for _, ep := range detail.TVInfo {
 		if ep.Episode <= 0 {
+			continue
+		}
+		// 仅使用真实文件/路径字段判定衍生变体，绝不使用可能含“加更/纯享”的 TMDB 分集标题字段(Name/Title)
+		epPath := strings.TrimSpace(ep.Path)
+		if epPath == "" {
+			epPath = strings.TrimSpace(ep.FileName)
+		}
+		if isDerivativeVariantEpisodePath(epPath) {
 			continue
 		}
 		seasonNum := 1

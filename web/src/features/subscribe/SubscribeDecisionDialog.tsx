@@ -87,6 +87,37 @@ function classifyOutcomeBucket(outcome: string): Exclude<CandidateFilterTab, 'al
   }
 }
 
+function formatContentVariantLabel(variant?: string): string | null {
+  const raw = (variant || '').trim()
+  if (!raw || raw.toLowerCase() === 'main') return null
+  switch (raw.toLowerCase()) {
+    case 'plus':
+      return '加更 Plus'
+    case 'pure':
+      return '纯享 Pure'
+    case 'special':
+      return '特辑 Special'
+    case 'pilot':
+      return '先导 Pilot'
+    case 'extra':
+      return '花絮 Extra'
+    case 'egg':
+      return '彩蛋 Egg'
+    case 'sidestory':
+      return '番外 SideStory'
+    case 'live':
+      return '直播 Live'
+    case 'preview':
+      return '预告 Preview'
+    case 'backstage':
+      return '幕后 Backstage'
+    case 'vip':
+      return '会员版 VIP'
+    default:
+      return raw
+  }
+}
+
 function getFriendlyOutcomeMeta(outcome: string): {
   label: string
   tone: 'ok' | 'err' | 'warn' | 'info' | 'neutral'
@@ -121,7 +152,7 @@ function getFriendlyOutcomeMeta(outcome: string): {
       return {
         label: '版本未通过',
         tone: 'err',
-        defaultExplanation: '该资源为抢先/枪版或未启用的特殊剪辑版本，已被过滤规则拦截',
+        defaultExplanation: '该资源为未在订阅白名单中勾选的衍生内容，或抢先/枪版等非正片版本，已被过滤规则拦截',
         canForceRelease: true,
       }
     case 'rejected_blacklist':
@@ -796,6 +827,7 @@ export function SubscribeDecisionDialog({
                       {visibleCandidates.map((cand, idx) => {
                         const meta = getFriendlyOutcomeMeta(cand.outcome)
                         const epLabel = formatEpisodesLabel(cand.episodes)
+                        const variantLabel = formatContentVariantLabel(cand.content_variant)
                         const traceKey = `${currentRound.round_id}-${cand.candidate_id}-${idx}`
                         const tracesExpanded = Boolean(expandedTraceKeys[traceKey])
                         const isSelected = cand.outcome === 'selected'
@@ -827,6 +859,7 @@ export function SubscribeDecisionDialog({
                                   </Badge>
                                 )}
                                 {epLabel && <Badge tone="neutral">{epLabel}</Badge>}
+                                {variantLabel && <Badge tone="info">{variantLabel}</Badge>}
                                 {cand.is_season_pack && (
                                   <Badge tone="accent">
                                     <Sparkles className="h-2.5 w-2.5" />

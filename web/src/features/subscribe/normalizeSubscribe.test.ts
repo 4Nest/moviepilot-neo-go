@@ -251,6 +251,34 @@ describe('normalizeDecisionHistory 决策追踪卡归一化', () => {
       expect(getOutcomeMeta(outcome)).toEqual({ text, tone, canForceRelease })
     }
   })
+
+  it('透传候选中的 content_variant 与 version_id 字段', () => {
+    const history = normalizeDecisionHistory({
+      rounds: [
+        {
+          round_id: 'r-var-1',
+          trigger: 'manual',
+          timestamp: '2026-12-19T08:00:00Z',
+          total_found: 1,
+          selected_count: 1,
+          candidates: [
+            {
+              candidate_id: 'c-pure-1',
+              version_id: 'v-4k',
+              content_variant: 'Pure',
+              title: 'Amazing Night S03E02 Pure 2160p',
+              outcome: 'selected',
+            },
+          ],
+        },
+      ],
+    })
+    expect(history.latest?.candidates[0]).toMatchObject({
+      candidate_id: 'c-pure-1',
+      version_id: 'v-4k',
+      content_variant: 'Pure',
+    })
+  })
 })
 
 describe('进度计算、集数格式化、下集倒计时与过滤规则组选项', () => {

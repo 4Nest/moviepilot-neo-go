@@ -580,6 +580,7 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			OverwriteMode:   pol.OverwriteMode,
 			Media:           media,
 			Parsed:          parsed,
+			DownloadHash:    strings.ToLower(strings.TrimSpace(rec.InfoHash)),
 			Season:          season,
 			HasSeason:       hasSeason,
 			Episodes:        extractEpisodesFromParsed(parsed),

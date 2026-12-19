@@ -39,6 +39,8 @@ export interface NormalizedDecisionTrace {
 
 export interface NormalizedDecisionCandidate {
   candidate_id: string
+  version_id?: string
+  content_variant?: string
   title: string
   description?: string
   site_name: string
@@ -351,6 +353,8 @@ function normalizeCandidate(raw: unknown, idx: number, roundId: string): Normali
 
   return {
     candidate_id: candidateId,
+    version_id: toNonEmptyString(rec.version_id),
+    content_variant: toNonEmptyString(rec.content_variant),
     title,
     description: toNonEmptyString(rec.description) || toNonEmptyString(torrentInfo?.description),
     site_name: siteName,

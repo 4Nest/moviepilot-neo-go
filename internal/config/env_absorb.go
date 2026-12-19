@@ -53,7 +53,7 @@ var defaultRuntimeEnv = map[string]any{
 	"RECOGNIZE_SOURCE":    "themoviedb",
 	"SEARCH_SOURCE":       "themoviedb",
 	"MOVIE_RENAME_FORMAT": "{{title}}{% if year %} ({{year}}){% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if part %}-{{part}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{{fileExt}}",
-	"TV_RENAME_FORMAT":    "{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% if part %}-{{part}}{% endif %}{% if episode %} - 第 {{episode}} 集{% endif %}{{fileExt}}",
+	"TV_RENAME_FORMAT":    "{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{% if episode %} - 第 {{episode}} 集{% endif %}{{fileExt}}",
 	"OCR_HOST":                 "https://movie-pilot.org",
 	"COOKIECLOUD_HOST":         "https://movie-pilot.org/cookiecloud",
 	"COOKIECLOUD_INTERVAL":     1440,

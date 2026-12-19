@@ -37,6 +37,7 @@ const (
 	DefaultStalledThreshold       = 6 * time.Hour
 	DefaultLeaseTTL               = 48 * time.Hour
 	DefaultFailureCooldown        = 7 * 24 * time.Hour
+	DefaultVariantGracePeriod     = 7 * 24 * time.Hour // 开启衍生变体时，正片集齐后保留的衍生追踪宽限期
 
 	DefaultBroadcastCalendarDays  = 7
 	DefaultNewSubscribeCooldown   = 60 * time.Second // 新建订阅编辑冷静期（60s），避免刚点添加还未调整规则即被首搜
@@ -1721,6 +1722,7 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 			delete(sub.Note, "completed_variants")
 			delete(sub.Note, "existing_rel_paths")
 			delete(sub.Note, "rss_unlocked_episodes")
+			delete(sub.Note, "main_completed_at")
 		}
 	}
 	if sub.Type != domain.MediaTypeTV {
@@ -2893,38 +2895,53 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				if alreadyComplete && !blockCompletion {
 					allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
 					if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-						if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
-							if changed {
-								_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+						deferArchive, deferReason := c.shouldDeferArchiveForVariants(latest, c.deps.NowFunc().UTC())
+						if deferReason == "grace_started" {
+							changed = true
+						}
+						if !deferArchive {
+							if aerr := c.deps.Repo.ArchiveSubscribe(ctx, latest); aerr != nil {
+								if changed {
+									_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
+								}
+								unlockLib()
+								if c.deps.Logger != nil {
+									c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
+										"sub_id", latest.ID,
+										"name", latest.Name,
+										"type", string(latest.Type),
+										"season", latest.Season,
+										"trigger", trigger,
+										"error", aerr.Error(),
+									)
+								}
+								return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
 							}
 							unlockLib()
+							if c.deps.Events != nil {
+								c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
+							}
 							if c.deps.Logger != nil {
-								c.deps.Logger.WarnContext(ctx, "媒体库已存在完整资源，但订阅归档写库失败",
+								c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
 									"sub_id", latest.ID,
 									"name", latest.Name,
 									"type", string(latest.Type),
 									"season", latest.Season,
 									"trigger", trigger,
-									"error", aerr.Error(),
 								)
 							}
-							return nil, fmt.Errorf("归档订阅[%d/%s]失败: %w", latest.ID, latest.Name, aerr)
-						}
-						unlockLib()
-						if c.deps.Events != nil {
-							c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
+							round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+							return round, nil
 						}
 						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
+							c.deps.Logger.InfoContext(ctx, "正片已完整在库，但因开启衍生变体暂缓自动归档",
 								"sub_id", latest.ID,
 								"name", latest.Name,
-								"type", string(latest.Type),
 								"season", latest.Season,
+								"defer_reason", deferReason,
 								"trigger", trigger,
 							)
 						}
-						round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
-						return round, nil
 					}
 				}
 				if changed {
@@ -2935,9 +2952,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				initSnap = cloneSubscribeUserSnapshot(sub)
 				initSitesEmpty = len(sub.Sites) == 0
 				if alreadyComplete {
-					// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
+					// 非洗版、未开启衍生变体且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
 					_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
-					if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
+					if !sub.IncludeVariants && !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
 						if c.deps.Logger != nil && isManualSubscribeTrigger(trigger) {
 							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("订阅[%s]跳过搜索：媒体库已覆盖全部订阅集数", sub.Name),
 								"sub_id", sub.ID,
@@ -5539,6 +5556,9 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 
 		cleanEmptyMissingSeasonKeys(sub)
 		sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+		if sub.LackEpisode > 0 && sub.Note != nil {
+			delete(sub.Note, "main_completed_at")
+		}
 
 		// 判断是否全部集齐、是否需要转入洗版待机或达到顶档自动归档
 		allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
@@ -5582,8 +5602,18 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 					)
 				}
 			} else if !wantKeepBest || topTierReached {
-				// 已封顶或无需洗版：正式归档完成；写库失败绝不广播完成事件，保留回消进度并返回错误
-				if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr != nil {
+				if deferArchive, deferReason := c.shouldDeferArchiveForVariants(sub, c.deps.NowFunc().UTC()); deferArchive {
+					_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, "正片已集齐，因开启衍生变体暂缓自动归档",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"defer_reason", deferReason,
+							"episodes", eps,
+						)
+					}
+				} else if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr != nil {
 					_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 					if c.deps.Logger != nil {
 						c.deps.Logger.WarnContext(ctx, "订阅归档写库失败，保留活跃状态待重试",
@@ -5787,13 +5817,6 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	}
 	now := c.deps.NowFunc().UTC()
 	dlHash := strings.ToLower(strings.TrimSpace(payload.DownloadHash))
-	leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, payload.VersionID, dlHash, payload.Episodes)
-
-	// 记录坏种黑名单（同时覆盖下载 hash 与搜索/RSS 阶段租约原始指纹，解决无 info_hash 列表站点漏拦截）
-	fp := dlHash
-	if fp == "" {
-		fp = shortHash(payload.SrcPath)
-	}
 	reason := firstNonEmptyStr(payload.Reason, "整理失败")
 	transientCancel := isTransientCancellationFailure(ctx, reason)
 	recordFailureFP := func(targetFP string) {
@@ -5810,20 +5833,29 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 			CooldownEnd: now.Add(DefaultFailureCooldown),
 		})
 	}
-	seenFPs := map[string]bool{}
-	if fp != "" {
-		seenFPs[fp] = true
-		recordFailureFP(fp)
-	}
-	for _, lfp := range leaseFPs {
-		normFP := strings.ToLower(strings.TrimSpace(lfp))
-		if normFP != "" && !seenFPs[normFP] {
-			seenFPs[normFP] = true
-			recordFailureFP(normFP)
+	recordFailureFPs := func(leaseFPs []string) string {
+		fp := dlHash
+		if fp == "" {
+			fp = shortHash(payload.SrcPath)
 		}
+		seenFPs := map[string]bool{}
+		if fp != "" {
+			seenFPs[fp] = true
+			recordFailureFP(fp)
+		}
+		for _, lfp := range leaseFPs {
+			normFP := strings.ToLower(strings.TrimSpace(lfp))
+			if normFP != "" && !seenFPs[normFP] {
+				seenFPs[normFP] = true
+				recordFailureFP(normFP)
+			}
+		}
+		return fp
 	}
 
 	if payload.SubscribeID <= 0 {
+		leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, payload.VersionID, normalizeVariantKey(payload.ContentVariant), dlHash, payload.Episodes)
+		fp := recordFailureFPs(leaseFPs)
 		if c.deps.Logger != nil {
 			if transientCancel {
 				c.deps.Logger.InfoContext(ctx, "整理因环境或中断故障中止（不拉黑坏种）",
@@ -5854,6 +5886,8 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 
 	sub, err := c.getSubscribeLite(opCtx, payload.SubscribeID)
 	if err != nil || sub == nil {
+		leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, payload.VersionID, normalizeVariantKey(payload.ContentVariant), dlHash, payload.Episodes)
+		recordFailureFPs(leaseFPs)
 		return err
 	}
 	initSnap := cloneSubscribeUserSnapshot(sub)
@@ -5871,6 +5905,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		eps = []int{0}
 	}
 
+	// 先解析事件变体，再按 (DownloadHash) 或 (SubscribeID, VersionID, Variant, Episode) 精准收集租约指纹，防止衍生失败误拉黑同集正片在途种子
 	eventVariant := normalizeVariantKey(payload.ContentVariant)
 	if eventVariant == "" && strings.TrimSpace(payload.DownloadHash) != "" {
 		eventVariant = c.lookupLeaseVariantByHash(sub.ID, payload.DownloadHash)
@@ -5878,6 +5913,8 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	if eventVariant == "" {
 		eventVariant = c.detectVariantFromText(sub, payload.SrcPath, "")
 	}
+	leaseFPs := c.collectLeaseFingerprints(payload.SubscribeID, versionID, eventVariant, dlHash, eps)
+	fp := recordFailureFPs(leaseFPs)
 	if eventVariant != "" {
 		if len(sub.VersionRules) > 0 {
 			if sub.VersionProgress != nil {
@@ -5944,6 +5981,9 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	}
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	if sub.LackEpisode > 0 && sub.Note != nil {
+		delete(sub.Note, "main_completed_at")
+	}
 	if sub.State == SubscribeStateHold && (sub.LackEpisode > 0 || (sub.Type == domain.MediaTypeMovie && len(sub.CompletedEpisodes) == 0)) {
 		sub.State = SubscribeStateRunning
 	}
@@ -9467,7 +9507,53 @@ func (c *SubscribeChain) lookupRawCandidateURL(subID int64, candID string) (rawC
 	return v, ok
 }
 
-func (c *SubscribeChain) collectLeaseFingerprints(subID int64, versionID, dlHash string, episodes []int) []string {
+func (c *SubscribeChain) hasActiveDerivativeLease(subID int64, now time.Time) bool {
+	if c == nil || subID <= 0 {
+		return false
+	}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	for k, l := range c.leases {
+		if l == nil || now.After(l.ExpiresAt) {
+			delete(c.leases, k)
+			continue
+		}
+		if k.SubscribeID == subID && k.Variant != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldDeferArchiveForVariants 判断开启衍生变体的订阅在正片集齐后是否应暂缓自动归档：
+// 1) 存在任意活跃衍生变体在途租约时，严禁提前归档；
+// 2) 首次观测到正片集齐时写入 Note["main_completed_at"] 锚点并保留 DefaultVariantGracePeriod 宽限期，
+//    宽限期内继续保留活跃订阅以便捕捉随后发布的 Pure/Plus/Special 等衍生内容。
+func (c *SubscribeChain) shouldDeferArchiveForVariants(sub *SubscribeRecord, now time.Time) (bool, string) {
+	if sub == nil || !sub.IncludeVariants {
+		return false, ""
+	}
+	if c.hasActiveDerivativeLease(sub.ID, now) {
+		return true, "active_lease"
+	}
+	if sub.Note != nil {
+		if raw, ok := sub.Note["main_completed_at"].(string); ok && strings.TrimSpace(raw) != "" {
+			if completedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(raw)); err == nil {
+				if now.Sub(completedAt) < DefaultVariantGracePeriod {
+					return true, "grace_period"
+				}
+				return false, ""
+			}
+		}
+	}
+	if sub.Note == nil {
+		sub.Note = make(map[string]any)
+	}
+	sub.Note["main_completed_at"] = now.UTC().Format(time.RFC3339)
+	return true, "grace_started"
+}
+
+func (c *SubscribeChain) collectLeaseFingerprints(subID int64, versionID, variant, dlHash string, episodes []int) []string {
 	if c == nil {
 		return nil
 	}
@@ -9480,11 +9566,17 @@ func (c *SubscribeChain) collectLeaseFingerprints(subID int64, versionID, dlHash
 		if now.After(l.ExpiresAt) {
 			continue
 		}
-		matchedHash := dlHash != "" && strings.EqualFold(strings.TrimSpace(l.DownloadHash), dlHash)
-		matchedSub := subID > 0 && k.SubscribeID == subID &&
-			(versionID == "" || k.VersionID == versionID) &&
-			(len(episodes) == 0 || containsInt(episodes, k.Episode))
-		if (matchedHash || matchedSub) && strings.TrimSpace(l.Fingerprint) != "" {
+		var matched bool
+		if dlHash != "" {
+			// 有精确 info_hash 时仅按 hash 匹配，杜绝跨任务或跨变体误收集同集其他在途种子的指纹
+			matched = strings.EqualFold(strings.TrimSpace(l.DownloadHash), dlHash)
+		} else {
+			matched = subID > 0 && k.SubscribeID == subID &&
+				k.Variant == variant &&
+				(versionID == "" || k.VersionID == versionID) &&
+				(len(episodes) == 0 || containsInt(episodes, k.Episode))
+		}
+		if matched && strings.TrimSpace(l.Fingerprint) != "" {
 			fp := strings.TrimSpace(l.Fingerprint)
 			if !seen[fp] {
 				seen[fp] = true
@@ -10359,20 +10451,29 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 			if alreadyComplete && !blockCompletion {
 				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-					if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
-						archived++
-						if c.deps.Events != nil {
-							c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+					deferArchive, deferReason := c.shouldDeferArchiveForVariants(sub, c.deps.NowFunc().UTC())
+					if deferReason == "grace_started" {
+						changed = true
+					}
+					if !deferArchive {
+						if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
+							archived++
+							if c.deps.Events != nil {
+								c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+							}
+							if c.deps.Logger != nil {
+								c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
+									"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
+							}
+							unlock()
+							continue
+						} else if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
+								"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
 						}
-						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
-								"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
-						}
-						unlock()
-						continue
 					} else if c.deps.Logger != nil {
-						c.deps.Logger.WarnContext(ctx, "媒体库对齐自动归档写库失败，保留活跃状态待重试",
-							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "error", aerr.Error())
+						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现正片已完整入库，因开启衍生变体暂缓自动归档",
+							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season, "defer_reason", deferReason)
 					}
 				}
 			}
@@ -10595,6 +10696,9 @@ func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *Su
 	}
 	cleanEmptyMissingSeasonKeys(sub)
 	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	if sub.LackEpisode > 0 && sub.Note != nil {
+		delete(sub.Note, "main_completed_at")
+	}
 	if sub.State == SubscribeStateHold && sub.LackEpisode > 0 {
 		sub.State = SubscribeStateRunning
 		if sub.DecisionSummary != nil {

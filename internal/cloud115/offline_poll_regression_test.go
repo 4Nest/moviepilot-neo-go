@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,5 +179,19 @@ func TestOfflinePollStateMachineIsolationPaginationAndDelete(t *testing.T) {
 	}
 	if delCalled.Load() != 1 || delHashVal != downloadingHash || delSourceFileVal != "0" {
 		t.Fatalf("DeleteOfflineTask 参数不符: calls=%d hash=%s del_source_file=%s", delCalled.Load(), delHashVal, delSourceFileVal)
+	}
+}
+
+func TestParseOfflineURL_UnsupportedErrorMessage(t *testing.T) {
+	_, err := ParseOfflineURL("https://example.com/release.torrent")
+	if err == nil {
+		t.Fatalf("HTTP .torrent 链接应返回不支持协议错误")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "torrent") {
+		t.Fatalf("报错文案不应误导用户声称支持 torrent，实际=%q", msg)
+	}
+	if !strings.Contains(msg, "magnet") || !strings.Contains(msg, "ed2k") {
+		t.Fatalf("报错文案应明确提示当前仅支持 magnet 与 ed2k，实际=%q", msg)
 	}
 }

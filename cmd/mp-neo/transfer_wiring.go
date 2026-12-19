@@ -1873,13 +1873,14 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					}
 					seenSub[ml.Key.SubscribeID] = true
 					_ = deps.SubscribeChain.HandleTransferFailed(ctx, chain.TransferFailedEventPayload{
-						SubscribeID:  ml.Key.SubscribeID,
-						Title:        item.tor.Name,
-						Season:       ml.Key.Season,
-						VersionID:    ml.Key.VersionID,
-						DownloadHash: torHash,
-						SrcPath:      localTarget,
-						Reason:       noVideoReason,
+						SubscribeID:    ml.Key.SubscribeID,
+						Title:          item.tor.Name,
+						Season:         ml.Key.Season,
+						VersionID:      ml.Key.VersionID,
+						ContentVariant: domain.ContentVariant(ml.Key.Variant),
+						DownloadHash:   torHash,
+						SrcPath:        localTarget,
+						Reason:         noVideoReason,
 					})
 				}
 				deps.SubscribeChain.ReleaseLeasesByHash(torHash)
@@ -2173,6 +2174,26 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if len(matchedLeases) > 0 {
 				subID = matchedLeases[0].Key.SubscribeID
 				versionID = matchedLeases[0].Key.VersionID
+				// 若文件解析未识别出衍生变体，但关联租约具有唯一非空 Variant，自动回填防按正片命名/误删
+				if parsed.ContentVariant == "" || parsed.ContentVariant == domain.VariantMain {
+					uniqueLeaseVariant := ""
+					conflict := false
+					for _, ml := range matchedLeases {
+						lv := normalizeTransferVariant(domain.ContentVariant(ml.Key.Variant))
+						if lv == "" {
+							continue
+						}
+						if uniqueLeaseVariant == "" {
+							uniqueLeaseVariant = lv
+						} else if !strings.EqualFold(uniqueLeaseVariant, lv) {
+							conflict = true
+							break
+						}
+					}
+					if !conflict && uniqueLeaseVariant != "" {
+						parsed.ContentVariant = domain.ContentVariant(uniqueLeaseVariant)
+					}
+				}
 				if season <= 0 && !isSpecialExtra {
 					season = matchedLeases[0].Key.Season
 				}
@@ -2582,7 +2603,14 @@ func collectUpgradeReplaceOldTargets(
 		newLocalPath = proj.LocalPath(relPath)
 	}
 
-	// 多版本隔离红线：启用 >= 2 个 VersionRules 时严禁跨版本互删，仅允许清理当前 versionID 对应的旧路径
+	// 多版本隔离红线：启用 >= 2 个 VersionRules 时严禁跨版本互删，仅允许清理当前 versionID 对应的旧路径；
+	// 变体隔离红线：无论单版本或多版本，均严格禁止正片与 Pure/Plus/Special 等衍生变体互相删旧。
+	var curVariant string
+	if parsed != nil {
+		curVariant = normalizeTransferVariant(parsed.ContentVariant)
+	}
+	variantMatcher := loadContentVariantMatcherFromDB(ctx, deps.DB)
+
 	enabledVersionRules := 0
 	for _, vr := range sub.VersionRules {
 		if vr.IsEnabled() {
@@ -2604,6 +2632,10 @@ func collectUpgradeReplaceOldTargets(
 		}
 		oldRel, err := domain.NewMediaRelPath(oldRelRaw)
 		if err != nil || strings.EqualFold(oldRel.String(), relPath.String()) {
+			return nil
+		}
+		oldVariant := detectPathVariantBase(variantMatcher, oldRel.String())
+		if !strings.EqualFold(oldVariant, curVariant) {
 			return nil
 		}
 		if destIsCloud {
@@ -2716,6 +2748,12 @@ func collectUpgradeReplaceOldTargets(
 	seen := make(map[string]bool, len(histRows))
 	out := make([]chain.ReplacedTargetSnapshot, 0, len(histRows))
 	for _, h := range histRows {
+		// 严格按 ContentVariant 隔离：优先校验 dest/cloud_path basename，未命中再回退 src basename，
+		// 绝不允许正片与 Pure/Plus/Special 等衍生变体互相删旧。
+		oldVariant := detectHistoryRowVariant(variantMatcher, firstNonEmptyWiring(h.CloudPath, h.Dest), h.Src)
+		if !strings.EqualFold(oldVariant, curVariant) {
+			continue
+		}
 		oldIsCloud := isCloudStorageLabel(h.DestStorage) || strings.TrimSpace(h.CloudPath) != ""
 		if oldIsCloud != destIsCloud {
 			continue
@@ -3299,6 +3337,11 @@ func enrichParsedFromTorrentName(dst, src *domain.ParsedMedia, isSimOrBare, isSi
 			dst.EndEpisode = &e2
 		}
 	}
+	if (isSingleFile || isSimOrBare) &&
+		(dst.ContentVariant == "" || dst.ContentVariant == domain.VariantMain) &&
+		src.ContentVariant != "" && src.ContentVariant != domain.VariantMain {
+		dst.ContentVariant = src.ContentVariant
+	}
 	if dst.ResourcePix == "" {
 		dst.ResourcePix = src.ResourcePix
 	}
@@ -3764,4 +3807,74 @@ func appendUniqueIntVal(slice []int, v int) []int {
 		}
 	}
 	return append(slice, v)
+}
+
+func normalizeTransferVariant(v domain.ContentVariant) string {
+	s := strings.TrimSpace(string(v))
+	if s == "" || strings.EqualFold(s, string(domain.VariantMain)) || strings.EqualFold(s, "Main") {
+		return ""
+	}
+	return s
+}
+
+func loadContentVariantRulesFromDB(ctx context.Context, database *db.DB) []string {
+	if database == nil {
+		return nil
+	}
+	raw, ok, err := database.GetConfig(ctx, "ContentVariantRules")
+	if err != nil || !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, it := range v {
+			if s, ok := it.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func loadContentVariantMatcherFromDB(ctx context.Context, database *db.DB) *metainfo.ContentVariantMatcher {
+	return metainfo.GetContentVariantMatcher(loadContentVariantRulesFromDB(ctx, database))
+}
+
+func detectPathVariantBase(matcher *metainfo.ContentVariantMatcher, rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	base := trimmed
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return ""
+	}
+	if matcher == nil {
+		matcher = metainfo.GetContentVariantMatcher(nil)
+	}
+	return normalizeTransferVariant(matcher.Match(base))
+}
+
+func detectHistoryRowVariant(matcher *metainfo.ContentVariantMatcher, destOrCloudPath, srcPath string) string {
+	if v := detectPathVariantBase(matcher, destOrCloudPath); v != "" {
+		return v
+	}
+	return detectPathVariantBase(matcher, srcPath)
 }

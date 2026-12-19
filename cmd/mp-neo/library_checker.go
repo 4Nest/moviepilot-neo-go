@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -11,7 +12,72 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 )
+
+var (
+	variantRulesSyncMu  sync.Mutex
+	lastVariantRulesKey string
+	reEpisodeTailAnchor = regexp.MustCompile(`(?i)(?:^|[\s.\-_\[【(（])S\d{1,4}[\s._\-]?EP?\d{1,4}(?:[\s._\-]*E?\d{1,4})*`)
+)
+
+// detectEpisodeTailVariant 仅截取文件名中 SxxExx 锚点及其后尾段再交给 ContentVariantMatcher 判定，
+// 找不到季集锚点直接返回空串，彻底避免剧名自带「纯享/加更/Pure」等词汇误伤正片查重；
+// 保留 SxxExx 锚点前缀以确保 P1b/P1c/P2 位置敏感规则（如 [自定义Label]）正常生效。
+func detectEpisodeTailVariant(matcher *metainfo.ContentVariantMatcher, rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	base := trimmed
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return ""
+	}
+	stem := base
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		switch strings.ToLower(base[dot:]) {
+		case ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv", ".flv", ".webm", ".strm", ".iso", ".rmvb":
+			stem = base[:dot]
+		}
+	}
+	seLoc := reEpisodeTailAnchor.FindStringIndex(stem)
+	if seLoc == nil || seLoc[1] >= len(stem) {
+		return ""
+	}
+	if nextCh := stem[seLoc[1]]; nextCh >= '0' && nextCh <= '9' {
+		return ""
+	}
+	scoped := strings.TrimLeft(stem[seLoc[0]:], " .-_[]()【】（）")
+	if scoped == "" {
+		return ""
+	}
+	if matcher == nil {
+		matcher = metainfo.GetContentVariantMatcher(nil)
+	}
+	return normalizeTransferVariant(matcher.Match(scoped))
+}
+
+func syncMediaServerVariantPathMatcher(ctx context.Context, database *db.DB) {
+	rules := loadContentVariantRulesFromDB(ctx, database)
+	normKey := strings.Join(rules, "\n")
+	if normKey == "" {
+		normKey = "\x00__default__"
+	}
+	variantRulesSyncMu.Lock()
+	defer variantRulesSyncMu.Unlock()
+	if normKey == lastVariantRulesKey {
+		return
+	}
+	matcher := metainfo.GetContentVariantMatcher(rules)
+	mediaserver.SetEpisodeVariantPathMatcher(func(filePath string) bool {
+		return detectEpisodeTailVariant(matcher, filePath) != ""
+	})
+	lastVariantRulesKey = normKey
+}
 
 const (
 	defaultLivePresenceCacheTTL = 90 * time.Second
@@ -226,6 +292,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	if c == nil || sub == nil {
 		return out, nil
 	}
+	syncMediaServerVariantPathMatcher(ctx, c.database)
 
 	// 1. 优先实时查询已启用的媒体服务器（Emby/Jellyfin），精准反映最新入库与删片结果；
 	//    若调用方刚刚全量同步完 mediaserveritem（如 JobSubscribeTMDB），则直接命中本地新鲜快照省去 N 次实时 HTTP。
@@ -437,6 +504,7 @@ func doSyncAllMediaServersToDB(
 	}
 	msFullSyncMu.Lock()
 	defer msFullSyncMu.Unlock()
+	syncMediaServerVariantPathMatcher(ctx, database)
 
 	clients := msMgr.ListClients()
 	totalSynced := 0

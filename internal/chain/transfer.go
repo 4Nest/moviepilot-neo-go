@@ -3595,15 +3595,20 @@ func (c *TransferChain) publishFailure(ctx context.Context, task TransferTask, t
 	if c.deps.Events == nil {
 		return
 	}
+	var variant domain.ContentVariant
+	if task.Parsed != nil && task.Parsed.ContentVariant != "" && task.Parsed.ContentVariant != domain.VariantMain {
+		variant = task.Parsed.ContentVariant
+	}
 	payload := TransferFailedEventPayload{
-		TransferID:   transferID,
-		SubscribeID:  task.SubscribeID,
-		Season:       task.Season,
-		Episodes:     append([]int(nil), task.Episodes...),
-		VersionID:    task.VersionID,
-		DownloadHash: strings.ToLower(strings.TrimSpace(task.DownloadHash)),
-		SrcPath:      task.SrcPath,
-		Reason:       reason,
+		TransferID:     transferID,
+		SubscribeID:    task.SubscribeID,
+		Season:         task.Season,
+		Episodes:       append([]int(nil), task.Episodes...),
+		VersionID:      task.VersionID,
+		ContentVariant: variant,
+		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
+		SrcPath:        task.SrcPath,
+		Reason:         reason,
 	}
 	if task.Media != nil {
 		payload.TMDBID = task.Media.TMDBID

@@ -2658,15 +2658,18 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 		return
 	}
 	sub.CompletedEpisodes = nil
+	sub.CompletedVariants = nil
 	sub.ExistingRelPaths = nil
 	sub.EpisodePriority = nil
 	sub.VersionProgress = nil
 	sub.CurrentPriority = 0
 	if sub.Note != nil {
 		delete(sub.Note, "completed_episodes")
+		delete(sub.Note, "completed_variants")
 		delete(sub.Note, "existing_rel_paths")
 		delete(sub.Note, "missing_episodes")
 		delete(sub.Note, "rss_unlocked_episodes")
+		delete(sub.Note, "main_completed_at")
 	}
 	sub.MissingEpisodes = rebuildSubscribeMissingMap(sub, nil)
 	if sub.TotalEpisode > 0 {

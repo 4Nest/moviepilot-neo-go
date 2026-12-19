@@ -150,11 +150,92 @@ func (d *DB) QueryMediaServerSeriesSeasons(ctx context.Context, serverName strin
 }
 
 var (
-	reTransferSeasonNum  = regexp.MustCompile(`(?i)S(\d{1,3})`)
-	reTransferEpisodeNum = regexp.MustCompile(`(?i)E(\d{1,4})(?:\s*-\s*E?(\d{1,4}))?`)
+	reTransferSeasonNum         = regexp.MustCompile(`(?i)S(\d{1,3})`)
+	reTransferEpisodeNum        = regexp.MustCompile(`(?i)E(\d{1,4})(?:\s*-\s*E?(\d{1,4}))?`)
+	reTransferSEAnchor          = regexp.MustCompile(`(?i)(?:^|[\s.\-_\[【(（])S\d{1,4}[\s._\-]?EP?\d{1,4}(?:[\s._\-]*E?\d{1,4})*`)
+	reTransferAtSubGroup        = regexp.MustCompile(`(?:[^\s.\-\[\]()【】（）/\\@]+@)+[^\s.\-\[\]()【】（）/\\@]+`)
+	reTransferBracketTag        = regexp.MustCompile(`\[([^\[\]/\\]{1,32})\]`)
+	reTransferENHighConfVariant = regexp.MustCompile(`(?i)(?:^|[\s.\-_\[【(（])(?:Extra[\s._\-]+Version|Plus[\s._\-]+Version|Pure[\s._\-]+Version|Advanced[\s._\-]+Bonus[\s._\-]+Scene|Viewing[\s._\-]+Room|Backstage[\s._\-]+Tour|First[\s._\-]+Look|Side[\s._\-]+Story|Behind[\s._\-]+the[\s._\-]+Scenes|Making[\s._\-]+Of|Bonus[\s._\-]+Disc|Warm[\s._\-]?Up|Immersive|Gathering|Preview|Benefit|Bonus|Extra|Uncut|Plus|Pure|Vlog|Backstage|Fancam|Special|Pilot|Egg|Eggs|Compilation|Highlights|Highlight|Planning|Essence|Opening|Peek|Podcast|Documentary|Handpick|VIP|SVIP)\d{0,2}(?:$|[\s.\-_\]】)）])`)
+	reTransferPlusFalsePre      = regexp.MustCompile(`(?i)(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX|Presents|Peacock|Bet|Starz|Canal|Crunchyroll|YouTube|Google|Prime|Dolby)$`)
+	reTransferPureFalsePre      = regexp.MustCompile(`(?:广告|头尾|片尾|片头|无广)$`)
+	reTransferZHVariant         = regexp.MustCompile(`(?i)(特别加更|会员\s*Plus\s*版?|加更版?|加时版?|加码|会员精选|会员版|VIP版|抢先逛|抢[鲜先]版?|超前营业|超前营夜|超前彩蛋|超前探班|超前企划|超长营业|舞台纯享版?|纯享版?|直拍|沉浸版|歌手集结|预热直播|观演区|陪看|福利篇|特别企划|重制企划|精编版?|精剪版?|精华版?|特辑|一口气|先导片|花絮|番外|未播|彩蛋|全纪实|全纪录|长播客)`)
+	transferBracketCompactSep   = regexp.MustCompile(`[\s._\-]+`)
+	transferKnownBracketVar     = map[string]struct{}{
+		"plus": {}, "plusversion": {}, "extraversion": {}, "vip": {}, "svip": {}, "member": {},
+		"preview": {}, "advancedbonusscene": {}, "coming": {}, "opening": {}, "open": {}, "peek": {},
+		"firstlook": {}, "pure": {}, "pureversion": {}, "fancam": {}, "extra": {}, "bonusdisc": {},
+		"sidestory": {}, "bonus": {}, "egg": {}, "eggs": {}, "behindthescenes": {}, "backstagetour": {},
+		"backstage": {}, "makingof": {}, "special": {}, "planning": {}, "program": {}, "binge": {},
+		"compilation": {}, "highlights": {}, "highlight": {}, "essence": {}, "immersive": {},
+		"viewingroom": {}, "watch": {}, "warmup": {}, "gathering": {}, "benefit": {}, "uncut": {},
+		"pilot": {}, "prologue": {}, "vlog": {}, "diary": {}, "podcast": {}, "documentary": {},
+		"record": {}, "moments": {}, "handpick": {}, "broadcast": {}, "tape": {}, "live": {},
+	}
 )
 
+// isTransferDerivativeVariantPath 轻量判定整理记录的 dest/src 文件名是否带有衍生变体标记（L1 零跨层依赖）。
+// 仅检查季集锚点 SxxExx 之后的尾段，防止剧名自带变体词（如 "Pure Love - S01E02"）或技术标签误伤。
+func isTransferDerivativeVariantPath(rawPath string) bool {
+	base := rawPath
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return false
+	}
+	stem := base
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		ext := strings.ToLower(base[dot:])
+		switch ext {
+		case ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv", ".flv", ".webm", ".strm", ".iso", ".rmvb":
+			stem = base[:dot]
+		}
+	}
+	seLoc := reTransferSEAnchor.FindStringIndex(stem)
+	if seLoc == nil || seLoc[1] >= len(stem) {
+		return false
+	}
+	nextCh := stem[seLoc[1]]
+	if nextCh >= '0' && nextCh <= '9' {
+		return false
+	}
+	tail := stem[seLoc[1]:]
+	if strings.ContainsRune(tail, '@') {
+		tail = reTransferAtSubGroup.ReplaceAllString(tail, " ")
+	}
+	if loc := reTransferZHVariant.FindStringIndex(tail); loc != nil {
+		if !(strings.Contains(tail[loc[0]:loc[1]], "纯享") && reTransferPureFalsePre.MatchString(tail[:loc[0]])) {
+			return true
+		}
+	}
+	for _, m := range reTransferBracketTag.FindAllStringSubmatch(tail, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		compact := strings.ToLower(transferBracketCompactSep.ReplaceAllString(strings.TrimSpace(m[1]), ""))
+		if _, ok := transferKnownBracketVar[compact]; ok {
+			return true
+		}
+	}
+	for _, loc := range reTransferENHighConfVariant.FindAllStringIndex(tail, -1) {
+		seg := strings.ToLower(tail[loc[0]:loc[1]])
+		if strings.Contains(seg, "plus") {
+			pre := tail[:loc[0]]
+			if len(pre) > 24 {
+				pre = pre[len(pre)-24:]
+			}
+			if reTransferPlusFalsePre.MatchString(strings.TrimRight(pre, " ._-")) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // QueryRecentTransferPresence 查询指定时间窗内已成功整理入库的记录（防止刚入库 Emby 尚未扫库时触发重复下载）。
+// 电视剧场景下排除 Pure/Plus/Special 等衍生变体记录，避免变体先入库时误判正片已入库。
 func (d *DB) QueryRecentTransferPresence(
 	ctx context.Context,
 	mtype domain.MediaType,
@@ -167,7 +248,7 @@ func (d *DB) QueryRecentTransferPresence(
 	}
 	sinceStr := since.Format("2006-01-02 15:04:05")
 	typeCond, typeArgs := mediaTypeSQLCondition("type", mtype)
-	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,'') FROM transferhistory
+	q := `SELECT COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(dest,''), COALESCE(src,'') FROM transferhistory
 		WHERE status = ? AND tmdbid = ? AND ` + typeCond + ` AND date >= ?`
 	queryArgs := make([]any, 0, 3+len(typeArgs))
 	queryArgs = append(queryArgs, true, tmdbID)
@@ -179,15 +260,19 @@ func (d *DB) QueryRecentTransferPresence(
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sRaw, eRaw string
-		if serr := rows.Scan(&sRaw, &eRaw); serr != nil {
+		var sRaw, eRaw, destRaw, srcRaw string
+		if serr := rows.Scan(&sRaw, &eRaw, &destRaw, &srcRaw); serr != nil {
 			continue
 		}
-		out.HasRows = true
 		if mtype == domain.MediaTypeMovie {
+			out.HasRows = true
 			out.MovieExists = true
 			continue
 		}
+		if isTransferDerivativeVariantPath(destRaw) || isTransferDerivativeVariantPath(srcRaw) {
+			continue
+		}
+		out.HasRows = true
 		season := 1
 		if sm := reTransferSeasonNum.FindStringSubmatch(sRaw); len(sm) >= 2 {
 			if v, cerr := strconv.Atoi(sm[1]); cerr == nil && v >= 0 {

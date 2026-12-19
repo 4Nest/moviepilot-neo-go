@@ -4,10 +4,19 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 )
+
+type stubVariantLibraryChecker struct {
+	presence LibraryPresence
+}
+
+func (s *stubVariantLibraryChecker) CheckLibraryPresence(_ context.Context, _ *SubscribeRecord) (LibraryPresence, error) {
+	return s.presence, nil
+}
 
 func TestSubscribeVariantDualTrackIsolation(t *testing.T) {
 	ctx := context.Background()
@@ -242,6 +251,179 @@ func TestSubscribeVariantDualTrackIsolation(t *testing.T) {
 		}
 		if r.SelectedCount != 2 || r.FoldedBySeasonPack != 1 || !r.SeasonPackUsed {
 			t.Fatalf("正片全季包应折叠正片 E01 但放行 Pure E01，实际=%+v", r)
+		}
+	})
+
+	t.Run("IncludeVariants正片集齐后宽限期内不归档且仍继续搜索衍生内容", func(t *testing.T) {
+		sb := newSubscribeSandbox(t)
+		sb.chain.deps.LibraryChecker = &stubVariantLibraryChecker{
+			presence: LibraryPresence{
+				SeasonEpisodes: map[int][]int{3: {1, 2}},
+				LiveQueried:    true,
+			},
+		}
+		subID, err := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
+			Name:                "喜人奇妙夜",
+			Type:                domain.MediaTypeTV,
+			TMDBID:              255004,
+			Season:              3,
+			TotalEpisode:        2,
+			StartEpisode:        1,
+			IncludeVariants:     true,
+			IncludeVariantTypes: []string{"Pure"},
+		}, true, false)
+		if err != nil {
+			t.Fatalf("AddSubscribe 失败: %v", err)
+		}
+
+		// 1. 正片全部入库：因开启 IncludeVariants，不得提前归档，且应落盘 main_completed_at 锚点
+		if err := sb.chain.HandleIngestEvent(ctx, TransferCompleteEventPayload{
+			SubscribeID: subID, Season: 3, Episodes: []int{1, 2},
+		}); err != nil {
+			t.Fatalf("正片入库回消失败: %v", err)
+		}
+		subAfterMain, err := sb.repo.GetSubscribe(ctx, subID)
+		if err != nil || subAfterMain == nil {
+			t.Fatalf("开启 IncludeVariants 时正片集齐不得立即归档: sub=%v err=%v", subAfterMain, err)
+		}
+		if subAfterMain.Note == nil || subAfterMain.Note["main_completed_at"] == "" {
+			t.Fatalf("应写入 main_completed_at 宽限期锚点，实际 note=%+v", subAfterMain.Note)
+		}
+
+		// 2. 宽限期内媒体库对齐不得归档
+		_, archived := sb.chain.SyncActiveSubscribesWithLibrary(ctx)
+		if archived != 0 {
+			t.Fatalf("宽限期内媒体库对齐不得归档，实际 archived=%d", archived)
+		}
+
+		// 3. 宽限期内 ExecuteSubscribeSearch 不得早停跳过，仍应选中未下载的 Pure E02（跳过已入库正片 E02）
+		mainE2 := mkCand("Amazing Night S03E02 2026 2160p TX WEB-DL-ADWeb", "main_e2_lib_done", &domain.ParsedMedia{
+			BeginSeason: ptrInt(3), BeginEpisode: ptrInt(2),
+			ResourcePix: "2160p", ResourceType: "WEB-DL", ResourceTeam: "ADWeb",
+		})
+		pureE2 := mkCand("Amazing Night S03E02 Pure 2026 2160p TX WEB-DL-ADWeb", "pure_e2_after_main", &domain.ParsedMedia{
+			BeginSeason: ptrInt(3), BeginEpisode: ptrInt(2),
+			ContentVariant: domain.VariantPure,
+			ResourcePix: "2160p", ResourceType: "WEB-DL", ResourceTeam: "ADWeb",
+		})
+		round, err := sb.chain.ExecuteSubscribeSearch(ctx, subID, "manual", []indexer.SearchResultItem{mainE2, pureE2})
+		if err != nil {
+			t.Fatalf("ExecuteSubscribeSearch 失败: %v", err)
+		}
+		if round.SkipReason != "" {
+			t.Fatalf("开启 IncludeVariants 不得早停跳过搜索，实际 SkipReason=%q", round.SkipReason)
+		}
+		if round.SelectedCount != 1 || round.CoveredExisting != 1 {
+			t.Fatalf("正片集齐后仍应推送 Pure E02 并跳过已入库正片 E02，实际=%+v", round)
+		}
+
+		// 4. 即使超过 7 天宽限期，只要仍有未过期的活跃衍生租约，也不得归档
+		sb.now = sb.now.Add(DefaultVariantGracePeriod + time.Hour)
+		sb.chain.SeedInFlightLease(InFlightEpisodeLease{
+			Key:          EpisodeLeaseKey{SubscribeID: subID, Season: 3, Episode: 2, VersionID: "default", Variant: "Pure"},
+			TMDBID:       255004,
+			DownloadHash: "hash-pure-e02-active",
+			TorrentTitle: "Amazing Night S03E02 Pure 2160p",
+			Fingerprint:  "fp-pure-e02-active",
+		})
+		_, archivedWithLease := sb.chain.SyncActiveSubscribesWithLibrary(ctx)
+		if archivedWithLease != 0 {
+			t.Fatalf("存在活跃衍生租约时不得归档，实际 archived=%d", archivedWithLease)
+		}
+
+		// 5. 衍生租约释放且已超 7 天宽限期后，应正常归档
+		sb.chain.ReleaseLeasesBySubscribeID(subID)
+		_, archivedAfterGrace := sb.chain.SyncActiveSubscribesWithLibrary(ctx)
+		if archivedAfterGrace != 1 {
+			t.Fatalf("宽限期满且无活跃衍生租约后应正常归档，实际 archived=%d", archivedAfterGrace)
+		}
+		gone, _ := sb.repo.GetSubscribe(ctx, subID)
+		if gone != nil {
+			t.Fatalf("归档后活跃表应已删除该订阅，实际=%+v", gone)
+		}
+	})
+
+	t.Run("HandleTransferFailed按Variant与DownloadHash精准拉黑不误伤同集正片", func(t *testing.T) {
+		sb := newSubscribeSandbox(t)
+		subID, err := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
+			Name:                "喜人奇妙夜",
+			Type:                domain.MediaTypeTV,
+			TMDBID:              255005,
+			Season:              3,
+			TotalEpisode:        10,
+			StartEpisode:        1,
+			IncludeVariants:     true,
+			IncludeVariantTypes: []string{"Pure"},
+		}, true, false)
+		if err != nil {
+			t.Fatalf("AddSubscribe 失败: %v", err)
+		}
+
+		// 注入同集正片与 Pure 两条在途租约
+		sb.chain.SeedInFlightLease(InFlightEpisodeLease{
+			Key:          EpisodeLeaseKey{SubscribeID: subID, Season: 3, Episode: 2, VersionID: "default", Variant: ""},
+			TMDBID:       255005,
+			DownloadHash: "hash-main-e02",
+			TorrentTitle: "Amazing Night S03E02 2160p",
+			Fingerprint:  "fp-main-e02",
+		})
+		sb.chain.SeedInFlightLease(InFlightEpisodeLease{
+			Key:          EpisodeLeaseKey{SubscribeID: subID, Season: 3, Episode: 2, VersionID: "default", Variant: "Pure"},
+			TMDBID:       255005,
+			DownloadHash: "hash-pure-e02",
+			TorrentTitle: "Amazing Night S03E02 Pure 2160p",
+			Fingerprint:  "fp-pure-e02",
+		})
+
+		// 场景 A：无 dlHash 时，Pure 失败仅应拉黑 fp-pure-e02，绝不拉黑 fp-main-e02
+		if err := sb.chain.HandleTransferFailed(ctx, TransferFailedEventPayload{
+			SubscribeID:    subID,
+			Season:         3,
+			Episodes:       []int{2},
+			ContentVariant: domain.VariantPure,
+			SrcPath:        "/downloads/Amazing.Night.S03E02.Pure.mkv",
+			Reason:         "pure corrupt",
+		}); err != nil {
+			t.Fatalf("HandleTransferFailed (Pure 无 hash) 失败: %v", err)
+		}
+		if bl, _ := sb.repo.IsDownloadBlacklisted(ctx, "fp-main-e02", sb.now); bl {
+			t.Fatalf("Pure 失败不得误拉黑同集正片指纹 fp-main-e02")
+		}
+		if bl, _ := sb.repo.IsDownloadBlacklisted(ctx, "fp-pure-e02", sb.now); !bl {
+			t.Fatalf("Pure 失败应拉黑自身指纹 fp-pure-e02")
+		}
+
+		// 场景 B：有 dlHash 时，仅按 DownloadHash 匹配，绝不误拉黑同集正片指纹
+		sb.chain.SeedInFlightLease(InFlightEpisodeLease{
+			Key:          EpisodeLeaseKey{SubscribeID: subID, Season: 3, Episode: 3, VersionID: "default", Variant: ""},
+			TMDBID:       255005,
+			DownloadHash: "hash-main-e03",
+			TorrentTitle: "Amazing Night S03E03 2160p",
+			Fingerprint:  "fp-main-e03",
+		})
+		sb.chain.SeedInFlightLease(InFlightEpisodeLease{
+			Key:          EpisodeLeaseKey{SubscribeID: subID, Season: 3, Episode: 3, VersionID: "default", Variant: "Pure"},
+			TMDBID:       255005,
+			DownloadHash: "hash-pure-e03",
+			TorrentTitle: "Amazing Night S03E03 Pure 2160p",
+			Fingerprint:  "fp-pure-e03",
+		})
+		if err := sb.chain.HandleTransferFailed(ctx, TransferFailedEventPayload{
+			SubscribeID:    subID,
+			Season:         3,
+			Episodes:       []int{3},
+			DownloadHash:   "hash-pure-e03",
+			ContentVariant: domain.VariantPure,
+			SrcPath:        "/downloads/Amazing.Night.S03E03.Pure.mkv",
+			Reason:         "pure e03 corrupt",
+		}); err != nil {
+			t.Fatalf("HandleTransferFailed (Pure 带 hash) 失败: %v", err)
+		}
+		if bl, _ := sb.repo.IsDownloadBlacklisted(ctx, "fp-main-e03", sb.now); bl {
+			t.Fatalf("Pure 带 hash 失败不得误拉黑同集正片指纹 fp-main-e03")
+		}
+		if bl, _ := sb.repo.IsDownloadBlacklisted(ctx, "fp-pure-e03", sb.now); !bl {
+			t.Fatalf("Pure 带 hash 失败应拉黑自身指纹 fp-pure-e03")
 		}
 	})
 }

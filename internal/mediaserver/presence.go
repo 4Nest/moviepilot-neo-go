@@ -6,13 +6,126 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
+
+var (
+	episodeVariantMatcher atomic.Pointer[func(string) bool]
+
+	rePresenceSEAnchor     = regexp.MustCompile(`(?i)(?:^|[\s.\-_\[【(（])S\d{1,4}[\s._\-]?EP?\d{1,4}(?:[\s._\-]*E?\d{1,4})*`)
+	rePresenceAtSubGroup   = regexp.MustCompile(`(?:[^\s.\-\[\]()【】（）/\\@]+@)+[^\s.\-\[\]()【】（）/\\@]+`)
+	rePresenceBracketTag   = regexp.MustCompile(`\[([^\[\]/\\]{1,32})\]`)
+	rePresenceENHighConf   = regexp.MustCompile(`(?i)(?:^|[\s.\-_\[【(（])(?:Extra[\s._\-]+Version|Plus[\s._\-]+Version|Pure[\s._\-]+Version|Advanced[\s._\-]+Bonus[\s._\-]+Scene|Viewing[\s._\-]+Room|Backstage[\s._\-]+Tour|First[\s._\-]+Look|Side[\s._\-]+Story|Behind[\s._\-]+the[\s._\-]+Scenes|Making[\s._\-]+Of|Bonus[\s._\-]+Disc|Warm[\s._\-]?Up|Immersive|Gathering|Preview|Benefit|Bonus|Extra|Uncut|Plus|Pure|Vlog|Backstage|Fancam|Special|Pilot|Egg|Eggs|Compilation|Highlights|Highlight|Planning|Essence|Opening|Peek|Podcast|Documentary|Handpick|VIP|SVIP)\d{0,2}(?:$|[\s.\-_\]】)）])`)
+	rePresencePlusFalsePre = regexp.MustCompile(`(?i)(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX|Presents|Peacock|Bet|Starz|Canal|Crunchyroll|YouTube|Google|Prime|Dolby)$`)
+	rePresencePureFalsePre = regexp.MustCompile(`(?:广告|头尾|片尾|片头|无广)$`)
+	rePresenceZHVariant    = regexp.MustCompile(`(?i)(特别加更|会员\s*Plus\s*版?|加更版?|加时版?|加码|会员精选|会员版|VIP版|抢先逛|抢[鲜先]版?|超前营业|超前营夜|超前彩蛋|超前探班|超前企划|超长营业|舞台纯享版?|纯享版?|直拍|沉浸版|歌手集结|预热直播|观演区|陪看|福利篇|特别企划|重制企划|精编版?|精剪版?|精华版?|特辑|一口气|先导片|花絮|番外|未播|彩蛋|全纪实|全纪录|长播客)`)
+
+	presenceKnownBracketVariants = map[string]struct{}{
+		"plus": {}, "plusversion": {}, "extraversion": {}, "vip": {}, "svip": {}, "member": {},
+		"preview": {}, "advancedbonusscene": {}, "coming": {}, "opening": {}, "open": {}, "peek": {},
+		"firstlook": {}, "pure": {}, "pureversion": {}, "fancam": {}, "extra": {}, "bonusdisc": {},
+		"sidestory": {}, "bonus": {}, "egg": {}, "eggs": {}, "behindthescenes": {}, "backstagetour": {},
+		"backstage": {}, "makingof": {}, "special": {}, "planning": {}, "program": {}, "binge": {},
+		"compilation": {}, "highlights": {}, "highlight": {}, "essence": {}, "immersive": {},
+		"viewingroom": {}, "watch": {}, "warmup": {}, "gathering": {}, "benefit": {}, "uncut": {},
+		"pilot": {}, "prologue": {}, "vlog": {}, "diary": {}, "podcast": {}, "documentary": {},
+		"record": {}, "moments": {}, "handpick": {}, "broadcast": {}, "tape": {}, "live": {},
+	}
+	presenceBracketCompactSep = regexp.MustCompile(`[\s._\-]+`)
+)
+
+// SetEpisodeVariantPathMatcher 注入可选的衍生变体路径判定钩子（如 L4 装配的 metainfo.ContentVariantMatcher）。
+// 仅在判定单集路径是否属于 Pure/Plus/Special 等衍生变体时调用；传入 nil 则仅使用内置默认正则。
+func SetEpisodeVariantPathMatcher(fn func(filePath string) bool) {
+	if fn == nil {
+		episodeVariantMatcher.Store(nil)
+		return
+	}
+	episodeVariantMatcher.Store(&fn)
+}
+
+func isDerivativeVariantEpisodePath(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false
+	}
+	if fnPtr := episodeVariantMatcher.Load(); fnPtr != nil && *fnPtr != nil {
+		return (*fnPtr)(trimmed)
+	}
+	return isDefaultDerivativeVariantFile(trimmed)
+}
+
+func isDefaultDerivativeVariantFile(rawPath string) bool {
+	base := rawPath
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return false
+	}
+	stem := base
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		ext := strings.ToLower(base[dot:])
+		switch ext {
+		case ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv", ".flv", ".webm", ".strm", ".iso", ".rmvb":
+			stem = base[:dot]
+		}
+	}
+	// 仅判定季集锚点之后的尾段，彻底规避剧名自带变体词（如 "Pure Love - S01E02"）误伤
+	seLoc := rePresenceSEAnchor.FindStringIndex(stem)
+	if seLoc == nil || seLoc[1] >= len(stem) {
+		return false
+	}
+	nextCh := stem[seLoc[1]]
+	if nextCh >= '0' && nextCh <= '9' {
+		return false
+	}
+	tail := stem[seLoc[1]:]
+	if strings.ContainsRune(tail, '@') {
+		tail = rePresenceAtSubGroup.ReplaceAllString(tail, " ")
+	}
+	if rePresenceZHVariant.MatchString(tail) {
+		if loc := rePresenceZHVariant.FindStringIndex(tail); loc != nil {
+			if strings.Contains(tail[loc[0]:loc[1]], "纯享") && rePresencePureFalsePre.MatchString(tail[:loc[0]]) {
+				// 忽略 "无广告纯享" 等误触发
+			} else {
+				return true
+			}
+		}
+	}
+	for _, m := range rePresenceBracketTag.FindAllStringSubmatch(tail, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		tok := strings.TrimSpace(m[1])
+		compact := strings.ToLower(presenceBracketCompactSep.ReplaceAllString(tok, ""))
+		if _, ok := presenceKnownBracketVariants[compact]; ok {
+			return true
+		}
+	}
+	for _, loc := range rePresenceENHighConf.FindAllStringIndex(tail, -1) {
+		seg := strings.ToLower(tail[loc[0]:loc[1]])
+		if strings.Contains(seg, "plus") {
+			pre := tail[:loc[0]]
+			if len(pre) > 24 {
+				pre = pre[len(pre)-24:]
+			}
+			if rePresencePlusFalsePre.MatchString(strings.TrimRight(pre, " ._-")) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
 
 // GetSeriesSeasonEpisodes 实时查询 Emby/Jellyfin 指定剧集已入库的全部季与集号（自动跳过 Virtual 缺失占位集）。
 func (c *EmbyJellyfinClient) GetSeriesSeasonEpisodes(ctx context.Context, seriesID string) (map[int][]int, error) {
@@ -45,6 +158,9 @@ func (c *EmbyJellyfinClient) GetSeriesSeasonEpisodes(ctx context.Context, series
 
 	seasonSets := make(map[int]map[int]struct{})
 	for _, ep := range resp.Items {
+		if isDerivativeVariantEpisodePath(ep.Path) {
+			continue
+		}
 		addEpisodeToSeasonSets(seasonSets, ep.LocationType, ep.ParentIndexNumber, ep.IndexNumber, ep.IndexNumberEnd)
 	}
 	return finalizeSeasonSets(seasonSets), nil
@@ -474,6 +590,7 @@ func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parent
 				IndexNumber       *int   `json:"IndexNumber"`
 				IndexNumberEnd    *int   `json:"IndexNumberEnd"`
 				LocationType      string `json:"LocationType"`
+				Path              string `json:"Path"`
 			} `json:"Items"`
 		}
 		if _, derr := c.doJSON(ctx, http.MethodGet, "/Users/"+uid+"/Items", q, nil, &resp); derr != nil {
@@ -502,6 +619,9 @@ func (c *EmbyJellyfinClient) getLibraryEpisodesBatch(ctx context.Context, parent
 			if sets == nil {
 				sets = make(map[int]map[int]struct{})
 				seasonSetsBySeries[sid] = sets
+			}
+			if isDerivativeVariantEpisodePath(ep.Path) {
+				continue
 			}
 			addEpisodeToSeasonSets(sets, ep.LocationType, ep.ParentIndexNumber, ep.IndexNumber, ep.IndexNumberEnd)
 		}

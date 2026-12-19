@@ -297,6 +297,8 @@ export type CandidateDecisionOutcome =
 
 export interface CandidateDecisionRecord {
   candidate_id: string
+  version_id?: string
+  content_variant?: string
   title: string
   description?: string
   site_name?: string
@@ -435,6 +437,7 @@ export interface SubscribeItem {
   lack_episode?: number
   completed_episode?: number
   completed_episodes?: number[]
+  completed_variants?: Record<string, number[]>
   missing_episodes?: Record<string, number[]>
   state: string // N=新建 R=订阅中 H=完结洗版待机 S=已暂停 P=待定
   last_update?: string

@@ -610,9 +610,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if catMatcher != nil {
 		mediaChain.SetCategorizer(catMatcher.MatchMediaInfo)
 	}
+	dlProxyPool := newDownloadProxyClientPool(cfgMgr, database)
 	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).
 		WithHistoryDB(database).
 		WithRecognizer(recognizer).
+		WithHTTPClientFactory(dlProxyPool.newClient).
 		WithLogger(logMgr.Logger(domain.ScopeDownload)).
 		WithDownloadDirResolver(func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
 			if sub == nil {
@@ -2723,6 +2725,86 @@ func buildMetadataHTTPClient(ctx context.Context, cfgMgr *config.Manager, databa
 	}
 	tr.Proxy = http.ProxyFromEnvironment
 	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+// downloadProxyClientPool 按 PROXY_HOST 热更新缓存直连/代理 http.Transport，
+// 供订阅自动下载与工作流 AddDownloadAction 预拉取站点种子（含 MTorrent genDlToken 换票）复用。
+type downloadProxyClientPool struct {
+	cfgMgr          *config.Manager
+	db              *db.DB
+	mu              sync.Mutex
+	directTransport *http.Transport
+	proxyTransport  *http.Transport
+	proxyTransURL   string
+}
+
+func newDownloadProxyClientPool(cfgMgr *config.Manager, database *db.DB) *downloadProxyClientPool {
+	return &downloadProxyClientPool{
+		cfgMgr: cfgMgr,
+		db:     database,
+	}
+}
+
+func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) *http.Transport {
+	p.mu.Lock()
+	if !useProxy {
+		if p.directTransport == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.MaxIdleConnsPerHost = 16
+			p.directTransport = tr
+		}
+		tr := p.directTransport
+		p.mu.Unlock()
+		return tr
+	}
+	p.mu.Unlock()
+
+	proxyStr := strings.TrimSpace(resolveEffectiveProxyURL(ctx, p.cfgMgr, p.db))
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if proxyStr == "" {
+		if ctx.Err() == nil && p.proxyTransport != nil {
+			p.proxyTransport.CloseIdleConnections()
+			p.proxyTransport = nil
+			p.proxyTransURL = ""
+		}
+		if p.directTransport == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.MaxIdleConnsPerHost = 16
+			p.directTransport = tr
+		}
+		return p.directTransport
+	}
+	if p.proxyTransport != nil && p.proxyTransURL == proxyStr {
+		return p.proxyTransport
+	}
+	pu, err := url.Parse(proxyStr)
+	if err != nil || pu.Host == "" {
+		if p.directTransport == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.MaxIdleConnsPerHost = 16
+			p.directTransport = tr
+		}
+		return p.directTransport
+	}
+	if p.proxyTransport != nil {
+		p.proxyTransport.CloseIdleConnections()
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 16
+	tr.Proxy = http.ProxyURL(pu)
+	p.proxyTransport = tr
+	p.proxyTransURL = proxyStr
+	return tr
+}
+
+func (p *downloadProxyClientPool) newClient(ctx context.Context, useProxy bool) *http.Client {
+	return &http.Client{
+		Timeout:   25 * time.Second,
+		Transport: p.transport(ctx, useProxy),
+	}
 }
 
 func normalizeTMDBDomainBaseURL(raw, suffix string) string {

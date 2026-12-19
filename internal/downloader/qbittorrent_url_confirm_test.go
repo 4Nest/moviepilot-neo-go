@@ -323,4 +323,92 @@ func TestQBittorrentAddTorrent_URLConfirmation(t *testing.T) {
 			t.Fatalf("BUG-237：added_torrent_ids 不包含 expectedHash 时即使 pending_count>0 也必须拒绝")
 		}
 	})
+
+	t.Run("并发多新增候选且均不命中约束时不盲认首项", func(t *testing.T) {
+		const (
+			otherHashA = "6666666666666666666666666666666666666666"
+			otherHashB = "7777777777777777777777777777777777777777"
+			targetHash = "8888888888888888888888888888888888888888"
+		)
+		var (
+			infoCalls    atomic.Int32
+			spawnMatched atomic.Bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				_, _ = w.Write([]byte("Ok."))
+			case "/api/v2/torrents/add":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`))
+			case "/api/v2/torrents/info":
+				n := infoCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				var rows []map[string]any
+				if n >= 2 {
+					rows = append(rows,
+						map[string]any{"hash": otherHashA, "name": "Other.A.mkv", "save_path": "/other/a", "category": "other", "tags": "OTHER", "added_on": 1700000100},
+						map[string]any{"hash": otherHashB, "name": "Other.B.mkv", "save_path": "/other/b", "category": "other", "tags": "OTHER", "added_on": 1700000101},
+					)
+				}
+				if spawnMatched.Load() && n >= 3 {
+					rows = append(rows, map[string]any{
+						"hash": targetHash, "name": "Target.Movie.mkv", "save_path": "/downloads/movies", "category": "movies", "tags": "MOVIEPILOT", "added_on": 1700000102,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(rows)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		qb, err := NewQBittorrentClient(InstanceConfig{
+			Name: "qb-concurrent", Type: TypeQBittorrent, Host: srv.URL, Username: "admin", Password: "pwd",
+		}, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. 始终只有不匹配约束的多候选 -> 必须返回 Unconfirmed=true 而非硬认领首项
+		res, err := qb.AddTorrent(context.Background(), AddOptions{
+			URL:      "https://dl.tracker.example/public/concurrent-miss.torrent",
+			SavePath: "/downloads/movies",
+			Category: "movies",
+			Tags:     []string{"MOVIEPILOT"},
+		})
+		if err != nil {
+			t.Fatalf("AddTorrent 不应报错: %v", err)
+		}
+		if res == nil || res.Hash != "" || !res.Unconfirmed {
+			t.Fatalf("多候选无一命中约束时应返回 Unconfirmed=true 且 Hash 为空，实际=%+v", res)
+		}
+
+		// 2. 前一轮仅不匹配候选，下一轮匹配候选落地 -> 应继续轮询并精准认领目标 Hash
+		infoCalls.Store(0)
+		spawnMatched.Store(true)
+		res, err = qb.AddTorrent(context.Background(), AddOptions{
+			URL:      "https://dl.tracker.example/public/concurrent-hit.torrent",
+			SavePath: "/downloads/movies",
+			Category: "movies",
+			Tags:     []string{"MOVIEPILOT"},
+		})
+		if err != nil {
+			t.Fatalf("AddTorrent 不应报错: %v", err)
+		}
+		if res == nil || res.Hash != targetHash || res.Unconfirmed {
+			t.Fatalf("等待后匹配候选落地应返回 targetHash=%s 且 Unconfirmed=false，实际=%+v", targetHash, res)
+		}
+	})
+}
+
+func TestQBittorrentURLConfirmIntervals_DefaultDuration(t *testing.T) {
+	var total time.Duration
+	for _, d := range qbURLConfirmIntervals {
+		total += d
+	}
+	if total < 2500*time.Millisecond {
+		t.Fatalf("默认 qB 远程 URL 确认轮询总时长应 >= 2.5s，实际=%v", total)
+	}
 }

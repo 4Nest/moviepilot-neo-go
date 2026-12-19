@@ -121,6 +121,7 @@ func TestFix2K_RssSitesEmptyConfigAndSubscribeProgressAndSanitize(t *testing.T) 
 		TotalEpisode:      4,
 		StartEpisode:      1,
 		CompletedEpisodes: []int{1, 2},
+		CompletedVariants: map[string][]int{"Pure": {1, 2}},
 		LackEpisode:       2,
 		MissingEpisodes:   map[string][]int{"1": {3, 4}},
 		State:             chain.SubscribeStateRunning,
@@ -182,6 +183,14 @@ func TestFix2K_RssSitesEmptyConfigAndSubscribeProgressAndSanitize(t *testing.T) 
 	}
 	if clrResp.Data.LackEpisode != 4 || len(clrResp.Data.MissingEpisodes["1"]) != 4 {
 		t.Fatalf("clear-progress 未完整重建 MissingEpisodes: lack=%d missing=%v", clrResp.Data.LackEpisode, clrResp.Data.MissingEpisodes)
+	}
+	if len(clrResp.Data.CompletedVariants) != 0 {
+		t.Fatalf("clear-progress 未清空 CompletedVariants: %+v", clrResp.Data.CompletedVariants)
+	}
+	if afterClr, _ := subRepo.GetSubscribe(ctx, subID); afterClr != nil {
+		if len(afterClr.CompletedVariants) != 0 || afterClr.Note["completed_variants"] != nil {
+			t.Fatalf("clear-progress 后 DB 仍残留 CompletedVariants: field=%+v note=%+v", afterClr.CompletedVariants, afterClr.Note)
+		}
 	}
 
 	// 5. recompute-progress：写入已完成集 [1, 3] 但缺集滞后时，recompute 必须重建 MissingEpisodes={"1":[2,4]}

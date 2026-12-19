@@ -702,13 +702,24 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 	return out, nil
 }
 
+// rtURLConfirmIntervals 控制 rTorrent 通过远程 URL 异步添加种子后短轮询确认任务创建的间隔序列（总计约 3s，包内变量便于单测加速）。
+var rtURLConfirmIntervals = []time.Duration{
+	150 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+	800 * time.Millisecond,
+	1200 * time.Millisecond,
+}
+
 // AddTorrent 使用 load.raw_start / load.raw（.torrent 二进制）或 load.start / load.normal（磁力/URL）添加种子。
 func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddResult, error) {
+	savePath := firstNonEmpty(opts.SavePath, r.cfg.SavePath)
+	tags := NormalizeTags(opts.Tags)
 	var commands []any
-	if savePath := firstNonEmpty(opts.SavePath, r.cfg.SavePath); savePath != "" {
+	if savePath != "" {
 		commands = append(commands, fmt.Sprintf(`d.directory.set="%s"`, escapeRTorrentArg(savePath)))
 	}
-	if tags := NormalizeTags(opts.Tags); len(tags) > 0 {
+	if len(tags) > 0 {
 		commands = append(commands, fmt.Sprintf(`d.custom1.set="%s"`, escapeRTorrentArg(strings.Join(tags, ","))))
 	}
 
@@ -735,6 +746,16 @@ func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddR
 	if uri == "" {
 		return nil, &DriverError{Driver: TypeRTorrent, Message: "缺少 torrent 字节、磁力或下载 URL"}
 	}
+
+	isRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
+	var (
+		beforeHashes map[string]struct{}
+		beforeOK     bool
+	)
+	if isRemoteURLOnly && expectedHash == "" {
+		beforeHashes, beforeOK = r.snapshotTorrentHashes(ctx)
+	}
+
 	method := "load.start"
 	if opts.Paused {
 		method = "load.normal"
@@ -745,7 +766,137 @@ func (r *RTorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*AddR
 	if _, err := r.callXMLRPC(ctx, method, params...); err != nil {
 		return nil, err
 	}
+
+	if isRemoteURLOnly && expectedHash == "" {
+		if beforeOK {
+			if h, n, ok := r.confirmURLAddedTorrent(ctx, beforeHashes, savePath, tags); ok {
+				return &AddResult{Hash: h, Name: n}, nil
+			}
+		}
+		return &AddResult{Unconfirmed: true}, nil
+	}
 	return &AddResult{Hash: expectedHash}, nil
+}
+
+type rtConfirmCandidate struct {
+	hash      string
+	name      string
+	directory string
+	tags      []string
+	addedOn   int64
+}
+
+func (r *RTorrentClient) fetchConfirmCandidates(ctx context.Context) ([]rtConfirmCandidate, bool) {
+	val, err := r.callXMLRPC(
+		ctx,
+		"d.multicall2",
+		"",
+		"main",
+		"d.hash=",
+		"d.name=",
+		"d.directory=",
+		"d.custom1=",
+		"d.creation_date=",
+	)
+	if err != nil {
+		return nil, false
+	}
+	rows, ok := val.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]rtConfirmCandidate, 0, len(rows))
+	for _, rawRow := range rows {
+		cols, ok := rawRow.([]any)
+		if !ok || len(cols) < 4 {
+			continue
+		}
+		h := NormalizeHash(xmlrpcToString(cols[0]))
+		if h == "" {
+			continue
+		}
+		custom1 := xmlrpcToString(cols[3])
+		if decoded, uerr := url.QueryUnescape(custom1); uerr == nil {
+			custom1 = decoded
+		}
+		var addedOn int64
+		if len(cols) > 4 {
+			addedOn = xmlrpcToInt64(cols[4])
+		}
+		out = append(out, rtConfirmCandidate{
+			hash:      h,
+			name:      strings.TrimSpace(xmlrpcToString(cols[1])),
+			directory: strings.TrimSpace(xmlrpcToString(cols[2])),
+			tags:      NormalizeTags([]string{custom1}),
+			addedOn:   addedOn,
+		})
+	}
+	return out, true
+}
+
+func (r *RTorrentClient) snapshotTorrentHashes(ctx context.Context) (map[string]struct{}, bool) {
+	cands, ok := r.fetchConfirmCandidates(ctx)
+	if !ok {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(cands))
+	for _, c := range cands {
+		seen[c.hash] = struct{}{}
+	}
+	return seen, true
+}
+
+func (r *RTorrentClient) confirmURLAddedTorrent(ctx context.Context, before map[string]struct{}, savePath string, tags []string) (string, string, bool) {
+	wantTags := NormalizeTags(tags)
+	normSavePath := strings.TrimRight(strings.TrimSpace(savePath), "/")
+	hasConstraints := normSavePath != "" || len(wantTags) > 0
+	for _, wait := range rtURLConfirmIntervals {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return "", "", false
+			}
+		}
+		cands, ok := r.fetchConfirmCandidates(ctx)
+		if !ok {
+			continue
+		}
+		var newlyAdded []rtConfirmCandidate
+		for _, c := range cands {
+			if _, existed := before[c.hash]; !existed {
+				newlyAdded = append(newlyAdded, c)
+			}
+		}
+		if len(newlyAdded) == 0 {
+			continue
+		}
+		if len(newlyAdded) == 1 {
+			return newlyAdded[0].hash, newlyAdded[0].name, true
+		}
+		best := newlyAdded[0]
+		bestScore := 0
+		for _, cand := range newlyAdded {
+			score := 0
+			if normSavePath != "" && strings.EqualFold(strings.TrimRight(cand.directory, "/"), normSavePath) {
+				score += 2
+			}
+			if len(wantTags) > 0 && HasAllTags(cand.tags, wantTags) {
+				score += 3
+			}
+			if score > bestScore || (score == bestScore && cand.addedOn > best.addedOn) {
+				best = cand
+				bestScore = score
+			}
+		}
+		if hasConstraints && bestScore == 0 {
+			continue
+		}
+		return best.hash, best.name, true
+	}
+	return "", "", false
 }
 
 // StartTorrents 先尝试 d.open 打开（兼容 load.raw 暂停态加载的关闭种子），再调用 d.start 启动种子（对外小写 hash 自动转大写 RPC hash）。
