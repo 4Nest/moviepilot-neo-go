@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
+	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -403,5 +404,273 @@ func TestPhase3B_PluginDownloaderDeleteTorrent_ExistenceAndLeaseRelease(t *testi
 	}
 	if leases := subChain.ActiveLeasesSnapshot(); len(leases) != 0 {
 		t.Fatalf("插件删 Hybrid 种子后全部订阅租约必须释放，剩余=%+v", leases)
+	}
+}
+
+// newMockQB520StrictIndexServer 严格模拟 qBittorrent 5.2.0 行为：
+// 当 /api/v2/torrents/info 传入非空 hashes 参数时，仅按主索引 t.Hash 精确匹配（不匹配 infohash_v1 / infohash_v2）；
+// 当 hashes 为空时返回全量种子列表；控制接口对任意 hash 均返回 HTTP 200 "Ok."。
+func newMockQB520StrictIndexServer(entries []mockQBTorrentEntry) *mockQBLenientServer {
+	m := &mockQBLenientServer{
+		torrents: append([]mockQBTorrentEntry(nil), entries...),
+	}
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			rawHashes := strings.TrimSpace(r.URL.Query().Get("hashes"))
+			wantSet := make(map[string]struct{})
+			if rawHashes != "" {
+				for _, part := range strings.Split(rawHashes, "|") {
+					if nh := downloader.NormalizeHash(part); nh != "" {
+						wantSet[nh] = struct{}{}
+					}
+				}
+			}
+			m.mu.Lock()
+			var matched []mockQBTorrentEntry
+			for _, t := range m.torrents {
+				if len(wantSet) == 0 {
+					matched = append(matched, t)
+					continue
+				}
+				// 严格复现 qB 5.2.0：仅按主索引 t.Hash 过滤，不按 infohash_v1 / infohash_v2 过滤
+				if _, ok := wantSet[downloader.NormalizeHash(t.Hash)]; ok {
+					matched = append(matched, t)
+				}
+			}
+			m.mu.Unlock()
+			if matched == nil {
+				matched = []mockQBTorrentEntry{}
+			}
+			_ = json.NewEncoder(w).Encode(matched)
+		case "/api/v2/torrents/start", "/api/v2/torrents/resume":
+			_ = r.ParseForm()
+			m.mu.Lock()
+			m.startCalls = append(m.startCalls, r.FormValue("hashes"))
+			m.mu.Unlock()
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/stop", "/api/v2/torrents/pause":
+			_ = r.ParseForm()
+			m.mu.Lock()
+			m.stopCalls = append(m.stopCalls, r.FormValue("hashes"))
+			m.mu.Unlock()
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/delete":
+			_ = r.ParseForm()
+			hashes := r.FormValue("hashes")
+			m.mu.Lock()
+			m.deleteCalls = append(m.deleteCalls, hashes)
+			drop := make(map[string]bool)
+			for _, h := range strings.Split(hashes, "|") {
+				drop[downloader.NormalizeHash(h)] = true
+			}
+			kept := make([]mockQBTorrentEntry, 0, len(m.torrents))
+			for _, t := range m.torrents {
+				if !drop[downloader.NormalizeHash(t.Hash)] {
+					kept = append(kept, t)
+				}
+			}
+			m.torrents = kept
+			m.mu.Unlock()
+			_, _ = w.Write([]byte("Ok."))
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	}))
+	return m
+}
+
+func TestPhase3B_QB520HybridV1Fallback_MCPPluginHTTP(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "qb520_hybrid_v1.db")
+	boot := &config.BootstrapConfig{
+		ProjectName:              "MoviePilot",
+		Host:                     "127.0.0.1",
+		Port:                     3831,
+		ConfigDir:                filepath.Join(tmpDir, "config"),
+		LogDir:                   filepath.Join(tmpDir, "logs"),
+		DBType:                   "sqlite",
+		DBSQLitePath:             dbPath,
+		DBWALEnable:              true,
+		SecretKey:                "synthetic_qb520_secret_key",
+		ResourceSecretKey:        "synthetic_qb520_res_key",
+		APIToken:                 "synthetic-qb520-api-token",
+		Superuser:                "admin",
+		SuperuserPassword:        "Admin@2026!",
+		AccessTokenExpireMinutes: 60,
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath, WALEnable: true})
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	defer database.Close()
+
+	cfgMgr := config.NewManager(boot, database)
+	logMgr, err := logging.NewManager(logging.Config{LogDir: boot.LogDir, DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatalf("初始化日志管理器失败: %v", err)
+	}
+	defer logMgr.Close(ctx)
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatalf("初始化管理员失败: %v", err)
+	}
+
+	// 3 个 BEP-52 Hybrid 种子（主索引 hash 为 v2 截断 40 位，infohash_v1 为独立 40 位 SHA-1）
+	const (
+		mcpV1    = "1000000000000000000000000000000000000001"
+		mcpV2    = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990001"
+		mcpTrunc = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+
+		plugV1    = "2000000000000000000000000000000000000002"
+		plugV2    = "bbbb1111cccc2222dddd3333eeee4444ffff5555000066667777888899990002"
+		plugTrunc = "bbbb1111cccc2222dddd3333eeee4444ffff5555"
+
+		httpV1    = "3000000000000000000000000000000000000003"
+		httpV2    = "cccc1111dddd2222eeee3333ffff444400005555111166667777888899990003"
+		httpTrunc = "cccc1111dddd2222eeee3333ffff444400005555"
+
+		nonExistentHash = "ffffffffffffffffffffffffffffffffffffffff"
+	)
+
+	qb := newMockQB520StrictIndexServer([]mockQBTorrentEntry{
+		{Hash: mcpTrunc, InfohashV1: mcpV1, InfohashV2: mcpV2, Name: "Hybrid.MCP.2026.mkv", State: "downloading"},
+		{Hash: plugTrunc, InfohashV1: plugV1, InfohashV2: plugV2, Name: "Hybrid.Plugin.2026.mkv", State: "seeding"},
+		{Hash: httpTrunc, InfohashV1: httpV1, InfohashV2: httpV2, Name: "Hybrid.HTTP.2026.mkv", State: "downloading"},
+	})
+	defer qb.Close()
+
+	dlMgr := downloader.NewMultiManager(nil)
+	if _, err := dlMgr.Register(downloader.InstanceConfig{
+		Name:    "qb520",
+		Type:    downloader.TypeQBittorrent,
+		BaseURL: qb.srv.URL,
+		Enabled: true,
+		Default: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	subChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
+		NowFunc: func() time.Time { return time.Date(2026, 12, 20, 2, 30, 0, 0, time.UTC) },
+	})
+
+	seedHybridLeases := func(subID int64, v1, v2, trunc string) {
+		subChain.SeedInFlightLease(chain.InFlightEpisodeLease{
+			Key:          chain.EpisodeLeaseKey{SubscribeID: subID, Season: 1, Episode: 1},
+			DownloadHash: v1,
+			Downloader:   "qb520",
+			TorrentTitle: "Hybrid-v1",
+		})
+		subChain.SeedInFlightLease(chain.InFlightEpisodeLease{
+			Key:          chain.EpisodeLeaseKey{SubscribeID: subID, Season: 1, Episode: 2},
+			DownloadHash: v2,
+			Downloader:   "qb520",
+			TorrentTitle: "Hybrid-v2",
+		})
+		subChain.SeedInFlightLease(chain.InFlightEpisodeLease{
+			Key:          chain.EpisodeLeaseKey{SubscribeID: subID, Season: 1, Episode: 3},
+			DownloadHash: trunc,
+			Downloader:   "qb520",
+			TorrentTitle: "Hybrid-trunc",
+		})
+	}
+
+	deps := api.Dependencies{
+		DB:             database,
+		Config:         cfgMgr,
+		Logs:           logMgr,
+		Auth:           authSvc,
+		Downloader:     dlMgr,
+		SubscribeChain: subChain,
+	}
+	backend := api.NewMCPBackend(deps)
+	srv := api.NewServer(deps)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	token := loginTestToken(t, ts.URL, boot.Superuser, boot.SuperuserPassword)
+
+	caps := api.NewFullPluginCapabilities(api.PluginCapabilitiesDeps{
+		DB:             database,
+		Downloader:     dlMgr,
+		SubscribeChain: nil,
+	})
+	api.BindPluginSubscribeChain(caps, subChain)
+
+	// 1. MCP download_control（stop / start / delete）传入 Hybrid 40 位 infohash_v1
+	seedHybridLeases(301, mcpV1, mcpV2, mcpTrunc)
+	if ok, err := backend.Download.Control(ctx, mcpV1, "stop", ""); !ok || err != nil {
+		t.Fatalf("MCP stop Hybrid infohash_v1 失败: ok=%v err=%v", ok, err)
+	}
+	if ok, err := backend.Download.Control(ctx, mcpV1, "start", ""); !ok || err != nil {
+		t.Fatalf("MCP start Hybrid infohash_v1 失败: ok=%v err=%v", ok, err)
+	}
+	if ok, err := backend.Download.Control(ctx, mcpV1, "delete", ""); !ok || err != nil {
+		t.Fatalf("MCP delete Hybrid infohash_v1 失败: ok=%v err=%v", ok, err)
+	}
+	if got := qb.lastDelete(); got != mcpTrunc {
+		t.Fatalf("MCP delete 应下发真实主索引 %s，实际 %s", mcpTrunc, got)
+	}
+	if leases := subChain.ActiveLeasesSnapshot(); len(leases) != 0 {
+		t.Fatalf("MCP delete Hybrid infohash_v1 后应释放 v1/v2/truncated 全部租约，剩余=%+v", leases)
+	}
+
+	// 2. pluginDownloaderAdapter.DeleteTorrent 传入 Hybrid 40 位 infohash_v1
+	seedHybridLeases(302, plugV1, plugV2, plugTrunc)
+	deleted, msg, err := caps.Downloader.DeleteTorrent(ctx, pluginsdk.DeleteTorrentRequest{
+		Downloader:  "qb520",
+		Hash:        plugV1,
+		DeleteFiles: true,
+	})
+	if err != nil || !deleted || msg != "ok" {
+		t.Fatalf("插件 DeleteTorrent Hybrid infohash_v1 失败: deleted=%v msg=%q err=%v", deleted, msg, err)
+	}
+	if got := qb.lastDelete(); got != plugTrunc {
+		t.Fatalf("插件 delete 应下发真实主索引 %s，实际 %s", plugTrunc, got)
+	}
+	if leases := subChain.ActiveLeasesSnapshot(); len(leases) != 0 {
+		t.Fatalf("插件 delete Hybrid infohash_v1 后应释放 v1/v2/truncated 全部租约，剩余=%+v", leases)
+	}
+
+	// 3. HTTP /api/v1/download/{stop,start,delete}/{infohash_v1} 传入 Hybrid 40 位 infohash_v1
+	seedHybridLeases(303, httpV1, httpV2, httpTrunc)
+	respStop, bodyStop := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/download/stop/"+httpV1, token, nil)
+	if respStop.StatusCode != http.StatusOK || !strings.Contains(string(bodyStop), `"success":true`) {
+		t.Fatalf("HTTP stop Hybrid infohash_v1 失败: status=%d body=%s", respStop.StatusCode, string(bodyStop))
+	}
+	respStart, bodyStart := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/download/start/"+httpV1, token, nil)
+	if respStart.StatusCode != http.StatusOK || !strings.Contains(string(bodyStart), `"success":true`) {
+		t.Fatalf("HTTP start Hybrid infohash_v1 失败: status=%d body=%s", respStart.StatusCode, string(bodyStart))
+	}
+	respDel, bodyDel := doAuthedJSON(t, http.MethodDelete, ts.URL+"/api/v1/download/"+httpV1, token, nil)
+	if respDel.StatusCode != http.StatusOK || !strings.Contains(string(bodyDel), `"success":true`) {
+		t.Fatalf("HTTP delete Hybrid infohash_v1 失败: status=%d body=%s", respDel.StatusCode, string(bodyDel))
+	}
+	if got := qb.lastDelete(); got != httpTrunc {
+		t.Fatalf("HTTP delete 应下发真实主索引 %s，实际 %s", httpTrunc, got)
+	}
+	if leases := subChain.ActiveLeasesSnapshot(); len(leases) != 0 {
+		t.Fatalf("HTTP delete Hybrid infohash_v1 后应释放 v1/v2/truncated 全部租约，剩余=%+v", leases)
+	}
+
+	// 4. 真正不存在的 40 位 hash 在回退扫描后仍严格返回不存在 / 404，且不发任何控制请求
+	startsBefore, stopsBefore, deletesBefore := qb.counts()
+	if ok, err := backend.Download.Control(ctx, nonExistentHash, "stop", ""); ok || err == nil || !strings.Contains(err.Error(), "下载任务不存在") {
+		t.Fatalf("MCP 不存在 hash 必须返回下载任务不存在，实际 ok=%v err=%v", ok, err)
+	}
+	if del, msg, err := caps.Downloader.DeleteTorrent(ctx, pluginsdk.DeleteTorrentRequest{Downloader: "qb520", Hash: nonExistentHash}); err != nil || del || !strings.Contains(msg, "下载任务不存在") {
+		t.Fatalf("插件不存在 hash 必须返回下载任务不存在，实际 del=%v msg=%q err=%v", del, msg, err)
+	}
+	resp404, body404 := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/download/stop/"+nonExistentHash, token, nil)
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("HTTP 不存在 hash 必须返回 404，实际 status=%d body=%s", resp404.StatusCode, string(body404))
+	}
+	startsAfter, stopsAfter, deletesAfter := qb.counts()
+	if startsAfter != startsBefore || stopsAfter != stopsBefore || deletesAfter != deletesBefore {
+		t.Fatalf("不存在 hash 回退扫描后仍不得向下载器发控制请求，before=(%d,%d,%d) after=(%d,%d,%d)",
+			startsBefore, stopsBefore, deletesBefore, startsAfter, stopsAfter, deletesAfter)
 	}
 }
