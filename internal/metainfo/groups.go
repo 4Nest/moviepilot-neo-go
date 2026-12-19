@@ -349,11 +349,13 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 				clusters = append(clusters, groupCluster{hits: []spanHit{h}})
 			}
 			chosen := clusters[len(clusters)-1].hits
-			// 若以 `[组名]` 开头且末尾没有紧贴尾部 `-Group` 簇（例如 `[LoliHouse] ...` 中间片名偶含短词），优先取首簇
+			// 若以 `[组名]` 开头且末尾没有紧贴尾部 `-Group` 簇（例如 `[LoliHouse] ...` 中间片名偶含短词，
+			// 或后置方括号仅命中被配置入自定义制作组的孤立流媒体平台标记如 `[B-Intl ...]`），优先取首簇
 			if len(clusters) > 1 && (strings.HasPrefix(strings.TrimSpace(title), "[") || strings.HasPrefix(strings.TrimSpace(title), "【")) {
 				firstEnd := clusters[0].hits[len(clusters[0].hits)-1].end
-				lastStart := clusters[len(clusters)-1].hits[0].start
-				if firstEnd <= 40 && lastStart < len(title)-24 {
+				lastHits := clusters[len(clusters)-1].hits
+				lastStart := lastHits[0].start
+				if firstEnd <= 40 && (lastStart < len(title)-24 || (len(lastHits) == 1 && isStandalonePlatformHit(title, lastHits[0].start, lastHits[0].end, lastHits[0].text))) {
 					chosen = clusters[0].hits
 				}
 			}
@@ -461,6 +463,21 @@ func (m *releaseGroupMatcher) isKnownHyphenGroupOrPlatform(tok string) bool {
 	}
 	_, ok := streamingPlatformMap[low]
 	return ok
+}
+
+// isStandalonePlatformHit 判断单个命中是否为孤立流媒体平台标记（前后不紧邻 `@`/`&` 复合链），
+// 防止后置 `[B-Intl ...]` 在任意技术词长度下顶掉前缀 `[制作组]`。
+func isStandalonePlatformHit(title string, start, end int, text string) bool {
+	if _, isPlat := streamingPlatformMap[strings.ToLower(text)]; !isPlat {
+		return false
+	}
+	if start > 0 && (title[start-1] == '@' || title[start-1] == '&') {
+		return false
+	}
+	if end < len(title) && (title[end] == '@' || title[end] == '&') {
+		return false
+	}
+	return true
 }
 
 func (m *releaseGroupMatcher) canMergeHyphenAtSegment(prevSeg, curSeg, combined, beforePrevCtx string) bool {
