@@ -156,7 +156,7 @@ export function DropdownMenuItem({
   return (
     <DropdownMenuPrimitive.Item
       className={cn(
-        'flex items-center gap-2 rounded-[7px] px-2.5 py-[6px] text-[12.5px] leading-4 outline-none transition-colors cursor-pointer select-none [&>svg]:h-3.5 [&>svg]:w-3.5 [&>svg]:shrink-0',
+        'flex items-center gap-2 rounded-[7px] px-2.5 py-[6px] text-[13px] leading-4 outline-none transition-colors cursor-pointer select-none [&>svg]:h-3.5 [&>svg]:w-3.5 [&>svg]:shrink-0',
         danger
           ? 'text-[var(--status-err)] hover:bg-[var(--status-err-soft)] focus:bg-[var(--status-err-soft)]'
           : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--tile-hover-bg)] [&>svg]:text-[var(--fg-muted)] hover:[&>svg]:text-[var(--fg-primary)]',
@@ -339,7 +339,7 @@ export function DangerConfirmDialog({
           </div>
         </DialogHeader>
         {(hasImpacts || phrase) && (
-          <DialogBody className="space-y-3.5">
+          <DialogBody className="space-y-4">
             {hasImpacts && (
               <div>
                 <p className="text-xs font-medium text-[var(--fg-secondary)] mb-1.5">将会影响</p>

@@ -907,7 +907,7 @@ export default function HistoryPage() {
       <div
         data-testid={`transfer-lifeline-${item.id}`}
         onClick={e => e.stopPropagation()}
-        className="mt-1.5 pt-2 border-t border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        className="mt-1.5 pt-2 border-t border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 mp-text-ui"
       >
         <ol className="flex flex-wrap items-center gap-1.5 min-w-0" aria-label="整理状态生命线">
           {steps.map((step, idx) => (
@@ -943,7 +943,7 @@ export default function HistoryPage() {
           <Link
             to={logHref}
             onClick={e => e.stopPropagation()}
-            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors whitespace-nowrap"
+            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 mp-text-ui font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors whitespace-nowrap"
           >
             <ScrollText className="h-3 w-3" />
             查看相关日志
@@ -954,7 +954,7 @@ export default function HistoryPage() {
               e.stopPropagation()
               setReorganizeTargets([item])
             }}
-            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer whitespace-nowrap"
+            className="mp-tile mp-touch-target h-[22px] px-2 rounded-[6px] inline-flex items-center gap-1 mp-text-ui font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer whitespace-nowrap"
           >
             <RotateCcw className="h-3 w-3" />
             重新整理
@@ -1038,7 +1038,7 @@ export default function HistoryPage() {
                 {episodeMeta.full ? (
                   <span
                     title={episodeMeta.full}
-                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
+                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
                   </span>
@@ -1048,14 +1048,14 @@ export default function HistoryPage() {
               </div>
             ) : (
               <div
-                className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
+                className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
                 title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
               >
                 <span>{item.title || '未识别'}</span>
                 {episodeMeta.full && (
                   <span
                     title={episodeMeta.full}
-                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
+                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
                   </span>
@@ -1065,12 +1065,12 @@ export default function HistoryPage() {
             {(secondaryLine || qualityTag) && (
               <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
                 {secondaryLine && (
-                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium truncate max-w-[140px]">
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium truncate max-w-[140px]">
                     {secondaryLine}
                   </span>
                 )}
                 {qualityTag && (
-                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                  <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate min-w-0">
                     {qualityTag}
                   </span>
                 )}
@@ -1085,7 +1085,7 @@ export default function HistoryPage() {
             {/* 源路径行 */}
             {item.src && (
               <div className="flex items-start gap-1.5 min-w-0">
-                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.src_storage)}
                 </span>
                 <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.src)}>
@@ -1110,7 +1110,7 @@ export default function HistoryPage() {
             {item.dest && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <CornerDownRight className="h-3.5 w-3.5 text-[var(--fg-muted)]/60 shrink-0 mt-[2px]" />
-                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.dest_storage)}
                 </span>
                 <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.dest)}>
@@ -1135,7 +1135,7 @@ export default function HistoryPage() {
             {showCloudPath && item.cloud_path && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <CornerDownRight className="h-3.5 w-3.5 text-[var(--status-info)]/75 shrink-0 mt-[2px]" />
-                <span className="inline-flex shrink-0 items-center gap-1 px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--status-info-soft)] text-[var(--status-info)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1 px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--status-info-soft)] text-[var(--status-info)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   <Cloud className="h-3 w-3" />
                   云盘
                 </span>
@@ -1161,7 +1161,7 @@ export default function HistoryPage() {
             {item.strm_path && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <CornerDownRight className="h-3.5 w-3.5 text-[var(--fg-muted)]/75 shrink-0 mt-[2px]" />
-                <span className="inline-flex shrink-0 items-center gap-1 px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1 px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   <LayoutGrid className="h-3 w-3" />
                   STRM
                 </span>
@@ -1200,7 +1200,7 @@ export default function HistoryPage() {
                         search: item.trace_id ? undefined : item.title || item.src,
                       })
                     }}
-                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                    className="h-6 px-1.5 rounded-md mp-text-ui font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
                   >
                     查看失败日志
                   </button>
@@ -1210,7 +1210,7 @@ export default function HistoryPage() {
                       e.stopPropagation()
                       setReorganizeTargets([item])
                     }}
-                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                    className="h-6 px-1.5 rounded-md mp-text-ui font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
                   >
                     重新整理
                   </button>
@@ -1220,7 +1220,7 @@ export default function HistoryPage() {
                       e.stopPropagation()
                       copyText(item.errmsg || '', '错误信息')
                     }}
-                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                    className="h-6 px-1.5 rounded-md mp-text-ui font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
                   >
                     复制错误
                   </button>
@@ -1253,20 +1253,20 @@ export default function HistoryPage() {
           <div className="flex flex-col gap-[5px]">
             <div className="flex items-center gap-1.5">
               {item.status ? (
-                <span className="h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
+                <span className="h-[22px] px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
                   成功
                 </span>
               ) : (
                 <span
                   title={safeTitle(item.errmsg) ?? '整理失败'}
-                  className="h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center bg-[var(--status-err-soft)] text-[var(--status-err)] cursor-help"
+                  className="h-[22px] px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center bg-[var(--status-err-soft)] text-[var(--status-err)] cursor-help"
                 >
                   失败
                 </span>
               )}
               <span
                 className={cn(
-                  'h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1',
+                  'h-[22px] px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center gap-1',
                   isRapidTransferMode(item.mode)
                     ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
                     : isCloudUploadTransferMode(item.mode)
@@ -1431,14 +1431,14 @@ export default function HistoryPage() {
         >
           <div className="min-w-0 space-y-1">
             <div
-              className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words [overflow-wrap:anywhere]"
+              className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.42] break-words [overflow-wrap:anywhere]"
               title={safeTitle([qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中')}
             >
               <span className="mp-privacy">{qItem.title || destSplit.name || srcSplit.name || '整理中'}</span>
               {episodeMeta.full && (
                 <span
                   title={episodeMeta.full}
-                  className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
+                  className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                 >
                   {episodeMeta.short || episodeMeta.full}
                 </span>
@@ -1447,12 +1447,12 @@ export default function HistoryPage() {
             {(qItem.category || qualityTag) && (
               <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
                 {qItem.category && (
-                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium truncate max-w-[140px]">
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium truncate max-w-[140px]">
                     {qItem.category}
                   </span>
                 )}
                 {qualityTag && (
-                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                  <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate min-w-0">
                     {qualityTag}
                   </span>
                 )}
@@ -1466,7 +1466,7 @@ export default function HistoryPage() {
           <div className="flex flex-col gap-1 min-w-0 py-0.5">
             {qItem.src && (
               <div className="flex items-start gap-1.5 min-w-0">
-                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   {srcStorageLabel}
                 </span>
                 <span
@@ -1481,7 +1481,7 @@ export default function HistoryPage() {
             {qItem.dest && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <CornerDownRight className="h-3.5 w-3.5 text-[var(--fg-muted)]/60 shrink-0 mt-[2px]" />
-                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium leading-[1.4] whitespace-nowrap">
                   {destStorageLabel}
                 </span>
                 <span
@@ -1519,7 +1519,7 @@ export default function HistoryPage() {
               </div>
               {(metaSegments.length > 0 || qItem.can_force_upload) && (
                 <div className="flex items-center justify-between gap-2 min-w-0">
-                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                  <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate min-w-0">
                     {metaSegments.join(' · ')}
                   </div>
                   {qItem.can_force_upload && (
@@ -1547,7 +1547,7 @@ export default function HistoryPage() {
             <div className="flex items-center gap-1.5">
               <span
                 className={cn(
-                  'h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1',
+                  'h-[22px] px-2 rounded-[6px] mp-text-ui font-medium inline-flex items-center gap-1',
                   badge.className,
                 )}
               >
@@ -1613,7 +1613,7 @@ export default function HistoryPage() {
       {/* ==================== 桌面端：1:1 老版高密度单卡片工作台 ==================== */}
       <div className="hidden md:flex flex-col mp-card">
         {/* 顶部 54px 标准工具栏 */}
-        <div className="min-h-[54px] px-4 py-2.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-h-[54px] px-4 py-2.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
           {/* 左：搜索框（combobox + 键盘建议选择） + 独立状态分段筛选 */}
           <div className="flex flex-wrap items-center gap-2">
             <div ref={searchBoxRef} className="relative w-[240px] xl:w-[280px]">
@@ -1677,7 +1677,7 @@ export default function HistoryPage() {
                     onClick={() => applySearchValue('')}
                     title="清空搜索"
                     aria-label="清空搜索"
-                    className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                    className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -1699,7 +1699,7 @@ export default function HistoryPage() {
                     title="作品快捷建议"
                     aria-label="作品快捷建议"
                     aria-expanded={searchSuggestOpen}
-                    className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                    className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
                   >
                     <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', searchSuggestOpen && 'rotate-180')} />
                   </button>
@@ -1760,7 +1760,7 @@ export default function HistoryPage() {
               <Hourglass className="h-3.5 w-3.5" />
               整理队列
               {activeQueueItems.length > 0 && (
-                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center">
+                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold tabular-nums inline-flex items-center">
                   {activeQueueItems.length}
                 </span>
               )}
@@ -1817,7 +1817,7 @@ export default function HistoryPage() {
 
         {/* 4 列高密度表格（空态且无进行中任务时隐藏表头；进行中上传直接融入表格置顶记录行） */}
         {historyQ.isLoading && !historyQ.data && visibleActiveQueueItems.length === 0 ? (
-          <div className="p-4 space-y-2.5">
+          <div className="p-4 space-y-3">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-14 w-full rounded-lg" />
             ))}
@@ -1873,7 +1873,7 @@ export default function HistoryPage() {
                         <React.Fragment key={group.title}>
                           <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]">
                             <td colSpan={5} className="px-4 py-2">
-                              <div className="flex items-center gap-2.5">
+                              <div className="flex items-center gap-2">
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -1882,7 +1882,7 @@ export default function HistoryPage() {
                                   title={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
                                   aria-label={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
                                   aria-expanded={!collapsed}
-                                  className="h-6 w-6 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                                  className="h-6 w-6 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
                                 >
                                   {collapsed ? (
                                     <ChevronRight className="h-3.5 w-3.5" />
@@ -1901,11 +1901,11 @@ export default function HistoryPage() {
                                 >
                                   {group.title}
                                 </span>
-                                <span className="px-1.5 h-[18px] rounded-full text-[11px] font-medium tabular-nums bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] inline-flex items-center">
+                                <span className="px-1.5 h-[18px] rounded-full mp-text-ui font-medium tabular-nums bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] inline-flex items-center">
                                   {group.items.length}
                                 </span>
                                 {group.failedCount > 0 && (
-                                  <span className="px-1.5 h-[18px] rounded-full text-[11px] font-medium tabular-nums bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center">
+                                  <span className="px-1.5 h-[18px] rounded-full mp-text-ui font-medium tabular-nums bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center">
                                     {group.failedCount} 失败
                                   </span>
                                 )}
@@ -2040,7 +2040,7 @@ export default function HistoryPage() {
                 type="button"
                 onClick={() => applySearchValue('')}
                 aria-label="清空搜索"
-                className="h-10 w-10 rounded absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                className="h-10 w-10 rounded-md absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -2070,7 +2070,7 @@ export default function HistoryPage() {
             >
               <Hourglass className="h-4 w-4" />
               {activeQueueItems.length > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center leading-none">
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] mp-text-ui font-semibold tabular-nums inline-flex items-center justify-center leading-none">
                   {activeQueueItems.length}
                 </span>
               )}
@@ -2107,7 +2107,7 @@ export default function HistoryPage() {
         />
 
         {historyQ.isLoading && !historyQ.data && visibleActiveQueueItems.length === 0 ? (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {Array.from({ length: 4 }).map((_, i) => (
               <Skeleton key={i} className="h-40 w-full rounded-xl" />
             ))}
@@ -2134,7 +2134,7 @@ export default function HistoryPage() {
             />
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {visibleActiveQueueItems.map(qItem => {
               const badge = getStageBadgeMeta(qItem)
               const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
@@ -2172,23 +2172,23 @@ export default function HistoryPage() {
                   key={`m-active-${qItem.key}`}
                   className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--bg-surface))]"
                 >
-                  <div className="grid grid-cols-[1fr_auto] gap-2.5 items-start">
+                  <div className="grid grid-cols-[1fr_auto] gap-2 items-start">
                     <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
+                      <div className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
                         <span className="mp-privacy" title={safeTitle(qItem.title || destName)}>
                           {qItem.title || destName || '整理中'}
                         </span>
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
-                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
+                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
                           >
                             {episodeMeta.short || episodeMeta.full}
                           </span>
                         )}
                       </div>
                       <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                        <span className={cn('px-1.5 py-[1px] rounded text-[11px] font-medium', badge.className)}>
+                        <span className={cn('px-1.5 py-[1px] rounded-md mp-text-ui font-medium', badge.className)}>
                           {badge.label}
                         </span>
                         {isUploading && (
@@ -2197,7 +2197,7 @@ export default function HistoryPage() {
                           </span>
                         )}
                         {totalBytes > 0 && (
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                             {isUploading
                               ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
                               : formatBytes(totalBytes, 2)}
@@ -2254,7 +2254,7 @@ export default function HistoryPage() {
                       />
                     )}
                   </div>
-                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                  <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate">
                     {metricPrefix && <span>{metricPrefix}</span>}
                     {metricPrefix && destName && <span> · </span>}
                     {destName && (
@@ -2279,17 +2279,17 @@ export default function HistoryPage() {
               const itemLabel = item.title || srcName || `记录 #${item.id}`
               const mobileCheckboxId = `history-mobile-select-${item.id}`
               return (
-                <div key={item.id} className="mp-card p-3 space-y-2.5">
-                  <div className="grid grid-cols-[1fr_40px] gap-2.5 items-start">
+                <div key={item.id} className="mp-card p-3 space-y-2">
+                  <div className="grid grid-cols-[1fr_40px] gap-2 items-start">
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
                         <span className="min-w-0" title={item.title || undefined}>
                           {item.title || '未识别'}
                         </span>
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
-                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums shrink-0"
+                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums shrink-0"
                           >
                             {episodeMeta.short || episodeMeta.full}
                           </span>
@@ -2297,20 +2297,20 @@ export default function HistoryPage() {
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
                         {item.category && (
-                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium">
+                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] mp-text-ui font-medium">
                             {item.category}
                           </span>
                         )}
-                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-muted)] text-[11px] font-medium">
+                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-muted)] mp-text-ui font-medium">
                           {isTv ? '剧集' : '电影'}
                         </span>
                         {qualityTag && (
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                             {qualityTag}
                           </span>
                         )}
                         {item.year && (
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                             {item.year}
                           </span>
                         )}
@@ -2387,10 +2387,10 @@ export default function HistoryPage() {
                         setMobileExpandedPaths(prev => ({ ...prev, [item.id]: !expanded }))
                       }
                     }}
-                    className="mp-well p-2.5 space-y-1.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+                    className="mp-well p-3 space-y-1.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                   >
                     <div className="flex items-start gap-1.5 min-w-0">
-                      <span className="px-1.5 py-[1px] rounded text-[11px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] shrink-0">
+                      <span className="px-1.5 py-[1px] rounded-md mp-text-ui bg-[var(--bg-surface)] text-[var(--fg-secondary)] shrink-0">
                         {getStorageLabel(item.src_storage)}
                       </span>
                       <span
@@ -2411,7 +2411,7 @@ export default function HistoryPage() {
                           }}
                           title="复制源路径"
                           aria-label="复制源路径"
-                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                          className="h-5 w-5 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
                         </button>
@@ -2421,7 +2421,7 @@ export default function HistoryPage() {
                       <ArrowDown className="h-3 w-3" />
                     </div>
                     <div className="flex items-start gap-1.5 min-w-0">
-                      <span className="px-1.5 py-[1px] rounded text-[11px] bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] shrink-0">
+                      <span className="px-1.5 py-[1px] rounded-md mp-text-ui bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] shrink-0">
                         {getStorageLabel(item.dest_storage)}
                       </span>
                       <span
@@ -2442,7 +2442,7 @@ export default function HistoryPage() {
                           }}
                           title="复制目标路径"
                           aria-label="复制目标路径"
-                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                          className="h-5 w-5 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
                         </button>
@@ -2461,7 +2461,7 @@ export default function HistoryPage() {
                           }}
                           title="复制云盘路径"
                           aria-label="复制云盘路径"
-                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--status-info)] hover:bg-[var(--status-info-soft)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                          className="h-5 w-5 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--status-info)] hover:bg-[var(--status-info-soft)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
                         </button>
@@ -2480,7 +2480,7 @@ export default function HistoryPage() {
                           }}
                           title="复制 STRM 路径"
                           aria-label="复制 STRM 路径"
-                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                          className="h-5 w-5 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
                         </button>
@@ -2504,21 +2504,21 @@ export default function HistoryPage() {
                               search: item.trace_id ? undefined : item.title || item.src,
                             })
                           }
-                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                          className="h-7 px-2 rounded-md mp-text-ui font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
                         >
                           查看失败日志
                         </button>
                         <button
                           type="button"
                           onClick={() => setReorganizeTargets([item])}
-                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                          className="h-7 px-2 rounded-md mp-text-ui font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
                         >
                           重新整理
                         </button>
                         <button
                           type="button"
                           onClick={() => copyText(item.errmsg || '', '错误信息')}
-                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                          className="h-7 px-2 rounded-md mp-text-ui font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
                         >
                           复制错误
                         </button>
@@ -2541,7 +2541,7 @@ export default function HistoryPage() {
                         {getModeLabel(item.mode, item.dest_storage)}
                       </Badge>
                     </div>
-                    <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                    <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                       {fileSize > 0 ? `${formatBytes(fileSize, 2)} · ` : ''}
                       {timeMeta.compact}
                     </span>
@@ -2661,14 +2661,14 @@ export default function HistoryPage() {
                   </div>
                 </DialogHeader>
 
-                <DialogBody className="space-y-3.5">
+                <DialogBody className="space-y-4">
                   {/* 区块 1：受影响对象紧凑摘要 */}
                   <div className="mp-well min-w-0 overflow-hidden px-3.5 py-2.5 text-xs space-y-1.5">
                     {singleItem ? (
                       <>
                         {singleItem.src && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded-md bg-[var(--bg-surface)] mp-text-ui font-medium text-[var(--fg-muted)] shrink-0">
                               源 · {getStorageLabel(singleItem.src_storage)}
                             </span>
                             <span
@@ -2681,7 +2681,7 @@ export default function HistoryPage() {
                         )}
                         {(singleItem.dest || singleItem.cloud_path) && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded-md bg-[var(--bg-surface)] mp-text-ui font-medium text-[var(--fg-muted)] shrink-0">
                               库 · {getStorageLabel(singleItem.dest_storage)}
                             </span>
                             <span
@@ -2696,11 +2696,11 @@ export default function HistoryPage() {
                         )}
                         {singleItem.strm_path && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded-md bg-[var(--bg-surface)] mp-text-ui font-medium text-[var(--fg-muted)] shrink-0">
                               STRM
                             </span>
                             <span
-                              className="min-w-0 flex-1 font-mono text-[11px] text-[var(--fg-muted)] break-all mp-privacy"
+                              className="min-w-0 flex-1 font-mono mp-text-ui text-[var(--fg-muted)] break-all mp-privacy"
                               title={safeTitle(singleItem.strm_path)}
                             >
                               {splitPathDirAndName(singleItem.strm_path).name || singleItem.strm_path}
@@ -2729,14 +2729,14 @@ export default function HistoryPage() {
                                   {ep ? ` ${ep}` : ''}
                                 </span>
                               </div>
-                              <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
+                              <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
                                 {getModeLabel(it.mode, it.dest_storage)}
                               </span>
                             </div>
                           )
                         })}
                         {deleteTargets.length > 3 && (
-                          <div className="text-[11px] text-[var(--fg-muted)] pt-0.5 tabular-nums">
+                          <div className="mp-text-ui text-[var(--fg-muted)] pt-0.5 tabular-nums">
                             另含 {deleteTargets.length - 3} 条整理记录
                           </div>
                         )}
@@ -2748,16 +2748,16 @@ export default function HistoryPage() {
                   <div className="mp-well overflow-hidden divide-y divide-[var(--border-hairline)]">
                     {/* 固定项：历史记录 */}
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <span className="h-7 w-7 rounded-lg bg-[var(--tile-bg)] text-[var(--fg-secondary)] inline-flex items-center justify-center shrink-0">
                           <Database className="h-3.5 w-3.5" />
                         </span>
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-[var(--fg-primary)]">删除历史记录</div>
-                          <div className="text-[11px] text-[var(--fg-muted)]">仅清除整理记录，不影响磁盘与云盘文件</div>
+                          <div className="mp-text-ui text-[var(--fg-muted)]">仅清除整理记录，不影响磁盘与云盘文件</div>
                         </div>
                       </div>
-                      <span className="px-2 py-0.5 rounded-md bg-[var(--tile-bg)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
+                      <span className="px-2 py-0.5 rounded-md bg-[var(--tile-bg)] mp-text-ui font-medium text-[var(--fg-muted)] shrink-0">
                         默认
                       </span>
                     </div>
@@ -2777,7 +2777,7 @@ export default function HistoryPage() {
                         willDeleteSrc && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
                       )}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <span
                           className={cn(
                             'h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors',
@@ -2792,12 +2792,12 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除源文件</span>
                             {deleteSummary.srcCount > 0 && (
-                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                              <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">
                                 {deleteSummary.srcStorageText} · {deleteSummary.srcCount} 项
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-[var(--fg-muted)]">
+                          <div className="mp-text-ui text-[var(--fg-muted)]">
                             {deleteSummary.srcCount > 0
                               ? '移除原始文件，并联动清理下载器中已无其他文件的对应种子'
                               : '所选记录无关联源文件路径'}
@@ -2829,7 +2829,7 @@ export default function HistoryPage() {
                         willDeleteDest && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
                       )}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <span
                           className={cn(
                             'h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors',
@@ -2848,17 +2848,17 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除媒体库文件</span>
                             {deleteSummary.destCount > 0 && (
-                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                              <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">
                                 {deleteSummary.destStorageText} · {deleteSummary.destCount} 项
                               </span>
                             )}
                             {deleteSummary.cloudDestCount > 0 && (
-                              <span className="px-1.5 py-[1px] rounded text-[11px] font-medium tabular-nums bg-[var(--status-info-soft)] text-[var(--status-info)]">
+                              <span className="px-1.5 py-[1px] rounded-md mp-text-ui font-medium tabular-nums bg-[var(--status-info-soft)] text-[var(--status-info)]">
                                 含 {deleteSummary.cloudDestCount} 个云盘远端文件
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">{destDetailText}</div>
+                          <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums">{destDetailText}</div>
                         </div>
                       </div>
                       <div onClick={e => e.stopPropagation()}>
@@ -2879,7 +2879,7 @@ export default function HistoryPage() {
                         <span className="font-medium text-[var(--fg-primary)]">
                           正在删除 {deleteProgress.current} / {deleteProgress.total}
                         </span>
-                        <span className="text-[11px] text-[var(--fg-muted)]">
+                        <span className="mp-text-ui text-[var(--fg-muted)]">
                           成功 {deleteProgress.okCount}
                           {deleteProgress.failCount > 0 ? ` · 失败 ${deleteProgress.failCount}` : ''}
                         </span>
@@ -3058,7 +3058,7 @@ export default function HistoryPage() {
             <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center gap-1.5 whitespace-nowrap">
               <span>已选 {selectedArray.length} 项</span>
               {otherPageSelectedCount > 0 && (
-                <span className="text-[11px] opacity-85">含其他页 {otherPageSelectedCount} 项</span>
+                <span className="mp-text-ui opacity-85">含其他页 {otherPageSelectedCount} 项</span>
               )}
             </span>
             {mobileBatchMode && (

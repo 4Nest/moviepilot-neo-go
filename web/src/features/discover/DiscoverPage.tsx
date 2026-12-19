@@ -710,7 +710,7 @@ function FilterChip({
     >
       <span>{label}</span>
       {badge && (
-        <span className="h-[16px] px-1 rounded-[4px] bg-[var(--accent-primary)]/18 text-[var(--accent-text)] text-[11px] font-semibold leading-none inline-flex items-center">
+        <span className="h-[16px] px-1 rounded-[4px] bg-[var(--accent-primary)]/18 text-[var(--accent-text)] mp-text-ui font-semibold leading-none inline-flex items-center">
           {badge}
         </span>
       )}
@@ -732,7 +732,7 @@ function FilterRow({
   scrollOnMobile?: boolean
 }) {
   return (
-    <div className="flex items-start gap-2.5 min-h-[28px] flex-wrap sm:flex-nowrap">
+    <div className="flex items-start gap-2 min-h-[28px] flex-wrap sm:flex-nowrap">
       <span className="w-[44px] shrink-0 text-[12px] font-medium text-[var(--fg-muted)] h-[30px] inline-flex items-center">
         {label}
       </span>
@@ -797,11 +797,11 @@ function optionLabel(options: Array<{ value: string | number; label: string }>, 
 function ActiveFilterSummary({ pills }: { pills: ActiveFilterPill[] }) {
   return (
     <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center gap-1.5 flex-wrap">
-      <span className="text-[11px] font-medium text-[var(--fg-muted)] mr-0.5 shrink-0">已选</span>
+      <span className="mp-text-ui font-medium text-[var(--fg-muted)] mr-0.5 shrink-0">已选</span>
       {pills.map(p => (
         <span
           key={p.key}
-          className="h-[24px] pl-2 pr-0.5 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-medium whitespace-nowrap inline-flex items-center gap-1"
+          className="h-[24px] pl-2 pr-0.5 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-medium whitespace-nowrap inline-flex items-center gap-1"
         >
           <span>{p.label}</span>
           <button
@@ -1688,7 +1688,7 @@ export default function DiscoverPage() {
         >
           <RotateCcw className="h-3 w-3" />
           <span>重置</span>
-          <span className="h-[16px] min-w-[16px] px-1 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center">
+          <span className="h-[16px] min-w-[16px] px-1 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold tabular-nums inline-flex items-center justify-center">
             {activeFilterCount}
           </span>
         </button>
@@ -1720,7 +1720,7 @@ export default function DiscoverPage() {
   )
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-4">
       <h1 className="sr-only">探索发现</h1>
       {/* 顶栏动态 Source HeaderTab */}
       <HeaderTab heading={false} items={DISCOVER_SOURCE_TABS} value={source} onChange={handleSourceChange} />
@@ -1736,7 +1736,7 @@ export default function DiscoverPage() {
                   aria-pressed={tmdbType === 'movie'}
                   onClick={() => handleTmdbTypeChange('movie')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
                     tmdbType === 'movie'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1749,7 +1749,7 @@ export default function DiscoverPage() {
                   aria-pressed={tmdbType === 'tv'}
                   onClick={() => handleTmdbTypeChange('tv')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
                     tmdbType === 'tv'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1776,7 +1776,7 @@ export default function DiscoverPage() {
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="min-w-[180px]">
-                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">排序方式</div>
+                  <div className="px-2.5 py-1 mp-text-ui font-medium text-[var(--fg-muted)]">排序方式</div>
                   {sortFields.map(opt => (
                     <DropdownMenuItem
                       key={opt.value}
@@ -1935,7 +1935,7 @@ export default function DiscoverPage() {
                   aria-pressed={doubanType === 'movies'}
                   onClick={() => setDoubanType('movies')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
                     doubanType === 'movies'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1948,7 +1948,7 @@ export default function DiscoverPage() {
                   aria-pressed={doubanType === 'tvs'}
                   onClick={() => setDoubanType('tvs')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
                     doubanType === 'tvs'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -2020,7 +2020,7 @@ export default function DiscoverPage() {
                   aria-pressed={bangumiMode === 'index'}
                   onClick={() => setBangumiMode('index')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
                     bangumiMode === 'index'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -2033,7 +2033,7 @@ export default function DiscoverPage() {
                   aria-pressed={bangumiMode === 'calendar'}
                   onClick={() => setBangumiMode('calendar')}
                   className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs inline-flex items-center gap-1 cursor-pointer transition-all',
+                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs inline-flex items-center gap-1 cursor-pointer transition-[background-color,border-color,color]',
                     bangumiMode === 'calendar'
                       ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',

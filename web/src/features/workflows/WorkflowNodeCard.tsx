@@ -167,7 +167,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
 
       <div className="pl-3.5 pr-3 py-2.5 space-y-2">
         {/* 头部：图标徽章 + 标题 + 动作分类胶囊 + 模拟状态图标 */}
-        <div className="flex items-start gap-2.5 min-w-0">
+        <div className="flex items-start gap-2 min-w-0">
           <div
             className={cn(
               'h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 mt-0.5',
@@ -195,13 +195,13 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
             <div className="mt-1 flex items-center gap-1.5 min-w-0">
               <span
                 className={cn(
-                  'px-1.5 py-[1px] rounded text-[11px] font-medium leading-tight shrink-0',
+                  'px-1.5 py-[1px] rounded-md mp-text-ui font-medium leading-tight shrink-0',
                   catMeta.badgeClass,
                 )}
               >
                 {catMeta.shortLabel}
               </span>
-              <span className={cn('text-[11px] text-[var(--fg-muted)] truncate', !catalog && 'font-mono')}>
+              <span className={cn('mp-text-ui text-[var(--fg-muted)] truncate', !catalog && 'font-mono')}>
                 {catalog ? catalog.name : data.actionType}
               </span>
             </div>
@@ -210,7 +210,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
 
         {/* 中部：实时核心参数摘要预览 */}
         {isNote ? (
-          <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 text-[11px] text-[var(--fg-secondary)] leading-4 line-clamp-2">
+          <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 mp-text-ui text-[var(--fg-secondary)] leading-4 line-clamp-2">
             {summary.noteText || <span className="text-[var(--fg-muted)] italic">点击填写流程备注说明…</span>}
           </div>
         ) : summary.chips.length > 0 ? (
@@ -219,7 +219,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
               <span
                 key={`${chip.label}-${idx}`}
                 className={cn(
-                  'max-w-full px-1.5 py-[2px] rounded-md text-[11px] leading-4 truncate font-medium',
+                  'max-w-full px-1.5 py-[2px] rounded-md mp-text-ui leading-4 truncate font-medium',
                   chipToneClass(chip.tone),
                 )}
                 title={chip.label}
@@ -229,14 +229,14 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
             ))}
           </div>
         ) : (
-          <div className="rounded-md bg-[var(--surface-recessed)] px-2 py-1 text-[11px] text-[var(--fg-muted)]">
+          <div className="rounded-md bg-[var(--surface-recessed)] px-2 py-1 mp-text-ui text-[var(--fg-muted)]">
             使用默认配置 · 点击编辑参数
           </div>
         )}
 
         {/* 底部运行策略微标（仅在启用非默认策略时展示，保持极简低噪） */}
         {hasNonDefaultPolicy && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)]">
+          <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--mp-hairline)] mp-text-ui text-[var(--fg-muted)]">
             {policy.fail_policy === 'continue' && (
               <span className="inline-flex items-center gap-0.5 text-[var(--status-warn)]">
                 <ShieldCheck className="h-3 w-3" />
@@ -262,7 +262,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
         {data.simMessage && (
           <div
             className={cn(
-              'rounded-lg px-2 py-1.5 text-[11px] leading-4 line-clamp-2',
+              'rounded-lg px-2 py-1.5 mp-text-ui leading-4 line-clamp-2',
               data.simState === 'success'
                 ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                 : data.simState === 'failed'
@@ -325,18 +325,18 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
   return (
     <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--mp-hairline)] flex flex-col min-h-0 overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-[var(--z-drawer)] max-lg:[box-shadow:var(--overlay-shadow)]">
       {/* 面板顶栏 + 搜索框 */}
-      <div className="p-2.5 border-b border-[var(--mp-hairline)] space-y-2 shrink-0">
+      <div className="p-3 border-b border-[var(--mp-hairline)] space-y-2 shrink-0">
         <div className="flex items-center justify-between px-0.5">
           <span className="text-xs font-semibold text-[var(--fg-primary)] tracking-tight">节点库</span>
           <div className="flex items-center gap-1.5">
-            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">{WORKFLOW_ACTION_CATALOG.length}</span>
+            <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">{WORKFLOW_ACTION_CATALOG.length}</span>
             {onClose && (
               <button
                 type="button"
                 onClick={onClose}
                 title="收起节点库"
                 aria-label="收起节点库"
-                className="mp-touch-target h-10 w-10 sm:h-5 sm:w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                className="mp-touch-target h-10 w-10 sm:h-5 sm:w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -358,7 +358,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
               onClick={() => setQuery('')}
               title="清空节点搜索"
               aria-label="清空节点搜索"
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 h-10 w-10 sm:h-4 sm:w-4 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 h-10 w-10 sm:h-4 sm:w-4 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
             >
               <X className="h-3 w-3" />
             </button>
@@ -367,18 +367,18 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
       </div>
 
       {/* 分类节点列表 */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-3.5">
+      <div className="flex-1 overflow-y-auto p-2 space-y-4">
         {grouped.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--fg-muted)]">未找到匹配节点</div>
         ) : (
           grouped.map(group => (
             <div key={group.category} className="space-y-1">
               <div className="px-1.5 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">
+                <span className="inline-flex items-center gap-1.5 mp-text-ui font-semibold text-[var(--fg-muted)]">
                   <span className={cn('h-1.5 w-1.5 rounded-full', group.meta.dotClass)} />
                   {group.meta.label}
                 </span>
-                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">{group.items.length}</span>
+                <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">{group.items.length}</span>
               </div>
 
               <div className="space-y-1">
@@ -416,7 +416,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
       </div>
 
       {/* 底部极简提示 */}
-      <div className="px-3 py-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)] shrink-0">
+      <div className="px-3 py-2 border-t border-[var(--mp-hairline)] mp-text-ui text-[var(--fg-muted)] shrink-0">
         点击或拖拽添加 · ⌘S 保存
       </div>
     </aside>

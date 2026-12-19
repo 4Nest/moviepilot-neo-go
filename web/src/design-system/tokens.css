@@ -1159,15 +1159,25 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   transition-delay: 0ms;
 }
 
-/* 最小字号工具类：功能标签 ≥11px、正文 ≥12px */
-.mp-text-ui {
-  font-size: max(11px, var(--text-ui-min));
-  line-height: 1.35;
-}
+@layer components {
+  /* 7 档语义字阶核心工具类：Hero 24px/32px、微标 11px/16px font-medium、正文 13px/20px */
+  .mp-type-hero {
+    font-size: 1.5rem;
+    line-height: 2rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
 
-.mp-text-body {
-  font-size: max(12px, var(--text-body-min));
-  line-height: 1.5;
+  .mp-text-ui {
+    font-size: max(11px, var(--text-ui-min));
+    line-height: 16px;
+    font-weight: 500;
+  }
+
+  .mp-text-body {
+    font-size: max(13px, var(--text-body-min));
+    line-height: 20px;
+  }
 }
 
 /* 粗糙指针（触控屏）下将小尺寸图标按钮点击热区外扩到 ≥44px，视觉尺寸不变。

@@ -59,7 +59,7 @@ export function NotFoundPage() {
   return (
     <div className="py-12 px-4 flex items-center justify-center mp-anim-page-in">
       <div className="w-full max-w-[560px] mp-card p-6 space-y-4">
-        <div className="flex items-start gap-3.5">
+        <div className="flex items-start gap-3">
           <span className="h-10 w-10 rounded-[10px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
             <Compass className="h-5 w-5" aria-hidden="true" />
           </span>

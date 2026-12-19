@@ -1168,7 +1168,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     const mobileBestBadge = screen.getByTitle('整季洗版已开启')
     expect(mobileBestBadge).toHaveTextContent('整季洗版')
     expect(mobileBestBadge.className).toContain('pointer-events-auto')
-    expect(mobileBestBadge.className).toContain('text-[11px]')
+    expect(mobileBestBadge.className).toContain('mp-text-ui')
     const mobileCountdownEl = screen.getByText('今日播出')
     expect(mobileCountdownEl.className).toContain('truncate')
     expect(mobileCountdownEl.closest('[title]')?.className).toContain('pointer-events-auto')

@@ -161,7 +161,7 @@ export function SegmentedControl<T extends string = string>({
   options: Array<SegmentedOption<T>>
   value: T
   onValueChange: (val: T) => void
-  size?: 'sm' | 'md'
+  size?: 'xs' | 'sm' | 'md'
   fullWidth?: boolean
   roleMode?: 'radio' | 'tab'
   className?: string
@@ -245,7 +245,7 @@ export function SegmentedControl<T extends string = string>({
       className={cn(
         'mp-tab-groove relative items-center gap-0.5 max-w-full overflow-x-auto mp-no-scrollbar',
         fullWidth ? 'grid' : 'inline-flex',
-        size === 'sm' ? 'p-[2px]' : 'p-[3px]',
+        size === 'xs' || size === 'sm' ? 'p-[2px]' : 'p-[3px]',
         className,
       )}
       style={fullWidth ? { gridTemplateColumns: `repeat(${Math.max(1, options.length)}, minmax(0, 1fr))` } : undefined}
@@ -281,7 +281,11 @@ export function SegmentedControl<T extends string = string>({
             onClick={() => onValueChange(opt.value)}
             className={cn(
               'relative z-[1] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-[6px] border transition-colors duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
-              size === 'sm' ? 'h-[26px] px-2.5 text-[12px]' : 'h-[30px] px-3 text-[13px]',
+              size === 'xs'
+                ? 'h-5 px-2 gap-1 mp-text-ui'
+                : size === 'sm'
+                  ? 'h-[26px] px-2.5 text-xs'
+                  : 'h-[30px] px-3 text-[13px]',
               active
                 ? hasFloatingIndicator
                   ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'

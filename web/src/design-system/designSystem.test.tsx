@@ -230,8 +230,12 @@ describe('tokens.css 对比度与热区底线', () => {
     expect(css).toContain('--status-err-solid: #DC2626')
     expect(css).toContain('--status-ok: #147437')
     expect(css).toContain('--status-warn: #A14A08')
+    expect(css).toContain('.mp-type-hero')
     expect(css).toContain('.mp-text-ui')
     expect(css).toContain('.mp-text-body')
+    expect(css).toContain('line-height: 16px')
+    expect(css).toContain('font-size: max(13px, var(--text-body-min))')
+    expect(css).toContain('line-height: 20px')
     expect(css).toContain('@media (pointer: coarse)')
     expect(css).toContain('min-width: 40px')
     // --font-mono 必须在通用 monospace 之前配置中文黑体回退，防止 Windows 落回宋体 SimSun
@@ -450,5 +454,83 @@ describe('Button loading 图标替换防挤压', () => {
     rerender(<SearchInput value="沙丘" onValueChange={() => {}} placeholder="搜索片名" shortcutHint="/" />)
     expect(container.querySelector('kbd')).toBeNull()
     expect(screen.getByRole('button', { name: '清空搜索' })).toBeInTheDocument()
+  })
+})
+
+describe('Batch UI 4：Type Scale、4px 栅格、圆角、显式过渡与原语统一门禁', () => {
+  it('全站非测试源码零破下限/非标字号、零裸 text-[11px]、零 transition-all、零非 4px 间距且 DashboardWidgets 统一使用 SegmentedControl', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const srcRoot = path.resolve(__dirname, '..')
+
+    const files: string[] = []
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(full)
+        } else if (/\.(ts|tsx|css)$/.test(entry.name) && !/\.(test|spec)\./.test(entry.name)) {
+          files.push(full)
+        }
+      }
+    }
+    walk(srcRoot)
+
+    const forbiddenTextRe = /\btext-\[(10\.5|11|11\.5|12\.5|13\.5|15|17|18|19|21|22|23|26|27|32)px\]/
+    const non4GridRe = /\b(gap-2\.5|gap-3\.5|space-y-2\.5|space-y-3\.5|p-2\.5|p-3\.5)\b/
+
+    const textHits: string[] = []
+    const transitionAllHits: string[] = []
+    const non4GridHits: string[] = []
+    const shadowXsHits: string[] = []
+
+    for (const file of files) {
+      const content = fs.readFileSync(file, 'utf8')
+      const rel = path.relative(srcRoot, file)
+      if (forbiddenTextRe.test(content)) textHits.push(rel)
+      if (content.includes('transition-all')) transitionAllHits.push(rel)
+      if (non4GridRe.test(content)) non4GridHits.push(rel)
+      if (content.includes('shadow-xs')) shadowXsHits.push(rel)
+    }
+
+    expect(textHits).toEqual([])
+    expect(transitionAllHits).toEqual([])
+    expect(non4GridHits).toEqual([])
+    expect(shadowXsHits).toEqual([])
+
+    const widgetsSrc = fs.readFileSync(path.resolve(srcRoot, 'features/dashboard/DashboardWidgets.tsx'), 'utf8')
+    expect(widgetsSrc).toContain('<SegmentedControl')
+    expect(widgetsSrc).not.toContain('text-[10.5px]')
+    expect(widgetsSrc).not.toContain('shadow-xs')
+  })
+
+  it('SectionHeader 使用 14px (text-sm)，Surface sm 使用 16px (p-4)，SegmentedControl xs 支持 tab 模式', async () => {
+    const { SectionHeader, Surface } = await import('./components/Primitives')
+    const { SegmentedControl } = await import('./components/Controls')
+    const onChange = vi.fn()
+    const { container } = render(
+      <Surface padding="sm" data-testid="compact-surface">
+        <SectionHeader title="网络诊断" />
+        <SegmentedControl
+          size="xs"
+          roleMode="tab"
+          ariaLabel="切换网盘"
+          value="u115"
+          onValueChange={onChange}
+          options={[
+            { value: 'u115', label: '115' },
+            { value: 'u139', label: '移动' },
+          ]}
+        />
+      </Surface>,
+    )
+
+    expect(screen.getByTestId('compact-surface').className).toContain('p-4')
+    expect(screen.getByRole('heading', { level: 2, name: '网络诊断' }).className).toContain('text-sm')
+    const tab139 = screen.getByRole('tab', { name: '移动' })
+    expect(tab139.className).toContain('mp-text-ui')
+    fireEvent.click(tab139)
+    expect(onChange).toHaveBeenCalledWith('u139')
+    expect(container.querySelector('.shadow-xs')).toBeNull()
   })
 })
