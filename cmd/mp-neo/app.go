@@ -207,6 +207,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Store:     database,
 		Events:    bus,
 		SecretKey: boot.SecretKey,
+		Logger:    sysLog,
 		SiteCookieLookup: func(lookupCtx context.Context, dom string) (string, string) {
 			rows, lerr := database.ListSites(lookupCtx)
 			if lerr != nil {
@@ -590,6 +591,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	transferStore := chain.NewDBTransferHistoryStore(database)
 
 	siteChain := chain.NewSiteChain(siteReg, siteAuthMgr, siteSentinel, userDataEng, siteRepo)
+	// siteAuthMgr 已在初始化时绑定 ScopeSystem，SiteChain.SetLogger 不会覆盖认证日志归属
 	siteChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	siteChain.SetSpiders(spiderReg)
 	siteChain.SetEventPublisher(bus)
@@ -1422,7 +1424,15 @@ func registerBuiltinSchedulerJobs(
 				return nil
 			}
 			beforeLevel := siteChain.AuthStatus().AuthLevel
-			res, err := siteChain.ReverifyAuth(ctx)
+			opts := indexer.ReverifyOptions{Force: false}
+			if userAuthInterval, custom := resolveUserAuthReverifyInterval(ctx, cfgMgr, database); custom && userAuthInterval < indexer.DefaultReverifyMinAge {
+				minAge := userAuthInterval - time.Minute
+				if minAge < 30*time.Minute {
+					minAge = 30 * time.Minute
+				}
+				opts.MinAge = minAge
+			}
+			res, err := siteChain.ReverifyAuthWithOptions(ctx, opts)
 			if err != nil {
 				return err
 			}
@@ -1927,6 +1937,15 @@ func registerBuiltinSchedulerJobs(
 			overrides[scheduler.JobSiteMessageCheck] = scheduler.BuiltinOverride{Trigger: trig}
 		}
 	}
+	if authInterval, configured := resolveUserAuthReverifyInterval(context.Background(), cfgMgr, database); configured {
+		initDelay := 6 * time.Hour
+		if initDelay > authInterval {
+			initDelay = authInterval
+		}
+		if trig, err := scheduler.NewIntervalTrigger(authInterval, initDelay); err == nil {
+			overrides[scheduler.JobUserAuth] = scheduler.BuiltinOverride{Trigger: trig}
+		}
+	}
 	_ = sched.RegisterBuiltins(handlers, overrides)
 	if msTrig, err := scheduler.NewIntervalTrigger(30*time.Minute, 0); err == nil {
 		_ = sched.Register(scheduler.JobConfig{
@@ -1956,6 +1975,43 @@ func registerBuiltinSchedulerJobs(
 			},
 		})
 	}
+}
+
+// resolveUserAuthReverifyInterval 解析 USER_AUTH_REVERIFY_INTERVAL（正数 time.Duration，如 12h / 24h），
+// 并强制应用 >= 1h 安全下限防止误配置高频请求认证站点。
+func resolveUserAuthReverifyInterval(ctx context.Context, cfgMgr *config.Manager, database *db.DB) (time.Duration, bool) {
+	const (
+		envKey      = "USER_AUTH_REVERIFY_INTERVAL"
+		minInterval = time.Hour
+	)
+	var raw string
+	if database != nil {
+		for _, k := range []string{config.EnvConfigKeyPrefix + envKey, envKey} {
+			if val, ok, err := database.GetConfig(ctx, k); err == nil && ok && val != nil {
+				if s := strings.TrimSpace(fmt.Sprint(val)); s != "" {
+					raw = s
+					break
+				}
+			}
+		}
+	}
+	if raw == "" && cfgMgr != nil {
+		raw = strings.TrimSpace(cfgMgr.GetString(ctx, envKey, ""))
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv(envKey))
+	}
+	if raw == "" {
+		return 0, false
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, false
+	}
+	if d < minInterval {
+		d = minInterval
+	}
+	return d, true
 }
 
 // applyLogRotateSizeFromConfig 读取 LOG_MAX_FILE_SIZE（MB）并热应用到 NeoLog 管理器。

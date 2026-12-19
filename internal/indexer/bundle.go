@@ -336,6 +336,17 @@ func NewBundleRegistry(configDir string) (*BundleRegistry, error) {
 	return reg, nil
 }
 
+// NewBundleRegistryWithBundle 使用自定义 SitesBundle 构造注册表（适用于脱敏单测构造合成站点清单）。
+func NewBundleRegistryWithBundle(base *SitesBundle) *BundleRegistry {
+	if base == nil {
+		base = &SitesBundle{}
+	}
+	return &BundleRegistry{
+		base:          base,
+		resolvedCache: make(map[string]SiteDefinition, 16),
+	}
+}
+
 // NormalizeDomain 归一化 URL 或主机名为小写注册域名（去除首尾点号与 www. 前缀）。
 func NormalizeDomain(raw string) string {
 	s := strings.TrimSpace(raw)

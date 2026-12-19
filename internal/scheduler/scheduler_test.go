@@ -94,6 +94,48 @@ func TestBuiltin11CoreJobsRegistration(t *testing.T) {
 	}
 }
 
+func TestBuiltinJobUserAuthDefaultIntervalAndDelay(t *testing.T) {
+	var found *BuiltinJobSpec
+	for _, spec := range BuiltinJobSpecs() {
+		if spec.ID == JobUserAuth {
+			cp := spec
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("BuiltinJobSpecs 缺少 %s", JobUserAuth)
+	}
+	if found.DefaultInterval != 24*time.Hour {
+		t.Fatalf("JobUserAuth DefaultInterval 应为 24h，实际 %v", found.DefaultInterval)
+	}
+	if found.InitialDelay != 6*time.Hour {
+		t.Fatalf("JobUserAuth InitialDelay 应为 6h，实际 %v", found.InitialDelay)
+	}
+	if found.LogScope != domain.ScopeSystem {
+		t.Fatalf("JobUserAuth LogScope 应为 %q，实际 %q", domain.ScopeSystem, found.LogScope)
+	}
+
+	baseNow := time.Date(2026, 12, 19, 4, 0, 0, 0, time.UTC)
+	sched := New(Options{Clock: func() time.Time { return baseNow }})
+	err := sched.RegisterBuiltins(map[string]JobFunc{
+		JobUserAuth: func(context.Context, ProgressReporter) error { return nil },
+	}, nil)
+	if err != nil {
+		t.Fatalf("注册 JobUserAuth 失败: %v", err)
+	}
+	list := sched.List()
+	if len(list) != 1 || list[0].ID != JobUserAuth {
+		t.Fatalf("期望注册 1 项 JobUserAuth，实际: %+v", list)
+	}
+	if list[0].Trigger != "interval(24h0m0s)" {
+		t.Fatalf("期望触发器为 interval(24h0m0s)，实际 %q", list[0].Trigger)
+	}
+	if list[0].NextRunAt == nil || !list[0].NextRunAt.Equal(baseNow.Add(6*time.Hour)) {
+		t.Fatalf("首次触发时间应遵循 6h InitialDelay（%v），实际 %v", baseNow.Add(6*time.Hour), list[0].NextRunAt)
+	}
+}
+
 func TestSchedulerReentryLockAndSkippedHistory(t *testing.T) {
 	sched := New(Options{})
 	startedCh := make(chan struct{})
