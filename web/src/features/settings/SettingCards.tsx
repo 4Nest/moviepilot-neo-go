@@ -191,7 +191,7 @@ export function SettingSectionCard({
                 </Badge>
               )}
             </div>
-            {subtitle && <p className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
+            {subtitle && <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
           </div>
         </div>
         {actions && <div className="flex items-center gap-1.5 flex-wrap shrink-0 ml-auto">{actions}</div>}
@@ -241,7 +241,7 @@ export function SettingSwitchTile({
             </span>
           )}
         </div>
-        {description && <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4 truncate">{description}</div>}
+        {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4 truncate">{description}</div>}
       </div>
       <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
     </div>
@@ -267,7 +267,7 @@ export function AddInstanceCard({
       type="button"
       onClick={onClick}
       className={cn(
-        'group min-h-[66px] w-full rounded-[10px] border border-dashed border-[var(--border-strong)] bg-transparent px-3.5 py-3 flex items-center justify-center gap-2.5 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)] transition-all duration-150 cursor-pointer',
+        'group min-h-[66px] w-full rounded-[10px] border border-dashed border-[var(--border-strong)] bg-transparent px-3.5 py-3 flex items-center justify-center gap-2.5 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)] transition-[background-color,border-color,color] duration-150 cursor-pointer',
         className,
       )}
     >
@@ -413,7 +413,7 @@ function CardIconAction({
         onClick()
       }}
       className={cn(
-        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-[background-color,color,opacity] cursor-pointer disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
         inOverlay || alwaysVisible
           ? 'opacity-100 disabled:opacity-35'
           : 'opacity-100 disabled:opacity-35 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:disabled:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:disabled:opacity-35 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-focus-within:disabled:opacity-35 [@media(hover:hover)]:focus-visible:opacity-100',
@@ -703,7 +703,7 @@ export function StorageCard({
       footerBar={
         total > 0 ? (
           <div className="absolute inset-x-0 bottom-0 h-[3px] bg-[var(--tile-hover-bg)]">
-            <div className={cn('h-full transition-all duration-300', barTone)} style={{ width: `${pct}%` }} />
+            <div className={cn('h-full transition-[width] duration-300', barTone)} style={{ width: `${pct}%` }} />
           </div>
         ) : null
       }
@@ -1237,7 +1237,7 @@ export function DirectoryCard({
       onDrop={dragProps?.onDrop}
       onDragEnd={dragProps?.onDragEnd}
       className={cn(
-        'group transition-all duration-150 overflow-hidden',
+        'group transition-[background-color,border-color,opacity] duration-150 overflow-hidden',
         expanded
           ? 'rounded-[10px] border border-[var(--tile-selected-border)] bg-[var(--bg-surface)]'
           : 'mp-tile',

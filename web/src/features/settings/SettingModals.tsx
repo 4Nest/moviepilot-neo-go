@@ -159,7 +159,6 @@ export function DownloaderModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加下载器' : `编辑下载器 · ${initial?.name}`}</DialogTitle>
-          <DialogDescription>配置下载器连接地址、认证凭据、容器路径映射与默认策略。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -939,7 +938,6 @@ export function StorageModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加存储实例' : `编辑存储 · ${initial?.name}`}</DialogTitle>
-          <DialogDescription>配置本地目录或云盘存储实例的连接凭据、授权状态与根路径。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -1048,7 +1046,7 @@ export function StorageModal({
                     {u115Total > 0 && (
                       <div className="h-1.5 rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
                         <div
-                          className="h-full bg-[var(--accent-primary)] rounded-full transition-all duration-300"
+                          className="h-full bg-[var(--accent-primary)] rounded-full transition-[width] duration-300"
                           style={{ width: `${u115Pct}%` }}
                         />
                       </div>
@@ -1189,7 +1187,7 @@ export function StorageModal({
                     {u139Total > 0 && (
                       <div className="h-1.5 rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
                         <div
-                          className="h-full bg-[var(--accent-primary)] rounded-full transition-all duration-300"
+                          className="h-full bg-[var(--accent-primary)] rounded-full transition-[width] duration-300"
                           style={{ width: `${u139Pct}%` }}
                         />
                       </div>
@@ -2290,9 +2288,7 @@ export function RuleShareModal({
             <Share2 className="h-4 w-4 text-[var(--accent-text)]" />
             过滤规则分享码（导入 / 导出）
           </DialogTitle>
-          <DialogDescription>
-            支持 Base64 分享码与 JSON 双向导入导出，便于备份或跨实例复用过滤规则组。
-          </DialogDescription>
+          <DialogDescription>支持 Base64 分享码与 JSON 导入导出</DialogDescription>
         </DialogHeader>
 
         <DialogBody className="space-y-3.5">

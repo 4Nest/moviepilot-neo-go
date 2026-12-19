@@ -2741,4 +2741,44 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     const reopenedSwitch = await screen.findByRole('switch', { name: '按类型分类建目录' })
     expect(reopenedSwitch.getAttribute('aria-checked')).toBe('false')
   })
+
+  it('Batch UI 2: 卡片副标题升 12px、双列 items-start 对齐、去重副标题与弹窗空泛描述', async () => {
+    mockSettingsApi()
+    renderSettings('/settings?tab=system')
+
+    // 1. 媒体服务器副标题去重且升级为 text-xs (12px)
+    const mediaSubtitle = await screen.findByText('下方防抖窗口随底栏统一保存')
+    expect(mediaSubtitle.className).toContain('text-xs')
+    expect(screen.queryByText(/实例增删与排序即时生效/)).toBeNull()
+
+    // 2. 防抖底部说明精简消孤字
+    expect(screen.getByText('同步删除与局部刷新请在各服务器卡片内配置')).toBeTruthy()
+
+    // 3. 下载器 / 媒体服务器双列容器使用 items-start 防左侧空洞拉伸
+    const downloadersCard = document.getElementById('sec-system-downloaders')
+    expect(downloadersCard?.parentElement?.className).toContain('items-start')
+    expect(downloadersCard?.parentElement?.className).not.toContain('items-stretch')
+
+    // 4. 下载器弹窗不再展示空泛描述
+    fireEvent.click(screen.getAllByRole('button', { name: /添加下载器/ })[0])
+    await screen.findByPlaceholderText('如：qB-Main')
+    expect(screen.queryByText(/配置下载器连接地址、认证凭据/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+
+    // 5. 切到存储页验证存储弹窗移除空泛描述
+    fireEvent.click(screen.getByRole('tab', { name: /存储 & 目录/ }))
+    const addStorageBtn = await screen.findByRole('button', { name: /添加存储/ })
+    fireEvent.click(addStorageBtn)
+    await screen.findByText('添加存储实例')
+    expect(screen.queryByText(/配置本地目录或云盘存储实例的连接凭据/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+
+    // 6. 切到规则页打开导入规则弹窗验证精简描述
+    fireEvent.click(screen.getByRole('tab', { name: /^规则$/ }))
+    const toolsBtn = await screen.findByRole('button', { name: /工具/ })
+    fireEvent.pointerDown(toolsBtn)
+    fireEvent.keyDown(toolsBtn, { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /导入规则/ }))
+    expect(await screen.findByText('支持 Base64 分享码与 JSON 导入导出')).toBeTruthy()
+  })
 })

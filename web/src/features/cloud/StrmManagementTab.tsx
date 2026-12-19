@@ -1115,7 +1115,7 @@ export function StrmManagementTab({
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>添加云盘同步目录</DialogTitle>
-            <DialogDescription>整理目录中的云盘路径已自动同步，此处仅用于补充纯云盘存量目录（支持 115 与中国移动云盘）。</DialogDescription>
+            <DialogDescription>仅补充未在整理目录中的存量云盘路径（115 / 移动云盘）</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3.5">
             <div>

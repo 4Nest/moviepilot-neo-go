@@ -1143,4 +1143,56 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       })
     })
   })
+
+  it('Batch UI 2: 卡片副标题升级 12px、消除留空复读与孤字折行、未配置说明不截断且中段采用无框 Well', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/guard') {
+        return {
+          data: {
+            state: 'unconfigured',
+            has_openapi: false,
+            has_cookie: false,
+            p0_queue: 0,
+            p1_queue: 0,
+            p2_queue: 0,
+          },
+        }
+      }
+      if (endpoint === 'cloud/139/status') {
+        return { configured: false }
+      }
+      if (endpoint === 'cloud/offline/tasks') {
+        return { data: [] }
+      }
+      return { data: {} }
+    }) as any)
+
+    renderCloud('/cloud')
+
+    // 1. 顶部未配置状态说明精简且左侧文本容器具备 flex-1 min-w-0
+    const authHint = await screen.findByText('扫码或填写 OpenAPI / Cookie 授权')
+    expect(authHint.parentElement?.className).toContain('flex-1')
+    expect(authHint.parentElement?.className).toContain('min-w-0')
+
+    // 2. 卡片头副标题升级为 text-xs (12px)
+    const offlineSubtitle = screen.getByText('支持批量 magnet / ed2k 链接')
+    const shareSubtitle = screen.getByText('解析分享链接并直挂 STRM 或转存')
+    expect(offlineSubtitle.className).toContain('text-xs')
+    expect(shareSubtitle.className).toContain('text-xs')
+
+    // 3. 消除「留空沿用默认目录」上下复读并精简 placeholder
+    expect(screen.queryByText('留空沿用默认目录')).toBeNull()
+    const savePathInput = screen.getByLabelText('离线保存目录（可选）') as HTMLInputElement
+    expect(savePathInput.placeholder).toBe('默认离线目录（如 /离线下载/剧集）')
+    fireEvent.change(savePathInput, { target: { value: '/离线/剧集' } })
+    expect(screen.getByText('将离线到指定 115 目录')).toBeTruthy()
+
+    // 4. 空态精简文案防孤字折行
+    expect(screen.getByText('提交 magnet / ed2k 链接后在此追踪进度')).toBeTruthy()
+
+    // 5. 115 授权状态条中段使用无框 Well（mp-well）替代嵌套 border-x
+    const openApiPill = screen.getByRole('button', { name: /OpenAPI 未授权/ })
+    expect(openApiPill.parentElement?.className).toContain('mp-well')
+    expect(openApiPill.parentElement?.className).not.toContain('border-x')
+  })
 })

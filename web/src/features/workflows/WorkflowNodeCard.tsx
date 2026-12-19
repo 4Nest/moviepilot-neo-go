@@ -145,7 +145,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
   return (
     <div
       className={cn(
-        'group relative w-[256px] rounded-xl bg-[var(--bg-surface)] border text-left transition-all duration-150 select-none',
+        'group relative w-[256px] rounded-xl bg-[var(--bg-surface)] border text-left transition-[border-color,box-shadow,background-color] duration-150 select-none',
         isNote && 'bg-[var(--bg-elevated)]',
         borderClass,
       )}
@@ -162,7 +162,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
         id={WORKFLOW_HANDLE_IN}
         type="target"
         position={Position.Left}
-        className="!-left-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all before:content-[''] before:absolute before:-inset-3 before:rounded-full"
+        className="!-left-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-[background-color,box-shadow] before:content-[''] before:absolute before:-inset-3 before:rounded-full"
       />
 
       <div className="pl-3.5 pr-3 py-2.5 space-y-2">
@@ -283,7 +283,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
         id={WORKFLOW_HANDLE_OUT}
         type="source"
         position={Position.Right}
-        className="!-right-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all before:content-[''] before:absolute before:-inset-3 before:rounded-full"
+        className="!-right-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-[background-color,box-shadow] before:content-[''] before:absolute before:-inset-3 before:rounded-full"
       />
     </div>
   )
@@ -389,26 +389,21 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                     draggable
                     onDragStart={e => handleDragStart(e, item)}
                     onClick={() => onAddNode(item.type)}
-                    title={`${item.name}：${item.description}（单击添加或拖入画布）`}
-                    className="group w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-all cursor-pointer active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
+                    title={`${item.name}：${item.description}（点击或拖拽添加）`}
+                    className="group w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-[background-color,border-color,color] cursor-pointer active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                   >
                     <div
                       className={cn(
-                        'h-6 w-6 rounded-md inline-flex items-center justify-center shrink-0 mt-0.5',
+                        'h-6 w-6 rounded-md inline-flex items-center justify-center shrink-0',
                         group.meta.badgeClass,
                       )}
                     >
                       <WorkflowActionIcon actionType={item.type} className="h-3.5 w-3.5" />
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[12px] font-medium text-[var(--fg-primary)] truncate leading-tight">
-                        {item.name}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate leading-tight">
-                        {item.description}
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 shrink-0 mt-1 text-[var(--fg-muted)] opacity-65 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+                    <span className="min-w-0 flex-1 text-xs font-medium text-[var(--fg-primary)] truncate leading-5">
+                      {item.name}
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 shrink-0 text-[var(--fg-muted)] opacity-65 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
                       <Plus className="h-3.5 w-3.5" />
                       <GripVertical className="hidden sm:block h-3.5 w-3.5 opacity-60" />
                     </span>
@@ -422,7 +417,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
 
       {/* 底部极简提示 */}
       <div className="px-3 py-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)] shrink-0">
-        单击添加或拖拽至画布
+        点击或拖拽添加 · ⌘S 保存
       </div>
     </aside>
   )

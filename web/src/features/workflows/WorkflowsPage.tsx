@@ -3,16 +3,20 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Background,
   BackgroundVariant,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
   addEdge,
+  getSmoothStepPath,
   useEdgesState,
   useNodesState,
   useReactFlow,
   type Connection,
   type Edge,
+  type EdgeProps,
   type Node,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
@@ -86,6 +90,10 @@ import {
   Skeleton,
   Switch,
   Textarea,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
   cn,
   formatRelativeTime,
   toast,
@@ -104,6 +112,7 @@ import {
   WORKFLOW_CATEGORY_ORDER,
   WORKFLOW_HANDLE_IN,
   WORKFLOW_HANDLE_OUT,
+  WORKFLOW_LAYOUT_COL_GAP,
   applyNodeRuntimePolicy,
   autoLayoutWorkflowNodes,
   backendToReactFlow,
@@ -124,7 +133,64 @@ import { WorkflowActionForm, type WorkflowActionJsonDraft } from './WorkflowActi
 import { WorkflowTemplateDialog } from './WorkflowTemplateDialog'
 import { describeCron } from './cronDescribe'
 
+/** 自定义平滑折线边：居中渲染限宽背景胶囊标签，杜绝与左右 Handle 圆点穿模。 */
+function WorkflowSmoothStepEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  markerEnd,
+  label,
+  data,
+  selected,
+}: EdgeProps<Edge<WorkflowEdgeData>>) {
+  const [edgePath, labelX, labelY] = getSmoothStepPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+  })
+  const labelText = typeof label === 'string' ? label.trim() : ''
+  const simState = data?.simState
+
+  return (
+    <>
+      <BaseEdge id={id} path={edgePath} markerEnd={markerEnd} style={style} />
+      {labelText && (
+        <EdgeLabelRenderer>
+          <div
+            data-testid="workflow-edge-label"
+            title={labelText}
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              pointerEvents: 'all',
+            }}
+            className={cn(
+              'nodrag nopan max-w-[92px] truncate rounded-md border px-2 py-0.5 text-[11px] font-medium leading-4 bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] select-none',
+              simState === 'matched'
+                ? 'border-[var(--status-ok)]/60 text-[var(--status-ok)]'
+                : selected
+                  ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                  : 'border-[var(--border-strong)] text-[var(--fg-primary)]',
+            )}
+          >
+            {labelText}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
+  )
+}
+
 const nodeTypes = { workflowAction: WorkflowActionNode }
+const edgeTypes = { smoothstep: WorkflowSmoothStepEdge }
 
 const EDGE_CONDITION_PRESETS = [
   { label: '有候选资源', expr: 'torrents.count > 0' },
@@ -621,7 +687,7 @@ function WorkflowCanvasWorkspace({
       let pos = { x: 80, y: 120 }
       if (nodes.length > 0) {
         const rightmost = nodes.reduce((best, cur) => (cur.position.x > best.position.x ? cur : best), nodes[0])
-        pos = { x: rightmost.position.x + 310, y: rightmost.position.y }
+        pos = { x: rightmost.position.x + WORKFLOW_LAYOUT_COL_GAP, y: rightmost.position.y }
       }
       const newNode = createWorkflowNode(actionType, pos)
       setNodes(nds => [...nds, newNode])
@@ -861,6 +927,25 @@ function WorkflowCanvasWorkspace({
           </div>
 
           <div className="flex items-center gap-1.5">
+            <TooltipProvider delayDuration={180}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    title={currentScenarioMeta.description}
+                    aria-label={`${currentScenarioMeta.safetyTag}：${currentScenarioMeta.description}`}
+                    className="inline-flex items-center cursor-help rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
+                  >
+                    <Badge tone={currentScenarioMeta.tone} className="shrink-0 text-[11px]">
+                      {currentScenarioMeta.safetyTag}
+                    </Badge>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" className="max-w-[280px] leading-relaxed">
+                  {currentScenarioMeta.description}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
             <div className="w-28">
               <Select
                 aria-label="模拟推演模式"
@@ -887,16 +972,6 @@ function WorkflowCanvasWorkspace({
               </Button>
             )}
           </div>
-        </div>
-
-        {/* 当前推演模式安全/副作用说明条 */}
-        <div className="px-3 py-1.5 bg-[var(--surface-recessed)]/75 border-b border-[var(--mp-hairline)] flex items-center gap-2 text-[11px] text-[var(--fg-secondary)] shrink-0">
-          <Badge tone={currentScenarioMeta.tone} className="shrink-0 text-[11px]">
-            {currentScenarioMeta.safetyTag}
-          </Badge>
-          <span className="truncate" title={currentScenarioMeta.description}>
-            {currentScenarioMeta.description}
-          </span>
         </div>
 
         {/* JSON 语法校验阻断提示条（存在错误时指明报错节点并支持一键定位） */}
@@ -931,6 +1006,7 @@ function WorkflowCanvasWorkspace({
             nodes={nodes}
             edges={renderedEdges}
             nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
@@ -1697,29 +1773,6 @@ function WorkflowCanvasWorkspace({
                   </div>
                 ))}
               </div>
-            </div>
-
-            {/* 快捷键与操作引导 */}
-            <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-2">
-              <div className="text-[11px] font-medium text-[var(--fg-muted)]">快捷操作引导</div>
-              <ul className="space-y-1.5 text-xs text-[var(--fg-muted)] leading-4.5">
-                <li className="flex items-start gap-2">
-                  <span className="mt-1 h-1 w-1 rounded-full bg-[var(--fg-muted)] shrink-0" />
-                  <span>从左侧节点库单击添加，或直接拖拽到画布指定位置</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="mt-1 h-1 w-1 rounded-full bg-[var(--fg-muted)] shrink-0" />
-                  <span>拖动节点左右圆点或在检查器「流程连线」区建立上下游连接</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="mt-1 h-1 w-1 rounded-full bg-[var(--fg-muted)] shrink-0" />
-                  <span>
-                    <kbd className="px-1 py-0.5 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]">⌘/Ctrl+Z</kbd> 撤销、
-                    <kbd className="px-1 py-0.5 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]">⌘/Ctrl+S</kbd> 保存、
-                    <kbd className="px-1 py-0.5 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]">Delete</kbd> 删除
-                  </span>
-                </li>
-              </ul>
             </div>
           </div>
         )}
