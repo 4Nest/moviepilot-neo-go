@@ -1647,9 +1647,30 @@ var specialTagHintAC = newACAutomaton(buildHintPatterns([]string{
 	"sp", "ova", "oad", "oav", "ncop", "nced",
 }), true)
 
-// parseAnimeBracketEpisodeFast 零正则极速解析最常见的 `[01]` / `[01v2]` / `[01-12]` / `[01-12Fin]` / `[EP05]` / `[TV 08]`，
+// isValidBracketSeasonTotalEpisode 校验方括号「季集_总集」（如 `[12_60]` / `[01_25]`）双数字合法性，
+// 严格排除 0 集、倒序对（`[60_12]`/`[1080_60]`/`[1920_1080]`）、年份对（`[2024_2025]`）与像素分辨率值。
+func isValidBracketSeasonTotalEpisode(rawE1, rawE2 string) (int, bool) {
+	e1, ok1 := parseSmallPositiveInt(rawE1)
+	e2, ok2 := parseSmallPositiveInt(rawE2)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	if e1 <= 0 || e1 >= 1900 || e2 <= e1 || e2 >= 1900 {
+		return 0, false
+	}
+	if isPixNumericFast(rawE1) || isPixNumericFast(rawE2) {
+		return 0, false
+	}
+	if e1 == 1280 || e2 == 1280 {
+		return 0, false
+	}
+	return e1, true
+}
+
+// parseAnimeBracketEpisodeFast 零正则极速解析最常见的 `[01]` / `[01v2]` / `[12_60]` / `[12_60v2]` / `[01-12]` / `[01-12Fin]` / `[EP05]` / `[TV 08]`，
 // 覆盖 90%+ Anime 括号集号节点；复杂格式交由原正则回退。
 func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bool, handled bool) {
+	inner = strings.TrimSpace(inner)
 	n := len(inner)
 	if n == 0 || n > 28 {
 		return false, false
@@ -1737,6 +1758,35 @@ func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bo
 					ev.TotalEpisode = 1
 				}
 				return true, true
+			}
+		}
+	}
+	// `12_60` / `12_60v2` / `12_60_Fin`：方括号「季集_总集」格式，取前者为单集集号
+	if nxt == '_' && p <= 4 {
+		q := p + 1
+		e2Start := q
+		for q < n && inner[q] >= '0' && inner[q] <= '9' {
+			q++
+		}
+		if q > e2Start && q-e2Start <= 4 {
+			rest := inner[q:]
+			if len(rest) >= 2 && (rest[0] == 'v' || rest[0] == 'V') && rest[1] >= '0' && rest[1] <= '9' {
+				vEnd := 2
+				for vEnd < len(rest) && vEnd <= 2 && rest[vEnd] >= '0' && rest[vEnd] <= '9' {
+					vEnd++
+				}
+				rest = rest[vEnd:]
+			}
+			tail := strings.TrimSpace(strings.TrimLeft(rest, " \t._-"))
+			if tail == "" || strings.EqualFold(tail, "fin") || strings.EqualFold(tail, "end") || tail == "完结" || tail == "完結" {
+				if e1, ok := isValidBracketSeasonTotalEpisode(inner[:p], inner[e2Start:q]); ok {
+					if ev.BeginEpisode == nil {
+						ev.BeginEpisode = &e1
+						ev.TotalEpisode = 1
+					}
+					return true, true
+				}
+				return false, true
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"regexp"
 	"sort"
@@ -46,17 +47,44 @@ func newRecognizeCacheWithCap(capacity int) *recognizeCache {
 }
 
 func (c *recognizeCache) get(key string) (*ScrapeResult, bool) {
+	res, _, hit := c.getWithTTL(key)
+	return res, hit
+}
+
+func (c *recognizeCache) getWithTTL(key string) (*ScrapeResult, time.Duration, bool) {
 	if c == nil || c.lru == nil || key == "" {
-		return nil, false
+		return nil, 0, false
 	}
 	ent, ok := c.lru.get(key)
 	if !ok {
-		return nil, false
+		return nil, 0, false
+	}
+	rem := time.Until(ent.expiresAt)
+	if rem < 0 {
+		rem = 0
 	}
 	if ent.negative || ent.res == nil {
-		return nil, true
+		return nil, rem, true
 	}
-	return cloneScrapeResult(ent.res), true
+	return cloneScrapeResult(ent.res), rem, true
+}
+
+// formatCacheRemainingTTL 将负缓存剩余有效期格式化为紧凑中文时长（如 29分58秒 / 30分钟 / 45秒）。
+func formatCacheRemainingTTL(d time.Duration) string {
+	if d <= 0 {
+		return "0秒"
+	}
+	totalSec := int((d + time.Second - 1) / time.Second)
+	mins := totalSec / 60
+	secs := totalSec % 60
+	switch {
+	case mins == 0:
+		return fmt.Sprintf("%d秒", secs)
+	case secs == 0:
+		return fmt.Sprintf("%d分钟", mins)
+	default:
+		return fmt.Sprintf("%d分%d秒", mins, secs)
+	}
 }
 
 func (c *recognizeCache) set(key string, res *ScrapeResult, ttl time.Duration) {
@@ -609,6 +637,118 @@ func scoreTVStructuralFit(meta *tvStructMeta, wantYear, season, episode int) flo
 	return delta
 }
 
+func isTitleStopword(tok string) bool {
+	switch tok {
+	case "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from", "and", "or",
+		"is", "are", "be", "as", "my", "your", "you", "i", "it", "s",
+		"no", "na", "ga", "wa", "wo", "de", "ni", "mo", "he", "e", "o":
+		return true
+	default:
+		return false
+	}
+}
+
+// tokenizeLatinTitle 将纯拉丁/数字标题按非字母数字分隔符切分为小写折合词序列；含 CJK 字符时返回 nil。
+func tokenizeLatinTitle(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" || containsCJK(s) {
+		return nil
+	}
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		r = foldLatinRune(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// scoreLatinTokenSubsequence 计算多词拉丁/罗马音简称对完整标题的有序词序列匹配分（如 "Short Title" vs "Short Middle no Title"）。
+// 严格要求：至少 2 个非停用词且总实词长 >= 6、全部查询词按递增顺序精确命中候选词、并满足锚点与覆盖率护栏，严防宽泛短词误匹配。
+func scoreLatinTokenSubsequence(rawKW, rawCand string) float64 {
+	kwTokens := tokenizeLatinTitle(rawKW)
+	if len(kwTokens) < 2 {
+		return 0
+	}
+	candTokens := tokenizeLatinTitle(rawCand)
+	if len(candTokens) <= len(kwTokens) || len(candTokens) > 16 {
+		return 0
+	}
+
+	kwContentCount := 0
+	kwContentChars := 0
+	kwChars := 0
+	for _, tok := range kwTokens {
+		kwChars += len(tok)
+		if !isTitleStopword(tok) {
+			kwContentCount++
+			kwContentChars += len(tok)
+		}
+	}
+	if kwContentCount < 2 || kwContentChars < 6 {
+		return 0
+	}
+
+	// 按严格递增顺序做整词精确匹配
+	firstPos := -1
+	ci := 0
+	for ki, kt := range kwTokens {
+		found := false
+		for ci < len(candTokens) {
+			if candTokens[ci] == kt {
+				if ki == 0 {
+					firstPos = ci
+				}
+				ci++
+				found = true
+				break
+			}
+			ci++
+		}
+		if !found {
+			return 0
+		}
+	}
+
+	candContentCount := 0
+	candChars := 0
+	for _, tok := range candTokens {
+		candChars += len(tok)
+		if !isTitleStopword(tok) {
+			candContentCount++
+		}
+	}
+	if candContentCount == 0 || candChars == 0 {
+		return 0
+	}
+
+	contentRatio := float64(kwContentCount) / float64(candContentCount)
+	charRatio := float64(kwChars) / float64(candChars)
+	anchoredFirst := firstPos == 0 || (firstPos == 1 && isTitleStopword(candTokens[0]))
+
+	if anchoredFirst {
+		if contentRatio < 0.40 || charRatio < 0.35 || len(candTokens) > len(kwTokens)+4 {
+			return 0
+		}
+		return 5.5 + charRatio*6.0
+	}
+	if contentRatio < 0.65 || charRatio < 0.50 || len(candTokens) > len(kwTokens)+2 {
+		return 0
+	}
+	return 5.0 + charRatio*4.0
+}
+
 // scoreDiscoverCandidate 计算单条 TMDB 候选与查询的多维联合得分（标题匹配 + 续集编号一致性 + 年份/续季/长番容差 + 类型硬互斥 + 人气投票消歧）。
 func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
 	return scoreDiscoverCandidateWithRawKeywords(it, normKeywords, extraAliases, wantYear, wantType, season, episode)
@@ -695,6 +835,8 @@ func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, e
 				if sc > titleScore {
 					titleScore = sc
 				}
+			} else if sc := scoreLatinTokenSubsequence(rawKW, ce.raw); sc > titleScore {
+				titleScore = sc
 			}
 		}
 	}
@@ -1206,6 +1348,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 	}
 
+	// 若主语言与 en-US 全部搜空，在非 Movie 且默认语言非日语时克制补探一次 ja-JP（保持原端点，严禁对 explicitTV 触发 /search/multi）
+	if !aborted && searchCalls < maxSearchCalls && len(pool) == 0 &&
+		wantType != domain.MediaTypeMovie && !strings.HasPrefix(strings.ToLower(tmdbLang), "ja") {
+		runSearch(keywords[0], wantType, "", "ja-JP")
+	}
+
 	// 拉取高潜候选的 TMDB alternative_titles 补全罗马音/多语言官方别名核验（解决 /search 接口不返回 Romaji/英文别名导致零分）
 	enrichAltTitles := func() {
 		if aborted || ctx.Err() != nil {
@@ -1361,8 +1509,72 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		wg.Wait()
 	}
 
+	// 当候选池非空但搜索标题与 alternative_titles 均未达及格线（ts < 5）时，
+	// 对 Top 2 候选补拉轻量详情（复用 6h detailCache，含 translations 中的 zh/en/ja 译名与罗马音别名），
+	// 解决短英文/罗马音简称仅挂在 translations 而非 alternative_titles 导致的误拒，且不覆写 lastErr。
+	liteDetailFetched := make(map[string]bool)
+	enrichLiteTranslations := func() {
+		if aborted || ctx.Err() != nil {
+			return
+		}
+		type rankedKey struct {
+			key   string
+			slot  *candSlot
+			score float64
+		}
+		scoreKws := activeScoreKeywords()
+		candidates := make([]rankedKey, 0, len(pool))
+		for key, slot := range pool {
+			if liteDetailFetched[key] || tvMetaFetched[key] {
+				continue
+			}
+			if explicitTV && slot.item.Type == domain.MediaTypeMovie {
+				continue
+			}
+			sc, _ := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			candidates = append(candidates, rankedKey{key: key, slot: slot, score: sc})
+		}
+		if len(candidates) == 0 {
+			return
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].score != candidates[j].score {
+				return candidates[i].score > candidates[j].score
+			}
+			return candidates[i].slot.order < candidates[j].slot.order
+		})
+		limit := min(len(candidates), 2)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for i := 0; i < limit; i++ {
+			c := candidates[i]
+			liteDetailFetched[c.key] = true
+			wg.Add(1)
+			go func(k string, slot *candSlot) {
+				defer wg.Done()
+				res, err := a.tmdb.getDetailWithOptions(ctx, slot.item.Type, slot.item.TMDBID, 0, "", true, false, q.ForceRefresh)
+				if err != nil || res == nil {
+					return
+				}
+				var extraNames []string
+				if names, ok := res.Media.Extra["names"].([]string); ok && len(names) > 0 {
+					extraNames = names
+				}
+				mu.Lock()
+				if slot.item.EnTitle == "" && res.Media.EnTitle != "" {
+					slot.item.EnTitle = res.Media.EnTitle
+				}
+				if len(extraNames) > 0 {
+					altAliases[k] = dedupeStrings(append(altAliases[k], extraNames...))
+				}
+				mu.Unlock()
+			}(c.key, c.slot)
+		}
+		wg.Wait()
+	}
+
 	// 若已有候选但标题尚未精确命中官方别名，或存在空壳占位/年份失配/精确同年同伴/多季竞争，
-	// 优先核验高潜候选的 alternative_titles 与 TV 季/集结构元数据。
+	// 优先核验高潜候选的 alternative_titles、translations 译名与 TV 季/集结构元数据。
 	if !aborted && len(pool) > 0 {
 		curBest, _, ts := pickFromPool()
 		needAlt := ts < 8 ||
@@ -1376,6 +1588,9 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if curBest2, _, ts2 := pickFromPool(); countSameTypePeers(domain.MediaTypeTV) >= 2 &&
 			(q.Season >= 2 || q.Episode >= 15 || hasExactYearPeer(curBest2) || ts2 < 18) {
 			enrichTVStructMeta()
+		}
+		if _, _, ts3 := pickFromPool(); ts3 < 5 {
+			enrichLiteTranslations()
 		}
 		if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 &&
 			!isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) && !hasExactYearPeer(best) {
@@ -1512,6 +1727,9 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 					}
 					enrichAltTitles()
 					enrichTVStructMeta()
+					if _, _, tsBridge := pickFromPool(); len(pool) > 0 && tsBridge < 5 {
+						enrichLiteTranslations()
+					}
 				}
 			}
 		}

@@ -104,9 +104,17 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	// 1. 识别映射缓存（24h 正缓存 / 30m 负缓存）与详情/日历缓存（6h 详情 / 3h 季日历），支持 ForceRefresh 旁路
 	if !q.ForceRefresh {
 		if isRecognizeCache && a.recogCache != nil {
-			if cached, hit := a.recogCache.get(recogKey); hit {
+			if cached, rem, hit := a.recogCache.getWithTTL(recogKey); hit {
 				if cached == nil {
-					return nil, errors.New("缓存命中：未匹配到对应影视条目")
+					remStr := formatCacheRemainingTTL(rem)
+					if a.logger != nil {
+						a.logger.DebugContext(ctx, fmt.Sprintf("元数据识别命中负缓存：%s", scrapeQueryLabel(q)),
+							"query", scrapeQueryLabel(q),
+							"remaining_ttl", remStr,
+							"remaining_sec", int(rem.Seconds()),
+						)
+					}
+					return nil, fmt.Errorf("缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", remStr)
 				}
 				return cached, nil
 			}
