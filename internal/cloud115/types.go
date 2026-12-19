@@ -110,10 +110,11 @@ type Config struct {
 	ChannelPriority ChannelPriority    `json:"channel_priority,omitempty"`
 
 	// 限流与风控
-	APIQPS           float64       `json:"api_qps,omitempty"`
-	DownURLQPS       float64       `json:"downurl_qps,omitempty"`
-	GuardCooldown    time.Duration `json:"guard_cooldown,omitempty"`
-	LinkRefreshAhead time.Duration `json:"link_refresh_ahead,omitempty"`
+	APIQPS            float64       `json:"api_qps,omitempty"`
+	DownURLQPS        float64       `json:"downurl_qps,omitempty"`
+	GuardCooldown     time.Duration `json:"guard_cooldown,omitempty"`
+	CookieAuthBackoff time.Duration `json:"cookie_auth_backoff,omitempty"`
+	LinkRefreshAhead  time.Duration `json:"link_refresh_ahead,omitempty"`
 	RequestTimeout   time.Duration `json:"request_timeout,omitempty"`
 	UploadTimeout    time.Duration `json:"upload_timeout,omitempty"`
 

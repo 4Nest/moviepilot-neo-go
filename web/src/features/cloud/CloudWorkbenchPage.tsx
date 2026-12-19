@@ -116,6 +116,9 @@ interface RawCloudGuardStatus extends CloudGuardStatus {
   openapi_cooldown_end?: string
   openapi_reason?: string
   cookie_healthy?: boolean
+  cookie_ready?: boolean
+  cookie_expired?: boolean
+  cookie_auth_error?: string
 }
 
 interface Cloud115RateForm {
@@ -1268,25 +1271,35 @@ export default function CloudWorkbenchPage() {
   const hasOpenAPI = Boolean(guard?.has_openapi || account?.has_openapi || account?.user_name)
   const cookieApps = useMemo(() => credsQ.data?.cookieApps || [], [credsQ.data?.cookieApps])
   const hasCookie = Boolean(guard?.has_cookie || account?.has_cookie || cookieApps.length > 0)
+  const cookieExpired = Boolean(hasCookie && guard?.cookie_expired)
+  const cookieAuthError = guard?.cookie_auth_error?.trim() || ''
   const isCloudAuthorized = hasOpenAPI || hasCookie
   const guardTripped = Boolean(guard?.tripped || guard?.state === 'cooldown')
   const openApiCooling = Boolean(!guardTripped && (guard?.openapi_cooling || guard?.state === 'openapi_cooldown'))
+  const isUnconfigured =
+    guard?.state === 'unconfigured' || (!isCloudAuthorized && !guardTripped && !openApiCooling)
   const guardStatusTone: 'ok' | 'warn' | 'err' | 'idle' = guardTripped
     ? 'err'
-    : !isCloudAuthorized
+    : isUnconfigured
       ? 'idle'
-      : openApiCooling || guard?.state === 'degraded'
-        ? 'warn'
-        : 'ok'
+      : cookieExpired && !hasOpenAPI
+        ? 'err'
+        : openApiCooling || cookieExpired || guard?.state === 'degraded'
+          ? 'warn'
+          : 'ok'
   const guardStatusLabel = guardTripped
     ? '冷却保护中'
     : openApiCooling
       ? `OpenAPI 冷却 L${guard?.openapi_tier || 1}`
-      : !isCloudAuthorized
-        ? '未授权'
-        : guard?.state === 'degraded'
-          ? '单通道运行'
-          : '通道正常'
+      : isUnconfigured
+        ? '未配置'
+        : cookieExpired
+          ? hasOpenAPI
+            ? 'Cookie 已过期'
+            : 'Cookie 已过期'
+          : guard?.state === 'degraded'
+            ? '通道降级'
+            : '通道正常'
   const guardCooldownText = formatCooldownEnd(
     guardTripped ? guard?.cooldown_end || guard?.cooldown_until : guard?.openapi_cooldown_end,
   )
@@ -1637,19 +1650,56 @@ export default function CloudWorkbenchPage() {
                         )
                       })()}
                     </div>
+                    {cookieExpired && (
+                      <div
+                        className="text-[11px] text-[var(--status-warn)] truncate"
+                        title={cookieAuthError || '115 Cookie 会话已失效，当前走 OpenAPI 通道'}
+                      >
+                        Cookie 已过期（当前走 OpenAPI 通道）{cookieAuthError ? ` · ${cookieAuthError}` : ''}
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-11 w-11 rounded-full bg-[var(--tile-bg)] text-[var(--fg-muted)] flex items-center justify-center shrink-0">
-                    <HardDrive className="h-5 w-5" />
+                  <div
+                    className={cn(
+                      'h-11 w-11 rounded-full flex items-center justify-center shrink-0',
+                      cookieExpired
+                        ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                        : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                    )}
+                  >
+                    {cookieExpired ? <ShieldAlert className="h-5 w-5" /> : <HardDrive className="h-5 w-5" />}
                   </div>
                   <div className="min-w-0 space-y-0.5">
-                    <div className="text-[14px] font-semibold text-[var(--fg-primary)]">
-                      {hasCookie ? '115 Cookie 通道已就绪' : '未连接 115 网盘'}
+                    <div
+                      className={cn(
+                        'text-[14px] font-semibold',
+                        cookieExpired ? 'text-[var(--status-err)]' : 'text-[var(--fg-primary)]',
+                      )}
+                    >
+                      {cookieExpired
+                        ? hasOpenAPI
+                          ? 'Cookie 已过期（当前走 OpenAPI 通道）'
+                          : '115 Cookie 已过期 · 请重新登录'
+                        : hasCookie
+                          ? '115 Cookie 通道已就绪'
+                          : hasOpenAPI
+                            ? '115 OpenAPI 通道已连接'
+                            : '未配置 115 云盘'}
                     </div>
-                    <div className="text-xs text-[var(--fg-muted)]">
-                      {hasCookie ? '补充 OpenAPI 授权以查看容量与稳定上传' : '扫码或手动填写完成 OpenAPI / Cookie 授权'}
+                    <div
+                      className="text-xs text-[var(--fg-muted)] truncate"
+                      title={cookieExpired ? cookieAuthError || '登录会话已失效，请重新登录 115 Cookie' : undefined}
+                    >
+                      {cookieExpired
+                        ? cookieAuthError || '登录会话已失效，已暂停自动增量同步，请重新扫码或更新 Cookie'
+                        : hasCookie
+                          ? '补充 OpenAPI 授权以查看容量与稳定上传'
+                          : hasOpenAPI
+                            ? '可补充 Cookie 通道以启用 LifeEvent 增量同步'
+                            : '扫码或手动填写完成 OpenAPI / Cookie 授权'}
                     </div>
                   </div>
                 </div>
@@ -1665,13 +1715,19 @@ export default function CloudWorkbenchPage() {
                     'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
                     hasOpenAPI
                       ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                      : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+                      : isUnconfigured
+                        ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)]'
+                        : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
                   )}
                 >
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full shrink-0',
-                      hasOpenAPI ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]',
+                      hasOpenAPI
+                        ? 'bg-[var(--status-ok)]'
+                        : isUnconfigured
+                          ? 'bg-[var(--fg-muted)]/60'
+                          : 'bg-[var(--status-warn)]',
                     )}
                   />
                   <span>OpenAPI {hasOpenAPI ? '已登录' : '未授权'}</span>
@@ -1680,22 +1736,41 @@ export default function CloudWorkbenchPage() {
                 <button
                   type="button"
                   onClick={() => openQrModal('cookie')}
-                  title="点击扫码或手动管理 115 Cookie 通道"
+                  title={
+                    cookieExpired
+                      ? `Cookie 已过期${cookieAuthError ? `：${cookieAuthError}` : ''}，点击重新登录`
+                      : '点击扫码或手动管理 115 Cookie 通道'
+                  }
                   className={cn(
                     'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
-                    hasCookie
-                      ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                      : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+                    cookieExpired
+                      ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                      : hasCookie
+                        ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+                        : isUnconfigured
+                          ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)]'
+                          : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
                   )}
                 >
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full shrink-0',
-                      hasCookie ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]',
+                      cookieExpired
+                        ? 'bg-[var(--status-err)]'
+                        : hasCookie
+                          ? 'bg-[var(--status-ok)]'
+                          : isUnconfigured
+                            ? 'bg-[var(--fg-muted)]/60'
+                            : 'bg-[var(--status-warn)]',
                     )}
                   />
                   <span>
-                    Cookie {hasCookie ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}` : '未登录'}
+                    Cookie{' '}
+                    {cookieExpired
+                      ? `已过期${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}`
+                      : hasCookie
+                        ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}`
+                        : '未登录'}
                   </span>
                 </button>
 
@@ -2861,23 +2936,34 @@ export default function CloudWorkbenchPage() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-semibold text-[var(--fg-primary)]">115 Cookie</span>
-                      <Badge tone={hasCookie ? 'ok' : 'warn'}>
-                        {hasCookie ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}` : '未登录'}
+                      <Badge tone={cookieExpired ? 'err' : hasCookie ? 'ok' : isUnconfigured ? 'neutral' : 'warn'}>
+                        {cookieExpired
+                          ? `已过期${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}`
+                          : hasCookie
+                            ? `已登录${cookieAppsSummary ? ` · ${cookieAppsSummary}` : ''}`
+                            : '未登录'}
                       </Badge>
                     </div>
-                    <div className="text-[11px] text-[var(--fg-muted)] truncate">
-                      {hasCookie ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，优先承担 302 极速直链` : '302 极速直链主通道，支持多端扫码或手动填写'}
+                    <div
+                      className="text-[11px] text-[var(--fg-muted)] truncate"
+                      title={cookieExpired ? cookieAuthError || '登录会话已失效，请重新登录' : undefined}
+                    >
+                      {cookieExpired
+                        ? cookieAuthError || 'Cookie 登录态已失效，请重新扫码或更新 Cookie'
+                        : hasCookie
+                          ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，优先承担 302 极速直链`
+                          : '302 极速直链主通道，支持多端扫码或手动填写'}
                     </div>
                   </div>
                 </div>
                 <Button
                   size="xs"
-                  variant={hasCookie ? 'secondary' : 'primary'}
+                  variant={hasCookie && !cookieExpired ? 'secondary' : 'primary'}
                   className="mp-touch-target shrink-0"
                   onClick={() => openQrModal('cookie')}
                 >
                   <QrCode className="h-3 w-3" />
-                  {hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
+                  {cookieExpired ? '重新登录 Cookie' : hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
                 </Button>
               </div>
             </div>

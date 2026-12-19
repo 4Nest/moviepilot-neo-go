@@ -157,6 +157,25 @@ type BuiltinOverride struct {
 	Timeout  time.Duration
 }
 
+// DefaultBuiltinTrigger 根据内置任务默认规格构造对应触发器，供暂停后恢复定时调度时使用。
+func DefaultBuiltinTrigger(jobID string, loc *time.Location) (Trigger, bool, error) {
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, spec := range BuiltinJobSpecs() {
+		if spec.ID != jobID {
+			continue
+		}
+		if spec.DefaultCron != "" {
+			t, err := ParseCron(spec.DefaultCron, loc)
+			return t, true, err
+		}
+		t, err := NewIntervalTrigger(spec.DefaultInterval, spec.InitialDelay)
+		return t, true, err
+	}
+	return nil, false, nil
+}
+
 // RegisterBuiltins 根据 L4 传入的业务处理函数映射与可选配置覆写，批量注册全部内置核心任务。
 // 仅注册 handlers 中非 nil 的任务（允许按模块渐进装配）。
 func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[string]BuiltinOverride) error {
@@ -166,20 +185,21 @@ func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[
 		if fn == nil {
 			continue
 		}
+		defaultTrigger := ov.Trigger
+		if defaultTrigger == nil {
+			var err error
+			if spec.DefaultCron != "" {
+				defaultTrigger, err = ParseCron(spec.DefaultCron, s.location)
+			} else {
+				defaultTrigger, err = NewIntervalTrigger(spec.DefaultInterval, spec.InitialDelay)
+			}
+			if err != nil {
+				return fmt.Errorf("构建内置任务 %s 默认触发器失败: %w", spec.ID, err)
+			}
+		}
 		var trigger Trigger
 		if !ov.Disabled {
-			trigger = ov.Trigger
-			if trigger == nil {
-				var err error
-				if spec.DefaultCron != "" {
-					trigger, err = ParseCron(spec.DefaultCron, s.location)
-				} else {
-					trigger, err = NewIntervalTrigger(spec.DefaultInterval, spec.InitialDelay)
-				}
-				if err != nil {
-					return fmt.Errorf("构建内置任务 %s 默认触发器失败: %w", spec.ID, err)
-				}
-			}
+			trigger = defaultTrigger
 		}
 		name := spec.Name
 		if ov.Name != "" {
@@ -195,6 +215,7 @@ func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[
 			Provider:         spec.Provider,
 			LogScope:         spec.LogScope,
 			Trigger:          trigger,
+			DefaultTrigger:   defaultTrigger,
 			Timeout:          timeout,
 			CoalesceTriggers: spec.CoalesceTriggers,
 			Fn:               fn,

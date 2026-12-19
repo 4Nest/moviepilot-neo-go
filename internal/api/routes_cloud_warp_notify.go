@@ -129,6 +129,9 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 	var qosStats cloud115.QoSStats
 	hasCookie := false
 	hasHealthyCookie := false
+	cookieExpired := false
+	cookieAuthError := ""
+	var cookieAuthFailedAt *time.Time
 	hasOpenAPI := false
 	activeChannel := "none"
 	openapiCooling := false
@@ -160,6 +163,15 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 			maxCooldownMin = int(math.Ceil(maxCd.Minutes()))
 		}
 		hasCookie = s.deps.Cloud115.HasCookieChannel()
+		cookieAuth := s.deps.Cloud115.CookieAuthStatus()
+		if hasCookie && cookieAuth.Expired {
+			cookieExpired = true
+			cookieAuthError = cookieAuth.Error
+			if !cookieAuth.FailedAt.IsZero() {
+				t := cookieAuth.FailedAt
+				cookieAuthFailedAt = &t
+			}
+		}
 		hasHealthyCookie = s.deps.Cloud115.HasHealthyCookieChannel()
 		hasOpenAPI = s.deps.Cloud115.HasOpenAPIChannel()
 		activeChannel = s.deps.Cloud115.ActiveChannelLabel()
@@ -172,11 +184,14 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	state := "healthy"
-	if guard.Tripped {
+	switch {
+	case guard.Tripped:
 		state = "cooldown"
-	} else if openapiCooling {
+	case openapiCooling:
 		state = "openapi_cooldown"
-	} else if !hasCookie && !hasOpenAPI {
+	case !hasCookie && !hasOpenAPI:
+		state = "unconfigured"
+	case cookieExpired && !hasOpenAPI:
 		state = "degraded"
 	}
 	resp := map[string]any{
@@ -184,6 +199,9 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 		"active_channel":       activeChannel,
 		"has_cookie":           hasCookie,
 		"cookie_healthy":       hasHealthyCookie,
+		"cookie_ready":         hasHealthyCookie,
+		"cookie_expired":       cookieExpired,
+		"cookie_auth_error":    cookieAuthError,
 		"has_openapi":          hasOpenAPI,
 		"tripped":              guard.Tripped,
 		"reason":               guard.Reason,
@@ -201,6 +219,9 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 		"p0_queue":             qosStats.P0Executed,
 		"p1_queue":             qosStats.P1Executed,
 		"p2_queue":             qosStats.P2Executed,
+	}
+	if cookieAuthFailedAt != nil {
+		resp["cookie_auth_failed_at"] = cookieAuthFailedAt
 	}
 	if account != nil {
 		resp["account"] = account
@@ -1379,7 +1400,8 @@ func (s *Server) handleCloudLifeEventSync(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 目录树同步器未初始化"})
 		return
 	}
-	res, err := s.deps.TreeSync.SyncIncremental(r.Context())
+	// 用户主动点击「立即同步」时绕过 Cookie 失效退避窗口执行显式探活，若仍失效则返回清晰原因，若已恢复则自动清除过期标记
+	res, err := s.deps.TreeSync.SyncIncrementalForce(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return

@@ -189,9 +189,17 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 				}
 			}
 			if !bool(parsed.State) {
-				return nil, fmt.Errorf("%w: cloud115 cookie files 业务错误 code=%d msg=%s", ErrStorageQuery, parsed.errCode(), parsed.errMsg())
+				finalCode := parsed.errCode()
+				finalMsg := parsed.errMsg()
+				codeStr := strconv.FormatInt(finalCode, 10)
+				if isCookieAuthExpiredCode(codeStr, finalMsg) {
+					c.RecordCookieAuthExpired(ctx, codeStr, finalMsg)
+					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, finalCode, finalMsg)
+				}
+				return nil, fmt.Errorf("%w: cloud115 cookie files 业务错误 code=%d msg=%s", ErrStorageQuery, finalCode, finalMsg)
 			}
 		}
+		c.RecordCookieAuthSuccess()
 
 		trimmed := strings.TrimSpace(string(parsed.Data))
 		if trimmed == "" || trimmed == "null" || trimmed == "{}" || trimmed == "[]" {

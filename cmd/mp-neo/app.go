@@ -1797,6 +1797,7 @@ func registerBuiltinSchedulerJobs(
 			}, report)
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			manual := scheduler.IsManualTrigger(ctx)
 			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
 			has139Creds, hasU139Storage := check139AuditAvailability(ctx, database, cloud139Client)
 			if !has115Creds && !has139Creds {
@@ -1810,20 +1811,75 @@ func registerBuiltinSchedulerJobs(
 				})
 				return nil
 			}
+			has115OpenAPI := cloudClient != nil && cloudClient.HasOpenAPIChannel()
+			has115Cookie := cloudClient != nil && cloudClient.HasCookieChannel()
+			cookieExpired := cloudClient != nil && cloudClient.IsCookieAuthExpired()
+			cookieInBackoff := cloudClient != nil && cloudClient.IsCookieAuthInBackoff()
+
+			// 仅配置了 115 Cookie（无 OpenAPI 且无 139），且 Cookie 已确定性过期处于退避窗口内：
+			// 自动调度安静跳过（0 实网请求、0 WARN、记 DEBUG），彻底止血；用户手动触发时放行做显式探活。
+			if !manual && !has139Creds && !has115OpenAPI && has115Cookie && cookieInBackoff {
+				if cloudLog != nil {
+					cloudLog.DebugContext(ctx, "115 Cookie 会话已过期且处于退避窗口，安静跳过本次 STRM 与目录树巡检",
+						"reason", "cookie_auth_expired_backoff")
+				}
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "115 Cookie 已过期且处于退避窗口，已安静跳过本次云盘巡检",
+				})
+				return nil
+			}
+
 			localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
-			applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
+			rtCfg := applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
+
+			// 若既未配置任何启用云盘目录/STRM 同步目标（且无启用云盘存储）又无有效活跃通道，按需安静跳过，绝不空转刷 WARN。
+			hasEnabledMapping := false
+			for _, m := range rtCfg.EffectiveMappings {
+				if m.Enabled && strings.TrimSpace(m.CloudDir) != "" {
+					hasEnabledMapping = true
+					break
+				}
+			}
+			hasActive115Channel := has115OpenAPI || (has115Cookie && !cookieExpired)
+			if !manual && !hasEnabledMapping && !hasU115Storage && !hasU139Storage && !has139Creds && !hasActive115Channel {
+				if cloudLog != nil {
+					cloudLog.DebugContext(ctx, "未配置启用云盘目录/STRM 同步目标且无有效活跃通道，安静跳过本次巡检",
+						"reason", "no_active_cloud_target")
+				}
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置云盘同步目标且无活跃通道，已安静跳过本次云盘巡检",
+				})
+				return nil
+			}
 
 			var syncChanges, healedCIDs, totalStrm, deadLinks, cleaned, miProbed, miFailed int
 			if has115Creds && treeSync != nil {
-				if res, serr := treeSync.SyncIncremental(ctx); serr == nil && res != nil {
+				var (
+					res  *cloud115.SyncResult
+					serr error
+				)
+				if manual {
+					res, serr = treeSync.SyncIncrementalForce(ctx)
+				} else {
+					res, serr = treeSync.SyncIncremental(ctx)
+				}
+				if serr == nil && res != nil {
 					syncChanges = len(res.Changes)
 					healedCIDs = len(res.HealedCID)
+				} else if manual && serr != nil && !has139Creds {
+					return serr
 				}
 			}
-			// P2 低优云端 MediaInfo 后台补全（多云适配：115 受 CloudGuard 保护，u139 独立运行，每轮最多探测 20 条 pending）
-			miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, cloud139Client, 20, cloudLog)
-			// 兜底清理 /TempStream 下因重启遗留的超龄多端播放临时副本目录（仅 115）
-			if has115Creds && cloudClient != nil {
+			// 若本轮触发了 115 Cookie 过期且无 OpenAPI/139 通道，后续不再无意义执行云端 MediaInfo 或 TempStream 清理
+			hasActive115Channel = has115OpenAPI || (has115Cookie && (cloudClient == nil || !cloudClient.IsCookieAuthExpired()))
+			if hasActive115Channel || has139Creds {
+				// P2 低优云端 MediaInfo 后台补全（多云适配：115 受 CloudGuard 保护，u139 独立运行，每轮最多探测 20 条 pending）
+				miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, cloud139Client, 20, cloudLog)
+			}
+			// 兜底清理 /TempStream 下因重启遗留的超龄多端播放临时副本目录（仅 115 且存在活跃通道）
+			if has115Creds && hasActive115Channel && cloudClient != nil {
 				_, _ = cloudClient.CleanupExpiredTempStreams(ctx, 2*time.Hour)
 			}
 			if auditor != nil {
@@ -1956,6 +2012,15 @@ func registerBuiltinSchedulerJobs(
 		if trig, err := scheduler.NewIntervalTrigger(authInterval, initDelay); err == nil {
 			overrides[scheduler.JobUserAuth] = scheduler.BuiltinOverride{Trigger: trig}
 		}
+	}
+	// 合并持久化的调度任务禁用态（含 strm_audit_and_life_event 等内置任务，支持用户按需暂停自动调度）
+	for jobID, disabled := range api.LoadDisabledSchedulerJobs(context.Background(), database) {
+		if !disabled {
+			continue
+		}
+		ov := overrides[jobID]
+		ov.Disabled = true
+		overrides[jobID] = ov
 	}
 	_ = sched.RegisterBuiltins(handlers, overrides)
 	if msTrig, err := scheduler.NewIntervalTrigger(30*time.Minute, 0); err == nil {

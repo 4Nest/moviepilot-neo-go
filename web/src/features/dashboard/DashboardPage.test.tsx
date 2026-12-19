@@ -1210,4 +1210,114 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
       { timeout: 1500 },
     )
   })
+
+  it('Issue #116: cloud/guard 返回 unconfigured 时不计入异常告警；cookie_expired 与 degraded 正常告警', async () => {
+    // 1. unconfigured -> 0 条异常告警，绝不误报「115 通道降级」
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'dashboard/statistic') return { movie_count: 10, tv_count: 2, episode_count: 20, user_count: 1 }
+      if (url === 'storage/usage/u115') return { configured: false, total: 0, used: 0, available: 0 }
+      if (url === 'cloud/guard') {
+        return {
+          state: 'unconfigured',
+          active_channel: 'none',
+          has_cookie: false,
+          has_openapi: false,
+          cookie_expired: false,
+          cookie_ready: false,
+        }
+      }
+      if (url === 'cloud/139/status') return { configured: false }
+      if (url === 'site/statistic') return []
+      if (url === 'mediaproxy/metrics') return { enabled: false }
+      if (url === 'history/transfer') return { list: [] }
+      return []
+    }) as any)
+
+    const r1 = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByText('站点与云盘通道正常')).toBeInTheDocument()
+    expect(screen.queryByText('115 通道降级')).toBeNull()
+    expect(screen.queryByText('115 Cookie 已过期')).toBeNull()
+    r1.unmount()
+    vi.restoreAllMocks()
+
+    // 2. cookie_expired=true & state=degraded -> 展示「115 Cookie 已过期」告警
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'dashboard/statistic') return { movie_count: 10, tv_count: 2, episode_count: 20, user_count: 1 }
+      if (url === 'storage/usage/u115') return { configured: true, has_cookie: true, has_openapi: false, cookie_expired: true }
+      if (url === 'cloud/guard') {
+        return {
+          state: 'degraded',
+          active_channel: 'none',
+          has_cookie: true,
+          has_openapi: false,
+          cookie_expired: true,
+          cookie_ready: false,
+          cookie_auth_error: '登录超时，请重新登录 (errno=990001)',
+        }
+      }
+      if (url === 'cloud/139/status') return { configured: false }
+      if (url === 'site/statistic') return []
+      if (url === 'mediaproxy/metrics') return { enabled: false }
+      if (url === 'history/transfer') return { list: [] }
+      return []
+    }) as any)
+
+    const r2 = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByText('115 Cookie 已过期')).toBeInTheDocument()
+    expect(screen.getByText('1 项')).toBeInTheDocument()
+    r2.unmount()
+    vi.restoreAllMocks()
+
+    // 3. state=degraded 且非 cookie_expired -> 展示「115 通道降级」告警
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'dashboard/statistic') return { movie_count: 10, tv_count: 2, episode_count: 20, user_count: 1 }
+      if (url === 'storage/usage/u115') return { configured: true, has_cookie: true, has_openapi: false }
+      if (url === 'cloud/guard') {
+        return {
+          state: 'degraded',
+          active_channel: 'none',
+          has_cookie: true,
+          has_openapi: false,
+          cookie_expired: false,
+        }
+      }
+      if (url === 'cloud/139/status') return { configured: false }
+      if (url === 'site/statistic') return []
+      if (url === 'mediaproxy/metrics') return { enabled: false }
+      if (url === 'history/transfer') return { list: [] }
+      return []
+    }) as any)
+
+    const r3 = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByText('115 通道降级')).toBeInTheDocument()
+    r3.unmount()
+  })
+
+  it('Issue #116: Cloud115Widget 在 cookie_expired 时准确展示过期提示与重新登录入口', () => {
+    render(
+      wrapQuery(
+        <Cloud115Widget
+          loading={false}
+          account={{ configured: true, user_name: 'Synthetic115', has_cookie: true, has_openapi: false }}
+          guard={{
+            state: 'degraded',
+            has_cookie: true,
+            has_openapi: false,
+            cookie_expired: true,
+            cookie_auth_error: '登录超时，请重新登录 (errno=990001)',
+          }}
+        />,
+      ),
+    )
+
+    expect(screen.getAllByText('Cookie 已过期').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('登录超时，请重新登录 (errno=990001)')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /重新登录/ })).toHaveAttribute('href', '/cloud')
+  })
 })

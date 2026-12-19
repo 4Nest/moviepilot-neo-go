@@ -481,6 +481,9 @@ func (p *runtimeDashboardProvider) ScheduleList(_ context.Context) []map[string]
 			"name":     j.Name,
 			"provider": j.Provider,
 			"status":   j.Status,
+			"enabled":  j.Enabled,
+			"disabled": !j.Enabled,
+			"trigger":  j.Trigger,
 			"next_run": j.NextRun,
 		})
 	}
