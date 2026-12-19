@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -363,7 +365,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS ux_downloadfailure_fingerprint ON downloadfailure (fingerprint)`,
 		`CREATE INDEX IF NOT EXISTS ix_downloadfailure_next_retry_at ON downloadfailure (next_retry_at)`,
 
-		// 14. transferhistory (架构铁律：零改列，cloud_uploaded/cloud_path/strm_path 存于 strm_record 并通过 LEFT JOIN 投影)
+		// 14. transferhistory (架构铁律：零改列，SQLite 开启 AUTOINCREMENT 防清空/删库后主键复用导致 strm_record.transfer_id 串号)
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS transferhistory (
 			id %s,
 			src VARCHAR,
@@ -395,7 +397,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			date VARCHAR,
 			files TEXT,
 			episode_group VARCHAR
-		)`, idPK, boolTrue),
+		)`, subIDPK, boolTrue),
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_src ON transferhistory (src)`,
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_download_hash ON transferhistory (download_hash)`,
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_status_date ON transferhistory (status, date)`,
@@ -717,5 +719,233 @@ func (d *DB) Migrate(ctx context.Context) error {
 		}
 	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS idx_offline_task_track_slug_state ON offline_task_track (storage_slug, transfer_state)`)
+
+	// Issue #141 根治迁移：
+	// 1. SQLite 存量老表安全升级为 AUTOINCREMENT，并在清理孤儿前对齐 sqlite_sequence 高水位（防止清空后新 ID 从 1 复用撞车）；
+	// 2. 双引擎幂等清理已悬空的 strm_record.transfer_id 孤儿引用（指向不存在的 transferhistory 行）。
+	if err := d.upgradeTransferHistorySQLiteAutoIncrement(ctx); err != nil {
+		return fmt.Errorf("升级 transferhistory 主键防复用失败: %w", err)
+	}
+	if err := d.healOrphanStrmTransferLinks(ctx); err != nil {
+		return fmt.Errorf("清理悬空 strm_record.transfer_id 失败: %w", err)
+	}
 	return nil
+}
+
+type sqliteTableColInfo struct {
+	name      string
+	colType   string
+	notNull   int
+	dfltValue sql.NullString
+	pk        int
+}
+
+func quoteSQLiteIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// upgradeTransferHistorySQLiteAutoIncrement 幂等升级存量无 AUTOINCREMENT 的 SQLite transferhistory 表，
+// 100% 保留原有列定义、数据、索引与触发器，并推进 sqlite_sequence 至历史最大 ID / strm_record.transfer_id 以上。
+func (d *DB) upgradeTransferHistorySQLiteAutoIncrement(ctx context.Context) error {
+	if d == nil || d.Dialect != DialectSQLite {
+		return nil
+	}
+
+	var tableSQL string
+	err := d.QueryRowWrite(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'transferhistory'`).Scan(&tableSQL)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(tableSQL) == "" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	upperSQL := strings.ToUpper(tableSQL)
+	hasAutoInc := strings.Contains(upperSQL, "AUTOINCREMENT")
+
+	var (
+		cols        []sqliteTableColInfo
+		indexDDLs   []string
+		triggerDDLs []string
+		canRebuild  bool
+	)
+	if !hasAutoInc {
+		// 仅在表结构不含特殊表级约束时动态按 PRAGMA table_info 安全重建，100% 兼容 Go 建表与 Python SQLAlchemy 存量表
+		hasSpecialConstraint := strings.Contains(upperSQL, "WITHOUT ROWID") ||
+			strings.Contains(upperSQL, "GENERATED ALWAYS") ||
+			strings.Contains(upperSQL, "FOREIGN KEY") ||
+			strings.Contains(upperSQL, "UNIQUE") ||
+			strings.Contains(upperSQL, "CHECK(") ||
+			strings.Contains(upperSQL, "CHECK (")
+
+		if !hasSpecialConstraint {
+			colRows, qerr := d.WritePool.QueryContext(ctx, `PRAGMA table_info(transferhistory)`)
+			if qerr != nil {
+				return qerr
+			}
+			var idColIdx = -1
+			var pkCount int
+			for colRows.Next() {
+				var cid int
+				var c sqliteTableColInfo
+				if serr := colRows.Scan(&cid, &c.name, &c.colType, &c.notNull, &c.dfltValue, &c.pk); serr != nil {
+					_ = colRows.Close()
+					return serr
+				}
+				if c.pk > 0 {
+					pkCount++
+					if strings.EqualFold(c.name, "id") && strings.Contains(strings.ToUpper(c.colType), "INT") {
+						idColIdx = len(cols)
+					}
+				}
+				cols = append(cols, c)
+			}
+			colErr := colRows.Err()
+			_ = colRows.Close()
+			if colErr != nil {
+				return colErr
+			}
+
+			if pkCount == 1 && idColIdx >= 0 && len(cols) > 0 {
+				canRebuild = true
+				for _, objType := range []string{"index", "trigger"} {
+					objRows, oerr := d.WritePool.QueryContext(ctx,
+						`SELECT sql FROM sqlite_master WHERE type = ? AND tbl_name = 'transferhistory' AND sql IS NOT NULL`,
+						objType,
+					)
+					if oerr != nil {
+						return oerr
+					}
+					for objRows.Next() {
+						var ddl string
+						if serr := objRows.Scan(&ddl); serr != nil {
+							_ = objRows.Close()
+							return serr
+						}
+						if strings.TrimSpace(ddl) != "" {
+							if objType == "index" {
+								indexDDLs = append(indexDDLs, ddl)
+							} else {
+								triggerDDLs = append(triggerDDLs, ddl)
+							}
+						}
+					}
+					oRowsErr := objRows.Err()
+					_ = objRows.Close()
+					if oRowsErr != nil {
+						return oRowsErr
+					}
+				}
+			}
+		}
+	}
+
+	return d.WithTx(ctx, func(tx *Tx) error {
+		var maxHistID, maxStrmTID int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(id), 0) FROM transferhistory`).Scan(&maxHistID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(transfer_id), 0) FROM strm_record WHERE transfer_id IS NOT NULL`).Scan(&maxStrmTID); err != nil {
+			return err
+		}
+		highWater := maxHistID
+		if maxStrmTID > highWater {
+			highWater = maxStrmTID
+		}
+
+		if !hasAutoInc && canRebuild {
+			const tmpTable = "__transferhistory_autoinc_tmp"
+			colDefs := make([]string, 0, len(cols))
+			quotedCols := make([]string, 0, len(cols))
+			for _, c := range cols {
+				qName := quoteSQLiteIdent(c.name)
+				quotedCols = append(quotedCols, qName)
+				if c.pk == 1 && strings.EqualFold(c.name, "id") {
+					colDefs = append(colDefs, qName+` INTEGER PRIMARY KEY AUTOINCREMENT`)
+					continue
+				}
+				var b strings.Builder
+				b.WriteString(qName)
+				if t := strings.TrimSpace(c.colType); t != "" {
+					b.WriteByte(' ')
+					b.WriteString(t)
+				}
+				if c.notNull != 0 {
+					b.WriteString(" NOT NULL")
+				}
+				if c.dfltValue.Valid {
+					b.WriteString(" DEFAULT ")
+					b.WriteString(c.dfltValue.String)
+				}
+				colDefs = append(colDefs, b.String())
+			}
+
+			if _, err := tx.Exec(ctx, `DROP TABLE IF EXISTS `+tmpTable); err != nil {
+				return err
+			}
+			createTmpSQL := `CREATE TABLE ` + tmpTable + ` (` + strings.Join(colDefs, ", ") + `)`
+			if _, err := tx.Exec(ctx, createTmpSQL); err != nil {
+				return fmt.Errorf("创建临时表 %s 失败: %w", tmpTable, err)
+			}
+			colList := strings.Join(quotedCols, ", ")
+			copySQL := `INSERT INTO ` + tmpTable + ` (` + colList + `) SELECT ` + colList + ` FROM transferhistory`
+			if _, err := tx.Exec(ctx, copySQL); err != nil {
+				return fmt.Errorf("迁移 transferhistory 数据至 AUTOINCREMENT 表失败: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `DROP TABLE transferhistory`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `ALTER TABLE `+tmpTable+` RENAME TO transferhistory`); err != nil {
+				return err
+			}
+			for _, ddl := range indexDDLs {
+				if _, err := tx.Exec(ctx, ddl); err != nil {
+					return fmt.Errorf("重建 transferhistory 索引失败: %w\nSQL: %s", err, ddl)
+				}
+			}
+			for _, ddl := range triggerDDLs {
+				if _, err := tx.Exec(ctx, ddl); err != nil {
+					return fmt.Errorf("重建 transferhistory 触发器失败: %w\nSQL: %s", err, ddl)
+				}
+			}
+			hasAutoInc = true
+		}
+
+		if hasAutoInc && highWater > 0 {
+			var seqTableExists int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(&seqTableExists); err == nil && seqTableExists > 0 {
+				var curSeq int64
+				seqErr := tx.QueryRow(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'transferhistory'`).Scan(&curSeq)
+				switch {
+				case errors.Is(seqErr, sql.ErrNoRows):
+					if _, err := tx.Exec(ctx, `INSERT INTO sqlite_sequence (name, seq) VALUES ('transferhistory', ?)`, highWater); err != nil {
+						return err
+					}
+				case seqErr == nil:
+					if curSeq < highWater {
+						if _, err := tx.Exec(ctx, `UPDATE sqlite_sequence SET seq = ? WHERE name = 'transferhistory'`, highWater); err != nil {
+							return err
+						}
+					}
+				default:
+					return seqErr
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// healOrphanStrmTransferLinks 安全解绑指向已不存在 transferhistory 的悬空 strm_record.transfer_id（保留 strm_record 本体）。
+func (d *DB) healOrphanStrmTransferLinks(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	_, err := d.Exec(ctx, `
+		UPDATE strm_record
+		SET transfer_id = NULL
+		WHERE transfer_id IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM transferhistory t WHERE t.id = strm_record.transfer_id)
+	`)
+	return err
 }

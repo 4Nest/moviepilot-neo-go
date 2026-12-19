@@ -1943,10 +1943,8 @@ func registerBuiltinSchedulerJobs(
 				}
 				if trDays > 0 {
 					cutoff := now.AddDate(0, 0, -trDays).Format("2006-01-02 15:04:05")
-					if res, err := database.Exec(ctx, `DELETE FROM transferhistory WHERE date IS NOT NULL AND date <> '' AND date < ?`, cutoff); err == nil {
-						if n, _ := res.RowsAffected(); n > 0 {
-							trDeleted = n
-						}
+					if n, err := database.PurgeTransferHistoryBefore(ctx, cutoff); err == nil && n > 0 {
+						trDeleted = n
 					}
 				}
 			}

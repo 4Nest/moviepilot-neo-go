@@ -890,7 +890,26 @@ func safePageOffset(page, count int) (int, bool) {
 	return offset, true
 }
 
-// ListTransferHistory 分页查询整理历史，并通过 LEFT JOIN strm_record 投影云端安全状态（绝不改写原表列）。
+func applyMatchedStrmToTransferHistoryView(r *TransferHistoryView, rec *domain.StrmRecord) {
+	if r == nil {
+		return
+	}
+	if rec != nil {
+		r.CloudPath = rec.CloudPath
+		r.StrmPath = rec.StrmPath
+		if rec.CloudUploaded {
+			r.CloudUploaded = true
+		}
+		if r.Size <= 0 && rec.FileSize > 0 {
+			r.Size = rec.FileSize
+		}
+	}
+	if strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139") {
+		r.CloudUploaded = true
+	}
+}
+
+// ListTransferHistory 分页查询整理历史，并通过批量路径一致性校验投影唯一匹配的 strm_record（绝不 1:N 重复展开或串号挂错）。
 func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter *bool, page, count int) ([]TransferHistoryView, int, error) {
 	if page < 1 {
 		page = 1
@@ -941,10 +960,8 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
 		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
 		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
-		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
-		COALESCE(s.file_size, 0)
+		t.files, COALESCE(t.episode_group,'')
 		FROM transferhistory t
-		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE ` + whereSQL + `
 		ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), count, offset)
@@ -955,24 +972,22 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 	defer rows.Close()
 
 	out := make([]TransferHistoryView, 0)
+	keys := make([]TransferHistoryStrmKey, 0)
 	for rows.Next() {
 		var r TransferHistoryView
-		var statusBool, uploadedBool sql.NullBool
+		var statusBool sql.NullBool
 		var srcItemRaw, destItemRaw, filesRaw sql.NullString
-		var strmFileSize int64
 		if err := rows.Scan(
 			&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
 			&r.Dest, &r.DestStorage, &destItemRaw,
 			&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
 			&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
 			&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
-			&filesRaw, &r.EpisodeGroup, &uploadedBool, &r.CloudPath, &r.StrmPath,
-			&strmFileSize,
+			&filesRaw, &r.EpisodeGroup,
 		); err != nil {
 			return nil, 0, err
 		}
 		r.Status = statusBool.Valid && statusBool.Bool
-		r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
 		r.SrcFileItem = decodeJSONValue(srcItemRaw)
 		r.DestFileItem = decodeJSONValue(destItemRaw)
 		r.Files = decodeJSONValue(filesRaw)
@@ -985,9 +1000,14 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		if r.Size <= 0 {
 			r.Size = extractSizeFromFileItem(r.DestFileItem)
 		}
-		if r.Size <= 0 && strmFileSize > 0 {
-			r.Size = strmFileSize
-		}
+		keys = append(keys, TransferHistoryStrmKey{
+			ID:           r.ID,
+			Status:       r.Status,
+			Dest:         r.Dest,
+			DestStorage:  r.DestStorage,
+			DestFileItem: r.DestFileItem,
+			Src:          r.Src,
+		})
 		out = append(out, r)
 	}
 	rowsErr := rows.Err()
@@ -995,8 +1015,14 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 	if rowsErr != nil {
 		return nil, 0, rowsErr
 	}
+
+	matchedStrms, err := d.BatchFindMatchedStrmByTransferHistory(ctx, keys)
+	if err != nil {
+		return nil, 0, err
+	}
 	for i := range out {
 		r := &out[i]
+		applyMatchedStrmToTransferHistoryView(r, matchedStrms[r.ID])
 		if r.Size > 0 {
 			continue
 		}
@@ -1014,7 +1040,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 	return out, total, nil
 }
 
-// GetTransferHistoryByID 按主键查询单条整理历史（含 strm_record 联合字段），不存在时返回 nil, nil。
+// GetTransferHistoryByID 按主键查询单条整理历史（含一致性校验后的 strm_record 联合字段），不存在时返回 nil, nil。
 func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHistoryView, error) {
 	if id <= 0 {
 		return nil, nil
@@ -1024,10 +1050,8 @@ func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHis
 		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
 		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
 		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
-		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
-		COALESCE(s.file_size, 0)
+		t.files, COALESCE(t.episode_group,'')
 		FROM transferhistory t
-		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE t.id = ? LIMIT 1`
 	rows, err := d.Query(ctx, q, id)
 	if err != nil {
@@ -1038,22 +1062,24 @@ func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHis
 		return nil, rows.Err()
 	}
 	var r TransferHistoryView
-	var statusBool, uploadedBool sql.NullBool
+	var statusBool sql.NullBool
 	var srcItemRaw, destItemRaw, filesRaw sql.NullString
-	var strmFileSize int64
 	if err := rows.Scan(
 		&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
 		&r.Dest, &r.DestStorage, &destItemRaw,
 		&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
 		&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
 		&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
-		&filesRaw, &r.EpisodeGroup, &uploadedBool, &r.CloudPath, &r.StrmPath,
-		&strmFileSize,
+		&filesRaw, &r.EpisodeGroup,
 	); err != nil {
 		return nil, err
 	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
 	r.Status = statusBool.Valid && statusBool.Bool
-	r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
 	r.SrcFileItem = decodeJSONValue(srcItemRaw)
 	r.DestFileItem = decodeJSONValue(destItemRaw)
 	r.Files = decodeJSONValue(filesRaw)
@@ -1061,20 +1087,39 @@ func (d *DB) GetTransferHistoryByID(ctx context.Context, id int64) (*TransferHis
 	if r.Size <= 0 {
 		r.Size = extractSizeFromFileItem(r.DestFileItem)
 	}
-	if r.Size <= 0 && strmFileSize > 0 {
-		r.Size = strmFileSize
+	matched, serr := d.GetMatchedStrmForTransferHistory(ctx, TransferHistoryStrmKey{
+		ID:           r.ID,
+		Status:       r.Status,
+		Dest:         r.Dest,
+		DestStorage:  r.DestStorage,
+		DestFileItem: r.DestFileItem,
+		Src:          r.Src,
+	})
+	if serr != nil {
+		return nil, serr
 	}
-	return &r, rows.Err()
+	applyMatchedStrmToTransferHistoryView(&r, matched)
+	return &r, nil
 }
 
-// ClearTransferHistory 清空全部整理历史记录（仅删库记录，不删任何物理或云端文件）。
+// ClearTransferHistory 在单个事务内解绑所有 strm_record.transfer_id 并清空全部整理历史记录（保留 strm_record 本体，不删任何物理或云端文件）。
 func (d *DB) ClearTransferHistory(ctx context.Context) (int64, error) {
-	res, err := d.Exec(ctx, `DELETE FROM transferhistory`)
+	var deleted int64
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE strm_record SET transfer_id = NULL WHERE transfer_id IS NOT NULL`); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `DELETE FROM transferhistory`)
+		if err != nil {
+			return err
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	return deleted, nil
 }
 
 // FindSuccessfulTransferHistoryByMediaEpisode 精准查询同剧同季同单集（或同电影）的存量成功整理历史。
@@ -1127,10 +1172,8 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
 		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
 		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
-		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
-		COALESCE(s.file_size, 0)
+		t.files, COALESCE(t.episode_group,'')
 		FROM transferhistory t
-		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE ` + strings.Join(where, " AND ") + `
 		ORDER BY t.id DESC LIMIT ?`
 	args = append(args, limit)
@@ -1143,19 +1186,18 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 
 	seenID := make(map[int64]bool)
 	out := make([]TransferHistoryView, 0)
+	keys := make([]TransferHistoryStrmKey, 0)
 	for rows.Next() {
 		var r TransferHistoryView
-		var statusBool, uploadedBool sql.NullBool
+		var statusBool sql.NullBool
 		var srcItemRaw, destItemRaw, filesRaw sql.NullString
-		var strmFileSize int64
 		if err := rows.Scan(
 			&r.ID, &r.Src, &r.SrcStorage, &srcItemRaw,
 			&r.Dest, &r.DestStorage, &destItemRaw,
 			&r.Mode, &r.Type, &r.Category, &r.Title, &r.Year,
 			&r.TMDBID, &r.IMDBID, &r.Seasons, &r.Episodes, &r.Image,
 			&r.Downloader, &r.DownloadHash, &statusBool, &r.ErrMsg, &r.Date,
-			&filesRaw, &r.EpisodeGroup, &uploadedBool, &r.CloudPath, &r.StrmPath,
-			&strmFileSize,
+			&filesRaw, &r.EpisodeGroup,
 		); err != nil {
 			return nil, err
 		}
@@ -1171,7 +1213,6 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 		if strings.ContainsAny(r.Episodes, "-,") {
 			continue
 		}
-		r.CloudUploaded = (uploadedBool.Valid && uploadedBool.Bool) || strings.EqualFold(r.DestStorage, "u115") || strings.EqualFold(r.DestStorage, "u139")
 		r.SrcFileItem = decodeJSONValue(srcItemRaw)
 		r.DestFileItem = decodeJSONValue(destItemRaw)
 		r.Files = decodeJSONValue(filesRaw)
@@ -1182,12 +1223,29 @@ func (d *DB) FindSuccessfulTransferHistoryByMediaEpisode(ctx context.Context, tm
 		if r.Size <= 0 {
 			r.Size = extractSizeFromFileItem(r.DestFileItem)
 		}
-		if r.Size <= 0 && strmFileSize > 0 {
-			r.Size = strmFileSize
-		}
+		keys = append(keys, TransferHistoryStrmKey{
+			ID:           r.ID,
+			Status:       r.Status,
+			Dest:         r.Dest,
+			DestStorage:  r.DestStorage,
+			DestFileItem: r.DestFileItem,
+			Src:          r.Src,
+		})
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+	matchedStrms, err := d.BatchFindMatchedStrmByTransferHistory(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		applyMatchedStrmToTransferHistoryView(&out[i], matchedStrms[out[i].ID])
+	}
+	return out, nil
 }
 
 // GetStrmByCloudPath 按云盘路径 cloud_path 查询最新一条 STRM 记录（供洗版自动替旧补全旧 fileid 与 strm_path）。
@@ -1206,20 +1264,109 @@ func (d *DB) GetStrmByCloudPath(ctx context.Context, cloudPath string) (*domain.
 	return r, err
 }
 
-// DeleteTransferHistory 删除指定整理历史记录。
+// DeleteTransferHistory 在单个事务内先解绑关联 strm_record.transfer_id 再删除指定整理历史记录（保留 strm_record 本体）。
 func (d *DB) DeleteTransferHistory(ctx context.Context, id int64) error {
-	_, err := d.Exec(ctx, `DELETE FROM transferhistory WHERE id = ?`, id)
+	_, err := d.DeleteTransferHistoryChecked(ctx, id)
 	return err
 }
 
-// DeleteTransferHistoryChecked 删除指定整理历史记录并返回是否实际存在并删除。
+// DeleteTransferHistoryChecked 在单个事务内先解绑关联 strm_record.transfer_id 再删除指定整理历史记录，返回是否实际存在并删除。
 func (d *DB) DeleteTransferHistoryChecked(ctx context.Context, id int64) (bool, error) {
-	res, err := d.Exec(ctx, `DELETE FROM transferhistory WHERE id = ?`, id)
-	if err != nil {
-		return false, err
+	if id <= 0 {
+		return false, nil
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	var deleted bool
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE strm_record SET transfer_id = NULL WHERE transfer_id = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `DELETE FROM transferhistory WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		deleted = n > 0
+		return nil
+	})
+	return deleted, err
+}
+
+// DeleteTransferHistories 在单个事务内批量解绑关联 strm_record.transfer_id 并删除多条整理历史记录（保留 strm_record 本体）。
+func (d *DB) DeleteTransferHistories(ctx context.Context, ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	if len(uniq) == 0 {
+		return 0, nil
+	}
+	var totalDeleted int64
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		const chunkSize = 500
+		for start := 0; start < len(uniq); start += chunkSize {
+			end := start + chunkSize
+			if end > len(uniq) {
+				end = len(uniq)
+			}
+			chunk := uniq[start:end]
+			placeholders := make([]string, len(chunk))
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args[i] = id
+			}
+			inClause := strings.Join(placeholders, ",")
+			if _, err := tx.Exec(ctx, `UPDATE strm_record SET transfer_id = NULL WHERE transfer_id IN (`+inClause+`)`, args...); err != nil {
+				return err
+			}
+			res, err := tx.Exec(ctx, `DELETE FROM transferhistory WHERE id IN (`+inClause+`)`, args...)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			totalDeleted += n
+		}
+		return nil
+	})
+	return totalDeleted, err
+}
+
+// PurgeTransferHistoryBefore 在单个事务内解绑即将过期清理的 strm_record.transfer_id 并删除指定日期之前的整理历史记录。
+func (d *DB) PurgeTransferHistoryBefore(ctx context.Context, cutoff string) (int64, error) {
+	cutoff = strings.TrimSpace(cutoff)
+	if cutoff == "" {
+		return 0, nil
+	}
+	var deleted int64
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `
+			UPDATE strm_record
+			SET transfer_id = NULL
+			WHERE transfer_id IN (
+				SELECT id FROM transferhistory
+				WHERE date IS NOT NULL AND date <> '' AND date < ?
+			)`, cutoff); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, `DELETE FROM transferhistory WHERE date IS NOT NULL AND date <> '' AND date < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	return deleted, err
 }
 
 // IsCloudGuardTransferError 判断整理失败原因是否属于 115 CloudGuard 风控冷却或限流拦截。

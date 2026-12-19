@@ -1447,6 +1447,12 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 	err := s.db.WithTx(ctx, func(tx *db.Tx) error {
 		if srcTrim != "" {
 			if rec.Status {
+				if _, uerr := tx.Exec(ctx,
+					`UPDATE strm_record SET transfer_id = NULL WHERE transfer_id IN (SELECT id FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?)`,
+					srcTrim, normSrcStorage,
+				); uerr != nil {
+					return uerr
+				}
 				if _, derr := tx.Exec(ctx,
 					`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?`,
 					srcTrim, normSrcStorage,
@@ -1464,6 +1470,12 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 							rec.ErrMsg = db.FormatCloudGuardRetryErrMsg(rec.ErrMsg, prevCnt+1)
 						}
 					}
+				}
+				if _, uerr := tx.Exec(ctx,
+					`UPDATE strm_record SET transfer_id = NULL WHERE transfer_id IN (SELECT id FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?)`,
+					srcTrim, normSrcStorage, false,
+				); uerr != nil {
+					return uerr
 				}
 				if _, derr := tx.Exec(ctx,
 					`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?`,
