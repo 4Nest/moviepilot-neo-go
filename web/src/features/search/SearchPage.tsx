@@ -726,7 +726,7 @@ export default function SearchPage() {
   const remainingRejected = Math.max(0, rejectedResults.length - visibleRejected.length)
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-4">
       {/* ==================== 第 1 层：页头 + 轻量命中/过滤摘要合一（消除常驻诊断大条） ==================== */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -844,7 +844,7 @@ export default function SearchPage() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="min-w-[208px]">
-                <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">过滤规则快切重搜</div>
+                <div className="px-2.5 py-1 mp-text-ui font-medium text-[var(--fg-muted)]">过滤规则快切重搜</div>
                 <DropdownMenuItem onSelect={() => handleRuleSwitch('')} className="justify-between">
                   <span>按默认规则重搜</span>
                   {activeRuleGroups === '' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
@@ -859,7 +859,7 @@ export default function SearchPage() {
                 {ruleProfiles.length > 0 && (
                   <>
                     <DropdownMenuSeparator />
-                    <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">过滤规则组（L1-L3）</div>
+                    <div className="px-2.5 py-1 mp-text-ui font-medium text-[var(--fg-muted)]">过滤规则组（L1-L3）</div>
                     {ruleProfiles.map(group => (
                       <DropdownMenuItem
                         key={group.name}
@@ -934,7 +934,7 @@ export default function SearchPage() {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="min-w-[180px]">
-                  <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">视图模式</div>
+                  <div className="px-2.5 py-1 mp-text-ui font-medium text-[var(--fg-muted)]">视图模式</div>
                   <DropdownMenuItem
                     onSelect={() => persistViewType('card')}
                     className="justify-between"
@@ -982,7 +982,7 @@ export default function SearchPage() {
       {searching && (
         <div className="mp-well px-3.5 py-2.5 space-y-2">
           <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
               <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)] shrink-0" />
               <span className="text-xs font-medium text-[var(--fg-primary)] truncate">
                 {progress.text || '正在检索站点...'}
@@ -991,7 +991,7 @@ export default function SearchPage() {
                 <button
                   type="button"
                   onClick={() => setProgressSitesOpen(v => !v)}
-                  className="mp-touch-target inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer shrink-0 tabular-nums"
+                  className="mp-touch-target inline-flex items-center gap-0.5 mp-text-ui text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer shrink-0 tabular-nums"
                 >
                   <span>
                     {progress.sites.filter(s => s.status === 'done' || s.status === 'error').length}/{progress.sites.length} 站
@@ -1019,7 +1019,7 @@ export default function SearchPage() {
                 <span
                   key={st.site_name}
                   className={cn(
-                    'inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] tabular-nums',
+                    'inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 mp-text-ui tabular-nums',
                     st.status === 'error'
                       ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
                       : st.status === 'done'
@@ -1062,7 +1062,7 @@ export default function SearchPage() {
             ))}
           </ProgressiveGrid>
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-[106px] w-full rounded-xl" />
             ))}
@@ -1226,7 +1226,7 @@ export default function SearchPage() {
           )}
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {visibleRows.map((ctx, idx) => {
             const key = getTorrentUniqueKey(ctx, idx)
             const isDownloaded = Boolean(
@@ -1375,7 +1375,7 @@ export default function SearchPage() {
             </div>
 
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-[var(--fg-muted)]">各站点命中分布</div>
+              <div className="mp-text-ui font-semibold text-[var(--fg-muted)]">各站点命中分布</div>
               {diagnosticsSummary.sites.length === 0 ? (
                 <div className="text-[var(--fg-muted)]">暂无站点统计</div>
               ) : (
@@ -1386,7 +1386,7 @@ export default function SearchPage() {
                       className="inline-flex items-center gap-1.5 h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] tabular-nums"
                     >
                       <span className="font-medium text-[var(--fg-primary)] mp-privacy">{site}</span>
-                      <span className="text-[11px] text-[var(--fg-muted)]">{count}</span>
+                      <span className="mp-text-ui text-[var(--fg-muted)]">{count}</span>
                     </span>
                   ))}
                 </div>
@@ -1394,7 +1394,7 @@ export default function SearchPage() {
             </div>
 
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-[var(--fg-muted)]">硬门槛拦截原因（L1）</div>
+              <div className="mp-text-ui font-semibold text-[var(--fg-muted)]">硬门槛拦截原因（L1）</div>
               {diagnosticsSummary.reasons.length === 0 ? (
                 <div className="text-[var(--fg-muted)]">无拦截记录</div>
               ) : (
@@ -1405,7 +1405,7 @@ export default function SearchPage() {
                       className="inline-flex items-center gap-1.5 h-6 px-2 rounded-[6px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] tabular-nums"
                     >
                       <span className="truncate max-w-[260px]">{reason}</span>
-                      <span className="text-[11px] font-semibold">{count}</span>
+                      <span className="mp-text-ui font-semibold">{count}</span>
                     </span>
                   ))}
                 </div>

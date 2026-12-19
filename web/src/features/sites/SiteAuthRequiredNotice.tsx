@@ -63,7 +63,7 @@ export function SiteAuthRequiredNotice({
         role="status"
         data-testid="site-auth-required-notice"
         className={cn(
-          'rounded-[10px] bg-[var(--status-warn-soft)] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-xs',
+          'rounded-[10px] bg-[var(--status-warn-soft)] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs',
           className,
         )}
       >
@@ -87,7 +87,7 @@ export function SiteAuthRequiredNotice({
             <ArrowRight className="h-3 w-3" />
           </Button>
         ) : (
-          <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
+          <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
             请联系管理员完成站点认证
           </span>
         )}

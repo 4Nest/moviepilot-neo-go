@@ -237,7 +237,7 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             type="button"
             aria-label="清空搜索"
             onClick={handleClear}
-            className="mp-touch-target absolute right-1 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+            className="mp-touch-target absolute right-1 h-6 w-6 rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>
@@ -375,7 +375,7 @@ export function Surface({ className, padding = 'md', interactive = false, recess
         recessed && interactive && 'transition-colors duration-150 hover:bg-[var(--tile-hover-bg)]',
         {
           'p-0': padding === 'none',
-          'p-3.5': padding === 'sm',
+          'p-4': padding === 'sm',
           'p-4 sm:p-5': padding === 'md',
           'p-5 sm:p-6': padding === 'lg',
         },
@@ -403,7 +403,7 @@ export function Well({ className, padding = 'sm', interactive = false, selected 
         selected && 'is-selected',
         {
           'p-0': padding === 'none',
-          'p-2.5': padding === 'xs',
+          'p-2': padding === 'xs',
           'p-3': padding === 'sm',
           'p-4': padding === 'md',
           'p-5': padding === 'lg',
@@ -425,9 +425,9 @@ export interface PageHeaderProps {
 
 export function PageHeader({ title, description, actions, meta, className }: PageHeaderProps) {
   return (
-    <div className={cn('flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between', className)}>
+    <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between', className)}>
       <div className="min-w-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7">{title}</h1>
           {meta}
         </div>
@@ -452,7 +452,7 @@ export function SectionHeader({
   return (
     <div className={cn('flex items-center justify-between gap-3', className)}>
       <div className="min-w-0">
-        <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
+        <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
         {description && <p className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{description}</p>}
       </div>
       {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}

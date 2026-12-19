@@ -42,7 +42,7 @@ export interface SiteSettingsTabProps {
 }
 
 const INLINE_COPY_BTN_CLS =
-  'mp-touch-target absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1'
+  'mp-touch-target absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1'
 
 /**
  * 站点配置 Tab（统一收口：站点认证 + CookieCloud 同步 + 健康与熔断保护）：
@@ -418,7 +418,7 @@ export function SiteSettingsTab({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Card 1: CookieCloud 同步 */}
         <section className="mp-setting-card overflow-hidden xl:col-span-7 flex flex-col">
-          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-[var(--fg-primary)]">CookieCloud 同步</h2>
@@ -441,7 +441,7 @@ export function SiteSettingsTab({
             </div>
           </header>
 
-          <div className="p-4 space-y-3.5 flex-1">
+          <div className="p-4 space-y-4 flex-1">
             <div className="mp-switch-card flex items-center justify-between gap-3 min-h-[38px] px-3 py-1.5">
               <label
                 htmlFor={`${formId}-cc-enable-local`}
@@ -450,7 +450,7 @@ export function SiteSettingsTab({
                 <span className="text-xs font-medium text-[var(--fg-primary)]">
                   启用内置本地 CookieCloud 服务
                 </span>
-                <span className="block text-[11px] text-[var(--fg-muted)] mt-0.5">
+                <span className="block text-xs text-[var(--fg-muted)] mt-0.5">
                   浏览器 CookieCloud 扩展可直接加密推送至本机
                 </span>
               </label>
@@ -613,7 +613,7 @@ export function SiteSettingsTab({
           ref={siteAuthSectionRef}
           className="mp-setting-card overflow-hidden xl:col-span-5 flex flex-col scroll-mt-20"
         >
-          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+          <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
               <div className="min-w-0">
@@ -625,7 +625,7 @@ export function SiteSettingsTab({
                   {siteAuthQ.data?.in_grace_period && <Badge tone="warn">离线宽限中</Badge>}
                 </div>
                 {siteAuthQ.data?.primary_site && (
-                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 truncate">
+                  <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums mt-0.5 truncate">
                     <span className="mp-privacy">{siteAuthQ.data.primary_site}</span>
                     {siteAuthQ.data.last_verified_at ? ` · ${formatRelativeTime(siteAuthQ.data.last_verified_at)}` : ''}
                   </div>
@@ -634,7 +634,7 @@ export function SiteSettingsTab({
             </div>
           </header>
 
-          <div className="p-[18px] space-y-3.5 flex-1">
+          <div className="p-[18px] space-y-4 flex-1">
             {siteAuthQ.data && !siteAuthQ.data.authenticated && (
               <InlineNote tone="warn">
                 尚未完成站点认证，请任选下方支持的认证站点并填写对应凭据，验证通过后即可解锁私有站点管理、资源搜索与自动订阅功能。
@@ -653,7 +653,7 @@ export function SiteSettingsTab({
 
       {/* 行 2：健康与熔断保护（左阈值配置｜右异常熔断列表） */}
       <section className="mp-setting-card overflow-hidden">
-        <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+        <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <ShieldAlert className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
             <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康熔断与站点推送</h2>
@@ -696,7 +696,7 @@ export function SiteSettingsTab({
         </header>
 
         <div className="p-[18px] space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-end">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
             <div>
               <Label htmlFor={`${formId}-fail-threshold`}>连续失败熔断阈值</Label>
               <NumberInput
@@ -766,7 +766,7 @@ export function SiteSettingsTab({
                       <span className="text-[var(--fg-muted)] tabular-nums">连续失败 {st.consecutive_fails ?? 0} 次</span>
                     </div>
                     {st.last_error && (
-                      <div className="mt-0.5 text-[11px] text-[var(--status-err)] truncate mp-privacy">
+                      <div className="mt-0.5 text-xs text-[var(--status-err)] truncate mp-privacy">
                         {st.last_error}
                       </div>
                     )}

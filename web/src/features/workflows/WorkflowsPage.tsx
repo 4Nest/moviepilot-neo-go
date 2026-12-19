@@ -173,7 +173,7 @@ function WorkflowSmoothStepEdge({
               pointerEvents: 'all',
             }}
             className={cn(
-              'nodrag nopan max-w-[92px] truncate rounded-md border px-2 py-0.5 text-[11px] font-medium leading-4 bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] select-none',
+              'nodrag nopan max-w-[92px] truncate rounded-md border px-2 py-0.5 mp-text-ui font-medium leading-4 bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] select-none',
               simState === 'matched'
                 ? 'border-[var(--status-ok)]/60 text-[var(--status-ok)]'
                 : selected
@@ -921,7 +921,7 @@ function WorkflowCanvasWorkspace({
               <Maximize2 className="h-3.5 w-3.5" />
             </Button>
 
-            <span className="hidden md:inline-flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] text-[11px] text-[var(--fg-muted)] tabular-nums">
+            <span className="hidden md:inline-flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] mp-text-ui text-[var(--fg-muted)] tabular-nums">
               {nodes.length} 节点 · {edges.length} 连线
             </span>
           </div>
@@ -936,7 +936,7 @@ function WorkflowCanvasWorkspace({
                     aria-label={`${currentScenarioMeta.safetyTag}：${currentScenarioMeta.description}`}
                     className="inline-flex items-center cursor-help rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
                   >
-                    <Badge tone={currentScenarioMeta.tone} className="shrink-0 text-[11px]">
+                    <Badge tone={currentScenarioMeta.tone} className="shrink-0 mp-text-ui">
                       {currentScenarioMeta.safetyTag}
                     </Badge>
                   </button>
@@ -987,7 +987,7 @@ function WorkflowCanvasWorkspace({
                 key={entry.id}
                 type="button"
                 onClick={() => focusNodeById(entry.id)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-surface)]/80 hover:bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--status-err)] underline-offset-2 hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)]/80 hover:bg-[var(--bg-surface)] mp-text-ui font-medium text-[var(--status-err)] underline-offset-2 hover:underline cursor-pointer"
                 title={entry.message}
               >
                 <span>{entry.label}</span>
@@ -1061,7 +1061,7 @@ function WorkflowCanvasWorkspace({
           {/* 空画布友好引导（节点库收起时允许直接点击「打开节点库」） */}
           {nodes.length === 0 && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
-              <div className="max-w-xs text-center space-y-2.5 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-6 py-5">
+              <div className="max-w-xs text-center space-y-3 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-6 py-5">
                 <div className="mx-auto h-9 w-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center">
                   <WorkflowIcon className="h-4.5 w-4.5" />
                 </div>
@@ -1086,7 +1086,7 @@ function WorkflowCanvasWorkspace({
             <div
               role="status"
               aria-live="polite"
-              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[var(--z-popover)] max-w-[min(420px,calc(100%-24px))] flex items-center gap-2.5 px-3.5 py-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] [box-shadow:var(--menu-shadow)] text-xs text-[var(--fg-primary)]"
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[var(--z-popover)] max-w-[min(420px,calc(100%-24px))] flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] [box-shadow:var(--menu-shadow)] text-xs text-[var(--fg-primary)]"
             >
               <span className="truncate">{undoBanner.message}</span>
               <Button size="xs" variant="tonal" onClick={onUndoBannerUndo} className="shrink-0">
@@ -1122,7 +1122,7 @@ function WorkflowCanvasWorkspace({
                     aria-expanded={diagnosticsExpanded}
                     onClick={() => setDiagnosticsExpanded(v => !v)}
                     className={cn(
-                      'inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer transition-colors',
+                      'inline-flex items-center gap-1 px-2 py-0.5 rounded-md mp-text-ui font-medium cursor-pointer transition-colors',
                       diagHasError
                         ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
                         : diagHasWarn
@@ -1141,7 +1141,7 @@ function WorkflowCanvasWorkspace({
                     {diagnosticsExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
                   </button>
                 )}
-                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
                   {simResult.execution_order.length} 步
                 </span>
               </div>
@@ -1158,7 +1158,7 @@ function WorkflowCanvasWorkspace({
                       className="px-3.5 py-1.5 flex items-start justify-between gap-2 text-xs"
                     >
                       <div className="flex items-start gap-2 min-w-0 flex-1">
-                        <Badge tone={getSimDiagnosticLevelTone(diag.level)} className="shrink-0 mt-0.5 text-[11px]">
+                        <Badge tone={getSimDiagnosticLevelTone(diag.level)} className="shrink-0 mt-0.5 mp-text-ui">
                           {formatSimDiagnosticLevelLabel(diag.level)}
                         </Badge>
                         {clickable ? (
@@ -1183,7 +1183,7 @@ function WorkflowCanvasWorkspace({
                         <button
                           type="button"
                           onClick={() => diag.node_id && focusNodeById(diag.node_id)}
-                          className="shrink-0 text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                          className="shrink-0 mp-text-ui font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                         >
                           定位节点
                         </button>
@@ -1259,7 +1259,7 @@ function WorkflowCanvasWorkspace({
               <div className="p-4 space-y-4">
                 {/* 节点检查器带图标头部 */}
                 <div className="pb-3 border-b border-[var(--mp-hairline)] flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
                     <div
                       className={cn(
                         'h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0',
@@ -1273,10 +1273,10 @@ function WorkflowCanvasWorkspace({
                         {selectedNode.data.label}
                       </h3>
                       <div className="mt-0.5 flex items-center gap-1.5">
-                        <span className={cn('px-1.5 py-[1px] rounded text-[11px] font-medium', catMeta.badgeClass)}>
+                        <span className={cn('px-1.5 py-[1px] rounded-md mp-text-ui font-medium', catMeta.badgeClass)}>
                           {catMeta.label}
                         </span>
-                        <span className="font-mono text-[11px] text-[var(--fg-muted)] truncate">
+                        <span className="font-mono mp-text-ui text-[var(--fg-muted)] truncate">
                           {selectedNode.data.actionType}
                         </span>
                       </div>
@@ -1357,7 +1357,7 @@ function WorkflowCanvasWorkspace({
                   />
 
                   {/* 节点运行策略 */}
-                  <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-2.5">
+                  <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)]">
                       <ShieldAlert className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       节点运行策略
@@ -1421,7 +1421,7 @@ function WorkflowCanvasWorkspace({
 
                     {/* 上游输入节点 */}
                     <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-[var(--fg-muted)]">
+                      <div className="mp-text-ui font-medium text-[var(--fg-muted)]">
                         上游节点（{upstreamEdges.length}）
                       </div>
                       {upstreamEdges.length > 0 && (
@@ -1448,7 +1448,7 @@ function WorkflowCanvasWorkspace({
                                       setSelectedEdgeId(edge.id)
                                       setSelectedNodeId(null)
                                     }}
-                                    className="px-1.5 py-0.5 rounded text-[11px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
+                                    className="px-1.5 py-0.5 rounded-md mp-text-ui bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
                                     title="配置此连线分支条件"
                                   >
                                     {edge.data?.condition ? '条件' : '编辑边'}
@@ -1457,7 +1457,7 @@ function WorkflowCanvasWorkspace({
                                     type="button"
                                     aria-label={`移除上游连线：${srcLabel}`}
                                     onClick={() => onDeleteElements([], [edge.id])}
-                                    className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
+                                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
                                   >
                                     <X className="h-3 w-3" />
                                   </button>
@@ -1498,7 +1498,7 @@ function WorkflowCanvasWorkspace({
 
                     {/* 下游输出节点 */}
                     <div className="space-y-1.5">
-                      <div className="text-[11px] font-medium text-[var(--fg-muted)]">
+                      <div className="mp-text-ui font-medium text-[var(--fg-muted)]">
                         下游节点（{downstreamEdges.length}）
                       </div>
                       {downstreamEdges.length > 0 && (
@@ -1525,7 +1525,7 @@ function WorkflowCanvasWorkspace({
                                       setSelectedEdgeId(edge.id)
                                       setSelectedNodeId(null)
                                     }}
-                                    className="px-1.5 py-0.5 rounded text-[11px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
+                                    className="px-1.5 py-0.5 rounded-md mp-text-ui bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
                                     title="配置此连线分支条件"
                                   >
                                     {edge.data?.condition ? '条件' : '编辑边'}
@@ -1534,7 +1534,7 @@ function WorkflowCanvasWorkspace({
                                     type="button"
                                     aria-label={`移除下游连线：${tgtLabel}`}
                                     onClick={() => onDeleteElements([], [edge.id])}
-                                    className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
+                                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
                                   >
                                     <X className="h-3 w-3" />
                                   </button>
@@ -1583,7 +1583,7 @@ function WorkflowCanvasWorkspace({
                           {formatWorkflowSimNodeStateLabel(simNode.state)}
                         </Badge>
                       </div>
-                      <div className="mp-well p-2.5 text-xs text-[var(--fg-secondary)] leading-4.5">
+                      <div className="mp-well p-3 text-xs text-[var(--fg-secondary)] leading-4.5">
                         {simNode.message || '无附加消息'}
                       </div>
                       {simNode.preview_items && simNode.preview_items.length > 0 && (
@@ -1591,12 +1591,12 @@ function WorkflowCanvasWorkspace({
                           {simNode.preview_items.slice(0, 5).map((item, idx) => (
                             <div
                               key={idx}
-                              className="px-2.5 py-1.5 rounded-lg bg-[var(--tile-bg)] text-[11px] text-[var(--fg-primary)] truncate"
+                              className="px-2.5 py-1.5 rounded-lg bg-[var(--tile-bg)] mp-text-ui text-[var(--fg-primary)] truncate"
                               title={item.title}
                             >
                               {item.title}
                               {item.subtitle && (
-                                <div className="text-[11px] text-[var(--fg-muted)] truncate">{item.subtitle}</div>
+                                <div className="text-xs text-[var(--fg-muted)] truncate">{item.subtitle}</div>
                               )}
                             </div>
                           ))}
@@ -1611,14 +1611,14 @@ function WorkflowCanvasWorkspace({
         ) : selectedEdge ? (
           <div className="p-4 space-y-4">
             <div className="pb-3 border-b border-[var(--mp-hairline)] flex items-start justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
                 <div className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                   <GitBranch className="h-4 w-4" />
                 </div>
                 <div className="min-w-0">
                   <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">连线分支条件</h3>
                   {selectedEdgeEndpoints && (
-                    <div className="mt-0.5 flex items-center gap-1 text-[11px] text-[var(--fg-muted)] truncate">
+                    <div className="mt-0.5 flex items-center gap-1 text-xs text-[var(--fg-muted)] truncate">
                       <span className="truncate max-w-[96px]">{selectedEdgeEndpoints.sourceLabel}</span>
                       <ArrowRight className="h-3 w-3 shrink-0" />
                       <span className="truncate max-w-[96px]">{selectedEdgeEndpoints.targetLabel}</span>
@@ -1679,7 +1679,7 @@ function WorkflowCanvasWorkspace({
               </div>
 
               <div className="space-y-1.5">
-                <div className="text-[11px] font-medium text-[var(--fg-muted)]">常用条件模板</div>
+                <div className="mp-text-ui font-medium text-[var(--fg-muted)]">常用条件模板</div>
                 <div className="flex flex-wrap gap-1.5">
                   {EDGE_CONDITION_PRESETS.map(preset => (
                     <button
@@ -1699,7 +1699,7 @@ function WorkflowCanvasWorkspace({
                           ),
                         )
                       }}
-                      className="px-2 py-1 rounded-md text-[11px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                      className="px-2 py-1 rounded-md mp-text-ui bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                     >
                       {preset.label}
                     </button>
@@ -1707,7 +1707,7 @@ function WorkflowCanvasWorkspace({
                 </div>
               </div>
 
-              <div className="mp-well p-3 text-[11px] text-[var(--fg-muted)] leading-5 space-y-1">
+              <div className="mp-well p-3 text-xs text-[var(--fg-muted)] leading-5 space-y-1">
                 <div>支持安全表达式运算，如 <code className="font-mono text-[var(--fg-secondary)]">==</code>、<code className="font-mono text-[var(--fg-secondary)]">&gt;</code>、<code className="font-mono text-[var(--fg-secondary)]">and</code>、<code className="font-mono text-[var(--fg-secondary)]">in</code>。</div>
                 <div>
                   可用上下文变量：<code className="font-mono text-[var(--fg-secondary)]">torrents</code>、<code className="font-mono text-[var(--fg-secondary)]">medias</code>、<code className="font-mono text-[var(--fg-secondary)]">downloads</code>、<code className="font-mono text-[var(--fg-secondary)]">fileitems</code>、<code className="font-mono text-[var(--fg-secondary)]">last</code>。
@@ -1721,7 +1721,7 @@ function WorkflowCanvasWorkspace({
               <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">工作流概要</h3>
               <span
                 className={cn(
-                  'h-5 px-2 rounded-full text-[11px] font-medium inline-flex items-center gap-1.5',
+                  'h-5 px-2 rounded-full mp-text-ui font-medium inline-flex items-center gap-1.5',
                   getWfStateMeta(editorWf.state).pillClass,
                 )}
               >
@@ -1758,7 +1758,7 @@ function WorkflowCanvasWorkspace({
 
             {/* 分类节点统计 */}
             <div className="space-y-2">
-              <div className="text-[11px] font-medium text-[var(--fg-muted)]">节点构成</div>
+              <div className="mp-text-ui font-medium text-[var(--fg-muted)]">节点构成</div>
               <div className="grid grid-cols-2 gap-1.5">
                 {categoryBreakdown.map(({ meta, count }) => (
                   <div
@@ -2622,7 +2622,7 @@ export default function WorkflowsPage() {
                   )}
                 >
                   {/* 顶部：图标盒 + 主标题按钮（after:inset-0 覆盖整卡） + 触发方式胶囊 + 状态灯胶囊 + 更多菜单 */}
-                  <div className="px-4 pt-3.5 pb-2.5 flex items-start gap-2.5 min-w-0">
+                  <div className="px-4 pt-3.5 pb-2.5 flex items-start gap-2 min-w-0">
                     <div
                       className={cn(
                         'h-9 w-9 rounded-[10px] inline-flex items-center justify-center shrink-0 mt-0.5',
@@ -2650,7 +2650,7 @@ export default function WorkflowsPage() {
                         </button>
                       </h2>
                       <div className="mt-1 flex items-center gap-1.5 min-w-0">
-                        <span className="px-1.5 py-[1px] rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
+                        <span className="px-1.5 py-[1px] rounded-md mp-text-ui font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
                           {trig.label}
                         </span>
                         <span
@@ -2668,7 +2668,7 @@ export default function WorkflowsPage() {
                     <div className="relative z-10 flex items-center gap-1 shrink-0">
                       <span
                         className={cn(
-                          'h-[22px] px-2 rounded-full text-[11px] font-medium inline-flex items-center gap-1.5 leading-none',
+                          'h-[22px] px-2 rounded-full mp-text-ui font-medium inline-flex items-center gap-1.5 leading-none',
                           st.pillClass,
                         )}
                       >
@@ -2721,11 +2721,11 @@ export default function WorkflowsPage() {
 
                   {/* 中部：可视化极简节点步骤链条预览 */}
                   <div className="mx-4 my-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface-recessed)] space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)] tabular-nums">
+                    <div className="flex items-center justify-between mp-text-ui text-[var(--fg-muted)] tabular-nums">
                       <span className="inline-flex items-center gap-1.5">
                         <span>流程链条</span>
                         {preview.total > 1 && preview.flowCount === 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-medium leading-none">
+                          <span className="px-1.5 py-0.5 rounded-md bg-[var(--status-warn-soft)] text-[var(--status-warn)] mp-text-ui font-medium leading-none">
                             未连线
                           </span>
                         )}
@@ -2755,7 +2755,7 @@ export default function WorkflowsPage() {
                             <div key={step.id} className="inline-flex items-center gap-1 max-w-full">
                               <span
                                 className={cn(
-                                  'inline-flex items-center gap-1 px-2 py-[3px] rounded-md text-[11px] font-medium max-w-[116px] leading-none',
+                                  'inline-flex items-center gap-1 px-2 py-[3px] rounded-md mp-text-ui font-medium max-w-[116px] leading-none',
                                   stepTone,
                                 )}
                                 title={step.name}
@@ -2767,13 +2767,13 @@ export default function WorkflowsPage() {
                                 (preview.flowCount > 0 ? (
                                   <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0 opacity-60" />
                                 ) : (
-                                  <span className="text-[11px] text-[var(--fg-muted)] opacity-55 px-0.5">·</span>
+                                  <span className="mp-text-ui text-[var(--fg-muted)] opacity-55 px-0.5">·</span>
                                 ))}
                             </div>
                           )
                         })}
                         {overflowSteps > 0 && (
-                          <span className="px-1.5 py-[3px] rounded-md text-[11px] font-medium tabular-nums bg-[var(--tile-bg)] text-[var(--fg-muted)] leading-none">
+                          <span className="px-1.5 py-[3px] rounded-md mp-text-ui font-medium tabular-nums bg-[var(--tile-bg)] text-[var(--fg-muted)] leading-none">
                             +{overflowSteps}
                           </span>
                         )}
@@ -2827,7 +2827,7 @@ export default function WorkflowsPage() {
                         }}
                         title="立即运行"
                         aria-label={`立即执行：${wf.name}`}
-                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] mp-text-ui font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <Play className="h-3 w-3 shrink-0" />
                         <span>立即运行</span>
@@ -2837,7 +2837,7 @@ export default function WorkflowsPage() {
                         type="button"
                         onClick={() => openCanvasEditor(wf)}
                         title="编辑画布"
-                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        className="h-9 px-2.5 sm:h-[26px] sm:px-2 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] mp-text-ui font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
                       >
                         <Sliders className="h-3 w-3 shrink-0" />
                         <span>编辑画布</span>
@@ -3003,20 +3003,20 @@ export default function WorkflowsPage() {
               ) : (
                 <DialogBody className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="mp-well p-3.5">
-                      <div className="text-[11px] text-[var(--fg-muted)]">当前状态</div>
+                    <div className="mp-well p-4">
+                      <div className="mp-text-ui text-[var(--fg-muted)]">当前状态</div>
                       <div className="mt-1 text-sm font-semibold text-[var(--fg-primary)]">
                         {getWfStateMeta(editorWf.state).label}
                       </div>
                     </div>
-                    <div className="mp-well p-3.5">
-                      <div className="text-[11px] text-[var(--fg-muted)]">累计运行</div>
+                    <div className="mp-well p-4">
+                      <div className="mp-text-ui text-[var(--fg-muted)]">累计运行</div>
                       <div className="mt-1 text-sm font-semibold tabular-nums text-[var(--fg-primary)]">
                         {editorWf.run_count ?? 0} 次
                       </div>
                     </div>
-                    <div className="mp-well p-3.5">
-                      <div className="text-[11px] text-[var(--fg-muted)]">最近执行时间</div>
+                    <div className="mp-well p-4">
+                      <div className="mp-text-ui text-[var(--fg-muted)]">最近执行时间</div>
                       <div className="mt-1 text-sm font-semibold tabular-nums text-[var(--fg-primary)]">
                         {editorWf.last_time ? formatRelativeTime(editorWf.last_time) : '从未执行'}
                       </div>
@@ -3024,7 +3024,7 @@ export default function WorkflowsPage() {
                   </div>
 
                   {editorWf.result && (
-                    <div className="mp-well p-3.5 space-y-1">
+                    <div className="mp-well p-4 space-y-1">
                       <div className="text-xs font-medium text-[var(--fg-secondary)]">最近执行结果</div>
                       <div className="font-mono text-xs text-[var(--fg-primary)] whitespace-pre-wrap break-all mp-privacy">
                         {editorWf.result}
@@ -3033,7 +3033,7 @@ export default function WorkflowsPage() {
                   )}
 
                   {/* 模拟推演模式与安全说明 */}
-                  <div className="mp-well p-3.5 space-y-3">
+                  <div className="mp-well p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-xs font-semibold text-[var(--fg-primary)]">Dry-Run 模拟推演模式</div>
                       <div className="flex items-center gap-2">
@@ -3061,7 +3061,7 @@ export default function WorkflowsPage() {
                             type="button"
                             onClick={() => setSimScenario(item.value)}
                             className={cn(
-                              'text-left rounded-lg p-2.5 border transition-colors cursor-pointer space-y-1',
+                              'text-left rounded-lg p-3 border transition-colors cursor-pointer space-y-1',
                               active
                                 ? 'bg-[var(--accent-soft)]/50 border-[var(--accent-primary)]/60'
                                 : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]',
@@ -3069,11 +3069,11 @@ export default function WorkflowsPage() {
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-semibold text-[var(--fg-primary)]">{item.label}</span>
-                              <Badge tone={item.tone} className="text-[11px]">
+                              <Badge tone={item.tone} className="mp-text-ui">
                                 {item.safetyTag}
                               </Badge>
                             </div>
-                            <p className="text-[11px] text-[var(--fg-secondary)] leading-4.5">{item.description}</p>
+                            <p className="text-xs text-[var(--fg-secondary)] leading-4.5">{item.description}</p>
                           </button>
                         )
                       })}
@@ -3082,7 +3082,7 @@ export default function WorkflowsPage() {
 
                   {/* 完整 Dry-Run 诊断清单 */}
                   {simResult && simResult.diagnostics && simResult.diagnostics.length > 0 && (
-                    <div className="mp-well p-3.5 space-y-2">
+                    <div className="mp-well p-4 space-y-2">
                       <button
                         type="button"
                         aria-expanded={overviewDiagExpanded}
@@ -3127,7 +3127,7 @@ export default function WorkflowsPage() {
                                 className="py-2 flex items-start justify-between gap-2 text-xs"
                               >
                                 <div className="flex items-start gap-2 min-w-0 flex-1">
-                                  <Badge tone={getSimDiagnosticLevelTone(diag.level)} className="shrink-0 mt-0.5 text-[11px]">
+                                  <Badge tone={getSimDiagnosticLevelTone(diag.level)} className="shrink-0 mt-0.5 mp-text-ui">
                                     {formatSimDiagnosticLevelLabel(diag.level)}
                                   </Badge>
                                   <div className="min-w-0 flex-1">
@@ -3141,7 +3141,7 @@ export default function WorkflowsPage() {
                                   <button
                                     type="button"
                                     onClick={() => focusNodeInCanvas(matchedNode.id)}
-                                    className="shrink-0 text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                                    className="shrink-0 mp-text-ui font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                                   >
                                     定位节点
                                   </button>
@@ -3155,7 +3155,7 @@ export default function WorkflowsPage() {
                   )}
 
                   {simResult && (
-                    <div className="mp-well p-3.5 space-y-2">
+                    <div className="mp-well p-4 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-[var(--fg-primary)]">
                           最近 Dry-Run 推演轨迹（{formatSimScenarioLabel(simResult.scenario)}）
@@ -3172,7 +3172,7 @@ export default function WorkflowsPage() {
                           return (
                             <div key={nodeId} className="py-2 flex items-center justify-between gap-2 text-xs">
                               <div className="flex items-center gap-2 min-w-0 flex-1">
-                                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">#{idx + 1}</span>
+                                <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">#{idx + 1}</span>
                                 {existsInCanvas ? (
                                   <button
                                     type="button"
@@ -3209,7 +3209,7 @@ export default function WorkflowsPage() {
             <DialogTitle>{metaDialogWf?.id ? '编辑工作流信息' : '新建工作流'}</DialogTitle>
           </DialogHeader>
           {metaDialogWf && (
-            <DialogBody className="space-y-3.5">
+            <DialogBody className="space-y-4">
               <div>
                 <Label htmlFor={`${formId}-meta-name`}>名称</Label>
                 <Input
@@ -3260,7 +3260,7 @@ export default function WorkflowsPage() {
                       <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 text-xs space-y-0.5">
                         <div className="text-[var(--fg-primary)] font-medium">{cronPreview.description}</div>
                         {cronPreview.nextRunText && (
-                          <div className="text-[var(--fg-muted)] text-[11px] tabular-nums">
+                          <div className="text-[var(--fg-muted)] mp-text-ui tabular-nums">
                             下次触发：{cronPreview.nextRunText}
                           </div>
                         )}

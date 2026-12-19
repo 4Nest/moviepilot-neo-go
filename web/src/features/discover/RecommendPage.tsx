@@ -573,7 +573,7 @@ export default function RecommendPage() {
               {allShelves.map(shelf => {
                 const enabled = draftConfig[shelf.title] ?? true
                 return (
-                  <Well key={shelf.id} padding="xs" className="flex items-center justify-between gap-2.5">
+                  <Well key={shelf.id} padding="xs" className="flex items-center justify-between gap-2">
                     <div className="min-w-0 flex items-center gap-2">
                       <Badge tone="neutral" className="shrink-0">
                         {CATEGORY_LABEL[shelf.category]}

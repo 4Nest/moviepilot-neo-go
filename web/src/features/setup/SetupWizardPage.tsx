@@ -290,7 +290,7 @@ function PrivacyInput({
             if (ok) toast.info('已复制到剪贴板')
             else toast.error('复制失败，请手动选中复制')
           }}
-          className="mp-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+          className="mp-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
         >
           <Copy className="h-3.5 w-3.5" />
         </button>
@@ -1245,7 +1245,7 @@ export default function SetupWizardPage() {
       <main className="max-w-2xl mx-auto space-y-5">
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <span className="h-9 w-9 rounded-[10px] bg-[var(--accent-soft)] border border-[var(--accent-primary)]/25 inline-flex items-center justify-center shrink-0">
               <NeoLogoMark className="h-6 w-6" />
             </span>
@@ -1316,7 +1316,7 @@ export default function SetupWizardPage() {
               >
                 <div className="flex items-center justify-between gap-1">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded text-[11px] font-mono font-semibold bg-[var(--tile-bg)] text-[var(--fg-secondary)] tabular-nums">
+                    <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-md mp-text-ui font-mono font-semibold bg-[var(--tile-bg)] text-[var(--fg-secondary)] tabular-nums">
                       {s.id}
                     </span>
                     <Icon className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
@@ -1326,7 +1326,7 @@ export default function SetupWizardPage() {
                     <AlertCircle aria-label="有待修正项" className="h-3.5 w-3.5 text-[var(--status-err)]" />
                   )}
                   {status === 'skipped' && (
-                    <span className="text-[11px] text-[var(--fg-muted)]">已跳过</span>
+                    <span className="mp-text-ui text-[var(--fg-muted)]">已跳过</span>
                   )}
                 </div>
                 <div className="mt-1.5 text-xs font-medium truncate">{s.title}</div>
@@ -1424,7 +1424,7 @@ export default function SetupWizardPage() {
                   </div>
 
                   <Well padding="sm" className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
                       <Globe className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-[var(--fg-primary)]">索引站点状态</div>
@@ -1549,7 +1549,7 @@ export default function SetupWizardPage() {
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-3.5">
+                    <div className="space-y-4">
                       <p className="text-xs text-[var(--fg-secondary)] leading-5">
                         任选一个支持的 PT 站点并填写对应认证凭据，验证通过后将立即解锁私有站点管理、跨站资源搜索与自动订阅追更。所有敏感参数均采用加密存储，不会写入浏览器本地草稿。
                       </p>
@@ -2325,7 +2325,7 @@ export default function SetupWizardPage() {
                           <span className="truncate">
                             • {item.label}：<span className="text-[var(--fg-primary)]">{item.value}</span>
                           </span>
-                          <span className="shrink-0 text-[11px] text-[var(--accent-text)]">修改</span>
+                          <span className="shrink-0 mp-text-ui text-[var(--accent-text)]">修改</span>
                         </button>
                       ))}
                     </div>

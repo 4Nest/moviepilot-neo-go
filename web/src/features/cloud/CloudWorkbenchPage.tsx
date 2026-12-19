@@ -1579,7 +1579,7 @@ export default function CloudWorkbenchPage() {
           <section className="mp-card overflow-hidden">
             {guardQ.isLoading ? (
               <div className="p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4" aria-label="正在加载 115 账号状态">
-                <div className="flex items-center gap-3.5">
+                <div className="flex items-center gap-3">
                   <Skeleton className="h-11 w-11 rounded-full shrink-0" />
                   <div className="space-y-1.5">
                     <Skeleton className="h-4 w-32" />
@@ -1598,7 +1598,7 @@ export default function CloudWorkbenchPage() {
               </div>
             ) : guardQ.isError ? (
               <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs text-[var(--status-err)]">
+                <div className="flex items-center gap-2 text-xs text-[var(--status-err)]">
                   <ShieldAlert className="h-4 w-4 shrink-0" />
                   <span>
                     加载 115 账号与风控状态失败：
@@ -1620,7 +1620,7 @@ export default function CloudWorkbenchPage() {
             <div className={CLOUD_HERO_GRID_CLASS}>
               {/* 第 1 列：115 账号身份 */}
               {account ? (
-                <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex items-center gap-3 min-w-0">
                   {account.avatar && !avatarErr ? (
                     <div className="h-11 w-11 rounded-full overflow-hidden ring-2 ring-[var(--border-subtle)] bg-[var(--accent-soft)] shrink-0">
                       <img
@@ -1639,7 +1639,7 @@ export default function CloudWorkbenchPage() {
                   )}
                   <div className="flex-1 min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate mp-privacy">
+                      <span className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate mp-privacy">
                         {account.user_name || '115 账号'}
                       </span>
                       {account.vip_level && <Badge tone="info">{account.vip_level}</Badge>}
@@ -1733,7 +1733,7 @@ export default function CloudWorkbenchPage() {
                   onClick={() => openQrModal('oauth')}
                   title="点击管理 115 OpenAPI 授权"
                   className={cn(
-                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
                     hasOpenAPI
                       ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                       : isUnconfigured
@@ -1763,7 +1763,7 @@ export default function CloudWorkbenchPage() {
                       : '点击扫码或手动管理 115 Cookie 通道'
                   }
                   className={cn(
-                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
                     cookieExpired
                       ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
                       : hasCookie
@@ -1795,7 +1795,7 @@ export default function CloudWorkbenchPage() {
                   </span>
                 </button>
 
-                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--bg-surface)]/80 text-[11px] tabular-nums text-[var(--fg-muted)]">
+                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--bg-surface)]/80 mp-text-ui tabular-nums text-[var(--fg-muted)]">
                   <StatusDot status={guardStatusTone} pulse={guardTripped} label={guardStatusLabel} />
                   <span className="hidden sm:inline" title={channelQueueTitle}>
                     {channelQueueSummary}
@@ -1815,7 +1815,7 @@ export default function CloudWorkbenchPage() {
                           / {account.total_format || formatBytes(account.total || 0)}
                         </span>
                       </span>
-                      <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
+                      <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
                         剩 <span className="mp-privacy">{account.remain_format || formatBytes(account.available || 0)}</span>
                       </span>
                     </div>
@@ -1877,9 +1877,9 @@ export default function CloudWorkbenchPage() {
                       : `115 OpenAPI 阶梯冷却 L${guard?.openapi_tier || 1}（Cookie 直链播放不受影响）${guard?.openapi_reason ? `：${guard.openapi_reason}` : ''}`}
                   </span>
                 </div>
-                <div className="flex items-center gap-2.5 shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
                   {guardCooldownText && (
-                    <span className="tabular-nums text-[11px]">冷却至 {guardCooldownText}</span>
+                    <span className="tabular-nums mp-text-ui">冷却至 {guardCooldownText}</span>
                   )}
                   <Button
                     size="xs"
@@ -1923,7 +1923,7 @@ export default function CloudWorkbenchPage() {
                     className="p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
                     aria-label="正在加载中国移动云盘状态"
                   >
-                    <div className="flex items-center gap-3.5">
+                    <div className="flex items-center gap-3">
                       <Skeleton className="h-11 w-11 rounded-full shrink-0" />
                       <div className="space-y-1.5">
                         <Skeleton className="h-4 w-32" />
@@ -1941,7 +1941,7 @@ export default function CloudWorkbenchPage() {
                   </div>
                 ) : cloud139Q.isError ? (
                   <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 text-xs text-[var(--status-err)]">
+                    <div className="flex items-center gap-2 text-xs text-[var(--status-err)]">
                       <ShieldAlert className="h-4 w-4 shrink-0" />
                       <span>
                         加载中国移动云盘状态失败：
@@ -1978,7 +1978,7 @@ export default function CloudWorkbenchPage() {
                 ) : (
                   <div className={CLOUD_HERO_GRID_CLASS}>
                     {/* 第 1 列：移动云盘身份与账号信息 */}
-                    <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="flex items-center gap-3 min-w-0">
                       <div
                         className={cn(
                           'h-11 w-11 rounded-full flex items-center justify-center shrink-0',
@@ -1991,7 +1991,7 @@ export default function CloudWorkbenchPage() {
                       </div>
                       <div className="flex-1 min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
+                          <span className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
                             中国移动云盘
                           </span>
                           {c139Configured ? (
@@ -2029,7 +2029,7 @@ export default function CloudWorkbenchPage() {
                         onClick={() => navigate('/settings?tab=directory')}
                         title="点击前往存储设置管理移动云盘凭据"
                         className={cn(
-                          'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                          'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
                           c139Healthy
                             ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                             : c139Configured
@@ -2053,7 +2053,7 @@ export default function CloudWorkbenchPage() {
                       {c139Configured && c139Days > 0 && (
                         <span
                           className={cn(
-                            'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium tabular-nums',
+                            'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 mp-text-ui font-medium tabular-nums',
                             c139ExpiringSoon
                               ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
                               : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
@@ -2073,7 +2073,7 @@ export default function CloudWorkbenchPage() {
                       )}
 
                       <span
-                        className="inline-flex items-center gap-2 px-2.5 h-6 rounded-full bg-[var(--bg-surface)]/80 text-[11px] tabular-nums text-[var(--fg-muted)]"
+                        className="inline-flex items-center gap-2 px-2.5 h-6 rounded-full bg-[var(--bg-surface)]/80 mp-text-ui tabular-nums text-[var(--fg-muted)]"
                         title={privacyMode || !c139?.api_host ? undefined : `个人云节点：${c139.api_host}`}
                       >
                         <StatusDot
@@ -2100,7 +2100,7 @@ export default function CloudWorkbenchPage() {
                                 / {c139?.total_format || formatBytes(c139Total)}
                               </span>
                             </span>
-                            <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
+                            <span className="mp-text-ui text-[var(--fg-muted)] shrink-0">
                               剩 <span className="mp-privacy">{c139?.remain_format || formatBytes(c139Avail)}</span>
                             </span>
                           </div>
@@ -2169,7 +2169,7 @@ export default function CloudWorkbenchPage() {
                       <Link2 className="h-3.5 w-3.5" />
                     </span>
                     <div className="min-w-0">
-                      <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-4">离线下载</h2>
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-4">离线下载</h2>
                       <p className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">支持批量 magnet / ed2k 链接</p>
                     </div>
                   </div>
@@ -2191,7 +2191,7 @@ export default function CloudWorkbenchPage() {
                     提交离线
                   </Button>
                 </header>
-                <div className="p-4 space-y-2.5">
+                <div className="p-4 space-y-3">
                   {!isCloudAuthorized && (
                     <p className="text-xs text-[var(--fg-muted)]">
                       请先完成上方 115 授权登录，再提交离线下载任务。
@@ -2243,7 +2243,7 @@ export default function CloudWorkbenchPage() {
                               setOfflineSavePath('')
                               setOfflineWpPathId('')
                             }}
-                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                           >
                             <X className="h-3 w-3" />
                           </button>
@@ -2274,7 +2274,7 @@ export default function CloudWorkbenchPage() {
                       <FolderTree className="h-3.5 w-3.5" />
                     </span>
                     <div className="min-w-0">
-                      <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-4">分享转存 / 直挂</h2>
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-4">分享转存 / 直挂</h2>
                       <p className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">解析分享链接并直挂 STRM 或转存</p>
                     </div>
                   </div>
@@ -2320,7 +2320,7 @@ export default function CloudWorkbenchPage() {
                   </div>
 
                   {shareNodes.length > 0 && (
-                    <div className="space-y-2.5 pt-1">
+                    <div className="space-y-3 pt-1">
                       <Well padding="none" className="max-h-48 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
                         {shareNodes.map(node => (
                           <label
@@ -2463,7 +2463,7 @@ export default function CloudWorkbenchPage() {
               </header>
 
               {offlineQ.isLoading ? (
-                <div className="p-4 space-y-3.5 flex-1" aria-label="正在加载离线任务列表">
+                <div className="p-4 space-y-4 flex-1" aria-label="正在加载离线任务列表">
                   {[0, 1, 2, 3].map(idx => (
                     <div key={idx} className="space-y-2">
                       <div className="flex items-center justify-between gap-3">
@@ -2527,7 +2527,7 @@ export default function CloudWorkbenchPage() {
                               {formatTransferStateLabel(task.transfer_state)}
                             </Badge>
                             {cloudStageHint && (
-                              <span className="text-[11px] text-[var(--fg-muted)]">{cloudStageHint}</span>
+                              <span className="mp-text-ui text-[var(--fg-muted)]">{cloudStageHint}</span>
                             )}
                             <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy">
                               {task.name || task.info_hash}
@@ -2623,7 +2623,7 @@ export default function CloudWorkbenchPage() {
           {/* 1. 顶部主控与实时指标总览（无框数据带，零嵌套指标盒） */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-start gap-2.5 min-w-0">
+              <div className="flex items-start gap-2 min-w-0">
                 <Zap className="h-4 w-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -2667,31 +2667,31 @@ export default function CloudWorkbenchPage() {
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">今日 302</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">今日 302</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                   {warp?.requests_today ?? 0}
                 </div>
               </div>
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">缓存命中率</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">缓存命中率</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                   {formatPercentSafe(warp?.redirect_hit_rate)}
                 </div>
               </div>
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">预热命中率</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">预热命中率</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--status-ok)] mp-privacy">
                   {formatPercentSafe(warp?.preheat_hit_rate)}
                 </div>
               </div>
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">平均起播</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--accent-text)] mp-privacy">
                   {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
                 </div>
               </div>
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 缓存</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">MediaInfo 缓存</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                   {warp?.mediainfo_cached ?? 0}
                   {warp && warp.mediainfo_pending > 0 ? (
@@ -2700,7 +2700,7 @@ export default function CloudWorkbenchPage() {
                 </div>
               </div>
               <div className="px-4 py-3">
-                <div className="text-[11px] text-[var(--fg-muted)]">阻断探测</div>
+                <div className="mp-text-ui text-[var(--fg-muted)]">阻断探测</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
                   {warp?.ffprobe_blocked_today ?? 0}
                 </div>
@@ -2857,7 +2857,7 @@ export default function CloudWorkbenchPage() {
                 <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">直连与播放增强</h3>
                 <span className="text-xs text-[var(--fg-muted)]">实时拦截与播放器优化</span>
               </header>
-              <div className="p-4 sm:p-[18px] space-y-2.5 flex-1">
+              <div className="p-4 sm:p-[18px] space-y-3 flex-1">
                 {(
                   [
                     {
@@ -2981,7 +2981,7 @@ export default function CloudWorkbenchPage() {
           <section className="mp-setting-card overflow-hidden">
             <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
               <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   <KeyRound className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -3011,7 +3011,7 @@ export default function CloudWorkbenchPage() {
               </div>
 
               <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   <Cookie className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -3078,7 +3078,7 @@ export default function CloudWorkbenchPage() {
                 onClick={() => toggleSettingsSection('rate')}
                 className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
               >
-                <div className="flex items-start gap-2.5 min-w-0">
+                <div className="flex items-start gap-2 min-w-0">
                   <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -3123,7 +3123,7 @@ export default function CloudWorkbenchPage() {
                       <StatusDot status="err" pulse />
                       <span className="truncate">{guard?.reason || '当前处于限流冷却保护中'}</span>
                     </span>
-                    {guardCooldownText && <span className="tabular-nums text-[11px] shrink-0">冷却至 {guardCooldownText}</span>}
+                    {guardCooldownText && <span className="tabular-nums mp-text-ui shrink-0">冷却至 {guardCooldownText}</span>}
                   </div>
                 )}
 
@@ -3252,7 +3252,7 @@ export default function CloudWorkbenchPage() {
                 onClick={() => toggleSettingsSection('strm')}
                 className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
               >
-                <div className="flex items-start gap-2.5 min-w-0">
+                <div className="flex items-start gap-2 min-w-0">
                   <FileCode2 className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -3369,7 +3369,7 @@ export default function CloudWorkbenchPage() {
                 </div>
 
                 {/* 2.2 STRM 路径与直链模板 */}
-                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-3.5">
+                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
                       <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">STRM 路径与直链模板</h3>
@@ -3444,7 +3444,7 @@ export default function CloudWorkbenchPage() {
                                 <span className="text-[12px] font-semibold truncate">{preset.label}</span>
                                 {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
                               </div>
-                              <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{preset.desc}</div>
+                              <div className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{preset.desc}</div>
                             </button>
                           )
                         })}
@@ -3457,7 +3457,7 @@ export default function CloudWorkbenchPage() {
                           </Label>
                           {strmPolicy.strm_url_template.includes('{{') &&
                             !strmPolicy.strm_url_template.includes('{{sig}}') && (
-                              <span className="text-[11px] text-[var(--status-warn)]">
+                              <span className="mp-text-ui text-[var(--status-warn)]">
                                 建议包含 {'{{sig}}'} 以通过重定向签名校验
                               </span>
                             )}
@@ -3473,23 +3473,23 @@ export default function CloudWorkbenchPage() {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-[var(--fg-muted)] mr-0.5">可用变量：</span>
+                        <span className="mp-text-ui text-[var(--fg-muted)] mr-0.5">可用变量：</span>
                         {STRM_TEMPLATE_TOKENS.map(item => (
                           <button
                             key={item.token}
                             type="button"
                             onClick={() => insertStrmTemplateToken(item.token)}
                             title={`在光标处插入 ${item.token}（${item.label}）`}
-                            className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] mp-text-ui text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                           >
                             <code className="font-mono text-[var(--accent-text)]">{item.token}</code>
-                            <span className="text-[11px] text-[var(--fg-muted)]">{item.label}</span>
+                            <span className="mp-text-ui text-[var(--fg-muted)]">{item.label}</span>
                           </button>
                         ))}
                       </div>
                     </div>
 
-                    <div className="xl:col-span-5 mp-well p-3.5 space-y-2.5 flex flex-col justify-between">
+                    <div className="xl:col-span-5 mp-well p-4 space-y-3 flex flex-col justify-between">
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="font-medium text-[var(--fg-secondary)]">写入内容实时预览（沙丘2 样例）</span>
@@ -3515,7 +3515,7 @@ export default function CloudWorkbenchPage() {
 
                       {rewriteStrmMut.isPending ? (
                         <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--accent-text)]">
+                          <div className="flex items-center justify-between gap-2 mp-text-ui text-[var(--accent-text)]">
                             <span className="inline-flex items-center gap-1.5 font-medium">
                               <StatusDot status="accent" pulse />
                               正在原地重写存量 .strm（保留原修改时间）…
@@ -3533,7 +3533,7 @@ export default function CloudWorkbenchPage() {
                           </div>
                         </div>
                       ) : strmRewriteResult ? (
-                        <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <div className="pt-2 border-t border-[var(--mp-hairline)] mp-text-ui tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
                           <span>
                             转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保留修改时间）：
                           </span>
@@ -3547,7 +3547,7 @@ export default function CloudWorkbenchPage() {
                           )}
                         </div>
                       ) : (
-                        <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)]">
+                        <div className="pt-2 border-t border-[var(--mp-hairline)] mp-text-ui text-[var(--fg-muted)]">
                           转换存量 .strm 时将原地原子写入并严格恢复原文件修改时间，不会触发 Emby / Jellyfin 重新刮削或全库重扫。
                         </div>
                       )}
@@ -3568,7 +3568,7 @@ export default function CloudWorkbenchPage() {
                 onClick={() => toggleSettingsSection('upload')}
                 className="mp-touch-target flex-1 min-w-0 flex items-center justify-between gap-3 text-left cursor-pointer group"
               >
-                <div className="flex items-start gap-2.5 min-w-0">
+                <div className="flex items-start gap-2 min-w-0">
                   <Upload className="h-4 w-4 text-[var(--fg-secondary)] shrink-0 mt-0.5" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -3627,7 +3627,7 @@ export default function CloudWorkbenchPage() {
                         }))
                       }
                     }}
-                    className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+                    className="grid grid-cols-1 md:grid-cols-3 gap-3"
                   >
                     {(
                       [
@@ -3661,7 +3661,7 @@ export default function CloudWorkbenchPage() {
                               {opt.title}
                             </span>
                             {opt.value === 'delay_then_upload' && (
-                              <Badge tone={active ? 'accent' : 'neutral'} className="text-[11px]">
+                              <Badge tone={active ? 'accent' : 'neutral'} className="mp-text-ui">
                                 推荐
                               </Badge>
                             )}
@@ -3714,13 +3714,13 @@ export default function CloudWorkbenchPage() {
                       )}
                       高级参数（延迟等待秒传与失败重试）
                     </span>
-                    <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                    <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">
                       重试 {uploadPolicy.upload_retry_count} 次 · 延迟 {uploadPolicy.delay_upload_seconds}s
                     </span>
                   </button>
 
                   <Collapsible open={uploadAdvancedOpen}>
-                    <div className="mt-3 mp-well p-3.5 space-y-4">
+                    <div className="mt-3 mp-well p-4 space-y-4">
                       <div
                         inert={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
                         aria-disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
@@ -3732,7 +3732,7 @@ export default function CloudWorkbenchPage() {
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-[var(--fg-secondary)]">延迟等待与秒传复检</span>
                           {uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && (
-                            <span className="text-[11px] text-[var(--fg-muted)]">仅「延迟等待秒传」方案生效</span>
+                            <span className="mp-text-ui text-[var(--fg-muted)]">仅「延迟等待秒传」方案生效</span>
                           )}
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -3783,7 +3783,7 @@ export default function CloudWorkbenchPage() {
                           </div>
                         </div>
                         <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer select-none">
-                          <span className="text-[12.5px] text-[var(--fg-secondary)]">
+                          <span className="text-[13px] text-[var(--fg-secondary)]">
                             等待上传期间先生成本地 STRM
                           </span>
                           <Switch
