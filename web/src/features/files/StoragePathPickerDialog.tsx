@@ -59,7 +59,7 @@ export interface StoragePathPickerDialogProps {
   allowClear?: boolean
   /** 禁止选择根目录 /（如 115 分享转存必须选择子目录） */
   disallowRoot?: boolean
-  onSelect: (result: { storage: string; path: string }) => boolean | void
+  onSelect: (result: { storage: string; path: string; fileid?: string }) => boolean | void
 }
 
 function normalizeBrowsePath(p?: string): string {
@@ -126,6 +126,7 @@ export function StoragePathPickerDialog({
   const [currentPath, setCurrentPath] = useState<string>('/')
   const [currentFileId, setCurrentFileId] = useState<string>('')
   const [selectedPath, setSelectedPath] = useState<string>('/')
+  const [selectedFileId, setSelectedFileId] = useState<string>('')
   const [search, setSearch] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [newDirName, setNewDirName] = useState('')
@@ -145,6 +146,7 @@ export function StoragePathPickerDialog({
     setCurrentPath(initPath)
     setCurrentFileId('')
     setSelectedPath(initPath)
+    setSelectedFileId('')
     setSearch('')
     setCreatingDir(false)
     setNewDirName('')
@@ -194,6 +196,7 @@ export function StoragePathPickerDialog({
       setCreatingDir(false)
       setNewDirName('')
       setSelectedPath(created)
+      setSelectedFileId('')
       void listQ.refetch()
     },
     onError: err => toast.error(err instanceof Error ? err.message : '创建目录失败'),
@@ -239,9 +242,11 @@ export function StoragePathPickerDialog({
 
   const navigateInto = (path: string, fileid?: string) => {
     const norm = normalizeBrowsePath(path)
+    const cleanFileId = norm === '/' ? '' : (fileid || '').trim()
     setCurrentPath(norm)
-    setCurrentFileId(norm === '/' ? '' : (fileid || '').trim())
+    setCurrentFileId(cleanFileId)
     setSelectedPath(norm)
+    setSelectedFileId(cleanFileId)
     setSearch('')
   }
 
@@ -250,6 +255,7 @@ export function StoragePathPickerDialog({
     setCurrentPath('/')
     setCurrentFileId('')
     setSelectedPath('/')
+    setSelectedFileId('')
     setSearch('')
     setCreatingDir(false)
   }
@@ -506,7 +512,10 @@ export function StoragePathPickerDialog({
                           type="button"
                           aria-label={`选择目录 ${dir.name}`}
                           aria-pressed={isSelected}
-                          onClick={() => setSelectedPath(normDir)}
+                          onClick={() => {
+                            setSelectedPath(normDir)
+                            setSelectedFileId((dir.fileid || '').trim())
+                          }}
                           onDoubleClick={() => navigateInto(normDir, dir.fileid)}
                           className="flex items-center gap-2 min-w-0 flex-1 h-full px-1 text-left rounded cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
                         >
@@ -564,7 +573,7 @@ export function StoragePathPickerDialog({
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  onSelect({ storage: '', path: '' })
+                  onSelect({ storage: '', path: '', fileid: '' })
                   onOpenChange(false)
                 }}
               >
@@ -585,7 +594,11 @@ export function StoragePathPickerDialog({
               title={disallowRoot && selectedPath === '/' ? '不支持选择根目录 /，请选择或进入子目录' : undefined}
               onClick={() => {
                 if (disallowRoot && selectedPath === '/') return
-                const res = onSelect({ storage: activeStorage, path: selectedPath })
+                const res = onSelect({
+                  storage: activeStorage,
+                  path: selectedPath,
+                  fileid: selectedFileId || undefined,
+                })
                 if (res !== false) {
                   onOpenChange(false)
                 }

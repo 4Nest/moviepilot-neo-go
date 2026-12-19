@@ -1040,4 +1040,107 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(screen.getByText('通道正常')).toBeInTheDocument()
     rHealthy.unmount()
   })
+
+  it('Issue #140: 离线下载支持留空默认目录、手动自定义路径、目录选择回填、手改解绑旧 wp_path_id 与一键清空恢复默认', async () => {
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'storage/list') {
+        return [
+          {
+            storage: 'u115',
+            type: 'dir',
+            fileid: '10086001',
+            name: 'anime',
+            path: '/offline/anime',
+            size: 0,
+          },
+        ]
+      }
+      if (endpoint === 'cloud/offline/submit') {
+        return { success: true, message: '已提交 115 离线任务' }
+      }
+      return { success: true }
+    }) as any)
+
+    renderCloud('/cloud')
+
+    const linksInput = await screen.findByLabelText('离线下载链接（每行一条）')
+    const savePathInput = screen.getByLabelText('离线保存目录（可选）') as HTMLInputElement
+    const submitBtn = screen.getByRole('button', { name: '提交离线' })
+
+    // 1. 留空提交 -> 不携带 save_path 与 wp_path_id（沿用默认目录）
+    fireEvent.change(linksInput, {
+      target: { value: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=DefaultDir' },
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('cloud/offline/submit', {
+        urls: ['magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=DefaultDir'],
+      })
+    })
+
+    // 2. 手动输入自定义路径 -> 仅携带 save_path，不带 wp_path_id
+    fireEvent.change(savePathInput, { target: { value: '/offline/movies' } })
+    fireEvent.change(linksInput, {
+      target: { value: 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=CustomMovies' },
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith('cloud/offline/submit', {
+        urls: ['magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=CustomMovies'],
+        save_path: '/offline/movies',
+      })
+    })
+
+    // 3. 通过云盘目录选择器选中目录 -> 自动回填路径并提交精确 save_path + wp_path_id
+    fireEvent.click(screen.getByRole('button', { name: '选择离线保存目录' }))
+    const dirItemBtn = await screen.findByRole('button', { name: '选择目录 anime' })
+    fireEvent.click(dirItemBtn)
+    fireEvent.click(screen.getByRole('button', { name: '选择此目录' }))
+
+    await waitFor(() => {
+      expect(savePathInput.value).toBe('/offline/anime')
+    })
+
+    fireEvent.change(linksInput, {
+      target: { value: 'magnet:?xt=urn:btih:3333333333333333333333333333333333333333&dn=PickedAnime' },
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith('cloud/offline/submit', {
+        urls: ['magnet:?xt=urn:btih:3333333333333333333333333333333333333333&dn=PickedAnime'],
+        save_path: '/offline/anime',
+        wp_path_id: '10086001',
+      })
+    })
+
+    // 4. 选取后手动改写文本 -> 自动清除旧的 wp_path_id，绝不错位提交旧 CID
+    fireEvent.change(savePathInput, { target: { value: '/offline/series' } })
+    fireEvent.change(linksInput, {
+      target: { value: 'magnet:?xt=urn:btih:4444444444444444444444444444444444444444&dn=EditedSeries' },
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:4444444444444444444444444444444444444444&dn=EditedSeries'],
+        save_path: '/offline/series',
+      })
+      expect((lastCall?.[1] as Record<string, unknown>).wp_path_id).toBeUndefined()
+    })
+
+    // 5. 一键清空自定义路径 -> 恢复默认目录提交
+    fireEvent.click(screen.getByRole('button', { name: '清空自定义保存目录' }))
+    expect(savePathInput.value).toBe('')
+    fireEvent.change(linksInput, {
+      target: { value: 'magnet:?xt=urn:btih:5555555555555555555555555555555555555555&dn=BackToDefault' },
+    })
+    fireEvent.click(submitBtn)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:5555555555555555555555555555555555555555&dn=BackToDefault'],
+      })
+    })
+  })
 })
