@@ -805,7 +805,7 @@ export function SiteSettingsTab({
         onOpenChange={setResetAllConfirmOpen}
         title="解除全部站点熔断？"
         description={`将清空当前 ${circuitSites.length} 个异常/熔断站点的连续失败计数与熔断保护锁，站点会立即恢复参与搜索与订阅。`}
-        confirmText="确认解除"
+        confirmText="解除熔断"
         cancelText="取消"
         tone="danger"
         loading={resetCircuitMut.isPending}

@@ -1000,7 +1000,7 @@ export function SyncDeleteTab({
             ? `确定从 Emby「${removeTargetServer}」的 Scripter-X 移除本系统写入的删片回调？不会影响其他插件或 Muvyo 脚本。`
             : undefined
         }
-        confirmText="确认移除"
+        confirmText="移除回调"
         tone="danger"
         loading={removeScripterXMut.isPending}
         onConfirm={() => {

@@ -1327,7 +1327,7 @@ export function StrmManagementTab({
               ]
             : ['仅删除本地 .strm 文件，同目录外挂字幕与云端源文件均保留']
         }
-        confirmText="确认删除"
+        confirmText="删除 STRM"
         loading={Boolean(deleteTarget && rowBusyKey === `${deleteTarget.id}:delete`)}
         onConfirm={() => {
           if (deleteTarget) {

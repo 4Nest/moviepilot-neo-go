@@ -222,7 +222,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                   <Badge tone={stateMeta.badgeTone}>{stateMeta.label}</Badge>
                 </div>
                 <DialogDescription className="truncate">
-                  逐集核对下载目录与媒体库入库路径，快速定位缺集
+                  核对已下载与已入库集数
                 </DialogDescription>
               </div>
             </div>

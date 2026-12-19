@@ -100,7 +100,7 @@ describe('SetupWizardPage', () => {
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('初始化设置')
   })
 
-  it('点击「跳过引导，直接进入」弹出二次确认弹窗，确认后提交 skip 并清理草稿', async () => {
+  it('点击「跳过引导」弹出二次确认弹窗，确认后提交 skip 并清理草稿', async () => {
     render(
       <MemoryRouter initialEntries={['/setup']}>
         <Routes>
@@ -122,7 +122,7 @@ describe('SetupWizardPage', () => {
     })
 
     // 点击跳过按钮仅打开确认弹窗，不立即发请求
-    fireEvent.click(screen.getByRole('button', { name: /跳过引导，直接进入/ }))
+    fireEvent.click(screen.getByRole('button', { name: /跳过引导/ }))
     expect(await screen.findByText('跳过初始化引导？')).toBeInTheDocument()
     expect(api.post).not.toHaveBeenCalled()
 
@@ -133,7 +133,7 @@ describe('SetupWizardPage', () => {
     })
 
     // 再次点击并确认跳过
-    fireEvent.click(screen.getByRole('button', { name: /跳过引导，直接进入/ }))
+    fireEvent.click(screen.getByRole('button', { name: /跳过引导/ }))
     fireEvent.click(await screen.findByRole('button', { name: '确认跳过' }))
 
     await waitFor(() => {
@@ -261,7 +261,7 @@ describe('SetupWizardPage', () => {
     fireEvent.click(skipSiteAuthBtn)
 
     expect(
-      await screen.findByText(/已选择暂时跳过站点认证.*私有站点管理、资源搜索与自动订阅等功能需完成认证方可使用/),
+      await screen.findByText('已跳过认证；站点、搜索与自动订阅需在「站点配置」认证后启用。'),
     ).toBeInTheDocument()
 
     // 跳至汇总页确认摘要展示暂时跳过且保留后续认证提醒

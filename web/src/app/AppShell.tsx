@@ -2185,7 +2185,7 @@ function CustomCssModal({
             <Code2 className="h-4 w-4 text-[var(--accent-text)]" />
             自定义 CSS
           </DialogTitle>
-          <DialogDescription>输入自定义样式表即时预览，保存后持久化至当前账号配置</DialogDescription>
+          <DialogDescription>即时预览，保存后仅对当前账号生效</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-2.5">
           <Textarea
@@ -3450,7 +3450,6 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         onOpenChange={setMobileMoreOpen}
         side="bottom"
         title="全部功能"
-        description="下载与整理、发现、系统运维与快捷工具"
       >
         <div className="space-y-5 pb-[var(--safe-bottom)]">
           {/* 1. 单手快捷控制条（含移动端收敛进抽屉的隐私模式与实时日志） */}
@@ -3692,9 +3691,9 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         open={restartConfirmOpen}
         onOpenChange={setRestartConfirmOpen}
         title="确认重启系统？"
-        description="将向服务进程发送重启指令。"
+        description="服务将短暂中断并在恢复后自动重连"
         impacts={['正在执行的下载查询、整理与媒体刷新会短暂中断', '重启完成前 Web 控制台暂不可操作']}
-        confirmText="确认重启"
+        confirmText="重启系统"
         loading={restartMut.isPending}
         onConfirm={() => restartMut.mutate()}
       />

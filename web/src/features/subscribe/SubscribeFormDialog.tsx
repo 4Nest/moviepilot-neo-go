@@ -3747,7 +3747,7 @@ export function SubscribeFormDialog({
           '停止该影片的自动追踪与下载',
           '不会删除媒体库和下载器中已有文件',
         ]}
-        confirmText="确认取消订阅"
+        confirmText="取消订阅"
         cancelText="取消"
         loading={deleteMut.isPending}
         onConfirm={() => deleteMut.mutate()}

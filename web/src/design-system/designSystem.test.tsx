@@ -423,4 +423,32 @@ describe('Button loading 图标替换防挤压', () => {
     expect(container.querySelectorAll('svg')).toHaveLength(1)
     expect(screen.getByRole('button', { name: '重新加载' })).toBeDisabled()
   })
+
+  it('Batch UI 3：SearchInput 空态展示右置 <kbd>/</kbd>，输入非空时隐去避免与清空按钮重叠；SegmentedControl 透传 title', async () => {
+    const { SearchInput } = await import('./components/Primitives')
+    const { SegmentedControl } = await import('./components/Controls')
+    const { container, rerender } = render(
+      <>
+        <SearchInput value="" onValueChange={() => {}} placeholder="搜索片名" shortcutHint="/" />
+        <SegmentedControl
+          value="H"
+          onValueChange={() => {}}
+          options={[
+            { value: 'R', label: '订阅中' },
+            { value: 'H', label: '洗版待机', title: '已完结，持续监控更优画质' },
+          ]}
+        />
+      </>,
+    )
+
+    const kbd = container.querySelector('kbd')
+    expect(kbd).not.toBeNull()
+    expect(kbd?.textContent).toBe('/')
+    expect(screen.queryByRole('button', { name: '清空搜索' })).toBeNull()
+    expect(screen.getByRole('radio', { name: '洗版待机' })).toHaveAttribute('title', '已完结，持续监控更优画质')
+
+    rerender(<SearchInput value="沙丘" onValueChange={() => {}} placeholder="搜索片名" shortcutHint="/" />)
+    expect(container.querySelector('kbd')).toBeNull()
+    expect(screen.getByRole('button', { name: '清空搜索' })).toBeInTheDocument()
+  })
 })

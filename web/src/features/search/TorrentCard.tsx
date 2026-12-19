@@ -755,7 +755,7 @@ function TorrentCardInner({
                         <ArrowUp className="h-2.5 w-2.5" />
                         {altInfo.seeders ?? 0}
                       </span>
-                      <span className="text-[var(--fg-muted)]">{formatTorrentSize(altInfo.size)}</span>
+                      <span className="text-[var(--fg-muted)] tabular-nums">{formatTorrentSize(altInfo.size)}</span>
                       {altInfo.page_url && (
                         <a
                           href={altInfo.page_url}

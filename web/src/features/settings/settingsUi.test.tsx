@@ -1575,7 +1575,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
 
     // 点击「取消」后通过确认弹窗调用 transfer/queue/cancel
     fireEvent.click(screen.getByLabelText('取消 信号 S02E03'))
-    const confirmCancelBtn = await screen.findByRole('button', { name: '确认取消' })
+    const confirmCancelBtn = await screen.findByRole('button', { name: '取消上传' })
     fireEvent.click(confirmCancelBtn)
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('transfer/queue/cancel', { key: 'TV/Signal/S02E03.mkv' })

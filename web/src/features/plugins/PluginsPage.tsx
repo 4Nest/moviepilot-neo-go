@@ -227,7 +227,7 @@ export default function PluginsPage() {
     onSuccess: (_, plugin) => {
       const wasRunning = plugin.running
       if (!wasRunning && !plugin.enabled) {
-        toast.success(`已启动 ${plugin.name || plugin.id} 进程，请进入配置开启启用开关`)
+        toast.success(`已启动 ${plugin.name || plugin.id}，请进入配置启用`)
       } else {
         toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启动 ${plugin.name || plugin.id}`)
       }
@@ -350,7 +350,7 @@ export default function PluginsPage() {
 
             <Button
               size="sm"
-              variant="primary"
+              variant={!listQ.isLoading && !listQ.isError && plugins.length === 0 ? 'secondary' : 'primary'}
               onClick={() => setRegistryDrawerOpen(true)}
             >
               <PackagePlus className="h-3.5 w-3.5" />
@@ -391,8 +391,20 @@ export default function PluginsPage() {
             title={plugins.length === 0 ? '暂无已安装插件' : '没有匹配的插件'}
             description={
               plugins.length === 0
-                ? '可点击右上角「插件源与安装」从官方源、认证源、GitHub 源或本地归档安装插件'
+                ? '从官方源、GitHub 或本地归档安装扩展'
                 : '可尝试清空关键词或切换筛选状态'
+            }
+            action={
+              plugins.length === 0 ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => setRegistryDrawerOpen(true)}
+                >
+                  <PackagePlus className="h-3.5 w-3.5" />
+                  安装插件
+                </Button>
+              ) : undefined
             }
           />
         </div>

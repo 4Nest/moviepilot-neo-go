@@ -1831,7 +1831,7 @@ export function ReorganizeDialog({
                                         seg.isRoot
                                           ? 'text-[var(--accent-text)] font-medium'
                                           : seg.isAuto
-                                            ? 'text-[var(--fg-muted)] italic'
+                                            ? 'not-italic text-[var(--fg-muted)]'
                                             : 'text-[var(--fg-secondary)]',
                                       )}
                                       title={privacyMode || seg.isAuto ? undefined : seg.label}

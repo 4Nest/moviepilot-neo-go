@@ -631,23 +631,18 @@ export function BroadcastCalendarPage() {
     <div className="space-y-5">
       {/* 极简顶栏：20px PageTitle + 7 天汇总 + 刷新按钮 */}
       <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-          <span className="h-9 w-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-            <CalendarDays className="h-[18px] w-[18px]" />
-          </span>
-          <div className="flex items-baseline gap-2.5 min-w-0 flex-wrap">
-            <PageTitle visible className="truncate">
-              播出日历
-            </PageTitle>
-            {!isLoadingInitial && !calendarQuery.isError && (
-              <span
-                data-testid="calendar-summary"
-                className="text-xs text-[var(--fg-muted)] tabular-nums"
-              >
-                今日 {todayCount} 部 · 7 天共 {totalScheduledSlots} 部
-              </span>
-            )}
-          </div>
+        <div className="flex items-baseline gap-2.5 min-w-0 flex-wrap">
+          <PageTitle visible className="truncate">
+            播出日历
+          </PageTitle>
+          {!isLoadingInitial && !calendarQuery.isError && (
+            <span
+              data-testid="calendar-summary"
+              className="text-xs text-[var(--fg-muted)] tabular-nums"
+            >
+              今日 {todayCount} 部 · 7 天共 {totalScheduledSlots} 部
+            </span>
+          )}
         </div>
 
         <Button

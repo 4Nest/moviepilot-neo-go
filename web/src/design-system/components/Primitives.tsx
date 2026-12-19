@@ -196,17 +196,20 @@ export interface SearchInputProps extends Omit<React.InputHTMLAttributes<HTMLInp
   onValueChange: (val: string) => void
   onClear?: () => void
   size?: 'sm' | 'md'
+  /** 空输入态在右侧展示轻量快捷键徽标（如 `/`），有内容时自动隐去避免与清空按钮重叠 */
+  shortcutHint?: string
 }
 
 /**
  * 对应 DESIGN.md `.mp-search-field`：常态无生硬描边凹槽搜索框，内置放大镜、一键清空与 Esc 清空。
  */
 export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
-  ({ value, onValueChange, onClear, size = 'md', className, onKeyDown, ...props }, ref) => {
+  ({ value, onValueChange, onClear, size = 'md', shortcutHint, className, onKeyDown, ...props }, ref) => {
     const handleClear = () => {
       onValueChange('')
       onClear?.()
     }
+    const showShortcutHint = Boolean(!value && shortcutHint)
     return (
       <div className={cn('relative flex items-center', className)}>
         <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--fg-muted)]" />
@@ -224,12 +227,12 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
           }}
           className={cn(
             'w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] pl-8 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150',
-            value ? 'pr-8' : 'pr-2.5',
+            value || showShortcutHint ? 'pr-8' : 'pr-2.5',
             size === 'sm' ? 'h-8 text-xs' : 'h-8.5',
           )}
           {...props}
         />
-        {value && (
+        {value ? (
           <button
             type="button"
             aria-label="清空搜索"
@@ -238,7 +241,14 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
           >
             <X className="h-3 w-3" />
           </button>
-        )}
+        ) : showShortcutHint ? (
+          <kbd
+            aria-hidden="true"
+            className="pointer-events-none hidden sm:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 h-[18px] min-w-[18px] px-1 rounded-[4px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]"
+          >
+            {shortcutHint}
+          </kbd>
+        ) : null}
       </div>
     )
   },

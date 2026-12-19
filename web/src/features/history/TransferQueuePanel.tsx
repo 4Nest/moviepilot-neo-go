@@ -383,7 +383,7 @@ export function TransferQueueList({
               </span>
             ) : undefined
           }
-          confirmText="确认取消"
+          confirmText="取消上传"
           tone="danger"
           loading={cancelMut.isPending}
           onConfirm={() => {
@@ -506,7 +506,7 @@ export function TransferQueueNavbarIndicator() {
             </span>
           ) : undefined
         }
-        confirmText="确认取消"
+        confirmText="取消上传"
         tone="danger"
         loading={cancelMut.isPending}
         onConfirm={() => {
