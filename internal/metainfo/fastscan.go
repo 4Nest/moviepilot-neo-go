@@ -341,7 +341,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	}
 	var (
 		hasUHD, hasBluRay, hasRemux, hasDIY, hasHybrid, hasRepack, hasProper, hasWEB, hasBD bool
-		hasX265Token, has10BitToken                                                         bool
+		has10BitToken                                                                        bool
 		hasAudioHint, hasMultiAudioHint                                              bool
 		firstAudioPos                                                                = -1
 		firstPixPos                                                                  = -1
@@ -417,9 +417,6 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 			}
 			if ev.VideoEncode == "" {
 				ev.VideoEncode = e.normalized
-			}
-			if e.normalized == "x265" {
-				hasX265Token = true
 			}
 
 		case tkDynamic:
@@ -620,9 +617,9 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		}
 	}
 
-	// 3. 组合 VideoEncode（与 bt_pt_10k 对齐：`x265` + `10bit` -> `x265 10bit`）
-	if ev.VideoEncode == "x265" && ev.VideoBit == "10bit" && hasX265Token && has10BitToken {
-		ev.VideoEncode = "x265 10bit"
+	// 3. 组合 VideoEncode（与 bt_pt_10k 对齐：任意已识别编码 + 紧贴 `10bit` token -> `<codec> 10bit`，保留 ev.VideoBit 独立语义）
+	if ev.VideoEncode != "" && ev.VideoBit == "10bit" && has10BitToken && !containsFoldASCII(ev.VideoEncode, "10bit") {
+		ev.VideoEncode += " 10bit"
 	}
 
 	// 4. 规范化特效排序（HDR/HLG/SDR < DV < 3D < HQ）并填充 DynamicRange
