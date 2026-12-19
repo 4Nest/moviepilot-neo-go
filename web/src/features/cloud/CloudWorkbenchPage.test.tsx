@@ -939,4 +939,105 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       expect(delSpy).toHaveBeenCalledWith('cloud/offline/tasks/101')
     })
   })
+
+  it('Issue #116: 云盘总览页准确区分 unconfigured、cookie_expired（单 Cookie / OpenAPI 兜底）与 healthy 状态', async () => {
+    const setupGuardMock = (guardPayload: Record<string, unknown>) => {
+      mockDefaultCloudApis()
+      const origGet = vi.mocked(api.get).getMockImplementation()
+      vi.mocked(api.get).mockImplementation((async (endpoint: string, params?: any) => {
+        if (endpoint === 'cloud/guard') return { data: guardPayload }
+        if (endpoint === 'system/setting/Cloud115Credentials?reveal=all') return { data: { value: {} } }
+        return origGet ? origGet(endpoint, params) : { data: {} }
+      }) as any)
+    }
+
+    // 1. unconfigured -> 显示中性「未配置 115 云盘」，绝不显示「已就绪 / 通道正常」
+    setupGuardMock({
+      state: 'unconfigured',
+      active_channel: 'none',
+      has_openapi: false,
+      has_cookie: false,
+      cookie_healthy: false,
+      cookie_ready: false,
+      cookie_expired: false,
+      p0_queue: 0,
+      p1_queue: 0,
+      p2_queue: 0,
+    })
+    const rUnconf = renderCloud('/cloud')
+    expect(await screen.findByText('未配置 115 云盘')).toBeInTheDocument()
+    expect(screen.getByText('未配置')).toBeInTheDocument()
+    expect(screen.queryByText('115 Cookie 通道已就绪')).toBeNull()
+    expect(screen.queryByText('通道正常')).toBeNull()
+    rUnconf.unmount()
+    vi.restoreAllMocks()
+
+    // 2. cookie_expired（无 OpenAPI）-> 显示「115 Cookie 已过期 · 请重新登录」与脱敏原因，绝不显示「已就绪 / 通道正常」
+    setupGuardMock({
+      state: 'degraded',
+      active_channel: 'none',
+      has_openapi: false,
+      has_cookie: true,
+      cookie_healthy: false,
+      cookie_ready: false,
+      cookie_expired: true,
+      cookie_auth_error: '登录超时，请重新登录 (errno=990001)',
+      p0_queue: 0,
+      p1_queue: 0,
+      p2_queue: 2,
+    })
+    const rExp = renderCloud('/cloud')
+    expect(await screen.findByText('115 Cookie 已过期 · 请重新登录')).toBeInTheDocument()
+    expect(screen.getByText('登录超时，请重新登录 (errno=990001)')).toBeInTheDocument()
+    expect(screen.getAllByText(/Cookie 已过期/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText('115 Cookie 通道已就绪')).toBeNull()
+    expect(screen.queryByText('通道正常')).toBeNull()
+    rExp.unmount()
+    vi.restoreAllMocks()
+
+    // 3. cookie_expired + OpenAPI 兜底 -> 标示「Cookie 已过期（当前走 OpenAPI 通道）」，绝不误报 Cookie 已登录
+    setupGuardMock({
+      state: 'healthy',
+      active_channel: 'openapi',
+      has_openapi: true,
+      has_cookie: true,
+      cookie_healthy: false,
+      cookie_ready: false,
+      cookie_expired: true,
+      cookie_auth_error: '登录超时，请重新登录 (errno=990001)',
+      account: {
+        user_id: '10001',
+        user_name: 'SyntheticOpenAPI',
+        total: 1000,
+        used: 200,
+        available: 800,
+      },
+      p0_queue: 1,
+      p1_queue: 0,
+      p2_queue: 1,
+    })
+    const rFallback = renderCloud('/cloud')
+    expect(await screen.findByText(/Cookie 已过期（当前走 OpenAPI 通道）/)).toBeInTheDocument()
+    expect(screen.queryByText(/Cookie 已登录/)).toBeNull()
+    rFallback.unmount()
+    vi.restoreAllMocks()
+
+    // 4. healthy（仅有效 Cookie）-> 保持原有「115 Cookie 通道已就绪」与「通道正常」
+    setupGuardMock({
+      state: 'healthy',
+      active_channel: 'cookie',
+      has_openapi: false,
+      has_cookie: true,
+      cookie_healthy: true,
+      cookie_ready: true,
+      cookie_expired: false,
+      p0_queue: 0,
+      p1_queue: 0,
+      p2_queue: 2,
+    })
+    const rHealthy = renderCloud('/cloud')
+    expect(await screen.findByText('115 Cookie 通道已就绪')).toBeInTheDocument()
+    expect(screen.getByText('通道正常')).toBeInTheDocument()
+    rHealthy.unmount()
+  })
 })

@@ -634,18 +634,29 @@ export function Cloud115Widget({
   retrying,
 }: {
   account?: Cloud115AccountInfo | null
-  guard?: (Partial<CloudGuardStatus> & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
+  guard?:
+    | (Partial<CloudGuardStatus> & {
+        tripped?: boolean
+        reason?: string
+        cooldown_end?: string
+        cookie_expired?: boolean
+        cookie_auth_error?: string
+      })
+    | null
   cloud139?: Cloud139StatusInfo | null
   loading: boolean
   guardError?: unknown
 } & WidgetQueryStateProps) {
   const [avatarErr, setAvatarErr] = useState(false)
   const effectiveAccount = account?.configured ? account : guard?.account || account
+  const isUnconfigured = guard?.state === 'unconfigured'
+  const cookieExpired = Boolean(guard?.cookie_expired)
   const configured = Boolean(
     effectiveAccount?.configured ||
       effectiveAccount?.user_name ||
       effectiveAccount?.user_id ||
-      (effectiveAccount?.total || 0) > 0,
+      (effectiveAccount?.total || 0) > 0 ||
+      (!isUnconfigured && (guard?.has_cookie || guard?.has_openapi)),
   )
   const c139Configured = Boolean(cloud139?.configured)
 
@@ -696,23 +707,33 @@ export function Cloud115Widget({
     ? 'idle'
     : isCooldown
       ? 'cooldown'
-      : guard?.state === 'degraded'
-        ? 'degraded'
-        : guardError
+      : cookieExpired
+        ? 'expired'
+        : guard?.state === 'degraded'
           ? 'degraded'
-          : 'healthy'
+          : guardError
+            ? 'degraded'
+            : 'healthy'
   const guardDotStatus =
-    guardState === 'healthy' ? 'ok' : guardState === 'cooldown' ? 'err' : guardState === 'degraded' ? 'warn' : 'idle'
+    guardState === 'healthy'
+      ? 'ok'
+      : guardState === 'cooldown'
+        ? 'err'
+        : guardState === 'expired' || guardState === 'degraded'
+          ? 'warn'
+          : 'idle'
   const guardLabel =
     guardState === 'healthy'
       ? '正常'
       : guardState === 'cooldown'
         ? '429 冷却'
-        : guardError && !guard
-          ? '风控未知'
-          : guardState === 'degraded'
-            ? '降级'
-            : '未连接'
+        : guardState === 'expired'
+          ? 'Cookie 已过期'
+          : guardError && !guard
+            ? '风控未知'
+            : guardState === 'degraded'
+              ? '降级'
+              : '未连接'
 
   const cooldownEndMs = useMemo(
     () => parseCooldownEndMs(guard?.cooldown_end || guard?.cooldown_until || null),
@@ -743,16 +764,20 @@ export function Cloud115Widget({
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN')
   })()
 
+  const hasOpenAPIChannel = Boolean(effectiveAccount?.has_openapi || guard?.has_openapi)
+  const hasHealthyCookieChannel = Boolean((effectiveAccount?.has_cookie || guard?.has_cookie) && !cookieExpired)
   const channelLabel =
-    effectiveAccount?.has_openapi && effectiveAccount?.has_cookie
+    hasOpenAPIChannel && hasHealthyCookieChannel
       ? '双通道'
-      : effectiveAccount?.has_openapi
+      : hasOpenAPIChannel
         ? 'OpenAPI'
-        : effectiveAccount?.has_cookie
+        : hasHealthyCookieChannel
           ? 'Cookie'
-          : guard?.active_channel
-            ? formatCloudChannelLabel(guard.active_channel)
-            : ''
+          : cookieExpired
+            ? 'Cookie 已过期'
+            : guard?.active_channel
+              ? formatCloudChannelLabel(guard.active_channel)
+              : ''
 
   // 中国移动云盘（u139）展示数据
   const c139Total = cloud139?.total || 0
@@ -1107,6 +1132,27 @@ export function Cloud115Widget({
                 className="mp-touch-target shrink-0 inline-flex items-center gap-0.5 font-semibold hover:underline whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] rounded-[4px]"
               >
                 前往云盘处理
+                <ArrowUpRight className="h-3 w-3" />
+              </Link>
+            </div>
+          ) : guardState === 'expired' ? (
+            <div
+              role="alert"
+              className="rounded-[9px] bg-[var(--status-warn-soft)] px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] text-[var(--status-warn)]"
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate" title={guard?.cookie_auth_error || '115 Cookie 已过期，请重新登录'}>
+                  {hasOpenAPIChannel
+                    ? 'Cookie 已过期（当前走 OpenAPI 通道）'
+                    : guard?.cookie_auth_error || '115 Cookie 已过期，请重新登录'}
+                </span>
+              </span>
+              <Link
+                to="/cloud"
+                className="mp-touch-target shrink-0 inline-flex items-center gap-0.5 font-semibold hover:underline whitespace-nowrap"
+              >
+                重新登录
                 <ArrowUpRight className="h-3 w-3" />
               </Link>
             </div>

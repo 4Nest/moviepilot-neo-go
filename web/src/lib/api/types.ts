@@ -85,13 +85,17 @@ export interface NeoWarpMetrics {
 }
 
 export interface CloudGuardStatus {
-  state: 'healthy' | 'degraded' | 'cooldown' | 'openapi_cooldown'
+  state: 'healthy' | 'degraded' | 'cooldown' | 'openapi_cooldown' | 'unconfigured'
   cooldown_until?: string | null
   p0_queue: number
   p1_queue: number
   p2_queue: number
   active_channel: 'openapi' | 'cookie' | 'hybrid' | 'none'
   has_cookie?: boolean
+  cookie_healthy?: boolean
+  cookie_ready?: boolean
+  cookie_expired?: boolean
+  cookie_auth_error?: string
   has_openapi?: boolean
   openapi_qps_limit: number
   downurl_qps_limit: number

@@ -23,6 +23,16 @@ type JobOutcome struct {
 }
 
 type jobOutcomeCtxKey struct{}
+type jobManualCtxKey struct{}
+
+// IsManualTrigger 返回当前任务执行是否由用户主动手动触发（RunNow / TriggerAsync）。
+func IsManualTrigger(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(jobManualCtxKey{}).(bool)
+	return v
+}
 
 type jobOutcomeCollector struct {
 	mu      sync.Mutex
@@ -99,6 +109,7 @@ type JobConfig struct {
 	Provider         string
 	LogScope         string
 	Trigger          Trigger       // 允许 nil（表示仅手动触发）
+	DefaultTrigger   Trigger       // 可选：记录禁用前的默认触发器，供 SetJobEnabled(id, true) 恢复调度
 	Timeout          time.Duration // 单次执行超时上限（<=0 时采用 Scheduler 默认超时）
 	CoalesceTriggers bool          // 运行期间命中重叠触发时记录待补跑标记，本轮结束后自动合并补跑一轮（适合事件驱动整理任务）
 	Fn               JobFunc
@@ -126,6 +137,7 @@ type JobInfo struct {
 	Name        string       `json:"name"`
 	Provider    string       `json:"provider"`
 	Status      string       `json:"status"` // 正在运行 | 等待
+	Enabled     bool         `json:"enabled"`
 	NextRun     string       `json:"next_run,omitempty"`
 	NextRunAt   *time.Time   `json:"next_run_at,omitempty"`
 	Trigger     string       `json:"trigger,omitempty"`
@@ -159,6 +171,7 @@ type jobEntry struct {
 	provider         string
 	logScope         string
 	trigger          Trigger
+	defaultTrigger   Trigger
 	timeout          time.Duration
 	coalesceTriggers bool
 	fn               JobFunc
@@ -261,12 +274,19 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 		s.mu.Unlock()
 		return ErrSchedulerStopped
 	}
+	defaultTrigger := cfg.DefaultTrigger
+	if defaultTrigger == nil && cfg.Trigger != nil {
+		defaultTrigger = cfg.Trigger
+	}
 	if existing, ok := s.jobs[cfg.ID]; ok {
 		// 热更新复用同一 *jobEntry 实例，确保 existing.running 防重入原子位与正在运行快照绝不丢失！
 		existing.name = name
 		existing.provider = provider
 		existing.logScope = cfg.LogScope
 		existing.trigger = cfg.Trigger
+		if defaultTrigger != nil {
+			existing.defaultTrigger = defaultTrigger
+		}
 		if cfg.Timeout != 0 {
 			existing.timeout = cfg.Timeout
 		}
@@ -282,6 +302,7 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 			provider:         provider,
 			logScope:         cfg.LogScope,
 			trigger:          cfg.Trigger,
+			defaultTrigger:   defaultTrigger,
 			timeout:          cfg.Timeout,
 			coalesceTriggers: cfg.CoalesceTriggers,
 			fn:               cfg.Fn,
@@ -318,10 +339,15 @@ func (s *Scheduler) UpdateJobTrigger(jobID string, trig Trigger) bool {
 	s.mu.Lock()
 	entry, ok := s.jobs[jobID]
 	if ok {
-		entry.trigger = trig
 		if trig != nil {
+			entry.defaultTrigger = trig
+			entry.trigger = trig
 			entry.nextRun = trig.Next(s.now())
 		} else {
+			if entry.trigger != nil && entry.defaultTrigger == nil {
+				entry.defaultTrigger = entry.trigger
+			}
+			entry.trigger = nil
 			entry.nextRun = time.Time{}
 		}
 	}
@@ -330,6 +356,55 @@ func (s *Scheduler) UpdateJobTrigger(jobID string, trig Trigger) bool {
 		s.signalWakeup()
 	}
 	return ok
+}
+
+// SetJobEnabled 启用或暂停指定任务的自动定时调度（暂停后仍允许手动触发）。
+// 返回 false 表示任务未注册或启用时缺少可恢复的触发器。
+func (s *Scheduler) SetJobEnabled(jobID string, enabled bool) bool {
+	s.mu.Lock()
+	entry, ok := s.jobs[jobID]
+	if !ok {
+		s.mu.Unlock()
+		return false
+	}
+	if !enabled {
+		if entry.trigger != nil && entry.defaultTrigger == nil {
+			entry.defaultTrigger = entry.trigger
+		}
+		entry.trigger = nil
+		entry.nextRun = time.Time{}
+		s.mu.Unlock()
+		s.signalWakeup()
+		return true
+	}
+	if entry.trigger != nil {
+		s.mu.Unlock()
+		return true
+	}
+	restore := entry.defaultTrigger
+	if restore == nil {
+		if defTrig, found, err := DefaultBuiltinTrigger(jobID, s.location); found && err == nil {
+			restore = defTrig
+			entry.defaultTrigger = defTrig
+		}
+	}
+	if restore == nil {
+		s.mu.Unlock()
+		return false
+	}
+	entry.trigger = restore
+	entry.nextRun = restore.Next(s.now())
+	s.mu.Unlock()
+	s.signalWakeup()
+	return true
+}
+
+// IsJobEnabled 返回指定任务是否已开启自动定时调度（Trigger != nil）。
+func (s *Scheduler) IsJobEnabled(jobID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.jobs[jobID]
+	return ok && entry.trigger != nil
 }
 
 // WorkflowJobID 返回指定工作流在调度器中的规范 job_id。
@@ -516,6 +591,7 @@ func (s *Scheduler) List() []JobInfo {
 			Name:      entry.name,
 			Provider:  entry.provider,
 			Status:    status,
+			Enabled:   entry.trigger != nil,
 			NextRun:   nextStr,
 			NextRunAt: nextPtr,
 			Trigger:   trigStr,
@@ -790,9 +866,10 @@ func (s *Scheduler) runAcquiredEntry(
 		s.mu.Unlock()
 	}
 
-	// 自动注入 trace_id、结果收集器与单次执行超时上限，防止卡死任务永久占住防重入位
+	// 自动注入 trace_id、手动触发标记、结果收集器与单次执行超时上限，防止卡死任务永久占住防重入位
 	collector := &jobOutcomeCollector{}
 	runCtx, _ := logging.EnsureTraceID(ctx)
+	runCtx = context.WithValue(runCtx, jobManualCtxKey{}, manual)
 	runCtx = context.WithValue(runCtx, jobOutcomeCtxKey{}, collector)
 	if jobTimeout > 0 {
 		var cancelTimeout context.CancelFunc

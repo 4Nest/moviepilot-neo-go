@@ -238,33 +238,97 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 
 // SyncIncremental Layer 2：双模自适应增量同步。
 // - 有健康 Cookie 通道 → 走 LifeEvent 游标增量同步；
+// - Cookie 确定性认证失效且处于退避窗口内：有 OpenAPI 则静默降级巡检，无 OpenAPI 则记 DEBUG 安静跳过；
 // - 纯 OpenAPI（无 Cookie 通道）→ 自动优雅降级为指定监控目录 P2 低频巡检。
 func (s *TreeSynchronizer) SyncIncremental(ctx context.Context) (*SyncResult, error) {
+	return s.syncIncremental(ctx, false)
+}
+
+// SyncIncrementalForce 绕过 Cookie 认证失效退避窗口执行显式探活同步（供用户手动点击「立即同步 / 手动执行」使用）。
+func (s *TreeSynchronizer) SyncIncrementalForce(ctx context.Context) (*SyncResult, error) {
+	return s.syncIncremental(ctx, true)
+}
+
+func (s *TreeSynchronizer) syncIncremental(ctx context.Context, force bool) (*SyncResult, error) {
 	startAt := time.Now()
 	logger := s.activeLogger()
 	if s.client.HasCookieChannel() {
-		if ck, ok := s.client.pickCookieHealthy(); ok {
-			res, err := s.syncViaLifeEvent(ctx, ck)
-			if err == nil {
-				s.publishEvents(ctx, res.Changes)
-				s.logSyncOutcome(ctx, logger, res, time.Since(startAt).Milliseconds())
-				return res, nil
-			}
-			// 若为风控冻结或本地缓存持久化失败直接返回，否则若存在 OpenAPI 则降级巡检
-			if !s.client.HasOpenAPIChannel() || errorsIsGuard(err) || errors.Is(err, errTreeStorePersist) {
+		if !force && s.client.IsCookieAuthInBackoff() {
+			if !s.client.HasOpenAPIChannel() {
 				if logger != nil {
-					if errorsIsGuard(err) {
-						logger.DebugContext(ctx, "115 目录树增量同步因 CloudGuard 冷却暂停", "mode", "life_event", "reason", "guard_frozen")
-					} else {
-						logger.WarnContext(ctx, "115 LifeEvent 目录树增量同步失败",
-							"mode", "life_event", "span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
-					}
+					logger.DebugContext(ctx, "115 LifeEvent 目录树增量同步因 Cookie 会话已过期处于退避窗口而跳过",
+						"mode", "life_event", "reason", "cookie_auth_expired_backoff")
 				}
-				return nil, err
+				return nil, ErrCookieAuthExpired
 			}
 			if logger != nil {
-				logger.WarnContext(ctx, "115 LifeEvent 增量同步失败，自动降级为 OpenAPI 监控目录巡检",
-					"mode", "openapi_poll", "reason", "life_event_fallback", "error", err.Error())
+				logger.DebugContext(ctx, "115 Cookie 会话已过期处于退避窗口，跳过 LifeEvent 直接走 OpenAPI 监控目录巡检",
+					"mode", "openapi_poll", "reason", "cookie_auth_expired_fallback")
+			}
+		} else {
+			var (
+				ck *CookieCredential
+				ok bool
+			)
+			if force || s.client.IsCookieAuthExpired() {
+				ck, ok = s.client.pickCookieAllowExpired()
+			} else {
+				ck, ok = s.client.pickCookieHealthy()
+			}
+			if ok {
+				res, err := s.syncViaLifeEvent(ctx, ck)
+				if err == nil {
+					s.client.RecordCookieAuthSuccess()
+					s.publishEvents(ctx, res.Changes)
+					s.logSyncOutcome(ctx, logger, res, time.Since(startAt).Milliseconds())
+					return res, nil
+				}
+				// 确定性 Cookie 认证失效（如 errno=990001）：首次转入失效态记 1 条 WARN 并进入长退避，后续静默跳过不刷 WARN
+				var authErr *cookieAuthExpiredError
+				if errors.As(err, &authErr) {
+					firstTransition := s.client.RecordCookieAuthExpired(ctx, authErr.Code, authErr.Message)
+					if !s.client.HasOpenAPIChannel() {
+						if logger != nil {
+							if firstTransition {
+								logger.WarnContext(ctx, "115 Cookie 会话已失效，已暂停自动 LifeEvent 轮询并进入退避，请重新登录 115 Cookie",
+									"mode", "life_event", "reason", "cookie_auth_expired",
+									"backoff_sec", int(s.client.cookieAuthBackoffDuration().Seconds()),
+									"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+							} else {
+								logger.DebugContext(ctx, "115 Cookie 探活仍返回登录失效，继续维持退避窗口",
+									"mode", "life_event", "reason", "cookie_auth_expired_backoff",
+									"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+							}
+						}
+						return nil, err
+					}
+					if logger != nil {
+						if firstTransition {
+							logger.WarnContext(ctx, "115 Cookie 会话已失效，LifeEvent 暂停并自动降级为 OpenAPI 监控目录巡检",
+								"mode", "openapi_poll", "reason", "cookie_auth_expired_fallback", "error", err.Error())
+						} else {
+							logger.DebugContext(ctx, "115 Cookie 探活仍失效，继续降级为 OpenAPI 监控目录巡检",
+								"mode", "openapi_poll", "reason", "cookie_auth_expired_fallback", "error", err.Error())
+						}
+					}
+				} else {
+					// 若为风控冻结或本地缓存持久化失败直接返回，否则若存在 OpenAPI 则降级巡检
+					if !s.client.HasOpenAPIChannel() || errorsIsGuard(err) || errors.Is(err, errTreeStorePersist) {
+						if logger != nil {
+							if errorsIsGuard(err) {
+								logger.DebugContext(ctx, "115 目录树增量同步因 CloudGuard 冷却暂停", "mode", "life_event", "reason", "guard_frozen")
+							} else {
+								logger.WarnContext(ctx, "115 LifeEvent 目录树增量同步失败",
+									"mode", "life_event", "span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
+							}
+						}
+						return nil, err
+					}
+					if logger != nil {
+						logger.WarnContext(ctx, "115 LifeEvent 增量同步失败，自动降级为 OpenAPI 监控目录巡检",
+							"mode", "openapi_poll", "reason", "life_event_fallback", "error", err.Error())
+					}
+				}
 			}
 		}
 	}
@@ -451,8 +515,19 @@ func (s *TreeSynchronizer) fetchBehaviorDetailPage(ctx context.Context, ck *Cook
 		}
 	}
 	if statusCode != http.StatusOK || !parsed.State {
-		return nil, fmt.Errorf("cloud115 LifeEvent 接口失败 (http=%d, errno=%s): %s", statusCode, parsed.errorCode(), parsed.errorMessage())
+		code := parsed.errorCode()
+		msg := parsed.errorMessage()
+		detail := fmt.Sprintf("cloud115 LifeEvent 接口失败 (http=%d, errno=%s): %s", statusCode, code, msg)
+		if isCookieAuthExpiredCode(code, msg) {
+			return nil, &cookieAuthExpiredError{
+				Code:    code,
+				Message: msg,
+				Detail:  detail,
+			}
+		}
+		return nil, errors.New(detail)
 	}
+	s.client.RecordCookieAuthSuccess()
 	return parsed, nil
 }
 

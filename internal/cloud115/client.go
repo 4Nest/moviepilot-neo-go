@@ -84,6 +84,14 @@ type Client struct {
 	pkceQRs     map[string]*PKCEAuthSession
 	cookieQRs   map[string]*CookieQRSession
 
+	cookieAuthMu        sync.RWMutex
+	cookieAuthExpired   bool
+	cookieAuthError     string
+	cookieAuthFailedAt  time.Time
+	cookieAuthFailCount int
+	cookieAuthBackoffTo time.Time
+	cookieAuthBackoff   time.Duration
+
 	linkMu    sync.RWMutex
 	linkCache map[string]cachedDirectLink
 	linkSF    singleflight.Group
@@ -334,11 +342,12 @@ func NewClient(cfg Config) *Client {
 			Transport: transport,
 			Timeout:   cfg.UploadTimeout,
 		},
-		qos:          qos,
-		logger:       cfg.Logger,
-		openAPI:      cfg.OpenAPI,
-		cookies:      cookiesCopy,
-		pkceQRs:      make(map[string]*PKCEAuthSession),
+		qos:               qos,
+		logger:            cfg.Logger,
+		openAPI:           cfg.OpenAPI,
+		cookies:           cookiesCopy,
+		cookieAuthBackoff: cfg.CookieAuthBackoff,
+		pkceQRs:           make(map[string]*PKCEAuthSession),
 		cookieQRs:    make(map[string]*CookieQRSession),
 		linkCache:    make(map[string]cachedDirectLink),
 		multiPlay:    newMultiPlaybackManager(mpPolicy),
@@ -470,12 +479,15 @@ func (c *Client) maxGuardCooldown() time.Duration {
 	return cd
 }
 
-// HasHealthyCookieChannel 返回当前是否至少存在一个未进入冷却的 Cookie 通道。
+// HasHealthyCookieChannel 返回当前是否至少存在一个未进入冷却且未认证失效的 Cookie 通道。
 func (c *Client) HasHealthyCookieChannel() bool {
+	if c.IsCookieAuthExpired() {
+		return false
+	}
 	return c.hasAnyHealthyCookie()
 }
 
-// UpdateCookies 热更新多端 Cookie 池（免重启切换）。
+// UpdateCookies 热更新多端 Cookie 池（免重启切换），并重置确定性认证失效状态。
 func (c *Client) UpdateCookies(cookies []CookieCredential) {
 	cp := make([]CookieCredential, len(cookies))
 	copy(cp, cookies)
@@ -490,6 +502,7 @@ func (c *Client) UpdateCookies(cookies []CookieCredential) {
 	c.credMu.Lock()
 	c.cookies = cp
 	c.credMu.Unlock()
+	c.ResetCookieAuthState()
 }
 
 // invalidateAccountCache 在凭证热更新或重新授权后立即失效旧的账号与空间缓存。
@@ -538,6 +551,7 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 		}
 	}
 	c.credMu.Lock()
+	cookiesChanged := len(cp) == 0 || !cookiePoolEqual(c.cookies, cp)
 	c.cookies = cp
 	if openAPI != nil {
 		next := *openAPI
@@ -551,12 +565,15 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 		c.resetRefreshStateLocked(next.RefreshToken)
 	}
 	c.credMu.Unlock()
+	if cookiesChanged {
+		c.ResetCookieAuthState()
+	}
 	c.invalidateAccountCache()
 }
 
 // ActiveChannelLabel 返回当前优先可用通道名称（cookie / openapi / none）。
 func (c *Client) ActiveChannelLabel() string {
-	hasCK := c.HasCookieChannel()
+	hasCK := c.HasCookieChannel() && !c.IsCookieAuthExpired()
 	hasOA := c.HasOpenAPIChannel()
 	switch c.channelPriority() {
 	case PriorityOpenAPIFirst:
@@ -1426,6 +1443,7 @@ func (c *Client) exchangeCookieFromQR(ctx context.Context, sess *CookieQRSession
 	if c.qos != nil && slotID != "" {
 		c.qos.RecordChannelSuccess("cookie:" + slotID)
 	}
+	c.ResetCookieAuthState()
 	c.invalidateAccountCache()
 	if onCookieUpdate != nil {
 		onCookieUpdate(sess.App, cookieStr)
@@ -1764,6 +1782,7 @@ func (c *Client) SetManualCookie(ctx context.Context, app CookieChannelApp, rawC
 	if c.qos != nil && slotID != "" {
 		c.qos.RecordChannelSuccess("cookie:" + slotID)
 	}
+	c.ResetCookieAuthState()
 	c.invalidateAccountCache()
 	if onCookieUpdate != nil {
 		onCookieUpdate(savedApp, normalized)
@@ -1863,6 +1882,13 @@ func firstNonEmptyTip(vals ...string) string {
 // ============================
 
 func (c *Client) pickCookieHealthy() (*CookieCredential, bool) {
+	if c.IsCookieAuthExpired() {
+		return nil, false
+	}
+	return c.pickCookieAllowExpired()
+}
+
+func (c *Client) pickCookieAllowExpired() (*CookieCredential, bool) {
 	c.credMu.RLock()
 	defer c.credMu.RUnlock()
 	n := len(c.cookies)
@@ -2078,6 +2104,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			link, err := c.resolveViaCookie(ctx, ck, req)
 			if err == nil {
 				c.qos.RecordChannelSuccess("cookie:" + ck.ID)
+				c.RecordCookieAuthSuccess()
 				c.putCachedLink(cacheKey, *link)
 				if logger != nil {
 					if failedChannel != "" {
@@ -2140,6 +2167,9 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 				"storage", c.cfg.StorageSlug, "pick_code", req.PickCode, "reason", "resolve_failed", "error", joined)
 		}
 		return nil, errors.New(joined)
+	}
+	if lastErr == nil && c.HasCookieChannel() && c.IsCookieAuthExpired() && !c.HasOpenAPIChannel() {
+		return nil, ErrCookieAuthExpired
 	}
 	if logger != nil {
 		logger.WarnContext(ctx, "115 直链解析无可用认证通道",
@@ -2227,6 +2257,18 @@ func (c *Client) resolveViaCookieChrome(ctx context.Context, ck *CookieCredentia
 		stateOK = sv == 1
 	}
 	if !stateOK || strings.TrimSpace(envelope.Data) == "" {
+		codeStr := strings.TrimSpace(fmt.Sprintf("%v", envelope.Errno))
+		if codeStr == "<nil>" {
+			codeStr = ""
+		}
+		if isCookieAuthExpiredCode(codeStr, errMsg) {
+			c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
+			return nil, true, &cookieAuthExpiredError{
+				Code:    codeStr,
+				Message: errMsg,
+				Detail:  fmt.Sprintf("cookie proapi(%s)认证失效 (errno=%s): %s", ck.App, codeStr, errMsg),
+			}
+		}
 		return nil, false, fmt.Errorf("cookie proapi(%s)未返回有效直链: %s", ck.App, errMsg)
 	}
 	decrypted, err := DecryptChromeDownURLPayload(envelope.Data)
@@ -2317,6 +2359,7 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 		}
 		var parsed struct {
 			State    bool   `json:"state"`
+			Errno    any    `json:"errno"`
 			Msg      string `json:"msg"`
 			Message  string `json:"message"`
 			FileURL  string `json:"file_url"`
@@ -2335,6 +2378,18 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 			return nil, errors.New("cookie 通道触发访问上限")
 		}
 		if !parsed.State || parsed.FileURL == "" {
+			codeStr := strings.TrimSpace(fmt.Sprintf("%v", parsed.Errno))
+			if codeStr == "<nil>" {
+				codeStr = ""
+			}
+			if isCookieAuthExpiredCode(codeStr, errMsg) {
+				c.RecordCookieAuthExpired(ctx, codeStr, errMsg)
+				return nil, &cookieAuthExpiredError{
+					Code:    codeStr,
+					Message: errMsg,
+					Detail:  fmt.Sprintf("cookie 通道(%s)认证失效 (errno=%s): %s", ck.App, codeStr, errMsg),
+				}
+			}
 			return nil, fmt.Errorf("cookie 通道(%s)未返回有效直链: %s", ck.App, errMsg)
 		}
 

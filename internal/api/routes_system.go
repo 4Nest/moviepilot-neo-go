@@ -26,6 +26,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/filter"
@@ -87,10 +88,11 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/logging/trace/{trace_id}", s.RequireResourceAdmin(s.handleLoggingTrace))
 	s.mux.HandleFunc("GET /api/v1/system/logging/download/{target}", s.RequireResourceAdmin(s.handleLoggingDownload))
 
-	// 系统工具端点（定时触发 / 规则 PK 模拟 / 外置 TSLM 探活与状态 / 二级分类 YAML / 通知测试 / 图片代理）
+	// 系统工具端点（定时触发 / 定时任务启停 / 规则 PK 模拟 / 外置 TSLM 探活与状态 / 二级分类 YAML / 通知测试 / 图片代理）
 	s.mux.HandleFunc("GET /api/v1/system/runscheduler", s.RequireInteractiveAdmin(s.handleRunScheduler))
 	// 兼容老 MP 通过 API Token（?token=）远程触发指定定时任务
 	s.mux.HandleFunc("GET /api/v1/system/runscheduler2", s.RequireAdmin(s.handleRunScheduler))
+	s.mux.HandleFunc("POST /api/v1/system/scheduler/{job_id}/enabled", s.RequireInteractiveAdmin(s.handleSetSchedulerJobEnabled))
 	s.mux.HandleFunc("GET /api/v1/system/ruletest", s.RequireAdmin(s.handleRuleTest))
 	s.mux.HandleFunc("POST /api/v1/system/ruletest/pk", s.RequireAdmin(s.handleRuleTestPK))
 	s.mux.HandleFunc("POST /api/v1/system/tslm/probe", s.RequireInteractiveAdmin(s.handleTSLMProbe))
@@ -862,6 +864,17 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		if s.deps.TransferChain != nil {
 			s.deps.TransferChain.SetUploadPolicy(LoadCloud115UploadPolicy(ctx, s.deps.DB))
 		}
+	case SchedulerDisabledJobsConfigKey:
+		if s.deps.Scheduler != nil {
+			disabled := LoadDisabledSchedulerJobs(ctx, s.deps.DB)
+			for _, job := range s.deps.Scheduler.List() {
+				if disabled[job.ID] && job.Enabled {
+					s.deps.Scheduler.SetJobEnabled(job.ID, false)
+				} else if !disabled[job.ID] && !job.Enabled {
+					s.deps.Scheduler.SetJobEnabled(job.ID, true)
+				}
+			}
+		}
 	}
 }
 
@@ -1469,6 +1482,122 @@ func (s *Server) handleRunScheduler(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "后台任务已触发执行"})
+}
+
+// SchedulerDisabledJobsConfigKey 持久化保存由管理员显式暂停定时调度的任务 ID 集合（零冗余业务开关，直接作用于调度器）。
+const SchedulerDisabledJobsConfigKey = "SchedulerDisabledJobs"
+
+// LoadDisabledSchedulerJobs 从 systemconfig 读取持久化的已暂停定时任务 ID 集合。
+func LoadDisabledSchedulerJobs(ctx context.Context, database *db.DB) map[string]bool {
+	out := make(map[string]bool)
+	if database == nil {
+		return out
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, ok, err := database.GetConfig(ctx, SchedulerDisabledJobsConfigKey)
+	if err != nil || !ok || raw == nil {
+		return out
+	}
+	switch v := raw.(type) {
+	case []string:
+		for _, id := range v {
+			if s := strings.TrimSpace(id); s != "" {
+				out[s] = true
+			}
+		}
+	case []any:
+		for _, it := range v {
+			if s := strings.TrimSpace(fmt.Sprint(it)); s != "" && s != "<nil>" {
+				out[s] = true
+			}
+		}
+	case map[string]any:
+		for k, val := range v {
+			if b, ok := coerceFlexBool(val); ok && b {
+				if s := strings.TrimSpace(k); s != "" {
+					out[s] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// SetSchedulerJobDisabled 持久化更新指定任务的暂停状态。
+func SetSchedulerJobDisabled(ctx context.Context, database *db.DB, jobID string, disabled bool) error {
+	if database == nil {
+		return nil
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return nil
+	}
+	set := LoadDisabledSchedulerJobs(ctx, database)
+	if disabled {
+		set[jobID] = true
+	} else {
+		delete(set, jobID)
+	}
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return database.SetConfig(ctx, SchedulerDisabledJobsConfigKey, ids)
+}
+
+func (s *Server) handleSetSchedulerJobEnabled(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	jobID := strings.TrimSpace(r.PathValue("job_id"))
+	if jobID == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少 job_id 参数"})
+		return
+	}
+	if s.deps.Scheduler == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "调度器未启用"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "请求参数无效")
+		return
+	}
+	if ok := s.deps.Scheduler.SetJobEnabled(jobID, req.Enabled); !ok {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "定时任务不存在或不支持自动调度"})
+		return
+	}
+	if s.deps.DB != nil {
+		if err := SetSchedulerJobDisabled(ctx, s.deps.DB, jobID, !req.Enabled); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "持久化定时任务状态失败")
+			return
+		}
+	}
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": SchedulerDisabledJobsConfigKey})
+	}
+	actionText := "已启用定时任务自动调度"
+	if !req.Enabled {
+		actionText = "已暂停定时任务自动调度（仍支持手动触发）"
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, actionText,
+			"job_id", jobID,
+			"enabled", req.Enabled,
+			"actor", actorFromContext(ctx),
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: actionText,
+		Data: map[string]any{
+			"job_id":  jobID,
+			"enabled": req.Enabled,
+		},
+	})
 }
 
 func resolveRuleTestPromo(freePercent float64) (dlFactor float64, freeleechLabel string) {

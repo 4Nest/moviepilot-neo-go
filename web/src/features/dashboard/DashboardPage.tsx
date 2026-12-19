@@ -1066,7 +1066,15 @@ export default function DashboardPage() {
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
       const res: any = await api.get('cloud/guard')
-      return (res?.data || res || null) as (CloudGuardStatus & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
+      return (res?.data || res || null) as
+        | (CloudGuardStatus & {
+            tripped?: boolean
+            reason?: string
+            cooldown_end?: string
+            cookie_expired?: boolean
+            cookie_auth_error?: string
+          })
+        | null
     },
     refetchInterval: 30_000,
     retry: false,
@@ -1324,6 +1332,9 @@ export default function DashboardPage() {
     const issues: string[] = []
     const g = cloudGuardQ.data
     if (g?.tripped || g?.state === 'cooldown' || g?.state === 'openapi_cooldown') issues.push('115 冷却中')
+    else if (g?.state === 'unconfigured') {
+      // 未配置 115 云盘属于正常空闲态，不计入仪表板异常告警
+    } else if (g?.cookie_expired) issues.push('115 Cookie 已过期')
     else if (g?.state === 'degraded') issues.push('115 通道降级')
     else if (cloudGuardQ.isError) issues.push('115 状态异常')
     const c139 = cloud139UsageQ.data

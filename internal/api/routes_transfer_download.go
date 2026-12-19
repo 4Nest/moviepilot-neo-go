@@ -5820,6 +5820,9 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 		if s.deps.Cloud115 != nil {
 			hasOpenAPI := s.deps.Cloud115.HasOpenAPIChannel()
 			hasCookie := s.deps.Cloud115.HasCookieChannel()
+			cookieAuth := s.deps.Cloud115.CookieAuthStatus()
+			cookieExpired := hasCookie && cookieAuth.Expired
+			hasHealthyCookie := s.deps.Cloud115.HasHealthyCookieChannel()
 			activeCh := s.deps.Cloud115.ActiveChannelLabel()
 			if hasOpenAPI {
 				uCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
@@ -5827,34 +5830,42 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				if err == nil && info != nil {
 					writeJSON(w, http.StatusOK, map[string]any{
-						"configured":     true,
-						"total":          info.Total,
-						"available":      info.Available,
-						"used":           info.Used,
-						"total_format":   info.TotalFormat,
-						"used_format":    info.UsedFormat,
-						"remain_format":  info.RemainFormat,
-						"user_id":        info.UserID,
-						"user_name":      info.UserName,
-						"avatar":         info.Avatar,
-						"vip_level":      info.VIPLevel,
-						"vip_expire":     info.VIPExpire,
-						"active_channel": activeCh,
-						"has_openapi":    hasOpenAPI,
-						"has_cookie":     hasCookie,
+						"configured":        true,
+						"total":             info.Total,
+						"available":         info.Available,
+						"used":              info.Used,
+						"total_format":      info.TotalFormat,
+						"used_format":       info.UsedFormat,
+						"remain_format":     info.RemainFormat,
+						"user_id":           info.UserID,
+						"user_name":         info.UserName,
+						"avatar":            info.Avatar,
+						"vip_level":         info.VIPLevel,
+						"vip_expire":        info.VIPExpire,
+						"active_channel":    activeCh,
+						"has_openapi":       hasOpenAPI,
+						"has_cookie":        hasCookie,
+						"cookie_healthy":    hasHealthyCookie,
+						"cookie_ready":      hasHealthyCookie,
+						"cookie_expired":    cookieExpired,
+						"cookie_auth_error": cookieAuth.Error,
 					})
 					return
 				}
 			}
 			if hasCookie {
 				writeJSON(w, http.StatusOK, map[string]any{
-					"configured":     true,
-					"total":          0,
-					"available":      0,
-					"used":           0,
-					"active_channel": activeCh,
-					"has_openapi":    false,
-					"has_cookie":     true,
+					"configured":        true,
+					"total":             0,
+					"available":         0,
+					"used":              0,
+					"active_channel":    activeCh,
+					"has_openapi":       false,
+					"has_cookie":        true,
+					"cookie_healthy":    hasHealthyCookie,
+					"cookie_ready":      hasHealthyCookie,
+					"cookie_expired":    cookieExpired,
+					"cookie_auth_error": cookieAuth.Error,
 				})
 				return
 			}
