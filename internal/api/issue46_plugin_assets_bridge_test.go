@@ -181,8 +181,17 @@ ui:
 	if rrBridge.Header().Get("Access-Control-Allow-Origin") != "*" || rrBridge.Header().Get("Cross-Origin-Resource-Policy") != "cross-origin" {
 		t.Fatalf("bridge.js 缺少跨域头: acao=%q corp=%q", rrBridge.Header().Get("Access-Control-Allow-Origin"), rrBridge.Header().Get("Cross-Origin-Resource-Policy"))
 	}
-	if !strings.Contains(rrBridge.Body.String(), "mpPluginBridge") || !strings.Contains(rrBridge.Body.String(), "ResizeObserver") {
+	bridgeBody := rrBridge.Body.String()
+	if !strings.Contains(bridgeBody, "mpPluginBridge") || !strings.Contains(bridgeBody, "ResizeObserver") {
 		t.Fatalf("bridge.js 内容缺少 mpPluginBridge 或 ResizeObserver")
+	}
+	for _, token := range []string{"getTokens", "setProperty", "removeProperty", "colorScheme", "isSafeCssTokenName"} {
+		if !strings.Contains(bridgeBody, token) {
+			t.Fatalf("bridge.js 缺少设计令牌安全同步实现标识: %s", token)
+		}
+	}
+	if strings.Contains(bridgeBody, "innerHTML") || strings.Contains(strings.ToLower(bridgeBody), "<style") {
+		t.Fatalf("bridge.js 严禁使用 innerHTML 或 <style> 注入方式写入 CSS 变量")
 	}
 
 	// 验证 docs/plugin-sdk/bridge.js 副本与宿主内置版本完全一致

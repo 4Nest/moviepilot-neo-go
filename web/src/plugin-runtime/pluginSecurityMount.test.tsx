@@ -6,10 +6,18 @@ import { api } from '@/lib/api/client'
 import { EsmPluginMount, type EsmModuleExports } from '@/plugin-runtime/EsmPluginMount'
 import {
   MP_PLUGIN_BRIDGE_CHANNEL,
+  attachCommunityIframeBridge,
   createPluginMountContext,
   createScopedPluginSdkApi,
   resolveScopedProxyUrl,
 } from '@/plugin-runtime/hostBridge'
+import {
+  collectHostDesignTokens,
+  getDesignSystemTokenNames,
+  getStaticDesignTokens,
+  isSafeCssTokenName,
+  sanitizeCssTokenValue,
+} from '@/plugin-runtime/designTokens'
 import {
   OFFICIAL_BUILTIN_PLUGINS,
   isAllowedPluginAssetUrl,
@@ -657,6 +665,377 @@ describe('阶段 D1: 插件 URL 安全隔离、Shadow DOM 挂载与 community if
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['plugin', 'installed'] })
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['plugin', 'VerifiedSub'] })
       expect(invalidateSpy).toHaveBeenCalledTimes(3)
+    })
+  })
+
+  describe('Issue #121: 社区插件沙箱 iframe 设计令牌自动注入与实时主题同步', () => {
+    it('单源解析 tokens.css 覆盖全部核心设计令牌，且 dark 与 light 色阶互异无遗漏', () => {
+      const names = getDesignSystemTokenNames()
+      const darkTokens = getStaticDesignTokens('dark')
+      const lightTokens = getStaticDesignTokens('light')
+
+      expect(names.length).toBeGreaterThanOrEqual(80)
+
+      const requiredTokens = [
+        '--bg-canvas',
+        '--bg-sidebar',
+        '--bg-surface',
+        '--bg-elevated',
+        '--fg-primary',
+        '--fg-secondary',
+        '--fg-muted',
+        '--border-subtle',
+        '--border-hairline',
+        '--border-strong',
+        '--accent-primary',
+        '--accent-hover',
+        '--accent-soft',
+        '--accent-fg',
+        '--accent-text',
+        '--status-info',
+        '--status-ok',
+        '--status-warn',
+        '--status-err',
+        '--tone-violet',
+        '--tone-sky',
+        '--tone-emerald',
+        '--tone-amber',
+        '--tone-rose',
+        '--tone-cyan',
+        '--tone-teal',
+        '--tone-indigo',
+        '--card-shadow',
+        '--font-sans',
+        '--font-mono',
+      ]
+
+      for (const token of requiredTokens) {
+        expect(names).toContain(token)
+        expect(darkTokens[token]).toBeTruthy()
+        expect(lightTokens[token]).toBeTruthy()
+        expect(isSafeCssTokenName(token)).toBe(true)
+        expect(sanitizeCssTokenValue(darkTokens[token])).toBe(darkTokens[token])
+        expect(sanitizeCssTokenValue(lightTokens[token])).toBe(lightTokens[token])
+      }
+
+      // 关键明暗色阶在 dark 与 light 下必须区分，避免浅灰字叠白底或边界消失
+      expect(darkTokens['--bg-canvas']).not.toBe(lightTokens['--bg-canvas'])
+      expect(darkTokens['--bg-surface']).not.toBe(lightTokens['--bg-surface'])
+      expect(darkTokens['--fg-primary']).not.toBe(lightTokens['--fg-primary'])
+      expect(darkTokens['--fg-secondary']).not.toBe(lightTokens['--fg-secondary'])
+      expect(darkTokens['--border-hairline']).not.toBe(lightTokens['--border-hairline'])
+      expect(darkTokens['--accent-primary']).not.toBe(lightTokens['--accent-primary'])
+      expect(darkTokens['--tone-violet']).not.toBe(lightTokens['--tone-violet'])
+
+      // @media (display-mode: standalone) 下的条件覆盖不应污染默认静态表
+      expect(darkTokens['--pwa-top-buffer']).toBe('0px')
+      expect(lightTokens['--pwa-top-buffer']).toBe('0px')
+
+      // 当宿主 documentElement 挂有自定义强调色覆盖时，实时采集应优先采用运行期计算值
+      const probeRoot = document.createElement('div')
+      probeRoot.classList.add('light')
+      probeRoot.dataset.theme = 'light'
+      probeRoot.style.setProperty('--accent-primary', '#009688')
+      const liveLight = collectHostDesignTokens('light', probeRoot)
+      expect(liveLight['--accent-primary']).toBe('#009688')
+      expect(liveLight['--bg-canvas']).toBe(lightTokens['--bg-canvas'])
+    })
+
+    it('宿主向沙箱 iframe 推送握手/主题/强调色变更均携带完整 tokens，且严格维持 sandbox="allow-scripts allow-forms"', async () => {
+      const { container } = render(
+        <EsmPluginMount
+          pluginId="TokenConsumerCommunity"
+          trustLevel="community"
+          iframeUrl="/api/v1/plugin/assets/TokenConsumerCommunity/ui/panel.html"
+          assetsVersion="1.0.0-tok12101"
+        />,
+      )
+
+      const iframe = container.querySelector('iframe[data-plugin-iframe="TokenConsumerCommunity"]') as HTMLIFrameElement
+      expect(iframe).toBeTruthy()
+      expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-forms')
+      expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
+
+      const postedToIframe: Array<Record<string, unknown>> = []
+      const fakeContentWindow = {
+        postMessage: (msg: Record<string, unknown>) => {
+          postedToIframe.push(msg)
+        },
+      } as unknown as Window
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: fakeContentWindow,
+        configurable: true,
+      })
+
+      // 1) iframe ready 握手触发宿主下发暗色主题与完整 tokens
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: fakeContentWindow,
+            data: { channel: MP_PLUGIN_BRIDGE_CHANNEL, version: 1, type: 'ready' },
+          }),
+        )
+      })
+
+      const darkMsg = postedToIframe.find(m => m.type === 'theme' && m.theme === 'dark')
+      expect(darkMsg).toBeDefined()
+      expect(darkMsg?.colorScheme).toBe('dark')
+      const darkMsgTokens = darkMsg?.tokens as Record<string, string>
+      expect(darkMsgTokens['--bg-canvas']).toBe('#121418')
+      expect(darkMsgTokens['--fg-primary']).toBe('#F4F4F6')
+      expect(darkMsgTokens['--border-hairline']).toBe('rgba(255, 255, 255, 0.085)')
+
+      // 2) 主站切换为亮色模式，实时推送亮色 theme + tokens
+      act(() => {
+        useUIStore.getState().setTheme('light')
+      })
+
+      const lightMsg = postedToIframe.find(m => m.type === 'theme' && m.theme === 'light')
+      expect(lightMsg).toBeDefined()
+      expect(lightMsg?.colorScheme).toBe('light')
+      const lightMsgTokens = lightMsg?.tokens as Record<string, string>
+      expect(lightMsgTokens['--bg-canvas']).toBe('#f3f4f8')
+      expect(lightMsgTokens['--bg-surface']).toBe('#ffffff')
+      expect(lightMsgTokens['--fg-primary']).toBe('#181A22')
+
+      // 3) 修改主站自定义强调色，实时同步至沙箱
+      act(() => {
+        useUIStore.getState().setAccentColor('#009688')
+      })
+      const accentMsg = [...postedToIframe]
+        .reverse()
+        .find(m => m.type === 'theme' && (m.tokens as Record<string, string>)?.['--accent-primary'] === '#009688')
+      expect(accentMsg).toBeDefined()
+
+      // 4) iframe 主动调用 getTheme / getTokens 均返回当前 theme + colorScheme + tokens
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: fakeContentWindow,
+            data: {
+              channel: MP_PLUGIN_BRIDGE_CHANNEL,
+              version: 1,
+              type: 'request',
+              id: 'req-tokens-1',
+              method: 'getTokens',
+              payload: {},
+            },
+          }),
+        )
+      })
+
+      await waitFor(() => {
+        expect(postedToIframe).toContainEqual(
+          expect.objectContaining({
+            channel: MP_PLUGIN_BRIDGE_CHANNEL,
+            type: 'response',
+            id: 'req-tokens-1',
+            ok: true,
+            data: expect.objectContaining({
+              theme: 'light',
+              colorScheme: 'light',
+              tokens: expect.objectContaining({
+                '--bg-canvas': '#f3f4f8',
+                '--fg-primary': '#181A22',
+              }),
+            }),
+          }),
+        )
+      })
+
+      // 还原全局 store 强调色，避免影响后续用例
+      act(() => {
+        useUIStore.getState().resetAppearance()
+      })
+    })
+
+    it('沙箱 bridge.js 自动写入合法 CSS 变量、切换主题同步更新并清理旧变量、拒绝注入、getTokens 返回安全副本', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      const sandboxDoc = document.implementation.createHTMLDocument('sandbox-plugin')
+      // 模拟插件自身提前写入的自定义属性，确保 bridge 不会误删
+      sandboxDoc.documentElement.style.setProperty('--plugin-own-token', '12px')
+
+      const listeners = new Map<string, Set<(e: unknown) => void>>()
+      const fakeParent = { postMessage: vi.fn() }
+      const fakeWin = {
+        parent: fakeParent,
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!listeners.has(type)) listeners.set(type, new Set())
+          listeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          listeners.get(type)?.delete(fn)
+        },
+      }
+
+      const client = bridgeMod.createBridge(fakeWin, sandboxDoc)
+      const themeEvents: string[] = []
+      client.onThemeChange((t: string) => themeEvents.push(t))
+
+      const dispatchFromHost = (payload: unknown) => {
+        for (const fn of listeners.get('message') ?? []) {
+          fn({ source: fakeParent, data: payload })
+        }
+      }
+
+      // 1) 初始暗色推送：混合合法 token 与多种恶意注入 payload
+      const darkTokens = getStaticDesignTokens('dark')
+      const maliciousPayload: Record<string, unknown> = {
+        ...darkTokens,
+        '--temporary-host-token': '#123456',
+        // 非法变量名
+        color: 'red',
+        '--Invalid_Upper': '#fff',
+        '--bad;injection': '#000',
+        constructor: 'polluted',
+        // 非法值
+        '--bg-evil-brace': 'red; } body { display: none',
+        '--bg-evil-html': '<style>body{background:red}</style>',
+        '--bg-evil-url': 'url(https://evil.example/exfil)',
+        '--bg-evil-expr': 'expression(alert(1))',
+        '--bg-evil-js': 'javascript:alert(1)',
+        '--bg-evil-ctrl': '#fff\ncolor:red',
+        '--bg-evil-empty': '   ',
+        '--bg-evil-num': 12345,
+      }
+
+      dispatchFromHost({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'theme',
+        theme: 'dark',
+        colorScheme: 'dark',
+        tokens: maliciousPayload,
+      })
+
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+      expect(sandboxDoc.documentElement.style.colorScheme).toBe('dark')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-canvas')).toBe(darkTokens['--bg-canvas'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--fg-primary')).toBe(darkTokens['--fg-primary'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--border-hairline')).toBe(darkTokens['--border-hairline'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--tone-violet')).toBe(darkTokens['--tone-violet'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--temporary-host-token')).toBe('#123456')
+
+      // 所有非法变量与注入值均被拦截，且绝不向 DOM 注入 <style> 标签
+      expect(sandboxDoc.documentElement.style.getPropertyValue('color')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--Invalid_Upper')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-brace')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-html')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-url')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-expr')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-js')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-evil-ctrl')).toBe('')
+      expect(sandboxDoc.querySelectorAll('style')).toHaveLength(0)
+
+      // getTokens() 返回安全浅拷贝，篡改副本不影响内部状态
+      const copy1 = client.getTokens()
+      expect(copy1['--bg-canvas']).toBe(darkTokens['--bg-canvas'])
+      expect(copy1['--bg-evil-html']).toBeUndefined()
+      expect(copy1['color']).toBeUndefined()
+      copy1['--bg-canvas'] = '#000000'
+      delete copy1['--fg-primary']
+      const copy2 = client.getTokens()
+      expect(copy2['--bg-canvas']).toBe(darkTokens['--bg-canvas'])
+      expect(copy2['--fg-primary']).toBe(darkTokens['--fg-primary'])
+
+      // 2) 切换为亮色推送：更新全部令牌、自动清理本次已移除的 --temporary-host-token、保留插件自身变量
+      const lightTokens = getStaticDesignTokens('light')
+      dispatchFromHost({
+        channel: MP_PLUGIN_BRIDGE_CHANNEL,
+        version: 1,
+        type: 'theme',
+        theme: 'light',
+        colorScheme: 'light',
+        tokens: lightTokens,
+      })
+
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+      expect(sandboxDoc.documentElement.style.colorScheme).toBe('light')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-canvas')).toBe(lightTokens['--bg-canvas'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-surface')).toBe(lightTokens['--bg-surface'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--fg-primary')).toBe(lightTokens['--fg-primary'])
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--temporary-host-token')).toBe('')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--plugin-own-token')).toBe('12px')
+      expect(themeEvents).toEqual(['dark', 'light'])
+
+      client.destroy()
+    })
+
+    it('宿主 attachCommunityIframeBridge 与沙箱 bridge.js 端到端握手同步并实时响应明暗切换', async () => {
+      const bridgeMod = await import('../../../docs/plugin-sdk/bridge.js')
+      const sandboxDoc = document.implementation.createHTMLDocument('sandbox-e2e')
+      Object.defineProperty(sandboxDoc, 'readyState', { value: 'complete', configurable: true })
+      const iframeListeners = new Map<string, Set<(e: unknown) => void>>()
+
+      const iframe = document.createElement('iframe')
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms')
+      const fakeContentWindow = {
+        postMessage: (msg: unknown) => {
+          for (const fn of iframeListeners.get('message') ?? []) {
+            fn({ source: fakeParent, data: msg })
+          }
+        },
+      } as unknown as Window
+      const fakeParent = {
+        postMessage: (msg: unknown) => {
+          window.dispatchEvent(new MessageEvent('message', { source: fakeContentWindow, data: msg }))
+        },
+      }
+      Object.defineProperty(iframe, 'contentWindow', {
+        value: fakeContentWindow,
+        configurable: true,
+      })
+
+      const managed = createPluginMountContext({
+        pluginId: 'EndToEndCommunity',
+        trustLevel: 'community',
+        portalRoot: null,
+      })
+      const detachHost = attachCommunityIframeBridge(iframe, managed.ctx)
+
+      const fakeIframeWin = {
+        parent: fakeParent,
+        btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+        addEventListener: (type: string, fn: (e: unknown) => void) => {
+          if (!iframeListeners.has(type)) iframeListeners.set(type, new Set())
+          iframeListeners.get(type)!.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: unknown) => void) => {
+          iframeListeners.get(type)?.delete(fn)
+        },
+      }
+
+      // 沙箱加载 bridge.js 即自动发 ready → 宿主立刻回推暗色全量 tokens
+      const client = bridgeMod.createBridge(fakeIframeWin, sandboxDoc)
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('dark')
+      expect(sandboxDoc.documentElement.style.colorScheme).toBe('dark')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-canvas')).toBe('#121418')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--fg-primary')).toBe('#F4F4F6')
+
+      // 宿主切亮色 → 沙箱自动刷新所有变量
+      act(() => {
+        useUIStore.getState().setTheme('light')
+      })
+      expect(sandboxDoc.documentElement.dataset.theme).toBe('light')
+      expect(sandboxDoc.documentElement.style.colorScheme).toBe('light')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--bg-canvas')).toBe('#f3f4f8')
+      expect(sandboxDoc.documentElement.style.getPropertyValue('--fg-primary')).toBe('#181A22')
+      expect(client.getTokens()['--bg-surface']).toBe('#ffffff')
+
+      // 沙箱主动调用 getTheme() 返回亮色并保持 token 同步
+      const resolvedTheme = await client.getTheme()
+      expect(resolvedTheme).toBe('light')
+      expect(client.getTokens()['--fg-primary']).toBe('#181A22')
+
+      client.destroy()
+      detachHost()
+      managed.dispose()
+      act(() => {
+        useUIStore.getState().resetAppearance()
+      })
     })
   })
 })
