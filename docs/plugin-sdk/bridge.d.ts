@@ -3,7 +3,7 @@ export const MP_PLUGIN_BRIDGE_VERSION = 1
 
 export type PluginBridgeTheme = 'dark' | 'light'
 
-export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'openLogModal'
+export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal'
 
 export interface BridgeFetchInit {
   method?: string
@@ -41,6 +41,7 @@ export interface MPPluginBridgeClient {
   toast: BridgeToastAPI
   navigate(to: string): Promise<{ navigated: boolean }>
   getTheme(): Promise<PluginBridgeTheme>
+  getTokens(): Record<string, string>
   openLogModal(opts?: { traceId?: string; search?: string }): Promise<{ opened: boolean }>
   onThemeChange(listener: (theme: PluginBridgeTheme) => void): () => void
   reportHeight(height?: number): void

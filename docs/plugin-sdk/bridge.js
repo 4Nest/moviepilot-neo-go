@@ -4,6 +4,27 @@
   var CHANNEL = 'mp-plugin-bridge';
   var VERSION = 1;
   var DEFAULT_TIMEOUT_MS = 30000;
+  var CSS_TOKEN_NAME_RE = /^--[a-z0-9-]+$/;
+  var CSS_TOKEN_MAX_LEN = 1024;
+  var CSS_TOKEN_FORBIDDEN_RE = /[\u0000-\u001f\u007f;{}<>\\]|(?:url|expression)\s*\(|@import|javascript\s*:/i;
+
+  function isSafeCssTokenName(name) {
+    return typeof name === 'string' && CSS_TOKEN_NAME_RE.test(name);
+  }
+
+  function sanitizeCssTokenValue(value) {
+    if (typeof value !== 'string') {
+      return null;
+    }
+    var trimmed = value.trim();
+    if (!trimmed || trimmed.length > CSS_TOKEN_MAX_LEN) {
+      return null;
+    }
+    if (CSS_TOKEN_FORBIDDEN_RE.test(trimmed)) {
+      return null;
+    }
+    return trimmed;
+  }
 
   function createBridge(win, doc) {
     win = win || (typeof window !== 'undefined' ? window : null);
@@ -16,6 +37,8 @@
     var pending = Object.create(null);
     var themeListeners = [];
     var currentTheme = 'dark';
+    var currentTokens = Object.create(null);
+    var appliedTokenNames = [];
     var lastReportedHeight = 0;
     var resizeObserver = null;
     var destroyed = false;
@@ -76,10 +99,68 @@
       });
     }
 
-    function notifyTheme(theme) {
+    function applyTokens(tokens) {
+      if (!tokens || typeof tokens !== 'object') {
+        return;
+      }
+      var nextTokens = Object.create(null);
+      var nextNames = [];
+      var keys = Object.keys(tokens);
+      for (var i = 0; i < keys.length; i++) {
+        var name = keys[i];
+        if (!Object.prototype.hasOwnProperty.call(tokens, name)) {
+          continue;
+        }
+        if (!isSafeCssTokenName(name)) {
+          continue;
+        }
+        var safeVal = sanitizeCssTokenValue(tokens[name]);
+        if (safeVal === null) {
+          continue;
+        }
+        nextTokens[name] = safeVal;
+        nextNames.push(name);
+      }
+
+      var rootEl = doc && doc.documentElement ? doc.documentElement : null;
+      var rootStyle = rootEl && rootEl.style ? rootEl.style : null;
+
+      if (rootStyle && typeof rootStyle.removeProperty === 'function') {
+        for (var j = 0; j < appliedTokenNames.length; j++) {
+          var prevName = appliedTokenNames[j];
+          if (!Object.prototype.hasOwnProperty.call(nextTokens, prevName)) {
+            rootStyle.removeProperty(prevName);
+          }
+        }
+      }
+
+      if (rootStyle && typeof rootStyle.setProperty === 'function') {
+        for (var k = 0; k < nextNames.length; k++) {
+          var tokenName = nextNames[k];
+          rootStyle.setProperty(tokenName, nextTokens[tokenName]);
+        }
+      }
+
+      currentTokens = nextTokens;
+      appliedTokenNames = nextNames;
+    }
+
+    function notifyTheme(theme, tokens, colorScheme) {
       currentTheme = theme === 'light' ? 'light' : 'dark';
+      var scheme = colorScheme === 'light' || colorScheme === 'dark' ? colorScheme : currentTheme;
       if (doc && doc.documentElement) {
-        doc.documentElement.setAttribute('data-theme', currentTheme);
+        if (doc.documentElement.dataset) {
+          doc.documentElement.dataset.theme = currentTheme;
+        }
+        if (typeof doc.documentElement.setAttribute === 'function') {
+          doc.documentElement.setAttribute('data-theme', currentTheme);
+        }
+        if (doc.documentElement.style) {
+          doc.documentElement.style.colorScheme = scheme;
+        }
+      }
+      if (tokens && typeof tokens === 'object') {
+        applyTokens(tokens);
       }
       for (var i = 0; i < themeListeners.length; i++) {
         try {
@@ -99,7 +180,7 @@
         return;
       }
       if (data.type === 'theme') {
-        notifyTheme(data.theme);
+        notifyTheme(data.theme, data.tokens, data.colorScheme);
         return;
       }
       if (data.type === 'response' && typeof data.id === 'string') {
@@ -294,9 +375,17 @@
       getTheme: function () {
         return request('getTheme').then(function (d) {
           var t = d && d.theme ? d.theme : currentTheme;
-          notifyTheme(t);
+          notifyTheme(t, d && d.tokens, d && d.colorScheme);
           return t;
         });
+      },
+      getTokens: function () {
+        var copy = {};
+        for (var i = 0; i < appliedTokenNames.length; i++) {
+          var name = appliedTokenNames[i];
+          copy[name] = currentTokens[name];
+        }
+        return copy;
       },
       openLogModal: function (opts) {
         return request('openLogModal', opts || {});

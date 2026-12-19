@@ -58,6 +58,7 @@ import { api } from '@/lib/api/client'
 import { createFetchSSE } from '@/lib/api/sse'
 import { useAuthStore } from '@/stores/authStore'
 import { useUIStore, type ThemeMode } from '@/stores/uiStore'
+import { collectHostDesignTokens } from './designTokens'
 
 export const pluginIconRegistry = {
   Activity,
@@ -156,7 +157,7 @@ export interface PluginMountContext {
 export const MP_PLUGIN_BRIDGE_CHANNEL = 'mp-plugin-bridge'
 export const MP_PLUGIN_BRIDGE_VERSION = 1
 
-export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'openLogModal'
+export type PluginBridgeMethod = 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal'
 
 export interface PluginBridgeRequestMessage {
   channel: typeof MP_PLUGIN_BRIDGE_CHANNEL
@@ -195,6 +196,8 @@ export interface PluginBridgeThemeMessage {
   version: number
   type: 'theme'
   theme: PluginTheme
+  colorScheme: PluginTheme
+  tokens: Record<string, string>
 }
 
 export interface SerializedBridgeFetchResponse {
@@ -541,10 +544,23 @@ export function attachCommunityIframeBridge(
       version: MP_PLUGIN_BRIDGE_VERSION,
       type: 'theme',
       theme,
+      colorScheme: theme,
+      tokens: collectHostDesignTokens(theme),
     })
   }
 
   const unsubTheme = ctx.onThemeChange(pushTheme)
+  let lastTheme = useUIStore.getState().theme
+  let lastAccent = useUIStore.getState().accentColor
+  const unsubAccent = useUIStore.subscribe(state => {
+    const accentChanged = state.accentColor !== lastAccent
+    const themeChanged = state.theme !== lastTheme
+    lastAccent = state.accentColor
+    lastTheme = state.theme
+    if (accentChanged && !themeChanged) {
+      pushTheme(ctx.getTheme())
+    }
+  })
 
   const handleMessage = async (event: MessageEvent) => {
     if (!iframe.contentWindow || event.source !== iframe.contentWindow) {
@@ -673,7 +689,22 @@ export function attachCommunityIframeBridge(
         }
 
         case 'getTheme': {
-          reply(true, { theme: ctx.getTheme() })
+          const theme = ctx.getTheme()
+          reply(true, {
+            theme,
+            colorScheme: theme,
+            tokens: collectHostDesignTokens(theme),
+          })
+          return
+        }
+
+        case 'getTokens': {
+          const theme = ctx.getTheme()
+          reply(true, {
+            theme,
+            colorScheme: theme,
+            tokens: collectHostDesignTokens(theme),
+          })
           return
         }
 
@@ -706,5 +737,6 @@ export function attachCommunityIframeBridge(
     window.removeEventListener('message', handleMessage)
     iframe.removeEventListener('load', handleLoad)
     unsubTheme()
+    unsubAccent()
   }
 }

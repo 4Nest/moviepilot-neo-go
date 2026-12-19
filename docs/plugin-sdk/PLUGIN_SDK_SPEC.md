@@ -399,17 +399,20 @@ export interface PluginMountContext {
 />
 ```
 
-- **不含 `allow-same-origin`**：iframe 处于独立 opaque origin，无法访问主站 `localStorage`、Cookie 或父页面 DOM。
+- **不含 `allow-same-origin`**：iframe 处于独立 opaque origin，无法访问主站 `localStorage`、Cookie 或父页面 DOM，亦不会跨文档继承宿主 `<html>` 上的 CSS 自定义属性。
 - **同插件静态子资源自动签名通行**：宿主在加载 `.html` 入口时透明签发插件作用域短时资产令牌，重定向至 `/api/v1/plugin/assets-signed/{token}/{id}/...` 并附带 `Access-Control-Allow-Origin: *` 与 `Cross-Origin-Resource-Policy: cross-origin`（不含 `Access-Control-Allow-Credentials`）。HTML 内相对引用的 `./assets/*.mjs`、`./style.css`、字体与图片均自动继承 `{token}`，无需修改构建产物源码。
-- **官方 Bridge 客户端 SDK**：宿主在 `/api/v1/plugin/bridge.js` 提供零构建依赖的客户端脚本（同源源码与 TS 类型定义见 `docs/plugin-sdk/bridge.js` 与 `docs/plugin-sdk/bridge.d.ts`）。引入后会自动发送 `ready`、挂载 `ResizeObserver` 持续上报 `resize`（消除加载超时遮罩），并暴露 `window.mpPluginBridge`（`fetch` / `signUrl` / `toast` / `navigate` / `getTheme` / `openLogModal` / `onThemeChange`）。
+- **官方 Bridge 客户端 SDK 与设计令牌自动同步**：宿主在 `/api/v1/plugin/bridge.js` 提供零构建依赖的客户端脚本（同源源码与 TS 类型定义见 `docs/plugin-sdk/bridge.js` 与 `docs/plugin-sdk/bridge.d.ts`）。引入后会自动发送 `ready`、挂载 `ResizeObserver` 持续上报 `resize`（消除加载超时遮罩），并暴露 `window.mpPluginBridge`（`fetch` / `signUrl` / `toast` / `navigate` / `getTheme` / `getTokens` / `openLogModal` / `onThemeChange`）。
+  - 宿主在握手初始化与每次明暗主题/强调色切换时，会自动通过 `postMessage` 将主站 `web/src/design-system/tokens.css` 当前生效的全部 CSS 自定义属性（`--bg-*`、`--fg-*`、`--border-*`、`--accent-*`、`--status-*`、`--tone-*` 等）推送至沙箱 iframe。
+  - 客户端 `bridge.js` 对变量名（仅限 `--[a-z0-9-]+`）与样式值执行严格白名单校验后，直接通过 `document.documentElement.style.setProperty(...)` 写入根节点并同步更新 `document.documentElement.dataset.theme` 与 `document.documentElement.style.colorScheme`（严禁注入 `<style>` HTML 或放宽 `sandbox`），社区插件**零改动**即可直接使用 `var(--bg-surface)`、`var(--fg-primary)`、`var(--border-hairline)` 等主站语义令牌；Canvas/图表类插件亦可调用 `bridge.getTokens()` 同步获取当前生效令牌的浅拷贝。
+  - **兼容旧版宿主建议**：若插件需向下兼容尚未下发 `tokens` 或未暴露 `getTheme` / `getTokens` 的旧版宿主，建议对方法做特性探测（`typeof bridge?.getTheme === 'function'`、`typeof bridge?.getTokens === 'function'`）并为异步调用附加 `.catch(...)` 兜底，同时在插件 CSS 中保留基础回退色值（如 `color: var(--fg-primary, #181a22)`）。
 - **`postMessage` 协议**（双向 `mp-plugin-bridge` v1 通道）：
-  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'openLogModal', payload }`
+  - iframe -> 宿主请求：`{ channel: 'mp-plugin-bridge', version: 1, type: 'request', id, method: 'fetch' | 'signUrl' | 'toast' | 'navigate' | 'getTheme' | 'getTokens' | 'openLogModal', payload }`
   - 宿主 -> iframe 响应：`{ channel: 'mp-plugin-bridge', version: 1, type: 'response', id, ok: true, data }` 或 `{ ..., ok: false, error }`
   - iframe -> 宿主就绪/高度：`{ channel: 'mp-plugin-bridge', version: 1, type: 'ready' }`、`{ channel: 'mp-plugin-bridge', version: 1, type: 'resize', height }`
-  - 宿主 -> iframe 主题推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light' }`
+  - 宿主 -> iframe 主题与设计令牌推送：`{ channel: 'mp-plugin-bridge', version: 1, type: 'theme', theme: 'dark' | 'light', colorScheme: 'dark' | 'light', tokens: Record<string, string> }`
   - 文件上传：`fetch` payload 支持 `headers: { 'Content-Type': 'multipart/form-data; boundary=...' }` + `body: '<base64>'` + `bodyEncoding: 'base64'`，由宿主还原二进制 `ArrayBuffer` 代发至 `/api/v1/plugin/proxy/<id>/...`，返回 `{ status, statusText, ok, headers, body, bodyEncoding: 'text' | 'base64' }`。
 
-最小可用社区插件 `ui/panel.html` 示例（约 30 行）：
+最小可用社区插件 `ui/panel.html` 示例（约 35 行，直接复用宿主自动注入的设计令牌并兼容旧版宿主）：
 
 ```html
 <!doctype html>
@@ -418,15 +421,36 @@ export interface PluginMountContext {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <script src="/api/v1/plugin/bridge.js"></script>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: var(--font-sans, system-ui, sans-serif);
+      background: var(--bg-surface, #181a20);
+      color: var(--fg-primary, #f4f4f6);
+    }
+    .card {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--bg-canvas, #121418);
+      border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.085));
+    }
+  </style>
 </head>
-<body style="margin:0;padding:16px;font-family:system-ui,sans-serif">
-  <h3 style="margin:0 0 8px">社区插件沙箱面板</h3>
-  <pre id="out">加载中...</pre>
-  <button id="ping">测试代理请求</button>
+<body>
+  <div class="card">
+    <h3 style="margin:0 0 8px">社区插件沙箱面板</h3>
+    <pre id="out">加载中...</pre>
+    <button id="ping">测试代理请求</button>
+  </div>
   <script>
     const bridge = window.mpPluginBridge
-    bridge.onThemeChange((theme) => {
-      document.body.style.color = theme === 'light' ? '#111' : '#eee'
+    if (typeof bridge?.getTheme === 'function') {
+      bridge.getTheme().catch(() => 'dark')
+    }
+    bridge?.onThemeChange?.((theme) => {
+      const tokens = typeof bridge.getTokens === 'function' ? bridge.getTokens() : {}
+      console.debug('theme synced:', theme, tokens['--accent-primary'])
     })
     async function loadStatus() {
       const res = await bridge.fetch('/status')
