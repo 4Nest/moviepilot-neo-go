@@ -76,6 +76,35 @@ func TestIssue115ReleaseGroupAtChainAndHyphen(t *testing.T) {
 			wantTeam:   "GammaEnc",
 			wantSource: "EncA@GammaEnc",
 		},
+		// 1b. 不带前导 CR. 平台标记的干净对照用例
+		{
+			name:       "clean_no_platform_three_segment_at_tail_known",
+			title:      "Sample.Anime.S01E11.1080p.WEB-DL.AAC-EncA@SubB@GammaEnc.mkv",
+			opts:       opts,
+			wantTeam:   "GammaEnc",
+			wantSource: "EncA@SubB@GammaEnc",
+		},
+		{
+			name:       "clean_no_platform_three_segment_at_outer_known",
+			title:      "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam@MidSub@GammaEnc.mkv",
+			opts:       opts,
+			wantTeam:   "AlphaTeam@MidSub@GammaEnc",
+			wantSource: "AlphaTeam@MidSub@GammaEnc",
+		},
+		{
+			name:       "clean_no_platform_hyphen_bglobal_at_group",
+			title:      "Sample.Anime.S01E11.1080p.WEB-DL.AAC-B-Global@GammaEnc.mkv",
+			opts:       opts,
+			wantTeam:   "GammaEnc",
+			wantSource: "B-Global@GammaEnc",
+		},
+		{
+			name:       "clean_no_platform_two_segment_baha_control",
+			title:      "Sample.Anime.S01E11.1080p.WEB-DL.AAC-Baha@GammaEnc.mkv",
+			opts:       opts,
+			wantTeam:   "GammaEnc",
+			wantSource: "Baha@GammaEnc",
+		},
 
 		// 2. 组内含 '-' 前缀 + '@'
 		{
@@ -142,48 +171,77 @@ func TestIssue115ReleaseGroupAtChainAndHyphen(t *testing.T) {
 			wantSource: "B-Global@UnknownGroup",
 		},
 
-		// 3. '-' 分隔的多段发布组
+		// 3. '-' 分隔的双已知发布组（严格要求两侧均为已知非技术发布组）
 		{
 			name:       "hyphen_two_known_groups",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-BetaSub.mkv",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-BetaSub.mkv",
 			opts:       opts,
 			wantTeam:   "AlphaTeam-BetaSub",
 			wantSource: "AlphaTeam-BetaSub",
 		},
 		{
-			name:       "hyphen_known_group_plus_unknown_subgroup",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-SubUnit.mkv",
-			opts:       opts,
-			wantTeam:   "AlphaTeam-SubUnit",
-			wantSource: "AlphaTeam-SubUnit",
-		},
-		{
 			name:       "hyphen_builtin_hyphen_group_plus_known_group",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-VCB-Studio-GammaEnc.mkv",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-VCB-Studio-GammaEnc.mkv",
 			opts:       opts,
 			wantTeam:   "VCB-Studio-GammaEnc",
 			wantSource: "VCB-Studio-GammaEnc",
 		},
 		{
 			name:       "hyphen_composite_group_with_part_suffix",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-BetaSub-Part1.mkv",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-BetaSub-Part1.mkv",
 			opts:       opts,
 			wantTeam:   "AlphaTeam-BetaSub",
 			wantSource: "AlphaTeam-BetaSub",
 		},
 		{
 			name:       "single_known_group_with_part_suffix_not_swallowed",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-Part1.mkv",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Part1.mkv",
 			opts:       opts,
 			wantTeam:   "AlphaTeam",
 			wantSource: "AlphaTeam",
 		},
 		{
 			name:       "single_known_group_with_v2_suffix_not_swallowed",
-			title:      "Some.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-v2.mkv",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-v2.mkv",
 			opts:       opts,
 			wantTeam:   "AlphaTeam",
 			wantSource: "AlphaTeam",
+		},
+		// 3b. '-' 连接未知普通后缀词防误拼负例（绝不可合并为 AlphaTeam-*）
+		{
+			name:       "guard_hyphen_unknown_subgroup_not_merged",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-SubUnit.mkv",
+			opts:       opts,
+			wantTeam:   "SubUnit",
+			wantSource: "SubUnit",
+		},
+		{
+			name:       "guard_hyphen_chinese_suffix_not_merged",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Chinese.srt",
+			opts:       opts,
+			wantTeam:   "Chinese",
+			wantSource: "Chinese",
+		},
+		{
+			name:       "guard_hyphen_final_suffix_not_merged",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Final.mkv",
+			opts:       opts,
+			wantTeam:   "Final",
+			wantSource: "Final",
+		},
+		{
+			name:       "guard_hyphen_bonus_suffix_not_merged",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Bonus.mkv",
+			opts:       opts,
+			wantTeam:   "Bonus",
+			wantSource: "Bonus",
+		},
+		{
+			name:       "guard_hyphen_dual_suffix_not_merged",
+			title:      "Some.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Dual.mkv",
+			opts:       opts,
+			wantTeam:   "Dual",
+			wantSource: "Dual",
 		},
 
 		// 4. 负例防误吞护栏：技术参数与普通标题词绝不可误吞
@@ -375,7 +433,7 @@ func TestIssue115RenameTemplateRendersReleaseGroupWithoutPlaceholders(t *testing
 	opts := ParseOptions{
 		CustomReleaseGroups: []string{"AlphaTeam", "BetaSub", "GammaEnc"},
 	}
-	tpl := "{{title}} - {{season_episode}} - {{videoFormat}}.{{webSource}}{% if releaseGroup %}@{{releaseGroup}}{% endif %}{{fileExt}}"
+	tpl := "{{title}} - {{season_episode}} - {{videoFormat}}{% if releaseGroup %}.{{releaseGroup}}{% endif %}{{fileExt}}"
 	media := &domain.MediaInfo{Title: "Sample Anime", Type: domain.MediaTypeTV}
 
 	cases := []struct {
@@ -383,10 +441,11 @@ func TestIssue115RenameTemplateRendersReleaseGroupWithoutPlaceholders(t *testing
 		filename  string
 		wantGroup string
 	}{
-		{"at_three_tail_known", "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-EncA@SubB@GammaEnc.mkv", "EncA@SubB@GammaEnc"},
-		{"at_three_outer_known", "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam@MidSub@GammaEnc.mkv", "AlphaTeam@MidSub@GammaEnc"},
-		{"hyphen_bglobal", "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-B-Global@GammaEnc.mkv", "B-Global@GammaEnc"},
-		{"hyphen_composite", "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-BetaSub.mkv", "AlphaTeam-BetaSub"},
+		{"clean_at_three_tail_known", "Sample.Anime.S01E11.1080p.WEB-DL.AAC-EncA@SubB@GammaEnc.mkv", "EncA@SubB@GammaEnc"},
+		{"clean_at_three_outer_known", "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam@MidSub@GammaEnc.mkv", "AlphaTeam@MidSub@GammaEnc"},
+		{"clean_hyphen_bglobal", "Sample.Anime.S01E11.1080p.WEB-DL.AAC-B-Global@GammaEnc.mkv", "B-Global@GammaEnc"},
+		{"clean_two_segment_baha_control", "Sample.Anime.S01E11.1080p.WEB-DL.AAC-Baha@GammaEnc.mkv", "Baha@GammaEnc"},
+		{"hyphen_two_known_groups", "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-BetaSub.mkv", "AlphaTeam-BetaSub"},
 	}
 
 	for _, tc := range cases {
@@ -400,7 +459,7 @@ func TestIssue115RenameTemplateRendersReleaseGroupWithoutPlaceholders(t *testing
 			if err != nil {
 				t.Fatalf("RenderRenamePath err=%v", err)
 			}
-			wantSuffix := "@" + tc.wantGroup + ".mkv"
+			wantSuffix := "." + tc.wantGroup + ".mkv"
 			if !strings.HasSuffix(rendered, wantSuffix) {
 				t.Fatalf("rendered=%q want suffix=%q", rendered, wantSuffix)
 			}

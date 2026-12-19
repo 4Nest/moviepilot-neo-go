@@ -107,7 +107,7 @@ func TestIssue115TransferNamePreviewReleaseGroupChains(t *testing.T) {
 		CustomReleaseGroups: []string{"AlphaTeam", "BetaSub", "GammaEnc"},
 	})
 
-	tpl := "{{title}}/Season {{season|zfill:2}}/{{title}} - {{season_episode}} - {{videoFormat}}.{{webSource}}{% if releaseGroup %}-{{releaseGroup}}{% endif %}{{fileExt}}"
+	tpl := "{{title}}/Season {{season|zfill:2}}/{{title}} - {{season_episode}} - {{videoFormat}}{% if releaseGroup %}-{{releaseGroup}}{% endif %}{{fileExt}}"
 
 	cases := []struct {
 		name        string
@@ -116,51 +116,80 @@ func TestIssue115TransferNamePreviewReleaseGroupChains(t *testing.T) {
 		wantSource  string
 		wantVariant string
 	}{
+		// 不带前导 CR. 平台标记的干净对照用例
 		{
-			name:       "three_segment_at_tail_known",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-EncA@SubB@GammaEnc.mkv",
+			name:       "clean_three_segment_at_tail_known",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-EncA@SubB@GammaEnc.mkv",
 			wantTeam:   "GammaEnc",
 			wantSource: "EncA@SubB@GammaEnc",
 		},
 		{
-			name:       "three_segment_at_all_known",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam@BetaSub@GammaEnc.mkv",
+			name:       "clean_three_segment_at_all_known",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam@BetaSub@GammaEnc.mkv",
 			wantTeam:   "AlphaTeam@BetaSub@GammaEnc",
 			wantSource: "AlphaTeam@BetaSub@GammaEnc",
 		},
 		{
-			name:       "three_segment_at_outer_known_mid_unknown",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam@MidSub@GammaEnc.mkv",
+			name:       "clean_three_segment_at_outer_known_mid_unknown",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam@MidSub@GammaEnc.mkv",
 			wantTeam:   "AlphaTeam@MidSub@GammaEnc",
 			wantSource: "AlphaTeam@MidSub@GammaEnc",
 		},
 		{
-			name:       "hyphen_platform_prefix_at_group",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-B-Global@GammaEnc.mkv",
+			name:       "clean_hyphen_platform_prefix_at_group",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-B-Global@GammaEnc.mkv",
 			wantTeam:   "GammaEnc",
 			wantSource: "B-Global@GammaEnc",
 		},
 		{
+			name:       "clean_two_segment_baha_control",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-Baha@GammaEnc.mkv",
+			wantTeam:   "GammaEnc",
+			wantSource: "Baha@GammaEnc",
+		},
+		// 双已知组 '-' 复合正例
+		{
 			name:       "hyphen_two_known_groups",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-BetaSub.mkv",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-BetaSub.mkv",
 			wantTeam:   "AlphaTeam-BetaSub",
 			wantSource: "AlphaTeam-BetaSub",
 		},
+		// '-' 连接未知普通后缀词防误拼负例
 		{
-			name:       "hyphen_known_plus_unknown_subgroup",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-AlphaTeam-SubUnit.mkv",
-			wantTeam:   "AlphaTeam-SubUnit",
-			wantSource: "AlphaTeam-SubUnit",
+			name:       "guard_hyphen_unknown_subgroup_not_merged",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-SubUnit.mkv",
+			wantTeam:   "SubUnit",
+			wantSource: "SubUnit",
 		},
 		{
+			name:       "guard_hyphen_chinese_suffix_not_merged",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Chinese.srt",
+			wantTeam:   "Chinese",
+			wantSource: "Chinese",
+		},
+		{
+			name:       "guard_hyphen_final_suffix_not_merged",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Final.mkv",
+			wantTeam:   "Final",
+			wantSource: "Final",
+		},
+		{
+			name:        "guard_hyphen_bonus_suffix_not_merged",
+			filename:    "Sample.Anime.S01E11.1080p.WEB-DL.AAC-AlphaTeam-Bonus.mkv",
+			wantTeam:    "Bonus",
+			wantSource:  "Bonus",
+			wantVariant: "Bonus",
+		},
+		// 变体遮罩与技术词防误吞
+		{
 			name:       "at_chain_variant_word_masked",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL.AAC-SubA@Pure@GammaEnc.mkv",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL.AAC-SubA@Pure@GammaEnc.mkv",
 			wantTeam:   "GammaEnc",
 			wantSource: "SubA@Pure@GammaEnc",
 		},
 		{
 			name:       "guard_webdl_not_swallowed",
-			filename:   "Sample.Anime.S01E11.1080p.CR.WEB-DL-GammaEnc.mkv",
+			filename:   "Sample.Anime.S01E11.1080p.WEB-DL-GammaEnc.mkv",
 			wantTeam:   "GammaEnc",
 			wantSource: "GammaEnc",
 		},
@@ -220,7 +249,7 @@ func TestIssue115TransferNamePreviewReleaseGroupChains(t *testing.T) {
 			if out.Data.Parsed.ContentVariant != tc.wantVariant {
 				t.Fatalf("parsed.content_variant=%q want=%q", out.Data.Parsed.ContentVariant, tc.wantVariant)
 			}
-			wantSuffix := "-" + tc.wantSource + ".mkv"
+			wantSuffix := "-" + tc.wantSource + filepath.Ext(tc.filename)
 			if !strings.HasSuffix(out.Data.Name, wantSuffix) {
 				t.Fatalf("rendered name=%q want suffix=%q", out.Data.Name, wantSuffix)
 			}

@@ -287,15 +287,6 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 		}
 	}
 	if len(valid) == 0 {
-		// 尾部 `-KnownGroup-SubGroup` 复合组兜底（例如 `-AlphaTeam-SubB.mkv`）
-		if strings.IndexByte(title, '-') >= 0 {
-			if composite := m.extractTailHyphenGroup(title); composite != "" {
-				return ReleaseGroupResult{
-					Team:   composite,
-					Source: composite,
-				}
-			}
-		}
 		return ReleaseGroupResult{}
 	}
 
@@ -412,7 +403,7 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 			source = atGrp
 		}
 	}
-	// 检查尾部 `-KnownGroupA-GroupB` 复合组（双已知组或已知组+子组，且不含 @/& 避免干涉）
+	// 检查尾部 `-KnownGroupA-KnownGroupB` 双已知复合组（不含 @/& 避免干涉）
 	if strings.IndexByte(title, '-') >= 0 && !strings.ContainsAny(source, "@&") {
 		if composite := m.extractTailHyphenGroup(title); composite != "" {
 			team = composite
@@ -771,22 +762,8 @@ func (m *releaseGroupMatcher) restoreLeadingHyphenAtPrefix(text string, candStar
 	return cand
 }
 
-func (m *releaseGroupMatcher) isValidTailHyphenSubGroup(seg string) bool {
-	cleaned := strings.TrimSpace(seg)
-	if cleaned == "" || reAtInvalidChar.MatchString(cleaned) || strings.ContainsAny(cleaned, ".[]()【】（）") {
-		return false
-	}
-	if reVersionAfterGroup.MatchString("-" + cleaned) {
-		return false
-	}
-	if isGroupTechOrSeasonToken(cleaned) || isAllASCIIDigits(cleaned) || isNonGroupChineseTail(cleaned) {
-		return false
-	}
-	return true
-}
-
-// extractTailHyphenGroup 识别位于标题尾部组位的 `-GroupA-GroupB` 复合组。
-// 严格要求 GroupA 为已知官组/发布组（排除所有技术参数与季集词），且 GroupB 为合法非技术/非版本子组名。
+// extractTailHyphenGroup 识别位于标题尾部组位的 `-GroupA-GroupB` 双已知复合组。
+// 严格要求 GroupA 与 GroupB 均为已知非技术发布组（排除任意未知后缀词如 -Chinese/-Final/-Bonus/-Dual 及技术/版本/分卷后缀）。
 func (m *releaseGroupMatcher) extractTailHyphenGroup(title string) string {
 	s := strings.TrimSpace(title)
 	if s == "" || strings.IndexByte(s, '-') < 0 {
@@ -835,8 +812,12 @@ func (m *releaseGroupMatcher) extractTailHyphenGroup(title string) string {
 			return ""
 		}
 	}
+	// 严格要求 GroupB 必须是已知非技术发布组（防止误吞 -Chinese/-Final/-Bonus/-Dual 等普通后缀词）
+	if !m.isKnownGroupLiteral(groupB) || isGroupTechOrSeasonToken(groupB) || reVersionAfterGroup.MatchString("-"+groupB) {
+		return ""
+	}
 
-	// 优先 O(1) 哈希表检查 GroupA 是否为已知发布组（99.9% 普通标题直接纳秒级短路）
+	// O(1) 哈希表检查 GroupA 是否为已知非技术发布组
 	prefix := s[:lastDash]
 	groupA := ""
 	searchPos := len(prefix)
@@ -860,9 +841,6 @@ func (m *releaseGroupMatcher) extractTailHyphenGroup(title string) string {
 		searchPos = prevDash
 	}
 	if groupA == "" || strings.EqualFold(groupA, groupB) {
-		return ""
-	}
-	if !m.isValidTailHyphenSubGroup(groupB) {
 		return ""
 	}
 	return groupA + "-" + groupB
