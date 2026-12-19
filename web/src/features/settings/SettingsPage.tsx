@@ -1964,7 +1964,16 @@ export default function SettingsPage() {
       const mergedDirs = directories.map((d, i) => {
         const key = directoryStableKeys[i]
         const dirtyDraft = key ? dirtyDirDrafts[key] : undefined
-        return dirtyDraft ? { ...dirtyDraft, priority: i } : { ...d, priority: i }
+        const source = dirtyDraft || d
+        return {
+          ...source,
+          priority: i,
+          library_type_folder: Boolean(source.library_type_folder !== false),
+          library_category_folder: Boolean(source.library_category_folder !== false),
+          renaming: Boolean(source.renaming !== false),
+          scraping: Boolean(source.scraping !== false),
+          notify: Boolean(source.notify !== false),
+        }
       })
       tasks.push(
         persistSettingKey('Directories', mergedDirs, '').then(ok => {
@@ -2302,7 +2311,15 @@ export default function SettingsPage() {
     dirKey?: string,
   ): Promise<boolean> => {
     const nextList = [...directories]
-    nextList[idx] = { ...nextDir, priority: idx }
+    nextList[idx] = {
+      ...nextDir,
+      priority: idx,
+      library_type_folder: Boolean(nextDir.library_type_folder !== false),
+      library_category_folder: Boolean(nextDir.library_category_folder !== false),
+      renaming: Boolean(nextDir.renaming !== false),
+      scraping: Boolean(nextDir.scraping !== false),
+      notify: Boolean(nextDir.notify !== false),
+    }
     const ok = await persistSettingKey('Directories', nextList, `已保存目录 ${nextDir.name}`, `dir-${idx}`)
     if (ok) {
       setDirectories(nextList)

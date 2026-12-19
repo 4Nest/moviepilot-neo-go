@@ -5502,7 +5502,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 		media.Category = g.catMatcher.MatchMediaInfo(media)
 	}
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
-	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path, g.renameHooks)
+	rel, relErr := buildStandardMediaRelPathWithFlags(ctx, g.database, g.catMatcher, parsed, media, item.Path, dirPol.HasFolderFlags, dirPol.UseTypeFolder, dirPol.UseCatFolder, g.renameHooks)
 	if relErr == nil && isBlurayDir {
 		partHint := ""
 		if parsed != nil {

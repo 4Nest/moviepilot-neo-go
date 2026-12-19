@@ -2623,4 +2623,122 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(await screen.findByText('请先填写网关地址')).toBeTruthy()
     expect(postSpy.mock.calls.length).toBe(callsBefore)
   })
+
+  it('Issue #147: 目录编辑表单渲染并持久化 library_type_folder 开关（新建默认开启、关闭精准提交 false、重新打开保持关闭）', async () => {
+    let persistedDirectories: any[] = [
+      {
+        name: '日番专库',
+        storage: 'u115',
+        download_path: '/云下载',
+        monitor_type: 'downloader',
+        transfer_type: 'move',
+        library_storage: 'u115',
+        library_path: '/media/Anime/日番',
+        media_type: '电视剧',
+        media_category: '日番',
+        library_type_folder: false,
+        library_category_folder: false,
+        renaming: true,
+        scraping: true,
+        notify: true,
+      },
+    ]
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string, payload: any) => {
+      if (url === 'system/setting/Directories' && Array.isArray(payload)) {
+        persistedDirectories = structuredClone(payload)
+      }
+      return { success: true }
+    }) as any)
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/env') return { data: {} }
+      if (url === 'system/setting/Storages') {
+        return {
+          data: {
+            value: [
+              { name: '本地存储', type: 'local', config: { path: '/media' } },
+              { name: '115网盘', type: 'u115', config: {} },
+            ],
+          },
+        }
+      }
+      if (url === 'system/setting/Directories') {
+        return { data: { value: structuredClone(persistedDirectories) } }
+      }
+      if (url.startsWith('system/settings/batch')) {
+        return {
+          data: {
+            values: {
+              Storages: [
+                { name: '本地存储', type: 'local', config: { path: '/media' } },
+                { name: '115网盘', type: 'u115', config: {} },
+              ],
+              Directories: structuredClone(persistedDirectories),
+            },
+          },
+        }
+      }
+      return { data: { value: [] } }
+    }) as any)
+
+    // 1. 回显已有 library_type_folder=false 目录：列表胶囊显示「直出目标目录」，展开后开关保持关闭（绝不被吞回 true）
+    const view1 = renderSettings('/settings?tab=directory')
+    const existingTitle = await screen.findByText('日番专库')
+    expect(screen.getByText('直出目标目录')).toBeTruthy()
+    fireEvent.click(existingTitle)
+
+    const existingTypeSwitch = await screen.findByRole('switch', { name: '按类型分类建目录' })
+    expect(existingTypeSwitch.getAttribute('aria-checked')).toBe('false')
+    const existingCatSwitch = screen.getByRole('switch', { name: '按二级分类建目录' })
+    expect(existingCatSwitch.getAttribute('aria-checked')).toBe('false')
+
+    // 直接保存已有目录，payload 仍精确携带 library_type_folder: false
+    fireEvent.click(screen.getByRole('button', { name: /保存目录/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/Directories',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: '日番专库',
+            library_type_folder: false,
+            library_category_folder: false,
+          }),
+        ]),
+      )
+    })
+
+    // 2. 点击「添加目录」新建目录：默认开启 library_type_folder: true，手动关闭并保存后 payload 精确携带 false
+    fireEvent.click(screen.getByRole('button', { name: /添加目录/ }))
+    const newTypeSwitch = await screen.findByRole('switch', { name: '按类型分类建目录' })
+    expect(newTypeSwitch.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(newTypeSwitch)
+    expect(newTypeSwitch.getAttribute('aria-checked')).toBe('false')
+
+    fireEvent.click(screen.getByRole('button', { name: /保存目录/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith(
+        'system/setting/Directories',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: '目录配置 2',
+            library_type_folder: false,
+            library_category_folder: true,
+          }),
+        ]),
+      )
+    })
+    expect(persistedDirectories).toHaveLength(2)
+    expect(persistedDirectories[1].library_type_folder).toBe(false)
+    expect(screen.getByText('仅二级目录')).toBeTruthy()
+
+    view1.unmount()
+
+    // 3. 重新加载页面并展开新建的目录，验证 library_type_folder: false 回显不丢失
+    renderSettings('/settings?tab=directory')
+    const createdTitle = await screen.findByText('目录配置 2')
+    fireEvent.click(createdTitle)
+    const reopenedSwitch = await screen.findByRole('switch', { name: '按类型分类建目录' })
+    expect(reopenedSwitch.getAttribute('aria-checked')).toBe('false')
+  })
 })
