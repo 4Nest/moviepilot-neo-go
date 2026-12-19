@@ -374,4 +374,27 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     fireEvent.click(openPaletteBtn)
     expect(await screen.findByRole('textbox', { name: '搜索节点' })).toBeTruthy()
   })
+
+  it('Batch UI 2: 模拟说明收纳为徽章 Tooltip、节点库紧凑单行且右侧去重快捷引导', async () => {
+    renderPage()
+    await screen.findByText('新番追更')
+
+    fireEvent.click(screen.getAllByRole('button', { name: /编排/ })[0])
+    await screen.findByRole('button', { name: /保存画布/ })
+
+    // 1. 顶部不再常驻 30 字模拟说明横条，而是收纳在「纯内存模拟」徽章 Tooltip/title 内
+    expect(
+      screen.queryByText('使用内置样本数据在内存中推演链路与条件分支，不发起外部网络请求，无任何写入副作用。'),
+    ).toBeNull()
+    const simBadgeTrigger = screen.getByRole('button', { name: /纯内存模拟：使用内置样本数据/ })
+    expect(simBadgeTrigger.getAttribute('title')).toContain('使用内置样本数据在内存中推演链路与条件分支')
+
+    // 2. 左侧节点库改为紧凑单行（图标 + 节点名，完整说明放在 title），底部保留极简提示
+    const rssPaletteBtn = await screen.findByTitle(/获取 RSS 资源/)
+    expect(rssPaletteBtn.textContent?.trim()).toBe('获取 RSS 资源')
+    expect(screen.getByText('点击或拖拽添加 · ⌘S 保存')).toBeTruthy()
+
+    // 3. 右侧检查器不再重复展示「快捷操作引导」3 行列表
+    expect(screen.queryByText('快捷操作引导')).toBeNull()
+  })
 })

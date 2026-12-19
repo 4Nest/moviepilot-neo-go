@@ -1249,7 +1249,7 @@ export function LogConsolePanel({
             </div>
             <div className="h-1 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
               <div
-                className={cn('h-full rounded-full transition-all', quotaBarColor)}
+                className={cn('h-full rounded-full transition-[width]', quotaBarColor)}
                 style={{ width: `${Math.max(totalSize > 0 ? 3 : 0, quotaPct)}%` }}
               />
             </div>
@@ -1623,8 +1623,8 @@ export function LogConsolePanel({
                   </strong>
                 )}
               </span>
-              <span className="hidden xl:inline text-[11px] text-[var(--fg-muted)]">
-                点开单条报错可直达排查入口，或直接标为已读消除角标
+              <span className="hidden xl:inline text-xs text-[var(--fg-muted)]">
+                点击条目定位排查，或右侧标为已读
               </span>
             </div>
 
@@ -2168,7 +2168,7 @@ export function LogConsolePanel({
           {/* 底部轻量状态条 */}
           <div className="px-3.5 h-7 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between text-xs text-[var(--fg-muted)] shrink-0">
             <span className="truncate">
-              当前板块：<strong className="text-[var(--fg-secondary)] font-medium">{activeScopeMeta.name}</strong>
+              <strong className="text-[var(--fg-secondary)] font-medium">{activeScopeMeta.name}</strong>
               {activeScopeMeta.description ? ` · ${activeScopeMeta.description}` : ''}
             </span>
             <span className="tabular-nums shrink-0">

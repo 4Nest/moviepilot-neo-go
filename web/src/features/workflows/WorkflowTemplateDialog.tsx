@@ -365,7 +365,7 @@ export function WorkflowTemplateDialog({
                     setCustomName('')
                   }}
                   className={cn(
-                    'text-left rounded-xl p-3.5 border transition-all cursor-pointer space-y-2',
+                    'text-left rounded-xl p-3.5 border transition-[background-color,border-color,color] cursor-pointer space-y-2',
                     active
                       ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]'
                       : 'bg-[var(--surface-recessed)] border-[var(--border-hairline)] hover:bg-[var(--tile-hover-bg)] hover:border-[var(--border-strong)]',

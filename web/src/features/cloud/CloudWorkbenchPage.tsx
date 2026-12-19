@@ -47,6 +47,7 @@ import {
   Switch,
   Textarea,
   UnsavedChangesBar,
+  Well,
   cn,
   formatBytes,
   formatTimeMs,
@@ -337,7 +338,7 @@ function countDiffKeys<T extends Record<string, any>>(a: T, b: T): number {
 }
 
 const CLOUD_HERO_GRID_CLASS =
-  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[232px_minmax(0,1fr)_208px_232px] xl:grid-cols-[248px_minmax(0,1fr)_228px_236px] items-center gap-4 lg:gap-5'
+  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_196px_228px] xl:grid-cols-[280px_minmax(0,1fr)_216px_236px] items-center gap-4 lg:gap-5'
 
 export default function CloudWorkbenchPage() {
   const formId = useId()
@@ -1636,7 +1637,7 @@ export default function CloudWorkbenchPage() {
                       <Cloud className="h-5 w-5" />
                     </div>
                   )}
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="flex-1 min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate mp-privacy">
                         {account.user_name || '115 账号'}
@@ -1666,7 +1667,7 @@ export default function CloudWorkbenchPage() {
                     </div>
                     {cookieExpired && (
                       <div
-                        className="text-[11px] text-[var(--status-warn)] truncate"
+                        className="text-xs text-[var(--status-warn)] truncate"
                         title={cookieAuthError || '115 Cookie 会话已失效，当前走 OpenAPI 通道'}
                       >
                         Cookie 已过期（当前走 OpenAPI 通道）{cookieAuthError ? ` · ${cookieAuthError}` : ''}
@@ -1686,7 +1687,7 @@ export default function CloudWorkbenchPage() {
                   >
                     {cookieExpired ? <ShieldAlert className="h-5 w-5" /> : <HardDrive className="h-5 w-5" />}
                   </div>
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="flex-1 min-w-0 space-y-0.5">
                     <div
                       className={cn(
                         'text-[14px] font-semibold',
@@ -1705,7 +1706,13 @@ export default function CloudWorkbenchPage() {
                     </div>
                     <div
                       className="text-xs text-[var(--fg-muted)] truncate"
-                      title={cookieExpired ? cookieAuthError || '登录会话已失效，请重新登录 115 Cookie' : undefined}
+                      title={
+                        cookieExpired
+                          ? cookieAuthError || '登录会话已失效，请重新登录 115 Cookie'
+                          : !hasCookie && !hasOpenAPI
+                            ? '扫码或填写 OpenAPI / Cookie 授权'
+                            : undefined
+                      }
                     >
                       {cookieExpired
                         ? cookieAuthError || '登录会话已失效，已暂停自动增量同步，请重新扫码或更新 Cookie'
@@ -1713,14 +1720,14 @@ export default function CloudWorkbenchPage() {
                           ? '补充 OpenAPI 授权以查看容量与稳定上传'
                           : hasOpenAPI
                             ? '可补充 Cookie 通道以启用 LifeEvent 增量同步'
-                            : '扫码或手动填写完成 OpenAPI / Cookie 授权'}
+                            : '扫码或填写 OpenAPI / Cookie 授权'}
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* 中段：双通道独立授权状态 + 风控保护队列遥测 */}
-              <div className="flex flex-wrap items-center lg:justify-center gap-2 lg:px-4 lg:border-x lg:border-[var(--mp-hairline)]">
+              {/* 中段：双通道独立授权状态 + 风控保护队列遥测（无框 Well 分区） */}
+              <Well padding="none" className="flex flex-wrap items-center lg:justify-center gap-2 px-3 py-2">
                 <button
                   type="button"
                   onClick={() => openQrModal('oauth')}
@@ -1730,7 +1737,7 @@ export default function CloudWorkbenchPage() {
                     hasOpenAPI
                       ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                       : isUnconfigured
-                        ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)]'
+                        ? 'bg-[var(--bg-surface)]/80 text-[var(--fg-muted)]'
                         : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
                   )}
                 >
@@ -1762,7 +1769,7 @@ export default function CloudWorkbenchPage() {
                       : hasCookie
                         ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                         : isUnconfigured
-                          ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)]'
+                          ? 'bg-[var(--bg-surface)]/80 text-[var(--fg-muted)]'
                           : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
                   )}
                 >
@@ -1788,13 +1795,13 @@ export default function CloudWorkbenchPage() {
                   </span>
                 </button>
 
-                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--surface-recessed)] text-[11px] tabular-nums text-[var(--fg-muted)]">
+                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--bg-surface)]/80 text-[11px] tabular-nums text-[var(--fg-muted)]">
                   <StatusDot status={guardStatusTone} pulse={guardTripped} label={guardStatusLabel} />
                   <span className="hidden sm:inline" title={channelQueueTitle}>
                     {channelQueueSummary}
                   </span>
                 </span>
-              </div>
+              </Well>
 
               {/* 第 3 列：空间容量进度（固定列宽与移动云盘严格对齐） */}
               <div className="min-w-0">
@@ -1982,7 +1989,7 @@ export default function CloudWorkbenchPage() {
                       >
                         <Cloud className="h-5 w-5" />
                       </div>
-                      <div className="min-w-0 space-y-0.5">
+                      <div className="flex-1 min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-[15px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] truncate">
                             中国移动云盘
@@ -2015,8 +2022,8 @@ export default function CloudWorkbenchPage() {
                       </div>
                     </div>
 
-                    {/* 中段：连接状态、令牌续期与多云能力遥测（与 115 Hero 对齐竖线居中） */}
-                    <div className="flex flex-wrap items-center lg:justify-center gap-2 lg:px-4 lg:border-x lg:border-[var(--mp-hairline)]">
+                    {/* 中段：连接状态、令牌续期与多云能力遥测（无框 Well 与 115 Hero 对齐） */}
+                    <Well padding="none" className="flex flex-wrap items-center lg:justify-center gap-2 px-3 py-2">
                       <button
                         type="button"
                         onClick={() => navigate('/settings?tab=directory')}
@@ -2066,7 +2073,7 @@ export default function CloudWorkbenchPage() {
                       )}
 
                       <span
-                        className="inline-flex items-center gap-2 px-2.5 h-6 rounded-full bg-[var(--surface-recessed)] text-[11px] tabular-nums text-[var(--fg-muted)]"
+                        className="inline-flex items-center gap-2 px-2.5 h-6 rounded-full bg-[var(--bg-surface)]/80 text-[11px] tabular-nums text-[var(--fg-muted)]"
                         title={privacyMode || !c139?.api_host ? undefined : `个人云节点：${c139.api_host}`}
                       >
                         <StatusDot
@@ -2079,7 +2086,7 @@ export default function CloudWorkbenchPage() {
                             : 'SHA256 秒传 · 302 直链 · STRM'}
                         </span>
                       </span>
-                    </div>
+                    </Well>
 
                     {/* 第 3 列：空间容量进度条（固定列宽与 115 严格对齐） */}
                     <div className="min-w-0">
@@ -2163,7 +2170,7 @@ export default function CloudWorkbenchPage() {
                     </span>
                     <div className="min-w-0">
                       <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-4">离线下载</h2>
-                      <p className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">支持批量 magnet / ed2k 链接</p>
+                      <p className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">支持批量 magnet / ed2k 链接</p>
                     </div>
                   </div>
                   <Button
@@ -2199,16 +2206,16 @@ export default function CloudWorkbenchPage() {
                     className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
                   />
                   <div className="space-y-1.5 pt-0.5">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center justify-between gap-2 text-xs">
                       <Label
                         htmlFor={`${formId}-offline-save-path`}
-                        className="text-[11px] font-medium text-[var(--fg-secondary)]"
+                        className="mb-0 text-xs font-medium text-[var(--fg-secondary)]"
                       >
                         保存目录（可选）
                       </Label>
-                      <span className="text-[var(--fg-muted)] truncate">
-                        {offlineSavePath.trim() ? '将离线到指定 115 目录' : '留空沿用默认目录'}
-                      </span>
+                      {offlineSavePath.trim() && (
+                        <span className="text-[var(--fg-muted)] truncate">将离线到指定 115 目录</span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5">
                       <div className="relative flex-1 min-w-0">
@@ -2220,7 +2227,7 @@ export default function CloudWorkbenchPage() {
                             setOfflineWpPathId('')
                           }}
                           aria-label="离线保存目录（可选）"
-                          placeholder="留空沿用默认目录，例如 /离线下载/剧集"
+                          placeholder="默认离线目录（如 /离线下载/剧集）"
                           title={privacyMode ? undefined : offlineSavePath.trim() || undefined}
                           className={cn(
                             'font-mono text-xs w-full mp-privacy',
@@ -2268,7 +2275,7 @@ export default function CloudWorkbenchPage() {
                     </span>
                     <div className="min-w-0">
                       <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-4">分享转存 / 直挂</h2>
-                      <p className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">解析分享目录后可直挂 STRM 或转存到 115 指定目录</p>
+                      <p className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">解析分享链接并直挂 STRM 或转存</p>
                     </div>
                   </div>
                   <Button
@@ -2313,8 +2320,8 @@ export default function CloudWorkbenchPage() {
                   </div>
 
                   {shareNodes.length > 0 && (
-                    <div className="space-y-2.5 pt-2 border-t border-[var(--mp-hairline)]">
-                      <div className="mp-well max-h-48 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
+                    <div className="space-y-2.5 pt-1">
+                      <Well padding="none" className="max-h-48 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
                         {shareNodes.map(node => (
                           <label
                             key={node.file_id}
@@ -2334,8 +2341,8 @@ export default function CloudWorkbenchPage() {
                             </span>
                           </label>
                         ))}
-                      </div>
-                      <div className="mp-well px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      </Well>
+                      <Well padding="none" className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
                         <div className="min-w-0 flex items-center gap-2">
                           <FolderOpen className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
                           <span className="text-[var(--fg-muted)] shrink-0">转存目标</span>
@@ -2357,7 +2364,7 @@ export default function CloudWorkbenchPage() {
                         >
                           选择目录
                         </Button>
-                      </div>
+                      </Well>
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="min-w-0">
                           {lastTransferredPath && (
@@ -2483,7 +2490,7 @@ export default function CloudWorkbenchPage() {
                   <EmptyState
                     icon={<Cloud className="h-8 w-8" />}
                     title="暂无离线任务"
-                    description="提交磁力（magnet）或电驴（ed2k）链接后，此处将实时追踪云端离线与整理进度。"
+                    description="提交 magnet / ed2k 链接后在此追踪进度"
                   />
                 </div>
               ) : (
@@ -2848,7 +2855,7 @@ export default function CloudWorkbenchPage() {
             <section className="mp-setting-card overflow-hidden xl:col-span-5 flex flex-col">
               <header className="px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
                 <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">直连与播放增强</h3>
-                <span className="text-[11px] text-[var(--fg-muted)]">实时拦截与播放器优化</span>
+                <span className="text-xs text-[var(--fg-muted)]">实时拦截与播放器优化</span>
               </header>
               <div className="p-4 sm:p-[18px] space-y-2.5 flex-1">
                 {(
@@ -2887,11 +2894,11 @@ export default function CloudWorkbenchPage() {
                 ).map(item => (
                   <label
                     key={item.key}
-                    className="mp-switch-card px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-[var(--tile-hover-bg)] transition-colors"
+                    className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-[var(--tile-hover-bg)] transition-colors"
                   >
                     <div className="min-w-0">
                       <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-4">{item.title}</div>
-                      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4">{item.desc}</div>
+                      <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{item.desc}</div>
                     </div>
                     <Switch
                       aria-label={item.title}
@@ -2981,7 +2988,7 @@ export default function CloudWorkbenchPage() {
                       <span className="text-sm font-semibold text-[var(--fg-primary)]">115 OpenAPI</span>
                       <Badge tone={hasOpenAPI ? 'ok' : 'neutral'}>{hasOpenAPI ? '已登录' : '未授权'}</Badge>
                     </div>
-                    <div className="text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
+                    <div className="text-xs text-[var(--fg-muted)] truncate mp-privacy">
                       {account?.user_name || (hasOpenAPI ? '令牌有效' : '用于稳定上传与目录同步')}
                       {openApiAppId ? ` · AppID ${openApiAppId}` : ''}
                     </div>
@@ -3018,7 +3025,7 @@ export default function CloudWorkbenchPage() {
                       </Badge>
                     </div>
                     <div
-                      className="text-[11px] text-[var(--fg-muted)] truncate"
+                      className="text-xs text-[var(--fg-muted)] truncate"
                       title={cookieExpired ? cookieAuthError || '登录会话已失效，请重新登录' : undefined}
                     >
                       {cookieExpired
@@ -3136,7 +3143,7 @@ export default function CloudWorkbenchPage() {
                         { value: 'cookie_only', label: '仅 Cookie' },
                       ]}
                     />
-                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                       播放获取直链时的首选通道与异常回退顺序
                     </p>
                   </div>
@@ -3150,7 +3157,7 @@ export default function CloudWorkbenchPage() {
                       value={rateForm.cloudguard_cooldown_min}
                       onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
                     />
-                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                       遇到 115 频率风控时的阶梯冷却封顶时长
                     </p>
                   </div>
@@ -3165,7 +3172,7 @@ export default function CloudWorkbenchPage() {
                       value={rateForm.api_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
                     />
-                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                       每秒目录列表请求上限（平滑单发，建议 2–3 QPS）
                     </p>
                   </div>
@@ -3180,7 +3187,7 @@ export default function CloudWorkbenchPage() {
                       value={rateForm.downurl_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
                     />
-                    <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                    <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                       每秒获取播放直链上限（原 downurl QPS）
                     </p>
                   </div>
@@ -3318,7 +3325,7 @@ export default function CloudWorkbenchPage() {
                           <FolderOpen className="h-3.5 w-3.5" />
                         </Button>
                       </div>
-                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                         本地存放 .strm 镜像目录树的根文件夹
                       </p>
                     </div>
@@ -3331,7 +3338,7 @@ export default function CloudWorkbenchPage() {
                         value={strmPolicy.lifeevent_interval_sec}
                         onValueChange={v => setStrmPolicy(prev => ({ ...prev, lifeevent_interval_sec: v }))}
                       />
-                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                         按间隔拉取云盘新增与删改记录（LifeEvent 监听机制）
                       </p>
                     </div>
@@ -3344,13 +3351,13 @@ export default function CloudWorkbenchPage() {
                         placeholder="0 4 * * *"
                         className="font-mono text-xs"
                       />
-                      <p className="mt-1 text-[11px] text-[var(--fg-muted)] leading-4">
+                      <p className="mt-1 text-xs text-[var(--fg-muted)] leading-4">
                         Cron 定时核对云盘文件与本地 STRM 一致性
                       </p>
                     </div>
                   </div>
 
-                  <label className="mp-switch-card min-h-[38px] flex items-center justify-between gap-3 px-3 py-2 cursor-pointer select-none">
+                  <label className="mp-well min-h-[38px] flex items-center justify-between gap-3 px-3 py-2 cursor-pointer select-none hover:bg-[var(--tile-hover-bg)] transition-colors">
                     <span className="text-[13px] font-medium text-[var(--fg-primary)]">
                       上传云盘时伴生外挂字幕同步至 STRM 同目录
                     </span>
@@ -3366,7 +3373,7 @@ export default function CloudWorkbenchPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
                       <h3 className="text-[13px] font-semibold text-[var(--fg-primary)]">STRM 路径与直链模板</h3>
-                      <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                      <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
                         选择推荐模板或自定义写入 .strm 文件的直链格式
                       </p>
                     </div>

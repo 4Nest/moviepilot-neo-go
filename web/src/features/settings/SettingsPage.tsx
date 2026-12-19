@@ -3194,7 +3194,7 @@ export default function SettingsPage() {
           </div>
 
           {/* 行 2：下载器 | 媒体服务器 */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
             <SettingSectionCard
               id="sec-system-downloaders"
               icon={<Download />}
@@ -3255,7 +3255,7 @@ export default function SettingsPage() {
               icon={<Tv />}
               tone="ok"
               title="媒体服务器"
-              subtitle="实例增删与排序即时生效；下方防抖窗口随底栏统一保存"
+              subtitle="下方防抖窗口随底栏统一保存"
               instant={!dirtyFlags.mediaservers}
               count={mediaServers.length}
               dirty={dirtyFlags.mediaservers}
@@ -3328,7 +3328,7 @@ export default function SettingsPage() {
                     />
                   </div>
                   <p className="text-xs text-[var(--fg-muted)] sm:pb-1.5">
-                    Emby 同步删除与 Plex 局部刷新在对应服务器卡片内配置。
+                    同步删除与局部刷新请在各服务器卡片内配置
                   </p>
                 </div>
               </div>
