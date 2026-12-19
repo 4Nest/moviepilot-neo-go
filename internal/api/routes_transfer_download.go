@@ -4449,6 +4449,317 @@ func (s *Server) safeDeleteLocalTransferPath(rawPath string) (deleted bool, warn
 	return true, ""
 }
 
+// deleteLinkedDownloaderTorrentsForSrc 在「删除整理记录 + 同时删除源文件」时联动清理下载器中已无残余文件的对应种子（支持主种与同路径辅种），
+// 对多文件合集包（如整季包仅删单集）严格校验其余文件是否仍在磁盘上，绝不误删整季做种任务。
+func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
+	ctx context.Context,
+	transferID int64,
+	srcPath string,
+	downloadHash string,
+) (int, []string) {
+	if s.deps.Downloader == nil {
+		return 0, nil
+	}
+	names := s.deps.Downloader.ListNames()
+	if len(names) == 0 {
+		return 0, nil
+	}
+	cleanSrc := ""
+	if trimmed := strings.TrimSpace(srcPath); trimmed != "" {
+		cleanSrc = filepath.Clean(trimmed)
+	}
+	wantHash := strings.ToLower(strings.TrimSpace(downloadHash))
+	if cleanSrc == "" && wantHash == "" {
+		return 0, nil
+	}
+
+	transferLog := s.transferLogger()
+	totalRemoved := 0
+	var warns []string
+
+	for _, dlName := range names {
+		drv, err := s.deps.Downloader.Get(dlName)
+		if err != nil || drv == nil {
+			continue
+		}
+		torrents, lerr := s.deps.Downloader.ListTorrents(ctx, dlName, downloader.ListFilter{})
+		if lerr != nil || len(torrents) == 0 {
+			continue
+		}
+
+		// 若本实例命中 wantHash 主种，记录其落盘锚点以识别同路径辅种
+		var anchorPaths []string
+		if wantHash != "" {
+			for _, tor := range torrents {
+				if strings.EqualFold(strings.TrimSpace(tor.Hash), wantHash) {
+					anchorPaths = collectTorrentAnchorPaths(tor)
+					break
+				}
+			}
+		}
+
+		var hashesToRemove []string
+		var torrentDirsToCleanup []string
+		seenHash := make(map[string]bool)
+		for _, tor := range torrents {
+			h := strings.ToLower(strings.TrimSpace(tor.Hash))
+			if h == "" || seenHash[h] {
+				continue
+			}
+			hashMatch := wantHash != "" && h == wantHash
+			pathMatch, exactSingle := torrentOwnsSrcPath(tor, cleanSrc)
+			anchorMatch := !hashMatch && !pathMatch && len(anchorPaths) > 0 && torrentSharesAnchorPath(tor, anchorPaths)
+			if !hashMatch && !pathMatch && !anchorMatch {
+				continue
+			}
+			if torrentHasOtherRemainingFiles(ctx, drv, tor, cleanSrc, exactSingle) {
+				if transferLog != nil {
+					transferLog.InfoContext(ctx, fmt.Sprintf("下载器[%s]种子仍含其他未删除文件，保留做种任务：%s", dlName, tor.Name),
+						"transfer_id", transferID, "downloader", dlName, "hash", h)
+				}
+				continue
+			}
+			seenHash[h] = true
+			hashesToRemove = append(hashesToRemove, h)
+			// 仅记录明确的种子专属目录（不触碰下载根目录或分类父目录）
+			if !exactSingle {
+				for _, root := range collectTorrentAnchorPaths(tor) {
+					if cleanSrc != "" && strings.HasPrefix(filepath.ToSlash(cleanSrc), strings.TrimRight(root, "/")+"/") {
+						torrentDirsToCleanup = append(torrentDirsToCleanup, filepath.FromSlash(root))
+					}
+				}
+			}
+		}
+
+		if len(hashesToRemove) == 0 {
+			continue
+		}
+		if _, rerr := drv.RemoveTorrents(ctx, hashesToRemove, true); rerr != nil {
+			warns = append(warns, fmt.Sprintf("联动删除下载器[%s]种子失败: %v", dlName, rerr))
+			continue
+		}
+		totalRemoved += len(hashesToRemove)
+		for _, dir := range torrentDirsToCleanup {
+			s.cleanupEmptyTorrentDir(dir)
+		}
+		if transferLog != nil {
+			transferLog.InfoContext(ctx, fmt.Sprintf("已联动删除下载器[%s]中 %d 个关联种子", dlName, len(hashesToRemove)),
+				"transfer_id", transferID, "downloader", dlName, "hashes", strings.Join(hashesToRemove, ","))
+		}
+	}
+	return totalRemoved, warns
+}
+
+func collectTorrentAnchorPaths(tor downloader.TorrentItem) []string {
+	raw := []string{
+		tor.MappedContentPath,
+		tor.ContentPath,
+	}
+	if strings.TrimSpace(tor.Name) != "" {
+		if sp := strings.TrimSpace(tor.MappedSavePath); sp != "" {
+			raw = append(raw, filepath.Join(sp, tor.Name))
+		}
+		if sp := strings.TrimSpace(tor.SavePath); sp != "" {
+			raw = append(raw, filepath.Join(sp, tor.Name))
+		}
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, p := range raw {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		c := filepath.ToSlash(filepath.Clean(p))
+		if c == "" || c == "/" || c == "." || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+func torrentSharesAnchorPath(tor downloader.TorrentItem, anchors []string) bool {
+	if len(anchors) == 0 {
+		return false
+	}
+	torAnchors := collectTorrentAnchorPaths(tor)
+	for _, a := range torAnchors {
+		for _, want := range anchors {
+			if a == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func torrentOwnsSrcPath(tor downloader.TorrentItem, cleanSrc string) (matched bool, exactSingleFile bool) {
+	if cleanSrc == "" {
+		return false, false
+	}
+	srcSlash := filepath.ToSlash(filepath.Clean(cleanSrc))
+	for _, root := range collectTorrentAnchorPaths(tor) {
+		if root == srcSlash {
+			return true, true
+		}
+		if strings.HasPrefix(srcSlash, strings.TrimRight(root, "/")+"/") {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func torrentHasOtherRemainingFiles(
+	ctx context.Context,
+	drv downloader.Downloader,
+	tor downloader.TorrentItem,
+	cleanSrc string,
+	exactSingleFile bool,
+) bool {
+	srcSlash := ""
+	if cleanSrc != "" {
+		srcSlash = filepath.ToSlash(filepath.Clean(cleanSrc))
+	}
+	saveRoots := make([]string, 0, 2)
+	for _, sp := range []string{tor.MappedSavePath, tor.SavePath} {
+		sp = strings.TrimSpace(sp)
+		if sp != "" {
+			c := filepath.Clean(sp)
+			if len(saveRoots) == 0 || saveRoots[0] != c {
+				saveRoots = append(saveRoots, c)
+			}
+		}
+	}
+
+	files, err := drv.GetTorrentFiles(ctx, tor.Hash)
+	if err == nil && len(files) > 0 {
+		if len(files) == 1 {
+			// 单文件种子：若是刚删的 cleanSrc（或本身仅 1 个文件且匹配），无需检查其他文件
+			onlyName := strings.TrimSpace(files[0].Name)
+			if srcSlash != "" && onlyName != "" && strings.EqualFold(filepath.Base(onlyName), filepath.Base(srcSlash)) {
+				return false
+			}
+			// 检查该唯一文件是否还在磁盘上（且非 cleanSrc）
+			for _, root := range saveRoots {
+				cand := filepath.Clean(filepath.Join(root, onlyName))
+				if filepath.ToSlash(cand) == srcSlash {
+					return false
+				}
+				if _, serr := os.Lstat(cand); serr == nil {
+					return true
+				}
+			}
+			return false
+		}
+		// 多文件种子：检查除 cleanSrc 之外是否仍有其他文件存在于磁盘上
+		for _, f := range files {
+			fname := strings.TrimSpace(f.Name)
+			if fname == "" {
+				continue
+			}
+			base := filepath.Base(fname)
+			if base == ".DS_Store" || strings.HasPrefix(base, "._") {
+				continue
+			}
+			for _, root := range saveRoots {
+				cand := filepath.Clean(filepath.Join(root, fname))
+				if srcSlash != "" && filepath.ToSlash(cand) == srcSlash {
+					continue
+				}
+				if _, serr := os.Lstat(cand); serr == nil {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// GetTorrentFiles 不可用时的保守兜底：仅单文件精确命中，或种子目录已无任何非隐藏文件时允许删种
+	if exactSingleFile {
+		return false
+	}
+	for _, root := range collectTorrentAnchorPaths(tor) {
+		info, serr := os.Lstat(root)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return false
+			}
+			continue
+		}
+		if !info.IsDir() {
+			return filepath.ToSlash(filepath.Clean(root)) != srcSlash
+		}
+		entries, rerr := os.ReadDir(root)
+		if rerr != nil {
+			return true
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".DS_Store" || strings.HasPrefix(name, "._") {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Server) cleanupEmptyTorrentDir(dirPath string) {
+	trimmed := strings.TrimSpace(dirPath)
+	if trimmed == "" || hasDotDotSegment(trimmed) {
+		return
+	}
+	target := filepath.Clean(trimmed)
+	if !filepath.IsAbs(target) || target == "/" || target == "." || s.isBlockedSensitivePath(target) {
+		return
+	}
+	// 至少 3 层路径深度（如 /media/Raw/TorrentDir），绝不误删顶层或二级分类根目录
+	slashParts := strings.Split(strings.Trim(filepath.ToSlash(target), "/"), "/")
+	if len(slashParts) < 3 {
+		return
+	}
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(context.Background(), "Directories"); ok {
+			if arr, ok := raw.([]any); ok {
+				for _, item := range arr {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					for _, k := range []string{"library_path", "download_path", "path"} {
+						p := strings.TrimSpace(fmt.Sprint(m[k]))
+						if p == "" || p == "<nil>" {
+							continue
+						}
+						if filepath.Clean(p) == target {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == ".DS_Store" || strings.HasPrefix(name, "._") {
+			continue
+		}
+		return
+	}
+	// 仅剩隐藏垃圾文件或已空，安全移除种子专属空目录
+	for _, e := range entries {
+		_ = os.Remove(filepath.Join(target, e.Name()))
+	}
+	_ = os.Remove(target)
+}
+
 func extractFileIDFromJSON(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -4512,10 +4823,11 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 
 	transferLog := s.transferLogger()
 	var (
-		srcDeleted  bool
-		destDeleted bool
-		warnings    []string
-		fileErrs    []string
+		srcDeleted      bool
+		destDeleted     bool
+		torrentsDeleted int
+		warnings        []string
+		fileErrs        []string
 	)
 	recordFileWarn := func(msg string, attrs ...any) {
 		if msg == "" {
@@ -4611,6 +4923,19 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "src", "file", filepath.Base(src))
 					} else if transferLog != nil {
 						transferLog.InfoContext(ctx, fmt.Sprintf("本地源文件已不存在，跳过删除：%s", filepath.Base(src)), "transfer_id", id, "storage", "local")
+					}
+					// 本地源文件已删除或已不存在（且未触发路径保护告警）时，联动清理下载器中对应的单文件/已空种子（含同路径辅种）及空种子子目录
+					if warn == "" {
+						removedTorrents, dlWarns := s.deleteLinkedDownloaderTorrentsForSrc(ctx, id, src, snap.DownloadHash)
+						torrentsDeleted += removedTorrents
+						for _, dw := range dlWarns {
+							if strings.TrimSpace(dw) != "" {
+								warnings = append(warnings, dw)
+								if transferLog != nil {
+									transferLog.WarnContext(ctx, dw, "transfer_id", id, "file", filepath.Base(src))
+								}
+							}
+						}
 					}
 				}
 			}
@@ -4739,6 +5064,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			"delete_dest", deleteDest,
 			"src_deleted", srcDeleted,
 			"dest_deleted", destDeleted,
+			"torrents_deleted", torrentsDeleted,
 			"warnings", warnings,
 		)
 	}
@@ -4746,10 +5072,11 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		Success: true,
 		Message: "整理历史已删除",
 		Data: map[string]any{
-			"id":           id,
-			"src_deleted":  srcDeleted,
-			"dest_deleted": destDeleted,
-			"warnings":     warnings,
+			"id":               id,
+			"src_deleted":      srcDeleted,
+			"dest_deleted":     destDeleted,
+			"torrents_deleted": torrentsDeleted,
+			"warnings":         warnings,
 		},
 	})
 }
@@ -6833,6 +7160,7 @@ type transferHistoryDestSnapshot struct {
 	Dest         string
 	DestStorage  string
 	DestFileItem string
+	DownloadHash string
 	RemoteFileID string
 	CloudPath    string
 	StrmPath     string
@@ -6864,12 +7192,14 @@ func (s *Server) loadTransferHistoryDestSnapshot(ctx context.Context, logID int6
 	err := s.deps.DB.QueryRow(ctx, `
 		SELECT COALESCE(t.src,''), COALESCE(t.src_storage,'local'), COALESCE(CAST(t.src_fileitem AS TEXT),''),
 		       COALESCE(t.dest,''), COALESCE(t.dest_storage,'local'), COALESCE(CAST(t.dest_fileitem AS TEXT),''),
+		       COALESCE(t.download_hash,''),
 		       COALESCE(s.remote_file_id,''), COALESCE(s.cloud_path,''), COALESCE(s.strm_path,'')
 		FROM transferhistory t
 		LEFT JOIN strm_record s ON s.transfer_id = t.id
 		WHERE t.id = ? LIMIT 1`, logID).Scan(
 		&snap.Src, &snap.SrcStorage, &snap.SrcFileItem,
 		&snap.Dest, &snap.DestStorage, &snap.DestFileItem,
+		&snap.DownloadHash,
 		&snap.RemoteFileID, &snap.CloudPath, &snap.StrmPath,
 	)
 	if err != nil {

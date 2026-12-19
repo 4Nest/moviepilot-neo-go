@@ -2656,7 +2656,7 @@ export default function HistoryPage() {
 
                 <DialogBody className="space-y-3.5">
                   {/* 区块 1：受影响对象紧凑摘要 */}
-                  <div className="mp-well px-3.5 py-2.5 text-xs space-y-1.5">
+                  <div className="mp-well min-w-0 overflow-hidden px-3.5 py-2.5 text-xs space-y-1.5">
                     {singleItem ? (
                       <>
                         {singleItem.src && (
@@ -2665,7 +2665,7 @@ export default function HistoryPage() {
                               源 · {getStorageLabel(singleItem.src_storage)}
                             </span>
                             <span
-                              className="font-mono text-xs text-[var(--fg-secondary)] break-words [overflow-wrap:anywhere] mp-privacy"
+                              className="min-w-0 flex-1 font-mono text-xs text-[var(--fg-secondary)] break-all mp-privacy"
                               title={safeTitle(singleItem.src)}
                             >
                               {splitPathDirAndName(singleItem.src).name || singleItem.src}
@@ -2678,7 +2678,7 @@ export default function HistoryPage() {
                               库 · {getStorageLabel(singleItem.dest_storage)}
                             </span>
                             <span
-                              className="font-mono text-xs text-[var(--fg-primary)] break-words [overflow-wrap:anywhere] mp-privacy"
+                              className="min-w-0 flex-1 font-mono text-xs text-[var(--fg-primary)] break-all mp-privacy"
                               title={safeTitle(singleItem.dest || singleItem.cloud_path)}
                             >
                               {splitPathDirAndName(singleItem.dest || singleItem.cloud_path).name ||
@@ -2693,7 +2693,7 @@ export default function HistoryPage() {
                               STRM
                             </span>
                             <span
-                              className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
+                              className="min-w-0 flex-1 font-mono text-[11px] text-[var(--fg-muted)] break-all mp-privacy"
                               title={safeTitle(singleItem.strm_path)}
                             >
                               {splitPathDirAndName(singleItem.strm_path).name || singleItem.strm_path}
@@ -2792,7 +2792,7 @@ export default function HistoryPage() {
                           </div>
                           <div className="text-[11px] text-[var(--fg-muted)]">
                             {deleteSummary.srcCount > 0
-                              ? '移除下载目录或原存储中的原始文件'
+                              ? '移除原始文件，并联动清理下载器中已无其他文件的对应种子'
                               : '所选记录无关联源文件路径'}
                           </div>
                         </div>

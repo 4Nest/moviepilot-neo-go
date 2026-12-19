@@ -66,7 +66,7 @@ export function DialogDescription({ className, ...props }: React.ComponentPropsW
 }
 
 export function DialogBody({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('px-5 py-4 overflow-y-auto flex-1', className)} {...props} />
+  return <div className={cn('px-5 py-4 overflow-y-auto overflow-x-hidden flex-1 min-w-0', className)} {...props} />
 }
 
 export function DialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
