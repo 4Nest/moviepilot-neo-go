@@ -40,6 +40,7 @@ import {
 import { api } from '@/lib/api/client'
 import { formatCountryLabel, formatDepartmentLabel, formatGenreName } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { EpisodeGroup, MediaItem, MediaSeason, PersonItem, SubscribeItem } from '@/lib/api/types'
 import { SearchSiteDialog, loadStoredSearchSelection } from '@/features/search/SearchSiteDialog'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
@@ -1153,7 +1154,7 @@ export default function MediaDetailPage() {
     setSearchSiteDialogOpen(true)
   }
 
-  const overviewText = media.overview?.trim() || ''
+  const overviewText = stripHtmlToPlainText(media.overview)
   const isLongOverview = overviewText.length > 180
 
   return (
@@ -1687,9 +1688,12 @@ export default function MediaDetailPage() {
                           {/* 展开单季逐集视图 */}
                           {isOpen && (
                             <div className="border-t border-[var(--mp-hairline)] px-4 py-3 space-y-2.5">
-                              {season.overview && (
-                                <p className="text-xs leading-5 text-[var(--fg-secondary)]">{season.overview}</p>
-                              )}
+                              {(() => {
+                                const seasonOverview = stripHtmlToPlainText(season.overview)
+                                return seasonOverview ? (
+                                  <p className="text-xs leading-5 text-[var(--fg-secondary)]">{seasonOverview}</p>
+                                ) : null
+                              })()}
                               {epLoading ? (
                                 <div className="flex items-center gap-2 py-4 text-xs text-[var(--fg-muted)]">
                                   <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
@@ -1747,11 +1751,14 @@ export default function MediaDetailPage() {
                                               </span>
                                             )}
                                           </div>
-                                          {ep.overview && (
-                                            <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2">
-                                              {ep.overview}
-                                            </p>
-                                          )}
+                                          {(() => {
+                                            const epOverview = stripHtmlToPlainText(ep.overview)
+                                            return epOverview ? (
+                                              <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2">
+                                                {epOverview}
+                                              </p>
+                                            ) : null
+                                          })()}
                                         </div>
                                         {ep.still_path && (
                                           <img

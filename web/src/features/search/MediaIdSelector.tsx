@@ -15,6 +15,7 @@ import {
   cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { MediaItem } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 
@@ -147,7 +148,7 @@ export function MediaIdSelectorDialog({
           title: item.year ? `${rawTitle}（${item.year}）` : rawTitle,
           year: item.year,
           type: item.type,
-          overview: item.overview || '',
+          overview: stripHtmlToPlainText(item.overview),
           poster: getW500Poster(item.poster_path),
           raw: item,
         })

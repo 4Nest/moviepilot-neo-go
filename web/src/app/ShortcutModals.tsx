@@ -68,6 +68,7 @@ import {
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { extractRuleProfiles } from '@/features/search/searchSelection'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
@@ -439,11 +440,14 @@ function RecognizeModal({
                             {media.tmdb_id && <Badge tone="accent">TMDB #{media.tmdb_id}</Badge>}
                             {media.category && <Badge tone="neutral">{media.category}</Badge>}
                           </div>
-                          {media.overview && (
-                            <p className="mt-1 text-xs text-[var(--fg-secondary)] line-clamp-2 leading-5">
-                              {media.overview}
-                            </p>
-                          )}
+                          {(() => {
+                            const mediaOverview = stripHtmlToPlainText(media.overview)
+                            return mediaOverview ? (
+                              <p className="mt-1 text-xs text-[var(--fg-secondary)] line-clamp-2 leading-5">
+                                {mediaOverview}
+                              </p>
+                            ) : null
+                          })()}
                         </div>
                         <Button size="xs" variant="secondary" type="button" className="shrink-0">
                           详情

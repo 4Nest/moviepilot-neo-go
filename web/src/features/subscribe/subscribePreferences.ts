@@ -3,6 +3,7 @@ import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-quer
 import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { MediaItem, SubscribeItem } from '@/lib/api/types'
 import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
 
@@ -143,7 +144,7 @@ export function buildQuickMovieSubscribePayload(media: MediaItem): Record<string
     poster: resolveMediaPoster(media.poster_path),
     backdrop: media.backdrop_path || undefined,
     vote: media.vote_average,
-    description: media.overview || undefined,
+    description: stripHtmlToPlainText(media.overview) || undefined,
   }
 }
 

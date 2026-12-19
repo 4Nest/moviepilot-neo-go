@@ -116,11 +116,15 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 					}
 					return nil, fmt.Errorf("缓存命中：未匹配到对应影视条目（负缓存剩余 %s）", remStr)
 				}
-				return cached, nil
+				cp := cloneScrapeResult(cached)
+				sanitizeScrapeResult(cp)
+				return cp, nil
 			}
 		} else if !isRecognizeCache && a.detailCache != nil {
 			if cached, hit := a.detailCache.get(detailKey); hit && cached != nil {
-				return cloneScrapeResult(cached), nil
+				cp := cloneScrapeResult(cached)
+				sanitizeScrapeResult(cp)
+				return cp, nil
 			}
 		}
 	}
@@ -590,6 +594,7 @@ func (a *Aggregator) scrapeUncached(
 		Seasons:     groupCalendarBySeason(mergedCalendar),
 		SourcesUsed: usedSources,
 	}
+	sanitizeScrapeResult(result)
 	if len(errs) > 0 {
 		result.Errors = errs
 	}
@@ -965,15 +970,18 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	startGen := a.discoverGen.Load()
 	if a.discoverCache != nil {
 		if cached, ok := a.discoverCache.get(cacheKey); ok && len(cached) > 0 {
-			return append([]DiscoverItem(nil), cached...), nil
+			out := cloneDiscoverItems(cached)
+			sanitizeDiscoverItemsInPlace(out)
+			return out, nil
 		}
 	}
 
 	fetchFn := func(callCtx context.Context) ([]DiscoverItem, error) {
 		res, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
+		sanitizeDiscoverItemsInPlace(res)
 		// 仅在全部源无报错、结果非空且期间未发生缓存失效/配置重载时入缓存，避免降级或过期结果滞留 5 分钟
 		if err == nil && !hadPartialErr && len(res) > 0 && a.discoverCache != nil && a.discoverGen.Load() == startGen {
-			a.discoverCache.set(cacheKey, append([]DiscoverItem(nil), res...), discoverCacheTTL)
+			a.discoverCache.set(cacheKey, cloneDiscoverItems(res), discoverCacheTTL)
 		}
 		return res, err
 	}
@@ -983,7 +991,9 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 		if err != nil {
 			return nil, err
 		}
-		return append([]DiscoverItem(nil), res...), nil
+		out := cloneDiscoverItems(res)
+		sanitizeDiscoverItemsInPlace(out)
+		return out, nil
 	}
 	return fetchFn(ctx)
 }

@@ -612,6 +612,43 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
     expect(screen.getByRole('heading', { name: '电影 A' })).toBeInTheDocument()
   })
 
+  it('MediaRecommendHeroWidget 清洗 AniList 简介中的 HTML 标签与实体且保留元信息与纯文本标题', () => {
+    const { container } = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          items={[
+            {
+              source: 'anilist',
+              title: 'サイバーパンク: エッジランナーズ 2',
+              year: '2026',
+              type: '电视剧',
+              genres: ['Action', 'Drama', 'Sci-Fi'],
+              anilist_id: 195515,
+              backdrop_path: 'https://s4.anilist.co/banner.jpg',
+              overview:
+                '<i>Cyberpunk: Edgerunners 2</i> pulls you back into Night City, where lives become entangled to the extreme.<br><br>Fame &amp; survival in &quot;2077&quot;.',
+            },
+          ]}
+          loading={false}
+          sourcePath="recommend/anilist_popular_this_season"
+          onChangeSource={() => undefined}
+        />,
+      ),
+    )
+
+    expect(screen.getByRole('heading', { name: 'サイバーパンク: エッジランナーズ 2' })).toBeInTheDocument()
+    expect(screen.getByText('2026 · 电视剧 · 动作 · 剧情 · 科幻')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Cyberpunk: Edgerunners 2 pulls you back into Night City, where lives become entangled to the extreme. Fame & survival in "2077".',
+      ),
+    ).toBeInTheDocument()
+    expect(container.textContent).not.toContain('<i>')
+    expect(container.textContent).not.toContain('</i>')
+    expect(container.textContent).not.toContain('<br>')
+    expect(container.textContent).not.toContain('&amp;')
+  })
+
   it('P2 诚实化与反套娃：CPU 真实采样窗口、4 张监控图 role=img、Library 中性徽标、Latest 隐私脱敏、NeoWarp 无框 Well 与术语释义', () => {
     const { container } = render(
       wrapQuery(

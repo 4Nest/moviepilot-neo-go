@@ -113,7 +113,7 @@ func (d DiscoverItem) ToMediaInfo() domain.MediaInfo {
 		TVDBID:        d.TVDBID,
 		DoubanID:      d.DoubanID,
 		BangumiID:     d.BangumiID,
-		Overview:      d.Overview,
+		Overview:      SanitizePlainTextOverview(d.Overview),
 		PosterPath:    d.PosterPath,
 		BackdropPath:  d.BackdropPath,
 		VoteAverage:   d.VoteAverage,

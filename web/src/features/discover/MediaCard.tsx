@@ -3,7 +3,9 @@ import { Link, useNavigate } from 'react-router-dom'
 import { Check, ChevronLeft, ChevronRight, Film, Heart, Search, Star, Tv } from 'lucide-react'
 import { Skeleton, cn } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { formatGenreName } from '@/lib/displayLabels'
 import { isInternalCategorySlug, resolveMediaImageUrl } from '@/lib/mediaImage'
+import { stripHtmlToPlainText } from '@/lib/plainText'
 import type { MediaItem, SubscribeItem } from '@/lib/api/types'
 import { SearchSiteDialog, loadStoredSearchSelection } from '@/features/search/SearchSiteDialog'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
@@ -193,7 +195,7 @@ function extractTagsText(item: ExtendedMediaItem): string {
   }
   if (Array.isArray(item.genres)) {
     for (const g of item.genres as Array<string | { name?: string }>) {
-      push(typeof g === 'string' ? g : g?.name)
+      push(formatGenreName(g))
     }
   } else if (Array.isArray(item.genre_ids)) {
     for (const id of item.genre_ids) push(TMDB_GENRE_ID_MAP[id])
@@ -216,7 +218,7 @@ function extractSubLineText(item: ExtendedMediaItem): string {
       .filter(Boolean)
       .join(' / ')
   }
-  const overview = safeTrim(item.overview).replace(/\s+/g, ' ')
+  const overview = stripHtmlToPlainText(item.overview)
   if (overview) return overview
   const orig = safeTrim(item.original_title)
   if (orig && orig !== safeTrim(item.title)) return orig

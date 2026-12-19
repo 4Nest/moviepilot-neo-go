@@ -305,6 +305,32 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     }
   })
 
+  it('MediaCard Hover 遮罩清洗简介中的 HTML 标签与实体并汉化 AniList 英文流派', () => {
+    const item = {
+      source: 'anilist',
+      type: '电视剧',
+      title: 'Cyberpunk: Edgerunners 2',
+      year: '2026',
+      anilist_id: 195515,
+      genres: ['Action', 'Drama', 'Sci-Fi'],
+      overview: '<i>Cyberpunk: Edgerunners 2</i><br>Night City &amp; beyond',
+      poster_path: 'https://s4.anilist.co/poster.jpg',
+    }
+    const { container } = render(
+      <QueryClientProvider client={createClient()}>
+        <MemoryRouter>
+          <MediaCard item={item} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.mouseEnter(container.firstElementChild!)
+    expect(screen.getByText('动作 · 剧情 · 科幻')).toBeInTheDocument()
+    expect(screen.getByText('Cyberpunk: Edgerunners 2 Night City & beyond')).toBeInTheDocument()
+    expect(container.textContent).not.toContain('<i>')
+    expect(container.textContent).not.toContain('<br>')
+  })
+
   it('ShortcutModals 覆盖网络测试、缓存管理应用内二次确认、系统健康双 Tab 模块自检、名称识别双栏与整理预览、6 分区词表及规则测试动态下拉', async () => {
     mockedGet.mockImplementation(async (path: string) => {
       if (path === 'system/nettest/targets') {
