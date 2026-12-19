@@ -27,6 +27,7 @@ type MediaServerItemRow struct {
 	TVDBID        string
 	Path          string
 	SeasonInfo    map[int][]int
+	Note          string
 	LstModDate    string
 }
 
@@ -494,6 +495,9 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 			if len(it.SeasonInfo) == 0 && len(valid[prevIdx].SeasonInfo) > 0 {
 				it.SeasonInfo = valid[prevIdx].SeasonInfo
 			}
+			if normalizeMediaServerNoteJSON(it.Note) == "{}" && normalizeMediaServerNoteJSON(valid[prevIdx].Note) != "{}" {
+				it.Note = valid[prevIdx].Note
+			}
 			valid[prevIdx] = it
 		} else {
 			idxByKey[key] = len(valid)
@@ -513,11 +517,17 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR (COALESCE(excluded.imdbid, '') != '' AND mediaserveritem.imdbid IS NOT excluded.imdbid)
 		OR (COALESCE(excluded.tvdbid, '') != '' AND mediaserveritem.tvdbid IS NOT excluded.tvdbid)
 		OR mediaserveritem.path IS NOT excluded.path
-		OR (excluded.seasoninfo NOT IN ('', '{}') AND mediaserveritem.seasoninfo IS NOT excluded.seasoninfo)`
+		OR (excluded.seasoninfo NOT IN ('', '{}') AND mediaserveritem.seasoninfo IS NOT excluded.seasoninfo)
+		OR (excluded.note NOT IN ('', '{}') AND mediaserveritem.note IS NOT excluded.note)`
 	seasonUpdateExpr := `CASE
 			WHEN excluded.seasoninfo IN ('', '{}') AND COALESCE(mediaserveritem.seasoninfo, '') NOT IN ('', '{}', 'null')
 			THEN mediaserveritem.seasoninfo
 			ELSE excluded.seasoninfo
+		END`
+	noteUpdateExpr := `CASE
+			WHEN excluded.note IN ('', '{}') AND COALESCE(mediaserveritem.note, '') NOT IN ('', '{}', 'null')
+			THEN mediaserveritem.note
+			ELSE excluded.note
 		END`
 	if d.Dialect == DialectPostgres {
 		diffCond = `mediaserveritem.library IS DISTINCT FROM excluded.library
@@ -529,11 +539,17 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		OR (COALESCE(excluded.imdbid, '') != '' AND mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid)
 		OR (COALESCE(CAST(excluded.tvdbid AS TEXT), '') != '' AND mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid)
 		OR mediaserveritem.path IS DISTINCT FROM excluded.path
-		OR (excluded.seasoninfo::text NOT IN ('', '{}') AND mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text)`
+		OR (excluded.seasoninfo::text NOT IN ('', '{}') AND mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text)
+		OR (excluded.note::text NOT IN ('', '{}') AND mediaserveritem.note::text IS DISTINCT FROM excluded.note::text)`
 		seasonUpdateExpr = `CASE
 			WHEN excluded.seasoninfo::text IN ('', '{}') AND COALESCE(mediaserveritem.seasoninfo::text, '') NOT IN ('', '{}', 'null')
 			THEN mediaserveritem.seasoninfo
 			ELSE excluded.seasoninfo
+		END`
+		noteUpdateExpr = `CASE
+			WHEN excluded.note::text IN ('', '{}') AND COALESCE(mediaserveritem.note::text, '') NOT IN ('', '{}', 'null')
+			THEN mediaserveritem.note
+			ELSE excluded.note
 		END`
 	}
 
@@ -580,6 +596,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				if modDate == "" {
 					modDate = nowStr
 				}
+				noteJSON := normalizeMediaServerNoteJSON(it.Note)
 				args = append(args,
 					strings.TrimSpace(it.Server),
 					strings.TrimSpace(it.Library),
@@ -593,7 +610,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 					tvdbArg,
 					strings.TrimSpace(it.Path),
 					seasonJSON,
-					"{}",
+					noteJSON,
 					modDate,
 				)
 			}
@@ -612,6 +629,7 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 				tvdbid = COALESCE(excluded.tvdbid, mediaserveritem.tvdbid),
 				path = excluded.path,
 				seasoninfo = ` + seasonUpdateExpr + `,
+				note = ` + noteUpdateExpr + `,
 				lst_mod_date = excluded.lst_mod_date
 			WHERE ` + diffCond
 			if _, err := tx.Exec(ctx, q, args...); err != nil {
@@ -620,6 +638,14 @@ func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItem
 		}
 		return nil
 	})
+}
+
+func normalizeMediaServerNoteJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
+		return "{}"
+	}
+	return trimmed
 }
 
 // PruneMediaServerItemsForServer 在单台媒体服务器完成全量同步后，清理本地 mediaserveritem 中已从该服删除或移出同步库的陈旧条目。

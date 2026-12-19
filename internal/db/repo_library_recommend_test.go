@@ -106,4 +106,50 @@ func TestLibraryRecommendAndMediaServerTVDBCompat(t *testing.T) {
 	if d.pgTVDBIsIntState.Load() != 0 {
 		t.Fatalf("SQLite 方言不应写入 PG 缓存状态，实际=%d", d.pgTVDBIsIntState.Load())
 	}
+
+	// 4. 验证 Issue #133：UpsertMediaServerItems 正常持久化轻量 note，且局部空 note 同步绝不覆盖库内已有 note
+	richNote := `{"overview":"库内中文简介","backdrop_image_tags":["bg1"],"primary_image_tag":"p1"}`
+	if err := d.UpsertMediaServerItems(ctx, []MediaServerItemRow{
+		{
+			Server:   "Emby",
+			Library:  "动漫",
+			ItemID:   "tv-note-1",
+			ItemType: "电视剧",
+			Title:    "星尘物语",
+			Year:     "2026",
+			Path:     "/media/Anime/星尘物语",
+			Note:     richNote,
+		},
+	}); err != nil {
+		t.Fatalf("写入带 Note 的 MediaServerItem 失败: %v", err)
+	}
+	// 局部同步不携带 Note（空串），不应抹除库内已有 note
+	if err := d.UpsertMediaServerItems(ctx, []MediaServerItemRow{
+		{
+			Server:   "Emby",
+			Library:  "动漫",
+			ItemID:   "tv-note-1",
+			ItemType: "电视剧",
+			Title:    "星尘物语（修订）",
+			Year:     "2026",
+			Path:     "/media/Anime/星尘物语",
+			Note:     "",
+		},
+	}); err != nil {
+		t.Fatalf("局部空 Note Upsert 失败: %v", err)
+	}
+	candsAfter, err := d.ListMediaServerLibraryCandidates(ctx, 50)
+	if err != nil {
+		t.Fatalf("ListMediaServerLibraryCandidates 二次查询失败: %v", err)
+	}
+	var gotNoteItem *MediaServerLibraryCandidate
+	for i := range candsAfter {
+		if candsAfter[i].ItemID == "tv-note-1" {
+			gotNoteItem = &candsAfter[i]
+			break
+		}
+	}
+	if gotNoteItem == nil || gotNoteItem.Title != "星尘物语（修订）" || gotNoteItem.Note != richNote {
+		t.Fatalf("期望保留原有 richNote 且更新标题，实际=%+v", gotNoteItem)
+	}
 }

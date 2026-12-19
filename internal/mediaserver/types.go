@@ -6,6 +6,7 @@ package mediaserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -74,19 +75,24 @@ type Library struct {
 
 // MediaItem 描述同步入本地 mediaserveritem 表的媒体条目（TVDBID 严格为 string 兼容 VARCHAR）。
 type MediaItem struct {
-	Server        string        `json:"server"`
-	LibraryID     string        `json:"library"`
-	ItemID        string        `json:"item_id"`
-	ItemType      string        `json:"item_type"`
-	Title         string        `json:"title"`
-	OriginalTitle string        `json:"original_title,omitempty"`
-	Year          string        `json:"year,omitempty"`
-	TMDBID        int           `json:"tmdbid,omitempty"`
-	IMDBID        string        `json:"imdbid,omitempty"`
-	TVDBID        string        `json:"tvdbid,omitempty"`
-	Path            string        `json:"path,omitempty"`
-	SeasonInfo      map[int][]int `json:"seasoninfo,omitempty"`
-	SyncFingerprint string        `json:"-"` // 仅用于增量全库同步比对，不落库序列化
+	Server            string        `json:"server"`
+	LibraryID         string        `json:"library"`
+	ItemID            string        `json:"item_id"`
+	ItemType          string        `json:"item_type"`
+	Title             string        `json:"title"`
+	OriginalTitle     string        `json:"original_title,omitempty"`
+	Year              string        `json:"year,omitempty"`
+	TMDBID            int           `json:"tmdbid,omitempty"`
+	IMDBID            string        `json:"imdbid,omitempty"`
+	TVDBID            string        `json:"tvdbid,omitempty"`
+	Path              string        `json:"path,omitempty"`
+	SeasonInfo        map[int][]int `json:"seasoninfo,omitempty"`
+	Overview          string        `json:"overview,omitempty"`
+	VoteAverage       float64       `json:"vote_average,omitempty"`
+	PrimaryImageTag   string        `json:"primary_image_tag,omitempty"`
+	BackdropImageTags []string      `json:"backdrop_image_tags,omitempty"`
+	HasBackdropTags   bool          `json:"-"` // 上游显式返回 BackdropImageTags 字段（含空数组）时为 true
+	SyncFingerprint   string        `json:"-"` // 仅用于增量全库同步比对，不落库序列化
 }
 
 // MediaPresence 描述单部作品在实时媒体服务器中的存在性快照。
@@ -275,15 +281,89 @@ type MediaStatisticProvider interface {
 	GetStatistic(ctx context.Context) (Statistic, error)
 }
 
-var safeItemIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+var (
+	safeItemIDRe   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	safeImageTagRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	ErrInvalidImageTag = errors.New("mediaserver: 非法的图片标签")
+)
 
 // SanitizeItemID 校验单段媒体服条目 ID，阻断路径穿越与查询参数注入。
 func SanitizeItemID(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" || s == "." || s == ".." || !safeItemIDRe.MatchString(s) {
+	if s == "" || len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") || !safeItemIDRe.MatchString(s) {
 		return "", ErrInvalidItemID
 	}
 	return url.PathEscape(s), nil
+}
+
+// SanitizeImageTag 校验媒体服图片 tag 参数，阻断路径穿越与查询参数注入；空串视为未传 tag。
+func SanitizeImageTag(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") || !safeImageTagRe.MatchString(s) {
+		return "", ErrInvalidImageTag
+	}
+	return s, nil
+}
+
+const (
+	maxMediaItemNoteOverviewRunes = 500
+	maxMediaItemNoteBackdropTags  = 2
+)
+
+// BuildMediaItemNoteJSON 将 MediaItem 的轻量元数据（裁剪后简介、评分与图片标签）序列化为紧凑 JSON，
+// 供 mediaserveritem.note 持久化，兼顾查询体验与低存储膨胀；无任何有效字段时返回空串。
+func BuildMediaItemNoteJSON(item MediaItem) string {
+	note := make(map[string]any, 4)
+	if ov := trimMediaItemOverview(item.Overview, maxMediaItemNoteOverviewRunes); ov != "" {
+		note["overview"] = ov
+	}
+	if item.VoteAverage > 0 {
+		note["vote_average"] = item.VoteAverage
+	}
+	if tag, err := SanitizeImageTag(item.PrimaryImageTag); err == nil && tag != "" {
+		note["primary_image_tag"] = tag
+	}
+	if item.HasBackdropTags || len(item.BackdropImageTags) > 0 {
+		cleanTags := make([]string, 0, min(len(item.BackdropImageTags), maxMediaItemNoteBackdropTags))
+		for _, rawTag := range item.BackdropImageTags {
+			if len(cleanTags) >= maxMediaItemNoteBackdropTags {
+				break
+			}
+			if tag, err := SanitizeImageTag(rawTag); err == nil && tag != "" {
+				cleanTags = append(cleanTags, tag)
+			}
+		}
+		if len(cleanTags) > 0 || item.HasBackdropTags {
+			note["backdrop_image_tags"] = cleanTags
+		}
+	}
+	if len(note) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(note)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func trimMediaItemOverview(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	if maxRunes <= 0 {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return strings.TrimSpace(string(runes[:maxRunes]))
 }
 
 var sensitiveQueryKeys = map[string]bool{

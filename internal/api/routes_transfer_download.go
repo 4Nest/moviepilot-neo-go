@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -6411,6 +6412,7 @@ func (s *Server) upsertLiveMediaServerItems(ctx context.Context, items []mediase
 			TVDBID:        it.TVDBID,
 			Path:          it.Path,
 			SeasonInfo:    it.SeasonInfo,
+			Note:          mediaserver.BuildMediaItemNoteJSON(it),
 		})
 	}
 	if len(rows) > 0 {
@@ -6784,21 +6786,86 @@ func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, out)
 }
 
+// resolveMediaServerImageClient 按严格白名单解析图片代理目标客户端：
+// - serverName 为空时回退首个已配置媒体服务器（兼容历史未传 server 参数的调用）；
+// - serverName 非空时仅允许精确匹配已配置实例名或已配置实例的类型名（emby/jellyfin/plex/ugreen），
+//   未命中一律返回 nil，严禁回退至无关实例或接受任意 URL。
+func (s *Server) resolveMediaServerImageClient(serverName string) mediaserver.ServerClient {
+	if s == nil || s.deps.MediaServer == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(serverName)
+	if trimmed == "" {
+		for _, candidate := range s.deps.MediaServer.ListNames() {
+			if c, err := s.deps.MediaServer.GetClient(candidate); err == nil && c != nil {
+				return c
+			}
+		}
+		return nil
+	}
+	if cli, err := s.deps.MediaServer.GetClient(trimmed); err == nil && cli != nil {
+		return cli
+	}
+	for _, candidate := range s.deps.MediaServer.ListNames() {
+		c, cerr := s.deps.MediaServer.GetClient(candidate)
+		if cerr != nil || c == nil {
+			continue
+		}
+		if strings.EqualFold(c.Config().Type, trimmed) {
+			return c
+		}
+	}
+	return nil
+}
+
+func validateSafeProxyImageContentType(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return "", false
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !strings.HasPrefix(mediaType, "image/") || mediaType == "image/svg+xml" {
+		return "", false
+	}
+	return mediaType, true
+}
+
+func writeSafeProxyImageHeaders(w http.ResponseWriter, safeContentType string) {
+	w.Header().Set("Content-Type", safeContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+}
+
 func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Request) {
 	if s.deps.MediaServer == nil {
 		http.NotFound(w, r)
 		return
 	}
-	itemID := strings.TrimSpace(r.PathValue("item_id"))
-	if itemID == "" || len(itemID) > 128 {
-		http.NotFound(w, r)
+	rawItemID := strings.TrimSpace(r.PathValue("item_id"))
+	safeItemID, err := mediaserver.SanitizeItemID(rawItemID)
+	if err != nil {
+		http.Error(w, "invalid item_id", http.StatusBadRequest)
 		return
 	}
-	imgType := strings.TrimSpace(r.URL.Query().Get("type"))
+	rawImgType := strings.TrimSpace(r.URL.Query().Get("type"))
+	imgType := rawImgType
+	if imgType == "" {
+		imgType = "Primary"
+	}
 	switch imgType {
 	case "Primary", "Backdrop", "Thumb", "Banner", "Logo":
 	default:
-		imgType = "Primary"
+		http.Error(w, "invalid image type", http.StatusBadRequest)
+		return
+	}
+	safeTag, err := mediaserver.SanitizeImageTag(r.URL.Query().Get("tag"))
+	if err != nil {
+		http.Error(w, "invalid image tag", http.StatusBadRequest)
+		return
 	}
 	maxWidth := parseIntQuery(r, "maxWidth", 400)
 	if maxWidth < 80 || maxWidth > 1920 {
@@ -6806,79 +6873,66 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 	}
 
 	serverName := strings.TrimSpace(r.URL.Query().Get("server"))
-	cli, err := s.deps.MediaServer.GetClient(serverName)
-	if err != nil || cli == nil {
-		// 存量 mediaserveritem.server 常存 "emby"/"jellyfin" 类型名而非实例名，按类型或首个实例兜底
-		for _, candidate := range s.deps.MediaServer.ListNames() {
-			c, cerr := s.deps.MediaServer.GetClient(candidate)
-			if cerr != nil || c == nil {
-				continue
-			}
-			if serverName == "" || strings.EqualFold(c.Config().Type, serverName) {
-				cli = c
-				break
-			}
-			if cli == nil {
-				cli = c
-			}
-		}
-	}
+	cli := s.resolveMediaServerImageClient(serverName)
 	if cli == nil {
 		http.NotFound(w, r)
 		return
 	}
+	proxyCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
 	if plexCli, ok := cli.(*mediaserver.PlexClient); ok {
-		body, ct, ferr := plexCli.FetchImage(r.Context(), itemID, imgType, maxWidth, r.URL.Query().Get("library") == "1")
+		body, ct, ferr := plexCli.FetchImage(proxyCtx, rawItemID, imgType, maxWidth, r.URL.Query().Get("library") == "1")
 		if ferr != nil {
 			http.NotFound(w, r)
 			return
 		}
 		defer body.Close()
-		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		safeCT, validCT := validateSafeProxyImageContentType(ct)
+		if !validCT {
+			http.Error(w, "upstream non-image response", http.StatusBadGateway)
+			return
+		}
+		writeSafeProxyImageHeaders(w, safeCT)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, io.LimitReader(body, 8<<20))
 		return
 	}
 	if ugCli, ok := cli.(*mediaserver.UgreenClient); ok {
-		body, ct, statusCode, ferr := ugCli.FetchImage(r.Context(), itemID, imgType, maxWidth)
+		body, ct, statusCode, ferr := ugCli.FetchImage(proxyCtx, rawItemID, imgType, maxWidth)
 		if ferr != nil || statusCode != http.StatusOK {
 			http.NotFound(w, r)
 			return
 		}
-		if ct == "" {
-			ct = "image/jpeg"
+		safeCT, validCT := validateSafeProxyImageContentType(ct)
+		if !validCT {
+			http.Error(w, "upstream non-image response", http.StatusBadGateway)
+			return
 		}
-		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		writeSafeProxyImageHeaders(w, safeCT)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 		return
 	}
 	if ejCli, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {
-		body, ct, statusCode, ferr := ejCli.FetchImage(r.Context(), itemID, imgType, maxWidth)
+		body, ct, statusCode, ferr := ejCli.FetchImageWithTag(proxyCtx, rawItemID, imgType, safeTag, maxWidth)
 		if ferr != nil || statusCode != http.StatusOK {
+			if statusCode == http.StatusBadGateway {
+				http.Error(w, "upstream non-image response", http.StatusBadGateway)
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
-		if ct == "" {
-			ct = "image/jpeg"
+		safeCT, validCT := validateSafeProxyImageContentType(ct)
+		if !validCT {
+			http.Error(w, "upstream non-image response", http.StatusBadGateway)
+			return
 		}
-		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		writeSafeProxyImageHeaders(w, safeCT)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 		return
-	}
-	if len(itemID) > 64 {
-		http.NotFound(w, r)
-		return
-	}
-	for _, ch := range itemID {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
-			http.NotFound(w, r)
-			return
-		}
 	}
 	cfg := cli.Config()
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Host), "/")
@@ -6892,8 +6946,18 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 	} else if len(baseURL) >= len(apiPrefix) && strings.EqualFold(baseURL[len(baseURL)-len(apiPrefix):], apiPrefix) {
 		baseURL = strings.TrimRight(baseURL[:len(baseURL)-len(apiPrefix)], "/")
 	}
-	upstream := baseURL + apiPrefix + "/Items/" + itemID + "/Images/" + imgType + "?maxWidth=" + strconv.Itoa(maxWidth) + "&quality=88"
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream, nil)
+	imgRelPath := "/Items/" + safeItemID + "/Images/" + imgType
+	if imgType == "Backdrop" {
+		imgRelPath += "/0"
+	}
+	q := url.Values{}
+	q.Set("maxWidth", strconv.Itoa(maxWidth))
+	q.Set("quality", "88")
+	if safeTag != "" {
+		q.Set("tag", safeTag)
+	}
+	upstream := baseURL + apiPrefix + imgRelPath + "?" + q.Encode()
+	req, err := http.NewRequestWithContext(proxyCtx, http.MethodGet, upstream, nil)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -6912,12 +6976,12 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "image/jpeg"
+	safeCT, validCT := validateSafeProxyImageContentType(resp.Header.Get("Content-Type"))
+	if !validCT {
+		http.Error(w, "upstream non-image response", http.StatusBadGateway)
+		return
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	writeSafeProxyImageHeaders(w, safeCT)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 8<<20))
 }

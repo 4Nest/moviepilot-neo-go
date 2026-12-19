@@ -15,7 +15,10 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
 
 type libraryRecommendTestEnv struct {
@@ -489,5 +492,424 @@ func TestRecommendLibraryCacheHitAndInvalidation(t *testing.T) {
 	_ = json.Unmarshal(rec3.Body.Bytes(), &items3)
 	if len(items3) != 2 || items3[0].Title != "电影二" {
 		t.Fatalf("after cache invalidation expected 2 items with newest first, got %+v", items3)
+	}
+}
+
+func newLibraryRecommendFullTestEnv(t *testing.T, metaAgg *metadata.Aggregator, msMgr *mediaserver.Manager) (*libraryRecommendTestEnv, []*http.Cookie) {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	boot := &config.BootstrapConfig{
+		ProjectName:                      "MoviePilot",
+		ConfigDir:                        tmp,
+		LogDir:                           filepath.Join(tmp, "logs"),
+		DBType:                           "sqlite",
+		DBSQLitePath:                     filepath.Join(tmp, "library_recommend_full.db"),
+		SecretKey:                        "lib_rec_full_secret_key_001",
+		ResourceSecretKey:                "lib_rec_full_res_secret_001",
+		APIToken:                         "lib_rec_full_api_token_001",
+		Superuser:                        "admin",
+		SuperuserPassword:                "TestPass@2026!",
+		AccessTokenExpireMinutes:         60,
+		ResourceAccessTokenExpireSeconds: 1800,
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: boot.DBSQLitePath, WALEnable: true})
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	cfgMgr := config.NewManager(boot, database)
+	logMgr, err := logging.NewManager(logging.Config{LogDir: boot.LogDir, DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatalf("new log manager: %v", err)
+	}
+	t.Cleanup(func() { _ = logMgr.Close(ctx) })
+
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatalf("ensure default admin: %v", err)
+	}
+
+	srv := NewServer(Dependencies{
+		Config:      cfgMgr,
+		DB:          database,
+		Logs:        logMgr,
+		Auth:        authSvc,
+		Metadata:    metaAgg,
+		MediaServer: msMgr,
+	})
+	handler := srv.Handler()
+
+	form := url.Values{}
+	form.Set("username", "admin")
+	form.Set("password", "TestPass@2026!")
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/login/access-token", strings.NewReader(form.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRW := httptest.NewRecorder()
+	handler.ServeHTTP(loginRW, loginReq)
+	if loginRW.Code != http.StatusOK {
+		t.Fatalf("login failed: code=%d body=%s", loginRW.Code, loginRW.Body.String())
+	}
+	var loginResp struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(loginRW.Body.Bytes(), &loginResp); err != nil || loginResp.AccessToken == "" {
+		t.Fatalf("parse login token failed: %v body=%s", err, loginRW.Body.String())
+	}
+	return &libraryRecommendTestEnv{
+		ctx:     ctx,
+		db:      database,
+		srv:     srv,
+		handler: handler,
+		token:   loginResp.AccessToken,
+	}, loginRW.Result().Cookies()
+}
+
+func TestRecommendLibraryIssue133DefaultEnrichOverviewPriorityAndFallback(t *testing.T) {
+	// 1. 构造脱敏 Mock TMDB 服务
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tv/284580":
+			// 模拟 TMDB 返回英文简介与横版背景图，验证不覆盖库内已有中文简介
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            284580,
+				"name":          "Shadow Girls",
+				"backdrop_path": "/tmdb-shadow-bg.jpg",
+				"poster_path":   "/tmdb-shadow-poster.jpg",
+				"overview":      "English overview from TMDB that must not override local Chinese overview.",
+				"vote_average":  7.9,
+				"external_ids":  map[string]any{},
+			})
+		case "/tv/334103":
+			// 模拟主语言简介为空、translations 中包含 zh-TW 简介，验证补全中文简介
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            334103,
+				"name":          "幽灵邂逅少女",
+				"backdrop_path": "/tmdb-ghost-bg.jpg",
+				"poster_path":   "/tmdb-ghost-poster.jpg",
+				"overview":      "",
+				"vote_average":  8.3,
+				"external_ids":  map[string]any{},
+				"translations": map[string]any{
+					"translations": []map[string]any{
+						{
+							"iso_3166_1": "US",
+							"iso_639_1":  "en",
+							"data":       map[string]any{"overview": "English fallback overview"},
+						},
+						{
+							"iso_3166_1": "TW",
+							"iso_639_1":  "zh",
+							"data":       map[string]any{"overview": "繁中翻译简介：夏日海边的奇幻邂逅。"},
+						},
+					},
+				},
+			})
+		case "/search/tv", "/search/movie", "/search/multi":
+			// 冷门番与存量条目 TMDB 搜索均返回空，触发媒体服务器安全图片代理回落
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tmdbSrv.Close()
+
+	// 2. 构造脱敏 Mock Emby 媒体服务器（使用合成密钥，验证绝不泄露到响应）
+	const secretEmbyKey = "synthetic_emby_secret_key_never_leak"
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	var seenBackdropPath, seenBackdropTag, seenEmbyToken string
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Emby-Token") != secretEmbyKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/emby/Items/emby-niche-1/Images/Backdrop/0" {
+			seenBackdropPath = r.URL.Path
+			seenBackdropTag = r.URL.Query().Get("tag")
+			seenEmbyToken = r.Header.Get("X-Emby-Token")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		if r.URL.Path == "/emby/Items/emby-legacy-2/Images/Backdrop/0" {
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("synthetic-legacy-jpg"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer embySrv.Close()
+
+	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{
+		APIKeyOrToken:   "0123456789abcdef0123456789abcdef",
+		BaseURL:         tmdbSrv.URL,
+		ImageBaseURL:    "https://image.example.com/t/p/w500",
+		BackdropBaseURL: "https://image.example.com/t/p/original",
+		HTTPClient:      tmdbSrv.Client(),
+	})
+	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{TMDB: tmdbCli})
+	defer metaAgg.Close()
+
+	bus := eventbus.New(16)
+	defer bus.Close()
+	msMgr := mediaserver.NewManager(time.Second, bus)
+	defer msMgr.Close(context.Background())
+	if _, err := msMgr.Register(mediaserver.ServerConfig{
+		Name:    "MainEmby",
+		Type:    mediaserver.ServerTypeEmby,
+		Host:    embySrv.URL,
+		APIKey:  secretEmbyKey,
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("register mock emby: %v", err)
+	}
+
+	env, loginCookies := newLibraryRecommendFullTestEnv(t, metaAgg, msMgr)
+
+	if err := env.db.SetConfig(env.ctx, "Directories", []map[string]any{
+		{
+			"name":            "Anime",
+			"storage":         "local",
+			"library_storage": "local",
+			"library_path":    "/media/Anime",
+			"media_type":      "电视剧",
+		},
+	}); err != nil {
+		t.Fatalf("set Directories: %v", err)
+	}
+
+	// 写入 5 类代表性本地库条目
+	if _, err := env.db.Exec(env.ctx, `
+		INSERT INTO mediaserveritem (server, library, item_id, item_type, title, original_title, year, tmdbid, path, note, lst_mod_date)
+		VALUES
+		('MainEmby', 'Anime', 'emby-zh-0', '电视剧', '暗部少女', '', '2026', 284580, '/media/Anime/暗部少女',
+		 '{"overview":"库内已有的中文简介，绝不可被英文覆盖。","vote_average":9.1,"backdrop_image_tags":["localBg0"]}', '2026-12-19 10:05:00'),
+		('MainEmby', 'Anime', 'emby-empty-ov', '电视剧', '幽灵邂逅少女', '', '2026', 334103, '/media/Anime/幽灵邂逅少女',
+		 '{}', '2026-12-19 10:04:00'),
+		('MainEmby', 'Anime', 'emby-niche-1', '电视剧', '冷门独立番剧', 'Niche Indie Anime', '2026', 0, '/media/Anime/冷门独立番剧',
+		 '{"overview":"库内冷门番中文简介","backdrop_image_tags":["bgTag01"],"primary_image_tag":"pTag01"}', '2026-12-19 10:03:00'),
+		('emby', 'Anime', 'emby-legacy-2', '电视剧', '存量老库番剧', 'Legacy Anime', '2024', 0, '/media/Anime/存量老库番剧',
+		 '{}', '2026-12-19 10:02:00'),
+		('MainEmby', 'Anime', 'emby-nobg-3', '电视剧', '仅海报无横图番剧', '', '2025', 0, '/media/Anime/仅海报无横图番剧',
+		 '{"BackdropImageTags":[],"PrimaryImageTag":"pOnlyTag3","Overview":"仅海报条目中文简介"}', '2026-12-19 10:01:00')
+	`); err != nil {
+		t.Fatalf("insert mediaserveritem: %v", err)
+	}
+
+	// 3. 验证默认请求（不带 with_backdrop）与显式带 with_backdrop=1 均补全 backdrop_path 与 overview
+	for _, targetURL := range []string{
+		"/api/v1/recommend/library?path=" + url.QueryEscape("/media/Anime") + "&count=20",
+		"/api/v1/recommend/library?path=" + url.QueryEscape("/media/Anime") + "&count=20&with_backdrop=1",
+	} {
+		rec := env.doGET(targetURL)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", targetURL, rec.Code, rec.Body.String())
+		}
+		rawBody := rec.Body.String()
+		// 严格脱敏断言：绝不泄露 Emby 真实 Host URL 或 API Key
+		for _, secret := range []string{embySrv.URL, secretEmbyKey, "X-Emby-Token", "api_key"} {
+			if strings.Contains(rawBody, secret) {
+				t.Fatalf("响应泄露敏感信息 %q: %s", secret, rawBody)
+			}
+		}
+
+		var items []LibraryRecommendItem
+		if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
+			t.Fatalf("unmarshal %s: %v", targetURL, err)
+		}
+		if len(items) != 5 {
+			t.Fatalf("期望返回 5 条，实际=%d: %+v", len(items), items)
+		}
+		byTitle := make(map[string]LibraryRecommendItem, len(items))
+		for _, it := range items {
+			byTitle[it.Title] = it
+		}
+
+		// 条目 1：库内中文简介与评分受保护不被 TMDB 英文覆盖，同时补全 TMDB 横图
+		zhItem := byTitle["暗部少女"]
+		if zhItem.Overview != "库内已有的中文简介，绝不可被英文覆盖。" {
+			t.Fatalf("库内已有中文简介被覆盖: got=%q", zhItem.Overview)
+		}
+		if zhItem.VoteAverage != 9.1 {
+			t.Fatalf("库内已有评分被覆盖: got=%v", zhItem.VoteAverage)
+		}
+		if zhItem.BackdropPath != "https://image.example.com/t/p/original/tmdb-shadow-bg.jpg" {
+			t.Fatalf("TMDB 横图未补全: got=%q", zhItem.BackdropPath)
+		}
+
+		// 条目 2：库内简介为空时，由 TMDB 补全横图与中文优先翻译简介
+		emptyOv := byTitle["幽灵邂逅少女"]
+		if emptyOv.BackdropPath != "https://image.example.com/t/p/original/tmdb-ghost-bg.jpg" {
+			t.Fatalf("条目 2 横图未补全: got=%q", emptyOv.BackdropPath)
+		}
+		if !strings.Contains(emptyOv.Overview, "繁中翻译简介") {
+			t.Fatalf("条目 2 未按中文优先补全 TMDB 简介: got=%q", emptyOv.Overview)
+		}
+
+		// 条目 3：无 tmdb_id 且 TMDB 搜不到，含 BackdropImageTags 回落到受控代理 URL（带 tag）
+		niche := byTitle["冷门独立番剧"]
+		if !strings.HasPrefix(niche.BackdropPath, "/api/v1/mediaserver/image/emby-niche-1?") ||
+			!strings.Contains(niche.BackdropPath, "type=Backdrop") ||
+			!strings.Contains(niche.BackdropPath, "tag=bgTag01") ||
+			!strings.Contains(niche.BackdropPath, "server=MainEmby") {
+			t.Fatalf("冷门番剧未回落到带 tag 的受控 Backdrop 代理 URL: %q", niche.BackdropPath)
+		}
+		if !strings.HasPrefix(niche.PosterPath, "/api/v1/mediaserver/image/emby-niche-1?") ||
+			!strings.Contains(niche.PosterPath, "type=Primary") ||
+			!strings.Contains(niche.PosterPath, "tag=pTag01") {
+			t.Fatalf("冷门番剧未回落到带 tag 的受控 Primary 代理 URL: %q", niche.PosterPath)
+		}
+		if niche.Overview != "库内冷门番中文简介" {
+			t.Fatalf("冷门番剧未保留库内简介: %q", niche.Overview)
+		}
+
+		// 条目 4：存量旧记录（note={} 且 server='emby' 类型名）无 tag 也可回落到受控 Backdrop 代理
+		legacy := byTitle["存量老库番剧"]
+		if !strings.HasPrefix(legacy.BackdropPath, "/api/v1/mediaserver/image/emby-legacy-2?") ||
+			!strings.Contains(legacy.BackdropPath, "type=Backdrop") ||
+			strings.Contains(legacy.BackdropPath, "tag=") ||
+			!strings.Contains(legacy.BackdropPath, "server=MainEmby") {
+			t.Fatalf("存量老库记录未生成受控无 tag Backdrop 代理 URL: %q", legacy.BackdropPath)
+		}
+		if !strings.HasPrefix(legacy.PosterPath, "/api/v1/mediaserver/image/emby-legacy-2?") ||
+			!strings.Contains(legacy.PosterPath, "type=Primary") {
+			t.Fatalf("存量老库记录未生成受控 Primary 代理 URL: %q", legacy.PosterPath)
+		}
+
+		// 条目 5：note 显式记录 BackdropImageTags: [] 时跳过无效 Backdrop 探测，回落 Primary 代理并保留简介
+		noBg := byTitle["仅海报无横图番剧"]
+		if noBg.BackdropPath != "" {
+			t.Fatalf("显式 BackdropImageTags:[] 不应生成无效 Backdrop URL: %q", noBg.BackdropPath)
+		}
+		if !strings.HasPrefix(noBg.PosterPath, "/api/v1/mediaserver/image/emby-nobg-3?") ||
+			!strings.Contains(noBg.PosterPath, "type=Primary") ||
+			!strings.Contains(noBg.PosterPath, "tag=pOnlyTag3") {
+			t.Fatalf("仅海报条目未回落到受控 Primary 代理 URL: %q", noBg.PosterPath)
+		}
+		if noBg.Overview != "仅海报条目中文简介" {
+			t.Fatalf("兼容驼峰 Overview 解析失败: %q", noBg.Overview)
+		}
+
+		// 4. 模拟浏览器 <img> 仅携带登录下发的 resource Cookie（不带 Bearer Header）请求回落代理 URL
+		imgReq := httptest.NewRequest(http.MethodGet, niche.BackdropPath, nil)
+		for _, ck := range loginCookies {
+			imgReq.AddCookie(ck)
+		}
+		imgRW := httptest.NewRecorder()
+		env.handler.ServeHTTP(imgRW, imgReq)
+		if imgRW.Code != http.StatusOK {
+			t.Fatalf("浏览器 Cookie 访问代理图片失败: code=%d body=%s", imgRW.Code, imgRW.Body.String())
+		}
+		if imgRW.Header().Get("Content-Type") != "image/png" ||
+			imgRW.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("代理图片响应头不安全: ct=%q nosniff=%q", imgRW.Header().Get("Content-Type"), imgRW.Header().Get("X-Content-Type-Options"))
+		}
+		if seenBackdropPath != "/emby/Items/emby-niche-1/Images/Backdrop/0" || seenBackdropTag != "bgTag01" || seenEmbyToken != secretEmbyKey {
+			t.Fatalf("代理上游转发异常: path=%q tag=%q hasToken=%v", seenBackdropPath, seenBackdropTag, seenEmbyToken == secretEmbyKey)
+		}
+	}
+
+	// 5. 显式 with_backdrop=0 禁用补全与回落
+	offRec := env.doGET("/api/v1/recommend/library?path=" + url.QueryEscape("/media/Anime") + "&count=20&with_backdrop=0")
+	if offRec.Code != http.StatusOK {
+		t.Fatalf("with_backdrop=0 status=%d", offRec.Code)
+	}
+	var offItems []LibraryRecommendItem
+	_ = json.Unmarshal(offRec.Body.Bytes(), &offItems)
+	for _, it := range offItems {
+		if it.BackdropPath != "" {
+			t.Fatalf("with_backdrop=0 不应注入 backdrop_path: %+v", it)
+		}
+	}
+}
+
+func TestMediaServerImageProxySecurityHardening(t *testing.T) {
+	const upstreamSecret = "synthetic_proxy_secret_009"
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/emby/Items/ok_item/Images/Backdrop/0":
+			w.Header().Set("Content-Type", "image/webp; charset=binary")
+			w.Header().Set("X-Emby-Internal-Secret", upstreamSecret)
+			_, _ = w.Write([]byte("WEBP_OK"))
+		case "/emby/Items/html_item/Images/Primary":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+		case "/emby/Items/svg_item/Images/Primary":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write([]byte("<svg onload=alert(1)></svg>"))
+		case "/emby/Items/json_item/Images/Primary":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"error":"internal"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer embySrv.Close()
+
+	bus := eventbus.New(16)
+	defer bus.Close()
+	msMgr := mediaserver.NewManager(time.Second, bus)
+	defer msMgr.Close(context.Background())
+	_, _ = msMgr.Register(mediaserver.ServerConfig{
+		Name:    "SafeEmby",
+		Type:    mediaserver.ServerTypeEmby,
+		Host:    embySrv.URL,
+		APIKey:  upstreamSecret,
+		Enabled: true,
+	})
+
+	env, _ := newLibraryRecommendFullTestEnv(t, nil, msMgr)
+
+	// 1. 合法请求：200 + 规范化 image/* + nosniff + 不透传上游敏感头
+	okRec := env.doGET("/api/v1/mediaserver/image/ok_item?server=SafeEmby&type=Backdrop&tag=tag_abc123&maxWidth=1280")
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("合法图片代理期望 200，实际=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+	if okRec.Header().Get("Content-Type") != "image/webp" {
+		t.Fatalf("期望清洗后的 Content-Type=image/webp，实际=%q", okRec.Header().Get("Content-Type"))
+	}
+	if okRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("缺少 X-Content-Type-Options: nosniff")
+	}
+	if okRec.Header().Get("X-Emby-Internal-Secret") != "" {
+		t.Fatalf("不应透传上游自定义/敏感响应头")
+	}
+
+	// 2. 安全拦截矩阵：未知 server、非法 item_id、非法 tag、非法 image_type、非 image/* 上游响应
+	cases := []struct {
+		name     string
+		path     string
+		wantCode int
+	}{
+		{"未知 server 拒绝（防越权/SSRF）", "/api/v1/mediaserver/image/ok_item?server=evil-host&type=Backdrop", http.StatusNotFound},
+		{"URL 形态 server 拒绝（防 SSRF）", "/api/v1/mediaserver/image/ok_item?server=" + url.QueryEscape("http://169.254.169.254") + "&type=Backdrop", http.StatusNotFound},
+		{"路径穿越 item_id（..）", "/api/v1/mediaserver/image/..%2Fsecret?server=SafeEmby&type=Primary", http.StatusBadRequest},
+		{"双点段 item_id", "/api/v1/mediaserver/image/foo..bar?server=SafeEmby&type=Primary", http.StatusBadRequest},
+		{"参数注入 item_id（?）", "/api/v1/mediaserver/image/ok%3Fapi_key=1?server=SafeEmby&type=Primary", http.StatusBadRequest},
+		{"反斜杠 item_id", "/api/v1/mediaserver/image/a%5Cb?server=SafeEmby&type=Primary", http.StatusBadRequest},
+		{"非法 tag 穿越注入", "/api/v1/mediaserver/image/ok_item?server=SafeEmby&type=Backdrop&tag=../evil", http.StatusBadRequest},
+		{"非法 tag 参数注入", "/api/v1/mediaserver/image/ok_item?server=SafeEmby&type=Backdrop&tag=a%26b=1", http.StatusBadRequest},
+		{"非法 image_type 拒绝", "/api/v1/mediaserver/image/ok_item?server=SafeEmby&type=../../etc/passwd", http.StatusBadRequest},
+		{"未知 image_type 拒绝", "/api/v1/mediaserver/image/ok_item?server=SafeEmby&type=Arbitrary", http.StatusBadRequest},
+		{"上游返回 text/html 拒绝", "/api/v1/mediaserver/image/html_item?server=SafeEmby&type=Primary", http.StatusBadGateway},
+		{"上游返回 image/svg+xml 拒绝", "/api/v1/mediaserver/image/svg_item?server=SafeEmby&type=Primary", http.StatusBadGateway},
+		{"上游返回 application/json 拒绝", "/api/v1/mediaserver/image/json_item?server=SafeEmby&type=Primary", http.StatusBadGateway},
+		{"上游 404 透出 404 且脱敏", "/api/v1/mediaserver/image/missing_item?server=SafeEmby&type=Backdrop", http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := env.doGET(tc.path)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: want %d got %d body=%q", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			for _, forbidden := range []string{embySrv.URL, upstreamSecret, "<script>", "<svg"} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("%s: 错误响应泄露敏感或上游内容 %q: %q", tc.name, forbidden, body)
+				}
+			}
+		})
 	}
 }

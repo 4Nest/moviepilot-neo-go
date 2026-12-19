@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -17,14 +18,16 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
 
 const (
-	defaultLibraryRecommendCacheTTL   = 5 * time.Minute
-	maxLibraryRecommendCacheBuckets   = 64
-	defaultLibraryRecommendPageCount  = 20
-	maxLibraryRecommendPageCount      = 50
+	defaultLibraryRecommendCacheTTL    = 5 * time.Minute
+	maxLibraryRecommendCacheBuckets    = 64
+	defaultLibraryRecommendPageCount   = 20
+	maxLibraryRecommendPageCount       = 50
+	maxLibraryRecommendBackdropEnrich  = 20
 )
 
 // LibraryRecommendSource 对外暴露的安全本地媒体库推荐源描述（严禁包含宿主机物理路径）。
@@ -62,6 +65,12 @@ type LibraryRecommendItem struct {
 	LibraryStorage    string           `json:"library_storage,omitempty"`
 	MediaServerItemID string           `json:"mediaserver_item_id,omitempty"`
 	AddedAt           string           `json:"added_at,omitempty"`
+
+	// 仅限服务端内部用于构造受控图片代理回落 URL，严禁序列化输出。
+	mediaServerName           string   `json:"-"`
+	mediaServerBackdropTags   []string `json:"-"`
+	mediaServerHasBackdropKey bool     `json:"-"`
+	mediaServerPrimaryTag     string   `json:"-"`
 }
 
 // configuredLibrarySource 仅在服务端内存使用的白名单目录配置（LibraryPath 绝不对外序列化）。
@@ -420,38 +429,102 @@ func shouldEnrichLibraryBackdrops(raw string) bool {
 }
 
 func (s *Server) enrichLibraryRecommendBackdrops(ctx context.Context, items []LibraryRecommendItem) {
-	if s == nil || s.deps.Metadata == nil || len(items) == 0 {
+	if s == nil || len(items) == 0 {
 		return
 	}
-	targets := make([]metadata.HeroBackdropTarget, len(items))
-	for i, it := range items {
-		targets[i] = metadata.HeroBackdropTarget{
-			Type:          it.Type,
-			Title:         it.Title,
-			OriginalTitle: it.OriginalTitle,
-			Year:          it.Year,
-			TMDBID:        it.TMDBID,
-			BackdropPath:  it.BackdropPath,
-			PosterPath:    it.PosterPath,
-			Overview:      it.Overview,
-			VoteAverage:   it.VoteAverage,
+	if s.deps.Metadata != nil {
+		targets := make([]metadata.HeroBackdropTarget, len(items))
+		for i, it := range items {
+			targets[i] = metadata.HeroBackdropTarget{
+				Type:          it.Type,
+				Title:         it.Title,
+				OriginalTitle: it.OriginalTitle,
+				Year:          it.Year,
+				TMDBID:        it.TMDBID,
+				BackdropPath:  it.BackdropPath,
+				PosterPath:    it.PosterPath,
+				Overview:      it.Overview,
+				VoteAverage:   it.VoteAverage,
+			}
+		}
+		maxEnrich := len(items)
+		if maxEnrich > maxLibraryRecommendBackdropEnrich {
+			maxEnrich = maxLibraryRecommendBackdropEnrich
+		}
+		s.deps.Metadata.EnrichHeroBackdrops(ctx, targets, maxEnrich)
+		for i := range items {
+			if strings.TrimSpace(items[i].BackdropPath) == "" && strings.TrimSpace(targets[i].BackdropPath) != "" {
+				items[i].BackdropPath = targets[i].BackdropPath
+			}
+			if strings.TrimSpace(items[i].PosterPath) == "" && strings.TrimSpace(targets[i].PosterPath) != "" {
+				items[i].PosterPath = targets[i].PosterPath
+			}
+			if strings.TrimSpace(items[i].Overview) == "" && strings.TrimSpace(targets[i].Overview) != "" {
+				items[i].Overview = targets[i].Overview
+			}
+			if items[i].VoteAverage <= 0 && targets[i].VoteAverage > 0 {
+				items[i].VoteAverage = targets[i].VoteAverage
+			}
 		}
 	}
-	s.deps.Metadata.EnrichHeroBackdrops(ctx, targets, 10)
+
+	// TMDB 未命中、无 TMDBID、网络失败或未配置 TMDB Key 时，安全回落至后端受控媒体服务器图片代理端点
 	for i := range items {
-		if strings.TrimSpace(items[i].BackdropPath) == "" && strings.TrimSpace(targets[i].BackdropPath) != "" {
-			items[i].BackdropPath = targets[i].BackdropPath
-		}
-		if strings.TrimSpace(items[i].PosterPath) == "" && strings.TrimSpace(targets[i].PosterPath) != "" {
-			items[i].PosterPath = targets[i].PosterPath
-		}
-		if strings.TrimSpace(items[i].Overview) == "" && strings.TrimSpace(targets[i].Overview) != "" {
-			items[i].Overview = targets[i].Overview
-		}
-		if items[i].VoteAverage <= 0 && targets[i].VoteAverage > 0 {
-			items[i].VoteAverage = targets[i].VoteAverage
+		s.applyMediaServerImageFallback(&items[i])
+	}
+}
+
+func (s *Server) applyMediaServerImageFallback(item *LibraryRecommendItem) {
+	if s == nil || item == nil || s.deps.MediaServer == nil {
+		return
+	}
+	needBackdrop := strings.TrimSpace(item.BackdropPath) == ""
+	needPoster := strings.TrimSpace(item.PosterPath) == ""
+	if !needBackdrop && !needPoster {
+		return
+	}
+	rawItemID := strings.TrimSpace(item.MediaServerItemID)
+	if rawItemID == "" {
+		return
+	}
+	cli := s.resolveMediaServerImageClient(item.mediaServerName)
+	if cli == nil {
+		return
+	}
+	effectiveID := rawItemID
+	if _, isPlex := cli.(*mediaserver.PlexClient); isPlex {
+		effectiveID = mediaserver.PlexRatingKey(rawItemID)
+	}
+	safeID, err := mediaserver.SanitizeItemID(effectiveID)
+	if err != nil {
+		return
+	}
+	serverName := strings.TrimSpace(cli.Config().Name)
+	if serverName == "" {
+		return
+	}
+	if needBackdrop {
+		if len(item.mediaServerBackdropTags) > 0 {
+			item.BackdropPath = buildSafeMediaServerImageProxyURL(safeID, "Backdrop", 1280, serverName, item.mediaServerBackdropTags[0])
+		} else if !item.mediaServerHasBackdropKey {
+			// 存量未重新同步的 mediaserveritem 记录：不带 tag 回落探测 Backdrop/0，若上游返回 404 则由前端自动降级到海报/占位
+			item.BackdropPath = buildSafeMediaServerImageProxyURL(safeID, "Backdrop", 1280, serverName, "")
 		}
 	}
+	if needPoster {
+		item.PosterPath = buildSafeMediaServerImageProxyURL(safeID, "Primary", 500, serverName, item.mediaServerPrimaryTag)
+	}
+}
+
+func buildSafeMediaServerImageProxyURL(safeEscapedItemID, imgType string, maxWidth int, serverName, rawTag string) string {
+	q := url.Values{}
+	q.Set("type", imgType)
+	q.Set("maxWidth", strconv.Itoa(maxWidth))
+	q.Set("server", serverName)
+	if tag, err := mediaserver.SanitizeImageTag(rawTag); err == nil && tag != "" {
+		q.Set("tag", tag)
+	}
+	return "/api/v1/mediaserver/image/" + safeEscapedItemID + "?" + q.Encode()
 }
 
 func normalizeLibraryRecommendOrder(raw string) string {
@@ -583,10 +656,13 @@ func matchLibraryDirectoryByName(allDirs []configuredLibrarySource, rawLibraryNa
 }
 
 type parsedMediaServerNote struct {
-	PosterPath   string
-	BackdropPath string
-	Overview     string
-	VoteAverage  float64
+	PosterPath           string
+	BackdropPath         string
+	Overview             string
+	VoteAverage          float64
+	PrimaryImageTag      string
+	BackdropImageTags    []string
+	HasBackdropImageTags bool
 }
 
 func extractMediaServerNoteMeta(rawNote string) parsedMediaServerNote {
@@ -611,13 +687,17 @@ func extractMediaServerNoteMeta(rawNote string) parsedMediaServerNote {
 			break
 		}
 	}
-	for _, k := range []string{"overview", "description", "summary"} {
+	for _, k := range []string{"overview", "Overview", "description", "summary"} {
 		if v := mapStringField(m, k); v != "" {
 			out.Overview = metadata.SanitizePlainTextOverview(v)
 			break
 		}
 	}
-	if rawVote, ok := m["vote_average"]; ok {
+	for _, k := range []string{"vote_average", "community_rating", "CommunityRating"} {
+		rawVote, ok := m[k]
+		if !ok || rawVote == nil {
+			continue
+		}
 		switch v := rawVote.(type) {
 		case float64:
 			if v > 0 {
@@ -628,6 +708,57 @@ func extractMediaServerNoteMeta(rawNote string) parsedMediaServerNote {
 				out.VoteAverage = fv
 			}
 		}
+		if out.VoteAverage > 0 {
+			break
+		}
+	}
+	for _, k := range []string{"primary_image_tag", "PrimaryImageTag"} {
+		if v := mapStringField(m, k); v != "" {
+			if clean, err := mediaserver.SanitizeImageTag(v); err == nil && clean != "" {
+				out.PrimaryImageTag = clean
+				break
+			}
+		}
+	}
+	if out.PrimaryImageTag == "" {
+		for _, k := range []string{"image_tags", "ImageTags"} {
+			if rawMap, ok := m[k].(map[string]any); ok && rawMap != nil {
+				for _, pk := range []string{"Primary", "primary"} {
+					if v := mapStringField(rawMap, pk); v != "" {
+						if clean, err := mediaserver.SanitizeImageTag(v); err == nil && clean != "" {
+							out.PrimaryImageTag = clean
+							break
+						}
+					}
+				}
+			}
+			if out.PrimaryImageTag != "" {
+				break
+			}
+		}
+	}
+	for _, k := range []string{"backdrop_image_tags", "BackdropImageTags"} {
+		rawTags, exists := m[k]
+		if !exists || rawTags == nil {
+			continue
+		}
+		arr, ok := rawTags.([]any)
+		if !ok {
+			continue
+		}
+		out.HasBackdropImageTags = true
+		tags := make([]string, 0, len(arr))
+		for _, elem := range arr {
+			s, ok := elem.(string)
+			if !ok {
+				continue
+			}
+			if clean, err := mediaserver.SanitizeImageTag(s); err == nil && clean != "" {
+				tags = append(tags, clean)
+			}
+		}
+		out.BackdropImageTags = tags
+		break
 	}
 	return out
 }
@@ -798,24 +929,28 @@ func aggregateLibraryRecommendItems(
 		mt := resolveCandidateMediaType(ms.ItemType, dir.MediaType)
 		noteMeta := extractMediaServerNoteMeta(ms.Note)
 		item := LibraryRecommendItem{
-			Source:            "library",
-			Type:              mt,
-			Title:             ms.Title,
-			OriginalTitle:     ms.OriginalTitle,
-			Year:              ms.Year,
-			TMDBID:            ms.TMDBID,
-			IMDBID:            ms.IMDBID,
-			TVDBID:            ms.TVDBID,
-			PosterPath:        noteMeta.PosterPath,
-			BackdropPath:      noteMeta.BackdropPath,
-			Overview:          noteMeta.Overview,
-			VoteAverage:       noteMeta.VoteAverage,
-			FromLibrary:       true,
-			LibraryID:         dir.ID,
-			LibraryName:       dir.Name,
-			LibraryStorage:    dir.Storage,
-			MediaServerItemID: ms.ItemID,
-			AddedAt:           ms.LstModDate,
+			Source:                    "library",
+			Type:                      mt,
+			Title:                     ms.Title,
+			OriginalTitle:             ms.OriginalTitle,
+			Year:                      ms.Year,
+			TMDBID:                    ms.TMDBID,
+			IMDBID:                    ms.IMDBID,
+			TVDBID:                    ms.TVDBID,
+			PosterPath:                noteMeta.PosterPath,
+			BackdropPath:              noteMeta.BackdropPath,
+			Overview:                  noteMeta.Overview,
+			VoteAverage:               noteMeta.VoteAverage,
+			FromLibrary:               true,
+			LibraryID:                 dir.ID,
+			LibraryName:               dir.Name,
+			LibraryStorage:            dir.Storage,
+			MediaServerItemID:         ms.ItemID,
+			AddedAt:                   ms.LstModDate,
+			mediaServerName:           ms.Server,
+			mediaServerBackdropTags:   noteMeta.BackdropImageTags,
+			mediaServerHasBackdropKey: noteMeta.HasBackdropImageTags,
+			mediaServerPrimaryTag:     noteMeta.PrimaryImageTag,
 		}
 		fillLibraryItemMediaIdentity(&item, "", "")
 		upsertWork(item)
@@ -908,13 +1043,13 @@ func mergeLibraryRecommendItem(dst *LibraryRecommendItem, incoming LibraryRecomm
 	if dst.Category == "" && incoming.Category != "" {
 		dst.Category = incoming.Category
 	}
-	if dst.PosterPath == "" && incoming.PosterPath != "" {
+	if strings.TrimSpace(dst.PosterPath) == "" && strings.TrimSpace(incoming.PosterPath) != "" {
 		dst.PosterPath = incoming.PosterPath
 	}
-	if dst.BackdropPath == "" && incoming.BackdropPath != "" {
+	if strings.TrimSpace(dst.BackdropPath) == "" && strings.TrimSpace(incoming.BackdropPath) != "" {
 		dst.BackdropPath = incoming.BackdropPath
 	}
-	if dst.Overview == "" && incoming.Overview != "" {
+	if strings.TrimSpace(dst.Overview) == "" && strings.TrimSpace(incoming.Overview) != "" {
 		dst.Overview = incoming.Overview
 	}
 	if dst.VoteAverage <= 0 && incoming.VoteAverage > 0 {
@@ -922,5 +1057,20 @@ func mergeLibraryRecommendItem(dst *LibraryRecommendItem, incoming LibraryRecomm
 	}
 	if dst.MediaServerItemID == "" && incoming.MediaServerItemID != "" {
 		dst.MediaServerItemID = incoming.MediaServerItemID
+		if dst.mediaServerName == "" && incoming.mediaServerName != "" {
+			dst.mediaServerName = incoming.mediaServerName
+		}
+	}
+	if dst.mediaServerName == "" && incoming.mediaServerName != "" {
+		dst.mediaServerName = incoming.mediaServerName
+	}
+	if len(dst.mediaServerBackdropTags) == 0 && len(incoming.mediaServerBackdropTags) > 0 {
+		dst.mediaServerBackdropTags = incoming.mediaServerBackdropTags
+		dst.mediaServerHasBackdropKey = true
+	} else if !dst.mediaServerHasBackdropKey && incoming.mediaServerHasBackdropKey {
+		dst.mediaServerHasBackdropKey = true
+	}
+	if dst.mediaServerPrimaryTag == "" && incoming.mediaServerPrimaryTag != "" {
+		dst.mediaServerPrimaryTag = incoming.mediaServerPrimaryTag
 	}
 }
