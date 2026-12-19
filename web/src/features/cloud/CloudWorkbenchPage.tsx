@@ -25,6 +25,7 @@ import {
   Square,
   Trash2,
   Upload,
+  X,
   Zap,
 } from 'lucide-react'
 import {
@@ -366,6 +367,9 @@ export default function CloudWorkbenchPage() {
 
   // 离线与分享表单状态
   const [offlineLinks, setOfflineLinks] = useState('')
+  const [offlineSavePath, setOfflineSavePath] = useState('')
+  const [offlineWpPathId, setOfflineWpPathId] = useState('')
+  const [offlineTargetPickerOpen, setOfflineTargetPickerOpen] = useState(false)
   const [shareUrl, setShareUrl] = useState('')
   const [shareCode, setShareCode] = useState('')
   const [shareNodes, setShareNodes] = useState<ShareTreeNode[]>([])
@@ -1034,13 +1038,23 @@ export default function CloudWorkbenchPage() {
   })
 
   const submitOfflineMut = useMutation({
-    mutationFn: () =>
-      api.post<ApiWriteResult>('cloud/offline/submit', {
+    mutationFn: () => {
+      const payload: Record<string, unknown> = {
         urls: offlineLinks
           .split('\n')
           .map(s => s.trim())
           .filter(Boolean),
-      }),
+      }
+      const trimmedSavePath = offlineSavePath.trim()
+      const trimmedWpPathId = offlineWpPathId.trim()
+      if (trimmedSavePath) {
+        payload.save_path = trimmedSavePath
+        if (trimmedWpPathId) {
+          payload.wp_path_id = trimmedWpPathId
+        }
+      }
+      return api.post<ApiWriteResult>('cloud/offline/submit', payload)
+    },
     onSuccess: res => {
       const errMsg = getApiFailureMessage(res, '提交离线任务失败')
       if (errMsg) {
@@ -2170,7 +2184,7 @@ export default function CloudWorkbenchPage() {
                     提交离线
                   </Button>
                 </header>
-                <div className="p-4 space-y-2">
+                <div className="p-4 space-y-2.5">
                   {!isCloudAuthorized && (
                     <p className="text-xs text-[var(--fg-muted)]">
                       请先完成上方 115 授权登录，再提交离线下载任务。
@@ -2184,6 +2198,65 @@ export default function CloudWorkbenchPage() {
                     placeholder="每行一条 magnet:?xt=... 或 ed2k://... 链接"
                     className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
                   />
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <Label
+                        htmlFor={`${formId}-offline-save-path`}
+                        className="text-[11px] font-medium text-[var(--fg-secondary)]"
+                      >
+                        保存目录（可选）
+                      </Label>
+                      <span className="text-[var(--fg-muted)] truncate">
+                        {offlineSavePath.trim() ? '将离线到指定 115 目录' : '留空沿用默认目录'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <div className="relative flex-1 min-w-0">
+                        <Input
+                          id={`${formId}-offline-save-path`}
+                          value={offlineSavePath}
+                          onChange={e => {
+                            setOfflineSavePath(e.target.value)
+                            setOfflineWpPathId('')
+                          }}
+                          aria-label="离线保存目录（可选）"
+                          placeholder="留空沿用默认目录，例如 /离线下载/剧集"
+                          title={privacyMode ? undefined : offlineSavePath.trim() || undefined}
+                          className={cn(
+                            'font-mono text-xs w-full mp-privacy',
+                            offlineSavePath && 'pr-7',
+                          )}
+                        />
+                        {offlineSavePath && (
+                          <button
+                            type="button"
+                            aria-label="清空自定义保存目录"
+                            title="清空并恢复默认目录"
+                            onClick={() => {
+                              setOfflineSavePath('')
+                              setOfflineWpPathId('')
+                            }}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!isCloudAuthorized}
+                        title={!isCloudAuthorized ? '请先完成 115 授权登录' : '浏览选择 115 保存目录'}
+                        aria-label="选择离线保存目录"
+                        className="shrink-0"
+                        onClick={() => setOfflineTargetPickerOpen(true)}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        选择目录
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               </section>
 
@@ -3760,6 +3833,35 @@ export default function CloudWorkbenchPage() {
         </div>
         )
       })()}
+
+      <StoragePathPickerDialog
+        open={offlineTargetPickerOpen}
+        onOpenChange={setOfflineTargetPickerOpen}
+        storage="u115"
+        initialPath={offlineSavePath.trim() || '/'}
+        storageOptions={[{ value: 'u115', label: '115 网盘' }]}
+        presets={u115DirsQ.data || []}
+        title="选择 115 离线保存目录"
+        description="选择 115 网盘子目录，留空则沿用系统默认离线目录；支持原地新建文件夹。"
+        allowClear
+        disallowRoot
+        onSelect={({ path, fileid }) => {
+          const clean = path.trim()
+          if (!clean) {
+            setOfflineSavePath('')
+            setOfflineWpPathId('')
+            setOfflineTargetPickerOpen(false)
+            return
+          }
+          if (clean === '/') {
+            toast.error('不支持直接离线到 115 根目录，请选择子目录或留空沿用默认目录')
+            return false
+          }
+          setOfflineSavePath(clean)
+          setOfflineWpPathId((fileid || '').trim())
+          setOfflineTargetPickerOpen(false)
+        }}
+      />
 
       <StoragePathPickerDialog
         open={shareTargetPickerOpen}
