@@ -206,8 +206,10 @@ type Manager struct {
 
 	safetySnapshots *transferSafetySnapshotStore
 
-	httpClientOnce    sync.Once
-	defaultHTTPClient *http.Client
+	httpClientMu       sync.Mutex
+	cachedHTTPClient   *http.Client
+	cachedHTTPTrans    *http.Transport
+	cachedHTTPProxyKey string
 }
 
 // NewManager 创建插件宿主，启动宿主侧 /host/v1/* UDS 能力桥，回收上次残留孤儿进程组并清理过期临时文件。
@@ -1070,6 +1072,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	if m.hostSocketPath != "" {
 		_ = os.Remove(m.hostSocketPath)
 	}
+	m.RefreshProxyConfig()
 	return nil
 }
 

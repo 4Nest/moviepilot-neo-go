@@ -1966,19 +1966,89 @@ func validateExternalFetchURL(ctx context.Context, rawURL string) error {
 	return nil
 }
 
-// newSSRFSafeHTTPClient 构造带连接期二次 IP 校验（防 DNS Rebinding）与重定向目标校验的安全 HTTP 客户端。
+// normalizeHostProxyURL 校验并规范化插件宿主网络代理地址。
+// 支持 http://、https://、socks5://、socks5h:// 以及无协议前缀的 host:port（默认补全 http://）。
+func normalizeHostProxyURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	pu, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("解析网络代理地址失败: %w", err)
+	}
+	if strings.TrimSpace(pu.Host) == "" {
+		return nil, errors.New("网络代理地址缺少主机名")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(pu.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+		pu.Scheme = scheme
+	default:
+		return nil, fmt.Errorf("不支持的网络代理协议 %q（仅支持 http/https/socks5/socks5h）", pu.Scheme)
+	}
+	if hp := canonicalHostProxyAddr(pu); hp != "" {
+		pu.Host = hp
+	}
+	return pu, nil
+}
+
+func canonicalHostProxyAddr(u *url.URL) string {
+	if u == nil || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(u.Host); err == nil && host != "" && port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := "80"
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "https":
+		port = "443"
+	case "socks5", "socks5h":
+		port = "1080"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// newSSRFSafeHTTPClient 构造带连接期二次 IP 校验（防 DNS Rebinding）与重定向目标校验的安全 HTTP 客户端（纯直连）。
 func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
+	cli, _ := newSSRFSafeHTTPClientWithProxy(timeout, nil, nil)
+	return cli
+}
+
+// newSSRFSafeHTTPClientWithProxy 构造带 SSRF 护栏且支持受控代理拨号的安全 HTTP 客户端：
+// 1. CheckRedirect 每一跳均执行 validateExternalFetchURL，严格拦截跳转到回环/私网/云元数据目标；
+// 2. 仅当拨号目标精确匹配用户显式配置（或环境变量配置）的代理服务器 host:port 时，放行标准 net.Dialer；
+// 3. 其余一切直连目标（无代理或命中 NO_PROXY）一律走连接期二次 IP 校验 DialContext，严防 DNS Rebinding。
+func newSSRFSafeHTTPClientWithProxy(
+	timeout time.Duration,
+	proxyFn func(*http.Request) (*url.URL, error),
+	allowedProxyAddrs map[string]struct{},
+) (*http.Client, *http.Transport) {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
+		Proxy:                 proxyFn,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if len(allowedProxyAddrs) > 0 {
+				if _, ok := allowedProxyAddrs[strings.ToLower(strings.TrimSpace(addr))]; ok {
+					return dialer.DialContext(ctx, network, addr)
+				}
+			}
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, fmt.Errorf("无效目标地址 %q: %w", addr, err)
@@ -2034,7 +2104,7 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 			}
 			return validateExternalFetchURL(req.Context(), req.URL.String())
 		},
-	}
+	}, transport
 }
 
 const (

@@ -1905,7 +1905,7 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div className="sm:col-span-2">
-                      <Label htmlFor={`${idPrefix}-github-proxy`}>GitHub 加速前缀</Label>
+                      <Label htmlFor={`${idPrefix}-github-proxy`}>GitHub 加速前缀（留空不启用；插件页未单独配置时自动沿用）</Label>
                       <Input
                         id={`${idPrefix}-github-proxy`}
                         value={form.GITHUB_PROXY || ''}

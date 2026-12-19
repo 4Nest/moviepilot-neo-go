@@ -264,6 +264,21 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if rawGHProxy, exists := normalizedEnv["GITHUB_PROXY"]; exists && rawGHProxy != nil {
+		ghProxyStr, ok := rawGHProxy.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "GITHUB_PROXY 必须为字符串类型")
+			return
+		}
+		cleanGHProxy := strings.TrimSpace(ghProxyStr)
+		if cleanGHProxy != "" {
+			if err := validateStaticGitHubProxyPrefix(ctx, cleanGHProxy); err != nil {
+				writeDetailError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		normalizedEnv["GITHUB_PROXY"] = cleanGHProxy
+	}
 	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, normalizedEnv)
 	if len(blocked) > 0 {
 		if s.deps.Logs != nil {
@@ -4016,4 +4031,39 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 	default:
 		writeDetailError(w, http.StatusBadRequest, "不支持的测试目标类型")
 	}
+}
+
+// validateStaticGitHubProxyPrefix 对系统设置 GITHUB_PROXY 执行静态安全校验（零外网 DNS 依赖，防 URL 注入与明显内网 SSRF）。
+func validateStaticGitHubProxyPrefix(ctx context.Context, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("GITHUB_PROXY 必须是有效的 http:// 或 https:// 地址: %q", raw)
+	}
+	if u.User != nil {
+		return errors.New("GITHUB_PROXY 禁止包含用户名或密码凭据")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("GITHUB_PROXY 禁止包含查询参数或锚点片段")
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return errors.New("GITHUB_PROXY 安全策略拦截：禁止配置本机或内网域名")
+	}
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		unmapped := addr.Unmap()
+		if domain.IsBlockedExternalIP(ctx, net.IP(unmapped.AsSlice())) {
+			return fmt.Errorf("GITHUB_PROXY 安全策略拦截：目标地址 %s 属于受限内网/保留网段", unmapped.String())
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if domain.IsBlockedExternalIP(ctx, ip) {
+			return fmt.Errorf("GITHUB_PROXY 安全策略拦截：目标地址 %s 属于受限内网/保留网段", ip.String())
+		}
+		return nil
+	}
+	if domain.IsNonCanonicalNumericIPv4Host(host) {
+		return fmt.Errorf("GITHUB_PROXY 安全策略拦截：禁止非规范数字 IP 主机名 %q", u.Hostname())
+	}
+	return nil
 }
