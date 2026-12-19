@@ -970,7 +970,7 @@ var streamingPlatformMap = map[string]string{
 	"friday": "friDay", "kktv": "KKTV", "hami": "Hami", "ofiii": "ofiii", "litv": "LiTV",
 	"tving": "TVING", "wavve": "Wavve", "coupang": "Coupang",
 	"abema": "Abema", "abematv": "Abema", "baha": "Baha",
-	"b-global": "B-Global", "b-blobal": "B-Global", "bg": "B-Global",
+	"b-global": "B-Global", "b-blobal": "B-Global", "bg": "B-Global", "b-intl": "B-Intl",
 	"cr": "CR", "crunchyroll": "Crunchyroll",
 	"hidive": "HIDIVE", "hidi": "HIDIVE", "adn": "ADN", "at-x": "AT-X",
 	"funi": "FUNi", "funimation": "Funimation", "unxt": "U-NEXT", "u-next": "U-NEXT",

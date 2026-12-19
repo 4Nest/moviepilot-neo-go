@@ -1631,6 +1631,10 @@ func parseDialectBAnimeCfg(tree LexTree, _ string, cfg dialectParseCfg) dialectE
 				roles[i] = rolePromo
 				continue
 			}
+			if isAnimeTechNode(inner) && !isKnownFansubBracketName(inner) {
+				roles[i] = roleTech
+				continue
+			}
 			// 仅当 i==0 或紧邻前一个跳过括号（无正文分隔）时参与组名竞选
 			if i == 0 || strings.TrimSpace(tree.FileStem[tree.Nodes[0].EndByte:node.StartByte]) == "" {
 				if i == 0 && isFirstBracketTitle(tree, inner) {
@@ -1643,7 +1647,7 @@ func parseDialectBAnimeCfg(tree LexTree, _ string, cfg dialectParseCfg) dialectE
 				} else {
 					roles[i] = roleGroup
 					groupClaimed = true
-					if ev.ResourceTeam == "" {
+					if ev.ResourceTeam == "" || isStandalonePlatformTeam(ev.ResourceTeam, ev.ReleaseGroupSource) {
 						ev.ResourceTeam = inner
 						ev.ReleaseGroupSource = inner
 					}
@@ -1928,10 +1932,14 @@ func isFirstBracketTitle(tree LexTree, firstInner string) bool {
 	if isKnownFansubBracketName(firstInner) {
 		return false
 	}
-	// 2. 若首括号后紧跟 SxxEyy / (Year) / 1080p（如 `[Oshi no Ko] S01E01`）
+	// 2. 若首括号后紧跟 SxxEyy / (Year) / 1080p（如 `[Oshi no Ko] S01E01` 或 `[Oshi no Ko] - S01E01`）
 	if len(tree.Nodes) > 0 {
 		after := strings.TrimSpace(tree.FileStem[tree.Nodes[0].EndByte:])
-		if reSxxExxRange.MatchString(after) && (strings.HasPrefix(strings.ToUpper(after), "S") || strings.HasPrefix(after, "- S")) {
+		afterSE := after
+		if strings.HasPrefix(afterSE, "-") {
+			afterSE = strings.TrimSpace(afterSE[1:])
+		}
+		if m, ok := findSxxExxFast(afterSE); ok && m.Start == 0 {
 			return true
 		}
 		// 全括号多段命名如 `[秋叶原冥途战争][Akiba Maid Sensou][2022][WEB-DL][1080][TV Series][第01话][LeagueWEB]`
@@ -2408,8 +2416,8 @@ func isAnimeTechNode(inner string) bool {
 	if isTech {
 		return true
 	}
+	lowTrim := strings.ToLower(strings.TrimSpace(inner))
 	if hasAnyDict {
-		low := strings.ToLower(inner)
 		for _, pref := range []string{
 			"webrip", "web-dl", "bdrip", "bd ", "bdmv", "dvd", "remux", "uhd", "hdr", "dv", "dovi", "dolby", "atmos",
 			"cr ", "baha", "b-global", "dual audio", "multi audio", "batch", "complete", "uncensored", "10bit", "10-bit", "8bit",
@@ -2417,17 +2425,38 @@ func isAnimeTechNode(inner string) bool {
 			"1080", "2160", "720", "4k", "aac", "flac", "ac3", "dts", "opus", "truehd", "ddp", "lpcm",
 			"mp4", "mkv", "chs", "cht", "jpsc", "jptc", "简", "繁", "中字", "内封", "外挂", "粤语", "国语", "abema", "at-x", "tv ",
 		} {
-			if strings.HasPrefix(low, pref) {
+			if strings.HasPrefix(lowTrim, pref) {
 				return true
 			}
 		}
+		// 流媒体平台前缀（严格带单词边界保护，防止误伤以 nf/viu 等开头的普通作品名或制作组名）
+		for _, plat := range []string{"b-intl", "iqiyi", "hidive", "wetv", "dsnp", "viu", "nf", "cr"} {
+			if strings.HasPrefix(lowTrim, plat) {
+				if len(lowTrim) == len(plat) {
+					return true
+				}
+				sep := lowTrim[len(plat)]
+				if sep == ' ' || sep == '.' || sep == '_' || sep == '/' {
+					return true
+				}
+			}
+		}
 	}
-	lowTrim := strings.ToLower(strings.TrimSpace(inner))
 	switch lowTrim {
-	case "dual audio", "dual-audio", "multi audio", "multi-audio", "batch", "complete", "uncensored", "raw", "raws", "fin", "end", "bd", "uhd", "remux":
+	case "dual audio", "dual-audio", "multi audio", "multi-audio", "batch", "complete", "uncensored", "raw", "raws", "fin", "end", "bd", "uhd", "remux",
+		"b-intl", "b-global", "baha", "cr", "viu", "nf", "dsnp", "hidive", "iqiyi", "wetv":
 		return true
 	}
 	return false
+}
+
+// isStandalonePlatformTeam 判断当前提取出的制作组是否仅为孤立流媒体平台标记（不含 `@`/`&` 复合链）。
+func isStandalonePlatformTeam(team, source string) bool {
+	if team == "" || strings.ContainsAny(team, "@&") || strings.ContainsAny(source, "@&") {
+		return false
+	}
+	_, isPlat := streamingPlatformMap[strings.ToLower(strings.TrimSpace(team))]
+	return isPlat
 }
 
 func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *dialectEvidence) {
@@ -5409,7 +5438,7 @@ func isNonTitleMetaBracket(s string) bool {
 		"menu", "ncop", "nced", "pv", "cm", "sp", "special", "specials", "bonus", "extra", "extras",
 		"batch", "unofficial batch", "multi subs", "multi-sub", "multi-subs", "multi audio", "dual audio", "dual-audio",
 		"dual-audio, multi-sub", "english dub", "eng dub", "eng sub", "nf", "cc", "as-dl", "cr", "amzn", "dsnp", "hmax",
-		"atvp", "baha", "b-global", "fixed", "repack", "proper", "jpn", "eng", "uk", "usa", "ger", "fra", "ita":
+		"atvp", "baha", "b-global", "b-intl", "viu", "hidive", "iqiyi", "wetv", "fixed", "repack", "proper", "jpn", "eng", "uk", "usa", "ger", "fra", "ita":
 		return true
 	}
 	return strings.HasPrefix(low, "discx") || strings.HasPrefix(low, "disc ") || strings.HasPrefix(low, "bdx") ||

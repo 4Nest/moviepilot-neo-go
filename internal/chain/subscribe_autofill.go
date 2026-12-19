@@ -203,7 +203,7 @@ var (
 		{re: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])SDR(?:$|[^A-Za-z0-9])`), value: `[\s.]+SDR[\s.]+`},
 	}
 	reHDRVividTitle = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])HDR[\s._-]*Vivid(?:$|[^A-Za-z0-9])`)
-	reBackfillWeb   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(CR|Crunchyroll|NF|Netflix|AMZN|Amazon|DSNP|ATVP|HMAX|MAX|HULU|B-Global|Bilibili|Baha|Bahamut|KKTV|ABEMA|MyVideo|friDay|IQ|iQIYI|YOUKU|MGTV|WeTV|Viu|Disney\+|AppleTV\+)(?:$|[^A-Za-z0-9])`)
+	reBackfillWeb   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(CR|Crunchyroll|NF|Netflix|AMZN|Amazon|DSNP|ATVP|HMAX|MAX|HULU|B-Global|B-Intl|Bilibili|Baha|Bahamut|KKTV|ABEMA|MyVideo|friDay|IQ|iQIYI|YOUKU|MGTV|WeTV|Viu|Disney\+|AppleTV\+)(?:$|[^A-Za-z0-9])`)
 	reControlChars  = regexp.MustCompile(`[\x00-\x1f\x7f]+`)
 	reRegexMeta     = regexp.MustCompile(`([.^$*+?{}\[\]\\|()])`)
 )
