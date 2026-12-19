@@ -1505,11 +1505,12 @@ func extractReleaseGroupDualWithMatcher(text string, matcher *releaseGroupMatche
 		return
 	}
 	// 兜底：匹配 0day 尾部 `-Group`（非技术词、非纯数字、非中文说明标签如 `-多國字幕`）
-	if m := reTailGroup.FindStringSubmatch(text); m != nil {
-		cand := strings.TrimSpace(m[1])
-		if cand != "" && !reAtEncoderTech.MatchString(cand) && !isAllASCIIDigits(cand) && !isNonGroupChineseTail(cand) {
+	if m := reTailGroup.FindStringSubmatchIndex(text); m != nil {
+		cand := strings.TrimSpace(text[m[2]:m[3]])
+		if cand != "" && !isGroupTechOrSeasonToken(cand) && !isAllASCIIDigits(cand) && !isNonGroupChineseTail(cand) {
 			if idx := strings.LastIndex(cand, "@"); idx > 0 && idx+1 < len(cand) {
-				ev.ResourceTeam = cand[idx+1:]
+				cand = matcher.restoreLeadingHyphenAtPrefix(text, m[2], cand)
+				ev.ResourceTeam = cand[strings.LastIndex(cand, "@")+1:]
 				ev.ReleaseGroupSource = cand
 			} else {
 				ev.ResourceTeam = cand

@@ -32,8 +32,8 @@ var (
 	variantCacheMu sync.RWMutex
 	variantCache   = make(map[string]*ContentVariantMatcher)
 
-	// 用于保护 @ 子制作组（Pure@UBWEB / Nest@ADWeb）不误触发变体
-	reAtSubGroup = regexp.MustCompile(`[^\s.\-\[\]()【】（）/\\]+@[^\s.\-\[\]()【】（）/\\]+`)
+	// 用于保护多段 @ 子制作组链（Pure@Group / SubA@SubB@GroupC）不误触发变体，排除 @ 防回溯
+	reAtSubGroup = regexp.MustCompile(`(?:[^\s.\-\[\]()【】（）/\\@]+@)+[^\s.\-\[\]()【】（）/\\@]+`)
 
 	// 英文词根 AC 快速预检（95%+ 普通标题微秒级跳过英文正则）
 	enVariantHintAC = newACAutomaton(buildHintPatterns([]string{
@@ -464,12 +464,10 @@ func (m *ContentVariantMatcher) Match(title string) domain.ContentVariant {
 		return domain.VariantMain
 	}
 
-	// 掩蔽 @ 子制作组（Pure@UBWEB / Nest@ADWeb）防误伤（仅当含 @ 时才执行正则）
+	// 掩蔽 @ 子制作组链（含多段 A@B@C 及已知含连字符前缀如 B-Global@GroupC）防误伤（仅当含 @ 时才执行）
 	masked := cleaned
 	if strings.ContainsRune(cleaned, '@') {
-		masked = reAtSubGroup.ReplaceAllStringFunc(cleaned, func(s string) string {
-			return strings.Repeat(" ", len(s))
-		})
+		masked = maskAtSubGroups(cleaned)
 	}
 
 	// P1a: 用户自定义 ContentVariantRules（含右值 Label 反解析）
@@ -528,6 +526,39 @@ func (m *ContentVariantMatcher) Match(title string) domain.ContentVariant {
 	}
 
 	return domain.VariantMain
+}
+
+// maskAtSubGroups 将标题中的多段 @ 子制作组链（含已知含连字符组/平台名如 B-Global@GroupC）替换为空格，
+// 防止链中任意段泄露给变体检测造成误判，同时避免误遮罩普通分隔符左侧的真实变体词（如 Plus-Enc@Group）。
+func maskAtSubGroups(s string) string {
+	locs := reAtSubGroup.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	buf := []byte(s)
+	matcher := getReleaseGroupMatcher(nil)
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start > 0 && s[start-1] == '-' {
+			if relAt := strings.IndexByte(s[start:end], '@'); relAt > 0 {
+				if expandedStart := matcher.scanAtSegmentLeft(s, start+relAt); expandedStart < start {
+					start = expandedStart
+				}
+			}
+		}
+		if end < len(s) && s[end] == '-' {
+			if relLastAt := strings.LastIndexByte(s[start:end], '@'); relLastAt >= 0 {
+				lastSegStart := start + relLastAt + 1
+				if expandedEnd := matcher.scanAtSegmentRight(s, lastSegStart); expandedEnd > end {
+					end = expandedEnd
+				}
+			}
+		}
+		for i := start; i < end; i++ {
+			buf[i] = ' '
+		}
+	}
+	return string(buf)
 }
 
 func containsFastSEHint(s string) bool {
