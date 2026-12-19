@@ -22,8 +22,15 @@ const (
 	HeaderRole          = "X-MP-Role" // admin | user
 	HeaderIsSuperuser   = "X-MP-Is-Superuser"
 	HeaderTraceID       = "X-MP-Trace-ID"
-	HeaderCallerPlugin  = "X-MP-Caller-Plugin"
-	HeaderCallDepth     = "X-MP-Call-Depth"
+	HeaderCallerPlugin     = "X-MP-Caller-Plugin"
+	HeaderCallDepth        = "X-MP-Call-Depth"
+	HeaderHostRejectReason = "X-MP-Host-Reject-Reason" // 区分宿主 403 拒绝类型：auth（权限/令牌）| policy（SSRF/安全策略）
+)
+
+// 宿主能力桥 403 拒绝原因标准枚举（写入 HeaderHostRejectReason）。
+const (
+	HostRejectReasonAuth   = "auth"
+	HostRejectReasonPolicy = "policy"
 )
 
 // APIResponse 是 MoviePilot 插件动作标准响应信封。
