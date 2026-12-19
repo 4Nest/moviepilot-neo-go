@@ -1018,4 +1018,196 @@ describe('Dashboard 仪表板全量功能、错误处理与无障碍规范', () 
       { keepalive: true },
     )
   })
+
+  it('Issue #119: MediaRecommendHeroWidget 支持我的媒体库空态提示、库内徽标、无海报占位、排序切换与点击分流', async () => {
+    const onChangeSources = vi.fn()
+    const onChangeLibraryOrder = vi.fn()
+    const onShuffleLibrary = vi.fn()
+
+    // 1. 尚未配置媒体库目录时，菜单展示清晰空态提示且不崩溃
+    const rEmpty = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['recommend/tmdb_trending']}
+          librarySources={[]}
+          onChangeSources={onChangeSources}
+          items={[{ title: '在线示例', year: '2026', tmdb_id: 1, backdrop_path: '/demo.jpg' }]}
+        />,
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: /选择推荐数据源/ }))
+    const emptyLibGroup = screen.getByRole('group', { name: '我的媒体库' })
+    expect(emptyLibGroup).toHaveTextContent('暂未配置媒体库目录')
+    rEmpty.unmount()
+
+    // 2. 渲染无海报、无 tmdb_id 的本地库条目 + 有 tmdb_id 的本地库条目
+    const rLib = render(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['library:AnimeLib']}
+          librarySources={[
+            { id: 'lib-anime', name: 'AnimeLib', media_type: '电视剧', storage: 'local' },
+            { id: 'lib-movie', name: 'MovieLib', media_type: '电影', storage: 'local' },
+          ]}
+          libraryOrder="recent"
+          onChangeSources={onChangeSources}
+          onChangeLibraryOrder={onChangeLibraryOrder}
+          onShuffleLibrary={onShuffleLibrary}
+          items={[
+            {
+              title: '无海报本地番',
+              year: '2025',
+              type: '电视剧',
+              tmdb_id: 0,
+              from_library: true,
+              library_name: 'AnimeLib',
+              _sourceId: 'library:AnimeLib',
+              _sourceLabel: '我的媒体库 · AnimeLib',
+              _fallbackSource: 'library',
+            },
+            {
+              title: '有编号本地番',
+              year: '2026',
+              type: '电视剧',
+              tmdb_id: 209867,
+              poster_path: '/frieren.jpg',
+              from_library: true,
+              library_name: 'AnimeLib',
+              _sourceId: 'library:AnimeLib',
+              _sourceLabel: '我的媒体库 · AnimeLib',
+              _fallbackSource: 'library',
+            },
+          ]}
+        />,
+      ),
+    )
+
+    // 展示「库内 · AnimeLib」徽标与无海报干净占位卡（当前帧不渲染破图 img，仅下一帧预热）
+    expect(screen.getByText('库内 · AnimeLib')).toBeInTheDocument()
+    expect(screen.getByTestId('hero-library-placeholder')).toBeInTheDocument()
+    const currentSlideLayer = rLib.container.querySelector('div[aria-hidden="false"]')
+    expect(currentSlideLayer).toBeTruthy()
+    expect(currentSlideLayer?.querySelectorAll('img')).toHaveLength(0)
+
+    // 无 tmdb_id 条目点击安全跳整理历史检索，绝非 tmdb:0 死链
+    const historyLink = screen.getByRole('link', { name: '查看 无海报本地番 入库记录' })
+    expect(historyLink.getAttribute('href')).toBe(`/history?search=${encodeURIComponent('无海报本地番')}`)
+
+    // 切到第 2 帧验证有 tmdb_id 的本地条目跳详情页并带 from_library=1
+    fireEvent.click(screen.getByRole('button', { name: '下一条推荐' }))
+    const detailLink = screen.getByRole('link', { name: '查看 有编号本地番 详情' })
+    expect(detailLink.getAttribute('href')).toContain('/media/tmdb%3A209867?')
+    expect(detailLink.getAttribute('href')).toContain('from_library=1')
+    expect(detailLink.getAttribute('href')).toContain('library=AnimeLib')
+
+    // 点击「随机漫游」触发排序切换回调
+    fireEvent.click(screen.getByRole('button', { name: '随机漫游' }))
+    expect(onChangeLibraryOrder).toHaveBeenCalledWith('random')
+
+    // 已在随机模式下再次点击触发换一批
+    rLib.rerender(
+      wrapQuery(
+        <MediaRecommendHeroWidget
+          loading={false}
+          selectedSourceIds={['library:AnimeLib']}
+          librarySources={[{ id: 'lib-anime', name: 'AnimeLib', media_type: '电视剧', storage: 'local' }]}
+          libraryOrder="random"
+          onChangeSources={onChangeSources}
+          onChangeLibraryOrder={onChangeLibraryOrder}
+          onShuffleLibrary={onShuffleLibrary}
+          items={[
+            {
+              title: '无海报本地番',
+              year: '2025',
+              type: '电视剧',
+              from_library: true,
+              library_name: 'AnimeLib',
+              _sourceId: 'library:AnimeLib',
+              _fallbackSource: 'library',
+            },
+          ]}
+        />,
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: '随机漫游' }))
+    expect(onShuffleLibrary).toHaveBeenCalledTimes(1)
+    rLib.unmount()
+  })
+
+  it('Issue #119: DashboardPage 动态加载本地媒体库源、支持在线+本地混排及切换 random/recent 请求', async () => {
+    useUIStore.getState().setBentoWidgetsVisible(['mediaRecommend'])
+
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, unknown>) => {
+      if (url === 'recommend/library/sources') {
+        return [
+          { id: 'lib-anime', name: 'AnimeLib', media_type: '电视剧', storage: 'local' },
+          { id: 'lib-movie', name: 'MovieLib', media_type: '电影', storage: 'local' },
+        ]
+      }
+      if (url === 'recommend/tmdb_trending') {
+        return [
+          { title: '在线趋势片', year: '2026', type: '电影', tmdb_id: 9001, backdrop_path: '/trend.jpg' },
+        ]
+      }
+      if (url === 'recommend/library') {
+        return [
+          {
+            title: params?.order === 'random' ? '随机命中番剧' : '最近入库番剧',
+            year: '2025',
+            type: '电视剧',
+            tmdb_id: 20555,
+            from_library: true,
+            library_name: 'AnimeLib',
+          },
+        ]
+      }
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'storage/usage/u115') return { configured: false }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByRole('heading', { name: '在线趋势片' })).toBeInTheDocument()
+
+    // 打开菜单切到多源混合，勾选「我的媒体库」中的 AnimeLib
+    fireEvent.click(screen.getByRole('button', { name: /选择推荐数据源/ }))
+    fireEvent.click(screen.getByRole('tab', { name: '多源混合' }))
+    const libGroup = screen.getByRole('group', { name: '我的媒体库' })
+    const animeBtn = Array.from(libGroup.querySelectorAll('button')).find(b => b.textContent?.includes('AnimeLib'))!
+    fireEvent.click(animeBtn)
+
+    // 验证发出 recommend/library 请求（携带 library=lib-anime 与 order=recent）
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith(
+        'recommend/library',
+        expect.objectContaining({ library: 'lib-anime', order: 'recent', count: 20 }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+    })
+
+    // 切换本地库排序为「随机漫游」，验证发出 order=random 请求并持久化 library_order
+    fireEvent.click(screen.getByRole('button', { name: '随机漫游' }))
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith(
+        'recommend/library',
+        expect.objectContaining({ library: 'lib-anime', order: 'random', count: 20 }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+    })
+    await waitFor(
+      () => {
+        expect(postSpy).toHaveBeenCalledWith('user/config/DashboardRecommendSources', {
+          mode: 'multi',
+          sources: ['recommend/tmdb_trending', 'library:AnimeLib'],
+          library_order: 'random',
+        })
+      },
+      { timeout: 1500 },
+    )
+  })
 })

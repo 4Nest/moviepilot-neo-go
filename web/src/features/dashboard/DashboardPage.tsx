@@ -38,6 +38,7 @@ import type {
   CloudGuardStatus,
   DownloaderInfo,
   DownloadingTask,
+  LibraryRecommendSource,
   MediaItem,
   MediaStatistic,
   SiteStatisticItem,
@@ -78,10 +79,16 @@ import {
   RECOMMEND_SOURCE_REMOTE_CONFIG_KEY,
   type DashboardRecommendSlideItem,
   type DashboardRecommendSource,
-  getRecommendSourceById,
+  type LibraryRecommendOrder,
+  buildDynamicLibrarySources,
+  hasLibraryRecommendSource,
+  loadLocalRecommendLibraryOrder,
   loadLocalRecommendSources,
   mergeRecommendSlides,
+  parsePersistedRecommendLibraryOrder,
   parsePersistedRecommendSources,
+  resolveRecommendSourceById,
+  saveLocalRecommendLibraryOrder,
   saveLocalRecommendSources,
 } from './recommendSources'
 
@@ -479,12 +486,20 @@ export default function DashboardPage() {
   const undoTimerRef = useRef<number | null>(null)
 
   const [recommendSources, setRecommendSources] = useState<string[]>(() => loadLocalRecommendSources())
+  const [recommendLibraryOrder, setRecommendLibraryOrder] = useState<LibraryRecommendOrder>(() =>
+    loadLocalRecommendLibraryOrder(),
+  )
+  const [libraryShuffleSeed, setLibraryShuffleSeed] = useState(0)
   const [cachedRecommendItems, setCachedRecommendItems] = useState<DashboardRecommendSlideItem[]>([])
   const recommendSaveTimerRef = useRef<number | null>(null)
   const recommendDirtyRef = useRef(false)
   const recommendVersionRef = useRef(0)
   const recommendRemoteAbortRef = useRef<AbortController | null>(null)
-  const pendingRecommendPayloadRef = useRef<{ mode: 'single' | 'multi'; sources: string[] } | null>(null)
+  const pendingRecommendPayloadRef = useRef<{
+    mode: 'single' | 'multi'
+    sources: string[]
+    library_order?: LibraryRecommendOrder
+  } | null>(null)
 
   const [cpuHistory, setCpuHistory] = useState<number[]>([0, 0])
   const [memHistory, setMemHistory] = useState<number[]>([0, 0])
@@ -601,13 +616,22 @@ export default function DashboardPage() {
           return
         }
         const parsed = parsePersistedRecommendSources(res?.data?.value)
-        if (!parsed) return
-        setRecommendSources(prev => {
-          const same = prev.length === parsed.length && prev.every((id, idx) => id === parsed[idx])
-          if (same) return prev
-          saveLocalRecommendSources(parsed)
-          return parsed
-        })
+        if (parsed) {
+          setRecommendSources(prev => {
+            const same = prev.length === parsed.length && prev.every((id, idx) => id === parsed[idx])
+            if (same) return prev
+            saveLocalRecommendSources(parsed)
+            return parsed
+          })
+        }
+        const parsedOrder = parsePersistedRecommendLibraryOrder(res?.data?.value)
+        if (parsedOrder) {
+          setRecommendLibraryOrder(prev => {
+            if (prev === parsedOrder) return prev
+            saveLocalRecommendLibraryOrder(parsedOrder)
+            return parsedOrder
+          })
+        }
       })
       .catch(() => {
         // 远端无配置或请求已中止时保持本地兜底
@@ -1086,22 +1110,52 @@ export default function DashboardPage() {
     enabled: visibleSet.has('mediaStatistic'),
   })
 
+  const libraryRecommendSourcesQ = useQuery({
+    queryKey: ['dashboard', 'recommend', 'library', 'sources'],
+    queryFn: async () => unwrapArray<LibraryRecommendSource>(await api.get('recommend/library/sources')),
+    enabled: visibleSet.has('mediaRecommend'),
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+
+  const configuredLibrarySources = useMemo(
+    () => libraryRecommendSourcesQ.data || [],
+    [libraryRecommendSourcesQ.data],
+  )
+
+  const dynamicLibrarySources = useMemo(
+    () => buildDynamicLibrarySources(configuredLibrarySources),
+    [configuredLibrarySources],
+  )
+
   const activeRecommendSourceConfigs = useMemo<DashboardRecommendSource[]>(
     () =>
       recommendSources
-        .map(id => getRecommendSourceById(id))
+        .map(id => resolveRecommendSourceById(id, dynamicLibrarySources))
         .filter((s): s is DashboardRecommendSource => Boolean(s)),
-    [recommendSources],
+    [recommendSources, dynamicLibrarySources],
   )
 
   const recommendQueries = useQueries({
-    queries: activeRecommendSourceConfigs.map(src => ({
-      queryKey: ['dashboard', 'recommend', src.id] as const,
-      queryFn: async ({ signal }) => unwrapArray<MediaItem>(await api.get(src.apiPath, src.apiParams, { signal })),
-      enabled: visibleSet.has('mediaRecommend'),
-      staleTime: 5 * 60_000,
-      retry: false,
-    })),
+    queries: activeRecommendSourceConfigs.map(src => {
+      const isLibrary = src.platform === 'library'
+      const params = isLibrary
+        ? {
+            ...(src.apiParams || {}),
+            order: recommendLibraryOrder,
+            count: 20,
+          }
+        : src.apiParams
+      return {
+        queryKey: isLibrary
+          ? (['dashboard', 'recommend', src.id, recommendLibraryOrder, recommendLibraryOrder === 'random' ? libraryShuffleSeed : 0] as const)
+          : (['dashboard', 'recommend', src.id] as const),
+        queryFn: async ({ signal }) => unwrapArray<MediaItem>(await api.get(src.apiPath, params, { signal })),
+        enabled: visibleSet.has('mediaRecommend'),
+        staleTime: isLibrary && recommendLibraryOrder === 'random' ? 0 : 5 * 60_000,
+        retry: false,
+      }
+    }),
   })
 
   const recommendDataSignature = recommendQueries
@@ -1335,17 +1389,18 @@ export default function DashboardPage() {
     [runningJobIds, triggerJobMut],
   )
 
-  const handleChangeRecommendSources = useCallback((nextIds: string[]) => {
-    const normalized = saveLocalRecommendSources(nextIds)
+  const persistRecommendPreference = useCallback((nextSources: string[], nextOrder: LibraryRecommendOrder) => {
     const saveVersion = ++recommendVersionRef.current
     recommendDirtyRef.current = true
     recommendRemoteAbortRef.current?.abort()
     recommendRemoteAbortRef.current = null
-    setRecommendSources(normalized)
 
-    const payload = {
-      mode: (normalized.length > 1 ? 'multi' : 'single') as 'single' | 'multi',
-      sources: normalized,
+    const payload: { mode: 'single' | 'multi'; sources: string[]; library_order?: LibraryRecommendOrder } = {
+      mode: nextSources.length > 1 ? 'multi' : 'single',
+      sources: nextSources,
+    }
+    if (hasLibraryRecommendSource(nextSources) || nextOrder === 'random') {
+      payload.library_order = nextOrder
     }
     pendingRecommendPayloadRef.current = payload
     if (recommendSaveTimerRef.current) window.clearTimeout(recommendSaveTimerRef.current)
@@ -1364,6 +1419,31 @@ export default function DashboardPage() {
           // 远端同步失败时保留本地 localStorage 持久化，静默降级
         })
     }, 350)
+  }, [])
+
+  const handleChangeRecommendSources = useCallback(
+    (nextIds: string[]) => {
+      const normalized = saveLocalRecommendSources(nextIds)
+      setRecommendSources(normalized)
+      persistRecommendPreference(normalized, recommendLibraryOrder)
+    },
+    [persistRecommendPreference, recommendLibraryOrder],
+  )
+
+  const handleChangeRecommendLibraryOrder = useCallback(
+    (nextOrder: LibraryRecommendOrder) => {
+      const normalized = saveLocalRecommendLibraryOrder(nextOrder)
+      setRecommendLibraryOrder(normalized)
+      if (normalized === 'random') {
+        setLibraryShuffleSeed(s => s + 1)
+      }
+      persistRecommendPreference(recommendSources, normalized)
+    },
+    [persistRecommendPreference, recommendSources],
+  )
+
+  const handleShuffleRecommendLibrary = useCallback(() => {
+    setLibraryShuffleSeed(s => s + 1)
   }, [])
 
   const openGlobalShortcut = (modal: ActiveShortcutModal) => {
@@ -1463,8 +1543,12 @@ export default function DashboardPage() {
             hasCustomHeight={hasCustomHeight}
             sourcePath={recommendSources[0]}
             selectedSourceIds={recommendSources}
+            librarySources={configuredLibrarySources}
+            libraryOrder={recommendLibraryOrder}
             onChangeSource={path => handleChangeRecommendSources([path])}
             onChangeSources={handleChangeRecommendSources}
+            onChangeLibraryOrder={handleChangeRecommendLibraryOrder}
+            onShuffleLibrary={handleShuffleRecommendLibrary}
             onRetry={() => {
               for (const q of recommendQueries) {
                 void q.refetch()

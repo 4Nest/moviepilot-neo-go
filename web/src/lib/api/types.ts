@@ -136,6 +136,20 @@ export interface MediaItem {
   episode_groups?: EpisodeGroup[]
   actors?: PersonItem[]
   directors?: PersonItem[]
+  from_library?: boolean
+  library_id?: string
+  library_name?: string
+  library_storage?: string
+  mediaserver_item_id?: string
+  added_at?: string
+}
+
+export interface LibraryRecommendSource {
+  id: string
+  name: string
+  media_type?: string
+  media_category?: string
+  storage?: string
 }
 
 export interface MediaSeason {

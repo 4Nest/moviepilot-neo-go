@@ -3,16 +3,26 @@ import { buildMediaDetailHref } from '@/features/discover/mediaHref'
 import {
   DASHBOARD_RECOMMEND_GROUPS,
   DASHBOARD_RECOMMEND_SOURCES,
+  DEFAULT_LIBRARY_RECOMMEND_ORDER,
   DEFAULT_RECOMMEND_SOURCE_ID,
+  LIBRARY_ALL_SOURCE_ID,
   MAX_RECOMMEND_SOURCES,
   MULTI_SOURCE_MAX_SLIDES,
   RECOMMEND_SOURCE_STORAGE_KEY,
   SINGLE_SOURCE_MAX_SLIDES,
+  buildDashboardRecommendGroups,
+  buildDynamicLibrarySources,
+  buildRecommendSlideHref,
   getRecommendSourceById,
+  isLibraryRecommendSourceId,
+  loadLocalRecommendLibraryOrder,
   loadLocalRecommendSources,
   mergeRecommendSlides,
   normalizeRecommendSourceIds,
+  parsePersistedRecommendLibraryOrder,
   parsePersistedRecommendSources,
+  resolveRecommendSourceById,
+  saveLocalRecommendLibraryOrder,
   saveLocalRecommendSources,
   serializeLocalRecommendSources,
 } from './recommendSources'
@@ -255,5 +265,109 @@ describe('recommendSources 分组目录、持久化兼容与多源去重合并',
 
     expect(slides.map(s => s.title)).toEqual(['电影1396', '绝命毒师', '葬送のフリーレン', '仅海报剧集', '独自番剧'])
     expect(slides.some(s => s.title === '葬送的芙莉莲')).toBe(false)
+  })
+
+  it('Issue #119: 动态生成我的媒体库分组、支持本地+在线混排、保留缺海报本地条目与安全点击分流', () => {
+    const libs = [
+      { id: 'lib-anime1', name: 'AnimeLib', media_type: '电视剧', storage: 'local' },
+      { id: 'lib-movie1', name: 'MovieLib', media_type: '电影', storage: 'local' },
+      { id: 'lib-anime2', name: 'AnimeLib', media_type: '电视剧', storage: 'u115' },
+    ]
+    const dynamicSources = buildDynamicLibrarySources(libs)
+    expect(dynamicSources[0].id).toBe(LIBRARY_ALL_SOURCE_ID)
+    expect(dynamicSources).toHaveLength(4)
+    // 重名目录自动按 ID 与存储消歧
+    expect(dynamicSources[1].shortLabel).toContain('AnimeLib')
+    expect(dynamicSources[1].shortLabel).toContain('本地')
+    expect(dynamicSources[3].shortLabel).toContain('115')
+    expect(dynamicSources[2].id).toBe('library:MovieLib')
+    expect(dynamicSources[2].apiParams).toEqual({ library: 'lib-movie1' })
+
+    const groups = buildDashboardRecommendGroups(libs)
+    expect(groups[0].platform).toBe('library')
+    expect(groups[0].label).toBe('我的媒体库')
+    expect(groups[0].sources).toHaveLength(4)
+    expect(groups.slice(1).map(g => g.platform)).toEqual([
+      'tmdb',
+      'douban',
+      'bangumi',
+      'anilist',
+      'bilibili',
+      'tencentvideo',
+      'mangguo',
+    ])
+
+    // 路径穿越注入 ID 必须拦截，合法 library:* 源在持久化恢复中保留
+    expect(isLibraryRecommendSourceId('library:all')).toBe(true)
+    expect(isLibraryRecommendSourceId('library:MovieLib')).toBe(true)
+    expect(isLibraryRecommendSourceId('library:..%2Fetc%2Fpasswd')).toBe(false)
+    expect(isLibraryRecommendSourceId('library:/srv/media')).toBe(false)
+    expect(normalizeRecommendSourceIds(['library:MovieLib', 'library:../secret', 'recommend/tmdb_trending'])).toEqual([
+      'library:MovieLib',
+      'recommend/tmdb_trending',
+    ])
+    expect(resolveRecommendSourceById('library:MovieLib', dynamicSources)?.apiPath).toBe('recommend/library')
+
+    // 排序偏好解析与持久化闭环
+    expect(parsePersistedRecommendLibraryOrder({ library_order: 'random' })).toBe('random')
+    expect(parsePersistedRecommendLibraryOrder({ library_order: 'recent' })).toBe('recent')
+    expect(parsePersistedRecommendLibraryOrder({ library_order: 'invalid' })).toBe('recent')
+    if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.localStorage?.setItem === 'function') {
+      expect(loadLocalRecommendLibraryOrder()).toBe(DEFAULT_LIBRARY_RECOMMEND_ORDER)
+      saveLocalRecommendLibraryOrder('random')
+      expect(loadLocalRecommendLibraryOrder()).toBe('random')
+    }
+
+    // 本地库与在线源混排：保留无海报本地条目且不打乱本地库后端排序
+    const movieLibSrc = dynamicSources[2]
+    const tmdbSrc = getRecommendSourceById('recommend/tmdb_trending')!
+    const mixed = mergeRecommendSlides([
+      {
+        source: movieLibSrc,
+        items: [
+          {
+            title: '无海报独立电影',
+            year: '2024',
+            type: '电影',
+            tmdb_id: 0,
+            from_library: true,
+            library_name: 'MovieLib',
+          },
+          {
+            title: '有海报本地大片',
+            year: '2025',
+            type: '电影',
+            tmdb_id: 55001,
+            poster_path: '/local-hit.jpg',
+            from_library: true,
+            library_name: 'MovieLib',
+          },
+        ],
+      },
+      {
+        source: tmdbSrc,
+        items: [
+          {
+            title: '在线热门片',
+            year: '2026',
+            type: '电影',
+            tmdb_id: 88001,
+            backdrop_path: '/online-hit.jpg',
+          },
+        ],
+      },
+    ])
+    expect(mixed.map(s => s.title)).toEqual(['无海报独立电影', '在线热门片', '有海报本地大片'])
+
+    // 点击分流：无有效外部 ID（tmdb_id=0）绝不生成死链，安全跳 /history?search=...
+    const noIdHref = buildRecommendSlideHref(mixed[0], 'library', '电影')
+    expect(noIdHref).toBe(`/history?search=${encodeURIComponent('无海报独立电影')}`)
+    expect(noIdHref).not.toContain('tmdb:0')
+
+    // 有有效 tmdb_id 的本地条目跳既有媒体详情页并携带 from_library=1 与 library 参数
+    const withIdHref = buildRecommendSlideHref(mixed[2], 'library', '电影')
+    expect(withIdHref).toContain('/media/tmdb%3A55001?')
+    expect(withIdHref).toContain('from_library=1')
+    expect(withIdHref).toContain('library=MovieLib')
   })
 })

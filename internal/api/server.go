@@ -159,6 +159,10 @@ type Server struct {
 	localStorageAvail     uint64
 	localStorageExpiresAt time.Time
 
+	libRecommendMu    sync.RWMutex
+	libRecommendCache map[string]libraryRecommendCacheEntry
+	libRecommendTTL   time.Duration
+
 	dashStatGroup     singleflight.Group
 	dashStatMu        sync.RWMutex
 	dashStatData      map[string]any

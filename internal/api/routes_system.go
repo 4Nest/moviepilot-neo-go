@@ -565,6 +565,7 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	// 配置写回后按需热更新 Phase 2 NeoLex v2 词表与三层过滤规则组，并同步刷新通知渠道等运行态驱动
 	if strings.EqualFold(key, "Directories") {
 		s.invalidateLocalStorageUsageCache()
+		s.invalidateLibraryRecommendCache()
 	}
 	s.reloadPhase2OnConfigChange(ctx, key)
 	s.invokeOnConfigSaved(ctx, key)
@@ -3119,6 +3120,7 @@ func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.invalidateLocalStorageUsageCache()
+			s.invalidateLibraryRecommendCache()
 			appendKey("Directories")
 		}
 	}
