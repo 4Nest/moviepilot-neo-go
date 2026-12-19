@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,6 +225,7 @@ func TestPostgresDualSchemaIntegration(t *testing.T) {
 		assertDownloadHistoryPG(t, ctx, d)
 		assertSubscribeAndHistoryPG(t, ctx, d, false)
 		assertPluginDataPG(t, ctx, d)
+		assertAtomicUpsertAndConcurrencyPG(t, ctx, d, false)
 		assertExtensionTablesPG(t, ctx, d)
 	})
 
@@ -267,6 +269,7 @@ func TestPostgresDualSchemaIntegration(t *testing.T) {
 		assertDownloadHistoryPG(t, ctx, d)
 		assertSubscribeAndHistoryPG(t, ctx, d, true)
 		assertPluginDataPG(t, ctx, d)
+		assertAtomicUpsertAndConcurrencyPG(t, ctx, d, true)
 		assertExtensionTablesPG(t, ctx, d)
 	})
 }
@@ -310,6 +313,12 @@ func seedLegacyPythonPostgresSchema(t *testing.T, ctx context.Context, isoCfg Co
 		)`,
 		`CREATE TABLE systemconfig (
 			id SERIAL PRIMARY KEY,
+			key VARCHAR,
+			value JSON
+		)`,
+		`CREATE TABLE userconfig (
+			id SERIAL PRIMARY KEY,
+			username VARCHAR,
 			key VARCHAR,
 			value JSON
 		)`,
@@ -573,8 +582,16 @@ func seedLegacyPythonPostgresSchema(t *testing.T, ctx context.Context, isoCfg Co
 
 	seedStmts := []string{
 		`INSERT INTO alembic_version (version_num) VALUES ('legacy_py_2025')`,
+		`INSERT INTO systemconfig (key, value) VALUES ('LegacySeedConfig', '{"enabled":false,"version":1}'::json)`,
 		`INSERT INTO systemconfig (key, value) VALUES ('LegacySeedConfig', '{"enabled":true,"version":2}'::json)`,
+		`INSERT INTO userconfig (username, key, value) VALUES ('legacy_user', 'theme', '{"mode":"light"}'::json)`,
+		`INSERT INTO userconfig (username, key, value) VALUES ('legacy_user', 'theme', '{"mode":"dark"}'::json)`,
+		`INSERT INTO plugindata (plugin_id, key, value) VALUES ('LegacyPlugin', 'cursor', '{"offset":10}'::json)`,
 		`INSERT INTO plugindata (plugin_id, key, value) VALUES ('LegacyPlugin', 'cursor', '{"offset":42}'::json)`,
+		`INSERT INTO sitestatistic (domain, success, fail, seconds, lst_state, lst_mod_date, note)
+		 VALUES
+		   ('Legacy.EXAMPLE.com', 3, 1, 2, 1, '2026-12-17 08:00:00', '{"last_error":"old"}'::json),
+		   ('legacy.example.com', 5, 2, 1, 0, '2026-12-18 09:00:00', NULL)`,
 		`INSERT INTO site (name, domain, url, pri, note, is_active) VALUES ('LegacySite', 'legacy.example.com', 'https://legacy.example.com', 1, '{}'::json, TRUE)`,
 		`INSERT INTO siteuserdata (domain, name, username, userid, bonus, upload, download, seeding_info, message_unread, message_unread_contents, err_msg, updated_day, updated_time)
 		 VALUES ('legacy.example.com', 'LegacySite', 'demo_user', NULL, 128.5, 1024, 512, '{"1":[1,2048]}'::json, 0, '[]'::json, NULL, '2026-12-18', '08:00:00')`,
@@ -1250,6 +1267,98 @@ func assertPluginDataPG(t *testing.T, ctx context.Context, d *DB) {
 	}
 	if _, exists, err := d.GetPluginData(ctx, "SamplePlugin", "other"); err != nil || exists {
 		t.Fatalf("DeletePluginData 清空命名空间后键仍存在: exists=%v err=%v", exists, err)
+	}
+}
+
+func assertAtomicUpsertAndConcurrencyPG(t *testing.T, ctx context.Context, d *DB, legacy bool) {
+	t.Helper()
+
+	if legacy {
+		// 验证旧库重复行已被幂等清理且保留最新值/累计统计
+		var cnt int
+		if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM systemconfig WHERE key = 'LegacySeedConfig'`).Scan(&cnt); err != nil || cnt != 1 {
+			t.Fatalf("Legacy systemconfig 去重异常: cnt=%d err=%v", cnt, err)
+		}
+		if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM userconfig WHERE username = 'legacy_user' AND key = 'theme'`).Scan(&cnt); err != nil || cnt != 1 {
+			t.Fatalf("Legacy userconfig 去重异常: cnt=%d err=%v", cnt, err)
+		}
+		if raw, ok, err := d.GetUserConfig(ctx, "legacy_user", "theme"); err != nil || !ok {
+			t.Fatalf("Legacy userconfig 读取异常: ok=%v err=%v", ok, err)
+		} else if m, _ := raw.(map[string]any); m["mode"] != "dark" {
+			t.Fatalf("Legacy userconfig 未保留最新行: %#v", raw)
+		}
+		if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM plugindata WHERE plugin_id = 'LegacyPlugin' AND key = 'cursor'`).Scan(&cnt); err != nil || cnt != 1 {
+			t.Fatalf("Legacy plugindata 去重异常: cnt=%d err=%v", cnt, err)
+		}
+		var succ, fail int
+		if err := d.QueryRow(ctx, `SELECT COUNT(1), COALESCE(SUM(success),0), COALESCE(SUM(fail),0) FROM sitestatistic WHERE domain = 'legacy.example.com'`).Scan(&cnt, &succ, &fail); err != nil || cnt != 1 || succ != 8 || fail != 3 {
+			t.Fatalf("Legacy sitestatistic 合并去重异常: cnt=%d succ=%d fail=%d err=%v", cnt, succ, fail, err)
+		}
+	}
+
+	const workers = 16
+	runConcurrent := func(name string, fn func(i int) error) {
+		t.Helper()
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				if err := fn(idx); err != nil {
+					errCh <- err
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("%s 并发写入失败: %v", name, err)
+		}
+	}
+
+	runConcurrent("SetUserConfig", func(i int) error {
+		return d.SetUserConfig(ctx, "race_user", "concurrent_key", map[string]any{"worker": i})
+	})
+	runConcurrent("SetPluginData", func(i int) error {
+		return d.SetPluginData(ctx, "RacePlugin", "concurrent_key", map[string]any{"worker": i})
+	})
+	runConcurrent("SetConfig", func(i int) error {
+		return d.SetConfig(ctx, "RaceConcurrentConfig", map[string]any{"worker": i})
+	})
+	runConcurrent("RecordSiteStatistic", func(i int) error {
+		return d.RecordSiteStatistic(ctx, "Race.EXAMPLE.com", i%2 == 0, 2, "race-err")
+	})
+	runConcurrent("BatchRecordSiteStatistics", func(i int) error {
+		return d.BatchRecordSiteStatistics(ctx, []SiteStatisticDelta{{
+			Domain:       "batch-race.example.com",
+			SuccessDelta: 2,
+			FailDelta:    1,
+			LastOK:       i%2 == 0,
+			LastErr:      "batch-err",
+			ElapsedSec:   3,
+		}})
+	})
+
+	var cnt int
+	if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM userconfig WHERE username = 'race_user' AND key = 'concurrent_key'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("userconfig 并发首次写入后应严格 1 行，实际 cnt=%d err=%v", cnt, err)
+	}
+	if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM plugindata WHERE plugin_id = 'RacePlugin' AND key = 'concurrent_key'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("plugindata 并发首次写入后应严格 1 行，实际 cnt=%d err=%v", cnt, err)
+	}
+	if err := d.QueryRow(ctx, `SELECT COUNT(1) FROM systemconfig WHERE key = 'RaceConcurrentConfig'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("systemconfig 并发首次写入后应严格 1 行，实际 cnt=%d err=%v", cnt, err)
+	}
+	var succ, fail int
+	if err := d.QueryRow(ctx, `SELECT COUNT(1), COALESCE(SUM(success),0), COALESCE(SUM(fail),0) FROM sitestatistic WHERE domain = 'race.example.com'`).Scan(&cnt, &succ, &fail); err != nil || cnt != 1 || succ != 8 || fail != 8 {
+		t.Fatalf("RecordSiteStatistic 并发统计异常: cnt=%d succ=%d fail=%d err=%v", cnt, succ, fail, err)
+	}
+	if err := d.QueryRow(ctx, `SELECT COUNT(1), COALESCE(SUM(success),0), COALESCE(SUM(fail),0) FROM sitestatistic WHERE domain = 'batch-race.example.com'`).Scan(&cnt, &succ, &fail); err != nil || cnt != 1 || succ != 32 || fail != 16 {
+		t.Fatalf("BatchRecordSiteStatistics 并发统计异常: cnt=%d succ=%d fail=%d err=%v", cnt, succ, fail, err)
 	}
 }
 
