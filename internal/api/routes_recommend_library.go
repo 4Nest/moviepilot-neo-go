@@ -386,6 +386,9 @@ func (s *Server) handleRecommendLibrary(w http.ResponseWriter, r *http.Request) 
 		if len(shuffled) > count {
 			shuffled = shuffled[:count]
 		}
+		if shouldEnrichLibraryBackdrops(qv.Get("with_backdrop")) {
+			s.enrichLibraryRecommendBackdrops(ctx, shuffled)
+		}
 		writeJSON(w, http.StatusOK, shuffled)
 		return
 	}
@@ -401,7 +404,54 @@ func (s *Server) handleRecommendLibrary(w http.ResponseWriter, r *http.Request) 
 	}
 	out := make([]LibraryRecommendItem, end-start)
 	copy(out, pool[start:end])
+	if shouldEnrichLibraryBackdrops(qv.Get("with_backdrop")) {
+		s.enrichLibraryRecommendBackdrops(ctx, out)
+	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func shouldEnrichLibraryBackdrops(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Server) enrichLibraryRecommendBackdrops(ctx context.Context, items []LibraryRecommendItem) {
+	if s == nil || s.deps.Metadata == nil || len(items) == 0 {
+		return
+	}
+	targets := make([]metadata.HeroBackdropTarget, len(items))
+	for i, it := range items {
+		targets[i] = metadata.HeroBackdropTarget{
+			Type:          it.Type,
+			Title:         it.Title,
+			OriginalTitle: it.OriginalTitle,
+			Year:          it.Year,
+			TMDBID:        it.TMDBID,
+			BackdropPath:  it.BackdropPath,
+			PosterPath:    it.PosterPath,
+			Overview:      it.Overview,
+			VoteAverage:   it.VoteAverage,
+		}
+	}
+	s.deps.Metadata.EnrichHeroBackdrops(ctx, targets, 10)
+	for i := range items {
+		if strings.TrimSpace(items[i].BackdropPath) == "" && strings.TrimSpace(targets[i].BackdropPath) != "" {
+			items[i].BackdropPath = targets[i].BackdropPath
+		}
+		if strings.TrimSpace(items[i].PosterPath) == "" && strings.TrimSpace(targets[i].PosterPath) != "" {
+			items[i].PosterPath = targets[i].PosterPath
+		}
+		if strings.TrimSpace(items[i].Overview) == "" && strings.TrimSpace(targets[i].Overview) != "" {
+			items[i].Overview = targets[i].Overview
+		}
+		if items[i].VoteAverage <= 0 && targets[i].VoteAverage > 0 {
+			items[i].VoteAverage = targets[i].VoteAverage
+		}
+	}
 }
 
 func normalizeLibraryRecommendOrder(raw string) string {

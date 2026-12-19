@@ -1152,8 +1152,12 @@ export default function DashboardPage() {
             ...(src.apiParams || {}),
             order: recommendLibraryOrder,
             count: 20,
+            with_backdrop: 1,
           }
-        : src.apiParams
+        : {
+            ...(src.apiParams || {}),
+            with_backdrop: 1,
+          }
       return {
         queryKey: isLibrary
           ? (['dashboard', 'recommend', src.id, recommendLibraryOrder, recommendLibraryOrder === 'random' ? libraryShuffleSeed : 0] as const)

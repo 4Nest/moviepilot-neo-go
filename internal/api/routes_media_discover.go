@@ -673,7 +673,22 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
+	if isTruthyBackdropQuery(r) {
+		items = s.deps.Metadata.EnrichDiscoverBackdrops(r.Context(), items, 8)
+	}
 	writeJSON(w, http.StatusOK, items)
+}
+
+func isTruthyBackdropQuery(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("with_backdrop"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
@@ -692,6 +707,9 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
+	}
+	if isTruthyBackdropQuery(r) {
+		items = s.deps.Metadata.EnrichDiscoverBackdrops(r.Context(), items, 8)
 	}
 	writeJSON(w, http.StatusOK, items)
 }
@@ -768,6 +786,9 @@ func (s *Server) writeAniListSeasonChart(w http.ResponseWriter, r *http.Request,
 	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
+	}
+	if isTruthyBackdropQuery(r) {
+		items = s.deps.Metadata.EnrichDiscoverBackdrops(r.Context(), items, 8)
 	}
 	writeJSON(w, http.StatusOK, items)
 }

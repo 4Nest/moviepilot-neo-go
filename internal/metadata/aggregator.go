@@ -45,9 +45,11 @@ type Aggregator struct {
 	recogCache    *recognizeCache
 	detailCache   *ttlLRUCache[*ScrapeResult]
 	discoverCache *ttlLRUCache[[]DiscoverItem]
+	backdropCache *ttlLRUCache[heroBackdropCacheEntry]
 	discoverGen   atomic.Uint64
 	scrapeSF      *singleflightGroup[*ScrapeResult]
 	discoverSF    *singleflightGroup[[]DiscoverItem]
+	backdropSF    *singleflightGroup[heroBackdropCacheEntry]
 	logger        *slog.Logger
 	infoLogMu     sync.Mutex
 	infoLogRecent map[string]time.Time
@@ -71,8 +73,10 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		recogCache:    newRecognizeCache(),
 		detailCache:   newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
 		discoverCache: newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
+		backdropCache: newTTLLRUCache[heroBackdropCacheEntry](heroBackdropCacheMax),
 		scrapeSF:      newSingleflightGroup[*ScrapeResult](),
 		discoverSF:    newSingleflightGroup[[]DiscoverItem](),
+		backdropSF:    newSingleflightGroup[heroBackdropCacheEntry](),
 		logger:        cfg.Logger,
 		infoLogRecent: make(map[string]time.Time),
 		infoLogWindow: scrapeInfoLogThrottleWindow,
@@ -932,6 +936,9 @@ func (a *Aggregator) ClearDiscoverCache() {
 	a.discoverGen.Add(1)
 	if a.discoverCache != nil {
 		a.discoverCache.clear()
+	}
+	if a.backdropCache != nil {
+		a.backdropCache.clear()
 	}
 }
 
