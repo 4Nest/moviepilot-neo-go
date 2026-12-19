@@ -1,6 +1,8 @@
-import type { MediaItem } from '@/lib/api/types'
+import type { LibraryRecommendSource, MediaItem } from '@/lib/api/types'
+import { buildMediaDetailHref, resolveMediaExternalIds } from '@/features/discover/mediaHref'
 
 export type RecommendPlatformKey =
+  | 'library'
   | 'tmdb'
   | 'douban'
   | 'bangumi'
@@ -8,6 +10,12 @@ export type RecommendPlatformKey =
   | 'bilibili'
   | 'tencentvideo'
   | 'mangguo'
+
+export type LibraryRecommendOrder = 'recent' | 'random'
+
+export const DEFAULT_LIBRARY_RECOMMEND_ORDER: LibraryRecommendOrder = 'recent'
+export const LIBRARY_ALL_SOURCE_ID = 'library:all'
+export const RECOMMEND_LIBRARY_ORDER_STORAGE_KEY = 'mp-neo-dashboard-recommend-library-order'
 
 export interface DashboardRecommendSource {
   /** 稳定唯一标识（用于持久化与 QueryKey；历史 5 项严格保持原路径不变以兼容老缓存） */
@@ -354,7 +362,7 @@ const RECOMMEND_SOURCE_BY_ID = new Map<string, DashboardRecommendSource>(
 )
 
 export const DASHBOARD_RECOMMEND_GROUPS: readonly DashboardRecommendPlatformGroup[] = (() => {
-  const order: RecommendPlatformKey[] = [
+  const order: Exclude<RecommendPlatformKey, 'library'>[] = [
     'tmdb',
     'douban',
     'bangumi',
@@ -363,7 +371,7 @@ export const DASHBOARD_RECOMMEND_GROUPS: readonly DashboardRecommendPlatformGrou
     'tencentvideo',
     'mangguo',
   ]
-  const labelMap: Record<RecommendPlatformKey, string> = {
+  const labelMap: Record<Exclude<RecommendPlatformKey, 'library'>, string> = {
     tmdb: 'TheMovieDb',
     douban: '豆瓣',
     bangumi: 'Bangumi',
@@ -379,12 +387,166 @@ export const DASHBOARD_RECOMMEND_GROUPS: readonly DashboardRecommendPlatformGrou
   }))
 })()
 
+function normalizeLibraryFallbackType(raw?: string): '电影' | '电视剧' | undefined {
+  const s = (raw || '').trim().toLowerCase()
+  if (s === '电影' || s === 'movie' || s === 'movies' || s === 'film') return '电影'
+  if (s === '电视剧' || s === '剧集' || s === 'tv' || s === 'series' || s === 'anime' || s === '动漫') return '电视剧'
+  return undefined
+}
+
+function formatLibraryStorageShort(storage?: string): string {
+  const s = (storage || '').trim().toLowerCase()
+  if (s === 'u115' || s === '115') return '115'
+  if (s === 'u139' || s === '139' || s === '139yun' || s === 'cloud139') return '移动云盘'
+  if (!s || s === 'local' || s === '本地') return '本地'
+  return storage?.trim() || ''
+}
+
+/** 校验是否为合法的动态本地媒体库推荐源 ID（严禁路径穿越或分隔符注入） */
+export function isLibraryRecommendSourceId(id: string): boolean {
+  const trimmed = id.trim()
+  if (trimmed === LIBRARY_ALL_SOURCE_ID) return true
+  if (!trimmed.startsWith('library:')) return false
+  const body = trimmed.slice('library:'.length)
+  if (!body) return false
+  const rawToken = body.startsWith('id:') ? body.slice('id:'.length) : body
+  if (!rawToken) return false
+  try {
+    const decoded = decodeURIComponent(rawToken).trim()
+    if (!decoded) return false
+    if (decoded.includes('..') || /[/\\\0]/.test(decoded)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function hasLibraryRecommendSource(ids: readonly string[]): boolean {
+  return ids.some(id => isLibraryRecommendSourceId(id))
+}
+
+/** 根据后端返回的白名单媒体库目录动态构建「我的媒体库」推荐源列表 */
+export function buildDynamicLibrarySources(libraries: readonly LibraryRecommendSource[]): DashboardRecommendSource[] {
+  const validLibs = libraries.filter(lib => Boolean(lib && lib.name?.trim()))
+  if (validLibs.length === 0) return []
+
+  const nameCounts = new Map<string, number>()
+  for (const lib of validLibs) {
+    const key = lib.name.trim().toLowerCase()
+    nameCounts.set(key, (nameCounts.get(key) || 0) + 1)
+  }
+
+  const sources: DashboardRecommendSource[] = [
+    {
+      id: LIBRARY_ALL_SOURCE_ID,
+      platform: 'library',
+      platformLabel: '我的媒体库',
+      shortLabel: '全部媒体库',
+      label: '全部本地媒体库',
+      apiPath: 'recommend/library',
+      fallbackSource: 'library',
+    },
+  ]
+
+  const usedIds = new Set<string>([LIBRARY_ALL_SOURCE_ID])
+  for (const lib of validLibs) {
+    const cleanName = lib.name.trim()
+    const cleanId = (lib.id || '').trim()
+    const isDuplicateName = (nameCounts.get(cleanName.toLowerCase()) || 0) > 1
+    let sourceId =
+      isDuplicateName && cleanId
+        ? `library:id:${encodeURIComponent(cleanId)}`
+        : `library:${encodeURIComponent(cleanName)}`
+    if (usedIds.has(sourceId) && cleanId) {
+      sourceId = `library:id:${encodeURIComponent(cleanId)}`
+    }
+    if (usedIds.has(sourceId)) continue
+    usedIds.add(sourceId)
+
+    const storageTag = isDuplicateName ? formatLibraryStorageShort(lib.storage) : ''
+    const displayName = storageTag ? `${cleanName} (${storageTag})` : cleanName
+    const queryTarget = cleanId || cleanName
+
+    sources.push({
+      id: sourceId,
+      platform: 'library',
+      platformLabel: '我的媒体库',
+      shortLabel: displayName,
+      label: `我的媒体库 · ${displayName}`,
+      apiPath: 'recommend/library',
+      apiParams: { library: queryTarget },
+      fallbackSource: 'library',
+      fallbackType: normalizeLibraryFallbackType(lib.media_type),
+    })
+  }
+
+  return sources
+}
+
+/** 构建完整仪表板推荐源分组：「我的媒体库」动态分组 + 7 大在线平台静态分组 */
+export function buildDashboardRecommendGroups(
+  libraries: readonly LibraryRecommendSource[],
+): DashboardRecommendPlatformGroup[] {
+  return [
+    {
+      platform: 'library',
+      label: '我的媒体库',
+      sources: buildDynamicLibrarySources(libraries),
+    },
+    ...DASHBOARD_RECOMMEND_GROUPS,
+  ]
+}
+
 export function getRecommendSourceById(id: string): DashboardRecommendSource | undefined {
   return RECOMMEND_SOURCE_BY_ID.get(id)
 }
 
-/** 规范化源 ID 列表：仅保留已注册源、去重并裁剪至上限，至少返回默认源 */
-export function normalizeRecommendSourceIds(ids: unknown): string[] {
+/** 解析静态或动态本地库推荐源；在 library/sources 尚未返回前也能对已持久化的 library:* 平滑兜底 */
+export function resolveRecommendSourceById(
+  id: string,
+  dynamicSources?: readonly DashboardRecommendSource[],
+): DashboardRecommendSource | undefined {
+  const staticHit = RECOMMEND_SOURCE_BY_ID.get(id)
+  if (staticHit) return staticHit
+  if (dynamicSources && dynamicSources.length > 0) {
+    const dynHit = dynamicSources.find(s => s.id === id)
+    if (dynHit) return dynHit
+  }
+  const trimmed = id.trim()
+  if (!isLibraryRecommendSourceId(trimmed)) return undefined
+  if (trimmed === LIBRARY_ALL_SOURCE_ID) {
+    return {
+      id: LIBRARY_ALL_SOURCE_ID,
+      platform: 'library',
+      platformLabel: '我的媒体库',
+      shortLabel: '全部媒体库',
+      label: '全部本地媒体库',
+      apiPath: 'recommend/library',
+      fallbackSource: 'library',
+    }
+  }
+  const body = trimmed.slice('library:'.length)
+  const isById = body.startsWith('id:')
+  const decoded = decodeURIComponent(isById ? body.slice('id:'.length) : body).trim()
+  const displayName = isById ? '指定媒体库' : decoded
+  return {
+    id: trimmed,
+    platform: 'library',
+    platformLabel: '我的媒体库',
+    shortLabel: displayName,
+    label: `我的媒体库 · ${displayName}`,
+    apiPath: 'recommend/library',
+    apiParams: { library: decoded },
+    fallbackSource: 'library',
+  }
+}
+
+function isKnownOrLibrarySourceId(id: string, extraValidIds?: ReadonlySet<string>): boolean {
+  return RECOMMEND_SOURCE_BY_ID.has(id) || isLibraryRecommendSourceId(id) || Boolean(extraValidIds?.has(id))
+}
+
+/** 规范化源 ID 列表：保留已注册在线源与合法本地库源、去重并裁剪至上限，至少返回默认源 */
+export function normalizeRecommendSourceIds(ids: unknown, extraValidIds?: ReadonlySet<string>): string[] {
   const rawList: string[] = Array.isArray(ids)
     ? ids.filter((v): v is string => typeof v === 'string')
     : typeof ids === 'string'
@@ -395,7 +557,7 @@ export function normalizeRecommendSourceIds(ids: unknown): string[] {
   const out: string[] = []
   for (const raw of rawList) {
     const trimmed = raw.trim()
-    if (!trimmed || seen.has(trimmed) || !RECOMMEND_SOURCE_BY_ID.has(trimmed)) continue
+    if (!trimmed || seen.has(trimmed) || !isKnownOrLibrarySourceId(trimmed, extraValidIds)) continue
     seen.add(trimmed)
     out.push(trimmed)
     if (out.length >= MAX_RECOMMEND_SOURCES) break
@@ -403,15 +565,15 @@ export function normalizeRecommendSourceIds(ids: unknown): string[] {
   return out.length > 0 ? out : [DEFAULT_RECOMMEND_SOURCE_ID]
 }
 
-/** 解析来自 localStorage 或远端 user/config 的持久化数据（平滑兼容旧版纯字符串格式） */
+/** 解析来自 localStorage 或远端 user/config 的持久化数据（平滑兼容旧版纯字符串格式与新版 library:* 源） */
 export function parsePersistedRecommendSources(raw: unknown): string[] | null {
   if (raw === null || raw === undefined) return null
 
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (!trimmed) return null
-    // 兼容旧版直接存储单个路径字符串，如 "recommend/tmdb_movies"
-    if (RECOMMEND_SOURCE_BY_ID.has(trimmed)) {
+    // 兼容旧版直接存储单个路径字符串，如 "recommend/tmdb_movies" 或 "library:all"
+    if (isKnownOrLibrarySourceId(trimmed)) {
       return [trimmed]
     }
     try {
@@ -423,7 +585,7 @@ export function parsePersistedRecommendSources(raw: unknown): string[] | null {
   }
 
   if (Array.isArray(raw)) {
-    const filtered = raw.filter((v): v is string => typeof v === 'string' && RECOMMEND_SOURCE_BY_ID.has(v.trim()))
+    const filtered = raw.filter((v): v is string => typeof v === 'string' && isKnownOrLibrarySourceId(v.trim()))
     if (filtered.length === 0) return null
     return normalizeRecommendSourceIds(filtered)
   }
@@ -439,6 +601,60 @@ export function parsePersistedRecommendSources(raw: unknown): string[] | null {
   }
 
   return null
+}
+
+export function normalizeRecommendLibraryOrder(raw: unknown): LibraryRecommendOrder {
+  if (typeof raw === 'string' && raw.trim().toLowerCase() === 'random') {
+    return 'random'
+  }
+  return DEFAULT_LIBRARY_RECOMMEND_ORDER
+}
+
+export function parsePersistedRecommendLibraryOrder(raw: unknown): LibraryRecommendOrder | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    const low = trimmed.toLowerCase()
+    if (low === 'random') return 'random'
+    if (low === 'recent' || low === 'added') return 'recent'
+    try {
+      return parsePersistedRecommendLibraryOrder(JSON.parse(trimmed))
+    } catch {
+      return null
+    }
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    if (typeof obj.library_order === 'string') {
+      return normalizeRecommendLibraryOrder(obj.library_order)
+    }
+  }
+  return null
+}
+
+export function loadLocalRecommendLibraryOrder(): LibraryRecommendOrder {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') {
+      return DEFAULT_LIBRARY_RECOMMEND_ORDER
+    }
+    const raw = window.localStorage.getItem(RECOMMEND_LIBRARY_ORDER_STORAGE_KEY)
+    return parsePersistedRecommendLibraryOrder(raw) || DEFAULT_LIBRARY_RECOMMEND_ORDER
+  } catch {
+    return DEFAULT_LIBRARY_RECOMMEND_ORDER
+  }
+}
+
+export function saveLocalRecommendLibraryOrder(order: LibraryRecommendOrder): LibraryRecommendOrder {
+  const normalized = normalizeRecommendLibraryOrder(order)
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(RECOMMEND_LIBRARY_ORDER_STORAGE_KEY, normalized)
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return normalized
 }
 
 /** 序列化本地持久化值：单源直接存字符串（100% 向后兼容旧版），多源存结构化 JSON */
@@ -533,20 +749,60 @@ function hasNonEmptyMediaPath(p?: string): boolean {
   return typeof p === 'string' && p.trim().length > 0
 }
 
-function isValidSlideCandidate(item: MediaItem): boolean {
-  return Boolean(
-    item &&
-      item.title &&
-      item.title.trim() &&
-      (hasNonEmptyMediaPath(item.backdrop_path) || hasNonEmptyMediaPath(item.poster_path)),
-  )
+function isValidSlideCandidate(item: MediaItem, source?: DashboardRecommendSource): boolean {
+  if (!item || !item.title || !item.title.trim()) return false
+  if (item.from_library || source?.platform === 'library') {
+    // 本地媒体库条目缺海报不丢弃，前端用合规占位卡片呈现
+    return true
+  }
+  return hasNonEmptyMediaPath(item.backdrop_path) || hasNonEmptyMediaPath(item.poster_path)
 }
 
-function orderBucketByVisualPriority(items: MediaItem[]): MediaItem[] {
-  const valid = items.filter(isValidSlideCandidate)
+function orderBucketByVisualPriority(items: MediaItem[], source?: DashboardRecommendSource): MediaItem[] {
+  const valid = items.filter(it => isValidSlideCandidate(it, source))
+  // 本地媒体库严格尊重后端「最近入库 / 随机漫游」顺序，不因有无横图二次重排
+  if (source?.platform === 'library') {
+    return valid
+  }
   const withBackdrop = valid.filter(it => hasNonEmptyMediaPath(it.backdrop_path))
   const posterOnly = valid.filter(it => !hasNonEmptyMediaPath(it.backdrop_path))
   return [...withBackdrop, ...posterOnly]
+}
+
+/** 判断条目是否具备可跳往既有媒体详情页的有效外部媒体 ID（避免 tmdb_id=0 死链） */
+export function hasValidExternalMediaId(item: MediaItem): boolean {
+  const ids = resolveMediaExternalIds(item)
+  if (ids.tmdb_id && ids.tmdb_id > 0) return true
+  if (ids.douban_id) return true
+  if (ids.bangumi_id) return true
+  if (item.anilist_id && item.anilist_id > 0) return true
+  return false
+}
+
+/** 构造推荐媒体轮播条目的安全跳转链接：本地库有外部 ID 跳媒体详情（附库来源），无外部 ID 跳整理历史检索（零死链） */
+export function buildRecommendSlideHref(
+  item: DashboardRecommendSlideItem,
+  fallbackSource: RecommendPlatformKey = 'tmdb',
+  fallbackType?: '电影' | '电视剧',
+): string {
+  const isLibraryItem = Boolean(item.from_library || item._fallbackSource === 'library' || fallbackSource === 'library')
+  if (isLibraryItem) {
+    if (hasValidExternalMediaId(item)) {
+      const baseHref = buildMediaDetailHref(item, 'tmdb', fallbackType)
+      const sep = baseHref.includes('?') ? '&' : '?'
+      const extra = new URLSearchParams({ from_library: '1' })
+      if (item.library_name?.trim()) {
+        extra.set('library', item.library_name.trim())
+      }
+      return `${baseHref}${sep}${extra.toString()}`
+    }
+    const cleanTitle = (item.title || '').trim()
+    if (cleanTitle) {
+      return `/history?search=${encodeURIComponent(cleanTitle)}`
+    }
+    return '/history'
+  }
+  return buildMediaDetailHref(item, fallbackSource, fallbackType)
 }
 
 export interface RecommendSourceBucket {
@@ -572,7 +828,7 @@ export function mergeRecommendSlides(
 
   const prepared = buckets.map(b => ({
     source: b.source,
-    queue: orderBucketByVisualPriority(b.items),
+    queue: orderBucketByVisualPriority(b.items, b.source),
     cursor: 0,
   }))
 

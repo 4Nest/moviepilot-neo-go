@@ -27,6 +27,8 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 
 	// /api/v1/discover/* & /api/v1/recommend/*
 	s.mux.HandleFunc("GET /api/v1/discover/{source}", s.RequireUser(s.handleDiscover))
+	s.mux.HandleFunc("GET /api/v1/recommend/library/sources", s.RequireUser(s.handleRecommendLibrarySources))
+	s.mux.HandleFunc("GET /api/v1/recommend/library", s.RequireUser(s.handleRecommendLibrary))
 	s.mux.HandleFunc("GET /api/v1/recommend/{source}", s.RequireUser(s.handleRecommend))
 
 	// /api/v1/tmdb/*, /douban/*, /bangumi/*, /anilist/*
@@ -476,6 +478,10 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRecommend(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(strings.TrimSpace(r.PathValue("source")), "library") {
+		s.handleRecommendLibrary(w, r)
+		return
+	}
 	s.handleCatalogQuery(w, r, true)
 }
 
