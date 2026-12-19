@@ -872,11 +872,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		transferLog := logMgr.Logger(domain.ScopeTransfer)
 		cloudClient.SetOnTransferGuardRecovered(func(reason string) {
 			if transferLog != nil {
-				transferLog.Info("115 风控冷却已结束，自动触发下载文件整理以重整受阻任务",
-					"reason", reason, "job_id", scheduler.JobTransfer)
+				transferLog.Info("115 风控冷却已结束，自动触发下载文件整理与离线巡检以重整受阻任务",
+					"reason", reason, "job_id", scheduler.JobTransfer, "offline_job_id", scheduler.JobCloud115OfflineSync)
 			}
 			// 交由调度器 TriggerAsync 纳入 baseCtx 与 inFlightWG，保证停机 Step 2 确定性排空且自动防重入合并
 			_ = sched.TriggerAsync(scheduler.JobTransfer)
+			_ = sched.TriggerAsync(scheduler.JobCloud115OfflineSync)
 		})
 	}
 
@@ -1784,6 +1785,16 @@ func registerBuiltinSchedulerJobs(
 		},
 		scheduler.JobDirectoryMonitor: func(ctx context.Context, report scheduler.ProgressReporter) error {
 			return runDirectoryMonitorJob(ctx, tfDeps, report)
+		},
+		scheduler.JobCloud115OfflineSync: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			return runCloud115OfflineSyncJob(ctx, offlineSyncJobDeps{
+				Transfer: tfDeps,
+				Cloud115: cloudClient,
+				StagingPrefixes: func() []string {
+					return api.LoadStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).StagingPrefixes
+				},
+				Logger: cloudLog,
+			}, report)
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
 			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)

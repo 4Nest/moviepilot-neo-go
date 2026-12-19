@@ -707,22 +707,28 @@ export default function CloudWorkbenchPage() {
     refetchInterval: 10000,
   })
 
+  const parseOfflineTasksPayload = (res: any): OfflineTaskTrack[] => {
+    const list = Array.isArray(res)
+      ? res
+      : Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.data)
+          ? res.data
+          : Array.isArray(res?.data?.items)
+            ? res.data.items
+            : []
+    return list as OfflineTaskTrack[]
+  }
+
   const offlineQ = useQuery({
     queryKey: ['cloud', 'offline'],
-    queryFn: async () => {
-      const res: any = await api.get('cloud/offline/tasks')
-      const list = Array.isArray(res)
-        ? res
-        : Array.isArray(res?.items)
-          ? res.items
-          : Array.isArray(res?.data)
-            ? res.data
-            : Array.isArray(res?.data?.items)
-              ? res.data.items
-              : []
-      return list as OfflineTaskTrack[]
-    },
+    queryFn: async () => parseOfflineTasksPayload(await api.get('cloud/offline/tasks')),
     enabled: activeTab === 'cloud115',
+    refetchInterval: query => {
+      if (activeTab !== 'cloud115') return false
+      const items = query.state.data
+      return Array.isArray(items) && items.some(t => t.transfer_state === 'pending') ? 15000 : false
+    },
   })
 
   const deleteConfirmQ = useQuery({
@@ -1043,6 +1049,63 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'offline'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '提交离线失败'),
+  })
+
+  const refreshOfflineMut = useMutation({
+    mutationFn: () => api.get<any>('cloud/offline/tasks', { refresh: 1 }),
+    onSuccess: res => {
+      queryClient.setQueryData(['cloud', 'offline'], parseOfflineTasksPayload(res))
+      if (res?.guard_cooling) {
+        toast.warning('115 风控冷却中，已展示本地最新进度')
+      } else if (res?.throttled) {
+        toast.info('刷新节流保护中（30s），已展示最新缓存进度')
+      } else if (res?.sync_error) {
+        toast.warning(`同步远端进度受阻：${res.sync_error}`)
+      }
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '刷新离线进度失败'),
+  })
+
+  const cleanupOfflineMut = useMutation({
+    mutationFn: () => api.post<ApiWriteResult>('cloud/offline/tasks/cleanup', { scope: 'all_terminal' }),
+    onSuccess: res => {
+      const errMsg = getApiFailureMessage(res, '清理离线记录失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
+      }
+      toast.success(res?.message || '已清理终态离线记录')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '清理离线记录失败'),
+  })
+
+  const retryOfflineMut = useMutation({
+    mutationFn: (taskId: number) => api.post<ApiWriteResult>(`cloud/offline/tasks/${taskId}/retry`),
+    onSuccess: res => {
+      const errMsg = getApiFailureMessage(res, '重试离线整理失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
+      }
+      toast.success(res?.message || '已重新加入离线整理队列')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '重试离线整理失败'),
+  })
+
+  const deleteOfflineMut = useMutation({
+    mutationFn: (taskId: number) => api.delete<ApiWriteResult>(`cloud/offline/tasks/${taskId}`),
+    onSuccess: res => {
+      const errMsg = getApiFailureMessage(res, '删除离线记录失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
+      }
+      toast.success(res?.message || '已删除离线记录')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'offline'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '删除离线记录失败'),
   })
 
   const parseShareMut = useMutation({
@@ -2216,16 +2279,32 @@ export default function CloudWorkbenchPage() {
                     {(offlineQ.data || []).length}
                   </Badge>
                 </div>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="mp-touch-target"
-                  loading={offlineQ.isFetching}
-                  onClick={() => void offlineQ.refetch()}
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  刷新
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {(offlineQ.data || []).some(
+                    t => t.transfer_state === 'transferred' || t.transfer_state === 'skipped' || t.transfer_state === 'failed',
+                  ) && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="mp-touch-target"
+                      loading={cleanupOfflineMut.isPending}
+                      onClick={() => cleanupOfflineMut.mutate()}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      清理终态
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="mp-touch-target"
+                    loading={refreshOfflineMut.isPending || offlineQ.isFetching}
+                    onClick={() => refreshOfflineMut.mutate()}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    刷新
+                  </Button>
+                </div>
               </header>
 
               {offlineQ.isLoading ? (
@@ -2261,43 +2340,93 @@ export default function CloudWorkbenchPage() {
                 </div>
               ) : (
                 <div className="divide-y divide-[var(--mp-hairline)] max-h-[480px] overflow-y-auto flex-1">
-                  {(offlineQ.data || []).map(task => (
-                    <div key={task.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--tile-bg)]/35 transition-colors">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Badge
-                            tone={
-                              task.transfer_state === 'transferred'
-                                ? 'ok'
-                                : task.transfer_state === 'failed'
-                                  ? 'err'
-                                  : 'accent'
-                            }
-                          >
-                            {formatTransferStateLabel(task.transfer_state)}
-                          </Badge>
-                          <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy">
-                            {task.name}
-                          </span>
+                  {(offlineQ.data || []).map(task => {
+                    const isTerminalRetryable = task.transfer_state === 'failed' || task.transfer_state === 'skipped'
+                    const badgeTone =
+                      task.transfer_state === 'transferred'
+                        ? 'ok'
+                        : task.transfer_state === 'failed'
+                          ? 'err'
+                          : task.transfer_state === 'skipped'
+                            ? 'neutral'
+                            : 'accent'
+                    const progressTone =
+                      task.transfer_state === 'failed'
+                        ? 'err'
+                        : task.transfer_state === 'transferred'
+                          ? 'ok'
+                          : 'accent'
+                    const cloudStageHint =
+                      task.transfer_state === 'pending'
+                        ? task.status === '2'
+                          ? '云端已完成 · 等待整理'
+                          : task.status === '1'
+                            ? '云端下载中'
+                            : '云端排队中'
+                        : null
+                    return (
+                      <div key={task.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--tile-bg)]/35 transition-colors">
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <Badge tone={badgeTone}>
+                              {formatTransferStateLabel(task.transfer_state)}
+                            </Badge>
+                            {cloudStageHint && (
+                              <span className="text-[11px] text-[var(--fg-muted)]">{cloudStageHint}</span>
+                            )}
+                            <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy">
+                              {task.name || task.info_hash}
+                            </span>
+                          </div>
+                          <ProgressBar value={task.percent} tone={progressTone} />
+                          {task.last_error && (
+                            <p
+                              className={cn(
+                                'text-xs mp-privacy',
+                                task.transfer_state === 'failed' ? 'text-[var(--status-err)]' : 'text-[var(--fg-muted)]',
+                              )}
+                            >
+                              {task.last_error}
+                            </p>
+                          )}
                         </div>
-                        <ProgressBar value={task.percent} tone={task.transfer_state === 'failed' ? 'err' : 'accent'} />
-                        {task.last_error && <p className="text-xs text-[var(--status-err)] mp-privacy">{task.last_error}</p>}
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0 text-xs tabular-nums text-[var(--fg-muted)]">
-                        <span>{Number.isFinite(task.percent) ? `${task.percent.toFixed(0)}%` : '—'}</span>
-                        {task.transfer_state === 'failed' && (
+                        <div className="flex items-center gap-1.5 shrink-0 text-xs tabular-nums text-[var(--fg-muted)]">
+                          <span className="mr-1">{Number.isFinite(task.percent) ? `${task.percent.toFixed(0)}%` : '—'}</span>
+                          {isTerminalRetryable && (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              className="mp-touch-target"
+                              loading={retryOfflineMut.isPending && retryOfflineMut.variables === task.id}
+                              onClick={() => retryOfflineMut.mutate(task.id)}
+                            >
+                              重试
+                            </Button>
+                          )}
+                          {task.transfer_state === 'failed' && (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              className="mp-touch-target"
+                              onClick={() => openLogModal({ scope: 'cloud115', traceId: task.trace_id, search: task.info_hash })}
+                            >
+                              查日志
+                            </Button>
+                          )}
                           <Button
                             size="xs"
-                            variant="secondary"
-                            className="mp-touch-target"
-                            onClick={() => openLogModal({ scope: 'cloud115', traceId: task.trace_id, search: task.info_hash })}
+                            variant="ghost"
+                            className="mp-touch-target text-[var(--fg-muted)] hover:text-[var(--status-err)]"
+                            aria-label={`删除离线任务 ${task.name || task.info_hash}`}
+                            loading={deleteOfflineMut.isPending && deleteOfflineMut.variables === task.id}
+                            onClick={() => deleteOfflineMut.mutate(task.id)}
                           >
-                            查日志
+                            <Trash2 className="h-3.5 w-3.5" />
                           </Button>
-                        )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </section>

@@ -380,7 +380,7 @@ func (s *dbOfflineTaskStore) GetByInfoHash(ctx context.Context, storageSlug, inf
 	}
 	st, _ := strconv.Atoi(strings.TrimSpace(r.Status))
 	return &cloud115.OfflineTaskRecord{
-		StorageSlug: r.StorageSlug, InfoHash: r.InfoHash, Name: r.Name, WPPathID: r.WPPathID,
+		StorageSlug: r.StorageSlug, InfoHash: r.InfoHash, Name: r.Name, FileID: r.FileID, WPPathID: r.WPPathID,
 		TargetCID: r.TargetCID, Status: st, Percent: r.Percent, TransferState: r.TransferState,
 		Retries: r.Retries, LastError: r.LastError, UpdatedAt: r.UpdatedAt,
 	}, nil
@@ -388,9 +388,9 @@ func (s *dbOfflineTaskStore) GetByInfoHash(ctx context.Context, storageSlug, inf
 
 func (s *dbOfflineTaskStore) UpsertTask(ctx context.Context, rec cloud115.OfflineTaskRecord) error {
 	return s.db.UpsertOfflineTaskTrack(ctx, db.OfflineTaskTrackRecord{
-		StorageSlug: rec.StorageSlug, InfoHash: rec.InfoHash, Name: rec.Name, WPPathID: rec.WPPathID,
+		StorageSlug: rec.StorageSlug, InfoHash: rec.InfoHash, Name: rec.Name, FileID: rec.FileID, WPPathID: rec.WPPathID,
 		TargetCID: rec.TargetCID, Status: strconv.Itoa(rec.Status), Percent: rec.Percent, TransferState: rec.TransferState,
-		Retries: rec.Retries, LastError: rec.LastError,
+		Retries: rec.Retries, LastError: rec.LastError, UpdatedAt: rec.UpdatedAt,
 	})
 }
 
@@ -403,12 +403,20 @@ func (s *dbOfflineTaskStore) ListTasks(ctx context.Context, storageSlug string) 
 	for _, r := range rows {
 		st, _ := strconv.Atoi(strings.TrimSpace(r.Status))
 		out = append(out, cloud115.OfflineTaskRecord{
-			StorageSlug: r.StorageSlug, InfoHash: r.InfoHash, Name: r.Name, WPPathID: r.WPPathID,
+			StorageSlug: r.StorageSlug, InfoHash: r.InfoHash, Name: r.Name, FileID: r.FileID, WPPathID: r.WPPathID,
 			TargetCID: r.TargetCID, Status: st, Percent: r.Percent, TransferState: r.TransferState,
 			Retries: r.Retries, LastError: r.LastError, UpdatedAt: r.UpdatedAt,
 		})
 	}
 	return out, nil
+}
+
+func (s *dbOfflineTaskStore) CountActive(ctx context.Context, storageSlug string) (int, error) {
+	return s.db.CountActiveOfflineTaskTracks(ctx, storageSlug)
+}
+
+func (s *dbOfflineTaskStore) DeleteByInfoHash(ctx context.Context, storageSlug, infoHash string) error {
+	return s.db.DeleteOfflineTaskTrackByHash(ctx, storageSlug, infoHash)
 }
 
 // ==================== 5. DashboardProvider 适配器 ====================

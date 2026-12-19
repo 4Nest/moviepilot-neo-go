@@ -80,13 +80,14 @@ type OfflineTaskTrackRecord struct {
 	StorageSlug   string    `json:"storage_slug"`
 	InfoHash      string    `json:"info_hash"`
 	Name          string    `json:"name"`
-	WPPathID      string    `json:"wp_path_id"`
-	TargetCID     string    `json:"target_cid"`
+	FileID        string    `json:"file_id,omitempty"`
+	WPPathID      string    `json:"wp_path_id,omitempty"`
+	TargetCID     string    `json:"target_cid,omitempty"`
 	Status        string    `json:"status"`
 	Percent       float64   `json:"percent"`
-	TransferState string    `json:"transfer_state"` // pending | transferred | failed | manual
+	TransferState string    `json:"transfer_state"` // pending | transferred | skipped | failed | manual
 	Retries       int       `json:"retries"`
-	LastError     string    `json:"last_error"`
+	LastError     string    `json:"last_error,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 

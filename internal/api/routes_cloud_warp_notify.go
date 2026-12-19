@@ -25,6 +25,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
 
@@ -45,6 +46,9 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/cookie/manual", s.RequireInteractiveAdmin(s.handleCloud115CookieManual))
 	s.mux.HandleFunc("GET /api/v1/cloud/offline/tasks", s.RequireAdmin(s.handleCloudOfflineTasks))
 	s.mux.HandleFunc("POST /api/v1/cloud/offline/submit", s.RequireAdmin(s.handleCloudOfflineSubmit))
+	s.mux.HandleFunc("POST /api/v1/cloud/offline/tasks/cleanup", s.RequireAdmin(s.handleCloudOfflineCleanup))
+	s.mux.HandleFunc("POST /api/v1/cloud/offline/tasks/{id}/retry", s.RequireAdmin(s.handleCloudOfflineRetry))
+	s.mux.HandleFunc("DELETE /api/v1/cloud/offline/tasks/{id}", s.RequireAdmin(s.handleCloudOfflineDelete))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/tree", s.RequireAdmin(s.handleCloudShareTree))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/transfer", s.RequireAdmin(s.handleCloudShareTransfer))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/mount", s.RequireAdmin(s.handleCloudShareMount))
@@ -546,13 +550,148 @@ func (s *Server) handleCloud115CookieManual(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+const defaultCloudOfflineRefreshCooldown = 30 * time.Second
+
+func (s *Server) cloudOfflineRefreshCooldown() time.Duration {
+	if s.offlineSyncCooldown > 0 {
+		return s.offlineSyncCooldown
+	}
+	return defaultCloudOfflineRefreshCooldown
+}
+
+// SetOfflineRefreshCooldown 供测试覆盖手动刷新节流窗口（生产默认 30s）。
+func (s *Server) SetOfflineRefreshCooldown(d time.Duration) {
+	s.offlineSyncMu.Lock()
+	s.offlineSyncCooldown = d
+	s.offlineSyncMu.Unlock()
+}
+
+func (s *Server) scheduleDelayedOfflineSync(delay time.Duration) {
+	if s == nil || s.deps.Scheduler == nil {
+		return
+	}
+	sched := s.deps.Scheduler
+	if delay <= 0 {
+		_ = sched.TriggerAsync(scheduler.JobCloud115OfflineSync)
+		return
+	}
+	s.offlineDelayedTimerMu.Lock()
+	defer s.offlineDelayedTimerMu.Unlock()
+	if s.offlineDelayedTimer != nil {
+		s.offlineDelayedTimer.Stop()
+	}
+	s.offlineDelayedTimer = time.AfterFunc(delay, func() {
+		_ = sched.TriggerAsync(scheduler.JobCloud115OfflineSync)
+	})
+}
+
+func (s *Server) defaultCloud115OfflineDownloadPath(ctx context.Context) string {
+	if s == nil || s.deps.DB == nil {
+		return ""
+	}
+	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		if b, merr := json.Marshal(raw); merr == nil {
+			_ = json.Unmarshal(b, &arr)
+		}
+	}
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		dlStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "storage", "download_storage")))
+		if dlStorage == "u115" || dlStorage == "115" {
+			rawDL := firstNonEmptyMapStr(m, "download_path", "dir_src_path")
+			if p, valid := sanitizeCloudShareTargetPath(rawDL); valid && p != "" && p != "/" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleCloudOfflineTasks(w http.ResponseWriter, r *http.Request) {
-	list, err := s.deps.DB.ListOfflineTaskTracks(r.Context(), "")
+	ctx := r.Context()
+	refreshRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	wantRefresh := refreshRaw == "1" || refreshRaw == "true" || refreshRaw == "yes"
+
+	var (
+		synced            bool
+		throttled         bool
+		guardCooling      bool
+		syncSkippedReason string
+		syncErrMsg        string
+	)
+	if wantRefresh {
+		activeCount, cerr := s.deps.DB.CountActiveOfflineTaskTracks(ctx, "u115")
+		if cerr != nil {
+			syncErrMsg = cerr.Error()
+		} else if activeCount == 0 {
+			syncSkippedReason = "no_active_tasks"
+		} else if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() {
+			syncSkippedReason = "openapi_unavailable"
+		} else if cooling, _, _ := s.deps.Cloud115.TransferGuardStatus(); cooling {
+			guardCooling = true
+			syncSkippedReason = "guard_cooling"
+		} else {
+			cooldown := s.cloudOfflineRefreshCooldown()
+			s.offlineSyncMu.Lock()
+			if !s.offlineLastSyncAt.IsZero() && time.Since(s.offlineLastSyncAt) < cooldown {
+				throttled = true
+				syncSkippedReason = "throttled"
+				s.offlineSyncMu.Unlock()
+			} else {
+				s.offlineLastSyncAt = time.Now()
+				s.offlineSyncMu.Unlock()
+				val, serr, _ := s.offlineSyncGroup.Do("u115", func() (any, error) {
+					pollCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+					defer cancel()
+					return s.deps.Cloud115.PollOfflineTasks(pollCtx)
+				})
+				if serr != nil {
+					syncErrMsg = serr.Error()
+				} else {
+					synced = true
+					if ready, ok := val.([]cloud115.OfflineTaskRecord); ok && len(ready) > 0 && s.deps.Scheduler != nil {
+						_ = s.deps.Scheduler.TriggerAsync(scheduler.JobCloud115OfflineSync)
+					}
+				}
+			}
+		}
+	}
+
+	list, err := s.deps.DB.ListOfflineTaskTracks(ctx, "")
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询离线任务失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "items": list, "data": list})
+	resp := map[string]any{
+		"success": true,
+		"items":   list,
+		"data":    list,
+	}
+	if wantRefresh {
+		resp["synced"] = synced
+		resp["throttled"] = throttled
+		resp["guard_cooling"] = guardCooling
+		if syncSkippedReason != "" {
+			resp["sync_skipped_reason"] = syncSkippedReason
+		}
+		if syncErrMsg != "" {
+			resp["sync_error"] = syncErrMsg
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request) {
@@ -563,6 +702,8 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 	var req struct {
 		URL       string   `json:"url"`
 		URLs      []string `json:"urls"`
+		WPPathID  string   `json:"wp_path_id"`
+		WPPath    string   `json:"wp_path"`
 		TargetCID string   `json:"target_cid"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -582,10 +723,67 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, http.StatusBadRequest, "缺少离线链接")
 		return
 	}
+
+	// 严格解析离线落地目录 CID（修复历史参数错位：优先 wp_path_id -> wp_path -> 兼容 target_cid -> 默认 u115 下载目录）
+	wpPathID := strings.TrimSpace(req.WPPathID)
+	targetCID := strings.TrimSpace(req.TargetCID)
+	if wpPathID != "" {
+		normCID, isRoot, valid := parseCloud115TargetCID(wpPathID)
+		if !valid || isRoot {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "离线保存目录 CID 无效，请选择具体子目录"})
+			return
+		}
+		wpPathID = normCID
+	} else if rawPath := strings.TrimSpace(req.WPPath); rawPath != "" {
+		cleaned, validPath := sanitizeCloudShareTargetPath(rawPath)
+		if !validPath || cleaned == "" || cleaned == "/" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "离线保存目录路径非法，请选择具体子目录"})
+			return
+		}
+		if s.deps.Cloud115.HasOpenAPIChannel() {
+			folder, ferr := s.deps.Cloud115.EnsureFolder(r.Context(), cleaned)
+			if ferr != nil || folder == nil || !folder.IsDir {
+				msg := "定位或创建 115 离线保存目录失败"
+				if ferr != nil {
+					msg += ": " + ferr.Error()
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
+				return
+			}
+			if normCID, isRoot, valid := parseCloud115TargetCID(folder.FileID); valid && !isRoot {
+				wpPathID = normCID
+			}
+		} else if cached := s.lookupCloud115CachedNode(r.Context(), cleaned); cached != nil && cached.IsDir {
+			if normCID, isRoot, valid := parseCloud115TargetCID(cached.RemoteFileID); valid && !isRoot {
+				wpPathID = normCID
+			}
+		}
+	} else if targetCID != "" {
+		if normCID, isRoot, valid := parseCloud115TargetCID(targetCID); valid && !isRoot {
+			wpPathID = normCID
+			targetCID = normCID
+		} else {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目标目录 CID 无效"})
+			return
+		}
+	} else if defPath := s.defaultCloud115OfflineDownloadPath(r.Context()); defPath != "" {
+		if s.deps.Cloud115.HasOpenAPIChannel() {
+			if folder, ferr := s.deps.Cloud115.EnsureFolder(r.Context(), defPath); ferr == nil && folder != nil && folder.IsDir {
+				if normCID, isRoot, valid := parseCloud115TargetCID(folder.FileID); valid && !isRoot {
+					wpPathID = normCID
+				}
+			}
+		} else if cached := s.lookupCloud115CachedNode(r.Context(), defPath); cached != nil && cached.IsDir {
+			if normCID, isRoot, valid := parseCloud115TargetCID(cached.RemoteFileID); valid && !isRoot {
+				wpPathID = normCID
+			}
+		}
+	}
+
 	results := make([]any, 0, len(links))
 	var failed []string
 	for _, link := range links {
-		rec, err := s.deps.Cloud115.AddOfflineTask(r.Context(), link, "", req.TargetCID)
+		rec, err := s.deps.Cloud115.AddOfflineTask(r.Context(), link, wpPathID, targetCID)
 		if err != nil {
 			failed = append(failed, err.Error())
 			continue
@@ -596,6 +794,9 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: strings.Join(failed, "; ")})
 		return
 	}
+	// 延迟 10s 异步唤醒离线进度巡检，兼顾秒离线实时体验与防突发请求
+	s.scheduleDelayedOfflineSync(10 * time.Second)
+
 	msg := "已提交 115 离线任务"
 	if len(failed) > 0 {
 		msg = "部分离线任务提交成功（" + strconv.Itoa(len(results)) + "/" + strconv.Itoa(len(links)) + "）"
@@ -605,6 +806,138 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 		data = results[0]
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
+}
+
+func (s *Server) handleCloudOfflineDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "离线任务 ID 无效")
+		return
+	}
+	ctx := r.Context()
+	rec, err := s.deps.DB.GetOfflineTaskTrackByID(ctx, id)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询离线任务失败")
+		return
+	}
+	if rec == nil {
+		writeDetailError(w, http.StatusNotFound, "离线任务记录不存在")
+		return
+	}
+
+	delRemoteRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("delete_remote")))
+	wantRemote := delRemoteRaw == "1" || delRemoteRaw == "true" || delRemoteRaw == "yes"
+	remoteDeleted := false
+	remoteErr := ""
+	if wantRemote && s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() && strings.TrimSpace(rec.InfoHash) != "" {
+		// 强制 del_source_file=0，严禁连带删除网盘源文件
+		if derr := s.deps.Cloud115.DeleteOfflineTask(ctx, rec.InfoHash, false); derr != nil {
+			remoteErr = derr.Error()
+		} else {
+			remoteDeleted = true
+		}
+	}
+
+	if _, err := s.deps.DB.DeleteOfflineTaskTrack(ctx, id); err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "删除离线任务记录失败")
+		return
+	}
+	msg := "已删除离线任务记录"
+	if wantRemote && remoteDeleted {
+		msg = "已删除本地与 115 远端离线任务（保留网盘源文件）"
+	} else if wantRemote && remoteErr != "" {
+		msg = "已删除本地记录（远端取消失败：" + remoteErr + "）"
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"id":             id,
+			"remote_deleted": remoteDeleted,
+			"remote_error":   remoteErr,
+		},
+	})
+}
+
+func (s *Server) handleCloudOfflineCleanup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Scope     string `json:"scope"`
+		StaleDays int    `json:"stale_days"`
+	}
+	if r.Body != nil {
+		_ = decodeJSONBody(r, &req)
+	}
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = "all_terminal"
+	}
+	var (
+		states    []string
+		olderThan *time.Time
+	)
+	switch scope {
+	case "finished", "completed":
+		states = []string{"transferred", "skipped"}
+	case "failed":
+		states = []string{"failed"}
+	case "stale":
+		days := req.StaleDays
+		if days <= 0 {
+			days = 7
+		}
+		cutoff := time.Now().UTC().AddDate(0, 0, -days)
+		olderThan = &cutoff
+		states = []string{"transferred", "skipped", "failed", "manual"}
+	default:
+		states = []string{"transferred", "skipped", "failed"}
+	}
+
+	deleted, err := s.deps.DB.PruneOfflineTaskTracks(r.Context(), "", states, olderThan)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "清理离线任务记录失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已清理 " + strconv.FormatInt(deleted, 10) + " 条离线任务记录",
+		Data:    map[string]any{"deleted": deleted, "scope": scope},
+	})
+}
+
+func (s *Server) handleCloudOfflineRetry(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "离线任务 ID 无效")
+		return
+	}
+	ctx := r.Context()
+	rec, err := s.deps.DB.GetOfflineTaskTrackByID(ctx, id)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询离线任务失败")
+		return
+	}
+	if rec == nil {
+		writeDetailError(w, http.StatusNotFound, "离线任务记录不存在")
+		return
+	}
+	if rec.TransferState == "transferred" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "该离线任务已完成整理入库，无需重试"})
+		return
+	}
+
+	if err := s.deps.DB.UpdateOfflineTaskTrackState(ctx, rec.StorageSlug, rec.InfoHash, "pending", "", 0, rec.FileID, rec.WPPathID); err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "重置离线任务状态失败")
+		return
+	}
+	if s.deps.Scheduler != nil {
+		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobCloud115OfflineSync)
+	}
+	updated, _ := s.deps.DB.GetOfflineTaskTrackByID(ctx, id)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已重置并重新加入离线整理队列",
+		Data:    updated,
+	})
 }
 
 func (s *Server) handleCloudShareTree(w http.ResponseWriter, r *http.Request) {

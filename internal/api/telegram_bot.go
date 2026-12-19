@@ -265,6 +265,12 @@ func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEv
 			}
 		}
 	}
+	if submitted > 0 && rt.deps.Scheduler != nil {
+		sched := rt.deps.Scheduler
+		time.AfterFunc(10*time.Second, func() {
+			_ = sched.TriggerAsync(scheduler.JobCloud115OfflineSync)
+		})
+	}
 	if rt.deps.Bus != nil {
 		rt.deps.Bus.Publish(ctx, domain.EventMessageAction, map[string]any{"source": "telegram_ingest", "count": len(ev.Links)})
 	}

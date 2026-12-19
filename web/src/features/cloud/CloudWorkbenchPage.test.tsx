@@ -853,4 +853,90 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     const pickerDialog = await screen.findByRole('dialog', { name: '选择 115 分享转存目标目录' })
     expect(within(pickerDialog).getByRole('button', { name: '选择此目录' })).toBeDisabled()
   })
+
+  it('PR2 离线队列闭环：刷新走 refresh=1、展示 skipped/failed 操作按钮、支持重试/删除/清理终态与条件轮询', async () => {
+    mockDefaultCloudApis()
+    const offlineTasks = [
+      {
+        id: 101,
+        storage_slug: 'u115',
+        info_hash: 'aaaa1111',
+        name: 'Demo.Pending.2025.mkv',
+        status: '1',
+        percent: 55,
+        transfer_state: 'pending',
+        retries: 0,
+        updated_at: '2026-12-19T00:00:00Z',
+      },
+      {
+        id: 102,
+        storage_slug: 'u115',
+        info_hash: 'bbbb2222',
+        name: 'Demo.Skipped.2025.mkv',
+        status: '2',
+        percent: 100,
+        transfer_state: 'skipped',
+        retries: 0,
+        last_error: '未配置 115 云盘整理目标目录规则，已跳过自动整理',
+        updated_at: '2026-12-19T00:00:00Z',
+      },
+      {
+        id: 103,
+        storage_slug: 'u115',
+        info_hash: 'cccc3333',
+        name: 'Demo.Failed.2025.mkv',
+        status: '-1',
+        percent: 0,
+        transfer_state: 'failed',
+        retries: 3,
+        last_error: '115 离线下载失败',
+        updated_at: '2026-12-19T00:00:00Z',
+      },
+    ]
+
+    const origGet = vi.mocked(api.get).getMockImplementation()
+    vi.mocked(api.get).mockImplementation((async (endpoint: string, params?: any) => {
+      if (endpoint === 'cloud/offline/tasks') {
+        return { success: true, items: offlineTasks, synced: Boolean(params?.refresh) }
+      }
+      return origGet ? origGet(endpoint, params) : { data: {} }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true, message: '操作成功' } as any)
+    const delSpy = vi.spyOn(api, 'delete').mockResolvedValue({ success: true, message: '已删除' } as any)
+
+    renderCloud('/cloud')
+
+    expect(await screen.findByText('Demo.Pending.2025.mkv')).toBeTruthy()
+    expect(screen.getByText('云端下载中')).toBeTruthy()
+    expect(screen.getByText('已跳过')).toBeTruthy()
+    expect(screen.getByText('Demo.Failed.2025.mkv')).toBeTruthy()
+
+    // 1. 点击队列卡片「刷新」按钮，应传 { refresh: 1 }
+    const queueHeading = screen.getByText('离线任务队列')
+    const queueCard = queueHeading.closest('section')!
+    fireEvent.click(within(queueCard).getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('cloud/offline/tasks', { refresh: 1 })
+    })
+
+    // 2. 点击「清理终态」按钮
+    fireEvent.click(within(queueCard).getByRole('button', { name: '清理终态' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('cloud/offline/tasks/cleanup', { scope: 'all_terminal' })
+    })
+
+    // 3. 点击 skipped/failed 项的「重试」按钮
+    const retryBtns = within(queueCard).getAllByRole('button', { name: '重试' })
+    expect(retryBtns.length).toBe(2)
+    fireEvent.click(retryBtns[0])
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('cloud/offline/tasks/102/retry')
+    })
+
+    // 4. 点击单条「删除」按钮
+    fireEvent.click(within(queueCard).getByRole('button', { name: '删除离线任务 Demo.Pending.2025.mkv' }))
+    await waitFor(() => {
+      expect(delSpy).toHaveBeenCalledWith('cloud/offline/tasks/101')
+    })
+  })
 })

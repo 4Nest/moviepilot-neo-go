@@ -2414,33 +2414,37 @@ func (d *DB) ListCloudFileCacheChildren(ctx context.Context, storageSlug, parent
 
 // UpsertOfflineTaskTrack 写入或更新 115 离线防重追踪记录。
 func (d *DB) UpsertOfflineTaskTrack(ctx context.Context, rec OfflineTaskTrackRecord) error {
-	now := time.Now().UTC()
+	now := rec.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	_, err := d.Exec(ctx,
-		`INSERT INTO offline_task_track (storage_slug, info_hash, name, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO offline_task_track (storage_slug, info_hash, name, file_id, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(storage_slug, info_hash) DO UPDATE SET
-		 name=excluded.name, wp_path_id=excluded.wp_path_id, target_cid=excluded.target_cid, status=excluded.status,
+		 name=excluded.name, file_id=excluded.file_id, wp_path_id=excluded.wp_path_id, target_cid=excluded.target_cid, status=excluded.status,
 		 percent=excluded.percent, transfer_state=excluded.transfer_state, retries=excluded.retries, last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		rec.StorageSlug, strings.ToLower(rec.InfoHash), rec.Name, rec.WPPathID, rec.TargetCID, rec.Status,
+		rec.StorageSlug, strings.ToLower(strings.TrimSpace(rec.InfoHash)), rec.Name, rec.FileID, rec.WPPathID, rec.TargetCID, rec.Status,
 		rec.Percent, rec.TransferState, rec.Retries, rec.LastError, now,
 	)
 	return err
 }
 
-const offlineTaskTrackCols = `id, storage_slug, info_hash, name, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at`
+const offlineTaskTrackCols = `id, storage_slug, info_hash, name, file_id, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at`
 
 func scanOfflineTaskTrack(row interface{ Scan(...any) error }) (*OfflineTaskTrackRecord, error) {
 	var r OfflineTaskTrackRecord
-	var storageSlug, infoHash, name, wpPathID, targetCID, status, transferState, lastError sql.NullString
+	var storageSlug, infoHash, name, fileID, wpPathID, targetCID, status, transferState, lastError sql.NullString
 	var percent sql.NullFloat64
 	var retries sql.NullInt64
 	var updatedAt sql.NullTime
-	if err := row.Scan(&r.ID, &storageSlug, &infoHash, &name, &wpPathID, &targetCID, &status, &percent, &transferState, &retries, &lastError, &updatedAt); err != nil {
+	if err := row.Scan(&r.ID, &storageSlug, &infoHash, &name, &fileID, &wpPathID, &targetCID, &status, &percent, &transferState, &retries, &lastError, &updatedAt); err != nil {
 		return nil, err
 	}
 	r.StorageSlug = storageSlug.String
 	r.InfoHash = infoHash.String
 	r.Name = name.String
+	r.FileID = fileID.String
 	r.WPPathID = wpPathID.String
 	r.TargetCID = targetCID.String
 	r.Status = status.String
@@ -2461,7 +2465,22 @@ func scanOfflineTaskTrack(row interface{ Scan(...any) error }) (*OfflineTaskTrac
 func (d *DB) GetOfflineTaskTrack(ctx context.Context, storageSlug, infoHash string) (*OfflineTaskTrackRecord, error) {
 	r, err := scanOfflineTaskTrack(d.QueryRow(ctx,
 		`SELECT `+offlineTaskTrackCols+` FROM offline_task_track WHERE storage_slug = ? AND info_hash = ? LIMIT 1`,
-		storageSlug, strings.ToLower(infoHash),
+		storageSlug, strings.ToLower(strings.TrimSpace(infoHash)),
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+// GetOfflineTaskTrackByID 按主键 ID 查询单条离线任务追踪记录。
+func (d *DB) GetOfflineTaskTrackByID(ctx context.Context, id int64) (*OfflineTaskTrackRecord, error) {
+	if id <= 0 {
+		return nil, nil
+	}
+	r, err := scanOfflineTaskTrack(d.QueryRow(ctx,
+		`SELECT `+offlineTaskTrackCols+` FROM offline_task_track WHERE id = ? LIMIT 1`,
+		id,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -2491,6 +2510,149 @@ func (d *DB) ListOfflineTaskTracks(ctx context.Context, storageSlug string) ([]O
 		out = append(out, *r)
 	}
 	return out, rows.Err()
+}
+
+// CountActiveOfflineTaskTracks 统计指定存储下处于活跃态（transfer_state = 'pending'）的离线任务数。
+func (d *DB) CountActiveOfflineTaskTracks(ctx context.Context, storageSlug string) (int, error) {
+	q := `SELECT COUNT(1) FROM offline_task_track WHERE transfer_state = 'pending'`
+	args := []any{}
+	if storageSlug != "" {
+		q += ` AND storage_slug = ?`
+		args = append(args, storageSlug)
+	}
+	var cnt int
+	if err := d.QueryRow(ctx, q, args...).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+// ListOfflineTaskTracksByState 按整理状态集合查询离线任务追踪记录。
+func (d *DB) ListOfflineTaskTracksByState(ctx context.Context, storageSlug string, states []string, limit int) ([]OfflineTaskTrackRecord, error) {
+	if len(states) == 0 {
+		return []OfflineTaskTrackRecord{}, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var conds []string
+	var args []any
+	if storageSlug != "" {
+		conds = append(conds, `storage_slug = ?`)
+		args = append(args, storageSlug)
+	}
+	placeholders := make([]string, 0, len(states))
+	for _, st := range states {
+		s := strings.TrimSpace(st)
+		if s == "" {
+			continue
+		}
+		placeholders = append(placeholders, `?`)
+		args = append(args, s)
+	}
+	if len(placeholders) == 0 {
+		return []OfflineTaskTrackRecord{}, nil
+	}
+	conds = append(conds, `transfer_state IN (`+strings.Join(placeholders, ",")+`)`)
+	q := `SELECT ` + offlineTaskTrackCols + ` FROM offline_task_track WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY updated_at DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := d.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]OfflineTaskTrackRecord, 0)
+	for rows.Next() {
+		r, err := scanOfflineTaskTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// UpdateOfflineTaskTrackState 局部更新离线任务的整理状态、重试次数、错误信息与可选 file_id/wp_path_id。
+func (d *DB) UpdateOfflineTaskTrackState(ctx context.Context, storageSlug, infoHash, transferState, lastError string, retries int, fileID, wpPathID string) error {
+	now := time.Now().UTC()
+	sets := []string{`transfer_state = ?`, `last_error = ?`, `retries = ?`, `updated_at = ?`}
+	args := []any{transferState, lastError, retries, now}
+	if strings.TrimSpace(fileID) != "" {
+		sets = append(sets, `file_id = ?`)
+		args = append(args, strings.TrimSpace(fileID))
+	}
+	if strings.TrimSpace(wpPathID) != "" {
+		sets = append(sets, `wp_path_id = ?`)
+		args = append(args, strings.TrimSpace(wpPathID))
+	}
+	args = append(args, storageSlug, strings.ToLower(strings.TrimSpace(infoHash)))
+	_, err := d.Exec(ctx,
+		`UPDATE offline_task_track SET `+strings.Join(sets, ", ")+` WHERE storage_slug = ? AND info_hash = ?`,
+		args...,
+	)
+	return err
+}
+
+// DeleteOfflineTaskTrack 按 ID 删除单条离线任务追踪记录，返回被删记录以便按需联动远端删除。
+func (d *DB) DeleteOfflineTaskTrack(ctx context.Context, id int64) (*OfflineTaskTrackRecord, error) {
+	if id <= 0 {
+		return nil, nil
+	}
+	rec, err := d.GetOfflineTaskTrackByID(ctx, id)
+	if err != nil || rec == nil {
+		return nil, err
+	}
+	if _, err := d.Exec(ctx, `DELETE FROM offline_task_track WHERE id = ?`, id); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// DeleteOfflineTaskTrackByHash 按存储标识与 InfoHash 删除单条离线任务追踪记录。
+func (d *DB) DeleteOfflineTaskTrackByHash(ctx context.Context, storageSlug, infoHash string) error {
+	_, err := d.Exec(ctx,
+		`DELETE FROM offline_task_track WHERE storage_slug = ? AND info_hash = ?`,
+		storageSlug, strings.ToLower(strings.TrimSpace(infoHash)),
+	)
+	return err
+}
+
+// PruneOfflineTaskTracks 按状态集合与可选更新时间上限批量清理离线任务追踪记录。
+func (d *DB) PruneOfflineTaskTracks(ctx context.Context, storageSlug string, states []string, olderThan *time.Time) (int64, error) {
+	var conds []string
+	var args []any
+	if storageSlug != "" {
+		conds = append(conds, `storage_slug = ?`)
+		args = append(args, storageSlug)
+	}
+	if len(states) > 0 {
+		placeholders := make([]string, 0, len(states))
+		for _, st := range states {
+			s := strings.TrimSpace(st)
+			if s == "" {
+				continue
+			}
+			placeholders = append(placeholders, `?`)
+			args = append(args, s)
+		}
+		if len(placeholders) == 0 {
+			return 0, nil
+		}
+		conds = append(conds, `transfer_state IN (`+strings.Join(placeholders, ",")+`)`)
+	}
+	if olderThan != nil && !olderThan.IsZero() {
+		conds = append(conds, `updated_at < ?`)
+		args = append(args, olderThan.UTC())
+	}
+	if len(conds) == 0 {
+		return 0, nil
+	}
+	res, err := d.Exec(ctx, `DELETE FROM offline_task_track WHERE `+strings.Join(conds, " AND "), args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // CreateEmbyDeleteConfirm 写入一条 Emby 删片二次确认记录。
