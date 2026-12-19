@@ -503,13 +503,19 @@ export function PluginRegistryDrawer({
               {/* GitHub 加速前缀配置 */}
               <Well padding="sm" className="space-y-2.5">
                 <div>
-                  <Label htmlFor="plugin-download-proxy">GitHub 加速前缀（仅用于下载安装包）</Label>
+                  <Label htmlFor="plugin-download-proxy">GitHub 加速前缀（可选覆盖）</Label>
                   <div className="flex items-center gap-2">
                     <Input
                       id="plugin-download-proxy"
                       value={proxyPrefix}
                       onChange={e => setProxyPrefix(e.target.value)}
-                      placeholder="例如 https://gh-proxy.com/"
+                      placeholder={
+                        !proxyPrefix &&
+                        registriesQ.data?.download_proxy_source === 'github_proxy' &&
+                        registriesQ.data?.effective_download_proxy
+                          ? `留空沿用系统 GITHUB_PROXY（${registriesQ.data.effective_download_proxy}）`
+                          : '例如 https://gh-proxy.com/（留空自动沿用系统 GITHUB_PROXY）'
+                      }
                       className="font-mono text-xs mp-privacy"
                     />
                     <Button
@@ -523,7 +529,7 @@ export function PluginRegistryDrawer({
                   </div>
                 </div>
                 <p className="text-[11px] text-[var(--fg-muted)] leading-relaxed">
-                  安全策略：<code className="font-mono">registry.json</code> 索引默认直连拉取，直连失败才会回退走代理并标注警告；安装包会按索引内 SHA-256 严格验签校验。
+                  留空时自动沿用系统设置中的 GitHub 加速前缀（<code className="font-mono">GITHUB_PROXY</code>）；所有请求自动遵循全局网络代理（<code className="font-mono">PROXY_HOST</code>）。<code className="font-mono">registry.json</code> 索引默认直连拉取，直连失败才会回退走加速前缀并标注警告；安装包会按索引内 SHA-256 严格验签校验。
                 </p>
               </Well>
 

@@ -676,6 +676,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	var pluginMgr *pluginhost.Manager
 	var pluginCaps pluginhost.Capabilities
 	if !opts.DisablePlugins {
+		proxyURLProvider := func(c context.Context) string {
+			return resolveEffectiveProxyURL(c, cfgMgr, database)
+		}
+		githubProxyProvider := func(c context.Context) string {
+			return resolveEffectiveGitHubProxy(c, cfgMgr, database)
+		}
 		pluginCaps = api.NewFullPluginCapabilities(api.PluginCapabilitiesDeps{
 			DB:                     database,
 			Logs:                   logMgr,
@@ -695,17 +701,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			DefaultStrmRoot:        defaultStrmRoot,
 			DefaultRedirectBaseURL: defaultRedirectBaseURL,
 			StreamSignSecret:       boot.ResourceSecretKey,
-			ProxyURLProvider: func(c context.Context) string {
-				return resolveEffectiveProxyURL(c, cfgMgr, database)
-			},
+			ProxyURLProvider:       proxyURLProvider,
 		})
 		pm, pmErr := pluginhost.NewManager(pluginhost.Config{
-			PluginsDir:         filepath.Join(boot.ConfigDir, "plugins"),
-			ConfigDir:          boot.ConfigDir,
-			CoreVersion:        config.AppVersion,
-			Superuser:          boot.Superuser,
-			ProxySignSecret:    []byte(boot.ResourceSecretKey),
-			EnableInternalCron: true,
+			PluginsDir:          filepath.Join(boot.ConfigDir, "plugins"),
+			ConfigDir:           boot.ConfigDir,
+			CoreVersion:         config.AppVersion,
+			Superuser:           boot.Superuser,
+			ProxySignSecret:     []byte(boot.ResourceSecretKey),
+			EnableInternalCron:  true,
+			ProxyURLProvider:    proxyURLProvider,
+			GitHubProxyProvider: githubProxyProvider,
 		}, pluginCaps)
 		if pmErr != nil {
 			sysLog.WarnContext(ctx, "初始化插件宿主警告", "error", pmErr.Error())
@@ -1017,6 +1023,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			tgCli := reloadNotifiersLocked(c)
 			syncTelegramClient(tgCli)
 			reloadMetadataLocked(c)
+			if pluginMgr != nil {
+				pluginMgr.RefreshProxyConfig()
+			}
 		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
 			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 			reloadMetadataLocked(c)
@@ -1100,6 +1109,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		reloadMetadataLocked,
 		msSnapshotSyncer,
 		tgPollCtrl,
+		pluginMgr,
 	))
 	// 置于事件解绑之后关闭，确保停机阶段不再涌入新统计并完成最后一次刷盘（早于 DB TruncateAndClose）
 	eventUnsubs = append(eventUnsubs, siteStatFlush.Close)
@@ -2698,6 +2708,25 @@ func resolveEffectiveProxyURL(ctx context.Context, cfgMgr *config.Manager, datab
 	return raw
 }
 
+// resolveEffectiveGitHubProxy 统一解析系统设置中的 GitHub 加速前缀（GITHUB_PROXY），
+// 优先读取配置管理器（DB Env:GITHUB_PROXY / GITHUB_PROXY / 进程环境变量，尊重 DB 显式清空）。
+func resolveEffectiveGitHubProxy(ctx context.Context, cfgMgr *config.Manager, database *db.DB) string {
+	if cfgMgr != nil {
+		return strings.TrimSpace(cfgMgr.GetString(ctx, "GITHUB_PROXY", ""))
+	}
+	if database != nil {
+		for _, k := range []string{"Env:GITHUB_PROXY", "GITHUB_PROXY"} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok {
+				if s, isStr := raw.(string); isStr {
+					return strings.TrimSpace(s)
+				}
+				return ""
+			}
+		}
+	}
+	return strings.TrimSpace(os.Getenv("GITHUB_PROXY"))
+}
+
 func isLoopbackHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
 	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
@@ -3712,6 +3741,7 @@ func bindConfigHotReload(
 	reloadMetadataFn func(context.Context),
 	msSnapshotSyncer *mediaServerSnapshotSyncer,
 	tgPollCtrl *telegramPollingController,
+	pluginMgr *pluginhost.Manager,
 ) func() {
 	if bus == nil {
 		return func() {}
@@ -3724,6 +3754,7 @@ func bindConfigHotReload(
 		reloadLex := false
 		reloadNotifiers := false
 		reloadMetadata := false
+		reloadPluginProxy := false
 		for _, key := range keys {
 			switch key {
 			case "Downloaders":
@@ -3748,6 +3779,7 @@ func bindConfigHotReload(
 			case "PROXY_HOST", "Env:PROXY_HOST":
 				reloadNotifiers = true
 				reloadMetadata = true
+				reloadPluginProxy = true
 			case "StructuredFilterProfiles":
 				if filterEngine != nil && database != nil {
 					filterEngine.SetProfiles(api.LoadStructuredFilterProfiles(ctx, database))
@@ -3788,6 +3820,9 @@ func bindConfigHotReload(
 		}
 		if reloadMetadata && reloadMetadataFn != nil {
 			reloadMetadataFn(ctx)
+		}
+		if reloadPluginProxy && pluginMgr != nil {
+			pluginMgr.RefreshProxyConfig()
 		}
 		if reloadLex && lexEngine != nil && database != nil {
 			lexEngine.UpdateOptions(api.LoadNeoLexOptions(ctx, database))

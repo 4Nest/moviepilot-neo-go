@@ -396,9 +396,11 @@ type Config struct {
 	EnableInternalCron    bool          // 是否启用内置轻量 5 段 Cron 触发器
 	OfficialRegistryURL   string        // 内置官方源 registry.json URL（空则使用默认内置地址）
 	OfficialPublicKey         string        // 内置官方源 ed25519 公钥 hex（空则使用内置常量）
-	ProxySignSecret           []byte        // 短时代理 URL 签名 HMAC 密钥（空则每次启动随机生成 32 字节）
-	HTTPClient                *http.Client  // 拉取插件源与下载安装包的 HTTP 客户端（可选，供测试覆盖）
-	AllowLocalRegistryForTest bool          // 仅单测使用：允许本地 httptest.NewServer 作为插件源与下载代理
+	ProxySignSecret           []byte                         // 短时代理 URL 签名 HMAC 密钥（空则每次启动随机生成 32 字节）
+	HTTPClient                *http.Client                   // 拉取插件源与下载安装包的 HTTP 客户端（可选，供测试覆盖）
+	ProxyURLProvider          func(context.Context) string   // 动态全局网络代理提供函数（如 PROXY_HOST；空则回退环境变量 HTTP_PROXY/HTTPS_PROXY/NO_PROXY）
+	GitHubProxyProvider       func(context.Context) string   // 动态系统 GitHub 加速前缀提供函数（如 GITHUB_PROXY；PluginDownloadProxy 留空时自动回退）
+	AllowLocalRegistryForTest bool                           // 仅单测使用：允许本地 httptest.NewServer 作为插件源与下载代理
 }
 
 func (c *Config) applyDefaults() {
