@@ -70,6 +70,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   HEADER_TAB_SLOT_ID,
+  InlineNote,
   NeoLogoMark,
   Popover,
   PopoverContent,
@@ -103,6 +104,8 @@ import {
 } from '@/stores/uiStore'
 import { normalizeLogScopesResponse, type RawLogScopesPayload } from '@/features/logs/logScopes'
 import { loadStoredSearchSelection } from '@/features/search/searchSelection'
+import { SITE_AUTH_SETTINGS_PATH } from '@/features/sites/SiteAuthRequiredNotice'
+import { invalidateSiteAuthQueries } from '@/features/sites/useSiteAuthStatus'
 import { ShortcutToolsMenu } from './ShortcutToolsMenu'
 import type { ActiveShortcutModal } from './ShortcutModals'
 import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
@@ -2266,7 +2269,7 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
     },
     onSuccess: res => {
       toast.success(res?.message || '站点认证复验成功')
-      void queryClient.invalidateQueries({ queryKey: ['site', 'auth'] })
+      invalidateSiteAuthQueries(queryClient)
     },
     onError: err => toast.error(err instanceof Error ? err.message : '复验请求失败'),
   })
@@ -2306,19 +2309,29 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
               </div>
             </Well>
           )}
+          {!authQ.isLoading && status && !status.authenticated && (
+            <InlineNote tone="warn">
+              当前尚未完成站点认证，私有站点管理、资源搜索与自动订阅暂不可用，请点击下方前往站点配置完成认证。
+            </InlineNote>
+          )}
         </DialogBody>
         <DialogFooter className="justify-between">
           <Button
-            variant="ghost"
+            variant={status && !status.authenticated ? 'primary' : 'ghost'}
             size="sm"
             onClick={() => {
               onOpenChange(false)
-              navigate('/sites')
+              navigate(SITE_AUTH_SETTINGS_PATH)
             }}
           >
-            前往站点管理
+            {status && !status.authenticated ? '前往配置站点认证' : '前往站点配置'}
           </Button>
-          <Button variant="primary" size="sm" loading={reverifyMut.isPending} onClick={() => reverifyMut.mutate()}>
+          <Button
+            variant={status && !status.authenticated ? 'secondary' : 'primary'}
+            size="sm"
+            loading={reverifyMut.isPending}
+            onClick={() => reverifyMut.mutate()}
+          >
             <ShieldCheck className="h-3.5 w-3.5" />
             立即复验
           </Button>

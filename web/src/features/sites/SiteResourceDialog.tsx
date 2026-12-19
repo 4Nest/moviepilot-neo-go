@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Filter,
   HardDrive,
+  KeyRound,
   Loader2,
   MoreHorizontal,
   RefreshCw,
@@ -51,6 +52,8 @@ import {
   getSiteResourceItemKey,
   normalizeSiteResourceItem,
 } from './siteHelpers'
+import { SITE_AUTH_SETTINGS_PATH } from './SiteAuthRequiredNotice'
+import { isSiteAuthRequiredSignal } from './useSiteAuthStatus'
 
 type ResourceSortKey = 'default' | 'pubdate' | 'seeders' | 'size'
 
@@ -699,26 +702,41 @@ export function SiteResourceDialog({
                   ))}
                 </div>
               ) : fetchError && results.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center p-5">
+                <div className="h-full flex flex-col items-center justify-center p-5 gap-2">
                   <QueryErrorState
                     framed={false}
-                    title="拉取站点资源失败"
+                    title={isSiteAuthRequiredSignal(fetchError) ? '尚未完成站点认证' : '拉取站点资源失败'}
                     error={fetchError}
                     onRetry={() => void fetchSiteResources(site, keyword)}
                     retrying={loading}
                     className="py-4"
                   />
-                  <Button
-                    size="sm"
-                    variant="tonal"
-                    onClick={() => {
-                      onOpenChange(false)
-                      onEditSite(site)
-                    }}
-                  >
-                    <Edit3 className="h-3.5 w-3.5" />
-                    编辑站点凭据
-                  </Button>
+                  <div className="flex items-center gap-2 flex-wrap justify-center">
+                    {isSiteAuthRequiredSignal(fetchError) && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => {
+                          onOpenChange(false)
+                          navigate(SITE_AUTH_SETTINGS_PATH)
+                        }}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        前往站点认证
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="tonal"
+                      onClick={() => {
+                        onOpenChange(false)
+                        onEditSite(site)
+                      }}
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      编辑站点凭据
+                    </Button>
+                  </div>
                 </div>
               ) : visibleItems.length === 0 ? (
                 <EmptyState

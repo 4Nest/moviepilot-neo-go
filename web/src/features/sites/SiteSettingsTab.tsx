@@ -1,11 +1,9 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  CheckCircle2,
   Copy,
   KeyRound,
   Mail,
-  RefreshCw,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -15,11 +13,11 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  InlineNote,
   Input,
   Label,
   NumberInput,
   QueryErrorState,
-  Select,
   Switch,
   UnsavedChangesBar,
   cn,
@@ -30,6 +28,7 @@ import {
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteAuthStatus, SiteStatisticItem } from '@/lib/api/types'
+import { SiteAuthForm } from './SiteAuthForm'
 import {
   getApiFailureMessage,
   normalizeSiteAuthStatus,
@@ -59,6 +58,16 @@ export function SiteSettingsTab({
 }: SiteSettingsTabProps) {
   const qc = useQueryClient()
   const formId = useId()
+  const siteAuthSectionRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (window.location.hash !== '#site-auth') return
+    const timer = window.setTimeout(() => {
+      siteAuthSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [])
 
   const siteAuthQ = useQuery({
     queryKey: ['sites', 'auth'],
@@ -89,10 +98,6 @@ export function SiteSettingsTab({
       return (res?.data?.value ?? res?.data ?? res ?? {}) as Record<string, any>
     },
   })
-
-  // 站点认证
-  const [authSiteKey, setAuthSiteKey] = useState('')
-  const [authParams, setAuthParams] = useState<Record<string, string>>({})
 
   // CookieCloud 同步卡字段
   const [ccEnableLocal, setCcEnableLocal] = useState(false)
@@ -164,15 +169,6 @@ export function SiteSettingsTab({
   }, [envQ.data, siteNetQ.data])
 
   useEffect(() => {
-    const auth = siteAuthQ.data
-    if (!auth) return
-    if (!authSiteKey) {
-      const def = auth.primary_site || auth.available_sites[0]?.site || ''
-      if (def) setAuthSiteKey(def)
-    }
-  }, [siteAuthQ.data, authSiteKey])
-
-  useEffect(() => {
     if (!envQ.data) return
     setCcEnableLocal(baseline.ccEnableLocal)
     setCcHost(baseline.ccHost)
@@ -199,11 +195,6 @@ export function SiteSettingsTab({
     baseline.siteMessageEnabled,
     baseline.siteMessageInterval,
   ])
-
-  const selectedAuthSpec = useMemo(() => {
-    const list = siteAuthQ.data?.available_sites || []
-    return list.find(s => s.site === authSiteKey) || null
-  }, [siteAuthQ.data?.available_sites, authSiteKey])
 
   const configLoadError = envQ.isError || siteNetQ.isError
   const dataReady = Boolean(envQ.data && siteNetQ.data) && !configLoadError
@@ -266,38 +257,6 @@ export function SiteSettingsTab({
     setSiteMessageEnabled(baseline.siteMessageEnabled)
     setSiteMessageInterval(baseline.siteMessageInterval)
   }
-
-  const siteAuthMut = useMutation({
-    mutationFn: async () => {
-      if (!authSiteKey) throw new Error('请选择认证站点')
-      const res = await api.post<unknown>('site/auth', {
-        site: authSiteKey,
-        params: authParams,
-      })
-      const fail = getApiFailureMessage(res, '站点认证失败')
-      if (fail) throw new Error(fail)
-      return res
-    },
-    onSuccess: () => {
-      toast.success('站点认证已通过')
-      void qc.invalidateQueries({ queryKey: ['sites', 'auth'] })
-    },
-    onError: err => toast.error(err instanceof Error ? err.message : '站点认证失败，请核对凭据后重试'),
-  })
-
-  const reverifyAuthMut = useMutation({
-    mutationFn: async () => {
-      const res = await api.post<unknown>('site/auth/reverify')
-      const fail = getApiFailureMessage(res, '站点认证复验失败，请稍后重试')
-      if (fail) throw new Error(fail)
-      return res
-    },
-    onSuccess: () => {
-      toast.success('站点认证复验通过')
-      void qc.invalidateQueries({ queryKey: ['sites', 'auth'] })
-    },
-    onError: err => toast.error(err instanceof Error ? err.message : '站点认证复验失败，请稍后重试'),
-  })
 
   // CookieCloud 同步卡独立保存：绝不写入未保存的 sentinel_fail_threshold
   const saveCookieCloudMut = useMutation({
@@ -440,7 +399,6 @@ export function SiteSettingsTab({
 
   const circuitSites = stats.filter(s => s.circuit_open || (s.consecutive_fails || 0) > 0)
   const savingAny = saveCookieCloudMut.isPending || saveSentinelMut.isPending || saveAllDirtyMut.isPending
-  const hasAuthParamInput = Object.values(authParams).some(v => v.trim().length > 0)
 
   return (
     <div className="space-y-4">
@@ -650,7 +608,11 @@ export function SiteSettingsTab({
         </section>
 
         {/* Card 2: 站点认证 */}
-        <section className="mp-setting-card overflow-hidden xl:col-span-5 flex flex-col">
+        <section
+          id="site-auth"
+          ref={siteAuthSectionRef}
+          className="mp-setting-card overflow-hidden xl:col-span-5 flex flex-col scroll-mt-20"
+        >
           <header className="px-4 sm:px-[18px] py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldCheck className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" aria-hidden="true" />
@@ -670,79 +632,21 @@ export function SiteSettingsTab({
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={reverifyAuthMut.isPending}
-                onClick={() => reverifyAuthMut.mutate()}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                复验
-              </Button>
-              <Button
-                size="sm"
-                variant={!isDirty && hasAuthParamInput ? 'primary' : 'secondary'}
-                disabled={!authSiteKey}
-                loading={siteAuthMut.isPending}
-                onClick={() => siteAuthMut.mutate()}
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                提交认证
-              </Button>
-            </div>
           </header>
 
           <div className="p-[18px] space-y-3.5 flex-1">
-            <div>
-              <Label htmlFor={`${formId}-auth-site`}>认证站点</Label>
-              <Select
-                id={`${formId}-auth-site`}
-                value={authSiteKey}
-                onValueChange={v => {
-                  setAuthSiteKey(v)
-                  setAuthParams({})
-                }}
-                placeholder="选择支持的认证站点"
-                options={(siteAuthQ.data?.available_sites || []).map(s => ({
-                  value: s.site,
-                  label: s.name || s.site,
-                }))}
-              />
-            </div>
-            {selectedAuthSpec?.params.map(p => {
-              const val = authParams[p.key] || ''
-              return (
-                <div key={p.key}>
-                  <Label htmlFor={`${formId}-auth-param-${p.key}`}>{p.label}</Label>
-                  <div className="relative">
-                    <Input
-                      id={`${formId}-auth-param-${p.key}`}
-                      type="text"
-                      value={val}
-                      onChange={e => setAuthParams(prev => ({ ...prev, [p.key]: e.target.value }))}
-                      placeholder={p.placeholder || `输入 ${p.label}`}
-                      className={cn('font-mono text-xs mp-privacy', val && 'pr-8')}
-                    />
-                    {val && (
-                      <button
-                        type="button"
-                        title={`复制 ${p.label}`}
-                        aria-label={`复制 ${p.label}`}
-                        onClick={async () => {
-                          const ok = await copyTextToClipboard(val)
-                          if (ok) toast.info(`已复制 ${p.label}`)
-                          else toast.error(`复制 ${p.label} 失败，请手动选中复制`)
-                        }}
-                        className={INLINE_COPY_BTN_CLS}
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
+            {siteAuthQ.data && !siteAuthQ.data.authenticated && (
+              <InlineNote tone="warn">
+                尚未完成站点认证，请任选下方支持的认证站点并填写对应凭据，验证通过后即可解锁私有站点管理、资源搜索与自动订阅功能。
+              </InlineNote>
+            )}
+            <SiteAuthForm
+              initialStatus={siteAuthQ.data ?? null}
+              fetchOnMount={!siteAuthQ.data}
+              showReverifyAction
+              submitLabel="提交认证"
+              submitVariant={!isDirty ? 'primary' : 'secondary'}
+            />
           </div>
         </section>
       </div>

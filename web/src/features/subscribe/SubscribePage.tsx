@@ -74,6 +74,8 @@ import { api } from '@/lib/api/client'
 import type { MediaItem, SubscribeCalendarItem, SubscribeItem, SubscribeSearchStatusesResponse } from '@/lib/api/types'
 import { formatEpisodeNumbersRange } from '@/lib/formatEpisodes'
 import { useUIStore } from '@/stores/uiStore'
+import { SiteAuthRequiredNotice } from '@/features/sites/SiteAuthRequiredNotice'
+import { isSiteAuthRequiredSignal } from '@/features/sites/useSiteAuthStatus'
 import { SubscribeCard } from './SubscribeCard'
 import { SubscribeDecisionDialog } from './SubscribeDecisionDialog'
 import { SubscribeFilesDialog } from './SubscribeFilesDialog'
@@ -500,14 +502,19 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   })
 
   const refreshMut = useMutation({
-    mutationFn: () => api.get<ApiWriteResult>('subscribe/refresh'),
+    mutationFn: () =>
+      api.get<ApiWriteResult & { data?: { code?: string; skipped_private_sites?: number } }>('subscribe/refresh'),
     onSuccess: async res => {
       const errMsg = getApiFailureMessage(res, '刷新请求失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
-      toast.success(res?.message || '已触发全量订阅状态刷新')
+      if (isSiteAuthRequiredSignal(res) || (res?.data?.skipped_private_sites ?? 0) > 0) {
+        toast.warning(res?.message || '尚未完成站点认证，已跳过私有站点订阅刷新，请先完成站点认证')
+      } else {
+        toast.success(res?.message || '已触发全量订阅状态刷新')
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['subscribe', 'list'] }),
         queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] }),
@@ -1664,6 +1671,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       </div>
 
       {/* 移动与平板端（<xl）明置 2 段式类型切换，不再隐藏在 H1 旁下拉箭头 */}
+      <SiteAuthRequiredNotice
+        description="当前尚未完成站点认证，私有站点的自动订阅刷新与手动检索暂不可用，请先完成站点认证以解锁自动追更。"
+      />
+
       <div className="xl:hidden">
         <SegmentedControl<'电视剧' | '电影'>
           size="sm"

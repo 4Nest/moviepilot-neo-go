@@ -63,6 +63,7 @@ import {
   SiteStatsDialog,
 } from './SiteEditDialog'
 import { SiteSettingsTab } from './SiteSettingsTab'
+import { SiteAuthRequiredNotice } from './SiteAuthRequiredNotice'
 import {
   SITE_STATUS_FILTER_OPTIONS,
   getApiFailureMessage,
@@ -685,6 +686,17 @@ export default function SitesPage() {
 
       {activeTab === 'list' ? (
         <div className="space-y-3.5">
+          <SiteAuthRequiredNotice
+            description="当前尚未完成站点认证，私有站点测活、资源浏览、CookieCloud 自动同步及用户数据刷新暂不可用，请先完成站点认证。"
+            actionLabel="立即配置站点认证"
+            onAction={() => {
+              setActiveTab('setting')
+              if (typeof window !== 'undefined') {
+                window.location.hash = '#site-auth'
+              }
+            }}
+          />
+
           {/* 单层收敛工作栏：零站点时自动隐藏；移动端首行仅保留搜索框 + 筛选折叠按钮 */}
           {sites.length > 0 && (
             <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2">

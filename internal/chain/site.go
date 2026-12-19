@@ -138,6 +138,31 @@ func (c *SiteChain) AuthStatus() indexer.SiteAuthStatus {
 	return c.auth.Status()
 }
 
+// HasAuthManager 报告当前 SiteChain 是否装配了站点认证管理器。
+func (c *SiteChain) HasAuthManager() bool {
+	return c != nil && c.auth != nil
+}
+
+// IsSitePublic 判定站点是否为公开站（runtime 显式标记或内置目录标记 public=true）。
+func (c *SiteChain) IsSitePublic(domain, rawURL string, runtimePublic bool) bool {
+	if runtimePublic {
+		return true
+	}
+	if c == nil || c.registry == nil {
+		return false
+	}
+	key := firstNonEmptyStr(domain, rawURL)
+	if key == "" {
+		return false
+	}
+	return c.registry.IsCatalogSitePublic(key)
+}
+
+// CountAuthSkippedSites 统计因 authLevel < 2 未通过站点认证而被跳过的已启用私有站点数量。
+func (c *SiteChain) CountAuthSkippedSites(ctx context.Context, filterSiteIDs []int64, requireRSS bool) int {
+	return c.countAuthSkippedSites(ctx, filterSiteIDs, requireRSS)
+}
+
 // ReverifyAuth 立即触发手动强制认证复验（对应 POST /api/v1/site/auth/reverify）。
 func (c *SiteChain) ReverifyAuth(ctx context.Context) (indexer.AuthResult, error) {
 	if c.auth == nil {
