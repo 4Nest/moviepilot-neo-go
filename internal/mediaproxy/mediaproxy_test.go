@@ -661,7 +661,7 @@ func TestCaseInsensitiveClientRoutesAndWebSocketHalfCloseNoLeak(t *testing.T) {
 		FileSize:     5_000_000,
 		Container:    "mkv",
 		RuntimeTicks: 20_000_000_000,
-		Streams:      []domain.MediaStream{{Index: 0, Type: "Video", Codec: "hevc"}},
+		Streams:      []domain.MediaStream{{Index: 0, Type: "Video", Codec: "hevc", Width: 1920, Height: 1080}},
 	})
 
 	prewarmCh := make(chan string, 4)

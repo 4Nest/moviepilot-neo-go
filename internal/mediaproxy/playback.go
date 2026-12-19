@@ -34,6 +34,7 @@ type itemSourceMapping struct {
 	Container        string
 	RuntimeTicks     int64
 	IsLiveTV         bool
+	IsPrimary        bool
 	UpdatedAt        time.Time
 }
 
@@ -86,6 +87,8 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Del("Accept-Encoding") // 明文 JSON 便于快速原地改写
+	upReq.Header.Del("If-None-Match")
+	upReq.Header.Del("If-Modified-Since")
 
 	startAt := time.Now()
 	resp, err := p.httpClient.Do(upReq)
@@ -117,6 +120,9 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")
+	if etag := appendETagSuffix(w.Header().Get("ETag"), "-neowarp"); etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(rewritten)))
 	w.WriteHeader(resp.StatusCode)
@@ -145,7 +151,7 @@ func (p *Proxy) shouldBlockFFprobeOnRequest(ctx context.Context, itemID string, 
 		meta, err := p.cfg.MediaReader.GetItemMeta(ctx, p.cfg.ServerName, itemID)
 		if err == nil && meta != nil && !meta.IsLiveTV && isStrmPath(meta.Path) {
 			rec, mi := p.resolveStrmAndMediaInfo(ctx, meta.Path)
-			if rec != nil && mi != nil && len(mi.Streams) > 0 {
+			if rec != nil && !domain.IsShellMediaInfo(mi) {
 				p.saveSourceMapping(itemSourceMapping{
 					ItemID:           itemID,
 					MediaSourceID:    NormalizeMediaSourceID(meta.MediaSourceID),
@@ -258,9 +264,13 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			if mi.RuntimeTicks > 0 {
 				runtimeTicks = mi.RuntimeTicks
 			}
-			if len(mi.Streams) > 0 {
-				ms["MediaStreams"] = mi.Streams
-				p.metrics.mediaStreamsInjected.Add(1)
+			if !domain.IsShellMediaInfo(mi) {
+				existingStreams, _ := ms["MediaStreams"].([]any)
+				if merged, injected := mergeMediaStreamsForSource(existingStreams, mi.Streams); injected {
+					ms["MediaStreams"] = merged
+					calibrateDefaultStreamIndices(ms, merged)
+					p.metrics.mediaStreamsInjected.Add(1)
+				}
 			}
 		}
 		if container == "" {
@@ -330,6 +340,7 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			FileSize:         fileSize,
 			Container:        container,
 			RuntimeTicks:     runtimeTicks,
+			IsPrimary:        idx == 0,
 			UpdatedAt:        time.Now(),
 		})
 
@@ -388,6 +399,8 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Del("Accept-Encoding")
+	upReq.Header.Del("If-None-Match")
+	upReq.Header.Del("If-Modified-Since")
 
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
@@ -421,118 +434,130 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 	itemPath := strVal(doc["Path"])
 	itemType := strVal(doc["Type"])
 	seriesID := strings.TrimSpace(strVal(doc["SeriesId"]))
+	var (
+		rec *domain.StrmRecord
+		mi  *domain.StrmMediaInfo
+	)
 	if isStrmPath(itemPath) {
-		rec, mi := p.resolveStrmAndMediaInfo(r.Context(), itemPath)
-		if rec != nil {
-			if mi != nil && len(mi.Streams) > 0 {
-				if existingStreams, ok := doc["MediaStreams"].([]any); !ok || len(existingStreams) == 0 {
-					doc["MediaStreams"] = mi.Streams
-					p.metrics.mediaStreamsInjected.Add(1)
-					changed = true
-				}
+		rec, mi = p.resolveStrmAndMediaInfo(r.Context(), itemPath)
+	} else if isHTTPURL(itemPath) {
+		rec, mi = p.resolveStrmFromHTTPURL(r.Context(), itemPath)
+	}
+	if rec != nil {
+		if !domain.IsShellMediaInfo(mi) {
+			existingStreams, _ := doc["MediaStreams"].([]any)
+			if merged, injected := mergeMediaStreamsForSource(existingStreams, mi.Streams); injected {
+				doc["MediaStreams"] = merged
+				calibrateDefaultStreamIndices(doc, merged)
+				p.metrics.mediaStreamsInjected.Add(1)
+				changed = true
 			}
-			// 写入默认 itemID 映射，同时遍历 doc["MediaSources"] 按各 MediaSource.Id（兼容 Emby 4.10 解包为 Http URL 的源）分别补全并落盘映射
-			baseSize := rec.FileSize
-			baseContainer := ""
-			baseTicks := int64(0)
-			if mi != nil {
-				baseSize = firstNonZeroInt64(mi.FileSize, rec.FileSize)
-				baseContainer = mi.Container
-				baseTicks = mi.RuntimeTicks
-			}
-			savedAnyMS := false
-			if sources, ok := doc["MediaSources"].([]any); ok {
-				for i, s := range sources {
-					ms, ok := s.(map[string]any)
-					if !ok || isLiveTVMediaSource(ms) {
-						continue
-					}
-					msPath := strVal(ms["Path"])
-					normMSID := NormalizeMediaSourceID(strVal(ms["Id"]))
-					if !isStrmPath(msPath) && !isHTTPURL(msPath) && msPath != "" {
-						continue
-					}
-					msRec, msMI := rec, mi
-					if isStrmPath(msPath) && msPath != itemPath {
-						if r2, m2 := p.resolveStrmAndMediaInfo(r.Context(), msPath); r2 != nil {
-							msRec, msMI = r2, m2
-						}
-					} else if isHTTPURL(msPath) {
-						if r2, m2 := p.resolveStrmFromHTTPURL(r.Context(), msPath); r2 != nil {
-							msRec, msMI = r2, m2
-						}
-					}
-					if msMI != nil && len(msMI.Streams) > 0 {
-						if es, ok := ms["MediaStreams"].([]any); !ok || len(es) == 0 {
-							ms["MediaStreams"] = msMI.Streams
-							if msMI.Container != "" && strVal(ms["Container"]) == "" {
-								ms["Container"] = msMI.Container
-							}
-							if msMI.FileSize > 0 && int64Val(ms["Size"]) == 0 {
-								ms["Size"] = msMI.FileSize
-							}
-							if msMI.RuntimeTicks > 0 && int64Val(ms["RunTimeTicks"]) == 0 {
-								ms["RunTimeTicks"] = msMI.RuntimeTicks
-							}
-							sources[i] = ms
-							changed = true
-						}
-					}
-					msSize := baseSize
-					msContainer := baseContainer
-					msTicks := baseTicks
-					if msMI != nil {
-						msSize = firstNonZeroInt64(msMI.FileSize, msRec.FileSize)
-						msContainer = msMI.Container
-						msTicks = msMI.RuntimeTicks
-					}
-					p.saveSourceMapping(itemSourceMapping{
-						ItemID:           itemID,
-						MediaSourceID:    normMSID,
-						ItemType:         itemType,
-						SeriesID:         seriesID,
-						StorageSlug:      msRec.StorageSlug,
-						PickCode:         msRec.PickCode,
-						ShareCode:        msRec.ShareCode,
-						ShareReceiveCode: msRec.ShareReceiveCode,
-						RemoteFileID:     msRec.RemoteFileID,
-						CloudPath:        msRec.CloudPath,
-						StrmPath:         msRec.StrmPath,
-						MediaRelPath:     msRec.MediaRelPath,
-						FileSize:         msSize,
-						Container:        msContainer,
-						RuntimeTicks:     msTicks,
-						UpdatedAt:        time.Now(),
-					})
-					savedAnyMS = true
+		}
+		// 写入默认 itemID 映射，同时遍历 doc["MediaSources"] 按各 MediaSource.Id（兼容 Emby 4.10 解包为 Http URL 的源）分别补全并落盘映射
+		baseSize := rec.FileSize
+		baseContainer := ""
+		baseTicks := int64(0)
+		if mi != nil {
+			baseSize = firstNonZeroInt64(mi.FileSize, rec.FileSize)
+			baseContainer = mi.Container
+			baseTicks = mi.RuntimeTicks
+		}
+		savedAnyMS := false
+		if sources, ok := doc["MediaSources"].([]any); ok {
+			for i, s := range sources {
+				ms, ok := s.(map[string]any)
+				if !ok || isLiveTVMediaSource(ms) {
+					continue
 				}
-				if changed {
-					doc["MediaSources"] = sources
+				msPath := strVal(ms["Path"])
+				normMSID := NormalizeMediaSourceID(strVal(ms["Id"]))
+				if !isStrmPath(msPath) && !isHTTPURL(msPath) && msPath != "" {
+					continue
 				}
-			}
-			if !savedAnyMS {
+				msRec, msMI := rec, mi
+				if isStrmPath(msPath) && msPath != itemPath {
+					if r2, m2 := p.resolveStrmAndMediaInfo(r.Context(), msPath); r2 != nil {
+						msRec, msMI = r2, m2
+					}
+				} else if isHTTPURL(msPath) {
+					if r2, m2 := p.resolveStrmFromHTTPURL(r.Context(), msPath); r2 != nil {
+						msRec, msMI = r2, m2
+					}
+				}
+				if !domain.IsShellMediaInfo(msMI) {
+					es, _ := ms["MediaStreams"].([]any)
+					if merged, injected := mergeMediaStreamsForSource(es, msMI.Streams); injected {
+						ms["MediaStreams"] = merged
+						calibrateDefaultStreamIndices(ms, merged)
+						if msMI.Container != "" && strVal(ms["Container"]) == "" {
+							ms["Container"] = msMI.Container
+						}
+						if msMI.FileSize > 0 && int64Val(ms["Size"]) == 0 {
+							ms["Size"] = msMI.FileSize
+						}
+						if msMI.RuntimeTicks > 0 && int64Val(ms["RunTimeTicks"]) == 0 {
+							ms["RunTimeTicks"] = msMI.RuntimeTicks
+						}
+						sources[i] = ms
+						changed = true
+					}
+				}
+				msSize := baseSize
+				msContainer := baseContainer
+				msTicks := baseTicks
+				if msMI != nil {
+					msSize = firstNonZeroInt64(msMI.FileSize, msRec.FileSize)
+					msContainer = msMI.Container
+					msTicks = msMI.RuntimeTicks
+				}
 				p.saveSourceMapping(itemSourceMapping{
 					ItemID:           itemID,
+					MediaSourceID:    normMSID,
 					ItemType:         itemType,
 					SeriesID:         seriesID,
-					StorageSlug:      rec.StorageSlug,
-					PickCode:         rec.PickCode,
-					ShareCode:        rec.ShareCode,
-					ShareReceiveCode: rec.ShareReceiveCode,
-					RemoteFileID:     rec.RemoteFileID,
-					CloudPath:        rec.CloudPath,
-					StrmPath:         rec.StrmPath,
-					MediaRelPath:     rec.MediaRelPath,
-					FileSize:         baseSize,
-					Container:        baseContainer,
-					RuntimeTicks:     baseTicks,
+					StorageSlug:      msRec.StorageSlug,
+					PickCode:         msRec.PickCode,
+					ShareCode:        msRec.ShareCode,
+					ShareReceiveCode: msRec.ShareReceiveCode,
+					RemoteFileID:     msRec.RemoteFileID,
+					CloudPath:        msRec.CloudPath,
+					StrmPath:         msRec.StrmPath,
+					MediaRelPath:     msRec.MediaRelPath,
+					FileSize:         msSize,
+					Container:        msContainer,
+					RuntimeTicks:     msTicks,
+					IsPrimary:        i == 0,
 					UpdatedAt:        time.Now(),
 				})
+				savedAnyMS = true
 			}
-			// 阶段 1：打开电影/单集详情页 T-3s 后台异步 P0 抢跑预热
-			if p.cfg.PrewarmOnDetail {
-				p.triggerPrewarmRecord(rec, ua, ipBucket, clientIP, deviceID, "detail")
+			if changed {
+				doc["MediaSources"] = sources
 			}
+		}
+		if !savedAnyMS {
+			p.saveSourceMapping(itemSourceMapping{
+				ItemID:           itemID,
+				ItemType:         itemType,
+				SeriesID:         seriesID,
+				StorageSlug:      rec.StorageSlug,
+				PickCode:         rec.PickCode,
+				ShareCode:        rec.ShareCode,
+				ShareReceiveCode: rec.ShareReceiveCode,
+				RemoteFileID:     rec.RemoteFileID,
+				CloudPath:        rec.CloudPath,
+				StrmPath:         rec.StrmPath,
+				MediaRelPath:     rec.MediaRelPath,
+				FileSize:         baseSize,
+				Container:        baseContainer,
+				RuntimeTicks:     baseTicks,
+				IsPrimary:        true,
+				UpdatedAt:        time.Now(),
+			})
+		}
+		// 阶段 1：打开电影/单集详情页 T-3s 后台异步 P0 抢跑预热
+		if p.cfg.PrewarmOnDetail {
+			p.triggerPrewarmRecord(rec, ua, ipBucket, clientIP, deviceID, "detail")
 		}
 	} else if p.cfg.PrewarmOnDetail && strings.EqualFold(itemType, "Series") {
 		// 打开剧集详情页时异步预热首播集
@@ -550,6 +575,11 @@ func (p *Proxy) handleItemDetail(w http.ResponseWriter, r *http.Request, itemID 
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")
+	if changed {
+		if etag := appendETagSuffix(w.Header().Get("ETag"), "-neowarp"); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+	}
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(out)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(out)
@@ -581,6 +611,35 @@ func (p *Proxy) resolveStrmAndMediaInfo(ctx context.Context, strmPath string) (*
 				if rec != nil {
 					break
 				}
+			}
+		}
+	}
+	if rec == nil {
+		// 跨挂载前缀兜底：逐段剥离前导目录（最多 8 段），兼容 Emby 容器路径与 Neo 落盘路径前缀不一致
+		trimmed := strings.TrimPrefix(normPath, "/")
+		segs := strings.Split(trimmed, "/")
+		maxStrip := len(segs) - 1
+		if maxStrip > 8 {
+			maxStrip = 8
+		}
+		for i := 1; i <= maxStrip; i++ {
+			candRel := strings.Join(segs[i:], "/")
+			if candRel == "" {
+				break
+			}
+			if r2, _ := p.cfg.StrmStore.GetStrmByRelPath(ctx, candRel); r2 != nil {
+				rec = r2
+				break
+			}
+			baseNoExt := strings.TrimSuffix(candRel, path.Ext(candRel))
+			for _, ext := range []string{".mkv", ".mp4", ".ts", ".m2ts", ".iso"} {
+				if r2, _ := p.cfg.StrmStore.GetStrmByRelPath(ctx, baseNoExt+ext); r2 != nil {
+					rec = r2
+					break
+				}
+			}
+			if rec != nil {
+				break
 			}
 		}
 	}
@@ -805,20 +864,25 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 			}
 		}
 	}
-	// 兼容 path 参数（含 '+' 未编码双候选）
+	// 兼容 path 参数（保留字面 '+' 与裸 '&'）
 	rawPathVal := queryGetFold(q, "path")
 	pathCands := make([]string, 0, 3)
-	if rawPathVal != "" {
-		pathCands = append(pathCands, rawPathVal)
-	}
-	// 若 RawQuery 里带裸 '+'，用 PathUnescape 保留字面 '+'
 	if u.RawQuery != "" {
-		for _, part := range strings.Split(u.RawQuery, "&") {
-			if kv := strings.SplitN(part, "=", 2); len(kv) == 2 && strings.EqualFold(kv[0], "path") {
-				if pUnesc, err := url.PathUnescape(kv[1]); err == nil && pUnesc != "" && pUnesc != rawPathVal {
-					pathCands = append(pathCands, pUnesc)
-				}
+		safeQ := parseRawQueryPreservingPlusAndAmp(u.RawQuery)
+		if sp := strings.TrimSpace(queryGetFold(safeQ, "path")); sp != "" {
+			pathCands = append(pathCands, sp)
+		}
+	}
+	if rawPathVal != "" {
+		dup := false
+		for _, c := range pathCands {
+			if c == rawPathVal {
+				dup = true
+				break
 			}
+		}
+		if !dup {
+			pathCands = append(pathCands, rawPathVal)
 		}
 	}
 	for _, cand := range pathCands {
@@ -895,26 +959,212 @@ func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareC
 		return false
 	}
 	if pickCode != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, pickCode); mi != nil && len(mi.Streams) > 0 {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, pickCode); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if shareCode != "" && fileID != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "share:"+shareCode+":"+fileID); mi != nil && len(mi.Streams) > 0 {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "share:"+shareCode+":"+fileID); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if fileID != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "file:"+fileID); mi != nil && len(mi.Streams) > 0 {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfo(ctx, storage, "file:"+fileID); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	if relPath != "" {
-		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, relPath); mi != nil && len(mi.Streams) > 0 {
+		if mi, _ := p.cfg.StrmStore.GetStrmMediaInfoByRelPath(ctx, relPath); !domain.IsShellMediaInfo(mi) {
 			return true
 		}
 	}
 	return false
+}
+
+// mergeMediaStreamsForSource 安全合并上游 MediaStreams 与缓存流：
+// 1. 上游已包含带 Codec 的非外挂 Video/Audio 流时原样保留，绝不覆盖；
+// 2. 上游为空或仅含 IsExternal 外挂流时注入补齐 DisplayTitle/DisplayLanguage 后的缓存流；
+// 3. 原样保留所有外挂流（Index/DeliveryUrl/DeliveryMethod/IsExternal 零改动），冲突时顺移注入流 Index。
+func mergeMediaStreamsForSource(existing []any, cached []domain.MediaStream) ([]any, bool) {
+	if len(cached) == 0 {
+		return existing, false
+	}
+	var externals []map[string]any
+	usedIdx := make(map[int]bool, len(existing)+len(cached))
+	for _, it := range existing {
+		m, ok := it.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		isExt := boolVal(m["IsExternal"])
+		if !isExt {
+			typ := strings.ToLower(strings.TrimSpace(strVal(m["Type"])))
+			if (typ == "video" || typ == "audio") && strings.TrimSpace(strVal(m["Codec"])) != "" {
+				// 上游已扫描出完整非外挂音/视频流：绝对保留，不覆盖
+				return existing, false
+			}
+		} else {
+			externals = append(externals, m)
+			usedIdx[int(int64Val(m["Index"]))] = true
+		}
+	}
+
+	enriched := domain.EnrichMediaStreamsDisplay(cached)
+	out := make([]any, 0, len(enriched)+len(externals))
+	nextFree := 0
+	allocFree := func() int {
+		for usedIdx[nextFree] {
+			nextFree++
+		}
+		idx := nextFree
+		usedIdx[idx] = true
+		nextFree++
+		return idx
+	}
+	for i := range enriched {
+		s := enriched[i]
+		// 若缓存流 Index 已被外挂流占用或冲突，顺移注入流 Index，绝对不改外挂流（DeliveryUrl 中含 Index）
+		if usedIdx[s.Index] {
+			s.Index = allocFree()
+		} else {
+			usedIdx[s.Index] = true
+		}
+		raw, err := json.Marshal(s)
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) == nil && m != nil {
+			out = append(out, m)
+		}
+	}
+	for _, ext := range externals {
+		out = append(out, ext)
+	}
+	if len(out) == 0 {
+		return existing, false
+	}
+	return out, true
+}
+
+// calibrateDefaultStreamIndices 校准 MediaSource/Item 的 DefaultAudioStreamIndex 与 DefaultSubtitleStreamIndex，
+// 确保指向合并后实际存在的对应类型流，消除悬空默认索引。
+func calibrateDefaultStreamIndices(target map[string]any, streams []any) {
+	if target == nil || len(streams) == 0 {
+		return
+	}
+	audioSet := make(map[int]bool)
+	subSet := make(map[int]bool)
+	firstAudio, defaultAudio := -1, -1
+	defaultSub := -1
+	for _, it := range streams {
+		m, ok := it.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		idx := int(int64Val(m["Index"]))
+		switch strings.ToLower(strings.TrimSpace(strVal(m["Type"]))) {
+		case "audio":
+			audioSet[idx] = true
+			if firstAudio < 0 {
+				firstAudio = idx
+			}
+			if defaultAudio < 0 && boolVal(m["IsDefault"]) {
+				defaultAudio = idx
+			}
+		case "subtitle":
+			subSet[idx] = true
+			if defaultSub < 0 && boolVal(m["IsDefault"]) {
+				defaultSub = idx
+			}
+		}
+	}
+	if curAudio, ok := target["DefaultAudioStreamIndex"]; ok && curAudio != nil {
+		if !audioSet[int(int64Val(curAudio))] {
+			if defaultAudio >= 0 {
+				target["DefaultAudioStreamIndex"] = defaultAudio
+			} else if firstAudio >= 0 {
+				target["DefaultAudioStreamIndex"] = firstAudio
+			} else {
+				delete(target, "DefaultAudioStreamIndex")
+			}
+		}
+	} else if defaultAudio >= 0 {
+		target["DefaultAudioStreamIndex"] = defaultAudio
+	}
+	if curSub, ok := target["DefaultSubtitleStreamIndex"]; ok && curSub != nil {
+		curIdx := int(int64Val(curSub))
+		if curIdx >= 0 && !subSet[curIdx] {
+			if defaultSub >= 0 {
+				target["DefaultSubtitleStreamIndex"] = defaultSub
+			} else {
+				delete(target, "DefaultSubtitleStreamIndex")
+			}
+		}
+	} else if defaultSub >= 0 {
+		target["DefaultSubtitleStreamIndex"] = defaultSub
+	}
+}
+
+// parseRawQueryPreservingPlusAndAmp 解析旧版 .strm query 参数（与 strm.ParseRawQueryPreservingPlusAndAmp 等价），
+// 完整保留未编码字面 '+' 及 path 参数中的裸 '&'（如 Fast & Furious）。
+func parseRawQueryPreservingPlusAndAmp(rawQuery string) url.Values {
+	out := make(url.Values)
+	if rawQuery == "" {
+		return out
+	}
+	// 已知参数键边界，用于把 path 值内未编码的 '&' 重新拼回
+	knownKeys := map[string]bool{
+		"path": true, "pick_code": true, "pickcode": true, "storage": true,
+		"share_code": true, "receive_code": true, "file_id": true, "sig": true, "api_key": true,
+	}
+	parts := strings.Split(rawQuery, "&")
+	lastKey := ""
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if eq := strings.IndexByte(seg, '='); eq > 0 {
+			k := seg[:eq]
+			lk := strings.ToLower(k)
+			if knownKeys[lk] || lastKey != "path" {
+				v := seg[eq+1:]
+				if decoded, err := url.PathUnescape(v); err == nil {
+					out.Add(k, decoded)
+				} else {
+					out.Add(k, v)
+				}
+				lastKey = lk
+				continue
+			}
+		}
+		// 视为上一 path 参数内被裸 '&' 截断的延续片段
+		if lastKey == "path" {
+			vals := out["path"]
+			if len(vals) == 0 {
+				for k := range out {
+					if strings.EqualFold(k, "path") {
+						vals = out[k]
+						if decoded, err := url.PathUnescape(seg); err == nil {
+							vals[len(vals)-1] += "&" + decoded
+						} else {
+							vals[len(vals)-1] += "&" + seg
+						}
+						out[k] = vals
+						break
+					}
+				}
+			} else {
+				if decoded, err := url.PathUnescape(seg); err == nil {
+					vals[len(vals)-1] += "&" + decoded
+				} else {
+					vals[len(vals)-1] += "&" + seg
+				}
+				out["path"] = vals
+			}
+		}
+	}
+	return out
 }
 
 func isStrmPath(p string) bool {

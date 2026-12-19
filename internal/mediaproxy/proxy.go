@@ -42,8 +42,16 @@ var (
 	reUserItemDetail   = regexp.MustCompile(`(?i)^/(?:emby/)?users/[^/]+/items/([^/]+)$`)
 	rePlayingProgress  = regexp.MustCompile(`(?i)^/(?:emby/)?sessions/playing/progress$`)
 	reImagePath        = regexp.MustCompile(`(?i)^/(?:emby/)?items/[^/]+/images/[^/]+(?:/[^/]+)?$`)
-	reSubtitlePath     = regexp.MustCompile(`(?i)^/(?:emby/)?videos/[^/]+/[^/]+/subtitles/\d+/stream\.([^/?]+)$`)
+	reSubtitlePath     = regexp.MustCompile(`(?i)^/(?:emby/)?videos/[^/]+/[^/]+/subtitles/\d+(?:/\d+)?/stream\.([^/?]+)$`)
 	reSRTTimeLine      = regexp.MustCompile(`^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})`)
+	reBlankLineSplit   = regexp.MustCompile(`\n[ \t]*\n+`)
+	reSRTItalicOpen    = regexp.MustCompile(`(?i)<i(?:\s[^>]*)?>`)
+	reSRTItalicClose   = regexp.MustCompile(`(?i)</i>`)
+	reSRTBoldOpen      = regexp.MustCompile(`(?i)<b(?:\s[^>]*)?>`)
+	reSRTBoldClose     = regexp.MustCompile(`(?i)</b>`)
+	reSRTUnderOpen     = regexp.MustCompile(`(?i)<u(?:\s[^>]*)?>`)
+	reSRTUnderClose    = regexp.MustCompile(`(?i)</u>`)
+	reSRTHtmlTag       = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
 	reBaseHTMLCrossOrg = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
 	reGetCrossOriginFn = regexp.MustCompile(`(?i)(getCrossOriginValue\s*=\s*function\s*\([^)]*\)\s*\{)[^}]*\}`)
 	reGetCrossOriginMd = regexp.MustCompile(`(?i)(getCrossOriginValue\s*\([^)]*\)\s*\{)\s*return[^}]*\}`)
@@ -192,7 +200,11 @@ func (p *Proxy) saveSourceMapping(m itemSourceMapping) {
 	if m.MediaSourceID != "" {
 		p.byItemMS[m.ItemID+"|"+m.MediaSourceID] = m
 	}
-	p.byItemFirst[m.ItemID] = m
+	// byItemFirst 仅保留首个主版本（IsPrimary 或首次写入/已过期），不被多版本末尾项覆盖
+	prev, exists := p.byItemFirst[m.ItemID]
+	if !exists || m.IsPrimary || now.Sub(prev.UpdatedAt) > sourceMappingTTL {
+		p.byItemFirst[m.ItemID] = m
+	}
 }
 
 func (p *Proxy) evictSourceMappingsLocked(now time.Time) {
@@ -548,6 +560,7 @@ func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
+	upReq.Header.Del("Accept-Encoding")
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
 		http.Error(w, "upstream image error", http.StatusBadGateway)
@@ -616,6 +629,10 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Del("Accept-Encoding")
+	if allowASS {
+		upReq.Header.Del("If-None-Match")
+		upReq.Header.Del("If-Modified-Since")
+	}
 
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
@@ -632,11 +649,13 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 
 	ct := resp.Header.Get("Content-Type")
 	outBody := body
+	outETag := resp.Header.Get("ETag")
 	if resp.StatusCode == http.StatusOK && allowASS {
 		converted, didConvert := SafeConvertSRTToASS(body, p.cfg.ASSStyleHeader)
 		if didConvert {
 			outBody = converted
 			ct = "text/x-ssa; charset=utf-8"
+			outETag = appendETagSuffix(outETag, "-neowarp-ass")
 			p.metrics.srtConvertedToASS.Add(1)
 		} else {
 			p.metrics.srtGuardSkipped.Add(1)
@@ -644,10 +663,13 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 	}
 
 	if resp.StatusCode == http.StatusOK && len(outBody) > 0 {
-		p.subtitleCache.Set(key, outBody, ct, resp.Header.Get("ETag"))
+		p.subtitleCache.Set(key, outBody, ct, outETag)
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")
+	if outETag != "" {
+		w.Header().Set("ETag", outETag)
+	}
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
@@ -688,7 +710,8 @@ func SafeConvertSRTToASS(raw []byte, assHeader string) ([]byte, bool) {
 	}
 
 	normalized := strings.ReplaceAll(trimmed, "\r\n", "\n")
-	blocks := strings.Split(normalized, "\n\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	blocks := reBlankLineSplit.Split(normalized, -1)
 	var events strings.Builder
 	dialogueCount := 0
 
@@ -712,7 +735,11 @@ func SafeConvertSRTToASS(raw []byte, assHeader string) ([]byte, bool) {
 		startTS := formatASSTime(m[1], m[2], m[3], m[4])
 		endTS := formatASSTime(m[5], m[6], m[7], m[8])
 		textLines := lines[timeIdx+1:]
-		text := strings.Join(textLines, `\N`)
+		convertedLines := make([]string, 0, len(textLines))
+		for _, ln := range textLines {
+			convertedLines = append(convertedLines, convertSRTTextLineToASS(ln))
+		}
+		text := strings.Join(convertedLines, `\N`)
 		events.WriteString(fmt.Sprintf("Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", startTS, endTS, text))
 		dialogueCount++
 	}
@@ -724,6 +751,32 @@ func SafeConvertSRTToASS(raw []byte, assHeader string) ([]byte, bool) {
 		assHeader = defaultASSHeader
 	}
 	return []byte(assHeader + events.String()), true
+}
+
+func appendETagSuffix(etag, suffix string) string {
+	trimmed := strings.TrimSpace(etag)
+	if trimmed == "" || suffix == "" {
+		return trimmed
+	}
+	if strings.HasSuffix(trimmed, `"`) {
+		return strings.TrimSuffix(trimmed, `"`) + suffix + `"`
+	}
+	return trimmed + suffix
+}
+
+func convertSRTTextLineToASS(line string) string {
+	// 先转义文本中的字面花括号，避免与 ASS 控制标签冲突或被播放器误解析
+	s := strings.ReplaceAll(line, "{", `\{`)
+	s = strings.ReplaceAll(s, "}", `\}`)
+	// 将常见样式标签转为 ASS override tag，其余 HTML 标签（如 <font>）直接剥除
+	s = reSRTItalicOpen.ReplaceAllString(s, `{\i1}`)
+	s = reSRTItalicClose.ReplaceAllString(s, `{\i0}`)
+	s = reSRTBoldOpen.ReplaceAllString(s, `{\b1}`)
+	s = reSRTBoldClose.ReplaceAllString(s, `{\b0}`)
+	s = reSRTUnderOpen.ReplaceAllString(s, `{\u1}`)
+	s = reSRTUnderClose.ReplaceAllString(s, `{\u0}`)
+	s = reSRTHtmlTag.ReplaceAllString(s, "")
+	return s
 }
 
 func formatASSTime(hh, mm, ss, ms string) string {

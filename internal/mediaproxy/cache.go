@@ -185,8 +185,9 @@ func ExtractEmbyDeviceID(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	for _, k := range []string{"DeviceId", "deviceId", "device_id", "X-Emby-Device-Id"} {
-		if v := strings.TrimSpace(r.URL.Query().Get(k)); v != "" {
+	q := r.URL.Query()
+	for _, k := range []string{"DeviceId", "device_id", "X-Emby-Device-Id"} {
+		if v := strings.TrimSpace(queryGetFold(q, k)); v != "" {
 			return v
 		}
 	}

@@ -331,6 +331,7 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 				info.DVProfile = dvp
 			}
 			codec := normalizeCodec(strField(tr, "Format"))
+			vrBase, vrType := domain.SplitVideoRangeAndType(vr)
 			stream := domain.MediaStream{
 				Index:          sIdx,
 				Type:           "Video",
@@ -340,37 +341,50 @@ func ParseMediaInfoJSON(raw []byte, filePath string, fileSize int64) (*domain.St
 				BitRate:        int64Field(tr, "BitRate"),
 				BitDepth:       int(int64Field(tr, "BitDepth")),
 				Profile:        strField(tr, "Format_Profile"),
-				VideoRange:     vr,
-				VideoRangeType: vr,
+				VideoRange:     vrBase,
+				VideoRangeType: vrType,
 				DVProfile:      dvProfileNum,
 				IsDefault:      strings.EqualFold(strField(tr, "Default"), "Yes"),
 			}
+			domain.EnrichMediaStreamDisplay(&stream)
 			info.Streams = append(info.Streams, stream)
 		case "Audio":
 			sIdx := resolveStreamIdx(tr)
-			stream := domain.MediaStream{
-				Index:      sIdx,
-				Type:       "Audio",
-				Codec:      normalizeCodec(strField(tr, "Format")),
-				Language:   strField(tr, "Language"),
-				Title:      strField(tr, "Title"),
-				Channels:   int(int64Field(tr, "Channels")),
-				SampleRate: int(int64Field(tr, "SamplingRate")),
-				BitRate:    int64Field(tr, "BitRate"),
-				IsDefault:  strings.EqualFold(strField(tr, "Default"), "Yes"),
+			ch := int(int64Field(tr, "Channels"))
+			chLayout := strField(tr, "ChannelLayout")
+			if chLayout == "" {
+				chLayout = strField(tr, "Channels_Original")
 			}
+			stream := domain.MediaStream{
+				Index:         sIdx,
+				Type:          "Audio",
+				Codec:         normalizeCodec(strField(tr, "Format")),
+				Language:      strField(tr, "Language"),
+				Title:         strField(tr, "Title"),
+				Channels:      ch,
+				ChannelLayout: chLayout,
+				SampleRate:    int(int64Field(tr, "SamplingRate")),
+				BitRate:       int64Field(tr, "BitRate"),
+				IsDefault:     strings.EqualFold(strField(tr, "Default"), "Yes"),
+			}
+			domain.EnrichMediaStreamDisplay(&stream)
 			info.Streams = append(info.Streams, stream)
 		case "Text":
 			sIdx := resolveStreamIdx(tr)
+			subTitle := strField(tr, "Title")
+			subHI := strings.EqualFold(strField(tr, "HearingImpaired"), "Yes") ||
+				strings.Contains(strings.ToLower(subTitle), "sdh")
 			stream := domain.MediaStream{
-				Index:     sIdx,
-				Type:      "Subtitle",
-				Codec:     normalizeCodec(strField(tr, "Format")),
-				Language:  strField(tr, "Language"),
-				Title:     strField(tr, "Title"),
-				IsDefault: strings.EqualFold(strField(tr, "Default"), "Yes"),
-				IsForced:  strings.EqualFold(strField(tr, "Forced"), "Yes"),
+				Index:             sIdx,
+				Type:              "Subtitle",
+				Codec:             normalizeCodec(strField(tr, "Format")),
+				Language:          strField(tr, "Language"),
+				Title:             subTitle,
+				IsDefault:         strings.EqualFold(strField(tr, "Default"), "Yes"),
+				IsForced:          strings.EqualFold(strField(tr, "Forced"), "Yes"),
+				IsHearingImpaired: subHI,
 			}
+			domain.EnrichMediaStreamDisplay(&stream)
 			info.Streams = append(info.Streams, stream)
 		default:
 			// BUG-142：保留容器中 Other/Data/Image 等非主媒体流的原始编号递增，确保与 FFprobe stream.index 一致
@@ -402,10 +416,12 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 			CodecType      string            `json:"codec_type"`
 			CodecName      string            `json:"codec_name"`
 			Profile        string            `json:"profile"`
-			Width          int               `json:"width"`
-			Height         int               `json:"height"`
-			BitRate        string            `json:"bit_rate"`
-			Channels       int               `json:"channels"`
+			Width            int               `json:"width"`
+			Height           int               `json:"height"`
+			BitRate          string            `json:"bit_rate"`
+			PixFmt           string            `json:"pix_fmt"`
+			BitsPerRawSample string            `json:"bits_per_raw_sample"`
+			Channels         int               `json:"channels"`
 			ChannelLayout  string            `json:"channel_layout"`
 			SampleRate     string            `json:"sample_rate"`
 			ColorTransfer  string            `json:"color_transfer"`
@@ -459,7 +475,9 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 				info.DVProfile = dvp
 			}
 			br, _ := strconv.ParseInt(s.BitRate, 10, 64)
-			info.Streams = append(info.Streams, domain.MediaStream{
+			bitDepth := inferFFprobeBitDepth(s.BitsPerRawSample, s.PixFmt)
+			vrBase, vrType := domain.SplitVideoRangeAndType(vr)
+			vs := domain.MediaStream{
 				Index:          s.Index,
 				Type:           "Video",
 				Codec:          normalizeCodec(s.CodecName),
@@ -467,15 +485,18 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 				Width:          s.Width,
 				Height:         s.Height,
 				BitRate:        br,
-				VideoRange:     vr,
-				VideoRangeType: vr,
+				BitDepth:       bitDepth,
+				VideoRange:     vrBase,
+				VideoRangeType: vrType,
 				DVProfile:      dvNum,
 				IsDefault:      s.Disposition["default"] == 1,
-			})
+			}
+			domain.EnrichMediaStreamDisplay(&vs)
+			info.Streams = append(info.Streams, vs)
 		case "audio":
 			br, _ := strconv.ParseInt(s.BitRate, 10, 64)
 			sr, _ := strconv.Atoi(s.SampleRate)
-			info.Streams = append(info.Streams, domain.MediaStream{
+			as := domain.MediaStream{
 				Index:         s.Index,
 				Type:          "Audio",
 				Codec:         normalizeCodec(s.CodecName),
@@ -486,20 +507,45 @@ func ParseFFprobeJSON(raw []byte, filePath string, fileSize int64) (*domain.Strm
 				SampleRate:    sr,
 				BitRate:       br,
 				IsDefault:     s.Disposition["default"] == 1,
-			})
+			}
+			domain.EnrichMediaStreamDisplay(&as)
+			info.Streams = append(info.Streams, as)
 		case "subtitle":
-			info.Streams = append(info.Streams, domain.MediaStream{
-				Index:     s.Index,
-				Type:      "Subtitle",
-				Codec:     normalizeCodec(s.CodecName),
-				Language:  s.Tags["language"],
-				Title:     s.Tags["title"],
-				IsDefault: s.Disposition["default"] == 1,
-				IsForced:  s.Disposition["forced"] == 1,
-			})
+			subTitle := s.Tags["title"]
+			ss := domain.MediaStream{
+				Index:             s.Index,
+				Type:              "Subtitle",
+				Codec:             normalizeCodec(s.CodecName),
+				Language:          s.Tags["language"],
+				Title:             subTitle,
+				IsDefault:         s.Disposition["default"] == 1,
+				IsForced:          s.Disposition["forced"] == 1,
+				IsHearingImpaired: s.Disposition["hearing_impaired"] == 1 || strings.Contains(strings.ToLower(subTitle), "sdh"),
+			}
+			domain.EnrichMediaStreamDisplay(&ss)
+			info.Streams = append(info.Streams, ss)
 		}
 	}
 	return info, nil
+}
+
+func inferFFprobeBitDepth(bitsPerRawSample, pixFmt string) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(bitsPerRawSample)); err == nil && n > 0 {
+		return n
+	}
+	pf := strings.ToLower(strings.TrimSpace(pixFmt))
+	switch {
+	case strings.Contains(pf, "16le"), strings.Contains(pf, "16be"), strings.HasSuffix(pf, "16"):
+		return 16
+	case strings.Contains(pf, "12le"), strings.Contains(pf, "12be"), strings.HasSuffix(pf, "12"):
+		return 12
+	case strings.Contains(pf, "10le"), strings.Contains(pf, "10be"), strings.HasSuffix(pf, "10"):
+		return 10
+	case strings.HasPrefix(pf, "yuv"), strings.HasPrefix(pf, "nv12"), strings.HasPrefix(pf, "rgb"), strings.HasPrefix(pf, "bgr"):
+		return 8
+	default:
+		return 0
+	}
 }
 
 // isPlainASCIIPayload 判断采样头部是否完全由可打印 ASCII 及常见空白字符组成，
@@ -726,7 +772,9 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	info.UpdatedAt = time.Now()
 
 	if p.Store != nil {
-		_ = p.Store.UpsertStrmMediaInfo(ctx, info)
+		if err := p.Store.UpsertStrmMediaInfo(ctx, info); err != nil {
+			return fail("persist", err)
+		}
 	}
 	if p.Logger != nil {
 		p.Logger.DebugContext(ctx, fmt.Sprintf("MediaInfo 云端探测完成：%s", filepath.Base(rec.MediaRelPath)),

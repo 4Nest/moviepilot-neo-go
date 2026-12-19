@@ -2,7 +2,12 @@
 // 本包严禁依赖任何数据库驱动、网络客户端或 L1~L4 包。
 package domain
 
-import "time"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // MediaType 定义与存量 user.db / PostgreSQL 100% 兼容的中文媒体类型枚举。
 type MediaType string
@@ -293,31 +298,275 @@ type TorrentInfo struct {
 
 // MediaStream 表示精简后的单条音/视频/字幕流元数据（兼容 Emby MediaStreams 字段，压缩存于 strm_mediainfo_cache）。
 type MediaStream struct {
-	Index          int    `json:"Index"`
-	Type           string `json:"Type"` // Video | Audio | Subtitle
-	Codec          string `json:"Codec,omitempty"`
-	CodecTag       string `json:"CodecTag,omitempty"`
-	Language       string `json:"Language,omitempty"`
-	Title          string `json:"Title,omitempty"`
-	DisplayTitle   string `json:"DisplayTitle,omitempty"`
-	Width          int    `json:"Width,omitempty"`
-	Height         int    `json:"Height,omitempty"`
-	BitRate        int64  `json:"BitRate,omitempty"`
-	BitDepth       int    `json:"BitDepth,omitempty"`
-	Profile        string `json:"Profile,omitempty"`
-	Level          int    `json:"Level,omitempty"`
-	VideoRange     string `json:"VideoRange,omitempty"`
-	VideoRangeType string `json:"VideoRangeType,omitempty"`
-	DVProfile      int    `json:"DvProfile,omitempty"`
-	DVLevel        int    `json:"DvLevel,omitempty"`
-	Channels       int    `json:"Channels,omitempty"`
-	ChannelLayout  string `json:"ChannelLayout,omitempty"`
-	SampleRate     int    `json:"SampleRate,omitempty"`
-	IsDefault      bool   `json:"IsDefault,omitempty"`
-	IsForced       bool   `json:"IsForced,omitempty"`
-	IsExternal     bool   `json:"IsExternal,omitempty"`
-	DeliveryMethod string `json:"DeliveryMethod,omitempty"`
-	Path           string `json:"Path,omitempty"`
+	Index                  int    `json:"Index"`
+	Type                   string `json:"Type"` // Video | Audio | Subtitle
+	Codec                  string `json:"Codec,omitempty"`
+	CodecTag               string `json:"CodecTag,omitempty"`
+	Language               string `json:"Language,omitempty"`
+	DisplayLanguage        string `json:"DisplayLanguage,omitempty"`
+	Title                  string `json:"Title,omitempty"`
+	DisplayTitle           string `json:"DisplayTitle,omitempty"`
+	Width                  int    `json:"Width,omitempty"`
+	Height                 int    `json:"Height,omitempty"`
+	BitRate                int64  `json:"BitRate,omitempty"`
+	BitDepth               int    `json:"BitDepth,omitempty"`
+	Profile                string `json:"Profile,omitempty"`
+	Level                  int    `json:"Level,omitempty"`
+	VideoRange             string `json:"VideoRange,omitempty"`
+	VideoRangeType         string `json:"VideoRangeType,omitempty"`
+	DVProfile              int    `json:"DvProfile,omitempty"`
+	DVLevel                int    `json:"DvLevel,omitempty"`
+	Channels               int    `json:"Channels,omitempty"`
+	ChannelLayout          string `json:"ChannelLayout,omitempty"`
+	SampleRate             int    `json:"SampleRate,omitempty"`
+	IsDefault              bool   `json:"IsDefault,omitempty"`
+	IsForced               bool   `json:"IsForced,omitempty"`
+	IsHearingImpaired      bool   `json:"IsHearingImpaired,omitempty"`
+	IsExternal             bool   `json:"IsExternal,omitempty"`
+	SupportsExternalStream bool   `json:"SupportsExternalStream,omitempty"`
+	IsTextSubtitleStream   bool   `json:"IsTextSubtitleStream,omitempty"`
+	DeliveryMethod         string `json:"DeliveryMethod,omitempty"`
+	DeliveryUrl            string `json:"DeliveryUrl,omitempty"`
+	Path                   string `json:"Path,omitempty"`
+}
+
+// IsShellMediaInfo 判断探测结果是否为空壳（如纯魔数头探测：无音频、无字幕且视频无宽高），
+// 空壳结果严禁覆盖 Emby 上游完整流或阻断 Emby 现场 ffprobe。
+func IsShellMediaInfo(mi *StrmMediaInfo) bool {
+	if mi == nil || len(mi.Streams) == 0 {
+		return true
+	}
+	for _, s := range mi.Streams {
+		switch strings.ToLower(strings.TrimSpace(s.Type)) {
+		case "video":
+			if s.Width > 0 && s.Height > 0 {
+				return false
+			}
+		case "audio":
+			if strings.TrimSpace(s.Codec) != "" || s.Channels > 0 {
+				return false
+			}
+		case "subtitle":
+			if strings.TrimSpace(s.Codec) != "" || s.IsExternal {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SplitVideoRangeAndType 按 Emby 原生规范拆分动态范围：
+// VideoRange 仅放 "SDR" / "HDR"，具体格式（"HDR10" / "HDR10+" / "HLG" / "DoVi" 等）放 VideoRangeType。
+func SplitVideoRangeAndType(vr string) (videoRange, videoRangeType string) {
+	raw := strings.TrimSpace(vr)
+	if raw == "" || strings.EqualFold(raw, "SDR") {
+		return "SDR", "SDR"
+	}
+	low := strings.ToLower(raw)
+	if strings.Contains(low, "hdr") || strings.Contains(low, "dovi") || low == "dv" || strings.Contains(low, "hlg") {
+		return "HDR", raw
+	}
+	return raw, raw
+}
+
+var isoDisplayLangMap = map[string]string{
+	"en": "English", "eng": "English", "en-us": "English", "en-gb": "English",
+	"zh": "Chinese", "chi": "Chinese Simplified", "zho": "Chinese Simplified",
+	"chs": "Chinese Simplified", "sc": "Chinese Simplified",
+	"zh-cn": "Chinese Simplified", "zh-hans": "Chinese Simplified", "zh-sg": "Chinese Simplified",
+	"cht": "Chinese Traditional", "tc": "Chinese Traditional",
+	"zh-tw": "Chinese Traditional", "zh-hk": "Chinese Traditional", "zh-hant": "Chinese Traditional",
+	"yue": "Cantonese",
+	"ja":  "Japanese", "jpn": "Japanese",
+	"ko": "Korean", "kor": "Korean",
+	"fr": "French", "fre": "French", "fra": "French",
+	"de": "German", "ger": "German", "deu": "German",
+	"es": "Spanish", "spa": "Spanish",
+	"it": "Italian", "ita": "Italian",
+	"ru": "Russian", "rus": "Russian",
+	"pt": "Portuguese", "por": "Portuguese",
+	"nl": "Dutch", "dut": "Dutch", "nld": "Dutch",
+	"pl": "Polish", "pol": "Polish",
+	"sv": "Swedish", "swe": "Swedish",
+	"da": "Danish", "dan": "Danish",
+	"no": "Norwegian", "nor": "Norwegian",
+	"fi": "Finnish", "fin": "Finnish",
+	"th": "Thai", "tha": "Thai",
+	"vi": "Vietnamese", "vie": "Vietnamese",
+	"id": "Indonesian", "ind": "Indonesian",
+	"ar": "Arabic", "ara": "Arabic",
+	"tr": "Turkish", "tur": "Turkish",
+	"hi": "Hindi", "hin": "Hindi",
+	"und": "Undefined",
+}
+
+// FormatDisplayLanguage 将常见 ISO 639-1/2 或 BCP-47 语言代码映射为 Emby 原生风格展示名。
+func FormatDisplayLanguage(lang string) string {
+	trimmed := strings.TrimSpace(lang)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(strings.ReplaceAll(trimmed, "_", "-"))
+	if name, ok := isoDisplayLangMap[low]; ok {
+		return name
+	}
+	if idx := strings.IndexByte(low, '-'); idx > 0 {
+		if name, ok := isoDisplayLangMap[low[:idx]]; ok {
+			return name
+		}
+	}
+	return trimmed
+}
+
+func formatVideoResLabel(width, height int) string {
+	switch {
+	case width >= 3800 || height >= 2000:
+		return "4K"
+	case height >= 1400:
+		return "1440p"
+	case height >= 1000:
+		return "1080p"
+	case height >= 680:
+		return "720p"
+	case height >= 540:
+		return "576p"
+	case height >= 400:
+		return "480p"
+	case height > 0:
+		return strconv.Itoa(height) + "p"
+	default:
+		return ""
+	}
+}
+
+func formatAudioChannelLabel(layout string, channels int) string {
+	l := strings.TrimSpace(layout)
+	if l != "" {
+		return l
+	}
+	switch channels {
+	case 8:
+		return "7.1"
+	case 7:
+		return "6.1"
+	case 6:
+		return "5.1"
+	case 2:
+		return "stereo"
+	case 1:
+		return "mono"
+	default:
+		if channels > 0 {
+			return fmt.Sprintf("%dch", channels)
+		}
+		return ""
+	}
+}
+
+// EnrichMediaStreamDisplay 按 Emby 原生规范补齐单条流的 DisplayTitle / DisplayLanguage / VideoRange 拆分 / IsTextSubtitleStream。
+// 保留 Title 原值不覆盖；已有非空 DisplayTitle 不覆盖。
+func EnrichMediaStreamDisplay(s *MediaStream) {
+	if s == nil {
+		return
+	}
+	if s.DisplayLanguage == "" && s.Language != "" {
+		s.DisplayLanguage = FormatDisplayLanguage(s.Language)
+	}
+	typ := strings.ToLower(strings.TrimSpace(s.Type))
+	switch typ {
+	case "video":
+		rawVR := strings.TrimSpace(s.VideoRangeType)
+		if rawVR == "" {
+			rawVR = strings.TrimSpace(s.VideoRange)
+		}
+		vr, vrt := SplitVideoRangeAndType(rawVR)
+		s.VideoRange = vr
+		s.VideoRangeType = vrt
+		if strings.TrimSpace(s.DisplayTitle) == "" {
+			var parts []string
+			if res := formatVideoResLabel(s.Width, s.Height); res != "" {
+				parts = append(parts, res)
+			}
+			if c := strings.ToUpper(strings.TrimSpace(s.Codec)); c != "" {
+				parts = append(parts, c)
+			}
+			if vrt != "" {
+				parts = append(parts, vrt)
+			}
+			s.DisplayTitle = strings.Join(parts, " ")
+		}
+	case "audio":
+		if strings.TrimSpace(s.ChannelLayout) == "" && s.Channels > 0 {
+			s.ChannelLayout = formatAudioChannelLabel("", s.Channels)
+		}
+		if strings.TrimSpace(s.DisplayTitle) == "" {
+			var parts []string
+			lang := strings.TrimSpace(s.DisplayLanguage)
+			if lang != "" {
+				parts = append(parts, lang)
+			}
+			if c := strings.ToUpper(strings.TrimSpace(s.Codec)); c != "" {
+				parts = append(parts, c)
+			}
+			if ch := formatAudioChannelLabel(s.ChannelLayout, s.Channels); ch != "" {
+				parts = append(parts, ch)
+			}
+			if s.IsDefault {
+				parts = append(parts, "(默认)")
+			}
+			if len(parts) == 0 && strings.TrimSpace(s.Title) != "" {
+				parts = append(parts, strings.TrimSpace(s.Title))
+			}
+			s.DisplayTitle = strings.Join(parts, " ")
+		}
+	case "subtitle":
+		codecLow := strings.ToLower(strings.TrimSpace(s.Codec))
+		switch codecLow {
+		case "srt", "subrip", "ass", "ssa", "vtt", "webvtt", "smi", "sub":
+			s.IsTextSubtitleStream = true
+		}
+		if strings.TrimSpace(s.DisplayTitle) == "" {
+			lang := strings.TrimSpace(s.DisplayLanguage)
+			title := strings.TrimSpace(s.Title)
+			var parts []string
+			if lang != "" {
+				parts = append(parts, lang)
+			} else if title != "" {
+				parts = append(parts, title)
+			} else {
+				parts = append(parts, "Unknown")
+			}
+			if s.IsHearingImpaired && !strings.Contains(strings.ToLower(strings.Join(parts, " ")), "sdh") {
+				parts = append(parts, "SDH")
+			}
+			if s.IsDefault {
+				parts = append(parts, "(默认)")
+			}
+			if s.IsForced {
+				parts = append(parts, "(强制)")
+			}
+			if c := strings.ToUpper(codecLow); c != "" {
+				if c == "SUBRIP" {
+					c = "SRT"
+				}
+				parts = append(parts, "("+c+")")
+			}
+			s.DisplayTitle = strings.Join(parts, " ")
+		}
+	}
+}
+
+// EnrichMediaStreamsDisplay 返回补齐展示字段后的流切片副本（不修改原切片）。
+func EnrichMediaStreamsDisplay(streams []MediaStream) []MediaStream {
+	if len(streams) == 0 {
+		return nil
+	}
+	out := make([]MediaStream, len(streams))
+	copy(out, streams)
+	for i := range out {
+		EnrichMediaStreamDisplay(&out[i])
+	}
+	return out
 }
 
 // StrmMediaInfo 表示 strm_mediainfo_cache 的完整解码视图。
