@@ -3170,6 +3170,7 @@ export default function SettingsPage() {
                       max={1}
                       value={cfg.tslm_confidence}
                       onValueChange={v => setField('tslm_confidence', v)}
+                      className="min-h-[36px] sm:min-h-0"
                     />
                   </div>
                 </div>

@@ -886,4 +886,29 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
       vi.useRealTimers()
     }
   })
+
+  it('未选中日志级别按钮移除 opacity-75，采用不透明高对比前景色与语义色点', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('多站聚合搜索完成：保留 12 条')).toBeTruthy()
+    })
+
+    const debugBtn = screen.getByRole('button', { name: 'DEBUG' })
+    const errorBtn = screen.getByRole('button', { name: 'ERROR' })
+    expect(debugBtn.className).not.toContain('opacity-75')
+    expect(errorBtn.className).not.toContain('opacity-75')
+    expect(debugBtn.className).toContain('text-[var(--fg-secondary)]')
+    expect(errorBtn.className).toContain('text-[var(--fg-secondary)]')
+
+    // 点击激活 ERROR 后切换为高对比语义色
+    fireEvent.click(errorBtn)
+    expect(errorBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(errorBtn.className).toContain('text-[var(--status-err)]')
+  })
 })

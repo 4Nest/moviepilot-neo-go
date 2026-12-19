@@ -409,13 +409,13 @@ export default function PluginsPage() {
             const hasIssue = pendingGrant || hasMissingBins || isBusinessDisabled
 
             return (
-              <div
-                key={plugin.id}
-                className={cn(
-                  'group relative mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3 transition-all focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
-                  !isActive && !pendingGrant && !hasMissingBins && 'opacity-75 hover:opacity-100',
-                )}
-              >
+              <div key={plugin.id} className="mp-hover-area h-full">
+                <div
+                  className={cn(
+                    'group relative h-full mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3 transition-all focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
+                    !isActive && !pendingGrant && !hasMissingBins && 'opacity-75 hover:opacity-100',
+                  )}
+                >
                 {/* 上段：图标 + 单行名称/版本 + 启停开关与更多 */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2.5">
@@ -571,6 +571,7 @@ export default function PluginsPage() {
                     className="h-3.5 w-3.5 text-[var(--fg-muted)] opacity-45 group-hover:opacity-100 group-hover:text-[var(--accent-text)] group-hover:translate-x-0.5 transition-all shrink-0"
                     aria-hidden="true"
                   />
+                </div>
                 </div>
               </div>
             )

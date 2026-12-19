@@ -818,7 +818,7 @@ export function AddDownloadDialog({
                         }}
                         onDrop={handleDropFiles}
                         className={cn(
-                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
+                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2',
                           draggingOver
                             ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] scale-[1.005]'
                             : 'border-[var(--border-strong)] bg-[var(--surface-recessed)] hover:border-[var(--accent-primary)]/60 hover:bg-[var(--tile-hover-bg)]',

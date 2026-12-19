@@ -428,6 +428,7 @@ export default function RecommendPage() {
       <h1 className="sr-only">推荐榜单</h1>
       {/* 顶栏第二行动态 HeaderTab */}
       <HeaderTab
+        heading={false}
         items={RECOMMEND_TABS}
         value={activeTab}
         onChange={v => setActiveTab(v as RecommendTabKey)}

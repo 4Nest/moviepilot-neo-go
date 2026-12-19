@@ -2379,7 +2379,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         title={confirmDialog?.title || '请确认操作'}
         description={confirmDialog?.description}
         impacts={confirmDialog?.impacts}
-        confirmText={confirmDialog?.confirmLabel || '确认'}
+        confirmText={confirmDialog?.confirmLabel || '继续执行'}
         loading={confirmBusy}
         onConfirm={handleExecuteConfirm}
       />
