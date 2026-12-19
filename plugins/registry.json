@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
-  "updated_at": "2026-12-18T16:24:05Z",
+  "updated_at": "2026-12-19T04:31:14Z",
   "plugins": [
     {
       "id": "AutoSignIn",
@@ -156,7 +156,7 @@
     {
       "id": "FeishuWebhook",
       "name": "飞书 Webhook 机器人",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "飞书自定义群机器人 Webhook 插件：对齐内置通知场景开关矩阵与免打扰时段，支持多群分流、HMAC-SHA256 加签验签、飞书交互卡片/富文本/纯文本、@提醒、正则过滤、Web 端普通用户求片审批提醒、规则推演测试、工作流节点与 MCP 工具。",
@@ -180,24 +180,24 @@
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.0-darwin-arm64.tar.gz",
-          "sha256": "09ced44db0234aa69344fb4b1c7fc5dff650a53eec29e3fd10089f4bd9d63e58",
-          "size": 3204765
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-darwin-arm64.tar.gz",
+          "sha256": "c42d078cd13442a89f254b9c4a281a6de065a72a5f58878e30b6e9ea732cfe5b",
+          "size": 3204717
         },
         "linux/amd64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-amd64.tar.gz",
-          "sha256": "e3805ccc4d816bfd7745554cd6d01bbadab88e8d63db5117d07f970853b16ee0",
-          "size": 3422633
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-amd64.tar.gz",
+          "sha256": "2c741c3c1af2492ab71666c3c3421e3679e2a5f7952b77424f49cea7d3545d96",
+          "size": 3421545
         },
         "linux/arm/v7": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-armv7.tar.gz",
-          "sha256": "e975687300f53cb299ad293f5e0269bfb921711b4f4ac22a45178a4dd4c5a846",
-          "size": 3304693
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-armv7.tar.gz",
+          "sha256": "09afffbe056692e8ef82fe2e591eef24de48068b641b4f9de0074ed7de3d71e6",
+          "size": 3305405
         },
         "linux/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.0-linux-arm64.tar.gz",
-          "sha256": "333bc722da987437605d62f1528c5adbf2c2b34bdb5dc623fd0baad00bee266e",
-          "size": 3089772
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-arm64.tar.gz",
+          "sha256": "70d3a38b48e532c63de8eaf70878b579d7d45e19f5d2c9d3163d67a8224dc7dd",
+          "size": 3089652
         }
       }
     },
