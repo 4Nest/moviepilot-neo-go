@@ -111,7 +111,8 @@ func BuiltinJobSpecs() []BuiltinJobSpec {
 			Name:            "用户认证检查",
 			Provider:        "[系统]",
 			LogScope:        domain.ScopeSystem,
-			DefaultInterval: 10 * time.Minute,
+			DefaultInterval: 24 * time.Hour,
+			InitialDelay:    6 * time.Hour,
 		},
 		{
 			ID:              JobSiteDataRefresh,

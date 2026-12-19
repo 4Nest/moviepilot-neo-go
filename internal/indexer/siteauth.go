@@ -33,6 +33,8 @@ const (
 	SystemConfigKeySiteAuthReceipt = "SiteAuthReceipt"
 
 	DefaultAuthGraceDuration       = 30 * 24 * time.Hour
+	DefaultReverifyMinAge          = 12 * time.Hour
+	DefaultGraceReverifyBackoff    = time.Hour
 	encParamPrefix                 = "enc:v1:"
 	errUndecryptableCipherParamMsg = "认证参数包含无法被当前实例密钥解密的密文，请重新输入明文认证信息"
 )
@@ -138,6 +140,16 @@ type RemoteAuthVerifier func(ctx context.Context, siteKey string, spec AuthSiteS
 // 供已切换至 rsskey / 登录态核验的站点（如观众站）在标准 passkey RSS 返回 403 时执行真实账号验真。
 type SiteCookieLookup func(ctx context.Context, domain string) (cookie string, ua string)
 
+// ReverifyOptions 控制站点认证复验的新鲜度短路、宽限恢复退避与强制策略。
+type ReverifyOptions struct {
+	// Force 为 true 时跳过新鲜度/宽限退避门禁，始终发起实网复验并输出 INFO 日志（适用于手动接口与兼容 Reverify）。
+	Force bool
+	// MinAge 控制非强制模式下已认证票据的新鲜度窗口（<=0 时默认 DefaultReverifyMinAge = 12h）。
+	MinAge time.Duration
+	// GraceBackoff 控制处于 inGraceMode（上次网络/5xx 临时失败）时的后台恢复重试退避间隔（<=0 时默认 DefaultGraceReverifyBackoff = 1h）。
+	GraceBackoff time.Duration
+}
+
 // SiteAuthManager 纯 Go 跨平台站点认证管理器，实现 domain.SiteAuthProvider。
 type SiteAuthManager struct {
 	registry         *BundleRegistry
@@ -151,16 +163,17 @@ type SiteAuthManager struct {
 	nowFunc          func() time.Time
 	logger           *slog.Logger
 
-	mu           sync.RWMutex
-	bgWG         sync.WaitGroup
-	authLevel    int
-	receipt      *SiteAuthReceipt
-	primarySite  string
-	backupSite   string
-	inGraceMode  bool
-	lastDiagCode AuthDiagCode
-	lastMessage  string
-	lastElapsed  int64
+	mu                  sync.RWMutex
+	bgWG                sync.WaitGroup
+	authLevel           int
+	receipt             *SiteAuthReceipt
+	primarySite         string
+	backupSite          string
+	inGraceMode         bool
+	lastReverifyAttempt time.Time
+	lastDiagCode        AuthDiagCode
+	lastMessage         string
+	lastElapsed         int64
 }
 
 // SiteAuthOptions 配置 SiteAuthManager。
@@ -225,6 +238,11 @@ func (m *SiteAuthManager) SetLogger(l *slog.Logger) {
 	m.mu.Unlock()
 }
 
+// HasLogger 返回站点认证管理器是否已配置日志记录器。
+func (m *SiteAuthManager) HasLogger() bool {
+	return m.getLogger() != nil
+}
+
 func (m *SiteAuthManager) getLogger() *slog.Logger {
 	if m == nil {
 		return nil
@@ -278,10 +296,10 @@ func (m *SiteAuthManager) Status() SiteAuthStatus {
 
 // Bootstrap 启动期零阻塞验签：
 // 1. 若存在本机有效且未过期的 SiteAuthReceipt，毫秒级验签立即解锁 auth_level = 2（零网络阻塞）；
-// 2. 随后在后台异步执行 Reverify，仅当远端明确返回 invalid_credentials 才降级告警；
-// 3. 若挂载存量 user.db 有明文 UserSiteAuthParams 但尚无 Receipt，同样启动后台静默续验。
+// 2. 若票据仍在新鲜度窗口内（< DefaultReverifyMinAge）且参数已完成加密存储，跳过启动期实网复验避免每次重启都打站点；
+// 3. 若票据已超出新鲜度窗口、尚未达到 auth_level = 2 或存量参数待明文迁移，则在后台异步执行非强制 Reverify，仅明确凭据失效才降级告警。
 func (m *SiteAuthManager) Bootstrap(ctx context.Context) SiteAuthStatus {
-	savedParams, _ := m.loadStoredParams(ctx)
+	savedParams, needsEncrypt, _ := m.loadStoredParamsWithMeta(ctx)
 	if savedParams != nil {
 		m.mu.Lock()
 		m.primarySite = savedParams.Site
@@ -289,26 +307,38 @@ func (m *SiteAuthManager) Bootstrap(ctx context.Context) SiteAuthStatus {
 		m.mu.Unlock()
 	}
 
+	needAsyncReverify := savedParams != nil && strings.TrimSpace(savedParams.Site) != ""
+	now := m.nowFunc().UTC()
+
 	if rec, ok := m.loadValidReceipt(ctx); ok {
+		age := now.Sub(rec.VerifiedAt)
+		fresh := rec.AuthLevel >= 2 && age >= 0 && age < DefaultReverifyMinAge && !needsEncrypt
 		m.mu.Lock()
 		m.authLevel = rec.AuthLevel
 		m.receipt = rec
 		if m.primarySite == "" {
 			m.primarySite = rec.Site
 		}
-		m.inGraceMode = true
-		m.lastDiagCode = DiagOK
-		m.lastMessage = "离线签名票据验签通过，后台异步复验中"
+		if fresh {
+			m.inGraceMode = false
+			m.lastDiagCode = DiagOK
+			m.lastMessage = "离线签名票据仍在新鲜期内，跳过启动期实网复验"
+			needAsyncReverify = false
+		} else {
+			m.inGraceMode = true
+			m.lastDiagCode = DiagOK
+			m.lastMessage = "离线签名票据验签通过，后台异步复验中"
+		}
 		m.mu.Unlock()
 	}
 
-	if savedParams != nil && strings.TrimSpace(savedParams.Site) != "" {
+	if needAsyncReverify {
 		m.bgWG.Add(1)
 		go func() {
 			defer m.bgWG.Done()
 			reverifyCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_, _ = m.Reverify(reverifyCtx)
+			_, _ = m.ReverifyWithOptions(reverifyCtx, ReverifyOptions{Force: false})
 		}()
 	}
 	return m.Status()
@@ -519,12 +549,97 @@ func (m *SiteAuthManager) Authenticate(ctx context.Context, req UserSiteAuthPara
 	}
 }
 
-// Reverify 对已保存的认证参数执行后台复验：
+// Reverify 对已保存的认证参数执行强制实网复验（适用于手动复验入口与既有调用兼容）。
+func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
+	return m.ReverifyWithOptions(ctx, ReverifyOptions{Force: true})
+}
+
+// ReverifyIfStale 执行非强制后台复验：票据新鲜期内短路跳过实网请求，宽限期遵循退避窗口恢复尝试。
+func (m *SiteAuthManager) ReverifyIfStale(ctx context.Context) (AuthResult, error) {
+	return m.ReverifyWithOptions(ctx, ReverifyOptions{Force: false})
+}
+
+// ReverifyWithOptions 对已保存的认证参数执行复验（支持非强制新鲜度短路、宽限退避与强制实网复验）：
+// - 非强制模式且已认证（auth_level>=2 且 !inGraceMode）且票据在 MinAge 内：本地短路返回 DiagOK（0 外网请求、0 写库、0 INFO）；
+// - 非强制模式且处于宽限态（inGraceMode）：遵循 GraceBackoff 退避间隔自动尝试恢复；
 // - 网络错误 (network_error) 或站点临时维护/5xx (site_maintenance)：保持宽限期内 auth_level=2 不误降级；
 // - 明确凭据失效 (invalid_credentials) 或条件不满足 (requirement_not_met)：先尝试备用站，仍失败才降级为 1 并广播告警。
-func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
+func (m *SiteAuthManager) ReverifyWithOptions(ctx context.Context, opts ReverifyOptions) (AuthResult, error) {
+	minAge := opts.MinAge
+	if minAge <= 0 {
+		minAge = DefaultReverifyMinAge
+	}
+	graceBackoff := opts.GraceBackoff
+	if graceBackoff <= 0 {
+		graceBackoff = DefaultGraceReverifyBackoff
+	}
+
 	start := m.nowFunc()
-	saved, err := m.loadStoredParams(ctx)
+	checkNow := start.UTC()
+
+	if !opts.Force {
+		m.mu.RLock()
+		curLevel := m.authLevel
+		curInGrace := m.inGraceMode
+		curReceipt := m.receipt
+		curPrimary := m.primarySite
+		lastAttempt := m.lastReverifyAttempt
+		curDiag := m.lastDiagCode
+		curMsg := m.lastMessage
+		m.mu.RUnlock()
+
+		if curLevel >= 2 && curReceipt != nil && m.verifyReceiptSignature(*curReceipt) && checkNow.Before(curReceipt.ExpiresAt) {
+			if !curInGrace {
+				age := checkNow.Sub(curReceipt.VerifiedAt)
+				if age >= 0 && age < minAge {
+					exp := curReceipt.ExpiresAt
+					site := firstNonEmpty(curReceipt.Site, curPrimary)
+					if l := m.getLogger(); l != nil {
+						l.DebugContext(ctx, fmt.Sprintf("站点认证票据仍在新鲜期内[%s]，跳过后台实网复验", site),
+							"site", site, "diag_code", string(DiagOK), "auth_level", curLevel,
+							"verified_age_sec", int64(age.Seconds()), "min_age_sec", int64(minAge.Seconds()))
+					}
+					return AuthResult{
+						Success:    true,
+						AuthLevel:  curLevel,
+						Site:       site,
+						UsedBackup: curReceipt.UsedBackup,
+						DiagCode:   DiagOK,
+						Message:    "离线签名票据仍在有效新鲜期内，跳过本次实网复验",
+						ElapsedMs:  m.nowFunc().Sub(start).Milliseconds(),
+						GraceUntil: &exp,
+					}, nil
+				}
+			} else if !lastAttempt.IsZero() {
+				sinceAttempt := checkNow.Sub(lastAttempt)
+				if sinceAttempt >= 0 && sinceAttempt < graceBackoff {
+					exp := curReceipt.ExpiresAt
+					site := firstNonEmpty(curPrimary, curReceipt.Site)
+					diag := curDiag
+					if diag == "" {
+						diag = DiagNetworkError
+					}
+					if l := m.getLogger(); l != nil {
+						l.DebugContext(ctx, fmt.Sprintf("站点认证宽限恢复处于退避期[%s]，暂缓后台实网复验", site),
+							"site", site, "diag_code", string(diag), "auth_level", curLevel,
+							"in_grace_mode", true, "retry_after_sec", int64((graceBackoff-sinceAttempt).Seconds()))
+					}
+					return AuthResult{
+						Success:    true,
+						AuthLevel:  curLevel,
+						Site:       site,
+						UsedBackup: curReceipt.UsedBackup,
+						DiagCode:   diag,
+						Message:    firstNonEmpty(curMsg, "宽限模式退避期内，暂缓本次实网复验"),
+						ElapsedMs:  m.nowFunc().Sub(start).Milliseconds(),
+						GraceUntil: &exp,
+					}, nil
+				}
+			}
+		}
+	}
+
+	saved, needsEncrypt, err := m.loadStoredParamsWithMeta(ctx)
 	if err != nil || saved == nil || strings.TrimSpace(saved.Site) == "" {
 		return AuthResult{
 			Success:   false,
@@ -584,17 +699,21 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 			ExpiresAt:  now.Add(m.graceDuration),
 			UsedBackup: usedBackup,
 		})
-		// 透明升级旧明文存储为 AES-GCM 加密存储
-		_ = m.saveStoredParams(ctx, *saved)
+		// 仅当存量参数包含未加密明文时透明升级为 AES-GCM 加密写回，避免每次复验都随机 nonce 重复覆写配置
+		if needsEncrypt {
+			_ = m.saveStoredParams(ctx, *saved)
+		}
 		_ = m.saveReceipt(ctx, rec)
 
 		m.mu.Lock()
 		prev := m.authLevel
+		wasInGrace := m.inGraceMode
 		m.authLevel = 2
 		m.receipt = &rec
 		m.primarySite = primaryKey
 		m.backupSite = strings.ToLower(strings.TrimSpace(saved.BackupSite))
 		m.inGraceMode = false
+		m.lastReverifyAttempt = now
 		m.lastDiagCode = DiagOK
 		m.lastMessage = firstNonEmpty(msg, "复验通过")
 		m.lastElapsed = elapsed
@@ -608,9 +727,18 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 			})
 		}
 		if l := m.getLogger(); l != nil {
-			l.InfoContext(ctx, fmt.Sprintf("站点认证复验成功[%s]（诊断码：%s）", activeSite, DiagOK),
+			logMsg := fmt.Sprintf("站点认证复验成功[%s]（诊断码：%s）", activeSite, DiagOK)
+			logAttrs := []any{
 				"site", activeSite, "primary_site", primaryKey, "used_backup", usedBackup,
-				"diag_code", string(DiagOK), "auth_level", 2, "span_ms", elapsed)
+				"diag_code", string(DiagOK), "auth_level", 2, "span_ms", elapsed,
+			}
+			// 非强制后台例行复验在认证状态无跃迁时降级 DEBUG，避免周期巡检刷屏；
+			// 状态跃迁、宽限期恢复、切换备用站或手动强制触发维持 INFO。
+			if !opts.Force && prev == 2 && !wasInGrace && !usedBackup {
+				l.DebugContext(ctx, logMsg, logAttrs...)
+			} else {
+				l.InfoContext(ctx, logMsg, logAttrs...)
+			}
 		}
 		exp := rec.ExpiresAt
 		return AuthResult{
@@ -628,6 +756,7 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 	// 关键容错防伪掉认证：网络异常或站点 5xx 维护期间，只要本地签名票据仍在 30 天宽限期内，绝不降级！
 	if diag == DiagNetworkError || diag == DiagSiteMaintenance {
 		m.mu.Lock()
+		m.lastReverifyAttempt = now
 		hasValidGrace := m.receipt != nil && m.verifyReceiptSignature(*m.receipt) && now.Before(m.receipt.ExpiresAt)
 		if hasValidGrace {
 			graceMsg := fmt.Sprintf("站点临时异常（%s），继续沿用 30 天离线宽限票据：%s", diag, msg)
@@ -679,6 +808,7 @@ func (m *SiteAuthManager) Reverify(ctx context.Context) (AuthResult, error) {
 	m.authLevel = 1
 	m.inGraceMode = false
 	m.receipt = nil
+	m.lastReverifyAttempt = now
 	m.lastDiagCode = diag
 	m.lastMessage = msg
 	m.lastElapsed = elapsed
@@ -1200,36 +1330,48 @@ func (m *SiteAuthManager) saveStoredParams(ctx context.Context, req UserSiteAuth
 }
 
 func (m *SiteAuthManager) loadStoredParams(ctx context.Context) (*UserSiteAuthParams, error) {
+	parsed, _, err := m.loadStoredParamsWithMeta(ctx)
+	return parsed, err
+}
+
+func (m *SiteAuthManager) loadStoredParamsWithMeta(ctx context.Context) (*UserSiteAuthParams, bool, error) {
 	if m.store == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	rawVal, ok, err := m.store.GetConfig(ctx, SystemConfigKeyUserSiteAuthParams)
 	if err != nil || !ok || rawVal == nil {
-		return nil, err
+		return nil, false, err
 	}
 	rawBytes, err := json.Marshal(rawVal)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var parsed UserSiteAuthParams
 	if err := json.Unmarshal(rawBytes, &parsed); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	needsEncrypt := false
 	for k, v := range parsed.Params {
+		if v != "" && !strings.HasPrefix(v, encParamPrefix) {
+			needsEncrypt = true
+		}
 		dv, derr := m.DecryptParamValue(v)
 		if derr != nil {
-			return nil, derr
+			return nil, false, derr
 		}
 		parsed.Params[k] = dv
 	}
 	for k, v := range parsed.BackupParams {
+		if v != "" && !strings.HasPrefix(v, encParamPrefix) {
+			needsEncrypt = true
+		}
 		dv, derr := m.DecryptParamValue(v)
 		if derr != nil {
-			return nil, derr
+			return nil, false, derr
 		}
 		parsed.BackupParams[k] = dv
 	}
-	return &parsed, nil
+	return &parsed, needsEncrypt, nil
 }
 
 func (m *SiteAuthManager) saveReceipt(ctx context.Context, rec SiteAuthReceipt) error {

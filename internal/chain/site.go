@@ -54,10 +54,11 @@ type SiteChain struct {
 	msgCheckMu    sync.Mutex
 }
 
-// SetLogger 注入站点与 RSS 抓取日志记录器，并透传至认证管理器与用户数据引擎。
+// SetLogger 注入站点与 RSS 抓取日志记录器，并透传至用户数据引擎；
+// 若认证管理器已配置独立日志器（如系统核心 ScopeSystem），则保留其归属不被覆盖。
 func (c *SiteChain) SetLogger(l *slog.Logger) {
 	c.logger = l
-	if c.auth != nil {
+	if c.auth != nil && !c.auth.HasLogger() {
 		c.auth.SetLogger(l)
 	}
 	if c.userdata != nil {
@@ -137,12 +138,25 @@ func (c *SiteChain) AuthStatus() indexer.SiteAuthStatus {
 	return c.auth.Status()
 }
 
-// ReverifyAuth 立即触发后台/手动认证复验。
+// ReverifyAuth 立即触发手动强制认证复验（对应 POST /api/v1/site/auth/reverify）。
 func (c *SiteChain) ReverifyAuth(ctx context.Context) (indexer.AuthResult, error) {
 	if c.auth == nil {
 		return indexer.AuthResult{Success: false, AuthLevel: 1}, fmt.Errorf("认证管理器未初始化")
 	}
 	return c.auth.Reverify(ctx)
+}
+
+// ReverifyAuthIfStale 执行非强制后台例行复验：票据新鲜期内短路跳过实网请求，避免高频打点。
+func (c *SiteChain) ReverifyAuthIfStale(ctx context.Context) (indexer.AuthResult, error) {
+	return c.ReverifyAuthWithOptions(ctx, indexer.ReverifyOptions{Force: false})
+}
+
+// ReverifyAuthWithOptions 按指定新鲜度/退避策略触发认证复验。
+func (c *SiteChain) ReverifyAuthWithOptions(ctx context.Context, opts indexer.ReverifyOptions) (indexer.AuthResult, error) {
+	if c.auth == nil {
+		return indexer.AuthResult{Success: false, AuthLevel: 1}, fmt.Errorf("认证管理器未初始化")
+	}
+	return c.auth.ReverifyWithOptions(ctx, opts)
 }
 
 // ResolveActiveSites 返回当前认证等级下全部可用的已激活站点（按优先级排序、深拷贝防污染）。
