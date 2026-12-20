@@ -142,8 +142,16 @@ type userLastSearchEntry struct {
 // Server 封装 L4 HTTP 路由树、中间件链与按用户隔离的最近搜索结果缓存。
 type Server struct {
 	deps Dependencies
-	mux  *http.ServeMux
+	mux  *trackedServeMux
 	root http.Handler
+
+	registeringRoutes bool
+	pendingAuthLevel  routeAuthLevel
+	pendingAuthSet    bool
+
+	openAPIMu            sync.RWMutex
+	openAPICachedVersion string
+	openAPICachedBytes   []byte
 
 	tgMu sync.RWMutex
 
@@ -242,14 +250,16 @@ func NewServer(deps Dependencies) *Server {
 
 	s := &Server{
 		deps:           deps,
-		mux:            http.NewServeMux(),
 		imgProxyClient: notify.NewSSRFSafeHTTPClient(10*time.Second, false),
 		restartDelay:   250 * time.Millisecond,
 	}
+	s.mux = newTrackedServeMux(s)
+	s.registeringRoutes = true
 	s.registerCoreRoutes()
+	s.registeringRoutes = false
 	for _, reg := range deps.ExtraRegistrars {
 		if reg != nil {
-			reg(s.mux, s)
+			reg(s.mux.ServeMux, s)
 		}
 	}
 	s.registerSPAFallback()
@@ -440,6 +450,7 @@ func (s *Server) registerCoreRoutes() {
 	s.registerWorkflowPluginMCPRoutes()  // /workflow, /plugin, /mcp
 	s.registerCloudWarpNotifyRoutes()    // /cloud, /mediaproxy, /redirect, /message, /notification, /webhook
 	s.registerLegacyParityRoutes()       // 老 Neo 1:1 复刻补齐端点
+	s.registerOpenAPIRoutes()            // /api/v1/openapi.json, /openapi.json 内置 OpenAPI 3.0.3 规范
 }
 
 // APIResponse 100% 对齐存量 schemas.Response 信封结构。

@@ -1396,65 +1396,71 @@ func decodeTorrentBase64Payload(raw string) ([]byte, error) {
 	return nil, errors.New("torrent_content Base64 解码失败")
 }
 
+type downloadTorrentInPayload struct {
+	Title          flexJSONString      `json:"title"`
+	Description    flexJSONString      `json:"description"`
+	Enclosure      flexJSONString      `json:"enclosure"`
+	PageURL        flexJSONString      `json:"page_url"`
+	Site           any                 `json:"site"`
+	SiteName       flexJSONString      `json:"site_name"`
+	SiteCookie     flexJSONString      `json:"site_cookie"`
+	SiteUA         flexJSONString      `json:"site_ua"`
+	SiteProxy      flexJSONBool        `json:"site_proxy"`
+	SitePublic     flexJSONBool        `json:"site_public"`
+	SiteDownloader flexJSONString      `json:"site_downloader"`
+	Size           flexJSONFloat64     `json:"size"`
+	Seeders        flexJSONInt         `json:"seeders"`
+	VolumeFactor   flexJSONString      `json:"volume_factor"`
+	HitAndRun      flexJSONBool        `json:"hit_and_run"`
+	Labels         flexJSONStringSlice `json:"labels"`
+	PubDate        flexJSONString      `json:"pubdate"`
+	FreeDate       flexJSONString      `json:"freedate"`
+	Category       flexJSONString      `json:"category"`
+	TorrentContent flexJSONString      `json:"torrent_content"`
+}
+
+type downloadMediaInPayload struct {
+	Title        flexJSONString `json:"title"`
+	Year         flexJSONString `json:"year"`
+	Type         flexJSONString `json:"type"`
+	Category     flexJSONString `json:"category"`
+	TMDBID       flexJSONInt    `json:"tmdbid"`
+	TMDBIDAlt    flexJSONInt    `json:"tmdb_id"`
+	Season       *flexJSONInt   `json:"season"`
+	Seasons      flexJSONString `json:"seasons"`
+	Episodes     flexJSONString `json:"episodes"`
+	PosterPath   flexJSONString `json:"poster_path"`
+	BackdropPath flexJSONString `json:"backdrop_path"`
+	Poster       flexJSONString `json:"poster"`
+	Image        flexJSONString `json:"image"`
+}
+
+type downloadAddRequest struct {
+	Downloader     flexJSONString            `json:"downloader"`
+	Enclosure      flexJSONString            `json:"enclosure"`
+	URL            flexJSONString            `json:"url"`
+	Magnet         flexJSONString            `json:"magnet"`
+	TorrentContent flexJSONString            `json:"torrent_content"`
+	FileName       flexJSONString            `json:"filename"`
+	SavePath       flexJSONString            `json:"save_path"`
+	Category       flexJSONString            `json:"category"`
+	Tags           flexJSONStringSlice       `json:"tags"`
+	Labels         flexJSONStringSlice       `json:"labels"`
+	TName          flexJSONString            `json:"tname"`
+	Title          flexJSONString            `json:"title"`
+	Username       flexJSONString            `json:"username"`
+	TorrentIn      *downloadTorrentInPayload `json:"torrent_in"`
+	MediaIn        *downloadMediaInPayload   `json:"media_in"`
+}
+
 func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Downloader == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "下载器未初始化"})
 		return
 	}
-	type torrentInPayload struct {
-		Title          flexJSONString      `json:"title"`
-		Description    flexJSONString      `json:"description"`
-		Enclosure      flexJSONString      `json:"enclosure"`
-		PageURL        flexJSONString      `json:"page_url"`
-		Site           any                 `json:"site"`
-		SiteName       flexJSONString      `json:"site_name"`
-		SiteCookie     flexJSONString      `json:"site_cookie"`
-		SiteUA         flexJSONString      `json:"site_ua"`
-		SiteProxy      flexJSONBool        `json:"site_proxy"`
-		SitePublic     flexJSONBool        `json:"site_public"`
-		SiteDownloader flexJSONString      `json:"site_downloader"`
-		Size           flexJSONFloat64     `json:"size"`
-		Seeders        flexJSONInt         `json:"seeders"`
-		VolumeFactor   flexJSONString      `json:"volume_factor"`
-		HitAndRun      flexJSONBool        `json:"hit_and_run"`
-		Labels         flexJSONStringSlice `json:"labels"`
-		PubDate        flexJSONString      `json:"pubdate"`
-		FreeDate       flexJSONString      `json:"freedate"`
-		Category       flexJSONString      `json:"category"`
-		TorrentContent flexJSONString      `json:"torrent_content"`
-	}
-	type mediaInPayload struct {
-		Title        flexJSONString `json:"title"`
-		Year         flexJSONString `json:"year"`
-		Type         flexJSONString `json:"type"`
-		Category     flexJSONString `json:"category"`
-		TMDBID       flexJSONInt    `json:"tmdbid"`
-		TMDBIDAlt    flexJSONInt    `json:"tmdb_id"`
-		Season       *flexJSONInt   `json:"season"`
-		Seasons      flexJSONString `json:"seasons"`
-		Episodes     flexJSONString `json:"episodes"`
-		PosterPath   flexJSONString `json:"poster_path"`
-		BackdropPath flexJSONString `json:"backdrop_path"`
-		Poster       flexJSONString `json:"poster"`
-		Image        flexJSONString `json:"image"`
-	}
-	var req struct {
-		Downloader     flexJSONString      `json:"downloader"`
-		Enclosure      flexJSONString      `json:"enclosure"`
-		URL            flexJSONString      `json:"url"`
-		Magnet         flexJSONString      `json:"magnet"`
-		TorrentContent flexJSONString      `json:"torrent_content"`
-		FileName       flexJSONString      `json:"filename"`
-		SavePath       flexJSONString      `json:"save_path"`
-		Category       flexJSONString      `json:"category"`
-		Tags           flexJSONStringSlice `json:"tags"`
-		Labels         flexJSONStringSlice `json:"labels"`
-		TName          flexJSONString      `json:"tname"`
-		Title          flexJSONString      `json:"title"`
-		Username       flexJSONString      `json:"username"`
-		TorrentIn      *torrentInPayload   `json:"torrent_in"`
-		MediaIn        *mediaInPayload     `json:"media_in"`
-	}
+	type torrentInPayload = downloadTorrentInPayload
+	type mediaInPayload = downloadMediaInPayload
+	var req downloadAddRequest
 
 	var uploadedTorrentBytes []byte
 	var uploadedFileName string
@@ -2295,41 +2301,43 @@ func (s *Server) controlDownload(w http.ResponseWriter, r *http.Request, action 
 
 // ==================== /api/v1/transfer/* ====================
 
+type manualTransferRequest struct {
+	Path                  string                   `json:"path"`
+	Src                   string                   `json:"src"`
+	SrcStorage            string                   `json:"src_storage"`
+	FileItems             []manualTransferFileItem `json:"fileitems"`
+	TargetPath            string                   `json:"target_path"`
+	TargetStorage         string                   `json:"target_storage"`
+	DestRoot              string                   `json:"dest_root"`
+	TransferType          string                   `json:"transfer_type"`
+	EpisodeOffset         string                   `json:"episode_offset"`
+	EpisodeGroup          string                   `json:"episode_group"`
+	EpisodePart           string                   `json:"episode_part"`
+	MediaType             string                   `json:"type_name"`
+	TMDBID                int                      `json:"tmdbid"`
+	DoubanID              string                   `json:"doubanid"`
+	BangumiID             int                      `json:"bangumiid"`
+	SubscribeID           int64                    `json:"subscribe_id"`
+	Season                *int                     `json:"season"`
+	Episodes              []int                    `json:"episodes"`
+	Part                  string                   `json:"part"`
+	DownloadHash          string                   `json:"download_hash"`
+	LibraryTypeFolder     *bool                    `json:"library_type_folder"`
+	LibraryCategoryFolder *bool                    `json:"library_category_folder"`
+	NonRapidStrategy      string                   `json:"non_rapid_strategy"`
+	OverwriteMode         string                   `json:"overwrite_mode"`
+	LogID                 int64                    `json:"logid"`
+	LogIDs                []int64                  `json:"logids"`
+	Reorganize            bool                     `json:"reorganize"`
+	CleanupOldDest        *bool                    `json:"cleanup_old_dest"`
+	Background            bool                     `json:"background"`
+	DryRun                bool                     `json:"dry_run"`
+}
+
 func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	type manualFileItem = manualTransferFileItem
-	var req struct {
-		Path                  string           `json:"path"`
-		Src                   string           `json:"src"`
-		SrcStorage            string           `json:"src_storage"`
-		FileItems             []manualFileItem `json:"fileitems"`
-		TargetPath            string           `json:"target_path"`
-		TargetStorage         string           `json:"target_storage"`
-		DestRoot              string           `json:"dest_root"`
-		TransferType          string           `json:"transfer_type"`
-		EpisodeOffset         string           `json:"episode_offset"`
-		EpisodeGroup          string           `json:"episode_group"`
-		EpisodePart           string           `json:"episode_part"`
-		MediaType             string           `json:"type_name"`
-		TMDBID                int              `json:"tmdbid"`
-		DoubanID              string           `json:"doubanid"`
-		BangumiID             int              `json:"bangumiid"`
-		SubscribeID           int64            `json:"subscribe_id"`
-		Season                *int             `json:"season"`
-		Episodes              []int            `json:"episodes"`
-		Part                  string           `json:"part"`
-		DownloadHash          string           `json:"download_hash"`
-		LibraryTypeFolder     *bool            `json:"library_type_folder"`
-		LibraryCategoryFolder *bool            `json:"library_category_folder"`
-		NonRapidStrategy      string           `json:"non_rapid_strategy"`
-		OverwriteMode         string           `json:"overwrite_mode"`
-		LogID                 int64            `json:"logid"`
-		LogIDs                []int64          `json:"logids"`
-		Reorganize            bool             `json:"reorganize"`
-		CleanupOldDest        *bool            `json:"cleanup_old_dest"`
-		Background            bool             `json:"background"`
-		DryRun                bool             `json:"dry_run"`
-	}
+	var req manualTransferRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeTransfer).WarnContext(r.Context(), "手动整理请求参数解析失败", "error", err.Error())
@@ -3821,10 +3829,12 @@ func (s *Server) handleTransferQueue(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, tasks)
 }
 
+type transferQueueTaskKeyRequest struct {
+	Key string `json:"key"`
+}
+
 func (s *Server) handleTransferQueueForceUpload(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Key string `json:"key"`
-	}
+	var body transferQueueTaskKeyRequest
 	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.Key) == "" {
 		writeDetailError(w, http.StatusBadRequest, "缺少任务标识 key")
 		return
@@ -3837,9 +3847,7 @@ func (s *Server) handleTransferQueueForceUpload(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleTransferQueueCancel(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Key string `json:"key"`
-	}
+	var body transferQueueTaskKeyRequest
 	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.Key) == "" {
 		writeDetailError(w, http.StatusBadRequest, "缺少任务标识 key")
 		return
@@ -5437,6 +5445,15 @@ func extractFileIDFromJSON(raw string) string {
 	return ""
 }
 
+type historyTransferDeleteRequest struct {
+	ID            int64 `json:"id,omitempty"`
+	LogID         int64 `json:"logid,omitempty"`
+	DeleteSrc     any   `json:"deletesrc,omitempty"`
+	DeleteSrcAlt  any   `json:"delete_src,omitempty"`
+	DeleteDest    any   `json:"deletedest,omitempty"`
+	DeleteDestAlt any   `json:"delete_dest,omitempty"`
+}
+
 func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := parseInt64Query(r, "id", 0)
@@ -5445,14 +5462,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 	deleteDest := parseBoolParam(q.Get("deletedest")) || parseBoolParam(q.Get("delete_dest")) || parseBoolParam(q.Get("deleteDest"))
 
 	if r.Body != nil {
-		var body struct {
-			ID            int64 `json:"id"`
-			LogID         int64 `json:"logid"`
-			DeleteSrc     any   `json:"deletesrc"`
-			DeleteSrcAlt  any   `json:"delete_src"`
-			DeleteDest    any   `json:"deletedest"`
-			DeleteDestAlt any   `json:"delete_dest"`
-		}
+		var body historyTransferDeleteRequest
 		if decodeJSONBody(r, &body) == nil {
 			if id <= 0 && body.ID > 0 {
 				id = body.ID
@@ -5891,12 +5901,14 @@ func (s *Server) lookupCloud115CachedNode(ctx context.Context, rawPath string) *
 	return nil
 }
 
+type storageListRequest struct {
+	Storage string `json:"storage"`
+	Path    string `json:"path"`
+	FileID  string `json:"fileid,omitempty"`
+}
+
 func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Storage string `json:"storage"`
-		Path    string `json:"path"`
-		FileID  string `json:"fileid"`
-	}
+	var req storageListRequest
 	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return
@@ -6295,12 +6307,14 @@ func isValidSingleEntryName(name string) bool {
 	return true
 }
 
+type storageMkdirRequest struct {
+	Storage string  `json:"storage"`
+	Path    string  `json:"path"`
+	Name    *string `json:"name,omitempty"`
+}
+
 func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Storage string  `json:"storage"`
-		Path    string  `json:"path"`
-		Name    *string `json:"name"`
-	}
+	var req storageMkdirRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return
