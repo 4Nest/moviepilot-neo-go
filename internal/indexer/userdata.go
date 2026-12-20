@@ -364,6 +364,19 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 			UpdatedAt:  time.Now(),
 		}, fmt.Errorf("%s", msg)
 	}
+	if strings.EqualFold(schema, "sunnypt") {
+		if authFailed, envErr := checkSunnyPTEnvelope(body); envErr != nil {
+			logFail(resp.StatusCode, envErr.Error(), envErr)
+			return &SiteUserData{
+				Domain:     site.Def.Domain,
+				SiteName:   siteName,
+				Schema:     schema,
+				ErrMsg:     envErr.Error(),
+				AuthFailed: authFailed,
+				UpdatedAt:  time.Now(),
+			}, envErr
+		}
+	}
 	ud, perr := e.ParsePayload(schema, body, site)
 	if perr != nil {
 		logFail(resp.StatusCode, "解析用户数据失败", perr)
@@ -590,7 +603,12 @@ func buildUserDataRequest(site *ResolvedSite, schema string) (targetURL, method 
 		method = http.MethodPost
 		headers["x-api-key"] = firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token)
 		delete(headers, "Cookie")
-	case "rousipro", "sunnypt", "hdarea", "piggo", "fluxtorrent", "colapt":
+	case "sunnypt":
+		targetURL = resolveSunnyPTAPIBase(site) + "/profile"
+		headers["Accept"] = "application/json"
+		headers["X-API-Key"] = strings.TrimSpace(site.Runtime.APIKey)
+		delete(headers, "Cookie")
+	case "rousipro", "hdarea", "piggo", "fluxtorrent", "colapt":
 		targetURL = apiBase + "/api/v1/profile"
 		if strings.HasSuffix(apiBase, "/api/v1") || strings.HasSuffix(apiBase, "/v1/api") {
 			targetURL = apiBase + "/profile"
@@ -956,7 +974,7 @@ func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSi
 	out.UserID = jsonStr(node, "id", "uid", "user_id")
 	out.Username = jsonStr(node, "username", "name", "nick")
 	out.UserLevel = jsonStr(node, "level", "role", "group", "class", "user_level")
-	out.JoinAt = jsonStr(node, "createdDate", "created_at", "added", "join_at")
+	out.JoinAt = jsonStr(node, "createdDate", "created_at", "registered_at", "added", "join_at")
 	out.Upload = parseBytesOrNum(firstAny(countNode["uploaded"], countNode["upload"], node["uploaded"], node["upload"]))
 	out.Download = parseBytesOrNum(firstAny(countNode["downloaded"], countNode["download"], node["downloaded"], node["download"]))
 	out.Bonus = toFloat64(firstAny(countNode["bonus"], node["bonus"], node["seedbonus"], node["karma"]), 0)
@@ -967,7 +985,8 @@ func (p *jsonOrHTMLUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSi
 	out.Seeding = jsonInt(firstAny(countNode["seeding"], node["seeding"], node["seeding_count"]))
 	out.Leeching = jsonInt(firstAny(countNode["leeching"], node["leeching"], node["leeching_count"]))
 	out.SeedingSize = parseBytesOrNum(firstAny(countNode["seedingSize"], countNode["seeding_size"], node["seeding_size"]))
-	out.MessageUnread = jsonInt(firstAny(node["unread"], node["message_unread"], node["notifications"]))
+	out.LeechingSize = parseBytesOrNum(firstAny(countNode["leechingSize"], countNode["leeching_size"], node["leeching_size"]))
+	out.MessageUnread = jsonInt(firstAny(node["unread"], node["unread_messages"], node["message_unread"], node["notifications"]))
 	return out, nil
 }
 

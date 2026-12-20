@@ -140,11 +140,13 @@ func (e *UserDataEngine) FetchUnreadMessages(ctx context.Context, cli *http.Clie
 	switch schema {
 	case "mtorrent":
 		return e.fetchMTeamUnreadMessages(ctx, cli, site)
+	case "sunnypt":
+		return e.fetchSunnyPTUnreadMessages(ctx, cli, site)
 	case "gazelle":
 		return e.fetchGazelleUnreadMessages(ctx, cli, site)
 	case "unit3d":
 		return e.fetchUnit3DUnreadMessages(ctx, cli, site)
-	case "rousipro", "sunnypt", "hdarea", "piggo", "fluxtorrent", "colapt":
+	case "rousipro", "hdarea", "piggo", "fluxtorrent", "colapt":
 		if res, ok, err := e.tryFetchJSONAPIUnreadMessages(ctx, cli, site); ok {
 			return res, err
 		}
@@ -536,6 +538,56 @@ func (e *UserDataEngine) fetchUnit3DUnreadMessages(ctx context.Context, cli *htt
 		}
 	}
 	return &SiteMessageFetchResult{InboxURL: inboxURL}, nil
+}
+
+func (e *UserDataEngine) fetchSunnyPTUnreadMessages(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteMessageFetchResult, error) {
+	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
+	siteName := firstNonEmpty(site.Runtime.Name, site.Def.Name, dom)
+	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
+	apiKey := strings.TrimSpace(site.Runtime.APIKey)
+	if apiKey == "" {
+		return &SiteMessageFetchResult{InboxURL: base}, nil
+	}
+	sunnyBase := resolveSunnyPTAPIBase(site)
+	if sunnyBase == "" {
+		return &SiteMessageFetchResult{InboxURL: base}, fmt.Errorf("SunnyPT 站点缺少有效 API 地址")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sunnyBase+"/messages?unread_only=true&page=1&page_size=100", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return nil, rerr
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &SiteMessageFetchResult{AuthFailed: true, InboxURL: base}, fmt.Errorf("站点鉴权失效（HTTP %d）", resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return &SiteMessageFetchResult{InboxURL: base}, fmt.Errorf("SunnyPT 消息接口返回异常（HTTP %d）", resp.StatusCode)
+	}
+	if authFailed, envErr := checkSunnyPTEnvelope(body); envErr != nil {
+		return &SiteMessageFetchResult{AuthFailed: authFailed, InboxURL: base}, envErr
+	}
+	msgs := parseGenericJSONMessages(body, dom, siteName, base)
+	totalUnread := len(msgs)
+	var envelope struct {
+		Data struct {
+			UnreadCount int `json:"unread_count"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && envelope.Data.UnreadCount > totalUnread {
+		totalUnread = envelope.Data.UnreadCount
+	}
+	return &SiteMessageFetchResult{Messages: msgs, TotalUnread: totalUnread, InboxURL: base}, nil
 }
 
 func (e *UserDataEngine) tryFetchJSONAPIUnreadMessages(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteMessageFetchResult, bool, error) {

@@ -771,7 +771,7 @@ func (c *HostClient) ListSites(ctx context.Context) ([]SiteSummary, error) {
 	return out.Sites, nil
 }
 
-// SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（自动注入站点 Cookie、UA 与代理，严格同域与 SSRF 校验，凭据永不出宿主）。
+// SiteFetch 请求宿主代表指定站点发起受控 HTTP GET/POST 请求（按 target=web|api 自动注入站点 Cookie 或 API Key、UA 与代理，严格同源/路径边界与 SSRF 校验，凭据永不出宿主）。
 func (c *HostClient) SiteFetch(ctx context.Context, req SiteFetchRequest) (*SiteFetchResponse, error) {
 	var out SiteFetchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/sites/fetch", req, &out); err != nil {

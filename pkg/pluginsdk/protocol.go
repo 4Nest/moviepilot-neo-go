@@ -770,21 +770,31 @@ type TransferHistoryPage struct {
 	HasMore bool                   `json:"has_more"`
 }
 
-// SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、Proxy、Passkey）。
+// SiteSummary 是脱敏后的站点摘要（强类型白名单投影：严禁包含 Cookie、UA、Token、APIKey、Proxy、Passkey）。
 type SiteSummary struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	Domain  string `json:"domain"`
-	Enabled bool   `json:"enabled"`
-	Public  bool   `json:"public,omitempty"`
-	RSS     bool   `json:"rss,omitempty"`
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Domain    string `json:"domain"`
+	Enabled   bool   `json:"enabled"`
+	Public    bool   `json:"public,omitempty"`
+	RSS       bool   `json:"rss,omitempty"`
+	Schema    string `json:"schema,omitempty"`      // 站点协议架构标识（如 NexusPhp / SunnyPT / MTorrent），脱敏非凭据
+	HasAPIKey bool   `json:"has_api_key,omitempty"` // 宿主是否已为该站点配置 API Key（仅布尔状态，绝不暴露凭据）
+	HasCookie bool   `json:"has_cookie,omitempty"`  // 宿主是否已为该站点配置 Cookie（仅布尔状态，绝不暴露凭据）
 }
 
-// SiteFetchRequest 请求宿主代表指定站点发起受控 HTTP 请求（自动注入站点 Cookie、UA 与代理，凭据永不出宿主）。
+// SiteFetch 目标通道常量。
+const (
+	SiteFetchTargetWeb = "web" // 默认：使用站点主地址 URL，注入站点 Cookie 与 UA
+	SiteFetchTargetAPI = "api" // API 通道：使用宿主可信站点 APIURL 基址，仅注入站点 API 凭据（不发送 Cookie）
+)
+
+// SiteFetchRequest 请求宿主代表指定站点发起受控 HTTP 请求（自动注入站点 Cookie/API Key、UA 与代理，凭据永不出宿主）。
 type SiteFetchRequest struct {
 	SiteID         int64             `json:"site_id"`
 	Method         string            `json:"method,omitempty"` // GET | POST（默认 GET）
-	URL            string            `json:"url,omitempty"`    // 相对路径或同域完整 URL；空值默认站点主地址
+	Target         string            `json:"target,omitempty"` // web（默认）| api
+	URL            string            `json:"url,omitempty"`    // 相对路径或同源完整 URL；空值默认站点主地址或 API 基址
 	Headers        map[string]string `json:"headers,omitempty"`
 	Body           string            `json:"body,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`

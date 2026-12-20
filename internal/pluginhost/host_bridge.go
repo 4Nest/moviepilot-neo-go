@@ -1498,16 +1498,19 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		// 强类型白名单投影：仅保留 ID/Name/Domain/Enabled/Public/RSS，确保绝不泄露 Cookie/UA/Token/Proxy
+		// 强类型白名单投影：仅保留脱敏元数据与布尔状态，确保绝不泄露 Cookie/UA/APIKey/Token/Proxy
 		clean := make([]pluginsdk.SiteSummary, 0, len(rawSites))
 		for _, s := range rawSites {
 			clean = append(clean, pluginsdk.SiteSummary{
-				ID:      s.ID,
-				Name:    s.Name,
-				Domain:  s.Domain,
-				Enabled: s.Enabled,
-				Public:  s.Public,
-				RSS:     s.RSS,
+				ID:        s.ID,
+				Name:      s.Name,
+				Domain:    s.Domain,
+				Enabled:   s.Enabled,
+				Public:    s.Public,
+				RSS:       s.RSS,
+				Schema:    s.Schema,
+				HasAPIKey: s.HasAPIKey,
+				HasCookie: s.HasCookie,
 			})
 		}
 		writeBridgeJSON(w, http.StatusOK, map[string]any{"sites": clean})

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -427,9 +428,27 @@ func jsonInt64(v any) int64 {
 func jsonStr(m map[string]any, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := m[k]; ok && v != nil {
-			s := strings.TrimSpace(fmt.Sprintf("%v", v))
-			if s != "" && s != "<nil>" {
-				return s
+			switch x := v.(type) {
+			case string:
+				if s := strings.TrimSpace(x); s != "" {
+					return s
+				}
+			case float64:
+				if !math.IsNaN(x) && !math.IsInf(x, 0) {
+					if x == math.Trunc(x) && x >= -9e15 && x <= 9e15 {
+						return strconv.FormatInt(int64(x), 10)
+					}
+					return strconv.FormatFloat(x, 'f', -1, 64)
+				}
+			case int:
+				return strconv.Itoa(x)
+			case int64:
+				return strconv.FormatInt(x, 10)
+			default:
+				s := strings.TrimSpace(fmt.Sprintf("%v", v))
+				if s != "" && s != "<nil>" {
+					return s
+				}
 			}
 		}
 	}
@@ -752,7 +771,72 @@ func (a *rousiProAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
-// 6. SunnyPT
+// checkSunnyPTEnvelope 校验 SunnyPT JSON 统一信封（{"code":0,"msg":"ok","data":...}），
+// 防止 HTTP 200 但业务码非 0（如 401001/429001/500001）被静默吞错或误判为空成功。
+func checkSunnyPTEnvelope(raw []byte) (authFailed bool, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false, fmt.Errorf("SunnyPT 接口未返回合法 JSON 响应")
+	}
+	var env struct {
+		Code *int   `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if uerr := json.Unmarshal(trimmed, &env); uerr != nil || env.Code == nil {
+		return false, fmt.Errorf("SunnyPT 接口响应缺少业务状态码")
+	}
+	code := *env.Code
+	if code == 0 {
+		return false, nil
+	}
+	msg := strings.TrimSpace(env.Msg)
+	if code == 401 || code == 401001 || code == 403 || code == 403001 {
+		if msg != "" {
+			return true, fmt.Errorf("SunnyPT 鉴权失败（code %d：%s）", code, msg)
+		}
+		return true, fmt.Errorf("SunnyPT 鉴权失败（code %d）", code)
+	}
+	if msg != "" {
+		return false, fmt.Errorf("SunnyPT 接口返回错误（code %d：%s）", code, msg)
+	}
+	return false, fmt.Errorf("SunnyPT 接口返回错误（code %d）", code)
+}
+
+// resolveSunnyPTAPIBase 统一解析 SunnyPT MoviePilot API 基址（.../api/v1/mp）。
+func resolveSunnyPTAPIBase(site *ResolvedSite) string {
+	if site == nil {
+		return ""
+	}
+	if raw := strings.TrimRight(strings.TrimSpace(site.Def.APIURL), "/"); raw != "" {
+		if strings.HasSuffix(raw, "/api/v1/mp") {
+			return raw
+		}
+		return raw + "/api/v1/mp"
+	}
+	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
+	base := strings.TrimRight(firstNonEmpty(site.Runtime.URL, site.Def.URL), "/")
+	if base != "" && (strings.Contains(base, "127.0.0.1") || strings.Contains(base, "localhost")) {
+		if strings.HasSuffix(base, "/api/v1/mp") {
+			return base
+		}
+		return base + "/api/v1/mp"
+	}
+	if normDom := NormalizeDomain(firstNonEmpty(dom, base)); normDom != "" {
+		if strings.HasPrefix(normDom, "api.") {
+			return "https://" + normDom + "/api/v1/mp"
+		}
+		return "https://api." + normDom + "/api/v1/mp"
+	}
+	if base == "" {
+		return ""
+	}
+	if strings.HasSuffix(base, "/api/v1/mp") {
+		return base
+	}
+	return base + "/api/v1/mp"
+}
+
+// 6. SunnyPT (MoviePilot JSON API: /api/v1/mp)
 type sunnyPTAdapter struct {
 	cli *http.Client
 	reg *SpiderRegistry
@@ -761,16 +845,30 @@ type sunnyPTAdapter struct {
 func (a *sunnyPTAdapter) Name() string  { return "SunnyPT" }
 func (a *sunnyPTAdapter) PageSize() int { return 100 }
 func (a *sunnyPTAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
-	base := strings.TrimRight(firstNonEmpty(site.Def.APIURL, site.Runtime.URL, site.Def.URL), "/")
-	u, _ := url.Parse(base + "/api/v1/torrents")
+	endpoint := resolveSunnyPTAPIBase(site) + "/torrents"
+	u, _ := url.Parse(endpoint)
 	q := u.Query()
-	q.Set("keyword", keyword)
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		q.Set("keyword", kw)
+	}
+	switch mtype {
+	case domain.MediaTypeMovie:
+		q.Set("media_type", "movie")
+	case domain.MediaTypeTV:
+		q.Set("media_type", "tv")
+	}
+	if strings.TrimSpace(cat) != "" {
+		q.Set("categories", strings.TrimSpace(cat))
+	}
 	q.Set("page", strconv.Itoa(page+1))
+	q.Set("page_size", strconv.Itoa(a.PageSize()))
+	q.Set("sort", "created_at")
+	q.Set("order", "desc")
 	u.RawQuery = q.Encode()
 	headers := map[string]string{
-		"X-API-Key":     firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"Accept":     "application/json",
+		"X-API-Key":  strings.TrimSpace(site.Runtime.APIKey),
+		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1112,6 +1210,11 @@ func executeGenericJSONList(
 	if code >= 400 {
 		return SpiderResult{PageSize: pageSize}, fmt.Errorf("%s 返回异常 HTTP %d", site.Def.Name, code)
 	}
+	if site != nil && strings.EqualFold(strings.TrimSpace(site.Def.Schema), "SunnyPT") {
+		if authFailed, envErr := checkSunnyPTEnvelope(raw); envErr != nil {
+			return SpiderResult{AuthFailed: authFailed, PageSize: pageSize}, envErr
+		}
+	}
 
 	rows := extractJSONTorrentArray(raw)
 	baseURL := ensureTrailingSlash(firstNonEmpty(site.Runtime.URL, site.Def.URL))
@@ -1154,9 +1257,29 @@ func executeGenericJSONList(
 		}
 		t.InfoHash = strings.ToLower(jsonStr(row, "info_hash", "infoHash", "hash"))
 		t.HitAndRun = jsonBool(firstAny(row["hr"], row["hit_and_run"], row["is_hr"]))
+		if catObj, ok := row["category"].(map[string]any); ok {
+			if cn := jsonStr(catObj, "name", "id"); cn != "" {
+				t.Category = cn
+			}
+		} else if cn := jsonStr(row, "category"); cn != "" {
+			t.Category = cn
+		}
+		if rawTags, ok := firstAny(row["tags"], row["labels"]).([]any); ok && len(rawTags) > 0 {
+			labels := make([]string, 0, len(rawTags))
+			for _, item := range rawTags {
+				if s, ok := item.(string); ok {
+					if ts := strings.TrimSpace(s); ts != "" {
+						labels = append(labels, ts)
+					}
+				}
+			}
+			if len(labels) > 0 {
+				t.Labels = labels
+			}
+		}
 
 		idStr := jsonStr(row, "id", "fid", "torrent_id")
-		pageURL := jsonStr(row, "details_link", "page_url", "details")
+		pageURL := jsonStr(row, "details_link", "details_url", "page_url", "details")
 		if pageURL == "" && idStr != "" {
 			pageURL = baseURL + "details.php?id=" + idStr
 		}
@@ -1171,10 +1294,41 @@ func executeGenericJSONList(
 		if freeVal, ok := row["freeleech"]; ok && jsonBool(freeVal) {
 			t.DownloadVolumeFactor = 0
 		}
-		if disc := jsonStr(row, "discount", "promotion", "sale_status"); disc != "" {
-			dl, ul := parseDiscountFactors(disc)
-			t.DownloadVolumeFactor = dl
-			t.UploadVolumeFactor = ul
+		appliedPromoObj := false
+		if promoObj, ok := row["promotion"].(map[string]any); ok {
+			_, hasDL := promoObj["down_multiplier"]
+			_, hasUL := promoObj["up_multiplier"]
+			if hasDL || hasUL {
+				appliedPromoObj = true
+				isActive := true
+				if activeVal, exists := promoObj["is_active"]; exists {
+					isActive = jsonBool(activeVal)
+				}
+				if isActive {
+					if rawDL, exists := promoObj["down_multiplier"]; exists {
+						t.DownloadVolumeFactor = toFloat64(rawDL, t.DownloadVolumeFactor)
+					}
+					if rawUL, exists := promoObj["up_multiplier"]; exists {
+						t.UploadVolumeFactor = toFloat64(rawUL, t.UploadVolumeFactor)
+					}
+					if until := jsonStr(promoObj, "until"); until != "" && !strings.HasPrefix(until, "0000-00-00") {
+						t.FreeDate = until
+					}
+				}
+			}
+		}
+		if !appliedPromoObj {
+			disc := jsonStr(row, "discount", "sale_status")
+			if disc == "" {
+				if promoStr, ok := row["promotion"].(string); ok {
+					disc = strings.TrimSpace(promoStr)
+				}
+			}
+			if disc != "" {
+				dl, ul := parseDiscountFactors(disc)
+				t.DownloadVolumeFactor = dl
+				t.UploadVolumeFactor = ul
+			}
 		}
 		if rawDL, ok := row["downloadvolumefactor"]; ok {
 			t.DownloadVolumeFactor = toFloat64(rawDL, t.DownloadVolumeFactor)
