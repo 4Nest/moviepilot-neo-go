@@ -1641,6 +1641,11 @@ func (d *DownloaderDispatcherAdapter) appendMissingWantedFiles(
 	if ferr != nil || len(dlFiles) == 0 {
 		return nil, 0, ferr
 	}
+	_ = completedSet
+	totalEp := 0
+	if sub != nil && sub.TotalEpisode > 0 {
+		totalEp = sub.TotalEpisode
+	}
 	toEnableIDs := make([]int, 0, len(dlFiles))
 	wantedEpSet := make(map[int]struct{})
 	for _, f := range dlFiles {
@@ -1652,22 +1657,24 @@ func (d *DownloaderDispatcherAdapter) appendMissingWantedFiles(
 		if kind != tvFileTargetSeason || len(eps) == 0 {
 			continue
 		}
-		needFile := false
+		var matchedEps []int
 		for _, ep := range eps {
-			if missingSet[ep] {
-				needFile = true
-				break
+			if ep <= 0 || !missingSet[ep] {
+				continue
 			}
-			if len(completedSet) > 0 && !completedSet[ep] && !(startEp > 1 && ep > 0 && ep < startEp) {
-				needFile = true
-				break
+			if startEp > 1 && ep < startEp {
+				continue
 			}
+			if totalEp > 0 && ep > totalEp {
+				continue
+			}
+			matchedEps = append(matchedEps, ep)
 		}
-		if !needFile {
+		if len(matchedEps) == 0 {
 			continue
 		}
 		toEnableIDs = append(toEnableIDs, f.Index)
-		for _, ep := range eps {
+		for _, ep := range matchedEps {
 			wantedEpSet[ep] = struct{}{}
 		}
 	}
