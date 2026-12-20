@@ -417,32 +417,60 @@ func parseDiscountFactors(discount string) (dl, ul float64) {
 	}
 }
 
-func jsonInt(v any) int {
-	switch x := v.(type) {
-	case float64:
-		return int(x)
-	case int:
-		return x
-	case int64:
-		return int(x)
-	case string:
-		i, _ := strconv.Atoi(strings.TrimSpace(x))
+func parseNumericInt64String(raw string) int64 {
+	s := strings.ReplaceAll(strings.TrimSpace(normalizeFileSizeSpaces(raw)), ",", "")
+	if s == "" {
+		return 0
+	}
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return i
 	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f >= float64(math.MaxInt64) {
+			return math.MaxInt64
+		}
+		if f <= float64(math.MinInt64) {
+			return math.MinInt64
+		}
+		return int64(f)
+	}
 	return 0
+}
+
+func jsonInt(v any) int {
+	return int(jsonInt64(v))
 }
 
 func jsonInt64(v any) int64 {
 	switch x := v.(type) {
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0
+		}
 		return int64(x)
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0
+		}
+		return int64(f)
 	case int:
+		return int64(x)
+	case int32:
 		return int64(x)
 	case int64:
 		return x
+	case uint:
+		return int64(x)
+	case uint64:
+		if x > math.MaxInt64 {
+			return math.MaxInt64
+		}
+		return int64(x)
+	case json.Number:
+		return parseNumericInt64String(x.String())
 	case string:
-		i, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		return i
+		return parseNumericInt64String(x)
 	}
 	return 0
 }

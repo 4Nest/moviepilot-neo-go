@@ -199,6 +199,7 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 	if rerr != nil {
 		return "", rerr
 	}
+	body = decodeHTMLBytesToUTF8(body, resp.Header.Get("Content-Type"), site.Def.Encoding)
 	if resp.StatusCode != http.StatusOK ||
 		(resp.Request != nil && IsLoginRedirectURL(resp.Request.URL)) ||
 		looksLikeLoginRedirect(string(body)) {
@@ -213,7 +214,7 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 			return "", nil
 		}
 	}
-	return ExtractNexusPHPMessageDetail(body), nil
+	return extractNexusPHPMessageDetailDecoded(body), nil
 }
 
 func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http.Client, site *ResolvedSite) (*SiteMessageFetchResult, error) {
@@ -256,6 +257,7 @@ func (e *UserDataEngine) fetchMTeamUnreadMessages(ctx context.Context, cli *http
 		if rerr != nil {
 			return nil, rerr
 		}
+		body = decodeHTMLBytesToUTF8(body, resp.Header.Get("Content-Type"), site.Def.Encoding)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			if e.verifyMTeamAPIKeyHealthy(ctx, cli, site, apiBase, apiKey) {
 				return &SiteMessageFetchResult{
@@ -758,6 +760,7 @@ func (e *UserDataEngine) fetchNexusPHPUnreadMessages(ctx context.Context, cli *h
 		if rerr != nil {
 			return nil, rerr
 		}
+		body = decodeHTMLBytesToUTF8(body, resp.Header.Get("Content-Type"), site.Def.Encoding)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return &SiteMessageFetchResult{AuthFailed: true, InboxURL: inboxURL}, fmt.Errorf("站点鉴权失效（HTTP %d）", resp.StatusCode)
 		}
@@ -778,7 +781,7 @@ func (e *UserDataEngine) fetchNexusPHPUnreadMessages(ctx context.Context, cli *h
 		if IsLoginRedirectURL(finalURL) || looksLikeLoginRedirect(string(body)) {
 			return &SiteMessageFetchResult{AuthFailed: true, InboxURL: inboxURL}, fmt.Errorf("站点返回登录页，Cookie 可能已失效")
 		}
-		msgs := ParseNexusPHPUnreadMessagesHTML(body, base, dom, siteName, cand.strictOnlyMark)
+		msgs := parseNexusPHPUnreadMessagesHTMLDecoded(body, base, dom, siteName, cand.strictOnlyMark)
 		if len(msgs) > 0 || idx == len(candidates)-1 || reNoUnreadMessagesHint.Match(body) || strings.Contains(strings.ToLower(string(body)), "viewmailbox") {
 			return &SiteMessageFetchResult{
 				Messages:    msgs,
@@ -796,6 +799,14 @@ func (e *UserDataEngine) fetchNexusPHPUnreadMessages(ctx context.Context, cli *h
 // ParseNexusPHPUnreadMessagesHTML 解析 NexusPHP/TTG/U2 等收件箱 HTML，提取未读站内信列表。
 // 当页面混杂已读标记（站点忽略 unread=yes 参数）或 strictOnlyMark=true 时，严格仅保留带未读标记的行，避免误推历史已读消息。
 func ParseNexusPHPUnreadMessagesHTML(body []byte, baseURL, dom, siteName string, strictOnlyMark bool) []SiteMessage {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	decoded := decodeHTMLBytesToUTF8(body, "", "")
+	return parseNexusPHPUnreadMessagesHTMLDecoded(decoded, baseURL, dom, siteName, strictOnlyMark)
+}
+
+func parseNexusPHPUnreadMessagesHTMLDecoded(body []byte, baseURL, dom, siteName string, strictOnlyMark bool) []SiteMessage {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
@@ -989,6 +1000,13 @@ func parseNexusPHPMessageRow(tr *xhtml.Node, cells []*xhtml.Node, baseURL, dom, 
 // 使用 DOM 树按优先级定位正文容器并严格屏蔽顶部导航栏（含经典 <td id="nav_block" class="text">）、
 // 页眉/页脚/用户信息栏/登录与回复表单，绝不回退抓整页 <body> 文本。
 func ExtractNexusPHPMessageDetail(body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	return extractNexusPHPMessageDetailDecoded(decodeHTMLBytesToUTF8(body, "", ""))
+}
+
+func extractNexusPHPMessageDetailDecoded(body []byte) string {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return ""

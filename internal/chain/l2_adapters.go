@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -402,7 +403,7 @@ func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Conte
 		Referer:  tor.PageURL,
 		SiteName: tor.SiteName,
 		ValidateTorrent: func(b []byte) error {
-			_, verr := downloader.ExtractRawInfoBytes(b)
+			_, verr := downloader.ExtractRawInfoBytes(bytes.TrimSpace(b))
 			return verr
 		},
 	})

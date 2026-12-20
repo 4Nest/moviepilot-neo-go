@@ -84,22 +84,41 @@ type SiteMessageCheckReport struct {
 	Details        []SiteMessageSiteResult `json:"details"`
 }
 
+// buildFailClosedProxyTransport 构造严格阻断（fail-closed）的代理传输层，
+// 当显式配置的代理 URL 无法解析、含未转义 '#' 或缺少主机名时直接报错，绝不静默降级直连泄露真实 IP。
+func buildFailClosedProxyTransport(base *http.Client, proxyErr error) *http.Transport {
+	var tr *http.Transport
+	if base != nil {
+		if bt, ok := base.Transport.(*http.Transport); ok && bt != nil {
+			tr = bt.Clone()
+		}
+	}
+	if tr == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	}
+	tr.Proxy = func(*http.Request) (*url.URL, error) {
+		return nil, proxyErr
+	}
+	return tr
+}
+
 // buildSiteProxyTransport 构造单站代理（site.proxy=1）专用 http.Transport。
 // 与 CookieCloud 探测专用传输不同，此处遵循用户显式单站代理配置，不跳过 loopback，从而兼容本地代理网关与离线测试代理。
+// 当 rawProxy 非空但解析非法（如含未转义 '#' 截断或空 Host）时返回 fail-closed transport，严禁退回直连。
 func buildSiteProxyTransport(base *http.Client, rawProxy string) *http.Transport {
 	proxyStr := strings.TrimSpace(rawProxy)
 	if proxyStr == "" {
 		return nil
 	}
-	if !strings.Contains(proxyStr, "://") {
-		proxyStr = "http://" + proxyStr
+	pu, err := domain.ParseStrictProxyURL(proxyStr)
+	if err != nil {
+		return buildFailClosedProxyTransport(base, err)
 	}
-	pu, err := url.Parse(proxyStr)
-	if err != nil || pu.Host == "" {
-		return nil
-	}
-	scheme := strings.ToLower(pu.Scheme)
-	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+	if pu == nil {
 		return nil
 	}
 	var tr *http.Transport
@@ -185,12 +204,7 @@ func (c *SiteChain) siteClientSelector(timeout time.Duration) indexer.HTTPClient
 		}
 		tr := buildSiteProxyTransport(c.httpClient, rawProxy)
 		if tr == nil {
-			if c.directTransport == nil {
-				dtr := http.DefaultTransport.(*http.Transport).Clone()
-				dtr.Proxy = nil
-				c.directTransport = dtr
-			}
-			return &http.Client{Timeout: timeout, Transport: c.directTransport}
+			tr = buildFailClosedProxyTransport(c.httpClient, domain.ErrInvalidProxyURL)
 		}
 		if c.proxyTransport != nil {
 			c.proxyTransport.CloseIdleConnections()
@@ -211,7 +225,7 @@ func (c *SiteChain) buildSharedProxyClient(ctx context.Context, timeout time.Dur
 	}
 	tr := buildSiteProxyTransport(c.httpClient, rawProxy)
 	if tr == nil {
-		return nil, nil
+		tr = buildFailClosedProxyTransport(c.httpClient, domain.ErrInvalidProxyURL)
 	}
 	return &http.Client{
 		Timeout:   timeout,
