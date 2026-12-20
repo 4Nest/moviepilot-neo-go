@@ -2206,11 +2206,37 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 			}
 		}
-		settleMatchedLeases := func() {
+		settleMatchedLeases := func(allowWholeTorrent bool, succeededSrcs map[string]bool, succeededEps map[int]bool) {
 			if deps.SubscribeChain == nil {
 				return
 			}
 			if matched := leasesByHash[torHash]; len(matched) > 0 {
+				var allowedEpSet map[int]bool
+				if !allowWholeTorrent {
+					// 存在致命失败文件时严禁批量结算整包租约（亦绝不结算电影 ep=0 租约），
+					// 仅按已确认成功记录的集号精准回消，防止致命失败集被误标入库触发自动归档。
+					allowedEpSet = make(map[int]bool, len(succeededEps)+len(succeededSrcs))
+					for ep, ok := range succeededEps {
+						if ok && ep > 0 {
+							allowedEpSet[ep] = true
+						}
+					}
+					for srcPath, ok := range succeededSrcs {
+						if !ok || strings.TrimSpace(srcPath) == "" {
+							continue
+						}
+						if pm := metainfo.ParsePath(srcPath); pm != nil {
+							for _, ep := range extractEpisodesFromParsed(pm) {
+								if ep > 0 {
+									allowedEpSet[ep] = true
+								}
+							}
+						}
+					}
+					if len(allowedEpSet) == 0 {
+						return
+					}
+				}
 				type subVerKey struct {
 					subID     int64
 					season    int
@@ -2218,13 +2244,29 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					variant   string
 				}
 				grouped := make(map[subVerKey][]int)
+				seenEp := make(map[subVerKey]map[int]struct{})
 				for _, ml := range matched {
-					k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID, variant: ml.Key.Variant}
-					if ml.Key.Episode > 0 {
-						grouped[k] = append(grouped[k], ml.Key.Episode)
+					ep := ml.Key.Episode
+					if ep < 0 {
+						continue
 					}
+					if !allowWholeTorrent {
+						if ep <= 0 || !allowedEpSet[ep] {
+							continue
+						}
+					}
+					k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID, variant: ml.Key.Variant}
+					if seenEp[k] == nil {
+						seenEp[k] = make(map[int]struct{})
+					}
+					if _, dup := seenEp[k][ep]; dup {
+						continue
+					}
+					seenEp[k][ep] = struct{}{}
+					grouped[k] = append(grouped[k], ep)
 				}
 				for k, eps := range grouped {
+					sort.Ints(eps)
 					_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
 						SubscribeID:    k.subID,
 						Season:         k.season,
@@ -2250,7 +2292,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 		if skipWholeTorrent {
 			if hashSucceeded {
-				settleMatchedLeases()
+				settleMatchedLeases(len(hashState.FatalFailedSrcs) == 0, hashState.SucceededSrcs, hashState.SucceededEpisodes)
 				// 若历史成功记录属于 move 整理（如上轮删种因 qB 瞬时超时或重启中断），优先尝试补删原下载任务；
 				// 仍受完整 Fail-Closed 磁盘核验与同路径辅种安全锁约束，未删种时平滑回退补打「已整理」标签。
 				shouldRetryMoveAutoDelete := false
@@ -2329,7 +2371,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			// 优先复用安全删种闭环清理遗留任务，存在辅种或非 move 时平滑补打「已整理」标签。
 			if len(excludedByWords) == 0 && strings.TrimSpace(localTarget) != "" && deps.DB != nil && ctx.Err() == nil {
 				if sum, serr := deps.DB.FindSucceededTransfersForSrcPrefix(ctx, localTarget); serr == nil && sum.Count > 0 {
-					settleMatchedLeases()
+					settleMatchedLeases(true, nil, nil)
 					dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, localTarget, boundType, "", localRoot)
 					var srcRoots []string
 					if strings.TrimSpace(dirRule.SourceRoot) != "" {

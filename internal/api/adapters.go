@@ -3191,6 +3191,13 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
 	preHashes, _ := downloader.ExtractInfoHashes(opts.TorrentBytes, firstNonEmptyAPI(opts.Magnet, opts.URL))
 	preHashCandidates := preHashes.Candidates()
+	unlockDownloadAdd, lockedDownloadKeys := sharedDownloadAddLocker.LockAll(dlName, preHashCandidates...)
+	defer func() {
+		if unlockDownloadAdd != nil {
+			unlockDownloadAdd()
+		}
+	}()
+
 	preVerifiedOwned := false
 	if len(preHashCandidates) > 0 {
 		preCheck := checkExistingTorrentOwnershipForAPI(ctx, a.deps.Downloader, drv, a.deps.DB, dlName, opts, preHashCandidates, false)
@@ -3312,6 +3319,15 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	}
 
 	// 6. 写入 downloadhistory 表、广播 EventDownloadAdded 并记录 ScopeDownload 结构化日志
+	if resHash != "" {
+		resLockKey := strings.ToLower(strings.TrimSpace(dlName)) + "\x00" + strings.ToLower(resHash)
+		if _, alreadyLocked := lockedDownloadKeys[resLockKey]; !alreadyLocked {
+			if unlockDownloadAdd != nil {
+				unlockDownloadAdd()
+			}
+			unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, resHash)
+		}
+	}
 	torrentName := strings.TrimSpace(title)
 	if torrentName == "" {
 		torrentName = resName
@@ -3327,15 +3343,14 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	if histSavePath == "" {
 		histSavePath = "/"
 	}
+	skipHistInsert := false
 	if a.deps.DB != nil {
-		skipHistInsert := false
-		if resAlreadyExists && resHash != "" {
-			if existingHist, herr := a.deps.DB.GetDownloadHistoryByHashes(ctx, []string{resHash}); herr == nil {
-				if _, found := existingHist[strings.ToLower(resHash)]; found {
-					skipHistInsert = true
-				}
-			}
+		histCheckHashes := make([]string, 0, 1+len(preHashCandidates))
+		if resHash != "" {
+			histCheckHashes = append(histCheckHashes, resHash)
 		}
+		histCheckHashes = append(histCheckHashes, preHashCandidates...)
+		skipHistInsert = hasExistingDownloadHistoryLocked(ctx, a.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
 			_, _ = a.deps.DB.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
 				Path:               histSavePath,
@@ -3357,7 +3372,7 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 			})
 		}
 	}
-	if a.deps.Bus != nil && !resAlreadyExists {
+	if a.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
 		titleYear := mediaTitle
 		if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
 			titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)

@@ -1388,6 +1388,52 @@ type TransferHashState struct {
 	SucceededDestLocals    []string            // 已成功记录的本地目标路径列表（供重启/瞬时失败后补删种确认成品存在）
 	SucceededCloudCount    int                 // 已成功落库的云盘整理条目数
 	HasNonMoveLocal        bool                // 是否存在非 move 的本地成功整理记录（link / copy / softlink），防止误删保种任务
+	SucceededEpisodes      map[int]bool        // 已成功记录在 transferhistory.episodes 列中显式登记的集号集合
+}
+
+// parseTransferHistoryEpisodes 解析 transferhistory.episodes 字段（如 "E01"、"E01,E02"、"E01-E03"、"1,2"）。
+func parseTransferHistoryEpisodes(raw string) []int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var out []int
+	seen := make(map[int]struct{})
+	addEp := func(n int) {
+		if n <= 0 {
+			return
+		}
+		if _, dup := seen[n]; dup {
+			return
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	for _, part := range strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ' ' || r == ';' || r == '、'
+	}) {
+		tok := strings.TrimSpace(strings.ToUpper(part))
+		if tok == "" {
+			continue
+		}
+		if idx := strings.IndexByte(tok, '-'); idx > 0 {
+			left := strings.TrimLeft(strings.TrimSpace(tok[:idx]), "EP")
+			right := strings.TrimLeft(strings.TrimSpace(tok[idx+1:]), "EP")
+			a, errA := strconv.Atoi(left)
+			b, errB := strconv.Atoi(right)
+			if errA == nil && errB == nil && a > 0 && b >= a && b-a <= 500 {
+				for ep := a; ep <= b; ep++ {
+					addEp(ep)
+				}
+				continue
+			}
+		}
+		numStr := strings.TrimLeft(tok, "EP")
+		if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+			addEp(n)
+		}
+	}
+	return out
 }
 
 // SucceededSrcTransferSummary 汇总某源路径（或目录下）已存在的成功整理记录，用于防目录监控/手动移动后下载器巡检误写失败历史。
@@ -1439,10 +1485,11 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 	}
 
 	type srcAgg struct {
-		succeeded   bool
-		fatalFailed bool
-		guardLogIDs []int64
-		guardCount  int
+		succeeded    bool
+		fatalFailed  bool
+		guardLogIDs  []int64
+		guardCount   int
+		succeededEps []int
 	}
 	byHashSrc := make(map[string]map[string]*srcAgg, len(uniq))
 
@@ -1460,16 +1507,16 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			placeholders[i] = "?"
 			args[i] = h
 		}
-		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, ''), COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, ''), COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, ''), COALESCE(episodes, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
 			var id int64
-			var dh, src, errMsg, mode, dest, destStorage string
+			var dh, src, errMsg, mode, dest, destStorage, episodes string
 			var status bool
-			if err := rows.Scan(&id, &dh, &src, &status, &errMsg, &mode, &dest, &destStorage); err != nil {
+			if err := rows.Scan(&id, &dh, &src, &status, &errMsg, &mode, &dest, &destStorage, &episodes); err != nil {
 				_ = rows.Close()
 				return out, err
 			}
@@ -1492,6 +1539,9 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 				st.Succeeded = true
 				st.Handled = true
 				agg.succeeded = true
+				if eps := parseTransferHistoryEpisodes(episodes); len(eps) > 0 {
+					agg.succeededEps = append(agg.succeededEps, eps...)
+				}
 				rowHandled = true
 				normMode := strings.ToLower(strings.TrimSpace(mode))
 				if normMode != "" {
@@ -1547,6 +1597,16 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 					st.SucceededSrcs = make(map[string]bool)
 				}
 				st.SucceededSrcs[srcKey] = true
+				if len(agg.succeededEps) > 0 {
+					if st.SucceededEpisodes == nil {
+						st.SucceededEpisodes = make(map[int]bool)
+					}
+					for _, ep := range agg.succeededEps {
+						if ep > 0 {
+							st.SucceededEpisodes[ep] = true
+						}
+					}
+				}
 				continue
 			}
 			if agg.fatalFailed {

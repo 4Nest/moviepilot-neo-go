@@ -139,29 +139,33 @@ func (s *directoryMonitorStateStore) ensureLoaded(ctx context.Context, database 
 	return nil
 }
 
-func (s *directoryMonitorStateStore) snapshot(ctx context.Context, database *db.DB) map[string]directoryMonitorFileFingerprint {
+func (s *directoryMonitorStateStore) snapshot(ctx context.Context, database *db.DB) (map[string]directoryMonitorFileFingerprint, error) {
 	if s == nil || database == nil {
-		return make(map[string]directoryMonitorFileFingerprint)
+		return make(map[string]directoryMonitorFileFingerprint), nil
 	}
-	_ = s.ensureLoaded(ctx, database)
+	if err := s.ensureLoaded(ctx, database); err != nil {
+		return nil, err
+	}
 	s.memMu.RLock()
 	out := make(map[string]directoryMonitorFileFingerprint, len(s.state))
 	for k, v := range s.state {
 		out[k] = v
 	}
 	s.memMu.RUnlock()
-	return out
+	return out, nil
 }
 
-func (s *directoryMonitorStateStore) lookup(ctx context.Context, database *db.DB, key string) (directoryMonitorFileFingerprint, bool) {
+func (s *directoryMonitorStateStore) lookup(ctx context.Context, database *db.DB, key string) (directoryMonitorFileFingerprint, bool, error) {
 	if s == nil || database == nil {
-		return directoryMonitorFileFingerprint{}, false
+		return directoryMonitorFileFingerprint{}, false, nil
 	}
-	_ = s.ensureLoaded(ctx, database)
+	if err := s.ensureLoaded(ctx, database); err != nil {
+		return directoryMonitorFileFingerprint{}, false, err
+	}
 	s.memMu.RLock()
 	fp, ok := s.state[key]
 	s.memMu.RUnlock()
-	return fp, ok
+	return fp, ok, nil
 }
 
 func (s *directoryMonitorStateStore) persistLatest(ctx context.Context, database *db.DB, targetGen uint64) error {
@@ -201,11 +205,11 @@ func (s *directoryMonitorStateStore) persistLatest(ctx context.Context, database
 	return nil
 }
 
-func snapshotDirectoryMonitorState(ctx context.Context, database *db.DB) map[string]directoryMonitorFileFingerprint {
+func snapshotDirectoryMonitorState(ctx context.Context, database *db.DB) (map[string]directoryMonitorFileFingerprint, error) {
 	return getDirectoryMonitorStateStore(database).snapshot(ctx, database)
 }
 
-func lookupDirectoryMonitorState(ctx context.Context, database *db.DB, key string) (directoryMonitorFileFingerprint, bool) {
+func lookupDirectoryMonitorState(ctx context.Context, database *db.DB, key string) (directoryMonitorFileFingerprint, bool, error) {
 	return getDirectoryMonitorStateStore(database).lookup(ctx, database, key)
 }
 
@@ -320,8 +324,21 @@ func runDirectoryMonitorWithOptions(
 	}
 
 	// 单次读取内存状态快照（冷启动至多 1 次 DB 加载与 JSON 反序列化，热态零反序列化），
-	// 后续写回全部走 mutateDirectoryMonitorState 在内存锁外增量落盘。
-	initialState := snapshotDirectoryMonitorState(ctx, deps.DB)
+	// 后续写回全部走 mutateDirectoryMonitorState 在内存锁外增量落盘；加载失败必须 Fail-Closed 中止本轮扫描。
+	initialState, snapErr := snapshotDirectoryMonitorState(ctx, deps.DB)
+	if snapErr != nil {
+		if deps.Logger != nil {
+			deps.Logger.WarnContext(ctx, "目录监控加载已处理状态失败，Fail-Closed 中止本轮扫描以防重复整理", "error", snapErr.Error())
+		}
+		emitOutcome(scheduler.JobOutcome{
+			Changed: false,
+			Summary: "目录监控状态加载失败，已中止本轮扫描",
+		})
+		if report != nil {
+			report(100, "目录监控状态加载失败，已中止本轮扫描", nil)
+		}
+		return fmt.Errorf("目录监控加载已处理状态失败: %w", snapErr)
+	}
 
 	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, deps.DB, asSlogLogger(deps.Logger))
 
@@ -561,9 +578,23 @@ func runDirectoryMonitorWithOptions(
 	}
 
 	// 平滑兼容已有 transferhistory 成功记录：仅对首次进入状态表（!hadState）的候选文件查库补录指纹并跳过，
-	// 若已有指纹但文件被覆盖更新（hadState=true 且 size/mtime 改变）则正常触发重整。
+	// 若已有指纹但文件被覆盖更新（hadState=true 且 size/mtime 改变）则正常触发重整；查询失败必须 Fail-Closed 中止本轮扫描。
 	if len(untrackedCandPaths) > 0 {
-		if succeededSrcs, herr := deps.DB.FindSucceededTransferSrcs(ctx, untrackedCandPaths); herr == nil && len(succeededSrcs) > 0 {
+		succeededSrcs, herr := deps.DB.FindSucceededTransferSrcs(ctx, untrackedCandPaths)
+		if herr != nil {
+			if deps.Logger != nil {
+				deps.Logger.WarnContext(ctx, "目录监控查询历史成功记录失败，Fail-Closed 中止本轮扫描以防重复整理", "error", herr.Error())
+			}
+			emitOutcome(scheduler.JobOutcome{
+				Changed: false,
+				Summary: "目录监控历史状态校验失败，已中止本轮扫描",
+			})
+			if report != nil {
+				report(100, "目录监控历史状态校验失败，已中止本轮扫描", nil)
+			}
+			return fmt.Errorf("目录监控查询历史成功记录失败: %w", herr)
+		}
+		if len(succeededSrcs) > 0 {
 			backfill := make(map[string]directoryMonitorFileFingerprint)
 			filtered := make([]candidateFile, 0, len(candidates))
 			nowUnix := nowFn().Unix()
@@ -592,8 +623,6 @@ func runDirectoryMonitorWithOptions(
 					return changed
 				})
 			}
-		} else if herr != nil && deps.Logger != nil {
-			deps.Logger.WarnContext(ctx, "目录监控查询历史成功记录失败，将按常规流程检查", "error", herr.Error())
 		}
 	}
 
@@ -636,6 +665,7 @@ func runDirectoryMonitorWithOptions(
 
 	newProcessedFPs := make(map[string]directoryMonitorFileFingerprint)
 	var movedCandidates []chain.MovedSrcCandidate
+	var stateAbortErr error
 
 	for idx, cand := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -652,7 +682,14 @@ func runDirectoryMonitorWithOptions(
 			defer releaseDirectoryMonitorInFlight(cand.stateKey)
 
 			// O(1) 内存快照快速复查最新状态（零 DB 读取、零 JSON 反序列化），避免并发轮次或异步回调刚落盘指纹后重复整理
-			latestFP, existsNow := lookupDirectoryMonitorState(ctx, deps.DB, cand.stateKey)
+			latestFP, existsNow, lerr := lookupDirectoryMonitorState(ctx, deps.DB, cand.stateKey)
+			if lerr != nil {
+				stateAbortErr = fmt.Errorf("目录监控复查文件状态失败: %w", lerr)
+				if deps.Logger != nil {
+					deps.Logger.WarnContext(ctx, "目录监控复查文件状态失败，Fail-Closed 中止本轮剩余扫描", "file", filepath.Base(cand.path), "error", lerr.Error())
+				}
+				return
+			}
 			if existsNow && latestFP.Size == cand.size && latestFP.MtimeUnixNano == cand.mtime {
 				return
 			}
@@ -888,6 +925,10 @@ func runDirectoryMonitorWithOptions(
 			}
 		}()
 
+		if stateAbortErr != nil {
+			break
+		}
+
 		if report != nil && len(candidates) > 0 {
 			report(float64(idx+1)*100/float64(len(candidates)), fmt.Sprintf("目录监控整理中（已入库 %d 个文件）", transferredFiles), nil)
 		}
@@ -903,6 +944,17 @@ func runDirectoryMonitorWithOptions(
 	}
 	if len(movedCandidates) > 0 && deps.Downloader != nil {
 		tryAutoDeleteMovedTorrentsBySrcPaths(context.WithoutCancel(ctx), deps, movedCandidates, localRoot, true)
+	}
+
+	if stateAbortErr != nil {
+		emitOutcome(scheduler.JobOutcome{
+			Changed: transferredFiles > 0 || queuedFiles > 0,
+			Summary: "目录监控状态复查失败，已中止本轮扫描",
+		})
+		if report != nil {
+			report(100, "目录监控状态复查失败，已中止本轮扫描", nil)
+		}
+		return stateAbortErr
 	}
 
 	if err := ctx.Err(); err != nil {
