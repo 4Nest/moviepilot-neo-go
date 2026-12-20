@@ -531,7 +531,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return collectAllowedStrmRoots(context.Background(), database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
 			},
 		},
-		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client},
+		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client, treeStore: api.NewDBCloudTreeStore(database)},
 		StrmWriter: &strmWriterAdapter{writer: strmWriter},
 		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -542,6 +542,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 		StagingPrefixesResolver: func() []string {
 			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StagingPrefixes
+		},
+		SourceDirGuard: func(gCtx context.Context) func(string) bool {
+			return chain.NewActiveTorrentDirGuard(gCtx, dlMgr)
 		},
 		Prober:       &localProberAdapter{prober: localProber},
 		StrmStore:    database,

@@ -460,6 +460,19 @@ func TestCleanupHarmlessSourceDirParents_Matrix(t *testing.T) {
 	})
 }
 
+type linkedCleanupCopyLocalExec struct{}
+
+func (linkedCleanupCopyLocalExec) TransferLocal(_ context.Context, srcPath, destPath string, _ TransferMode) error {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(destPath, data, 0o644)
+}
+
 func TestCrossStorageMoveCleanupMovedLocalSource_RemovesSubsSubdir(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -486,6 +499,7 @@ func TestCrossStorageMoveCleanupMovedLocalSource_RemovesSubsSubdir(t *testing.T)
 			CloudRoot: "/media",
 			StrmRoot:  filepath.Join(tmpDir, "strm"),
 		},
+		LocalExec:  linkedCleanupCopyLocalExec{},
 		CloudExec:  cloudExec,
 		StrmWriter: &realFileStrmWriter{},
 		StrmStore:  newReorgMockStrmStore(),

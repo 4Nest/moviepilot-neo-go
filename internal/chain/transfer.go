@@ -369,9 +369,23 @@ type CloudFileStat struct {
 	IsDir        bool
 }
 
-// CloudOverwriteHelper 是 CloudTransferExecutor 的可选增强接口，供 115 上传执行 overwrite_mode 校验与覆盖删旧。
+// CloudOverwriteHelper 是 CloudTransferExecutor 的可选增强接口，供 115/139 上传与云端秒移执行 overwrite_mode 校验与覆盖删旧。
 type CloudOverwriteHelper interface {
 	StatCloudPath(ctx context.Context, storageSlug, cloudPath string) (*CloudFileStat, error)
+	DeleteCloudFile(ctx context.Context, storageSlug, remoteFileID, cloudPath string, isDir bool) error
+}
+
+// CloudDirEntry 描述云端目录下的单条子项，供云端 move 成功后空源父目录安全回收判定使用。
+type CloudDirEntry struct {
+	Name         string
+	Path         string
+	RemoteFileID string
+	IsDir        bool
+}
+
+// CloudDirCleaner 是 CloudTransferExecutor 的可选增强接口，供云端 move 成功后安全检查并回收空的云端源父目录。
+type CloudDirCleaner interface {
+	ListCloudDir(ctx context.Context, storageSlug, cloudDirPath string) (dirID string, entries []CloudDirEntry, err error)
 	DeleteCloudFile(ctx context.Context, storageSlug, remoteFileID, cloudPath string, isDir bool) error
 }
 
@@ -425,6 +439,7 @@ type TransferChainDeps struct {
 	StrmPathResolver        func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string
 	StrmFollowSubtitles     func() bool
 	StagingPrefixesResolver func() []string
+	SourceDirGuard          func(ctx context.Context) func(dir string) bool
 	Prober                  LocalMediaProber
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
@@ -1459,10 +1474,58 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		sameCloudTarget := normSrcCloud != "" && normSrcCloud == normTargetCloud
 
 		// 底线护栏：云端单文件改名移动严禁作用于云端文件夹（防止整季/剧集目录被误改名为 .mkv 并生成假 STRM）
-		if !sameCloudTarget && normSrcCloud != "" {
-			if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
-				if srcStat, serr := ovHelper.StatCloudPath(ctx, storageSlug, normSrcCloud); serr == nil && srcStat != nil && srcStat.IsDir {
+		ovHelper, hasOvHelper := c.deps.CloudExec.(CloudOverwriteHelper)
+		var srcCloudStat *CloudFileStat
+		if !sameCloudTarget && normSrcCloud != "" && hasOvHelper {
+			if st, serr := ovHelper.StatCloudPath(ctx, storageSlug, normSrcCloud); serr == nil && st != nil {
+				srcCloudStat = st
+				if st.IsDir {
 					return c.failTask(ctx, task, outcome, fmt.Errorf("源云端路径是文件夹，禁止按单文件改名移动: %s", normSrcCloud), startedAt)
+				}
+			}
+		}
+
+		// D1-04(a)：云端 move 覆盖策略校验（never | size | latest | always），对齐上传模式语义
+		var existingTargetStat *CloudFileStat
+		if !sameCloudTarget && hasOvHelper {
+			ovMode := strings.ToLower(strings.TrimSpace(task.OverwriteMode))
+			if targetStat, serr := ovHelper.StatCloudPath(ctx, storageSlug, normTargetCloud); serr == nil && targetStat != nil {
+				sameRemoteObj := targetStat.RemoteFileID != "" && task.SrcRemoteFileID != "" && targetStat.RemoteFileID == task.SrcRemoteFileID
+				if !sameRemoteObj {
+					if ovMode != "" {
+						srcSize := task.FileSize
+						if srcSize <= 0 && srcCloudStat != nil && srcCloudStat.Size > 0 {
+							srcSize = srcCloudStat.Size
+						}
+						if skip, skipReason := shouldSkipCloudMoveByOverwriteMode(srcSize, targetStat, ovMode); skip {
+							if c.deps.Logger != nil {
+								c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s云端目标已存在，按覆盖策略跳过：%s（%s）", cloudStorageDisplayName(storageSlug), normTargetCloud, skipReason),
+									"src", task.SrcPath, "cloud_path", normTargetCloud, "overwrite_mode", task.OverwriteMode)
+							}
+							tid, herr := c.recordHistory(ctx, task, normTargetCloud, storageSlug, true, "")
+							if herr != nil {
+								return c.failTask(ctx, task, outcome, herr, startedAt)
+							}
+							outcome.DestPath = normTargetCloud
+							outcome.DestStorage = storageSlug
+							outcome.CloudPath = normTargetCloud
+							outcome.RemoteFileID = targetStat.RemoteFileID
+							outcome.TransferID = tid
+							outcome.Skipped = true
+							outcome.Status = true
+							if strmPath := strings.TrimSpace(c.resolveStrmPath(normTargetCloud, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
+								if _, sErr := os.Stat(strmPath); sErr == nil {
+									outcome.StrmPath = strmPath
+								}
+							}
+							c.runTransferScrape(ctx, task, outcome)
+							return outcome, nil
+						}
+					}
+					existingTargetStat = targetStat
+					if ovMode == "latest" || ovMode == "always" || ovMode == "size" {
+						task.ForceStrmOverwrite = true
+					}
 				}
 			}
 		}
@@ -1485,14 +1548,86 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					"cloud_path", finalCloudPath, "remote_file_id", task.SrcRemoteFileID)
 			}
 		} else {
+			type movedCloudCompanion struct {
+				remoteFileID string
+				origName     string
+				origDir      string
+				targetName   string
+				renamed      bool
+				moved        bool
+			}
+			var (
+				origMainName       = cloudBaseNameSafe(normSrcCloud)
+				mainRenamed        bool
+				movedComps         []movedCloudCompanion
+				backedUpTarget     *CloudFileStat
+				backedUpTargetName string
+			)
+			// 覆盖已有同名目标时先将旧目标改名为临时备份，确保主文件秒移失败可原子还原旧目标
+			if existingTargetStat != nil && strings.TrimSpace(existingTargetStat.RemoteFileID) != "" && !existingTargetStat.IsDir {
+				candBackup := fmt.Sprintf(".mp_bak_%d_%s", time.Now().UnixNano(), targetBaseName)
+				if berr := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, existingTargetStat.RemoteFileID, candBackup); berr == nil {
+					backedUpTarget = existingTargetStat
+					backedUpTargetName = candBackup
+				} else {
+					// 备份改名失败时不阻断流程，交由移动完成后按 ReplaceCloudFileID 清理旧 ID 防双份残留
+					if task.ReplaceCloudFileID == "" {
+						task.ReplaceCloudFileID = existingTargetStat.RemoteFileID
+					}
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "云端覆盖前临时备份旧目标失败，将改为移动成功后按旧 ID 清理",
+							"storage", storageSlug, "remote_file_id", existingTargetStat.RemoteFileID, "target", normTargetCloud, "error", berr.Error())
+					}
+				}
+			}
+
+			rollbackCloudMove := func(reason string) {
+				rbCtx := context.WithoutCancel(ctx)
+				for i := len(movedComps) - 1; i >= 0; i-- {
+					mc := movedComps[i]
+					if mc.moved && mc.origDir != "" && mc.origDir != normalizeCloudPathStr(targetCloudDir) {
+						if _, rerr := c.deps.CloudExec.MoveCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origDir); rerr != nil && c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚伴生文件目录失败",
+								"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_dir", mc.origDir, "error", rerr.Error())
+						}
+					}
+					if mc.renamed && mc.origName != "" && mc.origName != mc.targetName {
+						if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, mc.remoteFileID, mc.origName); rerr != nil && c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚伴生文件名失败",
+								"reason", reason, "storage", storageSlug, "remote_file_id", mc.remoteFileID, "orig_name", mc.origName, "error", rerr.Error())
+						}
+					}
+				}
+				if mainRenamed && origMainName != "" && origMainName != targetBaseName {
+					if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, task.SrcRemoteFileID, origMainName); rerr != nil && c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(rbCtx, "云端秒移失败回滚主文件名失败",
+							"reason", reason, "storage", storageSlug, "remote_file_id", task.SrcRemoteFileID, "orig_name", origMainName, "error", rerr.Error())
+					}
+				}
+				if backedUpTarget != nil {
+					if rerr := c.deps.CloudExec.RenameCloudFile(rbCtx, storageSlug, backedUpTarget.RemoteFileID, targetBaseName); rerr != nil && c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(rbCtx, "云端秒移失败恢复旧目标备份名失败",
+							"reason", reason, "storage", storageSlug, "remote_file_id", backedUpTarget.RemoteFileID, "target_name", targetBaseName, "error", rerr.Error())
+					}
+				}
+			}
+
 			// Step 1: 先云端改名主视频文件
 			if err := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetBaseName); err != nil {
+				rollbackCloudMove("main_rename_failed")
 				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名主文件失败: %w", err), startedAt)
 			}
-			// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件（BUG-137：严禁吞错返回纯成功，记录每条失败伴生文件并在主片完成后上抛部分失败）
+			mainRenamed = true
+			// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件（BUG-137：严禁吞错返回纯成功，单条移动失败时补偿恢复其原名）
 			for _, comp := range task.CompanionFiles {
 				if comp.RemoteFileID == "" || comp.TargetName == "" {
 					continue
+				}
+				normCompSrc := normalizeCloudPathStr(comp.SrcPath)
+				origCompName := cloudBaseNameSafe(normCompSrc)
+				origCompDir := cloudDirNameSafe(normCompSrc)
+				if origCompDir == "" {
+					origCompDir = cloudDirNameSafe(normSrcCloud)
 				}
 				if rerr := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, comp.RemoteFileID, comp.TargetName); rerr != nil {
 					compFailures = append(compFailures, fmt.Sprintf("%s(改名失败: %v)", comp.TargetName, rerr))
@@ -1503,22 +1638,44 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					continue
 				}
 				if _, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, comp.RemoteFileID, targetCloudDir); merr != nil {
+					// 单个伴生改名成功但秒移失败时立即补偿恢复原名，避免原目录留错名残局
+					if origCompName != "" && origCompName != comp.TargetName {
+						_ = c.deps.CloudExec.RenameCloudFile(context.WithoutCancel(ctx), storageSlug, comp.RemoteFileID, origCompName)
+					}
 					compFailures = append(compFailures, fmt.Sprintf("%s(移动失败: %v)", comp.TargetName, merr))
 					if c.deps.Logger != nil {
 						c.deps.Logger.WarnContext(ctx, "云端整理伴生文件移动失败",
 							"storage", storageSlug, "remote_file_id", comp.RemoteFileID, "target_dir", targetCloudDir, "error", merr.Error())
 					}
+					continue
 				}
+				movedComps = append(movedComps, movedCloudCompanion{
+					remoteFileID: comp.RemoteFileID,
+					origName:     origCompName,
+					origDir:      origCompDir,
+					targetName:   comp.TargetName,
+					renamed:      true,
+					moved:        true,
+				})
 			}
-			// Step 3: 后执行云端秒移至最终媒体库目录
+			// Step 3: 后执行云端秒移至最终媒体库目录；若失败则原子回滚已移伴生、主文件改名与旧目标备份
 			moved, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetCloudDir)
 			if merr != nil {
+				rollbackCloudMove("main_move_failed")
 				return c.failTask(ctx, task, outcome, fmt.Errorf("云端秒移主文件失败: %w", merr), startedAt)
 			}
 			if moved != nil {
 				mvRes = moved
 			}
 			finalCloudPath = firstNonEmptyStr(mvRes.CloudPath, cloudPath)
+			// 主文件秒移成功后，安全清理覆盖前暂存的旧目标备份文件
+			if backedUpTarget != nil && hasOvHelper {
+				backupFullPath := path.Join(targetCloudDir, backedUpTargetName)
+				if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, backedUpTarget.RemoteFileID, backupFullPath, backedUpTarget.IsDir); derr != nil && c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "云端覆盖成功后清理旧目标备份文件失败",
+						"storage", storageSlug, "remote_file_id", backedUpTarget.RemoteFileID, "backup_path", backupFullPath, "error", derr.Error())
+				}
+			}
 		}
 		if err := domain.AssertNotHTTPURL(finalCloudPath); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
@@ -1603,6 +1760,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			c.publishFailure(ctx, task, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
+		if !sameCloudTarget {
+			c.cleanupMovedEmptyCloudSourceParents(ctx, storageSlug, task, proj, finalCloudPath)
+		}
 		outcome.Status = true
 
 	default:
@@ -1627,7 +1787,10 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 		}
 		outcome.ActualMode = task.Mode
-		var compFailures []string
+		var (
+			compFailures     []string
+			preservedComps   []string
+		)
 		if c.deps.LocalExec != nil && !sameLocalDest {
 			// BDMV 原盘整目录覆盖前安全清理旧目标目录，防止新旧版本的 m2ts/mpls 混杂导致播放异常
 			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
@@ -1721,6 +1884,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					compBase := filepath.Base(comp.TargetName)
 					compDest := filepath.Join(destDir, compBase)
 					if cSkip, _ := shouldSkipByOverwriteMode(comp.SrcPath, compDest, task.OverwriteMode); cSkip {
+						preservedComps = append(preservedComps, filepath.Clean(strings.TrimSpace(comp.SrcPath)))
 						continue
 					}
 					if cerr := c.deps.LocalExec.TransferLocal(ctx, comp.SrcPath, compDest, task.Mode); cerr != nil {
@@ -1776,13 +1940,14 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		if task.Mode == TransferModeLocalMove && !sameLocalDest {
 			cleanSrc := filepath.Clean(strings.TrimSpace(task.SrcPath))
+			preserveGuard := buildPreservedPathsDirGuard(preservedComps)
 			for _, comp := range task.CompanionFiles {
 				cleanComp := filepath.Clean(strings.TrimSpace(comp.SrcPath))
 				if cleanComp != "" && cleanComp != "." && !sameLocalPathString(filepath.Dir(cleanComp), filepath.Dir(cleanSrc)) {
-					cleanupMovedEmptySourceParents(filepath.Dir(cleanComp), task.SourceRoot, proj)
+					c.cleanupMovedEmptySourceParentsWithGuard(ctx, filepath.Dir(cleanComp), task.SourceRoot, proj, preserveGuard)
 				}
 			}
-			cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+			c.cleanupMovedEmptySourceParentsWithGuard(ctx, filepath.Dir(cleanSrc), task.SourceRoot, proj, preserveGuard)
 		}
 		outcome.Status = true
 	}
@@ -2336,6 +2501,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
 	}
+	var syncedCompanions map[string]struct{}
 	if c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
 		if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
@@ -2352,6 +2518,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 		if followSubs && c.deps.LocalExec != nil && len(task.CompanionFiles) > 0 && strings.EqualFold(firstNonEmptyStr(task.SrcStorage, "local"), "local") {
 			strmDir := filepath.Dir(strmPath)
 			syncedSubs := 0
+			syncedCompanions = make(map[string]struct{}, len(task.CompanionFiles))
 			for _, comp := range task.CompanionFiles {
 				if strings.TrimSpace(comp.SrcPath) == "" || strings.TrimSpace(comp.TargetName) == "" {
 					continue
@@ -2367,6 +2534,17 @@ func (c *TransferChain) finalizeCloud115Upload(
 					}
 					continue
 				}
+				// 二次实盘核验：确认目标伴生字幕已真实落盘存在，才登记为允许 move 删源的已同步伴生文件
+				if st, serr := os.Stat(compDest); serr != nil || st.IsDir() {
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "同步外挂字幕后目标文件未确认落盘，保留本地源字幕防数据丢失",
+							"src", comp.SrcPath, "dest", compDest)
+					}
+					continue
+				}
+				if key := normalizeLocalPathKey(comp.SrcPath); key != "" {
+					syncedCompanions[key] = struct{}{}
+				}
 				syncedSubs++
 			}
 			if syncedSubs > 0 && c.deps.Logger != nil {
@@ -2379,7 +2557,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
 	c.cleanupLatestModeOldVersions(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath, false)
-	c.cleanupMovedLocalSource(ctx, task, proj, strmPath)
+	c.cleanupMovedLocalSource(ctx, task, proj, strmPath, syncedCompanions)
 	c.runTransferScrape(ctx, task, outcome)
 
 	// 触发媒体服精准局部刷新
@@ -3026,7 +3204,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
-	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath)
+	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath, nil)
 
 	// 若云盘 BDMV 原盘在本地存在对应的 STRM 文件或映射目录，回填至 outcome.StrmPath 以便触发本地刮削与媒体服刷新
 	refreshTarget, existingLocalPath := c.resolveLocalBlurayMappedPath(cloudPath, rel, proj, task.StagingPrefixes)
@@ -3839,20 +4017,282 @@ func (c *TransferChain) resolveLocalBlurayMappedPath(
 	return refreshTarget, ""
 }
 
+func normalizeLocalPathKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "" || clean == "." {
+		return ""
+	}
+	return strings.ToLower(filepath.ToSlash(clean))
+}
+
+func buildPreservedPathsDirGuard(preservedFiles []string) func(dir string) bool {
+	if len(preservedFiles) == 0 {
+		return nil
+	}
+	normFiles := make([]string, 0, len(preservedFiles))
+	seen := make(map[string]struct{}, len(preservedFiles))
+	for _, raw := range preservedFiles {
+		clean := filepath.Clean(strings.TrimSpace(raw))
+		if clean == "" || clean == "." || !filepath.IsAbs(clean) {
+			continue
+		}
+		if _, err := os.Lstat(clean); err != nil {
+			continue
+		}
+		key := strings.TrimRight(strings.ToLower(filepath.ToSlash(clean)), "/")
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		normFiles = append(normFiles, key)
+	}
+	if len(normFiles) == 0 {
+		return nil
+	}
+	return func(dir string) bool {
+		normDir := strings.TrimRight(strings.ToLower(filepath.ToSlash(filepath.Clean(dir))), "/")
+		if normDir == "" || normDir == "." {
+			return false
+		}
+		prefix := normDir + "/"
+		for _, f := range normFiles {
+			if f == normDir || strings.HasPrefix(f, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func cleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProjector) {
+	cleanupMovedEmptySourceParentsWithGuard(dir, sourceRoot, proj, nil)
+}
+
+func cleanupMovedEmptySourceParentsWithGuard(dir, sourceRoot string, proj domain.PathProjector, extraGuard func(dir string) bool) {
 	stopRoot := filepath.Clean(strings.TrimSpace(sourceRoot))
 	if stopRoot == "" || !filepath.IsAbs(stopRoot) || stopRoot == "/" || stopRoot == "." {
 		// 未明确指定来源下载根目录时，绝不向上清理父目录，防止误删用户下载挂载根目录
 		return
 	}
 	guardProtectedRoots := func(cur string) bool {
-		return !isSafeDeletableLocalSource(cur, proj)
+		if !isSafeDeletableLocalSource(cur, proj) {
+			return true
+		}
+		if extraGuard != nil && extraGuard(cur) {
+			return true
+		}
+		return false
 	}
 	CleanupHarmlessSourceDirParents(dir, []string{stopRoot}, guardProtectedRoots)
 }
 
-// cleanupMovedLocalSource 在跨存储「移动模式」上传并落盘成功后，安全删除本地源文件及伴生文件。
-func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task TransferTask, proj domain.PathProjector, strmPath string) {
+func (c *TransferChain) cleanupMovedEmptySourceParentsWithGuard(
+	ctx context.Context,
+	dir, sourceRoot string,
+	proj domain.PathProjector,
+	extraGuard func(dir string) bool,
+) {
+	var dlGuard func(string) bool
+	if c != nil && c.deps.SourceDirGuard != nil {
+		dlGuard = c.deps.SourceDirGuard(ctx)
+	}
+	combined := func(cur string) bool {
+		if extraGuard != nil && extraGuard(cur) {
+			return true
+		}
+		if dlGuard != nil && dlGuard(cur) {
+			return true
+		}
+		return false
+	}
+	cleanupMovedEmptySourceParentsWithGuard(dir, sourceRoot, proj, combined)
+}
+
+func cloudBaseNameSafe(normCloudPath string) string {
+	trimmed := strings.TrimSpace(normCloudPath)
+	if trimmed == "" || trimmed == "/" || trimmed == "." {
+		return ""
+	}
+	base := path.Base(trimmed)
+	if base == "" || base == "/" || base == "." {
+		return ""
+	}
+	return base
+}
+
+func cloudDirNameSafe(normCloudPath string) string {
+	trimmed := strings.TrimSpace(normCloudPath)
+	if trimmed == "" || trimmed == "/" || trimmed == "." {
+		return ""
+	}
+	dir := path.Dir(trimmed)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	return normalizeCloudPathStr(dir)
+}
+
+func (c *TransferChain) cleanupMovedEmptyCloudSourceParents(
+	ctx context.Context,
+	storageSlug string,
+	task TransferTask,
+	proj domain.PathProjector,
+	finalCloudPath string,
+) {
+	cleaner, ok := c.deps.CloudExec.(CloudDirCleaner)
+	if !ok || cleaner == nil {
+		return
+	}
+	normSrc := normalizeCloudPathStr(task.SrcPath)
+	if normSrc == "" || normSrc == "/" {
+		return
+	}
+
+	// 收集受信任的云端停止边界（显式 SourceRoot + 已配置中转根目录），严守云端根边界
+	rawStopRoots := make([]string, 0, 4)
+	if sr := normalizeCloudPathStr(task.SourceRoot); sr != "" && sr != "/" {
+		rawStopRoots = append(rawStopRoots, sr)
+	}
+	for _, sp := range c.resolveStagingPrefixes(task.StagingPrefixes) {
+		if n := normalizeCloudPathStr(sp); n != "" && n != "/" {
+			rawStopRoots = append(rawStopRoots, n)
+		}
+	}
+	stopRoots := make([]string, 0, len(rawStopRoots))
+	seenStop := make(map[string]struct{}, len(rawStopRoots))
+	for _, r := range rawStopRoots {
+		if _, dup := seenStop[r]; dup {
+			continue
+		}
+		seenStop[r] = struct{}{}
+		stopRoots = append(stopRoots, r)
+	}
+	if len(stopRoots) == 0 {
+		return
+	}
+
+	protectedDirs := make(map[string]struct{}, len(stopRoots)+8)
+	protectedDirs["/"] = struct{}{}
+	addProtected := func(p string) {
+		n := normalizeCloudPathStr(p)
+		if n != "" {
+			protectedDirs[n] = struct{}{}
+		}
+	}
+	for _, r := range stopRoots {
+		addProtected(r)
+	}
+	addProtected(proj.CloudRoot)
+	addProtected(task.DestRoot)
+	// 目标所在目录及其全部祖先目录绝不可被清理
+	if normDest := normalizeCloudPathStr(finalCloudPath); normDest != "" {
+		cur := cloudDirNameSafe(normDest)
+		for depth := 0; depth < 16 && cur != "" && cur != "/"; depth++ {
+			protectedDirs[cur] = struct{}{}
+			parent := cloudDirNameSafe(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+
+	isUnderCloudStopRoot := func(dir string) bool {
+		if _, isProt := protectedDirs[dir]; isProt {
+			return false
+		}
+		parts := strings.Split(strings.Trim(dir, "/"), "/")
+		if len(parts) < 2 {
+			return false
+		}
+		for _, root := range stopRoots {
+			if strings.HasPrefix(dir, root+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	var startDirs []string
+	seenStart := make(map[string]struct{}, len(task.CompanionFiles)+1)
+	srcDir := cloudDirNameSafe(normSrc)
+	for _, comp := range task.CompanionFiles {
+		compDir := cloudDirNameSafe(normalizeCloudPathStr(comp.SrcPath))
+		if compDir == "" || compDir == srcDir {
+			continue
+		}
+		if _, dup := seenStart[compDir]; !dup {
+			seenStart[compDir] = struct{}{}
+			startDirs = append(startDirs, compDir)
+		}
+	}
+	if srcDir != "" {
+		if _, dup := seenStart[srcDir]; !dup {
+			seenStart[srcDir] = struct{}{}
+			startDirs = append(startDirs, srcDir)
+		}
+	}
+	// 由深到浅优先清理伴生子目录，再回收父目录
+	sort.Slice(startDirs, func(i, j int) bool {
+		return len(startDirs[i]) > len(startDirs[j])
+	})
+
+	cleanedDirs := make(map[string]struct{}, len(startDirs)*2)
+	for _, startDir := range startDirs {
+		cur := startDir
+		for depth := 0; depth < maxCleanupParentDepth; depth++ {
+			if !isUnderCloudStopRoot(cur) {
+				break
+			}
+			if _, already := cleanedDirs[cur]; already {
+				parent := cloudDirNameSafe(cur)
+				if parent == "" || parent == cur {
+					break
+				}
+				cur = parent
+				continue
+			}
+			dirID, entries, lerr := cleaner.ListCloudDir(ctx, storageSlug, cur)
+			if lerr != nil || strings.TrimSpace(dirID) == "" {
+				break
+			}
+			if len(entries) > 0 {
+				break
+			}
+			if derr := cleaner.DeleteCloudFile(ctx, storageSlug, dirID, cur, true); derr != nil {
+				if c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "云端 move 回收空源父目录失败",
+						"storage", storageSlug, "dir", cur, "dir_id", dirID, "error", derr.Error())
+				}
+				break
+			}
+			cleanedDirs[cur] = struct{}{}
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("云端 move 已回收空源目录：%s", cur),
+					"storage", storageSlug, "dir", cur, "dir_id", dirID)
+			}
+			parent := cloudDirNameSafe(cur)
+			if parent == "" || parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+}
+
+// cleanupMovedLocalSource 在跨存储「移动模式」上传并落盘成功后，安全删除本地源文件及已确认同步落盘的伴生文件。
+// D1-03 数据防丢护栏：严禁无条件删除未同步的 .mka 音轨、关闭 followSubs 未同步的字幕或同步失败的伴生文件。
+func (c *TransferChain) cleanupMovedLocalSource(
+	ctx context.Context,
+	task TransferTask,
+	proj domain.PathProjector,
+	strmPath string,
+	syncedCompanions map[string]struct{},
+) {
 	if !task.DeleteSource {
 		return
 	}
@@ -3889,7 +4329,7 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 			}
 			return
 		}
-		cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+		c.cleanupMovedEmptySourceParentsWithGuard(ctx, filepath.Dir(cleanSrc), task.SourceRoot, proj, nil)
 		if c.deps.Logger != nil {
 			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("移动模式已清理本地 BDMV 源目录：%s", cleanSrc), "src", cleanSrc)
 		}
@@ -3907,7 +4347,10 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 		strmDir = filepath.Dir(filepath.Clean(strmPath))
 	}
 	removedComps := 0
-	var compDirs []string
+	var (
+		compDirs           []string
+		preservedCompPaths []string
+	)
 	seenCompDir := make(map[string]struct{}, len(task.CompanionFiles))
 	srcDir := filepath.Dir(cleanSrc)
 	for _, comp := range task.CompanionFiles {
@@ -3921,6 +4364,12 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 				continue
 			}
 		}
+		// D1-03：仅允许删除已确认成功同步落盘的伴生文件，未同步（.mka、关闭 followSubs 或同步失败）一律保留本地原件
+		compKey := normalizeLocalPathKey(cleanComp)
+		if _, confirmedSynced := syncedCompanions[compKey]; !confirmedSynced {
+			preservedCompPaths = append(preservedCompPaths, cleanComp)
+			continue
+		}
 		if cerr := os.Remove(cleanComp); cerr == nil {
 			removedComps++
 			compDir := filepath.Dir(cleanComp)
@@ -3930,15 +4379,18 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 					compDirs = append(compDirs, compDir)
 				}
 			}
+		} else if !os.IsNotExist(cerr) {
+			preservedCompPaths = append(preservedCompPaths, cleanComp)
 		}
 	}
+	preserveGuard := buildPreservedPathsDirGuard(preservedCompPaths)
 	for _, compDir := range compDirs {
-		cleanupMovedEmptySourceParents(compDir, task.SourceRoot, proj)
+		c.cleanupMovedEmptySourceParentsWithGuard(ctx, compDir, task.SourceRoot, proj, preserveGuard)
 	}
-	cleanupMovedEmptySourceParents(srcDir, task.SourceRoot, proj)
+	c.cleanupMovedEmptySourceParentsWithGuard(ctx, srcDir, task.SourceRoot, proj, preserveGuard)
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("移动模式已清理本地源文件：%s", cleanSrc),
-			"src", cleanSrc, "removed_companions", removedComps)
+			"src", cleanSrc, "removed_companions", removedComps, "retained_unsynced_companions", len(preservedCompPaths))
 	}
 }
 
@@ -4092,6 +4544,31 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// shouldSkipCloudMoveByOverwriteMode 根据 overwrite_mode (never|size|latest|always) 判断云端秒移目标已存在时是否跳过覆盖。
+func shouldSkipCloudMoveByOverwriteMode(srcSize int64, stat *CloudFileStat, overwriteMode string) (bool, string) {
+	if stat == nil {
+		return false, ""
+	}
+	mode := strings.ToLower(strings.TrimSpace(overwriteMode))
+	if mode == "" || mode == "always" || mode == "latest" {
+		return false, ""
+	}
+	switch mode {
+	case "never", "ignore", "skip":
+		return true, "overwrite_mode=never"
+	case "size":
+		if srcSize <= 0 {
+			return true, "overwrite_mode=size(云端源文件大小未知)"
+		}
+		if srcSize > stat.Size {
+			return false, ""
+		}
+		return true, fmt.Sprintf("overwrite_mode=size(src=%d <= dst=%d)", srcSize, stat.Size)
+	default:
+		return false, ""
+	}
 }
 
 // shouldSkipCloudUploadByOverwriteMode 根据 overwrite_mode (never|size|latest|always) 判断 115 云端已存在目标时是否跳过覆盖。

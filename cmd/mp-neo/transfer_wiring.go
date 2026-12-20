@@ -735,13 +735,28 @@ func (w *strmWriterAdapter) SafeDeleteStrm(ctx context.Context, strmPath string)
 // ==================== 4. 多云（115 / 移动云盘）云端整理执行器适配器 ====================
 
 type cloudExecAdapter struct {
-	client *cloud115.Client
-	c139   *cloud139.Client
+	client    *cloud115.Client
+	c139      *cloud139.Client
+	treeStore cloud115.CloudTreeStore
+}
+
+func (a *cloudExecAdapter) resolveTreeStore() cloud115.CloudTreeStore {
+	if a == nil {
+		return nil
+	}
+	if a.treeStore != nil {
+		return a.treeStore
+	}
+	if a.client != nil {
+		return a.client.TreeStore()
+	}
+	return nil
 }
 
 var (
 	_ chain.CloudProgressTransferExecutor = (*cloudExecAdapter)(nil)
 	_ chain.CloudFolderEnsurer            = (*cloudExecAdapter)(nil)
+	_ chain.CloudDirCleaner               = (*cloudExecAdapter)(nil)
 )
 
 func (a *cloudExecAdapter) EnsureCloudFolder(ctx context.Context, storageSlug string, cloudDir string) error {
@@ -949,9 +964,46 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 		if err := a.c139.Move(ctx, []string{remoteFileID}, dirItem.FileID); err != nil {
 			return nil, err
 		}
-		return &chain.CloudUploadResult{
+		res := &chain.CloudUploadResult{
 			RemoteFileID: remoteFileID,
-		}, nil
+		}
+		// D1-04(d)：u139 云端移动后与 115 对齐，同步单点刷新或失效 cloud_file_cache，防止前端/后续查询命中陈旧旧路径
+		var matchedItem *cloud139.FileItem
+		if entries, lerr := a.c139.ListDir(ctx, dirItem.FileID, normDir); lerr == nil {
+			for i := range entries {
+				if strings.TrimSpace(entries[i].FileID) == strings.TrimSpace(remoteFileID) {
+					matchedItem = &entries[i]
+					break
+				}
+			}
+		}
+		if matchedItem != nil {
+			res.FileSize = matchedItem.Size
+			res.SHA1 = matchedItem.SHA256
+			if strings.TrimSpace(matchedItem.Path) != "" {
+				res.CloudPath = path.Clean("/" + strings.TrimLeft(strings.TrimSpace(matchedItem.Path), "/"))
+			} else if strings.TrimSpace(matchedItem.Name) != "" {
+				res.CloudPath = path.Join(normDir, strings.TrimSpace(matchedItem.Name))
+			}
+		}
+		if ts := a.resolveTreeStore(); ts != nil {
+			if matchedItem != nil && res.CloudPath != "" {
+				_ = ts.UpsertNode(ctx, cloud115.CloudTreeNode{
+					StorageSlug:  "u139",
+					RemoteFileID: remoteFileID,
+					ParentCID:    dirItem.FileID,
+					CloudPath:    res.CloudPath,
+					SHA1:         res.SHA1,
+					FileSize:     res.FileSize,
+					IsDir:        matchedItem.IsDir,
+					UpdatedAt:    time.Now().UTC(),
+				})
+			} else {
+				// 无法即时定位移动后文件名时兜底失效旧节点缓存，防止陈旧路径滞留
+				_ = ts.DeleteNode(ctx, "u139", remoteFileID)
+			}
+		}
+		return res, nil
 	}
 	if a == nil || a.client == nil {
 		return nil, errors.New("cloud115.Client 未初始化")
@@ -978,7 +1030,7 @@ func (a *cloudExecAdapter) MoveCloudFile(ctx context.Context, storageSlug, remot
 			res.CloudPath = path.Join(normDir, strings.TrimSpace(info.FileName))
 		}
 		// 移动成功后单点刷新 cloud_file_cache 至最终媒体库路径（零全盘扫树）
-		if ts := a.client.TreeStore(); ts != nil && res.CloudPath != "" {
+		if ts := a.resolveTreeStore(); ts != nil && res.CloudPath != "" {
 			_ = ts.UpsertNode(ctx, cloud115.CloudTreeNode{
 				StorageSlug:  "u115",
 				RemoteFileID: remoteFileID,
@@ -1096,8 +1148,66 @@ func (a *cloudExecAdapter) calcCloudDirStat(ctx context.Context, dirID, dirPath 
 	return totalSize, latestMod
 }
 
-func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, remoteFileID, cloudPath string, isDir bool) error {
+func (a *cloudExecAdapter) ListCloudDir(ctx context.Context, storageSlug, cloudDirPath string) (string, []chain.CloudDirEntry, error) {
+	if err := domain.AssertNotHTTPURL(cloudDirPath); err != nil {
+		return "", nil, err
+	}
+	norm := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudDirPath), "/"))
 	if normalizeCloudStorageSlug(storageSlug) == "u139" {
+		if a == nil || a.c139 == nil {
+			return "", nil, errors.New("cloud139.Client 未初始化")
+		}
+		item, err := a.c139.GetItemStrict(ctx, norm)
+		if err != nil || item == nil {
+			return "", nil, err
+		}
+		if !item.IsDir {
+			return "", nil, fmt.Errorf("cloud139 路径不是目录: %s", norm)
+		}
+		children, lerr := a.c139.ListDir(ctx, item.FileID, norm)
+		if lerr != nil {
+			return "", nil, lerr
+		}
+		out := make([]chain.CloudDirEntry, 0, len(children))
+		for _, ch := range children {
+			out = append(out, chain.CloudDirEntry{
+				Name:         ch.Name,
+				Path:         ch.Path,
+				RemoteFileID: ch.FileID,
+				IsDir:        ch.IsDir,
+			})
+		}
+		return item.FileID, out, nil
+	}
+	if a == nil || a.client == nil {
+		return "", nil, errors.New("cloud115.Client 未初始化")
+	}
+	item, err := a.client.GetItemStrict(ctx, norm)
+	if err != nil || item == nil {
+		return "", nil, err
+	}
+	if !item.IsDir {
+		return "", nil, fmt.Errorf("cloud115 路径不是目录: %s", norm)
+	}
+	children, lerr := a.client.ListDir(ctx, domain.QoSP1Transfer, item.FileID, norm)
+	if lerr != nil {
+		return "", nil, lerr
+	}
+	out := make([]chain.CloudDirEntry, 0, len(children))
+	for _, ch := range children {
+		out = append(out, chain.CloudDirEntry{
+			Name:         ch.Name,
+			Path:         ch.Path,
+			RemoteFileID: ch.FileID,
+			IsDir:        ch.IsDir,
+		})
+	}
+	return item.FileID, out, nil
+}
+
+func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, remoteFileID, cloudPath string, isDir bool) error {
+	slug := normalizeCloudStorageSlug(storageSlug)
+	if slug == "u139" {
 		if a == nil || a.c139 == nil {
 			return errors.New("cloud139.Client 未初始化")
 		}
@@ -1111,7 +1221,20 @@ func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, rem
 		if fid == "" {
 			return nil
 		}
-		return a.c139.Trash(ctx, []string{fid}, isDir)
+		if err := a.c139.Trash(ctx, []string{fid}, isDir); err != nil {
+			return err
+		}
+		if ts := a.resolveTreeStore(); ts != nil {
+			if isDir && strings.TrimSpace(cloudPath) != "" {
+				if sub, ok := ts.(interface {
+					DeleteSubtree(context.Context, string, string) error
+				}); ok {
+					_ = sub.DeleteSubtree(ctx, "u139", path.Clean("/"+strings.TrimLeft(strings.TrimSpace(cloudPath), "/")))
+				}
+			}
+			_ = ts.DeleteNode(ctx, "u139", fid)
+		}
+		return nil
 	}
 	if a == nil || a.client == nil {
 		return errors.New("cloud115.Client 未初始化")
@@ -1126,12 +1249,25 @@ func (a *cloudExecAdapter) DeleteCloudFile(ctx context.Context, storageSlug, rem
 	if fid == "" {
 		return nil
 	}
-	return a.client.Delete(ctx, cloud115.FileItem{
+	if err := a.client.Delete(ctx, cloud115.FileItem{
 		Storage: "u115",
 		FileID:  fid,
 		Path:    cloudPath,
 		IsDir:   isDir,
-	})
+	}); err != nil {
+		return err
+	}
+	if ts := a.resolveTreeStore(); ts != nil {
+		if isDir && strings.TrimSpace(cloudPath) != "" {
+			if sub, ok := ts.(interface {
+				DeleteSubtree(context.Context, string, string) error
+			}); ok {
+				_ = sub.DeleteSubtree(ctx, "u115", path.Clean("/"+strings.TrimLeft(strings.TrimSpace(cloudPath), "/")))
+			}
+		}
+		_ = ts.DeleteNode(ctx, "u115", fid)
+	}
+	return nil
 }
 
 var _ chain.CloudOverwriteHelper = (*cloudExecAdapter)(nil)
