@@ -47,8 +47,12 @@ func TestHunt01_DirectoryMonitorLoadErrorPreservesExistingFingerprints(t *testin
 	if _, lerr := loadDirectoryMonitorState(canceledCtx, database); !errors.Is(lerr, context.Canceled) {
 		t.Fatalf("canceled ctx 读取状态应返回 context.Canceled，实际=%v", lerr)
 	}
-	_ = snapshotDirectoryMonitorState(canceledCtx, database)
-	_, _ = lookupDirectoryMonitorState(canceledCtx, database, k1)
+	if _, serr := snapshotDirectoryMonitorState(canceledCtx, database); !errors.Is(serr, context.Canceled) {
+		t.Fatalf("canceled ctx snapshot 应 Fail-Closed 返回 context.Canceled，实际=%v", serr)
+	}
+	if _, _, lerr := lookupDirectoryMonitorState(canceledCtx, database, k1); !errors.Is(lerr, context.Canceled) {
+		t.Fatalf("canceled ctx lookup 应 Fail-Closed 返回 context.Canceled，实际=%v", lerr)
+	}
 	if merr := mutateDirectoryMonitorState(canceledCtx, database, func(state map[string]directoryMonitorFileFingerprint) bool {
 		state[k3] = directoryMonitorFileFingerprint{Path: "/downloads/archive/New.Item.03.mkv", Size: 999, MtimeUnixNano: 1, ProcessedAt: 1}
 		return true

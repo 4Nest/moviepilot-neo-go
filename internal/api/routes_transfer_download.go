@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -34,6 +35,138 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 )
+
+// downloadAddLockEntry 与 sharedDownloadAddLocker 为 (downloader, hash) 维度提供进程内并发互斥锁，
+// 防止 Web API (handleAddDownload) 与 MCP (mcpDownloadAdapter.Add) 对同一种子并发双提交时
+// 双写 downloadhistory 与重复广播 EventDownloadAdded。
+type downloadAddLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type downloadAddKeyLocker struct {
+	mu      sync.Mutex
+	entries map[string]*downloadAddLockEntry
+}
+
+var sharedDownloadAddLocker = &downloadAddKeyLocker{
+	entries: make(map[string]*downloadAddLockEntry),
+}
+
+func normalizeDownloadAddLockKeys(downloaderName string, hashes []string) []string {
+	dl := strings.ToLower(strings.TrimSpace(downloaderName))
+	seen := make(map[string]struct{}, len(hashes))
+	keys := make([]string, 0, len(hashes))
+	for _, raw := range hashes {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" {
+			continue
+		}
+		k := dl + "\x00" + h
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// LockAll 按字典序获取一组 (downloader, hash) 的并发互斥锁，返回幂等释放函数与已锁定键集合。
+func (l *downloadAddKeyLocker) LockAll(downloaderName string, hashes ...string) (func(), map[string]struct{}) {
+	keys := normalizeDownloadAddLockKeys(downloaderName, hashes)
+	if len(keys) == 0 {
+		return func() {}, nil
+	}
+	entries := make([]*downloadAddLockEntry, len(keys))
+	l.mu.Lock()
+	for i, k := range keys {
+		e, ok := l.entries[k]
+		if !ok {
+			e = &downloadAddLockEntry{}
+			l.entries[k] = e
+		}
+		e.refs++
+		entries[i] = e
+	}
+	l.mu.Unlock()
+
+	for _, e := range entries {
+		e.mu.Lock()
+	}
+	lockedSet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		lockedSet[k] = struct{}{}
+	}
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			for i := len(entries) - 1; i >= 0; i-- {
+				entries[i].mu.Unlock()
+			}
+			l.mu.Lock()
+			for i, k := range keys {
+				e := entries[i]
+				e.refs--
+				if e.refs <= 0 && l.entries[k] == e {
+					delete(l.entries, k)
+				}
+			}
+			l.mu.Unlock()
+		})
+	}
+	return unlock, lockedSet
+}
+
+// hasExistingDownloadHistoryLocked 必须在持有 (downloader, hash) 锁期间调用，
+// 统一查重同 hash 的 downloadhistory（不再仅限 AlreadyExists==true 分支），避免并发双写历史与双发通知。
+func hasExistingDownloadHistoryLocked(
+	ctx context.Context,
+	database *db.DB,
+	dlName string,
+	alreadyExists bool,
+	hashes ...string,
+) bool {
+	if database == nil {
+		return false
+	}
+	var uniq []string
+	seen := make(map[string]struct{}, len(hashes))
+	for _, raw := range hashes {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		uniq = append(uniq, h)
+	}
+	if len(uniq) == 0 {
+		return false
+	}
+	existingHist, err := database.GetDownloadHistoryByHashes(ctx, uniq)
+	if err != nil || len(existingHist) == 0 {
+		return false
+	}
+	normDL := strings.ToLower(strings.TrimSpace(dlName))
+	for _, h := range uniq {
+		row, found := existingHist[h]
+		if !found {
+			continue
+		}
+		if alreadyExists {
+			return true
+		}
+		rowDL := strings.ToLower(strings.TrimSpace(row.Downloader))
+		if rowDL == "" || normDL == "" || rowDL == normDL {
+			return true
+		}
+	}
+	return false
+}
 
 func (s *Server) registerTransferAndDownloadRoutes() {
 	// /api/v1/download/*
@@ -1851,6 +1984,13 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
 	preHashes, _ := downloader.ExtractInfoHashes(opts.TorrentBytes, firstNonEmptyAPI(opts.Magnet, opts.URL))
 	preHashCandidates := preHashes.Candidates()
+	unlockDownloadAdd, lockedDownloadKeys := sharedDownloadAddLocker.LockAll(dlName, preHashCandidates...)
+	defer func() {
+		if unlockDownloadAdd != nil {
+			unlockDownloadAdd()
+		}
+	}()
+
 	preVerifiedOwned := false
 	if len(preHashCandidates) > 0 {
 		preCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, preHashCandidates, false)
@@ -2119,18 +2259,26 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if res != nil {
 			hash = strings.TrimSpace(res.Hash)
 		}
+		// 若添加前未提取到 hash（例如裸 URL）或下载器返回了未加锁的规范 hash，补持 (downloader, hash) 互斥锁再查重落库。
+		if hash != "" {
+			resLockKey := strings.ToLower(strings.TrimSpace(dlName)) + "\x00" + strings.ToLower(hash)
+			if _, alreadyLocked := lockedDownloadKeys[resLockKey]; !alreadyLocked {
+				if unlockDownloadAdd != nil {
+					unlockDownloadAdd()
+				}
+				unlockDownloadAdd, lockedDownloadKeys = sharedDownloadAddLocker.LockAll(dlName, hash)
+			}
+		}
 		savePath := stripLocalStoragePrefix(string(req.SavePath))
 		if savePath == "" {
 			savePath = "/"
 		}
-		skipHistInsert := false
-		if res != nil && res.AlreadyExists && hash != "" {
-			if existingHist, herr := s.deps.DB.GetDownloadHistoryByHashes(r.Context(), []string{hash}); herr == nil {
-				if _, found := existingHist[strings.ToLower(hash)]; found {
-					skipHistInsert = true
-				}
-			}
+		histCheckHashes := make([]string, 0, 1+len(preHashCandidates))
+		if hash != "" {
+			histCheckHashes = append(histCheckHashes, hash)
 		}
+		histCheckHashes = append(histCheckHashes, preHashCandidates...)
+		skipHistInsert := hasExistingDownloadHistoryLocked(r.Context(), s.deps.DB, dlName, resAlreadyExists, histCheckHashes...)
 		if !skipHistInsert {
 			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
 				Path:               savePath,
@@ -2151,7 +2299,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				Channel:            "Web",
 			})
 		}
-		if s.deps.Bus != nil && (res == nil || !res.AlreadyExists) {
+		if s.deps.Bus != nil && !resAlreadyExists && !skipHistInsert {
 			titleYear := mediaTitle
 			if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
 				titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
