@@ -358,6 +358,14 @@ type StalledDownloadItem struct {
 	Progress     float64 // 0.0 ~ 1.0
 	AddedAt      time.Time
 	State        string
+	IsPaused     bool
+}
+
+// isPausedDownloadState 判断下载器原始状态字符串是否代表用户手动暂停/停止态（兼容 qB v4/v5、Transmission、rTorrent）。
+func isPausedDownloadState(state string) bool {
+	low := strings.ToLower(strings.TrimSpace(state))
+	return low == "paused" || low == "stopped" ||
+		strings.HasPrefix(low, "paused") || strings.HasPrefix(low, "stopped")
 }
 
 // DownloadFailureRecord 100% 复用存量 downloadfailure 表（零改表）。
@@ -6439,6 +6447,9 @@ func (c *SubscribeChain) ReapStalledDownloads(ctx context.Context) (reapedHashes
 	now := c.deps.NowFunc().UTC()
 
 	for _, item := range active {
+		if item.IsPaused || isPausedDownloadState(item.State) {
+			continue
+		}
 		if item.Progress > 0.0001 {
 			continue
 		}
@@ -6449,8 +6460,18 @@ func (c *SubscribeChain) ReapStalledDownloads(ctx context.Context) (reapedHashes
 		if hash == "" {
 			continue
 		}
-		// 取消死种下载
-		_ = c.deps.Dispatcher.CancelDownload(ctx, item.Downloader, hash, true)
+		// 取消死种下载：删种失败时严禁释放租约或写入 24h 拉黑，防止下载器离线导致重复下单与孤儿任务
+		if cancelErr := c.deps.Dispatcher.CancelDownload(ctx, item.Downloader, hash, true); cancelErr != nil {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "停滞死种取消下载失败，保留租约与拉黑状态待后续重试",
+					"downloader", item.Downloader,
+					"title", item.Title,
+					"hash", hash,
+					"error", cancelErr.Error(),
+				)
+			}
+			continue
+		}
 		// 释放关联在途租约并获取原始指纹与订阅 ID
 		releasedLeases := c.releaseLeasesByHash(hash)
 		var subID int64

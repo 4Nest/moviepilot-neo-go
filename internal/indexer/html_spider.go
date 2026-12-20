@@ -36,9 +36,11 @@ var (
 
 // HTMLSpider 实现声明式 CSS 选择器 + 模板渲染的通用站点爬虫（兼容 NexusPHP / Unit3D / HDWinG 等）。
 type HTMLSpider struct {
-	site         *ResolvedSite
-	httpClient   *http.Client
-	flareSolverr *FlareSolverrClient
+	site           *ResolvedSite
+	httpClient     *http.Client
+	clientMu       sync.RWMutex
+	clientSelector HTTPClientSelector
+	flareSolverr   *FlareSolverrClient
 }
 
 // NewHTMLSpider 创建通用声明式 HTML 爬虫实例。
@@ -55,6 +57,34 @@ func NewHTMLSpider(site *ResolvedSite, cli *http.Client, fs *FlareSolverrClient)
 		httpClient:   cli,
 		flareSolverr: fs,
 	}
+}
+
+// SetClientSelector 注入单站代理动态 HTTP 客户端选择器（支持运行期 PROXY_HOST 热更新）。
+func (s *HTMLSpider) SetClientSelector(fn HTTPClientSelector) {
+	if s == nil {
+		return
+	}
+	s.clientMu.Lock()
+	s.clientSelector = fn
+	s.clientMu.Unlock()
+}
+
+func (s *HTMLSpider) resolveClient(ctx context.Context) *http.Client {
+	if s != nil {
+		s.clientMu.RLock()
+		sel := s.clientSelector
+		s.clientMu.RUnlock()
+		if sel != nil {
+			useProxy := s.site != nil && s.site.Runtime.Proxy
+			if cli := sel(ctx, useProxy); cli != nil {
+				return cli
+			}
+		}
+		if s.httpClient != nil {
+			return s.httpClient
+		}
+	}
+	return &http.Client{Timeout: 15 * time.Second}
 }
 
 // PageSize 返回该站点单页容量（供早停翻页判断）。
@@ -211,7 +241,7 @@ func (s *HTMLSpider) Search(ctx context.Context, keyword string, mtype domain.Me
 	}
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.resolveClient(ctx).Do(req)
 	if err != nil {
 		return nil, false, err
 	}
