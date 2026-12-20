@@ -963,17 +963,25 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 	}
 
 	results := make([]any, 0, len(links))
-	var failed []string
-	for _, link := range links {
+	failedRaw := make([]string, 0)
+	failedDetails := make([]string, 0)
+	for idx, link := range links {
 		rec, err := s.deps.Cloud115.AddOfflineTask(r.Context(), link, wpPathID, targetCID)
 		if err != nil {
-			failed = append(failed, err.Error())
+			failedRaw = append(failedRaw, sanitizeOfflineFailureReason(err))
+			failedDetails = append(failedDetails, formatOfflineSubmitFailureItem(idx, link, err))
 			continue
 		}
 		results = append(results, rec)
 	}
 	if len(results) == 0 {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: strings.Join(failed, "; ")})
+		msg := ""
+		if len(links) == 1 && len(failedRaw) == 1 {
+			msg = failedRaw[0]
+		} else {
+			msg = fmt.Sprintf("离线任务提交全部失败（0/%d）；失败明细：%s", len(links), formatOfflineSubmitFailureSummary(failedDetails, offlineSubmitMaxFailedDetailItems))
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
 	}
 	// 延迟 10s 异步唤醒离线进度巡检，兼顾秒离线实时体验与防突发请求
@@ -983,14 +991,61 @@ func (s *Server) handleCloudOfflineSubmit(w http.ResponseWriter, r *http.Request
 	if cleanedSavePath != "" {
 		msg = "已提交 115 离线任务至 " + cleanedSavePath
 	}
-	if len(failed) > 0 {
-		msg = "部分离线任务提交成功（" + strconv.Itoa(len(results)) + "/" + strconv.Itoa(len(links)) + "）"
+	if len(failedDetails) > 0 {
+		msg = fmt.Sprintf("部分离线任务提交成功（%d/%d）；失败明细：%s", len(results), len(links), formatOfflineSubmitFailureSummary(failedDetails, offlineSubmitMaxFailedDetailItems))
 	}
 	var data any = results
 	if len(results) == 1 && len(links) == 1 {
 		data = results[0]
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
+}
+
+const offlineSubmitMaxFailedDetailItems = 5
+
+func sanitizeOfflineFailureReason(err error) string {
+	if err == nil {
+		return "未知错误"
+	}
+	s := strings.TrimSpace(err.Error())
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return "未知错误"
+	}
+	return s
+}
+
+func formatOfflineSubmitFailureTag(index int, rawLink string) string {
+	tag := "#" + strconv.Itoa(index+1)
+	parsed, err := cloud115.ParseOfflineURL(rawLink)
+	if err != nil || parsed == nil {
+		return tag
+	}
+	shortHash := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(parsed.InfoHash)), "ed2k:")
+	if len(shortHash) >= 8 {
+		return tag + " " + shortHash[:8]
+	}
+	if shortHash != "" {
+		return tag + " " + shortHash
+	}
+	return tag
+}
+
+func formatOfflineSubmitFailureItem(index int, rawLink string, err error) string {
+	return "[" + formatOfflineSubmitFailureTag(index, rawLink) + "] " + sanitizeOfflineFailureReason(err)
+}
+
+func formatOfflineSubmitFailureSummary(items []string, maxDisplay int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if maxDisplay <= 0 || len(items) <= maxDisplay {
+		return strings.Join(items, "；")
+	}
+	rest := len(items) - maxDisplay
+	return strings.Join(items[:maxDisplay], "；") + "；其余 " + strconv.Itoa(rest) + " 条失败已省略"
 }
 
 func (s *Server) handleCloudOfflineDelete(w http.ResponseWriter, r *http.Request) {

@@ -2751,34 +2751,35 @@ func (c *Client) doOpenAPIRequestInternal(
 		return nil, err
 	}
 	var head struct {
-		Code    int    `json:"code"`
+		Code    any    `json:"code"`
 		Message string `json:"message"`
 		Error   string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, fmt.Errorf("cloud115 %s 响应非 JSON: %w", endpoint, err)
 	}
-	if !acceptedCodes[head.Code] {
+	headCode := int(parseAnyInt64(head.Code))
+	if !acceptedCodes[headCode] {
 		msg := head.Message
 		if msg == "" {
 			msg = head.Error
 		}
 		// 115 OpenAPI 在 access_token 过期/失效时常返回 HTTP 200 + JSON code=40140125/40140126/40140123，
 		// 必须与 HTTP 401 一致触发一次强制刷新令牌重试，避免直接将可恢复的失效 token 抛给前端。
-		if isOpenAPITokenInvalidCode(head.Code, msg) {
+		if isOpenAPITokenInvalidCode(headCode, msg) {
 			if !tokenRefreshed {
 				if _, rerr := c.ensureOpenAPIToken(ctx, true); rerr == nil {
 					return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft, rateLimitWaited)
 				} else {
-					return nil, fmt.Errorf("%w: cloud115 %s code=%d (%s); 刷新令牌失败: %v", ErrNotAuthenticated, endpoint, head.Code, msg, rerr)
+					return nil, fmt.Errorf("%w: cloud115 %s code=%d (%s); 刷新令牌失败: %v", ErrNotAuthenticated, endpoint, headCode, msg, rerr)
 				}
 			}
-			return nil, fmt.Errorf("%w: cloud115 %s 业务错误 code=%d msg=%s", ErrNotAuthenticated, endpoint, head.Code, msg)
+			return nil, fmt.Errorf("%w: cloud115 %s 业务错误 code=%d msg=%s", ErrNotAuthenticated, endpoint, headCode, msg)
 		}
 		if strings.Contains(msg, "已达到当前访问上限") {
 			return c.handleOpenAPIRateLimited(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft, rateLimitWaited, "OpenAPI 触发访问上限风控")
 		}
-		return nil, fmt.Errorf("cloud115 %s 业务错误 code=%d msg=%s", endpoint, head.Code, msg)
+		return nil, &OpenAPIError{Endpoint: endpoint, Code: headCode, Message: msg}
 	}
 	// 请求正常成功，重置 OpenAPI 阶梯冷却档位
 	c.qos.RecordChannelSuccess("openapi")

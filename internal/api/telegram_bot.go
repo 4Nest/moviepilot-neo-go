@@ -256,10 +256,14 @@ func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEv
 	}
 	submitted := 0
 	var failedMsgs []string
-	for _, lk := range ev.Links {
+	for idx, lk := range ev.Links {
 		if rt.deps.Cloud115 != nil && (lk.Kind == "magnet" || lk.Kind == "ed2k") {
 			if _, err := rt.deps.Cloud115.AddOfflineTask(ctx, lk.RawURL, "", ""); err != nil {
-				failedMsgs = append(failedMsgs, err.Error())
+				if len(ev.Links) > 1 {
+					failedMsgs = append(failedMsgs, formatOfflineSubmitFailureItem(idx, lk.RawURL, err))
+				} else {
+					failedMsgs = append(failedMsgs, sanitizeOfflineFailureReason(err))
+				}
 			} else {
 				submitted++
 			}
@@ -281,7 +285,7 @@ func (rt *tgBotRuntime) handleIngestLink(ctx context.Context, ev notify.IngestEv
 			lines = append(lines, fmt.Sprintf("已提交 %d 条离线下载任务至 115 云盘。", submitted))
 		}
 		if len(failedMsgs) > 0 {
-			lines = append(lines, "部分提交失败："+strings.Join(failedMsgs, "；"))
+			lines = append(lines, "部分提交失败："+formatOfflineSubmitFailureSummary(failedMsgs, offlineSubmitMaxFailedDetailItems))
 		}
 		if submitted == 0 && len(failedMsgs) == 0 {
 			lines = append(lines, "已广播入库链接事件，等待关联处理器接管。")
