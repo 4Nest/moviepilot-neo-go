@@ -1104,24 +1104,53 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			return whErr
 		},
 		Save115Resume: func(ctx context.Context) error {
-			if a.TransferChain != nil {
-				a.TransferChain.Close()
+			var errs []error
+
+			// 3.1 先停止接收并排空 background=true 后台批量整理，避免截断正在写库/落盘的当前项
+			if a.APIServer != nil {
+				bgCtx, bgCancel := splitShutdownBudget(ctx, 0.4, 3*time.Second)
+				if err := a.APIServer.CloseBackgroundTransfers(bgCtx); err != nil {
+					errs = append(errs, fmt.Errorf("排空后台批量整理超时: %w", err))
+				}
+				bgCancel()
 			}
-			var syncErr error
+
+			// 3.2 再停止接收并等待在途异步上传与整理收尾（含 OnAsyncComplete）优雅完成或超时后保存断点退出
+			if a.TransferChain != nil {
+				tfCtx, tfCancel := reserveTailShutdownBudget(ctx, 1500*time.Millisecond)
+				if err := a.TransferChain.CloseContext(tfCtx); err != nil {
+					errs = append(errs, fmt.Errorf("排空异步上传与整理收尾超时: %w", err))
+				}
+				tfCancel()
+			}
+
+			// 3.3 待全部在途上传协程退出并完成断点回写后，再执行 UploadCache 刷盘并立起关闭围栏
+			cacheCtx := ctx
+			var cacheCancel context.CancelFunc
+			if cacheCtx.Err() != nil {
+				cacheCtx, cacheCancel = context.WithTimeout(context.Background(), 2*time.Second)
+			}
 			if a.UploadCache != nil {
-				syncErr = a.UploadCache.Close(ctx)
+				if err := a.UploadCache.Close(cacheCtx); err != nil {
+					errs = append(errs, err)
+				}
 			} else if a.Cloud115 != nil && a.DB != nil {
 				resumes := a.Cloud115.SnapshotPendingResumes()
 				if len(resumes) > 0 {
-					syncErr = a.DB.SetConfig(ctx, api.Cloud115PendingResumesConfigKey, resumes)
+					if err := a.DB.SetConfig(cacheCtx, api.Cloud115PendingResumesConfigKey, resumes); err != nil {
+						errs = append(errs, err)
+					}
 				} else {
-					_ = a.DB.DeleteConfig(ctx, api.Cloud115PendingResumesConfigKey)
+					_ = a.DB.DeleteConfig(cacheCtx, api.Cloud115PendingResumesConfigKey)
 				}
+			}
+			if cacheCancel != nil {
+				cacheCancel()
 			}
 			if a.Cloud115 != nil {
 				a.Cloud115.Close()
 			}
-			return syncErr
+			return errors.Join(errs...)
 		},
 		ReapPlugins: func(ctx context.Context) error {
 			if a.PluginMgr != nil {
@@ -1130,6 +1159,18 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			return nil
 		},
 		DrainLogsAndBus: func(ctx context.Context) error {
+			var errs []error
+
+			// 5.1 保持全部订阅者活跃，在超时预算内先调用 Bus.WaitIdle 等待已发布在途事件（含入库核销/通知/STRM 联动及链式派生事件）全部消费完毕
+			if a.Bus != nil {
+				busCtx, busCancel := reserveTailShutdownBudget(ctx, 2*time.Second)
+				if err := a.Bus.WaitIdle(busCtx); err != nil {
+					errs = append(errs, fmt.Errorf("排空事件总线超时: %w", err))
+				}
+				busCancel()
+			}
+
+			// 5.2 事件消费完毕（或超时兜底）后再解绑订阅、刷出通知聚合器并关闭下游组件
 			for _, unsub := range a.EventUnsubs {
 				if unsub != nil {
 					unsub()
@@ -1145,7 +1186,17 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 				_ = a.MediaServer.Close(ctx)
 			}
 			if a.Notifier != nil {
-				_ = a.Notifier.Close(ctx)
+				notifyCtx := ctx
+				var notifyCancel context.CancelFunc
+				if notifyCtx.Err() != nil {
+					notifyCtx, notifyCancel = context.WithTimeout(context.Background(), 2*time.Second)
+				}
+				if err := a.Notifier.Close(notifyCtx); err != nil {
+					errs = append(errs, err)
+				}
+				if notifyCancel != nil {
+					notifyCancel()
+				}
 			}
 			if a.Bus != nil {
 				a.Bus.Close()
@@ -1157,9 +1208,19 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 				closer.Close()
 			}
 			if a.Logs != nil {
-				return a.Logs.Close(ctx)
+				logCtx := ctx
+				var logCancel context.CancelFunc
+				if logCtx.Err() != nil {
+					logCtx, logCancel = context.WithTimeout(context.Background(), 2*time.Second)
+				}
+				if err := a.Logs.Close(logCtx); err != nil {
+					errs = append(errs, err)
+				}
+				if logCancel != nil {
+					logCancel()
+				}
 			}
-			return nil
+			return errors.Join(errs...)
 		},
 		TruncateAndClose: func(ctx context.Context) error {
 			if a.DB == nil {
@@ -1173,6 +1234,49 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			}
 		},
 	}
+}
+
+// splitShutdownBudget 从父停机上下文按比例切分出不超过 maxDur 的阶段预算。
+func splitShutdownBudget(parent context.Context, ratio float64, maxDur time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if deadline, ok := parent.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return context.WithCancel(parent)
+		}
+		d := time.Duration(float64(rem) * ratio)
+		if d <= 0 {
+			d = rem / 2
+		}
+		if maxDur > 0 && d > maxDur {
+			d = maxDur
+		}
+		return context.WithTimeout(parent, d)
+	}
+	if maxDur > 0 {
+		return context.WithTimeout(parent, maxDur)
+	}
+	return context.WithCancel(parent)
+}
+
+// reserveTailShutdownBudget 从父停机上下文预留尾部收尾预算（用于 UploadCache 刷盘、通知关闭与日志落盘）。
+func reserveTailShutdownBudget(parent context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if deadline, ok := parent.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return context.WithCancel(parent)
+		}
+		if rem > reserve+200*time.Millisecond {
+			return context.WithTimeout(parent, rem-reserve)
+		}
+		return context.WithTimeout(parent, rem*60/100)
+	}
+	return context.WithCancel(parent)
 }
 
 func registerBuiltinSchedulerJobs(

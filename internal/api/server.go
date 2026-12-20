@@ -206,6 +206,15 @@ type Server struct {
 	dlFallbackCacheMu   sync.RWMutex
 	dlFallbackCache     map[string]dlFallbackCacheItem
 
+	bgTransferInitOnce sync.Once
+	bgTransferMu       sync.Mutex
+	bgTransferClosed   bool
+	bgTransferDrainCh  chan struct{}
+	bgTransferCtx      context.Context
+	bgTransferCancel   context.CancelFunc
+	bgTransferWG       sync.WaitGroup
+	bgTransferGrace    time.Duration
+
 	offlineSyncMu         sync.Mutex
 	offlineLastSyncAt     time.Time
 	offlineSyncCooldown   time.Duration
