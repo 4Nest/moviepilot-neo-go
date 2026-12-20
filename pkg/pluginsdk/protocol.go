@@ -825,3 +825,87 @@ type MediaServerRefreshResponse struct {
 	Mode    string `json:"mode,omitempty"`
 	Message string `json:"message,omitempty"`
 }
+
+// ---------------- 轻量只读媒体库聚合、文件目标与沙箱安全封面契约 ----------------
+
+// LibraryMediaQuery 描述插件只读媒体库作品分页查询参数（基于宿主现有记录，不触发扫盘）。
+type LibraryMediaQuery struct {
+	Type     string `json:"type,omitempty"`      // movie | tv | ""
+	Query    string `json:"query,omitempty"`     // 标题或年份关键词过滤
+	Page     int    `json:"page,omitempty"`      // 默认 1
+	PageSize int    `json:"page_size,omitempty"` // 默认 30，上限 100
+}
+
+// LibraryMediaItem 表示按作品聚合的只读媒体摘要（严禁包含任何物理文件路径）。
+type LibraryMediaItem struct {
+	MediaID     string `json:"media_id"`               // 宿主稳定作品 ID（优先 tmdb:<type>:<id>，无 TMDB ID 时按类型+规范化标题+年份确定性生成）
+	Type        string `json:"type"`                   // movie | tv
+	Title       string `json:"title"`
+	Year        string `json:"year,omitempty"`
+	TMDBID      int    `json:"tmdb_id,omitempty"`
+	IMDBID      string `json:"imdb_id,omitempty"`
+	PosterURL   string `json:"poster_url,omitempty"`   // 封面引用（可传入 ResolveLibraryArtwork）
+	BackdropURL string `json:"backdrop_url,omitempty"` // 背景图引用（可传入 ResolveLibraryArtwork）
+	ArtworkRef  string `json:"artwork_ref,omitempty"`  // 推荐用于 ResolveLibraryArtwork 的首选封面引用
+	FileCount   int    `json:"file_count"`
+	SeasonCount int    `json:"season_count,omitempty"`
+	Seasons     []int  `json:"seasons,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+}
+
+// LibraryMediaPage 是 GET /host/v1/library/media 的分页响应。
+type LibraryMediaPage struct {
+	Items    []LibraryMediaItem `json:"items"`
+	Total    int                `json:"total"`
+	Page     int                `json:"page"`
+	PageSize int                `json:"page_size"`
+	HasMore  bool               `json:"has_more"`
+	Source   string             `json:"source"` // 标注数据来源于宿主既有记录（不触发扫盘）
+}
+
+// LibraryTargetQuery 描述查询单部作品授权文件目标的分页与季号筛选参数。
+type LibraryTargetQuery struct {
+	MediaID  string `json:"media_id"`
+	Season   *int   `json:"season,omitempty"`    // 可选按季筛选
+	Page     int    `json:"page,omitempty"`      // 默认 1
+	PageSize int    `json:"page_size,omitempty"` // 默认 100，上限 200
+}
+
+// LibraryTargetItem 表示单部作品下位于当前授权目录内的文件目标（可直接传给 HostClient.ReadStorageStream）。
+type LibraryTargetItem struct {
+	FileID     string `json:"file_id"`               // 确定性稳定文件标识
+	Storage    string `json:"storage"`               // local | u115 | u139 | ...
+	Path       string `json:"path"`                  // 仅限授权目录内路径
+	PickCode   string `json:"pick_code,omitempty"`   // 云盘句柄（绝不含 Cookie/Token/长期直链）
+	FileName   string `json:"file_name"`
+	Size       int64  `json:"size,omitempty"`
+	Season     *int   `json:"season,omitempty"`
+	Episode    *int   `json:"episode,omitempty"`
+	TransferID int64  `json:"transfer_id,omitempty"`
+	IsSTRM     bool   `json:"is_strm,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
+
+// LibraryTargetPage 是 GET /host/v1/library/media/{id}/targets 的分页响应。
+type LibraryTargetPage struct {
+	MediaID  string              `json:"media_id"`
+	Items    []LibraryTargetItem `json:"items"`
+	Total    int                 `json:"total"`
+	Page     int                 `json:"page"`
+	PageSize int                 `json:"page_size"`
+	HasMore  bool                `json:"has_more"`
+}
+
+// ResolveLibraryArtworkRequest 请求宿主将受控封面引用解析为沙箱 iframe 可直接 <img src> 加载的短时安全只读 URL。
+type ResolveLibraryArtworkRequest struct {
+	ArtworkRef string `json:"artwork_ref,omitempty"` // 首选封面引用（TMDB 图片路径或受控媒体服务器图片引用）
+	PosterURL  string `json:"poster_url,omitempty"`  // 兼容别名：未提供 artwork_ref 时回退读取
+	Kind       string `json:"kind,omitempty"`        // poster | backdrop（可选）
+	Width      int    `json:"width,omitempty"`       // 可选期望宽度（宿主按安全档位夹逼）
+}
+
+// ResolveLibraryArtworkResponse 返回短时安全封面只读 URL（无图或不支持来源时返回空 URL）。
+type ResolveLibraryArtworkResponse struct {
+	URL       string `json:"url"`
+	ExpiresAt int64  `json:"expires_at,omitempty"` // Unix 秒
+}

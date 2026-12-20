@@ -683,6 +683,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			return resolveEffectiveGitHubProxy(c, cfgMgr, database)
 		}
 		pluginCaps = api.NewFullPluginCapabilities(api.PluginCapabilitiesDeps{
+			Config:                 cfgMgr,
 			DB:                     database,
 			Logs:                   logMgr,
 			Bus:                    bus,

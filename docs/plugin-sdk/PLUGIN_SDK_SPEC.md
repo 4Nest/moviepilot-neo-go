@@ -292,6 +292,16 @@ ui:
 | `POST /host/v1/events/emit` | `event:emit` | 向宿主 EventBus 广播事件 |
 | `POST /host/v1/plugins/{target}/call/{action}` | `plugin:call:<target>` | 跨插件 RPC；校验被调方 `exports` 白名单；宿主注入 `X-MP-Caller-Plugin`；调用深度上限 `4`；单次超时 `30s` |
 
+### 5.5 轻量只读媒体库聚合、文件目标与沙箱安全封面
+
+> **当前范围说明（轻量只读最小集）**：本组接口直接复用宿主现有成功整理记录（`transferhistory` / `strm_record`）与既有 `mediaserveritem` 元数据/封面补全（纯数据库与内存聚合，普通请求绝不触发磁盘递归扫盘或逐作品远程刮削）。**不包含**全盘递归扫盘索引引擎、异步刷新任务队列、快照版本锁、`/host/v1/library/changes` 增量游标、媒体库变更事件总线或跨 iframe 前端查询缓存协议。
+
+| 端点 | Go SDK 方法 | 所需权限（Grant） | 参数 / 响应与安全边界 |
+|---|---|---|---|
+| `GET /host/v1/library/media` | `HostClient.ListLibraryMedia` | `metadata:read` | 参数：`type`（`movie`\|`tv`\|`""`）、`query`（标题/年份）、`page`（默认 `1`）、`page_size`（默认 `30`，上限 `100`）。按作品聚合稳定分页返回 `media_id`（有 TMDB ID 时优先 `tmdb:<type>:<id>`，无 TMDB ID 时按类型+规范化标题+年份确定性生成 `work:<type>:<hash>`，不伪造元数据）、`title`、`year`、`tmdb_id`、`imdb_id`、`poster_url`、`backdrop_url`、`artwork_ref`、`file_count`、`season_count`、`seasons`、`updated_at` 及 `source`。**安全红线**：列表响应严禁泄露任何物理文件路径，并实时按当前授权目录边界过滤。 |
+| `GET /host/v1/library/media/{id}/targets` | `HostClient.ListLibraryTargets` | `storage:read` | 参数：`season`（可选按季筛选）、`page`（默认 `1`）、`page_size`（默认 `100`，上限 `200`）。返回作品在当前授权目录内的文件目标（`file_id`、`storage`、`path`、`pick_code`、`file_name`、`size`、`season`、`episode`、`transfer_id`、`is_strm`、`updated_at`），支持多季/多集/同集多版本及本地、云盘（如 `u115`）、STRM 目标表达；返回字段可直接传给 `HostClient.ReadStorageStream`。**安全红线**：`pick_code` 仅含纯云盘句柄，绝不含 Cookie/Token/长期直链；目录或权限撤销后立刻不可见，绝不越权返回缓存路径。 |
+| `POST /host/v1/library/artwork/resolve` | `HostClient.ResolveLibraryArtwork` | `metadata:read` | 请求体 `{"artwork_ref":"...","poster_url":"...","kind":"poster\|backdrop","width":500}`，返回 `{"url":"/api/v1/plugin/artwork?token=...","expires_at":...}`。将合法 TMDB 图片路径或宿主 `mediaserveritem` 已存在的受控媒体服图片引用解析为短时（默认 20 分钟）HMAC-SHA256 签名只读代理 URL，供无 `allow-same-origin`、无 Cookie 的社区沙箱 iframe 直接 `<img src>` 加载。**安全红线**：无图或无匹配媒体服条目时安全返回空 URL；严禁暴露 TMDB Key、媒体服 Key、Cookie 或内网地址；拒绝任意外部非法 URL、SSRF 目标与路径穿越（返回 `403`）；代理端点仅放行安全 `image/*`（拒绝 SVG/HTML）并强制附带 `X-Content-Type-Options: nosniff`、`Cross-Origin-Resource-Policy: cross-origin` 与 `Cache-Control: private, max-age=...`。 |
+
 ---
 
 ## 6. 异步事件模型（至多一次 + 游标补偿）

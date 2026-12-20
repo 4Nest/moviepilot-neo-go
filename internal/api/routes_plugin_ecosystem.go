@@ -29,6 +29,9 @@ func (s *Server) registerPluginEcosystemRoutes() {
 	// Stage B：115 5 分钟短时 Range 流代理端点（GET 自动涵盖 HEAD；仅校验 HMAC 短时令牌，115 Cookie 永不出宿主）
 	s.mux.HandleFunc("GET /api/v1/plugin/storage-stream", s.handlePluginStorageStream)
 
+	// 轻量只读媒体库社区沙箱安全封面代理端点（GET 自动涵盖 HEAD；仅校验 HMAC 短时令牌，无 Cookie / 无 allow-same-origin 沙箱可直接 <img src> 加载）
+	s.mux.HandleFunc("GET /api/v1/plugin/artwork", s.handlePluginArtwork)
+
 	// 沙箱 iframe 静态资产签名路径前缀（仅校验绑定单插件的 HMAC 资产令牌，支持 opaque origin 子资源加载）
 	s.mux.HandleFunc("GET /api/v1/plugin/assets-signed/{token}/{id}/{rest...}", s.handlePluginSignedAsset)
 	// 社区沙箱 iframe 官方零依赖 postMessage Bridge 客户端 SDK（公共只读脚本，同时兼容 /plugin-bridge.js 别名）
