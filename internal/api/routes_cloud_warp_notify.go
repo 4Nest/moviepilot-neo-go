@@ -1467,13 +1467,45 @@ func (s *Server) handleCloudLifeEventSync(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListEmbyDeleteConfirms(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	list, err := s.deps.DB.ListEmbyDeleteConfirms(r.Context(), status)
+	list, err := s.deps.DB.ListEmbyDeleteConfirms(ctx, status)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询 Emby 删片确认队列失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "items": list, "data": list})
+	// 运行时按需轻量自愈：仅当列表中出现非活跃执行中的 executing 记录时，触发超期僵尸检查并重查一次，常态零额外 SQL
+	if s.deps.WebhookProc != nil {
+		hasOrphanExecuting := false
+		for _, item := range list {
+			if item.Status == "executing" && !s.deps.WebhookProc.IsInFlight(item.ID) {
+				hasOrphanExecuting = true
+				break
+			}
+		}
+		if hasOrphanExecuting {
+			if recovered, rerr := s.deps.WebhookProc.RecoverStaleExecuting(ctx); rerr == nil && recovered > 0 {
+				if refreshed, ferr := s.deps.DB.ListEmbyDeleteConfirms(ctx, status); ferr == nil {
+					list = refreshed
+				}
+			}
+		}
+	}
+	counts := map[string]int{
+		"pending":   0,
+		"executing": 0,
+		"executed":  0,
+		"rejected":  0,
+	}
+	for _, item := range list {
+		counts[item.Status]++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"items":   list,
+		"data":    list,
+		"counts":  counts,
+	})
 }
 
 func (s *Server) handleActionEmbyDeleteConfirm(w http.ResponseWriter, r *http.Request) {
@@ -1521,6 +1553,11 @@ func (s *Server) handleActionEmbyDeleteConfirm(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 			return
 		}
+		if rec != nil && rec.Status == "executing" {
+			logConfirm(false, "同步删除审批已转入后台继续执行（仅删 STRM）", rec, nil)
+			writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "正在后台删除本地 STRM，完成后将自动更新状态", Data: rec})
+			return
+		}
 		logConfirm(false, "同步删除审批完成：已仅删除本地 STRM", rec, nil)
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已仅删除本地 STRM", Data: rec})
 	case "both", "confirm_both", "approve_cloud":
@@ -1528,6 +1565,11 @@ func (s *Server) handleActionEmbyDeleteConfirm(w http.ResponseWriter, r *http.Re
 		if err != nil {
 			logConfirm(true, "同步删除审批失败（STRM + 云端）", rec, err)
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if rec != nil && rec.Status == "executing" {
+			logConfirm(false, "同步删除审批已转入后台继续执行（STRM + 云端）", rec, nil)
+			writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "正在后台删除 STRM 及云端文件，完成后将自动更新状态", Data: rec})
 			return
 		}
 		logConfirm(false, "同步删除审批完成：已删除本地 STRM 及云端文件", rec, nil)

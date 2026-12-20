@@ -3066,6 +3066,69 @@ func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status
 	return err
 }
 
+// ResetExecutingEmbyDeleteConfirms 将所有残留为 executing 的 Emby 删片确认记录重置为 pending（供服务启动自愈调用）。
+func (d *DB) ResetExecutingEmbyDeleteConfirms(ctx context.Context) (int64, error) {
+	res, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ? WHERE status = ?`, "pending", "executing")
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// ResetStaleExecutingEmbyDeleteConfirms 将超期且不在活跃集合中的 executing 僵尸记录安全重置为 pending（SQLite 与 PG17 强类型兼容）。
+func (d *DB) ResetStaleExecutingEmbyDeleteConfirms(ctx context.Context, olderThan time.Time, excludeIDs []int64) (int64, error) {
+	rows, err := d.ListEmbyDeleteConfirms(ctx, "executing")
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	exclude := make(map[int64]bool, len(excludeIDs))
+	for _, id := range excludeIDs {
+		if id > 0 {
+			exclude[id] = true
+		}
+	}
+	cutoff := olderThan.UTC()
+	var staleIDs []int64
+	for _, r := range rows {
+		if exclude[r.ID] {
+			continue
+		}
+		if !cutoff.IsZero() && !r.CreatedAt.IsZero() && !r.CreatedAt.UTC().Before(cutoff) {
+			continue
+		}
+		staleIDs = append(staleIDs, r.ID)
+	}
+	if len(staleIDs) == 0 {
+		return 0, nil
+	}
+	placeholders := make([]string, len(staleIDs))
+	args := make([]any, 0, len(staleIDs)+2)
+	args = append(args, "pending", "executing")
+	for i, id := range staleIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	res, err := d.Exec(ctx,
+		`UPDATE emby_delete_confirm SET status = ? WHERE status = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ==================== Subscribe 补充查询 ====================
 
 func (d *DB) DeleteSubscribeByID(ctx context.Context, id int64) error {

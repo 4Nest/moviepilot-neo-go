@@ -754,6 +754,10 @@ export default function CloudWorkbenchPage() {
               : []
       return list as EmbyDeleteConfirmItem[]
     },
+    refetchInterval: query => {
+      const items = query.state.data
+      return Array.isArray(items) && items.some(i => i.status === 'executing') ? 2500 : false
+    },
   })
 
   // Mutations
@@ -1324,6 +1328,8 @@ export default function CloudWorkbenchPage() {
   const warp = warpQ.data
   const deleteRecords = deleteConfirmQ.data || []
   const pendingDeletesCount = deleteRecords.filter(i => i.status === 'pending').length
+  const executingDeletesCount = deleteRecords.filter(i => i.status === 'executing').length
+  const activeDeletesCount = pendingDeletesCount + executingDeletesCount
 
   const openApiAppId = credsQ.data?.appId || ''
   const cookieAppsSummary = cookieApps.map(a => COOKIE_APP_SHORT_LABELS[a]).join(' / ')
@@ -1547,7 +1553,7 @@ export default function CloudWorkbenchPage() {
             value: 'sync-delete',
             label: '同步删除',
             icon: <Trash2 />,
-            badge: pendingDeletesCount > 0 ? pendingDeletesCount : undefined,
+            badge: activeDeletesCount > 0 ? activeDeletesCount : undefined,
           },
           { value: 'settings', label: '参数设置', icon: <Settings /> },
         ]}

@@ -798,7 +798,10 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 	fid := strings.TrimSpace(item.FileID)
 	if fid == "" && item.Path != "" {
 		resolved, err := c.GetItem(ctx, item.Path)
-		if err != nil || resolved == nil {
+		if err != nil {
+			return err
+		}
+		if resolved == nil {
 			return ErrNotFound
 		}
 		fid = resolved.FileID
@@ -810,6 +813,9 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 	form.Set("file_ids", fid)
 	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/ufile/delete", nil, form, "", defaultAcceptedCodes)
 	if err != nil {
+		if isOpenAPINotFoundError(err) {
+			return fmt.Errorf("%w: %v", ErrNotFound, err)
+		}
 		return err
 	}
 	var parsed struct {
@@ -860,6 +866,22 @@ func (c *Client) DeleteIDs(ctx context.Context, fileIDs []string) error {
 	}
 	c.invalidateFolderCacheByIDs(true, deleted...)
 	return nil
+}
+
+// isOpenAPINotFoundError 判断 115 OpenAPI 返回的业务错误是否表示远端文件或目录已不存在。
+func isOpenAPINotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "code=430004") ||
+		strings.Contains(msg, "code=50003") ||
+		strings.Contains(msg, "code=990009") ||
+		strings.Contains(msg, "不存在") ||
+		strings.Contains(msg, "not found")
 }
 
 // AccountInfo 查询 115 账号身份、VIP 等级与空间容量（300s 短期缓存，风控冷却期间回退最后已知信息）。
