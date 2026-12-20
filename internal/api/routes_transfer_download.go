@@ -1453,6 +1453,63 @@ type downloadAddRequest struct {
 	MediaIn        *downloadMediaInPayload   `json:"media_in"`
 }
 
+type apiExistingTorrentCheck struct {
+	Found        bool
+	ForeignOwned bool
+	MatchedHash  string
+	Existing     downloader.TorrentItem
+	Ownership    downloader.ExistingTorrentOwnershipResult
+}
+
+func firstNonEmptyAPI(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func checkExistingTorrentOwnershipForAPI(
+	ctx context.Context,
+	dlMgr *downloader.MultiManager,
+	drv downloader.Downloader,
+	database *db.DB,
+	dlName string,
+	opts downloader.AddOptions,
+	rawHashes []string,
+	fallbackFullScan bool,
+) apiExistingTorrentCheck {
+	if dlMgr == nil || drv == nil {
+		return apiExistingTorrentCheck{}
+	}
+	cands := downloader.ExpandTorrentHashCandidates(rawHashes)
+	if len(cands) == 0 {
+		return apiExistingTorrentCheck{}
+	}
+	matchedItem, matchedHash, found, err := downloader.FindExistingTorrentByHashes(ctx, drv, cands, fallbackFullScan)
+	if err != nil || !found {
+		return apiExistingTorrentCheck{}
+	}
+	knownInHistory := false
+	if database != nil {
+		histHashes := downloader.ExpandTorrentHashCandidates(append([]string{matchedHash}, cands...))
+		if len(histHashes) > 0 {
+			if existingHist, herr := database.GetDownloadHistoryByHashes(ctx, histHashes); herr == nil && len(existingHist) > 0 {
+				knownInHistory = true
+			}
+		}
+	}
+	ownership := dlMgr.CheckExistingTorrentOwnershipForInstance(dlName, matchedItem, opts.Tags, opts.SavePath, knownInHistory)
+	return apiExistingTorrentCheck{
+		Found:        true,
+		ForeignOwned: !ownership.Owned,
+		MatchedHash:  matchedHash,
+		Existing:     matchedItem,
+		Ownership:    ownership,
+	}
+}
+
 func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Downloader == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "下载器未初始化"})
@@ -1788,6 +1845,45 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
+	preHashes, _ := downloader.ExtractInfoHashes(opts.TorrentBytes, firstNonEmptyAPI(opts.Magnet, opts.URL))
+	preHashCandidates := preHashes.Candidates()
+	preVerifiedOwned := false
+	if len(preHashCandidates) > 0 {
+		preCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, preHashCandidates, false)
+		if preCheck.Found {
+			if preCheck.ForeignOwned {
+				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
+				if s.deps.Logs != nil {
+					logTitle := strings.TrimSpace(string(req.TName))
+					if logTitle == "" && req.TorrentIn != nil {
+						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
+					}
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载命中外部实例同 hash 任务，已拒绝接管且未修改原任务标签",
+						"downloader", dlName,
+						"title", logTitle,
+						"hash", preCheck.MatchedHash,
+						"existing_save_path", preCheck.Existing.SavePath,
+						"existing_tags", strings.Join(preCheck.Existing.Tags, ","),
+						"expected_save_path", opts.SavePath,
+						"reason", preCheck.Ownership.Reason,
+					)
+				}
+				writeJSON(w, http.StatusConflict, APIResponse{
+					Success: false,
+					Message: msg,
+					Data: map[string]any{
+						"downloader":    dlName,
+						"hash":          preCheck.MatchedHash,
+						"foreign_owned": true,
+						"reason":        preCheck.Ownership.Reason,
+					},
+				})
+				return
+			}
+			preVerifiedOwned = true
+		}
+	}
+
 	startAt := time.Now()
 	res, err := drv.AddTorrent(r.Context(), opts)
 	if err != nil {
@@ -1842,6 +1938,39 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resAlreadyExists && resHash != "" {
+		if !preVerifiedOwned {
+			postHashes := append([]string{resHash}, preHashCandidates...)
+			postCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, postHashes, true)
+			if postCheck.Found && postCheck.ForeignOwned {
+				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
+				if s.deps.Logs != nil {
+					logTitle := strings.TrimSpace(string(req.TName))
+					if logTitle == "" && req.TorrentIn != nil {
+						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
+					}
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载返回已存在外部实例同 hash 任务，已拒绝修改标签与落库",
+						"downloader", dlName,
+						"title", logTitle,
+						"hash", postCheck.MatchedHash,
+						"existing_save_path", postCheck.Existing.SavePath,
+						"existing_tags", strings.Join(postCheck.Existing.Tags, ","),
+						"expected_save_path", opts.SavePath,
+						"reason", postCheck.Ownership.Reason,
+					)
+				}
+				writeJSON(w, http.StatusConflict, APIResponse{
+					Success: false,
+					Message: msg,
+					Data: map[string]any{
+						"downloader":    dlName,
+						"hash":          postCheck.MatchedHash,
+						"foreign_owned": true,
+						"reason":        postCheck.Ownership.Reason,
+					},
+				})
+				return
+			}
+		}
 		if len(opts.Tags) > 0 {
 			_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
 		}

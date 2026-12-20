@@ -4574,6 +4574,30 @@ versionLoop:
 						round.Candidates = append(round.Candidates, existRec)
 						continue
 					}
+					if errors.Is(derr, ErrTorrentOwnedByForeignInstance) {
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, "下载器已存在同 hash 外部任务（归属/路径不属于当前实例），已跳过且未修改原任务标签",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"version_id", vp.VersionID,
+								"variant", sel.variant,
+								"site", sel.item.Torrent.SiteName,
+								"downloader", vp.Downloader,
+								"title", sel.item.Torrent.Title,
+								"hash", dlHash,
+								"reason", derr.Error(),
+							)
+						}
+						foreignRec := buildCandidateDecisionRecord(
+							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
+							"rejected_existing", "下载器已存在同 hash 外部任务（归属/路径不属于当前实例），已跳过且未修改原任务标签", sel.decision, sel.existingEncoded,
+						)
+						foreignRec.ContentVariant = sel.variant
+						recordCandOutcome(sel.candIdx, foreignRec.Outcome)
+						round.Candidates = append(round.Candidates, foreignRec)
+						continue
+					}
 					if errors.Is(derr, ErrTorrentAlreadyInDownloader) {
 						if dispatchedHash != "" {
 							dlHash = strings.ToLower(strings.TrimSpace(dispatchedHash))

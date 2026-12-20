@@ -3016,6 +3016,37 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 	}
 
 	submittedRemoteURLOnly := len(opts.TorrentBytes) == 0 && strings.TrimSpace(opts.Magnet) == "" && strings.TrimSpace(opts.URL) != ""
+	preHashes, _ := downloader.ExtractInfoHashes(opts.TorrentBytes, firstNonEmptyAPI(opts.Magnet, opts.URL))
+	preHashCandidates := preHashes.Candidates()
+	preVerifiedOwned := false
+	if len(preHashCandidates) > 0 {
+		preCheck := checkExistingTorrentOwnershipForAPI(ctx, a.deps.Downloader, drv, a.deps.DB, dlName, opts, preHashCandidates, false)
+		if preCheck.Found {
+			if preCheck.ForeignOwned {
+				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
+				if a.deps.Logs != nil {
+					a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载命中外部实例同 hash 任务，已拒绝接管且未修改原任务标签",
+						"channel", "MCP",
+						"downloader", dlName,
+						"title", strings.TrimSpace(title),
+						"hash", preCheck.MatchedHash,
+						"existing_save_path", preCheck.Existing.SavePath,
+						"existing_tags", strings.Join(preCheck.Existing.Tags, ","),
+						"expected_save_path", opts.SavePath,
+						"reason", preCheck.Ownership.Reason,
+					)
+				}
+				return false, msg, map[string]any{
+					"downloader":    dlName,
+					"hash":          preCheck.MatchedHash,
+					"foreign_owned": true,
+					"reason":        preCheck.Ownership.Reason,
+				}, fmt.Errorf("%w: %s", downloader.ErrTorrentOwnedByForeignInstance, preCheck.Ownership.Reason)
+			}
+			preVerifiedOwned = true
+		}
+	}
+
 	startAt := time.Now()
 	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
@@ -3041,6 +3072,31 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		return false, msg, res, errors.New(msg)
 	}
 	if resAlreadyExists && resHash != "" {
+		if !preVerifiedOwned {
+			postHashes := append([]string{resHash}, preHashCandidates...)
+			postCheck := checkExistingTorrentOwnershipForAPI(ctx, a.deps.Downloader, drv, a.deps.DB, dlName, opts, postHashes, true)
+			if postCheck.Found && postCheck.ForeignOwned {
+				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
+				if a.deps.Logs != nil {
+					a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载返回已存在外部实例同 hash 任务，已拒绝修改标签与落库",
+						"channel", "MCP",
+						"downloader", dlName,
+						"title", strings.TrimSpace(title),
+						"hash", postCheck.MatchedHash,
+						"existing_save_path", postCheck.Existing.SavePath,
+						"existing_tags", strings.Join(postCheck.Existing.Tags, ","),
+						"expected_save_path", opts.SavePath,
+						"reason", postCheck.Ownership.Reason,
+					)
+				}
+				return false, msg, map[string]any{
+					"downloader":    dlName,
+					"hash":          postCheck.MatchedHash,
+					"foreign_owned": true,
+					"reason":        postCheck.Ownership.Reason,
+				}, fmt.Errorf("%w: %s", downloader.ErrTorrentOwnedByForeignInstance, postCheck.Ownership.Reason)
+			}
+		}
 		if len(opts.Tags) > 0 {
 			_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
 		}

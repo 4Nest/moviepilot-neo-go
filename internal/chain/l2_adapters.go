@@ -27,6 +27,9 @@ import (
 // 订阅链路应据此补建在途租约并跳过重复广播「开始下载」通知；工作流链路则据此记为防重跳过。
 var ErrTorrentAlreadyInDownloader = errors.New("种子已存在于下载器")
 
+// ErrTorrentOwnedByForeignInstance 表示下载器中已存在同 hash 种子，但其归属/路径属于外部或其他实例，禁止修改原任务标签或补建在途租约。
+var ErrTorrentOwnedByForeignInstance = downloader.ErrTorrentOwnedByForeignInstance
+
 // ErrTorrentEpisodesAlreadyCovered 表示预拉取的 .torrent 真实视频文件集号均已在媒体库中存在，拒绝盲目推入下载器。
 var ErrTorrentEpisodesAlreadyCovered = errors.New("种子内实际视频集号均已在媒体库覆盖，拦截误下")
 
@@ -812,14 +815,48 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	}
 
 	// 检查目标下载器是否已存在相同 info_hash（含 BEP-52 Hybrid v1/v2 任一候选）：
-	// 对已存在种子绝不以 Paused=true 打断其当前状态，但保留 partialSkipPlan 供后续对未勾选缺集（Priority==0）做纯追加选集与去「已整理」标。
+	// 1. 若精确命中同 hash 任务且归属判定为外部/其他实例，在调用 AddTorrent 之前直接短路拦截，
+	//    彻底避免 qBittorrent/Transmission 等下载器端或后续流程给外部任务追加 TORRENT_TAG、删「已整理」标或改选集；
+	// 2. 若属于当前实例，绝不以 Paused=true 打断其当前状态，并保留 partialSkipPlan 供后续对未勾选缺集做纯追加选集与去「已整理」标。
 	alreadyPresentBeforeAdd := false
+	existingOwnedVerified := false
 	var existingTorrentBeforeAdd *downloader.TorrentItem
-	if len(preHashCandidates) > 0 && (partialSkipPlan != nil || hasUncoveredMissingEpisode || (dispatchMeta != nil && dispatchMeta.BestVersion)) {
-		if existing, lerr := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: preHashCandidates}); lerr == nil && len(existing) > 0 {
-			alreadyPresentBeforeAdd = true
-			cp := existing[0]
-			existingTorrentBeforeAdd = &cp
+	if len(preHashCandidates) > 0 {
+		expandedPreHashes := downloader.ExpandTorrentHashCandidates(preHashCandidates)
+		if existing, lerr := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: expandedPreHashes}); lerr == nil && len(existing) > 0 {
+			if matchedItem, matchedHash, ok := downloader.MatchExistingTorrentInItems(existing, expandedPreHashes); ok {
+				histHashes := append([]string{matchedHash}, expandedPreHashes...)
+				knownInHistory := d.hasDownloadHistoryForHashes(ctx, histHashes)
+				ownership := d.mgr.CheckExistingTorrentOwnershipForInstance(dlName, matchedItem, opts.Tags, opts.SavePath, knownInHistory)
+				if !ownership.Owned {
+					if d.logger != nil {
+						var subID int64
+						if sub != nil {
+							subID = sub.ID
+						}
+						d.logger.WarnContext(ctx, "下载器已存在同 hash 外部任务，已跳过推送且未修改原任务标签",
+							"sub_id", subID,
+							"downloader", dlName,
+							"site", tor.SiteName,
+							"title", tor.Title,
+							"hash", matchedHash,
+							"existing_save_path", matchedItem.SavePath,
+							"existing_tags", strings.Join(matchedItem.Tags, ","),
+							"expected_save_path", opts.SavePath,
+							"reason", ownership.Reason,
+						)
+					}
+					return "", fmt.Errorf("%w: %s", ErrTorrentOwnedByForeignInstance, ownership.Reason)
+				}
+				alreadyPresentBeforeAdd = true
+				existingOwnedVerified = true
+				cp := matchedItem
+				existingTorrentBeforeAdd = &cp
+			} else if partialSkipPlan != nil || hasUncoveredMissingEpisode || (dispatchMeta != nil && dispatchMeta.BestVersion) {
+				alreadyPresentBeforeAdd = true
+				cp := existing[0]
+				existingTorrentBeforeAdd = &cp
+			}
 		}
 	}
 
@@ -868,6 +905,39 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			return "", prefetchErr
 		}
 		return "", fmt.Errorf("链接已提交给 %s，但未确认下载任务创建（目标链接可能无法访问或不是有效的 .torrent 文件）", dlName)
+	}
+	// Post-add 归属兜底校验：针对裸 URL 直推、Hybrid v1->v2 或并发竞态导致 AddTorrent 才返回 AlreadyExists 的场景，
+	// 严禁在未核验归属前对外部任务执行 SetTorrentTags / RemoveTorrentTags / 改选集 / 写 downloadhistory / 建租约。
+	if resAlreadyExists && dlHash != "" && !existingOwnedVerified {
+		lookupHashes := append([]string{dlHash}, preHashCandidates...)
+		if matchedItem, matchedHash, found, lerr := downloader.FindExistingTorrentByHashes(ctx, drv, lookupHashes, true); lerr == nil && found {
+			histHashes := append([]string{matchedHash}, lookupHashes...)
+			knownInHistory := d.hasDownloadHistoryForHashes(ctx, histHashes)
+			ownership := d.mgr.CheckExistingTorrentOwnershipForInstance(dlName, matchedItem, opts.Tags, opts.SavePath, knownInHistory)
+			if !ownership.Owned {
+				if d.logger != nil {
+					var subID int64
+					if sub != nil {
+						subID = sub.ID
+					}
+					d.logger.WarnContext(ctx, "下载器返回已存在同 hash 外部任务，拒绝追加标签与补建租约",
+						"sub_id", subID,
+						"downloader", dlName,
+						"site", tor.SiteName,
+						"title", tor.Title,
+						"hash", matchedHash,
+						"existing_save_path", matchedItem.SavePath,
+						"existing_tags", strings.Join(matchedItem.Tags, ","),
+						"expected_save_path", opts.SavePath,
+						"reason", ownership.Reason,
+					)
+				}
+				return "", fmt.Errorf("%w: %s", ErrTorrentOwnedByForeignInstance, ownership.Reason)
+			}
+			cp := matchedItem
+			existingTorrentBeforeAdd = &cp
+			existingOwnedVerified = true
+		}
 	}
 	if resAlreadyExists && dlHash != "" && len(opts.Tags) > 0 {
 		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
@@ -1109,6 +1179,18 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		return dlHash, ErrTorrentAlreadyInDownloader
 	}
 	return dlHash, nil
+}
+
+func (d *DownloaderDispatcherAdapter) hasDownloadHistoryForHashes(ctx context.Context, rawHashes []string) bool {
+	if d == nil || d.db == nil {
+		return false
+	}
+	cands := downloader.ExpandTorrentHashCandidates(rawHashes)
+	if len(cands) == 0 {
+		return false
+	}
+	hist, err := d.db.GetDownloadHistoryByHashes(ctx, cands)
+	return err == nil && len(hist) > 0
 }
 
 var (

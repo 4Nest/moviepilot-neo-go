@@ -999,6 +999,7 @@ func isDefensiveDownloadSkipErr(err error) bool {
 	return strings.Contains(msg, "拒绝跨作品复下") ||
 		strings.Contains(msg, "已归属另一作品") ||
 		strings.Contains(msg, "已存在于下载器") ||
+		strings.Contains(msg, "不属于当前实例") ||
 		strings.Contains(msg, "媒体库覆盖") ||
 		strings.Contains(msg, "已整理入库")
 }
