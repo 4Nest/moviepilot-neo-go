@@ -208,6 +208,9 @@ type Server struct {
 	dlBackfillCloseOnce sync.Once
 	dlBackfillSem       chan struct{}
 	dlBackfillDone      chan struct{}
+
+	workflowLifeMu    sync.Mutex
+	workflowLifeLocks map[int64]*workflowLifeLockEntry
 	dlBackfillMu        sync.Mutex
 	dlBackfillQueued    map[string]struct{}
 	dlBackfillWG        sync.WaitGroup
