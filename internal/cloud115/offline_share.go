@@ -1114,13 +1114,14 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 	if !ok {
 		return nil, ErrChannelUnavailable
 	}
-	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
-		return nil, err
-	}
 
 	var nodes []ShareNode
 	offset := 0
 	for {
+		// HUNT2-07：每页 HTTP 请求前均经过 QoS 限流与 CloudGuard 熔断校验，杜绝第 2 页起绕过限流
+		if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+			return nil, err
+		}
 		u := fmt.Sprintf("%s/share/snap?share_code=%s&receive_code=%s&cid=%s&offset=%d&limit=200",
 			strings.TrimRight(c.cfg.WebAPIBaseURL, "/"),
 			url.QueryEscape(shareCode), url.QueryEscape(receiveCode), url.QueryEscape(cid), offset)
@@ -1180,9 +1181,10 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 			}
 			if isDir && depth < maxDepth {
 				sub, err := c.snapShareLevel(ctx, shareCode, receiveCode, id, nodePath, depth+1, maxDepth)
-				if err == nil {
-					node.Children = sub
+				if err != nil {
+					return nil, err
 				}
+				node.Children = sub
 			}
 			nodes = append(nodes, node)
 		}
