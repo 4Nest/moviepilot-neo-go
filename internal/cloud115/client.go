@@ -487,7 +487,7 @@ func (c *Client) HasHealthyCookieChannel() bool {
 	return c.hasAnyHealthyCookie()
 }
 
-// UpdateCookies 热更新多端 Cookie 池（免重启切换），并重置确定性认证失效状态。
+// UpdateCookies 热更新多端 Cookie 池（免重启切换），重置确定性认证失效状态并失效旧凭据依赖缓存。
 func (c *Client) UpdateCookies(cookies []CookieCredential) {
 	cp := make([]CookieCredential, len(cookies))
 	copy(cp, cookies)
@@ -503,6 +503,7 @@ func (c *Client) UpdateCookies(cookies []CookieCredential) {
 	c.cookies = cp
 	c.credMu.Unlock()
 	c.ResetCookieAuthState()
+	c.invalidateCredentialDependentCaches()
 }
 
 // invalidateAccountCache 在凭证热更新或重新授权后立即失效旧的账号与空间缓存。
@@ -512,6 +513,27 @@ func (c *Client) invalidateAccountCache() {
 	c.accountCache = nil
 	c.usageCachedTo = time.Time{}
 	c.usageMu.Unlock()
+}
+
+// invalidateCredentialDependentCaches 在凭据热更新、扫码换号或清除后统一失效账号缓存、直链缓存与目录缓存，
+// 防止旧账号的 linkCache / folderCache 串号污染新账号。
+func (c *Client) invalidateCredentialDependentCaches() {
+	if c == nil {
+		return
+	}
+	c.invalidateAccountCache()
+	c.linkMu.Lock()
+	clear(c.linkCache)
+	c.linkMu.Unlock()
+	c.folderMu.Lock()
+	clear(c.folderCache)
+	c.folderMu.Unlock()
+}
+
+func openAPICredentialEqual(a, b OpenAPICredential) bool {
+	return strings.TrimSpace(a.AppID) == strings.TrimSpace(b.AppID) &&
+		strings.TrimSpace(a.AccessToken) == strings.TrimSpace(b.AccessToken) &&
+		strings.TrimSpace(a.RefreshToken) == strings.TrimSpace(b.RefreshToken)
 }
 
 // UpdateOpenAPI 热更新 OpenAPI 凭证（保留默认或已有 AppID，免重启切换）。
@@ -526,7 +548,7 @@ func (c *Client) UpdateOpenAPI(cred OpenAPICredential) {
 	c.openAPI = cred
 	c.resetRefreshStateLocked(cred.RefreshToken)
 	c.credMu.Unlock()
-	c.invalidateAccountCache()
+	c.invalidateCredentialDependentCaches()
 }
 
 func (c *Client) resetRefreshStateLocked(nextRefresh string) {
@@ -551,8 +573,10 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 		}
 	}
 	c.credMu.Lock()
-	cookiesChanged := len(cp) == 0 || !cookiePoolEqual(c.cookies, cp)
+	cookiesMutated := !cookiePoolEqual(c.cookies, cp)
+	cookiesChanged := len(cp) == 0 || cookiesMutated
 	c.cookies = cp
+	openAPIMutated := false
 	if openAPI != nil {
 		next := *openAPI
 		if strings.TrimSpace(next.AppID) == "" {
@@ -561,6 +585,7 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 		if next.AppID == "" {
 			next.AppID = DefaultOpenAPIAppID
 		}
+		openAPIMutated = !openAPICredentialEqual(c.openAPI, next)
 		c.openAPI = next
 		c.resetRefreshStateLocked(next.RefreshToken)
 	}
@@ -568,7 +593,11 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 	if cookiesChanged {
 		c.ResetCookieAuthState()
 	}
-	c.invalidateAccountCache()
+	if cookiesMutated || openAPIMutated {
+		c.invalidateCredentialDependentCaches()
+	} else {
+		c.invalidateAccountCache()
+	}
 }
 
 // ActiveChannelLabel 返回当前优先可用通道名称（cookie / openapi / none）。
@@ -767,7 +796,7 @@ func (c *Client) PollOAuthStatus(ctx context.Context, state string) (*QRPollResu
 		updated := c.openAPI
 		onUpdate := c.cfg.OnOpenAPITokenUpdate
 		c.credMu.Unlock()
-		c.invalidateAccountCache()
+		c.invalidateCredentialDependentCaches()
 		if onUpdate != nil {
 			onUpdate(updated)
 		}
@@ -826,7 +855,7 @@ func (c *Client) PollOAuthStatus(ctx context.Context, state string) (*QRPollResu
 				updated := c.openAPI
 				onUpdate := c.cfg.OnOpenAPITokenUpdate
 				c.credMu.Unlock()
-				c.invalidateAccountCache()
+				c.invalidateCredentialDependentCaches()
 				if onUpdate != nil {
 					onUpdate(updated)
 				}
@@ -1092,7 +1121,7 @@ func (c *Client) exchangePKCEToken(ctx context.Context, sess *PKCEAuthSession) e
 	updated := c.openAPI
 	onUpdate := c.cfg.OnOpenAPITokenUpdate
 	c.credMu.Unlock()
-	c.invalidateAccountCache()
+	c.invalidateCredentialDependentCaches()
 	if onUpdate != nil {
 		onUpdate(updated)
 	}
@@ -1444,7 +1473,7 @@ func (c *Client) exchangeCookieFromQR(ctx context.Context, sess *CookieQRSession
 		c.qos.RecordChannelSuccess("cookie:" + slotID)
 	}
 	c.ResetCookieAuthState()
-	c.invalidateAccountCache()
+	c.invalidateCredentialDependentCaches()
 	if onCookieUpdate != nil {
 		onCookieUpdate(sess.App, cookieStr)
 	}
@@ -1783,7 +1812,7 @@ func (c *Client) SetManualCookie(ctx context.Context, app CookieChannelApp, rawC
 		c.qos.RecordChannelSuccess("cookie:" + slotID)
 	}
 	c.ResetCookieAuthState()
-	c.invalidateAccountCache()
+	c.invalidateCredentialDependentCaches()
 	if onCookieUpdate != nil {
 		onCookieUpdate(savedApp, normalized)
 	}
@@ -1847,7 +1876,7 @@ func (c *Client) ClearCookie(app CookieChannelApp) ([]CookieChannelApp, error) {
 		}
 	}
 	c.ResetCookieAuthState()
-	c.invalidateAccountCache()
+	c.invalidateCredentialDependentCaches()
 	return removedApps, nil
 }
 
@@ -2542,9 +2571,26 @@ func (c *Client) resolveShareDirectLink(ctx context.Context, req domain.CloudLin
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.tripCookieDownURLGuard(ctx, ck, "115 分享直链触发 HTTP 429 限流")
+		return nil, ErrCloudGuardTripped
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+		return nil, ErrCookieAuthExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cloud115 分享直链 HTTP %d", resp.StatusCode)
+	}
+
 	var parsed struct {
-		State bool `json:"state"`
-		Data  struct {
+		State   flexBool  `json:"state"`
+		ErrNo   flexInt64 `json:"errNo"`
+		Errno   flexInt64 `json:"errno"`
+		Code    flexInt64 `json:"code"`
+		Error   string    `json:"error"`
+		Message string    `json:"message"`
+		Data    struct {
 			FileName string `json:"file_name"`
 			FileSize any    `json:"file_size"`
 			URL      struct {
@@ -2555,9 +2601,33 @@ func (c *Client) resolveShareDirectLink(ctx context.Context, req domain.CloudLin
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&parsed); err != nil {
 		return nil, err
 	}
-	if !parsed.State || parsed.Data.URL.URL == "" {
+	if !bool(parsed.State) {
+		code := int64(parsed.ErrNo)
+		if code == 0 {
+			code = int64(parsed.Errno)
+		}
+		if code == 0 {
+			code = int64(parsed.Code)
+		}
+		codeStr := ""
+		if code != 0 {
+			codeStr = strconv.FormatInt(code, 10)
+		}
+		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+		if isCookieAuthExpiredCode(codeStr, msg) {
+			c.RecordCookieAuthExpired(ctx, codeStr, msg)
+			return nil, ErrCookieAuthExpired
+		}
+		if isCookieRateLimitCode(codeStr, msg) {
+			c.tripCookieDownURLGuard(ctx, ck, firstNonEmptyTip(msg, "115 分享直链触发限流"))
+			return nil, ErrCloudGuardTripped
+		}
 		return nil, ErrNotFound
 	}
+	if parsed.Data.URL.URL == "" {
+		return nil, ErrNotFound
+	}
+	c.RecordCookieAuthSuccess()
 	now := time.Now()
 	return &domain.CloudDirectLink{
 		URL:        parsed.Data.URL.URL,

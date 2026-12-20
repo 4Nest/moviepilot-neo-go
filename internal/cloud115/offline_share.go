@@ -138,35 +138,39 @@ func extractBencodeInfoBytes(data []byte) ([]byte, string, error) {
 	return infoSlice, name, nil
 }
 
+const maxOfflineBencodeDepth = 64
+
 func extractInfoName(info []byte) string {
 	if len(info) < 2 || info[0] != 'd' {
 		return ""
 	}
 	pos := 1
+	fallbackName := ""
 	for pos < len(info) && info[pos] != 'e' {
 		k, nextPos, err := readBencodeBytes(info, pos)
 		if err != nil {
-			return ""
+			return fallbackName
 		}
 		pos = nextPos
-		if string(k) == "name.utf-8" || string(k) == "name" {
+		keyStr := string(k)
+		if keyStr == "name.utf-8" || keyStr == "name" {
 			v, endPos, err := readBencodeBytes(info, pos)
 			if err == nil {
-				if string(k) == "name.utf-8" {
+				if keyStr == "name.utf-8" {
 					return string(v)
 				}
-				return string(v)
+				fallbackName = string(v)
+				pos = endPos
+				continue
 			}
-			pos = endPos
-			continue
 		}
 		valEnd, err := skipBencodeValue(info, pos)
 		if err != nil {
-			return ""
+			return fallbackName
 		}
 		pos = valEnd
 	}
-	return ""
+	return fallbackName
 }
 
 func readBencodeBytes(data []byte, pos int) ([]byte, int, error) {
@@ -187,6 +191,13 @@ func readBencodeBytes(data []byte, pos int) ([]byte, int, error) {
 }
 
 func skipBencodeValue(data []byte, pos int) (int, error) {
+	return skipBencodeValueDepth(data, pos, 0)
+}
+
+func skipBencodeValueDepth(data []byte, pos, depth int) (int, error) {
+	if depth > maxOfflineBencodeDepth {
+		return pos, errors.New("Bencode 嵌套深度超限")
+	}
 	if pos >= len(data) {
 		return pos, errors.New("Bencode 意外结束")
 	}
@@ -201,7 +212,7 @@ func skipBencodeValue(data []byte, pos int) (int, error) {
 		p := pos + 1
 		for p < len(data) && data[p] != 'e' {
 			var err error
-			p, err = skipBencodeValue(data, p)
+			p, err = skipBencodeValueDepth(data, p, depth+1)
 			if err != nil {
 				return p, err
 			}
@@ -217,7 +228,7 @@ func skipBencodeValue(data []byte, pos int) (int, error) {
 			if err != nil {
 				return p, err
 			}
-			p, err = skipBencodeValue(data, next)
+			p, err = skipBencodeValueDepth(data, next, depth+1)
 			if err != nil {
 				return p, err
 			}
@@ -1103,10 +1114,11 @@ func (c *Client) SnapShareTree(ctx context.Context, shareCode, receiveCode strin
 	if maxDepth <= 0 {
 		maxDepth = 5
 	}
-	return c.snapShareLevel(ctx, shareCode, receiveCode, "0", "/", 0, maxDepth)
+	visited := map[string]bool{"0": true}
+	return c.snapShareLevel(ctx, shareCode, receiveCode, "0", "/", 0, maxDepth, visited)
 }
 
-func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid, curPath string, depth, maxDepth int) ([]ShareNode, error) {
+func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid, curPath string, depth, maxDepth int, visited map[string]bool) ([]ShareNode, error) {
 	if depth > maxDepth {
 		return nil, nil
 	}
@@ -1141,9 +1153,25 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 		if rerr != nil {
 			return nil, rerr
 		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+			return nil, ErrCloudGuardTripped
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+			return nil, ErrCookieAuthExpired
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("cloud115 读取分享目录 HTTP %d: share=%s", resp.StatusCode, shareCode)
+		}
 		var parsed struct {
-			State bool `json:"state"`
-			Data  struct {
+			State   flexBool  `json:"state"`
+			ErrNo   flexInt64 `json:"errNo"`
+			Errno   flexInt64 `json:"errno"`
+			Code    flexInt64 `json:"code"`
+			Error   string    `json:"error"`
+			Message string    `json:"message"`
+			Data    struct {
 				Count int `json:"count"`
 				List  []struct {
 					FID flexString `json:"fid"` // 文件存在 fid
@@ -1156,17 +1184,43 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			return nil, err
 		}
-		if !parsed.State {
+		if !bool(parsed.State) {
+			code := int64(parsed.ErrNo)
+			if code == 0 {
+				code = int64(parsed.Errno)
+			}
+			if code == 0 {
+				code = int64(parsed.Code)
+			}
+			codeStr := ""
+			if code != 0 {
+				codeStr = strconv.FormatInt(code, 10)
+			}
+			msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+			if isCookieAuthExpiredCode(codeStr, msg) {
+				c.RecordCookieAuthExpired(ctx, codeStr, msg)
+				return nil, fmt.Errorf("cloud115 读取分享目录失败: %w: share=%s", ErrCookieAuthExpired, shareCode)
+			}
+			if isCookieRateLimitCode(codeStr, msg) {
+				c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+				return nil, fmt.Errorf("cloud115 读取分享目录失败: %w: share=%s", ErrCloudGuardTripped, shareCode)
+			}
+			if msg != "" {
+				return nil, fmt.Errorf("cloud115 读取分享目录失败: share=%s (%s)", shareCode, msg)
+			}
 			return nil, fmt.Errorf("cloud115 读取分享目录失败: share=%s", shareCode)
 		}
+		c.RecordCookieAuthSuccess()
 		if len(parsed.Data.List) == 0 {
 			break
 		}
 		for _, entry := range parsed.Data.List {
-			isDir := entry.FID.String() == ""
-			id := entry.FID.String()
+			fid := strings.TrimSpace(entry.FID.String())
+			entryCID := strings.TrimSpace(entry.CID.String())
+			isDir := fid == ""
+			id := fid
 			if isDir {
-				id = entry.CID.String()
+				id = entryCID
 			}
 			nodePath := normalizeCloudPath(path.Join(curPath, entry.N), isDir)
 			node := ShareNode{
@@ -1179,8 +1233,10 @@ func (c *Client) snapShareLevel(ctx context.Context, shareCode, receiveCode, cid
 				ShareCode:   shareCode,
 				ReceiveCode: receiveCode,
 			}
-			if isDir && depth < maxDepth {
-				sub, err := c.snapShareLevel(ctx, shareCode, receiveCode, id, nodePath, depth+1, maxDepth)
+			if isDir && id != "" && id != "0" && id != cid && !visited[id] && depth < maxDepth {
+				visited[id] = true
+				sub, err := c.snapShareLevel(ctx, shareCode, receiveCode, id, nodePath, depth+1, maxDepth, visited)
+				delete(visited, id)
 				if err != nil {
 					return nil, err
 				}
@@ -1241,21 +1297,58 @@ func (c *Client) ReceiveShareFiles(ctx context.Context, shareCode, receiveCode s
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+		return fmt.Errorf("cloud115 分享转存失败: %w (HTTP 429)", ErrCloudGuardTripped)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+		return fmt.Errorf("cloud115 分享转存失败: %w (HTTP 401)", ErrCookieAuthExpired)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("cloud115 分享转存 HTTP %d", resp.StatusCode)
+	}
+
 	var parsed struct {
-		State bool   `json:"state"`
-		Error string `json:"error"`
+		State   flexBool  `json:"state"`
+		ErrNo   flexInt64 `json:"errNo"`
+		Errno   flexInt64 `json:"errno"`
+		Code    flexInt64 `json:"code"`
+		Error   string    `json:"error"`
+		Message string    `json:"message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
 		return err
 	}
-	if !parsed.State {
+	if !bool(parsed.State) {
+		code := int64(parsed.ErrNo)
+		if code == 0 {
+			code = int64(parsed.Errno)
+		}
+		if code == 0 {
+			code = int64(parsed.Code)
+		}
+		codeStr := ""
+		if code != 0 {
+			codeStr = strconv.FormatInt(code, 10)
+		}
+		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "")
+		if isCookieAuthExpiredCode(codeStr, msg) {
+			c.RecordCookieAuthExpired(ctx, codeStr, msg)
+			return fmt.Errorf("cloud115 分享转存失败: %w: %s", ErrCookieAuthExpired, msg)
+		}
+		if isCookieRateLimitCode(codeStr, msg) {
+			c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+			return fmt.Errorf("cloud115 分享转存失败: %w: %s", ErrCloudGuardTripped, msg)
+		}
 		if logger != nil {
 			logger.WarnContext(ctx, "115 分享转存被远端拒绝",
 				"mode", "share_receive", "share_code", shareCode, "count", len(fileIDs),
-				"span_ms", time.Since(startAt).Milliseconds(), "error", parsed.Error)
+				"span_ms", time.Since(startAt).Milliseconds(), "error", msg)
 		}
-		return fmt.Errorf("cloud115 分享转存失败: %s", parsed.Error)
+		return fmt.Errorf("cloud115 分享转存失败: %s", msg)
 	}
+	c.RecordCookieAuthSuccess()
 	if logger != nil {
 		logger.InfoContext(ctx, fmt.Sprintf("115 分享转存成功：共转存 %d 项", len(fileIDs)),
 			"mode", "share_receive", "share_code", shareCode, "count", len(fileIDs),
