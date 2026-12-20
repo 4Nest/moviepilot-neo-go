@@ -181,6 +181,7 @@ type ScrapeQuery struct {
 	Language        string           `json:"language,omitempty"`
 	IncludeCalendar bool             `json:"include_calendar,omitempty"`
 	RecognizeMode   bool             `json:"recognize_mode,omitempty"` // 识别模式：优先主源 TMDB 精准消歧并开启缓存，避免盲目三源并发拼盘
+	SearchMode      bool             `json:"search_mode,omitempty"`    // 搜索探索模式：预期未命中与正常主源回退次源不输出 WARN，但保留真实上游来源故障 WARN
 	Lightweight     bool             `json:"lightweight,omitempty"`    // 轻量模式：剥离演职员/推荐/图集大对象，仅返回核心识别与分类字段
 	ForceRefresh    bool             `json:"force_refresh,omitempty"`  // 强制刷新旁路：跳过本地识别/详情缓存并回写最新结果
 }

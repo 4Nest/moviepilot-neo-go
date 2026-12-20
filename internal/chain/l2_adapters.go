@@ -146,7 +146,11 @@ func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword str
 	if a.agg == nil {
 		return nil, nil
 	}
-	res, err := a.agg.Scrape(ctx, metadata.ScrapeQuery{Title: keyword, MediaType: mtype})
+	res, err := a.agg.Scrape(ctx, metadata.ScrapeQuery{
+		Title:      keyword,
+		MediaType:  mtype,
+		SearchMode: true,
+	})
 	if err != nil || res == nil || res.Media == nil {
 		return nil, err
 	}
@@ -167,6 +171,7 @@ func (a *MetadataAggregatorAdapter) RecognizeMedia(ctx context.Context, parsed *
 		MediaType:      parsed.Type,
 		EpisodeGroup:   parsed.EpisodeGroup,
 		RecognizeMode:  true,
+		SearchMode:     metadata.IsSearchMode(ctx),
 	}
 	if parsed.BeginSeason != nil {
 		q.Season = *parsed.BeginSeason
