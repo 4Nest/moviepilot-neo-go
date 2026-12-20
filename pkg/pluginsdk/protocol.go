@@ -1,5 +1,7 @@
 package pluginsdk
 
+import "strings"
+
 // 宿主向插件子进程注入的标准环境变量。
 const (
 	EnvPluginID      = "MP_PLUGIN_ID"
@@ -40,6 +42,25 @@ type APIResponse struct {
 	Data    any    `json:"data,omitempty"`
 }
 
+// 宿主运行时能力特性标识（通过 InitRequest.HostFeatures 与 GET /host/v1/capabilities 暴露，
+// 供插件按特性探测并优雅降级，避免为小增量能力一刀切抬高 min_core_version）。
+const (
+	HostFeatureCapabilitiesEndpoint = "host.capabilities.v1"
+	HostFeatureSiteFetch            = "site.fetch.v1"
+	HostFeatureSiteFetchAPI         = "site.fetch.api.v1"
+	HostFeatureSubscribeSkipNotify  = "subscribe.skip_notify.v1"
+	HostFeatureSubscribeControl     = "subscribe.control.v1"
+	HostFeatureLibraryLite          = "library.lite.v1"
+	HostFeatureTransferSafetyPaging = "transfer.safety_index.paging.v1"
+	HostFeatureTransferRenameHook   = "hook.transfer_rename.v1"
+	HostFeatureNetFetch             = "net.fetch.v1"
+	HostFeatureStorageBridge        = "storage.bridge.v1"
+	HostFeatureMediaRecognize       = "media.recognize.v1"
+	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
+	HostFeatureCrossPluginRPC       = "plugin.call.v1"
+	HostFeatureUIESMCSS             = "ui.esm_css.v1"
+)
+
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。
 type InitRequest struct {
 	PluginID         string         `json:"plugin_id"`
@@ -49,6 +70,41 @@ type InitRequest struct {
 	DataDir          string         `json:"data_dir,omitempty"`
 	TempDir          string         `json:"temp_dir,omitempty"`
 	Config           map[string]any `json:"config,omitempty"`
+	HostFeatures     []string       `json:"host_features,omitempty"`
+}
+
+// HasHostFeature 判断宿主在初始化阶段是否已宣告支持指定能力特性（大小写不敏感）。
+func (r InitRequest) HasHostFeature(feature string) bool {
+	return containsFeature(r.HostFeatures, feature)
+}
+
+// HostCapabilitiesResponse 是 GET /host/v1/capabilities 的宿主运行时能力探测响应。
+type HostCapabilitiesResponse struct {
+	CoreVersion        string   `json:"core_version"`
+	APIVersion         int      `json:"api_version"`
+	Features           []string `json:"features"`
+	GrantedPermissions []string `json:"granted_permissions,omitempty"`
+}
+
+// HasFeature 判断当前宿主是否支持指定能力特性（大小写不敏感）。
+func (c *HostCapabilitiesResponse) HasFeature(feature string) bool {
+	if c == nil {
+		return false
+	}
+	return containsFeature(c.Features, feature)
+}
+
+func containsFeature(features []string, target string) bool {
+	want := strings.TrimSpace(target)
+	if want == "" {
+		return false
+	}
+	for _, f := range features {
+		if strings.EqualFold(strings.TrimSpace(f), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // InitResponse 是插件初始化响应。

@@ -151,6 +151,52 @@ func (m *memoryKVConfigStore) DeleteSystemConfig(key string) {
 	delete(m.sysCfg, key)
 }
 
+// HostFeatures 返回当前宿主实例支持并已装配的运行时能力特性清单（按字典序稳定返回）。
+// 插件可通过 InitRequest.HostFeatures 或 GET /host/v1/capabilities 探测并优雅降级，
+// 避免为单个增量能力一刀切提高 min_core_version 导致老宿主无法安装普通修复版本。
+func (m *Manager) HostFeatures() []string {
+	if m == nil {
+		return nil
+	}
+	features := []string{
+		pluginsdk.HostFeatureCapabilitiesEndpoint,
+		pluginsdk.HostFeatureCrossPluginRPC,
+		pluginsdk.HostFeatureTransferRenameHook,
+		pluginsdk.HostFeatureUIESMCSS,
+	}
+	if m.caps.Sites != nil {
+		if _, ok := m.caps.Sites.(SiteProfileProvider); ok {
+			features = append(features, pluginsdk.HostFeatureSiteFetch, pluginsdk.HostFeatureSiteFetchAPI)
+		}
+	}
+	if m.caps.Subscribes != nil {
+		features = append(features, pluginsdk.HostFeatureSubscribeSkipNotify)
+		if _, ok := m.caps.Subscribes.(SubscribeControlGateway); ok {
+			features = append(features, pluginsdk.HostFeatureSubscribeControl)
+		}
+	}
+	if m.caps.Library != nil {
+		features = append(features, pluginsdk.HostFeatureLibraryLite)
+	}
+	if m.caps.TransferSafety != nil {
+		features = append(features, pluginsdk.HostFeatureTransferSafetyPaging)
+	}
+	if m.caps.NetFetch != nil {
+		features = append(features, pluginsdk.HostFeatureNetFetch)
+	}
+	if m.caps.Storage != nil {
+		features = append(features, pluginsdk.HostFeatureStorageBridge)
+	}
+	if m.caps.MediaRecognize != nil {
+		features = append(features, pluginsdk.HostFeatureMediaRecognize)
+	}
+	if m.caps.MediaServerRefresh != nil {
+		features = append(features, pluginsdk.HostFeatureMediaServerRefresh)
+	}
+	sort.Strings(features)
+	return features
+}
+
 // buildHostBridgeHandler 构建宿主侧 /host/v1/* 能力桥（A8 干净切换，不保留旧 /host/* 路径）。
 func (m *Manager) buildHostBridgeHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -201,6 +247,24 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			handler(w, r, mp)
 		}
 	}
+
+	// ==================== 0. 宿主运行时能力探测（无需额外权限，仅校验有效插件令牌） ====================
+	mux.HandleFunc("/host/v1/capabilities", withAuth("", func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
+		if r.Method != http.MethodGet {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "仅支持 GET"})
+			return
+		}
+		mp.mu.RLock()
+		_, granted, _ := computeGrantState(mp.manifest, mp.grants)
+		mp.mu.RUnlock()
+		sort.Strings(granted)
+		writeBridgeJSON(w, http.StatusOK, pluginsdk.HostCapabilitiesResponse{
+			CoreVersion:        m.cfg.CoreVersion,
+			APIVersion:         pluginsdk.CurrentAPIVersion,
+			Features:           m.HostFeatures(),
+			GrantedPermissions: granted,
+		})
+	}))
 
 	// ==================== 1. 插件自身命名空间 KV ====================
 	mux.HandleFunc("/host/v1/kv/", func(w http.ResponseWriter, r *http.Request) {

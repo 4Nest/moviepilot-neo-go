@@ -74,6 +74,7 @@ type managedPlugin struct {
 	eventDone       chan struct{}
 
 	// 静态资产探测缓存（避免高频详情/列表读取反复 os.Stat 与文件 SHA-256 哈希）
+	assetsGen         uint64
 	assetsCached      bool
 	cachedHasESM      bool
 	cachedESMEntry    string
@@ -101,10 +102,12 @@ func (mp *managedPlugin) getManifest() pluginsdk.Manifest {
 }
 
 func (mp *managedPlugin) invalidateAssetsCacheLocked() {
+	mp.assetsGen++
 	mp.assetsCached = false
 	mp.cachedHasESM = false
 	mp.cachedESMEntry = ""
 	mp.cachedESMCSS = ""
+	mp.cachedIframeEntry = ""
 	mp.cachedAssetsV = ""
 	mp.cachedIcon = ""
 }
@@ -372,6 +375,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		DataDir:          dataDir,
 		TempDir:          tempDir,
 		Config:           storedCfg,
+		HostFeatures:     m.HostFeatures(),
 	}, &initResp)
 	initCancel()
 	if initErr != nil {

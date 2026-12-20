@@ -42,7 +42,9 @@ type InstalledPluginMeta struct {
 	InstalledBy     string `json:"installed_by,omitempty"`
 }
 
-// isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
+// isBuiltinOfficialPlugin 仅保留给 v1.0.4 及更早历史版本已预置的 8 款官方插件做一次性权限/元数据迁移兜底（已冻结）。
+// 新增官方插件一律由独立插件仓经官方源 ed25519 验签安装并在 PluginMeta:<id> 中写入 TrustLevel=official，
+// 严禁继续往此静态列表中追加新插件 ID。
 func isBuiltinOfficialPlugin(pluginID string) bool {
 	switch pluginID {
 	case "SeedCleaner",
