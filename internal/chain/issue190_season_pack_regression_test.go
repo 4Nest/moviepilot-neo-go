@@ -421,15 +421,20 @@ func TestIssue190_Scene2_HighRiskMagnetFailClosedPreservesSingles(t *testing.T) 
 	}
 }
 
-// 场景 3：BestVersion=true + 缺 E109-E121
-// 验证实含 E01-E26 的 S01 Complete 绝不以缺集命中、绝不折叠 E109-E121；
-// 并分别覆盖 BestVersionFull=true 直接拒绝、低分 rejected_delta、高分仅按 E01-E26 独立评估不占 E109-E121 租约。
+// 场景 3：BestVersion=true + 缺 E109-E121 两类对照验证
+// A) StartEpisode=109 + CompletedSet[1..108] + BestVersion=true（AC-2b 真机复现）：
+//    即使高分 S01 Complete（实含 E01-E26）高于已入库基线，也必须被起播集护栏拦截（绝不推入下载器），同轮 S01E111 正常推送；
+//    同时验证 DispatchDownload 二道防线在 BestVersion=true 下亦拦截全部 < StartEpisode 的种子。
+// B) StartEpisode=1 + CompletedSet[1..108] + 缺 E109-E121 + BestVersion=true：
+//    实含 E01-E26 的 S01 Complete 降级为 isPack=false，BestVersionFull=true 直接拒绝；
+//    普通 BestVersion=true 低分返回 rejected_delta，高分仅按 E01-E26 独立走洗版且绝不折叠 E109-E121、绝不占 E109-E121 租约。
 func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 	ctx := context.Background()
 	eng := metainfo.NewEngine(metainfo.ParseOptions{})
 
 	fakePackBytes, _ := issue190BuildSeasonTorrent("Example.Chronicle.S01.Complete", "Example.Chronicle", 1, 1, 26)
 	ep109Bytes, _ := issue190BuildSeasonTorrent("Example.Chronicle.S01E109", "Example.Chronicle", 1, 109, 109)
+	ep111Bytes, _ := issue190BuildSeasonTorrent("Example.Chronicle.S01E111", "Example.Chronicle", 1, 111, 111)
 
 	makeServer := func(packFetches *atomic.Int32) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -440,14 +445,116 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 				_, _ = w.Write(fakePackBytes)
 			case "/e109.torrent":
 				_, _ = w.Write(ep109Bytes)
+			case "/e111.torrent":
+				_, _ = w.Write(ep111Bytes)
 			default:
 				http.NotFound(w, r)
 			}
 		}))
 	}
 
-	// 3a: BestVersionFull=true -> 实含 E01-E26 降级为 isPack=false 且无缺集命中 -> 直接拒绝，不折叠 S01E109
-	t.Run("best_version_full_rejects_partial_pack", func(t *testing.T) {
+	// 3A: StartEpisode=109 + CompletedSet[1..108] + BestVersion=true（AC-2b 真机复现）
+	// 即使 S01 Complete（2160p REMUX，实含 E01-E26）远高于已有 1080p 基线，仍必须被起播集护栏拦截，同轮 S01E111 正常推送。
+	t.Run("start_episode_109_best_version_blocks_old_episodes_even_when_higher_score", func(t *testing.T) {
+		var packFetches atomic.Int32
+		srv := makeServer(&packFetches)
+		defer srv.Close()
+
+		drv := newIssue190RecordingDriver()
+		mgr := downloader.NewMultiManager(nil)
+		mgr.RegisterDriver(downloader.InstanceConfig{Name: "qb", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+		adapter := NewDownloaderDispatcherAdapter(mgr).WithRecognizer(eng).WithHTTPClient(srv.Client())
+
+		epPrio := make(map[string]int, 108)
+		for ep := 1; ep <= 108; ep++ {
+			epPrio[strconv.Itoa(ep)] = 2050 // 已入库 1080p，低于 2160p REMUX (4090)
+		}
+		repo := newMockSubRepo()
+		sub := &SubscribeRecord{
+			Name:              "示例洗版长剧",
+			Year:              "2023",
+			Type:              domain.MediaTypeTV,
+			TMDBID:            990192,
+			Season:            1,
+			TotalEpisode:      121,
+			StartEpisode:      109,
+			BestVersion:       true,
+			CompletedEpisodes: issue190Range(1, 108),
+			MissingEpisodes:   map[string][]int{"1": issue190Range(109, 121)},
+			EpisodePriority:   epPrio,
+			LackEpisode:       13,
+			State:             SubscribeStateRunning,
+		}
+		subID, err := repo.CreateSubscribe(ctx, sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sc := NewSubscribeChain(SubscribeChainDeps{
+			Repo:       repo,
+			Dispatcher: adapter,
+			Recognizer: eng,
+			Filter:     issue190StubFilter{},
+		})
+
+		round, err := sc.ExecuteSubscribeSearch(ctx, subID, "manual", []indexer.SearchResultItem{
+			{Torrent: domain.TorrentInfo{
+				SiteName: "ExampleTracker", SiteDomain: "example.com",
+				Title:     "Example.Chronicle.S01.Complete.2160p.REMUX",
+				Enclosure: srv.URL + "/pack-fake.torrent",
+				Size:      80 * 1024 * 1024 * 1024, Seeders: 90,
+			}},
+			{Torrent: domain.TorrentInfo{
+				SiteName: "ExampleTracker", SiteDomain: "example.com",
+				Title:     "Example.Chronicle.S01E111.1080p.WEB-DL",
+				Enclosure: srv.URL + "/e111.torrent",
+				Size:      1200 * 1024 * 1024, Seeders: 30,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteSubscribeSearch failed: %v", err)
+		}
+		if round.SeasonPackUsed || round.FoldedBySeasonPack != 0 || round.SelectedCount != 1 || round.CoveredExisting != 1 {
+			t.Fatalf("StartEpisode=109 开启洗版时，高分假整包(实含 E01-E26)也必须被起播集护栏拦截并保留 S01E111，实际 %+v", round)
+		}
+		if len(drv.addOpts) != 1 || !strings.Contains(drv.addOpts[0].FileName, "S01E111") {
+			t.Fatalf("下载器应仅收到 S01E111（绝不可推入 E01-E26），实际 addOpts=%+v", drv.addOpts)
+		}
+		if leaseEps := issue190LeaseEpisodes(sc.ActiveLeasesSnapshot()); !reflect.DeepEqual(leaseEps, []int{111}) {
+			t.Fatalf("在途租约应仅建在 [111]，实际 %v", leaseEps)
+		}
+
+		// 验证二道防线 DispatchDownload 在 BestVersion=true + StartEpisode=109 下同样拦截全部 < 109 的种子
+		completed1To108 := make(map[int]bool, 108)
+		for ep := 1; ep <= 108; ep++ {
+			completed1To108[ep] = true
+		}
+		missing109To121 := make(map[int]bool, 13)
+		for ep := 109; ep <= 121; ep++ {
+			missing109To121[ep] = true
+		}
+		dCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+			Episodes:     issue190Range(1, 26),
+			CompletedSet: completed1To108,
+			MissingSet:   missing109To121,
+			BestVersion:  true,
+			StartEpisode: 109,
+		})
+		_, derr := adapter.DispatchDownload(dCtx, sub, domain.TorrentInfo{
+			SiteName:  "ExampleTracker",
+			Title:     "Example.Chronicle.S01.Complete.2160p.REMUX",
+			Enclosure: srv.URL + "/pack-fake.torrent",
+		}, "")
+		if !errors.Is(derr, ErrTorrentEpisodesAlreadyCovered) {
+			t.Fatalf("BestVersion=true 下全部 < StartEpisode 的种子也应被 DispatchDownload 拦截，实际 err=%v", derr)
+		}
+		if len(drv.addOpts) != 1 {
+			t.Fatalf("被二道防线拦截后不应新增下载任务，实际 addOpts=%d", len(drv.addOpts))
+		}
+	})
+
+	// 3B-1: StartEpisode=1 + BestVersionFull=true -> 实含 E01-E26 降级为 isPack=false 且无缺集命中 -> 直接拒绝，不折叠 S01E109
+	t.Run("start_episode_1_best_version_full_rejects_partial_pack", func(t *testing.T) {
 		var packFetches atomic.Int32
 		srv := makeServer(&packFetches)
 		defer srv.Close()
@@ -466,10 +573,10 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 			Name:              "示例洗版长剧",
 			Year:              "2023",
 			Type:              domain.MediaTypeTV,
-			TMDBID:            990192,
+			TMDBID:            990193,
 			Season:            1,
 			TotalEpisode:      121,
-			StartEpisode:      109,
+			StartEpisode:      1,
 			BestVersion:       true,
 			BestVersionFull:   true,
 			CompletedEpisodes: issue190Range(1, 108),
@@ -514,8 +621,8 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		}
 	})
 
-	// 3b: 普通 BestVersion=true + 假整包低于已有基线 -> 返回 rejected_delta，不折叠 S01E109
-	t.Run("best_version_low_score_rejected_delta", func(t *testing.T) {
+	// 3B-2: StartEpisode=1 + 普通 BestVersion=true + 假整包低于已有基线 -> 返回 rejected_delta，不折叠 S01E109
+	t.Run("start_episode_1_best_version_low_score_rejected_delta", func(t *testing.T) {
 		var packFetches atomic.Int32
 		srv := makeServer(&packFetches)
 		defer srv.Close()
@@ -534,10 +641,10 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 			Name:              "示例洗版长剧",
 			Year:              "2023",
 			Type:              domain.MediaTypeTV,
-			TMDBID:            990193,
+			TMDBID:            990194,
 			Season:            1,
 			TotalEpisode:      121,
-			StartEpisode:      109,
+			StartEpisode:      1,
 			BestVersion:       true,
 			CompletedEpisodes: issue190Range(1, 108),
 			MissingEpisodes:   map[string][]int{"1": issue190Range(109, 121)},
@@ -581,8 +688,8 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 		}
 	})
 
-	// 3c: 普通 BestVersion=true + 假整包高于已有基线 -> 降级为非全季包、不折叠 S01E109、分别仅对 E01-E26 与 E109 建租约、绝不占 E110-E121、.torrent 仅拉 1 次
-	t.Run("best_version_high_score_demotes_without_folding_or_polluting_missing_leases", func(t *testing.T) {
+	// 3B-3: StartEpisode=1 + 普通 BestVersion=true + 假整包高于已有基线 -> 降级为非全季包、不折叠 S01E109、仅按 E01-E26 独立走洗版且绝不占 E110-E121、.torrent 仅拉 1 次
+	t.Run("start_episode_1_best_version_high_score_demotes_without_folding_or_polluting_missing_leases", func(t *testing.T) {
 		var packFetches atomic.Int32
 		srv := makeServer(&packFetches)
 		defer srv.Close()
@@ -601,10 +708,10 @@ func TestIssue190_Scene3_BestVersionWithMissingEpisodes(t *testing.T) {
 			Name:              "示例洗版长剧",
 			Year:              "2023",
 			Type:              domain.MediaTypeTV,
-			TMDBID:            990194,
+			TMDBID:            990198,
 			Season:            1,
 			TotalEpisode:      121,
-			StartEpisode:      109,
+			StartEpisode:      1,
 			BestVersion:       true,
 			CompletedEpisodes: issue190Range(1, 108),
 			MissingEpisodes:   map[string][]int{"1": issue190Range(109, 121)},

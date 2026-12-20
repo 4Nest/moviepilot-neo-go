@@ -3681,8 +3681,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		}
 
 		for _, ep := range eps {
-			// 起播集护栏：低于 start_episode 的历史旧集不补下、不误触发洗版
-			if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && (isDerivative || (!vp.MissingSet[ep] && !vp.CompletedSet[ep])) {
+			// 起播集护栏：低于 start_episode 的历史旧集（无论是否已入库）一律不补下、不误触发洗版
+			if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && (isDerivative || !vp.MissingSet[ep]) {
 				if res.rejectOutcome == "" {
 					res.rejectOutcome = "rejected_existing"
 					res.rejectReason = fmt.Sprintf("第 %d 集低于订阅起播集（从第 %d 集起追）", ep, startEp)

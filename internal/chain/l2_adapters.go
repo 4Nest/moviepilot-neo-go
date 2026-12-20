@@ -667,6 +667,31 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	)
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
+		// 起播集二道防线：即使开启 BestVersion=true，只要实际视频集号全部低于 startEp 且均不在 MissingSet 中，一律拦截防误洗历史旧集
+		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !isDerivative && startEp > 1 {
+			allBelowStartEp := true
+			for _, ep := range torrentFileEpisodes {
+				if dispatchMeta.MissingSet[ep] || ep >= startEp {
+					allBelowStartEp = false
+					break
+				}
+			}
+			if allBelowStartEp {
+				if d.logger != nil {
+					d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号全部低于订阅起播集，拦截误下",
+						"sub_id", sub.ID,
+						"name", sub.Name,
+						"season", sub.Season,
+						"start_episode", startEp,
+						"best_version", dispatchMeta.BestVersion,
+						"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
+						"site", tor.SiteName,
+						"title", tor.Title,
+					)
+				}
+				return "", fmt.Errorf("%w: 实际集号 %s 全部低于起播集 E%02d", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes), startEp)
+			}
+		}
 		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion {
 			if isDerivative {
 				if len(dispatchMeta.CompletedSet) > 0 {
@@ -694,19 +719,14 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				}
 			} else {
 				hasMissingIntersection := false
-				allBelowStartEp := startEp > 1
 				allCovered := len(dispatchMeta.CompletedSet) > 0
 				for _, ep := range torrentFileEpisodes {
 					inMissing := dispatchMeta.MissingSet[ep]
 					if inMissing {
 						hasMissingIntersection = true
 						hasUncoveredMissingEpisode = true
-						allBelowStartEp = false
 						allCovered = false
 						continue
-					}
-					if ep >= startEp {
-						allBelowStartEp = false
 					}
 					if !dispatchMeta.CompletedSet[ep] && !(startEp > 1 && ep > 0 && ep < startEp) {
 						allCovered = false
@@ -732,20 +752,6 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 						)
 					}
 					return "", fmt.Errorf("%w: 实际集号 %s 与缺集 %s 无交集", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes), FormatEpisodesRange(missingList))
-				}
-				if allBelowStartEp {
-					if d.logger != nil {
-						d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号全部低于订阅起播集，拦截误下",
-							"sub_id", sub.ID,
-							"name", sub.Name,
-							"season", sub.Season,
-							"start_episode", startEp,
-							"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
-							"site", tor.SiteName,
-							"title", tor.Title,
-						)
-					}
-					return "", fmt.Errorf("%w: 实际集号 %s 全部低于起播集 E%02d", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes), startEp)
 				}
 				if allCovered {
 					if d.logger != nil {
@@ -1191,7 +1197,7 @@ func resolveDispatchedEpisodesFromTorrent(torrentFileEpisodes []int, meta *Subsc
 		} else if meta.BestVersion && (len(meta.MissingSet) > 0 || len(meta.CompletedSet) > 0) {
 			matched := make([]int, 0, len(torrentFileEpisodes))
 			for _, ep := range torrentFileEpisodes {
-				if meta.MissingSet[ep] || meta.CompletedSet[ep] {
+				if meta.MissingSet[ep] || (meta.CompletedSet[ep] && (startEp <= 1 || ep >= startEp)) {
 					matched = append(matched, ep)
 				}
 			}
