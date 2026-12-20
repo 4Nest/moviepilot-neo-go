@@ -2248,8 +2248,15 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 	}
 	forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "1") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+	days := parseIntQuery(r, "days", chain.DefaultBroadcastCalendarDays)
+	if days <= 0 {
+		days = chain.DefaultBroadcastCalendarDays
+	}
+	if days > 30 {
+		days = 30
+	}
 	now := time.Now()
-	if isSuper && !forceRefresh {
+	if isSuper && !forceRefresh && days == chain.DefaultBroadcastCalendarDays {
 		s.subCalMu.RLock()
 		if s.subCalItems != nil && now.Before(s.subCalExpiresAt) {
 			cached := s.subCalItems
@@ -2264,7 +2271,7 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 7 天真实分集排期（非超管仅含本人订阅）
+	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 days 天真实分集排期（非超管仅含本人订阅）
 	tvList := make([]*chain.SubscribeRecord, 0, len(list))
 	for _, sub := range list {
 		if sub == nil || sub.Type == domain.MediaTypeMovie {
@@ -2274,13 +2281,6 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		tvList = append(tvList, sub)
-	}
-	days := parseIntQuery(r, "days", chain.DefaultBroadcastCalendarDays)
-	if days <= 0 {
-		days = chain.DefaultBroadcastCalendarDays
-	}
-	if days > 30 {
-		days = 30
 	}
 	out := make([]map[string]any, len(tvList))
 	if len(tvList) > 0 {

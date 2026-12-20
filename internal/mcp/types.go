@@ -107,6 +107,25 @@ type Principal struct {
 	ScopesExplicit bool     `json:"-"` // 标记 scopes 已由密钥显式配置，即便过滤后为空也绝不回退默认权限
 }
 
+type principalContextKey struct{}
+
+// ContextWithPrincipal 将已认证的 MCP 调用主体写入 context，供下游适配器读取真实权限。
+func ContextWithPrincipal(ctx context.Context, p *Principal) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, principalContextKey{}, p)
+}
+
+// PrincipalFromContext 从 context 中读取当前 MCP 调用主体。
+func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	p, ok := ctx.Value(principalContextKey{}).(*Principal)
+	return p, ok && p != nil
+}
+
 // EffectiveScopes 返回主体当前生效的权限范围列表（兼容未显式填充 Scopes 的历史调用）。
 func (p *Principal) EffectiveScopes() []string {
 	if p == nil {
@@ -374,11 +393,14 @@ type TransferHistoryItem struct {
 
 // TransferQueueTask 表示整理队列中的单个任务。
 type TransferQueueTask struct {
-	Name           string `json:"name,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Size           int64  `json:"size,omitempty"`
-	State          string `json:"state,omitempty"`
-	ContentVariant string `json:"content_variant,omitempty"`
+	Name           string  `json:"name,omitempty"`
+	Path           string  `json:"path,omitempty"`
+	Size           int64   `json:"size,omitempty"`
+	State          string  `json:"state,omitempty"`
+	Mode           string  `json:"mode,omitempty"`
+	Progress       float64 `json:"progress,omitempty"`
+	StageLabel     string  `json:"stage_label,omitempty"`
+	ContentVariant string  `json:"content_variant,omitempty"`
 }
 
 // TransferQueueJob 表示整理队列中按剧/季分组的任务组。

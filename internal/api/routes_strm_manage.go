@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,11 +118,34 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
 		return
 	}
-	var req struct {
-		CustomMappings  []strm.SyncMapping `json:"custom_mappings"`
-		StagingPrefixes *[]string          `json:"staging_prefixes"`
+	var rawBody json.RawMessage
+	if err := decodeJSONBody(r, &rawBody); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数无效")
+		return
 	}
-	if err := decodeJSONBody(r, &req); err != nil {
+	trimmedRaw := bytes.TrimSpace(rawBody)
+	if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) || trimmedRaw[0] != '{' {
+		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数必须为非空 JSON 对象")
+		return
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedRaw, &rawFields); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数无效")
+		return
+	}
+	if rawCM, hasCM := rawFields["custom_mappings"]; hasCM && bytes.Equal(bytes.TrimSpace(rawCM), []byte("null")) {
+		writeDetailError(w, http.StatusBadRequest, "custom_mappings 不能为 null（清空请显式传入 []）")
+		return
+	}
+	if rawSP, hasSP := rawFields["staging_prefixes"]; hasSP && bytes.Equal(bytes.TrimSpace(rawSP), []byte("null")) {
+		writeDetailError(w, http.StatusBadRequest, "staging_prefixes 不能为 null（清空请显式传入 []）")
+		return
+	}
+	var req struct {
+		CustomMappings  *[]strm.SyncMapping `json:"custom_mappings"`
+		StagingPrefixes *[]string           `json:"staging_prefixes"`
+	}
+	if err := json.Unmarshal(trimmedRaw, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数无效")
 		return
 	}
@@ -149,58 +173,60 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		}
 		effectiveStaging = cleanStaging
 	}
-	cleanCustom := make([]strm.SyncMapping, 0, len(req.CustomMappings))
-	for i, m := range req.CustomMappings {
-		cDir := normalizeCloudDir(m.CloudDir)
-		if cDir == "" {
-			continue
-		}
-		if strm.IsStagingCloudPath(cDir, effectiveStaging) {
-			writeJSON(w, http.StatusOK, APIResponse{
-				Success: false,
-				Message: fmt.Sprintf("禁止将中转目录 %s 添加为 STRM 同步目录", cDir),
-			})
-			return
-		}
-		strmDir := strings.TrimSpace(m.StrmDir)
-		if strmDir == "" {
-			strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
-		}
-		cleanStrmDir, status, msg := s.validateSafeStrmOutputDir(strmDir)
-		if status != 0 {
-			writeDetailError(w, status, fmt.Sprintf("非法的本地 STRM 输出目录(%s): %s", strmDir, msg))
-			return
-		}
-		strmDir = cleanStrmDir
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = cDir
-		}
-		rawSlug := strings.TrimSpace(m.StorageSlug)
-		slug := "u115"
-		if rawSlug != "" {
-			slug = NormalizeCloudStorageSlug(rawSlug)
-			if !IsSupportedCloudStorage(slug) {
-				writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+	if req.CustomMappings != nil {
+		cleanCustom := make([]strm.SyncMapping, 0, len(*req.CustomMappings))
+		for i, m := range *req.CustomMappings {
+			cDir := normalizeCloudDir(m.CloudDir)
+			if cDir == "" {
+				continue
+			}
+			if strm.IsStagingCloudPath(cDir, effectiveStaging) {
+				writeJSON(w, http.StatusOK, APIResponse{
+					Success: false,
+					Message: fmt.Sprintf("禁止将中转目录 %s 添加为 STRM 同步目录", cDir),
+				})
 				return
 			}
+			strmDir := strings.TrimSpace(m.StrmDir)
+			if strmDir == "" {
+				strmDir = DeriveMirrorStrmDir(rtCfg.StrmOutputDir, "/media", cDir)
+			}
+			cleanStrmDir, status, msg := s.validateSafeStrmOutputDir(strmDir)
+			if status != 0 {
+				writeDetailError(w, status, fmt.Sprintf("非法的本地 STRM 输出目录(%s): %s", strmDir, msg))
+				return
+			}
+			strmDir = cleanStrmDir
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = cDir
+			}
+			rawSlug := strings.TrimSpace(m.StorageSlug)
+			slug := "u115"
+			if rawSlug != "" {
+				slug = NormalizeCloudStorageSlug(rawSlug)
+				if !IsSupportedCloudStorage(slug) {
+					writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的云盘存储标识: %s（仅支持 u115 / u139）", rawSlug))
+					return
+				}
+			}
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				id = fmt.Sprintf("custom-%d", i+1)
+			}
+			cleanCustom = append(cleanCustom, strm.SyncMapping{
+				ID:          id,
+				Name:        name,
+				Source:      "custom",
+				StorageSlug: slug,
+				CloudDir:    cDir,
+				StrmDir:     strmDir,
+				Enabled:     m.Enabled,
+				AutoSync:    m.AutoSync,
+			})
 		}
-		id := strings.TrimSpace(m.ID)
-		if id == "" {
-			id = fmt.Sprintf("custom-%d", i+1)
-		}
-		cleanCustom = append(cleanCustom, strm.SyncMapping{
-			ID:          id,
-			Name:        name,
-			Source:      "custom",
-			StorageSlug: slug,
-			CloudDir:    cDir,
-			StrmDir:     strmDir,
-			Enabled:     m.Enabled,
-			AutoSync:    m.AutoSync,
-		})
+		merged["custom_mappings"] = cleanCustom
 	}
-	merged["custom_mappings"] = cleanCustom
 	if req.StagingPrefixes != nil {
 		merged["staging_prefixes"] = cleanStaging
 	}
