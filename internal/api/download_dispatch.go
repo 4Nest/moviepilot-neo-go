@@ -18,10 +18,11 @@ import (
 // sharedProxyTransportPool 管理按代理 URL 缓存的可复用 http.Transport，供 Web UI 与 MCP 下载链路共享，
 // 遵循 PROXY_HOST 热更新并在代理地址变更时回收旧空闲连接。
 type sharedProxyTransportPool struct {
-	mu              sync.Mutex
-	directTransport *http.Transport
-	proxyTransport  *http.Transport
-	proxyTransURL   string
+	mu                sync.Mutex
+	directTransport   *http.Transport
+	envProxyTransport *http.Transport
+	proxyTransport    *http.Transport
+	proxyTransURL     string
 }
 
 func resolveProxyURLFromDeps(ctx context.Context, deps Dependencies) string {
@@ -75,26 +76,26 @@ func (p *sharedProxyTransportPool) transport(ctx context.Context, deps Dependenc
 			p.proxyTransport = nil
 			p.proxyTransURL = ""
 		}
-		if p.directTransport == nil {
+		if p.envProxyTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = nil
-			p.directTransport = tr
+			tr.Proxy = http.ProxyFromEnvironment
+			p.envProxyTransport = tr
 		}
-		return p.directTransport
+		return p.envProxyTransport
 	}
 	if p.proxyTransport != nil && p.proxyTransURL == proxyStr {
 		return p.proxyTransport
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil || pu.Host == "" {
-		if p.directTransport == nil {
+		if p.envProxyTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = nil
-			p.directTransport = tr
+			tr.Proxy = http.ProxyFromEnvironment
+			p.envProxyTransport = tr
 		}
-		return p.directTransport
+		return p.envProxyTransport
 	}
 	if p.proxyTransport != nil {
 		p.proxyTransport.CloseIdleConnections()

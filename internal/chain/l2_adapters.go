@@ -122,6 +122,7 @@ func NewMetadataAggregatorAdapter(agg *metadata.Aggregator, tmdb *metadata.TMDBC
 }
 
 func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword string, mtype domain.MediaType, page int) ([]domain.MediaInfo, error) {
+	var tmdbErr error
 	if a.tmdb != nil && a.tmdb.IsConfigured() {
 		items, err := a.tmdb.Search(ctx, keyword, mtype, "", page)
 		if (err != nil || len(items) == 0) && page <= 1 {
@@ -142,17 +143,30 @@ func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword str
 			}
 			return out, nil
 		}
+		tmdbErr = err
 	}
 	if a.agg == nil {
-		return nil, nil
+		if tmdbErr != nil {
+			return nil, tmdbErr
+		}
+		return []domain.MediaInfo{}, nil
 	}
 	res, err := a.agg.Scrape(ctx, metadata.ScrapeQuery{
 		Title:      keyword,
 		MediaType:  mtype,
 		SearchMode: true,
 	})
-	if err != nil || res == nil || res.Media == nil {
+	if err != nil {
+		if errors.Is(err, metadata.ErrNoMetadataResult) {
+			if tmdbErr != nil {
+				return nil, tmdbErr
+			}
+			return []domain.MediaInfo{}, nil
+		}
 		return nil, err
+	}
+	if res == nil || res.Media == nil {
+		return []domain.MediaInfo{}, nil
 	}
 	return []domain.MediaInfo{*res.Media}, nil
 }

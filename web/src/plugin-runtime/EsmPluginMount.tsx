@@ -84,12 +84,26 @@ function openPluginLogs(pluginId: string) {
 
 class PluginErrorBoundary extends React.Component<
   { pluginId: string; onRemount?: () => void; children: React.ReactNode },
-  { error: Error | null; remountCount: number }
+  { error: Error | null; remountCount: number; lastPluginId: string }
 > {
-  state: { error: Error | null; remountCount: number } = { error: null, remountCount: 0 }
+  state: { error: Error | null; remountCount: number; lastPluginId: string } = {
+    error: null,
+    remountCount: 0,
+    lastPluginId: this.props.pluginId,
+  }
 
   static getDerivedStateFromError(error: Error) {
     return { error }
+  }
+
+  static getDerivedStateFromProps(
+    nextProps: { pluginId: string },
+    prevState: { error: Error | null; remountCount: number; lastPluginId: string },
+  ) {
+    if (nextProps.pluginId !== prevState.lastPluginId) {
+      return { error: null, lastPluginId: nextProps.pluginId }
+    }
+    return null
   }
 
   handleRemount = () => {
@@ -793,6 +807,7 @@ function EsmPluginMountInner({
   useEffect(() => {
     if (permissionBlocked || useSandboxIframe || blockedUrl || !resolvedEsmUrl) {
       setLoadedMod(null)
+      setFailed(null)
       setLoading(false)
       return
     }
@@ -879,7 +894,7 @@ function EsmPluginMountInner({
 
   if (loadedMod?.mountFn) {
     return (
-      <PluginErrorBoundary pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
+      <PluginErrorBoundary key={pluginId} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <ShadowDomPluginContainer
           pluginId={pluginId}
           trustLevel={effectiveTrust === 'official' ? 'official' : 'verified'}
@@ -896,7 +911,7 @@ function EsmPluginMountInner({
   if (loadedMod?.legacyComponent && sdk) {
     const LegacyComp = loadedMod.legacyComponent
     return (
-      <PluginErrorBoundary pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
+      <PluginErrorBoundary key={pluginId} pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <LegacyOfficialPluginContainer pluginId={pluginId} cssUrls={resolvedCssUrls}>
           <LegacyComp pluginId={pluginId} sdk={sdk} />
         </LegacyOfficialPluginContainer>
@@ -905,7 +920,11 @@ function EsmPluginMountInner({
   }
 
   if (fallback) {
-    return <PluginErrorBoundary pluginId={pluginId}>{fallback}</PluginErrorBoundary>
+    return (
+      <PluginErrorBoundary key={pluginId} pluginId={pluginId}>
+        {fallback}
+      </PluginErrorBoundary>
+    )
   }
 
   return (

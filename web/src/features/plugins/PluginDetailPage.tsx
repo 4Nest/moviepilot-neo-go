@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -55,6 +55,14 @@ export default function PluginDetailPage() {
   const [rollbackOpen, setRollbackOpen] = useState(false)
   const [resetOpen, setResetOpen] = useState(false)
   const [uninstallOpen, setUninstallOpen] = useState(false)
+
+  // 切换插件详情路由时立即关闭页面内弹窗，避免跨插件误触发确认操作
+  useEffect(() => {
+    setGrantDialogOpen(false)
+    setRollbackOpen(false)
+    setResetOpen(false)
+    setUninstallOpen(false)
+  }, [pluginId])
 
   const metaQ = useQuery({
     queryKey: ['plugin', 'detail', pluginId],
@@ -377,6 +385,7 @@ export default function PluginDetailPage() {
           />
         ) : useCustomMount ? (
           <EsmPluginMount
+            key={pluginId}
             pluginId={pluginId}
             esmUrl={rawEsmEntry}
             esmCss={rawEsmCss}
@@ -388,6 +397,7 @@ export default function PluginDetailPage() {
             fallback={
               schema ? (
                 <DeclarativeRenderer
+                  key={pluginId}
                   pluginId={pluginId}
                   schema={schema}
                   onRefresh={() => {
@@ -401,6 +411,7 @@ export default function PluginDetailPage() {
           />
         ) : schema ? (
           <DeclarativeRenderer
+            key={pluginId}
             pluginId={pluginId}
             schema={schema}
             onRefresh={() => {

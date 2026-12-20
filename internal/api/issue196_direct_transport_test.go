@@ -51,10 +51,26 @@ func TestIssue196_SharedProxyTransportPoolDirectIgnoresEnvProxy(t *testing.T) {
 		t.Fatalf("sharedProxyTransportPool 直连 transport 必须清除 Proxy (nil)，禁止继承环境代理")
 	}
 
-	// 2. useProxy=true 但未配置 PROXY_HOST 时回退直连，同样不继承环境代理
+	// 2. useProxy=true 但未配置 PROXY_HOST 时应返回独立 envProxyTransport（绑定 http.ProxyFromEnvironment），不退化为直连
 	fallbackTr := pool.transport(ctx, Dependencies{}, true)
-	if fallbackTr != directTr || fallbackTr.Proxy != nil {
-		t.Fatalf("无 PROXY_HOST 时应复用 Proxy==nil 的直连 transport")
+	if fallbackTr == nil || fallbackTr.Proxy == nil {
+		t.Fatalf("useProxy=true 且无 PROXY_HOST 时应保留环境代理回退 transport")
+	}
+	if fallbackTr == directTr {
+		t.Fatalf("sharedProxyTransportPool 的 envProxyTransport 不得与直连 directTransport 混用")
+	}
+	if reflect.ValueOf(fallbackTr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatalf("useProxy=true 无 PROXY_HOST 时 envProxyTransport.Proxy 应绑定 http.ProxyFromEnvironment")
+	}
+
+	// 2b. useProxy=true 且 PROXY_HOST 不可解析时同样回退 envProxyTransport
+	badCfgMgr := config.NewManager(nil, &issue196MemConfigStore{
+		values: map[string]any{"Env:PROXY_HOST": "://invalid-proxy"},
+	})
+	badFallbackTr := pool.transport(ctx, Dependencies{Config: badCfgMgr}, true)
+	if badFallbackTr != fallbackTr || badFallbackTr.Proxy == nil ||
+		reflect.ValueOf(badFallbackTr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatalf("PROXY_HOST 不可解析时应复用绑定 http.ProxyFromEnvironment 的 envProxyTransport")
 	}
 
 	// 3. 显式配置 PROXY_HOST 且 useProxy=true 时走显式代理
