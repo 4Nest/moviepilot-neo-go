@@ -87,6 +87,7 @@ type Dependencies struct {
 	SearchEngine    *indexer.SearchEngine
 	Downloader      *downloader.MultiManager
 	Metadata        *metadata.Aggregator
+	LocalScraper    *metadata.LocalScraper
 	Notifier        *notify.Dispatcher
 	TemplateSandbox *notify.TemplateSandbox
 	TelegramClient  *notify.TelegramClient

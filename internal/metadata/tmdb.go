@@ -103,6 +103,9 @@ type TMDBDetailResult struct {
 	Certification   string             `json:"certification,omitempty"`
 	Posters         []TMDBImageAsset   `json:"posters,omitempty"`
 	Backdrops       []TMDBImageAsset   `json:"backdrops,omitempty"`
+	Logos           []TMDBImageAsset   `json:"logos,omitempty"`
+	LogoPath        string             `json:"logo_path,omitempty"`
+	ThumbPath       string             `json:"thumb_path,omitempty"`
 	EpisodeGroups   []TMDBEpisodeGroup `json:"episode_groups,omitempty"`
 	Calendar        []EpisodeAirInfo   `json:"calendar,omitempty"`
 	PartialErrors   map[string]string  `json:"partial_errors,omitempty"`
@@ -548,21 +551,18 @@ type tmdbReleaseDatesPayload struct {
 	} `json:"results"`
 }
 
+type tmdbImageItem struct {
+	FilePath    string  `json:"file_path"`
+	ISO639_1    string  `json:"iso_639_1"`
+	Width       int     `json:"width"`
+	Height      int     `json:"height"`
+	VoteAverage float64 `json:"vote_average"`
+}
+
 type tmdbImagesPayload struct {
-	Posters []struct {
-		FilePath    string  `json:"file_path"`
-		ISO639_1    string  `json:"iso_639_1"`
-		Width       int     `json:"width"`
-		Height      int     `json:"height"`
-		VoteAverage float64 `json:"vote_average"`
-	} `json:"posters"`
-	Backdrops []struct {
-		FilePath    string  `json:"file_path"`
-		ISO639_1    string  `json:"iso_639_1"`
-		Width       int     `json:"width"`
-		Height      int     `json:"height"`
-		VoteAverage float64 `json:"vote_average"`
-	} `json:"backdrops"`
+	Posters   []tmdbImageItem `json:"posters"`
+	Backdrops []tmdbImageItem `json:"backdrops"`
+	Logos     []tmdbImageItem `json:"logos"`
 }
 
 type tmdbEpisodeGroupsPayload struct {
@@ -1129,6 +1129,20 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 			VoteAverage: b.VoteAverage,
 		})
 	}
+	logos := make([]TMDBImageAsset, 0, len(images.Logos))
+	for _, l := range images.Logos {
+		logos = append(logos, TMDBImageAsset{
+			FilePath:    l.FilePath,
+			FullURL:     c.fullBackdropURL(l.FilePath),
+			Language:    l.ISO639_1,
+			Width:       l.Width,
+			Height:      l.Height,
+			VoteAverage: l.VoteAverage,
+		})
+	}
+	backdropFullURL := c.fullBackdropURL(detail.BackdropPath)
+	logoPath := selectPreferredTMDBLogoURL(logos)
+	thumbPath := selectPreferredTMDBThumbURL(backdrops, backdropFullURL)
 
 	media := domain.MediaInfo{
 		Source:           SourceTMDB,
@@ -1143,7 +1157,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		TVDBID:           tvdbStr,
 		Overview:         overview,
 		PosterPath:       c.fullPosterURL(detail.PosterPath),
-		BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
+		BackdropPath:     backdropFullURL,
 		VoteAverage:      detail.VoteAverage,
 		VoteCount:        detail.VoteCount,
 		NumberOfSeasons:  detail.NumberOfSeasons,
@@ -1166,6 +1180,13 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 				"episode_groups":    epGroups.Results,
 				"names":             allNames,
 				"seasons_air_dates": seasonAirDates,
+				"detail_enriched":   true,
+			}
+			if logoPath != "" {
+				extra["logo_path"] = logoPath
+			}
+			if thumbPath != "" {
+				extra["thumb_path"] = thumbPath
 			}
 			if s := strings.TrimSpace(detail.Status); s != "" {
 				extra["status"] = s
@@ -1188,6 +1209,9 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 		Certification:   certification,
 		Posters:         posters,
 		Backdrops:       backdrops,
+		Logos:           logos,
+		LogoPath:        logoPath,
+		ThumbPath:       thumbPath,
 		EpisodeGroups:   epGroups.Results,
 	}
 	if len(partialErrs) > 0 {
@@ -1269,6 +1293,7 @@ func (c *TMDBClient) getSeasonCalendar(ctx context.Context, tmdbID int, seasonNu
 			AirDate      string `json:"air_date"`
 			PosterPath   string `json:"poster_path"`
 			Episodes     []struct {
+				ID            int     `json:"id"`
 				SeasonNumber  int     `json:"season_number"`
 				EpisodeNumber int     `json:"episode_number"`
 				Name          string  `json:"name"`
@@ -1290,6 +1315,7 @@ func (c *TMDBClient) getSeasonCalendar(ctx context.Context, tmdbID int, seasonNu
 				sn = seasonNumber
 			}
 			eps = append(eps, EpisodeAirInfo{
+				TMDBID:      ep.ID,
 				Season:      sn,
 				Episode:     ep.EpisodeNumber,
 				Name:        strings.TrimSpace(ep.Name),
@@ -1356,6 +1382,7 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 				Order    int    `json:"order"`
 				Name     string `json:"name"`
 				Episodes []struct {
+					ID            int     `json:"id"`
 					Order         int     `json:"order"`
 					SeasonNumber  int     `json:"season_number"`
 					EpisodeNumber int     `json:"episode_number"`
@@ -1378,6 +1405,7 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 			for epIdx, ep := range grp.Episodes {
 				absIdx++
 				out = append(out, EpisodeAirInfo{
+					TMDBID:        ep.ID,
 					Season:        grp.Order,
 					Episode:       epIdx + 1,
 					AbsoluteIndex: absIdx,
@@ -2011,4 +2039,115 @@ func pickPreferredTMDBTranslationOverview(trans tmdbTranslationsPayload) string 
 		}
 	}
 	return firstNonEmpty(zhCN, zhSG, zhTW, zhHK, zhOther, enFallback)
+}
+
+func tmdbImageLangRank(lang string) int {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch {
+	case l == "zh" || strings.HasPrefix(l, "zh-") || strings.HasPrefix(l, "zh_"):
+		return 0
+	case l == "en" || strings.HasPrefix(l, "en-") || strings.HasPrefix(l, "en_"):
+		return 1
+	case l == "" || l == "null" || l == "xx":
+		return 2
+	default:
+		return 3
+	}
+}
+
+// selectPreferredTMDBLogoURL 按语言优先级（zh → en → null/无语言 → 其它）并在同语言内优先 .png 选出最佳 clearlogo URL。
+func selectPreferredTMDBLogoURL(logos []TMDBImageAsset) string {
+	var (
+		best    TMDBImageAsset
+		hasBest bool
+	)
+	for _, item := range logos {
+		if strings.TrimSpace(item.FullURL) == "" {
+			continue
+		}
+		if !hasBest {
+			best = item
+			hasBest = true
+			continue
+		}
+		rankCur := tmdbImageLangRank(item.Language)
+		rankBest := tmdbImageLangRank(best.Language)
+		if rankCur != rankBest {
+			if rankCur < rankBest {
+				best = item
+			}
+			continue
+		}
+		pngCur := strings.HasSuffix(strings.ToLower(strings.TrimSpace(item.FilePath)), ".png")
+		pngBest := strings.HasSuffix(strings.ToLower(strings.TrimSpace(best.FilePath)), ".png")
+		if pngCur != pngBest {
+			if pngCur {
+				best = item
+			}
+			continue
+		}
+		if item.VoteAverage != best.VoteAverage {
+			if item.VoteAverage > best.VoteAverage {
+				best = item
+			}
+			continue
+		}
+		if item.Width > best.Width {
+			best = item
+		}
+	}
+	if !hasBest {
+		return ""
+	}
+	return strings.TrimSpace(best.FullURL)
+}
+
+// selectPreferredTMDBThumbURL 优先选取带语言横版图（zh → en，用于 Emby/Kodi landscape.jpg），无带语言横版图时回退默认 BackdropPath。
+func selectPreferredTMDBThumbURL(backdrops []TMDBImageAsset, fallbackBackdrop string) string {
+	var (
+		best    TMDBImageAsset
+		hasBest bool
+	)
+	for _, item := range backdrops {
+		if strings.TrimSpace(item.FullURL) == "" {
+			continue
+		}
+		rank := tmdbImageLangRank(item.Language)
+		if rank > 1 {
+			continue
+		}
+		if !hasBest {
+			best = item
+			hasBest = true
+			continue
+		}
+		bestRank := tmdbImageLangRank(best.Language)
+		if rank != bestRank {
+			if rank < bestRank {
+				best = item
+			}
+			continue
+		}
+		if item.VoteAverage != best.VoteAverage {
+			if item.VoteAverage > best.VoteAverage {
+				best = item
+			}
+			continue
+		}
+		if item.Width > best.Width {
+			best = item
+		}
+	}
+	if hasBest {
+		return strings.TrimSpace(best.FullURL)
+	}
+	if fb := strings.TrimSpace(fallbackBackdrop); fb != "" {
+		return fb
+	}
+	for _, item := range backdrops {
+		if u := strings.TrimSpace(item.FullURL); u != "" {
+			return u
+		}
+	}
+	return ""
 }

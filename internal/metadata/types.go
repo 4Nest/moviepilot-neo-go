@@ -31,6 +31,7 @@ var (
 
 // EpisodeAirInfo 表示单集播出日历元数据（供订阅追更与日历视图共用）。
 type EpisodeAirInfo struct {
+	TMDBID        int     `json:"tmdb_id,omitempty"`
 	Season        int     `json:"season"`
 	Episode       int     `json:"episode"`
 	AbsoluteIndex int     `json:"absolute_index,omitempty"`

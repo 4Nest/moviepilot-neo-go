@@ -96,6 +96,14 @@ func (a *Aggregator) HasTMDB() bool {
 	return a != nil && a.tmdb != nil && a.tmdb.IsConfigured()
 }
 
+// TMDB 返回聚合器内部绑定的 TMDB 客户端实例（只读引用，供本地刮削器复用缓存与详情接口）。
+func (a *Aggregator) TMDB() *TMDBClient {
+	if a == nil {
+		return nil
+	}
+	return a.tmdb
+}
+
 func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -807,6 +815,9 @@ func mergeEpisodeCalendars(calendars map[string][]EpisodeAirInfo, priority []str
 			if !exists {
 				byKey[key] = ep
 				continue
+			}
+			if cur.TMDBID == 0 && ep.TMDBID > 0 {
+				cur.TMDBID = ep.TMDBID
 			}
 			if cur.AirDate == "" && ep.AirDate != "" {
 				cur.AirDate = ep.AirDate
