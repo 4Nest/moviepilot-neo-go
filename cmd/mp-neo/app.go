@@ -3507,7 +3507,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 	unsubs := []func(){
 		bus.Subscribe(domain.EventSubscribeAdded, func(ctx context.Context, ev domain.Event) {
 			sub := extractSubscribePayload(ev.Payload)
-			if sub == nil {
+			if sub == nil || sub.SkipNotify {
 				return
 			}
 			titleYear := formatSubTitle(sub)

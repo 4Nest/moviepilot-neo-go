@@ -508,7 +508,7 @@ func (c *HostClient) UserHasSubscribe(ctx context.Context, req SubscribeExistsRe
 	return out.Exists, nil
 }
 
-// AddSubscribe 请求宿主提交正式订阅（带 skip_intercept 避免二次拦截）。
+// AddSubscribe 请求宿主提交正式订阅（带 skip_intercept 避免二次拦截，带 skip_notify 可跳过核心 subscribeAdded 默认通知）。
 func (c *HostClient) AddSubscribe(ctx context.Context, req AddSubscribeRequest) (*AddSubscribeResponse, error) {
 	var out AddSubscribeResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/add", req, &out); err != nil {

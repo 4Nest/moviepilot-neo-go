@@ -337,7 +337,7 @@ type SubscribeExistsRequest struct {
 	EpisodeGroup string `json:"episode_group,omitempty"`
 }
 
-// AddSubscribeRequest 请求宿主正式提交订阅（带 skip_intercept 防止递归审批）。
+// AddSubscribeRequest 请求宿主正式提交订阅（带 skip_intercept 防止递归审批，带 skip_notify 可跳过核心 subscribeAdded 默认通知）。
 type AddSubscribeRequest struct {
 	Title               string   `json:"title"`
 	Year                string   `json:"year,omitempty"`
@@ -383,6 +383,7 @@ type AddSubscribeRequest struct {
 	ExistOK             bool     `json:"exist_ok"`
 	OwnerScope          bool     `json:"owner_scope"`
 	SkipIntercept       bool     `json:"skip_intercept"`
+	SkipNotify          bool     `json:"skip_notify,omitempty"`
 }
 
 // SetSubscribeStateRequest 批量暂停或恢复指定订阅 ID。

@@ -845,6 +845,15 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 	normalizeSubscribeExternalIDAliases(raw, present)
 
 	var manualTotalEp *bool
+	var skipNotify bool
+	if rawSN, hasSN := raw["skip_notify"]; hasSN {
+		b, ok := coerceFlexBool(rawSN)
+		if !ok {
+			return chain.SubscribeRecord{}, nil, errors.New("skip_notify 参数无效")
+		}
+		skipNotify = b
+		delete(raw, "skip_notify")
+	}
 	if rawYear, hasYear := raw["year"]; hasYear && rawYear != nil {
 		switch yv := rawYear.(type) {
 		case float64:
@@ -970,6 +979,7 @@ func decodeSubscribeRecordWithMask(r *http.Request) (chain.SubscribeRecord, map[
 		}
 		rec.Note["manual_total_episode"] = *manualTotalEp
 	}
+	rec.SkipNotify = skipNotify
 	return rec, present, nil
 }
 
