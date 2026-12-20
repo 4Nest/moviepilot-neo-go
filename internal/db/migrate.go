@@ -726,6 +726,19 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS idx_offline_task_track_slug_state ON offline_task_track (storage_slug, transfer_state)`)
 
+	// 增量维护 downloadhistory.subscribe_id 与 version_rule_id 列（兼容最老存量库，SQLite & PostgreSQL 通用）
+	for _, ddl := range []string{
+		`ALTER TABLE downloadhistory ADD COLUMN subscribe_id INTEGER`,
+		`ALTER TABLE downloadhistory ADD COLUMN version_rule_id VARCHAR`,
+	} {
+		if _, err := d.Exec(ctx, ddl); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+				return fmt.Errorf("扩展 downloadhistory 订阅关联列失败: %w", err)
+			}
+		}
+	}
+
 	// Issue #141 根治迁移：
 	// 1. SQLite 存量老表安全升级为 AUTOINCREMENT，并在清理孤儿前对齐 sqlite_sequence 高水位（防止清空后新 ID 从 1 复用撞车）；
 	// 2. 双引擎幂等清理已悬空的 strm_record.transfer_id 孤儿引用（指向不存在的 transferhistory 行）。

@@ -21,6 +21,7 @@ type SearchChainParams struct {
 	SiteIDs            []int64
 	FilterProfileName  string
 	FilterProfileNames []string
+	FilterScene        string
 	MediaCategory      string
 	DisableFilter      bool
 	PreserveOrder      bool
@@ -119,6 +120,7 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		MaxConcurrency:     params.MaxConcurrency,
 		FilterProfileName:  params.FilterProfileName,
 		FilterProfileNames: params.FilterProfileNames,
+		FilterScene:        params.FilterScene,
 		DisableFilter:      params.DisableFilter,
 		PreserveOrder:      params.PreserveOrder,
 		BypassCache:        params.BypassCache,

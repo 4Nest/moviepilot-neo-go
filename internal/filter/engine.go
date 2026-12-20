@@ -518,11 +518,11 @@ func ValidateRankedCandidates(candidates []RankedCandidate) error {
 // 热路径无锁读取预编译不可变快照，零 map/slice 深拷贝。
 func (e *Engine) EvaluateForMedia(_ context.Context, profileName string, mediaCtx domain.FilterMediaContext, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo) (*domain.FilterDecision, error) {
 	snap := e.loadSnapshot()
-	preFilters, primary, err := snap.resolveProfilesForMedia(profileName, mediaCtx)
+	preFilters, primaries, err := snap.resolveProfilesForMedia(profileName, mediaCtx)
 	if err != nil {
 		return nil, err
 	}
-	dec, cfgErr := evaluateCompiledChainWithErr(preFilters, primary, parsed, torrent, snap.customRules)
+	dec, cfgErr := evaluateCompiledProfileChainWithErr(preFilters, primaries, parsed, torrent, snap.customRules)
 	if cfgErr != nil {
 		return &dec, cfgErr
 	}
