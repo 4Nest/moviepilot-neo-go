@@ -953,10 +953,14 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(firstPayload.best_version_full).toBe(false)
     expect(firstPayload.replace_old_on_upgrade).toBe(true)
 
-    // 切换至「仅整季合集包」并再次保存，应展示整季合集包说明并提交 best_version_full: true
+    // 切换至「仅整季合集包」并再次保存，应展示连载期禁单集洗版 + 完结后整季合集包说明并提交 best_version_full: true
     fireEvent.click(screen.getByRole('radio', { name: '仅整季合集包' }))
     expect(screen.getByRole('radio', { name: '仅整季合集包' })).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByText('缺集补齐后跳过单集，仅接受全季合集包统一洗版')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        '连载期间只补缺集，不对已入库集做单集洗版；完结后仅接受整季合集包统一洗版（开启洗版自动替旧时入库后清理旧单集）',
+      ),
+    ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
     await waitFor(() => {
       expect(putSpy).toHaveBeenCalledTimes(2)
