@@ -371,6 +371,161 @@ func sanitizeAllowedCleanupRoots(roots []string) []string {
 	return out
 }
 
+// defaultProtectedLibraryTypeDirs 与 PR #185（internal/strm/writer.go、routes_transfer_download.go）保持一致，
+// 定义媒体库/STRM 根下严禁在空目录回收时被连带删除的共享一级类型目录名。
+var defaultProtectedLibraryTypeDirs = []string{
+	"电影",
+	"电视剧",
+	"动漫",
+	"纪录片",
+	"综艺",
+	"儿童",
+	"其他",
+	"Movies",
+	"Movie",
+	"TV",
+	"Shows",
+	"Series",
+	"Anime",
+	"Documentaries",
+	"Variety",
+}
+
+// defaultProtectedLibraryPartitions 对齐标准子库分区目录，确保洗版/重整删空最后一部影片时绝不连带删掉共享分类目录。
+var defaultProtectedLibraryPartitions = []string{
+	"电影/华语电影",
+	"电影/外语电影",
+	"电影/动画电影",
+	"电影/4K原盘",
+	"电视剧/国产剧",
+	"电视剧/欧美剧",
+	"电视剧/日韩剧",
+	"电视剧/动漫番剧",
+	"电视剧/国漫",
+	"电视剧/日番",
+	"电视剧/纪录片",
+	"电视剧/综艺",
+	"电视剧/儿童",
+	"电视剧/未分类",
+	"纪录片",
+	"综艺",
+	"儿童",
+	"其他",
+}
+
+func isSeasonDirSegment(seg string) bool {
+	low := strings.ToLower(strings.TrimSpace(seg))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "season ") || strings.HasPrefix(low, "season_") ||
+		(strings.HasPrefix(low, "season") && len(low) > len("season") && low[len("season")] >= '0' && low[len("season")] <= '9') ||
+		low == "specials" || low == "sps"
+}
+
+// collectEffectiveLocalCleanupRoots 汇总默认本地库根、投影根与非云盘自定义 DestRoot 作为受控本地清理根集合。
+func collectEffectiveLocalCleanupRoots(defaultLocalRoot, projLocalRoot, destStorage, destRoot string) []string {
+	candidates := []string{defaultLocalRoot, projLocalRoot}
+	if !isCloudStorageName(destStorage) && strings.TrimSpace(destRoot) != "" {
+		candidates = append(candidates, destRoot)
+	}
+	return sanitizeAllowedCleanupRoots(candidates)
+}
+
+// expandProtectedLibraryCleanupRoots 在基础媒体库/STRM 根目录之上，补充受保护的一级类型目录、
+// 标准二级分类目录与来自媒体元数据/路径结构的自定义二级分类目录边界，防止洗版替旧或空目录回收误删共享分类目录。
+func expandProtectedLibraryCleanupRoots(baseRoots []string, targetPaths []string, extraCategories []string) []string {
+	cleanBase := sanitizeAllowedCleanupRoots(baseRoots)
+	if len(cleanBase) == 0 {
+		return nil
+	}
+	typeSet := make(map[string]struct{}, len(defaultProtectedLibraryTypeDirs))
+	for _, td := range defaultProtectedLibraryTypeDirs {
+		typeSet[strings.ToLower(td)] = struct{}{}
+	}
+	catSet := make(map[string]struct{}, len(defaultProtectedLibraryPartitions)+len(extraCategories))
+	var singleLevelCats []string
+	addCat := func(raw string) {
+		n := strings.TrimSpace(raw)
+		if n == "" || strings.ContainsAny(n, `/\`) || n == "." || n == ".." {
+			return
+		}
+		low := strings.ToLower(n)
+		if _, dup := catSet[low]; dup {
+			return
+		}
+		catSet[low] = struct{}{}
+		singleLevelCats = append(singleLevelCats, n)
+	}
+	for _, part := range defaultProtectedLibraryPartitions {
+		segs := strings.Split(strings.Trim(filepath.ToSlash(part), "/"), "/")
+		if len(segs) == 2 {
+			addCat(segs[1])
+		}
+	}
+	for _, cat := range extraCategories {
+		addCat(cat)
+	}
+
+	expanded := make([]string, 0, len(cleanBase)*(1+len(defaultProtectedLibraryTypeDirs)+len(defaultProtectedLibraryPartitions)))
+	expanded = append(expanded, cleanBase...)
+	for _, root := range cleanBase {
+		for _, td := range defaultProtectedLibraryTypeDirs {
+			typeDir := filepath.Join(root, td)
+			expanded = append(expanded, typeDir)
+			for _, cat := range singleLevelCats {
+				expanded = append(expanded, filepath.Join(typeDir, cat))
+			}
+		}
+		for _, part := range defaultProtectedLibraryPartitions {
+			expanded = append(expanded, filepath.Join(root, filepath.FromSlash(part)))
+		}
+		for _, cat := range singleLevelCats {
+			expanded = append(expanded, filepath.Join(root, cat))
+		}
+	}
+
+	// 结合实际目标路径层级补充未登记在默认分类中的自定义二级分类目录（对齐 routes_transfer_download.go）：
+	// - <root>/<类型>/<自定义分类>/<电影目录>/movie.mkv（dir 共 3 层且第 2 层非 Season）
+	// - <root>/<类型>/<自定义分类>/<剧集目录>/<Season 1>/ep.mkv（dir 共 4 层以上）
+	// 严格排除 <root>/<类型>/<剧集目录>/<Season 1>（避免把剧集目录本身误当成二级分类目录保护）。
+	for _, tp := range targetPaths {
+		trimmed := strings.TrimSpace(tp)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			continue
+		}
+		cleanTarget := filepath.Clean(trimmed)
+		if !filepath.IsAbs(cleanTarget) {
+			continue
+		}
+		targetDir := filepath.Dir(cleanTarget)
+		bestRoot := ""
+		for _, root := range cleanBase {
+			if domain.PathSameOrUnder(targetDir, root) && len(root) > len(bestRoot) {
+				bestRoot = root
+			}
+		}
+		if bestRoot == "" {
+			continue
+		}
+		rel, rerr := filepath.Rel(bestRoot, targetDir)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		segs := strings.Split(filepath.ToSlash(rel), "/")
+		if len(segs) >= 3 {
+			if _, okType := typeSet[strings.ToLower(segs[0])]; okType && !isSeasonDirSegment(segs[1]) {
+				if !isSeasonDirSegment(segs[2]) || len(segs) >= 4 {
+					expanded = append(expanded, filepath.Join(bestRoot, segs[0]))
+					expanded = append(expanded, filepath.Join(bestRoot, segs[0], segs[1]))
+				}
+			}
+		}
+	}
+
+	return sanitizeAllowedCleanupRoots(expanded)
+}
+
 // matchesAnyCleanupRoot 判断目标路径（含符号链接解析变体）是否等于任一根目录。
 func matchesAnyCleanupRoot(target string, roots []string) bool {
 	targetVariants := domain.NormalizePathVariants(target)

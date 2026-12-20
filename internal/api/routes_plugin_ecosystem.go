@@ -155,9 +155,13 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 	restPath := strings.TrimLeft(r.PathValue("rest"), "/")
 	traceID := logging.TraceIDFromContext(r.Context())
 
-	// 1. 若携带短时签名 ?sig=，直接验签放行（用于 <img> 与浏览器直下）
+	// 1. 若携带短时签名 ?sig=，仅允许只读 GET/HEAD 验签放行（用于 <img>、iframe 资产与浏览器直下），禁止重放为写方法
 	if sig := strings.TrimSpace(r.URL.Query().Get("sig")); sig != "" {
-		actor, ok := s.deps.PluginManager.VerifyProxySignature(pluginID, restPath, sig)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeDetailError(w, http.StatusForbidden, "插件代理短时签名仅允许 GET/HEAD 只读请求，禁止用于写操作")
+			return
+		}
+		actor, ok := s.deps.PluginManager.VerifyProxySignature(r.Method, pluginID, restPath, sig)
 		if !ok {
 			writeDetailError(w, http.StatusUnauthorized, "无效或已过期的插件代理签名")
 			return

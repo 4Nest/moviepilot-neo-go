@@ -1967,7 +1967,8 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			// BDMV 原盘整目录覆盖前安全清理旧目标目录，防止新旧版本的 m2ts/mpls 混杂导致播放异常
 			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
 				if dstSt, serr := os.Stat(destPath); serr == nil && dstSt.IsDir() {
-					if isSafeToCleanBlurayDest(destPath, proj.LocalRoot) {
+					localRoots := collectEffectiveLocalCleanupRoots(c.deps.Projector.LocalRoot, proj.LocalRoot, task.DestStorage, task.DestRoot)
+					if isSafeToCleanBlurayDestUnderRoots(destPath, localRoots) {
 						if rerr := os.RemoveAll(destPath); rerr != nil {
 							return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理旧 BDMV 目录失败: %w", rerr), startedAt)
 						}
@@ -3618,6 +3619,12 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 	seenLocal := make(map[string]bool, len(task.ReplaceOldTargets))
 	newIsCloud := isCloudStorageName(task.DestStorage) || normNewCloud != ""
 	newStorage := normalizeCloudStorageName(storageSlug)
+	var extraCategories []string
+	if task.Media != nil && strings.TrimSpace(task.Media.Category) != "" {
+		extraCategories = append(extraCategories, strings.TrimSpace(task.Media.Category))
+	}
+	strmBaseRoots := sanitizeAllowedCleanupRoots([]string{c.deps.Projector.StrmRoot, proj.StrmRoot})
+	localBaseRoots := collectEffectiveLocalCleanupRoots(c.deps.Projector.LocalRoot, proj.LocalRoot, task.DestStorage, task.DestRoot)
 
 	for _, old := range task.ReplaceOldTargets {
 		oldIsCloud := isCloudStorageName(old.DestStorage) || strings.TrimSpace(old.CloudPath) != ""
@@ -3684,13 +3691,14 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 				if c.deps.OnBeforeSelfDelete != nil {
 					c.deps.OnBeforeSelfDelete(cleanOldStrm)
 				}
+				protectedStrmRoots := expandProtectedLibraryCleanupRoots(strmBaseRoots, []string{cleanOldStrm, newStrmPath}, extraCategories)
 				if deleter, ok := c.deps.StrmWriter.(StrmDeleter); ok {
 					strmErr = deleter.SafeDeleteStrm(ctx, cleanOldStrm)
 				} else if strings.HasSuffix(strings.ToLower(cleanOldStrm), ".strm") {
 					if err := os.Remove(cleanOldStrm); err != nil && !os.IsNotExist(err) {
 						strmErr = err
 					} else {
-						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
+						cleanupEmptyLocalParentsWithRoots(filepath.Dir(cleanOldStrm), protectedStrmRoots)
 						if c.deps.StrmStore != nil {
 							_ = c.deps.StrmStore.DeleteStrmByPath(ctx, cleanOldStrm)
 						}
@@ -3734,10 +3742,8 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 							"old_strm_path", cleanOldStrm,
 							"new_cloud_path", normNewCloud)
 					}
-					if strmRoots := sanitizeAllowedCleanupRoots([]string{proj.StrmRoot}); len(strmRoots) > 0 {
-						CleanupOrphanLibraryParents(filepath.Dir(cleanOldStrm), strmRoots)
-					} else {
-						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
+					if len(protectedStrmRoots) > 0 {
+						CleanupOrphanLibraryParents(filepath.Dir(cleanOldStrm), protectedStrmRoots)
 					}
 					if c.deps.Refresher != nil {
 						if c.deps.OnBeforeSelfDelete != nil {
@@ -3774,7 +3780,8 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 			if fi, stErr := os.Lstat(oldDest); stErr == nil && fi.IsDir() {
 				wasDir = true
 			}
-			if err := safeRemoveReplacedLocalTarget(oldDest, proj.LocalRoot); err != nil {
+			protectedLocalRoots := expandProtectedLibraryCleanupRoots(localBaseRoots, []string{oldDest, newDestPath}, extraCategories)
+			if err := safeRemoveReplacedLocalTarget(oldDest, localBaseRoots, protectedLocalRoots); err != nil {
 				if c.deps.Logger != nil {
 					c.deps.Logger.WarnContext(ctx, fmt.Sprintf("%s清理旧本地目标失败", actionPrefix),
 						"sub_id", task.SubscribeID,
@@ -3810,14 +3817,8 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 							"new_dest", newDestPath)
 					}
 				}
-				localCleanupRoots := []string{proj.LocalRoot}
-				if !isCloudStorageName(task.DestStorage) && strings.TrimSpace(task.DestRoot) != "" {
-					localCleanupRoots = append(localCleanupRoots, task.DestRoot)
-				}
-				if cleanLibRoots := sanitizeAllowedCleanupRoots(localCleanupRoots); len(cleanLibRoots) > 0 {
-					CleanupOrphanLibraryParents(filepath.Dir(oldDest), cleanLibRoots)
-				} else {
-					cleanupEmptyLocalParents(filepath.Dir(oldDest), proj.LocalRoot)
+				if len(protectedLocalRoots) > 0 {
+					CleanupOrphanLibraryParents(filepath.Dir(oldDest), protectedLocalRoots)
 				}
 				if c.deps.Refresher != nil {
 					if dr, ok := c.deps.Refresher.(interface {
@@ -4642,8 +4643,27 @@ func (c *TransferChain) cleanupMovedLocalSource(
 	}
 }
 
-func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {
-	clean := filepath.Clean(strings.TrimSpace(oldDest))
+func isParentContainedInAnyRoot(dir string, allowedRoots []string) bool {
+	if len(allowedRoots) == 0 {
+		return false
+	}
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if !filepath.IsAbs(cleanDir) || cleanDir == "/" || cleanDir == "." || domain.HasDotDotSegment(cleanDir) {
+		return false
+	}
+	if matchesAnyCleanupRoot(cleanDir, allowedRoots) {
+		return true
+	}
+	_, ok := isStrictlyUnderAnyCleanupRoot(cleanDir, allowedRoots)
+	return ok
+}
+
+func safeRemoveReplacedLocalTarget(oldDest string, allowedRoots []string, protectedParents []string) error {
+	trimmed := strings.TrimSpace(oldDest)
+	if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+		return fmt.Errorf("拒绝清理非法路径: %s", oldDest)
+	}
+	clean := filepath.Clean(trimmed)
 	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
 		return fmt.Errorf("拒绝清理非法路径: %s", oldDest)
 	}
@@ -4651,7 +4671,8 @@ func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {
 	if len(parts) < 2 {
 		return fmt.Errorf("拒绝清理顶层目录: %s", clean)
 	}
-	if strings.TrimSpace(localRoot) != "" && sameLocalPathString(clean, localRoot) {
+	roots := sanitizeAllowedCleanupRoots(allowedRoots)
+	if len(roots) > 0 && matchesAnyCleanupRoot(clean, roots) {
 		return fmt.Errorf("拒绝清理媒体库根目录本身: %s", clean)
 	}
 	fi, err := os.Lstat(clean)
@@ -4661,53 +4682,74 @@ func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {
 		}
 		return err
 	}
+	stopRoots := sanitizeAllowedCleanupRoots(append(append([]string(nil), roots...), protectedParents...))
+	if fi.Mode()&os.ModeSymlink != 0 {
+		// 软链接整理产物允许移除链接本身（绝不跟随删源文件），但要求其父目录严格受控于合法媒体库根内
+		if len(roots) > 0 && !isParentContainedInAnyRoot(filepath.Dir(clean), roots) {
+			return fmt.Errorf("拒绝清理受控媒体库根目录之外的旧目标: %s", clean)
+		}
+		if err := os.Remove(clean); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		cleanupEmptyLocalParentsWithRoots(filepath.Dir(clean), stopRoots)
+		return nil
+	}
 	if fi.IsDir() {
-		if !IsLocalBlurayDir(clean) || !isSafeToCleanBlurayDest(clean, localRoot) {
+		if !IsLocalBlurayDir(clean) || !isSafeToCleanBlurayDestUnderRoots(clean, roots) {
 			return fmt.Errorf("拒绝递归删除非受控旧目录: %s", clean)
 		}
 		if err := os.RemoveAll(clean); err != nil {
 			return err
 		}
-		cleanupEmptyLocalParents(filepath.Dir(clean), localRoot)
+		cleanupEmptyLocalParentsWithRoots(filepath.Dir(clean), stopRoots)
 		return nil
+	}
+	if len(roots) > 0 {
+		if _, ok := isStrictlyUnderAnyCleanupRoot(clean, roots); !ok {
+			return fmt.Errorf("拒绝清理受控媒体库根目录之外的旧目标: %s", clean)
+		}
 	}
 	if err := os.Remove(clean); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	cleanupEmptyLocalParents(filepath.Dir(clean), localRoot)
+	cleanupEmptyLocalParentsWithRoots(filepath.Dir(clean), stopRoots)
 	return nil
 }
 
-func cleanupEmptyLocalParents(dir, stopRoot string) {
-	cur := filepath.Clean(strings.TrimSpace(dir))
-	root := ""
-	if strings.TrimSpace(stopRoot) != "" {
-		root = filepath.Clean(strings.TrimSpace(stopRoot))
+// cleanupEmptyLocalParentsWithRoots 仅在受控根目录与受保护类型/分类边界目录的真子目录内向上回收空目录，
+// 绝不越界删除自定义 DestRoot、媒体库根或共享分类边界目录。
+func cleanupEmptyLocalParentsWithRoots(dir string, stopRoots []string) {
+	cleanRoots := sanitizeAllowedCleanupRoots(stopRoots)
+	if len(cleanRoots) == 0 {
+		return
 	}
+	cur := filepath.Clean(strings.TrimSpace(dir))
 	for i := 0; i < 6; i++ {
-		if cur == "" || cur == "/" || cur == "." {
+		validCur, ok := isStrictlyUnderAnyCleanupRoot(cur, cleanRoots)
+		if !ok {
 			return
 		}
-		if root != "" && sameLocalPathString(cur, root) {
+		fi, lerr := os.Lstat(validCur)
+		if lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 			return
 		}
-		parts := strings.Split(strings.Trim(filepath.ToSlash(cur), "/"), "/")
-		if len(parts) < 2 {
-			return
-		}
-		entries, err := os.ReadDir(cur)
+		entries, err := os.ReadDir(validCur)
 		if err != nil || len(entries) > 0 {
 			return
 		}
-		if err := os.Remove(cur); err != nil {
+		if err := os.Remove(validCur); err != nil {
 			return
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		parent := filepath.Dir(validCur)
+		if parent == validCur {
 			return
 		}
 		cur = parent
 	}
+}
+
+func cleanupEmptyLocalParents(dir, stopRoot string) {
+	cleanupEmptyLocalParentsWithRoots(dir, sanitizeAllowedCleanupRoots([]string{stopRoot}))
 }
 
 func isLocalSubtitleExt(ext string) bool {
@@ -4928,8 +4970,12 @@ func sameLocalPath(a, b string) bool {
 	return false
 }
 
-func isSafeToCleanBlurayDest(destPath, localRoot string) bool {
-	absDest, err := filepath.Abs(strings.TrimSpace(destPath))
+func isSafeToCleanBlurayDestUnderRoots(destPath string, allowedRoots []string) bool {
+	trimmed := strings.TrimSpace(destPath)
+	if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+		return false
+	}
+	absDest, err := filepath.Abs(trimmed)
 	if err != nil || absDest == "/" || absDest == "." {
 		return false
 	}
@@ -4937,18 +4983,16 @@ func isSafeToCleanBlurayDest(destPath, localRoot string) bool {
 	if len(parts) < 2 {
 		return false
 	}
-	if strings.TrimSpace(localRoot) != "" {
-		if absRoot, rerr := filepath.Abs(strings.TrimSpace(localRoot)); rerr == nil {
-			if absDest == absRoot {
-				return false
-			}
-			rel, relErr := filepath.Rel(absRoot, absDest)
-			if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") {
-				return false
-			}
-		}
+	cleanRoots := sanitizeAllowedCleanupRoots(allowedRoots)
+	if len(cleanRoots) > 0 {
+		_, ok := isStrictlyUnderAnyCleanupRoot(absDest, cleanRoots)
+		return ok
 	}
-	return true
+	return !domain.IsBlockedSensitivePath(absDest, domain.PathGuardOptions{})
+}
+
+func isSafeToCleanBlurayDest(destPath, localRoot string) bool {
+	return isSafeToCleanBlurayDestUnderRoots(destPath, sanitizeAllowedCleanupRoots([]string{localRoot}))
 }
 
 func calcLocalPathSize(p string) int64 {

@@ -47,10 +47,20 @@ type ProxySignResult struct {
 type proxySignClaims struct {
 	PluginID string `json:"p"`
 	Path     string `json:"path"`
+	Method   string `json:"m"`
 	Actor    string `json:"a"`
 	Role     string `json:"r"`
 	Super    bool   `json:"s,omitempty"`
 	Exp      int64  `json:"exp"`
+}
+
+func normalizeProxySignMethod(method string) string {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == http.MethodHead {
+		// HEAD 与 GET 同属只读安全方法，兼容浏览器/下载器探测只读签名资源
+		return http.MethodGet
+	}
+	return m
 }
 
 type assetSignClaims struct {
@@ -140,9 +150,11 @@ func (m *Manager) SignProxyURL(pluginID, restPath string, actor ProxyActor, ttl 
 		}
 	}
 	exp := time.Now().Add(ttl).Unix()
+	signedMethod := http.MethodGet
 	claims := proxySignClaims{
 		PluginID: manifest.ID,
 		Path:     normPath,
+		Method:   signedMethod,
 		Actor:    actor.Username,
 		Role:     role,
 		Super:    actor.IsSuperuser,
@@ -153,7 +165,7 @@ func (m *Manager) SignProxyURL(pluginID, restPath string, actor ProxyActor, ttl 
 		return ProxySignResult{}, err
 	}
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadRaw)
-	mac := computeProxyHMAC(m.proxySignKey, payloadB64)
+	mac := computeProxyHMAC(m.proxySignKey, signedMethod+":"+payloadB64)
 	sig := payloadB64 + "." + mac
 
 	relTrimmed := strings.TrimPrefix(normPath, "/")
@@ -165,17 +177,21 @@ func (m *Manager) SignProxyURL(pluginID, restPath string, actor ProxyActor, ttl 
 	}, nil
 }
 
-// VerifyProxySignature 校验 ?sig= 短时令牌是否合法、未过期且精确匹配 pluginID 与 restPath。
-func (m *Manager) VerifyProxySignature(pluginID, restPath, sig string) (ProxyActor, bool) {
+// VerifyProxySignature 校验 ?sig= 短时令牌是否合法、未过期且精确匹配 HTTP Method、pluginID 与 restPath。
+func (m *Manager) VerifyProxySignature(method, pluginID, restPath, sig string) (ProxyActor, bool) {
 	sig = strings.TrimSpace(sig)
 	if sig == "" {
+		return ProxyActor{}, false
+	}
+	reqMethod := normalizeProxySignMethod(method)
+	if reqMethod != http.MethodGet {
 		return ProxyActor{}, false
 	}
 	parts := strings.Split(sig, ".")
 	if len(parts) != 2 {
 		return ProxyActor{}, false
 	}
-	expectedMAC := computeProxyHMAC(m.proxySignKey, parts[0])
+	expectedMAC := computeProxyHMAC(m.proxySignKey, reqMethod+":"+parts[0])
 	if !hmac.Equal([]byte(expectedMAC), []byte(parts[1])) {
 		return ProxyActor{}, false
 	}
@@ -188,6 +204,9 @@ func (m *Manager) VerifyProxySignature(pluginID, restPath, sig string) (ProxyAct
 		return ProxyActor{}, false
 	}
 	if time.Now().Unix() > claims.Exp {
+		return ProxyActor{}, false
+	}
+	if normalizeProxySignMethod(claims.Method) != reqMethod {
 		return ProxyActor{}, false
 	}
 	mp := m.findPlugin(pluginID)

@@ -212,19 +212,15 @@ func (s *Server) NotifyToolsListChanged() {
 	const frame = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
 
 	s.notifyMu.RLock()
-	subs := make([]chan string, 0, len(s.notifySubs))
 	for ch := range s.notifySubs {
-		subs = append(subs, ch)
-	}
-	hooks := append([]func(string){}, s.notifyHooks...)
-	s.notifyMu.RUnlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- frame:
 		default:
 		}
 	}
+	hooks := append([]func(string){}, s.notifyHooks...)
+	s.notifyMu.RUnlock()
+
 	for _, fn := range hooks {
 		fn(frame)
 	}
