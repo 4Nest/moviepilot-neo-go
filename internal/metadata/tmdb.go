@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1517,31 +1519,40 @@ func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string
 		}
 	}
 	fetch := func(callCtx context.Context) ([]EpisodeAirInfo, error) {
+		type epGroupEpisode struct {
+			ID            int     `json:"id"`
+			Order         int     `json:"order"`
+			SeasonNumber  int     `json:"season_number"`
+			EpisodeNumber int     `json:"episode_number"`
+			Name          string  `json:"name"`
+			Overview      string  `json:"overview"`
+			AirDate       string  `json:"air_date"`
+			Runtime       int     `json:"runtime"`
+			StillPath     string  `json:"still_path"`
+			VoteAverage   float64 `json:"vote_average"`
+		}
+		type epGroupBucket struct {
+			Order    int              `json:"order"`
+			Name     string           `json:"name"`
+			Episodes []epGroupEpisode `json:"episodes"`
+		}
 		var raw struct {
-			Groups []struct {
-				Order    int    `json:"order"`
-				Name     string `json:"name"`
-				Episodes []struct {
-					ID            int     `json:"id"`
-					Order         int     `json:"order"`
-					SeasonNumber  int     `json:"season_number"`
-					EpisodeNumber int     `json:"episode_number"`
-					Name          string  `json:"name"`
-					Overview      string  `json:"overview"`
-					AirDate       string  `json:"air_date"`
-					Runtime       int     `json:"runtime"`
-					StillPath     string  `json:"still_path"`
-					VoteAverage   float64 `json:"vote_average"`
-				} `json:"episodes"`
-			} `json:"groups"`
+			Groups []epGroupBucket `json:"groups"`
 		}
 		path := fmt.Sprintf("/tv/episode_group/%s", url.PathEscape(trimmedID))
 		if err := c.getJSON(callCtx, path, map[string]string{"language": lang}, &raw); err != nil {
 			return nil, err
 		}
+		// 严格按 TMDB episode_group 的 group.order 与 episode.order 稳定排序后再编号，避免响应乱序导致集号错位
+		slices.SortStableFunc(raw.Groups, func(a, b epGroupBucket) int {
+			return cmp.Compare(a.Order, b.Order)
+		})
 		var out []EpisodeAirInfo
 		absIdx := 0
 		for _, grp := range raw.Groups {
+			slices.SortStableFunc(grp.Episodes, func(a, b epGroupEpisode) int {
+				return cmp.Compare(a.Order, b.Order)
+			})
 			for epIdx, ep := range grp.Episodes {
 				absIdx++
 				out = append(out, EpisodeAirInfo{

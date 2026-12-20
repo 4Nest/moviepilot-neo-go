@@ -67,6 +67,33 @@ func DefaultScrapingSwitches() ScrapingSwitches {
 	}
 }
 
+// normalizeScrapingSwitches 仅对空字段补齐默认 missingOnly，严禁覆盖调用方已显式指定的单项策略。
+func normalizeScrapingSwitches(sw ScrapingSwitches) ScrapingSwitches {
+	if sw == (ScrapingSwitches{}) {
+		return DefaultScrapingSwitches()
+	}
+	fill := func(p ScrapingPolicy) ScrapingPolicy {
+		if strings.TrimSpace(string(p)) == "" {
+			return ScrapingPolicyMissingOnly
+		}
+		return ParseScrapingPolicy(p)
+	}
+	return ScrapingSwitches{
+		MovieNFO:      fill(sw.MovieNFO),
+		MoviePoster:   fill(sw.MoviePoster),
+		MovieBackdrop: fill(sw.MovieBackdrop),
+		MovieLogo:     fill(sw.MovieLogo),
+		MovieThumb:    fill(sw.MovieThumb),
+		TVNFO:         fill(sw.TVNFO),
+		TVPoster:      fill(sw.TVPoster),
+		TVBackdrop:    fill(sw.TVBackdrop),
+		TVLogo:        fill(sw.TVLogo),
+		SeasonPoster:  fill(sw.SeasonPoster),
+		EpisodeNFO:    fill(sw.EpisodeNFO),
+		EpisodeThumb:  fill(sw.EpisodeThumb),
+	}
+}
+
 // ParseScrapingPolicy 归一解析刮削三态枚举，兼容 missingOnly/missing_only/skip/never/overwrite/always 及布尔值。
 func ParseScrapingPolicy(raw any) ScrapingPolicy {
 	if raw == nil {
@@ -319,10 +346,7 @@ func (s *LocalScraper) ScrapeLocalMedia(ctx context.Context, req LocalScrapeRequ
 	}
 	mediaCopy := cloneMediaInfo(*req.Media)
 	media := &mediaCopy
-	sw := req.Switches
-	if sw.EpisodeNFO == "" && sw.MovieNFO == "" && sw.TVNFO == "" {
-		sw = DefaultScrapingSwitches()
-	}
+	sw := normalizeScrapingSwitches(req.Switches)
 
 	mtype := domain.NormalizeMediaType(string(media.Type))
 	if mtype == domain.MediaTypeUnknown && req.Parsed != nil {
@@ -999,9 +1023,16 @@ func (s *LocalScraper) downloadImageAtomic(ctx context.Context, imgURL, dstPath 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 15<<20))
+	const maxImageBytes = int64(15 << 20)
+	if resp.ContentLength > maxImageBytes {
+		return fmt.Errorf("图片体积超过 %d MiB 限制", maxImageBytes>>20)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > maxImageBytes {
+		return fmt.Errorf("图片体积超过 %d MiB 限制", maxImageBytes>>20)
 	}
 	if len(data) == 0 {
 		return errors.New("图片内容为空")
@@ -1439,9 +1470,11 @@ func atomicWriteScrapeFile(targetPath string, content []byte, perm os.FileMode) 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	var rb [6]byte
-	_, _ = rand.Read(rb[:])
-	tmpPath := filepath.Join(dir, "."+filepath.Base(targetPath)+".tmp."+hex.EncodeToString(rb[:]))
+	var rb [8]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(dir, ".mp-tmp-"+hex.EncodeToString(rb[:]))
 	if err := os.WriteFile(tmpPath, content, perm); err != nil {
 		return err
 	}
