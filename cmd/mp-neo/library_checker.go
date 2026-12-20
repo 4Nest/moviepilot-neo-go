@@ -140,6 +140,9 @@ func cloneLiveMediaPresence(src mediaserver.MediaPresence) mediaserver.MediaPres
 			cp.SeasonEpisodes[s] = append([]int(nil), eps...)
 		}
 	}
+	if len(src.FailedServers) > 0 {
+		cp.FailedServers = append([]string(nil), src.FailedServers...)
+	}
 	return cp
 }
 
@@ -326,9 +329,11 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	//    若调用方显式要求新鲜核验（如手动重算进度），强制绕过短缓存穿透查询实时媒体服务器。
 	fresh := chain.IsFreshLibraryCheck(ctx)
 	liveQueried := false
+	var failedServers []string
 	localOnly := !fresh && isLocalLibrarySnapshotOnly(ctx) && c.database != nil
 	if !localOnly && c.msMgr != nil {
 		live := c.queryLiveMediaPresenceCached(ctx, sub)
+		failedServers = live.FailedServers
 		if live.QueriedAny {
 			liveQueried = true
 			out.LiveQueried = true
@@ -339,13 +344,23 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 		}
 	}
 
-	// 2. 若未配置实时媒体服务器、全部实时查询不可达或刚同步过全库，查询本地 mediaserveritem 快照（不误漏库里已有资源）
-	if !liveQueried && c.database != nil {
-		if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year); err == nil {
-			if dbPres.MovieExists {
-				out.MovieExists = true
+	// 2. 若未配置实时媒体服务器、全部实时查询不可达或刚同步过全库，查询本地 mediaserveritem 全量快照；
+	//    若多媒体服场景仅部分实例离线，则仅对离线实例范围回退本地快照，既避免误判漏剧重下，也不污染在线实例的删片结果。
+	if c.database != nil {
+		if !liveQueried {
+			if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year); err == nil {
+				if dbPres.MovieExists {
+					out.MovieExists = true
+				}
+				mergeSeasonMapInto(out.SeasonEpisodes, dbPres.SeasonEpisodes)
 			}
-			mergeSeasonMapInto(out.SeasonEpisodes, dbPres.SeasonEpisodes)
+		} else if len(failedServers) > 0 {
+			if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year, failedServers...); err == nil {
+				if dbPres.MovieExists {
+					out.MovieExists = true
+				}
+				mergeSeasonMapInto(out.SeasonEpisodes, dbPres.SeasonEpisodes)
+			}
 		}
 	}
 

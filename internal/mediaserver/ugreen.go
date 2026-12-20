@@ -1359,13 +1359,14 @@ func (c *UgreenClient) getMediaServiceSeriesEpisodes(ctx context.Context, series
 	}
 	q := url.Values{}
 	q.Set("IsMissing", "false")
-	q.Set("Fields", "Path")
+	q.Set("Fields", "Path,MediaSources")
 	var resp struct {
 		Items []struct {
-			ParentIndexNumber *int   `json:"ParentIndexNumber"`
-			IndexNumber       *int   `json:"IndexNumber"`
-			LocationType      string `json:"LocationType"`
-			Path              string `json:"Path"`
+			ParentIndexNumber *int                  `json:"ParentIndexNumber"`
+			IndexNumber       *int                  `json:"IndexNumber"`
+			LocationType      string                `json:"LocationType"`
+			Path              string                `json:"Path"`
+			MediaSources      []mediaSourcePathItem `json:"MediaSources"`
 		} `json:"Items"`
 	}
 	if _, err := c.doMediaServiceJSON(ctx, http.MethodGet, "emby/Shows/"+safeID+"/Episodes", q, nil, &resp); err != nil {
@@ -1379,7 +1380,7 @@ func (c *UgreenClient) getMediaServiceSeriesEpisodes(ctx context.Context, series
 		if ep.IndexNumber == nil || *ep.IndexNumber <= 0 {
 			continue
 		}
-		if isDerivativeVariantEpisodePath(ep.Path) {
+		if isEpisodeOnlyDerivativeVariant(ep.Path, ep.MediaSources) {
 			continue
 		}
 		s := 1

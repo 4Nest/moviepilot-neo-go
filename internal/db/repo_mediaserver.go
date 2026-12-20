@@ -39,6 +39,7 @@ type MediaServerPresenceResult struct {
 }
 
 // QueryMediaServerPresence 从本地 mediaserveritem 表高速检索某作品（电影/剧集季集）的存在快照。
+// 可选传入 servers 按媒体服务器实例名筛选（为空则查询全部服务器快照）。
 func (d *DB) QueryMediaServerPresence(
 	ctx context.Context,
 	mtype domain.MediaType,
@@ -46,6 +47,7 @@ func (d *DB) QueryMediaServerPresence(
 	imdbID string,
 	title string,
 	year string,
+	servers ...string,
 ) (MediaServerPresenceResult, error) {
 	out := MediaServerPresenceResult{SeasonEpisodes: make(map[int][]int)}
 	if d == nil {
@@ -59,9 +61,36 @@ func (d *DB) QueryMediaServerPresence(
 		typeCond = `item_type IN ('电影','Movie','movie')`
 	}
 
+	var (
+		serverCond string
+		serverArgs []any
+	)
+	if len(servers) > 0 {
+		seenSrv := make(map[string]struct{}, len(servers))
+		placeholders := make([]string, 0, len(servers))
+		for _, srv := range servers {
+			name := strings.TrimSpace(srv)
+			if name == "" {
+				continue
+			}
+			if _, dup := seenSrv[name]; dup {
+				continue
+			}
+			seenSrv[name] = struct{}{}
+			placeholders = append(placeholders, "?")
+			serverArgs = append(serverArgs, name)
+		}
+		if len(placeholders) > 0 {
+			serverCond = ` AND server IN (` + strings.Join(placeholders, ",") + `)`
+		}
+	}
+
 	queryRows := func(where string, args ...any) (bool, error) {
-		q := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE ` + typeCond + ` AND ` + where
-		rows, err := d.Query(ctx, q, args...)
+		q := `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE ` + typeCond + serverCond + ` AND ` + where
+		fullArgs := make([]any, 0, len(serverArgs)+len(args))
+		fullArgs = append(fullArgs, serverArgs...)
+		fullArgs = append(fullArgs, args...)
+		rows, err := d.Query(ctx, q, fullArgs...)
 		if err != nil {
 			return false, err
 		}
