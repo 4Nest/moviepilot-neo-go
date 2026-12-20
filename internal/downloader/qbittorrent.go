@@ -1119,13 +1119,13 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 		return &DeleteResult{}, nil
 	}
 
-	var cleanupDirs []string
+	var cleanup cleanupPlan
 	if deleteFiles && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
 		rows, err := q.fetchRawTorrentsUnlocked(ctx, ListFilter{Hashes: clean})
 		if err == nil {
 			for _, r := range rows {
 				contentPath := resolveQBContentPath(r.ContentPath, r.SavePath, r.Name)
-				cleanupDirs = append(cleanupDirs, collectCleanupCandidates(contentPath, r.SavePath, q.cfg.PathMappings)...)
+				cleanup.merge(collectCleanupPlan(contentPath, r.SavePath, q.cfg.PathMappings))
 			}
 		}
 	}
@@ -1150,8 +1150,8 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 	}
 
 	removedDirs := 0
-	if deleteFiles && len(cleanupDirs) > 0 && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
-		removedDirs = cleanupEmptyDirTreeWithRetry(ctx, cleanupDirs, q.cfg.DownloadRoot)
+	if deleteFiles && len(cleanup.dirs) > 0 && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
+		removedDirs = cleanupEmptyDirTreeWithPlan(ctx, cleanup, q.cfg.DownloadRoot)
 	}
 	return &DeleteResult{
 		DeletedCount: len(clean),

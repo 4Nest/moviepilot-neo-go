@@ -482,11 +482,11 @@ func (t *TransmissionClient) RemoveTorrents(ctx context.Context, hashes []string
 	if len(clean) == 0 {
 		return &DeleteResult{}, nil
 	}
-	var cleanupDirs []string
+	var cleanup cleanupPlan
 	if deleteFiles && strings.TrimSpace(t.cfg.DownloadRoot) != "" {
 		if items, err := t.ListTorrents(ctx, ListFilter{Hashes: clean}); err == nil {
 			for _, it := range items {
-				cleanupDirs = append(cleanupDirs, collectCleanupCandidates(it.ContentPath, it.SavePath, t.cfg.PathMappings)...)
+				cleanup.merge(collectCleanupPlan(it.ContentPath, it.SavePath, t.cfg.PathMappings))
 			}
 		}
 	}
@@ -497,8 +497,8 @@ func (t *TransmissionClient) RemoveTorrents(ctx context.Context, hashes []string
 		return nil, err
 	}
 	removedDirs := 0
-	if deleteFiles && len(cleanupDirs) > 0 && strings.TrimSpace(t.cfg.DownloadRoot) != "" {
-		removedDirs = cleanupEmptyDirTreeWithRetry(ctx, cleanupDirs, t.cfg.DownloadRoot)
+	if deleteFiles && len(cleanup.dirs) > 0 && strings.TrimSpace(t.cfg.DownloadRoot) != "" {
+		removedDirs = cleanupEmptyDirTreeWithPlan(ctx, cleanup, t.cfg.DownloadRoot)
 	}
 	return &DeleteResult{
 		DeletedCount: len(clean),

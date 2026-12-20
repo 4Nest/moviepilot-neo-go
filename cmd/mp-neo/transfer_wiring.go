@@ -1947,6 +1947,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	// 跨种子内存正缓存：同批次相同 (type, tmdbid) 复用已刮削完整的 MediaInfo（绝不缓存 nil 失败结果）
 	var boundMediaMu sync.RWMutex
 	boundMediaCache := make(map[string]*domain.MediaInfo)
+	// 同批次同步删种共享下载器全量种子内存快照，消除批量 move 删种时的 O(N×M) ListTorrents RPC 放大
+	batchMoveSnapshot := chain.NewMoveCleanupSnapshot()
 	transferThreads := resolveTransferThreads(ctx, deps.Config)
 
 	processTorrent := func(item pendingTorrent) error {
@@ -2222,6 +2224,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					DestLocalPaths:    hashState.SucceededDestLocals,
 					CloudSuccessCount: hashState.SucceededCloudCount,
 					SourceRoots:       retrySourceRoots,
+					Snapshot:          batchMoveSnapshot,
 				}) {
 					return nil
 				}
@@ -2287,6 +2290,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						DestLocalPaths:    sum.DestLocalPaths,
 						CloudSuccessCount: sum.CloudCount,
 						SourceRoots:       srcRoots,
+						Snapshot:          batchMoveSnapshot,
 					}) {
 						return nil
 					}
@@ -2469,7 +2473,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且无风控暂缓/跳过在途项且有真实入库时统一收尾
 		torrentPending.Store(1)
-		finalizeTorrentIfReady := func(cbCtx context.Context) {
+		finalizeTorrentIfReady := func(cbCtx context.Context, moveSnap *chain.MoveCleanupSnapshot) {
 			if torrentPending.Add(-1) != 0 {
 				return
 			}
@@ -2505,6 +2509,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						DestLocalPaths:    destLocals,
 						CloudSuccessCount: cloudSuccess,
 						SourceRoots:       srcRoots,
+						Snapshot:          moveSnap,
 					}); autoDeleted {
 						return
 					}
@@ -2917,7 +2922,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 							torrentGuardDeferred.Add(1)
 						}
 					}
-					finalizeTorrentIfReady(cbCtx)
+					finalizeTorrentIfReady(cbCtx, nil)
 				},
 			})
 			if terr != nil {
@@ -2972,7 +2977,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 
 		// 释放主循环引用计数：仅当本种子全部同步完成（无未完结的延迟秒传/后台上传项）且至少有 1 项真实入库时才贴「已整理」标签并释放租约
-		finalizeTorrentIfReady(ctx)
+		finalizeTorrentIfReady(ctx, batchMoveSnapshot)
 
 		done := completedTorrents.Add(1)
 		if report != nil && len(queue) > 0 {

@@ -1503,4 +1503,19 @@ func assertExtensionTablesPG(t *testing.T, ctx context.Context, d *DB) {
 	if resetN, err := d.ResetExecutingEmbyDeleteConfirms(ctx); err != nil || resetN != 0 {
 		t.Fatalf("PG17 [persist_failed] 记录不应被 ResetExecutingEmbyDeleteConfirms 复位: resetN=%d err=%v", resetN, err)
 	}
+
+	// Audit Batch 3 (B-11) PG17 验证：5 处前缀 LIKE 对应 *_pattern_ops 索引与 pending_mi_slug 联合索引全部就位
+	for _, wantIdx := range []string{
+		"idx_strm_record_strm_path_pattern",
+		"idx_strm_record_storage_cloud_path_pattern",
+		"idx_strm_record_cloud_path_pattern",
+		"idx_cloud_file_cache_storage_cloud_path_pattern",
+		"ix_transferhistory_src_pattern",
+		"ix_strm_record_pending_mi_slug",
+	} {
+		var idxName string
+		if err := d.QueryRow(ctx, `SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, wantIdx).Scan(&idxName); err != nil || idxName != wantIdx {
+			t.Fatalf("PG17 缺少 B-11 性能索引 %s: got=%q err=%v", wantIdx, idxName, err)
+		}
+	}
 }
