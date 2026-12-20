@@ -211,6 +211,7 @@ func (s *Server) registerAllTools() {
 					"downloader":            map[string]any{"type": "string", "description": "指定下载器名称"},
 					"custom_words":          map[string]any{"type": "string", "description": "订阅专属自定义识别词"},
 					"keyword":               map[string]any{"type": "string", "description": "自定义搜索关键词"},
+					"skip_notify":           map[string]any{"type": "boolean", "description": "是否跳过核心新增订阅通知（默认 false）"},
 				},
 				"required": []string{"title"},
 			},

@@ -1216,6 +1216,7 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 		ReplaceOldOnUpgrade: req.ReplaceOldOnUpgrade,
 		SearchIMDBID:        req.SearchIMDBID,
 		SkipLibraryCheck:    req.SkipLibraryCheck,
+		SkipNotify:          req.SkipNotify,
 		UserNote:            strings.TrimSpace(req.UserNote),
 		EpisodeGroup:        epGroup,
 		State:               chain.SubscribeStateNew,
@@ -2225,6 +2226,13 @@ func (a *mcpSubscribeAdapter) Add(ctx context.Context, username string, args map
 			return 0, "search_imdbid 必须为布尔值或 0/1", errors.New("search_imdbid 必须为布尔值或 0/1")
 		}
 		rec.SearchIMDBID = b
+	}
+	if rawSN, exists := args["skip_notify"]; exists && rawSN != nil {
+		b, ok := mcpArgBool(rawSN)
+		if !ok {
+			return 0, "skip_notify 必须为布尔值或 0/1", errors.New("skip_notify 必须为布尔值或 0/1")
+		}
+		rec.SkipNotify = b
 	}
 	if v, ok := args["custom_words"].(string); ok {
 		rec.CustomWords = v

@@ -301,6 +301,7 @@ type SubscribeRecord struct {
 	UserNote            string                    `json:"user_note,omitempty"`
 	InFlightEpisodes    []int                     `json:"in_flight_episodes,omitempty"`
 	SearchStatus        string                    `json:"search_status,omitempty"` // "" | "queued" | "running"（运行期内存态，不落库）
+	SkipNotify          bool                      `json:"-"`                       // 运行期内存态：为 true 时跳过核心 subscribeAdded 默认通知，不落库也不暴露到 API JSON
 	Date                string                    `json:"date,omitempty"`
 	LastUpdate          string                    `json:"last_update,omitempty"`
 }
