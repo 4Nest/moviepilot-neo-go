@@ -4468,9 +4468,6 @@ versionLoop:
 				continue
 			}
 
-			// 若正在抢占跨轮旧在途租约，先取消同变体旧下载任务防双下（正片与衍生变体互不抢占）
-			c.cancelSupersededLeases(ctx, sub, vp.VersionID, sel.variant, sel.episodes, sel.item.Torrent.Title, sel.decision, vp.UpgradeMinDelta, roundDispatchedHashes)
-
 			dispatchSub := sub
 			if vp.Downloader != sub.Downloader || vp.SavePath != sub.SavePath {
 				cp := *sub
@@ -4678,8 +4675,15 @@ versionLoop:
 				roundDispatchedHashes[strings.ToLower(dlHash)] = true
 			}
 
+			// 确认新下载任务入列成功后再抢占取消同变体旧在途任务（先新后旧，防止冲突拦截或推新失败导致旧种白删）；
+			// 若旧任务 CancelDownload 失败则严格保留旧租约，防止丢追踪产生孤儿下载。
+			failedCancelEps := c.cancelSupersededLeases(ctx, sub, vp.VersionID, sel.variant, effectiveEpisodes, sel.item.Torrent.Title, sel.decision, vp.UpgradeMinDelta, roundDispatchedHashes)
+
 			// 建立在途占坑租约（按版本 + 变体隔离；部分覆盖选文件后仅对实际下载集数建租约，避免已入库集产生孤儿租约）
 			for _, ep := range effectiveEpisodes {
+				if failedCancelEps[ep] {
+					continue
+				}
 				c.putLease(InFlightEpisodeLease{
 					Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: sel.variant},
 					TMDBID:          sub.TMDBID,
@@ -7669,14 +7673,15 @@ func (c *SubscribeChain) cancelSupersededLeases(
 	newDec *domain.FilterDecision,
 	upgradeDelta int,
 	protectedHashes map[string]bool,
-) {
+) map[int]bool {
 	if c.deps.Dispatcher == nil {
-		return
+		return nil
 	}
 	if upgradeDelta <= 0 {
 		upgradeDelta = 10
 	}
-	cancelled := make(map[string]struct{})
+	cancelResult := make(map[string]error)
+	var failedEps map[int]bool
 	for _, ep := range eps {
 		key := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: versionID, Variant: variant}
 		if old, ok := c.getActiveLease(key, c.deps.NowFunc().UTC()); ok && old.DownloadHash != "" {
@@ -7687,10 +7692,26 @@ func (c *SubscribeChain) cancelSupersededLeases(
 			if newDec != nil && !domain.ShouldUpgrade(*newDec, old.EncodedPriority, upgradeDelta) {
 				continue
 			}
-			if _, done := cancelled[lowHash]; !done {
-				cancelled[lowHash] = struct{}{}
-				_ = c.deps.Dispatcher.CancelDownload(ctx, old.Downloader, old.DownloadHash, true)
-				if c.deps.Logger != nil {
+			cancelErr, attempted := cancelResult[lowHash]
+			if !attempted {
+				cancelErr = c.deps.Dispatcher.CancelDownload(ctx, old.Downloader, old.DownloadHash, true)
+				cancelResult[lowHash] = cancelErr
+				if cancelErr != nil {
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "高优候选抢占取消低优在途下载失败，保留旧在途租约",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"version_id", versionID,
+							"downloader", old.Downloader,
+							"old_hash", old.DownloadHash,
+							"old_title", old.TorrentTitle,
+							"title", newTitle,
+							"episodes", eps,
+							"error", cancelErr.Error(),
+						)
+					}
+				} else if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(ctx, "高优候选抢占取消低优在途下载",
 						"sub_id", sub.ID,
 						"name", sub.Name,
@@ -7704,9 +7725,17 @@ func (c *SubscribeChain) cancelSupersededLeases(
 					)
 				}
 			}
+			if cancelErr != nil {
+				if failedEps == nil {
+					failedEps = make(map[int]bool)
+				}
+				failedEps[ep] = true
+				continue
+			}
 			c.deleteLease(key)
 		}
 	}
+	return failedEps
 }
 
 func ensureDecisionHistory(sub *SubscribeRecord) {

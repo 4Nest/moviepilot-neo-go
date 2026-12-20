@@ -551,18 +551,53 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		seenPaths = make(map[string]bool)
 	}
 	seenDiskStrms := make(map[string]struct{})
-	seenAnyDiskEntry := false
+	type rootScanState struct {
+		statOK         bool
+		seenAnyEntry   bool
+		walkIOErrors   int
+		firstWalkError error
+	}
+	rootStates := make(map[string]*rootScanState, len(scanRoots))
 	for _, root := range scanRoots {
+		st := &rootScanState{}
+		rootStates[root] = st
+
+		fi, statErr := os.Stat(root)
+		if statErr != nil {
+			st.walkIOErrors++
+			st.firstWalkError = statErr
+			recordCheckError(len(report.Partitions)-1, root, fmt.Errorf("STRM 根目录不可访问（疑似掉盘，已触发 Fail-Closed 保护）: %w", statErr))
+			continue
+		}
+		if !fi.IsDir() {
+			notDirErr := fmt.Errorf("STRM 根路径不是目录: %s", root)
+			st.walkIOErrors++
+			st.firstWalkError = notDirErr
+			recordCheckError(len(report.Partitions)-1, root, notDirErr)
+			continue
+		}
+		st.statOK = true
+
 		werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return nil
-			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if walkErr != nil {
+				st.walkIOErrors++
+				if st.firstWalkError == nil {
+					st.firstWalkError = walkErr
+				}
+				rel, rerr := filepath.Rel(root, p)
+				pIdx := len(report.Partitions) - 1
+				if rerr == nil {
+					pIdx = indexByPart[classify(rel)]
+				}
+				recordCheckError(pIdx, filepath.Clean(p), fmt.Errorf("遍历 STRM 目录 I/O 失败（将对该根触发 Fail-Closed 保护）: %w", walkErr))
+				return nil
+			}
 			cleanP := filepath.Clean(p)
 			if cleanP != root {
-				seenAnyDiskEntry = true
+				st.seenAnyEntry = true
 			}
 			if d.IsDir() {
 				return nil
@@ -622,14 +657,44 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 
+	isRootHealthyForReverseCleanup := func(root string) bool {
+		st := rootStates[root]
+		return st != nil && st.statOK && st.seenAnyEntry && st.walkIOErrors == 0
+	}
+	anyHealthyRoot := false
+	for _, root := range scanRoots {
+		if isRootHealthyForReverseCleanup(root) {
+			anyHealthyRoot = true
+			continue
+		}
+		if logger != nil {
+			st := rootStates[root]
+			reason := "empty_root"
+			errDetail := ""
+			if st != nil && !st.statOK {
+				reason = "stat_failed"
+				if st.firstWalkError != nil {
+					errDetail = st.firstWalkError.Error()
+				}
+			} else if st != nil && st.walkIOErrors > 0 {
+				reason = "walk_io_error"
+				if st.firstWalkError != nil {
+					errDetail = st.firstWalkError.Error()
+				}
+			}
+			logger.WarnContext(ctx, "STRM 根目录异常或为空，已对该根触发 Fail-Closed 跳过反向 DB 清理",
+				"root", root, "reason", reason, "io_errors", st.walkIOErrors, "error", errDetail)
+		}
+	}
+
 	// Issue #182/#184 防线 3：反向游标审计 strm_record 表，检出并可选安全清理：
 	// 1) 本地磁盘 .strm 已不存在的纯 DB 僵尸行（disk_missing，严禁调任何云端删除 API）；
 	// 2) 共享同一 (storage_slug, remote_file_id) 的重复旧路径行（duplicate_remote_file_id，Fail-Closed 仅在确证唯一权威活记录后清理旧路径）。
-	// 挂载点空目录保护（Fail-Closed）：若 scanRoots 下未观测到任何磁盘条目（seenAnyDiskEntry==false，如卷掉盘或测试空目录），
-	// 严禁执行 DB 反向扫表，避免误清全库或触发无谓全表内存分配。
-	if walkErrFinal == nil && seenAnyDiskEntry && ctx.Err() == nil {
+	// 多根独立 Fail-Closed 保护：按各根目录独立追踪 os.Stat、WalkDir I/O 错误与非空状态，
+	// 任意异常或空盘根严格跳过反向清理，绝不误删掉盘卷的 strm_record，同时不影响其他健康卷。
+	if walkErrFinal == nil && anyHealthyRoot && ctx.Err() == nil {
 		if cursorStore, ok := a.store.(AuditStrmCursorStore); ok && cursorStore != nil {
-			resolveRootRel := func(cleanStrm string) (string, bool) {
+			resolveRootRel := func(cleanStrm string) (string, string, bool) {
 				bestRoot := ""
 				for _, r := range scanRoots {
 					if domain.PathSameOrUnder(cleanStrm, r) && len(r) > len(bestRoot) {
@@ -637,13 +702,13 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 					}
 				}
 				if bestRoot == "" {
-					return "", false
+					return "", "", false
 				}
 				rel, rerr := filepath.Rel(bestRoot, cleanStrm)
 				if rerr != nil {
-					return "", false
+					return "", "", false
 				}
-				return rel, true
+				return bestRoot, rel, true
 			}
 
 			type dupKey struct {
@@ -675,8 +740,8 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 					if cleanP == "" || cleanP == "." {
 						continue
 					}
-					rel, inScope := resolveRootRel(cleanP)
-					if !inScope {
+					matchedRoot, rel, inScope := resolveRootRel(cleanP)
+					if !inScope || !isRootHealthyForReverseCleanup(matchedRoot) {
 						continue
 					}
 					partName := classify(rel)
@@ -800,8 +865,8 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 					if _, alreadyReported := reportedDeadPaths[staleClean]; alreadyReported {
 						continue
 					}
-					rel, ok := resolveRootRel(staleClean)
-					if !ok {
+					staleRoot, rel, ok := resolveRootRel(staleClean)
+					if !ok || !isRootHealthyForReverseCleanup(staleRoot) {
 						continue
 					}
 					partName := classify(rel)

@@ -41,22 +41,31 @@ func tokenRevocationKey(tokenStr string, payload *TokenPayload) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func (s *Service) ensureRevokedTokensLoaded(ctx context.Context) {
+func (s *Service) ensureRevokedTokensLoaded(ctx context.Context) bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.tokenRevokeMu.RLock()
 	loaded := s.revokedTokensLoaded
 	s.tokenRevokeMu.RUnlock()
 	if loaded {
-		return
+		return true
 	}
 
 	var diskEntries map[string]int64
 	if s.db != nil {
-		if raw, found, err := s.db.GetConfig(ctx, RevokedTokensConfigKey); err == nil && found && raw != nil {
-			if m, ok := raw.(map[string]any); ok {
-				nowUnix := s.nowUTC().Unix()
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		raw, found, err := s.db.GetConfig(ctx, RevokedTokensConfigKey)
+		if err != nil {
+			// DB 查询失败或 ctx 取消时严禁标记 revokedTokensLoaded=true，允许后续请求重试加载并阻止盲覆盖历史吊销表
+			return false
+		}
+		if found && raw != nil {
+			nowUnix := s.nowUTC().Unix()
+			switch m := raw.(type) {
+			case map[string]any:
 				diskEntries = make(map[string]int64, len(m))
 				for k, v := range m {
 					if strings.TrimSpace(k) == "" {
@@ -66,15 +75,34 @@ func (s *Service) ensureRevokedTokensLoaded(ctx context.Context) {
 						diskEntries[k] = exp
 					}
 				}
+			case map[string]int64:
+				diskEntries = make(map[string]int64, len(m))
+				for k, exp := range m {
+					if strings.TrimSpace(k) == "" || exp <= nowUnix {
+						continue
+					}
+					diskEntries[k] = exp
+				}
 			}
 		}
 	}
 
 	nowUnix := s.nowUTC().Unix()
+	needSyncPending := false
 	s.tokenRevokeMu.Lock()
 	if !s.revokedTokensLoaded {
 		if s.revokedTokens == nil {
 			s.revokedTokens = make(map[string]int64, len(diskEntries))
+		}
+		// 若首次加载失败期间内存中已有新吊销项，合并后需同步持久化以防新登出项未落盘
+		for k, exp := range s.revokedTokens {
+			if exp <= nowUnix {
+				continue
+			}
+			if diskExp, exists := diskEntries[k]; !exists || exp > diskExp {
+				needSyncPending = true
+				break
+			}
 		}
 		for k, exp := range diskEntries {
 			if exp <= nowUnix {
@@ -88,6 +116,11 @@ func (s *Service) ensureRevokedTokensLoaded(ctx context.Context) {
 		s.revokedTokensLoaded = true
 	}
 	s.tokenRevokeMu.Unlock()
+
+	if needSyncPending {
+		s.persistRevokedTokensSnapshot(ctx)
+	}
+	return true
 }
 
 func (s *Service) pruneRevokedTokensLocked(nowUnix int64) int {
@@ -135,6 +168,12 @@ func (s *Service) persistRevokedTokensSnapshot(ctx context.Context) {
 
 	nowUnix := s.nowUTC().Unix()
 	s.tokenRevokeMu.RLock()
+	loaded := s.revokedTokensLoaded
+	if !loaded {
+		s.tokenRevokeMu.RUnlock()
+		// 历史吊销表尚未成功加载，严禁盲覆盖 DB，防止抹除重启前已登出 JWT 记录
+		return
+	}
 	snap := make(map[string]int64, len(s.revokedTokens))
 	for k, exp := range s.revokedTokens {
 		if exp > nowUnix {

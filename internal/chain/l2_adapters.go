@@ -1707,9 +1707,6 @@ func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downlo
 	if d.mgr == nil || normHash == "" {
 		return nil
 	}
-	if d.onDownloadCanceled != nil {
-		d.onDownloadCanceled(normHash)
-	}
 	drv, err := d.mgr.Get(downloaderName)
 	if err != nil {
 		return err
@@ -1717,12 +1714,18 @@ func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downlo
 	targetHash := normHash
 	if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(ctx, drv, normHash); ferr == nil && found && matchedHash != "" {
 		targetHash = matchedHash
-		if d.onDownloadCanceled != nil && !strings.EqualFold(targetHash, normHash) {
+	}
+	// 先确认下载器旧种成功删除，再触发关联后台上传/延迟秒传静默取消，防止删种失败导致后台状态撕裂或遗留孤儿种子
+	if _, err = drv.RemoveTorrents(ctx, []string{targetHash}, deleteFiles); err != nil {
+		return err
+	}
+	if d.onDownloadCanceled != nil {
+		d.onDownloadCanceled(normHash)
+		if !strings.EqualFold(targetHash, normHash) {
 			d.onDownloadCanceled(targetHash)
 		}
 	}
-	_, err = drv.RemoveTorrents(ctx, []string{targetHash}, deleteFiles)
-	return err
+	return nil
 }
 
 func (d *DownloaderDispatcherAdapter) ListActiveDownloads(ctx context.Context) ([]StalledDownloadItem, error) {
