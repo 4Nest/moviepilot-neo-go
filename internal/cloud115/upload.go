@@ -652,13 +652,41 @@ func (c *Client) ensureFolderOnce(ctx context.Context, cloudDir string, allowCac
 	return cur, usedCache, nil
 }
 
+// cloud115BatchOpChunkSize 限制 115 批量移动/删除单次提交的 file_ids 上限，兼顾效率与上游稳定性。
+const cloud115BatchOpChunkSize = 20
+
+// sanitizeBatchFileIDs 严格清洗并去重批量操作 ID 列表，拒绝空字符串与根目录 "0"。
+func sanitizeBatchFileIDs(fileIDs []string) ([]string, error) {
+	if len(fileIDs) == 0 {
+		return nil, ErrInvalidPath
+	}
+	seen := make(map[string]struct{}, len(fileIDs))
+	clean := make([]string, 0, len(fileIDs))
+	for _, raw := range fileIDs {
+		fid := strings.TrimSpace(raw)
+		if fid == "" || fid == "0" {
+			return nil, ErrInvalidPath
+		}
+		if _, dup := seen[fid]; dup {
+			continue
+		}
+		seen[fid] = struct{}{}
+		clean = append(clean, fid)
+	}
+	if len(clean) == 0 {
+		return nil, ErrInvalidPath
+	}
+	return clean, nil
+}
+
 // Rename 重命名云端单个文件或目录。
 func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
-	if !isSafeSingleName(newName) || strings.TrimSpace(fileID) == "" {
+	fid := strings.TrimSpace(fileID)
+	if !isSafeSingleName(newName) || fid == "" || fid == "0" {
 		return ErrInvalidPath
 	}
 	form := url.Values{}
-	form.Set("file_id", fileID)
+	form.Set("file_id", fid)
 	form.Set("file_name", newName)
 	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/ufile/update", nil, form, "", defaultAcceptedCodes)
 	if err != nil {
@@ -670,29 +698,49 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 重命名未确认成功")
 	}
-	c.invalidateFolderCacheByFileIDs(fileID)
+	c.invalidateFolderCacheByFileIDs(fid)
 	return nil
 }
 
-// Move 批量将 fileIDs 秒移至目标目录 destCID。
+// Move 批量将 fileIDs 秒移至目标目录 destCID（超过单批上限时自动分块并全程复用 QoS 令牌桶）。
 func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) error {
-	if len(fileIDs) == 0 || strings.TrimSpace(destCID) == "" {
+	destCID = strings.TrimSpace(destCID)
+	if destCID == "" {
 		return ErrInvalidPath
 	}
-	form := url.Values{}
-	form.Set("file_ids", strings.Join(fileIDs, ","))
-	form.Set("to_cid", destCID)
-	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/ufile/move", nil, form, "", defaultAcceptedCodes)
+	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
 	if err != nil {
 		return err
 	}
-	var parsed struct {
-		State flexBool `json:"state"`
+	var moved []string
+	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
+		end := start + cloud115BatchOpChunkSize
+		if end > len(cleanIDs) {
+			end = len(cleanIDs)
+		}
+		chunk := cleanIDs[start:end]
+		form := url.Values{}
+		form.Set("file_ids", strings.Join(chunk, ","))
+		form.Set("to_cid", destCID)
+		raw, rerr := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/ufile/move", nil, form, "", defaultAcceptedCodes)
+		if rerr != nil {
+			if len(moved) > 0 {
+				c.invalidateFolderCacheByIDs(true, moved...)
+			}
+			return rerr
+		}
+		var parsed struct {
+			State flexBool `json:"state"`
+		}
+		if uerr := json.Unmarshal(raw, &parsed); uerr != nil || !bool(parsed.State) {
+			if len(moved) > 0 {
+				c.invalidateFolderCacheByIDs(true, moved...)
+			}
+			return errors.New("cloud115 移动未确认成功")
+		}
+		moved = append(moved, chunk...)
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
-		return errors.New("cloud115 移动未确认成功")
-	}
-	c.invalidateFolderCacheByFileIDs(fileIDs...)
+	c.invalidateFolderCacheByIDs(true, moved...)
 	return nil
 }
 
@@ -774,6 +822,43 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 		c.invalidateFolderCache(item.Path)
 	}
 	c.invalidateFolderCacheByIDs(item.IsDir && item.Path == "", fid)
+	return nil
+}
+
+// DeleteIDs 批量将云端 fileIDs 移入回收站（严格拒绝空 ID 与根目录 "0"，超过单批上限自动分块并复用 QoS 令牌桶）。
+func (c *Client) DeleteIDs(ctx context.Context, fileIDs []string) error {
+	cleanIDs, err := sanitizeBatchFileIDs(fileIDs)
+	if err != nil {
+		return err
+	}
+	var deleted []string
+	for start := 0; start < len(cleanIDs); start += cloud115BatchOpChunkSize {
+		end := start + cloud115BatchOpChunkSize
+		if end > len(cleanIDs) {
+			end = len(cleanIDs)
+		}
+		chunk := cleanIDs[start:end]
+		form := url.Values{}
+		form.Set("file_ids", strings.Join(chunk, ","))
+		raw, rerr := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/ufile/delete", nil, form, "", defaultAcceptedCodes)
+		if rerr != nil {
+			if len(deleted) > 0 {
+				c.invalidateFolderCacheByIDs(true, deleted...)
+			}
+			return rerr
+		}
+		var parsed struct {
+			State flexBool `json:"state"`
+		}
+		if uerr := json.Unmarshal(raw, &parsed); uerr != nil || !bool(parsed.State) {
+			if len(deleted) > 0 {
+				c.invalidateFolderCacheByIDs(true, deleted...)
+			}
+			return errors.New("cloud115 批量删除未确认成功")
+		}
+		deleted = append(deleted, chunk...)
+	}
+	c.invalidateFolderCacheByIDs(true, deleted...)
 	return nil
 }
 
