@@ -308,11 +308,11 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// mcpRESTGuardMiddleware 硬性隔离规则：任何携 mpm_ 个人 MCP 令牌访问非 /api/v1/mcp 路径的普通 REST 请求一律 403！
+// mcpRESTGuardMiddleware 硬性隔离规则：任何携 mpm_ 个人 MCP 令牌访问非 /api/v1/mcp 路径的普通 REST 请求（含根路径别名 /openapi.json）一律 403！
 func (s *Server) mcpRESTGuardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if !strings.HasPrefix(path, "/api/v1/mcp") && strings.HasPrefix(path, "/api/") {
+		if !strings.HasPrefix(path, "/api/v1/mcp") && (strings.HasPrefix(path, "/api/") || path == "/openapi.json") {
 			candidates := []string{
 				extractBearerToken(r),
 				r.Header.Get("X-API-KEY"),

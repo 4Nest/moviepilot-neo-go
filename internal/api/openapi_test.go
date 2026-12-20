@@ -356,14 +356,30 @@ func TestOpenAPIAuthAndSPAFallback(t *testing.T) {
 		t.Fatalf("POST /openapi.json 不得回退 SPA HTML: status=%d ct=%q", postRec.Code, postRec.Header().Get("Content-Type"))
 	}
 
-	// 3. mpm_ 个人 MCP 密钥严禁读取普通 REST /api/v1/openapi.json（403）或 /openapi.json（401）
-	mpmRec1, _ := fetchOpenAPIDoc(t, env.srv, "/api/v1/openapi.json", "mpm_personal_token_sample", "", "")
-	if mpmRec1.Code != http.StatusForbidden {
-		t.Errorf("mpm_ 令牌访问 /api/v1/openapi.json 期望 403，实际 %d", mpmRec1.Code)
+	// 3. mpm_ 个人 MCP 密钥（Bearer 与 X-API-KEY）严禁读取 /api/v1/openapi.json 与 /openapi.json，均须硬拦截返回 403 JSON
+	mpmCases := []struct {
+		name         string
+		bearer       string
+		apiKeyHeader string
+	}{
+		{name: "bearer", bearer: "mpm_personal_token_sample"},
+		{name: "x_api_key", apiKeyHeader: "mpm_personal_token_sample"},
 	}
-	mpmRec2, _ := fetchOpenAPIDoc(t, env.srv, "/openapi.json", "mpm_personal_token_sample", "", "")
-	if mpmRec2.Code != http.StatusUnauthorized {
-		t.Errorf("mpm_ 令牌访问 /openapi.json 期望 401，实际 %d", mpmRec2.Code)
+	for _, mc := range mpmCases {
+		for _, p := range []string{"/api/v1/openapi.json", "/openapi.json"} {
+			mpmRec, _ := fetchOpenAPIDoc(t, env.srv, p, mc.bearer, mc.apiKeyHeader, "")
+			if mpmRec.Code != http.StatusForbidden {
+				t.Errorf("mpm_ 令牌(%s)访问 %s 期望 403，实际 %d body=%s", mc.name, p, mpmRec.Code, mpmRec.Body.String())
+			}
+			ct := strings.ToLower(mpmRec.Header().Get("Content-Type"))
+			if !strings.Contains(ct, "application/json") || strings.Contains(ct, "text/html") {
+				t.Errorf("mpm_ 令牌(%s)访问 %s 必须返回 JSON 错误，实际 Content-Type=%q", mc.name, p, ct)
+			}
+			var errBody map[string]any
+			if err := json.Unmarshal(mpmRec.Body.Bytes(), &errBody); err != nil {
+				t.Errorf("mpm_ 令牌(%s)访问 %s 响应不是合法 JSON: %v body=%s", mc.name, p, err, mpmRec.Body.String())
+			}
+		}
 	}
 
 	// 4. 四种合法凭据（普通用户 JWT / 超管 JWT / X-API-KEY Header / ?apikey= Query）访问双路径均返回 200 且逐字节一致
