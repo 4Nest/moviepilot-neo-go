@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
   CheckCircle2,
@@ -15,6 +15,7 @@ import {
   Send,
   Share2,
   Sliders,
+  Trash2,
   Tv,
   Upload,
   X,
@@ -820,9 +821,11 @@ export function StorageModal({
   onCloudAuthorized?: () => void
 }) {
   const idPrefix = useId()
+  const queryClient = useQueryClient()
   const [draft, setDraft] = useState<StorageConf | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [cloudAuthedHint, setCloudAuthedHint] = useState<string | null>(null)
+  const [confirmClearU139, setConfirmClearU139] = useState(false)
 
   const typeKey = String(draft?.type || initial?.type || 'local').toLowerCase()
 
@@ -861,6 +864,52 @@ export function StorageModal({
     },
   })
 
+  const clear139Mut = useMutation({
+    mutationFn: () => api.delete<{ success?: boolean; message?: string }>('cloud/139/auth'),
+    onSuccess: res => {
+      if (res && res.success === false) {
+        toast.error(res.message || '清除移动云盘凭据失败')
+        return
+      }
+      setConfirmClearU139(false)
+      setU139TestedInfo(null)
+      setDraft(prev => {
+        if (!prev) return prev
+        const nextCfg = { ...(prev.config || {}) }
+        delete nextCfg.authorization
+        delete nextCfg.auth
+        delete nextCfg.token
+        delete nextCfg.api_host
+        return { ...prev, config: nextCfg }
+      })
+      setBaselineJson(prevBase => {
+        if (!prevBase) return prevBase
+        try {
+          const parsed = JSON.parse(prevBase) as StorageConf
+          const nextCfg = { ...(parsed.config || {}) }
+          delete nextCfg.authorization
+          delete nextCfg.auth
+          delete nextCfg.token
+          delete nextCfg.api_host
+          parsed.config = nextCfg
+          return JSON.stringify(parsed)
+        } catch {
+          return prevBase
+        }
+      })
+      toast.success(res?.message || '已清除移动云盘凭据')
+      void u139InfoQ.refetch()
+      void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
+      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
+      void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      onCloudAuthorized?.()
+    },
+    onError: err => {
+      toast.error(err instanceof Error ? err.message : '清除移动云盘凭据失败')
+    },
+  })
+
   useEffect(() => {
     if (open && initial) {
       const cloned = structuredClone(initial)
@@ -873,6 +922,7 @@ export function StorageModal({
       setBaselineJson(JSON.stringify(cloned))
       setCloudAuthedHint(null)
       setU139TestedInfo(null)
+      setConfirmClearU139(false)
     }
   }, [open, initial])
 
@@ -1107,6 +1157,35 @@ export function StorageModal({
                     void u115InfoQ.refetch()
                     onCloudAuthorized?.()
                   }}
+                  onCookieDeleted={({ remainingApps }) => {
+                    if (remainingApps.length === 0) {
+                      setDraft(prev => {
+                        if (!prev) return prev
+                        const nextCfg = { ...(prev.config || {}) }
+                        delete nextCfg.cookie
+                        delete nextCfg.cookies
+                        delete nextCfg.cookie_app
+                        return { ...prev, config: nextCfg }
+                      })
+                      setBaselineJson(prevBase => {
+                        if (!prevBase) return prevBase
+                        try {
+                          const parsed = JSON.parse(prevBase) as StorageConf
+                          const nextCfg = { ...(parsed.config || {}) }
+                          delete nextCfg.cookie
+                          delete nextCfg.cookies
+                          delete nextCfg.cookie_app
+                          parsed.config = nextCfg
+                          return JSON.stringify(parsed)
+                        } catch {
+                          return prevBase
+                        }
+                      })
+                    }
+                    setCloudAuthedHint(null)
+                    void u115InfoQ.refetch()
+                    onCloudAuthorized?.()
+                  }}
                 />
                 {cloudAuthedHint && (
                   <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--status-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-ok)_10%,transparent)] px-3 py-2 text-xs text-[var(--status-ok)]">
@@ -1225,15 +1304,52 @@ export function StorageModal({
                     <Label htmlFor="storage-modal-u139-auth" className="mb-0">
                       {isNew ? 'Authorization 凭据' : 'Authorization 凭据（留空保留原值）'}
                     </Label>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="xs"
-                      loading={test139Mut.isPending}
-                      onClick={() => test139Mut.mutate()}
-                    >
-                      <FlaskConical className="h-3.5 w-3.5" /> 测试连接
-                    </Button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {(u139Info?.configured || Boolean(String(draft.config?.authorization || '').trim())) &&
+                        !isNew &&
+                        (confirmClearU139 ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="danger"
+                              size="xs"
+                              loading={clear139Mut.isPending}
+                              onClick={() => clear139Mut.mutate()}
+                            >
+                              确认清除
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={clear139Mut.isPending}
+                              onClick={() => setConfirmClearU139(false)}
+                            >
+                              取消
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={clear139Mut.isPending || test139Mut.isPending}
+                            className="text-[var(--status-err)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)]"
+                            onClick={() => setConfirmClearU139(true)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" /> 清除凭据
+                          </Button>
+                        ))}
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        loading={test139Mut.isPending}
+                        onClick={() => test139Mut.mutate()}
+                      >
+                        <FlaskConical className="h-3.5 w-3.5" /> 测试连接
+                      </Button>
+                    </div>
                   </div>
                   <SecretInput
                     id="storage-modal-u139-auth"

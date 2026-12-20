@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -364,7 +364,12 @@ export default function CloudWorkbenchPage() {
     open: false,
     mode: 'oauth',
   })
+  const [confirmClearCookie, setConfirmClearCookie] = useState(false)
   const openQrModal = (mode: Cloud115QrMode) => setQrModal({ open: true, mode })
+
+  useEffect(() => {
+    setConfirmClearCookie(false)
+  }, [activeTab])
 
   // 离线与分享表单状态
   const [offlineLinks, setOfflineLinks] = useState('')
@@ -761,6 +766,29 @@ export default function CloudWorkbenchPage() {
   })
 
   // Mutations
+  const invalidateCloud115CredentialQueries = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
+    void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+    void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+    void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+  }, [queryClient])
+
+  const clearCookieMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.delete<ApiWriteResult>('cloud/auth/cookie')
+      const errMsg = getApiFailureMessage(res, '删除 115 Cookie 失败')
+      if (errMsg) throw new Error(errMsg)
+      return res
+    },
+    onSuccess: res => {
+      setConfirmClearCookie(false)
+      toast.success(res?.message || '已清空 115 Cookie 凭证')
+      invalidateCloud115CredentialQueries()
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '删除 115 Cookie 失败'),
+  })
+
   const resetGuardMut = useMutation({
     mutationFn: () => api.post<ApiWriteResult>('cloud/guard/reset', {}),
     onSuccess: res => {
@@ -3044,15 +3072,54 @@ export default function CloudWorkbenchPage() {
                     </div>
                   </div>
                 </div>
-                <Button
-                  size="xs"
-                  variant={hasCookie && !cookieExpired ? 'secondary' : 'primary'}
-                  className="mp-touch-target shrink-0"
-                  onClick={() => openQrModal('cookie')}
-                >
-                  <QrCode className="h-3 w-3" />
-                  {cookieExpired ? '重新登录 Cookie' : hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
-                </Button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {hasCookie &&
+                    (confirmClearCookie ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="danger"
+                          className="mp-touch-target"
+                          loading={clearCookieMut.isPending}
+                          onClick={() => clearCookieMut.mutate()}
+                        >
+                          确认删除
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="mp-touch-target"
+                          disabled={clearCookieMut.isPending}
+                          onClick={() => setConfirmClearCookie(false)}
+                        >
+                          取消
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="mp-touch-target text-[var(--status-err)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)]"
+                        disabled={clearCookieMut.isPending}
+                        onClick={() => setConfirmClearCookie(true)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除 Cookie
+                      </Button>
+                    ))}
+                  <Button
+                    size="xs"
+                    variant={hasCookie && !cookieExpired ? 'secondary' : 'primary'}
+                    className="mp-touch-target shrink-0"
+                    onClick={() => {
+                      setConfirmClearCookie(false)
+                      openQrModal('cookie')
+                    }}
+                  >
+                    <QrCode className="h-3 w-3" />
+                    {cookieExpired ? '重新登录 Cookie' : hasCookie ? '管理 Cookie' : '扫码 / 填 Cookie'}
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -3922,13 +3989,8 @@ export default function CloudWorkbenchPage() {
         initialMode={qrModal.mode}
         channelStatus={channelSnapshot}
         onOpenChange={open => setQrModal(prev => ({ ...prev, open }))}
-        onAuthorized={() => {
-          void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-          void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
-          void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
-          void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-          void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-        }}
+        onAuthorized={invalidateCloud115CredentialQueries}
+        onCookieDeleted={invalidateCloud115CredentialQueries}
       />
 
       {/* 强行解除 115 风控冷却二次确认 */}

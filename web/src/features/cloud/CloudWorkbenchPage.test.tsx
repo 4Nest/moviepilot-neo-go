@@ -1349,4 +1349,85 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       vi.useRealTimers()
     }
   })
+
+  it('Issue #186: 参数设置页 115 Cookie 已配置时支持轻确认删除并刷新未配置状态，未配置时隐藏删除按钮', async () => {
+    let hasCookie = true
+    let cookiesMap: Record<string, string> = {
+      web: 'UID=123456_A1_1700000000; CID=test_cid_placeholder; SEID=test_seid_placeholder',
+    }
+
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/guard') {
+        return {
+          data: {
+            state: hasCookie ? 'healthy' : 'unconfigured',
+            active_channel: hasCookie ? 'cookie' : 'none',
+            has_openapi: false,
+            has_cookie: hasCookie,
+            cookie_healthy: hasCookie,
+            cookie_ready: hasCookie,
+            cookie_expired: false,
+            p0_queue: 0,
+            p1_queue: 0,
+            p2_queue: 0,
+          },
+        }
+      }
+      if (endpoint === 'system/setting/Cloud115Credentials') {
+        return { data: { value: { openapi: {}, cookies: cookiesMap } } }
+      }
+      if (endpoint === 'system/setting/Storages') {
+        return { data: { value: [{ type: 'u115', name: '115 主盘', config: {} }] } }
+      }
+      if (endpoint === 'system/setting/U115StrmConfig') {
+        return { data: { value: { channel_priority: 'cookie_first', api_qps: 1.5, downurl_qps: 1 } } }
+      }
+      if (endpoint === 'system/setting/Cloud115Config') {
+        return { data: { value: {} } }
+      }
+      if (endpoint === 'system/env') {
+        return { data: {} }
+      }
+      if (endpoint === 'cloud115/upload-policy') {
+        return { data: { non_rapid_strategy: 'upload_now' } }
+      }
+      return { data: {} }
+    }) as any)
+
+    const delSpy = vi.spyOn(api, 'delete').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/auth/cookie') {
+        hasCookie = false
+        cookiesMap = {}
+        return {
+          success: true,
+          message: '已清空 115 Cookie 凭证',
+          data: { app: 'all', removed_apps: ['web'], remaining_apps: [], has_cookie: false },
+        }
+      }
+      return { success: true }
+    }) as any)
+
+    renderCloud('/cloud?tab=settings')
+
+    // 1. 已配置 115 Cookie：显示「已登录 · 网页端」与「删除 Cookie」按钮
+    expect(await screen.findByText('已登录 · 网页端')).toBeInTheDocument()
+    const deleteBtn = screen.getByRole('button', { name: /删除 Cookie/ })
+    expect(deleteBtn).toBeInTheDocument()
+
+    // 2. 点击「删除 Cookie」进入内联轻确认，先点取消不触发删除请求
+    fireEvent.click(deleteBtn)
+    expect(screen.getByRole('button', { name: '确认删除' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(delSpy).not.toHaveBeenCalled()
+
+    // 3. 再次点击并确认删除 -> 触发 DELETE cloud/auth/cookie -> 状态刷新为「未登录」且隐藏删除按钮
+    fireEvent.click(screen.getByRole('button', { name: /删除 Cookie/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+
+    await waitFor(() => {
+      expect(delSpy).toHaveBeenCalledWith('cloud/auth/cookie')
+    })
+    expect(await screen.findByText('未登录')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /删除 Cookie/ })).toBeNull()
+  })
 })
