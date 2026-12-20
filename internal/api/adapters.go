@@ -232,6 +232,14 @@ func (s *dbDeleteConfirmStore) UpdateStatus(ctx context.Context, id int64, statu
 	return s.db.UpdateEmbyDeleteConfirmStatus(ctx, id, status, tgMsgID)
 }
 
+func (s *dbDeleteConfirmStore) ResetAllExecuting(ctx context.Context) (int64, error) {
+	return s.db.ResetExecutingEmbyDeleteConfirms(ctx)
+}
+
+func (s *dbDeleteConfirmStore) ResetStaleExecuting(ctx context.Context, olderThan time.Time, excludeIDs []int64) (int64, error) {
+	return s.db.ResetStaleExecutingEmbyDeleteConfirms(ctx, olderThan, excludeIDs)
+}
+
 func toMediaServerDeleteConfirm(r db.EmbyDeleteConfirmRecord) *mediaserver.DeleteConfirmRecord {
 	return &mediaserver.DeleteConfirmRecord{
 		ID:         r.ID,
@@ -1467,6 +1475,14 @@ func dispatchEmbyDeleteCallback(ctx context.Context, proc *mediaserver.WebhookPr
 		if err != nil {
 			return &notify.CallbackResponse{ToastText: "执行失败: " + err.Error()}, nil
 		}
+		if rec != nil && rec.Status == "executing" {
+			return &notify.CallbackResponse{
+				ToastText:    "正在后台删除本地 STRM",
+				UpdateCard:   true,
+				UpdatedTitle: "Emby 删片执行中（仅 STRM）",
+				UpdatedText:  fmt.Sprintf("删片确认 #%d（%s）正在后台清理本地 STRM，完成后状态将自动更新。", rec.ID, rec.ItemName),
+			}, nil
+		}
 		return &notify.CallbackResponse{
 			ToastText:    "已仅删除本地 STRM",
 			UpdateCard:   true,
@@ -1477,6 +1493,14 @@ func dispatchEmbyDeleteCallback(ctx context.Context, proc *mediaserver.WebhookPr
 		rec, err := proc.ApproveDelete(ctx, id, true)
 		if err != nil {
 			return &notify.CallbackResponse{ToastText: "执行失败: " + err.Error()}, nil
+		}
+		if rec != nil && rec.Status == "executing" {
+			return &notify.CallbackResponse{
+				ToastText:    "正在后台删除 STRM 与云端文件",
+				UpdateCard:   true,
+				UpdatedTitle: "Emby 删片执行中（含云端）",
+				UpdatedText:  fmt.Sprintf("删片确认 #%d（%s）正在后台清理本地 STRM 及云端文件，完成后状态将自动更新。", rec.ID, rec.ItemName),
+			}, nil
 		}
 		return &notify.CallbackResponse{
 			ToastText:    "已删除 STRM 与 115 云端文件",

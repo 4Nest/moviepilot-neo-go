@@ -101,7 +101,7 @@ type EmbyDeleteConfirmRecord struct {
 	CloudPath  string    `json:"cloud_path"`
 	StrmPath   string    `json:"strm_path"`
 	EventRaw   string    `json:"event_raw"`
-	Status     string    `json:"status"` // pending | executed | rejected
+	Status     string    `json:"status"` // pending | executing | executed | rejected
 	TGMsgID    string    `json:"tg_msg_id"`
 	CreatedAt  time.Time `json:"created_at"`
 }

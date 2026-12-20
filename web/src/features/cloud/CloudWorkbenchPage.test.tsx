@@ -1195,4 +1195,158 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(openApiPill.parentElement?.className).toContain('mp-well')
     expect(openApiPill.parentElement?.className).not.toContain('border-x')
   })
+
+  it('Issue #167: SyncDeleteTab 精确渲染 executing 为「执行中」而非「已保留」，顶部统计不误显「全部已处理」且未知状态中性兜底', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/sync-delete/config') {
+        return { data: { enabled: true, mode: 'auto_both', webhook_base_url: 'http://example.invalid:3801' } }
+      }
+      if (endpoint === 'cloud/sync-delete/scripterx/status') {
+        return { data: { servers: [] } }
+      }
+      return { data: {} }
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const records = [
+      {
+        id: 220,
+        item_name: 'Sample Show Season 01',
+        item_path: '/media/strm/TV/Sample Show/Season 01',
+        strm_path: '/media/strm/TV/Sample Show/Season 01',
+        cloud_path: '/media/TV/Sample Show/Season 01',
+        status: 'executing',
+        server_name: 'Emby',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 221,
+        item_name: 'Deleted Movie',
+        item_path: '/media/strm/Movies/Deleted.strm',
+        strm_path: '/media/strm/Movies/Deleted.strm',
+        status: 'executed',
+        server_name: 'Emby',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 222,
+        item_name: 'Kept Movie',
+        item_path: '/media/strm/Movies/Kept.strm',
+        strm_path: '/media/strm/Movies/Kept.strm',
+        status: 'rejected',
+        server_name: 'Emby',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 223,
+        item_name: 'Custom State Movie',
+        item_path: '/media/strm/Movies/Custom.strm',
+        strm_path: '/media/strm/Movies/Custom.strm',
+        status: 'queued_retry',
+        server_name: 'Emby',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ] as any
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <SyncDeleteTab records={records} onRefreshRecords={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 1. 顶部统计在存在 executing 时显示「执行中 1 条」，绝不显示「全部已处理」
+    expect(await screen.findByText('执行中 1 条')).toBeTruthy()
+    expect(screen.queryByText('全部已处理')).toBeNull()
+
+    // 2. executing 行精准渲染为「执行中」+ 后台清理中，不可勾选、无操作按钮
+    expect(screen.getByText('执行中')).toBeTruthy()
+    expect(screen.getByText('后台清理中')).toBeTruthy()
+    expect(screen.queryByRole('checkbox', { name: /Sample Show Season 01/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '仅删 STRM' })).toBeNull()
+
+    // 3. executed -> 已删除；rejected -> 已保留（仅 1 个，executing/未知状态绝不落入「已保留」）；未知状态中性兜底
+    expect(screen.getByText('已删除')).toBeTruthy()
+    expect(screen.getAllByText('已保留')).toHaveLength(1)
+    expect(screen.getByText('未知状态 (queued_retry)')).toBeTruthy()
+
+    // 4. 全部变为终态（无 pending 且无 executing）后，顶部才显示「全部已处理」
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <SyncDeleteTab
+            records={records.map((r: any) => (r.id === 220 ? { ...r, status: 'executed' } : r))}
+            onRefreshRecords={() => {}}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('全部已处理')).toBeTruthy()
+    expect(screen.queryByText(/执行中 \d+ 条/)).toBeNull()
+  })
+
+  it('Issue #167: CloudWorkbenchPage 存在 executing 记录时自动轮询刷新，状态变为 executed 后自动停止轮询', async () => {
+    vi.useFakeTimers()
+    try {
+      let deleteConfirmFetchCount = 0
+      vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+        if (endpoint === 'cloud/emby-delete-confirm') {
+          deleteConfirmFetchCount += 1
+          return {
+            items: [
+              {
+                id: 301,
+                server_name: 'Emby',
+                item_id: 's-301',
+                item_name: 'Polling Season S01',
+                item_path: '/media/strm/TV/Polling Season/Season 01',
+                strm_path: '/media/strm/TV/Polling Season/Season 01',
+                status: deleteConfirmFetchCount === 1 ? 'executing' : 'executed',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          }
+        }
+        if (endpoint === 'cloud/sync-delete/config') {
+          return { data: { enabled: true, mode: 'auto_both' } }
+        }
+        if (endpoint === 'cloud/sync-delete/scripterx/status') {
+          return { data: { servers: [] } }
+        }
+        if (endpoint === 'cloud/guard') {
+          return { data: { state: 'healthy', has_openapi: true, has_cookie: true } }
+        }
+        if (endpoint === 'cloud/139/status') {
+          return { configured: false }
+        }
+        if (endpoint === 'cloud/offline/tasks') {
+          return { data: [] }
+        }
+        return { data: {} }
+      }) as any)
+
+      renderCloud('/cloud?tab=sync-delete')
+
+      // 首次加载拿到 executing，显示「执行中 1 条」
+      await vi.waitFor(() => {
+        expect(deleteConfirmFetchCount).toBe(1)
+        expect(screen.getByText('执行中 1 条')).toBeTruthy()
+      })
+
+      // 推进 2500ms 触发自动轮询，第二次返回 executed，页面自动切换为「已删除」与「全部已处理」
+      await vi.advanceTimersByTimeAsync(2600)
+      await vi.waitFor(() => {
+        expect(deleteConfirmFetchCount).toBe(2)
+        expect(screen.getByText('已删除')).toBeTruthy()
+        expect(screen.getByText('全部已处理')).toBeTruthy()
+      })
+
+      // 继续推进 10 秒，确认不再有多余轮询请求
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(deleteConfirmFetchCount).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

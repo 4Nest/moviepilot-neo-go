@@ -143,7 +143,7 @@ type DeleteConfirmRecord struct {
 	CloudPath  string    `json:"cloud_path,omitempty"`
 	StrmPath   string    `json:"strm_path,omitempty"`
 	EventRaw   string    `json:"event_raw,omitempty"`
-	Status     string    `json:"status"` // pending | executed | rejected
+	Status     string    `json:"status"` // pending | executing | executed | rejected
 	TGMsgID    string    `json:"tg_msg_id,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
@@ -159,6 +159,12 @@ type DeleteConfirmStore interface {
 // DeleteConfirmClaimer 可选扩展接口：支持原子 CAS 将 pending 记录占位为 executing/rejected，杜绝并发重复审批。
 type DeleteConfirmClaimer interface {
 	ClaimPending(ctx context.Context, id int64, toStatus string) (*DeleteConfirmRecord, error)
+}
+
+// DeleteConfirmRecoveryStore 可选扩展接口：支持启动期全量自愈与运行期超期僵尸 executing 记录复位回 pending。
+type DeleteConfirmRecoveryStore interface {
+	ResetAllExecuting(ctx context.Context) (int64, error)
+	ResetStaleExecuting(ctx context.Context, olderThan time.Time, excludeIDs []int64) (int64, error)
 }
 
 // MemoryDeleteConfirmStore 是线程安全的内存 DeleteConfirmStore，供单测或无 DB 场景使用。
@@ -241,6 +247,41 @@ func (s *MemoryDeleteConfirmStore) UpdateStatus(_ context.Context, id int64, sta
 		r.TGMsgID = tgMsgID
 	}
 	return nil
+}
+
+func (s *MemoryDeleteConfirmStore) ResetAllExecuting(_ context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int64
+	for _, r := range s.records {
+		if r.Status == "executing" {
+			r.Status = "pending"
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (s *MemoryDeleteConfirmStore) ResetStaleExecuting(_ context.Context, olderThan time.Time, excludeIDs []int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exclude := make(map[int64]bool, len(excludeIDs))
+	for _, id := range excludeIDs {
+		exclude[id] = true
+	}
+	cutoff := olderThan.UTC()
+	var count int64
+	for _, r := range s.records {
+		if r.Status != "executing" || exclude[r.ID] {
+			continue
+		}
+		if !cutoff.IsZero() && !r.CreatedAt.IsZero() && !r.CreatedAt.UTC().Before(cutoff) {
+			continue
+		}
+		r.Status = "pending"
+		count++
+	}
+	return count, nil
 }
 
 // ServerClient 定义单实例媒体服务器统一内部接口。
