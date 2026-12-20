@@ -731,4 +731,124 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
   })
+
+  it('LOOP10-06: 删除最后一页末条记录后自动将页码钳制回 totalPages，不停留在越界空页', async () => {
+    let items = Array.from({ length: 51 }, (_, idx) => ({
+      id: idx + 1,
+      title: `示例影片-${idx + 1}`,
+      type: '电影',
+      src: `/downloads/movie-${idx + 1}.mkv`,
+      src_storage: 'local',
+      dest: `/media/movie-${idx + 1}.mkv`,
+      dest_storage: 'local',
+      mode: 'move',
+      status: true,
+      date: '2026-12-20 10:00:00',
+    }))
+
+    const requestedPages: number[] = []
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, any>) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        const p = Number(params?.page || 1)
+        const c = Number(params?.count || 50)
+        requestedPages.push(p)
+        const start = (p - 1) * c
+        return {
+          data: {
+            list: items.slice(start, start + c),
+            total: items.length,
+          },
+        }
+      }
+      return []
+    }) as any)
+
+    const delSpy = vi.spyOn(api, 'delete').mockImplementation((async (url: string, opts?: any) => {
+      if (url === 'history/transfer') {
+        const targetId = Number(opts?.params?.id)
+        items = items.filter(it => it.id !== targetId)
+        return { success: true }
+      }
+      return { success: true }
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 第 1 页加载后翻到第 2 页（仅 1 条：示例影片-51）
+    expect(await screen.findAllByText('示例影片-1')).toBeTruthy()
+    fireEvent.click(screen.getAllByRole('button', { name: '下一页' })[0])
+    expect(await screen.findAllByText('示例影片-51')).toBeTruthy()
+
+    // 勾选第 2 页最后 1 条并点击批量删除确认
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 示例影片-51' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: /仅删除记录/ }))
+
+    // 自动回退到第 1 页并重新展示第 1 页记录，不显示 51 - 50 或空列表
+    await waitFor(() => {
+      expect(screen.getAllByText('示例影片-1').length).toBeGreaterThanOrEqual(1)
+    })
+    expect(screen.queryByText(/51\s*-\s*50/)).toBeNull()
+    expect(requestedPages[requestedPages.length - 1]).toBe(1)
+
+    getSpy.mockRestore()
+    delSpy.mockRestore()
+  })
+
+  it('LOOP10-07: 首屏挂载 300ms 内翻到第 2 页不会被初始空搜索防抖定时器踢回第 1 页', async () => {
+    const items = Array.from({ length: 60 }, (_, idx) => ({
+      id: idx + 1,
+      title: `示例剧集-${idx + 1}`,
+      type: '电视剧',
+      src: `/downloads/ep-${idx + 1}.mkv`,
+      src_storage: 'local',
+      dest: `/media/ep-${idx + 1}.mkv`,
+      dest_storage: 'local',
+      mode: 'move',
+      status: true,
+      date: '2026-12-20 10:00:00',
+    }))
+    const requestedPages: number[] = []
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, any>) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        const p = Number(params?.page || 1)
+        const c = Number(params?.count || 50)
+        requestedPages.push(p)
+        const start = (p - 1) * c
+        return { data: { list: items.slice(start, start + c), total: items.length } }
+      }
+      return []
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 挂载后立刻翻到第 2 页（处于 300ms 防抖窗口内）
+    expect(await screen.findAllByText('示例剧集-1')).toBeTruthy()
+    fireEvent.click(screen.getAllByRole('button', { name: '下一页' })[0])
+    expect(await screen.findAllByText('示例剧集-51')).toBeTruthy()
+
+    // 等待超过 300ms 防抖窗口，页码必须依然停留在第 2 页而不回弹第 1 页
+    await new Promise(resolve => setTimeout(resolve, 400))
+    expect(screen.getAllByText('示例剧集-51').length).toBeGreaterThanOrEqual(1)
+    expect(requestedPages).toEqual([1, 2])
+
+    getSpy.mockRestore()
+  })
 })

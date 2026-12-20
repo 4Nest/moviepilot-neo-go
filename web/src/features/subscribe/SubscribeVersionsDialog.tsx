@@ -136,7 +136,13 @@ export function SubscribeVersionsDialog({
   const persistMut = useMutation({
     mutationFn: async (nextRules: SubscribeVersionRule[]) => {
       if (!localSub?.id) throw new Error('订阅信息无效')
-      const versionMode = nextRules.length > 0 ? 'all' : 'any'
+      const existingMode = String(localSub.version_mode || '').trim().toLowerCase()
+      const versionMode =
+        nextRules.length > 0
+          ? existingMode === 'any' || existingMode === 'all'
+            ? existingMode
+            : 'all'
+          : 'any'
       const res = await api.put<ApiWriteResult>('subscribe/', {
         id: localSub.id,
         version_rules: nextRules,
@@ -145,14 +151,14 @@ export function SubscribeVersionsDialog({
       if (res && res.success === false) {
         throw new Error(res.message || '保存版本规则失败')
       }
-      return { res, nextRules }
+      return { res, nextRules, versionMode }
     },
-    onSuccess: ({ res, nextRules }) => {
+    onSuccess: ({ res, nextRules, versionMode }) => {
       setVersions(nextRules)
       if (res?.data && typeof res.data === 'object') {
         setLocalSub(res.data)
       } else if (localSub) {
-        setLocalSub({ ...localSub, version_rules: nextRules })
+        setLocalSub({ ...localSub, version_rules: nextRules, version_mode: versionMode })
       }
       setDeleteTarget(null)
       toast.success('版本配置已更新')

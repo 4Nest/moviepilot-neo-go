@@ -369,8 +369,16 @@ export function MediaServerModal({
   const syncDeleteQ = useQuery({
     queryKey: ['cloud', 'sync-delete', 'config'],
     queryFn: async () => {
-      const res = await api.get<{ data?: SyncDeleteConfigSnapshot }>('cloud/sync-delete/config').catch(() => null)
-      return res?.data || null
+      const res = await api.get<{ success?: boolean; message?: string; data?: SyncDeleteConfigSnapshot }>(
+        'cloud/sync-delete/config',
+      )
+      if (res && typeof res === 'object' && res.success === false) {
+        throw new Error(res.message || '加载 Emby 同步删除配置失败')
+      }
+      if (!res?.data || typeof res.data !== 'object') {
+        throw new Error('Emby 同步删除配置响应异常')
+      }
+      return res.data
     },
     enabled: open && typeKey === 'emby',
     staleTime: 10_000,
@@ -426,7 +434,9 @@ export function MediaServerModal({
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
 
-  const needsAutoBothConfirm = typeKey === 'emby' && syncDeleteDirty && syncDeleteEnabled && syncDeleteMode === 'auto_both'
+  const syncDeleteReady = !syncDeleteQ.isError && (syncDeleteHydrated || Boolean(syncDeleteQ.data))
+  const needsAutoBothConfirm =
+    typeKey === 'emby' && syncDeleteReady && syncDeleteDirty && syncDeleteEnabled && syncDeleteMode === 'auto_both'
 
   const handleSubmit = () => {
     if (!draft.name.trim()) {
@@ -458,7 +468,7 @@ export function MediaServerModal({
       delete nextConfig.path_mappings
     }
     const extra: MediaServerSaveExtra = {}
-    if (typeKey === 'emby' && syncDeleteDirty) {
+    if (typeKey === 'emby' && syncDeleteDirty && syncDeleteReady) {
       extra.syncDelete = {
         enabled: syncDeleteEnabled,
         mode: syncDeleteMode,
@@ -638,17 +648,48 @@ export function MediaServerModal({
                 )}
               </div>
 
+              {syncDeleteQ.isError && (
+                <InlineNote tone="err" role="alert">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      同步删除配置加载失败，已禁用此处修改以防默认值覆盖后端配置：
+                      {syncDeleteQ.error instanceof Error ? syncDeleteQ.error.message : '请重试'}
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      loading={syncDeleteQ.isFetching}
+                      onClick={() => void syncDeleteQ.refetch()}
+                    >
+                      重试加载
+                    </Button>
+                  </div>
+                </InlineNote>
+              )}
+
+              {!syncDeleteQ.isError && !syncDeleteReady && (
+                <div className="text-xs text-[var(--fg-muted)]">正在加载 Emby 同步删除配置…</div>
+              )}
+
               <SettingSwitchTile
                 label="启用 Emby 同步删除"
                 description="Emby 删除影片时联动清理 STRM 与云端文件"
                 checked={syncDeleteEnabled}
+                disabled={!syncDeleteReady}
                 onCheckedChange={v => {
+                  if (!syncDeleteReady) return
                   setSyncDeleteEnabled(v)
                   setSyncDeleteDirty(true)
                 }}
               />
 
-              <div className={cn('space-y-1.5 transition-opacity', !syncDeleteEnabled && 'opacity-50 pointer-events-none')}>
+              <div
+                className={cn(
+                  'space-y-1.5 transition-opacity',
+                  (!syncDeleteReady || !syncDeleteEnabled) && 'opacity-50 pointer-events-none',
+                )}
+              >
                 <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">删片处理策略</div>
                 <div className="grid grid-cols-1 gap-1.5">
                   {SYNC_DELETE_MODE_OPTIONS.map(opt => {
@@ -657,8 +698,9 @@ export function MediaServerModal({
                       <button
                         key={opt.value}
                         type="button"
-                        disabled={!syncDeleteEnabled}
+                        disabled={!syncDeleteReady || !syncDeleteEnabled}
                         onClick={() => {
+                          if (!syncDeleteReady) return
                           setSyncDeleteMode(opt.value)
                           setSyncDeleteDirty(true)
                           if (opt.value !== 'auto_both') setAutoBothConfirmed(false)

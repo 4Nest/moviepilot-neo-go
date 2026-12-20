@@ -1876,9 +1876,24 @@ export function SubscribeFormDialog({
       }
 
       const parsedStartEp = Number(startEpisode)
+      const isStartEpCleared = mediaType !== '电影' && startEpisode.trim() === ''
       const validStartEp =
-        mediaType !== '电影' && startEpisode.trim() !== '' && Number.isFinite(parsedStartEp) && parsedStartEp > 0
+        mediaType !== '电影' && !isStartEpCleared && Number.isFinite(parsedStartEp) && parsedStartEp > 0
           ? Math.trunc(parsedStartEp)
+          : undefined
+      // 编辑态清空开始集数时显式传 start_episode: 0，确保 Go 后端 `if present["start_episode"]` 掩码能真正清空旧值
+      const submitStartEp: number | undefined =
+        validStartEp !== undefined ? validStartEp : isEdit && isStartEpCleared ? 0 : undefined
+
+      // 存在子版本时保留订阅既有 version_mode（如合法的 'any'），仅在清空所有子版本或未设置时回退默认值
+      const existingVersionMode = String(subscribe?.version_mode || '').trim().toLowerCase()
+      const resolvedVersionMode =
+        parsedVersionRules !== undefined
+          ? parsedVersionRules.length > 0
+            ? existingVersionMode === 'any' || existingVersionMode === 'all'
+              ? existingVersionMode
+              : 'all'
+            : 'any'
           : undefined
 
       // 编辑态提交时，已清空的字符串字段必须显式传 ""（而非 undefined 被 JSON 丢弃），
@@ -1900,7 +1915,7 @@ export function SubscribeFormDialog({
         season: mediaType === '电影' ? undefined : Number(season) || 1,
         total_episode: submitTotalEp,
         ...(submitManualTotalEp !== undefined ? { manual_total_episode: submitManualTotalEp } : {}),
-        start_episode: validStartEp,
+        start_episode: submitStartEp,
         quality: optionalString(quality),
         resolution: optionalString(resolution),
         effect: optionalString(effect),
@@ -1925,9 +1940,7 @@ export function SubscribeFormDialog({
         custom_words: optionalString(customWords),
         episode_offset: optionalString(episodeOffset),
         version_rules: parsedVersionRules,
-        ...(parsedVersionRules !== undefined
-          ? { version_mode: parsedVersionRules.length > 0 ? 'all' : 'any' }
-          : {}),
+        ...(resolvedVersionMode !== undefined ? { version_mode: resolvedVersionMode } : {}),
       }
 
       if (isEdit && subscribe?.state) {

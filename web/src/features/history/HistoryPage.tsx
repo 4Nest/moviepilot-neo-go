@@ -448,14 +448,16 @@ export default function HistoryPage() {
     }
   }, [deleteTargets])
 
-  // 搜索防抖 300ms
+  // 搜索防抖 300ms：仅当规范化搜索词真正变化时才更新并重置回第 1 页，避免首屏挂载 300ms 内翻页被踢回第 1 页
+  const trimmedSearchInput = searchInput.trim()
   useEffect(() => {
+    if (trimmedSearchInput === debouncedSearch) return
     const t = window.setTimeout(() => {
-      setDebouncedSearch(searchInput.trim())
+      setDebouncedSearch(trimmedSearchInput)
       setPage(1)
     }, 300)
     return () => window.clearTimeout(t)
-  }, [searchInput])
+  }, [trimmedSearchInput, debouncedSearch])
 
   // 状态分段与关键词搜索正交叠加；同时兼容用户在「全部」下手动输入「成功」/「失败」
   const effectiveQuery = useMemo(() => {
@@ -602,11 +604,23 @@ export default function HistoryPage() {
         })
       }
 
+      const clampPageAfterDelete = () => {
+        if (result.deletedIds.length === 0 || page <= 1) return
+        const deletedSet = new Set(result.deletedIds)
+        const currentList = historyQ.data?.list || []
+        const currentTotal = historyQ.data?.total || 0
+        const currentTotalPages = Math.max(1, Math.ceil(currentTotal / pageSize))
+        if (page >= currentTotalPages && currentList.length > 0 && currentList.every(r => deletedSet.has(r.id))) {
+          setPage(Math.max(1, page - 1))
+        }
+      }
+
       if (result.aborted) {
         toast.warning(
           `已停止剩余删除：已删除 ${result.okCount} 条${result.failCount > 0 ? `，失败 ${result.failCount} 条` : ''}，剩余 ${result.remaining} 条未处理`,
         )
         removeDeletedFromSelection()
+        clampPageAfterDelete()
         setDeleteTargets([])
         void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
         return
@@ -620,6 +634,7 @@ export default function HistoryPage() {
         )
         if (result.okCount > 0) {
           removeDeletedFromSelection()
+          clampPageAfterDelete()
           setDeleteTargets([])
           void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
         }
@@ -646,6 +661,7 @@ export default function HistoryPage() {
         toast.success(`已删除 ${result.okCount} 条历史记录${scopeHint}`)
       }
       removeDeletedFromSelection()
+      clampPageAfterDelete()
       setDeleteTargets([])
       void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
     },
@@ -678,9 +694,18 @@ export default function HistoryPage() {
   const rows = useMemo(() => historyQ.data?.list || [], [historyQ.data?.list])
   const total = historyQ.data?.total || 0
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
-  const beginIndex = total === 0 ? 0 : (page - 1) * pageSize + 1
-  const endIndex = Math.min(total, page * pageSize)
-  const paginationItems = useMemo(() => buildPaginationItems(page, totalPages), [page, totalPages])
+  const effectivePage = Math.min(page, totalPages)
+  const beginIndex = total === 0 ? 0 : (effectivePage - 1) * pageSize + 1
+  const endIndex = Math.min(total, effectivePage * pageSize)
+  const paginationItems = useMemo(() => buildPaginationItems(effectivePage, totalPages), [effectivePage, totalPages])
+
+  // 当总页数收缩（如删除末页末条、外部删除或切换每页条数）导致当前页越界时，钳制回 [1, totalPages]
+  useEffect(() => {
+    if (!historyQ.data || historyQ.isPlaceholderData) return
+    if (page > totalPages) {
+      setPage(totalPages)
+    }
+  }, [historyQ.data, historyQ.isPlaceholderData, page, totalPages])
 
   // 搜索建议词（当前页作品名去重；状态筛选已独立至 SegmentedControl）
   const searchSuggestions = useMemo(() => {

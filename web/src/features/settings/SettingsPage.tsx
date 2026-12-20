@@ -2241,6 +2241,7 @@ export default function SettingsPage() {
       return
     }
     const nextList = [...mediaServers]
+    const savedIndex = msModal.index >= 0 ? msModal.index : nextList.length
     if (msModal.index >= 0) {
       const prevId = mediaServers[msModal.index]?.id
       nextList[msModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
@@ -2248,19 +2249,25 @@ export default function SettingsPage() {
       nextList.push(next)
     }
     setSavingSection('ms-modal')
+    let mediaServersSaved = false
     try {
       const res: any = await api.post('system/setting/MediaServers', nextList)
       if (res && typeof res === 'object' && res.success === false) {
         toast.error(res.message || `保存媒体服务器 ${next.name} 失败`)
         return
       }
+      // 主列表已持久化，立即同步本地状态与新增项索引，避免后续联动保存失败导致下次提交用旧快照覆写丢失实例
+      mediaServersSaved = true
+      setMediaServers(nextList)
+      setMsModal(prev => (prev.open && prev.index < 0 ? { ...prev, index: savedIndex } : prev))
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       if (extra?.syncDelete) {
         const sdRes: any = await api.post('cloud/sync-delete/config', {
           enabled: extra.syncDelete.enabled,
           mode: extra.syncDelete.mode,
         })
         if (sdRes && typeof sdRes === 'object' && sdRes.success === false) {
-          toast.error(sdRes.message || '保存 Emby 同步删除策略失败')
+          toast.error(`媒体服务器 ${next.name} 已保存，但${sdRes.message || '保存 Emby 同步删除策略失败'}`)
           return
         }
         void queryClient.invalidateQueries({ queryKey: ['cloud', 'sync-delete'] })
@@ -2279,12 +2286,11 @@ export default function SettingsPage() {
         setField('plex_local_refresh', extra.plexLocalRefresh)
         void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
       }
-      setMediaServers(nextList)
       setMsModal({ open: false, index: -1, item: null })
       toast.success(`已保存媒体服务器 ${next.name}`)
-      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : `保存媒体服务器 ${next.name} 失败`)
+      const msg = err instanceof Error ? err.message : `保存媒体服务器 ${next.name} 失败`
+      toast.error(mediaServersSaved ? `媒体服务器 ${next.name} 已保存，但${msg}` : msg)
     } finally {
       setSavingSection(null)
     }

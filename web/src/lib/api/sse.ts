@@ -74,6 +74,7 @@ export function parseSSEBuffer(buffer: string): { events: SSEMessage[]; remainde
 }
 
 const STABLE_CONNECTION_RESET_MS = 5000
+const MIN_SERVER_RETRY_MS = 1000
 
 /**
  * 基于 fetch() + ReadableStream 的认证 SSE 客户端：
@@ -155,9 +156,8 @@ export function createFetchSSE(path: string, options: FetchSSEOptions): FetchSSE
       onOpen?.()
       if (closed) return
 
-      // 仅在收到首条有效 SSE 事件或连接稳定存活超过阈值后才归零退避计数，
-      // 避免服务端持续返回 200 空流导致 retryCount 每次被重置进而触发 1s 无限重连风暴。
-      let receivedEvent = false
+      // 仅在连接稳定存活超过阈值后才归零退避计数，避免服务端持续返回 200 空流
+      // 或下发首条事件后瞬断导致 retryCount 每次被重置进而击穿 maxRetries。
       clearStabilityTimer()
       stabilityTimer = setTimeout(() => {
         stabilityTimer = null
@@ -179,13 +179,10 @@ export function createFetchSSE(path: string, options: FetchSSEOptions): FetchSSE
           buffer = remainder
 
           for (const evt of events) {
-            if (!receivedEvent) {
-              receivedEvent = true
-              retryCount = 0
-              clearStabilityTimer()
-            }
             if (evt.id !== undefined) lastEventId = evt.id
-            if (evt.retry !== undefined) serverRetryMs = evt.retry
+            if (evt.retry !== undefined) {
+              serverRetryMs = Math.max(MIN_SERVER_RETRY_MS, evt.retry)
+            }
             onEvent(evt)
           }
         }
@@ -225,7 +222,10 @@ export function createFetchSSE(path: string, options: FetchSSEOptions): FetchSSE
 
   const scheduleReconnect = (err: Error) => {
     retryCount += 1
-    const backoff = serverRetryMs ?? Math.min(initialRetryMs * 2 ** (retryCount - 1), maxRetryMs)
+    const backoff =
+      serverRetryMs !== null
+        ? Math.max(MIN_SERVER_RETRY_MS, serverRetryMs)
+        : Math.min(initialRetryMs * 2 ** (retryCount - 1), maxRetryMs)
     onError?.(err, backoff)
     timer = setTimeout(() => {
       if (!closed) void connect()

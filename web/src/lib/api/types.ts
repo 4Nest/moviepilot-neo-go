@@ -469,6 +469,7 @@ export interface SubscribeItem {
   user_note?: string
   note?: string | Record<string, unknown> | null
   current_priority?: number
+  version_mode?: string
   version_rules?: SubscribeVersionRule[]
   version_progress?: Record<
     string,
