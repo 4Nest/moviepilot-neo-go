@@ -1452,4 +1452,55 @@ func assertExtensionTablesPG(t *testing.T, ctx context.Context, d *DB) {
 	if err != nil || !claimed {
 		t.Fatalf("ClaimEmbyDeleteConfirm 失败: claimed=%v err=%v", claimed, err)
 	}
+
+	// Issue #182/#184 PG17 验证：同 (storage_slug, remote_file_id) 非分享迁移 Upsert 零 23505 冲突 + executing_at / last_error / persist_failed 保护
+	if err := d.UpsertStrmRecord(ctx, &domain.StrmRecord{
+		StrmPath:     "/strm/u115/OldPath/SignalZero.strm",
+		MediaRelPath: "OldPath/SignalZero.mkv",
+		StorageSlug:  "u115",
+		RemoteFileID: "pg-fid-shared-01",
+		PickCode:     "pg-pc-01",
+		CloudPath:    "/media/OldPath/SignalZero.mkv",
+		Source:       "organize",
+	}); err != nil {
+		t.Fatalf("PG17 首次写入 strm_record 失败: %v", err)
+	}
+	if err := d.UpsertStrmRecord(ctx, &domain.StrmRecord{
+		StrmPath:     "/strm/u115/NewPath/SignalZero.strm",
+		MediaRelPath: "NewPath/SignalZero.mkv",
+		StorageSlug:  "u115",
+		RemoteFileID: "pg-fid-shared-01",
+		PickCode:     "pg-pc-01",
+		CloudPath:    "/media/NewPath/SignalZero.mkv",
+		Source:       "life_event",
+	}); err != nil {
+		t.Fatalf("PG17 同 remote_file_id 迁新路径 Upsert 不应触发 23505: %v", err)
+	}
+	sharedList, err := d.ListStrmsByRemoteFileID(ctx, "u115", "pg-fid-shared-01")
+	if err != nil || len(sharedList) != 1 || sharedList[0].StrmPath != "/strm/u115/NewPath/SignalZero.strm" {
+		t.Fatalf("PG17 同 remote_file_id 应收敛为唯一新路径: list=%+v err=%v", sharedList, err)
+	}
+
+	confirmID2, err := d.CreateEmbyDeleteConfirm(ctx, &EmbyDeleteConfirmRecord{
+		ServerName: "EmbyMain",
+		ItemID:     "item-del-2",
+		ItemName:   "Signal Zero 2",
+		Status:     "pending",
+	})
+	if err != nil || confirmID2 <= 0 {
+		t.Fatalf("PG17 CreateEmbyDeleteConfirm 失败: id=%d err=%v", confirmID2, err)
+	}
+	if ok, err := d.ClaimEmbyDeleteConfirm(ctx, confirmID2, "pending", "executing"); err != nil || !ok {
+		t.Fatalf("PG17 ClaimEmbyDeleteConfirm(executing) 失败: ok=%v err=%v", ok, err)
+	}
+	gotExec, err := d.GetEmbyDeleteConfirmByID(ctx, confirmID2)
+	if err != nil || gotExec == nil || gotExec.ExecutingAt == nil {
+		t.Fatalf("PG17 executing_at 应已落库: rec=%+v err=%v", gotExec, err)
+	}
+	if err := d.UpdateEmbyDeleteConfirmLastError(ctx, confirmID2, EmbyDeletePersistFailedPrefix+" pg test"); err != nil {
+		t.Fatalf("PG17 UpdateEmbyDeleteConfirmLastError 失败: %v", err)
+	}
+	if resetN, err := d.ResetExecutingEmbyDeleteConfirms(ctx); err != nil || resetN != 0 {
+		t.Fatalf("PG17 [persist_failed] 记录不应被 ResetExecutingEmbyDeleteConfirms 复位: resetN=%d err=%v", resetN, err)
+	}
 }

@@ -107,6 +107,7 @@ type WebhookProcessor struct {
 	ConfirmStore            DeleteConfirmStore
 	StrmStore               domain.StrmMetaStore
 	FindStrmsByPrefix       func(ctx context.Context, pathPrefix string) ([]domain.StrmRecord, error)
+	SelfDeleteSuppressor    *SelfDeleteSuppressor
 	Notifier                domain.NotificationSender
 	Publisher               domain.EventPublisher
 	OnExecuteDelete         DeleteActionCallback
@@ -900,6 +901,7 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 	mappedPath := mapEmbyPathToLocal(ev.ItemPath, pol.EmbyPathPrefix, pol.LocalStrmRoot)
 	allowedRoots := pol.effectiveAllowedStrmRoots()
 	var cloudPath, strmPath string
+	var resolvedTargetStrms []string
 	if mappedPath != "" {
 		if domain.HasDotDotSegment(mappedPath) {
 			if p.Logger != nil {
@@ -930,26 +932,40 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 				}
 			}
 			strmPath = mappedPath
+			if strmPath != "" {
+				resolvedTargetStrms = append(resolvedTargetStrms, strmPath)
+			}
 		}
 		if p.StrmStore != nil {
 			if rec, _ := p.StrmStore.GetStrmByPath(ctx, mappedPath); rec != nil {
 				cloudPath = rec.CloudPath
 				strmPath = rec.StrmPath
+				if strmPath != "" && len(resolvedTargetStrms) == 0 {
+					resolvedTargetStrms = append(resolvedTargetStrms, strmPath)
+				}
 			} else if ev.ItemPath != "" && ev.ItemPath != mappedPath {
 				if rec, _ := p.StrmStore.GetStrmByPath(ctx, ev.ItemPath); rec != nil {
 					cloudPath = rec.CloudPath
 					strmPath = rec.StrmPath
+					if strmPath != "" && len(resolvedTargetStrms) == 0 {
+						resolvedTargetStrms = append(resolvedTargetStrms, strmPath)
+					}
 				}
 			}
 		}
-		// 若为整剧/整季/电影目录，按路径前缀检索首个关联 STRM，填充摘要以便日志与云端联动
+		// 若为整剧/整季/电影目录，按路径前缀检索关联 STRM，填充摘要以便日志与云端联动
 		if strmPath == "" && p.FindStrmsByPrefix != nil {
 			if matches, _ := p.FindStrmsByPrefix(ctx, mappedPath); len(matches) > 0 {
 				strmPath = mappedPath
 				cloudPath = matches[0].CloudPath
 				if len(matches) > 1 {
-					// 多文件目录场景：取共同父目录作为云端目录展示
+					// 多文件目录场景：取共同父目录作为云端目录展示（执行器严禁在 targets 为空时直接按该目录删云端）
 					cloudPath = filepath.ToSlash(filepath.Dir(matches[0].CloudPath))
+				}
+				for _, m := range matches {
+					if sp := strings.TrimSpace(m.StrmPath); sp != "" {
+						resolvedTargetStrms = append(resolvedTargetStrms, sp)
+					}
 				}
 			}
 		}
@@ -969,6 +985,26 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 				}
 				return nil, fmt.Errorf("mediaserver: 拒绝越界 STRM 删片路径 %q: %w", strmPath, boundErr)
 			}
+		}
+	}
+
+	// Issue #182/#184 防线 2：拦截 MP 内部主动清理 .strm 引发的 Emby media_del 自删回环，
+	// 绝不创建 emby_delete_confirm、绝不执行同步删云端、绝不刷屏通知。
+	if p.SelfDeleteSuppressor != nil {
+		if suppressed, matchReason := p.SelfDeleteSuppressor.MatchWebhookTarget(mappedPath, strmPath, cloudPath, resolvedTargetStrms); suppressed {
+			if p.Logger != nil {
+				p.Logger.InfoContext(ctx, fmt.Sprintf("忽略 MP 内部自删触发的 Emby 删片回环事件：%s", firstNonEmpty(ev.ItemName, filepath.Base(strmPath), filepath.Base(mappedPath))),
+					"reason", "suppressed_self_delete",
+					"match_reason", matchReason,
+					"server", ev.ServerName,
+					"title", ev.ItemName,
+					"item_path", ev.ItemPath,
+					"mapped_path", mappedPath,
+					"strm_path", strmPath,
+					"cloud_path", cloudPath,
+				)
+			}
+			return nil, nil
 		}
 	}
 
@@ -1108,16 +1144,57 @@ func (p *WebhookProcessor) invokeExecuteDeleteSafe(execCtx context.Context, rec 
 	return p.OnExecuteDelete(execCtx, rec, deleteCloud)
 }
 
+func sanitizeDeleteLastError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r", " "), "\n", " "))
+	if len(msg) > 480 {
+		msg = msg[:480] + "..."
+	}
+	return msg
+}
+
+func (p *WebhookProcessor) persistExecutedStatus(execCtx context.Context, id int64) error {
+	backoffs := []time.Duration{0, 50 * time.Millisecond, 150 * time.Millisecond}
+	var lastErr error
+	for _, wait := range backoffs {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		okCtx, okCancel := p.newStatusPersistContext(execCtx)
+		lastErr = p.ConfirmStore.UpdateStatus(okCtx, id, "executed", "")
+		okCancel()
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+func (p *WebhookProcessor) persistLastError(execCtx context.Context, id int64, msg string) {
+	if p == nil || p.ConfirmStore == nil || id <= 0 {
+		return
+	}
+	errStore, ok := p.ConfirmStore.(DeleteConfirmErrorStore)
+	if !ok {
+		return
+	}
+	eCtx, eCancel := p.newStatusPersistContext(execCtx)
+	_ = errStore.UpdateLastError(eCtx, id, msg)
+	eCancel()
+}
+
 func (p *WebhookProcessor) runAutoDelete(execCtx context.Context, rec DeleteConfirmRecord, pol SyncDeletePolicy, deleteCloud bool) autoDeleteOutcome {
 	id := rec.ID
 	execErr := p.invokeExecuteDeleteSafe(execCtx, &rec, deleteCloud)
 	if execErr == nil {
-		okCtx, okCancel := p.newStatusPersistContext(execCtx)
-		uerr := p.ConfirmStore.UpdateStatus(okCtx, id, "executed", "")
-		okCancel()
+		uerr := p.persistExecutedStatus(execCtx, id)
 		if uerr != nil {
-			// BUG-242：删除已真实执行但 executed 持久化失败时，绝不恢复为 pending（防止 ApproveDelete 重入重复删片），也不发完成通知
+			// BUG-242：删除已真实执行但 executed 持久化失败时，绝不恢复为 pending，
+			// 同时落盘 [persist_failed] 保护标记防服务重启后复活二次误删，也不发完成通知
 			p.markPersistFailed(id)
+			p.persistLastError(execCtx, id, PersistFailedErrorPrefix+" "+sanitizeDeleteLastError(uerr))
 			p.releaseDeleteSlot(id)
 			if p.Logger != nil {
 				p.Logger.ErrorContext(execCtx, fmt.Sprintf("Emby 自动同步删除已执行但状态落库失败（保留 executing 防止重复执行）：%s", rec.ItemName),
@@ -1131,6 +1208,7 @@ func (p *WebhookProcessor) runAutoDelete(execCtx context.Context, rec DeleteConf
 		}
 		p.releaseDeleteSlot(id)
 		rec.Status = "executed"
+		rec.LastError = ""
 		modeLabel := "自动仅删本地 STRM"
 		if deleteCloud {
 			modeLabel = "自动同步删 STRM + 115 云端"
@@ -1153,10 +1231,14 @@ func (p *WebhookProcessor) runAutoDelete(execCtx context.Context, rec DeleteConf
 		return autoDeleteOutcome{rec: rec}
 	}
 
-	// 自动执行回调失败/超时/panic 时，必须使用独立的超时上下文回滚为 pending，严禁复用已取消的业务 ctx
+	// 自动执行回调失败/超时/panic 时，必须使用独立的超时上下文回滚为 pending 并落盘脱敏错误摘要，严禁复用已取消的业务 ctx
+	lastErrSummary := sanitizeDeleteLastError(execErr)
 	rbCtx, rbCancel := p.newStatusPersistContext(execCtx)
 	rollbackErr := p.ConfirmStore.UpdateStatus(rbCtx, id, "pending", "")
 	rbCancel()
+	if rollbackErr == nil {
+		p.persistLastError(execCtx, id, lastErrSummary)
+	}
 	p.releaseDeleteSlot(id)
 	if rollbackErr != nil {
 		if p.Logger != nil {
@@ -1170,6 +1252,7 @@ func (p *WebhookProcessor) runAutoDelete(execCtx context.Context, rec DeleteConf
 		}
 	}
 	rec.Status = "pending"
+	rec.LastError = lastErrSummary
 	if p.Logger != nil {
 		p.Logger.WarnContext(execCtx, fmt.Sprintf("Emby 自动同步删除失败，已转为待确认：%s", rec.ItemName),
 			"server", rec.ServerName, "title", rec.ItemName, "confirm_id", id, "error", execErr.Error())
@@ -1322,10 +1405,14 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 		defer cancelExec()
 
 		if execErr := p.invokeExecuteDeleteSafe(execCtx, &taskRec, deleteCloud); execErr != nil {
-			// 执行回调失败/超时/panic 时，必须使用独立的超时上下文将状态回滚为 pending，允许用户重试
+			// 执行回调失败/超时/panic 时，必须使用独立的超时上下文将状态回滚为 pending 并持久化脱敏错误摘要，允许用户重试
+			lastErrSummary := sanitizeDeleteLastError(execErr)
 			rbCtx, rbCancel := p.newStatusPersistContext(execCtx)
 			rbErr := p.ConfirmStore.UpdateStatus(rbCtx, id, "pending", "")
 			rbCancel()
+			if rbErr == nil {
+				p.persistLastError(execCtx, id, lastErrSummary)
+			}
 			p.releaseDeleteSlot(id)
 			if p.Logger != nil {
 				attrs := []any{
@@ -1342,11 +1429,10 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 			return
 		}
 
-		okCtx, okCancel := p.newStatusPersistContext(execCtx)
-		uerr := p.ConfirmStore.UpdateStatus(okCtx, id, "executed", "")
-		okCancel()
+		uerr := p.persistExecutedStatus(execCtx, id)
 		if uerr != nil {
 			p.markPersistFailed(id)
+			p.persistLastError(execCtx, id, PersistFailedErrorPrefix+" "+sanitizeDeleteLastError(uerr))
 			p.releaseDeleteSlot(id)
 			if p.Logger != nil {
 				p.Logger.ErrorContext(execCtx, fmt.Sprintf("删片二次审批已执行但状态落库失败（保留 executing 防止重复执行）：%s", taskRec.ItemName),
@@ -1359,6 +1445,7 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 		}
 		p.releaseDeleteSlot(id)
 		taskRec.Status = "executed"
+		taskRec.LastError = ""
 		if p.Logger != nil {
 			mode := "仅删 STRM"
 			if deleteCloud {

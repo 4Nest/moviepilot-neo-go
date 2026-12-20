@@ -232,6 +232,10 @@ func (s *dbDeleteConfirmStore) UpdateStatus(ctx context.Context, id int64, statu
 	return s.db.UpdateEmbyDeleteConfirmStatus(ctx, id, status, tgMsgID)
 }
 
+func (s *dbDeleteConfirmStore) UpdateLastError(ctx context.Context, id int64, lastError string) error {
+	return s.db.UpdateEmbyDeleteConfirmLastError(ctx, id, lastError)
+}
+
 func (s *dbDeleteConfirmStore) ResetAllExecuting(ctx context.Context) (int64, error) {
 	return s.db.ResetExecutingEmbyDeleteConfirms(ctx)
 }
@@ -242,17 +246,19 @@ func (s *dbDeleteConfirmStore) ResetStaleExecuting(ctx context.Context, olderTha
 
 func toMediaServerDeleteConfirm(r db.EmbyDeleteConfirmRecord) *mediaserver.DeleteConfirmRecord {
 	return &mediaserver.DeleteConfirmRecord{
-		ID:         r.ID,
-		ServerName: r.ServerName,
-		ItemID:     r.ItemID,
-		ItemName:   r.ItemName,
-		ItemPath:   r.ItemPath,
-		CloudPath:  r.CloudPath,
-		StrmPath:   r.StrmPath,
-		EventRaw:   r.EventRaw,
-		Status:     r.Status,
-		TGMsgID:    r.TGMsgID,
-		CreatedAt:  r.CreatedAt,
+		ID:          r.ID,
+		ServerName:  r.ServerName,
+		ItemID:      r.ItemID,
+		ItemName:    r.ItemName,
+		ItemPath:    r.ItemPath,
+		CloudPath:   r.CloudPath,
+		StrmPath:    r.StrmPath,
+		EventRaw:    r.EventRaw,
+		Status:      r.Status,
+		TGMsgID:     r.TGMsgID,
+		ExecutingAt: r.ExecutingAt,
+		LastError:   r.LastError,
+		CreatedAt:   r.CreatedAt,
 	}
 }
 

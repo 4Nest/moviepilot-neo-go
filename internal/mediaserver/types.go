@@ -133,19 +133,24 @@ type WebhookEvent struct {
 	Raw        map[string]any `json:"raw,omitempty"`
 }
 
+// PersistFailedErrorPrefix 标记“删片已成功但终态 executed 落库失败”的持久化保护前缀（BUG-242）。
+const PersistFailedErrorPrefix = "[persist_failed]"
+
 // DeleteConfirmRecord 对应数据库 emby_delete_confirm 表。
 type DeleteConfirmRecord struct {
-	ID         int64     `json:"id"`
-	ServerName string    `json:"server_name"`
-	ItemID     string    `json:"item_id"`
-	ItemName   string    `json:"item_name"`
-	ItemPath   string    `json:"item_path"`
-	CloudPath  string    `json:"cloud_path,omitempty"`
-	StrmPath   string    `json:"strm_path,omitempty"`
-	EventRaw   string    `json:"event_raw,omitempty"`
-	Status     string    `json:"status"` // pending | executing | executed | rejected
-	TGMsgID    string    `json:"tg_msg_id,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID          int64      `json:"id"`
+	ServerName  string     `json:"server_name"`
+	ItemID      string     `json:"item_id"`
+	ItemName    string     `json:"item_name"`
+	ItemPath    string     `json:"item_path"`
+	CloudPath   string     `json:"cloud_path,omitempty"`
+	StrmPath    string     `json:"strm_path,omitempty"`
+	EventRaw    string     `json:"event_raw,omitempty"`
+	Status      string     `json:"status"` // pending | executing | executed | rejected
+	TGMsgID     string     `json:"tg_msg_id,omitempty"`
+	ExecutingAt *time.Time `json:"executing_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 // DeleteConfirmStore 窄存储接口：由 L4 装配 internal/db 的 emby_delete_confirm 表操作。
@@ -154,6 +159,11 @@ type DeleteConfirmStore interface {
 	GetByID(ctx context.Context, id int64) (*DeleteConfirmRecord, error)
 	ListPending(ctx context.Context) ([]DeleteConfirmRecord, error)
 	UpdateStatus(ctx context.Context, id int64, status string, tgMsgID string) error
+}
+
+// DeleteConfirmErrorStore 可选扩展接口：支持持久化记录最近一次同步删除失败摘要或 [persist_failed] 保护标记。
+type DeleteConfirmErrorStore interface {
+	UpdateLastError(ctx context.Context, id int64, lastError string) error
 }
 
 // DeleteConfirmClaimer 可选扩展接口：支持原子 CAS 将 pending 记录占位为 executing/rejected，杜绝并发重复审批。
@@ -226,6 +236,11 @@ func (s *MemoryDeleteConfirmStore) ClaimPending(_ context.Context, id int64, toS
 		return nil, ErrDeleteNotPending
 	}
 	r.Status = toStatus
+	if toStatus == "executing" {
+		now := time.Now().UTC()
+		r.ExecutingAt = &now
+		r.LastError = ""
+	}
 	cp := *r
 	return &cp, nil
 }
@@ -242,10 +257,28 @@ func (s *MemoryDeleteConfirmStore) UpdateStatus(_ context.Context, id int64, sta
 	}
 	if status != "" {
 		r.Status = status
+		if status == "executing" {
+			now := time.Now().UTC()
+			r.ExecutingAt = &now
+			r.LastError = ""
+		} else if status == "executed" || status == "rejected" {
+			r.LastError = ""
+		}
 	}
 	if tgMsgID != "" {
 		r.TGMsgID = tgMsgID
 	}
+	return nil
+}
+
+func (s *MemoryDeleteConfirmStore) UpdateLastError(_ context.Context, id int64, lastError string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.records[id]
+	if r == nil {
+		return nil
+	}
+	r.LastError = strings.TrimSpace(lastError)
 	return nil
 }
 
@@ -254,7 +287,7 @@ func (s *MemoryDeleteConfirmStore) ResetAllExecuting(_ context.Context) (int64, 
 	defer s.mu.Unlock()
 	var count int64
 	for _, r := range s.records {
-		if r.Status == "executing" {
+		if r.Status == "executing" && !strings.HasPrefix(strings.TrimSpace(r.LastError), PersistFailedErrorPrefix) {
 			r.Status = "pending"
 			count++
 		}
@@ -275,7 +308,14 @@ func (s *MemoryDeleteConfirmStore) ResetStaleExecuting(_ context.Context, olderT
 		if r.Status != "executing" || exclude[r.ID] {
 			continue
 		}
-		if !cutoff.IsZero() && !r.CreatedAt.IsZero() && !r.CreatedAt.UTC().Before(cutoff) {
+		if strings.HasPrefix(strings.TrimSpace(r.LastError), PersistFailedErrorPrefix) {
+			continue
+		}
+		refTime := r.CreatedAt
+		if r.ExecutingAt != nil && !r.ExecutingAt.IsZero() {
+			refTime = *r.ExecutingAt
+		}
+		if !cutoff.IsZero() && !refTime.IsZero() && !refTime.UTC().Before(cutoff) {
 			continue
 		}
 		r.Status = "pending"

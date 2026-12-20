@@ -414,6 +414,12 @@ type CloudFileCacheDeleter interface {
 	DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID string) error
 }
 
+// CloudFileCachePathDeleter 是 StrmStore 的可选增强接口，仅当缓存路径与预期旧路径一致时才删除缓存，
+// 防止旧文件已被移走返回幂等 nil 时误删新路径对应的 cloud_file_cache 节点。
+type CloudFileCachePathDeleter interface {
+	DeleteCloudFileCacheIfPathMatches(ctx context.Context, storageSlug, remoteFileID, expectedCloudPath string) error
+}
+
 // LocalMediaProber 抽象本地 5ms 快速媒体头探测（由 L4 注入 internal/metainfo/probe.go）。
 type LocalMediaProber interface {
 	ProbeLocal(ctx context.Context, localPath string) (*domain.StrmMediaInfo, error)
@@ -443,10 +449,11 @@ type TransferChainDeps struct {
 	Prober                  LocalMediaProber
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
-	Refresher           domain.MediaServerRefresher
-	Scraper             TransferMetadataScraper
-	Events               domain.EventPublisher
-	Logger               *slog.Logger
+	Refresher               domain.MediaServerRefresher
+	Scraper                 TransferMetadataScraper
+	Events                  domain.EventPublisher
+	OnBeforeSelfDelete      func(paths ...string)
+	Logger                  *slog.Logger
 	UploadPolicy         *domain.Cloud115UploadPolicy
 	// ShutdownGraceTimeout 指定优雅停机等待在途异步上传与整理收尾的最大宽限时长（零值按 ctx 剩余预算自动切分）。
 	ShutdownGraceTimeout time.Duration
@@ -3579,7 +3586,9 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 						}
 					} else {
 						if oldFID != "" {
-							if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
+							if pathCacheDel, ok := c.deps.StrmStore.(CloudFileCachePathDeleter); ok {
+								_ = pathCacheDel.DeleteCloudFileCacheIfPathMatches(ctx, oldStorage, oldFID, oldCloud)
+							} else if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
 								_ = cacheDel.DeleteCloudFileCache(ctx, oldStorage, oldFID)
 							}
 						}
@@ -3607,6 +3616,9 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 			if !seenStrm[cleanOldStrm] {
 				seenStrm[cleanOldStrm] = true
 				var strmErr error
+				if c.deps.OnBeforeSelfDelete != nil {
+					c.deps.OnBeforeSelfDelete(cleanOldStrm)
+				}
 				if deleter, ok := c.deps.StrmWriter.(StrmDeleter); ok {
 					strmErr = deleter.SafeDeleteStrm(ctx, cleanOldStrm)
 				} else if strings.HasSuffix(strings.ToLower(cleanOldStrm), ".strm") {
@@ -3663,6 +3675,9 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
 					}
 					if c.deps.Refresher != nil {
+						if c.deps.OnBeforeSelfDelete != nil {
+							c.deps.OnBeforeSelfDelete(cleanOldStrm)
+						}
 						if dr, ok := c.deps.Refresher.(interface {
 							ScheduleDeleteRefresh(context.Context, string, string, domain.MediaType) error
 						}); ok {
