@@ -45,6 +45,7 @@ func TestSanitizeRenameDict(t *testing.T) {
 			"title":             "Fate/stay night",
 			"en_title":          "Face/Off",
 			"original_title":    `Top Gun: Maverick\Special`,
+			"original_name":     `Series/S01\Demo: Episode 01`,
 			"org_string":        "Show.Name/Part.1\\1080p\x00\n",
 			"audioCodec":        "DTS:X 7.1",
 			"title_year":        "Fate/stay night (2014)",
@@ -55,6 +56,7 @@ func TestSanitizeRenameDict(t *testing.T) {
 			"title":             "Fate stay night",
 			"en_title":          "Face Off",
 			"original_title":    "Top Gun： Maverick Special",
+			"original_name":     "Series S01 Demo： Episode 01",
 			"org_string":        "Show.Name Part.1 1080p",
 			"audioCodec":        "DTS-X 7.1",
 			"title_year":        "Fate stay night (2014)",
@@ -124,8 +126,8 @@ func TestSanitizeSingleSegment(t *testing.T) {
 }
 
 func TestWhitelistHelpers(t *testing.T) {
-	if !IsSingleSegmentRenameField("title") || !IsSingleSegmentRenameField("org_string") {
-		t.Fatalf("title 与 org_string 应属于单段清洗白名单")
+	if !IsSingleSegmentRenameField("title") || !IsSingleSegmentRenameField("org_string") || !IsSingleSegmentRenameField("original_name") {
+		t.Fatalf("title、org_string 与 original_name 应属于单段清洗白名单")
 	}
 	if IsSingleSegmentRenameField("category") {
 		t.Fatalf("category 不应属于单段清洗白名单")

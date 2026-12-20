@@ -398,7 +398,7 @@ func (s *LocalScraper) scrapeTVTarget(
 	tvShowDir := resolveTVShowRootDir(destDir)
 	seasonDir := resolveTVSeasonDir(destDir, tvShowDir)
 	season, episodes := resolveSeasonEpisodesForScrape(cleanDest, req)
-	primaryEpisode := 0
+	primaryEpisode := -1
 	if len(episodes) > 0 {
 		primaryEpisode = episodes[0]
 	}
@@ -483,7 +483,11 @@ func (s *LocalScraper) scrapeTVTarget(
 		var fetchErr error
 		seasonCal, epInfoMap, fetchErr = s.fetchSeasonAndEpisodesInfo(ctx, media.TMDBID, season, episodes, req.EpisodeGroup)
 		if fetchErr != nil {
-			recordWarn(fmt.Sprintf("拉取 TMDB 分集元数据失败（TMDB=%d S%02dE%02d）: %v", media.TMDBID, season, primaryEpisode, fetchErr),
+			epLabel := fmt.Sprintf("S%02d", season)
+			if primaryEpisode >= 0 {
+				epLabel = fmt.Sprintf("S%02dE%02d", season, primaryEpisode)
+			}
+			recordWarn(fmt.Sprintf("拉取 TMDB 分集元数据失败（TMDB=%d %s）: %v", media.TMDBID, epLabel, fetchErr),
 				"tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode, "dest", cleanDest, "error", fetchErr.Error())
 		}
 	}
@@ -535,13 +539,23 @@ func (s *LocalScraper) scrapeTVTarget(
 	}
 
 	// 4. 单集 / 多集 NFO（<video_stem>.nfo）
-	// 严禁把剧集级 TMDBID/IMDBID/UniqueIDs 填入单集节点，仅在具备单集自身 TMDB ID 时写入。
+	// 严禁把剧集级 TMDBID/IMDBID/UniqueIDs 填入单集节点，仅在具备单集自身 TMDB ID 时写入；
+	// <year> 优先取单集播出年份（air_date[:4]），避免跨年多季剧错写剧集首播年。
 	if needEpNFO {
 		epNodes := make([]scrapeNFOEpisode, 0, len(episodes))
+		seasonYear := ""
+		if seasonCal != nil {
+			seasonYear = extractYearStr(seasonCal.AirDate)
+		}
+		fallbackShowYear := strings.TrimSpace(media.Year)
+		if fallbackShowYear == "" {
+			fallbackShowYear = extractYearStr(media.ReleaseDate)
+		}
 		for _, epNum := range episodes {
 			epTitle := fmt.Sprintf("第 %d 集", epNum)
 			epPlot := media.Overview
-			epAired := media.ReleaseDate
+			epAired := ""
+			epYear := ""
 			epRating := media.VoteAverage
 			epRuntime := 0
 			epTMDBID := 0
@@ -555,6 +569,7 @@ func (s *LocalScraper) scrapeTVTarget(
 				}
 				if strings.TrimSpace(epInfo.AirDate) != "" {
 					epAired = strings.TrimSpace(epInfo.AirDate)
+					epYear = extractYearStr(epAired)
 				}
 				if epInfo.VoteAverage > 0 {
 					epRating = epInfo.VoteAverage
@@ -567,12 +582,19 @@ func (s *LocalScraper) scrapeTVTarget(
 					epUniqueIDs = []scrapeNFOUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(epInfo.TMDBID)}}
 				}
 			}
+			if epYear == "" {
+				if seasonYear != "" {
+					epYear = seasonYear
+				} else {
+					epYear = fallbackShowYear
+				}
+			}
 			epNodes = append(epNodes, scrapeNFOEpisode{
 				Title:     epTitle,
 				ShowTitle: media.Title,
 				Season:    season,
 				Episode:   epNum,
-				Year:      media.Year,
+				Year:      epYear,
 				TMDBID:    epTMDBID,
 				UniqueIDs: epUniqueIDs,
 				Plot:      epPlot,
@@ -841,7 +863,7 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 	)
 	wantEp := make(map[int]bool, len(episodes))
 	for _, ep := range episodes {
-		if ep > 0 {
+		if ep >= 0 {
 			wantEp[ep] = true
 		}
 	}
@@ -1076,9 +1098,9 @@ func extractSeasonFromAncestorDirs(destPath string) (int, bool) {
 func resolveSeasonEpisodeForScrape(destPath string, req LocalScrapeRequest) (season int, episode int) {
 	season, eps := resolveSeasonEpisodesForScrape(destPath, req)
 	if len(eps) > 0 {
-		episode = eps[0]
+		return season, eps[0]
 	}
-	return season, episode
+	return season, -1
 }
 
 func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (season int, episodes []int) {
@@ -1092,7 +1114,7 @@ func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (se
 	}
 
 	addEp := func(ep int) {
-		if ep <= 0 {
+		if ep < 0 {
 			return
 		}
 		for _, exist := range episodes {
@@ -1110,7 +1132,7 @@ func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (se
 			for _, ep := range req.Parsed.EpisodeList {
 				addEp(ep)
 			}
-		} else if req.Parsed.BeginEpisode != nil && *req.Parsed.BeginEpisode > 0 {
+		} else if req.Parsed.BeginEpisode != nil && *req.Parsed.BeginEpisode >= 0 {
 			startEp := *req.Parsed.BeginEpisode
 			endEp := startEp
 			if req.Parsed.EndEpisode != nil && *req.Parsed.EndEpisode > startEp && *req.Parsed.EndEpisode-startEp <= 20 {
@@ -1136,7 +1158,7 @@ func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (se
 				endStr = m[4]
 			}
 			endEp, err2 := strconv.Atoi(endStr)
-			if err1 == nil && err2 == nil && startEp > 0 && endEp >= startEp && endEp-startEp <= 20 {
+			if err1 == nil && err2 == nil && startEp >= 0 && endEp >= startEp && endEp-startEp <= 20 {
 				for e := startEp; e <= endEp; e++ {
 					addEp(e)
 				}
@@ -1150,14 +1172,14 @@ func resolveSeasonEpisodesForScrape(destPath string, req LocalScrapeRequest) (se
 			}
 		}
 		if len(episodes) == 0 {
-			if ep, err := strconv.Atoi(m[2]); err == nil && ep > 0 {
+			if ep, err := strconv.Atoi(m[2]); err == nil && ep >= 0 {
 				addEp(ep)
 			}
 		}
 	}
 	if len(episodes) == 0 {
 		if m := reFallbackEp.FindStringSubmatch(base); len(m) == 2 {
-			if ep, err := strconv.Atoi(m[1]); err == nil && ep > 0 {
+			if ep, err := strconv.Atoi(m[1]); err == nil && ep >= 0 {
 				addEp(ep)
 			}
 		}

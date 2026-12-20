@@ -3963,11 +3963,18 @@ func extractEpisodesFromParsed(parsed *domain.ParsedMedia) []int {
 		return nil
 	}
 	if len(parsed.EpisodeList) > 0 {
-		out := append([]int(nil), parsed.EpisodeList...)
-		sort.Ints(out)
-		return out
+		out := make([]int, 0, len(parsed.EpisodeList))
+		for _, ep := range parsed.EpisodeList {
+			if ep >= 0 {
+				out = append(out, ep)
+			}
+		}
+		if len(out) > 0 {
+			sort.Ints(out)
+			return out
+		}
 	}
-	if parsed.BeginEpisode != nil {
+	if parsed.BeginEpisode != nil && *parsed.BeginEpisode >= 0 {
 		start := *parsed.BeginEpisode
 		end := start
 		if parsed.EndEpisode != nil && *parsed.EndEpisode >= start {

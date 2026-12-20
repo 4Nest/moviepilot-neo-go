@@ -640,18 +640,17 @@ func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
 	s1 := 1
 	e1 := 1
 	mtype := domain.MediaTypeMovie
+	orgStr := "Fight.Club.1999.1080p.BluRay.x265-WiKi.mkv"
 	if isTV {
 		mtype = domain.MediaTypeTV
+		orgStr = "Fight.Club.S01E01.1999.1080p.BluRay.x265-WiKi.mkv"
 	}
 	samplePM := &domain.ParsedMedia{
+		OrgString:      orgStr,
 		Title:          "Fight Club",
 		ENName:         "Fight Club",
 		Year:           "1999",
 		Type:           mtype,
-		BeginSeason:    &s1,
-		BeginEpisode:   &e1,
-		TotalEpisode:   12,
-		SeasonEpisode:  "S01E01",
 		ResourcePix:    "1080p",
 		ResourceType:   "BluRay",
 		VideoEncode:    "H.265",
@@ -671,7 +670,13 @@ func validateRenameFormatTemplate(rawTpl string, isTV bool) string {
 		TMDBID:        550,
 		IMDBID:        "tt0137523",
 		Type:          mtype,
-		Season:        &s1,
+	}
+	if isTV {
+		samplePM.BeginSeason = &s1
+		samplePM.BeginEpisode = &e1
+		samplePM.TotalEpisode = 12
+		samplePM.SeasonEpisode = "S01E01"
+		sampleMedia.Season = &s1
 	}
 	ctxMap := metainfo.BuildRenameContext(samplePM, sampleMedia, ".mkv")
 	if _, err := metainfo.RenderRenamePath(trimmed, ctxMap, ""); err != nil {
