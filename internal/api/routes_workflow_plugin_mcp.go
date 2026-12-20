@@ -1811,15 +1811,17 @@ func (s *Server) handleListMCPKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
+type mcpCreateKeyRequest struct {
+	Name          string    `json:"name"`
+	Scopes        *[]string `json:"scopes,omitempty"`
+	ExpiresInDays int       `json:"expires_in_days,omitempty"`
+	ExpiresDays   int       `json:"expires_days,omitempty"`
+}
+
 func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p, _ := PrincipalFromContext(ctx)
-	var req struct {
-		Name          string    `json:"name"`
-		Scopes        *[]string `json:"scopes,omitempty"`
-		ExpiresInDays int       `json:"expires_in_days,omitempty"`
-		ExpiresDays   int       `json:"expires_days,omitempty"`
-	}
+	var req mcpCreateKeyRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "参数无效")
 		return

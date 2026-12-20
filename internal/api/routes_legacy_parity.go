@@ -76,10 +76,12 @@ func (s *Server) registerLegacyParityRoutes() {
 }
 
 func (s *Server) requireAdminOrResource(next http.HandlerFunc) http.HandlerFunc {
+	s.markPendingAuth(authLevelAdminOrResource)
 	return s.requireAuthOrResource(next, true)
 }
 
 func (s *Server) requireUserOrResource(next http.HandlerFunc) http.HandlerFunc {
+	s.markPendingAuth(authLevelUserOrResource)
 	return s.requireAuthOrResource(next, false)
 }
 
@@ -1625,23 +1627,25 @@ func collectTVScrapeTargets(rootDir string) (targets []string, warnings []string
 	return targets, warnings, nil
 }
 
+type mediaScrapeRequest struct {
+	Storage      string `json:"storage,omitempty"`
+	Path         string `json:"path"`
+	Name         string `json:"name,omitempty"`
+	Type         string `json:"type,omitempty"`
+	MediaSource  string `json:"media_source,omitempty"`
+	MediaID      string `json:"media_id,omitempty"`
+	TMDBID       int    `json:"tmdbid,omitempty"`
+	TypeName     string `json:"type_name,omitempty"`
+	EpisodeGroup string `json:"episode_group,omitempty"`
+}
+
 func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	storage := strings.ToLower(strings.TrimSpace(r.PathValue("storage")))
 	if storage == "" {
 		storage = "local"
 	}
-	var req struct {
-		Storage      string `json:"storage"`
-		Path         string `json:"path"`
-		Name         string `json:"name"`
-		Type         string `json:"type"`
-		MediaSource  string `json:"media_source"`
-		MediaID      string `json:"media_id"`
-		TMDBID       int    `json:"tmdbid"`
-		TypeName     string `json:"type_name"`
-		EpisodeGroup string `json:"episode_group"`
-	}
+	var req mediaScrapeRequest
 	if r.Body != nil {
 		rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024+1))
 		_ = r.Body.Close()

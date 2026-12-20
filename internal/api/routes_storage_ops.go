@@ -60,6 +60,15 @@ type storageDeleteRequest struct {
 	OnlyEmptyDir bool            `json:"only_empty_dir"`
 }
 
+type storageRenameRequest struct {
+	Storage   string `json:"storage"`
+	Path      string `json:"path"`
+	FileID    string `json:"fileid"`
+	Type      string `json:"type"`
+	NewName   string `json:"new_name"`
+	Recursive bool   `json:"recursive"`
+}
+
 type storageOpItemResult struct {
 	Name    string `json:"name,omitempty"`
 	Path    string `json:"path,omitempty"`
@@ -2095,14 +2104,7 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 // ==================== POST /api/v1/storage/rename（全存储护栏 + 云盘同名冲突 409 + 缓存清理 + 审计） ====================
 
 func (s *Server) handleStorageRenameOps(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Storage   string `json:"storage"`
-		Path      string `json:"path"`
-		FileID    string `json:"fileid"`
-		Type      string `json:"type"`
-		NewName   string `json:"new_name"`
-		Recursive bool   `json:"recursive"`
-	}
+	var req storageRenameRequest
 	if err := decodeJSONBody(r, &req); err != nil || strings.TrimSpace(req.NewName) == "" || (strings.TrimSpace(req.Path) == "" && strings.TrimSpace(req.FileID) == "") {
 		writeStorageOpError(w, http.StatusBadRequest, "重命名参数无效")
 		return
