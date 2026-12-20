@@ -1434,15 +1434,8 @@ func buildCookieCloudProxyTransport(base *http.Client, rawProxy string) *http.Tr
 	if proxyStr == "" {
 		return nil
 	}
-	if !strings.Contains(proxyStr, "://") {
-		proxyStr = "http://" + proxyStr
-	}
-	pu, err := url.Parse(proxyStr)
-	if err != nil || pu.Host == "" {
-		return nil
-	}
-	scheme := strings.ToLower(pu.Scheme)
-	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+	pu, err := domain.ParseStrictProxyURL(proxyStr)
+	if err != nil || pu == nil {
 		return nil
 	}
 	var tr *http.Transport
@@ -1811,6 +1804,13 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 			}
 			cli := c.selectSiteClient(site, proxyCli)
 			ud, uerr := c.userdata.FetchAndParseWithClient(ctx, cli, site)
+			if uerr == nil && ud != nil && (ud.AuthFailed || strings.TrimSpace(ud.ErrMsg) != "") {
+				msg := strings.TrimSpace(ud.ErrMsg)
+				if msg == "" {
+					msg = "站点鉴权失效"
+				}
+				uerr = errors.New(msg)
+			}
 			if uerr != nil {
 				if c.sentinel != nil {
 					authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)
@@ -1905,6 +1905,13 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 		defer closeProxy()
 	}
 	ud, uerr := c.userdata.FetchAndParseWithClient(ctx, c.selectSiteClient(matched, proxyCli), matched)
+	if uerr == nil && ud != nil && (ud.AuthFailed || strings.TrimSpace(ud.ErrMsg) != "") {
+		msg := strings.TrimSpace(ud.ErrMsg)
+		if msg == "" {
+			msg = "站点鉴权失效"
+		}
+		uerr = errors.New(msg)
+	}
 	if uerr != nil {
 		if c.sentinel != nil {
 			authFailed := (ud != nil && ud.AuthFailed) || indexer.IsAuthFailedError(uerr)

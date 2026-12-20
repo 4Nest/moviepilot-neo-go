@@ -3111,15 +3111,26 @@ func buildMetadataHTTPClient(ctx context.Context, cfgMgr *config.Manager, databa
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	proxyStr := resolveEffectiveProxyURL(ctx, cfgMgr, database)
 	if proxyStr != "" {
-		if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
+		pu, err := domain.ParseStrictProxyURL(proxyStr)
+		if err != nil || pu == nil {
+			if err == nil {
+				err = domain.ErrInvalidProxyURL
+			}
 			tr.Proxy = func(req *http.Request) (*url.URL, error) {
 				if req != nil && req.URL != nil && isLoopbackHostname(req.URL.Hostname()) {
 					return nil, nil
 				}
-				return pu, nil
+				return nil, err
 			}
 			return &http.Client{Timeout: timeout, Transport: tr}
 		}
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && isLoopbackHostname(req.URL.Hostname()) {
+				return nil, nil
+			}
+			return pu, nil
+		}
+		return &http.Client{Timeout: timeout, Transport: tr}
 	}
 	tr.Proxy = http.ProxyFromEnvironment
 	return &http.Client{Timeout: timeout, Transport: tr}
@@ -3180,15 +3191,22 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 	if p.proxyTransport != nil && p.proxyTransURL == proxyStr {
 		return p.proxyTransport
 	}
-	pu, err := url.Parse(proxyStr)
-	if err != nil || pu.Host == "" {
-		if p.directTransport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = nil
-			p.directTransport = tr
+	pu, err := domain.ParseStrictProxyURL(proxyStr)
+	if err != nil || pu == nil {
+		if p.proxyTransport != nil {
+			p.proxyTransport.CloseIdleConnections()
 		}
-		return p.directTransport
+		if err == nil {
+			err = domain.ErrInvalidProxyURL
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = 16
+		tr.Proxy = func(*http.Request) (*url.URL, error) {
+			return nil, err
+		}
+		p.proxyTransport = tr
+		p.proxyTransURL = proxyStr
+		return tr
 	}
 	if p.proxyTransport != nil {
 		p.proxyTransport.CloseIdleConnections()
@@ -3298,16 +3316,23 @@ func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string
 	}
 	proxyStr := resolveProxyHostFromDB(ctx, database)
 	if proxyStr != "" {
-		cand := proxyStr
-		if !strings.Contains(cand, "://") {
-			cand = "http://" + cand
-		}
-		if pu, err := url.Parse(cand); err == nil && pu.Host != "" {
-			tr.Proxy = http.ProxyURL(pu)
+		pu, err := domain.ParseStrictProxyURL(proxyStr)
+		if err != nil || pu == nil {
+			if err == nil {
+				err = domain.ErrInvalidProxyURL
+			}
+			tr.Proxy = func(*http.Request) (*url.URL, error) {
+				return nil, err
+			}
 			return &http.Client{
 				Timeout:   25 * time.Second,
 				Transport: tr,
 			}
+		}
+		tr.Proxy = http.ProxyURL(pu)
+		return &http.Client{
+			Timeout:   25 * time.Second,
+			Transport: tr,
 		}
 	}
 	tr.Proxy = http.ProxyFromEnvironment
@@ -4829,15 +4854,22 @@ func (g *workflowRSSGateway) transportFor(ctx context.Context, useProxy bool) *h
 	if g.proxyTr != nil && g.proxyTrKey == cand {
 		return g.proxyTr
 	}
-	pu, err := url.Parse(cand)
-	if err != nil || pu.Host == "" {
-		if g.envProxyTr == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.Proxy = http.ProxyFromEnvironment
-			tr.MaxIdleConnsPerHost = 16
-			g.envProxyTr = tr
+	pu, err := domain.ParseStrictProxyURL(cand)
+	if err != nil || pu == nil {
+		if g.proxyTr != nil {
+			g.proxyTr.CloseIdleConnections()
 		}
-		return g.envProxyTr
+		if err == nil {
+			err = domain.ErrInvalidProxyURL
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = func(*http.Request) (*url.URL, error) {
+			return nil, err
+		}
+		tr.MaxIdleConnsPerHost = 16
+		g.proxyTr = tr
+		g.proxyTrKey = cand
+		return tr
 	}
 	if g.proxyTr != nil {
 		g.proxyTr.CloseIdleConnections()

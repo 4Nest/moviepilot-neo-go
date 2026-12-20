@@ -140,6 +140,7 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	if len(body) > maxRSSBodyBytes {
 		return nil, fmt.Errorf("站点 %s %w", site.Runtime.Name, ErrRSSBodyTooLarge)
 	}
+	body = decodeXMLBytesToUTF8(body, resp.Header.Get("Content-Type"), site.Def.Encoding)
 	headLen := len(body)
 	if headLen > 512 {
 		headLen = 512
@@ -206,17 +207,19 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 	}
 	dec := xml.NewDecoder(r)
 	dec.Strict = false
+	dec.CharsetReader = xmlCharsetReader
 
 	var (
-		items          []domain.TorrentInfo
-		inItem         bool
-		itemDepth      int // 相对当前 <item>/<entry> 的嵌套深度：item 自身为 1，直接子元素为 2，嵌套子元素（如 <source>/<torrent>）>= 3
-		currentTag     string
-		currentParent  string
-		tagStack       []string
-		cur            domain.TorrentInfo
-		promoState     rssPromoState
-		textBuf        strings.Builder
+		items             []domain.TorrentInfo
+		inItem            bool
+		itemDepth         int // 相对当前 <item>/<entry> 的嵌套深度：item 自身为 1，直接子元素为 2，嵌套子元素（如 <source>/<torrent>）>= 3
+		currentTag        string
+		currentParent     string
+		captureNestedText bool
+		tagStack          []string
+		cur               domain.TorrentInfo
+		promoState        rssPromoState
+		textBuf           strings.Builder
 	)
 
 	resetItem := func() {
@@ -263,8 +266,21 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 				currentParent = tagStack[len(tagStack)-1]
 			}
 			tagStack = append(tagStack, local)
-			currentTag = local
-			textBuf.Reset()
+			if itemDepth == 2 {
+				currentTag = local
+				textBuf.Reset()
+				captureNestedText = local == "description" || local == "summary" || local == "title"
+			} else if captureNestedText {
+				// 处于 <description>/<summary>/<title> 嵌套 XHTML 内部：保留前文并不覆盖外层 currentTag
+				if local == "br" || local == "p" || local == "div" || local == "li" {
+					if curStr := textBuf.String(); len(curStr) > 0 && !strings.HasSuffix(curStr, " ") && !strings.HasSuffix(curStr, "\n") && !strings.HasSuffix(curStr, "\t") {
+						textBuf.WriteByte(' ')
+					}
+				}
+			} else {
+				currentTag = local
+				textBuf.Reset()
+			}
 
 			// 仅在直接子元素（depth == 2）处理 <enclosure> 与 Atom <link href="..."/>
 			if itemDepth == 2 {
@@ -328,6 +344,21 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 				continue
 			}
 			local := strings.ToLower(t.Name.Local)
+			if itemDepth > 2 && captureNestedText {
+				if local == "p" || local == "div" || local == "li" {
+					if curStr := textBuf.String(); len(curStr) > 0 && !strings.HasSuffix(curStr, " ") && !strings.HasSuffix(curStr, "\n") && !strings.HasSuffix(curStr, "\t") {
+						textBuf.WriteByte(' ')
+					}
+				}
+				itemDepth--
+				if len(tagStack) > 0 {
+					tagStack = tagStack[:len(tagStack)-1]
+				}
+				if len(tagStack) >= 2 {
+					currentParent = tagStack[len(tagStack)-2]
+				}
+				continue
+			}
 			val := strings.TrimSpace(textBuf.String())
 
 			if itemDepth == 2 && local == currentTag {
@@ -440,12 +471,21 @@ func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]do
 			}
 
 			textBuf.Reset()
+			if itemDepth <= 2 {
+				captureNestedText = false
+			}
 			itemDepth--
 			if len(tagStack) > 0 {
 				tagStack = tagStack[:len(tagStack)-1]
 			}
+			if len(tagStack) >= 2 {
+				currentParent = tagStack[len(tagStack)-2]
+			} else {
+				currentParent = ""
+			}
 			if itemDepth <= 0 {
 				inItem = false
+				captureNestedText = false
 				if cur.Title != "" {
 					if cur.Enclosure == "" && cur.PageURL != "" && strings.HasPrefix(cur.PageURL, "magnet:") {
 						cur.Enclosure = cur.PageURL

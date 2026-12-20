@@ -63,14 +63,20 @@ func TestIssue196_SharedProxyTransportPoolDirectIgnoresEnvProxy(t *testing.T) {
 		t.Fatalf("useProxy=true 无 PROXY_HOST 时 envProxyTransport.Proxy 应绑定 http.ProxyFromEnvironment")
 	}
 
-	// 2b. useProxy=true 且 PROXY_HOST 不可解析时同样回退 envProxyTransport
+	// 2b. useProxy=true 且 PROXY_HOST 不可解析时必须 fail-closed（返回报错代理函数），严禁静默降级直连或绕过配置
 	badCfgMgr := config.NewManager(nil, &issue196MemConfigStore{
 		values: map[string]any{"Env:PROXY_HOST": "://invalid-proxy"},
 	})
 	badFallbackTr := pool.transport(ctx, Dependencies{Config: badCfgMgr}, true)
-	if badFallbackTr != fallbackTr || badFallbackTr.Proxy == nil ||
-		reflect.ValueOf(badFallbackTr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
-		t.Fatalf("PROXY_HOST 不可解析时应复用绑定 http.ProxyFromEnvironment 的 envProxyTransport")
+	if badFallbackTr == nil || badFallbackTr == directTr || badFallbackTr.Proxy == nil {
+		t.Fatalf("PROXY_HOST 不可解析时必须返回 fail-closed transport，不得退回直连")
+	}
+	probeReq, err := http.NewRequest(http.MethodGet, "https://site.example.test/download.php?id=1", nil)
+	if err != nil {
+		t.Fatalf("构造测试请求失败: %v", err)
+	}
+	if _, perr := badFallbackTr.Proxy(probeReq); perr == nil {
+		t.Fatalf("PROXY_HOST 不可解析时 fail-closed transport.Proxy 必须返回错误，严禁静默降级")
 	}
 
 	// 3. 显式配置 PROXY_HOST 且 useProxy=true 时走显式代理

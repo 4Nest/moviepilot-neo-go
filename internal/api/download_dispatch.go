@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -87,15 +88,22 @@ func (p *sharedProxyTransportPool) transport(ctx context.Context, deps Dependenc
 	if p.proxyTransport != nil && p.proxyTransURL == proxyStr {
 		return p.proxyTransport
 	}
-	pu, err := url.Parse(proxyStr)
-	if err != nil || pu.Host == "" {
-		if p.envProxyTransport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.MaxIdleConnsPerHost = 16
-			tr.Proxy = http.ProxyFromEnvironment
-			p.envProxyTransport = tr
+	pu, err := domain.ParseStrictProxyURL(proxyStr)
+	if err != nil || pu == nil {
+		if p.proxyTransport != nil {
+			p.proxyTransport.CloseIdleConnections()
 		}
-		return p.envProxyTransport
+		if err == nil {
+			err = domain.ErrInvalidProxyURL
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = 16
+		tr.Proxy = func(*http.Request) (*url.URL, error) {
+			return nil, err
+		}
+		p.proxyTransport = tr
+		p.proxyTransURL = proxyStr
+		return tr
 	}
 	if p.proxyTransport != nil {
 		p.proxyTransport.CloseIdleConnections()
@@ -151,7 +159,7 @@ func validateSafeSavePathForDeps(deps Dependencies, raw string) (string, error) 
 func fetchTorrentWithSiteClient(ctx context.Context, httpCli *http.Client, opts indexer.TorrentFetchOptions) (*indexer.TorrentFetchResult, error) {
 	if opts.ValidateTorrent == nil {
 		opts.ValidateTorrent = func(b []byte) error {
-			_, verr := downloader.ExtractRawInfoBytes(b)
+			_, verr := downloader.ExtractRawInfoBytes(bytes.TrimSpace(b))
 			return verr
 		}
 	}
