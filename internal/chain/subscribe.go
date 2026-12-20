@@ -456,6 +456,29 @@ type LibraryChecker interface {
 	CheckLibraryPresence(ctx context.Context, sub *SubscribeRecord) (LibraryPresence, error)
 }
 
+type freshLibraryCheckCtxKey struct{}
+
+// WithFreshLibraryCheck 通知 LibraryChecker 绕过短 TTL 内存缓存执行实时媒体库核验（供手动重算进度等显式刷新场景使用）。
+func WithFreshLibraryCheck(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, freshLibraryCheckCtxKey{}, true)
+}
+
+// IsFreshLibraryCheck 判断上下文是否要求绕过媒体库实时查重短缓存。
+func IsFreshLibraryCheck(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(freshLibraryCheckCtxKey{}).(bool)
+	return v
+}
+
+// SubscribeTransferPresenceFetcher 供手动重算进度在无锁态补充校验整理历史存在状态。
+// 当 basePresence.LiveQueried 为 true 时，调用方仅应补充磁盘物理存在的本地文件，避免已删云盘记录被历史复活。
+type SubscribeTransferPresenceFetcher func(ctx context.Context, sub *SubscribeRecord, basePresence LibraryPresence) (LibraryPresence, bool)
+
 // SubscribeChainDeps 汇总订阅闭环全部注入依赖。
 type SubscribeChainDeps struct {
 	Repo                  SubscribeRepository
@@ -1796,6 +1819,352 @@ func (c *SubscribeChain) RebuildSubscribeProgress(ctx context.Context, sub *Subs
 	}
 }
 
+// RecomputeSubscribeProgress 重新基于实时媒体库、元数据季集数、整理历史与订阅已有进度重算缺集与完成状态：
+// 1. 无锁态绕过短缓存拉取实时媒体库存在状态，并在非手动锁定总集数时刷新最新季集数（TMDB / Bangumi）；
+// 2. 持 SubLock 读取最新记录，合并库内与实证整理已完成集、重建缺集映射、同步单/多版本进度与 lack_episode，保留暂停/待定状态与决策历史；
+// 3. 更新 LastUpdate 并失效该订阅的 RSS 去重缓存。
+func (c *SubscribeChain) RecomputeSubscribeProgress(
+	ctx context.Context,
+	subID int64,
+	extraFetcher SubscribeTransferPresenceFetcher,
+) (*SubscribeRecord, error) {
+	if c == nil || c.deps.Repo == nil || subID <= 0 {
+		return nil, nil
+	}
+	snap, err := c.getSubscribeLite(ctx, subID)
+	if err != nil || snap == nil {
+		return snap, err
+	}
+
+	// 1. 无锁态执行外部网络/媒体库与整理历史查询，避免跨 HTTP/IO 长时间持有 SubLock
+	var (
+		refreshRes    tvSeasonRefreshResult
+		hasRefresh    bool
+		resolvedTotal int
+	)
+	if snap.Type == domain.MediaTypeTV {
+		if c.shouldRefreshBeforeCompletion(snap) {
+			refreshRes = c.fetchTVSeasonRefresh(ctx, snap)
+			hasRefresh = true
+		}
+		if snap.TotalEpisode <= 0 && refreshRes.RemoteTotal <= 0 {
+			resolvedTotal = c.ResolveSeasonEpisodeCount(ctx, snap)
+		}
+	}
+
+	var (
+		presence         LibraryPresence
+		hasPresence      bool
+		extraPresence    LibraryPresence
+		hasExtraPresence bool
+	)
+	if !snap.SkipLibraryCheck {
+		if c.deps.LibraryChecker != nil {
+			presence, hasPresence = c.fetchLibraryPresenceUnlocked(WithFreshLibraryCheck(ctx), snap)
+		}
+		if extraFetcher != nil {
+			extraPresence, hasExtraPresence = extraFetcher(ctx, snap, presence)
+		}
+	}
+
+	// 2. 持 SubLock 读取最新记录并合并重算落盘
+	unlock, lerr := c.AcquireSubscribeLock(ctx, subID)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
+
+	sub, err := c.getSubscribeLite(ctx, subID)
+	if err != nil || sub == nil {
+		return sub, err
+	}
+	initSnap := cloneSubscribeUserSnapshot(sub)
+	sameIdentity := sameLibraryQueryIdentity(snap, sub)
+	mergedPresence := mergeLibraryPresence(presence, extraPresence)
+	hasMergedPresence := hasPresence || hasExtraPresence
+
+	if sub.Type == domain.MediaTypeMovie {
+		sub.TotalEpisode = 0
+		sub.StartEpisode = 0
+		sub.MissingEpisodes = nil
+		if sub.Note != nil {
+			delete(sub.Note, "missing_episodes")
+		}
+		if sameIdentity && !sub.SkipLibraryCheck && hasMergedPresence {
+			_, _ = c.applyPresenceResultToSub(ctx, sub, mergedPresence)
+		}
+		if len(sub.VersionRules) > 0 {
+			if idx, rule, ok := singleEnabledVersionRule(sub); ok && len(sub.CompletedEpisodes) > 0 {
+				vid := rule.ResolvedID(idx)
+				if sub.VersionProgress == nil {
+					sub.VersionProgress = make(map[string]VersionProgress)
+				}
+				vp := sub.VersionProgress[vid]
+				if len(vp.CompletedEpisodes) == 0 {
+					vp.CompletedEpisodes = []int{0}
+					sub.VersionProgress[vid] = vp
+				}
+			} else if len(sub.CompletedEpisodes) > 0 && strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") {
+				anyDone := false
+				for _, ir := range enabledIndexedVersionRules(sub) {
+					if sub.VersionProgress != nil && len(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes) > 0 {
+						anyDone = true
+						break
+					}
+				}
+				if !anyDone {
+					if idx, rule, ok := firstEnabledVersionRuleForAnyMode(sub); ok {
+						vid := rule.ResolvedID(idx)
+						if sub.VersionProgress == nil {
+							sub.VersionProgress = make(map[string]VersionProgress)
+						}
+						vp := sub.VersionProgress[vid]
+						vp.CompletedEpisodes = []int{0}
+						sub.VersionProgress[vid] = vp
+					}
+				}
+			}
+			reconcileMultiVersionAggregate(sub, "0")
+		}
+		if len(sub.CompletedEpisodes) > 0 {
+			sub.LackEpisode = 0
+		} else {
+			sub.LackEpisode = 1
+			if sub.Note != nil {
+				delete(sub.Note, "main_completed_at")
+			}
+		}
+		if sub.State == SubscribeStateHold && sub.LackEpisode > 0 {
+			sub.State = SubscribeStateRunning
+			if sub.DecisionSummary != nil {
+				sub.DecisionSummary.HoldMode = false
+			}
+		}
+	} else {
+		season := sub.Season
+		if season < 0 || (season == 0 && !isExplicitSpecialSeason(sub)) {
+			sub.Season = 1
+		}
+		if sameIdentity && hasRefresh && !isManualTotalEpisode(sub) {
+			_ = c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes)
+		}
+		if sameIdentity && !isManualTotalEpisode(sub) && sub.TotalEpisode <= 0 && resolvedTotal > 0 && resolvedTotal <= 2000 {
+			sub.TotalEpisode = resolvedTotal
+		}
+		if sameIdentity && !sub.SkipLibraryCheck && hasMergedPresence {
+			_, _ = c.applyPresenceResultToSub(ctx, sub, mergedPresence)
+		}
+		c.reconcileTVProgressLocked(sub)
+	}
+
+	if err := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); err != nil {
+		return nil, err
+	}
+	c.InvalidateRSSSeenForSubscribe(subID)
+	return sub, nil
+}
+
+func sameLibraryQueryIdentity(a, b *SubscribeRecord) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Type == b.Type &&
+		a.TMDBID == b.TMDBID &&
+		a.BangumiID == b.BangumiID &&
+		strings.EqualFold(strings.TrimSpace(a.IMDBID), strings.TrimSpace(b.IMDBID)) &&
+		strings.EqualFold(strings.TrimSpace(a.Name), strings.TrimSpace(b.Name)) &&
+		strings.TrimSpace(a.Year) == strings.TrimSpace(b.Year) &&
+		a.Season == b.Season &&
+		isExplicitSpecialSeason(a) == isExplicitSpecialSeason(b) &&
+		normalizeSubscribeEpisodeGroup(a.EpisodeGroup) == normalizeSubscribeEpisodeGroup(b.EpisodeGroup)
+}
+
+func mergeLibraryPresence(a, b LibraryPresence) LibraryPresence {
+	out := LibraryPresence{
+		MovieExists: a.MovieExists || b.MovieExists,
+		LiveQueried: a.LiveQueried || b.LiveQueried,
+	}
+	if len(a.SeasonEpisodes) == 0 && len(b.SeasonEpisodes) == 0 {
+		return out
+	}
+	out.SeasonEpisodes = make(map[int][]int, len(a.SeasonEpisodes)+len(b.SeasonEpisodes))
+	mergeInto := func(src map[int][]int) {
+		for s, eps := range src {
+			if len(eps) == 0 {
+				continue
+			}
+			merged := make([]int, 0, len(out.SeasonEpisodes[s])+len(eps))
+			merged = append(merged, out.SeasonEpisodes[s]...)
+			merged = append(merged, eps...)
+			if norm := normalizePositiveEpisodes(merged, 0); len(norm) > 0 {
+				out.SeasonEpisodes[s] = norm
+			}
+		}
+	}
+	mergeInto(a.SeasonEpisodes)
+	mergeInto(b.SeasonEpisodes)
+	return out
+}
+
+func normalizePositiveEpisodes(eps []int, maxEp int) []int {
+	if len(eps) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(eps))
+	out := make([]int, 0, len(eps))
+	for _, ep := range eps {
+		if ep <= 0 {
+			continue
+		}
+		if maxEp > 0 && ep > maxEp {
+			continue
+		}
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		out = append(out, ep)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Ints(out)
+	return out
+}
+
+func (c *SubscribeChain) reconcileTVProgressLocked(sub *SubscribeRecord) {
+	if sub == nil || sub.Type == domain.MediaTypeMovie {
+		return
+	}
+	seasonKey := subscribeSeasonKey(sub)
+	enabled := enabledIndexedVersionRules(sub)
+
+	if sub.TotalEpisode <= 0 {
+		if len(enabled) > 1 {
+			if strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") {
+				var union []int
+				for _, ir := range enabled {
+					if sub.VersionProgress != nil {
+						union = append(union, sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes...)
+					}
+				}
+				sub.CompletedEpisodes = normalizePositiveEpisodes(union, 0)
+			} else {
+				var inter []int
+				for i, ir := range enabled {
+					var eps []int
+					if sub.VersionProgress != nil {
+						eps = normalizePositiveEpisodes(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes, 0)
+					}
+					if i == 0 {
+						inter = eps
+						continue
+					}
+					curSet := intSliceToSet(eps)
+					next := inter[:0]
+					for _, ep := range inter {
+						if curSet[ep] {
+							next = append(next, ep)
+						}
+					}
+					inter = next
+				}
+				sub.CompletedEpisodes = normalizePositiveEpisodes(inter, 0)
+			}
+		} else {
+			sub.CompletedEpisodes = normalizePositiveEpisodes(sub.CompletedEpisodes, 0)
+		}
+		sub.MissingEpisodes = nil
+		if sub.Note != nil {
+			delete(sub.Note, "missing_episodes")
+		}
+		sub.LackEpisode = 0
+		return
+	}
+
+	startEp := sub.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+
+	if len(enabled) > 0 {
+		if sub.VersionProgress == nil {
+			sub.VersionProgress = make(map[string]VersionProgress, len(enabled))
+		}
+		if len(enabled) == 1 {
+			vid := enabled[0].Rule.ResolvedID(enabled[0].Index)
+			vp := sub.VersionProgress[vid]
+			merged := make([]int, 0, len(vp.CompletedEpisodes)+len(sub.CompletedEpisodes))
+			merged = append(merged, vp.CompletedEpisodes...)
+			merged = append(merged, sub.CompletedEpisodes...)
+			vp.CompletedEpisodes = normalizePositiveEpisodes(merged, sub.TotalEpisode)
+			sub.VersionProgress[vid] = vp
+		} else {
+			if strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") && len(sub.CompletedEpisodes) > 0 {
+				covered := make(map[int]bool)
+				for _, ir := range enabled {
+					for _, ep := range sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes {
+						if ep > 0 && ep <= sub.TotalEpisode {
+							covered[ep] = true
+						}
+					}
+				}
+				var uncovered []int
+				for _, ep := range sub.CompletedEpisodes {
+					if ep > 0 && ep <= sub.TotalEpisode && !covered[ep] {
+						uncovered = append(uncovered, ep)
+					}
+				}
+				if len(uncovered) > 0 {
+					if idx, rule, ok := firstEnabledVersionRuleForAnyMode(sub); ok {
+						vid := rule.ResolvedID(idx)
+						vp := sub.VersionProgress[vid]
+						vp.CompletedEpisodes = normalizePositiveEpisodes(append(append([]int(nil), vp.CompletedEpisodes...), uncovered...), sub.TotalEpisode)
+						sub.VersionProgress[vid] = vp
+					}
+				}
+			}
+			for _, ir := range enabled {
+				vid := ir.Rule.ResolvedID(ir.Index)
+				vp := sub.VersionProgress[vid]
+				if len(vp.CompletedEpisodes) > 0 {
+					vp.CompletedEpisodes = normalizePositiveEpisodes(vp.CompletedEpisodes, sub.TotalEpisode)
+					sub.VersionProgress[vid] = vp
+				}
+			}
+		}
+		sub.MissingEpisodes = nil
+		reconcileMultiVersionAggregate(sub, seasonKey)
+		cleanEmptyMissingSeasonKeys(sub)
+		sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	} else {
+		sub.CompletedEpisodes = normalizePositiveEpisodes(sub.CompletedEpisodes, sub.TotalEpisode)
+		doneSet := intSliceToSet(sub.CompletedEpisodes)
+		var missing []int
+		for ep := startEp; ep <= sub.TotalEpisode; ep++ {
+			if !doneSet[ep] {
+				missing = append(missing, ep)
+			}
+		}
+		if len(missing) > 0 {
+			sub.MissingEpisodes = map[string][]int{seasonKey: missing}
+		} else {
+			sub.MissingEpisodes = nil
+		}
+		sub.LackEpisode = len(missing)
+	}
+
+	if sub.LackEpisode > 0 && sub.Note != nil {
+		delete(sub.Note, "main_completed_at")
+	}
+	if sub.State == SubscribeStateHold && sub.LackEpisode > 0 {
+		sub.State = SubscribeStateRunning
+		if sub.DecisionSummary != nil {
+			sub.DecisionSummary.HoldMode = false
+		}
+	}
+}
+
 func (c *SubscribeChain) acquireCreateLocks(ctx context.Context, sub *SubscribeRecord) (func(), error) {
 	if c == nil || c.createMu == nil {
 		return func() {}, nil
@@ -2322,17 +2691,21 @@ func (c *SubscribeChain) ResolveSeasonEpisodeCount(ctx context.Context, sub *Sub
 	if sub.EpisodeGroup != nil {
 		epGroup = *sub.EpisodeGroup
 	}
-	airDates, err := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup)
+	targetSeason := sub.Season
+	if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
+		targetSeason = 1
+	}
+	airDates, err := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, targetSeason, epGroup)
 	if err != nil || len(airDates) == 0 {
 		return 0
 	}
-	hasSubSeason := sub.Season > 0 && airDatesHasSeason(airDates, sub.Season)
+	hasSubSeason := targetSeason > 0 && airDatesHasSeason(airDates, targetSeason)
 	maxEp := 0
 	for _, ad := range airDates {
-		if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(ad.SeasonNumber == 0 && !hasSubSeason) {
+		if targetSeason > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != targetSeason && !(ad.SeasonNumber == 0 && !hasSubSeason) {
 			continue
 		}
-		if sub.Season == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
+		if targetSeason == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
 			continue
 		}
 		if ad.EpisodeNumber > maxEp {
@@ -6572,6 +6945,10 @@ func (c *SubscribeChain) rebaseAndSaveStateOnlyLocked(
 	sub *SubscribeRecord,
 	initSnap subscribeUserSnapshot,
 ) error {
+	// 当状态从 H（完结洗版待机）切出时，需走完整保存路径同步清理 DB 与紧凑缓存中的 decision_summary.hold_mode
+	if initSnap.State == SubscribeStateHold && sub.State != SubscribeStateHold {
+		return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+	}
 	saver, ok := any(c.deps.Repo).(saveSubscribeWithoutDecisionRepo)
 	if !ok {
 		return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
@@ -7292,10 +7669,9 @@ func hasEnabledBestVersionRule(sub *SubscribeRecord) bool {
 	return false
 }
 
-// singleEnabledNonBestVersionRule 判断订阅是否处于「仅 1 条启用中的非洗版版本规则」模式（允许带字幕组/站点等过滤条件）。
-// 该模式下 Emby/本地媒体库已有集数应同步回写至该版本进度，避免已入库集数被反复重下。
-func singleEnabledNonBestVersionRule(sub *SubscribeRecord) (int, *VersionRule, bool) {
-	if sub == nil || sub.BestVersion || len(sub.VersionRules) == 0 {
+// singleEnabledVersionRule 判断订阅是否处于「仅 1 条启用中的版本规则」模式（含洗版与非洗版单版本订阅）。
+func singleEnabledVersionRule(sub *SubscribeRecord) (int, *VersionRule, bool) {
+	if sub == nil || len(sub.VersionRules) == 0 {
 		return -1, nil, false
 	}
 	foundIdx := -1
@@ -7311,8 +7687,40 @@ func singleEnabledNonBestVersionRule(sub *SubscribeRecord) (int, *VersionRule, b
 	if foundIdx < 0 {
 		return -1, nil, false
 	}
-	rule := &sub.VersionRules[foundIdx]
-	if rule.resolvedBestVersion() {
+	return foundIdx, &sub.VersionRules[foundIdx], true
+}
+
+// firstEnabledVersionRuleForAnyMode 为 VersionMode=="any" 的多版本订阅选择用于承接媒体库通用已入库集数的代表版本（优先非洗版规则）。
+func firstEnabledVersionRuleForAnyMode(sub *SubscribeRecord) (int, *VersionRule, bool) {
+	if sub == nil || len(sub.VersionRules) == 0 {
+		return -1, nil, false
+	}
+	firstIdx := -1
+	for idx := range sub.VersionRules {
+		if !sub.VersionRules[idx].IsEnabled() {
+			continue
+		}
+		if firstIdx < 0 {
+			firstIdx = idx
+		}
+		if !sub.BestVersion && !sub.VersionRules[idx].resolvedBestVersion() {
+			return idx, &sub.VersionRules[idx], true
+		}
+	}
+	if firstIdx < 0 {
+		return -1, nil, false
+	}
+	return firstIdx, &sub.VersionRules[firstIdx], true
+}
+
+// singleEnabledNonBestVersionRule 判断订阅是否处于「仅 1 条启用中的非洗版版本规则」模式（允许带字幕组/站点等过滤条件）。
+// 该模式下 Emby/本地媒体库已有集数应同步回写至该版本进度，避免已入库集数被反复重下。
+func singleEnabledNonBestVersionRule(sub *SubscribeRecord) (int, *VersionRule, bool) {
+	if sub == nil || sub.BestVersion {
+		return -1, nil, false
+	}
+	foundIdx, rule, ok := singleEnabledVersionRule(sub)
+	if !ok || rule.resolvedBestVersion() {
 		return -1, nil, false
 	}
 	return foundIdx, rule, true
@@ -7457,8 +7865,8 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 				}
 			}
 		}
-		// 单条启用非洗版版本规则：兜底合并父行已完成集（覆盖指定字幕组的单版本订阅，防止已入库集被再次判为缺集）
-		if enabledCount == 1 && !eff.BestVersion && len(sub.CompletedEpisodes) > 0 {
+		// 单条启用版本规则：兜底合并父行已完成集（覆盖洗版及指定字幕组的单版本订阅，避免已入库集被判为缺集绕过洗版基线）
+		if enabledCount == 1 && len(sub.CompletedEpisodes) > 0 {
 			for _, ep := range sub.CompletedEpisodes {
 				if sub.Type == domain.MediaTypeMovie || ep > 0 {
 					vCompletedSet[ep] = true
@@ -7713,7 +8121,11 @@ func reconcileMultiVersionAggregate(sub *SubscribeRecord, seasonKey string) {
 			}
 		}
 		vp.LackEpisode = lack
-		vp.Completed = lack == 0 && len(vp.CompletedEpisodes) > 0
+		if sub.Type == domain.MediaTypeMovie {
+			vp.Completed = lack == 0 && len(vp.CompletedEpisodes) > 0
+		} else {
+			vp.Completed = len(allExpected) > 0 && lack == 0 && len(vp.CompletedEpisodes) > 0
+		}
 		if vp.Completed {
 			if rule.HoldForBest || sub.HoldForBestVersion {
 				vp.State = SubscribeStateHold
@@ -7804,8 +8216,13 @@ func (c *SubscribeChain) evaluateCollectionCompletion(ctx context.Context, sub *
 		return false, false, false, false
 	}
 	if len(sub.VersionRules) == 0 {
+		startEp := sub.StartEpisode
+		if startEp <= 0 {
+			startEp = 1
+		}
+		hasExpectedTVRange := sub.TotalEpisode == 0 || sub.TotalEpisode >= startEp
 		allCollected = (sub.Type == domain.MediaTypeMovie && len(sub.CompletedEpisodes) > 0) ||
-			(sub.Type == domain.MediaTypeTV && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0)
+			(sub.Type == domain.MediaTypeTV && hasExpectedTVRange && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0)
 		if !allCollected {
 			return false, false, false, false
 		}
@@ -10037,7 +10454,11 @@ func (c *SubscribeChain) fetchLibraryPresenceUnlocked(ctx context.Context, sub *
 	if c == nil || c.deps.LibraryChecker == nil || sub == nil || sub.SkipLibraryCheck {
 		return LibraryPresence{}, false
 	}
-	lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	timeout := 6 * time.Second
+	if IsFreshLibraryCheck(ctx) {
+		timeout = 12 * time.Second
+	}
+	lctx, cancel := context.WithTimeout(ctx, timeout)
 	presence, err := c.deps.LibraryChecker.CheckLibraryPresence(lctx, sub)
 	cancel()
 	if err != nil {
@@ -10071,9 +10492,28 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 			sub.LackEpisode = 0
 			changed = true
 		}
-		// 单条启用非洗版规则（含指定字幕组/站点的单版本订阅）：同步回写完成态避免重复下载与阻止归档
-		if idx, rule, ok := singleEnabledNonBestVersionRule(sub); ok {
-			vid := rule.ResolvedID(idx)
+		// 单条启用版本规则或 any 模式多版本订阅：同步回写完成态避免进度计数失真与重复下载
+		var (
+			syncIdx  int
+			syncRule *VersionRule
+			syncOK   bool
+		)
+		if idx, rule, ok := singleEnabledVersionRule(sub); ok {
+			syncIdx, syncRule, syncOK = idx, rule, true
+		} else if strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") {
+			anyDone := false
+			for _, ir := range enabledIndexedVersionRules(sub) {
+				if sub.VersionProgress != nil && len(sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes) > 0 {
+					anyDone = true
+					break
+				}
+			}
+			if !anyDone {
+				syncIdx, syncRule, syncOK = firstEnabledVersionRuleForAnyMode(sub)
+			}
+		}
+		if syncOK && syncRule != nil {
+			vid := syncRule.ResolvedID(syncIdx)
 			if sub.VersionProgress == nil {
 				sub.VersionProgress = make(map[string]VersionProgress)
 			}
@@ -10089,6 +10529,16 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 			}
 			if !vp.Completed {
 				vp.Completed = true
+				vChanged = true
+			}
+			wantState := SubscribeStateRunning
+			if syncRule.HoldForBest || sub.HoldForBestVersion {
+				wantState = SubscribeStateHold
+			} else if !syncRule.resolvedBestVersion() && !sub.BestVersion {
+				wantState = "C"
+			}
+			if vp.State != wantState {
+				vp.State = wantState
 				vChanged = true
 			}
 			if vChanged {
@@ -10257,10 +10707,10 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 	}
 
 	// 3. 同步推进版本进度：
-	//   3a. 单条启用非洗版规则（包含指定了字幕组/站点过滤的单版本订阅）：直接合并媒体库与父行已完成集，并同步 LackEpisode/Completed；
+	//   3a. 单条启用版本规则（含洗版及指定字幕组/站点过滤的单版本订阅）：直接合并媒体库与父行已完成集，并同步 LackEpisode/Completed；
 	//   3b. 多版本规则的老库迁移兜底：若某版本缺失 completed_episodes 但已有 episode_priority，将其中已在库集号回填，避免反复重下。
 	allExpected := expectedEpisodeRange(sub)
-	syncVersionProgressWithSet := func(vid string, addSet map[int]bool) {
+	syncVersionProgressWithSet := func(vid string, rule *VersionRule, addSet map[int]bool) {
 		if sub.VersionProgress == nil {
 			sub.VersionProgress = make(map[string]VersionProgress)
 		}
@@ -10296,10 +10746,24 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 			vp.LackEpisode = vLack
 			vChanged = true
 		}
-		vCompleted := sub.TotalEpisode > 0 && vLack == 0 && len(vSet) > 0
-		if vCompleted && !vp.Completed {
-			vp.Completed = true
+		vCompleted := sub.TotalEpisode > 0 && len(allExpected) > 0 && vLack == 0 && len(vSet) > 0
+		if vp.Completed != vCompleted {
+			vp.Completed = vCompleted
 			vChanged = true
+		}
+		if rule != nil {
+			wantState := SubscribeStateRunning
+			if vCompleted {
+				if rule.HoldForBest || sub.HoldForBestVersion {
+					wantState = SubscribeStateHold
+				} else if !rule.resolvedBestVersion() && !sub.BestVersion {
+					wantState = "C"
+				}
+			}
+			if vp.State != wantState {
+				vp.State = wantState
+				vChanged = true
+			}
 		}
 		if vChanged {
 			sub.VersionProgress[vid] = vp
@@ -10307,10 +10771,33 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 		}
 	}
 
-	if idx, rule, ok := singleEnabledNonBestVersionRule(sub); ok {
-		syncVersionProgressWithSet(rule.ResolvedID(idx), doneSet)
+	if idx, rule, ok := singleEnabledVersionRule(sub); ok {
+		syncVersionProgressWithSet(rule.ResolvedID(idx), rule, doneSet)
+	} else if len(sub.VersionRules) > 0 && strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") {
+		covered := make(map[int]bool)
+		for _, ir := range enabledIndexedVersionRules(sub) {
+			if sub.VersionProgress != nil {
+				for _, ep := range sub.VersionProgress[ir.Rule.ResolvedID(ir.Index)].CompletedEpisodes {
+					if ep > 0 {
+						covered[ep] = true
+					}
+				}
+			}
+		}
+		uncovered := make(map[int]bool)
+		for ep := range doneSet {
+			if ep > 0 && !covered[ep] {
+				uncovered[ep] = true
+			}
+		}
+		if len(uncovered) > 0 {
+			if idx, rule, ok := firstEnabledVersionRuleForAnyMode(sub); ok {
+				syncVersionProgressWithSet(rule.ResolvedID(idx), rule, uncovered)
+			}
+		}
 	} else if len(sub.VersionRules) > 0 && sub.VersionProgress != nil {
-		for idx, rule := range sub.VersionRules {
+		for idx := range sub.VersionRules {
+			rule := &sub.VersionRules[idx]
 			if !rule.IsEnabled() {
 				continue
 			}
@@ -10329,7 +10816,7 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 				}
 			}
 			if len(inferred) > 0 {
-				syncVersionProgressWithSet(vid, inferred)
+				syncVersionProgressWithSet(vid, rule, inferred)
 			}
 		}
 	}
@@ -10388,7 +10875,7 @@ func (c *SubscribeChain) applyPresenceResultToSub(ctx context.Context, sub *Subs
 		changed = true
 	}
 
-	alreadyComplete = sub.TotalEpisode > 0 && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0
+	alreadyComplete = sub.TotalEpisode > 0 && len(allExpected) > 0 && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0
 	return changed, alreadyComplete
 }
 
