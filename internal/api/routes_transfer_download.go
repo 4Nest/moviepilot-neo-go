@@ -2877,6 +2877,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		outcomes := make([]*chain.TransferOutcome, 0, len(items))
 		newTransferIDs := make(map[int64]bool, len(items))
 		handledOldLogIDs := make([]int64, 0, len(oldLogIDs))
+		var movedCandidates []chain.MovedSrcCandidate
 		var failedMsgs []string
 		cancelledCount := 0
 		if len(items) > 1 && s.deps.TransferChain != nil {
@@ -3340,9 +3341,44 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if srcStorage == "local" && !adoptedLocalOldDest {
 				execSourceRoot = resolved.sourceRoot
 			}
+			execDeleteSource := deleteSource && !adoptedLocalOldDest
+			manualDownloadHash := strings.ToLower(strings.TrimSpace(req.DownloadHash))
+			manualLocalRoot := ""
+			if s.deps.TransferChain != nil {
+				manualLocalRoot = s.deps.TransferChain.Projector().LocalRoot
+			}
+			var manualOnAsyncComplete func(context.Context, *chain.TransferOutcome, error)
+			if asyncUpload && execDeleteSource && srcStorage == "local" && s.deps.Downloader != nil {
+				srcCopy := effectiveSrcPath
+				srcRootCopy := execSourceRoot
+				hashCopy := manualDownloadHash
+				boundTypeCopy := domain.MediaTypeUnknown
+				if media != nil {
+					boundTypeCopy = media.Type
+				}
+				localRootCopy := manualLocalRoot
+				moveDeps := chain.MoveCleanupDeps{
+					Downloader:     s.deps.Downloader,
+					SubscribeChain: s.deps.SubscribeChain,
+					Logger:         transferLog,
+				}
+				manualOnAsyncComplete = func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
+					if asyncErr == nil && asyncOut != nil && asyncOut.Status && !asyncOut.Skipped {
+						chain.AutoDeleteMovedTorrentsBySrcPaths(cbCtx, moveDeps, []chain.MovedSrcCandidate{
+							{
+								SrcPath:      srcCopy,
+								CloudSuccess: true,
+								SourceRoot:   srcRootCopy,
+								DownloadHash: hashCopy,
+								BoundType:    boundTypeCopy,
+							},
+						}, localRootCopy, false)
+					}
+				}
+			}
 			outcome, err := s.deps.TransferChain.Execute(itemCtx, chain.TransferTask{
 				Mode:                     mode,
-				DeleteSource:             deleteSource && !adoptedLocalOldDest,
+				DeleteSource:             execDeleteSource,
 				SourceRoot:               execSourceRoot,
 				Scraping:                 resolved.scraping,
 				OverwriteMode:            itemOverwriteMode,
@@ -3363,11 +3399,12 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				Episodes:                 episodes,
 				EpisodeGroup:             episodeGroup,
 				FileSize:                 fileSize,
-				DownloadHash:             strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+				DownloadHash:             manualDownloadHash,
 				NonRapidStrategyOverride: strategyOverride,
 				AsyncUpload:              asyncUpload,
 				ReplaceLogIDs:            itemReplaceLogIDs,
 				ReplaceOldTargets:        replaceOldTargets,
+				OnAsyncComplete:          manualOnAsyncComplete,
 			})
 			if err != nil {
 				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
@@ -3378,7 +3415,44 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				newTransferIDs[outcome.TransferID] = true
 				handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
 			}
+			if outcome != nil && outcome.Status && !outcome.Skipped && !outcome.Queued && srcStorage == "local" && !adoptedLocalOldDest && s.deps.Downloader != nil {
+				actualMove := execDeleteSource ||
+					(mode == chain.TransferModeLocalMove && (outcome.ActualMode == "" || outcome.ActualMode == chain.TransferModeLocalMove))
+				if actualMove {
+					destStor := strings.ToLower(strings.TrimSpace(outcome.DestStorage))
+					isCloudOut := IsSupportedCloudStorage(destStor) || outcome.CloudUploaded || strings.TrimSpace(outcome.CloudPath) != ""
+					destLocal := ""
+					if !isCloudOut {
+						destLocal = strings.TrimSpace(outcome.DestPath)
+					}
+					boundType := domain.MediaTypeUnknown
+					if media != nil {
+						boundType = media.Type
+					}
+					movedCandidates = append(movedCandidates, chain.MovedSrcCandidate{
+						SrcPath:       effectiveSrcPath,
+						DestLocalPath: destLocal,
+						CloudSuccess:  isCloudOut,
+						SourceRoot:    execSourceRoot,
+						DownloadHash:  manualDownloadHash,
+						BoundType:     boundType,
+					})
+				}
+			}
 			outcomes = append(outcomes, outcome)
+		}
+
+		// 手动 move 整理全部落盘后，复用 Fail-Closed 与辅种保护安全清理对应已完成下载任务
+		if len(movedCandidates) > 0 && s.deps.Downloader != nil {
+			manualLocalRoot := ""
+			if s.deps.TransferChain != nil {
+				manualLocalRoot = s.deps.TransferChain.Projector().LocalRoot
+			}
+			chain.AutoDeleteMovedTorrentsBySrcPaths(context.WithoutCancel(runCtx), chain.MoveCleanupDeps{
+				Downloader:     s.deps.Downloader,
+				SubscribeChain: s.deps.SubscribeChain,
+				Logger:         transferLog,
+			}, movedCandidates, manualLocalRoot, false)
 		}
 
 		// 重新整理收尾：仅清理已真正成功替换的旧历史记录（与底层按 src 去重双保险），绝不删除失败项的原历史
@@ -4789,6 +4863,10 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 	totalRemoved := 0
 	var errMsgs []string
 	var skipWarns []string
+	_, rootsByKey := s.listConfiguredTransferRoots()
+	baseDownloadBoundaries := make([]string, 0, len(rootsByKey["download_path"])+len(rootsByKey["path"]))
+	baseDownloadBoundaries = append(baseDownloadBoundaries, rootsByKey["download_path"]...)
+	baseDownloadBoundaries = append(baseDownloadBoundaries, rootsByKey["path"]...)
 
 	for _, dlName := range names {
 		drv, err := s.deps.Downloader.Get(dlName)
@@ -4798,6 +4876,10 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 		torrents, lerr := s.deps.Downloader.ListTorrents(ctx, dlName, downloader.ListFilter{})
 		if lerr != nil || len(torrents) == 0 {
 			continue
+		}
+		trustedBoundaries := append([]string(nil), baseDownloadBoundaries...)
+		if dlCfg, ok := s.deps.Downloader.GetConfig(dlName); ok && strings.TrimSpace(dlCfg.DownloadRoot) != "" {
+			trustedBoundaries = append(trustedBoundaries, filepath.Clean(strings.TrimSpace(dlCfg.DownloadRoot)))
 		}
 
 		// 若本实例命中 wantHash 主种（兼容 BEP-52 Hybrid/v2），记录其专属落盘锚点以识别同路径辅种
@@ -4855,7 +4937,7 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 			if !hashMatch && !pathMatch && !anchorMatch {
 				continue
 			}
-			hasOther, skipReason := torrentHasOtherRemainingFilesWithLoader(ctx, dlName, tor, cleanSrc, exactSingle, loadFiles)
+			hasOther, skipReason := torrentHasOtherRemainingFilesWithLoader(ctx, dlName, tor, cleanSrc, exactSingle, trustedBoundaries, loadFiles)
 			if hasOther {
 				if strings.TrimSpace(skipReason) != "" {
 					skipWarns = append(skipWarns, skipReason)
@@ -4894,7 +4976,8 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 		}
 		totalRemoved += len(hashesToRemove)
 		if len(torrentDirsToCleanup) > 0 {
-			s.cleanupHarmlessSourceDirParentsWithGuard(ctx, torrentDirsToCleanup, torrentSaveRoots, true)
+			extraRoots := append(append([]string(nil), trustedBoundaries...), torrentSaveRoots...)
+			s.cleanupHarmlessSourceDirParentsWithGuard(ctx, torrentDirsToCleanup, extraRoots, true)
 		}
 		if transferLog != nil {
 			transferLog.InfoContext(ctx, fmt.Sprintf("已联动删除下载器[%s]中 %d 个关联种子", dlName, len(hashesToRemove)),
@@ -5053,7 +5136,7 @@ func torrentHasOtherRemainingFiles(
 	cleanSrc string,
 	exactSingleFile bool,
 ) bool {
-	hasOther, _ := torrentHasOtherRemainingFilesWithLoader(ctx, tor.Downloader, tor, cleanSrc, exactSingleFile, func() ([]downloader.TorrentFile, error) {
+	hasOther, _ := torrentHasOtherRemainingFilesWithLoader(ctx, tor.Downloader, tor, cleanSrc, exactSingleFile, nil, func() ([]downloader.TorrentFile, error) {
 		return drv.GetTorrentFiles(ctx, tor.Hash)
 	})
 	return hasOther
@@ -5065,6 +5148,7 @@ func torrentHasOtherRemainingFilesWithLoader(
 	tor downloader.TorrentItem,
 	cleanSrc string,
 	exactSingleFile bool,
+	trustedBoundaries []string,
 	loadFiles func() ([]downloader.TorrentFile, error),
 ) (bool, string) {
 	_ = ctx
@@ -5087,8 +5171,12 @@ func torrentHasOtherRemainingFilesWithLoader(
 	if torLabel == "" {
 		torLabel = strings.TrimSpace(tor.Hash)
 	}
-	// Fail-Closed：若种子保存目录在本地均不可访问（如路径映射缺失），严禁按 ENOENT 误判可删，防止误删整季包
+	// Fail-Closed：若种子保存目录在本地均不可访问（如路径映射缺失），严禁按 ENOENT 误判可删，防止误删整季包；
+	// 但若 save_path 严格位于真实挂载的受信任下载根之下且已被清空（如子目录型 save_path / BDMV 整盘移动后已被回收），则安全放行。
 	if len(accessibleRoots) == 0 {
+		if chain.IsSaveRootCleanedUnderTrustedBoundary(saveRoots, trustedBoundaries) {
+			return false, ""
+		}
 		return true, fmt.Sprintf("下载器[%s]种子「%s」保存目录在本地不可访问，为防误删已保留做种任务", dlLabel, torLabel)
 	}
 

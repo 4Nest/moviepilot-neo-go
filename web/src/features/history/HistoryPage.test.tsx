@@ -663,4 +663,72 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     deleteSpy.mockRestore()
     getSpy.mockRestore()
   })
+
+  it('本地跨盘移动与刮削阶段置顶活跃行展示实时进度、速率与阶段徽标', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((url: string) => {
+      if (url === 'transfer/queue') {
+        return Promise.resolve([
+          {
+            key: 'local-move-1',
+            title: '凡人修仙传',
+            type: '电视剧',
+            seasons: 'S01',
+            episodes: 'E205',
+            src: '/media/TV/Mortal.S01E205.mkv',
+            dest: 'TV/凡人修仙传/Season 01/凡人修仙传 - S01E205.mkv',
+            src_storage: 'local',
+            dest_storage: 'local',
+            mode: 'move',
+            state: 'moving',
+            stage_label: '正在跨盘移动',
+            uploaded_bytes: 1200 * 1024 * 1024,
+            total_bytes: 2400 * 1024 * 1024,
+            progress: 50.0,
+            speed_bps: 120 * 1024 * 1024,
+            eta_seconds: 10,
+          },
+          {
+            key: 'local-scrape-2',
+            title: '火旺',
+            type: '电视剧',
+            seasons: 'S01',
+            episodes: 'E05',
+            src: '/media/TV/HuoWang.S01E05.mkv',
+            dest: 'TV/火旺/Season 01/火旺 - S01E05.mkv',
+            src_storage: 'local',
+            dest_storage: 'local',
+            mode: 'move',
+            state: 'completing',
+            stage_label: '正在刮削元数据',
+            total_bytes: 1800 * 1024 * 1024,
+            progress: 100,
+          },
+        ]) as never
+      }
+      if (url === 'history/transfer') {
+        return Promise.resolve({ data: { list: [], total: 0 } }) as never
+      }
+      return Promise.resolve([]) as never
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const activeRows = await screen.findAllByTestId('history-active-transfer-row')
+    expect(activeRows.length).toBe(2)
+    expect(within(activeRows[0]).getByText('凡人修仙传')).toBeTruthy()
+    expect(within(activeRows[0]).getByText('正在跨盘移动')).toBeTruthy()
+    expect(within(activeRows[0]).getByText('50.0%')).toBeTruthy()
+    expect(within(activeRows[0]).getByText(/120\.0 MB\/s/)).toBeTruthy()
+    expect(within(activeRows[1]).getByText('火旺')).toBeTruthy()
+    expect(within(activeRows[1]).getAllByText('正在刮削元数据').length).toBeGreaterThanOrEqual(1)
+
+    getSpy.mockRestore()
+  })
 })

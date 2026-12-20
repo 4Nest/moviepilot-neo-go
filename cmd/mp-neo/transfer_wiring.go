@@ -43,6 +43,7 @@ type localTransferExecutor struct {
 var (
 	_ chain.LocalTransferExecutor          = (*localTransferExecutor)(nil)
 	_ chain.LocalTransferModeAwareExecutor = (*localTransferExecutor)(nil)
+	_ chain.LocalTransferProgressExecutor  = (*localTransferExecutor)(nil)
 )
 
 const hardlinkFallbackCopyWarn = "跨挂载点或文件系统不支持硬链接，已自动降级为复制"
@@ -99,6 +100,16 @@ func (e *localTransferExecutor) TransferLocal(ctx context.Context, srcPath, dest
 
 // TransferLocalWithOutcome 执行本地整理并返回实际生效的传输模式（例如跨挂载点硬链接自动降级为复制）。
 func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, srcPath, destPath string, mode chain.TransferMode) (chain.TransferMode, string, error) {
+	return e.TransferLocalWithProgress(ctx, srcPath, destPath, mode, nil)
+}
+
+// TransferLocalWithProgress 执行本地整理，并在跨盘移动/本地复制期间实时回调字节级进度。
+func (e *localTransferExecutor) TransferLocalWithProgress(
+	ctx context.Context,
+	srcPath, destPath string,
+	mode chain.TransferMode,
+	onProgress func(chain.LocalTransferProgress),
+) (chain.TransferMode, string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
@@ -118,7 +129,7 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		return "", "", fmt.Errorf("源文件不可访问(%s): %w", src, err)
 	}
 	if srcInfo.IsDir() {
-		fellBack, dirErr := e.transferLocalDir(ctx, src, dst, mode, srcInfo)
+		fellBack, dirErr := e.transferLocalDirWithProgress(ctx, src, dst, mode, srcInfo, onProgress)
 		if dirErr != nil {
 			return "", "", dirErr
 		}
@@ -146,7 +157,7 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 
 	switch normMode {
 	case "link", "hardlink":
-		fellBack, lerr := hardlinkOrFallbackCopy(ctx, src, dst)
+		fellBack, lerr := hardlinkOrFallbackCopyWithProgress(ctx, src, dst, srcInfo.Size(), onProgress)
 		if lerr != nil {
 			return "", "", lerr
 		}
@@ -156,10 +167,18 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		return chain.TransferModeLocalLink, "", nil
 	case "move":
 		if err := os.Rename(src, dst); err == nil {
+			if onProgress != nil && srcInfo.Size() > 0 {
+				onProgress(chain.LocalTransferProgress{
+					Stage:            "moving",
+					TransferredBytes: srcInfo.Size(),
+					TotalBytes:       srcInfo.Size(),
+					Percent:          100,
+				})
+			}
 			return chain.TransferModeLocalMove, "", nil
 		}
 		// 跨设备或目标不可直接 rename 时降级为原子拷贝再删除源文件
-		if err := copyFileAtomic(ctx, src, dst); err != nil {
+		if err := copyFileAtomicWithProgress(ctx, src, dst, "moving", srcInfo.Size(), 0, onProgress); err != nil {
 			return "", "", err
 		}
 		if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
@@ -173,7 +192,7 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 		return chain.TransferModeLocalSoftlink, "", nil
 	default:
 		// copy 或默认模式：原子流式拷贝（安全支持洗版覆写目标）
-		if err := copyFileAtomic(ctx, src, dst); err != nil {
+		if err := copyFileAtomicWithProgress(ctx, src, dst, "copying", srcInfo.Size(), 0, onProgress); err != nil {
 			return "", "", err
 		}
 		return chain.TransferModeLocalCopy, "", nil
@@ -186,6 +205,16 @@ func (e *localTransferExecutor) TransferLocalWithOutcome(ctx context.Context, sr
 // - move 在同分区且目标不存在时 O(1) 直接 os.Rename，跨分区自动降级逐文件移动并清理空源目录；
 // - 迁移完成后若源或目标属于 BDMV 原盘，自动补齐全部 15 个 Blu-ray 标准子目录。
 func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst string, mode chain.TransferMode, srcInfo os.FileInfo) (bool, error) {
+	return e.transferLocalDirWithProgress(ctx, src, dst, mode, srcInfo, nil)
+}
+
+func (e *localTransferExecutor) transferLocalDirWithProgress(
+	ctx context.Context,
+	src, dst string,
+	mode chain.TransferMode,
+	srcInfo os.FileInfo,
+	onProgress func(chain.LocalTransferProgress),
+) (bool, error) {
 	isBluray := chain.IsLocalBlurayDir(src)
 	if sameLocalFile(src, dst, srcInfo) {
 		if isBluray {
@@ -223,6 +252,20 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return false, fmt.Errorf("创建目标目录失败: %w", err)
 	}
+
+	var dirTotalBytes int64
+	if onProgress != nil {
+		_ = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || chain.IsBlurayJunkFileName(d.Name()) || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if fi, ierr := d.Info(); ierr == nil {
+				dirTotalBytes += fi.Size()
+			}
+			return nil
+		})
+	}
+	var dirCopiedBase int64
 
 	var (
 		srcSubDirs       []string
@@ -291,28 +334,53 @@ func (e *localTransferExecutor) transferLocalDir(ctx context.Context, src, dst s
 			}
 			return nil
 		}
+		var itemSize int64
+		if onProgress != nil {
+			if fi, ierr := d.Info(); ierr == nil {
+				itemSize = fi.Size()
+			}
+		}
 		switch normMode {
 		case "link", "hardlink":
-			fb, lerr := hardlinkOrFallbackCopy(ctx, p, targetPath)
+			fb, lerr := hardlinkOrFallbackCopyWithProgressOffset(ctx, p, targetPath, dirTotalBytes, dirCopiedBase, onProgress)
 			if fb {
 				fellBack = true
 			}
+			dirCopiedBase += itemSize
 			return lerr
 		case "move":
 			if rerr := os.Rename(p, targetPath); rerr == nil {
+				dirCopiedBase += itemSize
+				if onProgress != nil && dirTotalBytes > 0 {
+					pct := float64(dirCopiedBase) * 100 / float64(dirTotalBytes)
+					if pct > 100 {
+						pct = 100
+					}
+					onProgress(chain.LocalTransferProgress{
+						Stage:            "moving",
+						TransferredBytes: dirCopiedBase,
+						TotalBytes:       dirTotalBytes,
+						Percent:          pct,
+					})
+				}
 				return nil
 			}
-			if cerr := copyFileAtomic(ctx, p, targetPath); cerr != nil {
+			if cerr := copyFileAtomicWithProgress(ctx, p, targetPath, "moving", dirTotalBytes, dirCopiedBase, onProgress); cerr != nil {
 				return cerr
 			}
 			if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
 				return fmt.Errorf("跨盘移动后删除源文件失败(%s): %w", rel, rerr)
 			}
+			dirCopiedBase += itemSize
 			return nil
 		case "softlink", "symlink":
 			return symlinkAtomic(p, targetPath)
 		default:
-			return copyFileAtomic(ctx, p, targetPath)
+			if cerr := copyFileAtomicWithProgress(ctx, p, targetPath, "copying", dirTotalBytes, dirCopiedBase, onProgress); cerr != nil {
+				return cerr
+			}
+			dirCopiedBase += itemSize
+			return nil
 		}
 	})
 	if walkErr != nil {
@@ -433,6 +501,19 @@ func tempSiblingPath(dst string) string {
 }
 
 func hardlinkOrFallbackCopy(ctx context.Context, src, dst string) (bool, error) {
+	return hardlinkOrFallbackCopyWithProgressOffset(ctx, src, dst, 0, 0, nil)
+}
+
+func hardlinkOrFallbackCopyWithProgress(ctx context.Context, src, dst string, totalBytes int64, onProgress func(chain.LocalTransferProgress)) (bool, error) {
+	return hardlinkOrFallbackCopyWithProgressOffset(ctx, src, dst, totalBytes, 0, onProgress)
+}
+
+func hardlinkOrFallbackCopyWithProgressOffset(
+	ctx context.Context,
+	src, dst string,
+	totalBytes, baseOffset int64,
+	onProgress func(chain.LocalTransferProgress),
+) (bool, error) {
 	tmp := tempSiblingPath(dst)
 	if err := os.Link(src, tmp); err == nil {
 		if rerr := os.Rename(tmp, dst); rerr == nil {
@@ -441,7 +522,7 @@ func hardlinkOrFallbackCopy(ctx context.Context, src, dst string) (bool, error) 
 		_ = os.Remove(tmp)
 	}
 	// 跨分区 EXDEV 或底层文件系统不支持硬链时自动降级安全流式拷贝
-	if err := copyFileAtomic(ctx, src, dst); err != nil {
+	if err := copyFileAtomicWithProgress(ctx, src, dst, "copying", totalBytes, baseOffset, onProgress); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -464,11 +545,26 @@ func symlinkAtomic(src, dst string) error {
 }
 
 func copyFileAtomic(ctx context.Context, src, dst string) error {
+	return copyFileAtomicWithProgress(ctx, src, dst, "copying", 0, 0, nil)
+}
+
+func copyFileAtomicWithProgress(
+	ctx context.Context,
+	src, dst, stage string,
+	totalBytes, baseOffset int64,
+	onProgress func(chain.LocalTransferProgress),
+) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("打开源文件失败: %w", err)
 	}
 	defer in.Close()
+
+	if totalBytes <= 0 {
+		if fi, serr := in.Stat(); serr == nil {
+			totalBytes = baseOffset + fi.Size()
+		}
+	}
 
 	tmp := tempSiblingPath(dst)
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
@@ -482,6 +578,46 @@ func copyFileAtomic(ctx context.Context, src, dst string) error {
 		}
 	}()
 
+	startedAt := time.Now()
+	lastReport := time.Time{}
+	var copied int64
+	emitProgress := func(force bool) {
+		if onProgress == nil {
+			return
+		}
+		now := time.Now()
+		if !force && !lastReport.IsZero() && now.Sub(lastReport) < 250*time.Millisecond {
+			return
+		}
+		lastReport = now
+		doneBytes := baseOffset + copied
+		var pct float64
+		if totalBytes > 0 {
+			pct = float64(doneBytes) * 100 / float64(totalBytes)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		var speedBPS, etaSec int64
+		if elapsed := now.Sub(startedAt).Seconds(); elapsed > 0.05 && copied > 0 {
+			speedBPS = int64(float64(copied) / elapsed)
+			if speedBPS > 0 && totalBytes > doneBytes {
+				etaSec = (totalBytes - doneBytes) / speedBPS
+			}
+		}
+		onProgress(chain.LocalTransferProgress{
+			Stage:            stage,
+			TransferredBytes: doneBytes,
+			TotalBytes:       totalBytes,
+			Percent:          pct,
+			SpeedBytesPerSec: speedBPS,
+			ETASeconds:       etaSec,
+		})
+	}
+	if onProgress != nil {
+		emitProgress(true)
+	}
+
 	buf := make([]byte, 1024*1024)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -494,6 +630,8 @@ func copyFileAtomic(ctx context.Context, src, dst string) error {
 				_ = out.Close()
 				return fmt.Errorf("写入目标文件失败: %w", werr)
 			}
+			copied += int64(n)
+			emitProgress(false)
 		}
 		if rerr == io.EOF {
 			break
@@ -513,6 +651,7 @@ func copyFileAtomic(ctx context.Context, src, dst string) error {
 	if err := os.Rename(tmp, dst); err != nil {
 		return fmt.Errorf("原子替换目标文件失败: %w", err)
 	}
+	emitProgress(true)
 	cleanup = false
 	return nil
 }
@@ -1804,39 +1943,84 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 			}
 		}
+		settleMatchedLeases := func() {
+			if deps.SubscribeChain == nil {
+				return
+			}
+			if matched := leasesByHash[torHash]; len(matched) > 0 {
+				type subVerKey struct {
+					subID     int64
+					season    int
+					versionID string
+					variant   string
+				}
+				grouped := make(map[subVerKey][]int)
+				for _, ml := range matched {
+					k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID, variant: ml.Key.Variant}
+					if ml.Key.Episode > 0 {
+						grouped[k] = append(grouped[k], ml.Key.Episode)
+					}
+				}
+				for k, eps := range grouped {
+					_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
+						SubscribeID:    k.subID,
+						Season:         k.season,
+						Episodes:       eps,
+						VersionID:      k.versionID,
+						ContentVariant: domain.ContentVariant(k.variant),
+						DownloadHash:   torHash,
+					})
+				}
+			}
+		}
+		tagTransferredAndRelease := func(tagCtx context.Context) {
+			if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
+				targetTagHash := torHash
+				if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(tagCtx, drv, torHash); ferr == nil && found && matchedHash != "" {
+					targetTagHash = matchedHash
+				}
+				_ = drv.SetTorrentTags(tagCtx, []string{targetTagHash}, []string{"已整理"}, true)
+			}
+			if deps.SubscribeChain != nil {
+				releaseSubscribeLeasesForMovedTorrent(deps.SubscribeChain, torHash, "", item.tor)
+			}
+		}
 		if skipWholeTorrent {
 			if hashSucceeded {
-				if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
-					_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
-				}
-				if deps.SubscribeChain != nil {
-					if matched := leasesByHash[torHash]; len(matched) > 0 {
-						type subVerKey struct {
-							subID     int64
-							season    int
-							versionID string
-							variant   string
+				settleMatchedLeases()
+				// 若历史成功记录属于 move 整理（如上轮删种因 qB 瞬时超时或重启中断），优先尝试补删原下载任务；
+				// 仍受完整 Fail-Closed 磁盘核验与同路径辅种安全锁约束，未删种时平滑回退补打「已整理」标签。
+				shouldRetryMoveAutoDelete := false
+				var retrySourceRoots []string
+				if len(hashState.FatalFailedSrcs) == 0 {
+					if hashState.SucceededModes["move"] && !hashState.HasNonMoveLocal {
+						shouldRetryMoveAutoDelete = true
+						if r := resolveDirectoryRuleForMediaSource(ctx, deps.DB, localTarget, boundType, "", localRoot); strings.TrimSpace(r.SourceRoot) != "" {
+							retrySourceRoots = append(retrySourceRoots, r.SourceRoot)
 						}
-						grouped := make(map[subVerKey][]int)
-						for _, ml := range matched {
-							k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID, variant: ml.Key.Variant}
-							if ml.Key.Episode > 0 {
-								grouped[k] = append(grouped[k], ml.Key.Episode)
+					} else if hashState.SucceededCloudCount > 0 {
+						if r := resolveDirectoryRuleForMediaSource(ctx, deps.DB, localTarget, boundType, "", localRoot); r.DeleteSource {
+							shouldRetryMoveAutoDelete = true
+							if strings.TrimSpace(r.SourceRoot) != "" {
+								retrySourceRoots = append(retrySourceRoots, r.SourceRoot)
 							}
 						}
-						for k, eps := range grouped {
-							_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
-								SubscribeID:    k.subID,
-								Season:         k.season,
-								Episodes:       eps,
-								VersionID:      k.versionID,
-								ContentVariant: domain.ContentVariant(k.variant),
-								DownloadHash:   torHash,
-							})
-						}
 					}
-					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
 				}
+				if shouldRetryMoveAutoDelete && tryAutoDeleteMovedTorrent(ctx, deps, autoDeleteMovedTorrentInput{
+					DownloaderName:    item.dlName,
+					TorHash:           torHash,
+					Torrent:           item.tor,
+					LocalTarget:       localTarget,
+					LocalRoot:         localRoot,
+					BoundType:         boundType,
+					DestLocalPaths:    hashState.SucceededDestLocals,
+					CloudSuccessCount: hashState.SucceededCloudCount,
+					SourceRoots:       retrySourceRoots,
+				}) {
+					return nil
+				}
+				tagTransferredAndRelease(ctx)
 				if deps.Logger != nil {
 					deps.Logger.InfoContext(ctx, "种子已存在成功整理历史，已补打「已整理」标签并跳过重复整理",
 						"downloader", item.dlName,
@@ -1877,6 +2061,42 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 		}
 		if len(videoFiles) == 0 {
+			// 若源文件已被目录监控或手动 move 整理成功入库，绝不误记「下载目录未发现可整理视频文件」失败历史；
+			// 优先复用安全删种闭环清理遗留任务，存在辅种或非 move 时平滑补打「已整理」标签。
+			if len(excludedByWords) == 0 && strings.TrimSpace(localTarget) != "" && deps.DB != nil && ctx.Err() == nil {
+				if sum, serr := deps.DB.FindSucceededTransfersForSrcPrefix(ctx, localTarget); serr == nil && sum.Count > 0 {
+					settleMatchedLeases()
+					dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, localTarget, boundType, "", localRoot)
+					var srcRoots []string
+					if strings.TrimSpace(dirRule.SourceRoot) != "" {
+						srcRoots = append(srcRoots, dirRule.SourceRoot)
+					}
+					isMoved := (sum.HasLocalMove && !sum.HasNonMoveLocal) || (sum.CloudCount > 0 && dirRule.DeleteSource)
+					if isMoved && tryAutoDeleteMovedTorrent(ctx, deps, autoDeleteMovedTorrentInput{
+						DownloaderName:    item.dlName,
+						TorHash:           torHash,
+						Torrent:           item.tor,
+						LocalTarget:       localTarget,
+						LocalRoot:         localRoot,
+						BoundType:         boundType,
+						DestLocalPaths:    sum.DestLocalPaths,
+						CloudSuccessCount: sum.CloudCount,
+						SourceRoots:       srcRoots,
+					}) {
+						return nil
+					}
+					tagTransferredAndRelease(ctx)
+					if deps.Logger != nil {
+						deps.Logger.InfoContext(ctx, "种子源文件已由目录监控或手动整理成功入库，已补打「已整理」标签并跳过失败记录",
+							"downloader", item.dlName,
+							"hash", torHash,
+							"name", item.tor.Name,
+							"target", localTarget,
+						)
+					}
+					return nil
+				}
+			}
 			noVideoReason := "下载目录未发现可整理视频文件"
 			if len(excludedByWords) > 0 {
 				noVideoReason = fmt.Sprintf("整理屏蔽词已过滤全部 %d 个视频文件", len(excludedByWords))
