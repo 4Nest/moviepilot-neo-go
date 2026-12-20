@@ -637,6 +637,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
 	searchChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	uploadPol := api.LoadCloud115UploadPolicy(ctx, database)
+	localScraper := metadata.NewLocalScraper(metadata.LocalScraperDeps{
+		Aggregator: metaAgg,
+		TMDB:       tmdbCli,
+		HTTPClientGetter: func(c context.Context) *http.Client {
+			return dlProxyPool.newClient(c, true)
+		},
+		Logger: logMgr.Logger(domain.ScopeTransfer),
+	})
+	transferScraper := &transferScraperAdapter{
+		scraper:  localScraper,
+		database: database,
+		logger:   logMgr.Logger(domain.ScopeTransfer),
+	}
 	transferChain := chain.NewTransferChain(chain.TransferChainDeps{
 		Projector: projector,
 		PathMutex: pathMutex,
@@ -663,6 +676,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		StrmStore:    database,
 		HistoryStore: transferStore,
 		Refresher:    msMgr,
+		Scraper:      transferScraper,
 		Events:       bus,
 		Logger:       logMgr.Logger(domain.ScopeTransfer),
 		UploadPolicy: &uploadPol,
@@ -792,12 +806,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Notifier:       notifier,
 		Logger:         logMgr.Logger(domain.ScopeWorkflow),
 		Media: &workflowMediaGateway{
-			mediaChain:  mediaChain,
-			metaAdapter: metaAdapter,
-			metaAgg:     metaAgg,
-			database:    database,
-			catMatcher:  catMatcher,
-			libChecker:  libraryChecker,
+			mediaChain:   mediaChain,
+			metaAdapter:  metaAdapter,
+			metaAgg:      metaAgg,
+			database:     database,
+			catMatcher:   catMatcher,
+			libChecker:   libraryChecker,
+			localScraper: localScraper,
 		},
 		Search: &workflowSearchGateway{
 			searchChain: searchChain,
@@ -4832,13 +4847,64 @@ func (g *workflowSubscribeGateway) Add(ctx context.Context, req workflow.Subscri
 	}, nil
 }
 
+type transferScraperAdapter struct {
+	scraper  *metadata.LocalScraper
+	database *db.DB
+	logger   *slog.Logger
+}
+
+var _ chain.TransferMetadataScraper = (*transferScraperAdapter)(nil)
+
+func loadScrapingSwitchesFromDB(ctx context.Context, database *db.DB) metadata.ScrapingSwitches {
+	if database == nil {
+		return metadata.DefaultScrapingSwitches()
+	}
+	if raw, ok, err := database.GetConfig(ctx, "ScrapingSwitchs"); err == nil && ok {
+		return metadata.ParseScrapingSwitches(raw)
+	}
+	return metadata.DefaultScrapingSwitches()
+}
+
+func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task chain.TransferTask, outcome *chain.TransferOutcome) error {
+	if a == nil || a.scraper == nil || outcome == nil || !outcome.Status || outcome.Skipped {
+		return nil
+	}
+	targetPath := strings.TrimSpace(outcome.StrmPath)
+	if targetPath == "" {
+		destStor := strings.ToLower(strings.TrimSpace(outcome.DestStorage))
+		if destStor == "" || destStor == "local" {
+			targetPath = strings.TrimSpace(outcome.DestPath)
+		}
+	}
+	if targetPath == "" || !filepath.IsAbs(targetPath) {
+		return nil
+	}
+	if _, err := os.Stat(targetPath); err != nil {
+		return nil
+	}
+	switches := loadScrapingSwitchesFromDB(ctx, a.database)
+	_, err := a.scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
+		DestPath:     targetPath,
+		Media:        task.Media,
+		Parsed:       task.Parsed,
+		Season:       task.Season,
+		HasSeason:    task.HasSeason,
+		Episodes:     task.Episodes,
+		EpisodeGroup: task.EpisodeGroup,
+		Switches:     switches,
+		Logger:       a.logger,
+	})
+	return err
+}
+
 type workflowMediaGateway struct {
-	mediaChain  *chain.MediaChain
-	metaAdapter *chain.MetadataAggregatorAdapter
-	metaAgg     *metadata.Aggregator
-	database    *db.DB
-	catMatcher  *metainfo.CategoryMatcher
-	libChecker  *dbAndMediaServerLibraryChecker
+	mediaChain   *chain.MediaChain
+	metaAdapter  *chain.MetadataAggregatorAdapter
+	metaAgg      *metadata.Aggregator
+	database     *db.DB
+	catMatcher   *metainfo.CategoryMatcher
+	libChecker   *dbAndMediaServerLibraryChecker
+	localScraper *metadata.LocalScraper
 }
 
 var _ workflow.MediaGateway = (*workflowMediaGateway)(nil)
@@ -4861,8 +4927,21 @@ func (g *workflowMediaGateway) RecognizeByPath(ctx context.Context, filePath str
 	return g.mediaChain.Recognize(ctx, filepath.Base(filePath), "", buildDirChainForFile(filePath, ""), true)
 }
 
-func (g *workflowMediaGateway) ScrapeMetadata(_ context.Context, _ workflow.FileItem, _ *domain.ParsedMedia, _ *domain.MediaInfo) error {
-	return nil
+func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow.FileItem, meta *domain.ParsedMedia, media *domain.MediaInfo) error {
+	if g == nil || g.localScraper == nil || strings.TrimSpace(file.Path) == "" || media == nil {
+		return nil
+	}
+	if storage := strings.ToLower(strings.TrimSpace(file.Storage)); storage != "" && storage != "local" {
+		return nil
+	}
+	switches := loadScrapingSwitchesFromDB(ctx, g.database)
+	_, err := g.localScraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
+		DestPath: file.Path,
+		Media:    media,
+		Parsed:   meta,
+		Switches: switches,
+	})
+	return err
 }
 
 func (g *workflowMediaGateway) MediaExists(ctx context.Context, media *domain.MediaInfo) (*workflow.ExistMediaInfo, error) {

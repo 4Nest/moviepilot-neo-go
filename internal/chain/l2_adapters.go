@@ -1273,17 +1273,25 @@ func (d *DownloaderDispatcherAdapter) SetOnDownloadCanceled(fn func(downloadHash
 }
 
 func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downloaderName, downloadHash string, deleteFiles bool) error {
-	if d.mgr == nil || strings.TrimSpace(downloadHash) == "" {
+	normHash := downloader.NormalizeHash(downloadHash)
+	if d.mgr == nil || normHash == "" {
 		return nil
 	}
 	if d.onDownloadCanceled != nil {
-		d.onDownloadCanceled(downloadHash)
+		d.onDownloadCanceled(normHash)
 	}
 	drv, err := d.mgr.Get(downloaderName)
 	if err != nil {
 		return err
 	}
-	_, err = drv.RemoveTorrents(ctx, []string{downloadHash}, deleteFiles)
+	targetHash := normHash
+	if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(ctx, drv, normHash); ferr == nil && found && matchedHash != "" {
+		targetHash = matchedHash
+		if d.onDownloadCanceled != nil && !strings.EqualFold(targetHash, normHash) {
+			d.onDownloadCanceled(targetHash)
+		}
+	}
+	_, err = drv.RemoveTorrents(ctx, []string{targetHash}, deleteFiles)
 	return err
 }
 

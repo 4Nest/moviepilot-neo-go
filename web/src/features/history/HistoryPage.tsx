@@ -631,8 +631,15 @@ export default function HistoryPage() {
             : result.deleteDest
               ? '（含媒体库文件）'
               : ''
-      if (result.warnings.length > 0) {
-        toast.warning(`已删除 ${result.okCount} 条历史记录${scopeHint}，部分文件提示：${result.warnings[0]}`)
+      const uniqueWarnings = Array.from(
+        new Set(result.warnings.map(w => String(w || '').trim()).filter(Boolean)),
+      )
+      if (uniqueWarnings.length > 0) {
+        const warnText =
+          uniqueWarnings.length === 1
+            ? uniqueWarnings[0]
+            : `共 ${uniqueWarnings.length} 条提示：${uniqueWarnings.join('；')}`
+        toast.warning(`已删除 ${result.okCount} 条历史记录${scopeHint}，${warnText}`)
       } else {
         toast.success(`已删除 ${result.okCount} 条历史记录${scopeHint}`)
       }
@@ -2870,6 +2877,32 @@ export default function HistoryPage() {
                         />
                       </div>
                     </div>
+                  </div>
+
+                  {/* 待删范围高对比度摘要提示（消除开关状态视差误判） */}
+                  <div
+                    data-testid="history-delete-scope-summary"
+                    className={cn(
+                      'rounded-lg border px-3 py-2 flex flex-wrap items-center gap-2 text-xs',
+                      isDestructiveFileOp
+                        ? 'border-[color-mix(in_srgb,var(--status-err)_40%,transparent)] bg-[var(--status-err-soft)] text-[var(--fg-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--surface-recessed)] text-[var(--fg-secondary)]',
+                    )}
+                  >
+                    <span className="font-semibold text-[var(--fg-primary)]">本次将删除：</span>
+                    <span className="inline-flex items-center rounded-md px-2 py-1 mp-text-ui font-medium bg-[var(--surface-elevated)] text-[var(--fg-primary)] border border-[var(--border-subtle)]">
+                      历史记录（{deleteTargets.length} 条）
+                    </span>
+                    {willDeleteSrc && (
+                      <span className="inline-flex items-center rounded-md px-2 py-1 mp-text-ui font-semibold bg-[var(--status-err-solid)] text-white">
+                        源文件与关联种子
+                      </span>
+                    )}
+                    {willDeleteDest && (
+                      <span className="inline-flex items-center rounded-md px-2 py-1 mp-text-ui font-semibold bg-[var(--status-err-solid)] text-white">
+                        媒体库文件
+                      </span>
+                    )}
                   </div>
 
                   {/* 批量串行删除实时进度条 */}

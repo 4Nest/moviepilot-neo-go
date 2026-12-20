@@ -1005,10 +1005,37 @@ type resolvedDirectoryPolicy struct {
 	SourceRoot     string
 	Mode           chain.TransferMode
 	DeleteSource   bool
+	Scraping       bool
 	OverwriteMode  string
 	UseTypeFolder  bool
 	UseCatFolder   bool
 	HasFolderFlags bool
+}
+
+func parseDirectoryBoolField(entry map[string]any, key string, defaultVal bool) bool {
+	if entry == nil {
+		return defaultVal
+	}
+	raw, exists := entry[key]
+	if !exists || raw == nil {
+		return defaultVal
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes", "on":
+			return true
+		case "false", "0", "no", "off":
+			return false
+		}
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	}
+	return defaultVal
 }
 
 func normalizeDefaultTransferType(raw string) string {
@@ -1092,12 +1119,14 @@ func parseDirectoryEntryPolicyWithDefault(entry map[string]any, fallbackRoot, de
 			hasFlags = true
 		}
 	}
+	scraping := parseDirectoryBoolField(entry, "scraping", true)
 	return resolvedDirectoryPolicy{
 		DestStorage:    destStorage,
 		DestRoot:       destRoot,
 		SourceRoot:     sourceRoot,
 		Mode:           mode,
 		DeleteSource:   deleteSource,
+		Scraping:       scraping,
 		OverwriteMode:  overwriteMode,
 		UseTypeFolder:  useType,
 		UseCatFolder:   useCat,
@@ -1966,13 +1995,54 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			torrentPending       atomic.Int64
 			torrentGuardDeferred atomic.Int64
 			torrentSkippedActive atomic.Int64
+			torrentFailedAtomic  atomic.Int64
+			torrentSkippedAtomic atomic.Int64
+			torrentMoveSucceeded atomic.Int64
+			torrentHasNonMove    atomic.Bool
+			moveMetaMu           sync.Mutex
+			moveDestLocalPaths   []string
+			moveCloudSuccessCnt  int
+			moveSourceRoots      []string
 			finalizeTagOnce      sync.Once
 		)
+		recordMoveMeta := func(taskMode chain.TransferMode, deleteSrc bool, srcRoot string, out *chain.TransferOutcome) {
+			if out == nil || !out.Status {
+				return
+			}
+			if out.Skipped {
+				torrentSkippedAtomic.Add(1)
+				return
+			}
+			actualMove := false
+			if deleteSrc {
+				actualMove = true
+			} else if taskMode == chain.TransferModeLocalMove && (out.ActualMode == "" || out.ActualMode == chain.TransferModeLocalMove) {
+				actualMove = true
+			}
+			if !actualMove {
+				torrentHasNonMove.Store(true)
+				return
+			}
+			torrentMoveSucceeded.Add(1)
+			moveMetaMu.Lock()
+			if sr := strings.TrimSpace(srcRoot); sr != "" {
+				moveSourceRoots = append(moveSourceRoots, sr)
+			}
+			destStor := strings.ToLower(strings.TrimSpace(out.DestStorage))
+			if isCloudStorageLabel(destStor) || out.CloudUploaded || strings.TrimSpace(out.CloudPath) != "" {
+				if out.TransferID > 0 || strings.TrimSpace(out.CloudPath) != "" || out.CloudUploaded {
+					moveCloudSuccessCnt++
+				}
+			} else if dp := strings.TrimSpace(out.DestPath); dp != "" {
+				moveDestLocalPaths = append(moveDestLocalPaths, dp)
+			}
+			moveMetaMu.Unlock()
+		}
 		if hashSucceeded {
 			// 多文件重启续跑场景：历史上已有部分文件成功，后续剩余文件完成后允许统一贴「已整理」标签
 			torrentSucceeded.Store(1)
 		}
-		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且无风控暂缓/跳过在途项且有真实入库时统一贴「已整理」标签并释放租约
+		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且无风控暂缓/跳过在途项且有真实入库时统一收尾
 		torrentPending.Store(1)
 		finalizeTorrentIfReady := func(cbCtx context.Context) {
 			if torrentPending.Add(-1) != 0 {
@@ -1988,16 +2058,46 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				return
 			}
 			finalizeTagOnce.Do(func() {
+				moveMetaMu.Lock()
+				destLocals := append([]string(nil), moveDestLocalPaths...)
+				cloudSuccess := moveCloudSuccessCnt
+				srcRoots := append([]string(nil), moveSourceRoots...)
+				moveMetaMu.Unlock()
+
+				canTryAutoDelete := torrentMoveSucceeded.Load() > 0 &&
+					!torrentHasNonMove.Load() &&
+					torrentFailedAtomic.Load() == 0 &&
+					torrentSkippedAtomic.Load() == 0
+
+				if canTryAutoDelete {
+					if autoDeleted := tryAutoDeleteMovedTorrent(cbCtx, deps, autoDeleteMovedTorrentInput{
+						DownloaderName:    item.dlName,
+						TorHash:           torHash,
+						Torrent:           item.tor,
+						LocalTarget:       localTarget,
+						LocalRoot:         localRoot,
+						BoundType:         boundType,
+						DestLocalPaths:    destLocals,
+						CloudSuccessCount: cloudSuccess,
+						SourceRoots:       srcRoots,
+					}); autoDeleted {
+						return
+					}
+				}
+
 				if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
-					_ = drv.SetTorrentTags(cbCtx, []string{torHash}, []string{"已整理"}, true)
+					targetTagHash := torHash
+					if _, matchedHash, found, ferr := downloader.FindTorrentInDriver(cbCtx, drv, torHash); ferr == nil && found && matchedHash != "" {
+						targetTagHash = matchedHash
+					}
+					_ = drv.SetTorrentTags(cbCtx, []string{targetTagHash}, []string{"已整理"}, true)
 				}
 				if deps.SubscribeChain != nil {
-					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+					releaseSubscribeLeasesForMovedTorrent(deps.SubscribeChain, torHash, "", item.tor)
 				}
 			})
 		}
 		torrentQueued := false
-		torrentFailed := 0
 		skippedReason := ""
 		var endBatchScope func()
 		if len(videoFiles) > 1 && deps.TransferChain != nil {
@@ -2048,6 +2148,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 			if parsed == nil {
 				skippedReason = "无法解析视频文件名"
+				torrentSkippedAtomic.Add(1)
 				continue
 			}
 
@@ -2229,6 +2330,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder, deps.RenameHooks)
 			if rerr != nil {
 				skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
+				torrentSkippedAtomic.Add(1)
 				if deps.Logger != nil {
 					deps.Logger.WarnContext(ctx, "渲染标准整理路径失败，跳过文件", "file", filepath.Base(vf), "error", rerr.Error())
 				}
@@ -2238,6 +2340,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, vf)
 				if berr != nil {
 					skippedReason = fmt.Sprintf("构建 BDMV 原盘目标目录失败: %v", berr)
+					torrentSkippedAtomic.Add(1)
 					if deps.Logger != nil {
 						deps.Logger.WarnContext(ctx, "构建 BDMV 原盘目标目录失败，跳过", "dir", filepath.Base(vf), "error", berr.Error())
 					}
@@ -2327,6 +2430,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if !isCloudStorageLabel(targetSlug) {
 				targetSlug = "u115"
 			}
+			taskMode := dirRule.Mode
+			taskDeleteSrc := dirRule.DeleteSource
+			taskSourceRoot := dirRule.SourceRoot
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
 				SrcStorage:        "local",
 				SrcPath:           vf,
@@ -2334,9 +2440,10 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				DestRoot:          dirRule.DestRoot,
 				StorageSlug:       targetSlug,
 				MediaRelPath:      relPath,
-				Mode:              dirRule.Mode,
-				DeleteSource:      dirRule.DeleteSource,
-				SourceRoot:        dirRule.SourceRoot,
+				Mode:              taskMode,
+				DeleteSource:      taskDeleteSrc,
+				SourceRoot:        taskSourceRoot,
+				Scraping:          dirRule.Scraping,
 				OverwriteMode:     dirRule.OverwriteMode,
 				CompanionFiles:    companions,
 				Media:             media,
@@ -2354,15 +2461,19 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
 					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
 						torrentSucceeded.Add(1)
-					} else if asyncErr != nil && db.IsCloudGuardTransferError(asyncErr.Error()) {
-						torrentGuardDeferred.Add(1)
+						recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, asyncOut)
+					} else {
+						torrentFailedAtomic.Add(1)
+						if asyncErr != nil && db.IsCloudGuardTransferError(asyncErr.Error()) {
+							torrentGuardDeferred.Add(1)
+						}
 					}
 					finalizeTorrentIfReady(cbCtx)
 				},
 			})
 			if terr != nil {
 				torrentPending.Add(-1)
-				torrentFailed++
+				torrentFailedAtomic.Add(1)
 				failedFilesAtomic.Add(1)
 				if db.IsCloudGuardTransferError(terr.Error()) {
 					torrentGuardDeferred.Add(1)
@@ -2387,13 +2498,14 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			torrentPending.Add(-1)
 			transferredFilesAtomic.Add(1)
 			torrentSucceeded.Add(1)
+			recordMoveMeta(taskMode, taskDeleteSrc, taskSourceRoot, out)
 		}
 		if endBatchScope != nil {
 			endBatchScope()
 		}
 
 		// 若整个种子未成功、未入队、未因风控暂缓且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
-		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentGuardDeferred.Load() == 0 && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
+		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentGuardDeferred.Load() == 0 && torrentFailedAtomic.Load() == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
 			failedFilesAtomic.Add(1)
 			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 				Src:          localTarget,

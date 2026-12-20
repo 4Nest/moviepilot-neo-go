@@ -617,6 +617,7 @@ func runDirectoryMonitorWithOptions(
 				Mode:           dirRule.Mode,
 				DeleteSource:   dirRule.DeleteSource,
 				SourceRoot:     dirRule.SourceRoot,
+				Scraping:       dirRule.Scraping,
 				OverwriteMode:  dirRule.OverwriteMode,
 				CompanionFiles: companions,
 				Media:          media,

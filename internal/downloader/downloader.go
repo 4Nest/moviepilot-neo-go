@@ -863,6 +863,35 @@ func MatchTorrentByHash(item TorrentItem, rawHash string) (string, bool) {
 	return "", false
 }
 
+// FindTorrentInDriver 在单个下载器实例中按规范化 InfoHash（兼容 BEP-52 Hybrid/v2 候选）精确定位真实存在的种子及其索引 Hash。
+// 首轮按 Hashes 候选列表走 O(1) 过滤；若无错但未命中（如 qBittorrent 5.2+ 对 Hybrid 种子仅按 v2 截断主 hash 索引，
+// 传 40 位 infohash_v1 服务端会返回空数组），则回退执行一次全量 ListTorrents 并遍历 MatchTorrentByHash 匹配 Hash/InfoHashV1/InfoHashV2。
+func FindTorrentInDriver(ctx context.Context, drv Downloader, rawHash string) (TorrentItem, string, bool, error) {
+	cands := TorrentHashCandidates(rawHash)
+	if drv == nil || len(cands) == 0 {
+		return TorrentItem{}, "", false, nil
+	}
+	torrents, err := drv.ListTorrents(ctx, ListFilter{Hashes: cands})
+	if err != nil {
+		return TorrentItem{}, "", false, err
+	}
+	for _, t := range torrents {
+		if targetHash, ok := MatchTorrentByHash(t, rawHash); ok {
+			return t, targetHash, true, nil
+		}
+	}
+	allTorrents, err := drv.ListTorrents(ctx, ListFilter{})
+	if err != nil {
+		return TorrentItem{}, "", false, err
+	}
+	for _, t := range allTorrents {
+		if targetHash, ok := MatchTorrentByHash(t, rawHash); ok {
+			return t, targetHash, true, nil
+		}
+	}
+	return TorrentItem{}, "", false, nil
+}
+
 // HasTransferredTag 判断种子标签列表是否已包含「已整理」标签。
 func HasTransferredTag(tags []string) bool {
 	return HasExcludedTag(tags, []string{TransferredTag})

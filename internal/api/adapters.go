@@ -2615,33 +2615,9 @@ func (a *mcpDownloadAdapter) List(ctx context.Context, dlName string) ([]mcp.Dow
 	return out, nil
 }
 
-// findTorrentInDriver 在单个下载器实例中按规范化 InfoHash（兼容 BEP-52 Hybrid/v2 候选）精确定位真实存在的种子及其索引 Hash。
-// 首轮按 Hashes 候选列表走 O(1) 过滤；若无错但未命中（如 qBittorrent 5.2.0 对 Hybrid 种子仅按 v2 截断主 hash 索引，
-// 传 40 位 infohash_v1 服务端会返回空数组），则回退执行一次全量 ListTorrents 并遍历 MatchTorrentByHash 匹配 Hash/InfoHashV1/InfoHashV2。
+// findTorrentInDriver 委托 L2 downloader.FindTorrentInDriver 按 BEP-52 Hybrid/v2 兼容口径定位真实种子与主索引 Hash。
 func findTorrentInDriver(ctx context.Context, drv downloader.Downloader, rawHash string) (downloader.TorrentItem, string, bool, error) {
-	cands := downloader.TorrentHashCandidates(rawHash)
-	if drv == nil || len(cands) == 0 {
-		return downloader.TorrentItem{}, "", false, nil
-	}
-	torrents, err := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: cands})
-	if err != nil {
-		return downloader.TorrentItem{}, "", false, err
-	}
-	for _, t := range torrents {
-		if targetHash, ok := downloader.MatchTorrentByHash(t, rawHash); ok {
-			return t, targetHash, true, nil
-		}
-	}
-	allTorrents, err := drv.ListTorrents(ctx, downloader.ListFilter{})
-	if err != nil {
-		return downloader.TorrentItem{}, "", false, err
-	}
-	for _, t := range allTorrents {
-		if targetHash, ok := downloader.MatchTorrentByHash(t, rawHash); ok {
-			return t, targetHash, true, nil
-		}
-	}
-	return downloader.TorrentItem{}, "", false, nil
+	return downloader.FindTorrentInDriver(ctx, drv, rawHash)
 }
 
 // releaseSubscribeLeasesForTorrent 释放入参 hash、真实索引 targetHash 及 Hybrid v1/v2 关联 hash 上的全部订阅在途租约。
