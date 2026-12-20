@@ -33,13 +33,16 @@ var ErrTorrentEpisodesAlreadyCovered = errors.New("种子内实际视频集号�
 // SubscribeDispatchMeta 经由 context 在 SubscribeChain 与 DownloaderDispatcher 间透传本次下单的集号与查重上下文
 // （保持 SubscribeDownloadDispatcher 方法签名 100% 向后兼容）。
 type SubscribeDispatchMeta struct {
-	Episodes           []int
-	IsSeasonPack       bool
-	ContentVariant     domain.ContentVariant
-	MissingSet         map[int]bool
-	CompletedSet       map[int]bool
-	BestVersion        bool
-	DispatchedEpisodes *[]int
+	Episodes               []int
+	IsSeasonPack           bool
+	ContentVariant         domain.ContentVariant
+	MissingSet             map[int]bool
+	CompletedSet           map[int]bool
+	BestVersion            bool
+	StartEpisode           int
+	PrefetchedTorrentBytes []byte
+	PrefetchedMagnet       string
+	DispatchedEpisodes     *[]int
 }
 
 type subscribeDispatchMetaCtxKey struct{}
@@ -454,11 +457,8 @@ func matchSubscribeSiteRow(sites []db.SiteRow, tor domain.TorrentInfo) *db.SiteR
 	return nil
 }
 
-func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo, versionID string) (string, error) {
-	if d.mgr == nil {
-		return "", fmt.Errorf("MultiManager 未初始化")
-	}
-	// 先从数据库回补站点 Cookie/APIKey/UA、站点专属下载器及公开 BT 属性（支持 ForceApproveCandidate 等脱敏决策卡场景）
+// enrichTorrentWithSiteRow 从数据库回补站点 Cookie/APIKey/UA、站点专属下载器与公开 BT/代理属性。
+func (d *DownloaderDispatcherAdapter) enrichTorrentWithSiteRow(ctx context.Context, tor domain.TorrentInfo) (domain.TorrentInfo, *db.SiteRow) {
 	var matchedSite *db.SiteRow
 	if d.db != nil {
 		if sites, serr := d.db.ListSites(ctx); serr == nil {
@@ -485,6 +485,54 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			}
 		}
 	}
+	return tor, matchedSite
+}
+
+// InspectTVTorrent 实现 subscribeTorrentInspector，用于在全季包折叠前按需预拉 .torrent 并提取真实目标季集号，
+// 返回的 TorrentBytes/Magnet 可在后续 DispatchDownload 中直接复用（零重复拉种/零重复换票）。
+func (d *DownloaderDispatcherAdapter) InspectTVTorrent(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) (*torrentPackInspectResult, error) {
+	if sub == nil || sub.Type != domain.MediaTypeTV {
+		return &torrentPackInspectResult{Inspected: false}, nil
+	}
+	enc := strings.TrimSpace(tor.Enclosure)
+	if enc == "" {
+		return &torrentPackInspectResult{Inspected: false}, nil
+	}
+	lowEnc := strings.ToLower(enc)
+	if strings.HasPrefix(lowEnc, "magnet:") {
+		return &torrentPackInspectResult{Magnet: enc, Inspected: false}, nil
+	}
+	if !strings.HasPrefix(lowEnc, "http://") && !strings.HasPrefix(lowEnc, "https://") {
+		return &torrentPackInspectResult{Inspected: false}, nil
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	tor, _ = d.enrichTorrentWithSiteRow(inspectCtx, tor)
+	tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(inspectCtx, tor)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if magnetRedir != "" {
+		return &torrentPackInspectResult{Magnet: magnetRedir, Inspected: false}, nil
+	}
+	if len(tBytes) == 0 {
+		return &torrentPackInspectResult{Inspected: false}, nil
+	}
+	eps := extractTVEpisodesFromTorrentBytes(inspectCtx, tBytes, sub, d.recognizer)
+	return &torrentPackInspectResult{
+		TorrentBytes: tBytes,
+		Episodes:     eps,
+		Inspected:    true,
+	}, nil
+}
+
+func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo, versionID string) (string, error) {
+	if d.mgr == nil {
+		return "", fmt.Errorf("MultiManager 未初始化")
+	}
+	// 先从数据库回补站点 Cookie/APIKey/UA、站点专属下载器及公开 BT 属性（支持 ForceApproveCandidate 等脱敏决策卡场景）
+	tor, matchedSite := d.enrichTorrentWithSiteRow(ctx, tor)
 	hasSiteCtx := matchedSite != nil || tor.SiteID > 0 || strings.TrimSpace(tor.SiteName) != "" || strings.TrimSpace(tor.SiteDomain) != ""
 	isPublicSite := tor.SitePublic
 	if matchedSite != nil {
@@ -516,13 +564,26 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		mergedTags = []string{downloader.DefaultTorrentTag}
 	}
 	// 预拉失败遇 Cookie/APIKey 已阻断回退，下载器无需接触站点登录 Cookie（与 Web/MCP 入口保持一致）。
+	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
 	opts := downloader.AddOptions{
 		SavePath: savePath,
 		Tags:     mergedTags,
 	}
 	enc := strings.TrimSpace(tor.Enclosure)
 	var prefetchErr error
-	if strings.HasPrefix(strings.ToLower(enc), "magnet:") {
+	if dispatchMeta != nil && len(dispatchMeta.PrefetchedTorrentBytes) > 0 {
+		opts.TorrentBytes = dispatchMeta.PrefetchedTorrentBytes
+		fname := strings.TrimSpace(tor.Title)
+		if fname == "" {
+			fname = "subscribe.torrent"
+		}
+		if !strings.HasSuffix(strings.ToLower(fname), ".torrent") {
+			fname += ".torrent"
+		}
+		opts.FileName = fname
+	} else if dispatchMeta != nil && strings.TrimSpace(dispatchMeta.PrefetchedMagnet) != "" {
+		opts.Magnet = strings.TrimSpace(dispatchMeta.PrefetchedMagnet)
+	} else if strings.HasPrefix(strings.ToLower(enc), "magnet:") {
 		opts.Magnet = enc
 	} else if strings.HasPrefix(strings.ToLower(enc), "http://") || strings.HasPrefix(strings.ToLower(enc), "https://") {
 		tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(ctx, tor)
@@ -592,7 +653,13 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	// 1. 先解析剧集 .torrent 内真实视频文件清单，判断是否存在明确未覆盖缺集（整季包补下缺集场景需放行历史整理查重）；
 	// 2. 非洗版订阅且不存在明确未覆盖缺集时，若 info_hash（含 BEP-52 Hybrid v1/v2 任一候选）已存在成功整理记录，
 	//    直接拦截重复推送与「开始下载」通知，杜绝“推完下完却被整理静默跳过”的死循环。
-	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
+	startEp := 1
+	if dispatchMeta != nil && dispatchMeta.StartEpisode > 1 {
+		startEp = dispatchMeta.StartEpisode
+	} else if sub != nil && sub.StartEpisode > 1 {
+		startEp = sub.StartEpisode
+	}
+	isDerivative := dispatchMeta != nil && dispatchMeta.ContentVariant != "" && dispatchMeta.ContentVariant != domain.VariantMain
 	var (
 		torrentFileEpisodes        []int
 		partialSkipPlan            *tvPartialSkipPlan
@@ -600,53 +667,122 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	)
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
-		isDerivative := dispatchMeta != nil && dispatchMeta.ContentVariant != "" && dispatchMeta.ContentVariant != domain.VariantMain
-		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion && len(dispatchMeta.CompletedSet) > 0 {
-			allCovered := true
+		// 起播集二道防线：即使开启 BestVersion=true，只要实际视频集号全部低于 startEp 且均不在 MissingSet 中，一律拦截防误洗历史旧集
+		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !isDerivative && startEp > 1 {
+			allBelowStartEp := true
 			for _, ep := range torrentFileEpisodes {
-				if isDerivative {
-					if !dispatchMeta.CompletedSet[ep] {
-						allCovered = false
-						break
-					}
-					continue
-				}
-				if dispatchMeta.MissingSet[ep] || !dispatchMeta.CompletedSet[ep] {
-					allCovered = false
-					if dispatchMeta.MissingSet[ep] {
-						hasUncoveredMissingEpisode = true
-					}
+				if dispatchMeta.MissingSet[ep] || ep >= startEp {
+					allBelowStartEp = false
+					break
 				}
 			}
-			if allCovered {
+			if allBelowStartEp {
 				if d.logger != nil {
-					d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号已全部在媒体库中存在，拦截误下",
+					d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号全部低于订阅起播集，拦截误下",
 						"sub_id", sub.ID,
 						"name", sub.Name,
 						"season", sub.Season,
-						"variant", string(dispatchMeta.ContentVariant),
+						"start_episode", startEp,
+						"best_version", dispatchMeta.BestVersion,
 						"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
 						"site", tor.SiteName,
 						"title", tor.Title,
 					)
 				}
-				return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
+				return "", fmt.Errorf("%w: 实际集号 %s 全部低于起播集 E%02d", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes), startEp)
 			}
-			// 部分覆盖（既有已入库集又有缺集）：开启跳过已存在集数开关且非 H&R 种子时，预计算排除计划并以暂停态添加后精准选文件；
-			// 衍生变体不依赖正片 MissingSet，不对其套用正片部分选文件排除。
-			if !isDerivative {
-				if tor.HitAndRun {
+		}
+		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion {
+			if isDerivative {
+				if len(dispatchMeta.CompletedSet) > 0 {
+					allCovered := true
+					for _, ep := range torrentFileEpisodes {
+						if !dispatchMeta.CompletedSet[ep] {
+							allCovered = false
+							break
+						}
+					}
+					if allCovered {
+						if d.logger != nil {
+							d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号已全部在媒体库中存在，拦截误下",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"variant", string(dispatchMeta.ContentVariant),
+								"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
+								"site", tor.SiteName,
+								"title", tor.Title,
+							)
+						}
+						return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
+					}
+				}
+			} else {
+				hasMissingIntersection := false
+				allCovered := len(dispatchMeta.CompletedSet) > 0
+				for _, ep := range torrentFileEpisodes {
+					inMissing := dispatchMeta.MissingSet[ep]
+					if inMissing {
+						hasMissingIntersection = true
+						hasUncoveredMissingEpisode = true
+						allCovered = false
+						continue
+					}
+					if !dispatchMeta.CompletedSet[ep] && !(startEp > 1 && ep > 0 && ep < startEp) {
+						allCovered = false
+					}
+				}
+				if len(dispatchMeta.MissingSet) > 0 && !hasMissingIntersection {
+					missingList := make([]int, 0, len(dispatchMeta.MissingSet))
+					for ep, ok := range dispatchMeta.MissingSet {
+						if ok && ep > 0 {
+							missingList = append(missingList, ep)
+						}
+					}
+					sort.Ints(missingList)
 					if d.logger != nil {
-						d.logger.InfoContext(ctx, "命中 H&R 多集种子，跳过部分排除集数以保障整包考核安全",
+						d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号与订阅缺集无交集，拦截误下",
 							"sub_id", sub.ID,
 							"name", sub.Name,
+							"season", sub.Season,
+							"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
+							"missing_episodes", FormatEpisodesRange(missingList),
 							"site", tor.SiteName,
 							"title", tor.Title,
 						)
 					}
-				} else if d.isSkipExistingEpisodesEnabled(ctx) {
-					if plan := planPartialTVTorrentSkip(ctx, opts.TorrentBytes, sub, d.recognizer, dispatchMeta.CompletedSet, dispatchMeta.MissingSet); plan != nil {
-						partialSkipPlan = plan
+					return "", fmt.Errorf("%w: 实际集号 %s 与缺集 %s 无交集", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes), FormatEpisodesRange(missingList))
+				}
+				if allCovered {
+					if d.logger != nil {
+						d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号已全部在媒体库中存在，拦截误下",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"variant", string(dispatchMeta.ContentVariant),
+							"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
+							"site", tor.SiteName,
+							"title", tor.Title,
+						)
+					}
+					return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
+				}
+				// 部分覆盖（既有已入库集或低于起播集的前段旧集，又有缺集）：开启跳过已存在集数开关且非 H&R 种子时，
+				// 预计算排除计划并以暂停态添加后精准选文件；衍生变体不套用正片部分选文件排除。
+				if len(dispatchMeta.CompletedSet) > 0 || startEp > 1 {
+					if tor.HitAndRun {
+						if d.logger != nil {
+							d.logger.InfoContext(ctx, "命中 H&R 多集种子，跳过部分排除集数以保障整包考核安全",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"site", tor.SiteName,
+								"title", tor.Title,
+							)
+						}
+					} else if d.isSkipExistingEpisodesEnabled(ctx) {
+						if plan := planPartialTVTorrentSkip(ctx, opts.TorrentBytes, sub, d.recognizer, dispatchMeta.CompletedSet, dispatchMeta.MissingSet, startEp); plan != nil {
+							partialSkipPlan = plan
+						}
 					}
 				}
 			}
@@ -744,9 +880,8 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	if resAlreadyExists && dlHash != "" {
 		// 已有种子补下整季包缺集：仅对目标缺集中当前未勾选（!Wanted && Priority==0）的文件做纯追加启用，
 		// 绝不关闭任何已有文件，也不误伤已全选做种的种子。
-		isDerivative := dispatchMeta != nil && dispatchMeta.ContentVariant != "" && dispatchMeta.ContentVariant != domain.VariantMain
 		if sub != nil && sub.Type == domain.MediaTypeTV && dispatchMeta != nil && !isDerivative && len(dispatchMeta.MissingSet) > 0 {
-			appendedEps, enabledCount, appErr := d.appendMissingWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet)
+			appendedEps, enabledCount, appErr := d.appendMissingWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet, startEp)
 			if appErr != nil && d.logger != nil {
 				d.logger.WarnContext(ctx, "已有种子追加勾选缺失分集失败",
 					"sub_id", sub.ID,
@@ -810,7 +945,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	}
 
 	if partialSkipPlan != nil && !resAlreadyExists && dlHash != "" {
-		appliedEps, excludedCount, wantedCount, selErr := d.applyPartialWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet)
+		appliedEps, excludedCount, wantedCount, selErr := d.applyPartialWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet, startEp)
 		// 无论选文件是否成功或原 ctx 是否临近超时，若调用方原本不要求暂停，必须使用独立超时上下文恢复启动，防止新种永久卡死在暂停态
 		if !origPaused {
 			resumeCtx, resumeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -853,6 +988,14 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 					"excluded_episodes", FormatEpisodesRange(partialSkipPlan.excludedEpisodes),
 				)
 			}
+		}
+	}
+	// 非部分选集路径（如洗版整包、H&R 整包、或关闭跳过已存在集数开关）若已从 .torrent 解析出真实集号，
+	// 亦将真实覆盖的目标集号回写至 *dispatchMeta.DispatchedEpisodes，防止外层按估算区间锁死 48h 孤儿租约。
+	if dispatchMeta != nil && dispatchMeta.DispatchedEpisodes != nil && len(*dispatchMeta.DispatchedEpisodes) == 0 && len(torrentFileEpisodes) > 0 && !isDerivative {
+		targetEps := resolveDispatchedEpisodesFromTorrent(torrentFileEpisodes, dispatchMeta, startEp)
+		if len(targetEps) > 0 {
+			*dispatchMeta.DispatchedEpisodes = targetEps
 		}
 	}
 	if d.logger != nil {
@@ -1036,14 +1179,65 @@ const (
 	tvFileOtherSeason
 )
 
-func isEpisodeFileFullyCovered(eps []int, completedSet, missingSet map[int]bool) bool {
-	if len(eps) == 0 || len(completedSet) == 0 {
+func resolveDispatchedEpisodesFromTorrent(torrentFileEpisodes []int, meta *SubscribeDispatchMeta, startEp int) []int {
+	if len(torrentFileEpisodes) == 0 {
+		return nil
+	}
+	if meta != nil {
+		if !meta.BestVersion && len(meta.MissingSet) > 0 {
+			matched := make([]int, 0, len(torrentFileEpisodes))
+			for _, ep := range torrentFileEpisodes {
+				if meta.MissingSet[ep] {
+					matched = append(matched, ep)
+				}
+			}
+			if len(matched) > 0 {
+				return matched
+			}
+		} else if meta.BestVersion && (len(meta.MissingSet) > 0 || len(meta.CompletedSet) > 0) {
+			matched := make([]int, 0, len(torrentFileEpisodes))
+			for _, ep := range torrentFileEpisodes {
+				if meta.MissingSet[ep] || (meta.CompletedSet[ep] && (startEp <= 1 || ep >= startEp)) {
+					matched = append(matched, ep)
+				}
+			}
+			if len(matched) > 0 {
+				return matched
+			}
+		}
+	}
+	if startEp > 1 {
+		filtered := make([]int, 0, len(torrentFileEpisodes))
+		for _, ep := range torrentFileEpisodes {
+			if ep >= startEp {
+				filtered = append(filtered, ep)
+			}
+		}
+		if len(filtered) > 0 {
+			return filtered
+		}
+	}
+	return append([]int(nil), torrentFileEpisodes...)
+}
+
+func isEpisodeFileFullyCovered(eps []int, completedSet, missingSet map[int]bool, startEp int) bool {
+	if len(eps) == 0 {
+		return false
+	}
+	if len(completedSet) == 0 && startEp <= 1 {
 		return false
 	}
 	for _, ep := range eps {
-		if missingSet[ep] || !completedSet[ep] {
+		if missingSet[ep] {
 			return false
 		}
+		if completedSet[ep] {
+			continue
+		}
+		if startEp > 1 && ep > 0 && ep < startEp {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -1181,6 +1375,7 @@ func planPartialTVTorrentSkip(
 	sub *SubscribeRecord,
 	rec domain.MediaRecognizer,
 	completedSet, missingSet map[int]bool,
+	startEp int,
 ) *tvPartialSkipPlan {
 	files, err := downloader.ExtractTorrentFiles(torrentBytes)
 	if err != nil || len(files) <= 1 {
@@ -1192,7 +1387,7 @@ func planPartialTVTorrentSkip(
 	wantedFiles := 0
 	for _, f := range files {
 		kind, eps := classifyTVTorrentFile(ctx, f.Path, f.Size, len(files), sub, rec)
-		if kind == tvFileOtherSeason || (kind == tvFileTargetSeason && isEpisodeFileFullyCovered(eps, completedSet, missingSet)) {
+		if kind == tvFileOtherSeason || (kind == tvFileTargetSeason && isEpisodeFileFullyCovered(eps, completedSet, missingSet, startEp)) {
 			excludedFiles++
 			for _, ep := range eps {
 				excludedEps[ep] = struct{}{}
@@ -1229,6 +1424,7 @@ func (d *DownloaderDispatcherAdapter) applyPartialWantedFiles(
 	hash string,
 	sub *SubscribeRecord,
 	completedSet, missingSet map[int]bool,
+	startEp int,
 ) (wantedEpisodes []int, excludedCount int, wantedCount int, err error) {
 	pollDelays := []time.Duration{
 		0,
@@ -1275,7 +1471,7 @@ func (d *DownloaderDispatcherAdapter) applyPartialWantedFiles(
 	wantedEpSet := make(map[int]struct{})
 	for _, f := range dlFiles {
 		kind, eps := classifyTVTorrentFile(ctx, f.Name, f.Size, len(dlFiles), sub, d.recognizer)
-		if kind == tvFileOtherSeason || (kind == tvFileTargetSeason && isEpisodeFileFullyCovered(eps, completedSet, missingSet)) {
+		if kind == tvFileOtherSeason || (kind == tvFileTargetSeason && isEpisodeFileFullyCovered(eps, completedSet, missingSet, startEp)) {
 			unwantedIDs = append(unwantedIDs, f.Index)
 		} else {
 			wantedIDs = append(wantedIDs, f.Index)
@@ -1308,6 +1504,7 @@ func (d *DownloaderDispatcherAdapter) appendMissingWantedFiles(
 	hash string,
 	sub *SubscribeRecord,
 	completedSet, missingSet map[int]bool,
+	startEp int,
 ) (wantedEpisodes []int, enabledCount int, err error) {
 	if drv == nil || strings.TrimSpace(hash) == "" || len(missingSet) == 0 {
 		return nil, 0, nil
@@ -1329,7 +1526,11 @@ func (d *DownloaderDispatcherAdapter) appendMissingWantedFiles(
 		}
 		needFile := false
 		for _, ep := range eps {
-			if missingSet[ep] || (len(completedSet) > 0 && !completedSet[ep]) {
+			if missingSet[ep] {
+				needFile = true
+				break
+			}
+			if len(completedSet) > 0 && !completedSet[ep] && !(startEp > 1 && ep > 0 && ep < startEp) {
 				needFile = true
 				break
 			}
