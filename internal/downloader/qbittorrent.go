@@ -1219,6 +1219,24 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 	return err
 }
 
+// RemoveTorrentTags 安全移除指定种子上的目标标签（直接调用 /api/v2/torrents/removeTags，不影响其他标签）。
+func (q *QBittorrentClient) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
+	clean := normalizeHashes(hashes)
+	rmTags := NormalizeTags(tags)
+	if len(clean) == 0 || len(rmTags) == 0 {
+		return nil
+	}
+	rmForm := url.Values{
+		"hashes": {strings.Join(clean, "|")},
+		"tags":   {strings.Join(rmTags, ",")},
+	}
+	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/removeTags", nil, "application/x-www-form-urlencoded", []byte(rmForm.Encode()))
+	if err == nil {
+		q.invalidateTagsCacheUnlocked()
+	}
+	return err
+}
+
 // SetTorrentCategory 设置种子分类（若分类不存在则自动尝试创建后重试）。
 func (q *QBittorrentClient) SetTorrentCategory(ctx context.Context, hashes []string, category string) error {
 	clean := normalizeHashes(hashes)

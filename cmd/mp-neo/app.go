@@ -2445,6 +2445,7 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 				if len(excludeTags) == 0 {
 					excludeTags = parseStringListAny(m["transfer_exclude_tags"])
 				}
+				downloadRoot := resolveDownloaderDownloadRoot(ctx, database, cfgMap, m, savePath, btSavePath, mappings)
 				if _, err := mgr.Register(downloader.InstanceConfig{
 					Name:                name,
 					Type:                tp,
@@ -2457,6 +2458,7 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 					BTSavePath:          btSavePath,
 					Enabled:             true,
 					SavePath:            savePath,
+					DownloadRoot:        downloadRoot,
 					Category:            category,
 					PathMappings:        mappings,
 					TransferExcludeTags: excludeTags,
@@ -2478,6 +2480,276 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 			mgr.Unregister(oldName)
 		}
 	}
+}
+
+// collectProtectedLibraryRootsForDownloader 收集所有已配置的本地媒体库根与 STRM 根路径，
+// 用于阻止 DownloadRoot 被误设为媒体库根或其祖先目录。
+func collectProtectedLibraryRootsForDownloader(ctx context.Context, database *db.DB) []string {
+	if database == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 8)
+	var roots []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			return
+		}
+		if idx := strings.Index(trimmed, ":"); idx > 0 {
+			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+			if prefix == "local" {
+				trimmed = strings.TrimSpace(trimmed[idx+1:])
+			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" {
+				return
+			}
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		roots = append(roots, clean)
+	}
+	if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				dstStorage := strings.ToLower(strings.TrimSpace(firstMapString(m, "library_storage", "target_storage")))
+				if dstStorage != "" && dstStorage != "local" {
+					continue
+				}
+				add(firstMapString(m, "library_path", "dir_dest_path"))
+			}
+		}
+	}
+	rtCfg := api.LoadStrmRuntimeConfig(ctx, database, "", "")
+	add(rtCfg.StrmOutputDir)
+	for _, mp := range rtCfg.EffectiveMappings {
+		if mp.Enabled {
+			add(mp.StrmDir)
+		}
+	}
+	return roots
+}
+
+// collectConfiguredLocalDownloadPaths 读取 Directories 配置中所有本地下载目录路径。
+func collectConfiguredLocalDownloadPaths(ctx context.Context, database *db.DB) []string {
+	if database == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 8)
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			return
+		}
+		if idx := strings.Index(trimmed, ":"); idx > 0 {
+			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+			if prefix == "local" {
+				trimmed = strings.TrimSpace(trimmed[idx+1:])
+			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" {
+				return
+			}
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				srcStorage := strings.ToLower(strings.TrimSpace(firstMapString(m, "storage", "src_storage")))
+				if srcStorage != "" && srcStorage != "local" {
+					continue
+				}
+				add(firstMapString(m, "download_path", "dir_src_path"))
+			}
+		}
+	}
+	return out
+}
+
+// isSafeDownloaderRoot 校验候选 DownloadRoot 严守安全边界：
+// 拒绝空路径、相对路径、".."、根目录 "/"、系统敏感目录，以及与任一媒体库/STRM 根重合或互为包含的路径。
+func isSafeDownloaderRoot(raw string, protectedLibRoots []string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+		return "", false
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." || clean == filepath.Dir(clean) {
+		return "", false
+	}
+	if domain.IsBlockedSensitivePath(clean, domain.PathGuardOptions{}) ||
+		domain.IsProtectedOrAncestorPath(clean, domain.PathGuardOptions{}) {
+		return "", false
+	}
+	for _, libRoot := range protectedLibRoots {
+		if domain.PathSameOrUnder(clean, libRoot) || domain.PathSameOrUnder(libRoot, clean) {
+			return "", false
+		}
+	}
+	return clean, true
+}
+
+// commonSafeParentDir 计算一组绝对路径的最近公共祖先目录。
+func commonSafeParentDir(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	splitClean := func(p string) []string {
+		s := strings.Trim(filepath.ToSlash(filepath.Clean(p)), "/")
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "/")
+	}
+	common := splitClean(paths[0])
+	for _, p := range paths[1:] {
+		parts := splitClean(p)
+		n := len(common)
+		if len(parts) < n {
+			n = len(parts)
+		}
+		i := 0
+		for i < n && common[i] == parts[i] {
+			i++
+		}
+		common = common[:i]
+		if len(common) == 0 {
+			return ""
+		}
+	}
+	if len(common) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(common, "/")
+}
+
+// resolveDownloaderDownloadRoot 为下载器实例推导安全的本地 DownloadRoot，激活三大驱动内建的 CleanupEmptyDirTree：
+// 1. 优先采纳显式配置的 download_root（兼容 path_mapping 本地化）；
+// 2. 其次结合映射后的 save_path、path_mapping 本地侧与 Directories 本地 download_path 推导安全公共下载根；
+// 3. 严格拦截 "/"、系统敏感路径及媒体库/STRM 根或其祖先目录。
+func resolveDownloaderDownloadRoot(
+	ctx context.Context,
+	database *db.DB,
+	cfgMap map[string]any,
+	rawItem map[string]any,
+	savePath string,
+	btSavePath string,
+	mappings []downloader.PathMapping,
+) string {
+	protectedLibRoots := collectProtectedLibraryRootsForDownloader(ctx, database)
+
+	// 1. 显式 download_root 优先
+	explicit := firstMapString(cfgMap, "download_root")
+	if explicit == "" {
+		explicit = firstMapString(rawItem, "download_root")
+	}
+	if explicit != "" {
+		if clean, ok := isSafeDownloaderRoot(explicit, protectedLibRoots); ok {
+			return clean
+		}
+		mapped := downloader.ApplyPathMappingsToLocal(explicit, mappings)
+		if clean, ok := isSafeDownloaderRoot(mapped, protectedLibRoots); ok {
+			return clean
+		}
+		return ""
+	}
+
+	// 2. 收集本下载器配置侧（save_path / bt_save_path / path_mapping 本地侧）与 Directories 本地 download_path 的安全候选
+	var mappedSave string
+	if strings.TrimSpace(savePath) != "" {
+		cand := downloader.ApplyPathMappingsToLocal(savePath, mappings)
+		if clean, ok := isSafeDownloaderRoot(cand, protectedLibRoots); ok {
+			mappedSave = clean
+		}
+	}
+	var mappedBTSave string
+	if strings.TrimSpace(btSavePath) != "" {
+		cand := downloader.ApplyPathMappingsToLocal(btSavePath, mappings)
+		if clean, ok := isSafeDownloaderRoot(cand, protectedLibRoots); ok {
+			mappedBTSave = clean
+		}
+	}
+	var mappingLocalRoots []string
+	for _, m := range mappings {
+		if clean, ok := isSafeDownloaderRoot(m.LocalPrefix, protectedLibRoots); ok {
+			mappingLocalRoots = append(mappingLocalRoots, clean)
+		}
+	}
+	var safeDirDownloads []string
+	for _, dp := range collectConfiguredLocalDownloadPaths(ctx, database) {
+		if clean, ok := isSafeDownloaderRoot(dp, protectedLibRoots); ok {
+			safeDirDownloads = append(safeDirDownloads, clean)
+		}
+	}
+
+	// 优先组合当前下载器自身路径 + Directories 本地下载路径求更完整的安全公共下载根（覆盖多分类下载子目录）
+	combined := make([]string, 0, len(safeDirDownloads)+len(mappingLocalRoots)+2)
+	if mappedSave != "" {
+		combined = append(combined, mappedSave)
+	}
+	if mappedBTSave != "" {
+		combined = append(combined, mappedBTSave)
+	}
+	combined = append(combined, mappingLocalRoots...)
+	combined = append(combined, safeDirDownloads...)
+	if len(combined) > 0 {
+		if lca := commonSafeParentDir(combined); lca != "" {
+			if clean, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+				return clean
+			}
+		}
+	}
+
+	// 若合并后跨盘无安全 LCA，按优先级逐组求安全根
+	if mappedSave != "" {
+		return mappedSave
+	}
+	if len(mappingLocalRoots) > 0 {
+		if lca := commonSafeParentDir(mappingLocalRoots); lca != "" {
+			if clean, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+				return clean
+			}
+		}
+		if len(mappingLocalRoots) == 1 {
+			return mappingLocalRoots[0]
+		}
+	}
+	if len(safeDirDownloads) > 0 {
+		if lca := commonSafeParentDir(safeDirDownloads); lca != "" {
+			if clean, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+				return clean
+			}
+		}
+		if len(safeDirDownloads) == 1 {
+			return safeDirDownloads[0]
+		}
+	}
+	if mappedBTSave != "" {
+		return mappedBTSave
+	}
+	return ""
 }
 
 // loadDownloaderTagPoliciesFromDB 加载并同步 TORRENT_TAG（默认 MOVIEPILOT）与全局 TransferExcludeTags 至 MultiManager：
@@ -3823,6 +4095,10 @@ func bindConfigHotReload(
 					localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 					applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
 					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
+					if key == "Directories" && dlMgr != nil {
+						loadDownloadersFromDB(ctx, database, dlMgr, sysLog)
+						loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
+					}
 				}
 			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled":
 				if database != nil && webhookProc != nil {

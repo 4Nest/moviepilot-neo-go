@@ -721,6 +721,14 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 					isDir = true
 				}
 			}
+			// 兜底：若被删节点本身未命中缓存，但父目录在缓存中且事件携带文件名，则拼接权威旧路径，供下游目录级 STRM 联动清理
+			if oldPath == "" && strings.TrimSpace(item.FileName) != "" {
+				if pid == "" || pid == "0" {
+					oldPath = normalizeCloudPath(path.Join("/", item.FileName), isDir)
+				} else if pNode := lookupNode(pid); pNode != nil && pNode.CloudPath != "" {
+					oldPath = normalizeCloudPath(path.Join(pNode.CloudPath, item.FileName), isDir)
+				}
+			}
 			if isDir {
 				if err := deleteTreeSubtree(ctx, store, slug, fid, oldPath); err != nil {
 					return nil, fmt.Errorf("%w: 删除云盘目录子树缓存失败(%s): %w", errTreeStorePersist, fid, err)

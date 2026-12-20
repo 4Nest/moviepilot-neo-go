@@ -552,6 +552,36 @@ func (t *TransmissionClient) SetTorrentTags(ctx context.Context, hashes []string
 	return nil
 }
 
+// RemoveTorrentTags 安全移除指定种子上的目标标签（先读后过滤写回，未命中则跳过）。
+func (t *TransmissionClient) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
+	clean := normalizeHashes(hashes)
+	rmTags := NormalizeTags(tags)
+	if len(clean) == 0 || len(rmTags) == 0 {
+		return nil
+	}
+	existing, err := t.ListTorrents(ctx, ListFilter{Hashes: clean})
+	if err != nil {
+		return err
+	}
+	rmSet := make(map[string]struct{}, len(rmTags))
+	for _, tg := range rmTags {
+		rmSet[strings.ToLower(tg)] = struct{}{}
+	}
+	for _, it := range existing {
+		kept, removed := filterOutTags(it.Tags, rmSet)
+		if !removed {
+			continue
+		}
+		if err := t.callRPC(ctx, "torrent-set", map[string]any{
+			"ids":    []string{it.Hash},
+			"labels": kept,
+		}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SetTorrentCategory Transmission 无独立分类概念，以追加标签的方式实现兼容语义。
 func (t *TransmissionClient) SetTorrentCategory(ctx context.Context, hashes []string, category string) error {
 	cat := strings.TrimSpace(category)
