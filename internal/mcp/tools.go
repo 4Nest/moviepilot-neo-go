@@ -783,7 +783,11 @@ func (s *Server) toolMediaSearch(ctx context.Context, args map[string]any, _ *Pr
 	if err != nil {
 		return "", err
 	}
-	source, err := optionalString(args, "source")
+	sourceRaw, err := optionalString(args, "source")
+	if err != nil {
+		return "", err
+	}
+	source, err := normalizeMCPMetadataSource(sourceRaw)
 	if err != nil {
 		return "", err
 	}
@@ -826,7 +830,11 @@ func (s *Server) toolMediaRecognize(ctx context.Context, args map[string]any, _ 
 	if err != nil {
 		return "", err
 	}
-	source, err := optionalString(args, "source")
+	sourceRaw, err := optionalString(args, "source")
+	if err != nil {
+		return "", err
+	}
+	source, err := normalizeMCPMetadataSource(sourceRaw)
 	if err != nil {
 		return "", err
 	}
@@ -1084,7 +1092,7 @@ func (s *Server) toolSubscribeAdd(ctx context.Context, args map[string]any, prin
 		callArgs[k] = v
 	}
 	callArgs["title"] = title
-	id, msg, err := s.backend.Subscribe.Add(ctx, principal.Username, callArgs)
+	id, msg, err := s.backend.Subscribe.Add(ContextWithPrincipal(ctx, principal), principal.Username, callArgs)
 	if err != nil {
 		return "", err
 	}
@@ -1558,7 +1566,11 @@ func (s *Server) toolSystemLogs(ctx context.Context, args map[string]any, _ *Pri
 	if scope == "" {
 		scope = domain.ScopeAll
 	}
-	level, err := optionalString(args, "level")
+	levelRaw, err := optionalString(args, "level")
+	if err != nil {
+		return "", err
+	}
+	level, err := normalizeMCPLogLevel(levelRaw)
 	if err != nil {
 		return "", err
 	}
@@ -1583,7 +1595,7 @@ func (s *Server) toolSystemLogs(ctx context.Context, args map[string]any, _ *Pri
 	}
 	qp := domain.LogQueryParams{
 		Scope:   scope,
-		Level:   strings.ToUpper(level),
+		Level:   level,
 		Keyword: q,
 		Limit:   limit,
 	}
@@ -2147,6 +2159,32 @@ func optionalSearchMediaType(args map[string]any) (domain.MediaType, error) {
 		return "", invalidArg("不支持的媒体类型：%s，仅支持 电影/电视剧", raw)
 	}
 	return mt, nil
+}
+
+// normalizeMCPMetadataSource 校验 MCP media_search / media_recognize 的 source 白名单，对齐 metadata.IsValidSearchSource。
+func normalizeMCPMetadataSource(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "tmdb", "themoviedb", "douban", "bangumi", "anilist":
+		return s, nil
+	default:
+		return "", invalidArg("不支持的元数据数据源：%s，仅支持 themoviedb/tmdb/douban/bangumi/anilist", raw)
+	}
+}
+
+// normalizeMCPLogLevel 校验 MCP system_logs 的 level 枚举白名单。
+func normalizeMCPLogLevel(raw string) (string, error) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	switch s {
+	case "":
+		return "", nil
+	case "DEBUG", "INFO", "WARN", "ERROR":
+		return s, nil
+	case "WARNING":
+		return "WARN", nil
+	default:
+		return "", invalidArg("不支持的日志级别：%s，仅支持 DEBUG/INFO/WARN/WARNING/ERROR", raw)
+	}
 }
 
 func optionalPositiveInt64Slice(args map[string]any, key string) ([]int64, error) {

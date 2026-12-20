@@ -1572,6 +1572,10 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 	if a.deps.MediaChain == nil && a.deps.Metadata == nil {
 		return nil, []domain.MediaInfo{}, nil
 	}
+	normSource := strings.ToLower(strings.TrimSpace(source))
+	if normSource != "" && !metadata.IsValidSearchSource(normSource) {
+		return nil, nil, fmt.Errorf("%w: %s", metadata.ErrUnsupportedSearchSource, source)
+	}
 	rawTitle := strings.TrimSpace(title)
 	if rawTitle == "" {
 		return nil, []domain.MediaInfo{}, nil
@@ -1582,7 +1586,8 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 		parsed     *domain.ParsedMedia
 		recognized *domain.MediaInfo
 	)
-	if a.deps.MediaChain != nil {
+	// 指定单一 source 时仅做本地词法解析，严禁走全源 Recognize 混入异源结果或吞掉指定源报错
+	if normSource == "" && a.deps.MediaChain != nil {
 		parsed, recognized, _ = a.deps.MediaChain.Recognize(searchCtx, rawTitle, "", nil, false)
 	} else if a.deps.Recognizer != nil {
 		parsed, _ = a.deps.Recognizer.Parse(ctx, rawTitle, "", nil, false)
@@ -1592,9 +1597,11 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 	searchType := resolveMCPSearchMediaType(explicitType, parsed, recognized)
 
 	runSearch := func(kw string, mt domain.MediaType) ([]domain.MediaInfo, error) {
-		normSource := strings.ToLower(strings.TrimSpace(source))
-		if normSource != "" && a.deps.Metadata != nil {
-			return a.deps.Metadata.SearchBySource(searchCtx, normSource, kw, mt, 1)
+		if normSource != "" {
+			if a.deps.Metadata != nil {
+				return a.deps.Metadata.SearchBySource(searchCtx, normSource, kw, mt, 1)
+			}
+			return []domain.MediaInfo{}, nil
 		}
 		if a.deps.MediaChain != nil {
 			return a.deps.MediaChain.Search(searchCtx, kw, mt, 1)
@@ -1610,7 +1617,7 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 		err = nil
 	}
 	// 若使用解析后片名搜空、输入并非发布名格式且解析词与原始词不同，回退原词兜底防止召回退化
-	if len(items) == 0 && !hasReleaseNameSignals(parsed) && !strings.EqualFold(searchKeyword, rawTitle) {
+	if err == nil && len(items) == 0 && !hasReleaseNameSignals(parsed) && !strings.EqualFold(searchKeyword, rawTitle) {
 		fallbackType := domain.MediaTypeUnknown
 		if isConcreteMediaType(explicitType) {
 			fallbackType = explicitType
@@ -1621,8 +1628,15 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 		}
 		if fbErr == nil && len(fbItems) > 0 {
 			items, err = fbItems, nil
-		} else if err == nil && fbErr != nil {
+		} else if fbErr != nil {
 			err = fbErr
+		}
+	}
+
+	if err != nil {
+		// 指定 source 出错或不支持时必须显式返回错误，不得被其它源结果掩盖
+		if normSource != "" || errors.Is(err, metadata.ErrUnsupportedSearchSource) {
+			return parsed, nil, err
 		}
 	}
 
@@ -1745,15 +1759,100 @@ func mergeMCPSearchResults(recognized *domain.MediaInfo, explicitType domain.Med
 	return out
 }
 
-func (a *mcpMediaAdapter) Recognize(ctx context.Context, title, subtitle, _ string) (*domain.ParsedMedia, *domain.MediaInfo, error) {
+func (a *mcpMediaAdapter) Recognize(ctx context.Context, title, subtitle, source string) (*domain.ParsedMedia, *domain.MediaInfo, error) {
+	normSource := strings.ToLower(strings.TrimSpace(source))
+	if normSource != "" && !metadata.IsValidSearchSource(normSource) {
+		return nil, nil, fmt.Errorf("%w: %s", metadata.ErrUnsupportedSearchSource, source)
+	}
+	// 指定单一元数据来源时，严格仅查该源（禁止退化为全源 TMDB 覆盖指定 source）
+	if normSource != "" {
+		var (
+			parsed *domain.ParsedMedia
+			err    error
+		)
+		if a.deps.Recognizer != nil {
+			parsed, err = a.deps.Recognizer.Parse(ctx, title, subtitle, nil, false)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			parsed = &domain.ParsedMedia{OrgString: title, Title: strings.TrimSpace(title), Type: domain.MediaTypeUnknown}
+		}
+		if a.deps.Metadata == nil {
+			return parsed, nil, nil
+		}
+		searchCtx := metadata.WithSearchMode(ctx)
+		kw := resolveMCPSearchKeyword(title, parsed, nil)
+		mtype := resolveMCPSearchMediaType(domain.MediaTypeUnknown, parsed, nil)
+		items, serr := a.deps.Metadata.SearchBySource(searchCtx, normSource, kw, mtype, 1)
+		if errors.Is(serr, metadata.ErrNoMetadataResult) {
+			return parsed, nil, nil
+		}
+		if serr != nil {
+			return parsed, nil, serr
+		}
+		rawTitle := strings.TrimSpace(title)
+		if len(items) == 0 && !hasReleaseNameSignals(parsed) && rawTitle != "" && !strings.EqualFold(kw, rawTitle) {
+			fbItems, fbErr := a.deps.Metadata.SearchBySource(searchCtx, normSource, rawTitle, domain.MediaTypeUnknown, 1)
+			if errors.Is(fbErr, metadata.ErrNoMetadataResult) {
+				return parsed, nil, nil
+			}
+			if fbErr != nil {
+				return parsed, nil, fbErr
+			}
+			items = fbItems
+		}
+		if len(items) == 0 {
+			return parsed, nil, nil
+		}
+		best := pickBestSourceRecognizeCandidate(items, kw, parsed)
+		return parsed, &best, nil
+	}
+
 	if a.deps.MediaChain != nil {
-		return a.deps.MediaChain.Recognize(ctx, title, subtitle, nil, false)
+		parsed, media, err := a.deps.MediaChain.Recognize(ctx, title, subtitle, nil, false)
+		if errors.Is(err, metadata.ErrNoMetadataResult) {
+			return parsed, nil, nil
+		}
+		return parsed, media, err
 	}
 	if a.deps.Recognizer != nil {
 		p, err := a.deps.Recognizer.Parse(ctx, title, subtitle, nil, false)
 		return p, nil, err
 	}
 	return &domain.ParsedMedia{OrgString: title, Title: title, Type: domain.MediaTypeUnknown}, nil, nil
+}
+
+func pickBestSourceRecognizeCandidate(items []domain.MediaInfo, keyword string, parsed *domain.ParsedMedia) domain.MediaInfo {
+	best := items[0]
+	bestScore := -1
+	wantYear := ""
+	wantType := domain.MediaTypeUnknown
+	if parsed != nil {
+		wantYear = strings.TrimSpace(parsed.Year)
+		wantType = parsed.Type
+	}
+	kwLower := strings.ToLower(strings.TrimSpace(keyword))
+	for _, it := range items {
+		score := 0
+		if wantYear != "" && strings.TrimSpace(it.Year) == wantYear {
+			score += 4
+		}
+		if isConcreteMediaType(wantType) && isConcreteMediaType(it.Type) && it.Type == wantType {
+			score += 2
+		}
+		for _, candTitle := range []string{it.Title, it.OriginalTitle, it.EnTitle} {
+			if t := strings.ToLower(strings.TrimSpace(candTitle)); t != "" && t == kwLower {
+				score += 3
+				break
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			best = it
+		}
+	}
+	return best
 }
 
 func (a *mcpMediaAdapter) resolveServerType(ctx context.Context, serverName string) string {
@@ -2455,7 +2554,14 @@ func (a *mcpSubscribeAdapter) Add(ctx context.Context, username string, args map
 		rec.EpisodeGroup = &egTrim
 	}
 
-	id, err := a.deps.SubscribeChain.AddSubscribe(ctx, rec, true, true)
+	isSuper := false
+	if mp, ok := mcp.PrincipalFromContext(ctx); ok && mp != nil {
+		isSuper = mp.IsAdmin
+	} else if ap, ok := PrincipalFromContext(ctx); ok && ap != nil {
+		isSuper = ap.IsAdmin()
+	}
+
+	id, err := a.deps.SubscribeChain.AddSubscribe(ctx, rec, isSuper, true)
 	if err != nil {
 		return 0, err.Error(), err
 	}
@@ -3646,7 +3752,84 @@ func (a *mcpTransferAdapter) History(ctx context.Context, title string, status *
 }
 
 func (a *mcpTransferAdapter) Queue(_ context.Context) ([]mcp.TransferQueueJob, error) {
-	return []mcp.TransferQueueJob{}, nil
+	if a.deps.TransferChain == nil {
+		return []mcp.TransferQueueJob{}, nil
+	}
+	active := a.deps.TransferChain.ActiveTasks()
+	if len(active) == 0 {
+		return []mcp.TransferQueueJob{}, nil
+	}
+	type groupKey struct {
+		title     string
+		hasSeason bool
+		season    int
+	}
+	jobs := make([]mcp.TransferQueueJob, 0, len(active))
+	indexByKey := make(map[groupKey]int, len(active))
+	for _, t := range active {
+		title := strings.TrimSpace(t.Title)
+		src := strings.TrimSpace(t.Src)
+		if title == "" && src != "" {
+			title = filepath.Base(src)
+		}
+		if title == "" {
+			title = strings.TrimSpace(t.Key)
+		}
+		var seasonPtr *int
+		var gk groupKey
+		gk.title = title
+		if t.SeasonNum > 0 {
+			sn := t.SeasonNum
+			seasonPtr = &sn
+			gk.hasSeason = true
+			gk.season = sn
+		} else if sn, ok := parseMCPTransferSeasonNum(t.Seasons); ok {
+			seasonPtr = &sn
+			gk.hasSeason = true
+			gk.season = sn
+		}
+		maskedSrc := maskSensitiveURLCredentials(src)
+		taskName := filepath.Base(maskedSrc)
+		if u, uerr := url.Parse(maskedSrc); uerr == nil && u.Scheme != "" && u.Path != "" {
+			taskName = filepath.Base(u.Path)
+		}
+		if maskedSrc == "" || taskName == "." || taskName == "/" {
+			taskName = title
+		}
+		task := mcp.TransferQueueTask{
+			Name:       taskName,
+			Path:       maskedSrc,
+			Size:       t.TotalBytes,
+			State:      strings.TrimSpace(t.State),
+			Mode:       strings.TrimSpace(t.Mode),
+			Progress:   t.Progress,
+			StageLabel: strings.TrimSpace(t.StageLabel),
+		}
+		if idx, exists := indexByKey[gk]; exists {
+			jobs[idx].Tasks = append(jobs[idx].Tasks, task)
+		} else {
+			indexByKey[gk] = len(jobs)
+			jobs = append(jobs, mcp.TransferQueueJob{
+				Title:  title,
+				Season: seasonPtr,
+				Tasks:  []mcp.TransferQueueTask{task},
+			})
+		}
+	}
+	return jobs, nil
+}
+
+func parseMCPTransferSeasonNum(raw string) (int, bool) {
+	s := strings.TrimSpace(strings.ToUpper(raw))
+	if s == "" {
+		return 0, false
+	}
+	s = strings.TrimPrefix(s, "S")
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (a *mcpTransferAdapter) RunAsync(ctx context.Context) error {
@@ -3659,6 +3842,9 @@ func (a *mcpTransferAdapter) RunAsync(ctx context.Context) error {
 type mcpSiteAdapter struct{ deps Dependencies }
 
 func (a *mcpSiteAdapter) List(ctx context.Context, activeOnly bool) ([]mcp.SiteSummary, error) {
+	if a.deps.DB == nil {
+		return []mcp.SiteSummary{}, nil
+	}
 	rows, err := a.deps.DB.ListSites(ctx)
 	if err != nil {
 		return nil, err

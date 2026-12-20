@@ -1880,47 +1880,61 @@ func (d *DB) GetDownloadHistoryByHashes(ctx context.Context, hashes []string) (m
 	if len(uniq) == 0 {
 		return result, nil
 	}
-	placeholders := make([]string, len(uniq))
-	args := make([]any, len(uniq))
-	for i, h := range uniq {
-		placeholders[i] = "?"
-		args[i] = h
-	}
-	q := `SELECT id, COALESCE(path,''), COALESCE(type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0),
-		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
-		 COALESCE(downloader,''), COALESCE(download_hash,''),
-		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
-		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,'')
-		 FROM downloadhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `) ORDER BY id DESC`
-	rows, err := d.Query(ctx, q, args...)
-	if err != nil {
-		return result, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var r DownloadHistoryRow
-		var subID sql.NullInt64
-		if err := rows.Scan(
-			&r.ID, &r.Path, &r.Type, &r.Title, &r.Year, &r.TMDBID,
-			&r.Seasons, &r.Episodes, &r.Image, &r.Poster,
-			&r.Downloader, &r.DownloadHash,
-			&r.TorrentName, &r.TorrentDescription, &r.TorrentSite,
-			&r.Username, &r.Channel, &r.Date, &subID, &r.VersionRuleID,
-		); err != nil {
+	// 按每批 500 个 hash 分块查询，避免 SQLite 超出 SQLITE_MAX_VARIABLE_NUMBER 报错
+	const chunkSize = 500
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			placeholders[i] = "?"
+			args[i] = h
+		}
+		q := `SELECT id, COALESCE(path,''), COALESCE(type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0),
+			 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
+			 COALESCE(downloader,''), COALESCE(download_hash,''),
+			 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
+			 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,'')
+			 FROM downloadhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `) ORDER BY id DESC`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
 			return result, err
 		}
-		if subID.Valid {
-			v := subID.Int64
-			r.SubscribeID = &v
-		}
-		key := strings.ToLower(strings.TrimSpace(r.DownloadHash))
-		if key != "" {
-			if _, exists := result[key]; !exists {
-				result[key] = r
+		for rows.Next() {
+			var r DownloadHistoryRow
+			var subID sql.NullInt64
+			if err := rows.Scan(
+				&r.ID, &r.Path, &r.Type, &r.Title, &r.Year, &r.TMDBID,
+				&r.Seasons, &r.Episodes, &r.Image, &r.Poster,
+				&r.Downloader, &r.DownloadHash,
+				&r.TorrentName, &r.TorrentDescription, &r.TorrentSite,
+				&r.Username, &r.Channel, &r.Date, &subID, &r.VersionRuleID,
+			); err != nil {
+				_ = rows.Close()
+				return result, err
+			}
+			if subID.Valid {
+				v := subID.Int64
+				r.SubscribeID = &v
+			}
+			key := strings.ToLower(strings.TrimSpace(r.DownloadHash))
+			if key != "" {
+				if prev, exists := result[key]; !exists || r.ID > prev.ID {
+					result[key] = r
+				}
 			}
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return result, err
+		}
+		_ = rows.Close()
 	}
-	return result, rows.Err()
+	return result, nil
 }
 
 // UpdateDownloadHistoryImages 补填下载历史记录的背景图与竖版海报 URL。

@@ -752,8 +752,11 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 	}
 	upperKey := normalizeSettingKey(key)
 	if val == nil {
-		// 清空 CustomFilterRules（传 null）同样需要校验规则组反向引用，禁止孤儿引用破坏运行态过滤
-		if upperKey == "CUSTOMFILTERRULES" {
+		switch upperKey {
+		case "DIRECTORIES", "DOWNLOADERS", "MEDIASERVERS", "STORAGES", "NOTIFICATIONS":
+			return http.StatusBadRequest, key + " 不能为 null，必须是 JSON 对象数组（清空请显式传入 []）"
+		case "CUSTOMFILTERRULES":
+			// 清空 CustomFilterRules（传 null）同样需要校验规则组反向引用，禁止孤儿引用破坏运行态过滤
 			if conflictMsg := s.checkCustomFilterRuleReferences(ctx, nil); conflictMsg != "" {
 				return http.StatusConflict, conflictMsg
 			}
@@ -762,6 +765,19 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 	}
 
 	switch upperKey {
+	case "DIRECTORIES", "DOWNLOADERS", "MEDIASERVERS", "STORAGES", "NOTIFICATIONS":
+		if !jsonParsed {
+			return http.StatusBadRequest, key + " 必须是合法的 JSON 数组"
+		}
+		arr, ok := val.([]any)
+		if !ok {
+			return http.StatusBadRequest, key + " 必须是 JSON 数组格式"
+		}
+		for idx, item := range arr {
+			if _, ok := item.(map[string]any); !ok {
+				return http.StatusBadRequest, fmt.Sprintf("%s 第 %d 项必须是对象", key, idx+1)
+			}
+		}
 	case "STRUCTUREDFILTERPROFILES":
 		if !jsonParsed {
 			return http.StatusBadRequest, "StructuredFilterProfiles 必须是合法的 JSON 数组"
