@@ -830,7 +830,7 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 		}
 	}
 
-	if opts.SuperSeeding && addedHash != "" {
+	if opts.SuperSeeding && addedHash != "" && !alreadyExists {
 		if opts.ActionDelay > 0 {
 			timer := time.NewTimer(opts.ActionDelay)
 			select {
