@@ -234,23 +234,44 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(string(mode)))
-	if normMode == "move" {
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return false, fmt.Errorf("创建目标父目录失败: %w", err)
-		}
-		if _, statErr := os.Stat(dst); os.IsNotExist(statErr) {
-			if rerr := os.Rename(src, dst); rerr == nil {
-				cleanLocalBlurayJunkFiles(dst)
-				if isBluray || chain.IsLocalBlurayDir(dst) {
-					return false, chain.EnsureBlurayStandardDirs(dst)
-				}
-				return false, nil
+	parentDir := filepath.Dir(dst)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return false, fmt.Errorf("创建目标父目录失败: %w", err)
+	}
+	_, dstStatErr := os.Lstat(dst)
+	dstNotExist := os.IsNotExist(dstStatErr)
+
+	if normMode == "move" && dstNotExist {
+		if rerr := os.Rename(src, dst); rerr == nil {
+			cleanLocalBlurayJunkFiles(dst)
+			if isBluray || chain.IsLocalBlurayDir(dst) {
+				return false, chain.EnsureBlurayStandardDirs(dst)
 			}
+			return false, nil
 		}
 	}
 
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return false, fmt.Errorf("创建目标目录失败: %w", err)
+	// 新建目标目录采用同父目录临时 staging + 原子 os.Rename 切换，确保中途取消/IO 失败零半成品目录残留；
+	// 若目标目录已存在（例如允许覆盖/合并既有目录），原地写入避免误删已入库媒体。
+	writeRoot := dst
+	useStaging := dstNotExist
+	cleanupStage := false
+	if useStaging {
+		stageDir := tempSiblingDirPath(dst)
+		if err := os.Mkdir(stageDir, 0o755); err != nil {
+			return false, fmt.Errorf("创建目标临时暂存目录失败: %w", err)
+		}
+		writeRoot = stageDir
+		cleanupStage = true
+		defer func() {
+			if cleanupStage {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+	} else {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return false, fmt.Errorf("创建目标目录失败: %w", err)
+		}
 	}
 
 	var dirTotalBytes int64
@@ -269,6 +290,7 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 
 	var (
 		srcSubDirs       []string
+		srcMovedFiles    []string
 		skippedJunkPaths []string
 	)
 	fellBack := false
@@ -295,7 +317,7 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 			}
 			return nil
 		}
-		targetPath := filepath.Join(dst, rel)
+		targetPath := filepath.Join(writeRoot, rel)
 		if d.IsDir() {
 			if mkErr := os.MkdirAll(targetPath, 0o755); mkErr != nil {
 				return fmt.Errorf("创建子目录失败(%s): %w", rel, mkErr)
@@ -322,14 +344,19 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 				return fmt.Errorf("重建符号链接失败(%s): %w", rel, serr)
 			}
 			if normMode == "move" {
-				// BUG-244：严格检查源符号链接删除结果，失败时回滚清理新建目标链接并报错，杜绝源/目标并存残留
-				if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
-					if !targetExisted {
-						if rbErr := os.Remove(targetPath); rbErr != nil && !os.IsNotExist(rbErr) {
-							return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w（回滚目标链接失败: %v）", rel, rerr, rbErr)
+				if useStaging {
+					// staging 模式下延后到原子切换成功后再删源文件，防中途取消导致源文件丢失
+					srcMovedFiles = append(srcMovedFiles, p)
+				} else {
+					// BUG-244：严格检查源符号链接删除结果，失败时回滚清理新建目标链接并报错，杜绝源/目标并存残留
+					if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+						if !targetExisted {
+							if rbErr := os.Remove(targetPath); rbErr != nil && !os.IsNotExist(rbErr) {
+								return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w（回滚目标链接失败: %v）", rel, rerr, rbErr)
+							}
 						}
+						return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w", rel, rerr)
 					}
-					return fmt.Errorf("移动符号链接后删除源链接失败(%s): %w", rel, rerr)
 				}
 			}
 			return nil
@@ -349,6 +376,15 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 			dirCopiedBase += itemSize
 			return lerr
 		case "move":
+			if useStaging {
+				// 跨盘 move 走 staging 原子构建：先安全拷贝至暂存目录，待原子切换成功后再删源，避免失败丢数据
+				if cerr := copyFileAtomicWithProgress(ctx, p, targetPath, "moving", dirTotalBytes, dirCopiedBase, onProgress); cerr != nil {
+					return cerr
+				}
+				srcMovedFiles = append(srcMovedFiles, p)
+				dirCopiedBase += itemSize
+				return nil
+			}
 			if rerr := os.Rename(p, targetPath); rerr == nil {
 				dirCopiedBase += itemSize
 				if onProgress != nil && dirTotalBytes > 0 {
@@ -387,8 +423,26 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 		return false, walkErr
 	}
 
+	if isBluray || chain.IsLocalBlurayDir(writeRoot) {
+		if err := chain.EnsureBlurayStandardDirs(writeRoot); err != nil {
+			return false, err
+		}
+	}
+
+	if useStaging {
+		if err := os.Rename(writeRoot, dst); err != nil {
+			return false, fmt.Errorf("原子切换目标目录失败: %w", err)
+		}
+		cleanupStage = false
+	}
+
 	if normMode == "move" {
 		var cleanErrs []error
+		for _, sp := range srcMovedFiles {
+			if rerr := os.Remove(sp); rerr != nil && !os.IsNotExist(rerr) {
+				cleanErrs = append(cleanErrs, fmt.Errorf("跨盘移动后删除源文件失败(%s): %w", sp, rerr))
+			}
+		}
 		for _, jp := range skippedJunkPaths {
 			if rerr := os.RemoveAll(jp); rerr != nil && !os.IsNotExist(rerr) {
 				cleanErrs = append(cleanErrs, fmt.Errorf("清理源目录垃圾项失败(%s): %w", jp, rerr))
@@ -409,11 +463,6 @@ func (e *localTransferExecutor) transferLocalDirWithProgress(
 		}
 	}
 
-	if isBluray || chain.IsLocalBlurayDir(dst) {
-		if err := chain.EnsureBlurayStandardDirs(dst); err != nil {
-			return false, err
-		}
-	}
 	return fellBack, nil
 }
 
@@ -497,7 +546,14 @@ func isDistinctHardlinkPair(src, dst string) bool {
 func tempSiblingPath(dst string) string {
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
-	return filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".mp-tmp-"+hex.EncodeToString(rnd[:]))
+	// 固定短临时名（20B），避免 235-240B 合法长文件名叠加临时前缀后触发 ENAMETOOLONG
+	return filepath.Join(filepath.Dir(dst), ".mp-tmp-"+hex.EncodeToString(rnd[:]))
+}
+
+func tempSiblingDirPath(dst string) string {
+	var rnd [6]byte
+	_, _ = rand.Read(rnd[:])
+	return filepath.Join(filepath.Dir(dst), ".mp-dir-tmp-"+hex.EncodeToString(rnd[:]))
 }
 
 func hardlinkOrFallbackCopy(ctx context.Context, src, dst string) (bool, error) {

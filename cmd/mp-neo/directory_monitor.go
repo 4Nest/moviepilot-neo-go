@@ -94,14 +94,14 @@ func getDirectoryMonitorStateStore(database *db.DB) *directoryMonitorStateStore 
 	return s
 }
 
-func (s *directoryMonitorStateStore) ensureLoaded(ctx context.Context, database *db.DB) {
+func (s *directoryMonitorStateStore) ensureLoaded(ctx context.Context, database *db.DB) error {
 	if s == nil || database == nil {
-		return
+		return nil
 	}
 	s.memMu.RLock()
 	if s.loaded {
 		s.memMu.RUnlock()
-		return
+		return nil
 	}
 	s.memMu.RUnlock()
 
@@ -111,12 +111,16 @@ func (s *directoryMonitorStateStore) ensureLoaded(ctx context.Context, database 
 	s.memMu.RLock()
 	if s.loaded {
 		s.memMu.RUnlock()
-		return
+		return nil
 	}
 	s.memMu.RUnlock()
 
-	// 在 memMu 锁外执行数据库读取与 JSON 反序列化，避免阻塞并发回调
-	diskState := loadDirectoryMonitorState(ctx, database)
+	// 在 memMu 锁外执行数据库读取与 JSON 反序列化，避免阻塞并发回调；
+	// 遇到 ctx 取消或 DB 读取失败时绝不置 loaded=true，防止不完整内存快照覆写历史指纹。
+	diskState, err := loadDirectoryMonitorState(ctx, database)
+	if err != nil {
+		return err
+	}
 
 	s.memMu.Lock()
 	if !s.loaded {
@@ -132,13 +136,14 @@ func (s *directoryMonitorStateStore) ensureLoaded(ctx context.Context, database 
 		s.loaded = true
 	}
 	s.memMu.Unlock()
+	return nil
 }
 
 func (s *directoryMonitorStateStore) snapshot(ctx context.Context, database *db.DB) map[string]directoryMonitorFileFingerprint {
 	if s == nil || database == nil {
 		return make(map[string]directoryMonitorFileFingerprint)
 	}
-	s.ensureLoaded(ctx, database)
+	_ = s.ensureLoaded(ctx, database)
 	s.memMu.RLock()
 	out := make(map[string]directoryMonitorFileFingerprint, len(s.state))
 	for k, v := range s.state {
@@ -152,7 +157,7 @@ func (s *directoryMonitorStateStore) lookup(ctx context.Context, database *db.DB
 	if s == nil || database == nil {
 		return directoryMonitorFileFingerprint{}, false
 	}
-	s.ensureLoaded(ctx, database)
+	_ = s.ensureLoaded(ctx, database)
 	s.memMu.RLock()
 	fp, ok := s.state[key]
 	s.memMu.RUnlock()
@@ -166,11 +171,19 @@ func (s *directoryMonitorStateStore) persistLatest(ctx context.Context, database
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
+	if err := s.ensureLoaded(ctx, database); err != nil {
+		return err
+	}
+
 	if s.lastSavedGen >= targetGen {
 		return nil
 	}
 
 	s.memMu.RLock()
+	if !s.loaded {
+		s.memMu.RUnlock()
+		return errors.New("目录监控状态尚未完成初始加载，禁止落盘覆写历史指纹")
+	}
 	snapGen := s.gen
 	snap := make(map[string]directoryMonitorFileFingerprint, len(s.state))
 	for k, v := range s.state {
@@ -221,7 +234,9 @@ func mutateDirectoryMonitorState(
 		return nil
 	}
 	store := getDirectoryMonitorStateStore(database)
-	store.ensureLoaded(ctx, database)
+	if err := store.ensureLoaded(ctx, database); err != nil {
+		return err
+	}
 
 	store.memMu.Lock()
 	changed := fn(store.state)
@@ -1180,20 +1195,28 @@ func countSiblingBlurayDirsForMonitor(blurayRoot, scanRoot string) int {
 	return count
 }
 
-func loadDirectoryMonitorState(ctx context.Context, database *db.DB) map[string]directoryMonitorFileFingerprint {
+func loadDirectoryMonitorState(ctx context.Context, database *db.DB) (map[string]directoryMonitorFileFingerprint, error) {
 	out := make(map[string]directoryMonitorFileFingerprint)
 	if database == nil {
-		return out
+		return out, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	raw, ok, err := database.GetConfigRaw(ctx, directoryMonitorStateConfigKey)
-	if err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return out
+	if err != nil {
+		return nil, err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return out, nil
 	}
 	directoryMonitorJSONDecodeCount.Add(1)
 	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return make(map[string]directoryMonitorFileFingerprint)
+		return make(map[string]directoryMonitorFileFingerprint), nil
 	}
-	return out
+	return out, nil
 }
 
 func saveDirectoryMonitorState(ctx context.Context, database *db.DB, state map[string]directoryMonitorFileFingerprint) error {

@@ -190,7 +190,10 @@ func TestAuditBatch3_A05_PruneStatOutsideLockDoesNotBlockConcurrentCallbacks(t *
 	// 2. staleKey 已被准确裁剪；
 	// 3. racedKey 在无锁 stat 期间被并发刷新，CAS 删除绝不得误删新指纹；
 	// 4. 全部 8 个异步回调写入的新指纹完整落盘。
-	persisted := loadDirectoryMonitorState(ctx, app.DB)
+	persisted, loadErr := loadDirectoryMonitorState(ctx, app.DB)
+	if loadErr != nil {
+		t.Fatalf("加载持久化目录监控状态失败: %v", loadErr)
+	}
 	if _, ok := persisted[aliveKey]; !ok {
 		t.Fatalf("存活文件指纹不应被删除")
 	}
