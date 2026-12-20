@@ -3457,7 +3457,7 @@ export function SubscribeFormDialog({
 
               {versionRules.length === 0 ? (
                 <div className="mp-well p-4 text-xs text-[var(--fg-muted)] leading-5">
-                  当前为单版本监控；点击右上角「新增版本」可为同一作品并行追更多个版本（如 4K HDR 收藏 + 1080p 追更）。
+                  当前为单版本监控；点击「新增版本」可为同一作品并行追更多个版本（如 4K HDR 收藏 + 1080p 追更）。
                 </div>
               ) : (
                 <div className="space-y-3">

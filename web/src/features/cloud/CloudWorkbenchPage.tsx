@@ -338,7 +338,7 @@ function countDiffKeys<T extends Record<string, any>>(a: T, b: T): number {
 }
 
 const CLOUD_HERO_GRID_CLASS =
-  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_196px_228px] xl:grid-cols-[280px_minmax(0,1fr)_216px_236px] items-center gap-4 lg:gap-5'
+  'p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[minmax(268px,1.05fr)_minmax(0,1.25fr)_196px_228px] xl:grid-cols-[minmax(296px,1.05fr)_minmax(0,1.25fr)_210px_236px] items-center gap-4 lg:gap-5'
 
 export default function CloudWorkbenchPage() {
   const formId = useId()
@@ -1709,15 +1709,17 @@ export default function CloudWorkbenchPage() {
                       title={
                         cookieExpired
                           ? cookieAuthError || '登录会话已失效，请重新登录 115 Cookie'
-                          : !hasCookie && !hasOpenAPI
-                            ? '扫码或填写 OpenAPI / Cookie 授权'
-                            : undefined
+                          : hasCookie
+                            ? '补充 OpenAPI 授权以查看容量与上传'
+                            : hasOpenAPI
+                              ? '可补充 Cookie 通道以启用 LifeEvent 增量同步'
+                              : '扫码或填写 OpenAPI / Cookie 授权'
                       }
                     >
                       {cookieExpired
                         ? cookieAuthError || '登录会话已失效，已暂停自动增量同步，请重新扫码或更新 Cookie'
                         : hasCookie
-                          ? '补充 OpenAPI 授权以查看容量与稳定上传'
+                          ? '补充 OpenAPI 授权以查看容量与上传'
                           : hasOpenAPI
                             ? '可补充 Cookie 通道以启用 LifeEvent 增量同步'
                             : '扫码或填写 OpenAPI / Cookie 授权'}

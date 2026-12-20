@@ -4641,7 +4641,7 @@ export default function SettingsPage() {
           >
             {(healthModulesQ.data || []).length === 0 ? (
               <div className="mp-well px-4 py-6 text-center text-xs text-[var(--fg-muted)]">
-                点击右上角「运行自检」开始检测系统连通性
+                点击「运行自检」开始检测系统连通性
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">

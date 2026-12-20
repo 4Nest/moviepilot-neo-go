@@ -193,12 +193,13 @@ export default function PluginDetailPage() {
 
         <div className="flex items-center gap-2 shrink-0">
           {plugin && (
-            <label className="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
+            <label className="inline-flex items-center gap-2 min-h-[36px] sm:h-8 px-2.5 rounded-lg bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
               <span>{isActive ? (plugin.enabled ? '运行中' : '已运行 · 未启用') : '已停用'}</span>
               <Switch
                 aria-label={`切换 ${title} 进程启停`}
                 checked={isActive}
                 disabled={toggleMut.isPending}
+                className="mp-touch-target h-6 sm:h-5"
                 onCheckedChange={() => toggleMut.mutate(isActive)}
               />
             </label>

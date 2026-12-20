@@ -2049,7 +2049,15 @@ function NotificationPopover({
 }
 
 /** 关于弹窗：读取系统运行信息与版本构建信息 */
-function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+function AboutModal({
+  open,
+  onOpenChange,
+  isSuperuser = true,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  isSuperuser?: boolean
+}) {
   const sysQ = useQuery({
     queryKey: ['dashboard', 'system', 'about'],
     queryFn: () =>
@@ -2062,7 +2070,7 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
         goroutines?: number
         uptime_seconds?: number
       }>('dashboard/system'),
-    enabled: open,
+    enabled: open && isSuperuser,
     retry: false,
   })
   const sys = sysQ.data
@@ -2235,7 +2243,15 @@ function CustomCssModal({
 }
 
 /** 站点认证快入口弹窗：查看认证状态、触发复验或直达站点页配置 */
-function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+function SiteAuthQuickModal({
+  open,
+  onOpenChange,
+  isSuperuser = true,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  isSuperuser?: boolean
+}) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
@@ -2258,7 +2274,7 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
       }>('site/auth')
       return res?.status || res
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     retry: false,
   })
 
@@ -2519,6 +2535,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const logout = useAuthStore(s => s.logout)
   const isAuthRoute = location.pathname === '/login' || location.pathname.startsWith('/login/')
   const isAuthenticated = !isAuthRoute && Boolean(token || user)
+  // 普通成员（is_superuser === false）跳过管理员专属轮询接口，消除首页 403 Toast；未显式注入 user 的单测场景保持兼容
+  const isSuperuser = user ? Boolean(user.is_superuser) : true
   const userKey = user?.id != null ? `uid:${user.id}` : user?.name ? `user:${user.name}` : 'anon'
   const notificationQueryKey = useMemo(() => ['message', 'notification', userKey] as const, [userKey])
 
@@ -2622,8 +2640,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const logScopesQuery = useQuery({
     queryKey: ['logging', 'scopes', 'badge'],
     queryFn: () => api.get<RawLogScopesPayload>('system/logging/scopes'),
-    enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 30000 : false,
+    enabled: isAuthenticated && isSuperuser,
+    refetchInterval: isAuthenticated && isSuperuser ? 30000 : false,
     retry: false,
   })
 
@@ -2635,8 +2653,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     retry: false,
   })
 
-  // 共享活跃整理队列与低频活跃下载任务探测，用于移动端「更多」Tab 紧凑徽点提示
-  const transferQueueQuery = useTransferQueue(isAuthenticated)
+  // 共享活跃整理队列与低频活跃下载任务探测，用于移动端「更多」Tab 紧凑徽点提示（仅超管启用，避免普通成员 403）
+  const transferQueueQuery = useTransferQueue(isAuthenticated && isSuperuser)
   const activeDownloadsQuery = useQuery({
     queryKey: ['download', 'active-indicator'],
     queryFn: async () => {
@@ -2647,15 +2665,15 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         return []
       }
     },
-    enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 30000 : false,
+    enabled: isAuthenticated && isSuperuser,
+    refetchInterval: isAuthenticated && isSuperuser ? 30000 : false,
     retry: false,
   })
   const activeTransferCount = transferQueueQuery.data?.length ?? 0
   const activeDownloadCount = activeDownloadsQuery.data?.length ?? 0
   const hasMoreActivity = activeDownloadCount > 0 || activeTransferCount > 0
 
-  // 仅在打开用户菜单时惰性查询初始化向导状态（未登录或用户菜单关闭时不额外发请求）
+  // 仅在打开用户菜单且为超管时惰性查询初始化向导状态（未登录/非超管或菜单关闭时不发请求）
   const setupWizardQuery = useQuery({
     queryKey: ['system', 'setup-wizard', 'menu-check'],
     queryFn: () =>
@@ -2664,7 +2682,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         completed?: boolean
         data?: { needs_setup?: boolean; completed?: boolean }
       }>('system/setup-wizard'),
-    enabled: isAuthenticated && userMenuOpen,
+    enabled: isAuthenticated && isSuperuser && userMenuOpen,
     staleTime: 60_000,
     retry: false,
   })
@@ -3124,7 +3142,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
 
             {/* 顶栏右侧动作区：桌面端展示工具/日志/隐私/通知/头像；< sm 移动端收敛为清爽的「通知 + 头像」 */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-              {/* 1. 「工具」下拉与自定义固定图标（桌面/平板外显，移动端收纳于「更多」抽屉） */}
+              {/* 1. 「工具」下拉菜单（顶栏收敛为 5 个清晰入口：工具 / 日志 / 隐私 / 通知 / 头像；移动端收纳于「更多」抽屉） */}
               <ShortcutToolsMenu onRunTool={runShortcutTool} className="hidden sm:inline-flex" />
 
               {/* 快捷工具与系统状态图标组之间的 1px 竖向发丝分隔线 */}
@@ -3154,8 +3172,8 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 </button>
               </IconTooltip>
 
-              {/* 2.2 全局 115 上传与秒传进度胶囊（仅已认证且活跃时显现） */}
-              {isAuthenticated && <TransferQueueNavbarIndicator />}
+              {/* 2.2 全局 115 上传与秒传进度胶囊（仅超管且活跃时显现） */}
+              {isAuthenticated && isSuperuser && <TransferQueueNavbarIndicator />}
 
               {/* 3. 全局隐私高斯模糊开关（桌面/平板外显，移动端收纳于「更多」抽屉） */}
               <IconTooltip label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}>
@@ -3452,15 +3470,15 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         title="全部功能"
       >
         <div className="space-y-5 pb-[var(--safe-bottom)]">
-          {/* 1. 单手快捷控制条（含移动端收敛进抽屉的隐私模式与实时日志） */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {/* 1. 单手快捷控制条（3 项均衡三等分：外观主题 / 隐私模式 / 个人资料；日志统一归口下方「系统与运维」） */}
+          <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => {
                 setMobileMoreOpen(false)
                 setCustomizerOpen(true)
               }}
-              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer"
+              className="mp-tile h-10 px-2 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] whitespace-nowrap cursor-pointer"
             >
               <Palette className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
               <span>外观主题</span>
@@ -3469,33 +3487,17 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               type="button"
               onClick={() => togglePrivacyMode()}
               className={cn(
-                'mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium cursor-pointer',
+                'mp-tile h-10 px-2 flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap cursor-pointer',
                 privacyMode ? 'is-selected text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
               )}
             >
               {privacyMode ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />}
               <span>{privacyMode ? '隐私已开' : '隐私模式'}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMoreOpen(false)
-                openLogModal({ scope: 'all' })
-              }}
-              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer"
-            >
-              <ScrollText className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
-              <span>实时日志</span>
-              {errorCount1h > 0 && (
-                <span className="min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err-solid)] text-white mp-text-ui leading-none font-semibold tabular-nums inline-flex items-center justify-center">
-                  {errorCount1h > 99 ? '99+' : errorCount1h}
-                </span>
-              )}
-            </button>
             <Link
               to="/profile"
               onClick={() => setMobileMoreOpen(false)}
-              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)]"
+              className="mp-tile h-10 px-2 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] whitespace-nowrap"
             >
               <User className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
               <span>个人资料</span>
@@ -3626,7 +3628,14 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                       <Icon className={cn('h-4 w-4', active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-secondary)]')} />
                       <span>{item.label}</span>
                     </span>
-                    <ChevronRight className="h-4 w-4 text-[var(--fg-muted)]" />
+                    <span className="inline-flex items-center gap-2 shrink-0">
+                      {item.to === '/logs' && errorCount1h > 0 && (
+                        <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--status-err-solid)] text-white mp-text-ui leading-none font-semibold tabular-nums inline-flex items-center justify-center">
+                          {errorCount1h > 99 ? '99+' : errorCount1h}
+                        </span>
+                      )}
+                      <ChevronRight className="h-4 w-4 text-[var(--fg-muted)]" />
+                    </span>
                   </Link>
                 )
               })}
@@ -3678,14 +3687,14 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
       )}
 
       {/* 用户菜单衍生弹窗：关于 / 自定义 CSS / 站点认证 / 重启确认 */}
-      <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} />
+      <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} isSuperuser={isSuperuser} />
       <CustomCssModal
         open={customCssOpen}
         value={customCss}
         onSaved={setCustomCss}
         onOpenChange={setCustomCssOpen}
       />
-      <SiteAuthQuickModal open={siteAuthOpen} onOpenChange={setSiteAuthOpen} />
+      <SiteAuthQuickModal open={siteAuthOpen} onOpenChange={setSiteAuthOpen} isSuperuser={isSuperuser} />
 
       <DangerConfirmDialog
         open={restartConfirmOpen}
