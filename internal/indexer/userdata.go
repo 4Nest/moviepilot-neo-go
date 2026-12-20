@@ -86,10 +86,54 @@ type UserDataParser interface {
 
 // UserDataEngine 集成全部 24 套站点用户数据解析器。
 type UserDataEngine struct {
-	httpClient *http.Client
-	parsers    map[string]UserDataParser
-	loggerMu   sync.RWMutex
-	logger     *slog.Logger
+	httpClient     *http.Client
+	clientMu       sync.RWMutex
+	clientSelector HTTPClientSelector
+	parsers        map[string]UserDataParser
+	loggerMu       sync.RWMutex
+	logger         *slog.Logger
+}
+
+// SetClientSelector 注入单站代理动态 HTTP 客户端选择器（支持运行期 PROXY_HOST 热更新）。
+func (e *UserDataEngine) SetClientSelector(fn HTTPClientSelector) {
+	if e == nil {
+		return
+	}
+	e.clientMu.Lock()
+	e.clientSelector = fn
+	e.clientMu.Unlock()
+}
+
+// HasClientSelector 返回是否已注入动态 HTTP 客户端选择器。
+func (e *UserDataEngine) HasClientSelector() bool {
+	if e == nil {
+		return false
+	}
+	e.clientMu.RLock()
+	has := e.clientSelector != nil
+	e.clientMu.RUnlock()
+	return has
+}
+
+func (e *UserDataEngine) resolveClient(ctx context.Context, override *http.Client, site *ResolvedSite) *http.Client {
+	if override != nil {
+		return override
+	}
+	if e != nil {
+		e.clientMu.RLock()
+		sel := e.clientSelector
+		e.clientMu.RUnlock()
+		if sel != nil {
+			useProxy := site != nil && site.Runtime.Proxy
+			if cli := sel(ctx, useProxy); cli != nil {
+				return cli
+			}
+		}
+		if e.httpClient != nil {
+			return e.httpClient
+		}
+	}
+	return &http.Client{Timeout: 15 * time.Second}
 }
 
 // SetLogger 注入站点用户数据刷新结构化日志记录器（由 L3 SiteChain / L4 装配）。
@@ -225,12 +269,7 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 	if site == nil {
 		return nil, fmt.Errorf("站点配置为空")
 	}
-	if cli == nil {
-		cli = e.httpClient
-	}
-	if cli == nil {
-		cli = &http.Client{Timeout: 15 * time.Second}
-	}
+	cli = e.resolveClient(ctx, cli, site)
 	startAt := time.Now()
 	schema := firstNonEmpty(site.Def.Schema, "NexusPhp")
 	siteName := firstNonEmpty(site.Runtime.Name, site.Def.Name, site.Def.Domain)

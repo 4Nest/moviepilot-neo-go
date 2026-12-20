@@ -31,11 +31,16 @@ type SiteSpiderAdapter interface {
 	Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error)
 }
 
+// HTTPClientSelector 根据单站代理开关（site.proxy）动态选择直连或代理 HTTP 客户端（支持运行期 PROXY_HOST 热更新）。
+type HTTPClientSelector func(ctx context.Context, useProxy bool) *http.Client
+
 // SpiderRegistry 管理 14 套专站 JSON/API 适配器、Unit3D/Gazelle JSON、Mikan/AniBT 公开站及通用 HTML/RSS 回退。
 type SpiderRegistry struct {
-	httpClient   *http.Client
-	flareSolverr *FlareSolverrClient
-	adapters     map[string]SiteSpiderAdapter
+	httpClient     *http.Client
+	clientMu       sync.RWMutex
+	clientSelector HTTPClientSelector
+	flareSolverr   *FlareSolverrClient
+	adapters       map[string]SiteSpiderAdapter
 
 	csrfMu    sync.RWMutex
 	csrfCache map[string]string // 按 domain 隔离 TNode CSRF Token 防串站
@@ -63,27 +68,86 @@ func NewSpiderRegistry(cli *http.Client, fs *FlareSolverrClient) *SpiderRegistry
 		detailSubCache: make(map[string]detailSubCacheEntry),
 	}
 	// 14 套专站适配器（严格对齐 moviepilot-neo SPIDER_PARSER_CLASSES）
-	r.register(&mtorrentAdapter{cli: cli})
-	r.register(&hddolbyAdapter{cli: cli})
-	r.register(&haidanAdapter{cli: cli})
-	r.register(&yemaAdapter{cli: cli})
-	r.register(&rousiProAdapter{cli: cli})
-	r.register(&sunnyPTAdapter{cli: cli})
-	r.register(&hdareaAdapter{cli: cli})
-	r.register(&hdwingAdapter{cli: cli, fs: fs})
-	r.register(&piggoAdapter{cli: cli})
-	r.register(&fluxTorrentAdapter{cli: cli})
-	r.register(&colaPTAdapter{cli: cli})
-	r.register(&milkieAdapter{cli: cli})
-	r.register(&torrentLeechAdapter{cli: cli})
+	r.register(&mtorrentAdapter{cli: cli, reg: r})
+	r.register(&hddolbyAdapter{cli: cli, reg: r})
+	r.register(&haidanAdapter{cli: cli, reg: r})
+	r.register(&yemaAdapter{cli: cli, reg: r})
+	r.register(&rousiProAdapter{cli: cli, reg: r})
+	r.register(&sunnyPTAdapter{cli: cli, reg: r})
+	r.register(&hdareaAdapter{cli: cli, reg: r})
+	r.register(&hdwingAdapter{cli: cli, fs: fs, reg: r})
+	r.register(&piggoAdapter{cli: cli, reg: r})
+	r.register(&fluxTorrentAdapter{cli: cli, reg: r})
+	r.register(&colaPTAdapter{cli: cli, reg: r})
+	r.register(&milkieAdapter{cli: cli, reg: r})
+	r.register(&torrentLeechAdapter{cli: cli, reg: r})
 	r.register(&tnodeAdapter{cli: cli, reg: r})
 
 	// 公开站 & 国际站 JSON API
-	r.register(&mikanAdapter{cli: cli})
-	r.register(&anibtAdapter{cli: cli})
-	r.register(&unit3dJSONAdapter{cli: cli})
-	r.register(&gazelleJSONAdapter{cli: cli})
+	r.register(&mikanAdapter{cli: cli, reg: r})
+	r.register(&anibtAdapter{cli: cli, reg: r})
+	r.register(&unit3dJSONAdapter{cli: cli, reg: r})
+	r.register(&gazelleJSONAdapter{cli: cli, reg: r})
 	return r
+}
+
+// SetClientSelector 注入单站代理动态 HTTP 客户端选择器（支持运行期 PROXY_HOST 热更新）。
+func (r *SpiderRegistry) SetClientSelector(fn HTTPClientSelector) {
+	if r == nil {
+		return
+	}
+	r.clientMu.Lock()
+	r.clientSelector = fn
+	r.clientMu.Unlock()
+}
+
+// HasClientSelector 返回是否已注入动态 HTTP 客户端选择器。
+func (r *SpiderRegistry) HasClientSelector() bool {
+	if r == nil {
+		return false
+	}
+	r.clientMu.RLock()
+	has := r.clientSelector != nil
+	r.clientMu.RUnlock()
+	return has
+}
+
+func (r *SpiderRegistry) clientForSite(ctx context.Context, useProxy bool) *http.Client {
+	if r != nil {
+		r.clientMu.RLock()
+		sel := r.clientSelector
+		r.clientMu.RUnlock()
+		if sel != nil {
+			if cli := sel(ctx, useProxy); cli != nil {
+				return cli
+			}
+		}
+		if r.httpClient != nil {
+			return r.httpClient
+		}
+	}
+	return &http.Client{}
+}
+
+func (r *SpiderRegistry) resolveAdapterClient(ctx context.Context, site *ResolvedSite, fallback *http.Client) *http.Client {
+	useProxy := site != nil && site.Runtime.Proxy
+	if r != nil {
+		r.clientMu.RLock()
+		sel := r.clientSelector
+		r.clientMu.RUnlock()
+		if sel != nil {
+			if cli := sel(ctx, useProxy); cli != nil {
+				return cli
+			}
+		}
+		if r.httpClient != nil {
+			return r.httpClient
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return &http.Client{}
 }
 
 func (r *SpiderRegistry) register(a SiteSpiderAdapter) {
@@ -134,10 +198,7 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	if ck := strings.TrimSpace(tor.SiteCookie); ck != "" {
 		req.Header.Set("Cookie", ck)
 	}
-	cli := r.httpClient
-	if cli == nil {
-		cli = &http.Client{Timeout: 6 * time.Second}
-	}
+	cli := r.clientForSite(qCtx, tor.SiteProxy)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
@@ -209,7 +270,7 @@ func (r *SpiderRegistry) SearchSite(ctx context.Context, site *ResolvedSite, key
 		return r.searchPublicRSS(reqCtx, site, keyword)
 	}
 	// 通用声明式 CSS + 模板 HTML 爬虫
-	sp := NewHTMLSpider(site, r.httpClient, r.flareSolverr)
+	sp := NewHTMLSpider(site, r.clientForSite(reqCtx, site.Runtime.Proxy), r.flareSolverr)
 	torrents, authFailed, err := sp.Search(reqCtx, keyword, mtype, cat, page)
 	return SpiderResult{
 		Torrents:   torrents,
@@ -245,7 +306,7 @@ func (r *SpiderRegistry) doPublicRSSFetch(ctx context.Context, site *ResolvedSit
 		return SpiderResult{}, 0, err
 	}
 	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
-	resp, err := r.httpClient.Do(req)
+	resp, err := r.clientForSite(ctx, site.Runtime.Proxy).Do(req)
 	if err != nil {
 		return SpiderResult{}, 0, err
 	}
@@ -391,7 +452,10 @@ func jsonBool(v any) bool {
 }
 
 // 1. mTorrent (M-Team)
-type mtorrentAdapter struct{ cli *http.Client }
+type mtorrentAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *mtorrentAdapter) Name() string  { return "mTorrent" }
 func (a *mtorrentAdapter) PageSize() int { return 100 }
@@ -426,7 +490,7 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 		"x-api-key":  firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	code, raw, err := doJSONRequest(ctx, a.cli, http.MethodPost, searchURL, headers, payload)
+	code, raw, err := doJSONRequest(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
@@ -487,7 +551,10 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 }
 
 // 2. HDDolby (含 uhddolby.com 别名，1:1 对齐原版 hddolby.py 协议与促销/标签映射)
-type hddolbyAdapter struct{ cli *http.Client }
+type hddolbyAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 var hddolbyLabelMap = map[string]string{
 	"gf": "官方", "gy": "国语", "yy": "粤语", "ja": "日语", "ko": "韩语",
@@ -540,7 +607,7 @@ func (a *hddolbyAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 		"Cookie":     site.Runtime.Cookie,
 		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	code, raw, err := doJSONRequest(ctx, a.cli, http.MethodPost, searchURL, headers, payload)
+	code, raw, err := doJSONRequest(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
@@ -623,18 +690,24 @@ func (a *hddolbyAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 }
 
 // 3. Haidan (海胆之家)
-type haidanAdapter struct{ cli *http.Client }
+type haidanAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *haidanAdapter) Name() string  { return "Haidan" }
 func (a *haidanAdapter) PageSize() int { return 50 }
 func (a *haidanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
-	sp := NewHTMLSpider(site, a.cli, nil)
+	sp := NewHTMLSpider(site, a.reg.resolveAdapterClient(ctx, site, a.cli), nil)
 	torrents, authFailed, err := sp.Search(ctx, keyword, mtype, cat, page)
 	return SpiderResult{Torrents: torrents, AuthFailed: authFailed, PageSize: a.PageSize()}, err
 }
 
 // 4. Yema (野马 PT)
-type yemaAdapter struct{ cli *http.Client }
+type yemaAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *yemaAdapter) Name() string  { return "Yema" }
 func (a *yemaAdapter) PageSize() int { return 50 }
@@ -646,11 +719,14 @@ func (a *yemaAdapter) Search(ctx context.Context, site *ResolvedSite, keyword st
 		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
 	payload := map[string]any{"keyword": keyword, "pageNum": page + 1, "pageSize": a.PageSize()}
-	return executeGenericJSONList(ctx, a.cli, http.MethodPost, target, headers, payload, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, target, headers, payload, site, a.PageSize())
 }
 
 // 5. RousiPro (Rousi.pro API v1 Bearer Token)
-type rousiProAdapter struct{ cli *http.Client }
+type rousiProAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *rousiProAdapter) Name() string  { return "RousiPro" }
 func (a *rousiProAdapter) PageSize() int { return 100 }
@@ -673,11 +749,14 @@ func (a *rousiProAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.Token, site.Runtime.APIKey),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 6. SunnyPT
-type sunnyPTAdapter struct{ cli *http.Client }
+type sunnyPTAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *sunnyPTAdapter) Name() string  { return "SunnyPT" }
 func (a *sunnyPTAdapter) PageSize() int { return 100 }
@@ -693,11 +772,14 @@ func (a *sunnyPTAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 7. HDArea (高清视界 API v1)
-type hdareaAdapter struct{ cli *http.Client }
+type hdareaAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *hdareaAdapter) Name() string  { return "HDArea" }
 func (a *hdareaAdapter) PageSize() int { return 100 }
@@ -714,25 +796,29 @@ func (a *hdareaAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 		"X-API-Key":     firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 8. HDWing (基于 HTMLSpider 解析 table.torrent_list)
 type hdwingAdapter struct {
 	cli *http.Client
 	fs  *FlareSolverrClient
+	reg *SpiderRegistry
 }
 
 func (a *hdwingAdapter) Name() string  { return "HDWing" }
 func (a *hdwingAdapter) PageSize() int { return 100 }
 func (a *hdwingAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
-	sp := NewHTMLSpider(site, a.cli, a.fs)
+	sp := NewHTMLSpider(site, a.reg.resolveAdapterClient(ctx, site, a.cli), a.fs)
 	torrents, authFailed, err := sp.Search(ctx, keyword, mtype, cat, page)
 	return SpiderResult{Torrents: torrents, AuthFailed: authFailed, PageSize: sp.PageSize()}, err
 }
 
 // 9. Piggo (猪猪实验室 API)
-type piggoAdapter struct{ cli *http.Client }
+type piggoAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *piggoAdapter) Name() string  { return "Piggo" }
 func (a *piggoAdapter) PageSize() int { return 100 }
@@ -753,11 +839,14 @@ func (a *piggoAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 10. FluxTorrent (好学 hxpt.org)
-type fluxTorrentAdapter struct{ cli *http.Client }
+type fluxTorrentAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *fluxTorrentAdapter) Name() string  { return "FluxTorrent" }
 func (a *fluxTorrentAdapter) PageSize() int { return 100 }
@@ -773,11 +862,14 @@ func (a *fluxTorrentAdapter) Search(ctx context.Context, site *ResolvedSite, key
 		"Cookie":        site.Runtime.Cookie,
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 11. ColaPT
-type colaPTAdapter struct{ cli *http.Client }
+type colaPTAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *colaPTAdapter) Name() string  { return "ColaPT" }
 func (a *colaPTAdapter) PageSize() int { return 100 }
@@ -793,11 +885,14 @@ func (a *colaPTAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 		"Cookie":        site.Runtime.Cookie,
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 12. Milkie
-type milkieAdapter struct{ cli *http.Client }
+type milkieAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *milkieAdapter) Name() string  { return "Milkie" }
 func (a *milkieAdapter) PageSize() int { return 100 }
@@ -813,11 +908,14 @@ func (a *milkieAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 		"x-milkie-auth": firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 13. TorrentLeech
-type torrentLeechAdapter struct{ cli *http.Client }
+type torrentLeechAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *torrentLeechAdapter) Name() string  { return "TorrentLeech" }
 func (a *torrentLeechAdapter) PageSize() int { return 100 }
@@ -831,7 +929,7 @@ func (a *torrentLeechAdapter) Search(ctx context.Context, site *ResolvedSite, ke
 		"Cookie":     site.Runtime.Cookie,
 		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, target, headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, target, headers, nil, site, a.PageSize())
 }
 
 // 14. TNodeSpider (按域名隔离 CSRF Token 缓存)
@@ -854,11 +952,14 @@ func (a *tnodeAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 		"User-Agent":   firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
 	payload := map[string]any{"keyword": keyword, "page": page + 1, "size": a.PageSize()}
-	return executeGenericJSONList(ctx, a.cli, http.MethodPost, base+"/api/torrent/advancedSearch", headers, payload, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, base+"/api/torrent/advancedSearch", headers, payload, site, a.PageSize())
 }
 
 // 15. Mikan 公开番剧 RSS 适配器
-type mikanAdapter struct{ cli *http.Client }
+type mikanAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *mikanAdapter) Name() string  { return "Mikan" }
 func (a *mikanAdapter) PageSize() int { return 100 }
@@ -877,7 +978,7 @@ func (a *mikanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
 	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
-	resp, err := a.cli.Do(req)
+	resp, err := a.reg.resolveAdapterClient(ctx, site, a.cli).Do(req)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
@@ -890,7 +991,10 @@ func (a *mikanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 }
 
 // 16. AniBT 公开站适配器（官方 RSS XML：https://anibt.net/rss/magnets.xml?q=）
-type anibtAdapter struct{ cli *http.Client }
+type anibtAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *anibtAdapter) Name() string  { return "AniBT" }
 func (a *anibtAdapter) PageSize() int { return 50 }
@@ -918,7 +1022,7 @@ func (a *anibtAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	}
 	req.Header.Set("Accept", "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8")
 	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
-	resp, err := a.cli.Do(req)
+	resp, err := a.reg.resolveAdapterClient(ctx, site, a.cli).Do(req)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
@@ -936,13 +1040,17 @@ func (a *anibtAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 }
 
 // 17. Unit3D JSON API 适配器 (/api/torrents/filter)
-type unit3dJSONAdapter struct{ cli *http.Client }
+type unit3dJSONAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *unit3dJSONAdapter) Name() string  { return "Unit3d" }
 func (a *unit3dJSONAdapter) PageSize() int { return 100 }
 func (a *unit3dJSONAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
+	cli := a.reg.resolveAdapterClient(ctx, site, a.cli)
 	if strings.TrimSpace(site.Runtime.APIKey) == "" && strings.TrimSpace(site.Runtime.Token) == "" {
-		sp := NewHTMLSpider(site, a.cli, nil)
+		sp := NewHTMLSpider(site, cli, nil)
 		items, authFailed, err := sp.Search(ctx, keyword, mtype, cat, page)
 		return SpiderResult{Torrents: items, AuthFailed: authFailed, PageSize: sp.PageSize()}, err
 	}
@@ -957,11 +1065,14 @@ func (a *unit3dJSONAdapter) Search(ctx context.Context, site *ResolvedSite, keyw
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // 18. Gazelle JSON API 适配器 (ajax.php?action=browse)
-type gazelleJSONAdapter struct{ cli *http.Client }
+type gazelleJSONAdapter struct {
+	cli *http.Client
+	reg *SpiderRegistry
+}
 
 func (a *gazelleJSONAdapter) Name() string  { return "Gazelle" }
 func (a *gazelleJSONAdapter) PageSize() int { return 50 }
@@ -978,7 +1089,7 @@ func (a *gazelleJSONAdapter) Search(ctx context.Context, site *ResolvedSite, key
 		"Cookie":        site.Runtime.Cookie,
 		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
 	}
-	return executeGenericJSONList(ctx, a.cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
+	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
 
 // executeGenericJSONList 解析各专站常见 JSON 列表信封并映射为标准 domain.TorrentInfo。

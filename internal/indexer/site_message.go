@@ -134,12 +134,7 @@ func (e *UserDataEngine) FetchUnreadMessages(ctx context.Context, cli *http.Clie
 		strings.TrimSpace(site.Runtime.Token) == "" {
 		return &SiteMessageFetchResult{}, nil
 	}
-	if cli == nil {
-		cli = e.httpClient
-	}
-	if cli == nil {
-		cli = &http.Client{Timeout: 15 * time.Second}
-	}
+	cli = e.resolveClient(ctx, cli, site)
 
 	schema := strings.ToLower(strings.TrimSpace(firstNonEmpty(site.Def.Schema, "NexusPhp")))
 	switch schema {
@@ -170,12 +165,7 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 	if site == nil || strings.TrimSpace(msg.URL) == "" {
 		return "", nil
 	}
-	if cli == nil {
-		cli = e.httpClient
-	}
-	if cli == nil {
-		cli = &http.Client{Timeout: 15 * time.Second}
-	}
+	cli = e.resolveClient(ctx, cli, site)
 
 	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
 	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)

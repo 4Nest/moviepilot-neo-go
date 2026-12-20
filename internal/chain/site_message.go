@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -83,6 +84,123 @@ type SiteMessageCheckReport struct {
 	Details        []SiteMessageSiteResult `json:"details"`
 }
 
+// buildSiteProxyTransport 构造单站代理（site.proxy=1）专用 http.Transport。
+// 与 CookieCloud 探测专用传输不同，此处遵循用户显式单站代理配置，不跳过 loopback，从而兼容本地代理网关与离线测试代理。
+func buildSiteProxyTransport(base *http.Client, rawProxy string) *http.Transport {
+	proxyStr := strings.TrimSpace(rawProxy)
+	if proxyStr == "" {
+		return nil
+	}
+	if !strings.Contains(proxyStr, "://") {
+		proxyStr = "http://" + proxyStr
+	}
+	pu, err := url.Parse(proxyStr)
+	if err != nil || pu.Host == "" {
+		return nil
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+		return nil
+	}
+	var tr *http.Transport
+	if base != nil {
+		if bt, ok := base.Transport.(*http.Transport); ok && bt != nil {
+			tr = bt.Clone()
+		}
+	}
+	if tr == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	}
+	tr.Proxy = http.ProxyURL(pu)
+	return tr
+}
+
+func (c *SiteChain) directSiteClient(timeout time.Duration) *http.Client {
+	if c != nil && c.httpClient != nil {
+		if c.httpClient.Transport != nil {
+			if _, isStd := c.httpClient.Transport.(*http.Transport); !isStd {
+				// 尊重单测注入的非 *http.Transport 自定义 RoundTripper
+				if timeout > 0 && c.httpClient.Timeout != timeout {
+					return &http.Client{Timeout: timeout, Transport: c.httpClient.Transport}
+				}
+				return c.httpClient
+			}
+		}
+	}
+	c.proxyPoolMu.Lock()
+	if c.directTransport == nil {
+		var tr *http.Transport
+		if c != nil && c.httpClient != nil {
+			if bt, ok := c.httpClient.Transport.(*http.Transport); ok && bt != nil {
+				tr = bt.Clone()
+			}
+		}
+		if tr == nil {
+			if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+				tr = dt.Clone()
+			} else {
+				tr = &http.Transport{}
+			}
+		}
+		// site.proxy=false 必须强制直连，不受宿主机 HTTP_PROXY 环境变量干扰
+		tr.Proxy = nil
+		c.directTransport = tr
+	}
+	tr := c.directTransport
+	c.proxyPoolMu.Unlock()
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+
+func (c *SiteChain) siteClientSelector(timeout time.Duration) indexer.HTTPClientSelector {
+	return func(ctx context.Context, useProxy bool) *http.Client {
+		if !useProxy || c == nil || c.proxyURLFn == nil {
+			return c.directSiteClient(timeout)
+		}
+		rawProxy := strings.TrimSpace(c.proxyURLFn(ctx))
+		c.proxyPoolMu.Lock()
+		defer c.proxyPoolMu.Unlock()
+
+		if rawProxy == "" {
+			if ctx.Err() == nil && c.proxyTransport != nil {
+				c.proxyTransport.CloseIdleConnections()
+				c.proxyTransport = nil
+				c.proxyTransURL = ""
+			}
+			if c.directTransport == nil {
+				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.Proxy = nil
+				c.directTransport = tr
+			}
+			return &http.Client{Timeout: timeout, Transport: c.directTransport}
+		}
+		if c.proxyTransport != nil && c.proxyTransURL == rawProxy {
+			return &http.Client{Timeout: timeout, Transport: c.proxyTransport}
+		}
+		tr := buildSiteProxyTransport(c.httpClient, rawProxy)
+		if tr == nil {
+			if c.directTransport == nil {
+				dtr := http.DefaultTransport.(*http.Transport).Clone()
+				dtr.Proxy = nil
+				c.directTransport = dtr
+			}
+			return &http.Client{Timeout: timeout, Transport: c.directTransport}
+		}
+		if c.proxyTransport != nil {
+			c.proxyTransport.CloseIdleConnections()
+		}
+		c.proxyTransport = tr
+		c.proxyTransURL = rawProxy
+		return &http.Client{Timeout: timeout, Transport: tr}
+	}
+}
+
 func (c *SiteChain) buildSharedProxyClient(ctx context.Context, timeout time.Duration) (*http.Client, func()) {
 	if c == nil || c.proxyURLFn == nil {
 		return nil, nil
@@ -91,7 +209,7 @@ func (c *SiteChain) buildSharedProxyClient(ctx context.Context, timeout time.Dur
 	if rawProxy == "" {
 		return nil, nil
 	}
-	tr := buildCookieCloudProxyTransport(c.httpClient, rawProxy)
+	tr := buildSiteProxyTransport(c.httpClient, rawProxy)
 	if tr == nil {
 		return nil, nil
 	}
@@ -109,6 +227,16 @@ func (c *SiteChain) selectSiteClient(site *indexer.ResolvedSite, proxyCli *http.
 		return proxyCli
 	}
 	return nil
+}
+
+func (c *SiteChain) selectSiteClientOrDefault(site *indexer.ResolvedSite, proxyCli *http.Client) *http.Client {
+	if site != nil && site.Runtime.Proxy && proxyCli != nil {
+		return proxyCli
+	}
+	if c != nil && c.httpClient != nil {
+		return c.httpClient
+	}
+	return c.directSiteClient(15 * time.Second)
 }
 
 // CheckUnreadMessages 巡检已启用私有站点的未读站内信，完成去重、防历史炸屏基线建档、按需详情拉取并触发通知事件。

@@ -123,6 +123,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		return nil, fmt.Errorf("初始化 NeoLog v2 失败: %w", err)
 	}
 	sysLog := logMgr.Logger(domain.ScopeSystem)
+	if boot.SecretKeyPersistWarning != "" {
+		sysLog.WarnContext(ctx, "SECRET_KEY 持久化落盘失败，本次将使用临时内存密钥（重启后登录态与 .strm 签名可能失效）", "reason", boot.SecretKeyPersistWarning)
+	}
 
 	// 3. 初始化数据库读写分离双池（存量 user.db 自动 VACUUM INTO 快照留 3 份）
 	database, err := db.Open(ctx, db.Config{
@@ -239,8 +242,15 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	siteSentinel.SetResetHook(siteStatFlush.Discard)
 	applySiteNetworkConfig(ctx, database, cfgMgr, siteSentinel, nil)
+	dlProxyPool := newDownloadProxyClientPool(cfgMgr, database)
 	spiderReg := indexer.NewSpiderRegistry(nil, nil)
+	spiderReg.SetClientSelector(func(rctx context.Context, useProxy bool) *http.Client {
+		return dlProxyPool.newClientWithTimeout(rctx, useProxy, 0)
+	})
 	userDataEng := indexer.NewUserDataEngine(nil)
+	userDataEng.SetClientSelector(func(rctx context.Context, useProxy bool) *http.Client {
+		return dlProxyPool.newClientWithTimeout(rctx, useProxy, 15*time.Second)
+	})
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
 	searchEng.SetLogger(logMgr.Logger(domain.ScopeSearch))
 
@@ -624,20 +634,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	siteChain.SetEventPublisher(bus)
 	siteChain.SetMessageStateStore(siteRepo)
 	siteChain.SetProxyURLResolver(func(rctx context.Context) string {
-		if p := resolveProxyHostFromDB(rctx, database); p != "" {
-			return p
-		}
-		if cfgMgr != nil {
-			return strings.TrimSpace(cfgMgr.GetString(rctx, "PROXY_HOST", ""))
-		}
-		return ""
+		return resolveEffectiveProxyURL(rctx, cfgMgr, database)
 	})
 	metaAdapter := chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli)
 	mediaChain := chain.NewMediaChain(recognizer, metaAdapter)
 	if catMatcher != nil {
 		mediaChain.SetCategorizer(catMatcher.MatchMediaInfo)
 	}
-	dlProxyPool := newDownloadProxyClientPool(cfgMgr, database)
 	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).
 		WithHistoryDB(database).
 		WithRecognizer(recognizer).
@@ -2823,6 +2826,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		tr := p.directTransport
@@ -2845,6 +2849,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		return p.directTransport
@@ -2857,6 +2862,7 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		return p.directTransport
@@ -2873,8 +2879,12 @@ func (p *downloadProxyClientPool) transport(ctx context.Context, useProxy bool) 
 }
 
 func (p *downloadProxyClientPool) newClient(ctx context.Context, useProxy bool) *http.Client {
+	return p.newClientWithTimeout(ctx, useProxy, 25*time.Second)
+}
+
+func (p *downloadProxyClientPool) newClientWithTimeout(ctx context.Context, useProxy bool, timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout:   25 * time.Second,
+		Timeout:   timeout,
 		Transport: p.transport(ctx, useProxy),
 	}
 }

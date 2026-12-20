@@ -1308,7 +1308,7 @@ func (d *DownloaderDispatcherAdapter) ListActiveDownloads(ctx context.Context) (
 			continue
 		}
 		for _, it := range items {
-			if it.IsCompleted {
+			if it.IsCompleted || it.IsPaused || isPausedDownloadState(it.State) {
 				continue
 			}
 			var addedAt time.Time
@@ -1322,6 +1322,7 @@ func (d *DownloaderDispatcherAdapter) ListActiveDownloads(ctx context.Context) (
 				Progress:     it.Progress / 100.0,
 				AddedAt:      addedAt,
 				State:        it.State,
+				IsPaused:     it.IsPaused,
 			})
 		}
 	}
