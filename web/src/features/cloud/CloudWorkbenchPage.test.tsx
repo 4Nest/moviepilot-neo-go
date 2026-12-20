@@ -1430,4 +1430,173 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(await screen.findByText('未登录')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /删除 Cookie/ })).toBeNull()
   })
+
+  it('LOOP10-03: 保存期间继续编辑不丢失脏态（以提交瞬间快照更新 baseline 而非最新闭包表单）', async () => {
+    mockDefaultCloudApis()
+    let resolveConfigSave: ((val: { success: boolean }) => void) | null = null
+    let resolveRateSave: ((val: { success: boolean }) => void) | null = null
+    let resolveUploadSave: ((val: { success: boolean }) => void) | null = null
+
+    vi.spyOn(api, 'post').mockImplementation(((endpoint: string) => {
+      if (endpoint === 'mediaproxy/config') {
+        return new Promise<{ success: boolean }>(resolve => {
+          resolveConfigSave = resolve
+        })
+      }
+      if (endpoint === 'system/setting/U115StrmConfig') {
+        return new Promise<{ success: boolean }>(resolve => {
+          resolveRateSave = resolve
+        })
+      }
+      return Promise.resolve({ success: true })
+    }) as any)
+    vi.spyOn(api, 'put').mockImplementation(((endpoint: string) => {
+      if (endpoint === 'cloud115/upload-policy') {
+        return new Promise<{ success: boolean }>(resolve => {
+          resolveUploadSave = resolve
+        })
+      }
+      return Promise.resolve({ success: true })
+    }) as any)
+
+    // 1. Neo-Warp 保存期间继续修改上游地址 -> 保存返回后依然保留未保存脏态与最新输入
+    const view1 = renderCloud('/cloud?tab=neowarp')
+    const urlInput = await screen.findByDisplayValue('http://192.168.1.10:8096')
+    fireEvent.change(urlInput, { target: { value: 'http://192.168.1.11:8096' } })
+    const saveBar1 = await screen.findByLabelText('未保存更改')
+    fireEvent.click(within(saveBar1).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(resolveConfigSave).not.toBeNull()
+    })
+
+    // 请求在途继续修改为 192.168.1.99
+    fireEvent.change(urlInput, { target: { value: 'http://192.168.1.99:8096' } })
+    resolveConfigSave!({ success: true })
+
+    await waitFor(() => {
+      expect(screen.getByText(/未保存 1 项/)).toBeInTheDocument()
+      expect((urlInput as HTMLInputElement).value).toBe('http://192.168.1.99:8096')
+    })
+    view1.unmount()
+
+    // 2. 115 速率保存期间继续修改临时目录 -> 保存返回后仍保持未保存 1 项
+    const view2 = renderCloud('/cloud?tab=settings')
+    const tempDirInput = await screen.findByDisplayValue('/TempStream')
+    fireEvent.change(tempDirInput, { target: { value: '/TempStreamA' } })
+    const saveBar2 = await screen.findByLabelText('未保存更改')
+    fireEvent.click(within(saveBar2).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(resolveRateSave).not.toBeNull()
+    })
+    fireEvent.change(tempDirInput, { target: { value: '/TempStreamB' } })
+    resolveRateSave!({ success: true })
+
+    await waitFor(() => {
+      expect(screen.getByText(/有 1 项未保存更改/)).toBeInTheDocument()
+      expect((tempDirInput as HTMLInputElement).value).toBe('/TempStreamB')
+    })
+    view2.unmount()
+
+    // 3. 上传策略保存期间继续切换策略 -> 保存返回后仍保持未保存 1 项
+    const view3 = renderCloud('/cloud?tab=settings')
+    fireEvent.click(await screen.findByRole('button', { name: /云端上传与秒传策略/ }))
+    const delayRadio = await screen.findByRole('radio', { name: /延迟等待秒传/ })
+    const rapidOnlyRadio = screen.getByRole('radio', { name: /仅允许秒传/ })
+    fireEvent.click(delayRadio)
+    const saveBar3 = await screen.findByLabelText('未保存更改')
+    fireEvent.click(within(saveBar3).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(resolveUploadSave).not.toBeNull()
+    })
+    // 请求在途继续切换为「仅允许秒传」-> 与已提交快照不同，应仍显示未保存 1 项
+    fireEvent.click(rapidOnlyRadio)
+    resolveUploadSave!({ success: true })
+
+    await waitFor(() => {
+      expect(screen.getByText(/有 1 项未保存更改/)).toBeInTheDocument()
+      expect(rapidOnlyRadio.getAttribute('aria-checked')).toBe('true')
+    })
+    view3.unmount()
+
+    // 4. STRM 策略保存期间继续编辑输出目录 -> 保存返回后仍保持未保存 1 项
+    resolveRateSave = null
+    renderCloud('/cloud?tab=settings')
+    fireEvent.click(await screen.findByRole('button', { name: /STRM 生成与路径模板/ }))
+    const strmDirInput = await screen.findByDisplayValue('/media/strm')
+    fireEvent.change(strmDirInput, { target: { value: '/media/strm-a' } })
+    const saveBar4 = await screen.findByLabelText('未保存更改')
+    fireEvent.click(within(saveBar4).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(resolveRateSave).not.toBeNull()
+    })
+    fireEvent.change(strmDirInput, { target: { value: '/media/strm-b' } })
+    resolveRateSave!({ success: true })
+
+    await waitFor(() => {
+      expect(screen.getByText(/有 1 项未保存更改/)).toBeInTheDocument()
+      expect((strmDirInput as HTMLInputElement).value).toBe('/media/strm-b')
+    })
+  })
+
+  it('LOOP10-04: 反代配置加载失败时禁用「启动反代」，水合后启动与保存保留远端 default_storage 与 prewarm_on_progress', async () => {
+    let failWarpConfig = true
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'mediaproxy/metrics') {
+        return { enabled: false, listen_port: 8097, requests_today: 0 }
+      }
+      if (endpoint === 'mediaproxy/config') {
+        if (failWarpConfig) {
+          throw new Error('读取 NeoWarpConfig 失败')
+        }
+        return {
+          data: {
+            listen_addr: ':8097',
+            server_name: 'Emby',
+            server_type: 'emby',
+            upstream_url: 'http://192.168.1.10:8096',
+            default_storage: 'u139',
+            prewarm_on_progress: false,
+          },
+        }
+      }
+      if (endpoint === 'system/setting/MediaServers') {
+        return { data: { value: [{ name: 'Emby', type: 'emby', config: { host: 'http://192.168.1.10:8096' } }] } }
+      }
+      if (endpoint === 'cloud/guard') {
+        return { data: { state: 'healthy', active_channel: 'cookie' } }
+      }
+      if (endpoint === 'cloud/emby-delete-confirm') return { items: [] }
+      return { data: {} }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
+
+    renderCloud('/cloud?tab=neowarp')
+
+    // 1. 加载失败时展示错误横幅且「启动反代」按钮禁用，点击绝不发 mediaproxy/start
+    expect(await screen.findByText(/加载 302 反代配置失败/)).toBeInTheDocument()
+    const startBtn = screen.getByRole('button', { name: /启动反代/ })
+    expect(startBtn).toBeDisabled()
+    fireEvent.click(startBtn)
+    expect(postSpy).not.toHaveBeenCalledWith('mediaproxy/start', expect.anything())
+
+    // 2. 重试恢复加载后解锁「启动反代」，且 payload 保留远端 default_storage: 'u139' 与 prewarm_on_progress: false
+    failWarpConfig = false
+    fireEvent.click(screen.getByRole('button', { name: /重试/ }))
+    await screen.findByDisplayValue('http://192.168.1.10:8096')
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /启动反代/ })).not.toBeDisabled()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /启动反代/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'mediaproxy/start',
+        expect.objectContaining({
+          default_storage: 'u139',
+          prewarm_on_progress: false,
+          upstream_url: 'http://192.168.1.10:8096',
+        }),
+      )
+    })
+  })
 })
