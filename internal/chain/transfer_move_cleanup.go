@@ -23,6 +23,7 @@ type MoveCleanupLogger interface {
 type MoveCleanupDeps struct {
 	Downloader     *downloader.MultiManager
 	SubscribeChain *SubscribeChain
+	ExcludeMatcher *TransferExcludeMatcher
 	Logger         MoveCleanupLogger
 }
 
@@ -37,6 +38,7 @@ type AutoDeleteMovedTorrentInput struct {
 	DestLocalPaths    []string
 	CloudSuccessCount int
 	SourceRoots       []string
+	ExcludeMatcher    *TransferExcludeMatcher
 }
 
 // AutoDeleteMovedTorrentResult 返回自动删种结果与跳过原因（供调用方决定是否补贴「已整理」标签）。
@@ -321,16 +323,32 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 	}
 
 	torFiles, filesErr := drv.GetTorrentFiles(ctx, targetHash)
+	excludeMatcher := in.ExcludeMatcher
+	if excludeMatcher == nil {
+		excludeMatcher = deps.ExcludeMatcher
+	}
 	if !saveRootCleanedUnderBoundary {
 		if filesErr == nil && len(torFiles) > 0 {
+			anyWanted := hasAnyWantedTorrentFile(torFiles)
 			for _, f := range torFiles {
 				fname := strings.TrimSpace(f.Name)
 				if fname == "" || IsIgnorableTorrentRemnantFile(fname) {
 					continue
 				}
+				// D1-05(a)：仅当种子文件清单明确包含已勾选文件时，才豁免下载器内明确未勾选的文件（Priority==0 且 !Wanted）；
+				// 若驱动未填充 Wanted/Priority（全零值），严禁放宽 Fail-Closed 保护。
+				if anyWanted && !isTorrentFileWanted(f) {
+					continue
+				}
 				for _, root := range accessibleSaveRoots {
 					cand := filepath.Clean(filepath.Join(root, fname))
 					if _, lerr := os.Lstat(cand); lerr == nil {
+						// D1-05(a)：命中整理屏蔽词（TransferExcludeWords）的文件允许豁免，未命中屏蔽词的有效视频严格拦截
+						if excludeMatcher != nil && !excludeMatcher.IsEmpty() {
+							if matched, _ := excludeMatcher.Match(cand, root); matched {
+								continue
+							}
+						}
 						res.SkipReason = "remaining_feature_video"
 						if deps.Logger != nil {
 							deps.Logger.InfoContext(ctx, fmt.Sprintf("move 自动删种安全跳过：种子仍残留未移走的正片文件「%s」，保留原任务并改贴「已整理」标签", filepath.Base(fname)),
@@ -378,7 +396,11 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 					res.SkipReason = "source_file_still_exists"
 					return res
 				}
-				if rem := CollectLocalVideoFilesForMedia(cleanLocalTarget, in.BoundType); len(rem) > 0 {
+				rem := CollectLocalVideoFilesForMedia(cleanLocalTarget, in.BoundType)
+				if excludeMatcher != nil && !excludeMatcher.IsEmpty() && len(rem) > 0 {
+					rem, _ = excludeMatcher.FilterPaths(rem, cleanLocalTarget)
+				}
+				if len(rem) > 0 {
 					res.SkipReason = "remaining_feature_video"
 					if deps.Logger != nil {
 						deps.Logger.InfoContext(ctx, fmt.Sprintf("move 自动删种安全跳过：目录仍含 %d 个未移走正片视频，保留原任务并改贴「已整理」标签", len(rem)),
@@ -616,17 +638,31 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 	}
 
 	deletedTotal := 0
+	seenWantHashInDL := make(map[string]bool)
+	anyDLListFailed := false
 	for _, dlName := range dlNames {
 		drv, derr := deps.Downloader.Get(dlName)
 		if derr != nil || drv == nil {
+			anyDLListFailed = true
 			continue
 		}
 		torrents, lerr := deps.Downloader.ListTorrents(ctx, dlName, downloader.ListFilter{})
-		if lerr != nil || len(torrents) == 0 {
+		if lerr != nil {
+			anyDLListFailed = true
+			continue
+		}
+		if len(torrents) == 0 {
 			continue
 		}
 
 		for _, tor := range torrents {
+			for _, cand := range normList {
+				if cand.wantHash != "" {
+					if _, ok := downloader.MatchTorrentByHash(tor, cand.wantHash); ok {
+						seenWantHashInDL[cand.wantHash] = true
+					}
+				}
+			}
 			if !tor.IsCompleted {
 				continue
 			}
@@ -743,12 +779,13 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 				DestLocalPaths:    destLocals,
 				CloudSuccessCount: cloudCnt,
 				SourceRoots:       srcRoots,
+				ExcludeMatcher:    deps.ExcludeMatcher,
 			})
 			if res.Deleted {
 				deletedTotal++
 				continue
 			}
-			if tagOnCrossSeed && res.SkipReason == "cross_seed_detected" {
+			if tagOnCrossSeed && (res.SkipReason == "cross_seed_detected" || res.SkipReason == "remove_torrents_failed") {
 				tagHash := res.TargetHash
 				if tagHash == "" {
 					tagHash = torHash
@@ -760,7 +797,37 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 			}
 		}
 	}
+	// 当全部下载器枚举成功且显式携带 download_hash 的已完成 move 候选在下载器中已不存在时，安全释放残留订阅租约
+	if !anyDLListFailed && deps.SubscribeChain != nil {
+		releasedAbsent := make(map[string]struct{})
+		for _, cand := range normList {
+			if cand.wantHash == "" || seenWantHashInDL[cand.wantHash] {
+				continue
+			}
+			if !cand.cloudOK && cand.destLocal == "" {
+				continue
+			}
+			if _, dup := releasedAbsent[cand.wantHash]; dup {
+				continue
+			}
+			releasedAbsent[cand.wantHash] = struct{}{}
+			deps.SubscribeChain.ReleaseLeasesByHash(cand.wantHash)
+		}
+	}
 	return deletedTotal
+}
+
+func isTorrentFileWanted(f downloader.TorrentFile) bool {
+	return f.Wanted || f.Priority > 0
+}
+
+func hasAnyWantedTorrentFile(files []downloader.TorrentFile) bool {
+	for _, f := range files {
+		if isTorrentFileWanted(f) {
+			return true
+		}
+	}
+	return false
 }
 
 // CleanupMovedDirsWithRetry 在删除关联种子后，按受信任根边界执行空目录回收；

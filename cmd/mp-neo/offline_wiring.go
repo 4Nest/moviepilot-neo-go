@@ -577,6 +577,7 @@ func processCompletedOfflineTask(ctx context.Context, deps offlineSyncJobDeps, r
 			StorageSlug:     offlineTransferStorageSlug,
 			MediaRelPath:    rel,
 			Mode:            chain.TransferModeCloud115Move,
+			SourceRoot:      pol.SourceRoot,
 			OverwriteMode:   pol.OverwriteMode,
 			Scraping:        pol.Scraping,
 			Media:           media,

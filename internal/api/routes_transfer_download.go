@@ -3471,11 +3471,32 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				execStorageSlug = "u115"
 			}
 			execSourceRoot := ""
-			if srcStorage == "local" && !adoptedLocalOldDest {
-				execSourceRoot = resolved.sourceRoot
+			if !adoptedLocalOldDest {
+				if srcStorage == "local" {
+					execSourceRoot = strings.TrimSpace(resolved.sourceRoot)
+					if execSourceRoot == "" || !pathStrictlyUnderRoot(effectiveSrcPath, execSourceRoot) {
+						execSourceRoot = s.resolveSafeFallbackManualSourceRoot(effectiveSrcPath, effectiveSearchRoot, isBlurayDir)
+					}
+				} else if IsSupportedCloudStorage(srcStorage) {
+					if cr := strings.TrimSpace(resolved.sourceRoot); cr != "" {
+						normRoot := path.Clean("/" + strings.TrimLeft(cr, "/"))
+						normSrc := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/"))
+						if normRoot != "/" && normSrc != normRoot && strings.HasPrefix(normSrc, normRoot+"/") {
+							execSourceRoot = normRoot
+						}
+					}
+				}
 			}
 			execDeleteSource := deleteSource && !adoptedLocalOldDest
 			manualDownloadHash := strings.ToLower(strings.TrimSpace(req.DownloadHash))
+			if manualDownloadHash == "" {
+				for _, snap := range itemOldSnaps {
+					if snap != nil && strings.TrimSpace(snap.DownloadHash) != "" {
+						manualDownloadHash = strings.ToLower(strings.TrimSpace(snap.DownloadHash))
+						break
+					}
+				}
+			}
 			manualLocalRoot := ""
 			if s.deps.TransferChain != nil {
 				manualLocalRoot = s.deps.TransferChain.Projector().LocalRoot
@@ -3493,6 +3514,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				moveDeps := chain.MoveCleanupDeps{
 					Downloader:     s.deps.Downloader,
 					SubscribeChain: s.deps.SubscribeChain,
+					ExcludeMatcher: chain.LoadTransferExcludeMatcher(runCtx, s.deps.DB),
 					Logger:         transferLog,
 				}
 				manualOnAsyncComplete = func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
@@ -3505,7 +3527,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 								DownloadHash: hashCopy,
 								BoundType:    boundTypeCopy,
 							},
-						}, localRootCopy, false)
+						}, localRootCopy, true)
 					}
 				}
 			}
@@ -3575,17 +3597,34 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			outcomes = append(outcomes, outcome)
 		}
 
-		// 手动 move 整理全部落盘后，复用 Fail-Closed 与辅种保护安全清理对应已完成下载任务
+		// 手动 move 整理全部落盘后，复用 Fail-Closed 与辅种保护安全清理对应已完成下载任务，
+		// 存在同路径辅种或删种失败时自动回退补贴「已整理」标签并释放订阅租约。
 		if len(movedCandidates) > 0 && s.deps.Downloader != nil {
 			manualLocalRoot := ""
 			if s.deps.TransferChain != nil {
 				manualLocalRoot = s.deps.TransferChain.Projector().LocalRoot
 			}
-			chain.AutoDeleteMovedTorrentsBySrcPaths(context.WithoutCancel(runCtx), chain.MoveCleanupDeps{
+			cleanupCtx := context.WithoutCancel(runCtx)
+			chain.AutoDeleteMovedTorrentsBySrcPaths(cleanupCtx, chain.MoveCleanupDeps{
 				Downloader:     s.deps.Downloader,
 				SubscribeChain: s.deps.SubscribeChain,
+				ExcludeMatcher: chain.LoadTransferExcludeMatcher(cleanupCtx, s.deps.DB),
 				Logger:         transferLog,
-			}, movedCandidates, manualLocalRoot, false)
+			}, movedCandidates, manualLocalRoot, true)
+		} else if len(movedCandidates) > 0 && s.deps.SubscribeChain != nil {
+			// 无下载器实例但显式携带 download_hash 完成手动 move 时，安全释放对应订阅租约
+			releasedHashes := make(map[string]struct{}, len(movedCandidates))
+			for _, cand := range movedCandidates {
+				nh := downloader.NormalizeHash(cand.DownloadHash)
+				if nh == "" {
+					continue
+				}
+				if _, dup := releasedHashes[nh]; dup {
+					continue
+				}
+				releasedHashes[nh] = struct{}{}
+				s.deps.SubscribeChain.ReleaseLeasesByHash(nh)
+			}
 		}
 
 		// 重新整理收尾：仅清理已真正成功替换的旧历史记录（与底层按 src 去重双保险），绝不删除失败项的原历史
@@ -7871,8 +7910,12 @@ func (s *Server) resolveManualItemDirectoryExtras(
 			if v, ok := chosen[k]; ok && v != nil {
 				sv := strings.TrimSpace(fmt.Sprint(v))
 				if sv != "" && sv != "<nil>" {
-					sourceRoot = sv
-					break
+					// 仅当规则声明的 download_path 真正包含当前源路径时才采纳为 sourceRoot，
+					// 防止按 media_type 兜底命中的常规规则（如 /media/downloads）旁路非配置目录的安全兜底回收。
+					if strings.TrimSpace(srcPath) == "" || pathStrictlyUnderRoot(srcPath, sv) {
+						sourceRoot = sv
+						break
+					}
 				}
 			}
 		}
@@ -7896,6 +7939,131 @@ func (s *Server) resolveManualItemDirectoryExtras(
 		}
 	}
 	return sourceRoot, scraping
+}
+
+// resolveSafeFallbackManualSourceRoot 为不在已配置 Directories.download_path 内的手动 move 整理推导受限父目录清理边界（stopRoot）。
+// 四重安全红线（D1-02(b)）：
+// 1. 严禁触碰系统目录（/etc, /usr, /bin, /sbin, /lib, /boot, /dev, /proc, /sys, /root, /System, /Library, /Applications, /var/lib 等）；
+// 2. 最小深度保护：允许被回收的目录必须 >= 3 层路径段（其 stopRoot 至少 2 层），绝不删除 /downloads 或 /mnt/downloads 等顶层挂载根/共享目录；
+// 3. 严禁将已配置的媒体库根、下载根、STRM 根、ConfigDir、LogDir 或其祖先目录纳入可回收范围；
+// 4. 仅允许单级（单文件父目录）或用户显式选中的安全子目录回收，绝不向上无界穿透。
+func (s *Server) resolveSafeFallbackManualSourceRoot(srcPath, searchRoot string, isBlurayDir bool) string {
+	protected := make([]string, 0, 12)
+	addProtected := func(raw string) {
+		c := filepath.Clean(strings.TrimSpace(raw))
+		if c == "" || c == "." || c == "/" || !filepath.IsAbs(c) {
+			return
+		}
+		protected = append(protected, c)
+	}
+	allCfgRoots, _ := s.listConfiguredTransferRoots()
+	for _, r := range allCfgRoots {
+		addProtected(r)
+	}
+	if s.deps.TransferChain != nil {
+		proj := s.deps.TransferChain.Projector()
+		addProtected(proj.LocalRoot)
+		addProtected(proj.StrmRoot)
+	}
+	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
+		boot := s.deps.Config.Bootstrap
+		addProtected(boot.ConfigDir)
+		addProtected(boot.LogDir)
+	}
+	if s.deps.Downloader != nil {
+		for _, dlName := range s.deps.Downloader.ListNames() {
+			if cfg, ok := s.deps.Downloader.GetConfig(dlName); ok {
+				addProtected(cfg.DownloadRoot)
+			}
+		}
+	}
+	return ResolveSafeFallbackManualSourceRoot(srcPath, searchRoot, isBlurayDir, protected)
+}
+
+// ResolveSafeFallbackManualSourceRoot 纯函数版安全边界推导（供单测与手动 move 复用）。
+func ResolveSafeFallbackManualSourceRoot(srcPath, searchRoot string, isBlurayDir bool, protectedRoots []string) string {
+	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
+	if cleanSrc == "" || cleanSrc == "." || cleanSrc == "/" || !filepath.IsAbs(cleanSrc) || domain.HasDotDotSegment(cleanSrc) {
+		return ""
+	}
+	srcParent := filepath.Dir(cleanSrc)
+	anchor := filepath.Clean(strings.TrimSpace(searchRoot))
+	if anchor == "" || anchor == "." || !filepath.IsAbs(anchor) || domain.HasDotDotSegment(anchor) {
+		anchor = srcParent
+	}
+
+	// BDMV 单盘直接选盘移动时，原盘目录本身已移走，直接父目录是容器目录，绝不越界删除容器目录；
+	// 仅当用户显式选中更上层包裹目录（dirExpanded）时才允许回收该包裹目录。
+	if isBlurayDir && strings.EqualFold(filepath.ToSlash(anchor), filepath.ToSlash(srcParent)) {
+		return ""
+	}
+
+	isProtectedOrAncestor := func(candidate string) bool {
+		candSlash := strings.TrimRight(strings.ToLower(filepath.ToSlash(filepath.Clean(candidate))), "/")
+		if candSlash == "" || candSlash == "/" {
+			return true
+		}
+		for _, p := range protectedRoots {
+			cp := filepath.Clean(strings.TrimSpace(p))
+			if cp == "" || cp == "." || cp == "/" || !filepath.IsAbs(cp) {
+				continue
+			}
+			pSlash := strings.TrimRight(strings.ToLower(filepath.ToSlash(cp)), "/")
+			// candidate 等于受保护目录，或者是受保护目录的祖先，均禁止清理
+			if candSlash == pSlash || strings.HasPrefix(pSlash, candSlash+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	isDisallowedSystemDir := func(candidate string) bool {
+		sl := strings.TrimRight(strings.ToLower(filepath.ToSlash(filepath.Clean(candidate))), "/")
+		if sl == "" || sl == "/" {
+			return true
+		}
+		disallowed := []string{
+			"/etc", "/private/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+			"/boot", "/dev", "/proc", "/sys", "/root",
+			"/system", "/library", "/applications",
+			"/var/log", "/var/lib", "/var/run", "/var/db", "/var/spool", "/var/cache",
+			"/private/var/log", "/private/var/lib", "/private/var/run", "/private/var/db", "/private/var/spool", "/private/var/cache",
+		}
+		for _, bad := range disallowed {
+			if sl == bad || strings.HasPrefix(sl, bad+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	pathDepth := func(p string) int {
+		trimmed := strings.Trim(filepath.ToSlash(filepath.Clean(p)), "/")
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "/"))
+	}
+
+	// 若 anchor 属于受保护目录、系统目录、或深度 < 3（如 /downloads、/mnt/downloads 等顶层挂载根/共享目录）：
+	// 当 src 位于 anchor 的更深子目录（目录展开场景，如选中 /mnt/downloads 整理其下 MovieA/MovieA.mkv）时，
+	// 仅允许以 anchor 本身作为 stopRoot 回收子目录 MovieA，绝对保护 anchor 本身不被删。
+	if isDisallowedSystemDir(anchor) {
+		return ""
+	}
+	anchorDepth := pathDepth(anchor)
+	if anchorDepth < 3 || isProtectedOrAncestor(anchor) {
+		if pathStrictlyUnderRoot(srcParent, anchor) && anchorDepth >= 2 && !isDisallowedSystemDir(srcParent) && !isProtectedOrAncestor(srcParent) {
+			return anchor
+		}
+		return ""
+	}
+
+	parentStop := filepath.Dir(anchor)
+	if parentStop == anchor || pathDepth(parentStop) < 2 || isDisallowedSystemDir(parentStop) {
+		return ""
+	}
+	return parentStop
 }
 
 // resolveDirectoryFolderFlagsForItem 结合具体源路径、媒体类型、二级分类与目标根目录，
