@@ -576,4 +576,51 @@ describe('FilesPage 目录重命名支持自动重命名目录内文件', () => 
     expect(autoRootSeg.className).toContain('not-italic')
     expect(autoRootSeg.className.split(/\s+/)).not.toContain('italic')
   })
+
+  it('Phase 4/5：本地存储未配置默认目录但 Directories 已有本地媒体目录时，首次自动定位首个媒体根路径且面包屑可回退 /', async () => {
+    apiGetMock.mockImplementation(async (path: string) => {
+      if (path === 'system/setting/public/Storages') return { data: { value: [] } }
+      if (path === 'system/setting/Directories') {
+        return {
+          data: {
+            value: [
+              {
+                name: '剧集库',
+                storage: 'local',
+                download_path: '/downloads/tv',
+                library_storage: 'local',
+                library_path: '/media/TV',
+              },
+            ],
+          },
+        }
+      }
+      if (path.startsWith('user/config/')) return {}
+      if (path === 'storage/usage/u115') return { configured: false }
+      return null
+    })
+    apiPostMock.mockImplementation(async (path: string, payload?: { path?: string }) => {
+      if (path === 'storage/list') {
+        if (payload?.path === '/media/TV') {
+          return [{ storage: 'local', type: 'dir', name: 'Season 1', path: '/media/TV/Season 1' }]
+        }
+        return FILE_ITEMS
+      }
+      return { success: true }
+    })
+
+    renderPage()
+
+    // 自动定位到首个本地媒体库根路径 /media/TV
+    expect(await screen.findByRole('button', { name: 'Season 1' })).toBeInTheDocument()
+    expect(apiPostMock).toHaveBeenCalledWith(
+      'storage/list',
+      expect.objectContaining({ storage: 'local', path: '/media/TV' }),
+    )
+
+    // 点击面包屑根目录按钮可随时回退 `/` 浏览，不会被再次拉回
+    const rootBreadcrumbBtn = screen.getByRole('button', { name: '根目录' })
+    fireEvent.click(rootBreadcrumbBtn)
+    expect(await screen.findByRole('button', { name: 'Demo.2024.1080p.mkv' })).toBeInTheDocument()
+  })
 })

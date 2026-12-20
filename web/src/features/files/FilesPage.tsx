@@ -142,6 +142,43 @@ function parseDefaultPathsMap(raw: unknown): Record<string, string> {
   return out
 }
 
+function normalizeDirectoryPath(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim().replace(/\\/g, '/')
+  if (!trimmed) return ''
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  const clean = withSlash.length > 1 ? withSlash.replace(/\/+$/, '') || '/' : '/'
+  return clean === '/' ? '' : clean
+}
+
+/**
+ * 从「目录设置（Directories）」中提取首个本地媒体根路径（优先 library_path，其次 download_path），
+ * 用于本地存储未配置默认打开目录时自动定位，避免每次落入宿主根目录 `/`。
+ */
+function resolveFirstLocalMediaDirectory(raw: unknown): string {
+  const payload = unwrapSettingPayload(raw)
+  if (!Array.isArray(payload)) return ''
+  let firstDownloadPath = ''
+  for (const item of payload) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const dlStorage = typeof rec.storage === 'string' && rec.storage.trim() ? rec.storage.trim().toLowerCase() : 'local'
+    const libStorage =
+      typeof rec.library_storage === 'string' && rec.library_storage.trim()
+        ? rec.library_storage.trim().toLowerCase()
+        : dlStorage
+    if (libStorage === 'local') {
+      const libPath = normalizeDirectoryPath(rec.library_path)
+      if (libPath) return libPath
+    }
+    if (!firstDownloadPath && dlStorage === 'local') {
+      const dlPath = normalizeDirectoryPath(rec.download_path)
+      if (dlPath) firstDownloadPath = dlPath
+    }
+  }
+  return firstDownloadPath
+}
+
 function extractQuickDirectories(raw: unknown, currentStorage: string): QuickDirectoryEntry[] {
   const payload = unwrapSettingPayload(raw)
   if (!Array.isArray(payload)) return []
@@ -362,6 +399,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     () => initialQuery.path || loadDefaultPath(initialQuery.storage || 'local') || '/',
   )
   const explicitQueryPathRef = useRef<boolean>(Boolean(initialQuery.path))
+  const userNavigatedRef = useRef<boolean>(false)
+  const localFallbackAppliedRef = useRef<boolean>(false)
   const lastAppliedQueryRef = useRef<string>(querySearch)
   const [currentFileId, setCurrentFileId] = useState<string>('')
   const pathFileIdMapRef = useRef<Record<string, string>>({})
@@ -530,19 +569,34 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     staleTime: 60_000,
   })
 
+  const firstLocalMediaDir = useMemo(() => resolveFirstLocalMediaDirectory(directoriesQ.data), [directoriesQ.data])
+
   useEffect(() => {
     if (!defaultPathsQ.data) return
     setRemoteDefaultPaths(defaultPathsQ.data)
     const remoteForCurrent = defaultPathsQ.data[storage]
     if (remoteForCurrent) {
+      const hadLocalDefault = Boolean(loadDefaultPath(storage))
       saveDefaultPath(storage, remoteForCurrent)
       setDefaultPathDraft(remoteForCurrent)
-      if (!remoteDefaultAppliedRef.current && !explicitQueryPathRef.current && currentPath === '/' && !loadDefaultPath(storage)) {
+      if (!remoteDefaultAppliedRef.current && !explicitQueryPathRef.current && !userNavigatedRef.current && currentPath === '/' && !hadLocalDefault) {
         setCurrentPath(remoteForCurrent)
       }
     }
     remoteDefaultAppliedRef.current = true
   }, [defaultPathsQ.data, storage, currentPath])
+
+  // 本地存储未配置默认打开目录时，若「目录设置」已有本地媒体/下载目录，首次自动定位首个本地根路径（面包屑仍可随时回退 `/`）
+  useEffect(() => {
+    if (storage !== 'local') return
+    if (explicitQueryPathRef.current || userNavigatedRef.current || localFallbackAppliedRef.current) return
+    if (currentPath !== '/') return
+    if (!defaultPathsQ.isFetched) return
+    if (loadDefaultPath('local') || defaultPathsQ.data?.local) return
+    if (!firstLocalMediaDir) return
+    localFallbackAppliedRef.current = true
+    setCurrentPath(firstLocalMediaDir)
+  }, [storage, currentPath, defaultPathsQ.isFetched, defaultPathsQ.data, firstLocalMediaDir])
 
   const persistDefaultPathRemote = async (targetStorageKey: string, nextPath: string) => {
     const trimmed = nextPath.trim()
@@ -762,6 +816,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   }, [currentPath, editingPath])
 
   const navigateTo = (path: string, fileid?: string) => {
+    userNavigatedRef.current = true
     const normalized = path.trim() || '/'
     const resolvedId =
       normalized === '/'
@@ -778,9 +833,11 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   }
 
   const switchStorage = (nextStorage: string) => {
+    userNavigatedRef.current = false
     setStorage(nextStorage)
-    const defPath = remoteDefaultPaths[nextStorage] || loadDefaultPath(nextStorage) || '/'
-    setDefaultPathDraft(remoteDefaultPaths[nextStorage] || loadDefaultPath(nextStorage))
+    const configuredDefault = remoteDefaultPaths[nextStorage] || loadDefaultPath(nextStorage)
+    const defPath = configuredDefault || (nextStorage === 'local' ? firstLocalMediaDir : '') || '/'
+    setDefaultPathDraft(configuredDefault)
     setCurrentPath(defPath)
     setCurrentFileId('')
     setSelectedPaths({})

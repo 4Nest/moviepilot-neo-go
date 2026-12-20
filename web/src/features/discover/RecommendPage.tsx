@@ -450,7 +450,7 @@ export default function RecommendPage() {
         <EmptyState
           icon={<Sparkles className="h-8 w-8" />}
           title="当前分类下没有启用的推荐榜单"
-          description="可在右上角「自定义内容」中重新勾选榜单，或直接恢复全部默认推荐。"
+          description="可在「自定义内容」中重新勾选榜单，或直接恢复全部默认推荐。"
           action={
             <Button variant="secondary" size="sm" onClick={handleResetAll} loading={savingConfig}>
               恢复全部推荐榜单
