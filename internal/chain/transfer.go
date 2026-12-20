@@ -141,6 +141,7 @@ type TransferTask struct {
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
 	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
 	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
+	Scraping                 bool                     `json:"scraping,omitempty"`           // 是否在整理成功后按目录策略与 ScrapingSwitchs 触发本地元数据/封面刮削落盘
 	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
 	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
 }
@@ -375,6 +376,11 @@ type TransferHistoryStore interface {
 	InsertTransferHistory(ctx context.Context, rec *TransferHistoryRecord) (int64, error)
 }
 
+// TransferMetadataScraper 抽象整理成功后的本地 NFO 与海报/剧照刮削落盘钩子（由 L4 注入 metadata.LocalScraper）。
+type TransferMetadataScraper interface {
+	ScrapeAfterTransfer(ctx context.Context, task TransferTask, outcome *TransferOutcome) error
+}
+
 // TransferChainDeps 汇总统一整理状态机的全部注入依赖。
 type TransferChainDeps struct {
 	Projector           domain.PathProjector
@@ -389,6 +395,7 @@ type TransferChainDeps struct {
 	StrmStore           domain.StrmMetaStore
 	HistoryStore        TransferHistoryStore
 	Refresher           domain.MediaServerRefresher
+	Scraper             TransferMetadataScraper
 	Events              domain.EventPublisher
 	Logger              *slog.Logger
 	UploadPolicy        *domain.Cloud115UploadPolicy
@@ -1679,8 +1686,20 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			c.publishFailure(ctx, task, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
+		if task.Mode == TransferModeLocalMove && !sameLocalDest {
+			cleanSrc := filepath.Clean(strings.TrimSpace(task.SrcPath))
+			for _, comp := range task.CompanionFiles {
+				cleanComp := filepath.Clean(strings.TrimSpace(comp.SrcPath))
+				if cleanComp != "" && cleanComp != "." && !sameLocalPathString(filepath.Dir(cleanComp), filepath.Dir(cleanSrc)) {
+					cleanupMovedEmptySourceParents(filepath.Dir(cleanComp), task.SourceRoot, proj)
+				}
+			}
+			cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+		}
 		outcome.Status = true
 	}
+
+	c.runTransferScrape(ctx, task, outcome)
 
 	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）
 	if c.deps.Refresher != nil {
@@ -2282,6 +2301,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
 	c.cleanupMovedLocalSource(ctx, task, proj, strmPath)
+	c.runTransferScrape(ctx, task, outcome)
 
 	// 触发媒体服精准局部刷新
 	if c.deps.Refresher != nil {
@@ -2928,6 +2948,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
 	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath)
+	c.runTransferScrape(ctx, task, outcome)
 
 	if c.deps.Refresher != nil {
 		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
@@ -3389,27 +3410,74 @@ func isSafeDeletableLocalSource(cleanPath string, proj domain.PathProjector) boo
 	return true
 }
 
+// CleanupMovedEmptySourceParents 在移动整理或关联删种成功后，在严格 sourceRoot 边界内向上安全回收已变空的原下载子目录。
+func CleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProjector) {
+	cleanupMovedEmptySourceParents(dir, sourceRoot, proj)
+}
+
+func (c *TransferChain) runTransferScrape(ctx context.Context, task TransferTask, outcome *TransferOutcome) {
+	if !task.Scraping || c.deps.Scraper == nil || outcome == nil || !outcome.Status || outcome.Skipped {
+		return
+	}
+	if err := c.deps.Scraper.ScrapeAfterTransfer(ctx, task, outcome); err != nil && c.deps.Logger != nil {
+		c.deps.Logger.WarnContext(ctx, fmt.Sprintf("整理后自动刮削落盘异常：%v", err),
+			"dest", firstNonEmptyStr(outcome.StrmPath, outcome.DestPath),
+			"transfer_id", outcome.TransferID,
+			"error", err.Error(),
+		)
+	}
+}
+
 func cleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProjector) {
 	stopRoot := filepath.Clean(strings.TrimSpace(sourceRoot))
 	if stopRoot == "" || !filepath.IsAbs(stopRoot) || stopRoot == "/" || stopRoot == "." {
 		// 未明确指定来源下载根目录时，绝不向上清理父目录，防止误删用户下载挂载根目录
 		return
 	}
+	realStopRoot := stopRoot
+	if resolved, err := filepath.EvalSymlinks(stopRoot); err == nil && resolved != "" {
+		realStopRoot = filepath.Clean(resolved)
+	}
 	cur := filepath.Clean(strings.TrimSpace(dir))
 	for i := 0; i < 6; i++ {
 		if !isSafeDeletableLocalSource(cur, proj) {
 			return
 		}
-		if sameLocalPathString(cur, stopRoot) {
+		if sameLocalPathString(cur, stopRoot) || sameLocalPathString(cur, realStopRoot) {
 			return
 		}
 		rel, rerr := filepath.Rel(stopRoot, cur)
 		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
 			return
 		}
-		entries, err := os.ReadDir(cur)
-		if err != nil || len(entries) > 0 {
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 			return
+		}
+		if realCur, err := filepath.EvalSymlinks(cur); err == nil {
+			realCur = filepath.Clean(realCur)
+			if sameLocalPathString(realCur, realStopRoot) {
+				return
+			}
+			realRel, rrErr := filepath.Rel(realStopRoot, realCur)
+			if rrErr != nil || realRel == "." || strings.HasPrefix(realRel, "..") {
+				return
+			}
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return
+		}
+		// 仅允许清理真正空目录，或仅剩 macOS 隐藏元数据文件的目录
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".DS_Store" || strings.HasPrefix(name, "._") {
+				continue
+			}
+			return
+		}
+		for _, e := range entries {
+			_ = os.Remove(filepath.Join(cur, e.Name()))
 		}
 		if err := os.Remove(cur); err != nil {
 			return
@@ -4308,6 +4376,52 @@ func FilterFeatureVideoFiles(files []string, rootPath string) []string {
 		kept = append(kept, f)
 	}
 	return kept
+}
+
+var reTorrentSampleRemnant = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(sample|trailer)(?:$|[\s._\-\]\)])`)
+
+// IsIgnorableTorrentRemnantFile 判断种子内文件是否属于可安全忽略的无害非视频杂项或 Sample/Menu 等噪音文件。
+// 返回 false 表示该文件属于正片视频或 BDMV/VIDEO_TS 原盘视频流，若仍在磁盘上存在则必须阻断自动/联动删种。
+func IsIgnorableTorrentRemnantFile(relPath string) bool {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" {
+		return true
+	}
+	cleanSlash := filepath.ToSlash(filepath.Clean(trimmed))
+	base := filepath.Base(cleanSlash)
+	if base == "" || base == "." || base == "/" || base == ".DS_Store" || strings.HasPrefix(base, "._") {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	// 蓝光原盘流文件（BDMV/STREAM/*.m2ts）或 DVD 主流文件（VIDEO_TS/*.vob）：只有非菜单流才视为正片原盘文件
+	parts := strings.Split(cleanSlash, "/")
+	inBDMVStream := false
+	inVideoTS := false
+	for _, seg := range parts[:len(parts)-1] {
+		low := strings.ToLower(strings.TrimSpace(seg))
+		if low == "bdmv" || low == "stream" {
+			inBDMVStream = true
+		}
+		if low == "video_ts" {
+			inVideoTS = true
+		}
+	}
+	if inBDMVStream && (ext == ".m2ts" || ext == ".mts") {
+		return false
+	}
+	if inVideoTS && ext == ".vob" {
+		return reChainDVDMenuVOB.MatchString(base)
+	}
+	if !IsSupportedLocalVideoExt(ext) {
+		// 非视频杂项（.nfo/.txt/.jpg/.png/.sfv/.url/.srt/.ass/.mka/.torrent 等）均属无害残留
+		return true
+	}
+	stem := strings.TrimSuffix(base, ext)
+	if reTorrentSampleRemnant.MatchString(stem) {
+		return true
+	}
+	// 视频扩展名文件：若属于 Sample / Menu / NCOP / NCED / Preview / Trailer 等噪音则可忽略，其余均视为正片视频
+	return isLocalNoiseVideoFile(cleanSlash, "")
 }
 
 func isLocalNoiseVideoFile(filePath, rootPath string) bool {

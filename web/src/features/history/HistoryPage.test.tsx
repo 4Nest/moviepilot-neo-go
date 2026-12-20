@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import HistoryPage from './HistoryPage'
+import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 
 describe('HistoryPage 实时上传与秒传置顶记录行', () => {
@@ -573,6 +574,93 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     const timeCell = screen.getByTitle('2026-12-18 12:34:56')
     expect(timeCell.className).toContain('tabular-nums')
 
+    getSpy.mockRestore()
+  })
+
+  it('删除确认弹窗展示待删范围摘要，并在返回多条 warnings 时合并提示不丢弃', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'history/transfer') {
+        return {
+          success: true,
+          data: {
+            list: [
+              {
+                id: 1581,
+                src: '/downloads/TV/Demo.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/media/TV/Demo (2025)/Season 01/Demo - S01E01.mkv',
+                dest_storage: 'local',
+                mode: 'move',
+                type: '电视剧',
+                title: '范围摘要演示剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                status: true,
+                date: '2026-12-20 09:00:00',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return []
+    })
+    const deleteSpy = vi.spyOn(api, 'delete').mockResolvedValue({
+      success: true,
+      data: {
+        id: 1581,
+        warnings: ['下载器[qb]种子仍含其他未删除正片文件，已保留做种任务', '本地保存目录不可访问已跳过删种'],
+      },
+    } as never)
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('范围摘要演示剧')
+    const checkboxes = screen.getAllByRole('checkbox')
+    fireEvent.click(checkboxes[1])
+    fireEvent.click(screen.getByRole('button', { name: /删除/ }))
+
+    const scopeSummary = await screen.findByTestId('history-delete-scope-summary')
+    expect(within(scopeSummary).getByText(/历史记录（1 条）/)).toBeTruthy()
+    expect(within(scopeSummary).queryByText('源文件与关联种子')).toBeNull()
+    expect(within(scopeSummary).queryByText('媒体库文件')).toBeNull()
+
+    fireEvent.click(screen.getByRole('switch', { name: '同时删除源文件' }))
+    fireEvent.click(screen.getByRole('switch', { name: '同时删除媒体库文件' }))
+
+    expect(within(scopeSummary).getByText('源文件与关联种子')).toBeTruthy()
+    expect(within(scopeSummary).getByText('媒体库文件')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /彻底删除记录与全部文件/ }))
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('history/transfer', {
+        params: {
+          id: 1581,
+          logid: 1581,
+          deletesrc: true,
+          deletedest: true,
+        },
+      })
+    })
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+    })
+    const warnMsg = String(warnSpy.mock.calls[0]?.[0] || '')
+    expect(warnMsg).toContain('共 2 条提示')
+    expect(warnMsg).toContain('仍含其他未删除正片文件')
+    expect(warnMsg).toContain('本地保存目录不可访问')
+
+    warnSpy.mockRestore()
+    deleteSpy.mockRestore()
     getSpy.mockRestore()
   })
 })

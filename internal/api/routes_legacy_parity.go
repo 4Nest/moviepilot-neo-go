@@ -1812,9 +1812,9 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 			// 扫描该目录及 Season 子目录下的视频文件生成单集 NFO
 			_ = s.writeDirectoryEpisodeNFOs(ctx, cleanPath, media, &nfoFiles)
 		} else {
-			// 单文件刮削：写入同名 episodedetails .nfo，若目录缺 tvshow.nfo 同步补写
+			// 单文件刮削：写入同名 episodedetails .nfo 与单集缩略图，若目录缺 tvshow.nfo 同步补写
 			epNFOPath := replaceFileExt(cleanPath, ".nfo")
-			epXML, err := s.buildEpisodeNFOBytes(ctx, cleanPath, parsed, media)
+			epXML, epInfo, err := s.buildEpisodeNFOBytesWithInfo(ctx, cleanPath, parsed, media)
 			if err != nil {
 				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "生成单集 NFO 失败: " + err.Error()})
 				return
@@ -1824,6 +1824,10 @@ func (s *Server) handleMediaScrape(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			nfoFiles = append(nfoFiles, epNFOPath)
+			if epInfo != nil && strings.TrimSpace(epInfo.StillPath) != "" {
+				thumbPath := strings.TrimSuffix(cleanPath, filepath.Ext(cleanPath)) + "-thumb.jpg"
+				_ = s.downloadPosterImageAtomic(ctx, strings.TrimSpace(epInfo.StillPath), thumbPath)
+			}
 
 			tvShowDir := posterDir
 			if strings.HasPrefix(strings.ToLower(filepath.Base(posterDir)), "season") {
@@ -1910,6 +1914,11 @@ func replaceFileExt(path, newExt string) string {
 }
 
 func (s *Server) buildEpisodeNFOBytes(ctx context.Context, filePath string, parsed *domain.ParsedMedia, media *domain.MediaInfo) ([]byte, error) {
+	b, _, err := s.buildEpisodeNFOBytesWithInfo(ctx, filePath, parsed, media)
+	return b, err
+}
+
+func (s *Server) buildEpisodeNFOBytesWithInfo(ctx context.Context, filePath string, parsed *domain.ParsedMedia, media *domain.MediaInfo) ([]byte, *metadata.EpisodeAirInfo, error) {
 	pm := parsed
 	if pm == nil && s.deps.Recognizer != nil {
 		pm, _ = s.deps.Recognizer.Parse(ctx, filepath.Base(filePath), "", extractDirChain(filePath), true)
@@ -1930,7 +1939,53 @@ func (s *Server) buildEpisodeNFOBytes(ctx context.Context, filePath string, pars
 	epPlot := media.Overview
 	epAired := media.ReleaseDate
 	epRating := media.VoteAverage
-	return marshalNFOXML(nfoEpisodeDetails{
+	var epInfo *metadata.EpisodeAirInfo
+	if media != nil && media.TMDBID > 0 && s.deps.Metadata != nil {
+		if res, serr := s.deps.Metadata.Scrape(ctx, metadata.ScrapeQuery{
+			TMDBID:          media.TMDBID,
+			MediaType:       domain.MediaTypeTV,
+			Season:          season,
+			Episode:         episode,
+			IncludeCalendar: true,
+		}); serr == nil && res != nil {
+			for i := range res.Calendar {
+				if res.Calendar[i].Season == season && res.Calendar[i].Episode == episode {
+					cp := res.Calendar[i]
+					epInfo = &cp
+					break
+				}
+			}
+			if epInfo == nil {
+				for _, sc := range res.Seasons {
+					if sc.Season != season {
+						continue
+					}
+					for i := range sc.Episodes {
+						if sc.Episodes[i].Episode == episode {
+							cp := sc.Episodes[i]
+							epInfo = &cp
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if epInfo != nil {
+		if strings.TrimSpace(epInfo.Name) != "" {
+			epTitle = strings.TrimSpace(epInfo.Name)
+		}
+		if strings.TrimSpace(epInfo.Overview) != "" {
+			epPlot = strings.TrimSpace(epInfo.Overview)
+		}
+		if strings.TrimSpace(epInfo.AirDate) != "" {
+			epAired = strings.TrimSpace(epInfo.AirDate)
+		}
+		if epInfo.VoteAverage > 0 {
+			epRating = epInfo.VoteAverage
+		}
+	}
+	xmlBytes, err := marshalNFOXML(nfoEpisodeDetails{
 		Title:     epTitle,
 		ShowTitle: media.Title,
 		Season:    season,
@@ -1943,6 +1998,7 @@ func (s *Server) buildEpisodeNFOBytes(ctx context.Context, filePath string, pars
 		Rating:    epRating,
 		Aired:     epAired,
 	})
+	return xmlBytes, epInfo, err
 }
 
 func (s *Server) writeDirectoryEpisodeNFOs(ctx context.Context, rootDir string, media *domain.MediaInfo, outFiles *[]string) error {
@@ -1954,13 +2010,17 @@ func (s *Server) writeDirectoryEpisodeNFOs(ctx context.Context, rootDir string, 
 		if !videoFileExts[strings.ToLower(filepath.Ext(fullPath))] {
 			return
 		}
-		epXML, err := s.buildEpisodeNFOBytes(ctx, fullPath, nil, media)
+		epXML, epInfo, err := s.buildEpisodeNFOBytesWithInfo(ctx, fullPath, nil, media)
 		if err != nil {
 			return
 		}
 		nfoPath := replaceFileExt(fullPath, ".nfo")
 		if err := atomicWriteFile(nfoPath, epXML, 0o644); err == nil {
 			*outFiles = append(*outFiles, nfoPath)
+		}
+		if epInfo != nil && strings.TrimSpace(epInfo.StillPath) != "" {
+			thumbPath := strings.TrimSuffix(fullPath, filepath.Ext(fullPath)) + "-thumb.jpg"
+			_ = s.downloadPosterImageAtomic(ctx, strings.TrimSpace(epInfo.StillPath), thumbPath)
 		}
 	}
 	for _, e := range entries {
