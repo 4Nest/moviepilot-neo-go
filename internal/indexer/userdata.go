@@ -133,7 +133,7 @@ func (e *UserDataEngine) resolveClient(ctx context.Context, override *http.Clien
 			return e.httpClient
 		}
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return &http.Client{}
 }
 
 // SetLogger 注入站点用户数据刷新结构化日志记录器（由 L3 SiteChain / L4 装配）。
@@ -164,7 +164,7 @@ func (e *UserDataEngine) getLogger() *slog.Logger {
 // NewUserDataEngine 初始化全部 24 套站点用户数据解析器。
 func NewUserDataEngine(cli *http.Client) *UserDataEngine {
 	if cli == nil {
-		cli = &http.Client{Timeout: 15 * time.Second}
+		cli = &http.Client{}
 	}
 	e := &UserDataEngine{
 		httpClient: cli,
@@ -295,8 +295,12 @@ func (e *UserDataEngine) fetchAndParse(ctx context.Context, cli *http.Client, si
 		}
 	}
 
+	reqTimeout := SiteRequestTimeout(site)
+	reqCtx, reqCancel := context.WithTimeout(ctx, reqTimeout)
+	defer reqCancel()
+
 	targetURL, method, headers := buildUserDataRequest(site, schema)
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, nil)
 	if err != nil {
 		logFail(0, "构造请求失败", err)
 		return nil, err
@@ -443,8 +447,10 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 		if candURL == triedURL {
 			continue
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, candURL, nil)
+		subCtx, subCancel := context.WithTimeout(ctx, SiteRequestTimeout(site))
+		req, err := http.NewRequestWithContext(subCtx, http.MethodGet, candURL, nil)
 		if err != nil {
+			subCancel()
 			continue
 		}
 		for k, v := range headers {
@@ -457,11 +463,13 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 		}
 		resp, err := cli.Do(req)
 		if err != nil {
+			subCancel()
 			continue
 		}
 		fbBody, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		finalURL := resp.Request.URL
 		_ = resp.Body.Close()
+		subCancel()
 		if rerr != nil {
 			continue
 		}
@@ -499,7 +507,9 @@ func (e *UserDataEngine) trySPAFallbackUserData(ctx context.Context, cli *http.C
 }
 
 func (e *UserDataEngine) enrichUserDataFromDetailsPage(ctx context.Context, cli *http.Client, detailURL string, headers map[string]string, schema string, site *ResolvedSite, dst *SiteUserData) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, detailURL, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, SiteRequestTimeout(site))
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, detailURL, nil)
 	if err != nil {
 		return
 	}

@@ -237,18 +237,40 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	return sub, nil
 }
 
-func siteRequestTimeout(site *ResolvedSite) time.Duration {
-	if site != nil && site.Runtime.Timeout > 0 {
-		d := time.Duration(site.Runtime.Timeout) * time.Second
-		if d < 2*time.Second {
-			d = 2 * time.Second
+const (
+	// DefaultSiteRequestTimeout 站点未配置自定义超时时的默认单次请求超时兜底。
+	DefaultSiteRequestTimeout = 15 * time.Second
+	// MinSiteRequestTimeout 站点自定义超时的最小下限。
+	MinSiteRequestTimeout = 2 * time.Second
+	// MaxSiteRequestTimeout 站点自定义超时的最大安全上限，防止错误配置导致请求无限挂死。
+	MaxSiteRequestTimeout = 120 * time.Second
+)
+
+// SiteTimeoutDuration 将站点配置的超时秒数规范化为有效请求超时（默认 15s，范围 [2s, 120s]）。
+func SiteTimeoutDuration(timeoutSec int) time.Duration {
+	if timeoutSec > 0 {
+		d := time.Duration(timeoutSec) * time.Second
+		if d < MinSiteRequestTimeout {
+			d = MinSiteRequestTimeout
 		}
-		if d > 120*time.Second {
-			d = 120 * time.Second
+		if d > MaxSiteRequestTimeout {
+			d = MaxSiteRequestTimeout
 		}
 		return d
 	}
-	return 15 * time.Second
+	return DefaultSiteRequestTimeout
+}
+
+// SiteRequestTimeout 返回站点单次 HTTP 请求超时（尊重 site.Runtime.Timeout，默认 15s，范围 [2s, 120s]）。
+func SiteRequestTimeout(site *ResolvedSite) time.Duration {
+	if site == nil {
+		return DefaultSiteRequestTimeout
+	}
+	return SiteTimeoutDuration(site.Runtime.Timeout)
+}
+
+func siteRequestTimeout(site *ResolvedSite) time.Duration {
+	return SiteRequestTimeout(site)
 }
 
 // SearchSite 自动按站点 parser/schema 路由至对应专站 JSON/API、公开 RSS 或通用 HTML CSS 爬虫。

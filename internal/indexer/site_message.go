@@ -135,27 +135,29 @@ func (e *UserDataEngine) FetchUnreadMessages(ctx context.Context, cli *http.Clie
 		return &SiteMessageFetchResult{}, nil
 	}
 	cli = e.resolveClient(ctx, cli, site)
+	reqCtx, cancel := context.WithTimeout(ctx, SiteRequestTimeout(site))
+	defer cancel()
 
 	schema := strings.ToLower(strings.TrimSpace(firstNonEmpty(site.Def.Schema, "NexusPhp")))
 	switch schema {
 	case "mtorrent":
-		return e.fetchMTeamUnreadMessages(ctx, cli, site)
+		return e.fetchMTeamUnreadMessages(reqCtx, cli, site)
 	case "sunnypt":
-		return e.fetchSunnyPTUnreadMessages(ctx, cli, site)
+		return e.fetchSunnyPTUnreadMessages(reqCtx, cli, site)
 	case "gazelle":
-		return e.fetchGazelleUnreadMessages(ctx, cli, site)
+		return e.fetchGazelleUnreadMessages(reqCtx, cli, site)
 	case "unit3d":
-		return e.fetchUnit3DUnreadMessages(ctx, cli, site)
+		return e.fetchUnit3DUnreadMessages(reqCtx, cli, site)
 	case "rousipro", "hdarea", "piggo", "fluxtorrent", "colapt":
-		if res, ok, err := e.tryFetchJSONAPIUnreadMessages(ctx, cli, site); ok {
+		if res, ok, err := e.tryFetchJSONAPIUnreadMessages(reqCtx, cli, site); ok {
 			return res, err
 		}
 		if strings.TrimSpace(site.Runtime.Cookie) == "" {
 			return &SiteMessageFetchResult{}, nil
 		}
-		return e.fetchNexusPHPUnreadMessages(ctx, cli, site)
+		return e.fetchNexusPHPUnreadMessages(reqCtx, cli, site)
 	default:
-		return e.fetchNexusPHPUnreadMessages(ctx, cli, site)
+		return e.fetchNexusPHPUnreadMessages(reqCtx, cli, site)
 	}
 }
 
@@ -168,6 +170,8 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 		return "", nil
 	}
 	cli = e.resolveClient(ctx, cli, site)
+	reqCtx, cancel := context.WithTimeout(ctx, SiteRequestTimeout(site))
+	defer cancel()
 
 	dom := firstNonEmpty(site.Def.Domain, site.Runtime.Domain)
 	base := normalizeSiteBaseURL(firstNonEmpty(site.Runtime.URL, site.Def.URL), dom)
@@ -175,13 +179,13 @@ func (e *UserDataEngine) FetchMessageDetail(ctx context.Context, cli *http.Clien
 
 	if schema == "gazelle" && strings.TrimSpace(msg.ID) != "" && base != "" {
 		convURL := base + "/ajax.php?action=inbox&type=viewconv&id=" + url.QueryEscape(strings.TrimSpace(msg.ID))
-		return e.fetchGazelleConvDetail(ctx, cli, site, convURL)
+		return e.fetchGazelleConvDetail(reqCtx, cli, site, convURL)
 	}
 
 	if !isSameSiteMessageURL(base, dom, msg.URL) {
 		return "", fmt.Errorf("站内信详情链接与站点域名不匹配，已拒绝访问")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, msg.URL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, msg.URL, nil)
 	if err != nil {
 		return "", err
 	}
