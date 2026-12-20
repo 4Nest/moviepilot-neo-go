@@ -41,6 +41,8 @@ type issue165MockCloudState struct {
 	u139MoveCalls   [][]string
 	u139TrashCalls  [][]string
 	u139RenameCalls [][2]string
+
+	u115FailListCID string
 }
 
 func newIssue165Env(t *testing.T, apiToken string) (*Server, *db.DB, *httptest.Server, *issue165MockCloudState, string, string, func()) {
@@ -122,6 +124,11 @@ func newIssue165Env(t *testing.T, apiToken string) (*Server, *db.DB, *httptest.S
 		switch r.URL.Path {
 		case "/open/ufile/files":
 			cid := r.URL.Query().Get("cid")
+			if st.u115FailListCID != "" && cid == st.u115FailListCID {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"state": false, "code": 500, "message": "upstream list error"})
+				return
+			}
 			rows := st.u115Children[cid]
 			if rows == nil {
 				rows = []map[string]any{}
@@ -740,4 +747,104 @@ func TestIssue165_CloudFileCacheInvalidationSubtreeOnDeleteRenameMove(t *testing
 	if rec, _ := database.GetCloudFileCacheByID(ctx, "u115", "202"); rec != nil {
 		t.Fatalf("移动文件后 202 缓存仍残留: %+v", rec)
 	}
+}
+
+func TestIssue165_SecurityBypassRegression_SpoofedTypeAndPathAndFailClosed(t *testing.T) {
+	const apiToken = "test-api-token-bypass"
+	_, _, ts, st, _, adminJWT, cleanup := newIssue165Env(t, apiToken)
+	defer cleanup()
+
+	// 用例 A：API_TOKEN 删除 u115 非空目录 204 与 u139 非空目录 d139-full 时故意伪造 "type": "file"，
+	// 无论是否同时携带 path 或只传 fileid，都必须返回 403 且零上游删除调用
+	spoofTypeCases := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			"u115_nonempty_with_path_spoof_file",
+			map[string]any{"storage": "u115", "fileid": "204", "path": "/Inbox/NonEmptyDir", "type": "file"},
+		},
+		{
+			"u115_nonempty_fid_only_spoof_file",
+			map[string]any{"storage": "u115", "fileid": "204", "type": "file"},
+		},
+		{
+			"u139_nonempty_with_path_spoof_file",
+			map[string]any{"storage": "u139", "fileid": "d139-full", "path": "/Inbox/Full139", "type": "file"},
+		},
+		{
+			"u139_nonempty_fid_only_spoof_file",
+			map[string]any{"storage": "u139", "fileid": "d139-full", "type": "file"},
+		},
+		{
+			"u139_nonempty_fake_file_path_spoof_file",
+			map[string]any{"storage": "u139", "fileid": "d139-full", "path": "/Inbox/a.mkv", "type": "file"},
+		},
+	}
+	for _, tc := range spoofTypeCases {
+		code, body := doIssue165Req(t, ts.URL, "/api/v1/storage/delete", tc.body, "header_apikey", apiToken)
+		if code != http.StatusForbidden {
+			t.Fatalf("用例 A [%s] 伪造 type=file 删非空目录必须返回 403，实际=%d body=%s", tc.name, code, string(body))
+		}
+	}
+
+	// 用例 B：u139 未知类型且探测失败时，API_TOKEN 即使伪造 type="file" 删除必须 Fail-Closed 返回 403
+	code, body := doIssue165Req(t, ts.URL, "/api/v1/storage/delete", map[string]any{
+		"storage": "u139",
+		"fileid":  "f139-unknown-node",
+		"type":    "file",
+	}, "header_apikey", apiToken)
+	if code != http.StatusForbidden {
+		t.Fatalf("用例 B u139 未知类型删除必须 Fail-Closed 返回 403，实际=%d body=%s", code, string(body))
+	}
+
+	// 用例 C：携带受保护目录 fileid（u115 "100"/"101" 与 u139 "d139-media"）但伪造无害 path: "/Inbox/fake.mkv"
+	// 执行 delete / rename / move，全部必须返回 403 且零上游写调用
+	spoofPathCases := []struct {
+		name string
+		ep   string
+		body map[string]any
+	}{
+		{"u115_100_delete_fake_path", "/api/v1/storage/delete", map[string]any{"storage": "u115", "fileid": "100", "path": "/Inbox/fake.mkv", "type": "file"}},
+		{"u115_100_rename_fake_path", "/api/v1/storage/rename", map[string]any{"storage": "u115", "fileid": "100", "path": "/Inbox/fake.mkv", "new_name": "Pwned"}},
+		{"u115_100_move_fake_path", "/api/v1/storage/move", map[string]any{"storage": "u115", "fileid": "100", "path": "/Inbox/fake.mkv", "target_path": "/Archive", "target_fileid": "300"}},
+		{"u115_101_delete_fake_path", "/api/v1/storage/delete", map[string]any{"storage": "u115", "fileid": "101", "path": "/Inbox/fake.mkv", "type": "file"}},
+		{"u115_101_rename_fake_path", "/api/v1/storage/rename", map[string]any{"storage": "u115", "fileid": "101", "path": "/Inbox/fake.mkv", "new_name": "PwnedMovies"}},
+		{"u115_101_move_fake_path", "/api/v1/storage/move", map[string]any{"storage": "u115", "fileid": "101", "path": "/Inbox/fake.mkv", "target_path": "/Archive", "target_fileid": "300"}},
+		{"u139_media_delete_fake_path", "/api/v1/storage/delete", map[string]any{"storage": "u139", "fileid": "d139-media", "path": "/Inbox/fake.mkv", "type": "file"}},
+		{"u139_media_rename_fake_path", "/api/v1/storage/rename", map[string]any{"storage": "u139", "fileid": "d139-media", "path": "/Inbox/fake.mkv", "new_name": "Pwned139"}},
+		{"u139_media_move_fake_path", "/api/v1/storage/move", map[string]any{"storage": "u139", "fileid": "d139-media", "path": "/Inbox/fake.mkv", "target_path": "/Dest", "target_fileid": "d139-dest"}},
+	}
+	for _, tc := range spoofPathCases {
+		code, body := doIssue165Req(t, ts.URL, tc.ep, tc.body, "jwt", adminJWT)
+		if code != http.StatusForbidden {
+			t.Fatalf("用例 C [%s] 伪造无害 path 搭配受保护 fileid 必须返回 403，实际=%d body=%s", tc.name, code, string(body))
+		}
+	}
+
+	// 用例 D：rename 父目录列举上游异常时 Fail-Closed 返回 502，不得静默放行覆盖
+	st.mu.Lock()
+	st.u115FailListCID = "200"
+	st.mu.Unlock()
+	code, body = doIssue165Req(t, ts.URL, "/api/v1/storage/rename", map[string]any{
+		"storage":  "u115",
+		"fileid":   "202",
+		"path":     "/Inbox/beta.mkv",
+		"new_name": "gamma.mkv",
+	}, "jwt", adminJWT)
+	st.mu.Lock()
+	st.u115FailListCID = ""
+	if code != http.StatusBadGateway {
+		st.mu.Unlock()
+		t.Fatalf("用例 D rename 父目录列举失败应 Fail-Closed 返回 502，实际=%d body=%s", code, string(body))
+	}
+	// 全程零上游写调用（delete / trash / rename / move 均必须为 0）
+	if len(st.u115DeleteCalls) != 0 || len(st.u115RenameCalls) != 0 || len(st.u115MoveCalls) != 0 ||
+		len(st.u139TrashCalls) != 0 || len(st.u139RenameCalls) != 0 || len(st.u139MoveCalls) != 0 {
+		st.mu.Unlock()
+		t.Fatalf("所有拦截与 Fail-Closed 用例均必须零上游写调用: u115(del=%d ren=%d mov=%d) u139(trash=%d ren=%d mov=%d)",
+			len(st.u115DeleteCalls), len(st.u115RenameCalls), len(st.u115MoveCalls),
+			len(st.u139TrashCalls), len(st.u139RenameCalls), len(st.u139MoveCalls))
+	}
+	st.mu.Unlock()
 }

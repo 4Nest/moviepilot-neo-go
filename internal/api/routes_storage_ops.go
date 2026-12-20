@@ -96,13 +96,17 @@ type storageOpAuditEntry struct {
 }
 
 type resolvedCloudItem struct {
-	FileID    string
-	Path      string
-	Name      string
-	ParentID  string
-	ParentDir string
-	IsDir     bool
-	DirKnown  bool
+	FileID            string
+	Path              string
+	AuthoritativePath string
+	Name              string
+	ParentID          string
+	ParentDir         string
+	IsDir             bool
+	DirKnown          bool
+	ServerIsDir       bool
+	ServerDirKnown    bool
+	PathIDConflict    bool
 }
 
 func writeStorageOpError(w http.ResponseWriter, status int, detail string) {
@@ -372,178 +376,378 @@ func (s *Server) invalidateCloudCacheForNode(ctx context.Context, storage, fileI
 	}
 }
 
+// collectProtectedCloudRootIDs 将受保护云盘目录及其全部祖先目录解析为真实 fileid 映射（fileid -> 保护路径），
+// 防止客户端传入无害假 path 搭配受保护目录真实 fileid 绕过路径校验。
+func (s *Server) collectProtectedCloudRootIDs(ctx context.Context, storage string, protectedRoots []string) map[string]string {
+	out := make(map[string]string)
+	if len(protectedRoots) == 0 || (storage != "u115" && storage != "u139") {
+		return out
+	}
+	seenPaths := make(map[string]struct{})
+	var candidates []string
+	for _, root := range protectedRoots {
+		clean := cleanCloudDisplayPath(root)
+		if clean == "/" {
+			continue
+		}
+		segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+		acc := ""
+		for _, seg := range segs {
+			if seg == "" {
+				continue
+			}
+			acc += "/" + seg
+			if _, ok := seenPaths[acc]; !ok {
+				seenPaths[acc] = struct{}{}
+				candidates = append(candidates, acc)
+			}
+		}
+	}
+
+	for _, p := range candidates {
+		var fid string
+		if s.deps.DB != nil {
+			for _, cand := range []string{p, p + "/"} {
+				if cached, err := s.deps.DB.GetCloudFileCacheByPath(ctx, storage, cand); err == nil && cached != nil && strings.TrimSpace(cached.RemoteFileID) != "" {
+					fid = strings.TrimSpace(cached.RemoteFileID)
+					break
+				}
+			}
+		}
+		if fid == "" && storage == "u115" && s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
+			gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			item, gerr := s.deps.Cloud115.GetItem(gCtx, p)
+			cancel()
+			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+				fid = strings.TrimSpace(item.FileID)
+			}
+		}
+		if fid == "" && storage == "u139" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+			gCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, p)
+			cancel()
+			if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+				fid = strings.TrimSpace(item.FileID)
+			}
+		}
+		if fid != "" && !s.isCloudRootID(storage, fid) {
+			if _, exists := out[fid]; !exists {
+				out[fid] = p
+			}
+		}
+	}
+	return out
+}
+
+// checkCloudProtectedTarget 对客户端声明路径、服务端权威路径、受保护目录真实 fileid 及路径/ID 一致性执行多重校验。
+func (s *Server) checkCloudProtectedTarget(
+	storage, actionLabel, rawPath, rawFID string,
+	meta resolvedCloudItem,
+	protectedRoots []string,
+	protectedIDs map[string]string,
+) (reason string, auditReason string, blocked bool) {
+	if s.isCloudRootID(storage, meta.FileID) || (rawFID != "" && s.isCloudRootID(storage, rawFID)) {
+		return fmt.Sprintf("禁止%s云盘根目录", actionLabel), "protected_cloud_root", true
+	}
+	if rawPath != "" {
+		cleanRaw := cleanCloudDisplayPath(rawPath)
+		if cleanRaw == "/" {
+			return fmt.Sprintf("禁止%s云盘根目录", actionLabel), "protected_cloud_root", true
+		}
+		if blockedRoot, hit := matchProtectedCloudRoot(cleanRaw, protectedRoots); hit {
+			return fmt.Sprintf("禁止%s受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", actionLabel, blockedRoot), "protected_configured_root", true
+		}
+	}
+	if meta.AuthoritativePath != "" {
+		if meta.AuthoritativePath == "/" {
+			return fmt.Sprintf("禁止%s云盘根目录", actionLabel), "protected_cloud_root", true
+		}
+		if blockedRoot, hit := matchProtectedCloudRoot(meta.AuthoritativePath, protectedRoots); hit {
+			return fmt.Sprintf("禁止%s受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", actionLabel, blockedRoot), "protected_configured_root", true
+		}
+	}
+	if meta.Path != "" && meta.Path != meta.AuthoritativePath {
+		if meta.Path == "/" {
+			return fmt.Sprintf("禁止%s云盘根目录", actionLabel), "protected_cloud_root", true
+		}
+		if blockedRoot, hit := matchProtectedCloudRoot(meta.Path, protectedRoots); hit {
+			return fmt.Sprintf("禁止%s受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", actionLabel, blockedRoot), "protected_configured_root", true
+		}
+	}
+	for _, checkID := range []string{meta.FileID, rawFID} {
+		if checkID == "" {
+			continue
+		}
+		if blockedPath, hit := protectedIDs[checkID]; hit {
+			return fmt.Sprintf("禁止%s受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", actionLabel, blockedPath), "protected_configured_root", true
+		}
+	}
+	if meta.PathIDConflict {
+		return "请求中的路径与 fileid 不匹配，出于安全限制拒绝操作", "path_fileid_mismatch", true
+	}
+	return "", "", false
+}
+
 func (s *Server) resolveCloudItemForOp(ctx context.Context, storage, rawFID, rawPath, rawType, rawName string) resolvedCloudItem {
-	res := resolvedCloudItem{
-		FileID: strings.TrimSpace(rawFID),
-		Name:   strings.TrimSpace(rawName),
-	}
-	typeLow := strings.ToLower(strings.TrimSpace(rawType))
-	if typeLow == "dir" || typeLow == "directory" || typeLow == "folder" {
-		res.IsDir = true
-		res.DirKnown = true
-	} else if typeLow == "file" {
-		res.IsDir = false
-		res.DirKnown = true
-	}
+	clientFID := strings.TrimSpace(rawFID)
+	clientPath := ""
 	if strings.TrimSpace(rawPath) != "" {
-		res.Path = cleanCloudDisplayPath(rawPath)
+		clientPath = cleanCloudDisplayPath(rawPath)
+	}
+	clientTypeLow := strings.ToLower(strings.TrimSpace(rawType))
+	clientIsDir := false
+	clientDirKnown := false
+	if clientTypeLow == "dir" || clientTypeLow == "directory" || clientTypeLow == "folder" {
+		clientIsDir = true
+		clientDirKnown = true
+	} else if clientTypeLow == "file" {
+		clientIsDir = false
+		clientDirKnown = true
+	}
+
+	res := resolvedCloudItem{
+		FileID: clientFID,
+		Name:   strings.TrimSpace(rawName),
 	}
 
 	if storage == "u115" {
-		// 先查本地缓存（仅当提供 fileid 或非根 path 时）
-		if s.deps.DB != nil {
-			if res.FileID != "" && !s.isCloudRootID("u115", res.FileID) {
-				if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, "u115", res.FileID); err == nil && cached != nil {
+		if clientFID != "" && !s.isCloudRootID("u115", clientFID) {
+			// 1. 先查本地服务端缓存（按 fileid）
+			if s.deps.DB != nil {
+				if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, "u115", clientFID); err == nil && cached != nil {
 					if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
-						res.Path = cp
+						res.AuthoritativePath = cp
 					}
 					if strings.TrimSpace(cached.ParentCID) != "" {
 						res.ParentID = strings.TrimSpace(cached.ParentCID)
 					}
-					res.IsDir = cached.IsDir
-					res.DirKnown = true
+					res.ServerIsDir = cached.IsDir
+					res.ServerDirKnown = true
 				}
 			}
-			if (res.FileID == "" || res.ParentID == "" || !res.DirKnown) && res.Path != "" && res.Path != "/" {
-				if cached := s.lookupCloud115CachedNode(ctx, res.Path); cached != nil {
-					if res.FileID == "" {
-						res.FileID = strings.TrimSpace(cached.RemoteFileID)
+			if s.deps.Cloud115 != nil && s.deps.Cloud115.TreeStore() != nil && (res.AuthoritativePath == "" || !res.ServerDirKnown) {
+				if node, err := s.deps.Cloud115.TreeStore().GetByFileID(ctx, "u115", clientFID); err == nil && node != nil {
+					if res.AuthoritativePath == "" {
+						if cp := cleanCloudDisplayPath(node.CloudPath); cp != "/" {
+							res.AuthoritativePath = cp
+						}
 					}
-					if res.ParentID == "" {
-						res.ParentID = strings.TrimSpace(cached.ParentCID)
+					if res.ParentID == "" && strings.TrimSpace(node.ParentCID) != "" {
+						res.ParentID = strings.TrimSpace(node.ParentCID)
 					}
-					if !res.DirKnown {
-						res.IsDir = cached.IsDir
-						res.DirKnown = true
+					if !res.ServerDirKnown {
+						res.ServerIsDir = node.IsDir
+						res.ServerDirKnown = true
 					}
 				}
 			}
-		}
-		if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() && res.FileID != "" && !s.isCloudRootID("u115", res.FileID) &&
-			(res.Path == "" || res.Path == "/" || res.ParentID == "" || !res.DirKnown || res.Name == "") {
-			infoCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			info, ierr := s.deps.Cloud115.GetInfoByID(infoCtx, domain.QoSP0Realtime, res.FileID)
-			cancel()
-			if ierr == nil && info != nil {
-				var segs []string
-				var lastAncID string
-				for _, anc := range info.Paths {
-					if anc.Name != "" && anc.FileID.String() != "0" {
-						segs = append(segs, anc.Name)
+			// 2. 只要有 OpenAPI 通道，始终按 fileid 实时查 GetInfoByID 获取权威路径与权威类型，禁止因客户端伪造 path/type 跳过
+			if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() {
+				infoCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				info, ierr := s.deps.Cloud115.GetInfoByID(infoCtx, domain.QoSP0Realtime, clientFID)
+				cancel()
+				if ierr == nil && info != nil {
+					var segs []string
+					var lastAncID string
+					for _, anc := range info.Paths {
+						if anc.Name != "" && anc.FileID.String() != "0" {
+							segs = append(segs, anc.Name)
+						}
+						if aid := strings.TrimSpace(anc.FileID.String()); aid != "" {
+							lastAncID = aid
+						}
 					}
-					if aid := strings.TrimSpace(anc.FileID.String()); aid != "" {
-						lastAncID = aid
+					if fn := strings.TrimSpace(info.FileName); fn != "" {
+						segs = append(segs, fn)
+						res.Name = fn
 					}
-				}
-				if fn := strings.TrimSpace(info.FileName); fn != "" {
-					segs = append(segs, fn)
-					res.Name = fn
-				}
-				if len(segs) > 0 {
-					res.Path = cleanCloudDisplayPath("/" + strings.Join(segs, "/"))
-				}
-				if lastAncID != "" {
-					res.ParentID = lastAncID
-				}
-				if cat := strings.TrimSpace(info.FileCategory.String()); cat != "" {
-					res.IsDir = cat == "0"
-					res.DirKnown = true
+					if len(segs) > 0 {
+						res.AuthoritativePath = cleanCloudDisplayPath("/" + strings.Join(segs, "/"))
+					}
+					if lastAncID != "" {
+						res.ParentID = lastAncID
+					}
+					if cat := strings.TrimSpace(info.FileCategory.String()); cat != "" {
+						res.ServerIsDir = cat == "0"
+						res.ServerDirKnown = true
+					}
 				}
 			}
-		}
-		if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) &&
-			res.Path != "" && res.Path != "/" && (res.FileID == "" || !res.DirKnown) {
-			gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			item, gerr := s.deps.Cloud115.GetItem(gCtx, res.Path)
-			cancel()
-			if gerr == nil && item != nil {
-				if res.FileID == "" {
+			// 3. 若客户端同时传了 path，但服务端权威路径仍未获取，校验 clientPath 对应的 fileid 是否一致
+			if clientPath != "" && clientPath != "/" && res.AuthoritativePath == "" {
+				if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
+					gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					item, gerr := s.deps.Cloud115.GetItem(gCtx, clientPath)
+					cancel()
+					if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+						if strings.TrimSpace(item.FileID) == clientFID {
+							res.AuthoritativePath = cleanCloudDisplayPath(item.Path)
+							if res.Name == "" {
+								res.Name = strings.TrimSpace(item.Name)
+							}
+							if res.ParentID == "" && strings.TrimSpace(item.ParentCID) != "" {
+								res.ParentID = strings.TrimSpace(item.ParentCID)
+							}
+							res.ServerIsDir = item.IsDir
+							res.ServerDirKnown = true
+						} else {
+							res.PathIDConflict = true
+						}
+					}
+				} else if cached := s.lookupCloud115CachedNode(ctx, clientPath); cached != nil && strings.TrimSpace(cached.RemoteFileID) != "" {
+					if strings.TrimSpace(cached.RemoteFileID) == clientFID {
+						res.AuthoritativePath = cleanCloudDisplayPath(cached.CloudPath)
+						if res.ParentID == "" {
+							res.ParentID = strings.TrimSpace(cached.ParentCID)
+						}
+						res.ServerIsDir = cached.IsDir
+						res.ServerDirKnown = true
+					} else {
+						res.PathIDConflict = true
+					}
+				}
+			}
+		} else if clientFID == "" && clientPath != "" && clientPath != "/" {
+			// 未提供 fileid，按路径查缓存与实时接口
+			if cached := s.lookupCloud115CachedNode(ctx, clientPath); cached != nil {
+				res.FileID = strings.TrimSpace(cached.RemoteFileID)
+				if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
+					res.AuthoritativePath = cp
+				}
+				res.ParentID = strings.TrimSpace(cached.ParentCID)
+				res.ServerIsDir = cached.IsDir
+				res.ServerDirKnown = true
+			}
+			if s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel()) {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.Cloud115.GetItem(gCtx, clientPath)
+				cancel()
+				if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
 					res.FileID = strings.TrimSpace(item.FileID)
+					if cp := cleanCloudDisplayPath(item.Path); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(item.Name) != "" {
+						res.Name = strings.TrimSpace(item.Name)
+					}
+					if strings.TrimSpace(item.ParentCID) != "" {
+						res.ParentID = strings.TrimSpace(item.ParentCID)
+					}
+					res.ServerIsDir = item.IsDir
+					res.ServerDirKnown = true
 				}
-				if res.Name == "" {
-					res.Name = strings.TrimSpace(item.Name)
-				}
-				if res.ParentID == "" && strings.TrimSpace(item.ParentCID) != "" {
-					res.ParentID = strings.TrimSpace(item.ParentCID)
-				}
-				res.IsDir = item.IsDir
-				res.DirKnown = true
 			}
 		}
 	} else if storage == "u139" {
-		if res.Path != "" && res.Path != "/" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
-			gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, res.Path)
-			cancel()
-			if gerr == nil && item != nil {
-				if res.FileID == "" {
-					res.FileID = strings.TrimSpace(item.FileID)
+		if clientFID != "" && !s.isCloudRootID("u139", clientFID) {
+			// 1. 始终按 clientFID 查本地缓存与内存缓存获取服务端权威路径与类型（严禁因 clientPath 非空跳过）
+			if s.deps.DB != nil {
+				if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, "u139", clientFID); err == nil && cached != nil {
+					if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(cached.ParentCID) != "" {
+						res.ParentID = strings.TrimSpace(cached.ParentCID)
+					}
+					res.ServerIsDir = cached.IsDir
+					res.ServerDirKnown = true
 				}
-				if res.FileID == strings.TrimSpace(item.FileID) {
-					res.IsDir = item.IsDir
-					res.DirKnown = true
+			}
+			if s.deps.Cloud139 != nil {
+				if cached, ok := s.deps.Cloud139.LookupCachedItemByID(clientFID); ok && cached != nil {
+					if cp := cleanCloudDisplayPath(cached.Path); cp != "/" {
+						res.AuthoritativePath = cp
+					}
+					if strings.TrimSpace(cached.Name) != "" {
+						res.Name = strings.TrimSpace(cached.Name)
+					}
+					if strings.TrimSpace(cached.ParentID) != "" {
+						res.ParentID = strings.TrimSpace(cached.ParentID)
+					}
+					res.ServerIsDir = cached.IsDir
+					res.ServerDirKnown = true
+				}
+			}
+			// 2. 若客户端同时提供了 path，通过 GetItemStrict 交叉核验：仅当返回 FileID == clientFID 才采信；冲突则置 PathIDConflict
+			if clientPath != "" && clientPath != "/" && s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, clientPath)
+				cancel()
+				if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+					if strings.TrimSpace(item.FileID) == clientFID {
+						if cp := cleanCloudDisplayPath(item.Path); cp != "/" {
+							res.AuthoritativePath = cp
+						}
+						if strings.TrimSpace(item.Name) != "" {
+							res.Name = strings.TrimSpace(item.Name)
+						}
+						if strings.TrimSpace(item.ParentID) != "" {
+							res.ParentID = strings.TrimSpace(item.ParentID)
+						}
+						res.ServerIsDir = item.IsDir
+						res.ServerDirKnown = true
+					} else {
+						res.PathIDConflict = true
+					}
+				}
+			}
+			// 3. 若服务端仍未知节点类型，调用 ProbeIsDirByID 实探
+			if !res.ServerDirKnown && s.deps.Cloud139 != nil {
+				if probed, known := s.deps.Cloud139.ProbeIsDirByID(ctx, clientFID); known {
+					res.ServerIsDir = probed
+					res.ServerDirKnown = true
+				}
+			}
+		} else if clientFID == "" && clientPath != "" && clientPath != "/" {
+			if s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth() {
+				gCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gerr := s.deps.Cloud139.GetItemStrict(gCtx, clientPath)
+				cancel()
+				if gerr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+					res.FileID = strings.TrimSpace(item.FileID)
+					if cp := cleanCloudDisplayPath(item.Path); cp != "/" {
+						res.AuthoritativePath = cp
+					}
 					if strings.TrimSpace(item.Name) != "" {
 						res.Name = strings.TrimSpace(item.Name)
 					}
 					if strings.TrimSpace(item.ParentID) != "" {
 						res.ParentID = strings.TrimSpace(item.ParentID)
 					}
+					res.ServerIsDir = item.IsDir
+					res.ServerDirKnown = true
+				}
+			}
+			if res.FileID == "" && s.deps.DB != nil {
+				for _, cand := range []string{clientPath, clientPath + "/"} {
+					if cached, err := s.deps.DB.GetCloudFileCacheByPath(ctx, "u139", cand); err == nil && cached != nil && cached.RemoteFileID != "" {
+						res.FileID = strings.TrimSpace(cached.RemoteFileID)
+						if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
+							res.AuthoritativePath = cp
+						}
+						res.ParentID = strings.TrimSpace(cached.ParentCID)
+						res.ServerIsDir = cached.IsDir
+						res.ServerDirKnown = true
+						break
+					}
 				}
 			}
 		}
-		if res.FileID != "" && !s.isCloudRootID("u139", res.FileID) {
-			if s.deps.DB != nil {
-				if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, "u139", res.FileID); err == nil && cached != nil {
-					if cp := cleanCloudDisplayPath(cached.CloudPath); cp != "/" {
-						res.Path = cp
-					}
-					if strings.TrimSpace(cached.ParentCID) != "" && res.ParentID == "" {
-						res.ParentID = strings.TrimSpace(cached.ParentCID)
-					}
-					if !res.DirKnown {
-						res.IsDir = cached.IsDir
-						res.DirKnown = true
-					}
-				}
-			}
-			if s.deps.Cloud139 != nil {
-				if cached, ok := s.deps.Cloud139.LookupCachedItemByID(res.FileID); ok && cached != nil {
-					if cp := cleanCloudDisplayPath(cached.Path); cp != "/" && (res.Path == "" || res.Path == "/") {
-						res.Path = cp
-					}
-					if strings.TrimSpace(cached.Name) != "" && res.Name == "" {
-						res.Name = strings.TrimSpace(cached.Name)
-					}
-					if strings.TrimSpace(cached.ParentID) != "" && res.ParentID == "" {
-						res.ParentID = strings.TrimSpace(cached.ParentID)
-					}
-					if !res.DirKnown {
-						res.IsDir = cached.IsDir
-						res.DirKnown = true
-					}
-				}
-				if !res.DirKnown {
-					if probed, known := s.deps.Cloud139.ProbeIsDirByID(ctx, res.FileID); known {
-						res.IsDir = probed
-						res.DirKnown = true
-					}
-				}
-			}
-		} else if res.FileID == "" && res.Path != "" && res.Path != "/" && s.deps.DB != nil {
-			for _, cand := range []string{res.Path, res.Path + "/"} {
-				if cached, err := s.deps.DB.GetCloudFileCacheByPath(ctx, "u139", cand); err == nil && cached != nil && cached.RemoteFileID != "" {
-					res.FileID = strings.TrimSpace(cached.RemoteFileID)
-					if res.ParentID == "" {
-						res.ParentID = strings.TrimSpace(cached.ParentCID)
-					}
-					if !res.DirKnown {
-						res.IsDir = cached.IsDir
-						res.DirKnown = true
-					}
-					break
-				}
-			}
-		}
+	}
+
+	// 汇总有效路径：服务端权威路径优先，仅无权威路径时回退客户端声明路径
+	if res.AuthoritativePath != "" {
+		res.Path = res.AuthoritativePath
+	} else {
+		res.Path = clientPath
+	}
+	// 汇总类型：服务端权威类型优先；客户端声明仅用于非 enforceEmptyDir 的兼容回退
+	if res.ServerDirKnown {
+		res.IsDir = res.ServerIsDir
+		res.DirKnown = true
+	} else if clientDirKnown {
+		res.IsDir = clientIsDir
+		res.DirKnown = true
 	}
 
 	if res.Path != "" && res.Path != "/" {
@@ -1150,6 +1354,7 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
+	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 
 	type cloudMovePlan struct {
 		meta    resolvedCloudItem
@@ -1178,45 +1383,24 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 			writeStorageOpError(w, http.StatusForbidden, "禁止移动云盘根目录")
 			return
 		}
-		if rawPath != "" {
-			if blockedRoot, blocked := matchProtectedCloudRoot(cleanCloudDisplayPath(rawPath), protectedRoots); blocked {
-				s.logStorageOpAudit(r, storageOpAuditEntry{
-					Action:     "move",
-					Storage:    storage,
-					Total:      len(rawItems),
-					Failed:     len(rawItems),
-					TargetPath: destPath,
-					Warn:       true,
-					Reason:     "protected_configured_root",
-				})
-				writeStorageOpError(w, http.StatusForbidden, fmt.Sprintf("禁止移动受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot))
-				return
-			}
-		}
 
 		meta := s.resolveCloudItemForOp(ctx, storage, rawFID, rawPath, it.Type, it.Name)
-		if meta.FileID == "" || s.isCloudRootID(storage, meta.FileID) {
+		if meta.FileID == "" {
 			writeStorageOpError(w, http.StatusBadRequest, fmt.Sprintf("缺少有效的云端文件 ID，请刷新目录后重试: %s", firstNonEmptyString(it.Name, it.Path)))
 			return
 		}
-		if meta.Path != "" {
-			if meta.Path == "/" {
-				writeStorageOpError(w, http.StatusForbidden, "禁止移动云盘根目录")
-				return
-			}
-			if blockedRoot, blocked := matchProtectedCloudRoot(meta.Path, protectedRoots); blocked {
-				s.logStorageOpAudit(r, storageOpAuditEntry{
-					Action:     "move",
-					Storage:    storage,
-					Total:      len(rawItems),
-					Failed:     len(rawItems),
-					TargetPath: destPath,
-					Warn:       true,
-					Reason:     "protected_configured_root",
-				})
-				writeStorageOpError(w, http.StatusForbidden, fmt.Sprintf("禁止移动受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot))
-				return
-			}
+		if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "移动", rawPath, rawFID, meta, protectedRoots, protectedIDs); blocked {
+			s.logStorageOpAudit(r, storageOpAuditEntry{
+				Action:     "move",
+				Storage:    storage,
+				Total:      len(rawItems),
+				Failed:     len(rawItems),
+				TargetPath: destPath,
+				Warn:       true,
+				Reason:     auditReason,
+			})
+			writeStorageOpError(w, http.StatusForbidden, reason)
+			return
 		}
 		if _, dup := seenIDs[meta.FileID]; dup {
 			continue
@@ -1686,6 +1870,7 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 	}
 
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
+	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 	results := make([]storageOpItemResult, len(rawItems))
 
 	type cloudDeleteEntry struct {
@@ -1743,22 +1928,16 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			}
 			continue
 		}
-		if rawPath != "" {
-			if blockedRoot, blocked := matchProtectedCloudRoot(cleanCloudDisplayPath(rawPath), protectedRoots); blocked {
-				if failItem(http.StatusForbidden, fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot), true) {
-					return
-				}
-				continue
-			}
-		}
 
 		meta := s.resolveCloudItemForOp(ctx, storage, rawFID, rawPath, it.Type, it.Name)
-		if meta.FileID == "" || s.isCloudRootID(storage, meta.FileID) {
-			if meta.FileID != "" && s.isCloudRootID(storage, meta.FileID) {
-				if failItem(http.StatusForbidden, "禁止删除云盘根目录", true) {
-					return
+		if meta.FileID == "" {
+			if rawPath != "" {
+				if blockedRoot, blocked := matchProtectedCloudRoot(cleanCloudDisplayPath(rawPath), protectedRoots); blocked {
+					if failItem(http.StatusForbidden, fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot), true) {
+						return
+					}
+					continue
 				}
-				continue
 			}
 			missingMsg := "缺少云端文件 ID，请刷新目录后重试"
 			if storage == "u139" {
@@ -1769,35 +1948,23 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			}
 			continue
 		}
-		if meta.Path != "" {
-			if meta.Path == "/" {
-				if failItem(http.StatusForbidden, "禁止删除云盘根目录", true) {
-					return
-				}
-				continue
+		if reason, _, blocked := s.checkCloudProtectedTarget(storage, "删除", rawPath, rawFID, meta, protectedRoots, protectedIDs); blocked {
+			if failItem(http.StatusForbidden, reason, true) {
+				return
 			}
-			if blockedRoot, blocked := matchProtectedCloudRoot(meta.Path, protectedRoots); blocked {
-				if failItem(http.StatusForbidden, fmt.Sprintf("禁止删除受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot), true) {
-					return
-				}
-				continue
-			}
+			continue
 		}
 
-		// API_TOKEN 或显式 only_empty_dir=true 时，严格禁止删除非空目录
+		// API_TOKEN 或显式 only_empty_dir=true 时，严格 Fail-Closed：绝不采信客户端传入的 type:"file"
 		if enforceEmptyDir {
-			if !meta.DirKnown {
-				// 无法确认节点类型时，若为目录可能绕过空目录校验，尝试按目录探测（或者仅在能确定不是目录时放行）
-				if storage == "u115" && s.deps.Cloud115.HasOpenAPIChannel() {
-					// 已在 resolveCloudItemForOp 查过 GetInfoByID 仍未知时拒绝
-					if failItem(http.StatusForbidden, "无法确认目标是否为目录，当前安全策略仅允许删除文件或空目录", true) {
-						return
-					}
-					continue
+			if !meta.ServerDirKnown {
+				if failItem(http.StatusForbidden, "无法从服务端确认目标是否为目录，当前安全策略仅允许删除文件或空目录", true) {
+					return
 				}
+				continue
 			}
-			if meta.IsDir {
-				if verr := s.verifyCloudDirIsEmpty(ctx, storage, meta.FileID, meta.Path); verr != nil {
+			if meta.ServerIsDir {
+				if verr := s.verifyCloudDirIsEmpty(ctx, storage, meta.FileID, firstNonEmptyString(meta.AuthoritativePath, meta.Path)); verr != nil {
 					if failItem(http.StatusForbidden, verr.Error(), true) {
 						return
 					}
@@ -2010,24 +2177,25 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 	}
 
 	protectedRoots := s.collectProtectedStorageRoots(ctx, storage)
-	if trimmedPath != "" {
-		if blockedRoot, blocked := matchProtectedCloudRoot(cleanCloudDisplayPath(trimmedPath), protectedRoots); blocked {
-			s.logStorageOpAudit(r, storageOpAuditEntry{
-				Action:     "rename",
-				Storage:    storage,
-				Total:      1,
-				Failed:     1,
-				TargetPath: cleanCloudDisplayPath(trimmedPath),
-				Warn:       true,
-				Reason:     "protected_configured_root",
-			})
-			writeStorageOpError(w, http.StatusForbidden, fmt.Sprintf("禁止重命名受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot))
-			return
-		}
-	}
+	protectedIDs := s.collectProtectedCloudRootIDs(ctx, storage, protectedRoots)
 
 	meta := s.resolveCloudItemForOp(ctx, storage, trimmedFID, trimmedPath, rawType, "")
 	if meta.FileID == "" {
+		if trimmedPath != "" {
+			if blockedRoot, blocked := matchProtectedCloudRoot(cleanCloudDisplayPath(trimmedPath), protectedRoots); blocked {
+				s.logStorageOpAudit(r, storageOpAuditEntry{
+					Action:     "rename",
+					Storage:    storage,
+					Total:      1,
+					Failed:     1,
+					TargetPath: cleanCloudDisplayPath(trimmedPath),
+					Warn:       true,
+					Reason:     "protected_configured_root",
+				})
+				writeStorageOpError(w, http.StatusForbidden, fmt.Sprintf("禁止重命名受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot))
+				return
+			}
+		}
 		msg := "缺少 115 云端文件 ID，请先刷新目录后重试"
 		if storage == "u139" {
 			msg = "缺少移动云盘文件 ID，请先刷新目录后重试"
@@ -2035,27 +2203,23 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: msg})
 		return
 	}
-	if s.isCloudRootID(storage, meta.FileID) || meta.Path == "/" {
-		writeStorageOpError(w, http.StatusForbidden, "禁止重命名云盘根目录")
+	if reason, auditReason, blocked := s.checkCloudProtectedTarget(storage, "重命名", trimmedPath, trimmedFID, meta, protectedRoots, protectedIDs); blocked {
+		s.logStorageOpAudit(r, storageOpAuditEntry{
+			Action:     "rename",
+			Storage:    storage,
+			Total:      1,
+			Failed:     1,
+			TargetPath: firstNonEmptyString(meta.AuthoritativePath, meta.Path, meta.FileID),
+			Warn:       true,
+			Reason:     auditReason,
+		})
+		writeStorageOpError(w, http.StatusForbidden, reason)
 		return
 	}
-	if meta.Path != "" {
-		if blockedRoot, blocked := matchProtectedCloudRoot(meta.Path, protectedRoots); blocked {
-			s.logStorageOpAudit(r, storageOpAuditEntry{
-				Action:     "rename",
-				Storage:    storage,
-				Total:      1,
-				Failed:     1,
-				TargetPath: meta.Path,
-				Warn:       true,
-				Reason:     "protected_configured_root",
-			})
-			writeStorageOpError(w, http.StatusForbidden, fmt.Sprintf("禁止重命名受保护的云盘媒体库/下载配置目录或其上级目录（命中：%s）", blockedRoot))
-			return
-		}
-	}
 
-	if origBaseName == "" && meta.Name != "" {
+	if meta.AuthoritativePath != "" && meta.Name != "" {
+		origBaseName = meta.Name
+	} else if origBaseName == "" && meta.Name != "" {
 		origBaseName = meta.Name
 	}
 
@@ -2077,7 +2241,7 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// 同父目录同名冲突预检（仅在实际改名时）
+	// 同父目录同名冲突预检（Fail-Closed：读取父目录列表失败时取消重命名，不静默覆盖）
 	willRename := origBaseName == "" || origBaseName != newName
 	if willRename {
 		if parentID == "" && parentDir != "" {
@@ -2086,26 +2250,39 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if parentID != "" {
-			if siblings, lerr := s.listCloudDirEntriesRealtime(ctx, storage, parentID, parentDir); lerr == nil {
-				if existID, exists := siblings[newName]; exists && existID != meta.FileID {
-					msg := fmt.Sprintf("目标目录已存在同名项，禁止覆盖: %s", newName)
-					s.logStorageOpAudit(r, storageOpAuditEntry{
-						Action:     "rename",
-						Storage:    storage,
-						Total:      1,
-						Failed:     1,
-						TargetPath: firstNonEmptyString(newPath, meta.Path, meta.FileID),
-						Warn:       true,
-						Reason:     "name_conflict",
-					})
-					writeJSON(w, http.StatusConflict, map[string]any{
-						"detail":    msg,
-						"success":   false,
-						"message":   msg,
-						"conflicts": []string{newName},
-					})
-					return
-				}
+			siblings, lerr := s.listCloudDirEntriesRealtime(ctx, storage, parentID, parentDir)
+			if lerr != nil {
+				msg := fmt.Sprintf("读取父目录现有文件列表失败，已取消重命名以防静默覆盖: %v", lerr)
+				s.logStorageOpAudit(r, storageOpAuditEntry{
+					Action:     "rename",
+					Storage:    storage,
+					Total:      1,
+					Failed:     1,
+					TargetPath: firstNonEmptyString(newPath, meta.Path, meta.FileID),
+					Warn:       true,
+					Reason:     "list_parent_failed",
+				})
+				writeStorageOpError(w, http.StatusBadGateway, msg)
+				return
+			}
+			if existID, exists := siblings[newName]; exists && existID != meta.FileID {
+				msg := fmt.Sprintf("目标目录已存在同名项，禁止覆盖: %s", newName)
+				s.logStorageOpAudit(r, storageOpAuditEntry{
+					Action:     "rename",
+					Storage:    storage,
+					Total:      1,
+					Failed:     1,
+					TargetPath: firstNonEmptyString(newPath, meta.Path, meta.FileID),
+					Warn:       true,
+					Reason:     "name_conflict",
+				})
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"detail":    msg,
+					"success":   false,
+					"message":   msg,
+					"conflicts": []string{newName},
+				})
+				return
 			}
 		}
 	}
