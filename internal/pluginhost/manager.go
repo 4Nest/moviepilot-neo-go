@@ -91,6 +91,8 @@ type PluginDetail struct {
 	ESMCSS             string                         `json:"esm_css,omitempty"`
 	IframeEntry        string                         `json:"iframe_entry,omitempty"`
 	MountProtocol      string                         `json:"mount_protocol,omitempty"`
+	UIESMAuthorized    bool                           `json:"ui_esm_authorized"`
+	UIESMBlocked       bool                           `json:"ui_esm_blocked,omitempty"`
 	AssetsVersion      string                         `json:"assets_version,omitempty"`
 	TrustLevel         string                         `json:"trust_level"`                   // official | verified | community
 	Publisher          string                         `json:"publisher,omitempty"`
@@ -1177,6 +1179,11 @@ func (m *Manager) listPluginRuntimeSnapshots() []pluginRuntimeSnapshot {
 		if !assetsCached {
 			hasESM, esmEntry, _, _, _, _ = resolvePluginAssetsCached(mp)
 		}
+		uiESMAuthorized := manifest.HasPermission(pluginsdk.PermUIESM) && isPermissionInRecord(grants, pluginsdk.PermUIESM)
+		if !uiESMAuthorized {
+			hasESM = false
+			esmEntry = ""
+		}
 		grantStatus, _, _ := computeGrantState(manifest, grants)
 		out = append(out, pluginRuntimeSnapshot{
 			id:              manifest.ID,
@@ -1283,6 +1290,33 @@ func resolvePluginIcon(pluginDir, icon string) string {
 	return ""
 }
 
+// isSafeUnprivilegedIconAsset 判断目标文件是否精确为该插件在未获 ui:esm 授权时仍可只读展示的卡片光栅图标。
+// 严格白名单纯光栅图片格式（排除 SVG/HTML/JS/CSS 等一切主动内容），且必须精确匹配 resolvePluginIcon 结果。
+func isSafeUnprivilegedIconAsset(baseReal, manifestIcon, realFile string) bool {
+	switch strings.ToLower(filepath.Ext(realFile)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico":
+	default:
+		return false
+	}
+	resolved := strings.TrimSpace(resolvePluginIcon(baseReal, manifestIcon))
+	if resolved == "" {
+		return false
+	}
+	lower := strings.ToLower(resolved)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+		return false
+	}
+	cleanIcon := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+resolved)), "/")
+	if cleanIcon == "" || cleanIcon == "." || strings.HasPrefix(cleanIcon, "..") {
+		return false
+	}
+	iconReal, err := filepath.EvalSymlinks(filepath.Join(baseReal, filepath.FromSlash(cleanIcon)))
+	if err != nil {
+		return false
+	}
+	return iconReal == realFile
+}
+
 func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	mp.mu.RLock()
 	manifest := mp.manifest
@@ -1298,6 +1332,16 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	mp.mu.RUnlock()
 
 	hasESM, esmEntry, esmCSS, iframeEntry, assetsVer, icon := resolvePluginAssetsCached(mp)
+	uiESMAuthorized := manifest.HasPermission(pluginsdk.PermUIESM) && isPermissionInRecord(grants, pluginsdk.PermUIESM)
+	rawHasCustomUI := (hasESM || iframeEntry != "") && manifest.UI.Mode != pluginsdk.RenderModeJSONSchema
+	uiESMBlocked := false
+	if !uiESMAuthorized {
+		hasESM = false
+		esmEntry = ""
+		esmCSS = ""
+		iframeEntry = ""
+		uiESMBlocked = rawHasCustomUI
+	}
 	trustLevel := meta.TrustLevel
 	if shouldPromoteBuiltinOfficialMeta(manifest.ID, &meta) {
 		trustLevel = pluginsdk.TrustLevelOfficial
@@ -1355,6 +1399,8 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		ESMCSS:             esmCSS,
 		IframeEntry:        iframeEntry,
 		MountProtocol:      mountProtocol,
+		UIESMAuthorized:    uiESMAuthorized,
+		UIESMBlocked:       uiESMBlocked,
 		AssetsVersion:      assetsVer,
 		TrustLevel:         trustLevel,
 		Publisher:          meta.Publisher,
@@ -1825,14 +1871,20 @@ func (m *Manager) GetPluginUISchema(ctx context.Context, pluginID string) (map[s
 	manifest := mp.manifest
 	mp.mu.RUnlock()
 
+	uiESMAuthorized := m.hasUIESMAccess(mp)
 	if state != StateRunning || rt == nil || rt.Client() == nil {
+		renderMode := manifest.UI.Mode
+		if !uiESMAuthorized && renderMode != pluginsdk.RenderModeJSONSchema {
+			renderMode = pluginsdk.RenderModeJSONSchema
+		}
 		return map[string]any{
-			"schema_version": pluginsdk.UISchemaVersion,
-			"plugin_id":      manifest.ID,
-			"title":          manifest.Name,
-			"subtitle":       manifest.Description,
-			"render_mode":    manifest.UI.Mode,
-			"state":          state,
+			"schema_version":    pluginsdk.UISchemaVersion,
+			"plugin_id":         manifest.ID,
+			"title":             manifest.Name,
+			"subtitle":          manifest.Description,
+			"render_mode":       renderMode,
+			"ui_esm_authorized": uiESMAuthorized,
+			"state":             state,
 		}, nil
 	}
 
@@ -1841,6 +1893,20 @@ func (m *Manager) GetPluginUISchema(ctx context.Context, pluginID string) (map[s
 	var schema map[string]any
 	if err := callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/ui-schema", nil, &schema); err != nil {
 		return nil, err
+	}
+	if schema != nil && !uiESMAuthorized {
+		// Fail-Closed：未获 ui:esm 授权时剥离插件在声明式 Schema 中私自注入的任何前端脚本/iframe 入口
+		delete(schema, "esm_entry")
+		delete(schema, "esm_css")
+		delete(schema, "iframe_entry")
+		delete(schema, "mount_protocol")
+		if rm, ok := schema["render_mode"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(rm)) {
+			case pluginsdk.RenderModeESM, pluginsdk.RenderModeHybrid:
+				schema["render_mode"] = pluginsdk.RenderModeJSONSchema
+			}
+		}
+		schema["ui_esm_authorized"] = false
 	}
 	return schema, nil
 }
@@ -2067,6 +2133,20 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	info, err := os.Stat(realFile)
 	if err != nil || info.IsDir() {
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	// 高危权限 ui:esm 强校验（Fail-Closed）：
+	// 除精确匹配 manifest.Icon 的纯光栅卡片图标（不含 SVG/HTML/脚本等主动内容）外，
+	// 其余所有自定义前端资产（JS/MJS/CSS/HTML/SVG/JSON/WASM 等）必须同时在 manifest 中声明并获授 ui:esm 权限。
+	if !isSafeUnprivilegedIconAsset(baseReal, manifest.Icon, realFile) && !m.hasUIESMAccess(mp) {
+		m.logHost("WARN", "plugin:"+manifest.ID, "拦截未获 ui:esm 授权的插件自定义前端资产访问", map[string]any{
+			"path":     cleanRel,
+			"declared": manifest.HasPermission(pluginsdk.PermUIESM),
+		})
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set(pluginsdk.HeaderHostRejectReason, pluginsdk.HostRejectReasonAuth)
+		http.Error(w, "plugin lacks ui:esm permission", http.StatusForbidden)
 		return
 	}
 

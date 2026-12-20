@@ -49,6 +49,8 @@ export interface EsmPluginMountProps {
   iframeUrl?: string
   trustLevel?: PluginTrustLevel
   mountProtocol?: 'mount' | 'legacy_react' | 'react' | 'iframe' | 'auto' | string
+  /** 显式传入 false 时强制 Fail-Closed 拦截，不发起任何 ESM/iframe 加载请求 */
+  uiEsmAuthorized?: boolean
   assetsVersion?: PluginAssetVersionInput
   fallback?: React.ReactNode
   /** 仅测试或自定义加载器注入使用，生产默认使用原生动态 import() */
@@ -519,6 +521,7 @@ function EsmPluginMountInner({
   iframeUrl,
   trustLevel,
   mountProtocol,
+  uiEsmAuthorized,
   assetsVersion,
   fallback,
   moduleLoader,
@@ -604,7 +607,8 @@ function EsmPluginMountInner({
     unmountFn?: (container: HTMLElement) => void
     legacyComponent?: React.ComponentType<EsmPluginPanelProps>
   } | null>(null)
-  const [loading, setLoading] = useState(Boolean(!useSandboxIframe && resolvedEsmUrl && !blockedUrl))
+  const permissionBlocked = uiEsmAuthorized === false
+  const [loading, setLoading] = useState(Boolean(!permissionBlocked && !useSandboxIframe && resolvedEsmUrl && !blockedUrl))
   const [failed, setFailed] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -618,7 +622,7 @@ function EsmPluginMountInner({
   }, [baseSdk, notifyPluginMutated])
 
   useEffect(() => {
-    if (useSandboxIframe || blockedUrl || !resolvedEsmUrl) {
+    if (permissionBlocked || useSandboxIframe || blockedUrl || !resolvedEsmUrl) {
       setLoadedMod(null)
       setLoading(false)
       return
@@ -671,7 +675,18 @@ function EsmPluginMountInner({
     return () => {
       active = false
     }
-  }, [useSandboxIframe, blockedUrl, resolvedEsmUrl, pluginId, effectiveTrust, reloadNonce, moduleLoader])
+  }, [permissionBlocked, useSandboxIframe, blockedUrl, resolvedEsmUrl, pluginId, effectiveTrust, reloadNonce, moduleLoader])
+
+  if (permissionBlocked) {
+    if (fallback) {
+      return <>{fallback}</>
+    }
+    return (
+      <InlineNote tone="warn" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
+        插件 {pluginId} 未获得高危权限 <code className="font-mono">ui:esm</code> 授权，已安全拦截自定义前端代码加载。
+      </InlineNote>
+    )
+  }
 
   if (blockedUrl) {
     return <SecurityBlockedCard pluginId={pluginId} rawUrl={blockedUrl} />

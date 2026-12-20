@@ -2987,7 +2987,19 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 		}
 	}
 	dec, err := c.evaluateSubFilter(ctx, sub, effSub, profileName, useBestScene, realParsed, syntheticTor)
-	if err != nil || dec == nil || !dec.Passed {
+	if err != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "洗版本地基线过滤规则组评估失败（已跳过基线评分）",
+				"sub_id", sub.ID,
+				"sub_name", sub.Name,
+				"version_id", versionID,
+				"profile", profileName,
+				"error", err.Error(),
+			)
+		}
+		return fallback, 0, false
+	}
+	if dec == nil || !dec.Passed {
 		return fallback, 0, false
 	}
 	return dec.EncodedPriority, dec.L3Score, true
@@ -3598,6 +3610,44 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		ep          int
 	}
 	baselineCache := make(map[baselineCacheKey]int)
+	loggedFilterErr := make(map[string]struct{})
+	applyFilterConfigFailClosed := func(rec *CandidateDecisionRecord, dec *domain.FilterDecision, evalErr error, vpVersionID, vpProfileName string) {
+		detail := "过滤引擎返回空决策"
+		if evalErr != nil {
+			detail = evalErr.Error()
+		}
+		reason := "过滤规则组配置错误（已安全拦截）：" + detail
+		if dec != nil {
+			rec.TierName = dec.TierName
+			rec.L3Score = dec.L3Score
+			rec.EncodedPriority = dec.EncodedPriority
+			if len(dec.Traces) > 0 {
+				rec.Traces = append([]domain.FilterTraceItem(nil), dec.Traces...)
+			}
+		}
+		rec.Outcome = "rejected_l1"
+		rec.Reason = reason
+		rec.Traces = append(rec.Traces, domain.FilterTraceItem{
+			Layer:  "L1",
+			RuleID: "profile_config_error",
+			Label:  "规则组配置错误",
+			Passed: false,
+			Reason: reason,
+		})
+		errKey := vpVersionID + "|" + vpProfileName + "|" + detail
+		if _, seen := loggedFilterErr[errKey]; !seen {
+			loggedFilterErr[errKey] = struct{}{}
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "订阅过滤规则组评估出错，已 Fail-Closed 拦截候选",
+					"sub_id", sub.ID,
+					"sub_name", sub.Name,
+					"version_id", vpVersionID,
+					"profile", vpProfileName,
+					"error", detail,
+				)
+			}
+		}
+	}
 	var (
 		roundDelta      searchRoundOutcomeDelta
 		abortedDeleted  bool
@@ -3675,6 +3725,7 @@ versionLoop:
 			// 基于最终 parsed 按准确的 subscribe/best_version 场景统一调用 evaluateSubFilter。
 			useBestScene := shouldUseBestVersionScene(sub, vp.VersionID, vp.BestVersion, vp.HoldForBest)
 			var dec *domain.FilterDecision
+			var evalErr error
 			if providedCandidates != nil && !vp.MultiVersion {
 				needReevalForVariant := cand.Decision != nil && !cand.Decision.Passed &&
 					parsed != nil && (parsed.ContentVariant != domain.VariantMain ||
@@ -3692,7 +3743,13 @@ versionLoop:
 					cp.ContentVariant = domain.VariantMain
 					evalParsed = &cp
 				}
-				dec, _ = c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed, &cand.Torrent)
+				dec, evalErr = c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed, &cand.Torrent)
+			}
+			if evalErr != nil || (c.deps.Filter != nil && dec == nil) {
+				applyFilterConfigFailClosed(&rec, dec, evalErr, vp.VersionID, vp.ProfileName)
+				recordCandOutcome(pc.idx, rec.Outcome)
+				round.Candidates = append(round.Candidates, rec)
+				continue
 			}
 			if dec != nil {
 				rec.TierName = dec.TierName
@@ -3756,19 +3813,24 @@ versionLoop:
 									cp.ContentVariant = domain.VariantMain
 									evalParsed2 = &cp
 								}
-								if dec2, _ := c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed2, &cand.Torrent); dec2 != nil {
-									dec = dec2
-									rec.TierName = dec.TierName
-									rec.L3Score = dec.L3Score
-									rec.EncodedPriority = dec.EncodedPriority
-									rec.Traces = dec.Traces
-									if !dec.Passed {
-										rec.Outcome = "rejected_l1"
-										rec.Reason = firstNonEmptyStr(dec.RejectReason, "未通过 L1/L2 过滤门槛")
-										recordCandOutcome(pc.idx, rec.Outcome)
-										round.Candidates = append(round.Candidates, rec)
-										continue
-									}
+								dec2, err2 := c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed2, &cand.Torrent)
+								if err2 != nil || dec2 == nil {
+									applyFilterConfigFailClosed(&rec, dec2, err2, vp.VersionID, vp.ProfileName)
+									recordCandOutcome(pc.idx, rec.Outcome)
+									round.Candidates = append(round.Candidates, rec)
+									continue
+								}
+								dec = dec2
+								rec.TierName = dec.TierName
+								rec.L3Score = dec.L3Score
+								rec.EncodedPriority = dec.EncodedPriority
+								rec.Traces = dec.Traces
+								if !dec.Passed {
+									rec.Outcome = "rejected_l1"
+									rec.Reason = firstNonEmptyStr(dec.RejectReason, "未通过 L1/L2 过滤门槛")
+									recordCandOutcome(pc.idx, rec.Outcome)
+									round.Candidates = append(round.Candidates, rec)
+									continue
 								}
 							}
 						}

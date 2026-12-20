@@ -383,7 +383,7 @@ func (m *Manifest) Normalize() {
 
 	m.UI.Mode = strings.ToLower(strings.TrimSpace(m.UI.Mode))
 	if m.UI.Mode == "" {
-		if strings.TrimSpace(m.UI.ESMEntry) != "" {
+		if strings.TrimSpace(m.UI.ESMEntry) != "" || strings.TrimSpace(m.UI.IframeEntry) != "" {
 			m.UI.Mode = RenderModeHybrid
 		} else {
 			m.UI.Mode = RenderModeJSONSchema
@@ -391,6 +391,10 @@ func (m *Manifest) Normalize() {
 	}
 	m.UI.ESMEntry = strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(m.UI.ESMEntry)), "/")
 	m.UI.ESMCSS = strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(m.UI.ESMCSS)), "/")
+	m.UI.IframeEntry = strings.TrimSpace(m.UI.IframeEntry)
+	if m.UI.IframeEntry != "" && !strings.HasPrefix(m.UI.IframeEntry, "/") && !strings.Contains(m.UI.IframeEntry, `\`) && !strings.Contains(m.UI.IframeEntry, "://") {
+		m.UI.IframeEntry = filepath.ToSlash(m.UI.IframeEntry)
+	}
 	m.UI.MountProtocol = strings.ToLower(strings.TrimSpace(m.UI.MountProtocol))
 
 	// HTTP 代理默认值
@@ -607,12 +611,28 @@ func (m *Manifest) Validate() error {
 
 // HasPermission 判断清单是否声明了指定权限。
 func (m *Manifest) HasPermission(perm string) bool {
+	target := strings.TrimSpace(perm)
+	if target == "" {
+		return false
+	}
 	for _, p := range m.Permissions {
-		if p == perm {
+		if strings.TrimSpace(p) == target {
 			return true
 		}
 	}
 	return false
+}
+
+// DeclaresCustomUI 判断清单是否声明了自定义前端界面（ESM 或沙箱 iframe），
+// 此类自定义前端代码加载受高危权限 ui:esm 门禁保护。
+func (m *Manifest) DeclaresCustomUI() bool {
+	if m == nil {
+		return false
+	}
+	if m.UI.Mode == RenderModeESM || m.UI.Mode == RenderModeHybrid {
+		return true
+	}
+	return strings.TrimSpace(m.UI.ESMEntry) != "" || strings.TrimSpace(m.UI.IframeEntry) != ""
 }
 
 // HasHook 判断清单是否声明了指定 Hook。

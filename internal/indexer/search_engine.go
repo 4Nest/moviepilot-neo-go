@@ -1275,20 +1275,46 @@ func (e *SearchEngine) applyFilterToItem(ctx context.Context, item *SearchResult
 	if mediaCat == "" {
 		mediaCat = strings.TrimSpace(req.Category)
 	}
+	var (
+		dec *domain.FilterDecision
+		err error
+	)
 	if ma, ok := req.Filter.(domain.MediaAwareTorrentFilter); ok {
 		scene := strings.TrimSpace(req.FilterScene)
 		if scene == "" {
 			scene = "search"
 		}
-		if dec, err := ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
+		dec, err = ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
 			MediaType:        req.MediaType,
 			Category:         mediaCat,
 			OrderedRuleNames: req.FilterProfileNames,
 			Scene:            scene,
-		}, item.Parsed, &item.Torrent); err == nil {
-			item.Decision = dec
+		}, item.Parsed, &item.Torrent)
+	} else {
+		dec, err = req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &item.Torrent)
+	}
+	if err != nil {
+		// Fail-Closed：规则组缺失/禁用/配置错误时严禁静默留空 Decision 导致放行
+		reason := "过滤规则组配置错误（已安全拦截）：" + err.Error()
+		var traces []domain.FilterTraceItem
+		if dec != nil && len(dec.Traces) > 0 {
+			traces = append(traces, dec.Traces...)
 		}
-	} else if dec, err := req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &item.Torrent); err == nil {
+		traces = append(traces, domain.FilterTraceItem{
+			Layer:  "L1",
+			RuleID: "profile_config_error",
+			Label:  "规则组配置错误",
+			Passed: false,
+			Reason: reason,
+		})
+		item.Decision = &domain.FilterDecision{
+			Passed:       false,
+			RejectReason: reason,
+			Traces:       traces,
+		}
+		return
+	}
+	if dec != nil {
 		item.Decision = dec
 	}
 }

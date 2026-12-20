@@ -255,12 +255,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
 	searchEng.SetLogger(logMgr.Logger(domain.ScopeSearch))
 
-	// 7. 初始化 L2 认证服务（接入 SiteAuthProvider；优先承接 Web 设置页保存过的 API_TOKEN）
-	if rawTok, ok, _ := database.GetConfig(ctx, config.EnvConfigKeyPrefix+"API_TOKEN"); ok {
-		if s, isStr := rawTok.(string); isStr && strings.TrimSpace(s) != "" {
-			boot.APIToken = strings.TrimSpace(s)
-		}
-	}
+	// 7. 初始化 L2 认证服务（接入 SiteAuthProvider；优先承接 Web 设置页保存过的 API_TOKEN，含显式清空语义）
+	cfgMgr.RestoreAPIToken(ctx)
 	authSvc := auth.NewService(boot, database, logMgr, nil, siteAuthMgr)
 	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
 		_ = database.Close()
@@ -881,7 +877,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 
 	mcpAuth := mcp.NewAuthenticator(mcp.AuthConfig{
-		APITokenProvider: func() string { return boot.APIToken },
+		APITokenProvider: boot.GetAPIToken,
 		Superuser:        boot.Superuser,
 		KeyStore:         api.NewDBMCPKeyStore(database, boot.Superuser),
 	})

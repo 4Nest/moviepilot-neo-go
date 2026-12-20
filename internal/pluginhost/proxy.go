@@ -218,6 +218,9 @@ func (m *Manager) SignAssetToken(pluginID string, ttl time.Duration) (string, er
 	if mp == nil {
 		return "", fmt.Errorf("未找到插件: %s", pluginID)
 	}
+	if !m.hasUIESMAccess(mp) {
+		return "", fmt.Errorf("插件 %s 未声明或未获授权 %s 权限，拒绝签发前端资产令牌", mp.getManifest().ID, pluginsdk.PermUIESM)
+	}
 	if ttl <= 0 {
 		ttl = DefaultAssetSignTTL
 	}

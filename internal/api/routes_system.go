@@ -265,6 +265,12 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if rawAPITok, exists := normalizedEnv["API_TOKEN"]; exists && rawAPITok != nil {
+		if _, ok := rawAPITok.(string); !ok {
+			writeDetailError(w, http.StatusBadRequest, "API_TOKEN 必须为字符串类型")
+			return
+		}
+	}
 	if rawGHProxy, exists := normalizedEnv["GITHUB_PROXY"]; exists && rawGHProxy != nil {
 		ghProxyStr, ok := rawGHProxy.(string)
 		if !ok {
@@ -432,7 +438,11 @@ func (s *Server) readSettingValueForPrincipal(ctx context.Context, p *Principal,
 	}
 	var val any
 	fromDB := false
-	if v, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok {
+	if normKey == "API_TOKEN" && s.deps.Config != nil {
+		if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, "API_TOKEN"); ok {
+			val = envVal
+		}
+	} else if v, ok, err := s.deps.DB.GetConfig(ctx, key); err == nil && ok {
 		val = v
 		fromDB = true
 	} else if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, key); ok {
@@ -548,6 +558,57 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		} else {
 			val = string(bodyBytes)
 		}
+	}
+	// API_TOKEN 统一走 Config.UpdateEnv 单一路径落盘 Env:API_TOKEN 并立即热同步 Bootstrap.SetAPIToken，
+	// 同步覆写历史裸键消除双键阴影，且支持清空撤销（"" / null）与掩码占位符无损跳过。
+	if normKey == "API_TOKEN" {
+		if val != nil {
+			tokStr, ok := val.(string)
+			if !ok {
+				writeDetailError(w, http.StatusBadRequest, "API_TOKEN 必须为字符串类型")
+				return
+			}
+			if config.IsMaskedPlaceholder(tokStr) {
+				writeJSON(w, http.StatusOK, APIResponse{Success: true})
+				return
+			}
+			val = strings.TrimSpace(tokStr)
+		} else {
+			val = ""
+		}
+		if s.deps.Config != nil {
+			if _, blocked, _, err := s.deps.Config.UpdateEnv(ctx, map[string]any{"API_TOKEN": val}); len(blocked) > 0 {
+				writeDetailError(w, http.StatusForbidden, "安全配置项禁止通过接口修改")
+				return
+			} else if err != nil {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置失败",
+						"key", key,
+						"actor", actorFromContext(ctx),
+						"error", err.Error(),
+					)
+				}
+				writeDetailError(w, http.StatusInternalServerError, "写入系统配置失败")
+				return
+			}
+		} else {
+			if err := s.deps.DB.SetConfig(ctx, config.EnvConfigKeyPrefix+"API_TOKEN", val); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "写入系统配置失败")
+				return
+			}
+		}
+		s.invokeOnConfigSaved(ctx, "API_TOKEN")
+		if s.deps.Bus != nil {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": "API_TOKEN"})
+		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(ctx, "已保存系统配置",
+				"key", "API_TOKEN",
+				"actor", actorFromContext(ctx),
+			)
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true})
+		return
 	}
 	// 严格校验关键结构化配置（过滤规则组、自定义规则、场景规则组列表、电影/剧集重命名模板）与订阅自动填充配置
 	if status, errMsg := s.validateSystemSettingValue(ctx, key, trimmedBody, jsonParsed, val); errMsg != "" {
