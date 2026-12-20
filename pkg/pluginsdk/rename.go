@@ -12,7 +12,7 @@ var (
 
 	// singleSegmentRenameFields 定义必须清洗路径分隔符（`/`、`\`）的单段重命名上下文字段白名单。
 	singleSegmentRenameFields = map[string]struct{}{
-		"title": {}, "en_title": {}, "original_title": {}, "title_year": {},
+		"title": {}, "en_title": {}, "original_title": {}, "original_name": {}, "title_year": {},
 		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
 		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
 		"audioCodec": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},

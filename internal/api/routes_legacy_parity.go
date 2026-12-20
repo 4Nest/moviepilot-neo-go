@@ -1557,7 +1557,7 @@ func extractScrapeEpisodesFromParsed(pm *domain.ParsedMedia) []int {
 	if len(pm.EpisodeList) > 0 {
 		out := make([]int, 0, len(pm.EpisodeList))
 		for _, ep := range pm.EpisodeList {
-			if ep > 0 {
+			if ep >= 0 {
 				out = append(out, ep)
 			}
 		}
@@ -1565,7 +1565,7 @@ func extractScrapeEpisodesFromParsed(pm *domain.ParsedMedia) []int {
 			return out
 		}
 	}
-	if pm.BeginEpisode != nil && *pm.BeginEpisode > 0 {
+	if pm.BeginEpisode != nil && *pm.BeginEpisode >= 0 {
 		start := *pm.BeginEpisode
 		end := start
 		if pm.EndEpisode != nil && *pm.EndEpisode > start && *pm.EndEpisode-start <= 20 {
