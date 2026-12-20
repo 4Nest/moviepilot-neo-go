@@ -175,9 +175,10 @@ func actionContextFrom(ctx context.Context) ActionContext {
 // Manager 是 Go 外挂插件宿主内核，管理插件发现、授权快照、孤儿回收、子进程与内存看门狗、透明代理、
 // /host/v1/* 海拉鲁级能力桥、L1 事件扇出与去中心化源分发引擎。
 type Manager struct {
-	cfg            Config
-	caps           Capabilities
-	memStore       *memoryKVConfigStore
+	cfg             Config
+	caps            Capabilities
+	memStore        *memoryKVConfigStore
+	registryCacheMu sync.Mutex
 	runDir         string
 	pidDir         string
 	hostSocketPath string
@@ -1099,6 +1100,7 @@ type pluginRuntimeSnapshot struct {
 }
 
 // resolvePluginAssetsCached 懒探测并缓存插件静态 UI 资源与版本哈希，避免高频读取重复 os.Stat 与 SHA-256。
+// 通过 assetsGen 代数守卫防止并发 Reload/Install/Rollback 时旧 I/O 结果回写毒化缓存。
 func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS, iframeEntry, assetsVer, icon string) {
 	mp.mu.RLock()
 	if mp.assetsCached {
@@ -1111,6 +1113,7 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 		mp.mu.RUnlock()
 		return
 	}
+	gen := mp.assetsGen
 	manifest := mp.manifest
 	pluginDir := mp.dir
 	mp.mu.RUnlock()
@@ -1121,9 +1124,17 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 			esmEntry = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMEntry
 		}
 	}
-	if manifest.UI.ESMCSS != "" {
-		if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMCSS))); err == nil && info.Mode().IsRegular() {
-			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMCSS
+	effectiveESMCSS := strings.TrimSpace(manifest.UI.ESMCSS)
+	if effectiveESMCSS == "" && hasESM {
+		// 约定优于配置：若插件包内自带 ui/dist/style.css，自动暴露给宿主加载，无需强制手写 manifest.ui.esm_css
+		const defaultESMCSS = "ui/dist/style.css"
+		if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(defaultESMCSS))); err == nil && info.Mode().IsRegular() {
+			effectiveESMCSS = defaultESMCSS
+			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + defaultESMCSS
+		}
+	} else if effectiveESMCSS != "" {
+		if info, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(effectiveESMCSS))); err == nil && info.Mode().IsRegular() {
+			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + effectiveESMCSS
 		}
 	}
 	if manifest.UI.IframeEntry != "" {
@@ -1138,17 +1149,19 @@ func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS
 			iframeEntry = "/api/v1/plugin/assets/" + manifest.ID + "/ui/index.html"
 		}
 	}
-	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS, manifest.UI.IframeEntry)
+	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, effectiveESMCSS, manifest.UI.IframeEntry)
 	icon = resolvePluginIcon(pluginDir, manifest.Icon)
 
 	mp.mu.Lock()
-	mp.cachedHasESM = hasESM
-	mp.cachedESMEntry = esmEntry
-	mp.cachedESMCSS = esmCSS
-	mp.cachedIframeEntry = iframeEntry
-	mp.cachedAssetsV = assetsVer
-	mp.cachedIcon = icon
-	mp.assetsCached = true
+	if mp.assetsGen == gen {
+		mp.cachedHasESM = hasESM
+		mp.cachedESMEntry = esmEntry
+		mp.cachedESMCSS = esmCSS
+		mp.cachedIframeEntry = iframeEntry
+		mp.cachedAssetsV = assetsVer
+		mp.cachedIcon = icon
+		mp.assetsCached = true
+	}
 	mp.mu.Unlock()
 	return
 }
@@ -2178,7 +2191,7 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 		}
 	}
 
-	assetsVer := ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS, manifest.UI.IframeEntry)
+	_, _, _, _, assetsVer, _ := resolvePluginAssetsCached(mp)
 	etag := fmt.Sprintf(`W/"%s-%d-%d"`, assetsVer, info.Size(), info.ModTime().Unix())
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -2447,6 +2460,7 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			DataDir:          dataDir,
 			TempDir:          tempDir,
 			Config:           cfg,
+			HostFeatures:     m.HostFeatures(),
 		}, &initResp); err != nil {
 			initFailErr = err
 		} else if !initResp.OK {

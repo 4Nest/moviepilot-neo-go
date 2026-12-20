@@ -3,7 +3,14 @@ import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
+import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
+import {
+  collectHostCssSelectors,
+  findFirstHostStyleElement,
+  removeInlinePluginStyles,
+  splitAndDeduplicatePluginCss,
+} from './lightDomCss'
 import {
   attachCommunityIframeBridge,
   createPluginMountContext,
@@ -164,6 +171,163 @@ function normalizeCssUrls(pluginId: string, esmCss?: string | string[], assetsVe
   return resolved
 }
 
+interface MountedLegacyCssEntry {
+  baseEl: HTMLStyleElement | null
+  respEl: HTMLStyleElement | null
+  count: number
+}
+
+const legacyPluginCssRegistry = new Map<string, MountedLegacyCssEntry>()
+const legacyPluginCssTextCache = new Map<string, Promise<string>>()
+
+function fetchPluginCssText(href: string): Promise<string> {
+  const cached = legacyPluginCssTextCache.get(href)
+  if (cached) return cached
+
+  const headers: Record<string, string> = { Accept: 'text/css,*/*;q=0.1' }
+  const token = useAuthStore.getState().token
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  const req = fetch(href, { credentials: 'same-origin', headers })
+    .then(async resp => {
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`)
+      }
+      return resp.text()
+    })
+    .catch(err => {
+      legacyPluginCssTextCache.delete(href)
+      throw err
+    })
+  legacyPluginCssTextCache.set(href, req)
+  return req
+}
+
+function mountDeduplicatedLegacyCss(pluginId: string, href: string, cssText: string): MountedLegacyCssEntry {
+  const hostSelectors = collectHostCssSelectors(document)
+  const { baseCss, responsiveCss } = splitAndDeduplicatePluginCss(cssText, hostSelectors)
+
+  let baseEl: HTMLStyleElement | null = null
+  if (baseCss.trim()) {
+    baseEl = document.createElement('style')
+    baseEl.dataset.mpPluginCss = pluginId
+    baseEl.dataset.mpPluginCssTier = 'base'
+    baseEl.dataset.mpPluginCssHref = href
+    baseEl.textContent = baseCss
+    const firstHost = findFirstHostStyleElement(document.head)
+    if (firstHost) {
+      document.head.insertBefore(baseEl, firstHost)
+    } else {
+      document.head.appendChild(baseEl)
+    }
+  }
+
+  let respEl: HTMLStyleElement | null = null
+  if (responsiveCss.trim()) {
+    respEl = document.createElement('style')
+    respEl.dataset.mpPluginCss = pluginId
+    respEl.dataset.mpPluginCssTier = 'responsive'
+    respEl.dataset.mpPluginCssHref = href
+    respEl.textContent = responsiveCss
+    document.head.appendChild(respEl)
+  }
+
+  return { baseEl, respEl, count: 1 }
+}
+
+function isLegacyCssEntryConnected(entry: MountedLegacyCssEntry): boolean {
+  const baseOk = entry.baseEl === null || entry.baseEl.isConnected
+  const respOk = entry.respEl === null || entry.respEl.isConnected
+  return baseOk && respOk
+}
+
+/**
+ * 为公式直挂（legacy_react）官方插件安全挂载自包含伴生样式表（如 ui/dist/style.css）：
+ * 拉取后按主站现有选择器去重，再将插件独有基础样式前插主站样式之前、插件独有响应式样式追加至末尾，
+ * 彻底杜绝 `.hidden`/`.flex` 等同名工具类覆盖主站 AppShell 侧栏/顶栏响应式布局。
+ */
+function LegacyOfficialPluginContainer({
+  pluginId,
+  cssUrls,
+  children,
+}: {
+  pluginId: string
+  cssUrls: string[]
+  children: React.ReactNode
+}) {
+  const cssKey = JSON.stringify(cssUrls)
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || cssUrls.length === 0) return
+
+    let disposed = false
+    const acquired: Array<{ href: string; entry: MountedLegacyCssEntry }> = []
+
+    const releaseAll = () => {
+      for (const { href, entry } of acquired) {
+        const cur = legacyPluginCssRegistry.get(href)
+        if (!cur || cur !== entry) continue
+        cur.count -= 1
+        if (cur.count <= 0) {
+          cur.baseEl?.remove()
+          cur.respEl?.remove()
+          legacyPluginCssRegistry.delete(href)
+        }
+      }
+      acquired.length = 0
+    }
+
+    for (const href of cssUrls) {
+      const existing = legacyPluginCssRegistry.get(href)
+      if (existing && isLegacyCssEntryConnected(existing)) {
+        existing.count += 1
+        acquired.push({ href, entry: existing })
+        removeInlinePluginStyles(pluginId)
+        continue
+      }
+
+      void fetchPluginCssText(href)
+        .then(cssText => {
+          if (disposed) return
+          const again = legacyPluginCssRegistry.get(href)
+          if (again && isLegacyCssEntryConnected(again)) {
+            again.count += 1
+            acquired.push({ href, entry: again })
+            removeInlinePluginStyles(pluginId)
+            return
+          }
+          const mounted = mountDeduplicatedLegacyCss(pluginId, href, cssText)
+          legacyPluginCssRegistry.set(href, mounted)
+          acquired.push({ href, entry: mounted })
+          removeInlinePluginStyles(pluginId)
+        })
+        .catch(() => {
+          // 伴生样式拉取失败不阻塞插件主逻辑渲染，亦不删除已有兜底内联样式
+        })
+    }
+
+    return () => {
+      disposed = true
+      releaseAll()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pluginId, cssKey])
+
+  return (
+    <div data-mp-plugin-scope={pluginId} className="w-full min-w-0">
+      {children}
+    </div>
+  )
+}
+
+function buildShadowBaseStyleText(theme: string): string {
+  return [
+    `:host { display: block; color: var(--fg-primary); color-scheme: ${theme}; }`,
+    `*, *::before, *::after { box-sizing: border-box; border-color: var(--border-hairline); }`,
+  ].join('\n')
+}
+
 function ShadowDomPluginContainer({
   pluginId,
   trustLevel,
@@ -188,6 +352,8 @@ function ShadowDomPluginContainer({
   const [mountError, setMountError] = useState<string | null>(null)
   const [mountNonce, setMountNonce] = useState(0)
 
+  const cssUrlsKey = JSON.stringify(cssUrls)
+
   useEffect(() => {
     navigateRef.current = navigate
   }, [navigate])
@@ -203,6 +369,8 @@ function ShadowDomPluginContainer({
     let disposed = false
     let returnedCleanup: PluginMountCleanup = undefined
 
+    removeInlinePluginStyles(pluginId)
+
     const shadowRoot = hostEl.shadowRoot ?? hostEl.attachShadow({ mode: 'open' })
     shadowRoot.replaceChildren()
 
@@ -210,7 +378,7 @@ function ShadowDomPluginContainer({
     hostEl.dataset.theme = initialTheme
 
     const baseStyle = document.createElement('style')
-    baseStyle.textContent = `:host { display: block; color: var(--fg-primary); color-scheme: ${initialTheme}; }`
+    baseStyle.textContent = buildShadowBaseStyleText(initialTheme)
     shadowRoot.appendChild(baseStyle)
 
     for (const href of cssUrls) {
@@ -245,7 +413,7 @@ function ShadowDomPluginContainer({
       hostEl.dataset.theme = nextTheme
       rootEl.dataset.theme = nextTheme
       portalRoot.dataset.theme = nextTheme
-      baseStyle.textContent = `:host { display: block; color: var(--fg-primary); color-scheme: ${nextTheme}; }`
+      baseStyle.textContent = buildShadowBaseStyleText(nextTheme)
     })
 
     setMountError(null)
@@ -282,7 +450,8 @@ function ShadowDomPluginContainer({
       managed.dispose()
       shadowRoot.replaceChildren()
     }
-  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrls, hasNavigate, mountNonce])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrlsKey, hasNavigate, mountNonce])
 
   const handleRemount = () => {
     setMountError(null)
@@ -579,8 +748,8 @@ function EsmPluginMountInner({
     [useSandboxIframe, pluginId, trimmedIframeUrl, trimmedEsmUrl, assetsVersion],
   )
   const resolvedEsmUrl = useMemo(
-    () => (!useSandboxIframe ? resolvePluginEsmUrl(pluginId, esmUrl, assetsVersion) : undefined),
-    [useSandboxIframe, pluginId, esmUrl, assetsVersion],
+    () => (!useSandboxIframe ? resolvePluginEsmUrl(pluginId, esmUrl, assetsVersion, effectiveTrust) : undefined),
+    [useSandboxIframe, pluginId, esmUrl, assetsVersion, effectiveTrust],
   )
   const resolvedCssUrls = useMemo(
     () => normalizeCssUrls(pluginId, esmCss, assetsVersion),
@@ -728,7 +897,9 @@ function EsmPluginMountInner({
     const LegacyComp = loadedMod.legacyComponent
     return (
       <PluginErrorBoundary pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
-        <LegacyComp pluginId={pluginId} sdk={sdk} />
+        <LegacyOfficialPluginContainer pluginId={pluginId} cssUrls={resolvedCssUrls}>
+          <LegacyComp pluginId={pluginId} sdk={sdk} />
+        </LegacyOfficialPluginContainer>
       </PluginErrorBoundary>
     )
   }

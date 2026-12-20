@@ -246,6 +246,12 @@ ui:
 
 通过 `MP_HOST_SOCKET`（Unix Domain Socket）访问，所有请求必须携带 `X-Plugin-Token: <MP_HOST_TOKEN>`。旧版 `/host/*` 已完全移除。
 
+### 5.0 宿主运行时能力探测（推荐用于向下兼容优雅降级）
+
+| 端点 | Go SDK 方法 | 所需权限 | 说明 |
+|---|---|---|---|
+| `GET /host/v1/capabilities` | `HostClient.GetHostCapabilities` / `HasHostFeature` | 无（仅需合法 `X-Plugin-Token`） | 返回当前宿主 `core_version`、`api_version`、已装配的 `features` 特性标识清单（如 `site.fetch.api.v1`、`subscribe.skip_notify.v1`、`library.lite.v1`、`ui.esm_css.v1`）以及本插件当前已获授权的 `granted_permissions`。宿主同时会在 `POST /_internal/init` 的 `InitRequest.host_features` 中预先下发同一清单。对不支持该端点的老版本宿主，`GetHostCapabilities` 返回包装 `ErrUnsupportedCapability` 的错误，`HasHostFeature` 自动降级返回 `false`，使插件可在不抬高 `min_core_version` 的前提下优雅降级可选能力。 |
+
 ### 5.1 存储、KV 与配置
 
 | 端点 | 所需权限 | 说明与约束 |
@@ -540,17 +546,24 @@ export interface PluginMountContext {
 - 签名文件：`registry.json.sig` 为对 `registry.json` 原始字节流的 Base64 编码 ed25519 签名。
 - 拉取安全策略：宿主拉取 `registry.json` **默认直连**，仅在直连失败时回退加速代理并在 UI 标注「索引经代理获取」；安装包本身可走加速代理，下载后强制校验 `sha256` 与二进制 ELF/Mach-O 架构头。
 
-### 10.2 `mp-neo plugin` CLI 工具链
+### 10.2 开发者 CLI 工具链（`mp-plugin-pack` / `mp-neo plugin`）
 
-- `mp-neo plugin validate <dir>`：
+推荐使用零前端/零数据库依赖的轻量独立二进制 `CGO_ENABLED=0 go build ./cmd/mp-plugin-pack`（与 `mp-neo plugin <subcmd>` 共用同一实现 `internal/pluginhost/pluginctl`）：
+
+- `mp-plugin-pack validate [--build] <dir>`：
   1. 校验 `manifest.yaml`（`api_version`、ID、权限合法性、路径安全、MCP 工具名长度等）；
   2. 打印权限风险分级报告（高/中/低危项）；
-  3. 调用 `pkg/pluginsdk/conformance` 真实拉起插件进程，验收 `/_internal/health`、init、HTTP 透明代理回显、事件投递及 `MP_PARENT_WATCH=stdin` EOF 优雅退出。
-- `mp-neo plugin pack <dir>`：
-  - 支持交叉编译 `linux/amd64`、`linux/arm64`、`linux/arm/v7`、`darwin/arm64`，打包 `.tar.gz`、计算 `sha256`、生成/更新 `registry.json`，并支持 `--sign-key <ed25519-priv-base64-or-file>` 生成 `registry.json.sig`。
-- `mp-neo plugin dev <dir>`：
+  3. 调用 `pkg/pluginsdk/conformance` 真实拉起插件进程，验收 `/_internal/health`、init、HTTP 透明代理回显、事件投递及 `MP_PARENT_WATCH=stdin` EOF 优雅退出（未预先编译二进制时附带 `--build`）。
+- `mp-plugin-pack pack <dir>`：
+  - 支持交叉编译 `linux/amd64`、`linux/arm64`、`linux/arm/v7`、`darwin/arm64`，打包 `.tar.gz`（自动打入 `ui/dist/index.mjs` 与自包含样式 `ui/dist/style.css`）、计算 `sha256`、生成/更新 `registry.json`，并支持 `--sign-key <ed25519-priv-hex-or-base64-or-file>` 生成 `registry.json.sig` 及 `--verify-official-key` 签名前官方公钥一致性校验。
+- `mp-plugin-pack keygen [--out-priv <file>] [--out-pub <file>]`：
+  - 生成用于去中心化插件源签名的 Ed25519 密钥对。
+- `mp-plugin-pack verify-key --sign-key <key>`：
+  - 校验 Ed25519 私钥派生公钥是否命中宿主内置官方信任公钥集合，避免发布流水线出现密钥漂移。
+- `mp-plugin-pack dev <dir>`：
   - 开发热重启模式：监听源码与 `manifest.yaml` 变更，自动重新编译并触发本地运行中宿主热重载（或本地拉起验证）。
-- Reusable GitHub Action：仓库 `.github/workflows/plugin-pack.yml` 封装 `mp-neo plugin pack`，第三方仓库可通过 `uses:` 直接构建多架构 Release 与更新 `registry.json`。
+- Reusable GitHub Action：仓库 `.github/workflows/plugin-pack.yml` 封装轻量 `mp-plugin-pack`，第三方仓库可通过 `uses:` 直接构建多架构压缩包与已签名 `registry.json` 并上传为 Workflow Artifacts（再交由各自 Release 步骤发布）。
+- 离线验签缓存：宿主拉取官方插件源验签通过后会原子持久化缓存至 `<CONFIG_DIR>/plugin_registry_cache/official.cache.json`；当远端不可达时优先回退最新本地已验签缓存，再回退二进制内嵌兜底快照。
 - 第三方 `go test` 集成：在插件测试中引入 `github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk/conformance` 即可在 CI 自动运行官方一致性测试套件。
 - 独立子模块发布说明：`pkg/pluginsdk` 为独立 Go 子模块（`github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk`），对外正式发布时需在公开主仓库打 `pkg/pluginsdk/v1.x.y` 前缀 Tag，第三方插件即可在 `go.mod` 中直接 `require github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v1.x.y`。
 

@@ -439,11 +439,12 @@ export function normalizeInstalledPlugin(raw: Record<string, unknown>): Installe
   const uiObj = raw.ui && typeof raw.ui === 'object' ? (raw.ui as Record<string, unknown>) : undefined
   const esmEntry = String(raw.esm_entry || raw.esm_url || uiObj?.esm_entry || '').trim() || undefined
   const rawCss = raw.esm_css ?? uiObj?.esm_css
+  const parsedCssList = Array.isArray(rawCss) ? asStringArray(rawCss) : []
   const esmCss =
     typeof rawCss === 'string'
       ? rawCss.trim() || undefined
-      : Array.isArray(rawCss)
-        ? asStringArray(rawCss)
+      : parsedCssList.length > 0
+        ? parsedCssList
         : undefined
   const iframeEntry = String(raw.iframe_entry || uiObj?.iframe_entry || '').trim() || undefined
   const mountProtocol = String(raw.mount_protocol || uiObj?.mount_protocol || '').trim() || undefined

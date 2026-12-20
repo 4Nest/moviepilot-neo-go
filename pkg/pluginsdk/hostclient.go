@@ -70,6 +70,18 @@ const (
 // ErrResponseTooLarge 表示宿主单次 JSON 响应体超过客户端安全读取上限。
 var ErrResponseTooLarge = errors.New("宿主响应体超过单次读取上限")
 
+// ErrUnsupportedCapability 表示较老版本宿主尚未实现对应能力探测或桥接端点（如 HTTP 404/501）。
+var ErrUnsupportedCapability = errors.New("当前宿主版本不支持该能力端点")
+
+type hostStatusError struct {
+	statusCode int
+	message    string
+}
+
+func (e *hostStatusError) Error() string {
+	return fmt.Sprintf("宿主返回错误 (%d): %s", e.statusCode, e.message)
+}
+
 // HostClient 封装插件通过 Unix Domain Socket + Scoped Token 访问宿主 /host/v1/* 受权能力的客户端。
 // 插件进程严禁直接连接 SQLite / PostgreSQL，必须经由本客户端调用受权 API。
 type HostClient struct {
@@ -179,9 +191,9 @@ func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, met
 	if resp.StatusCode >= 400 {
 		var apiErr APIResponse
 		if json.Unmarshal(rawResp, &apiErr) == nil && apiErr.Message != "" {
-			return fmt.Errorf("宿主返回错误 (%d): %s", resp.StatusCode, apiErr.Message)
+			return &hostStatusError{statusCode: resp.StatusCode, message: apiErr.Message}
 		}
-		return fmt.Errorf("宿主返回错误 (%d): %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return &hostStatusError{statusCode: resp.StatusCode, message: strings.TrimSpace(string(rawResp))}
 	}
 	if respOut == nil || len(rawResp) == 0 {
 		return nil
@@ -968,4 +980,32 @@ func (c *HostClient) ResolveLibraryArtwork(ctx context.Context, req ResolveLibra
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ---------------- 宿主运行时能力探测（免提高 min_core_version 优雅降级） ----------------
+
+// GetHostCapabilities 查询宿主当前版本、协议版本、已启用的特性清单与当前插件已获授权权限。
+// 对不支持该端点的老版本宿主（HTTP 404/501），返回包装了 ErrUnsupportedCapability 的错误。
+func (c *HostClient) GetHostCapabilities(ctx context.Context) (*HostCapabilitiesResponse, error) {
+	var out HostCapabilitiesResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/host/v1/capabilities", nil, &out); err != nil {
+		var stErr *hostStatusError
+		if errors.As(err, &stErr) && (stErr.statusCode == http.StatusNotFound || stErr.statusCode == http.StatusNotImplemented) {
+			return nil, fmt.Errorf("%w: %v", ErrUnsupportedCapability, err)
+		}
+		return nil, err
+	}
+	if out.Features == nil {
+		out.Features = []string{}
+	}
+	return &out, nil
+}
+
+// HasHostFeature 便捷探测宿主是否支持指定能力特性；若宿主较老不支持探测端点或调用失败则安全降级返回 false。
+func (c *HostClient) HasHostFeature(ctx context.Context, feature string) bool {
+	caps, err := c.GetHostCapabilities(ctx)
+	if err != nil {
+		return false
+	}
+	return caps.HasFeature(feature)
 }
