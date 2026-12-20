@@ -125,14 +125,16 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 	return nil
 }
 
-// NewSSRFSafeHTTPClient 构造在建连阶段复检解析 IP（防 DNS Rebinding）的安全 HTTP 客户端。
+// NewSSRFSafeHTTPClient 构造在建连阶段复检解析 IP（防 DNS Rebinding）的直连安全 HTTP 客户端。
+// 显式将 Proxy 设为 nil，避免宿主机 HTTP_PROXY/HTTPS_PROXY 指向本机回环或私网代理时触发 DialContext 的 SSRF 自拦截；
+// 需走显式代理的链路应由调用方自行构造带 http.ProxyURL 与 CheckRedirect 外网校验的客户端。
 func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   16,

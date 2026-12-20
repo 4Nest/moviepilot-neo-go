@@ -3252,7 +3252,38 @@ func (s *Server) fetchRemoteSiteFavicon(ctx context.Context, site *db.SiteRow) *
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cli := s.newConfiguredHTTPClient(fetchCtx, 5*time.Second, site.Proxy > 0)
+	if err := notify.ValidateExternalURL(fetchCtx, faviconURL, false); err != nil {
+		return nil
+	}
+
+	var cli *http.Client
+	if site.Proxy > 0 {
+		cli = s.newConfiguredHTTPClient(fetchCtx, 5*time.Second, true)
+	} else if s.imgProxyClient != nil && s.imgProxyClient.Transport != nil {
+		cli = &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: s.imgProxyClient.Transport,
+		}
+	} else {
+		cli = notify.NewSSRFSafeHTTPClient(5*time.Second, false)
+	}
+	origCheckRedirect := cli.CheckRedirect
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		if err := notify.ValidateExternalURL(req.Context(), req.URL.String(), false); err != nil {
+			return err
+		}
+		// 跨域跳转时剥离站点 Cookie，防止凭据外泄至第三方或跳转目标
+		if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			req.Header.Del("Cookie")
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+		return nil
+	}
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, faviconURL, nil)
 	if err != nil {
 		return nil

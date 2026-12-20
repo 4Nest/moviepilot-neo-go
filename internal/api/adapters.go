@@ -1606,14 +1606,23 @@ func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source stri
 	}
 
 	items, err := runSearch(searchKeyword, searchType)
+	if errors.Is(err, metadata.ErrNoMetadataResult) {
+		err = nil
+	}
 	// 若使用解析后片名搜空、输入并非发布名格式且解析词与原始词不同，回退原词兜底防止召回退化
 	if len(items) == 0 && !hasReleaseNameSignals(parsed) && !strings.EqualFold(searchKeyword, rawTitle) {
 		fallbackType := domain.MediaTypeUnknown
 		if isConcreteMediaType(explicitType) {
 			fallbackType = explicitType
 		}
-		if fbItems, fbErr := runSearch(rawTitle, fallbackType); fbErr == nil && len(fbItems) > 0 {
+		fbItems, fbErr := runSearch(rawTitle, fallbackType)
+		if errors.Is(fbErr, metadata.ErrNoMetadataResult) {
+			fbErr = nil
+		}
+		if fbErr == nil && len(fbItems) > 0 {
 			items, err = fbItems, nil
+		} else if err == nil && fbErr != nil {
+			err = fbErr
 		}
 	}
 

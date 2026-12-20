@@ -33,6 +33,9 @@ const (
 	scrapeInfoLogMaxEntries     = 2048
 )
 
+// ErrNoMetadataResult 表示所有已启用的元数据来源均未发生上游错误，仅未匹配到对应影视条目。
+var ErrNoMetadataResult = errors.New("所有元数据来源均未返回结果")
+
 // Aggregator 统一编排 TMDB / 豆瓣 / TVDB / Bangumi / AniList 多源并发刮削与发现/推荐榜单聚合。
 type Aggregator struct {
 	tmdb          *TMDBClient
@@ -639,6 +642,9 @@ func (a *Aggregator) scrapeUncached(
 					"error", summarizeMetadataErrors(errs),
 				)
 			}
+		}
+		if len(errs) == 0 {
+			return nil, ErrNoMetadataResult
 		}
 		return nil, fmt.Errorf("所有元数据来源均未返回结果: %v", errs)
 	}
