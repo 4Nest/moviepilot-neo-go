@@ -528,6 +528,34 @@ type downloadHashConflictChecker interface {
 	HasDownloadOrTransferHashForOtherTMDB(ctx context.Context, infoHash string, tmdbID int, mediaType domain.MediaType) (bool, int, error)
 }
 
+type torrentPackInspectResult struct {
+	TorrentBytes []byte
+	Magnet       string
+	Episodes     []int // 从 .torrent 真实视频文件提取的目标季集号（已应用 EpisodeOffset）
+	Inspected    bool  // true 表示成功拿到 .torrent 并完成文件清单解析
+}
+
+type subscribeTorrentInspector interface {
+	InspectTVTorrent(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) (*torrentPackInspectResult, error)
+}
+
+type evaluatedCand struct {
+	candIdx                int
+	item                   indexer.SearchResultItem
+	parsed                 *domain.ParsedMedia
+	decision               *domain.FilterDecision
+	episodes               []int
+	isSeasonPack           bool
+	unverifiedPack         bool
+	prefetchedTorrentBytes []byte
+	prefetchedMagnet       string
+	variant                string // "" 表示正片；非空为规范化衍生变体键（如 "Pure"/"Plus"/"Special"）
+	fingerprint            string
+	candidateID            string
+	existingEncoded        int
+	isUpgrade              bool
+}
+
 type labelRecognizer interface {
 	ParseWithLabels(ctx context.Context, title, subtitle string, labels []string) (*domain.ParsedMedia, error)
 }
@@ -3549,20 +3577,6 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		}
 	}
 
-	type evaluatedCand struct {
-		candIdx         int
-		item            indexer.SearchResultItem
-		parsed          *domain.ParsedMedia
-		decision        *domain.FilterDecision
-		episodes        []int
-		isSeasonPack    bool
-		variant         string // "" 表示正片；非空为规范化衍生变体键（如 "Pure"/"Plus"/"Special"）
-		fingerprint     string
-		candidateID     string
-		existingEncoded int
-		isUpgrade       bool
-	}
-
 	// 候选唯一维度统计口径：多版本循环下同一物理候选 pc.idx 仅按最高优先级归宿计数一次，
 	// 严格保证 selected + rejected_l1 + rejected_blacklist + covered_* + delta_insufficient + folded <= total_found。
 	bestOutcome := make([]string, len(preCands))
@@ -3610,6 +3624,153 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		ep          int
 	}
 	baselineCache := make(map[baselineCacheKey]int)
+	// 本轮未核验整包折叠前 .torrent 文件清单按需预检配额与同轮缓存（最多预检 5 个，供多版本复用且向 DispatchDownload 透传字节防重复拉种）
+	const maxPackInspectPerRound = 5
+	type packInspectCacheEntry struct {
+		res *torrentPackInspectResult
+		err error
+	}
+	packInspectCache := make(map[string]packInspectCacheEntry)
+	packInspectUsed := 0
+	var packInspector subscribeTorrentInspector
+	if c.deps.Dispatcher != nil {
+		if insp, ok := c.deps.Dispatcher.(subscribeTorrentInspector); ok {
+			packInspector = insp
+		}
+	}
+
+	type epEvalResult struct {
+		needDownload    bool
+		isUpgrade       bool
+		hasMissingHit   bool
+		rejectOutcome   string
+		rejectReason    string
+		maxExisting     int
+		roundCoveredEps []int
+	}
+	evaluateCandidateEpisodes := func(
+		vp effectiveVersionPlan,
+		effSub *SubscribeRecord,
+		dec *domain.FilterDecision,
+		eps []int,
+		isPack bool,
+		candVariant string,
+		isDerivative bool,
+	) epEvalResult {
+		var res epEvalResult
+		// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）
+		if !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && len(vp.MissingSet) == 0 && !isPack {
+			res.rejectOutcome = "rejected_existing"
+			res.rejectReason = "仅洗全集整包模式，跳过零散单集"
+			return res
+		}
+
+		// 检查每集相对「起播集 / 未播护栏 / 在途占坑锁 / 真实 MediaInfo 基线」是否可下或可洗版
+		// 正片与衍生变体严格分轨：衍生变体只对照自身变体的在途锁与已完成集，不被正片已入库集阻挡，也不回写正片进度。
+		upgradeDelta := vp.UpgradeMinDelta
+		if upgradeDelta <= 0 {
+			upgradeDelta = 10
+		}
+		startEp := effSub.StartEpisode
+		if startEp <= 0 {
+			startEp = 1
+		}
+		var variantDoneSet map[int]bool
+		if isDerivative && vp.CompletedVariants != nil {
+			variantDoneSet = vp.CompletedVariants[candVariant]
+		}
+
+		for _, ep := range eps {
+			// 起播集护栏：低于 start_episode 的历史旧集不补下、不误触发洗版
+			if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && (isDerivative || (!vp.MissingSet[ep] && !vp.CompletedSet[ep])) {
+				if res.rejectOutcome == "" {
+					res.rejectOutcome = "rejected_existing"
+					res.rejectReason = fmt.Sprintf("第 %d 集低于订阅起播集（从第 %d 集起追）", ep, startEp)
+				}
+				continue
+			}
+
+			// 6a. 检查在途下载占坑锁（按版本 + 变体严格隔离）
+			leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: candVariant}
+			if lease, hasLease := c.getActiveLease(leaseKey, now); hasLease {
+				if !domain.ShouldUpgrade(*dec, lease.EncodedPriority, upgradeDelta) {
+					res.rejectOutcome = "rejected_inflight"
+					if isDerivative {
+						res.rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已有更高或相近优先级在途下载 (%s)", ep, candVariant, lease.TorrentTitle)
+					} else {
+						res.rejectReason = fmt.Sprintf("第 %d 集已有更高或相近优先级在途下载 (%s)", ep, lease.TorrentTitle)
+					}
+					continue
+				}
+				res.needDownload = true
+				res.isUpgrade = true
+				continue
+			}
+
+			if isDerivative {
+				if variantDoneSet[ep] {
+					if res.rejectOutcome == "" {
+						res.rejectOutcome = "rejected_existing"
+						res.rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已入库", ep, candVariant)
+					}
+					continue
+				}
+				res.needDownload = true
+				continue
+			}
+
+			isMissing := vp.MissingSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) == 0)
+			isCompleted := vp.CompletedSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) > 0)
+
+			if isMissing {
+				res.needDownload = true
+				res.hasMissingHit = true
+				continue
+			}
+
+			// 若既不在缺失集也不在已完成集（例如超出总集数或已跳过），且非全季包内已完成洗版，绝不误把 0 基线当洗版
+			if !isCompleted && effSub.Type == domain.MediaTypeTV {
+				if res.rejectOutcome == "" {
+					res.rejectOutcome = "rejected_existing"
+					res.rejectReason = fmt.Sprintf("第 %d 集不在当前订阅缺集或已入库集合内", ep)
+				}
+				continue
+			}
+
+			// 6b. 已入库集：未开洗版跳过；开启洗版则采用升级 1 真实 MediaInfo 基线比对（同轮缓存 (versionID, profileName, ep)）
+			if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
+				res.rejectOutcome = "rejected_existing"
+				res.rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
+				res.roundCoveredEps = append(res.roundCoveredEps, ep)
+				continue
+			}
+			bKey := baselineCacheKey{versionID: vp.VersionID, profileName: vp.ProfileName, ep: ep}
+			existingEncoded, cachedBase := baselineCache[bKey]
+			if !cachedBase {
+				existingEncoded, _, _ = c.EvaluateExistingMediaBaselineForVersion(ctx, sub, vp.VersionID, vp.ProfileName, ep)
+				baselineCache[bKey] = existingEncoded
+			}
+			if existingEncoded > res.maxExisting {
+				res.maxExisting = existingEncoded
+			}
+			if domain.ShouldUpgrade(*dec, existingEncoded, upgradeDelta) {
+				res.needDownload = true
+				res.isUpgrade = true
+			} else {
+				res.rejectOutcome = "rejected_delta"
+				res.rejectReason = fmt.Sprintf("相对真实已入库基线 (%d) 档位不足或同档分差小于 %d", existingEncoded, upgradeDelta)
+			}
+		}
+
+		// 若订阅仍有缺集但当前候选未命中任何缺集、仅凭洗版触发且非全季整包，在 BestVersionFull 模式下同样直接拦截
+		if res.needDownload && res.isUpgrade && !res.hasMissingHit && !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !isPack {
+			res.needDownload = false
+			res.isUpgrade = false
+			res.rejectOutcome = "rejected_existing"
+			res.rejectReason = "仅洗全集整包模式，跳过非全季洗版候选"
+		}
+		return res
+	}
 	loggedFilterErr := make(map[string]struct{})
 	applyFilterConfigFailClosed := func(rec *CandidateDecisionRecord, dec *domain.FilterDecision, evalErr error, vpVersionID, vpProfileName string) {
 		detail := "过滤引擎返回空决策"
@@ -3842,7 +4003,7 @@ versionLoop:
 			candVariant := candidateVariantKey(parsed)
 			isDerivative := candVariant != ""
 			rec.ContentVariant = candVariant
-			eps, isPack := extractCandidateEpisodesForTorrent(effSub, cand.Torrent, parsed)
+			eps, isPack, unverifiedPack := extractCandidateEpisodesWithMeta(effSub, cand.Torrent, parsed)
 			rec.Episodes = eps
 			rec.IsSeasonPack = isPack
 			if len(eps) == 0 {
@@ -3857,136 +4018,26 @@ versionLoop:
 				continue
 			}
 
-			// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）
-			if !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && len(vp.MissingSet) == 0 && !isPack {
-				rec.Outcome = "rejected_existing"
-				rec.Reason = "仅洗全集整包模式，跳过零散单集"
-				recordCandOutcome(pc.idx, rec.Outcome)
-				round.Candidates = append(round.Candidates, rec)
-				continue
-			}
-
 			// 6. 检查每集相对「起播集 / 未播护栏 / 在途占坑锁 / 真实 MediaInfo 基线」是否可下或可洗版
-			// 正片与衍生变体严格分轨：衍生变体只对照自身变体的在途锁与已完成集，不被正片已入库集阻挡，也不回写正片进度。
-			upgradeDelta := vp.UpgradeMinDelta
-			if upgradeDelta <= 0 {
-				upgradeDelta = 10
-			}
-			startEp := effSub.StartEpisode
-			if startEp <= 0 {
-				startEp = 1
-			}
-
-			needDownload := false
-			isUpgrade := false
-			rejectOutcome := ""
-			rejectReason := ""
-			maxExisting := 0
-			var roundCoveredEps []int
-			var variantDoneSet map[int]bool
-			if isDerivative && vp.CompletedVariants != nil {
-				variantDoneSet = vp.CompletedVariants[candVariant]
-			}
-
-			for _, ep := range eps {
-				// 起播集护栏：低于 start_episode 的历史旧集不补下、不误触发洗版
-				if effSub.Type == domain.MediaTypeTV && ep > 0 && ep < startEp && (isDerivative || (!vp.MissingSet[ep] && !vp.CompletedSet[ep])) {
-					if rejectOutcome == "" {
-						rejectOutcome = "rejected_existing"
-						rejectReason = fmt.Sprintf("第 %d 集低于订阅起播集（从第 %d 集起追）", ep, startEp)
-					}
-					continue
-				}
-
-				// 6a. 检查在途下载占坑锁（按版本 + 变体严格隔离）
-				leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: candVariant}
-				if lease, hasLease := c.getActiveLease(leaseKey, now); hasLease {
-					if !domain.ShouldUpgrade(*dec, lease.EncodedPriority, upgradeDelta) {
-						rejectOutcome = "rejected_inflight"
-						if isDerivative {
-							rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已有更高或相近优先级在途下载 (%s)", ep, candVariant, lease.TorrentTitle)
-						} else {
-							rejectReason = fmt.Sprintf("第 %d 集已有更高或相近优先级在途下载 (%s)", ep, lease.TorrentTitle)
-						}
-						continue
-					}
-					needDownload = true
-					isUpgrade = true
-					continue
-				}
-
-				if isDerivative {
-					if variantDoneSet[ep] {
-						if rejectOutcome == "" {
-							rejectOutcome = "rejected_existing"
-							rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已入库", ep, candVariant)
-						}
-						continue
-					}
-					needDownload = true
-					continue
-				}
-
-				isMissing := vp.MissingSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) == 0)
-				isCompleted := vp.CompletedSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) > 0)
-
-				if isMissing {
-					needDownload = true
-					continue
-				}
-
-				// 若既不在缺失集也不在已完成集（例如超出总集数或已跳过），且非全季包内已完成洗版，绝不误把 0 基线当洗版
-				if !isCompleted && effSub.Type == domain.MediaTypeTV {
-					if rejectOutcome == "" {
-						rejectOutcome = "rejected_existing"
-						rejectReason = fmt.Sprintf("第 %d 集不在当前订阅缺集或已入库集合内", ep)
-					}
-					continue
-				}
-
-				// 6b. 已入库集：未开洗版跳过；开启洗版则采用升级 1 真实 MediaInfo 基线比对（同轮缓存 (versionID, profileName, ep)）
-				if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
-					rejectOutcome = "rejected_existing"
-					rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
-					roundCoveredEps = append(roundCoveredEps, ep)
-					continue
-				}
-				bKey := baselineCacheKey{versionID: vp.VersionID, profileName: vp.ProfileName, ep: ep}
-				existingEncoded, cachedBase := baselineCache[bKey]
-				if !cachedBase {
-					existingEncoded, _, _ = c.EvaluateExistingMediaBaselineForVersion(ctx, sub, vp.VersionID, vp.ProfileName, ep)
-					baselineCache[bKey] = existingEncoded
-				}
-				if existingEncoded > maxExisting {
-					maxExisting = existingEncoded
-				}
-				if domain.ShouldUpgrade(*dec, existingEncoded, upgradeDelta) {
-					needDownload = true
-					isUpgrade = true
-				} else {
-					rejectOutcome = "rejected_delta"
-					rejectReason = fmt.Sprintf("相对真实已入库基线 (%d) 档位不足或同档分差小于 %d", existingEncoded, upgradeDelta)
-				}
-			}
-
-			rec.ExistingScore = maxExisting
-			if !needDownload {
-				if rejectOutcome == "rejected_existing" && len(roundCoveredEps) > 0 {
+			evalRes := evaluateCandidateEpisodes(vp, effSub, dec, eps, isPack, candVariant, isDerivative)
+			rec.ExistingScore = evalRes.maxExisting
+			if !evalRes.needDownload {
+				if evalRes.rejectOutcome == "rejected_existing" && len(evalRes.roundCoveredEps) > 0 {
 					if effSub.Type == domain.MediaTypeMovie {
 						roundDelta.coveredMovie = true
 					} else {
 						if roundDelta.coveredEpisodes == nil {
-							roundDelta.coveredEpisodes = make(map[int]bool, len(roundCoveredEps))
+							roundDelta.coveredEpisodes = make(map[int]bool, len(evalRes.roundCoveredEps))
 						}
-						for _, cep := range roundCoveredEps {
+						for _, cep := range evalRes.roundCoveredEps {
 							if cep > 0 {
 								roundDelta.coveredEpisodes[cep] = true
 							}
 						}
 					}
 				}
-				rec.Outcome = firstNonEmptyStr(rejectOutcome, "rejected_existing")
-				rec.Reason = firstNonEmptyStr(rejectReason, "已被已入库或在途任务覆盖")
+				rec.Outcome = firstNonEmptyStr(evalRes.rejectOutcome, "rejected_existing")
+				rec.Reason = firstNonEmptyStr(evalRes.rejectReason, "已被已入库或在途任务覆盖")
 				recordCandOutcome(pc.idx, rec.Outcome)
 				round.Candidates = append(round.Candidates, rec)
 				continue
@@ -4010,11 +4061,12 @@ versionLoop:
 				decision:        dec,
 				episodes:        eps,
 				isSeasonPack:    isPack,
+				unverifiedPack:  unverifiedPack,
 				variant:         candVariant,
 				fingerprint:     pc.fp,
 				candidateID:     candID,
-				existingEncoded: maxExisting,
-				isUpgrade:       isUpgrade,
+				existingEncoded: evalRes.maxExisting,
+				isUpgrade:       evalRes.isUpgrade,
 			})
 		}
 
@@ -4051,21 +4103,162 @@ versionLoop:
 
 		for _, vKey := range variantOrder {
 			group := groupedQualified[vKey]
-			// 升级 3：同变体内全季包折叠——若同变体同轮存在高分全季包，自动抑制同变体零散单集重复下载
-			var chosenPack *evaluatedCand
+			// 升级 3（Verify-Before-Fold）：同变体内全季包折叠——在确立 chosenPack 并折叠同组其余候选之前，
+			// 对无明确集数的高风险/部分入库整包按需预检 .torrent 真实文件清单，防止假整包不可逆折叠同轮正确单集。
+			var (
+				chosenPack     *evaluatedCand
+				chosenIdx      = -1
+				resolvedIdx    = make(map[int]bool)
+				remainingGroup = make([]evaluatedCand, 0, len(group))
+				demotedPack    bool
+			)
 			for i := range group {
-				if group[i].isSeasonPack {
+				q := group[i]
+				if !q.isSeasonPack {
+					remainingGroup = append(remainingGroup, q)
+					continue
+				}
+				if !q.unverifiedPack || !needsPackContentInspection(effSub, vp, q) {
 					chosenPack = &group[i]
+					chosenIdx = i
 					break
 				}
+
+				var (
+					inspectRes *torrentPackInspectResult
+					inspectErr error
+				)
+				if packInspector != nil {
+					cacheKey := q.fingerprint + "|" + strings.TrimSpace(effSub.EpisodeOffset)
+					if cached, ok := packInspectCache[cacheKey]; ok {
+						inspectRes, inspectErr = cached.res, cached.err
+					} else if packInspectUsed < maxPackInspectPerRound {
+						packInspectUsed++
+						inspectRes, inspectErr = packInspector.InspectTVTorrent(ctx, effSub, q.item.Torrent)
+						packInspectCache[cacheKey] = packInspectCacheEntry{res: inspectRes, err: inspectErr}
+					} else {
+						inspectErr = errors.New("本轮整包文件清单预检已达配额上限")
+					}
+				}
+
+				// Case A：成功拿到 .torrent 并提取出真实目标季集号，用真实集号重新执行轻量 Step 6 评估
+				if inspectErr == nil && inspectRes != nil && inspectRes.Inspected && len(inspectRes.Episodes) > 0 {
+					actualEps := inspectRes.Episodes
+					candCopy := q
+					candCopy.episodes = actualEps
+					candCopy.isSeasonPack = effSub.Type == domain.MediaTypeTV && effSub.TotalEpisode > 1 && len(actualEps) >= effSub.TotalEpisode
+					candCopy.unverifiedPack = false
+					candCopy.prefetchedTorrentBytes = inspectRes.TorrentBytes
+					candCopy.prefetchedMagnet = inspectRes.Magnet
+
+					reEval := evaluateCandidateEpisodes(vp, effSub, candCopy.decision, candCopy.episodes, candCopy.isSeasonPack, candCopy.variant, candCopy.variant != "")
+					if !reEval.needDownload {
+						outcome := firstNonEmptyStr(reEval.rejectOutcome, "rejected_existing")
+						actualRange := FormatEpisodesRange(actualEps)
+						var reason string
+						if !reEval.hasMissingHit && len(vp.MissingSet) > 0 && outcome == "rejected_existing" {
+							if reEval.rejectReason != "" {
+								reason = fmt.Sprintf("种子实际仅含 %s，与订阅缺集无交集（%s）", actualRange, reEval.rejectReason)
+							} else {
+								reason = fmt.Sprintf("种子实际仅含 %s，与订阅缺集无交集", actualRange)
+							}
+						} else {
+							reason = fmt.Sprintf("种子实际仅含 %s：%s", actualRange, firstNonEmptyStr(reEval.rejectReason, "未通过真实集号重评"))
+						}
+						if outcome == "rejected_existing" && len(reEval.roundCoveredEps) > 0 && effSub.Type == domain.MediaTypeTV {
+							if roundDelta.coveredEpisodes == nil {
+								roundDelta.coveredEpisodes = make(map[int]bool, len(reEval.roundCoveredEps))
+							}
+							for _, cep := range reEval.roundCoveredEps {
+								if cep > 0 {
+									roundDelta.coveredEpisodes[cep] = true
+								}
+							}
+						}
+						recordCandOutcome(candCopy.candIdx, outcome)
+						rejRec := buildCandidateDecisionRecord(
+							candCopy.candidateID, vp, candCopy.item.Torrent, candCopy.episodes, candCopy.isSeasonPack,
+							outcome, reason, candCopy.decision, reEval.maxExisting,
+						)
+						rejRec.ContentVariant = candCopy.variant
+						round.Candidates = append(round.Candidates, rejRec)
+						resolvedIdx[i] = true
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "折叠前 .torrent 文件清单核验拒收假整包，保留同轮其余候选",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"title", candCopy.item.Torrent.Title,
+								"actual_episodes", actualRange,
+								"outcome", outcome,
+								"reason", reason,
+							)
+						}
+						continue
+					}
+
+					candCopy.isUpgrade = reEval.isUpgrade
+					candCopy.existingEncoded = reEval.maxExisting
+					group[i] = candCopy
+					if !candCopy.isSeasonPack {
+						// 仍需下载（如按集洗版或部分补缺）但已不再是全季包：不触发全季包折叠，降级回常规队列并存
+						remainingGroup = append(remainingGroup, candCopy)
+						demotedPack = true
+						continue
+					}
+					chosenPack = &group[i]
+					chosenIdx = i
+					break
+				}
+
+				// Case B：无法预检（无 inspector / magnet: / 预拉失败 / 超额 / 无有效集号）
+				if inspectRes != nil && strings.TrimSpace(inspectRes.Magnet) != "" {
+					group[i].prefetchedMagnet = strings.TrimSpace(inspectRes.Magnet)
+				}
+				if isHighRiskUnverifiedPack(effSub, vp) {
+					reason := "高风险/长篇连载订阅遇到无明确集数且无法核验文件清单的整包，已拒绝盲目全季展开"
+					switch {
+					case inspectErr != nil:
+						reason = fmt.Sprintf("%s（%v）", reason, inspectErr)
+					case inspectRes != nil && strings.TrimSpace(inspectRes.Magnet) != "":
+						reason = reason + "（magnet 链接无法预读文件清单）"
+					case inspectRes != nil && inspectRes.Inspected && len(inspectRes.Episodes) == 0:
+						reason = reason + "（种子内未识别出有效目标季剧集文件）"
+					}
+					recordCandOutcome(q.candIdx, "rejected_existing")
+					rejRec := buildCandidateDecisionRecord(
+						q.candidateID, vp, q.item.Torrent, q.episodes, q.isSeasonPack,
+						"rejected_existing", reason, q.decision, q.existingEncoded,
+					)
+					rejRec.ContentVariant = q.variant
+					round.Candidates = append(round.Candidates, rejRec)
+					resolvedIdx[i] = true
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, "高风险未核验整包 Fail-Closed 拒收，保留同轮其余候选",
+							"sub_id", sub.ID,
+							"name", sub.Name,
+							"season", sub.Season,
+							"start_episode", effSub.StartEpisode,
+							"total_episode", effSub.TotalEpisode,
+							"title", q.item.Torrent.Title,
+							"reason", reason,
+						)
+					}
+					continue
+				}
+
+				// 常规小季（StartEpisode <= 1 && TotalEpisode > 0 && TotalEpisode < 30）在无法预检时保持既有回退，确保零退化
+				chosenPack = &group[i]
+				chosenIdx = i
+				break
 			}
 			if chosenPack != nil {
 				selected = append(selected, *chosenPack)
 				if vKey == "" {
 					round.SeasonPackUsed = true
 				}
-				for _, q := range group {
-					if q.candidateID == chosenPack.candidateID {
+				for idx, q := range group {
+					if idx == chosenIdx || resolvedIdx[idx] {
 						continue
 					}
 					recordCandOutcome(q.candIdx, "folded_by_pack")
@@ -4083,10 +4276,19 @@ versionLoop:
 				continue
 			}
 
+			if demotedPack && len(remainingGroup) > 1 {
+				sort.SliceStable(remainingGroup, func(i, j int) bool {
+					if remainingGroup[i].decision.EncodedPriority != remainingGroup[j].decision.EncodedPriority {
+						return remainingGroup[i].decision.EncodedPriority > remainingGroup[j].decision.EncodedPriority
+					}
+					return remainingGroup[i].item.Torrent.Seeders > remainingGroup[j].item.Torrent.Seeders
+				})
+			}
+
 			// 同变体内单集按集号去重，每集仅选最高优先级的 1 个候选，杜绝同轮同变体同集双下
 			var groupSelected []evaluatedCand
 			claimedEp := make(map[int]bool)
-			for _, q := range group {
+			for _, q := range remainingGroup {
 				coversNew := false
 				for _, ep := range q.episodes {
 					if !claimedEp[ep] {
@@ -4349,13 +4551,16 @@ versionLoop:
 				}
 				var dispatchedEps []int
 				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
-					Episodes:           sel.episodes,
-					IsSeasonPack:       sel.isSeasonPack,
-					ContentVariant:     domain.ContentVariant(sel.variant),
-					MissingSet:         mergedMissing,
-					CompletedSet:       mergedCompleted,
-					BestVersion:        vp.BestVersion,
-					DispatchedEpisodes: &dispatchedEps,
+					Episodes:               sel.episodes,
+					IsSeasonPack:           sel.isSeasonPack,
+					ContentVariant:         domain.ContentVariant(sel.variant),
+					MissingSet:             mergedMissing,
+					CompletedSet:           mergedCompleted,
+					BestVersion:            vp.BestVersion,
+					StartEpisode:           effSub.StartEpisode,
+					PrefetchedTorrentBytes: sel.prefetchedTorrentBytes,
+					PrefetchedMagnet:       sel.prefetchedMagnet,
+					DispatchedEpisodes:     &dispatchedEps,
 				})
 				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
 				if derr != nil {
@@ -8791,11 +8996,19 @@ func extractCandidateEpisodes(sub *SubscribeRecord, parsed *domain.ParsedMedia) 
 }
 
 func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) ([]int, bool) {
+	eps, isPack, _ := extractCandidateEpisodesWithMeta(sub, tor, parsed)
+	return eps, isPack
+}
+
+// extractCandidateEpisodesWithMeta 提取候选种子覆盖集号，并额外标记是否属于无显式集数范围的未核验全季包。
+// 有显式 EpisodeList / BeginEpisode / packCount 时 unverifiedPack=false；
+// 仅凭 BeginSeason 或整季关键词推断全季包时 unverifiedPack=true，且区间固定从 1 开始展开（绝不按 StartEpisode 伪造缺集区间）。
+func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) (eps []int, isPack bool, unverifiedPack bool) {
 	if sub.Type == domain.MediaTypeMovie {
-		return []int{0}, false
+		return []int{0}, false, false
 	}
 	if parsed == nil {
-		return getEffectiveMissingEpisodes(sub), false
+		return getEffectiveMissingEpisodes(sub), false, false
 	}
 	if len(parsed.EpisodeList) > 0 {
 		out := append([]int(nil), parsed.EpisodeList...)
@@ -8804,7 +9017,7 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
-		return out, isPack
+		return out, isPack, false
 	}
 	if parsed.BeginEpisode != nil {
 		start := *parsed.BeginEpisode
@@ -8820,24 +9033,24 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
-		return out, isPack
+		return out, isPack, false
 	}
 
 	// 防误判守卫：若原始标题明显包含单集编号（如 S02E183 / E183 / 第183集）却因污染或规则异常未抽出集号，
 	// 严禁盲目冒充全季包展开为 E01-E202 污染订阅进度与在途租约！
 	rawCheck := strings.TrimSpace(tor.Title)
 	if rawCheck != "" && reExplicitSingleEpInTitle.MatchString(rawCheck) && !reExplicitRangeEpInTitle.MatchString(rawCheck) {
-		return nil, false
+		return nil, false, false
 	}
 
 	// 仅当具备明确整季/合集证据（解析出季号，或标题/副标题含 Complete/全集/合集/S01 等整季标记）时才视为全季完整包
 	fullHint := strings.TrimSpace(tor.Title + " " + tor.Description)
 	if parsed.BeginSeason == nil && (fullHint != "" && !reExplicitSeasonPackHint.MatchString(fullHint)) {
-		return nil, false
+		return nil, false, false
 	}
 	if parsed.BeginSeason == nil && fullHint == "" {
 		// 兼容旧单测仅传入 parsed（无 tor 文本）且无季号时：若既无季号也无集号则拒绝盲目全季展开
-		return nil, false
+		return nil, false, false
 	}
 
 	// 无明确单集编号但带有季号或明确整季合集标记：视为合集/整季候选。
@@ -8849,16 +9062,23 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 	if packCount <= 0 {
 		packCount = extractExplicitPackEpisodeCount(fullHint)
 	}
-	if packCount > 0 && (sub.TotalEpisode <= 0 || packCount < sub.TotalEpisode) {
-		out := make([]int, 0, packCount)
-		for ep := 1; ep <= packCount; ep++ {
+	if packCount > 0 {
+		if sub.TotalEpisode <= 0 || packCount < sub.TotalEpisode {
+			out := make([]int, 0, packCount)
+			for ep := 1; ep <= packCount; ep++ {
+				out = append(out, ep)
+			}
+			if strings.TrimSpace(sub.EpisodeOffset) != "" {
+				out = applyEpisodeOffset(sub.EpisodeOffset, out)
+			}
+			isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
+			return out, isPack, false
+		}
+		out := make([]int, 0, sub.TotalEpisode)
+		for ep := 1; ep <= sub.TotalEpisode; ep++ {
 			out = append(out, ep)
 		}
-		if strings.TrimSpace(sub.EpisodeOffset) != "" {
-			out = applyEpisodeOffset(sub.EpisodeOffset, out)
-		}
-		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
-		return out, isPack
+		return out, true, false
 	}
 
 	total := sub.TotalEpisode
@@ -8866,33 +9086,56 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 		missing := getEffectiveMissingEpisodes(sub)
 		if len(missing) > 0 {
 			if isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, len(missing)) {
-				return nil, false
+				return nil, false, false
 			}
-			return missing, true
+			return missing, true, true
 		}
-		return []int{1}, true
+		return []int{1}, true, true
 	}
-	start := sub.StartEpisode
-	if start <= 0 {
-		start = 1
-	}
-	plannedCount := maxInt(total-start+1, 1)
+	// 无明确集数的全季包语义对应整季 [1..total]，绝不能以订阅私有 StartEpisode 作为展开起点；
+	// plannedCount 同步使用全季总集数 total，杜绝长篇订阅将均集体积虚高。
+	plannedCount := maxInt(total, 1)
 	// 关键护栏 2：整季均集体积物理合理性校验。
-	// 当种子没有任何单集/总集数证据、仅凭裸季号（如 `S01`）拟按全季展开多集时，若均集体积远低于对应清晰度的物理下限
-	// （例如 2.31 GB 的 2160p 单集被盲目展开成 211 集 -> 11 MiB/集），直接拒绝盲目展开，根治单集误当全季包复下！
+	// 当种子没有任何单集/总集数证据、仅凭裸季号或 Complete 拟按全季展开多集时，若均集体积远低于对应清晰度的物理下限
+	// （例如 2.31 GB 的 2160p 单集被盲目展开成 121/211 集），直接拒绝盲目展开，根治单集误当全季包复下！
 	if isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, plannedCount) {
-		return nil, false
+		return nil, false, false
 	}
 	out := make([]int, 0, plannedCount)
-	for ep := start; ep <= total; ep++ {
+	for ep := 1; ep <= total; ep++ {
 		out = append(out, ep)
 	}
-	return out, true
+	return out, true, true
+}
+
+// needsPackContentInspection 判断某个未核验整包在折叠同轮其余候选前是否应按需预检 .torrent 真实文件清单。
+func needsPackContentInspection(sub *SubscribeRecord, vp effectiveVersionPlan, cand evaluatedCand) bool {
+	if sub == nil || sub.Type != domain.MediaTypeTV {
+		return false
+	}
+	if !cand.isSeasonPack || !cand.unverifiedPack || cand.variant != "" {
+		return false
+	}
+	if sub.StartEpisode > 1 || sub.TotalEpisode <= 0 {
+		return true
+	}
+	return len(vp.CompletedSet) > 0 && len(vp.MissingSet) > 0
+}
+
+// isHighRiskUnverifiedPack 判断在无法预检 .torrent 文件清单时（无 inspector / magnet: / 预拉失败 / 无集号）
+// 是否应 Fail-Closed 拒收未核验整包；常规短季（StartEpisode <= 1 && TotalEpisode > 0 && TotalEpisode < 30）保持既有回退。
+func isHighRiskUnverifiedPack(sub *SubscribeRecord, vp effectiveVersionPlan) bool {
+	if sub == nil || sub.Type != domain.MediaTypeTV {
+		return false
+	}
+	if sub.StartEpisode > 1 || sub.TotalEpisode <= 0 {
+		return true
+	}
+	return sub.TotalEpisode >= 30 && len(vp.CompletedSet) > 0 && len(vp.MissingSet) > 0
 }
 
 var (
 	rePackExplicitEpisodeCount = regexp.MustCompile(`(?:(?:全|共)\s*([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話期幕]|([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話]\s*全|更新至(?:第)?\s*([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話期幕])`)
-	reStrongSeasonPackEvidence = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:complete|full[\s._-]*season|batch|season[\s._-]*pack)(?:$|[^A-Za-z0-9])|全集|合集|整季|打包|完结|完結`)
 )
 
 func isImplausibleSeasonPackCandidate(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) bool {
@@ -8907,29 +9150,19 @@ func isImplausibleSeasonPackCandidate(sub *SubscribeRecord, tor domain.TorrentIn
 	if packCount <= 0 {
 		packCount = extractExplicitPackEpisodeCount(fullHint)
 	}
-	total := sub.TotalEpisode
-	start := sub.StartEpisode
-	if start <= 0 {
-		start = 1
-	}
-	planned := total - start + 1
-	if total <= 0 {
+	planned := sub.TotalEpisode
+	if planned <= 0 {
 		planned = len(getEffectiveMissingEpisodes(sub))
 	}
 	return isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, planned)
 }
 
 func isImplausibleSeasonPackSize(tor domain.TorrentInfo, parsed *domain.ParsedMedia, fullHint string, explicitPackCount, plannedCount int) bool {
-	// 仅对计划展开 >= 4 集且具备真实体积（>= 10 MiB，排除单测极小 stub 字节）的裸季号候选执行均集物理校验
+	// 仅对计划展开 >= 4 集且具备真实体积（>= 10 MiB，排除单测极小 stub 字节）的无显式集数整季候选执行均集物理校验
 	if plannedCount < 4 || tor.Size < 10*1024*1024 {
 		return false
 	}
 	if explicitPackCount > 0 {
-		return false
-	}
-	// 带有强整季打包语义词（Complete / 全集 / 合集 / 完结）且未被截断副标题时，放宽放行；
-	// 若连这些标记都没有（仅有裸 S01），严格按清晰度均集物理底线校验。
-	if reStrongSeasonPackEvidence.MatchString(fullHint) && !indexer.LooksTruncatedSubtitle(tor.Description) {
 		return false
 	}
 	res := ""
