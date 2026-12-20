@@ -583,6 +583,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			MediaChain:             mediaChain,
 			TMDB:                   tmdbCli,
 			Douban:                 doubanCli,
+			SiteRegistry:           siteReg,
 			DefaultMediaRoot:       defaultMediaRoot,
 			DefaultStrmRoot:        defaultStrmRoot,
 			DefaultRedirectBaseURL: defaultRedirectBaseURL,

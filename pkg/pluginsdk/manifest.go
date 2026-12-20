@@ -132,8 +132,8 @@ var (
 		{Permission: PermStorageWrite, Label: "写入媒体库附属文件", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：可在已配置媒体库根目录内写入字幕、封面与 NFO（白名单扩展名且 ≤ 20MB）。"},
 		{Permission: PermMediaRecognize, Label: "调用媒体名称识别", RiskLevel: RiskLevelLow, Description: "调用宿主 NeoLex v2 媒体解析引擎识别文件名与路径。"},
 		{Permission: PermMetadataRead, Label: "查询元数据缓存", RiskLevel: RiskLevelLow, Description: "复用宿主 TMDB 缓存与代理查询影视元数据（不暴露 API Key）。"},
-		{Permission: PermSiteRead, Label: "读取站点脱敏列表", RiskLevel: RiskLevelLow, Description: "读取站点 ID、名称、域名与启用态（严禁包含 Cookie、UA、Token 或代理凭据）。"},
-		{Permission: PermSiteFetch, Label: "代表站点发起受控请求", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许宿主代为向已配置站点域名发起 HTTP 请求并自动注入站点 Cookie 与代理（凭据永不出宿主，严格限制同域与 SSRF 防护）。"},
+		{Permission: PermSiteRead, Label: "读取站点脱敏列表", RiskLevel: RiskLevelLow, Description: "读取站点 ID、名称、域名、协议架构、启用态与凭据配置布尔状态（严禁包含 Cookie、UA、API Key、Token 或代理凭据明文）。"},
+		{Permission: PermSiteFetch, Label: "代表站点发起受控请求", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：允许宿主代为向已配置站点域名或可信站点 API 发起 HTTP 请求并自动注入站点 Cookie/API Key 与代理（凭据永不出宿主，严格限制同源与 SSRF 防护）。"},
 		{Permission: PermUIESM, Label: "加载自定义前端界面", RiskLevel: RiskLevelHigh, HighRisk: true, Description: "高危：在插件页加载自定义前端代码（official/verified 走 Shadow DOM，community 走无同源权限 sandbox iframe）。"},
 	}
 	knownPerms      map[string]PermissionRiskInfo

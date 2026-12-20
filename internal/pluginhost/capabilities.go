@@ -217,8 +217,12 @@ type SiteFetchProfile struct {
 	Name     string
 	Domain   string
 	URL      string
+	APIURL   string // 站点可信 API 基址（仅 target=api 时生效）
+	Schema   string // 站点协议架构标识（如 SunnyPT / MTorrent / NexusPhp）
 	UA       string
 	Cookie   string
+	APIKey   string
+	Token    string
 	Proxy    bool
 	ProxyURL string
 	Timeout  int
