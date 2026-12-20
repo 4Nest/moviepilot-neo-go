@@ -34,6 +34,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("GET /api/v1/cloud/115/avatar", s.requireUserOrResource(s.handleCloud115Avatar))
 	s.mux.HandleFunc("GET /api/v1/cloud/139/status", s.RequireAdmin(s.handleCloud139Status))
 	s.mux.HandleFunc("POST /api/v1/cloud/139/test", s.RequireInteractiveAdmin(s.handleCloud139Test))
+	s.mux.HandleFunc("DELETE /api/v1/cloud/139/auth", s.RequireInteractiveAdmin(s.handleCloud139AuthDelete))
 	s.mux.HandleFunc("GET /api/v1/cloud/guard", s.RequireAdmin(s.handleCloudGuard))
 	s.mux.HandleFunc("POST /api/v1/cloud/guard/reset", s.RequireInteractiveAdmin(s.handleCloudGuardReset))
 	s.mux.HandleFunc("GET /api/v1/cloud/status", s.RequireAdmin(s.handleCloudGuard))
@@ -44,6 +45,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/cookie/qrcode", s.RequireInteractiveAdmin(s.handleCloud115CookieQR))
 	s.mux.HandleFunc("GET /api/v1/cloud/auth/cookie/poll", s.RequireInteractiveAdmin(s.handleCloud115CookiePoll))
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/cookie/manual", s.RequireInteractiveAdmin(s.handleCloud115CookieManual))
+	s.mux.HandleFunc("DELETE /api/v1/cloud/auth/cookie", s.RequireInteractiveAdmin(s.handleCloud115CookieDelete))
 	s.mux.HandleFunc("GET /api/v1/cloud/offline/tasks", s.RequireAdmin(s.handleCloudOfflineTasks))
 	s.mux.HandleFunc("POST /api/v1/cloud/offline/submit", s.RequireAdmin(s.handleCloudOfflineSubmit))
 	s.mux.HandleFunc("POST /api/v1/cloud/offline/tasks/cleanup", s.RequireAdmin(s.handleCloudOfflineCleanup))
@@ -567,6 +569,137 @@ func (s *Server) handleCloud115CookieManual(w http.ResponseWriter, r *http.Reque
 			"app":      string(savedApp),
 			"verified": verify,
 			"account":  account,
+		},
+	})
+}
+
+func (s *Server) handleCloud115CookieDelete(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	rawApp := strings.TrimSpace(r.URL.Query().Get("app"))
+	if rawApp == "" && r.Body != nil && r.ContentLength != 0 {
+		var req struct {
+			App string `json:"app"`
+		}
+		_ = decodeJSONBody(r, &req)
+		rawApp = strings.TrimSpace(req.App)
+	}
+	normRaw := strings.ToLower(rawApp)
+	var targetApp cloud115.CookieChannelApp
+	switch normRaw {
+	case "", "all":
+		targetApp = ""
+	case string(cloud115.AppWeb):
+		targetApp = cloud115.AppWeb
+	case string(cloud115.AppAndroid):
+		targetApp = cloud115.AppAndroid
+	case string(cloud115.AppTV):
+		targetApp = cloud115.AppTV
+	case string(cloud115.AppAlipayMini):
+		targetApp = cloud115.AppAlipayMini
+	default:
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("不支持的 115 Cookie 终端类型: %s", rawApp))
+		return
+	}
+
+	removedApps, remainingApps, err := DeleteCloud115CookiesFromDB(ctx, s.deps.DB, targetApp)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "删除 115 Cookie 持久化凭证失败",
+				"app", normRaw, "actor", actorFromContext(ctx), "error", err.Error())
+		}
+		writeDetailError(w, http.StatusInternalServerError, "删除 115 Cookie 失败")
+		return
+	}
+
+	hasCookie := false
+	if s.deps.Cloud115 != nil {
+		memRemoved, cerr := s.deps.Cloud115.ClearCookie(targetApp)
+		if cerr != nil {
+			writeDetailError(w, http.StatusBadRequest, cerr.Error())
+			return
+		}
+		if len(removedApps) == 0 && len(memRemoved) > 0 {
+			for _, a := range memRemoved {
+				removedApps = append(removedApps, string(a))
+			}
+		}
+		LoadCloud115CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud115)
+		hasCookie = s.deps.Cloud115.HasCookieChannel()
+	}
+
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": cloud115CredsConfigKey})
+	}
+	if s.deps.Logs != nil {
+		scopeApp := "all"
+		if targetApp != "" {
+			scopeApp = string(targetApp)
+		}
+		s.deps.Logs.Logger(domain.ScopeCloud115).InfoContext(ctx, "已删除 115 Cookie 凭证并热清空运行态",
+			"app", scopeApp,
+			"removed_apps", removedApps,
+			"remaining_apps", remainingApps,
+			"has_cookie", hasCookie,
+			"actor", actorFromContext(ctx),
+		)
+	}
+
+	msg := "已清空 115 Cookie 凭证"
+	appLabel := "all"
+	if targetApp != "" {
+		appLabel = string(targetApp)
+		msg = fmt.Sprintf("已删除 115 (%s) Cookie 凭证", targetApp)
+	}
+	if removedApps == nil {
+		removedApps = []string{}
+	}
+	if remainingApps == nil {
+		remainingApps = []string{}
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"app":            appLabel,
+			"removed_apps":   removedApps,
+			"remaining_apps": remainingApps,
+			"has_cookie":     hasCookie,
+		},
+	})
+}
+
+func (s *Server) handleCloud139AuthDelete(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	if err := DeleteCloud139CredentialsFromDB(ctx, s.deps.DB); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "清除移动云盘持久化凭据失败",
+				"actor", actorFromContext(ctx), "error", err.Error())
+		}
+		writeDetailError(w, http.StatusInternalServerError, "清除移动云盘凭据失败")
+		return
+	}
+	configured := false
+	if s.deps.Cloud139 != nil {
+		s.deps.Cloud139.SyncCredential(cloud139.Credential{})
+		LoadCloud139CredentialsFromDB(ctx, s.deps.DB, s.deps.Cloud139)
+		configured = s.deps.Cloud139.HasAuth()
+	}
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": cloud139CredsConfigKey})
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeCloud115).InfoContext(ctx, "已清除移动云盘凭据并热清空运行态",
+			"configured", configured,
+			"actor", actorFromContext(ctx),
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已清除移动云盘凭据",
+		Data: map[string]any{
+			"configured": configured,
 		},
 	})
 }

@@ -961,6 +961,83 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(await screen.findByText(/已登录 \(网页端 \/ 电视端\)/)).toBeTruthy()
   })
 
+  it('Issue #186: Cloud115QrPanel 手动填写模式支持按当前槽位删除已导入 Cookie 并清空输入框与状态', async () => {
+    const savedWebCookie = 'UID=123456_A1_1700000000; CID=test_cid_placeholder; SEID=test_seid_placeholder'
+    let currentCookies: Record<string, string> = { web: savedWebCookie }
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'cloud/guard') {
+        const hasCookie = Object.keys(currentCookies).length > 0
+        return {
+          has_openapi: false,
+          has_cookie: hasCookie,
+        }
+      }
+      if (url === 'system/setting/Cloud115Credentials?reveal=all') {
+        return {
+          success: true,
+          data: {
+            value: {
+              openapi: {},
+              cookies: currentCookies,
+            },
+          },
+        }
+      }
+      return { success: true, data: {} }
+    }) as any)
+
+    const delSpy = vi.spyOn(api, 'delete').mockImplementation((async (url: string, opts?: any) => {
+      if (url === 'cloud/auth/cookie') {
+        const app = opts?.params?.app
+        if (app) {
+          const next = { ...currentCookies }
+          delete next[app]
+          currentCookies = next
+        } else {
+          currentCookies = {}
+        }
+        const remaining = Object.keys(currentCookies)
+        return {
+          success: true,
+          message: `已删除 115 (${app || 'all'}) Cookie 凭证`,
+          data: {
+            app: app || 'all',
+            removed_apps: app ? [app] : ['web'],
+            remaining_apps: remaining,
+            has_cookie: remaining.length > 0,
+          },
+        }
+      }
+      return { success: true }
+    }) as any)
+
+    const onCookieDeleted = vi.fn()
+    render(<Cloud115QrPanel defaultMode="cookie" onCookieDeleted={onCookieDeleted} />)
+
+    fireEvent.click(screen.getByRole('tab', { name: '手动填写' }))
+    const textarea = (await screen.findByLabelText('115 Cookie 明文')) as HTMLTextAreaElement
+    await waitFor(() => {
+      expect(textarea.value).toBe(savedWebCookie)
+    })
+
+    // 点击「删除 Cookie」-> 内联确认「确认删除」
+    fireEvent.click(screen.getByRole('button', { name: /删除 Cookie/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+
+    await waitFor(() => {
+      expect(delSpy).toHaveBeenCalledWith('cloud/auth/cookie', { params: { app: 'web' } })
+    })
+    await waitFor(() => {
+      expect(onCookieDeleted).toHaveBeenCalledWith({ app: 'web', remainingApps: [] })
+    })
+    await waitFor(() => {
+      expect(textarea.value).toBe('')
+    })
+    expect(await screen.findByText(/Cookie：未登录/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /删除 Cookie/ })).toBeNull()
+  })
+
   it('SubscribeSeasonDialog 选中/取消季度时三态模式栏常驻渲染避免高度跳动', async () => {
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url.startsWith('tmdb/seasons/')) {

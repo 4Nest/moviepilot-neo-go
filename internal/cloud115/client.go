@@ -1790,6 +1790,67 @@ func (c *Client) SetManualCookie(ctx context.Context, app CookieChannelApp, rawC
 	return savedApp, account, nil
 }
 
+// ClearCookie 热清除内存中指定终端槽位（或全部：app 为空或 "all"）的 115 Cookie 凭证，
+// 同步重置 Cookie 认证失效态、对应通道冷却状态并失效账号缓存，不影响 OpenAPI 通道。
+func (c *Client) ClearCookie(app CookieChannelApp) ([]CookieChannelApp, error) {
+	if c == nil {
+		return nil, nil
+	}
+	rawApp := strings.ToLower(strings.TrimSpace(string(app)))
+	clearAll := rawApp == "" || rawApp == "all"
+	var targetApp CookieChannelApp
+	if !clearAll {
+		switch rawApp {
+		case string(AppWeb):
+			targetApp = AppWeb
+		case string(AppAndroid):
+			targetApp = AppAndroid
+		case string(AppTV):
+			targetApp = AppTV
+		case string(AppAlipayMini):
+			targetApp = AppAlipayMini
+		default:
+			return nil, fmt.Errorf("不支持的 115 Cookie 终端类型: %s", rawApp)
+		}
+	}
+
+	c.credMu.Lock()
+	var removedApps []CookieChannelApp
+	var removedSlotIDs []string
+	if clearAll {
+		for _, ck := range c.cookies {
+			removedApps = append(removedApps, ck.App)
+			if ck.ID != "" {
+				removedSlotIDs = append(removedSlotIDs, ck.ID)
+			}
+		}
+		c.cookies = nil
+	} else {
+		kept := make([]CookieCredential, 0, len(c.cookies))
+		for _, ck := range c.cookies {
+			if ck.App == targetApp {
+				removedApps = append(removedApps, ck.App)
+				if ck.ID != "" {
+					removedSlotIDs = append(removedSlotIDs, ck.ID)
+				}
+				continue
+			}
+			kept = append(kept, ck)
+		}
+		c.cookies = kept
+	}
+	c.credMu.Unlock()
+
+	if c.qos != nil {
+		for _, slotID := range removedSlotIDs {
+			c.qos.RecordChannelSuccess("cookie:" + slotID)
+		}
+	}
+	c.ResetCookieAuthState()
+	c.invalidateAccountCache()
+	return removedApps, nil
+}
+
 // flexInt64 兼容 115 PHP 接口返回整数、数字字符串、布尔或空字符串。
 type flexInt64 int64
 
