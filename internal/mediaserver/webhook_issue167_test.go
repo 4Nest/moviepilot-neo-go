@@ -380,3 +380,100 @@ func TestIssue167_ConcurrentDuplicateWebhookDedupWhileExecuting(t *testing.T) {
 		t.Fatalf("OnExecuteDelete 应仅执行 1 次，实际=%d", execCalls.Load())
 	}
 }
+
+// TestIssue167_ApproveDeleteDirectSelfRecoveryAndPersistFailedGuard 验证：
+// 1. 直接对超期且非活跃的僵尸 executing 记录调用 ApproveDelete（不预先调用 RecoverStaleExecuting 或列表接口），
+//    能豁免自身刚占位的 inFlight 槽位完成自愈抢占并落盘 executed，同时继续保护其他活跃 inFlight 记录；
+// 2. 对已记入 persistFailedIDs（BUG-242 已执行删片但 executed 落库失败）的超期 executing 记录直接调用 ApproveDelete，
+//    严格返回 ErrDeleteNotPending、OnExecuteDelete 零调用且状态维持 executing。
+func TestIssue167_ApproveDeleteDirectSelfRecoveryAndPersistFailedGuard(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryDeleteConfirmStore()
+
+	staleID, err := store.Create(ctx, &DeleteConfirmRecord{
+		ServerName: "Emby-Main",
+		ItemID:     "stale-direct-1",
+		ItemName:   "Stale Direct Approve Season",
+		ItemPath:   "/strm/TV/Stale Direct/Season 01",
+		Status:     "executing",
+		CreatedAt:  time.Now().Add(-1 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherActiveID, err := store.Create(ctx, &DeleteConfirmRecord{
+		ServerName: "Emby-Main",
+		ItemID:     "other-active-1",
+		ItemName:   "Other Active Executing Season",
+		ItemPath:   "/strm/TV/Other Active/Season 01",
+		Status:     "executing",
+		CreatedAt:  time.Now().Add(-1 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistFailedID, err := store.Create(ctx, &DeleteConfirmRecord{
+		ServerName: "Emby-Main",
+		ItemID:     "persist-failed-1",
+		ItemName:   "Persist Failed Executing Season",
+		ItemPath:   "/strm/TV/Persist Failed/Season 01",
+		Status:     "executing",
+		CreatedAt:  time.Now().Add(-1 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var execCalls atomic.Int32
+	proc := &WebhookProcessor{
+		ConfirmStore:            store,
+		StaleExecutingThreshold: 15 * time.Minute,
+		OnExecuteDelete: func(_ context.Context, _ *DeleteConfirmRecord, deleteCloud bool) error {
+			if !deleteCloud {
+				return errors.New("expected deleteCloud=true")
+			}
+			execCalls.Add(1)
+			return nil
+		},
+	}
+
+	// 占位另一条活跃任务，同时标记 persistFailedID（模拟 BUG-242）
+	if !proc.acquireDeleteSlot(otherActiveID, "strm:/strm/other-active") {
+		t.Fatalf("占位 otherActiveID 失败")
+	}
+	defer proc.releaseDeleteSlot(otherActiveID)
+	proc.markPersistFailed(persistFailedID)
+
+	// 用例 A：不预先调用 RecoverStaleExecuting，直接调用 ApproveDelete(staleID) -> 自愈抢占并落盘 executed
+	approved, err := proc.ApproveDelete(ctx, staleID, true)
+	if err != nil {
+		t.Fatalf("对超期僵尸 executing 记录直接 ApproveDelete 应成功自愈并执行，实际=%v", err)
+	}
+	if approved == nil || approved.Status != "executed" {
+		t.Fatalf("自愈执行后返回状态应为 executed，实际=%+v", approved)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("OnExecuteDelete 应执行 1 次，实际=%d", execCalls.Load())
+	}
+	persistedStale, _ := store.GetByID(ctx, staleID)
+	if persistedStale == nil || persistedStale.Status != "executed" {
+		t.Fatalf("数据库状态应为 executed，实际=%+v", persistedStale)
+	}
+	// 其他活跃 inFlight 记录必须继续保持 executing 未被误恢复
+	persistedOther, _ := store.GetByID(ctx, otherActiveID)
+	if persistedOther == nil || persistedOther.Status != "executing" {
+		t.Fatalf("其他活跃 inFlight 记录不应被误重置，实际=%+v", persistedOther)
+	}
+
+	// 用例 B：对 persistFailedID（BUG-242）直接 ApproveDelete -> 严禁恢复，返回 ErrDeleteNotPending 且零执行
+	if _, err := proc.ApproveDelete(ctx, persistFailedID, true); !errors.Is(err, ErrDeleteNotPending) {
+		t.Fatalf("BUG-242 persistFailed 记录直接 ApproveDelete 必须返回 ErrDeleteNotPending，实际=%v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("BUG-242 persistFailed 记录绝不得再次调用 OnExecuteDelete，实际 calls=%d", execCalls.Load())
+	}
+	persistedFailed, _ := store.GetByID(ctx, persistFailedID)
+	if persistedFailed == nil || persistedFailed.Status != "executing" {
+		t.Fatalf("BUG-242 persistFailed 记录状态必须维持 executing，实际=%+v", persistedFailed)
+	}
+}

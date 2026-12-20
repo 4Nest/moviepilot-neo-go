@@ -267,15 +267,22 @@ func (p *WebhookProcessor) IsInFlight(id int64) bool {
 	return ok
 }
 
-func (p *WebhookProcessor) excludedRecoveryIDs() []int64 {
+func (p *WebhookProcessor) excludedRecoveryIDs(allowInFlightID int64) []int64 {
 	p.claimMu.Lock()
 	defer p.claimMu.Unlock()
+	seen := make(map[int64]bool, len(p.inFlight)+len(p.persistFailedIDs))
 	ids := make([]int64, 0, len(p.inFlight)+len(p.persistFailedIDs))
 	for id := range p.inFlight {
+		if allowInFlightID > 0 && id == allowInFlightID {
+			continue
+		}
+		seen[id] = true
 		ids = append(ids, id)
 	}
+	// persistFailedIDs 严格无条件排除（含 allowInFlightID），防止 BUG-242 已删片但落库失败的记录被恢复重入
 	for id := range p.persistFailedIDs {
-		if _, dup := p.inFlight[id]; !dup {
+		if !seen[id] {
+			seen[id] = true
 			ids = append(ids, id)
 		}
 	}
@@ -318,6 +325,10 @@ func (p *WebhookProcessor) RecoverExecutingOnStartup(ctx context.Context) (int64
 
 // RecoverStaleExecuting 运行时超期僵尸自愈：将超期且不在活跃执行集合中的 executing 记录安全复位为 pending。
 func (p *WebhookProcessor) RecoverStaleExecuting(ctx context.Context) (int64, error) {
+	return p.recoverStaleExecuting(ctx, 0)
+}
+
+func (p *WebhookProcessor) recoverStaleExecuting(ctx context.Context, allowInFlightID int64) (int64, error) {
 	if p == nil || p.ConfirmStore == nil {
 		return 0, nil
 	}
@@ -326,7 +337,7 @@ func (p *WebhookProcessor) RecoverStaleExecuting(ctx context.Context) (int64, er
 		return 0, nil
 	}
 	olderThan := time.Now().UTC().Add(-p.staleExecutingThreshold())
-	exclude := p.excludedRecoveryIDs()
+	exclude := p.excludedRecoveryIDs(allowInFlightID)
 	rCtx, cancel := p.newStatusPersistContext(ctx)
 	defer cancel()
 	n, err := recoveryStore.ResetStaleExecuting(rCtx, olderThan, exclude)
@@ -1286,8 +1297,9 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 
 	rec, err := p.claimPendingConfirm(ctx, id, "executing")
 	if err != nil || rec == nil {
-		// 若遇到非活跃超期僵尸 executing 记录，尝试自愈一次后再原子抢占（严禁影响活跃任务与 BUG-242 persistFailed 记录）
-		if recovered, rerr := p.RecoverStaleExecuting(ctx); rerr == nil && recovered > 0 {
+		// 若遇到非活跃超期僵尸 executing 记录，豁免本次刚占位的 id 尝试自愈一次后再原子抢占
+		// （仍严格保护其他活跃 inFlight 任务与所有 BUG-242 persistFailed 记录）
+		if recovered, rerr := p.recoverStaleExecuting(ctx, id); rerr == nil && recovered > 0 {
 			rec, err = p.claimPendingConfirm(ctx, id, "executing")
 		}
 	}
