@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestParityP1C_D403_RemoveTorrentTagsAllDrivers(t *testing.T) {
@@ -174,6 +177,199 @@ func TestParityP1C_D403_RemoveTorrentTagsAllDrivers(t *testing.T) {
 	t.Run("cleanup_empty_dir_tree_blocks_root_slash", func(t *testing.T) {
 		if n := CleanupEmptyDirTree([]string{t.TempDir()}, "/"); n != 0 {
 			t.Fatalf("rootDir='/' 必须被拒绝，实际 removed=%d", n)
+		}
+	})
+}
+
+func TestParityP1C_D402_AsyncDeleteCleanupRetryAndBounds(t *testing.T) {
+	origTimeout := asyncDeleteCleanupTimeout
+	origInterval := asyncDeleteCleanupInterval
+	asyncDeleteCleanupTimeout = 280 * time.Millisecond
+	asyncDeleteCleanupInterval = 15 * time.Millisecond
+	defer func() {
+		asyncDeleteCleanupTimeout = origTimeout
+		asyncDeleteCleanupInterval = origInterval
+	}()
+
+	const hash = "fedcba9876543210fedcba9876543210fedcba98"
+
+	t.Run("qbittorrent_delayed_unlink_recovers_empty_subdirs_early", func(t *testing.T) {
+		dlRoot := t.TempDir()
+		moviesDir := filepath.Join(dlRoot, "movies")
+		nestedDir := filepath.Join(moviesDir, "Example.Movie.2025", "Nested")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		videoFile := filepath.Join(nestedDir, "Example.Movie.2025.mkv")
+		keepFile := filepath.Join(moviesDir, "keep_other_seed.mkv")
+		if err := os.WriteFile(videoFile, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v2/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "sid-async"})
+				_, _ = w.Write([]byte("Ok."))
+			case "/api/v2/torrents/info":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"hash":         hash,
+						"name":         "Example.Movie.2025",
+						"save_path":    moviesDir,
+						"content_path": nestedDir,
+					},
+				})
+			case "/api/v2/torrents/delete":
+				// 模拟 qBittorrent 5.2.0 后台 libtorrent 线程延迟 35ms 异步 unlink 文件
+				go func() {
+					time.Sleep(35 * time.Millisecond)
+					_ = os.Remove(videoFile)
+				}()
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		qb, err := NewQBittorrentClient(InstanceConfig{
+			Name:         "qb-async",
+			Type:         TypeQBittorrent,
+			Host:         srv.URL,
+			DownloadRoot: dlRoot,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		start := time.Now()
+		res, err := qb.RemoveTorrents(context.Background(), []string{hash}, true)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("RemoveTorrents failed: %v", err)
+		}
+		if res.RemovedDirs != 2 {
+			t.Fatalf("延迟 unlink 后应重试回收 Nested 与 Example.Movie.2025 共 2 层目录，实际=%+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(moviesDir, "Example.Movie.2025")); !os.IsNotExist(err) {
+			t.Fatalf("任务目录应已回收")
+		}
+		if _, err := os.Stat(keepFile); err != nil {
+			t.Fatalf("同级其他种子保留文件绝不可受影响: %v", err)
+		}
+		if elapsed >= asyncDeleteCleanupTimeout {
+			t.Fatalf("任务目录清空后应提前退出重试循环，实际耗时=%v (timeout=%v)", elapsed, asyncDeleteCleanupTimeout)
+		}
+	})
+
+	t.Run("transmission_delayed_unlink_recovers_empty_subdirs", func(t *testing.T) {
+		dlRoot := t.TempDir()
+		jobDir := filepath.Join(dlRoot, "Example.TR.Show")
+		if err := os.MkdirAll(jobDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		epFile := filepath.Join(jobDir, "S01E01.mkv")
+		if err := os.WriteFile(epFile, []byte("tr-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Transmission-Session-Id") == "" {
+				w.Header().Set("X-Transmission-Session-Id", "tr-async-sess")
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(body, &req)
+			switch req.Method {
+			case "torrent-get":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": "success",
+					"arguments": map[string]any{
+						"torrents": []map[string]any{
+							{"hashString": hash, "name": "Example.TR.Show", "downloadDir": dlRoot},
+						},
+					},
+				})
+			case "torrent-remove":
+				go func() {
+					time.Sleep(35 * time.Millisecond)
+					_ = os.Remove(epFile)
+				}()
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "success"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"result": "success"})
+			}
+		}))
+		defer srv.Close()
+
+		tr, err := NewTransmissionClient(InstanceConfig{
+			Name:         "tr-async",
+			Type:         TypeTransmission,
+			Host:         srv.URL,
+			DownloadRoot: dlRoot,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := tr.RemoveTorrents(context.Background(), []string{hash}, true)
+		if err != nil {
+			t.Fatalf("TR RemoveTorrents failed: %v", err)
+		}
+		if res.RemovedDirs != 1 {
+			t.Fatalf("TR 延迟 unlink 后期望回收 1 层目录，实际=%+v", res)
+		}
+		if _, err := os.Stat(jobDir); !os.IsNotExist(err) {
+			t.Fatalf("TR 任务目录应已回收")
+		}
+		if _, err := os.Stat(dlRoot); err != nil {
+			t.Fatalf("DownloadRoot 必须保留: %v", err)
+		}
+	})
+
+	t.Run("non_empty_dir_returns_within_bound_and_ctx_cancel_exits_promptly", func(t *testing.T) {
+		dlRoot := t.TempDir()
+		nonEmptyDir := filepath.Join(dlRoot, "StillOccupied")
+		if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		keepFile := filepath.Join(nonEmptyDir, "remain.mkv")
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. 真实非空保留文件在有界超时内按时返回，绝不无限等待且不删文件
+		start := time.Now()
+		removed := cleanupEmptyDirTreeWithRetry(context.Background(), []string{nonEmptyDir}, dlRoot)
+		elapsed := time.Since(start)
+		if removed != 0 {
+			t.Fatalf("非空目录不得被删除，实际 removed=%d", removed)
+		}
+		if _, err := os.Stat(keepFile); err != nil {
+			t.Fatalf("保留文件不得被删除: %v", err)
+		}
+		if elapsed > asyncDeleteCleanupTimeout+150*time.Millisecond {
+			t.Fatalf("非空目录重试超出有界超时上限: elapsed=%v", elapsed)
+		}
+
+		// 2. ctx 取消时立即退出
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 45*time.Millisecond)
+		defer cancel()
+		cStart := time.Now()
+		removed2 := cleanupEmptyDirTreeWithRetry(cancelCtx, []string{nonEmptyDir}, dlRoot)
+		cElapsed := time.Since(cStart)
+		if removed2 != 0 {
+			t.Fatalf("ctx 取消场景期望 removed=0，实际=%d", removed2)
+		}
+		if cElapsed >= asyncDeleteCleanupTimeout-50*time.Millisecond {
+			t.Fatalf("ctx 取消后应立即退出，实际耗时=%v", cElapsed)
 		}
 	})
 }

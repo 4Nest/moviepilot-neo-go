@@ -1157,7 +1157,7 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 
 	removedDirs := 0
 	if deleteFiles && len(cleanupDirs) > 0 && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
-		removedDirs = CleanupEmptyDirTree(cleanupDirs, q.cfg.DownloadRoot)
+		removedDirs = cleanupEmptyDirTreeWithRetry(ctx, cleanupDirs, q.cfg.DownloadRoot)
 	}
 	return &DeleteResult{
 		DeletedCount: len(clean),

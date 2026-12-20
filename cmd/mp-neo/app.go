@@ -2539,37 +2539,55 @@ func collectProtectedLibraryRootsForDownloader(ctx context.Context, database *db
 	return roots
 }
 
-// collectConfiguredLocalDownloadPaths 读取 Directories 配置中所有本地下载目录路径。
+// collectConfiguredLocalDownloadPaths 读取 Directories 配置中的本地下载目录路径：
+// 优先仅采集 monitor_type="downloader" 的本地下载目录规则，避免目录监控（monitor_type="monitor"）等非下载器目录
+// 与下载器目录混合求 LCA 时退化到包含媒体库的公共祖先目录；
+// 仅当不存在任何 monitor_type="downloader" 的本地目录规则时，再退回读取其余非 disabled/非 monitor 的本地候选，
+// 若仍为空再回退至其余本地候选（由调用方结合 isSafeDownloaderRoot 严格过滤媒体库祖先）。
 func collectConfiguredLocalDownloadPaths(ctx context.Context, database *db.DB) []string {
 	if database == nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, 8)
-	var out []string
-	add := func(raw string) {
+	normalizeLocalPath := func(raw string) string {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
-			return
+			return ""
 		}
 		if idx := strings.Index(trimmed, ":"); idx > 0 {
 			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
 			if prefix == "local" {
 				trimmed = strings.TrimSpace(trimmed[idx+1:])
 			} else if prefix == "u115" || prefix == "115" || prefix == "u139" || prefix == "139" || prefix == "139yun" || prefix == "cloud139" {
-				return
+				return ""
 			}
 		}
 		clean := filepath.Clean(trimmed)
 		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
-			return
+			return ""
+		}
+		return clean
+	}
+	appendUnique := func(dst []string, seen map[string]struct{}, clean string) []string {
+		if clean == "" {
+			return dst
 		}
 		key := strings.ToLower(filepath.ToSlash(clean))
 		if _, dup := seen[key]; dup {
-			return
+			return dst
 		}
 		seen[key] = struct{}{}
-		out = append(out, clean)
+		return append(dst, clean)
 	}
+
+	var (
+		downloaderOnly []string
+		otherNonMon    []string
+		monitorOnly    []string
+	)
+	seenDL := make(map[string]struct{}, 8)
+	seenOther := make(map[string]struct{}, 8)
+	seenMon := make(map[string]struct{}, 8)
+
 	if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
 		if arr, ok := raw.([]any); ok {
 			for _, it := range arr {
@@ -2581,11 +2599,32 @@ func collectConfiguredLocalDownloadPaths(ctx context.Context, database *db.DB) [
 				if srcStorage != "" && srcStorage != "local" {
 					continue
 				}
-				add(firstMapString(m, "download_path", "dir_src_path"))
+				clean := normalizeLocalPath(firstMapString(m, "download_path", "dir_src_path"))
+				if clean == "" {
+					continue
+				}
+				monType := strings.ToLower(strings.TrimSpace(firstMapString(m, "monitor_type")))
+				switch monType {
+				case "downloader":
+					downloaderOnly = appendUnique(downloaderOnly, seenDL, clean)
+				case "disabled":
+					continue
+				case "monitor":
+					monitorOnly = appendUnique(monitorOnly, seenMon, clean)
+				default:
+					// 兼容未显式填写 monitor_type 或设为 all/manual 的存量目录配置
+					otherNonMon = appendUnique(otherNonMon, seenOther, clean)
+				}
 			}
 		}
 	}
-	return out
+	if len(downloaderOnly) > 0 {
+		return downloaderOnly
+	}
+	if len(otherNonMon) > 0 {
+		return otherNonMon
+	}
+	return monitorOnly
 }
 
 // isSafeDownloaderRoot 校验候选 DownloadRoot 严守安全边界：
@@ -2722,8 +2761,21 @@ func resolveDownloaderDownloadRoot(
 		}
 	}
 
-	// 若合并后跨盘无安全 LCA，按优先级逐组求安全根
+	// 若合并后跨盘或混入不兼容根导致全集 LCA 不安全，按优先级逐组求安全根（优先锚定当前下载器自身路径）
 	if mappedSave != "" {
+		matchedSub := []string{mappedSave}
+		for _, dp := range safeDirDownloads {
+			if lca := commonSafeParentDir([]string{mappedSave, dp}); lca != "" {
+				if _, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+					matchedSub = append(matchedSub, dp)
+				}
+			}
+		}
+		if lca := commonSafeParentDir(matchedSub); lca != "" {
+			if clean, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+				return clean
+			}
+		}
 		return mappedSave
 	}
 	if len(mappingLocalRoots) > 0 {
@@ -2744,6 +2796,34 @@ func resolveDownloaderDownloadRoot(
 		}
 		if len(safeDirDownloads) == 1 {
 			return safeDirDownloads[0]
+		}
+		// 若存在多个下载器目录但全集 LCA 越界，尝试以 mappedBTSave 匹配或找最大安全公共子集，绝不返回媒体库祖先路径
+		if mappedBTSave != "" {
+			return mappedBTSave
+		}
+		bestRoot := ""
+		bestCover := 0
+		for i := range safeDirDownloads {
+			group := []string{safeDirDownloads[i]}
+			for j := range safeDirDownloads {
+				if i == j {
+					continue
+				}
+				if lca := commonSafeParentDir([]string{safeDirDownloads[i], safeDirDownloads[j]}); lca != "" {
+					if _, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok {
+						group = append(group, safeDirDownloads[j])
+					}
+				}
+			}
+			if lca := commonSafeParentDir(group); lca != "" {
+				if clean, ok := isSafeDownloaderRoot(lca, protectedLibRoots); ok && len(group) > bestCover {
+					bestCover = len(group)
+					bestRoot = clean
+				}
+			}
+		}
+		if bestRoot != "" {
+			return bestRoot
 		}
 	}
 	if mappedBTSave != "" {

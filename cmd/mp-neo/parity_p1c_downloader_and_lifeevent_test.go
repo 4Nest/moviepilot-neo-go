@@ -157,6 +157,86 @@ func TestParityP1C_D402_LoadDownloadersDownloadRootAndCleanup(t *testing.T) {
 	}
 }
 
+func TestParityP1C_D402_MixedMonitorTypeDownloadRootIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	mediaBase := filepath.Join(tmpDir, "media")
+	dlRoot := filepath.Join(mediaBase, "downloads")
+	watchSrc := filepath.Join(mediaBase, "watch_src")
+	libRoot := filepath.Join(mediaBase, "library")
+	for _, p := range []string{dlRoot, watchSrc, libRoot} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: filepath.Join(tmpDir, "p1c_d402_mix.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：混合 monitor_type=downloader (/media/downloads) + monitor_type=monitor (/media/watch_src) + 媒体库 (/media/library)
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":            "dl-rule",
+			"monitor_type":    "downloader",
+			"storage":         "local",
+			"download_path":   dlRoot,
+			"library_storage": "local",
+			"library_path":    libRoot,
+		},
+		map[string]any{
+			"name":            "watch-rule",
+			"monitor_type":    "monitor",
+			"storage":         "local",
+			"download_path":   watchSrc,
+			"library_storage": "local",
+			"library_path":    libRoot,
+		},
+	})
+	_ = database.SetConfig(ctx, "Downloaders", []any{
+		map[string]any{
+			"name":    "qb-mix",
+			"type":    "qbittorrent",
+			"enabled": true,
+			"default": true,
+			"config": map[string]any{
+				"host": "http://127.0.0.1:18080",
+			},
+		},
+	})
+
+	mgr := downloader.NewMultiManager(nil)
+	loadDownloadersFromDB(ctx, database, mgr, nil)
+	cfg, ok := mgr.GetConfig("qb-mix")
+	if !ok {
+		t.Fatal("qb-mix 未注册")
+	}
+	if cfg.DownloadRoot != dlRoot {
+		t.Fatalf("混合 monitor_type 场景下 DownloadRoot 必须精准命中 %q，绝不可被 monitor 规则污染退化为空，实际=%q", dlRoot, cfg.DownloadRoot)
+	}
+
+	// 场景 2：多个 downloader 子目录 (/media/downloads/movies + /media/downloads/tv) + monitor (/media/watch_src)
+	dlMovies := filepath.Join(dlRoot, "movies")
+	dlTV := filepath.Join(dlRoot, "tv")
+	_ = os.MkdirAll(dlMovies, 0o755)
+	_ = os.MkdirAll(dlTV, 0o755)
+	_ = database.SetConfig(ctx, "Directories", []any{
+		map[string]any{"name": "dl-m", "monitor_type": "downloader", "storage": "local", "download_path": dlMovies, "library_storage": "local", "library_path": libRoot},
+		map[string]any{"name": "dl-t", "monitor_type": "downloader", "storage": "local", "download_path": dlTV, "library_storage": "local", "library_path": libRoot},
+		map[string]any{"name": "watch", "monitor_type": "monitor", "storage": "local", "download_path": watchSrc, "library_storage": "local", "library_path": libRoot},
+	})
+	loadDownloadersFromDB(ctx, database, mgr, nil)
+	cfg2, _ := mgr.GetConfig("qb-mix")
+	if cfg2.DownloadRoot != dlRoot {
+		t.Fatalf("多 downloader 子目录场景应聚合为安全公共根 %q，实际=%q", dlRoot, cfg2.DownloadRoot)
+	}
+}
+
 func TestParityP1C_D801_Cloud115LifeEventDirSync(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
