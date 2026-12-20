@@ -143,6 +143,115 @@ func (s *Server) CloseDownloadBackfill() {
 	s.dlBackfillWG.Wait()
 }
 
+func (s *Server) initBackgroundTransfers() {
+	s.bgTransferInitOnce.Do(func() {
+		s.bgTransferCtx, s.bgTransferCancel = context.WithCancel(context.Background())
+		s.bgTransferDrainCh = make(chan struct{})
+	})
+}
+
+// SetBackgroundTransferGraceTimeout 设置后台批量整理停机宽限等待上限（零值按 ctx 剩余预算自动切分）。
+func (s *Server) SetBackgroundTransferGraceTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.bgTransferMu.Lock()
+	s.bgTransferGrace = d
+	s.bgTransferMu.Unlock()
+}
+
+func (s *Server) tryBeginBackgroundTransfer() (context.Context, <-chan struct{}, bool) {
+	s.initBackgroundTransfers()
+	s.bgTransferMu.Lock()
+	if s.bgTransferClosed {
+		s.bgTransferMu.Unlock()
+		return nil, nil, false
+	}
+	s.bgTransferWG.Add(1)
+	ctx := s.bgTransferCtx
+	drainCh := s.bgTransferDrainCh
+	s.bgTransferMu.Unlock()
+	return ctx, drainCh, true
+}
+
+func computeAPIShutdownGrace(ctx context.Context, limit time.Duration, fallback time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0
+		}
+		grace := rem * 60 / 100
+		if grace <= 0 {
+			grace = rem / 2
+		}
+		if limit > 0 && grace > limit {
+			grace = limit
+		}
+		return grace
+	}
+	if limit > 0 {
+		return limit
+	}
+	return fallback
+}
+
+// CloseBackgroundTransfers 停止接收新的 background=true 后台批量整理任务，
+// 在宽限窗口内等待在途批次的当前整理项安全落盘并跳过未开始排队项，宽限超时后强制取消并等待收尾退出。
+func (s *Server) CloseBackgroundTransfers(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.initBackgroundTransfers()
+
+	s.bgTransferMu.Lock()
+	if !s.bgTransferClosed {
+		s.bgTransferClosed = true
+		close(s.bgTransferDrainCh)
+	}
+	graceLimit := s.bgTransferGrace
+	s.bgTransferMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.bgTransferWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.bgTransferCancel()
+		return nil
+	default:
+	}
+
+	grace := computeAPIShutdownGrace(ctx, graceLimit, 2*time.Second)
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-done:
+			timer.Stop()
+			s.bgTransferCancel()
+			return nil
+		case <-ctx.Done():
+			timer.Stop()
+			s.bgTransferCancel()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	s.bgTransferCancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *Server) getDownloadOverlayCache(key string) (any, bool) {
 	if s.deps.Cache != nil {
 		return s.deps.Cache.Get(key)
@@ -2804,7 +2913,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	strmRuntimeCfg := s.currentStrmRuntimeConfig(r)
 	manualStagingPrefixes := append([]string(nil), strmRuntimeCfg.StagingPrefixes...)
 
-	executeBatch := func(runCtx context.Context, queueKeys []string, itemCtxs []context.Context, itemCancels []context.CancelFunc) manualBatchSummary {
+	executeBatch := func(runCtx context.Context, drainCh <-chan struct{}, queueKeys []string, itemCtxs []context.Context, itemCancels []context.CancelFunc) manualBatchSummary {
 		usedManualCompanions := make(map[string]bool, len(items)*2)
 		usedManualBlurayTargets := make(map[string]int, len(items))
 		cloudDirItemsCache := make(map[string][]cloud115.FileItem, len(preloadedU115Dirs))
@@ -2903,6 +3012,22 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			itemCtx := runCtx
 			if idx < len(itemCtxs) && itemCtxs[idx] != nil {
 				itemCtx = itemCtxs[idx]
+			}
+			// 若服务已进入优雅停机排空期，不再启动尚未开始的后续排队项（当前已进入执行中的项会在宽限期内安全落盘）
+			if drainCh != nil {
+				select {
+				case <-drainCh:
+					cancelledCount++
+					if qKey != "" && s.deps.TransferChain != nil {
+						s.deps.TransferChain.RemovePendingTask(qKey)
+					}
+					if transferLog != nil {
+						transferLog.InfoContext(runCtx, fmt.Sprintf("服务正在停机，已跳过尚未开始的后台整理项：%s", filepath.Base(it.Path)),
+							"src", it.Path)
+					}
+					continue
+				default:
+				}
 			}
 			// 若该排队项在等待期间已被用户从队列取消，或服务停机，立即清理占位并跳过
 			if itemCtx.Err() != nil {
@@ -3508,9 +3633,40 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		return summary
 	}
 
-	// 后台队列模式：立即将所有待整理项注册到活跃整理列表（支持整理页/顶栏实时进度与单项取消），随后异步顺序执行
+	// 后台队列模式：立即将所有待整理项注册到活跃整理列表（支持整理页/顶栏实时进度与单项取消），随后异步顺序执行并纳入停机追踪
 	if req.Background {
-		bgCtx := logging.WithTraceID(s.deps.TransferChain.BackgroundContext(), traceID)
+		if s.deps.TransferChain != nil && s.deps.TransferChain.IsClosing() {
+			writeJSON(w, http.StatusServiceUnavailable, APIResponse{
+				Success: false,
+				Message: "服务正在停机，暂不接受新的后台整理任务",
+			})
+			return
+		}
+		baseBgCtx, bgDrainCh, ok := s.tryBeginBackgroundTransfer()
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, APIResponse{
+				Success: false,
+				Message: "服务正在停机，暂不接受新的后台整理任务",
+			})
+			return
+		}
+		batchCtx, batchCancel := context.WithCancel(baseBgCtx)
+		stopChainCancel := func() bool { return false }
+		if s.deps.TransferChain != nil {
+			if chainBgCtx := s.deps.TransferChain.BackgroundContext(); chainBgCtx != nil {
+				stopChainCancel = context.AfterFunc(chainBgCtx, batchCancel)
+			}
+		}
+		started := false
+		defer func() {
+			if !started {
+				stopChainCancel()
+				batchCancel()
+				s.bgTransferWG.Done()
+			}
+		}()
+
+		bgCtx := logging.WithTraceID(batchCtx, traceID)
 		queueKeys := make([]string, len(items))
 		itemCtxs := make([]context.Context, len(items))
 		itemCancels := make([]context.CancelFunc, len(items))
@@ -3567,8 +3723,12 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			}, itemCancel)
 		}
 
+		started = true
 		go func() {
-			_ = executeBatch(bgCtx, queueKeys, itemCtxs, itemCancels)
+			defer s.bgTransferWG.Done()
+			defer stopChainCancel()
+			defer batchCancel()
+			_ = executeBatch(bgCtx, bgDrainCh, queueKeys, itemCtxs, itemCancels)
 		}()
 
 		writeJSON(w, http.StatusOK, APIResponse{
@@ -3583,7 +3743,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary := executeBatch(ctx, nil, nil, nil)
+	summary := executeBatch(ctx, nil, nil, nil, nil)
 	outcomes := summary.outcomes
 	failedMsgs := summary.failedMsgs
 	rapidCount := summary.rapidCount

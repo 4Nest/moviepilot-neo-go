@@ -430,10 +430,15 @@ type TransferChainDeps struct {
 	HistoryStore        TransferHistoryStore
 	Refresher           domain.MediaServerRefresher
 	Scraper             TransferMetadataScraper
-	Events              domain.EventPublisher
-	Logger              *slog.Logger
-	UploadPolicy        *domain.Cloud115UploadPolicy
+	Events               domain.EventPublisher
+	Logger               *slog.Logger
+	UploadPolicy         *domain.Cloud115UploadPolicy
+	// ShutdownGraceTimeout 指定优雅停机等待在途异步上传与整理收尾的最大宽限时长（零值按 ctx 剩余预算自动切分）。
+	ShutdownGraceTimeout time.Duration
 }
+
+// ErrTransferChainClosed 表示整理链已进入停机排空阶段，拒绝接收新的整理或异步上传任务。
+var ErrTransferChainClosed = errors.New("整理链正在关闭，暂不接受新任务")
 
 // ActiveTransferTask 描述当前正在整理/上传/延迟等待秒传中的任务实时快照（供 /api/v1/transfer/queue 展示进度条）。
 type ActiveTransferTask struct {
@@ -482,16 +487,22 @@ type activeTaskControl struct {
 
 // TransferChain 统一本地上传、115 秒传/延迟秒传调度与云端先改名后秒移整理状态机。
 type TransferChain struct {
-	mu         sync.RWMutex
-	deps       TransferChainDeps
-	policy     domain.Cloud115UploadPolicy
-	active     map[string]ActiveTransferTask
-	controls   map[string]*activeTaskControl
-	asyncPaths map[string]string // 异步/延迟秒传任务按 MediaRelPath 轻量去重表（避免长持 PathMutex）
-	batchDepth int
-	uploadSem  *keylock.DynamicSemaphore
-	bgCtx      context.Context
-	bgCancel   context.CancelFunc
+	mu            sync.RWMutex
+	deps          TransferChainDeps
+	policy        domain.Cloud115UploadPolicy
+	active        map[string]ActiveTransferTask
+	controls      map[string]*activeTaskControl
+	asyncPaths    map[string]string // 异步/延迟秒传任务按 MediaRelPath 轻量去重表（避免长持 PathMutex）
+	batchDepth    int
+	uploadSem     *keylock.DynamicSemaphore
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	closing       bool
+	closingAtomic atomic.Bool
+	drainCh       chan struct{}
+	drainOnce     sync.Once
+	bgWG          sync.WaitGroup
+	graceTimeout  time.Duration
 }
 
 // NewTransferChain 创建统一整理状态机。
@@ -505,33 +516,151 @@ func NewTransferChain(deps TransferChainDeps) *TransferChain {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &TransferChain{
-		deps:       deps,
-		policy:     pol,
-		active:     make(map[string]ActiveTransferTask),
-		controls:   make(map[string]*activeTaskControl),
-		asyncPaths: make(map[string]string),
-		uploadSem:  keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
-		bgCtx:      bgCtx,
-		bgCancel:   bgCancel,
+		deps:         deps,
+		policy:       pol,
+		active:       make(map[string]ActiveTransferTask),
+		controls:     make(map[string]*activeTaskControl),
+		asyncPaths:   make(map[string]string),
+		uploadSem:    keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
+		drainCh:      make(chan struct{}),
+		graceTimeout: deps.ShutdownGraceTimeout,
 	}
 }
 
-// Close 取消全部后台异步上传与延迟秒传等待协程（供优雅停机调用）。
+// IsClosing 返回整理链是否已进入停机排空状态。
+func (c *TransferChain) IsClosing() bool {
+	if c == nil {
+		return false
+	}
+	return c.closingAtomic.Load()
+}
+
+func (c *TransferChain) tryBeginTrackedTask() bool {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return false
+	}
+	c.bgWG.Add(1)
+	c.mu.Unlock()
+	return true
+}
+
+func (c *TransferChain) cancelAllBg() {
+	if c.bgCancel != nil {
+		c.bgCancel()
+	}
+	c.mu.RLock()
+	cancels := make([]context.CancelFunc, 0, len(c.controls))
+	for _, ctrl := range c.controls {
+		if ctrl != nil && ctrl.cancel != nil {
+			cancels = append(cancels, ctrl.cancel)
+		}
+	}
+	c.mu.RUnlock()
+	for _, cancelFn := range cancels {
+		cancelFn()
+	}
+}
+
+func computeShutdownGrace(ctx context.Context, limit time.Duration, fallback time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0
+		}
+		// 60% 预算用于等待在途任务优雅完成，留 40% 给强制 cancel 后保存断点与回调收尾
+		grace := rem * 60 / 100
+		if grace <= 0 {
+			grace = rem / 2
+		}
+		if limit > 0 && grace > limit {
+			grace = limit
+		}
+		return grace
+	}
+	if limit > 0 {
+		return limit
+	}
+	return fallback
+}
+
+// CloseContext 优雅关闭整理链：
+// 1. 立即停止接收新任务，并唤醒处于延迟秒传/重试退避休眠中的任务安全退出（不写假失败历史）；
+// 2. 在可控宽限超时窗口内等待真正在途的异步上传与整理收尾任务优雅完成；
+// 3. 若宽限超时仍有在途任务，强制取消其上下文触发断点保存，并继续等待全部收尾（含 OnAsyncComplete）退出直至 ctx 截止。
+func (c *TransferChain) CloseContext(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.mu.Lock()
+	c.closing = true
+	c.closingAtomic.Store(true)
+	graceLimit := c.graceTimeout
+	drainCh := c.drainCh
+	c.mu.Unlock()
+
+	if drainCh != nil {
+		c.drainOnce.Do(func() {
+			close(drainCh)
+		})
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.bgWG.Wait()
+		close(done)
+	}()
+
+	// 无在途任务时零延迟直接收尾退出
+	select {
+	case <-done:
+		c.cancelAllBg()
+		return nil
+	default:
+	}
+
+	// 阶段 1：宽限期内等待在途上传/整理收尾任务优雅完成，不立即 cancel
+	grace := computeShutdownGrace(ctx, graceLimit, 2*time.Second)
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case <-done:
+			timer.Stop()
+			c.cancelAllBg()
+			return nil
+		case <-ctx.Done():
+			timer.Stop()
+			c.cancelAllBg()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	// 阶段 2：宽限超时，强制 cancel 触发 115 分片保存断点并继续等待全部收尾退出
+	c.cancelAllBg()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close 优雅关闭全部后台异步上传与延迟秒传等待协程（默认 5 秒停机预算，等待收尾退出）。
 func (c *TransferChain) Close() {
 	if c == nil {
 		return
 	}
-	if c.bgCancel != nil {
-		c.bgCancel()
-	}
-	c.mu.Lock()
-	for _, ctrl := range c.controls {
-		if ctrl != nil && ctrl.cancel != nil {
-			ctrl.cancel()
-		}
-	}
-	c.controls = make(map[string]*activeTaskControl)
-	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = c.CloseContext(ctx)
 }
 
 // SetUploadPolicy 热更新 115 秒传与分片上传策略（零重启生效）。
@@ -969,6 +1098,11 @@ func (c *TransferChain) resolveStagingPrefixes(taskPrefixes []string) []string {
 // 4. 写存量 transferhistory（零改列）+ 写 strm_record(transfer_id, cloud_uploaded=true) 保种安全锁；
 // 5. 原子写本地 .strm、触发媒体服局部刷新并广播 EventTransferComplete / EventTransferFailed。
 func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*TransferOutcome, error) {
+	if !c.tryBeginTrackedTask() {
+		return nil, ErrTransferChainClosed
+	}
+	defer c.bgWG.Done()
+
 	startedAt := time.Now()
 	srcBase := filepath.Base(strings.TrimSpace(task.SrcPath))
 	if srcBase == "" || srcBase == "." {
@@ -1188,15 +1322,13 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 
 		if isBlurayDir {
 			if task.AsyncUpload {
+				if !c.tryBeginTrackedTask() {
+					return nil, ErrTransferChainClosed
+				}
 				bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
+				stopParentCancel := func() bool { return false }
 				if c.bgCtx != nil {
-					go func() {
-						select {
-						case <-c.bgCtx.Done():
-							bgCancel()
-						case <-bgCtx.Done():
-						}
-					}()
+					stopParentCancel = context.AfterFunc(c.bgCtx, bgCancel)
 				}
 				c.registerControl(trackKey, &activeTaskControl{cancel: bgCancel})
 				upModeForStorage, _ := cloudUploadModesForStorage(storageSlug)
@@ -1214,7 +1346,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				c.mu.Unlock()
 
 				handedOff = true
-				go c.runAsyncCloud115BlurayDir(bgCtx, bgCancel, trackKey, task, rel, proj, storageSlug, transferSource, cloudPath, pendingCloudDelete, startedAt)
+				go c.runAsyncCloud115BlurayDir(bgCtx, bgCancel, stopParentCancel, trackKey, task, rel, proj, storageSlug, transferSource, cloudPath, pendingCloudDelete, startedAt)
 
 				outcome.Status = true
 				outcome.Queued = true
@@ -1304,16 +1436,16 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 
 			if shouldDelay || task.AsyncUpload {
+				if !c.tryBeginTrackedTask() {
+					return nil, ErrTransferChainClosed
+				}
 				// 移交后台长生命周期协程：立即释放 HTTP 阻塞，并通过 /api/v1/transfer/queue 实时推送进度条/倒计时
 				bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
-				// 若全局管理器停机，联动取消后台任务
-				go func() {
-					select {
-					case <-c.bgCtx.Done():
-						bgCancel()
-					case <-bgCtx.Done():
-					}
-				}()
+				// 若全局管理器强制停机，通过 AfterFunc 零泄漏联动取消后台任务
+				stopParentCancel := func() bool { return false }
+				if c.bgCtx != nil {
+					stopParentCancel = context.AfterFunc(c.bgCtx, bgCancel)
+				}
 				forceCh := make(chan struct{}, 1)
 				c.registerControl(trackKey, &activeTaskControl{
 					cancel:      bgCancel,
@@ -1390,7 +1522,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					}
 				}
 				handedOff = true
-				go c.runAsyncCloud115Upload(bgCtx, bgCancel, trackKey, forceCh, shouldDelay, srcExistedAtEnqueue, policy,
+				go c.runAsyncCloud115Upload(bgCtx, bgCancel, stopParentCancel, trackKey, forceCh, shouldDelay, srcExistedAtEnqueue, policy,
 					task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, progressExec, startedAt)
 
 				outcome.Status = true
@@ -2421,6 +2553,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 func (c *TransferChain) runAsyncCloud115Upload(
 	bgCtx context.Context,
 	bgCancel context.CancelFunc,
+	stopParentCancel func() bool,
 	trackKey string,
 	forceCh <-chan struct{},
 	shouldDelay bool,
@@ -2439,10 +2572,18 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		finalErr     error
 	)
 	defer func() {
+		defer c.bgWG.Done()
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
 		bgCancel()
 		c.trackEnd(trackKey)
 		if task.OnAsyncComplete != nil {
-			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cbTimeout := 15 * time.Second
+			if c.IsClosing() {
+				cbTimeout = 3 * time.Second
+			}
+			cbCtx, cbCancel := context.WithTimeout(context.Background(), cbTimeout)
 			defer cbCancel()
 			task.OnAsyncComplete(cbCtx, finalOutcome, finalErr)
 		}
@@ -2451,9 +2592,10 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	outcome := &TransferOutcome{MediaRelPath: rel, DestStorage: storageSlug}
 	cloudName := cloudStorageDisplayName(storageSlug)
 	cloudPrefix := cloudStorageLabelPrefix(storageSlug)
+	drainCh := c.drainCh
 
 	recordUserCanceled := func(reason string) {
-		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
+		isShutdown := c.IsClosing() || (c.bgCtx != nil && c.bgCtx.Err() != nil)
 		if isShutdown {
 			// 服务优雅停机/热更新重启时不写假失败历史，亦不提前贴「已整理」标签，重启后由自动整理巡检自动接管续跑
 			finalErr = context.Canceled
@@ -2518,6 +2660,13 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			timer := time.NewTimer(waitDur)
 			forced := false
 			select {
+			case <-drainCh:
+				timer.Stop()
+				if c.deps.Logger != nil {
+					c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("服务优雅停机，暂停延迟秒传等待任务（重启后自动续跑）：%s", srcBase), "src", task.SrcPath, "rel_path", rel.String())
+				}
+				recordUserCanceled("服务停机取消延迟秒传等待任务")
+				return
 			case <-bgCtx.Done():
 				timer.Stop()
 				if c.deps.Logger != nil {
@@ -2589,6 +2738,12 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		}
 	}
 
+	// 若服务已进入停机排空阶段，延迟等待结束后不再新启分片上传（重启后自动接管）
+	if shouldDelay && c.IsClosing() {
+		recordUserCanceled("服务停机跳过启动分片上传")
+		return
+	}
+
 	// 2. 进入并发上传信号量控制 + 自动重试实传（分片断点续传，每次尝试内短持上传槽位与路径锁，重试休眠期立即释放槽位）
 	maxAttempts := 1 + policy.UploadRetryCount
 	if maxAttempts < 1 {
@@ -2601,7 +2756,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if bgCtx.Err() != nil {
+		if bgCtx.Err() != nil || (attempt > 1 && c.IsClosing()) {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消%s分片上传任务（已传分片已保留续传）：%s", cloudName, srcBase), "src", task.SrcPath)
 			}
@@ -2693,6 +2848,10 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			})
 			rt := time.NewTimer(retryWait)
 			select {
+			case <-drainCh:
+				rt.Stop()
+				recordUserCanceled(fmt.Sprintf("服务停机取消%s上传重试任务", cloudName))
+				return
 			case <-bgCtx.Done():
 				rt.Stop()
 				recordUserCanceled(fmt.Sprintf("用户已取消%s上传重试任务", cloudName))
@@ -2711,6 +2870,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 func (c *TransferChain) runAsyncCloud115BlurayDir(
 	bgCtx context.Context,
 	bgCancel context.CancelFunc,
+	stopParentCancel func() bool,
 	trackKey string,
 	task TransferTask,
 	rel domain.MediaRelPath,
@@ -2723,17 +2883,25 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	var finalOutcome *TransferOutcome
 	var finalErr error
 	defer func() {
+		defer c.bgWG.Done()
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
 		bgCancel()
 		c.trackEnd(trackKey)
 		if task.OnAsyncComplete != nil {
-			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cbTimeout := 15 * time.Second
+			if c.IsClosing() {
+				cbTimeout = 3 * time.Second
+			}
+			cbCtx, cbCancel := context.WithTimeout(context.Background(), cbTimeout)
 			defer cbCancel()
 			task.OnAsyncComplete(cbCtx, finalOutcome, finalErr)
 		}
 	}()
 
 	recordUserCanceled := func(reason string) {
-		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
+		isShutdown := c.IsClosing() || (c.bgCtx != nil && c.bgCtx.Err() != nil)
 		if isShutdown {
 			// 服务优雅停机/热更新重启时不写假失败历史，重启后由自动整理巡检接管续跑
 			finalErr = context.Canceled
@@ -2798,7 +2966,7 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	finalOutcome, finalErr = c.executeCloud115BlurayDir(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
 	if finalErr != nil && bgCtx.Err() != nil {
 		// 若执行途中因用户取消/服务停机中断，确保按统一语义处理历史记录
-		if c.bgCtx != nil && c.bgCtx.Err() != nil {
+		if c.IsClosing() || (c.bgCtx != nil && c.bgCtx.Err() != nil) {
 			finalOutcome = nil
 			finalErr = context.Canceled
 		} else if finalOutcome == nil || finalOutcome.TransferID == 0 {
