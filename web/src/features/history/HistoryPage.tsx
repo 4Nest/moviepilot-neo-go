@@ -494,6 +494,8 @@ export default function HistoryPage() {
       return { list, total }
     },
     placeholderData: keepPreviousData,
+    // 首页默认视图在前台每 5s 自动轻刷新，确保毫秒级同盘 move 等快速整理落盘后无需手动刷新即可可见
+    refetchInterval: page === 1 && !hasActiveFilters ? 5000 : false,
   })
 
   const queueQ = useTransferQueue(true)
@@ -1346,13 +1348,17 @@ export default function HistoryPage() {
   const renderActiveQueueDesktopRow = (qItem: ActiveTransferQueueItem) => {
     const badge = getStageBadgeMeta(qItem)
     const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
-    const isUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+    const isCloudUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+    const isLocalTransfer = qItem.state === 'moving' || qItem.state === 'copying'
+    const isTransferring = isCloudUploading || isLocalTransfer
     const isWaiting = qItem.state === 'waiting_rapid'
     const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
     const speedText = formatSpeed(qItem.speed_bps)
     const etaText = formatDurationShort(qItem.eta_seconds)
     const totalBytes = qItem.total_bytes || 0
     const uploadedBytes = qItem.uploaded_bytes || 0
+    const hasByteProgress = isCloudUploading || (isLocalTransfer && (pct > 0 || uploadedBytes > 0))
+    const isIndeterminate = isChecking || ((isLocalTransfer || qItem.state === 'running') && !hasByteProgress)
     const isBusy = queueBusyKey === qItem.key
 
     const synthItem: TransferHistoryItem = {
@@ -1375,7 +1381,10 @@ export default function HistoryPage() {
     const destStorageLabel = getStorageLabel(qItem.dest_storage || 'u115')
 
     const metaSegments: string[] = []
-    if (isUploading) {
+    if (isTransferring) {
+      if (qItem.stage_label && (qItem.state === 'completing' || (isLocalTransfer && !speedText))) {
+        metaSegments.push(qItem.stage_label)
+      }
       if (speedText) metaSegments.push(speedText)
       if (etaText) metaSegments.push(`剩余 ${etaText}`)
       if (qItem.total_parts && qItem.total_parts > 0) {
@@ -1397,7 +1406,7 @@ export default function HistoryPage() {
     }
 
     const sizeProgressText =
-      isUploading && totalBytes > 0
+      hasByteProgress && totalBytes > 0 && uploadedBytes > 0
         ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
         : totalBytes > 0
           ? formatBytes(totalBytes, 2)
@@ -1510,7 +1519,7 @@ export default function HistoryPage() {
                 aria-label={`${qItem.title || '整理任务'} 进度`}
                 className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
               >
-                {isChecking ? (
+                {isIndeterminate ? (
                   <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
                 ) : isWaiting ? (
                   <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
@@ -1520,7 +1529,7 @@ export default function HistoryPage() {
                       'h-full rounded-full transition-[width] duration-300 ease-out',
                       qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
                     )}
-                    style={{ width: `${Math.max(pct, isUploading ? 2 : 0)}%` }}
+                    style={{ width: `${Math.max(pct, hasByteProgress ? 2 : 0)}%` }}
                   />
                 )}
               </div>
@@ -1558,8 +1567,10 @@ export default function HistoryPage() {
                   badge.className,
                 )}
               >
-                {isUploading ? (
+                {isCloudUploading ? (
                   <CloudUpload className="h-3 w-3 shrink-0" />
+                ) : isLocalTransfer ? (
+                  <HardDrive className="h-3 w-3 shrink-0" />
                 ) : isWaiting ? (
                   <Clock className="h-3 w-3 shrink-0" />
                 ) : isChecking ? (
@@ -1567,7 +1578,7 @@ export default function HistoryPage() {
                 ) : null}
                 {badge.label}
               </span>
-              {isUploading && (
+              {hasByteProgress && (
                 <span className="text-[12px] font-semibold tabular-nums text-[var(--fg-primary)]">
                   {pct.toFixed(1)}%
                 </span>
@@ -2145,13 +2156,16 @@ export default function HistoryPage() {
             {visibleActiveQueueItems.map(qItem => {
               const badge = getStageBadgeMeta(qItem)
               const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
-              const isUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+              const isCloudUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+              const isLocalTransfer = qItem.state === 'moving' || qItem.state === 'copying'
               const isWaiting = qItem.state === 'waiting_rapid'
               const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
               const speedText = formatSpeed(qItem.speed_bps)
               const etaText = formatDurationShort(qItem.eta_seconds)
               const totalBytes = qItem.total_bytes || 0
               const uploadedBytes = qItem.uploaded_bytes || 0
+              const hasByteProgress = isCloudUploading || (isLocalTransfer && (pct > 0 || uploadedBytes > 0))
+              const isIndeterminate = isChecking || ((isLocalTransfer || qItem.state === 'running') && !hasByteProgress)
               const synthItem: TransferHistoryItem = {
                 id: -1,
                 title: qItem.title,
@@ -2198,14 +2212,14 @@ export default function HistoryPage() {
                         <span className={cn('px-1.5 py-[1px] rounded-md mp-text-ui font-medium', badge.className)}>
                           {badge.label}
                         </span>
-                        {isUploading && (
+                        {hasByteProgress && (
                           <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
                             {pct.toFixed(1)}%
                           </span>
                         )}
                         {totalBytes > 0 && (
                           <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                            {isUploading
+                            {hasByteProgress && uploadedBytes > 0
                               ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
                               : formatBytes(totalBytes, 2)}
                           </span>
@@ -2247,7 +2261,7 @@ export default function HistoryPage() {
                     aria-label={`${qItem.title || '整理任务'} 进度`}
                     className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
                   >
-                    {isChecking ? (
+                    {isIndeterminate ? (
                       <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
                     ) : isWaiting ? (
                       <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
@@ -2257,7 +2271,7 @@ export default function HistoryPage() {
                           'h-full rounded-full transition-[width] duration-300 ease-out',
                           qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
                         )}
-                        style={{ width: `${Math.max(pct, isUploading ? 2 : 0)}%` }}
+                        style={{ width: `${Math.max(pct, hasByteProgress ? 2 : 0)}%` }}
                       />
                     )}
                   </div>

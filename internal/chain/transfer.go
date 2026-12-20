@@ -292,6 +292,27 @@ type LocalTransferModeAwareExecutor interface {
 	TransferLocalWithOutcome(ctx context.Context, srcPath, destPath string, mode TransferMode) (actualMode TransferMode, fallbackWarning string, err error)
 }
 
+// LocalTransferProgress 描述本地文件复制或跨盘移动过程中的实时字节级进度。
+type LocalTransferProgress struct {
+	Stage            string // moving | copying | linking
+	TransferredBytes int64
+	TotalBytes       int64
+	Percent          float64
+	SpeedBytesPerSec int64
+	ETASeconds       int64
+}
+
+// LocalTransferProgressExecutor 是 LocalTransferExecutor 的可选增强接口，
+// 支持在跨盘移动或本地复制过程中实时上报字节进度与速率，供 /api/v1/transfer/queue 展示进度条。
+type LocalTransferProgressExecutor interface {
+	TransferLocalWithProgress(
+		ctx context.Context,
+		srcPath, destPath string,
+		mode TransferMode,
+		onProgress func(LocalTransferProgress),
+	) (actualMode TransferMode, fallbackWarning string, err error)
+}
+
 // CloudUploadResult 描述本地文件上传/秒传 115 后的远端身份。
 type CloudUploadResult struct {
 	RemoteFileID string
@@ -1614,11 +1635,31 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 			}
 			requestedMode := task.Mode
-			if awareExec, ok := c.deps.LocalExec.(LocalTransferModeAwareExecutor); ok {
-				actualMode, fallbackWarn, err := awareExec.TransferLocalWithOutcome(ctx, task.SrcPath, destPath, task.Mode)
-				if err != nil {
-					return c.failTask(ctx, task, outcome, err, startedAt)
-				}
+			initLocalState, initLocalLabel := localTransferStageMeta(requestedMode)
+			c.updateActive(trackKey, func(at *ActiveTransferTask) {
+				at.State = initLocalState
+				at.StageLabel = initLocalLabel
+			})
+			localProgressCb := func(ev LocalTransferProgress) {
+				c.updateActive(trackKey, func(at *ActiveTransferTask) {
+					switch strings.ToLower(strings.TrimSpace(ev.Stage)) {
+					case "moving":
+						at.State = "moving"
+						at.StageLabel = "正在跨盘移动"
+					case "copying":
+						at.State = "copying"
+						at.StageLabel = "正在复制文件"
+					}
+					if ev.TotalBytes > 0 {
+						at.TotalBytes = ev.TotalBytes
+					}
+					at.UploadedBytes = ev.TransferredBytes
+					at.Progress = ev.Percent
+					at.SpeedBPS = ev.SpeedBytesPerSec
+					at.ETASeconds = ev.ETASeconds
+				})
+			}
+			applyLocalOutcome := func(actualMode TransferMode, fallbackWarn string) {
 				if actualMode != "" {
 					if actualMode != requestedMode && c.deps.Logger != nil {
 						warnMsg := strings.TrimSpace(fallbackWarn)
@@ -1640,6 +1681,19 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				} else if strings.TrimSpace(fallbackWarn) != "" && c.deps.Logger != nil {
 					c.deps.Logger.WarnContext(ctx, fallbackWarn, "src", task.SrcPath, "dest", destPath)
 				}
+			}
+			if progExec, ok := c.deps.LocalExec.(LocalTransferProgressExecutor); ok {
+				actualMode, fallbackWarn, err := progExec.TransferLocalWithProgress(ctx, task.SrcPath, destPath, task.Mode, localProgressCb)
+				if err != nil {
+					return c.failTask(ctx, task, outcome, err, startedAt)
+				}
+				applyLocalOutcome(actualMode, fallbackWarn)
+			} else if awareExec, ok := c.deps.LocalExec.(LocalTransferModeAwareExecutor); ok {
+				actualMode, fallbackWarn, err := awareExec.TransferLocalWithOutcome(ctx, task.SrcPath, destPath, task.Mode)
+				if err != nil {
+					return c.failTask(ctx, task, outcome, err, startedAt)
+				}
+				applyLocalOutcome(actualMode, fallbackWarn)
 			} else {
 				if err := c.deps.LocalExec.TransferLocal(ctx, task.SrcPath, destPath, task.Mode); err != nil {
 					return c.failTask(ctx, task, outcome, err, startedAt)
@@ -3398,9 +3452,33 @@ func CleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProj
 	cleanupMovedEmptySourceParents(dir, sourceRoot, proj)
 }
 
+func localTransferStageMeta(mode TransferMode) (state string, label string) {
+	switch mode {
+	case TransferModeLocalMove:
+		return "moving", "正在移动文件"
+	case TransferModeLocalCopy:
+		return "copying", "正在复制文件"
+	case TransferModeLocalSoftlink:
+		return "running", "正在创建软链接"
+	case TransferModeLocalLink:
+		return "running", "正在创建硬链接"
+	default:
+		return "running", "正在整理文件"
+	}
+}
+
 func (c *TransferChain) runTransferScrape(ctx context.Context, task TransferTask, outcome *TransferOutcome) {
 	if !task.Scraping || c.deps.Scraper == nil || !outcome.MainMediaLanded() {
 		return
+	}
+	if key := strings.TrimSpace(outcome.MediaRelPath.String()); key != "" {
+		c.updateActive(key, func(at *ActiveTransferTask) {
+			at.State = "completing"
+			at.StageLabel = "正在刮削元数据"
+			at.Progress = 100
+			at.SpeedBPS = 0
+			at.ETASeconds = 0
+		})
 	}
 	if err := c.deps.Scraper.ScrapeAfterTransfer(ctx, task, outcome); err != nil && c.deps.Logger != nil {
 		c.deps.Logger.WarnContext(ctx, fmt.Sprintf("整理后自动刮削落盘异常：%v", err),

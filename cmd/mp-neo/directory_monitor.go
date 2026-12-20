@@ -458,6 +458,7 @@ func runDirectoryMonitorWithOptions(
 	}()
 
 	newProcessedFPs := make(map[string]directoryMonitorFileFingerprint)
+	var movedCandidates []chain.MovedSrcCandidate
 
 	for idx, cand := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -609,6 +610,11 @@ func runDirectoryMonitorWithOptions(
 			}
 
 			candCopy := cand
+			dirRuleCopy := dirRule
+			mediaTypeCopy := domain.MediaTypeUnknown
+			if media != nil {
+				mediaTypeCopy = media.Type
+			}
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
 				SrcStorage:     "local",
 				SrcPath:        cand.path,
@@ -632,16 +638,32 @@ func runDirectoryMonitorWithOptions(
 				TransferSource: "organize",
 				AsyncUpload:    true,
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
-					if asyncErr == nil && asyncOut != nil && asyncOut.Status && deps.DB != nil {
-						_ = mutateDirectoryMonitorState(cbCtx, deps.DB, func(latest map[string]directoryMonitorFileFingerprint) bool {
-							latest[candCopy.stateKey] = directoryMonitorFileFingerprint{
-								Path:          candCopy.path,
-								Size:          candCopy.size,
-								MtimeUnixNano: candCopy.mtime,
-								ProcessedAt:   nowFn().Unix(),
+					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
+						if deps.DB != nil {
+							_ = mutateDirectoryMonitorState(cbCtx, deps.DB, func(latest map[string]directoryMonitorFileFingerprint) bool {
+								latest[candCopy.stateKey] = directoryMonitorFileFingerprint{
+									Path:          candCopy.path,
+									Size:          candCopy.size,
+									MtimeUnixNano: candCopy.mtime,
+									ProcessedAt:   nowFn().Unix(),
+								}
+								return true
+							})
+						}
+						if !asyncOut.Skipped && dirRuleCopy.DeleteSource && deps.Downloader != nil {
+							srcRoot := strings.TrimSpace(dirRuleCopy.SourceRoot)
+							if srcRoot == "" {
+								srcRoot = candCopy.scanRoot
 							}
-							return true
-						})
+							tryAutoDeleteMovedTorrentsBySrcPaths(cbCtx, deps, []chain.MovedSrcCandidate{
+								{
+									SrcPath:      candCopy.path,
+									CloudSuccess: true,
+									SourceRoot:   srcRoot,
+									BoundType:    mediaTypeCopy,
+								},
+							}, localRoot, true)
+						}
 					}
 				},
 			})
@@ -666,6 +688,29 @@ func runDirectoryMonitorWithOptions(
 					MtimeUnixNano: cand.mtime,
 					ProcessedAt:   nowFn().Unix(),
 				}
+				if !out.Skipped && deps.Downloader != nil {
+					actualMove := dirRule.DeleteSource ||
+						(dirRule.Mode == chain.TransferModeLocalMove && (out.ActualMode == "" || out.ActualMode == chain.TransferModeLocalMove))
+					if actualMove {
+						srcRoot := strings.TrimSpace(dirRule.SourceRoot)
+						if srcRoot == "" {
+							srcRoot = cand.scanRoot
+						}
+						destStor := strings.ToLower(strings.TrimSpace(out.DestStorage))
+						isCloudOut := isCloudStorageLabel(destStor) || out.CloudUploaded || strings.TrimSpace(out.CloudPath) != ""
+						destLocal := ""
+						if !isCloudOut {
+							destLocal = strings.TrimSpace(out.DestPath)
+						}
+						movedCandidates = append(movedCandidates, chain.MovedSrcCandidate{
+							SrcPath:       cand.path,
+							DestLocalPath: destLocal,
+							CloudSuccess:  isCloudOut,
+							SourceRoot:    srcRoot,
+							BoundType:     mediaTypeCopy,
+						})
+					}
+				}
 			}
 		}()
 
@@ -681,6 +726,9 @@ func runDirectoryMonitorWithOptions(
 			}
 			return true
 		})
+	}
+	if len(movedCandidates) > 0 && deps.Downloader != nil {
+		tryAutoDeleteMovedTorrentsBySrcPaths(context.WithoutCancel(ctx), deps, movedCandidates, localRoot, true)
 	}
 
 	if err := ctx.Err(); err != nil {

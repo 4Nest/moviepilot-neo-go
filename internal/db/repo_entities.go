@@ -1383,6 +1383,33 @@ type TransferHashState struct {
 	CloudGuardLogIDsBySrc  map[string][]int64  // 规范化 src -> 仅因风控失败留下的历史行 ID（自动重整成功后自动清理替换）
 	SucceededSrcs          map[string]bool     // 规范化 src -> 已整理成功（整季包部分风控重整时直接跳过）
 	FatalFailedSrcs        map[string]bool     // 规范化 src -> 非风控/非取消类致命失败（严禁自动死循环重试）
+	SucceededModes         map[string]bool     // 已成功记录的整理模式集合（小写，如 move / link / copy / upload_115）
+	SucceededDestLocals    []string            // 已成功记录的本地目标路径列表（供重启/瞬时失败后补删种确认成品存在）
+	SucceededCloudCount    int                 // 已成功落库的云盘整理条目数
+	HasNonMoveLocal        bool                // 是否存在非 move 的本地成功整理记录（link / copy / softlink），防止误删保种任务
+}
+
+// SucceededSrcTransferSummary 汇总某源路径（或目录下）已存在的成功整理记录，用于防目录监控/手动移动后下载器巡检误写失败历史。
+type SucceededSrcTransferSummary struct {
+	Count           int
+	HasLocalMove    bool
+	HasNonMoveLocal bool
+	DestLocalPaths  []string
+	CloudCount      int
+}
+
+func isCloudTransferHistoryRow(mode, destStorage string) bool {
+	ds := strings.ToLower(strings.TrimSpace(destStorage))
+	switch ds {
+	case "u115", "115", "cloud115", "u139", "139", "cloud139", "alipan":
+		return true
+	}
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "upload_115", "rapid_115", "upload_139", "rapid_139", "cloud_rename_move":
+		return true
+	}
+	return false
 }
 
 // NormalizeTransferSrcKey 规范化本地源路径作为同种子内文件匹配键。
@@ -1432,16 +1459,16 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			placeholders[i] = "?"
 			args[i] = h
 		}
-		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT id, download_hash, COALESCE(src, ''), status, COALESCE(errmsg, ''), COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
 			var id int64
-			var dh, src, errMsg string
+			var dh, src, errMsg, mode, dest, destStorage string
 			var status bool
-			if err := rows.Scan(&id, &dh, &src, &status, &errMsg); err != nil {
+			if err := rows.Scan(&id, &dh, &src, &status, &errMsg, &mode, &dest, &destStorage); err != nil {
 				_ = rows.Close()
 				return out, err
 			}
@@ -1465,6 +1492,23 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 				st.Handled = true
 				agg.succeeded = true
 				rowHandled = true
+				normMode := strings.ToLower(strings.TrimSpace(mode))
+				if normMode != "" {
+					if st.SucceededModes == nil {
+						st.SucceededModes = make(map[string]bool)
+					}
+					st.SucceededModes[normMode] = true
+				}
+				if isCloudTransferHistoryRow(normMode, destStorage) {
+					st.SucceededCloudCount++
+				} else {
+					if normMode != "move" {
+						st.HasNonMoveLocal = true
+					}
+					if cleanDest := strings.TrimSpace(dest); cleanDest != "" {
+						st.SucceededDestLocals = append(st.SucceededDestLocals, cleanDest)
+					}
+				}
 			} else if isContextCancelTransferError(errMsg) {
 				// 重启/上下文取消：不置 Handled，允许下轮恢复整理
 			} else if IsCloudGuardTransferError(errMsg) {
@@ -1542,6 +1586,57 @@ func (d *DB) GetTransferHashState(ctx context.Context, downloadHash string) (Tra
 		return TransferHashState{}, err
 	}
 	return m[norm], nil
+}
+
+// FindSucceededTransfersForSrcPrefix 查询 src 等于 targetPath 或位于 targetPath 子目录下的成功整理记录，
+// 用于在目录监控或手动 move 整理已移走视频后，避免下载器巡检重复扫描并误记失败历史。
+func (d *DB) FindSucceededTransfersForSrcPrefix(ctx context.Context, targetPath string) (SucceededSrcTransferSummary, error) {
+	var out SucceededSrcTransferSummary
+	clean := strings.TrimRight(strings.TrimSpace(targetPath), "/")
+	if clean == "" || clean == "." {
+		return out, nil
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if d.Dialect == DialectSQLite {
+		rows, err = d.Query(ctx,
+			`SELECT COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, '') FROM transferhistory WHERE status = ? AND (src = ? OR (src >= ? AND src < ?)) LIMIT 200`,
+			true, clean, clean+"/", clean+"0",
+		)
+	} else {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(clean)
+		rows, err = d.Query(ctx,
+			`SELECT COALESCE(mode, ''), COALESCE(dest, ''), COALESCE(dest_storage, '') FROM transferhistory WHERE status = ? AND (src = ? OR src LIKE ? ESCAPE '\') LIMIT 200`,
+			true, clean, escaped+"/%",
+		)
+	}
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var mode, dest, destStorage string
+		if err := rows.Scan(&mode, &dest, &destStorage); err != nil {
+			return out, err
+		}
+		out.Count++
+		normMode := strings.ToLower(strings.TrimSpace(mode))
+		if isCloudTransferHistoryRow(normMode, destStorage) {
+			out.CloudCount++
+		} else {
+			if normMode == "move" {
+				out.HasLocalMove = true
+			} else {
+				out.HasNonMoveLocal = true
+			}
+			if dTrim := strings.TrimSpace(dest); dTrim != "" {
+				out.DestLocalPaths = append(out.DestLocalPaths, dTrim)
+			}
+		}
+	}
+	return out, rows.Err()
 }
 
 // HasSuccessfulTransferByHash 检查指定种子 download_hash 是否已存在成功整理记录（直接命中 download_hash 索引，移除 LOWER() 全表扫）。
