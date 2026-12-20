@@ -84,10 +84,14 @@ func (a *mcpCloudAdapter) SubmitOffline(ctx context.Context, links []string, wpP
 				res.Duplicated = append(res.Duplicated, item)
 				continue
 			}
-			res.Failed = append(res.Failed, mcp.CloudOfflineSubmitItem{
+			failedItem := mcp.CloudOfflineSubmitItem{
 				URL:    link,
-				Reason: err.Error(),
-			})
+				Reason: sanitizeOfflineFailureReason(err),
+			}
+			if parsed, perr := cloud115.ParseOfflineURL(link); perr == nil && parsed != nil {
+				failedItem.InfoHash = parsed.InfoHash
+			}
+			res.Failed = append(res.Failed, failedItem)
 			continue
 		}
 		item := mcp.CloudOfflineSubmitItem{
