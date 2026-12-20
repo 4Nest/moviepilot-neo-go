@@ -26,6 +26,12 @@ const (
 	tmdbCalendarCacheTTL = 3 * time.Hour
 	tmdbDetailCacheMax   = 2048
 	tmdbCalendarCacheMax = 4096
+
+	// defaultTMDBMaxConcurrency 限制单 TMDBClient 同时在途 HTTP 请求上限，防止大批量整理/订阅打爆 TMDB 限流。
+	defaultTMDBMaxConcurrency = 8
+	tmdb429MaxRetries         = 2
+	tmdb429DefaultBackoff     = 500 * time.Millisecond
+	tmdb429MaxRetryAfter      = 5 * time.Second
 )
 
 var reTMDBV3HexKey = regexp.MustCompile(`(?i)^[0-9a-f]{32}$`)
@@ -38,6 +44,7 @@ type TMDBConfig struct {
 	BackdropBaseURL string
 	Language        string
 	HTTPClient      *http.Client
+	MaxConcurrency  int
 }
 
 // TMDBEpisodeGroup 描述 TMDB 剧集分组（例如按播出顺序/DVD/分篇分组）。
@@ -120,7 +127,10 @@ type TMDBClient struct {
 	imageBaseURL    string
 	backdropBaseURL string
 	language        string
-	client          *http.Client
+	client            *http.Client
+	sem               chan struct{}
+	maxRetryAfter     time.Duration
+	default429Backoff time.Duration
 
 	detailCache    *ttlLRUCache[*TMDBDetailResult]
 	calendarCache  *ttlLRUCache[*SeasonAirCalendar]
@@ -151,15 +161,22 @@ func NewTMDBClient(cfg TMDBConfig) *TMDBClient {
 	if hc == nil {
 		hc = &http.Client{Timeout: 20 * time.Second}
 	}
+	maxConc := cfg.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = defaultTMDBMaxConcurrency
+	}
 	return &TMDBClient{
-		token:           tok,
-		isV3:            IsTMDBV3APIKey(tok),
-		baseURL:         base,
-		imageBaseURL:    imgBase,
-		backdropBaseURL: bgBase,
-		language:        lang,
-		client:          hc,
-		detailCache:     newTTLLRUCache[*TMDBDetailResult](tmdbDetailCacheMax),
+		token:             tok,
+		isV3:              IsTMDBV3APIKey(tok),
+		baseURL:           base,
+		imageBaseURL:      imgBase,
+		backdropBaseURL:   bgBase,
+		language:          lang,
+		client:            hc,
+		sem:               make(chan struct{}, maxConc),
+		maxRetryAfter:     tmdb429MaxRetryAfter,
+		default429Backoff: tmdb429DefaultBackoff,
+		detailCache:       newTTLLRUCache[*TMDBDetailResult](tmdbDetailCacheMax),
 		calendarCache:   newTTLLRUCache[*SeasonAirCalendar](tmdbCalendarCacheMax),
 		epGroupCache:    newTTLLRUCache[[]EpisodeAirInfo](1024),
 		altTitlesCache:  newTTLLRUCache[[]string](tmdbDetailCacheMax),
@@ -328,6 +345,79 @@ func safeTMDBNetErrReason(err error) string {
 	return ""
 }
 
+type tmdbRetryKind uint8
+
+const (
+	tmdbRetryNone tmdbRetryKind = iota
+	tmdbRetryTransient
+	tmdbRetryRateLimit
+)
+
+func parseTMDBRetryAfter(headerVal string, now time.Time, fallback, maxWait time.Duration) time.Duration {
+	if maxWait <= 0 {
+		maxWait = tmdb429MaxRetryAfter
+	}
+	if fallback < 0 {
+		fallback = 0
+	}
+	if fallback > maxWait {
+		fallback = maxWait
+	}
+	trimmed := strings.TrimSpace(headerVal)
+	if trimmed == "" {
+		return fallback
+	}
+	if secs, err := strconv.ParseFloat(trimmed, 64); err == nil {
+		if secs < 0 {
+			return fallback
+		}
+		d := time.Duration(secs * float64(time.Second))
+		if d > maxWait {
+			return maxWait
+		}
+		return d
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxWait {
+			return maxWait
+		}
+		return d
+	}
+	return fallback
+}
+
+func (c *TMDBClient) acquireSem(ctx context.Context, reqPath string) error {
+	if c == nil || c.sem == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+		}
+		return fmt.Errorf("TMDB 请求已取消或超时: %s (%w)", reqPath, err)
+	}
+	select {
+	case c.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+		}
+		return fmt.Errorf("TMDB 请求已取消或超时: %s (%w)", reqPath, ctx.Err())
+	}
+}
+
+func (c *TMDBClient) releaseSem() {
+	if c == nil || c.sem == nil {
+		return
+	}
+	<-c.sem
+}
+
 func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[string]string, dest any) error {
 	tok, isV3, baseURL, hc := c.credentialsSnapshot()
 	if tok == "" {
@@ -350,14 +440,28 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 	u.RawQuery = q.Encode()
 	reqURL := u.String()
 
-	const retryBackoff = 300 * time.Millisecond
-	doOnce := func() (bool, error) {
+	const transientBackoff = 300 * time.Millisecond
+	maxWait := c.maxRetryAfter
+	if maxWait <= 0 {
+		maxWait = tmdb429MaxRetryAfter
+	}
+	base429Backoff := c.default429Backoff
+	if base429Backoff <= 0 {
+		base429Backoff = tmdb429DefaultBackoff
+	}
+
+	doOnce := func() (tmdbRetryKind, string, error) {
+		if err := c.acquireSem(ctx, reqPath); err != nil {
+			return tmdbRetryNone, "", err
+		}
+		defer c.releaseSem()
+
 		if ctx.Err() != nil {
-			return false, fmt.Errorf("TMDB 请求已取消或超时: %s (%w)", reqPath, ctx.Err())
+			return tmdbRetryNone, "", fmt.Errorf("TMDB 请求已取消或超时: %s (%w)", reqPath, ctx.Err())
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if reqErr != nil {
-			return false, errors.New("TMDB 请求构造失败")
+			return tmdbRetryNone, "", errors.New("TMDB 请求构造失败")
 		}
 		req.Header.Set("Accept", "application/json")
 		if !isV3 {
@@ -367,47 +471,83 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 		resp, doErr := hc.Do(req)
 		if doErr != nil {
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(doErr, context.Canceled) {
-				return false, fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+				return tmdbRetryNone, "", fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
 			}
 			// 严禁直接返回 *url.Error，防止 ?api_key= 泄露
-			return ctx.Err() == nil, fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
+			if ctx.Err() == nil {
+				return tmdbRetryTransient, "", fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
+			}
+			return tmdbRetryNone, "", fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
 		}
 		defer resp.Body.Close()
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if readErr != nil {
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
-				return false, fmt.Errorf("TMDB 读取响应已取消: %s (%w)", reqPath, context.Canceled)
+				return tmdbRetryNone, "", fmt.Errorf("TMDB 读取响应已取消: %s (%w)", reqPath, context.Canceled)
 			}
-			return ctx.Err() == nil, fmt.Errorf("TMDB 读取响应失败: %s%s", reqPath, safeTMDBNetErrReason(readErr))
+			if ctx.Err() == nil {
+				return tmdbRetryTransient, "", fmt.Errorf("TMDB 读取响应失败: %s%s", reqPath, safeTMDBNetErrReason(readErr))
+			}
+			return tmdbRetryNone, "", fmt.Errorf("TMDB 读取响应失败: %s%s", reqPath, safeTMDBNetErrReason(readErr))
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if ctx.Err() == nil {
+				return tmdbRetryRateLimit, resp.Header.Get("Retry-After"), fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
+			}
+			return tmdbRetryNone, "", fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			// 4xx 与单测依赖的 500 不重试；502/503/504 网关临时故障可重试 1 次
-			canRetry := ctx.Err() == nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout)
-			return canRetry, fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
+			// 非 429 的 4xx 与单测依赖的 500 不重试；502/503/504 网关临时故障可重试 1 次
+			if ctx.Err() == nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
+				return tmdbRetryTransient, "", fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
+			}
+			return tmdbRetryNone, "", fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
 		}
 		if unmarshalErr := json.Unmarshal(body, dest); unmarshalErr != nil {
-			return false, fmt.Errorf("TMDB JSON 解析失败 (%s)", reqPath)
+			return tmdbRetryNone, "", fmt.Errorf("TMDB JSON 解析失败 (%s)", reqPath)
 		}
-		return false, nil
+		return tmdbRetryNone, "", nil
 	}
 
-	retryable, err := doOnce()
-	if err == nil || !retryable || ctx.Err() != nil {
-		return err
-	}
-	timer := time.NewTimer(retryBackoff)
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-		timer.Stop()
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+	transientRetries := 0
+	rateLimitRetries := 0
+	for {
+		kind, retryAfterHdr, reqErr := doOnce()
+		if reqErr == nil || kind == tmdbRetryNone || ctx.Err() != nil {
+			return reqErr
 		}
-		return err
+		var wait time.Duration
+		switch kind {
+		case tmdbRetryRateLimit:
+			if rateLimitRetries >= tmdb429MaxRetries {
+				return reqErr
+			}
+			fallback := base429Backoff * time.Duration(1<<rateLimitRetries)
+			wait = parseTMDBRetryAfter(retryAfterHdr, time.Now(), fallback, maxWait)
+			rateLimitRetries++
+		case tmdbRetryTransient:
+			if transientRetries >= 1 {
+				return reqErr
+			}
+			wait = transientBackoff
+			transientRetries++
+		default:
+			return reqErr
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return fmt.Errorf("TMDB 请求已取消: %s (%w)", reqPath, context.Canceled)
+				}
+				return reqErr
+			}
+		}
 	}
-	_, retryErr := doOnce()
-	return retryErr
 }
 
 func (c *TMDBClient) fullImageURL(base, p string) string {

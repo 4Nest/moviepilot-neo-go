@@ -2613,6 +2613,7 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 // UpsertCloudFileCache 写入或更新 115 本地目录树节点。
 func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord) error {
 	now := time.Now().UTC()
+	slug := normalizeStorageSlug(rec.StorageSlug)
 	_, err := d.Exec(ctx,
 		`INSERT INTO cloud_file_cache (storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?)
@@ -2625,7 +2626,7 @@ func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord)
 		    OR cloud_file_cache.sha1 IS DISTINCT FROM excluded.sha1
 		    OR cloud_file_cache.file_size IS DISTINCT FROM excluded.file_size
 		    OR cloud_file_cache.is_dir IS DISTINCT FROM excluded.is_dir`,
-		rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode, rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, now,
+		slug, rec.RemoteFileID, rec.ParentCID, rec.PickCode, rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, now,
 	)
 	return err
 }
@@ -2661,7 +2662,8 @@ func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCach
 			}
 			defer stmt.Close()
 			for _, rec := range batch {
-				if rec.StorageSlug == "" || rec.RemoteFileID == "" {
+				slug := normalizeStorageSlug(rec.StorageSlug)
+				if slug == "" || rec.RemoteFileID == "" {
 					continue
 				}
 				ts := rec.UpdatedAt
@@ -2669,7 +2671,7 @@ func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCach
 					ts = now
 				}
 				if _, err := stmt.ExecContext(ctx,
-					rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode,
+					slug, rec.RemoteFileID, rec.ParentCID, rec.PickCode,
 					rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, ts,
 				); err != nil {
 					return err
@@ -2684,14 +2686,14 @@ func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCach
 }
 
 func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID string) error {
-	_, err := d.Exec(ctx, `DELETE FROM cloud_file_cache WHERE storage_slug = ? AND remote_file_id = ?`, storageSlug, remoteFileID)
+	_, err := d.Exec(ctx, `DELETE FROM cloud_file_cache WHERE storage_slug = ? AND remote_file_id = ?`, normalizeStorageSlug(storageSlug), remoteFileID)
 	return err
 }
 
 // DeleteCloudFileCacheIfPathMatches 仅当 cloud_file_cache 中该 (storage_slug, remote_file_id) 当前记录的 cloud_path
 // 与 expectedCloudPath 规范化一致时才删除缓存，防止清理旧路径时误删已迁至新路径的活文件缓存节点。
 func (d *DB) DeleteCloudFileCacheIfPathMatches(ctx context.Context, storageSlug, remoteFileID, expectedCloudPath string) error {
-	slug := strings.TrimSpace(storageSlug)
+	slug := normalizeStorageSlug(storageSlug)
 	fid := strings.TrimSpace(remoteFileID)
 	want := normalizeMigrateCloudPath(expectedCloudPath)
 	if slug == "" || fid == "" || want == "" {
@@ -2720,7 +2722,7 @@ func normalizeCloudCacheDirPath(p string) string {
 
 // DeleteCloudFileCacheSubtree 在事务内删除等于 dirPath 及前缀为 dirPath+"/" 的全部后代云盘目录缓存记录。
 func (d *DB) DeleteCloudFileCacheSubtree(ctx context.Context, storageSlug, dirPath string) error {
-	slug := strings.TrimSpace(storageSlug)
+	slug := normalizeStorageSlug(storageSlug)
 	p := normalizeCloudCacheDirPath(dirPath)
 	if slug == "" || p == "" {
 		return nil
@@ -2748,7 +2750,7 @@ func (d *DB) DeleteCloudFileCacheSubtree(ctx context.Context, storageSlug, dirPa
 
 // RenameCloudFileCachePathPrefix 在事务内更新 oldPrefix 自身与全部 oldPrefix+"/" 后代的路径前缀为 newPrefix。
 func (d *DB) RenameCloudFileCachePathPrefix(ctx context.Context, storageSlug, oldPrefix, newPrefix string) error {
-	slug := strings.TrimSpace(storageSlug)
+	slug := normalizeStorageSlug(storageSlug)
 	oldP := normalizeCloudCacheDirPath(oldPrefix)
 	newP := normalizeCloudCacheDirPath(newPrefix)
 	if slug == "" || oldP == "" || newP == "" || oldP == "/" || oldP == newP {
@@ -2818,7 +2820,7 @@ func scanCloudFileCache(row interface{ Scan(...any) error }) (*CloudFileCacheRec
 func (d *DB) GetCloudFileCacheByID(ctx context.Context, storageSlug, remoteFileID string) (*CloudFileCacheRecord, error) {
 	r, err := scanCloudFileCache(d.QueryRow(ctx,
 		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND remote_file_id = ? LIMIT 1`,
-		storageSlug, remoteFileID,
+		normalizeStorageSlug(storageSlug), remoteFileID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -2829,7 +2831,7 @@ func (d *DB) GetCloudFileCacheByID(ctx context.Context, storageSlug, remoteFileI
 func (d *DB) GetCloudFileCacheByPath(ctx context.Context, storageSlug, cloudPath string) (*CloudFileCacheRecord, error) {
 	r, err := scanCloudFileCache(d.QueryRow(ctx,
 		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND cloud_path = ? LIMIT 1`,
-		storageSlug, cloudPath,
+		normalizeStorageSlug(storageSlug), cloudPath,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -2840,7 +2842,7 @@ func (d *DB) GetCloudFileCacheByPath(ctx context.Context, storageSlug, cloudPath
 func (d *DB) ListCloudFileCacheChildren(ctx context.Context, storageSlug, parentCID string) ([]CloudFileCacheRecord, error) {
 	rows, err := d.Query(ctx,
 		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND parent_cid = ? ORDER BY is_dir DESC, cloud_path ASC`,
-		storageSlug, parentCID,
+		normalizeStorageSlug(storageSlug), parentCID,
 	)
 	if err != nil {
 		return nil, err
@@ -2869,7 +2871,7 @@ func (d *DB) UpsertOfflineTaskTrack(ctx context.Context, rec OfflineTaskTrackRec
 		 ON CONFLICT(storage_slug, info_hash) DO UPDATE SET
 		 name=excluded.name, file_id=excluded.file_id, wp_path_id=excluded.wp_path_id, target_cid=excluded.target_cid, status=excluded.status,
 		 percent=excluded.percent, transfer_state=excluded.transfer_state, retries=excluded.retries, last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		rec.StorageSlug, strings.ToLower(strings.TrimSpace(rec.InfoHash)), rec.Name, rec.FileID, rec.WPPathID, rec.TargetCID, rec.Status,
+		normalizeStorageSlug(rec.StorageSlug), strings.ToLower(strings.TrimSpace(rec.InfoHash)), rec.Name, rec.FileID, rec.WPPathID, rec.TargetCID, rec.Status,
 		rec.Percent, rec.TransferState, rec.Retries, rec.LastError, now,
 	)
 	return err
@@ -2910,7 +2912,7 @@ func scanOfflineTaskTrack(row interface{ Scan(...any) error }) (*OfflineTaskTrac
 func (d *DB) GetOfflineTaskTrack(ctx context.Context, storageSlug, infoHash string) (*OfflineTaskTrackRecord, error) {
 	r, err := scanOfflineTaskTrack(d.QueryRow(ctx,
 		`SELECT `+offlineTaskTrackCols+` FROM offline_task_track WHERE storage_slug = ? AND info_hash = ? LIMIT 1`,
-		storageSlug, strings.ToLower(strings.TrimSpace(infoHash)),
+		normalizeStorageSlug(storageSlug), strings.ToLower(strings.TrimSpace(infoHash)),
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -2936,9 +2938,9 @@ func (d *DB) GetOfflineTaskTrackByID(ctx context.Context, id int64) (*OfflineTas
 func (d *DB) ListOfflineTaskTracks(ctx context.Context, storageSlug string) ([]OfflineTaskTrackRecord, error) {
 	q := `SELECT ` + offlineTaskTrackCols + ` FROM offline_task_track`
 	args := []any{}
-	if storageSlug != "" {
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
 		q += ` WHERE storage_slug = ?`
-		args = append(args, storageSlug)
+		args = append(args, slug)
 	}
 	q += ` ORDER BY updated_at DESC, id DESC LIMIT 200`
 	rows, err := d.Query(ctx, q, args...)
@@ -2961,9 +2963,9 @@ func (d *DB) ListOfflineTaskTracks(ctx context.Context, storageSlug string) ([]O
 func (d *DB) CountActiveOfflineTaskTracks(ctx context.Context, storageSlug string) (int, error) {
 	q := `SELECT COUNT(1) FROM offline_task_track WHERE transfer_state = 'pending'`
 	args := []any{}
-	if storageSlug != "" {
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
 		q += ` AND storage_slug = ?`
-		args = append(args, storageSlug)
+		args = append(args, slug)
 	}
 	var cnt int
 	if err := d.QueryRow(ctx, q, args...).Scan(&cnt); err != nil {
@@ -2982,9 +2984,9 @@ func (d *DB) ListOfflineTaskTracksByState(ctx context.Context, storageSlug strin
 	}
 	var conds []string
 	var args []any
-	if storageSlug != "" {
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
 		conds = append(conds, `storage_slug = ?`)
-		args = append(args, storageSlug)
+		args = append(args, slug)
 	}
 	placeholders := make([]string, 0, len(states))
 	for _, st := range states {
@@ -3030,7 +3032,7 @@ func (d *DB) UpdateOfflineTaskTrackState(ctx context.Context, storageSlug, infoH
 		sets = append(sets, `wp_path_id = ?`)
 		args = append(args, strings.TrimSpace(wpPathID))
 	}
-	args = append(args, storageSlug, strings.ToLower(strings.TrimSpace(infoHash)))
+	args = append(args, normalizeStorageSlug(storageSlug), strings.ToLower(strings.TrimSpace(infoHash)))
 	_, err := d.Exec(ctx,
 		`UPDATE offline_task_track SET `+strings.Join(sets, ", ")+` WHERE storage_slug = ? AND info_hash = ?`,
 		args...,
@@ -3066,9 +3068,9 @@ func (d *DB) DeleteOfflineTaskTrackByHash(ctx context.Context, storageSlug, info
 func (d *DB) PruneOfflineTaskTracks(ctx context.Context, storageSlug string, states []string, olderThan *time.Time) (int64, error) {
 	var conds []string
 	var args []any
-	if storageSlug != "" {
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
 		conds = append(conds, `storage_slug = ?`)
-		args = append(args, storageSlug)
+		args = append(args, slug)
 	}
 	if len(states) > 0 {
 		placeholders := make([]string, 0, len(states))

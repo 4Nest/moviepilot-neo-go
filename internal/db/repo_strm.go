@@ -147,9 +147,14 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 	return out, rows.Err()
 }
 
+// normalizeStorageSlug 统一将云盘存储标识规范为小写去空白形式，确保写入与查询直接命中 (storage_slug, ...) 联合索引。
+func normalizeStorageSlug(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
 // expandCloudStorageSlugAliases 将云盘存储标识展开为历史兼容别名列表（用于多云精准查询隔离）。
 func expandCloudStorageSlugAliases(storageSlug string) []string {
-	low := strings.ToLower(strings.TrimSpace(storageSlug))
+	low := normalizeStorageSlug(storageSlug)
 	switch low {
 	case "":
 		return nil
@@ -183,7 +188,7 @@ func (d *DB) ListStrmByCloudPathPrefix(ctx context.Context, storageSlug, cloudPa
 			phs[i] = "?"
 			args = append(args, a)
 		}
-		whereParts = append(whereParts, `LOWER(TRIM(storage_slug)) IN (`+strings.Join(phs, ",")+`)`)
+		whereParts = append(whereParts, `storage_slug IN (`+strings.Join(phs, ",")+`)`)
 	}
 
 	if d.Dialect == DialectSQLite {
@@ -223,7 +228,7 @@ func (d *DB) GetStrmByRelPath(ctx context.Context, mediaRelPath string) (*domain
 // storageSlug 为空时退化为跨云按 media_rel_path 查询。
 func (d *DB) GetStrmByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmRecord, error) {
 	var row *sql.Row
-	if s := strings.TrimSpace(storageSlug); s != "" {
+	if s := normalizeStorageSlug(storageSlug); s != "" {
 		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND media_rel_path = ? ORDER BY id DESC LIMIT 1`, s, mediaRelPath)
 	} else {
 		row = d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE media_rel_path = ? ORDER BY id DESC LIMIT 1`, mediaRelPath)
@@ -237,7 +242,7 @@ func (d *DB) GetStrmByStorageAndRelPath(ctx context.Context, storageSlug, mediaR
 
 // GetStrmByPickCode 按 (storage_slug, pick_code) 查询 STRM 记录。
 func (d *DB) GetStrmByPickCode(ctx context.Context, storageSlug, pickCode string) (*domain.StrmRecord, error) {
-	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND pick_code = ? ORDER BY id DESC LIMIT 1`, storageSlug, pickCode))
+	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND pick_code = ? ORDER BY id DESC LIMIT 1`, normalizeStorageSlug(storageSlug), pickCode))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -246,7 +251,7 @@ func (d *DB) GetStrmByPickCode(ctx context.Context, storageSlug, pickCode string
 
 // GetStrmByRemoteFileID 按 (storage_slug, remote_file_id) 查询最新一条 STRM 记录（供移动云盘等非 pick_code 网盘反查）。
 func (d *DB) GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error) {
-	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY id DESC LIMIT 1`, storageSlug, remoteFileID))
+	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY id DESC LIMIT 1`, normalizeStorageSlug(storageSlug), remoteFileID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -256,7 +261,7 @@ func (d *DB) GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileI
 // ListStrmsByRemoteFileID 查询同一 (storage_slug, remote_file_id) 关联的全部 STRM 记录（按 updated_at DESC, id DESC 排序），
 // 用于同步删除共享引用护栏、写入收敛与 LifeEvent 迁移兜底。
 func (d *DB) ListStrmsByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) ([]domain.StrmRecord, error) {
-	slug := strings.TrimSpace(storageSlug)
+	slug := normalizeStorageSlug(storageSlug)
 	fid := strings.TrimSpace(remoteFileID)
 	if slug == "" || fid == "" {
 		return nil, nil
@@ -355,6 +360,7 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 	if err := domain.AssertNotHTTPURL(rec.CloudPath); err != nil {
 		return err
 	}
+	rec.StorageSlug = normalizeStorageSlug(rec.StorageSlug)
 	if rec.StorageSlug == "" {
 		rec.StorageSlug = "u115"
 	}
@@ -548,7 +554,7 @@ func scanStrmMediaInfo(row interface{ Scan(...any) error }) (*domain.StrmMediaIn
 func (d *DB) GetStrmMediaInfo(ctx context.Context, storageSlug, mediaKey string) (*domain.StrmMediaInfo, error) {
 	info, err := scanStrmMediaInfo(d.QueryRow(ctx,
 		`SELECT `+strmMediaInfoCols+` FROM strm_mediainfo_cache WHERE storage_slug = ? AND media_key = ? LIMIT 1`,
-		storageSlug, mediaKey,
+		normalizeStorageSlug(storageSlug), mediaKey,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -565,7 +571,7 @@ func (d *DB) GetStrmMediaInfoByRelPath(ctx context.Context, mediaRelPath string)
 // storageSlug 为空时退化为跨云按 media_rel_path 查询。
 func (d *DB) GetStrmMediaInfoByStorageAndRelPath(ctx context.Context, storageSlug, mediaRelPath string) (*domain.StrmMediaInfo, error) {
 	var row *sql.Row
-	if s := strings.TrimSpace(storageSlug); s != "" {
+	if s := normalizeStorageSlug(storageSlug); s != "" {
 		row = d.QueryRow(ctx,
 			`SELECT `+strmMediaInfoCols+` FROM strm_mediainfo_cache WHERE storage_slug = ? AND media_rel_path = ? ORDER BY id DESC LIMIT 1`,
 			s, mediaRelPath,
@@ -585,7 +591,11 @@ func (d *DB) GetStrmMediaInfoByStorageAndRelPath(ctx context.Context, storageSlu
 
 // UpsertStrmMediaInfo 将 MediaStreams zstd 压缩后原子写入 strm_mediainfo_cache。
 func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo) error {
-	if info == nil || info.StorageSlug == "" || info.MediaKey == "" {
+	if info == nil {
+		return errors.New("strm_mediainfo_cache 缺少 storage_slug 或 media_key")
+	}
+	info.StorageSlug = normalizeStorageSlug(info.StorageSlug)
+	if info.StorageSlug == "" || info.MediaKey == "" {
 		return errors.New("strm_mediainfo_cache 缺少 storage_slug 或 media_key")
 	}
 	compressed, err := CompressMediaStreams(info.Streams)
@@ -696,7 +706,11 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 			}
 			defer syncStmt.Close()
 			for _, info := range batch {
-				if info == nil || info.StorageSlug == "" || info.MediaKey == "" {
+				if info == nil {
+					continue
+				}
+				info.StorageSlug = normalizeStorageSlug(info.StorageSlug)
+				if info.StorageSlug == "" || info.MediaKey == "" {
 					continue
 				}
 				src := info.ProbedSource
@@ -794,7 +808,7 @@ func (d *DB) ListPendingMediaInfoStrmsForStorages(ctx context.Context, allowedSl
 	if len(placeholders) == 0 {
 		return []domain.StrmRecord{}, nil
 	}
-	extraWhere := `AND LOWER(TRIM(storage_slug)) IN (` + strings.Join(placeholders, ",") + `)`
+	extraWhere := `AND storage_slug IN (` + strings.Join(placeholders, ",") + `)`
 	return d.queryPendingMediaInfoStrms(ctx, extraWhere, args, limit)
 }
 
@@ -923,7 +937,7 @@ type CloudFileCacheAuditNode struct {
 // LookupCloudFileCacheBatch 按存储标识与当前批次涉及的 remote_file_id / cloud_path 分批查询最小字段，
 // 避免全量加载十万级 cloud_file_cache 建大 map，同时补查 cloud_path 以识别路径漂移死链。
 func (d *DB) LookupCloudFileCacheBatch(ctx context.Context, storageSlug string, remoteFileIDs, cloudPaths []string) (byID map[string]CloudFileCacheAuditNode, byPath map[string]CloudFileCacheAuditNode, err error) {
-	slug := strings.TrimSpace(storageSlug)
+	slug := normalizeStorageSlug(storageSlug)
 	if slug == "" || (len(remoteFileIDs) == 0 && len(cloudPaths) == 0) {
 		return map[string]CloudFileCacheAuditNode{}, map[string]CloudFileCacheAuditNode{}, nil
 	}
@@ -1004,7 +1018,7 @@ func (d *DB) LoadAllCloudFileCache(ctx context.Context, storageSlug string) ([]C
 		rows *sql.Rows
 		err  error
 	)
-	if strings.TrimSpace(storageSlug) == "" {
+	if normSlug := normalizeStorageSlug(storageSlug); normSlug == "" {
 		rows, err = d.Query(ctx, `
 			SELECT `+cloudFileCacheCols+`
 			FROM cloud_file_cache
@@ -1015,7 +1029,7 @@ func (d *DB) LoadAllCloudFileCache(ctx context.Context, storageSlug string) ([]C
 			SELECT `+cloudFileCacheCols+`
 			FROM cloud_file_cache
 			WHERE storage_slug = ? AND is_dir = ?
-		`, storageSlug, false)
+		`, normSlug, false)
 	}
 	if err != nil {
 		return nil, err

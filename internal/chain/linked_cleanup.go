@@ -995,12 +995,37 @@ func NewActiveTorrentDirGuard(ctx context.Context, mgr *downloader.MultiManager)
 // NewActiveTorrentDirGuardWithStatus 与 NewActiveTorrentDirGuard 语义一致，额外返回查询是否异常的状态函数，
 // 便于调用方在下载器离线时严格 Fail-Closed 保护非空杂项的同时，仍可降级回收 0 文件的纯空子目录。
 func NewActiveTorrentDirGuardWithStatus(ctx context.Context, mgr *downloader.MultiManager) (func(dir string) bool, func() bool) {
+	return newActiveTorrentDirGuardWithLoader(ctx, mgr, nil)
+}
+
+// NewActiveTorrentDirGuardWithSnapshot 复用批次内已加载的 MoveCleanupSnapshot 构造跨下载器活跃种子目录守卫，
+// 避免批量删种及空目录回收重试阶段重复触发全量 ListTorrents RPC 放大。
+func NewActiveTorrentDirGuardWithSnapshot(ctx context.Context, mgr *downloader.MultiManager, snap *MoveCleanupSnapshot) func(dir string) bool {
+	if snap == nil {
+		return NewActiveTorrentDirGuard(ctx, mgr)
+	}
+	guard, _ := newActiveTorrentDirGuardWithLoader(ctx, mgr, func(callCtx context.Context, dlName string) ([]downloader.TorrentItem, error) {
+		return snap.ListTorrents(callCtx, mgr, dlName)
+	})
+	return guard
+}
+
+func newActiveTorrentDirGuardWithLoader(
+	ctx context.Context,
+	mgr *downloader.MultiManager,
+	listFn func(context.Context, string) ([]downloader.TorrentItem, error),
+) (func(dir string) bool, func() bool) {
 	if mgr == nil {
 		return nil, func() bool { return false }
 	}
 	dlNames := mgr.ListNames()
 	if len(dlNames) == 0 {
 		return nil, func() bool { return false }
+	}
+	if listFn == nil {
+		listFn = func(callCtx context.Context, dlName string) ([]downloader.TorrentItem, error) {
+			return mgr.ListTorrents(callCtx, dlName, downloader.ListFilter{})
+		}
 	}
 
 	var (
@@ -1032,7 +1057,7 @@ func NewActiveTorrentDirGuardWithStatus(ctx context.Context, mgr *downloader.Mul
 
 	loadSnapshot := func() {
 		for _, dlName := range dlNames {
-			tors, lerr := mgr.ListTorrents(ctx, dlName, downloader.ListFilter{})
+			tors, lerr := listFn(ctx, dlName)
 			if lerr != nil {
 				scanFailed = true
 				return

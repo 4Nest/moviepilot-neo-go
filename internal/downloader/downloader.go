@@ -1225,6 +1225,169 @@ func cleanupEmptyDirTreeWithRetry(ctx context.Context, startDirs []string, rootD
 	return removed
 }
 
+// cleanupPlan 描述删种后待回收目录与被删种子目标路径集合，
+// 用于区分「正在异步 unlink 的专属任务目录」与「包含其他文件的共享目录/下载根」，避免对共享目录空转 1.5s。
+type cleanupPlan struct {
+	dirs          []string
+	exclusiveDirs map[string]struct{}
+	deletedFiles  map[string]struct{}
+}
+
+func (p *cleanupPlan) merge(other cleanupPlan) {
+	if len(other.dirs) > 0 {
+		seen := make(map[string]struct{}, len(p.dirs)+len(other.dirs))
+		for _, d := range p.dirs {
+			seen[d] = struct{}{}
+		}
+		for _, d := range other.dirs {
+			if _, ok := seen[d]; !ok {
+				seen[d] = struct{}{}
+				p.dirs = append(p.dirs, d)
+			}
+		}
+	}
+	if len(other.exclusiveDirs) > 0 {
+		if p.exclusiveDirs == nil {
+			p.exclusiveDirs = make(map[string]struct{}, len(other.exclusiveDirs))
+		}
+		for d := range other.exclusiveDirs {
+			p.exclusiveDirs[d] = struct{}{}
+		}
+	}
+	if len(other.deletedFiles) > 0 {
+		if p.deletedFiles == nil {
+			p.deletedFiles = make(map[string]struct{}, len(other.deletedFiles))
+		}
+		for f := range other.deletedFiles {
+			p.deletedFiles[f] = struct{}{}
+		}
+	}
+}
+
+func isPathSelfOrSubdirOfAny(target string, dirs map[string]struct{}) bool {
+	if len(dirs) == 0 {
+		return false
+	}
+	if _, ok := dirs[target]; ok {
+		return true
+	}
+	for d := range dirs {
+		if strings.HasPrefix(target, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRetryableCleanupDir 判断 leafDirs 中是否存在「确实可能处于异步 unlink 瞬态窗口」的目录：
+//   - 若目录本身属于被删种子的专属任务目录（exclusiveDirs），允许进入有界短重试等待下载器完成 unlink；
+//   - 若目录是共享目录（如单文件种子的 save_path、content_path==save_path 扁平目录或已删子目录的共享父目录），
+//     只要目录中存在任意不属于本次已删目标（deletedFiles/exclusiveDirs）的其他文件/子目录，立即短路返回 false（零空转）。
+func hasRetryableCleanupDir(leafDirs []string, plan cleanupPlan) bool {
+	for _, d := range leafDirs {
+		info, err := os.Lstat(d)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if isPathSelfOrSubdirOfAny(d, plan.exclusiveDirs) {
+			return true
+		}
+		entries, rerr := os.ReadDir(d)
+		if rerr != nil || len(entries) == 0 {
+			continue
+		}
+		// 共享目录：仅当目录中剩余的全部条目均属于本次已删种子的待 unlink 目标时才短暂重试；
+		// 只要发现任意其他文件/子目录，即确定该目录不可能因本次删种变空，立即跳过不空转。
+		allOwnedByDeleted := true
+		for _, ent := range entries {
+			entryPath := canonicalPath(filepath.Join(d, ent.Name()))
+			_, isDelFile := plan.deletedFiles[entryPath]
+			_, isDelDir := plan.exclusiveDirs[entryPath]
+			if !isDelFile && !isDelDir {
+				allOwnedByDeleted = false
+				break
+			}
+		}
+		if allOwnedByDeleted {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupEmptyDirTreeWithPlan 结合被删种子目标路径集合执行空目录回收：
+// 1. 立即执行一次 CleanupEmptyDirTree；
+// 2. 对明确包含其他文件的共享目录或共享根目录立即短路返回（零额外等待）；
+// 3. 仅对确实处于异步 unlink 瞬态窗口的专属目录按有界间隔短重试。
+func cleanupEmptyDirTreeWithPlan(ctx context.Context, plan cleanupPlan, rootDir string) int {
+	if len(plan.dirs) == 0 {
+		return 0
+	}
+	removed := CleanupEmptyDirTree(plan.dirs, rootDir)
+	leafDirs := selectLeafCleanupDirs(plan.dirs, rootDir)
+	if len(leafDirs) == 0 || !hasRetryableCleanupDir(leafDirs, plan) {
+		return removed
+	}
+	timeout := asyncDeleteCleanupTimeout
+	interval := asyncDeleteCleanupInterval
+	if timeout <= 0 {
+		return removed
+	}
+	if interval <= 0 || interval > timeout {
+		interval = timeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		wait := interval
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return removed
+		case <-timer.C:
+		}
+		removed += CleanupEmptyDirTree(plan.dirs, rootDir)
+		if !hasRetryableCleanupDir(leafDirs, plan) {
+			break
+		}
+	}
+	return removed
+}
+
+func collectCleanupPlan(contentPath, savePath string, mappings []PathMapping) cleanupPlan {
+	plan := cleanupPlan{
+		dirs: collectCleanupCandidates(contentPath, savePath, mappings),
+	}
+	mappedSave := canonicalPath(strings.TrimSpace(ApplyPathMappingsToLocal(savePath, mappings)))
+	mappedContent := strings.TrimSpace(ApplyPathMappingsToLocal(contentPath, mappings))
+	if mappedContent == "" {
+		return plan
+	}
+	cleanContent := canonicalPath(mappedContent)
+	if cleanContent == "" || cleanContent == mappedSave {
+		// content_path == save_path（扁平不建子目录布局）：save_path 为共享目录，不标记为专属任务目录
+		return plan
+	}
+	if info, err := os.Lstat(cleanContent); err == nil {
+		if info.IsDir() {
+			plan.exclusiveDirs = map[string]struct{}{cleanContent: {}}
+		} else {
+			plan.deletedFiles = map[string]struct{}{cleanContent: {}}
+		}
+	} else {
+		// 删种前该内容路径已不在磁盘（如 move 已移走）：记录为已删单文件目标，绝不将其父共享目录误标为专属目录
+		plan.deletedFiles = map[string]struct{}{cleanContent: {}}
+	}
+	return plan
+}
+
 func collectCleanupCandidates(contentPath, savePath string, mappings []PathMapping) []string {
 	seen := make(map[string]struct{})
 	var out []string

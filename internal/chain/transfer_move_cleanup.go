@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -27,6 +28,114 @@ type MoveCleanupDeps struct {
 	Logger         MoveCleanupLogger
 }
 
+// MoveCleanupSnapshot 缓存在单次批量整理/删种周期内各下载器的全量种子内存快照，
+// 并在每次成功删种后原地摘除已删种子，将批量删种的全量 ListTorrents RPC 放大从 O(N×M) 降至 O(M)。
+type MoveCleanupSnapshot struct {
+	mu       sync.RWMutex
+	loadMu   sync.Mutex
+	torrents map[string][]downloader.TorrentItem
+	loaded   map[string]bool
+}
+
+// NewMoveCleanupSnapshot 创建一个可并发复用的批量删种下载器快照。
+func NewMoveCleanupSnapshot() *MoveCleanupSnapshot {
+	return &MoveCleanupSnapshot{
+		torrents: make(map[string][]downloader.TorrentItem),
+		loaded:   make(map[string]bool),
+	}
+}
+
+// ListTorrents 返回指定下载器的种子列表快照；首次访问时执行一次全量 ListTorrents RPC，后续复用内存快照。
+func (s *MoveCleanupSnapshot) ListTorrents(ctx context.Context, mgr *downloader.MultiManager, dlName string) ([]downloader.TorrentItem, error) {
+	if mgr == nil {
+		return nil, fmt.Errorf("下载器管理器未初始化")
+	}
+	if s == nil {
+		return mgr.ListTorrents(ctx, dlName, downloader.ListFilter{})
+	}
+	s.mu.RLock()
+	if s.loaded[dlName] {
+		out := append([]downloader.TorrentItem(nil), s.torrents[dlName]...)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+
+	s.mu.RLock()
+	if s.loaded[dlName] {
+		out := append([]downloader.TorrentItem(nil), s.torrents[dlName]...)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
+	items, err := mgr.ListTorrents(ctx, dlName, downloader.ListFilter{})
+	if err != nil {
+		return nil, err
+	}
+	copied := append([]downloader.TorrentItem(nil), items...)
+	s.mu.Lock()
+	s.torrents[dlName] = copied
+	s.loaded[dlName] = true
+	out := append([]downloader.TorrentItem(nil), copied...)
+	s.mu.Unlock()
+	return out, nil
+}
+
+// FindTorrent 在指定下载器快照内按 BEP-52 v1/v2/Hybrid 规则匹配目标种子（0 次额外 RPC）。
+func (s *MoveCleanupSnapshot) FindTorrent(ctx context.Context, mgr *downloader.MultiManager, dlName, rawHash string) (downloader.TorrentItem, string, bool, error) {
+	cands := downloader.TorrentHashCandidates(rawHash)
+	if len(cands) == 0 {
+		return downloader.TorrentItem{}, "", false, nil
+	}
+	items, err := s.ListTorrents(ctx, mgr, dlName)
+	if err != nil {
+		return downloader.TorrentItem{}, "", false, err
+	}
+	for _, t := range items {
+		if targetHash, ok := downloader.MatchTorrentByHash(t, rawHash); ok {
+			return t, targetHash, true, nil
+		}
+	}
+	return downloader.TorrentItem{}, "", false, nil
+}
+
+// RemoveTorrent 在成功删除种子后原地更新内存快照，确保同批次后续辅种检测与空目录守卫立即可见。
+func (s *MoveCleanupSnapshot) RemoveTorrent(dlName string, hashes ...string) {
+	if s == nil || len(hashes) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.loaded[dlName] {
+		return
+	}
+	cur := s.torrents[dlName]
+	if len(cur) == 0 {
+		return
+	}
+	kept := cur[:0]
+	for _, tor := range cur {
+		matched := false
+		for _, h := range hashes {
+			if strings.TrimSpace(h) == "" {
+				continue
+			}
+			if _, ok := downloader.MatchTorrentByHash(tor, h); ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			kept = append(kept, tor)
+		}
+	}
+	s.torrents[dlName] = kept
+}
+
 // AutoDeleteMovedTorrentInput 描述单条已完成 move 整理种子的自动删种校验上下文。
 type AutoDeleteMovedTorrentInput struct {
 	DownloaderName    string
@@ -39,6 +148,7 @@ type AutoDeleteMovedTorrentInput struct {
 	CloudSuccessCount int
 	SourceRoots       []string
 	ExcludeMatcher    *TransferExcludeMatcher
+	Snapshot          *MoveCleanupSnapshot
 }
 
 // AutoDeleteMovedTorrentResult 返回自动删种结果与跳过原因（供调用方决定是否补贴「已整理」标签）。
@@ -257,8 +367,14 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 		return res
 	}
 
-	// 按 BEP-52 Hybrid/v2 兼容口径定位真实主索引 Hash
-	matchedTor, targetHash, found, ferr := downloader.FindTorrentInDriver(ctx, drv, in.TorHash)
+	// 批次级/单次级共享下载器全量种子快照，消除 FindTorrent + detectCrossSeedingPeer + ActiveTorrentDirGuard 的重复 ListTorrents 放大
+	snapshot := in.Snapshot
+	if snapshot == nil {
+		snapshot = NewMoveCleanupSnapshot()
+	}
+
+	// 按 BEP-52 Hybrid/v2 兼容口径定位真实主索引 Hash（直接复用内存快照，0 次额外 RPC）
+	matchedTor, targetHash, found, ferr := snapshot.FindTorrent(ctx, deps.Downloader, in.DownloaderName, in.TorHash)
 	if ferr != nil || !found || targetHash == "" {
 		res.SkipReason = "torrent_not_found"
 		if deps.Logger != nil {
@@ -420,7 +536,7 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 	// 条件 e)：全下载器同路径辅种安全保护（使用完整 saveRoots 构建 exact 文件集，即使 saveRoot 已被清空也能精准识别扁平辅种）
 	selfAnchors, selfFlatSaves := collectMappedTorrentContentAnchors(deps.Downloader, in.DownloaderName, matchedTor)
 	selfExactFiles := buildMappedTorrentExactFileSet(saveRoots, torFiles)
-	if hasCrossSeed, peerDL, peerTor, scanErr := detectCrossSeedingPeer(ctx, deps.Downloader, in.DownloaderName, targetHash, in.TorHash, selfAnchors, selfFlatSaves, selfExactFiles); scanErr != nil {
+	if hasCrossSeed, peerDL, peerTor, scanErr := detectCrossSeedingPeer(ctx, deps.Downloader, snapshot, in.DownloaderName, targetHash, in.TorHash, selfAnchors, selfFlatSaves, selfExactFiles); scanErr != nil {
 		res.SkipReason = "cross_seed_scan_failed"
 		if deps.Logger != nil {
 			deps.Logger.WarnContext(ctx, "move 自动删种安全跳过：扫描下载器辅种信息失败（Fail-Closed），保留原任务并改贴「已整理」标签",
@@ -449,7 +565,7 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 		return res
 	}
 
-	// 满足 a)~e) 全部安全锁：执行删种（连同残留无害杂项）
+	// 满足 a)~e) 全部安全锁：执行删种（连同残留无害杂项），并立即原地更新内存快照
 	if _, rerr := drv.RemoveTorrents(ctx, []string{targetHash}, true); rerr != nil {
 		res.SkipReason = "remove_torrents_failed"
 		if deps.Logger != nil {
@@ -462,6 +578,7 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 		}
 		return res
 	}
+	snapshot.RemoveTorrent(in.DownloaderName, targetHash, in.TorHash)
 
 	// 释放订阅租约（覆盖原始 hash 与 BEP-52 Hybrid/v2 全部索引）
 	if deps.SubscribeChain != nil {
@@ -532,28 +649,32 @@ func AutoDeleteMovedTorrent(ctx context.Context, deps MoveCleanupDeps, in AutoDe
 
 	cleanLocalRoot := filepath.Clean(strings.TrimSpace(in.LocalRoot))
 	if len(cleanupBoundaries) > 0 && len(cleanupDirs) > 0 {
-		runCleanupPass := func() {
-			dlGuard := NewActiveTorrentDirGuard(ctx, deps.Downloader)
-			combinedGuard := func(dir string) bool {
-				if cleanLocalRoot != "" && cleanLocalRoot != "." && strings.EqualFold(filepath.ToSlash(filepath.Clean(dir)), filepath.ToSlash(cleanLocalRoot)) {
-					return true
-				}
-				if dlGuard != nil && dlGuard(dir) {
-					return true
-				}
-				return false
+		// 复用已原地摘除目标种子的内存快照构造守卫，避免清理与重试阶段重复触发全量 ListTorrents RPC
+		dlGuard := NewActiveTorrentDirGuardWithSnapshot(ctx, deps.Downloader, snapshot)
+		combinedGuard := func(dir string) bool {
+			if cleanLocalRoot != "" && cleanLocalRoot != "." && strings.EqualFold(filepath.ToSlash(filepath.Clean(dir)), filepath.ToSlash(cleanLocalRoot)) {
+				return true
 			}
+			if dlGuard != nil && dlGuard(dir) {
+				return true
+			}
+			return false
+		}
+		runCleanupPass := func() {
 			for _, dir := range cleanupDirs {
 				CleanupHarmlessSourceDirParents(dir, cleanupBoundaries, combinedGuard)
 			}
 		}
 
 		runCleanupPass()
-		// 应对 qB 等下载器异步删磁盘文件短暂窗口：若目标专属目录仍存在且仍在安全边界内，最多额外重试 2 次（间隔 150ms）
+		// 应对 qB 等下载器异步删磁盘文件短暂窗口：若目标专属目录仍存在、仍在安全边界内且未被活跃种子占用，最多额外重试 2 次（间隔 150ms）
 		for attempt := 0; attempt < 2; attempt++ {
 			stillExists := false
 			for _, pd := range primaryTargetDirs {
 				if _, vErr := domain.ValidatePathStrictlyUnderRoots(pd, cleanupBoundaries...); vErr != nil {
+					continue
+				}
+				if combinedGuard(pd) {
 					continue
 				}
 				if st, serr := os.Lstat(pd); serr == nil && st.IsDir() {
@@ -637,6 +758,8 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 		return 0
 	}
 
+	// 同批次共享全量种子内存快照，消除 N 个待删种子 × M 个下载器的 O(N×M) ListTorrents RPC 放大
+	snapshot := NewMoveCleanupSnapshot()
 	deletedTotal := 0
 	seenWantHashInDL := make(map[string]bool)
 	anyDLListFailed := false
@@ -646,7 +769,7 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 			anyDLListFailed = true
 			continue
 		}
-		torrents, lerr := deps.Downloader.ListTorrents(ctx, dlName, downloader.ListFilter{})
+		torrents, lerr := snapshot.ListTorrents(ctx, deps.Downloader, dlName)
 		if lerr != nil {
 			anyDLListFailed = true
 			continue
@@ -780,6 +903,7 @@ func AutoDeleteMovedTorrentsBySrcPaths(
 				CloudSuccessCount: cloudCnt,
 				SourceRoots:       srcRoots,
 				ExcludeMatcher:    deps.ExcludeMatcher,
+				Snapshot:          snapshot,
 			})
 			if res.Deleted {
 				deletedTotal++
@@ -1092,12 +1216,13 @@ func anchorUnderFlatSaves(anchors, flatSaves []string) bool {
 func detectCrossSeedingPeer(
 	ctx context.Context,
 	mgr *downloader.MultiManager,
+	snapshot *MoveCleanupSnapshot,
 	selfDL, selfTargetHash, selfRawHash string,
 	selfAnchors, selfFlatSaves []string,
 	selfExactFiles map[string]struct{},
 ) (bool, string, downloader.TorrentItem, error) {
 	for _, otherDL := range mgr.ListNames() {
-		otherTors, lerr := mgr.ListTorrents(ctx, otherDL, downloader.ListFilter{})
+		otherTors, lerr := snapshot.ListTorrents(ctx, mgr, otherDL)
 		if lerr != nil {
 			return false, otherDL, downloader.TorrentItem{}, lerr
 		}
