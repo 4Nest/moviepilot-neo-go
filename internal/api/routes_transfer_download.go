@@ -7742,6 +7742,8 @@ func (s *Server) resolveManualItemDirectoryExtras(
 	mediaCategory string,
 	destRoot string,
 ) (sourceRoot string, scraping bool) {
+	// 与自动整理默认策略保持一致：未命中已配置 Directories 规则时默认开启刮削，仅在命中规则显式配置 scraping=false 时关闭。
+	scraping = true
 	chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, destRoot)
 	if chosen != nil {
 		for _, k := range []string{"download_path", "dir_src_path"} {
@@ -7753,7 +7755,6 @@ func (s *Server) resolveManualItemDirectoryExtras(
 				}
 			}
 		}
-		scraping = true
 		if raw, ok := chosen["scraping"]; ok && raw != nil {
 			if b, okBool := coerceFlexBool(raw); okBool {
 				scraping = b

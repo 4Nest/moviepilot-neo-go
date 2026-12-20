@@ -541,8 +541,10 @@ func runDirectoryMonitorWithOptions(
 			}
 
 			season := 0
+			hasSeason := false
 			if parsed.BeginSeason != nil {
 				season = *parsed.BeginSeason
+				hasSeason = true
 			}
 			episodes := extractEpisodesFromParsed(parsed)
 			if media.Type == domain.MediaTypeMovie && len(episodes) == 0 {
@@ -623,7 +625,9 @@ func runDirectoryMonitorWithOptions(
 				Media:          media,
 				Parsed:         parsed,
 				Season:         season,
+				HasSeason:      hasSeason,
 				Episodes:       episodes,
+				EpisodeGroup:   strings.TrimSpace(parsed.EpisodeGroup),
 				FileSize:       cand.size,
 				TransferSource: "organize",
 				AsyncUpload:    true,

@@ -2227,16 +2227,22 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			var (
 				subID     int64
 				season    int
+				hasSeason bool
 				episodes  []int
 				versionID string
 			)
 			if parsed.BeginSeason != nil {
 				season = *parsed.BeginSeason
+				hasSeason = true
 			} else if boundType == domain.MediaTypeTV && !isSpecialExtra {
 				if leaseSub != nil && leaseSub.Season > 0 {
 					season = leaseSub.Season
+					hasSeason = true
 				} else if dlHistRow != nil {
-					season = parseSeasonNumFromHistStr(dlHistRow.Seasons)
+					if hs := parseSeasonNumFromHistStr(dlHistRow.Seasons); hs > 0 {
+						season = hs
+						hasSeason = true
+					}
 				}
 			}
 			episodes = extractEpisodesFromParsed(parsed)
@@ -2265,6 +2271,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						parsed.TotalEpisode = len(mapped)
 						if leaseSub.Season > 0 {
 							season = leaseSub.Season
+							hasSeason = true
 							sn := season
 							parsed.BeginSeason = &sn
 						}
@@ -2295,8 +2302,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 						parsed.ContentVariant = domain.ContentVariant(uniqueLeaseVariant)
 					}
 				}
-				if season <= 0 && !isSpecialExtra {
+				if !hasSeason && season <= 0 && !isSpecialExtra && matchedLeases[0].Key.Season > 0 {
 					season = matchedLeases[0].Key.Season
+					hasSeason = true
 				}
 				if len(episodes) == 0 && !isSpecialExtra {
 					if media.Type == domain.MediaTypeMovie {
@@ -2433,6 +2441,12 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			taskMode := dirRule.Mode
 			taskDeleteSrc := dirRule.DeleteSource
 			taskSourceRoot := dirRule.SourceRoot
+			episodeGroup := ""
+			if targetSub != nil && targetSub.EpisodeGroup != nil && strings.TrimSpace(*targetSub.EpisodeGroup) != "" {
+				episodeGroup = strings.TrimSpace(*targetSub.EpisodeGroup)
+			} else if parsed != nil && strings.TrimSpace(parsed.EpisodeGroup) != "" {
+				episodeGroup = strings.TrimSpace(parsed.EpisodeGroup)
+			}
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
 				SrcStorage:        "local",
 				SrcPath:           vf,
@@ -2451,7 +2465,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				DownloadHash:      torHash,
 				SubscribeID:       subID,
 				Season:            season,
+				HasSeason:         hasSeason,
 				Episodes:          episodes,
+				EpisodeGroup:      episodeGroup,
 				VersionID:         versionID,
 				FileSize:          fileSize,
 				TransferSource:    "organize",

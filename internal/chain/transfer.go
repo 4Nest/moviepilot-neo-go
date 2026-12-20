@@ -189,6 +189,18 @@ type TransferOutcome struct {
 	CompanionErrors []string            `json:"companion_errors,omitempty"`
 }
 
+// MainMediaLanded 返回主视频文件（或 STRM/原盘目录）是否已成功落盘；
+// 包含正常完成、覆盖跳过以及主视频已落盘但个别伴生字幕整理失败的部分成功场景。
+func (o *TransferOutcome) MainMediaLanded() bool {
+	if o == nil {
+		return false
+	}
+	if o.Status {
+		return true
+	}
+	return len(o.CompanionErrors) > 0 && (strings.TrimSpace(o.StrmPath) != "" || strings.TrimSpace(o.DestPath) != "")
+}
+
 // TransferCompleteEventPayload 广播至 EventBus（供 SubscribeChain 全通道回消缺集）。
 type TransferCompleteEventPayload struct {
 	TransferID    int64               `json:"transfer_id"`
@@ -1104,6 +1116,18 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 						outcome.TransferID = tid
 						outcome.Skipped = true
 						outcome.Status = true
+						if !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
+							if isBlurayDir {
+								if _, localMapped := c.resolveLocalBlurayMappedPath(cloudPath, rel, proj, task.StagingPrefixes); localMapped != "" {
+									outcome.StrmPath = localMapped
+								}
+							} else if strmPath := strings.TrimSpace(c.resolveStrmPath(cloudPath, rel, proj)); strmPath != "" && filepath.IsAbs(strmPath) {
+								if _, serr := os.Stat(strmPath); serr == nil {
+									outcome.StrmPath = strmPath
+								}
+							}
+						}
+						c.runTransferScrape(ctx, task, outcome)
 						return outcome, nil
 					}
 				}
@@ -1548,6 +1572,8 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if len(compFailures) > 0 {
 			outcome.Status = false
 			outcome.Error = compErrMsg
+			c.runTransferScrape(ctx, task, outcome)
+			c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
 			c.publishFailure(ctx, task, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
@@ -1683,6 +1709,8 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if len(compFailures) > 0 {
 			outcome.Status = false
 			outcome.Error = compErrMsg
+			c.runTransferScrape(ctx, task, outcome)
+			c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), tid)
 			c.publishFailure(ctx, task, tid, compErrMsg)
 			return outcome, errors.New(compErrMsg)
 		}
@@ -1702,17 +1730,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	c.runTransferScrape(ctx, task, outcome)
 
 	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）
-	if c.deps.Refresher != nil {
-		refreshTarget := firstNonEmptyStr(outcome.StrmPath, outcome.DestPath)
-		mtype := domain.MediaTypeUnknown
-		if task.Media != nil {
-			mtype = task.Media.Type
-		}
-		if err := c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, refreshTarget, mtype); err == nil && c.deps.Logger != nil {
-			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("已提交媒体库局部刷新：%s", refreshTarget),
-				"target", refreshTarget, "transfer_id", outcome.TransferID)
-		}
-	}
+	c.scheduleMediaServerRefresh(ctx, task, firstNonEmptyStr(outcome.StrmPath, outcome.DestPath), outcome.TransferID)
 
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("整理入库完成：%s → %s", mediaTitle, outcome.DestPath),
@@ -2948,19 +2966,18 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
 	c.cleanupMovedLocalSource(ctx, task, proj, outcome.StrmPath)
+
+	// 若云盘 BDMV 原盘在本地存在对应的 STRM 文件或映射目录，回填至 outcome.StrmPath 以便触发本地刮削与媒体服刷新
+	refreshTarget, existingLocalPath := c.resolveLocalBlurayMappedPath(cloudPath, rel, proj, task.StagingPrefixes)
+	if strings.TrimSpace(outcome.StrmPath) == "" && existingLocalPath != "" {
+		outcome.StrmPath = existingLocalPath
+	}
 	c.runTransferScrape(ctx, task, outcome)
 
 	if c.deps.Refresher != nil {
-		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
-		refreshTarget := strings.TrimSpace(outcome.StrmPath)
-		if refreshTarget == "" && !isStagingPath(cloudPath, c.resolveStagingPrefixes(task.StagingPrefixes)) {
-			if c.deps.StrmPathResolver != nil {
-				if resolved := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
-					refreshTarget = resolved
-				}
-			} else if strmRoot := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(proj.StrmRoot), "\\", "/"), "/"); strmRoot != "" {
-				refreshTarget = path.Join(strmRoot, rel.String())
-			}
+		// BDMV 上传云盘后仅传入本地 STRM 映射路径（若有），绝不把云端虚拟路径直接传给媒体服
+		if strings.TrimSpace(outcome.StrmPath) != "" {
+			refreshTarget = strings.TrimSpace(outcome.StrmPath)
 		}
 		if refreshTarget != "" {
 			mtype := domain.MediaTypeUnknown
@@ -3416,7 +3433,7 @@ func CleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProj
 }
 
 func (c *TransferChain) runTransferScrape(ctx context.Context, task TransferTask, outcome *TransferOutcome) {
-	if !task.Scraping || c.deps.Scraper == nil || outcome == nil || !outcome.Status || outcome.Skipped {
+	if !task.Scraping || c.deps.Scraper == nil || !outcome.MainMediaLanded() {
 		return
 	}
 	if err := c.deps.Scraper.ScrapeAfterTransfer(ctx, task, outcome); err != nil && c.deps.Logger != nil {
@@ -3426,6 +3443,66 @@ func (c *TransferChain) runTransferScrape(ctx context.Context, task TransferTask
 			"error", err.Error(),
 		)
 	}
+}
+
+func (c *TransferChain) scheduleMediaServerRefresh(ctx context.Context, task TransferTask, refreshTarget string, transferID int64) {
+	if c.deps.Refresher == nil || strings.TrimSpace(refreshTarget) == "" {
+		return
+	}
+	mtype := domain.MediaTypeUnknown
+	if task.Media != nil {
+		mtype = task.Media.Type
+	}
+	if err := c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, refreshTarget, mtype); err == nil && c.deps.Logger != nil {
+		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("已提交媒体库局部刷新：%s", refreshTarget),
+			"target", refreshTarget, "transfer_id", transferID)
+	}
+}
+
+func (c *TransferChain) resolveLocalBlurayMappedPath(
+	cloudPath string,
+	rel domain.MediaRelPath,
+	proj domain.PathProjector,
+	taskStagingPrefixes []string,
+) (refreshTarget string, existingLocalPath string) {
+	if isStagingPath(cloudPath, c.resolveStagingPrefixes(taskStagingPrefixes)) {
+		return "", ""
+	}
+	if c.deps.StrmPathResolver != nil {
+		if resolved := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
+			refreshTarget = resolved
+		}
+	} else if strmRoot := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(proj.StrmRoot), "\\", "/"), "/"); strmRoot != "" {
+		refreshTarget = path.Join(strmRoot, rel.String())
+	}
+	checkExists := func(cand string) string {
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" || !filepath.IsAbs(trimmed) {
+			return ""
+		}
+		if _, err := os.Stat(trimmed); err == nil {
+			return trimmed
+		}
+		return ""
+	}
+	if p := checkExists(refreshTarget); p != "" {
+		return refreshTarget, p
+	}
+	if strings.HasSuffix(strings.ToLower(refreshTarget), ".strm") {
+		noExt := strings.TrimSuffix(refreshTarget, filepath.Ext(refreshTarget))
+		if p := checkExists(noExt); p != "" {
+			return refreshTarget, p
+		}
+	}
+	if strmRoot := strings.TrimSpace(proj.StrmRoot); strmRoot != "" {
+		if p := checkExists(filepath.Join(strmRoot, filepath.FromSlash(rel.String()))); p != "" {
+			if refreshTarget == "" {
+				refreshTarget = p
+			}
+			return refreshTarget, p
+		}
+	}
+	return refreshTarget, ""
 }
 
 func cleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProjector) {

@@ -814,6 +814,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			catMatcher:   catMatcher,
 			libChecker:   libraryChecker,
 			localScraper: localScraper,
+			logger:       logMgr.Logger(domain.ScopeWorkflow),
 		},
 		Search: &workflowSearchGateway{
 			searchChain: searchChain,
@@ -973,6 +974,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		SearchEngine:      searchEng,
 		Downloader:        dlMgr,
 		Metadata:          metaAgg,
+		LocalScraper:      localScraper,
 		Notifier:          notifier,
 		TemplateSandbox:   tplSandbox,
 		TelegramClient:    tgClient,
@@ -4867,7 +4869,7 @@ func loadScrapingSwitchesFromDB(ctx context.Context, database *db.DB) metadata.S
 }
 
 func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task chain.TransferTask, outcome *chain.TransferOutcome) error {
-	if a == nil || a.scraper == nil || outcome == nil || !outcome.Status || outcome.Skipped {
+	if a == nil || a.scraper == nil || !outcome.MainMediaLanded() {
 		return nil
 	}
 	targetPath := strings.TrimSpace(outcome.StrmPath)
@@ -4881,9 +4883,21 @@ func (a *transferScraperAdapter) ScrapeAfterTransfer(ctx context.Context, task c
 		return nil
 	}
 	if _, err := os.Stat(targetPath); err != nil {
+		if a.logger != nil {
+			a.logger.WarnContext(ctx, fmt.Sprintf("整理后刮削跳过：目标路径不可访问（%s）: %v", targetPath, err),
+				"dest", targetPath,
+				"dest_storage", outcome.DestStorage,
+				"skipped", outcome.Skipped,
+				"error", err.Error(),
+			)
+		}
 		return nil
 	}
 	switches := loadScrapingSwitchesFromDB(ctx, a.database)
+	if outcome.Skipped {
+		// 目标已存在跳过整理时，仅以 missingOnly 语义补齐缺失 NFO/图片，严禁覆写既有文件
+		switches = switches.WithoutOverwrite()
+	}
 	_, err := a.scraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
 		DestPath:     targetPath,
 		Media:        task.Media,
@@ -4906,6 +4920,7 @@ type workflowMediaGateway struct {
 	catMatcher   *metainfo.CategoryMatcher
 	libChecker   *dbAndMediaServerLibraryChecker
 	localScraper *metadata.LocalScraper
+	logger       *slog.Logger
 }
 
 var _ workflow.MediaGateway = (*workflowMediaGateway)(nil)
@@ -4935,14 +4950,44 @@ func (g *workflowMediaGateway) ScrapeMetadata(ctx context.Context, file workflow
 	if storage := strings.ToLower(strings.TrimSpace(file.Storage)); storage != "" && storage != "local" {
 		return nil
 	}
+	season := 0
+	hasSeason := false
+	epGroup := ""
+	if meta != nil {
+		if meta.BeginSeason != nil && *meta.BeginSeason >= 0 {
+			season = *meta.BeginSeason
+			hasSeason = true
+		}
+		epGroup = strings.TrimSpace(meta.EpisodeGroup)
+	}
 	switches := loadScrapingSwitchesFromDB(ctx, g.database)
-	_, err := g.localScraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
-		DestPath: file.Path,
-		Media:    media,
-		Parsed:   meta,
-		Switches: switches,
+	report, err := g.localScraper.ScrapeLocalMedia(ctx, metadata.LocalScrapeRequest{
+		DestPath:     file.Path,
+		Media:        media,
+		Parsed:       meta,
+		Season:       season,
+		HasSeason:    hasSeason,
+		Episodes:     extractEpisodesFromParsed(meta),
+		EpisodeGroup: epGroup,
+		Switches:     switches,
+		Logger:       g.logger,
 	})
-	return err
+	if err != nil {
+		if g.logger != nil {
+			g.logger.WarnContext(ctx, fmt.Sprintf("工作流刮削失败：%s: %v", filepath.Base(file.Path), err),
+				"path", file.Path, "error", err.Error())
+		}
+		return err
+	}
+	if report != nil && len(report.Warnings) > 0 && g.logger != nil {
+		g.logger.WarnContext(ctx, fmt.Sprintf("工作流刮削存在 %d 条告警：%s", len(report.Warnings), filepath.Base(file.Path)),
+			"path", file.Path,
+			"written", len(report.WrittenFiles),
+			"skipped", len(report.SkippedFiles),
+			"warnings", strings.Join(report.Warnings, "; "),
+		)
+	}
+	return nil
 }
 
 func (g *workflowMediaGateway) MediaExists(ctx context.Context, media *domain.MediaInfo) (*workflow.ExistMediaInfo, error) {
@@ -5411,7 +5456,10 @@ type workflowTransferGateway struct {
 	dbPath           string
 }
 
-var _ workflow.TransferGateway = (*workflowTransferGateway)(nil)
+var (
+	_ workflow.TransferGateway        = (*workflowTransferGateway)(nil)
+	_ workflow.TransferOutcomeGateway = (*workflowTransferGateway)(nil)
+)
 
 func (g *workflowTransferGateway) pathGuardOpts(mustExist bool) domain.PathGuardOptions {
 	var opts domain.PathGuardOptions
@@ -5448,8 +5496,13 @@ func (g *workflowTransferGateway) IsTransferred(ctx context.Context, filePath, s
 }
 
 func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.FileItem) error {
+	_, err := g.TransferWithOutcomes(ctx, item)
+	return err
+}
+
+func (g *workflowTransferGateway) TransferWithOutcomes(ctx context.Context, item workflow.FileItem) ([]workflow.FileItem, error) {
 	if g.transferChain == nil || g.mediaChain == nil {
-		return errors.New("整理链未初始化")
+		return nil, errors.New("整理链未初始化")
 	}
 	srcStorage := normalizeCloudStorageSlug(item.Storage)
 	if srcStorage == "" {
@@ -5458,7 +5511,7 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	if srcStorage == "local" {
 		cleanSrc, status, msg := domain.ValidateSafeLocalPath(item.Path, g.pathGuardOpts(true))
 		if status != domain.PathStatusOK {
-			return fmt.Errorf("工作流整理源路径安全校验未通过(%s): %s", item.Path, msg)
+			return nil, fmt.Errorf("工作流整理源路径安全校验未通过(%s): %s", item.Path, msg)
 		}
 		item.Path = cleanSrc
 		excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
@@ -5474,13 +5527,16 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		if st, serr := os.Stat(cleanSrc); serr == nil && st.IsDir() && !chain.IsLocalBlurayDir(cleanSrc) {
 			found := chain.CollectLocalVideoFilesForMedia(cleanSrc, domain.MediaTypeUnknown)
 			if len(found) == 0 {
-				return fmt.Errorf("工作流整理目录内未发现可整理的正片视频文件: %s", cleanSrc)
+				return nil, fmt.Errorf("工作流整理目录内未发现可整理的正片视频文件: %s", cleanSrc)
 			}
 			kept, excluded := excludeMatcher.FilterPaths(found, cleanSrc)
 			if len(kept) == 0 && len(excluded) > 0 {
-				return nil
+				return nil, nil
 			}
-			var firstErr error
+			var (
+				outcomes []workflow.FileItem
+				firstErr error
+			)
 			for _, fp := range kept {
 				subItem := workflow.FileItem{
 					Storage: "local",
@@ -5494,16 +5550,30 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 				} else if fi, ferr := os.Stat(fp); ferr == nil && !fi.IsDir() {
 					subItem.Size = fi.Size()
 				}
-				if terr := g.transferSingleFile(ctx, subItem); terr != nil && firstErr == nil {
-					firstErr = terr
+				outItem, terr := g.transferSingleFileWithOutcome(ctx, subItem)
+				if terr != nil {
+					if firstErr == nil {
+						firstErr = terr
+					}
+					continue
+				}
+				if outItem != nil {
+					outcomes = append(outcomes, *outItem)
 				}
 			}
-			return firstErr
+			return outcomes, firstErr
 		}
 		if matched, _ := excludeMatcher.Match(cleanSrc, filepath.Dir(cleanSrc)); matched {
-			return nil
+			return nil, nil
 		}
-		return g.transferSingleFile(ctx, item)
+		outItem, terr := g.transferSingleFileWithOutcome(ctx, item)
+		if terr != nil {
+			return nil, terr
+		}
+		if outItem != nil {
+			return []workflow.FileItem{*outItem}, nil
+		}
+		return nil, nil
 	}
 
 	// 云端存储（u115 / u139）：严格区分文件与文件夹，文件夹递归展开正片视频，无法确认类型时阻断
@@ -5522,21 +5592,21 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 				item.Size = meta.Size
 			}
 		} else if isDir || !hasVideoExt {
-			return fmt.Errorf("工作流无法确认云端路径类型（可能是文件夹，已阻止按单文件整理）: %s", item.Path)
+			return nil, fmt.Errorf("工作流无法确认云端路径类型（可能是文件夹，已阻止按单文件整理）: %s", item.Path)
 		}
 	} else if isDir || !hasVideoExt {
-		return fmt.Errorf("工作流云端存储网关未就绪，无法展开目录（已阻止按单文件整理）: %s", item.Path)
+		return nil, fmt.Errorf("工作流云端存储网关未就绪，无法展开目录（已阻止按单文件整理）: %s", item.Path)
 	}
 	if isDir {
 		if g.storageGW == nil {
-			return fmt.Errorf("工作流云端存储网关未就绪，无法展开目录: %s", item.Path)
+			return nil, fmt.Errorf("工作流云端存储网关未就绪，无法展开目录: %s", item.Path)
 		}
 		dirItem := item
 		dirItem.Storage = srcStorage
 		dirItem.Type = "dir"
 		listed, lerr := g.storageGW.ListFiles(ctx, dirItem, true)
 		if lerr != nil {
-			return fmt.Errorf("工作流扫描云端目录失败(%s): %w", item.Path, lerr)
+			return nil, fmt.Errorf("工作流扫描云端目录失败(%s): %w", item.Path, lerr)
 		}
 		rawPaths := make([]string, 0, len(listed))
 		byPath := make(map[string]workflow.FileItem, len(listed))
@@ -5555,32 +5625,54 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 		}
 		kept := chain.FilterFeatureVideoFiles(rawPaths, item.Path)
 		if len(kept) == 0 {
-			return fmt.Errorf("工作流云端目录内未发现可整理的正片视频文件: %s", item.Path)
+			return nil, fmt.Errorf("工作流云端目录内未发现可整理的正片视频文件: %s", item.Path)
 		}
 		excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
 		kept, excluded := excludeMatcher.FilterPaths(kept, item.Path)
 		if len(kept) == 0 && len(excluded) > 0 {
-			return nil
+			return nil, nil
 		}
-		var firstErr error
+		var (
+			outcomes []workflow.FileItem
+			firstErr error
+		)
 		for _, kp := range kept {
 			child := byPath[kp]
 			child.Storage = srcStorage
 			child.Type = "file"
-			if terr := g.transferSingleFile(ctx, child); terr != nil && firstErr == nil {
-				firstErr = terr
+			outItem, terr := g.transferSingleFileWithOutcome(ctx, child)
+			if terr != nil {
+				if firstErr == nil {
+					firstErr = terr
+				}
+				continue
+			}
+			if outItem != nil {
+				outcomes = append(outcomes, *outItem)
 			}
 		}
-		return firstErr
+		return outcomes, firstErr
 	}
 	excludeMatcher := chain.LoadTransferExcludeMatcher(ctx, g.database)
 	if matched, _ := excludeMatcher.Match(item.Path, path.Dir(item.Path)); matched {
-		return nil
+		return nil, nil
 	}
-	return g.transferSingleFile(ctx, item)
+	outItem, terr := g.transferSingleFileWithOutcome(ctx, item)
+	if terr != nil {
+		return nil, terr
+	}
+	if outItem != nil {
+		return []workflow.FileItem{*outItem}, nil
+	}
+	return nil, nil
 }
 
 func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item workflow.FileItem) error {
+	_, err := g.transferSingleFileWithOutcome(ctx, item)
+	return err
+}
+
+func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Context, item workflow.FileItem) (*workflow.FileItem, error) {
 	srcStorage := normalizeCloudStorageSlug(item.Storage)
 	if srcStorage == "" {
 		srcStorage = "local"
@@ -5598,7 +5690,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 			Parsed:          parsed,
 			FileSize:        item.Size,
 		}, reason)
-		return err
+		return nil, err
 	}
 	if media == nil {
 		reason := fmt.Sprintf("无法识别媒体信息: %s", item.Path)
@@ -5611,7 +5703,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 			Parsed:          parsed,
 			FileSize:        item.Size,
 		}, reason)
-		return errors.New(reason)
+		return nil, errors.New(reason)
 	}
 	if media.Category == "" && g.catMatcher != nil {
 		media.Category = g.catMatcher.MatchMediaInfo(media)
@@ -5640,7 +5732,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 			Parsed:          parsed,
 			FileSize:        item.Size,
 		}, fmt.Sprintf("工作流整理路径校验失败：%v", relErr))
-		return relErr
+		return nil, relErr
 	}
 	if dirPol.DestStorage == "" || strings.EqualFold(dirPol.DestStorage, "local") {
 		dstGuard := g.pathGuardOpts(false)
@@ -5649,7 +5741,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 			if rMsg == "" {
 				rMsg = "禁止将文件整理写入受保护的系统或配置目录"
 			}
-			return fmt.Errorf("工作流整理目标目录安全校验未通过(%s): %s", dirPol.DestRoot, rMsg)
+			return nil, fmt.Errorf("工作流整理目标目录安全校验未通过(%s): %s", dirPol.DestRoot, rMsg)
 		}
 		dirPol.DestRoot = cleanDestRoot
 		finalLocalDest := filepath.Join(cleanDestRoot, filepath.FromSlash(rel.String()))
@@ -5657,14 +5749,18 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 			if fMsg == "" {
 				fMsg = "禁止将文件整理写入受保护的系统或配置目录"
 			}
-			return fmt.Errorf("工作流整理目标文件路径安全校验未通过(%s): %s", finalLocalDest, fMsg)
+			return nil, fmt.Errorf("工作流整理目标文件路径安全校验未通过(%s): %s", finalLocalDest, fMsg)
 		}
 	}
 	season := 0
 	hasSeason := false
-	if parsed != nil && parsed.BeginSeason != nil {
-		season = *parsed.BeginSeason
-		hasSeason = true
+	epGroup := ""
+	if parsed != nil {
+		if parsed.BeginSeason != nil {
+			season = *parsed.BeginSeason
+			hasSeason = true
+		}
+		epGroup = strings.TrimSpace(parsed.EpisodeGroup)
 	}
 	wfTargetSlug := normalizeCloudStorageSlug(dirPol.DestStorage)
 	mode := dirPol.Mode
@@ -5674,7 +5770,7 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 	if !isCloudStorageLabel(wfTargetSlug) {
 		wfTargetSlug = "u115"
 	}
-	_, err = g.transferChain.Execute(ctx, chain.TransferTask{
+	out, err := g.transferChain.Execute(ctx, chain.TransferTask{
 		SrcStorage:      srcStorage,
 		SrcPath:         item.Path,
 		SrcRemoteFileID: item.FileID,
@@ -5684,16 +5780,53 @@ func (g *workflowTransferGateway) transferSingleFile(ctx context.Context, item w
 		StorageSlug:     wfTargetSlug,
 		MediaRelPath:    rel,
 		Mode:            mode,
+		DeleteSource:    dirPol.DeleteSource,
+		SourceRoot:      dirPol.SourceRoot,
+		Scraping:        dirPol.Scraping,
 		OverwriteMode:   dirPol.OverwriteMode,
 		Media:           media,
 		Parsed:          parsed,
 		Season:          season,
 		HasSeason:       hasSeason,
 		Episodes:        extractEpisodesFromParsed(parsed),
+		EpisodeGroup:    epGroup,
 		FileSize:        item.Size,
 		TransferSource:  "organize",
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	if strmPath := strings.TrimSpace(out.StrmPath); strmPath != "" {
+		return &workflow.FileItem{
+			Storage: "local",
+			Type:    "file",
+			Path:    strmPath,
+			Name:    filepath.Base(strmPath),
+			Size:    item.Size,
+		}, nil
+	}
+	if destPath := strings.TrimSpace(out.DestPath); destPath != "" {
+		destStorage := firstNonEmptyStr(out.DestStorage, dirPol.DestStorage, "local")
+		itemType := "file"
+		if strings.EqualFold(destStorage, "local") {
+			if st, serr := os.Stat(destPath); serr == nil && st.IsDir() {
+				itemType = "dir"
+			}
+		}
+		return &workflow.FileItem{
+			Storage:  destStorage,
+			Type:     itemType,
+			Path:     destPath,
+			Name:     filepath.Base(destPath),
+			Size:     item.Size,
+			FileID:   out.RemoteFileID,
+			PickCode: out.PickCode,
+		}, nil
+	}
+	return nil, nil
 }
 
 func firstNonEmptyStr(vals ...string) string {

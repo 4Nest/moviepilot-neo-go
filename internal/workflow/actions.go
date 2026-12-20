@@ -110,6 +110,12 @@ type TransferGateway interface {
 	Transfer(ctx context.Context, item FileItem) error
 }
 
+// TransferOutcomeGateway 是 TransferGateway 的可选增强接口，返回整理后的实际落盘文件列表（存在 STRM 优先或目标路径），
+// 供下游 ScrapeFileAction 直接刮削整理后的目标路径。
+type TransferOutcomeGateway interface {
+	TransferWithOutcomes(ctx context.Context, item FileItem) ([]FileItem, error)
+}
+
 // PluginActionSpec 描述由运行中或已安装插件声明的工作流自定义节点（类型名：plugin.<ID>.<ActionID>）。
 type PluginActionSpec struct {
 	Type        string         `json:"type"`
@@ -2516,6 +2522,15 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 	var transferred []FileItem
 	failed := 0
 	skipped := 0
+	runTransfer := func(item FileItem) ([]FileItem, error) {
+		if og, ok := req.Deps.Transfer.(TransferOutcomeGateway); ok {
+			return og.TransferWithOutcomes(ctx, item)
+		}
+		if err := req.Deps.Transfer.Transfer(ctx, item); err != nil {
+			return nil, err
+		}
+		return []FileItem{item}, nil
+	}
 
 	if source == "downloads" {
 		for _, dl := range ac.Downloads {
@@ -2545,11 +2560,14 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				skipped++
 				continue
 			}
-			if err := req.Deps.Transfer.Transfer(ctx, *fi); err != nil {
+			outs, err := runTransfer(*fi)
+			if err != nil {
 				failed++
 				continue
 			}
-			transferred = append(transferred, *fi)
+			if len(outs) > 0 {
+				transferred = append(transferred, outs...)
+			}
 			if req.State != nil {
 				req.State.SaveCache(req.Action.ID, dl.DownloadID)
 			}
@@ -2578,17 +2596,24 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				remaining = append(remaining, fi)
 				continue
 			}
-			if err := req.Deps.Transfer.Transfer(ctx, fi); err != nil {
+			outs, err := runTransfer(fi)
+			if err != nil {
 				failed++
 				remaining = append(remaining, fi)
 				continue
 			}
-			transferred = append(transferred, fi)
+			if len(outs) > 0 {
+				transferred = append(transferred, outs...)
+			}
 			if req.State != nil {
 				req.State.SaveCache(req.Action.ID, fi.Path)
 			}
 		}
-		ac.FileItems = remaining
+		if len(transferred) > 0 {
+			ac.FileItems = transferred
+		} else {
+			ac.FileItems = remaining
+		}
 	}
 
 	hasErr := failed > 0
