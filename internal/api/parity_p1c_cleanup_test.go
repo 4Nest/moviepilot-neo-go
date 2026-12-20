@@ -150,7 +150,13 @@ func TestParityP1C_D202_HistoryDeleteCloudStrmSidecarsAndCloudSubs(t *testing.T)
 		IsDir:        true,
 	})
 	st.mu.Lock()
+	st.u115Children["100"] = append(st.u115Children["100"], map[string]any{"fid": "498", "fn": "TV", "fc": "0", "fs": 0})
+	st.u115Children["498"] = []map[string]any{{"fid": "499", "fn": "Example Show", "fc": "0", "fs": 0}}
+	st.u115Children["499"] = []map[string]any{{"fid": "500", "fn": "Season 1", "fc": "0", "fs": 0}}
+	st.u115ByPath["/Media/TV"] = map[string]any{"file_id": "498", "file_name": "TV", "file_category": "0"}
+	st.u115ByPath["/Media/TV/Example Show"] = map[string]any{"file_id": "499", "file_name": "Example Show", "file_category": "0"}
 	st.u115ByPath["/Media/TV/Example Show/Season 1"] = map[string]any{"file_id": "500", "file_name": "Season 1", "file_category": "0"}
+	st.u115ByPath["/Media/TV/Example Show/Season 1/Show.S01E01.mkv"] = map[string]any{"file_id": "501", "file_name": "Show.S01E01.mkv", "file_category": "1"}
 	st.u115Children["500"] = []map[string]any{
 		{"fid": "501", "fn": "Show.S01E01.mkv", "fc": "1", "fs": 1000},
 		{"fid": "502", "fn": "Show.S01E01.zh.ass", "fc": "1", "fs": 100},

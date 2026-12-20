@@ -522,6 +522,9 @@ func (s *Server) syncStrmOnCloudDelete(ctx context.Context, storage, fileID, clo
 			if !strings.HasSuffix(strings.ToLower(validPath), ".strm") {
 				continue
 			}
+			if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+				s.deps.WebhookProc.SelfDeleteSuppressor.Record(validPath)
+			}
 			if err := os.Remove(validPath); err != nil && !os.IsNotExist(err) {
 				continue
 			}
@@ -695,6 +698,9 @@ func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileI
 			validPath, verr := domain.ValidatePathStrictlyUnderRoots(oldStrm, baseStrmRoots...)
 			if verr != nil || !strings.HasSuffix(strings.ToLower(validPath), ".strm") {
 				continue
+			}
+			if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+				s.deps.WebhookProc.SelfDeleteSuppressor.Record(validPath)
 			}
 			if err := os.Remove(validPath); err != nil && !os.IsNotExist(err) {
 				continue
