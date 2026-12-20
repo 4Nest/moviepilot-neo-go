@@ -213,9 +213,6 @@ func (c *SiteChain) buildSharedProxyClient(ctx context.Context, timeout time.Dur
 	if tr == nil {
 		return nil, nil
 	}
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
@@ -236,7 +233,7 @@ func (c *SiteChain) selectSiteClientOrDefault(site *indexer.ResolvedSite, proxyC
 	if c != nil && c.httpClient != nil {
 		return c.httpClient
 	}
-	return c.directSiteClient(15 * time.Second)
+	return c.directSiteClient(0)
 }
 
 // CheckUnreadMessages 巡检已启用私有站点的未读站内信，完成去重、防历史炸屏基线建档、按需详情拉取并触发通知事件。
@@ -290,7 +287,7 @@ func (c *SiteChain) CheckUnreadMessages(ctx context.Context, targetDomainOrID st
 		}
 	}
 
-	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 	if closeProxy != nil {
 		defer closeProxy()
 	}
@@ -430,7 +427,7 @@ func (c *SiteChain) CheckUnreadMessages(ctx context.Context, targetDomainOrID st
 				if strings.TrimSpace(toNotify[i].Content) != "" {
 					continue
 				}
-				dCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				dCtx, cancel := context.WithTimeout(ctx, indexer.SiteRequestTimeout(site))
 				content, derr := c.userdata.FetchMessageDetail(dCtx, cli, site, toNotify[i])
 				cancel()
 				if derr == nil && strings.TrimSpace(content) != "" {

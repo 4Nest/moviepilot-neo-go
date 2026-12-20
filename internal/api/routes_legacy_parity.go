@@ -3444,7 +3444,16 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. 若站点未命中内置爬虫或返回为空，但站点配置了 RSS 链接，流式解析 RSS 并严格传播上游故障与超限错误
-	if len(torrents) == 0 && strings.TrimSpace(site.RSS) != "" {
+	// 若站点已处于健康熔断冷却期，跳过 RSS 兜底避免穿透上游请求并拖慢接口
+	circuitOpen := false
+	sentinelKey := strings.TrimSpace(site.Domain)
+	if sentinelKey == "" {
+		sentinelKey = strings.TrimSpace(site.URL)
+	}
+	if s.deps.SiteSentinel != nil && sentinelKey != "" {
+		circuitOpen, _ = s.deps.SiteSentinel.IsCircuitOpen(sentinelKey, false)
+	}
+	if len(torrents) == 0 && !circuitOpen && strings.TrimSpace(site.RSS) != "" {
 		rssItems, rerr := s.fetchSiteRSSResources(ctx, site, keyword)
 		if rerr != nil {
 			if errors.Is(rerr, errSiteRSSTooLarge) || errors.Is(rerr, indexer.ErrRSSBodyTooLarge) {
@@ -3457,7 +3466,7 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 		if len(rssItems) > 0 {
 			torrents = rssItems
 		}
-	} else if len(torrents) == 0 && searchErr != nil {
+	} else if len(torrents) == 0 && !circuitOpen && searchErr != nil {
 		writeDetailError(w, http.StatusBadGateway, "拉取站点资源失败: "+searchErr.Error())
 		return
 	}
@@ -3470,9 +3479,10 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 	if rssURL == "" {
 		return nil, nil
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	reqTimeout := indexer.SiteTimeoutDuration(site.Timeout)
+	fetchCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 	defer cancel()
-	cli := s.newConfiguredHTTPClient(fetchCtx, 15*time.Second, site.Proxy > 0)
+	cli := s.newConfiguredHTTPClient(fetchCtx, 0, site.Proxy > 0)
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rssURL, nil)
 	if err != nil {
 		return nil, err

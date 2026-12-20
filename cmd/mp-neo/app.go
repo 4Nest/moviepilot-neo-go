@@ -252,7 +252,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	userDataEng := indexer.NewUserDataEngine(nil)
 	userDataEng.SetClientSelector(func(rctx context.Context, useProxy bool) *http.Client {
-		return dlProxyPool.newClientWithTimeout(rctx, useProxy, 15*time.Second)
+		return dlProxyPool.newClientWithTimeout(rctx, useProxy, 0)
 	})
 	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
 	searchEng.SetLogger(logMgr.Logger(domain.ScopeSearch))

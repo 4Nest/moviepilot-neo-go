@@ -79,12 +79,11 @@ func NewSiteChain(
 	repo SiteRepository,
 ) *SiteChain {
 	return &SiteChain{
-		registry:   registry,
-		auth:       auth,
-		sentinel:   sentinel,
-		userdata:   userdata,
-		repo:       repo,
-		httpClient: &http.Client{Timeout: 12 * time.Second},
+		registry: registry,
+		auth:     auth,
+		sentinel: sentinel,
+		userdata: userdata,
+		repo:     repo,
 	}
 }
 
@@ -129,7 +128,7 @@ func (c *SiteChain) SetProxyURLResolver(fn func(context.Context) string) {
 			c.spiders.SetClientSelector(c.siteClientSelector(0))
 		}
 		if c.userdata != nil && !c.userdata.HasClientSelector() {
-			c.userdata.SetClientSelector(c.siteClientSelector(15 * time.Second))
+			c.userdata.SetClientSelector(c.siteClientSelector(0))
 		}
 	}
 }
@@ -404,7 +403,6 @@ func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.
 	var proxyLivenessCli *http.Client
 	if sharedProxyTransport != nil {
 		proxyLivenessCli = &http.Client{
-			Timeout:   12 * time.Second,
 			Transport: sharedProxyTransport,
 		}
 	}
@@ -1656,7 +1654,7 @@ func (c *SiteChain) testSiteLivenessWithClient(ctx context.Context, site indexer
 	}
 
 	if overrideCli == nil && site.Proxy {
-		proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+		proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 		if closeProxy != nil {
 			defer closeProxy()
 		}
@@ -1713,7 +1711,7 @@ func (c *SiteChain) probePublicSite(ctx context.Context, site indexer.RuntimeSit
 
 	cli := overrideCli
 	if cli == nil && site.Proxy {
-		proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 12*time.Second)
+		proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 		if closeProxy != nil {
 			defer closeProxy()
 		}
@@ -1725,14 +1723,17 @@ func (c *SiteChain) probePublicSite(ctx context.Context, site indexer.RuntimeSit
 		cli = c.httpClient
 	}
 	if cli == nil {
-		cli = c.directSiteClient(12 * time.Second)
+		cli = c.directSiteClient(0)
 	}
 	ua := firstNonEmptyStr(site.UA, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 	// 优先执行轻量 HEAD 探活，若远端不支持 HEAD (405/403/501) 自动降级为只读 GET
+	probeTimeout := indexer.SiteTimeoutDuration(site.Timeout)
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
-		req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		req, err := http.NewRequestWithContext(probeCtx, method, targetURL, nil)
 		if err != nil {
+			cancel()
 			return false
 		}
 		req.Header.Set("User-Agent", ua)
@@ -1740,6 +1741,7 @@ func (c *SiteChain) probePublicSite(ctx context.Context, site indexer.RuntimeSit
 
 		resp, err := cli.Do(req)
 		if err != nil {
+			cancel()
 			if method == http.MethodHead {
 				continue
 			}
@@ -1747,6 +1749,7 @@ func (c *SiteChain) probePublicSite(ctx context.Context, site indexer.RuntimeSit
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		cancel()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return true
@@ -1782,7 +1785,7 @@ func (c *SiteChain) RefreshAllUserData(ctx context.Context, maxConcurrency int) 
 		sem            = make(chan struct{}, maxConcurrency)
 		wg             sync.WaitGroup
 	)
-	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 	if closeProxy != nil {
 		defer closeProxy()
 	}
@@ -1897,7 +1900,7 @@ func (c *SiteChain) RefreshSingleUserData(ctx context.Context, domainOrID string
 	}
 	startAt := time.Now()
 	siteLabel := firstNonEmptyStr(matched.Runtime.Name, matched.Def.Name, matched.Def.Domain)
-	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 15*time.Second)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 	if closeProxy != nil {
 		defer closeProxy()
 	}
@@ -1998,7 +2001,7 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 		failedNames    []string
 		perSite        = make(map[string]int, len(targets))
 	)
-	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 20*time.Second)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 	if closeProxy != nil {
 		defer closeProxy()
 	}
@@ -2128,7 +2131,7 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 		}
 		return nil, nil
 	}
-	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 20*time.Second)
+	proxyCli, closeProxy := c.buildSharedProxyClient(ctx, 0)
 	if closeProxy != nil {
 		defer closeProxy()
 	}
