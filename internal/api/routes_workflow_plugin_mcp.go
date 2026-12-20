@@ -410,6 +410,46 @@ func eventPayloadToMap(payload any) map[string]any {
 	return map[string]any{"value": payload}
 }
 
+var (
+	errWorkflowNotFound = errors.New("工作流不存在")
+	errWorkflowPaused   = errors.New("工作流已暂停，请先启动后再运行")
+)
+
+type workflowLifeLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockWorkflowLifecycle 获取指定 workflow_id 的短生命周期互斥锁（按需创建、引用归零自动回收），
+// 用于将删库临界区与启动前复查 DB 串行化，杜绝 delete/run TOCTOU 竞态。
+func (s *Server) lockWorkflowLifecycle(id int64) func() {
+	s.workflowLifeMu.Lock()
+	if s.workflowLifeLocks == nil {
+		s.workflowLifeLocks = make(map[int64]*workflowLifeLockEntry)
+	}
+	ent, ok := s.workflowLifeLocks[id]
+	if !ok {
+		ent = &workflowLifeLockEntry{}
+		s.workflowLifeLocks[id] = ent
+	}
+	ent.refs++
+	s.workflowLifeMu.Unlock()
+
+	ent.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ent.mu.Unlock()
+			s.workflowLifeMu.Lock()
+			ent.refs--
+			if ent.refs <= 0 && s.workflowLifeLocks[id] == ent {
+				delete(s.workflowLifeLocks, id)
+			}
+			s.workflowLifeMu.Unlock()
+		})
+	}
+}
+
 // ExecuteAndPersistWorkflow 执行工作流并将脱敏后的最新 Context / ExecutionState / RunCount 写回数据库。
 func ExecuteAndPersistWorkflow(
 	ctx context.Context,
@@ -437,7 +477,33 @@ func executeAndPersistWorkflowInternal(
 		return workflow.ExecuteResult{Success: false, ErrMsg: "工作流引擎不可用"}, errors.New("工作流引擎不可用")
 	}
 	if row == nil {
-		return workflow.ExecuteResult{Success: false, ErrMsg: "工作流不存在"}, errors.New("工作流不存在")
+		return workflow.ExecuteResult{Success: false, ErrMsg: errWorkflowNotFound.Error(), Err: errWorkflowNotFound}, errWorkflowNotFound
+	}
+	// LOOP1-05：未预取执行锁路径（定时/事件/直调）先原子获取 Locker 并在持锁后复查 DB 存在性与暂停态，
+	// 防止并发删库释放后仍基于旧快照启动孤儿执行。
+	if !lockPreAcquired && engine.Locker != nil && row.ID > 0 {
+		if !engine.Locker.TryAcquire(row.ID) {
+			return workflow.ExecuteResult{
+				Success: false,
+				ErrMsg:  workflow.ErrWorkflowAlreadyRunning.Error(),
+				Err:     workflow.ErrWorkflowAlreadyRunning,
+			}, workflow.ErrWorkflowAlreadyRunning
+		}
+		defer engine.Locker.Release(row.ID)
+		lockPreAcquired = true
+		if database != nil {
+			latest, lerr := database.GetWorkflowByID(ctx, row.ID)
+			if lerr != nil {
+				return workflow.ExecuteResult{Success: false, ErrMsg: lerr.Error(), Err: lerr}, lerr
+			}
+			if latest == nil {
+				return workflow.ExecuteResult{Success: false, ErrMsg: errWorkflowNotFound.Error(), Err: errWorkflowNotFound}, errWorkflowNotFound
+			}
+			if strings.EqualFold(strings.TrimSpace(latest.State), "P") {
+				return workflow.ExecuteResult{Success: false, ErrMsg: errWorkflowPaused.Error(), Err: errWorkflowPaused}, errWorkflowPaused
+			}
+			row = latest
+		}
 	}
 	wf, err := decodeWorkflowFromRow(row)
 	if err != nil {
@@ -610,6 +676,13 @@ func makeWorkflowSchedulerJob(database *db.DB, engine *workflow.Engine, workflow
 			scheduler.SetJobOutcome(jobCtx, scheduler.JobOutcome{
 				Changed: false,
 				Summary: "工作流正在执行中，跳过重叠触发",
+			})
+			return nil
+		}
+		if errors.Is(execErr, errWorkflowNotFound) || errors.Is(execErr, errWorkflowPaused) {
+			scheduler.SetJobOutcome(jobCtx, scheduler.JobOutcome{
+				Changed: false,
+				Summary: "工作流已暂停或不存在，跳过执行",
 			})
 			return nil
 		}
@@ -1183,32 +1256,24 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	wfName := cur.Name
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
-	// HUNT2-05：删库前取消并等待在途异步 DAG 退出（且标记 superseded 防止旧执行写回），超时仍运行则返回 409 Conflict 绝不物理删库
+	restoreTrigger := func() {
+		syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer syncCancel()
+		s.syncWorkflowTriggerByID(syncCtx, id)
+	}
+	// HUNT2-05 & LOOP1-05：删库前取消并等待在途异步 DAG 退出，并原子持有 Locker 执行锁与 per-workflow 生命周期锁，
+	// 彻底封闭退出轮询至删库之间的 TOCTOU 竞态窗口；任何失败均恢复触发器。
 	if s.deps.WorkflowEngine != nil {
 		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		restoreTrigger := func() {
-			syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer syncCancel()
-			s.syncWorkflowTriggerByID(syncCtx, id)
-		}
-		wasRunning, exited := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true)
-		if wasRunning && !exited {
-			cancel()
-			restoreTrigger()
-			writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法删除")
-			return
-		}
-		// 异步预取锁路径中，外层 goroutine 的 defer Release 可能晚于 execHandle.done 关闭若干微秒，
-		// 或在 TryAcquire 后尚未注册 runningExecution，在同一 waitCtx 预算内轮询取消并等待锁彻底释放。
 		if s.deps.WorkflowEngine.Locker != nil {
-			for s.deps.WorkflowEngine.Locker.IsRunning(id) {
+			for !s.deps.WorkflowEngine.Locker.TryAcquire(id) {
 				if wr, ex := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true); wr && !ex {
 					cancel()
 					restoreTrigger()
 					writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法删除")
 					return
 				}
-				if !s.deps.WorkflowEngine.Locker.IsRunning(id) {
+				if s.deps.WorkflowEngine.Locker.TryAcquire(id) {
 					break
 				}
 				select {
@@ -1220,11 +1285,23 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 				case <-time.After(5 * time.Millisecond):
 				}
 			}
+			defer s.deps.WorkflowEngine.Locker.Release(id)
+		} else {
+			wasRunning, exited := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true)
+			if wasRunning && !exited {
+				cancel()
+				restoreTrigger()
+				writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法删除")
+				return
+			}
 		}
 		cancel()
 	}
+	unlockLife := s.lockWorkflowLifecycle(id)
 	deleted, err := s.deps.DB.DeleteWorkflowChecked(ctx, id)
+	unlockLife()
 	if err != nil {
+		restoreTrigger()
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "删除工作流失败",
 				"wf_id", id,
@@ -1434,38 +1511,51 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "工作流引擎不可用"})
 		return
 	}
+	// BUG-164：from_begin 大小写不敏感解析
+	rawFromBegin := strings.TrimSpace(r.URL.Query().Get("from_begin"))
+	fromBegin := !strings.EqualFold(rawFromBegin, "false") && rawFromBegin != "0"
+	actor := actorFromContext(ctx)
+
+	// LOOP1-05：在 per-workflow 生命周期锁内原子获取执行锁并复查 DB 存在性与暂停态，
+	// 防止与并发 handleDeleteWorkflow 产生 TOCTOU 竞态启动已删除工作流。
+	unlockLife := s.lockWorkflowLifecycle(id)
+	lockAcquired := false
+	if s.deps.WorkflowEngine.Locker != nil {
+		if !s.deps.WorkflowEngine.Locker.TryAcquire(id) {
+			unlockLife()
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动触发工作流跳过：正在执行中",
+					"wf_id", id,
+					"workflow_id", id,
+					"actor", actor,
+				)
+			}
+			writeJSON(w, http.StatusConflict, APIResponse{Success: false, Message: "工作流正在执行中"})
+			return
+		}
+		lockAcquired = true
+	}
 	row, err := s.deps.DB.GetWorkflowByID(ctx, id)
 	if err != nil || row == nil {
+		if lockAcquired {
+			s.deps.WorkflowEngine.Locker.Release(id)
+		}
+		unlockLife()
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
 	// BUG-070：暂停态（P）工作流拒绝直接运行，要求先启动恢复以保证状态与触发器守恒
 	if strings.EqualFold(strings.TrimSpace(row.State), "P") {
+		if lockAcquired {
+			s.deps.WorkflowEngine.Locker.Release(id)
+		}
+		unlockLife()
 		writeDetailError(w, http.StatusConflict, "工作流已暂停，请先启动后再运行")
 		return
 	}
-	// BUG-164：from_begin 大小写不敏感解析
-	rawFromBegin := strings.TrimSpace(r.URL.Query().Get("from_begin"))
-	fromBegin := !strings.EqualFold(rawFromBegin, "false") && rawFromBegin != "0"
-	actor := actorFromContext(ctx)
+	unlockLife()
+
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
-		// BUG-128：返回成功前原子获取执行权，竞争失败立即返回 409 Conflict
-		lockAcquired := false
-		if s.deps.WorkflowEngine.Locker != nil && row.ID > 0 {
-			if !s.deps.WorkflowEngine.Locker.TryAcquire(row.ID) {
-				if s.deps.Logs != nil {
-					s.deps.Logs.Logger(domain.ScopeWorkflow).WarnContext(ctx, "手动触发工作流跳过：正在执行中",
-						"wf_id", row.ID,
-						"workflow_id", row.ID,
-						"name", row.Name,
-						"actor", actor,
-					)
-				}
-				writeJSON(w, http.StatusConflict, APIResponse{Success: false, Message: "工作流正在执行中"})
-				return
-			}
-			lockAcquired = true
-		}
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "手动触发工作流异步运行",
 				"wf_id", row.ID,
@@ -1487,6 +1577,9 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流已开始执行"})
 		return
 	}
+	if lockAcquired {
+		defer s.deps.WorkflowEngine.Locker.Release(row.ID)
+	}
 	if s.deps.Logs != nil {
 		s.deps.Logs.Logger(domain.ScopeWorkflow).InfoContext(ctx, "手动触发工作流运行",
 			"wf_id", row.ID,
@@ -1496,9 +1589,17 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 			"actor", actor,
 		)
 	}
-	res, execErr := ExecuteAndPersistWorkflow(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil)
+	res, execErr := executeAndPersistWorkflowInternal(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil, lockAcquired)
 	if errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
 		writeJSON(w, http.StatusConflict, APIResponse{Success: false, Message: "工作流正在执行中"})
+		return
+	}
+	if errors.Is(execErr, errWorkflowNotFound) {
+		writeDetailError(w, http.StatusNotFound, "工作流不存在")
+		return
+	}
+	if errors.Is(execErr, errWorkflowPaused) {
+		writeDetailError(w, http.StatusConflict, "工作流已暂停，请先启动后再运行")
 		return
 	}
 	if execErr != nil {
