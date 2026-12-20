@@ -117,10 +117,16 @@ export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: strin
   }
 }
 
-/** 共享实时整理/上传队列轮询 Hook：有任务时 1.5s 高频刷新，空队列时 5s 低频保活，任一活跃任务消失时自动刷新整理历史 */
-export function useTransferQueue(enabled = true) {
+export interface UseTransferQueueOptions {
+  /** 队列为空时的保活轮询间隔（ms），传 `false` 表示空队列不自动轮询（由业务写操作/进入历史页触发刷新） */
+  idlePollInterval?: number | false
+}
+
+/** 共享实时整理/上传队列轮询 Hook：有任务时 1.5s 高频刷新，空队列按需低频保活或静默，任一活跃任务消失时自动刷新整理历史 */
+export function useTransferQueue(enabled = true, options?: UseTransferQueueOptions) {
   const queryClient = useQueryClient()
   const prevKeysRef = useRef<Set<string>>(new Set())
+  const idlePollInterval = options?.idlePollInterval === undefined ? 5000 : options.idlePollInterval
 
   const q = useQuery({
     queryKey: ['transfer', 'queue'],
@@ -130,9 +136,11 @@ export function useTransferQueue(enabled = true) {
       return Array.isArray(res?.data) ? res.data : []
     },
     enabled,
+    refetchIntervalInBackground: false,
     refetchInterval: query => {
       const list = query.state.data
-      return Array.isArray(list) && list.length > 0 ? 1500 : 5000
+      if (Array.isArray(list) && list.length > 0) return 1500
+      return idlePollInterval
     },
   })
 
@@ -415,8 +423,13 @@ export function TransferQueueList({
 }
 
 /** 顶栏全局轻量上传进度胶囊：仅在有活跃上传或延迟秒传任务时自动显现 */
-export function TransferQueueNavbarIndicator() {
-  const { data: items = [] } = useTransferQueue(true)
+export function TransferQueueNavbarIndicator({
+  items: externalItems,
+}: {
+  items?: ActiveTransferQueueItem[]
+} = {}) {
+  const selfQueueQ = useTransferQueue(externalItems === undefined, { idlePollInterval: false })
+  const items = externalItems ?? selfQueueQ.data ?? []
   const { cancelMut } = useTransferQueueActions()
   const [open, setOpen] = useState(false)
   const [cancelTarget, setCancelTarget] = useState<ActiveTransferQueueItem | null>(null)

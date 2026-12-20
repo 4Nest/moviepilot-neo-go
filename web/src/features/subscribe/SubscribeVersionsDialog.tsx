@@ -31,6 +31,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { invalidateSubscribeQueries } from '@/lib/api/queryInvalidation'
 import type { SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
 import { formatSeasonBadge } from './subscribeHelpers'
 
@@ -155,7 +156,7 @@ export function SubscribeVersionsDialog({
       }
       setDeleteTarget(null)
       toast.success('版本配置已更新')
-      void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      void invalidateSubscribeQueries(queryClient)
     },
     onError: err => {
       toast.error(err instanceof Error ? err.message : '更新版本配置失败')

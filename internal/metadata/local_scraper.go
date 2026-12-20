@@ -32,13 +32,12 @@ const (
 	ScrapingPolicyOverwrite   ScrapingPolicy = "overwrite"
 )
 
-// ScrapingSwitches 对齐前端系统设置「ScrapingSwitchs」全部 13 项刮削三态策略。
+// ScrapingSwitches 对齐前端系统设置「ScrapingSwitchs」全部 12 项刮削三态策略。
 type ScrapingSwitches struct {
 	MovieNFO      ScrapingPolicy `json:"movie_nfo"`
 	MoviePoster   ScrapingPolicy `json:"movie_poster"`
 	MovieBackdrop ScrapingPolicy `json:"movie_backdrop"`
 	MovieLogo     ScrapingPolicy `json:"movie_logo"`
-	MovieDisc     ScrapingPolicy `json:"movie_disc"`
 	MovieThumb    ScrapingPolicy `json:"movie_thumb"`
 
 	TVNFO        ScrapingPolicy `json:"tv_nfo"`
@@ -57,7 +56,6 @@ func DefaultScrapingSwitches() ScrapingSwitches {
 		MoviePoster:   ScrapingPolicyMissingOnly,
 		MovieBackdrop: ScrapingPolicyMissingOnly,
 		MovieLogo:     ScrapingPolicyMissingOnly,
-		MovieDisc:     ScrapingPolicyMissingOnly,
 		MovieThumb:    ScrapingPolicyMissingOnly,
 		TVNFO:         ScrapingPolicyMissingOnly,
 		TVPoster:      ScrapingPolicyMissingOnly,
@@ -137,7 +135,6 @@ func ParseScrapingSwitches(raw any) ScrapingSwitches {
 	apply("movie_poster", &sw.MoviePoster)
 	apply("movie_backdrop", &sw.MovieBackdrop)
 	apply("movie_logo", &sw.MovieLogo)
-	apply("movie_disc", &sw.MovieDisc)
 	apply("movie_thumb", &sw.MovieThumb)
 	apply("tv_nfo", &sw.TVNFO)
 	apply("tv_poster", &sw.TVPoster)
@@ -163,7 +160,6 @@ func (sw ScrapingSwitches) WithoutOverwrite() ScrapingSwitches {
 		MoviePoster:   downgrade(sw.MoviePoster),
 		MovieBackdrop: downgrade(sw.MovieBackdrop),
 		MovieLogo:     downgrade(sw.MovieLogo),
-		MovieDisc:     downgrade(sw.MovieDisc),
 		MovieThumb:    downgrade(sw.MovieThumb),
 		TVNFO:         downgrade(sw.TVNFO),
 		TVPoster:      downgrade(sw.TVPoster),

@@ -46,6 +46,50 @@ func TestParseScrapingSwitchesAndPolicies(t *testing.T) {
 	}
 }
 
+func TestParseScrapingSwitchesIgnoresLegacyMovieDiscKey(t *testing.T) {
+	// 旧版 DB 中已保存的 ScrapingSwitchs JSON 可能含已废弃的 movie_disc 键，
+	// 无论经由 ParseScrapingSwitches 还是 json.Unmarshal 都必须向前兼容忽略且不报错。
+	legacyJSON := `{"movie_nfo":"overwrite","movie_poster":"skip","movie_disc":"overwrite","movie_thumb":"missingOnly","tv_nfo":"skip"}`
+
+	swFromStr := ParseScrapingSwitches(legacyJSON)
+	if swFromStr.MovieNFO != ScrapingPolicyOverwrite {
+		t.Fatalf("movie_nfo = %q, want overwrite", swFromStr.MovieNFO)
+	}
+	if swFromStr.MoviePoster != ScrapingPolicySkip {
+		t.Fatalf("movie_poster = %q, want skip", swFromStr.MoviePoster)
+	}
+	if swFromStr.MovieThumb != ScrapingPolicyMissingOnly {
+		t.Fatalf("movie_thumb = %q, want missingOnly", swFromStr.MovieThumb)
+	}
+	if swFromStr.TVNFO != ScrapingPolicySkip {
+		t.Fatalf("tv_nfo = %q, want skip", swFromStr.TVNFO)
+	}
+
+	swFromMap := ParseScrapingSwitches(map[string]any{
+		"movie_disc":     "overwrite",
+		"movie_backdrop": "skip",
+	})
+	if swFromMap.MovieBackdrop != ScrapingPolicySkip {
+		t.Fatalf("movie_backdrop = %q, want skip", swFromMap.MovieBackdrop)
+	}
+
+	var direct ScrapingSwitches
+	if err := json.Unmarshal([]byte(legacyJSON), &direct); err != nil {
+		t.Fatalf("json.Unmarshal legacy ScrapingSwitchs 失败: %v", err)
+	}
+	if direct.MovieNFO != ScrapingPolicyOverwrite || direct.MoviePoster != ScrapingPolicySkip {
+		t.Fatalf("json.Unmarshal 结果不符: %+v", direct)
+	}
+
+	encoded, err := json.Marshal(DefaultScrapingSwitches())
+	if err != nil {
+		t.Fatalf("json.Marshal DefaultScrapingSwitches 失败: %v", err)
+	}
+	if strings.Contains(string(encoded), "movie_disc") {
+		t.Fatalf("默认序列化结果不应再包含废弃键 movie_disc: %s", string(encoded))
+	}
+}
+
 func TestLocalScraperTVEpisodeMissingOnlyWithExistingShowAssets(t *testing.T) {
 	ctx := context.Background()
 

@@ -44,6 +44,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { invalidateSubscribeQueries } from '@/lib/api/queryInvalidation'
 import type { EpisodeGroup, MediaItem, SiteItem, SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
@@ -1957,7 +1958,7 @@ export function SubscribeFormDialog({
       }
       const displayTitle = effectiveTitle.trim()
       toast.success(isEdit ? `已更新订阅：${displayTitle}` : `已添加订阅：${displayTitle}`)
-      void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      void invalidateSubscribeQueries(queryClient)
       onOpenChange(false)
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存订阅失败'),
@@ -1973,7 +1974,7 @@ export function SubscribeFormDialog({
       }
       toast.success(`已取消订阅：${effectiveTitle}`)
       setDeleteConfirmOpen(false)
-      void queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      void invalidateSubscribeQueries(queryClient)
       onOpenChange(false)
     },
     onError: err => toast.error(err instanceof Error ? err.message : '取消订阅失败'),

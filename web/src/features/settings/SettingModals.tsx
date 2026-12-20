@@ -1807,7 +1807,6 @@ export function AdvancedSettingsModal({
         TMDB_API_KEY: e.TMDB_API_KEY || '',
         TMDB_LOCALE: e.TMDB_LOCALE || 'zh-CN',
         META_CACHE_EXPIRE: Number(e.META_CACHE_EXPIRE || 7),
-        FANART_ENABLE: Boolean(e.FANART_ENABLE),
         PROXY_HOST: e.PROXY_HOST || '',
         GITHUB_PROXY: e.GITHUB_PROXY || '',
         SECURITY_IMAGE_DOMAINS: Array.isArray(e.SECURITY_IMAGE_DOMAINS)

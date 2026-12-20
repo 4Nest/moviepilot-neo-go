@@ -482,14 +482,23 @@ export default function CloudWorkbenchPage() {
         api.get<Record<string, any>>('system/env').catch(() => null),
         api.get('system/setting/Cloud115Config').catch(() => null),
         api
-          .get<{ data?: { config?: { strm_output_dir?: string } }; config?: { strm_output_dir?: string } }>(
-            'cloud/strm/overview',
-          )
+          .get<{
+            data?: { config?: { strm_output_dir?: string }; sample_strm_url?: string; total_strm?: number }
+            config?: { strm_output_dir?: string }
+            sample_strm_url?: string
+            total_strm?: number
+          }>('cloud/strm/overview')
           .catch(() => null),
       ])
       const effectiveStrmRoot = String(
         strmOverviewRes?.data?.config?.strm_output_dir || strmOverviewRes?.config?.strm_output_dir || '',
       ).trim()
+      const overviewSampleUrl = String(
+        strmOverviewRes?.data?.sample_strm_url || strmOverviewRes?.sample_strm_url || '',
+      )
+      const overviewTotalStrm = Number(
+        strmOverviewRes?.data?.total_strm ?? strmOverviewRes?.total_strm ?? 0,
+      ) || 0
       const env =
         envRes && typeof envRes === 'object' && 'data' in envRes && envRes.data && typeof envRes.data === 'object'
           ? (envRes.data as Record<string, any>)
@@ -521,6 +530,8 @@ export default function CloudWorkbenchPage() {
 
       return {
         rawU115StrmConfig: u115StrmObj as Record<string, any>,
+        overviewSampleUrl,
+        overviewTotalStrm,
         form: {
           channel_priority: normalizePriority(rawPriority),
           api_qps: Number.isFinite(rawApiQps) && rawApiQps > 0 ? rawApiQps : DEFAULT_RATE_FORM.api_qps,
@@ -920,6 +931,13 @@ export default function CloudWorkbenchPage() {
     failed: number
     duration_ms: number
   } | null>(null)
+  // 仅在设置 Tab 且用户编辑了与服务端生效值不同的模板草稿时才增量请求预览，
+  // 避免在「STRM 管理」Tab 与 StrmManagementTab 双发或在「设置」Tab 与 rateConfigQ 双发 cloud/strm/overview
+  const savedStrmTemplate = rateConfigQ.data?.strmPolicy.strm_url_template ?? ''
+  const needsLiveTemplatePreview =
+    activeTab === 'settings' &&
+    rateConfigQ.isFetched &&
+    strmPolicy.strm_url_template !== savedStrmTemplate
   const strmPreviewQ = useQuery({
     queryKey: ['cloud', 'strm', 'preview', strmPolicy.strm_url_template],
     queryFn: async () => {
@@ -929,17 +947,24 @@ export default function CloudWorkbenchPage() {
         totalStrm: Number(res?.data?.total_strm ?? res?.total_strm ?? 0) || 0,
       }
     },
-    enabled: activeTab === 'settings' || activeTab === 'strm',
+    enabled: needsLiveTemplatePreview,
     placeholderData: prev => prev,
   })
 
   useEffect(() => {
-    if (typeof strmPreviewQ.data?.sampleUrl === 'string' && strmPreviewQ.data.sampleUrl) {
-      setStrmDraftPreview(strmPreviewQ.data.sampleUrl)
+    const sample =
+      (needsLiveTemplatePreview ? strmPreviewQ.data?.sampleUrl : undefined) ||
+      rateConfigQ.data?.overviewSampleUrl ||
+      ''
+    if (sample) {
+      setStrmDraftPreview(sample)
     }
-  }, [strmPreviewQ.data])
+  }, [needsLiveTemplatePreview, strmPreviewQ.data, rateConfigQ.data?.overviewSampleUrl])
 
-  const strmOverviewTotal = strmPreviewQ.data?.totalStrm ?? 0
+  const strmOverviewTotal =
+    (needsLiveTemplatePreview ? strmPreviewQ.data?.totalStrm : undefined) ??
+    rateConfigQ.data?.overviewTotalStrm ??
+    0
 
   const rewriteStrmMut = useMutation({
     mutationFn: () => {
