@@ -1183,6 +1183,46 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	wfName := cur.Name
 	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
+	// HUNT2-05：删库前取消并等待在途异步 DAG 退出（且标记 superseded 防止旧执行写回），超时仍运行则返回 409 Conflict 绝不物理删库
+	if s.deps.WorkflowEngine != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		restoreTrigger := func() {
+			syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer syncCancel()
+			s.syncWorkflowTriggerByID(syncCtx, id)
+		}
+		wasRunning, exited := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true)
+		if wasRunning && !exited {
+			cancel()
+			restoreTrigger()
+			writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法删除")
+			return
+		}
+		// 异步预取锁路径中，外层 goroutine 的 defer Release 可能晚于 execHandle.done 关闭若干微秒，
+		// 或在 TryAcquire 后尚未注册 runningExecution，在同一 waitCtx 预算内轮询取消并等待锁彻底释放。
+		if s.deps.WorkflowEngine.Locker != nil {
+			for s.deps.WorkflowEngine.Locker.IsRunning(id) {
+				if wr, ex := s.deps.WorkflowEngine.StopAndWait(waitCtx, id, true); wr && !ex {
+					cancel()
+					restoreTrigger()
+					writeDetailError(w, http.StatusConflict, "工作流正在执行中且未能及时停止，无法删除")
+					return
+				}
+				if !s.deps.WorkflowEngine.Locker.IsRunning(id) {
+					break
+				}
+				select {
+				case <-waitCtx.Done():
+					cancel()
+					restoreTrigger()
+					writeDetailError(w, http.StatusConflict, "工作流正在执行中，无法删除")
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+		cancel()
+	}
 	deleted, err := s.deps.DB.DeleteWorkflowChecked(ctx, id)
 	if err != nil {
 		if s.deps.Logs != nil {

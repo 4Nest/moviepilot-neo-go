@@ -1045,7 +1045,11 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		}
 	}
 
+	if snap == nil {
+		snap = NewActionContext()
+	}
 	applyInputsToContext(handler.Contract(), inputs, snap)
+	snap.EnsurePartitions()
 	retryCfg := getRetryConfig(action)
 	maxAttempts := max(retryCfg.MaxAttempts, 1)
 	interval := max(retryCfg.Interval, 0)
@@ -1060,6 +1064,8 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		if e.cancelToken.IsCancelled() {
 			return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: curCtx, Attempts: attempt}
 		}
+		// HUNT2-10：每次重试均从进入动作前的干净 snap 深度克隆独立上下文，防止前一次失败污染后续重试
+		attemptCtx := finishDeepCloneActionContext(shallowSnapshotActionContext(snap))
 		attemptInputs := deepCloneMap(inputs)
 		rt := deepCloneMap(runtimeData)
 		if rt == nil {
@@ -1067,16 +1073,22 @@ func (e *dagExecutor) executeActionWithRetry(action Action, snap *ActionContext,
 		}
 		rt["attempt"] = attempt
 		rt["max_attempts"] = maxAttempts
-		curCtx.EnsurePartitions()
-		curCtx.RuntimeState["current_action_runtime"] = deepCloneMap(rt)
+		attemptCtx.EnsurePartitions()
+		attemptCtx.RuntimeState["current_action_runtime"] = deepCloneMap(rt)
 
-		lastRes = e.runActionWithLoopAndTimeout(handler, action, curCtx, attemptInputs, rt)
+		lastRes = e.runActionWithLoopAndTimeout(handler, action, attemptCtx, attemptInputs, rt)
 		lastRes.Attempts = attempt
-		if lastRes.Context != nil {
-			curCtx = lastRes.Context
-		}
 		if lastRes.Success {
+			if lastRes.Context != nil {
+				curCtx = lastRes.Context
+			} else {
+				curCtx = attemptCtx
+				lastRes.Context = curCtx
+			}
 			return lastRes
+		}
+		if attempt == maxAttempts && lastRes.Context != nil {
+			curCtx = lastRes.Context
 		}
 		if attempt < maxAttempts && !e.cancelToken.IsCancelled() {
 			waitSec := interval * math.Pow(backoff, float64(attempt-1))

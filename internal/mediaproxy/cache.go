@@ -27,6 +27,7 @@ const defaultSingleflightTimeout = 30 * time.Second
 
 type resolveFlight struct {
 	key       string
+	clearGen  uint64
 	done      chan struct{}
 	cancel    context.CancelFunc
 	waiters   int
@@ -315,10 +316,11 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		}
 		flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		fl = &resolveFlight{
-			key:     key,
-			done:    make(chan struct{}),
-			cancel:  flightCancel,
-			waiters: 1,
+			key:      key,
+			clearGen: c.clearGen.Load(),
+			done:     make(chan struct{}),
+			cancel:   flightCancel,
+			waiters:  1,
 		}
 		c.flights[key] = fl
 		c.flightMu.Unlock()
@@ -392,7 +394,8 @@ func (c *LinkCache) runResolveFlight(flightCtx context.Context, fl *resolveFligh
 	if err = flightCtx.Err(); err != nil {
 		return
 	}
-	link, err = c.fetchAndStore(flightCtx, fl.key, req, c.clearGen.Load(), false)
+	// HUNT2-08：开启 checkGen=true，确保 Clear() 之前发起的前台解析在代数变更后仅返回当次调用方而不复活旧直链
+	link, err = c.fetchAndStore(flightCtx, fl.key, req, fl.clearGen, true)
 }
 
 func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, bool, bool) {
@@ -485,7 +488,7 @@ func (c *LinkCache) CleanUp() {
 	c.mu.Unlock()
 }
 
-// Clear 清空全部直链缓存条目并返回清除数量（递增代际号阻止在途后台续期复活旧项）。
+// Clear 清空全部直链缓存条目并返回清除数量（递增代际号阻止在途前台解析与后台续期复活旧项）。
 func (c *LinkCache) Clear() int {
 	if c == nil {
 		return 0
