@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -94,6 +95,7 @@ func TestIssue196_ServerSharedHTTPTransportDirectVsProxy(t *testing.T) {
 	}
 
 	// 2. useProxy=true 且未配置 PROXY_HOST（如 TMDB/刮削兜底）：保留环境代理回退能力
+	// 直接断言 Proxy 绑定为 http.ProxyFromEnvironment，避免全包并发/顺序执行时受标准库进程级 sync.Once 缓存影响
 	envTr := s.sharedHTTPTransport(ctx, true)
 	if envTr == nil || envTr.Proxy == nil {
 		t.Fatalf("Server.sharedHTTPTransport(true) 无 PROXY_HOST 时应保留环境代理回退")
@@ -101,13 +103,12 @@ func TestIssue196_ServerSharedHTTPTransportDirectVsProxy(t *testing.T) {
 	if envTr == directTr {
 		t.Fatalf("环境代理 transport 不得与直连 transport 混用")
 	}
+	if reflect.ValueOf(envTr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatalf("useProxy=true 无 PROXY_HOST 时 envProxyTransport.Proxy 应绑定 http.ProxyFromEnvironment")
+	}
 	req, err := http.NewRequest(http.MethodGet, "https://api.example.test/3/movie/1", nil)
 	if err != nil {
 		t.Fatalf("构造测试请求失败: %v", err)
-	}
-	gotEnvProxy, err := envTr.Proxy(req)
-	if err != nil || gotEnvProxy == nil || gotEnvProxy.String() != envProxy {
-		t.Fatalf("useProxy=true 无 PROXY_HOST 时应遵循 HTTP_PROXY=%s，实际 got=%v err=%v", envProxy, gotEnvProxy, err)
 	}
 
 	// 3. 配置显式 PROXY_HOST 且 useProxy=true 时走显式代理
