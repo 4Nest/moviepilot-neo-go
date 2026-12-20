@@ -493,9 +493,15 @@ func (s *Server) syncStrmOnCloudDelete(ctx context.Context, storage, fileID, clo
 	if s.deps.Logs != nil {
 		logger = s.deps.Logs.Logger(domain.ScopeCloud115)
 	}
-	parentDirs := make(map[string]struct{}, len(affected))
-	targetStrms := make([]string, 0, len(affected))
+	orderedStrms := make([]string, 0, len(affected))
 	for cleanStrm := range affected {
+		orderedStrms = append(orderedStrms, cleanStrm)
+	}
+	sort.Strings(orderedStrms)
+
+	parentDirs := make(map[string]struct{}, len(orderedStrms))
+	targetStrms := make([]string, 0, len(orderedStrms))
+	for _, cleanStrm := range orderedStrms {
 		targetStrms = append(targetStrms, cleanStrm)
 		if s.deps.StrmWriter != nil {
 			if err := s.deps.StrmWriter.SafeDeleteStrm(ctx, cleanStrm); err != nil {
@@ -612,10 +618,17 @@ func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileI
 	if s.deps.Logs != nil {
 		logger = s.deps.Logs.Logger(domain.ScopeCloud115)
 	}
-	parentDirs := make(map[string]struct{}, len(affected))
-	targetStrms := make([]string, 0, len(affected))
+	orderedOldStrms := make([]string, 0, len(affected))
+	for oldStrm := range affected {
+		orderedOldStrms = append(orderedOldStrms, oldStrm)
+	}
+	sort.Strings(orderedOldStrms)
 
-	for oldStrm, rec := range affected {
+	parentDirs := make(map[string]struct{}, len(orderedOldStrms))
+	targetStrms := make([]string, 0, len(orderedOldStrms))
+
+	for _, oldStrm := range orderedOldStrms {
+		rec := affected[oldStrm]
 		targetStrms = append(targetStrms, oldStrm)
 		recCloud := ""
 		if strings.TrimSpace(rec.CloudPath) != "" {

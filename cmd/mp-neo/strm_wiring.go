@@ -749,11 +749,14 @@ func collectLifeEventStrmRoots(defaultStrmRoot string, rtCfg api.StrmRuntimeConf
 		seenProt[key] = struct{}{}
 		protectedRoots = append(protectedRoots, clean)
 	}
-	typeDirs := []string{"电影", "电视剧", "动漫", "纪录片", "综艺", "Movies", "Movie", "TV", "Shows", "Series", "Anime"}
+	typeDirs := []string{"电影", "电视剧", "动漫", "纪录片", "综艺", "儿童", "其他", "Movies", "Movie", "TV", "Shows", "Series", "Anime"}
 	for _, r := range baseRoots {
 		addProt(r)
 		for _, td := range typeDirs {
 			addProt(filepath.Join(r, td))
+		}
+		for _, part := range strm.DefaultLibraryPartitions {
+			addProt(filepath.Join(r, filepath.FromSlash(part)))
 		}
 	}
 	return baseRoots, protectedRoots
@@ -880,9 +883,15 @@ func handleCloudDirLifeEvent(
 		// 幂等兜底清理目录子树缓存
 		_ = database.DeleteCloudFileCacheSubtree(ctx, slug, delDir)
 
-		parentDirs := make(map[string]struct{})
-		deletedCount := 0
+		orderedStrms := make([]string, 0, len(byPath))
 		for cleanStrm := range byPath {
+			orderedStrms = append(orderedStrms, cleanStrm)
+		}
+		sort.Strings(orderedStrms)
+
+		parentDirs := make(map[string]struct{}, len(orderedStrms))
+		deletedCount := 0
+		for _, cleanStrm := range orderedStrms {
 			if derr := strmWriter.SafeDeleteStrm(ctx, cleanStrm); derr != nil {
 				if logger != nil {
 					logger.WarnContext(ctx, "LifeEvent 目录删除清理单条 STRM 失败",
