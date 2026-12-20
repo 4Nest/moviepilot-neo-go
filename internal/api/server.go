@@ -189,17 +189,18 @@ type Server struct {
 
 	logDownloadWriteErrors atomic.Int64
 
-	tplSaveMu       sync.Mutex
-	tplImgMu        sync.Mutex
-	notifyReadMu    sync.Mutex
-	tplLastImg      map[string]string
-	imgProxyClient  *http.Client
-	httpPoolMu      sync.Mutex
-	directTransport *http.Transport
-	proxyTransport  *http.Transport
-	proxyTransURL   string
-	restartInFlight atomic.Bool
-	restartDelay    time.Duration
+	tplSaveMu         sync.Mutex
+	tplImgMu          sync.Mutex
+	notifyReadMu      sync.Mutex
+	tplLastImg        map[string]string
+	imgProxyClient    *http.Client
+	httpPoolMu        sync.Mutex
+	directTransport   *http.Transport
+	envProxyTransport *http.Transport
+	proxyTransport    *http.Transport
+	proxyTransURL     string
+	restartInFlight   atomic.Bool
+	restartDelay      time.Duration
 
 	dlPosterGroup       singleflight.Group
 	dlRecogGroup        singleflight.Group
@@ -310,6 +311,8 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 		if s.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			// 显式直连（useProxy=false）严禁继承宿主机 HTTP_PROXY / HTTPS_PROXY 环境变量
+			tr.Proxy = nil
 			s.directTransport = tr
 		}
 		tr := s.directTransport
@@ -329,24 +332,26 @@ func (s *Server) sharedHTTPTransport(ctx context.Context, useProxy bool) *http.T
 			s.proxyTransport = nil
 			s.proxyTransURL = ""
 		}
-		if s.directTransport == nil {
+		if s.envProxyTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
-			s.directTransport = tr
+			tr.Proxy = http.ProxyFromEnvironment
+			s.envProxyTransport = tr
 		}
-		return s.directTransport
+		return s.envProxyTransport
 	}
 	if s.proxyTransport != nil && s.proxyTransURL == proxyStr {
 		return s.proxyTransport
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil || pu.Host == "" {
-		if s.directTransport == nil {
+		if s.envProxyTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
-			s.directTransport = tr
+			tr.Proxy = http.ProxyFromEnvironment
+			s.envProxyTransport = tr
 		}
-		return s.directTransport
+		return s.envProxyTransport
 	}
 	if s.proxyTransport != nil {
 		s.proxyTransport.CloseIdleConnections()
