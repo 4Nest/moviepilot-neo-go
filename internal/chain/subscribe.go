@@ -3658,8 +3658,10 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		isDerivative bool,
 	) epEvalResult {
 		var res epEvalResult
-		// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）
-		if !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && len(vp.MissingSet) == 0 && !isPack {
+		// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）：
+		// 开启后任何时候（连载期与完结后）均禁止对已入库集做单集/非整季包洗版，仅允许整季合集包统一洗版。
+		blockSingleUpgrade := !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !isPack
+		if blockSingleUpgrade && len(vp.MissingSet) == 0 {
 			res.rejectOutcome = "rejected_existing"
 			res.rejectReason = "仅洗全集整包模式，跳过零散单集"
 			return res
@@ -3693,6 +3695,17 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			// 6a. 检查在途下载占坑锁（按版本 + 变体严格隔离）
 			leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID, Variant: candVariant}
 			if lease, hasLease := c.getActiveLease(leaseKey, now); hasLease {
+				// 仅整季合集包模式：连载期间非缺集（尤其已入库集）严禁单集/非整季包抢占洗版
+				if blockSingleUpgrade && !vp.MissingSet[ep] {
+					if res.rejectOutcome == "" {
+						res.rejectOutcome = "rejected_existing"
+						res.rejectReason = "仅整季合集包模式：连载期间只补缺集，不对已入库集做单集洗版"
+					}
+					if vp.CompletedSet[ep] {
+						res.roundCoveredEps = append(res.roundCoveredEps, ep)
+					}
+					continue
+				}
 				if !domain.ShouldUpgrade(*dec, lease.EncodedPriority, upgradeDelta) {
 					res.rejectOutcome = "rejected_inflight"
 					if isDerivative {
@@ -3704,6 +3717,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				}
 				res.needDownload = true
 				res.isUpgrade = true
+				if !isDerivative && vp.MissingSet[ep] {
+					res.hasMissingHit = true
+				}
 				continue
 			}
 
@@ -3737,10 +3753,19 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				continue
 			}
 
-			// 6b. 已入库集：未开洗版跳过；开启洗版则采用升级 1 真实 MediaInfo 基线比对（同轮缓存 (versionID, profileName, ep)）
+			// 6b. 已入库集：未开洗版跳过；开启洗版且启用「仅整季合集包」时，连载期间禁止单集/非整季包洗版，
+			// 仅放行后续整季合集包做真实 MediaInfo 基线比对。
 			if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
 				res.rejectOutcome = "rejected_existing"
 				res.rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
+				res.roundCoveredEps = append(res.roundCoveredEps, ep)
+				continue
+			}
+			if blockSingleUpgrade {
+				if res.rejectOutcome == "" {
+					res.rejectOutcome = "rejected_existing"
+					res.rejectReason = "仅整季合集包模式：连载期间只补缺集，不对已入库集做单集洗版"
+				}
 				res.roundCoveredEps = append(res.roundCoveredEps, ep)
 				continue
 			}
@@ -3762,8 +3787,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			}
 		}
 
-		// 若订阅仍有缺集但当前候选未命中任何缺集、仅凭洗版触发且非全季整包，在 BestVersionFull 模式下同样直接拦截
-		if res.needDownload && res.isUpgrade && !res.hasMissingHit && !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !isPack {
+		// 兜底守卫：BestVersionFull 模式下，未命中缺集且仅凭洗版触发的非整季候选一律拦截
+		if res.needDownload && res.isUpgrade && !res.hasMissingHit && blockSingleUpgrade {
 			res.needDownload = false
 			res.isUpgrade = false
 			res.rejectOutcome = "rejected_existing"
@@ -4546,6 +4571,13 @@ versionLoop:
 						}
 					}
 				}
+				// 「仅整季合集包」模式下，连载期非整季多集包作为缺集补齐（isUpgrade=false）放行时，
+				// 下传 BestVersion=false 让下载器侧 partialSkipPlan 按需排除已入库集并仅对缺集建立在途租约；
+				// 整季合集包（isSeasonPack=true）保持 BestVersion=true，维持完整下载与做种安全。
+				dispatchBestVersion := vp.BestVersion
+				if !selIsDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !sel.isSeasonPack && !sel.isUpgrade {
+					dispatchBestVersion = false
+				}
 				var dispatchedEps []int
 				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
 					Episodes:               sel.episodes,
@@ -4553,7 +4585,7 @@ versionLoop:
 					ContentVariant:         domain.ContentVariant(sel.variant),
 					MissingSet:             mergedMissing,
 					CompletedSet:           mergedCompleted,
-					BestVersion:            vp.BestVersion,
+					BestVersion:            dispatchBestVersion,
 					StartEpisode:           effSub.StartEpisode,
 					PrefetchedTorrentBytes: sel.prefetchedTorrentBytes,
 					PrefetchedMagnet:       sel.prefetchedMagnet,
