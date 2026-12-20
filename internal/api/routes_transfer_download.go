@@ -4535,9 +4535,10 @@ func (s *Server) safeDeleteLocalTransferPathWithMeta(rawPath string) (deleted bo
 	return true, false, ""
 }
 
-// cleanupLocalSiblingCompanions 在单个本地视频文件被安全删除后，同步清理同目录严格同 stem 的伴生字幕/外挂音轨文件。
-func (s *Server) cleanupLocalSiblingCompanions(videoPath string) (int, []string) {
-	companions := chain.FindSiblingLocalCompanions(videoPath)
+// cleanupLocalSiblingMediaSidecars 在单个本地媒体文件被安全删除后，同步清理同目录严格同 stem 的伴生文件
+// （includeScrapeAssets=true 时同时包含 .nfo/-thumb.*/-mediainfo.json 等刮削伴生）。
+func (s *Server) cleanupLocalSiblingMediaSidecars(primaryPath string, includeScrapeAssets bool) (int, []string) {
+	companions := chain.FindSiblingMediaSidecars(primaryPath, includeScrapeAssets)
 	if len(companions) == 0 {
 		return 0, nil
 	}
@@ -4554,69 +4555,207 @@ func (s *Server) cleanupLocalSiblingCompanions(videoPath string) (int, []string)
 	return removed, warns
 }
 
-// cleanupEmptyLocalTransferParents 在本地视频及其伴生文件删净后，向上安全回收已变空的受控子目录。
-// 仅当目录严格位于已配置 Directories 根目录之下且完全为空时执行，绝不触碰存储根目录、符号链接逃逸路径或敏感路径。
-func (s *Server) cleanupEmptyLocalTransferParents(dir string, rootKeys []string) {
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" || hasDotDotSegment(trimmed) {
-		return
+// cleanupStrmSiblingMediaSidecars 在删整理历史勾选 delete_dest=true 删除 .strm 后，
+// 严格在允许的 STRM 根目录边界内清理同 stem 字幕、音轨与刮削伴生文件（不影响 SafeDeleteOrphanStrm 死链审计）。
+func (s *Server) cleanupStrmSiblingMediaSidecars(strmPath string, allowedStrmRoots []string) int {
+	if len(allowedStrmRoots) == 0 {
+		return 0
 	}
-	cur := filepath.Clean(trimmed)
-	if !filepath.IsAbs(cur) || cur == "/" || cur == "." {
-		return
+	sidecars := chain.FindSiblingMediaSidecars(strmPath, true)
+	if len(sidecars) == 0 {
+		return 0
 	}
-	allRoots, byKey := s.listConfiguredTransferRoots()
-	if len(allRoots) == 0 {
-		return
+	removed := 0
+	for _, sc := range sidecars {
+		validPath, err := domain.ValidatePathStrictlyUnderRoots(sc, allowedStrmRoots...)
+		if err != nil {
+			continue
+		}
+		fi, lerr := os.Lstat(validPath)
+		if lerr != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if rerr := os.Remove(validPath); rerr == nil {
+			removed++
+		}
 	}
-	stopRoot := ""
-	for _, k := range rootKeys {
-		for _, root := range byKey[k] {
-			if pathStrictlyUnderRoot(cur, root) {
-				if len(filepath.ToSlash(root)) > len(filepath.ToSlash(stopRoot)) {
-					stopRoot = root
+	return removed
+}
+
+func (s *Server) collectAllowedLibraryAndStrmRoots(ctx context.Context, includeStrm bool) []string {
+	_, byKey := s.listConfiguredTransferRoots()
+	var roots []string
+	seen := make(map[string]struct{}, 8)
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || hasDotDotSegment(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		roots = append(roots, clean)
+	}
+	for _, k := range []string{"library_path", "path"} {
+		for _, r := range byKey[k] {
+			if !s.isBlockedSensitivePath(r) {
+				add(r)
+			}
+		}
+	}
+	if includeStrm {
+		add(s.deps.DefaultStrmRoot)
+		if s.deps.StrmWriter != nil {
+			add(s.deps.StrmWriter.Projector().StrmRoot)
+		}
+		if s.deps.DB != nil {
+			rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+			add(rtCfg.StrmOutputDir)
+			for _, mp := range rtCfg.EffectiveMappings {
+				if mp.Enabled {
+					add(mp.StrmDir)
 				}
 			}
 		}
 	}
-	if stopRoot == "" {
+	return roots
+}
+
+// cleanupOrphanLocalLibraryParents 在媒体库侧删除正片/原盘/.strm 后，沿父目录链安全回收孤立刮削元数据与空目录。
+func (s *Server) cleanupOrphanLocalLibraryParents(ctx context.Context, dir string, includeStrm bool) []string {
+	allowedRoots := s.collectAllowedLibraryAndStrmRoots(ctx, includeStrm)
+	if len(allowedRoots) == 0 {
+		return nil
+	}
+	return chain.CleanupOrphanLibraryParents(dir, allowedRoots)
+}
+
+func (s *Server) collectAllowedSourceRoots(extraRoots ...string) []string {
+	_, byKey := s.listConfiguredTransferRoots()
+	var roots []string
+	seen := make(map[string]struct{}, 8)
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || hasDotDotSegment(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		if s.isBlockedSensitivePath(clean) {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		roots = append(roots, clean)
+	}
+	for _, k := range []string{"download_path", "path"} {
+		for _, r := range byKey[k] {
+			add(r)
+		}
+	}
+	for _, r := range extraRoots {
+		add(r)
+	}
+	return roots
+}
+
+// cleanupHarmlessSourceDirParentsWithGuard 在源下载侧执行带跨下载器活跃种子守卫的安全清理与空目录回收；
+// retryForAsyncRemove=true 时对下载器异步删文件窗口做最多 2 次、每次 150ms 的极短有界重试。
+func (s *Server) cleanupHarmlessSourceDirParentsWithGuard(
+	ctx context.Context,
+	dirs []string,
+	extraRoots []string,
+	retryForAsyncRemove bool,
+) {
+	sourceRoots := s.collectAllowedSourceRoots(extraRoots...)
+	if len(sourceRoots) == 0 || len(dirs) == 0 {
 		return
 	}
-	for depth := 0; depth < 6; depth++ {
-		if cur == "" || cur == "/" || cur == "." {
-			return
+	allConfigRoots, _ := s.listConfiguredTransferRoots()
+	cleanDirs := make([]string, 0, len(dirs))
+	seenDir := make(map[string]struct{}, len(dirs))
+	for _, raw := range dirs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || hasDotDotSegment(trimmed) {
+			continue
 		}
-		if s.isBlockedSensitivePath(cur) {
-			return
+		c := filepath.Clean(trimmed)
+		if !filepath.IsAbs(c) || c == "/" || c == "." {
+			continue
 		}
-		slashParts := strings.Split(strings.Trim(filepath.ToSlash(cur), "/"), "/")
-		if len(slashParts) < 2 {
-			return
+		if _, dup := seenDir[c]; dup {
+			continue
 		}
-		if !pathStrictlyUnderRoot(cur, stopRoot) || pathMatchesAnyConfiguredRoot(cur, allRoots) {
-			return
+		seenDir[c] = struct{}{}
+		cleanDirs = append(cleanDirs, c)
+	}
+	if len(cleanDirs) == 0 {
+		return
+	}
+	sort.Slice(cleanDirs, func(i, j int) bool {
+		return len(cleanDirs[i]) > len(cleanDirs[j])
+	})
+
+	runPass := func() {
+		dlGuard, dlScanFailed := chain.NewActiveTorrentDirGuardWithStatus(ctx, s.deps.Downloader)
+		rootProtectGuard := func(dir string) bool {
+			return s.isBlockedSensitivePath(dir) || pathMatchesAnyConfiguredRoot(dir, allConfigRoots)
 		}
-		fi, err := os.Lstat(cur)
-		if err != nil || !fi.IsDir() {
-			return
+		combinedGuard := func(dir string) bool {
+			if rootProtectGuard(dir) {
+				return true
+			}
+			if dlGuard != nil && dlGuard(dir) {
+				return true
+			}
+			return false
 		}
-		if realCur, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-			if s.isBlockedSensitivePath(realCur) || !pathStrictlyUnderRoot(realCur, stopRoot) || pathMatchesAnyConfiguredRoot(realCur, allRoots) {
-				return
+		for _, d := range cleanDirs {
+			chain.CleanupHarmlessSourceDirParents(d, sourceRoots, combinedGuard)
+		}
+		// 若下载器离线导致查询失败（非确认活跃占用），在严守不删任何非空文件的前提下，降级回收 0 文件纯空目录
+		if dlScanFailed != nil && dlScanFailed() {
+			for _, d := range cleanDirs {
+				chain.CleanupStrictlyEmptyDirParents(d, sourceRoots, rootProtectGuard)
 			}
 		}
-		entries, rerr := os.ReadDir(cur)
-		if rerr != nil || len(entries) > 0 {
+	}
+
+	runPass()
+	if !retryForAsyncRemove {
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		hasRemainingTarget := false
+		for _, d := range cleanDirs {
+			if _, vErr := domain.ValidatePathStrictlyUnderRoots(d, sourceRoots...); vErr != nil {
+				continue
+			}
+			if st, serr := os.Lstat(d); serr == nil && st.IsDir() {
+				hasRemainingTarget = true
+				break
+			}
+		}
+		if !hasRemainingTarget {
 			return
 		}
-		if err := os.Remove(cur); err != nil {
+		select {
+		case <-ctx.Done():
 			return
+		case <-time.After(150 * time.Millisecond):
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return
-		}
-		cur = parent
+		runPass()
 	}
 }
 
@@ -4673,6 +4812,7 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 
 		var hashesToRemove []string
 		var torrentDirsToCleanup []string
+		var torrentSaveRoots []string
 		seenHash := make(map[string]bool)
 		for _, tor := range torrents {
 			targetHash := strings.ToLower(strings.TrimSpace(tor.Hash))
@@ -4727,10 +4867,17 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 			}
 			seenHash[targetHash] = true
 			hashesToRemove = append(hashesToRemove, targetHash)
-			// 仅记录明确的种子专属目录（已排除 save_path 本身）
+			// 仅记录明确的种子专属目录（已排除 save_path 本身）及其对应保存根目录边界
+			saveRoots, _ := collectTorrentSaveRootSet(tor)
+			for _, sr := range saveRoots {
+				torrentSaveRoots = append(torrentSaveRoots, sr)
+				if mapped := strings.TrimSpace(s.deps.Downloader.MapToLocal(dlName, sr)); mapped != "" {
+					torrentSaveRoots = append(torrentSaveRoots, mapped)
+				}
+			}
 			if !exactSingle {
 				for _, root := range collectTorrentAnchorPaths(tor) {
-					if cleanSrc != "" && strings.HasPrefix(filepath.ToSlash(cleanSrc), strings.TrimRight(root, "/")+"/") {
+					if cleanSrc == "" || strings.HasPrefix(filepath.ToSlash(cleanSrc), strings.TrimRight(root, "/")+"/") || filepath.ToSlash(cleanSrc) == strings.TrimRight(root, "/") {
 						torrentDirsToCleanup = append(torrentDirsToCleanup, filepath.FromSlash(root))
 					}
 				}
@@ -4745,8 +4892,8 @@ func (s *Server) deleteLinkedDownloaderTorrentsForSrc(
 			continue
 		}
 		totalRemoved += len(hashesToRemove)
-		for _, dir := range torrentDirsToCleanup {
-			s.cleanupEmptyTorrentDir(dir)
+		if len(torrentDirsToCleanup) > 0 {
+			s.cleanupHarmlessSourceDirParentsWithGuard(ctx, torrentDirsToCleanup, torrentSaveRoots, true)
 		}
 		if transferLog != nil {
 			transferLog.InfoContext(ctx, fmt.Sprintf("已联动删除下载器[%s]中 %d 个关联种子", dlName, len(hashesToRemove)),
@@ -5020,57 +5167,8 @@ func torrentHasOtherRemainingFilesWithLoader(
 	return true, fmt.Sprintf("下载器[%s]种子「%s」无法确认磁盘文件状态，已保守保留做种任务", dlLabel, torLabel)
 }
 
-func (s *Server) cleanupEmptyTorrentDir(dirPath string) {
-	trimmed := strings.TrimSpace(dirPath)
-	if trimmed == "" || hasDotDotSegment(trimmed) {
-		return
-	}
-	target := filepath.Clean(trimmed)
-	if !filepath.IsAbs(target) || target == "/" || target == "." || s.isBlockedSensitivePath(target) {
-		return
-	}
-	// 至少 3 层路径深度（如 /media/Raw/TorrentDir），绝不误删顶层或二级分类根目录
-	slashParts := strings.Split(strings.Trim(filepath.ToSlash(target), "/"), "/")
-	if len(slashParts) < 3 {
-		return
-	}
-	if s.deps.DB != nil {
-		if raw, ok, _ := s.deps.DB.GetConfig(context.Background(), "Directories"); ok {
-			if arr, ok := raw.([]any); ok {
-				for _, item := range arr {
-					m, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					for _, k := range []string{"library_path", "download_path", "path"} {
-						p := strings.TrimSpace(fmt.Sprint(m[k]))
-						if p == "" || p == "<nil>" {
-							continue
-						}
-						if filepath.Clean(p) == target {
-							return
-						}
-					}
-				}
-			}
-		}
-	}
-	entries, err := os.ReadDir(target)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if name == ".DS_Store" || strings.HasPrefix(name, "._") {
-			continue
-		}
-		return
-	}
-	// 仅剩隐藏垃圾文件或已空，安全移除种子专属空目录
-	for _, e := range entries {
-		_ = os.Remove(filepath.Join(target, e.Name()))
-	}
-	_ = os.Remove(target)
+func (s *Server) cleanupEmptyTorrentDir(dirPath string, extraRoots ...string) {
+	s.cleanupHarmlessSourceDirParentsWithGuard(context.Background(), []string{dirPath}, extraRoots, false)
 }
 
 func extractFileIDFromJSON(raw string) string {
@@ -5241,7 +5339,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "src", "file", filepath.Base(trimmedSrc))
 					} else {
 						if trimmedSrc != "" && !wasDir {
-							removedComps, compWarns := s.cleanupLocalSiblingCompanions(trimmedSrc)
+							removedComps, compWarns := s.cleanupLocalSiblingMediaSidecars(trimmedSrc, false)
 							srcCompanionsRemoved = removedComps
 							for _, cw := range compWarns {
 								if strings.TrimSpace(cw) != "" {
@@ -5271,8 +5369,8 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 								warnings = append(warnings, sw)
 							}
 						}
-						if trimmedSrc != "" && !wasDir {
-							s.cleanupEmptyLocalTransferParents(filepath.Dir(filepath.Clean(trimmedSrc)), []string{"download_path", "path"})
+						if trimmedSrc != "" {
+							s.cleanupHarmlessSourceDirParentsWithGuard(ctx, []string{filepath.Dir(filepath.Clean(trimmedSrc))}, nil, false)
 						}
 					}
 				}
@@ -5328,28 +5426,42 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 					}
 
 					if strings.TrimSpace(strmPath) != "" {
+						cleanStrm := filepath.Clean(strings.TrimSpace(strmPath))
+						strmCleanupOK := false
 						if s.deps.StrmWriter != nil {
-							if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, strmPath); serr != nil {
-								recordFileWarn("清理本地 STRM 失败: "+serr.Error(), "transfer_id", id, "storage", "local", "file", filepath.Base(strmPath), "error", serr.Error())
+							if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, cleanStrm); serr != nil {
+								recordFileWarn("清理本地 STRM 失败: "+serr.Error(), "transfer_id", id, "storage", "local", "file", filepath.Base(cleanStrm), "error", serr.Error())
 							} else {
 								destDeleted = true
+								strmCleanupOK = true
 								if transferLog != nil {
-									transferLog.InfoContext(ctx, fmt.Sprintf("已清理本地 STRM 文件：%s", filepath.Base(strmPath)), "transfer_id", id, "storage", "local")
+									transferLog.InfoContext(ctx, fmt.Sprintf("已清理本地 STRM 文件：%s", filepath.Base(cleanStrm)), "transfer_id", id, "storage", "local")
 								}
 							}
 						} else {
-							if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
+							if ok, warn := s.safeDeleteLocalTransferPath(cleanStrm); ok {
 								destDeleted = true
+								strmCleanupOK = true
 								if transferLog != nil {
-									transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地 STRM 文件：%s", filepath.Base(strmPath)), "transfer_id", id, "storage", "local")
+									transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地 STRM 文件：%s", filepath.Base(cleanStrm)), "transfer_id", id, "storage", "local")
 								}
 								if s.deps.MediaServer != nil {
-									_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", strmPath, domain.MediaTypeUnknown)
+									_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", cleanStrm, domain.MediaTypeUnknown)
 								}
 							} else if warn != "" {
-								recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(strmPath))
+								recordFileWarn(warn, "transfer_id", id, "storage", "local", "target", "strm", "file", filepath.Base(cleanStrm))
+							} else {
+								// 本地 .strm 已不存在且未触发安全拦截，仍继续收尾同 stem 伴生与孤立目录
+								strmCleanupOK = true
 							}
-							_ = s.deps.DB.DeleteStrmByPath(ctx, strmPath)
+							_ = s.deps.DB.DeleteStrmByPath(ctx, cleanStrm)
+						}
+						if strmCleanupOK {
+							allowedStrmRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
+							if removedStrmSidecars := s.cleanupStrmSiblingMediaSidecars(cleanStrm, allowedStrmRoots); removedStrmSidecars > 0 {
+								destDeleted = true
+							}
+							chain.CleanupOrphanLibraryParents(filepath.Dir(cleanStrm), allowedStrmRoots)
 						}
 					}
 				} else if strings.TrimSpace(dest) != "" {
@@ -5361,15 +5473,15 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 					} else {
 						destCompanionsRemoved := 0
 						if !wasDir {
-							removedComps, compWarns := s.cleanupLocalSiblingCompanions(trimmedDest)
+							removedComps, compWarns := s.cleanupLocalSiblingMediaSidecars(trimmedDest, true)
 							destCompanionsRemoved = removedComps
 							for _, cw := range compWarns {
 								if strings.TrimSpace(cw) != "" {
-									recordFileWarn(cw, "transfer_id", id, "storage", "local", "target", "dest_companion", "file", filepath.Base(trimmedDest))
+									recordFileWarn(cw, "transfer_id", id, "target", "dest_companion", "file", filepath.Base(trimmedDest))
 								}
 							}
-							s.cleanupEmptyLocalTransferParents(filepath.Dir(filepath.Clean(trimmedDest)), []string{"library_path", "path"})
 						}
+						s.cleanupOrphanLocalLibraryParents(ctx, filepath.Dir(filepath.Clean(trimmedDest)), false)
 						if ok {
 							if transferLog != nil {
 								transferLog.InfoContext(ctx, fmt.Sprintf("已删除本地媒体库文件：%s", filepath.Base(trimmedDest)),

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -261,31 +263,98 @@ func tryAutoDeleteMovedTorrent(ctx context.Context, deps transferJobDeps, in aut
 		releaseSubscribeLeasesForMovedTorrent(deps.SubscribeChain, in.TorHash, targetHash, matchedTor)
 	}
 
-	// 按 SourceRoot 边界安全回收已变空的原下载子目录
-	proj := domain.PathProjector{LocalRoot: in.LocalRoot}
-	cleanupDirs := make([]string, 0, len(selfAnchors)+2)
+	// 按 SourceRoot 边界安全清理残留无害杂项并回收已变空的原下载子目录（带跨下载器活跃种子守卫 + qB 异步删文件窗口短重试）
+	sourceRoots := make([]string, 0, len(in.SourceRoots)+len(accessibleSaveRoots))
+	seenRoot := make(map[string]struct{}, len(in.SourceRoots)+len(accessibleSaveRoots))
+	addSourceRoot := func(raw string) {
+		cleanSR := filepath.Clean(strings.TrimSpace(raw))
+		if cleanSR == "" || cleanSR == "." || cleanSR == "/" || !filepath.IsAbs(cleanSR) {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(cleanSR))
+		if _, dup := seenRoot[key]; dup {
+			return
+		}
+		seenRoot[key] = struct{}{}
+		sourceRoots = append(sourceRoots, cleanSR)
+	}
+	for _, sr := range in.SourceRoots {
+		addSourceRoot(sr)
+	}
+	for _, sr := range accessibleSaveRoots {
+		addSourceRoot(sr)
+	}
+
+	var cleanupDirs []string
+	var primaryTargetDirs []string
+	seenDir := make(map[string]struct{}, len(selfAnchors)*2+2)
+	addCleanupDir := func(raw string, isPrimary bool) {
+		c := filepath.Clean(strings.TrimSpace(raw))
+		if c == "" || c == "." || c == "/" || !filepath.IsAbs(c) {
+			return
+		}
+		if isPrimary {
+			primaryTargetDirs = append(primaryTargetDirs, c)
+		}
+		if _, dup := seenDir[c]; dup {
+			return
+		}
+		seenDir[c] = struct{}{}
+		cleanupDirs = append(cleanupDirs, c)
+	}
 	if cleanLocalTarget != "" {
-		cleanupDirs = append(cleanupDirs, cleanLocalTarget, filepath.Dir(cleanLocalTarget))
+		addCleanupDir(cleanLocalTarget, true)
+		addCleanupDir(filepath.Dir(cleanLocalTarget), false)
 	}
 	for _, a := range selfAnchors {
 		p := filepath.FromSlash(a)
-		cleanupDirs = append(cleanupDirs, p, filepath.Dir(p))
+		addCleanupDir(p, true)
+		addCleanupDir(filepath.Dir(p), false)
 	}
-	seenRoot := make(map[string]struct{}, len(in.SourceRoots))
-	for _, sr := range in.SourceRoots {
-		cleanSR := filepath.Clean(strings.TrimSpace(sr))
-		if cleanSR == "" || cleanSR == "." || cleanSR == "/" {
-			continue
-		}
-		if _, dup := seenRoot[cleanSR]; dup {
-			continue
-		}
-		seenRoot[cleanSR] = struct{}{}
-		for _, dir := range cleanupDirs {
-			if dir == "" || dir == "." {
-				continue
+	sort.Slice(cleanupDirs, func(i, j int) bool {
+		return len(cleanupDirs[i]) > len(cleanupDirs[j])
+	})
+
+	cleanLocalRoot := filepath.Clean(strings.TrimSpace(in.LocalRoot))
+	if len(sourceRoots) > 0 && len(cleanupDirs) > 0 {
+		runCleanupPass := func() {
+			dlGuard := chain.NewActiveTorrentDirGuard(ctx, deps.Downloader)
+			combinedGuard := func(dir string) bool {
+				if cleanLocalRoot != "" && cleanLocalRoot != "." && strings.EqualFold(filepath.ToSlash(filepath.Clean(dir)), filepath.ToSlash(cleanLocalRoot)) {
+					return true
+				}
+				if dlGuard != nil && dlGuard(dir) {
+					return true
+				}
+				return false
 			}
-			chain.CleanupMovedEmptySourceParents(dir, cleanSR, proj)
+			for _, dir := range cleanupDirs {
+				chain.CleanupHarmlessSourceDirParents(dir, sourceRoots, combinedGuard)
+			}
+		}
+
+		runCleanupPass()
+		// 应对 qB 等下载器异步删磁盘文件短暂窗口：若目标专属目录仍存在且仍在安全边界内，最多额外重试 2 次（间隔 150ms）
+		for attempt := 0; attempt < 2; attempt++ {
+			stillExists := false
+			for _, pd := range primaryTargetDirs {
+				if _, vErr := domain.ValidatePathStrictlyUnderRoots(pd, sourceRoots...); vErr != nil {
+					continue
+				}
+				if st, serr := os.Lstat(pd); serr == nil && st.IsDir() {
+					stillExists = true
+					break
+				}
+			}
+			if !stillExists {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				attempt = 2
+			case <-time.After(150 * time.Millisecond):
+				runCleanupPass()
+			}
 		}
 	}
 
