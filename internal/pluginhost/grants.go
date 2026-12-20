@@ -241,12 +241,43 @@ func (m *Manager) GetPluginGrants(ctx context.Context, pluginID string) (*Plugin
 }
 
 // UpdatePluginGrants 更新用户对指定插件的权限授权快照（仅允许授予 manifest 中合法声明的权限），实时生效无需重启。
+// 接入 beginLifecycleOp 与 pluginOpLock 与并发卸载/启停严格串行，持锁后复检插件卸载状态防僵尸授权残留。
 func (m *Manager) UpdatePluginGrants(ctx context.Context, pluginID string, granted []string, grantedBy string) (*PluginGrantRecord, error) {
-	mp := m.findPlugin(pluginID)
-	if mp == nil {
+	if err := m.beginLifecycleOp(); err != nil {
+		return nil, err
+	}
+	defer m.endLifecycleOp()
+
+	canonicalID := strings.TrimSpace(pluginID)
+	if initial := m.findPlugin(pluginID); initial != nil {
+		canonicalID = initial.getManifest().ID
+	}
+	if canonicalID == "" {
 		return nil, fmt.Errorf("未找到插件: %s", pluginID)
 	}
-	manifest := mp.getManifest()
+
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+
+	if m.isClosed() {
+		opLock.Unlock()
+		return nil, ErrManagerClosed
+	}
+
+	mp := m.findPlugin(canonicalID)
+	if mp == nil {
+		opLock.Unlock()
+		return nil, fmt.Errorf("未找到插件: %s", pluginID)
+	}
+	mp.mu.RLock()
+	uninstalled := mp.uninstalled
+	manifest := mp.manifest
+	mp.mu.RUnlock()
+	if uninstalled {
+		opLock.Unlock()
+		return nil, fmt.Errorf("插件 %s 已卸载，禁止更新授权快照", manifest.ID)
+	}
+
 	declared := make(map[string]struct{}, len(manifest.Permissions))
 	for _, p := range manifest.Permissions {
 		declared[p] = struct{}{}
@@ -260,9 +291,11 @@ func (m *Manager) UpdatePluginGrants(ctx context.Context, pluginID string, grant
 			continue
 		}
 		if !pluginsdk.IsValidPermission(p) {
+			opLock.Unlock()
 			return nil, fmt.Errorf("包含非法权限标识: %q", p)
 		}
 		if _, ok := declared[p]; !ok {
+			opLock.Unlock()
 			return nil, fmt.Errorf("权限 %q 未在插件 %s 的 manifest.yaml 中声明", p, manifest.ID)
 		}
 		if _, dup := seen[p]; dup {
@@ -284,6 +317,7 @@ func (m *Manager) UpdatePluginGrants(ctx context.Context, pluginID string, grant
 		GrantedBy: grantedBy,
 	}
 	if err := m.saveGrantRecord(ctx, rec); err != nil {
+		opLock.Unlock()
 		return nil, fmt.Errorf("保存插件授权快照失败: %w", err)
 	}
 
@@ -292,6 +326,8 @@ func (m *Manager) UpdatePluginGrants(ctx context.Context, pluginID string, grant
 	cp.Granted = append([]string(nil), rec.Granted...)
 	mp.grants = &cp
 	mp.mu.Unlock()
+
+	opLock.Unlock()
 
 	m.logHost("INFO", "plugin:"+manifest.ID, "更新插件权限授权快照", map[string]any{
 		"version":    manifest.Version,

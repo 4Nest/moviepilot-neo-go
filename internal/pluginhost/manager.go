@@ -205,7 +205,8 @@ type Manager struct {
 	cronDone         chan struct{}
 	cronTickInterval time.Duration // 默认 30s，测试可覆写
 	cronInFlightMu   sync.Mutex
-	cronInFlight     map[string]context.CancelFunc // key: lower(pluginID)+":"+jobID 单飞表（BUG-256）
+	cronInFlightSeq  uint64
+	cronInFlight     map[string]cronFlightEntry // key: lower(pluginID)+":"+jobID 单飞表（BUG-256 / LOOP1-06）
 
 	safetySnapshots *transferSafetySnapshotStore
 
@@ -245,7 +246,7 @@ func NewManager(cfg Config, caps Capabilities) (*Manager, error) {
 		opLocks:          make(map[string]*sync.Mutex),
 		inFlightInstalls: make(map[string]struct{}),
 		cronTickInterval: 30 * time.Second,
-		cronInFlight:     make(map[string]context.CancelFunc),
+		cronInFlight:     make(map[string]cronFlightEntry),
 		safetySnapshots:  newTransferSafetySnapshotStore(),
 	}
 
@@ -2223,27 +2224,39 @@ func (m *Manager) ServeAsset(w http.ResponseWriter, r *http.Request, pluginID, r
 	http.ServeFile(w, r, realFile)
 }
 
+type cronFlightEntry struct {
+	token  uint64
+	cancel context.CancelFunc
+}
+
 func cronFlightKey(pluginID, jobID string) string {
 	return strings.ToLower(strings.TrimSpace(pluginID)) + ":" + strings.TrimSpace(jobID)
 }
 
-func (m *Manager) tryAcquireCronFlight(pluginID, jobID string, cancel context.CancelFunc) (string, bool) {
+func (m *Manager) tryAcquireCronFlight(pluginID, jobID string, cancel context.CancelFunc) (string, uint64, bool) {
 	key := cronFlightKey(pluginID, jobID)
 	m.cronInFlightMu.Lock()
 	defer m.cronInFlightMu.Unlock()
 	if m.cronInFlight == nil {
-		m.cronInFlight = make(map[string]context.CancelFunc)
+		m.cronInFlight = make(map[string]cronFlightEntry)
 	}
 	if _, busy := m.cronInFlight[key]; busy {
-		return key, false
+		return key, 0, false
 	}
-	m.cronInFlight[key] = cancel
-	return key, true
+	m.cronInFlightSeq++
+	tok := m.cronInFlightSeq
+	m.cronInFlight[key] = cronFlightEntry{
+		token:  tok,
+		cancel: cancel,
+	}
+	return key, tok, true
 }
 
-func (m *Manager) releaseCronFlight(key string) {
+func (m *Manager) releaseCronFlight(key string, token uint64) {
 	m.cronInFlightMu.Lock()
-	delete(m.cronInFlight, key)
+	if entry, ok := m.cronInFlight[key]; ok && entry.token == token {
+		delete(m.cronInFlight, key)
+	}
 	m.cronInFlightMu.Unlock()
 }
 
@@ -2254,10 +2267,10 @@ func (m *Manager) clearPluginCronInFlight(pluginID string) {
 	}
 	var cancels []context.CancelFunc
 	m.cronInFlightMu.Lock()
-	for k, c := range m.cronInFlight {
+	for k, entry := range m.cronInFlight {
 		if strings.HasPrefix(k, prefix) {
-			if c != nil {
-				cancels = append(cancels, c)
+			if entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
 			}
 			delete(m.cronInFlight, k)
 		}
@@ -2283,7 +2296,7 @@ func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error
 		return fmt.Errorf("插件 %s 未运行", pluginID)
 	}
 	callCtx, cancel := withDefaultTimeout(ctx, DefaultCronTimeout)
-	flightKey, acquired := m.tryAcquireCronFlight(canonicalID, jobID, cancel)
+	flightKey, flightToken, acquired := m.tryAcquireCronFlight(canonicalID, jobID, cancel)
 	if !acquired {
 		cancel()
 		m.logHost("WARN", "plugin:"+canonicalID, "定时任务正在执行中，跳过并发重入", map[string]any{
@@ -2294,7 +2307,7 @@ func (m *Manager) TriggerCron(ctx context.Context, pluginID, jobID string) error
 	}
 	defer func() {
 		cancel()
-		m.releaseCronFlight(flightKey)
+		m.releaseCronFlight(flightKey, flightToken)
 	}()
 	return callPluginJSON(callCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jobID), pluginsdk.CronTriggerRequest{
 		JobID:     jobID,
@@ -2359,7 +2372,7 @@ func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinu
 			}
 
 			cCtx, cancel := context.WithTimeout(ctx, DefaultCronTimeout)
-			flightKey, acquired := m.tryAcquireCronFlight(canonicalID, job.ID, cancel)
+			flightKey, flightToken, acquired := m.tryAcquireCronFlight(canonicalID, job.ID, cancel)
 			if !acquired {
 				cancel()
 				m.logHost("WARN", "plugin:"+canonicalID, "定时任务上一轮仍在执行中，跳过本次跨分钟触发", map[string]any{
@@ -2369,10 +2382,10 @@ func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinu
 				})
 				continue
 			}
-			go func(pid, jid, fKey string, runRT pluginRuntime, runCtx context.Context, runCancel context.CancelFunc) {
+			go func(pid, jid, fKey string, fTok uint64, runRT pluginRuntime, runCtx context.Context, runCancel context.CancelFunc) {
 				defer func() {
 					runCancel()
-					m.releaseCronFlight(fKey)
+					m.releaseCronFlight(fKey, fTok)
 				}()
 				if err := callPluginJSON(runCtx, runRT.Client(), runRT.Token(), http.MethodPost, "/_internal/cron/"+url.PathEscape(jid), pluginsdk.CronTriggerRequest{
 					JobID:     jid,
@@ -2385,7 +2398,7 @@ func (m *Manager) tickCronOnce(ctx context.Context, now time.Time, lastFiredMinu
 						})
 					}
 				}
-			}(canonicalID, job.ID, flightKey, rt, cCtx, cancel)
+			}(canonicalID, job.ID, flightKey, flightToken, rt, cCtx, cancel)
 		}
 	}
 }
