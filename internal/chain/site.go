@@ -1396,6 +1396,8 @@ func buildCookieCloudDirectTransport(base *http.Client) (http.RoundTripper, bool
 			tr = &http.Transport{}
 		}
 	}
+	// 直连 transport 严禁继承宿主机 HTTP_PROXY / HTTPS_PROXY 环境变量，避免代理地址触发下方 SSRF 校验误拦截
+	tr.Proxy = nil
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)

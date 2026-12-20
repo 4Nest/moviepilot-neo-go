@@ -54,6 +54,8 @@ func (p *sharedProxyTransportPool) transport(ctx context.Context, deps Dependenc
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			// 直连链路严禁继承宿主机 HTTP_PROXY / HTTPS_PROXY 环境变量
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		tr := p.directTransport
@@ -76,6 +78,7 @@ func (p *sharedProxyTransportPool) transport(ctx context.Context, deps Dependenc
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		return p.directTransport
@@ -88,6 +91,7 @@ func (p *sharedProxyTransportPool) transport(ctx context.Context, deps Dependenc
 		if p.directTransport == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.MaxIdleConnsPerHost = 16
+			tr.Proxy = nil
 			p.directTransport = tr
 		}
 		return p.directTransport
