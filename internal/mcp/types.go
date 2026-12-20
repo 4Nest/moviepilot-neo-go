@@ -244,6 +244,11 @@ type MediaBackend interface {
 	Exists(ctx context.Context, title string, tmdbID int, mtype domain.MediaType, season *int, server string) (*MediaExistResult, error)
 }
 
+// MediaSearchWithTypeBackend 为 MediaBackend 的可选扩展接口，支持在媒体搜索时透传显式媒体类型筛选。
+type MediaSearchWithTypeBackend interface {
+	SearchWithType(ctx context.Context, title, source string, mtype domain.MediaType) (*domain.ParsedMedia, []domain.MediaInfo, error)
+}
+
 // TorrentSearchItem 表示种子搜索结果项。
 type TorrentSearchItem struct {
 	Torrent domain.TorrentInfo  `json:"torrent"`

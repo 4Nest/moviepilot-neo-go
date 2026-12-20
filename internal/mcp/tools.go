@@ -81,6 +81,7 @@ func (s *Server) registerAllTools() {
 				"properties": map[string]any{
 					"title":  map[string]any{"type": "string", "description": "搜索关键词，可含年份、季号，如「庆余年 第二季」"},
 					"source": map[string]any{"type": "string", "description": "请求级搜索数据源，如 themoviedb/douban/bangumi，省略时使用系统设置"},
+					"type":   map[string]any{"type": "string", "enum": []string{"电影", "电视剧"}, "description": "可选媒体类型筛选，省略时自动采用解析推断类型"},
 				},
 				"required": []string{"title"},
 			},
@@ -786,10 +787,22 @@ func (s *Server) toolMediaSearch(ctx context.Context, args map[string]any, _ *Pr
 	if err != nil {
 		return "", err
 	}
+	mtype, err := optionalSearchMediaType(args)
+	if err != nil {
+		return "", err
+	}
 	if s.backend.Media == nil {
 		return "", errors.New("媒体搜索后端未装配")
 	}
-	meta, medias, err := s.backend.Media.Search(ctx, title, source)
+	var (
+		meta   *domain.ParsedMedia
+		medias []domain.MediaInfo
+	)
+	if typed, ok := s.backend.Media.(MediaSearchWithTypeBackend); ok {
+		meta, medias, err = typed.SearchWithType(ctx, title, source, mtype)
+	} else {
+		meta, medias, err = s.backend.Media.Search(ctx, title, source)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -2107,6 +2120,31 @@ func optionalMediaType(args map[string]any, key string) (domain.MediaType, error
 	mt := domain.NormalizeMediaType(s)
 	if mt == domain.MediaTypeUnknown {
 		return "", invalidArg("不支持的媒体类型：%s，仅支持 电影/电视剧", s)
+	}
+	return mt, nil
+}
+
+func optionalSearchMediaType(args map[string]any) (domain.MediaType, error) {
+	raw, err := optionalString(args, "type")
+	if err != nil {
+		return "", err
+	}
+	if raw == "" {
+		raw, err = optionalString(args, "media_type")
+		if err != nil {
+			return "", err
+		}
+	}
+	if raw == "" {
+		return domain.MediaTypeUnknown, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all", "unknown", "media", "全部", "未知":
+		return domain.MediaTypeUnknown, nil
+	}
+	mt := domain.NormalizeMediaType(raw)
+	if mt != domain.MediaTypeMovie && mt != domain.MediaTypeTV {
+		return "", invalidArg("不支持的媒体类型：%s，仅支持 电影/电视剧", raw)
 	}
 	return mt, nil
 }

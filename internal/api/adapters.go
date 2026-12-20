@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
@@ -1563,13 +1564,176 @@ func NewMCPBackend(deps Dependencies) *mcp.Backend {
 
 type mcpMediaAdapter struct{ deps Dependencies }
 
-func (a *mcpMediaAdapter) Search(ctx context.Context, title, _ string) (*domain.ParsedMedia, []domain.MediaInfo, error) {
-	if a.deps.MediaChain == nil {
+func (a *mcpMediaAdapter) Search(ctx context.Context, title, source string) (*domain.ParsedMedia, []domain.MediaInfo, error) {
+	return a.SearchWithType(ctx, title, source, domain.MediaTypeUnknown)
+}
+
+func (a *mcpMediaAdapter) SearchWithType(ctx context.Context, title, source string, explicitType domain.MediaType) (*domain.ParsedMedia, []domain.MediaInfo, error) {
+	if a.deps.MediaChain == nil && a.deps.Metadata == nil {
 		return nil, []domain.MediaInfo{}, nil
 	}
-	parsed, _, _ := a.deps.MediaChain.Recognize(ctx, title, "", nil, false)
-	items, err := a.deps.MediaChain.Search(ctx, title, domain.MediaTypeUnknown, 1)
-	return parsed, items, err
+	rawTitle := strings.TrimSpace(title)
+	if rawTitle == "" {
+		return nil, []domain.MediaInfo{}, nil
+	}
+	searchCtx := metadata.WithSearchMode(ctx)
+
+	var (
+		parsed     *domain.ParsedMedia
+		recognized *domain.MediaInfo
+	)
+	if a.deps.MediaChain != nil {
+		parsed, recognized, _ = a.deps.MediaChain.Recognize(searchCtx, rawTitle, "", nil, false)
+	} else if a.deps.Recognizer != nil {
+		parsed, _ = a.deps.Recognizer.Parse(ctx, rawTitle, "", nil, false)
+	}
+
+	searchKeyword := resolveMCPSearchKeyword(rawTitle, parsed, recognized)
+	searchType := resolveMCPSearchMediaType(explicitType, parsed, recognized)
+
+	runSearch := func(kw string, mt domain.MediaType) ([]domain.MediaInfo, error) {
+		normSource := strings.ToLower(strings.TrimSpace(source))
+		if normSource != "" && a.deps.Metadata != nil {
+			return a.deps.Metadata.SearchBySource(searchCtx, normSource, kw, mt, 1)
+		}
+		if a.deps.MediaChain != nil {
+			return a.deps.MediaChain.Search(searchCtx, kw, mt, 1)
+		}
+		if a.deps.Metadata != nil {
+			return a.deps.Metadata.SearchBySource(searchCtx, normSource, kw, mt, 1)
+		}
+		return []domain.MediaInfo{}, nil
+	}
+
+	items, err := runSearch(searchKeyword, searchType)
+	// 若使用解析后片名搜空、输入并非发布名格式且解析词与原始词不同，回退原词兜底防止召回退化
+	if len(items) == 0 && !hasReleaseNameSignals(parsed) && !strings.EqualFold(searchKeyword, rawTitle) {
+		fallbackType := domain.MediaTypeUnknown
+		if isConcreteMediaType(explicitType) {
+			fallbackType = explicitType
+		}
+		if fbItems, fbErr := runSearch(rawTitle, fallbackType); fbErr == nil && len(fbItems) > 0 {
+			items, err = fbItems, nil
+		}
+	}
+
+	merged := mergeMCPSearchResults(recognized, explicitType, items)
+	if len(merged) > 0 {
+		return parsed, merged, nil
+	}
+	if err != nil {
+		return parsed, nil, err
+	}
+	return parsed, []domain.MediaInfo{}, nil
+}
+
+func isConcreteMediaType(mt domain.MediaType) bool {
+	return mt == domain.MediaTypeMovie || mt == domain.MediaTypeTV
+}
+
+func isMeaningfulSearchKeyword(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	for _, r := range trimmed {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReleaseNameSignals(parsed *domain.ParsedMedia) bool {
+	if parsed == nil {
+		return false
+	}
+	return parsed.ResourcePix != "" ||
+		parsed.ResourceType != "" ||
+		parsed.ResourceEffect != "" ||
+		parsed.VideoEncode != "" ||
+		parsed.AudioEncode != "" ||
+		parsed.ResourceTeam != "" ||
+		parsed.WebSource != "" ||
+		parsed.BeginSeason != nil ||
+		parsed.BeginEpisode != nil
+}
+
+func resolveMCPSearchKeyword(rawTitle string, parsed *domain.ParsedMedia, recognized *domain.MediaInfo) string {
+	if parsed != nil {
+		for _, cand := range []string{parsed.Title, parsed.CNName, parsed.ENName, parsed.OriginalName} {
+			if s := strings.TrimSpace(cand); isMeaningfulSearchKeyword(s) {
+				return s
+			}
+		}
+	}
+	if recognized != nil {
+		for _, cand := range []string{recognized.Title, recognized.OriginalTitle, recognized.EnTitle} {
+			if s := strings.TrimSpace(cand); isMeaningfulSearchKeyword(s) {
+				return s
+			}
+		}
+	}
+	return strings.TrimSpace(rawTitle)
+}
+
+func resolveMCPSearchMediaType(explicitType domain.MediaType, parsed *domain.ParsedMedia, recognized *domain.MediaInfo) domain.MediaType {
+	if isConcreteMediaType(explicitType) {
+		return explicitType
+	}
+	if parsed != nil && isConcreteMediaType(parsed.Type) {
+		return parsed.Type
+	}
+	if hasReleaseNameSignals(parsed) && recognized != nil && isConcreteMediaType(recognized.Type) {
+		return recognized.Type
+	}
+	return domain.MediaTypeUnknown
+}
+
+func sameMediaSearchItem(a, b domain.MediaInfo) bool {
+	if a.TMDBID > 0 && b.TMDBID > 0 {
+		if a.TMDBID != b.TMDBID {
+			return false
+		}
+		if isConcreteMediaType(a.Type) && isConcreteMediaType(b.Type) {
+			return a.Type == b.Type
+		}
+		return true
+	}
+	if da, db := strings.TrimSpace(a.DoubanID), strings.TrimSpace(b.DoubanID); da != "" && db != "" {
+		return da == db
+	}
+	if a.BangumiID > 0 && b.BangumiID > 0 {
+		return a.BangumiID == b.BangumiID
+	}
+	if ia, ib := strings.TrimSpace(a.IMDBID), strings.TrimSpace(b.IMDBID); ia != "" && ib != "" {
+		return strings.EqualFold(ia, ib)
+	}
+	return false
+}
+
+func mergeMCPSearchResults(recognized *domain.MediaInfo, explicitType domain.MediaType, items []domain.MediaInfo) []domain.MediaInfo {
+	out := make([]domain.MediaInfo, 0, len(items)+1)
+	appendUnique := func(cand domain.MediaInfo) {
+		for _, existing := range out {
+			if sameMediaSearchItem(existing, cand) {
+				return
+			}
+		}
+		out = append(out, cand)
+	}
+	if recognized != nil && recognized.TMDBID > 0 {
+		typeCompatible := !isConcreteMediaType(explicitType) ||
+			!isConcreteMediaType(recognized.Type) ||
+			recognized.Type == explicitType
+		if typeCompatible {
+			appendUnique(*recognized)
+		}
+	}
+	for _, it := range items {
+		appendUnique(it)
+	}
+	return out
 }
 
 func (a *mcpMediaAdapter) Recognize(ctx context.Context, title, subtitle, _ string) (*domain.ParsedMedia, *domain.MediaInfo, error) {

@@ -104,11 +104,34 @@ func (a *Aggregator) TMDB() *TMDBClient {
 	return a.tmdb
 }
 
+type searchModeCtxKey struct{}
+
+// WithSearchMode 在 context 中标记当前调用属于探索性搜索路径，
+// 供 Aggregator.Scrape 抑制预期未命中与正常主源回退次源的 WARN 噪声（真实上游错误仍保留 WARN）。
+func WithSearchMode(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, searchModeCtxKey{}, true)
+}
+
+// IsSearchMode 判断 context 是否带有探索性搜索模式标记。
+func IsSearchMode(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(searchModeCtxKey{}).(bool)
+	return v
+}
+
 func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	q := query
+	if !q.SearchMode && IsSearchMode(ctx) {
+		q.SearchMode = true
+	}
 	isRecognizeCache := q.RecognizeMode && !q.IncludeCalendar
 	recogKey := buildRecognizeCacheKey(q)
 	detailKey := buildDetailScrapeCacheKey(q)
@@ -505,6 +528,7 @@ func (a *Aggregator) scrapeUncached(
 				Year:          primary.Year,
 				MediaType:     primary.Type,
 				RecognizeMode: q.RecognizeMode,
+				SearchMode:    q.SearchMode,
 				ForceRefresh:  q.ForceRefresh,
 			}
 			if linkQ.MediaType == "" || linkQ.MediaType == domain.MediaTypeUnknown {
@@ -549,17 +573,29 @@ func (a *Aggregator) scrapeUncached(
 			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil && !errors.Is(ctx.Err(), context.Canceled) {
-			a.logger.WarnContext(ctx, fmt.Sprintf("元数据多源识别失败：%s", queryLabel),
-				"query", queryLabel,
-				"title", queryLabel,
-				"year", q.Year,
-				"tmdb_id", q.TMDBID,
-				"failed", len(errs),
-				"failed_sources", failedMetadataSources(errs),
-				"reason", classifyMetadataErrors(errs),
-				"span_ms", time.Since(startAt).Milliseconds(),
-				"error", summarizeMetadataErrors(errs),
-			)
+			if q.SearchMode && len(errs) == 0 {
+				a.logger.DebugContext(ctx, fmt.Sprintf("搜索模式元数据未命中：%s", queryLabel),
+					"query", queryLabel,
+					"title", queryLabel,
+					"year", q.Year,
+					"tmdb_id", q.TMDBID,
+					"search_mode", true,
+					"reason", "not_found",
+					"span_ms", time.Since(startAt).Milliseconds(),
+				)
+			} else {
+				a.logger.WarnContext(ctx, fmt.Sprintf("元数据多源识别失败：%s", queryLabel),
+					"query", queryLabel,
+					"title", queryLabel,
+					"year", q.Year,
+					"tmdb_id", q.TMDBID,
+					"failed", len(errs),
+					"failed_sources", failedMetadataSources(errs),
+					"reason", classifyMetadataErrors(errs),
+					"span_ms", time.Since(startAt).Milliseconds(),
+					"error", summarizeMetadataErrors(errs),
+				)
+			}
 		}
 		return nil, fmt.Errorf("所有元数据来源均未返回结果: %v", errs)
 	}
@@ -640,15 +676,28 @@ func (a *Aggregator) scrapeUncached(
 				"error", summarizeMetadataErrors(errs),
 			)
 		case primaryFallback:
-			a.logger.WarnContext(ctx, fmt.Sprintf("元数据主源 TMDB 未命中，已回退次源：%s（采用 %s）", merged.Title, srcText),
-				"query", queryLabel,
-				"title", merged.Title,
-				"media_id", mediaID,
-				"sources", srcText,
-				"fallback_from", SourceTMDB,
-				"reason", "primary_miss_fallback",
-				"span_ms", elapsedMs,
-			)
+			if q.SearchMode {
+				a.logger.DebugContext(ctx, fmt.Sprintf("搜索模式元数据主源 TMDB 未命中，已回退次源：%s（采用 %s）", merged.Title, srcText),
+					"query", queryLabel,
+					"title", merged.Title,
+					"media_id", mediaID,
+					"sources", srcText,
+					"fallback_from", SourceTMDB,
+					"search_mode", true,
+					"reason", "primary_miss_fallback",
+					"span_ms", elapsedMs,
+				)
+			} else {
+				a.logger.WarnContext(ctx, fmt.Sprintf("元数据主源 TMDB 未命中，已回退次源：%s（采用 %s）", merged.Title, srcText),
+					"query", queryLabel,
+					"title", merged.Title,
+					"media_id", mediaID,
+					"sources", srcText,
+					"fallback_from", SourceTMDB,
+					"reason", "primary_miss_fallback",
+					"span_ms", elapsedMs,
+				)
+			}
 		default:
 			logKey := buildScrapeInfoLogKey(merged, srcText)
 			if a.shouldLogScrapeInfo(logKey, time.Now()) {
