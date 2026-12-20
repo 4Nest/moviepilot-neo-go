@@ -212,7 +212,7 @@ type TransferCompleteEventPayload struct {
 	VoteAverage   float64             `json:"vote_average,omitempty"`
 	Category      string              `json:"category,omitempty"`
 	MediaType     domain.MediaType    `json:"media_type"`
-	Season        int                 `json:"season,omitempty"`
+	Season        int                 `json:"season"`
 	Episodes      []int               `json:"episodes,omitempty"`
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`
@@ -247,7 +247,7 @@ type TransferFailedEventPayload struct {
 	TMDBID       int              `json:"tmdb_id,omitempty"`
 	Title        string           `json:"title,omitempty"`
 	MediaType    domain.MediaType `json:"media_type"`
-	Season       int              `json:"season,omitempty"`
+	Season       int              `json:"season"`
 	Episodes     []int            `json:"episodes,omitempty"`
 	VersionID      string                `json:"version_id,omitempty"`
 	ContentVariant domain.ContentVariant `json:"content_variant,omitempty"`

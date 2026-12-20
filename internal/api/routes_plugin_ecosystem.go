@@ -161,7 +161,7 @@ func (s *Server) handlePluginProxy(w http.ResponseWriter, r *http.Request) {
 			writeDetailError(w, http.StatusForbidden, "插件代理短时签名仅允许 GET/HEAD 只读请求，禁止用于写操作")
 			return
 		}
-		actor, ok := s.deps.PluginManager.VerifyProxySignature(r.Method, pluginID, restPath, sig)
+		actor, ok := s.deps.PluginManager.VerifyProxySignatureWithQuery(r.Method, pluginID, restPath, r.URL.RawQuery, sig)
 		if !ok {
 			writeDetailError(w, http.StatusUnauthorized, "无效或已过期的插件代理签名")
 			return

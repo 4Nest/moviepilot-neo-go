@@ -2210,6 +2210,17 @@ func copyOrMoveDir(src, dst string) error {
 }
 
 func copyDirRecursive(src, dst string) error {
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("安全策略禁止拷贝符号链接插件目录: %q", src)
+	}
+	if !srcInfo.IsDir() {
+		return fmt.Errorf("源插件路径不是目录: %q", src)
+	}
+
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -2218,23 +2229,46 @@ func copyDirRecursive(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dst, rel)
-		info, err := d.Info()
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("安全策略禁止插件目录路径穿越: %q", rel)
+		}
+		// 显式通过 os.Lstat 拦截所有符号链接（含目录符号链接与文件符号链接），防逃逸读取或覆写宿主机文件
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("安全策略禁止插件目录包含符号链接: %q", rel)
+		}
+		linfo, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return os.MkdirAll(target, info.Mode()&0o755|0o700)
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("安全策略禁止插件目录包含符号链接: %q", rel)
+		}
+		target := filepath.Join(dst, rel)
+		if linfo.IsDir() {
+			return os.MkdirAll(target, linfo.Mode()&0o755|0o700)
+		}
+		if !linfo.Mode().IsRegular() {
+			return fmt.Errorf("安全策略禁止插件目录包含非常规文件: %q", rel)
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
+		}
+		if tinfo, tErr := os.Lstat(target); tErr == nil && tinfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("安全策略禁止向符号链接目标写入文件: %q", rel)
 		}
 		inF, err := os.Open(p)
 		if err != nil {
 			return err
 		}
 		defer inF.Close()
-		outF, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode()&0o755)
+		finfo, err := inF.Stat()
+		if err != nil {
+			return err
+		}
+		if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+			return fmt.Errorf("安全策略拦截插件目录文件在拷贝期间被替换: %q", rel)
+		}
+		outF, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, linfo.Mode()&0o755)
 		if err != nil {
 			return err
 		}
