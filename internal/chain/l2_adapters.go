@@ -828,6 +828,15 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			}
 			episodesStr = FormatEpisodesRange(finalEps)
 		}
+		var subIDPtr *int64
+		if sub.ID > 0 {
+			sid := sub.ID
+			subIDPtr = &sid
+		}
+		trimmedVersionID := strings.TrimSpace(versionID)
+		if strings.EqualFold(trimmedVersionID, "default") {
+			trimmedVersionID = ""
+		}
 		skipHistInsert := false
 		if resAlreadyExists && dlHash != "" {
 			if existingHist, herr := d.db.GetDownloadHistoryByHashes(ctx, []string{dlHash}); herr == nil {
@@ -839,6 +848,9 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 							useSeasons = seasonsStr
 						}
 						_ = d.db.UpdateDownloadHistorySeasonEpisodes(ctx, row.ID, useSeasons, episodesStr)
+					}
+					if row.ID > 0 && ((row.SubscribeID == nil && subIDPtr != nil) || (strings.TrimSpace(row.VersionRuleID) == "" && trimmedVersionID != "")) {
+						_ = d.db.UpdateDownloadHistorySubscribeLink(ctx, row.ID, subIDPtr, trimmedVersionID)
 					}
 				}
 			}
@@ -869,6 +881,8 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				TorrentSite:        tor.SiteName,
 				Username:           sub.Username,
 				Channel:            "Subscribe",
+				SubscribeID:        subIDPtr,
+				VersionRuleID:      trimmedVersionID,
 			})
 		}
 	}

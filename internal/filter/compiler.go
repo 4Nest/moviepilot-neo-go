@@ -939,9 +939,19 @@ func (e *Engine) rebuildSnapshotLocked() *engineSnapshot {
 				if _, dup := seen[name]; dup {
 					continue
 				}
-				if cp, ok := compiledMap[name]; ok && cp.raw.Enabled {
-					seen[name] = struct{}{}
-					out = append(out, cp)
+				if cp, ok := compiledMap[name]; ok {
+					if cp.raw.Enabled {
+						seen[name] = struct{}{}
+						out = append(out, cp)
+					}
+					continue
+				}
+				if isBuiltinDefaultProfileAlias(name) {
+					const builtinKey = "\x00builtin_default"
+					if _, dup := seen[builtinKey]; !dup {
+						seen[builtinKey] = struct{}{}
+						out = append(out, defaultCompiledProfile)
+					}
 				}
 			}
 			return out
@@ -1035,7 +1045,7 @@ func (e *Engine) rebuildSnapshotLocked() *engineSnapshot {
 	return snap
 }
 
-func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain.FilterMediaContext) ([]*compiledProfile, *compiledProfile, error) {
+func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain.FilterMediaContext) ([]*compiledProfile, []*compiledProfile, error) {
 	trimmed := strings.TrimSpace(name)
 	var ordered []string
 	if len(mediaCtx.OrderedRuleNames) > 0 {
@@ -1079,10 +1089,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	if !isExplicitDefault {
 		if cp, ok := snap.profiles[trimmed]; ok {
 			if cp.isPreFilter {
-				return nil, cp, nil
+				return nil, []*compiledProfile{cp}, nil
 			}
 			if !snap.hasAnyExplicitPre {
-				return nil, cp, nil
+				return nil, []*compiledProfile{cp}, nil
 			}
 			targetType := mediaCtx.MediaType
 			if targetType == "" {
@@ -1107,18 +1117,20 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				}
 				explicitPres = append(explicitPres, cand)
 			}
-			return explicitPres, cp, nil
+			return explicitPres, []*compiledProfile{cp}, nil
 		}
 		if isBuiltin4KAlias {
-			return nil, defaultCompiledProfile, nil
+			return nil, []*compiledProfile{defaultCompiledProfile}, nil
 		}
 		return nil, nil, fmt.Errorf("未找到过滤规则组: %s", trimmed)
 	}
 
-	// 2. 自动按媒体类型 + 二级分类路由
+	// 2. 自动按媒体类型 + 二级分类路由（显式多规则组或已配置场景池严禁跳出 pool 回退全局默认别名）
 	var pool []*compiledProfile
 	var preFilters []*compiledProfile
 	mtype := mediaCtx.MediaType
+	explicitOrdered := len(ordered) > 0
+	explicitScene := scenePool != nil && scenePool.configured
 	if scenePool != nil {
 		if len(scenePool.invalidNames) > 0 {
 			return nil, nil, fmt.Errorf("场景 %q 引用了不存在的过滤规则组: %s", activeScene, strings.Join(scenePool.invalidNames, ", "))
@@ -1167,6 +1179,97 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	}
 
 	cat := strings.TrimSpace(mediaCtx.Category)
+
+	// 2a. 调用方显式指定有序规则组列表（订阅 FilterGroups / 搜索多组 / 逗号分隔多组）：
+	// 严格在 pool 范围内按用户指定顺序串联全部适用非前置规则组，绝不跳出 pool 回退全局 explicitAliasFallback。
+	if explicitOrdered {
+		var matched []*compiledProfile
+		for _, cp := range pool {
+			if cp.isPreFilter {
+				continue
+			}
+			if mtype != "" && cp.mediaType != "" && !matchCompiledMediaType(cp.mediaType, mtype) {
+				continue
+			}
+			if cat != "" && len(cp.categories) > 0 && !matchCompiledCategory(cp.categories, cat) {
+				continue
+			}
+			matched = append(matched, cp)
+		}
+		if len(matched) > 0 {
+			return preFilters, matched, nil
+		}
+		return preFilters, []*compiledProfile{defaultCompiledProfile}, nil
+	}
+
+	// 2b. 全局场景池已显式配置（SearchFilterRuleGroups / SubscribeFilterRuleGroups / BestVersionFilterRuleGroups）：
+	// 按「分类匹配 > 媒体类型匹配 > 通用组」分级在 pool 内收集全部适用非前置组并按序串联，
+	// 严禁跳出 pool 回退全局 snap.explicitAliasFallback。
+	if explicitScene {
+		if cat != "" {
+			var catMatched []*compiledProfile
+			for _, cp := range pool {
+				if cp.isPreFilter {
+					continue
+				}
+				if mtype != "" && cp.mediaType != "" && !matchCompiledMediaType(cp.mediaType, mtype) {
+					continue
+				}
+				if matchCompiledCategory(cp.categories, cat) {
+					catMatched = append(catMatched, cp)
+				}
+			}
+			if len(catMatched) > 0 {
+				return preFilters, catMatched, nil
+			}
+			var nameMatched []*compiledProfile
+			for _, cp := range pool {
+				if cp.isPreFilter {
+					continue
+				}
+				if strings.EqualFold(cp.name, cat) {
+					nameMatched = append(nameMatched, cp)
+				}
+			}
+			if len(nameMatched) > 0 {
+				return preFilters, nameMatched, nil
+			}
+		}
+
+		if mtype != "" {
+			normM := domain.NormalizeMediaType(string(mtype))
+			var typeMatched []*compiledProfile
+			for _, cp := range pool {
+				if cp.isPreFilter {
+					continue
+				}
+				if cp.mediaType == normM && len(cp.categories) == 0 {
+					typeMatched = append(typeMatched, cp)
+				}
+			}
+			if len(typeMatched) > 0 {
+				return preFilters, typeMatched, nil
+			}
+		}
+
+		var genericMatched []*compiledProfile
+		for _, cp := range pool {
+			if cp.isPreFilter {
+				continue
+			}
+			if cp.mediaType != "" || len(cp.categories) > 0 {
+				continue
+			}
+			genericMatched = append(genericMatched, cp)
+		}
+		if len(genericMatched) > 0 {
+			return preFilters, genericMatched, nil
+		}
+
+		return preFilters, []*compiledProfile{defaultCompiledProfile}, nil
+	}
+
+	// 2c. 未配置场景且未传显式有序列表：沿用全局默认自动路由与 explicitAliasFallback 兜底
 	if cat != "" {
 		for _, cp := range pool {
 			if cp.isPreFilter {
@@ -1176,7 +1279,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if matchCompiledCategory(cp.categories, cat) {
-				return preFilters, cp, nil
+				return preFilters, []*compiledProfile{cp}, nil
 			}
 		}
 		for _, cp := range pool {
@@ -1184,7 +1287,7 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if strings.EqualFold(cp.name, cat) {
-				return preFilters, cp, nil
+				return preFilters, []*compiledProfile{cp}, nil
 			}
 		}
 	}
@@ -1196,13 +1299,13 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				continue
 			}
 			if cp.mediaType == normM && len(cp.categories) == 0 {
-				return preFilters, cp, nil
+				return preFilters, []*compiledProfile{cp}, nil
 			}
 		}
 	}
 
 	if snap.explicitAliasFallback != nil {
-		return preFilters, snap.explicitAliasFallback, nil
+		return preFilters, []*compiledProfile{snap.explicitAliasFallback}, nil
 	}
 
 	for _, cp := range pool {
@@ -1212,10 +1315,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 		if cp.mediaType != "" || len(cp.categories) > 0 || cp.isSpecialized {
 			continue
 		}
-		return preFilters, cp, nil
+		return preFilters, []*compiledProfile{cp}, nil
 	}
 
-	return preFilters, defaultCompiledProfile, nil
+	return preFilters, []*compiledProfile{defaultCompiledProfile}, nil
 }
 
 func (snap *engineSnapshot) orderedEnabledByNames(orderedNames []string) []*compiledProfile {
@@ -1232,9 +1335,19 @@ func (snap *engineSnapshot) orderedEnabledByNames(orderedNames []string) []*comp
 		if _, dup := seen[name]; dup {
 			continue
 		}
-		if cp, ok := snap.profiles[name]; ok && cp.raw.Enabled {
-			seen[name] = struct{}{}
-			out = append(out, cp)
+		if cp, ok := snap.profiles[name]; ok {
+			if cp.raw.Enabled {
+				seen[name] = struct{}{}
+				out = append(out, cp)
+			}
+			continue
+		}
+		if isBuiltinDefaultProfileAlias(name) {
+			const builtinKey = "\x00builtin_default"
+			if _, dup := seen[builtinKey]; !dup {
+				seen[builtinKey] = struct{}{}
+				out = append(out, defaultCompiledProfile)
+			}
 		}
 	}
 	return out
@@ -1384,6 +1497,257 @@ func validateCompiledCustomRuleRefs(cp *compiledProfile, customRules map[string]
 		}
 	}
 	return nil
+}
+
+func evaluateCompiledProfileChainWithErr(
+	preFilters []*compiledProfile,
+	primaries []*compiledProfile,
+	parsed *domain.ParsedMedia,
+	torrent *domain.TorrentInfo,
+	customRules map[string]*compiledCustomRule,
+) (domain.FilterDecision, error) {
+	if len(primaries) == 0 {
+		return evaluateCompiledChainWithErr(preFilters, defaultCompiledProfile, parsed, torrent, customRules)
+	}
+	if len(primaries) == 1 {
+		return evaluateCompiledChainWithErr(preFilters, primaries[0], parsed, torrent, customRules)
+	}
+
+	pm := parsed
+	if pm == nil {
+		pm = &emptyParsedMedia
+	}
+	ti := torrent
+	if ti == nil {
+		ti = &emptyTorrentInfo
+	}
+
+	title := ti.Title
+	if title == "" {
+		title = pm.OrgString
+	}
+	desc := ti.Description
+	if desc == "" {
+		desc = pm.Subtitle
+	}
+	var combined string
+	if desc == "" {
+		combined = strings.TrimSpace(title)
+	} else if title == "" {
+		combined = strings.TrimSpace(desc)
+	} else {
+		combined = strings.TrimSpace(title + " " + desc)
+	}
+
+	bits := scanCombinedTokens(combined)
+	ctx := filterEvalCtx{
+		pm:       pm,
+		ti:       ti,
+		combined: combined,
+		bits:     bits,
+		dv:       classifyDVProfileWithBits(combined, bits, pm.Negated),
+	}
+
+	dec := domain.FilterDecision{
+		TierCount: 1,
+		Traces:    make([]domain.FilterTraceItem, 0, len(preFilters)+len(primaries)*3),
+	}
+
+	// 0. 公共前置门禁串联
+	for _, pre := range preFilters {
+		passed, rejectTrace, rejectReason, cfgErr := evaluateCompiledL1(&pre.l1, &ctx, customRules, true)
+		if !passed {
+			dec.Traces = append(dec.Traces, rejectTrace)
+			dec.Passed = false
+			dec.RejectReason = pre.l1.preRejectPrefix + rejectReason
+			return dec, cfgErr
+		}
+		dec.Traces = append(dec.Traces, pre.l1.l1PrePassedTrace)
+	}
+
+	// 1. 按用户顺序串联全部适用非前置规则组（AND 串联过滤 + 字典序档位优先级组合 + L3 权重累加）
+	const maxCombinedTiers = 10000
+	combinedTierCount := 1
+	combinedTierIdx := 0
+	totalL3Score := 0
+	var tierNames []string
+
+	for _, profile := range primaries {
+		if profile == nil {
+			continue
+		}
+		groupPrefix := ""
+		if strings.TrimSpace(profile.name) != "" {
+			groupPrefix = "[" + profile.name + "] "
+		}
+
+		// L1 硬门槛
+		l1Passed, l1RejectTrace, l1Reason, l1CfgErr := evaluateCompiledL1(&profile.l1, &ctx, customRules, false)
+		if !l1Passed {
+			if groupPrefix != "" && !strings.HasPrefix(l1RejectTrace.Label, "[") {
+				l1RejectTrace.Label = groupPrefix + l1RejectTrace.Label
+			}
+			dec.Traces = append(dec.Traces, l1RejectTrace)
+			dec.Passed = false
+			dec.RejectReason = groupPrefix + l1Reason
+			return dec, l1CfgErr
+		}
+		l1PassTrace := profile.l1.l1PassedTrace
+		if groupPrefix != "" && !strings.HasPrefix(l1PassTrace.Label, "[") {
+			l1PassTrace.Label = groupPrefix + l1PassTrace.Label
+		}
+		dec.Traces = append(dec.Traces, l1PassTrace)
+
+		// L2 品质分档
+		tierIdx := -1
+		tierCount := profile.tierCount
+		if tierCount < 1 {
+			tierCount = 1
+		}
+		tierName := ""
+		if len(profile.l2Tiers) == 0 {
+			tierIdx = 0
+			tierCount = 1
+			dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+				Layer:  "L2",
+				RuleID: "l2_tier_0",
+				Label:  groupPrefix + "命中品质档位: 默认档",
+				Passed: true,
+			})
+		} else {
+			for idx := range profile.l2Tiers {
+				tier := &profile.l2Tiers[idx]
+				hit, cfgErr := matchCompiledL2Tier(tier, &ctx, customRules)
+				if cfgErr != nil {
+					dec.Passed = false
+					dec.RejectReason = groupPrefix + cfgErr.Error()
+					dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+						Layer:  "L2",
+						RuleID: fmt.Sprintf("l2_tier_%d_config_err", idx),
+						Label:  groupPrefix + "L2 档位配置错误: " + tier.tierName,
+						Passed: false,
+						Reason: cfgErr.Error(),
+					})
+					return dec, cfgErr
+				}
+				if hit {
+					tierIdx = idx
+					tierName = tier.tierName
+					tr := tier.passTrace
+					if groupPrefix != "" && !strings.HasPrefix(tr.Label, "[") {
+						tr.Label = groupPrefix + tr.Label
+					}
+					dec.Traces = append(dec.Traces, tr)
+					break
+				}
+			}
+			if tierIdx < 0 {
+				dec.Passed = false
+				dec.RejectReason = groupPrefix + "未命中任何 L2 品质分档"
+				dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+					Layer:  "L2",
+					RuleID: "l2_no_tier",
+					Label:  groupPrefix + "L2 品质分档",
+					Passed: false,
+					Reason: dec.RejectReason,
+				})
+				return dec, nil
+			}
+		}
+		if tierName != "" {
+			tierNames = append(tierNames, tierName)
+		}
+		if combinedTierCount <= maxCombinedTiers/tierCount {
+			combinedTierIdx = combinedTierIdx*tierCount + tierIdx
+			combinedTierCount *= tierCount
+		}
+
+		// L3 特征权重打分
+		for i := range profile.l3Weights {
+			w := &profile.l3Weights[i]
+			matched := false
+			var matchErr error
+			customLabel := ""
+
+			if w.linkedRuleID != "" {
+				rule, ok := customRules[w.linkedRuleID]
+				if !ok {
+					reason := fmt.Sprintf("配置错误：引用了不存在的 L3 自定义规则 [%s]", w.linkedRuleID)
+					dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+						Layer:  "L3",
+						RuleID: w.ruleID,
+						Label:  groupPrefix + w.label,
+						Passed: false,
+						Reason: reason,
+					})
+					dec.Passed = false
+					dec.RejectReason = groupPrefix + reason
+					return dec, fmt.Errorf("%s", reason)
+				}
+				if rule.configErr != nil {
+					reason := fmt.Sprintf("配置错误：L3 自定义规则 [%s] 配置无效: %v", w.linkedRuleID, rule.configErr)
+					dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+						Layer:  "L3",
+						RuleID: w.ruleID,
+						Label:  groupPrefix + w.label,
+						Passed: false,
+						Reason: reason,
+					})
+					dec.Passed = false
+					dec.RejectReason = groupPrefix + reason
+					return dec, fmt.Errorf("%s", reason)
+				}
+				matched, _ = matchCompiledCustomRule(rule, &ctx)
+				if w.labelIsRulePrefix {
+					customLabel = rule.label
+				}
+			} else if w.featureKind != l3FeatUnknown {
+				matched = matchCompiledL3Feature(w, &ctx)
+			} else if w.regexPat != nil {
+				if w.regexPat.err != nil {
+					matchErr = w.regexPat.err
+				} else {
+					matched, matchErr = w.regexPat.matcher.MatchString(ctx.combined)
+				}
+			}
+
+			if matchErr != nil {
+				dec.Traces = append(dec.Traces, domain.FilterTraceItem{
+					Layer:  "L3",
+					RuleID: w.ruleID,
+					Label:  groupPrefix + w.label,
+					Delta:  0,
+					Passed: false,
+					Reason: "正则被安全守卫跳过: " + matchErr.Error(),
+				})
+				continue
+			}
+			if matched {
+				totalL3Score += w.weight
+				tr := w.passTrace
+				if customLabel != "" {
+					tr.Label = customLabel
+				}
+				if groupPrefix != "" && !strings.HasPrefix(tr.Label, "[") {
+					tr.Label = groupPrefix + tr.Label
+				}
+				dec.Traces = append(dec.Traces, tr)
+			}
+		}
+	}
+
+	dec.Passed = true
+	dec.TierCount = combinedTierCount
+	dec.TierIndex = combinedTierIdx
+	if len(tierNames) > 0 {
+		dec.TierName = strings.Join(tierNames, " / ")
+	} else {
+		dec.TierName = "默认档"
+	}
+	dec.L3Score = totalL3Score
+	dec.EncodedPriority = domain.EncodePriority(dec.TierCount, dec.TierIndex, dec.L3Score)
+	dec.TotalScore = dec.EncodedPriority
+	return dec, nil
 }
 
 func evaluateCompiledChain(

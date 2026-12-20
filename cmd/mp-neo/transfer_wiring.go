@@ -2321,6 +2321,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			} else if media.Type == domain.MediaTypeMovie && len(episodes) == 0 {
 				episodes = []int{0}
 			}
+			// 服务重启后内存租约已释放，从 downloadhistory 恢复 SubscribeID 与 VersionRuleID，保障洗版替旧与多版本隔离不失效
+			if subID == 0 && dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
+				subID = *dlHistRow.SubscribeID
+			}
+			if versionID == "" && dlHistRow != nil && strings.TrimSpace(dlHistRow.VersionRuleID) != "" {
+				versionID = strings.TrimSpace(dlHistRow.VersionRuleID)
+			}
 
 			if season > 0 && parsed.BeginSeason == nil {
 				sn := season
@@ -2448,32 +2455,33 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				episodeGroup = strings.TrimSpace(parsed.EpisodeGroup)
 			}
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
-				SrcStorage:        "local",
-				SrcPath:           vf,
-				DestStorage:       dirRule.DestStorage,
-				DestRoot:          dirRule.DestRoot,
-				StorageSlug:       targetSlug,
-				MediaRelPath:      relPath,
-				Mode:              taskMode,
-				DeleteSource:      taskDeleteSrc,
-				SourceRoot:        taskSourceRoot,
-				Scraping:          dirRule.Scraping,
-				OverwriteMode:     dirRule.OverwriteMode,
-				CompanionFiles:    companions,
-				Media:             media,
-				Parsed:            parsed,
-				DownloadHash:      torHash,
-				SubscribeID:       subID,
-				Season:            season,
-				HasSeason:         hasSeason,
-				Episodes:          episodes,
-				EpisodeGroup:      episodeGroup,
-				VersionID:         versionID,
-				FileSize:          fileSize,
-				TransferSource:    "organize",
-				AsyncUpload:       true,
-				ReplaceOldTargets: replaceOldTargets,
-				ReplaceReason:     replaceReason,
+				SrcStorage:               "local",
+				SrcPath:                  vf,
+				DestStorage:              dirRule.DestStorage,
+				DestRoot:                 dirRule.DestRoot,
+				StorageSlug:              targetSlug,
+				MediaRelPath:             relPath,
+				Mode:                     taskMode,
+				DeleteSource:             taskDeleteSrc,
+				SourceRoot:               taskSourceRoot,
+				Scraping:                 dirRule.Scraping,
+				OverwriteMode:            dirRule.OverwriteMode,
+				CompanionFiles:           companions,
+				Media:                    media,
+				Parsed:                   parsed,
+				DownloadHash:             torHash,
+				SubscribeID:              subID,
+				Season:                   season,
+				HasSeason:                hasSeason,
+				Episodes:                 episodes,
+				EpisodeGroup:             episodeGroup,
+				VersionID:                versionID,
+				FileSize:                 fileSize,
+				TransferSource:           "organize",
+				AsyncUpload:              true,
+				ReplaceOldTargets:        replaceOldTargets,
+				ReplaceReason:            replaceReason,
+				SkipLatestSiblingCleanup: isMultiVersionCoexistSubscribe(targetSub),
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
 					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
 						torrentSucceeded.Add(1)
@@ -2648,7 +2656,25 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	return nil
 }
 
-// collectUpgradeReplaceOldTargets 为开启「洗版 + 自动替旧」的活跃订阅构建待替换旧目标快照。
+// isMultiVersionCoexistSubscribe 判断订阅是否处于多版本并存模式（>=2 条启用版本规则且非 any 任选其一），
+// 用于保护 overwrite_mode=latest 不在同目录误删另一共存版本的视频文件。
+func isMultiVersionCoexistSubscribe(sub *chain.SubscribeRecord) bool {
+	if sub == nil || len(sub.VersionRules) < 2 {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(sub.VersionMode), "any") {
+		return false
+	}
+	enabled := 0
+	for _, vr := range sub.VersionRules {
+		if vr.IsEnabled() {
+			enabled++
+		}
+	}
+	return enabled >= 2
+}
+
+// collectUpgradeReplaceOldTargets 为开启「洗版 / 完结洗版待机 / 单条多版本洗版规则 + 自动替旧」的活跃订阅构建待替换旧目标快照。
 // 严格遵循：先新后旧、单集/单电影精确匹配、多版本绝不跨版本互删、同存储域过滤、跳过同路径与保种源文件。
 func collectUpgradeReplaceOldTargets(
 	ctx context.Context,
@@ -2668,9 +2694,49 @@ func collectUpgradeReplaceOldTargets(
 	isBlurayDir bool,
 	isSpecialExtra bool,
 ) []chain.ReplacedTargetSnapshot {
-	if sub == nil || !sub.BestVersion || !sub.ReplaceOldOnUpgrade || deps.DB == nil || deps.TransferChain == nil || media == nil {
+	if sub == nil || !sub.ReplaceOldOnUpgrade || deps.DB == nil || deps.TransferChain == nil || media == nil {
 		return nil
 	}
+
+	subLevelUpgrade := sub.BestVersion || sub.State == chain.SubscribeStateHold || sub.HoldForBestVersion
+	vid := strings.TrimSpace(versionID)
+	enabledVersionRules := 0
+	var (
+		onlyEnabledRule *chain.VersionRule
+		matchedRule     *chain.VersionRule
+	)
+	for idx := range sub.VersionRules {
+		vr := &sub.VersionRules[idx]
+		if !vr.IsEnabled() {
+			continue
+		}
+		enabledVersionRules++
+		if enabledVersionRules == 1 {
+			onlyEnabledRule = vr
+		}
+		if vid != "" && vr.ResolvedID(idx) == vid {
+			matchedRule = vr
+		}
+	}
+
+	if enabledVersionRules >= 2 {
+		// 多版本订阅：必须明确归属某条版本规则，且该版本规则或主订阅启用了洗版/洗版待机；绝不跨版本误删
+		if vid == "" || matchedRule == nil {
+			return nil
+		}
+		if !subLevelUpgrade && !matchedRule.IsBestVersionEnabled() && !matchedRule.HoldForBest {
+			return nil
+		}
+	} else if enabledVersionRules == 1 {
+		if !subLevelUpgrade && !onlyEnabledRule.IsBestVersionEnabled() && !onlyEnabledRule.HoldForBest {
+			return nil
+		}
+	} else {
+		if !subLevelUpgrade {
+			return nil
+		}
+	}
+
 	tmdbID := media.TMDBID
 	if tmdbID <= 0 {
 		tmdbID = sub.TMDBID
@@ -2739,14 +2805,7 @@ func collectUpgradeReplaceOldTargets(
 	}
 	variantMatcher := loadContentVariantMatcherFromDB(ctx, deps.DB)
 
-	enabledVersionRules := 0
-	for _, vr := range sub.VersionRules {
-		if vr.IsEnabled() {
-			enabledVersionRules++
-		}
-	}
 	if enabledVersionRules >= 2 {
-		vid := strings.TrimSpace(versionID)
 		if vid == "" || sub.VersionProgress == nil {
 			return nil
 		}
@@ -2761,6 +2820,17 @@ func collectUpgradeReplaceOldTargets(
 		oldRel, err := domain.NewMediaRelPath(oldRelRaw)
 		if err != nil || strings.EqualFold(oldRel.String(), relPath.String()) {
 			return nil
+		}
+		// 保护其他共存版本正在引用的同一相对路径，绝不在 VersionMode=="all" 共存时误删另一版本文件
+		for otherVID, otherVP := range sub.VersionProgress {
+			if otherVID == vid || otherVP.ExistingRelPaths == nil {
+				continue
+			}
+			if otherRelRaw := strings.TrimSpace(otherVP.ExistingRelPaths[epKey]); otherRelRaw != "" {
+				if otherRel, oerr := domain.NewMediaRelPath(otherRelRaw); oerr == nil && strings.EqualFold(otherRel.String(), oldRel.String()) {
+					return nil
+				}
+			}
 		}
 		oldVariant := detectPathVariantBase(variantMatcher, oldRel.String())
 		if !strings.EqualFold(oldVariant, curVariant) {

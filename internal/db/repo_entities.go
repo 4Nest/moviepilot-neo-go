@@ -1658,6 +1658,7 @@ type DownloadHistoryRow struct {
 	Channel            string `json:"channel,omitempty"`
 	Date               string `json:"date,omitempty"`
 	SubscribeID        *int64 `json:"subscribe_id,omitempty"`
+	VersionRuleID      string `json:"version_rule_id,omitempty"`
 }
 
 // ListDownloadHistory 分页查询下载历史。
@@ -1677,7 +1678,7 @@ func (d *DB) ListDownloadHistory(ctx context.Context, page, count int) ([]Downlo
 		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
 		 COALESCE(downloader,''), COALESCE(download_hash,''),
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
-		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id
+		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,'')
 		 FROM downloadhistory ORDER BY date DESC, id DESC LIMIT ? OFFSET ?`,
 		count, offset,
 	)
@@ -1694,7 +1695,7 @@ func (d *DB) ListDownloadHistory(ctx context.Context, page, count int) ([]Downlo
 			&r.Seasons, &r.Episodes, &r.Image, &r.Poster,
 			&r.Downloader, &r.DownloadHash,
 			&r.TorrentName, &r.TorrentDescription, &r.TorrentSite,
-			&r.Username, &r.Channel, &r.Date, &subID,
+			&r.Username, &r.Channel, &r.Date, &subID, &r.VersionRuleID,
 		); err != nil {
 			return nil, err
 		}
@@ -1733,7 +1734,7 @@ func (d *DB) GetDownloadHistoryByHashes(ctx context.Context, hashes []string) (m
 		 COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(image,''), COALESCE(poster,''),
 		 COALESCE(downloader,''), COALESCE(download_hash,''),
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
-		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id
+		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id, COALESCE(version_rule_id,'')
 		 FROM downloadhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `) ORDER BY id DESC`
 	rows, err := d.Query(ctx, q, args...)
 	if err != nil {
@@ -1748,7 +1749,7 @@ func (d *DB) GetDownloadHistoryByHashes(ctx context.Context, hashes []string) (m
 			&r.Seasons, &r.Episodes, &r.Image, &r.Poster,
 			&r.Downloader, &r.DownloadHash,
 			&r.TorrentName, &r.TorrentDescription, &r.TorrentSite,
-			&r.Username, &r.Channel, &r.Date, &subID,
+			&r.Username, &r.Channel, &r.Date, &subID, &r.VersionRuleID,
 		); err != nil {
 			return result, err
 		}
@@ -1784,6 +1785,19 @@ func (d *DB) UpdateDownloadHistorySeasonEpisodes(ctx context.Context, id int64, 
 	return err
 }
 
+// UpdateDownloadHistorySubscribeLink 补填存量下载历史记录缺失的 subscribe_id 与 version_rule_id。
+func (d *DB) UpdateDownloadHistorySubscribeLink(ctx context.Context, id int64, subscribeID *int64, versionRuleID string) error {
+	if id <= 0 {
+		return nil
+	}
+	var verArg any
+	if v := strings.TrimSpace(versionRuleID); v != "" {
+		verArg = v
+	}
+	_, err := d.Exec(ctx, `UPDATE downloadhistory SET subscribe_id = COALESCE(subscribe_id, ?), version_rule_id = COALESCE(NULLIF(version_rule_id, ''), ?) WHERE id = ?`, subscribeID, verArg, id)
+	return err
+}
+
 // InsertDownloadHistory 写入一条下载历史记录（严格对齐存量 downloadhistory 表列）。
 func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (int64, error) {
 	if r == nil {
@@ -1802,15 +1816,19 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 		r.Date = time.Now().Format("2006-01-02 15:04:05")
 	}
 	r.DownloadHash = strings.ToLower(strings.TrimSpace(r.DownloadHash))
+	var verArg any
+	if v := strings.TrimSpace(r.VersionRuleID); v != "" {
+		verArg = v
+	}
 	const cols = `path, type, title, year, tmdbid, seasons, episodes, image, poster, downloader, download_hash,
-		torrent_name, torrent_description, torrent_site, username, channel, date, subscribe_id`
+		torrent_name, torrent_description, torrent_site, username, channel, date, subscribe_id, version_rule_id`
 	args := []any{
 		r.Path, r.Type, r.Title, r.Year, r.TMDBID, r.Seasons, r.Episodes, r.Image, r.Poster, r.Downloader, r.DownloadHash,
-		r.TorrentName, r.TorrentDescription, r.TorrentSite, r.Username, r.Channel, r.Date, r.SubscribeID,
+		r.TorrentName, r.TorrentDescription, r.TorrentSite, r.Username, r.Channel, r.Date, r.SubscribeID, verArg,
 	}
 	if d.Dialect == DialectPostgres {
 		if err := d.QueryRowWrite(ctx,
-			`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 			args...,
 		).Scan(&r.ID); err != nil {
 			return 0, err
@@ -1818,7 +1836,7 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 		return r.ID, nil
 	}
 	res, err := d.Exec(ctx,
-		`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO downloadhistory (`+cols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		args...,
 	)
 	if err != nil {

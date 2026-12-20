@@ -74,6 +74,7 @@ type SearchRequest struct {
 	BypassCache        bool          // 跳过 120s 搜索结果读缓存（强制重新搜索时设为 true，仍保留并发 singleflight 与写回最新缓存）
 	FilterProfileName  string
 	FilterProfileNames []string
+	FilterScene        string
 	MediaCategory      string
 	DisableFilter      bool
 	PreserveOrder      bool
@@ -1275,11 +1276,15 @@ func (e *SearchEngine) applyFilterToItem(ctx context.Context, item *SearchResult
 		mediaCat = strings.TrimSpace(req.Category)
 	}
 	if ma, ok := req.Filter.(domain.MediaAwareTorrentFilter); ok {
+		scene := strings.TrimSpace(req.FilterScene)
+		if scene == "" {
+			scene = "search"
+		}
 		if dec, err := ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
 			MediaType:        req.MediaType,
 			Category:         mediaCat,
 			OrderedRuleNames: req.FilterProfileNames,
-			Scene:            "search",
+			Scene:            scene,
 		}, item.Parsed, &item.Torrent); err == nil {
 			item.Decision = dec
 		}

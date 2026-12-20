@@ -123,6 +123,11 @@ func (r VersionRule) IsEnabled() bool {
 	return r.Enabled == nil || *r.Enabled
 }
 
+// IsBestVersionEnabled 返回该版本规则是否启用洗版（兼容顶层字段与嵌套 settings.best_version）。
+func (r VersionRule) IsBestVersionEnabled() bool {
+	return r.resolvedBestVersion()
+}
+
 // ResolvedID 返回规范化的版本唯一标识。
 func (r VersionRule) ResolvedID(idx int) string {
 	if id := strings.TrimSpace(r.VersionID); id != "" {
@@ -2957,11 +2962,44 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 		DownloadVolumeFactor: 0,
 		HitAndRun:            false,
 	}
-	dec, err := c.evaluateSubFilter(ctx, sub, sub, profileName, sub.BestVersion, realParsed, syntheticTor)
+	effSub := sub
+	useBestScene := shouldUseBestVersionScene(sub, "", sub.BestVersion, sub.HoldForBestVersion)
+	if useVersionScoped {
+		for idx, rule := range sub.VersionRules {
+			if !rule.IsEnabled() || rule.ResolvedID(idx) != versionID {
+				continue
+			}
+			effCopy := *sub
+			if fgs := rule.resolvedFilterGroups(); len(fgs) > 0 {
+				effCopy.FilterGroups = append([]string(nil), fgs...)
+			}
+			effSub = &effCopy
+			useBestScene = shouldUseBestVersionScene(sub, versionID, rule.resolvedBestVersion() || sub.BestVersion, rule.HoldForBest || sub.HoldForBestVersion)
+			break
+		}
+	}
+	dec, err := c.evaluateSubFilter(ctx, sub, effSub, profileName, useBestScene, realParsed, syntheticTor)
 	if err != nil || dec == nil || !dec.Passed {
 		return fallback, 0, false
 	}
 	return dec.EncodedPriority, dec.L3Score, true
+}
+
+// shouldUseBestVersionScene 统一订阅候选过滤与洗版本地基线评估的场景口径：
+// 确保洗版开启、完结洗版待机（State=='H'）及多版本单条洗版/待机规则在基线与候选评估时 100% 走同一 Scene。
+func shouldUseBestVersionScene(sub *SubscribeRecord, versionID string, vpBest, vpHold bool) bool {
+	if vpBest {
+		return true
+	}
+	if sub != nil && sub.State == SubscribeStateHold {
+		return true
+	}
+	if vpHold && sub != nil && versionID != "" && sub.VersionProgress != nil {
+		if vp, ok := sub.VersionProgress[versionID]; ok && vp.State == SubscribeStateHold {
+			return true
+		}
+	}
+	return false
 }
 
 // evaluateSubFilter 统一订阅链路与基线评估的 L1-L3 过滤入口：
@@ -3383,7 +3421,6 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 
 	targetEpisodes := getEffectiveMissingEpisodes(sub)
 	versionPlans := buildEffectiveVersionPlans(sub, targetEpisodes)
-	isMultiVersion := len(sub.VersionRules) > 0
 
 	profileName := ""
 	if len(sub.FilterGroups) == 1 {
@@ -3407,6 +3444,10 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			seasonPtr = &seasonCopy
 		}
 		siteIDs := collectEffectiveSearchSiteIDs(ctx, sub, versionPlans, c.deps.DefaultSiteIDs)
+		searchScene := "subscribe"
+		if shouldUseBestVersionScene(sub, "", sub.BestVersion, sub.HoldForBestVersion) {
+			searchScene = "best_version"
+		}
 		searchParams := SearchChainParams{
 			Keywords:           buildSubscribeKeywords(sub),
 			MediaType:          sub.Type,
@@ -3415,10 +3456,13 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			SiteIDs:            siteIDs,
 			FilterProfileName:  profileName,
 			FilterProfileNames: sub.FilterGroups,
-			DisableFilter:      isMultiVersion, // 多版本订阅由各版本规则独立执行 L1-L3 过滤
-			SearchIMDBID:       sub.SearchIMDBID,
-			BypassCache:        strings.EqualFold(strings.TrimSpace(trigger), "force"),
-			Media:              searchMedia,
+			FilterScene:        searchScene,
+			// 订阅主动搜索统一禁用 SearchEngine 侧过滤，收口到 SubscribeChain 在 CustomWords 重解析与变体修正后
+			// 按准确的 subscribe/best_version 场景统一执行 evaluateSubFilter，杜绝 Scene="search" 决策污染。
+			DisableFilter: true,
+			SearchIMDBID:  sub.SearchIMDBID,
+			BypassCache:   strings.EqualFold(strings.TrimSpace(trigger), "force"),
+			Media:         searchMedia,
 		}
 		candidates, err = c.deps.SearchChain.SearchStream(ctx, searchParams, nil)
 		if err != nil {
@@ -3618,14 +3662,17 @@ versionLoop:
 				continue
 			}
 
-			// 4. L1 + L2 + L3 规则引擎评估（多版本下强制按各自版本 Profile 重新打分）
-			// 若上游 SearchStream 已按衍生变体在 L1 拦截而订阅配置允许该变体（或剧名自含变体词修正为正片），强制重评
+			// 4. L1 + L2 + L3 规则引擎评估（单一真相来源）：
+			// 主动搜索、多版本、存在 CustomWords 重解析或变体修正时，一律丢弃任何上游 cand.Decision，
+			// 基于最终 parsed 按准确的 subscribe/best_version 场景统一调用 evaluateSubFilter。
+			useBestScene := shouldUseBestVersionScene(sub, vp.VersionID, vp.BestVersion, vp.HoldForBest)
 			var dec *domain.FilterDecision
-			if !vp.MultiVersion {
+			if providedCandidates != nil && !vp.MultiVersion {
 				needReevalForVariant := cand.Decision != nil && !cand.Decision.Passed &&
 					parsed != nil && (parsed.ContentVariant != domain.VariantMain ||
 					(cand.Parsed != nil && cand.Parsed.ContentVariant != domain.VariantMain))
-				if !needReevalForVariant {
+				needReevalForCustomWords := hasSubCustomWords && c.deps.Recognizer != nil
+				if !needReevalForVariant && !needReevalForCustomWords {
 					dec = cand.Decision
 				}
 			}
@@ -3637,7 +3684,7 @@ versionLoop:
 					cp.ContentVariant = domain.VariantMain
 					evalParsed = &cp
 				}
-				dec, _ = c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, vp.BestVersion, evalParsed, &cand.Torrent)
+				dec, _ = c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed, &cand.Torrent)
 			}
 			if dec != nil {
 				rec.TierName = dec.TierName
@@ -3693,6 +3740,28 @@ versionLoop:
 								recordCandOutcome(pc.idx, rec.Outcome)
 								round.Candidates = append(round.Candidates, rec)
 								continue
+							}
+							if c.deps.Filter != nil {
+								evalParsed2 := parsed
+								if parsed != nil && parsed.ContentVariant != domain.VariantMain {
+									cp := *parsed
+									cp.ContentVariant = domain.VariantMain
+									evalParsed2 = &cp
+								}
+								if dec2, _ := c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, useBestScene, evalParsed2, &cand.Torrent); dec2 != nil {
+									dec = dec2
+									rec.TierName = dec.TierName
+									rec.L3Score = dec.L3Score
+									rec.EncodedPriority = dec.EncodedPriority
+									rec.Traces = dec.Traces
+									if !dec.Passed {
+										rec.Outcome = "rejected_l1"
+										rec.Reason = firstNonEmptyStr(dec.RejectReason, "未通过 L1/L2 过滤门槛")
+										recordCandOutcome(pc.idx, rec.Outcome)
+										round.Candidates = append(round.Candidates, rec)
+										continue
+									}
+								}
 							}
 						}
 					}

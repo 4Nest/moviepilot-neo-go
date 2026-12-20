@@ -137,7 +137,8 @@ type TransferTask struct {
 	ReplaceLogIDs            []int64                  `json:"replace_log_ids,omitempty"`    // 重新整理完成后需额外清理的旧历史 ID
 	ReplaceCloudFileID       string                   `json:"-"`                            // 覆盖洗版前云端旧文件 ID，新版本成功落盘后删除以防同名双份残留
 	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理/洗版前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
-	ReplaceReason            string                   `json:"-"`                            // 替旧原因："upgrade"（洗版自动替旧）| "reorganize"（默认，手动重新整理）
+	ReplaceReason            string                   `json:"-"`                            // 替旧原因："upgrade"（洗版自动替旧）| "latest"（overwrite_mode=latest 同集替旧）| "reorganize"（默认，手动重新整理）
+	SkipLatestSiblingCleanup bool                     `json:"-"`                            // 多版本共存等场景禁止 overwrite_mode=latest 扫描删除同目录其他版本文件
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
 	DeleteSource             bool                     `json:"delete_source,omitempty"`      // 跨存储移动模式：云盘上传成功后安全删除本地源文件及伴生文件
 	SourceRoot               string                   `json:"source_root,omitempty"`        // 可选：来源下载根目录（仅用于移动模式安全清理空子目录时的边界保护）
@@ -1135,6 +1136,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				if !isBlurayDir && stat.RemoteFileID != "" {
 					task.ReplaceCloudFileID = stat.RemoteFileID
 				}
+				if ovMode == "latest" || ovMode == "always" {
+					task.ForceStrmOverwrite = true
+				}
 			}
 		}
 		// 若重新整理的新旧云存储与云路径均一致，补全 ReplaceCloudFileID 并强制覆写 .strm
@@ -1569,6 +1573,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		outcome.StrmPath = strmPath
 		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
+		c.cleanupLatestModeOldVersions(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath, false)
 		if len(compFailures) > 0 {
 			outcome.Status = false
 			outcome.Error = compErrMsg
@@ -1706,6 +1711,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		outcome.TransferID = tid
 		c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, destPath, "", "", "")
+		c.cleanupLatestModeOldVersions(ctx, task, proj, storageSlug, destPath, "", "", "", isBlurayDir)
 		if len(compFailures) > 0 {
 			outcome.Status = false
 			outcome.Error = compErrMsg
@@ -2318,6 +2324,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	outcome.StrmPath = strmPath
 	outcome.Status = true
 	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
+	c.cleanupLatestModeOldVersions(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath, false)
 	c.cleanupMovedLocalSource(ctx, task, proj, strmPath)
 	c.runTransferScrape(ctx, task, outcome)
 
@@ -3104,12 +3111,15 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 	if task.Media != nil {
 		mtype = task.Media.Type
 	}
-	isUpgrade := strings.EqualFold(strings.TrimSpace(task.ReplaceReason), "upgrade")
 	reasonTag := "reorganize"
 	actionPrefix := "重新整理"
-	if isUpgrade {
+	switch strings.ToLower(strings.TrimSpace(task.ReplaceReason)) {
+	case "upgrade":
 		reasonTag = "upgrade"
 		actionPrefix = "洗版替旧"
+	case "latest":
+		reasonTag = "latest"
+		actionPrefix = "最新覆盖"
 	}
 
 	// 汇总本次新目标已同步的伴生字幕路径，清理旧伴生字幕时绝对保护新版字幕
@@ -3374,6 +3384,286 @@ func cleanupOldMediaSidecars(oldTargetPath, newTargetPath, srcPath string, prote
 		}
 	}
 	return removedSubs, removedAssets
+}
+
+var (
+	reLatestStrictSingleTV   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:$|[^A-Za-z0-9])`)
+	reLatestMultiTVRange     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S\d{1,2}E\d{1,4}\s*(?:[-~]E?\d{1,4}|E\d{1,4})(?:$|[^A-Za-z0-9])`)
+	reLatestPartToken        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(CD|Part|Disc|Disk)[\s._-]*(\d{1,2})(?:$|[^A-Za-z0-9])`)
+	reLatestYearParen        = regexp.MustCompile(`\((\d{4})\)`)
+	reLatestDirMovieAnchor   = regexp.MustCompile(`(?i)(?:\((?:19|20)\d{2}\)|[\{\[]tmdb[-=]?\d+[\}\]])`)
+	reLatestMovieTechCutoff  = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(2160p|1080p|1080i|720p|480p|4k|uhd|web[\s._-]?dl|webrip|bluray|blu[\s._-]?ray|bdrip|remux|hdtv|dvdrip|x264|x265|h\.?264|h\.?265|hevc|avc|hdr\d*|dv|dovi|dolby|atmos|dts|truehd|flac|aac)(?:$|[\s._\-\)\]])`)
+)
+
+// cleanupLatestModeOldVersions 实现 overwrite_mode="latest" 的落盘后旧版本扫描清理：
+// 在新文件已安全落盘后，按「同季同集/同电影 + 同分卷 + 同内容变体」严格隔离规则扫描目标目录，
+// 复用 cleanupReplacedOldTargets 与 cleanupOldMediaSidecars 安全删除旧版视频/STRM/云端文件及严格同主干伴生（字幕/.nfo/-thumb.*）。
+func (c *TransferChain) cleanupLatestModeOldVersions(
+	ctx context.Context,
+	task TransferTask,
+	proj domain.PathProjector,
+	storageSlug, newDestPath, newCloudPath, newRemoteFileID, newStrmPath string,
+	isBlurayDir bool,
+) {
+	if isBlurayDir || task.SkipLatestSiblingCleanup || !strings.EqualFold(strings.TrimSpace(task.OverwriteMode), "latest") {
+		return
+	}
+
+	isCloudDest := isCloudStorageName(task.DestStorage) || strings.TrimSpace(newCloudPath) != ""
+	targetLocalFile := ""
+	var protectedRoots []string
+	if isCloudDest {
+		targetLocalFile = strings.TrimSpace(newStrmPath)
+		protectedRoots = append(protectedRoots, proj.StrmRoot)
+	} else {
+		targetLocalFile = strings.TrimSpace(newDestPath)
+		protectedRoots = append(protectedRoots, proj.LocalRoot, task.DestRoot)
+	}
+	if targetLocalFile == "" || !filepath.IsAbs(targetLocalFile) {
+		return
+	}
+	cleanTarget := filepath.Clean(targetLocalFile)
+	targetDir := filepath.Dir(cleanTarget)
+	if targetDir == "" || targetDir == "/" || targetDir == "." {
+		return
+	}
+	for _, r := range protectedRoots {
+		cr := filepath.Clean(strings.TrimSpace(r))
+		if cr != "" && cr != "." && sameLocalPathString(targetDir, cr) {
+			return
+		}
+	}
+
+	targetBase := filepath.Base(cleanTarget)
+	mtype := domain.MediaTypeUnknown
+	if task.Media != nil && task.Media.Type != "" && task.Media.Type != domain.MediaTypeUnknown {
+		mtype = task.Media.Type
+	} else if task.Parsed != nil && task.Parsed.Type != "" && task.Parsed.Type != domain.MediaTypeUnknown {
+		mtype = task.Parsed.Type
+	}
+
+	targetSeason, targetEp, hasTargetTV := resolveLatestTargetTVIdentity(task, targetBase)
+	if mtype == domain.MediaTypeUnknown && hasTargetTV {
+		mtype = domain.MediaTypeTV
+	}
+	if mtype != domain.MediaTypeTV && mtype != domain.MediaTypeMovie {
+		return
+	}
+	if mtype == domain.MediaTypeTV && !hasTargetTV {
+		return
+	}
+
+	variantMatcher := metainfo.GetContentVariantMatcher(nil)
+	targetVariant := ""
+	if task.Parsed != nil {
+		targetVariant = normalizeLatestVariant(task.Parsed.ContentVariant)
+	}
+	if targetVariant == "" {
+		targetVariant = normalizeLatestVariant(variantMatcher.Match(targetBase))
+	}
+
+	targetPart := ""
+	if task.Parsed != nil && strings.TrimSpace(task.Parsed.Part) != "" {
+		targetPart = normalizeLatestPartToken(task.Parsed.Part)
+	}
+	if targetPart == "" {
+		targetPart = extractLatestPartToken(targetBase)
+	}
+
+	var (
+		targetMovieCore   string
+		targetMovieYear   string
+		dirIsMovieScoped  bool
+	)
+	if mtype == domain.MediaTypeMovie {
+		targetMovieCore = extractMovieCanonicalStem(targetBase)
+		targetMovieYear = extractLatestYearToken(targetBase)
+		dirIsMovieScoped = reLatestDirMovieAnchor.MatchString(filepath.Base(targetDir))
+		if targetMovieCore == "" && !dirIsMovieScoped {
+			return
+		}
+	}
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+
+	var snapshots []ReplacedTargetSnapshot
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if isCloudDest {
+			if ext != ".strm" {
+				continue
+			}
+		} else {
+			if !isAnyVideoExt(ext) {
+				continue
+			}
+		}
+
+		candPath := filepath.Join(targetDir, name)
+		if sameLocalPathString(candPath, cleanTarget) || sameLocalPathString(candPath, task.SrcPath) {
+			continue
+		}
+
+		candVariant := normalizeLatestVariant(variantMatcher.Match(name))
+		if !strings.EqualFold(candVariant, targetVariant) {
+			continue
+		}
+
+		candPart := extractLatestPartToken(name)
+		if !strings.EqualFold(candPart, targetPart) {
+			continue
+		}
+
+		if mtype == domain.MediaTypeTV {
+			cSeason, cEp, okTV := parseStrictSingleTVFromName(name)
+			if !okTV || cSeason != targetSeason || cEp != targetEp {
+				continue
+			}
+		} else {
+			if _, _, looksTV := parseStrictSingleTVFromName(name); looksTV || reLatestMultiTVRange.MatchString(name) {
+				continue
+			}
+			candCore := extractMovieCanonicalStem(name)
+			candYear := extractLatestYearToken(name)
+			if targetMovieYear != "" && candYear != "" && targetMovieYear != candYear {
+				continue
+			}
+			sameCore := targetMovieCore != "" && candCore != "" && targetMovieCore == candCore
+			if !sameCore && !dirIsMovieScoped {
+				continue
+			}
+		}
+
+		if isCloudDest {
+			snap := ReplacedTargetSnapshot{
+				StrmPath: candPath,
+			}
+			if c.deps.StrmStore != nil {
+				if rec, serr := c.deps.StrmStore.GetStrmByPath(ctx, candPath); serr == nil && rec != nil {
+					snap.Dest = rec.CloudPath
+					snap.CloudPath = rec.CloudPath
+					snap.RemoteFileID = rec.RemoteFileID
+					snap.DestStorage = rec.StorageSlug
+				}
+			}
+			snapshots = append(snapshots, snap)
+		} else {
+			snapshots = append(snapshots, ReplacedTargetSnapshot{
+				Dest:        candPath,
+				DestStorage: "local",
+			})
+		}
+	}
+
+	if len(snapshots) == 0 {
+		return
+	}
+	latestTask := task
+	latestTask.ReplaceOldTargets = snapshots
+	latestTask.ReplaceReason = "latest"
+	c.cleanupReplacedOldTargets(ctx, latestTask, proj, storageSlug, newDestPath, newCloudPath, newRemoteFileID, newStrmPath)
+}
+
+func resolveLatestTargetTVIdentity(task TransferTask, targetBase string) (season int, ep int, ok bool) {
+	if len(task.Episodes) > 1 {
+		return 0, 0, false
+	}
+	if len(task.Episodes) == 1 && task.Episodes[0] > 0 {
+		if task.HasSeason || task.Season > 0 {
+			return task.Season, task.Episodes[0], true
+		}
+		if task.Parsed != nil && task.Parsed.BeginSeason != nil {
+			return *task.Parsed.BeginSeason, task.Episodes[0], true
+		}
+	}
+	if task.Parsed != nil && task.Parsed.BeginSeason != nil && task.Parsed.BeginEpisode != nil && *task.Parsed.BeginEpisode > 0 {
+		if task.Parsed.EndEpisode != nil && *task.Parsed.EndEpisode != *task.Parsed.BeginEpisode {
+			return 0, 0, false
+		}
+		if len(task.Parsed.EpisodeList) > 1 {
+			return 0, 0, false
+		}
+		return *task.Parsed.BeginSeason, *task.Parsed.BeginEpisode, true
+	}
+	return parseStrictSingleTVFromName(targetBase)
+}
+
+func parseStrictSingleTVFromName(name string) (season int, ep int, ok bool) {
+	if reLatestMultiTVRange.MatchString(name) {
+		return 0, 0, false
+	}
+	matches := reLatestStrictSingleTV.FindAllStringSubmatch(name, -1)
+	if len(matches) != 1 || len(matches[0]) < 3 {
+		return 0, 0, false
+	}
+	s, err1 := strconv.Atoi(matches[0][1])
+	e, err2 := strconv.Atoi(matches[0][2])
+	if err1 != nil || err2 != nil || s < 0 || e <= 0 {
+		return 0, 0, false
+	}
+	return s, e, true
+}
+
+func normalizeLatestVariant(v domain.ContentVariant) string {
+	s := strings.TrimSpace(string(v))
+	if s == "" || strings.EqualFold(s, string(domain.VariantMain)) || strings.EqualFold(s, "Main") {
+		return ""
+	}
+	return s
+}
+
+func normalizeLatestPartToken(raw string) string {
+	if m := reLatestPartToken.FindStringSubmatch(raw); len(m) >= 3 {
+		num, err := strconv.Atoi(m[2])
+		if err == nil && num > 0 {
+			return strings.ToLower(m[1]) + strconv.Itoa(num)
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func extractLatestPartToken(name string) string {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if m := reLatestPartToken.FindStringSubmatch(stem); len(m) >= 3 {
+		num, err := strconv.Atoi(m[2])
+		if err == nil && num > 0 {
+			return strings.ToLower(m[1]) + strconv.Itoa(num)
+		}
+	}
+	return ""
+}
+
+func extractLatestYearToken(name string) string {
+	if m := reLatestYearParen.FindStringSubmatch(name); len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func extractMovieCanonicalStem(name string) string {
+	stem := strings.TrimSpace(strings.TrimSuffix(name, filepath.Ext(name)))
+	if stem == "" {
+		return ""
+	}
+	if idx := strings.Index(stem, " - "); idx > 0 {
+		stem = strings.TrimSpace(stem[:idx])
+	}
+	if loc := reLatestMovieTechCutoff.FindStringIndex(stem); loc != nil && loc[0] > 0 {
+		stem = strings.TrimSpace(stem[:loc[0]])
+	}
+	replacer := strings.NewReplacer(".", " ", "_", " ", "-", " ")
+	fields := strings.Fields(strings.ToLower(replacer.Replace(stem)))
+	return strings.Join(fields, " ")
 }
 
 func isSafeDeletableLocalSource(cleanPath string, proj domain.PathProjector) bool {
@@ -3754,20 +4044,9 @@ func shouldSkipCloudUploadByOverwriteMode(srcPath string, isBlurayDir bool, stat
 		}
 		return true, fmt.Sprintf("overwrite_mode=size(src=%d <= dst=%d)", srcSize, stat.Size)
 	case "latest":
-		var srcMod time.Time
-		if isBlurayDir {
-			srcMod = latestModTimeInDir(srcPath)
-		} else {
-			fi, err := os.Stat(strings.TrimSpace(srcPath))
-			if err != nil {
-				return true, "overwrite_mode=latest(源文件状态不可读)"
-			}
-			srcMod = fi.ModTime()
-		}
-		if srcMod.Unix() > stat.ModifyTime {
-			return false, ""
-		}
-		return true, "overwrite_mode=latest(源文件未更新于云端文件)"
+		// latest 语义：不以源文件 ModTime 阻断覆盖（允许旧时间戳压制的新片源覆盖）；
+		// 新文件成功落盘后由 cleanupLatestModeOldVersions 按同季同集同变体安全清理旧版文件与伴生。
+		return false, ""
 	default:
 		return false, ""
 	}
@@ -3777,7 +4056,7 @@ func shouldSkipCloudUploadByOverwriteMode(srcPath string, isBlurayDir bool, stat
 // 同时支持普通单文件与 BDMV 原盘目录的目录级覆盖校验。
 func shouldSkipByOverwriteMode(srcPath, destPath, overwriteMode string) (bool, string) {
 	mode := strings.ToLower(strings.TrimSpace(overwriteMode))
-	if mode == "" || mode == "always" {
+	if mode == "" || mode == "always" || mode == "latest" {
 		return false, ""
 	}
 	dstInfo, err := os.Stat(strings.TrimSpace(destPath))
@@ -3798,13 +4077,6 @@ func shouldSkipByOverwriteMode(srcPath, destPath, overwriteMode string) (bool, s
 				return false, ""
 			}
 			return true, fmt.Sprintf("overwrite_mode=size(src=%d <= dst=%d)", srcSize, dstSize)
-		case "latest":
-			srcMod := latestModTimeInDir(srcPath)
-			dstMod := latestModTimeInDir(destPath)
-			if srcMod.After(dstMod) {
-				return false, ""
-			}
-			return true, "overwrite_mode=latest(源目录未更新于目标目录)"
 		default:
 			return false, ""
 		}
@@ -3821,15 +4093,6 @@ func shouldSkipByOverwriteMode(srcPath, destPath, overwriteMode string) (bool, s
 			return false, ""
 		}
 		return true, fmt.Sprintf("overwrite_mode=size(src=%d <= dst=%d)", srcInfo.Size(), dstInfo.Size())
-	case "latest":
-		srcInfo, serr := os.Stat(strings.TrimSpace(srcPath))
-		if serr != nil {
-			return true, "overwrite_mode=latest(源文件状态不可读)"
-		}
-		if srcInfo.ModTime().After(dstInfo.ModTime()) {
-			return false, ""
-		}
-		return true, "overwrite_mode=latest(源文件未更新于目标文件)"
 	default:
 		return false, ""
 	}
@@ -3846,23 +4109,6 @@ func isLocalDirEmpty(dirPath string) bool {
 		}
 	}
 	return true
-}
-
-func latestModTimeInDir(root string) time.Time {
-	var latest time.Time
-	if st, err := os.Stat(root); err == nil {
-		latest = st.ModTime()
-	}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || IsBlurayJunkFileName(d.Name()) {
-			return nil
-		}
-		if info, ierr := os.Stat(p); ierr == nil && !info.IsDir() && info.ModTime().After(latest) {
-			latest = info.ModTime()
-		}
-		return nil
-	})
-	return latest
 }
 
 func sameLocalPath(a, b string) bool {
