@@ -106,7 +106,7 @@ func (d *DB) GetStrmByPath(ctx context.Context, strmPath string) (*domain.StrmRe
 	return r, err
 }
 
-// ListStrmByPathPrefix 查询路径本身或该目录下所有 STRM 记录（支持 Emby 整剧/整季/电影目录同步删除）。
+// ListStrmByPathPrefix 查询路径本身或该目录下全部 STRM 记录（支持 Emby 整剧/整季/电影目录同步删除，解除 500 条截断）。
 // SQLite 默认 BINARY 排序规则下使用严格前缀范围 (>= p+"/" AND < p+"0") 命中 strm_path 唯一索引；
 // PostgreSQL 兼容任意 locale 排序规则，使用严格转义的 LIKE ESCAPE '\' 避免非 C 排序规则下 '0' 排在字母/中文之前导致返回 0 行。
 func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]domain.StrmRecord, error) {
@@ -120,13 +120,13 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 	)
 	if d.Dialect == DialectSQLite {
 		rows, err = d.Query(ctx,
-			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?) ORDER BY id ASC LIMIT 500`,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?) ORDER BY id ASC`,
 			p, p+"/", p+"0",
 		)
 	} else {
 		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
 		rows, err = d.Query(ctx,
-			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR strm_path LIKE ? ESCAPE '\' ORDER BY id ASC LIMIT 500`,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR strm_path LIKE ? ESCAPE '\' ORDER BY id ASC`,
 			p, escaped+"/%",
 		)
 	}
@@ -177,13 +177,42 @@ func (d *DB) GetStrmByPickCode(ctx context.Context, storageSlug, pickCode string
 	return r, err
 }
 
-// GetStrmByRemoteFileID 按 (storage_slug, remote_file_id) 查询 STRM 记录（供移动云盘等非 pick_code 网盘反查）。
+// GetStrmByRemoteFileID 按 (storage_slug, remote_file_id) 查询最新一条 STRM 记录（供移动云盘等非 pick_code 网盘反查）。
 func (d *DB) GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error) {
 	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY id DESC LIMIT 1`, storageSlug, remoteFileID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return r, err
+}
+
+// ListStrmsByRemoteFileID 查询同一 (storage_slug, remote_file_id) 关联的全部 STRM 记录（按 updated_at DESC, id DESC 排序），
+// 用于同步删除共享引用护栏、写入收敛与 LifeEvent 迁移兜底。
+func (d *DB) ListStrmsByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) ([]domain.StrmRecord, error) {
+	slug := strings.TrimSpace(storageSlug)
+	fid := strings.TrimSpace(remoteFileID)
+	if slug == "" || fid == "" {
+		return nil, nil
+	}
+	rows, err := d.Query(ctx,
+		`SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY updated_at DESC, id DESC`,
+		slug, fid,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.StrmRecord, 0, 2)
+	for rows.Next() {
+		r, serr := scanStrmRecord(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out, rows.Err()
 }
 
 // GetStrmByTransferID 按 transfer_id 查询关联的 STRM 记录。
@@ -241,7 +270,17 @@ const upsertStrmRecordSQL = `
 	   OR strm_record.mediainfo_status IS DISTINCT FROM excluded.mediainfo_status
 `
 
+const deleteStaleSameRemoteFileSQL = `
+	DELETE FROM strm_record
+	WHERE storage_slug = ?
+	  AND remote_file_id = ?
+	  AND strm_path <> ?
+	  AND (share_code IS NULL OR share_code = '')
+`
+
 // UpsertStrmRecord 写入或更新 strm_record（强断言 cloud_path 严禁写入 HTTP/HTTPS URL）。
+// 当写入非分享且含 remote_file_id 的记录时，在同一事务内先淘汰同 (storage_slug, remote_file_id) 的旧不同路径行，
+// 保障 SQLite 与 PostgreSQL 17 均安全满足 ux_strm_record_storage_remote_file 部分唯一索引且不触发 23505 冲突。
 func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error {
 	if rec == nil {
 		return errors.New("strm_record 不能为空")
@@ -263,14 +302,31 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 		tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
 	}
 
-	_, err := d.Exec(ctx, upsertStrmRecordSQL,
-		rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
-		rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-		rec.Source, tid, rec.CloudUploaded,
-		rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
-		now,
-	)
-	return err
+	needConverge := strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == ""
+	if !needConverge {
+		_, err := d.Exec(ctx, upsertStrmRecordSQL,
+			rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
+			rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
+			rec.Source, tid, rec.CloudUploaded,
+			rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+			now,
+		)
+		return err
+	}
+
+	return d.WithTx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, deleteStaleSameRemoteFileSQL, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, upsertStrmRecordSQL,
+			rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
+			rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
+			rec.Source, tid, rec.CloudUploaded,
+			rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+			now,
+		)
+		return err
+	})
 }
 
 // UpsertStrmRecordsBatch 分批（每批最多 500 行单事务）批量写入 strm_record，用于全量 STRM 扫描避免数万次单行事务。
@@ -287,6 +343,11 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 		}
 		batch := recs[start:end]
 		if err := d.WithTx(ctx, func(tx *Tx) error {
+			dedupeStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(deleteStaleSameRemoteFileSQL))
+			if err != nil {
+				return err
+			}
+			defer dedupeStmt.Close()
 			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(upsertStrmRecordSQL))
 			if err != nil {
 				return err
@@ -309,6 +370,11 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 				var tid sql.NullInt64
 				if rec.TransferID != nil {
 					tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
+				}
+				if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
+					if _, err := dedupeStmt.ExecContext(ctx, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+						return err
+					}
 				}
 				if _, err := stmt.ExecContext(ctx,
 					rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
@@ -779,12 +845,20 @@ func (d *DB) LookupStrmAuditBatch(ctx context.Context, strmPaths []string) (map[
 	return out, nil
 }
 
-// LookupCloudFileCacheBatch 按存储标识与当前批次涉及的 remote_file_id / cloud_path 分批查询最小字段 (key -> pick_code)，
-// 避免全量加载十万级 cloud_file_cache 建大 map。
-func (d *DB) LookupCloudFileCacheBatch(ctx context.Context, storageSlug string, remoteFileIDs, cloudPaths []string) (byID map[string]string, byPath map[string]string, err error) {
+// CloudFileCacheAuditNode 是 STRM 审计按批次查询 cloud_file_cache 返回的最小节点投影，
+// 同时携带 remote_file_id、pick_code 与 cloud_path，供核验共享 remote_file_id 是否已迁至新路径。
+type CloudFileCacheAuditNode struct {
+	RemoteFileID string
+	PickCode     string
+	CloudPath    string
+}
+
+// LookupCloudFileCacheBatch 按存储标识与当前批次涉及的 remote_file_id / cloud_path 分批查询最小字段，
+// 避免全量加载十万级 cloud_file_cache 建大 map，同时补查 cloud_path 以识别路径漂移死链。
+func (d *DB) LookupCloudFileCacheBatch(ctx context.Context, storageSlug string, remoteFileIDs, cloudPaths []string) (byID map[string]CloudFileCacheAuditNode, byPath map[string]CloudFileCacheAuditNode, err error) {
 	slug := strings.TrimSpace(storageSlug)
 	if slug == "" || (len(remoteFileIDs) == 0 && len(cloudPaths) == 0) {
-		return map[string]string{}, map[string]string{}, nil
+		return map[string]CloudFileCacheAuditNode{}, map[string]CloudFileCacheAuditNode{}, nil
 	}
 	byID, err = d.lookupCloudFileCacheColBatch(ctx, slug, "remote_file_id", remoteFileIDs)
 	if err != nil {
@@ -797,8 +871,8 @@ func (d *DB) LookupCloudFileCacheBatch(ctx context.Context, storageSlug string, 
 	return byID, byPath, nil
 }
 
-func (d *DB) lookupCloudFileCacheColBatch(ctx context.Context, slug, keyCol string, values []string) (map[string]string, error) {
-	out := make(map[string]string)
+func (d *DB) lookupCloudFileCacheColBatch(ctx context.Context, slug, keyCol string, values []string) (map[string]CloudFileCacheAuditNode, error) {
+	out := make(map[string]CloudFileCacheAuditNode)
 	if len(values) == 0 {
 		return out, nil
 	}
@@ -828,20 +902,24 @@ func (d *DB) lookupCloudFileCacheColBatch(ctx context.Context, slug, keyCol stri
 			placeholders[i] = "?"
 			args = append(args, v)
 		}
-		q := `SELECT ` + keyCol + `, pick_code FROM cloud_file_cache WHERE storage_slug = ? AND is_dir = ? AND ` + keyCol + ` IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT ` + keyCol + `, remote_file_id, pick_code, cloud_path FROM cloud_file_cache WHERE storage_slug = ? AND is_dir = ? AND ` + keyCol + ` IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key string
-			var pc sql.NullString
-			if serr := rows.Scan(&key, &pc); serr != nil {
+			var fid, pc, cp sql.NullString
+			if serr := rows.Scan(&key, &fid, &pc, &cp); serr != nil {
 				rows.Close()
 				return nil, serr
 			}
 			if key != "" {
-				out[key] = pc.String
+				out[key] = CloudFileCacheAuditNode{
+					RemoteFileID: fid.String,
+					PickCode:     pc.String,
+					CloudPath:    cp.String,
+				}
 			}
 		}
 		if rerr := rows.Err(); rerr != nil {

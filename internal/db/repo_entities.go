@@ -2556,6 +2556,25 @@ func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID
 	return err
 }
 
+// DeleteCloudFileCacheIfPathMatches 仅当 cloud_file_cache 中该 (storage_slug, remote_file_id) 当前记录的 cloud_path
+// 与 expectedCloudPath 规范化一致时才删除缓存，防止清理旧路径时误删已迁至新路径的活文件缓存节点。
+func (d *DB) DeleteCloudFileCacheIfPathMatches(ctx context.Context, storageSlug, remoteFileID, expectedCloudPath string) error {
+	slug := strings.TrimSpace(storageSlug)
+	fid := strings.TrimSpace(remoteFileID)
+	want := normalizeMigrateCloudPath(expectedCloudPath)
+	if slug == "" || fid == "" || want == "" {
+		return nil
+	}
+	cached, err := d.GetCloudFileCacheByID(ctx, slug, fid)
+	if err != nil || cached == nil {
+		return err
+	}
+	if normalizeMigrateCloudPath(cached.CloudPath) != want {
+		return nil
+	}
+	return d.DeleteCloudFileCache(ctx, slug, fid)
+}
+
 func normalizeCloudCacheDirPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -2976,13 +2995,17 @@ func (d *DB) CreateEmbyDeleteConfirm(ctx context.Context, rec *EmbyDeleteConfirm
 	return rec.ID, nil
 }
 
-const embyDeleteConfirmCols = `id, server_name, item_id, item_name, item_path, cloud_path, strm_path, event_raw, status, tg_msg_id, created_at`
+// EmbyDeletePersistFailedPrefix 标记“删片已成功但终态 executed 落库失败”的持久化保护前缀（BUG-242），
+// 防止服务重启或超期自愈将其无差别复位为 pending 导致二次误删。
+const EmbyDeletePersistFailedPrefix = "[persist_failed]"
+
+const embyDeleteConfirmCols = `id, server_name, item_id, item_name, item_path, cloud_path, strm_path, event_raw, status, tg_msg_id, executing_at, last_error, created_at`
 
 func scanEmbyDeleteConfirm(row interface{ Scan(...any) error }) (*EmbyDeleteConfirmRecord, error) {
 	var r EmbyDeleteConfirmRecord
-	var serverName, itemID, itemName, itemPath, cloudPath, strmPath, eventRaw, status, tgMsgID sql.NullString
-	var createdAt sql.NullTime
-	if err := row.Scan(&r.ID, &serverName, &itemID, &itemName, &itemPath, &cloudPath, &strmPath, &eventRaw, &status, &tgMsgID, &createdAt); err != nil {
+	var serverName, itemID, itemName, itemPath, cloudPath, strmPath, eventRaw, status, tgMsgID, lastErr sql.NullString
+	var executingAt, createdAt sql.NullTime
+	if err := row.Scan(&r.ID, &serverName, &itemID, &itemName, &itemPath, &cloudPath, &strmPath, &eventRaw, &status, &tgMsgID, &executingAt, &lastErr, &createdAt); err != nil {
 		return nil, err
 	}
 	r.ServerName = serverName.String
@@ -2994,6 +3017,11 @@ func scanEmbyDeleteConfirm(row interface{ Scan(...any) error }) (*EmbyDeleteConf
 	r.EventRaw = eventRaw.String
 	r.Status = status.String
 	r.TGMsgID = tgMsgID.String
+	if executingAt.Valid {
+		t := executingAt.Time
+		r.ExecutingAt = &t
+	}
+	r.LastError = lastErr.String
 	if createdAt.Valid {
 		r.CreatedAt = createdAt.Time
 	}
@@ -3038,14 +3066,26 @@ func (d *DB) ListEmbyDeleteConfirms(ctx context.Context, status string) ([]EmbyD
 var ErrEmbyDeleteConfirmNotPending = errors.New("emby delete confirm record is not pending")
 
 // ClaimEmbyDeleteConfirm 在单条 SQL 内原子将指定删片确认单由 fromStatus 迁移为 toStatus，并严格检查 RowsAffected == 1。
+// 当进入 executing 时同步记录 executing_at 并清空旧 last_error。
 func (d *DB) ClaimEmbyDeleteConfirm(ctx context.Context, id int64, fromStatus, toStatus string) (bool, error) {
 	if id <= 0 || strings.TrimSpace(fromStatus) == "" || strings.TrimSpace(toStatus) == "" {
 		return false, nil
 	}
-	res, err := d.Exec(ctx,
-		`UPDATE emby_delete_confirm SET status = ? WHERE id = ? AND status = ?`,
-		toStatus, id, fromStatus,
+	var (
+		res sql.Result
+		err error
 	)
+	if toStatus == "executing" {
+		res, err = d.Exec(ctx,
+			`UPDATE emby_delete_confirm SET status = ?, executing_at = ?, last_error = '' WHERE id = ? AND status = ?`,
+			toStatus, time.Now().UTC(), id, fromStatus,
+		)
+	} else {
+		res, err = d.Exec(ctx,
+			`UPDATE emby_delete_confirm SET status = ? WHERE id = ? AND status = ?`,
+			toStatus, id, fromStatus,
+		)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -3058,15 +3098,16 @@ func (d *DB) ClaimEmbyDeleteConfirm(ctx context.Context, id int64, fromStatus, t
 
 func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status, tgMsgID string) error {
 	// 状态进入 executing/rejected 时强制要求原状态为 pending，阻断并发重复审批
-	if status == "executing" || status == "rejected" {
+	if status == "executing" {
 		var (
 			res sql.Result
 			err error
 		)
+		now := time.Now().UTC()
 		if tgMsgID != "" {
-			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ? WHERE id = ? AND status = 'pending'`, status, tgMsgID, id)
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ?, executing_at = ?, last_error = '' WHERE id = ? AND status = 'pending'`, status, tgMsgID, now, id)
 		} else {
-			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ? WHERE id = ? AND status = 'pending'`, status, id)
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, executing_at = ?, last_error = '' WHERE id = ? AND status = 'pending'`, status, now, id)
 		}
 		if err != nil {
 			return err
@@ -3076,6 +3117,32 @@ func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status
 		}
 		return nil
 	}
+	if status == "rejected" {
+		var (
+			res sql.Result
+			err error
+		)
+		if tgMsgID != "" {
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ?, last_error = '' WHERE id = ? AND status = 'pending'`, status, tgMsgID, id)
+		} else {
+			res, err = d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, last_error = '' WHERE id = ? AND status = 'pending'`, status, id)
+		}
+		if err != nil {
+			return err
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil && n != 1 {
+			return ErrEmbyDeleteConfirmNotPending
+		}
+		return nil
+	}
+	if status == "executed" {
+		if tgMsgID != "" {
+			_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ?, last_error = '' WHERE id = ?`, status, tgMsgID, id)
+			return err
+		}
+		_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, last_error = '' WHERE id = ?`, status, id)
+		return err
+	}
 	if tgMsgID != "" {
 		_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ?, tg_msg_id = ? WHERE id = ?`, status, tgMsgID, id)
 		return err
@@ -3084,9 +3151,27 @@ func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status
 	return err
 }
 
-// ResetExecutingEmbyDeleteConfirms 将所有残留为 executing 的 Emby 删片确认记录重置为 pending（供服务启动自愈调用）。
+// UpdateEmbyDeleteConfirmLastError 持久化记录同步删除确认单的最近一次失败摘要（或 [persist_failed] 保护标记）。
+func (d *DB) UpdateEmbyDeleteConfirmLastError(ctx context.Context, id int64, lastError string) error {
+	if id <= 0 {
+		return nil
+	}
+	msg := strings.TrimSpace(lastError)
+	if len(msg) > 512 {
+		msg = msg[:512]
+	}
+	_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET last_error = ? WHERE id = ?`, msg, id)
+	return err
+}
+
+// ResetExecutingEmbyDeleteConfirms 将所有非 [persist_failed] 保护的残留 executing Emby 删片确认记录重置为 pending（供服务启动自愈调用）。
 func (d *DB) ResetExecutingEmbyDeleteConfirms(ctx context.Context) (int64, error) {
-	res, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET status = ? WHERE status = ?`, "pending", "executing")
+	res, err := d.Exec(ctx, `
+		UPDATE emby_delete_confirm
+		SET status = ?
+		WHERE status = ?
+		  AND (last_error IS NULL OR last_error NOT LIKE ?)
+	`, "pending", "executing", EmbyDeletePersistFailedPrefix+"%")
 	if err != nil {
 		return 0, err
 	}
@@ -3097,13 +3182,33 @@ func (d *DB) ResetExecutingEmbyDeleteConfirms(ctx context.Context) (int64, error
 	return n, nil
 }
 
-// ResetStaleExecutingEmbyDeleteConfirms 将超期且不在活跃集合中的 executing 僵尸记录安全重置为 pending（SQLite 与 PG17 强类型兼容）。
+// ResetStaleExecutingEmbyDeleteConfirms 全量扫描 executing 记录（解除 LIMIT 200 截断），
+// 优先按 executing_at（为空时回退 created_at）判定超期，并严格跳过活跃集合与 [persist_failed] 保护记录（SQLite 与 PG17 强类型兼容）。
 func (d *DB) ResetStaleExecutingEmbyDeleteConfirms(ctx context.Context, olderThan time.Time, excludeIDs []int64) (int64, error) {
-	rows, err := d.ListEmbyDeleteConfirms(ctx, "executing")
+	rows, err := d.Query(ctx,
+		`SELECT `+embyDeleteConfirmCols+` FROM emby_delete_confirm WHERE status = ? ORDER BY id ASC`,
+		"executing",
+	)
 	if err != nil {
 		return 0, err
 	}
-	if len(rows) == 0 {
+	var executingRows []EmbyDeleteConfirmRecord
+	for rows.Next() {
+		r, serr := scanEmbyDeleteConfirm(rows)
+		if serr != nil {
+			_ = rows.Close()
+			return 0, serr
+		}
+		if r != nil {
+			executingRows = append(executingRows, *r)
+		}
+	}
+	rerr := rows.Err()
+	_ = rows.Close()
+	if rerr != nil {
+		return 0, rerr
+	}
+	if len(executingRows) == 0 {
 		return 0, nil
 	}
 	exclude := make(map[int64]bool, len(excludeIDs))
@@ -3114,11 +3219,18 @@ func (d *DB) ResetStaleExecutingEmbyDeleteConfirms(ctx context.Context, olderTha
 	}
 	cutoff := olderThan.UTC()
 	var staleIDs []int64
-	for _, r := range rows {
+	for _, r := range executingRows {
 		if exclude[r.ID] {
 			continue
 		}
-		if !cutoff.IsZero() && !r.CreatedAt.IsZero() && !r.CreatedAt.UTC().Before(cutoff) {
+		if strings.HasPrefix(strings.TrimSpace(r.LastError), EmbyDeletePersistFailedPrefix) {
+			continue
+		}
+		refTime := r.CreatedAt
+		if r.ExecutingAt != nil && !r.ExecutingAt.IsZero() {
+			refTime = *r.ExecutingAt
+		}
+		if !cutoff.IsZero() && !refTime.IsZero() && !refTime.UTC().Before(cutoff) {
 			continue
 		}
 		staleIDs = append(staleIDs, r.ID)
@@ -3126,25 +3238,35 @@ func (d *DB) ResetStaleExecutingEmbyDeleteConfirms(ctx context.Context, olderTha
 	if len(staleIDs) == 0 {
 		return 0, nil
 	}
-	placeholders := make([]string, len(staleIDs))
-	args := make([]any, 0, len(staleIDs)+2)
-	args = append(args, "pending", "executing")
-	for i, id := range staleIDs {
-		placeholders[i] = "?"
-		args = append(args, id)
+	const chunkSize = 500
+	var totalAffected int64
+	for start := 0; start < len(staleIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(staleIDs) {
+			end = len(staleIDs)
+		}
+		chunk := staleIDs[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+3)
+		args = append(args, "pending", "executing", EmbyDeletePersistFailedPrefix+"%")
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		res, uerr := d.Exec(ctx,
+			`UPDATE emby_delete_confirm SET status = ? WHERE status = ? AND (last_error IS NULL OR last_error NOT LIKE ?) AND id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		)
+		if uerr != nil {
+			return totalAffected, uerr
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return totalAffected, aerr
+		}
+		totalAffected += n
 	}
-	res, err := d.Exec(ctx,
-		`UPDATE emby_delete_confirm SET status = ? WHERE status = ? AND id IN (`+strings.Join(placeholders, ",")+`)`,
-		args...,
-	)
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	return totalAffected, nil
 }
 
 // ==================== Subscribe 补充查询 ====================

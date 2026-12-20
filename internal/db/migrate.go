@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path"
 	"strings"
 )
 
@@ -610,6 +612,8 @@ func (d *DB) Migrate(ctx context.Context) error {
 			event_raw TEXT DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'pending',
 			tg_msg_id TEXT DEFAULT '',
+			executing_at TIMESTAMP,
+			last_error TEXT DEFAULT '',
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`, idPK),
 		`CREATE INDEX IF NOT EXISTS idx_emby_delete_confirm_status ON emby_delete_confirm (status)`,
@@ -747,6 +751,187 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	if err := d.healOrphanStrmTransferLinks(ctx); err != nil {
 		return fmt.Errorf("清理悬空 strm_record.transfer_id 失败: %w", err)
+	}
+
+	// Issue #182/#184 防线 5：幂等为 emby_delete_confirm 增量补列 executing_at 与 last_error（SQLite & PG17 双引擎兼容）
+	for _, ddl := range []string{
+		`ALTER TABLE emby_delete_confirm ADD COLUMN executing_at TIMESTAMP`,
+		`ALTER TABLE emby_delete_confirm ADD COLUMN last_error TEXT DEFAULT ''`,
+	} {
+		if _, err := d.Exec(ctx, ddl); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+				return fmt.Errorf("扩展 emby_delete_confirm 状态审计列失败: %w", err)
+			}
+		}
+	}
+
+	// Issue #182/#184 防线 4：幂等去重存量 strm_record 中同 (storage_slug, remote_file_id) 非分享重复行并建立部分唯一索引
+	if err := d.dedupeAndEnsureStrmRemoteFileUniqueIndex(ctx); err != nil {
+		return fmt.Errorf("收敛 strm_record(storage_slug, remote_file_id) 唯一约束失败: %w", err)
+	}
+	return nil
+}
+
+func normalizeMigrateCloudPath(p string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(p, `\`, "/"))
+	if trimmed == "" {
+		return ""
+	}
+	clean := path.Clean("/" + strings.TrimLeft(trimmed, "/"))
+	if clean == "." {
+		return ""
+	}
+	return clean
+}
+
+// dedupeAndEnsureStrmRemoteFileUniqueIndex 幂等收敛 strm_record 中共享同一 (storage_slug, remote_file_id)
+// 的非分享旧重复行（严格按 cloud_file_cache 权威路径 > 本地 .strm 存活 > updated_at 最新 > id 最大选定唯一保留行），
+// 随后建立部分唯一索引 ux_strm_record_storage_remote_file（排除 share_code 非空的分享直链条目）。
+func (d *DB) dedupeAndEnsureStrmRemoteFileUniqueIndex(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	type dupKey struct {
+		slug string
+		fid  string
+	}
+	type strmDupRow struct {
+		id        int64
+		strmPath  string
+		cloudPath string
+		updatedAt sql.NullTime
+	}
+
+	if err := d.WithTx(ctx, func(tx *Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT storage_slug, remote_file_id
+			FROM strm_record
+			WHERE remote_file_id IS NOT NULL
+			  AND remote_file_id <> ''
+			  AND (share_code IS NULL OR share_code = '')
+			GROUP BY storage_slug, remote_file_id
+			HAVING COUNT(*) > 1
+		`)
+		if err != nil {
+			return err
+		}
+		var keys []dupKey
+		for rows.Next() {
+			var k dupKey
+			if serr := rows.Scan(&k.slug, &k.fid); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			keys = append(keys, k)
+		}
+		rerr := rows.Err()
+		_ = rows.Close()
+		if rerr != nil {
+			return rerr
+		}
+
+		for _, k := range keys {
+			var cacheCloudPath sql.NullString
+			err := tx.QueryRow(ctx, `
+				SELECT cloud_path
+				FROM cloud_file_cache
+				WHERE storage_slug = ? AND remote_file_id = ? AND is_dir = ?
+				LIMIT 1
+			`, k.slug, k.fid, false).Scan(&cacheCloudPath)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) && !isMissingColumnOrTableErr(err) {
+				return err
+			}
+			authCloudPath := normalizeMigrateCloudPath(cacheCloudPath.String)
+
+			grpRows, gerr := tx.Query(ctx, `
+				SELECT id, strm_path, cloud_path, updated_at
+				FROM strm_record
+				WHERE storage_slug = ?
+				  AND remote_file_id = ?
+				  AND (share_code IS NULL OR share_code = '')
+				ORDER BY id ASC
+			`, k.slug, k.fid)
+			if gerr != nil {
+				return gerr
+			}
+			var grp []strmDupRow
+			for grpRows.Next() {
+				var r strmDupRow
+				if serr := grpRows.Scan(&r.id, &r.strmPath, &r.cloudPath, &r.updatedAt); serr != nil {
+					_ = grpRows.Close()
+					return serr
+				}
+				grp = append(grp, r)
+			}
+			grErr := grpRows.Err()
+			_ = grpRows.Close()
+			if grErr != nil {
+				return grErr
+			}
+			if len(grp) <= 1 {
+				continue
+			}
+
+			scoreRow := func(r strmDupRow) (matchCache bool, diskAlive bool) {
+				if authCloudPath != "" && normalizeMigrateCloudPath(r.cloudPath) == authCloudPath {
+					matchCache = true
+				}
+				if sp := strings.TrimSpace(r.strmPath); sp != "" {
+					if st, serr := os.Stat(sp); serr == nil && !st.IsDir() {
+						diskAlive = true
+					}
+				}
+				return matchCache, diskAlive
+			}
+			betterThan := func(a, b strmDupRow) bool {
+				aCache, aDisk := scoreRow(a)
+				bCache, bDisk := scoreRow(b)
+				if aCache != bCache {
+					return aCache
+				}
+				if aDisk != bDisk {
+					return aDisk
+				}
+				if a.updatedAt.Valid && b.updatedAt.Valid && !a.updatedAt.Time.Equal(b.updatedAt.Time) {
+					return a.updatedAt.Time.After(b.updatedAt.Time)
+				}
+				if a.updatedAt.Valid != b.updatedAt.Valid {
+					return a.updatedAt.Valid
+				}
+				return a.id > b.id
+			}
+
+			keeperIdx := 0
+			for i := 1; i < len(grp); i++ {
+				if betterThan(grp[i], grp[keeperIdx]) {
+					keeperIdx = i
+				}
+			}
+			for i, r := range grp {
+				if i == keeperIdx {
+					continue
+				}
+				if _, derr := tx.Exec(ctx, `DELETE FROM strm_record WHERE id = ?`, r.id); derr != nil {
+					return derr
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		if !isMissingColumnOrTableErr(err) {
+			return err
+		}
+	}
+
+	if _, err := d.Exec(ctx, `
+		CREATE UNIQUE INDEX IF NOT EXISTS ux_strm_record_storage_remote_file
+		ON strm_record (storage_slug, remote_file_id)
+		WHERE remote_file_id IS NOT NULL AND remote_file_id <> '' AND (share_code IS NULL OR share_code = '')
+	`); err != nil {
+		if !isMissingColumnOrTableErr(err) {
+			return err
+		}
 	}
 	return nil
 }

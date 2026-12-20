@@ -5681,46 +5681,152 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 						targetCloudPath = strings.TrimSpace(dest)
 					}
 					fid := strings.TrimSpace(remoteFileID)
+					normTargetCloud := ""
+					if targetCloudPath != "" {
+						normTargetCloud = path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(targetCloudPath, `\`, "/"), "/"))
+					}
+					storageSlug := NormalizeCloudStorageSlug(destStor)
+					if storageSlug == "" {
+						storageSlug = "u115"
+					}
+					cleanCurStrm := ""
+					if strings.TrimSpace(strmPath) != "" {
+						cleanCurStrm = filepath.Clean(strings.TrimSpace(strmPath))
+					}
 
-					if destStor == "u139" {
-						if s.deps.Cloud139 != nil {
-							if fid == "" && targetCloudPath != "" {
-								if cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, targetCloudPath); gerr == nil && cItem != nil {
-									fid = cItem.FileID
+					isCloudNotFound := func(err error) bool {
+						if err == nil {
+							return false
+						}
+						if errors.Is(err, cloud115.ErrNotFound) || errors.Is(err, cloud139.ErrNotFound) {
+							return true
+						}
+						low := strings.ToLower(err.Error())
+						return strings.Contains(low, "code=430004") ||
+							strings.Contains(low, "code=50003") ||
+							strings.Contains(low, "code=990009") ||
+							strings.Contains(low, "不存在") ||
+							strings.Contains(low, "not found")
+					}
+
+					// Issue #182/#184 防线 1 (V-2)：DB 共享 remote_file_id 引用硬护栏，防止按旧历史记录误删已迁新路径的有效云端文件
+					skipCloudDelete := false
+					if fid != "" && s.deps.DB != nil {
+						if sharedRecs, serr := s.deps.DB.ListStrmsByRemoteFileID(ctx, storageSlug, fid); serr == nil && len(sharedRecs) > 0 {
+							for _, other := range sharedRecs {
+								if strings.TrimSpace(other.ShareCode) != "" {
+									continue
+								}
+								otherStrm := filepath.Clean(strings.TrimSpace(other.StrmPath))
+								if otherStrm == "" || otherStrm == "." || (cleanCurStrm != "" && otherStrm == cleanCurStrm) {
+									continue
+								}
+								otherCloud := ""
+								if strings.TrimSpace(other.CloudPath) != "" {
+									otherCloud = path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(other.CloudPath), `\`, "/"), "/"))
+								}
+								_, stErr := os.Stat(otherStrm)
+								if (normTargetCloud != "" && otherCloud != "" && otherCloud != normTargetCloud) || stErr == nil {
+									skipCloudDelete = true
+									recordFileWarn("云端文件仍被其他有效 STRM 路径引用，已保护跳过云端删除",
+										"transfer_id", id, "storage", storageSlug, "remote_file_id", fid,
+										"target_cloud_path", targetCloudPath, "active_strm_path", otherStrm,
+										"active_cloud_path", other.CloudPath, "reason", "shared_remote_file_id_protected")
+									break
 								}
 							}
-							if fid != "" {
-								if err := s.deps.Cloud139.Trash(ctx, []string{fid}, false); err != nil {
-									recordFileWarn("删除移动云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", err.Error())
+						}
+					}
+
+					if !skipCloudDelete {
+						if normTargetCloud == "" {
+							recordFileWarn("缺少目标云端路径，出于安全考虑已拒绝仅凭 file_id 删除云端文件",
+								"transfer_id", id, "storage", storageSlug, "remote_file_id", fid)
+						} else if storageSlug == "u139" {
+							if s.deps.Cloud139 != nil {
+								cItem, gerr := s.deps.Cloud139.GetItemStrict(ctx, targetCloudPath)
+								if gerr != nil {
+									if isCloudNotFound(gerr) {
+										if fid != "" {
+											_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
+										}
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("移动云盘旧路径已不存在，跳过云端删除：%s", filepath.Base(targetCloudPath)),
+												"transfer_id", id, "storage", "u139", "cloud_path", targetCloudPath)
+										}
+									} else {
+										recordFileWarn("校验移动云盘目标路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+											"transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
+									}
+								} else if cItem == nil {
+									if fid != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", fid, targetCloudPath)
+									}
+								} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+									recordFileWarn("移动云盘目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+										"transfer_id", id, "storage", "u139", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
 								} else {
-									destDeleted = true
-									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u139", fid)
-									if transferLog != nil {
-										transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u139")
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = fid
+									}
+									if delID == "" {
+										recordFileWarn("未定位到移动云盘目标文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath))
+									} else if err := s.deps.Cloud139.Trash(ctx, []string{delID}, cItem.IsDir); err != nil && !isCloudNotFound(err) {
+										recordFileWarn("删除移动云盘目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath), "error", err.Error())
+									} else {
+										destDeleted = true
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u139", delID, targetCloudPath)
+										if transferLog != nil {
+											transferLog.InfoContext(ctx, fmt.Sprintf("已删除移动云盘目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u139")
+										}
 									}
 								}
 							} else {
-								recordFileWarn("未定位到移动云盘目标文件 ID，未删除", "transfer_id", id, "storage", "u139", "file", filepath.Base(targetCloudPath))
+								recordFileWarn("移动云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u139")
+							}
+						} else if s.deps.Cloud115 != nil {
+							cItem, gerr := s.deps.Cloud115.GetItemStrict(ctx, targetCloudPath)
+							if gerr != nil {
+								if isCloudNotFound(gerr) {
+									if fid != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
+									}
+									if transferLog != nil {
+										transferLog.InfoContext(ctx, fmt.Sprintf("115 旧路径已不存在，跳过云端删除：%s", filepath.Base(targetCloudPath)),
+											"transfer_id", id, "storage", "u115", "cloud_path", targetCloudPath)
+									}
+								} else {
+									recordFileWarn("校验 115 目标路径失败（Fail-Closed 已中止云端删除）: "+gerr.Error(),
+										"transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", gerr.Error())
+								}
+							} else if cItem == nil {
+								if fid != "" {
+									_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", fid, targetCloudPath)
+								}
+							} else if fid != "" && strings.TrimSpace(cItem.FileID) != "" && strings.TrimSpace(cItem.FileID) != fid {
+								recordFileWarn("115 目标路径下文件 ID 与历史记录不符（可能已被替换），已保护跳过云端删除",
+									"transfer_id", id, "storage", "u115", "expected_fid", fid, "actual_fid", cItem.FileID, "cloud_path", targetCloudPath)
+							} else {
+								if err := s.deps.Cloud115.Delete(ctx, *cItem); err != nil && !isCloudNotFound(err) {
+									recordFileWarn("删除 115 目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", err.Error())
+								} else {
+									destDeleted = true
+									delID := strings.TrimSpace(cItem.FileID)
+									if delID == "" {
+										delID = fid
+									}
+									if delID != "" {
+										_ = s.deps.DB.DeleteCloudFileCacheIfPathMatches(ctx, "u115", delID, targetCloudPath)
+									}
+									if transferLog != nil {
+										transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u115")
+									}
+								}
 							}
 						} else {
-							recordFileWarn("移动云盘客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u139")
+							recordFileWarn("115 客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u115")
 						}
-					} else if s.deps.Cloud115 != nil {
-						if fid != "" || targetCloudPath != "" {
-							if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: targetCloudPath}); err != nil {
-								recordFileWarn("删除 115 目标文件失败: "+err.Error(), "transfer_id", id, "storage", "u115", "file", filepath.Base(targetCloudPath), "error", err.Error())
-							} else {
-								destDeleted = true
-								if fid != "" {
-									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
-								}
-								if transferLog != nil {
-									transferLog.InfoContext(ctx, fmt.Sprintf("已删除 115 目标文件：%s", filepath.Base(targetCloudPath)), "transfer_id", id, "storage", "u115")
-								}
-							}
-						}
-					} else {
-						recordFileWarn("115 客户端未初始化，未删除云端目标文件", "transfer_id", id, "storage", "u115")
 					}
 
 					if strings.TrimSpace(strmPath) != "" {
@@ -5737,6 +5843,9 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 								}
 							}
 						} else {
+							if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+								s.deps.WebhookProc.SelfDeleteSuppressor.Record(cleanStrm)
+							}
 							if ok, warn := s.safeDeleteLocalTransferPath(cleanStrm); ok {
 								destDeleted = true
 								strmCleanupOK = true

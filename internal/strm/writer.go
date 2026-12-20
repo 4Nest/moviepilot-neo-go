@@ -217,10 +217,16 @@ type WriterConfig struct {
 	AllowedStrmRoots []string // 允许写入与删除的合法 STRM 根目录列表（除 Projector.StrmRoot 外的映射目录）
 	ProtectedDirs    []string // 额外受保护敏感目录（如 Bootstrap.ConfigDir）
 	ProtectedFiles   []string // 额外受保护敏感文件（如 Bootstrap.DBSQLitePath）
-	Store            domain.StrmMetaStore
-	Refresher        domain.MediaServerRefresher
-	Publisher        domain.EventPublisher
-	Logger           *slog.Logger
+	Store              domain.StrmMetaStore
+	Refresher          domain.MediaServerRefresher
+	Publisher          domain.EventPublisher
+	OnBeforeSelfDelete func(paths ...string)
+	Logger             *slog.Logger
+}
+
+// StrmRemoteFileIDStore 可选窄接口：供 WriteAtomic 写入新路径前检索同 (storage_slug, remote_file_id) 的旧路径记录并自动收敛。
+type StrmRemoteFileIDStore interface {
+	ListStrmsByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) ([]domain.StrmRecord, error)
 }
 
 // WriteInput 表示一次原子写 .strm 与落盘 strm_record 的输入参数。
@@ -361,6 +367,28 @@ func (w *Writer) SetLogger(l *slog.Logger) {
 		w.mu.Lock()
 		w.cfg.Logger = l
 		w.mu.Unlock()
+	}
+}
+
+// SetOnBeforeSelfDelete 注入 MP 内部自删 .strm / 空目录前的抑制登记回调（由 L4 装配 SelfDeleteSuppressor.Record）。
+func (w *Writer) SetOnBeforeSelfDelete(fn func(paths ...string)) {
+	if w != nil {
+		w.mu.Lock()
+		w.cfg.OnBeforeSelfDelete = fn
+		w.mu.Unlock()
+	}
+}
+
+// RecordSelfDelete 触发内部自删抑制登记（供 Auditor 等内部清理路径在清理前调用）。
+func (w *Writer) RecordSelfDelete(paths ...string) {
+	if w == nil || len(paths) == 0 {
+		return
+	}
+	w.mu.RLock()
+	fn := w.cfg.OnBeforeSelfDelete
+	w.mu.RUnlock()
+	if fn != nil {
+		fn(paths...)
 	}
 }
 
@@ -863,8 +891,12 @@ func extractOriginPrefix(rawURL string) string {
 // WriteAtomic 原子写入 .strm（tmp + fsync + rename）：
 // - 若目标文件已存在且内容完全一致（非 ForceOverwrite），直接跳过写入以保留 mtime，避免触发 Emby 无效重扫；
 // - 严格断言 cloud_path 绝非 HTTP URL；
-// - 同步更新 strm_record 并可选触发媒体服局部刷新与事件广播。
+// - 同步更新 strm_record 并自动收敛同 (storage_slug, remote_file_id) 的过期旧路径 .strm，再可选触发媒体服局部刷新与事件广播。
 func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, error) {
+	return w.writeAtomicInternal(ctx, in, "")
+}
+
+func (w *Writer) writeAtomicInternal(ctx context.Context, in WriteInput, skipConvergePath string) (*WriteResult, error) {
 	if in.MediaRelPath == "" {
 		return nil, domain.ErrInvalidMediaRelPath
 	}
@@ -928,6 +960,35 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	slug := in.StorageSlug
 	if slug == "" {
 		slug = "u115"
+	}
+
+	// Issue #182/#184 防线 4：在 UpsertStrmRecord 淘汰同 (storage_slug, remote_file_id) 旧 DB 行之前，
+	// 先快照其旧 .strm 路径；待新路径安全落库后再走 SafeDeleteStrm（含自删抑制）清理旧盘面 .strm。
+	var staleOldStrmPaths []string
+	cleanSkip := ""
+	if strings.TrimSpace(skipConvergePath) != "" {
+		cleanSkip = filepath.Clean(strings.TrimSpace(skipConvergePath))
+	}
+	if cfg.Store != nil && !in.SkipDBWrite && strings.TrimSpace(in.RemoteFileID) != "" && strings.TrimSpace(in.ShareCode) == "" {
+		if remoteStore, ok := cfg.Store.(StrmRemoteFileIDStore); ok {
+			if existingRecs, lerr := remoteStore.ListStrmsByRemoteFileID(ctx, slug, in.RemoteFileID); lerr == nil && len(existingRecs) > 0 {
+				seenOld := make(map[string]struct{}, len(existingRecs))
+				for _, old := range existingRecs {
+					if strings.TrimSpace(old.ShareCode) != "" {
+						continue
+					}
+					oldPath := filepath.Clean(strings.TrimSpace(old.StrmPath))
+					if oldPath == "" || oldPath == "." || oldPath == strmPath || (cleanSkip != "" && oldPath == cleanSkip) {
+						continue
+					}
+					if _, dup := seenOld[oldPath]; dup {
+						continue
+					}
+					seenOld[oldPath] = struct{}{}
+					staleOldStrmPaths = append(staleOldStrmPaths, oldPath)
+				}
+			}
+		}
 	}
 
 	var rec *domain.StrmRecord
@@ -1015,6 +1076,14 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		return nil, err
 	}
 
+	// 新路径已成功写盘并落库，安全收敛同 (storage_slug, remote_file_id) 的旧路径 .strm（先登记自删抑制再删盘，不删伴生）
+	for _, oldPath := range staleOldStrmPaths {
+		if cerr := w.SafeDeleteStrm(ctx, oldPath); cerr != nil && !os.IsNotExist(cerr) && cfg.Logger != nil {
+			cfg.Logger.WarnContext(ctx, "收敛同 remote_file_id 旧 STRM 路径失败（旧 DB 行已淘汰）",
+				"old_strm_path", oldPath, "new_strm_path", strmPath, "remote_file_id", in.RemoteFileID, "error", cerr.Error())
+		}
+	}
+
 	if !unchanged {
 		if cfg.Logger != nil {
 			cfg.Logger.InfoContext(ctx, fmt.Sprintf("原子写入 STRM 完成：%s", filepath.Base(strmPath)),
@@ -1059,11 +1128,11 @@ func (w *Writer) NotifyWritten(ctx context.Context, rec *domain.StrmRecord, medi
 
 // MoveOrRenameStrm 在云盘文件重命名或移动后原子生成新 .strm，按需同步迁移同主干本地伴生字幕/NFO，再安全清理旧 .strm。
 func (w *Writer) MoveOrRenameStrm(ctx context.Context, oldStrmPath string, newIn WriteInput, followCompanions bool) (*WriteResult, error) {
-	res, err := w.WriteAtomic(ctx, newIn)
+	cleanOld := filepath.Clean(strings.TrimSpace(oldStrmPath))
+	res, err := w.writeAtomicInternal(ctx, newIn, cleanOld)
 	if err != nil {
 		return nil, err
 	}
-	cleanOld := filepath.Clean(strings.TrimSpace(oldStrmPath))
 	cleanNew := filepath.Clean(strings.TrimSpace(res.StrmPath))
 	if cleanOld == "" || cleanOld == "." || cleanOld == cleanNew {
 		return res, nil
@@ -1242,6 +1311,10 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 				prevMtime = st.ModTime()
 			}
 		}
+		// 防线 2：先登记内部自删抑制令牌，再执行 os.Remove，彻底阻断 Emby 实时监听回调 media_del 回环
+		if cfg.OnBeforeSelfDelete != nil {
+			cfg.OnBeforeSelfDelete(strmPath)
+		}
 		if err := os.Remove(strmPath); err != nil && !os.IsNotExist(err) {
 			if cfg.Logger != nil {
 				cfg.Logger.WarnContext(ctx, "删除 STRM 文件失败", "strm_path", strmPath, "error", err.Error())
@@ -1269,7 +1342,7 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 				return derr
 			}
 		}
-		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete)
 		return nil
 	}(); err != nil {
 		return err
@@ -1347,6 +1420,9 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 			}
 		}
 
+		if cfg.OnBeforeSelfDelete != nil {
+			cfg.OnBeforeSelfDelete(strmPath)
+		}
 		if rerr := os.Remove(strmPath); rerr != nil {
 			if os.IsNotExist(rerr) {
 				return nil
@@ -1356,7 +1432,7 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 			}
 			return rerr
 		}
-		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot)
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete)
 		deleted = true
 		return nil
 	}(); err != nil {
@@ -1385,7 +1461,7 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 	return true, nil
 }
 
-func cleanupEmptyParentDirs(dir, stopRoot string) {
+func cleanupEmptyParentDirs(dir, stopRoot string, onBeforeDelete func(paths ...string)) {
 	if strings.TrimSpace(stopRoot) == "" {
 		return
 	}
@@ -1404,6 +1480,9 @@ func cleanupEmptyParentDirs(dir, stopRoot string) {
 		entries, err := os.ReadDir(cur)
 		if err != nil || len(entries) > 0 {
 			break
+		}
+		if onBeforeDelete != nil {
+			onBeforeDelete(cur)
 		}
 		if err := os.Remove(cur); err != nil {
 			break

@@ -328,11 +328,39 @@ func (d *folderInfoData) exactSize() (int64, bool) {
 	return 0, false
 }
 
+// FullCloudPath 根据 115 get_info 返回的祖先路径链与文件名还原云端权威绝对路径；若 paths 为空则返回空字符串。
+func (d *folderInfoData) FullCloudPath() string {
+	if d == nil {
+		return ""
+	}
+	if len(d.Paths) == 0 {
+		return ""
+	}
+	segs := make([]string, 0, len(d.Paths)+1)
+	for _, anc := range d.Paths {
+		name := strings.TrimSpace(anc.Name)
+		if name != "" && anc.FileID.String() != "0" {
+			segs = append(segs, name)
+		}
+	}
+	if fn := strings.TrimSpace(d.FileName); fn != "" {
+		segs = append(segs, fn)
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	return normalizeCloudPath("/"+strings.Join(segs, "/"), d.FileCategory.String() == "0")
+}
+
 func (d *folderInfoData) toFileItem(storageSlug, fullPath string, fallbackSize int64) *FileItem {
 	isDir := d.FileCategory.String() == "0"
 	name := d.FileName
 	if name == "" {
 		name = path.Base(strings.TrimSuffix(fullPath, "/"))
+	}
+	resolvedPath := normalizeCloudPath(fullPath, isDir)
+	if authPath := d.FullCloudPath(); authPath != "" {
+		resolvedPath = authPath
 	}
 	sz, hasSz := d.exactSize()
 	if !hasSz && !isDir {
@@ -347,7 +375,7 @@ func (d *folderInfoData) toFileItem(storageSlug, fullPath string, fallbackSize i
 		FileID:     d.FileID.String(),
 		PickCode:   d.PickCode,
 		Name:       name,
-		Path:       normalizeCloudPath(fullPath, isDir),
+		Path:       resolvedPath,
 		Size:       sz,
 		SHA1:       d.SHA1,
 		IsDir:      isDir,

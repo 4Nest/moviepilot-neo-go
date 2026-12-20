@@ -77,17 +77,19 @@ type App struct {
 	Notifier       *notify.Dispatcher
 	TGHandler      *notify.TelegramInteractionHandler
 	Downloader     *downloader.MultiManager
-	MediaServer    *mediaserver.Manager
-	WebhookProc    *mediaserver.WebhookProcessor
-	TMDBClient     *metadata.TMDBClient
-	MetaAggregator *metadata.Aggregator
-	TransferChain  *chain.TransferChain
-	SubscribeChain *chain.SubscribeChain
-	SubscribeRepo  *chain.DBSubscribeRepository
-	NeoWarpCtrl    *neoWarpController
-	TGPollCtrl     *telegramPollingController
-	SubUnbind      func()
-	EventUnsubs    []func()
+	MediaServer          *mediaserver.Manager
+	WebhookProc          *mediaserver.WebhookProcessor
+	SelfDeleteSuppressor *mediaserver.SelfDeleteSuppressor
+	TMDBClient           *metadata.TMDBClient
+	MetaAggregator       *metadata.Aggregator
+	TransferChain        *chain.TransferChain
+	SubscribeChain       *chain.SubscribeChain
+	SubscribeRepo        *chain.DBSubscribeRepository
+	NeoWarpCtrl          *neoWarpController
+	TGPollCtrl           *telegramPollingController
+	SubUnbind            func()
+	EventUnsubs          []func()
+	baseCancel           context.CancelFunc
 }
 
 // AppOptions 允许测试与后续扩展（如 Phase 2 NeoLex v2 / Filter 引擎）注入自定义依赖。
@@ -397,20 +399,24 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	defaultRedirectBaseURL := buildDefaultRedirectBaseURL(boot.Host, boot.Port)
 	strmRtCfg := api.LoadStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
 
+	appBaseCtx, appBaseCancel := context.WithCancel(context.Background())
+	selfDeleteSuppressor := mediaserver.NewSelfDeleteSuppressor(0)
+
 	projector := domain.PathProjector{
 		LocalRoot: localRoot,
 		CloudRoot: "/media",
 		StrmRoot:  strmRtCfg.StrmOutputDir,
 	}
 	strmWriter := strm.NewWriter(strm.WriterConfig{
-		Projector:       projector,
-		RedirectBaseURL: strmRtCfg.EffectiveRedirectURL,
-		URLTemplate:     strmRtCfg.StrmURLTemplate,
-		SigningSecret:   boot.ResourceSecretKey,
-		Store:           database,
-		Refresher:       msMgr,
-		Publisher:       bus,
-		Logger:          cloud115Log,
+		Projector:          projector,
+		RedirectBaseURL:    strmRtCfg.EffectiveRedirectURL,
+		URLTemplate:        strmRtCfg.StrmURLTemplate,
+		SigningSecret:      boot.ResourceSecretKey,
+		Store:              database,
+		Refresher:          msMgr,
+		Publisher:          bus,
+		OnBeforeSelfDelete: selfDeleteSuppressor.Record,
+		Logger:             cloud115Log,
 	})
 	strmProber := strm.NewMediaInfoProber(database, cloudLinkRouter)
 	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
@@ -436,6 +442,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		ConfirmStore:         api.NewDBDeleteConfirmStore(database),
 		StrmStore:            database,
 		FindStrmsByPrefix:    database.ListStrmByPathPrefix,
+		SelfDeleteSuppressor: selfDeleteSuppressor,
 		Notifier:             notifier,
 		Publisher:            bus,
 		Logger:               logMgr.Logger(domain.ScopeMediaServer),
@@ -450,6 +457,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			defaultRedirectBaseURL,
 		),
 	}
+	webhookProc.SetBaseContext(appBaseCtx)
 	syncStrmPathGuardsAndDeletePolicy(ctx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 	// 服务启动自愈：将旧进程崩溃或异常遗留的 executing 僵尸同步删除记录全部复位为 pending
 	_, _ = webhookProc.RecoverExecutingOnStartup(ctx)
@@ -527,7 +535,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return collectAllowedStrmRoots(context.Background(), database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL)
 			},
 		},
-		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client, treeStore: api.NewDBCloudTreeStore(database)},
+		CloudExec:  &cloudExecAdapter{client: cloudClient, c139: cloud139Client, treeStore: api.NewDBCloudTreeStore(database), database: database},
 		StrmWriter: &strmWriterAdapter{writer: strmWriter},
 		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
 			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
@@ -542,14 +550,15 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		SourceDirGuard: func(gCtx context.Context) func(string) bool {
 			return chain.NewActiveTorrentDirGuard(gCtx, dlMgr)
 		},
-		Prober:       &localProberAdapter{prober: localProber},
-		StrmStore:    database,
-		HistoryStore: transferStore,
-		Refresher:    msMgr,
-		Scraper:      transferScraper,
-		Events:       bus,
-		Logger:       logMgr.Logger(domain.ScopeTransfer),
-		UploadPolicy: &uploadPol,
+		Prober:             &localProberAdapter{prober: localProber},
+		StrmStore:          database,
+		HistoryStore:       transferStore,
+		Refresher:          msMgr,
+		Scraper:            transferScraper,
+		Events:             bus,
+		OnBeforeSelfDelete: selfDeleteSuppressor.Record,
+		Logger:             logMgr.Logger(domain.ScopeTransfer),
+		UploadPolicy:       &uploadPol,
 	})
 	dlAdapter.SetOnDownloadCanceled(func(hash string) {
 		transferChain.CancelByDownloadHashSilently(hash, "订阅洗版替换或取消旧下载")
@@ -1033,17 +1042,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Notifier:       notifier,
 		TGHandler:      tgHandler,
 		Downloader:     dlMgr,
-		MediaServer:    msMgr,
-		WebhookProc:    webhookProc,
-		TMDBClient:     tmdbCli,
-		MetaAggregator: metaAgg,
-		TransferChain:  transferChain,
-		SubscribeChain: subChain,
-		SubscribeRepo:  subRepo,
-		NeoWarpCtrl:    neoWarpCtrl,
-		TGPollCtrl:     tgPollCtrl,
-		SubUnbind:      subUnbind,
-		EventUnsubs:    eventUnsubs,
+		MediaServer:          msMgr,
+		WebhookProc:          webhookProc,
+		SelfDeleteSuppressor: selfDeleteSuppressor,
+		TMDBClient:           tmdbCli,
+		MetaAggregator:       metaAgg,
+		TransferChain:        transferChain,
+		SubscribeChain:       subChain,
+		SubscribeRepo:        subRepo,
+		NeoWarpCtrl:          neoWarpCtrl,
+		TGPollCtrl:           tgPollCtrl,
+		SubUnbind:            subUnbind,
+		EventUnsubs:          eventUnsubs,
+		baseCancel:           appBaseCancel,
 	}, nil
 }
 
@@ -1051,6 +1062,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 	return ShutdownSteps{
 		DrainHTTP: func(ctx context.Context) error {
+			if a.baseCancel != nil {
+				a.baseCancel()
+			}
 			if a.TGPollCtrl != nil {
 				a.TGPollCtrl.Stop()
 			}
@@ -6146,80 +6160,151 @@ func buildSyncDeleteExecutor(
 				strings.Contains(low, "不存在") ||
 				strings.Contains(low, "not found")
 		}
-		deleteCloudTarget := func(storageSlug, targetPath, knownFileID string) error {
+		hasOtherActiveRemoteRef := func(storageSlug, remoteFileID, curStrmPath, curCloudPath string, batchSet map[string]bool) (bool, string, string) {
+			fid := strings.TrimSpace(remoteFileID)
+			if fid == "" || database == nil {
+				return false, "", ""
+			}
+			slug := normalizeCloudStorageSlug(storageSlug)
+			if slug == "" {
+				slug = "u115"
+			}
+			recs, err := database.ListStrmsByRemoteFileID(delCtx, slug, fid)
+			if err != nil || len(recs) == 0 {
+				return false, "", ""
+			}
+			cleanCurStrm := ""
+			if strings.TrimSpace(curStrmPath) != "" {
+				cleanCurStrm = filepath.Clean(strings.TrimSpace(curStrmPath))
+			}
+			normCurCloud := normalizeAuditCloudPath(curCloudPath)
+			for _, other := range recs {
+				if strings.TrimSpace(other.ShareCode) != "" {
+					continue
+				}
+				otherStrm := filepath.Clean(strings.TrimSpace(other.StrmPath))
+				if otherStrm == "" || otherStrm == "." {
+					continue
+				}
+				if cleanCurStrm != "" && otherStrm == cleanCurStrm {
+					continue
+				}
+				if batchSet != nil && batchSet[otherStrm] {
+					continue
+				}
+				otherCloud := normalizeAuditCloudPath(other.CloudPath)
+				_, stErr := os.Stat(otherStrm)
+				if (normCurCloud != "" && otherCloud != "" && otherCloud != normCurCloud) || stErr == nil {
+					return true, otherStrm, other.CloudPath
+				}
+			}
+			return false, "", ""
+		}
+
+		// Issue #182/#184 防线 1：云端删除统一 Fail-Closed 铁律（u115 与 u139 一致）：
+		// 1. 强制要求非空 targetPath，严禁凭裸 remote_file_id 删除云端；
+		// 2. 强制先按 targetPath 调用 GetItemStrict 核验云端当前真实节点；
+		// 3. NotFound 时安全跳过云删（仅按路径匹配清理缓存，严禁按旧 fid 兜底盲删或误删新路径缓存）；
+		// 4. 非 NotFound 错误（流控/超时/网络报错）严格 Fail-Closed 返回错误，彻底消灭穿透盲删；
+		// 5. 命中节点时强制核验 IsDir 约束、FileID 身份一致与云端权威路径一致，拒绝误删替换文件或目录。
+		deleteCloudTarget := func(storageSlug, targetPath, knownFileID string, allowDir bool) error {
 			if delCtx.Err() != nil {
 				return delCtx.Err()
 			}
 			slug := normalizeCloudStorageSlug(storageSlug)
+			if slug == "" {
+				slug = "u115"
+			}
 			fid := strings.TrimSpace(knownFileID)
+			normTarget := normalizeAuditCloudPath(targetPath)
+			if normTarget == "" || normTarget == "/" {
+				return fmt.Errorf("sync_delete: 缺少合法云端目标路径(%q)，Fail-Closed 拒绝仅凭 file_id=%q 删除云端文件", targetPath, fid)
+			}
+
 			if slug == "u139" {
 				if cloud139Client == nil {
 					return nil
 				}
-				if fid == "" && targetPath != "" {
-					cItem, err := cloud139Client.GetItemStrict(delCtx, targetPath)
-					if err != nil {
-						if isCloudNotFoundErr(err) {
-							return nil
-						}
-						return err
-					}
-					if cItem != nil {
-						fid = strings.TrimSpace(cItem.FileID)
-					}
-				}
-				if fid == "" {
-					return nil
-				}
-				if derr := cloud139Client.Trash(delCtx, []string{fid}, false); derr != nil && !isCloudNotFoundErr(derr) {
-					return derr
-				}
-				_ = database.DeleteCloudFileCache(delCtx, "u139", fid)
-				return nil
-			}
-			if cloudClient == nil {
-				return nil
-			}
-			if targetPath != "" {
-				cItem, err := cloudClient.GetItemStrict(delCtx, targetPath)
-				if err == nil {
-					if cItem == nil {
-						// 云端路径已确认不存在（如上次中断前已删除或人工已清理），幂等清理缓存并成功返回
+				cItem, err := cloud139Client.GetItemStrict(delCtx, normTarget)
+				if err != nil {
+					if isCloudNotFoundErr(err) {
 						if fid != "" {
-							_ = database.DeleteCloudFileCache(delCtx, "u115", fid)
+							_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u139", fid, normTarget)
 						}
 						return nil
 					}
-					if derr := cloudClient.Delete(delCtx, *cItem); derr != nil && !isCloudNotFoundErr(derr) {
-						return derr
-					}
-					delID := strings.TrimSpace(cItem.FileID)
-					if delID == "" {
-						delID = fid
-					}
-					if delID != "" {
-						_ = database.DeleteCloudFileCache(delCtx, "u115", delID)
-					}
-					return nil
-				}
-				if isCloudNotFoundErr(err) {
-					if fid != "" {
-						_ = database.DeleteCloudFileCache(delCtx, "u115", fid)
-					}
-					return nil
-				}
-				if delCtx.Err() != nil {
-					return delCtx.Err()
-				}
-				if fid == "" {
 					return err
 				}
-			}
-			if fid != "" {
-				if derr := cloudClient.Delete(delCtx, cloud115.FileItem{FileID: fid, Path: targetPath}); derr != nil && !isCloudNotFoundErr(derr) {
+				if cItem == nil {
+					if fid != "" {
+						_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u139", fid, normTarget)
+					}
+					return nil
+				}
+				if !allowDir && cItem.IsDir {
+					return fmt.Errorf("sync_delete: 移动云盘目标 %q 为目录，Fail-Closed 拒绝目录级云端删除", normTarget)
+				}
+				actualFID := strings.TrimSpace(cItem.FileID)
+				if fid != "" && actualFID != "" && actualFID != fid {
+					return fmt.Errorf("sync_delete: 移动云盘路径 %q 当前文件 ID(%s) 与旧记录(%s) 不一致（可能已被替换），已拒绝删除", normTarget, actualFID, fid)
+				}
+				if cItem.Path != "" && normalizeAuditCloudPath(cItem.Path) != normTarget {
+					return fmt.Errorf("sync_delete: 移动云盘真实路径(%s) 与预期(%s) 不一致，已拒绝删除", cItem.Path, normTarget)
+				}
+				delID := actualFID
+				if delID == "" {
+					delID = fid
+				}
+				if delID == "" {
+					return nil
+				}
+				if derr := cloud139Client.Trash(delCtx, []string{delID}, cItem.IsDir); derr != nil && !isCloudNotFoundErr(derr) {
 					return derr
 				}
-				_ = database.DeleteCloudFileCache(delCtx, "u115", fid)
+				_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u139", delID, normTarget)
+				return nil
+			}
+
+			if cloudClient == nil {
+				return nil
+			}
+			cItem, err := cloudClient.GetItemStrict(delCtx, normTarget)
+			if err != nil {
+				if isCloudNotFoundErr(err) {
+					if fid != "" {
+						_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u115", fid, normTarget)
+					}
+					return nil
+				}
+				// 非 NotFound 错误严格 Fail-Closed 返回，绝不穿透到按旧 fid 盲删！
+				return err
+			}
+			if cItem == nil {
+				// 云端旧路径已确认不存在（已移走/重命名或上次中断前已删），幂等跳过云删并仅按路径匹配清理缓存
+				if fid != "" {
+					_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u115", fid, normTarget)
+				}
+				return nil
+			}
+			if !allowDir && cItem.IsDir {
+				return fmt.Errorf("sync_delete: 115 目标 %q 为目录，Fail-Closed 拒绝目录级云端删除", normTarget)
+			}
+			actualFID := strings.TrimSpace(cItem.FileID)
+			if fid != "" && actualFID != "" && actualFID != fid {
+				return fmt.Errorf("sync_delete: 115 路径 %q 当前文件 ID(%s) 与旧记录(%s) 不一致（可能已被替换），已拒绝删除", normTarget, actualFID, fid)
+			}
+			if cItem.Path != "" && normalizeAuditCloudPath(cItem.Path) != normTarget {
+				return fmt.Errorf("sync_delete: 115 云端权威路径(%s) 与预期(%s) 不一致，已拒绝删除", cItem.Path, normTarget)
+			}
+			if derr := cloudClient.Delete(delCtx, *cItem); derr != nil && !isCloudNotFoundErr(derr) {
+				return derr
+			}
+			delID := actualFID
+			if delID == "" {
+				delID = fid
+			}
+			if delID != "" {
+				_ = database.DeleteCloudFileCacheIfPathMatches(delCtx, "u115", delID, normTarget)
 			}
 			return nil
 		}
@@ -6269,6 +6354,12 @@ func buildSyncDeleteExecutor(
 			seenCloud := make(map[string]bool)
 			seenCleanupDir := make(map[string]bool)
 			var dirsToCleanup []string
+			batchStrmSet := make(map[string]bool, len(targets))
+			for _, item := range targets {
+				if sp := strings.TrimSpace(item.StrmPath); sp != "" {
+					batchStrmSet[filepath.Clean(sp)] = true
+				}
+			}
 			for _, item := range targets {
 				if delCtx.Err() != nil {
 					if firstErr == nil {
@@ -6276,24 +6367,34 @@ func buildSyncDeleteExecutor(
 					}
 					break
 				}
-				// 当需要同步删云端时，先删云端再删本地 STRM 与 strm_record：
-				// 若云端因限流或临时错误失败，保留对应 strm_record，重试时可精准断点续删，绝不遗留云端孤儿文件。
-				if deleteCloud && (item.CloudPath != "" || item.RemoteFileID != "") {
+				// 当需要同步删云端时，先核验 DB 共享引用与云端权威路径再删云端，随后再删本地 STRM 与 strm_record：
+				// - 若存在其他活跃 strm_record 指向同一 (storage_slug, remote_file_id)，硬拦截云端删除与缓存清理，仅安全清理旧本地 .strm 与旧记录；
+				// - 若云端因限流或临时错误失败，保留对应 strm_record，重试时可精准断点续删，绝不遗留云端孤儿文件。
+				if deleteCloud && item.CloudPath != "" {
 					slug := normalizeCloudStorageSlug(item.StorageSlug)
 					if slug == "" {
 						slug = "u115"
 					}
-					key := slug + "|" + item.CloudPath
-					if item.CloudPath == "" {
-						key = slug + "|" + item.RemoteFileID
-					}
-					if !seenCloud[key] {
-						seenCloud[key] = true
-						if derr := deleteCloudTarget(slug, item.CloudPath, item.RemoteFileID); derr != nil {
-							if firstErr == nil {
-								firstErr = derr
+					if shared, activeStrm, activeCloud := hasOtherActiveRemoteRef(slug, item.RemoteFileID, item.StrmPath, item.CloudPath, batchStrmSet); shared {
+						slog.WarnContext(delCtx, "同步删除拦截：同一云端 file_id 仍被其他有效 STRM 路径引用，已跳过云端删除仅清理旧本地记录",
+							"reason", "shared_remote_file_id_protected",
+							"storage", slug,
+							"remote_file_id", item.RemoteFileID,
+							"old_strm_path", item.StrmPath,
+							"old_cloud_path", item.CloudPath,
+							"active_strm_path", activeStrm,
+							"active_cloud_path", activeCloud,
+						)
+					} else {
+						key := slug + "|" + normalizeAuditCloudPath(item.CloudPath)
+						if !seenCloud[key] {
+							seenCloud[key] = true
+							if derr := deleteCloudTarget(slug, item.CloudPath, item.RemoteFileID, false); derr != nil {
+								if firstErr == nil {
+									firstErr = derr
+								}
+								continue
 							}
-							continue
 						}
 					}
 				}
@@ -6328,8 +6429,12 @@ func buildSyncDeleteExecutor(
 			}
 			return firstErr
 		}
-		if deleteCloud && rec.CloudPath != "" {
-			if derr := deleteCloudTarget(resolveFallbackStorage(effectiveStrmPath, rec.CloudPath), rec.CloudPath, ""); derr != nil {
+		// Issue #182/#184 防线 1：当 targets 为空时，严禁按目录级路径兜底盲删云端整目录！
+		// 仅在明确指向单个 .strm 文件（或单文件记录无本地目录映射）时，允许走单文件 allowDir=false 云端校验删除。
+		isDirFallback := effectiveStrmPath != "" && !strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm")
+		if deleteCloud && rec.CloudPath != "" && !isDirFallback {
+			fallbackSlug := resolveFallbackStorage(effectiveStrmPath, rec.CloudPath)
+			if derr := deleteCloudTarget(fallbackSlug, rec.CloudPath, "", false); derr != nil {
 				return derr
 			}
 		}

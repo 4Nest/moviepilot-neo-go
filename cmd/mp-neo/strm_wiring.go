@@ -63,9 +63,22 @@ func detectPreferredLANIPv4() string {
 	return ""
 }
 
+func normalizeAuditCloudPath(raw string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if trimmed == "" {
+		return ""
+	}
+	clean := path.Clean("/" + strings.TrimLeft(trimmed, "/"))
+	if clean == "." {
+		return ""
+	}
+	return clean
+}
+
 // newCloudExistenceChecker 构造真实多云端存在性校验与 pick_code 自愈回调（支持 115 与移动云盘 u139）：
-// - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失时再低优核验对应云盘；
-// - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态。
+// - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失或发现同 ID 路径漂移时再低优核验对应云盘；
+// - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态；
+// - Issue #182/#184 防线 3：不再仅凭 remote_file_id 存在即判 exists=true，必须校验云端当前真实路径与 rec.CloudPath 规范化一致。
 func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceChecker {
 	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
 		if rec == nil {
@@ -79,15 +92,25 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 		if slug == "" {
 			slug = "u115"
 		}
+		wantPath := normalizeAuditCloudPath(rec.CloudPath)
+		driftedInCache := false
+
 		if cacheFirst && database != nil {
 			if rec.RemoteFileID != "" {
 				if cached, err := database.GetCloudFileCacheByID(ctx, slug, rec.RemoteFileID); err == nil && cached != nil {
-					return true, cached.PickCode, nil
+					cachedPath := normalizeAuditCloudPath(cached.CloudPath)
+					if wantPath == "" || cachedPath == "" || cachedPath == wantPath {
+						return true, cached.PickCode, nil
+					}
+					// 同 remote_file_id 在缓存中已迁至新路径，标记漂移，绝不当作健康放过
+					driftedInCache = true
 				}
 			}
 			if rec.CloudPath != "" {
 				if cached, err := database.GetCloudFileCacheByPath(ctx, slug, rec.CloudPath); err == nil && cached != nil {
-					return true, cached.PickCode, nil
+					if rec.RemoteFileID == "" || cached.RemoteFileID == "" || cached.RemoteFileID == rec.RemoteFileID {
+						return true, cached.PickCode, nil
+					}
 				}
 			}
 		}
@@ -95,6 +118,9 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 		// 移动云盘 u139 存在性核验
 		if slug == "u139" {
 			if cloud139Client == nil || !cloud139Client.HasAuth() {
+				if driftedInCache {
+					return false, "", nil
+				}
 				return true, rec.PickCode, nil
 			}
 			if rec.CloudPath != "" {
@@ -105,20 +131,37 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 					}
 					return true, rec.PickCode, err
 				}
-				return item != nil, "", nil
+				if item == nil {
+					return false, "", nil
+				}
+				if rec.RemoteFileID != "" && item.FileID != "" && item.FileID != rec.RemoteFileID {
+					return false, "", nil
+				}
+				return true, "", nil
 			}
 			return true, "", nil
 		}
 
 		if cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel()) {
+			if driftedInCache {
+				return false, "", nil
+			}
 			return true, rec.PickCode, nil
 		}
 		if cloudClient.GuardState(ctx, slug).Tripped {
+			if driftedInCache {
+				return false, "", nil
+			}
 			return true, rec.PickCode, nil
 		}
 		if rec.RemoteFileID != "" {
 			if item, err := cloudClient.GetInfoByID(ctx, domain.QoSP2Backfill, rec.RemoteFileID); err == nil && item != nil {
-				return true, item.PickCode, nil
+				realPath := normalizeAuditCloudPath(item.FullCloudPath())
+				if wantPath == "" || realPath == "" || realPath == wantPath {
+					return true, item.PickCode, nil
+				}
+				// 云端实时元数据证实该 remote_file_id 已迁至新路径，继续按旧路径核验确认旧路径是否已失效
+				driftedInCache = true
 			}
 		}
 		if rec.CloudPath != "" {
@@ -130,8 +173,14 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 				return true, rec.PickCode, err
 			}
 			if item != nil {
+				if rec.RemoteFileID != "" && item.FileID != "" && item.FileID != rec.RemoteFileID {
+					return false, "", nil
+				}
 				return true, item.PickCode, nil
 			}
+			return false, "", nil
+		}
+		if driftedInCache {
 			return false, "", nil
 		}
 		return true, rec.PickCode, nil
@@ -139,7 +188,8 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 }
 
 // newBatchCloudExistenceChecker 为全盘 STRM 审计构建按批次查询 cloud_file_cache 的云端存在性校验器：
-// 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map。
+// 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map；
+// 同时校验 cloud_path 规范化一致性，精准识别共享 remote_file_id 的过期旧路径死链（stale_moved）。
 func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudBatchExistenceChecker {
 	fallback := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
 	return func(ctx context.Context, entries []domain.StrmAuditEntry) ([]strm.CloudBatchCheckResult, error) {
@@ -189,8 +239,8 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 		}
 
 		type slugLookup struct {
-			byID   map[string]string
-			byPath map[string]string
+			byID   map[string]db.CloudFileCacheAuditNode
+			byPath map[string]db.CloudFileCacheAuditNode
 		}
 		lookups := make(map[string]slugLookup, len(bySlugReq))
 		for slug, sk := range bySlugReq {
@@ -211,19 +261,28 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 				slug = "u115"
 			}
 			lk := lookups[slug]
+			wantPath := normalizeAuditCloudPath(entry.CloudPath)
+			driftedByID := false
 			if entry.RemoteFileID != "" {
-				if pc, ok := lk.byID[entry.RemoteFileID]; ok {
-					results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: pc}
-					continue
+				if node, ok := lk.byID[entry.RemoteFileID]; ok {
+					nodePath := normalizeAuditCloudPath(node.CloudPath)
+					if wantPath == "" || nodePath == "" || nodePath == wantPath {
+						results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: node.PickCode}
+						continue
+					}
+					// 同 remote_file_id 在云端缓存中已迁至新路径，严禁误判健康
+					driftedByID = true
 				}
 			}
-			if entry.CloudPath != "" {
-				if pc, ok := lk.byPath[entry.CloudPath]; ok {
-					results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: pc}
-					continue
+			if !driftedByID && entry.CloudPath != "" {
+				if node, ok := lk.byPath[entry.CloudPath]; ok {
+					if entry.RemoteFileID == "" || node.RemoteFileID == "" || node.RemoteFileID == entry.RemoteFileID {
+						results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: node.PickCode}
+						continue
+					}
 				}
 			}
-			// 批次缓存未命中时回退云端实时校验（仅占极少比例死链/漂移条目）
+			// 批次缓存未命中或检测到路径漂移时回退云端实时校验（仅占极少比例死链/漂移条目）
 			exists, pc, err := fallback(ctx, &domain.StrmRecord{
 				StrmPath:     entry.StrmPath,
 				StorageSlug:  slug,
@@ -232,7 +291,11 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 				ShareCode:    entry.ShareCode,
 				CloudPath:    entry.CloudPath,
 			})
-			results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Err: err}
+			reason := ""
+			if err == nil && !exists && driftedByID {
+				reason = "stale_moved"
+			}
+			results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Reason: reason, Err: err}
 		}
 		return results, nil
 	}
@@ -528,15 +591,31 @@ func bindCloudLifeEventToStrm(
 			}
 
 		case cloud115.TreeChangeRename, cloud115.TreeChangeMove:
+			slug := firstNonEmptyStrLocal(ce.StorageSlug, "u115")
 			oldStrmPath := ""
+			var extraOldPaths []string
 			if ce.OldCloudPath != "" {
 				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.OldCloudPath, rtCfg.EffectiveMappings, proj); ok {
 					oldStrmPath = p
 				}
 			}
 			if oldStrmPath == "" && database != nil && ce.PickCode != "" {
-				if oldRec, _ := database.GetStrmByPickCode(ctx, firstNonEmptyStrLocal(ce.StorageSlug, "u115"), ce.PickCode); oldRec != nil {
+				if oldRec, _ := database.GetStrmByPickCode(ctx, slug, ce.PickCode); oldRec != nil {
 					oldStrmPath = oldRec.StrmPath
+				}
+			}
+			if database != nil && ce.RemoteFileID != "" {
+				if oldRecs, lerr := database.ListStrmsByRemoteFileID(ctx, slug, ce.RemoteFileID); lerr == nil && len(oldRecs) > 0 {
+					for _, rec := range oldRecs {
+						if strings.TrimSpace(rec.ShareCode) != "" || strings.TrimSpace(rec.StrmPath) == "" {
+							continue
+						}
+						if oldStrmPath == "" {
+							oldStrmPath = rec.StrmPath
+						} else if rec.StrmPath != oldStrmPath {
+							extraOldPaths = append(extraOldPaths, rec.StrmPath)
+						}
+					}
 				}
 			}
 			newValid := ce.CloudPath != "" && !isInsideBDMV(ce.CloudPath) &&
@@ -561,15 +640,24 @@ func bindCloudLifeEventToStrm(
 					} else {
 						_, _ = strmWriter.WriteAtomic(ctx, in)
 					}
+					for _, ep := range extraOldPaths {
+						if ep != targetStrm {
+							_ = strmWriter.SafeDeleteStrm(ctx, ep)
+						}
+					}
 					return
 				}
 			}
-			// 移出了监控目录或移入中转目录：安全清理旧 .strm
+			// 移出了监控目录或移入中转目录：安全清理旧 .strm（含同 remote_file_id 全部旧路径）
 			if oldStrmPath != "" {
 				_ = strmWriter.SafeDeleteStrm(ctx, oldStrmPath)
 			}
+			for _, ep := range extraOldPaths {
+				_ = strmWriter.SafeDeleteStrm(ctx, ep)
+			}
 
 		case cloud115.TreeChangeDelete:
+			slug := firstNonEmptyStrLocal(ce.StorageSlug, "u115")
 			delPath := ""
 			if ce.CloudPath != "" {
 				if p, _, _, ok := strm.MatchMappingForCloudPath(ce.CloudPath, rtCfg.EffectiveMappings, proj); ok {
@@ -583,6 +671,20 @@ func bindCloudLifeEventToStrm(
 			}
 			if delPath != "" {
 				_ = strmWriter.SafeDeleteStrm(ctx, delPath)
+			} else if database != nil && ce.RemoteFileID != "" {
+				// 缓存缺失导致事件未携带可映射路径时，按 (storage_slug, remote_file_id) 兜底清理对应旧 .strm 与索引记录
+				wantEventPath := normalizeAuditCloudPath(firstNonEmptyStrLocal(ce.CloudPath, ce.OldCloudPath))
+				if recs, lerr := database.ListStrmsByRemoteFileID(ctx, slug, ce.RemoteFileID); lerr == nil {
+					for _, rec := range recs {
+						if strings.TrimSpace(rec.ShareCode) != "" || strings.TrimSpace(rec.StrmPath) == "" {
+							continue
+						}
+						if wantEventPath != "" && normalizeAuditCloudPath(rec.CloudPath) != wantEventPath {
+							continue
+						}
+						_ = strmWriter.SafeDeleteStrm(ctx, rec.StrmPath)
+					}
+				}
 			}
 		}
 	})
