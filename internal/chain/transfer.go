@@ -3228,17 +3228,29 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 							"old_strm_path", cleanOldStrm,
 							"new_cloud_path", normNewCloud)
 					}
-					if removedSubs := cleanupOldCompanionSubtitles(cleanOldStrm, newStrmPath, task.SrcPath, protectedSubPaths); removedSubs > 0 {
+					removedSubs, removedAssets := cleanupOldMediaSidecars(cleanOldStrm, newStrmPath, task.SrcPath, protectedSubPaths)
+					if removedSubs > 0 && c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"count", removedSubs,
+							"old_cloud_path", oldCloudForLog,
+							"old_strm_path", cleanOldStrm,
+							"new_cloud_path", normNewCloud)
+					}
+					if removedAssets > 0 && c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧刮削伴生文件", actionPrefix, removedAssets),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"count", removedAssets,
+							"old_cloud_path", oldCloudForLog,
+							"old_strm_path", cleanOldStrm,
+							"new_cloud_path", normNewCloud)
+					}
+					if strmRoots := sanitizeAllowedCleanupRoots([]string{proj.StrmRoot}); len(strmRoots) > 0 {
+						CleanupOrphanLibraryParents(filepath.Dir(cleanOldStrm), strmRoots)
+					} else {
 						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
-						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
-								"sub_id", task.SubscribeID,
-								"reason", reasonTag,
-								"count", removedSubs,
-								"old_cloud_path", oldCloudForLog,
-								"old_strm_path", cleanOldStrm,
-								"new_cloud_path", normNewCloud)
-						}
 					}
 					if c.deps.Refresher != nil {
 						if dr, ok := c.deps.Refresher.(interface {
@@ -3290,17 +3302,32 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 						"new_dest", newDestPath)
 				}
 				if !wasDir {
-					if removedSubs := cleanupOldCompanionSubtitles(oldDest, newDestPath, task.SrcPath, protectedSubPaths); removedSubs > 0 {
-						cleanupEmptyLocalParents(filepath.Dir(oldDest), proj.LocalRoot)
-						if c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
-								"sub_id", task.SubscribeID,
-								"reason", reasonTag,
-								"count", removedSubs,
-								"old_dest", oldDest,
-								"new_dest", newDestPath)
-						}
+					removedSubs, removedAssets := cleanupOldMediaSidecars(oldDest, newDestPath, task.SrcPath, protectedSubPaths)
+					if removedSubs > 0 && c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧伴生字幕", actionPrefix, removedSubs),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"count", removedSubs,
+							"old_dest", oldDest,
+							"new_dest", newDestPath)
 					}
+					if removedAssets > 0 && c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("%s已清理 %d 个旧刮削伴生文件", actionPrefix, removedAssets),
+							"sub_id", task.SubscribeID,
+							"reason", reasonTag,
+							"count", removedAssets,
+							"old_dest", oldDest,
+							"new_dest", newDestPath)
+					}
+				}
+				localCleanupRoots := []string{proj.LocalRoot}
+				if !isCloudStorageName(task.DestStorage) && strings.TrimSpace(task.DestRoot) != "" {
+					localCleanupRoots = append(localCleanupRoots, task.DestRoot)
+				}
+				if cleanLibRoots := sanitizeAllowedCleanupRoots(localCleanupRoots); len(cleanLibRoots) > 0 {
+					CleanupOrphanLibraryParents(filepath.Dir(oldDest), cleanLibRoots)
+				} else {
+					cleanupEmptyLocalParents(filepath.Dir(oldDest), proj.LocalRoot)
 				}
 				if c.deps.Refresher != nil {
 					if dr, ok := c.deps.Refresher.(interface {
@@ -3316,70 +3343,15 @@ func (c *TransferChain) cleanupReplacedOldTargets(
 	}
 }
 
-// cleanupOldCompanionSubtitles 扫描旧目标（旧 .strm 或旧本地视频）所在目录，
-// 安全清理严格以旧目标去后缀基础名为前缀（strings.HasPrefix(base, oldStem+".")）的旧伴生字幕文件，
-// 绝不触碰新版伴生字幕、目录内其他集文件或下载保种源文件。
-func cleanupOldCompanionSubtitles(oldTargetPath, newTargetPath, srcPath string, protectedPaths []string) int {
-	cleanOld := filepath.Clean(strings.TrimSpace(oldTargetPath))
-	if !filepath.IsAbs(cleanOld) || cleanOld == "/" || cleanOld == "." {
-		return 0
+// cleanupOldMediaSidecars 扫描旧目标（旧 .strm 或旧本地视频）所在目录，
+// 复用统一伴生原语安全清理同 stem 旧伴生字幕/音轨（含 .mka）及刮削/探测伴生（.nfo、-thumb.*、-mediainfo.json 等），
+// 绝不触碰新版伴生文件、目录内其他更长主文件或下载保种源文件。
+func cleanupOldMediaSidecars(oldTargetPath, newTargetPath, srcPath string, protectedPaths []string) (removedSubs int, removedAssets int) {
+	candidates := findSiblingMediaSidecarsWithExtra(oldTargetPath, true, true, newTargetPath)
+	if len(candidates) == 0 {
+		return 0, 0
 	}
-	dir := filepath.Dir(cleanOld)
-	base := filepath.Base(cleanOld)
-	ext := filepath.Ext(base)
-	oldStem := strings.TrimSuffix(base, ext)
-	if oldStem == "" || dir == "" || dir == "/" || dir == "." {
-		return 0
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
-		return 0
-	}
-
-	// 收集目录内其他存活主文件（视频 / .strm）基础名，防止旧基础名恰好是另一更长文件名的前缀时误删对方伴生字幕
-	var otherPrimaryStems []string
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if name == base {
-			continue
-		}
-		entExt := filepath.Ext(name)
-		if strings.EqualFold(entExt, ".strm") || IsSupportedLocalVideoExt(entExt) {
-			if st := strings.TrimSuffix(name, entExt); st != "" && st != oldStem {
-				otherPrimaryStems = append(otherPrimaryStems, st)
-			}
-		}
-	}
-	if strings.TrimSpace(newTargetPath) != "" {
-		cleanNew := filepath.Clean(strings.TrimSpace(newTargetPath))
-		if sameLocalPathString(filepath.Dir(cleanNew), dir) {
-			newBase := filepath.Base(cleanNew)
-			if newStem := strings.TrimSuffix(newBase, filepath.Ext(newBase)); newStem != "" && newStem != oldStem {
-				otherPrimaryStems = append(otherPrimaryStems, newStem)
-			}
-		}
-	}
-
-	prefix := oldStem + "."
-	removed := 0
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if !isLocalSubtitleExt(filepath.Ext(name)) {
-			continue
-		}
-		if !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		candPath := filepath.Join(dir, name)
+	for _, candPath := range candidates {
 		if sameLocalPathString(candPath, srcPath) || sameLocalPathString(candPath, newTargetPath) {
 			continue
 		}
@@ -3393,21 +3365,15 @@ func cleanupOldCompanionSubtitles(oldTargetPath, newTargetPath, srcPath string, 
 		if isProtected {
 			continue
 		}
-		belongsToOther := false
-		for _, otherStem := range otherPrimaryStems {
-			if len(otherStem) > len(oldStem) && strings.HasPrefix(name, otherStem+".") {
-				belongsToOther = true
-				break
+		if err := os.Remove(candPath); err == nil {
+			if IsSupportedLocalCompanionExt(filepath.Ext(candPath)) {
+				removedSubs++
+			} else {
+				removedAssets++
 			}
 		}
-		if belongsToOther {
-			continue
-		}
-		if err := os.Remove(candPath); err == nil {
-			removed++
-		}
 	}
-	return removed
+	return removedSubs, removedAssets
 }
 
 func isSafeDeletableLocalSource(cleanPath string, proj domain.PathProjector) bool {
@@ -3511,60 +3477,10 @@ func cleanupMovedEmptySourceParents(dir, sourceRoot string, proj domain.PathProj
 		// 未明确指定来源下载根目录时，绝不向上清理父目录，防止误删用户下载挂载根目录
 		return
 	}
-	realStopRoot := stopRoot
-	if resolved, err := filepath.EvalSymlinks(stopRoot); err == nil && resolved != "" {
-		realStopRoot = filepath.Clean(resolved)
+	guardProtectedRoots := func(cur string) bool {
+		return !isSafeDeletableLocalSource(cur, proj)
 	}
-	cur := filepath.Clean(strings.TrimSpace(dir))
-	for i := 0; i < 6; i++ {
-		if !isSafeDeletableLocalSource(cur, proj) {
-			return
-		}
-		if sameLocalPathString(cur, stopRoot) || sameLocalPathString(cur, realStopRoot) {
-			return
-		}
-		rel, rerr := filepath.Rel(stopRoot, cur)
-		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
-			return
-		}
-		fi, lerr := os.Lstat(cur)
-		if lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-			return
-		}
-		if realCur, err := filepath.EvalSymlinks(cur); err == nil {
-			realCur = filepath.Clean(realCur)
-			if sameLocalPathString(realCur, realStopRoot) {
-				return
-			}
-			realRel, rrErr := filepath.Rel(realStopRoot, realCur)
-			if rrErr != nil || realRel == "." || strings.HasPrefix(realRel, "..") {
-				return
-			}
-		}
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return
-		}
-		// 仅允许清理真正空目录，或仅剩 macOS 隐藏元数据文件的目录
-		for _, e := range entries {
-			name := e.Name()
-			if name == ".DS_Store" || strings.HasPrefix(name, "._") {
-				continue
-			}
-			return
-		}
-		for _, e := range entries {
-			_ = os.Remove(filepath.Join(cur, e.Name()))
-		}
-		if err := os.Remove(cur); err != nil {
-			return
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return
-		}
-		cur = parent
-	}
+	CleanupHarmlessSourceDirParents(dir, []string{stopRoot}, guardProtectedRoots)
 }
 
 // cleanupMovedLocalSource 在跨存储「移动模式」上传并落盘成功后，安全删除本地源文件及伴生文件。
@@ -3623,6 +3539,9 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 		strmDir = filepath.Dir(filepath.Clean(strmPath))
 	}
 	removedComps := 0
+	var compDirs []string
+	seenCompDir := make(map[string]struct{}, len(task.CompanionFiles))
+	srcDir := filepath.Dir(cleanSrc)
 	for _, comp := range task.CompanionFiles {
 		cleanComp := filepath.Clean(strings.TrimSpace(comp.SrcPath))
 		if !isSafeDeletableLocalSource(cleanComp, proj) || sameLocalPathString(cleanComp, cleanSrc) {
@@ -3636,9 +3555,19 @@ func (c *TransferChain) cleanupMovedLocalSource(ctx context.Context, task Transf
 		}
 		if cerr := os.Remove(cleanComp); cerr == nil {
 			removedComps++
+			compDir := filepath.Dir(cleanComp)
+			if compDir != "" && compDir != "." && !sameLocalPathString(compDir, srcDir) {
+				if _, dup := seenCompDir[compDir]; !dup {
+					seenCompDir[compDir] = struct{}{}
+					compDirs = append(compDirs, compDir)
+				}
+			}
 		}
 	}
-	cleanupMovedEmptySourceParents(filepath.Dir(cleanSrc), task.SourceRoot, proj)
+	for _, compDir := range compDirs {
+		cleanupMovedEmptySourceParents(compDir, task.SourceRoot, proj)
+	}
+	cleanupMovedEmptySourceParents(srcDir, task.SourceRoot, proj)
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("移动模式已清理本地源文件：%s", cleanSrc),
 			"src", cleanSrc, "removed_companions", removedComps)
@@ -4296,80 +4225,16 @@ func IsSupportedLocalCompanionExt(ext string) bool {
 }
 
 // FindSiblingLocalCompanions 扫描与单个本地视频文件同目录、严格同 stem 的伴生字幕/音轨文件。
-// 复用 supportedCompanionExts 与 matchCompanionStemPrefix 规则，并排除属于同目录其他更长主视频/STRM 文件的伴生文件，
-// 绝不误匹配诸如 Movie-part2.srt、Movie (Director Cut).srt 或其他集数的字幕文件。
+// 内部委托统一原语 FindSiblingMediaSidecars（仅本地视频、不含刮削资产），保持向后兼容。
 func FindSiblingLocalCompanions(videoPath string) []string {
 	cleanVideo := filepath.Clean(strings.TrimSpace(videoPath))
 	if !filepath.IsAbs(cleanVideo) || cleanVideo == "/" || cleanVideo == "." {
 		return nil
 	}
-	base := filepath.Base(cleanVideo)
-	ext := filepath.Ext(base)
-	if !IsSupportedLocalVideoExt(ext) {
+	if !IsSupportedLocalVideoExt(filepath.Ext(filepath.Base(cleanVideo))) {
 		return nil
 	}
-	videoStem := strings.TrimSuffix(base, ext)
-	if videoStem == "" {
-		return nil
-	}
-	dir := filepath.Dir(cleanVideo)
-	if dir == "" || dir == "/" || dir == "." {
-		return nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
-		return nil
-	}
-
-	// 收集同目录其他存活主文件（视频 / .strm）基础名，防止当前 stem 恰好是另一更长主文件名的前缀时误删对方伴生文件
-	var otherPrimaryStems []string
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.EqualFold(name, base) || strings.HasPrefix(name, ".") {
-			continue
-		}
-		entExt := filepath.Ext(name)
-		if strings.EqualFold(entExt, ".strm") || IsSupportedLocalVideoExt(entExt) {
-			if st := strings.TrimSuffix(name, entExt); st != "" && !strings.EqualFold(st, videoStem) {
-				otherPrimaryStems = append(otherPrimaryStems, st)
-			}
-		}
-	}
-
-	var matched []string
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if !IsSupportedLocalCompanionExt(filepath.Ext(name)) {
-			continue
-		}
-		if _, ok := matchCompanionStemPrefix(name, videoStem); !ok {
-			continue
-		}
-		belongsToOther := false
-		for _, otherStem := range otherPrimaryStems {
-			if len(otherStem) > len(videoStem) {
-				if _, ok := matchCompanionStemPrefix(name, otherStem); ok {
-					belongsToOther = true
-					break
-				}
-			}
-		}
-		if belongsToOther {
-			continue
-		}
-		matched = append(matched, filepath.Join(dir, name))
-	}
-	sort.Strings(matched)
-	return matched
+	return FindSiblingMediaSidecars(cleanVideo, false)
 }
 
 // CollectLocalVideoFilesForMedia 安全扫描本地路径下待整理的正片视频/光盘实体：

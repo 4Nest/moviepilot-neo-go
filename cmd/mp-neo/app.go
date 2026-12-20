@@ -533,10 +533,21 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			if len(targets) > 0 {
 				var firstErr error
 				seenCloud := make(map[string]bool)
+				seenCleanupDir := make(map[string]bool)
+				var dirsToCleanup []string
 				for _, item := range targets {
 					if item.StrmPath != "" {
-						if sErr := safeRemoveStrmOnly(item.StrmPath); sErr != nil && firstErr == nil {
-							firstErr = sErr
+						if sErr := safeRemoveStrmOnly(item.StrmPath); sErr != nil {
+							if firstErr == nil {
+								firstErr = sErr
+							}
+						} else {
+							cleanupStrmSidecarsInRoots(item.StrmPath, latestRoots, deleteCloud)
+							cleanDir := filepath.Dir(filepath.Clean(item.StrmPath))
+							if cleanDir != "" && !seenCleanupDir[cleanDir] {
+								seenCleanupDir[cleanDir] = true
+								dirsToCleanup = append(dirsToCleanup, cleanDir)
+							}
 						}
 					}
 					if deleteCloud && (item.CloudPath != "" || item.RemoteFileID != "") {
@@ -556,6 +567,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 						}
 					}
 				}
+				// 删完目标 .strm 后继续执行目录收尾与孤立父目录级联回收（绝不提前 return 绕过）
+				if effectiveStrmPath != "" && !strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm") {
+					if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud); dErr != nil && firstErr == nil {
+						firstErr = dErr
+					}
+					chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
+				}
+				sort.Slice(dirsToCleanup, func(i, j int) bool {
+					return len(dirsToCleanup[i]) > len(dirsToCleanup[j])
+				})
+				for _, d := range dirsToCleanup {
+					chain.CleanupOrphanLibraryParents(d, latestRoots)
+				}
 				return firstErr
 			}
 			if effectiveStrmPath != "" {
@@ -563,10 +587,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 					if sErr := safeRemoveStrmOnly(effectiveStrmPath); sErr != nil {
 						return sErr
 					}
+					cleanupStrmSidecarsInRoots(effectiveStrmPath, latestRoots, deleteCloud)
+					chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
 				} else {
-					if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots); dErr != nil {
+					if dErr := safeRemoveStrmDirectoryInRoots(delCtx, strmWriter, effectiveStrmPath, latestRoots, deleteCloud); dErr != nil {
 						return dErr
 					}
+					chain.CleanupOrphanLibraryParents(filepath.Dir(filepath.Clean(effectiveStrmPath)), latestRoots)
 				}
 			}
 			if deleteCloud && rec.CloudPath != "" {
@@ -6077,11 +6104,41 @@ func syncStrmPathGuardsAndDeletePolicy(
 	}
 }
 
+// cleanupStrmSidecarsInRoots 在允许的 STRM 根目录边界内清理单条 .strm 对应的同 stem 伴生文件。
+// includeSubtitles=true（auto_both/审批删云端）清理全套字幕+刮削资产；false（auto_strm）仅清刮削资产以保护外挂字幕。
+func cleanupStrmSidecarsInRoots(primaryPath string, allowedRoots []string, includeSubtitles bool) int {
+	if len(allowedRoots) == 0 || strings.TrimSpace(primaryPath) == "" {
+		return 0
+	}
+	var sidecars []string
+	if includeSubtitles {
+		sidecars = chain.FindSiblingMediaSidecars(primaryPath, true)
+	} else {
+		sidecars = chain.FindSiblingScrapeAssets(primaryPath)
+	}
+	removed := 0
+	for _, sc := range sidecars {
+		validPath, err := domain.ValidatePathStrictlyUnderRoots(sc, allowedRoots...)
+		if err != nil {
+			continue
+		}
+		fi, lerr := os.Lstat(validPath)
+		if lerr != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if rerr := os.Remove(validPath); rerr == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // safeRemoveStrmDirectoryInRoots 在严格白名单 STRM 根目录内安全清理剧集/电影残余目录：
 // - 目录本身已不存在（例如 Emby 删片时已先行清理或已迁移至其他分类）时幂等返回 nil；
-// - 严禁删除 STRM 根目录本身，且若目录内存在真实本地视频文件（.mkv/.mp4/.iso 等）则拒绝删除防误伤；
-// - 仅清理目录内的 .strm、常见字幕/Emby 刮削附属文件与随之变空的子目录。
-func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer, dirPath string, allowedRoots []string) error {
+// - 严禁删除 STRM 根目录本身，且若目录内存在真实本地视频文件（.mkv/.mp4/.iso/BDMV 等）则拒绝删除防误伤；
+// - 清理目录内的 .strm（及 removeSubtitles=true 时的外挂字幕/音轨）后，委托 CleanupOrphanLibraryParents
+//   安全清理刮削元数据、系统垃圾并向上级联回收孤立空目录（遇未知文件 Fail-Closed 保护不动）。
+func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer, dirPath string, allowedRoots []string, removeSubtitles bool) error {
 	validDir, err := domain.ValidatePathStrictlyUnderRoots(dirPath, allowedRoots...)
 	if err != nil {
 		return errors.New("目标路径未映射到允许的本地 STRM 根目录内，请先核对路径映射后再执行删除")
@@ -6098,37 +6155,54 @@ func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer
 		}
 		return statErr
 	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return errors.New("拒绝删除符号链接目录")
+	}
 	if !st.IsDir() {
-		if strmWriter != nil && strings.HasSuffix(strings.ToLower(validDir), ".strm") {
-			if err := strmWriter.SafeDeleteStrm(ctx, validDir); err != nil && !os.IsNotExist(err) {
+		if strings.HasSuffix(strings.ToLower(validDir), ".strm") {
+			if strmWriter != nil {
+				if err := strmWriter.SafeDeleteStrm(ctx, validDir); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			} else if err := os.Remove(validDir); err != nil && !os.IsNotExist(err) {
 				return err
 			}
+			cleanupStrmSidecarsInRoots(validDir, allowedRoots, removeSubtitles)
+			chain.CleanupOrphanLibraryParents(filepath.Dir(validDir), allowedRoots)
 			return nil
 		}
 		return errors.New("目标路径不是允许删除的 STRM 文件或目录")
 	}
 
 	var strmFiles []string
-	var sidecarFiles []string
-	var subDirs []string
+	var subtitleFiles []string
 	var protectedVideo string
 	walkErr := filepath.WalkDir(validDir, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
-			subDirs = append(subDirs, p)
+			lowDir := strings.ToLower(strings.TrimSpace(d.Name()))
+			if lowDir == "bdmv" || lowDir == "video_ts" || chain.IsLocalBlurayDir(p) {
+				protectedVideo = d.Name()
+				return filepath.SkipAll
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
-		switch ext {
-		case ".strm":
+		if ext == ".strm" {
 			strmFiles = append(strmFiles, p)
-		case ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".iso", ".rmvb", ".webm":
+			return nil
+		}
+		if chain.IsSupportedLocalVideoExt(ext) || ext == ".webm" || ext == ".vob" || ext == ".m4v" || ext == ".mpg" || ext == ".mpeg" {
 			protectedVideo = p
 			return filepath.SkipAll
-		case ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx", ".sup", ".bif":
-			sidecarFiles = append(sidecarFiles, p)
+		}
+		if removeSubtitles && chain.IsSupportedLocalCompanionExt(ext) {
+			subtitleFiles = append(subtitleFiles, p)
 		}
 		return nil
 	})
@@ -6147,16 +6221,11 @@ func safeRemoveStrmDirectoryInRoots(ctx context.Context, strmWriter *strm.Writer
 			return err
 		}
 	}
-	for _, sc := range sidecarFiles {
-		_ = os.Remove(sc)
+	for _, sub := range subtitleFiles {
+		_ = os.Remove(sub)
 	}
-	// 由深到浅移除已变空的子目录与目标目录本身（os.Remove 仅在目录完全为空时成功）
-	sort.Slice(subDirs, func(i, j int) bool {
-		return len(subDirs[i]) > len(subDirs[j])
-	})
-	for _, d := range subDirs {
-		_ = os.Remove(d)
-	}
+	// 委托统一媒体库孤立元数据与空目录级联回收原语（遇未知文件自动 Fail-Closed 停住不删）
+	chain.CleanupOrphanLibraryParents(validDir, allowedRoots)
 	return nil
 }
 

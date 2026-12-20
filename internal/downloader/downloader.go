@@ -999,10 +999,13 @@ func CleanupEmptyDirTree(startDirs []string, rootDir string) int {
 				break
 			}
 
-			info, statErr := os.Stat(current)
-			if statErr != nil || !info.IsDir() {
-				current = parent
-				continue
+			info, statErr := os.Lstat(current)
+			if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				if statErr != nil && os.IsNotExist(statErr) {
+					current = parent
+					continue
+				}
+				break
 			}
 
 			entries, readErr := os.ReadDir(current)
