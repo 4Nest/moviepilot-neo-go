@@ -386,6 +386,11 @@ func (p *WebhookProcessor) SetSyncDeletePolicy(pol SyncDeletePolicy) {
 		pol.AllowedStrmRoots = cleanedRoots
 	}
 	p.mu.Lock()
+	// B-13：当配置刷新未显式传入 AllowedStrmRoots 且 LocalStrmRoot 未变更时，原子保留现有多目录白名单，
+	// 避免刷新窗口期瞬态丢失 AllowedStrmRoots 导致合法多映射目录被误判越界拦截。
+	if pol.AllowedStrmRoots == nil && p.policyConfigured && len(p.policy.AllowedStrmRoots) > 0 && pol.LocalStrmRoot == p.policy.LocalStrmRoot {
+		pol.AllowedStrmRoots = append([]string(nil), p.policy.AllowedStrmRoots...)
+	}
 	p.policy = pol
 	p.policyConfigured = true
 	p.DeleteConfirmEnabled = pol.Enabled
@@ -1021,9 +1026,11 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 		CreatedAt:  time.Now(),
 	}
 
-	// 自动模式并发去重：若相同删片目标已在活跃执行中，直接复用活跃记录，防止 Emby 重试产生重复入库与并发冲撞
+	// 并发与幂等去重（B-13）：
+	// 1) 无论自动模式还是 confirm 模式，若相同删片目标已在活跃执行中，直接复用活跃记录，防止并发冲撞；
+	// 2) confirm 模式下若已存在同 targetKey 的 pending 确认单，直接幂等复用已有待审批记录，不重复建单或重发通知。
 	targetKey := deleteTargetDedupKey(rec)
-	if (pol.Mode == SyncDeleteModeAutoStrm || pol.Mode == SyncDeleteModeAutoBoth) && targetKey != "" {
+	if targetKey != "" {
 		if activeID, exists := p.findInFlightByTarget(targetKey); exists {
 			if p.Logger != nil {
 				p.Logger.InfoContext(ctx, fmt.Sprintf("相同 Emby 同步删除目标正在执行中，已忽略重复触发：%s", rec.ItemName),
@@ -1035,6 +1042,20 @@ func (p *WebhookProcessor) HandleWebhook(ctx context.Context, ev *WebhookEvent) 
 			rec.ID = activeID
 			rec.Status = "executing"
 			return rec, nil
+		}
+		if pol.Mode == SyncDeleteModeConfirm {
+			if pendings, lerr := p.ConfirmStore.ListPending(ctx); lerr == nil {
+				for i := range pendings {
+					if deleteTargetDedupKey(&pendings[i]) == targetKey {
+						if p.Logger != nil {
+							p.Logger.InfoContext(ctx, fmt.Sprintf("相同 Emby 删片确认单已存在，已按幂等去重复用：%s", rec.ItemName),
+								"server", rec.ServerName, "title", rec.ItemName, "existing_confirm_id", pendings[i].ID, "strm_path", rec.StrmPath)
+						}
+						existing := pendings[i]
+						return &existing, nil
+					}
+				}
+			}
 		}
 	}
 
@@ -1374,7 +1395,13 @@ func (p *WebhookProcessor) ApproveDelete(ctx context.Context, id int64, deleteCl
 	if p.ConfirmStore == nil {
 		return nil, ErrDeleteNotPending
 	}
-	if !p.acquireDeleteSlot(id, "") {
+	// B-13：审批占位前先查询记录计算有效 targetKey，防止同目标多条确认单或与自动删除并发冲撞
+	preRec, preErr := p.ConfirmStore.GetByID(ctx, id)
+	if preErr != nil || preRec == nil {
+		return nil, ErrDeleteNotPending
+	}
+	targetKey := deleteTargetDedupKey(preRec)
+	if !p.acquireDeleteSlot(id, targetKey) {
 		return nil, ErrDeleteNotPending
 	}
 
@@ -1488,7 +1515,13 @@ func (p *WebhookProcessor) RejectDelete(ctx context.Context, id int64) (*DeleteC
 	if p.ConfirmStore == nil {
 		return nil, ErrDeleteNotPending
 	}
-	if !p.acquireDeleteSlot(id, "") {
+	// B-13：审批占位前先查询记录计算有效 targetKey，防止同目标多条确认单或与自动删除并发冲撞
+	preRec, preErr := p.ConfirmStore.GetByID(ctx, id)
+	if preErr != nil || preRec == nil {
+		return nil, ErrDeleteNotPending
+	}
+	targetKey := deleteTargetDedupKey(preRec)
+	if !p.acquireDeleteSlot(id, targetKey) {
 		return nil, ErrDeleteNotPending
 	}
 	defer p.releaseDeleteSlot(id)

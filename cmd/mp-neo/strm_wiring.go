@@ -490,7 +490,19 @@ func applyStrmRuntimeConfig(
 				continue
 			}
 			seen[key] = true
+			cid := ""
+			cleanCloudDir := path.Clean("/" + strings.TrimSpace(m.CloudDir))
+			if cleanCloudDir == "/" {
+				cid = "0"
+			} else if database != nil {
+				if rec, gerr := database.GetCloudFileCacheByPath(ctx, "u115", cleanCloudDir); gerr == nil && rec != nil && rec.IsDir {
+					if fid := strings.TrimSpace(rec.RemoteFileID); fid != "" && fid != "0" {
+						cid = fid
+					}
+				}
+			}
 			watchRoots = append(watchRoots, cloud115.WatchRoot{
+				CID:       cid,
 				CloudPath: m.CloudDir,
 			})
 		}

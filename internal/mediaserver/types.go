@@ -207,8 +207,8 @@ func (s *MemoryDeleteConfirmStore) Create(_ context.Context, rec *DeleteConfirmR
 
 func (s *MemoryDeleteConfirmStore) GetByID(_ context.Context, id int64) (*DeleteConfirmRecord, error) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	r := s.records[id]
-	s.mu.RUnlock()
 	if r == nil {
 		return nil, nil
 	}

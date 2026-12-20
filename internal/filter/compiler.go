@@ -1710,7 +1710,7 @@ func evaluateCompiledProfileChainWithErr(
 				if w.regexPat.err != nil {
 					matchErr = w.regexPat.err
 				} else {
-					matched, matchErr = w.regexPat.matcher.MatchString(ctx.combined)
+					matched, matchErr = w.regexPat.matcher.MatchString(ctx.getPatternText())
 				}
 			}
 
@@ -1926,7 +1926,7 @@ func evaluateCompiledChainWithErr(
 			if w.regexPat.err != nil {
 				matchErr = w.regexPat.err
 			} else {
-				matched, matchErr = w.regexPat.matcher.MatchString(ctx.combined)
+				matched, matchErr = w.regexPat.matcher.MatchString(ctx.getPatternText())
 			}
 		}
 
@@ -2187,7 +2187,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 		if tier.matchRegex.err != nil {
 			return false, nil
 		}
-		ok, err := tier.matchRegex.matcher.MatchString(ctx.combined)
+		ok, err := tier.matchRegex.matcher.MatchString(ctx.getPatternText())
 		if err != nil || !ok {
 			return false, nil
 		}

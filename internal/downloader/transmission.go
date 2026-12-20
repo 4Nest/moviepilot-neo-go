@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"path"
 	"strings"
@@ -264,12 +263,7 @@ func trStatusName(code int) string {
 
 func (t *TransmissionClient) rawToItem(r trRawTorrent) TorrentItem {
 	rawState := trStatusName(r.Status)
-	pct := math.Round(r.PercentDone*10000.0) / 100.0
-	if pct < 0 {
-		pct = 0
-	} else if pct > 100 {
-		pct = 100
-	}
+	pct := progressRatioToPercent(r.PercentDone)
 	completedBytes := max(int64(0), r.TotalSize-r.LeftUntilDone)
 	isPaused := r.Status == 0
 	isCompleted := r.Status == 5 || r.Status == 6 || (r.Status == 0 && r.PercentDone >= 1.0)
@@ -709,7 +703,7 @@ func (t *TransmissionClient) GetTorrentFiles(ctx context.Context, hash string) (
 	for i, f := range tr.Files {
 		var pct float64
 		if f.Length > 0 {
-			pct = math.Round(float64(f.BytesCompleted)/float64(f.Length)*10000.0) / 100.0
+			pct = progressBytesToPercent(f.BytesCompleted, f.Length)
 		}
 		wanted := true
 		prio := 0

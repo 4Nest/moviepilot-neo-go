@@ -47,6 +47,7 @@ type managedPlugin struct {
 	state              string
 	enabled            bool
 	runtime            pluginRuntime
+	runtimeGen         uint64
 	startedAt          time.Time
 	consecutiveCrashes int
 	lastError          string
@@ -415,6 +416,7 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	oldEvCancel := mp.eventCancel
 	oldEvDone := mp.eventDone
 	mp.runtime = rt
+	mp.runtimeGen++
 	mp.startedAt = time.Now()
 	mp.state = StateRunning
 	mp.enabled = initResp.Enabled
@@ -679,6 +681,9 @@ func (m *Manager) cleanupAfterExit(mp *managedPlugin, exitErr error) {
 	}
 	m.clearPluginCronInFlight(pluginID)
 	if rt != nil {
+		if cli := rt.Client(); cli != nil {
+			cli.CloseIdleConnections()
+		}
 		rt.CloseStdin()
 		if tok := rt.Token(); tok != "" {
 			m.unregisterPluginToken(tok)

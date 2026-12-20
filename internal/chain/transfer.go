@@ -1423,6 +1423,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			if pendingCloudDelete != nil {
 				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
 					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, pendingCloudDelete.RemoteFileID, cloudPath, pendingCloudDelete.IsDir); derr != nil {
+						if ctx.Err() != nil || errors.Is(derr, context.Canceled) {
+							return nil, derr
+						}
 						return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理%s旧原盘目录失败: %w", cloudStorageDisplayName(storageSlug), derr), startedAt)
 					}
 				}
@@ -3215,9 +3218,9 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	}
 
 	finalOutcome, finalErr = c.executeCloud115BlurayDir(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
-	if finalErr != nil && bgCtx.Err() != nil {
-		// 若执行途中因用户取消/服务停机中断，确保按统一语义处理历史记录
-		if c.IsClosing() || (c.bgCtx != nil && c.bgCtx.Err() != nil) {
+	if finalErr != nil && (bgCtx.Err() != nil || errors.Is(finalErr, context.Canceled)) {
+		// 若执行途中因用户取消/服务停机/静默抢占中断，确保按统一语义处理历史记录
+		if c.IsClosing() || (c.bgCtx != nil && c.bgCtx.Err() != nil) || (ctrl != nil && ctrl.silentCancel.Load()) {
 			finalOutcome = nil
 			finalErr = context.Canceled
 		} else if finalOutcome == nil || finalOutcome.TransferID == 0 {
@@ -3294,6 +3297,9 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		return nil
 	})
 	if walkErr != nil {
+		if ctx.Err() != nil || errors.Is(walkErr, context.Canceled) {
+			return nil, walkErr
+		}
 		return c.failTask(ctx, task, outcome, fmt.Errorf("扫描 BDMV 目录失败: %w", walkErr), startedAt)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].relPath < files[j].relPath })
@@ -3340,9 +3346,12 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		sort.Strings(orderedDirs)
 		for _, dirPath := range orderedDirs {
 			if err := ctx.Err(); err != nil {
-				return c.failTask(ctx, task, outcome, err, startedAt)
+				return nil, err
 			}
 			if err := ensurer.EnsureCloudFolder(ctx, storageSlug, dirPath); err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return nil, err
+				}
 				return c.failTask(ctx, task, outcome, fmt.Errorf("云端补齐 BDMV 目录失败(%s): %w", dirPath, err), startedAt)
 			}
 		}
@@ -3358,7 +3367,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	)
 	for idx, f := range files {
 		if err := ctx.Err(); err != nil {
-			return c.failTask(ctx, task, outcome, err, startedAt)
+			return nil, err
 		}
 		targetFileCloud := path.Join(cloudPath, f.relPath)
 		var (
@@ -3376,6 +3385,9 @@ func (c *TransferChain) executeCloud115BlurayDir(
 			upRes, uerr = c.deps.CloudExec.UploadToCloud(ctx, storageSlug, f.absPath, targetFileCloud)
 		}
 		if uerr != nil {
+			if ctx.Err() != nil || errors.Is(uerr, context.Canceled) {
+				return nil, uerr
+			}
 			return c.failTask(ctx, task, outcome, fmt.Errorf("上传 BDMV 文件失败(%s): %w", f.relPath, uerr), startedAt)
 		}
 		if upRes == nil || !upRes.Rapid {
@@ -3439,6 +3451,9 @@ func (c *TransferChain) executeCloud115BlurayDir(
 
 	tid, herr := c.recordHistory(ctx, task, cloudPath, storageSlug, true, "")
 	if herr != nil {
+		if ctx.Err() != nil || errors.Is(herr, context.Canceled) {
+			return nil, herr
+		}
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
 	outcome.TransferID = tid

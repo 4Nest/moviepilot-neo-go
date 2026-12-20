@@ -2387,15 +2387,25 @@ func (m *Manager) GetPluginConfig(ctx context.Context, pluginID string) (map[str
 }
 
 // SavePluginConfig 保存配置并实时向运行中插件重发 Init 热生效；若 Init 失败自动回滚至旧配置与旧内存快照。
+// B-12：加持 pluginOpLock 与 Start/Stop/Restart/Uninstall 严格串行，并校验 runtime 实例代际，
+// 杜绝并发重启/卸载导致误回滚或旧 Init 响应污染新实例。
 func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map[string]any) error {
-	mp := m.findPlugin(pluginID)
-	ns := pluginID
+	canonicalID := strings.TrimSpace(pluginID)
+	if initial := m.findPlugin(pluginID); initial != nil {
+		canonicalID = initial.getManifest().ID
+	}
+	opLock := m.pluginOpLock(canonicalID)
+	opLock.Lock()
+	defer opLock.Unlock()
+
+	mp := m.findPlugin(canonicalID)
+	ns := canonicalID
 	if mp != nil {
 		ns = mp.getManifest().StorageNamespace
 	}
-	lock := m.pluginInstallLock("cfg:" + strings.ToLower(strings.TrimSpace(ns)))
-	lock.Lock()
-	defer lock.Unlock()
+	cfgLock := m.pluginInstallLock("cfg:" + strings.ToLower(strings.TrimSpace(ns)))
+	cfgLock.Lock()
+	defer cfgLock.Unlock()
 
 	// BUG-252：读取旧配置快照失败时必须 fail-closed 立即中止保存，严禁以空 map 作为回滚快照覆盖持久化旧配置。
 	oldCfg, oldErr := m.getConfig(ctx, ns)
@@ -2415,9 +2425,14 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 	}
 	mp.mu.RLock()
 	rt := mp.runtime
+	gen := mp.runtimeGen
 	state := mp.state
 	manifest := mp.manifest
+	uninstalled := mp.uninstalled
 	mp.mu.RUnlock()
+	if uninstalled {
+		return nil
+	}
 	if state == StateRunning && rt != nil && rt.Client() != nil {
 		dataDir, tempDir, _ := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
 		initCtx, initCancel := withDefaultTimeout(ctx, DefaultInternalCallTimeout)
@@ -2442,7 +2457,15 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			}
 			initFailErr = fmt.Errorf("插件 %s 配置热更新被拒绝: %s", manifest.ID, msg)
 		}
+
+		// 校验 runtime 实例指针与代际是否仍为同一运行实例，防并发退出/替换/卸载误回滚或污染新实例
+		mp.mu.Lock()
+		sameRuntime := !mp.uninstalled && mp.runtime == rt && mp.runtimeGen == gen && mp.state == StateRunning
 		if initFailErr != nil {
+			mp.mu.Unlock()
+			if !sameRuntime {
+				return initFailErr
+			}
 			// BUG-106 / BUG-252：init 失败立即回滚持久化配置与内存快照；回滚失败合并报错告警，不静默吞错
 			if rbErr := m.saveConfig(context.Background(), ns, oldSnapshot); rbErr != nil {
 				m.logHost("ERROR", "plugin:"+manifest.ID, "热更新配置失败且回滚旧配置失败", map[string]any{
@@ -2453,16 +2476,19 @@ func (m *Manager) SavePluginConfig(ctx context.Context, pluginID string, cfg map
 			}
 			return initFailErr
 		}
-		mp.mu.Lock()
-		mp.enabled = initResp.Enabled
-		if initResp.SidebarNav != nil {
-			mp.sidebarNav = initResp.SidebarNav
-		}
-		if initResp.CronJobs != nil {
-			mp.cronJobs = initResp.CronJobs
+		if sameRuntime {
+			mp.enabled = initResp.Enabled
+			if initResp.SidebarNav != nil {
+				mp.sidebarNav = initResp.SidebarNav
+			}
+			if initResp.CronJobs != nil {
+				mp.cronJobs = initResp.CronJobs
+			}
 		}
 		mp.mu.Unlock()
-		m.notifyLifecycle(manifest.ID, "config_updated")
+		if sameRuntime {
+			m.notifyLifecycle(manifest.ID, "config_updated")
+		}
 	}
 	return nil
 }
