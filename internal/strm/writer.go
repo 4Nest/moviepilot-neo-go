@@ -1680,9 +1680,10 @@ func atomicWriteFileOpts(dst string, data []byte, perm os.FileMode, mtime time.T
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	rnd := make([]byte, 6)
+	rnd := make([]byte, 8)
 	_, _ = rand.Read(rnd)
-	tmpPath := filepath.Join(dir, "."+filepath.Base(dst)+".tmp."+hex.EncodeToString(rnd))
+	// LOOP8-05：使用固定短临时名（与目标文件名长度完全解耦，28B），避免 238–240B 合法文件名触发 ENAMETOOLONG
+	tmpPath := filepath.Join(dir, ".mp-neo.tmp."+hex.EncodeToString(rnd))
 
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
@@ -1766,6 +1767,7 @@ func (w *Writer) RewriteExistingKeepMtimeWithTemplate(ctx context.Context, overr
 	}
 	localCfg.URLTemplate = strings.TrimSpace(overrideTemplate)
 	renderWriter := Writer{cfg: localCfg}
+	allowedRoots := localCfg.effectiveStrmRoots()
 
 	lister, ok := store.(StrmRecordCursorLister)
 	if !ok || lister == nil {
@@ -1811,13 +1813,38 @@ func (w *Writer) RewriteExistingKeepMtimeWithTemplate(ctx context.Context, overr
 						missing.Add(1)
 						continue
 					}
+					cleanTarget, verr := w.ValidateTargetPath(p)
+					if verr == nil && len(allowedRoots) > 0 {
+						cleanTarget, verr = domain.ValidatePathStrictlyUnderRoots(cleanTarget, allowedRoots...)
+					}
+					if verr != nil {
+						failed.Add(1)
+						errMu.Lock()
+						lastErr = fmt.Sprintf("%s: %v", p, verr)
+						errMu.Unlock()
+						continue
+					}
 					func(targetPath string, r domain.StrmRecord) {
 						unlockPath := w.lockPath(targetPath)
 						defer unlockPath()
 
-						info, serr := os.Stat(targetPath)
+						info, serr := os.Lstat(targetPath)
 						if serr != nil {
-							missing.Add(1)
+							if errors.Is(serr, os.ErrNotExist) {
+								missing.Add(1)
+								return
+							}
+							failed.Add(1)
+							errMu.Lock()
+							lastErr = fmt.Sprintf("%s: %v", targetPath, serr)
+							errMu.Unlock()
+							return
+						}
+						if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+							failed.Add(1)
+							errMu.Lock()
+							lastErr = fmt.Sprintf("%s: 拒绝重写软链接或非常规文件", targetPath)
+							errMu.Unlock()
 							return
 						}
 						rel := domain.MediaRelPath(r.MediaRelPath)
@@ -1844,7 +1871,7 @@ func (w *Writer) RewriteExistingKeepMtimeWithTemplate(ctx context.Context, overr
 							return
 						}
 						updated.Add(1)
-					}(p, rec)
+					}(cleanTarget, rec)
 				}
 			}()
 		}

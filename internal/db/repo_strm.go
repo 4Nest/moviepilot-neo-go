@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -350,9 +353,80 @@ const deleteStaleSameRemoteFileSQL = `
 	  AND (share_code IS NULL OR share_code = '')
 `
 
+const maxStrmUpsertRetries = 3
+
+// strmRemoteFileLockKey 将 (storage_slug, remote_file_id) 映射为稳定的 64 位事务级咨询锁键，
+// 用于在 PostgreSQL READ COMMITTED 下串行化同一远端文件的 DELETE + INSERT ON CONFLICT(strm_path) 收敛流程。
+func strmRemoteFileLockKey(storageSlug, remoteFileID string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("strm_rf:"))
+	_, _ = h.Write([]byte(storageSlug))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(remoteFileID))
+	return int64(h.Sum64())
+}
+
+// isStrmUpsertRetryable 判断错误是否属于并发写入同一 (storage_slug, remote_file_id) 触发的可重试唯一约束/死锁冲突。
+func isStrmUpsertRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "23505" || pgErr.Code == "40P01" {
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 23505") ||
+		strings.Contains(msg, "SQLSTATE 40P01") ||
+		strings.Contains(msg, "ux_strm_record_storage_remote_file") ||
+		strings.Contains(msg, "UNIQUE constraint failed: strm_record")
+}
+
+// withStrmUpsertRetry 对并发唯一约束/死锁错误执行有界退避重试。
+func withStrmUpsertRetry(ctx context.Context, fn func() error) error {
+	var lastErr error
+	for attempt := 0; attempt <= maxStrmUpsertRetries; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == maxStrmUpsertRetries || !isStrmUpsertRetryable(err) {
+			return err
+		}
+		backoff := time.Duration(attempt+1) * 5 * time.Millisecond
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+// lockStrmRemoteFileKeysPG 在 PostgreSQL 事务内按严格升序去重获取 pg_advisory_xact_lock，防止 23505 与多键交叉死锁。
+func lockStrmRemoteFileKeysPG(ctx context.Context, tx *Tx, keys []int64) error {
+	if tx == nil || tx.dialect != DialectPostgres || len(keys) == 0 {
+		return nil
+	}
+	sorted := append([]int64(nil), keys...)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	for _, key := range sorted {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(?)`, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // UpsertStrmRecord 写入或更新 strm_record（强断言 cloud_path 严禁写入 HTTP/HTTPS URL）。
-// 当写入非分享且含 remote_file_id 的记录时，在同一事务内先淘汰同 (storage_slug, remote_file_id) 的旧不同路径行，
-// 保障 SQLite 与 PostgreSQL 17 均安全满足 ux_strm_record_storage_remote_file 部分唯一索引且不触发 23505 冲突。
+// 当写入非分享且含 remote_file_id 的记录时，在同一事务内（PG17 先持事务级咨询锁）先淘汰同 (storage_slug, remote_file_id) 的旧不同路径行，
+// 并对极端并发冲突执行有界重试，保障 SQLite 与 PostgreSQL 17 均安全满足 ux_strm_record_storage_remote_file 部分唯一索引且不触发 23505 冲突。
 func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error {
 	if rec == nil {
 		return errors.New("strm_record 不能为空")
@@ -387,18 +461,24 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 		return err
 	}
 
-	return d.WithTx(ctx, func(tx *Tx) error {
-		if _, err := tx.Exec(ctx, deleteStaleSameRemoteFileSQL, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+	lockKeys := []int64{strmRemoteFileLockKey(rec.StorageSlug, rec.RemoteFileID)}
+	return withStrmUpsertRetry(ctx, func() error {
+		return d.WithTx(ctx, func(tx *Tx) error {
+			if err := lockStrmRemoteFileKeysPG(ctx, tx, lockKeys); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, deleteStaleSameRemoteFileSQL, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, upsertStrmRecordSQL,
+				rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
+				rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
+				rec.Source, tid, rec.CloudUploaded,
+				rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+				now,
+			)
 			return err
-		}
-		_, err := tx.Exec(ctx, upsertStrmRecordSQL,
-			rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
-			rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-			rec.Source, tid, rec.CloudUploaded,
-			rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
-			now,
-		)
-		return err
+		})
 	})
 }
 
@@ -415,51 +495,66 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 			end = len(recs)
 		}
 		batch := recs[start:end]
-		if err := d.WithTx(ctx, func(tx *Tx) error {
-			dedupeStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(deleteStaleSameRemoteFileSQL))
-			if err != nil {
+		var lockKeys []int64
+		for _, rec := range batch {
+			if rec == nil {
+				continue
+			}
+			if err := domain.AssertNotHTTPURL(rec.CloudPath); err != nil {
 				return err
 			}
-			defer dedupeStmt.Close()
-			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(upsertStrmRecordSQL))
-			if err != nil {
-				return err
+			rec.StorageSlug = normalizeStorageSlug(rec.StorageSlug)
+			if rec.StorageSlug == "" {
+				rec.StorageSlug = "u115"
 			}
-			defer stmt.Close()
-			for _, rec := range batch {
-				if rec == nil {
-					continue
-				}
-				if err := domain.AssertNotHTTPURL(rec.CloudPath); err != nil {
+			if rec.Source == "" {
+				rec.Source = "organize"
+			}
+			rec.UpdatedAt = now
+			if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
+				lockKeys = append(lockKeys, strmRemoteFileLockKey(rec.StorageSlug, rec.RemoteFileID))
+			}
+		}
+		if err := withStrmUpsertRetry(ctx, func() error {
+			return d.WithTx(ctx, func(tx *Tx) error {
+				if err := lockStrmRemoteFileKeysPG(ctx, tx, lockKeys); err != nil {
 					return err
 				}
-				if rec.StorageSlug == "" {
-					rec.StorageSlug = "u115"
+				dedupeStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(deleteStaleSameRemoteFileSQL))
+				if err != nil {
+					return err
 				}
-				if rec.Source == "" {
-					rec.Source = "organize"
+				defer dedupeStmt.Close()
+				stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(upsertStrmRecordSQL))
+				if err != nil {
+					return err
 				}
-				rec.UpdatedAt = now
-				var tid sql.NullInt64
-				if rec.TransferID != nil {
-					tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
-				}
-				if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
-					if _, err := dedupeStmt.ExecContext(ctx, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+				defer stmt.Close()
+				for _, rec := range batch {
+					if rec == nil {
+						continue
+					}
+					var tid sql.NullInt64
+					if rec.TransferID != nil {
+						tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
+					}
+					if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
+						if _, err := dedupeStmt.ExecContext(ctx, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
+							return err
+						}
+					}
+					if _, err := stmt.ExecContext(ctx,
+						rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
+						rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
+						rec.Source, tid, rec.CloudUploaded,
+						rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+						now,
+					); err != nil {
 						return err
 					}
 				}
-				if _, err := stmt.ExecContext(ctx,
-					rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
-					rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-					rec.Source, tid, rec.CloudUploaded,
-					rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
-					now,
-				); err != nil {
-					return err
-				}
-			}
-			return nil
+				return nil
+			})
 		}); err != nil {
 			return err
 		}

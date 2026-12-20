@@ -66,14 +66,15 @@ type TreeSynchronizer struct {
 	logger          *slog.Logger
 	nowFunc         func() time.Time
 
-	seenMu             sync.Mutex
-	seenCursorTS       int64
-	seenEventIDs       map[string]struct{}
-	pendingTruncated   bool
-	pendingCursor      int64
-	pendingOffset      int
-	pendingDateFilter  string
-	pendingEvents      []lifeEventItem
+	seenMu               sync.Mutex
+	seenCursorTS         int64
+	seenEventIDs         map[string]struct{}
+	pendingTruncated     bool
+	pendingCursor        int64
+	pendingOffset        int
+	pendingDateFilter    string
+	pendingCapturedMaxTS int64
+	pendingEvents        []lifeEventItem
 }
 
 const maxPendingLifeEvents = 10000
@@ -663,15 +664,18 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	resuming := s.pendingTruncated && s.pendingCursor == cursor && s.pendingOffset > 0
 	startOffset := 0
 	var carriedEvents []lifeEventItem
+	capturedMaxTS := int64(0)
 	if resuming {
 		startOffset = s.pendingOffset
 		dateFilter = s.pendingDateFilter
+		capturedMaxTS = s.pendingCapturedMaxTS
 		carriedEvents = append([]lifeEventItem(nil), s.pendingEvents...)
 	} else if s.pendingTruncated {
 		s.pendingTruncated = false
 		s.pendingCursor = 0
 		s.pendingOffset = 0
 		s.pendingDateFilter = ""
+		s.pendingCapturedMaxTS = 0
 		s.pendingEvents = nil
 	}
 	s.seenMu.Unlock()
@@ -752,15 +756,23 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			s.pendingCursor = 0
 			s.pendingOffset = 0
 			s.pendingDateFilter = ""
+			s.pendingCapturedMaxTS = 0
 			s.pendingEvents = nil
 			s.seenMu.Unlock()
 			return nil, fmt.Errorf("115 LifeEvent 续传暂存事件超过上限(%d)，已中止以防乱序回放", maxPendingLifeEvents)
+		}
+		nextCapturedMaxTS := capturedMaxTS
+		for _, ev := range allReverse {
+			if ev.UpdateTime > nextCapturedMaxTS {
+				nextCapturedMaxTS = ev.UpdateTime
+			}
 		}
 		s.seenMu.Lock()
 		s.pendingTruncated = true
 		s.pendingCursor = cursor
 		s.pendingOffset = offset
 		s.pendingDateFilter = dateFilter
+		s.pendingCapturedMaxTS = nextCapturedMaxTS
 		s.pendingEvents = allReverse
 		s.seenMu.Unlock()
 		if logger := s.activeLogger(); logger != nil {
@@ -984,6 +996,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	s.pendingCursor = 0
 	s.pendingOffset = 0
 	s.pendingDateFilter = ""
+	s.pendingCapturedMaxTS = 0
 	s.pendingEvents = nil
 	s.seenMu.Unlock()
 
@@ -992,10 +1005,12 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		s.recordSeenAtCursor(effectiveMaxTS, boundaryIDs)
 	}
 
-	// 跨午夜安全护栏（B-04）：
-	// 若本次查询携带的 dateFilter 是过去的某一天（如 23:59 截断后在次日 00:02 完成续传），
-	// 本次结果仅覆盖 dateFilter 当天而未包含次日 00:00:00 起的新事件，严禁将游标推进至 now-60 越过午夜丢失当日事件！
-	// 仅推进至 dateFilter 范围内的有效事件时间（不超过该日 23:59:59），下轮因 cursorDay != nowDay 将自动以无 dateFilter 补拉新日事件。
+	// 跨午夜与同日续传安全护栏（B-04 / LOOP8-01）：
+	// 1. 若本次查询携带的 dateFilter 是过去的某一天（如 23:59 截断后在次日 00:02 完成续传），
+	//    本次结果仅覆盖 dateFilter 当天而未包含次日 00:00:00 起的新事件，严禁将游标推进至 now-60 越过午夜丢失当日事件！
+	// 2. 若本轮是分页截断续传追平（resuming == true），本轮仅从 pendingOffset 向旧事件翻页而未重拉 offset=0 顶部区间，
+	//    Round 1 开始到本轮结束之间到达的新事件尚未消费，同样严禁用 now-60 越过已捕获顶部上限 effectiveMaxTS / capturedMaxTS，
+	//    仅推进至实际已消费的 effectiveMaxTS（保留同秒 boundaryIDs 去重），让下一轮从 offset=0 自然补拉截断期间新增事件。
 	crossedMidnightFiltered := dateFilter != "" && dateFilter != nowDay
 	if crossedMidnightFiltered {
 		if dayStart, perr := time.ParseInLocation("2006-01-02", dateFilter, cloud115CST); perr == nil {
@@ -1007,8 +1022,15 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		if effectiveMaxTS <= 0 {
 			effectiveMaxTS = cursor
 		}
+	} else if resuming {
+		if capturedMaxTS > 0 && effectiveMaxTS > capturedMaxTS {
+			effectiveMaxTS = capturedMaxTS
+		}
+		if effectiveMaxTS <= 0 {
+			effectiveMaxTS = cursor
+		}
 	} else {
-		// 未跨午夜或已做跨日无 dateFilter 查询：安全推进游标至 now-60（留出 60s 服务端写入/时钟余量），避免闲置多天后误触断层自愈
+		// 非续传且未跨午夜（或已做跨日无 dateFilter 查询）：安全推进游标至 now-60（留出 60s 服务端写入/时钟余量），避免闲置多天后误触断层自愈
 		if effectiveMaxTS == 0 {
 			effectiveMaxTS = now
 		} else if safeAdvance := now - 60; safeAdvance > effectiveMaxTS {
