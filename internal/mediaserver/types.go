@@ -101,6 +101,7 @@ type MediaPresence struct {
 	MovieExists    bool          // 电影已存在
 	SeasonEpisodes map[int][]int // 剧集各季已存在集号（季号 -> 升序去重集号）
 	MatchedItems   []MediaItem   // 本次实时命中的媒体条目（供回写 mediaserveritem 保持本地缓存鲜活）
+	FailedServers  []string      // 本次实时查询失败/离线的媒体服务器实例名称（升序去重，供上层按实例回退本地快照）
 }
 
 // Statistic 描述媒体服务器统计数。
