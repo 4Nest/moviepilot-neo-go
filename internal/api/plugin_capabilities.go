@@ -25,6 +25,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
@@ -44,6 +45,7 @@ const pluginStorageStreamTTL = 5 * time.Minute
 
 // PluginCapabilitiesDeps 汇总阶段 A + 阶段 B 装配 pluginhost.Capabilities 所需的全部宿主组件。
 type PluginCapabilitiesDeps struct {
+	Config                 *config.Manager
 	DB                     *db.DB
 	Logs                   *logging.Manager
 	Bus                    domain.EventBus
@@ -125,6 +127,12 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	caps.LibraryExists = &pluginLibraryExistsAdapter{
 		db: deps.DB,
 	}
+	caps.Library = &pluginLibraryAdapter{
+		db:         deps.DB,
+		ms:         deps.MediaServer,
+		cfg:        deps.Config,
+		signSecret: deps.StreamSignSecret,
+	}
 	caps.NetFetch = &pluginNetFetchAdapter{
 		proxyURLProvider: deps.ProxyURLProvider,
 		directClient:     deps.HTTPClient,
@@ -179,7 +187,7 @@ func (a *pluginDirectoryAdapter) ListDirectories(ctx context.Context) ([]plugins
 			}
 			for _, it := range arr {
 				m, ok := it.(map[string]any)
-				if !ok {
+				if !ok || !isDirectoryEntryEnabled(m) {
 					continue
 				}
 				dlStorage := strings.ToLower(strings.TrimSpace(firstNonEmptyMapStr(m, "storage", "download_storage")))
