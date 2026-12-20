@@ -1679,7 +1679,8 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 			}
 			// 对 GET 请求的 HTML 面板入口透明签发插件作用域短时资产令牌并 302 重定向到 /api/v1/plugin/assets-signed/{token}/{id}/{rest}，
 			// 使无 allow-same-origin 沙箱 iframe 内的相对子资源（.mjs/.js/.css/字体/图片）自动继承该令牌前缀而无需依赖 Cookie。
-			if req.Method == http.MethodGet && isPluginHTMLAssetPath(rest) {
+			// 仅在插件已声明并获授 ui:esm 高危权限时允许签发与重定向；未授权时直接落入 ServeAsset 返回 403 Fail-Closed。
+			if req.Method == http.MethodGet && isPluginHTMLAssetPath(rest) && s.deps.PluginManager.HasUIESMAccess(seg2) {
 				if token, err := s.deps.PluginManager.SignAssetToken(seg2, 0); err == nil {
 					rw.Header().Set("Cache-Control", "private, no-store")
 					rawSegs := strings.Split(strings.TrimLeft(rest, "/"), "/")

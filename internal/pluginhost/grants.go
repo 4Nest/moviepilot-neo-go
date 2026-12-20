@@ -148,22 +148,53 @@ func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlu
 	mp.mu.Unlock()
 }
 
+// isPermissionInRecord 判断给定授权快照记录是否包含目标权限。
+func isPermissionInRecord(rec *PluginGrantRecord, perm string) bool {
+	target := strings.TrimSpace(perm)
+	if target == "" {
+		return true
+	}
+	if rec == nil {
+		return false
+	}
+	for _, g := range rec.Granted {
+		if strings.TrimSpace(g) == target {
+			return true
+		}
+	}
+	return false
+}
+
 // isPermissionGranted 校验指定插件的授权快照是否包含某项权限（用于 host_bridge 强校验 manifest ∩ granted）。
 func (m *Manager) isPermissionGranted(mp *managedPlugin, perm string) bool {
 	if perm == "" {
 		return true
 	}
 	mp.mu.RLock()
-	defer mp.mu.RUnlock()
-	if mp.grants == nil {
+	grants := mp.grants
+	mp.mu.RUnlock()
+	return isPermissionInRecord(grants, perm)
+}
+
+// hasUIESMAccess 严格执行高危权限 ui:esm 的 A4 交集校验（manifest.Permissions ∩ PluginGrants:<id>.Granted），
+// 仅当插件在 manifest.yaml 显式声明 ui:esm 且当前已获用户授权时返回 true（Fail-Closed）。
+func (m *Manager) hasUIESMAccess(mp *managedPlugin) bool {
+	if mp == nil {
 		return false
 	}
-	for _, g := range mp.grants.Granted {
-		if g == perm {
-			return true
-		}
+	mp.mu.RLock()
+	manifest := mp.manifest
+	grants := mp.grants
+	mp.mu.RUnlock()
+	return manifest.HasPermission(pluginsdk.PermUIESM) && isPermissionInRecord(grants, pluginsdk.PermUIESM)
+}
+
+// HasUIESMAccess 返回指定插件当前是否已声明并获授高危权限 ui:esm（未找到插件或未授权一律返回 false）。
+func (m *Manager) HasUIESMAccess(pluginID string) bool {
+	if m == nil {
+		return false
 	}
-	return false
+	return m.hasUIESMAccess(m.findPlugin(pluginID))
 }
 
 // computeGrantState 计算单个插件的授权状态（granted | pending_grant）、已授权列表与待授权差异列表。

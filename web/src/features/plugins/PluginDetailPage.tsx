@@ -36,7 +36,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
-import { getInstalledPlugin, isPluginPendingGrant, rollbackPlugin } from '@/api/plugins'
+import { getInstalledPlugin, isPluginPendingGrant, isPluginUIESMAuthorized, rollbackPlugin } from '@/api/plugins'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
 import { useUIStore } from '@/stores/uiStore'
@@ -132,14 +132,24 @@ export default function PluginDetailPage() {
         ? rawSchema.data
         : null
 
-  // 宿主已按磁盘 os.Stat 校验过资产存在性（plugin.esm_entry 为空表示无本地构建产物），避免回退读取 schema 硬编码路径造成 404
-  const rawEsmEntry = plugin ? plugin.esm_entry || undefined : schema?.esm_entry
-  const rawEsmCss = schema?.esm_css || plugin?.esm_css
-  const rawIframeEntry = schema?.iframe_entry || plugin?.iframe_entry
-  const mountProtocol = schema?.mount_protocol || plugin?.mount_protocol
-  const renderMode = schema?.render_mode || plugin?.render_mode || 'hybrid'
-  const hasCustomUiEntry = Boolean(rawEsmEntry || rawIframeEntry)
+  // Fail-Closed：仅在后端详情接口明确确认已声明并获授 ui:esm 高危权限后，才允许挂载自定义 ESM / 沙箱 iframe 面板；
+  // 严禁在插件详情未就绪或未授权时回退读取 schema.esm_entry / schema.iframe_entry 发起前端代码加载请求。
+  const uiEsmAuthorized = Boolean(plugin && isPluginUIESMAuthorized(plugin))
+  const uiEsmDeclared = Boolean(plugin?.permissions.includes('ui:esm'))
+  const rawEsmEntry = uiEsmAuthorized ? plugin?.esm_entry || undefined : undefined
+  const rawEsmCss = uiEsmAuthorized ? plugin?.esm_css || schema?.esm_css : undefined
+  const rawIframeEntry = uiEsmAuthorized ? plugin?.iframe_entry || undefined : undefined
+  const mountProtocol = uiEsmAuthorized ? plugin?.mount_protocol || schema?.mount_protocol : undefined
+  const renderMode = plugin?.render_mode || schema?.render_mode || 'hybrid'
+  const hasCustomUiEntry = uiEsmAuthorized && Boolean(rawEsmEntry || rawIframeEntry)
   const useCustomMount = hasCustomUiEntry && renderMode !== 'json_schema' && renderMode !== 'declarative'
+  const uiEsmBlocked = Boolean(
+    plugin &&
+      !uiEsmAuthorized &&
+      (plugin.ui_esm_blocked ||
+        Boolean(plugin.esm_entry || plugin.iframe_entry || schema?.esm_entry || schema?.iframe_entry) ||
+        renderMode === 'esm'),
+  )
 
   const title = schema?.title || plugin?.name || pluginId
   const isActive = Boolean(plugin?.running)
@@ -334,6 +344,23 @@ export default function PluginDetailPage() {
         </InlineNote>
       )}
 
+      {uiEsmBlocked && plugin && (
+        <InlineNote tone="warn" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>
+              {uiEsmDeclared
+                ? '该插件的自定义前端界面权限（ui:esm）尚未授权或已被撤销，宿主已拦截前端模块加载并自动安全降级。'
+                : '该插件未在 manifest 中声明高危权限 ui:esm，宿主已拦截自定义前端代码加载并自动安全降级。'}
+            </span>
+            {uiEsmDeclared && (
+              <Button size="xs" variant="primary" onClick={() => setGrantDialogOpen(true)}>
+                立即授权
+              </Button>
+            )}
+          </div>
+        </InlineNote>
+      )}
+
       {/* 纯净插件内容画布 */}
       <div className="w-full min-w-0">
         {metaQ.isLoading ? (
@@ -356,6 +383,7 @@ export default function PluginDetailPage() {
             iframeUrl={rawIframeEntry}
             trustLevel={plugin?.trust_level}
             mountProtocol={mountProtocol}
+            uiEsmAuthorized={uiEsmAuthorized}
             assetsVersion={plugin?.assets_version || plugin?.version}
             fallback={
               schema ? (
@@ -397,6 +425,23 @@ export default function PluginDetailPage() {
                     <Play className="h-3.5 w-3.5" />
                     启用插件
                   </Button>
+                }
+              />
+            ) : uiEsmBlocked ? (
+              <EmptyState
+                title="自定义前端界面已拦截"
+                description={
+                  uiEsmDeclared
+                    ? '需要授予高危权限 ui:esm 后才能加载该插件的自定义前端面板'
+                    : '该插件未声明高危权限 ui:esm 且未提供声明式降级界面'
+                }
+                action={
+                  uiEsmDeclared ? (
+                    <Button size="sm" variant="primary" onClick={() => setGrantDialogOpen(true)}>
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      立即授权 ui:esm
+                    </Button>
+                  ) : undefined
                 }
               />
             ) : (

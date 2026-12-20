@@ -78,6 +78,7 @@ func (s *Server) handlePluginSignedAsset(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, http.StatusUnauthorized, "无效或已过期的插件资产令牌")
 		return
 	}
+	// 实时二次校验 ui:esm 权限，确保管理员撤销授权后尚未过期的短时资产令牌立即失效（Fail-Closed 403）
 	s.deps.PluginManager.ServeAsset(w, r, id, rest)
 }
 

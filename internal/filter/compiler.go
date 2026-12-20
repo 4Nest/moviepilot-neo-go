@@ -1088,6 +1088,9 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 	// 1. 显式指定单个规则组名
 	if !isExplicitDefault {
 		if cp, ok := snap.profiles[trimmed]; ok {
+			if !cp.raw.Enabled {
+				return nil, nil, fmt.Errorf("过滤规则组 %q 未启用或不可用", trimmed)
+			}
 			if cp.isPreFilter {
 				return nil, []*compiledProfile{cp}, nil
 			}
