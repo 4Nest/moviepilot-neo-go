@@ -138,6 +138,80 @@ func TestParityP1B_D102_ManualMoveUnconfiguredSourceDirSafety(t *testing.T) {
 	if _, err := os.Stat(poolRoot); err != nil {
 		t.Fatalf("上层共享池目录绝不可被越界删除: err=%v", err)
 	}
+
+	// 3. 真实生产场景回归：DB 中已配置常规 Directories 规则（download_path=/.../downloads, media_type=电影），
+	//    但对非配置深度 >= 3 层目录（/.../staging_qa/batch1/MovieStage (2024)/MovieStage.2024.mkv 含 info.nfo）执行手动 move 时，
+	//    按 media_type 兜底命中的常规规则绝不可旁路安全兜底清理，孤儿目录与 info.nfo 必须被回收，且上层 staging 根与已配置 downloads 根均完好。
+	configuredDLRoot := filepath.Join(mediaTmp, "downloads")
+	if err := os.MkdirAll(configuredDLRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dlSentinel := filepath.Join(configuredDLRoot, "keep_me.txt")
+	if err := os.WriteFile(dlSentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"name":                    "MoviesDefault",
+			"media_type":              "电影",
+			"download_path":           configuredDLRoot,
+			"library_path":            libRoot,
+			"library_storage":         "local",
+			"transfer_type":           "move",
+			"scraping":                false,
+			"library_category_folder": false,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stagingBatchDir := filepath.Join(mediaTmp, "staging_qa", "batch1")
+	stageMovieDir := filepath.Join(stagingBatchDir, "MovieStage (2024)")
+	if err := os.MkdirAll(stageMovieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stageVideo := filepath.Join(stageMovieDir, "MovieStage.2024.mkv")
+	stageNFO := filepath.Join(stageMovieDir, "info.nfo")
+	if err := os.WriteFile(stageVideo, []byte("stage-movie-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stageNFO, []byte("stage-nfo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	respStage, bodyStage := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/transfer/manual", token, map[string]any{
+		"path":           stageVideo,
+		"storage":        "local",
+		"target_storage": "local",
+		"target_path":    "MovieStage (2024)/MovieStage (2024).mkv",
+		"dest_root":      libRoot,
+		"transfer_type":  "move",
+		"tmdbid":         901002,
+		"type_name":      "电影",
+		"media_type":     "电影",
+		"background":     false,
+	})
+	if respStage.StatusCode != http.StatusOK {
+		t.Fatalf("staged manual move status=%d body=%s", respStage.StatusCode, string(bodyStage))
+	}
+	if _, err := os.Stat(filepath.Join(libRoot, "MovieStage (2024)", "MovieStage (2024).mkv")); err != nil {
+		t.Fatalf("目标媒体库主片应已落盘: err=%v", err)
+	}
+	if _, err := os.Stat(stageNFO); !os.IsNotExist(err) {
+		t.Fatalf("非配置目录孤儿杂项 info.nfo 应已随目录一并回收: err=%v", err)
+	}
+	if _, err := os.Stat(stageMovieDir); !os.IsNotExist(err) {
+		t.Fatalf("已配置常规 Directories 规则下，非配置目录 MovieStage (2024) 仍应安全回收: err=%v", err)
+	}
+	if _, err := os.Stat(stagingBatchDir); err != nil {
+		t.Fatalf("上层 staging 根 batch1 绝不可被越界删除: err=%v", err)
+	}
+	if _, err := os.Stat(configuredDLRoot); err != nil {
+		t.Fatalf("已配置受保护目录 downloads 绝不可被误删: err=%v", err)
+	}
+	if _, err := os.Stat(dlSentinel); err != nil {
+		t.Fatalf("已配置受保护目录内文件绝不可被误删: err=%v", err)
+	}
 }
 
 type p1bAPIStubDownloader struct {

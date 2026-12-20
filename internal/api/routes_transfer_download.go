@@ -3340,13 +3340,17 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			execSourceRoot := ""
 			if !adoptedLocalOldDest {
 				if srcStorage == "local" {
-					execSourceRoot = resolved.sourceRoot
-					if strings.TrimSpace(execSourceRoot) == "" {
+					execSourceRoot = strings.TrimSpace(resolved.sourceRoot)
+					if execSourceRoot == "" || !pathStrictlyUnderRoot(effectiveSrcPath, execSourceRoot) {
 						execSourceRoot = s.resolveSafeFallbackManualSourceRoot(effectiveSrcPath, effectiveSearchRoot, isBlurayDir)
 					}
 				} else if IsSupportedCloudStorage(srcStorage) {
 					if cr := strings.TrimSpace(resolved.sourceRoot); cr != "" {
-						execSourceRoot = path.Clean("/" + strings.TrimLeft(cr, "/"))
+						normRoot := path.Clean("/" + strings.TrimLeft(cr, "/"))
+						normSrc := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(effectiveSrcPath), "/"))
+						if normRoot != "/" && normSrc != normRoot && strings.HasPrefix(normSrc, normRoot+"/") {
+							execSourceRoot = normRoot
+						}
 					}
 				}
 			}
@@ -7732,8 +7736,12 @@ func (s *Server) resolveManualItemDirectoryExtras(
 			if v, ok := chosen[k]; ok && v != nil {
 				sv := strings.TrimSpace(fmt.Sprint(v))
 				if sv != "" && sv != "<nil>" {
-					sourceRoot = sv
-					break
+					// 仅当规则声明的 download_path 真正包含当前源路径时才采纳为 sourceRoot，
+					// 防止按 media_type 兜底命中的常规规则（如 /media/downloads）旁路非配置目录的安全兜底回收。
+					if strings.TrimSpace(srcPath) == "" || pathStrictlyUnderRoot(srcPath, sv) {
+						sourceRoot = sv
+						break
+					}
 				}
 			}
 		}
