@@ -520,6 +520,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   })
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({ '/': true })
   const [treeCache, setTreeCache] = useState<Record<string, TreeNodeState>>({})
+  const inFlightDirRequestsRef = useRef<Map<string, Promise<FileItem[]>>>(new Map())
+  const inFlightTreeNodesRef = useRef<Set<string>>(new Set())
   const treeContainerRef = useRef<HTMLDivElement | null>(null)
   const draggingTreeRef = useRef<{ startX: number; startW: number; pointerId: number } | null>(null)
   const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
@@ -714,36 +716,85 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   const currentStorageMeta = storageOptions.find(s => s.type === storage) || storageOptions[0]
 
-  const fetchDirList = useCallback(async (st: string, path: string, fileid?: string): Promise<FileItem[]> => {
-    const resolvedFileId = (fileid ?? pathFileIdMapRef.current[`${st}:${path}`] ?? '').trim()
-    const payload: Record<string, unknown> = {
-      storage: st,
-      type: 'dir',
-      name: path.split('/').filter(Boolean).pop() || '/',
-      path,
-    }
-    if (resolvedFileId) {
-      payload.fileid = resolvedFileId
-    }
-    const res = await api.post<FileItem[] | { success?: boolean; message?: string; data?: FileItem[] }>(
-      'storage/list',
-      payload,
-    )
-    if (res && !Array.isArray(res) && res.success === false) {
-      throw new Error(res.message || '读取目录列表失败')
-    }
-    const items = Array.isArray(res) ? res : res?.data || []
-    for (const item of items) {
-      if (item.type === 'dir' && item.path && item.fileid) {
-        pathFileIdMapRef.current[`${st}:${item.path}`] = String(item.fileid)
+  const fetchDirList = useCallback(
+    async (st: string, path: string, fileid?: string, force = false): Promise<FileItem[]> => {
+      const dedupKey = `${st}:${path}`
+      if (!force) {
+        const pending = inFlightDirRequestsRef.current.get(dedupKey)
+        if (pending) return pending
       }
-    }
-    return items
-  }, [])
+      const resolvedFileId = (fileid ?? pathFileIdMapRef.current[`${st}:${path}`] ?? '').trim()
+      const payload: Record<string, unknown> = {
+        storage: st,
+        type: 'dir',
+        name: path.split('/').filter(Boolean).pop() || '/',
+        path,
+      }
+      if (resolvedFileId) {
+        payload.fileid = resolvedFileId
+      }
+      const reqPromise = (async () => {
+        const res = await api.post<FileItem[] | { success?: boolean; message?: string; data?: FileItem[] }>(
+          'storage/list',
+          payload,
+        )
+        if (res && !Array.isArray(res) && res.success === false) {
+          throw new Error(res.message || '读取目录列表失败')
+        }
+        const items = Array.isArray(res) ? res : res?.data || []
+        for (const item of items) {
+          if (item.type === 'dir' && item.path && item.fileid) {
+            pathFileIdMapRef.current[`${st}:${item.path}`] = String(item.fileid)
+          }
+        }
+        return items
+      })()
+      inFlightDirRequestsRef.current.set(dedupKey, reqPromise)
+      try {
+        return await reqPromise
+      } finally {
+        if (inFlightDirRequestsRef.current.get(dedupKey) === reqPromise) {
+          inFlightDirRequestsRef.current.delete(dedupKey)
+        }
+      }
+    },
+    [],
+  )
+
+  // 首次进入且未显式指定路径或本地默认路径时：
+  // 1. 等待远端默认路径/目录设置首次落定；
+  // 2. 若即将由 effect 自动重定向到远端默认路径或首个本地媒体目录，也在该过渡帧暂缓，避免抢跑发一次 `/` 再瞬切子目录导致 `/` 双发。
+  const hasLocalStoredDefault = Boolean(loadDefaultPath(storage))
+  const pendingRemoteRedirect =
+    !remoteDefaultAppliedRef.current &&
+    !explicitQueryPathRef.current &&
+    !userNavigatedRef.current &&
+    currentPath === '/' &&
+    !hasLocalStoredDefault &&
+    Boolean(defaultPathsQ.data?.[storage])
+  const pendingLocalFallbackRedirect =
+    storage === 'local' &&
+    !explicitQueryPathRef.current &&
+    !userNavigatedRef.current &&
+    !localFallbackAppliedRef.current &&
+    currentPath === '/' &&
+    defaultPathsQ.isFetched &&
+    !hasLocalStoredDefault &&
+    !defaultPathsQ.data?.local &&
+    Boolean(firstLocalMediaDir)
+  const waitingInitialPathResolve =
+    (!explicitQueryPathRef.current &&
+      !userNavigatedRef.current &&
+      currentPath === '/' &&
+      !hasLocalStoredDefault &&
+      (!defaultPathsQ.isFetched || (storage === 'local' && !directoriesQ.isFetched))) ||
+    pendingRemoteRedirect ||
+    pendingLocalFallbackRedirect
 
   const listQ = useQuery({
     queryKey: ['storage', 'list', storage, currentPath, currentFileId],
     queryFn: () => fetchDirList(storage, currentPath, currentFileId || undefined),
+    enabled: !waitingInitialPathResolve,
     placeholderData: keepPreviousData,
     staleTime: 15_000,
   })
@@ -768,34 +819,52 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     }))
   }, [listQ.data, listQ.isPlaceholderData, storage, currentPath])
 
-  // 首次打开目录树时加载根目录子节点
+  // 目录树节点加载：用同步 Ref 护栏（inFlightTreeNodesRef + inFlightDirRequestsRef）阻断同帧并发重复请求
   const loadTreeNode = useCallback(
-    async (path: string, fileid?: string) => {
+    async (path: string, fileid?: string, force = false) => {
       const key = `${storage}:${path}`
-      setTreeCache(prev => {
-        if (prev[key]?.loading) return prev
-        return { ...prev, [key]: { dirs: prev[key]?.dirs || [], loaded: Boolean(prev[key]?.loaded), loading: true } }
-      })
+      if (!force && inFlightTreeNodesRef.current.has(key)) return
+      inFlightTreeNodesRef.current.add(key)
+      setTreeCache(prev => ({
+        ...prev,
+        [key]: { dirs: prev[key]?.dirs || [], loaded: Boolean(prev[key]?.loaded), loading: true },
+      }))
       try {
-        const items = await fetchDirList(storage, path, fileid)
+        const items = await fetchDirList(storage, path, fileid, force)
         const dirs = items.filter(i => i.type === 'dir').sort((a, b) => a.name.localeCompare(b.name))
         setTreeCache(prev => ({ ...prev, [key]: { dirs, loaded: true, loading: false } }))
       } catch {
         setTreeCache(prev => ({ ...prev, [key]: { dirs: [], loaded: true, loading: false } }))
+      } finally {
+        inFlightTreeNodesRef.current.delete(key)
       }
     },
     [storage, fetchDirList],
   )
 
   useEffect(() => {
-    if (treeOpen && !treeCache[`${storage}:/`]?.loaded && !treeCache[`${storage}:/`]?.loading) {
-      void loadTreeNode('/')
-    }
-  }, [treeOpen, storage, treeCache, loadTreeNode])
+    if (waitingInitialPathResolve) return
+    if (!treeOpen) return
+    const rootKey = `${storage}:/`
+    if (treeCache[rootKey]?.loaded || treeCache[rootKey]?.loading || inFlightTreeNodesRef.current.has(rootKey)) return
+    // 当前右侧正在拉取根目录 `/` 时，直接复用 listQ 的结果写入 treeCache，不重复发 tree 请求
+    if (currentPath === '/' && (listQ.isFetching || Boolean(listQ.data && !listQ.isPlaceholderData))) return
+    void loadTreeNode('/')
+  }, [
+    waitingInitialPathResolve,
+    treeOpen,
+    storage,
+    currentPath,
+    listQ.isFetching,
+    listQ.data,
+    listQ.isPlaceholderData,
+    treeCache,
+    loadTreeNode,
+  ])
 
   // 当右侧导航进入深层子目录时，自动展开并按需加载左侧目录树的全部祖先路径，确保左右高亮同步
   useEffect(() => {
-    if (!treeOpen) return
+    if (waitingInitialPathResolve || !treeOpen) return
     const parts = currentPath.split('/').filter(Boolean)
     if (parts.length === 0) return
     const ancestors: string[] = ['/']
@@ -816,12 +885,13 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
       return changed ? next : prev
     })
     for (const p of ancestors.slice(0, -1)) {
-      const state = treeCache[`${storage}:${p}`]
-      if (!state?.loaded && !state?.loading) {
+      const nodeKey = `${storage}:${p}`
+      const state = treeCache[nodeKey]
+      if (!state?.loaded && !state?.loading && !inFlightTreeNodesRef.current.has(nodeKey)) {
         void loadTreeNode(p)
       }
     }
-  }, [treeOpen, storage, currentPath, treeCache, loadTreeNode])
+  }, [waitingInitialPathResolve, treeOpen, storage, currentPath, treeCache, loadTreeNode])
 
   // 持久化目录树开关与宽度
   useEffect(() => {
@@ -2069,7 +2139,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   <span>目录结构</span>
                   <button
                     type="button"
-                    onClick={() => void loadTreeNode('/')}
+                    onClick={() => void loadTreeNode('/', undefined, true)}
                     title="刷新目录树"
                     aria-label="刷新目录树"
                     className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"

@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'rea
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppErrorBoundary } from './RouteErrorBoundary'
 import { TransferQueueNavbarIndicator, useTransferQueue } from '@/features/history/TransferQueuePanel'
+import { ACTIVE_DOWNLOADS_QUERY_KEY, LOGGING_SCOPES_QUERY_KEY } from '@/lib/api/queryInvalidation'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bell,
@@ -694,9 +695,9 @@ function NavbarInlineSearch({
     }
   }, [dropdownOpen, query])
 
-  // 懒加载订阅列表用于关键词即时匹配
+  // 懒加载订阅列表用于关键词即时匹配（归口 ['subscribe', ...] 命名空间，订阅增删改后跨页立即同步）
   const subscribesQ = useQuery({
-    queryKey: ['navbar', 'subscribes'],
+    queryKey: ['subscribe', 'list', 'navbar'],
     queryFn: async () => {
       try {
         const res = await api.get<SubscribeItem[] | { data?: SubscribeItem[] }>('subscribe/')
@@ -2637,11 +2638,32 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     }
   }, [isAuthenticated])
 
+  // 响应式视口探测：桌面端（>= 768px）隐藏移动端底栏，不为空队列移动端徽点无条件轮询
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia('(min-width: 768px)').matches
+  })
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mql = window.matchMedia('(min-width: 768px)')
+    const onChange = (e: MediaQueryListEvent) => setIsDesktopViewport(e.matches)
+    setIsDesktopViewport(mql.matches)
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange)
+      return () => mql.removeEventListener('change', onChange)
+    }
+    mql.addListener?.(onChange)
+    return () => mql.removeListener?.(onChange)
+  }, [])
+
   const logScopesQuery = useQuery({
-    queryKey: ['logging', 'scopes', 'badge'],
+    queryKey: LOGGING_SCOPES_QUERY_KEY,
     queryFn: () => api.get<RawLogScopesPayload>('system/logging/scopes'),
     enabled: isAuthenticated && isSuperuser,
+    staleTime: 15_000,
     refetchInterval: isAuthenticated && isSuperuser ? 30000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   })
 
@@ -2650,13 +2672,19 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     queryFn: () => api.get<NotificationRecord[]>('message/notification', { page: 1, count: 20 }),
     enabled: isAuthenticated,
     refetchInterval: isAuthenticated ? 45000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   })
 
-  // 共享活跃整理队列与低频活跃下载任务探测，用于移动端「更多」Tab 紧凑徽点提示（仅超管启用，避免普通成员 403）
-  const transferQueueQuery = useTransferQueue(isAuthenticated && isSuperuser)
+  // 共享活跃整理队列与移动端「更多」徽点按需探测：
+  // 1. 桌面端空队列不每 5s 轮询，仅首次探测并在出现活跃任务时自动 1.5s 高频刷新；
+  // 2. 活跃下载徽点仅在移动端视口或「更多」抽屉打开时启用，且复用 ['download', 'tasks', ''] 避免与下载页双发。
+  const mobileActivityEnabled = isAuthenticated && isSuperuser && (!isDesktopViewport || mobileMoreOpen)
+  const transferQueueQuery = useTransferQueue(isAuthenticated && isSuperuser, {
+    idlePollInterval: mobileActivityEnabled ? 30000 : false,
+  })
   const activeDownloadsQuery = useQuery({
-    queryKey: ['download', 'active-indicator'],
+    queryKey: ACTIVE_DOWNLOADS_QUERY_KEY,
     queryFn: async () => {
       try {
         const res = await api.get<Array<{ hash?: string; state?: string }>>('download/', { status: 'active' })
@@ -2665,8 +2693,10 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         return []
       }
     },
-    enabled: isAuthenticated && isSuperuser,
-    refetchInterval: isAuthenticated && isSuperuser ? 30000 : false,
+    enabled: mobileActivityEnabled,
+    staleTime: 10_000,
+    refetchInterval: mobileActivityEnabled ? 30000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   })
   const activeTransferCount = transferQueueQuery.data?.length ?? 0
@@ -3173,7 +3203,9 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               </IconTooltip>
 
               {/* 2.2 全局 115 上传与秒传进度胶囊（仅超管且活跃时显现） */}
-              {isAuthenticated && isSuperuser && <TransferQueueNavbarIndicator />}
+              {isAuthenticated && isSuperuser && (
+                <TransferQueueNavbarIndicator items={transferQueueQuery.data ?? []} />
+              )}
 
               {/* 3. 全局隐私高斯模糊开关（桌面/平板外显，移动端收纳于「更多」抽屉） */}
               <IconTooltip label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}>

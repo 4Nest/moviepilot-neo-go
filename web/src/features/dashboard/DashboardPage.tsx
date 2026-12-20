@@ -31,6 +31,12 @@ import {
 } from '@/design-system'
 import type { ActiveShortcutModal } from '@/app/ShortcutModals'
 import { api } from '@/lib/api/client'
+import {
+  ACTIVE_DOWNLOADS_QUERY_KEY,
+  SUBSCRIBE_CALENDAR_QUERY_KEY,
+  SUBSCRIBE_LIST_QUERY_KEY,
+  invalidateSubscribeQueries,
+} from '@/lib/api/queryInvalidation'
 import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
 import type {
   Cloud115AccountInfo,
@@ -1107,7 +1113,7 @@ export default function DashboardPage() {
   })
 
   const subscribesQ = useQuery({
-    queryKey: ['subscribes'],
+    queryKey: SUBSCRIBE_LIST_QUERY_KEY,
     queryFn: async () => unwrapArray<SubscribeItem>(await api.get('subscribe/')),
     enabled: visibleSet.has('opsStatus') || visibleSet.has('airingToday'),
     staleTime: 30_000,
@@ -1115,7 +1121,7 @@ export default function DashboardPage() {
   })
 
   const calendarQ = useQuery({
-    queryKey: ['subscribe', 'calendar'],
+    queryKey: SUBSCRIBE_CALENDAR_QUERY_KEY,
     queryFn: async () => unwrapArray<SubscribeCalendarItem>(await api.get('subscribe/calendar')),
     enabled: visibleSet.has('airingToday'),
     staleTime: 60_000,
@@ -1123,10 +1129,11 @@ export default function DashboardPage() {
   })
 
   const activeDownloadsQ = useQuery({
-    queryKey: ['dashboard', 'activeDownloads'],
+    queryKey: ACTIVE_DOWNLOADS_QUERY_KEY,
     queryFn: async () => unwrapArray<DownloadingTask>(await api.get('download/', { status: 'active' })),
     enabled: isSuperuser && visibleSet.has('opsStatus'),
     refetchInterval: isSuperuser && visibleSet.has('opsStatus') ? 15_000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   })
 
@@ -1557,8 +1564,8 @@ export default function DashboardPage() {
         queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] }),
         queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] }),
-        queryClient.invalidateQueries({ queryKey: ['subscribes'] }),
-        queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] }),
+        queryClient.invalidateQueries({ queryKey: ['download'] }),
+        invalidateSubscribeQueries(queryClient),
         new Promise(resolve => window.setTimeout(resolve, 360)),
       ])
     } finally {
