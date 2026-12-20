@@ -9,14 +9,17 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud139"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
 
 const storageBatchMaxItems = 50
@@ -381,6 +384,345 @@ func (s *Server) invalidateCloudCacheForNode(ctx context.Context, storage, fileI
 			if cleanNew != "" && cleanNew != cleanOld {
 				_ = subStore.DeleteSubtree(ctx, "u115", cleanNew)
 			}
+		}
+	}
+}
+
+// resolveCloudPathForStrmSync 优先从权威路径/展示路径解析云端路径，缺失时兜底查本地缓存。
+func (s *Server) resolveCloudPathForStrmSync(ctx context.Context, storage, fileID, authoritativePath, fallbackPath string) string {
+	for _, raw := range []string{authoritativePath, fallbackPath} {
+		if strings.TrimSpace(raw) != "" {
+			if clean := cleanCloudDisplayPath(raw); clean != "/" {
+				return clean
+			}
+		}
+	}
+	if s != nil && s.deps.DB != nil && strings.TrimSpace(fileID) != "" {
+		if cached, err := s.deps.DB.GetCloudFileCacheByID(ctx, storage, strings.TrimSpace(fileID)); err == nil && cached != nil {
+			if clean := cleanCloudDisplayPath(cached.CloudPath); clean != "/" {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
+// filterStrmMappingsForStorage 按云盘标识过滤 STRM 映射规则，防止多云（u115 / u139）存在相同 cloud_dir 时串盘落错本地目录。
+func filterStrmMappingsForStorage(mappings []strm.SyncMapping, storage string) []strm.SyncMapping {
+	want := normalizeManualStorageSlug(storage)
+	if want == "" {
+		return mappings
+	}
+	out := make([]strm.SyncMapping, 0, len(mappings))
+	for _, m := range mappings {
+		ms := normalizeManualStorageSlug(m.StorageSlug)
+		if ms == "" && want == "u115" {
+			ms = "u115"
+		}
+		if ms == want {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// syncStrmOnCloudDelete 在文件管理删除 115/139 文件或目录后，同步清理受影响的本地 .strm（含严格同主干伴生）、
+// strm_record 与孤立媒体父目录（严守 StrmRoot 与分类目录边界，单条失败不中断其余条目）。
+func (s *Server) syncStrmOnCloudDelete(ctx context.Context, storage, fileID, cloudPath string, isDir bool) {
+	if s == nil || (storage != "u115" && storage != "u139") || s.deps.DB == nil {
+		return
+	}
+	cleanCloud := ""
+	if strings.TrimSpace(cloudPath) != "" {
+		if p := cleanCloudDisplayPath(cloudPath); p != "/" {
+			cleanCloud = p
+		}
+	}
+	fid := strings.TrimSpace(fileID)
+	if cleanCloud == "" && fid == "" {
+		return
+	}
+
+	rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+	storageMappings := filterStrmMappingsForStorage(rtCfg.EffectiveMappings, storage)
+	var proj domain.PathProjector
+	if s.deps.StrmWriter != nil {
+		proj = s.deps.StrmWriter.Projector()
+	} else {
+		proj = domain.PathProjector{StrmRoot: firstNonEmptyString(rtCfg.StrmOutputDir, s.deps.DefaultStrmRoot)}
+	}
+	baseStrmRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
+
+	affected := make(map[string]domain.StrmRecord)
+	addRec := func(rec domain.StrmRecord) {
+		p := strings.TrimSpace(rec.StrmPath)
+		if p == "" {
+			return
+		}
+		cleanP := filepath.Clean(p)
+		if _, dup := affected[cleanP]; !dup {
+			affected[cleanP] = rec
+		}
+	}
+	if cleanCloud != "" {
+		if recs, err := s.deps.DB.ListStrmByCloudPathPrefix(ctx, storage, cleanCloud); err == nil {
+			for _, rec := range recs {
+				addRec(rec)
+			}
+		}
+		if !isDir {
+			if mappedStrm, _, _, ok := strm.MatchMappingForCloudPath(cleanCloud, storageMappings, proj); ok && strings.TrimSpace(mappedStrm) != "" {
+				if rec, err := s.deps.DB.GetStrmByPath(ctx, mappedStrm); err == nil && rec != nil {
+					addRec(*rec)
+				} else {
+					addRec(domain.StrmRecord{StrmPath: mappedStrm, StorageSlug: storage, RemoteFileID: fid, CloudPath: cleanCloud})
+				}
+			}
+		}
+	}
+	if fid != "" && !isDir {
+		if rec, err := s.deps.DB.GetStrmByRemoteFileID(ctx, storage, fid); err == nil && rec != nil {
+			addRec(*rec)
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+
+	var logger *slog.Logger
+	if s.deps.Logs != nil {
+		logger = s.deps.Logs.Logger(domain.ScopeCloud115)
+	}
+	orderedStrms := make([]string, 0, len(affected))
+	for cleanStrm := range affected {
+		orderedStrms = append(orderedStrms, cleanStrm)
+	}
+	sort.Strings(orderedStrms)
+
+	parentDirs := make(map[string]struct{}, len(orderedStrms))
+	targetStrms := make([]string, 0, len(orderedStrms))
+	for _, cleanStrm := range orderedStrms {
+		targetStrms = append(targetStrms, cleanStrm)
+		if s.deps.StrmWriter != nil {
+			if err := s.deps.StrmWriter.SafeDeleteStrm(ctx, cleanStrm); err != nil {
+				if logger != nil {
+					logger.WarnContext(ctx, "文件管理删云盘后清理 STRM 失败",
+						"storage", storage, "cloud_path", cleanCloud, "strm_path", cleanStrm, "error", err.Error())
+				}
+				continue
+			}
+		} else {
+			if len(baseStrmRoots) == 0 {
+				continue
+			}
+			validPath, verr := domain.ValidatePathStrictlyUnderRoots(cleanStrm, baseStrmRoots...)
+			if verr != nil {
+				continue
+			}
+			if !strings.HasSuffix(strings.ToLower(validPath), ".strm") {
+				continue
+			}
+			if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+				s.deps.WebhookProc.SelfDeleteSuppressor.Record(validPath)
+			}
+			if err := os.Remove(validPath); err != nil && !os.IsNotExist(err) {
+				continue
+			}
+			_ = s.deps.DB.DeleteStrmByPath(ctx, validPath)
+			if s.deps.MediaServer != nil {
+				_ = s.deps.MediaServer.ScheduleDeleteRefresh(ctx, "", validPath, domain.MediaTypeUnknown)
+			}
+			cleanStrm = validPath
+		}
+		s.cleanupStrmSiblingMediaSidecars(cleanStrm, baseStrmRoots)
+		parentDirs[filepath.Dir(cleanStrm)] = struct{}{}
+	}
+
+	if len(parentDirs) > 0 {
+		protectedRoots := s.collectProtectedLibraryAndStrmRoots(ctx, true, targetStrms...)
+		ordered := make([]string, 0, len(parentDirs))
+		for d := range parentDirs {
+			ordered = append(ordered, d)
+		}
+		sort.Slice(ordered, func(i, j int) bool {
+			return len(ordered[i]) > len(ordered[j])
+		})
+		for _, d := range ordered {
+			chain.CleanupOrphanLibraryParents(d, protectedRoots)
+		}
+	}
+}
+
+// syncStrmOnCloudMoveOrRename 在文件管理重命名或移动 115/139 文件或目录后，同步联动迁移或清理受影响的本地 .strm
+// （含同主干伴生）与 strm_record 记录，严守 StrmRoot 与分类目录边界，单条失败不中断其余条目。
+func (s *Server) syncStrmOnCloudMoveOrRename(ctx context.Context, storage, fileID, oldCloudPath, newCloudPath string, isDir bool) {
+	if s == nil || (storage != "u115" && storage != "u139") || s.deps.DB == nil {
+		return
+	}
+	cleanOld := ""
+	if strings.TrimSpace(oldCloudPath) != "" {
+		if p := cleanCloudDisplayPath(oldCloudPath); p != "/" {
+			cleanOld = p
+		}
+	}
+	cleanNew := ""
+	if strings.TrimSpace(newCloudPath) != "" {
+		if p := cleanCloudDisplayPath(newCloudPath); p != "/" {
+			cleanNew = p
+		}
+	}
+	fid := strings.TrimSpace(fileID)
+	if (cleanOld == "" && fid == "") || (cleanOld != "" && cleanOld == cleanNew) {
+		return
+	}
+
+	affected := make(map[string]domain.StrmRecord)
+	addRec := func(rec domain.StrmRecord) {
+		p := strings.TrimSpace(rec.StrmPath)
+		if p == "" {
+			return
+		}
+		cleanP := filepath.Clean(p)
+		if _, dup := affected[cleanP]; !dup {
+			affected[cleanP] = rec
+		}
+	}
+	if cleanOld != "" {
+		if recs, err := s.deps.DB.ListStrmByCloudPathPrefix(ctx, storage, cleanOld); err == nil {
+			for _, rec := range recs {
+				addRec(rec)
+			}
+		}
+	}
+	if fid != "" && !isDir {
+		if rec, err := s.deps.DB.GetStrmByRemoteFileID(ctx, storage, fid); err == nil && rec != nil {
+			addRec(*rec)
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+
+	rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+	storageMappings := filterStrmMappingsForStorage(rtCfg.EffectiveMappings, storage)
+	var proj domain.PathProjector
+	if s.deps.StrmWriter != nil {
+		proj = s.deps.StrmWriter.Projector()
+	} else {
+		proj = domain.PathProjector{StrmRoot: firstNonEmptyString(rtCfg.StrmOutputDir, s.deps.DefaultStrmRoot)}
+	}
+	baseStrmRoots := s.collectAllowedLibraryAndStrmRoots(ctx, true)
+	isInsideBDMV := func(p string) bool {
+		up := strings.ToUpper(strings.ReplaceAll(p, `\`, "/"))
+		return strings.Contains(up, "/BDMV/")
+	}
+
+	var logger *slog.Logger
+	if s.deps.Logs != nil {
+		logger = s.deps.Logs.Logger(domain.ScopeCloud115)
+	}
+	orderedOldStrms := make([]string, 0, len(affected))
+	for oldStrm := range affected {
+		orderedOldStrms = append(orderedOldStrms, oldStrm)
+	}
+	sort.Strings(orderedOldStrms)
+
+	parentDirs := make(map[string]struct{}, len(orderedOldStrms))
+	targetStrms := make([]string, 0, len(orderedOldStrms))
+
+	for _, oldStrm := range orderedOldStrms {
+		rec := affected[oldStrm]
+		targetStrms = append(targetStrms, oldStrm)
+		recCloud := ""
+		if strings.TrimSpace(rec.CloudPath) != "" {
+			recCloud = cleanCloudDisplayPath(rec.CloudPath)
+		}
+		updatedCloud := ""
+		if cleanNew != "" {
+			if cleanOld != "" && recCloud != "" {
+				if recCloud == cleanOld {
+					updatedCloud = cleanNew
+				} else if strings.HasPrefix(recCloud, cleanOld+"/") {
+					updatedCloud = cleanNew + strings.TrimPrefix(recCloud, cleanOld)
+				}
+			} else if !isDir {
+				updatedCloud = cleanNew
+			}
+		}
+
+		newValid := updatedCloud != "" && !isInsideBDMV(updatedCloud) &&
+			strm.IsSupportedStrmVideoExt(path.Base(updatedCloud)) &&
+			!strm.IsStagingCloudPath(updatedCloud, rtCfg.StagingPrefixes)
+		if s.deps.StrmWriter != nil && newValid {
+			if targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(updatedCloud, storageMappings, proj); ok && mapping != nil && mapping.Enabled {
+				in := strm.WriteInput{
+					MediaRelPath:   mediaRel,
+					TargetStrmPath: targetStrm,
+					StorageSlug:    firstNonEmptyString(rec.StorageSlug, mapping.StorageSlug, storage),
+					RemoteFileID:   firstNonEmptyString(rec.RemoteFileID, fid),
+					PickCode:       rec.PickCode,
+					CloudPath:      updatedCloud,
+					FileSize:       rec.FileSize,
+					SHA1:           rec.SHA1,
+					Source:         firstNonEmptyString(rec.Source, "storage_ops"),
+					TransferID:     rec.TransferID,
+					CloudUploaded:  true,
+				}
+				if _, err := s.deps.StrmWriter.MoveOrRenameStrm(ctx, oldStrm, in, rtCfg.StrmFollowSubtitles); err != nil {
+					if logger != nil {
+						logger.WarnContext(ctx, "文件管理改名/移动云盘后迁移 STRM 失败",
+							"storage", storage, "old_strm", oldStrm, "new_strm", targetStrm, "error", err.Error())
+					}
+					continue
+				}
+				if filepath.Dir(oldStrm) != filepath.Dir(filepath.Clean(targetStrm)) {
+					parentDirs[filepath.Dir(oldStrm)] = struct{}{}
+				}
+				continue
+			}
+		}
+
+		// 移出了启用映射范围、移入中转目录或改名后不再为视频文件：安全清理旧 .strm 与严格同 stem 伴生
+		if s.deps.StrmWriter != nil {
+			if err := s.deps.StrmWriter.SafeDeleteStrm(ctx, oldStrm); err != nil {
+				if logger != nil {
+					logger.WarnContext(ctx, "文件管理改名/移动云盘后清理失效 STRM 失败",
+						"storage", storage, "old_strm", oldStrm, "new_cloud", updatedCloud, "error", err.Error())
+				}
+				continue
+			}
+		} else {
+			if len(baseStrmRoots) == 0 {
+				continue
+			}
+			validPath, verr := domain.ValidatePathStrictlyUnderRoots(oldStrm, baseStrmRoots...)
+			if verr != nil || !strings.HasSuffix(strings.ToLower(validPath), ".strm") {
+				continue
+			}
+			if s.deps.WebhookProc != nil && s.deps.WebhookProc.SelfDeleteSuppressor != nil {
+				s.deps.WebhookProc.SelfDeleteSuppressor.Record(validPath)
+			}
+			if err := os.Remove(validPath); err != nil && !os.IsNotExist(err) {
+				continue
+			}
+			_ = s.deps.DB.DeleteStrmByPath(ctx, validPath)
+			oldStrm = validPath
+		}
+		s.cleanupStrmSiblingMediaSidecars(oldStrm, baseStrmRoots)
+		parentDirs[filepath.Dir(oldStrm)] = struct{}{}
+	}
+
+	if len(parentDirs) > 0 {
+		protectedRoots := s.collectProtectedLibraryAndStrmRoots(ctx, true, targetStrms...)
+		ordered := make([]string, 0, len(parentDirs))
+		for d := range parentDirs {
+			ordered = append(ordered, d)
+		}
+		sort.Slice(ordered, func(i, j int) bool {
+			return len(ordered[i]) > len(ordered[j])
+		})
+		for _, d := range ordered {
+			chain.CleanupOrphanLibraryParents(d, protectedRoots)
 		}
 	}
 }
@@ -1584,7 +1926,9 @@ func (s *Server) handleStorageMoveCloud(w http.ResponseWriter, r *http.Request, 
 		}
 		for _, idx := range execIndices {
 			p := plans[idx]
-			s.invalidateCloudCacheForNode(ctx, storage, p.meta.FileID, p.meta.Path, p.newPath)
+			oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, p.meta.FileID, p.meta.AuthoritativePath, p.meta.Path)
+			s.invalidateCloudCacheForNode(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath)
+			s.syncStrmOnCloudMoveOrRename(ctx, storage, p.meta.FileID, oldCloudPath, p.newPath, p.meta.IsDir)
 			succeeded++
 			results[idx] = storageOpItemResult{
 				Name:    p.meta.Name,
@@ -2047,7 +2391,9 @@ func (s *Server) handleStorageDeleteCloud(w http.ResponseWriter, r *http.Request
 			}
 		} else {
 			for _, e := range validEntries {
-				s.invalidateCloudCacheForNode(ctx, storage, e.meta.FileID, e.meta.Path, "")
+				oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, e.meta.FileID, e.meta.AuthoritativePath, e.meta.Path)
+				s.invalidateCloudCacheForNode(ctx, storage, e.meta.FileID, oldCloudPath, "")
+				s.syncStrmOnCloudDelete(ctx, storage, e.meta.FileID, oldCloudPath, e.meta.IsDir)
 				succeeded++
 				results[e.idx] = storageOpItemResult{
 					Name:   e.meta.Name,
@@ -2311,7 +2657,9 @@ func (s *Server) handleStorageRenameCloud(w http.ResponseWriter, r *http.Request
 			return
 		}
 		dirRenamed = true
-		s.invalidateCloudCacheForNode(ctx, storage, meta.FileID, meta.Path, newPath)
+		oldCloudPath := s.resolveCloudPathForStrmSync(ctx, storage, meta.FileID, meta.AuthoritativePath, meta.Path)
+		s.invalidateCloudCacheForNode(ctx, storage, meta.FileID, oldCloudPath, newPath)
+		s.syncStrmOnCloudMoveOrRename(ctx, storage, meta.FileID, oldCloudPath, newPath, meta.IsDir)
 	}
 
 	s.logStorageOpAudit(r, storageOpAuditEntry{

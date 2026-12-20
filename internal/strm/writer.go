@@ -214,14 +214,15 @@ type WriterConfig struct {
 	URLTemplate      string   // 可选自定义 STRM URL 模板（支持 {{filename}}/{{pick_code}}/{{path}}/{{storage}}/{{sig}}）
 	SigningSecret    string   // 可选 HMAC 签名密钥，留空不附加 sig
 	ServerName       string   // 可选默认刷新媒体服名称
-	AllowedStrmRoots []string // 允许写入与删除的合法 STRM 根目录列表（除 Projector.StrmRoot 外的映射目录）
-	ProtectedDirs    []string // 额外受保护敏感目录（如 Bootstrap.ConfigDir）
-	ProtectedFiles   []string // 额外受保护敏感文件（如 Bootstrap.DBSQLitePath）
-	Store              domain.StrmMetaStore
-	Refresher          domain.MediaServerRefresher
-	Publisher          domain.EventPublisher
-	OnBeforeSelfDelete func(paths ...string)
-	Logger             *slog.Logger
+	AllowedStrmRoots      []string // 允许写入与删除的合法 STRM 根目录列表（除 Projector.StrmRoot 外的映射目录）
+	ProtectedBoundaryDirs []string // 额外受保护的空目录回收停止边界（如共享二级分类目录）
+	ProtectedDirs         []string // 额外受保护敏感目录（如 Bootstrap.ConfigDir）
+	ProtectedFiles        []string // 额外受保护敏感文件（如 Bootstrap.DBSQLitePath）
+	Store                 domain.StrmMetaStore
+	Refresher             domain.MediaServerRefresher
+	Publisher             domain.EventPublisher
+	OnBeforeSelfDelete    func(paths ...string)
+	Logger                *slog.Logger
 }
 
 // StrmRemoteFileIDStore 可选窄接口：供 WriteAtomic 写入新路径前检索同 (storage_slug, remote_file_id) 的旧路径记录并自动收敛。
@@ -424,6 +425,26 @@ func (w *Writer) SetPathGuard(allowedRoots, protectedDirs, protectedFiles []stri
 	w.cfg.ProtectedDirs = append([]string(nil), protectedDirs...)
 	w.cfg.ProtectedFiles = append([]string(nil), protectedFiles...)
 	w.mu.Unlock()
+}
+
+// SetProtectedBoundaryDirs 热更新空目录向上回收时的额外停止边界（如共享二级分类目录）。
+func (w *Writer) SetProtectedBoundaryDirs(dirs []string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.cfg.ProtectedBoundaryDirs = append([]string(nil), dirs...)
+	w.mu.Unlock()
+}
+
+func (c WriterConfig) effectiveProtectedBoundaryDirs() []string {
+	out := make([]string, 0, len(c.AllowedStrmRoots)+len(c.ProtectedBoundaryDirs)+1)
+	if r := strings.TrimSpace(c.Projector.StrmRoot); r != "" {
+		out = append(out, r)
+	}
+	out = append(out, c.AllowedStrmRoots...)
+	out = append(out, c.ProtectedBoundaryDirs...)
+	return out
 }
 
 // isSafeAllowedStrmSubtree 校验候选 STRM 根目录是否可安全豁免配置目录保护：
@@ -1342,7 +1363,7 @@ func (w *Writer) SafeDeleteStrm(ctx context.Context, strmPath string) error {
 				return derr
 			}
 		}
-		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete)
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete, cfg.effectiveProtectedBoundaryDirs())
 		return nil
 	}(); err != nil {
 		return err
@@ -1432,7 +1453,7 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 			}
 			return rerr
 		}
-		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete)
+		cleanupEmptyParentDirs(filepath.Dir(strmPath), stopRoot, cfg.OnBeforeSelfDelete, cfg.effectiveProtectedBoundaryDirs())
 		deleted = true
 		return nil
 	}(); err != nil {
@@ -1461,7 +1482,88 @@ func (w *Writer) SafeDeleteOrphanStrm(ctx context.Context, strmPath string, expe
 	return true, nil
 }
 
-func cleanupEmptyParentDirs(dir, stopRoot string, onBeforeDelete func(paths ...string)) {
+// defaultProtectedStrmTypeDirs 定义 STRM 根下严禁在空目录回收时被连带删除的共享一级类型目录名（小写匹配）。
+var defaultProtectedStrmTypeDirs = map[string]struct{}{
+	"电影":            {},
+	"电视剧":           {},
+	"动漫":            {},
+	"纪录片":           {},
+	"综艺":            {},
+	"儿童":            {},
+	"其他":            {},
+	"movies":        {},
+	"movie":         {},
+	"tv":            {},
+	"shows":         {},
+	"series":        {},
+	"anime":         {},
+	"documentaries": {},
+	"variety":       {},
+}
+
+func pathMatchesAnyBoundaryDir(cur string, boundaries []string) bool {
+	if len(boundaries) == 0 {
+		return false
+	}
+	curVariants := domain.NormalizePathVariants(cur)
+	if len(curVariants) == 0 {
+		return false
+	}
+	for _, b := range boundaries {
+		trimmed := strings.TrimSpace(b)
+		if trimmed == "" || domain.HasDotDotSegment(trimmed) {
+			continue
+		}
+		for _, bv := range domain.NormalizePathVariants(trimmed) {
+			bNorm := strings.ToLower(filepath.ToSlash(filepath.Clean(bv)))
+			for _, cv := range curVariants {
+				if strings.ToLower(filepath.ToSlash(filepath.Clean(cv))) == bNorm {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isProtectedStrmCategoryOrTypeDir(cur, cleanStop string, extraProtected []string) bool {
+	if pathMatchesAnyBoundaryDir(cur, extraProtected) {
+		return true
+	}
+	// 计算相对于 cleanStop（兼容符号链接变体）的相对路径，精准拦截一级类型目录与标准二级分类分区
+	stopVariants := domain.NormalizePathVariants(cleanStop)
+	curVariants := domain.NormalizePathVariants(cur)
+	for _, cv := range curVariants {
+		cleanC := filepath.Clean(cv)
+		for _, sv := range stopVariants {
+			cleanS := filepath.Clean(sv)
+			rel, err := filepath.Rel(cleanS, cleanC)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			relSlash := strings.Trim(filepath.ToSlash(rel), "/")
+			if relSlash == "" {
+				return true
+			}
+			lowRel := strings.ToLower(relSlash)
+			// 1. 直接一级子目录命中共享媒体类型目录名（如 电影 / 电视剧 / Movies / TV / Anime）
+			if !strings.Contains(lowRel, "/") {
+				if _, ok := defaultProtectedStrmTypeDirs[lowRel]; ok {
+					return true
+				}
+			}
+			// 2. 命中标准子库分类分区（如 电影/华语电影、电视剧/国产剧 等）
+			for _, part := range DefaultLibraryPartitions {
+				if strings.EqualFold(relSlash, strings.Trim(filepath.ToSlash(part), "/")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func cleanupEmptyParentDirs(dir, stopRoot string, onBeforeDelete func(paths ...string), extraProtected ...[]string) {
 	if strings.TrimSpace(stopRoot) == "" {
 		return
 	}
@@ -1469,12 +1571,19 @@ func cleanupEmptyParentDirs(dir, stopRoot string, onBeforeDelete func(paths ...s
 	if cleanStop == "" || cleanStop == "." || cleanStop == "/" {
 		return
 	}
+	var mergedExtra []string
+	for _, grp := range extraProtected {
+		mergedExtra = append(mergedExtra, grp...)
+	}
 	cur := filepath.Clean(dir)
 	for depth := 0; depth < 6; depth++ {
 		if cur == "" || cur == "." || cur == "/" {
 			break
 		}
 		if !domain.PathSameOrUnder(cur, cleanStop) || strings.EqualFold(filepath.Clean(cur), cleanStop) {
+			break
+		}
+		if isProtectedStrmCategoryOrTypeDir(cur, cleanStop, mergedExtra) {
 			break
 		}
 		entries, err := os.ReadDir(cur)

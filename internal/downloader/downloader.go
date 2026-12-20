@@ -973,12 +973,70 @@ func canonicalPath(p string) string {
 	}
 }
 
+// TagRemover 可选能力接口：从指定种子安全移除一个或多个标签而不影响其他已有标签。
+type TagRemover interface {
+	RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error
+}
+
+// RemoveTorrentTags 安全移除指定种子上的目标标签（大小写不敏感匹配）：
+// 优先使用驱动原生 TagRemover 实现；否则先查现有标签，仅在命中待移除标签时以过滤后的标签集写回，无命中时保持零副作用。
+func RemoveTorrentTags(ctx context.Context, drv Downloader, hashes []string, tags []string) error {
+	if drv == nil {
+		return nil
+	}
+	clean := normalizeHashes(hashes)
+	rmTags := NormalizeTags(tags)
+	if len(clean) == 0 || len(rmTags) == 0 {
+		return nil
+	}
+	if tr, ok := drv.(TagRemover); ok {
+		return tr.RemoveTorrentTags(ctx, clean, rmTags)
+	}
+	existing, err := drv.ListTorrents(ctx, ListFilter{Hashes: clean})
+	if err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	rmSet := make(map[string]struct{}, len(rmTags))
+	for _, t := range rmTags {
+		rmSet[strings.ToLower(t)] = struct{}{}
+	}
+	for _, it := range existing {
+		kept, removed := filterOutTags(it.Tags, rmSet)
+		if !removed {
+			continue
+		}
+		if err := drv.SetTorrentTags(ctx, []string{it.Hash}, kept, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func filterOutTags(existing []string, removeLower map[string]struct{}) (kept []string, removed bool) {
+	norm := NormalizeTags(existing)
+	kept = make([]string, 0, len(norm))
+	for _, t := range norm {
+		if _, hit := removeLower[strings.ToLower(t)]; hit {
+			removed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, removed
+}
+
 // CleanupEmptyDirTree 在 rootDir 安全边界内向上回溯删除空目录树（严禁删除 rootDir 本身及外部路径）。
 func CleanupEmptyDirTree(startDirs []string, rootDir string) int {
 	if strings.TrimSpace(rootDir) == "" {
 		return 0
 	}
 	root := canonicalPath(rootDir)
+	if root == "" || root == "." || root == string(filepath.Separator) || root == filepath.Dir(root) {
+		return 0
+	}
 	removed := 0
 
 	for _, start := range startDirs {
@@ -1017,6 +1075,119 @@ func CleanupEmptyDirTree(startDirs []string, rootDir string) int {
 			}
 			removed++
 			current = parent
+		}
+	}
+	return removed
+}
+
+var (
+	// asyncDeleteCleanupTimeout 是 qBittorrent / Transmission 异步删盘场景下空目录回收的有界最长等待时长。
+	asyncDeleteCleanupTimeout = 1500 * time.Millisecond
+	// asyncDeleteCleanupInterval 是异步删盘空目录回收的轮询重试间隔。
+	asyncDeleteCleanupInterval = 75 * time.Millisecond
+)
+
+// selectLeafCleanupDirs 从候选目录列表中筛出位于 rootDir 安全边界内的最深叶子目录（排除同时作为其他候选祖先的共享父目录），
+// 避免任务子目录已被回收后仍因非空父级 save_path 触发无效重试等待。
+func selectLeafCleanupDirs(startDirs []string, rootDir string) []string {
+	if strings.TrimSpace(rootDir) == "" || len(startDirs) == 0 {
+		return nil
+	}
+	root := canonicalPath(rootDir)
+	if root == "" || root == "." || root == string(filepath.Separator) || root == filepath.Dir(root) {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(startDirs))
+	valid := make([]string, 0, len(startDirs))
+	for _, s := range startDirs {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		c := canonicalPath(s)
+		if c == root {
+			continue
+		}
+		rel, err := filepath.Rel(root, c)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		valid = append(valid, c)
+	}
+	if len(valid) <= 1 {
+		return valid
+	}
+	leaves := make([]string, 0, len(valid))
+	for i, cand := range valid {
+		isParentOfOther := false
+		prefix := cand + string(filepath.Separator)
+		for j, other := range valid {
+			if i == j {
+				continue
+			}
+			if strings.HasPrefix(other, prefix) {
+				isParentOfOther = true
+				break
+			}
+		}
+		if !isParentOfOther {
+			leaves = append(leaves, cand)
+		}
+	}
+	return leaves
+}
+
+func hasRemainingCleanupDir(dirs []string) bool {
+	for _, d := range dirs {
+		info, err := os.Lstat(d)
+		if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupEmptyDirTreeWithRetry 针对 qBittorrent / Transmission 后台异步 unlink 磁盘文件的竞态：
+// 1. 先立即执行一次 CleanupEmptyDirTree；
+// 2. 若边界内最深候选任务目录已全部回收或消失，立刻零额外等待返回；
+// 3. 否则按 asyncDeleteCleanupInterval 间隔有界重试至 asyncDeleteCleanupTimeout，期间目录清空或 ctx.Done() 立即退出。
+func cleanupEmptyDirTreeWithRetry(ctx context.Context, startDirs []string, rootDir string) int {
+	removed := CleanupEmptyDirTree(startDirs, rootDir)
+	leafDirs := selectLeafCleanupDirs(startDirs, rootDir)
+	if len(leafDirs) == 0 || !hasRemainingCleanupDir(leafDirs) {
+		return removed
+	}
+	timeout := asyncDeleteCleanupTimeout
+	interval := asyncDeleteCleanupInterval
+	if timeout <= 0 {
+		return removed
+	}
+	if interval <= 0 || interval > timeout {
+		interval = timeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		wait := interval
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return removed
+		case <-timer.C:
+		}
+		removed += CleanupEmptyDirTree(startDirs, rootDir)
+		if !hasRemainingCleanupDir(leafDirs) {
+			break
 		}
 	}
 	return removed
@@ -1274,6 +1445,40 @@ func (l *loggedDownloader) RemoveTorrents(ctx context.Context, hashes []string, 
 		"span_ms", elapsedMs,
 	)
 	return res, nil
+}
+
+func (l *loggedDownloader) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
+	startAt := time.Now()
+	err := RemoveTorrentTags(ctx, l.inner, hashes, tags)
+	elapsedMs := time.Since(startAt).Milliseconds()
+	firstHash := firstHashSample(hashes)
+	tagsText := strings.Join(tags, ",")
+	if err != nil {
+		reason, status := classifyDriverError(err)
+		l.logger.WarnContext(ctx, fmt.Sprintf("下载器[%s]移除种子标签失败：%s", l.inner.Name(), reason),
+			"downloader", l.inner.Name(),
+			"type", l.inner.Type(),
+			"action", "remove_tags",
+			"count", len(hashes),
+			"hash", firstHash,
+			"tags", tagsText,
+			"reason", reason,
+			"status", status,
+			"span_ms", elapsedMs,
+			"error", err.Error(),
+		)
+		return err
+	}
+	l.logger.InfoContext(ctx, fmt.Sprintf("下载器[%s]移除种子标签成功（%d 个任务）", l.inner.Name(), len(hashes)),
+		"downloader", l.inner.Name(),
+		"type", l.inner.Type(),
+		"action", "remove_tags",
+		"count", len(hashes),
+		"hash", firstHash,
+		"tags", tagsText,
+		"span_ms", elapsedMs,
+	)
+	return nil
 }
 
 func (l *loggedDownloader) SetTorrentTags(ctx context.Context, hashes []string, tags []string, appendMode bool) error {

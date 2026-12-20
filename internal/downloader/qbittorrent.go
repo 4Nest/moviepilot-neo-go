@@ -1157,7 +1157,7 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 
 	removedDirs := 0
 	if deleteFiles && len(cleanupDirs) > 0 && strings.TrimSpace(q.cfg.DownloadRoot) != "" {
-		removedDirs = CleanupEmptyDirTree(cleanupDirs, q.cfg.DownloadRoot)
+		removedDirs = cleanupEmptyDirTreeWithRetry(ctx, cleanupDirs, q.cfg.DownloadRoot)
 	}
 	return &DeleteResult{
 		DeletedCount: len(clean),
@@ -1213,6 +1213,24 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 	}
 	addForm := url.Values{"hashes": {pipe}, "tags": {strings.Join(normTags, ",")}}
 	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/addTags", nil, "application/x-www-form-urlencoded", []byte(addForm.Encode()))
+	if err == nil {
+		q.invalidateTagsCacheUnlocked()
+	}
+	return err
+}
+
+// RemoveTorrentTags 安全移除指定种子上的目标标签（直接调用 /api/v2/torrents/removeTags，不影响其他标签）。
+func (q *QBittorrentClient) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) error {
+	clean := normalizeHashes(hashes)
+	rmTags := NormalizeTags(tags)
+	if len(clean) == 0 || len(rmTags) == 0 {
+		return nil
+	}
+	rmForm := url.Values{
+		"hashes": {strings.Join(clean, "|")},
+		"tags":   {strings.Join(rmTags, ",")},
+	}
+	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/removeTags", nil, "application/x-www-form-urlencoded", []byte(rmForm.Encode()))
 	if err == nil {
 		q.invalidateTagsCacheUnlocked()
 	}

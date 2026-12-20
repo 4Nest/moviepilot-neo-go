@@ -364,6 +364,7 @@ type cloudDirEntry struct {
 
 func (s *Server) autoRenameDirFilesCloud(
 	ctx context.Context,
+	storage string,
 	rootID, rootDisplayPath, origDirName string,
 	listFn func(ctx context.Context, dirID, dirPath string) ([]cloudDirEntry, error),
 	renameFn func(ctx context.Context, fileID, newName string) error,
@@ -435,6 +436,10 @@ func (s *Server) autoRenameDirFilesCloud(
 			delete(existingLower, strings.ToLower(f.Name))
 			existingLower[strings.ToLower(newName)] = true
 			summary.RenamedFiles++
+			oldFilePath := cleanCloudDisplayPath(path.Join(dirPath, f.Name))
+			newFilePath := cleanCloudDisplayPath(path.Join(dirPath, newName))
+			s.invalidateCloudCacheForNode(ctx, storage, f.FileID, oldFilePath, newFilePath)
+			s.syncStrmOnCloudMoveOrRename(ctx, storage, f.FileID, oldFilePath, newFilePath, false)
 
 			oldStem := strings.TrimSuffix(f.Name, ext)
 			newStem := strings.TrimSuffix(newName, filepath.Ext(newName))
@@ -457,6 +462,9 @@ func (s *Server) autoRenameDirFilesCloud(
 					delete(existingLower, strings.ToLower(sib.Name))
 					existingLower[strings.ToLower(newSubName)] = true
 					summary.RenamedSubtitles++
+					oldSubPath := cleanCloudDisplayPath(path.Join(dirPath, sib.Name))
+					newSubPath := cleanCloudDisplayPath(path.Join(dirPath, newSubName))
+					s.invalidateCloudCacheForNode(ctx, storage, sib.FileID, oldSubPath, newSubPath)
 				}
 			}
 		}
@@ -480,6 +488,7 @@ func (s *Server) autoRenameDirFilesCloud115(ctx context.Context, rootFID, rootDi
 	}
 	return s.autoRenameDirFilesCloud(
 		ctx,
+		"u115",
 		rootFID,
 		rootDisplayPath,
 		origDirName,
@@ -517,6 +526,7 @@ func (s *Server) autoRenameDirFilesCloud139(ctx context.Context, rootFID, rootDi
 	}
 	return s.autoRenameDirFilesCloud(
 		ctx,
+		"u139",
 		rootFID,
 		rootDisplayPath,
 		origDirName,

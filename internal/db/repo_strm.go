@@ -147,6 +147,73 @@ func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]dom
 	return out, rows.Err()
 }
 
+// expandCloudStorageSlugAliases 将云盘存储标识展开为历史兼容别名列表（用于多云精准查询隔离）。
+func expandCloudStorageSlugAliases(storageSlug string) []string {
+	low := strings.ToLower(strings.TrimSpace(storageSlug))
+	switch low {
+	case "":
+		return nil
+	case "u115", "115", "cloud115":
+		return []string{"u115", "115", "cloud115"}
+	case "u139", "139", "139yun", "cloud139", "mobile139":
+		return []string{"u139", "139", "139yun", "cloud139", "mobile139"}
+	default:
+		return []string{low}
+	}
+}
+
+// ListStrmByCloudPathPrefix 按 (storage_slug, cloud_path 前缀) 查询精确匹配或该云端目录下全部 STRM 记录。
+// 严禁接受空路径或根目录 "/"，防止误查全表；兼容 SQLite 与 PostgreSQL 任意 locale 排序规则。
+func (d *DB) ListStrmByCloudPathPrefix(ctx context.Context, storageSlug, cloudPathPrefix string) ([]domain.StrmRecord, error) {
+	p := strings.TrimRight(strings.TrimSpace(strings.ReplaceAll(cloudPathPrefix, `\`, "/")), "/")
+	if p == "" || p == "/" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+
+	var (
+		whereParts []string
+		args       []any
+	)
+	if aliases := expandCloudStorageSlugAliases(storageSlug); len(aliases) > 0 {
+		phs := make([]string, len(aliases))
+		for i, a := range aliases {
+			phs[i] = "?"
+			args = append(args, a)
+		}
+		whereParts = append(whereParts, `LOWER(TRIM(storage_slug)) IN (`+strings.Join(phs, ",")+`)`)
+	}
+
+	if d.Dialect == DialectSQLite {
+		whereParts = append(whereParts, `(cloud_path = ? OR (cloud_path >= ? AND cloud_path < ?))`)
+		args = append(args, p, p+"/", p+"0")
+	} else {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
+		whereParts = append(whereParts, `(cloud_path = ? OR cloud_path LIKE ? ESCAPE '\')`)
+		args = append(args, p, escaped+"/%")
+	}
+
+	q := `SELECT ` + strmRecordCols + ` FROM strm_record WHERE ` + strings.Join(whereParts, " AND ") + ` ORDER BY id ASC`
+	rows, err := d.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.StrmRecord, 0)
+	for rows.Next() {
+		r, serr := scanStrmRecord(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out, rows.Err()
+}
+
 // GetStrmByRelPath 按 media_rel_path 查询最新一条 STRM 记录。
 func (d *DB) GetStrmByRelPath(ctx context.Context, mediaRelPath string) (*domain.StrmRecord, error) {
 	return d.GetStrmByStorageAndRelPath(ctx, "", mediaRelPath)

@@ -3040,8 +3040,12 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 		return false, msg, res, errors.New(msg)
 	}
-	if resAlreadyExists && resHash != "" && len(opts.Tags) > 0 {
-		_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+	if resAlreadyExists && resHash != "" {
+		if len(opts.Tags) > 0 {
+			_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+		}
+		// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
+		_ = downloader.RemoveTorrentTags(ctx, drv, []string{resHash}, []string{downloader.TransferredTag})
 	}
 
 	// 6. 写入 downloadhistory 表、广播 EventDownloadAdded 并记录 ScopeDownload 结构化日志

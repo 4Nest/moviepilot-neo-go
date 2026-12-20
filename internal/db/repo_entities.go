@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1941,20 +1942,151 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 	return r.ID, nil
 }
 
-// DeleteDownloadHistory 删除单条下载历史记录。
+// DeleteDownloadHistory 删除单条下载历史记录，并在事务内清理无其他下载历史引用的孤儿 downloadfiles 记录。
 func (d *DB) DeleteDownloadHistory(ctx context.Context, id int64) error {
-	_, err := d.Exec(ctx, `DELETE FROM downloadhistory WHERE id = ?`, id)
+	_, err := d.DeleteDownloadHistoryChecked(ctx, id)
 	return err
 }
 
-// DeleteDownloadHistoryChecked 删除单条下载历史记录并返回是否实际命中。
-func (d *DB) DeleteDownloadHistoryChecked(ctx context.Context, id int64) (bool, error) {
-	res, err := d.Exec(ctx, `DELETE FROM downloadhistory WHERE id = ?`, id)
-	if err != nil {
-		return false, err
+// DownloadHistoryDeleteOutcome 描述删除单条下载历史记录的结果及联动清理的孤儿 downloadfiles 数量。
+type DownloadHistoryDeleteOutcome struct {
+	Deleted            bool
+	DownloadHash       string
+	Downloader         string
+	Path               string
+	RemovedOrphanFiles int64
+}
+
+// DeleteDownloadHistoryWithOrphanCleanup 在事务内删除指定 downloadhistory 行，
+// 若不存在其他同 hash 的下载历史记录，则同步清理关联的孤儿 downloadfiles 行（兼容 SQLite 与 PG17 强类型）。
+func (d *DB) DeleteDownloadHistoryWithOrphanCleanup(ctx context.Context, id int64) (DownloadHistoryDeleteOutcome, error) {
+	var out DownloadHistoryDeleteOutcome
+	if id <= 0 {
+		return out, nil
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		var dlHash, dlName, dlPath string
+		qErr := tx.QueryRow(ctx,
+			`SELECT COALESCE(download_hash, ''), COALESCE(downloader, ''), COALESCE(path, '') FROM downloadhistory WHERE id = ? LIMIT 1`,
+			id,
+		).Scan(&dlHash, &dlName, &dlPath)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		res, err := tx.Exec(ctx, `DELETE FROM downloadhistory WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n <= 0 {
+			return nil
+		}
+		out.Deleted = true
+		out.DownloadHash = strings.TrimSpace(dlHash)
+		out.Downloader = strings.TrimSpace(dlName)
+		out.Path = strings.TrimSpace(dlPath)
+
+		if out.DownloadHash != "" {
+			var remain int64
+			if err := tx.QueryRow(ctx,
+				`SELECT COUNT(*) FROM downloadhistory WHERE LOWER(download_hash) = LOWER(?)`,
+				out.DownloadHash,
+			).Scan(&remain); err != nil {
+				return err
+			}
+			if remain == 0 {
+				fRes, fErr := tx.Exec(ctx,
+					`DELETE FROM downloadfiles WHERE LOWER(download_hash) = LOWER(?)`,
+					out.DownloadHash,
+				)
+				if fErr != nil {
+					return fErr
+				}
+				out.RemovedOrphanFiles, _ = fRes.RowsAffected()
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// DeleteDownloadHistoryChecked 删除单条下载历史记录（含孤儿 downloadfiles 清理）并返回是否实际命中。
+func (d *DB) DeleteDownloadHistoryChecked(ctx context.Context, id int64) (bool, error) {
+	out, err := d.DeleteDownloadHistoryWithOrphanCleanup(ctx, id)
+	return out.Deleted, err
+}
+
+// DeleteDownloadFilesBySrcOrHash 在整理历史删除源文件后，精准清理关联的 downloadfiles 记录与孤儿行（兼容 SQLite 与 PG17 强类型）。
+// - 若提供 srcPath，先按 fullpath 精确匹配（同时兼容 Clean/Slash 变体）删除对应记录；
+// - 若提供 downloadHash：当 cleanAllForHash 为 true（如种子已删除或仅按 hash 清理）时直接清理该 hash 全部行；
+//   否则当 downloadhistory 中已无该 hash 引用时清理残留孤儿行。
+func (d *DB) DeleteDownloadFilesBySrcOrHash(ctx context.Context, srcPath, downloadHash string, cleanAllForHash bool) (int64, error) {
+	trimmedSrc := strings.TrimSpace(srcPath)
+	trimmedHash := strings.TrimSpace(downloadHash)
+	if trimmedSrc == "" && trimmedHash == "" {
+		return 0, nil
+	}
+	var totalRemoved int64
+	err := d.WithTx(ctx, func(tx *Tx) error {
+		if trimmedSrc != "" {
+			variants := []string{trimmedSrc}
+			cleanNative := filepath.Clean(trimmedSrc)
+			if cleanNative != "" && cleanNative != "." && cleanNative != trimmedSrc {
+				variants = append(variants, cleanNative)
+			}
+			cleanSlash := filepath.ToSlash(cleanNative)
+			if cleanSlash != "" && cleanSlash != "." && cleanSlash != trimmedSrc && cleanSlash != cleanNative {
+				variants = append(variants, cleanSlash)
+			}
+			placeholders := make([]string, len(variants))
+			args := make([]any, len(variants))
+			for i, v := range variants {
+				placeholders[i] = "?"
+				args[i] = v
+			}
+			res, err := tx.Exec(ctx,
+				`DELETE FROM downloadfiles WHERE fullpath IN (`+strings.Join(placeholders, ",")+`)`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			totalRemoved += n
+		}
+
+		if trimmedHash != "" {
+			shouldCleanHash := cleanAllForHash || trimmedSrc == ""
+			if !shouldCleanHash {
+				var remainHist int64
+				if err := tx.QueryRow(ctx,
+					`SELECT COUNT(*) FROM downloadhistory WHERE LOWER(download_hash) = LOWER(?)`,
+					trimmedHash,
+				).Scan(&remainHist); err != nil {
+					return err
+				}
+				if remainHist == 0 {
+					shouldCleanHash = true
+				}
+			}
+			if shouldCleanHash {
+				res, err := tx.Exec(ctx,
+					`DELETE FROM downloadfiles WHERE LOWER(download_hash) = LOWER(?)`,
+					trimmedHash,
+				)
+				if err != nil {
+					return err
+				}
+				n, _ := res.RowsAffected()
+				totalRemoved += n
+			}
+		}
+		return nil
+	})
+	return totalRemoved, err
 }
 
 // ==================== Workflow (100% 保留 @vue-flow / React Flow JSON 与 execution_state) ====================

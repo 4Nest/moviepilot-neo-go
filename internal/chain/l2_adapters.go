@@ -589,35 +589,14 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	}
 
 	// 推送下载器前的历史成功整理查重 + .torrent 真实视频文件集数核验（终极防误下护栏）：
-	// 1. 非洗版订阅若 info_hash（含 BEP-52 Hybrid v1/v2 任一候选）已存在成功整理记录（与 transfer_wiring.HasHandledTransferByHash 对齐），
+	// 1. 先解析剧集 .torrent 内真实视频文件清单，判断是否存在明确未覆盖缺集（整季包补下缺集场景需放行历史整理查重）；
+	// 2. 非洗版订阅且不存在明确未覆盖缺集时，若 info_hash（含 BEP-52 Hybrid v1/v2 任一候选）已存在成功整理记录，
 	//    直接拦截重复推送与「开始下载」通知，杜绝“推完下完却被整理静默跳过”的死循环。
-	// 2. 对剧集订阅解析 .torrent 内真实视频文件清单，防止裸季号种子（如 `S01` 实为单集 `S01E18.mkv`）绕过媒体库已入库查重。
 	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
-	if d.db != nil && len(preHashCandidates) > 0 && (dispatchMeta == nil || !dispatchMeta.BestVersion) {
-		for _, candHash := range preHashCandidates {
-			if done, herr := d.db.HasSuccessfulTransferByHash(ctx, candHash); herr == nil && done {
-				if d.logger != nil {
-					var subID int64
-					var subName string
-					if sub != nil {
-						subID = sub.ID
-						subName = sub.Name
-					}
-					d.logger.InfoContext(ctx, "预拉取种子 info_hash 已存在成功整理历史，拦截重复下载与通知",
-						"sub_id", subID,
-						"name", subName,
-						"hash", candHash,
-						"site", tor.SiteName,
-						"title", tor.Title,
-					)
-				}
-				return "", fmt.Errorf("%w: info_hash %s 已整理入库", ErrTorrentEpisodesAlreadyCovered, candHash)
-			}
-		}
-	}
 	var (
-		torrentFileEpisodes []int
-		partialSkipPlan     *tvPartialSkipPlan
+		torrentFileEpisodes        []int
+		partialSkipPlan            *tvPartialSkipPlan
+		hasUncoveredMissingEpisode bool
 	)
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
@@ -634,7 +613,9 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				}
 				if dispatchMeta.MissingSet[ep] || !dispatchMeta.CompletedSet[ep] {
 					allCovered = false
-					break
+					if dispatchMeta.MissingSet[ep] {
+						hasUncoveredMissingEpisode = true
+					}
 				}
 			}
 			if allCovered {
@@ -671,19 +652,43 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			}
 		}
 	}
+	if d.db != nil && len(preHashCandidates) > 0 && (dispatchMeta == nil || !dispatchMeta.BestVersion) && !hasUncoveredMissingEpisode {
+		for _, candHash := range preHashCandidates {
+			if done, herr := d.db.HasSuccessfulTransferByHash(ctx, candHash); herr == nil && done {
+				if d.logger != nil {
+					var subID int64
+					var subName string
+					if sub != nil {
+						subID = sub.ID
+						subName = sub.Name
+					}
+					d.logger.InfoContext(ctx, "预拉取种子 info_hash 已存在成功整理历史，拦截重复下载与通知",
+						"sub_id", subID,
+						"name", subName,
+						"hash", candHash,
+						"site", tor.SiteName,
+						"title", tor.Title,
+					)
+				}
+				return "", fmt.Errorf("%w: info_hash %s 已整理入库", ErrTorrentEpisodesAlreadyCovered, candHash)
+			}
+		}
+	}
 
-	// 若目标下载器已存在相同 info_hash（含 BEP-52 Hybrid v1/v2 任一候选，如正在做种或用户手动暂停的旧种），
-	// 严禁在 qB 返回 200 Ok. 或 rTorrent load.raw 返回 0 时误修改已有种子的文件优先级或强行恢复启动。
+	// 检查目标下载器是否已存在相同 info_hash（含 BEP-52 Hybrid v1/v2 任一候选）：
+	// 对已存在种子绝不以 Paused=true 打断其当前状态，但保留 partialSkipPlan 供后续对未勾选缺集（Priority==0）做纯追加选集与去「已整理」标。
 	alreadyPresentBeforeAdd := false
-	if partialSkipPlan != nil && len(preHashCandidates) > 0 {
+	var existingTorrentBeforeAdd *downloader.TorrentItem
+	if len(preHashCandidates) > 0 && (partialSkipPlan != nil || hasUncoveredMissingEpisode || (dispatchMeta != nil && dispatchMeta.BestVersion)) {
 		if existing, lerr := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: preHashCandidates}); lerr == nil && len(existing) > 0 {
 			alreadyPresentBeforeAdd = true
-			partialSkipPlan = nil
+			cp := existing[0]
+			existingTorrentBeforeAdd = &cp
 		}
 	}
 
 	origPaused := opts.Paused
-	if partialSkipPlan != nil {
+	if partialSkipPlan != nil && !alreadyPresentBeforeAdd {
 		opts.Paused = true
 	}
 
@@ -732,7 +737,78 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
 	}
 
-	var effectiveWantedEpisodes []int
+	var (
+		effectiveWantedEpisodes []int
+		appendedExistingWanted  bool
+	)
+	if resAlreadyExists && dlHash != "" {
+		// 已有种子补下整季包缺集：仅对目标缺集中当前未勾选（!Wanted && Priority==0）的文件做纯追加启用，
+		// 绝不关闭任何已有文件，也不误伤已全选做种的种子。
+		isDerivative := dispatchMeta != nil && dispatchMeta.ContentVariant != "" && dispatchMeta.ContentVariant != domain.VariantMain
+		if sub != nil && sub.Type == domain.MediaTypeTV && dispatchMeta != nil && !isDerivative && len(dispatchMeta.MissingSet) > 0 {
+			appendedEps, enabledCount, appErr := d.appendMissingWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet)
+			if appErr != nil && d.logger != nil {
+				d.logger.WarnContext(ctx, "已有种子追加勾选缺失分集失败",
+					"sub_id", sub.ID,
+					"downloader", dlName,
+					"hash", dlHash,
+					"title", tor.Title,
+					"error", appErr.Error(),
+				)
+			} else if enabledCount > 0 {
+				appendedExistingWanted = true
+				effectiveWantedEpisodes = appendedEps
+				if dispatchMeta.DispatchedEpisodes != nil && len(effectiveWantedEpisodes) > 0 {
+					*dispatchMeta.DispatchedEpisodes = append([]int(nil), effectiveWantedEpisodes...)
+				}
+				if !origPaused {
+					resumeCtx, resumeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					startErr := drv.StartTorrents(resumeCtx, []string{dlHash})
+					resumeCancel()
+					if startErr != nil && d.logger != nil {
+						d.logger.WarnContext(ctx, "已有种子追加选集后启动下载失败",
+							"sub_id", sub.ID,
+							"downloader", dlName,
+							"hash", dlHash,
+							"error", startErr.Error(),
+						)
+					}
+				}
+				if d.logger != nil {
+					d.logger.InfoContext(ctx, "已为已有整季包种子追加勾选缺失分集并恢复下载",
+						"sub_id", sub.ID,
+						"name", sub.Name,
+						"season", sub.Season,
+						"downloader", dlName,
+						"hash", dlHash,
+						"enabled_files", enabledCount,
+						"wanted_episodes", FormatEpisodesRange(effectiveWantedEpisodes),
+					)
+				}
+			}
+		}
+
+		// 移除旧「已整理」标签：命中补集追加选集、或已有种子确实带有「已整理」标签时清除旧标，
+		// 使自动整理巡检重新扫描并入库新补下的集数或重新下单任务。
+		shouldClearTransferredTag := appendedExistingWanted
+		if !shouldClearTransferredTag {
+			if existingTorrentBeforeAdd != nil {
+				shouldClearTransferredTag = downloader.HasTransferredTag(existingTorrentBeforeAdd.Tags)
+			} else if items, lerr := drv.ListTorrents(ctx, downloader.ListFilter{Hashes: []string{dlHash}}); lerr == nil && len(items) > 0 {
+				shouldClearTransferredTag = downloader.HasTransferredTag(items[0].Tags)
+			}
+		}
+		if shouldClearTransferredTag {
+			if rmErr := downloader.RemoveTorrentTags(ctx, drv, []string{dlHash}, []string{downloader.TransferredTag}); rmErr != nil && d.logger != nil {
+				d.logger.WarnContext(ctx, "已有种子移除旧「已整理」标签失败",
+					"downloader", dlName,
+					"hash", dlHash,
+					"error", rmErr.Error(),
+				)
+			}
+		}
+	}
+
 	if partialSkipPlan != nil && !resAlreadyExists && dlHash != "" {
 		appliedEps, excludedCount, wantedCount, selErr := d.applyPartialWantedFiles(ctx, drv, dlHash, sub, dispatchMeta.CompletedSet, dispatchMeta.MissingSet)
 		// 无论选文件是否成功或原 ctx 是否临近超时，若调用方原本不要求暂停，必须使用独立超时上下文恢复启动，防止新种永久卡死在暂停态
@@ -842,7 +918,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			if existingHist, herr := d.db.GetDownloadHistoryByHashes(ctx, []string{dlHash}); herr == nil {
 				if row, found := existingHist[strings.ToLower(dlHash)]; found {
 					skipHistInsert = true
-					if strings.TrimSpace(row.Episodes) == "" && episodesStr != "" && row.ID > 0 {
+					if (strings.TrimSpace(row.Episodes) == "" || appendedExistingWanted) && episodesStr != "" && row.ID > 0 {
 						useSeasons := strings.TrimSpace(row.Seasons)
 						if useSeasons == "" {
 							useSeasons = seasonsStr
@@ -886,7 +962,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			})
 		}
 	}
-	if resAlreadyExists {
+	if resAlreadyExists && !appendedExistingWanted {
 		return dlHash, ErrTorrentAlreadyInDownloader
 	}
 	return dlHash, nil
@@ -1221,6 +1297,63 @@ func (d *DownloaderDispatcherAdapter) applyPartialWantedFiles(
 	}
 	sort.Ints(wantedEpisodes)
 	return wantedEpisodes, len(unwantedIDs), len(wantedIDs), nil
+}
+
+// appendMissingWantedFiles 对已存在于下载器中的整季包种子执行纯追加选集：
+// 仅找出属于目标季缺集（未覆盖且在 MissingSet 中）且当前未勾选（!Wanted && Priority == 0）的文件，
+// 调用 SetWantedFiles(wantedIDs, nil) 开启下载优先级，绝不降级或关闭任何已选文件。
+func (d *DownloaderDispatcherAdapter) appendMissingWantedFiles(
+	ctx context.Context,
+	drv downloader.Downloader,
+	hash string,
+	sub *SubscribeRecord,
+	completedSet, missingSet map[int]bool,
+) (wantedEpisodes []int, enabledCount int, err error) {
+	if drv == nil || strings.TrimSpace(hash) == "" || len(missingSet) == 0 {
+		return nil, 0, nil
+	}
+	dlFiles, ferr := drv.GetTorrentFiles(ctx, hash)
+	if ferr != nil || len(dlFiles) == 0 {
+		return nil, 0, ferr
+	}
+	toEnableIDs := make([]int, 0, len(dlFiles))
+	wantedEpSet := make(map[int]struct{})
+	for _, f := range dlFiles {
+		// 已经勾选或已有优先级的文件绝对不动，仅补开被排除（!Wanted && Priority == 0）的缺集文件
+		if f.Wanted || f.Priority > 0 {
+			continue
+		}
+		kind, eps := classifyTVTorrentFile(ctx, f.Name, f.Size, len(dlFiles), sub, d.recognizer)
+		if kind != tvFileTargetSeason || len(eps) == 0 {
+			continue
+		}
+		needFile := false
+		for _, ep := range eps {
+			if missingSet[ep] || (len(completedSet) > 0 && !completedSet[ep]) {
+				needFile = true
+				break
+			}
+		}
+		if !needFile {
+			continue
+		}
+		toEnableIDs = append(toEnableIDs, f.Index)
+		for _, ep := range eps {
+			wantedEpSet[ep] = struct{}{}
+		}
+	}
+	if len(toEnableIDs) == 0 {
+		return nil, 0, nil
+	}
+	if err := drv.SetWantedFiles(ctx, hash, toEnableIDs, nil); err != nil {
+		return nil, 0, err
+	}
+	wantedEpisodes = make([]int, 0, len(wantedEpSet))
+	for ep := range wantedEpSet {
+		wantedEpisodes = append(wantedEpisodes, ep)
+	}
+	sort.Ints(wantedEpisodes)
+	return wantedEpisodes, len(toEnableIDs), nil
 }
 
 func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte, sub *SubscribeRecord, rec domain.MediaRecognizer) []int {
