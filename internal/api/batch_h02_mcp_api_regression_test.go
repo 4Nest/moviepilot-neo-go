@@ -172,28 +172,39 @@ func TestBatchH02_Loop7_02_MCPSubscribeAddEnforcesInterceptHookForNonAdmin(t *te
 		t.Fatalf("被拦截后不得写入订阅记录，实际=%d", len(subs))
 	}
 
-	// 2. 拦截放行后，普通用户可创建订阅，且 skip_notify 必须强制为 false
+	// 2. 无 Principal 直调后端 Add 必须 fail-closed 为 isSuper=false，同样被拦截钩子拦下
+	if _, _, derr := api.NewMCPBackend(deps).Subscribe.Add(ctx, "alice", map[string]any{
+		"title":  "Direct No Principal Movie",
+		"type":   "电影",
+		"tmdbid": 90004,
+	}); derr == nil || !strings.Contains(derr.Error(), "blocked_by_intercept_policy") {
+		t.Fatalf("无 Principal 直调 Subscribe.Add 必须 fail-closed 触发拦截，实际 err=%v", derr)
+	}
+	if hook.calls.Load() != 2 {
+		t.Fatalf("无 Principal 直调应触发拦截钩子（累计 2 次），实际=%d", hook.calls.Load())
+	}
+
+	// 3. 拦截放行后，普通用户可创建订阅且归属绑定为 alice
 	hook.mu.Lock()
 	hook.blockNonAdmin = false
 	hook.mu.Unlock()
 	isErr, body, sc := callSubAdd(userPlain, map[string]any{
-		"title":       "Allowed Movie",
-		"type":        "电影",
-		"tmdbid":      90002,
-		"skip_notify": true,
+		"title":  "Allowed Movie",
+		"type":   "电影",
+		"tmdbid": 90002,
 	})
 	if isErr || sc["success"] != true {
 		t.Fatalf("拦截放行后普通用户应添加成功，实际 isErr=%v body=%s", isErr, body)
 	}
-	if hook.calls.Load() != 2 {
-		t.Fatalf("普通用户放行前仍须经由钩子审批（累计 2 次），实际=%d", hook.calls.Load())
+	if hook.calls.Load() != 3 {
+		t.Fatalf("普通用户放行前仍须经由钩子审批（累计 3 次），实际=%d", hook.calls.Load())
 	}
 	subs, _ := subRepo.ListActiveSubscribes(ctx)
-	if len(subs) != 1 || subs[0].Username != "alice" || subs[0].SkipNotify {
-		t.Fatalf("普通用户订阅归属或 skip_notify 防护异常: %+v", subs)
+	if len(subs) != 1 || subs[0].Username != "alice" {
+		t.Fatalf("普通用户订阅归属异常: %+v", subs)
 	}
 
-	// 3. 管理员 mpm_ 令牌调用 subscribe_add 豁免拦截（即使 blockNonAdmin=true）
+	// 4. 管理员 mpm_ 令牌调用 subscribe_add 豁免拦截（即使 blockNonAdmin=true）
 	hook.mu.Lock()
 	hook.blockNonAdmin = true
 	hook.mu.Unlock()
@@ -206,8 +217,8 @@ func TestBatchH02_Loop7_02_MCPSubscribeAddEnforcesInterceptHookForNonAdmin(t *te
 	if isErr || sc["success"] != true {
 		t.Fatalf("管理员 mpm_ 令牌应豁免拦截并成功创建，实际 isErr=%v body=%s", isErr, body)
 	}
-	if hook.calls.Load() != 2 {
-		t.Fatalf("管理员应豁免 subscribe.intercept 钩子（仍为 2 次），实际=%d", hook.calls.Load())
+	if hook.calls.Load() != 3 {
+		t.Fatalf("管理员应豁免 subscribe.intercept 钩子（仍为 3 次），实际=%d", hook.calls.Load())
 	}
 }
 

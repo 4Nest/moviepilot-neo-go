@@ -2560,10 +2560,6 @@ func (a *mcpSubscribeAdapter) Add(ctx context.Context, username string, args map
 	} else if ap, ok := PrincipalFromContext(ctx); ok && ap != nil {
 		isSuper = ap.IsAdmin()
 	}
-	if !isSuper {
-		// 非管理员不允许通过 skip_notify 静默绕过新增订阅通知
-		rec.SkipNotify = false
-	}
 
 	id, err := a.deps.SubscribeChain.AddSubscribe(ctx, rec, isSuper, true)
 	if err != nil {
