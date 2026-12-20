@@ -83,11 +83,18 @@ func (denyAllLoader) Get(path string) (io.Reader, error) {
 
 func getRestrictedPongoSet() *pongo2.TemplateSet {
 	pongoSetOnce.Do(func() {
+		const maxPongoZfillWidth = 128
 		// 注册兼容 Jinja2 的基础安全过滤器
 		_ = pongo2.RegisterFilter("zfill", func(in *pongo2.Value, param *pongo2.Value) (*pongo2.Value, *pongo2.Error) {
 			s := in.String()
 			width := param.Integer()
-			if width <= 0 || len(s) >= width {
+			if width <= 0 {
+				return pongo2.AsValue(s), nil
+			}
+			if width > maxPongoZfillWidth {
+				width = maxPongoZfillWidth
+			}
+			if len(s) >= width {
 				return pongo2.AsValue(s), nil
 			}
 			return pongo2.AsValue(strings.Repeat("0", width-len(s)) + s), nil

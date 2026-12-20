@@ -2671,15 +2671,60 @@ func isCamOrTelesyncSourceFast(upRT, combined string, bits uint64) bool {
 	return false
 }
 
+func labelHasNegatedKeyword(label string, keywords ...string) bool {
+	for _, kw := range keywords {
+		idx := 0
+		for {
+			pos := strings.Index(label[idx:], kw)
+			if pos < 0 {
+				break
+			}
+			absPos := idx + pos
+			if absPos > 0 && reNegZHPrefix.MatchString(label[:absPos]) {
+				return true
+			}
+			idx = absPos + len(kw)
+		}
+	}
+	return false
+}
+
+func labelHasPositiveKeyword(label string, keywords ...string) bool {
+	for _, kw := range keywords {
+		idx := 0
+		for {
+			pos := strings.Index(label[idx:], kw)
+			if pos < 0 {
+				break
+			}
+			absPos := idx + pos
+			if absPos == 0 || !reNegZHPrefix.MatchString(label[:absPos]) {
+				return true
+			}
+			idx = absPos + len(kw)
+		}
+	}
+	return false
+}
+
 func hasChineseSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, combined string, bits uint64) bool {
 	if pm.Negated.NoChineseSub {
 		return false
+	}
+	for _, l := range ti.Labels {
+		if labelHasNegatedKeyword(l, "中字", "中文", "字幕", "简繁", "簡繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中") {
+			return false
+		}
 	}
 	if hasTag(pm.SubtitleTags, "中字") || hasTag(pm.SubtitleTags, "特效字幕") {
 		return true
 	}
 	for _, l := range ti.Labels {
-		if strings.Contains(l, "中字") || strings.Contains(l, "字幕") {
+		if labelHasPositiveKeyword(l, "中字", "中文", "简繁", "簡繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中", "简日", "繁日", "中英", "双语", "雙語", "特效字幕", "官译", "官譯") {
+			return true
+		}
+		trimmed := strings.TrimSpace(l)
+		if strings.EqualFold(trimmed, "chs") || strings.EqualFold(trimmed, "cht") || strings.EqualFold(trimmed, "big5") {
 			return true
 		}
 	}
@@ -2689,7 +2734,7 @@ func hasChineseSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, com
 	if (bits&ftHasCNSubZH) != 0 && reFilterCNSub.MatchString(combined) {
 		return true
 	}
-	if (bits&ftGB) != 0 && !reFilterSizeGB.MatchString(combined) {
+	if (bits & ftGB) != 0 {
 		return true
 	}
 	return false
@@ -2699,12 +2744,20 @@ func hasEffectSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, comb
 	if pm.Negated.NoEffectSub {
 		return false
 	}
+	for _, l := range ti.Labels {
+		if labelHasNegatedKeyword(l, "特效") {
+			return false
+		}
+	}
 	if hasTag(pm.SubtitleTags, "特效字幕") {
 		return true
 	}
 	for _, l := range ti.Labels {
-		if strings.Contains(l, "特效") {
-			return true
+		if labelHasPositiveKeyword(l, "特效") {
+			stripped := reFilterNonSubFX.ReplaceAllString(l, " ")
+			if strings.Contains(stripped, "特效") {
+				return true
+			}
 		}
 	}
 	if (bits&ftHasFX) == 0 || !strings.Contains(combined, "特效") {
@@ -2718,11 +2771,16 @@ func hasMandarinFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, combi
 	if pm.Negated.NoMandarin {
 		return false
 	}
+	for _, l := range ti.Labels {
+		if labelHasNegatedKeyword(l, "国语", "國語", "国配", "國配") {
+			return false
+		}
+	}
 	if hasTag(pm.AudioTags, "国语") {
 		return true
 	}
 	for _, l := range ti.Labels {
-		if strings.Contains(l, "国语") || strings.Contains(l, "國語") || strings.Contains(l, "国配") {
+		if labelHasPositiveKeyword(l, "国语", "國語", "国配", "國配") {
 			return true
 		}
 	}
@@ -2733,11 +2791,16 @@ func hasCantoneseFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, comb
 	if pm.Negated.NoCantonese {
 		return false
 	}
+	for _, l := range ti.Labels {
+		if labelHasNegatedKeyword(l, "粤语", "粵語", "粤配", "粵配") {
+			return false
+		}
+	}
 	if hasTag(pm.AudioTags, "粤语") {
 		return true
 	}
 	for _, l := range ti.Labels {
-		if strings.Contains(l, "粤语") || strings.Contains(l, "粵語") || strings.Contains(l, "粤配") {
+		if labelHasPositiveKeyword(l, "粤语", "粵語", "粤配", "粵配") {
 			return true
 		}
 	}
