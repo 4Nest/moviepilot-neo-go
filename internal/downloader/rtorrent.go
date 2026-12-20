@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -603,10 +602,7 @@ func (r *RTorrentClient) ListTorrents(ctx context.Context, filter ListFilter) ([
 
 		var progress float64
 		if totalSize > 0 {
-			progress = math.Round(float64(completed)/float64(totalSize)*10000.0) / 100.0
-			if progress > 100 {
-				progress = 100
-			}
+			progress = progressBytesToPercent(completed, totalSize)
 		}
 
 		isPaused := state == 0
@@ -1158,7 +1154,7 @@ func (r *RTorrentClient) GetTorrentFiles(ctx context.Context, hash string) ([]To
 		total := xmlrpcToInt64(cols[3])
 		var pct float64
 		if total > 0 {
-			pct = math.Round(float64(comp)/float64(total)*10000.0) / 100.0
+			pct = progressBytesToPercent(comp, total)
 		}
 		prio := int(xmlrpcToInt64(cols[4]))
 		out = append(out, TorrentFile{

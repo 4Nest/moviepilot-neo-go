@@ -427,6 +427,66 @@ func (w *Writer) SetPathGuard(allowedRoots, protectedDirs, protectedFiles []stri
 	w.mu.Unlock()
 }
 
+// EnsureAllowedStrmRoots 以并集方式追加新的允许 STRM 根目录并更新受保护路径护栏，
+// 严禁单目录临时生成任务缩小或覆写全局已有白名单（防止并发整理/同步任务被误判越界）。
+func (w *Writer) EnsureAllowedStrmRoots(extraRoots, protectedDirs, protectedFiles []string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	seen := make(map[string]struct{}, len(w.cfg.AllowedStrmRoots)+len(extraRoots))
+	merged := make([]string, 0, len(w.cfg.AllowedStrmRoots)+len(extraRoots))
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if _, exists := seen[clean]; exists {
+			return
+		}
+		seen[clean] = struct{}{}
+		merged = append(merged, clean)
+	}
+	for _, r := range w.cfg.AllowedStrmRoots {
+		add(r)
+	}
+	for _, r := range extraRoots {
+		add(r)
+	}
+	w.cfg.AllowedStrmRoots = merged
+	if len(protectedDirs) > 0 {
+		w.cfg.ProtectedDirs = append([]string(nil), protectedDirs...)
+	}
+	if len(protectedFiles) > 0 {
+		w.cfg.ProtectedFiles = append([]string(nil), protectedFiles...)
+	}
+	w.mu.Unlock()
+}
+
+// AllowedStrmRoots 返回当前生效的允许 STRM 根目录白名单快照。
+func (w *Writer) AllowedStrmRoots() []string {
+	if w == nil {
+		return nil
+	}
+	w.mu.RLock()
+	out := append([]string(nil), w.cfg.AllowedStrmRoots...)
+	w.mu.RUnlock()
+	return out
+}
+
+// URLTemplateSnapshot 返回当前全局生效的 RedirectBaseURL 与 URLTemplate 快照。
+func (w *Writer) URLTemplateSnapshot() (redirectBaseURL, urlTemplate string) {
+	if w == nil {
+		return "", ""
+	}
+	w.mu.RLock()
+	redirectBaseURL = w.cfg.RedirectBaseURL
+	urlTemplate = w.cfg.URLTemplate
+	w.mu.RUnlock()
+	return redirectBaseURL, urlTemplate
+}
+
 // SetProtectedBoundaryDirs 热更新空目录向上回收时的额外停止边界（如共享二级分类目录）。
 func (w *Writer) SetProtectedBoundaryDirs(dirs []string) {
 	if w == nil {
@@ -1683,9 +1743,29 @@ func (w *Writer) RewriteExistingKeepMtime(ctx context.Context) (*RewriteStats, e
 		return nil, errors.New("strm: Writer 未初始化")
 	}
 	w.mu.RLock()
+	redirectBase := w.cfg.RedirectBaseURL
+	urlTemplate := w.cfg.URLTemplate
+	w.mu.RUnlock()
+	return w.RewriteExistingKeepMtimeWithTemplate(ctx, redirectBase, urlTemplate)
+}
+
+// RewriteExistingKeepMtimeWithTemplate 使用请求局部的 RedirectBaseURL 与 URLTemplate 副本重构存量 .strm URL，
+// 绝不修改 Writer 全局共享模板状态（杜绝 save_template=false 污染全局模板及并发请求互覆），
+// 并对每个目标 .strm 文件加持 lockPath 并发互斥保护。
+func (w *Writer) RewriteExistingKeepMtimeWithTemplate(ctx context.Context, overrideBaseURL, overrideTemplate string) (*RewriteStats, error) {
+	if w == nil {
+		return nil, errors.New("strm: Writer 未初始化")
+	}
+	w.mu.RLock()
 	store := w.cfg.Store
 	logger := w.cfg.Logger
+	localCfg := w.cfg
 	w.mu.RUnlock()
+	if strings.TrimSpace(overrideBaseURL) != "" {
+		localCfg.RedirectBaseURL = strings.TrimSpace(overrideBaseURL)
+	}
+	localCfg.URLTemplate = strings.TrimSpace(overrideTemplate)
+	renderWriter := Writer{cfg: localCfg}
 
 	lister, ok := store.(StrmRecordCursorLister)
 	if !ok || lister == nil {
@@ -1731,35 +1811,40 @@ func (w *Writer) RewriteExistingKeepMtime(ctx context.Context) (*RewriteStats, e
 						missing.Add(1)
 						continue
 					}
-					info, serr := os.Stat(p)
-					if serr != nil {
-						missing.Add(1)
-						continue
-					}
-					rel := domain.MediaRelPath(rec.MediaRelPath)
-					wantURL := w.BuildRedirectURL(WriteInput{
-						MediaRelPath:     rel,
-						TargetStrmPath:   p,
-						StorageSlug:      rec.StorageSlug,
-						RemoteFileID:     rec.RemoteFileID,
-						PickCode:         rec.PickCode,
-						ShareCode:        rec.ShareCode,
-						ShareReceiveCode: rec.ShareReceiveCode,
-						CloudPath:        rec.CloudPath,
-					})
-					wantBytes := []byte(wantURL + "\n")
-					if oldBytes, rerr := os.ReadFile(p); rerr == nil && bytes.Equal(oldBytes, wantBytes) {
-						unchanged.Add(1)
-						continue
-					}
-					if werr := atomicWriteFileKeepMtime(p, wantBytes, 0o644, info.ModTime()); werr != nil {
-						failed.Add(1)
-						errMu.Lock()
-						lastErr = fmt.Sprintf("%s: %v", p, werr)
-						errMu.Unlock()
-						continue
-					}
-					updated.Add(1)
+					func(targetPath string, r domain.StrmRecord) {
+						unlockPath := w.lockPath(targetPath)
+						defer unlockPath()
+
+						info, serr := os.Stat(targetPath)
+						if serr != nil {
+							missing.Add(1)
+							return
+						}
+						rel := domain.MediaRelPath(r.MediaRelPath)
+						wantURL := renderWriter.BuildRedirectURL(WriteInput{
+							MediaRelPath:     rel,
+							TargetStrmPath:   targetPath,
+							StorageSlug:      r.StorageSlug,
+							RemoteFileID:     r.RemoteFileID,
+							PickCode:         r.PickCode,
+							ShareCode:        r.ShareCode,
+							ShareReceiveCode: r.ShareReceiveCode,
+							CloudPath:        r.CloudPath,
+						})
+						wantBytes := []byte(wantURL + "\n")
+						if oldBytes, rerr := os.ReadFile(targetPath); rerr == nil && bytes.Equal(oldBytes, wantBytes) {
+							unchanged.Add(1)
+							return
+						}
+						if werr := atomicWriteFileKeepMtime(targetPath, wantBytes, 0o644, info.ModTime()); werr != nil {
+							failed.Add(1)
+							errMu.Lock()
+							lastErr = fmt.Sprintf("%s: %v", targetPath, werr)
+							errMu.Unlock()
+							return
+						}
+						updated.Add(1)
+					}(p, rec)
 				}
 			}()
 		}

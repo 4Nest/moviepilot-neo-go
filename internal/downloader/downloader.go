@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -39,6 +40,37 @@ var (
 	// ErrInvalidConfig 表示下载器配置缺失或非法。
 	ErrInvalidConfig = errors.New("下载器配置无效")
 )
+
+// progressRatioToPercent 将 [0, 1] 原始下载进度比例转换为 0 ~ 100 百分比（保留两位小数）。
+// 仅当原始比例 >= 1.0 时才返回 100.0；未达 100% 时严禁通过四舍五入进位成 100.0，最高钳位为 99.99。
+func progressRatioToPercent(ratio float64) float64 {
+	if math.IsNaN(ratio) || ratio <= 0 {
+		return 0
+	}
+	if ratio >= 1.0 {
+		return 100
+	}
+	pct := math.Round(ratio*10000.0) / 100.0
+	if pct >= 100 {
+		return 99.99
+	}
+	if pct < 0 {
+		return 0
+	}
+	return pct
+}
+
+// progressBytesToPercent 将已完成字节/块数与总数转换为 0 ~ 100 百分比（保留两位小数）。
+// 仅当 completed >= total 且 total > 0 时才返回 100.0，未完成时最高钳位为 99.99。
+func progressBytesToPercent(completed, total int64) float64 {
+	if total <= 0 || completed <= 0 {
+		return 0
+	}
+	if completed >= total {
+		return 100
+	}
+	return progressRatioToPercent(float64(completed) / float64(total))
+}
 
 // DriverError 表示下载器调用过程中产生的结构化错误（附带可选 HTTP 状态码）。
 type DriverError struct {

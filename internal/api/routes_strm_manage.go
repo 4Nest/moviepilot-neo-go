@@ -92,8 +92,7 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 			effBase := ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, tpl, s.deps.DefaultRedirectBaseURL)
 			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, sampleInput)
 		} else {
-			s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate)
-			sampleURL = s.deps.StrmWriter.BuildRedirectURL(sampleInput)
+			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate, sampleInput)
 		}
 	}
 
@@ -304,6 +303,18 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	if defRoot := strings.TrimSpace(s.deps.DefaultStrmRoot); defRoot != "" {
 		allowedForWriter = append(allowedForWriter, filepath.Clean(defRoot))
 	}
+	if rtOut := strings.TrimSpace(rtCfg.StrmOutputDir); rtOut != "" {
+		if cleanOut, st, _ := s.validateSafeStrmOutputDir(rtOut); st == 0 {
+			allowedForWriter = append(allowedForWriter, cleanOut)
+		}
+	}
+	for _, m := range rtCfg.EffectiveMappings {
+		if m.Enabled && strings.TrimSpace(m.StrmDir) != "" {
+			if cleanDir, st, _ := s.validateSafeStrmOutputDir(m.StrmDir); st == 0 {
+				allowedForWriter = append(allowedForWriter, cleanDir)
+			}
+		}
+	}
 	for i := range targets {
 		cleanStrmDir, status, msg := s.validateSafeStrmOutputDir(targets[i].StrmDir)
 		if status != 0 {
@@ -315,7 +326,8 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	}
 	if s.deps.StrmWriter != nil {
 		cfgDirs, dbFiles := s.protectedConfigAndDBPaths()
-		s.deps.StrmWriter.SetPathGuard(allowedForWriter, cfgDirs, dbFiles)
+		// B-09：以并集方式确保本次目标目录与全部生效映射目录在白名单中，严禁单目录生成覆写缩小全局白名单
+		s.deps.StrmWriter.EnsureAllowedStrmRoots(allowedForWriter, cfgDirs, dbFiles)
 	}
 
 	genReq := strm.GenerateRequest{
@@ -428,20 +440,22 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 	rtCfg := s.currentStrmRuntimeConfig(r)
 	effectiveTpl := rtCfg.StrmURLTemplate
 	effectiveBase := rtCfg.EffectiveRedirectURL
-	if !req.SaveTemplate && req.StrmURLTemplate != nil {
+	if req.SaveTemplate && req.StrmURLTemplate != nil {
+		s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), effectiveBase, effectiveTpl)
+	} else if !req.SaveTemplate && req.StrmURLTemplate != nil {
+		// B-09：save_template=false 仅在本次请求局部副本生效，严禁调用 UpdateConfig 污染全局共享模板
 		effectiveTpl = strings.TrimSpace(*req.StrmURLTemplate)
 		effectiveBase = ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, effectiveTpl, s.deps.DefaultRedirectBaseURL)
 	}
-	s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), effectiveBase, effectiveTpl)
 
-	stats, err := s.deps.StrmWriter.RewriteExistingKeepMtime(ctx)
+	stats, err := s.deps.StrmWriter.RewriteExistingKeepMtimeWithTemplate(ctx, effectiveBase, effectiveTpl)
 	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("批量转换 STRM 失败: %v", err)})
 		return
 	}
 
 	sampleRel, _ := domain.NewMediaRelPath("电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv")
-	sampleURL := s.deps.StrmWriter.BuildRedirectURL(strm.WriteInput{
+	sampleURL := s.deps.StrmWriter.PreviewRedirectURL(effectiveBase, effectiveTpl, strm.WriteInput{
 		MediaRelPath: sampleRel,
 		StorageSlug:  "u115",
 		PickCode:     "ea1b2c3d4e5f",

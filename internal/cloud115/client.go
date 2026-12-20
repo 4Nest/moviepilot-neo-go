@@ -2811,14 +2811,17 @@ func parseAnyInt64(v any) int64 {
 		n, _ := t.Int64()
 		return n
 	case string:
-		var n int64
-		for i := 0; i < len(t); i++ {
-			if t[i] < '0' || t[i] > '9' {
-				return 0
-			}
-			n = n*10 + int64(t[i]-'0')
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			return 0
 		}
-		return n
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return n
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return int64(f)
+		}
+		return 0
 	default:
 		return 0
 	}

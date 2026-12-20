@@ -474,9 +474,9 @@ func (s *LocalScraper) scrapeTVTarget(
 	var (
 		seasonCal *SeasonAirCalendar
 		epInfoMap map[int]*EpisodeAirInfo
+		fetchErr  error
 	)
 	if (needSeasonPoster || needSeasonNFO || needEpNFO || needEpThumb) && media.TMDBID > 0 {
-		var fetchErr error
 		seasonCal, epInfoMap, fetchErr = s.fetchSeasonAndEpisodesInfo(ctx, media.TMDBID, season, episodes, req.EpisodeGroup)
 		if fetchErr != nil {
 			epLabel := fmt.Sprintf("S%02d", season)
@@ -504,108 +504,131 @@ func (s *LocalScraper) scrapeTVTarget(
 	}
 
 	// 3.5 季 NFO（Season XX/season.nfo，复用已获取的 seasonCal 与 sw.TVNFO 策略）
+	// 当 TMDB 分季元数据拉取因网络/超时失败且无可用季数据时，跳过落盘避免在 missingOnly 策略下永久锁死无法补刮。
 	if needSeasonNFO {
-		seasonTitle := fmt.Sprintf("第 %d 季", season)
-		if season == 0 {
-			seasonTitle = "Specials"
-		}
-		seasonPlot := ""
-		seasonPremiered := ""
-		if seasonCal != nil {
-			if t := strings.TrimSpace(seasonCal.Name); t != "" {
-				seasonTitle = t
-			}
-			seasonPlot = strings.TrimSpace(seasonCal.Overview)
-			seasonPremiered = strings.TrimSpace(seasonCal.AirDate)
-		}
-		seasonXML, err := marshalScrapeNFOXML(scrapeNFOSeason{
-			Title:        seasonTitle,
-			SeasonNumber: season,
-			Plot:         seasonPlot,
-			Premiered:    seasonPremiered,
-			Year:         extractYearStr(seasonPremiered),
-		})
-		if err != nil {
-			recordWarn("生成 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
-		} else if err := atomicWriteScrapeFile(seasonNFOPath, seasonXML, 0o644); err != nil {
-			recordWarn("写入 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
+		if seasonCal == nil && fetchErr != nil {
+			report.SkippedFiles = append(report.SkippedFiles, seasonNFOPath)
+			recordWarn(fmt.Sprintf("跳过写入 season.nfo：TMDB 第 %d 季元数据拉取失败，避免写入占位 NFO 锁死补刮", season),
+				"path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season, "error", fetchErr.Error())
 		} else {
-			report.WrittenFiles = append(report.WrittenFiles, seasonNFOPath)
+			seasonTitle := fmt.Sprintf("第 %d 季", season)
+			if season == 0 {
+				seasonTitle = "Specials"
+			}
+			seasonPlot := ""
+			seasonPremiered := ""
+			if seasonCal != nil {
+				if t := strings.TrimSpace(seasonCal.Name); t != "" {
+					seasonTitle = t
+				}
+				seasonPlot = strings.TrimSpace(seasonCal.Overview)
+				seasonPremiered = strings.TrimSpace(seasonCal.AirDate)
+			}
+			seasonXML, err := marshalScrapeNFOXML(scrapeNFOSeason{
+				Title:        seasonTitle,
+				SeasonNumber: season,
+				Plot:         seasonPlot,
+				Premiered:    seasonPremiered,
+				Year:         extractYearStr(seasonPremiered),
+			})
+			if err != nil {
+				recordWarn("生成 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
+			} else if err := atomicWriteScrapeFile(seasonNFOPath, seasonXML, 0o644); err != nil {
+				recordWarn("写入 season.nfo 失败: "+err.Error(), "path", seasonNFOPath, "tmdb_id", media.TMDBID, "season", season)
+			} else {
+				report.WrittenFiles = append(report.WrittenFiles, seasonNFOPath)
+			}
 		}
 	}
 
 	// 4. 单集 / 多集 NFO（<video_stem>.nfo）
 	// 严禁把剧集级 TMDBID/IMDBID/UniqueIDs 填入单集节点，仅在具备单集自身 TMDB ID 时写入；
-	// <year> 优先取单集播出年份（air_date[:4]），避免跨年多季剧错写剧集首播年。
+	// <year> 优先取单集播出年份（air_date[:4]），避免跨年多季剧错写剧集首播年；
+	// 当 TMDB 分集拉取失败导致目标集号元数据缺失时跳过落盘，避免写入占位残缺 NFO 永久锁死 missingOnly 补刮。
 	if needEpNFO {
-		epNodes := make([]scrapeNFOEpisode, 0, len(episodes))
-		seasonYear := ""
-		if seasonCal != nil {
-			seasonYear = extractYearStr(seasonCal.AirDate)
-		}
-		fallbackShowYear := strings.TrimSpace(media.Year)
-		if fallbackShowYear == "" {
-			fallbackShowYear = extractYearStr(media.ReleaseDate)
-		}
-		for _, epNum := range episodes {
-			epTitle := fmt.Sprintf("第 %d 集", epNum)
-			epPlot := media.Overview
-			epAired := ""
-			epYear := ""
-			epRating := media.VoteAverage
-			epRuntime := 0
-			epTMDBID := 0
-			var epUniqueIDs []scrapeNFOUniqueID
-			if epInfo := epInfoMap[epNum]; epInfo != nil {
-				if strings.TrimSpace(epInfo.Name) != "" {
-					epTitle = strings.TrimSpace(epInfo.Name)
-				}
-				if strings.TrimSpace(epInfo.Overview) != "" {
-					epPlot = strings.TrimSpace(epInfo.Overview)
-				}
-				if strings.TrimSpace(epInfo.AirDate) != "" {
-					epAired = strings.TrimSpace(epInfo.AirDate)
-					epYear = extractYearStr(epAired)
-				}
-				if epInfo.VoteAverage > 0 {
-					epRating = epInfo.VoteAverage
-				}
-				if epInfo.Runtime > 0 {
-					epRuntime = epInfo.Runtime
-				}
-				if epInfo.TMDBID > 0 {
-					epTMDBID = epInfo.TMDBID
-					epUniqueIDs = []scrapeNFOUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(epInfo.TMDBID)}}
+		missingFetchedEp := false
+		if fetchErr != nil {
+			for _, epNum := range episodes {
+				if epInfoMap[epNum] == nil {
+					missingFetchedEp = true
+					break
 				}
 			}
-			if epYear == "" {
-				if seasonYear != "" {
-					epYear = seasonYear
-				} else {
-					epYear = fallbackShowYear
-				}
-			}
-			epNodes = append(epNodes, scrapeNFOEpisode{
-				Title:     epTitle,
-				ShowTitle: media.Title,
-				Season:    season,
-				Episode:   epNum,
-				Year:      epYear,
-				TMDBID:    epTMDBID,
-				UniqueIDs: epUniqueIDs,
-				Plot:      epPlot,
-				Rating:    epRating,
-				Aired:     epAired,
-				Runtime:   epRuntime,
-			})
 		}
-		epXML, err := marshalScrapeMultiEpisodeNFOXML(epNodes)
-		if err != nil {
-			recordWarn("生成单集 NFO 失败: "+err.Error(), "path", epNFOPath, "tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode)
-		} else if err := atomicWriteScrapeFile(epNFOPath, epXML, 0o644); err != nil {
-			recordWarn("写入单集 NFO 失败: "+err.Error(), "path", epNFOPath, "tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode)
+		if missingFetchedEp {
+			report.SkippedFiles = append(report.SkippedFiles, epNFOPath)
+			recordWarn(fmt.Sprintf("跳过写入单集 NFO：TMDB S%02dE%02d 元数据拉取失败，避免写入占位残缺 NFO 锁死补刮", season, primaryEpisode),
+				"path", epNFOPath, "tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode, "error", fetchErr.Error())
 		} else {
-			report.WrittenFiles = append(report.WrittenFiles, epNFOPath)
+			epNodes := make([]scrapeNFOEpisode, 0, len(episodes))
+			seasonYear := ""
+			if seasonCal != nil {
+				seasonYear = extractYearStr(seasonCal.AirDate)
+			}
+			fallbackShowYear := strings.TrimSpace(media.Year)
+			if fallbackShowYear == "" {
+				fallbackShowYear = extractYearStr(media.ReleaseDate)
+			}
+			for _, epNum := range episodes {
+				epTitle := fmt.Sprintf("第 %d 集", epNum)
+				epPlot := media.Overview
+				epAired := ""
+				epYear := ""
+				epRating := media.VoteAverage
+				epRuntime := 0
+				epTMDBID := 0
+				var epUniqueIDs []scrapeNFOUniqueID
+				if epInfo := epInfoMap[epNum]; epInfo != nil {
+					if strings.TrimSpace(epInfo.Name) != "" {
+						epTitle = strings.TrimSpace(epInfo.Name)
+					}
+					if strings.TrimSpace(epInfo.Overview) != "" {
+						epPlot = strings.TrimSpace(epInfo.Overview)
+					}
+					if strings.TrimSpace(epInfo.AirDate) != "" {
+						epAired = strings.TrimSpace(epInfo.AirDate)
+						epYear = extractYearStr(epAired)
+					}
+					if epInfo.VoteAverage > 0 {
+						epRating = epInfo.VoteAverage
+					}
+					if epInfo.Runtime > 0 {
+						epRuntime = epInfo.Runtime
+					}
+					if epInfo.TMDBID > 0 {
+						epTMDBID = epInfo.TMDBID
+						epUniqueIDs = []scrapeNFOUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(epInfo.TMDBID)}}
+					}
+				}
+				if epYear == "" {
+					if seasonYear != "" {
+						epYear = seasonYear
+					} else {
+						epYear = fallbackShowYear
+					}
+				}
+				epNodes = append(epNodes, scrapeNFOEpisode{
+					Title:     epTitle,
+					ShowTitle: media.Title,
+					Season:    season,
+					Episode:   epNum,
+					Year:      epYear,
+					TMDBID:    epTMDBID,
+					UniqueIDs: epUniqueIDs,
+					Plot:      epPlot,
+					Rating:    epRating,
+					Aired:     epAired,
+					Runtime:   epRuntime,
+				})
+			}
+			epXML, err := marshalScrapeMultiEpisodeNFOXML(epNodes)
+			if err != nil {
+				recordWarn("生成单集 NFO 失败: "+err.Error(), "path", epNFOPath, "tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode)
+			} else if err := atomicWriteScrapeFile(epNFOPath, epXML, 0o644); err != nil {
+				recordWarn("写入单集 NFO 失败: "+err.Error(), "path", epNFOPath, "tmdb_id", media.TMDBID, "season", season, "episode", primaryEpisode)
+			} else {
+				report.WrittenFiles = append(report.WrittenFiles, epNFOPath)
+			}
 		}
 	}
 
@@ -942,8 +965,8 @@ func (s *LocalScraper) fetchSeasonAndEpisodesInfo(
 		}
 	}
 
-	if seasonCal == nil && len(epMap) == 0 && lastErr != nil {
-		return nil, epMap, lastErr
+	if lastErr != nil && (seasonCal == nil || (len(wantEp) > 0 && !allWantedMatched())) {
+		return seasonCal, epMap, lastErr
 	}
 	return seasonCal, epMap, nil
 }

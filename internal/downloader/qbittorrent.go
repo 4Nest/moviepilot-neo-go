@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
@@ -430,19 +429,14 @@ func resolveQBContentPath(contentPath, savePath, name string) string {
 }
 
 func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
-	pct := math.Round(r.Progress*10000.0) / 100.0
-	if pct < 0 {
-		pct = 0
-	} else if pct > 100 {
-		pct = 100
-	}
+	pct := progressRatioToPercent(r.Progress)
 	size := r.Size
 	if size <= 0 {
 		size = r.TotalSize
 	}
 	rawState := strings.TrimSpace(r.State)
 	paused := isQBPausedState(rawState)
-	completed := pct >= 100 || isQBSeedingState(rawState) || (r.CompletionOn > 0 && r.Progress >= 0.9999)
+	completed := pct >= 100 || isQBSeedingState(rawState) || (r.CompletionOn > 0 && r.Progress >= 1.0)
 	stalled := !completed && isQBStalledState(rawState)
 
 	normState := rawState
@@ -1444,7 +1438,7 @@ func (q *QBittorrentClient) GetTorrentFiles(ctx context.Context, hash string) ([
 			Index:    idx,
 			Name:     f.Name,
 			Size:     f.Size,
-			Progress: math.Round(f.Progress*10000.0) / 100.0,
+			Progress: progressRatioToPercent(f.Progress),
 			Priority: f.Priority,
 			Wanted:   f.Priority > 0,
 		})

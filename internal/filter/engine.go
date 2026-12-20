@@ -529,6 +529,41 @@ func (e *Engine) EvaluateForMedia(_ context.Context, profileName string, mediaCt
 	return &dec, nil
 }
 
+// ResolveMediaScopeStats 解析指定规则组或媒体上下文实际生效的全部串联主规则组的组合总档位数、
+// 最大正向 L3 权重总和与有效洗版门槛，与 EvaluateForMedia 的多规则组串联口径严格保持一致。
+func (e *Engine) ResolveMediaScopeStats(profileName string, mediaCtx domain.FilterMediaContext) (tierCount int, maxPossibleL3 int, upgradeMinDelta int, ok bool) {
+	snap := e.loadSnapshot()
+	_, primaries, err := snap.resolveProfilesForMedia(profileName, mediaCtx)
+	if err != nil || len(primaries) == 0 {
+		return 0, 0, 0, false
+	}
+	const maxCombinedTiers = 10000
+	combinedTierCount := 1
+	totalMaxL3 := 0
+	resolvedDelta := 0
+	for _, p := range primaries {
+		if p == nil {
+			continue
+		}
+		tc := p.tierCount
+		if len(p.l2Tiers) == 0 || tc < 1 {
+			tc = 1
+		}
+		if combinedTierCount <= maxCombinedTiers/tc {
+			combinedTierCount *= tc
+		}
+		for _, w := range p.l3Weights {
+			if w.weight > 0 {
+				totalMaxL3 += w.weight
+			}
+		}
+		if resolvedDelta <= 0 && p.raw.UpgradeMinDelta > 0 {
+			resolvedDelta = p.raw.UpgradeMinDelta
+		}
+	}
+	return combinedTierCount, totalMaxL3, resolvedDelta, true
+}
+
 // EvaluatePK 先校验候选列表、inline 规则组正则/表达式及自定义规则引用合法性，通过后执行多候选 PK 对比评分。
 func (e *Engine) EvaluatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) ([]RankedCandidate, error) {
 	if err := ValidateRankedCandidates(candidates); err != nil {

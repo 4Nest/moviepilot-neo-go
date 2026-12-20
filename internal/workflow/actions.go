@@ -672,6 +672,29 @@ func (a *pluginDynamicAction) Execute(ctx context.Context, req ActionRequest) Ac
 
 	outputs := respMap
 	if respMap != nil {
+		if okVal, hasOK := respMap["success"].(bool); hasOK && !okVal {
+			msg, _ := respMap["message"].(string)
+			msg = strings.TrimSpace(msg)
+			if msg == "" {
+				if errStr, ok := respMap["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+					msg = strings.TrimSpace(errStr)
+				}
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("插件 %s 动作 %s 执行失败", a.spec.PluginID, a.spec.ActionID)
+			}
+			var failOut map[string]any
+			if rawOut, ok := respMap["outputs"].(map[string]any); ok {
+				failOut = rawOut
+			}
+			return ActionResult{
+				Success: false,
+				Done:    true,
+				Message: msg,
+				Context: ac,
+				Outputs: failOut,
+			}
+		}
 		if rawCtx, ok := respMap["context"]; ok && rawCtx != nil {
 			if cb, mErr := json.Marshal(rawCtx); mErr == nil {
 				var updated ActionContext
@@ -2491,7 +2514,7 @@ func (transferFileAction) Type() string        { return "TransferFileAction" }
 func (transferFileAction) Name() string        { return "整理文件" }
 func (transferFileAction) Description() string { return "整理队列中的文件" }
 func (transferFileAction) Contract() ActionContract {
-	out := []ContractField{{Name: "fileitems", Label: "文件", Kind: "list"}}
+	out := []ContractField{{Name: "fileitems", Label: "文件", Kind: "list", Merge: "replace"}}
 	return ActionContract{
 		Inputs: []ContractField{
 			{Name: "downloads", Label: "下载任务", Kind: "list"},
@@ -2520,7 +2543,7 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 		source = "downloads"
 	}
 
-	var transferred []FileItem
+	transferred := make([]FileItem, 0)
 	failed := 0
 	skipped := 0
 	runTransfer := func(item FileItem) ([]FileItem, error) {
@@ -2573,34 +2596,27 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				req.State.SaveCache(req.Action.ID, dl.DownloadID)
 			}
 		}
-		if len(transferred) > 0 {
-			ac.FileItems = append(ac.FileItems, transferred...)
-		}
+		ac.FileItems = transferred
 	} else {
-		remaining := make([]FileItem, 0, len(ac.FileItems))
 		for _, fi := range ac.FileItems {
 			if ctx.Err() != nil {
 				return ActionResult{Success: false, Done: true, Message: "工作流已取消", Context: ac}
 			}
 			if strings.TrimSpace(fi.Path) == "" {
 				skipped++
-				remaining = append(remaining, fi)
 				continue
 			}
 			if req.State != nil && req.State.CheckCache(req.Action.ID, fi.Path) {
 				skipped++
-				remaining = append(remaining, fi)
 				continue
 			}
 			if done, _ := req.Deps.Transfer.IsTransferred(ctx, fi.Path, fi.Storage); done {
 				skipped++
-				remaining = append(remaining, fi)
 				continue
 			}
 			outs, err := runTransfer(fi)
 			if err != nil {
 				failed++
-				remaining = append(remaining, fi)
 				continue
 			}
 			if len(outs) > 0 {
@@ -2610,11 +2626,8 @@ func (transferFileAction) Execute(ctx context.Context, req ActionRequest) Action
 				req.State.SaveCache(req.Action.ID, fi.Path)
 			}
 		}
-		if len(transferred) > 0 {
-			ac.FileItems = transferred
-		} else {
-			ac.FileItems = remaining
-		}
+		// 仅向下游输出本次成功整理到目标库的路径，严禁保留未整理的原做种源路径污染做种目录
+		ac.FileItems = transferred
 	}
 
 	hasErr := failed > 0

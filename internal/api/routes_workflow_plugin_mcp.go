@@ -527,7 +527,19 @@ func executeAndPersistWorkflowInternal(
 		stateMap = buildPersistedWorkflowStateMap(res.ExecutionState)
 	}
 	if database != nil {
-		_ = database.UpdateWorkflowRuntimeState(ctx, row.ID, finalState, curAction, res.ErrMsg, row.RunCount+1, ctxMap, stateMap)
+		// B-08：工作流因超时或取消退出时，原 ctx 已失效；终态落盘必须使用脱离取消信号的独立短超时上下文，
+		// 并记录持久化错误日志，杜绝工作流永久卡死在 state=R。
+		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer persistCancel()
+		if perr := database.UpdateWorkflowRuntimeState(persistCtx, row.ID, finalState, curAction, res.ErrMsg, row.RunCount+1, ctxMap, stateMap); perr != nil {
+			slog.ErrorContext(persistCtx, "工作流终态持久化失败",
+				"workflow_id", row.ID,
+				"workflow_name", row.Name,
+				"final_state", finalState,
+				"current_action", curAction,
+				"error", perr.Error(),
+			)
+		}
 	}
 	return res, nil
 }

@@ -221,6 +221,49 @@ func shouldWriteRecognizeNegCache(hasTMDB bool, q ScrapeQuery, errs map[string]s
 	return true
 }
 
+func hasAuthoritativeExternalMediaID(m *domain.MediaInfo) bool {
+	if m == nil {
+		return false
+	}
+	return m.TMDBID > 0 ||
+		strings.TrimSpace(m.DoubanID) != "" ||
+		m.BangumiID > 0 ||
+		strings.TrimSpace(m.TVDBID) != "" ||
+		strings.TrimSpace(m.IMDBID) != ""
+}
+
+// shouldWriteRecognizePosCache 守卫 24h 识别正缓存：
+// 当 TMDB 故障降级到无 TMDBID 结果，或合并结果缺失任何权威外部 ID 时，严禁写入 24h 长效正缓存污染全天整理与订阅。
+func shouldWriteRecognizePosCache(tmdbConfigured bool, hasExplicitNonTMDBID bool, merged *domain.MediaInfo, errs map[string]string, ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if !hasAuthoritativeExternalMediaID(merged) {
+		return false
+	}
+	if tmdbConfigured && !hasExplicitNonTMDBID {
+		if merged.TMDBID <= 0 {
+			// TMDB 主源可用但出现搜索/互查/详情故障，降级到无 TMDBID 的外源结果时严禁长效正缓存
+			for _, key := range []string{"tmdb_search", "tmdb_find_imdb", "tmdb_find_tvdb", "tmdb_enrich_detail", SourceTMDB} {
+				if strings.TrimSpace(errs[key]) != "" {
+					return false
+				}
+			}
+			// 若未记录具体 TMDB key 但存在任意上游错误且缺失 TMDBID，同样不写长效正缓存
+			if len(errs) > 0 {
+				return false
+			}
+			return true
+		}
+		// 已拿到 TMDBID：仅当主源 TMDB 详情未失败时才允许写入 24h 正缓存
+		if strings.TrimSpace(errs[SourceTMDB]) != "" || strings.TrimSpace(errs["tmdb_enrich_detail"]) != "" {
+			return false
+		}
+		return true
+	}
+	return len(errs) == 0
+}
+
 func (a *Aggregator) scrapeUncached(
 	ctx context.Context,
 	q ScrapeQuery,
@@ -647,7 +690,9 @@ func (a *Aggregator) scrapeUncached(
 		result.Errors = errs
 	}
 	if isRecognizeCache && a.recogCache != nil {
-		a.recogCache.set(recogKey, result, recognizePosCacheTTL)
+		if shouldWriteRecognizePosCache(tmdbConfigured, hasExplicitNonTMDBID, merged, errs, ctx) {
+			a.recogCache.set(recogKey, cloneScrapeResult(result), recognizePosCacheTTL)
+		}
 	} else if !isRecognizeCache && a.detailCache != nil && len(errs) == 0 && !tmdbCalPartialErr {
 		ttl := tmdbDetailCacheTTL
 		if q.IncludeCalendar {

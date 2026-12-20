@@ -2931,8 +2931,24 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 	profileName string,
 	episode int,
 ) (encodedPriority int, realScore int, usedRealMediaInfo bool) {
+	enc, dec, usedReal := c.evaluateExistingMediaBaselineDetailForVersion(ctx, sub, versionID, profileName, episode)
+	if usedReal && dec != nil {
+		return enc, dec.L3Score, true
+	}
+	return enc, 0, false
+}
+
+// evaluateExistingMediaBaselineDetailForVersion 返回完整真实决策（含组合 TierCount 与 TierIndex），
+// 供洗版比较与封顶归档判定精准校验跨规则组档位空间。
+func (c *SubscribeChain) evaluateExistingMediaBaselineDetailForVersion(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	versionID string,
+	profileName string,
+	episode int,
+) (encodedPriority int, realDecision *domain.FilterDecision, usedRealMediaInfo bool) {
 	if sub == nil {
-		return 0, 0, false
+		return 0, nil, false
 	}
 	epKey := strconv.Itoa(episode)
 	fallback := 0
@@ -2968,12 +2984,12 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 	}
 
 	if c.deps.StrmStore == nil || c.deps.Filter == nil || relPath == "" {
-		return fallback, 0, false
+		return fallback, nil, false
 	}
 
 	mi, err := c.deps.StrmStore.GetStrmMediaInfoByRelPath(ctx, relPath)
 	if err != nil || mi == nil || mi.ProbeStatus != "ready" {
-		return fallback, 0, false
+		return fallback, nil, false
 	}
 
 	// 将真实 MediaInfo 流 + 外挂字幕状态转换为标准 ParsedMedia，直接交给同一套 L1-L3 引擎精准打分
@@ -2998,9 +3014,33 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 		DownloadVolumeFactor: 0,
 		HitAndRun:            false,
 	}
+	effSub, useBestScene := resolveEffectiveScopeForVersion(sub, versionID)
+	dec, err := c.evaluateSubFilter(ctx, sub, effSub, profileName, useBestScene, realParsed, syntheticTor)
+	if err != nil {
+		if c.deps.Logger != nil {
+			c.deps.Logger.WarnContext(ctx, "洗版本地基线过滤规则组评估失败（已跳过基线评分）",
+				"sub_id", sub.ID,
+				"sub_name", sub.Name,
+				"version_id", versionID,
+				"profile", profileName,
+				"error", err.Error(),
+			)
+		}
+		return fallback, nil, false
+	}
+	if dec == nil || !dec.Passed {
+		return fallback, nil, false
+	}
+	return dec.EncodedPriority, dec, true
+}
+
+func resolveEffectiveScopeForVersion(sub *SubscribeRecord, versionID string) (*SubscribeRecord, bool) {
+	if sub == nil {
+		return nil, false
+	}
 	effSub := sub
 	useBestScene := shouldUseBestVersionScene(sub, "", sub.BestVersion, sub.HoldForBestVersion)
-	if useVersionScoped {
+	if versionID != "" && len(sub.VersionRules) > 0 {
 		for idx, rule := range sub.VersionRules {
 			if !rule.IsEnabled() || rule.ResolvedID(idx) != versionID {
 				continue
@@ -3014,23 +3054,7 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 			break
 		}
 	}
-	dec, err := c.evaluateSubFilter(ctx, sub, effSub, profileName, useBestScene, realParsed, syntheticTor)
-	if err != nil {
-		if c.deps.Logger != nil {
-			c.deps.Logger.WarnContext(ctx, "洗版本地基线过滤规则组评估失败（已跳过基线评分）",
-				"sub_id", sub.ID,
-				"sub_name", sub.Name,
-				"version_id", versionID,
-				"profile", profileName,
-				"error", err.Error(),
-			)
-		}
-		return fallback, 0, false
-	}
-	if dec == nil || !dec.Passed {
-		return fallback, 0, false
-	}
-	return dec.EncodedPriority, dec.L3Score, true
+	return effSub, useBestScene
 }
 
 // shouldUseBestVersionScene 统一订阅候选过滤与洗版本地基线评估的场景口径：
@@ -3623,7 +3647,11 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		profileName string
 		ep          int
 	}
-	baselineCache := make(map[baselineCacheKey]int)
+	type baselineCacheVal struct {
+		encoded   int
+		tierCount int
+	}
+	baselineCache := make(map[baselineCacheKey]baselineCacheVal)
 	// 本轮未核验整包折叠前 .torrent 文件清单按需预检配额与同轮缓存（最多预检 5 个，供多版本复用且向 DispatchDownload 透传字节防重复拉种）
 	const maxPackInspectPerRound = 5
 	type packInspectCacheEntry struct {
@@ -3706,7 +3734,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					}
 					continue
 				}
-				if !domain.ShouldUpgrade(*dec, lease.EncodedPriority, upgradeDelta) {
+				if !domain.ShouldUpgradeWithTierCount(*dec, lease.EncodedPriority, lease.TierCount, upgradeDelta) {
 					res.rejectOutcome = "rejected_inflight"
 					if isDerivative {
 						res.rejectReason = fmt.Sprintf("第 %d 集衍生内容(%s)已有更高或相近优先级在途下载 (%s)", ep, candVariant, lease.TorrentTitle)
@@ -3770,15 +3798,21 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				continue
 			}
 			bKey := baselineCacheKey{versionID: vp.VersionID, profileName: vp.ProfileName, ep: ep}
-			existingEncoded, cachedBase := baselineCache[bKey]
+			baseVal, cachedBase := baselineCache[bKey]
 			if !cachedBase {
-				existingEncoded, _, _ = c.EvaluateExistingMediaBaselineForVersion(ctx, sub, vp.VersionID, vp.ProfileName, ep)
-				baselineCache[bKey] = existingEncoded
+				enc, realDec, usedReal := c.evaluateExistingMediaBaselineDetailForVersion(ctx, sub, vp.VersionID, vp.ProfileName, ep)
+				tc := 0
+				if usedReal && realDec != nil && realDec.TierCount > 0 {
+					tc = realDec.TierCount
+				}
+				baseVal = baselineCacheVal{encoded: enc, tierCount: tc}
+				baselineCache[bKey] = baseVal
 			}
+			existingEncoded := baseVal.encoded
 			if existingEncoded > res.maxExisting {
 				res.maxExisting = existingEncoded
 			}
-			if domain.ShouldUpgrade(*dec, existingEncoded, upgradeDelta) {
+			if domain.ShouldUpgradeWithTierCount(*dec, existingEncoded, baseVal.tierCount, upgradeDelta) {
 				res.needDownload = true
 				res.isUpgrade = true
 			} else {
@@ -7240,6 +7274,11 @@ type filterProfileProvider interface {
 	GetProfile(name string) (domain.StructuredFilterProfile, bool)
 }
 
+// filterMediaScopeStatsProvider 定义多规则组串联总档位数与最大正向 L3 权重查询窄接口（由 internal/filter.Engine 自动满足）。
+type filterMediaScopeStatsProvider interface {
+	ResolveMediaScopeStats(profileName string, mediaCtx domain.FilterMediaContext) (tierCount int, maxPossibleL3 int, upgradeMinDelta int, ok bool)
+}
+
 type subscribeUserSnapshot struct {
 	State              string
 	TMDBID             int
@@ -7721,7 +7760,7 @@ func (c *SubscribeChain) cancelSupersededLeases(
 			if protectedHashes != nil && protectedHashes[lowHash] {
 				continue
 			}
-			if newDec != nil && !domain.ShouldUpgrade(*newDec, old.EncodedPriority, upgradeDelta) {
+			if newDec != nil && !domain.ShouldUpgradeWithTierCount(*newDec, old.EncodedPriority, old.TierCount, upgradeDelta) {
 				continue
 			}
 			cancelErr, attempted := cancelResult[lowHash]
@@ -8765,38 +8804,119 @@ func (c *SubscribeChain) isTopTierReachedForScope(
 	if len(completedEps) == 0 || c.deps.Filter == nil {
 		return false
 	}
-	provider, ok := c.deps.Filter.(filterProfileProvider)
-	if !ok {
-		return false
+	effSub, useBestScene := resolveEffectiveScopeForVersion(sub, versionID)
+	var ordered []string
+	if effSub != nil && len(effSub.FilterGroups) > 0 {
+		ordered = append([]string(nil), effSub.FilterGroups...)
+	} else if sub != nil && len(sub.FilterGroups) > 0 {
+		ordered = append([]string(nil), sub.FilterGroups...)
 	}
-	profile, found := resolveFilterProfileFromProvider(provider, profileName)
-	if !found {
-		return false
+	targetProfile := strings.TrimSpace(profileName)
+	if len(ordered) > 1 {
+		targetProfile = ""
 	}
-	tierCount := len(profile.L2Tiers)
+	scene := "subscribe"
+	if useBestScene {
+		scene = "best_version"
+	}
+
+	var (
+		tierCount     int
+		maxPossibleL3 int
+		resolvedDelta int
+		scopeOK       bool
+	)
+	if statsProvider, ok := c.deps.Filter.(filterMediaScopeStatsProvider); ok && sub != nil {
+		tierCount, maxPossibleL3, resolvedDelta, scopeOK = statsProvider.ResolveMediaScopeStats(targetProfile, domain.FilterMediaContext{
+			MediaType:        sub.Type,
+			Category:         strings.TrimSpace(sub.MediaCategory),
+			OrderedRuleNames: ordered,
+			Scene:            scene,
+		})
+	}
+	if !scopeOK {
+		provider, ok := c.deps.Filter.(filterProfileProvider)
+		if !ok {
+			return false
+		}
+		if len(ordered) > 1 {
+			const maxCombinedTiers = 10000
+			combinedTiers := 1
+			totalMaxL3 := 0
+			matchedAny := false
+			for _, name := range ordered {
+				prof, found := resolveFilterProfileFromProvider(provider, name)
+				if !found {
+					return false
+				}
+				matchedAny = true
+				tc := len(prof.L2Tiers)
+				if tc < 1 {
+					tc = 1
+				}
+				if combinedTiers <= maxCombinedTiers/tc {
+					combinedTiers *= tc
+				}
+				for _, w := range prof.L3Weights {
+					if w.Weight > 0 {
+						totalMaxL3 += w.Weight
+					}
+				}
+				if resolvedDelta <= 0 && prof.UpgradeMinDelta > 0 {
+					resolvedDelta = prof.UpgradeMinDelta
+				}
+			}
+			if !matchedAny {
+				return false
+			}
+			tierCount = combinedTiers
+			maxPossibleL3 = totalMaxL3
+		} else {
+			profile, found := resolveFilterProfileFromProvider(provider, profileName)
+			if !found {
+				return false
+			}
+			tierCount = len(profile.L2Tiers)
+			if tierCount < 1 {
+				tierCount = 1
+			}
+			for _, w := range profile.L3Weights {
+				if w.Weight > 0 {
+					maxPossibleL3 += w.Weight
+				}
+			}
+			resolvedDelta = profile.UpgradeMinDelta
+		}
+	}
 	if tierCount < 1 {
 		tierCount = 1
 	}
-	maxPossibleL3 := 0
-	for _, w := range profile.L3Weights {
-		if w.Weight > 0 {
-			maxPossibleL3 += w.Weight
-		}
-	}
 	if upgradeDelta <= 0 {
-		upgradeDelta = profile.UpgradeMinDelta
+		upgradeDelta = resolvedDelta
 	}
 	if upgradeDelta <= 0 {
 		upgradeDelta = 10
 	}
 
 	for _, ep := range completedEps {
-		enc, _, _ := c.EvaluateExistingMediaBaselineForVersion(ctx, sub, versionID, profileName, ep)
+		enc, realDec, usedReal := c.evaluateExistingMediaBaselineDetailForVersion(ctx, sub, versionID, profileName, ep)
 		if enc <= 0 {
 			return false
 		}
-		tierIdx, curL3 := domain.DecodePriority(enc, tierCount)
-		if tierIdx > 0 {
+		if usedReal && realDec != nil {
+			if realDec.TierCount > 0 && realDec.TierCount != tierCount {
+				return false
+			}
+			if realDec.TierIndex != 0 {
+				return false
+			}
+			if (maxPossibleL3 - realDec.L3Score) >= upgradeDelta {
+				return false
+			}
+			continue
+		}
+		tierIdx, curL3, valid := domain.DecodePriorityChecked(enc, tierCount)
+		if !valid || tierIdx != 0 {
 			return false
 		}
 		// 仅当数学上剩余正向 L3 权重总和已小于洗版门槛（绝无任何候选可再触发 ShouldUpgrade）时判定封顶！
