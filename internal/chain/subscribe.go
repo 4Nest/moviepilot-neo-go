@@ -545,6 +545,7 @@ type evaluatedCand struct {
 	parsed                 *domain.ParsedMedia
 	decision               *domain.FilterDecision
 	episodes               []int
+	actionableEps          []int
 	isSeasonPack           bool
 	unverifiedPack         bool
 	prefetchedTorrentBytes []byte
@@ -554,6 +555,13 @@ type evaluatedCand struct {
 	candidateID            string
 	existingEncoded        int
 	isUpgrade              bool
+}
+
+func candActionableEpisodes(c evaluatedCand) []int {
+	if len(c.actionableEps) > 0 {
+		return c.actionableEps
+	}
+	return c.episodes
 }
 
 type labelRecognizer interface {
@@ -3675,6 +3683,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		rejectReason    string
 		maxExisting     int
 		roundCoveredEps []int
+		actionableEps   []int
 	}
 	evaluateCandidateEpisodes := func(
 		vp effectiveVersionPlan,
@@ -3686,9 +3695,13 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		isDerivative bool,
 	) epEvalResult {
 		var res epEvalResult
+		// 统一洗版激活口径（与 shouldUseBestVersionScene 100% 对齐）：
+		// 连载期仅开 HoldForBestVersion 且未进入完结待机态 State=H 时，绝不放行单集洗版；
+		// 进入 State=H（或开启 BestVersion）且开启 BestVersionFull 时，严格拦截单集洗版、仅放行整季合集包。
+		upgradeActive := shouldUseBestVersionScene(sub, vp.VersionID, vp.BestVersion, vp.HoldForBest)
 		// 只洗全集整包开关 (best_version_full)（仅作用于正片，不拦截用户显式开启的衍生内容）：
 		// 开启后任何时候（连载期与完结后）均禁止对已入库集做单集/非整季包洗版，仅允许整季合集包统一洗版。
-		blockSingleUpgrade := !isDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !isPack
+		blockSingleUpgrade := !isDerivative && effSub.Type == domain.MediaTypeTV && upgradeActive && vp.BestVersionFull && !isPack
 		if blockSingleUpgrade && len(vp.MissingSet) == 0 {
 			res.rejectOutcome = "rejected_existing"
 			res.rejectReason = "仅洗全集整包模式，跳过零散单集"
@@ -3745,6 +3758,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				}
 				res.needDownload = true
 				res.isUpgrade = true
+				res.actionableEps = appendUniqueInt(res.actionableEps, ep)
 				if !isDerivative && vp.MissingSet[ep] {
 					res.hasMissingHit = true
 				}
@@ -3760,6 +3774,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					continue
 				}
 				res.needDownload = true
+				res.actionableEps = appendUniqueInt(res.actionableEps, ep)
 				continue
 			}
 
@@ -3769,6 +3784,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			if isMissing {
 				res.needDownload = true
 				res.hasMissingHit = true
+				res.actionableEps = appendUniqueInt(res.actionableEps, ep)
 				continue
 			}
 
@@ -3781,9 +3797,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				continue
 			}
 
-			// 6b. 已入库集：未开洗版跳过；开启洗版且启用「仅整季合集包」时，连载期间禁止单集/非整季包洗版，
-			// 仅放行后续整季合集包做真实 MediaInfo 基线比对。
-			if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
+			// 6b. 已入库集：未激活洗版（含仅开 HoldForBestVersion 但尚在连载期 State=R）直接跳过；
+			// 激活洗版且启用「仅整季合集包」时，禁止单集/非整季包洗版，仅放行整季合集包做真实 MediaInfo 基线比对。
+			if !upgradeActive {
 				res.rejectOutcome = "rejected_existing"
 				res.rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
 				res.roundCoveredEps = append(res.roundCoveredEps, ep)
@@ -3815,6 +3831,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			if domain.ShouldUpgradeWithTierCount(*dec, existingEncoded, baseVal.tierCount, upgradeDelta) {
 				res.needDownload = true
 				res.isUpgrade = true
+				res.actionableEps = appendUniqueInt(res.actionableEps, ep)
 			} else {
 				res.rejectOutcome = "rejected_delta"
 				res.rejectReason = fmt.Sprintf("相对真实已入库基线 (%d) 档位不足或同档分差小于 %d", existingEncoded, upgradeDelta)
@@ -3825,6 +3842,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		if res.needDownload && res.isUpgrade && !res.hasMissingHit && blockSingleUpgrade {
 			res.needDownload = false
 			res.isUpgrade = false
+			res.actionableEps = nil
 			res.rejectOutcome = "rejected_existing"
 			res.rejectReason = "仅洗全集整包模式，跳过非全季洗版候选"
 		}
@@ -4119,6 +4137,7 @@ versionLoop:
 				parsed:          parsed,
 				decision:        dec,
 				episodes:        eps,
+				actionableEps:   evalRes.actionableEps,
 				isSeasonPack:    isPack,
 				unverifiedPack:  unverifiedPack,
 				variant:         candVariant,
@@ -4258,6 +4277,7 @@ versionLoop:
 
 					candCopy.isUpgrade = reEval.isUpgrade
 					candCopy.existingEncoded = reEval.maxExisting
+					candCopy.actionableEps = reEval.actionableEps
 					group[i] = candCopy
 					if !candCopy.isSeasonPack {
 						// 仍需下载（如按集洗版或部分补缺）但已不再是全季包：不触发全季包折叠，降级回常规队列并存
@@ -4344,12 +4364,14 @@ versionLoop:
 				})
 			}
 
-			// 同变体内单集按集号去重，每集仅选最高优先级的 1 个候选，杜绝同轮同变体同集双下
+			// 同变体内单集按实际触发下载的有效集号（actionableEps）去重，每集仅选最高优先级的 1 个候选，
+			// 杜绝包含已入库/<StartEpisode 旧集的降级部分多集包误判 coversNew 导致淘汰高分单集或跨档双下。
 			var groupSelected []evaluatedCand
 			claimedEp := make(map[int]bool)
 			for _, q := range remainingGroup {
+				qActionable := candActionableEpisodes(q)
 				coversNew := false
-				for _, ep := range q.episodes {
+				for _, ep := range qActionable {
 					if !claimedEp[ep] {
 						coversNew = true
 						break
@@ -4365,14 +4387,15 @@ versionLoop:
 					round.Candidates = append(round.Candidates, dupRec)
 					continue
 				}
-				for _, ep := range q.episodes {
+				for _, ep := range qActionable {
 					claimedEp[ep] = true
 				}
 				groupSelected = append(groupSelected, q)
 			}
 
-			// 推送下载器前先做同变体同轮多集包覆盖折叠：若某多集范围包涵盖了已选小范围/单集（同档或更低档）的全部目标集数，
-			// 则在定案阶段折叠淘汰冗余单集，杜绝先推送 qB 再取消抖动及 SelectedCount 虚高。
+			// 推送下载器前先做同变体同轮多集包覆盖折叠：严格基于有效集（actionableEps）判断，
+			// 仅当多集范围包严格覆盖更多有效集（真超集）且档位不低于被覆盖候选时才折叠冗余小范围/单集，
+			// 严禁同档更低 L3 分候选反向折叠覆盖相同有效集的更高分候选。
 			if len(groupSelected) > 1 {
 				foldedIdx := make(map[int]string) // groupSelected slice index -> covering pack title
 				order := make([]int, len(groupSelected))
@@ -4380,18 +4403,24 @@ versionLoop:
 					order[i] = i
 				}
 				sort.SliceStable(order, func(a, b int) bool {
-					return len(groupSelected[order[a]].episodes) > len(groupSelected[order[b]].episodes)
+					la := len(candActionableEpisodes(groupSelected[order[a]]))
+					lb := len(candActionableEpisodes(groupSelected[order[b]]))
+					if la != lb {
+						return la > lb
+					}
+					return groupSelected[order[a]].decision.EncodedPriority > groupSelected[order[b]].decision.EncodedPriority
 				})
 				for _, pIdx := range order {
 					if _, alreadyFolded := foldedIdx[pIdx]; alreadyFolded {
 						continue
 					}
 					pack := groupSelected[pIdx]
-					if len(pack.episodes) < 2 {
+					packAct := candActionableEpisodes(pack)
+					if len(packAct) < 2 {
 						continue
 					}
-					packEpSet := make(map[int]bool, len(pack.episodes))
-					for _, ep := range pack.episodes {
+					packEpSet := make(map[int]bool, len(packAct))
+					for _, ep := range packAct {
 						packEpSet[ep] = true
 					}
 					for sIdx, small := range groupSelected {
@@ -4401,14 +4430,15 @@ versionLoop:
 						if _, already := foldedIdx[sIdx]; already {
 							continue
 						}
-						if len(small.episodes) == 0 || len(small.episodes) >= len(pack.episodes) {
+						smallAct := candActionableEpisodes(small)
+						if len(smallAct) == 0 || len(smallAct) >= len(packAct) {
 							continue
 						}
 						if small.decision != nil && pack.decision != nil && small.decision.TierIndex < pack.decision.TierIndex {
 							continue
 						}
 						allCovered := true
-						for _, ep := range small.episodes {
+						for _, ep := range smallAct {
 							if !packEpSet[ep] {
 								allCovered = false
 								break
@@ -4607,9 +4637,10 @@ versionLoop:
 				}
 				// 「仅整季合集包」模式下，连载期非整季多集包作为缺集补齐（isUpgrade=false）放行时，
 				// 下传 BestVersion=false 让下载器侧 partialSkipPlan 按需排除已入库集并仅对缺集建立在途租约；
-				// 整季合集包（isSeasonPack=true）保持 BestVersion=true，维持完整下载与做种安全。
-				dispatchBestVersion := vp.BestVersion
-				if !selIsDerivative && effSub.Type == domain.MediaTypeTV && vp.BestVersion && vp.BestVersionFull && !sel.isSeasonPack && !sel.isUpgrade {
+				// 整季合集包（isSeasonPack=true）保持 upgradeActive（含 State=H 待机洗版），维持完整下载与做种安全。
+				upgradeActive := shouldUseBestVersionScene(sub, vp.VersionID, vp.BestVersion, vp.HoldForBest)
+				dispatchBestVersion := upgradeActive
+				if !selIsDerivative && effSub.Type == domain.MediaTypeTV && upgradeActive && vp.BestVersionFull && !sel.isSeasonPack && !sel.isUpgrade {
 					dispatchBestVersion = false
 				}
 				var dispatchedEps []int

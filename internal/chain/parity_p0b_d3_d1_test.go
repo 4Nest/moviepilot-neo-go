@@ -91,6 +91,14 @@ func TestParityP0B_D3_01_DispatchDownloadWritesSubscribeIDAndVersionRuleID(t *te
 	}
 	stubDrv.returnedHash = oldHash
 	stubDrv.alreadyExists = true
+	stubDrv.existingItems = []downloader.TorrentItem{
+		{
+			Hash:     oldHash,
+			Name:     "Star.Voyage.S02E06.1080p.WEB-DL-GRP",
+			SavePath: "/downloads",
+			Tags:     []string{"MOVIEPILOT"},
+		},
+	}
 	tor2 := domain.TorrentInfo{
 		Title:     "Star.Voyage.S02E06.1080p.WEB-DL-GRP",
 		Enclosure: "magnet:?xt=urn:btih:" + oldHash,

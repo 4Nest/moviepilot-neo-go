@@ -721,7 +721,13 @@ func normalizeRenderedSegment(seg string, isFile, _ bool) string {
 	if cleaned == "" || cleaned == ".." {
 		return cleaned
 	}
-	cleaned = sanitizeIllegalColon(cleaned)
+	cleaned = pluginsdk.SanitizeIllegalFilenameChars(cleaned)
+	if cleaned == "" {
+		if !isFile {
+			return "．"
+		}
+		return "media"
+	}
 	if rePureDots.MatchString(cleaned) {
 		return strings.Repeat("．", len(cleaned))
 	}

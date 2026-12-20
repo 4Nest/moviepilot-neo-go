@@ -3235,11 +3235,43 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 		}
 		return false, msg, res, errors.New(msg)
 	}
-	if resAlreadyExists && resHash != "" {
+	if resAlreadyExists {
 		if !preVerifiedOwned {
-			postHashes := append([]string{resHash}, preHashCandidates...)
+			var postHashes []string
+			if resHash != "" {
+				postHashes = append(postHashes, resHash)
+			}
+			postHashes = append(postHashes, preHashCandidates...)
 			postCheck := checkExistingTorrentOwnershipForAPI(ctx, a.deps.Downloader, drv, a.deps.DB, dlName, opts, postHashes, true)
-			if postCheck.Found && postCheck.ForeignOwned {
+			if postCheck.Err != nil || !postCheck.Found {
+				verifyReason := "下载器未返回该已存在任务的详细信息，无法核验归属"
+				if postCheck.Err != nil {
+					verifyReason = postCheck.Err.Error()
+				}
+				msg := "下载器中已存在相同任务但归属核验失败，已拒绝接管以免串扰外部任务"
+				if a.deps.Logs != nil {
+					a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载返回已存在任务但 Post-Add 归属校验失败，已 Fail-Closed 拒绝修改标签与落库",
+						"channel", "MCP",
+						"downloader", dlName,
+						"title", strings.TrimSpace(title),
+						"hash", resHash,
+						"reason", verifyReason,
+					)
+				}
+				var retErr error
+				if postCheck.Err != nil {
+					retErr = fmt.Errorf("%s: %w", msg, postCheck.Err)
+				} else {
+					retErr = fmt.Errorf("%s: %s", msg, verifyReason)
+				}
+				return false, msg, map[string]any{
+					"downloader":           dlName,
+					"hash":                 resHash,
+					"ownership_unverified": true,
+					"reason":               verifyReason,
+				}, retErr
+			}
+			if postCheck.ForeignOwned {
 				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
 				if a.deps.Logs != nil {
 					a.deps.Logs.Logger(domain.ScopeDownload).WarnContext(ctx, "MCP 推送下载返回已存在外部实例同 hash 任务，已拒绝修改标签与落库",
@@ -3261,11 +3293,13 @@ func (a *mcpDownloadAdapter) Add(ctx context.Context, username string, args map[
 				}, fmt.Errorf("%w: %s", downloader.ErrTorrentOwnedByForeignInstance, postCheck.Ownership.Reason)
 			}
 		}
-		if len(opts.Tags) > 0 {
-			_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+		if resHash != "" {
+			if len(opts.Tags) > 0 {
+				_ = drv.SetTorrentTags(ctx, []string{resHash}, opts.Tags, true)
+			}
+			// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
+			_ = downloader.RemoveTorrentTags(ctx, drv, []string{resHash}, []string{downloader.TransferredTag})
 		}
-		// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
-		_ = downloader.RemoveTorrentTags(ctx, drv, []string{resHash}, []string{downloader.TransferredTag})
 	}
 
 	// 6. 写入 downloadhistory 表、广播 EventDownloadAdded 并记录 ScopeDownload 结构化日志

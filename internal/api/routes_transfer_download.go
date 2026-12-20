@@ -1459,6 +1459,7 @@ type apiExistingTorrentCheck struct {
 	MatchedHash  string
 	Existing     downloader.TorrentItem
 	Ownership    downloader.ExistingTorrentOwnershipResult
+	Err          error
 }
 
 func firstNonEmptyAPI(vals ...string) string {
@@ -1481,14 +1482,17 @@ func checkExistingTorrentOwnershipForAPI(
 	fallbackFullScan bool,
 ) apiExistingTorrentCheck {
 	if dlMgr == nil || drv == nil {
-		return apiExistingTorrentCheck{}
+		return apiExistingTorrentCheck{Err: errors.New("下载器未初始化")}
 	}
 	cands := downloader.ExpandTorrentHashCandidates(rawHashes)
 	if len(cands) == 0 {
-		return apiExistingTorrentCheck{}
+		return apiExistingTorrentCheck{Err: errors.New("缺少可核验归属的种子哈希")}
 	}
 	matchedItem, matchedHash, found, err := downloader.FindExistingTorrentByHashes(ctx, drv, cands, fallbackFullScan)
-	if err != nil || !found {
+	if err != nil {
+		return apiExistingTorrentCheck{Err: err}
+	}
+	if !found {
 		return apiExistingTorrentCheck{}
 	}
 	knownInHistory := false
@@ -1937,11 +1941,45 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if resAlreadyExists && resHash != "" {
+	if resAlreadyExists {
 		if !preVerifiedOwned {
-			postHashes := append([]string{resHash}, preHashCandidates...)
+			var postHashes []string
+			if resHash != "" {
+				postHashes = append(postHashes, resHash)
+			}
+			postHashes = append(postHashes, preHashCandidates...)
 			postCheck := checkExistingTorrentOwnershipForAPI(r.Context(), s.deps.Downloader, drv, s.deps.DB, dlName, opts, postHashes, true)
-			if postCheck.Found && postCheck.ForeignOwned {
+			if postCheck.Err != nil || !postCheck.Found {
+				verifyReason := "下载器未返回该已存在任务的详细信息，无法核验归属"
+				if postCheck.Err != nil {
+					verifyReason = postCheck.Err.Error()
+				}
+				msg := "下载器中已存在相同任务但归属核验失败，已拒绝接管以免串扰外部任务"
+				if s.deps.Logs != nil {
+					logTitle := strings.TrimSpace(string(req.TName))
+					if logTitle == "" && req.TorrentIn != nil {
+						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
+					}
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载返回已存在任务但 Post-Add 归属校验失败，已 Fail-Closed 拒绝修改标签与落库",
+						"downloader", dlName,
+						"title", logTitle,
+						"hash", resHash,
+						"reason", verifyReason,
+					)
+				}
+				writeJSON(w, http.StatusConflict, APIResponse{
+					Success: false,
+					Message: msg,
+					Data: map[string]any{
+						"downloader":           dlName,
+						"hash":                 resHash,
+						"ownership_unverified": true,
+						"reason":               verifyReason,
+					},
+				})
+				return
+			}
+			if postCheck.ForeignOwned {
 				msg := "下载器中已存在相同任务但归属/保存路径不属于当前实例，已拒绝接管以免串扰原任务"
 				if s.deps.Logs != nil {
 					logTitle := strings.TrimSpace(string(req.TName))
@@ -1971,11 +2009,13 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if len(opts.Tags) > 0 {
-			_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
+		if resHash != "" {
+			if len(opts.Tags) > 0 {
+				_ = drv.SetTorrentTags(r.Context(), []string{resHash}, opts.Tags, true)
+			}
+			// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
+			_ = downloader.RemoveTorrentTags(r.Context(), drv, []string{resHash}, []string{downloader.TransferredTag})
 		}
-		// 已有种子重新下单时移除旧「已整理」标签，使自动整理巡检可重新接管入库
-		_ = downloader.RemoveTorrentTags(r.Context(), drv, []string{resHash}, []string{downloader.TransferredTag})
 	}
 
 	// 5. 推送成功后写入存量 downloadhistory 表，确保「下载历史」与后续整理联动闭环
