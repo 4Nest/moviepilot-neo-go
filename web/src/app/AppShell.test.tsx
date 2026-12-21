@@ -394,4 +394,46 @@ describe('AppShell 全局外框整改验证', () => {
       expect(screen.queryByRole('link', { name: '云盘与 STRM' })).toBeNull()
     })
   })
+
+  it('普通成员登录时隐藏全部管理员专属页面、空分组与顶栏工具/日志入口，直接访问管理员路由自动跳回首页', async () => {
+    useAuthStore.setState({
+      token: 'member-jwt-2',
+      user: { id: 3, name: 'Nest', nickname: 'Nest', is_superuser: false },
+      hydrated: true,
+    })
+    vi.spyOn(api, 'get').mockResolvedValue([] as any)
+
+    const qc = createClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/plugins']}>
+          <Routes>
+            <Route path="/" element={<AppShell requireAuth />}>
+              <Route index element={<div data-testid="home-landing">首页内容</div>} />
+              <Route path="plugins" element={<div data-testid="plugins-page">插件页</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 1. 直接访问 /plugins 自动重定向回首页，绝不渲染插件报错页
+    expect(await screen.findByTestId('home-landing')).toBeInTheDocument()
+    expect(screen.queryByTestId('plugins-page')).toBeNull()
+
+    // 2. 侧边栏仅保留普通成员有权限的页面，隐藏全部管理员专属页面与空的「整理」「系统」分组
+    expect(screen.getByRole('link', { name: '推荐' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '电影' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '插件' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '站点' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '设定' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '日志' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '工作流' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '下载管理' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '整理历史' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '文件管理' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '云盘与 STRM' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '工具菜单' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '打开实时日志弹窗' })).toBeNull()
+  })
 })

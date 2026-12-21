@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -344,6 +345,10 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		}
 		buttons = append(buttons, drow)
 	}
+	targetUser := strings.TrimSpace(req.UserID)
+	if targetUser == "" {
+		targetUser = strings.TrimSpace(req.ChatID)
+	}
 	msgID, err := a.Sender.Send(ctx, domain.NotificationMessage{
 		Channel:          req.Channel,
 		MType:            req.MType,
@@ -351,7 +356,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		Text:             req.Text,
 		Image:            req.Image,
 		Link:             req.Link,
-		UserID:           req.UserID,
+		UserID:           targetUser,
 		Buttons:          buttons,
 		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
 	})
@@ -361,7 +366,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	return &pluginsdk.NotifySendResponse{
 		Success:   true,
 		Source:    req.Source,
-		ChatID:    req.ChatID,
+		ChatID:    targetUser,
 		MessageID: msgID,
 	}, nil
 }
@@ -371,14 +376,34 @@ func (a DomainNotifyAdapter) EditMessage(ctx context.Context, req pluginsdk.Noti
 	if a.Sender == nil {
 		return nil
 	}
+	targetUser := strings.TrimSpace(req.UserID)
+	if targetUser == "" {
+		targetUser = strings.TrimSpace(req.ChatID)
+	}
+	var buttons [][]domain.ActionButton
+	if len(req.Buttons) > 0 {
+		buttons = make([][]domain.ActionButton, 0, len(req.Buttons))
+		for _, row := range req.Buttons {
+			drow := make([]domain.ActionButton, 0, len(row))
+			for _, b := range row {
+				drow = append(drow, domain.ActionButton{
+					Text:         b.Text,
+					CallbackData: b.CallbackData,
+					URL:          b.URL,
+				})
+			}
+			buttons = append(buttons, drow)
+		}
+	}
 	return a.Sender.Edit(ctx, domain.NotificationMessage{
 		Channel:   req.Channel,
 		MType:     req.MType,
 		Title:     req.Title,
 		Text:      req.Text,
 		Image:     req.Image,
-		UserID:    req.UserID,
+		UserID:    targetUser,
 		MessageID: req.MessageID,
+		Buttons:   buttons,
 	})
 }
 

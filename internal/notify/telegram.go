@@ -1231,6 +1231,31 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 		payload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
 	}
 	_, err = t.callAPI(ctx, "editMessageText", payload)
+	if err != nil && isNoTextToEditErr(err) {
+		// 原消息为带海报的 sendPhoto 媒体消息时，editMessageText 会报错，自动切换 editMessageCaption 原地更新图文并保留海报
+		captionPayload := map[string]any{
+			"chat_id":      chatID,
+			"message_id":   msgID,
+			"caption":      truncateCaptionRunes(legacyHTML, 1020),
+			"parse_mode":   "HTML",
+			"reply_markup": payload["reply_markup"],
+		}
+		_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
+		if err != nil && isExtendedButtonRejectedErr(err) {
+			if plainKB := BuildInlineKeyboard(richButtons, false); plainKB != nil {
+				captionPayload["reply_markup"] = plainKB
+			} else {
+				captionPayload["reply_markup"] = map[string]any{"inline_keyboard": [][]any{}}
+			}
+			_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
+		}
+		if err != nil && isLegacyHTMLRejectedErr(err) {
+			delete(captionPayload, "parse_mode")
+			captionPayload["caption"] = truncateCaptionRunes(StripHTMLToPlainText(legacyHTML), 1020)
+			_, err = t.callAPI(ctx, "editMessageCaption", captionPayload)
+		}
+		return ignoreNotModifiedError(err)
+	}
 	if err != nil && isExtendedButtonRejectedErr(err) {
 		if plainKB := BuildInlineKeyboard(richButtons, false); plainKB != nil {
 			payload["reply_markup"] = plainKB
@@ -1245,6 +1270,30 @@ func (t *TelegramClient) Edit(ctx context.Context, msg domain.NotificationMessag
 		_, err = t.callAPI(ctx, "editMessageText", payload)
 	}
 	return ignoreNotModifiedError(err)
+}
+
+func truncateCaptionRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func isNoTextToEditErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *HTTPStatusError
+	if errors.As(err, &se) {
+		low := strings.ToLower(se.Body)
+		return strings.Contains(low, "there is no text in the message to edit") ||
+			strings.Contains(low, "message_not_text")
+	}
+	return false
 }
 
 func ignoreNotModifiedError(err error) error {
