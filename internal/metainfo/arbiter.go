@@ -860,7 +860,8 @@ func parseWithCompiled(
 
 	// 站点标签融合（受 NegatedFeatures 约束）
 	if len(siteLabels) > 0 {
-		mergeSiteLabelsIntoEvidence(&ev, siteLabels, negRes.Negated)
+		mergeSiteLabelsIntoEvidence(&ev, siteLabels, &negRes.Negated)
+		pm.Negated = negRes.Negated
 	}
 
 	// 若主标题自身存在否定特征（如标题写 "无DV" / "不含杜比"），清理被否定的特效与标签
@@ -896,31 +897,105 @@ func preferredTitle(cn, en string) string {
 	return cn
 }
 
-func mergeSiteLabelsIntoEvidence(ev *dialectEvidence, labels []string, neg domain.NegatedFeatures) {
+func siteLabelHasNegPrefix(label string, idx int) bool {
+	if idx <= 0 {
+		return false
+	}
+	win := label[:idx]
+	return reDIYNegPre.MatchString(win)
+}
+
+func isPositiveDVSiteLabel(l string) (pos bool, neg bool) {
+	low := strings.ToLower(l)
+	checkNeg := func(idx int) bool {
+		return siteLabelHasNegPrefix(l, idx)
+	}
+	// 中文：杜比视界 / 杜比視界
+	for _, kw := range []string{"杜比视界", "杜比視界"} {
+		if idx := strings.Index(l, kw); idx >= 0 {
+			if checkNeg(idx) {
+				return false, true
+			}
+			return true, false
+		}
+	}
+	// 英文：Dolby Vision（含点/横杠/下划线）
+	for _, pat := range []string{"dolby vision", "dolby.vision", "dolby-vision", "dolby_vision"} {
+		if idx := strings.Index(low, pat); idx >= 0 {
+			if checkNeg(idx) {
+				return false, true
+			}
+			return true, false
+		}
+	}
+	// 独立词边界 DV / DoVi / DVP8 / DVP7 / DVP5（严格排除 DVD / DVDRip / HDDVD）
+	for i := 0; i < len(low); i++ {
+		if i > 0 && isASCIIAlphaNum(low[i-1]) {
+			continue
+		}
+		if strings.HasPrefix(low[i:], "dovi") && (i+4 == len(low) || !isASCIIAlphaNum(low[i+4])) {
+			if checkNeg(i) {
+				return false, true
+			}
+			return true, false
+		}
+		if strings.HasPrefix(low[i:], "dvp") && i+3 < len(low) && (low[i+3] == '5' || low[i+3] == '7' || low[i+3] == '8') &&
+			(i+4 == len(low) || !isASCIIAlphaNum(low[i+4])) {
+			if checkNeg(i) {
+				return false, true
+			}
+			return true, false
+		}
+		if strings.HasPrefix(low[i:], "dv") && (i+2 == len(low) || !isASCIIAlphaNum(low[i+2])) {
+			if checkNeg(i) {
+				return false, true
+			}
+			return true, false
+		}
+	}
+	// 否定简写如 "无杜比" / "不含杜比"
+	if idx := strings.Index(l, "杜比"); idx >= 0 && checkNeg(idx) {
+		return false, true
+	}
+	return false, false
+}
+
+func mergeSiteLabelsIntoEvidence(ev *dialectEvidence, labels []string, neg *domain.NegatedFeatures) {
 	for _, raw := range labels {
 		l := strings.TrimSpace(raw)
 		if l == "" {
 			continue
 		}
+		if posDV, negDV := isPositiveDVSiteLabel(l); negDV {
+			neg.NoDV = true
+		} else if posDV && !neg.NoDV {
+			ev.ResourceEffect = appendEffect(ev.ResourceEffect, "DV")
+			ev.DynamicRange = deriveDynamicRange(strings.Fields(ev.ResourceEffect))
+			ev.SubHasDV = true
+		}
 		switch {
 		case strings.Contains(l, "特效"):
-			if !neg.NoEffectSub {
+			if idx := strings.Index(l, "特效"); idx >= 0 && !siteLabelHasNegPrefix(l, idx) && !neg.NoEffectSub {
 				ev.SubtitleTags = appendUnique(ev.SubtitleTags, "特效字幕")
 			}
 		case strings.Contains(l, "中字") || strings.Contains(l, "中文"):
-			if !neg.NoChineseSub {
+			idx := strings.Index(l, "中字")
+			if idx < 0 {
+				idx = strings.Index(l, "中文")
+			}
+			if idx >= 0 && !siteLabelHasNegPrefix(l, idx) && !neg.NoChineseSub {
 				ev.SubtitleTags = appendUnique(ev.SubtitleTags, "中字")
 			}
-		case strings.Contains(l, "国语") || strings.Contains(l, "國語") || strings.Contains(l, "国配"):
-			if !neg.NoMandarin {
+		case strings.Contains(l, "国语") || strings.Contains(l, "國語") || strings.Contains(l, "国配") || strings.Contains(l, "國配"):
+			if !neg.NoMandarin && !strings.HasPrefix(l, "无") && !strings.HasPrefix(l, "無") && !strings.HasPrefix(l, "非") && !strings.HasPrefix(l, "不含") {
 				ev.AudioTags = appendUnique(ev.AudioTags, "国语")
 			}
-		case strings.Contains(l, "粤语") || strings.Contains(l, "粵語") || strings.Contains(l, "粤配"):
-			if !neg.NoCantonese {
+		case strings.Contains(l, "粤语") || strings.Contains(l, "粵語") || strings.Contains(l, "粤配") || strings.Contains(l, "粵配"):
+			if !neg.NoCantonese && !strings.HasPrefix(l, "无") && !strings.HasPrefix(l, "無") && !strings.HasPrefix(l, "非") && !strings.HasPrefix(l, "不含") {
 				ev.AudioTags = appendUnique(ev.AudioTags, "粤语")
 			}
 		case strings.EqualFold(l, "DIY") || strings.Contains(l, "DIY"):
-			if !neg.NoDIY {
+			if !neg.NoDIY && !strings.HasPrefix(l, "非") && !strings.HasPrefix(l, "无") && !strings.HasPrefix(l, "無") {
 				switch ev.ResourceType {
 				case "BluRay":
 					ev.ResourceType = "BluRay DIY"
@@ -1189,31 +1264,36 @@ func flattenNegatedFeatures(n domain.NegatedFeatures) []string {
 	if n.NoAtmos {
 		out = append(out, "NO_ATMOS")
 	}
+	if n.NoRemux {
+		out = append(out, "NO_REMUX")
+	}
 	return out
 }
 
 var (
 	// 严格绑定 DV/杜比/Profile/dvhe/BL+ 上下文，与 filter.ClassifyDVProfile 100% 口径一致，防止 Mel Gibson / Persona 5 / 双层巴士误伤
 	reArbiterExpP7 = regexp.MustCompile(
-		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*7(?:\.6)?|dv(?:he|h1)\.07(?:\.[0-9A-F]{2})?|BL\+EL\+RPU)(?:$|[^A-Za-z0-9])|` +
+		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*7(?:\.6)?|dv(?:he|h1)[._\-]07(?:[._\-][0-9A-F]{2})?|BL\+EL\+RPU)(?:$|[^A-Za-z0-9])|` +
 			`(?:(?:^|[^A-Za-z0-9])(?:DV|DoVi|Dolby[\s._\-]*Vision)|杜比(?:[视視]界)?)[\s._/\-]*(?:P7(?:\.6)?|FEL|MEL)(?:$|[^A-Za-z0-9])|` +
 			`(?:^|[^A-Za-z0-9])(?:P7(?:\.6)?|FEL|MEL)[\s._/\-]*(?:DV|DoVi|杜比|BL\+EL)|` +
 			`(?:双层|雙層)[\s._/\-]*(?:杜比|DV|DoVi)|` +
 			`(?:杜比(?:[视視]界)?|(?:^|[^A-Za-z0-9])(?:DV|DoVi))[\s._/\-]*(?:双层|雙層)`,
 	)
 	reArbiterExpP8 = regexp.MustCompile(
-		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*8(?:\.[014])?|dv(?:he|h1)\.08(?:\.[0-9A-F]{2})?)(?:$|[^A-Za-z0-9])|` +
+		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*8(?:\.[014])?|dv(?:he|h1)[._\-]08(?:[._\-][0-9A-F]{2})?)(?:$|[^A-Za-z0-9])|` +
 			`(?:(?:^|[^A-Za-z0-9])(?:DV|DoVi|Dolby[\s._\-]*Vision)|杜比(?:[视視]界)?)[\s._/\-]*P8(?:\.[014])?(?:$|[^A-Za-z0-9])|` +
 			`(?:^|[^A-Za-z0-9])P8(?:\.[014])?[\s._/\-]*(?:DV|DoVi|杜比)|` +
 			`(?:单层|單層)[\s._/\-]*(?:杜比|DV|DoVi)|` +
 			`(?:杜比(?:[视視]界)?|(?:^|[^A-Za-z0-9])(?:DV|DoVi))[\s._/\-]*(?:单层|單層)`,
 	)
 	reArbiterExpP5 = regexp.MustCompile(
-		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*5(?:\.0)?|dv(?:he|h1)\.05(?:\.[0-9A-F]{2})?)(?:$|[^A-Za-z0-9])|` +
+		`(?i)(?:^|[^A-Za-z0-9])(?:Profile[\s._\-]*5(?:\.0)?|dv(?:he|h1)[._\-]05(?:[._\-][0-9A-F]{2})?)(?:$|[^A-Za-z0-9])|` +
 			`(?:(?:^|[^A-Za-z0-9])(?:DV|DoVi|Dolby[\s._\-]*Vision)|杜比(?:[视視]界)?)[\s._/\-]*P5(?:\.0)?(?:$|[^A-Za-z0-9])|` +
 			`(?:^|[^A-Za-z0-9])P5(?:\.0)?[\s._/\-]*(?:DV|DoVi|杜比)`,
 	)
-	reArbiterBDEncode = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|x\.?264|BDRip|BRRip|UHDBDRip|UHDBRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
+	reArbiterBDEncode = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x[._\-]?265|x[._\-]?264|UHDBD-?Rip|UHDBR-?Rip|BD-?Rip|BR-?Rip|Mini-?BD|Hi10P?|Ma10p|Ma10|mUHD)(?:$|[^A-Za-z0-9])`)
+	reArbiterDVWeb    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])WEB-?(?:DL|RIP)(?:$|[^A-Za-z0-9])|(?:^|[^A-Za-z0-9])WEB[\s._\-]+(?:H[._\-]?265|H265|HEVC|x[._\-]?265|x[._\-]?264|H[._\-]?264|AVC|DDP|DD\+|AAC|AC3|DTS|FLAC|DV|DoVi|HDR)(?:$|[^A-Za-z0-9])`)
+	reArbiterSubNoise = regexp.MustCompile(`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|无需|無需|无|無|非|对比|對比|对照|對照|相比|比起|洗自|压自|壓自)[\s:：/._\-]{0,3}(?:UHD[\s._\-]*Blu-?Ray|Blu-?Ray|BDRip|REMUX|WEB-?DL|WEB-?Rip|HDTV|DVDRip|DVD|x[._\-]?265|x[._\-]?264|HEVC|AVC|HDR10\+|HDR10|HDR[\s._\-]*Vivid|HDR|HLG|SDR|Dolby[\s._\-]*Vision|DoVi|DV)\b`)
 	reTTGDotEscape    = regexp.MustCompile(`([A-Za-z0-9])\{@\}([0-9])`)
 )
 
@@ -1275,15 +1355,20 @@ func hasExplicitDVWordHint(s string) (hasP7, hasP8, hasP5 bool) {
 					hasP7 = true
 				} else if n == '8' {
 					hasP8 = true
-				} else if n == '5' && (i == 0 || (s[i-1] != 'd' && s[i-1] != 'D')) {
-					hasP5 = true
+				} else if n == '5' && (i+2 == len(s) || !isASCIIAlphaNum(s[i+2])) {
+					if i == 0 || !isASCIIAlphaNum(s[i-1]) ||
+						(i >= 2 && (s[i-2] == 'd' || s[i-2] == 'D') && (s[i-1] == 'v' || s[i-1] == 'V')) ||
+						(i >= 4 && containsFoldASCII(s[i-4:i], "dovi")) ||
+						(i >= 5 && containsFoldASCII(s[i-5:i], "dolby")) {
+						hasP5 = true
+					}
 				} else if i+6 < len(s) && equalsFoldSuffix6(s[i+1:i+7], "rofile") {
 					hasP7, hasP8, hasP5 = true, true, true
 					return
 				}
 			}
 		case 'd':
-			if i+6 < len(s) && s[i+4] == '.' && s[i+5] == '0' &&
+			if i+6 < len(s) && (s[i+4] == '.' || s[i+4] == '-' || s[i+4] == '_') && s[i+5] == '0' &&
 				(asciiEqualFold3(s[i+1:i+4], 'v', 'h', 'e') || asciiEqualFold3(s[i+1:i+4], 'v', 'h', '1')) {
 				switch s[i+6] {
 				case '7':
@@ -1331,39 +1416,130 @@ func hasArbiterBDEncodeIn(s string) bool {
 	if s == "" {
 		return false
 	}
-	if !containsFoldASCII(s, "265") && !containsFoldASCII(s, "264") && !containsFoldASCII(s, "bdrip") && !containsFoldASCII(s, "brrip") && !containsFoldASCII(s, "muhd") && !containsFoldASCII(s, "encode") {
+	if reArbiterBDEncode.MatchString(s) {
+		return true
+	}
+	// 单独检查非字段标签形式的 Encode（排除 "Video encode: H264" / "Audio encode:"）
+	low := strings.ToLower(s)
+	idx := 0
+	for {
+		pos := strings.Index(low[idx:], "encode")
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		end := abs + 6
+		leftOK := abs == 0 || !isASCIIAlphaNum(low[abs-1])
+		rightOK := end == len(low) || !isASCIIAlphaNum(low[end])
+		if leftOK && rightOK {
+			j := end
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			isColon := j < len(s) && (s[j] == ':' || (s[j] == 0xEF && j+2 < len(s) && s[j+1] == 0xBC && s[j+2] == 0x9A))
+			if !isColon {
+				p := abs - 1
+				for p >= 0 && (s[p] == ' ' || s[p] == '\t' || s[p] == '.' || s[p] == '_' || s[p] == '-' || s[p] == '/') {
+					p--
+				}
+				isFieldPrefix := false
+				if p >= 0 && isASCIIAlphaNum(s[p]) {
+					ps := p
+					for ps > 0 && isASCIIAlphaNum(s[ps-1]) {
+						ps--
+					}
+					prev := low[ps : p+1]
+					if prev == "video" || prev == "audio" || prev == "sub" || prev == "subtitle" {
+						isFieldPrefix = true
+					}
+				}
+				if !isFieldPrefix {
+					return true
+				}
+			}
+		}
+		idx = end
+	}
+}
+
+func hasBoundedAnyFoldASCII(s string, tokens ...string) bool {
+	if s == "" {
 		return false
 	}
-	return reArbiterBDEncode.MatchString(s)
+	low := strings.ToLower(s)
+	for _, tok := range tokens {
+		idx := 0
+		for {
+			pos := strings.Index(low[idx:], tok)
+			if pos < 0 {
+				break
+			}
+			abs := idx + pos
+			end := abs + len(tok)
+			if (abs == 0 || !isASCIIAlphaNum(low[abs-1])) && (end == len(low) || !isASCIIAlphaNum(low[end])) {
+				return true
+			}
+			idx = end
+		}
+	}
+	return false
+}
+
+func hasPrefixBoundASCII(s string, prefixes ...string) bool {
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	for _, p := range prefixes {
+		idx := 0
+		for {
+			pos := strings.Index(low[idx:], p)
+			if pos < 0 {
+				break
+			}
+			abs := idx + pos
+			end := abs + len(p)
+			if abs == 0 || !isASCIIAlphaNum(low[abs-1]) {
+				if end == len(low) || !isASCIILetter(low[end]) {
+					return true
+				}
+			}
+			idx = end
+		}
+	}
+	return false
 }
 
 // inferParsedDVProfile 轻量零回溯推导 ParsedMedia.DVProfile（与 L2 filter.ClassifyDVProfile 边界 100% 一致，遵守 DAG 不导包）。
 func inferParsedDVProfile(pm *domain.ParsedMedia, subHasDV bool) string {
-	if pm == nil {
+	if pm == nil || pm.Negated.NoDV {
 		return ""
 	}
 	hasDV := subHasDV || hasDVUpperToken(pm.DynamicRange) || hasDVUpperToken(pm.ResourceEffect)
 	if !hasDV {
 		return ""
 	}
+	cleanSub := pm.Subtitle
+	if cleanSub != "" && reArbiterSubNoise.MatchString(cleanSub) {
+		cleanSub = reArbiterSubNoise.ReplaceAllString(cleanSub, " ")
+	}
 	tP7, tP8, tP5 := hasExplicitDVWordHint(pm.OrgString)
 	var sP7, sP8, sP5 bool
-	if pm.Subtitle != "" {
-		sP7, sP8, sP5 = hasExplicitDVWordHint(pm.Subtitle)
+	if cleanSub != "" {
+		sP7, sP8, sP5 = hasExplicitDVWordHint(cleanSub)
 	}
 	var p7, p8, p5 bool
 	if tP7 || sP7 {
-		p7 = (tP7 && reArbiterExpP7.MatchString(pm.OrgString)) || (sP7 && reArbiterExpP7.MatchString(pm.Subtitle))
+		p7 = (tP7 && reArbiterExpP7.MatchString(pm.OrgString)) || (sP7 && reArbiterExpP7.MatchString(cleanSub))
 	}
 	if tP8 || sP8 {
-		p8 = (tP8 && reArbiterExpP8.MatchString(pm.OrgString)) || (sP8 && reArbiterExpP8.MatchString(pm.Subtitle))
+		p8 = (tP8 && reArbiterExpP8.MatchString(pm.OrgString)) || (sP8 && reArbiterExpP8.MatchString(cleanSub))
 	}
 	if tP5 || sP5 {
-		p5 = (tP5 && reArbiterExpP5.MatchString(pm.OrgString)) || (sP5 && reArbiterExpP5.MatchString(pm.Subtitle))
+		p5 = (tP5 && reArbiterExpP5.MatchString(pm.OrgString)) || (sP5 && reArbiterExpP5.MatchString(cleanSub))
 	}
-	if !p7 && !p8 && !p5 && pm.Subtitle != "" && (tP7 || sP7 || tP8 || sP8 || tP5 || sP5) {
-		// 跨串边缘兜底（如主标题末尾写 DV，副标题开头写 P8）
-		combined := pm.OrgString + " " + pm.Subtitle
+	if !p7 && !p8 && !p5 && cleanSub != "" && (tP7 || sP7 || tP8 || sP8 || tP5 || sP5) {
+		combined := pm.OrgString + " " + cleanSub
 		if tP7 || sP7 {
 			p7 = reArbiterExpP7.MatchString(combined)
 		}
@@ -1387,38 +1563,128 @@ func inferParsedDVProfile(pm *domain.ParsedMedia, subHasDV bool) string {
 	if p7 || p8 || p5 {
 		return "GRAY"
 	}
-	hasRemux := containsFoldASCII(pm.ResourceType, "remux")
-	hasWeb := containsFoldASCII(pm.ResourceType, "web")
-	isHybrid := func() bool {
-		return strings.Contains(pm.Edition, "HYBRID") || containsFoldASCII(pm.OrgString, "hybrid") || (pm.Subtitle != "" && containsFoldASCII(pm.Subtitle, "hybrid"))
+
+	title := pm.OrgString
+	scanAll := title
+	if cleanSub != "" {
+		scanAll = title + " " + cleanSub
 	}
 
-	if hasRemux && !hasWeb {
-		if isHybrid() {
-			return "GRAY"
-		}
-		return "DVP7"
-	}
-	if hasWeb && !hasRemux {
-		hasHDR := !pm.Negated.NoHDR && (hasHDRUpperToken(pm.ResourceEffect) || hasHDRUpperToken(pm.DynamicRange))
-		if hasHDR || isHybrid() {
-			return "DVP8"
-		}
-		return "DVP5"
-	}
-	// 仅非 Remux / 非 WEB 路径才需检测蓝光重编码（含 "x265"/"x264"/"BDRIP"/"UHDBDRip"/"mUHD"/"Encode"），避免无谓扫描
+	hasTitleRemux := hasBoundedAnyFoldASCII(title, "remux", "bdremux", "uhdremux")
+	hasRemux := hasTitleRemux || (!pm.Negated.NoRemux && (containsFoldASCII(pm.ResourceType, "remux") || hasBoundedAnyFoldASCII(cleanSub, "remux", "bdremux", "uhdremux")))
+	hasWeb := containsFoldASCII(pm.ResourceType, "web") || reArbiterDVWeb.MatchString(title)
+	hasTitleWeb := hasBoundedAnyFoldASCII(title, "web-dl", "webdl", "web_dl", "web.dl", "web-rip", "webrip", "web_rip", "web.rip") || reArbiterDVWeb.MatchString(title)
+	hasHybrid := strings.Contains(pm.Edition, "HYBRID") || hasBoundedAnyFoldASCII(scanAll, "hybrid")
+	hasHDTV := containsFoldASCII(pm.ResourceType, "hdtv") || hasBoundedAnyFoldASCII(scanAll, "hdtv", "uhdtv", "hdtvraw")
+	hasDVD := containsFoldASCII(pm.ResourceType, "dvd") || containsFoldASCII(pm.ResourceType, "tvrip") || containsFoldASCII(pm.ResourceType, "hdrip") ||
+		hasBoundedAnyFoldASCII(scanAll, "dvd", "dvd5", "dvd9", "dvdrip", "dvd-rip", "dvd_rip", "video_ts", "hddvd", "hd-dvd", "hd_dvd", "tvrip", "tv-rip", "hdtvrip", "hdrip", "hd-rip", "vcd", "svcd", "pdtv", "dsr", "satrip", "dvbrip")
+
+	hasTitleBluRay := hasBoundedAnyFoldASCII(title, "bluray", "blu-ray", "blu_ray")
+	hasBluRay := hasTitleBluRay || containsFoldASCII(pm.ResourceType, "bluray") || hasBoundedAnyFoldASCII(cleanSub, "bluray", "blu-ray", "blu_ray")
+	hasBDRipTok := containsFoldASCII(pm.ResourceType, "bdrip") ||
+		hasBoundedAnyFoldASCII(scanAll, "bdrip", "bd-rip", "bd_rip", "brrip", "br-rip", "br_rip", "uhdbdrip", "uhdbrrip", "minibd", "mini-bd", "mini_bd")
+	hasTitleBDRipTok := hasBoundedAnyFoldASCII(title, "bdrip", "bd-rip", "bd_rip", "brrip", "br-rip", "br_rip", "uhdbdrip", "uhdbrrip", "minibd", "mini-bd", "mini_bd")
+
+	hasTitleDiscMedia := (hasBoundedAnyFoldASCII(title, "bdmv", "bd25", "bd50", "bd66", "bd100", "bd-25", "bd-50", "bd-66", "bd-100", "bd_25", "bd_50", "bd_66", "bd_100") ||
+		(hasTitleBluRay && hasBoundedAnyFoldASCII(title, "iso"))) && !hasTitleBDRipTok
+	hasBDDisc := (hasBoundedAnyFoldASCII(scanAll, "bdmv", "bd25", "bd50", "bd66", "bd100", "bd-25", "bd-50", "bd-66", "bd-100", "bd_25", "bd_50", "bd_66", "bd_100") ||
+		(hasBluRay && hasBoundedAnyFoldASCII(scanAll, "iso"))) && !hasBDRipTok
+
+	hasAV1 := containsFoldASCII(pm.VideoEncode, "av1") || hasBoundedAnyFoldASCII(scanAll, "av1")
 	hasBDEncode := containsFoldASCII(pm.VideoEncode, "x265") ||
 		containsFoldASCII(pm.VideoEncode, "x264") ||
-		containsFoldASCII(pm.ResourceType, "bdrip") ||
-		hasArbiterBDEncodeIn(pm.OrgString) ||
-		(pm.Subtitle != "" && hasArbiterBDEncodeIn(pm.Subtitle))
-	if hasBDEncode && !hasWeb && !hasRemux {
+		hasBDRipTok ||
+		hasArbiterBDEncodeIn(title) ||
+		(cleanSub != "" && hasArbiterBDEncodeIn(cleanSub)) ||
+		(hasBluRay && hasAV1 && !hasBDDisc)
+
+	hasTitleBDGuard := hasTitleBluRay || hasTitleDiscMedia || hasBoundedAnyFoldASCII(title, "bdmv", "bd66", "bd100", "bd-66", "bd-100", "bd_66", "bd_100", "bd2160p")
+	hasBDGuard := hasTitleBDGuard
+	if !hasTitleWeb {
+		hasBDGuard = hasBDGuard || hasBDDisc || hasBluRay || hasBoundedAnyFoldASCII(cleanSub, "bdmv", "bd66", "bd100", "bd2160p")
+	}
+
+	hasHDR := !pm.Negated.NoHDR && (hasHDRUpperToken(pm.ResourceEffect) || hasHDRUpperToken(pm.DynamicRange) ||
+		hasBoundedAnyFoldASCII(scanAll, "hdr", "hdr10", "hdr10+", "hdr10p", "hdr10plus", "hdrvivid", "hdr+", "hlg") ||
+		strings.Contains(scanAll, "菁彩HDR"))
+
+	hasHEVC := containsFoldASCII(pm.VideoEncode, "hevc") || containsFoldASCII(pm.VideoEncode, "h265") || containsFoldASCII(pm.VideoEncode, "h.265") ||
+		hasBoundedAnyFoldASCII(scanAll, "hevc", "h265", "h.265", "h-265", "h_265")
+	hasH264 := containsFoldASCII(pm.VideoEncode, "h264") || containsFoldASCII(pm.VideoEncode, "avc") || containsFoldASCII(pm.VideoEncode, "h.264") ||
+		hasBoundedAnyFoldASCII(scanAll, "avc", "h264", "h.264", "h-264", "h_264")
+	has4K := pm.ResourcePix == "2160p" || pm.ResourcePix == "4320p" || hasBoundedAnyFoldASCII(scanAll, "2160p", "2160i", "4k", "4320p", "bd2160p", "3840x2160")
+	hasNon4KPix := pm.ResourcePix == "1080p" || pm.ResourcePix == "1080i" || pm.ResourcePix == "720p" || pm.ResourcePix == "480p" ||
+		hasBoundedAnyFoldASCII(scanAll, "1080p", "1080i", "720p", "480p", "576p")
+	isNon4KHEVC := hasHEVC && hasNon4KPix && !has4K
+
+	hasDiscAudio := containsFoldASCII(pm.AudioEncode, "truehd") || containsFoldASCII(pm.AudioEncode, "dts-hd") ||
+		containsFoldASCII(pm.AudioEncode, "dts:x") || containsFoldASCII(pm.AudioEncode, "lpcm") || containsFoldASCII(pm.AudioEncode, "pcm") ||
+		hasPrefixBoundASCII(scanAll, "truehd", "dtshd", "dts-hd", "dtsx", "dts:x", "lpcm", "pcm", "atmos")
+	hasStrictLossy := !hasDiscAudio && hasPrefixBoundASCII(scanAll, "aac", "opus")
+	hasCompatLossy := !hasDiscAudio && hasPrefixBoundASCII(scanAll, "ddp", "dd+", "eac3", "e-ac", "ddpa", "ac3", "ac-3", "dd5", "dd2")
+	hasLossyOnlyAudio := hasStrictLossy || (hasCompatLossy && (has4K || hasHEVC || hasBoundedAnyFoldASCII(scanAll, "uhd", "ultrahd")))
+
+	hasSeasonTag := pm.BeginSeason != nil || hasBoundedAnyFoldASCII(scanAll, "season")
+	if !hasSeasonTag {
+		low := strings.ToLower(scanAll)
+		for i := 0; i+1 < len(low); i++ {
+			if low[i] == 's' && (i == 0 || !isASCIIAlphaNum(low[i-1])) && low[i+1] >= '0' && low[i+1] <= '9' {
+				hasSeasonTag = true
+				break
+			}
+		}
+	}
+	hasDiscCompFull := hasBoundedAnyFoldASCII(scanAll, "complete", "full") && !hasSeasonTag
+	if !hasDiscCompFull {
+		hasDiscCompFull = (hasBoundedAnyFoldASCII(scanAll, "complete", "full") && hasBluRay) &&
+			(containsFoldASCII(scanAll, "complete.bluray") || containsFoldASCII(scanAll, "complete.uhd") ||
+				containsFoldASCII(scanAll, "complete bluray") || containsFoldASCII(scanAll, "complete uhd") ||
+				containsFoldASCII(scanAll, "full.bluray") || containsFoldASCII(scanAll, "full bluray"))
+	}
+	hasVC1MPEG2 := containsFoldASCII(pm.VideoEncode, "vc-1") || containsFoldASCII(pm.VideoEncode, "mpeg-2") || containsFoldASCII(pm.VideoEncode, "mvc") ||
+		hasBoundedAnyFoldASCII(scanAll, "vc-1", "vc1", "vc_1", "vc.1", "mpeg-2", "mpeg2", "mpeg_2", "mpeg.2", "mvc")
+
+	// 与 filter/dv.go 一致的严格互斥三分支
+	isDiscHeuristic := false
+	if (hasTitleRemux || hasTitleBDRipTok || hasTitleWeb) && !hasTitleDiscMedia {
+		isDiscHeuristic = false
+	} else if !hasBDEncode && !hasRemux && !hasWeb && !hasHDTV && !hasDVD {
+		if hasBDDisc {
+			isDiscHeuristic = true
+		} else if hasBluRay && !isNon4KHEVC && !hasLossyOnlyAudio {
+			if (hasHEVC && !isNon4KHEVC) || hasH264 || hasDiscCompFull || hasVC1MPEG2 || hasDiscAudio {
+				isDiscHeuristic = true
+			}
+		}
+	}
+
+	isP8 := (hasWeb && hasHDR && !hasRemux) ||
+		(hasWeb && hasHybrid && !hasRemux) ||
+		(hasBDEncode && !hasWeb && !hasRemux && !hasBDDisc && !hasHDTV && !hasDVD)
+	isP7 := (hasRemux && !hasHybrid && !hasWeb) || (!hasHybrid && isDiscHeuristic)
+	isP5 := hasWeb && !hasHDR && !hasHybrid && !hasRemux && !hasBDGuard
+
+	hitCount := 0
+	if isP8 {
+		hitCount++
+	}
+	if isP7 {
+		hitCount++
+	}
+	if isP5 {
+		hitCount++
+	}
+	if hitCount != 1 {
+		return "GRAY"
+	}
+	switch {
+	case isP8:
 		return "DVP8"
-	}
-	if !isHybrid() && !hasRemux && !hasBDEncode && !hasWeb && (containsFoldASCII(pm.ResourceType, "bluray") || containsFoldASCII(pm.ResourceType, "bd")) {
+	case isP7:
 		return "DVP7"
+	default:
+		return "DVP5"
 	}
-	return "GRAY"
 }
 
 func containsAmbiguityFlag(flags []domain.AmbiguityFlag, target domain.AmbiguityFlag) bool {

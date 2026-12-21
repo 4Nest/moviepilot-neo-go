@@ -53,12 +53,17 @@ func init() {
 		{"720i", tkResolution, "720i", true, false, ""},
 		{"576p", tkResolution, "576p", true, false, ""},
 		{"576i", tkResolution, "576i", true, false, ""},
+		{"540p", tkResolution, "540p", true, false, ""},
+		{"540i", tkResolution, "540i", true, false, ""},
 		{"480p", tkResolution, "480p", true, false, ""},
 		{"480i", tkResolution, "480i", true, false, ""},
+		{"360p", tkResolution, "360p", true, false, ""},
+		{"360i", tkResolution, "360i", true, false, ""},
 		{"bd2160p", tkResolution, "2160p", true, false, ""},
 		{"bd1080p", tkResolution, "1080p", true, false, ""},
 		{"bd720p", tkResolution, "720p", true, false, ""},
 		{"3840x2160", tkResolution, "2160p", true, false, ""},
+		{"2560x1440", tkResolution, "1440p", true, false, ""},
 		{"1920x1080", tkResolution, "1080p", true, false, ""},
 		{"1280x720", tkResolution, "720p", true, false, ""},
 		{"8k", tkResolution, "4320p", true, false, ""},
@@ -88,23 +93,90 @@ func init() {
 		{"bdremux", tkSource, "REMUX", true, false, ""},
 		{"remux", tkSource, "REMUX", true, false, ""},
 		{"web-dl", tkSource, "WEB-DL", true, false, ""},
+		{"web_dl", tkSource, "WEB-DL", true, false, ""},
+		{"web.dl", tkSource, "WEB-DL", true, false, ""},
 		{"webdl", tkSource, "WEB-DL", true, false, ""},
 		{"web-rip", tkSource, "WebRip", true, false, ""},
+		{"web_rip", tkSource, "WebRip", true, false, ""},
+		{"web.rip", tkSource, "WebRip", true, false, ""},
 		{"webrip", tkSource, "WebRip", true, false, ""},
 		{"bd-rip", tkSource, "BDRIP", true, false, ""},
+		{"bd_rip", tkSource, "BDRIP", true, false, ""},
 		{"uhdbdrip", tkSource, "BDRIP", true, false, ""},
+		{"uhdbrrip", tkSource, "BDRIP", true, false, ""},
 		{"bdrip", tkSource, "BDRIP", true, false, ""},
+		{"br-rip", tkSource, "BDRIP", true, false, ""},
+		{"br_rip", tkSource, "BDRIP", true, false, ""},
 		{"brrip", tkSource, "BDRIP", true, false, ""},
+		{"minibd", tkSource, "BDRIP", true, false, ""},
+		{"mini-bd", tkSource, "BDRIP", true, false, ""},
+		{"mini_bd", tkSource, "BDRIP", true, false, ""},
 		{"uhdtv", tkSource, "UHDTV", true, false, ""},
+		{"hdtvraw", tkSource, "HDTV", true, false, ""},
 		{"hdtv", tkSource, "HDTV", true, false, ""},
+		{"hdtvrip", tkSource, "TVRip", true, false, ""},
+		{"hdtv-rip", tkSource, "TVRip", true, false, ""},
+		{"hdtv_rip", tkSource, "TVRip", true, false, ""},
 		{"tv-rip", tkSource, "TVRip", true, false, ""},
+		{"tv_rip", tkSource, "TVRip", true, false, ""},
 		{"tvrip", tkSource, "TVRip", true, false, ""},
+		{"pdtv", tkSource, "TVRip", true, false, ""},
+		{"dsr", tkSource, "TVRip", true, false, ""},
+		{"satrip", tkSource, "TVRip", true, false, ""},
+		{"dvbrip", tkSource, "TVRip", true, false, ""},
+		{"dvd-rip", tkSource, "DVDRip", true, false, ""},
+		{"dvd_rip", tkSource, "DVDRip", true, false, ""},
 		{"dvdrip", tkSource, "DVDRip", true, false, ""},
+		{"svcd", tkSource, "DVDRip", true, false, ""},
+		{"vcd", tkSource, "DVDRip", true, false, ""},
+		{"hd-rip", tkSource, "HDRip", true, false, ""},
+		{"hd_rip", tkSource, "HDRip", true, false, ""},
 		{"hdrip", tkSource, "HDRip", true, false, ""},
+		{"hd-dvd", tkSource, "HDDVD", true, false, ""},
+		{"hd_dvd", tkSource, "HDDVD", true, false, ""},
 		{"hddvd", tkSource, "HDDVD", true, false, ""},
+		{"video_ts", tkSource, "DVD", true, false, ""},
+		{"dvd5", tkSource, "DVD", true, false, ""},
+		{"dvd9", tkSource, "DVD", true, false, ""},
+		{"dvd", tkSource, "DVD", true, false, ""},
 		{"bdmv", tkSource, "BluRay", true, false, ""},
+		{"hdcam", tkSource, "HDCAM", true, false, ""},
+		{"hd-cam", tkSource, "HDCAM", true, false, ""},
+		{"hd_cam", tkSource, "HDCAM", true, false, ""},
+		{"hdts", tkSource, "HDTS", true, false, ""},
+		{"hd-ts", tkSource, "HDTS", true, false, ""},
+		{"hd_ts", tkSource, "HDTS", true, false, ""},
+		{"hdtc", tkSource, "HDTC", true, false, ""},
+		{"hd-tc", tkSource, "HDTC", true, false, ""},
+		{"hd_tc", tkSource, "HDTC", true, false, ""},
+		{"camrip", tkSource, "CAMRip", true, false, ""},
+		{"cam-rip", tkSource, "CAMRip", true, false, ""},
+		{"cam_rip", tkSource, "CAMRip", true, false, ""},
+		{"tsrip", tkSource, "TSRip", true, false, ""},
+		{"ts-rip", tkSource, "TSRip", true, false, ""},
+		{"ts_rip", tkSource, "TSRip", true, false, ""},
+		{"tcrip", tkSource, "TCRip", true, false, ""},
+		{"tc-rip", tkSource, "TCRip", true, false, ""},
+		{"tc_rip", tkSource, "TCRip", true, false, ""},
+		{"telesync", tkSource, "Telesync", true, false, ""},
+		{"telecine", tkSource, "Telecine", true, false, ""},
+		{"dvdscr", tkSource, "DVDSCR", true, false, ""},
+		{"dvd-scr", tkSource, "DVDSCR", true, false, ""},
+		{"dvd_scr", tkSource, "DVDSCR", true, false, ""},
+		{"bdscr", tkSource, "BDScr", true, false, ""},
+		{"bd-scr", tkSource, "BDScr", true, false, ""},
+		{"bd_scr", tkSource, "BDScr", true, false, ""},
+		{"webscr", tkSource, "WEBScr", true, false, ""},
+		{"web-scr", tkSource, "WEBScr", true, false, ""},
+		{"web_scr", tkSource, "WEBScr", true, false, ""},
+		{"predvd", tkSource, "PreDVD", true, false, ""},
+		{"pdvd", tkSource, "PDVD", true, false, ""},
+		{"screener", tkSource, "Screener", true, false, ""},
+		{"workprint", tkSource, "Workprint", true, false, ""},
 		{"cam", tkSource, "CAM", true, false, ""},
 		{"ts", tkSource, "TS", true, false, ""},
+		{"tc", tkSource, "TC", true, false, ""},
+		{"scr", tkSource, "SCR", true, false, ""},
 
 		// 视频编码
 		{"h.265", tkVideoCodec, "H265", true, false, ""},
@@ -117,10 +189,13 @@ func init() {
 		{"x265", tkVideoCodec, "x265", true, false, ""},
 		{"x.264", tkVideoCodec, "x264", true, false, ""},
 		{"x264", tkVideoCodec, "x264", true, false, ""},
+		{"x266", tkVideoCodec, "x266", true, false, ""},
 		{"hevc", tkVideoCodec, "HEVC", true, false, ""},
 		{"avc", tkVideoCodec, "AVC", true, false, ""},
 		{"av1", tkVideoCodec, "AV1", true, false, ""},
 		{"vp9", tkVideoCodec, "VP9", true, false, ""},
+		{"vvc", tkVideoCodec, "VVC", true, false, ""},
+		{"mvc", tkVideoCodec, "MVC", true, false, ""},
 		{"vc-1", tkVideoCodec, "VC-1", true, false, ""},
 		{"vc1", tkVideoCodec, "VC-1", true, false, ""},
 		{"mpeg-2", tkVideoCodec, "MPEG-2", true, false, ""},
@@ -341,8 +416,9 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	}
 	var (
 		hasUHD, hasBluRay, hasRemux, hasDIY, hasHybrid, hasRepack, hasProper, hasWEB, hasBD bool
-		has10BitToken                                                                        bool
+		has10BitToken                                                                bool
 		hasAudioHint, hasMultiAudioHint                                              bool
+		strictCamVal, ambCamVal                                                      string
 		firstAudioPos                                                                = -1
 		firstPixPos                                                                  = -1
 		firstPixVal                                                                  string
@@ -393,8 +469,19 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 			if !hasASCIIWordBoundary(scope, start, end) {
 				return true
 			}
-			// 排除 MPEG2-TS / MPEG-TS / M2-TS 封装流格式被误判为 TS 枪版
-			if e.raw == "ts" && isMPEGTSContext(scope, start) {
+			// 避免复合词中的子词元重叠抢占（如 HD-DVD 中的 dvd、DVD-Rip 中的 dvd、VIDEO_TS 中的 ts、HD-TS 中的 ts）
+			if e.raw == "dvd" && isSubPartOfCompoundDVD(scope, start, end) {
+				return true
+			}
+			if (e.raw == "cam" || e.raw == "ts" || e.raw == "tc" || e.raw == "scr") && isSubPartOfCompoundCam(scope, start, end) {
+				return true
+			}
+			// 排除 MPEG2-TS / MPEG-TS / M2-TS 封装流、VIDEO_TS 目录与小写视频扩展名 .ts
+			if e.raw == "ts" && (isMPEGTSContext(scope, start) || isVideoTSPrefix(scope, start) || isTSFileExtensionFast(scope, start, end)) {
+				return true
+			}
+			// 排除 [TC] / CHS&TC / 简繁/TC 等繁体字幕标签误判为 Telecine 枪版
+			if e.raw == "tc" && isTraditionalCNSubTCFast(scope, start, end) {
 				return true
 			}
 			switch e.normalized {
@@ -405,6 +492,15 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				hasBluRay = true
 			case "REMUX":
 				hasRemux = true
+			case "HDCAM", "HDTS", "HDTC", "CAMRip", "TSRip", "TCRip", "Telesync", "Telecine", "DVDSCR", "BDScr", "WEBScr", "PreDVD", "PDVD":
+				if strictCamVal == "" {
+					strictCamVal = e.normalized
+				}
+			case "CAM", "TS", "TC", "SCR", "Screener", "Workprint":
+				// 模糊片名/枪版词不抢占高画质来源，且标题靠前非全大写的词元（如 Body.Cam.2020）不作为枪版来源
+				if ambCamVal == "" && !looksLikeTitleWordCamFast(scope, start, end) {
+					ambCamVal = e.normalized
+				}
 			default:
 				if ev.ResourceType == "" {
 					ev.ResourceType = e.normalized
@@ -587,6 +683,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 
 	// 2. 组合规范 ResourceType
 	switch {
+	case strictCamVal != "":
+		ev.ResourceType = strictCamVal
 	case hasRemux:
 		if hasUHD && hasBluRay {
 			ev.ResourceType = "UHD BluRay REMUX"
@@ -597,7 +695,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		} else {
 			ev.ResourceType = "REMUX"
 		}
-	case hasBluRay:
+	case ev.ResourceType == "" && hasBluRay:
 		if hasDIY && hasUHD {
 			ev.ResourceType = "UHD BluRay DIY"
 		} else if hasDIY {
@@ -609,12 +707,18 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		}
 	case ev.ResourceType == "" && hasWEB:
 		if ev.VideoEncode != "" || hasAudioHint {
-			ev.ResourceType = "WEB-DL"
+			if isX264OrX265Encode(ev.VideoEncode) {
+				ev.ResourceType = "WebRip"
+			} else {
+				ev.ResourceType = "WEB-DL"
+			}
 		}
 	case ev.ResourceType == "" && hasBD:
 		if ev.ResourcePix != "" || ev.VideoEncode != "" || hasAudioHint {
 			ev.ResourceType = "BD"
 		}
+	case ev.ResourceType == "" && ambCamVal != "":
+		ev.ResourceType = ambCamVal
 	}
 
 	// 3. 组合 VideoEncode（与 bt_pt_10k 对齐：任意已识别编码 + 紧贴 `10bit` token -> `<codec> 10bit`，保留 ev.VideoBit 独立语义）
@@ -702,11 +806,167 @@ func isFollowedByRemastered(scope string, end int) bool {
 	for p < len(scope) && (scope[p] == ' ' || scope[p] == '.' || scope[p] == '_' || scope[p] == '-') {
 		p++
 	}
-	if p+6 <= len(scope) && containsFoldASCII(scope[p:min(p+12, len(scope))], "remast") {
+	if p >= len(scope) {
+		return false
+	}
+	win := scope[p:min(p+12, len(scope))]
+	if containsFoldASCII(win, "remast") || containsFoldASCII(win, "restor") {
 		return true
 	}
-	if p+6 <= len(scope) && containsFoldASCII(scope[p:min(p+12, len(scope))], "restor") {
+	return strings.HasPrefix(win, "修复") || strings.HasPrefix(win, "修復") ||
+		strings.HasPrefix(win, "重制") || strings.HasPrefix(win, "重製")
+}
+
+func isX264OrX265Encode(vc string) bool {
+	return strings.HasPrefix(vc, "x264") || strings.HasPrefix(vc, "x265")
+}
+
+func isSubPartOfCompoundDVD(scope string, start, end int) bool {
+	if start >= 3 && (scope[start-1] == '-' || scope[start-1] == '_') &&
+		asciiLowerByte(scope[start-3]) == 'h' && asciiLowerByte(scope[start-2]) == 'd' {
 		return true
+	}
+	if end+4 <= len(scope) && (scope[end] == '-' || scope[end] == '_') {
+		suf := scope[end+1 : end+4]
+		if (asciiEqualFold3(suf, 'r', 'i', 'p') || asciiEqualFold3(suf, 's', 'c', 'r')) &&
+			(end+4 == len(scope) || !isASCIIAlphaNum(scope[end+4])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSubPartOfCompoundCam(scope string, start, end int) bool {
+	if start >= 3 && (scope[start-1] == '-' || scope[start-1] == '_') {
+		p2 := scope[start-3 : start-1]
+		if asciiLowerByte(p2[0]) == 'h' && asciiLowerByte(p2[1]) == 'd' {
+			return true
+		}
+		if asciiLowerByte(p2[0]) == 'b' && asciiLowerByte(p2[1]) == 'd' {
+			return true
+		}
+	}
+	if start >= 4 && (scope[start-1] == '-' || scope[start-1] == '_') {
+		p3 := scope[start-4 : start-1]
+		if asciiEqualFold3(p3, 'w', 'e', 'b') || asciiEqualFold3(p3, 'd', 'v', 'd') {
+			return true
+		}
+	}
+	if end+4 <= len(scope) && (scope[end] == '-' || scope[end] == '_') {
+		suf := scope[end+1 : end+4]
+		if asciiEqualFold3(suf, 'r', 'i', 'p') && (end+4 == len(scope) || !isASCIIAlphaNum(scope[end+4])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVideoTSPrefix(scope string, start int) bool {
+	if start >= 6 && (scope[start-1] == '_' || scope[start-1] == '-' || scope[start-1] == '.') {
+		w := scope[start-6 : start-1]
+		if asciiLowerByte(w[0]) == 'v' && asciiLowerByte(w[1]) == 'i' && asciiLowerByte(w[2]) == 'd' &&
+			asciiLowerByte(w[3]) == 'e' && asciiLowerByte(w[4]) == 'o' &&
+			(start-6 == 0 || !isASCIIAlphaNum(scope[start-7])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTSFileExtensionFast(scope string, start, end int) bool {
+	if start == 0 || scope[start-1] != '.' || scope[start:end] != "ts" {
+		return false
+	}
+	if end < len(scope) && scope[end] != ' ' && scope[end] != '\t' && scope[end] != ']' && scope[end] != ')' && scope[end] != '|' {
+		return false
+	}
+	// 排除紧跟在 4 位年份后的 `.ts`（如 2024.ts）
+	if start >= 5 && scope[start-2] >= '0' && scope[start-2] <= '9' &&
+		scope[start-3] >= '0' && scope[start-3] <= '9' &&
+		scope[start-4] >= '0' && scope[start-4] <= '9' &&
+		scope[start-5] >= '0' && scope[start-5] <= '9' &&
+		(start == 5 || !isASCIIAlphaNum(scope[start-6])) {
+		return false
+	}
+	return true
+}
+
+func isTraditionalCNSubTCFast(scope string, start, end int) bool {
+	if isSubPartOfCompoundCam(scope, start, end) {
+		return false
+	}
+	// 检查括号上下文 [TC] / 【TC】 / (TC) / （TC）
+	if start > 0 && end < len(scope) {
+		if (scope[start-1] == '[' && scope[end] == ']') || (scope[start-1] == '(' && scope[end] == ')') {
+			return true
+		}
+	}
+	// 检查是否位于方括号或圆括号内部且未夹带枪版词
+	openPos := -1
+	for i := start - 1; i >= 0; i-- {
+		c := scope[i]
+		if c == ']' || c == ')' {
+			break
+		}
+		if c == '[' || c == '(' {
+			openPos = i
+			break
+		}
+	}
+	if openPos >= 0 {
+		for i := end; i < len(scope); i++ {
+			if scope[i] == '[' || scope[i] == '(' {
+				break
+			}
+			if scope[i] == ']' || scope[i] == ')' {
+				return true
+			}
+		}
+	}
+	// 检查常见字幕邻接（CHS&TC, SC/TC, 简繁/TC, TC/SC, TC字幕）
+	if start > 0 && (scope[start-1] == '&' || scope[start-1] == '/' || scope[start-1] == '+' || scope[start-1] == '-' || scope[start-1] == '_' || scope[start-1] == ' ') {
+		if start >= 4 && containsFoldASCII(scope[max(0, start-5):start-1], "chs") {
+			return true
+		}
+		if start >= 3 && (containsFoldASCII(scope[max(0, start-4):start-1], "cht") || containsFoldASCII(scope[max(0, start-4):start-1], "sc") || containsFoldASCII(scope[max(0, start-4):start-1], "jp")) {
+			return true
+		}
+		if start >= 3 && scope[start-1] != ' ' && scope[start-2] >= 0x80 {
+			return true
+		}
+	}
+	if end < len(scope) && (scope[end] == '&' || scope[end] == '/' || scope[end] == '+' || scope[end] == '-' || scope[end] == '_') {
+		if containsFoldASCII(scope[end+1:min(len(scope), end+5)], "sc") || containsFoldASCII(scope[end+1:min(len(scope), end+5)], "chs") ||
+			containsFoldASCII(scope[end+1:min(len(scope), end+5)], "cht") || containsFoldASCII(scope[end+1:min(len(scope), end+5)], "jp") {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeTitleWordCamFast(scope string, start, end int) bool {
+	// 首字母大写非全大写的单词（如 Body.Cam.2020）且前方存在片名单词、后方紧跟年份时属片名而非来源词
+	tok := scope[start:end]
+	if isAllASCIIUpper(tok) {
+		return false
+	}
+	if start > 0 {
+		// 跳过分隔符后紧跟 4 位年份（19xx/20xx）
+		p := start
+		for p < len(scope) && (scope[p] == '.' || scope[p] == ' ' || scope[p] == '_' || scope[p] == '-') {
+			p++
+		}
+		_ = p
+		q := end
+		for q < len(scope) && (scope[q] == '.' || scope[q] == ' ' || scope[q] == '_' || scope[q] == '-' || scope[q] == '(') {
+			q++
+		}
+		if q+4 <= len(scope) && isValidArchiveYear4(scope[q:q+4]) && (q+4 == len(scope) || !isASCIIAlphaNum(scope[q+4])) {
+			return true
+		}
+		if q+2 <= len(scope) && (scope[q] == 's' || scope[q] == 'S') && scope[q+1] >= '0' && scope[q+1] <= '9' {
+			return true
+		}
 	}
 	return false
 }
