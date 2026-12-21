@@ -33,6 +33,18 @@ type MFARequiredError struct {
 
 func (e *MFARequiredError) Error() string { return "需要二次验证" }
 
+// AccessDeniedError 表示账号密码认证已通过，但被插件准入规则（如 auth.intercept 黑白名单）明确拒绝。
+type AccessDeniedError struct {
+	Reason string
+}
+
+func (e *AccessDeniedError) Error() string {
+	if strings.TrimSpace(e.Reason) != "" {
+		return strings.TrimSpace(e.Reason)
+	}
+	return "登录被准入策略拒绝"
+}
+
 // Service 编排认证、会话校验、密码吊销、MFA、防爆破与超管免锁死保护。
 type Service struct {
 	cfg      *config.BootstrapConfig
@@ -40,6 +52,7 @@ type Service struct {
 	logMgr   *logging.Manager
 	hooks    domain.PluginHookInvoker
 	siteAuth domain.SiteAuthProvider
+	msAuth   domain.MediaServerAuthenticator
 
 	RateLimiter       *RateLimiter
 	OTPChallenges     *OTPChallengeStore
@@ -90,6 +103,16 @@ func (s *Service) SetPluginHooks(hooks domain.PluginHookInvoker) {
 // SetSiteAuthProvider 允许主入口在索引器就绪后注入站点认证等级提供方。
 func (s *Service) SetSiteAuthProvider(p domain.SiteAuthProvider) {
 	s.siteAuth = p
+}
+
+// SetMediaServerAuth 允许主入口在媒体服务器管理器就绪后注入 Emby/Jellyfin 辅助认证提供方。
+func (s *Service) SetMediaServerAuth(a domain.MediaServerAuthenticator) {
+	s.msAuth = a
+}
+
+// HasMediaServerAuth 返回是否已装配媒体服务器辅助认证。
+func (s *Service) HasMediaServerAuth() bool {
+	return s.msAuth != nil
 }
 
 // CurrentAuthLevel 返回当前站点认证等级（未挂载站点提供方时默认返回 1）。
@@ -149,34 +172,150 @@ func (s *Service) EnsureDefaultAdmin(ctx context.Context) error {
 	return nil
 }
 
-// Authenticate 执行用户名/密码/MFA 全流程认证，并在非超管场景下触发外挂 auth.intercept Hook。
-// 架构铁律第 10 条：is_superuser == true 自动绕过 auth.intercept，防止超管被外挂插件锁死。
+// Authenticate 执行用户名/密码/MFA 全流程认证：
+// 1. 优先校验本地数据库用户；若本地已禁用，直接拒绝（不允许辅助认证绕过禁用态）；
+// 2. 规范超管严禁回退媒体服务器辅助认证（防止同名普通外部账号接管超管）；
+// 3. 本地无该用户或本地非超管活跃用户密码未命中时，自动尝试已启用的 Emby/Jellyfin 辅助认证，
+//    认证通过后携带 channel/service 触发 auth.intercept Hook，放行后复用或自动创建本地普通用户；
+// 4. 架构铁律第 10 条：is_superuser == true 的规范本地超管自动绕过 auth.intercept，防止超管被插件锁死。
 func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode, clientIP string) (*db.User, error) {
-	user, err := s.db.GetUserByName(ctx, strings.TrimSpace(username))
-	if err != nil {
-		return nil, err
-	}
-	if user == nil || !user.IsActive {
-		// 对不存在或已禁用用户执行固定成本 dummy bcrypt，消除登录响应时间枚举风险
+	uname := strings.TrimSpace(username)
+	if uname == "" {
 		VerifyDummyPassword(password)
 		return nil, errors.New("用户名或密码错误")
 	}
-	if !VerifyPassword(password, user.HashedPassword) {
+
+	user, err := s.db.GetUserByName(ctx, uname)
+	if err != nil {
+		return nil, err
+	}
+
+	// 本地已明确禁用的账号一律直接拒绝，防止外部媒体服务器绕过本地封禁态
+	if user != nil && !user.IsActive {
+		VerifyDummyPassword(password)
 		return nil, errors.New("用户名或密码错误")
 	}
 
-	// 外挂插件 auth.intercept 拦截（仅规范本地超管免锁死豁免）
+	var hookExtra map[string]any
+	localVerified := user != nil && VerifyPassword(password, user.HashedPassword)
+	if localVerified {
+		hookExtra = map[string]any{"channel": "local"}
+	} else {
+		// 规范超管或任何本地超级管理员账号严禁通过外部媒体服务器辅助认证回退登录
+		canonicalSuper := strings.TrimSpace(s.cfg.Superuser)
+		isSuperCandidate := (user != nil && (user.IsSuperuser || s.IsCanonicalAdmin(user))) ||
+			(canonicalSuper != "" && strings.EqualFold(uname, canonicalSuper))
+		if isSuperCandidate || s.msAuth == nil || password == "" {
+			if user == nil {
+				VerifyDummyPassword(password)
+			}
+			return nil, errors.New("用户名或密码错误")
+		}
+
+		msRes, msErr := s.msAuth.AuthenticateUser(ctx, uname, password)
+		if msErr != nil || msRes == nil {
+			if user == nil {
+				VerifyDummyPassword(password)
+			}
+			return nil, errors.New("用户名或密码错误")
+		}
+
+		canonicalName := strings.TrimSpace(msRes.CanonicalName)
+		if canonicalName == "" {
+			canonicalName = uname
+		}
+		// 二次防提权校验：媒体服返回的规范用户名同样严禁命中本地超管
+		if canonicalSuper != "" && strings.EqualFold(canonicalName, canonicalSuper) {
+			return nil, errors.New("用户名或密码错误")
+		}
+
+		// 若输入与媒体服规范名存在大小写差异，以规范名重查本地记录避免重复建号
+		if user == nil || !strings.EqualFold(user.Name, canonicalName) {
+			found, lookupErr := s.db.GetUserByName(ctx, canonicalName)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if found != nil {
+				user = found
+			}
+		}
+		if user != nil {
+			if user.IsSuperuser || s.IsCanonicalAdmin(user) || !user.IsActive {
+				return nil, errors.New("用户名或密码错误")
+			}
+		}
+
+		hookExtra = map[string]any{
+			"channel":              msRes.Channel,
+			"service":              msRes.ServerName,
+			"media_server_type":    msRes.ServerType,
+			"media_server_user_id": msRes.UserID,
+		}
+
+		// 先执行插件 auth.intercept（如 EmbyUserManager 黑白名单 / 服务器准入 / Emby 管理员限制），
+		// 被拒时直接返回明确原因且绝不自动落库建号。
+		if s.hooks != nil {
+			dec := s.hooks.InvokeAuthIntercept(ctx, canonicalName, false, clientIP, hookExtra)
+			if !dec.Allow && !dec.TimedOut {
+				reason := strings.TrimSpace(dec.Reason)
+				if reason == "" {
+					reason = "登录被插件拦截"
+				}
+				return nil, &AccessDeniedError{Reason: reason}
+			}
+		}
+
+		// 本地尚无记录时自动同步创建一个活跃普通用户（随机高强度占位哈希，不持久化外部明文密码）
+		if user == nil {
+			buf := make([]byte, 24)
+			_, _ = rand.Read(buf)
+			placeholderHash, hashErr := HashPassword(base64.RawURLEncoding.EncodeToString(buf))
+			if hashErr != nil {
+				return nil, hashErr
+			}
+			created, createErr := s.db.CreateUser(ctx, &db.User{
+				Name:           canonicalName,
+				HashedPassword: placeholderHash,
+				IsActive:       true,
+				IsSuperuser:    false,
+				Settings: map[string]any{
+					"auth_source":          strings.ToLower(msRes.Channel),
+					"media_server":         msRes.ServerName,
+					"media_server_user_id": msRes.UserID,
+				},
+			})
+			if createErr != nil {
+				// 并发首次登录冲突兜底：重查已存在记录并再次核验非超管且活跃
+				existing, reloadErr := s.db.GetUserByName(ctx, canonicalName)
+				if reloadErr != nil || existing == nil || existing.IsSuperuser || s.IsCanonicalAdmin(existing) || !existing.IsActive {
+					return nil, errors.New("同步创建本地用户失败")
+				}
+				user = existing
+			} else {
+				user = created
+			}
+		}
+
+		// 辅助认证路径已完成 auth.intercept，直接进入 MFA 校验
+		return s.verifyMFAIfRequired(ctx, user, mfaCode)
+	}
+
+	// 本地密码认证路径：外挂插件 auth.intercept 拦截（仅规范本地超管免锁死豁免）
 	if !s.IsCanonicalAdmin(user) && s.hooks != nil {
-		dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, false, clientIP, nil)
+		dec := s.hooks.InvokeAuthIntercept(ctx, user.Name, false, clientIP, hookExtra)
 		if !dec.Allow && !dec.TimedOut {
 			reason := strings.TrimSpace(dec.Reason)
 			if reason == "" {
 				reason = "登录被插件拦截"
 			}
-			return nil, errors.New(reason)
+			return nil, &AccessDeniedError{Reason: reason}
 		}
 	}
 
+	return s.verifyMFAIfRequired(ctx, user, mfaCode)
+}
+
+func (s *Service) verifyMFAIfRequired(ctx context.Context, user *db.User, mfaCode string) (*db.User, error) {
 	// 只有密码校验通过后才返回 MFA 需求，防止枚举账号安全配置
 	if user.IsOTP {
 		methods := []string{"otp"}

@@ -340,6 +340,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	msMgr := mediaserver.NewManager(mediaserver.DefaultRefreshDebounce, bus)
 	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
 	loadMediaServersFromDB(ctx, database, msMgr, sysLog)
+	authSvc.SetMediaServerAuth(msMgr)
 
 	// 10. 初始化 L2 115 客户端、目录树同步、STRM 套件与 Emby 删片二次确认处理器
 	oauthServerURL := strings.TrimSpace(os.Getenv("U115_AUTH_SERVER"))

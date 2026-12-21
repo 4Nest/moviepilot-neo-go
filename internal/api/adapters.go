@@ -885,7 +885,7 @@ func (a *pluginEmbyUserAdapter) resolveEmbyServer(ctx context.Context, server st
 func (a *pluginEmbyUserAdapter) doEmbyAdminJSON(ctx context.Context, cfg mediaserver.ServerConfig, method, apiPath string, payload any, out any) error {
 	base := strings.TrimRight(strings.TrimSpace(cfg.Host), "/")
 	prefix := "/emby"
-	if strings.EqualFold(cfg.Type, "jellyfin") {
+	if strings.EqualFold(cfg.Type, "jellyfin") || strings.HasSuffix(strings.ToLower(base), "/emby") {
 		prefix = ""
 	}
 	endpoint := base + prefix + apiPath
@@ -916,12 +916,43 @@ func (a *pluginEmbyUserAdapter) doEmbyAdminJSON(ctx context.Context, cfg mediase
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		detail := extractEmbyAdminErrorDetail(rawErr)
+		if detail != "" {
+			return fmt.Errorf("Emby/Jellyfin 管理接口返回 HTTP %d：%s", resp.StatusCode, detail)
+		}
 		return fmt.Errorf("Emby/Jellyfin 管理接口返回 HTTP %d", resp.StatusCode)
 	}
 	if out != nil {
 		return json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(out)
 	}
 	return nil
+}
+
+func extractEmbyAdminErrorDetail(raw []byte) string {
+	txt := strings.TrimSpace(string(raw))
+	if txt == "" {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		for _, k := range []string{"Message", "message", "Error", "error", "detail"} {
+			if s, ok := payload[k].(string); ok && strings.TrimSpace(s) != "" {
+				txt = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	low := strings.ToLower(txt)
+	if strings.Contains(low, "already exists") {
+		return "该用户名在 Emby/Jellyfin 中已存在"
+	}
+	txt = strings.ReplaceAll(txt, "\r", " ")
+	txt = strings.ReplaceAll(txt, "\n", " ")
+	if len(txt) > 160 {
+		txt = txt[:160] + "..."
+	}
+	return txt
 }
 
 func (a *pluginEmbyUserAdapter) CreateEmbyUser(ctx context.Context, req pluginsdk.CreateEmbyUserRequest) (*pluginsdk.CreateEmbyUserResponse, error) {
@@ -945,14 +976,27 @@ func (a *pluginEmbyUserAdapter) CreateEmbyUser(ctx context.Context, req pluginsd
 		return &pluginsdk.CreateEmbyUserResponse{Success: false, Message: err.Error()}, nil
 	}
 	if created.ID != "" && req.Password != "" {
-		_ = a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Password", map[string]any{
+		if err := a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Password", map[string]any{
 			"Id":            created.ID,
+			"CurrentPw":     "",
 			"NewPw":         req.Password,
 			"ResetPassword": false,
-		}, nil)
+		}, nil); err != nil {
+			return &pluginsdk.CreateEmbyUserResponse{
+				Success: false,
+				Server:  svName,
+				Message: fmt.Sprintf("用户 %s 已在 %s 创建，但设置初始密码失败：%v", strings.TrimSpace(req.Name), svName, err),
+			}, nil
+		}
 	}
 	if created.ID != "" && len(req.PolicyUpdates) > 0 {
-		_ = a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Policy", req.PolicyUpdates, nil)
+		if err := a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Policy", req.PolicyUpdates, nil); err != nil {
+			return &pluginsdk.CreateEmbyUserResponse{
+				Success: false,
+				Server:  svName,
+				Message: fmt.Sprintf("用户 %s 已在 %s 创建，但应用权限策略失败：%v", strings.TrimSpace(req.Name), svName, err),
+			}, nil
+		}
 	}
 	if created.Name == "" {
 		created.Name = strings.TrimSpace(req.Name)
