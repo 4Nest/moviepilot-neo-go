@@ -847,6 +847,7 @@ export function StorageModal({
   open,
   initial,
   isNew,
+  storageScope = 'all',
   existingNames = [],
   saving,
   onOpenChange,
@@ -856,6 +857,8 @@ export function StorageModal({
   open: boolean
   initial: StorageConf | null
   isNew: boolean
+  /** 控制可选存储类型：local 仅本地/NAS，cloud 仅网盘类，all 为全部 */
+  storageScope?: 'all' | 'local' | 'cloud'
   existingNames?: string[]
   saving?: boolean
   onOpenChange: (open: boolean) => void
@@ -1024,12 +1027,34 @@ export function StorageModal({
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN')
   })()
 
+  const allStorageOptions = [
+    { value: 'local', label: '本地存储' },
+    { value: 'u115', label: '115 网盘' },
+    { value: 'u139', label: '中国移动云盘' },
+    { value: 'alipan', label: '阿里云盘' },
+    { value: 'openlist', label: 'OpenList' },
+    { value: 'alist', label: 'Alist / WebDAV' },
+    { value: 'rclone', label: 'Rclone' },
+    { value: 'smb', label: 'SMB / NAS' },
+  ]
+  const storageTypeOptions = allStorageOptions.filter(opt => {
+    if (storageScope === 'local') return opt.value === 'local' || opt.value === 'smb' || opt.value === typeKey
+    if (storageScope === 'cloud') return (opt.value !== 'local' && opt.value !== 'smb') || opt.value === typeKey
+    return true
+  })
+
   return (
     <>
     <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
-          <DialogTitle>{isNew ? '添加存储实例' : `编辑存储 · ${initial?.name}`}</DialogTitle>
+          <DialogTitle>
+            {isNew
+              ? storageScope === 'cloud'
+                ? '添加网盘存储'
+                : '添加存储实例'
+              : `编辑存储 · ${initial?.name}`}
+          </DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1048,16 +1073,7 @@ export function StorageModal({
                     return { ...prev, type: v, name: nextName }
                   })
                 }
-                options={[
-                  { value: 'local', label: '本地存储' },
-                  { value: 'u115', label: '115 网盘' },
-                  { value: 'u139', label: '中国移动云盘' },
-                  { value: 'alipan', label: '阿里云盘' },
-                  { value: 'openlist', label: 'OpenList' },
-                  { value: 'alist', label: 'Alist / WebDAV' },
-                  { value: 'rclone', label: 'Rclone' },
-                  { value: 'smb', label: 'SMB / NAS' },
-                ]}
+                options={storageTypeOptions}
               />
             </div>
             <div>
@@ -1066,7 +1082,7 @@ export function StorageModal({
                 id="storage-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
-                placeholder="如：115 影音主盘"
+                placeholder={storageScope === 'local' ? '如：NAS 影音库' : '如：115 影音主盘'}
               />
             </div>
 

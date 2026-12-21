@@ -572,6 +572,7 @@ export function attachCommunityIframeBridge(
   iframe: HTMLIFrameElement,
   ctx: PluginMountContext,
   options: {
+    onReady?: () => void
     onResize?: (height: number) => void
   } = {},
 ): () => void {
@@ -621,6 +622,7 @@ export function attachCommunityIframeBridge(
 
     if (msg.type === 'ready') {
       pushTheme(ctx.getTheme())
+      options.onReady?.()
       return
     }
 

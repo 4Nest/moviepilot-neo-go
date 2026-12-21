@@ -631,9 +631,11 @@ function IconTooltip({
 function NavbarInlineSearch({
   onNavigate,
   onRunTool,
+  cloudSuiteEnabled = true,
 }: {
   onNavigate?: () => void
   onRunTool: (tool: ShortcutTool) => void
+  cloudSuiteEnabled?: boolean
 }) {
   const navigate = useNavigate()
   const wrapperRef = useRef<HTMLDivElement | null>(null)
@@ -723,11 +725,12 @@ function NavbarInlineSearch({
     if (!trimmedQuery) return []
     const lower = trimmedQuery.toLowerCase()
     return QUICK_JUMP_PAGES.filter(item => {
+      if (!cloudSuiteEnabled && item.to === '/cloud') return false
       if (item.label.toLowerCase().includes(lower) || item.to.toLowerCase().includes(lower)) return true
       const aliases = NAV_ITEM_KEYWORDS[item.to] || []
       return aliases.some(alias => alias.toLowerCase().includes(lower))
     }).slice(0, 6)
-  }, [trimmedQuery])
+  }, [trimmedQuery, cloudSuiteEnabled])
 
   const matchedTools = useMemo(() => matchShortcutTools(trimmedQuery, 6), [trimmedQuery])
 
@@ -842,7 +845,7 @@ function NavbarInlineSearch({
     { to: '/subscribe/tv', label: '剧集订阅', icon: Tv },
     { to: '/downloads', label: '下载管理', icon: Download },
     { to: '/history', label: '整理历史', icon: Clapperboard },
-    { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
+    ...(cloudSuiteEnabled ? [{ to: '/cloud', label: '云盘与 STRM', icon: Cloud }] : []),
   ] as const
 
   // 构建有序键盘候选项列表，驱动 ArrowDown / ArrowUp / Enter 与 aria-activedescendant
@@ -2361,7 +2364,13 @@ function SiteAuthQuickModal({
 /**
  * 桌面水平导航条（`navLayout === 'horizontal'` 时展示在 56px 顶栏下方，高 48px）。
  */
-function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string }) {
+function HorizontalNavBar({
+  containerTrackClass,
+  navGroups,
+}: {
+  containerTrackClass: string
+  navGroups: NavGroup[]
+}) {
   const location = useLocation()
   const navigate = useNavigate()
   const [openGroupId, setOpenGroupId] = useState<string | null>(null)
@@ -2385,7 +2394,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
   return (
     <nav aria-label="主导航" className="hidden xl:block bg-[var(--bg-canvas)] border-b border-[var(--border-subtle)]">
       <div className={cn(containerTrackClass, 'h-[48px] flex items-center gap-1')}>
-        {NAV_GROUPS.map(group => {
+        {navGroups.map(group => {
           const groupActive = group.items.some(item => isNavItemActive(item, location.pathname))
           // 单组“开始”直接平铺两项，其余 4 组采用悬停/点击下拉菜单
           if (!group.label) {
@@ -2540,6 +2549,48 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const isSuperuser = user ? Boolean(user.is_superuser) : true
   const userKey = user?.id != null ? `uid:${user.id}` : user?.name ? `user:${user.name}` : 'anon'
   const notificationQueryKey = useMemo(() => ['message', 'notification', userKey] as const, [userKey])
+
+  // 读取「云盘与 STRM」链路总开关（默认开启；关闭后从侧边栏、水平导航、移动端菜单与快捷入口隐藏）
+  const cloudSuiteQ = useQuery({
+    queryKey: ['system', 'setting', 'CloudSuiteEnabled'],
+    queryFn: async () => {
+      const res = await api.get<any>('system/setting/CloudSuiteEnabled').catch(() => null)
+      const val =
+        res && typeof res === 'object' && res.data && typeof res.data === 'object' && 'value' in res.data
+          ? res.data.value
+          : res && typeof res === 'object' && 'value' in res
+            ? res.value
+            : res && typeof res === 'object' && 'data' in res
+              ? res.data
+              : null
+      if (typeof val === 'boolean') return val
+      if (typeof val === 'string') {
+        const s = val.trim().toLowerCase()
+        if (s === 'false' || s === '0') return false
+        if (s === 'true' || s === '1') return true
+      }
+      return true
+    },
+    enabled: isAuthenticated && isSuperuser,
+    staleTime: 60_000,
+    retry: false,
+  })
+  const cloudSuiteEnabled = cloudSuiteQ.data !== false
+
+  const visibleNavGroups = useMemo(
+    () =>
+      cloudSuiteEnabled
+        ? NAV_GROUPS
+        : NAV_GROUPS.map(g => ({
+            ...g,
+            items: g.items.filter(item => item.to !== '/cloud'),
+          })),
+    [cloudSuiteEnabled],
+  )
+  const visibleMobileTaskItems = useMemo(
+    () => (cloudSuiteEnabled ? MOBILE_MORE_TASK_ITEMS : MOBILE_MORE_TASK_ITEMS.filter(item => item.to !== '/cloud')),
+    [cloudSuiteEnabled],
+  )
 
   useEffect(() => {
     setExtraNotifications([])
@@ -2912,7 +2963,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
 
   const renderSidebarNavItems = (collapsed: boolean, onSelectItem?: () => void, navLabel = '主导航') => (
     <nav aria-label={navLabel} className="flex-1 min-h-0 overflow-y-auto pt-1.5 pb-4">
-      {NAV_GROUPS.map((group, groupIdx) => (
+      {visibleNavGroups.map((group, groupIdx) => (
         <div key={group.id}>
           {group.label &&
             (collapsed ? (
@@ -3167,7 +3218,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               )}
 
               {/* 原生行内凹槽搜索栏（聚焦下拉卡，含 ⌘K 直达工具） */}
-              <NavbarInlineSearch onRunTool={runShortcutTool} />
+              <NavbarInlineSearch onRunTool={runShortcutTool} cloudSuiteEnabled={cloudSuiteEnabled} />
             </div>
 
             {/* 顶栏右侧动作区：桌面端展示工具/日志/隐私/通知/头像；< sm 移动端收敛为清爽的「通知 + 头像」 */}
@@ -3391,7 +3442,9 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           </div>
 
           {/* 水平导航模式第二行：48px 横向分组菜单条 */}
-          {isHorizontalDesktop && <HorizontalNavBar containerTrackClass={containerTrackClass} />}
+          {isHorizontalDesktop && (
+            <HorizontalNavBar containerTrackClass={containerTrackClass} navGroups={visibleNavGroups} />
+          )}
 
           {/* 第二行动态 HeaderTab Portal 挂载槽：无内容时完全隐藏，移动端与平板窄宽支持优雅折行不裁切 */}
           <div
@@ -3540,7 +3593,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           <div>
             <div className="mp-text-ui font-medium text-[var(--fg-muted)] mb-2">下载与整理</div>
             <div className="grid grid-cols-2 gap-2">
-              {MOBILE_MORE_TASK_ITEMS.map(item => {
+              {visibleMobileTaskItems.map(item => {
                 const Icon = item.icon
                 const active = isNavItemActive(item, location.pathname)
                 const badgeCount =

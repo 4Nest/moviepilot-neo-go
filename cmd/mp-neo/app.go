@@ -431,9 +431,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	redirectHandler := strm.NewRedirectHandler(cloudLinkRouter, database, playHealth, boot.ResourceSecretKey)
 	redirectHandler.SetLogger(cloud115Log)
 
+	cloudSuiteEnabled := api.IsCloudSuiteEnabled(ctx, database)
 	syncDelCfg := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
 	webhookProc := &mediaserver.WebhookProcessor{
-		DeleteConfirmEnabled: syncDelCfg.Enabled,
+		DeleteConfirmEnabled: cloudSuiteEnabled && syncDelCfg.Enabled,
 		ExecTimeout:          10 * time.Minute,
 		StatusUpdateTimeout:  10 * time.Second,
 		AsyncAutoDelete:      true,
@@ -950,6 +951,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "NeoWarpConfig":
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
+		case api.CloudSuiteEnabledKey:
+			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
+			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL":
 			applySiteNetworkConfig(c, database, cfgMgr, siteSentinel, sched)
 		}
@@ -1838,6 +1842,13 @@ func registerBuiltinSchedulerJobs(
 			}, report)
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if !api.IsCloudSuiteEnabled(ctx, database) {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "云盘与 STRM 链路总开关已关闭，已跳过本次云盘巡检",
+				})
+				return nil
+			}
 			manual := scheduler.IsManualTrigger(ctx)
 			has115Creds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
 			has139Creds, hasU139Storage := check139AuditAvailability(ctx, database, cloud139Client)
@@ -4215,7 +4226,7 @@ func bindConfigHotReload(
 						loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
 					}
 				}
-			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled":
+			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled", api.CloudSuiteEnabledKey:
 				if database != nil && webhookProc != nil {
 					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 				}
@@ -4483,6 +4494,9 @@ func parseStringListAny(raw any) []string {
 }
 
 func autoStartNeoWarpIfConfigured(ctx context.Context, database *db.DB, ctrl *neoWarpController, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
+	if !api.IsCloudSuiteEnabled(ctx, database) {
+		return
+	}
 	cfg := loadNeoWarpConfigFromDB(ctx, database)
 	if !cfg.Enabled || strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
 		return
@@ -4507,13 +4521,13 @@ func loadNeoWarpConfigFromDB(ctx context.Context, database *db.DB) mediaproxy.Co
 	return cfg
 }
 
-// syncNeoWarpFromConfig 根据最新持久化的 NeoWarpConfig 原子热启停 Neo-Warp 302 反代。
+// syncNeoWarpFromConfig 根据最新持久化的 CloudSuiteEnabled + NeoWarpConfig 原子热启停 Neo-Warp 302 反代。
 func syncNeoWarpFromConfig(ctx context.Context, database *db.DB, ctrl *neoWarpController, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
 	if ctrl == nil {
 		return
 	}
 	cfg := loadNeoWarpConfigFromDB(ctx, database)
-	if !cfg.Enabled {
+	if !api.IsCloudSuiteEnabled(ctx, database) || !cfg.Enabled {
 		if err := ctrl.Stop(ctx); err != nil && sysLog != nil {
 			sysLog.WarnContext(ctx, "热停止 Neo-Warp 302 反代失败", "error", err.Error())
 		}
@@ -6486,6 +6500,9 @@ func syncStrmPathGuardsAndDeletePolicy(
 	}
 	if webhookProc != nil && database != nil {
 		pol := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy()
+		if !api.IsCloudSuiteEnabled(ctx, database) {
+			pol.Enabled = false
+		}
 		pol.AllowedStrmRoots = allowedRoots
 		webhookProc.SetSyncDeletePolicy(pol)
 	}

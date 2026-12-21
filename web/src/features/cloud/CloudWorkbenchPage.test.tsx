@@ -354,7 +354,8 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(strmAccordion.getAttribute('aria-expanded')).toBe('false')
     expect(uploadAccordion.getAttribute('aria-expanded')).toBe('false')
     expect(screen.getByLabelText('直链请求速率上限')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /管理 115 \/ 移动云盘账号授权/ })).toBeTruthy()
+    expect(screen.getByText('网盘存储实例')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '添加网盘' })).toBeTruthy()
 
     // 展开「STRM 生成与路径模板」与「云端上传与秒传策略」分区
     fireEvent.click(strmAccordion)
@@ -1658,5 +1659,93 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     expect(await screen.findByText(/已登录 \(支付宝小程序\)/)).toBeInTheDocument()
     const selectTrigger = await screen.findByRole('combobox', { name: '115 Cookie 终端类型' })
     expect(selectTrigger.textContent).toContain('支付宝小程序')
+  })
+
+  it('支持在云盘与 STRM 页统一管理网盘存储实例（保留本地存储）及一键启停整套链路总开关', async () => {
+    let suiteEnabled = true
+    let storagesState: any[] = [
+      { id: 'local-1', name: '本地媒体盘', type: 'local', config: { path: '/media' } },
+      { id: 'u115-1', name: '115主盘', type: 'u115', config: { cookie: 'UID=1' } },
+    ]
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: suiteEnabled } }
+      }
+      if (endpoint === 'system/setting/Storages') {
+        return { data: { value: storagesState } }
+      }
+      if (endpoint === 'mediaproxy/metrics') {
+        return { enabled: false, listen_port: 8097, requests_today: 0 }
+      }
+      if (endpoint === 'cloud/guard') {
+        return { data: { state: 'healthy', has_openapi: true, has_cookie: true, p0_queue: 0, p1_queue: 0, p2_queue: 0 } }
+      }
+      if (endpoint === 'cloud/139/status') {
+        return { configured: false }
+      }
+      if (endpoint === 'cloud/offline/tasks' || endpoint === 'cloud/emby-delete-confirm') {
+        return { items: [] }
+      }
+      if (endpoint === 'system/setting/U115StrmConfig') {
+        return { data: { value: { channel_priority: 'cookie_first', api_qps: 2, downurl_qps: 1 } } }
+      }
+      if (endpoint === 'cloud115/upload-policy') {
+        return { data: { non_rapid_strategy: 'direct', check_instant_upload: true, max_upload_tasks: 2 } }
+      }
+      if (endpoint === 'cloud/strm/overview') {
+        return { data: { config: { strm_output_dir: '/media/strm' }, mappings: [], custom_mappings: [], total_strm: 0 } }
+      }
+      return { data: {} }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string, body: any) => {
+      if (endpoint === 'system/setting/CloudSuiteEnabled') {
+        suiteEnabled = Boolean(body)
+        return { success: true }
+      }
+      if (endpoint === 'system/setting/Storages') {
+        storagesState = Array.isArray(body) ? body : storagesState
+        return { success: true }
+      }
+      return { success: true }
+    }) as any)
+
+    renderCloud('/cloud?tab=settings')
+
+    // 1. 参数设置顶部展示网盘存储实例（115主盘），不混入本地存储
+    expect(await screen.findByText('网盘存储实例')).toBeTruthy()
+    expect(await screen.findByText('115主盘')).toBeTruthy()
+    expect(screen.queryByText('本地媒体盘')).toBeNull()
+
+    // 2. 点击「添加网盘」原地打开网盘作用域弹窗，保存时无损保留本地存储
+    fireEvent.click(screen.getByRole('button', { name: '添加网盘' }))
+    expect(await screen.findByText('添加网盘存储')).toBeTruthy()
+    const nameInput = screen.getByLabelText('显示名称') as HTMLInputElement
+    fireEvent.change(nameInput, { target: { value: '115 备盘' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存存储/ }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/Storages',
+        expect.arrayContaining([
+          expect.objectContaining({ name: '本地媒体盘', type: 'local' }),
+          expect.objectContaining({ name: '115主盘', type: 'u115' }),
+          expect.objectContaining({ name: '115 备盘', type: 'u115' }),
+        ]),
+      )
+    })
+
+    // 3. 总开关位于「设置 → 系统」，云盘页顶栏不重复放置总开关；当已关闭时展示关闭态卡并支持一键恢复
+    expect(screen.queryByRole('switch', { name: '启用云盘与 STRM 链路' })).toBeNull()
+    cleanup()
+    suiteEnabled = false
+    renderCloud('/cloud')
+    expect(await screen.findByText('云盘与 STRM 链路已关闭')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /前往系统设置/ })).toBeTruthy()
+
+    // 4. 一键重新启用恢复工作台
+    fireEvent.click(screen.getByRole('button', { name: /启用云盘与 STRM/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/CloudSuiteEnabled', true)
+    })
   })
 })

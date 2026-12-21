@@ -3,6 +3,7 @@ import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
+import { api } from '@/lib/api/client'
 import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
 import {
@@ -549,14 +550,51 @@ function CommunityIframeMount({
     return `${iframeSrc}${iframeSrc.includes('?') ? '&' : '?'}reload=${reloadNonce}`
   }, [iframeSrc, reloadNonce])
 
+  const authToken = useAuthStore(s => s.token)
+  // 当存在登录态 Bearer JWT 时，预先经 POST /api/v1/plugin/assets-sign 换取免 Cookie、免 302 的直达签名 URL，
+  // 彻底避免 iOS Safari / WebKit ITP 对无 allow-same-origin 沙箱 iframe 剥离 Cookie 或 PWA SW 处理 302 挂起。
+  const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() =>
+    authToken ? undefined : effectiveSrc,
+  )
+
   useEffect(() => {
+    let cancelled = false
     setIframeLoaded(false)
     setLoadTimedOut(false)
     const timer = window.setTimeout(() => {
       setLoadTimedOut(true)
     }, IFRAME_LOAD_TIMEOUT_MS)
-    return () => window.clearTimeout(timer)
-  }, [effectiveSrc])
+
+    if (!authToken) {
+      setResolvedSrc(effectiveSrc)
+    } else {
+      setResolvedSrc(undefined)
+      void api
+        .post<{ success?: boolean; data?: { url?: string }; url?: string }>('plugin/assets-sign', {
+          plugin_id: pluginId,
+          path: effectiveSrc,
+        })
+        .then(res => {
+          if (cancelled) return
+          const signed = (res?.data?.url || res?.url || '').trim()
+          if (signed.startsWith('/api/v1/plugin/assets-signed/')) {
+            setResolvedSrc(signed)
+            return
+          }
+          setResolvedSrc(effectiveSrc)
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResolvedSrc(effectiveSrc)
+          }
+        })
+    }
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [pluginId, effectiveSrc, authToken])
 
   useEffect(() => {
     const iframe = iframeRef.current
@@ -571,6 +609,10 @@ function CommunityIframeMount({
     })
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
+      onReady: () => {
+        setIframeLoaded(true)
+        setLoadTimedOut(false)
+      },
       onResize: nextHeight => {
         setHeight(nextHeight)
         setIframeLoaded(true)
@@ -646,12 +688,13 @@ function CommunityIframeMount({
           key={reloadNonce}
           ref={iframeRef}
           title={`${pluginId} 社区插件沙箱面板`}
-          src={effectiveSrc}
+          src={resolvedSrc}
           // 安全硬约束：严禁添加 allow-same-origin，确保社区插件无法读取主站 localStorage 中的 JWT
           sandbox="allow-scripts allow-forms"
           referrerPolicy="no-referrer"
           data-plugin-iframe={pluginId}
           onLoad={() => {
+            if (!resolvedSrc) return
             setIframeLoaded(true)
             setLoadTimedOut(false)
           }}

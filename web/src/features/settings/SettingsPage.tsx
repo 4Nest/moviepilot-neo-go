@@ -100,6 +100,7 @@ import {
   createDefaultMediaServer,
   createDefaultNotification,
   createDefaultStorage,
+  isCloudStorageType,
   newSubscribeCategoryRuleId,
   normalizeSubscribeCategoryRule,
   serializeSubscribeCategoryRule,
@@ -990,6 +991,7 @@ export default function SettingsPage() {
         'BestVersionFilterRuleGroups',
         'NotificationTemplates',
         'PlexPartialRefresh',
+        'CloudSuiteEnabled',
       ] as const
 
       type BatchOutcome =
@@ -1044,6 +1046,7 @@ export default function SettingsPage() {
       } else if (batchOutcome.kind === 'ok') {
         resolvedValues = batchOutcome.values
         for (const k of hydrationKeys) {
+          if (k === 'CloudSuiteEnabled') continue
           if (!Object.prototype.hasOwnProperty.call(resolvedValues, k)) {
             failedKeys.push(k)
           }
@@ -1087,6 +1090,7 @@ export default function SettingsPage() {
       const bestVersionFilterRuleGroups = resolvedValues.BestVersionFilterRuleGroups
       const notificationTemplates = resolvedValues.NotificationTemplates
       const plexPartialRefresh = resolvedValues.PlexPartialRefresh
+      const cloudSuiteEnabledRaw = resolvedValues.CloudSuiteEnabled
       return {
         values: {
           downloaders,
@@ -1121,6 +1125,7 @@ export default function SettingsPage() {
           bestVersionFilterRuleGroups,
           notificationTemplates,
           plexPartialRefresh,
+          cloudSuiteEnabledRaw,
           mediaProxyConfig,
           subscribeOpenEditAfterAdd,
         },
@@ -1243,14 +1248,39 @@ export default function SettingsPage() {
   })
   const [mediaServers, setMediaServers] = useState<MediaServerConf[]>([])
   const [storages, setStorages] = useState<StorageConf[]>([])
-  const hasU139Storage = storages.some(st => String(st.type || '').toLowerCase() === 'u139')
-  const u139UsageQ = useQuery({
-    queryKey: ['storage', 'usage', 'u139'],
-    queryFn: () => api.get<any>('storage/usage/u139').catch(() => null),
-    enabled: activeTab === 'directory' && hasU139Storage,
-    staleTime: 30_000,
-  })
   const [directories, setDirectories] = useState<TransferDirectoryConf[]>([])
+
+  // 云盘与 STRM 整套链路总开关（复用批量水合值零额外单键请求，并与侧边栏共享缓存同步显隐）
+  const [cloudSuiteEnabled, setCloudSuiteEnabled] = useState(true)
+  useEffect(() => {
+    const raw = settingsBundleQ.data?.values?.cloudSuiteEnabledRaw
+    if (typeof raw === 'boolean') {
+      setCloudSuiteEnabled(raw)
+    } else if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase()
+      if (s === 'false' || s === '0') setCloudSuiteEnabled(false)
+      else if (s === 'true' || s === '1') setCloudSuiteEnabled(true)
+    }
+  }, [settingsBundleQ.data?.values?.cloudSuiteEnabledRaw])
+  const [savingCloudSuite, setSavingCloudSuite] = useState(false)
+  const toggleCloudSuiteEnabled = async (nextEnabled: boolean) => {
+    setSavingCloudSuite(true)
+    try {
+      const ok = await persistSettingKey(
+        'CloudSuiteEnabled',
+        nextEnabled,
+        nextEnabled ? '已启用云盘与 STRM 链路' : '已关闭云盘与 STRM 链路，侧边栏入口与后台云盘链路已暂停',
+      )
+      if (ok) {
+        setCloudSuiteEnabled(nextEnabled)
+        queryClient.setQueryData(['system', 'setting', 'CloudSuiteEnabled'], nextEnabled)
+        void queryClient.invalidateQueries({ queryKey: ['cloud'] })
+        void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
+      }
+    } finally {
+      setSavingCloudSuite(false)
+    }
+  }
   const [notifications, setNotifications] = useState<NotificationConf[]>([])
   const [filterProfiles, setFilterProfiles] = useState<StructuredFilterProfile[]>([])
   const [customRules, setCustomRules] = useState<CustomFilterRule[]>([])
@@ -3157,6 +3187,23 @@ export default function SettingsPage() {
                     copyLabel="复制 GitHub Token"
                   />
                 </div>
+                <div className="sm:col-span-2 pt-3 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-medium text-[var(--fg-primary)]">启用云盘与 STRM 链路</span>
+                      <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
+                      关闭后隐藏侧边栏「云盘与 STRM」入口，并暂停网盘巡检、离线同步、302 反代与同步删除
+                    </p>
+                  </div>
+                  <Switch
+                    aria-label="启用云盘与 STRM 链路"
+                    checked={cloudSuiteEnabled}
+                    disabled={savingCloudSuite}
+                    onCheckedChange={v => void toggleCloudSuiteEnabled(v)}
+                  />
+                </div>
               </div>
             </SettingSectionCard>
 
@@ -3409,46 +3456,64 @@ export default function SettingsPage() {
       )}
 
       {/* ==================== Tab 2: 存储 & 目录 ==================== */}
-      {activeTab === 'directory' && (
+      {activeTab === 'directory' && (() => {
+        const localStorageEntries = storages
+          .map((st, idx) => ({ st, idx }))
+          .filter(({ st }) => !isCloudStorageType(st.type))
+        const cloudStoragesOnly = storages.filter(st => isCloudStorageType(st.type))
+        const localStoragesOnly = localStorageEntries.map(e => e.st)
+        const setLocalStoragesPreservingCloud: React.Dispatch<React.SetStateAction<StorageConf[]>> = action => {
+          setStorages(prev => {
+            const curCloud = prev.filter(s => isCloudStorageType(s.type))
+            const next = typeof action === 'function' ? action(prev) : action
+            return next.some(s => isCloudStorageType(s.type)) ? next : [...next, ...curCloud]
+          })
+        }
+
+        return (
         <div key="settings-tab-directory" className="space-y-4 mp-anim-tab-in">
-          {/* 存储实例卡片网格 */}
+          {/* 本地与局域网存储实例卡片网格（网盘类存储已收归「云盘与 STRM」页统一配置） */}
           <SettingSectionCard
             id="sec-dir-storage"
             icon={<HardDrive />}
             tone="info"
             title="存储实例"
-            subtitle="管理本地与网盘账号授权；离线下载、STRM 与同步删除请前往云盘作业台"
+            subtitle="管理本地与 SMB / NAS 存储；115、移动云盘等网盘存储请前往「云盘与 STRM」配置"
             instant
-            count={storages.length}
+            count={localStorageEntries.length}
             highlighted={pulseSectionId === 'sec-dir-storage'}
             actions={
               <>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    confirmLeave(() => {
-                      if (isDirty) {
-                        resetDirtyToBaseline()
-                        if (dirtyDirectoryCount > 0) {
-                          setDirtyDirDrafts({})
-                          setDirResetVersion(v => v + 1)
+                {cloudSuiteEnabled && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      confirmLeave(() => {
+                        if (isDirty) {
+                          resetDirtyToBaseline()
+                          if (dirtyDirectoryCount > 0) {
+                            setDirtyDirDrafts({})
+                            setDirResetVersion(v => v + 1)
+                          }
                         }
-                      }
-                      navigate('/cloud')
-                    })
-                  }
-                >
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>云盘作业台</span>
-                  <ArrowRight className="h-3.5 w-3.5 opacity-70" />
-                </Button>
-                {storages.length > 0 && (
+                        navigate('/cloud?tab=settings')
+                      })
+                    }
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    <span>
+                      网盘存储{cloudStoragesOnly.length > 0 ? ` (${cloudStoragesOnly.length})` : ''}
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5 opacity-70" />
+                  </Button>
+                )}
+                {localStorageEntries.length > 0 && (
                   <Button
                     size="sm"
                     variant="secondary"
                     onClick={() =>
-                      setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                      setStorageModal({ open: true, index: -1, item: createDefaultStorage('smb', storages.length) })
                     }
                   >
                     <Plus className="h-3.5 w-3.5" /> 添加存储
@@ -3458,29 +3523,26 @@ export default function SettingsPage() {
             }
           >
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {storages.map((st, idx) => {
+              {localStorageEntries.map(({ st, idx }, localIdx) => {
                 const stType = String(st.type || 'local').toLowerCase()
                 const usage =
                   stType === 'local' && storageStatQ.data?.total_storage
                     ? { total: storageStatQ.data.total_storage, used: storageStatQ.data.used_storage }
-                    : stType === 'u115' && storageStatQ.data?.cloud115_total
-                      ? { total: storageStatQ.data.cloud115_total, used: storageStatQ.data.cloud115_used }
-                      : stType === 'u139' && u139UsageQ.data?.total
-                        ? { total: u139UsageQ.data.total, used: u139UsageQ.data.used }
-                        : undefined
-                const account =
-                  stType === 'u115'
-                    ? storageStatQ.data?.cloud115_account
-                    : stType === 'u139' && u139UsageQ.data?.configured
-                      ? { user_name: u139UsageQ.data.phone_masked || u139UsageQ.data.user_name }
-                      : undefined
+                    : undefined
                 return (
                   <StorageCard
                     key={storageStableKeys[idx]}
                     storage={st}
                     usage={usage}
-                    account={account}
-                    dragProps={buildDragProps('storages', idx, storages, setStorages, 'Storages', '存储')}
+                    dragProps={buildDragProps(
+                      'storages',
+                      localIdx,
+                      localStoragesOnly,
+                      setLocalStoragesPreservingCloud,
+                      'Storages',
+                      '存储',
+                      nextLocal => [...nextLocal, ...cloudStoragesOnly],
+                    )}
                     onEdit={() => {
                       if (draggedRecentlyRef.current) return
                       setStorageModal({ open: true, index: idx, item: st })
@@ -3489,12 +3551,12 @@ export default function SettingsPage() {
                   />
                 )
               })}
-              {storages.length === 0 && (
+              {localStorageEntries.length === 0 && (
                 <AddInstanceCard
                   label="添加存储"
-                  hint="115 / 移动云盘 / 阿里云盘 / OpenList / Rclone / SMB"
+                  hint="本地存储 / SMB / NAS"
                   onClick={() =>
-                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('smb', storages.length) })
                   }
                 />
               )}
@@ -3635,7 +3697,8 @@ export default function SettingsPage() {
             </div>
           </SettingSectionCard>
         </div>
-      )}
+        )
+      })()}
 
       {/* ==================== Tab 3: 规则 ==================== */}
       {activeTab === 'rule' && (
@@ -4821,6 +4884,7 @@ export default function SettingsPage() {
             open={storageModal.open}
             initial={storageModal.item}
             isNew={storageModal.index < 0}
+            storageScope="local"
             existingNames={storages.map(s => s.name)}
             saving={savingSection === 'storage-modal'}
             onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}

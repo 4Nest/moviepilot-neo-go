@@ -523,6 +523,9 @@ func bindCloudLifeEventToStrm(
 		return func() {}
 	}
 	return bus.Subscribe(domain.EventCloudLifeEvent, func(ctx context.Context, ev domain.Event) {
+		if !api.IsCloudSuiteEnabled(ctx, database) {
+			return
+		}
 		var ce cloud115.TreeChangeEvent
 		switch x := ev.Payload.(type) {
 		case cloud115.TreeChangeEvent:

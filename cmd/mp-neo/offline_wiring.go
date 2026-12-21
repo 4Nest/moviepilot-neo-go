@@ -118,6 +118,13 @@ func (d offlineSyncJobDeps) stagingPrefixes() []string {
 // 3. 115 风控守卫处于冷却/熔断状态 -> 0 API 调用安静暂缓；
 // 4. 全部活跃任务均已完成且处于整理重试退避期内 -> 0 API 调用安静暂缓。
 func runCloud115OfflineSyncJob(ctx context.Context, deps offlineSyncJobDeps, _ scheduler.ProgressReporter) error {
+	if !api.IsCloudSuiteEnabled(ctx, deps.Transfer.DB) {
+		scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+			Changed: false,
+			Summary: "云盘与 STRM 链路总开关已关闭，已跳过离线巡检",
+		})
+		return nil
+	}
 	if deps.Cloud115 == nil || deps.Transfer.DB == nil || !deps.Cloud115.HasOpenAPIChannel() {
 		scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 			Changed: false,

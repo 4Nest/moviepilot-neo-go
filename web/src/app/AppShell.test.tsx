@@ -379,4 +379,19 @@ describe('AppShell 全局外框整改验证', () => {
     expect(requestedPaths).not.toContain('download/')
     expect(requestedPaths).not.toContain('system/setup-wizard')
   })
+
+  it('云盘与 STRM 链路总开关关闭后，侧边栏自动隐藏「云盘与 STRM」入口', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (path: string) => {
+      if (path === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: false } }
+      }
+      return []
+    }) as any)
+
+    renderAppShell('/')
+
+    await waitFor(() => {
+      expect(screen.queryByRole('link', { name: '云盘与 STRM' })).toBeNull()
+    })
+  })
 })

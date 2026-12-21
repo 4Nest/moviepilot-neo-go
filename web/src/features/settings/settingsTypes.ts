@@ -367,6 +367,14 @@ export const STORAGE_TYPE_META: Record<string, { label: string; short: string; t
   custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
+export const CLOUD_STORAGE_TYPES = new Set<string>(['u115', 'u139', 'alipan', 'openlist', 'alist', 'rclone'])
+export const LOCAL_STORAGE_TYPES = new Set<string>(['local', 'smb'])
+
+/** 判断存储类型是否属于网盘/云存储（统一在「云盘与 STRM」页配置）。 */
+export function isCloudStorageType(type?: string | null): boolean {
+  return CLOUD_STORAGE_TYPES.has(String(type || '').trim().toLowerCase())
+}
+
 export const NOTIFICATION_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
   telegram: { label: 'Telegram', short: 'TG', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
   wechat: { label: '企业微信', short: '企微', toneClass: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]' },

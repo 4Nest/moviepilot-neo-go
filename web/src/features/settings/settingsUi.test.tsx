@@ -307,9 +307,11 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     mockSettingsApi()
     renderSettings()
 
-    // 切到 存储 & 目录 Tab，验证存储卡与折叠目录卡
+    // 切到 存储 & 目录 Tab，验证本地存储卡、网盘存储入口与折叠目录卡（网盘存储已收归「云盘与 STRM」）
     fireEvent.click(screen.getByRole('tab', { name: '存储 & 目录' }))
-    await screen.findByText('115主盘')
+    await screen.findByTitle('本地存储')
+    expect(screen.queryByText('115主盘')).toBeNull()
+    expect(screen.getByRole('button', { name: /网盘存储 \(1\)/ })).toBeTruthy()
     const dirTitle = await screen.findByText('电影自动硬链')
 
     // 初始折叠态不显示展开编辑按钮，点击后展开编辑表单
@@ -469,10 +471,11 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
     fireEvent.click(screen.getByRole('tab', { name: '系统' }))
     expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByRole('switch', { name: '启用云盘与 STRM 链路' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /^保存$/ })).toBeNull()
     fireEvent.click(screen.getByRole('tab', { name: '存储 & 目录' }))
     expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
-    expect(screen.getByRole('button', { name: /云盘作业台/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /网盘存储/ })).toBeTruthy()
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
     expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
     fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
@@ -576,9 +579,10 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     mockSettingsApi()
     renderSettings('/settings?tab=storage')
 
-    // ?tab=storage 兼容定位至存储 & 目录页，保留 115 存储卡片与精简「云盘作业台」快捷按钮，不再展示冗余横幅
-    expect(await screen.findByText('115主盘')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /云盘作业台/ })).toBeTruthy()
+    // ?tab=storage 兼容定位至存储 & 目录页：仅展示本地/NAS 存储，网盘存储收归「云盘与 STRM」并提供计数直达入口
+    expect(await screen.findByTitle('本地存储')).toBeTruthy()
+    expect(screen.queryByText('115主盘')).toBeNull()
+    expect(screen.getByRole('button', { name: /网盘存储 \(1\)/ })).toBeTruthy()
     expect(screen.queryByText(/云盘授权、速率防风控、STRM 与 302 反代已统一整合/)).toBeNull()
     expect(screen.queryByRole('button', { name: /前往云盘与 STRM 管理网盘、STRM 与 302 反代/ })).toBeNull()
     expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
@@ -787,24 +791,24 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
 
     await screen.findByText('保种删种管家')
     expect(screen.getByText('Emby 用户管理')).toBeTruthy()
-    expect(screen.getByRole('tab', { name: /运行中.*1/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /已启用.*1/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /未启用.*1/ })).toBeTruthy()
     expect(screen.getByRole('tab', { name: /全部.*2/ })).toBeTruthy()
-    // 确认插件市场 Tab 和冗杂文件夹入口均已彻底移除
+    // 确认插件市场 Tab、冗杂文件夹入口与外层套娃开关均已彻底移除
     expect(screen.queryByRole('tab', { name: '插件市场' })).toBeNull()
     expect(screen.queryByRole('button', { name: /新建文件夹/ })).toBeNull()
+    expect(screen.queryByRole('switch')).toBeNull()
 
-    // 切换状态筛选到「已停用」
-    fireEvent.click(screen.getByRole('tab', { name: /已停用/ }))
+    // 切换状态筛选到「未启用」
+    fireEvent.click(screen.getByRole('tab', { name: /未启用/ }))
     expect(screen.queryByText('保种删种管家')).toBeNull()
     expect(screen.getByText('Emby 用户管理')).toBeTruthy()
 
-    // 切回「全部」并通过卡片右上角 Switch 停用运行中的插件
-    fireEvent.click(screen.getByRole('tab', { name: /全部/ }))
-    fireEvent.click(screen.getByRole('switch', { name: '切换 保种删种管家 启用状态' }))
-
-    await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith('plugin/SeedCleaner/stop')
-    })
+    // 切回「已启用」仅保留内部总开关开启的插件
+    fireEvent.click(screen.getByRole('tab', { name: /已启用/ }))
+    expect(screen.getByText('保种删种管家')).toBeTruthy()
+    expect(screen.queryByText('Emby 用户管理')).toBeNull()
+    expect(postSpy).not.toHaveBeenCalled()
   })
 
   it('Cloud115QrPanel 支持 115 Open OAuth2 官方授权与 Cookie 扫码轮询回调', async () => {

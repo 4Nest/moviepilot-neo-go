@@ -13,7 +13,26 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 )
 
-const U115StrmConfigKey = "U115StrmConfig"
+const (
+	U115StrmConfigKey    = "U115StrmConfig"
+	CloudSuiteEnabledKey = "CloudSuiteEnabled"
+)
+
+// IsCloudSuiteEnabled 读取「云盘与 STRM」整套链路总开关。
+// 未显式配置时默认返回 true，确保已有云盘/STRM 用户无感升级；显式设为 false 时关闭后台巡检、离线同步、LifeEvent、302 反代与同步删除联动。
+func IsCloudSuiteEnabled(ctx context.Context, database *db.DB) bool {
+	if database == nil {
+		return true
+	}
+	raw, ok, err := database.GetConfig(ctx, CloudSuiteEnabledKey)
+	if err != nil || !ok || raw == nil {
+		return true
+	}
+	if b, ok := coerceFlexBool(raw); ok {
+		return b
+	}
+	return true
+}
 
 // StrmRuntimeConfig 聚合全局 U115StrmConfig 与自动继承自 Directories 的 115 目录同步映射。
 type StrmRuntimeConfig struct {

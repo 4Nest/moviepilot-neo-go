@@ -2,7 +2,6 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,6 +14,7 @@ import {
   HardDrive,
   KeyRound,
   Link2,
+  Plus,
   Power,
   QrCode,
   RefreshCw,
@@ -74,6 +74,14 @@ import {
   type Cloud115ChannelStatusSnapshot,
   type Cloud115QrMode,
 } from '@/features/settings/Cloud115QrPanel'
+import { AddInstanceCard, StorageCard, type CardDragProps } from '@/features/settings/SettingCards'
+import { StorageModal } from '@/features/settings/SettingModals'
+import {
+  createDefaultStorage,
+  isCloudStorageType,
+  type StorageConf,
+  type StorageType,
+} from '@/features/settings/settingsTypes'
 import { StrmManagementTab } from './StrmManagementTab'
 import { SyncDeleteTab } from './SyncDeleteTab'
 import { StoragePathPickerDialog, type PathPickerPreset } from '@/features/files/StoragePathPickerDialog'
@@ -386,7 +394,17 @@ export default function CloudWorkbenchPage() {
   const [cleanOrphanOpen, setCleanOrphanOpen] = useState(false)
   const [stopWarpConfirmOpen, setStopWarpConfirmOpen] = useState(false)
   const [resetGuardConfirmOpen, setResetGuardConfirmOpen] = useState(false)
+  const [showStoragesWhenDisabled, setShowStoragesWhenDisabled] = useState(false)
   const [syncDeleteDirtyCount, setSyncDeleteDirtyCount] = useState(0)
+
+  // 网盘类存储实例管理弹窗与删除确认（统一归口在「云盘与 STRM」页配置，保存时自动保留本地/SMB 存储）
+  const [storageModal, setStorageModal] = useState<{ open: boolean; index: number; item: StorageConf | null }>({
+    open: false,
+    index: -1,
+    item: null,
+  })
+  const [deletingStorage, setDeletingStorage] = useState<{ index: number; item: StorageConf } | null>(null)
+  const [savingStorage, setSavingStorage] = useState(false)
 
   // 115 速率防风控、秒传上传策略、Neo-Warp 反代参数与 STRM 同步策略表单状态及已保存基线
   const [rateForm, setRateForm] = useState<Cloud115RateForm>(DEFAULT_RATE_FORM)
@@ -441,6 +459,162 @@ export default function CloudWorkbenchPage() {
     }
   }, [])
 
+  // 云盘与 STRM 整套链路总开关（默认 true 兼容已有用户；关闭时同步停用后台巡检、离线同步、LifeEvent、302 反代与同步删除）
+  const cloudSuiteQ = useQuery({
+    queryKey: ['system', 'setting', 'CloudSuiteEnabled'],
+    queryFn: async () => {
+      const res = await api.get('system/setting/CloudSuiteEnabled').catch(() => null)
+      const val = unwrapSettingValue(res)
+      if (typeof val === 'boolean') return val
+      if (typeof val === 'string') {
+        const s = val.trim().toLowerCase()
+        if (s === 'false' || s === '0') return false
+        if (s === 'true' || s === '1') return true
+      }
+      return true
+    },
+    staleTime: 15_000,
+  })
+  const cloudSuiteEnabled = cloudSuiteQ.data !== false
+
+  // 读取全部存储实例，筛选网盘类存储在本页统一配置，保存时无损保留本地/SMB 实例
+  const storagesQ = useQuery({
+    queryKey: ['system', 'setting', 'Storages'],
+    queryFn: async () => {
+      const res = await api.get('system/setting/Storages').catch(() => null)
+      const val = unwrapSettingValue(res)
+      return Array.isArray(val) ? (val as StorageConf[]) : []
+    },
+    staleTime: 15_000,
+  })
+  const allStorages = useMemo(() => storagesQ.data || [], [storagesQ.data])
+  const cloudStorageEntries = useMemo(
+    () =>
+      allStorages
+        .map((st, idx) => ({ st, idx }))
+        .filter(({ st }) => isCloudStorageType(st.type)),
+    [allStorages],
+  )
+
+  const toggleCloudSuiteMut = useMutation({
+    mutationFn: async (nextEnabled: boolean) => {
+      const res = await api.post<ApiWriteResult>('system/setting/CloudSuiteEnabled', nextEnabled)
+      const errMsg = getApiFailureMessage(res, nextEnabled ? '启用云盘与 STRM 链路失败' : '关闭云盘与 STRM 链路失败')
+      if (errMsg) throw new Error(errMsg)
+      return nextEnabled
+    },
+    onSuccess: nextEnabled => {
+      queryClient.setQueryData(['system', 'setting', 'CloudSuiteEnabled'], nextEnabled)
+      if (nextEnabled) {
+        setShowStoragesWhenDisabled(false)
+        toast.success('已启用云盘与 STRM 链路')
+      } else {
+        toast.success('已关闭云盘与 STRM 链路，后台巡检、离线同步与 302 反代已暂停')
+      }
+      void queryClient.invalidateQueries({ queryKey: ['cloud'] })
+      void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '切换云盘与 STRM 链路开关失败'),
+  })
+
+  const persistStoragesList = async (nextAll: StorageConf[], successMsg: string): Promise<boolean> => {
+    setSavingStorage(true)
+    try {
+      const res = await api.post<ApiWriteResult>('system/setting/Storages', nextAll)
+      const errMsg = getApiFailureMessage(res, '保存网盘存储配置失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return false
+      }
+      queryClient.setQueryData(['system', 'setting', 'Storages'], nextAll)
+      toast.success(successMsg)
+      void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'Storages'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
+      void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+      void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存网盘存储配置失败')
+      return false
+    } finally {
+      setSavingStorage(false)
+    }
+  }
+
+  const openAddCloudStorage = (defaultType: StorageType = 'u115') => {
+    setStorageModal({
+      open: true,
+      index: -1,
+      item: createDefaultStorage(defaultType, allStorages.length),
+    })
+  }
+
+  const openEditCloudStorage = (index: number, item: StorageConf) => {
+    setStorageModal({ open: true, index, item })
+  }
+
+  const openConfigureU139 = () => {
+    const existingIdx = allStorages.findIndex(s => String(s.type || '').toLowerCase() === 'u139')
+    if (existingIdx >= 0) {
+      openEditCloudStorage(existingIdx, allStorages[existingIdx])
+    } else {
+      openAddCloudStorage('u139')
+    }
+  }
+
+  const handleSaveCloudStorage = async (next: StorageConf) => {
+    const nextList = [...allStorages]
+    if (storageModal.index >= 0 && storageModal.index < nextList.length) {
+      const prevId = nextList[storageModal.index]?.id
+      nextList[storageModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
+    } else {
+      nextList.push(next)
+    }
+    const ok = await persistStoragesList(nextList, `已保存网盘存储 ${next.name}`)
+    if (ok) {
+      setStorageModal({ open: false, index: -1, item: null })
+    }
+  }
+
+  const handleDeleteCloudStorage = async () => {
+    if (!deletingStorage) return
+    const { index, item } = deletingStorage
+    const nextList = allStorages.filter((_, i) => i !== index)
+    const ok = await persistStoragesList(nextList, `已删除网盘存储 ${item.name}`)
+    if (ok) {
+      setDeletingStorage(null)
+    }
+  }
+
+  const moveCloudStorage = (fromCloudIdx: number, toCloudIdx: number) => {
+    if (
+      fromCloudIdx < 0 ||
+      toCloudIdx < 0 ||
+      fromCloudIdx >= cloudStorageEntries.length ||
+      toCloudIdx >= cloudStorageEntries.length ||
+      fromCloudIdx === toCloudIdx
+    ) {
+      return
+    }
+    const localOnly = allStorages.filter(s => !isCloudStorageType(s.type))
+    const reorderedCloud = cloudStorageEntries.map(e => e.st)
+    const [moved] = reorderedCloud.splice(fromCloudIdx, 1)
+    reorderedCloud.splice(toCloudIdx, 0, moved)
+    void persistStoragesList([...localOnly, ...reorderedCloud], '网盘存储排序已保存')
+  }
+
+  const buildCloudStorageDragProps = (cloudIdx: number): CardDragProps => ({
+    draggable: false,
+    canMoveUp: cloudIdx > 0,
+    canMoveDown: cloudIdx < cloudStorageEntries.length - 1,
+    onMoveUp: () => moveCloudStorage(cloudIdx, cloudIdx - 1),
+    onMoveDown: () => moveCloudStorage(cloudIdx, cloudIdx + 1),
+  })
+
   const guardQ = useQuery({
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
@@ -450,13 +624,14 @@ export default function CloudWorkbenchPage() {
       }
       return res as RawCloudGuardStatus
     },
-    refetchInterval: 10000,
+    enabled: cloudSuiteEnabled,
+    refetchInterval: cloudSuiteEnabled ? 10000 : false,
   })
 
   const cloud139Q = useQuery({
     queryKey: ['cloud', '139', 'status'],
     queryFn: () => api.get<Cloud139StatusInfo>('cloud/139/status'),
-    enabled: activeTab === 'cloud115',
+    enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
     staleTime: 30_000,
     retry: false,
   })
@@ -471,7 +646,7 @@ export default function CloudWorkbenchPage() {
       ])
       return extractCloud115CredentialMeta(unwrapSettingValue(credsRes), unwrapSettingValue(storagesRes))
     },
-    enabled: activeTab === 'cloud115' || activeTab === 'settings',
+    enabled: cloudSuiteEnabled && (activeTab === 'cloud115' || activeTab === 'settings'),
   })
 
   // 读取 115 速率与防风控配置（直连 system/setting/U115StrmConfig + Cloud115Config + system/env）
@@ -566,7 +741,7 @@ export default function CloudWorkbenchPage() {
         } satisfies StrmPolicyForm,
       }
     },
-    enabled: activeTab === 'settings',
+    enabled: cloudSuiteEnabled && activeTab === 'settings',
   })
 
   useEffect(() => {
@@ -669,7 +844,7 @@ export default function CloudWorkbenchPage() {
         } satisfies NeoWarpConfigForm,
       }
     },
-    enabled: activeTab === 'neowarp',
+    enabled: cloudSuiteEnabled && activeTab === 'neowarp',
   })
 
   useEffect(() => {
@@ -691,7 +866,7 @@ export default function CloudWorkbenchPage() {
       const res: any = await api.get('cloud115/upload-policy')
       return (res?.data || res || null) as Partial<Cloud115UploadPolicyForm> | null
     },
-    enabled: activeTab === 'settings',
+    enabled: cloudSuiteEnabled && activeTab === 'settings',
   })
 
   useEffect(() => {
@@ -731,7 +906,8 @@ export default function CloudWorkbenchPage() {
   const warpQ = useQuery({
     queryKey: ['mediaproxy', 'metrics'],
     queryFn: async () => normalizeNeoWarpMetrics(await api.get<RawNeoWarpMetrics>('mediaproxy/metrics')),
-    refetchInterval: 10000,
+    enabled: cloudSuiteEnabled,
+    refetchInterval: cloudSuiteEnabled ? 10000 : false,
   })
 
   const parseOfflineTasksPayload = (res: any): OfflineTaskTrack[] => {
@@ -750,9 +926,9 @@ export default function CloudWorkbenchPage() {
   const offlineQ = useQuery({
     queryKey: ['cloud', 'offline'],
     queryFn: async () => parseOfflineTasksPayload(await api.get('cloud/offline/tasks')),
-    enabled: activeTab === 'cloud115',
+    enabled: cloudSuiteEnabled && activeTab === 'cloud115',
     refetchInterval: query => {
-      if (activeTab !== 'cloud115') return false
+      if (!cloudSuiteEnabled || activeTab !== 'cloud115') return false
       const items = query.state.data
       return Array.isArray(items) && items.some(t => t.transfer_state === 'pending') ? 15000 : false
     },
@@ -773,6 +949,7 @@ export default function CloudWorkbenchPage() {
               : []
       return list as EmbyDeleteConfirmItem[]
     },
+    enabled: cloudSuiteEnabled,
     refetchInterval: query => {
       const items = query.state.data
       return Array.isArray(items) && items.some(i => i.status === 'executing') ? 2500 : false
@@ -966,7 +1143,7 @@ export default function CloudWorkbenchPage() {
         totalStrm: Number(res?.data?.total_strm ?? res?.total_strm ?? 0) || 0,
       }
     },
-    enabled: needsLiveTemplatePreview,
+    enabled: cloudSuiteEnabled && needsLiveTemplatePreview,
     placeholderData: prev => prev,
   })
 
@@ -1280,7 +1457,7 @@ export default function CloudWorkbenchPage() {
         return [] as PathPickerPreset[]
       }
     },
-    enabled: activeTab === 'cloud115',
+    enabled: cloudSuiteEnabled && activeTab === 'cloud115',
     staleTime: 60_000,
     retry: false,
   })
@@ -1450,6 +1627,9 @@ export default function CloudWorkbenchPage() {
   }, [neoWarpForm.upstream_server, neoWarpForm.upstream_url, neoWarpServers])
 
   const refreshActiveTab = () => {
+    void cloudSuiteQ.refetch()
+    void storagesQ.refetch()
+    if (!cloudSuiteEnabled) return
     void guardQ.refetch()
     void warpQ.refetch()
     if (activeTab === 'cloud115') {
@@ -1469,6 +1649,7 @@ export default function CloudWorkbenchPage() {
     }
     if (activeTab === 'settings') {
       void credsQ.refetch()
+      void cloud139Q.refetch()
       void rateConfigQ.refetch()
       void uploadPolicyQ.refetch()
     }
@@ -1627,36 +1808,115 @@ export default function CloudWorkbenchPage() {
     })
   }
 
+  const renderCloudStorageSection = () => (
+    <section className="mp-setting-card overflow-hidden">
+      <header className="px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <HardDrive className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                网盘存储实例
+              </h2>
+              <Badge tone="neutral" className="tabular-nums">
+                {cloudStorageEntries.length}
+              </Badge>
+              <span className="mp-text-ui text-[var(--fg-muted)]">即时生效</span>
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+              统一配置 115、移动云盘、阿里云盘、OpenList、Alist 与 Rclone 账号授权
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button
+            size="sm"
+            variant="secondary"
+            className="mp-touch-target"
+            onClick={() => openAddCloudStorage('u115')}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加网盘
+          </Button>
+        </div>
+      </header>
+      <div className="p-4 sm:px-[18px]">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {cloudStorageEntries.map(({ st, idx }, cloudIdx) => {
+            const stType = String(st.type || '').toLowerCase()
+            const c139Data = cloud139Q.data
+            const usage =
+              stType === 'u115' && account?.total
+                ? { total: account.total, used: account.used }
+                : stType === 'u139' && c139Data?.total
+                  ? { total: c139Data.total, used: c139Data.used }
+                  : undefined
+            const stAccount =
+              stType === 'u115' && account
+                ? { user_name: account.user_name, vip_level: account.vip_level }
+                : stType === 'u139' && c139Data?.configured
+                  ? { user_name: c139Data.phone_masked || c139Data.user_name }
+                  : undefined
+            return (
+              <StorageCard
+                key={st.id || `${st.type}-${st.name}-${idx}`}
+                storage={st}
+                usage={usage}
+                account={stAccount}
+                dragProps={buildCloudStorageDragProps(cloudIdx)}
+                onEdit={() => openEditCloudStorage(idx, st)}
+                onDelete={() => setDeletingStorage({ index: idx, item: st })}
+              />
+            )
+          })}
+          {cloudStorageEntries.length === 0 && (
+            <AddInstanceCard
+              label="添加网盘存储"
+              hint="115 / 移动云盘 / 阿里云盘 / OpenList / Alist / Rclone"
+              onClick={() => openAddCloudStorage('u115')}
+            />
+          )}
+        </div>
+      </div>
+    </section>
+  )
+
   return (
     <div className="space-y-4">
       <HeaderTab
         title="云盘与 STRM"
-        items={[
-          { value: 'cloud115', label: '云盘总览', icon: <Cloud /> },
-          { value: 'strm', label: 'STRM 维护', icon: <FileCode2 /> },
-          { value: 'neowarp', label: '302 反代', icon: <Zap /> },
-          {
-            value: 'sync-delete',
-            label: '同步删除',
-            icon: <Trash2 />,
-            badge: activeDeletesCount > 0 ? activeDeletesCount : undefined,
-          },
-          { value: 'settings', label: '参数设置', icon: <Settings /> },
-        ]}
-        value={activeTab}
+        items={
+          cloudSuiteEnabled
+            ? [
+                { value: 'cloud115', label: '云盘总览', icon: <Cloud /> },
+                { value: 'strm', label: 'STRM 维护', icon: <FileCode2 /> },
+                { value: 'neowarp', label: '302 反代', icon: <Zap /> },
+                {
+                  value: 'sync-delete',
+                  label: '同步删除',
+                  icon: <Trash2 />,
+                  badge: activeDeletesCount > 0 ? activeDeletesCount : undefined,
+                },
+                { value: 'settings', label: '参数设置', icon: <Settings /> },
+              ]
+            : [{ value: 'cloud115', label: '云盘与 STRM', icon: <Cloud /> }]
+        }
+        value={cloudSuiteEnabled ? activeTab : 'cloud115'}
         onChange={handleTabChange}
         append={
           <>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="mp-touch-target"
-              aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看云盘日志'}
-              onClick={() => openLogModal({ scope: activeTab === 'neowarp' ? 'mediaproxy' : 'cloud115' })}
-            >
-              <ScrollText className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{activeTab === 'neowarp' ? '反代日志' : '云盘日志'}</span>
-            </Button>
+            {cloudSuiteEnabled && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="mp-touch-target"
+                aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看云盘日志'}
+                onClick={() => openLogModal({ scope: activeTab === 'neowarp' ? 'mediaproxy' : 'cloud115' })}
+              >
+                <ScrollText className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{activeTab === 'neowarp' ? '反代日志' : '云盘日志'}</span>
+              </Button>
+            )}
             <Button size="icon" variant="secondary" onClick={refreshActiveTab} title="刷新" aria-label="刷新当前标签页">
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
@@ -1664,8 +1924,56 @@ export default function CloudWorkbenchPage() {
         }
       />
 
+      {!cloudSuiteEnabled && (
+        <div className="space-y-4 mp-anim-tab-in">
+          <div className="mp-card">
+            <EmptyState
+              icon={<Cloud className="h-8 w-8" />}
+              title="云盘与 STRM 链路已关闭"
+              description={
+                cloudStorageEntries.length > 0
+                  ? `已在「设定 → 系统」中关闭云盘与 STRM 链路，后台云盘巡检、离线同步、302 反代与同步删除已暂停（保留 ${cloudStorageEntries.length} 个网盘配置）。`
+                  : '已在「设定 → 系统」中关闭云盘与 STRM 链路，后台云盘巡检、离线同步、302 反代与同步删除已暂停。'
+              }
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={toggleCloudSuiteMut.isPending}
+                    onClick={() => toggleCloudSuiteMut.mutate(true)}
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    启用云盘与 STRM
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => navigate('/settings?tab=system')}
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    前往系统设置
+                  </Button>
+                  {cloudStorageEntries.length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setShowStoragesWhenDisabled(v => !v)}
+                    >
+                      <HardDrive className="h-3.5 w-3.5" />
+                      {showStoragesWhenDisabled ? '收起网盘存储' : '管理网盘存储'}
+                    </Button>
+                  )}
+                </div>
+              }
+            />
+          </div>
+          {showStoragesWhenDisabled && renderCloudStorageSection()}
+        </div>
+      )}
+
       {/* ==================== Tab 1：115 网盘（去盒套盒三段式 Hero + 5:7 离线/分享与任务队列双栏） ==================== */}
-      {activeTab === 'cloud115' && (
+      {cloudSuiteEnabled && activeTab === 'cloud115' && (
         <div key="cloud-tab-cloud115" className="space-y-4 mp-anim-tab-in">
           {/* 1. 账号、双通道与容量一体化概览卡（三段式均衡排布，零盒套盒、零中部留白黑洞） */}
           <section className="mp-card overflow-hidden">
@@ -2064,7 +2372,7 @@ export default function CloudWorkbenchPage() {
                       size="xs"
                       variant="secondary"
                       className="mp-touch-target shrink-0"
-                      onClick={() => navigate('/settings?tab=directory')}
+                      onClick={openConfigureU139}
                     >
                       去配置
                     </Button>
@@ -2120,8 +2428,8 @@ export default function CloudWorkbenchPage() {
                     <Well padding="none" className="flex flex-wrap items-center lg:justify-center gap-2 px-3 py-2">
                       <button
                         type="button"
-                        onClick={() => navigate('/settings?tab=directory')}
-                        title="点击前往存储设置管理移动云盘凭据"
+                        onClick={openConfigureU139}
+                        title="点击编辑移动云盘凭据"
                         className={cn(
                           'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 mp-text-ui font-medium cursor-pointer transition-opacity hover:opacity-85',
                           c139Healthy
@@ -2221,7 +2529,7 @@ export default function CloudWorkbenchPage() {
                         size="sm"
                         variant={c139Configured ? 'ghost' : 'primary'}
                         className="mp-touch-target"
-                        onClick={() => navigate('/settings?tab=directory')}
+                        onClick={openConfigureU139}
                       >
                         <Settings className="h-3.5 w-3.5" />
                         {c139Configured ? '管理配置' : '立即配置'}
@@ -2242,7 +2550,7 @@ export default function CloudWorkbenchPage() {
                       size="xs"
                       variant="secondary"
                       className="mp-touch-target shrink-0"
-                      onClick={() => navigate('/settings?tab=directory')}
+                      onClick={openConfigureU139}
                     >
                       检查凭据
                     </Button>
@@ -2684,7 +2992,7 @@ export default function CloudWorkbenchPage() {
       )}
 
       {/* ==================== Tab 2：STRM 维护 ==================== */}
-      {activeTab === 'strm' && (
+      {cloudSuiteEnabled && activeTab === 'strm' && (
         <div key="cloud-tab-strm" className="mp-anim-tab-in">
           <StrmManagementTab
             lastSyncAt={guard?.last_sync_at}
@@ -2698,7 +3006,7 @@ export default function CloudWorkbenchPage() {
       )}
 
       {/* ==================== Tab 3：302 反代（顶部实时指标 + 宽屏两列参数/增强工作台） ==================== */}
-      {activeTab === 'neowarp' && (
+      {cloudSuiteEnabled && activeTab === 'neowarp' && (
         <div key="cloud-tab-neowarp" className="space-y-4 mp-anim-tab-in">
           {neoWarpConfigQ.isError && (
             <div className="mp-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-err)]">
@@ -3027,7 +3335,7 @@ export default function CloudWorkbenchPage() {
       )}
 
       {/* ==================== Tab 4：同步删除（含 Scripter-X 一键配置） ==================== */}
-      {activeTab === 'sync-delete' && (
+      {cloudSuiteEnabled && activeTab === 'sync-delete' && (
         <div key="cloud-tab-sync-delete" className="mp-anim-tab-in">
           <SyncDeleteTab
             records={deleteRecords}
@@ -3041,7 +3349,7 @@ export default function CloudWorkbenchPage() {
       )}
 
       {/* ==================== Tab 5：参数设置（顶部双通道授权 + 3 组可折叠手风琴分区） ==================== */}
-      {activeTab === 'settings' && (() => {
+      {cloudSuiteEnabled && activeTab === 'settings' && (() => {
         const activeStrmPresetLabel =
           STRM_TEMPLATE_PRESETS.find(p => strmPolicy.strm_url_template.trim() === p.template)?.label.replace(
             '（推荐）',
@@ -3081,7 +3389,10 @@ export default function CloudWorkbenchPage() {
             </div>
           )}
 
-          {/* 1. 双通道授权紧凑状态条 + 存储账号设置直达链接 */}
+          {/* 0. 网盘类存储实例统一配置区（本地/SMB 保留在系统设置 → 存储 & 目录） */}
+          {renderCloudStorageSection()}
+
+          {/* 1. 115 双通道授权紧凑状态条 */}
           <section className="mp-setting-card overflow-hidden">
             <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--mp-hairline)]">
               <div className="px-4 sm:px-[18px] py-3 flex flex-wrap items-center justify-between gap-3">
@@ -3189,25 +3500,6 @@ export default function CloudWorkbenchPage() {
                   </Button>
                 </div>
               </div>
-            </div>
-
-            <div className="px-4 sm:px-[18px] py-2 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/60 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-[var(--fg-muted)]">
-                添加或编辑多网盘存储凭据（115 / 移动云盘 / 阿里云盘 / OpenList）请前往系统存储设置。
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  confirmLeave(() => {
-                    if (activeDirtyCount > 0) discardActiveTabChanges()
-                    navigate('/settings?tab=storage')
-                  })
-                }
-                className="mp-touch-target inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
-              >
-                <span>管理 115 / 移动云盘账号授权</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
             </div>
           </section>
 
@@ -4127,6 +4419,47 @@ export default function CloudWorkbenchPage() {
         confirmText="清理失效 STRM"
         loading={runAuditMut.isPending}
         onConfirm={() => runAuditMut.mutate(true)}
+      />
+
+      {/* 网盘存储实例配置弹窗 */}
+      {storageModal.open && (
+        <StorageModal
+          open={storageModal.open}
+          initial={storageModal.item}
+          isNew={storageModal.index < 0}
+          storageScope="cloud"
+          existingNames={allStorages.map(s => s.name)}
+          saving={savingStorage}
+          onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}
+          onSave={handleSaveCloudStorage}
+          onCloudAuthorized={() => {
+            void queryClient.invalidateQueries({ queryKey: ['system', 'setting', 'Storages'] })
+            void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+            void queryClient.invalidateQueries({ queryKey: ['cloud', '139', 'status'] })
+            void queryClient.invalidateQueries({ queryKey: ['cloud', 'credentials'] })
+            void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+            void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+            void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u139'] })
+            void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+          }}
+        />
+      )}
+
+      {/* 删除网盘存储二次确认 */}
+      <DangerConfirmDialog
+        open={Boolean(deletingStorage)}
+        onOpenChange={open => {
+          if (!open && !savingStorage) setDeletingStorage(null)
+        }}
+        title="删除网盘存储？"
+        description={
+          deletingStorage
+            ? `确认删除网盘存储「${deletingStorage.item.name}」？已关联该存储的整理目录将无法正常读写。`
+            : undefined
+        }
+        confirmText="确认删除"
+        loading={savingStorage}
+        onConfirm={() => void handleDeleteCloudStorage()}
       />
 
       {guardDialog}
