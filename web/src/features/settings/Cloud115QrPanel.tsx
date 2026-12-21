@@ -152,6 +152,9 @@ export function extractCloud115CredentialMeta(credsRaw: unknown, storagesRaw?: u
     }
   }
 
+  let hasUnattributedLegacyCookie = false
+  let legacyPlainCookie = ''
+
   if (Array.isArray(storagesRaw)) {
     for (const item of storagesRaw) {
       if (!item || typeof item !== 'object') continue
@@ -164,12 +167,30 @@ export function extractCloud115CredentialMeta(credsRaw: unknown, storagesRaw?: u
       }
       const ck = String((cfg as Record<string, any>).cookie || (cfg as Record<string, any>).cookies || '').trim()
       if (ck) {
-        const norm = normalizeCloud115CookieApp(String((cfg as Record<string, any>).cookie_app || 'web')) || 'web'
-        apps.add(norm)
-        if (!cookies[norm] && !ck.includes('******')) {
-          cookies[norm] = ck
+        const rawCookieApp = String((cfg as Record<string, any>).cookie_app || '').trim()
+        const explicitApp = normalizeCloud115CookieApp(rawCookieApp)
+        const inferredApp = !explicitApp && !ck.includes('******') ? inferCloud115CookieApp(ck) : null
+        const resolvedApp = explicitApp || inferredApp
+        if (resolvedApp) {
+          apps.add(resolvedApp)
+          if (!cookies[resolvedApp] && !ck.includes('******')) {
+            cookies[resolvedApp] = ck
+          }
+        } else {
+          hasUnattributedLegacyCookie = true
+          if (!legacyPlainCookie && !ck.includes('******')) {
+            legacyPlainCookie = ck
+          }
         }
       }
+    }
+  }
+
+  // 仅在 Cloud115Credentials 与 Storages 均未解析出任何明确终端时，兼容纯旧版未写 cookie_app 的遗留配置
+  if (apps.size === 0 && hasUnattributedLegacyCookie) {
+    apps.add('web')
+    if (legacyPlainCookie && !cookies.web) {
+      cookies.web = legacyPlainCookie
     }
   }
 
@@ -214,7 +235,13 @@ export function Cloud115QrPanel({
   const queryClient = useContext(QueryClientContext)
   const [mode, setMode] = useState<Cloud115QrMode>(defaultMode)
   const [cookieSubMode, setCookieSubMode] = useState<'qr' | 'manual'>('qr')
-  const [cookieApp, setCookieApp] = useState<Cloud115CookieApp>('web')
+  const [cookieApp, setCookieApp] = useState<Cloud115CookieApp>(() => {
+    const initialApps = channelStatus?.cookieApps || []
+    if (initialApps.length > 0 && !initialApps.includes('web')) {
+      return initialApps[0]
+    }
+    return 'web'
+  })
   const [customAppId, setCustomAppId] = useState('')
   const [loading, setLoading] = useState(false)
   const [session, setSession] = useState<AuthSessionState | null>(null)
@@ -243,7 +270,8 @@ export function Cloud115QrPanel({
   const mountedRef = useRef(true)
   const activeRunIdRef = useRef(0)
   const manualDirtyRef = useRef(false)
-  const cookieAppRef = useRef<Cloud115CookieApp>('web')
+  const cookieAppRef = useRef<Cloud115CookieApp>(cookieApp)
+  const userSelectedCookieAppRef = useRef(false)
 
   useEffect(() => {
     manualDirtyRef.current = manualDirty
@@ -291,9 +319,19 @@ export function Cloud115QrPanel({
       const credsVal = unwrapSettingPayload(credsRes)
       const meta = extractCloud115CredentialMeta(credsVal)
       if (credsRes !== null) {
+        let targetApp = cookieAppRef.current
+        if (
+          !userSelectedCookieAppRef.current &&
+          meta.cookieApps.length > 0 &&
+          !meta.cookieApps.includes(targetApp)
+        ) {
+          targetApp = meta.cookieApps[0]
+          cookieAppRef.current = targetApp
+          setCookieApp(targetApp)
+        }
         setSavedCookies(meta.cookies)
         if (!manualDirtyRef.current) {
-          setManualCookieInput(meta.cookies[cookieAppRef.current] || '')
+          setManualCookieInput(meta.cookies[targetApp] || '')
         }
       }
       if (!isValidGuard && credsRes === null && meta.cookieApps.length === 0 && !meta.appId) return
@@ -340,6 +378,19 @@ export function Cloud115QrPanel({
       cookieApps: COOKIE_APP_ORDER.filter(a => mergedApps.has(a)),
     }
   }, [channelStatus, fetchedStatus, optimisticPatch])
+
+  // 当外部 channelStatus 或服务端已登录终端列表更新且用户尚未手动切换终端时，自动对齐首个已登录终端
+  useEffect(() => {
+    if (userSelectedCookieAppRef.current) return
+    const apps = effectiveStatus.cookieApps
+    if (apps.length === 0 || apps.includes(cookieAppRef.current)) return
+    const nextApp = apps[0]
+    cookieAppRef.current = nextApp
+    setCookieApp(nextApp)
+    if (!manualDirtyRef.current) {
+      setManualCookieInput(savedCookies[nextApp] || '')
+    }
+  }, [effectiveStatus.cookieApps, savedCookies])
 
   // 二维码实时倒计时（仅在等待扫码 / 已扫码待确认阶段运转）
   useEffect(() => {
@@ -678,6 +729,8 @@ export function Cloud115QrPanel({
   }
 
   const handleCookieAppChange = (nextApp: Cloud115CookieApp) => {
+    userSelectedCookieAppRef.current = true
+    cookieAppRef.current = nextApp
     setCookieApp(nextApp)
     setManualError(null)
     setManualSuccessTip(null)
@@ -702,6 +755,8 @@ export function Cloud115QrPanel({
     setManualSuccessTip(null)
     const detected = inferCloud115CookieApp(nextVal)
     if (prevEmptyOrSaved && detected && detected !== cookieApp) {
+      userSelectedCookieAppRef.current = true
+      cookieAppRef.current = detected
       setCookieApp(detected)
     }
     setManualDirty(nextVal.trim() !== (savedCookies[detected && prevEmptyOrSaved ? detected : cookieApp] || '').trim())
@@ -740,6 +795,7 @@ export function Cloud115QrPanel({
         .filter((v): v is Cloud115CookieApp => v !== null)
       const nextHasCookie = typeof res?.data?.has_cookie === 'boolean' ? res.data.has_cookie : remainingApps.length > 0
 
+      userSelectedCookieAppRef.current = true
       setConfirmDeleteCookie(false)
       setManualDirty(false)
       setManualCookieInput('')
@@ -810,6 +866,8 @@ export function Cloud115QrPanel({
         String(res?.message || '').trim() ||
         `115 ${COOKIE_APP_SHORT_LABELS[savedApp]} Cookie 已保存并热生效${accountName ? `（${accountName}）` : ''}`
 
+      userSelectedCookieAppRef.current = true
+      cookieAppRef.current = savedApp
       setCookieApp(savedApp)
       setManualDirty(false)
       setManualError(null)
@@ -1127,7 +1185,11 @@ export function Cloud115QrPanel({
                   type="button"
                   size="xs"
                   variant="ghost"
-                  onClick={() => setCookieApp(detectedCookieApp)}
+                  onClick={() => {
+                    userSelectedCookieAppRef.current = true
+                    cookieAppRef.current = detectedCookieApp
+                    setCookieApp(detectedCookieApp)
+                  }}
                 >
                   切换至{COOKIE_APP_SHORT_LABELS[detectedCookieApp]}
                 </Button>

@@ -1599,4 +1599,64 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       )
     })
   })
+
+  it('Issue #228: /cloud 总览页仅登录 alipaymini 时只展示支付宝小程序，且打开授权弹窗默认选中该终端', async () => {
+    const alipayCookie = 'UID=10001_R2_test; CID=testcid; SEID=testseid'
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'cloud/guard') {
+        return {
+          data: {
+            state: 'healthy',
+            active_channel: 'cookie',
+            has_openapi: true,
+            has_cookie: true,
+            cookie_healthy: true,
+            cookie_ready: true,
+            cookie_expired: false,
+            account: { user_name: 'Demo115', vip_level: 'VIP', has_openapi: true, has_cookie: true },
+            p0_queue: 0,
+            p1_queue: 0,
+            p2_queue: 0,
+          },
+        }
+      }
+      if (endpoint === 'system/setting/Cloud115Credentials') {
+        return { data: { value: { openapi: {}, cookies: { alipaymini: 'UI******id' } } } }
+      }
+      if (endpoint === 'system/setting/Cloud115Credentials?reveal=all') {
+        return { data: { value: { openapi: {}, cookies: { alipaymini: alipayCookie } } } }
+      }
+      if (endpoint === 'system/setting/Storages') {
+        return {
+          data: {
+            value: [
+              {
+                id: 'cfg_u115_issue228',
+                type: 'u115',
+                name: '115 主盘',
+                config: { cookie: 'UI******id', cookie_app: 'alipaymini' },
+              },
+            ],
+          },
+        }
+      }
+      if (endpoint === 'cloud/139/status') {
+        return { configured: false }
+      }
+      return { data: {} }
+    }) as any)
+
+    renderCloud('/cloud')
+
+    const cookieChip = await screen.findByRole('button', { name: /Cookie 已登录 · 支付宝小程序/ })
+    expect(cookieChip).toBeInTheDocument()
+    expect(cookieChip.textContent).not.toContain('网页端')
+
+    // 点击 Cookie 通道徽章打开「115 双通道授权管理」弹窗
+    fireEvent.click(cookieChip)
+    expect(await screen.findByText('115 双通道授权管理')).toBeInTheDocument()
+    expect(await screen.findByText(/已登录 \(支付宝小程序\)/)).toBeInTheDocument()
+    const selectTrigger = await screen.findByRole('combobox', { name: '115 Cookie 终端类型' })
+    expect(selectTrigger.textContent).toContain('支付宝小程序')
+  })
 })

@@ -1191,6 +1191,7 @@ export function StorageModal({
                         if (latestCfg && typeof latestCfg === 'object') {
                           const patch: Record<string, string> = {}
                           if (latestCfg.cookie) patch.cookie = String(latestCfg.cookie)
+                          if (latestCfg.cookie_app) patch.cookie_app = String(latestCfg.cookie_app)
                           if (latestCfg.access_token) patch.access_token = String(latestCfg.access_token)
                           syncPersistedCfgPatch(patch)
                         }

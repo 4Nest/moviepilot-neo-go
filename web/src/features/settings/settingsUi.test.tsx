@@ -43,7 +43,7 @@ import DashboardPage from '@/features/dashboard/DashboardPage'
 import { Cloud115Widget, MediaRecommendHeroWidget } from '@/features/dashboard/DashboardWidgets'
 import { NumberInput, Select, ToastViewport, TooltipProvider, toast, useToastStore } from '@/design-system'
 import { useUIStore } from '@/stores/uiStore'
-import { Cloud115QrPanel, inferCloud115CookieApp } from './Cloud115QrPanel'
+import { Cloud115QrPanel, extractCloud115CredentialMeta, inferCloud115CookieApp } from './Cloud115QrPanel'
 import { FilterRuleGroupModal, decodeRuleSharePayload, encodeRuleShareBase64 } from './SettingModals'
 import {
   NOTIFICATION_TYPE_META,
@@ -1036,6 +1036,118 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     })
     expect(await screen.findByText(/Cookie：未登录/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: /删除 Cookie/ })).toBeNull()
+  })
+
+  it('Issue #228: extractCloud115CredentialMeta 精确汇总已登录终端，不因 cookie_app 缺失或脱敏伪造网页端', () => {
+    // 1. 仅 alipaymini 且 Storages 含明文 cookie_app="alipaymini"
+    const onlyAlipay = extractCloud115CredentialMeta(
+      { openapi: {}, cookies: { alipaymini: 'UI******id' } },
+      [{ type: 'u115', name: '115 主盘', config: { cookie: 'UI******id', cookie_app: 'alipaymini' } }],
+    )
+    expect(onlyAlipay.cookieApps).toEqual(['alipaymini'])
+
+    // 2. Cloud115Credentials 已有 alipaymini + Storages 中 cookie_app 缺失/脱敏占位符/无效值 -> 严禁追加 web
+    for (const badApp of ['', undefined, 'al******ni', '******', 'unknown_client']) {
+      const res = extractCloud115CredentialMeta(
+        { openapi: {}, cookies: { alipaymini: 'UI******id' } },
+        [{ type: 'u115', name: '115 主盘', config: { cookie: 'UI******id', ...(badApp !== undefined ? { cookie_app: badApp } : {}) } }],
+      )
+      expect(res.cookieApps).toEqual(['alipaymini'])
+    }
+
+    // 3. 纯旧版遗留配置：Cloud115Credentials 为空 + Storages 仅脱敏 cookie 且未写 cookie_app -> 兼容回退 web
+    const legacyMasked = extractCloud115CredentialMeta(
+      { openapi: {}, cookies: {} },
+      [{ type: 'u115', name: '115 主盘', config: { cookie: 'UI******id' } }],
+    )
+    expect(legacyMasked.cookieApps).toEqual(['web'])
+
+    // 4. 纯旧版明文配置：Cloud115Credentials 为空 + Storages 明文 UID=R2 且未写 cookie_app -> 按 UID 推断 alipaymini
+    const legacyPlainAlipay = extractCloud115CredentialMeta(
+      {},
+      [{ type: 'u115', name: '115 主盘', config: { cookie: 'UID=10001_R2_test; CID=testcid; SEID=testseid' } }],
+    )
+    expect(legacyPlainAlipay.cookieApps).toEqual(['alipaymini'])
+    expect(legacyPlainAlipay.cookies.alipaymini).toBe('UID=10001_R2_test; CID=testcid; SEID=testseid')
+
+    // 5. 多终端共存（web + alipaymini）准确展示两者
+    const multiApps = extractCloud115CredentialMeta(
+      { openapi: {}, cookies: { web: 'UI******01', alipaymini: 'UI******02' } },
+      [{ type: 'u115', name: '115 主盘', config: { cookie: 'UI******02', cookie_app: 'alipaymini' } }],
+    )
+    expect(multiApps.cookieApps).toEqual(['web', 'alipaymini'])
+  })
+
+  it('Issue #228: Cloud115QrPanel 仅登录 alipaymini 时自动同步选中支付宝小程序，且用户手动切换终端后不被覆盖', async () => {
+    const savedAlipayCookie = 'UID=10001_R2_test; CID=testcid; SEID=testseid'
+    const origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+
+    try {
+      vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+        if (url === 'cloud/guard') {
+          return {
+            has_openapi: false,
+            has_cookie: true,
+          }
+        }
+        if (url === 'system/setting/Cloud115Credentials?reveal=all') {
+          return {
+            success: true,
+            data: {
+              value: {
+                openapi: {},
+                cookies: { alipaymini: savedAlipayCookie },
+              },
+            },
+          }
+        }
+        return { success: true, data: {} }
+      }) as any)
+
+      const { rerender } = render(<Cloud115QrPanel defaultMode="cookie" />)
+
+      // 1. 加载完成后顶部徽章仅显示支付宝小程序，且下方标题与终端下拉框自动同步为 alipaymini
+      expect(await screen.findByText(/已登录 \(支付宝小程序\)/)).toBeTruthy()
+      await waitFor(() => {
+        expect(screen.getByText('多端 Cookie 扫码（支付宝小程序）')).toBeTruthy()
+      })
+      const appSelectTrigger = screen.getByRole('combobox', { name: '115 Cookie 终端类型' })
+      expect(appSelectTrigger.textContent).toContain('支付宝小程序')
+
+      // 2. 切至「手动填写」子模式，输入框直接回显已保存的 alipaymini 明文 Cookie
+      fireEvent.click(screen.getByRole('tab', { name: '手动填写' }))
+      expect(await screen.findByText('手动填写 Cookie（支付宝小程序）')).toBeTruthy()
+      const textarea = (await screen.findByLabelText('115 Cookie 明文')) as HTMLTextAreaElement
+      await waitFor(() => {
+        expect(textarea.value).toBe(savedAlipayCookie)
+      })
+
+      // 3. 用户手动切换下拉框到「网页端 (Web)」，后续即使 channelStatus 更新也绝不抢回 alipaymini
+      fireEvent.click(appSelectTrigger)
+      fireEvent.click(await screen.findByRole('option', { name: '网页端 (Web)' }))
+      await waitFor(() => {
+        expect(screen.getByText('手动填写 Cookie（网页端）')).toBeTruthy()
+      })
+      expect(textarea.value).toBe('')
+
+      rerender(
+        <Cloud115QrPanel
+          defaultMode="cookie"
+          channelStatus={{
+            hasOpenAPI: false,
+            hasCookie: true,
+            cookieApps: ['alipaymini'],
+          }}
+        />,
+      )
+      await waitFor(() => {
+        expect(screen.getByText('手动填写 Cookie（网页端）')).toBeTruthy()
+        expect(appSelectTrigger.textContent).toContain('网页端 (Web)')
+      })
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView
+    }
   })
 
   it('SubscribeSeasonDialog 选中/取消季度时三态模式栏常驻渲染避免高度跳动', async () => {
