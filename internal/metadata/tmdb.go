@@ -1410,17 +1410,29 @@ func extractTMDBCertification(kind string, tv tmdbContentRatingsPayload, mv tmdb
 
 // GetSeasonCalendar 拉取 TMDB 指定季的分集 air_date 播出日历（内置 3h LRU 缓存与 singleflight）。
 func (c *TMDBClient) GetSeasonCalendar(ctx context.Context, tmdbID int, seasonNumber int) (*SeasonAirCalendar, error) {
-	return c.getSeasonCalendar(ctx, tmdbID, seasonNumber, false)
+	return c.getSeasonCalendarWithLang(ctx, tmdbID, seasonNumber, "", false)
+}
+
+// GetSeasonCalendarWithLanguage 拉取 TMDB 指定季的分集播出日历，支持可选语言覆盖（留空时回退客户端默认语言）。
+func (c *TMDBClient) GetSeasonCalendarWithLanguage(ctx context.Context, tmdbID int, seasonNumber int, language string) (*SeasonAirCalendar, error) {
+	return c.getSeasonCalendarWithLang(ctx, tmdbID, seasonNumber, language, false)
 }
 
 func (c *TMDBClient) getSeasonCalendar(ctx context.Context, tmdbID int, seasonNumber int, forceRefresh bool) (*SeasonAirCalendar, error) {
+	return c.getSeasonCalendarWithLang(ctx, tmdbID, seasonNumber, "", forceRefresh)
+}
+
+func (c *TMDBClient) getSeasonCalendarWithLang(ctx context.Context, tmdbID int, seasonNumber int, language string, forceRefresh bool) (*SeasonAirCalendar, error) {
 	if tmdbID <= 0 {
 		return nil, errors.New("TMDB ID 必须大于 0")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	lang := c.languageSnapshot()
+	lang := strings.TrimSpace(language)
+	if lang == "" {
+		lang = c.languageSnapshot()
+	}
 	cacheKey := fmt.Sprintf("season:%d:%d:%s", tmdbID, seasonNumber, lang)
 	if !forceRefresh && c.calendarCache != nil {
 		if cached, ok := c.calendarCache.get(cacheKey); ok && cached != nil {

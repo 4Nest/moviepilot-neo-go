@@ -80,6 +80,18 @@ type MediaLibraryExistsGateway interface {
 // ErrLibraryPolicyDenied 表示插件媒体库或封面解析请求触发宿主安全策略拦截（如 SSRF/非法外链/越权路径）。
 var ErrLibraryPolicyDenied = errors.New("媒体库安全策略拒绝访问")
 
+// ErrMetadataNotFound 表示请求的 TMDB 剧集或指定季不存在（Host Bridge 映射为 HTTP 404）。
+var ErrMetadataNotFound = errors.New("未找到对应元数据条目")
+
+// ErrMetadataUnavailable 表示宿主未配置或暂不可用的元数据提供者（Host Bridge 映射为 HTTP 503）。
+var ErrMetadataUnavailable = errors.New("元数据提供者未配置或暂不可用")
+
+// ErrDownloadContextNotFound 表示指定 download_hash 在下载历史中无匹配记录（Host Bridge 映射为 HTTP 404）。
+var ErrDownloadContextNotFound = errors.New("未找到对应下载上下文记录")
+
+// ErrDownloadContextUnavailable 表示宿主下载上下文查询网关未配置（Host Bridge 映射为 HTTP 503）。
+var ErrDownloadContextUnavailable = errors.New("下载上下文查询网关未配置")
+
 // LibraryRequestContext 携带单次媒体库只读能力桥调用的实时插件身份与实时授权目录边界。
 type LibraryRequestContext struct {
 	PluginID    string
@@ -189,6 +201,16 @@ type DoubanMetadataGateway interface {
 // TMDBMatchGateway 可选元数据扩展接口：按标题/年份/类型/季数匹配最佳 TMDB 条目详情。
 type TMDBMatchGateway interface {
 	MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error)
+}
+
+// TMDBEpisodesGateway 可选元数据扩展接口：复用宿主 TMDB 缓存与代理按剧集（可选指定季）查询逐集公开元数据。
+type TMDBEpisodesGateway interface {
+	GetTMDBTVEpisodes(ctx context.Context, tmdbID int, season *int, language string) (*pluginsdk.TMDBTVEpisodesResponse, error)
+}
+
+// DownloadContextGateway 为插件提供按 download_hash 查询严格脱敏只读下载上下文的能力。
+type DownloadContextGateway interface {
+	GetDownloadContext(ctx context.Context, hash string) (*pluginsdk.DownloadContextResponse, error)
 }
 
 // RSSFetchGateway 可选元数据扩展接口：通过宿主 HTTP 客户端（可选复用系统 PROXY_HOST）抓取 RSS XML。
@@ -374,6 +396,7 @@ type Capabilities struct {
 	Config             ConfigStore
 	SystemConfig       domain.SystemConfigStore // 存取 PluginGrants:<id>、PluginRegistries、PluginDownloadProxy、PluginMeta:<id>
 	Downloader         DownloaderGateway
+	DownloadContext    DownloadContextGateway
 	TransferSafety     TransferSafetyProvider
 	TransferHistory    TransferHistoryGateway
 	EmbyUsers          EmbyUserGateway
