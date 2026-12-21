@@ -1614,8 +1614,11 @@ func classifyTVTorrentFilesBatch(
 			videos[r.Index].skipped = true
 			continue
 		}
-		videos[r.Index].parsed = domain.ApplyEpisodeRemap(videos[r.Index].parsed, r, targetSeason)
-		videos[r.Index].remapped = true
+		applied := domain.ApplyEpisodeRemap(videos[r.Index].parsed, r, targetSeason)
+		videos[r.Index].parsed = applied
+		if applied != nil && applied.EpisodeRemapped {
+			videos[r.Index].remapped = true
+		}
 	}
 
 	for _, vc := range videos {

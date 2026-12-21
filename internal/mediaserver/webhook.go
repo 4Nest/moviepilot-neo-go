@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -1165,13 +1166,41 @@ func (p *WebhookProcessor) invokeExecuteDeleteSafe(execCtx context.Context, rec 
 	return p.OnExecuteDelete(execCtx, rec, deleteCloud)
 }
 
+const (
+	maxDeleteLastErrorBytes = 480
+	deleteLastErrorEllipsis = "..."
+)
+
+// truncateValidUTF8Bytes 清洗潜在非法 UTF-8 字节并按完整 rune 边界截断，
+// 确保结果总字节数不超过 maxBytes 且 utf8.ValidString 恒为真（兼容 PG17 严格 UTF-8 校验）。
+func truncateValidUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func sanitizeDeleteLastError(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r", " "), "\n", " "))
-	if len(msg) > 480 {
-		msg = msg[:480] + "..."
+	msg := strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r", " "), "\n", " ")
+	if !utf8.ValidString(msg) {
+		msg = strings.ToValidUTF8(msg, "")
+	}
+	msg = strings.TrimSpace(msg)
+	if len(msg) > maxDeleteLastErrorBytes {
+		msg = truncateValidUTF8Bytes(msg, maxDeleteLastErrorBytes-len(deleteLastErrorEllipsis)) + deleteLastErrorEllipsis
 	}
 	return msg
 }
