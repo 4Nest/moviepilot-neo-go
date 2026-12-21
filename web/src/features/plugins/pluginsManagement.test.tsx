@@ -757,7 +757,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       expect(openLogSpy).toHaveBeenCalledWith({ scope: 'plugin:DemoPlugin' })
     })
 
-    it('EsmPluginMount Shadow DOM 挂载失败支持原地重新挂载与查看插件日志，Community iframe 展示沙箱微标与骨架屏', async () => {
+    it('EsmPluginMount Shadow DOM 挂载失败支持原地重新挂载与查看插件日志，Community iframe 只显示加载骨架屏', async () => {
       let attempt = 0
       const loader = vi.fn(async () => ({
         mount: (el: HTMLElement) => {
@@ -792,7 +792,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
       const { container: c2 } = render(
         <EsmPluginMount pluginId="CommunityDemo" trustLevel="community" assetsVersion="1.0.0" />,
       )
-      expect(screen.getByText('沙箱隔离运行中')).toBeInTheDocument()
+      expect(screen.queryByText('沙箱隔离运行中')).not.toBeInTheDocument()
       expect(screen.getByTestId('community-iframe-skeleton')).toBeInTheDocument()
       const iframe = c2.querySelector('iframe[data-plugin-iframe="CommunityDemo"]') as HTMLIFrameElement
       fireEvent.load(iframe)

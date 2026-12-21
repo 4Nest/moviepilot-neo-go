@@ -13,6 +13,7 @@ import {
   RotateCw,
   ScrollText,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   Trash2,
 } from 'lucide-react'
@@ -30,6 +31,10 @@ import {
   QueryErrorState,
   Skeleton,
   StatusDot,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
   cn,
   toast,
 } from '@/design-system'
@@ -37,7 +42,7 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { getInstalledPlugin, isPluginPendingGrant, isPluginUIESMAuthorized, rollbackPlugin } from '@/api/plugins'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
-import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
+import { EsmPluginMount, usesSandboxIframe } from '@/plugin-runtime/EsmPluginMount'
 import { useUIStore } from '@/stores/uiStore'
 import { PluginPermissionDialog } from './PluginPermissionDialog'
 import { PluginTrustBadge } from './PluginTrustBadge'
@@ -54,6 +59,7 @@ export default function PluginDetailPage() {
   const [rollbackOpen, setRollbackOpen] = useState(false)
   const [resetOpen, setResetOpen] = useState(false)
   const [uninstallOpen, setUninstallOpen] = useState(false)
+  const [panelRevision, setPanelRevision] = useState(0)
 
   // 切换插件详情路由时立即关闭页面内弹窗，避免跨插件误触发确认操作
   useEffect(() => {
@@ -175,6 +181,12 @@ export default function PluginDetailPage() {
             : isActive
               ? '未启用'
               : '已停止'
+  const sandboxPanel = useCustomMount && usesSandboxIframe(pluginId, plugin?.trust_level, mountProtocol)
+  const refreshPanel = () => {
+    setPanelRevision(value => value + 1)
+    void metaQ.refetch()
+    void pageSchemaQ.refetch()
+  }
 
   return (
     <div className="space-y-4">
@@ -224,6 +236,34 @@ export default function PluginDetailPage() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {useCustomMount && (
+            <TooltipProvider>
+              {sandboxPanel && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span
+                      role="img"
+                      tabIndex={0}
+                      aria-label="沙箱隔离运行中"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--status-ok)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+                    >
+                      <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>沙箱隔离运行中：插件无法读取主站登录态与本地存储。</TooltipContent>
+                </Tooltip>
+              )}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button size="icon" variant="ghost" onClick={refreshPanel} aria-label="刷新插件界面">
+                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>刷新插件界面，重新挂载当前面板。</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
+
           <Button size="sm" variant="ghost" onClick={() => openLogModal({ scope: `plugin:${pluginId}` })}>
             <ScrollText className="h-3.5 w-3.5" />
             日志
@@ -264,12 +304,7 @@ export default function PluginDetailPage() {
                       : '启动进程'}
                 </DropdownMenuItem>
               )}
-              <DropdownMenuItem
-                onSelect={() => {
-                  void metaQ.refetch()
-                  void pageSchemaQ.refetch()
-                }}
-              >
+              <DropdownMenuItem onSelect={refreshPanel}>
                 <RefreshCw className={cn('h-3.5 w-3.5', (metaQ.isFetching || pageSchemaQ.isFetching) && 'animate-spin')} />
                 刷新界面
               </DropdownMenuItem>
@@ -413,7 +448,7 @@ export default function PluginDetailPage() {
           </div>
         ) : useCustomMount ? (
           <EsmPluginMount
-            key={pluginId}
+            key={`${pluginId}:${panelRevision}`}
             pluginId={pluginId}
             esmUrl={rawEsmEntry}
             esmCss={rawEsmCss}

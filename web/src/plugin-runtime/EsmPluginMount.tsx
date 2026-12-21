@@ -1,7 +1,7 @@
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
-import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react'
 import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { useAuthStore } from '@/stores/authStore'
@@ -150,6 +150,10 @@ function resolveEffectiveTrustLevel(pluginId: string, trustLevel?: PluginTrustLe
     return 'official'
   }
   return 'community'
+}
+
+export function usesSandboxIframe(pluginId: string, trustLevel?: PluginTrustLevel, mountProtocol?: string): boolean {
+  return resolveEffectiveTrustLevel(pluginId, trustLevel) === 'community' || mountProtocol === 'iframe'
 }
 
 function extractMountFn(mod: EsmModuleExports): {
@@ -634,27 +638,6 @@ function CommunityIframeMount({
 
   return (
     <div className="w-full min-w-0 space-y-3">
-      {/* 极简沙箱隔离状态条 */}
-      <div className="flex items-center justify-between gap-2 px-1">
-        <span
-          title="社区插件运行于无同源权限（无 allow-same-origin）的沙箱 iframe 中，无法读取主站登录态与本地存储"
-          className="inline-flex items-center gap-1.5 mp-text-ui font-medium text-[var(--fg-muted)]"
-        >
-          <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)] shrink-0" />
-          <span>沙箱隔离运行中</span>
-        </span>
-        <Button
-          size="xs"
-          variant="ghost"
-          onClick={handleReload}
-          title="重新挂载沙箱界面"
-          className="h-6 px-2 mp-text-ui"
-        >
-          <RefreshCw className="h-3 w-3" />
-          重新挂载
-        </Button>
-      </div>
-
       {loadTimedOut && !iframeLoaded && (
         <InlineNote tone="warn" icon={<AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />}>
           <div className="flex flex-wrap items-center justify-between gap-2 w-full">
@@ -797,7 +780,7 @@ function EsmPluginMountInner({
   }, [pluginId, queryClient])
 
   const effectiveTrust = resolveEffectiveTrustLevel(pluginId, trustLevel)
-  const useSandboxIframe = effectiveTrust === 'community' || mountProtocol === 'iframe'
+  const useSandboxIframe = usesSandboxIframe(pluginId, trustLevel, mountProtocol)
 
   useEffect(() => {
     if (effectiveTrust === 'community' && mountProtocol && mountProtocol !== 'iframe') {
