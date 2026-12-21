@@ -1273,7 +1273,6 @@ export default function SettingsPage() {
       )
       if (ok) {
         setCloudSuiteEnabled(nextEnabled)
-        queryClient.setQueryData(['system', 'setting', 'CloudSuiteEnabled'], nextEnabled)
         void queryClient.invalidateQueries({ queryKey: ['cloud'] })
         void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
       }
@@ -1705,6 +1704,19 @@ export default function SettingsPage() {
           .map(v => Number(v))
           .filter(id => Number.isInteger(id) && id > 0)
         queryClient.setQueryData(['system', 'setting', 'IndexerSites'], parsedIds)
+      }
+      if (key === 'CloudSuiteEnabled' && typeof payload === 'boolean') {
+        queryClient.setQueryData(['system', 'setting', 'CloudSuiteEnabled'], payload)
+        queryClient.setQueryData(['system', 'settings-hydration'], (prev: any) => {
+          if (!prev || typeof prev !== 'object' || !prev.values || typeof prev.values !== 'object') return prev
+          return {
+            ...prev,
+            values: {
+              ...prev.values,
+              cloudSuiteEnabledRaw: payload,
+            },
+          }
+        })
       }
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'setting', key] })
@@ -2315,6 +2327,7 @@ export default function SettingsPage() {
         }
         setField('plex_local_refresh', extra.plexLocalRefresh)
         void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+        void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       }
       setMsModal({ open: false, index: -1, item: null })
       toast.success(`已保存媒体服务器 ${next.name}`)

@@ -3092,4 +3092,99 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       expect(screen.getByRole('switch', { name: '启用 Emby 同步删除' })).not.toBeDisabled()
     })
   })
+
+  it('BUG-03 双向闭环：/settings 关闭 CloudSuiteEnabled 后在 /cloud 重启，15s 内切回 /settings 保持开启态不回弹', async () => {
+    let suiteEnabled = true
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: suiteEnabled } }
+      }
+      if (url === 'system/setting/Storages') {
+        return { data: { value: [{ name: '本地存储', type: 'local', config: { path: '/media' } }] } }
+      }
+      if (url === 'system/env') {
+        return { data: {} }
+      }
+      if (url === 'cloud/guard') {
+        return { data: { state: 'healthy', has_openapi: true, has_cookie: true, p0_queue: 0, p1_queue: 0, p2_queue: 0 } }
+      }
+      if (url === 'cloud/139/status') {
+        return { configured: false }
+      }
+      if (url === 'mediaproxy/metrics') {
+        return { enabled: false, listen_port: 8097, requests_today: 0 }
+      }
+      if (url === 'cloud/offline/tasks' || url === 'cloud/emby-delete-confirm') {
+        return { items: [] }
+      }
+      return { data: { value: [] } }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (url: string, body: any) => {
+      if (url === 'system/setting/CloudSuiteEnabled') {
+        suiteEnabled = Boolean(body)
+        return { success: true }
+      }
+      return { success: true }
+    }) as any)
+
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 15_000 },
+        mutations: { retry: false },
+      },
+    })
+
+    // 1. 先在 /settings?tab=system 关闭云盘与 STRM 链路总开关
+    const firstSettings = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/settings?tab=system']}>
+            <SettingsPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+    const switchEl = await screen.findByRole('switch', { name: '启用云盘与 STRM 链路' })
+    expect(switchEl.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(switchEl)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/CloudSuiteEnabled', false)
+      expect(switchEl.getAttribute('aria-checked')).toBe('false')
+    })
+
+    // 2. 15s 内切至 /cloud，展示关闭态并点击「启用云盘与 STRM」
+    firstSettings.unmount()
+    const cloudView = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/cloud']}>
+            <CloudWorkbenchPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText('云盘与 STRM 链路已关闭')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /启用云盘与 STRM/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/CloudSuiteEnabled', true)
+      expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(true)
+    })
+
+    // 3. 15s 内切回 /settings?tab=system，开关保持开启态不回弹
+    cloudView.unmount()
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/settings?tab=system']}>
+            <SettingsPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+    const reopenedSwitch = await screen.findByRole('switch', { name: '启用云盘与 STRM 链路' })
+    expect(reopenedSwitch.getAttribute('aria-checked')).toBe('true')
+    await waitFor(() => {
+      expect(reopenedSwitch.getAttribute('aria-checked')).toBe('true')
+    })
+  })
 })

@@ -505,12 +505,23 @@ export default function CloudWorkbenchPage() {
     },
     onSuccess: nextEnabled => {
       queryClient.setQueryData(['system', 'setting', 'CloudSuiteEnabled'], nextEnabled)
+      queryClient.setQueryData(['system', 'settings-hydration'], (prev: any) => {
+        if (!prev || typeof prev !== 'object' || !prev.values || typeof prev.values !== 'object') return prev
+        return {
+          ...prev,
+          values: {
+            ...prev.values,
+            cloudSuiteEnabledRaw: nextEnabled,
+          },
+        }
+      })
       if (nextEnabled) {
         setShowStoragesWhenDisabled(false)
         toast.success('已启用云盘与 STRM 链路')
       } else {
         toast.success('已关闭云盘与 STRM 链路，后台巡检、离线同步与 302 反代已暂停')
       }
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud'] })
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     },
@@ -1035,6 +1046,7 @@ export default function CloudWorkbenchPage() {
       toast.success('115 速率与风控参数已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存 115 速率与风控配置失败'),
@@ -1114,6 +1126,8 @@ export default function CloudWorkbenchPage() {
       latestNeoWarpServerRef.current = savedSnapshot
       toast.success('Neo-Warp 302 反代配置已保存')
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存 Neo-Warp 302 反代配置失败'),
   })
@@ -1208,6 +1222,7 @@ export default function CloudWorkbenchPage() {
       toast.success(res?.message || '存量 STRM 格式转换已完成（已保持修改时间不变）')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => {
       if (err instanceof Error && err.name === 'AbortError') {
@@ -1275,6 +1290,7 @@ export default function CloudWorkbenchPage() {
       toast.success('STRM 与云端变更同步策略已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存 STRM 与云端变更同步策略失败'),
   })
@@ -1778,6 +1794,7 @@ export default function CloudWorkbenchPage() {
         void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
         void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
         void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+        void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
         void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
         if (needUpload) {
           await saveUploadPolicyMut.mutateAsync()
