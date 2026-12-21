@@ -8,6 +8,7 @@ import { useUIStore } from '@/stores/uiStore'
 import CloudWorkbenchPage from './CloudWorkbenchPage'
 import { StrmManagementTab } from './StrmManagementTab'
 import { SyncDeleteTab } from './SyncDeleteTab'
+import SettingsPage from '@/features/settings/SettingsPage'
 
 // jsdom 不实现 scrollIntoView，Radix Select 展开时需要该原型方法
 if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
@@ -1746,6 +1747,258 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     fireEvent.click(screen.getByRole('button', { name: /启用云盘与 STRM/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('system/setting/CloudSuiteEnabled', true)
+    })
+  })
+
+  it('BUG-03 回归：/cloud 开启 CloudSuiteEnabled 后同步并失效 settings-hydration 缓存，15s 内返回 /settings 不回弹', async () => {
+    let suiteEnabled = false
+    let batchFetchCount = 0
+
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'system/setting/CloudSuiteEnabled') {
+        return { data: { value: suiteEnabled } }
+      }
+      if (endpoint === 'system/settings/batch') {
+        batchFetchCount += 1
+        return {
+          data: {
+            values: {
+              Downloaders: [],
+              MediaServers: [],
+              Storages: [{ name: '本地存储', type: 'local', config: { path: '/media' } }],
+              U115StrmConfig: {},
+              Cloud115Config: {},
+              ExtModelConfig: {},
+              Notifications: [],
+              Directories: [],
+              CustomIdentifiers: [],
+              CustomReleaseGroups: [],
+              WordsSyncSources: [],
+              TransferExcludeTags: [],
+              TransferExcludeWords: [],
+              StructuredFilterProfiles: [],
+              CustomFilterRules: [],
+              TorrentsPriority: ['torrent', 'site', 'seeder'],
+              IndexerSites: [],
+              RssSites: [],
+              NotificationSwitchs: [],
+              SubscribeCategoryRules: [],
+              SubscribeDownloadBackfill: [],
+              SiteNetwork: {},
+              MountedLocalDiskDeleteEmptyDirs: false,
+              TransferMediaInfoProbe: false,
+              SearchStrategy: {},
+              FilterSubscribeStrategy: {},
+              SEARCH_SOURCE: 'themoviedb',
+              SearchFilterRuleGroups: [],
+              SubscribeFilterRuleGroups: [],
+              BestVersionFilterRuleGroups: [],
+              NotificationTemplates: {},
+              PlexPartialRefresh: false,
+              CloudSuiteEnabled: suiteEnabled,
+            },
+          },
+        }
+      }
+      if (endpoint === 'system/env') {
+        return { data: {} }
+      }
+      if (endpoint === 'system/setting/Storages') {
+        return { data: { value: [{ name: '本地存储', type: 'local', config: { path: '/media' } }] } }
+      }
+      if (endpoint === 'mediaproxy/config') {
+        return { data: {} }
+      }
+      if (endpoint === 'mediaproxy/metrics') {
+        return { enabled: false, listen_port: 8097, requests_today: 0 }
+      }
+      if (endpoint === 'cloud/guard') {
+        return { data: { state: 'healthy', has_openapi: true, has_cookie: true, p0_queue: 0, p1_queue: 0, p2_queue: 0 } }
+      }
+      if (endpoint === 'cloud/139/status') {
+        return { configured: false }
+      }
+      if (endpoint === 'cloud/offline/tasks' || endpoint === 'cloud/emby-delete-confirm') {
+        return { items: [] }
+      }
+      return { data: {} }
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string, body: any) => {
+      if (endpoint === 'system/setting/CloudSuiteEnabled') {
+        suiteEnabled = Boolean(body)
+        return { success: true }
+      }
+      return { success: true }
+    }) as any)
+
+    // 复现生产环境全局 15s staleTime 配置，并预置来自 /settings 的旧水合缓存（关闭态）
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 15_000 },
+        mutations: { retry: false },
+      },
+    })
+    qc.setQueryData(['system', 'settings-hydration'], {
+      values: { cloudSuiteEnabledRaw: false },
+      failedKeys: [],
+    })
+    qc.setQueryData(['system', 'env'], {})
+
+    const cloudView = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/cloud']}>
+            <CloudWorkbenchPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('云盘与 STRM 链路已关闭')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /启用云盘与 STRM/ }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/CloudSuiteEnabled', true)
+      expect(qc.getQueryData(['system', 'setting', 'CloudSuiteEnabled'])).toBe(true)
+      expect(
+        (qc.getQueryData(['system', 'settings-hydration']) as { values?: { cloudSuiteEnabledRaw?: boolean } } | undefined)
+          ?.values?.cloudSuiteEnabledRaw,
+      ).toBe(true)
+      expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(true)
+    })
+
+    // 模拟 15s 缓存有效期内切回 /settings?tab=system：首帧与重拉后均保持开启，绝不回弹为关闭
+    cloudView.unmount()
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/settings?tab=system']}>
+            <SettingsPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    const suiteSwitch = await screen.findByRole('switch', { name: '启用云盘与 STRM 链路' })
+    expect(suiteSwitch.getAttribute('aria-checked')).toBe('true')
+    await waitFor(() => {
+      expect(batchFetchCount).toBeGreaterThanOrEqual(1)
+    })
+    expect(suiteSwitch.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('同源缓存失效：保存 STRM 策略与 302 反代配置后同步失效 settings-hydration 与 system/env 缓存', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'system/setting/CloudSuiteEnabled') return { data: { value: true } }
+      if (endpoint === 'system/setting/Storages') return { data: { value: [] } }
+      if (endpoint === 'cloud/guard') {
+        return { data: { state: 'healthy', has_openapi: true, has_cookie: true, p0_queue: 0, p1_queue: 0, p2_queue: 0 } }
+      }
+      if (endpoint === 'cloud/139/status') return { configured: false }
+      if (endpoint === 'mediaproxy/metrics') return { enabled: true, listen_port: 8097, requests_today: 0 }
+      if (endpoint === 'mediaproxy/config') {
+        return {
+          data: {
+            listen_addr: ':8097',
+            server_name: 'Emby',
+            server_type: 'emby',
+            upstream_url: 'http://127.0.0.1:8096',
+          },
+        }
+      }
+      if (endpoint === 'system/setting/MediaServers') {
+        return { data: { value: [{ name: 'Emby', type: 'emby', config: { host: 'http://127.0.0.1:8096' } }] } }
+      }
+      if (endpoint === 'system/setting/U115StrmConfig') {
+        return {
+          data: {
+            value: {
+              channel_priority: 'cookie_first',
+              api_qps: 2.5,
+              downurl_qps: 1,
+              cloudguard_cooldown_min: 30,
+              strm_output_dir: '/media/strm',
+              strm_url_template: '',
+              lifeevent_interval_sec: 120,
+              audit_12libs_cron: '0 4 * * *',
+              strm_follow_subtitles: true,
+            },
+          },
+        }
+      }
+      if (endpoint === 'cloud/strm/overview') {
+        return { data: { config: { strm_output_dir: '/media/strm' }, total_strm: 0 } }
+      }
+      if (endpoint === 'cloud115/upload-policy') {
+        return { data: { non_rapid_strategy: 'direct', check_instant_upload: true, max_upload_tasks: 2 } }
+      }
+      if (endpoint === 'cloud/emby-delete-confirm' || endpoint === 'cloud/offline/tasks') {
+        return { items: [] }
+      }
+      return { data: {} }
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 15_000 }, mutations: { retry: false } },
+    })
+    qc.setQueryData(['system', 'settings-hydration'], { values: {}, failedKeys: [] })
+    qc.setQueryData(['system', 'env'], { NEOWARP_PORT: 8097 })
+
+    // 1. 保存 STRM 策略后应失效 ['system', 'settings-hydration']
+    const settingsView = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/cloud?tab=settings']}>
+            <CloudWorkbenchPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    const strmDirInput = (await screen.findByDisplayValue('/media/strm')) as HTMLInputElement
+    fireEvent.change(strmDirInput, { target: { value: '/media/strm-next' } })
+    const saveBar = await screen.findByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/U115StrmConfig',
+        expect.objectContaining({ strm_output_dir: '/media/strm-next' }),
+      )
+      expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(true)
+    })
+
+    // 2. 重置预置缓存后保存 Neo-Warp 302 反代配置，应同时失效 ['system', 'settings-hydration'] 与 ['system', 'env']
+    settingsView.unmount()
+    qc.setQueryData(['system', 'settings-hydration'], { values: {}, failedKeys: [] })
+    qc.setQueryData(['system', 'env'], { NEOWARP_PORT: 8097 })
+    expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(false)
+    expect(qc.getQueryState(['system', 'env'])?.isInvalidated).toBe(false)
+
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/cloud?tab=neowarp']}>
+            <CloudWorkbenchPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    const urlInput = (await screen.findByDisplayValue('http://127.0.0.1:8096')) as HTMLInputElement
+    fireEvent.change(urlInput, { target: { value: 'http://127.0.0.1:8098' } })
+    const warpSaveBar = await screen.findByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(warpSaveBar).getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'mediaproxy/config',
+        expect.objectContaining({ upstream_url: 'http://127.0.0.1:8098' }),
+      )
+      expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(true)
+      expect(qc.getQueryState(['system', 'env'])?.isInvalidated).toBe(true)
     })
   })
 })
