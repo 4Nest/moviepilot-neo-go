@@ -1957,6 +1957,9 @@ func (m *Manager) InvokeEpisodeRemap(ctx context.Context, in domain.EpisodeRemap
 				if !valid {
 					continue
 				}
+				if prev, has := resultsByPos[pos]; has {
+					norm = domain.MergeEpisodeRemapResult(prev, norm)
+				}
 				resultsByPos[pos] = norm
 				curItems[pos] = domain.ApplyEpisodeRemapResultToInput(curItems[pos], norm)
 			}

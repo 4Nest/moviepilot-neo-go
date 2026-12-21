@@ -261,3 +261,95 @@ func TestInvokeEpisodeRemap_404AndTimeoutCircuitBreakDoNotBlockOthers(t *testing
 		t.Fatalf("缺少超时熔断 WARN 日志:\n%s", joined)
 	}
 }
+
+func TestInvokeEpisodeRemap_PartialFieldChainingPreservesUpstreamSeason(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	pluginsDir := filepath.Join(tmpDir, "plugins")
+	_ = os.MkdirAll(pluginsDir, 0o755)
+
+	mgr, err := NewManager(Config{
+		PluginsDir: pluginsDir,
+		ConfigDir:  tmpDir,
+	}, Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Shutdown(ctx)
+
+	// 插件 A（Order=10）：仅修正季号为 BeginSeason=2，不修改集号
+	srvSeasonOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req pluginsdk.EpisodeRemapRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s2 := 2
+		_ = json.NewEncoder(w).Encode(pluginsdk.EpisodeRemapResponse{
+			Results: []pluginsdk.EpisodeRemapResult{{
+				Index:       req.Items[0].Index,
+				Updated:     true,
+				Source:      "SeasonPlugA",
+				BeginSeason: &s2,
+			}},
+		})
+	}))
+	defer srvSeasonOnly.Close()
+
+	// 插件 B（Order=20）：基于上游已更新的 BeginSeason=2，仅修正集号为 BeginEpisode=1（未重复填 BeginSeason）
+	var sawUpstreamSeason2 atomic.Bool
+	srvEpisodeOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req pluginsdk.EpisodeRemapRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.Items) == 1 && req.Items[0].BeginSeason != nil && *req.Items[0].BeginSeason == 2 {
+			sawUpstreamSeason2.Store(true)
+		}
+		e1 := 1
+		_ = json.NewEncoder(w).Encode(pluginsdk.EpisodeRemapResponse{
+			Results: []pluginsdk.EpisodeRemapResult{{
+				Index:        req.Items[0].Index,
+				Updated:      true,
+				Source:       "EpisodePlugB",
+				BeginEpisode: &e1,
+			}},
+		})
+	}))
+	defer srvEpisodeOnly.Close()
+
+	attachMockRemapPlugin(mgr, "PlugB", 20, srvEpisodeOnly)
+	attachMockRemapPlugin(mgr, "PlugA", 10, srvSeasonOnly)
+
+	s1, e13, s2Target := 1, 13, 2
+	orig := &domain.ParsedMedia{
+		OrgString:    "StarlightChronicle S01E13 1080p",
+		Type:         domain.MediaTypeTV,
+		BeginSeason:  &s1,
+		EndSeason:    &s1,
+		BeginEpisode: &e13,
+		EndEpisode:   &e13,
+		EpisodeList:  []int{13},
+		TotalEpisode: 1,
+	}
+
+	out := mgr.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+		Scene: "search",
+		Items: []domain.EpisodeRemapItemInput{
+			domain.BuildEpisodeRemapItemInput(0, orig.OrgString, "", "", orig, nil, 0, &s2Target, "", ""),
+		},
+	})
+	if !sawUpstreamSeason2.Load() {
+		t.Fatalf("下游插件 B 必须收到上游插件 A 修正后的 BeginSeason=2")
+	}
+	if len(out.Results) != 1 {
+		t.Fatalf("期望返回 1 条合并结果，实际=%+v", out.Results)
+	}
+	finalParsed := domain.ApplyEpisodeRemap(orig, out.Results[0], &s2Target)
+	if finalParsed.BeginSeason == nil || *finalParsed.BeginSeason != 2 ||
+		finalParsed.BeginEpisode == nil || *finalParsed.BeginEpisode != 1 ||
+		finalParsed.SeasonEpisode != "S02E01" {
+		t.Fatalf("多插件 A改季+B改集 链式合并后必须得到 S02E01（绝不可退回 S01E01），实际 parsed=%+v res=%+v", finalParsed, out.Results[0])
+	}
+}

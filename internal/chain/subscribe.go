@@ -9656,7 +9656,7 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 	if len(parsed.EpisodeList) > 0 {
 		out := append([]int(nil), parsed.EpisodeList...)
 		sort.Ints(out)
-		if strings.TrimSpace(sub.EpisodeOffset) != "" {
+		if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -9672,7 +9672,7 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 		for ep := start; ep <= end; ep++ {
 			out = append(out, ep)
 		}
-		if strings.TrimSpace(sub.EpisodeOffset) != "" {
+		if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -9711,7 +9711,7 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 			for ep := 1; ep <= packCount; ep++ {
 				out = append(out, ep)
 			}
-			if strings.TrimSpace(sub.EpisodeOffset) != "" {
+			if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 				out = applyEpisodeOffset(sub.EpisodeOffset, out)
 			}
 			isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -10071,7 +10071,7 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 		return false, fmt.Sprintf("季号不匹配（订阅 S%02d，跨季映射未包含该季）", sub.Season)
 	}
 	full := tor.Title + " " + tor.Description
-	hasEpisodeOffset := strings.TrimSpace(sub.EpisodeOffset) != ""
+	hasEpisodeOffset := strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped
 	// 当 S02+ 订阅配置了实质性的绝对集数归位偏移（典型如 EP-10 / -12 / -24，使原始绝对集数向下映射至本季有效正集号 1 <= mapped < rawEp）时，
 	// 放行未标注季号的绝对集数候选；同时严格拦截恒等/零偏移（如 EP+0）、前季旧集（mapped <= 0）以及无集号合集。
 	canMatchByAbsoluteEpisodeOffset := func() bool {

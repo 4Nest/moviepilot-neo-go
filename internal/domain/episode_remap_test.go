@@ -159,3 +159,52 @@ func TestApplyEpisodeRemap_CrossSeasonSegments(t *testing.T) {
 		}
 	})
 }
+
+func TestMergeEpisodeRemapResult_PartialDimensions(t *testing.T) {
+	// 插件 A 仅修正季号为 S02，插件 B 仅修正集号为 E01
+	prev, ok := NormalizeEpisodeRemapResult(EpisodeRemapItemResult{
+		Index:       0,
+		Updated:     true,
+		Source:      "PlugA",
+		BeginSeason: intPtr(2),
+	})
+	if !ok {
+		t.Fatalf("prev 归一化失败")
+	}
+	next, ok := NormalizeEpisodeRemapResult(EpisodeRemapItemResult{
+		Index:        0,
+		Updated:      true,
+		Source:       "PlugB",
+		BeginEpisode: intPtr(1),
+	})
+	if !ok {
+		t.Fatalf("next 归一化失败")
+	}
+
+	merged := MergeEpisodeRemapResult(prev, next)
+	if !merged.Updated || merged.BeginSeason == nil || *merged.BeginSeason != 2 || merged.EndSeason == nil || *merged.EndSeason != 2 {
+		t.Fatalf("合并后丢失上游季号: %+v", merged)
+	}
+	if merged.BeginEpisode == nil || *merged.BeginEpisode != 1 || merged.EndEpisode == nil || *merged.EndEpisode != 1 || !reflect.DeepEqual(merged.EpisodeList, []int{1}) {
+		t.Fatalf("合并后集号不正确: %+v", merged)
+	}
+
+	orig := &ParsedMedia{
+		Type:         MediaTypeTV,
+		BeginSeason:  intPtr(1),
+		EndSeason:    intPtr(1),
+		BeginEpisode: intPtr(13),
+		EndEpisode:   intPtr(13),
+		EpisodeList:  []int{13},
+	}
+	applied := ApplyEpisodeRemap(orig, merged, intPtr(2))
+	if !applied.EpisodeRemapped || *applied.BeginSeason != 2 || *applied.BeginEpisode != 1 || applied.SeasonEpisode != "S02E01" {
+		t.Fatalf("合并后应用到 ParsedMedia 期望 S02E01 且 EpisodeRemapped=true，实际=%+v", applied)
+	}
+
+	// 反向验证：上游改集 + 下游改季，同样完整保留两个维度
+	mergedRev := MergeEpisodeRemapResult(next, prev)
+	if mergedRev.BeginSeason == nil || *mergedRev.BeginSeason != 2 || mergedRev.BeginEpisode == nil || *mergedRev.BeginEpisode != 1 {
+		t.Fatalf("反向合并丢失维度: %+v", mergedRev)
+	}
+}

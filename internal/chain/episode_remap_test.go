@@ -224,3 +224,83 @@ func TestIssue224_TorrentMultiFileSelectionBatchEpisodeRemap(t *testing.T) {
 		t.Fatalf("期望勾选目标季 S02 E01 下载，实际 wanted=%v excluded=%v", plan.wantedEpisodes, plan.excludedEpisodes)
 	}
 }
+
+func TestIssue224_EpisodeRemapSkipsDoubleEpisodeOffset(t *testing.T) {
+	ctx := context.Background()
+	_, subRepo, closeDB := openFix2KChainDB(t)
+	defer closeDB()
+
+	// 订阅同时配置了 Season=2 与 EpisodeOffset="EP-12"；
+	// 当 episode.remap 插件已经把 S01E13 修正为 S02E01 后，订阅 RSS 与搜索链路绝不可再次执行 EP-12（否则 1-12=-11 被丢弃）。
+	sub := &SubscribeRecord{
+		Name:          "StarlightChronicle",
+		Year:          "2026",
+		Type:          domain.MediaTypeTV,
+		TMDBID:        90224,
+		Season:        2,
+		TotalEpisode:  12,
+		StartEpisode:  1,
+		LackEpisode:   12,
+		EpisodeOffset: "EP-12",
+		State:         SubscribeStateRunning,
+	}
+	subID, err := subRepo.CreateSubscribe(ctx, sub)
+	if err != nil {
+		t.Fatalf("CreateSubscribe 失败: %v", err)
+	}
+	sub.ID = subID
+
+	dispatcher := &issue224StubDispatcher{}
+	remap := &issue224AnimeRemapHook{}
+	rec := metainfo.NewEngine(metainfo.ParseOptions{})
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:             subRepo,
+		Dispatcher:       dispatcher,
+		Recognizer:       rec,
+		EpisodeRemapHook: remap,
+	})
+
+	// 1. RSS 路径：S01E13 经插件映射为 S02E01，跳过 EpisodeOffset 二次减 12，精准命中 E01 并派发
+	rssTor := domain.TorrentInfo{
+		SiteID:    1,
+		SiteName:  "AnimeExample",
+		Title:     "StarlightChronicle S01E13 1080p WEB-DL H265-GROUP",
+		PubDate:   "2026-04-06 20:00:00",
+		TMDBID:    90224,
+		InfoHash:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Enclosure: "https://tracker.example.test/offset-e13.torrent",
+	}
+	selected, err := sc.ProcessRSSBatchWithSubs(ctx, []domain.TorrentInfo{rssTor}, []*SubscribeRecord{sub})
+	if err != nil {
+		t.Fatalf("ProcessRSSBatchWithSubs 失败: %v", err)
+	}
+	if selected != 1 {
+		t.Fatalf("配置了 EpisodeOffset 的订阅在插件已修正 S01E13->S02E01 后不应二次偏移丢弃，期望 selected=1，实际=%d", selected)
+	}
+
+	// 2. 订阅直接评估路径（模拟 SearchEngine 已在搜索阶段修正完 ParsedMedia 后送入 SubscribeChain）：
+	// 即使 skipEpisodeRemap / 仅凭 parsed.EpisodeRemapped 标记，extractCandidateEpisodesWithMeta 也不二次应用 EpisodeOffset。
+	s1, e13, s2 := 1, 13, 2
+	rawParsed := &domain.ParsedMedia{
+		OrgString:    "StarlightChronicle S01E13 1080p",
+		Type:         domain.MediaTypeTV,
+		Title:        "StarlightChronicle",
+		BeginSeason:  &s1,
+		BeginEpisode: &e13,
+		EpisodeList:  []int{13},
+	}
+	remappedParsed := domain.ApplyEpisodeRemap(rawParsed, domain.EpisodeRemapItemResult{
+		Index:        0,
+		Updated:      true,
+		BeginSeason:  &s2,
+		BeginEpisode: func() *int { v := 1; return &v }(),
+	}, &s2)
+
+	eps, isPack, _ := extractCandidateEpisodesWithMeta(sub, rssTor, remappedParsed)
+	if isPack || !reflect.DeepEqual(eps, []int{1}) {
+		t.Fatalf("已由 episode.remap 修正的 ParsedMedia 不得再叠加 EpisodeOffset 二次偏移，期望 [1]，实际 eps=%v isPack=%v", eps, isPack)
+	}
+	if okSeason, msg := checkSeasonOnly(sub, rssTor, remappedParsed); !okSeason {
+		t.Fatalf("已修正为 S02 的候选应通过 checkSeasonOnly，实际拒绝: %s", msg)
+	}
+}

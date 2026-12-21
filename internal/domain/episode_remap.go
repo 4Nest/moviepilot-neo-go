@@ -319,6 +319,63 @@ func NormalizeEpisodeRemapResult(res EpisodeRemapItemResult) (EpisodeRemapItemRe
 	return out, hasValidChange
 }
 
+// MergeEpisodeRemapResult 将多插件链式执行中下游插件的局部修正结果叠加到上游累计结果上，
+// 防止下游插件仅修正集号（或仅修正季号）时覆盖丢失上游已修正的另一维度。
+func MergeEpisodeRemapResult(prev, next EpisodeRemapItemResult) EpisodeRemapItemResult {
+	nextNorm, nextValid := NormalizeEpisodeRemapResult(next)
+	if !nextValid {
+		return prev
+	}
+	prevNorm, prevValid := NormalizeEpisodeRemapResult(prev)
+	if !prevValid {
+		return nextNorm
+	}
+	if nextNorm.Skip || len(nextNorm.Segments) > 0 {
+		if nextNorm.Source == "" {
+			nextNorm.Source = prevNorm.Source
+		}
+		return nextNorm
+	}
+
+	merged := EpisodeRemapItemResult{
+		Index:        nextNorm.Index,
+		Updated:      true,
+		Source:       nextNorm.Source,
+		BeginSeason:  cloneIntPtrVal(nextNorm.BeginSeason),
+		EndSeason:    cloneIntPtrVal(nextNorm.EndSeason),
+		SeasonList:   append([]int(nil), nextNorm.SeasonList...),
+		BeginEpisode: cloneIntPtrVal(nextNorm.BeginEpisode),
+		EndEpisode:   cloneIntPtrVal(nextNorm.EndEpisode),
+		EpisodeList:  append([]int(nil), nextNorm.EpisodeList...),
+		TotalEpisode: cloneIntPtrVal(nextNorm.TotalEpisode),
+		Skip:         nextNorm.Skip,
+	}
+	if merged.Source == "" {
+		merged.Source = prevNorm.Source
+	}
+	// 下游未指定季维度时继承上游已修正的季维度
+	if merged.BeginSeason == nil && len(merged.SeasonList) == 0 {
+		merged.BeginSeason = cloneIntPtrVal(prevNorm.BeginSeason)
+		merged.EndSeason = cloneIntPtrVal(prevNorm.EndSeason)
+		if len(prevNorm.SeasonList) > 0 {
+			merged.SeasonList = append([]int(nil), prevNorm.SeasonList...)
+		}
+	}
+	// 下游未指定集维度时继承上游已修正的集维度
+	if merged.BeginEpisode == nil && len(merged.EpisodeList) == 0 {
+		merged.BeginEpisode = cloneIntPtrVal(prevNorm.BeginEpisode)
+		merged.EndEpisode = cloneIntPtrVal(prevNorm.EndEpisode)
+		if len(prevNorm.EpisodeList) > 0 {
+			merged.EpisodeList = append([]int(nil), prevNorm.EpisodeList...)
+		}
+		if merged.TotalEpisode == nil {
+			merged.TotalEpisode = cloneIntPtrVal(prevNorm.TotalEpisode)
+		}
+	}
+	final, _ := NormalizeEpisodeRemapResult(merged)
+	return final
+}
+
 // cloneParsedMediaForRemap 对 ParsedMedia 做防污染拷贝，确保不原地改写任何共享缓存指针。
 func cloneParsedMediaForRemap(src *ParsedMedia) *ParsedMedia {
 	if src == nil {
@@ -439,6 +496,7 @@ func ApplyEpisodeRemap(parsed *ParsedMedia, res EpisodeRemapItemResult, targetSe
 					}
 				}
 				cp.SeasonEpisode = formatRemappedSeasonEpisode(cp)
+				cp.EpisodeRemapped = true
 				return cp
 			}
 		}
@@ -462,6 +520,7 @@ func ApplyEpisodeRemap(parsed *ParsedMedia, res EpisodeRemapItemResult, targetSe
 			cp.TotalEpisode = len(cp.EpisodeList)
 		}
 		cp.SeasonEpisode = formatRemappedSeasonEpisode(cp)
+		cp.EpisodeRemapped = true
 		return cp
 	}
 
@@ -488,6 +547,7 @@ func ApplyEpisodeRemap(parsed *ParsedMedia, res EpisodeRemapItemResult, targetSe
 		cp.TotalEpisode = *norm.TotalEpisode
 	}
 	cp.SeasonEpisode = formatRemappedSeasonEpisode(cp)
+	cp.EpisodeRemapped = true
 	return cp
 }
 

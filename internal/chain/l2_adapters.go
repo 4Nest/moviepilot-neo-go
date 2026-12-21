@@ -1687,7 +1687,7 @@ func classifyTVTorrentFileFromParsed(normPath, baseName string, parsed *domain.P
 			epSet[ep] = struct{}{}
 		}
 	}
-	hasOffset := sub != nil && strings.TrimSpace(sub.EpisodeOffset) != "" && !remapped
+	hasOffset := sub != nil && strings.TrimSpace(sub.EpisodeOffset) != "" && !remapped && (parsed == nil || !parsed.EpisodeRemapped)
 	isS00Sub := sub != nil && isExplicitSpecialSeason(sub)
 	targetSeasonMismatch := func(fileSeason int) bool {
 		if sub == nil {
