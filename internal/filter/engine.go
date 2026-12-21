@@ -723,7 +723,7 @@ var (
 	reFilterTrueHD    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(TrueHD)(?:$|[^A-Za-z])`)
 	reFilterDTSHD     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(DTS-?HD(?:\s*MA)?|DTSHDMA|DTS[:\-]?X(?:MA)?)(?:$|[^A-Za-z])`)
 	reFilterFLAC      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(FLAC)(?:$|[^A-Za-z]|x[1-9](?:$|[^A-Za-z0-9]))`)
-	reFilterCNSub     = regexp.MustCompile(`(?i)[中国國繁简](?:/|\s|\\|\|)?[繁简英粤]|[英简繁](?:/|\s|\\|\|)?[中繁简]|繁體|简体|簡體|[中国國][字配]|国语|國語|中文|中字|简日|繁日|简繁|簡繁|繁体|(?:简|簡|繁|中|汉|漢|官译|官譯).{0,4}(?:内封|內封|内嵌|內嵌|双语|雙語)|(?:内封|內封|内嵌|內嵌).{0,4}(?:官译|官譯|中|简|簡|繁|双语|雙語)|(?:^|[^a-z0-9])(?:chs|cht|jpsc|jptc|big5|zh[-_]?(?:cn|tw|hans|hant))(?:$|[^a-z0-9])`)
+	reFilterCNSub     = regexp.MustCompile(`(?i)[中繁简](?:/|\s|\\|\|)?[繁简英粤]|[英繁简](?:/|\s|\\|\|)?[中繁简]|繁體|简体|簡體|中文|中字|简日|繁日|简繁|簡繁|繁体|双语字幕|雙語字幕|(?:简|簡|繁|中|汉|漢|官译|官譯).{0,4}(?:内封|內封|内嵌|內嵌|双语|雙語)|(?:内封|內封|内嵌|內嵌).{0,4}(?:官译|官譯|中|简|簡|繁|双语|雙語)|(?:^|[^a-z0-9])(?:chs|cht|jpsc|jptc|big5|zh[-._]?(?:cn|tw|hans|hant))(?:$|[^a-z0-9])`)
 	reFilterMandarin  = regexp.MustCompile(`[国國][语語]配音|[国國]配|[国國][语語]`)
 	reFilterCantonese = regexp.MustCompile(`粤语配音|粤语|粵語配音|粵語|粤配|粵配`)
 	reFilter60FPS     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])60fps(?:$|[^A-Za-z0-9])|(?:\D|^)60帧`)
@@ -732,7 +732,8 @@ var (
 	reFilterComplete  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Complete|FIN|FULL)(?:$|[^A-Za-z0-9])|全\d+集|全集|合集|完结|完結`)
 	reFilterBareTS    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(TS)(?:$|[^A-Za-z0-9])`)
 	reFilterDIY       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(DIY)(?:$|[^A-Za-z0-9])`)
-	reFilterNonSubFX  = regexp.MustCompile(`(?:视觉|視覺|电脑|電腦|特技|顶级|頂級|影视|影視|动作|動作|光影|数字|數字|后期|後期)特效|特效(?:大片|镜头|鏡頭|制作|製作|团队|團隊|场景|場景|画面|畫面|师|師|奖|獎|爆棚|炸裂|拉满|震撼)`)
+	reFilterNonSubFX     = regexp.MustCompile(`(?:视觉|視覺|电脑|電腦|特技|顶级|頂級|影视|影視|动作|動作|光影|数字|數字|后期|後期)特效|特效(?:大片|镜头|鏡頭|制作|製作|团队|團隊|场景|場景|画面|畫面|师|師|奖|獎|爆棚|炸裂|拉满|震撼)`)
+	reNegatedCNSubDirect = regexp.MustCompile(`(?i)(?:并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|未收录|未收錄|未附|未内封|未內封|未内嵌|未內嵌|未配|无需|無需|禁止|禁|无|無|非|缺|\bno\b|\bnot\b|\bnon[- ]?)[\s:：/._\-]{0,3}(?:(?:简繁|简体|簡體|繁体|繁體|双语|雙語|特效|中英)[\s/、]*){0,2}(?:中文字幕|简繁字幕|双语字幕|雙語字幕|中字|中文|简繁|简体|簡體|繁体|繁體|字幕|chs|cht|big5)`)
 )
 
 func hasOfficialLabel(labels []string) bool {
