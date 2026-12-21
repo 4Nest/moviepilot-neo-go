@@ -1534,13 +1534,21 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 				writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: ErrMetadataNotFound.Error()})
 				return
 			}
-			if res.Seasons == nil {
-				res.Seasons = []pluginsdk.TMDBSeasonEpisodes{}
+			out := *res
+			if out.Seasons == nil {
+				out.Seasons = []pluginsdk.TMDBSeasonEpisodes{}
 			}
-			if res.Episodes == nil {
-				res.Episodes = []pluginsdk.TMDBEpisodeItem{}
+			if out.Episodes == nil {
+				out.Episodes = []pluginsdk.TMDBEpisodeItem{}
 			}
-			writeBridgeJSON(w, http.StatusOK, res)
+			if len(out.PartialErrors) > 0 {
+				sanitizedPartial := make(map[string]string, len(out.PartialErrors))
+				for k, v := range out.PartialErrors {
+					sanitizedPartial[k] = sanitizeBridgeErrorText(v)
+				}
+				out.PartialErrors = sanitizedPartial
+			}
+			writeBridgeJSON(w, http.StatusOK, &out)
 			return
 		}
 

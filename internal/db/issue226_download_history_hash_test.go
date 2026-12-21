@@ -65,4 +65,39 @@ func TestGetDownloadHistoryByHash(t *testing.T) {
 	if _, found, err := database.GetDownloadHistoryByHash(ctx, "   "); err != nil || found {
 		t.Fatalf("expected empty hash not found without error, got found=%v err=%v", found, err)
 	}
+
+	// 回归断言：旧记录(id1)为小写，新记录(id2)为大写时，必须严格返回最新 id2 而非被小写精确命中截胡
+	const mixedHashLower = "11223344556677889900aabbccddeeff00112233"
+	const mixedHashUpper = "11223344556677889900AABBCCDDEEFF00112233"
+	lowerOldID, err := database.InsertDownloadHistory(ctx, &DownloadHistoryRow{
+		Path:         "/mnt/mock/lower_old.mkv",
+		Type:         "电视剧",
+		Title:        "旧小写记录",
+		DownloadHash: mixedHashLower,
+		Date:         "2025-04-01 10:00:00",
+	})
+	if err != nil {
+		t.Fatalf("insert lowerOld failed: %v", err)
+	}
+	upperNewID, err := database.InsertDownloadHistory(ctx, &DownloadHistoryRow{
+		Path:         "/mnt/mock/upper_new.mkv",
+		Type:         "电视剧",
+		Title:        "新大写记录",
+		DownloadHash: mixedHashUpper,
+		TorrentName:  "Newest.Upper.S02E01.mkv",
+		Date:         "2025-04-07 12:00:00",
+	})
+	if err != nil {
+		t.Fatalf("insert upperNew failed: %v", err)
+	}
+	if upperNewID <= lowerOldID {
+		t.Fatalf("expected upperNewID (%d) > lowerOldID (%d)", upperNewID, lowerOldID)
+	}
+	latestRow, latestFound, err := database.GetDownloadHistoryByHash(ctx, mixedHashLower)
+	if err != nil {
+		t.Fatalf("GetDownloadHistoryByHash(lower query) failed: %v", err)
+	}
+	if !latestFound || latestRow == nil || latestRow.ID != upperNewID || latestRow.Title != "新大写记录" {
+		t.Fatalf("expected latest upper record id=%d, got found=%v row=%+v", upperNewID, latestFound, latestRow)
+	}
 }

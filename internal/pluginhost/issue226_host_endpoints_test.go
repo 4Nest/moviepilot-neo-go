@@ -119,6 +119,23 @@ func TestIssue226_HostBridgeTMDBTVEpisodesAuthValidationAndData(t *testing.T) {
 					},
 				}, nil
 			}
+			// 全剧多季（含 season=0 与 season=1..2；tmdbID=1002 模拟部分季失败夹带上游凭据）
+			if tmdbID == 1002 {
+				return &pluginsdk.TMDBTVEpisodesResponse{
+					TMDBID:       tmdbID,
+					Name:         "Starlight",
+					TotalSeasons: 2,
+					Seasons: []pluginsdk.TMDBSeasonEpisodes{
+						{SeasonNumber: 1, EpisodeCount: 1, Episodes: []pluginsdk.TMDBEpisodeItem{{SeasonNumber: 1, EpisodeNumber: 1, Name: "S1E1", AirDate: "2025-01-05"}}},
+					},
+					Episodes: []pluginsdk.TMDBEpisodeItem{
+						{SeasonNumber: 1, EpisodeNumber: 1, Name: "S1E1", AirDate: "2025-01-05"},
+					},
+					PartialErrors: map[string]string{
+						"2": "proxy connect https://u:p@proxy.invalid:8080 failed: api_key=SECRET_PARTIAL_KEY_999",
+					},
+				}, nil
+			}
 			// 全剧多季（含 season=0 与 season=1..2）
 			return &pluginsdk.TMDBTVEpisodesResponse{
 				TMDBID:       tmdbID,
@@ -232,6 +249,25 @@ func TestIssue226_HostBridgeTMDBTVEpisodesAuthValidationAndData(t *testing.T) {
 	}
 	if outAll.TMDBID != 1001 || len(outAll.Seasons) != 3 || len(outAll.Episodes) != 3 {
 		t.Fatalf("unexpected all seasons response: %+v", outAll)
+	}
+
+	// 6. 回归断言：全剧拉取部分季失败的 partial_errors 必须脱敏 api_key= 与代理 user:pass@
+	recPartial := doReq(http.MethodGet, "/host/v1/metadata/tmdb/tv/1002/episodes", "tok-meta-ok")
+	if recPartial.Code != http.StatusOK {
+		t.Fatalf("partial errors case expected 200, got %d: %s", recPartial.Code, recPartial.Body.String())
+	}
+	rawPartial := recPartial.Body.String()
+	for _, forbidden := range []string{"SECRET_PARTIAL_KEY_999", "u:p@proxy.invalid"} {
+		if strings.Contains(rawPartial, forbidden) {
+			t.Fatalf("partial_errors leaked sensitive credential %q: %s", forbidden, rawPartial)
+		}
+	}
+	var outPartial pluginsdk.TMDBTVEpisodesResponse
+	if err := json.Unmarshal(recPartial.Body.Bytes(), &outPartial); err != nil {
+		t.Fatalf("decode partial response failed: %v", err)
+	}
+	if gotErr := outPartial.PartialErrors["2"]; !strings.Contains(gotErr, "https://******@proxy.invalid:8080") || !strings.Contains(gotErr, "api_key=******") {
+		t.Fatalf("expected sanitized partial_errors[2], got %q", gotErr)
 	}
 }
 
