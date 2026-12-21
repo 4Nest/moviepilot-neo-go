@@ -3676,6 +3676,17 @@ func (a *mcpTransferAdapter) Preview(ctx context.Context, args map[string]any) (
 	if media.Category == "" && a.deps.CategoryMatcher != nil {
 		media.Category = strings.TrimSpace(a.deps.CategoryMatcher.MatchMediaInfo(media))
 	}
+	var remapInvoker domain.EpisodeRemapHookInvoker
+	if a.deps.PluginManager != nil {
+		remapInvoker = a.deps.PluginManager
+	} else if inv, ok := a.deps.PluginHost.(domain.EpisodeRemapHookInvoker); ok {
+		remapInvoker = inv
+	} else if a.deps.TransferChain != nil {
+		remapInvoker = a.deps.TransferChain.EpisodeRemapHook()
+	}
+	if remapInvoker != nil && parsed != nil {
+		parsed, _ = chain.ApplyTransferEpisodeRemap(ctx, remapInvoker, title, "", parsed, media, 0, nil, strings.TrimSpace(parsed.EpisodeGroup))
+	}
 
 	ext := metainfo.ExtractSafeMediaExt(title)
 	if ext == "" {

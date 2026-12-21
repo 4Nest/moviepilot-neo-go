@@ -613,6 +613,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		} else {
 			pluginMgr = pm
 			authSvc.SetPluginHooks(pluginMgr)
+			searchChain.SetEpisodeRemapHook(pluginMgr)
+			transferChain.SetEpisodeRemapHook(pluginMgr)
+			dlAdapter.WithEpisodeRemapHook(pluginMgr)
 			if err := pluginMgr.StartAll(ctx); err != nil {
 				sysLog.WarnContext(ctx, "启动外挂插件子进程存在警告", "error", err.Error())
 			}
@@ -621,8 +624,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	// 14. 初始化 SubscribeChain（接通 EventBus 全通道入库自动回消，并回填插件宿主订阅能力）
 	var pluginHooks domain.PluginHookInvoker
+	var episodeRemapHooks domain.EpisodeRemapHookInvoker
+	var transferRenameHooks domain.TransferRenameHookInvoker
 	if pluginMgr != nil {
 		pluginHooks = pluginMgr
+		episodeRemapHooks = pluginMgr
+		transferRenameHooks = pluginMgr
 	}
 	subNowFunc := opts.NowFunc
 	if subNowFunc == nil {
@@ -649,9 +656,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		LibraryChecker: libraryChecker,
 		Recognizer:     recognizer,
 		Filter:      torrentFilter,
-		StrmStore:   database,
-		PluginHooks: pluginHooks,
-		Events:                bus,
+		StrmStore:        database,
+		PluginHooks:      pluginHooks,
+		EpisodeRemapHook: episodeRemapHooks,
+		Events:           bus,
 		SubLock:               subLock,
 		DetailSubtitleFetcher: spiderReg.FetchDetailSubtitle,
 		NowFunc:               subNowFunc,
@@ -728,9 +736,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		transferChain:    transferChain,
 		mediaChain:       mediaChain,
 		recognizer:       recognizer,
-		catMatcher:       catMatcher,
-		renameHooks:      pluginMgr,
-		storageGW:        wfStorageGW,
+		catMatcher:        catMatcher,
+		renameHooks:       transferRenameHooks,
+		episodeRemapHooks: episodeRemapHooks,
+		storageGW:         wfStorageGW,
 		defaultMediaRoot: defaultMediaRoot,
 		configDir:        boot.ConfigDir,
 		dbPath:           boot.DBSQLitePath,
@@ -754,7 +763,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		TransferChain:     transferChain,
 		SubscribeChain:    subChain,
 		SubscribeRepo:     subRepo,
-		RenameHooks:       pluginMgr,
+		RenameHooks:       transferRenameHooks,
+		EpisodeRemapHooks: episodeRemapHooks,
 		CloudGuardChecker: cloudClient,
 		EventBus:          bus,
 		DefaultMediaRoot:  defaultMediaRoot,
@@ -5844,9 +5854,10 @@ type workflowTransferGateway struct {
 	transferChain    *chain.TransferChain
 	mediaChain       *chain.MediaChain
 	recognizer       domain.MediaRecognizer
-	catMatcher       *metainfo.CategoryMatcher
-	renameHooks      domain.TransferRenameHookInvoker
-	storageGW        workflow.StorageGateway
+	catMatcher        *metainfo.CategoryMatcher
+	renameHooks       domain.TransferRenameHookInvoker
+	episodeRemapHooks domain.EpisodeRemapHookInvoker
+	storageGW         workflow.StorageGateway
 	defaultMediaRoot string
 	configDir        string
 	dbPath           string
@@ -6103,6 +6114,13 @@ func (g *workflowTransferGateway) transferSingleFileWithOutcome(ctx context.Cont
 	}
 	if media.Category == "" && g.catMatcher != nil {
 		media.Category = g.catMatcher.MatchMediaInfo(media)
+	}
+	wfRemapInvoker := g.episodeRemapHooks
+	if wfRemapInvoker == nil && g.transferChain != nil {
+		wfRemapInvoker = g.transferChain.EpisodeRemapHook()
+	}
+	if wfRemapInvoker != nil && parsed != nil {
+		parsed, _ = chain.ApplyTransferEpisodeRemap(ctx, wfRemapInvoker, item.Path, "", parsed, media, 0, nil, strings.TrimSpace(parsed.EpisodeGroup))
 	}
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
 	rel, relErr := buildStandardMediaRelPathWithFlags(ctx, g.database, g.catMatcher, parsed, media, item.Path, dirPol.HasFolderFlags, dirPol.UseTypeFolder, dirPol.UseCatFolder, g.renameHooks)

@@ -503,6 +503,7 @@ type SubscribeChainDeps struct {
 	Filter                domain.TorrentFilter
 	StrmStore             domain.StrmMetaStore
 	PluginHooks           domain.PluginHookInvoker
+	EpisodeRemapHook      domain.EpisodeRemapHookInvoker
 	Events                domain.EventPublisher
 	SubLock                *keylock.SubscribeLock
 	SubChecker             ExternalSubtitleChecker
@@ -3270,6 +3271,16 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	trigger string,
 	providedCandidates []indexer.SearchResultItem,
 ) (*DecisionRoundSummary, error) {
+	return c.executeSubscribeSearchWithOpts(ctx, subID, trigger, providedCandidates, false)
+}
+
+func (c *SubscribeChain) executeSubscribeSearchWithOpts(
+	ctx context.Context,
+	subID int64,
+	trigger string,
+	providedCandidates []indexer.SearchResultItem,
+	skipEpisodeRemap bool,
+) (*DecisionRoundSummary, error) {
 	if c.deps.Repo == nil {
 		return nil, errors.New("SubscribeRepository 未装配")
 	}
@@ -3558,10 +3569,14 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			FilterScene:        searchScene,
 			// 订阅主动搜索统一禁用 SearchEngine 侧过滤，收口到 SubscribeChain 在 CustomWords 重解析与变体修正后
 			// 按准确的 subscribe/best_version 场景统一执行 evaluateSubFilter，杜绝 Scene="search" 决策污染。
-			DisableFilter: true,
-			SearchIMDBID:  sub.SearchIMDBID,
-			BypassCache:   strings.EqualFold(strings.TrimSpace(trigger), "force"),
-			Media:         searchMedia,
+			DisableFilter:     true,
+			SearchIMDBID:      sub.SearchIMDBID,
+			BypassCache:       strings.EqualFold(strings.TrimSpace(trigger), "force"),
+			Media:             searchMedia,
+			SubscribeID:       sub.ID,
+			EpisodeGroup:      subEpisodeGroupString(sub),
+			EpisodeRemapScene: "subscribe",
+			EpisodeRemapHook:  c.deps.EpisodeRemapHook,
 		}
 		candidates, err = c.deps.SearchChain.SearchStream(ctx, searchParams, nil)
 		if err != nil {
@@ -3586,6 +3601,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		item        indexer.SearchResultItem
 		fp          string
 		blacklisted bool
+		remapped    bool
+		remapSkip   bool
 		parsed      *domain.ParsedMedia
 	}
 	type batchBlacklistChecker interface {
@@ -3625,6 +3642,57 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			fp:          fp,
 			blacklisted: blacklisted,
 			parsed:      parsed,
+		}
+	}
+
+	// 在目标季筛选、过滤与缺集判断之前统一批量调用 episode.remap 插件修正：
+	// - 外部直传候选（providedCandidates != nil，且未被 RSS 前置批次修正过）或存在订阅 CustomWords 重解析时统一批量触发；
+	// - 主动走 SearchChain 且无 CustomWords 重解析时，SearchEngine 已在目标季淘汰前完成批量修正，避免重复 IPC。
+	usedProvided := providedCandidates != nil
+	needBatchEpisodeRemap := c.deps.EpisodeRemapHook != nil && !skipEpisodeRemap && (usedProvided || hasSubCustomWords)
+	remapMedia := buildSubscribeMediaInfoForRemap(sub, searchMedia)
+	remapTargetSeason := subscribeTargetSeasonPtr(sub)
+	remapEpGroup := subEpisodeGroupString(sub)
+	remapScene := "subscribe"
+	if strings.EqualFold(strings.TrimSpace(trigger), "rss") {
+		remapScene = "rss"
+	}
+	if needBatchEpisodeRemap && len(preCands) > 0 {
+		remapInputs := make([]domain.EpisodeRemapItemInput, 0, len(preCands))
+		for i := range preCands {
+			if preCands[i].blacklisted {
+				continue
+			}
+			in := domain.BuildEpisodeRemapItemInput(
+				i,
+				preCands[i].item.Torrent.Title,
+				preCands[i].item.Torrent.Description,
+				"",
+				preCands[i].parsed,
+				remapMedia,
+				sub.ID,
+				remapTargetSeason,
+				remapEpGroup,
+				preCands[i].item.Torrent.PubDate,
+			)
+			remapInputs = append(remapInputs, in)
+		}
+		if len(remapInputs) > 0 {
+			remapOut := c.deps.EpisodeRemapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+				Scene: remapScene,
+				Items: remapInputs,
+			})
+			for _, r := range remapOut.Results {
+				if r.Index < 0 || r.Index >= len(preCands) || !r.Updated {
+					continue
+				}
+				if r.Skip {
+					preCands[r.Index].remapSkip = true
+					continue
+				}
+				preCands[r.Index].parsed = domain.ApplyEpisodeRemap(preCands[r.Index].parsed, r, remapTargetSeason)
+				preCands[r.Index].remapped = true
+			}
 		}
 	}
 
@@ -3951,6 +4019,13 @@ versionLoop:
 				round.Candidates = append(round.Candidates, rec)
 				continue
 			}
+			if pc.remapSkip {
+				rec.Outcome = "rejected_l1"
+				rec.Reason = "episode.remap 插件标记跳过该候选"
+				recordCandOutcome(pc.idx, rec.Outcome)
+				round.Candidates = append(round.Candidates, rec)
+				continue
+			}
 
 			// 1.5 版本级站点白名单校验
 			if len(vp.Sites) > 0 && cand.Torrent.SiteID > 0 && !containsInt64(vp.Sites, cand.Torrent.SiteID) {
@@ -4058,6 +4133,29 @@ versionLoop:
 					rec.Description = fullSub
 					if c.deps.Recognizer != nil {
 						if reparsed := c.parseCandidate(ctx, cand.Torrent, effSub); reparsed != nil {
+							if c.deps.EpisodeRemapHook != nil {
+								reIn := domain.BuildEpisodeRemapItemInput(
+									0,
+									cand.Torrent.Title,
+									cand.Torrent.Description,
+									"",
+									reparsed,
+									remapMedia,
+									effSub.ID,
+									subscribeTargetSeasonPtr(effSub),
+									subEpisodeGroupString(effSub),
+									cand.Torrent.PubDate,
+								)
+								reOut := c.deps.EpisodeRemapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+									Scene: remapScene,
+									Items: []domain.EpisodeRemapItemInput{reIn},
+								})
+								for _, r := range reOut.Results {
+									if r.Index == 0 && r.Updated && !r.Skip {
+										reparsed = domain.ApplyEpisodeRemap(reparsed, r, subscribeTargetSeasonPtr(effSub))
+									}
+								}
+							}
 							parsed = c.normalizeSelfTitleVariant(ctx, effSub, cand.Torrent, reparsed, extraTitleAliases)
 							disambigChecked = false
 							if okSub2, rejectMsg2 := matchSubscribeFilters(effSub, cand.Torrent, parsed); !okSub2 {
@@ -6043,6 +6141,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		subGen      uint64
 		matching    []indexer.SearchResultItem
 		matchingFPs []string
+		remapped    bool
 	}
 	var (
 		matchedWork     []rssMatchedWork
@@ -6055,11 +6154,21 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		sub := ps.sub
 		subCtx := ps.subCtx
 		skipMask := c.rssBatchSkipMask(sub.ID, entries, now)
+		useRSSRemap := c.deps.EpisodeRemapHook != nil && sub.Type == domain.MediaTypeTV
+
+		type rssPendingRemapCand struct {
+			entryIdx          int
+			torrent           domain.TorrentInfo
+			parsed            *domain.ParsedMedia
+			fp                string
+			checkSeasonAfter  bool
+		}
 
 		var (
-			matching    []indexer.SearchResultItem
-			matchingFPs []string
-			missedIdx   []int
+			matching      []indexer.SearchResultItem
+			matchingFPs   []string
+			missedIdx     []int
+			pendingRemap  []rssPendingRemapCand
 		)
 		for i := range entries {
 			if skipMask[i] {
@@ -6098,6 +6207,16 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 					missedIdx = append(missedIdx, i)
 					continue
 				}
+				if useRSSRemap {
+					pendingRemap = append(pendingRemap, rssPendingRemapCand{
+						entryIdx:         i,
+						torrent:          ent.torrent,
+						parsed:           candParsed,
+						fp:               ent.fp,
+						checkSeasonAfter: true,
+					})
+					continue
+				}
 				if sub.Type == domain.MediaTypeTV && candParsed != nil {
 					if okSeason, _ := checkSeasonOnly(sub, ent.torrent, candParsed); !okSeason {
 						missedIdx = append(missedIdx, i)
@@ -6130,6 +6249,16 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 						candParsed = ent.parsed
 					}
 				}
+				if useRSSRemap {
+					pendingRemap = append(pendingRemap, rssPendingRemapCand{
+						entryIdx:         i,
+						torrent:          ent.torrent,
+						parsed:           candParsed,
+						fp:               ent.fp,
+						checkSeasonAfter: false,
+					})
+					continue
+				}
 				entryMatchedAny[i] = true
 				matching = append(matching, indexer.SearchResultItem{Torrent: ent.torrent, Parsed: candParsed})
 				matchingFPs = append(matchingFPs, ent.fp)
@@ -6159,6 +6288,20 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			} else {
 				parsedNames = ent.ensureBaseParsedNames()
 			}
+			if useRSSRemap {
+				if rssItemMatchesIdentityOnly(subCtx, candItem, parsedNames, ent.ensureSubAliasSegs()) {
+					pendingRemap = append(pendingRemap, rssPendingRemapCand{
+						entryIdx:         i,
+						torrent:          ent.torrent,
+						parsed:           candParsed,
+						fp:               ent.fp,
+						checkSeasonAfter: true,
+					})
+				} else {
+					missedIdx = append(missedIdx, i)
+				}
+				continue
+			}
 			if rssItemMatchesPrepared(subCtx, candItem, parsedNames, ent.ensureSubAliasSegs()) {
 				entryMatchedAny[i] = true
 				matching = append(matching, candItem)
@@ -6167,6 +6310,60 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 				missedIdx = append(missedIdx, i)
 			}
 		}
+
+		// 若存在 episode.remap 插件且本订阅存在身份命中的 RSS 剧集候选：
+		// 在目标季筛选（checkSeasonOnly）之前单次批量触发 episode.remap，再统一执行季号筛选。
+		if useRSSRemap && len(pendingRemap) > 0 {
+			subMedia := buildSubscribeMediaInfoForRemap(sub, nil)
+			targetSeason := subscribeTargetSeasonPtr(sub)
+			epGroup := subEpisodeGroupString(sub)
+			remapInputs := make([]domain.EpisodeRemapItemInput, len(pendingRemap))
+			for idx, pc := range pendingRemap {
+				remapInputs[idx] = domain.BuildEpisodeRemapItemInput(
+					idx,
+					pc.torrent.Title,
+					pc.torrent.Description,
+					"",
+					pc.parsed,
+					subMedia,
+					sub.ID,
+					targetSeason,
+					epGroup,
+					pc.torrent.PubDate,
+				)
+			}
+			remapOut := c.deps.EpisodeRemapHook.InvokeEpisodeRemap(ctx, domain.EpisodeRemapHookInput{
+				Scene: "rss",
+				Items: remapInputs,
+			})
+			skippedMask := make([]bool, len(pendingRemap))
+			for _, r := range remapOut.Results {
+				if r.Index < 0 || r.Index >= len(pendingRemap) || !r.Updated {
+					continue
+				}
+				if r.Skip {
+					skippedMask[r.Index] = true
+					continue
+				}
+				pendingRemap[r.Index].parsed = domain.ApplyEpisodeRemap(pendingRemap[r.Index].parsed, r, targetSeason)
+			}
+			for idx, pc := range pendingRemap {
+				if skippedMask[idx] {
+					missedIdx = append(missedIdx, pc.entryIdx)
+					continue
+				}
+				if pc.checkSeasonAfter && pc.parsed != nil {
+					if okSeason, _ := checkSeasonOnly(sub, pc.torrent, pc.parsed); !okSeason {
+						missedIdx = append(missedIdx, pc.entryIdx)
+						continue
+					}
+				}
+				entryMatchedAny[pc.entryIdx] = true
+				matching = append(matching, indexer.SearchResultItem{Torrent: pc.torrent, Parsed: pc.parsed})
+				matchingFPs = append(matchingFPs, pc.fp)
+			}
+		}
+
 		perSubMissedIdx[sIdx] = missedIdx
 		if len(matching) > 0 {
 			matchedWork = append(matchedWork, rssMatchedWork{
@@ -6174,6 +6371,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 				subGen:      ps.subGen,
 				matching:    matching,
 				matchingFPs: matchingFPs,
+				remapped:    useRSSRemap,
 			})
 		}
 	}
@@ -6213,7 +6411,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 	matchedDownloads := 0
 	runWork := func(w rssMatchedWork) int {
 		c.expandTotalEpisodeForRSS(ctx, w.subID, w.matching)
-		round, serr := c.ExecuteSubscribeSearch(ctx, w.subID, "rss", w.matching)
+		round, serr := c.executeSubscribeSearchWithOpts(ctx, w.subID, "rss", w.matching, w.remapped)
 		if serr != nil || round == nil {
 			return 0
 		}
@@ -9447,10 +9645,18 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 	if parsed == nil {
 		return getEffectiveMissingEpisodes(sub), false, false
 	}
+	if len(parsed.RemappedSeasonEpisodes) > 0 && (sub.Season > 0 || isExplicitSpecialSeason(sub)) {
+		if segEps, ok := parsed.RemappedSeasonEpisodes[sub.Season]; ok && len(segEps) > 0 {
+			out := append([]int(nil), segEps...)
+			sort.Ints(out)
+			isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
+			return out, isPack, false
+		}
+	}
 	if len(parsed.EpisodeList) > 0 {
 		out := append([]int(nil), parsed.EpisodeList...)
 		sort.Ints(out)
-		if strings.TrimSpace(sub.EpisodeOffset) != "" {
+		if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -9466,7 +9672,7 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 		for ep := start; ep <= end; ep++ {
 			out = append(out, ep)
 		}
-		if strings.TrimSpace(sub.EpisodeOffset) != "" {
+		if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -9505,7 +9711,7 @@ func extractCandidateEpisodesWithMeta(sub *SubscribeRecord, tor domain.TorrentIn
 			for ep := 1; ep <= packCount; ep++ {
 				out = append(out, ep)
 			}
-			if strings.TrimSpace(sub.EpisodeOffset) != "" {
+			if strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped {
 				out = applyEpisodeOffset(sub.EpisodeOffset, out)
 			}
 			isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
@@ -9858,8 +10064,14 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 	if !isS00Sub && sub.Season <= 0 {
 		return true, ""
 	}
+	if len(parsed.RemappedSeasonEpisodes) > 0 {
+		if _, ok := parsed.RemappedSeasonEpisodes[sub.Season]; ok {
+			return true, ""
+		}
+		return false, fmt.Sprintf("季号不匹配（订阅 S%02d，跨季映射未包含该季）", sub.Season)
+	}
 	full := tor.Title + " " + tor.Description
-	hasEpisodeOffset := strings.TrimSpace(sub.EpisodeOffset) != ""
+	hasEpisodeOffset := strings.TrimSpace(sub.EpisodeOffset) != "" && !parsed.EpisodeRemapped
 	// 当 S02+ 订阅配置了实质性的绝对集数归位偏移（典型如 EP-10 / -12 / -24，使原始绝对集数向下映射至本季有效正集号 1 <= mapped < rawEp）时，
 	// 放行未标注季号的绝对集数候选；同时严格拦截恒等/零偏移（如 EP+0）、前季旧集（mapped <= 0）以及无集号合集。
 	canMatchByAbsoluteEpisodeOffset := func() bool {
@@ -10467,6 +10679,56 @@ func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.Searc
 }
 
 // rssItemMatchesPrepared 复用外提后的订阅匹配上下文、种子解析片名与副标题切片，消除 S×T 热循环重复分配。
+// rssItemMatchesIdentityOnly 执行除季号校验之外的 RSS 订阅作品身份匹配，
+// 供启用 episode.remap 插件时在目标季校验前先收集身份命中候选批量修正季集。
+func rssItemMatchesIdentityOnly(subCtx *rssSubMatchCtx, item indexer.SearchResultItem, parsedNames []string, subAliasSegs []string) bool {
+	if subCtx == nil || subCtx.sub == nil {
+		return false
+	}
+	sub := subCtx.sub
+	if matched, decided, _ := indexer.MatchTorrentTMDB(item.Torrent, item.Parsed, sub.TMDBID, sub.Type); decided {
+		return matched
+	}
+	if sub.Type == domain.MediaTypeMovie {
+		if okMovie, _ := checkMovieTypeAndYear(sub, item.Torrent, item.Parsed); !okMovie {
+			return false
+		}
+	}
+	if item.Parsed != nil && sub.Type == domain.MediaTypeTV && item.Parsed.Type == domain.MediaTypeMovie {
+		return false
+	}
+	for _, kw := range subCtx.keywords {
+		nk := kw.norm
+		if kw.allowSubAlias {
+			for _, seg := range subAliasSegs {
+				if indexer.IsMediaNameMatch(seg, nk, sub.Type) {
+					return true
+				}
+			}
+		}
+		for _, pn := range parsedNames {
+			if indexer.IsMediaNameMatch(pn, nk, sub.Type) {
+				return true
+			}
+		}
+		if len(parsedNames) == 0 || kw.isShort {
+			if matchRSSTitleWithBoundary(item.Torrent.Title, kw.raw) {
+				conflict := false
+				for _, pn := range parsedNames {
+					if pn != nk && !indexer.IsMediaNameMatch(pn, nk, sub.Type) {
+						conflict = true
+						break
+					}
+				}
+				if !conflict {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // 调用方已先完成 IsNonVideoTorrent、站点白名单与 IMDb 快捷校验。
 func rssItemMatchesPrepared(subCtx *rssSubMatchCtx, item indexer.SearchResultItem, parsedNames []string, subAliasSegs []string) bool {
 	if subCtx == nil || subCtx.sub == nil {

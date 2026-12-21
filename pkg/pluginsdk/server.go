@@ -46,6 +46,11 @@ type TransferRenamePlugin interface {
 	OnTransferRename(ctx context.Context, req TransferRenameRequest) (TransferRenameResponse, error)
 }
 
+// EpisodeRemapPlugin 可选实现：同步批量修正搜索、RSS、订阅与整理链路中的剧集季集映射。
+type EpisodeRemapPlugin interface {
+	OnEpisodeRemap(ctx context.Context, req EpisodeRemapRequest) (EpisodeRemapResponse, error)
+}
+
 // EventPlugin 可选实现：处理宿主派发的异步事件（如 transfer.complete、message.action）。
 type EventPlugin interface {
 	OnEvent(ctx context.Context, ev PluginEvent) error
@@ -389,6 +394,24 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 			return
 		}
 		writeJSON(w, http.StatusOK, TransferRenameResponse{Updated: false})
+	}))
+
+	mux.HandleFunc("/_internal/hook/episode-remap", requireToken(func(w http.ResponseWriter, r *http.Request) {
+		var req EpisodeRemapRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if hp, ok := p.(EpisodeRemapPlugin); ok {
+			res, err := hp.OnEpisodeRemap(r.Context(), req)
+			if err != nil {
+				writeJSON(w, http.StatusOK, EpisodeRemapResponse{})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, EpisodeRemapResponse{})
 	}))
 
 	mux.HandleFunc("/_internal/event", requireToken(func(w http.ResponseWriter, r *http.Request) {

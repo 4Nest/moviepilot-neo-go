@@ -81,11 +81,15 @@ type SearchRequest struct {
 	PreserveOrder      bool
 	RequireEpisode     *int
 	RequireSeason      *int
-	ExpectedTMDBID     int
-	ExpectedIMDBID     string
-	ExpectedMedia      *domain.MediaInfo
-	Recognizer         domain.MediaRecognizer
-	Filter             domain.TorrentFilter
+	ExpectedTMDBID    int
+	ExpectedIMDBID    string
+	ExpectedMedia     *domain.MediaInfo
+	SubscribeID       int64
+	EpisodeGroup      string
+	EpisodeRemapScene string
+	Recognizer        domain.MediaRecognizer
+	Filter            domain.TorrentFilter
+	EpisodeRemapHook  domain.EpisodeRemapHookInvoker
 }
 
 type siteSearchCacheEntry struct {
@@ -1253,19 +1257,89 @@ kwLoop:
 				}
 			}
 
-			pageMediaMatched := 0
+			pageItems := make([]SearchResultItem, len(videoTorrents))
 			for i, tor := range videoTorrents {
-				// 先解析再执行廉价的媒体身份与目标季淘汰，仅对留存的相关结果运行昂贵的 L1-L3 过滤与 Trace 分配
-				var item SearchResultItem
 				if batchParsed != nil {
-					item = SearchResultItem{
+					pageItems[i] = SearchResultItem{
 						Torrent: tor,
 						Media:   slimSearchMedia(req.ExpectedMedia),
 						Parsed:  slimSearchParsed(batchParsed[i]),
 					}
 				} else {
-					item = e.parseItem(siteCtx, tor, req)
+					pageItems[i] = e.parseItem(siteCtx, tor, req)
 				}
+			}
+
+			var remappedSkip []bool
+			if req.EpisodeRemapHook != nil && len(pageItems) > 0 {
+				remapScene := strings.TrimSpace(req.EpisodeRemapScene)
+				if remapScene == "" {
+					remapScene = "search"
+				}
+				epGroup := strings.TrimSpace(req.EpisodeGroup)
+				if epGroup == "" && req.ExpectedMedia != nil {
+					epGroup = strings.TrimSpace(req.ExpectedMedia.EpisodeGroup)
+				}
+				remapInputs := make([]domain.EpisodeRemapItemInput, len(pageItems))
+				for i, item := range pageItems {
+					in := domain.BuildEpisodeRemapItemInput(
+						i,
+						item.Torrent.Title,
+						item.Torrent.Description,
+						"",
+						item.Parsed,
+						req.ExpectedMedia,
+						req.SubscribeID,
+						req.RequireSeason,
+						epGroup,
+						item.Torrent.PubDate,
+					)
+					if in.TMDBID <= 0 {
+						if req.ExpectedTMDBID > 0 {
+							in.TMDBID = req.ExpectedTMDBID
+						} else if item.Torrent.TMDBID > 0 {
+							in.TMDBID = item.Torrent.TMDBID
+						}
+					}
+					if in.IMDBID == "" {
+						if req.ExpectedIMDBID != "" {
+							in.IMDBID = req.ExpectedIMDBID
+						} else if item.Torrent.IMDBID != "" {
+							in.IMDBID = item.Torrent.IMDBID
+						}
+					}
+					if in.MediaType == "" && req.MediaType != "" && req.MediaType != domain.MediaTypeUnknown {
+						in.MediaType = string(req.MediaType)
+					}
+					remapInputs[i] = in
+				}
+				remapOut := req.EpisodeRemapHook.InvokeEpisodeRemap(siteCtx, domain.EpisodeRemapHookInput{
+					Scene: remapScene,
+					Items: remapInputs,
+				})
+				for _, r := range remapOut.Results {
+					if r.Index < 0 || r.Index >= len(pageItems) || !r.Updated {
+						continue
+					}
+					if r.Skip {
+						if remappedSkip == nil {
+							remappedSkip = make([]bool, len(pageItems))
+						}
+						remappedSkip[r.Index] = true
+						continue
+					}
+					pageItems[r.Index].Parsed = domain.ApplyEpisodeRemap(pageItems[r.Index].Parsed, r, req.RequireSeason)
+				}
+			}
+
+			pageMediaMatched := 0
+			for i := range pageItems {
+				if remappedSkip != nil && remappedSkip[i] {
+					out.mediaFiltered++
+					continue
+				}
+				// 先解析（含 episode.remap 插件修正）再执行廉价的媒体身份与目标季淘汰，仅对留存的相关结果运行昂贵的 L1-L3 过滤与 Trace 分配
+				item := pageItems[i]
 				if req.ExpectedMedia != nil {
 					if !matchesExpectedMediaChecked(item.Torrent, item.Parsed, req.ExpectedMedia, isVideoSearch) {
 						out.mediaFiltered++
@@ -1274,13 +1348,21 @@ kwLoop:
 					pageMediaMatched++
 				}
 				// 指定了剧集目标季时，直接过滤明确属于其他季的种子（如订 S02 时丢弃 S01 / S09）
-				if req.RequireSeason != nil && *req.RequireSeason > 0 && item.Parsed != nil && item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason > 0 {
-					startS := *item.Parsed.BeginSeason
-					endS := startS
-					if item.Parsed.EndSeason != nil && *item.Parsed.EndSeason >= startS {
-						endS = *item.Parsed.EndSeason
+				if req.RequireSeason != nil && *req.RequireSeason > 0 && item.Parsed != nil {
+					seasonAllowed := true
+					if len(item.Parsed.RemappedSeasonEpisodes) > 0 {
+						_, seasonAllowed = item.Parsed.RemappedSeasonEpisodes[*req.RequireSeason]
+					} else if item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason > 0 {
+						startS := *item.Parsed.BeginSeason
+						endS := startS
+						if item.Parsed.EndSeason != nil && *item.Parsed.EndSeason >= startS {
+							endS = *item.Parsed.EndSeason
+						}
+						if *req.RequireSeason < startS || *req.RequireSeason > endS {
+							seasonAllowed = false
+						}
 					}
-					if *req.RequireSeason < startS || *req.RequireSeason > endS {
+					if !seasonAllowed {
 						out.seasonFiltered++
 						continue
 					}

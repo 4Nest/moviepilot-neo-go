@@ -165,6 +165,7 @@ func Run(ctx context.Context, pluginDir string, opts Options) (*Report, error) {
 		pluginsdk.HostFeatureStorageBridge,
 		pluginsdk.HostFeatureSubscribeControl,
 		pluginsdk.HostFeatureSubscribeSkipNotify,
+		pluginsdk.HostFeatureEpisodeRemapHook,
 		pluginsdk.HostFeatureTransferRenameHook,
 		pluginsdk.HostFeatureTransferSafetyPaging,
 		pluginsdk.HostFeatureUIESMCSS,

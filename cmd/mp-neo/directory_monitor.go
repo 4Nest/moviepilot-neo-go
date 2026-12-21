@@ -752,6 +752,24 @@ func runDirectoryMonitorWithOptions(
 				}
 			}
 
+			remapInvoker := deps.EpisodeRemapHooks
+			if remapInvoker == nil && deps.TransferChain != nil {
+				remapInvoker = deps.TransferChain.EpisodeRemapHook()
+			}
+			if remapInvoker != nil {
+				parsed, _ = chain.ApplyTransferEpisodeRemap(
+					ctx,
+					remapInvoker,
+					cand.path,
+					"",
+					parsed,
+					media,
+					0,
+					nil,
+					strings.TrimSpace(parsed.EpisodeGroup),
+				)
+			}
+
 			season := 0
 			hasSeason := false
 			if parsed.BeginSeason != nil {
