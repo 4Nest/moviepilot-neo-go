@@ -2657,7 +2657,7 @@ func isBlurayDiscWithTitle(titleBits, titleExt, bits, ext uint64, noRemux bool) 
 	if (titleBits & (ftRemux | ftBDRipAll | ftPureWebDL | ftWebRip | ftHDTV | ftDVD)) != 0 {
 		return false
 	}
-	// 2. 主标题明确包含强原盘介质标识（BDMV/BD25/BD50/BD66/BD100/MiniBD 或 BluRay+ISO）且主标题非重编码时，
+	// 2. 主标题明确包含强原盘介质标识（BDMV/BD25/BD50/BD66/BD100 或 BluRay+ISO）且主标题非重编码时，
 	//    优先判定为原盘，绝不被副标题杂词短路穿透
 	if (titleBits&ftBDEncode) == 0 && isExplicitBDDisc(titleBits, titleExt) {
 		return true
@@ -2678,13 +2678,14 @@ func isBlurayDiscWithTitle(titleBits, titleExt, bits, ext uint64, noRemux bool) 
 			return false
 		}
 		// 音轨护栏：缺少原始蓝光无损音轨（TrueHD/DTS-HD/DTS:X/LPCM/PCM/Atmos）时，
-		// 仅有流媒体/重编码有损音轨（AAC/DDP/DD+/EAC3/Opus）或 4K UHD/HEVC 仅有 AC3 均非蓝光原盘
+		// - BD-ROM 不支持的重编码有损音轨（AAC/Opus）任意分辨率一律排除原盘；
+		// - 4K UHD/HEVC 仅有 DDP/DD+/EAC3/AC3 排除原盘，同时保护 1080p 商业蓝光原盘（AVC/H264 + DD+/DDP/AC3）
 		hasDiscAudio := (bits&(ftTrueHD|ftAtmos)) != 0 || (ext&ftExtDiscAudio) != 0
 		if !hasDiscAudio {
-			if (ext & ftExtStreamLossyAudio) != 0 {
+			if (ext & ftExtStrictLossyAudio) != 0 {
 				return false
 			}
-			if (ext&ftExtAC3Audio) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0 {
+			if (ext&(ftExtCompatLossyAudio|ftExtAC3Audio)) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0 {
 				return false
 			}
 		}

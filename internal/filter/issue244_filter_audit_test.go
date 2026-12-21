@@ -100,11 +100,19 @@ func TestIssue244_ScannerSeparatorsHyphensBitDepthAndISO(t *testing.T) {
 			{"Sample.Movie.2020.1080p.BR-Rip.H264-TestGrp", ftBDRipAll | ftBDEncode},
 			{"Sample.Movie.2020.1080p.BluRay.BD_Rip.H264-TestGrp", ftBDRipAll | ftBDEncode},
 			{"Sample.Movie.2020.1080p.BR_Rip.H264-TestGrp", ftBDRipAll | ftBDEncode},
+			{"Sample.Movie.2020.1080p.MiniBD.H264-TestGrp", ftBDRipAll | ftBDEncode},
+			{"Sample.Movie.2020.1080p.Mini-BD.AVC-TestGrp", ftBDRipAll | ftBDEncode},
+			{"Sample.Movie.2020.1080p.Mini_BD.AVC-TestGrp", ftBDRipAll | ftBDEncode},
+			{"Sample.Movie.2020.1080p.MiniBD.ISO-TestGrp", ftBDRipAll | ftBDEncode},
+			{"Sample.Movie.2020.1080p.BluRay.MiniBD.ISO-TestGrp", ftBDRipAll | ftBDEncode},
 		}
 		for _, tc := range ripCases {
 			bits := scanCombinedTokens(tc.title)
 			if (bits & tc.wantBit) != tc.wantBit {
 				t.Fatalf("%q 未置位压制标志: got=0x%x want=0x%x", tc.title, bits, tc.wantBit)
+			}
+			if (bits & ftBDDisc) != 0 {
+				t.Fatalf("%q 属于重编码压制，不应置位 ftBDDisc (bits=0x%x)", tc.title, bits)
 			}
 			if isBlurayDiscFast(tc.title, bits) {
 				t.Fatalf("%q 属于压制资源，不应判为蓝光原盘", tc.title)
@@ -116,8 +124,6 @@ func TestIssue244_ScannerSeparatorsHyphensBitDepthAndISO(t *testing.T) {
 			"Sample.Movie.2020.1080p.BD-50.AVC-TestGrp",
 			"Sample.Movie.2020.2160p.BD-66.HEVC-TestGrp",
 			"Sample.Movie.2020.2160p.BD-100.HEVC-TestGrp",
-			"Sample.Movie.2020.1080p.MiniBD.AVC-TestGrp",
-			"Sample.Movie.2020.1080p.Mini-BD.AVC-TestGrp",
 		}
 		for _, title := range discCases {
 			bits := scanCombinedTokens(title)
@@ -131,12 +137,14 @@ func TestIssue244_ScannerSeparatorsHyphensBitDepthAndISO(t *testing.T) {
 	})
 
 	t.Run("hi10p_ma10p_encode_vs_bare_10bit_uhd_disc", func(t *testing.T) {
-		// Hi10P / Ma10p / Ma10p_1080p 必须置位 ftBDEncode 并阻止误判原盘
+		// Hi10P / Ma10p / Ma10 / Ma10p_1080p 必须置位 ftBDEncode 并阻止误判原盘
 		for _, title := range []string{
 			"Sample.Movie.2020.1080p.BluRay.Hi10P.FLAC-TestGrp",
 			"Sample.Movie.2020.1080p.BluRay.Hi10.FLAC-TestGrp",
 			"Sample.Movie.2020.1080p.BluRay.Ma10p.FLAC-TestGrp",
+			"Sample.Movie.2020.1080p.BluRay.Ma10.FLAC-TestGrp",
 			"[TestGrp] Sample Movie [Ma10p_1080p][HEVC][FLAC]",
+			"[TestGrp] Sample Movie [Ma10_1080p][HEVC][FLAC]",
 		} {
 			bits := scanCombinedTokens(title)
 			if (bits & ftBDEncode) == 0 {
@@ -411,6 +419,11 @@ func TestIssue244_DiscPriorityRealDiscPreservationAndSourceExclusions(t *testing
 			{"Sample.Movie.2020.COMPLETE.UHD.BLURAY-TestGrp", "中英字幕"},
 			{"Sample.Movie.2020.COMPLETE.BLURAY-TestGrp", "中英字幕"},
 			{"Sample.Show.S01.COMPLETE.UHD.BLURAY-TestGrp", "中英字幕"},
+			// 商业 1080p 蓝光原盘合法音轨（DD+/DDP/AC3）与 3D 蓝光 MVC 真原盘必须 100% 保护
+			{"Sample.Movie.2021.1080p.Blu-ray.AVC.DD+7.1-TestGrp", "中英字幕"},
+			{"Sample.Show.S05.1080p.Blu-ray.DDP5.1.H264-TestGrp", "中英字幕"},
+			{"Sample.Show.1992.1080p.Blu-ray.AVC.AC3-TestGrp", "中英字幕"},
+			{"Sample.Movie.2014.3D.Blu-ray.1080p.MVC.DTS-HD.MA-TestGrp", "中英字幕"},
 		}
 		for _, tc := range realDiscs {
 			dec := EvaluateProfile(bluOnly, nil, &domain.TorrentInfo{Title: tc.title, Description: tc.desc})
@@ -419,10 +432,13 @@ func TestIssue244_DiscPriorityRealDiscPreservationAndSourceExclusions(t *testing
 			}
 		}
 
-		// 主标题明确写 REMUX / WEB-DL / WEBRip / BDRip 时，即便带 BD50/BDMV 也不误判为 BLU 原盘
+		// 主标题明确写 REMUX / WEB-DL / WEBRip / BDRip / MiniBD 时，即便带 BD50/BDMV/ISO 也不误判为 BLU 原盘
 		nonDiscs := []string{
 			"Sample.Movie.2020.1080p.BluRay.REMUX.BDMV.AVC-TestGrp",
 			"Sample.Movie.2020.1080p.BD50.BDRip.x264-TestGrp",
+			"Sample.Movie.2020.1080p.MiniBD.H264-TestGrp",
+			"Sample.Movie.2020.1080p.MiniBD.ISO-TestGrp",
+			"Sample.Movie.2020.1080p.BluRay.MiniBD.ISO-TestGrp",
 			"Sample.Movie.2020.2160p.WEB-DL.HEVC-TestGrp",
 			"Sample.Movie.2020.1080p.WEBRip.x264-TestGrp",
 		}
@@ -578,6 +594,11 @@ func TestIssue244_DiscPriorityRealDiscPreservationAndSourceExclusions(t *testing
 			{
 				name:  "bluray_hi10p_dv_is_dvp8",
 				title: "Sample.Movie.2024.1080p.BluRay.Hi10P.DV-TestGrp",
+				want:  DVP8,
+			},
+			{
+				name:  "minibd_iso_dv_is_dvp8_not_dvp7",
+				title: "Sample.Movie.2024.1080p.BluRay.MiniBD.ISO.DV-TestGrp",
 				want:  DVP8,
 			},
 			{

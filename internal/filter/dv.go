@@ -153,26 +153,26 @@ func classifyDVProfileWithMeta(combined string, titleBits, titleExt, bits, ext u
 	hasHDTV := (bits & ftHDTV) != 0
 	hasDVD := (bits & ftDVD) != 0
 	hasDiscCompFull := (ext&ftExtCompleteDisc) != 0 || ((bits&ftCompFull) != 0 && (ext&ftExtSeasonTag) == 0)
-	// 与 compiler.go 同源：强原盘介质统一覆盖 BDMV/BD25/BD50/BD66/BD100/MiniBD 与 BluRay+ISO（绝不误判 DVD.ISO）
-	hasBDDisc := isExplicitBDDisc(bits, ext)
+	// 与 compiler.go 同源：强原盘介质统一覆盖 BDMV/BD25/BD50/BD66/BD100 与 BluRay+ISO（排除 DVD.ISO 与 MiniBD/BDRip）
+	hasBDDisc := isExplicitBDDisc(bits, ext) && (bits&ftBDRipAll) == 0
 	hasBDGuard := (bits&ftBDGuard) != 0 || hasBDDisc
 	isNon4KHEVC := hasHEVC && (bits&(ft1080P|ft720P|ft480P)) != 0 && (bits&ft4K) == 0
 	hasDiscAudio := (bits&(ftTrueHD|ftAtmos)) != 0 || (ext&ftExtDiscAudio) != 0
 	hasLossyOnlyAudio := !hasDiscAudio &&
-		((ext&ftExtStreamLossyAudio) != 0 || ((ext&ftExtAC3Audio) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0))
+		((ext&ftExtStrictLossyAudio) != 0 || ((ext&(ftExtCompatLossyAudio|ftExtAC3Audio)) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0))
 
 	// DVP8 分支：
 	//   - WEB + HDR 且非 REMUX
 	//   - WEB + HYBRID 且非 REMUX
-	//   - 蓝光重编码（x265/x264/BDRip/BRRip/UHDBDRip/UHDBRRip/Hi10P/Ma10p/mUHD/Encode）且非 WEB、非 REMUX、非原盘、非 HDTV、非 DVD
+	//   - 蓝光重编码（x265/x264/BDRip/BRRip/UHDBDRip/UHDBRRip/MiniBD/Hi10P/Ma10p/Ma10/mUHD/Encode）且非 WEB、非 REMUX、非原盘、非 HDTV、非 DVD
 	isP8 := (hasWeb && hasHDR && !hasRemux) ||
 		(hasWeb && hasHybrid && !hasRemux) ||
 		(hasBDEncode && !hasWeb && !hasRemux && !hasBDDisc && !hasHDTV && !hasDVD)
 
 	// DVP7 分支：
 	//   - 非 Hybrid 且非 WEB 的 REMUX
-	//   - 非 Hybrid/非 REMUX/非 WEB/非 HDTV/非 DVD 的显式蓝光原盘介质（BD66/BD100/BD50/BD25/BDMV/MiniBD/BluRay+ISO）
-	//   - 非 Hybrid/非 REMUX/非重编码/非 WEB/非 HDTV/非 DVD 且非纯流媒体有损音轨的 UHD/BluRay + (4K HEVC/H265 | 原盘 COMPLETE/FULL)
+	//   - 非 Hybrid/非 REMUX/非 WEB/非 HDTV/非 DVD 的显式蓝光原盘介质（BD66/BD100/BD50/BD25/BDMV/BluRay+ISO）
+	//   - 非 Hybrid/非 REMUX/非重编码/非 WEB/非 HDTV/非 DVD 且非纯有损音轨的 UHD/BluRay + (4K HEVC/H265 | 原盘 COMPLETE/FULL)
 	isP7 := (hasRemux && !hasHybrid && !hasWeb) ||
 		(!hasHybrid && !hasRemux && !hasWeb && !hasHDTV && !hasDVD &&
 			(hasBDDisc || (!hasBDEncode && !hasLossyOnlyAudio && hasBluRay && ((hasHEVC && !isNon4KHEVC) || hasDiscCompFull))))

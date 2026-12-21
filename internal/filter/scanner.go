@@ -78,15 +78,16 @@ const (
 const (
 	ftExtISO uint64 = 1 << iota
 	ftExtDiscAudio        // 原盘无损/原生音轨：TrueHD / DTS-HD / DTS:X / LPCM / PCM / Atmos
-	ftExtStreamLossyAudio // 流媒体/重编码典型有损音轨：AAC / DDP / DD+ / EAC3 / E-AC-3 / OPUS
+	ftExtStrictLossyAudio // BD-ROM 不支持的重编码有损音轨：AAC / OPUS（无原盘无损音轨时任意分辨率一律排除原盘）
+	ftExtCompatLossyAudio // 商业 1080p 原盘允许但 4K UHD 重编码常见的有损音轨：DDP / DD+ / EAC3 / E-AC-3 / DDPA
 	ftExtAC3Audio         // AC3 / AC-3 / DD5.1 / DD2.0
-	ftExtVC1MPEG2         // VC-1 / VC1 / MPEG-2 / MPEG2
+	ftExtVC1MPEG2         // VC-1 / VC1 / MPEG-2 / MPEG2 / MVC（3D 蓝光原盘）
 	ftExtSeasonTag        // 剧集季号（S01 / S02 / S01E01 / Season）
 	ftExtCompleteDisc     // 明确邻接蓝光的完整原盘词组（COMPLETE.BLURAY / COMPLETE.UHD / FULL.BLURAY 等）
 )
 
-// isExplicitBDDisc 判断位图是否包含明确蓝光原盘介质标识（BDMV/BD25/BD50/BD66/BD100/MiniBD 或 BluRay+ISO）。
-// 严格排除孤立 ISO（如 DVD.ISO 缺少 ftBluRay 时绝不误判为蓝光原盘）。
+// isExplicitBDDisc 判断位图是否包含明确蓝光原盘介质标识（BDMV/BD25/BD50/BD66/BD100 或 BluRay+ISO）。
+// 严格排除孤立 ISO（如 DVD.ISO 缺少 ftBluRay 时绝不误判为蓝光原盘）与 MiniBD 重编码。
 func isExplicitBDDisc(bits, ext uint64) bool {
 	return (bits&ftBDDisc) != 0 || ((bits&ftBluRay) != 0 && (ext&ftExtISO) != 0)
 }
@@ -454,13 +455,13 @@ func scanTokensExt(s string) (uint64, uint64) {
 						bits |= ftHDRPlus | ftHDR
 					} else if equalsLowerASCII(tok, "dd") {
 						bits |= ftHighAudioHint
-						ext |= ftExtStreamLossyAudio
+						ext |= ftExtCompatLossyAudio
 					}
 				} else if equalsLowerASCII(tok, "bl") && hasPrefixLowerASCII(s[afterPlusEnd:], "el") {
 					bits |= ftP7Hint
 				} else if equalsLowerASCII(tok, "dd") {
 					bits |= ftHighAudioHint
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtCompatLossyAudio
 				}
 			case ':':
 				if end+1 < n && equalsLowerASCII(tok, "dts") && (s[end+1] == 'x' || s[end+1] == 'X') {
@@ -508,7 +509,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 							bits |= ftHighSrc
 							ext |= ftExtVC1MPEG2
 						} else if equalsLowerASCII(tok, "mini") && equalsLowerASCII(tok2, "bd") {
-							bits |= ftBDDisc
+							bits |= ftBDRipAll | ftBDEncode
 						}
 					case 'v':
 						if equalsLowerASCII(tok, "vc") && equalsLowerASCII(tok2, "1") {
@@ -524,7 +525,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 					case 'e':
 						if equalsLowerASCII(tok, "e") && equalsLowerASCII(tok2, "ac") {
 							bits |= ftHighAudioHint
-							ext |= ftExtStreamLossyAudio
+							ext |= ftExtCompatLossyAudio
 						}
 					case 'z':
 						if equalsLowerASCII(tok, "zh") && (equalsLowerASCII(tok2, "cn") || equalsLowerASCII(tok2, "tw") || equalsLowerASCII(tok2, "hans") || equalsLowerASCII(tok2, "hant")) {
@@ -551,7 +552,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 					}
 				}
 			case '_':
-				if equalsLowerASCII(tok, "ma10p") {
+				if equalsLowerASCII(tok, "ma10p") || equalsLowerASCII(tok, "ma10") {
 					bits |= ftMa10pHint | ftBDEncode
 				} else if end+1 < n && isASCIIAlphaNumFilter(s[end+1]) {
 					e2 := end + 2
@@ -582,7 +583,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 						}
 					case 'm':
 						if equalsLowerASCII(tok, "mini") && equalsLowerASCII(tok2, "bd") {
-							bits |= ftBDDisc
+							bits |= ftBDRipAll | ftBDEncode
 						}
 					case 'w':
 						if equalsLowerASCII(tok, "web") {
@@ -602,7 +603,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 			switch toLowerASCIIByte(tok[0]) {
 			case 'a':
 				if hasPrefixLowerASCII(tok, "aac") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtStrictLossyAudio
 				} else if hasPrefixLowerASCII(tok, "ac3") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
 					ext |= ftExtAC3Audio
 				}
@@ -614,10 +615,10 @@ func scanTokensExt(s string) (uint64, uint64) {
 			case 'd':
 				if tLen >= 4 && hasPrefixLowerASCII(tok, "ddpa") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
 					bits |= ftDDPA
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtCompatLossyAudio
 				} else if hasPrefixLowerASCII(tok, "ddp") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
 					bits |= ftHighAudioHint
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtCompatLossyAudio
 				} else if hasPrefixLowerASCII(tok, "dd") && tok[2] >= '1' && tok[2] <= '7' {
 					ext |= ftExtAC3Audio
 				} else if hasPrefixLowerASCII(tok, "dts") {
@@ -631,7 +632,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 			case 'e':
 				if tLen >= 4 && hasPrefixLowerASCII(tok, "eac3") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
 					bits |= ftHighAudioHint
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtCompatLossyAudio
 				}
 			case 'f':
 				if tLen >= 4 && hasPrefixLowerASCII(tok, "flac") {
@@ -647,7 +648,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 				}
 			case 'o':
 				if tLen >= 4 && hasPrefixLowerASCII(tok, "opus") && (tLen == 4 || (tok[4] >= '0' && tok[4] <= '9')) {
-					ext |= ftExtStreamLossyAudio
+					ext |= ftExtStrictLossyAudio
 				}
 			case 'p':
 				if hasPrefixLowerASCII(tok, "pcm") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
@@ -753,7 +754,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 				bits |= ftBDEncode
 			} else if equalsLowerASCII(tok, "eac3") {
 				bits |= ftHighAudioHint
-				ext |= ftExtStreamLossyAudio
+				ext |= ftExtCompatLossyAudio
 			}
 		case 'f':
 			if equalsLowerASCII(tok, "full") {
@@ -815,14 +816,16 @@ func scanTokensExt(s string) (uint64, uint64) {
 		case 'm':
 			if equalsLowerASCII(tok, "muhd") {
 				bits |= ftBDEncode
-			} else if equalsLowerASCII(tok, "ma10p") {
+			} else if equalsLowerASCII(tok, "ma10p") || equalsLowerASCII(tok, "ma10") {
 				bits |= ftBDEncode | ftMa10pHint
 			} else if equalsLowerASCII(tok, "mel") {
 				bits |= ftP7Hint
 			} else if equalsLowerASCII(tok, "minibd") {
-				bits |= ftBDDisc
+				bits |= ftBDRipAll | ftBDEncode
 			} else if equalsLowerASCII(tok, "mpeg2") {
 				bits |= ftHighSrc
+				ext |= ftExtVC1MPEG2
+			} else if equalsLowerASCII(tok, "mvc") {
 				ext |= ftExtVC1MPEG2
 			}
 		case 'p':
