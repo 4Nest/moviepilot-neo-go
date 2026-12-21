@@ -40,7 +40,7 @@ var (
 		`(?i)(?:^|[^A-Za-z0-9])WEB-?(?:DL|RIP)(?:$|[^A-Za-z0-9])|` +
 			`(?:^|[^A-Za-z0-9])WEB[\s._\-]+(?:H\.?265|H265|HEVC|x\.?265|x\.?264|H\.?264|AVC|DDP|DD\+|AAC|AC3|DTS|FLAC|DV|DoVi|HDR)(?:$|[^A-Za-z0-9])`,
 	)
-	reDVBDEncode   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|BDRip|BRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
+	reDVBDEncode   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|x\.?264|BDRip|BRRip|UHDBDRip|UHDBRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
 	reDVBluRay     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])Blu-?Ray(?:$|[^A-Za-z0-9])`)
 	reDVHEVC       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:HEVC|H\.?265)(?:$|[^A-Za-z0-9])`)
 	reDVCompFull   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:COMPLETE|FULL)(?:$|[^A-Za-z0-9])`)
@@ -165,7 +165,7 @@ func classifyDVProfileWithBits(combined string, bits uint64, negated domain.Nega
 	// DVP8 分支：
 	//   - WEB + HDR 且非 REMUX
 	//   - WEB + HYBRID 且非 REMUX
-	//   - 蓝光重编码（x265/BDRip/BRRip/mUHD/Encode）且非 WEB、非 REMUX
+	//   - 蓝光重编码（x265/x264/BDRip/BRRip/UHDBDRip/UHDBRRip/mUHD/Encode）且非 WEB、非 REMUX
 	isP8 := (hasWeb && hasHDR && !hasRemux) ||
 		(hasWeb && hasHybrid && !hasRemux) ||
 		(hasBDEncode && !hasWeb && !hasRemux)

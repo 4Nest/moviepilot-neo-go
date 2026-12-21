@@ -1213,7 +1213,7 @@ var (
 			`(?:(?:^|[^A-Za-z0-9])(?:DV|DoVi|Dolby[\s._\-]*Vision)|杜比(?:[视視]界)?)[\s._/\-]*P5(?:\.0)?(?:$|[^A-Za-z0-9])|` +
 			`(?:^|[^A-Za-z0-9])P5(?:\.0)?[\s._/\-]*(?:DV|DoVi|杜比)`,
 	)
-	reArbiterBDEncode = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|BDRip|BRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
+	reArbiterBDEncode = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|x\.?264|BDRip|BRRip|UHDBDRip|UHDBRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
 	reTTGDotEscape    = regexp.MustCompile(`([A-Za-z0-9])\{@\}([0-9])`)
 )
 
@@ -1331,7 +1331,7 @@ func hasArbiterBDEncodeIn(s string) bool {
 	if s == "" {
 		return false
 	}
-	if !containsFoldASCII(s, "265") && !containsFoldASCII(s, "bdrip") && !containsFoldASCII(s, "brrip") && !containsFoldASCII(s, "muhd") && !containsFoldASCII(s, "encode") {
+	if !containsFoldASCII(s, "265") && !containsFoldASCII(s, "264") && !containsFoldASCII(s, "bdrip") && !containsFoldASCII(s, "brrip") && !containsFoldASCII(s, "muhd") && !containsFoldASCII(s, "encode") {
 		return false
 	}
 	return reArbiterBDEncode.MatchString(s)
@@ -1406,8 +1406,9 @@ func inferParsedDVProfile(pm *domain.ParsedMedia, subHasDV bool) string {
 		}
 		return "DVP5"
 	}
-	// 仅非 Remux / 非 WEB 路径才需检测蓝光重编码（含 "x265 10bit"、"x265"、"BDRIP"、"mUHD"、"Encode"），避免无谓扫描
+	// 仅非 Remux / 非 WEB 路径才需检测蓝光重编码（含 "x265"/"x264"/"BDRIP"/"UHDBDRip"/"mUHD"/"Encode"），避免无谓扫描
 	hasBDEncode := containsFoldASCII(pm.VideoEncode, "x265") ||
+		containsFoldASCII(pm.VideoEncode, "x264") ||
 		containsFoldASCII(pm.ResourceType, "bdrip") ||
 		hasArbiterBDEncodeIn(pm.OrgString) ||
 		(pm.Subtitle != "" && hasArbiterBDEncodeIn(pm.Subtitle))

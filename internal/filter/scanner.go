@@ -340,7 +340,7 @@ func scanCombinedTokens(s string) uint64 {
 							if equalsLowerASCII(tok2, "265") {
 								bits |= ftH265 | ftBDEncode
 							} else if equalsLowerASCII(tok2, "264") {
-								bits |= ftH264
+								bits |= ftH264 | ftBDEncode
 							}
 						}
 					case 'd':
@@ -582,7 +582,7 @@ func scanCombinedTokens(s string) uint64 {
 			case equalsLowerASCII(tok, "uhdremux"):
 				bits |= ftRemux | ftHighSrc
 			case equalsLowerASCII(tok, "uhdbdrip") || equalsLowerASCII(tok, "uhdbrrip"):
-				bits |= ftBDRipAll
+				bits |= ftBDRipAll | ftBDEncode
 			}
 		case 'v':
 			if equalsLowerASCII(tok, "vivid") {
@@ -602,7 +602,7 @@ func scanCombinedTokens(s string) uint64 {
 			case equalsLowerASCII(tok, "x265"):
 				bits |= ftH265 | ftBDEncode
 			case equalsLowerASCII(tok, "x264"):
-				bits |= ftH264
+				bits |= ftH264 | ftBDEncode
 			case equalsLowerASCII(tok, "x2160"):
 				bits |= ft4K
 			case equalsLowerASCII(tok, "x1080"):
