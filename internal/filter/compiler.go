@@ -2631,7 +2631,7 @@ func isBlurayDiscFast(combined string, bits uint64) bool {
 		return true
 	}
 	if (bits & ftBluRay) != 0 {
-		if (bits&(ftHEVCOnly|ftCompFull|ftH264)) != 0 || containsFold(combined, "vc-1") || containsFold(combined, "mpeg-2") {
+		if (bits&(ftHEVCOnly|ftCompFull|ftH264)) != 0 || hasBoundedTokenFold(combined, "iso") || containsFold(combined, "vc-1") || containsFold(combined, "mpeg-2") {
 			return true
 		}
 	}
