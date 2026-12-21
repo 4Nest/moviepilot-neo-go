@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -316,5 +318,76 @@ func TestIssue184_EmbyDeleteConfirmExecutingAtLastErrorAndPersistFailedProtectio
 	afterPFStartup, _ := d.GetEmbyDeleteConfirmByID(ctx, pfID)
 	if afterPFStartup == nil || afterPFStartup.Status != "executing" {
 		t.Fatalf("[persist_failed] 保护记录在启动自愈后仍必须保持 executing，实际=%+v", afterPFStartup)
+	}
+}
+
+// TestBug02_UpdateEmbyDeleteConfirmLastErrorUTF8Boundary 验证 BUG-02：
+// 512 字节边界跨 3 字节中文、4 字节 Emoji、含 [persist_failed] 前缀及非法原始字节时，
+// UpdateEmbyDeleteConfirmLastError 落库文本必须保持合法 UTF-8、字节长度 <= 512 且不截断半个字符。
+func TestBug02_UpdateEmbyDeleteConfirmLastErrorUTF8Boundary(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, Config{SQLitePath: filepath.Join(t.TempDir(), "bug02-utf8.db"), WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	id, err := d.CreateEmbyDeleteConfirm(ctx, &EmbyDeleteConfirmRecord{
+		ServerName: "Emby-UTF8",
+		ItemID:     "item-utf8-512",
+		ItemName:   "中文测试剧集",
+		Status:     "executing",
+	})
+	if err != nil {
+		t.Fatalf("CreateEmbyDeleteConfirm 失败: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		input          string
+		wantPrefix     string
+		wantExactTrail string
+	}{
+		{
+			name:       "512字节边界跨3字节中文字符",
+			input:      EmbyDeletePersistFailedPrefix + " " + strings.Repeat("x", 511-len(EmbyDeletePersistFailedPrefix)-1) + "中文路径超长截断测试",
+			wantPrefix: EmbyDeletePersistFailedPrefix,
+		},
+		{
+			name:       "512字节边界跨4字节Emoji字符",
+			input:      EmbyDeletePersistFailedPrefix + " " + strings.Repeat("y", 510-len(EmbyDeletePersistFailedPrefix)-1) + "🎬🎥媒体库删除报错",
+			wantPrefix: EmbyDeletePersistFailedPrefix,
+		},
+		{
+			name:       "全中文长错误叠加非法原始UTF-8字节",
+			input:      EmbyDeletePersistFailedPrefix + " \xff\xfe" + strings.Repeat("同步删除落库失败中文路径", 30),
+			wantPrefix: EmbyDeletePersistFailedPrefix,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := d.UpdateEmbyDeleteConfirmLastError(ctx, id, tc.input); err != nil {
+				t.Fatalf("UpdateEmbyDeleteConfirmLastError 失败: %v", err)
+			}
+			rec, err := d.GetEmbyDeleteConfirmByID(ctx, id)
+			if err != nil || rec == nil {
+				t.Fatalf("GetEmbyDeleteConfirmByID 失败: rec=%+v err=%v", rec, err)
+			}
+			if !utf8.ValidString(rec.LastError) {
+				t.Fatalf("BUG-02 回归：落库 last_error 为非法 UTF-8（tail=%x）", []byte(rec.LastError[max(0, len(rec.LastError)-12):]))
+			}
+			if len(rec.LastError) > maxEmbyDeleteConfirmLastErrorBytes {
+				t.Fatalf("BUG-02 回归：落库 last_error 字节长度 %d 超过上限 %d", len(rec.LastError), maxEmbyDeleteConfirmLastErrorBytes)
+			}
+			if !strings.HasPrefix(rec.LastError, tc.wantPrefix) {
+				t.Fatalf("保护前缀丢失：got=%q", rec.LastError[:min(len(rec.LastError), 32)])
+			}
+			// 验证截取后的最后一个 rune 完整且不是 replacement char
+			lastRune, size := utf8.DecodeLastRuneInString(rec.LastError)
+			if lastRune == utf8.RuneError && size == 1 {
+				t.Fatalf("BUG-02 回归：尾部字符被截断为非法字节（tail=%x）", []byte(rec.LastError[max(0, len(rec.LastError)-8):]))
+			}
+		})
 	}
 }

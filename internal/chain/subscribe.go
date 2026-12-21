@@ -3263,6 +3263,12 @@ type effectiveVersionPlan struct {
 	CompletedVariants map[string]map[int]bool
 }
 
+type subscribeSearchOpts struct {
+	skipEpisodeRemap   bool
+	customWordsApplied bool
+	appliedCustomWords string
+}
+
 // ExecuteSubscribeSearch 对指定订阅执行单轮核心匹配、多版本并行洗版比对、全季包折叠、在途占坑锁、首次下载回填与决策追踪卡持久化。
 // 若 providedCandidates 不为空则直接对传入候选（例如 RSS 增量直推）执行匹配，否则调用 SearchChain 跨站搜索。
 func (c *SubscribeChain) ExecuteSubscribeSearch(
@@ -3271,7 +3277,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	trigger string,
 	providedCandidates []indexer.SearchResultItem,
 ) (*DecisionRoundSummary, error) {
-	return c.executeSubscribeSearchWithOpts(ctx, subID, trigger, providedCandidates, false)
+	return c.executeSubscribeSearchWithOpts(ctx, subID, trigger, providedCandidates, subscribeSearchOpts{})
 }
 
 func (c *SubscribeChain) executeSubscribeSearchWithOpts(
@@ -3279,7 +3285,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 	subID int64,
 	trigger string,
 	providedCandidates []indexer.SearchResultItem,
-	skipEpisodeRemap bool,
+	opts subscribeSearchOpts,
 ) (*DecisionRoundSummary, error) {
 	if c.deps.Repo == nil {
 		return nil, errors.New("SubscribeRepository 未装配")
@@ -3601,6 +3607,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 		item        indexer.SearchResultItem
 		fp          string
 		blacklisted bool
+		reparsed    bool
 		remapped    bool
 		remapSkip   bool
 		parsed      *domain.ParsedMedia
@@ -3623,7 +3630,12 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 		}
 	}
 	preCands := make([]preEvaluatedCand, len(candidates))
-	hasSubCustomWords := strings.TrimSpace(sub.CustomWords) != ""
+	trimmedSubCustomWords := strings.TrimSpace(sub.CustomWords)
+	hasSubCustomWords := trimmedSubCustomWords != ""
+	// RSS 批处理阶段已按同一份订阅 CustomWords 完成预解析并执行 episode.remap（opts.skipEpisodeRemap=true），
+	// 若订阅 CustomWords 未发生并发变更且上游已提供 parsed，绝不可重复 parseCandidate 覆写销毁上游 EpisodeRemapped 结果。
+	needCustomWordsReparse := hasSubCustomWords && !(opts.skipEpisodeRemap && opts.customWordsApplied && trimmedSubCustomWords == opts.appliedCustomWords)
+	anyReparsed := false
 	for idx, cand := range candidates {
 		fp := fps[idx]
 		var blacklisted bool
@@ -3633,23 +3645,30 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 			blacklisted, _ = c.deps.Repo.IsDownloadBlacklisted(ctx, fp, now)
 		}
 		parsed := cand.Parsed
-		if !blacklisted && c.deps.Recognizer != nil && (parsed == nil || hasSubCustomWords) {
+		reparsed := false
+		if !blacklisted && c.deps.Recognizer != nil && (parsed == nil || needCustomWordsReparse) {
 			parsed = c.parseCandidate(ctx, cand.Torrent, sub)
+			reparsed = true
+			anyReparsed = true
 		}
 		preCands[idx] = preEvaluatedCand{
 			idx:         idx,
 			item:        cand,
 			fp:          fp,
 			blacklisted: blacklisted,
+			reparsed:    reparsed,
 			parsed:      parsed,
 		}
 	}
 
 	// 在目标季筛选、过滤与缺集判断之前统一批量调用 episode.remap 插件修正：
 	// - 外部直传候选（providedCandidates != nil，且未被 RSS 前置批次修正过）或存在订阅 CustomWords 重解析时统一批量触发；
+	// - 若 RSS 前置批次已修正（opts.skipEpisodeRemap=true），但因并发变更 CustomWords 或缺失 parsed 触发了局部重解析，
+	//   则仅对重解析的候选补调一次 episode.remap，防止覆盖销毁上游季集修正；
 	// - 主动走 SearchChain 且无 CustomWords 重解析时，SearchEngine 已在目标季淘汰前完成批量修正，避免重复 IPC。
 	usedProvided := providedCandidates != nil
-	needBatchEpisodeRemap := c.deps.EpisodeRemapHook != nil && !skipEpisodeRemap && (usedProvided || hasSubCustomWords)
+	needFullBatchRemap := c.deps.EpisodeRemapHook != nil && !opts.skipEpisodeRemap && (usedProvided || hasSubCustomWords)
+	needReparsedRemap := c.deps.EpisodeRemapHook != nil && opts.skipEpisodeRemap && anyReparsed
 	remapMedia := buildSubscribeMediaInfoForRemap(sub, searchMedia)
 	remapTargetSeason := subscribeTargetSeasonPtr(sub)
 	remapEpGroup := subEpisodeGroupString(sub)
@@ -3657,10 +3676,13 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 	if strings.EqualFold(strings.TrimSpace(trigger), "rss") {
 		remapScene = "rss"
 	}
-	if needBatchEpisodeRemap && len(preCands) > 0 {
+	if (needFullBatchRemap || needReparsedRemap) && len(preCands) > 0 {
 		remapInputs := make([]domain.EpisodeRemapItemInput, 0, len(preCands))
 		for i := range preCands {
 			if preCands[i].blacklisted {
+				continue
+			}
+			if !needFullBatchRemap && !preCands[i].reparsed {
 				continue
 			}
 			in := domain.BuildEpisodeRemapItemInput(
@@ -3690,8 +3712,11 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 					preCands[r.Index].remapSkip = true
 					continue
 				}
-				preCands[r.Index].parsed = domain.ApplyEpisodeRemap(preCands[r.Index].parsed, r, remapTargetSeason)
-				preCands[r.Index].remapped = true
+				applied := domain.ApplyEpisodeRemap(preCands[r.Index].parsed, r, remapTargetSeason)
+				preCands[r.Index].parsed = applied
+				if applied != nil && applied.EpisodeRemapped {
+					preCands[r.Index].remapped = true
+				}
 			}
 		}
 	}
@@ -6142,6 +6167,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 		matching    []indexer.SearchResultItem
 		matchingFPs []string
 		remapped    bool
+		customWords string
 	}
 	var (
 		matchedWork     []rssMatchedWork
@@ -6372,6 +6398,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 				matching:    matching,
 				matchingFPs: matchingFPs,
 				remapped:    useRSSRemap,
+				customWords: strings.TrimSpace(sub.CustomWords),
 			})
 		}
 	}
@@ -6411,7 +6438,11 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 	matchedDownloads := 0
 	runWork := func(w rssMatchedWork) int {
 		c.expandTotalEpisodeForRSS(ctx, w.subID, w.matching)
-		round, serr := c.executeSubscribeSearchWithOpts(ctx, w.subID, "rss", w.matching, w.remapped)
+		round, serr := c.executeSubscribeSearchWithOpts(ctx, w.subID, "rss", w.matching, subscribeSearchOpts{
+			skipEpisodeRemap:   w.remapped,
+			customWordsApplied: true,
+			appliedCustomWords: w.customWords,
+		})
 		if serr != nil || round == nil {
 			return 0
 		}

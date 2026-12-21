@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -182,5 +184,58 @@ func TestBug242_AutoDeleteClaimsExecutingAndBlocksReentryOnPersistFailure(t *tes
 	}
 	if deleteCalls.Load() != 1 {
 		t.Fatalf("BUG-242 回归：ApproveDelete 不得重复执行 OnExecuteDelete，实际 calls=%d", deleteCalls.Load())
+	}
+}
+
+// TestBug02_SanitizeDeleteLastErrorUTF8Boundary 验证 BUG-02：
+// 480 字节边界跨 3 字节中文或 4 字节 Emoji、携带 [persist_failed] 前缀或包含非法原始字节时，
+// sanitizeDeleteLastError 输出必须为合法 UTF-8、不切断多字节字符且不超过 480 字节上限。
+func TestBug02_SanitizeDeleteLastErrorUTF8Boundary(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "477字节边界跨3字节中文字符",
+			raw:  strings.Repeat("a", 476) + "电影库同步删除失败路径极长测试",
+		},
+		{
+			name: "477字节边界跨4字节Emoji字符",
+			raw:  strings.Repeat("b", 475) + "🎬🎥删除异常尾部内容",
+		},
+		{
+			name: "携带persist_failed前缀与全中文长路径",
+			raw:  PersistFailedErrorPrefix + " " + strings.Repeat("中文媒体库路径报错", 40),
+		},
+		{
+			name: "包含非法原始UTF-8字节与换行符",
+			raw:  "同步删除失败\n路径包含非法字节\xff\xfe" + strings.Repeat("中文测试", 60),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sanitizeDeleteLastError(errors.New(tc.raw))
+			if !utf8.ValidString(out) {
+				t.Fatalf("BUG-02 回归：sanitizeDeleteLastError 产出非法 UTF-8（tail=%x）", []byte(out[max(0, len(out)-12):]))
+			}
+			if len(out) > maxDeleteLastErrorBytes {
+				t.Fatalf("BUG-02 回归：输出字节长度 %d 超过上限 %d", len(out), maxDeleteLastErrorBytes)
+			}
+			if !strings.HasSuffix(out, deleteLastErrorEllipsis) {
+				t.Fatalf("超长错误应以省略号结尾，实际=%q", out[max(0, len(out)-16):])
+			}
+			// 拼接 [persist_failed] 前缀后仍不超过 DB 512 字节上限且为合法 UTF-8
+			withPrefix := PersistFailedErrorPrefix + " " + out
+			if !utf8.ValidString(withPrefix) || len(withPrefix) > 512 {
+				t.Fatalf("拼接 [persist_failed] 前缀后不满足 PG17 512 字节安全契约: valid=%v len=%d", utf8.ValidString(withPrefix), len(withPrefix))
+			}
+		})
+	}
+
+	// 短串含非法字节也必须清洗为合法 UTF-8
+	shortBad := sanitizeDeleteLastError(errors.New("删片失败\xff\xfe中文"))
+	if !utf8.ValidString(shortBad) || !strings.Contains(shortBad, "删片失败") || !strings.Contains(shortBad, "中文") {
+		t.Fatalf("短串非法字节清洗失败: %q", shortBad)
 	}
 }

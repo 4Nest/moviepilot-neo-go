@@ -3398,14 +3398,39 @@ func (d *DB) UpdateEmbyDeleteConfirmStatus(ctx context.Context, id int64, status
 	return err
 }
 
+const maxEmbyDeleteConfirmLastErrorBytes = 512
+
+// truncateValidUTF8Bytes 清洗潜在非法 UTF-8 字节并按完整 rune 边界截断，
+// 确保结果总字节数不超过 maxBytes 且 utf8.ValidString 恒为真（防止 PG17 写入触发 SQLSTATE 22021）。
+func truncateValidUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // UpdateEmbyDeleteConfirmLastError 持久化记录同步删除确认单的最近一次失败摘要（或 [persist_failed] 保护标记）。
 func (d *DB) UpdateEmbyDeleteConfirmLastError(ctx context.Context, id int64, lastError string) error {
 	if id <= 0 {
 		return nil
 	}
-	msg := strings.TrimSpace(lastError)
-	if len(msg) > 512 {
-		msg = msg[:512]
+	msg := lastError
+	if !utf8.ValidString(msg) {
+		msg = strings.ToValidUTF8(msg, "")
+	}
+	msg = strings.TrimSpace(msg)
+	if len(msg) > maxEmbyDeleteConfirmLastErrorBytes {
+		msg = truncateValidUTF8Bytes(msg, maxEmbyDeleteConfirmLastErrorBytes)
 	}
 	_, err := d.Exec(ctx, `UPDATE emby_delete_confirm SET last_error = ? WHERE id = ?`, msg, id)
 	return err
