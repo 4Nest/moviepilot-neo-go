@@ -3674,7 +3674,40 @@ func buildTMDBWebURL(mtype domain.MediaType, tmdbID int, seasonHint ...int) stri
 	return fmt.Sprintf("https://www.themoviedb.org/%s/%d", kind, tmdbID)
 }
 
-func buildSubscribeNotifyContext(sub *chain.SubscribeRecord, titleYear, seasonFmt, category, img, tmdbURL string) map[string]any {
+func formatNotifyUsernameWithSource(ctx context.Context, database *db.DB, rawUsername string) (display string, source string) {
+	uname := strings.TrimSpace(rawUsername)
+	if uname == "" {
+		return "", ""
+	}
+	if database == nil {
+		return uname, ""
+	}
+	u, err := database.GetUserByName(ctx, uname)
+	if err != nil || u == nil {
+		return uname, ""
+	}
+	authSrc := ""
+	if u.Settings != nil {
+		if s, ok := u.Settings["auth_source"].(string); ok {
+			authSrc = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	switch authSrc {
+	case "emby":
+		source = "Emby"
+	case "jellyfin":
+		source = "Jellyfin"
+	case "plex":
+		source = "Plex"
+	case "telegram":
+		source = "Telegram"
+	default:
+		source = "本地"
+	}
+	return fmt.Sprintf("%s (%s)", uname, source), source
+}
+
+func buildSubscribeNotifyContext(ctx context.Context, database *db.DB, sub *chain.SubscribeRecord, titleYear, seasonFmt, category, img, tmdbURL string) map[string]any {
 	var voteArg any = ""
 	if sub.Vote > 0 {
 		voteArg = sub.Vote
@@ -3684,6 +3717,7 @@ func buildSubscribeNotifyContext(sub *chain.SubscribeRecord, titleYear, seasonFm
 		mtype = string(norm)
 	}
 	releaseGroup := strings.TrimSpace(sub.ReleaseGroup)
+	displayUser, userSource := formatNotifyUsernameWithSource(ctx, database, sub.Username)
 	ctxMap := map[string]any{
 		"title":          sub.Name,
 		"name":           sub.Name,
@@ -3694,7 +3728,9 @@ func buildSubscribeNotifyContext(sub *chain.SubscribeRecord, titleYear, seasonFm
 		"type":           mtype,
 		"category":       category,
 		"vote_average":   voteArg,
-		"username":       sub.Username,
+		"username":       displayUser,
+		"raw_username":   sub.Username,
+		"user_source":    userSource,
 		"overview":       sub.Description,
 		"poster":         sub.Poster,
 		"backdrop":       sub.Backdrop,
@@ -3973,7 +4009,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				Link:     msgLink,
 				Username: sub.Username,
 			}
-			tplVars := buildSubscribeNotifyContext(sub, titleYear, seasonFmt, category, img, tmdbURL)
+			tplVars := buildSubscribeNotifyContext(ctx, database, sub, titleYear, seasonFmt, category, img, tmdbURL)
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeAdded, tplVars, &msg)
 			enqueue(msg)
 		}),
@@ -4016,7 +4052,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				Link:     msgLink,
 				Username: sub.Username,
 			}
-			tplVars := buildSubscribeNotifyContext(sub, titleYear, seasonFmt, category, img, tmdbURL)
+			tplVars := buildSubscribeNotifyContext(ctx, database, sub, titleYear, seasonFmt, category, img, tmdbURL)
 			tplVars["msgstr"] = "订阅"
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeComplete, tplVars, &msg)
 			enqueue(msg)
@@ -4045,9 +4081,15 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				Link:     firstMapString(m, "page_url", "link"),
 				Username: firstMapString(m, "username"),
 			}
-			tplVars := make(map[string]any, len(m)+2)
+			tplVars := make(map[string]any, len(m)+4)
 			for k, v := range m {
 				tplVars[k] = v
+			}
+			if rawU := firstMapString(m, "username"); rawU != "" {
+				dispU, uSrc := formatNotifyUsernameWithSource(ctx, database, rawU)
+				tplVars["username"] = dispU
+				tplVars["raw_username"] = rawU
+				tplVars["user_source"] = uSrc
 			}
 			if _, has := tplVars["title_year"]; !has {
 				tplVars["title_year"] = titleYear

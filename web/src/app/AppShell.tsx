@@ -137,6 +137,9 @@ interface NavItem {
 }
 
 const ADMIN_ONLY_ROUTE_PREFIXES = [
+  '/resource',
+  '/search',
+  '/dashboard',
   '/workflows',
   '/downloads',
   '/history',
@@ -149,6 +152,7 @@ const ADMIN_ONLY_ROUTE_PREFIXES = [
 ] as const
 
 function isAdminOnlyPathname(pathname: string): boolean {
+  if (pathname === '/') return true
   return ADMIN_ONLY_ROUTE_PREFIXES.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
 }
 
@@ -163,8 +167,8 @@ const NAV_GROUPS: NavGroup[] = [
   {
     id: 'start',
     items: [
-      { to: '/', label: '仪表板', icon: Home, exact: true },
-      { to: '/resource', label: '搜索结果', icon: Search, matchPrefixes: ['/resource', '/search'] },
+      { to: '/', label: '仪表板', icon: Home, exact: true, adminOnly: true },
+      { to: '/resource', label: '搜索结果', icon: Search, matchPrefixes: ['/resource', '/search'], adminOnly: true },
     ],
   },
   {
@@ -214,11 +218,18 @@ const QUICK_JUMP_PAGES: NavItem[] = [
   { to: '/profile', label: '个人资料', icon: User },
 ]
 
-// 移动端底部主导航（PWA 订阅、搜索优先：订阅 | 搜索 | 仪表板 | 日历 | 更多）
+// 移动端底部主导航（超管：订阅 | 搜索 | 仪表板 | 日历 | 更多；普通成员：推荐 | 探索 | 订阅 | 日历 | 更多）
 const MOBILE_PRIMARY_TABS: NavItem[] = [
   { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
   { to: '/resource', label: '搜索', icon: Search, matchPrefixes: ['/resource', '/search'] },
   { to: '/', label: '仪表板', icon: Home, exact: true, matchPrefixes: ['/dashboard'] },
+  { to: '/calendar', label: '日历', icon: CalendarDays },
+]
+
+const MOBILE_MEMBER_PRIMARY_TABS: NavItem[] = [
+  { to: '/recommend', label: '推荐', icon: Star },
+  { to: '/discover', label: '探索', icon: Compass },
+  { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
   { to: '/calendar', label: '日历', icon: CalendarDays },
 ]
 
@@ -907,10 +918,14 @@ function NavbarInlineSearch({
             onRunTool(tool)
           },
         })),
-        {
-          id: 'navbar-search-opt-site-resource',
-          onSelect: () => goSiteResourceSearch(),
-        },
+        ...(isSuperuser
+          ? [
+              {
+                id: 'navbar-search-opt-site-resource',
+                onSelect: () => goSiteResourceSearch(),
+              },
+            ]
+          : []),
       ]
     : [
         ...recentSearches.map((term, idx) => ({
@@ -1362,7 +1377,8 @@ function NavbarInlineSearch({
                   </div>
                 )}
 
-                {/* 4. 底部独立区块：站点资源（主触发与选站按钮平级，零 role="option" 嵌套 button） */}
+                {/* 4. 底部独立区块：站点资源（仅管理员可见，普通成员不暴露站点资源搜索页） */}
+                {isSuperuser && (
                 <div className="space-y-0.5 pt-2 border-t border-[var(--border-subtle)]">
                   <div className="px-2.5 pb-1 mp-text-ui font-semibold tracking-wide text-[var(--fg-muted)]">
                     站点资源
@@ -1415,6 +1431,7 @@ function NavbarInlineSearch({
                     )
                   })()}
                 </div>
+                )}
               </>
             ) : (
               <>
@@ -3009,9 +3026,12 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />
   }
 
-  // 普通成员访问管理员专属路由时直接重定向回仪表板，杜绝满屏 403「用户权限不足」报错页
+  const homePath = isSuperuser ? '/' : '/recommend'
+  const mobilePrimaryTabs = isSuperuser ? MOBILE_PRIMARY_TABS : MOBILE_MEMBER_PRIMARY_TABS
+
+  // 普通成员访问管理员专属路由（含仪表板与搜索结果页）时直接重定向至 /recommend
   if (isAuthenticated && !isSuperuser && isAdminOnlyPathname(location.pathname)) {
-    return <Navigate to="/" replace />
+    return <Navigate to="/recommend" replace />
   }
 
   const renderSidebarNavItems = (collapsed: boolean, onSelectItem?: () => void, navLabel = '主导航') => (
@@ -3103,7 +3123,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         >
           {/* 顶部 56px 品牌区：居中 NeoLogoMark (28×28) + NEO */}
           <div className="h-[56px] shrink-0 flex items-center justify-center px-3">
-            <Link to="/" className="inline-flex items-center justify-center gap-[9px] text-[var(--fg-primary)]">
+            <Link to={homePath} className="inline-flex items-center justify-center gap-[9px] text-[var(--fg-primary)]">
               <NeoLogoMark
                 className={cn(
                   'shrink-0 transition-[width,height]',
@@ -3188,7 +3208,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           <aside className="relative z-10 flex flex-col w-[260px] max-w-[82vw] h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] [box-shadow:var(--overlay-shadow)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pl-[var(--safe-left)] mp-anim-drawer-left">
             <div className="h-[56px] shrink-0 px-4 flex items-center justify-between border-b border-[var(--border-subtle)]">
               <Link
-                to="/"
+                to={homePath}
                 onClick={() => setOverlayNavOpen(false)}
                 className="inline-flex items-center gap-[9px] text-[var(--fg-primary)]"
               >
@@ -3246,7 +3266,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               {/* 水平导航模式时在顶栏最左展示品牌标志 */}
               {isHorizontalDesktop && (
                 <Link
-                  to="/"
+                  to={homePath}
                   className="hidden xl:inline-flex items-center gap-[9px] mr-3 text-[var(--fg-primary)] shrink-0"
                 >
                   <NeoLogoMark className="h-[28px] w-[28px]" />
@@ -3560,7 +3580,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           )}
         >
         <div className="max-w-[640px] mx-auto px-2 py-1.5 grid grid-cols-5 gap-1">
-          {MOBILE_PRIMARY_TABS.map(tab => {
+          {mobilePrimaryTabs.map(tab => {
             const Icon = tab.icon
             const active = isNavItemActive(tab, location.pathname)
             return (

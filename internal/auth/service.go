@@ -294,6 +294,27 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 			} else {
 				user = created
 			}
+		} else {
+			// 存量普通用户首次通过 Emby/Jellyfin 登录时补写 auth_source 元信息，供通知卡片标注用户来源
+			wantSrc := strings.ToLower(strings.TrimSpace(msRes.Channel))
+			curSrc, _ := user.Settings["auth_source"].(string)
+			curSrv, _ := user.Settings["media_server"].(string)
+			if wantSrc != "" && (curSrc != wantSrc || (msRes.ServerName != "" && curSrv != msRes.ServerName)) {
+				nextSettings := make(map[string]any, len(user.Settings)+3)
+				for k, v := range user.Settings {
+					nextSettings[k] = v
+				}
+				nextSettings["auth_source"] = wantSrc
+				if msRes.ServerName != "" {
+					nextSettings["media_server"] = msRes.ServerName
+				}
+				if msRes.UserID != "" {
+					nextSettings["media_server_user_id"] = msRes.UserID
+				}
+				if err := s.db.UpdateUserProfile(ctx, user.ID, nil, nil, nil, nextSettings); err == nil {
+					user.Settings = nextSettings
+				}
+			}
 		}
 
 		// 辅助认证路径已完成 auth.intercept，直接进入 MFA 校验
