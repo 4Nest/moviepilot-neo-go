@@ -3014,9 +3014,6 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		// 在合成兜底 MediaInfo 前检查是否真正命中有效外部元数据 ID
 		recognized := hasValidManualMetadata(media)
 
-		// 强制覆写季号、集数、集数偏移、Part、剧集组并重算 SeasonEpisode，确保预览=实盘=DB
-		parsed = applyManualOverridesToParsed(parsed, req.Season, req.Episodes, req.EpisodeOffset, partHintReq, episodeGroup)
-
 		explicitMediaType := domain.NormalizeMediaType(req.MediaType)
 		mType := explicitMediaType
 		if mType == domain.MediaTypeUnknown && media != nil && media.Type != domain.MediaTypeUnknown {
@@ -3078,6 +3075,22 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if media.Category == "" && s.deps.CategoryMatcher != nil {
 			media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(media))
 		}
+
+		// 先执行 episode.remap 插件季集修正（传入完整 MediaInfo 与原始季集），再叠加用户手动显式覆写，确保预览=实盘=DB
+		if parsed != nil {
+			parsed, _ = chain.ApplyTransferEpisodeRemap(
+				runCtx,
+				s.episodeRemapHooks(),
+				srcPath,
+				"",
+				parsed,
+				media,
+				req.SubscribeID,
+				req.Season,
+				episodeGroup,
+			)
+		}
+		parsed = applyManualOverridesToParsed(parsed, req.Season, req.Episodes, req.EpisodeOffset, partHintReq, episodeGroup)
 
 		// 逐项解析目标存储、根目录与目录默认整理方式：显式 target_storage → Directories 目录规则 → 旧历史 dest_storage → local
 		itemDestStorage, itemDestRoot, itemDirTransferType := s.resolveManualItemTransferPolicy(
@@ -4612,7 +4625,6 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				reqEpisodes = append(reqEpisodes, ep)
 			}
 		}
-		parsed = applyManualOverridesToParsed(parsed, reqSeason, reqEpisodes, episodeOffset, partHint, episodeGroup)
 
 		ext := ""
 		if !isDir {
@@ -4656,6 +4668,10 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 			media.Season = &sn
 		}
 		category = strings.TrimSpace(media.Category)
+
+		// 先经 episode.remap 插件修正季集，再叠加用户显式手动预览覆写，保证预览与实际整理结果一致
+		parsed, _ = chain.ApplyTransferEpisodeRemap(ctx, s.episodeRemapHooks(), filename, subtitle, parsed, media, 0, reqSeason, episodeGroup)
+		parsed = applyManualOverridesToParsed(parsed, reqSeason, reqEpisodes, episodeOffset, partHint, episodeGroup)
 
 		// BUG-205：预览与 manual 复用同一目标存储与根目录解析，确保显式 target_storage 优先
 		resolvedDestStorage, resolvedDestRoot = s.resolveManualItemDestStorageAndRoot(

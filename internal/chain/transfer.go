@@ -452,6 +452,7 @@ type TransferChainDeps struct {
 	Refresher               domain.MediaServerRefresher
 	Scraper                 TransferMetadataScraper
 	Events                  domain.EventPublisher
+	EpisodeRemapHook        domain.EpisodeRemapHookInvoker
 	OnBeforeSelfDelete      func(paths ...string)
 	Logger                  *slog.Logger
 	UploadPolicy         *domain.Cloud115UploadPolicy
@@ -1141,6 +1142,23 @@ func (c *TransferChain) SetStagingPrefixesResolver(fn func() []string) {
 	c.mu.Lock()
 	c.deps.StagingPrefixesResolver = fn
 	c.mu.Unlock()
+}
+
+// SetEpisodeRemapHook 注入或热更新 episode.remap 插件季集修正执行器。
+func (c *TransferChain) SetEpisodeRemapHook(h domain.EpisodeRemapHookInvoker) {
+	c.mu.Lock()
+	c.deps.EpisodeRemapHook = h
+	c.mu.Unlock()
+}
+
+// EpisodeRemapHook 返回当前装配的 episode.remap 插件执行器（未配置时返回 nil）。
+func (c *TransferChain) EpisodeRemapHook() domain.EpisodeRemapHookInvoker {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.deps.EpisodeRemapHook
 }
 
 func (c *TransferChain) resolveStagingPrefixes(taskPrefixes []string) []string {

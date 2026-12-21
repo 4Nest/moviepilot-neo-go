@@ -399,6 +399,23 @@ func (s *Server) transferRenameHooks() domain.TransferRenameHookInvoker {
 	return nil
 }
 
+// episodeRemapHooks 返回实现了 domain.EpisodeRemapHookInvoker 的运行期插件宿主（未启用时返回 nil）。
+func (s *Server) episodeRemapHooks() domain.EpisodeRemapHookInvoker {
+	if s == nil {
+		return nil
+	}
+	if s.deps.PluginManager != nil {
+		return s.deps.PluginManager
+	}
+	if inv, ok := s.deps.PluginHost.(domain.EpisodeRemapHookInvoker); ok {
+		return inv
+	}
+	if s.deps.TransferChain != nil {
+		return s.deps.TransferChain.EpisodeRemapHook()
+	}
+	return nil
+}
+
 // SetOnConfigSaved 注册系统配置写库后的同步热重载回调（消除通知渠道等配置保存后的异步竞态窗口）。
 func (s *Server) SetOnConfigSaved(fn func(ctx context.Context, key string)) {
 	s.tgMu.Lock()

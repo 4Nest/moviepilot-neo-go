@@ -53,6 +53,7 @@ const (
 	HostFeatureLibraryLite          = "library.lite.v1"
 	HostFeatureTransferSafetyPaging = "transfer.safety_index.paging.v1"
 	HostFeatureTransferRenameHook   = "hook.transfer_rename.v1"
+	HostFeatureEpisodeRemapHook     = "hook.episode_remap.v1"
 	HostFeatureNetFetch             = "net.fetch.v1"
 	HostFeatureStorageBridge        = "storage.bridge.v1"
 	HostFeatureMediaRecognize       = "media.recognize.v1"
@@ -180,6 +181,68 @@ type TransferRenameResponse struct {
 	UpdatedStr string         `json:"updated_str,omitempty"`
 	Source     string         `json:"source,omitempty"`
 	RenameDict map[string]any `json:"rename_dict,omitempty"`
+}
+
+// EpisodeRemapSegment 表达单季或跨季的结构化季集映射片段
+// （例如 S01E01-E24 → [{Season:1, Episodes:[1..12]}, {Season:2, Episodes:[1..12]}]）。
+type EpisodeRemapSegment struct {
+	Season   int   `json:"season"`
+	Episodes []int `json:"episodes,omitempty"`
+}
+
+// EpisodeRemapItem 是宿主批量派发给 episode.remap 插件的单条待修正候选/文件上下文。
+type EpisodeRemapItem struct {
+	Index        int    `json:"index"`
+	Title        string `json:"title"`
+	Subtitle     string `json:"subtitle,omitempty"`
+	Path         string `json:"path,omitempty"`
+	MediaType    string `json:"media_type,omitempty"`
+	TMDBID       int    `json:"tmdb_id,omitempty"`
+	TVDBID       int    `json:"tvdb_id,omitempty"`
+	IMDBID       string `json:"imdb_id,omitempty"`
+	DoubanID     string `json:"douban_id,omitempty"`
+	BangumiID    string `json:"bangumi_id,omitempty"`
+	MediaTitle   string `json:"media_title,omitempty"`
+	Year         string `json:"year,omitempty"`
+	SubscribeID  int64  `json:"subscribe_id,omitempty"`
+	TargetSeason *int   `json:"target_season,omitempty"`
+	EpisodeGroup string `json:"episode_group,omitempty"`
+	PublishTime  string `json:"publish_time,omitempty"`
+	BeginSeason  *int   `json:"begin_season,omitempty"`
+	EndSeason    *int   `json:"end_season,omitempty"`
+	SeasonList   []int  `json:"season_list,omitempty"`
+	BeginEpisode *int   `json:"begin_episode,omitempty"`
+	EndEpisode   *int   `json:"end_episode,omitempty"`
+	EpisodeList  []int  `json:"episode_list,omitempty"`
+	TotalEpisode int    `json:"total_episode,omitempty"`
+}
+
+// EpisodeRemapRequest 是宿主触发 episode.remap 同步批量 Hook 的入参。
+// Scene 取值："search" | "rss" | "subscribe" | "transfer" | "recognize"。
+type EpisodeRemapRequest struct {
+	Scene string             `json:"scene"`
+	Items []EpisodeRemapItem `json:"items"`
+}
+
+// EpisodeRemapResult 是单条候选/文件经插件修正后的结构化季集结果。
+type EpisodeRemapResult struct {
+	Index        int                   `json:"index"`
+	Updated      bool                  `json:"updated"`
+	Source       string                `json:"source,omitempty"`
+	BeginSeason  *int                  `json:"begin_season,omitempty"`
+	EndSeason    *int                  `json:"end_season,omitempty"`
+	SeasonList   []int                 `json:"season_list,omitempty"`
+	BeginEpisode *int                  `json:"begin_episode,omitempty"`
+	EndEpisode   *int                  `json:"end_episode,omitempty"`
+	EpisodeList  []int                 `json:"episode_list,omitempty"`
+	TotalEpisode *int                  `json:"total_episode,omitempty"`
+	Segments     []EpisodeRemapSegment `json:"segments,omitempty"`
+	Skip         bool                  `json:"skip,omitempty"`
+}
+
+// EpisodeRemapResponse 是 episode.remap 批量 Hook 的返回结果。
+type EpisodeRemapResponse struct {
+	Results []EpisodeRemapResult `json:"results,omitempty"`
 }
 
 // CronTriggerRequest 是宿主触发插件声明的定时任务时传入的载荷。

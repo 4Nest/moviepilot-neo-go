@@ -79,6 +79,7 @@ const (
 	HookSubscribeIntercept = "subscribe.intercept"
 	HookMessageAction      = "message.action"
 	HookTransferRename     = "transfer.rename"
+	HookEpisodeRemap       = "episode.remap"
 )
 
 // 前端渲染模式常量。
@@ -142,6 +143,7 @@ var (
 		HookSubscribeIntercept: {},
 		HookMessageAction:      {},
 		HookTransferRename:     {},
+		HookEpisodeRemap:       {},
 	}
 )
 

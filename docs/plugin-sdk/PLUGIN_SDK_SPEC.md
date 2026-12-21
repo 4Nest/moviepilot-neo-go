@@ -78,9 +78,9 @@ events:
   - transfer.complete
   - media.scraped
 
-# 同步拦截 Hook（800ms 硬超时熔断，超管无条件豁免）
+# 同步拦截与修正 Hook（超管认证无条件豁免；单插件超时自动熔断跳过）
 hooks: []
-  # 可选：auth.intercept | subscribe.intercept | message.action
+  # 可选：auth.intercept | subscribe.intercept | message.action | transfer.rename | episode.remap
 
 # 外部二进制依赖探测（先查 <pluginDir>/bin，再查 PATH；结果经 MP_PLUGIN_BIN_<UPPER_NAME> 注入）
 requires:

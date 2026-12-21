@@ -2106,6 +2106,11 @@ func (s *Server) buildSearchParams(r *http.Request, mediaID string) chain.Search
 		}
 	}
 
+	epGroup := strings.TrimSpace(q.Get("episode_group"))
+	if epGroup == "" && targetMedia != nil {
+		epGroup = strings.TrimSpace(targetMedia.EpisodeGroup)
+	}
+
 	return chain.SearchChainParams{
 		Keywords:           kws,
 		Media:              targetMedia,
@@ -2116,6 +2121,8 @@ func (s *Server) buildSearchParams(r *http.Request, mediaID string) chain.Search
 		FilterProfileName:  rawRule,
 		FilterProfileNames: filterNames,
 		DisableFilter:      disableFilter,
+		EpisodeGroup:       epGroup,
+		EpisodeRemapHook:   s.episodeRemapHooks(),
 	}
 }
 

@@ -1871,6 +1871,7 @@ type transferJobDeps struct {
 	SubscribeChain    *chain.SubscribeChain
 	SubscribeRepo     *chain.DBSubscribeRepository
 	RenameHooks       domain.TransferRenameHookInvoker
+	EpisodeRemapHooks domain.EpisodeRemapHookInvoker
 	CloudGuardChecker transferCloudGuardChecker
 	EventBus          interface{ WaitIdle(context.Context) error }
 	DefaultMediaRoot  string
@@ -2751,6 +2752,44 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 			}
 
+			// Step 5.5: 在提取季集、渲染标准入库路径与订阅回消之前统一触发 episode.remap 插件季集修正
+			remapInvoker := deps.EpisodeRemapHooks
+			if remapInvoker == nil && deps.TransferChain != nil {
+				remapInvoker = deps.TransferChain.EpisodeRemapHook()
+			}
+			var remapSubID int64
+			var remapTargetSeason *int
+			var remapEpGroup string
+			if leaseSub != nil {
+				remapSubID = leaseSub.ID
+				if leaseSub.Type == domain.MediaTypeTV && leaseSub.Season > 0 {
+					ts := leaseSub.Season
+					remapTargetSeason = &ts
+				}
+				if leaseSub.EpisodeGroup != nil {
+					remapEpGroup = strings.TrimSpace(*leaseSub.EpisodeGroup)
+				}
+			} else if dlHistRow != nil && dlHistRow.SubscribeID != nil && *dlHistRow.SubscribeID > 0 {
+				remapSubID = *dlHistRow.SubscribeID
+			}
+			if remapEpGroup == "" {
+				remapEpGroup = strings.TrimSpace(parsed.EpisodeGroup)
+			}
+			episodeRemappedByPlugin := false
+			if remapInvoker != nil && !isSpecialExtra {
+				parsed, episodeRemappedByPlugin = chain.ApplyTransferEpisodeRemap(
+					ctx,
+					remapInvoker,
+					vf,
+					subHint,
+					parsed,
+					media,
+					remapSubID,
+					remapTargetSeason,
+					remapEpGroup,
+				)
+			}
+
 			// Step 6: 合并租约或识别结果构造订阅回消上下文
 			var (
 				subID     int64
@@ -2777,7 +2816,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 
 			// 若该种子绑定了配置「集数偏移（EpisodeOffset）」的剧集订阅（典型如 S02+ 番剧延续绝对集数 - 11 / - 25），
 			// 在渲染标准入库路径与回消订阅前自动应用偏移，避免落盘成 S02E11 导致命名错位与缺集无法回消。
-			if boundType == domain.MediaTypeTV && !isSpecialExtra && leaseSub != nil &&
+			if boundType == domain.MediaTypeTV && !isSpecialExtra && !episodeRemappedByPlugin && leaseSub != nil &&
 				strings.TrimSpace(leaseSub.EpisodeOffset) != "" && len(episodes) > 0 {
 				alreadySeasonLocal := parsed.BeginSeason != nil &&
 					leaseSub.Season > 0 &&

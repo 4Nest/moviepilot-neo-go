@@ -29,20 +29,30 @@ type SearchChainParams struct {
 	MaxConcurrency     int
 	SearchIMDBID       bool
 	BypassCache        bool
+	SubscribeID        int64
+	EpisodeGroup       string
+	EpisodeRemapScene  string
+	EpisodeRemapHook   domain.EpisodeRemapHookInvoker
 }
 
 // SearchChain 编排多站并发 SSE 聚合搜索、关键词构造与 L1-L3 规则打分账单输出。
 type SearchChain struct {
-	siteChain  *SiteChain
-	engine     *indexer.SearchEngine
-	recognizer domain.MediaRecognizer
-	filter     domain.TorrentFilter
-	logger     *slog.Logger
+	siteChain        *SiteChain
+	engine           *indexer.SearchEngine
+	recognizer       domain.MediaRecognizer
+	filter           domain.TorrentFilter
+	episodeRemapHook domain.EpisodeRemapHookInvoker
+	logger           *slog.Logger
 }
 
 // SetLogger 注入搜索板块结构化日志记录器。
 func (c *SearchChain) SetLogger(l *slog.Logger) {
 	c.logger = l
+}
+
+// SetEpisodeRemapHook 注入 episode.remap 插件季集修正执行器（未注入时零 IPC 开销）。
+func (c *SearchChain) SetEpisodeRemapHook(h domain.EpisodeRemapHookInvoker) {
+	c.episodeRemapHook = h
 }
 
 // NewSearchChain 创建 SearchChain 实例。
@@ -110,6 +120,14 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 	if mediaCat == "" && params.Media != nil {
 		mediaCat = strings.TrimSpace(params.Media.Category)
 	}
+	epGroup := strings.TrimSpace(params.EpisodeGroup)
+	if epGroup == "" && params.Media != nil {
+		epGroup = strings.TrimSpace(params.Media.EpisodeGroup)
+	}
+	remapHook := params.EpisodeRemapHook
+	if remapHook == nil {
+		remapHook = c.episodeRemapHook
+	}
 	req := indexer.SearchRequest{
 		Keywords:           keywords,
 		MediaType:          mtype,
@@ -129,8 +147,12 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		ExpectedTMDBID:    expectedTMDB,
 		ExpectedIMDBID:    expectedIMDB,
 		ExpectedMedia:     params.Media,
+		SubscribeID:       params.SubscribeID,
+		EpisodeGroup:      epGroup,
+		EpisodeRemapScene: params.EpisodeRemapScene,
 		Recognizer:        c.recognizer,
 		Filter:            c.filter,
+		EpisodeRemapHook:  remapHook,
 	}
 	items := c.engine.Search(ctx, req, emit)
 	if c.logger != nil && !c.engine.HasLogger() {

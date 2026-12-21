@@ -1842,6 +1842,229 @@ func (m *Manager) InvokeTransferRename(ctx context.Context, in domain.TransferRe
 	return state
 }
 
+const (
+	episodeRemapBatchLimit      = 200
+	episodeRemapMinBatchTimeout = 2 * time.Second
+)
+
+var _ domain.EpisodeRemapHookInvoker = (*Manager)(nil)
+
+// InvokeEpisodeRemap 实现 domain.EpisodeRemapHookInvoker：
+// - 无运行中声明 episode.remap 的插件时 O(1) 零开销返回；
+// - 按 manifest.Order 升序、同序按 ID 稳定排序依次链式执行，上游插件修正后的季集自动透传给下一插件；
+// - 单次请求最多 200 条自动分片，单批执行 max(HookTimeout, 2s) 且尊重上游 ctx 的超时熔断，单插件异常或 404 绝不阻塞主流程。
+func (m *Manager) InvokeEpisodeRemap(ctx context.Context, in domain.EpisodeRemapHookInput) domain.EpisodeRemapHookResult {
+	if m == nil || len(in.Items) == 0 {
+		return domain.EpisodeRemapHookResult{}
+	}
+	targets := m.runningHookPlugins(pluginsdk.HookEpisodeRemap)
+	if len(targets) == 0 {
+		return domain.EpisodeRemapHookResult{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	sort.SliceStable(targets, func(i, j int) bool {
+		mi := targets[i].getManifest()
+		mj := targets[j].getManifest()
+		if mi.Order != mj.Order {
+			return mi.Order < mj.Order
+		}
+		return mi.ID < mj.ID
+	})
+
+	curItems := make([]domain.EpisodeRemapItemInput, len(in.Items))
+	indexToPos := make(map[int]int, len(in.Items))
+	for i, it := range in.Items {
+		curItems[i] = cloneDomainEpisodeRemapInput(it)
+		indexToPos[it.Index] = i
+	}
+
+	batchTimeout := m.cfg.HookTimeout
+	if batchTimeout < episodeRemapMinBatchTimeout {
+		batchTimeout = episodeRemapMinBatchTimeout
+	}
+	scene := strings.TrimSpace(in.Scene)
+	if scene == "" {
+		scene = "search"
+	}
+
+	resultsByPos := make(map[int]domain.EpisodeRemapItemResult)
+	for _, mp := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		mp.mu.RLock()
+		rt := mp.runtime
+		enabled := mp.enabled
+		pid := mp.manifest.ID
+		mp.mu.RUnlock()
+		if !enabled || rt == nil {
+			continue
+		}
+
+		for start := 0; start < len(curItems); start += episodeRemapBatchLimit {
+			if ctx.Err() != nil {
+				break
+			}
+			end := start + episodeRemapBatchLimit
+			if end > len(curItems) {
+				end = len(curItems)
+			}
+			sdkItems := make([]pluginsdk.EpisodeRemapItem, 0, end-start)
+			for _, it := range curItems[start:end] {
+				sdkItems = append(sdkItems, toSDKEpisodeRemapItem(it))
+			}
+			req := pluginsdk.EpisodeRemapRequest{
+				Scene: scene,
+				Items: sdkItems,
+			}
+
+			hCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+			var resp pluginsdk.EpisodeRemapResponse
+			err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodPost, "/_internal/hook/episode-remap", req, &resp)
+			cancel()
+
+			if err != nil {
+				var httpErr *pluginHTTPStatusError
+				if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed) {
+					m.logHost("WARN", "plugin:"+pid, "插件未实现 /_internal/hook/episode-remap 端点（请检查插件 SDK 版本或路由注册）", map[string]any{
+						"scene":       scene,
+						"batch_size":  len(sdkItems),
+						"status_code": httpErr.StatusCode,
+						"error":       err.Error(),
+					})
+					break
+				}
+				timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hCtx.Err(), context.DeadlineExceeded)
+				m.logHost("WARN", "plugin:"+pid, "EpisodeRemap Hook 超时或异常，熔断跳过该插件", map[string]any{
+					"scene":      scene,
+					"batch_size": len(sdkItems),
+					"timed_out":  timedOut,
+					"error":      err.Error(),
+				})
+				break
+			}
+
+			for _, r := range resp.Results {
+				pos, ok := indexToPos[r.Index]
+				if !ok || !r.Updated {
+					continue
+				}
+				domRes := fromSDKEpisodeRemapResult(r, pid)
+				norm, valid := domain.NormalizeEpisodeRemapResult(domRes)
+				if !valid {
+					continue
+				}
+				resultsByPos[pos] = norm
+				curItems[pos] = domain.ApplyEpisodeRemapResultToInput(curItems[pos], norm)
+			}
+		}
+	}
+
+	if len(resultsByPos) == 0 {
+		return domain.EpisodeRemapHookResult{}
+	}
+	out := make([]domain.EpisodeRemapItemResult, 0, len(resultsByPos))
+	for i := range curItems {
+		if res, ok := resultsByPos[i]; ok {
+			out = append(out, res)
+		}
+	}
+	return domain.EpisodeRemapHookResult{Results: out}
+}
+
+func cloneDomainEpisodeRemapInput(in domain.EpisodeRemapItemInput) domain.EpisodeRemapItemInput {
+	out := in
+	if in.TargetSeason != nil {
+		v := *in.TargetSeason
+		out.TargetSeason = &v
+	}
+	if in.BeginSeason != nil {
+		v := *in.BeginSeason
+		out.BeginSeason = &v
+	}
+	if in.EndSeason != nil {
+		v := *in.EndSeason
+		out.EndSeason = &v
+	}
+	if len(in.SeasonList) > 0 {
+		out.SeasonList = append([]int(nil), in.SeasonList...)
+	}
+	if in.BeginEpisode != nil {
+		v := *in.BeginEpisode
+		out.BeginEpisode = &v
+	}
+	if in.EndEpisode != nil {
+		v := *in.EndEpisode
+		out.EndEpisode = &v
+	}
+	if len(in.EpisodeList) > 0 {
+		out.EpisodeList = append([]int(nil), in.EpisodeList...)
+	}
+	return out
+}
+
+func toSDKEpisodeRemapItem(in domain.EpisodeRemapItemInput) pluginsdk.EpisodeRemapItem {
+	return pluginsdk.EpisodeRemapItem{
+		Index:        in.Index,
+		Title:        in.Title,
+		Subtitle:     in.Subtitle,
+		Path:         in.Path,
+		MediaType:    in.MediaType,
+		TMDBID:       in.TMDBID,
+		TVDBID:       in.TVDBID,
+		IMDBID:       in.IMDBID,
+		DoubanID:     in.DoubanID,
+		BangumiID:    in.BangumiID,
+		MediaTitle:   in.MediaTitle,
+		Year:         in.Year,
+		SubscribeID:  in.SubscribeID,
+		TargetSeason: in.TargetSeason,
+		EpisodeGroup: in.EpisodeGroup,
+		PublishTime:  in.PublishTime,
+		BeginSeason:  in.BeginSeason,
+		EndSeason:    in.EndSeason,
+		SeasonList:   in.SeasonList,
+		BeginEpisode: in.BeginEpisode,
+		EndEpisode:   in.EndEpisode,
+		EpisodeList:  in.EpisodeList,
+		TotalEpisode: in.TotalEpisode,
+	}
+}
+
+func fromSDKEpisodeRemapResult(in pluginsdk.EpisodeRemapResult, pluginID string) domain.EpisodeRemapItemResult {
+	src := strings.TrimSpace(in.Source)
+	if src == "" {
+		src = pluginID
+	}
+	var segs []domain.EpisodeRemapSegment
+	if len(in.Segments) > 0 {
+		segs = make([]domain.EpisodeRemapSegment, 0, len(in.Segments))
+		for _, s := range in.Segments {
+			segs = append(segs, domain.EpisodeRemapSegment{
+				Season:   s.Season,
+				Episodes: append([]int(nil), s.Episodes...),
+			})
+		}
+	}
+	return domain.EpisodeRemapItemResult{
+		Index:        in.Index,
+		Updated:      in.Updated,
+		Source:       src,
+		BeginSeason:  in.BeginSeason,
+		EndSeason:    in.EndSeason,
+		SeasonList:   append([]int(nil), in.SeasonList...),
+		BeginEpisode: in.BeginEpisode,
+		EndEpisode:   in.EndEpisode,
+		EpisodeList:  append([]int(nil), in.EpisodeList...),
+		TotalEpisode: in.TotalEpisode,
+		Segments:     segs,
+		Skip:         in.Skip,
+	}
+}
+
 // DispatchEvent 向声明订阅了对应事件（hooks 或 events）的运行中插件同步投递事件（带单调 seq 与 2s 超时）。
 func (m *Manager) DispatchEvent(ctx context.Context, ev pluginsdk.PluginEvent) {
 	if ev.Seq == 0 {
