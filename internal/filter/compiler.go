@@ -1380,23 +1380,66 @@ func matchCompiledCategory(categories []string, target string) bool {
 // =========================================================================
 
 type filterEvalCtx struct {
-	pm           *domain.ParsedMedia
-	ti           *domain.TorrentInfo
-	combined     string
-	bits         uint64
-	dv           DVProfile
-	normRes      string
-	normResDone  bool
-	upRT         string
-	upRTDone     bool
-	upVC         string
-	upVCDone     bool
+	pm              *domain.ParsedMedia
+	ti              *domain.TorrentInfo
+	combined        string
+	scanText        string
+	titleBits       uint64
+	titleExt        uint64
+	bits            uint64
+	ext             uint64
+	dv              DVProfile
+	normRes         string
+	normResDone     bool
+	upRT            string
+	upRTDone        bool
+	upVC            string
+	upVCDone        bool
 	lowCombined     string
 	lowCombDone     bool
 	patternText     string
 	patternTextDone bool
 	camTSChecked    bool
 	camTSResult     bool
+	webSrcChecked   bool
+	webSrcResult    bool
+	bdDiscChecked   bool
+	bdDiscResult    bool
+}
+
+func buildFilterEvalCtx(pm *domain.ParsedMedia, ti *domain.TorrentInfo) filterEvalCtx {
+	title := ti.Title
+	if title == "" {
+		title = pm.OrgString
+	}
+	desc := ti.Description
+	if desc == "" {
+		desc = pm.Subtitle
+	}
+	combined := joinTitleDesc(title, desc)
+	cleanDesc := sanitizeSubtitleForFeatureScan(desc)
+	scanText := combined
+	if cleanDesc != desc {
+		scanText = joinTitleDesc(title, cleanDesc)
+	}
+	titleBits, titleExt := scanTokensExt(title)
+	var descBits, descExt uint64
+	if cleanDesc != "" {
+		descBits, descExt = scanTokensExt(cleanDesc)
+	}
+	bits := titleBits | descBits
+	ext := titleExt | descExt
+	return filterEvalCtx{
+		pm:        pm,
+		ti:        ti,
+		combined:  combined,
+		scanText:  scanText,
+		titleBits: titleBits,
+		titleExt:  titleExt,
+		bits:      bits,
+		ext:       ext,
+		dv:        classifyDVProfileWithMeta(scanText, titleBits, titleExt, bits, ext, pm.Negated),
+	}
 }
 
 func (c *filterEvalCtx) getPatternText() string {
@@ -1459,6 +1502,30 @@ func (c *filterEvalCtx) checkCamOrTS() bool {
 		c.camTSChecked = true
 	}
 	return c.camTSResult
+}
+
+func (c *filterEvalCtx) isRemux() bool {
+	if c.pm.Negated.NoRemux && (c.titleBits&ftRemux) == 0 {
+		return false
+	}
+	return (c.bits&ftRemux) != 0 || strings.Contains(c.getUpRT(), "REMUX")
+}
+
+func (c *filterEvalCtx) isWebSource() bool {
+	if !c.webSrcChecked {
+		c.webSrcResult = (c.bits&(ftPureWebDL|ftWebRip)) != 0 ||
+			((c.bits&ftWebWord) != 0 && reDVWebSource.MatchString(c.scanText))
+		c.webSrcChecked = true
+	}
+	return c.webSrcResult
+}
+
+func (c *filterEvalCtx) isBlurayDisc() bool {
+	if !c.bdDiscChecked {
+		c.bdDiscResult = isBlurayDiscWithTitle(c.titleBits, c.titleExt, c.bits, c.ext, c.pm.Negated.NoRemux)
+		c.bdDiscChecked = true
+	}
+	return c.bdDiscResult
 }
 
 func validateCompiledCustomRuleRefs(cp *compiledProfile, customRules map[string]*compiledCustomRule) error {
@@ -1525,31 +1592,7 @@ func evaluateCompiledProfileChainWithErr(
 		ti = &emptyTorrentInfo
 	}
 
-	title := ti.Title
-	if title == "" {
-		title = pm.OrgString
-	}
-	desc := ti.Description
-	if desc == "" {
-		desc = pm.Subtitle
-	}
-	var combined string
-	if desc == "" {
-		combined = strings.TrimSpace(title)
-	} else if title == "" {
-		combined = strings.TrimSpace(desc)
-	} else {
-		combined = strings.TrimSpace(title + " " + desc)
-	}
-
-	bits := scanCombinedTokens(combined)
-	ctx := filterEvalCtx{
-		pm:       pm,
-		ti:       ti,
-		combined: combined,
-		bits:     bits,
-		dv:       classifyDVProfileWithBits(combined, bits, pm.Negated),
-	}
+	ctx := buildFilterEvalCtx(pm, ti)
 
 	dec := domain.FilterDecision{
 		TierCount: 1,
@@ -1780,31 +1823,7 @@ func evaluateCompiledChainWithErr(
 		ti = &emptyTorrentInfo
 	}
 
-	title := ti.Title
-	if title == "" {
-		title = pm.OrgString
-	}
-	desc := ti.Description
-	if desc == "" {
-		desc = pm.Subtitle
-	}
-	var combined string
-	if desc == "" {
-		combined = strings.TrimSpace(title)
-	} else if title == "" {
-		combined = strings.TrimSpace(desc)
-	} else {
-		combined = strings.TrimSpace(title + " " + desc)
-	}
-
-	bits := scanCombinedTokens(combined)
-	ctx := filterEvalCtx{
-		pm:       pm,
-		ti:       ti,
-		combined: combined,
-		bits:     bits,
-		dv:       classifyDVProfileWithBits(combined, bits, pm.Negated),
-	}
+	ctx := buildFilterEvalCtx(pm, ti)
 
 	dec := domain.FilterDecision{
 		TierCount: profile.tierCount,
@@ -2211,15 +2230,33 @@ func matchCompiledResToken(ctx *filterEvalCtx, tok *compiledResToken) bool {
 	}
 }
 
+func isBDRipSource(ctx *filterEvalCtx) bool {
+	bits := ctx.bits
+	if ctx.isRemux() || ctx.isWebSource() || (bits&(ftHDTV|ftDVD|ftCAMStrict)) != 0 || ctx.checkCamOrTS() || ctx.isBlurayDisc() {
+		return false
+	}
+	upRT := ctx.getUpRT()
+	if (!ctx.pm.Negated.NoRemux || (ctx.titleBits&ftRemux) != 0) && strings.Contains(upRT, "REMUX") {
+		return false
+	}
+	if strings.Contains(upRT, "WEB") || strings.Contains(upRT, "HDTV") || strings.Contains(upRT, "DVD") {
+		return false
+	}
+	return (bits&(ftBDRipAll|ftBluRay)) != 0 ||
+		((bits&ftUHD) != 0 && (bits&ftBDEncode) != 0) ||
+		(bits&ftMa10pHint) != 0 ||
+		strings.Contains(upRT, "BDRIP") || strings.Contains(upRT, "BLURAY")
+}
+
 func matchCompiledSourceToken(ctx *filterEvalCtx, tok *compiledSourceToken) bool {
 	bits := ctx.bits
 	switch tok.kind {
 	case srcBluDisc:
-		return isBlurayDiscFast(ctx.combined, bits)
+		return ctx.isBlurayDisc()
 	case srcBluRay:
 		return (bits&ftBluRay) != 0 || strings.Contains(ctx.getUpRT(), "BLURAY")
 	case srcRemux:
-		return (bits&ftRemux) != 0 || strings.Contains(ctx.getUpRT(), "REMUX")
+		return ctx.isRemux()
 	case srcPureWebDL:
 		if (bits & ftWebRip) != 0 {
 			return false
@@ -2235,16 +2272,7 @@ func matchCompiledSourceToken(ctx *filterEvalCtx, tok *compiledSourceToken) bool
 	case srcWebDL:
 		return (bits&(ftPureWebDL|ftWebRip)) != 0 || strings.Contains(ctx.getUpRT(), "WEB")
 	case srcBDRip:
-		if (bits&(ftRemux|ftPureWebDL|ftWebRip)) != 0 || isBlurayDiscFast(ctx.combined, bits) {
-			return false
-		}
-		upRT := ctx.getUpRT()
-		if strings.Contains(upRT, "REMUX") {
-			return false
-		}
-		return (bits&(ftBDRipAll|ftBluRay|ftUHD)) != 0 ||
-			((bits&ftMa10pHint) != 0 && reFilterUHDToken.MatchString(ctx.combined)) ||
-			strings.Contains(upRT, "BDRIP") || strings.Contains(upRT, "BLURAY")
+		return isBDRipSource(ctx)
 	case srcHDTV:
 		return (bits&ftHDTV) != 0 || strings.Contains(ctx.getUpRT(), "HDTV")
 	case srcCamTS:
@@ -2252,7 +2280,12 @@ func matchCompiledSourceToken(ctx *filterEvalCtx, tok *compiledSourceToken) bool
 	case srcDVD:
 		return (bits&ftDVD) != 0 || strings.Contains(ctx.getUpRT(), "DVD")
 	case srcEncode:
-		return (bits&ftBDEncode) != 0 && (bits&(ftRemux|ftPureWebDL|ftWebRip)) == 0
+		if (bits & ftBDEncode) == 0 {
+			return false
+		}
+		return !ctx.isRemux() && !ctx.isWebSource() &&
+			(bits&(ftHDTV|ftDVD|ftCAMStrict)) == 0 &&
+			!ctx.checkCamOrTS() && !ctx.isBlurayDisc()
 	default:
 		return strings.Contains(ctx.getUpRT(), tok.upper)
 	}
@@ -2281,7 +2314,7 @@ func matchHDR10PBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.combined, reFilterHDR10Plus, true)
+	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDR10Plus, true)
 }
 
 func matchHDRVividBit(ctx *filterEvalCtx) bool {
@@ -2297,7 +2330,7 @@ func matchHDRVividBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() && (ctx.bits&ftHDRVivid) != 0 {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.combined, reFilterHDRVivid, ctx.getHasNegZH())
+	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDRVivid, ctx.getHasNegZH())
 }
 
 func matchHDRBit(ctx *filterEvalCtx) bool {
@@ -2310,14 +2343,14 @@ func matchHDRBit(ctx *filterEvalCtx) bool {
 			return true
 		}
 		if (ctx.bits & ftVivid) != 0 {
-			return reFilterHDR.MatchString(ctx.combined)
+			return reFilterHDR.MatchString(ctx.scanText)
 		}
 		return false
 	}
 	if (ctx.bits & (hdrDirect | ftVivid)) == 0 {
 		return false
 	}
-	return hasPositiveMatchWithNegFlag(ctx.combined, reFilterHDR, true)
+	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDR, true)
 }
 
 func matchHLGBit(ctx *filterEvalCtx) bool {
@@ -2327,7 +2360,7 @@ func matchHLGBit(ctx *filterEvalCtx) bool {
 	if !ctx.getHasNegZH() {
 		return true
 	}
-	return hasPositiveMatchWithNegFlag(ctx.combined, reFilterHLG, true)
+	return hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHLG, true)
 }
 
 func matchCompiledDynamicToken(ctx *filterEvalCtx, kind dynamicTokenKind) bool {
@@ -2360,7 +2393,7 @@ func matchCompiledDynamicToken(ctx *filterEvalCtx, kind dynamicTokenKind) bool {
 		if (ctx.bits & (ftHDR10Plus | ftHDR10 | ftHDR | ftHDRVivid | ftVivid)) == 0 {
 			return true
 		}
-		return !hasPositiveMatchWithNegFlag(ctx.combined, reFilterHDR, ctx.getHasNegZH())
+		return !hasPositiveMatchWithNegFlag(ctx.scanText, reFilterHDR, ctx.getHasNegZH())
 	default:
 		return false
 	}
@@ -2477,20 +2510,11 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 		}
 		return hasPositiveMatchWithNegFlag(ctx.combined, reFilterDIY, true)
 	case l3FeatRemux:
-		return !ctx.pm.Negated.NoRemux && ((ctx.bits&ftRemux) != 0 || strings.Contains(ctx.getUpRT(), "REMUX"))
+		return ctx.isRemux()
 	case l3FeatBluRay:
 		return (ctx.bits&ftBluRay) != 0 || strings.Contains(ctx.getUpRT(), "BLURAY")
 	case l3FeatBDRip:
-		if (ctx.bits&(ftRemux|ftPureWebDL|ftWebRip)) != 0 || isBlurayDiscFast(ctx.combined, ctx.bits) {
-			return false
-		}
-		upRT := ctx.getUpRT()
-		if strings.Contains(upRT, "REMUX") {
-			return false
-		}
-		return (ctx.bits&(ftBDRipAll|ftBluRay|ftUHD)) != 0 ||
-			((ctx.bits&ftMa10pHint) != 0 && reFilterUHDToken.MatchString(ctx.combined)) ||
-			strings.Contains(upRT, "BDRIP") || strings.Contains(upRT, "BLURAY")
+		return isBDRipSource(ctx)
 	case l3FeatPureWebDL:
 		if (ctx.bits & ftWebRip) != 0 {
 			return false
@@ -2624,14 +2648,50 @@ func normalizeResolutionFast(pix string, bits uint64) string {
 }
 
 func isBlurayDiscFast(combined string, bits uint64) bool {
-	if (bits & (ftBDEncode | ftPureWebDL | ftWebRip | ftRemux | ftHDTV)) != 0 {
+	_, ext := scanTokensExt(combined)
+	return isBlurayDiscWithTitle(bits, ext, bits, ext, false)
+}
+
+func isBlurayDiscWithTitle(titleBits, titleExt, bits, ext uint64, noRemux bool) bool {
+	// 1. 主标题明确属于非原盘互斥片源时直接排除
+	if (titleBits & (ftRemux | ftBDRipAll | ftPureWebDL | ftWebRip | ftHDTV | ftDVD)) != 0 {
 		return false
 	}
-	if (bits & ftBDDisc) != 0 {
+	// 2. 主标题明确包含强原盘介质标识（BDMV/BD25/BD50/BD66/BD100 或 BluRay+ISO）且主标题非重编码时，
+	//    优先判定为原盘，绝不被副标题杂词短路穿透
+	if (titleBits&ftBDEncode) == 0 && isExplicitBDDisc(titleBits, titleExt) {
 		return true
 	}
+	// 3. 合并位图的互斥排除（尊重 Negated.NoRemux）
+	hasRemux := (titleBits&ftRemux) != 0 || (!noRemux && (bits&ftRemux) != 0)
+	if hasRemux || (bits&(ftBDEncode|ftBDRipAll|ftPureWebDL|ftWebRip|ftHDTV|ftDVD)) != 0 {
+		return false
+	}
+	// 4. 副标题明确包含强原盘介质标识
+	if isExplicitBDDisc(bits, ext) {
+		return true
+	}
+	// 5. 无显式介质时的 BluRay 启发式原盘判定（严格区分真实蓝光原盘与非标压制）
 	if (bits & ftBluRay) != 0 {
-		if (bits&(ftHEVCOnly|ftCompFull|ftH264)) != 0 || hasBoundedTokenFold(combined, "iso") || containsFold(combined, "vc-1") || containsFold(combined, "mpeg-2") {
+		// BD-ROM 规范中 1080p/720p/480p 蓝光只支持 AVC/VC-1/MPEG-2，不存在非 4K HEVC 蓝光原盘
+		if (bits&ftHEVCOnly) != 0 && (bits&(ft1080P|ft720P|ft480P)) != 0 && (bits&ft4K) == 0 {
+			return false
+		}
+		// 音轨护栏：缺少原始蓝光无损音轨（TrueHD/DTS-HD/DTS:X/LPCM/PCM/Atmos）时，
+		// - BD-ROM 不支持的重编码有损音轨（AAC/Opus）任意分辨率一律排除原盘；
+		// - 4K UHD/HEVC 仅有 DDP/DD+/EAC3/AC3 排除原盘，同时保护 1080p 商业蓝光原盘（AVC/H264 + DD+/DDP/AC3）
+		hasDiscAudio := (bits&(ftTrueHD|ftAtmos)) != 0 || (ext&ftExtDiscAudio) != 0
+		if !hasDiscAudio {
+			if (ext & ftExtStrictLossyAudio) != 0 {
+				return false
+			}
+			if (ext&(ftExtCompatLossyAudio|ftExtAC3Audio)) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0 {
+				return false
+			}
+		}
+		// COMPLETE/FULL 区分原盘完整镜像（COMPLETE.BLURAY / COMPLETE.UHD 等）与剧集整季（S01.COMPLETE）
+		hasDiscCompFull := (ext&ftExtCompleteDisc) != 0 || ((bits&ftCompFull) != 0 && (ext&ftExtSeasonTag) == 0)
+		if (bits&(ftHEVCOnly|ftH264)) != 0 || hasDiscCompFull || (ext&ftExtVC1MPEG2) != 0 {
 			return true
 		}
 	}
