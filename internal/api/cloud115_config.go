@@ -96,8 +96,17 @@ func LoadCloud115CredentialsFromDB(ctx context.Context, database *db.DB, cli *cl
 						continue
 					}
 					if ck := firstNonEmptyCloudStr(cloudStrVal(cfgMap["cookie"]), cloudStrVal(cfgMap["cookies"])); !isMaskedCloudSecret(ck) {
-						app := normalizeCookieApp(cloudStrVal(cfgMap["cookie_app"]))
-						cookieByApp[app] = ck
+						if app, ok := parseCookieAppStrict(cloudStrVal(cfgMap["cookie_app"])); ok {
+							cookieByApp[app] = ck
+						} else if !cookieValueExists(cookieByApp, ck) {
+							inferred := cloud115.AppWeb
+							if _, uidApp, err := cloud115.ParseAndNormalizeCookie(ck); err == nil && uidApp != "" {
+								inferred = uidApp
+							}
+							if _, exists := cookieByApp[inferred]; !exists {
+								cookieByApp[inferred] = ck
+							}
+						}
 					}
 					if tok := cloudStrVal(cfgMap["access_token"]); !isMaskedCloudSecret(tok) {
 						openAPI.AccessToken = tok
@@ -572,7 +581,7 @@ func BackfillCloud115CredentialsToStorages(ctx context.Context, database *db.DB)
 		}
 		if isMaskedCloudSecret(cloudStrVal(cfg["cookie"])) && firstCookieVal != "" {
 			cfg["cookie"] = firstCookieVal
-			if cloudStrVal(cfg["cookie_app"]) == "" {
+			if _, ok := parseCookieAppStrict(cloudStrVal(cfg["cookie_app"])); !ok {
 				cfg["cookie_app"] = firstCookieApp
 			}
 		}
@@ -614,15 +623,37 @@ func syncCredentialToU115Storage(ctx context.Context, database *db.DB, mutate fu
 	return nil
 }
 
-func normalizeCookieApp(raw string) cloud115.CookieChannelApp {
+func parseCookieAppStrict(raw string) (cloud115.CookieChannelApp, bool) {
 	switch cloud115.CookieChannelApp(strings.ToLower(strings.TrimSpace(raw))) {
+	case cloud115.AppWeb:
+		return cloud115.AppWeb, true
 	case cloud115.AppAndroid:
-		return cloud115.AppAndroid
+		return cloud115.AppAndroid, true
 	case cloud115.AppTV:
-		return cloud115.AppTV
+		return cloud115.AppTV, true
 	case cloud115.AppAlipayMini:
-		return cloud115.AppAlipayMini
+		return cloud115.AppAlipayMini, true
 	default:
-		return cloud115.AppWeb
+		return "", false
 	}
+}
+
+func cookieValueExists(cookieByApp map[cloud115.CookieChannelApp]string, ck string) bool {
+	target := strings.TrimSpace(ck)
+	if target == "" {
+		return false
+	}
+	for _, existing := range cookieByApp {
+		if strings.TrimSpace(existing) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCookieApp(raw string) cloud115.CookieChannelApp {
+	if app, ok := parseCookieAppStrict(raw); ok {
+		return app
+	}
+	return cloud115.AppWeb
 }

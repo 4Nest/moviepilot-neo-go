@@ -703,3 +703,187 @@ func TestIssue186_Cloud139AuthClearAndAuthBoundaries(t *testing.T) {
 		t.Fatalf("清除 u139 凭据后经 Backfill 与重启重载绝不应复活")
 	}
 }
+
+func TestIssue228_StoragesSettingPreservesCookieAppAndMasksSecrets(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	boot := &config.BootstrapConfig{
+		ProjectName:                      "MoviePilot",
+		Host:                             "127.0.0.1",
+		Port:                             3897,
+		ConfigDir:                        cfgDir,
+		LogDir:                           filepath.Join(cfgDir, "logs"),
+		DBType:                           "sqlite",
+		DBSQLitePath:                     filepath.Join(cfgDir, "cloud115_issue228.db"),
+		DBWALEnable:                      true,
+		Superuser:                        "admin",
+		SuperuserPassword:                "AdminPass123!",
+		SecretKey:                        "issue228_secret_0123456789abcdef0123456789abcdef",
+		ResourceSecretKey:                "issue228_res_secret_0123456789abcdef0123456789ab",
+		APIToken:                         "issue228_api_token_for_test_only",
+		AccessTokenExpireMinutes:         60,
+		ResourceAccessTokenExpireSeconds: 1800,
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: boot.DBSQLitePath, WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfgMgr := config.NewManager(boot, database)
+	logMgr, err := logging.NewManager(logging.Config{LogDir: boot.LogDir, DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close(ctx)
+
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+	defer cli.Close()
+
+	alipayCookie := "UID=10001_R2_test; CID=testcid; SEID=testseid"
+	if err := database.SetConfig(ctx, "Storages", []map[string]any{
+		{
+			"id":   "cfg_u115_issue228",
+			"type": "u115",
+			"name": "115 主盘",
+			"config": map[string]any{
+				"cookie":        alipayCookie,
+				"cookie_app":    "alipaymini",
+				"access_token":  "test_access_token_placeholder_01",
+				"refresh_token": "test_refresh_token_placeholder_02",
+				"app_secret":    "test_app_secret_placeholder_03",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	PersistCloud115CookieToDB(database, cloud115.AppAlipayMini, alipayCookie)
+
+	srv := NewServer(Dependencies{
+		Config:   cfgMgr,
+		DB:       database,
+		Logs:     logMgr,
+		Auth:     authSvc,
+		Cloud115: cli,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	adminJWT, _ := loginUserTokens(t, ts.URL, "admin", "AdminPass123!")
+
+	doReq := func(method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = bytes.NewBufferString(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, bodyReader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+adminJWT)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	// 1. 默认 GET /api/v1/system/setting/Storages（非 reveal）：cookie_app 原样保留，真实凭据严格脱敏
+	resp, raw := doReq(http.MethodGet, "/api/v1/system/setting/Storages", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET Storages 失败: %d %s", resp.StatusCode, string(raw))
+	}
+	var storagesResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Value []struct {
+				ID     string         `json:"id"`
+				Type   string         `json:"type"`
+				Name   string         `json:"name"`
+				Config map[string]any `json:"config"`
+			} `json:"value"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &storagesResp); err != nil || !storagesResp.Success || len(storagesResp.Data.Value) != 1 {
+		t.Fatalf("解析 Storages 响应失败: %v body=%s", err, string(raw))
+	}
+	cfg := storagesResp.Data.Value[0].Config
+	if got := cfg["cookie_app"]; got != "alipaymini" {
+		t.Fatalf("GET /system/setting/Storages 不应脱敏 cookie_app，期望 alipaymini，实际=%v", got)
+	}
+	for _, secretKey := range []string{"cookie", "access_token", "refresh_token", "app_secret"} {
+		valStr, _ := cfg[secretKey].(string)
+		if !strings.Contains(valStr, "******") || strings.Contains(valStr, "testseid") || strings.Contains(valStr, "placeholder_") {
+			t.Fatalf("GET /system/setting/Storages 敏感字段 %s 必须严格脱敏，实际=%q", secretKey, valStr)
+		}
+	}
+
+	// 2. 前端带脱敏 cookie + 明文 cookie_app 回写保存 Storages，不破坏原 Cookie 且保留 cookie_app
+	maskedCookie, _ := cfg["cookie"].(string)
+	maskedAccess, _ := cfg["access_token"].(string)
+	maskedRefresh, _ := cfg["refresh_token"].(string)
+	maskedSecret, _ := cfg["app_secret"].(string)
+	savePayload, _ := json.Marshal([]map[string]any{
+		{
+			"id":   "cfg_u115_issue228",
+			"type": "u115",
+			"name": "115 主盘重命名",
+			"config": map[string]any{
+				"cookie":        maskedCookie,
+				"cookie_app":    "alipaymini",
+				"access_token":  maskedAccess,
+				"refresh_token": maskedRefresh,
+				"app_secret":    maskedSecret,
+			},
+		},
+	})
+	respSave, rawSave := doReq(http.MethodPost, "/api/v1/system/setting/Storages", string(savePayload))
+	if respSave.StatusCode != http.StatusOK {
+		t.Fatalf("POST Storages 失败: %d %s", respSave.StatusCode, string(rawSave))
+	}
+	_, revealRaw := doReq(http.MethodGet, "/api/v1/system/setting/Storages?reveal=1", "")
+	if !bytes.Contains(revealRaw, []byte(alipayCookie)) || !bytes.Contains(revealRaw, []byte(`"cookie_app":"alipaymini"`)) {
+		t.Fatalf("回写 Storages 后应完整保留真实 Cookie 与 cookie_app，实际=%s", string(revealRaw))
+	}
+
+	// 3. 退化场景：若历史 Storages 中 cookie_app 被旧版污染为脱敏占位符，LoadCloud115CredentialsFromDB 严禁伪造 web 槽位
+	if err := database.SetConfig(ctx, "Storages", []map[string]any{
+		{
+			"id":   "cfg_u115_issue228",
+			"type": "u115",
+			"name": "115 主盘重命名",
+			"config": map[string]any{
+				"cookie":     alipayCookie,
+				"cookie_app": "al******ni",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cliReload := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+	defer cliReload.Close()
+	LoadCloud115CredentialsFromDB(ctx, database, cliReload)
+	loadedApps, err := cliReload.ClearCookie("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedApps) != 1 || loadedApps[0] != cloud115.AppAlipayMini {
+		t.Fatalf("仅配置 alipaymini 时运行期加载终端必须仅为 [alipaymini]，实际=%v", loadedApps)
+	}
+}
