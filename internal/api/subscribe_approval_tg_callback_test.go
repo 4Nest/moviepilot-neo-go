@@ -201,15 +201,17 @@ func TestSubscribeApprovalPosterPayload_And_TGPluginCallback_And_ApproverCheck(t
 		t.Fatalf("EventMessageAction 应只发布 1 次，实际=%d", eventCount.Load())
 	}
 
-	// 3. 验证 NewPluginCapabilities.Notify.CheckTGApprover 校验 Telegram 配置管理员
+	// 3. 验证 NewPluginCapabilities.Notify.CheckTGApprover 校验 Telegram 配置管理员（含 TELEGRAM_ADMINS / TELEGRAM_CHAT_ID）
 	if err := database.SetConfig(ctx, "Notifications", []map[string]any{
 		{
 			"name":    "通知1",
 			"type":    "telegram",
 			"enabled": true,
 			"config": map[string]any{
-				"token":  "123:abc",
-				"userid": "88001",
+				"TELEGRAM_TOKEN":   "123:abc",
+				"TELEGRAM_ADMINS":  "88001",
+				"TELEGRAM_CHAT_ID": "88001",
+				"TELEGRAM_USERS":   "88001",
 			},
 		},
 	}); err != nil {
@@ -222,7 +224,7 @@ func TestSubscribeApprovalPosterPayload_And_TGPluginCallback_And_ApproverCheck(t
 		Source:   "通知1",
 	})
 	if err != nil || !okAuth {
-		t.Fatalf("已配置 TG 主接收人应通过审批校验，实际 ok=%v err=%v", okAuth, err)
+		t.Fatalf("已配置 TELEGRAM_ADMINS 应通过审批校验，实际 ok=%v err=%v", okAuth, err)
 	}
 	okOther, err := caps.Notify.CheckTGApprover(ctx, pluginsdk.CheckTGApproverRequest{
 		UserID:   "99999",
@@ -231,6 +233,43 @@ func TestSubscribeApprovalPosterPayload_And_TGPluginCallback_And_ApproverCheck(t
 	})
 	if err != nil || okOther {
 		t.Fatalf("陌生用户严禁通过 TG 审批校验，实际 ok=%v err=%v", okOther, err)
+	}
+
+	// 3b. 验证审批通过（ExistOK: true, SkipIntercept: true）在订阅已存在时幂等返回真实 SubscribeID > 0，且普通用户再点已有订阅直接报已存在不发新审批
+	tmdbID := 1003596
+	firstAdd, err := caps.Subscribes.AddSubscribe(ctx, pluginsdk.AddSubscribeRequest{
+		Title:         "复仇者联盟5",
+		Year:          "2026",
+		Type:          "电影",
+		TMDBID:        &tmdbID,
+		Username:      "Nest",
+		ExistOK:       true,
+		SkipIntercept: true,
+	})
+	if err != nil || !firstAdd.Success || firstAdd.SubscribeID <= 0 {
+		t.Fatalf("首次审批提交订阅应成功: res=%+v err=%v", firstAdd, err)
+	}
+	dupAdd, err := caps.Subscribes.AddSubscribe(ctx, pluginsdk.AddSubscribeRequest{
+		Title:         "复仇者联盟5",
+		Year:          "2026",
+		Type:          "电影",
+		TMDBID:        &tmdbID,
+		Username:      "Nest",
+		ExistOK:       true,
+		SkipIntercept: true,
+	})
+	if err != nil || !dupAdd.Success || dupAdd.SubscribeID != firstAdd.SubscribeID {
+		t.Fatalf("已有同订阅时 ExistOK:true 应幂等返回已有 SubscribeID=%d，实际 res=%+v err=%v", firstAdd.SubscribeID, dupAdd, err)
+	}
+	// 普通用户再次提交已存在的订阅 -> 直接报已存在，不再触发审批 Hook
+	hook.lastPayload = nil
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/subscribe/", bytes.NewBufferString(reqBody))
+	dupReq.Header.Set("Authorization", "Bearer "+normalJWT)
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupRW := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dupRW, dupReq)
+	if !strings.Contains(dupRW.Body.String(), "已存在") || hook.lastPayload != nil {
+		t.Fatalf("已有订阅不应再次触发审批拦截，实际 body=%s hook=%v", dupRW.Body.String(), hook.lastPayload)
 	}
 
 	// 4. 验证 TelegramClient.Edit 在编辑带海报 sendPhoto 消息遇 "there is no text in the message to edit" 时自动降级 editMessageCaption

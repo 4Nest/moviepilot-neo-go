@@ -579,6 +579,34 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 		if err := json.Unmarshal(b, &list); err != nil {
 			return false, nil
 		}
+		extractConfigVals := func(cfgMap map[string]any, keys ...string) string {
+			var parts []string
+			for k, v := range cfgMap {
+				for _, target := range keys {
+					if strings.EqualFold(strings.TrimSpace(k), target) {
+						s := strings.TrimSpace(fmt.Sprintf("%v", v))
+						if s != "" && s != "<nil>" {
+							parts = append(parts, s)
+						}
+						break
+					}
+				}
+			}
+			return strings.Join(parts, ",")
+		}
+		checkChannelCfg := func(cfgMap map[string]any) bool {
+			if cfgMap == nil {
+				return false
+			}
+			admins := extractConfigVals(cfgMap, "TELEGRAM_ADMINS", "TG_ADMINS", "admins", "admin_users", "admin")
+			if strings.TrimSpace(admins) != "" {
+				return matchList(admins)
+			}
+			// 未单独配置 admins 时，回退匹配该 Telegram 渠道的主 chat_id / userid（与 TelegramClient.IsAdminUser 一致）
+			chats := extractConfigVals(cfgMap, "TELEGRAM_CHAT_ID", "TG_CHAT_ID", "chat_id", "userid", "TELEGRAM_USERS")
+			return matchList(chats)
+		}
+
 		sourceFilter := strings.TrimSpace(req.Source)
 		matchedAnyChannel := false
 		for _, item := range list {
@@ -595,26 +623,8 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 			}
 			matchedAnyChannel = true
 			cfgMap, _ := item["config"].(map[string]any)
-			if cfgMap == nil {
-				continue
-			}
-			admins := ""
-			for _, k := range []string{"admins", "admin_users", "admin", "TG_ADMINS"} {
-				if v, ok := cfgMap[k].(string); ok && strings.TrimSpace(v) != "" {
-					admins = admins + "," + v
-				}
-			}
-			if strings.TrimSpace(admins) != "" {
-				if matchList(admins) {
-					return true, nil
-				}
-				continue
-			}
-			// 未单独配置 admins 时，回退匹配该 Telegram 渠道的主 userid / chat_id（与 TelegramClient.IsAdminUser 一致）
-			for _, k := range []string{"userid", "chat_id", "TG_CHAT_ID"} {
-				if v, ok := cfgMap[k].(string); ok && matchList(v) {
-					return true, nil
-				}
+			if checkChannelCfg(cfgMap) {
+				return true, nil
 			}
 		}
 		// 若带 sourceFilter 未命中具体渠道名，放宽到所有已启用 Telegram 渠道再试一次
@@ -628,25 +638,8 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 					continue
 				}
 				cfgMap, _ := item["config"].(map[string]any)
-				if cfgMap == nil {
-					continue
-				}
-				admins := ""
-				for _, k := range []string{"admins", "admin_users", "admin", "TG_ADMINS"} {
-					if v, ok := cfgMap[k].(string); ok && strings.TrimSpace(v) != "" {
-						admins = admins + "," + v
-					}
-				}
-				if strings.TrimSpace(admins) != "" {
-					if matchList(admins) {
-						return true, nil
-					}
-					continue
-				}
-				for _, k := range []string{"userid", "chat_id", "TG_CHAT_ID"} {
-					if v, ok := cfgMap[k].(string); ok && matchList(v) {
-						return true, nil
-					}
+				if checkChannelCfg(cfgMap) {
+					return true, nil
 				}
 			}
 		}
@@ -1458,7 +1451,15 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	id, err := sc.AddSubscribe(ctx, rec, req.SkipIntercept, false)
 	if err != nil {
 		if req.ExistOK && strings.Contains(err.Error(), "已存在") {
-			return &pluginsdk.AddSubscribeResponse{Success: true, Message: err.Error()}, nil
+			var existID int64
+			if dup, derr := sc.FindDuplicateSubscribeExcluding(ctx, rec, 0); derr == nil && dup != nil && dup.ID > 0 {
+				existID = dup.ID
+			}
+			return &pluginsdk.AddSubscribeResponse{
+				Success:     true,
+				SubscribeID: existID,
+				Message:     err.Error(),
+			}, nil
 		}
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: err.Error()}, nil
 	}

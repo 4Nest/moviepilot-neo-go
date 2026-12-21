@@ -2510,6 +2510,11 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 	}
 	sub.State = NormalizeSubscribeState(sub.State)
 
+	// 触发插件审批 Hook 前先做只读重复订阅预检：若系统已存在同一订阅直接提示已存在，避免重复派发审批单打扰管理员
+	if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
+		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
+	}
+
 	// 插件同步拦截 Hook（普通用户求片审批；超管自动豁免）
 	if c.deps.PluginHooks != nil && !isSuperuser {
 		posterURL := normalizeInterceptImageURL(sub.Poster)
