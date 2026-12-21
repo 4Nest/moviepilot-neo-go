@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
@@ -309,5 +310,104 @@ func TestSubscribeApprovalPosterPayload_And_TGPluginCallback_And_ApproverCheck(t
 	}
 	if !captionEdited.Load() {
 		t.Fatalf("期望调用 editMessageCaption 原地更新带图审批卡片")
+	}
+
+	// 5. P1-3 回归：群聊场景（负 CHAT_ID + TELEGRAM_USERS 无 ADMINS）严禁普通群友越权审批；大整数 float64 ID 严禁科学计数法失配；IsAdminUser(nil) 严格 Fail-Closed
+	if err := database.SetConfig(ctx, "Notifications", []map[string]any{
+		{
+			"name":    "群聊渠道",
+			"type":    "telegram",
+			"enabled": true,
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":   "123:group",
+				"TELEGRAM_CHAT_ID": "-1001234567890",
+				"TELEGRAM_USERS":   "777777777",
+			},
+		},
+		{
+			"name":    "数字ID渠道",
+			"type":    "telegram",
+			"enabled": true,
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":   "123:num",
+				"TELEGRAM_ADMINS":  float64(880010000),
+				"TELEGRAM_CHAT_ID": float64(-1009999999999),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if okGroupUser, err := caps.Notify.CheckTGApprover(ctx, pluginsdk.CheckTGApproverRequest{
+		UserID: "777777777",
+		Source: "群聊渠道",
+	}); err != nil || okGroupUser {
+		t.Fatalf("群聊场景未配置 TELEGRAM_ADMINS 时 TELEGRAM_USERS 严禁越权审批，实际 ok=%v err=%v", okGroupUser, err)
+	}
+	if okFloatAdmin, err := caps.Notify.CheckTGApprover(ctx, pluginsdk.CheckTGApproverRequest{
+		UserID: "880010000",
+		Source: "数字ID渠道",
+	}); err != nil || !okFloatAdmin {
+		t.Fatalf("大整数数字型 TELEGRAM_ADMINS(880010000) 应准确匹配，实际 ok=%v err=%v", okFloatAdmin, err)
+	}
+	if tgCli.IsAdminUser(nil) {
+		t.Fatalf("TelegramClient.IsAdminUser(nil) 必须 Fail-Closed 返回 false")
+	}
+	groupCli := notify.NewTelegramClient(notify.TelegramConfig{
+		Name:           "群聊渠道",
+		BotToken:       "123:group",
+		DefaultChatID:  "-1001234567890",
+		AllowedUserIDs: []string{"777777777"},
+	})
+	if groupCli.IsAdminUser(&notify.TelegramUser{ID: 777777777}) {
+		t.Fatalf("群聊渠道未设管理员时，普通 AllowedUsers 成员严禁被 IsAdminUser 放行")
+	}
+
+	// 6. P1-4 回归：含大量 Emoji 的超长 HTML 消息降级 editMessageCaption 严格 <= 1024 UTF-16 code units 且 HTML 标签闭合
+	var lastCaption string
+	emojiTGSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: there is no text in the message to edit"}`))
+		case strings.HasSuffix(r.URL.Path, "/editMessageCaption"):
+			capStr, _ := body["caption"].(string)
+			u16Len := len(utf16.Encode([]rune(capStr)))
+			if u16Len > 1024 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message caption is too long"}`))
+				return
+			}
+			lastCaption = capStr
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":54821}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer emojiTGSrv.Close()
+
+	emojiTGCli := notify.NewTelegramClient(notify.TelegramConfig{
+		Name:               "通知Emoji",
+		BotToken:           "123:emoji",
+		DefaultChatID:      "88001",
+		APIBaseURL:         emojiTGSrv.URL,
+		RichMessageEnabled: false,
+	})
+	longEmojiBody := strings.Repeat("🎬", 20) + strings.Repeat("影", 1005)
+	if err := emojiTGCli.Edit(ctx, domain.NotificationMessage{
+		Channel:    "telegram",
+		UserID:     "88001",
+		MessageID:  "54821",
+		Title:      "🔔 审批卡片",
+		Text:       longEmojiBody,
+		ForcePlain: true,
+	}); err != nil {
+		t.Fatalf("含 20 个 Emoji 超长 caption 编辑应按 UTF-16 安全截断并成功，实际 err=%v", err)
+	}
+	if gotU16 := len(utf16.Encode([]rune(lastCaption))); gotU16 == 0 || gotU16 > 1024 {
+		t.Fatalf("editMessageCaption 发出的 UTF-16 长度非法: %d", gotU16)
 	}
 }

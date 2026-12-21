@@ -39,6 +39,8 @@ func (h *embyLoginInterceptHook) InvokeSubscribeIntercept(_ context.Context, _ s
 
 func TestEmbyAuxiliaryLogin_E2E_And_CreateEmbyUser_Errors(t *testing.T) {
 	var failSetPassword atomic.Bool
+	var failSetPolicy atomic.Bool
+	var deleteCalls atomic.Int32
 	var lastPasswordReq map[string]any
 
 	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +76,16 @@ func TestEmbyAuxiliaryLogin_E2E_And_CreateEmbyUser_Errors(t *testing.T) {
 				_, _ = w.Write([]byte("Password does not meet complexity requirements"))
 				return
 			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/emby/Users/u-new-99/Policy":
+			if failSetPolicy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("policy apply failed"))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/emby/Users/u-new-99":
+			deleteCalls.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -160,7 +172,7 @@ func TestEmbyAuxiliaryLogin_E2E_And_CreateEmbyUser_Errors(t *testing.T) {
 		t.Fatalf("重名建号应返回友好「已存在」提示，实际=%+v", dupRes)
 	}
 
-	// 4. 验证 CreateEmbyUser 设初始密码失败时不再静默吞错
+	// 4. 验证 CreateEmbyUser 设初始密码或应用策略失败时自动回滚删除新建账号，绝不遗留空密码/未受限孤儿账号
 	failSetPassword.Store(true)
 	pwFailRes, err := caps.EmbyUsers.CreateEmbyUser(ctx, pluginsdk.CreateEmbyUserRequest{
 		Server:   "Emby",
@@ -170,9 +182,31 @@ func TestEmbyAuxiliaryLogin_E2E_And_CreateEmbyUser_Errors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pwFailRes.Success || !strings.Contains(pwFailRes.Message, "设置初始密码失败") || !strings.Contains(pwFailRes.Message, "complexity") {
-		t.Fatalf("初始密码设置失败应显式返回错误与原因，实际=%+v", pwFailRes)
+	if pwFailRes.Success || !strings.Contains(pwFailRes.Message, "设置初始密码失败") || !strings.Contains(pwFailRes.Message, "complexity") || !strings.Contains(pwFailRes.Message, "已自动回滚") {
+		t.Fatalf("初始密码设置失败应显式返回错误与自动回滚提示，实际=%+v", pwFailRes)
 	}
+	if deleteCalls.Load() != 1 {
+		t.Fatalf("初始密码设置失败后必须调用 DELETE /Users/u-new-99 回滚，实际 deleteCalls=%d", deleteCalls.Load())
+	}
+
+	failSetPassword.Store(false)
+	failSetPolicy.Store(true)
+	polFailRes, err := caps.EmbyUsers.CreateEmbyUser(ctx, pluginsdk.CreateEmbyUserRequest{
+		Server:        "Emby",
+		Name:          "FreshUserPol",
+		Password:      "StrongPassword@2026",
+		PolicyUpdates: map[string]any{"EnableAllFolders": false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if polFailRes.Success || !strings.Contains(polFailRes.Message, "应用权限策略失败") || !strings.Contains(polFailRes.Message, "已自动回滚") {
+		t.Fatalf("应用权限策略失败应显式返回错误与自动回滚提示，实际=%+v", polFailRes)
+	}
+	if deleteCalls.Load() != 2 {
+		t.Fatalf("应用权限策略失败后必须调用 DELETE /Users/u-new-99 回滚，实际 deleteCalls=%d", deleteCalls.Load())
+	}
+	failSetPolicy.Store(false)
 
 	// 5. 验证 CreateEmbyUser 正常建号且设密码成功（含 CurrentPw 字段）
 	failSetPassword.Store(false)

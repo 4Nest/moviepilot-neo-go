@@ -314,6 +314,12 @@ SUPERUSER_PASSWORD=FullAdmin@2026!
 	if app.TGHandler == nil || app.TGHandler.OnCallback == nil {
 		t.Fatalf("App.TGHandler 未初始化")
 	}
+	app.APIServer.SetTelegramClient(notify.NewTelegramClient(notify.TelegramConfig{
+		Name:           "test-tg",
+		BotToken:       "123:test",
+		DefaultChatID:  "1001",
+		DisablePolling: true,
+	}))
 	// 再入队一条删片确认，经由 TG OnCallback emby_del:<id>:reject 执行拒绝
 	whRes2, err := http.Get(ts.URL + "/api/v1/webhook?token=full_assembly_global_token_0001&event=library.deleted&server_name=Emby&item_id=item100&item_name=TestMovie&item_path=/strm/TestMovie.strm")
 	if err != nil || whRes2.StatusCode != http.StatusOK {

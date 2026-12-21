@@ -111,8 +111,8 @@ func (rt *tgBotRuntime) client() *notify.TelegramClient {
 
 func (rt *tgBotRuntime) isAdmin(from *notify.TelegramUser) bool {
 	cli := rt.client()
-	if cli == nil {
-		return true
+	if cli == nil || from == nil {
+		return false
 	}
 	return cli.IsAdminUser(from)
 }
@@ -120,7 +120,7 @@ func (rt *tgBotRuntime) isAdmin(from *notify.TelegramUser) bool {
 func (rt *tgBotRuntime) isAdminUserID(userID, username string) bool {
 	id, err := strconv.ParseInt(strings.TrimSpace(userID), 10, 64)
 	if err != nil || id == 0 {
-		return rt.isAdmin(nil)
+		return false
 	}
 	return rt.isAdmin(&notify.TelegramUser{ID: id, Username: username})
 }

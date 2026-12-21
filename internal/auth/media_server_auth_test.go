@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
@@ -14,14 +15,17 @@ import (
 )
 
 type stubMediaServerAuth struct {
+	mu      sync.Mutex
 	users   map[string]struct{ password, canonical, id, server, channel string }
 	called  int
 	lastUsr string
 }
 
 func (s *stubMediaServerAuth) AuthenticateUser(_ context.Context, username, password string) (*domain.MediaServerAuthResult, error) {
+	s.mu.Lock()
 	s.called++
 	s.lastUsr = username
+	s.mu.Unlock()
 	for k, u := range s.users {
 		if strings.EqualFold(k, username) && u.password == password && password != "" {
 			return &domain.MediaServerAuthResult{
@@ -166,5 +170,95 @@ func TestMediaServerAuxiliaryAuth_AndSecurityGuards(t *testing.T) {
 	}
 	if ms.called != beforeCalls {
 		t.Fatalf("空密码不应触发媒体服务器辅助认证调用")
+	}
+}
+
+func TestMediaServerAuxiliaryAuth_CaseFoldDisableGuard_And_ConcurrentProvisionOnce(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	d, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: filepath.Join(tmpDir, "user.db"), WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	cfg := &config.BootstrapConfig{
+		ProjectName:                      "MoviePilot",
+		ConfigDir:                        tmpDir,
+		SecretKey:                        "aux_case_secret_001",
+		ResourceSecretKey:                "aux_case_res_001",
+		APIToken:                         "aux_case_api_token",
+		Superuser:                        "admin",
+		SuperuserPassword:                "Admin@2026!",
+		AccessTokenExpireMinutes:         60,
+		ResourceAccessTokenExpireSeconds: 1800,
+	}
+
+	ms := &stubMediaServerAuth{
+		users: map[string]struct{ password, canonical, id, server, channel string }{
+			"alice":         {password: "AlicePass123", canonical: "alice", id: "emby-alice", server: "Emby", channel: "Emby"},
+			"concurrent_u1": {password: "ConcPass123", canonical: "ConcurrentU1", id: "emby-c1", server: "Emby", channel: "Emby"},
+		},
+	}
+
+	svc := auth.NewService(cfg, d, nil, nil, nil)
+	svc.SetMediaServerAuth(ms)
+	if err := svc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 本地已有禁用账号 "Alice" 时，小写 "alice" 辅助登录严禁绕过封禁或新建活跃账号
+	disHash, _ := auth.HashPassword("LocalAlice@2026!")
+	if _, err := d.CreateUser(ctx, &db.User{Name: "Alice", HashedPassword: disHash, IsActive: false, IsSuperuser: false}); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := svc.Authenticate(ctx, "alice", "AlicePass123", "", "192.168.2.60"); err == nil || u != nil {
+		t.Fatalf("本地禁用账号 Alice 严禁被小写 alice 辅助登录绕过，实际 user=%+v err=%v", u, err)
+	}
+	if count, _ := d.CountUsers(ctx); count != 2 {
+		t.Fatalf("拦截后严禁新建同名账号，期望用户数=2，实际=%d", count)
+	}
+
+	// 2. 并发首次辅助登录同一用户：仅写入 1 条本地记录且所有并发请求复用同一 ID
+	const workers = 6
+	var wg sync.WaitGroup
+	ids := make([]int64, workers)
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			u, authErr := svc.Authenticate(ctx, "concurrent_u1", "ConcPass123", "", "192.168.2.61")
+			errs[idx] = authErr
+			if u != nil {
+				ids[idx] = u.ID
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	var firstID int64
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil || ids[i] <= 0 {
+			t.Fatalf("并发首次登录第 %d 路失败: id=%d err=%v", i, ids[i], errs[i])
+		}
+		if firstID == 0 {
+			firstID = ids[i]
+		} else if ids[i] != firstID {
+			t.Fatalf("并发首次登录返回了不同用户 ID: first=%d got=%d", firstID, ids[i])
+		}
+	}
+	allUsers, err := d.ListAllUsers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched := 0
+	for _, u := range allUsers {
+		if strings.EqualFold(u.Name, "ConcurrentU1") {
+			matched++
+		}
+	}
+	if matched != 1 {
+		t.Fatalf("并发首次登录应只创建 1 条 ConcurrentU1 记录，实际=%d", matched)
 	}
 }

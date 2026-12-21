@@ -579,20 +579,77 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 		if err := json.Unmarshal(b, &list); err != nil {
 			return false, nil
 		}
+		var appendConfigVal func(dst *[]string, v any)
+		appendConfigVal = func(dst *[]string, v any) {
+			if v == nil {
+				return
+			}
+			switch x := v.(type) {
+			case string:
+				if s := strings.TrimSpace(x); s != "" {
+					*dst = append(*dst, s)
+				}
+			case json.Number:
+				if s := strings.TrimSpace(x.String()); s != "" {
+					*dst = append(*dst, s)
+				}
+			case float64:
+				if !math.IsNaN(x) && !math.IsInf(x, 0) {
+					if math.Trunc(x) == x {
+						*dst = append(*dst, strconv.FormatInt(int64(x), 10))
+					} else {
+						*dst = append(*dst, strconv.FormatFloat(x, 'f', -1, 64))
+					}
+				}
+			case int:
+				*dst = append(*dst, strconv.Itoa(x))
+			case int64:
+				*dst = append(*dst, strconv.FormatInt(x, 10))
+			case uint64:
+				*dst = append(*dst, strconv.FormatUint(x, 10))
+			case []string:
+				for _, item := range x {
+					appendConfigVal(dst, item)
+				}
+			case []any:
+				for _, item := range x {
+					appendConfigVal(dst, item)
+				}
+			default:
+				if s := strings.TrimSpace(fmt.Sprintf("%v", v)); s != "" && s != "<nil>" {
+					*dst = append(*dst, s)
+				}
+			}
+		}
 		extractConfigVals := func(cfgMap map[string]any, keys ...string) string {
 			var parts []string
 			for k, v := range cfgMap {
 				for _, target := range keys {
 					if strings.EqualFold(strings.TrimSpace(k), target) {
-						s := strings.TrimSpace(fmt.Sprintf("%v", v))
-						if s != "" && s != "<nil>" {
-							parts = append(parts, s)
-						}
+						appendConfigVal(&parts, v)
 						break
 					}
 				}
 			}
 			return strings.Join(parts, ",")
+		}
+		extractPrivateChatVals := func(cfgMap map[string]any, keys ...string) string {
+			raw := extractConfigVals(cfgMap, keys...)
+			if raw == "" {
+				return ""
+			}
+			var privateIDs []string
+			for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+				return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
+			}) {
+				tok := strings.TrimSpace(part)
+				if tok == "" || strings.HasPrefix(tok, "-") {
+					// 群聊/频道负 ID 严禁回退作为审批人，避免未配置 TELEGRAM_ADMINS 时放宽边界
+					continue
+				}
+				privateIDs = append(privateIDs, tok)
+			}
+			return strings.Join(privateIDs, ",")
 		}
 		checkChannelCfg := func(cfgMap map[string]any) bool {
 			if cfgMap == nil {
@@ -602,8 +659,8 @@ func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req plugin
 			if strings.TrimSpace(admins) != "" {
 				return matchList(admins)
 			}
-			// 未单独配置 admins 时，回退匹配该 Telegram 渠道的主 chat_id / userid（与 TelegramClient.IsAdminUser 一致）
-			chats := extractConfigVals(cfgMap, "TELEGRAM_CHAT_ID", "TG_CHAT_ID", "chat_id", "userid", "TELEGRAM_USERS")
+			// 未单独配置 admins 时，仅允许回退匹配非负单聊主 chat_id / userid；严禁回退 TELEGRAM_USERS 或群聊负 ID
+			chats := extractPrivateChatVals(cfgMap, "TELEGRAM_CHAT_ID", "TG_CHAT_ID", "chat_id", "userid")
 			return matchList(chats)
 		}
 
@@ -1090,6 +1147,32 @@ func (a *pluginEmbyUserAdapter) CreateEmbyUser(ctx context.Context, req pluginsd
 	if err := a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/New", createPayload, &created); err != nil {
 		return &pluginsdk.CreateEmbyUserResponse{Success: false, Message: err.Error()}, nil
 	}
+	displayName := strings.TrimSpace(created.Name)
+	if displayName == "" {
+		displayName = strings.TrimSpace(req.Name)
+	}
+	rollbackCreated := func(stage string, stageErr error) *pluginsdk.CreateEmbyUserResponse {
+		if created.ID != "" {
+			if delErr := a.doEmbyAdminJSON(ctx, cfg, http.MethodDelete, "/Users/"+url.PathEscape(created.ID), nil, nil); delErr != nil {
+				return &pluginsdk.CreateEmbyUserResponse{
+					Success: false,
+					Server:  svName,
+					User:    &pluginsdk.EmbyUserSummary{ID: created.ID, Name: displayName},
+					Message: fmt.Sprintf("用户 %s 已在 %s 创建，但%s失败：%v；自动回滚删除也失败：%v", displayName, svName, stage, stageErr, delErr),
+				}
+			}
+			return &pluginsdk.CreateEmbyUserResponse{
+				Success: false,
+				Server:  svName,
+				Message: fmt.Sprintf("用户 %s 在 %s %s失败：%v（已自动回滚删除新建账号）", displayName, svName, stage, stageErr),
+			}
+		}
+		return &pluginsdk.CreateEmbyUserResponse{
+			Success: false,
+			Server:  svName,
+			Message: fmt.Sprintf("用户 %s 在 %s %s失败：%v", displayName, svName, stage, stageErr),
+		}
+	}
 	if created.ID != "" && req.Password != "" {
 		if err := a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Password", map[string]any{
 			"Id":            created.ID,
@@ -1097,31 +1180,20 @@ func (a *pluginEmbyUserAdapter) CreateEmbyUser(ctx context.Context, req pluginsd
 			"NewPw":         req.Password,
 			"ResetPassword": false,
 		}, nil); err != nil {
-			return &pluginsdk.CreateEmbyUserResponse{
-				Success: false,
-				Server:  svName,
-				Message: fmt.Sprintf("用户 %s 已在 %s 创建，但设置初始密码失败：%v", strings.TrimSpace(req.Name), svName, err),
-			}, nil
+			return rollbackCreated("设置初始密码", err), nil
 		}
 	}
 	if created.ID != "" && len(req.PolicyUpdates) > 0 {
 		if err := a.doEmbyAdminJSON(ctx, cfg, http.MethodPost, "/Users/"+url.PathEscape(created.ID)+"/Policy", req.PolicyUpdates, nil); err != nil {
-			return &pluginsdk.CreateEmbyUserResponse{
-				Success: false,
-				Server:  svName,
-				Message: fmt.Sprintf("用户 %s 已在 %s 创建，但应用权限策略失败：%v", strings.TrimSpace(req.Name), svName, err),
-			}, nil
+			return rollbackCreated("应用权限策略", err), nil
 		}
-	}
-	if created.Name == "" {
-		created.Name = strings.TrimSpace(req.Name)
 	}
 	return &pluginsdk.CreateEmbyUserResponse{
 		Success: true,
 		Server:  svName,
 		User: &pluginsdk.EmbyUserSummary{
 			ID:   created.ID,
-			Name: created.Name,
+			Name: displayName,
 		},
 		Message: "创建 Emby 用户成功",
 	}, nil

@@ -70,6 +70,9 @@ type Service struct {
 
 	totpMu          sync.Mutex
 	lastTOTPCounter map[int64]int64
+
+	// provisionMu 串行化外部辅助认证首次自动落库建号，避免并发首次登录插入重复同名用户。
+	provisionMu sync.Mutex
 }
 
 // NewService 创建认证服务（hooks 与 siteAuth 允许为 nil，按需装配）。
@@ -185,7 +188,7 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 		return nil, errors.New("用户名或密码错误")
 	}
 
-	user, err := s.db.GetUserByName(ctx, uname)
+	user, err := s.db.GetUserByNameFold(ctx, uname)
 	if err != nil {
 		return nil, err
 	}
@@ -229,9 +232,9 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 			return nil, errors.New("用户名或密码错误")
 		}
 
-		// 若输入与媒体服规范名存在大小写差异，以规范名重查本地记录避免重复建号
+		// 若输入与媒体服规范名存在大小写差异，以规范名按大小写不敏感重查本地记录避免绕过封禁或重复建号
 		if user == nil || !strings.EqualFold(user.Name, canonicalName) {
-			found, lookupErr := s.db.GetUserByName(ctx, canonicalName)
+			found, lookupErr := s.db.GetUserByNameFold(ctx, canonicalName)
 			if lookupErr != nil {
 				return nil, lookupErr
 			}
@@ -265,7 +268,8 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 			}
 		}
 
-		// 本地尚无记录时自动同步创建一个活跃普通用户（随机高强度占位哈希，不持久化外部明文密码）
+		// 本地尚无记录时自动同步创建一个活跃普通用户（随机高强度占位哈希，不持久化外部明文密码）。
+		// 锁外计算占位哈希后在 provisionMu 内做双重大小写查重并建号，防止并发首次登录写入重复同名记录。
 		if user == nil {
 			buf := make([]byte, 24)
 			_, _ = rand.Read(buf)
@@ -273,26 +277,41 @@ func (s *Service) Authenticate(ctx context.Context, username, password, mfaCode,
 			if hashErr != nil {
 				return nil, hashErr
 			}
-			created, createErr := s.db.CreateUser(ctx, &db.User{
-				Name:           canonicalName,
-				HashedPassword: placeholderHash,
-				IsActive:       true,
-				IsSuperuser:    false,
-				Settings: map[string]any{
-					"auth_source":          strings.ToLower(msRes.Channel),
-					"media_server":         msRes.ServerName,
-					"media_server_user_id": msRes.UserID,
-				},
-			})
-			if createErr != nil {
-				// 并发首次登录冲突兜底：重查已存在记录并再次核验非超管且活跃
-				existing, reloadErr := s.db.GetUserByName(ctx, canonicalName)
-				if reloadErr != nil || existing == nil || existing.IsSuperuser || s.IsCanonicalAdmin(existing) || !existing.IsActive {
-					return nil, errors.New("同步创建本地用户失败")
+			s.provisionMu.Lock()
+			existing, checkErr := s.db.GetUserByNameFold(ctx, canonicalName)
+			if checkErr != nil {
+				s.provisionMu.Unlock()
+				return nil, checkErr
+			}
+			if existing != nil {
+				s.provisionMu.Unlock()
+				if existing.IsSuperuser || s.IsCanonicalAdmin(existing) || !existing.IsActive {
+					return nil, errors.New("用户名或密码错误")
 				}
 				user = existing
 			} else {
-				user = created
+				created, createErr := s.db.CreateUser(ctx, &db.User{
+					Name:           canonicalName,
+					HashedPassword: placeholderHash,
+					IsActive:       true,
+					IsSuperuser:    false,
+					Settings: map[string]any{
+						"auth_source":          strings.ToLower(msRes.Channel),
+						"media_server":         msRes.ServerName,
+						"media_server_user_id": msRes.UserID,
+					},
+				})
+				s.provisionMu.Unlock()
+				if createErr != nil {
+					// 兜底重查：若仍被外部写入则再次核验非超管且活跃
+					reloaded, reloadErr := s.db.GetUserByNameFold(ctx, canonicalName)
+					if reloadErr != nil || reloaded == nil || reloaded.IsSuperuser || s.IsCanonicalAdmin(reloaded) || !reloaded.IsActive {
+						return nil, errors.New("同步创建本地用户失败")
+					}
+					user = reloaded
+				} else {
+					user = created
+				}
 			}
 		} else {
 			// 存量普通用户首次通过 Emby/Jellyfin 登录时补写 auth_source 元信息，供通知卡片标注用户来源

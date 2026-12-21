@@ -150,7 +150,9 @@ func (s *Server) handlePluginAssetSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleanRel := strings.TrimPrefix(path.Clean("/"+strings.TrimLeft(relPath, "/")), "/")
-	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "..") || cleanRel == "manifest.yaml" {
+	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "..") ||
+		cleanRel == "manifest.yaml" || cleanRel == "plugin.json" ||
+		cleanRel == "bin" || strings.HasPrefix(cleanRel, "bin/") {
 		writeDetailError(w, http.StatusForbidden, "不允许签名该资产路径")
 		return
 	}

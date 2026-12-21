@@ -48,6 +48,7 @@ import { invalidateSubscribeQueries } from '@/lib/api/queryInvalidation'
 import type { EpisodeGroup, MediaItem, SiteItem, SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
+import { useAuthStore } from '@/stores/authStore'
 import { buildFilterGroupOptions, extractFilterProfileNames, extractUserNote } from './normalizeSubscribe'
 import { extractSubscribeApprovalPending, showSubscribeApprovalNotice } from './SubscribeApprovalNotice'
 import {
@@ -1378,6 +1379,9 @@ export function SubscribeFormDialog({
     return () => window.clearTimeout(timer)
   }, [searchInput, isStandaloneCreate])
 
+  // 非超管普通成员仅保留个人可编辑的订阅字段，避免并发请求管理员专属配置接口触发 403 提示
+  const isSuperuser = useAuthStore(s => (s.user ? Boolean(s.user.is_superuser) : true))
+
   // 动态加载已配置 L1-L3 过滤规则组（使用 names 后缀隔离缓存，避免与搜索页对象数组结构冲突）
   const profilesQuery = useQuery({
     queryKey: ['system', 'setting', 'StructuredFilterProfiles', 'names'],
@@ -1385,7 +1389,7 @@ export function SubscribeFormDialog({
       const res = await api.get('system/setting/StructuredFilterProfiles')
       return extractFilterProfileNames(res)
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -1401,7 +1405,7 @@ export function SubscribeFormDialog({
         return []
       }
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -1416,7 +1420,7 @@ export function SubscribeFormDialog({
         return []
       }
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -1432,7 +1436,7 @@ export function SubscribeFormDialog({
         return []
       }
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -1449,7 +1453,7 @@ export function SubscribeFormDialog({
         return []
       }
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -1464,7 +1468,7 @@ export function SubscribeFormDialog({
         return []
       }
     },
-    enabled: open,
+    enabled: open && isSuperuser,
     staleTime: 60_000,
   })
 
@@ -2614,31 +2618,33 @@ export function SubscribeFormDialog({
                 </div>
               )}
 
-              {/* 优先级过滤规则组（L1-L3）：提至基本 Tab，80% 场景一步配齐 */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <div className="block text-xs font-medium text-[var(--fg-secondary)]">优先级过滤规则组（L1-L3）</div>
-                  <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                    {profilesQuery.isLoading
-                      ? '加载中...'
-                      : filterGroups.length > 0
-                        ? `已选 ${filterGroups.length} 组（按顺位匹配）`
-                        : '留空使用系统默认'}
-                  </span>
+              {/* 优先级过滤规则组（L1-L3）：仅管理员可见与配置，普通成员沿用系统默认规则 */}
+              {isSuperuser && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)]">优先级过滤规则组（L1-L3）</div>
+                    <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
+                      {profilesQuery.isLoading
+                        ? '加载中...'
+                        : filterGroups.length > 0
+                          ? `已选 ${filterGroups.length} 组（按顺位匹配）`
+                          : '留空使用系统默认'}
+                    </span>
+                  </div>
+                  <FilterGroupCombobox
+                    value={filterGroups}
+                    onChange={setFilterGroups}
+                    allProfileNames={allProfileNames}
+                    ariaLabel="选择优先级过滤规则组"
+                    emptyPlaceholder="留空使用系统默认"
+                    clearTitle="清空过滤规则组（恢复使用系统默认）"
+                    clearAriaLabel="清空过滤规则组"
+                    footerEmptyText="留空使用系统默认"
+                    fallbackSelectOptions={filterGroupOptions}
+                    fallbackPlaceholder="使用默认内置规则"
+                  />
                 </div>
-                <FilterGroupCombobox
-                  value={filterGroups}
-                  onChange={setFilterGroups}
-                  allProfileNames={allProfileNames}
-                  ariaLabel="选择优先级过滤规则组"
-                  emptyPlaceholder="留空使用系统默认"
-                  clearTitle="清空过滤规则组（恢复使用系统默认）"
-                  clearAriaLabel="清空过滤规则组"
-                  footerEmptyText="留空使用系统默认"
-                  fallbackSelectOptions={filterGroupOptions}
-                  fallbackPlaceholder="使用默认内置规则"
-                />
-              </div>
+              )}
 
               {/* 质量过滤：质量 / 分辨率 / 特效 3 列 */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2671,7 +2677,8 @@ export function SubscribeFormDialog({
                 </div>
               </div>
 
-              {/* 订阅站点：紧凑多选下拉选择器（优先 RssSites，支持键盘上下键与隐私脱敏） */}
+              {/* 订阅站点：仅管理员可指定站点，普通成员沿用系统订阅站点配置 */}
+              {isSuperuser && (
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <div className="block text-xs font-medium text-[var(--fg-secondary)]">订阅站点</div>
@@ -2953,8 +2960,10 @@ export function SubscribeFormDialog({
                   </PopoverContent>
                 </Popover>
               </div>
+              )}
 
-              {/* 下载器 + 目标存储 + 保存路径 同组并排（目标存储默认留空自动匹配目录规则，紧邻保存路径） */}
+              {/* 下载器 + 目标存储 + 保存路径：仅管理员可覆写，普通成员按系统目录规则自动落地 */}
+              {isSuperuser && (
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                 <div className="sm:col-span-3">
                   <Label htmlFor={`${formId}-downloader`}>下载器</Label>
@@ -3126,6 +3135,7 @@ export function SubscribeFormDialog({
                   </div>
                 </div>
               </div>
+              )}
 
               {/* 洗版策略（渐进披露：常显主开关，开启后平滑展开洗版方式与子策略开关） */}
               <div className="space-y-3">

@@ -241,7 +241,7 @@ func (m *Manager) AuthenticateUser(ctx context.Context, username, password strin
 			continue
 		}
 		cfg := cli.Config()
-		if !cfg.Enabled && strings.TrimSpace(cfg.Host) == "" {
+		if !cfg.Enabled || strings.TrimSpace(cfg.Host) == "" {
 			continue
 		}
 		if cfg.Type != ServerTypeEmby && cfg.Type != ServerTypeJellyfin {
