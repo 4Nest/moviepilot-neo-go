@@ -237,7 +237,7 @@ export default function PluginDetailPage() {
 
         <div className="flex items-center gap-2 shrink-0">
           {useCustomMount && (
-            <TooltipProvider>
+            <TooltipProvider delayDuration={200} disableHoverableContent>
               {sandboxPanel && (
                 <Tooltip>
                   <TooltipTrigger asChild>
