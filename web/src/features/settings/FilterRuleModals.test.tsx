@@ -2,7 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { TooltipProvider } from '@/design-system'
 import { FilterRuleGroupModal } from './FilterRuleModals'
-import { normalizeSourceValue, type StructuredFilterProfile } from './settingsTypes'
+import {
+  L3_FEATURE_CATALOG,
+  RESOLUTION_OPTIONS,
+  CODEC_OPTIONS,
+  SOURCE_OPTION_ITEMS,
+  normalizeCodecValue,
+  normalizeResolutionValue,
+  normalizeSourceValue,
+  type StructuredFilterProfile,
+} from './settingsTypes'
 
 afterEach(() => {
   cleanup()
@@ -116,5 +125,86 @@ describe('FilterRuleGroupModal source case-insensitive chip toggle (Issue #244)'
     // 未改动任何选项直接取消关闭，不应触发未保存拦截
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
     expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+})
+
+describe('FilterRuleGroupModal Batch 2 alignment (Issue #245)', () => {
+  it('distinguishes DVD disc from DVDRip, normalizes ENCODE/HDDVD/TVRip/HDRip, and aligns 1440p/VP9/labels', () => {
+    expect(normalizeSourceValue('DVD')).toBe('DVD')
+    expect(normalizeSourceValue('DVD5')).toBe('DVD')
+    expect(normalizeSourceValue('DVD9')).toBe('DVD')
+    expect(normalizeSourceValue('VIDEO_TS')).toBe('DVD')
+    expect(normalizeSourceValue('DVDRIP')).toBe('DVDRip')
+    expect(normalizeSourceValue('DVD-RIP')).toBe('DVDRip')
+    expect(normalizeSourceValue('VCD')).toBe('DVDRip')
+    expect(normalizeSourceValue('SVCD')).toBe('DVDRip')
+    expect(normalizeSourceValue('ENCODE')).toBe('ENCODE')
+    expect(normalizeSourceValue('hddvd')).toBe('HDDVD')
+    expect(normalizeSourceValue('tvrip')).toBe('TVRip')
+    expect(normalizeSourceValue('hdrip')).toBe('HDRip')
+
+    expect(normalizeResolutionValue('1440P')).toBe('1440p')
+    expect(normalizeResolutionValue('4K')).toBe('2160p')
+    expect(normalizeCodecValue('h265')).toBe('HEVC')
+    expect(normalizeCodecValue('vp9')).toBe('VP9')
+
+    expect(RESOLUTION_OPTIONS).toContain('1440p')
+    expect(CODEC_OPTIONS).toContain('VP9')
+    expect(SOURCE_OPTION_ITEMS).toEqual(
+      expect.arrayContaining([
+        { value: 'DVD', label: 'DVD 原盘' },
+        { value: 'DVDRip', label: 'DVDRip 压制' },
+        { value: 'ENCODE', label: '蓝光压制 (ENCODE)' },
+        { value: 'HDDVD', label: 'HD DVD' },
+        { value: 'TVRip', label: 'TVRip' },
+        { value: 'HDRip', label: 'HDRip' },
+        { value: 'CAM', label: 'CAM / TS / SCR 枪版' },
+      ]),
+    )
+    const webdlFeature = L3_FEATURE_CATALOG.find(item => item.value === 'webdl')
+    expect(webdlFeature?.label).toBe('WEB-DL 流媒体')
+
+    const profile: StructuredFilterProfile = {
+      name: 'Issue245对齐验证',
+      enabled: true,
+      media_type: '电影',
+      l1: {
+        blocked_resolutions: ['1440P'],
+        blocked_sources: ['DVD5', 'VCD', 'TS'],
+      },
+      l2_tiers: [
+        {
+          name: '压制与多源档',
+          resolutions: ['1440p'],
+          sources: ['ENCODE', 'HDDVD', 'TVRIP', 'HDRIP'],
+          video_codecs: ['vp9'],
+          dynamic_ranges: [],
+        },
+      ],
+      l3_weights: [],
+      upgrade_min_delta: 20,
+    }
+
+    const { onSave } = renderRuleModal(profile)
+    expect(screen.getByRole('button', { name: '1440p' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'DVD 原盘' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'DVDRip 压制' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'CAM / TS / SCR 枪版' })).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(screen.getByRole('tab', { name: /品质分档/ }))
+    expect(screen.getByRole('button', { name: '1440p' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '蓝光压制 (ENCODE)' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'HD DVD' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'TVRip' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'HDRip' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'VP9' })).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: /保存/ }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    const saved = onSave.mock.calls[0][0] as StructuredFilterProfile
+    expect(saved.l1.blocked_resolutions).toEqual(['1440p'])
+    expect(saved.l1.blocked_sources).toEqual(['DVD', 'DVDRip', 'CAM'])
+    expect(saved.l2_tiers[0].sources).toEqual(['ENCODE', 'HDDVD', 'TVRip', 'HDRip'])
+    expect(saved.l2_tiers[0].video_codecs).toEqual(['VP9'])
   })
 })

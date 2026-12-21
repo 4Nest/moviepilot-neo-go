@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -19,7 +21,9 @@ const (
 	res1440P
 	res1080P
 	res720P
+	res540P
 	res480P
+	res360P
 )
 
 type sourceTokenKind uint8
@@ -290,8 +294,12 @@ func classifyResToken(raw string) compiledResToken {
 		k = res1080P
 	case "720p", "720i", "hd":
 		k = res720P
+	case "540p", "540i":
+		k = res540P
 	case "480p", "480i", "576p", "576i", "sd":
 		k = res480P
+	case "360p", "360i":
+		k = res360P
 	default:
 		k = resCustom
 	}
@@ -308,11 +316,11 @@ func classifySourceToken(raw string) compiledSourceToken {
 		k = srcBluRay
 	case "REMUX":
 		k = srcRemux
-	case "PUREWEBDL", "PURE_WEBDL":
+	case "PUREWEBDL", "PURE_WEBDL", "PURE-WEBDL":
 		k = srcPureWebDL
-	case "WEBDL", "WEB-DL", "WEBRIP", "WEB":
+	case "WEBDL", "WEB-DL", "WEBRIP", "WEB-RIP", "WEB_RIP", "WEB":
 		k = srcWebDL
-	case "BDRIP", "BRRIP":
+	case "BDRIP", "BRRIP", "BD-RIP", "BR-RIP":
 		k = srcBDRip
 	case "HDTV":
 		k = srcHDTV
@@ -320,7 +328,7 @@ func classifySourceToken(raw string) compiledSourceToken {
 		k = srcCamTS
 	case "DVD", "DVD5", "DVD9", "VIDEO_TS":
 		k = srcDVDDisc
-	case "DVDRIP", "DVD-RIP", "VCD", "SVCD":
+	case "DVDRIP", "DVD-RIP", "DVD_RIP", "VCD", "SVCD":
 		k = srcDVDRip
 	case "HDDVD", "HD-DVD":
 		k = srcHDDVD
@@ -2359,8 +2367,12 @@ func matchCompiledResToken(ctx *filterEvalCtx, tok *compiledResToken) bool {
 		return norm == "1080p" || (ctx.resBits&ft1080P) != 0
 	case res720P:
 		return norm == "720p" || (ctx.resBits&ft720P) != 0
+	case res540P:
+		return norm == "540p" || (ctx.resExt&ftExt540P) != 0
 	case res480P:
 		return norm == "480p" || (ctx.resBits&ft480P) != 0
+	case res360P:
+		return norm == "360p" || (ctx.resExt&ftExt360P) != 0
 	default:
 		return strings.EqualFold(norm, tok.lower)
 	}
@@ -2629,13 +2641,17 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 	case l3FeatTeam:
 		for i := range w.teamTerms {
 			t := &w.teamTerms[i]
-			if strings.EqualFold(ctx.pm.ResourceTeam, t.raw) || containsFold(ctx.pm.ReleaseGroupSource, t.lower) {
+			if strings.EqualFold(ctx.pm.ResourceTeam, t.raw) {
+				return true
+			}
+			if ctx.pm.ReleaseGroupSource != "" && containsFold(ctx.pm.ReleaseGroupSource, t.lower) &&
+				containsTeamTokenWithBoundaries(strings.ToLower(ctx.pm.ReleaseGroupSource), t.lower) {
 				return true
 			}
 			if containsFold(ctx.combined, t.lower) {
 				low := ctx.getLowCombined()
-				if strings.Contains(low, t.dashPat) ||
-					strings.Contains(low, t.atPat) ||
+				if containsTeamPatWithRightBoundary(low, t.dashPat) ||
+					containsTeamPatWithRightBoundary(low, t.atPat) ||
 					strings.Contains(low, t.brkPat) ||
 					strings.Contains(low, t.cnBrkPat) {
 					return true
@@ -2752,7 +2768,7 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 	case l3FeatHighAudio:
 		return (ctx.bits&ftHighAudioHint) != 0 && reFilterHighAudio.MatchString(ctx.combined)
 	case l3FeatComplete:
-		return (ctx.bits&(ftCompleteHint|ftHasNonASCII)) != 0 && reFilterComplete.MatchString(ctx.combined)
+		return matchCompleteFeature(ctx)
 	case l3Feat4K:
 		return ctx.getNormRes() == "2160p" || (ctx.resBits&ft4K) != 0
 	case l3Feat1080P:
@@ -3237,12 +3253,93 @@ func hasCantoneseFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, comb
 	return (bits&ftHasCantonese) != 0 && reFilterCantonese.MatchString(combined)
 }
 
+func isTeamIdentRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func hasTeamTokenRightBoundary(s string, endIdx int) bool {
+	if endIdx >= len(s) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(s[endIdx:])
+	return !isTeamIdentRune(r)
+}
+
+func hasTeamTokenLeftBoundary(s string, startIdx int) bool {
+	if startIdx <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:startIdx])
+	return !isTeamIdentRune(r)
+}
+
+func containsTeamPatWithRightBoundary(low, pat string) bool {
+	if pat == "" {
+		return false
+	}
+	off := 0
+	for {
+		idx := strings.Index(low[off:], pat)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if hasTeamTokenRightBoundary(low, pos+len(pat)) {
+			return true
+		}
+		off = pos + 1
+	}
+}
+
+func containsTeamTokenWithBoundaries(low, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	off := 0
+	for {
+		idx := strings.Index(low[off:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if hasTeamTokenLeftBoundary(low, pos) && hasTeamTokenRightBoundary(low, pos+len(tok)) {
+			return true
+		}
+		off = pos + 1
+	}
+}
+
+func matchCompleteFeature(ctx *filterEvalCtx) bool {
+	if (ctx.bits&(ftCompleteHint|ftHasNonASCII)) != 0 && reFilterCompleteStrong.MatchString(ctx.combined) {
+		return true
+	}
+	if (ctx.ext & ftExtFinOrFull) == 0 {
+		return false
+	}
+	if ctx.pm.Type == domain.MediaTypeMovie {
+		return false
+	}
+	if (ctx.ext&ftExtCompleteDisc) != 0 || (ctx.ext&ftExtDVDDisc) != 0 || ctx.isBlurayDisc() || isExplicitBDDisc(ctx.bits, ctx.ext) {
+		return false
+	}
+	isTVContext := ctx.pm.Type == domain.MediaTypeTV ||
+		ctx.pm.BeginSeason != nil ||
+		(ctx.ext&ftExtSeasonTag) != 0
+	if !isTVContext {
+		return false
+	}
+	isSingleEpisode := (ctx.pm.BeginEpisode != nil && (ctx.pm.EndEpisode == nil || *ctx.pm.EndEpisode <= *ctx.pm.BeginEpisode)) ||
+		(ctx.pm.BeginEpisode == nil && (ctx.ext&ftExtEpisodeTag) != 0 && (ctx.ext&ftExtEpRangeTag) == 0)
+	if isSingleEpisode {
+		return false
+	}
+	return reFilterCompleteFinFull.MatchString(ctx.combined)
+}
+
 func isFreeleechPtr(ti *domain.TorrentInfo) bool {
 	if ti.DownloadVolumeFactor == 0 && (ti.Freeleech != "" || ti.UploadVolumeFactor > 0 || ti.SiteName != "" || ti.Title != "") {
 		if ti.Freeleech != "" {
-			if containsFold(ti.Freeleech, "free") || strings.Contains(ti.Freeleech, "免") || containsFold(ti.Freeleech, "2x") {
-				return true
-			}
+			return containsFold(ti.Freeleech, "free") || strings.Contains(ti.Freeleech, "免") || containsFold(ti.Freeleech, "2x")
 		}
 		return true
 	}

@@ -95,6 +95,9 @@ const (
 	ftExt540P             // 540p / 540i
 	ftExt360P             // 360p / 360i
 	ftExtOtherCodec       // Xvid / DivX / AVS2 / AVS3 / x266 / VVC
+	ftExtFinOrFull        // 词元 FIN / FULL（须配合剧集且非单集/非原盘上下文才触发全集合集）
+	ftExtEpisodeTag       // 剧集单集标记（S01E01）
+	ftExtEpRangeTag       // 剧集多集范围后缀（S01E01-E12 / S01E01-12）
 )
 
 // isExplicitBDDisc 判断位图是否包含明确蓝光原盘介质标识（BDMV/BD25/BD50/BD66/BD100 或 BluRay+ISO）。
@@ -142,12 +145,17 @@ func scanDVCodecVerBits(tok, tok2 string) uint64 {
 }
 
 func isSeasonCodeToken(tok string) bool {
+	ok, _ := parseSeasonCodeToken(tok)
+	return ok
+}
+
+func parseSeasonCodeToken(tok string) (isSeason bool, hasEpisode bool) {
 	tLen := len(tok)
 	if tLen < 2 || tLen > 8 {
-		return false
+		return false, false
 	}
 	if tok[0] != 's' && tok[0] != 'S' {
-		return false
+		return false, false
 	}
 	// 匹配 S1 / S01 / S12 / S01E01 / S01E10 等剧集季号词元
 	idx := 1
@@ -157,13 +165,13 @@ func isSeasonCodeToken(tok string) bool {
 		digits++
 	}
 	if digits < 1 || digits > 2 {
-		return false
+		return false, false
 	}
 	if idx == tLen {
-		return true
+		return true, false
 	}
 	if tok[idx] != 'e' && tok[idx] != 'E' {
-		return false
+		return false, false
 	}
 	idx++
 	eDigits := 0
@@ -171,7 +179,21 @@ func isSeasonCodeToken(tok string) bool {
 		idx++
 		eDigits++
 	}
-	return eDigits >= 1 && idx == tLen
+	if eDigits >= 1 && idx == tLen {
+		return true, true
+	}
+	return false, false
+}
+
+func hasEpisodeRangeSuffix(s string, end int) bool {
+	if end >= len(s) || (s[end] != '-' && s[end] != '~') {
+		return false
+	}
+	p := end + 1
+	if p < len(s) && (s[p] == 'e' || s[p] == 'E') {
+		p++
+	}
+	return p < len(s) && s[p] >= '0' && s[p] <= '9'
 }
 
 func isCompleteDiscNeighborToken(tok string) bool {
@@ -416,9 +438,11 @@ func scanTokensExt(s string) (uint64, uint64) {
 						bits |= ftHasCantonese
 					}
 				case 0xE9:
-					// 非(E99D9E)
+					// 非(E99D9E) 雙(E99B99) 限(E99990)
 					if b1 == 0x9D && b2 == 0x9E {
 						bits |= ftHasNegZH
+					} else if b1 == 0x99 && b2 == 0x90 {
+						bits |= ftHasNoRepost // 限转 / 限轉线索
 					} else if b1 == 0x9B && b2 == 0x99 {
 						bits |= ftHasCNSubZH // 雙(E99B99)
 						// 雙層(E99B99 E5B1A4)
@@ -835,7 +859,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 				}
 			case 'd':
 				if tLen >= 4 && hasPrefixLowerASCII(tok, "ddpa") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
-					bits |= ftDDPA
+					bits |= ftDDPA | ftHighAudioHint
 					ext |= ftExtCompatLossyAudio
 				} else if hasPrefixLowerASCII(tok, "ddp") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
 					bits |= ftHighAudioHint
@@ -1027,12 +1051,13 @@ func scanTokensExt(s string) (uint64, uint64) {
 			}
 		case 'f':
 			if equalsLowerASCII(tok, "full") {
-				bits |= ftCompFull | ftCompleteHint
+				bits |= ftCompFull
+				ext |= ftExtFinOrFull
 				if isCompleteDiscContext(s, start, end) {
 					ext |= ftExtCompleteDisc
 				}
 			} else if equalsLowerASCII(tok, "fin") {
-				bits |= ftCompleteHint
+				ext |= ftExtFinOrFull
 			} else if equalsLowerASCII(tok, "fel") {
 				bits |= ftP7Hint
 			}
@@ -1132,8 +1157,18 @@ func scanTokensExt(s string) (uint64, uint64) {
 			case equalsLowerASCII(tok, "svcd"):
 				bits |= ftDVD
 				ext |= ftExtDVDRip
-			case equalsLowerASCII(tok, "season") || isSeasonCodeToken(tok):
+			case equalsLowerASCII(tok, "season"):
 				ext |= ftExtSeasonTag
+			default:
+				if isSeason, hasEp := parseSeasonCodeToken(tok); isSeason {
+					ext |= ftExtSeasonTag
+					if hasEp {
+						ext |= ftExtEpisodeTag
+						if hasEpisodeRangeSuffix(s, end) {
+							ext |= ftExtEpRangeTag
+						}
+					}
+				}
 			}
 		case 't':
 			switch {
