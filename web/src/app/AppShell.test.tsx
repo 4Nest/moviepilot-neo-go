@@ -77,6 +77,54 @@ describe('AppShell 全局外框整改验证', () => {
     useAuthStore.setState({ token: null, user: null })
   })
 
+  it('从宿主加载插件导航，折叠与手机更多入口链接一致', async () => {
+    const get = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'plugin/nav') return [
+        { plugin_id: 'Anime', nav_key: 'main', title: '番剧分季', section: 'organize', icon: 'list-video', order: 82 },
+      ]
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+    const { container } = renderAppShell()
+    await waitFor(() => {
+      expect(container.querySelector('aside a[href="/plugins/Anime"]')).toHaveTextContent('番剧分季')
+    })
+    expect(get).toHaveBeenCalledWith('plugin/nav')
+    fireEvent.click(screen.getByRole('button', { name: '折叠侧边栏' }))
+    expect(container.querySelector('aside a[href="/plugins/Anime"]')).toHaveAttribute('aria-label', '番剧分季')
+    fireEvent.click(screen.getByRole('button', { name: '更多' }))
+    const drawer = await screen.findByRole('dialog', { name: '全部功能' })
+    expect(drawer.querySelector('a[href="/plugins/Anime"]')).toHaveTextContent('番剧分季')
+    expect(drawer).toHaveTextContent('整理 · 插件')
+  })
+
+  it('导航接口返回 null 时保留原有主导航', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'plugin/nav') return null
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+    const { container } = renderAppShell()
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('plugin/nav'))
+    expect(container.querySelector('aside nav a[href="/"]')).toHaveTextContent('仪表板')
+    expect(container.querySelector('aside a[href="/plugins"]')).toHaveTextContent('插件')
+  })
+
+  it('水平导航沿用同一份插件分组', async () => {
+    useUIStore.setState({ navLayout: 'horizontal' })
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'plugin/nav') return [
+        { plugin_id: 'Anime', nav_key: 'main', title: '番剧分季', section: 'organize', icon: 'list-video', order: 82 },
+      ]
+      if (path === 'system/logging/scopes') return { scopes: [] }
+      return []
+    })
+    renderAppShell()
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('plugin/nav'))
+    fireEvent.click(screen.getByRole('button', { name: '整理' }))
+    expect(await screen.findByRole('menuitem', { name: '番剧分季' })).toBeInTheDocument()
+  })
+
   it('桌面顶栏右侧收敛为 5 个入口（工具/日志/隐私/通知/头像），移除外露快捷图标，工具下拉与 ⌘K 直达全部工具', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'system/logging/scopes') {
