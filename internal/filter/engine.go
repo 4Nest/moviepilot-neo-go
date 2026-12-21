@@ -727,7 +727,6 @@ var (
 	reFilterMandarin  = regexp.MustCompile(`[国國][语語]配音|[国國]配|[国國][语語]`)
 	reFilterCantonese = regexp.MustCompile(`粤语配音|粤语|粵語配音|粵語|粤配|粵配`)
 	reFilter60FPS     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])60fps(?:$|[^A-Za-z0-9])|(?:\D|^)60帧`)
-	reFilterUHDToken  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:UHD|UltraHD)(?:$|[^A-Za-z0-9])|\[Ma10p_(?:1080|2160)p\]`)
 	reFilterHQ        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:HQ|EDR)(?:$|[^A-Za-z0-9])|高码|高碼|臻彩|帧享|幀享|超清高码`)
 	reFilterHighAudio = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:DDP\d*\.?\d*|DD\+(?:\s*\d\.\d)?|EAC3|E-AC-3|TrueHD|DTS-?HD|DTS[:\-]?X|DTS|FLAC|LPCM)(?:$|[^A-Za-z0-9])`)
 	reFilterComplete  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Complete|FIN|FULL)(?:$|[^A-Za-z0-9])|全\d+集|全集|合集|完结|完結`)

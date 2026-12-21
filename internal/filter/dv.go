@@ -32,20 +32,12 @@ var (
 
 	// 兼容 HDR/HLG 标记（含空格写法 HDR Vivid 与菁彩HDR）
 	reDVHDRCompat = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(HDR10\+|HDR10P(?:lus)?|HDR10|HDR[\s._\-]*Vivid|HDR\+|HDR|HLG)(?:$|[^A-Za-z0-9])|菁彩HDR`)
-	reDVHybrid    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])HYBRID(?:$|[^A-Za-z0-9])`)
-	reDVRemux     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:BD|UHD)?REMUX(?:$|[^A-Za-z0-9])`)
 
 	// 流媒体源：WEB-DL / WEBRip 及 Scene 规范的 WEB + 编码/音轨/动态范围词（防误伤电影名 Madame Web）
 	reDVWebSource = regexp.MustCompile(
 		`(?i)(?:^|[^A-Za-z0-9])WEB-?(?:DL|RIP)(?:$|[^A-Za-z0-9])|` +
-			`(?:^|[^A-Za-z0-9])WEB[\s._\-]+(?:H\.?265|H265|HEVC|x\.?265|x\.?264|H\.?264|AVC|DDP|DD\+|AAC|AC3|DTS|FLAC|DV|DoVi|HDR)(?:$|[^A-Za-z0-9])`,
+			`(?:^|[^A-Za-z0-9])WEB[\s._\-]+(?:H[._\-]?265|H265|HEVC|x[._\-]?265|x[._\-]?264|H[._\-]?264|AVC|DDP|DD\+|AAC|AC3|DTS|FLAC|DV|DoVi|HDR)(?:$|[^A-Za-z0-9])`,
 	)
-	reDVBDEncode   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?265|x\.?264|BDRip|BRRip|UHDBDRip|UHDBRRip|mUHD|Encode)(?:$|[^A-Za-z0-9])`)
-	reDVBluRay     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])Blu-?Ray(?:$|[^A-Za-z0-9])`)
-	reDVHEVC       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:HEVC|H\.?265)(?:$|[^A-Za-z0-9])`)
-	reDVCompFull   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:COMPLETE|FULL)(?:$|[^A-Za-z0-9])`)
-	reDVBDDisc     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:BD66|BD100|BD50|BD25|BDMV|MiniBD)(?:$|[^A-Za-z0-9])`)
-	reDVBDGuard    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Blu-?Ray|BDMV|BD66|BD100)(?:$|[^A-Za-z0-9])`)
 
 	// 显式 Profile / 层级标记（严格绑定 DV/杜比/Profile/dvhe/BL+ 上下文，防止 P5 / Mel Gibson / 双层巴士误伤）
 	reDVExplicitP8 = regexp.MustCompile(
@@ -80,15 +72,14 @@ func ClassifyDVProfile(title, description string, negated domain.NegatedFeatures
 	if !dvPrefilterHit(title) && !dvPrefilterHit(description) {
 		return DVNone
 	}
-	combined := title
-	if description != "" {
-		if title != "" {
-			combined = title + " " + description
-		} else {
-			combined = description
-		}
+	cleanDesc := sanitizeSubtitleForFeatureScan(description)
+	scanText := joinTitleDesc(title, cleanDesc)
+	titleBits, titleExt := scanTokensExt(title)
+	var descBits, descExt uint64
+	if cleanDesc != "" {
+		descBits, descExt = scanTokensExt(cleanDesc)
 	}
-	return classifyDVProfileWithBits(combined, scanCombinedTokens(combined), negated)
+	return classifyDVProfileWithMeta(scanText, titleBits, titleExt, titleBits|descBits, titleExt|descExt, negated)
 }
 
 func classifyDVProfileCombined(combined string, negated domain.NegatedFeatures) DVProfile {
@@ -96,10 +87,11 @@ func classifyDVProfileCombined(combined string, negated domain.NegatedFeatures) 
 	if negated.NoDV || !dvPrefilterHit(combined) {
 		return DVNone
 	}
-	return classifyDVProfileWithBits(combined, scanCombinedTokens(combined), negated)
+	bits, ext := scanTokensExt(combined)
+	return classifyDVProfileWithMeta(combined, bits, ext, bits, ext, negated)
 }
 
-func classifyDVProfileWithBits(combined string, bits uint64, negated domain.NegatedFeatures) DVProfile {
+func classifyDVProfileWithMeta(combined string, titleBits, titleExt, bits, ext uint64, negated domain.NegatedFeatures) DVProfile {
 	if negated.NoDV || (bits&(ftDV|ftDolbyWord|ftHasDolbyZH)) == 0 {
 		return DVNone
 	}
@@ -154,28 +146,36 @@ func classifyDVProfileWithBits(combined string, bits uint64, negated domain.Nega
 		}
 	}
 	hasHybrid := (bits & ftHybrid) != 0
-	hasRemux := (bits & ftRemux) != 0
+	hasRemux := (titleBits&ftRemux) != 0 || (!negated.NoRemux && (bits&ftRemux) != 0)
 	hasBDEncode := (bits & ftBDEncode) != 0
 	hasBluRay := (bits & ftBluRay) != 0
 	hasHEVC := (bits & ftHEVCOnly) != 0
-	hasCompFull := (bits & ftCompFull) != 0
-	hasBDDisc := (bits & ftBDDisc) != 0
-	hasBDGuard := (bits & ftBDGuard) != 0
+	hasHDTV := (bits & ftHDTV) != 0
+	hasDVD := (bits & ftDVD) != 0
+	hasDiscCompFull := (ext&ftExtCompleteDisc) != 0 || ((bits&ftCompFull) != 0 && (ext&ftExtSeasonTag) == 0)
+	// 与 compiler.go 同源：强原盘介质统一覆盖 BDMV/BD25/BD50/BD66/BD100/MiniBD 与 BluRay+ISO（绝不误判 DVD.ISO）
+	hasBDDisc := isExplicitBDDisc(bits, ext)
+	hasBDGuard := (bits&ftBDGuard) != 0 || hasBDDisc
+	isNon4KHEVC := hasHEVC && (bits&(ft1080P|ft720P|ft480P)) != 0 && (bits&ft4K) == 0
+	hasDiscAudio := (bits&(ftTrueHD|ftAtmos)) != 0 || (ext&ftExtDiscAudio) != 0
+	hasLossyOnlyAudio := !hasDiscAudio &&
+		((ext&ftExtStreamLossyAudio) != 0 || ((ext&ftExtAC3Audio) != 0 && (bits&(ft4K|ftUHD|ftHEVCOnly)) != 0))
 
 	// DVP8 分支：
 	//   - WEB + HDR 且非 REMUX
 	//   - WEB + HYBRID 且非 REMUX
-	//   - 蓝光重编码（x265/x264/BDRip/BRRip/UHDBDRip/UHDBRRip/mUHD/Encode）且非 WEB、非 REMUX
+	//   - 蓝光重编码（x265/x264/BDRip/BRRip/UHDBDRip/UHDBRRip/Hi10P/Ma10p/mUHD/Encode）且非 WEB、非 REMUX、非原盘、非 HDTV、非 DVD
 	isP8 := (hasWeb && hasHDR && !hasRemux) ||
 		(hasWeb && hasHybrid && !hasRemux) ||
-		(hasBDEncode && !hasWeb && !hasRemux)
+		(hasBDEncode && !hasWeb && !hasRemux && !hasBDDisc && !hasHDTV && !hasDVD)
 
 	// DVP7 分支：
 	//   - 非 Hybrid 且非 WEB 的 REMUX
-	//   - 非 Hybrid/非 REMUX/非重编码/非 WEB 的 UHD/BluRay + (HEVC/H265 | COMPLETE/FULL)
-	//   - 非 Hybrid/非 REMUX/非重编码/非 WEB 的 BD66/BD100/BD50/BD25/BDMV/MiniBD 原盘
+	//   - 非 Hybrid/非 REMUX/非 WEB/非 HDTV/非 DVD 的显式蓝光原盘介质（BD66/BD100/BD50/BD25/BDMV/MiniBD/BluRay+ISO）
+	//   - 非 Hybrid/非 REMUX/非重编码/非 WEB/非 HDTV/非 DVD 且非纯流媒体有损音轨的 UHD/BluRay + (4K HEVC/H265 | 原盘 COMPLETE/FULL)
 	isP7 := (hasRemux && !hasHybrid && !hasWeb) ||
-		(!hasHybrid && !hasRemux && !hasBDEncode && !hasWeb && ((hasBluRay && (hasHEVC || hasCompFull)) || hasBDDisc))
+		(!hasHybrid && !hasRemux && !hasWeb && !hasHDTV && !hasDVD &&
+			(hasBDDisc || (!hasBDEncode && !hasLossyOnlyAudio && hasBluRay && ((hasHEVC && !isNon4KHEVC) || hasDiscCompFull))))
 
 	// DVP5 分支：
 	//   - WEB 且无 HDR、非 Hybrid、非 REMUX、非 BD 原盘守卫

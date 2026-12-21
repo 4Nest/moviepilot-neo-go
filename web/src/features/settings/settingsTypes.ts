@@ -496,6 +496,48 @@ export const SOURCE_OPTION_ITEMS: Array<{ value: string; label: string }> = [
   { value: 'CAM', label: 'CAM 枪版' },
 ]
 
+export function normalizeSourceValue(raw: string): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const upper = trimmed.toUpperCase()
+  switch (upper) {
+    case 'REMUX':
+      return 'Remux'
+    case 'BLURAY':
+    case 'BLU-RAY':
+      return 'BluRay'
+    case 'BDRIP':
+    case 'BRRIP':
+      return 'BDRIP'
+    case 'PUREWEBDL':
+    case 'PURE_WEBDL':
+      return 'PUREWEBDL'
+    case 'WEB-DL':
+    case 'WEBDL':
+    case 'WEBRIP':
+    case 'WEB':
+      return 'WEB-DL'
+    case 'BLU':
+    case 'BLURAY_DISC':
+    case '原盘':
+      return 'BLU'
+    case 'HDTV':
+      return 'HDTV'
+    case 'DVDRIP':
+    case 'DVD':
+      return 'DVDRip'
+    case 'CAM':
+      return 'CAM'
+    default:
+      return trimmed
+  }
+}
+
+export function formatSourceLabel(raw: string): string {
+  const norm = normalizeSourceValue(raw)
+  return SOURCE_OPTION_ITEMS.find(i => i.value === norm)?.label || raw
+}
+
 export const DYNAMIC_OPTION_ITEMS: Array<{ value: string; label: string }> = [
   { value: 'DVP8', label: '杜比视界 P8' },
   { value: 'DVP7', label: '杜比视界 P7' },

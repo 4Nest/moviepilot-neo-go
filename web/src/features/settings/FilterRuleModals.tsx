@@ -46,6 +46,7 @@ import {
   SOURCE_OPTION_ITEMS,
   formatDynamicRangeLabel,
   normalizeDynamicRangeValue,
+  normalizeSourceValue,
   type CustomFilterRule,
   type L2QualityTier,
   type L3WeightRule,
@@ -64,25 +65,31 @@ function MultiChipToggle({
   selected,
   onChange,
   tone = 'accent',
+  normalize,
 }: {
   options: ChipItem[]
   selected: string[]
   onChange: (next: string[]) => void
   tone?: 'accent' | 'danger'
+  normalize?: (value: string) => string
 }) {
   const items = normalizeChipItems(options)
+  const canon = (v: string) => (normalize ? normalize(v) : v.trim().toLowerCase())
+  const isMatch = (a: string, b: string) => canon(a) === canon(b)
   const toggle = (val: string) => {
-    if (selected.includes(val)) onChange(selected.filter(x => x !== val))
+    const exists = selected.some(x => isMatch(x, val))
+    if (exists) onChange(selected.filter(x => !isMatch(x, val)))
     else onChange([...selected, val])
   }
   return (
     <div className="flex flex-wrap gap-1.5">
       {items.map(opt => {
-        const active = selected.includes(opt.value)
+        const active = selected.some(x => isMatch(x, opt.value))
         return (
           <button
             key={opt.value}
             type="button"
+            aria-pressed={active}
             onClick={() => toggle(opt.value)}
             className={cn(
               'h-7 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer inline-flex items-center gap-1 border',
@@ -166,8 +173,16 @@ export function FilterRuleGroupModal({
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.l1 = cloned.l1 || {}
+      if (Array.isArray(cloned.l1.blocked_sources)) {
+        cloned.l1.blocked_sources = Array.from(
+          new Set(cloned.l1.blocked_sources.map(normalizeSourceValue).filter(Boolean)),
+        )
+      }
       cloned.l2_tiers = (Array.isArray(cloned.l2_tiers) ? cloned.l2_tiers : []).map(t => ({
         ...t,
+        sources: Array.isArray(t.sources)
+          ? Array.from(new Set(t.sources.map(normalizeSourceValue).filter(Boolean)))
+          : [],
         dynamic_ranges: Array.isArray(t.dynamic_ranges)
           ? Array.from(new Set(t.dynamic_ranges.map(normalizeDynamicRangeValue).filter(Boolean)))
           : [],
@@ -594,6 +609,7 @@ export function FilterRuleGroupModal({
                       options={SOURCE_OPTION_ITEMS}
                       selected={draft.l1.blocked_sources || []}
                       onChange={v => updateL1('blocked_sources', v)}
+                      normalize={normalizeSourceValue}
                       tone="danger"
                     />
                   </div>
@@ -900,6 +916,7 @@ export function FilterRuleGroupModal({
                                     options={SOURCE_OPTION_ITEMS}
                                     selected={tier.sources || []}
                                     onChange={v => updateTier(idx, { sources: v })}
+                                    normalize={normalizeSourceValue}
                                   />
                                 </div>
                                 <div>

@@ -1,5 +1,10 @@
 package filter
 
+import (
+	"regexp"
+	"strings"
+)
+
 // 单遍 ASCII 词元与 UTF-8 标志位图（用于合并扫描 L1/L2/L3 与 DV 判别的全部高频词元，
 // 替代 40+ 次重复 hasBoundedTokenFold / containsFold 与绝大多数常规正则状态机）。
 const (
@@ -69,6 +74,173 @@ const (
 	ftHasNoRepost
 )
 
+// 扩展词元位图（配合主 64 位图单遍同步提取，用于 ISO / 音轨 / 剧集季号 / 原盘完整标识精准判定）。
+const (
+	ftExtISO uint64 = 1 << iota
+	ftExtDiscAudio        // 原盘无损/原生音轨：TrueHD / DTS-HD / DTS:X / LPCM / PCM / Atmos
+	ftExtStreamLossyAudio // 流媒体/重编码典型有损音轨：AAC / DDP / DD+ / EAC3 / E-AC-3 / OPUS
+	ftExtAC3Audio         // AC3 / AC-3 / DD5.1 / DD2.0
+	ftExtVC1MPEG2         // VC-1 / VC1 / MPEG-2 / MPEG2
+	ftExtSeasonTag        // 剧集季号（S01 / S02 / S01E01 / Season）
+	ftExtCompleteDisc     // 明确邻接蓝光的完整原盘词组（COMPLETE.BLURAY / COMPLETE.UHD / FULL.BLURAY 等）
+)
+
+// isExplicitBDDisc 判断位图是否包含明确蓝光原盘介质标识（BDMV/BD25/BD50/BD66/BD100/MiniBD 或 BluRay+ISO）。
+// 严格排除孤立 ISO（如 DVD.ISO 缺少 ftBluRay 时绝不误判为蓝光原盘）。
+func isExplicitBDDisc(bits, ext uint64) bool {
+	return (bits&ftBDDisc) != 0 || ((bits&ftBluRay) != 0 && (ext&ftExtISO) != 0)
+}
+
+func scanCodecPairBits(tok, tok2 string) uint64 {
+	if len(tok) != 1 {
+		return 0
+	}
+	switch toLowerASCIIByte(tok[0]) {
+	case 'h':
+		if equalsLowerASCII(tok2, "265") {
+			return ftH265 | ftHEVCOnly
+		}
+		if equalsLowerASCII(tok2, "264") {
+			return ftH264
+		}
+	case 'x':
+		if equalsLowerASCII(tok2, "265") {
+			return ftH265 | ftBDEncode
+		}
+		if equalsLowerASCII(tok2, "264") {
+			return ftH264 | ftBDEncode
+		}
+	}
+	return 0
+}
+
+func isSeasonCodeToken(tok string) bool {
+	tLen := len(tok)
+	if tLen < 2 || tLen > 8 {
+		return false
+	}
+	if tok[0] != 's' && tok[0] != 'S' {
+		return false
+	}
+	// 匹配 S1 / S01 / S12 / S01E01 / S01E10 等剧集季号词元
+	idx := 1
+	digits := 0
+	for idx < tLen && tok[idx] >= '0' && tok[idx] <= '9' {
+		idx++
+		digits++
+	}
+	if digits < 1 || digits > 2 {
+		return false
+	}
+	if idx == tLen {
+		return true
+	}
+	if tok[idx] != 'e' && tok[idx] != 'E' {
+		return false
+	}
+	idx++
+	eDigits := 0
+	for idx < tLen && tok[idx] >= '0' && tok[idx] <= '9' {
+		idx++
+		eDigits++
+	}
+	return eDigits >= 1 && idx == tLen
+}
+
+func isCompleteDiscNeighborToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	switch toLowerASCIIByte(tok[0]) {
+	case 'b':
+		return equalsLowerASCII(tok, "bluray") || equalsLowerASCII(tok, "blu") ||
+			equalsLowerASCII(tok, "bd") || equalsLowerASCII(tok, "bdmv")
+	case 'i':
+		return equalsLowerASCII(tok, "iso")
+	case 'm':
+		return equalsLowerASCII(tok, "mbluray")
+	case 'r':
+		return equalsLowerASCII(tok, "ray")
+	case 'u':
+		return equalsLowerASCII(tok, "uhd") || equalsLowerASCII(tok, "ultrahd")
+	default:
+		return false
+	}
+}
+
+// isCompleteDiscContext 检查 COMPLETE/FULL 左右紧邻（单分隔符）是否存在 BluRay/UHD/BDMV/ISO 等原盘词，
+// 用于精准区分 COMPLETE.BLURAY / COMPLETE.UHD.BLURAY 与剧集整季 S01.COMPLETE。
+func isCompleteDiscContext(s string, start, end int) bool {
+	// 检查右侧邻词（COMPLETE.BLURAY / COMPLETE.UHD / FULL.BLURAY）
+	if end < len(s) {
+		j := end
+		for j < len(s) && (s[j] == ' ' || s[j] == '.' || s[j] == '_' || s[j] == '-') {
+			j++
+		}
+		if j < len(s) && isASCIIAlphaNumFilter(s[j]) {
+			k := j + 1
+			for k < len(s) && isASCIIAlphaNumFilter(s[k]) {
+				k++
+			}
+			if isCompleteDiscNeighborToken(s[j:k]) {
+				return true
+			}
+		}
+	}
+	// 检查左侧邻词（BLURAY.COMPLETE / Blu-ray.FULL）
+	if start > 0 {
+		j := start - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '.' || s[j] == '_' || s[j] == '-') {
+			j--
+		}
+		if j >= 0 && isASCIIAlphaNumFilter(s[j]) {
+			k := j
+			for k > 0 && isASCIIAlphaNumFilter(s[k-1]) {
+				k--
+			}
+			if isCompleteDiscNeighborToken(s[k : j+1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBDEncodeToken 判断独立词元 encode 是否作为重编码标签出现，
+// 严格排除媒体信息字段标签（如 "Video encode: H264" / "Audio encode:" / "Encode: AVC"）。
+func isBDEncodeToken(s string, start, end int) bool {
+	// 1. 右侧跳过空白后紧跟 ASCII ':' 或中文冒号 '：'（0xEF 0xBC 0x9A）视为键名而非压制标签
+	j := end
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	if j < len(s) {
+		if s[j] == ':' {
+			return false
+		}
+		if s[j] == 0xEF && j+2 < len(s) && s[j+1] == 0xBC && s[j+2] == 0x9A {
+			return false
+		}
+	}
+	// 2. 左侧紧邻 video / audio / sub / subtitle 时属于字段描述（如 "Video encode H264"）
+	p := start - 1
+	for p >= 0 && (s[p] == ' ' || s[p] == '\t' || s[p] == '.' || s[p] == '_' || s[p] == '-' || s[p] == '/') {
+		p--
+	}
+	if p >= 0 && isASCIIAlphaNumFilter(s[p]) {
+		ps := p
+		for ps > 0 && isASCIIAlphaNumFilter(s[ps-1]) {
+			ps--
+		}
+		prev := s[ps : p+1]
+		if equalsLowerASCII(prev, "video") || equalsLowerASCII(prev, "audio") ||
+			equalsLowerASCII(prev, "sub") || equalsLowerASCII(prev, "subtitle") {
+			return false
+		}
+	}
+	return true
+}
+
 func toLowerASCIIByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')
@@ -106,7 +278,14 @@ func isASCIIAlphaFilter(b byte) bool {
 
 // scanCombinedTokens 在单遍线性字节扫描中同步提取全部定界 ASCII 词元与 UTF-8 语言/否定线索，零堆分配。
 func scanCombinedTokens(s string) uint64 {
+	bits, _ := scanTokensExt(s)
+	return bits
+}
+
+// scanTokensExt 在单遍线性字节扫描中同步提取主 64 位特征位图与扩展位图，零堆分配。
+func scanTokensExt(s string) (uint64, uint64) {
 	var bits uint64
+	var ext uint64
 	n := len(s)
 	i := 0
 	for i < n {
@@ -275,11 +454,18 @@ func scanCombinedTokens(s string) uint64 {
 						bits |= ftHDRPlus | ftHDR
 					} else if equalsLowerASCII(tok, "dd") {
 						bits |= ftHighAudioHint
+						ext |= ftExtStreamLossyAudio
 					}
 				} else if equalsLowerASCII(tok, "bl") && hasPrefixLowerASCII(s[afterPlusEnd:], "el") {
 					bits |= ftP7Hint
 				} else if equalsLowerASCII(tok, "dd") {
 					bits |= ftHighAudioHint
+					ext |= ftExtStreamLossyAudio
+				}
+			case ':':
+				if end+1 < n && equalsLowerASCII(tok, "dts") && (s[end+1] == 'x' || s[end+1] == 'X') {
+					bits |= ftDTSPrefix | ftHighAudioHint
+					ext |= ftExtDiscAudio
 				}
 			case '-':
 				if end+1 < n && isASCIIAlphaNumFilter(s[end+1]) {
@@ -288,7 +474,12 @@ func scanCombinedTokens(s string) uint64 {
 						e2++
 					}
 					tok2 := s[end+1 : e2]
+					bits |= scanCodecPairBits(tok, tok2)
 					switch toLowerASCIIByte(tok[0]) {
+					case 'a':
+						if equalsLowerASCII(tok, "ac") && equalsLowerASCII(tok2, "3") {
+							ext |= ftExtAC3Audio
+						}
 					case 'w':
 						if equalsLowerASCII(tok, "web") {
 							if equalsLowerASCII(tok2, "dl") {
@@ -300,18 +491,40 @@ func scanCombinedTokens(s string) uint64 {
 					case 'b':
 						if equalsLowerASCII(tok, "blu") && equalsLowerASCII(tok2, "ray") {
 							bits |= ftBluRay | ftBDGuard | ftHighSrc
+						} else if equalsLowerASCII(tok, "bd") {
+							switch {
+							case equalsLowerASCII(tok2, "rip"):
+								bits |= ftBDRipAll | ftBDEncode | ftHighSrc
+							case equalsLowerASCII(tok2, "25") || equalsLowerASCII(tok2, "50"):
+								bits |= ftBDDisc
+							case equalsLowerASCII(tok2, "66") || equalsLowerASCII(tok2, "100"):
+								bits |= ftBDDisc | ftBDGuard
+							}
+						} else if equalsLowerASCII(tok, "br") && equalsLowerASCII(tok2, "rip") {
+							bits |= ftBDRipAll | ftBDEncode
 						}
 					case 'm':
 						if equalsLowerASCII(tok, "mpeg") && equalsLowerASCII(tok2, "2") {
 							bits |= ftHighSrc
+							ext |= ftExtVC1MPEG2
+						} else if equalsLowerASCII(tok, "mini") && equalsLowerASCII(tok2, "bd") {
+							bits |= ftBDDisc
+						}
+					case 'v':
+						if equalsLowerASCII(tok, "vc") && equalsLowerASCII(tok2, "1") {
+							ext |= ftExtVC1MPEG2
 						}
 					case 'd':
 						if equalsLowerASCII(tok, "dts") {
 							bits |= ftDTSPrefix | ftHighAudioHint
+							if hasPrefixLowerASCII(tok2, "hd") || equalsLowerASCII(tok2, "x") {
+								ext |= ftExtDiscAudio
+							}
 						}
 					case 'e':
 						if equalsLowerASCII(tok, "e") && equalsLowerASCII(tok2, "ac") {
 							bits |= ftHighAudioHint
+							ext |= ftExtStreamLossyAudio
 						}
 					case 'z':
 						if equalsLowerASCII(tok, "zh") && (equalsLowerASCII(tok2, "cn") || equalsLowerASCII(tok2, "tw") || equalsLowerASCII(tok2, "hans") || equalsLowerASCII(tok2, "hant")) {
@@ -326,74 +539,119 @@ func scanCombinedTokens(s string) uint64 {
 						e2++
 					}
 					tok2 := s[end+1 : e2]
-					switch toLowerASCIIByte(tok[0]) {
-					case 'h':
-						if equalsLowerASCII(tok, "h") {
-							if equalsLowerASCII(tok2, "265") {
-								bits |= ftH265 | ftHEVCOnly
-							} else if equalsLowerASCII(tok2, "264") {
-								bits |= ftH264
-							}
-						}
-					case 'x':
-						if equalsLowerASCII(tok, "x") {
-							if equalsLowerASCII(tok2, "265") {
-								bits |= ftH265 | ftBDEncode
-							} else if equalsLowerASCII(tok2, "264") {
-								bits |= ftH264 | ftBDEncode
-							}
-						}
-					case 'd':
-						if equalsLowerASCII(tok, "dvhe") || equalsLowerASCII(tok, "dvh1") {
-							if equalsLowerASCII(tok2, "08") {
-								bits |= ftP8Hint
-							} else if equalsLowerASCII(tok2, "07") {
-								bits |= ftP7Hint
-							} else if equalsLowerASCII(tok2, "05") {
-								bits |= ftP5Hint
-							}
+					bits |= scanCodecPairBits(tok, tok2)
+					if toLowerASCIIByte(tok[0]) == 'd' && (equalsLowerASCII(tok, "dvhe") || equalsLowerASCII(tok, "dvh1")) {
+						if equalsLowerASCII(tok2, "08") {
+							bits |= ftP8Hint
+						} else if equalsLowerASCII(tok2, "07") {
+							bits |= ftP7Hint
+						} else if equalsLowerASCII(tok2, "05") {
+							bits |= ftP5Hint
 						}
 					}
 				}
 			case '_':
 				if equalsLowerASCII(tok, "ma10p") {
-					bits |= ftMa10pHint
-				} else if equalsLowerASCII(tok, "zh") && end+1 < n && isASCIIAlphaNumFilter(s[end+1]) {
+					bits |= ftMa10pHint | ftBDEncode
+				} else if end+1 < n && isASCIIAlphaNumFilter(s[end+1]) {
 					e2 := end + 2
 					for e2 < n && isASCIIAlphaNumFilter(s[e2]) {
 						e2++
 					}
 					tok2 := s[end+1 : e2]
-					if equalsLowerASCII(tok2, "cn") || equalsLowerASCII(tok2, "tw") || equalsLowerASCII(tok2, "hans") || equalsLowerASCII(tok2, "hant") {
-						bits |= ftCNSubASCII
+					bits |= scanCodecPairBits(tok, tok2)
+					switch toLowerASCIIByte(tok[0]) {
+					case 'z':
+						if equalsLowerASCII(tok, "zh") && (equalsLowerASCII(tok2, "cn") || equalsLowerASCII(tok2, "tw") || equalsLowerASCII(tok2, "hans") || equalsLowerASCII(tok2, "hant")) {
+							bits |= ftCNSubASCII
+						}
+					case 'b':
+						if equalsLowerASCII(tok, "blu") && equalsLowerASCII(tok2, "ray") {
+							bits |= ftBluRay | ftBDGuard | ftHighSrc
+						} else if equalsLowerASCII(tok, "bd") {
+							switch {
+							case equalsLowerASCII(tok2, "rip"):
+								bits |= ftBDRipAll | ftBDEncode | ftHighSrc
+							case equalsLowerASCII(tok2, "25") || equalsLowerASCII(tok2, "50"):
+								bits |= ftBDDisc
+							case equalsLowerASCII(tok2, "66") || equalsLowerASCII(tok2, "100"):
+								bits |= ftBDDisc | ftBDGuard
+							}
+						} else if equalsLowerASCII(tok, "br") && equalsLowerASCII(tok2, "rip") {
+							bits |= ftBDRipAll | ftBDEncode
+						}
+					case 'm':
+						if equalsLowerASCII(tok, "mini") && equalsLowerASCII(tok2, "bd") {
+							bits |= ftBDDisc
+						}
+					case 'w':
+						if equalsLowerASCII(tok, "web") {
+							if equalsLowerASCII(tok2, "dl") {
+								bits |= ftPureWebDL | ftHighSrc
+							} else if equalsLowerASCII(tok2, "rip") {
+								bits |= ftWebRip
+							}
+						}
 					}
 				}
 			}
 		}
 
-		// 检查前置缀字符非字母边界匹配类词（TrueHD7.1 / DDPA5.1 / FLACx2 / DTSX7.1 / DDP5.1 / DVHDR）
-		if tLen >= 4 {
+		// 检查前置缀字符非字母边界匹配类词（TrueHD7.1 / DDPA5.1 / FLACx2 / DTSX7.1 / DDP5.1 / AAC2.0 / AC35.1 / LPCM2.0 / DVHDR）
+		if tLen >= 3 {
 			switch toLowerASCIIByte(tok[0]) {
+			case 'a':
+				if hasPrefixLowerASCII(tok, "aac") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
+					ext |= ftExtStreamLossyAudio
+				} else if hasPrefixLowerASCII(tok, "ac3") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
+					ext |= ftExtAC3Audio
+				}
 			case 't':
-				if hasPrefixLowerASCII(tok, "truehd") && (tLen == 6 || !isASCIIAlphaFilter(tok[6])) {
+				if tLen >= 6 && hasPrefixLowerASCII(tok, "truehd") && (tLen == 6 || !isASCIIAlphaFilter(tok[6])) {
 					bits |= ftTrueHD | ftHighAudioHint
+					ext |= ftExtDiscAudio
 				}
 			case 'd':
-				if hasPrefixLowerASCII(tok, "ddpa") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
+				if tLen >= 4 && hasPrefixLowerASCII(tok, "ddpa") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
 					bits |= ftDDPA
+					ext |= ftExtStreamLossyAudio
 				} else if hasPrefixLowerASCII(tok, "ddp") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
 					bits |= ftHighAudioHint
+					ext |= ftExtStreamLossyAudio
+				} else if hasPrefixLowerASCII(tok, "dd") && tok[2] >= '1' && tok[2] <= '7' {
+					ext |= ftExtAC3Audio
 				} else if hasPrefixLowerASCII(tok, "dts") {
 					bits |= ftDTSPrefix | ftHighAudioHint
+					if (tLen >= 5 && hasPrefixLowerASCII(tok, "dtshd")) || (tLen >= 4 && hasPrefixLowerASCII(tok, "dtsx")) {
+						ext |= ftExtDiscAudio
+					}
 				} else if tLen >= 5 && hasPrefixLowerASCII(tok, "dvhdr") {
 					bits |= ftDV
 				}
+			case 'e':
+				if tLen >= 4 && hasPrefixLowerASCII(tok, "eac3") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
+					bits |= ftHighAudioHint
+					ext |= ftExtStreamLossyAudio
+				}
 			case 'f':
-				if hasPrefixLowerASCII(tok, "flac") {
+				if tLen >= 4 && hasPrefixLowerASCII(tok, "flac") {
 					if tLen == 4 || !isASCIIAlphaFilter(tok[4]) ||
 						(tLen == 6 && toLowerASCIIByte(tok[4]) == 'x' && tok[5] >= '1' && tok[5] <= '9') {
 						bits |= ftFLAC | ftHighAudioHint
 					}
+				}
+			case 'l':
+				if tLen >= 4 && hasPrefixLowerASCII(tok, "lpcm") && (tLen == 4 || !isASCIIAlphaFilter(tok[4])) {
+					bits |= ftHighAudioHint
+					ext |= ftExtDiscAudio
+				}
+			case 'o':
+				if tLen >= 4 && hasPrefixLowerASCII(tok, "opus") && (tLen == 4 || (tok[4] >= '0' && tok[4] <= '9')) {
+					ext |= ftExtStreamLossyAudio
+				}
+			case 'p':
+				if hasPrefixLowerASCII(tok, "pcm") && (tLen == 3 || (tok[3] >= '0' && tok[3] <= '9')) {
+					ext |= ftExtDiscAudio
 				}
 			}
 		}
@@ -440,6 +698,7 @@ func scanCombinedTokens(s string) uint64 {
 		case 'a':
 			if equalsLowerASCII(tok, "atmos") {
 				bits |= ftAtmos
+				ext |= ftExtDiscAudio
 			} else if equalsLowerASCII(tok, "avc") {
 				bits |= ftH264
 			} else if equalsLowerASCII(tok, "av1") {
@@ -457,7 +716,7 @@ func scanCombinedTokens(s string) uint64 {
 				bits |= ftBDRipAll | ftBDEncode
 			case equalsLowerASCII(tok, "bdmv") || equalsLowerASCII(tok, "bd66") || equalsLowerASCII(tok, "bd100"):
 				bits |= ftBDDisc | ftBDGuard
-			case equalsLowerASCII(tok, "bd50") || equalsLowerASCII(tok, "bd25") || equalsLowerASCII(tok, "minibd"):
+			case equalsLowerASCII(tok, "bd50") || equalsLowerASCII(tok, "bd25"):
 				bits |= ftBDDisc
 			case equalsLowerASCII(tok, "big5"):
 				bits |= ftCNSubASCII
@@ -468,6 +727,9 @@ func scanCombinedTokens(s string) uint64 {
 				bits |= ftCNSubASCII
 			case equalsLowerASCII(tok, "complete"):
 				bits |= ftCompFull | ftCompleteHint
+				if isCompleteDiscContext(s, start, end) {
+					ext |= ftExtCompleteDisc
+				}
 			case equalsLowerASCII(tok, "cam"):
 				bits |= ftCAMStrict
 			}
@@ -487,14 +749,18 @@ func scanCombinedTokens(s string) uint64 {
 		case 'e':
 			if equalsLowerASCII(tok, "edr") {
 				bits |= ftEDR
-			} else if equalsLowerASCII(tok, "encode") {
+			} else if equalsLowerASCII(tok, "encode") && isBDEncodeToken(s, start, end) {
 				bits |= ftBDEncode
 			} else if equalsLowerASCII(tok, "eac3") {
 				bits |= ftHighAudioHint
+				ext |= ftExtStreamLossyAudio
 			}
 		case 'f':
 			if equalsLowerASCII(tok, "full") {
 				bits |= ftCompFull | ftCompleteHint
+				if isCompleteDiscContext(s, start, end) {
+					ext |= ftExtCompleteDisc
+				}
 			} else if equalsLowerASCII(tok, "fin") {
 				bits |= ftCompleteHint
 			} else if equalsLowerASCII(tok, "fel") {
@@ -522,6 +788,8 @@ func scanCombinedTokens(s string) uint64 {
 				bits |= ftH265 | ftHEVCOnly
 			case equalsLowerASCII(tok, "h264"):
 				bits |= ftH264
+			case equalsLowerASCII(tok, "hi10p") || equalsLowerASCII(tok, "hi10"):
+				bits |= ftBDEncode
 			case equalsLowerASCII(tok, "hdtv"):
 				bits |= ftHDTV | ftHighSrc
 			case equalsLowerASCII(tok, "hdtvraw"):
@@ -531,6 +799,10 @@ func scanCombinedTokens(s string) uint64 {
 			case equalsLowerASCII(tok, "hq"):
 				bits |= ftHQ
 			}
+		case 'i':
+			if equalsLowerASCII(tok, "iso") {
+				ext |= ftExtISO
+			}
 		case 'j':
 			if equalsLowerASCII(tok, "jpsc") || equalsLowerASCII(tok, "jptc") {
 				bits |= ftCNSubASCII
@@ -538,16 +810,20 @@ func scanCombinedTokens(s string) uint64 {
 		case 'l':
 			if equalsLowerASCII(tok, "lpcm") {
 				bits |= ftHighAudioHint
+				ext |= ftExtDiscAudio
 			}
 		case 'm':
 			if equalsLowerASCII(tok, "muhd") {
 				bits |= ftBDEncode
+			} else if equalsLowerASCII(tok, "ma10p") {
+				bits |= ftBDEncode | ftMa10pHint
 			} else if equalsLowerASCII(tok, "mel") {
 				bits |= ftP7Hint
 			} else if equalsLowerASCII(tok, "minibd") {
 				bits |= ftBDDisc
 			} else if equalsLowerASCII(tok, "mpeg2") {
 				bits |= ftHighSrc
+				ext |= ftExtVC1MPEG2
 			}
 		case 'p':
 			if equalsLowerASCII(tok, "p8") {
@@ -566,6 +842,8 @@ func scanCombinedTokens(s string) uint64 {
 				bits |= ftSDR
 			} else if equalsLowerASCII(tok, "scr") {
 				bits |= ftCAMStrict
+			} else if equalsLowerASCII(tok, "season") || isSeasonCodeToken(tok) {
+				ext |= ftExtSeasonTag
 			}
 		case 't':
 			if equalsLowerASCII(tok, "ts") {
@@ -587,6 +865,8 @@ func scanCombinedTokens(s string) uint64 {
 		case 'v':
 			if equalsLowerASCII(tok, "vivid") {
 				bits |= ftVivid
+			} else if equalsLowerASCII(tok, "vc1") {
+				ext |= ftExtVC1MPEG2
 			}
 		case 'w':
 			switch {
@@ -616,7 +896,7 @@ func scanCombinedTokens(s string) uint64 {
 			}
 		}
 	}
-	return bits
+	return bits, ext
 }
 
 func isGBSeparator(b byte) bool {
@@ -818,4 +1098,137 @@ func isSubtitleGBToken(s string, start, end int) bool {
 		return true
 	}
 	return false
+}
+
+// 副标题否定与对比技术词短语剥离（零回溯原子正则，仅在 fast-path 命中否定/对比字时触发，
+// 防止副标题中的 "非x265" / "非REMUX" / "不含BDRip" / "对比WEB-DL" 污染编码与片源位图）。
+const (
+	subTechWordToken = `(?:` +
+		`UHD[\s._\-]*Blu-?Ray|Blu-?Ray|` +
+		`UHDBD-?Rip|UHDBR-?Rip|BD-?Rip|BR-?Rip|` +
+		`BD-?REMUX|UHD-?REMUX|REMUX|` +
+		`WEB-?DL|WEB-?Rip|HDTV|DVDRip|DVD|` +
+		`BDMV|Mini-?BD|BD-?(?:25|50|66|100)|ISO|` +
+		`x[._\-]?265|x[._\-]?264|h[._\-]?265|h[._\-]?264|` +
+		`HEVC|AVC|AV1|Hi10P?|Ma10p(?:_\d+p)?|mUHD|Encode|` +
+		`HDR10P(?:lus)?|HDR[\s._\-]*Vivid|HDR10|HDR|HLG|SDR|` +
+		`Dolby[\s._\-]*Vision|DoVi|DV` +
+		`)\b`
+	subTechNonWordToken = `HDR10\+|HDR\+|杜比[视視]界|蓝光原盘|藍光原盤|原盘|原盤`
+	subTechTokenAlt     = `(?:` + subTechNonWordToken + `|` + subTechWordToken + `)`
+)
+
+var reSubNegOrCompareTech = regexp.MustCompile(
+	`(?i)(?:` +
+		`并非|並非|不是|不包含|不包括|不含|没有|沒有|未带|未帶|未含|无需|無需|无|無|非|` +
+		`对比|對比|对照|對照|相比|比起|优于|優於|胜过|勝過|吊打|秒杀|秒殺|区别于|區別於|远胜|遠勝|强于|強於|` +
+		`\bno\b|\bnot\b|\bnon(?:\b|[- ])|\bvs\.?\b` +
+		`)[\s:：/._\-]{0,3}` + subTechTokenAlt +
+		`(?:[\s/、,，&与和]{1,3}` + subTechTokenAlt + `)*`,
+)
+
+func joinTitleDesc(title, desc string) string {
+	if desc == "" {
+		return strings.TrimSpace(title)
+	}
+	if title == "" {
+		return strings.TrimSpace(desc)
+	}
+	return strings.TrimSpace(title + " " + desc)
+}
+
+// hasSubtitleNoiseTrigger 零分配线性快筛副标题是否可能包含否定或对比前缀，
+// 95%+ 常规中文副标题（如 "中英字幕" / "简繁特效字幕" / "杜比视界"）直接短路跳过正则。
+func hasSubtitleNoiseTrigger(s string) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		b := s[i]
+		if b >= 0x80 {
+			if b >= 0xE0 && b <= 0xEF && i+2 < n {
+				b1, b2 := s[i+1], s[i+2]
+				switch b {
+				case 0xE4:
+					// 不(E4B88D) / 並(E4B8A6) / 优(E4BC98)
+					if (b1 == 0xB8 && (b2 == 0x8D || b2 == 0xA6)) || (b1 == 0xBC && b2 == 0x98) {
+						return true
+					}
+				case 0xE5:
+					// 優(E584AA) / 胜繁勝(E58B9D) / 区(E58CBA) / 區(E58D80) / 吊(E5908A) / 对(E5AFB9) / 對(E5B08D) / 并(E5B9B6) / 强(E5BCBA) / 強(E5BCB7)
+					if (b1 == 0x84 && b2 == 0xAA) || (b1 == 0x8B && b2 == 0x9D) ||
+						(b1 == 0x8C && b2 == 0xBA) || (b1 == 0x8D && b2 == 0x80) ||
+						(b1 == 0x90 && b2 == 0x8A) || (b1 == 0xAF && b2 == 0xB9) ||
+						(b1 == 0xB0 && b2 == 0x8D) || (b1 == 0xB9 && b2 == 0xB6) ||
+						(b1 == 0xBC && (b2 == 0xBA || b2 == 0xB7)) {
+						return true
+					}
+				case 0xE6:
+					// 无(E697A0) / 未(E69CAA) / 比(E6AF94，跳过 "杜比" E69D9C+E6AF94) / 没(E6B2A1) / 沒(E6B292)
+					if (b1 == 0x97 && b2 == 0xA0) || (b1 == 0x9C && b2 == 0xAA) ||
+						(b1 == 0xB2 && (b2 == 0xA1 || b2 == 0x92)) {
+						return true
+					}
+					if b1 == 0xAF && b2 == 0x94 {
+						if !(i >= 3 && s[i-3] == 0xE6 && s[i-2] == 0x9D && s[i-1] == 0x9C) {
+							return true
+						}
+					}
+				case 0xE7:
+					// 無(E784A1) / 相(E79BB8) / 秒(E7A792)
+					if (b1 == 0x84 && b2 == 0xA1) || (b1 == 0x9B && b2 == 0xB8) || (b1 == 0xA7 && b2 == 0x92) {
+						return true
+					}
+				case 0xE8:
+					// 胜(E8839C) / 远(E8BF9C)
+					if (b1 == 0x83 && b2 == 0x9C) || (b1 == 0xBF && b2 == 0x9C) {
+						return true
+					}
+				case 0xE9:
+					// 遠(E981A0) / 非(E99D9E)
+					if (b1 == 0x81 && b2 == 0xA0) || (b1 == 0x9D && b2 == 0x9E) {
+						return true
+					}
+				}
+				i += 3
+				continue
+			}
+			if b >= 0xC2 && b <= 0xDF && i+1 < n {
+				i += 2
+			} else if b >= 0xF0 && b <= 0xF4 && i+3 < n {
+				i += 4
+			} else {
+				i++
+			}
+			continue
+		}
+		if isASCIIAlphaNumFilter(b) {
+			start := i
+			i++
+			for i < n && isASCIIAlphaNumFilter(s[i]) {
+				i++
+			}
+			tok := s[start:i]
+			switch len(tok) {
+			case 2:
+				if equalsLowerASCII(tok, "no") || equalsLowerASCII(tok, "vs") {
+					return true
+				}
+			case 3:
+				if equalsLowerASCII(tok, "not") || equalsLowerASCII(tok, "non") {
+					return true
+				}
+			}
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+// sanitizeSubtitleForFeatureScan 剥离副标题中明确的否定与对比技术词片段（如 "非x265" / "非REMUX" / "对比WEB-DL"），
+// 保留全部中文正向特征（如 "中英字幕" / "简繁特效" / "国粤双语" / "杜比视界"）。
+func sanitizeSubtitleForFeatureScan(desc string) string {
+	if desc == "" || !hasSubtitleNoiseTrigger(desc) {
+		return desc
+	}
+	return reSubNegOrCompareTech.ReplaceAllString(desc, " ")
 }
