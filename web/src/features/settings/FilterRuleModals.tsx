@@ -45,7 +45,9 @@ import {
   RESOLUTION_OPTIONS,
   SOURCE_OPTION_ITEMS,
   formatDynamicRangeLabel,
+  normalizeCodecValue,
   normalizeDynamicRangeValue,
+  normalizeResolutionValue,
   normalizeSourceValue,
   type CustomFilterRule,
   type L2QualityTier,
@@ -173,6 +175,11 @@ export function FilterRuleGroupModal({
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.l1 = cloned.l1 || {}
+      if (Array.isArray(cloned.l1.blocked_resolutions)) {
+        cloned.l1.blocked_resolutions = Array.from(
+          new Set(cloned.l1.blocked_resolutions.map(normalizeResolutionValue).filter(Boolean)),
+        )
+      }
       if (Array.isArray(cloned.l1.blocked_sources)) {
         cloned.l1.blocked_sources = Array.from(
           new Set(cloned.l1.blocked_sources.map(normalizeSourceValue).filter(Boolean)),
@@ -180,8 +187,14 @@ export function FilterRuleGroupModal({
       }
       cloned.l2_tiers = (Array.isArray(cloned.l2_tiers) ? cloned.l2_tiers : []).map(t => ({
         ...t,
+        resolutions: Array.isArray(t.resolutions)
+          ? Array.from(new Set(t.resolutions.map(normalizeResolutionValue).filter(Boolean)))
+          : [],
         sources: Array.isArray(t.sources)
           ? Array.from(new Set(t.sources.map(normalizeSourceValue).filter(Boolean)))
+          : [],
+        video_codecs: Array.isArray(t.video_codecs)
+          ? Array.from(new Set(t.video_codecs.map(normalizeCodecValue).filter(Boolean)))
           : [],
         dynamic_ranges: Array.isArray(t.dynamic_ranges)
           ? Array.from(new Set(t.dynamic_ranges.map(normalizeDynamicRangeValue).filter(Boolean)))
@@ -600,6 +613,7 @@ export function FilterRuleGroupModal({
                       options={RESOLUTION_OPTIONS}
                       selected={draft.l1.blocked_resolutions || []}
                       onChange={v => updateL1('blocked_resolutions', v)}
+                      normalize={normalizeResolutionValue}
                       tone="danger"
                     />
                   </div>
@@ -908,6 +922,7 @@ export function FilterRuleGroupModal({
                                     options={RESOLUTION_OPTIONS}
                                     selected={tier.resolutions || []}
                                     onChange={v => updateTier(idx, { resolutions: v })}
+                                    normalize={normalizeResolutionValue}
                                   />
                                 </div>
                                 <div>
@@ -925,6 +940,7 @@ export function FilterRuleGroupModal({
                                     options={CODEC_OPTIONS}
                                     selected={tier.video_codecs || []}
                                     onChange={v => updateTier(idx, { video_codecs: v })}
+                                    normalize={normalizeCodecValue}
                                   />
                                 </div>
                                 <div>

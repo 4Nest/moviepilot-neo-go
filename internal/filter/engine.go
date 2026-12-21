@@ -274,6 +274,22 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 	if p.L1.MinSizeGBPerEpisode > 0 && p.L1.MaxSizeGBPerEpisode > 0 && p.L1.MinSizeGBPerEpisode > p.L1.MaxSizeGBPerEpisode {
 		return fmt.Errorf("过滤规则组 %q 的 L1 最小体积不能大于最大体积", name)
 	}
+	for idx, r := range p.L1.BlockedResolutions {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if classifyResToken(r).kind == resCustom {
+			return fmt.Errorf("过滤规则组 %q L1 blocked_resolutions[%d] %q 不在支持的分辨率枚举中", name, idx, r)
+		}
+	}
+	for idx, s := range p.L1.BlockedSources {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		if classifySourceToken(s).kind == srcCustom {
+			return fmt.Errorf("过滤规则组 %q L1 blocked_sources[%d] %q 不在支持的片源枚举中", name, idx, s)
+		}
+	}
 	for idx, pat := range p.L1.IncludePatterns {
 		trimmed := strings.TrimSpace(pat)
 		if trimmed == "" {
@@ -293,6 +309,38 @@ func ValidateStructuredFilterProfile(p domain.StructuredFilterProfile) error {
 		}
 	}
 	for idx, tier := range p.L2Tiers {
+		for rIdx, r := range tier.Resolutions {
+			if strings.TrimSpace(r) == "" {
+				continue
+			}
+			if classifyResToken(r).kind == resCustom {
+				return fmt.Errorf("过滤规则组 %q L2 档位[%d] resolutions[%d] %q 不在支持的分辨率枚举中", name, idx, rIdx, r)
+			}
+		}
+		for sIdx, s := range tier.Sources {
+			if strings.TrimSpace(s) == "" {
+				continue
+			}
+			if classifySourceToken(s).kind == srcCustom {
+				return fmt.Errorf("过滤规则组 %q L2 档位[%d] sources[%d] %q 不在支持的片源枚举中", name, idx, sIdx, s)
+			}
+		}
+		for cIdx, c := range tier.VideoCodecs {
+			if strings.TrimSpace(c) == "" {
+				continue
+			}
+			if classifyCodecToken(c).kind == codecCustom {
+				return fmt.Errorf("过滤规则组 %q L2 档位[%d] video_codecs[%d] %q 不在支持的编码枚举中", name, idx, cIdx, c)
+			}
+		}
+		for dIdx, d := range tier.Dynamic {
+			if strings.TrimSpace(d) == "" {
+				continue
+			}
+			if classifyDynamicToken(d) == dynUnknown {
+				return fmt.Errorf("过滤规则组 %q L2 档位[%d] dynamic_ranges[%d] %q 不在支持的动态范围枚举中", name, idx, dIdx, d)
+			}
+		}
 		if trimmed := strings.TrimSpace(tier.MatchRegex); trimmed != "" {
 			if _, err := CompileSafeRegex(trimmed); err != nil {
 				return fmt.Errorf("过滤规则组 %q L2 档位[%d] match_regex %q 无效: %w", name, idx, tier.MatchRegex, err)
@@ -728,8 +776,9 @@ var (
 	reFilterCantonese = regexp.MustCompile(`粤语配音|粤语|粵語配音|粵語|粤配|粵配`)
 	reFilter60FPS     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])60fps(?:$|[^A-Za-z0-9])|(?:\D|^)60帧`)
 	reFilterHQ        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:HQ|EDR)(?:$|[^A-Za-z0-9])|高码|高碼|臻彩|帧享|幀享|超清高码`)
-	reFilterHighAudio = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:DDP\d*\.?\d*|DD\+(?:\s*\d\.\d)?|EAC3|E-AC-3|TrueHD|DTS-?HD|DTS[:\-]?X|DTS|FLAC|LPCM)(?:$|[^A-Za-z0-9])`)
-	reFilterComplete  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Complete|FIN|FULL)(?:$|[^A-Za-z0-9])|全\d+集|全集|合集|完结|完結`)
+	reFilterHighAudio       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:DDPA(?:\d*\.?\d*)?|DDP\d*\.?\d*|DD\+(?:\s*\d\.\d)?|EAC3|E-AC-3|TrueHD|DTS-?HD|DTS[:\-]?X|DTS|FLAC|LPCM)(?:$|[^A-Za-z0-9])`)
+	reFilterCompleteStrong  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])Complete(?:$|[^A-Za-z0-9])|全\d+集|全集|合集|完结|完結`)
+	reFilterCompleteFinFull = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:FIN|FULL)(?:$|[^A-Za-z0-9])`)
 	reFilterBareTS    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(TS)(?:$|[^A-Za-z0-9])`)
 	reFilterDIY       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(DIY)(?:$|[^A-Za-z0-9])`)
 	reFilterNonSubFX     = regexp.MustCompile(`(?:视觉|視覺|电脑|電腦|特技|顶级|頂級|影视|影視|动作|動作|光影|数字|數字|后期|後期)特效|特效(?:大片|镜头|鏡頭|制作|製作|团队|團隊|场景|場景|画面|畫面|师|師|奖|獎|爆棚|炸裂|拉满|震撼)`)
@@ -747,11 +796,45 @@ func hasOfficialLabel(labels []string) bool {
 
 func hasNoRepostMarker(labels []string, combined string) bool {
 	for _, l := range labels {
-		if strings.Contains(l, "禁转") || strings.Contains(l, "禁轉") || strings.Contains(l, "限转") {
+		if hasPositiveNoRepostInText(l) {
 			return true
 		}
 	}
-	return strings.Contains(combined, "禁转") || strings.Contains(combined, "禁轉")
+	return hasPositiveNoRepostInText(combined)
+}
+
+var noRepostTokens = []string{"禁转", "禁轉", "限转", "限轉"}
+var noRepostNegPrefixes = []string{"并非", "並非", "不是", "没有", "沒有", "非", "不", "无", "無", "未"}
+
+func hasPositiveNoRepostInText(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, tok := range noRepostTokens {
+		off := 0
+		for {
+			idx := strings.Index(s[off:], tok)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			if !isPrecededByNoRepostNegation(s[:pos]) {
+				return true
+			}
+			off = pos + len(tok)
+		}
+	}
+	return false
+}
+
+func isPrecededByNoRepostNegation(prefix string) bool {
+	trimmed := strings.TrimRight(prefix, " \t/.-_:：")
+	for _, neg := range noRepostNegPrefixes {
+		if strings.HasSuffix(trimmed, neg) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasTag(tags []string, target string) bool {

@@ -3138,6 +3138,7 @@ func (c *SubscribeChain) evaluateExistingMediaBaselineDetailForVersion(
 		Description:          buildSyntheticMediaInfoDescription(realParsed),
 		Size:                 mi.FileSize,
 		Seeders:              9999,
+		Freeleech:            "免费",
 		DownloadVolumeFactor: 0,
 		HitAndRun:            false,
 	}
