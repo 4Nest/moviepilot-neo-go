@@ -112,6 +112,7 @@ import { ShortcutToolsMenu } from './ShortcutToolsMenu'
 import type { ActiveShortcutModal } from './ShortcutModals'
 import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
 import { consumeLoginEntrance } from '@/features/auth/loginTransition'
+import { mergePluginNavigation, type NavGroup, type NavItem, type PluginNavEntry } from './pluginNavigation'
 
 const LazyLogModal = lazy(() =>
   import('@/features/logs/LogModal').then(m => ({ default: m.LogModal })),
@@ -125,16 +126,6 @@ const LazyThemeCustomizer = lazy(() =>
 const LazyShortcutModalsHost = lazy(() =>
   import('./ShortcutModals').then(m => ({ default: m.ShortcutModalsHost })),
 )
-
-interface NavItem {
-  to: string
-  label: string
-  icon: React.ComponentType<{ className?: string }>
-  exact?: boolean
-  matchPrefixes?: string[]
-  /** 仅超级管理员可见与可访问的页面 */
-  adminOnly?: boolean
-}
 
 const ADMIN_ONLY_ROUTE_PREFIXES = [
   '/resource',
@@ -154,12 +145,6 @@ const ADMIN_ONLY_ROUTE_PREFIXES = [
 function isAdminOnlyPathname(pathname: string): boolean {
   if (pathname === '/') return true
   return ADMIN_ONLY_ROUTE_PREFIXES.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
-}
-
-interface NavGroup {
-  id: string
-  label?: string
-  items: NavItem[]
 }
 
 // 5 个分组严格按旧版 MoviePilot-Neo 顺序排列
@@ -2455,7 +2440,7 @@ function HorizontalNavBar({
                   const active = isNavItemActive(item, location.pathname)
                   return (
                     <NavLink
-                      key={item.to}
+                      key={item.key ?? item.to}
                       to={item.to}
                       end={item.exact}
                       className={cn(
@@ -2528,7 +2513,7 @@ function HorizontalNavBar({
                       const active = isNavItemActive(item, location.pathname)
                       return (
                         <button
-                          key={item.to}
+                          key={item.key ?? item.to}
                           type="button"
                           role="menuitem"
                           onClick={() => {
@@ -2627,7 +2612,16 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   })
   const cloudSuiteEnabled = cloudSuiteQ.data !== false
 
-  const visibleNavGroups = useMemo(
+  const canShowPlugins = isAuthenticated && isSuperuser
+  const pluginNavQ = useQuery({
+    queryKey: ['plugin', 'nav', userKey, isSuperuser],
+    queryFn: () => api.get<PluginNavEntry[] | null>('plugin/nav'),
+    enabled: canShowPlugins,
+    refetchInterval: 30_000,
+  })
+  const pluginEntries = canShowPlugins ? pluginNavQ.data : null
+  const mobilePluginGroups = useMemo(() => mergePluginNavigation([], pluginEntries), [pluginEntries])
+  const visibleBaseGroups = useMemo(
     () =>
       NAV_GROUPS.map(g => ({
         ...g,
@@ -2638,6 +2632,10 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
         }),
       })).filter(g => g.items.length > 0),
     [cloudSuiteEnabled, isSuperuser],
+  )
+  const visibleNavGroups = useMemo(
+    () => mergePluginNavigation(visibleBaseGroups, pluginEntries),
+    [visibleBaseGroups, pluginEntries],
   )
   const visibleMobileTaskItems = useMemo(
     () =>
@@ -3084,7 +3082,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                 </Link>
               )
               return (
-                <IconTooltip key={item.to} label={item.label} side="right" enabled={collapsed}>
+                <IconTooltip key={item.key ?? item.to} label={item.label} side="right" enabled={collapsed}>
                   {linkNode}
                 </IconTooltip>
               )
@@ -3819,6 +3817,31 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
             </div>
           </div>
           )}
+
+          {mobilePluginGroups.map(group => (
+            <div key={group.id}>
+              <div className="mp-text-ui font-medium text-[var(--fg-muted)] mb-2">{group.label} · 插件</div>
+              <div className="grid grid-cols-2 gap-2">
+                {group.items.map(item => {
+                  const Icon = item.icon
+                  return (
+                    <Link
+                      key={item.key}
+                      to={item.to}
+                      onClick={() => setMobileMoreOpen(false)}
+                      className={cn(
+                        'mp-tile min-h-[44px] px-3 py-2.5 flex items-center gap-2 text-sm text-[var(--fg-primary)]',
+                        isNavItemActive(item, location.pathname) && 'is-selected',
+                      )}
+                    >
+                      <Icon className="h-4 w-4 shrink-0 text-[var(--fg-secondary)]" />
+                      <span className="truncate">{item.label}</span>
+                    </Link>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
 
           {/* 4. 快捷工具（管理员专属） */}
           {isSuperuser && (
