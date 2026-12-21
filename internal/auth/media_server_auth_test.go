@@ -120,6 +120,9 @@ func TestMediaServerAuxiliaryAuth_AndSecurityGuards(t *testing.T) {
 	if err != nil || uExisting == nil || uExisting.ID != existingCreated.ID {
 		t.Fatalf("已有本地普通用户应通过 Emby 辅助认证并复用 ID=%d，实际 user=%+v err=%v", existingCreated.ID, uExisting, err)
 	}
+	if src, _ := uExisting.Settings["auth_source"].(string); src != "emby" {
+		t.Fatalf("存量用户经 Emby 登录后应自动回填 auth_source=emby，实际=%+v", uExisting.Settings)
+	}
 
 	// 3. auth.intercept 拦截拒绝：返回 AccessDeniedError 且绝不自动落库创建本地账号
 	hook.allow = false

@@ -1473,6 +1473,38 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	isSuper := p.IsAdmin()
 	id, err := s.deps.SubscribeChain.AddSubscribe(ctx, &rec, isSuper, false)
 	if err != nil {
+		var pendingErr *chain.SubscribeApprovalPendingError
+		if errors.As(err, &pendingErr) {
+			reason := strings.TrimSpace(pendingErr.Reason)
+			if reason == "" {
+				reason = "已提交订阅审批，等待管理员审核"
+			}
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeSubscribe).InfoContext(ctx, "普通用户订阅请求已提交审批",
+					"name", rec.Name,
+					"type", string(rec.Type),
+					"season", rec.Season,
+					"actor", actorFromContext(ctx),
+					"request_id", pendingErr.RequestID,
+					"source_plugin", pendingErr.SourcePlugin,
+				)
+			}
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: false,
+				Message: reason,
+				Data: map[string]any{
+					"pending_approval": true,
+					"request_id":       pendingErr.RequestID,
+					"source_plugin":    pendingErr.SourcePlugin,
+					"title":            pendingErr.Title,
+					"year":             pendingErr.Year,
+					"type":             pendingErr.MediaType,
+					"season":           pendingErr.Season,
+					"reason":           reason,
+				},
+			})
+			return
+		}
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSubscribe).WarnContext(ctx, "新增订阅失败",
 				"name", rec.Name,

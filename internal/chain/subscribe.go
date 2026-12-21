@@ -2462,6 +2462,40 @@ func (c *SubscribeChain) resolveSubscribeSearchMediaContext(
 	return searchMedia, extraTitleAliases, healedSub
 }
 
+// SubscribeApprovalPendingError 表示普通用户的订阅请求已被插件（如 EmbyUserManager）拦截转入管理员审批队列，
+// 并非订阅失败，前端与接口层据此呈现醒目的「已提交审批」反馈。
+type SubscribeApprovalPendingError struct {
+	Reason       string
+	RequestID    string
+	SourcePlugin string
+	Title        string
+	Year         string
+	MediaType    string
+	Season       int
+}
+
+func (e *SubscribeApprovalPendingError) Error() string {
+	reason := strings.TrimSpace(e.Reason)
+	if reason == "" {
+		reason = "已提交订阅审批，等待管理员审核"
+	}
+	return fmt.Sprintf("订阅请求已被插件拦截审批：%s", reason)
+}
+
+func normalizeInterceptImageURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		return s
+	}
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "/api/") {
+		return "https://image.tmdb.org/t/p/w500" + s
+	}
+	return s
+}
+
 // AddSubscribe 新建订阅：
 // 1. 严格校验媒体类型、标识与季集边界；
 // 2. 同步调用插件 subscribe.intercept Hook（超管豁免，800ms 熔断自动放行，支撑 EmbyUserManager 求片审批）；
@@ -2476,17 +2510,101 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 	}
 	sub.State = NormalizeSubscribeState(sub.State)
 
+	// 触发插件审批 Hook 前先做只读重复订阅预检：若系统已存在同一订阅直接提示已存在，避免重复派发审批单打扰管理员
+	if dup, derr := c.findDuplicateSubscribe(ctx, sub); derr == nil && dup != nil {
+		return 0, fmt.Errorf("该媒体已存在订阅（#%d %s）", dup.ID, dup.Name)
+	}
+
 	// 插件同步拦截 Hook（普通用户求片审批；超管自动豁免）
 	if c.deps.PluginHooks != nil && !isSuperuser {
-		dec := c.deps.PluginHooks.InvokeSubscribeIntercept(ctx, sub.Username, isSuperuser, map[string]any{
-			"name":     sub.Name,
-			"year":     sub.Year,
-			"type":     string(sub.Type),
-			"tmdbid":   sub.TMDBID,
-			"season":   sub.Season,
-			"username": sub.Username,
-		})
+		posterURL := normalizeInterceptImageURL(sub.Poster)
+		backdropURL := normalizeInterceptImageURL(sub.Backdrop)
+		overview := strings.TrimSpace(sub.Description)
+		vote := sub.Vote
+
+		// 若前端精简提交未携带海报/简介/评分，短超时补查一次元数据，保证审批通知具备完整海报与简介
+		if c.deps.MediaChain != nil && (posterURL == "" || overview == "" || vote <= 0) {
+			var detail *domain.MediaInfo
+			dCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			switch {
+			case sub.TMDBID > 0:
+				if d, derr := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); derr == nil && d != nil {
+					detail = d
+				}
+			case strings.TrimSpace(sub.DoubanID) != "":
+				if d, derr := c.deps.MediaChain.GetDetail(dCtx, "douban", strings.TrimSpace(sub.DoubanID), sub.Type); derr == nil && d != nil {
+					detail = d
+				}
+			case sub.BangumiID > 0:
+				if d, derr := c.deps.MediaChain.GetDetail(dCtx, "bangumi", strconv.Itoa(sub.BangumiID), sub.Type); derr == nil && d != nil {
+					detail = d
+				}
+			}
+			cancel()
+			if detail != nil {
+				if posterURL == "" {
+					posterURL = normalizeInterceptImageURL(detail.PosterPath)
+				}
+				if backdropURL == "" {
+					backdropURL = normalizeInterceptImageURL(detail.BackdropPath)
+				}
+				if overview == "" {
+					overview = strings.TrimSpace(detail.Overview)
+				}
+				if vote <= 0 && detail.VoteAverage > 0 {
+					vote = detail.VoteAverage
+				}
+				if sub.IMDBID == "" && strings.TrimSpace(detail.IMDBID) != "" {
+					sub.IMDBID = strings.TrimSpace(detail.IMDBID)
+				}
+			}
+		}
+
+		interceptPayload := map[string]any{
+			"name":          sub.Name,
+			"title":         sub.Name,
+			"year":          sub.Year,
+			"type":          string(sub.Type),
+			"tmdbid":        sub.TMDBID,
+			"tmdb_id":       sub.TMDBID,
+			"imdbid":        sub.IMDBID,
+			"imdb_id":       sub.IMDBID,
+			"doubanid":      sub.DoubanID,
+			"douban_id":     sub.DoubanID,
+			"bangumiid":     sub.BangumiID,
+			"bangumi_id":    sub.BangumiID,
+			"media_source":  sub.MediaSource,
+			"media_id":      sub.MediaID,
+			"season":        sub.Season,
+			"username":      sub.Username,
+			"poster":        posterURL,
+			"poster_path":   posterURL,
+			"backdrop":      backdropURL,
+			"backdrop_path": backdropURL,
+			"overview":      overview,
+			"description":   overview,
+			"vote":          vote,
+			"vote_average":  vote,
+			"episode_group": sub.EpisodeGroup,
+			"total_episode": sub.TotalEpisode,
+			"best_version":  sub.BestVersion,
+		}
+		dec := c.deps.PluginHooks.InvokeSubscribeIntercept(ctx, sub.Username, isSuperuser, interceptPayload)
 		if !dec.Allow && !dec.TimedOut {
+			reqID, _ := dec.ModifiedPayload["request_id"].(string)
+			srcPlugin, _ := dec.ModifiedPayload["source_plugin"].(string)
+			isPending, _ := dec.ModifiedPayload["pending_approval"].(bool)
+			if isPending || strings.Contains(dec.Reason, "审批") || strings.Contains(dec.Reason, "审核") {
+				return 0, &SubscribeApprovalPendingError{
+					Reason:       strings.TrimSpace(dec.Reason),
+					RequestID:    strings.TrimSpace(reqID),
+					SourcePlugin: strings.TrimSpace(srcPlugin),
+					Title:        strings.TrimSpace(sub.Name),
+					Year:         strings.TrimSpace(sub.Year),
+					MediaType:    string(sub.Type),
+					Season:       sub.Season,
+				}
+			}
 			return 0, fmt.Errorf("订阅请求已被插件拦截审批：%s", dec.Reason)
 		}
 	}

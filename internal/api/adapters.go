@@ -526,9 +526,124 @@ func NewPluginCapabilities(
 		EmbyUsers:      &pluginEmbyUserAdapter{ms: ms, db: database},
 		LocalUsers:     &pluginLocalUserAdapter{db: database},
 		Subscribes:     &pluginSubscribeAdapter{db: database, chain: subChain, repo: subRepo},
-		Notify:         pluginhost.DomainNotifyAdapter{Sender: notifier},
+		Notify: pluginhost.DomainNotifyAdapter{
+			Sender:       notifier,
+			ApproverFunc: makeTGApproverChecker(database),
+		},
 		Events:         bus,
 		LogSink:        &pluginLogSinkAdapter{logs: logs},
+	}
+}
+
+func makeTGApproverChecker(database *db.DB) func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error) {
+	return func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error) {
+		uid := strings.TrimSpace(req.UserID)
+		uname := strings.TrimPrefix(strings.TrimSpace(req.Username), "@")
+		if uid == "" && uname == "" {
+			return false, nil
+		}
+		matchList := func(raw string) bool {
+			for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+				return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+			}) {
+				clean := strings.TrimPrefix(strings.TrimSpace(tok), "@")
+				if clean == "" {
+					continue
+				}
+				if uid != "" && clean == uid {
+					return true
+				}
+				if uname != "" && strings.EqualFold(clean, uname) {
+					return true
+				}
+			}
+			return false
+		}
+		// 1. 若插件显式配置了专属审批 chat/admin ID，直接匹配
+		if matchList(req.PluginChatID) {
+			return true, nil
+		}
+		if database == nil {
+			return false, nil
+		}
+		// 2. 读取 systemconfig.Notifications 中的全部已启用 Telegram 渠道管理员 / 主接收人
+		raw, ok, err := database.GetConfig(ctx, "Notifications")
+		if err != nil || !ok || raw == nil {
+			return false, nil
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			return false, nil
+		}
+		var list []map[string]any
+		if err := json.Unmarshal(b, &list); err != nil {
+			return false, nil
+		}
+		extractConfigVals := func(cfgMap map[string]any, keys ...string) string {
+			var parts []string
+			for k, v := range cfgMap {
+				for _, target := range keys {
+					if strings.EqualFold(strings.TrimSpace(k), target) {
+						s := strings.TrimSpace(fmt.Sprintf("%v", v))
+						if s != "" && s != "<nil>" {
+							parts = append(parts, s)
+						}
+						break
+					}
+				}
+			}
+			return strings.Join(parts, ",")
+		}
+		checkChannelCfg := func(cfgMap map[string]any) bool {
+			if cfgMap == nil {
+				return false
+			}
+			admins := extractConfigVals(cfgMap, "TELEGRAM_ADMINS", "TG_ADMINS", "admins", "admin_users", "admin")
+			if strings.TrimSpace(admins) != "" {
+				return matchList(admins)
+			}
+			// 未单独配置 admins 时，回退匹配该 Telegram 渠道的主 chat_id / userid（与 TelegramClient.IsAdminUser 一致）
+			chats := extractConfigVals(cfgMap, "TELEGRAM_CHAT_ID", "TG_CHAT_ID", "chat_id", "userid", "TELEGRAM_USERS")
+			return matchList(chats)
+		}
+
+		sourceFilter := strings.TrimSpace(req.Source)
+		matchedAnyChannel := false
+		for _, item := range list {
+			if enabled, exists := item["enabled"].(bool); exists && !enabled {
+				continue
+			}
+			tp, _ := item["type"].(string)
+			if !strings.EqualFold(strings.TrimSpace(tp), "telegram") {
+				continue
+			}
+			chName, _ := item["name"].(string)
+			if sourceFilter != "" && !strings.EqualFold(sourceFilter, "telegram") && !strings.EqualFold(strings.TrimSpace(chName), sourceFilter) {
+				continue
+			}
+			matchedAnyChannel = true
+			cfgMap, _ := item["config"].(map[string]any)
+			if checkChannelCfg(cfgMap) {
+				return true, nil
+			}
+		}
+		// 若带 sourceFilter 未命中具体渠道名，放宽到所有已启用 Telegram 渠道再试一次
+		if !matchedAnyChannel && sourceFilter != "" {
+			for _, item := range list {
+				if enabled, exists := item["enabled"].(bool); exists && !enabled {
+					continue
+				}
+				tp, _ := item["type"].(string)
+				if !strings.EqualFold(strings.TrimSpace(tp), "telegram") {
+					continue
+				}
+				cfgMap, _ := item["config"].(map[string]any)
+				if checkChannelCfg(cfgMap) {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
 	}
 }
 
@@ -1336,7 +1451,15 @@ func (a *pluginSubscribeAdapter) AddSubscribe(ctx context.Context, req pluginsdk
 	id, err := sc.AddSubscribe(ctx, rec, req.SkipIntercept, false)
 	if err != nil {
 		if req.ExistOK && strings.Contains(err.Error(), "已存在") {
-			return &pluginsdk.AddSubscribeResponse{Success: true, Message: err.Error()}, nil
+			var existID int64
+			if dup, derr := sc.FindDuplicateSubscribeExcluding(ctx, rec, 0); derr == nil && dup != nil && dup.ID > 0 {
+				existID = dup.ID
+			}
+			return &pluginsdk.AddSubscribeResponse{
+				Success:     true,
+				SubscribeID: existID,
+				Message:     err.Error(),
+			}, nil
 		}
 		return &pluginsdk.AddSubscribeResponse{Success: false, Message: err.Error()}, nil
 	}

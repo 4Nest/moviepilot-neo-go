@@ -7,6 +7,7 @@ export interface NavItem {
   icon: ComponentType<{ className?: string }>
   exact?: boolean
   matchPrefixes?: string[]
+  adminOnly?: boolean
   key?: string
 }
 

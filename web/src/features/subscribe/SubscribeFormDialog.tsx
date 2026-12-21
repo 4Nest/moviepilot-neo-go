@@ -49,6 +49,7 @@ import type { EpisodeGroup, MediaItem, SiteItem, SubscribeItem, SubscribeVersion
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { resolveMediaExternalIds } from '@/features/discover/mediaHref'
 import { buildFilterGroupOptions, extractFilterProfileNames, extractUserNote } from './normalizeSubscribe'
+import { extractSubscribeApprovalPending, showSubscribeApprovalNotice } from './SubscribeApprovalNotice'
 import {
   SUBSCRIBE_EFFECT_OPTIONS,
   SUBSCRIBE_QUALITY_OPTIONS,
@@ -1912,6 +1913,8 @@ export function SubscribeFormDialog({
         bangumiid: subscribe?.bangumiid || activeMediaIds.bangumi_id,
         poster: subscribe?.poster || activeMedia?.poster_path || undefined,
         backdrop: subscribe?.backdrop || activeMedia?.backdrop_path || undefined,
+        vote: subscribe?.vote ?? activeMedia?.vote_average,
+        description: subscribe?.description || activeMedia?.overview || undefined,
         season: mediaType === '电影' ? undefined : Number(season) || 1,
         total_episode: submitTotalEp,
         ...(submitManualTotalEp !== undefined ? { manual_total_episode: submitManualTotalEp } : {}),
@@ -1952,6 +1955,20 @@ export function SubscribeFormDialog({
         : api.post<ApiWriteResult>('subscribe/', payload)
     },
     onSuccess: res => {
+      if (!defaultConfigMode && !isEdit) {
+        const pendingApproval = extractSubscribeApprovalPending(res, {
+          title: effectiveTitle.trim() || undefined,
+          year: effectiveYear.trim() || undefined,
+          mediaType: mediaType === '电视剧' ? '电视剧' : '电影',
+          season: mediaType === '电视剧' && season ? Number(season) : undefined,
+        })
+        if (pendingApproval) {
+          onOpenChange(false)
+          showSubscribeApprovalNotice(pendingApproval)
+          void invalidateSubscribeQueries(queryClient)
+          return
+        }
+      }
       const errMsg = getApiFailureMessage(
         res,
         defaultConfigMode ? '保存默认订阅规则失败' : isEdit ? '保存订阅失败' : '添加订阅失败',
