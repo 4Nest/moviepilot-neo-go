@@ -851,4 +851,78 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
   })
+
+  it('失败记录告警条中的「重新整理」直接后台重试，不弹出手动整理窗口且自动过滤云盘上传模式枚举', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 901,
+                title: '火场追凶',
+                type: '电视剧',
+                tmdbid: 288888,
+                seasons: 'S01',
+                episodes: 'E16',
+                src: '/media/Downloads/火场追凶.Fire.Investigator.S01E16.2026.2160p.mkv',
+                src_storage: 'local',
+                dest_storage: 'u115',
+                mode: 'upload_115',
+                status: false,
+                errmsg: 'oss error status=403 code=AccessDenied message=Access denied by bucket policy.',
+                date: '2026-12-22 23:10:00',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return []
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      success: true,
+      message: '已加入整理队列，正在后台重试',
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findAllByText(/Access denied by bucket policy/)).toBeTruthy()
+    const retryBtns = screen.getAllByRole('button', { name: '重新整理' })
+    fireEvent.click(retryBtns[0])
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'transfer/manual',
+        expect.objectContaining({
+          src: '/media/Downloads/火场追凶.Fire.Investigator.S01E16.2026.2160p.mkv',
+          src_storage: 'local',
+          target_storage: 'u115',
+          transfer_type: undefined,
+          type_name: '电视剧',
+          tmdbid: 288888,
+          season: 1,
+          episodes: [16],
+          logid: 901,
+          logids: [901],
+          reorganize: true,
+          cleanup_old_dest: false,
+          background: true,
+        }),
+      )
+    })
+    // 绝不弹出手动整理窗口
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    getSpy.mockRestore()
+    postSpy.mockRestore()
+  })
 })
