@@ -5,9 +5,13 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
@@ -15,6 +19,7 @@ import (
 type pluginAnnualStatsAdapter struct {
 	db         *db.DB
 	ms         *mediaserver.Manager
+	tmdb       *metadata.TMDBClient
 	signSecret string
 }
 
@@ -95,7 +100,8 @@ func (a *pluginAnnualStatsAdapter) signInternalArtworkRef(raw string, defaultWid
 
 func (a *pluginAnnualStatsAdapter) signPosterItems(items []pluginsdk.AnnualMediaPosterItem) {
 	for i := range items {
-		items[i].PosterURL = a.signInternalArtworkRef(items[i].PosterURL, 500)
+		// 统一使用 w780（白名单高分规格），兼顾 Retina 展厅与 1080×1800/1920 2× 分享长海报导出锐度
+		items[i].PosterURL = a.signInternalArtworkRef(items[i].PosterURL, 780)
 		items[i].BackdropURL = a.signInternalArtworkRef(items[i].BackdropURL, 1280)
 	}
 }
@@ -163,6 +169,132 @@ func (a *pluginAnnualStatsAdapter) ListAnnualMediaServers(ctx context.Context) (
 	return out, nil
 }
 
+// enrichMPPortraitPosters 将 MoviePilot 频道中仅来自 transferhistory/downloadhistory.image（常为 16:9 backdrop）
+// 的代表作通过宿主带缓存 TMDB 详情接口纠偏为权威 2:3 竖版 poster_path + 16:9 backdrop_path，彻底消灭竖框横图。
+func (a *pluginAnnualStatsAdapter) enrichMPPortraitPosters(ctx context.Context, res *pluginsdk.MPAnnualStatsResponse) {
+	if a.tmdb == nil || res == nil || len(res.TopWorks) == 0 {
+		return
+	}
+	type task struct {
+		idx       int
+		tmdbID    int
+		mediaType domain.MediaType
+		titleKey  string
+	}
+	var tasks []task
+	for i := range res.TopWorks {
+		w := &res.TopWorks[i]
+		if w.TMDBID <= 0 {
+			continue
+		}
+		if !w.PosterNeedsPortrait && strings.TrimSpace(w.PosterURL) != "" && strings.TrimSpace(w.BackdropURL) != "" {
+			continue
+		}
+		mt := domain.MediaTypeTV
+		if w.MediaType == "movie" {
+			mt = domain.MediaTypeMovie
+		}
+		tasks = append(tasks, task{
+			idx:       i,
+			tmdbID:    w.TMDBID,
+			mediaType: mt,
+			titleKey:  mediaserver.NormalizeWorkTitleKey(w.Title),
+		})
+	}
+	if len(tasks) == 0 {
+		return
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		wg             sync.WaitGroup
+		sem            = make(chan struct{}, 6)
+		fixedByTitle   = make(map[string]string, len(tasks))
+		fixedBgByTitle = make(map[string]string, len(tasks))
+	)
+	for _, tk := range tasks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(t task) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			det, err := a.tmdb.GetDetailLite(qCtx, t.mediaType, t.tmdbID, 0, "")
+			if err != nil || det == nil {
+				return
+			}
+			pRef := db.ExtractTMDBPathFromImageRef(det.Media.PosterPath)
+			bRef := db.ExtractTMDBPathFromImageRef(det.Media.BackdropPath)
+			if pRef == "" && bRef == "" {
+				return
+			}
+			mu.Lock()
+			w := &res.TopWorks[t.idx]
+			if pRef != "" {
+				// 原 transferhistory.image 若与真正的 poster 不同，顺带转存为 backdrop 备选
+				if w.BackdropURL == "" && w.PosterURL != "" && w.PosterURL != pRef {
+					w.BackdropURL = w.PosterURL
+				}
+				w.PosterURL = pRef
+				w.PosterNeedsPortrait = false
+				if t.titleKey != "" {
+					fixedByTitle[t.titleKey] = pRef
+				}
+			}
+			if bRef != "" {
+				w.BackdropURL = bRef
+				if t.titleKey != "" {
+					fixedBgByTitle[t.titleKey] = bRef
+				}
+			}
+			if w.Rating == 0 && det.Media.VoteAverage > 0 {
+				w.Rating = float64(int(det.Media.VoteAverage*10+0.5)) / 10.0
+			}
+			mu.Unlock()
+		}(tk)
+	}
+	wg.Wait()
+
+	// 同步纠偏月度封面与首尾/深夜票根，确保整个 MP 频道无横图混入竖框
+	if len(fixedByTitle) > 0 && res.Transfer != nil {
+		for i := range res.Transfer.Monthly {
+			if k := mediaserver.NormalizeWorkTitleKey(res.Transfer.Monthly[i].TopTitle); k != "" {
+				if pRef := fixedByTitle[k]; pRef != "" {
+					res.Transfer.Monthly[i].TopPosterURL = pRef
+				}
+			}
+		}
+		for _, tk := range []*pluginsdk.AnnualTicketMilestone{
+			res.Transfer.FirstTransfer,
+			res.Transfer.LatestTransfer,
+			res.Transfer.LatestNightTransfer,
+		} {
+			if tk != nil {
+				if k := mediaserver.NormalizeWorkTitleKey(tk.Title); k != "" {
+					if pRef := fixedByTitle[k]; pRef != "" {
+						tk.PosterURL = pRef
+					}
+					if bRef := fixedBgByTitle[k]; bRef != "" && tk.BackdropURL == "" {
+						tk.BackdropURL = bRef
+					}
+				}
+			}
+		}
+	}
+	if res.Subscribe != nil && len(res.TopWorks) > 0 {
+		subMax := len(res.Subscribe.TopWorks)
+		if len(res.TopWorks) < subMax {
+			subMax = len(res.TopWorks)
+		}
+		for i := 0; i < subMax; i++ {
+			res.Subscribe.TopWorks[i].PosterURL = res.TopWorks[i].PosterURL
+			res.Subscribe.TopWorks[i].BackdropURL = res.TopWorks[i].BackdropURL
+		}
+	}
+}
+
 func (a *pluginAnnualStatsAdapter) GetMPAnnualStats(ctx context.Context, query pluginsdk.MPAnnualStatsQuery, scope pluginhost.MPAnnualBridgeScope) (*pluginsdk.MPAnnualStatsResponse, error) {
 	if a.db == nil {
 		return &pluginsdk.MPAnnualStatsResponse{}, nil
@@ -175,6 +307,7 @@ func (a *pluginAnnualStatsAdapter) GetMPAnnualStats(ctx context.Context, query p
 	if err != nil {
 		return nil, err
 	}
+	a.enrichMPPortraitPosters(ctx, res)
 	a.signPosterItems(res.TopWorks)
 	if res.Subscribe != nil {
 		a.signPosterItems(res.Subscribe.TopWorks)
@@ -183,6 +316,7 @@ func (a *pluginAnnualStatsAdapter) GetMPAnnualStats(ctx context.Context, query p
 		a.signMonthlyPoints(res.Transfer.Monthly)
 		a.signTicket(res.Transfer.FirstTransfer)
 		a.signTicket(res.Transfer.LatestTransfer)
+		a.signTicket(res.Transfer.LatestNightTransfer)
 	}
 	if scope.AllowMediaServer && strings.TrimSpace(query.Username) == "" {
 		if srvs, serr := a.ListAnnualMediaServers(ctx); serr == nil {

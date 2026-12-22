@@ -73,8 +73,9 @@ type AnnualMediaPosterItem struct {
 	WashCount     int      `json:"wash_count,omitempty"`
 	LibraryName   string   `json:"library_name,omitempty"`
 	AddedDate     string   `json:"added_date,omitempty"`
-	Specs         []string `json:"specs,omitempty"`
-	HighlightNote string   `json:"highlight_note,omitempty"`
+	Specs               []string `json:"specs,omitempty"`
+	HighlightNote       string   `json:"highlight_note,omitempty"`
+	PosterNeedsPortrait bool     `json:"-"` // 宿主内部标记：仅来自 transferhistory/downloadhistory.image（常为 16:9 backdrop），需由 TMDB 详情纠偏为 2:3 竖版海报
 }
 
 // AnnualUserRankItem 表示超管全服总览下的成员活跃度排行项（普通成员视角物理不返回）。
@@ -128,21 +129,31 @@ type MPAnnualStatsQuery struct {
 
 // MPAnnualTransferStats 汇总 transferhistory 整理入库战报。
 type MPAnnualTransferStats struct {
-	TotalCount     int                    `json:"total_count"`
-	SuccessCount   int                    `json:"success_count"`
-	MovieCount     int                    `json:"movie_count"`
-	TVFileCount    int                    `json:"tv_file_count"`
-	UniqueWorks    int                    `json:"unique_works"`
-	TotalBytes     int64                  `json:"total_bytes"`
-	Monthly        []AnnualMonthlyPoint   `json:"monthly"`
-	DailyCounts    map[string]int         `json:"daily_counts,omitempty"` // YYYY-MM-DD -> 入库次数（供 365 天热力图）
-	ActiveDays     int                    `json:"active_days"`
-	MaxStreakDays  int                    `json:"max_streak_days"`
-	PeakDay        string                 `json:"peak_day,omitempty"`
-	PeakDayCount   int                    `json:"peak_day_count,omitempty"`
-	StorageFlows   []AnnualNamedCount     `json:"storage_flows,omitempty"`
-	FirstTransfer  *AnnualTicketMilestone `json:"first_transfer,omitempty"`
-	LatestTransfer *AnnualTicketMilestone `json:"latest_transfer,omitempty"`
+	TotalCount          int                    `json:"total_count"`
+	SuccessCount        int                    `json:"success_count"`
+	MovieCount          int                    `json:"movie_count"`
+	TVFileCount         int                    `json:"tv_file_count"`
+	UniqueWorks         int                    `json:"unique_works"`
+	TotalBytes          int64                  `json:"total_bytes"`
+	Monthly             []AnnualMonthlyPoint   `json:"monthly"`
+	DailyCounts         map[string]int         `json:"daily_counts,omitempty"` // YYYY-MM-DD -> 入库次数（供 365 天热力图）
+	HourlyCounts        [24]int                `json:"hourly_counts,omitempty"`
+	NightTotal          int                    `json:"night_total,omitempty"`
+	NightRatio          float64                `json:"night_ratio,omitempty"`
+	ActiveDays          int                    `json:"active_days"`
+	MaxStreakDays       int                    `json:"max_streak_days"`
+	PeakDay             string                 `json:"peak_day,omitempty"`
+	PeakDayCount        int                    `json:"peak_day_count,omitempty"`
+	StorageFlows        []AnnualNamedCount     `json:"storage_flows,omitempty"`
+	TopModes            []AnnualNamedCount     `json:"top_modes,omitempty"`
+	TopCategories       []AnnualNamedCount     `json:"top_categories,omitempty"`
+	OldestYear          int                    `json:"oldest_year,omitempty"`
+	OldestTitle         string                 `json:"oldest_title,omitempty"`
+	NewestYear          int                    `json:"newest_year,omitempty"`
+	NewestTitle         string                 `json:"newest_title,omitempty"`
+	FirstTransfer       *AnnualTicketMilestone `json:"first_transfer,omitempty"`
+	LatestTransfer      *AnnualTicketMilestone `json:"latest_transfer,omitempty"`
+	LatestNightTransfer *AnnualTicketMilestone `json:"latest_night_transfer,omitempty"`
 }
 
 // MPAnnualDownloadStats 汇总 downloadhistory 抓种、制作组致敬榜与渠道求片。
@@ -151,9 +162,23 @@ type MPAnnualDownloadStats struct {
 	MovieGrabs      int                `json:"movie_grabs"`
 	TVGrabs         int                `json:"tv_grabs"`
 	WashGrabs       int                `json:"wash_grabs"` // 同作品多次升级抓种或命中洗版规则次数
+	HourlyCounts    [24]int            `json:"hourly_counts,omitempty"`
+	NightGrabs      int                `json:"night_grabs,omitempty"`
 	TopGroups       []AnnualNamedCount `json:"top_groups,omitempty"`
 	TopSites        []AnnualNamedCount `json:"top_sites,omitempty"`
+	TopDownloaders  []AnnualNamedCount `json:"top_downloaders,omitempty"`
 	ChannelRequests []AnnualNamedCount `json:"channel_requests,omitempty"`
+}
+
+// MPAnnualEcosystemStats 汇总实例同行天数、工作流执行、MCP 外部智能体接入与插件生态。
+type MPAnnualEcosystemStats struct {
+	CompanionSince    string `json:"companion_since,omitempty"`
+	CompanionDays     int    `json:"companion_days,omitempty"`
+	WorkflowRuns      int    `json:"workflow_runs,omitempty"`
+	MCPActiveClients  int    `json:"mcp_active_clients,omitempty"`
+	EnabledPlugins    int    `json:"enabled_plugins,omitempty"`
+	OldestPluginName  string `json:"oldest_plugin_name,omitempty"`
+	OldestPluginSince string `json:"oldest_plugin_since,omitempty"`
 }
 
 // MPAnnualSubscribeStats 汇总 subscribe + subscribehistory 追更与洗版达成战绩。
@@ -193,14 +218,15 @@ type MPAnnualCloudStrmStats struct {
 
 // MPAnnualStatsResponse 是 /host/v1/stats/mp-annual 的响应载荷。
 type MPAnnualStatsResponse struct {
-	AvailableYears []int                     `json:"available_years"`
+	AvailableYears []int                       `json:"available_years"`
 	Servers        []AnnualMediaServerOverview `json:"servers,omitempty"`
-	Transfer       *MPAnnualTransferStats    `json:"transfer,omitempty"`
-	Download       *MPAnnualDownloadStats    `json:"download,omitempty"`
-	Subscribe      *MPAnnualSubscribeStats   `json:"subscribe,omitempty"`
-	Sites          *MPAnnualSiteStats        `json:"sites,omitempty"`
-	CloudStrm      *MPAnnualCloudStrmStats   `json:"cloud_strm,omitempty"`
-	TopWorks       []AnnualMediaPosterItem   `json:"top_works,omitempty"` // 综合自动化代表作海报墙
+	Transfer       *MPAnnualTransferStats      `json:"transfer,omitempty"`
+	Download       *MPAnnualDownloadStats      `json:"download,omitempty"`
+	Subscribe      *MPAnnualSubscribeStats     `json:"subscribe,omitempty"`
+	Sites          *MPAnnualSiteStats          `json:"sites,omitempty"`
+	CloudStrm      *MPAnnualCloudStrmStats     `json:"cloud_strm,omitempty"`
+	Ecosystem      *MPAnnualEcosystemStats     `json:"ecosystem,omitempty"`
+	TopWorks       []AnnualMediaPosterItem     `json:"top_works,omitempty"` // 综合自动化代表作海报墙
 }
 
 // ==================== 2. Emby / Jellyfin 年度统计契约 ====================

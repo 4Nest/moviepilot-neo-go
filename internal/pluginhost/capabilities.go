@@ -344,6 +344,24 @@ func shouldSkipNotifyDispatch(ctx context.Context) bool {
 	return v
 }
 
+type externalNoticeForwarderCtxKey struct{}
+
+func withExternalNoticeForwarder(ctx context.Context) context.Context {
+	return context.WithValue(ctx, externalNoticeForwarderCtxKey{}, true)
+}
+
+func hasExternalNoticeForwarder(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(externalNoticeForwarderCtxKey{}).(bool)
+	return v
+}
+
+type notificationStatsSender interface {
+	SendWithStats(ctx context.Context, msg domain.NotificationMessage) (string, int, error)
+}
+
 // SendMessage 转换并发信。
 func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	if a.Sender == nil {
@@ -365,7 +383,7 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 	if targetUser == "" {
 		targetUser = strings.TrimSpace(req.ChatID)
 	}
-	msgID, err := a.Sender.Send(ctx, domain.NotificationMessage{
+	nmsg := domain.NotificationMessage{
 		Channel:          req.Channel,
 		MType:            req.MType,
 		Title:            req.Title,
@@ -375,15 +393,38 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		UserID:           targetUser,
 		Buttons:          buttons,
 		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
-	})
-	if err != nil {
-		return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+	}
+	var (
+		msgID     string
+		delivered int
+		err       error
+	)
+	if statsSender, ok := a.Sender.(notificationStatsSender); ok {
+		msgID, delivered, err = statsSender.SendWithStats(ctx, nmsg)
+		if err != nil {
+			return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+		}
+		if delivered == 0 && !hasExternalNoticeForwarder(ctx) {
+			return &pluginsdk.NotifySendResponse{
+				Success: false,
+				Source:  req.Source,
+				ChatID:  targetUser,
+				Message: "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）",
+			}, nil
+		}
+	} else {
+		msgID, err = a.Sender.Send(ctx, nmsg)
+		if err != nil {
+			return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err
+		}
+		delivered = 1
 	}
 	return &pluginsdk.NotifySendResponse{
 		Success:   true,
 		Source:    req.Source,
 		ChatID:    targetUser,
 		MessageID: msgID,
+		Delivered: delivered,
 	}, nil
 }
 

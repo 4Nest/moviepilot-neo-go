@@ -666,6 +666,7 @@ type NotifySendResponse struct {
 	Source    string `json:"source,omitempty"`
 	ChatID    string `json:"chat_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
+	Delivered int    `json:"delivered,omitempty"`
 	Message   string `json:"message,omitempty"`
 }
 

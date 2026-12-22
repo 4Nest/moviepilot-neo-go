@@ -160,6 +160,7 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	caps.AnnualStats = &pluginAnnualStatsAdapter{
 		db:         deps.DB,
 		ms:         deps.MediaServer,
+		tmdb:       deps.TMDB,
 		signSecret: deps.StreamSignSecret,
 	}
 	return caps

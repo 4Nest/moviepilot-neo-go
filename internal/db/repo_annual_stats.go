@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"sort"
@@ -258,20 +259,21 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 	}
 
 	type workAcc struct {
-		key         string
-		tmdbID      int
-		mediaType   string
-		title       string
-		year        string
-		posterRef   string
-		backdropRef string
-		rating      float64
-		fileCount   int
-		sizeBytes   int64
-		grabCount   int
-		washCount   int
-		specsMap    map[string]struct{}
-		latestDate  string
+		key               string
+		tmdbID            int
+		mediaType         string
+		title             string
+		year              string
+		posterRef         string
+		posterConfirmed23 bool // 仅来自 subscribe/subscribehistory/downloadhistory.poster 的确信 2:3 竖版海报
+		backdropRef       string
+		rating            float64
+		fileCount         int
+		sizeBytes         int64
+		grabCount         int
+		washCount         int
+		specsMap          map[string]struct{}
+		latestDate        string
 	}
 	worksMap := make(map[string]*workAcc)
 	getOrCreateWork := func(mType string, tmdbID int, title, year string) *workAcc {
@@ -315,7 +317,8 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 			SELECT COALESCE(date, ''), COALESCE(type, ''), COALESCE(title, ''), COALESCE(year, ''),
 			       COALESCE(tmdbid, 0), COALESCE(image, ''), COALESCE(poster, ''),
 			       COALESCE(download_hash, ''), COALESCE(torrent_name, ''), COALESCE(torrent_site, ''),
-			       COALESCE(channel, ''), COALESCE(username, ''), COALESCE(version_rule_id, '')
+			       COALESCE(channel, ''), COALESCE(username, ''), COALESCE(version_rule_id, ''),
+			       COALESCE(downloader, '')
 			FROM downloadhistory
 			WHERE date >= ? AND date <= ?
 		`
@@ -330,13 +333,14 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 		if err == nil {
 			groupCounts := make(map[string]int)
 			siteCounts := make(map[string]int)
+			dlClientCounts := make(map[string]int)
 			chanCounts := make(map[string]int)
 			workGrabSeen := make(map[string]int)
 
 			for rows.Next() {
-				var dt, tp, title, yr, img, poster, dlHash, torName, torSite, ch, uname, verRule string
+				var dt, tp, title, yr, img, poster, dlHash, torName, torSite, ch, uname, verRule, dlClient string
 				var tmdbID int
-				if err := rows.Scan(&dt, &tp, &title, &yr, &tmdbID, &img, &poster, &dlHash, &torName, &torSite, &ch, &uname, &verRule); err != nil {
+				if err := rows.Scan(&dt, &tp, &title, &yr, &tmdbID, &img, &poster, &dlHash, &torName, &torSite, &ch, &uname, &verRule, &dlClient); err != nil {
 					continue
 				}
 				dlStats.TotalGrabs++
@@ -344,6 +348,14 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 					dlStats.MovieGrabs++
 				} else {
 					dlStats.TVGrabs++
+				}
+				if _, clk, _ := extractDateAndClock(dt); len(clk) >= 2 {
+					if hr, herr := strconv.Atoi(clk[:2]); herr == nil && hr >= 0 && hr < 24 {
+						dlStats.HourlyCounts[hr]++
+						if hr < 5 {
+							dlStats.NightGrabs++
+						}
+					}
 				}
 				if h := strings.TrimSpace(dlHash); h != "" && isMemberScoped {
 					memberHashes[h] = struct{}{}
@@ -358,6 +370,9 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 				if !isMemberScoped && opts.AllowSite && strings.TrimSpace(torSite) != "" {
 					siteCounts[strings.TrimSpace(torSite)]++
 				}
+				if strings.TrimSpace(dlClient) != "" {
+					dlClientCounts[strings.TrimSpace(dlClient)]++
+				}
 				chLabel := strings.TrimSpace(ch)
 				if chLabel == "" {
 					chLabel = strings.TrimSpace(uname)
@@ -369,10 +384,11 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 				w := getOrCreateWork(tp, tmdbID, title, yr)
 				if w != nil {
 					w.grabCount++
-					if w.posterRef == "" {
-						if p := ExtractTMDBPathFromImageRef(poster); p != "" {
-							w.posterRef = p
-						} else if p := ExtractTMDBPathFromImageRef(img); p != "" {
+					if p := ExtractTMDBPathFromImageRef(poster); p != "" && !w.posterConfirmed23 {
+						w.posterRef = p
+						w.posterConfirmed23 = true
+					} else if w.posterRef == "" {
+						if p := ExtractTMDBPathFromImageRef(img); p != "" {
 							w.posterRef = p
 						}
 					}
@@ -401,6 +417,7 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 			if !isMemberScoped && opts.AllowSite {
 				dlStats.TopSites = buildSortedNamedCounts(siteCounts, nil, dlStats.TotalGrabs, 10, true)
 			}
+			dlStats.TopDownloaders = buildSortedNamedCounts(dlClientCounts, nil, dlStats.TotalGrabs, 6, false)
 			dlStats.ChannelRequests = buildSortedNamedCounts(chanCounts, nil, dlStats.TotalGrabs, 8, false)
 		}
 		resp.Download = dlStats
@@ -461,9 +478,10 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 						if vote > w.rating {
 							w.rating = math.Round(vote*10) / 10
 						}
-						// subscribe.poster 严格为 TMDB 2:3 竖版海报，优先级高于 downloadhistory.image
+						// subscribe.poster 严格为 TMDB 2:3 竖版海报，优先级高于 downloadhistory/transferhistory.image
 						if p := ExtractTMDBPathFromImageRef(poster); p != "" {
 							w.posterRef = p
+							w.posterConfirmed23 = true
 						}
 						if b := ExtractTMDBPathFromImageRef(backdrop); b != "" {
 							w.backdropRef = b
@@ -509,7 +527,8 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 		// 注意：CAST(th.dest_fileitem AS TEXT) 兼容存量 PG17 JSON 列与 SQLite TEXT 列
 		trSQL := `
 			SELECT th.id, COALESCE(th.date, ''), COALESCE(th.type, ''), COALESCE(th.title, ''),
-			       COALESCE(th.year, ''), COALESCE(th.tmdbid, 0), COALESCE(th.dest_storage, ''),
+			       COALESCE(th.year, ''), COALESCE(th.tmdbid, 0), COALESCE(th.src_storage, ''),
+			       COALESCE(th.dest_storage, ''), COALESCE(th.mode, ''), COALESCE(th.category, ''),
 			       th.status, COALESCE(th.image, ''), COALESCE(CAST(th.dest_fileitem AS TEXT), ''),
 			       COALESCE(th.download_hash, ''),
 			       COALESCE((SELECT MAX(sr.file_size) FROM strm_record sr WHERE sr.transfer_id = th.id), 0)
@@ -521,15 +540,18 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 		if err == nil {
 			storageCounts := make(map[string]int)
 			storageBytes := make(map[string]int64)
+			modeCounts := make(map[string]int)
+			catCounts := make(map[string]int)
 			uniqueWorks := make(map[string]struct{})
+			latestNightScore := -1
 
 			for rows.Next() {
 				var id int64
-				var dt, tp, title, yr, destStorage, img, destFileJSON, dlHash string
+				var dt, tp, title, yr, srcStorage, destStorage, mode, cat, img, destFileJSON, dlHash string
 				var rowTMDBID int
 				var st sql.NullBool
 				var strmSize int64
-				if err := rows.Scan(&id, &dt, &tp, &title, &yr, &rowTMDBID, &destStorage, &st, &img, &destFileJSON, &dlHash, &strmSize); err != nil {
+				if err := rows.Scan(&id, &dt, &tp, &title, &yr, &rowTMDBID, &srcStorage, &destStorage, &mode, &cat, &st, &img, &destFileJSON, &dlHash, &strmSize); err != nil {
 					continue
 				}
 				tmdbID := rowTMDBID
@@ -568,14 +590,46 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 						trStats.PeakDay = day
 					}
 				}
+				hr, min := -1, 0
+				if len(clock) >= 5 {
+					if h, err1 := strconv.Atoi(clock[:2]); err1 == nil && h >= 0 && h < 24 {
+						hr = h
+						min, _ = strconv.Atoi(clock[3:5])
+						trStats.HourlyCounts[hr]++
+						if hr < 5 {
+							trStats.NightTotal++
+						}
+					}
+				}
 
+				srcSt := strings.TrimSpace(srcStorage)
+				if srcSt == "" {
+					srcSt = "local"
+				}
 				stName := strings.TrimSpace(destStorage)
 				if stName == "" {
 					stName = "local"
 				}
 				if !isMemberScoped {
-					storageCounts[stName]++
-					storageBytes[stName] += sz
+					flowKey := srcSt + " -> " + stName
+					storageCounts[flowKey]++
+					storageBytes[flowKey] += sz
+				}
+				if mClean := strings.TrimSpace(mode); mClean != "" {
+					modeCounts[mClean]++
+				}
+				if cClean := strings.TrimSpace(cat); cClean != "" {
+					catCounts[cClean]++
+				}
+				if yrNum, yerr := strconv.Atoi(strings.TrimSpace(yr)); yerr == nil && yrNum >= 1900 && yrNum <= 2100 {
+					if trStats.OldestYear == 0 || yrNum < trStats.OldestYear {
+						trStats.OldestYear = yrNum
+						trStats.OldestTitle = strings.TrimSpace(title)
+					}
+					if yrNum > trStats.NewestYear {
+						trStats.NewestYear = yrNum
+						trStats.NewestTitle = strings.TrimSpace(title)
+					}
 				}
 
 				posterRef := ExtractTMDBPathFromImageRef(img)
@@ -584,8 +638,12 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 					uniqueWorks[w.key] = struct{}{}
 					w.fileCount++
 					w.sizeBytes += sz
+					// transferhistory.image 常存 16:9 backdrop_path，不覆盖已确认的 2:3 subscribe.poster，并同步作为 backdrop 候选
 					if w.posterRef == "" && posterRef != "" {
 						w.posterRef = posterRef
+					}
+					if w.backdropRef == "" && posterRef != "" && !w.posterConfirmed23 {
+						w.backdropRef = posterRef
 					}
 					if dt > w.latestDate {
 						w.latestDate = dt
@@ -613,13 +671,17 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 
 				cleanTitle := strings.TrimSpace(title)
 				if cleanTitle != "" {
+					tkPoster := posterRef
+					if w != nil && w.posterConfirmed23 && w.posterRef != "" {
+						tkPoster = w.posterRef
+					}
 					ticket := &pluginsdk.AnnualTicketMilestone{
 						Date:      day,
 						Clock:     clock,
 						Title:     cleanTitle,
 						MediaType: canonicalWorkMediaType(tp),
 						Client:    stName,
-						PosterURL: posterRef,
+						PosterURL: tkPoster,
 					}
 					if trStats.FirstTransfer == nil {
 						first := *ticket
@@ -629,12 +691,24 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 					latest := *ticket
 					latest.Label = "年度收官自动化归档"
 					trStats.LatestTransfer = &latest
+					if hr >= 0 && (hr < 5 || (hr == 5 && min <= 30)) {
+						sc := hr*60 + min
+						if sc >= latestNightScore {
+							latestNightScore = sc
+							nt := *ticket
+							nt.Label = "最晚深夜静默值守"
+							trStats.LatestNightTransfer = &nt
+						}
+					}
 				}
 			}
 			rows.Close()
 
 			trStats.UniqueWorks = len(uniqueWorks)
 			trStats.ActiveDays = len(trStats.DailyCounts)
+			if trStats.SuccessCount > 0 {
+				trStats.NightRatio = math.Round(float64(trStats.NightTotal)*1000.0/float64(trStats.SuccessCount)) / 10.0
+			}
 			activeDaysSlice := make([]string, 0, len(trStats.DailyCounts))
 			for k := range trStats.DailyCounts {
 				activeDaysSlice = append(activeDaysSlice, k)
@@ -643,6 +717,8 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 			if !isMemberScoped {
 				trStats.StorageFlows = buildSortedNamedCounts(storageCounts, storageBytes, trStats.SuccessCount, 6, false)
 			}
+			trStats.TopModes = buildSortedNamedCounts(modeCounts, nil, trStats.SuccessCount, 6, false)
+			trStats.TopCategories = buildSortedNamedCounts(catCounts, nil, trStats.SuccessCount, 8, false)
 		}
 		trStats.Monthly = monthlyMap
 		resp.Transfer = trStats
@@ -854,6 +930,62 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 		resp.CloudStrm = cs
 	}
 
+	// ==================== 5.5 生态与同行跨度统计（借鉴 mpv3 Companion + Workflow + MCP + 插件） ====================
+	eco := &pluginsdk.MPAnnualEcosystemStats{}
+	todayStr := time.Now().Format("2006-01-02")
+	var earliestDay string
+	for _, tbl := range []string{"transferhistory", "downloadhistory", "subscribehistory"} {
+		if tbl == "transferhistory" && !opts.AllowTransfer {
+			continue
+		}
+		if tbl == "subscribehistory" && !opts.AllowSubscribe {
+			continue
+		}
+		var rawMin sql.NullString
+		if err := d.QueryRow(qCtx, "SELECT MIN(date) FROM "+tbl+" WHERE date IS NOT NULL AND date >= '2022-01-01'").Scan(&rawMin); err == nil && rawMin.Valid {
+			if dPart, _, _ := extractDateAndClock(rawMin.String); len(dPart) == 10 && dPart >= "2022-01-01" && dPart <= todayStr {
+				if earliestDay == "" || dPart < earliestDay {
+					earliestDay = dPart
+				}
+			}
+		}
+	}
+	if earliestDay != "" {
+		if st, err := time.ParseInLocation("2006-01-02", earliestDay, time.Local); err == nil {
+			days := int(math.Floor(time.Since(st).Hours()/24.0)) + 1
+			if days < 1 {
+				days = 1
+			}
+			eco.CompanionSince = earliestDay
+			eco.CompanionDays = days
+		}
+	}
+	if !isMemberScoped {
+		var wfRuns sql.NullInt64
+		if err := d.QueryRow(qCtx, "SELECT COALESCE(SUM(run_count), 0) FROM workflow").Scan(&wfRuns); err == nil && wfRuns.Valid {
+			eco.WorkflowRuns = int(wfRuns.Int64)
+		}
+		var mcpActive sql.NullInt64
+		if err := d.QueryRow(qCtx, "SELECT COUNT(*) FROM mcpapikey WHERE last_used_at IS NOT NULL").Scan(&mcpActive); err == nil && mcpActive.Valid {
+			eco.MCPActiveClients = int(mcpActive.Int64)
+		}
+		if rawPlugs, ok, err := d.GetConfig(qCtx, "UserInstalledPlugins"); err == nil && ok && rawPlugs != nil {
+			switch v := rawPlugs.(type) {
+			case []any:
+				eco.EnabledPlugins = len(v)
+				if len(v) > 0 {
+					eco.OldestPluginName = strings.TrimSpace(fmt.Sprint(v[0]))
+				}
+			case []string:
+				eco.EnabledPlugins = len(v)
+				if len(v) > 0 {
+					eco.OldestPluginName = strings.TrimSpace(v[0])
+				}
+			}
+		}
+	}
+	resp.Ecosystem = eco
+
 	// ==================== 6. 遴选综合代表作海报列表 ====================
 	workList := make([]*workAcc, 0, len(worksMap))
 	for _, w := range worksMap {
@@ -887,19 +1019,20 @@ func (d *DB) AggregateMPAnnualStats(ctx context.Context, q pluginsdk.MPAnnualSta
 		}
 		sort.Strings(specs)
 		topWorks = append(topWorks, pluginsdk.AnnualMediaPosterItem{
-			TMDBID:       w.tmdbID,
-			MediaType:    w.mediaType,
-			Title:        w.title,
-			Year:         w.year,
-			Rating:       w.rating,
-			PosterURL:    w.posterRef,
-			BackdropURL:  w.backdropRef,
-			PlayCount:    w.grabCount,
-			EpisodeCount: w.fileCount,
-			SizeBytes:    w.sizeBytes,
-			WashCount:    w.washCount,
-			AddedDate:    w.latestDate,
-			Specs:        specs,
+			TMDBID:              w.tmdbID,
+			MediaType:           w.mediaType,
+			Title:               w.title,
+			Year:                w.year,
+			Rating:              w.rating,
+			PosterURL:           w.posterRef,
+			BackdropURL:         w.backdropRef,
+			PlayCount:           w.grabCount,
+			EpisodeCount:        w.fileCount,
+			SizeBytes:           w.sizeBytes,
+			WashCount:           w.washCount,
+			AddedDate:           w.latestDate,
+			Specs:               specs,
+			PosterNeedsPortrait: !w.posterConfirmed23,
 		})
 	}
 	resp.TopWorks = topWorks

@@ -1063,12 +1063,17 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		sendCtx := r.Context()
+		skipDispatch := false
 		// 若调用插件自身订阅了 notice.message，跳过 OnDispatch 防止 notice.message <-> notify/send 级联自激循环
 		if mp != nil {
 			mf := mp.getManifest()
 			if mf.SubscribesEvent(pluginsdk.EventNoticeMessage) {
+				skipDispatch = true
 				sendCtx = withSkipNotifyDispatch(sendCtx)
 			}
+		}
+		if !skipDispatch && len(m.runningEventPlugins(pluginsdk.EventNoticeMessage)) > 0 {
+			sendCtx = withExternalNoticeForwarder(sendCtx)
 		}
 		res, err := m.caps.Notify.SendMessage(sendCtx, req)
 		if err != nil {
