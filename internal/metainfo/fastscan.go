@@ -62,6 +62,33 @@ func init() {
 		{"bd2160p", tkResolution, "2160p", true, false, ""},
 		{"bd1080p", tkResolution, "1080p", true, false, ""},
 		{"bd720p", tkResolution, "720p", true, false, ""},
+		{"bdrip2160p", tkResolution, "2160p", true, false, ""},
+		{"bdrip1080p", tkResolution, "1080p", true, false, ""},
+		{"bdrip720p", tkResolution, "720p", true, false, ""},
+		{"bd-rip2160p", tkResolution, "2160p", true, false, ""},
+		{"bd-rip1080p", tkResolution, "1080p", true, false, ""},
+		{"bd-rip720p", tkResolution, "720p", true, false, ""},
+		{"brrip2160p", tkResolution, "2160p", true, false, ""},
+		{"brrip1080p", tkResolution, "1080p", true, false, ""},
+		{"brrip720p", tkResolution, "720p", true, false, ""},
+		{"bluray2160p", tkResolution, "2160p", true, false, ""},
+		{"bluray1080p", tkResolution, "1080p", true, false, ""},
+		{"bluray720p", tkResolution, "720p", true, false, ""},
+		{"blu-ray2160p", tkResolution, "2160p", true, false, ""},
+		{"blu-ray1080p", tkResolution, "1080p", true, false, ""},
+		{"blu-ray720p", tkResolution, "720p", true, false, ""},
+		{"webrip2160p", tkResolution, "2160p", true, false, ""},
+		{"webrip1080p", tkResolution, "1080p", true, false, ""},
+		{"webrip720p", tkResolution, "720p", true, false, ""},
+		{"web-rip2160p", tkResolution, "2160p", true, false, ""},
+		{"web-rip1080p", tkResolution, "1080p", true, false, ""},
+		{"web-rip720p", tkResolution, "720p", true, false, ""},
+		{"webdl2160p", tkResolution, "2160p", true, false, ""},
+		{"webdl1080p", tkResolution, "1080p", true, false, ""},
+		{"webdl720p", tkResolution, "720p", true, false, ""},
+		{"web-dl2160p", tkResolution, "2160p", true, false, ""},
+		{"web-dl1080p", tkResolution, "1080p", true, false, ""},
+		{"web-dl720p", tkResolution, "720p", true, false, ""},
 		{"3840x2160", tkResolution, "2160p", true, false, ""},
 		{"2560x1440", tkResolution, "1440p", true, false, ""},
 		{"1920x1080", tkResolution, "1080p", true, false, ""},
@@ -462,8 +489,23 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 					firstPixPos = start
 					firstPixVal = e.normalized
 				}
-				if e.raw == "bd2160p" || e.raw == "bd1080p" || e.raw == "bd720p" {
+				switch e.raw {
+				case "bd2160p", "bd1080p", "bd720p":
 					hasBD = true
+				case "bdrip2160p", "bdrip1080p", "bdrip720p", "bd-rip2160p", "bd-rip1080p", "bd-rip720p", "brrip2160p", "brrip1080p", "brrip720p":
+					if ev.ResourceType == "" {
+						ev.ResourceType = "BDRIP"
+					}
+				case "bluray2160p", "bluray1080p", "bluray720p", "blu-ray2160p", "blu-ray1080p", "blu-ray720p":
+					hasBluRay = true
+				case "webrip2160p", "webrip1080p", "webrip720p", "web-rip2160p", "web-rip1080p", "web-rip720p":
+					if ev.ResourceType == "" {
+						ev.ResourceType = "WebRip"
+					}
+				case "webdl2160p", "webdl1080p", "webdl720p", "web-dl2160p", "web-dl1080p", "web-dl720p":
+					if ev.ResourceType == "" {
+						ev.ResourceType = "WEB-DL"
+					}
 				}
 			}
 
@@ -1620,10 +1662,18 @@ func isValidArchiveYear4(y string) bool {
 	}
 }
 
-// parseSeasonDirFast 零正则匹配 `Season 01` / `Season_1` / `S01` / `Specials` / `SPs`。
+// parseSeasonDirFast 零正则匹配 `Season 01` / `Season_1` / `Season 5 (2026)` / `S01` / `S05 (2026)` / `Specials` / `SPs`。
 func parseSeasonDirFast(s string) (season int, ok bool) {
 	s = strings.TrimSpace(s)
 	n := len(s)
+	if n < 2 || n > 28 {
+		return 0, false
+	}
+	// 零正则剥离尾部年份括号后缀，例如 `Season 5 (2026)` / `Season 05（2026）` / `S05 [2026]`
+	if stripped, trimmed := stripTrailingSeasonDirYear(s); trimmed {
+		s = stripped
+		n = len(s)
+	}
 	if n < 2 || n > 14 {
 		return 0, false
 	}
@@ -1656,6 +1706,30 @@ func parseSeasonDirFast(s string) (season int, ok bool) {
 		}
 	}
 	return 0, false
+}
+
+// stripTrailingSeasonDirYear 零正则剥离季目录尾部的 `(2026)` / `[2026]` / `（2026）` 年份括注。
+func stripTrailingSeasonDirYear(s string) (string, bool) {
+	n := len(s)
+	var openIdx int
+	switch {
+	case n >= 7 && s[n-1] == ')' && s[n-6] == '(' && isValidArchiveYear4(s[n-5:n-1]):
+		openIdx = n - 6
+	case n >= 7 && s[n-1] == ']' && s[n-6] == '[' && isValidArchiveYear4(s[n-5:n-1]):
+		openIdx = n - 6
+	case n >= 11 && strings.HasSuffix(s, "）") && strings.HasPrefix(s[n-10:n-3], "（") && isValidArchiveYear4(s[n-7:n-3]):
+		openIdx = n - 10
+	default:
+		return s, false
+	}
+	cut := openIdx
+	for cut > 0 && (s[cut-1] == ' ' || s[cut-1] == '.' || s[cut-1] == '_' || s[cut-1] == '-') {
+		cut--
+	}
+	if cut == 0 {
+		return s, false
+	}
+	return s[:cut], true
 }
 
 // isHex8Fast 零正则校验 8 位 CRC32 十六进制且非纯数字。

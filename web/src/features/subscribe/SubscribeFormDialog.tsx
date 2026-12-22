@@ -12,6 +12,8 @@ import {
   Folder,
   Layers,
   Loader2,
+  Lock,
+  LockOpen,
   Plus,
   Search,
   Star,
@@ -794,7 +796,7 @@ export function SubscribeFormDialog({
   const [keyword, setKeyword] = useState('')
   const [season, setSeason] = useState('1')
   const [totalEpisode, setTotalEpisode] = useState('')
-  const [totalEpisodeManualEdited, setTotalEpisodeManualEdited] = useState(false)
+  const [totalEpisodeLocked, setTotalEpisodeLocked] = useState(false)
   const [startEpisode, setStartEpisode] = useState('')
   const [quality, setQuality] = useState('')
   const [resolution, setResolution] = useState('')
@@ -844,6 +846,7 @@ export function SubscribeFormDialog({
     keyword: string
     season: string
     totalEpisode: string
+    totalEpisodeLocked: boolean
     startEpisode: string
     quality: string
     resolution: string
@@ -903,6 +906,7 @@ export function SubscribeFormDialog({
       keyword: vals.keyword,
       season: vals.season,
       totalEpisode: vals.totalEpisode,
+      totalEpisodeLocked: vals.totalEpisodeLocked,
       startEpisode: vals.startEpisode,
       quality: vals.quality,
       resolution: vals.resolution,
@@ -1017,6 +1021,7 @@ export function SubscribeFormDialog({
         keyword: '',
         season: '1',
         totalEpisode: '',
+        totalEpisodeLocked: false,
         startEpisode: '',
         quality: initQuality,
         resolution: initResolution,
@@ -1073,7 +1078,7 @@ export function SubscribeFormDialog({
     setSubmitAttempted(false)
 
     if (defaultConfigMode) {
-      setTotalEpisodeManualEdited(false)
+      setTotalEpisodeLocked(false)
       setInitialSnapshot(null)
       return
     }
@@ -1085,6 +1090,14 @@ export function SubscribeFormDialog({
       const initKeyword = toSafeString(extSub.keyword)
       const initSeason = extSub.season !== undefined && extSub.season !== null ? String(extSub.season) : '1'
       const initTotalEp = extSub.total_episode && extSub.total_episode > 0 ? String(extSub.total_episode) : ''
+      const initTotalEpLocked =
+        initTotalEp !== '' &&
+        Boolean(
+          extSub.manual_total_episode === true ||
+            (extSub.note &&
+              typeof extSub.note === 'object' &&
+              (extSub.note as Record<string, unknown>).manual_total_episode),
+        )
       const initStartEp = extSub.start_episode && extSub.start_episode > 0 ? String(extSub.start_episode) : ''
       const initQuality = toSafeString(extSub.quality)
       const initResolution = toSafeString(extSub.resolution)
@@ -1127,7 +1140,7 @@ export function SubscribeFormDialog({
       setKeyword(initKeyword)
       setSeason(initSeason)
       setTotalEpisode(initTotalEp)
-      setTotalEpisodeManualEdited(false)
+      setTotalEpisodeLocked(initTotalEpLocked)
       setStartEpisode(initStartEp)
       setQuality(initQuality)
       setResolution(initResolution)
@@ -1165,6 +1178,7 @@ export function SubscribeFormDialog({
           keyword: initKeyword,
           season: initSeason,
           totalEpisode: initTotalEp,
+          totalEpisodeLocked: initTotalEpLocked,
           startEpisode: initStartEp,
           quality: initQuality,
           resolution: initResolution,
@@ -1215,7 +1229,7 @@ export function SubscribeFormDialog({
       setKeyword('')
       setSeason(initSeason)
       setTotalEpisode(initTotalEp)
-      setTotalEpisodeManualEdited(false)
+      setTotalEpisodeLocked(false)
       setStartEpisode('')
       setQuality('')
       setResolution('')
@@ -1253,6 +1267,7 @@ export function SubscribeFormDialog({
           keyword: '',
           season: initSeason,
           totalEpisode: initTotalEp,
+          totalEpisodeLocked: false,
           startEpisode: '',
           quality: '',
           resolution: '',
@@ -1297,7 +1312,7 @@ export function SubscribeFormDialog({
       setKeyword('')
       setSeason('1')
       setTotalEpisode('')
-      setTotalEpisodeManualEdited(false)
+      setTotalEpisodeLocked(false)
       setStartEpisode('')
       setQuality('')
       setResolution('')
@@ -1335,6 +1350,7 @@ export function SubscribeFormDialog({
           keyword: '',
           season: '1',
           totalEpisode: '',
+          totalEpisodeLocked: false,
           startEpisode: '',
           quality: '',
           resolution: '',
@@ -1780,7 +1796,7 @@ export function SubscribeFormDialog({
     setManualType(mType)
     setSeason(String(initSeason))
     setTotalEpisode(resolveInitialTotalEpisode(item, initSeason))
-    setTotalEpisodeManualEdited(false)
+    setTotalEpisodeLocked(false)
     setBestVersion(mType === '电影')
     setBestVersionFull(false)
     if (mType !== '电影') {
@@ -1858,24 +1874,16 @@ export function SubscribeFormDialog({
         mediaType !== '电影' && !isTotalEpCleared && Number.isFinite(parsedTotalEp) && parsedTotalEp > 0
           ? Math.trunc(parsedTotalEp)
           : undefined
-      const wasManualTotalEp = Boolean(
-        subscribe &&
-          (subscribe.manual_total_episode === true ||
-            (subscribe.note &&
-              typeof subscribe.note === 'object' &&
-              (subscribe.note as Record<string, unknown>).manual_total_episode)),
-      )
-      // 仅当用户手动填写/修改了正整数总集数（或编辑态原本已手动锁定且未清空）时标记 manual_total_episode；
-      // 编辑态清空总集数时显式传 total_episode: 0 与 manual_total_episode: false 以恢复自动从 TMDB 追更。
+      // 显式锁按钮决定是否锁定总集数：点亮锁定才传 manual_total_episode=true，否则一律保持自动追更。
       let submitTotalEp: number | undefined = validTotalEp
       let submitManualTotalEp: boolean | undefined = undefined
       if (mediaType !== '电影') {
         if (validTotalEp !== undefined) {
-          if (totalEpisodeManualEdited || (isEdit && wasManualTotalEp)) {
-            submitManualTotalEp = true
-          }
+          submitManualTotalEp = totalEpisodeLocked
         } else if (isEdit && isTotalEpCleared) {
           submitTotalEp = 0
+          submitManualTotalEp = false
+        } else {
           submitManualTotalEp = false
         }
       }
@@ -2068,6 +2076,7 @@ export function SubscribeFormDialog({
         keyword,
         season,
         totalEpisode,
+        totalEpisodeLocked,
         startEpisode,
         quality,
         resolution,
@@ -2104,6 +2113,7 @@ export function SubscribeFormDialog({
       keyword,
       season,
       totalEpisode,
+      totalEpisodeLocked,
       startEpisode,
       quality,
       resolution,
@@ -2482,7 +2492,7 @@ export function SubscribeFormDialog({
                           setManualType(next)
                           if (next === '电影') {
                             setTotalEpisode('')
-                            setTotalEpisodeManualEdited(false)
+                            setTotalEpisodeLocked(false)
                             setStartEpisode('')
                           }
                         }}
@@ -2584,22 +2594,61 @@ export function SubscribeFormDialog({
                         />
                       </div>
                       <div className="sm:col-span-4">
-                        <Label htmlFor={`${formId}-total-episode`}>总集数</Label>
-                        <NumberInput
-                          id={`${formId}-total-episode`}
-                          min={1}
-                          allowEmpty
-                          value={totalEpisode}
-                          onValueChange={v => {
-                            setTotalEpisode(String(v))
-                            setTotalEpisodeManualEdited(true)
-                          }}
-                          onEmpty={() => {
-                            setTotalEpisode('')
-                            setTotalEpisodeManualEdited(true)
-                          }}
-                          placeholder="自动识别"
-                        />
+                        <div className="flex items-center justify-between mb-1.5">
+                          <Label htmlFor={`${formId}-total-episode`} className="mb-0">
+                            总集数
+                          </Label>
+                          <span
+                            className={cn(
+                              'mp-text-ui tabular-nums',
+                              totalEpisodeLocked ? 'text-[var(--warning)] font-medium' : 'text-[var(--fg-muted)]',
+                            )}
+                          >
+                            {totalEpisodeLocked ? '已锁定' : '自动追更'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <div className="flex-1 min-w-0">
+                            <NumberInput
+                              id={`${formId}-total-episode`}
+                              min={1}
+                              allowEmpty
+                              value={totalEpisode}
+                              onValueChange={v => setTotalEpisode(String(v))}
+                              onEmpty={() => {
+                                setTotalEpisode('')
+                                setTotalEpisodeLocked(false)
+                              }}
+                              placeholder="自动识别"
+                            />
+                          </div>
+                          <Button
+                            type="button"
+                            variant={totalEpisodeLocked ? 'secondary' : 'outline'}
+                            size="icon"
+                            className={cn(
+                              'shrink-0',
+                              totalEpisodeLocked &&
+                                'border-[var(--warning)]/50 text-[var(--warning)] bg-[var(--warning)]/10 hover:bg-[var(--warning)]/15',
+                            )}
+                            aria-label={totalEpisodeLocked ? '解锁总集数以恢复自动追更' : '锁定总集数防止自动调整'}
+                            aria-pressed={totalEpisodeLocked}
+                            title={
+                              totalEpisodeLocked
+                                ? '已锁定手动总集数，不会被 TMDB 或新集自动改写；点击解锁恢复自动追更'
+                                : '当前自动追更（随 TMDB/站点新集自动扩容）；点击锁定当前总集数'
+                            }
+                            onClick={() => {
+                              if (!totalEpisodeLocked && (!totalEpisode.trim() || !(Number(totalEpisode) > 0))) {
+                                toast.info('请先填写正整数总集数后再锁定')
+                                return
+                              }
+                              setTotalEpisodeLocked(prev => !prev)
+                            }}
+                          >
+                            {totalEpisodeLocked ? <Lock className="h-4 w-4" /> : <LockOpen className="h-4 w-4" />}
+                          </Button>
+                        </div>
                       </div>
                       <div className="sm:col-span-4">
                         <Label htmlFor={`${formId}-start-episode`}>开始集数</Label>

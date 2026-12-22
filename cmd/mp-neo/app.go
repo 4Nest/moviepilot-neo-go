@@ -1767,12 +1767,15 @@ func registerBuiltinSchedulerJobs(
 			}
 			// 2. 将全部活跃订阅与媒体库对齐（刚同步完本地快照时直接查表，避免逐订阅重敲 Emby 实时 HTTP）
 			libUpdated, libArchived := 0, 0
+			totalExpanded := 0
 			if subChain != nil {
 				syncCtx := ctx
 				if msSynced > 0 {
 					syncCtx = withLocalLibrarySnapshotOnly(ctx)
 				}
 				libUpdated, libArchived = subChain.SyncActiveSubscribesWithLibrary(syncCtx)
+				// 2b. 对未锁定总集数的活跃剧集订阅强制刷新 TMDB 最新季总集数，解决建订阅时 TMDB 集数不全导致长期停留在旧集数的问题
+				totalExpanded = subChain.RefreshActiveTVSeasonTotals(ctx)
 			}
 			subs, err := subRepo.ListActiveSubscribesLite(ctx)
 			if err != nil {
@@ -1795,9 +1798,9 @@ func registerBuiltinSchedulerJobs(
 				}
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
-				Changed: synced > 0 || msSynced > 0 || libUpdated > 0 || libArchived > 0,
-				Summary: fmt.Sprintf("同步媒体库 %d 条、对齐订阅缺集 %d 个（自动完结 %d 个）、更新播出日历 %d 个", msSynced, libUpdated, libArchived, synced),
-				Metrics: map[string]any{"count": synced, "mediaserver_synced": msSynced, "library_updated": libUpdated, "library_archived": libArchived},
+				Changed: synced > 0 || msSynced > 0 || libUpdated > 0 || libArchived > 0 || totalExpanded > 0,
+				Summary: fmt.Sprintf("同步媒体库 %d 条、对齐订阅缺集 %d 个（自动完结 %d 个、自动扩集 %d 个）、更新播出日历 %d 个", msSynced, libUpdated, libArchived, totalExpanded, synced),
+				Metrics: map[string]any{"count": synced, "mediaserver_synced": msSynced, "library_updated": libUpdated, "library_archived": libArchived, "total_episode_expanded": totalExpanded},
 			})
 			return nil
 		},

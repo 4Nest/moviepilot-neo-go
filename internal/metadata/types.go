@@ -167,9 +167,10 @@ type ScrapeQuery struct {
 	ENName          string           `json:"en_name,omitempty"`
 	SubtitleCNName  string           `json:"subtitle_cn_name,omitempty"`
 	OriginalTitle   string           `json:"original_title,omitempty"`
-	Year            string           `json:"year,omitempty"`
-	MediaType       domain.MediaType `json:"media_type,omitempty"`
-	Season          int              `json:"season,omitempty"`
+	Year                string           `json:"year,omitempty"`
+	MediaType           domain.MediaType `json:"media_type,omitempty"`
+	TypeFromLexicalHint bool             `json:"type_from_lexical_hint,omitempty"` // 标识 MediaType 仅来自词法推测而非用户/锚点显式指定，显式 TMDBID 时允许跨类型双路核验
+	Season              int              `json:"season,omitempty"`
 	Episode         int              `json:"episode,omitempty"`
 	TMDBID          int              `json:"tmdb_id,omitempty"`
 	IMDBID          string           `json:"imdb_id,omitempty"`

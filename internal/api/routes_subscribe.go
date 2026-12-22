@@ -1995,6 +1995,11 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	} else if episodeBoundsChanged && s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.RebuildSubscribeProgress(r.Context(), &merged, false)
 	}
+	// 当用户将总集数从锁定切换为解锁（或保持未锁定且未清空总集数）时，立即核验 TMDB 最新季集数以便马上追平新集
+	unlockedManualTotal := existing.ManualTotalEpisode && !merged.ManualTotalEpisode
+	if !mediaSwitched && unlockedManualTotal && merged.TotalEpisode > 0 && s.deps.SubscribeChain != nil {
+		_ = s.deps.SubscribeChain.ApplyLiveTVSeasonTotalRefresh(r.Context(), &merged)
+	}
 
 	if err := s.saveSubscribeWithoutDecision(r.Context(), &merged); err != nil {
 		if s.deps.Logs != nil {

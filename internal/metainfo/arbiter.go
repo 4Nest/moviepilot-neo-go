@@ -410,11 +410,11 @@ func (snap *engineOptionsSnapshot) getExtraWordBundle(extra []string) *compiledO
 	}
 	snap.extraCache.mu.RUnlock()
 
-	// 将订阅级 extraCustomWords 与当前 snapshot 的全局词表合并不污染全局 overlayCache
-	extraClean := MergeCustomWords(OverlayConfig{CustomIdentifiers: extra})
-	merged := make([]string, 0, len(extraClean)+len(snap.compiled.mergedWords))
-	merged = append(merged, extraClean...)
-	merged = append(merged, snap.compiled.mergedWords...)
+	// 将订阅级 extraCustomWords 与当前 snapshot 的全局词表合并不污染全局 overlayCache：
+	// - 含 `@no-global` / `@isolated`：仅编译订阅/单次自定义词，不拼接全局词表；
+	// - 含 `@global`：在 `@global` 位置原位展开一次全局词表（支持精准编排前置与后置顺序）；
+	// - 无指令：保持向后兼容，订阅词前置 + 全局词后置。
+	merged := mergeExtraWithGlobalWords(extra, snap.compiled.mergedWords)
 	bundle := compileWordBundle(merged)
 
 	entry := &extraBundleEntry{
@@ -460,6 +460,54 @@ func (snap *engineOptionsSnapshot) getExtraWordBundle(extra []string) *compiledO
 	snap.extraCache.entries[fp] = append(snap.extraCache.entries[fp], entry)
 	snap.extraCache.mu.Unlock()
 	return bundle
+}
+
+// mergeExtraWithGlobalWords 合并单次/订阅级自定义识别词与全局词表，
+// 支持 `@no-global` / `@isolated` 跳过全局词表，以及 `@global` 在指定位置原位展开全局词表。
+func mergeExtraWithGlobalWords(extra, globalWords []string) []string {
+	seen := make(map[string]struct{}, len(extra)+len(globalWords))
+	out := make([]string, 0, len(extra)+len(globalWords))
+	add := func(line string) {
+		cleaned := strings.TrimRight(line, "\r\n")
+		trimmed := strings.TrimSpace(cleaned)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || isCustomWordDirective(trimmed) {
+			return
+		}
+		kept := trimmed
+		if strings.Contains(cleaned, "=>") {
+			kept = strings.TrimLeft(cleaned, " \t")
+		}
+		if _, ok := seen[kept]; ok {
+			return
+		}
+		seen[kept] = struct{}{}
+		out = append(out, kept)
+	}
+	isolated := false
+	expandedGlobal := false
+	for _, w := range extra {
+		tw := strings.TrimSpace(w)
+		if strings.EqualFold(tw, "@no-global") || strings.EqualFold(tw, "@isolated") {
+			isolated = true
+			continue
+		}
+		if strings.EqualFold(tw, "@global") {
+			expandedGlobal = true
+			if !isolated {
+				for _, gw := range globalWords {
+					add(gw)
+				}
+			}
+			continue
+		}
+		add(w)
+	}
+	if !expandedGlobal && !isolated {
+		for _, gw := range globalWords {
+			add(gw)
+		}
+	}
+	return out
 }
 
 func cloneIntPtr(p *int) *int {
@@ -830,13 +878,25 @@ func parseWithCompiled(
 	// ---------------- Stage 3: 否定作用域与说明长尾隔离 ----------------
 	// 若存在自定义识别词或显式锚点，同时对副标题安全执行 Stage 0 词表 Overlay
 	preparedSub := rawSub
+	var subAppliedWords []string
 	if rawSub != "" && (hasWords || (hasExplicitAnchorDelimiter(rawSub) && explicitAnchorHintAC.ContainsAny(rawSub))) {
 		subOv := applyOverlayWithBundle(rawSub, wordBundle)
 		preparedSub = subOv.PreparedText
+		subAppliedWords = subOv.AppliedWords
 		mergeAnchor(&overlayRes.Anchor, subOv.Anchor)
 		for _, w := range subOv.AppliedWords {
 			pm.ApplyWords = appendUnique(pm.ApplyWords, w)
 			pm.CustomWords = appendUnique(pm.CustomWords, w)
+		}
+	}
+	// 跨主/副标题集偏移：主标题命中偏移规则触发定位但无集号，集号位于副标题（如 第01集 / Episode 02）时安全应用偏移
+	if hasWords && preparedSub != "" && ev.BeginEpisode == nil && wordBundle != nil && wordBundle.hasOffsetRules {
+		if shiftedSub, crossApplied := applyCrossFieldSubtitleOffsets(rawTitle, overlayRes.PreparedText, preparedSub, wordBundle, overlayRes.AppliedWords, subAppliedWords); len(crossApplied) > 0 {
+			preparedSub = shiftedSub
+			for _, w := range crossApplied {
+				pm.ApplyWords = appendUnique(pm.ApplyWords, w)
+				pm.CustomWords = appendUnique(pm.CustomWords, w)
+			}
 		}
 	}
 	negRes := AnalyzeNegationAndDescription(overlayRes.PreparedText, preparedSub)

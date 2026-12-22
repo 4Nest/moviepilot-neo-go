@@ -3877,6 +3877,91 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 	// 本轮二次同作品身份消歧缓存与未命中网络查询上限：按 (cn, en, year, type, season) 去重，且仅对通过 L1-L3 与缺集检查的候选触发
 	disambigCache := make(map[string]*domain.MediaInfo)
 	disambigMissRemaining := 16
+
+	// 主动搜索实盘观测自动扩集：若订阅未锁定总集数且 TMDB 尚未编辑新集，但站点已放出同作品同季的合法正片新集
+	// （单次跳档 <= MaxAutoExpandEpisodes 且 <= 2000），自动扩展总集数并立即纳入本轮待追缺集，避免漏抓新集。
+	if sub.Type == domain.MediaTypeTV && sub.TotalEpisode > 0 && !isManualTotalEpisode(sub) &&
+		!strings.EqualFold(strings.TrimSpace(trigger), "rss") && len(preCands) > 0 {
+		maxObservedEp := 0
+		for i := range preCands {
+			pc := &preCands[i]
+			if pc.blacklisted || pc.remapSkip || pc.parsed == nil {
+				continue
+			}
+			if candidateVariantKey(pc.parsed) != "" {
+				continue
+			}
+			if okSeason, _ := checkSeasonOnly(sub, pc.item.Torrent, pc.parsed); !okSeason {
+				continue
+			}
+			eps, _ := extractCandidateEpisodesForTorrent(sub, pc.item.Torrent, pc.parsed)
+			candMax := 0
+			for _, ep := range eps {
+				if ep > candMax {
+					candMax = ep
+				}
+			}
+			if candMax <= sub.TotalEpisode || candMax <= maxObservedEp || candMax > sub.TotalEpisode+MaxAutoExpandEpisodes || candMax > 2000 {
+				continue
+			}
+			sameWork, _ := c.verifyCandidateSameWorkWithBudget(ctx, sub, pc.item.Torrent, pc.parsed, extraTitleAliases, disambigCache, &disambigMissRemaining)
+			if !sameWork {
+				continue
+			}
+			maxObservedEp = candMax
+		}
+		if maxObservedEp > sub.TotalEpisode {
+			if unlockExp, lerr := c.deps.SubLock.Acquire(ctx, subID); lerr == nil {
+				if latest, gerr := c.getSubscribeLite(ctx, subID); gerr == nil && latest != nil &&
+					latest.Type == domain.MediaTypeTV && latest.TotalEpisode > 0 && !isManualTotalEpisode(latest) &&
+					maxObservedEp > latest.TotalEpisode && maxObservedEp <= latest.TotalEpisode+MaxAutoExpandEpisodes && maxObservedEp <= 2000 {
+					expSnap := cloneSubscribeUserSnapshot(latest)
+					origTotal := latest.TotalEpisode
+					seasonKey := subscribeSeasonKey(latest)
+					latest.TotalEpisode = maxObservedEp
+					if latest.MissingEpisodes == nil {
+						latest.MissingEpisodes = make(map[string][]int)
+					}
+					doneSet := intSliceToSet(latest.CompletedEpisodes)
+					for ep := origTotal + 1; ep <= maxObservedEp; ep++ {
+						if !doneSet[ep] {
+							latest.MissingEpisodes[seasonKey] = appendUniqueInt(latest.MissingEpisodes[seasonKey], ep)
+						}
+					}
+					sort.Ints(latest.MissingEpisodes[seasonKey])
+					if len(latest.VersionRules) > 0 {
+						reconcileMultiVersionAggregate(latest, seasonKey)
+					}
+					latest.LackEpisode = len(getEffectiveMissingEpisodes(latest))
+					if latest.State == SubscribeStateHold && latest.LackEpisode > 0 {
+						latest.State = SubscribeStateRunning
+						if latest.DecisionSummary != nil {
+							latest.DecisionSummary.HoldMode = false
+						}
+					}
+					if serr := c.rebaseAndSaveStateOnlyLocked(ctx, latest, expSnap); serr == nil {
+						sub = latest
+						initSnap = cloneSubscribeUserSnapshot(sub)
+						initSitesEmpty = len(sub.Sites) == 0
+						targetEpisodes = getEffectiveMissingEpisodes(sub)
+						versionPlans = buildEffectiveVersionPlans(sub, targetEpisodes)
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "主动搜索检测到同季新集，自动扩展订阅总集数",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"trigger", trigger,
+								"original_total_episode", origTotal,
+								"new_total_episode", sub.TotalEpisode,
+								"lack_episode", sub.LackEpisode,
+							)
+						}
+					}
+				}
+				unlockExp()
+			}
+		}
+	}
 	// 本轮截断副标题按需详情页回查配额与去重缓存（最多回查 8 个已过基础过滤的模糊候选，防止批量触发站点限流）
 	detailSubRefetched := make(map[string]string)
 	detailSubFetchCount := 0
@@ -10539,6 +10624,30 @@ func rssItemIsSeriesForMovie(item indexer.SearchResultItem) bool {
 	return indexer.IsSeriesTorrentForMovie(item.Torrent, item.Parsed)
 }
 
+// isSingleASCIIAliasWord 判断副标题别名段是否为单个无空格纯 ASCII 英文词（如 Signal / Hope / Monster），
+// 避免多语副标题里的英文单词碎片触发 RSS 误下单（多词英文片名与中文片名均正常放行）。
+func isSingleASCIIAliasWord(s string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(s), "[]()【】（）.,，!！?？'\"·-_:;")
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t") {
+		return false
+	}
+	hasLetter := false
+	for _, r := range trimmed {
+		if r > 0x7F {
+			return false
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			hasLetter = true
+			continue
+		}
+		if (r >= '0' && r <= '9') || r == '-' || r == '\'' || r == '&' {
+			continue
+		}
+		return false
+	}
+	return hasLetter
+}
+
 // extractSubtitleTitleAliasSegments 从 PT 副标题（按 `|` / `/` 分隔）提取独立短片名段（严禁把长剧情简介纳入），
 // 仅用于与订阅名做整段精确匹配，彻底解决英文主标题 PT 种子无法匹配中文订阅名的问题，同时杜绝短片名在剧情简介中撞词误下单。
 func extractSubtitleTitleAliasSegments(desc string) []string {
@@ -10548,6 +10657,14 @@ func extractSubtitleTitleAliasSegments(desc string) []string {
 	}
 	if nl := strings.IndexByte(trimmed, '\n'); nl > 0 {
 		trimmed = strings.TrimSpace(trimmed[:nl])
+	}
+	// 剥离站内超长截断产生的残缺尾段（如 `片名A / 约瑟芬·..`）
+	if strings.HasSuffix(trimmed, "..") || strings.HasSuffix(trimmed, "…") {
+		lastSep := strings.LastIndexAny(trimmed, "/|｜")
+		if lastSep <= 0 {
+			return nil
+		}
+		trimmed = strings.TrimSpace(trimmed[:lastSep])
 	}
 	var out []string
 	seen := make(map[string]struct{})
@@ -10560,7 +10677,7 @@ func extractSubtitleTitleAliasSegments(desc string) []string {
 	}
 	for _, p := range rawParts[:limit] {
 		seg := strings.TrimSpace(p)
-		if seg == "" || len([]rune(seg)) > 48 {
+		if seg == "" || len([]rune(seg)) > 48 || strings.HasSuffix(seg, "..") || strings.HasSuffix(seg, "…") {
 			continue
 		}
 		if strings.Contains(seg, "类型") || strings.Contains(seg, "主演") || strings.Contains(seg, "导演") ||
@@ -10588,6 +10705,9 @@ func extractSubtitleTitleAliasSegments(desc string) []string {
 			seg = strings.TrimSpace(next)
 		}
 		seg = strings.TrimSpace(reSubDescSeasonEpTail.ReplaceAllString(seg, ""))
+		if isSingleASCIIAliasWord(seg) {
+			continue
+		}
 		norm := normalizeRSSMatchText(seg)
 		if len([]rune(norm)) < 2 || len([]rune(norm)) > 36 {
 			continue
@@ -12438,4 +12558,59 @@ func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *Su
 		)
 	}
 	return true
+}
+
+// RefreshActiveTVSeasonTotals 周期性向 TMDB 强制刷新全部未锁定活跃剧集订阅的季总集数：
+// 解决订阅创建时 TMDB 尚未编辑完（例如仅收录前 6 集）导致未集齐期间总集数长期滞后的问题。
+func (c *SubscribeChain) RefreshActiveTVSeasonTotals(ctx context.Context) int {
+	if c == nil || c.deps.Repo == nil || c.deps.MediaChain == nil {
+		return 0
+	}
+	subs, err := c.listActiveSubscribesLite(ctx)
+	if err != nil {
+		return 0
+	}
+	expandedCount := 0
+	for _, ref := range subs {
+		if ctx.Err() != nil {
+			break
+		}
+		if !c.shouldRefreshBeforeCompletion(ref) {
+			continue
+		}
+		refreshRes := c.fetchTVSeasonRefresh(ctx, ref)
+		if refreshRes.FetchFailed || refreshRes.RemoteTotal <= ref.TotalEpisode || refreshRes.RemoteTotal > 2000 {
+			continue
+		}
+		unlock, lerr := c.deps.SubLock.Acquire(ctx, ref.ID)
+		if lerr != nil {
+			continue
+		}
+		sub, gerr := c.getSubscribeLite(ctx, ref.ID)
+		if gerr != nil || sub == nil || !c.shouldRefreshBeforeCompletion(sub) {
+			unlock()
+			continue
+		}
+		initSnap := cloneSubscribeUserSnapshot(sub)
+		if c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes) {
+			if serr := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); serr == nil {
+				expandedCount++
+				c.InvalidateRSSSeenForSubscribe(sub.ID)
+			}
+		}
+		unlock()
+	}
+	return expandedCount
+}
+
+// ApplyLiveTVSeasonTotalRefresh 在内存对象上强制拉取 TMDB 最新季集数并扩容（供编辑页解锁总集数保存时即时追更）。
+func (c *SubscribeChain) ApplyLiveTVSeasonTotalRefresh(ctx context.Context, sub *SubscribeRecord) bool {
+	if !c.shouldRefreshBeforeCompletion(sub) {
+		return false
+	}
+	refreshRes := c.fetchTVSeasonRefresh(ctx, sub)
+	if refreshRes.FetchFailed || refreshRes.RemoteTotal <= sub.TotalEpisode || refreshRes.RemoteTotal > 2000 {
+		return false
+	}
+	return c.applyTVSeasonRefreshLocked(ctx, sub, refreshRes)
 }

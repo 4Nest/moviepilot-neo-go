@@ -988,12 +988,22 @@ func scanTokensExt(s string) (uint64, uint64) {
 			switch {
 			case equalsLowerASCII(tok, "bluray"):
 				bits |= ftBluRay | ftBDGuard | ftHighSrc
+			case equalsLowerASCII(tok, "bluray2160p"):
+				bits |= ftBluRay | ftBDGuard | ft4K | ftHighSrc
+			case equalsLowerASCII(tok, "bluray1080p"):
+				bits |= ftBluRay | ftBDGuard | ft1080P | ftHighSrc
+			case equalsLowerASCII(tok, "bluray720p"):
+				bits |= ftBluRay | ftBDGuard | ft720P
 			case equalsLowerASCII(tok, "bdremux"):
 				bits |= ftRemux | ftHighSrc
-			case equalsLowerASCII(tok, "bdrip"):
+			case equalsLowerASCII(tok, "bdrip") || equalsLowerASCII(tok, "brrip"):
 				bits |= ftBDRipAll | ftBDEncode | ftHighSrc
-			case equalsLowerASCII(tok, "brrip"):
-				bits |= ftBDRipAll | ftBDEncode | ftHighSrc
+			case equalsLowerASCII(tok, "bdrip2160p") || equalsLowerASCII(tok, "brrip2160p"):
+				bits |= ftBDRipAll | ftBDEncode | ft4K | ftHighSrc
+			case equalsLowerASCII(tok, "bdrip1080p") || equalsLowerASCII(tok, "brrip1080p"):
+				bits |= ftBDRipAll | ftBDEncode | ft1080P | ftHighSrc
+			case equalsLowerASCII(tok, "bdrip720p") || equalsLowerASCII(tok, "brrip720p"):
+				bits |= ftBDRipAll | ftBDEncode | ft720P | ftHighSrc
 			case equalsLowerASCII(tok, "bdmv") || equalsLowerASCII(tok, "bd66") || equalsLowerASCII(tok, "bd100"):
 				bits |= ftBDDisc | ftBDGuard
 			case equalsLowerASCII(tok, "bd50") || equalsLowerASCII(tok, "bd25"):
@@ -1224,8 +1234,20 @@ func scanTokensExt(s string) (uint64, uint64) {
 			switch {
 			case equalsLowerASCII(tok, "webdl"):
 				bits |= ftPureWebDL | ftHighSrc
+			case equalsLowerASCII(tok, "webdl2160p"):
+				bits |= ftPureWebDL | ft4K | ftHighSrc
+			case equalsLowerASCII(tok, "webdl1080p"):
+				bits |= ftPureWebDL | ft1080P | ftHighSrc
+			case equalsLowerASCII(tok, "webdl720p"):
+				bits |= ftPureWebDL | ft720P | ftHighSrc
 			case equalsLowerASCII(tok, "webrip"):
 				bits |= ftWebRip | ftHighSrc
+			case equalsLowerASCII(tok, "webrip2160p"):
+				bits |= ftWebRip | ft4K | ftHighSrc
+			case equalsLowerASCII(tok, "webrip1080p"):
+				bits |= ftWebRip | ft1080P | ftHighSrc
+			case equalsLowerASCII(tok, "webrip720p"):
+				bits |= ftWebRip | ft720P | ftHighSrc
 			case equalsLowerASCII(tok, "webscr"):
 				bits |= ftCAMStrict
 			case equalsLowerASCII(tok, "workprint"):
@@ -1738,7 +1760,11 @@ func isEnglishNegNextTech(s string, end int) bool {
 		return true
 	}
 	c = toLowerASCIIByte(c)
-	return c == 'd' || c == 'h' || c == 'a' || c == 'r' || c == 't' || c == 'f'
+	if c == 'd' || c == 'h' || c == 'a' || c == 'r' || c == 't' || c == 'f' {
+		return true
+	}
+	rem := s[p:]
+	return hasPrefixLowerASCII(rem, "chs") || hasPrefixLowerASCII(rem, "cht") || hasPrefixLowerASCII(rem, "big5")
 }
 
 func isVideoTSPreceded(s string, start int) bool {
