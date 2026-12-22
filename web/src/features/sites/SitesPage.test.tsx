@@ -26,6 +26,7 @@ import { api } from '@/lib/api/client'
 import { useAuthStore } from '@/stores/authStore'
 import type { SiteItem } from '@/lib/api/types'
 import { SiteCard } from './SiteCard'
+import { SiteEditDialog } from './SiteEditDialog'
 import { SiteTableView } from './SiteTableView'
 import { SiteResourceDialog } from './SiteResourceDialog'
 import SitesPage from './SitesPage'
@@ -665,5 +666,29 @@ describe('Issue #239：站点列表轻量优先级微标与快捷调序可发现
       expect(updatedRows[1]).toHaveTextContent('#2')
       expect(updatedRows[1]).toHaveTextContent('TestSiteA')
     })
+  })
+})
+
+describe('SiteEditDialog API 令牌引导提示', () => {
+  it('切换到 API 令牌 Tab 时展示极简辅助说明，Cookie Tab 不展示', () => {
+    const noop = () => {}
+    render(
+      <SiteEditDialog
+        editing={{ name: 'M-Team', url: 'https://kp.m-team.cc/', pri: 1, is_active: true }}
+        downloaders={[]}
+        saving={false}
+        onChange={noop}
+        onClose={noop}
+        onSave={noop}
+      />,
+    )
+
+    expect(screen.queryByText(/多数 API 站点只需填写其中一项/)).toBeNull()
+    fireEvent.click(screen.getByRole('radio', { name: 'API 令牌' }))
+    expect(
+      screen.getByText(
+        '多数 API 站点只需填写其中一项（如 M-Team 仅填 API Key，Authorization Token 留空）；若无法直连 API 接口，可开启下方「使用代理」。',
+      ),
+    ).toBeInTheDocument()
   })
 })
