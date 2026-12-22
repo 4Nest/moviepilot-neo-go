@@ -92,9 +92,10 @@ func (d *cachedDialer) lookup(ctx context.Context, host string) []string {
 	return addrs
 }
 
-// NewHTTP2Transport 构建面向 115 API 的 HTTP/2 TLS 会话复用常驻连接池与内部 DNS 缓存。
+// NewHTTP2Transport 构建面向 115 API 的 TLS 会话复用连接池与内部 DNS 缓存。
+// 阿里云云盾 WAF（yundunwaf）会在 30~60s 静默关闭空闲连接，因此将空闲超时收敛至 25s 以杜绝复用半开连接挂起。
 func NewHTTP2Transport() *http.Transport {
-	cd := newCachedDialer(10*time.Second, 45*time.Second, 3*time.Minute)
+	cd := newCachedDialer(10*time.Second, 15*time.Second, 3*time.Minute)
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           cd.DialContext,
@@ -102,7 +103,7 @@ func NewHTTP2Transport() *http.Transport {
 		MaxIdleConns:          128,
 		MaxIdleConnsPerHost:   64,
 		MaxConnsPerHost:       64,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       25 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig: &tls.Config{

@@ -2778,6 +2778,23 @@ func (c *Client) doOpenAPIRequestInternal(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		// 仅当上层上下文未取消且命中单次 HTTP 超时 / 半开连接 EOF / 重置时，清洗空闲连接池并退避重试
+		if retriesLeft > 0 && (ctx == nil || ctx.Err() == nil) && isRetryableTransportErr(err) {
+			c.httpClient.CloseIdleConnections()
+			wait := time.Duration(1<<(4-retriesLeft)) * 200 * time.Millisecond
+			if logger := c.Logger(); logger != nil {
+				logger.WarnContext(ctx, fmt.Sprintf("115 OpenAPI 网络波动（%s），清洗连接池并退避 %dms 重试", endpoint, wait.Milliseconds()),
+					"storage", c.cfg.StorageSlug, "endpoint", endpoint, "retries_left", retriesLeft-1, "error", err.Error())
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+			return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft-1, rateLimitWaited)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -2863,6 +2880,43 @@ func isOpenAPITokenInvalidCode(code int, msg string) bool {
 	}
 	low := strings.ToLower(strings.TrimSpace(msg))
 	return strings.Contains(low, "access_token") && (strings.Contains(low, "无效") || strings.Contains(low, "过期") || strings.Contains(low, "invalid") || strings.Contains(low, "expired"))
+}
+
+// isRetryableTransportErr 判断是否为 115 云盾 WAF 静默断连或单次网络超时引发的可安全重建连接重试错误。
+func isRetryableTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, m := range []string{
+		"client.timeout exceeded",
+		"awaiting headers",
+		"connection reset by peer",
+		"broken pipe",
+		"eof",
+		"tls handshake timeout",
+		"i/o timeout",
+	} {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateTip(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen || maxLen <= 0 {
+		return s
+	}
+	return s[:maxLen] + "..."
 }
 
 func (c *Client) hasAnyHealthyCookie() bool {

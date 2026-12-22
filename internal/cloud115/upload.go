@@ -1664,15 +1664,22 @@ func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetNa
 	}
 	var env struct {
 		State   flexBool        `json:"state"`
+		Code    flexInt64       `json:"code"`
+		ErrNo   flexInt64       `json:"errno"`
 		Error   string          `json:"error"`
 		Message string          `json:"message"`
+		Msg     string          `json:"msg"`
 		Data    json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, err
 	}
 	if !bool(env.State) {
-		return nil, fmt.Errorf("cloud115 初始化上传失败: %s", firstNonEmptyTip(env.Error, env.Message))
+		detail := firstNonEmptyTip(env.Error, env.Message, env.Msg)
+		if detail == "" {
+			detail = fmt.Sprintf("code=%d errno=%d raw=%s", int64(env.Code), int64(env.ErrNo), truncateTip(string(raw), 200))
+		}
+		return nil, fmt.Errorf("cloud115 初始化上传失败: %s", detail)
 	}
 	var res uploadInitData
 	if err := unmarshalObjectOrEmpty(env.Data, &res); err != nil {
@@ -1704,15 +1711,22 @@ func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetNa
 		}
 		var env2 struct {
 			State   flexBool        `json:"state"`
+			Code    flexInt64       `json:"code"`
+			ErrNo   flexInt64       `json:"errno"`
 			Error   string          `json:"error"`
 			Message string          `json:"message"`
+			Msg     string          `json:"msg"`
 			Data    json.RawMessage `json:"data"`
 		}
 		if err := json.Unmarshal(raw2, &env2); err != nil {
 			return nil, err
 		}
 		if !bool(env2.State) {
-			return nil, fmt.Errorf("cloud115 上传二次认证失败: %s", firstNonEmptyTip(env2.Error, env2.Message))
+			detail := firstNonEmptyTip(env2.Error, env2.Message, env2.Msg)
+			if detail == "" {
+				detail = fmt.Sprintf("code=%d errno=%d raw=%s", int64(env2.Code), int64(env2.ErrNo), truncateTip(string(raw2), 200))
+			}
+			return nil, fmt.Errorf("cloud115 上传二次认证失败: %s", detail)
 		}
 		var d2 uploadInitData
 		if err := unmarshalObjectOrEmpty(env2.Data, &d2); err != nil {

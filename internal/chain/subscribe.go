@@ -7479,6 +7479,15 @@ func isTransientCancellationFailure(ctx context.Context, reason string) bool {
 		"触发限流",
 		"访问上限",
 		"获取路径锁失败",
+		"cloud115",
+		"cloud139",
+		"oss error",
+		"accessdenied",
+		"client.timeout exceeded",
+		"awaiting headers",
+		"上传二次认证失败",
+		"初始化上传失败",
+		"无法确认远端文件状态",
 	} {
 		if strings.Contains(low, marker) {
 			return true

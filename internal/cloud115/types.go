@@ -194,7 +194,7 @@ func (c *Config) applyDefaults() {
 		c.LinkRefreshAhead = DefaultLinkRefreshAhead
 	}
 	if c.RequestTimeout <= 0 {
-		c.RequestTimeout = 20 * time.Second
+		c.RequestTimeout = 30 * time.Second
 	}
 	if c.UploadTimeout <= 0 {
 		c.UploadTimeout = 10 * time.Minute
