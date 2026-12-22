@@ -190,9 +190,9 @@ func TestMultiPlaybackCreatesIsolatedCopyAndCleansUp(t *testing.T) {
 		t.Fatalf("端 B 4 并发 Range 应折叠为仅 1 次复制，实际 copyCalls=%d", copyCalls.Load())
 	}
 
-	// 4. 等待延迟清理生效：自动删除临时子目录
+	// 4. 等待延迟清理生效：自动删除临时子目录并完成统计更新（避免在 mock handler 返回前读到未递增的 CopiesDeleted）
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && deleteCalls.Load() == 0 {
+	for time.Now().Before(deadline) && (deleteCalls.Load() == 0 || cli.MultiPlaybackStatus().CopiesDeleted == 0) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if deleteCalls.Load() != 1 {
