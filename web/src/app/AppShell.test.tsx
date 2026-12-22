@@ -517,7 +517,37 @@ describe('AppShell 全局外框整改验证', () => {
     expect(requestedPaths).not.toContain('transfer/queue')
     expect(requestedPaths).not.toContain('download/')
     expect(requestedPaths).not.toContain('system/setup-wizard')
-    expect(requestedPaths).not.toContain('plugin/nav')
+    expect(requestedPaths).toContain('plugin/nav')
+  })
+
+  it('普通成员侧边栏在「发现」分组自动展示已授权 user 级插件（如年度报告）', async () => {
+    useAuthStore.setState({
+      token: 'normal-token-annual',
+      user: { id: 8, name: 'family', nickname: '家人', is_superuser: false },
+      hydrated: true,
+    })
+    vi.spyOn(api, 'get').mockImplementation((async (path: string) => {
+      if (path === 'plugin/nav') {
+        return [
+          {
+            plugin_id: 'AnnualReport',
+            nav_key: 'main',
+            title: '年度报告',
+            icon: 'sparkles',
+            section: 'discover',
+            order: 25,
+          },
+        ]
+      }
+      return []
+    }) as any)
+
+    renderAppShell('/recommend')
+    await waitFor(() => {
+      const links = screen.getAllByRole('link', { name: '年度报告' })
+      expect(links.length).toBeGreaterThan(0)
+      expect(links[0]).toHaveAttribute('href', '/plugins/AnnualReport')
+    })
   })
 
   it('云盘与 STRM 链路总开关关闭后，侧边栏自动隐藏「云盘与 STRM」入口', async () => {

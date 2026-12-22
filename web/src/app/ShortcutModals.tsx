@@ -69,6 +69,11 @@ import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { stripHtmlToPlainText } from '@/lib/plainText'
+import {
+  resolveRecognizeDialectBadge,
+  resolveRecognizeModelBadge,
+  resolveRecognizeTypeBadge,
+} from '@/lib/recognizeMetaDisplay'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { extractRuleProfiles } from '@/features/search/searchSelection'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
@@ -90,6 +95,7 @@ export type ActiveShortcutModal =
 
 interface RecognizeResponse {
   success?: boolean
+  ext_model_mode?: string
   meta_info?: ParsedMetaInfo & {
     org_string?: string
     original_name?: string
@@ -100,6 +106,10 @@ interface RecognizeResponse {
     dv_profile?: string
     overall_confidence?: number
     source_engine?: string
+    ext_model_used?: boolean
+    ext_model_applied?: boolean
+    ext_model_protocol?: string
+    ext_model_hash?: string
     edition?: string
     subtitle_tags?: string[]
     audio_tags?: string[]
@@ -108,6 +118,7 @@ interface RecognizeResponse {
   }
   media_info?: MediaItem | null
   data?: {
+    ext_model_mode?: string
     meta_info?: RecognizeResponse['meta_info']
     media_info?: MediaItem | null
   }
@@ -184,9 +195,9 @@ function RecognizeModal({
         isfile: isFile ? 'true' : undefined,
       })
       assertApiSuccess(data, '名称识别失败')
-      return { data, cleanTitle, cleanSubtitle }
+      return { data, cleanTitle, cleanSubtitle, effectiveCustomWords }
     },
-    onSuccess: async ({ data, cleanTitle, cleanSubtitle }) => {
+    onSuccess: async ({ data, cleanTitle, cleanSubtitle, effectiveCustomWords }) => {
       setResult(data)
       setPreviewPath('')
       const mInfo = data?.media_info || data?.data?.media_info
@@ -199,6 +210,7 @@ function RecognizeModal({
         const prev = await api.get<TransferNamePreviewResponse>('transfer/name', {
           filename: cleanTitle,
           subtitle: cleanSubtitle || undefined,
+          custom_words: effectiveCustomWords,
           filetype: filetype || undefined,
           tmdbid: tmdbid ? String(tmdbid) : undefined,
         })
@@ -251,7 +263,11 @@ function RecognizeModal({
 
   const meta = result?.meta_info || result?.data?.meta_info
   const media = result?.media_info || result?.data?.media_info
+  const extModelMode = result?.ext_model_mode || result?.data?.ext_model_mode
   const appliedWords = Array.isArray(meta?.apply_words) ? meta.apply_words.filter(Boolean) : []
+  const modelBadge = useMemo(() => resolveRecognizeModelBadge(meta, extModelMode), [meta, extModelMode])
+  const dialectBadge = useMemo(() => resolveRecognizeDialectBadge(meta?.dialect), [meta?.dialect])
+  const typeBadge = useMemo(() => resolveRecognizeTypeBadge(meta?.type, media?.type), [meta?.type, media?.type])
 
   const seasonEpisodeText = (() => {
     if (!meta) return ''
@@ -457,7 +473,7 @@ function RecognizeModal({
                     </Well>
                   )}
 
-                  {/* 2. NeoLex v2 词法解析与保留字段 */}
+                  {/* 2. 词法/模型解析与保留字段 */}
                   <Well padding="sm" className="space-y-3">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -465,12 +481,25 @@ function RecognizeModal({
                           {meta.title || meta.cn_name || meta.en_name || '未提取片名'}
                         </span>
                         {meta.year && <Badge tone="neutral">{meta.year}</Badge>}
-                        {meta.type && <Badge tone="accent">{meta.type}</Badge>}
+                        {typeBadge && (
+                          <span title={typeBadge.tooltip}>
+                            <Badge tone={typeBadge.tone}>{typeBadge.label}</Badge>
+                          </span>
+                        )}
                         {seasonEpisodeText && <Badge tone="ok">{seasonEpisodeText}</Badge>}
                         {meta.content_variant && <Badge tone="warn">变体: {meta.content_variant}</Badge>}
                       </div>
-                      <div className="flex items-center gap-2 mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                        {meta.dialect && <Badge tone="neutral">方言:{meta.dialect}</Badge>}
+                      <div className="flex items-center gap-1.5 flex-wrap mp-text-ui text-[var(--fg-muted)] tabular-nums">
+                        {modelBadge && (
+                          <span title={modelBadge.tooltip}>
+                            <Badge tone={modelBadge.tone}>{modelBadge.label}</Badge>
+                          </span>
+                        )}
+                        {dialectBadge && (
+                          <span title={dialectBadge.tooltip}>
+                            <Badge tone="neutral">{dialectBadge.label}</Badge>
+                          </span>
+                        )}
                         {typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && (
                           <Badge tone="ok">置信 {(meta.overall_confidence * 100).toFixed(0)}%</Badge>
                         )}

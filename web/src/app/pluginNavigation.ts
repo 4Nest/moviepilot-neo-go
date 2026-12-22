@@ -1,5 +1,5 @@
 import type { ComponentType } from 'react'
-import { Cloud, ListVideo, Puzzle, Subtitles, Workflow } from 'lucide-react'
+import { BarChart3, CalendarCheck, Cloud, Film, ListVideo, Puzzle, Sparkles, Subtitles, Tv, Workflow } from 'lucide-react'
 
 export interface NavItem {
   to: string
@@ -40,9 +40,16 @@ const PLUGIN_ICONS: Record<string, NavItem['icon']> = {
   cloud: Cloud,
   workflow: Workflow,
   puzzle: Puzzle,
+  sparkles: Sparkles,
+  film: Film,
+  'bar-chart-3': BarChart3,
+  'calendar-check': CalendarCheck,
+  tv: Tv,
 }
 
 const SECTION_LABELS: Record<string, string> = {
+  discover: '发现',
+  subscribe: '订阅',
   organize: '整理',
   system: '系统',
   automation: '自动化',
@@ -215,6 +222,29 @@ export function applySidebarPreferences(
     .map(group => ({
       ...group,
       items: group.items.filter(item => Boolean(item.key) || !hiddenSet.has(item.to)),
+    }))
+    .filter(group => group.items.length > 0)
+}
+
+/**
+ * 普通家庭成员侧边栏编排：
+ * 后端 GET /api/v1/plugin/nav 对普通成员仅返回显式开放 permission=="user" 的插件入口（如「发现 -> 年度报告」），
+ * 普通成员无插件管理总表，因此默认展示这些已授权成员入口（除非该成员自己在侧边栏编辑中将其加入 hiddenSidebarItemIds）。
+ */
+export function applyMemberSidebarPreferences(
+  baseGroups: NavGroup[],
+  memberPluginEntries: PluginNavEntry[] | null | undefined,
+  prefs: SidebarPreferences,
+): NavGroup[] {
+  const hiddenSet = new Set(prefs.hiddenSidebarItemIds)
+  const merged = mergePluginNavigation(baseGroups, memberPluginEntries)
+  const orderedGroups = orderNavGroups(merged, prefs.sidebarGroupOrder)
+  return orderedGroups
+    .map(group => ({
+      ...group,
+      items: orderNavItems(group.items, prefs.sidebarItemOrder[group.id]).filter(
+        item => !hiddenSet.has(getNavItemId(item)) && !hiddenSet.has(item.to),
+      ),
     }))
     .filter(group => group.items.length > 0)
 }

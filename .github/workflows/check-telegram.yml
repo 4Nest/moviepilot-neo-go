@@ -14,6 +14,11 @@ on:
         required: false
         default: ''
         type: string
+      custom_post_file:
+        description: '可选：仓库内专题推文 JSON 路径（如 docs/announcements/tslm-v2-guide.json），填写后发送专题教程而非 Release 公告'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -71,8 +76,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_CUSTOM_POST_FILE: ${{ inputs.custom_post_file }}
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         run: |
+          if [[ -n "$INPUT_CUSTOM_POST_FILE" ]]; then
+            python3 -m scripts.telegram_release prepare-custom \
+              --post-file "$INPUT_CUSTOM_POST_FILE" \
+              --output "$RUNNER_TEMP/telegram-release.json" \
+              --rich-output "$RUNNER_TEMP/telegram-release-rich.json"
+            exit 0
+          fi
           if [[ -n "$INPUT_RELEASE_TAG" ]]; then
             gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${INPUT_RELEASE_TAG}" > "$RUNNER_TEMP/telegram-published-release.json"
           else

@@ -324,6 +324,43 @@ def should_fallback_to_legacy(response: Any) -> bool:
     return True
 
 
+def build_custom_channel_payloads(
+    post: Any,
+    channel: str = RELEASE_CHANNEL,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """根据仓库内专题公告 JSON 构造 Rich Message 与经典 HTML 自动降级双载荷。"""
+    if not isinstance(post, dict):
+        raise ValueError("专题公告 JSON 根节点必须为对象")
+    rich_html = str(post.get("rich_html") or "").strip()
+    legacy_html = str(post.get("legacy_html") or "").strip()
+    if not rich_html:
+        raise ValueError("专题公告缺少 rich_html 内容")
+    if not legacy_html:
+        raise ValueError("专题公告缺少 legacy_html 内容")
+    if len(rich_html) > RICH_MAX_HTML_LENGTH:
+        raise ValueError(f"rich_html 长度超出 {RICH_MAX_HTML_LENGTH} 字符上限")
+    plain_legacy = html.unescape(re.sub(r"<[^>]+>", "", legacy_html))
+    if _text_length(plain_legacy) > MAX_MESSAGE_LENGTH:
+        raise ValueError(f"legacy_html 纯文本长度超出 {MAX_MESSAGE_LENGTH} UTF-16 单元上限")
+
+    rich_payload: dict[str, Any] = {
+        "chat_id": channel,
+        "rich_message": {
+            "html": rich_html,
+        },
+    }
+    legacy_payload: dict[str, Any] = {
+        "chat_id": channel,
+        "text": legacy_html,
+        "parse_mode": "HTML",
+        "link_preview_options": {"is_disabled": True},
+    }
+    inline_keyboard = post.get("inline_keyboard")
+    if isinstance(inline_keyboard, list) and inline_keyboard:
+        legacy_payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
+    return rich_payload, legacy_payload
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """生成发送载荷或验证 API 响应，执行过程不读取机器人凭证。"""
     parser = argparse.ArgumentParser(description="MoviePilot-Neo-Go 正式版 Telegram 发布公告")
@@ -338,6 +375,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     prepare.add_argument("--channel", default=RELEASE_CHANNEL)
     prepare.add_argument("--docker-hub-image", default=DOCKER_HUB_IMAGE)
     prepare.add_argument("--ghcr-image", default=GHCR_IMAGE)
+
+    prepare_custom = commands.add_parser("prepare-custom")
+    prepare_custom.add_argument("--post-file", type=Path, required=True)
+    prepare_custom.add_argument("--output", type=Path, required=True)
+    prepare_custom.add_argument("--rich-output", type=Path, required=False, default=None)
+    prepare_custom.add_argument("--channel", default=RELEASE_CHANNEL)
 
     check = commands.add_parser("check")
     check.add_argument("--response-file", type=Path, required=True)
@@ -369,6 +412,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     docker_hub_image=args.docker_hub_image,
                     ghcr_image=args.ghcr_image,
                 )
+                args.rich_output.write_text(json.dumps(rich_payload, ensure_ascii=False), encoding="utf-8")
+        elif args.command == "prepare-custom":
+            post_data = json.loads(args.post_file.read_text(encoding="utf-8"))
+            rich_payload, legacy_payload = build_custom_channel_payloads(post_data, channel=args.channel)
+            args.output.write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
+            if args.rich_output is not None:
                 args.rich_output.write_text(json.dumps(rich_payload, ensure_ascii=False), encoding="utf-8")
         elif args.command == "should-fallback":
             response = json.loads(args.response_file.read_text(encoding="utf-8"))

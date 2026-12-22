@@ -4563,13 +4563,47 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		isFile := !isDir && !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || strings.Contains(parseTarget, "/"))
-		dirChain := extractDirChain(parseTarget)
+		// 严格区分真实文件路径与含多语斜杠（如 "[VCB-Studio] 中文 / Romaji / 日文 ..." 或 "22/7"）的种子标题，
+		// 防止 filepath.Base 误将多语标题斜杠当作目录分隔符而截丢行首字幕组与前段片名。
+		treatAsPath := rawPathQuery != "" || isBlurayPreview || metainfo.LooksLikeFilePath(parseTarget)
+		isFile := !isDir && !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || treatAsPath)
+		var dirChain []string
 		baseInput := parseTarget
-		if strings.Contains(parseTarget, "/") {
-			baseInput = filepath.Base(parseTarget)
+		if treatAsPath {
+			dirChain = extractDirChain(parseTarget)
+			normTarget := strings.ReplaceAll(parseTarget, `\`, "/")
+			if strings.Contains(normTarget, "/") {
+				baseInput = filepath.Base(normTarget)
+			}
 		}
-		if tmdbID > 0 {
+		customWords := parseTemporaryCustomWords(r.URL.Query().Get("custom_words"))
+		if len(customWords) > 0 {
+			parsed = s.parseWithTemporaryCustomWords(ctx, baseInput, subtitle, dirChain, isFile, customWords)
+			if tmdbID > 0 && s.deps.Metadata != nil {
+				hintType := domain.NormalizeMediaType(fileType)
+				if hintType == domain.MediaTypeUnknown && parsed != nil {
+					hintType = parsed.Type
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:        tmdbID,
+					MediaType:     hintType,
+					EpisodeGroup:  episodeGroup,
+					RecognizeMode: true,
+				})
+				cancel()
+				if err == nil && res != nil && res.Media != nil {
+					media = res.Media
+					if media.Category == "" && s.deps.CategoryMatcher != nil {
+						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+					}
+				}
+			} else if s.deps.MediaChain != nil && parsed != nil {
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				media, _ = s.deps.MediaChain.RecognizeMedia(qCtx, parsed)
+				cancel()
+			}
+		} else if tmdbID > 0 {
 			if s.deps.Recognizer != nil {
 				parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
 			}

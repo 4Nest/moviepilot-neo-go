@@ -115,6 +115,7 @@ import type { ActiveShortcutModal } from './ShortcutModals'
 import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
 import { consumeLoginEntrance } from '@/features/auth/loginTransition'
 import {
+  applyMemberSidebarPreferences,
   applySidebarPreferences,
   filterEnabledPluginEntries,
   mergePluginNavigation,
@@ -153,7 +154,11 @@ const ADMIN_ONLY_ROUTE_PREFIXES = [
 
 function isAdminOnlyPathname(pathname: string): boolean {
   if (pathname === '/') return true
-  return ADMIN_ONLY_ROUTE_PREFIXES.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
+  if (pathname === '/plugins' || pathname === '/plugins/') return true
+  return ADMIN_ONLY_ROUTE_PREFIXES.some(prefix => {
+    if (prefix === '/plugins') return false
+    return pathname === prefix || pathname.startsWith(`${prefix}/`)
+  })
 }
 
 // 5 个分组严格按旧版 MoviePilot-Neo 顺序排列
@@ -2627,17 +2632,21 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const sidebarGroupOrder = useUIStore(s => s.sidebarGroupOrder)
   const sidebarItemOrder = useUIStore(s => s.sidebarItemOrder)
 
-  const canShowPlugins = isAuthenticated && isSuperuser
   const pluginNavQ = useQuery({
     queryKey: ['plugin', 'nav', userKey, isSuperuser],
     queryFn: () => api.get<PluginNavEntry[] | null>('plugin/nav'),
-    enabled: canShowPlugins,
-    refetchInterval: 30_000,
+    enabled: isAuthenticated,
+    staleTime: 30_000,
+    refetchInterval: isSuperuser ? 30_000 : false,
+    refetchIntervalInBackground: false,
   })
-  const pluginEntries = canShowPlugins ? pluginNavQ.data : null
+  const pluginEntries = isAuthenticated ? pluginNavQ.data : null
   const enabledPluginEntries = useMemo(
-    () => filterEnabledPluginEntries(pluginEntries, enabledPluginNavKeys),
-    [pluginEntries, enabledPluginNavKeys],
+    () =>
+      isSuperuser
+        ? filterEnabledPluginEntries(pluginEntries, enabledPluginNavKeys)
+        : (pluginEntries ?? []),
+    [isSuperuser, pluginEntries, enabledPluginNavKeys],
   )
   const mobilePluginGroups = useMemo(
     () => mergePluginNavigation([], enabledPluginEntries),
@@ -2657,13 +2666,20 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   )
   const visibleNavGroups = useMemo(
     () =>
-      applySidebarPreferences(visibleBaseGroups, pluginEntries, {
-        enabledPluginNavKeys,
-        hiddenSidebarItemIds,
-        sidebarGroupOrder,
-        sidebarItemOrder,
-      }),
-    [visibleBaseGroups, pluginEntries, enabledPluginNavKeys, hiddenSidebarItemIds, sidebarGroupOrder, sidebarItemOrder],
+      isSuperuser
+        ? applySidebarPreferences(visibleBaseGroups, pluginEntries, {
+            enabledPluginNavKeys,
+            hiddenSidebarItemIds,
+            sidebarGroupOrder,
+            sidebarItemOrder,
+          })
+        : applyMemberSidebarPreferences(visibleBaseGroups, pluginEntries, {
+            enabledPluginNavKeys,
+            hiddenSidebarItemIds,
+            sidebarGroupOrder,
+            sidebarItemOrder,
+          }),
+    [isSuperuser, visibleBaseGroups, pluginEntries, enabledPluginNavKeys, hiddenSidebarItemIds, sidebarGroupOrder, sidebarItemOrder],
   )
   const visibleMobileTaskItems = useMemo(
     () =>

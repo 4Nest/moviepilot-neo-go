@@ -62,6 +62,7 @@ const (
 	HostFeatureMediaServerRefresh   = "mediaserver.refresh.v1"
 	HostFeatureCrossPluginRPC       = "plugin.call.v1"
 	HostFeatureUIESMCSS             = "ui.esm_css.v1"
+	HostFeatureAnnualStats          = "stats.annual.v1"
 )
 
 // InitRequest 由宿主在握手后下发给插件，包含当前持久化配置与运行环境上下文。

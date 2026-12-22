@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
 )
 
 func (s *Server) registerMediaAndDiscoverRoutes() {
@@ -49,15 +51,77 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/anilist/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceAniList)))
 }
 
+func (s *Server) currentExtModelMode() string {
+	if s == nil || s.deps.ExtModelClient == nil {
+		return string(extmodel.ModeOff)
+	}
+	cfg := s.deps.ExtModelClient.Config()
+	if strings.TrimSpace(cfg.Endpoint) == "" || cfg.Mode == "" {
+		return string(extmodel.ModeOff)
+	}
+	return string(cfg.Mode)
+}
+
+func parseTemporaryCustomWords(rawCustomWords string) []string {
+	rawCustomWords = strings.TrimRight(rawCustomWords, "\r\n")
+	if strings.TrimSpace(rawCustomWords) == "" {
+		return nil
+	}
+	// 支持每行一条临时识别词（含 @global 占位符展开全局自定义识别词），单行非正则场景兼容逗号分隔
+	hasMultiOrRegex := strings.ContainsAny(rawCustomWords, "\n\r") ||
+		strings.Contains(rawCustomWords, "=>") ||
+		strings.Contains(rawCustomWords, "<>") ||
+		strings.Contains(rawCustomWords, ">>") ||
+		strings.ContainsAny(rawCustomWords, "{([")
+	var parts []string
+	if hasMultiOrRegex {
+		parts = strings.Split(strings.ReplaceAll(rawCustomWords, "\r\n", "\n"), "\n")
+	} else {
+		parts = strings.Split(rawCustomWords, ",")
+	}
+	var customWords []string
+	for _, part := range parts {
+		noCR := strings.TrimRight(part, "\r\n")
+		p := strings.TrimSpace(noCR)
+		if p == "" {
+			continue
+		}
+		if strings.Contains(noCR, "=>") {
+			customWords = append(customWords, strings.TrimLeft(noCR, " \t"))
+		} else {
+			customWords = append(customWords, p)
+		}
+	}
+	return customWords
+}
+
+func (s *Server) parseWithTemporaryCustomWords(
+	ctx context.Context,
+	title, subtitle string,
+	dirChain []string,
+	isFile bool,
+	customWords []string,
+) *domain.ParsedMedia {
+	opts := LoadNeoLexOptions(ctx, s.deps.DB)
+	expanded := make([]string, 0, len(customWords)+len(opts.CustomIdentifiers))
+	for _, w := range customWords {
+		if strings.EqualFold(w, "@global") {
+			expanded = append(expanded, opts.CustomIdentifiers...)
+		} else {
+			expanded = append(expanded, w)
+		}
+	}
+	opts.CustomIdentifiers = expanded
+	tmpRec := extmodel.NewHybridRecognizer(metainfo.NewEngine(opts), s.deps.ExtModelClient)
+	parsed, _ := tmpRec.Parse(ctx, title, subtitle, dirChain, isFile)
+	return parsed
+}
+
 func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	title := strings.TrimSpace(r.URL.Query().Get("title"))
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	rawCustomWords := strings.TrimRight(r.URL.Query().Get("custom_words"), "\r\n")
-	if strings.TrimSpace(rawCustomWords) == "" {
-		rawCustomWords = ""
-	}
 	isFile := r.URL.Query().Get("isfile") == "true" || r.URL.Query().Get("isfile") == "1"
 
 	var dirChain []string
@@ -69,50 +133,16 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var customWords []string
-	if rawCustomWords != "" {
-		// 支持每行一条临时识别词（含 @global 占位符展开全局自定义识别词），单行非正则场景兼容逗号分隔
-		hasMultiOrRegex := strings.ContainsAny(rawCustomWords, "\n\r") ||
-			strings.Contains(rawCustomWords, "=>") ||
-			strings.Contains(rawCustomWords, "<>") ||
-			strings.Contains(rawCustomWords, ">>") ||
-			strings.ContainsAny(rawCustomWords, "{([")
-		var parts []string
-		if hasMultiOrRegex {
-			parts = strings.Split(strings.ReplaceAll(rawCustomWords, "\r\n", "\n"), "\n")
-		} else {
-			parts = strings.Split(rawCustomWords, ",")
-		}
-		for _, part := range parts {
-			noCR := strings.TrimRight(part, "\r\n")
-			p := strings.TrimSpace(noCR)
-			if p == "" {
-				continue
-			}
-			if strings.Contains(noCR, "=>") {
-				customWords = append(customWords, strings.TrimLeft(noCR, " \t"))
-			} else {
-				customWords = append(customWords, p)
-			}
-		}
-	}
+	customWords := parseTemporaryCustomWords(r.URL.Query().Get("custom_words"))
 
 	var parsed *domain.ParsedMedia
 	var media *domain.MediaInfo
 	if len(customWords) > 0 {
-		// 临时词表试跑：绝不修改全局引擎配置，完整支持 @global 展开与即时 TMDB 识别
-		opts := LoadNeoLexOptions(ctx, s.deps.DB)
-		expanded := make([]string, 0, len(customWords)+len(opts.CustomIdentifiers))
-		for _, w := range customWords {
-			if strings.EqualFold(w, "@global") {
-				expanded = append(expanded, opts.CustomIdentifiers...)
-			} else {
-				expanded = append(expanded, w)
-			}
-		}
-		opts.CustomIdentifiers = expanded
-		parsed = metainfo.ParseWithOptions(title, subtitle, dirChain, isFile, opts)
-		if s.deps.Metadata != nil && parsed != nil {
+		// 临时词表试跑：绝不修改全局引擎配置，完整支持 @global 展开、外置 TSLM 协同与即时 TMDB 识别
+		parsed = s.parseWithTemporaryCustomWords(ctx, title, subtitle, dirChain, isFile, customWords)
+		if s.deps.MediaChain != nil && parsed != nil {
+			media, _ = s.deps.MediaChain.RecognizeMedia(ctx, parsed)
+		} else if s.deps.Metadata != nil && parsed != nil {
 			q := metadata.ScrapeQuery{
 				Title:          parsed.Title,
 				CNName:         parsed.CNName,
@@ -162,17 +192,20 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 			Type:      domain.MediaTypeUnknown,
 		}
 	}
+	extMode := s.currentExtModelMode()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":      true,
-		"path":         rawPath,
-		"custom_words": customWords,
-		"meta_info":    parsed,
-		"media_info":   media,
+		"success":        true,
+		"path":           rawPath,
+		"custom_words":   customWords,
+		"ext_model_mode": extMode,
+		"meta_info":      parsed,
+		"media_info":     media,
 		"data": map[string]any{
-			"path":         rawPath,
-			"custom_words": customWords,
-			"meta_info":    parsed,
-			"media_info":   media,
+			"path":           rawPath,
+			"custom_words":   customWords,
+			"ext_model_mode": extMode,
+			"meta_info":      parsed,
+			"media_info":     media,
 		},
 	})
 }

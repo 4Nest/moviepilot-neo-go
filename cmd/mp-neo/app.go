@@ -957,6 +957,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
 		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL":
 			applySiteNetworkConfig(c, database, cfgMgr, siteSentinel, sched)
+		case "ExtModelConfig":
+			if extClient != nil {
+				extClient.UpdateConfig(api.LoadExtModelConfig(c, database))
+			}
 		}
 	})
 
@@ -1004,6 +1008,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		notifier,
 		filterEngine,
 		lexEngine,
+		extClient,
 		tmdbCli,
 		tvdbCli,
 		transferChain,
@@ -4193,6 +4198,7 @@ func bindConfigHotReload(
 	notifier *notify.Dispatcher,
 	filterEngine *filter.Engine,
 	lexEngine *metainfo.Engine,
+	extClient *extmodel.Client,
 	tmdbCli *metadata.TMDBClient,
 	tvdbCli *metadata.TVDBClient,
 	transferChain *chain.TransferChain,
@@ -4260,6 +4266,10 @@ func bindConfigHotReload(
 				}
 			case "CustomIdentifiers", "CustomReleaseGroups", "ContentVariantRules", "EpisodeFormatRules", "WordsSyncSources", "Customization", "CustomizationMarkers":
 				reloadLex = true
+			case "ExtModelConfig":
+				if extClient != nil && database != nil {
+					extClient.UpdateConfig(api.LoadExtModelConfig(ctx, database))
+				}
 			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
 			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL":

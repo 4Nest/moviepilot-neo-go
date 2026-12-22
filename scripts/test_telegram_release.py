@@ -10,6 +10,7 @@ from scripts.telegram_release import (
     GHCR_IMAGE,
     RELEASE_CHANNEL,
     RICH_MAX_HTML_LENGTH,
+    build_custom_channel_payloads,
     build_release_payload,
     build_rich_release_payload,
     main,
@@ -108,6 +109,30 @@ class TelegramReleaseTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(main(["check", "--mode", "rich", "--response-file", str(resp_file)]), 0)
+
+    def test_cli_prepare_custom_and_tslm_guide_valid(self) -> None:
+        guide_path = Path(__file__).resolve().parent.parent / "docs" / "announcements" / "tslm-v2-guide.json"
+        self.assertTrue(guide_path.is_file(), f"缺少 TSLM 专题推文文件: {guide_path}")
+        raw = json.loads(guide_path.read_text(encoding="utf-8"))
+        rich_payload, legacy_payload = build_custom_channel_payloads(raw)
+        self.assertEqual(rich_payload["chat_id"], RELEASE_CHANNEL)
+        self.assertIn("ghcr.io/4nest/tslm-v2:latest", rich_payload["rich_message"]["html"])
+        self.assertNotIn("<blockquote", rich_payload["rich_message"]["html"])
+        self.assertEqual(legacy_payload["parse_mode"], "HTML")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            legacy_out = tmp / "custom-legacy.json"
+            rich_out = tmp / "custom-rich.json"
+            rc = main([
+                "prepare-custom",
+                "--post-file", str(guide_path),
+                "--output", str(legacy_out),
+                "--rich-output", str(rich_out),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertIn("rich_message", json.loads(rich_out.read_text(encoding="utf-8")))
+            self.assertIn("text", json.loads(legacy_out.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":

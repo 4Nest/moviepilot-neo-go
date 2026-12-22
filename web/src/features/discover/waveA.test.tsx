@@ -384,6 +384,10 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
             season_episode: 'S01 E01',
             resource_pix: '1080p',
             dialect: 'anime',
+            source_engine: 'hybrid',
+            ext_model_used: true,
+            ext_model_applied: true,
+            ext_model_protocol: 'tslm_v2',
             overall_confidence: 0.96,
             dv_profile: 'P8.1',
             apply_words: ['Frieren => 葬送的芙莉莲'],
@@ -486,6 +490,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       )
     })
     expect((await screen.findAllByText(/P8\.1/)).length).toBeGreaterThan(0)
+    expect(screen.getByText('模型: NeoLex + TSLM v2')).toBeInTheDocument()
+    expect(screen.getByText('动漫组格式')).toBeInTheDocument()
     expect(screen.getByText('Frieren => 葬送的芙莉莲')).toBeInTheDocument()
     expect(
       await screen.findByText('动漫/葬送的芙莉莲 (2023)/Season 1/葬送的芙莉莲 - S01E01.mkv'),

@@ -4441,5 +4441,21 @@ func LoadExtModelConfig(ctx context.Context, database *db.DB) extmodel.Config {
 	if th, ok := m["confidence_threshold"].(float64); ok && th > 0 && th <= 1 {
 		cfg.ConfidenceThreshold = th
 	}
+	var timeoutMs int64
+	switch tv := m["timeout_ms"].(type) {
+	case float64:
+		timeoutMs = int64(tv)
+	case int:
+		timeoutMs = int64(tv)
+	case int64:
+		timeoutMs = tv
+	case string:
+		if parsed, perr := strconv.ParseInt(strings.TrimSpace(tv), 10, 64); perr == nil {
+			timeoutMs = parsed
+		}
+	}
+	if timeoutMs >= 200 && timeoutMs <= 30000 {
+		cfg.Timeout = time.Duration(timeoutMs) * time.Millisecond
+	}
 	return cfg
 }
