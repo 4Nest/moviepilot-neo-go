@@ -647,17 +647,20 @@ type NotifyButton struct {
 
 // NotifyMessageRequest 发送或原地编辑通知请求。
 type NotifyMessageRequest struct {
-	Channel   string           `json:"channel,omitempty"` // telegram | wechat | apppush | webhook
-	Source    string           `json:"source,omitempty"`
-	MType     string           `json:"mtype,omitempty"`
-	Title     string           `json:"title"`
-	Text      string           `json:"text"`
-	Image     string           `json:"image,omitempty"`
-	Link      string           `json:"link,omitempty"`
-	UserID    string           `json:"userid,omitempty"`
-	ChatID    string           `json:"chat_id,omitempty"`
-	MessageID string           `json:"message_id,omitempty"`
-	Buttons   [][]NotifyButton `json:"buttons,omitempty"`
+	Channel    string           `json:"channel,omitempty"` // telegram | wechat | apppush | webhook
+	Source     string           `json:"source,omitempty"`
+	MType      string           `json:"mtype,omitempty"`
+	Title      string           `json:"title"`
+	Text       string           `json:"text"`
+	Image      string           `json:"image,omitempty"`
+	ImageData  []byte           `json:"image_data,omitempty"` // 可选：直接上传的二进制图片字节（PNG/JPEG/WebP），无需外网 URL
+	ImageName  string           `json:"image_name,omitempty"` // 可选：图片文件名，如 annual-report.png
+	ForcePlain bool             `json:"force_plain,omitempty"`
+	Link       string           `json:"link,omitempty"`
+	UserID     string           `json:"userid,omitempty"`
+	ChatID     string           `json:"chat_id,omitempty"`
+	MessageID  string           `json:"message_id,omitempty"`
+	Buttons    [][]NotifyButton `json:"buttons,omitempty"`
 }
 
 // NotifySendResponse 返回发信渠道与用于后续原地编辑的 message_id。

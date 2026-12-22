@@ -1058,7 +1058,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		var req pluginsdk.NotifyMessageRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 12<<20)).Decode(&req); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
@@ -1089,7 +1089,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			return
 		}
 		var req pluginsdk.NotifyMessageRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 12<<20)).Decode(&req); err != nil {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}

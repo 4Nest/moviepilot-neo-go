@@ -195,6 +195,8 @@ type NotificationMessage struct {
 	Title        string           `json:"title"`
 	Text         string           `json:"text"`
 	Image        string           `json:"image,omitempty"`
+	ImageData    []byte           `json:"image_data,omitempty"` // 可选：直接随消息上传的二进制图片（用于本地生成的海报/卡片）
+	ImageName    string           `json:"image_name,omitempty"`
 	Link         string           `json:"link,omitempty"`
 	UserID       string           `json:"userid,omitempty"`
 	Username     string           `json:"username,omitempty"`
