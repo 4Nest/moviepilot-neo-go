@@ -111,6 +111,13 @@ type AuditStrmCursorStore interface {
 	DeleteStrmByPath(ctx context.Context, strmPath string) error
 }
 
+// AuditScopedStrmCursorStore 可选按作用域健康根目录路径前缀游标扫描接口（由 internal/db.DB 实现），
+// 仅按健康根前缀分页读取最小审计投影字段，避免反向审计拉取映射范围外全库记录。
+type AuditScopedStrmCursorStore interface {
+	ListStrmAuditEntriesByPathPrefixAfter(ctx context.Context, pathPrefix, afterStrmPath string, limit int) ([]domain.StrmAuditEntry, error)
+	DeleteStrmByPath(ctx context.Context, strmPath string) error
+}
+
 // CloudBatchCheckResult 表示批量云端存在性校验的单条结果。
 type CloudBatchCheckResult struct {
 	Exists      bool
@@ -693,7 +700,15 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	// 多根独立 Fail-Closed 保护：按各根目录独立追踪 os.Stat、WalkDir I/O 错误与非空状态，
 	// 任意异常或空盘根严格跳过反向清理，绝不误删掉盘卷的 strm_record，同时不影响其他健康卷。
 	if walkErrFinal == nil && anyHealthyRoot && ctx.Err() == nil {
-		if cursorStore, ok := a.store.(AuditStrmCursorStore); ok && cursorStore != nil {
+		var deleteByPath func(context.Context, string) error
+		scopedStore, hasScopedCursor := a.store.(AuditScopedStrmCursorStore)
+		legacyStore, hasLegacyCursor := a.store.(AuditStrmCursorStore)
+		if hasScopedCursor && scopedStore != nil {
+			deleteByPath = scopedStore.DeleteStrmByPath
+		} else if hasLegacyCursor && legacyStore != nil {
+			deleteByPath = legacyStore.DeleteStrmByPath
+		}
+		if deleteByPath != nil {
 			resolveRootRel := func(cleanStrm string) (string, string, bool) {
 				bestRoot := ""
 				for _, r := range scanRoots {
@@ -715,86 +730,140 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				slug string
 				fid  string
 			}
-			firstByKey := make(map[dupKey]domain.StrmRecord)
-			dupGroups := make(map[dupKey][]domain.StrmRecord)
+			firstByKey := make(map[dupKey]domain.StrmAuditEntry)
+			dupGroups := make(map[dupKey][]domain.StrmAuditEntry)
 
-			var afterID int64
-			for {
-				if ctx.Err() != nil {
-					walkErrFinal = ctx.Err()
-					break
+			processReverseEntry := func(entry domain.StrmAuditEntry) {
+				cleanP := filepath.Clean(strings.TrimSpace(entry.StrmPath))
+				if cleanP == "" || cleanP == "." {
+					return
 				}
-				recs, lerr := cursorStore.ListStrmRecordsAfterID(ctx, afterID, auditBatchSize)
-				if lerr != nil {
-					recordCheckError(len(report.Partitions)-1, "", fmt.Errorf("反向扫描 strm_record 失败: %w", lerr))
-					break
+				// 即使 SQL 按最小健康父根收敛范围，内存中仍必须按全部 scanRoots 做最长前缀匹配与嵌套异常子根 Fail-Closed 拦截
+				matchedRoot, rel, inScope := resolveRootRel(cleanP)
+				if !inScope || !isRootHealthyForReverseCleanup(matchedRoot) {
+					return
 				}
-				if len(recs) == 0 {
-					break
-				}
-				for _, rec := range recs {
-					if rec.ID > afterID {
-						afterID = rec.ID
-					}
-					cleanP := filepath.Clean(strings.TrimSpace(rec.StrmPath))
-					if cleanP == "" || cleanP == "." {
-						continue
-					}
-					matchedRoot, rel, inScope := resolveRootRel(cleanP)
-					if !inScope || !isRootHealthyForReverseCleanup(matchedRoot) {
-						continue
-					}
-					partName := classify(rel)
-					pIdx := indexByPart[partName]
+				partName := classify(rel)
+				pIdx := indexByPart[partName]
 
-					if _, seen := seenDiskStrms[cleanP]; !seen {
-						if a.writer != nil && a.writer.IsPendingCommit(cleanP) {
-							continue
+				if _, seen := seenDiskStrms[cleanP]; !seen {
+					if a.writer != nil && a.writer.IsPendingCommit(cleanP) {
+						return
+					}
+					if _, statErr := os.Lstat(cleanP); os.IsNotExist(statErr) {
+						finding := AuditFinding{
+							Partition: partName,
+							StrmPath:  entry.StrmPath,
+							CloudPath: entry.CloudPath,
+							Reason:    "disk_missing",
 						}
-						if _, statErr := os.Lstat(cleanP); os.IsNotExist(statErr) {
-							finding := AuditFinding{
-								Partition: partName,
-								StrmPath:  rec.StrmPath,
-								CloudPath: rec.CloudPath,
-								Reason:    "disk_missing",
+						if !dryRun {
+							if a.writer != nil {
+								a.writer.RecordSelfDelete(cleanP)
 							}
-							if !dryRun {
-								if a.writer != nil {
-									a.writer.RecordSelfDelete(cleanP)
-								}
-								if derr := cursorStore.DeleteStrmByPath(ctx, rec.StrmPath); derr != nil {
-									recordCheckError(pIdx, cleanP, fmt.Errorf("清理 DB 僵尸 strm_record 失败: %w", derr))
-									continue
-								}
-								finding.Cleaned = true
-								report.TotalClean++
-								report.Partitions[pIdx].Cleaned++
+							if derr := deleteByPath(ctx, entry.StrmPath); derr != nil {
+								recordCheckError(pIdx, cleanP, fmt.Errorf("清理 DB 僵尸 strm_record 失败: %w", derr))
+								return
 							}
-							report.TotalDead++
-							report.Partitions[pIdx].DeadLinks++
-							report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
-							continue
+							finding.Cleaned = true
+							report.TotalClean++
+							report.Partitions[pIdx].Cleaned++
 						}
-					}
-
-					// 仍在磁盘上的非分享记录：按 (storage_slug, remote_file_id) 检测共享 ID 重复旧路径
-					if strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == "" {
-						slug := strings.ToLower(strings.TrimSpace(rec.StorageSlug))
-						if slug == "" {
-							slug = "u115"
-						}
-						dk := dupKey{slug: slug, fid: strings.TrimSpace(rec.RemoteFileID)}
-						if grp, exists := dupGroups[dk]; exists {
-							dupGroups[dk] = append(grp, rec)
-						} else if first, seenFirst := firstByKey[dk]; seenFirst {
-							dupGroups[dk] = []domain.StrmRecord{first, rec}
-						} else {
-							firstByKey[dk] = rec
-						}
+						report.TotalDead++
+						report.Partitions[pIdx].DeadLinks++
+						report.Partitions[pIdx].Findings = append(report.Partitions[pIdx].Findings, finding)
+						return
 					}
 				}
-				if len(recs) < auditBatchSize {
-					break
+
+				// 仍在磁盘上的非分享记录：按 (storage_slug, remote_file_id) 检测共享 ID 重复旧路径
+				if strings.TrimSpace(entry.RemoteFileID) != "" && strings.TrimSpace(entry.ShareCode) == "" {
+					slug := strings.ToLower(strings.TrimSpace(entry.StorageSlug))
+					if slug == "" {
+						slug = "u115"
+					}
+					dk := dupKey{slug: slug, fid: strings.TrimSpace(entry.RemoteFileID)}
+					if grp, exists := dupGroups[dk]; exists {
+						dupGroups[dk] = append(grp, entry)
+					} else if first, seenFirst := firstByKey[dk]; seenFirst {
+						dupGroups[dk] = []domain.StrmAuditEntry{first, entry}
+					} else {
+						firstByKey[dk] = entry
+					}
+				}
+			}
+
+			if hasScopedCursor && scopedStore != nil {
+				healthyRaw := make([]string, 0, len(scanRoots))
+				for _, root := range scanRoots {
+					if isRootHealthyForReverseCleanup(root) {
+						healthyRaw = append(healthyRaw, root)
+					}
+				}
+				healthyPrefixes := collapseStrmRootPrefixes(healthyRaw)
+				for _, rootPrefix := range healthyPrefixes {
+					if ctx.Err() != nil {
+						walkErrFinal = ctx.Err()
+						break
+					}
+					afterPath := ""
+					for {
+						if ctx.Err() != nil {
+							walkErrFinal = ctx.Err()
+							break
+						}
+						entries, lerr := scopedStore.ListStrmAuditEntriesByPathPrefixAfter(ctx, rootPrefix, afterPath, auditBatchSize)
+						if lerr != nil {
+							recordCheckError(len(report.Partitions)-1, "", fmt.Errorf("反向扫描 strm_record 失败: %w", lerr))
+							break
+						}
+						if len(entries) == 0 {
+							break
+						}
+						for _, entry := range entries {
+							processReverseEntry(entry)
+						}
+						nextAfter := entries[len(entries)-1].StrmPath
+						if len(entries) < auditBatchSize || nextAfter == "" || nextAfter <= afterPath {
+							break
+						}
+						afterPath = nextAfter
+					}
+					if walkErrFinal != nil {
+						break
+					}
+				}
+			} else {
+				var afterID int64
+				for {
+					if ctx.Err() != nil {
+						walkErrFinal = ctx.Err()
+						break
+					}
+					recs, lerr := legacyStore.ListStrmRecordsAfterID(ctx, afterID, auditBatchSize)
+					if lerr != nil {
+						recordCheckError(len(report.Partitions)-1, "", fmt.Errorf("反向扫描 strm_record 失败: %w", lerr))
+						break
+					}
+					if len(recs) == 0 {
+						break
+					}
+					for _, rec := range recs {
+						if rec.ID > afterID {
+							afterID = rec.ID
+						}
+						processReverseEntry(domain.StrmAuditEntry{
+							StrmPath:     rec.StrmPath,
+							StorageSlug:  rec.StorageSlug,
+							RemoteFileID: rec.RemoteFileID,
+							PickCode:     rec.PickCode,
+							ShareCode:    rec.ShareCode,
+							CloudPath:    rec.CloudPath,
+						})
+					}
+					if len(recs) < auditBatchSize {
+						break
+					}
 				}
 			}
 
@@ -804,25 +873,22 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				if len(grp) <= 1 || ctx.Err() != nil {
 					continue
 				}
-				entries := make([]domain.StrmAuditEntry, len(grp))
-				for i, r := range grp {
-					entries[i] = domain.StrmAuditEntry{
-						StrmPath:     r.StrmPath,
-						StorageSlug:  r.StorageSlug,
-						RemoteFileID: r.RemoteFileID,
-						PickCode:     r.PickCode,
-						ShareCode:    r.ShareCode,
-						CloudPath:    r.CloudPath,
-					}
-				}
 				var checkRes []CloudBatchCheckResult
 				var grpErr error
 				if batchChecker != nil {
-					checkRes, grpErr = batchChecker(ctx, entries)
+					checkRes, grpErr = batchChecker(ctx, grp)
 				} else if checker != nil {
 					checkRes = make([]CloudBatchCheckResult, len(grp))
-					for i := range grp {
-						ex, pc, cerr := checker(ctx, &grp[i])
+					for i, e := range grp {
+						rec := domain.StrmRecord{
+							StrmPath:     e.StrmPath,
+							StorageSlug:  e.StorageSlug,
+							RemoteFileID: e.RemoteFileID,
+							PickCode:     e.PickCode,
+							ShareCode:    e.ShareCode,
+							CloudPath:    e.CloudPath,
+						}
+						ex, pc, cerr := checker(ctx, &rec)
 						checkRes[i] = CloudBatchCheckResult{Exists: ex, NewPickCode: pc, Err: cerr}
 					}
 				}
@@ -882,13 +948,13 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 						if a.writer != nil {
 							if derr := a.writer.SafeDeleteStrm(ctx, stale.StrmPath); derr == nil || os.IsNotExist(derr) {
 								if os.IsNotExist(derr) {
-									_ = cursorStore.DeleteStrmByPath(ctx, stale.StrmPath)
+									_ = deleteByPath(ctx, stale.StrmPath)
 								}
 								cleanedOK = true
 							} else {
 								recordCheckError(pIdx, staleClean, fmt.Errorf("清理重复 remote_file_id 旧 STRM 失败: %w", derr))
 							}
-						} else if derr := cursorStore.DeleteStrmByPath(ctx, stale.StrmPath); derr == nil {
+						} else if derr := deleteByPath(ctx, stale.StrmPath); derr == nil {
 							cleanedOK = true
 						} else {
 							recordCheckError(pIdx, staleClean, fmt.Errorf("清理重复 remote_file_id 旧记录失败: %w", derr))
