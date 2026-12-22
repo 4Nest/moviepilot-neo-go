@@ -1507,6 +1507,7 @@ func assertExtensionTablesPG(t *testing.T, ctx context.Context, d *DB) {
 	// Audit Batch 3 (B-11) PG17 验证：5 处前缀 LIKE 对应 *_pattern_ops 索引与 pending_mi_slug 联合索引全部就位
 	for _, wantIdx := range []string{
 		"idx_strm_record_strm_path_pattern",
+		"idx_strm_record_strm_path_c",
 		"idx_strm_record_storage_cloud_path_pattern",
 		"idx_strm_record_cloud_path_pattern",
 		"idx_cloud_file_cache_storage_cloud_path_pattern",
@@ -1515,7 +1516,38 @@ func assertExtensionTablesPG(t *testing.T, ctx context.Context, d *DB) {
 	} {
 		var idxName string
 		if err := d.QueryRow(ctx, `SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?`, wantIdx).Scan(&idxName); err != nil || idxName != wantIdx {
-			t.Fatalf("PG17 缺少 B-11 性能索引 %s: got=%q err=%v", wantIdx, idxName, err)
+			t.Fatalf("PG17 缺少性能索引 %s: got=%q err=%v", wantIdx, idxName, err)
+		}
+	}
+
+	// Issue #250 PG17 作用域查询与 COLLATE "C" 游标分页验证
+	if err := d.UpsertStrmRecord(ctx, &domain.StrmRecord{
+		StrmPath:     "/strm2/Neighbor2.strm",
+		MediaRelPath: "Neighbor2.mkv",
+		StorageSlug:  "u115",
+		RemoteFileID: "pg-fid-neighbor2",
+		PickCode:     "pg-pc-neighbor2",
+		CloudPath:    "/media/Neighbor2.mkv",
+	}); err != nil {
+		t.Fatalf("PG17 写入 /strm2 边界行失败: %v", err)
+	}
+	scopedMap, err := d.LoadStrmRecordsByPathPrefixes(ctx, []string{"/strm"})
+	if err != nil {
+		t.Fatalf("PG17 LoadStrmRecordsByPathPrefixes 失败: %v", err)
+	}
+	if _, leaked := scopedMap["/strm2/Neighbor2.strm"]; leaked {
+		t.Fatalf("PG17 LoadStrmRecordsByPathPrefixes 越界命中了 /strm2")
+	}
+	if scopedMap["/strm/u115/NewPath/SignalZero.strm"] == nil {
+		t.Fatalf("PG17 LoadStrmRecordsByPathPrefixes 漏查了 /strm 下有效记录: %+v", scopedMap)
+	}
+	auditPage, err := d.ListStrmAuditEntriesByPathPrefixAfter(ctx, "/strm", "", 50)
+	if err != nil || len(auditPage) == 0 {
+		t.Fatalf("PG17 ListStrmAuditEntriesByPathPrefixAfter 失败: len=%d err=%v", len(auditPage), err)
+	}
+	for _, item := range auditPage {
+		if strings.HasPrefix(item.StrmPath, "/strm2/") {
+			t.Fatalf("PG17 游标分页越界命中 /strm2: %+v", item)
 		}
 	}
 }

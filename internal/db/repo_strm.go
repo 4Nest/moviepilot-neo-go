@@ -1,12 +1,14 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -960,6 +962,236 @@ func (d *DB) LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error
 		if r != nil {
 			out = append(out, *r)
 		}
+	}
+	return out, rows.Err()
+}
+
+const strmMatchProjectionCols = `strm_path, media_rel_path, storage_slug, remote_file_id, pick_code, share_code, share_receive_code, cloud_path, file_size, sha1, source, transfer_id, cloud_uploaded`
+
+func scanStrmMatchRecord(row interface{ Scan(...any) error }) (*domain.StrmRecord, error) {
+	var r domain.StrmRecord
+	var remoteID, pickCode, shareCode, shareRecv, sha1, source sql.NullString
+	var fileSize, transferID sql.NullInt64
+	var cloudUploaded sql.NullBool
+	if err := row.Scan(
+		&r.StrmPath, &r.MediaRelPath, &r.StorageSlug,
+		&remoteID, &pickCode, &shareCode, &shareRecv, &r.CloudPath,
+		&fileSize, &sha1, &source, &transferID, &cloudUploaded,
+	); err != nil {
+		return nil, err
+	}
+	r.RemoteFileID = remoteID.String
+	r.PickCode = pickCode.String
+	r.ShareCode = shareCode.String
+	r.ShareReceiveCode = shareRecv.String
+	r.FileSize = fileSize.Int64
+	r.SHA1 = sha1.String
+	r.Source = source.String
+	if transferID.Valid {
+		v := transferID.Int64
+		r.TransferID = &v
+	}
+	r.CloudUploaded = cloudUploaded.Bool
+	return &r, nil
+}
+
+func normalizeStrmPathPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return ""
+	}
+	p := filepath.Clean(trimmed)
+	if p == "" || p == "." || p == "/" || p == `\` || p == filepath.Dir(p) {
+		return ""
+	}
+	return p
+}
+
+func strmPathPrefixBounds(p string) (sep, childStart, nextBound string) {
+	sep = "/"
+	if strings.Contains(p, `\`) && !strings.Contains(p, "/") {
+		sep = `\`
+	}
+	childStart = p + sep
+	nextBound = p + string(byte(sep[0]+1))
+	return sep, childStart, nextBound
+}
+
+func collapseStrmPathPrefixes(prefixes []string) []string {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	normed := make([]string, 0, len(prefixes))
+	for _, raw := range prefixes {
+		if p := normalizeStrmPathPrefix(raw); p != "" {
+			normed = append(normed, p)
+		}
+	}
+	if len(normed) == 0 {
+		return nil
+	}
+	slices.SortFunc(normed, func(a, b string) int {
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	kept := make([]string, 0, len(normed))
+	for _, p := range normed {
+		sep, _, _ := strmPathPrefixBounds(p)
+		covered := false
+		for _, exist := range kept {
+			existSep, _, _ := strmPathPrefixBounds(exist)
+			if existSep != sep {
+				continue
+			}
+			if p == exist || strings.HasPrefix(p, exist+existSep) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, p)
+		}
+	}
+	return kept
+}
+
+// LoadStrmRecordsByPathPrefixes 按作用域目录前缀集合加载 STRM 生成器比对所需的最小字段投影，
+// 直接写入按规范化 strm_path 索引的结果 map，避免全表扫描与冗余列/二次拷贝分配。
+func (d *DB) LoadStrmRecordsByPathPrefixes(ctx context.Context, pathPrefixes []string) (map[string]*domain.StrmRecord, error) {
+	out := make(map[string]*domain.StrmRecord)
+	prefixes := collapseStrmPathPrefixes(pathPrefixes)
+	if len(prefixes) == 0 {
+		return out, nil
+	}
+	likeEscaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	for _, p := range prefixes {
+		sep, childStart, nextBound := strmPathPrefixBounds(p)
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if d.Dialect == DialectSQLite {
+			rows, err = d.Query(ctx,
+				`SELECT `+strmMatchProjectionCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?)`,
+				p, childStart, nextBound,
+			)
+		} else {
+			escaped := likeEscaper.Replace(p)
+			rows, err = d.Query(ctx,
+				`SELECT `+strmMatchProjectionCols+` FROM strm_record WHERE strm_path = ? OR strm_path LIKE ? ESCAPE '\'`,
+				p, escaped+sep+"%",
+			)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			r, serr := scanStrmMatchRecord(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			if r != nil && r.StrmPath != "" {
+				out[filepath.Clean(r.StrmPath)] = r
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return nil, rerr
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// ListStrmAuditEntriesByPathPrefixAfter 按作用域目录前缀与 strm_path 字节序游标分批读取审计最小投影条目。
+// SQLite 利用 strm_path 唯一索引（BINARY）执行严格前缀范围扫描，PostgreSQL 利用 idx_strm_record_strm_path_c (COLLATE "C") 执行有序 Index Scan。
+func (d *DB) ListStrmAuditEntriesByPathPrefixAfter(ctx context.Context, pathPrefix, afterStrmPath string, limit int) ([]domain.StrmAuditEntry, error) {
+	p := normalizeStrmPathPrefix(pathPrefix)
+	if p == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 2000 {
+		limit = 1000
+	}
+	_, childStart, nextBound := strmPathPrefixBounds(p)
+	after := strings.TrimSpace(afterStrmPath)
+	if after >= nextBound {
+		return []domain.StrmAuditEntry{}, nil
+	}
+
+	const cols = `strm_path, storage_slug, remote_file_id, pick_code, share_code, cloud_path`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if d.Dialect == DialectSQLite {
+		switch {
+		case after == "" || after < p:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM (`+
+					`SELECT `+cols+` FROM strm_record WHERE strm_path = ? `+
+					`UNION ALL `+
+					`SELECT * FROM (SELECT `+cols+` FROM strm_record WHERE strm_path >= ? AND strm_path < ? ORDER BY strm_path ASC LIMIT ?)`+
+					`) LIMIT ?`,
+				p, childStart, nextBound, limit, limit,
+			)
+		case after < childStart:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM strm_record WHERE strm_path >= ? AND strm_path < ? ORDER BY strm_path ASC LIMIT ?`,
+				childStart, nextBound, limit,
+			)
+		default:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM strm_record WHERE strm_path > ? AND strm_path < ? ORDER BY strm_path ASC LIMIT ?`,
+				after, nextBound, limit,
+			)
+		}
+	} else {
+		switch {
+		case after == "" || after < p:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM (`+
+					`(SELECT `+cols+` FROM strm_record WHERE strm_path = ?) `+
+					`UNION ALL `+
+					`(SELECT `+cols+` FROM strm_record WHERE strm_path COLLATE "C" >= ? AND strm_path COLLATE "C" < ? ORDER BY strm_path COLLATE "C" ASC LIMIT ?)`+
+					`) AS scoped LIMIT ?`,
+				p, childStart, nextBound, limit, limit,
+			)
+		case after < childStart:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM strm_record WHERE strm_path COLLATE "C" >= ? AND strm_path COLLATE "C" < ? ORDER BY strm_path COLLATE "C" ASC LIMIT ?`,
+				childStart, nextBound, limit,
+			)
+		default:
+			rows, err = d.Query(ctx,
+				`SELECT `+cols+` FROM strm_record WHERE strm_path COLLATE "C" > ? AND strm_path COLLATE "C" < ? ORDER BY strm_path COLLATE "C" ASC LIMIT ?`,
+				after, nextBound, limit,
+			)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	initCap := limit
+	if initCap > 32 {
+		initCap = 32
+	}
+	out := make([]domain.StrmAuditEntry, 0, initCap)
+	for rows.Next() {
+		var e domain.StrmAuditEntry
+		var remoteID, pickCode, shareCode sql.NullString
+		if serr := rows.Scan(&e.StrmPath, &e.StorageSlug, &remoteID, &pickCode, &shareCode, &e.CloudPath); serr != nil {
+			return nil, serr
+		}
+		e.RemoteFileID = remoteID.String
+		e.PickCode = pickCode.String
+		e.ShareCode = shareCode.String
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

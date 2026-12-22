@@ -1,6 +1,7 @@
 package strm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -409,13 +411,19 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 	var orderedRoots []string
 
 	var existingByPath map[string]*domain.StrmRecord
-	if loader, ok := any(g.store).(strmRecordLoader); ok {
+	if scopedLoader, ok := any(g.store).(strmScopedRecordLoader); ok {
+		preloadRoots := g.collectPreloadRoots(req.Mappings)
+		if len(preloadRoots) == 0 {
+			existingByPath = make(map[string]*domain.StrmRecord)
+		} else if recs, lerr := scopedLoader.LoadStrmRecordsByPathPrefixes(ctx, preloadRoots); lerr == nil {
+			existingByPath = recs
+		}
+	} else if loader, ok := any(g.store).(strmRecordLoader); ok {
 		if recs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
 			existingByPath = make(map[string]*domain.StrmRecord, len(recs))
 			for i := range recs {
-				r := recs[i]
-				if r.StrmPath != "" {
-					existingByPath[filepath.Clean(r.StrmPath)] = &r
+				if recs[i].StrmPath != "" {
+					existingByPath[filepath.Clean(recs[i].StrmPath)] = &recs[i]
 				}
 			}
 		}
@@ -701,8 +709,76 @@ type strmRecordBatchUpserter interface {
 	UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error
 }
 
+type strmScopedRecordLoader interface {
+	LoadStrmRecordsByPathPrefixes(ctx context.Context, pathPrefixes []string) (map[string]*domain.StrmRecord, error)
+}
+
 type strmRecordLoader interface {
 	LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error)
+}
+
+func collapseStrmRootPrefixes(roots []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	normed := make([]string, 0, len(roots))
+	for _, raw := range roots {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if clean == "" || clean == "." || clean == "/" || clean == `\` || clean == filepath.Dir(clean) {
+			continue
+		}
+		normed = append(normed, clean)
+	}
+	if len(normed) == 0 {
+		return nil
+	}
+	slices.SortFunc(normed, func(a, b string) int {
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	sep := string(filepath.Separator)
+	kept := make([]string, 0, len(normed))
+	for _, r := range normed {
+		covered := false
+		for _, exist := range kept {
+			if r == exist || strings.HasPrefix(r, exist+sep) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+func (g *Generator) collectPreloadRoots(mappings []SyncMapping) []string {
+	var defaultRoot string
+	if g != nil && g.writer != nil {
+		defaultRoot = strings.TrimSpace(g.writer.Projector().StrmRoot)
+	}
+	rawRoots := make([]string, 0, len(mappings))
+	for _, m := range mappings {
+		if !m.Enabled {
+			continue
+		}
+		strmRoot := strings.TrimSpace(m.StrmDir)
+		if strmRoot == "" {
+			strmRoot = defaultRoot
+		}
+		if strmRoot == "" {
+			continue
+		}
+		rawRoots = append(rawRoots, strmRoot)
+	}
+	return collapseStrmRootPrefixes(rawRoots)
 }
 
 type strmMediaInfoPendingBatcher interface {

@@ -689,6 +689,9 @@ func (d *DB) Migrate(ctx context.Context) error {
 	if err := d.ensurePostgresPatternOpsIndexes(ctx); err != nil {
 		return fmt.Errorf("初始化 PostgreSQL 前缀模式索引失败: %w", err)
 	}
+	if err := d.ensurePostgresStrmPathCollateCIndex(ctx); err != nil {
+		return fmt.Errorf("初始化 PostgreSQL strm_path COLLATE C 索引失败: %w", err)
+	}
 
 	// 增量维护 strm_record.mediainfo_status 冗余状态列及部分索引（将 ListPendingMediaInfoStrms 从 2.54s 全表 HashJoin 压至 <0.1ms）
 	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err != nil {
@@ -821,6 +824,19 @@ func (d *DB) ensurePostgresPatternOpsIndexes(ctx context.Context) error {
 			}
 			return fmt.Errorf("%w\nSQL: %s", err, ddl)
 		}
+	}
+	return nil
+}
+
+// ensurePostgresStrmPathCollateCIndex 在 PostgreSQL 17 方言下创建 strm_path COLLATE "C" B-Tree 索引，
+// 使按目录前缀范围 + COLLATE "C" 游标分页的反向巡检可直接走有序 Index Scan（零 Seq Scan、零 Sort、零非 C locale 漏行）。
+func (d *DB) ensurePostgresStrmPathCollateCIndex(ctx context.Context) error {
+	if d == nil || d.Dialect != DialectPostgres {
+		return nil
+	}
+	const ddl = `CREATE INDEX IF NOT EXISTS idx_strm_record_strm_path_c ON strm_record (strm_path COLLATE "C")`
+	if _, err := d.Exec(ctx, ddl); err != nil {
+		return fmt.Errorf("%w\nSQL: %s", err, ddl)
 	}
 	return nil
 }
