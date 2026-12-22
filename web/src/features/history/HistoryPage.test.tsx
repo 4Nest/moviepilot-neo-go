@@ -925,4 +925,103 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     getSpy.mockRestore()
     postSpy.mockRestore()
   })
+
+  it('同源记录重试进行中时在原位置替换为进度态，不分裂为顶部与底部两条，全新任务仍正常置顶', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'transfer/queue') {
+        return [
+          {
+            key: 'q-retry-1',
+            title: '战斗之魂[Re] 绝界之空',
+            type: '电视剧',
+            seasons: 'S01',
+            episodes: 'E11',
+            src: '/media/Raw/Battle.Spirits.S01E11.mkv',
+            src_storage: 'local',
+            dest: '/media/Anime/战斗之魂/S01E11.mkv',
+            dest_storage: 'u115',
+            state: 'running',
+            stage_label: '准备整理',
+            progress: 12,
+            total_bytes: 891316440,
+          },
+          {
+            key: 'q-fresh-2',
+            title: '全新入库新番',
+            type: '电视剧',
+            seasons: 'S01',
+            episodes: 'E01',
+            src: '/media/Raw/Brand.New.Show.S01E01.mkv',
+            src_storage: 'local',
+            dest: '/media/Anime/全新入库新番/S01E01.mkv',
+            dest_storage: 'u115',
+            state: 'uploading',
+            stage_label: '上传中',
+            progress: 45,
+            total_bytes: 500000000,
+          },
+        ]
+      }
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 950,
+                title: '前置已完成剧集',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E05',
+                src: '/media/Raw/Before.Show.S01E05.mkv',
+                dest: '/media/Anime/前置已完成剧集/S01E05.mkv',
+                status: true,
+                date: '2026-12-23 00:05:00',
+              },
+              {
+                id: 951,
+                title: '战斗之魂[Re] 绝界之空',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E11',
+                src: '/media/Raw/Battle.Spirits.S01E11.mkv',
+                src_storage: 'local',
+                dest_storage: 'u115',
+                mode: 'upload_115',
+                status: false,
+                errmsg: 'cloud115 上传二次认证失败',
+                date: '2026-12-23 00:04:00',
+              },
+            ],
+            total: 2,
+          },
+        }
+      }
+      return []
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 1. 失败记录被同源进行中任务原地吸收：旧的红字失败告警不再同时出现
+    expect(await screen.findAllByText('战斗之魂[Re] 绝界之空')).toHaveLength(2) // 桌面 1 条 + 移动端 1 条，绝非 4 条
+    expect(screen.queryByText(/cloud115 上传二次认证失败/)).toBeNull()
+
+    // 2. 桌面表格顺序：顶部全新任务(q-fresh-2) -> 前置已完成剧集(#950) -> 原位替换后的战斗之魂(#951)
+    const tableBody = document.querySelector('tbody')
+    expect(tableBody).toBeTruthy()
+    const rowTexts = Array.from(tableBody!.querySelectorAll('tr')).map(tr => tr.textContent || '')
+    expect(rowTexts).toHaveLength(3)
+    expect(rowTexts[0]).toContain('全新入库新番')
+    expect(rowTexts[1]).toContain('前置已完成剧集')
+    expect(rowTexts[2]).toContain('战斗之魂[Re] 绝界之空')
+    expect(rowTexts[2]).toContain('准备整理')
+
+    getSpy.mockRestore()
+  })
 })

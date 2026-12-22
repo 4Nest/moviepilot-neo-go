@@ -1701,7 +1701,9 @@ func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetNa
 		if err != nil {
 			return nil, err
 		}
-		form.Set("pick_code", res.PickCode)
+		if strings.TrimSpace(res.PickCode) != "" {
+			form.Set("pick_code", res.PickCode)
+		}
 		form.Set("sign_key", res.SignKey)
 		form.Set("sign_val", signVal)
 
@@ -1724,7 +1726,11 @@ func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetNa
 		if !bool(env2.State) {
 			detail := firstNonEmptyTip(env2.Error, env2.Message, env2.Msg)
 			if detail == "" {
-				detail = fmt.Sprintf("code=%d errno=%d raw=%s", int64(env2.Code), int64(env2.ErrNo), truncateTip(string(raw2), 200))
+				if int64(env2.Code) == 0 && int64(env2.ErrNo) == 0 {
+					detail = "115 开放平台秒传二次认证上游异常（state=false, code=0），请稍后重试"
+				} else {
+					detail = fmt.Sprintf("code=%d errno=%d raw=%s", int64(env2.Code), int64(env2.ErrNo), truncateTip(string(raw2), 200))
+				}
 			}
 			return nil, fmt.Errorf("cloud115 上传二次认证失败: %s", detail)
 		}

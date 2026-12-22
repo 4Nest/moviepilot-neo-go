@@ -254,6 +254,12 @@ function toHistorySeed(item: TransferHistoryItem): ReorganizeHistorySeed {
   }
 }
 
+function normalizeTransferSrcKey(raw?: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  return trimmed.replace(/\\/g, '/').replace(/\/+/g, '/')
+}
+
 function getApiFailureMessage(res: unknown, fallback: string): string | null {
   if (res && typeof res === 'object' && (res as ApiWriteResult).success === false) {
     const msg = (res as ApiWriteResult).message
@@ -514,7 +520,7 @@ export default function HistoryPage() {
         return
       }
       toast.success(res?.message || '已加入整理队列，正在后台重试')
-      void queryClient.invalidateQueries({ queryKey: ['transfer', 'queue'] })
+      void queryClient.refetchQueries({ queryKey: ['transfer', 'queue'] })
       void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '重新整理提交失败')
@@ -825,6 +831,40 @@ export default function HistoryPage() {
   })
 
   const rows = useMemo(() => historyQ.data?.list || [], [historyQ.data?.list])
+
+  // 点重试时将同源进行中任务原地吸附到原历史条目位置，绝不分裂为「顶部新进度条 + 底部旧失败卡」两条；
+  // 仅当队列任务与当前页任何记录的 src 均不重合时，才作为全新任务置顶展示。
+  const { inlineActiveByRowId, topActiveQueueItems } = useMemo(() => {
+    const bySrc = new Map<string, ActiveTransferQueueItem>()
+    for (const qItem of activeQueueItems) {
+      const k = normalizeTransferSrcKey(qItem.src)
+      if (k && !bySrc.has(k)) {
+        bySrc.set(k, qItem)
+      }
+    }
+    const inlineMap = new Map<number, ActiveTransferQueueItem>()
+    const absorbedKeys = new Set<string>()
+    for (const row of rows) {
+      if (row.status) continue
+      const k = normalizeTransferSrcKey(row.src)
+      const matched = k ? bySrc.get(k) : undefined
+      if (matched && !absorbedKeys.has(matched.key)) {
+        inlineMap.set(row.id, matched)
+        absorbedKeys.add(matched.key)
+      }
+    }
+    for (const row of rows) {
+      if (inlineMap.has(row.id)) continue
+      const k = normalizeTransferSrcKey(row.src)
+      const matched = k ? bySrc.get(k) : undefined
+      if (matched && !absorbedKeys.has(matched.key)) {
+        inlineMap.set(row.id, matched)
+        absorbedKeys.add(matched.key)
+      }
+    }
+    const topItems = visibleActiveQueueItems.filter(qItem => !absorbedKeys.has(qItem.key))
+    return { inlineActiveByRowId: inlineMap, topActiveQueueItems: topItems }
+  }, [activeQueueItems, rows, visibleActiveQueueItems])
   const total = historyQ.data?.total || 0
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
   const effectivePage = Math.min(page, totalPages)
@@ -1132,6 +1172,10 @@ export default function HistoryPage() {
   }
 
   const renderDesktopRow = (item: TransferHistoryItem) => {
+    const inlineActive = inlineActiveByRowId.get(item.id)
+    if (inlineActive) {
+      return renderActiveQueueDesktopRow(inlineActive, `inline-${item.id}`)
+    }
     const checked = Boolean(selectedIds[item.id])
     const srcSplit = splitPathDirAndName(item.src)
     const destSplit = splitPathDirAndName(item.dest)
@@ -1504,7 +1548,7 @@ export default function HistoryPage() {
     )
   }
 
-  const renderActiveQueueDesktopRow = (qItem: ActiveTransferQueueItem) => {
+  const renderActiveQueueDesktopRow = (qItem: ActiveTransferQueueItem, keyOverride?: string) => {
     const badge = getStageBadgeMeta(qItem)
     const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
     const isCloudUploading = qItem.state === 'uploading' || qItem.state === 'completing'
@@ -1575,7 +1619,7 @@ export default function HistoryPage() {
 
     return (
       <tr
-        key={`active-${qItem.key}`}
+        key={keyOverride || `active-${qItem.key}`}
         data-testid="history-active-transfer-row"
         className="border-b border-[var(--border-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-middle"
       >
@@ -2041,7 +2085,7 @@ export default function HistoryPage() {
                 </tr>
               </thead>
               <tbody>
-                {visibleActiveQueueItems.map(qItem => renderActiveQueueDesktopRow(qItem))}
+                {topActiveQueueItems.map(qItem => renderActiveQueueDesktopRow(qItem))}
                 {groupMode
                   ? groupedRows.map(group => {
                       const collapsed = Boolean(collapsedGroups[group.title])
@@ -2312,141 +2356,151 @@ export default function HistoryPage() {
           </div>
         ) : (
           <div className="space-y-3">
-            {visibleActiveQueueItems.map(qItem => {
-              const badge = getStageBadgeMeta(qItem)
-              const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
-              const isCloudUploading = qItem.state === 'uploading' || qItem.state === 'completing'
-              const isLocalTransfer = qItem.state === 'moving' || qItem.state === 'copying'
-              const isWaiting = qItem.state === 'waiting_rapid'
-              const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
-              const speedText = formatSpeed(qItem.speed_bps)
-              const etaText = formatDurationShort(qItem.eta_seconds)
-              const totalBytes = qItem.total_bytes || 0
-              const uploadedBytes = qItem.uploaded_bytes || 0
-              const hasByteProgress = isCloudUploading || (isLocalTransfer && (pct > 0 || uploadedBytes > 0))
-              const isIndeterminate = isChecking || ((isLocalTransfer || qItem.state === 'running') && !hasByteProgress)
-              const synthItem: TransferHistoryItem = {
-                id: -1,
-                title: qItem.title,
-                type: qItem.type,
-                image: qItem.image,
-                seasons: qItem.seasons,
-                episodes: qItem.episodes,
-                src: qItem.src,
-                dest: qItem.dest,
-                category: qItem.category,
-                status: true,
-              }
-              const episodeMeta = getSeasonEpisodeTagMeta(synthItem)
-              const destName = splitPathDirAndName(qItem.dest || qItem.src).name
-              const isBusy = queueBusyKey === qItem.key
-              const metricPrefix = [
-                speedText,
-                etaText ? `剩余 ${etaText}` : '',
-                qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ')
-              return (
-                <div
-                  key={`m-active-${qItem.key}`}
-                  className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--bg-surface))]"
-                >
-                  <div className="grid grid-cols-[1fr_auto] gap-2 items-start">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
-                        <span className="mp-privacy" title={safeTitle(qItem.title || destName)}>
-                          {qItem.title || destName || '整理中'}
-                        </span>
-                        {episodeMeta.full && (
-                          <span
-                            title={episodeMeta.full}
-                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
-                          >
-                            {episodeMeta.short || episodeMeta.full}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                        <span className={cn('px-1.5 py-[1px] rounded-md mp-text-ui font-medium', badge.className)}>
-                          {badge.label}
-                        </span>
-                        {hasByteProgress && (
-                          <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
-                            {pct.toFixed(1)}%
-                          </span>
-                        )}
-                        {totalBytes > 0 && (
-                          <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
-                            {hasByteProgress && uploadedBytes > 0
-                              ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
-                              : formatBytes(totalBytes, 2)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    {(qItem.can_force_upload || qItem.can_cancel) && (
-                      <div className="flex items-center gap-2">
-                        {qItem.can_force_upload && (
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            className="mp-touch-target"
-                            disabled={isBusy}
-                            onClick={() => forceUploadMut.mutate(qItem.key)}
-                          >
-                            立即上传
-                          </Button>
-                        )}
-                        {qItem.can_cancel && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={isBusy}
-                            onClick={() => setCancelQueueTarget(qItem)}
-                            className="mp-touch-target text-[var(--fg-muted)] hover:text-[var(--status-err)]"
-                          >
-                            取消
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                  </div>
+            {(() => {
+              const renderActiveQueueMobileCard = (qItem: ActiveTransferQueueItem, keyOverride?: string) => {
+                const badge = getStageBadgeMeta(qItem)
+                const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
+                const isCloudUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+                const isLocalTransfer = qItem.state === 'moving' || qItem.state === 'copying'
+                const isWaiting = qItem.state === 'waiting_rapid'
+                const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
+                const speedText = formatSpeed(qItem.speed_bps)
+                const etaText = formatDurationShort(qItem.eta_seconds)
+                const totalBytes = qItem.total_bytes || 0
+                const uploadedBytes = qItem.uploaded_bytes || 0
+                const hasByteProgress = isCloudUploading || (isLocalTransfer && (pct > 0 || uploadedBytes > 0))
+                const isIndeterminate = isChecking || ((isLocalTransfer || qItem.state === 'running') && !hasByteProgress)
+                const synthItem: TransferHistoryItem = {
+                  id: -1,
+                  title: qItem.title,
+                  type: qItem.type,
+                  image: qItem.image,
+                  seasons: qItem.seasons,
+                  episodes: qItem.episodes,
+                  src: qItem.src,
+                  dest: qItem.dest,
+                  category: qItem.category,
+                  status: true,
+                }
+                const episodeMeta = getSeasonEpisodeTagMeta(synthItem)
+                const destName = splitPathDirAndName(qItem.dest || qItem.src).name
+                const isBusy = queueBusyKey === qItem.key
+                const metricPrefix = [
+                  speedText,
+                  etaText ? `剩余 ${etaText}` : '',
+                  qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+                return (
                   <div
-                    role="progressbar"
-                    aria-valuenow={Math.round(pct)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={`${qItem.title || '整理任务'} 进度`}
-                    className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
+                    key={keyOverride || `m-active-${qItem.key}`}
+                    data-testid="history-active-transfer-card"
+                    className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--bg-surface))]"
                   >
-                    {isIndeterminate ? (
-                      <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
-                    ) : isWaiting ? (
-                      <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
-                    ) : (
-                      <div
-                        className={cn(
-                          'h-full rounded-full transition-[width] duration-300 ease-out',
-                          qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
-                        )}
-                        style={{ width: `${Math.max(pct, hasByteProgress ? 2 : 0)}%` }}
-                      />
-                    )}
+                    <div className="grid grid-cols-[1fr_auto] gap-2 items-start">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
+                          <span className="mp-privacy" title={safeTitle(qItem.title || destName)}>
+                            {qItem.title || destName || '整理中'}
+                          </span>
+                          {episodeMeta.full && (
+                            <span
+                              title={episodeMeta.full}
+                              className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] mp-text-ui font-semibold leading-[1.4] tabular-nums"
+                            >
+                              {episodeMeta.short || episodeMeta.full}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                          <span className={cn('px-1.5 py-[1px] rounded-md mp-text-ui font-medium', badge.className)}>
+                            {badge.label}
+                          </span>
+                          {hasByteProgress && (
+                            <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
+                              {pct.toFixed(1)}%
+                            </span>
+                          )}
+                          {totalBytes > 0 && (
+                            <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">
+                              {hasByteProgress && uploadedBytes > 0
+                                ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
+                                : formatBytes(totalBytes, 2)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {(qItem.can_force_upload || qItem.can_cancel) && (
+                        <div className="flex items-center gap-2">
+                          {qItem.can_force_upload && (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              className="mp-touch-target"
+                              disabled={isBusy}
+                              onClick={() => forceUploadMut.mutate(qItem.key)}
+                            >
+                              立即上传
+                            </Button>
+                          )}
+                          {qItem.can_cancel && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onClick={() => setCancelQueueTarget(qItem)}
+                              className="mp-touch-target text-[var(--fg-muted)] hover:text-[var(--status-err)]"
+                            >
+                              取消
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-valuenow={Math.round(pct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={`${qItem.title || '整理任务'} 进度`}
+                      className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
+                    >
+                      {isIndeterminate ? (
+                        <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
+                      ) : isWaiting ? (
+                        <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
+                      ) : (
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-[width] duration-300 ease-out',
+                            qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
+                          )}
+                          style={{ width: `${Math.max(pct, hasByteProgress ? 2 : 0)}%` }}
+                        />
+                      )}
+                    </div>
+                    <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate">
+                      {metricPrefix && <span>{metricPrefix}</span>}
+                      {metricPrefix && destName && <span> · </span>}
+                      {destName && (
+                        <span className="mp-privacy" title={safeTitle(qItem.dest || qItem.src)}>
+                          {destName}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="mp-text-ui text-[var(--fg-muted)] tabular-nums truncate">
-                    {metricPrefix && <span>{metricPrefix}</span>}
-                    {metricPrefix && destName && <span> · </span>}
-                    {destName && (
-                      <span className="mp-privacy" title={safeTitle(qItem.dest || qItem.src)}>
-                        {destName}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-            {rows.map(item => {
+                )
+              }
+
+              return (
+                <>
+                  {topActiveQueueItems.map(qItem => renderActiveQueueMobileCard(qItem))}
+                  {rows.map(item => {
+                    const inlineActive = inlineActiveByRowId.get(item.id)
+                    if (inlineActive) {
+                      return renderActiveQueueMobileCard(inlineActive, `m-inline-${item.id}`)
+                    }
               const checked = Boolean(selectedIds[item.id])
               const expanded = Boolean(mobileExpandedPaths[item.id])
               const isTv = isTvItem(item)
@@ -2729,7 +2783,10 @@ export default function HistoryPage() {
                   </div>
                 </div>
               )
-            })}
+                  })}
+                </>
+              )
+            })()}
 
             {totalPages > 1 && (
               <div className="flex items-center justify-center gap-2 pt-1">
