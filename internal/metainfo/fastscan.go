@@ -427,6 +427,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		firstNonUpperCRPos                                                           = -1
 		effects                                                                      [6]string
 		effectCount                                                                  int
+		tcBrackets                                                                   *tcBracketCache
+		tcBrkState                                                                   uint8
 	)
 
 	addEffect := func(e string) {
@@ -481,7 +483,7 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 				return true
 			}
 			// 排除 [TC] / CHS&TC / 简繁/TC 等繁体字幕标签误判为 Telecine 枪版
-			if e.raw == "tc" && isTraditionalCNSubTCFast(scope, start, end) {
+			if e.raw == "tc" && isTraditionalCNSubTCFastCached(scope, start, end, &tcBrackets, &tcBrkState) {
 				return true
 			}
 			switch e.normalized {
@@ -891,7 +893,175 @@ func isTSFileExtensionFast(scope string, start, end int) bool {
 	return true
 }
 
+type tcBracketKind uint8
+
+const (
+	tcBrkOpenSq tcBracketKind = iota + 1
+	tcBrkCloseSq
+	tcBrkOpenHex
+	tcBrkCloseHex
+	tcBrkOpenParen
+	tcBrkCloseParen
+	tcBrkOpenWideParen
+	tcBrkCloseWideParen
+)
+
+type tcBracketEvent struct {
+	pos        int32
+	matchClose int32
+	kind       tcBracketKind
+}
+
+// tcBracketCache 惰性单遍匹配 scope 内 []/【】/()/（）括号区间，将连续 TC 扫描的括号查找从 O(N^2) 降至均摊 O(1)。
+type tcBracketCache struct {
+	built        bool
+	hasSubPair   bool
+	hasParenPair bool
+	subEvents    []tcBracketEvent
+	parenEvents  []tcBracketEvent
+	subCursor    int
+	parenCursor  int
+}
+
+func (bc *tcBracketCache) ensureBuilt(s string) {
+	if bc.built {
+		return
+	}
+	bc.built = true
+	openSqIdx, openHexIdx := -1, -1
+	openParenIdx, openWideParenIdx := -1, -1
+	n := len(s)
+	for i := 0; i < n; {
+		switch s[i] {
+		case '[':
+			openSqIdx = len(bc.subEvents)
+			bc.subEvents = append(bc.subEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkOpenSq})
+			i++
+		case ']':
+			if openSqIdx >= 0 {
+				bc.subEvents[openSqIdx].matchClose = int32(i)
+				bc.hasSubPair = true
+				openSqIdx = -1
+			}
+			bc.subEvents = append(bc.subEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkCloseSq})
+			i++
+		case '(':
+			openParenIdx = len(bc.parenEvents)
+			bc.parenEvents = append(bc.parenEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkOpenParen})
+			i++
+		case ')':
+			if openParenIdx >= 0 {
+				bc.parenEvents[openParenIdx].matchClose = int32(i)
+				bc.hasParenPair = true
+				openParenIdx = -1
+			}
+			bc.parenEvents = append(bc.parenEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkCloseParen})
+			i++
+		case 0xE3:
+			if i+2 < n && s[i+1] == 0x80 {
+				if s[i+2] == 0x90 {
+					openHexIdx = len(bc.subEvents)
+					bc.subEvents = append(bc.subEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkOpenHex})
+					i += 3
+					continue
+				}
+				if s[i+2] == 0x91 {
+					if openHexIdx >= 0 {
+						bc.subEvents[openHexIdx].matchClose = int32(i)
+						bc.hasSubPair = true
+						openHexIdx = -1
+					}
+					bc.subEvents = append(bc.subEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkCloseHex})
+					i += 3
+					continue
+				}
+			}
+			i++
+		case 0xEF:
+			if i+2 < n && s[i+1] == 0xBC {
+				if s[i+2] == 0x88 {
+					openWideParenIdx = len(bc.parenEvents)
+					bc.parenEvents = append(bc.parenEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkOpenWideParen})
+					i += 3
+					continue
+				}
+				if s[i+2] == 0x89 {
+					if openWideParenIdx >= 0 {
+						bc.parenEvents[openWideParenIdx].matchClose = int32(i)
+						bc.hasParenPair = true
+						openWideParenIdx = -1
+					}
+					bc.parenEvents = append(bc.parenEvents, tcBracketEvent{pos: int32(i), matchClose: -1, kind: tcBrkCloseWideParen})
+					i += 3
+					continue
+				}
+			}
+			i++
+		default:
+			i++
+		}
+	}
+}
+
+func queryTCBracketEvents(events []tcBracketEvent, cursor *int, start, end int) bool {
+	n := len(events)
+	if n == 0 || start <= 0 {
+		return false
+	}
+	s32 := int32(start)
+	c := *cursor
+	if c >= n {
+		c = n - 1
+	}
+	if c > 0 && events[c].pos >= s32 {
+		lo, hi := 0, c
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if events[mid].pos < s32 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		c = lo - 1
+		if c < 0 {
+			*cursor = 0
+			return false
+		}
+	} else {
+		for c+1 < n && events[c+1].pos < s32 {
+			c++
+		}
+	}
+	*cursor = c
+	ev := events[c]
+	if ev.pos >= s32 {
+		return false
+	}
+	return ev.matchClose >= int32(end)
+}
+
+func (bc *tcBracketCache) insideAnyBrackets(s string, start, end int) bool {
+	bc.ensureBuilt(s)
+	if bc.hasSubPair && queryTCBracketEvents(bc.subEvents, &bc.subCursor, start, end) {
+		return true
+	}
+	if !bc.hasParenPair {
+		return false
+	}
+	return queryTCBracketEvents(bc.parenEvents, &bc.parenCursor, start, end)
+}
+
+func hasAnyClosingTCBracket(s string) bool {
+	return strings.IndexByte(s, ']') >= 0 || strings.IndexByte(s, ')') >= 0 ||
+		strings.Contains(s, "】") || strings.Contains(s, "）")
+}
+
 func isTraditionalCNSubTCFast(scope string, start, end int) bool {
+	return isTraditionalCNSubTCFastCached(scope, start, end, nil, nil)
+}
+
+func isTraditionalCNSubTCFastCached(scope string, start, end int, bc **tcBracketCache, brkState *uint8) bool {
 	if isSubPartOfCompoundCam(scope, start, end) {
 		return false
 	}
@@ -900,29 +1070,40 @@ func isTraditionalCNSubTCFast(scope string, start, end int) bool {
 		if (scope[start-1] == '[' && scope[end] == ']') || (scope[start-1] == '(' && scope[end] == ')') {
 			return true
 		}
-	}
-	// 检查是否位于方括号或圆括号内部且未夹带枪版词
-	openPos := -1
-	for i := start - 1; i >= 0; i-- {
-		c := scope[i]
-		if c == ']' || c == ')' {
-			break
-		}
-		if c == '[' || c == '(' {
-			openPos = i
-			break
+		if start >= 3 && end+3 <= len(scope) &&
+			((scope[start-3:start] == "【" && scope[end:end+3] == "】") ||
+				(scope[start-3:start] == "（" && scope[end:end+3] == "）")) {
+			return true
 		}
 	}
-	if openPos >= 0 {
-		for i := end; i < len(scope); i++ {
-			if scope[i] == '[' || scope[i] == '(' {
-				break
+	// 检查是否位于方括号、六角括号或圆括号内部且未夹带枪版词
+	if bc != nil {
+		if brkState != nil {
+			switch *brkState {
+			case 1:
+				goto checkAdjacent
+			case 2:
+			default:
+				if !hasAnyClosingTCBracket(scope) {
+					*brkState = 1
+					goto checkAdjacent
+				}
+				*brkState = 2
 			}
-			if scope[i] == ']' || scope[i] == ')' {
-				return true
-			}
+		}
+		if *bc == nil {
+			*bc = &tcBracketCache{}
+		}
+		if (*bc).insideAnyBrackets(scope, start, end) {
+			return true
+		}
+	} else if hasAnyClosingTCBracket(scope) {
+		var localBC tcBracketCache
+		if localBC.insideAnyBrackets(scope, start, end) {
+			return true
 		}
 	}
+checkAdjacent:
 	// 检查常见字幕邻接（CHS&TC, SC/TC, 简繁/TC, TC/SC, TC字幕）
 	if start > 0 && (scope[start-1] == '&' || scope[start-1] == '/' || scope[start-1] == '+' || scope[start-1] == '-' || scope[start-1] == '_' || scope[start-1] == ' ') {
 		if start >= 4 && containsFoldASCII(scope[max(0, start-5):start-1], "chs") {
