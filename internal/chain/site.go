@@ -1690,17 +1690,7 @@ func (c *SiteChain) testSiteLivenessDetailedWithClient(ctx context.Context, site
 		}
 		return false, "无法解析站点域名或地址配置"
 	}
-	var (
-		ud  *indexer.SiteUserData
-		err error
-	)
-	if quiet {
-		ud, err = c.userdata.FetchAndParseSilent(ctx, overrideCli, resolved)
-	} else if overrideCli != nil {
-		ud, err = c.userdata.FetchAndParseWithClient(ctx, overrideCli, resolved)
-	} else {
-		ud, err = c.userdata.FetchAndParse(ctx, resolved)
-	}
+	ud, err := c.userdata.FetchAndParseProbeWithClient(ctx, overrideCli, resolved, quiet)
 	if ud != nil && strings.TrimSpace(ud.ErrMsg) != "" {
 		return false, sanitizeLivenessDetail(ud.ErrMsg, secrets...)
 	}
