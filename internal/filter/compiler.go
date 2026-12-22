@@ -209,6 +209,7 @@ type compiledProfile struct {
 	l1            compiledL1Gates
 	l2Tiers       []compiledL2Tier
 	l3Weights     []compiledL3Weight
+	selfSlice     []*compiledProfile
 }
 
 type compiledCustomRule struct {
@@ -516,6 +517,7 @@ func compileProfile(p domain.StructuredFilterProfile) *compiledProfile {
 		categories:    domain.SplitProfileCategories(p.Category),
 		tierCount:     max(len(p.L2Tiers), 1),
 	}
+	cp.selfSlice = []*compiledProfile{cp}
 
 	preLabelPrefix := "前置[" + p.Name + "] "
 	cp.l1 = compiledL1Gates{
@@ -1118,10 +1120,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				return nil, nil, fmt.Errorf("过滤规则组 %q 未启用或不可用", trimmed)
 			}
 			if cp.isPreFilter {
-				return nil, []*compiledProfile{cp}, nil
+				return nil, cp.selfSlice, nil
 			}
 			if !snap.hasAnyExplicitPre {
-				return nil, []*compiledProfile{cp}, nil
+				return nil, cp.selfSlice, nil
 			}
 			targetType := mediaCtx.MediaType
 			if targetType == "" {
@@ -1146,10 +1148,10 @@ func (snap *engineSnapshot) resolveProfilesForMedia(name string, mediaCtx domain
 				}
 				explicitPres = append(explicitPres, cand)
 			}
-			return explicitPres, []*compiledProfile{cp}, nil
+			return explicitPres, cp.selfSlice, nil
 		}
 		if isBuiltin4KAlias {
-			return nil, []*compiledProfile{defaultCompiledProfile}, nil
+			return nil, defaultCompiledProfile.selfSlice, nil
 		}
 		return nil, nil, fmt.Errorf("未找到过滤规则组: %s", trimmed)
 	}
@@ -1409,8 +1411,12 @@ type filterEvalCtx struct {
 	pm              *domain.ParsedMedia
 	ti              *domain.TorrentInfo
 	title           string
+	desc            string
+	cleanDesc       string
 	combined        string
+	combinedDone    bool
 	scanText        string
+	scanTextDone    bool
 	titleBits       uint64
 	titleExt        uint64
 	resBits         uint64
@@ -1509,12 +1515,7 @@ func buildFilterEvalCtx(pm *domain.ParsedMedia, ti *domain.TorrentInfo) filterEv
 	if desc == "" {
 		desc = pm.Subtitle
 	}
-	combined := joinTitleDesc(title, desc)
 	cleanDesc := sanitizeSubtitleForFeatureScan(desc)
-	scanText := combined
-	if cleanDesc != desc {
-		scanText = joinTitleDesc(title, cleanDesc)
-	}
 	titleBits, titleExt := scanTokensExt(title)
 	var descBits, descExt uint64
 	if cleanDesc != "" {
@@ -1535,68 +1536,119 @@ func buildFilterEvalCtx(pm *domain.ParsedMedia, ti *domain.TorrentInfo) filterEv
 		resExt |= descExt & resExtMask
 	}
 
-	// 站点标签 DV 融合（仅正向标签且检查否定标签）
-	dvNeg := pm.Negated
-	dvScanText := scanText
-	dvBits := bits
-	dvExt := ext
-	labelPosDV := false
-	for _, lbl := range ti.Labels {
-		pos, neg := labelHasPositiveDV(lbl)
-		if neg {
-			dvNeg.NoDV = true
-			break
-		}
-		if pos {
-			labelPosDV = true
-			lb, le := scanTokensExt(lbl)
-			dvBits |= lb | ftDV
-			dvExt |= le
-			if dvScanText == "" {
-				dvScanText = lbl
-			} else {
-				dvScanText = dvScanText + " " + lbl
-			}
-		}
-	}
-	if !dvNeg.NoDV && !labelPosDV && (dvBits&(ftDV|ftDolbyWord|ftHasDolbyZH)) == 0 && hasPMDVEvidence(pm) {
-		dvBits |= ftDV
-		if dvScanText == "" {
-			dvScanText = "DV"
-		} else {
-			dvScanText += " DV"
-		}
-	}
-
-	return filterEvalCtx{
+	ctx := filterEvalCtx{
 		pm:        pm,
 		ti:        ti,
 		title:     title,
-		combined:  combined,
-		scanText:  scanText,
+		desc:      desc,
+		cleanDesc: cleanDesc,
 		titleBits: titleBits,
 		titleExt:  titleExt,
 		resBits:   resBits,
 		resExt:    resExt,
 		bits:      bits,
 		ext:       ext,
-		dv:        classifyDVProfileWithMeta(dvScanText, titleBits, titleExt, dvBits, dvExt, dvNeg),
+		dv:        DVNone,
 	}
+
+	// 站点标签 DV 融合（仅正向标签且检查否定标签）；94%+ 非 DV 种子跳过 joinTitleDesc 与 DV 判别
+	if !pm.Negated.NoDV {
+		dvNeg := pm.Negated
+		dvBits := bits
+		dvExt := ext
+		labelPosDV := false
+		var extraLabel string
+		var extraLabels []string
+		for _, lbl := range ti.Labels {
+			pos, neg := labelHasPositiveDV(lbl)
+			if neg {
+				dvNeg.NoDV = true
+				break
+			}
+			if pos {
+				labelPosDV = true
+				lb, le := scanTokensExt(lbl)
+				dvBits |= lb | ftDV
+				dvExt |= le
+				if extraLabel == "" {
+					extraLabel = lbl
+				} else {
+					if extraLabels == nil {
+						extraLabels = []string{extraLabel, lbl}
+					} else {
+						extraLabels = append(extraLabels, lbl)
+					}
+				}
+			}
+		}
+		if !dvNeg.NoDV {
+			hasPMDV := !labelPosDV && (dvBits&(ftDV|ftDolbyWord|ftHasDolbyZH)) == 0 && hasPMDVEvidence(pm)
+			if hasPMDV {
+				dvBits |= ftDV
+				extraLabel = "DV"
+			}
+			if (dvBits & (ftDV | ftDolbyWord | ftHasDolbyZH)) != 0 {
+				dvScanText := ctx.getScanText()
+				if len(extraLabels) > 0 {
+					joined := strings.Join(extraLabels, " ")
+					if dvScanText == "" {
+						dvScanText = joined
+					} else {
+						dvScanText = dvScanText + " " + joined
+					}
+				} else if extraLabel != "" {
+					if dvScanText == "" {
+						dvScanText = extraLabel
+					} else {
+						dvScanText = dvScanText + " " + extraLabel
+					}
+				}
+				ctx.dv = classifyDVProfileWithMeta(dvScanText, titleBits, titleExt, dvBits, dvExt, dvNeg)
+			}
+		}
+	}
+
+	return ctx
+}
+
+func (c *filterEvalCtx) getCombined() string {
+	if !c.combinedDone {
+		c.combinedDone = true
+		c.combined = joinTitleDesc(c.title, c.desc)
+		if c.cleanDesc == c.desc {
+			c.scanText = c.combined
+			c.scanTextDone = true
+		}
+	}
+	return c.combined
+}
+
+func (c *filterEvalCtx) getScanText() string {
+	if !c.scanTextDone {
+		c.scanTextDone = true
+		if c.cleanDesc == c.desc {
+			c.scanText = c.getCombined()
+		} else {
+			c.scanText = joinTitleDesc(c.title, c.cleanDesc)
+		}
+	}
+	return c.scanText
 }
 
 func (c *filterEvalCtx) getPatternText() string {
 	if !c.patternTextDone {
 		c.patternTextDone = true
+		comb := c.getCombined()
 		if c.ti == nil || len(c.ti.Labels) == 0 {
-			c.patternText = c.combined
+			c.patternText = comb
 		} else if lbls := strings.TrimSpace(strings.Join(c.ti.Labels, " ")); lbls != "" {
-			if c.combined == "" {
+			if comb == "" {
 				c.patternText = lbls
 			} else {
-				c.patternText = c.combined + " " + lbls
+				c.patternText = comb + " " + lbls
 			}
 		} else {
-			c.patternText = c.combined
+			c.patternText = comb
 		}
 	}
 	return c.patternText
@@ -1632,7 +1684,7 @@ func (c *filterEvalCtx) getNormRes() string {
 
 func (c *filterEvalCtx) getLowCombined() string {
 	if !c.lowCombDone {
-		c.lowCombined = strings.ToLower(c.combined)
+		c.lowCombined = strings.ToLower(c.getCombined())
 		c.lowCombDone = true
 	}
 	return c.lowCombined
@@ -1640,7 +1692,7 @@ func (c *filterEvalCtx) getLowCombined() string {
 
 func (c *filterEvalCtx) checkCamOrTS() bool {
 	if !c.camTSChecked {
-		c.camTSResult = isCamOrTelesyncSourceFast(c.getUpRT(), c.title, c.combined, c.bits, c.ext)
+		c.camTSResult = isCamOrTelesyncSourceFast(c.getUpRT(), c.title, c.getCombined(), c.bits, c.ext)
 		c.camTSChecked = true
 	}
 	return c.camTSResult
@@ -1656,7 +1708,7 @@ func (c *filterEvalCtx) isRemux() bool {
 func (c *filterEvalCtx) isWebSource() bool {
 	if !c.webSrcChecked {
 		c.webSrcResult = (c.bits&(ftPureWebDL|ftWebRip)) != 0 ||
-			((c.bits&ftWebWord) != 0 && reDVWebSource.MatchString(c.scanText))
+			((c.bits&ftWebWord) != 0 && reDVWebSource.MatchString(c.getScanText()))
 		c.webSrcChecked = true
 	}
 	return c.webSrcResult
@@ -2177,7 +2229,7 @@ func evaluateCompiledL1(
 	if l1.blockHitAndRun && ctx.ti.HitAndRun {
 		return reject("l1_block_hr", "禁用 H&R", "种子标记为 H&R")
 	}
-	if l1.blockNoRepost && ((ctx.bits&ftHasNoRepost) != 0 || len(ctx.ti.Labels) > 0) && hasNoRepostMarker(ctx.ti.Labels, ctx.combined) {
+	if l1.blockNoRepost && ((ctx.bits&ftHasNoRepost) != 0 || len(ctx.ti.Labels) > 0) && hasNoRepostMarker(ctx.ti.Labels, ctx.getCombined()) {
 		return reject("l1_block_norepost", "禁用禁转", "种子标记为禁转/限转")
 	}
 	if l1.requireFreeleech && !isFreeleechPtr(ctx.ti) {
@@ -2194,7 +2246,7 @@ func evaluateCompiledL1(
 		if ctx.pm.Negated.NoChineseSub {
 			return reject("l1_negated_cnsub", "必含中字（否定拦截）", "标题或副标题明确声明不含中文字幕")
 		}
-		if !hasChineseSubFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits) {
+		if !hasChineseSubFeatureCtx(ctx) {
 			return reject("l1_require_cnsub", "必含中字", "未检测到中文字幕特征")
 		}
 	}
@@ -2202,7 +2254,7 @@ func evaluateCompiledL1(
 		if ctx.pm.Negated.NoMandarin {
 			return reject("l1_negated_mandarin", "必含国语（否定拦截）", "标题或副标题明确声明不含国语配音")
 		}
-		if !hasMandarinFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits) {
+		if !hasMandarinFeaturePtr(ctx.pm, ctx.ti, ctx.getCombined(), ctx.bits) {
 			return reject("l1_require_mandarin", "必含国语", "未检测到国语配音特征")
 		}
 	}
@@ -2648,7 +2700,7 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 				containsTeamTokenWithBoundaries(strings.ToLower(ctx.pm.ReleaseGroupSource), t.lower) {
 				return true
 			}
-			if containsFold(ctx.combined, t.lower) {
+			if containsFold(ctx.getCombined(), t.lower) {
 				low := ctx.getLowCombined()
 				if containsTeamPatWithRightBoundary(low, t.dashPat) ||
 					containsTeamPatWithRightBoundary(low, t.atPat) ||
@@ -2685,13 +2737,13 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 		}
 		return (ctx.bits & ftSDR) != 0
 	case l3FeatChineseSub:
-		return !ctx.pm.Negated.NoChineseSub && hasChineseSubFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits)
+		return !ctx.pm.Negated.NoChineseSub && hasChineseSubFeatureCtx(ctx)
 	case l3FeatEffectSub:
-		return !ctx.pm.Negated.NoEffectSub && hasEffectSubFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits)
+		return !ctx.pm.Negated.NoEffectSub && hasEffectSubFeaturePtr(ctx.pm, ctx.ti, ctx.getCombined(), ctx.bits)
 	case l3FeatMandarin:
-		return !ctx.pm.Negated.NoMandarin && hasMandarinFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits)
+		return !ctx.pm.Negated.NoMandarin && hasMandarinFeaturePtr(ctx.pm, ctx.ti, ctx.getCombined(), ctx.bits)
 	case l3FeatCantonese:
-		return !ctx.pm.Negated.NoCantonese && hasCantoneseFeaturePtr(ctx.pm, ctx.ti, ctx.combined, ctx.bits)
+		return !ctx.pm.Negated.NoCantonese && hasCantoneseFeaturePtr(ctx.pm, ctx.ti, ctx.getCombined(), ctx.bits)
 	case l3FeatAtmos:
 		if ctx.pm.Negated.NoAtmos {
 			return false
@@ -2703,9 +2755,9 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 			if (ctx.bits & (ftAtmos | ftDDPA)) != 0 {
 				return true
 			}
-			return (ctx.bits&ftHasDolbyZH) != 0 && reFilterAtmos.MatchString(ctx.combined)
+			return (ctx.bits&ftHasDolbyZH) != 0 && reFilterAtmos.MatchString(ctx.getCombined())
 		}
-		return (ctx.bits&(ftAtmos|ftDDPA|ftHasDolbyZH)) != 0 && hasPositiveMatchWithNegFlag(ctx.combined, reFilterAtmos, true)
+		return (ctx.bits&(ftAtmos|ftDDPA|ftHasDolbyZH)) != 0 && hasPositiveMatchWithNegFlag(ctx.getCombined(), reFilterAtmos, true)
 	case l3FeatTrueHD:
 		if hasTag(ctx.pm.AudioTags, "TrueHD") {
 			return true
@@ -2716,12 +2768,12 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 		if !ctx.getHasNegZH() {
 			return true
 		}
-		return hasPositiveMatchWithNegFlag(ctx.combined, reFilterTrueHD, true)
+		return hasPositiveMatchWithNegFlag(ctx.getCombined(), reFilterTrueHD, true)
 	case l3FeatDTSHD:
 		if hasTag(ctx.pm.AudioTags, "DTS-HD") {
 			return true
 		}
-		return (ctx.bits&ftDTSPrefix) != 0 && hasPositiveMatchWithNegFlag(ctx.combined, reFilterDTSHD, ctx.getHasNegZH())
+		return (ctx.bits&ftDTSPrefix) != 0 && hasPositiveMatchWithNegFlag(ctx.getCombined(), reFilterDTSHD, ctx.getHasNegZH())
 	case l3FeatFLAC:
 		if hasTag(ctx.pm.AudioTags, "FLAC") {
 			return true
@@ -2732,7 +2784,7 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 		if !ctx.getHasNegZH() {
 			return true
 		}
-		return hasPositiveMatchWithNegFlag(ctx.combined, reFilterFLAC, true)
+		return hasPositiveMatchWithNegFlag(ctx.getCombined(), reFilterFLAC, true)
 	case l3FeatAV1:
 		return (ctx.bits&ftAV1) != 0 || strings.Contains(ctx.getUpVC(), "AV1")
 	case l3FeatFreeleech:
@@ -2752,7 +2804,7 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 		if !ctx.getHasNegZH() {
 			return true
 		}
-		return hasPositiveMatchWithNegFlag(ctx.combined, reFilterDIY, true)
+		return hasPositiveMatchWithNegFlag(ctx.getCombined(), reFilterDIY, true)
 	case l3FeatRemux:
 		return ctx.isRemux()
 	case l3FeatBluRay:
@@ -2764,9 +2816,9 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 	case l3FeatWebDL:
 		return matchWebDLOrRip(ctx)
 	case l3FeatHQ:
-		return (ctx.bits&(ftHQ|ftEDR|ftHasNonASCII)) != 0 && reFilterHQ.MatchString(ctx.combined)
+		return (ctx.bits&(ftHQ|ftEDR|ftHasNonASCII)) != 0 && reFilterHQ.MatchString(ctx.getCombined())
 	case l3FeatHighAudio:
-		return (ctx.bits&ftHighAudioHint) != 0 && reFilterHighAudio.MatchString(ctx.combined)
+		return (ctx.bits&ftHighAudioHint) != 0 && reFilterHighAudio.MatchString(ctx.getCombined())
 	case l3FeatComplete:
 		return matchCompleteFeature(ctx)
 	case l3Feat4K:
@@ -2778,7 +2830,7 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 	case l3FeatH264:
 		return (ctx.bits&ftH264) != 0 || strings.Contains(ctx.getUpVC(), "264") || strings.Contains(ctx.getUpVC(), "AVC")
 	case l3Feat60FPS:
-		return (ctx.pm.FPS != nil && *ctx.pm.FPS >= 60) || (ctx.bits&ft60FPS) != 0 || ((ctx.bits&ftHasNonASCII) != 0 && containsFold(ctx.combined, "60") && reFilter60FPS.MatchString(ctx.combined))
+		return (ctx.pm.FPS != nil && *ctx.pm.FPS >= 60) || (ctx.bits&ft60FPS) != 0 || ((ctx.bits&ftHasNonASCII) != 0 && containsFold(ctx.getCombined(), "60") && reFilter60FPS.MatchString(ctx.getCombined()))
 	case l3Feat3D:
 		return (ctx.bits & ft3D) != 0
 	default:
@@ -2990,6 +3042,10 @@ func isCamTitleContextWord(s string, tokStart, tokEnd int) bool {
 }
 
 func hasNonTitleAmbiguousCamToken(s string) bool {
+	var (
+		bc       *filterBracketCache
+		brkState uint8
+	)
 	n := len(s)
 	i := 0
 	for i < n {
@@ -3006,7 +3062,7 @@ func hasNonTitleAmbiguousCamToken(s string) bool {
 		switch len(tok) {
 		case 2:
 			if equalsLowerASCII(tok, "tc") {
-				if isTraditionalCNSubTCContext(s, start, i) {
+				if isTraditionalCNSubTCContextCached(s, start, i, &bc, &brkState) {
 					continue
 				}
 				if start >= 3 && (s[start-1] == '-' || s[start-1] == '_') &&
@@ -3133,21 +3189,39 @@ func labelHasPositiveKeyword(label string, keywords ...string) bool {
 
 func stripNegatedCNSubClauses(s string) string {
 	// 仅在检测到否定汉字/英文否定词触发时调用，剥离否定中字短语避免未传 ParsedMedia.Negated 时误放行
-	out := reNegatedCNSubDirect.ReplaceAllString(s, " ")
-	return out
+	locs := reNegatedCNSubDirect.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		b.WriteString(s[last:loc[0]])
+		b.WriteByte(' ')
+		last = loc[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
-func hasChineseSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, combined string, bits uint64) bool {
+func hasNoChineseSubRawMarker(s string) bool {
+	return strings.Contains(s, "无字") || strings.Contains(s, "無字") ||
+		strings.Contains(s, "纯生肉") || strings.Contains(s, "純生肉")
+}
+
+func hasChineseSubFeatureCtx(ctx *filterEvalCtx) bool {
+	pm, ti, bits := ctx.pm, ctx.ti, ctx.bits
 	if pm.Negated.NoChineseSub {
 		return false
 	}
-	if strings.Contains(combined, "无字") || strings.Contains(combined, "無字") ||
-		strings.Contains(combined, "纯生肉") || strings.Contains(combined, "純生肉") {
-		return false
+	if (bits & ftHasNonASCII) != 0 {
+		if hasNoChineseSubRawMarker(ctx.title) || (ctx.desc != "" && hasNoChineseSubRawMarker(ctx.desc)) {
+			return false
+		}
 	}
 	for _, l := range ti.Labels {
-		if strings.Contains(l, "无字") || strings.Contains(l, "無字") ||
-			strings.Contains(l, "纯生肉") || strings.Contains(l, "純生肉") ||
+		if hasNoChineseSubRawMarker(l) ||
 			labelHasNegatedKeyword(l, "中字", "中文", "字幕", "简繁", "簡繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中") {
 			return false
 		}
@@ -3164,7 +3238,8 @@ func hasChineseSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, com
 			return true
 		}
 	}
-	if (bits & ftHasNegZH) != 0 {
+	if (bits&ftHasNegZH) != 0 && (bits&(ftCNSubASCII|ftHasCNSubExactZH|ftHasCNSubZH|ftGB)) != 0 {
+		combined := ctx.getCombined()
 		stripped := stripNegatedCNSubClauses(combined)
 		if stripped != combined {
 			sBits := scanCombinedTokens(stripped)
@@ -3177,7 +3252,7 @@ func hasChineseSubFeaturePtr(pm *domain.ParsedMedia, ti *domain.TorrentInfo, com
 	if (bits & (ftCNSubASCII | ftHasCNSubExactZH)) != 0 {
 		return true
 	}
-	if (bits&ftHasCNSubZH) != 0 && reFilterCNSub.MatchString(combined) {
+	if (bits&ftHasCNSubZH) != 0 && reFilterCNSub.MatchString(ctx.getCombined()) {
 		return true
 	}
 	if (bits & ftGB) != 0 {
@@ -3310,7 +3385,7 @@ func containsTeamTokenWithBoundaries(low, tok string) bool {
 }
 
 func matchCompleteFeature(ctx *filterEvalCtx) bool {
-	if (ctx.bits&(ftCompleteHint|ftHasNonASCII)) != 0 && reFilterCompleteStrong.MatchString(ctx.combined) {
+	if (ctx.bits&(ftCompleteHint|ftHasNonASCII)) != 0 && reFilterCompleteStrong.MatchString(ctx.getCombined()) {
 		return true
 	}
 	if (ctx.ext & ftExtFinOrFull) == 0 {
@@ -3333,7 +3408,7 @@ func matchCompleteFeature(ctx *filterEvalCtx) bool {
 	if isSingleEpisode {
 		return false
 	}
-	return reFilterCompleteFinFull.MatchString(ctx.combined)
+	return reFilterCompleteFinFull.MatchString(ctx.getCombined())
 }
 
 func isFreeleechPtr(ti *domain.TorrentInfo) bool {

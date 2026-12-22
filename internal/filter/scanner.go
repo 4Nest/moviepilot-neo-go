@@ -333,8 +333,12 @@ func scanCombinedTokens(s string) uint64 {
 
 // scanTokensExt 在单遍线性字节扫描中同步提取主 64 位特征位图与扩展位图，零堆分配。
 func scanTokensExt(s string) (uint64, uint64) {
-	var bits uint64
-	var ext uint64
+	var (
+		bits     uint64
+		ext      uint64
+		bc       *filterBracketCache
+		brkState uint8 // 0: 未检查, 1: 无闭合括号(O(1)零分配), 2: 已建索引
+	)
 	n := len(s)
 	i := 0
 	for i < n {
@@ -1062,7 +1066,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 				bits |= ftP7Hint
 			}
 		case 'g':
-			if equalsLowerASCII(tok, "gb") && isSubtitleGBToken(s, start, end) {
+			if equalsLowerASCII(tok, "gb") && isSubtitleGBTokenCached(s, start, end, &bc, &brkState) {
 				bits |= ftGB
 			}
 		case 'h':
@@ -1177,7 +1181,7 @@ func scanTokensExt(s string) (uint64, uint64) {
 					bits |= ftTS
 				}
 			case equalsLowerASCII(tok, "tc"):
-				if isTraditionalCNSubTCContext(s, start, end) {
+				if isTraditionalCNSubTCContextCached(s, start, end, &bc, &brkState) {
 					bits |= ftCNSubASCII
 				} else {
 					ext |= ftExtCAMAmb
@@ -1339,6 +1343,174 @@ func isCNSubRuneBytes(b0, b1, b2 byte) bool {
 	}
 }
 
+type bracketEventKind uint8
+
+const (
+	brkOpenSq bracketEventKind = iota + 1
+	brkCloseSq
+	brkOpenHex
+	brkCloseHex
+	brkOpenParen
+	brkCloseParen
+	brkOpenWideParen
+	brkCloseWideParen
+)
+
+type bracketEvent struct {
+	pos        int32
+	matchClose int32
+	kind       bracketEventKind
+}
+
+// filterBracketCache 对同一字符串惰性执行单次 O(N) 括号区间匹配，
+// 将多 TC/GB 词元场景的括号上下文判断从 O(N^2) 降至均摊 O(1)。
+type filterBracketCache struct {
+	built        bool
+	hasSubPair   bool
+	hasParenPair bool
+	subEvents    []bracketEvent
+	parenEvents  []bracketEvent
+	subCursor    int
+	parenCursor  int
+}
+
+func (bc *filterBracketCache) ensureBuilt(s string) {
+	if bc.built {
+		return
+	}
+	bc.built = true
+	openSqIdx, openHexIdx := -1, -1
+	openParenIdx, openWideParenIdx := -1, -1
+	n := len(s)
+	for i := 0; i < n; {
+		switch s[i] {
+		case '[':
+			openSqIdx = len(bc.subEvents)
+			bc.subEvents = append(bc.subEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkOpenSq})
+			i++
+		case ']':
+			if openSqIdx >= 0 {
+				bc.subEvents[openSqIdx].matchClose = int32(i)
+				bc.hasSubPair = true
+				openSqIdx = -1
+			}
+			bc.subEvents = append(bc.subEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkCloseSq})
+			i++
+		case '(':
+			openParenIdx = len(bc.parenEvents)
+			bc.parenEvents = append(bc.parenEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkOpenParen})
+			i++
+		case ')':
+			if openParenIdx >= 0 {
+				bc.parenEvents[openParenIdx].matchClose = int32(i)
+				bc.hasParenPair = true
+				openParenIdx = -1
+			}
+			bc.parenEvents = append(bc.parenEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkCloseParen})
+			i++
+		case 0xE3:
+			if i+2 < n && s[i+1] == 0x80 {
+				if s[i+2] == 0x90 {
+					openHexIdx = len(bc.subEvents)
+					bc.subEvents = append(bc.subEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkOpenHex})
+					i += 3
+					continue
+				}
+				if s[i+2] == 0x91 {
+					if openHexIdx >= 0 {
+						bc.subEvents[openHexIdx].matchClose = int32(i)
+						bc.hasSubPair = true
+						openHexIdx = -1
+					}
+					bc.subEvents = append(bc.subEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkCloseHex})
+					i += 3
+					continue
+				}
+			}
+			i++
+		case 0xEF:
+			if i+2 < n && s[i+1] == 0xBC {
+				if s[i+2] == 0x88 {
+					openWideParenIdx = len(bc.parenEvents)
+					bc.parenEvents = append(bc.parenEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkOpenWideParen})
+					i += 3
+					continue
+				}
+				if s[i+2] == 0x89 {
+					if openWideParenIdx >= 0 {
+						bc.parenEvents[openWideParenIdx].matchClose = int32(i)
+						bc.hasParenPair = true
+						openWideParenIdx = -1
+					}
+					bc.parenEvents = append(bc.parenEvents, bracketEvent{pos: int32(i), matchClose: -1, kind: brkCloseWideParen})
+					i += 3
+					continue
+				}
+			}
+			i++
+		default:
+			i++
+		}
+	}
+}
+
+func queryBracketEvents(events []bracketEvent, cursor *int, start, end int) bool {
+	n := len(events)
+	if n == 0 || start <= 0 {
+		return false
+	}
+	s32 := int32(start)
+	c := *cursor
+	if c >= n {
+		c = n - 1
+	}
+	if c > 0 && events[c].pos >= s32 {
+		lo, hi := 0, c
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if events[mid].pos < s32 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		c = lo - 1
+		if c < 0 {
+			*cursor = 0
+			return false
+		}
+	} else {
+		for c+1 < n && events[c+1].pos < s32 {
+			c++
+		}
+	}
+	*cursor = c
+	ev := events[c]
+	if ev.pos >= s32 {
+		return false
+	}
+	return ev.matchClose >= int32(end)
+}
+
+func (bc *filterBracketCache) insideSubBrackets(s string, start, end int) bool {
+	bc.ensureBuilt(s)
+	if !bc.hasSubPair {
+		return false
+	}
+	return queryBracketEvents(bc.subEvents, &bc.subCursor, start, end)
+}
+
+func (bc *filterBracketCache) insideAnyBrackets(s string, start, end int) bool {
+	bc.ensureBuilt(s)
+	if bc.hasSubPair && queryBracketEvents(bc.subEvents, &bc.subCursor, start, end) {
+		return true
+	}
+	if !bc.hasParenPair {
+		return false
+	}
+	return queryBracketEvents(bc.parenEvents, &bc.parenCursor, start, end)
+}
+
 func isInsideSubtitleBrackets(s string, start, end int) bool {
 	// 向左查找最近的未闭合 '[' 或 '【'
 	openKind := 0 // 1: '[', 2: '【'
@@ -1390,6 +1562,35 @@ func isInsideSubtitleBrackets(s string, start, end int) bool {
 // isSubtitleGBToken 仅在简体中文字幕语境下确认独立词元 GB（如 [GB]、【GB】、GB/BIG5、GB_JP、简繁/GB），
 // 严格排除文件体积（4 GB）、英语语言码（en-GB）以及英国发行地区码（.GB.BluRay.REMUX）。
 func isSubtitleGBToken(s string, start, end int) bool {
+	return isSubtitleGBTokenCached(s, start, end, nil, nil)
+}
+
+func hasAnyClosingBracket(s string) bool {
+	return strings.IndexByte(s, ']') >= 0 || strings.IndexByte(s, ')') >= 0 ||
+		strings.Contains(s, "】") || strings.Contains(s, "）")
+}
+
+func resolveBracketCache(s string, bc **filterBracketCache, state *uint8) bool {
+	if state != nil {
+		switch *state {
+		case 1:
+			return false
+		case 2:
+			return *bc != nil
+		}
+		if !hasAnyClosingBracket(s) {
+			*state = 1
+			return false
+		}
+		*state = 2
+	}
+	if *bc == nil {
+		*bc = &filterBracketCache{}
+	}
+	return true
+}
+
+func isSubtitleGBTokenCached(s string, start, end int, bc **filterBracketCache, brkState *uint8) bool {
 	// 1. 排除体积单位：跳过空格后前一位为数字（如 "4 GB" / "12.5 GB"）
 	ws := start - 1
 	for ws >= 0 && s[ws] == ' ' {
@@ -1445,7 +1646,15 @@ func isSubtitleGBToken(s string, start, end int) bool {
 	}
 
 	// 5. 位于方括号/六角括号字幕标签内（如 [GB], 【GB】, [GB_MP4], [1080p GB]），排除括号内地区/介质上下文
-	if isInsideSubtitleBrackets(s, start, end) {
+	inSubBrackets := false
+	if bc != nil {
+		if resolveBracketCache(s, bc, brkState) {
+			inSubBrackets = (*bc).insideSubBrackets(s, start, end)
+		}
+	} else {
+		inSubBrackets = isInsideSubtitleBrackets(s, start, end)
+	}
+	if inSubBrackets {
 		if isGBRegionOrMediaToken(prevTok) || isGBRegionOrMediaToken(nextTok) {
 			return false
 		}
@@ -1543,6 +1752,10 @@ func isVideoTSPreceded(s string, start int) bool {
 }
 
 func isTraditionalCNSubTCContext(s string, start, end int) bool {
+	return isTraditionalCNSubTCContextCached(s, start, end, nil, nil)
+}
+
+func isTraditionalCNSubTCContextCached(s string, start, end int, bc **filterBracketCache, brkState *uint8) bool {
 	// 提取左右跨单分隔符的 ASCII 词元并排除显式枪版前缀/后缀
 	var prevTok, nextTok string
 	if start >= 2 && (isGBSeparator(s[start-1]) || s[start-1] == '[' || s[start-1] == '(') && isASCIIAlphaNumFilter(s[start-2]) {
@@ -1593,6 +1806,12 @@ func isTraditionalCNSubTCContext(s string, start, end int) bool {
 		return true
 	}
 	// 位于括号语境：[TC] / 【TC】 / (TC) / （TC）
+	if bc != nil {
+		if !resolveBracketCache(s, bc, brkState) {
+			return false
+		}
+		return (*bc).insideAnyBrackets(s, start, end)
+	}
 	return isInsideAnyBrackets(s, start, end)
 }
 
@@ -1663,58 +1882,330 @@ func joinTitleDesc(title, desc string) string {
 	return strings.TrimSpace(title + " " + desc)
 }
 
-// hasSubtitleNoiseTrigger 零分配线性快筛副标题是否可能包含否定或对比前缀，
-// 95%+ 常规中文副标题（如 "中英字幕" / "简繁特效字幕" / "杜比视界"）直接短路跳过正则。
-func hasSubtitleNoiseTrigger(s string) bool {
+const (
+	subNoiseTech uint8 = 1 << iota
+	subNoiseAudioDVD
+	subNoiseExtraRes
+)
+
+func isSubTechPrefix2ByteASCII(b0, b1 byte) bool {
+	b0 = toLowerASCIIByte(b0)
+	b1 = toLowerASCIIByte(b1)
+	switch b0 {
+	case '2':
+		return b1 == '6'
+	case 'a':
+		return b1 == 'v'
+	case 'b':
+		return b1 == 'd' || b1 == 'l' || b1 == 'r'
+	case 'c':
+		return b1 == 'a'
+	case 'd':
+		return b1 == 'i' || b1 == 'o' || b1 == 's' || b1 == 'v'
+	case 'e':
+		return b1 == 'n'
+	case 'h':
+		return b1 == 'd' || b1 == 'e' || b1 == 'i' || b1 == 'l'
+	case 'i':
+		return b1 == 's'
+	case 'm':
+		return b1 == 'a' || b1 == 'i' || b1 == 'u'
+	case 'p':
+		return b1 == 'd' || b1 == 'r'
+	case 'r':
+		return b1 == 'e'
+	case 's':
+		return b1 == 'a' || b1 == 'd' || b1 == 'v'
+	case 't':
+		return b1 == 'c' || b1 == 'e' || b1 == 's' || b1 == 'v'
+	case 'u':
+		return b1 == 'h'
+	case 'v':
+		return b1 == 'c' || b1 == 'p' || b1 == 'v'
+	case 'w':
+		return b1 == 'e'
+	case 'x':
+		return b1 == 'v'
+	default:
+		return false
+	}
+}
+
+// classifySubtitleNoiseFlags 单遍零堆分配分门别类精筛掩码，仅在同时满足必要前缀线索与对应特征线索时置位对应 bit，
+// 彻底避免 "无中字 仅英字" / "官方源码" 等高频常规副标题触发 3 次无效 ReplaceAllString。
+func classifySubtitleNoiseFlags(s string) uint8 {
 	n := len(s)
+	var (
+		hasTechPrefix  bool
+		hasTechClue    bool
+		hasDVD         bool
+		hasAudioDVDZH  bool
+		hasExtraPrefix bool
+		hasResSuffix   bool
+	)
+	wordStart := -1
+	flushWord := func(end int) {
+		if wordStart < 0 {
+			return
+		}
+		tok := s[wordStart:end]
+		wordStart = -1
+		if hasTechPrefix {
+			return
+		}
+		switch len(tok) {
+		case 2:
+			if equalsLowerASCII(tok, "no") || equalsLowerASCII(tok, "vs") {
+				hasTechPrefix = true
+			}
+		case 3:
+			if equalsLowerASCII(tok, "not") || equalsLowerASCII(tok, "non") {
+				hasTechPrefix = true
+			}
+		}
+	}
+
 	for i := 0; i < n; {
 		b := s[i]
 		if b >= 0x80 {
+			flushWord(i)
 			if b >= 0xE0 && b <= 0xEF && i+2 < n {
 				b1, b2 := s[i+1], s[i+2]
 				switch b {
 				case 0xE4:
-					// 不(E4B88D) / 並(E4B8A6) / 优(E4BC98) / 仅(E4BB85) / 來(E4BE86)
-					if (b1 == 0xB8 && (b2 == 0x8D || b2 == 0xA6)) || (b1 == 0xBC && b2 == 0x98) ||
-						(b1 == 0xBB && b2 == 0x85) || (b1 == 0xBE && b2 == 0x86) {
-						return true
+					if b1 == 0xB8 {
+						if b2 == 0x8D && i+5 < n {
+							// 不是 / 不包(包含|包括) / 不含
+							n0, n1, n2 := s[i+3], s[i+4], s[i+5]
+							if (n0 == 0xE6 && n1 == 0x98 && n2 == 0xAF) ||
+								(n0 == 0xE5 && ((n1 == 0x8C && n2 == 0x85) || (n1 == 0x90 && n2 == 0xAB))) {
+								hasTechPrefix = true
+							}
+						} else if b2 == 0xA6 && i+5 < n {
+							// 並非
+							if s[i+3] == 0xE9 && s[i+4] == 0x9D && s[i+5] == 0x9E {
+								hasTechPrefix = true
+							}
+						} else if b2 == 0x8A {
+							hasAudioDVDZH = true // 上(上译/上譯)
+						}
+					} else if b1 == 0xBC && b2 == 0x98 && i+5 < n {
+						// 优于
+						if s[i+3] == 0xE4 && s[i+4] == 0xBA && s[i+5] == 0x8E {
+							hasTechPrefix = true
+						}
+					} else if b1 == 0xBB && b2 == 0x85 && i+5 < n {
+						// 仅附
+						if s[i+3] == 0xE9 && s[i+4] == 0x99 && s[i+5] == 0x84 {
+							hasExtraPrefix = true
+						}
+					} else if b1 == 0xBE && b2 == 0x86 && i+5 < n {
+						// 來自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
 					}
 				case 0xE5:
-					// 優(E584AA) / 僅(E58385) / 胜繁勝(E58B9D) / 区(E58CBA) / 區(E58D80) / 另(E58FA6) / 只(E58FAA) / 吊(E5908A) / 含(E590AB) / 取(E58F96) / 压(E58E8B) / 壓(E5A393) / 对(E5AFB9) / 對(E5B08D) / 帶(E5B8A6/E5B8B6) / 并(E5B9B6) / 强(E5BCBA) / 強(E5BCB7)
-					if (b1 == 0x84 && b2 == 0xAA) || (b1 == 0x83 && b2 == 0x85) || (b1 == 0x8B && b2 == 0x9D) ||
-						(b1 == 0x8C && b2 == 0xBA) || (b1 == 0x8D && b2 == 0x80) || (b1 == 0x8F && (b2 == 0xA6 || b2 == 0x96)) ||
-						(b1 == 0x8E && b2 == 0x8B) || (b1 == 0xA3 && b2 == 0x93) ||
-						(b1 == 0x90 && (b2 == 0x8A || b2 == 0xAB)) || (b1 == 0xAF && b2 == 0xB9) ||
-						(b1 == 0xB0 && b2 == 0x8D) || (b1 == 0xB8 && (b2 == 0xA6 || b2 == 0xB6)) ||
-						(b1 == 0xB9 && b2 == 0xB6) || (b1 == 0xBC && (b2 == 0xBA || b2 == 0xB7)) {
-						return true
+					switch {
+					case b1 == 0xB9 && b2 == 0xB6 && i+5 < n:
+						// 并非
+						if s[i+3] == 0xE9 && s[i+4] == 0x9D && s[i+5] == 0x9E {
+							hasTechPrefix = true
+						}
+					case b1 == 0x84 && b2 == 0xAA && i+5 < n:
+						// 優於
+						if s[i+3] == 0xE6 && s[i+4] == 0x96 && s[i+5] == 0xBC {
+							hasTechPrefix = true
+						}
+					case b1 == 0x83 && b2 == 0x85 && i+5 < n:
+						// 僅附
+						if s[i+3] == 0xE9 && s[i+4] == 0x99 && s[i+5] == 0x84 {
+							hasExtraPrefix = true
+						}
+					case b1 == 0x8B && b2 == 0x9D && i+5 < n:
+						// 勝過
+						if s[i+3] == 0xE9 && s[i+4] == 0x81 && s[i+5] == 0x8E {
+							hasTechPrefix = true
+						}
+					case b1 == 0x8C && b2 == 0xBA && i+5 < n:
+						// 区别(于)
+						if s[i+3] == 0xE5 && s[i+4] == 0x88 && s[i+5] == 0xAB {
+							hasTechPrefix = true
+						}
+					case b1 == 0x8D && b2 == 0x80 && i+5 < n:
+						// 區別(於)
+						if s[i+3] == 0xE5 && s[i+4] == 0x88 && s[i+5] == 0xA5 {
+							hasTechPrefix = true
+						}
+					case b1 == 0x8F && b2 == 0xA6 && i+5 < n:
+						// 另附 / 另见 / 另見
+						n0, n1, n2 := s[i+3], s[i+4], s[i+5]
+						if (n0 == 0xE9 && n1 == 0x99 && n2 == 0x84) ||
+							(n0 == 0xE8 && ((n1 == 0xA7 && n2 == 0x81) || (n1 == 0xA6 && n2 == 0x8B))) {
+							hasExtraPrefix = true
+						}
+					case b1 == 0x8F && b2 == 0x96 && i+5 < n:
+						// 取自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
+					case b1 == 0x8F && b2 == 0xAA && i+5 < n:
+						// 只有
+						if s[i+3] == 0xE6 && s[i+4] == 0x9C && s[i+5] == 0x89 {
+							hasExtraPrefix = true
+						}
+					case b1 == 0x8F && b2 == 0xB0:
+						hasAudioDVDZH = true // 台
+					case b1 == 0x85 && b2 == 0xAC:
+						hasAudioDVDZH = true // 公
+					case b1 == 0x86 && b2 == 0x85 && i+5 < n:
+						// 内附
+						if s[i+3] == 0xE9 && s[i+4] == 0x99 && s[i+5] == 0x84 {
+							hasExtraPrefix = true
+						}
+					case b1 == 0x85 && b2 == 0xA7 && i+5 < n:
+						// 內附
+						if s[i+3] == 0xE9 && s[i+4] == 0x99 && s[i+5] == 0x84 {
+							hasExtraPrefix = true
+						}
+					case b1 == 0x8E && b2 == 0x8B && i+5 < n:
+						// 压自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
+					case b1 == 0xA3 && b2 == 0x93 && i+5 < n:
+						// 壓自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
+					case b1 == 0x8E && b2 == 0x9F && i+5 < n:
+						// 原盘 / 原盤
+						if s[i+3] == 0xE7 && s[i+4] == 0x9B && (s[i+5] == 0x98 || s[i+5] == 0xA4) {
+							hasTechClue = true
+						}
+					case b1 == 0x90 && b2 == 0x8A && i+5 < n:
+						// 吊打
+						if s[i+3] == 0xE6 && s[i+4] == 0x89 && s[i+5] == 0x93 {
+							hasTechPrefix = true
+						}
+					case b1 == 0xAF && b2 == 0xB9 && i+5 < n:
+						// 对比 / 对照
+						if s[i+3] == 0xE6 && s[i+4] == 0xAF && s[i+5] == 0x94 {
+							hasTechPrefix = true
+						} else if s[i+3] == 0xE7 && s[i+4] == 0x85 && s[i+5] == 0xA7 {
+							hasTechPrefix = true
+						}
+					case b1 == 0xB0 && b2 == 0x8D && i+5 < n:
+						// 對比 / 對照
+						if s[i+3] == 0xE6 && s[i+4] == 0xAF && s[i+5] == 0x94 {
+							hasTechPrefix = true
+						} else if s[i+3] == 0xE7 && s[i+4] == 0x85 && s[i+5] == 0xA7 {
+							hasTechPrefix = true
+						}
+					case b1 == 0xBC && b2 == 0xBA && i+5 < n:
+						// 强于
+						if s[i+3] == 0xE4 && s[i+4] == 0xBA && s[i+5] == 0x8E {
+							hasTechPrefix = true
+						}
+					case b1 == 0xBC && b2 == 0xB7 && i+5 < n:
+						// 強於
+						if s[i+3] == 0xE6 && s[i+4] == 0x96 && s[i+5] == 0xBC {
+							hasTechPrefix = true
+						}
 					}
 				case 0xE6:
-					// 无(E697A0) / 未(E69CAA) / 来(E69DA5) / 比(E6AF94，跳过 "杜比" E69D9C+E6AF94) / 没(E6B2A1) / 沒(E6B292) / 洗(E6B497) / 源(E6BA90)
-					if (b1 == 0x97 && b2 == 0xA0) || (b1 == 0x9C && b2 == 0xAA) || (b1 == 0x9D && b2 == 0xA5) ||
-						(b1 == 0xB2 && (b2 == 0xA1 || b2 == 0x92)) || (b1 == 0xB4 && b2 == 0x97) || (b1 == 0xBA && b2 == 0x90) {
-						return true
-					}
-					if b1 == 0xAF && b2 == 0x94 {
+					switch {
+					case b1 == 0x97 && b2 == 0xA0:
+						hasTechPrefix = true // 无 (含 无需)
+					case b1 == 0x9C && b2 == 0xAA && i+5 < n:
+						// 未带 / 未帶 / 未含 / 未收(录|錄) / 未附
+						n0, n1, n2 := s[i+3], s[i+4], s[i+5]
+						if (n0 == 0xE5 && n1 == 0xB8 && (n2 == 0xA6 || n2 == 0xB6)) ||
+							(n0 == 0xE5 && n1 == 0x90 && n2 == 0xAB) ||
+							(n0 == 0xE6 && n1 == 0x94 && n2 == 0xB6) ||
+							(n0 == 0xE9 && n1 == 0x99 && n2 == 0x84) {
+							hasTechPrefix = true
+						}
+					case b1 == 0x9D && b2 == 0xA5 && i+5 < n:
+						// 来自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
+					case b1 == 0x9D && b2 == 0x9C && i+5 < n:
+						// 杜比
+						if s[i+3] == 0xE6 && s[i+4] == 0xAF && s[i+5] == 0x94 {
+							hasTechClue = true
+						}
+					case b1 == 0xAF && b2 == 0x94 && i+5 < n:
+						// 比起 (跳过 "杜比")
 						if !(i >= 3 && s[i-3] == 0xE6 && s[i-2] == 0x9D && s[i-1] == 0x9C) {
-							return true
+							if s[i+3] == 0xE8 && s[i+4] == 0xB5 && s[i+5] == 0xB7 {
+								hasTechPrefix = true
+							}
+						}
+					case b1 == 0xB2 && (b2 == 0xA1 || b2 == 0x92) && i+5 < n:
+						// 没有 / 沒有
+						if s[i+3] == 0xE6 && s[i+4] == 0x9C && s[i+5] == 0x89 {
+							hasTechPrefix = true
+						}
+					case b1 == 0xB4 && b2 == 0x97 && i+5 < n:
+						// 洗自
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
+						}
+					case b1 == 0xBA && b2 == 0x90 && i+5 < n:
+						// 源自 (跳过 "官方源码" / "片源")
+						if s[i+3] == 0xE8 && s[i+4] == 0x87 && s[i+5] == 0xAA {
+							hasTechPrefix = true
 						}
 					}
 				case 0xE7:
-					// 無(E784A1) / 相(E79BB8) / 秒(E7A792) / 禁(E7A681) / 缺(E7BCBA)
-					if (b1 == 0x84 && b2 == 0xA1) || (b1 == 0x9B && b2 == 0xB8) || (b1 == 0xA7 && b2 == 0x92) ||
-						(b1 == 0xA6 && b2 == 0x81) || (b1 == 0xBC && b2 == 0xBA) {
-						return true
+					switch {
+					case (b1 == 0x84 && b2 == 0xA1) || (b1 == 0xA6 && b2 == 0x81) || (b1 == 0xBC && b2 == 0xBA):
+						hasTechPrefix = true // 無 / 禁(禁止) / 缺
+					case b1 == 0x9B && b2 == 0xB8 && i+5 < n:
+						// 相比
+						if s[i+3] == 0xE6 && s[i+4] == 0xAF && s[i+5] == 0x94 {
+							hasTechPrefix = true
+						}
+					case b1 == 0xA7 && b2 == 0x92 && i+5 < n:
+						// 秒杀 / 秒殺
+						n0, n1, n2 := s[i+3], s[i+4], s[i+5]
+						if (n0 == 0xE6 && n1 == 0x9D && n2 == 0x80) || (n0 == 0xE6 && n1 == 0xAE && n2 == 0xBA) {
+							hasTechPrefix = true
+						}
 					}
 				case 0xE8:
-					// 胜(E8839C) / 远(E8BF9C)
-					if (b1 == 0x83 && b2 == 0x9C) || (b1 == 0xBF && b2 == 0x9C) {
-						return true
+					if b1 == 0x83 && b2 == 0x9C && i+5 < n {
+						// 胜过
+						if s[i+3] == 0xE8 && s[i+4] == 0xBF && s[i+5] == 0x87 {
+							hasTechPrefix = true
+						}
+					} else if b1 == 0xBF && b2 == 0x9C && i+5 < n {
+						// 远胜
+						if s[i+3] == 0xE8 && s[i+4] == 0x83 && s[i+5] == 0x9C {
+							hasTechPrefix = true
+						}
+					} else if (b1 == 0xAF && b2 == 0xAD) || (b1 == 0xAA && b2 == 0x9E) {
+						hasAudioDVDZH = true // 语 / 語
 					}
 				case 0xE9:
-					// 遠(E981A0) / 附(E99984) / 非(E99D9E)
-					if (b1 == 0x81 && b2 == 0xA0) || (b1 == 0x99 && b2 == 0x84) || (b1 == 0x9D && b2 == 0x9E) {
-						return true
+					switch {
+					case b1 == 0x9D && b2 == 0x9E:
+						hasTechPrefix = true // 非
+					case b1 == 0x81 && b2 == 0xA0 && i+5 < n:
+						// 遠勝
+						if s[i+3] == 0xE5 && s[i+4] == 0x8B && s[i+5] == 0x9D {
+							hasTechPrefix = true
+						}
+					case b1 == 0x99 && b2 == 0x84 && i+5 < n:
+						// 附赠 / 附贈
+						n0, n1, n2 := s[i+3], s[i+4], s[i+5]
+						if (n0 == 0xE8 && n1 == 0xB5 && n2 == 0xA0) || (n0 == 0xE8 && n1 == 0xB4 && n2 == 0x88) {
+							hasExtraPrefix = true
+						}
+					case (b1 == 0x85 && b2 == 0x8D) || (b1 == 0x9F && b2 == 0xB3):
+						hasAudioDVDZH = true // 配 / 音
 					}
 				}
 				i += 3
@@ -1729,38 +2220,69 @@ func hasSubtitleNoiseTrigger(s string) bool {
 			}
 			continue
 		}
+
 		if isASCIIAlphaNumFilter(b) {
-			start := i
+			if wordStart < 0 {
+				wordStart = i
+			}
+			if !hasTechClue && i+1 < n && isSubTechPrefix2ByteASCII(b, s[i+1]) {
+				hasTechClue = true
+			}
+			if !hasDVD && i+2 < n && toLowerASCIIByte(b) == 'd' && toLowerASCIIByte(s[i+1]) == 'v' && toLowerASCIIByte(s[i+2]) == 'd' {
+				hasDVD = true
+			}
+			if !hasResSuffix && b >= '0' && b <= '9' && i+1 < n {
+				c1 := toLowerASCIIByte(s[i+1])
+				if c1 == 'p' || c1 == 'i' || c1 == 'k' {
+					hasResSuffix = true
+				}
+			}
 			i++
-			for i < n && isASCIIAlphaNumFilter(s[i]) {
-				i++
-			}
-			tok := s[start:i]
-			switch len(tok) {
-			case 2:
-				if equalsLowerASCII(tok, "no") || equalsLowerASCII(tok, "vs") {
-					return true
-				}
-			case 3:
-				if equalsLowerASCII(tok, "not") || equalsLowerASCII(tok, "non") {
-					return true
-				}
-			}
 			continue
 		}
+		flushWord(i)
 		i++
 	}
-	return false
+	flushWord(n)
+
+	var flags uint8
+	if hasTechPrefix && hasTechClue {
+		flags |= subNoiseTech
+	}
+	if hasDVD && hasAudioDVDZH {
+		flags |= subNoiseAudioDVD
+	}
+	if hasExtraPrefix && hasResSuffix {
+		flags |= subNoiseExtraRes
+	}
+	return flags
+}
+
+// hasSubtitleNoiseTrigger 零分配线性快筛副标题是否可能包含需要剥离的噪声短语，
+// 99%+ 常规副标题（如 "中英字幕" / "无中字 仅英字" / "官方源码"）直接短路跳过正则。
+func hasSubtitleNoiseTrigger(s string) bool {
+	return classifySubtitleNoiseFlags(s) != 0
 }
 
 // sanitizeSubtitleForFeatureScan 剥离副标题中明确的否定与对比技术词片段（如 "非x265" / "非REMUX" / "对比WEB-DL" / "含DVD国配" / "另附480p花絮"），
 // 保留全部中文正向特征（如 "中英字幕" / "简繁特效" / "国粤双语" / "杜比视界"）。
 func sanitizeSubtitleForFeatureScan(desc string) string {
-	if desc == "" || !hasSubtitleNoiseTrigger(desc) {
+	if desc == "" {
 		return desc
 	}
-	out := reSubNegOrCompareTech.ReplaceAllString(desc, " ")
-	out = reSubAudioSourceNoise.ReplaceAllString(out, " ")
-	out = reSubExtraResNoise.ReplaceAllString(out, " ")
+	flags := classifySubtitleNoiseFlags(desc)
+	if flags == 0 {
+		return desc
+	}
+	out := desc
+	if (flags&subNoiseTech) != 0 && reSubNegOrCompareTech.MatchString(out) {
+		out = reSubNegOrCompareTech.ReplaceAllString(out, " ")
+	}
+	if (flags&subNoiseAudioDVD) != 0 && reSubAudioSourceNoise.MatchString(out) {
+		out = reSubAudioSourceNoise.ReplaceAllString(out, " ")
+	}
+	if (flags&subNoiseExtraRes) != 0 && reSubExtraResNoise.MatchString(out) {
+		out = reSubExtraResNoise.ReplaceAllString(out, " ")
+	}
 	return out
 }
