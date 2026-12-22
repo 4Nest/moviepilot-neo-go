@@ -35,14 +35,24 @@ var (
 
 func getZstdEncoder() *zstd.Encoder {
 	zstdEncOnce.Do(func() {
-		zstdEncoder, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+		// 单条 MediaStream JSON 仅数百字节~数 KB：采用单并发槽 + 32KB 窗口 + 低内存模式，
+		// 避免 SpeedBetterCompression 默认大窗口与多核槽位永久锁死数十 MB 堆内存。
+		zstdEncoder, _ = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(32<<10),
+			zstd.WithLowerEncoderMem(true),
+		)
 	})
 	return zstdEncoder
 }
 
 func getZstdDecoder() *zstd.Decoder {
 	zstdDecOnce.Do(func() {
-		zstdDecoder, _ = zstd.NewReader(nil)
+		zstdDecoder, _ = zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+		)
 	})
 	return zstdDecoder
 }

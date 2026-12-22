@@ -164,8 +164,17 @@ func (p *LocalProber) DecompressMediaStreams(blob []byte) ([]domain.MediaStream,
 
 func (p *LocalProber) initZstd() {
 	p.codecOnce.Do(func() {
-		p.zstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-		p.zstdDec, _ = zstd.NewReader(nil)
+		// MediaStream JSON 体积小：单并发槽 + 32KB 窗口 + 低内存模式，避免多核常驻数十 MB 堆内存。
+		p.zstdEnc, _ = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(32<<10),
+			zstd.WithLowerEncoderMem(true),
+		)
+		p.zstdDec, _ = zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+		)
 	})
 }
 

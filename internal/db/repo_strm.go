@@ -28,8 +28,18 @@ var (
 
 func initZstd() {
 	zstdOnce.Do(func() {
-		zstdEncoder, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-		zstdDecoder, _ = zstd.NewReader(nil)
+		// 单条 MediaStream JSON 仅数百字节~数 KB：强制单并发槽 + 32KB 窗口 + 低内存模式，
+		// 避免 klauspost/zstd 在多核宿主机按 GOMAXPROCS 懒建多槽并永久驻留数十 MB 堆内存。
+		zstdEncoder, _ = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(32<<10),
+			zstd.WithLowerEncoderMem(true),
+		)
+		zstdDecoder, _ = zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+		)
 	})
 }
 
