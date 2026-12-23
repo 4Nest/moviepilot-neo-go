@@ -1501,11 +1501,14 @@ export function ReorganizeDialog({
                   )}
                 </div>
 
-                {/* 右栏内容滚动容器 */}
-                <div className="flex-1 min-h-0 px-5 pt-2 pb-5 flex flex-col gap-4 lg:overflow-y-auto">
+                {/* 右栏内容滚动容器：采用普通块级流避免 flex-shrink 压扁 overflow-hidden 的路径卡片导致无法滚动 */}
+                <div
+                  data-testid="reorganize-right-scroll"
+                  className="flex-1 min-h-0 px-5 pt-2 pb-5 space-y-4 overflow-x-hidden lg:overflow-y-auto"
+                >
                 {/* 批量/目录全量干跑结果视图（独占右栏滚动区） */}
                 {dryRunList ? (
-                  <div className="flex-1 flex flex-col min-h-0 space-y-3">
+                  <div className="space-y-3">
                     <div className="flex items-center justify-between gap-2 text-xs shrink-0">
                       <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                         成功 {dryRunStats?.ok ?? 0} 项
@@ -1873,7 +1876,7 @@ export function ReorganizeDialog({
                           {livePreview.parsed.apply_words.map((w, idx) => (
                             <span
                               key={`${w}-${idx}`}
-                              className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui"
+                              className="px-1.5 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui break-all max-w-full"
                             >
                               {w}
                             </span>

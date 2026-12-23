@@ -577,6 +577,13 @@ describe('FilesPage 目录重命名支持自动重命名目录内文件', () => 
     const autoRootSeg = await screen.findByText('自动根目录')
     expect(autoRootSeg.className).toContain('not-italic')
     expect(autoRootSeg.className.split(/\s+/)).not.toContain('italic')
+
+    // 右栏滚动容器必须采用块级流而非 flex-col，防止带 overflow-hidden 的路径卡被 flex-shrink 压缩裁切且无法滚动
+    const rightScroll = screen.getByTestId('reorganize-right-scroll')
+    const rightScrollTokens = rightScroll.className.split(/\s+/)
+    expect(rightScrollTokens).toContain('lg:overflow-y-auto')
+    expect(rightScrollTokens).not.toContain('flex')
+    expect(rightScrollTokens).not.toContain('flex-col')
   })
 
   it('Phase 4/5：本地存储未配置默认目录但 Directories 已有本地媒体目录时，首次自动定位首个媒体根路径且面包屑可回退 /', async () => {
