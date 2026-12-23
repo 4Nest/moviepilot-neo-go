@@ -4673,7 +4673,11 @@ func buildStandardMediaRelPathWithFlags(
 		}
 	}
 	if useCatFolder && cat != "" {
-		prefixes = append(prefixes, cat)
+		_, catSegs, cerr := domain.ValidateCategoryPath(cat)
+		if cerr != nil {
+			return "", cerr
+		}
+		prefixes = append(prefixes, catSegs...)
 	}
 	if len(prefixes) > 0 {
 		return domain.NewMediaRelPath(strings.Join(prefixes, "/") + "/" + strings.TrimLeft(rendered, "/"))

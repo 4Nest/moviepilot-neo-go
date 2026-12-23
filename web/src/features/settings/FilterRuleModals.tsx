@@ -558,7 +558,7 @@ export function FilterRuleGroupModal({
                 <MultiChipToggle
                   options={MEDIA_CATEGORY_PRESETS[draft.media_type]}
                   selected={String(draft.category || '')
-                    .split(/[,，|｜;；/]/)
+                    .split(/[,，|｜;；]/)
                     .map(s => s.trim())
                     .filter(Boolean)}
                   onChange={cats => setDraft(prev => (prev ? { ...prev, category: cats.join(',') } : prev))}

@@ -464,7 +464,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		),
 	}
 	webhookProc.SetBaseContext(appBaseCtx)
-	syncStrmPathGuardsAndDeletePolicy(ctx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
+	syncStrmPathGuardsAndDeletePolicy(ctx, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, catMatcher)
 	// 服务启动自愈：将旧进程崩溃或异常遗留的 executing 僵尸同步删除记录全部复位为 pending
 	_, _ = webhookProc.RecoverExecutingOnStartup(ctx)
 
@@ -1010,7 +1010,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
 		case api.CloudSuiteEnabledKey:
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
-			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
+			syncStrmPathGuardsAndDeletePolicy(c, database, boot.ConfigDir, boot.DBSQLitePath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, catMatcher)
 		case "SiteNetwork", "SITE_MESSAGE_INTERVAL", "Env:SITE_MESSAGE_INTERVAL":
 			applySiteNetworkConfig(c, database, cfgMgr, siteSentinel, sched)
 		case "ExtModelConfig":
@@ -4328,11 +4328,17 @@ func bindConfigHotReload(
 				}
 			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
-			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL":
+			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "CategoryYAML":
 				if database != nil {
-					localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
-					applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
-					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
+					var activeCatMatcher *metainfo.CategoryMatcher
+					if apiServer != nil {
+						activeCatMatcher = apiServer.Deps().CategoryMatcher
+					}
+					if key != "CategoryYAML" {
+						localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
+						applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
+					}
+					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, activeCatMatcher)
 					if key == "Directories" && dlMgr != nil {
 						loadDownloadersFromDB(ctx, database, dlMgr, sysLog)
 						loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
@@ -4340,7 +4346,11 @@ func bindConfigHotReload(
 				}
 			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled", api.CloudSuiteEnabledKey:
 				if database != nil && webhookProc != nil {
-					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc)
+					var activeCatMatcher *metainfo.CategoryMatcher
+					if apiServer != nil {
+						activeCatMatcher = apiServer.Deps().CategoryMatcher
+					}
+					syncStrmPathGuardsAndDeletePolicy(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, webhookProc, activeCatMatcher)
 				}
 			}
 		}
@@ -6600,6 +6610,100 @@ func collectAllowedStrmRoots(ctx context.Context, database *db.DB, configDir, db
 	return roots
 }
 
+func collectStrmCategoryProtectedBoundaryDirs(
+	ctx context.Context,
+	database *db.DB,
+	allowedRoots []string,
+	catMatcher *metainfo.CategoryMatcher,
+) []string {
+	if len(allowedRoots) == 0 {
+		return nil
+	}
+	typeDirs := []string{"电影", "电视剧", "动漫", "纪录片", "综艺", "Movies", "Movie", "TV", "Shows", "Series", "Anime"}
+	catSeen := make(map[string]struct{}, 16)
+	var catDirs []string
+	addCat := func(name string) {
+		prefixes, ok := domain.CategoryPathPrefixes(name)
+		if !ok {
+			return
+		}
+		for _, p := range prefixes {
+			key := strings.ToLower(p)
+			if _, dup := catSeen[key]; dup {
+				continue
+			}
+			catSeen[key] = struct{}{}
+			catDirs = append(catDirs, p)
+		}
+	}
+	if catMatcher != nil {
+		cfg := catMatcher.Config()
+		for _, r := range cfg.Movie {
+			addCat(r.Name)
+		}
+		for _, r := range cfg.TV {
+			addCat(r.Name)
+		}
+	} else if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "CategoryYAML"); err == nil && ok {
+			if str, isStr := raw.(string); isStr && strings.TrimSpace(str) != "" {
+				if parsed, perr := metainfo.ParseCategoryYAML(str); perr == nil {
+					for _, r := range parsed.Movie {
+						addCat(r.Name)
+					}
+					for _, r := range parsed.TV {
+						addCat(r.Name)
+					}
+				}
+			}
+		}
+	}
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "Directories"); err == nil && ok && raw != nil {
+			if arr, ok := raw.([]any); ok {
+				for _, it := range arr {
+					m, ok := it.(map[string]any)
+					if !ok {
+						continue
+					}
+					if mc := strings.TrimSpace(firstMapString(m, "media_category")); mc != "" {
+						addCat(mc)
+					}
+				}
+			}
+		}
+	}
+	if len(catDirs) == 0 {
+		return nil
+	}
+	outSeen := make(map[string]struct{}, len(allowedRoots)*(len(catDirs)+len(typeDirs)))
+	out := make([]string, 0, len(allowedRoots)*len(catDirs)*2)
+	addPath := func(p string) {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+			return
+		}
+		key := strings.ToLower(filepath.ToSlash(clean))
+		if _, dup := outSeen[key]; dup {
+			return
+		}
+		outSeen[key] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, root := range allowedRoots {
+		for _, cd := range catDirs {
+			addPath(filepath.Join(root, filepath.FromSlash(cd)))
+		}
+		for _, td := range typeDirs {
+			typePath := filepath.Join(root, td)
+			for _, cd := range catDirs {
+				addPath(filepath.Join(typePath, filepath.FromSlash(cd)))
+			}
+		}
+	}
+	return out
+}
+
 func syncStrmPathGuardsAndDeletePolicy(
 	ctx context.Context,
 	database *db.DB,
@@ -6607,10 +6711,16 @@ func syncStrmPathGuardsAndDeletePolicy(
 	defaultStrmRoot, defaultRedirectBaseURL string,
 	strmWriter *strm.Writer,
 	webhookProc *mediaserver.WebhookProcessor,
+	catMatchers ...*metainfo.CategoryMatcher,
 ) {
+	var catMatcher *metainfo.CategoryMatcher
+	if len(catMatchers) > 0 {
+		catMatcher = catMatchers[0]
+	}
 	allowedRoots := collectAllowedStrmRoots(ctx, database, configDir, dbPath, defaultStrmRoot, defaultRedirectBaseURL)
 	if strmWriter != nil {
 		strmWriter.SetPathGuard(allowedRoots, nonEmptyStrings(configDir), nonEmptyStrings(dbPath))
+		strmWriter.SetProtectedBoundaryDirs(collectStrmCategoryProtectedBoundaryDirs(ctx, database, allowedRoots, catMatcher))
 	}
 	if webhookProc != nil && database != nil {
 		pol := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy()

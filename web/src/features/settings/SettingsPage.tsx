@@ -2912,7 +2912,7 @@ export default function SettingsPage() {
     for (const p of filterProfiles) {
       if (!p.name) continue
       const cats = String(p.category || '')
-        .split(/[,，/]/)
+        .split(/[,，|｜;；]/)
         .map(s => s.trim())
         .filter(Boolean)
       const scopeParts: string[] = []
