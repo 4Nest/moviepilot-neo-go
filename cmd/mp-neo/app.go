@@ -3988,6 +3988,8 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				"vote_average":   voteArg,
 				"overview":       batch.Overview,
 				"resource_term":  resTerm,
+				"webSource":      batch.WebSource,
+				"variant":        batch.Variant,
 				"releaseGroup":   releaseGroup,
 				"resource_team":  releaseGroup,
 				"release_group":  releaseGroup,

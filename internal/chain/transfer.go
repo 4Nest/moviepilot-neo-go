@@ -225,6 +225,7 @@ type TransferCompleteEventPayload struct {
 	FileSize      int64               `json:"file_size,omitempty"`
 	TotalSize     int64               `json:"total_size,omitempty"`
 	ResourceTerm  string              `json:"resource_term,omitempty"`
+	WebSource     string              `json:"web_source,omitempty"`
 	ReleaseGroup  string              `json:"release_group,omitempty"`
 	ResourceType  string              `json:"resource_type,omitempty"`
 	VideoFormat   string              `json:"video_format,omitempty"`
@@ -2199,6 +2200,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 	}
 	var (
 		resTerm      string
+		webSource    string
 		releaseGroup string
 		resourceType string
 		videoFormat  string
@@ -2216,6 +2218,7 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 			}
 		}
 		resTerm = strings.Join(parts, " ")
+		webSource = strings.TrimSpace(task.Parsed.WebSource)
 		releaseGroup = firstNonEmptyStr(strings.TrimSpace(task.Parsed.ResourceTeam), strings.TrimSpace(task.Parsed.ReleaseGroupSource))
 		resourceType = strings.TrimSpace(task.Parsed.ResourceType)
 		videoFormat = strings.TrimSpace(task.Parsed.ResourcePix)
@@ -2235,15 +2238,16 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 		VersionID:      task.VersionID,
 		ContentVariant: variant,
 		DownloadHash:   strings.ToLower(strings.TrimSpace(task.DownloadHash)),
-		MediaRelPath:  rel,
-		CloudPath:     cloudPath,
-		StrmPath:      strmPath,
-		CloudUploaded: cloudUploaded,
-		Skipped:       skipped,
-		FileSize:      fileSize,
-		TotalSize:     fileSize,
-		ResourceTerm:  resTerm,
-		ReleaseGroup:  releaseGroup,
+		MediaRelPath:   rel,
+		CloudPath:      cloudPath,
+		StrmPath:       strmPath,
+		CloudUploaded:  cloudUploaded,
+		Skipped:        skipped,
+		FileSize:       fileSize,
+		TotalSize:      fileSize,
+		ResourceTerm:   resTerm,
+		WebSource:      webSource,
+		ReleaseGroup:   releaseGroup,
 		ResourceType:  resourceType,
 		VideoFormat:   videoFormat,
 		VideoCodec:    videoCodec,

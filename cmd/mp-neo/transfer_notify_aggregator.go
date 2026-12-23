@@ -37,6 +37,8 @@ type aggregatedTransferBatch struct {
 	Season         int
 	VoteAverage    float64
 	ResourceTerm   string
+	WebSource      string
+	Variant        string
 	ReleaseGroup   string
 	ResourceType   string
 	VideoFormat    string
@@ -153,6 +155,10 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 		a.mu.Unlock()
 		return
 	}
+	variantText := ""
+	if p.ContentVariant != "" && p.ContentVariant != domain.VariantMain {
+		variantText = string(p.ContentVariant)
+	}
 	b, exists := a.batches[key]
 	if !exists {
 		b = &aggregatedTransferBatch{
@@ -171,6 +177,8 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 			Season:         p.Season,
 			VoteAverage:    p.VoteAverage,
 			ResourceTerm:   strings.TrimSpace(p.ResourceTerm),
+			WebSource:      strings.TrimSpace(p.WebSource),
+			Variant:        variantText,
 			ReleaseGroup:   strings.TrimSpace(p.ReleaseGroup),
 			ResourceType:   strings.TrimSpace(p.ResourceType),
 			VideoFormat:    strings.TrimSpace(p.VideoFormat),
@@ -214,6 +222,12 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 	}
 	if b.ResourceTerm == "" && strings.TrimSpace(p.ResourceTerm) != "" {
 		b.ResourceTerm = strings.TrimSpace(p.ResourceTerm)
+	}
+	if b.WebSource == "" && strings.TrimSpace(p.WebSource) != "" {
+		b.WebSource = strings.TrimSpace(p.WebSource)
+	}
+	if b.Variant == "" && variantText != "" {
+		b.Variant = variantText
 	}
 	if b.ReleaseGroup == "" && strings.TrimSpace(p.ReleaseGroup) != "" {
 		b.ReleaseGroup = strings.TrimSpace(p.ReleaseGroup)
