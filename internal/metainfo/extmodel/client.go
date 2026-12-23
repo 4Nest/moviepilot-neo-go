@@ -1028,6 +1028,12 @@ func (h *HybridRecognizer) ParseWithExtra(ctx context.Context, title, subtitle s
 	return h.applyExtModel(ctx, title, subtitle, false, base, err)
 }
 
+// ParseWithExtraFull 在保留 dirChain / isFile / labels 的同时叠加额外自定义识别词，供 .torrent 预检与自动整理链路调用。
+func (h *HybridRecognizer) ParseWithExtraFull(ctx context.Context, title, subtitle string, dirChain []string, isFile bool, labels []string, extraCustomWords []string) (*domain.ParsedMedia, error) {
+	base, err := h.neolex.ParseWithExtraFull(ctx, title, subtitle, dirChain, isFile, labels, extraCustomWords)
+	return h.applyExtModel(ctx, title, subtitle, isFile, base, err)
+}
+
 func (h *HybridRecognizer) applyExtModel(ctx context.Context, title, subtitle string, isFile bool, base *domain.ParsedMedia, err error) (*domain.ParsedMedia, error) {
 	if err != nil || h.client == nil {
 		return base, err

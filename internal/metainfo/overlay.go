@@ -1125,9 +1125,15 @@ var (
 	reAnilistIDList = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)[\[{]anilist(?:id)?[=\-]\s*(\d+)\s*[\]}]`),
 	}
-	reOffsetNum       = regexp.MustCompile(`[0-9一二三四五六七八九十两兩〇]+`)
-	reNonEpSuffix     = regexp.MustCompile(`(?i)^(?:[pik]|fps|bits?|hz|audios?)(?:$|[^A-Za-z0-9])`)
-	reNonEpPrefix        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|dts|flac|opus|lpcm|hevc|avc|truehd)$`)
+	reOffsetNum          = regexp.MustCompile(`(?:[0-9]+|(?:[一二三四五六七八九两兩〇][百佰千仟十拾]?|[十拾]|零[一二三四五六七八九])[一二三四五六七八九十拾百佰千仟两兩〇零]*)`)
+	reNonEpSuffix        = regexp.MustCompile(`(?i)^(?:[pik]|fps|bits?|hz|audios?)(?:$|[^A-Za-z0-9])`)
+	reNonEpSuffix3D      = regexp.MustCompile(`(?i)^d(?:$|[^A-Za-z0-9])`)
+	reNonEpDecimalFPS    = regexp.MustCompile(`(?i)^\.\d+\s*fps(?:$|[^A-Za-z0-9])`)
+	reNonEpResRight      = regexp.MustCompile(`(?i)^[x×]\d{3,4}(?:$|[^A-Za-z0-9])`)
+	reNonEpResLeft       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])\d{3,4}[x×]$`)
+	reNonEpVersionLeft   = regexp.MustCompile(`(?i)\dv$`)
+	reNonEpAnchorKVLeft  = regexp.MustCompile(`(?i)(?:tmdbid|tmdb|doubanid|douban|bangumiid|bangumi|anilistid|anilist|imdbid|tvdbid)\s*[=\-]\s*$`)
+	reNonEpPrefix        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:x\.?|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|e-?ac-?|dts|flac|opus|lpcm|hevc|avc|truehd|hdr|dvp|vp|mp|bd|dvd|rec\.?|hi|ma|s)$`)
 	reExplicitEpPref     = regexp.MustCompile(`(?i)(?:(?:^|[^A-Za-z0-9]|S\d{1,2})EP?|第|-)\s*$`)
 	reBrokenAnchorKV     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:tmdbid|tmdb|doubanid|douban|imdbid|tvdbid|bangumiid|bangumi|anilistid|anilist)\s*=\s*[a-z0-9_-]+`)
 	reBrokenAnchorSemiKV = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:type|epgroup|episode_group|ep_group|s|e)\s*=\s*[a-z0-9_-]+\s*;\s*(?:type|epgroup|episode_group|ep_group|s|e|tmdbid|tmdb|doubanid|douban|imdbid|tvdbid|bangumiid|bangumi|anilistid|anilist)\s*=`)
@@ -1165,7 +1171,7 @@ func ExtractExplicitAnchor(text string) (string, ExplicitAnchor) {
 			inner = cleaned[loc[4]:loc[5]]
 		}
 		parseBracedKV(inner, &anchor)
-		cleaned = strings.TrimSpace(cleaned[:loc[0]] + " " + cleaned[loc[1]:])
+		cleaned = joinStrippedAnchor(cleaned[:loc[0]], cleaned[loc[1]:])
 	}
 
 	// 2. 提取 Emby/Jellyfin 风格 [tmdbid=xxx] / {tmdb-xxx} / (tmdb-xxx)
@@ -1315,6 +1321,23 @@ func parseIntRange(s string) (*int, *int) {
 
 func hasExplicitAnchorDelimiter(text string) bool {
 	return strings.IndexByte(text, '{') >= 0 || strings.IndexByte(text, '[') >= 0 || strings.IndexByte(text, '(') >= 0
+}
+
+func isAnchorJoinSep(b byte) bool {
+	return b == ' ' || b == '\t' || b == '.' || b == '-' || b == '_' || b == '/' || b == '[' || b == ']' || b == '(' || b == ')'
+}
+
+func joinStrippedAnchor(left, right string) string {
+	if left == "" {
+		return strings.TrimSpace(right)
+	}
+	if right == "" {
+		return strings.TrimSpace(left)
+	}
+	if isAnchorJoinSep(left[len(left)-1]) || isAnchorJoinSep(right[0]) {
+		return strings.TrimSpace(left + right)
+	}
+	return strings.TrimSpace(left + " " + right)
 }
 
 // ApplyOverlay 执行 Stage 0 非破坏性词表 Overlay：
@@ -1713,11 +1736,47 @@ func shiftNumbersInSpan(mid string, globalPrefix string, astNode offsetExprNode)
 	return out.String(), true
 }
 
+func isInsideExplicitAnchor(leftCtx, rightCtx string) bool {
+	// 1. 位于 {[...]} 显式锚点块内部（保护 tmdbid / doubanid / s / e 等所有键值数字不被偏移篡改或触发上限中止）
+	if openIdx := strings.LastIndex(leftCtx, "{["); openIdx >= 0 {
+		closeIdx := strings.LastIndex(leftCtx, "]}")
+		if closeIdx < openIdx && strings.Contains(rightCtx, "]}") {
+			return true
+		}
+	}
+	// 2. 紧跟 Emby/Jellyfin 等显式 ID 键（[tmdbid=xxx] / {tmdb-xxx} / (douban-xxx) 等）
+	if reNonEpAnchorKVLeft.MatchString(leftCtx) {
+		return true
+	}
+	return false
+}
+
 func isProtectedNonEpisodeNumber(numStr, leftCtx, rightCtx string) bool {
+	if isInsideExplicitAnchor(leftCtx, rightCtx) {
+		return true
+	}
 	if reNonEpSuffix.MatchString(rightCtx) {
 		return true
 	}
 	if reNonEpPrefix.MatchString(leftCtx) {
+		return true
+	}
+	// 保护 3D 中的 3（避免正偏改坏或负偏因 3-N<=0 中止整条偏移）
+	if numStr == "3" && reNonEpSuffix3D.MatchString(rightCtx) {
+		return true
+	}
+	// 保护小数帧率整数段（23.976fps / 29.97fps / 59.94fps）
+	if isAllASCIIDigits(numStr) && reNonEpDecimalFPS.MatchString(rightCtx) {
+		return true
+	}
+	// 保护分辨率 WxH（如 3840x2160 / 1920x1080 / 1280x720），限定 3~4 位数字防误伤 1x02 季集记法
+	if isAllASCIIDigits(numStr) && len(numStr) >= 3 && len(numStr) <= 4 {
+		if reNonEpResRight.MatchString(rightCtx) || reNonEpResLeft.MatchString(leftCtx) {
+			return true
+		}
+	}
+	// 保护集号后缀版本号（如 01v2 / E05v3 中的 2/3）
+	if isAllASCIIDigits(numStr) && len(numStr) <= 2 && reNonEpVersionLeft.MatchString(leftCtx) {
 		return true
 	}
 	// 保护声道 5.1 / 7.1 / 2.0
@@ -1746,8 +1805,8 @@ func isProtectedNonEpisodeNumber(numStr, leftCtx, rightCtx string) bool {
 }
 
 var (
-	reCrossFieldCNSubEp = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十两兩〇]+(?:\s*[-~至到]\s*[0-9一二三四五六七八九十两兩〇]+)?\s*[集话話期回]`)
-	reCrossFieldENSubEp = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Episode|EP|E)\s*\d{1,4}(?:\s*[-~]\s*(?:Episode|EP|E)?\s*\d{1,4})?(?:$|[^A-Za-z0-9])`)
+	reCrossFieldCNSubEp = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十拾百佰千仟两兩零〇]+(?:\s*[-~～–—至到]\s*第?\s*[0-9一二三四五六七八九十拾百佰千仟两兩零〇]+)?\s*[集话話期回]`)
+	reCrossFieldENSubEp = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:S\d{1,2}\s*)?(?:Episode|EP|E)\s*\d{1,4}(?:\s*[-~～–—]\s*(?:Episode|EP|E)?\s*\d{1,4})?(?:$|[^A-Za-z0-9])`)
 )
 
 // applyCrossFieldSubtitleOffsets 处理「主标题命中触发定位/替换、集号仅出现在副标题」的跨字段集偏移场景：
@@ -1811,17 +1870,25 @@ func applyCrossFieldSubtitleOffsets(rawTitle, preparedTitle, preparedSub string,
 		}
 
 		// 若配置了后定位：
-		// 1) 优先在副标题中匹配后定位并仅偏移其前段显式集号；
-		// 2) 若副标题不含后定位，必须要求主标题满足该后定位（如 S01 <> 2025 >> EP+104 的年份限定），
+		// 1) 优先在副标题中查找位于集号之后的后定位并仅偏移其前段显式集号；
+		// 2) 若副标题中无后定位，或后定位出现在集号之前（如 "2025国创 | 百炼成神 | 第01-12集"）导致前段无可偏移集号，
+		//    则要求主标题满足该后定位（如 S01 <> 2025 >> EP+104 的年份限定）才对整段副标题显式集号应用偏移；
 		//    主副标题均不满足后定位时禁止跨字段偏移。
-		target := cur
-		tail := ""
+		var shiftedCur string
+		changed := false
 		if rule.backRe != nil {
-			if m, err := rule.backRe.FindStringMatch(cur); err == nil && m != nil {
-				runes := []rune(cur)
-				target = string(runes[:m.Index])
-				tail = string(runes[m.Index:])
-			} else {
+			runes := []rune(cur)
+			for m, err := rule.backRe.FindStringMatch(cur); err == nil && m != nil; m, err = rule.backRe.FindNextMatch(m) {
+				if m.Index > 0 {
+					target := string(runes[:m.Index])
+					if st, ok := shiftExplicitSubtitleEpisodes(target, rule.offsetAST); ok {
+						shiftedCur = st + string(runes[m.Index:])
+						changed = true
+						break
+					}
+				}
+			}
+			if !changed {
 				backInTitle, _ := rule.backRe.MatchString(preparedTitle)
 				if !backInTitle && rawTitle != preparedTitle {
 					backInTitle, _ = rule.backRe.MatchString(rawTitle)
@@ -1829,13 +1896,15 @@ func applyCrossFieldSubtitleOffsets(rawTitle, preparedTitle, preparedSub string,
 				if !backInTitle {
 					continue
 				}
+				shiftedCur, changed = shiftExplicitSubtitleEpisodes(cur, rule.offsetAST)
 			}
+		} else {
+			shiftedCur, changed = shiftExplicitSubtitleEpisodes(cur, rule.offsetAST)
 		}
-		shiftedTarget, changed := shiftExplicitSubtitleEpisodes(target, rule.offsetAST)
 		if !changed {
 			continue
 		}
-		cur = shiftedTarget + tail
+		cur = shiftedCur
 		newlyApplied = append(newlyApplied, rule.raw)
 		subAppliedSet[rule.raw] = struct{}{}
 	}

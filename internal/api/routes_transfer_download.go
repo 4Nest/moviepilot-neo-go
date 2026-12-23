@@ -2634,6 +2634,8 @@ type manualTransferRequest struct {
 	EpisodeOffset         string                   `json:"episode_offset"`
 	EpisodeGroup          string                   `json:"episode_group"`
 	EpisodePart           string                   `json:"episode_part"`
+	CustomWords           string                   `json:"custom_words"`
+	Subtitle              string                   `json:"subtitle"`
 	MediaType             string                   `json:"type_name"`
 	TMDBID                int                      `json:"tmdbid"`
 	DoubanID              string                   `json:"doubanid"`
@@ -2960,6 +2962,15 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		metaErr      error
 	}
 
+	reqSubtitle := strings.TrimSpace(req.Subtitle)
+	reqCustomWords := parseTemporaryCustomWords(req.CustomWords)
+	var subExtraCustomWords []string
+	if len(reqCustomWords) == 0 && req.SubscribeID > 0 && s.deps.SubscribeRepo != nil {
+		if subRec, serr := s.deps.SubscribeRepo.GetSubscribe(ctx, req.SubscribeID); serr == nil && subRec != nil {
+			subExtraCustomWords = parseTemporaryCustomWords(subRec.CustomWords)
+		}
+	}
+
 	resolveRelPath := func(runCtx context.Context, srcPath string, primarySnap *transferHistoryDestSnapshot) manualResolveResult {
 		isBlurayDir := chain.IsLocalBlurayDir(srcPath)
 		dirChain := extractDirChain(srcPath)
@@ -2968,12 +2979,28 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		var media *domain.MediaInfo
 		var metaErr error
 
-		// 1. 优先通过 MediaChain 完整识别（L1 词法 + L2 TMDB 中文元数据 + 二级分类）；
-		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条。
-		if explicitExternalID {
-			if s.deps.Recognizer != nil {
-				parsed, _ = s.deps.Recognizer.Parse(runCtx, baseName, "", dirChain, !isBlurayDir)
+		parseManual := func(pCtx context.Context) *domain.ParsedMedia {
+			if len(reqCustomWords) > 0 {
+				return s.parseWithTemporaryCustomWords(pCtx, baseName, reqSubtitle, dirChain, !isBlurayDir, reqCustomWords)
 			}
+			if len(subExtraCustomWords) > 0 && s.deps.Recognizer != nil {
+				if extFull, ok := s.deps.Recognizer.(domain.ExtraWordsFullRecognizer); ok {
+					p, _ := extFull.ParseWithExtraFull(pCtx, baseName, reqSubtitle, dirChain, !isBlurayDir, nil, subExtraCustomWords)
+					return p
+				}
+			}
+			if s.deps.Recognizer != nil {
+				p, _ := s.deps.Recognizer.Parse(pCtx, baseName, reqSubtitle, dirChain, !isBlurayDir)
+				return p
+			}
+			return nil
+		}
+
+		// 1. 优先通过 MediaChain 完整识别（L1 词法 + L2 TMDB 中文元数据 + 二级分类）；
+		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条；
+		//    若携带 custom_words / subscribe_id 词表或 subtitle，确保与 /transfer/name 预览语义完全一致。
+		if explicitExternalID {
+			parsed = parseManual(runCtx)
 			if s.deps.Metadata != nil {
 				hintType := domain.NormalizeMediaType(req.MediaType)
 				if hintType == domain.MediaTypeUnknown && parsed != nil {
@@ -3003,12 +3030,19 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+		} else if len(reqCustomWords) > 0 || len(subExtraCustomWords) > 0 {
+			parsed = parseManual(runCtx)
+			if s.deps.MediaChain != nil && parsed != nil {
+				qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
+				media, metaErr = s.deps.MediaChain.RecognizeMedia(qCtx, parsed)
+				cancel()
+			}
 		} else if s.deps.MediaChain != nil {
 			qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
-			parsed, media, metaErr = s.deps.MediaChain.Recognize(qCtx, baseName, "", dirChain, !isBlurayDir)
+			parsed, media, metaErr = s.deps.MediaChain.Recognize(qCtx, baseName, reqSubtitle, dirChain, !isBlurayDir)
 			cancel()
 		} else if s.deps.Recognizer != nil {
-			parsed, _ = s.deps.Recognizer.Parse(runCtx, baseName, "", dirChain, !isBlurayDir)
+			parsed, _ = s.deps.Recognizer.Parse(runCtx, baseName, reqSubtitle, dirChain, !isBlurayDir)
 		}
 
 		// 在合成兜底 MediaInfo 前检查是否真正命中有效外部元数据 ID
@@ -3082,7 +3116,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				runCtx,
 				s.episodeRemapHooks(),
 				srcPath,
-				"",
+				reqSubtitle,
 				parsed,
 				media,
 				req.SubscribeID,
@@ -4567,6 +4601,13 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		// 防止 filepath.Base 误将多语标题斜杠当作目录分隔符而截丢行首字幕组与前段片名。
 		treatAsPath := rawPathQuery != "" || isBlurayPreview || metainfo.LooksLikeFilePath(parseTarget)
 		isFile := !isDir && !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || treatAsPath)
+		if rawIsFile := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("isfile"))); !isDir && !isBlurayPreview {
+			if rawIsFile == "true" || rawIsFile == "1" {
+				isFile = true
+			} else if rawIsFile == "false" || rawIsFile == "0" {
+				isFile = false
+			}
+		}
 		var dirChain []string
 		baseInput := parseTarget
 		if treatAsPath {

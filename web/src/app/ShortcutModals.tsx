@@ -225,6 +225,7 @@ function RecognizeModal({
           custom_words: effectiveCustomWords,
           filetype: filetype || undefined,
           tmdbid: tmdbid ? String(tmdbid) : undefined,
+          isfile: isFile ? 'true' : undefined,
         })
         if (previewSeqRef.current === reqSeq && prev?.data?.name) {
           setPreviewPath(prev.data.name)

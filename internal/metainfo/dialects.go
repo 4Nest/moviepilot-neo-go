@@ -4259,9 +4259,10 @@ func parseSubtitleAlias(alias string, mainEv *dialectEvidence, headerSeasons *[2
 	hasEpWordKW := containsFoldASCII(alias, "episode")
 	hasRangeKW := containsFoldASCII(alias, "fin") || containsFoldASCII(alias, "end") || strings.Contains(alias, "完")
 	hasBracketKW := strings.IndexByte(alias, '[') >= 0 || strings.Contains(alias, "【")
+	hasENSeasonEpKW := containsFastSubENSeasonOrRangeEp(alias)
 
 	// 绝大多数纯中文片名/演员/标签别名完全不含任何季集触发词，直接零正则短路！
-	if !hasSeasonKW && !hasPeriodKW && !hasEpKW && !hasAllKW && !hasFinalKW && !hasEpWordKW && !hasRangeKW && !hasBracketKW {
+	if !hasSeasonKW && !hasPeriodKW && !hasEpKW && !hasAllKW && !hasFinalKW && !hasEpWordKW && !hasRangeKW && !hasBracketKW && !hasENSeasonEpKW {
 		return
 	}
 
@@ -4465,6 +4466,45 @@ func parseSubtitleAlias(alias string, mainEv *dialectEvidence, headerSeasons *[2
 				}
 			}
 		}
+		// 英文显式 SxxEyy / SxxEyy-Ezz 或区间 E01～E12 / EP01-EP12（支持全角连接符 ～/–/—）
+		if hasENSeasonEpKW {
+			if m := reSubENSeasonEp.FindStringSubmatch(alias); m != nil {
+				sNum, errS := strconv.Atoi(m[1])
+				b, errB := strconv.Atoi(m[2])
+				if errS == nil && errB == nil && sNum >= 0 && sNum <= 100 && b >= 0 && b <= 9999 {
+					if m[3] != "" {
+						e, errE := strconv.Atoi(m[3])
+						if errE != nil || e < b || e > 9999 {
+							return
+						}
+						ev.BeginEpisode = &b
+						ev.EndEpisode = &e
+						ev.TotalEpisode = e - b + 1
+					} else {
+						ev.BeginEpisode = &b
+						ev.TotalEpisode = 1
+					}
+					if ev.BeginSeason == nil && (mainEv == nil || mainEv.BeginSeason == nil) {
+						sv := sNum
+						ev.BeginSeason = &sv
+						ev.TotalSeason = 1
+					}
+					ev.Type = domain.MediaTypeTV
+					return
+				}
+			}
+			if m := reSubENEpRange.FindStringSubmatch(alias); m != nil {
+				b, errB := strconv.Atoi(m[1])
+				e, errE := strconv.Atoi(m[2])
+				if errB == nil && errE == nil && b >= 1 && e >= b && e <= 9999 {
+					ev.BeginEpisode = &b
+					ev.EndEpisode = &e
+					ev.TotalEpisode = e - b + 1
+					ev.Type = domain.MediaTypeTV
+					return
+				}
+			}
+		}
 	}
 
 	// 3. 全N集 / N集全（仅当未确定具体单集/集范围时补 TotalEpisode）
@@ -4480,6 +4520,30 @@ func parseSubtitleAlias(alias string, mainEv *dialectEvidence, headerSeasons *[2
 			}
 		}
 	}
+}
+
+var (
+	reSubENSeasonEp = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~～–—]\s*(?:S\d{1,2}\s*)?E?(\d{1,4}))?(?:$|[^A-Za-z0-9])`)
+	reSubENEpRange  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:EP|E)(\d{1,4})\s*[-~～–—]\s*(?:EP|E)?(\d{1,4})(?:$|[^A-Za-z0-9])`)
+)
+
+func containsFastSubENSeasonOrRangeEp(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		c := s[i]
+		if (c == 'S' || c == 's') && s[i+1] >= '0' && s[i+1] <= '9' {
+			for j := i + 2; j < len(s) && j <= i+5; j++ {
+				if (s[j] == 'E' || s[j] == 'e') && j+1 < len(s) && s[j+1] >= '0' && s[j+1] <= '9' {
+					return true
+				}
+			}
+		}
+		if (c == 'E' || c == 'e') && (s[i+1] >= '0' && s[i+1] <= '9' || ((s[i+1] == 'P' || s[i+1] == 'p') && i+2 < len(s) && s[i+2] >= '0' && s[i+2] <= '9')) {
+			if strings.ContainsAny(s[i+1:], "-~") || strings.Contains(s[i+1:], "～") || strings.Contains(s[i+1:], "–") || strings.Contains(s[i+1:], "—") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractCNNameForPinyinMain(aliases []string) string {

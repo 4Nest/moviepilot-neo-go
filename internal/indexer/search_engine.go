@@ -86,6 +86,7 @@ type SearchRequest struct {
 	ExpectedIMDBID    string
 	ExpectedMedia     *domain.MediaInfo
 	SubscribeID       int64
+	ExtraCustomWords  []string
 	EpisodeGroup      string
 	EpisodeRemapScene string
 	Recognizer        domain.MediaRecognizer
@@ -1317,15 +1318,16 @@ kwLoop:
 				videoTorrents = append(videoTorrents, tor)
 			}
 
-			// 按页批量识别（共享词法引擎单次快照，并在启用外置 TSLM 时自动合并为 MicroBatch 批量预测）
+			// 按页批量识别（共享词法引擎单次快照，透传订阅级 ExtraCustomWords，并在启用外置 TSLM 时自动合并为 MicroBatch 批量预测）
 			var batchParsed []*domain.ParsedMedia
 			if req.Recognizer != nil && len(videoTorrents) > 1 {
 				inputs := make([]domain.RecognizeInput, len(videoTorrents))
 				for i, tor := range videoTorrents {
 					inputs[i] = domain.RecognizeInput{
-						Title:    tor.Title,
-						Subtitle: tor.Description,
-						Labels:   tor.Labels,
+						Title:            tor.Title,
+						Subtitle:         tor.Description,
+						Labels:           tor.Labels,
+						ExtraCustomWords: req.ExtraCustomWords,
 					}
 				}
 				if bp, berr := req.Recognizer.ParseBatch(siteCtx, inputs); berr == nil && len(bp) == len(videoTorrents) {
@@ -1605,6 +1607,21 @@ func (e *SearchEngine) parseItem(ctx context.Context, tor domain.TorrentInfo, re
 		Media:   slimSearchMedia(req.ExpectedMedia),
 	}
 	if req.Recognizer != nil {
+		if len(req.ExtraCustomWords) > 0 {
+			if extFull, ok := req.Recognizer.(domain.ExtraWordsFullRecognizer); ok {
+				if parsed, err := extFull.ParseWithExtraFull(ctx, tor.Title, tor.Description, nil, false, tor.Labels, req.ExtraCustomWords); err == nil {
+					item.Parsed = slimSearchParsed(parsed)
+					return item
+				}
+			} else if extRec, ok := req.Recognizer.(interface {
+				ParseWithExtra(context.Context, string, string, []string, []string) (*domain.ParsedMedia, error)
+			}); ok {
+				if parsed, err := extRec.ParseWithExtra(ctx, tor.Title, tor.Description, tor.Labels, req.ExtraCustomWords); err == nil {
+					item.Parsed = slimSearchParsed(parsed)
+					return item
+				}
+			}
+		}
 		if labelRec, ok := req.Recognizer.(interface {
 			ParseWithLabels(context.Context, string, string, []string) (*domain.ParsedMedia, error)
 		}); ok && len(tor.Labels) > 0 {

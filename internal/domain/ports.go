@@ -168,13 +168,19 @@ type MediaRecognizer interface {
 	ParseBatch(ctx context.Context, items []RecognizeInput) ([]*ParsedMedia, error)
 }
 
+// ExtraWordsFullRecognizer 可选扩展接口：在保留 dirChain / isFile / labels 的同时叠加额外自定义识别词（如订阅级 CustomWords）。
+type ExtraWordsFullRecognizer interface {
+	ParseWithExtraFull(ctx context.Context, title string, subtitle string, dirChain []string, isFile bool, labels []string, extraCustomWords []string) (*ParsedMedia, error)
+}
+
 // RecognizeInput 批量识别输入项。
 type RecognizeInput struct {
-	Title    string   `json:"title"`
-	Subtitle string   `json:"subtitle,omitempty"`
-	DirChain []string `json:"dir_chain,omitempty"`
-	IsFile   bool     `json:"isfile,omitempty"`
-	Labels   []string `json:"labels,omitempty"`
+	Title            string   `json:"title"`
+	Subtitle         string   `json:"subtitle,omitempty"`
+	DirChain         []string `json:"dir_chain,omitempty"`
+	IsFile           bool     `json:"isfile,omitempty"`
+	Labels           []string `json:"labels,omitempty"`
+	ExtraCustomWords []string `json:"extra_custom_words,omitempty"`
 }
 
 // TorrentFilter 跨 L2 窄接口：封装 L1+L2+L3 三层过滤与洗版裁决。

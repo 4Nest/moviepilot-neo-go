@@ -3733,6 +3733,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 			BypassCache:       strings.EqualFold(strings.TrimSpace(trigger), "force"),
 			Media:             searchMedia,
 			SubscribeID:       sub.ID,
+			ExtraCustomWords:  parseSubscribeCustomWords(sub.CustomWords),
 			EpisodeGroup:      subEpisodeGroupString(sub),
 			EpisodeRemapScene: "subscribe",
 			EpisodeRemapHook:  c.deps.EpisodeRemapHook,
@@ -10821,6 +10822,11 @@ func compileRSSCustomWordFilter(raw string) (alwaysRun bool, patterns []*regexp.
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		// @no-global / @isolated 需绕过全局词表缓存隔离解析；@global 可能承接全局前置改名级联触发后续规则，
+		// 均不可按字面正则预筛跳过，必须保守强制走 ParseWithExtra。
+		if strings.EqualFold(line, "@no-global") || strings.EqualFold(line, "@isolated") || strings.EqualFold(line, "@global") {
+			return true, nil
 		}
 		var lhs string
 		if idx := strings.Index(line, "=>"); idx >= 0 {

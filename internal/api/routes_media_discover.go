@@ -95,6 +95,58 @@ func parseTemporaryCustomWords(rawCustomWords string) []string {
 	return customWords
 }
 
+// applyTemporaryCustomWordsToOptions 按临时词表与指令构建隔离/合并后的 ParseOptions：
+// - defaultMergeGlobal=false（Web 临时试跑语义）：仅当显式包含 @global（且无 @no-global/@isolated）时，
+//   在 @global 处原位展开完整全局词表（CustomIdentifiers + SyncedWords + WordsSyncSources）；否则彻底隔离全部全局与同步词表。
+// - defaultMergeGlobal=true（MCP 等默认叠加全局语义）：若含 @no-global/@isolated 则彻底隔离；
+//   若含 @global 则在 @global 处原位展开；若均不含则先执行临时词再叠加完整全局词表。
+func applyTemporaryCustomWordsToOptions(opts metainfo.ParseOptions, customWords []string, defaultMergeGlobal bool) metainfo.ParseOptions {
+	hasNoGlobal := false
+	hasGlobal := false
+	for _, w := range customWords {
+		tw := strings.TrimSpace(w)
+		if strings.EqualFold(tw, "@no-global") || strings.EqualFold(tw, "@isolated") {
+			hasNoGlobal = true
+		} else if strings.EqualFold(tw, "@global") {
+			hasGlobal = true
+		}
+	}
+
+	var globalMerged []string
+	if !hasNoGlobal && (hasGlobal || defaultMergeGlobal) {
+		globalMerged = metainfo.MergeCustomWords(metainfo.OverlayConfig{
+			CustomIdentifiers: opts.CustomIdentifiers,
+			SyncedWords:       opts.SyncedWords,
+			WordsSyncSources:  opts.WordsSyncSources,
+		})
+	}
+
+	expanded := make([]string, 0, len(customWords)+len(globalMerged))
+	for _, w := range customWords {
+		tw := strings.TrimSpace(w)
+		if strings.EqualFold(tw, "@no-global") || strings.EqualFold(tw, "@isolated") {
+			continue
+		}
+		if strings.EqualFold(tw, "@global") {
+			if !hasNoGlobal && len(globalMerged) > 0 {
+				expanded = append(expanded, globalMerged...)
+			}
+			continue
+		}
+		expanded = append(expanded, w)
+	}
+	if !hasNoGlobal && !hasGlobal && defaultMergeGlobal && len(globalMerged) > 0 {
+		expanded = append(expanded, globalMerged...)
+	}
+
+	// 已完成全局/同步词表的精确原位展开或隔离，清空 SyncedWords 与 WordsSyncSources，
+	// 防止后续 metainfo.MergeCustomWords 再次追加或打乱 @global 顺序。
+	opts.CustomIdentifiers = expanded
+	opts.SyncedWords = nil
+	opts.WordsSyncSources = nil
+	return opts
+}
+
 func (s *Server) parseWithTemporaryCustomWords(
 	ctx context.Context,
 	title, subtitle string,
@@ -102,16 +154,7 @@ func (s *Server) parseWithTemporaryCustomWords(
 	isFile bool,
 	customWords []string,
 ) *domain.ParsedMedia {
-	opts := LoadNeoLexOptions(ctx, s.deps.DB)
-	expanded := make([]string, 0, len(customWords)+len(opts.CustomIdentifiers))
-	for _, w := range customWords {
-		if strings.EqualFold(w, "@global") {
-			expanded = append(expanded, opts.CustomIdentifiers...)
-		} else {
-			expanded = append(expanded, w)
-		}
-	}
-	opts.CustomIdentifiers = expanded
+	opts := applyTemporaryCustomWordsToOptions(LoadNeoLexOptions(ctx, s.deps.DB), customWords, false)
 	tmpRec := extmodel.NewHybridRecognizer(metainfo.NewEngine(opts), s.deps.ExtModelClient)
 	parsed, _ := tmpRec.Parse(ctx, title, subtitle, dirChain, isFile)
 	return parsed
