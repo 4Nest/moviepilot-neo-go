@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import yaml from 'js-yaml'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Code2, LayoutGrid, Plus, Save, Trash2 } from 'lucide-react'
 import {
   Badge,
@@ -98,6 +98,7 @@ function parseYamlSafe(raw: string): { ok: true; data: ParsedCategoryYaml } | { 
 }
 
 export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void } = {}) {
+  const queryClient = useQueryClient()
   const [mode, setMode] = useState<'visual' | 'yaml'>('visual')
   const [section, setSection] = useState<'tv' | 'movie'>('tv')
   const [yamlText, setYamlText] = useState(DEFAULT_YAML)
@@ -174,6 +175,8 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
     },
     onSuccess: () => {
       setSavedYamlText(yamlText)
+      void queryClient.invalidateQueries({ queryKey: ['media', 'category', 'config'] })
+      void queryClient.invalidateQueries({ queryKey: ['media', 'category', 'raw'] })
       toast.success('二级分类已保存')
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存二级分类配置失败'),
