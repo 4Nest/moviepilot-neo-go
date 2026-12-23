@@ -1782,10 +1782,12 @@ func applyCrossFieldSubtitleOffsets(rawTitle, preparedTitle, preparedSub string,
 		matchedTitle := false
 		switch rule.kind {
 		case wordRuleReplaceAndOffset:
+			// 复合规则「A => B && 前定位 <> 后定位 >> EP+N」必须先满足左侧替换在主标题命中，
+			// 严禁在左侧替换未命中时退化去裸匹配前定位（如 S01）误伤其他不相关作品。
 			if _, ok := titleAppliedSet[rule.raw]; ok {
-				matchedTitle = true
-			} else if rule.frontRe != nil {
-				if ok, _ := rule.frontRe.MatchString(preparedTitle); ok {
+				if rule.frontRe == nil {
+					matchedTitle = true
+				} else if ok, _ := rule.frontRe.MatchString(preparedTitle); ok {
 					matchedTitle = true
 				} else if rawTitle != preparedTitle {
 					matchedTitle, _ = rule.frontRe.MatchString(rawTitle)
@@ -1808,7 +1810,10 @@ func applyCrossFieldSubtitleOffsets(rawTitle, preparedTitle, preparedSub string,
 			continue
 		}
 
-		// 若配置了后定位，仅在副标题后定位之前查找显式集号；若副标题不含后定位则覆盖整段显式集号
+		// 若配置了后定位：
+		// 1) 优先在副标题中匹配后定位并仅偏移其前段显式集号；
+		// 2) 若副标题不含后定位，必须要求主标题满足该后定位（如 S01 <> 2025 >> EP+104 的年份限定），
+		//    主副标题均不满足后定位时禁止跨字段偏移。
 		target := cur
 		tail := ""
 		if rule.backRe != nil {
@@ -1816,6 +1821,14 @@ func applyCrossFieldSubtitleOffsets(rawTitle, preparedTitle, preparedSub string,
 				runes := []rune(cur)
 				target = string(runes[:m.Index])
 				tail = string(runes[m.Index:])
+			} else {
+				backInTitle, _ := rule.backRe.MatchString(preparedTitle)
+				if !backInTitle && rawTitle != preparedTitle {
+					backInTitle, _ = rule.backRe.MatchString(rawTitle)
+				}
+				if !backInTitle {
+					continue
+				}
 			}
 		}
 		shiftedTarget, changed := shiftExplicitSubtitleEpisodes(target, rule.offsetAST)
