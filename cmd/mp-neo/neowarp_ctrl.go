@@ -35,6 +35,7 @@ type neoWarpController struct {
 	cloudResolver domain.CloudLinkResolver
 	strmStore     domain.StrmMetaStore
 	mediaReader   domain.MediaServerReader
+	playHealHook  func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
 	logs          *logging.Manager
 }
 
@@ -73,6 +74,23 @@ func (c *neoWarpController) SetCacheRegistry(reg *cache.Registry) {
 	}
 }
 
+// SetPlayHealHook 注入 STRM 播放自愈回调（供 Neo-Warp 携旧 neo_sig 解析失败时单飞自愈重试）。
+func (c *neoWarpController) SetPlayHealHook(fn func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)) {
+	c.mu.Lock()
+	c.playHealHook = fn
+	c.mu.Unlock()
+}
+
+// InvalidateStrmCache 主动清理运行中 Neo-Warp 实例的 MediaSource 映射与直链缓存（供 STRM 更新/删除事件调用）。
+func (c *neoWarpController) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
+	c.mu.Lock()
+	p := c.proxy
+	c.mu.Unlock()
+	if p != nil {
+		p.InvalidateStrmCache(strmPath, cloudPath, pickCode)
+	}
+}
+
 func (c *neoWarpController) Status() map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -80,7 +98,7 @@ func (c *neoWarpController) Status() map[string]any {
 		"running":      c.running,
 		"listen_addr":  c.listenAddr,
 		"server_type":  c.serverType,
-		"upstream_url": c.upstreamURL,
+		"upstream_url": mediaproxy.SanitizeUpstreamURL(c.upstreamURL),
 	}
 }
 
@@ -116,6 +134,11 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 	cfg.CloudResolver = c.cloudResolver
 	cfg.StrmStore = c.strmStore
 	cfg.MediaReader = c.mediaReader
+	c.mu.Lock()
+	if cfg.PlayHealHook == nil {
+		cfg.PlayHealHook = c.playHealHook
+	}
+	c.mu.Unlock()
 	if c.logs != nil {
 		cfg.Logger = c.logs.Logger(domain.ScopeMediaProxy)
 	}
@@ -162,6 +185,7 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 
 	unregCaches := p.RegisterCaches(reg)
 
+	safeUpstream := mediaproxy.SanitizeUpstreamURL(cfg.UpstreamURL)
 	done := make(chan struct{})
 	c.mu.Lock()
 	c.proxy = p
@@ -172,7 +196,7 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 	c.configuredRaw = strings.TrimSpace(cfg.ListenAddr)
 	c.listenAddr = ln.Addr().String()
 	c.serverType = cfg.ServerType
-	c.upstreamURL = cfg.UpstreamURL
+	c.upstreamURL = safeUpstream
 	c.running = true
 	c.mu.Unlock()
 
@@ -180,7 +204,7 @@ func (c *neoWarpController) Start(ctx context.Context, cfg mediaproxy.Config) er
 		c.logs.Logger(domain.ScopeMediaProxy).Info("Neo-Warp 302 反代已启动",
 			"listen_addr", ln.Addr().String(),
 			"server_type", cfg.ServerType,
-			"upstream_url", cfg.UpstreamURL,
+			"upstream_url", safeUpstream,
 		)
 	}
 

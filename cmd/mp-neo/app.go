@@ -421,13 +421,17 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	strmProber := strm.NewMediaInfoProber(database, cloudLinkRouter)
 	auditChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
+	auditCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true)
 	healChecker := newCloudExistenceChecker(database, cloudClient, cloud139Client, false)
+	healCheckerEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, false)
 	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
+	strmAuditor.SetExistenceCheckerEx(auditCheckerEx)
 	strmAuditor.SetCloudBatchChecker(newBatchCloudExistenceChecker(database, cloudClient, cloud139Client))
 	strmAuditor.SetLogger(cloud115Log)
 	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud139Client, cloud115Log)
 	shareMounter := strm.NewShareMounter(strmWriter, database)
 	playHealth := strm.NewPlayHealthMonitor(strmWriter, database, healChecker, 3)
+	playHealth.SetCheckerEx(healCheckerEx)
 	playHealth.SetLogger(cloud115Log)
 	redirectHandler := strm.NewRedirectHandler(cloudLinkRouter, database, playHealth, boot.ResourceSecretKey)
 	redirectHandler.SetLogger(cloud115Log)
@@ -467,6 +471,56 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 11. 初始化 Neo-Warp Emby/Jellyfin 302 反代控制器（若数据库或环境变量启用则自动拉起独立端口）
 	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudLinkRouter, database, msMgr, logMgr)
 	neoWarpCtrl.SetCacheRegistry(cacheReg)
+	neoWarpCtrl.SetPlayHealHook(func(hctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error) {
+		if rec == nil || strings.TrimSpace(rec.StrmPath) == "" || playHealth == nil {
+			return nil, nil
+		}
+		hres, err := playHealth.Heal(hctx, rec.StrmPath)
+		if err != nil {
+			return nil, err
+		}
+		if hres != nil && hres.Action == "refreshed_pickcode" {
+			if latest, gerr := database.GetStrmByPath(hctx, rec.StrmPath); gerr == nil && latest != nil {
+				return latest, nil
+			}
+			cp := *rec
+			if hres.NewPickCode != "" {
+				cp.PickCode = hres.NewPickCode
+			}
+			if hres.NewRemoteFileID != "" {
+				cp.RemoteFileID = hres.NewRemoteFileID
+			}
+			return &cp, nil
+		}
+		return nil, nil
+	})
+	// STRM-01：监听 STRM 更新与删除事件，立即驱逐 Neo-Warp MediaSource 映射与直链缓存，杜绝 6h neo_sig 旧 pick_code 死循环
+	invalidateWarpOnStrmEvent := func(_ context.Context, ev domain.Event) {
+		var sp, cp, pc string
+		switch p := ev.Payload.(type) {
+		case *domain.StrmRecord:
+			if p != nil {
+				sp, cp, pc = p.StrmPath, p.CloudPath, p.PickCode
+			}
+		case domain.StrmRecord:
+			sp, cp, pc = p.StrmPath, p.CloudPath, p.PickCode
+		case map[string]any:
+			if v, ok := p["strm_path"].(string); ok {
+				sp = v
+			}
+			if v, ok := p["cloud_path"].(string); ok {
+				cp = v
+			}
+			if v, ok := p["pick_code"].(string); ok {
+				pc = v
+			}
+		}
+		if sp != "" || cp != "" || pc != "" {
+			neoWarpCtrl.InvalidateStrmCache(sp, cp, pc)
+		}
+	}
+	bus.Subscribe(domain.EventStrmUpdated, invalidateWarpOnStrmEvent)
+	bus.Subscribe(domain.EventStrmDeleted, invalidateWarpOnStrmEvent)
 	autoStartNeoWarpIfConfigured(ctx, database, neoWarpCtrl, sysLog)
 
 	// 12. 初始化 L3 业务编排链（Site / Media / Search / Transfer / Subscribe）
@@ -6639,18 +6693,22 @@ func buildSyncDeleteExecutor(
 				strings.Contains(low, "不存在") ||
 				strings.Contains(low, "not found")
 		}
-		hasOtherActiveRemoteRef := func(storageSlug, remoteFileID, curStrmPath, curCloudPath string, batchSet map[string]bool) (bool, string, string) {
+		hasOtherActiveRemoteRef := func(storageSlug, remoteFileID, curStrmPath, curCloudPath string, batchSet map[string]bool) (bool, string, string, error) {
 			fid := strings.TrimSpace(remoteFileID)
 			if fid == "" || database == nil {
-				return false, "", ""
+				return false, "", "", nil
 			}
 			slug := normalizeCloudStorageSlug(storageSlug)
 			if slug == "" {
 				slug = "u115"
 			}
 			recs, err := database.ListStrmsByRemoteFileID(delCtx, slug, fid)
-			if err != nil || len(recs) == 0 {
-				return false, "", ""
+			if err != nil {
+				// R4-05：查库异常一律 Fail-Closed 返回错误，严禁误当成无共享引用放行云端删除
+				return false, "", "", fmt.Errorf("sync_delete: 核验共享 remote_file_id(%s) 引用失败: %w", fid, err)
+			}
+			if len(recs) == 0 {
+				return false, "", "", nil
 			}
 			cleanCurStrm := ""
 			if strings.TrimSpace(curStrmPath) != "" {
@@ -6674,10 +6732,48 @@ func buildSyncDeleteExecutor(
 				otherCloud := normalizeAuditCloudPath(other.CloudPath)
 				_, stErr := os.Stat(otherStrm)
 				if (normCurCloud != "" && otherCloud != "" && otherCloud != normCurCloud) || stErr == nil {
-					return true, otherStrm, other.CloudPath
+					return true, otherStrm, other.CloudPath, nil
 				}
 			}
-			return false, "", ""
+			return false, "", "", nil
+		}
+		hasOtherActiveCloudPathRef := func(storageSlug, curStrmPath, targetCloudPath string, batchSet map[string]bool) (bool, string, error) {
+			normTarget := normalizeAuditCloudPath(targetCloudPath)
+			if normTarget == "" || database == nil {
+				return false, "", nil
+			}
+			slug := normalizeCloudStorageSlug(storageSlug)
+			if slug == "" {
+				slug = "u115"
+			}
+			recs, err := database.ListStrmByCloudPathPrefix(delCtx, slug, normTarget)
+			if err != nil {
+				return false, "", fmt.Errorf("sync_delete: 核验共享 cloud_path(%s) 引用失败: %w", normTarget, err)
+			}
+			cleanCurStrm := ""
+			if strings.TrimSpace(curStrmPath) != "" {
+				cleanCurStrm = filepath.Clean(strings.TrimSpace(curStrmPath))
+			}
+			for _, other := range recs {
+				if strings.TrimSpace(other.ShareCode) != "" {
+					continue
+				}
+				if normalizeAuditCloudPath(other.CloudPath) != normTarget {
+					continue
+				}
+				otherStrm := filepath.Clean(strings.TrimSpace(other.StrmPath))
+				if otherStrm == "" || otherStrm == "." {
+					continue
+				}
+				if cleanCurStrm != "" && otherStrm == cleanCurStrm {
+					continue
+				}
+				if batchSet != nil && batchSet[otherStrm] {
+					continue
+				}
+				return true, otherStrm, nil
+			}
+			return false, "", nil
 		}
 
 		// Issue #182/#184 防线 1：云端删除统一 Fail-Closed 铁律（u115 与 u139 一致）：
@@ -6854,7 +6950,14 @@ func buildSyncDeleteExecutor(
 					if slug == "" {
 						slug = "u115"
 					}
-					if shared, activeStrm, activeCloud := hasOtherActiveRemoteRef(slug, item.RemoteFileID, item.StrmPath, item.CloudPath, batchStrmSet); shared {
+					shared, activeStrm, activeCloud, refErr := hasOtherActiveRemoteRef(slug, item.RemoteFileID, item.StrmPath, item.CloudPath, batchStrmSet)
+					if refErr != nil {
+						if firstErr == nil {
+							firstErr = refErr
+						}
+						continue
+					}
+					if shared {
 						slog.WarnContext(delCtx, "同步删除拦截：同一云端 file_id 仍被其他有效 STRM 路径引用，已跳过云端删除仅清理旧本地记录",
 							"reason", "shared_remote_file_id_protected",
 							"storage", slug,
@@ -6908,13 +7011,72 @@ func buildSyncDeleteExecutor(
 			}
 			return firstErr
 		}
-		// Issue #182/#184 防线 1：当 targets 为空时，严禁按目录级路径兜底盲删云端整目录！
-		// 仅在明确指向单个 .strm 文件（或单文件记录无本地目录映射）时，允许走单文件 allowDir=false 云端校验删除。
+		// Issue #182/#184 & R4-05 防线：当 targets 为空时，严禁按目录级路径兜底盲删云端整目录；
+		// 且在单文件兜底删云端前，必须按云端路径与云端实态 FileID 双向核验共享引用（查库报错一律 Fail-Closed）。
 		isDirFallback := effectiveStrmPath != "" && !strings.HasSuffix(strings.ToLower(effectiveStrmPath), ".strm")
 		if deleteCloud && rec.CloudPath != "" && !isDirFallback {
 			fallbackSlug := resolveFallbackStorage(effectiveStrmPath, rec.CloudPath)
-			if derr := deleteCloudTarget(fallbackSlug, rec.CloudPath, "", false); derr != nil {
-				return derr
+			pathShared, activeStrmByPath, pathRefErr := hasOtherActiveCloudPathRef(fallbackSlug, effectiveStrmPath, rec.CloudPath, nil)
+			if pathRefErr != nil {
+				return pathRefErr
+			}
+			if pathShared {
+				slog.WarnContext(delCtx, "同步删除兜底拦截：目标云端路径仍被其他有效 STRM 引用，已跳过云端删除",
+					"reason", "fallback_shared_cloud_path_protected",
+					"storage", fallbackSlug,
+					"old_strm_path", effectiveStrmPath,
+					"cloud_path", rec.CloudPath,
+					"active_strm_path", activeStrmByPath,
+				)
+			} else {
+				// 先查云端实时节点拿到实际 FileID，再核验是否被其他有效 strm_record 共享引用，严禁传空 knownFileID 绕过身份护栏
+				normTarget := normalizeAuditCloudPath(rec.CloudPath)
+				actualFID := ""
+				var probeErr error
+				switch fallbackSlug {
+				case "u139":
+					if cloud139Client != nil {
+						if cItem, err := cloud139Client.GetItemStrict(delCtx, normTarget); err != nil {
+							if !isCloudNotFoundErr(err) {
+								probeErr = err
+							}
+						} else if cItem != nil {
+							actualFID = strings.TrimSpace(cItem.FileID)
+						}
+					}
+				default:
+					if cloudClient != nil {
+						if cItem, err := cloudClient.GetItemStrict(delCtx, normTarget); err != nil {
+							if !isCloudNotFoundErr(err) {
+								probeErr = err
+							}
+						} else if cItem != nil {
+							actualFID = strings.TrimSpace(cItem.FileID)
+						}
+					}
+				}
+				if probeErr != nil {
+					return probeErr
+				}
+				if actualFID != "" {
+					fidShared, activeStrmByFID, activeCloudByFID, fidRefErr := hasOtherActiveRemoteRef(fallbackSlug, actualFID, effectiveStrmPath, rec.CloudPath, nil)
+					if fidRefErr != nil {
+						return fidRefErr
+					}
+					if fidShared {
+						slog.WarnContext(delCtx, "同步删除兜底拦截：云端实态 file_id 仍被其他有效 STRM 引用，已跳过云端删除",
+							"reason", "fallback_shared_remote_file_id_protected",
+							"storage", fallbackSlug,
+							"remote_file_id", actualFID,
+							"old_strm_path", effectiveStrmPath,
+							"cloud_path", rec.CloudPath,
+							"active_strm_path", activeStrmByFID,
+							"active_cloud_path", activeCloudByFID,
+						)
+					} else if derr := deleteCloudTarget(fallbackSlug, rec.CloudPath, actualFID, false); derr != nil {
+						return derr
+					}
+				}
 			}
 		}
 		if effectiveStrmPath != "" {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -21,12 +22,17 @@ import (
 // - 经 L0 domain.CloudLinkResolver 以 P0 最高优透传真实播放器 User-Agent 签发 302 直链；
 // - 联动 StrmPlayHealth 记录播放健康指标。
 type RedirectHandler struct {
-	Resolver      domain.CloudLinkResolver
-	Store         domain.StrmMetaStore
-	Health        *PlayHealthMonitor
-	SigningSecret string
-	DefaultSlug   string
-	Logger        *slog.Logger
+	Resolver           domain.CloudLinkResolver
+	Store              domain.StrmMetaStore
+	Health             *PlayHealthMonitor
+	SigningSecret      string
+	DefaultSlug        string
+	Logger             *slog.Logger
+	FallbackByFilename func(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
+}
+
+type strmFilenameFallbackStore interface {
+	GetStrmByFilename(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error)
 }
 
 // SetLogger 注入 STRM 重定向处理器结构化日志记录器。
@@ -183,6 +189,7 @@ type parsedRedirectFields struct {
 	receiveCode    string
 	fileID         string
 	sig            string
+	tailFilename   string
 	pathCands      []string
 	cloudPathCands []string
 }
@@ -241,6 +248,69 @@ func extractStructuredTailPath(reqPath string) string {
 		return ""
 	}
 	return strings.Join(segs[tailStart:], "/")
+}
+
+func extractStructuredTailFilename(reqPath string) string {
+	trimmed := trimRedirectPathPrefix(reqPath)
+	if trimmed == "" {
+		return ""
+	}
+	segs := strings.Split(trimmed, "/")
+	idx := 0
+	if len(segs) >= 3 && segs[0] == "s" && segs[1] != "" {
+		idx = 2
+	}
+	if idx >= len(segs) {
+		return ""
+	}
+	var tailStart int
+	switch segs[idx] {
+	case "p", "f":
+		tailStart = idx + 2
+		if tailStart < len(segs) && isHexSig16(segs[tailStart]) {
+			tailStart++
+		}
+	case "share":
+		tailStart = idx + 3
+		if tailStart < len(segs) && isHexSig16(segs[tailStart]) {
+			tailStart++
+		}
+	default:
+		return ""
+	}
+	if tailStart >= len(segs) {
+		return ""
+	}
+	last := strings.TrimSpace(segs[len(segs)-1])
+	if last == "" || last == "." || last == ".." {
+		return ""
+	}
+	if unesc, err := url.PathUnescape(last); err == nil && unesc != "" {
+		last = unesc
+	}
+	if strings.ContainsAny(last, `/\`) {
+		return ""
+	}
+	return last
+}
+
+func extractPlainTailFilename(reqPath string) string {
+	trimmed := trimRedirectPathPrefix(reqPath)
+	if trimmed == "" {
+		return ""
+	}
+	segs := strings.Split(trimmed, "/")
+	last := strings.TrimSpace(segs[len(segs)-1])
+	if last == "" || last == "." || last == ".." {
+		return ""
+	}
+	if unesc, err := url.PathUnescape(last); err == nil && unesc != "" {
+		last = unesc
+	}
+	if strings.ContainsAny(last, `/\`) {
+		return ""
+	}
+	return last
 }
 
 func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug string) parsedRedirectFields {
@@ -323,6 +393,19 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 		}
 	}
 
+	var tailFilename string
+	if matchedStructured {
+		tailFilename = extractStructuredTailFilename(escapedPath)
+		if tailFilename == "" {
+			tailFilename = extractStructuredTailFilename(reqPath)
+		}
+	} else {
+		tailFilename = extractPlainTailFilename(escapedPath)
+		if tailFilename == "" {
+			tailFilename = extractPlainTailFilename(reqPath)
+		}
+	}
+
 	return parsedRedirectFields{
 		storage:        storage,
 		pickCode:       pickCode,
@@ -330,6 +413,7 @@ func parseRedirectRequestFields(reqPath, escapedPath, rawQuery, defaultSlug stri
 		receiveCode:    receiveCode,
 		fileID:         fileID,
 		sig:            sig,
+		tailFilename:   tailFilename,
 		pathCands:      pathCands,
 		cloudPathCands: cloudPathCands,
 	}
@@ -385,12 +469,17 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 尝试用双候选路径查询 StrmMetaStore 补全 pick_code / cloud_path / share_code
+	// 尝试用双候选路径查询 StrmMetaStore 补全 pick_code / cloud_path / share_code；
+	// 当请求携带的旧 pick_code 在库中已失效时，按 remote_file_id / pathCands / 唯一文件名兜底定位最新活跃记录并切换新标识。
 	var matchedRec *domain.StrmRecord
 	var resolvedCloudPath string
+	foundByPickCode := false
 	if h.Store != nil {
 		if pickCode != "" {
 			matchedRec, _ = h.Store.GetStrmByPickCode(r.Context(), storage, pickCode)
+			if matchedRec != nil {
+				foundByPickCode = true
+			}
 		}
 		if matchedRec == nil && fileID != "" {
 			if rfStore, ok := h.Store.(interface {
@@ -411,6 +500,15 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if matchedRec == nil && parsed.tailFilename != "" {
+			if h.FallbackByFilename != nil {
+				matchedRec, _ = h.FallbackByFilename(r.Context(), storage, parsed.tailFilename)
+			} else if fnStore, ok := h.Store.(strmFilenameFallbackStore); ok {
+				matchedRec, _ = fnStore.GetStrmByFilename(r.Context(), storage, parsed.tailFilename)
+			}
+		}
+	} else if parsed.tailFilename != "" && h.FallbackByFilename != nil {
+		matchedRec, _ = h.FallbackByFilename(r.Context(), storage, parsed.tailFilename)
 	}
 
 	var fallbackCloudPaths []string
@@ -418,15 +516,20 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if storage == "" {
 			storage = matchedRec.StorageSlug
 		}
-		if pickCode == "" {
-			pickCode = matchedRec.PickCode
+		// 若请求携带旧 pick_code 未命中索引，但通过路径/文件名定位到最新活跃记录，必须改用最新 PickCode/RemoteFileID 防死循环
+		if pickCode == "" || (!foundByPickCode && matchedRec.PickCode != "" && matchedRec.PickCode != pickCode) {
+			if matchedRec.PickCode != "" {
+				pickCode = matchedRec.PickCode
+			}
 		}
 		if shareCode == "" {
 			shareCode = matchedRec.ShareCode
 			receiveCode = matchedRec.ShareReceiveCode
 		}
-		if fileID == "" {
-			fileID = matchedRec.RemoteFileID
+		if fileID == "" || (!foundByPickCode && matchedRec.RemoteFileID != "" && matchedRec.RemoteFileID != fileID) {
+			if matchedRec.RemoteFileID != "" {
+				fileID = matchedRec.RemoteFileID
+			}
 		}
 		resolvedCloudPath = matchedRec.CloudPath
 	} else if len(cloudPathCands) > 0 {
@@ -475,15 +578,36 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
+		// 若命中本地记录且已装配 PlayHealth，记入失败并在达阈值时触发单飞同步自愈；
+		// 若成功刷出新 PickCode/RemoteFileID，直接透明重试签发 302 避免客户端首跳 502。
+		if h.Health != nil && matchedRec != nil {
+			healRes, _ := h.Health.RecordFailAndTrySyncHeal(r.Context(), matchedRec.StrmPath)
+			if healRes != nil && healRes.Action == "refreshed_pickcode" {
+				retryReq := baseReq
+				if healRes.NewPickCode != "" {
+					retryReq.PickCode = healRes.NewPickCode
+					pickCode = healRes.NewPickCode
+				}
+				if healRes.NewRemoteFileID != "" {
+					retryReq.RemoteFileID = healRes.NewRemoteFileID
+					fileID = healRes.NewRemoteFileID
+				}
+				if retryLink, retryErr := h.Resolver.ResolveDirectLink(r.Context(), retryReq); retryErr == nil {
+					link = retryLink
+					err = nil
+				} else {
+					err = retryErr
+				}
+			}
+		}
+	}
+	if err != nil {
 		if h.Logger != nil {
 			h.Logger.WarnContext(r.Context(), "STRM 302 重定向解析云端直链失败",
 				"storage", storage, "pick_code", pickCode, "cloud_path", resolvedCloudPath,
 				"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
 		}
 		http.Error(w, "failed to resolve cloud link", http.StatusBadGateway)
-		if h.Health != nil && matchedRec != nil {
-			h.Health.RecordOutcomeAsync(matchedRec.StrmPath, false)
-		}
 		return
 	}
 
@@ -637,6 +761,38 @@ func (s *MemoryStore) GetStrmByRemoteFileID(_ context.Context, storageSlug, remo
 		return nil, nil
 	}
 	cp := *r
+	return &cp, nil
+}
+
+// GetStrmByFilename 按 (storageSlug, filename) 查找唯一活跃记录；若存在多条同名记录则 Fail-Closed 返回 nil。
+func (s *MemoryStore) GetStrmByFilename(_ context.Context, storageSlug, filename string) (*domain.StrmRecord, error) {
+	fn := strings.TrimSpace(filename)
+	if fn == "" || strings.ContainsAny(fn, `/\`) {
+		return nil, nil
+	}
+	slug := strings.ToLower(strings.TrimSpace(storageSlug))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var matched *domain.StrmRecord
+	for _, r := range s.byStrmPath {
+		if r == nil {
+			continue
+		}
+		if slug != "" && strings.ToLower(strings.TrimSpace(r.StorageSlug)) != slug {
+			continue
+		}
+		if path.Base(strings.ReplaceAll(r.MediaRelPath, `\`, "/")) == fn {
+			if matched != nil {
+				// 存在多条同名文件，Fail-Closed 不误重定向
+				return nil, nil
+			}
+			matched = r
+		}
+	}
+	if matched == nil {
+		return nil, nil
+	}
+	cp := *matched
 	return &cp, nil
 }
 

@@ -229,7 +229,9 @@ func TestPrewarmHitsDeviceBucketBgRefreshSingleflightAndNoMovieNextEp404(t *test
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 2b. 同设备首播流请求 -> 必须命中刚才预热的设备桶缓存（X-Neo-Warp-Cache: HIT，总回源仍为 1）
+	// 2b. WARP-01：开启多端分身播放时，同设备首次正式播放命中预热写入的原链缓存（fromPrewarm==true）
+	// 必须穿透调用 resolver 执行一次多端分身仲裁并以 fromPrewarm=false 写回（MISS，总回源=2）；
+	// 随后的二次播放/拖拽则直接极速命中 HIT（总回源保持为 2）。
 	sig, _ := SignNeoSig(secret, NeoSigPayload{
 		ItemID:      "movie-1",
 		StorageSlug: "u115",
@@ -241,14 +243,29 @@ func TestPrewarmHitsDeviceBucketBgRefreshSingleflightAndNoMovieNextEp404(t *test
 	streamReq.Header.Set("User-Agent", "Infuse/8.1")
 	streamW := httptest.NewRecorder()
 	proxy.ServeHTTP(streamW, streamReq)
-	if streamW.Code != http.StatusFound || streamW.Header().Get("X-Neo-Warp-Cache") != "HIT" {
-		t.Fatalf("多端分身开启时详情页预热必须被同设备首播命中 HIT，实际 code=%d cache=%q", streamW.Code, streamW.Header().Get("X-Neo-Warp-Cache"))
+	if streamW.Code != http.StatusFound || streamW.Header().Get("X-Neo-Warp-Cache") != "MISS" {
+		t.Fatalf("WARP-01: 多端分身开启时正式播放命中预热项应穿透仲裁返回 MISS，实际 code=%d cache=%q", streamW.Code, streamW.Header().Get("X-Neo-Warp-Cache"))
 	}
 	resolver.mu.Lock()
-	callsAfterPlay := resolver.calls
+	callsAfterFirstPlay := resolver.calls
 	resolver.mu.Unlock()
-	if callsAfterPlay != 1 {
-		t.Fatalf("预热命中后不应二次回源，实际回源=%d", callsAfterPlay)
+	if callsAfterFirstPlay != 2 {
+		t.Fatalf("WARP-01: 预热(1) + 首次正式播放仲裁(1) 期望总回源=2，实际=%d", callsAfterFirstPlay)
+	}
+
+	streamReq2 := httptest.NewRequest(http.MethodGet, "/emby/Videos/movie-1/stream.mkv?DeviceId=dev-atv&neo_sig="+sig, nil)
+	streamReq2.RemoteAddr = "192.168.2.55:40003"
+	streamReq2.Header.Set("User-Agent", "Infuse/8.1")
+	streamW2 := httptest.NewRecorder()
+	proxy.ServeHTTP(streamW2, streamReq2)
+	if streamW2.Code != http.StatusFound || streamW2.Header().Get("X-Neo-Warp-Cache") != "HIT" {
+		t.Fatalf("正式播放写回后二次请求必须极速 HIT，实际 code=%d cache=%q", streamW2.Code, streamW2.Header().Get("X-Neo-Warp-Cache"))
+	}
+	resolver.mu.Lock()
+	callsAfterSecondPlay := resolver.calls
+	resolver.mu.Unlock()
+	if callsAfterSecondPlay != 2 {
+		t.Fatalf("正式播放缓存命中后不应二次回源，实际回源=%d", callsAfterSecondPlay)
 	}
 
 	// 2c. 电影快播完时发进度上报 -> 不应调用 GetNextEpisodes

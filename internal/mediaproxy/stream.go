@@ -28,6 +28,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 		shareReceiveCode string
 		remoteFileID     string
 		cloudPath        string
+		strmPath         string
 		fileSize         int64
 		container        string
 		resolved         bool
@@ -55,6 +56,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 				shareReceiveCode = payload.ShareReceiveCode
 				remoteFileID = payload.RemoteFileID
 				cloudPath = payload.CloudPath
+				strmPath = payload.StrmPath
 				fileSize = payload.FileSize
 				container = payload.Container
 				resolved = true
@@ -84,6 +86,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 			shareReceiveCode = m.ShareReceiveCode
 			remoteFileID = m.RemoteFileID
 			cloudPath = m.CloudPath
+			strmPath = m.StrmPath
 			fileSize = m.FileSize
 			container = m.Container
 			resolved = true
@@ -109,6 +112,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 				shareReceiveCode = rec.ShareReceiveCode
 				remoteFileID = rec.RemoteFileID
 				cloudPath = rec.CloudPath
+				strmPath = rec.StrmPath
 				fileSize = rec.FileSize
 				if mi != nil {
 					if mi.FileSize > 0 {
@@ -164,7 +168,7 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	ipBucket := p.linkCache.ResolveIPBucket(r)
 	clientIP := p.linkCache.ResolvePlaybackClientIP(r)
 	deviceID := ExtractEmbyDeviceID(r)
-	link, fromCache, err := p.linkCache.GetOrResolve(r.Context(), domain.CloudLinkRequest{
+	resolveReq := domain.CloudLinkRequest{
 		StorageSlug:      storageSlug,
 		PickCode:         pickCode,
 		CloudPath:        cloudPath,
@@ -175,7 +179,162 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 		ClientIP:         clientIP,
 		DeviceID:         deviceID,
 		Priority:         domain.QoSP0Realtime,
-	}, ipBucket)
+	}
+	link, fromCache, err := p.linkCache.GetOrResolve(r.Context(), resolveReq, ipBucket)
+
+	// STRM-01：携带旧 neo_sig 或旧映射解析云盘直链失败时，打破 502 死循环：
+	// 1) 回查 StrmStore 最新记录，若查到新 PickCode 立即驱逐旧缓存并透明重试一次 GetOrResolve；
+	// 2) 若 StrmStore 仍为旧值或重试仍失败且注入了 PlayHealHook，通过 singleflight 按 strmPath 折叠自愈并重试一次。
+	if err != nil && r.Context().Err() == nil && (p.cfg.StrmStore != nil || p.cfg.PlayHealHook != nil) {
+		oldPickCode := strings.TrimSpace(pickCode)
+		oldCloudPath := cloudPath
+		oldStrmPath := strmPath
+		if oldStrmPath == "" || oldCloudPath == "" {
+			if m, ok := p.lookupSourceMapping(itemID, reqMSID); ok {
+				if oldStrmPath == "" {
+					oldStrmPath = m.StrmPath
+					strmPath = m.StrmPath
+				}
+				if oldCloudPath == "" {
+					oldCloudPath = m.CloudPath
+					cloudPath = m.CloudPath
+				}
+			}
+		}
+
+		applyRecAndRetry := func(newRec *domain.StrmRecord, stage string) bool {
+			if newRec == nil {
+				return false
+			}
+			newPC := strings.TrimSpace(newRec.PickCode)
+			curPC := strings.TrimSpace(pickCode)
+			if newPC == "" || newPC == curPC {
+				return false
+			}
+			p.InvalidateStrmCache(
+				firstNonEmptyMP(newRec.StrmPath, strmPath),
+				firstNonEmptyMP(newRec.CloudPath, cloudPath),
+				curPC,
+			)
+			if oldPickCode != "" && oldPickCode != curPC {
+				p.InvalidateStrmCache(oldStrmPath, oldCloudPath, oldPickCode)
+			}
+			if strings.TrimSpace(newRec.StorageSlug) != "" {
+				storageSlug = newRec.StorageSlug
+			}
+			pickCode = newPC
+			if strings.TrimSpace(newRec.RemoteFileID) != "" {
+				remoteFileID = newRec.RemoteFileID
+			}
+			if strings.TrimSpace(newRec.CloudPath) != "" {
+				cloudPath = newRec.CloudPath
+			}
+			if strings.TrimSpace(newRec.StrmPath) != "" {
+				strmPath = newRec.StrmPath
+			}
+			if strings.TrimSpace(newRec.ShareCode) != "" {
+				shareCode = newRec.ShareCode
+			}
+			if strings.TrimSpace(newRec.ShareReceiveCode) != "" {
+				shareReceiveCode = newRec.ShareReceiveCode
+			}
+			if newRec.FileSize > 0 {
+				fileSize = newRec.FileSize
+			}
+			p.saveSourceMapping(itemSourceMapping{
+				ItemID:           itemID,
+				MediaSourceID:    reqMSID,
+				StorageSlug:      storageSlug,
+				PickCode:         pickCode,
+				ShareCode:        shareCode,
+				ShareReceiveCode: shareReceiveCode,
+				RemoteFileID:     remoteFileID,
+				CloudPath:        cloudPath,
+				StrmPath:         strmPath,
+				MediaRelPath:     newRec.MediaRelPath,
+				FileSize:         fileSize,
+				Container:        container,
+				UpdatedAt:        time.Now(),
+			})
+
+			retryReq := resolveReq
+			retryReq.StorageSlug = storageSlug
+			retryReq.PickCode = pickCode
+			retryReq.RemoteFileID = remoteFileID
+			retryReq.CloudPath = cloudPath
+			retryReq.ShareCode = shareCode
+			retryReq.ShareReceiveCode = shareReceiveCode
+
+			retryLink, retryCache, retryErr := p.linkCache.GetOrResolve(r.Context(), retryReq, ipBucket)
+			link, fromCache, err = retryLink, retryCache, retryErr
+			if retryErr == nil && p.cfg.Logger != nil {
+				p.cfg.Logger.InfoContext(r.Context(), "Neo-Warp 302 播放期自动修复旧 PickCode 重试成功",
+					"item_id", itemID, "stage", stage, "old_pick_code", oldPickCode, "new_pick_code", pickCode)
+			}
+			return true
+		}
+
+		var latestRec *domain.StrmRecord
+		if p.cfg.StrmStore != nil {
+			latestRec = p.lookupLatestStrmRecord(r.Context(), storageSlug, strmPath, cloudPath, remoteFileID, pickCode)
+			if latestRec != nil {
+				_ = applyRecAndRetry(latestRec, "store_refresh")
+			}
+		}
+
+		if err != nil && p.cfg.PlayHealHook != nil && r.Context().Err() == nil {
+			currentRec := &domain.StrmRecord{
+				StrmPath:         strmPath,
+				StorageSlug:      storageSlug,
+				PickCode:         pickCode,
+				RemoteFileID:     remoteFileID,
+				CloudPath:        cloudPath,
+				ShareCode:        shareCode,
+				ShareReceiveCode: shareReceiveCode,
+				FileSize:         fileSize,
+			}
+			if latestRec != nil {
+				cp := *latestRec
+				currentRec = &cp
+				if currentRec.StrmPath == "" {
+					currentRec.StrmPath = strmPath
+				}
+				if currentRec.StorageSlug == "" {
+					currentRec.StorageSlug = storageSlug
+				}
+				if currentRec.PickCode == "" {
+					currentRec.PickCode = pickCode
+				}
+				if currentRec.CloudPath == "" {
+					currentRec.CloudPath = cloudPath
+				}
+				if currentRec.RemoteFileID == "" {
+					currentRec.RemoteFileID = remoteFileID
+				}
+			}
+			healKey := normalizeSlashPath(currentRec.StrmPath)
+			if healKey == "" {
+				healKey = normalizeSlashPath(currentRec.CloudPath)
+			}
+			if healKey == "" {
+				healKey = currentRec.StorageSlug + "|" + currentRec.PickCode
+			}
+			if healKey != "" {
+				resAny, healErr, _ := p.playHealSF.Do(healKey, func() (any, error) {
+					healCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+					defer cancel()
+					recCopy := *currentRec
+					return p.cfg.PlayHealHook(healCtx, &recCopy)
+				})
+				if healErr == nil {
+					if healed, ok := resAny.(*domain.StrmRecord); ok && healed != nil {
+						_ = applyRecAndRetry(healed, "play_heal_hook")
+					}
+				}
+			}
+		}
+	}
+
 	if err != nil {
 		if p.cfg.Logger != nil {
 			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 302 重定向解析云端直链失败",
@@ -227,6 +386,50 @@ func mimeForContainer(container string) string {
 	default:
 		return "video/x-matroska"
 	}
+}
+
+// lookupLatestStrmRecord 按 strmPath -> 可选 GetStrmByCloudPath -> 可选 GetStrmByRemoteFileID -> GetStrmByPickCode
+// 回查 StrmStore 最新记录，用于打破旧 neo_sig 导致的 502 死循环。
+func (p *Proxy) lookupLatestStrmRecord(ctx context.Context, storageSlug, strmPath, cloudPath, remoteFileID, pickCode string) *domain.StrmRecord {
+	if p == nil || p.cfg.StrmStore == nil {
+		return nil
+	}
+	slug := strings.TrimSpace(storageSlug)
+	if slug == "" {
+		slug = p.cfg.DefaultStorage
+	}
+	if sp := normalizeSlashPath(strmPath); sp != "" {
+		if rec, _ := p.cfg.StrmStore.GetStrmByPath(ctx, sp); rec != nil {
+			return rec
+		}
+		if rec, _ := p.resolveStrmAndMediaInfo(ctx, sp); rec != nil {
+			return rec
+		}
+	}
+	if cp := normalizeSlashPath(cloudPath); cp != "" {
+		if cpStore, ok := p.cfg.StrmStore.(interface {
+			GetStrmByCloudPath(ctx context.Context, storageSlug, cloudPath string) (*domain.StrmRecord, error)
+		}); ok {
+			if rec, _ := cpStore.GetStrmByCloudPath(ctx, slug, cp); rec != nil {
+				return rec
+			}
+		}
+	}
+	if rf := strings.TrimSpace(remoteFileID); rf != "" {
+		if rfStore, ok := p.cfg.StrmStore.(interface {
+			GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error)
+		}); ok {
+			if rec, _ := rfStore.GetStrmByRemoteFileID(ctx, slug, rf); rec != nil {
+				return rec
+			}
+		}
+	}
+	if pc := strings.TrimSpace(pickCode); pc != "" {
+		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, slug, pc); rec != nil {
+			return rec
+		}
+	}
+	return nil
 }
 
 // ============================

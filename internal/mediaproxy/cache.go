@@ -19,22 +19,29 @@ import (
 )
 
 type linkCacheEntry struct {
-	link      domain.CloudDirectLink
-	refreshAt time.Time
+	link        domain.CloudDirectLink
+	refreshAt   time.Time
+	fromPrewarm bool   // 仅由 req.IsPrewarm==true 写入时为 true；正式播放写入后为 false
+	pickCode    string // 关联的云盘 PickCode，供精准缓存失效
+	cloudPath   string // 关联的云盘路径，供精准缓存失效
 }
 
 const defaultSingleflightTimeout = 30 * time.Second
 
 type resolveFlight struct {
-	key       string
-	clearGen  uint64
-	done      chan struct{}
-	cancel    context.CancelFunc
-	waiters   int
-	coalesced bool
-	finished  bool
-	link      *domain.CloudDirectLink
-	err       error
+	key         string // entries 缓存键
+	flightKey   string // flights 映射键（MultiPlayback 开启时预热与正式播放隔离）
+	clearGen    uint64
+	pickCode    string
+	cloudPath   string
+	invalidated atomic.Bool
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	coalesced   bool
+	finished    bool
+	link        *domain.CloudDirectLink
+	err         error
 }
 
 // LinkCache 实现 UA/IP 亲和直链缓存、按 URL t=/x-oss-expires 提前 120s 续期与 singleflight 并发 Range 折叠。
@@ -229,21 +236,27 @@ func (c *LinkCache) cacheKey(req domain.CloudLinkRequest, ipBucket string) strin
 	}
 	ua := normalizeUA(req.UserAgent)
 	bucket := ipBucket
-	// 开启多端独立直链时，仅对 115 按真实客户端 IP + DeviceId 分桶，避免异端误命中同一条缓存直链；
-	// 预热请求若携带了触发设备的 ClientIP / DeviceID，同样写入该设备桶以保证详情页/片尾预热可被后续播放命中。
+	// 开启多端独立直链时，仅对 115 按设备维度隔离缓存，避免异端误命中同一条缓存直链：
+	// - WARP-06：默认 server_egress 模式下若携带 DeviceId，直接用 "dev:" + dev 分桶，
+	//   防止手机 Wi-Fi↔5G 切网或双栈 IPv4↔IPv6 换 IP 导致缓存失效或触发自我复制；
+	// - 仅当 DeviceId 为空或显式启用 IPBucketClientIP 时才纳入 clientIP。
 	isU115 := req.StorageSlug == "" || strings.EqualFold(req.StorageSlug, "u115") || strings.EqualFold(req.StorageSlug, "115")
 	if c.multiPlaybackActive() && isU115 {
 		clientIP := strings.TrimSpace(req.ClientIP)
 		dev := strings.TrimSpace(req.DeviceID)
 		if !req.IsPrewarm || clientIP != "" || dev != "" {
-			clientID := clientIP
-			if clientID == "" {
-				clientID = bucket
+			if c.ipBucketMode != IPBucketClientIP && dev != "" {
+				bucket = "dev:" + dev
+			} else {
+				clientID := clientIP
+				if clientID == "" {
+					clientID = bucket
+				}
+				if dev != "" {
+					clientID = clientID + "|dev:" + dev
+				}
+				bucket = clientID
 			}
-			if dev != "" {
-				clientID = clientID + "|dev:" + dev
-			}
-			bucket = clientID
 		}
 	}
 	return req.StorageSlug + "|" + target + "|" + ua + "|" + bucket
@@ -261,33 +274,38 @@ func normalizeUA(ua string) string {
 func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkRequest, ipBucket string) (*domain.CloudDirectLink, bool, error) {
 	key := c.cacheKey(req, ipBucket)
 	now := time.Now()
+	mpActive := c.multiPlaybackActive()
 
 	if !req.ForceRefresh {
-		if hit, needBgRefresh, ok := c.lookup(key, now); ok {
-			c.hits.Add(1)
-			if c.metrics != nil {
-				c.metrics.cacheHits.Add(1)
+		if hit, needBgRefresh, fromPrewarm, ok := c.lookup(key, now); ok {
+			// WARP-01：开启 MultiPlayback 时，正式播放（IsPrewarm==false）若命中预热写入的原链缓存（fromPrewarm==true），
+			// 不得直接返回原链 HIT，必须穿透调用 resolver 执行一次多端分身仲裁并以 fromPrewarm=false 写回缓存。
+			if !(mpActive && !req.IsPrewarm && fromPrewarm) {
+				c.hits.Add(1)
+				if c.metrics != nil {
+					c.metrics.cacheHits.Add(1)
+				}
+				// 进入提前 120s 续期窗口：立刻先返回当前仍有效的缓存（0 延迟），后台走 singleflight 折叠静默续期！
+				if needBgRefresh && c.resolver != nil {
+					gen := c.clearGen.Load()
+					go func(rCopy domain.CloudLinkRequest, expectedGen uint64) {
+						_, _, _ = c.bgRefreshSF.Do(key, func() (any, error) {
+							if c.clearGen.Load() != expectedGen {
+								return nil, nil
+							}
+							if _, stillNeed, _, ok := c.lookup(key, time.Now()); !ok || !stillNeed {
+								return nil, nil
+							}
+							rCopy.ForceRefresh = true
+							rCopy.Priority = domain.QoSP0Realtime
+							bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer cancel()
+							return c.fetchAndStore(bgCtx, key, rCopy, expectedGen, true, nil)
+						})
+					}(req, gen)
+				}
+				return hit, true, nil
 			}
-			// 进入提前 120s 续期窗口：立刻先返回当前仍有效的缓存（0 延迟），后台走 singleflight 折叠静默续期！
-			if needBgRefresh && c.resolver != nil {
-				gen := c.clearGen.Load()
-				go func(rCopy domain.CloudLinkRequest, expectedGen uint64) {
-					_, _, _ = c.bgRefreshSF.Do(key, func() (any, error) {
-						if c.clearGen.Load() != expectedGen {
-							return nil, nil
-						}
-						if _, stillNeed, ok := c.lookup(key, time.Now()); !ok || !stillNeed {
-							return nil, nil
-						}
-						rCopy.ForceRefresh = true
-						rCopy.Priority = domain.QoSP0Realtime
-						bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-						defer cancel()
-						return c.fetchAndStore(bgCtx, key, rCopy, expectedGen, true)
-					})
-				}(req, gen)
-			}
-			return hit, true, nil
 		}
 	}
 
@@ -302,12 +320,18 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		c.metrics.cacheMisses.Add(1)
 	}
 
+	// 开启 MultiPlayback 时将预热在途请求与正式播放在途请求分开折叠，避免正式播放误复用预热原链结果
+	flightKey := key
+	if mpActive && req.IsPrewarm {
+		flightKey = key + "|prewarm"
+	}
+
 	c.flightMu.Lock()
 	if c.flights == nil {
 		c.flights = make(map[string]*resolveFlight)
 	}
 	curGen := c.clearGen.Load()
-	fl, exists := c.flights[key]
+	fl, exists := c.flights[flightKey]
 	if !exists || fl.clearGen != curGen {
 		timeout := defaultSingleflightTimeout
 		if dl, ok := ctx.Deadline(); ok {
@@ -317,13 +341,16 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		}
 		flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		fl = &resolveFlight{
-			key:      key,
-			clearGen: curGen,
-			done:     make(chan struct{}),
-			cancel:   flightCancel,
-			waiters:  1,
+			key:       key,
+			flightKey: flightKey,
+			clearGen:  curGen,
+			pickCode:  strings.TrimSpace(req.PickCode),
+			cloudPath: normalizeSlashPath(req.CloudPath),
+			done:      make(chan struct{}),
+			cancel:    flightCancel,
+			waiters:   1,
 		}
-		c.flights[key] = fl
+		c.flights[flightKey] = fl
 		c.flightMu.Unlock()
 
 		go c.runResolveFlight(flightCtx, fl, req)
@@ -353,8 +380,8 @@ func (c *LinkCache) GetOrResolve(ctx context.Context, req domain.CloudLinkReques
 		c.flightMu.Lock()
 		fl.waiters--
 		shouldCancel := !fl.finished && fl.waiters == 0
-		if shouldCancel && c.flights[fl.key] == fl {
-			delete(c.flights, fl.key)
+		if shouldCancel && c.flights[fl.flightKey] == fl {
+			delete(c.flights, fl.flightKey)
 		}
 		c.flightMu.Unlock()
 		if shouldCancel {
@@ -379,45 +406,47 @@ func (c *LinkCache) runResolveFlight(flightCtx context.Context, fl *resolveFligh
 		fl.link = link
 		fl.err = err
 		fl.finished = true
-		if c.flights[fl.key] == fl {
-			delete(c.flights, fl.key)
+		if c.flights[fl.flightKey] == fl {
+			delete(c.flights, fl.flightKey)
 		}
 		close(fl.done)
 		c.flightMu.Unlock()
 	}()
 
 	if !req.ForceRefresh {
-		if hit, _, ok := c.lookup(fl.key, time.Now()); ok {
-			link = hit
-			return
+		if hit, _, fromPrewarm, ok := c.lookup(fl.key, time.Now()); ok {
+			if !(c.multiPlaybackActive() && !req.IsPrewarm && fromPrewarm) {
+				link = hit
+				return
+			}
 		}
 	}
 	if err = flightCtx.Err(); err != nil {
 		return
 	}
 	// HUNT2-08：开启 checkGen=true，确保 Clear() 之前发起的前台解析在代数变更后仅返回当次调用方而不复活旧直链
-	link, err = c.fetchAndStore(flightCtx, fl.key, req, fl.clearGen, true)
+	link, err = c.fetchAndStore(flightCtx, fl.key, req, fl.clearGen, true, fl)
 }
 
-func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, bool, bool) {
+func (c *LinkCache) lookup(key string, now time.Time) (*domain.CloudDirectLink, bool, bool, bool) {
 	c.mu.RLock()
 	ent, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	if !ent.link.ExpiresAt.IsZero() && now.After(ent.link.ExpiresAt) {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	needRefresh := !ent.refreshAt.IsZero() && now.After(ent.refreshAt)
 	cp := ent.link
 	cp.FromCache = true
-	return &cp, needRefresh, true
+	return &cp, needRefresh, ent.fromPrewarm, true
 }
 
 const maxLinkCacheEntries = 4096
 
-func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.CloudLinkRequest, expectedGen uint64, checkGen bool) (*domain.CloudDirectLink, error) {
+func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.CloudLinkRequest, expectedGen uint64, checkGen bool, fl *resolveFlight) (*domain.CloudDirectLink, error) {
 	link, err := c.resolver.ResolveDirectLink(ctx, req)
 	if err != nil {
 		return nil, err
@@ -435,10 +464,23 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 	if refreshAt.Before(now) {
 		refreshAt = now.Add(15 * time.Second)
 	}
+	pc := strings.TrimSpace(req.PickCode)
+	if pc == "" {
+		pc = strings.TrimSpace(link.PickCode)
+	}
+	cp := normalizeSlashPath(req.CloudPath)
+
 	c.mu.Lock()
-	if checkGen && c.clearGen.Load() != expectedGen {
+	if (checkGen && c.clearGen.Load() != expectedGen) || (fl != nil && fl.invalidated.Load()) {
 		c.mu.Unlock()
 		return link, nil
+	}
+	// 若当前是迟到的预热写回，但缓存中已有未过期的正式播放条目（fromPrewarm==false），禁止降级覆盖
+	if req.IsPrewarm {
+		if existing, exists := c.entries[key]; exists && !existing.fromPrewarm && (existing.link.ExpiresAt.IsZero() || !now.After(existing.link.ExpiresAt)) {
+			c.mu.Unlock()
+			return link, nil
+		}
 	}
 	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxLinkCacheEntries {
 		for k, v := range c.entries {
@@ -466,11 +508,70 @@ func (c *LinkCache) fetchAndStore(ctx context.Context, key string, req domain.Cl
 		}
 	}
 	c.entries[key] = linkCacheEntry{
-		link:      *link,
-		refreshAt: refreshAt,
+		link:        *link,
+		refreshAt:   refreshAt,
+		fromPrewarm: req.IsPrewarm,
+		pickCode:    pc,
+		cloudPath:   cp,
 	}
 	c.mu.Unlock()
 	return link, nil
+}
+
+// Invalidate 按 pickCode 或 cloudPath 精准失效对应的直链缓存条目与在途 flight，返回清除条目数。
+func (c *LinkCache) Invalidate(pickCode, cloudPath string) int {
+	if c == nil {
+		return 0
+	}
+	pc := strings.TrimSpace(pickCode)
+	cp := normalizeSlashPath(cloudPath)
+	if pc == "" && cp == "" {
+		return 0
+	}
+
+	matchKeyTarget := func(cacheKey, target string) bool {
+		// cacheKey 格式：storageSlug|target|ua|bucket
+		parts := strings.SplitN(cacheKey, "|", 3)
+		return len(parts) >= 2 && parts[1] == target
+	}
+
+	c.flightMu.Lock()
+	c.mu.Lock()
+	removed := 0
+	for k, ent := range c.entries {
+		hitPC := pc != "" && (ent.pickCode == pc || ent.link.PickCode == pc || matchKeyTarget(k, pc))
+		hitCP := cp != "" && (ent.cloudPath == cp || matchKeyTarget(k, "path:"+cp))
+		if hitPC || hitCP {
+			delete(c.entries, k)
+			c.evictions.Add(1)
+			removed++
+		}
+	}
+	for fk, fl := range c.flights {
+		if fl == nil {
+			continue
+		}
+		hitPC := pc != "" && (fl.pickCode == pc || matchKeyTarget(fl.key, pc))
+		hitCP := cp != "" && (fl.cloudPath == cp || matchKeyTarget(fl.key, "path:"+cp))
+		if hitPC || hitCP {
+			fl.invalidated.Store(true)
+			delete(c.flights, fk)
+		}
+	}
+	c.mu.Unlock()
+	c.flightMu.Unlock()
+	return removed
+}
+
+func normalizeSlashPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	return s
 }
 
 // CleanUp 主动清扫所有已过期的云盘直链条目，释放堆内存。
@@ -615,6 +716,8 @@ type edgeCacheValue struct {
 	body        []byte
 	contentType string
 	etag        string
+	allowOrigin string
+	vary        string
 }
 
 // EdgeCache 基于 L1 cache.WeightedCache（otter/v2 W-TinyLFU + 按字节权重淘汰 + 自动过期清扫），
@@ -625,8 +728,8 @@ type EdgeCache struct {
 	inner    *cache.WeightedCache[string, *edgeCacheValue]
 }
 
-func edgeEntryWeight(key string, bodyLen int, contentType, etag string) int64 {
-	return int64(len(key)) + int64(bodyLen) + int64(len(contentType)) + int64(len(etag)) + 64
+func edgeEntryWeight(key string, bodyLen int, contentType, etag, allowOrigin, vary string) int64 {
+	return int64(len(key)) + int64(bodyLen) + int64(len(contentType)) + int64(len(etag)) + int64(len(allowOrigin)) + int64(len(vary)) + 64
 }
 
 func NewEdgeCache(maxBytes int64, ttl time.Duration) *EdgeCache {
@@ -640,7 +743,7 @@ func NewEdgeCache(maxBytes int64, ttl time.Duration) *EdgeCache {
 		if v == nil {
 			return 1
 		}
-		return cache.ClampWeight(edgeEntryWeight(k, len(v.body), v.contentType, v.etag))
+		return cache.ClampWeight(edgeEntryWeight(k, len(v.body), v.contentType, v.etag, v.allowOrigin, v.vary))
 	})
 	return &EdgeCache{
 		maxBytes: inner.MaxBytes(),
@@ -650,23 +753,32 @@ func NewEdgeCache(maxBytes int64, ttl time.Duration) *EdgeCache {
 }
 
 func (c *EdgeCache) Get(key string) (body []byte, contentType, etag string, ok bool) {
+	body, contentType, etag, _, _, ok = c.GetWithCORS(key)
+	return body, contentType, etag, ok
+}
+
+func (c *EdgeCache) GetWithCORS(key string) (body []byte, contentType, etag, allowOrigin, vary string, ok bool) {
 	if c == nil || c.inner == nil {
-		return nil, "", "", false
+		return nil, "", "", "", "", false
 	}
 	val, exists := c.inner.Get(key)
 	if !exists || val == nil {
-		return nil, "", "", false
+		return nil, "", "", "", "", false
 	}
 	cp := make([]byte, len(val.body))
 	copy(cp, val.body)
-	return cp, val.contentType, val.etag, true
+	return cp, val.contentType, val.etag, val.allowOrigin, val.vary, true
 }
 
 func (c *EdgeCache) Set(key string, body []byte, contentType, etag string) {
+	c.SetWithCORS(key, body, contentType, etag, "", "")
+}
+
+func (c *EdgeCache) SetWithCORS(key string, body []byte, contentType, etag, allowOrigin, vary string) {
 	if c == nil || c.inner == nil {
 		return
 	}
-	if len(body) == 0 || edgeEntryWeight(key, len(body), contentType, etag) > c.maxBytes/4 {
+	if len(body) == 0 || edgeEntryWeight(key, len(body), contentType, etag, allowOrigin, vary) > c.maxBytes/4 {
 		return
 	}
 	cp := make([]byte, len(body))
@@ -675,6 +787,8 @@ func (c *EdgeCache) Set(key string, body []byte, contentType, etag string) {
 		body:        cp,
 		contentType: contentType,
 		etag:        etag,
+		allowOrigin: allowOrigin,
+		vary:        vary,
 	}, c.ttl)
 }
 

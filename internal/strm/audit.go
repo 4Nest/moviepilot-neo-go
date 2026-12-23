@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
@@ -34,6 +36,20 @@ var DefaultLibraryPartitions = []string{
 
 // CloudExistenceChecker 窄回调接口（由 L4 装配 cloud115 查询），避免 L2 兄弟包互导。
 type CloudExistenceChecker func(ctx context.Context, rec *domain.StrmRecord) (exists bool, newPickCode string, err error)
+
+// CloudExistenceResult 表示云端存在性校验的扩展结果，支持同路径覆写后同时返回新的 RemoteFileID 与 PickCode。
+type CloudExistenceResult struct {
+	Exists          bool
+	NewRemoteFileID string
+	NewPickCode     string
+	Reason          string // 可选细分原因（如 stale_moved）
+}
+
+// CloudExistenceCheckerEx 扩展云端存在性校验回调，支持在同路径覆写时同步返回新的 RemoteFileID 与 PickCode，避免误判死链。
+type CloudExistenceCheckerEx func(ctx context.Context, rec *domain.StrmRecord) (CloudExistenceResult, error)
+
+// CloudExistenceCheckerExFactory 为单次全盘审计动态构建扩展云端存在性校验器。
+type CloudExistenceCheckerExFactory func(ctx context.Context) CloudExistenceCheckerEx
 
 // AuditFinding 表示死链审计发现的一条异常记录。
 type AuditFinding struct {
@@ -120,10 +136,11 @@ type AuditScopedStrmCursorStore interface {
 
 // CloudBatchCheckResult 表示批量云端存在性校验的单条结果。
 type CloudBatchCheckResult struct {
-	Exists      bool
-	NewPickCode string
-	Reason      string // 可选细分原因（如 stale_moved）
-	Err         error
+	Exists          bool
+	NewRemoteFileID string
+	NewPickCode     string
+	Reason          string // 可选细分原因（如 stale_moved）
+	Err             error
 }
 
 // CloudBatchExistenceChecker 支持按批次核验一批 STRM 投影条目的云端存在性，避免全量预加载 cloud_file_cache。
@@ -132,18 +149,38 @@ type CloudBatchExistenceChecker func(ctx context.Context, entries []domain.StrmA
 // CloudExistenceCheckerFactory 为单次全盘审计动态构建云端存在性校验器（兼容旧钩子，新路径优先使用 CloudBatchExistenceChecker）。
 type CloudExistenceCheckerFactory func(ctx context.Context) CloudExistenceChecker
 
-// Auditor 实现多根目录 + 子库分区死链审计（StrmAudit）与漂移 pick_code 自愈。
+// Auditor 实现多根目录 + 子库分区死链审计（StrmAudit）与漂移 pick_code / 同路径覆写 remote_file_id 自愈。
 type Auditor struct {
-	mu             sync.RWMutex
-	writer         *Writer
-	store          domain.StrmMetaStore
-	projector      domain.PathProjector
-	extraRoots     []string
-	partitions     []string
-	checker        CloudExistenceChecker
-	batchChecker   CloudBatchExistenceChecker
-	checkerFactory CloudExistenceCheckerFactory
-	logger         *slog.Logger
+	mu               sync.RWMutex
+	writer           *Writer
+	store            domain.StrmMetaStore
+	projector        domain.PathProjector
+	extraRoots       []string
+	partitions       []string
+	checker          CloudExistenceChecker
+	checkerEx        CloudExistenceCheckerEx
+	batchChecker     CloudBatchExistenceChecker
+	checkerFactory   CloudExistenceCheckerFactory
+	checkerExFactory CloudExistenceCheckerExFactory
+	logger           *slog.Logger
+}
+
+// SetExistenceCheckerEx 注入支持返回新 RemoteFileID 与 PickCode 的扩展云端存在性校验器。
+func (a *Auditor) SetExistenceCheckerEx(fn CloudExistenceCheckerEx) {
+	if a != nil {
+		a.mu.Lock()
+		a.checkerEx = fn
+		a.mu.Unlock()
+	}
+}
+
+// SetBatchCheckerExFactory 注入扩展云端校验工厂（单次全盘审计动态构建 CloudExistenceCheckerEx）。
+func (a *Auditor) SetBatchCheckerExFactory(fn CloudExistenceCheckerExFactory) {
+	if a != nil {
+		a.mu.Lock()
+		a.checkerExFactory = fn
+		a.mu.Unlock()
+	}
 }
 
 // SetBatchCheckerFactory 注入云端缓存校验工厂（兼容旧钩子；生产路径请优先使用 SetCloudBatchChecker 分批校验）。
@@ -227,8 +264,10 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	mainRoot := strings.TrimSpace(a.projector.StrmRoot)
 	extraRoots := append([]string(nil), a.extraRoots...)
 	checker := a.checker
+	checkerEx := a.checkerEx
 	batchChecker := a.batchChecker
 	factory := a.checkerFactory
+	factoryEx := a.checkerExFactory
 	logger := a.logger
 	a.mu.RUnlock()
 
@@ -300,6 +339,11 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		}
 	}
 
+	if factoryEx != nil {
+		if batchChkEx := factoryEx(ctx); batchChkEx != nil {
+			checkerEx = batchChkEx
+		}
+	}
 	if factory != nil {
 		if batchChk := factory(ctx); batchChk != nil {
 			checker = batchChk
@@ -358,7 +402,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 		report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
 	}
 
-	applyCloudCheckResult := func(resItem auditResolvedItem, exists bool, newPickCode, reason string, chkErr error) {
+	applyCloudCheckResult := func(resItem auditResolvedItem, exists bool, newRemoteFileID, newPickCode, reason string, chkErr error) {
 		item := resItem.item
 		entry := resItem.entry
 		if chkErr != nil {
@@ -388,8 +432,12 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			report.Partitions[item.pIdx].Findings = append(report.Partitions[item.pIdx].Findings, finding)
 			return
 		}
-		// 云端存在但 pick_code 发生漂移时，按需读取完整记录后原子重建 .strm 自愈
-		if exists && newPickCode != "" && newPickCode != entry.PickCode && a.writer != nil {
+		// 云端同路径覆写更换 RemoteFileID 或 pick_code 发生漂移时，按需读取完整记录后原子重建 .strm 自愈，绝不误删
+		trimmedNewFileID := strings.TrimSpace(newRemoteFileID)
+		trimmedNewPickCode := strings.TrimSpace(newPickCode)
+		remoteIDChanged := trimmedNewFileID != "" && trimmedNewFileID != entry.RemoteFileID
+		pickCodeChanged := trimmedNewPickCode != "" && trimmedNewPickCode != entry.PickCode
+		if exists && (remoteIDChanged || pickCodeChanged) && a.writer != nil {
 			rec := resItem.fullRec
 			if rec == nil && a.store != nil {
 				var rerr error
@@ -400,13 +448,21 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				}
 			}
 			if rec != nil {
+				effectiveFileID := rec.RemoteFileID
+				if trimmedNewFileID != "" {
+					effectiveFileID = trimmedNewFileID
+				}
+				effectivePickCode := rec.PickCode
+				if trimmedNewPickCode != "" {
+					effectivePickCode = trimmedNewPickCode
+				}
 				if mediaRel, merr := domain.NewMediaRelPath(rec.MediaRelPath); merr == nil {
 					if _, werr := a.writer.WriteAtomic(ctx, WriteInput{
 						MediaRelPath:     mediaRel,
 						TargetStrmPath:   rec.StrmPath,
 						StorageSlug:      rec.StorageSlug,
-						RemoteFileID:     rec.RemoteFileID,
-						PickCode:         newPickCode,
+						RemoteFileID:     effectiveFileID,
+						PickCode:         effectivePickCode,
 						ShareCode:        rec.ShareCode,
 						ShareReceiveCode: rec.ShareReceiveCode,
 						CloudPath:        rec.CloudPath,
@@ -419,7 +475,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 						report.TotalHealed++
 					} else if logger != nil {
 						logger.WarnContext(ctx, fmt.Sprintf("STRM 巡检自愈重建失败：%s", filepath.Base(rec.StrmPath)),
-							"strm_path", rec.StrmPath, "pick_code", newPickCode, "error", werr.Error())
+							"strm_path", rec.StrmPath, "remote_file_id", effectiveFileID, "pick_code", effectivePickCode, "error", werr.Error())
 					}
 				}
 			}
@@ -522,13 +578,31 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			results, cerr := batchChecker(ctx, checkEntries)
 			if cerr == nil && len(results) == len(resolved) {
 				for i, r := range results {
-					applyCloudCheckResult(resolved[i], r.Exists, r.NewPickCode, r.Reason, r.Err)
+					applyCloudCheckResult(resolved[i], r.Exists, r.NewRemoteFileID, r.NewPickCode, r.Reason, r.Err)
 				}
 				return
 			}
 			if cerr != nil && logger != nil {
 				logger.WarnContext(ctx, "STRM 审计批量云端校验失败，回退逐条校验", "error", cerr.Error())
 			}
+		}
+		if checkerEx != nil {
+			for _, resItem := range resolved {
+				rec := resItem.fullRec
+				if rec == nil {
+					rec = &domain.StrmRecord{
+						StrmPath:     resItem.entry.StrmPath,
+						StorageSlug:  resItem.entry.StorageSlug,
+						RemoteFileID: resItem.entry.RemoteFileID,
+						PickCode:     resItem.entry.PickCode,
+						ShareCode:    resItem.entry.ShareCode,
+						CloudPath:    resItem.entry.CloudPath,
+					}
+				}
+				res, chkErr := checkerEx(ctx, rec)
+				applyCloudCheckResult(resItem, res.Exists, res.NewRemoteFileID, res.NewPickCode, res.Reason, chkErr)
+			}
+			return
 		}
 		if checker != nil {
 			for _, resItem := range resolved {
@@ -544,7 +618,7 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 					}
 				}
 				exists, newPickCode, chkErr := checker(ctx, rec)
-				applyCloudCheckResult(resItem, exists, newPickCode, "", chkErr)
+				applyCloudCheckResult(resItem, exists, "", newPickCode, "", chkErr)
 			}
 			return
 		}
@@ -877,6 +951,26 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 				var grpErr error
 				if batchChecker != nil {
 					checkRes, grpErr = batchChecker(ctx, grp)
+				} else if checkerEx != nil {
+					checkRes = make([]CloudBatchCheckResult, len(grp))
+					for i, e := range grp {
+						rec := domain.StrmRecord{
+							StrmPath:     e.StrmPath,
+							StorageSlug:  e.StorageSlug,
+							RemoteFileID: e.RemoteFileID,
+							PickCode:     e.PickCode,
+							ShareCode:    e.ShareCode,
+							CloudPath:    e.CloudPath,
+						}
+						res, cerr := checkerEx(ctx, &rec)
+						checkRes[i] = CloudBatchCheckResult{
+							Exists:          res.Exists,
+							NewRemoteFileID: res.NewRemoteFileID,
+							NewPickCode:     res.NewPickCode,
+							Reason:          res.Reason,
+							Err:             cerr,
+						}
+					}
 				} else if checker != nil {
 					checkRes = make([]CloudBatchCheckResult, len(grp))
 					for i, e := range grp {
@@ -1082,31 +1176,36 @@ func (m *ShareMounter) MountFiles(ctx context.Context, mountPrefix string, stora
 
 // PlayHealResult 描述一次播放故障自愈结果。
 type PlayHealResult struct {
-	StrmPath    string `json:"strm_path"`
-	Action      string `json:"action"` // healthy | refreshed_pickcode | dead_link | skipped
-	NewPickCode string `json:"new_pick_code,omitempty"`
+	StrmPath        string `json:"strm_path"`
+	Action          string `json:"action"` // healthy | refreshed_pickcode | dead_link | skipped
+	NewPickCode     string `json:"new_pick_code,omitempty"`
+	NewRemoteFileID string `json:"new_remote_file_id,omitempty"`
 }
 
 type batchPlayOutcomeStore interface {
 	RecordStrmPlayOutcomesBatch(ctx context.Context, deltas []domain.StrmPlayOutcomeDelta) error
 }
 
-// PlayHealthMonitor 实现 StrmPlayHealth 播放故障追踪与自动重刷 pick_code / 重建 .strm 自愈。
+// PlayHealthMonitor 实现 StrmPlayHealth 播放故障追踪与自动重刷 pick_code / 同路径覆写更新 remote_file_id / 重建 .strm 自愈。
 type PlayHealthMonitor struct {
 	writer        *Writer
 	store         domain.StrmMetaStore
 	checker       CloudExistenceChecker
+	CheckerEx     CloudExistenceCheckerEx // 可选扩展校验器，支持同路径覆写同时更新 RemoteFileID 与 PickCode
 	failThreshold int
+	healCooldown  time.Duration
 	logger        *slog.Logger
 	flushInterval time.Duration
 
 	mu              sync.Mutex
 	consecutive     map[string]int
+	lastHealAt      map[string]time.Time
 	pendingOutcomes map[string]domain.StrmPlayOutcomeDelta
 	healing         map[string]bool
 	flusherStarted  bool
 	closed          bool
 
+	healGroup singleflight.Group
 	flushCh   chan struct{}
 	stopCh    chan struct{}
 	bgCtx     context.Context
@@ -1122,6 +1221,39 @@ func (h *PlayHealthMonitor) SetLogger(l *slog.Logger) {
 	}
 }
 
+// SetCheckerEx 线程安全注入扩展云端存在性校验器（支持同路径覆写更新 RemoteFileID 与 PickCode）。
+func (h *PlayHealthMonitor) SetCheckerEx(fn CloudExistenceCheckerEx) {
+	if h != nil {
+		h.mu.Lock()
+		h.CheckerEx = fn
+		h.mu.Unlock()
+	}
+}
+
+// SetHealCooldown 设置同一路径自动触发自愈的冷却窗口（传 0 表示关闭自动冷却）。
+func (h *PlayHealthMonitor) SetHealCooldown(d time.Duration) {
+	if h != nil {
+		h.mu.Lock()
+		h.healCooldown = d
+		h.mu.Unlock()
+	}
+}
+
+func (h *PlayHealthMonitor) hasCheckerLocked() bool {
+	return h.CheckerEx != nil || h.checker != nil
+}
+
+func (h *PlayHealthMonitor) inHealCooldownLocked(strmPath string, now time.Time) bool {
+	if h.healCooldown <= 0 || h.lastHealAt == nil {
+		return false
+	}
+	last, ok := h.lastHealAt[strmPath]
+	if !ok || last.IsZero() {
+		return false
+	}
+	return now.Sub(last) < h.healCooldown
+}
+
 func NewPlayHealthMonitor(writer *Writer, store domain.StrmMetaStore, checker CloudExistenceChecker, failThreshold int) *PlayHealthMonitor {
 	if failThreshold <= 0 {
 		failThreshold = 2
@@ -1132,8 +1264,10 @@ func NewPlayHealthMonitor(writer *Writer, store domain.StrmMetaStore, checker Cl
 		store:           store,
 		checker:         checker,
 		failThreshold:   failThreshold,
+		healCooldown:    30 * time.Second,
 		flushInterval:   3 * time.Second,
 		consecutive:     make(map[string]int),
+		lastHealAt:      make(map[string]time.Time),
 		pendingOutcomes: make(map[string]domain.StrmPlayOutcomeDelta),
 		healing:         make(map[string]bool),
 		flushCh:         make(chan struct{}, 1),
@@ -1202,12 +1336,17 @@ func (h *PlayHealthMonitor) RecordOutcomeAsync(strmPath string, ok bool) {
 			d.FailDelta++
 			h.consecutive[strmPath]++
 			fails = h.consecutive[strmPath]
-			if fails >= h.failThreshold && h.checker != nil && !h.healing[strmPath] {
-				if h.healing == nil {
-					h.healing = make(map[string]bool)
+			if fails >= h.failThreshold && h.hasCheckerLocked() && !h.healing[strmPath] {
+				if h.inHealCooldownLocked(strmPath, now) {
+					// 冷却窗内清零连续计数防风暴，避免冷却期刚过即刻被旧计数放大
+					h.consecutive[strmPath] = 0
+				} else {
+					if h.healing == nil {
+						h.healing = make(map[string]bool)
+					}
+					h.healing[strmPath] = true
+					needHeal = true
 				}
-				h.healing[strmPath] = true
-				needHeal = true
 			}
 		}
 		d.LastPlayAt = now
@@ -1376,29 +1515,131 @@ func (h *PlayHealthMonitor) ReportOutcome(ctx context.Context, strmPath string, 
 	h.mu.Lock()
 	h.consecutive[strmPath]++
 	fails := h.consecutive[strmPath]
+	inCooldown := false
+	if fails >= h.failThreshold && h.inHealCooldownLocked(strmPath, time.Now().UTC()) {
+		inCooldown = true
+		h.consecutive[strmPath] = 0
+	}
 	h.mu.Unlock()
 
-	if fails < h.failThreshold {
+	if fails < h.failThreshold || inCooldown {
 		if h.logger != nil {
-			h.logger.DebugContext(ctx, "记录 STRM 播放失败（未达自愈阈值）",
-				"strm_path", strmPath, "fails", fails, "threshold", h.failThreshold)
+			h.logger.DebugContext(ctx, "记录 STRM 播放失败（未达自愈阈值或处于冷却窗口）",
+				"strm_path", strmPath, "fails", fails, "threshold", h.failThreshold, "in_cooldown", inCooldown)
 		}
 		return &PlayHealResult{StrmPath: strmPath, Action: "skipped"}, nil
 	}
 	return h.Heal(ctx, strmPath)
 }
 
-// Heal 主动核验并尝试自愈指定 .strm 的 pick_code 或重建 .strm 文件。
+// RecordFailAndTrySyncHeal 在 /redirect 播放直链解析失败时非阻塞记录失败计数，
+// 若连续失败达到自愈阈值且不在冷却窗内，执行单飞（singleflight）同步自愈；
+// 若未达阈值、未配置 checker 或处于冷却窗内，仅入缓冲计数并返回 nil, nil。
+func (h *PlayHealthMonitor) RecordFailAndTrySyncHeal(ctx context.Context, strmPath string) (*PlayHealResult, error) {
+	if h == nil || strmPath == "" {
+		return nil, nil
+	}
+	now := time.Now().UTC()
+	var (
+		needFlush bool
+		needHeal  bool
+		isClosed  bool
+	)
+	h.mu.Lock()
+	isClosed = h.closed
+	if !isClosed {
+		if h.pendingOutcomes == nil {
+			h.pendingOutcomes = make(map[string]domain.StrmPlayOutcomeDelta)
+		}
+		d := h.pendingOutcomes[strmPath]
+		d.StrmPath = strmPath
+		d.FailDelta++
+		d.LastPlayAt = now
+		h.pendingOutcomes[strmPath] = d
+		needFlush = len(h.pendingOutcomes) >= 64
+		h.ensureFlusherStartedLocked()
+
+		h.consecutive[strmPath]++
+		fails := h.consecutive[strmPath]
+		if fails >= h.failThreshold && h.hasCheckerLocked() {
+			if h.inHealCooldownLocked(strmPath, now) {
+				h.consecutive[strmPath] = 0
+			} else {
+				needHeal = true
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	if isClosed {
+		return nil, nil
+	}
+	if needFlush {
+		select {
+		case h.flushCh <- struct{}{}:
+		default:
+		}
+	}
+	if !needHeal {
+		return nil, nil
+	}
+
+	val, err, _ := h.healGroup.Do(strmPath, func() (any, error) {
+		healCtx := ctx
+		if healCtx == nil {
+			healCtx = context.Background()
+		}
+		healCtx, cancel := context.WithTimeout(healCtx, 15*time.Second)
+		defer cancel()
+		return h.Heal(healCtx, strmPath)
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := val.(*PlayHealResult)
+	return res, nil
+}
+
+// Heal 主动核验并尝试自愈指定 .strm 的 pick_code / 同路径覆写 remote_file_id 或重建 .strm 文件。
 func (h *PlayHealthMonitor) Heal(ctx context.Context, strmPath string) (*PlayHealResult, error) {
 	startAt := time.Now()
-	if h.store == nil || h.checker == nil {
+	h.mu.Lock()
+	checkerEx := h.CheckerEx
+	checker := h.checker
+	h.mu.Unlock()
+
+	if h.store == nil || (checkerEx == nil && checker == nil) {
+		h.mu.Lock()
+		h.consecutive[strmPath] = 0
+		h.mu.Unlock()
 		return nil, errors.New("strm: PlayHealthMonitor 缺少 store 或 checker")
 	}
+
+	// 无论 Heal 结果为 refreshed_pickcode / healthy / dead_link / err != nil，
+	// 退出前均重置 consecutive[strmPath]=0 并更新冷却时间戳，防止达阈值后每次失败都重复打上游。
+	defer func() {
+		h.mu.Lock()
+		h.consecutive[strmPath] = 0
+		if h.lastHealAt == nil {
+			h.lastHealAt = make(map[string]time.Time)
+		}
+		h.lastHealAt[strmPath] = time.Now().UTC()
+		h.mu.Unlock()
+	}()
+
 	rec, err := h.store.GetStrmByPath(ctx, strmPath)
 	if err != nil || rec == nil {
 		return nil, ErrStrmRecordNotFound
 	}
-	exists, newPickCode, err := h.checker(ctx, rec)
+	var res CloudExistenceResult
+	if checkerEx != nil {
+		res, err = checkerEx(ctx, rec)
+	} else {
+		var exists bool
+		var newPC string
+		exists, newPC, err = checker(ctx, rec)
+		res = CloudExistenceResult{Exists: exists, NewPickCode: newPC}
+	}
 	if err != nil {
 		if h.logger != nil {
 			h.logger.WarnContext(ctx, fmt.Sprintf("STRM 播放自愈云端核验失败：%s", filepath.Base(strmPath)),
@@ -1406,14 +1647,26 @@ func (h *PlayHealthMonitor) Heal(ctx context.Context, strmPath string) (*PlayHea
 		}
 		return nil, err
 	}
-	if !exists {
+	if !res.Exists {
 		if h.logger != nil {
 			h.logger.WarnContext(ctx, fmt.Sprintf("STRM 播放自愈判定远端死链：%s", filepath.Base(strmPath)),
 				"action", "dead_link", "strm_path", strmPath, "cloud_path", rec.CloudPath, "span_ms", time.Since(startAt).Milliseconds())
 		}
 		return &PlayHealResult{StrmPath: strmPath, Action: "dead_link"}, nil
 	}
-	if newPickCode != "" && newPickCode != rec.PickCode {
+	newFileID := strings.TrimSpace(res.NewRemoteFileID)
+	newPickCode := strings.TrimSpace(res.NewPickCode)
+	effectiveFileID := rec.RemoteFileID
+	if newFileID != "" {
+		effectiveFileID = newFileID
+	}
+	effectivePickCode := rec.PickCode
+	if newPickCode != "" {
+		effectivePickCode = newPickCode
+	}
+	changed := (effectiveFileID != "" && effectiveFileID != rec.RemoteFileID) ||
+		(effectivePickCode != "" && effectivePickCode != rec.PickCode)
+	if changed {
 		mediaRel, err := domain.NewMediaRelPath(rec.MediaRelPath)
 		if err != nil {
 			return nil, err
@@ -1422,8 +1675,8 @@ func (h *PlayHealthMonitor) Heal(ctx context.Context, strmPath string) (*PlayHea
 			MediaRelPath:     mediaRel,
 			TargetStrmPath:   rec.StrmPath,
 			StorageSlug:      rec.StorageSlug,
-			RemoteFileID:     rec.RemoteFileID,
-			PickCode:         newPickCode,
+			RemoteFileID:     effectiveFileID,
+			PickCode:         effectivePickCode,
 			ShareCode:        rec.ShareCode,
 			ShareReceiveCode: rec.ShareReceiveCode,
 			CloudPath:        rec.CloudPath,
@@ -1440,18 +1693,17 @@ func (h *PlayHealthMonitor) Heal(ctx context.Context, strmPath string) (*PlayHea
 			}
 			return nil, err
 		}
-		h.mu.Lock()
-		delete(h.consecutive, strmPath)
-		h.mu.Unlock()
 		if h.logger != nil {
-			h.logger.InfoContext(ctx, fmt.Sprintf("STRM 播放自愈成功：已重刷 pick_code 并原子重建 %s", filepath.Base(strmPath)),
-				"action", "refreshed_pickcode", "strm_path", strmPath, "pick_code", newPickCode,
+			h.logger.InfoContext(ctx, fmt.Sprintf("STRM 播放自愈成功：已重刷云端标识并原子重建 %s", filepath.Base(strmPath)),
+				"action", "refreshed_pickcode", "strm_path", strmPath,
+				"pick_code", effectivePickCode, "remote_file_id", effectiveFileID,
 				"span_ms", time.Since(startAt).Milliseconds())
 		}
 		return &PlayHealResult{
-			StrmPath:    strmPath,
-			Action:      "refreshed_pickcode",
-			NewPickCode: newPickCode,
+			StrmPath:        strmPath,
+			Action:          "refreshed_pickcode",
+			NewPickCode:     effectivePickCode,
+			NewRemoteFileID: effectiveFileID,
 		}, nil
 	}
 	return &PlayHealResult{StrmPath: strmPath, Action: "healthy"}, nil

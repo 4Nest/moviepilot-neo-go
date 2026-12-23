@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -111,17 +112,29 @@ func MediaKeyForRecord(rec *domain.StrmRecord) string {
 	return "path_" + hex.EncodeToString(sum[:])
 }
 
+// ErrMediaInfoProbeBackoff 表示该条目因瞬时错误正处于内存退避冷却窗口内，本轮跳过避免狂扫上游。
+var ErrMediaInfoProbeBackoff = errors.New("strm: MediaInfo 探测处于瞬时错误退避冷却窗口")
+
+type probeBackoffEntry struct {
+	until    time.Time
+	attempts int
+}
+
 // MediaInfoProber 负责本地 5ms 提取视频媒体头与纯云端新增条目的 P2 后台限速探测补全。
 type MediaInfoProber struct {
-	Store             domain.StrmMetaStore
-	CloudResolver     domain.CloudLinkResolver
-	MediaInfoBin      string        // 默认自动查找 "mediainfo"
-	FFprobeBin        string        // 默认自动查找 "ffprobe"
-	ExportSidecarJSON bool          // 可选同步导出同目录 -mediainfo.json
-	ProbeTimeout      time.Duration // 默认 5s
-	CloudHeadBytes    int64         // 云端探测拉取开头字节数，默认 4 MiB
-	HTTPClient        *http.Client
-	Logger            *slog.Logger
+	Store                domain.StrmMetaStore
+	CloudResolver        domain.CloudLinkResolver
+	MediaInfoBin         string        // 默认自动查找 "mediainfo"
+	FFprobeBin           string        // 默认自动查找 "ffprobe"
+	ExportSidecarJSON    bool          // 可选同步导出同目录 -mediainfo.json
+	ProbeTimeout         time.Duration // 默认 5s
+	CloudHeadBytes       int64         // 云端探测拉取开头字节数，默认 4 MiB
+	TransientBackoffBase time.Duration // 瞬时探测失败内存退避基准时长，默认 30s
+	HTTPClient           *http.Client
+	Logger               *slog.Logger
+
+	backoffMu    sync.Mutex
+	probeBackoff map[string]probeBackoffEntry
 }
 
 // SetLogger 注入 MediaInfo 探测结构化日志记录器。
@@ -651,9 +664,15 @@ func (p *MediaInfoProber) BackfillBatch(ctx context.Context, records []domain.St
 			break
 		}
 		rec := records[i]
+		if p.IsInProbeBackoff(&rec) {
+			continue
+		}
 		// 前 3 条失败输出详细 WARN 原因，后续失败汇总到批次结尾防止刷屏
 		logDetailWarn := summary.Failed < maxDetailWarn
 		if _, err := p.backfillCloudMediaInfo(ctx, &rec, logDetailWarn); err != nil {
+			if errors.Is(err, ErrMediaInfoProbeBackoff) {
+				continue
+			}
 			summary.Failed++
 			summary.LastError = err.Error()
 			continue
@@ -686,6 +705,9 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	startAt := time.Now()
 	if rec == nil || p.CloudResolver == nil {
 		return nil, errors.New("strm: 缺少 STRM 记录或 CloudLinkResolver")
+	}
+	if p.IsInProbeBackoff(rec) {
+		return nil, ErrMediaInfoProbeBackoff
 	}
 	fail := func(stage string, err error) (*domain.StrmMediaInfo, error) {
 		p.recordProbeFailure(ctx, rec, err)
@@ -798,6 +820,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 			return fail("persist", err)
 		}
 	}
+	p.clearProbeBackoff(rec)
 	if p.Logger != nil {
 		p.Logger.DebugContext(ctx, fmt.Sprintf("MediaInfo 云端探测完成：%s", filepath.Base(rec.MediaRelPath)),
 			"storage", rec.StorageSlug,
@@ -812,9 +835,161 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	return info, nil
 }
 
+func (p *MediaInfoProber) backoffKey(rec *domain.StrmRecord) string {
+	if rec == nil {
+		return ""
+	}
+	mk := MediaKeyForRecord(rec)
+	if mk == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(rec.StorageSlug)) + ":" + mk
+}
+
+// IsInProbeBackoff 判断指定 STRM 记录是否正处于瞬时错误内存退避冷却窗口内，避免同轮死循环狂扫上游。
+func (p *MediaInfoProber) IsInProbeBackoff(rec *domain.StrmRecord) bool {
+	if p == nil || rec == nil {
+		return false
+	}
+	key := p.backoffKey(rec)
+	if key == "" {
+		return false
+	}
+	now := time.Now()
+	p.backoffMu.Lock()
+	defer p.backoffMu.Unlock()
+	if p.probeBackoff == nil {
+		return false
+	}
+	ent, ok := p.probeBackoff[key]
+	if !ok {
+		return false
+	}
+	if now.Before(ent.until) {
+		return true
+	}
+	return false
+}
+
+func (p *MediaInfoProber) recordProbeBackoff(rec *domain.StrmRecord) {
+	if p == nil || rec == nil {
+		return
+	}
+	key := p.backoffKey(rec)
+	if key == "" {
+		return
+	}
+	base := p.TransientBackoffBase
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	p.backoffMu.Lock()
+	defer p.backoffMu.Unlock()
+	if p.probeBackoff == nil {
+		p.probeBackoff = make(map[string]probeBackoffEntry)
+	}
+	ent := p.probeBackoff[key]
+	ent.attempts++
+	shift := ent.attempts - 1
+	if shift > 5 {
+		shift = 5
+	}
+	delay := base << shift
+	const maxDelay = 15 * time.Minute
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	ent.until = time.Now().Add(delay)
+	p.probeBackoff[key] = ent
+}
+
+func (p *MediaInfoProber) clearProbeBackoff(rec *domain.StrmRecord) {
+	if p == nil || rec == nil {
+		return
+	}
+	key := p.backoffKey(rec)
+	if key == "" {
+		return
+	}
+	p.backoffMu.Lock()
+	if p.probeBackoff != nil {
+		delete(p.probeBackoff, key)
+	}
+	p.backoffMu.Unlock()
+}
+
+// isTransientMediaInfoProbeError 区分瞬时可恢复错误与确定性不可探测错误：
+// - 确定性错误（0 字节文件、明确 404/不存在、不支持的容器格式等）返回 false（写 failed）；
+// - 瞬时错误（HTTP 429/500/502/503/504、context deadline/canceled、网络/EOF/connection、cloud guard/冷却/限流/未登录等）返回 true（写 pending + 内存退避）。
+func isTransientMediaInfoProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+
+	// 1. 明确确定性不可探测错误优先归类为非瞬时（永久写 failed）
+	permanentMarkers := []string{
+		"0 字节",
+		"文件为空",
+		"empty_cloud_file",
+		"http 404",
+		"status 404",
+		"404 not found",
+		"file not exist",
+		"no such file",
+		"不存在",
+		"not found",
+		"未识别到有效的视频容器魔数头",
+		"不支持的容器",
+		"unsupported format",
+		"invalid data found",
+		"moov atom not found",
+	}
+	for _, m := range permanentMarkers {
+		if strings.Contains(msg, m) {
+			return false
+		}
+	}
+
+	// 2. 标准 Go 瞬时/网络错误类型
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	// 3. HTTP 瞬时状态码、网络/连接异常、云盘风控/冷却/限流/未登录等特征
+	transientMarkers := []string{
+		"http 429", "http 500", "http 502", "http 503", "http 504",
+		"status 429", "status 500", "status 502", "status 503", "status 504",
+		"too many requests", "internal server error", "bad gateway", "service unavailable", "gateway timeout",
+		"deadline exceeded", "context canceled", "timeout", "timed out",
+		"unexpected eof", "connection reset", "connection refused", "broken pipe",
+		"no such host", "network is unreachable", "tls handshake", "dial tcp", "eof",
+		"cloud guard", "guard", "熔断", "冷却", "cooldown", "限流", "rate limit", "throttl", "风控",
+		"未登录", "not logged in", "unauthorized", "token expired", "登录态", "cookie", "凭据", "暂不可用",
+	}
+	for _, m := range transientMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *MediaInfoProber) recordProbeFailure(ctx context.Context, rec *domain.StrmRecord, err error) {
 	if p.Store == nil || rec == nil {
 		return
+	}
+	status := "failed"
+	if isTransientMediaInfoProbeError(err) {
+		status = "pending"
+		p.recordProbeBackoff(rec)
+	} else {
+		p.clearProbeBackoff(rec)
 	}
 	_ = p.Store.UpsertStrmMediaInfo(ctx, &domain.StrmMediaInfo{
 		StorageSlug:  rec.StorageSlug,
@@ -823,7 +998,7 @@ func (p *MediaInfoProber) recordProbeFailure(ctx context.Context, rec *domain.St
 		PickCode:     rec.PickCode,
 		FileSize:     rec.FileSize,
 		ProbedSource: "cloud_head",
-		ProbeStatus:  "failed",
+		ProbeStatus:  status,
 		LastError:    err.Error(),
 		UpdatedAt:    time.Now(),
 	})

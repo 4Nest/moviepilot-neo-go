@@ -200,7 +200,21 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	norm := normalizeCloudPath(cloudPath, false)
 	sfKey := "getitem:" + norm
 	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
-		if (!c.HasOpenAPIChannel() || c.channelPriority() == PriorityCookieOnly) && c.HasHealthyCookieChannel() {
+		priority := c.channelPriority()
+		if priority == PriorityCookieOnly {
+			if !c.HasHealthyCookieChannel() {
+				return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+			}
+			return c.getItemStrictCookie(sfCtx, norm)
+		}
+		if !c.HasOpenAPIChannel() {
+			if !c.HasHealthyCookieChannel() {
+				return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+			}
+			return c.getItemStrictCookie(sfCtx, norm)
+		}
+		// OpenAPI 处于冷却期且允许 Cookie 回退时直接走健康 Cookie，避免无谓阻塞或撞冷却
+		if priority != PriorityOpenAPIOnly && c.qos.IsChannelCooling("openapi") && c.HasHealthyCookieChannel() {
 			return c.getItemStrictCookie(sfCtx, norm)
 		}
 		form := url.Values{}
@@ -354,6 +368,7 @@ func (d *folderInfoData) FullCloudPath() string {
 
 func (d *folderInfoData) toFileItem(storageSlug, fullPath string, fallbackSize int64) *FileItem {
 	isDir := d.FileCategory.String() == "0"
+	fileID := strings.TrimSpace(d.FileID.String())
 	name := d.FileName
 	if name == "" {
 		name = path.Base(strings.TrimSuffix(fullPath, "/"))
@@ -361,6 +376,15 @@ func (d *folderInfoData) toFileItem(storageSlug, fullPath string, fallbackSize i
 	resolvedPath := normalizeCloudPath(fullPath, isDir)
 	if authPath := d.FullCloudPath(); authPath != "" {
 		resolvedPath = authPath
+	}
+	// 从祖先链倒序提取最近一级有效父目录 CID，确保后续 folderCache 按 ParentCID 联动失效精准命中
+	parentCID := ""
+	for i := len(d.Paths) - 1; i >= 0; i-- {
+		ancID := strings.TrimSpace(d.Paths[i].FileID.String())
+		if ancID != "" && ancID != fileID {
+			parentCID = ancID
+			break
+		}
 	}
 	sz, hasSz := d.exactSize()
 	if !hasSz && !isDir {
@@ -372,7 +396,8 @@ func (d *folderInfoData) toFileItem(storageSlug, fullPath string, fallbackSize i
 	}
 	return &FileItem{
 		Storage:    storageSlug,
-		FileID:     d.FileID.String(),
+		FileID:     fileID,
+		ParentCID:  parentCID,
 		PickCode:   d.PickCode,
 		Name:       name,
 		Path:       resolvedPath,
@@ -420,7 +445,21 @@ func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority
 }
 
 func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoSPriority, cid string, normDir string, maxItems int) ([]FileItem, error) {
-	if (!c.HasOpenAPIChannel() || c.channelPriority() == PriorityCookieOnly) && c.HasHealthyCookieChannel() {
+	chPriority := c.channelPriority()
+	if chPriority == PriorityCookieOnly {
+		if !c.HasHealthyCookieChannel() {
+			return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+		}
+		return c.listDirCookieUncached(ctx, priority, cid, normDir, maxItems)
+	}
+	if !c.HasOpenAPIChannel() {
+		if !c.HasHealthyCookieChannel() {
+			return nil, fmt.Errorf("%w: %w", ErrStorageQuery, c.cookieChannelUnavailableErr())
+		}
+		return c.listDirCookieUncached(ctx, priority, cid, normDir, maxItems)
+	}
+	// OpenAPI 处于冷却期且允许 Cookie 回退时直接走健康 Cookie 通道
+	if chPriority != PriorityOpenAPIOnly && c.qos.IsChannelCooling("openapi") && c.HasHealthyCookieChannel() {
 		return c.listDirCookieUncached(ctx, priority, cid, normDir, maxItems)
 	}
 	var all []FileItem
@@ -507,7 +546,8 @@ func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoS
 	return all, nil
 }
 
-// CreateFolder 在父目录 CID 下创建单个子目录（若已存在 code=20004 自动查回）。
+// CreateFolder 在父目录 CID 下创建单个子目录（若已存在 code=20004 自动查回；
+// 纯 Cookie 策略、无 OpenAPI 凭据、OpenAPI 冷却或 OpenAPI 失败时自动回退 Cookie WebAPI /files/add）。
 func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name string) (*FileItem, error) {
 	if !isSafeSingleName(name) {
 		return nil, ErrInvalidPath
@@ -515,6 +555,23 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	if parentCID == "" {
 		parentCID = "0"
 	}
+	chPriority := c.channelPriority()
+	if chPriority == PriorityCookieOnly {
+		if !c.HasHealthyCookieChannel() {
+			return nil, c.cookieChannelUnavailableErr()
+		}
+		return c.createFolderViaCookie(ctx, parentCID, parentPath, name)
+	}
+	if !c.HasOpenAPIChannel() {
+		if chPriority != PriorityOpenAPIOnly && c.HasHealthyCookieChannel() {
+			return c.createFolderViaCookie(ctx, parentCID, parentPath, name)
+		}
+		return nil, ErrChannelUnavailable
+	}
+	if chPriority != PriorityOpenAPIOnly && c.qos.IsChannelCooling("openapi") && c.HasHealthyCookieChannel() {
+		return c.createFolderViaCookie(ctx, parentCID, parentPath, name)
+	}
+
 	newPath := normalizeCloudPath(path.Join(normalizeCloudPath(parentPath, true), name), true)
 	form := url.Values{}
 	form.Set("pid", parentCID)
@@ -523,6 +580,11 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	folderAddAccepted := map[int]bool{0: true, 20004: true}
 	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/add", nil, form, "", folderAddAccepted)
 	if err != nil {
+		if ctx.Err() == nil && chPriority != PriorityOpenAPIOnly && c.HasHealthyCookieChannel() {
+			if ckItem, ckErr := c.createFolderViaCookie(ctx, parentCID, parentPath, name); ckErr == nil {
+				return ckItem, nil
+			}
+		}
 		return nil, err
 	}
 	var parsed struct {
@@ -726,7 +788,8 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 重命名未确认成功")
 	}
-	c.invalidateFolderCacheByFileIDs(fid)
+	// 重命名可能是目录改名：未精确命中缓存目录节点时保守清空 folderCache，避免子目录继续命中陈旧路径
+	c.invalidateFolderCacheByIDs(true, fid)
 	return nil
 }
 

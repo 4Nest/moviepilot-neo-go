@@ -811,6 +811,9 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		return n
 	}
 	healedSet := make(map[string]bool)
+	// 记录可能包含未逐条上报子文件的目录候选（转存/复制目录/非监控目录移入），待批末落盘后按 WatchRoots 按需展开子树
+	var expandCandidates []string
+	expandCandidateSeen := make(map[string]bool)
 
 	for _, item := range ordered {
 		if item.UpdateTime > maxTS {
@@ -961,6 +964,12 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				IsDir:        isDir,
 				EventTime:    item.UpdateTime,
 			})
+			if isDir && (item.Type == lifeTypeReceiveFiles || item.Type == lifeTypeCopyFolder || item.Type == lifeTypeMoveFile) {
+				if !expandCandidateSeen[fid] {
+					expandCandidateSeen[fid] = true
+					expandCandidates = append(expandCandidates, fid)
+				}
+			}
 		}
 	}
 	if len(dirtyOrder) > 0 {
@@ -973,6 +982,51 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		if len(finalNodes) > 0 {
 			if err := upsertCloudTreeNodesBatch(ctx, store, finalNodes); err != nil {
 				return nil, fmt.Errorf("%w: 批量写入云盘目录树缓存失败: %w", errTreeStorePersist, err)
+			}
+		}
+	}
+
+	// STRM-04：对转存(14)/复制目录(18)/移入(6)落入 WatchRoots 且本地缓存无子文件的目录，展开子树补全缓存并追加文件级 TreeChangeAdd
+	if len(expandCandidates) > 0 {
+		watchRoots := s.WatchRoots()
+		if len(watchRoots) > 0 {
+			existingChangeKeys := make(map[string]struct{}, len(changes))
+			for _, ch := range changes {
+				existingChangeKeys[string(ch.Kind)+"|"+ch.RemoteFileID] = struct{}{}
+			}
+			for _, dirID := range expandCandidates {
+				finalNode := batchOverlay[dirID]
+				if finalNode == nil || !finalNode.IsDir || strings.TrimSpace(finalNode.CloudPath) == "" {
+					continue
+				}
+				if !isPathUnderWatchRoots(finalNode.CloudPath, watchRoots) {
+					continue
+				}
+				if hasCachedSubtreeFile(ctx, store, slug, dirID) {
+					continue
+				}
+				subChanges, err := s.expandImportedDirSubtree(ctx, dirID, finalNode.CloudPath, &healed, healedSet)
+				if err != nil {
+					if errors.Is(err, errTreeStorePersist) {
+						return nil, err
+					}
+					if logger := s.activeLogger(); logger != nil {
+						logger.WarnContext(ctx, "115 LifeEvent 展开新迁入目录子树失败，已跳过（待后续自愈）",
+							"cid", dirID, "cloud_path", finalNode.CloudPath, "error", err.Error())
+					}
+					continue
+				}
+				for _, sc := range subChanges {
+					if sc.Kind != TreeChangeAdd {
+						continue
+					}
+					ckey := string(sc.Kind) + "|" + sc.RemoteFileID
+					if _, dup := existingChangeKeys[ckey]; dup {
+						continue
+					}
+					existingChangeKeys[ckey] = struct{}{}
+					changes = append(changes, sc)
+				}
 			}
 		}
 	}
@@ -1088,6 +1142,107 @@ func (s *TreeSynchronizer) resolveParentPathWithHeal(ctx context.Context, pid st
 		_, _ = s.HealSingleCID(ctx, pid, fullPath)
 	}
 	return fullPath, nil
+}
+
+const (
+	lifeExpandMaxDirs  = 128
+	lifeExpandMaxDepth = 8
+)
+
+// isPathUnderWatchRoots 判断目标云端路径是否命中或位于任一监控根目录（WatchRoots）之下。
+func isPathUnderWatchRoots(cloudPath string, roots []WatchRoot) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	normTarget := normalizeCloudPath(cloudPath, true)
+	for _, root := range roots {
+		normRoot := normalizeCloudPath(root.CloudPath, true)
+		if normRoot == "/" {
+			return true
+		}
+		if normTarget == normRoot || strings.HasPrefix(normTarget, normRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasCachedSubtreeFile 检查指定目录在本地目录树缓存中是否已包含至少一个子文件节点。
+func hasCachedSubtreeFile(ctx context.Context, store CloudTreeStore, slug, rootCID string) bool {
+	if store == nil || strings.TrimSpace(rootCID) == "" {
+		return false
+	}
+	queue := []string{rootCID}
+	visited := map[string]bool{rootCID: true}
+	checkedDirs := 0
+	for len(queue) > 0 && checkedDirs < lifeExpandMaxDirs {
+		cur := queue[0]
+		queue = queue[1:]
+		checkedDirs++
+		children, err := store.ListChildren(ctx, slug, cur)
+		if err != nil {
+			return false
+		}
+		for _, ch := range children {
+			if !ch.IsDir {
+				return true
+			}
+			if ch.RemoteFileID != "" && !visited[ch.RemoteFileID] {
+				visited[ch.RemoteFileID] = true
+				queue = append(queue, ch.RemoteFileID)
+			}
+		}
+	}
+	return false
+}
+
+// expandImportedDirSubtree 对 LifeEvent 触发的新迁入/转存/复制目录执行有界 BFS 单点自愈，
+// 补全本地目录树缓存并返回发现的全部后代新增事件（含嵌套子目录中的文件）。
+func (s *TreeSynchronizer) expandImportedDirSubtree(
+	ctx context.Context,
+	rootCID string,
+	rootPath string,
+	healed *[]string,
+	healedSet map[string]bool,
+) ([]TreeChangeEvent, error) {
+	type dirTask struct {
+		cid     string
+		dirPath string
+		depth   int
+	}
+	queue := []dirTask{{cid: rootCID, dirPath: normalizeCloudPath(rootPath, true), depth: 0}}
+	visited := map[string]bool{rootCID: true}
+	var allChanges []TreeChangeEvent
+	expandedDirs := 0
+
+	for len(queue) > 0 && expandedDirs < lifeExpandMaxDirs {
+		cur := queue[0]
+		queue = queue[1:]
+		expandedDirs++
+
+		evs, err := s.HealSingleCID(ctx, cur.cid, cur.dirPath)
+		if err != nil {
+			return allChanges, err
+		}
+		if !healedSet[cur.cid] {
+			healedSet[cur.cid] = true
+			*healed = append(*healed, cur.cid)
+		}
+		for _, ev := range evs {
+			if ev.Kind == TreeChangeAdd {
+				allChanges = append(allChanges, ev)
+				if ev.IsDir && ev.RemoteFileID != "" && !visited[ev.RemoteFileID] && cur.depth+1 < lifeExpandMaxDepth {
+					visited[ev.RemoteFileID] = true
+					queue = append(queue, dirTask{
+						cid:     ev.RemoteFileID,
+						dirPath: ev.CloudPath,
+						depth:   cur.depth + 1,
+					})
+				}
+			}
+		}
+	}
+	return allChanges, nil
 }
 
 // HealSingleCID Layer 3：仅刷新单个受影响 cid 的直属子项，计算与缓存树的差异，绝不触发全盘扫描。

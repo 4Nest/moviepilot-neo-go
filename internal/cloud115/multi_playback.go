@@ -228,7 +228,8 @@ func (c *Client) CopyFiles(ctx context.Context, fileIDs []string, destCID string
 	}
 
 	var openErr error
-	if c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi") {
+	priorityMode := c.channelPriority()
+	if priorityMode != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi") {
 		form := url.Values{}
 		form.Set("file_id", strings.Join(cleanIDs, ","))
 		form.Set("pid", destCID)
@@ -250,14 +251,19 @@ func (c *Client) CopyFiles(ctx context.Context, fileIDs []string, destCID string
 		}
 	}
 
-	// OpenAPI 不可用或失败时回退 Cookie 通道（/files/copy）
-	if ck, ok := c.pickCookieHealthy(); ok {
-		if err := c.copyFilesViaCookie(ctx, ck, cleanIDs, destCID, priority); err == nil {
-			return nil
-		} else if openErr != nil {
-			return fmt.Errorf("openapi: %v; cookie: %w", openErr, err)
-		} else {
-			return err
+	// OpenAPI 不可用、失败或处于仅 Cookie 策略时走 Cookie 通道（/files/copy）
+	if priorityMode != PriorityOpenAPIOnly {
+		if ck, ok := c.pickCookieHealthy(); ok {
+			if err := c.copyFilesViaCookie(ctx, ck, cleanIDs, destCID, priority); err == nil {
+				return nil
+			} else if openErr != nil {
+				return fmt.Errorf("openapi: %v; cookie: %w", openErr, err)
+			} else {
+				return err
+			}
+		}
+		if priorityMode == PriorityCookieOnly {
+			return c.cookieChannelUnavailableErr()
 		}
 	}
 	if openErr != nil {
@@ -338,15 +344,16 @@ func (c *Client) copyFilesViaCookie(ctx context.Context, ck *CookieCredential, f
 }
 
 func buildPlaybackClientKey(clientIP, deviceID, userAgent string) string {
-	ip := normalizePlaybackClientIP(clientIP)
 	dev := strings.TrimSpace(deviceID)
 	ua := strings.TrimSpace(userAgent)
 	if ua == "" {
 		ua = DefaultOpenAPIUA
 	}
+	// 设备 ID 非空时以其作为主身份键，避免同设备 Wi-Fi/5G 切网或双栈换 IP 触发自我分身复制
 	if dev != "" {
-		return ip + "|dev:" + dev + "|" + ua
+		return "dev:" + dev + "|" + ua
 	}
+	ip := normalizePlaybackClientIP(clientIP)
 	return ip + "|" + ua
 }
 
@@ -663,20 +670,26 @@ func (c *Client) cleanupTempCopyDir(subDirCID, origPick, clientKey, subDirName s
 
 func (c *Client) deleteTempDirAuto(ctx context.Context, dirCID string) error {
 	var openErr error
-	if c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi") {
+	priorityMode := c.channelPriority()
+	if priorityMode != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi") {
 		if err := c.Delete(ctx, FileItem{FileID: dirCID}); err == nil {
 			return nil
 		} else {
 			openErr = err
 		}
 	}
-	if ck, ok := c.pickCookieHealthy(); ok {
-		if err := c.deleteTempDirViaCookie(ctx, ck, dirCID); err == nil {
-			return nil
-		} else if openErr != nil {
-			return fmt.Errorf("openapi: %v; cookie: %w", openErr, err)
-		} else {
-			return err
+	if priorityMode != PriorityOpenAPIOnly {
+		if ck, ok := c.pickCookieHealthy(); ok {
+			if err := c.deleteTempDirViaCookie(ctx, ck, dirCID); err == nil {
+				return nil
+			} else if openErr != nil {
+				return fmt.Errorf("openapi: %v; cookie: %w", openErr, err)
+			} else {
+				return err
+			}
+		}
+		if priorityMode == PriorityCookieOnly {
+			return c.cookieChannelUnavailableErr()
 		}
 	}
 	if openErr != nil {
@@ -862,8 +875,8 @@ func (c *Client) CleanupExpiredTempStreams(ctx context.Context, maxAge time.Dura
 		maxAge = defaultMultiPlaybackOrphanMaxAge
 	}
 	policy := c.MultiPlaybackPolicy()
-	hasOpenAPI := c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi")
-	hasCookie := c.HasHealthyCookieChannel()
+	hasOpenAPI := c.channelPriority() != PriorityCookieOnly && c.HasOpenAPIChannel() && !c.qos.IsChannelCooling("openapi")
+	hasCookie := c.channelPriority() != PriorityOpenAPIOnly && c.HasHealthyCookieChannel()
 	if !policy.Enabled || c.qos.IsGlobalGuardActive() || (!hasOpenAPI && !hasCookie) {
 		return 0, nil
 	}

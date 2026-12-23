@@ -3,6 +3,7 @@
 package mediaproxy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -95,6 +96,9 @@ type Config struct {
 	StrmStore     domain.StrmMetaStore     `json:"-"`
 	MediaReader   domain.MediaServerReader `json:"-"`
 	Logger        *slog.Logger             `json:"-"`
+
+	// PlayHealHook 为可选的播放期 STRM 死链自愈回调（由 L4 注入 PlayHealth.Heal，严禁导入 internal/strm 保持 L2 隔离）。
+	PlayHealHook func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error) `json:"-"`
 }
 
 // ValidateListenAddr 严格校验 TCP 监听地址格式（host:port 或 :port，allowZeroPort 允许测试用 :0 随机端口）。

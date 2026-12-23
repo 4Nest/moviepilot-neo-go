@@ -109,6 +109,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 		recFileSize int64
 		wantContain string
 		notContain  string
+		wantStatus  string
 	}{
 		{
 			name:        "true_empty_cloud_file_with_metadata_size",
@@ -116,6 +117,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			headLength:  "0",
 			recFileSize: 595265947,
 			wantContain: "567.7 MB",
+			wantStatus:  "failed",
 		},
 		{
 			name:        "true_empty_cloud_file_without_metadata_size",
@@ -123,6 +125,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			headLength:  "0",
 			recFileSize: 0,
 			wantContain: "云端文件为空（0 字节",
+			wantStatus:  "failed",
 		},
 		{
 			name:        "head_403_with_zero_length_not_empty_file",
@@ -131,6 +134,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			recFileSize: 595265947,
 			wantContain: "HEAD 校验返回 HTTP 403",
 			notContain:  "云端文件为空",
+			wantStatus:  "failed",
 		},
 		{
 			name:        "head_502_with_zero_length_not_empty_file",
@@ -139,6 +143,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			recFileSize: 595265947,
 			wantContain: "HEAD 校验返回 HTTP 502",
 			notContain:  "云端文件为空",
+			wantStatus:  "pending",
 		},
 		{
 			name:        "head_200_with_nonzero_length_reports_416",
@@ -147,6 +152,7 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 			recFileSize: 1024,
 			wantContain: "云端探测 HTTP 416（文件大小异常或不支持 Range 读取）",
 			notContain:  "云端文件为空",
+			wantStatus:  "failed",
 		},
 	}
 
@@ -190,8 +196,8 @@ func TestBackfillCloudMediaInfoHTTP416HeadCheck(t *testing.T) {
 				t.Fatalf("错误信息不应包含 %q，实际=%q", tc.notContain, err.Error())
 			}
 			stored, serr := store.GetStrmMediaInfo(context.Background(), "u115", MediaKeyForRecord(rec))
-			if serr != nil || stored == nil || stored.ProbeStatus != "failed" {
-				t.Fatalf("应落库 failed 状态，实际 stored=%+v err=%v", stored, serr)
+			if serr != nil || stored == nil || stored.ProbeStatus != tc.wantStatus {
+				t.Fatalf("应落库 %s 状态，实际 stored=%+v err=%v", tc.wantStatus, stored, serr)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -499,6 +500,25 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// availableMediaInfoBackfillStorages 返回当前已登录且未触发风控熔断的可用云盘存储标识列表。
+// 当 Cloud115 与 Cloud139 均未装配（如纯单测仅注入 mock StrmProber）时返回 filtered=false。
+func (s *Server) availableMediaInfoBackfillStorages(ctx context.Context) (slugs []string, filtered bool) {
+	if s.deps.Cloud115 == nil && s.deps.Cloud139 == nil {
+		return nil, false
+	}
+	has115 := s.deps.Cloud115 != nil && (s.deps.Cloud115.HasOpenAPIChannel() || s.deps.Cloud115.HasCookieChannel())
+	has139 := s.deps.Cloud139 != nil && s.deps.Cloud139.HasAuth()
+
+	available := make([]string, 0, 8)
+	if has115 && !s.deps.Cloud115.GuardState(ctx, "u115").Tripped {
+		available = append(available, "u115", "115", "cloud115")
+	}
+	if has139 && !s.deps.Cloud139.GuardState(ctx, "u139").Tripped {
+		available = append(available, "u139", "139", "139yun", "cloud139", "mobile139")
+	}
+	return available, true
+}
+
 func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http.Request) {
 	if s.deps.DB == nil || s.deps.StrmProber == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "MediaInfo 探测器未初始化"})
@@ -513,15 +533,58 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 		limit = 20
 	}
 	ctx := r.Context()
-	pending, err := s.deps.DB.ListPendingMediaInfoStrms(ctx, limit)
+	availableSlugs, filtered := s.availableMediaInfoBackfillStorages(ctx)
+	if filtered && len(availableSlugs) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: "当前无可用云盘存储（未登录或处于风控冷却），已跳过 MediaInfo 补全",
+			Data: map[string]any{
+				"total_checked": 0,
+				"probed":        0,
+				"failed":        0,
+			},
+		})
+		return
+	}
+	var (
+		pending []domain.StrmRecord
+		err     error
+	)
+	if filtered {
+		pending, err = s.deps.DB.ListPendingMediaInfoStrmsForStorages(ctx, availableSlugs, limit)
+	} else {
+		pending, err = s.deps.DB.ListPendingMediaInfoStrms(ctx, limit)
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询待补全 STRM 列表失败")
 		return
 	}
-	probed, failed := 0, 0
+	probed, failed, skipped := 0, 0, 0
 	for i := range pending {
 		rec := pending[i]
+		if filtered {
+			slug := NormalizeCloudStorageSlug(rec.StorageSlug)
+			if slug == "u139" {
+				if s.deps.Cloud139 == nil || !s.deps.Cloud139.HasAuth() || s.deps.Cloud139.GuardState(ctx, "u139").Tripped {
+					skipped++
+					continue
+				}
+			} else {
+				if s.deps.Cloud115 == nil || (!s.deps.Cloud115.HasOpenAPIChannel() && !s.deps.Cloud115.HasCookieChannel()) || s.deps.Cloud115.GuardState(ctx, "u115").Tripped {
+					skipped++
+					continue
+				}
+			}
+		}
+		if s.deps.StrmProber.IsInProbeBackoff(&rec) {
+			skipped++
+			continue
+		}
 		if _, perr := s.deps.StrmProber.BackfillCloudMediaInfo(ctx, &rec); perr != nil {
+			if errors.Is(perr, strm.ErrMediaInfoProbeBackoff) {
+				skipped++
+				continue
+			}
 			failed++
 			continue
 		}
@@ -534,6 +597,7 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 			"total_checked": len(pending),
 			"probed":        probed,
 			"failed":        failed,
+			"skipped":       skipped,
 		},
 	})
 }

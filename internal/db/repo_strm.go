@@ -264,6 +264,54 @@ func (d *DB) GetStrmByPickCode(ctx context.Context, storageSlug, pickCode string
 	return r, err
 }
 
+// GetStrmByFilename 按 (storage_slug, filename) 查找唯一活跃的 STRM 记录（供 /redirect 携带旧 pick_code 时按尾部文件名兜底定位）。
+// 为避免同名剧集/多版本误重定向，仅当精确命中唯一 1 条记录时返回；0 条或多条均 Fail-Closed 返回 nil, nil。
+func (d *DB) GetStrmByFilename(ctx context.Context, storageSlug, filename string) (*domain.StrmRecord, error) {
+	fn := strings.TrimSpace(filename)
+	if fn == "" || strings.ContainsAny(fn, `/\`) {
+		return nil, nil
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(fn)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if slug := normalizeStorageSlug(storageSlug); slug != "" {
+		rows, err = d.Query(ctx,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND (media_rel_path = ? OR media_rel_path LIKE ? ESCAPE '\') LIMIT 2`,
+			slug, fn, "%/"+escaped,
+		)
+	} else {
+		rows, err = d.Query(ctx,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE (media_rel_path = ? OR media_rel_path LIKE ? ESCAPE '\') LIMIT 2`,
+			fn, "%/"+escaped,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var matched *domain.StrmRecord
+	count := 0
+	for rows.Next() {
+		r, serr := scanStrmRecord(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if r != nil {
+			count++
+			if count > 1 {
+				return nil, nil
+			}
+			matched = r
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return matched, nil
+}
+
 // GetStrmByRemoteFileID 按 (storage_slug, remote_file_id) 查询最新一条 STRM 记录（供移动云盘等非 pick_code 网盘反查）。
 func (d *DB) GetStrmByRemoteFileID(ctx context.Context, storageSlug, remoteFileID string) (*domain.StrmRecord, error) {
 	r, err := scanStrmRecord(d.QueryRow(ctx, `SELECT `+strmRecordCols+` FROM strm_record WHERE storage_slug = ? AND remote_file_id = ? ORDER BY id DESC LIMIT 1`, normalizeStorageSlug(storageSlug), remoteFileID))
@@ -311,6 +359,46 @@ func (d *DB) GetStrmByTransferID(ctx context.Context, transferID int64) (*domain
 	return r, err
 }
 
+// strmMediaKeyCandidates 生成一条 StrmRecord 在 strm_mediainfo_cache.media_key 中可能使用的全部规范键：
+// 兼容裸 pick_code、pc:<pick_code>、share:<share_code>:<remote_file_id> 与 file:<remote_file_id>。
+func strmMediaKeyCandidates(rec *domain.StrmRecord) (k1, k2, k3, k4 string) {
+	if rec == nil {
+		return "", "", "", ""
+	}
+	if pc := strings.TrimSpace(rec.PickCode); pc != "" {
+		k1 = pc
+		k2 = "pc:" + pc
+	}
+	sc := strings.TrimSpace(rec.ShareCode)
+	fid := strings.TrimSpace(rec.RemoteFileID)
+	if sc != "" && fid != "" {
+		k3 = "share:" + sc + ":" + fid
+	}
+	if fid != "" {
+		k4 = "file:" + fid
+	}
+	return k1, k2, k3, k4
+}
+
+func nonEmptyStrmMediaKeyCandidates(rec *domain.StrmRecord) []string {
+	k1, k2, k3, k4 := strmMediaKeyCandidates(rec)
+	out := make([]string, 0, 4)
+	for _, k := range []string{k1, k2, k3, k4} {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+const syncMediaInfoCacheRelPathSQL = `
+	UPDATE strm_mediainfo_cache
+	SET media_rel_path = ?
+	WHERE storage_slug = ?
+	  AND media_key = ?
+	  AND media_rel_path IS DISTINCT FROM ?
+`
+
 const upsertStrmRecordSQL = `
 	INSERT INTO strm_record (
 		strm_path, media_rel_path, storage_slug, remote_file_id, pick_code,
@@ -320,8 +408,14 @@ const upsertStrmRecordSQL = `
 		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 		COALESCE((
 			SELECT c.probe_status FROM strm_mediainfo_cache c
-			WHERE c.storage_slug = ? AND c.media_rel_path = ? AND ? != ''
-			  AND (? = '' OR c.pick_code = '' OR c.pick_code = ?)
+			WHERE c.storage_slug = ?
+			  AND (
+			      (c.media_rel_path = ? AND ? != '' AND (? = '' OR c.pick_code = '' OR c.pick_code = ?))
+			      OR (? != '' AND c.media_key = ?)
+			      OR (? != '' AND c.media_key = ?)
+			      OR (? != '' AND c.media_key = ?)
+			      OR (? != '' AND c.media_key = ?)
+			  )
 			ORDER BY CASE c.probe_status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, c.id DESC
 			LIMIT 1
 		), 'pending'),
@@ -461,6 +555,9 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 		tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
 	}
 
+	mk1, mk2, mk3, mk4 := strmMediaKeyCandidates(rec)
+	nonEmptyKeys := nonEmptyStrmMediaKeyCandidates(rec)
+
 	needConverge := strings.TrimSpace(rec.RemoteFileID) != "" && strings.TrimSpace(rec.ShareCode) == ""
 	if !needConverge {
 		_, err := d.Exec(ctx, upsertStrmRecordSQL,
@@ -468,8 +565,14 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 			rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 			rec.Source, tid, rec.CloudUploaded,
 			rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+			mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 			now,
 		)
+		if err == nil && strings.TrimSpace(rec.MediaRelPath) != "" && len(nonEmptyKeys) > 0 {
+			for _, mk := range nonEmptyKeys {
+				_, _ = d.Exec(ctx, syncMediaInfoCacheRelPathSQL, rec.MediaRelPath, rec.StorageSlug, mk, rec.MediaRelPath)
+			}
+		}
 		return err
 	}
 
@@ -482,14 +585,24 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 			if _, err := tx.Exec(ctx, deleteStaleSameRemoteFileSQL, rec.StorageSlug, rec.RemoteFileID, rec.StrmPath); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx, upsertStrmRecordSQL,
+			if _, err := tx.Exec(ctx, upsertStrmRecordSQL,
 				rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 				rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 				rec.Source, tid, rec.CloudUploaded,
 				rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+				mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 				now,
-			)
-			return err
+			); err != nil {
+				return err
+			}
+			if strings.TrimSpace(rec.MediaRelPath) != "" && len(nonEmptyKeys) > 0 {
+				for _, mk := range nonEmptyKeys {
+					if _, err := tx.Exec(ctx, syncMediaInfoCacheRelPathSQL, rec.MediaRelPath, rec.StorageSlug, mk, rec.MediaRelPath); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		})
 	})
 }
@@ -542,6 +655,11 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 					return err
 				}
 				defer stmt.Close()
+				syncRelStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(syncMediaInfoCacheRelPathSQL))
+				if err != nil {
+					return err
+				}
+				defer syncRelStmt.Close()
 				for _, rec := range batch {
 					if rec == nil {
 						continue
@@ -555,14 +673,23 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 							return err
 						}
 					}
+					mk1, mk2, mk3, mk4 := strmMediaKeyCandidates(rec)
 					if _, err := stmt.ExecContext(ctx,
 						rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 						rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
 						rec.Source, tid, rec.CloudUploaded,
 						rec.StorageSlug, rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+						mk1, mk1, mk2, mk2, mk3, mk3, mk4, mk4,
 						now,
 					); err != nil {
 						return err
+					}
+					if strings.TrimSpace(rec.MediaRelPath) != "" {
+						for _, mk := range nonEmptyStrmMediaKeyCandidates(rec) {
+							if _, err := syncRelStmt.ExecContext(ctx, rec.MediaRelPath, rec.StorageSlug, mk, rec.MediaRelPath); err != nil {
+								return err
+							}
+						}
 					}
 				}
 				return nil

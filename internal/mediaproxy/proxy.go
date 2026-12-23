@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/4Nest/moviepilot-neo-go/internal/cache"
 )
 
@@ -53,32 +55,37 @@ var (
 	reSRTUnderOpen     = regexp.MustCompile(`(?i)<u(?:\s[^>]*)?>`)
 	reSRTUnderClose    = regexp.MustCompile(`(?i)</u>`)
 	reSRTHtmlTag       = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
-	reBaseHTMLCrossOrg = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
-	reGetCrossOriginFn = regexp.MustCompile(`(?i)(getCrossOriginValue\s*=\s*function\s*\([^)]*\)\s*\{)[^}]*\}`)
-	reGetCrossOriginMd = regexp.MustCompile(`(?i)(getCrossOriginValue\s*\([^)]*\)\s*\{)\s*return[^}]*\}`)
-	reDataAppVersion   = regexp.MustCompile(`(?i)(data-appversion\s*=\s*["'])([^"']+)(["'])`)
+	reBaseHTMLCrossOrg     = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
+	reGetCrossOriginHeader = regexp.MustCompile(`(?i)(getCrossOriginValue\s*(?:[:=]\s*function\s*)?\([^)]*\)\s*)\{`)
+	reSetAttrCrossOrigin   = regexp.MustCompile(`(?i)setAttribute\(\s*(?:"crossorigin"|'crossorigin')\s*,\s*(?:"anonymous"|'anonymous')\s*\)`)
+	reDataAppVersion       = regexp.MustCompile(`(?i)(data-appversion\s*=\s*["'])([^"']+)(["'])`)
 )
 
 const (
-	maxSourceMappings     = 8192
-	sourceMappingTTL      = 24 * time.Hour
-	maxPrewarmSeen        = 4096
-	maxCachedImageBytes   = 16 << 20
-	maxVerifiedAuthTokens = 4096
-	verifiedAuthTokenTTL  = 30 * time.Minute
+	maxSourceMappings             = 8192
+	sourceMappingTTL              = 24 * time.Hour
+	maxPrewarmSeen                = 4096
+	maxCachedImageBytes           = 16 << 20
+	maxVerifiedAuthTokens         = 4096
+	verifiedAuthTokenTTL          = 30 * time.Minute
+	defaultPlaybackBlockedTimeout = 30 * time.Second
+	defaultPlaybackProbeTimeout   = 90 * time.Second
 )
 
 // Proxy 是 Neo-Warp Emby/Jellyfin 极速起播 302 反代中间件（可直接挂入独立 http.Server 或子路由）。
 type Proxy struct {
-	cfg           Config
-	upstreamURL   *url.URL
-	transport     *http.Transport
-	httpClient    *http.Client
-	reverseProxy  *httputil.ReverseProxy
-	linkCache     *LinkCache
-	imageCache    *EdgeCache
-	subtitleCache *EdgeCache
-	metrics       *metricsCollector
+	cfg                    Config
+	upstreamURL            *url.URL
+	transport              *http.Transport
+	httpClient             *http.Client
+	playbackHTTPClient     *http.Client // 复用 transport 且无 30s 硬超时，由 PlaybackInfo 按场景 context.WithTimeout 精确管控
+	playbackBlockedTimeout time.Duration
+	playbackProbeTimeout   time.Duration
+	reverseProxy           *httputil.ReverseProxy
+	linkCache              *LinkCache
+	imageCache             *EdgeCache
+	subtitleCache          *EdgeCache
+	metrics                *metricsCollector
 
 	sourceMu    sync.RWMutex
 	byItemMS    map[string]itemSourceMapping // key: itemID|msID
@@ -90,6 +97,8 @@ type Proxy struct {
 
 	authTokenMu    sync.RWMutex
 	verifiedTokens map[[32]byte]time.Time
+
+	playHealSF singleflight.Group // 按 strmPath 折叠播放期 STRM 死链自愈调用
 }
 
 // NewProxy 构建 Neo-Warp Emby/Jellyfin 302 反代引擎；若 ServerType=="plex" 立即拒绝。
@@ -128,19 +137,22 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	}
 
 	return &Proxy{
-		cfg:           cfg,
-		upstreamURL:   upURL,
-		transport:     transport,
-		httpClient:    &http.Client{Transport: transport, Timeout: 30 * time.Second},
-		reverseProxy:  rp,
-		linkCache:     NewLinkCache(cfg.CloudResolver, cfg.IPBucketMode, trustedNets, cfg.LinkRefreshAhead, cfg.LinkFallbackTTL, metrics),
-		imageCache:    NewEdgeCache(cfg.ImageCacheMaxBytes, cfg.ImageCacheTTL),
-		subtitleCache: NewEdgeCache(cfg.SubtitleCacheMaxBytes, cfg.SubtitleCacheTTL),
-		metrics:       metrics,
-		byItemMS:       make(map[string]itemSourceMapping),
-		byItemFirst:    make(map[string]itemSourceMapping),
-		prewarmSeen:    make(map[string]time.Time),
-		verifiedTokens: make(map[[32]byte]time.Time),
+		cfg:                    cfg,
+		upstreamURL:            upURL,
+		transport:              transport,
+		httpClient:             &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		playbackHTTPClient:     &http.Client{Transport: transport},
+		playbackBlockedTimeout: defaultPlaybackBlockedTimeout,
+		playbackProbeTimeout:   defaultPlaybackProbeTimeout,
+		reverseProxy:           rp,
+		linkCache:              NewLinkCache(cfg.CloudResolver, cfg.IPBucketMode, trustedNets, cfg.LinkRefreshAhead, cfg.LinkFallbackTTL, metrics),
+		imageCache:             NewEdgeCache(cfg.ImageCacheMaxBytes, cfg.ImageCacheTTL),
+		subtitleCache:          NewEdgeCache(cfg.SubtitleCacheMaxBytes, cfg.SubtitleCacheTTL),
+		metrics:                metrics,
+		byItemMS:               make(map[string]itemSourceMapping),
+		byItemFirst:            make(map[string]itemSourceMapping),
+		prewarmSeen:            make(map[string]time.Time),
+		verifiedTokens:         make(map[[32]byte]time.Time),
 	}, nil
 }
 
@@ -189,6 +201,70 @@ func (p *Proxy) Close() {
 	}
 	if p.subtitleCache != nil {
 		p.subtitleCache.Close()
+	}
+}
+
+// InvalidateStrmCache 按 strmPath / cloudPath / pickCode 精准清理内存 MediaSource 映射与直链缓存，
+// 供 L4 监听 EventStrmUpdated / EventStrmDeleted 事件或播放自愈后驱逐旧直链调用。
+func (p *Proxy) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
+	if p == nil {
+		return
+	}
+	normStrm := normalizeSlashPath(strmPath)
+	normCloud := normalizeSlashPath(cloudPath)
+	pc := strings.TrimSpace(pickCode)
+	if normStrm == "" && normCloud == "" && pc == "" {
+		return
+	}
+
+	matchMapping := func(m itemSourceMapping) bool {
+		if normStrm != "" && normalizeSlashPath(m.StrmPath) == normStrm {
+			return true
+		}
+		if normCloud != "" && normalizeSlashPath(m.CloudPath) == normCloud {
+			return true
+		}
+		if pc != "" && strings.TrimSpace(m.PickCode) == pc {
+			return true
+		}
+		return false
+	}
+
+	extraPickCodes := make(map[string]struct{})
+	extraCloudPaths := make(map[string]struct{})
+	p.sourceMu.Lock()
+	for k, m := range p.byItemMS {
+		if matchMapping(m) {
+			if mpc := strings.TrimSpace(m.PickCode); mpc != "" && mpc != pc {
+				extraPickCodes[mpc] = struct{}{}
+			}
+			if mcp := normalizeSlashPath(m.CloudPath); mcp != "" && mcp != normCloud {
+				extraCloudPaths[mcp] = struct{}{}
+			}
+			delete(p.byItemMS, k)
+		}
+	}
+	for k, m := range p.byItemFirst {
+		if matchMapping(m) {
+			if mpc := strings.TrimSpace(m.PickCode); mpc != "" && mpc != pc {
+				extraPickCodes[mpc] = struct{}{}
+			}
+			if mcp := normalizeSlashPath(m.CloudPath); mcp != "" && mcp != normCloud {
+				extraCloudPaths[mcp] = struct{}{}
+			}
+			delete(p.byItemFirst, k)
+		}
+	}
+	p.sourceMu.Unlock()
+
+	if p.linkCache != nil {
+		p.linkCache.Invalidate(pc, normCloud)
+		for epc := range extraPickCodes {
+			p.linkCache.Invalidate(epc, "")
+		}
+		for ecp := range extraCloudPaths {
+			p.linkCache.Invalidate("", ecp)
+		}
 	}
 }
 
@@ -528,18 +604,142 @@ func (p *Proxy) handleBaseHTMLPlayerPatch(w http.ResponseWriter, r *http.Request
 }
 
 // PatchBaseHTMLPlayerJS 移除或中和 Emby/Jellyfin Web 播放器脚本的 anonymous CORS 约束，允许跨域 302 播 115。
+// WARP-05：使用大括号深度配对扫描器完整替换含嵌套 `{}` 的 getCrossOriginValue 函数体，避免正则提前截断产生 JS 语法错误。
 func PatchBaseHTMLPlayerJS(src []byte) []byte {
-	out := reGetCrossOriginFn.ReplaceAllString(string(src), `${1}return null}`)
-	out = reGetCrossOriginMd.ReplaceAllString(out, `${1}return null}`)
+	out := replaceGetCrossOriginValueBodies(string(src))
 	out = reBaseHTMLCrossOrg.ReplaceAllStringFunc(out, func(m string) string {
 		if strings.HasPrefix(m, ".") {
 			return ".crossOrigin=null"
 		}
 		return ""
 	})
-	out = strings.ReplaceAll(out, `setAttribute("crossorigin","anonymous")`, `removeAttribute("crossorigin")`)
-	out = strings.ReplaceAll(out, `setAttribute('crossorigin','anonymous')`, `removeAttribute('crossorigin')`)
+	out = reSetAttrCrossOrigin.ReplaceAllStringFunc(out, func(m string) string {
+		if strings.Contains(m, "'") && !strings.Contains(m, `"`) {
+			return `removeAttribute('crossorigin')`
+		}
+		return `removeAttribute("crossorigin")`
+	})
 	return []byte(out)
+}
+
+// replaceGetCrossOriginValueBodies 使用括号深度配对扫描器替换 getCrossOriginValue 函数赋值与 ES6 方法简写体为 `{return null}`。
+func replaceGetCrossOriginValueBodies(src string) string {
+	var sb strings.Builder
+	pos := 0
+	for pos < len(src) {
+		loc := reGetCrossOriginHeader.FindStringIndex(src[pos:])
+		if loc == nil {
+			sb.WriteString(src[pos:])
+			break
+		}
+		matchEnd := pos + loc[1]
+		openBrace := matchEnd - 1 // 正则末尾即为函数体开大括号 '{'
+
+		closeBrace, ok := findMatchingBrace(src, openBrace)
+		if !ok {
+			// 未找到合法闭合大括号时保守原样保留
+			sb.WriteString(src[pos:matchEnd])
+			pos = matchEnd
+			continue
+		}
+		sb.WriteString(src[pos:openBrace])
+		sb.WriteString("{return null}")
+		pos = closeBrace + 1
+	}
+	if sb.Len() == 0 {
+		return src
+	}
+	return sb.String()
+}
+
+// findMatchingBrace 从 openIdx 处的 '{' 出发，按大括号深度配对查找匹配的 '}'，
+// 自动跳过单/双引号字符串、模板字符串（含嵌套 `${...}`）以及单行/多行注释中的花括号。
+func findMatchingBrace(s string, openIdx int) (int, bool) {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '{' {
+		return -1, false
+	}
+	const (
+		stateCode = iota
+		stateSingleQuote
+		stateDoubleQuote
+		stateTemplate
+		stateLineComment
+		stateBlockComment
+	)
+	state := stateCode
+	depth := 0
+	// 记录进入模板字符串 `${` 插值表达式时的外层花括号深度，闭合时回到模板字符串状态
+	var tplExprDepths []int
+
+	for i := openIdx; i < len(s); i++ {
+		ch := s[i]
+		switch state {
+		case stateCode:
+			switch ch {
+			case '\'':
+				state = stateSingleQuote
+			case '"':
+				state = stateDoubleQuote
+			case '`':
+				state = stateTemplate
+			case '/':
+				if i+1 < len(s) {
+					if s[i+1] == '/' {
+						state = stateLineComment
+						i++
+					} else if s[i+1] == '*' {
+						state = stateBlockComment
+						i++
+					}
+				}
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if len(tplExprDepths) > 0 && depth == tplExprDepths[len(tplExprDepths)-1] {
+					tplExprDepths = tplExprDepths[:len(tplExprDepths)-1]
+					state = stateTemplate
+					continue
+				}
+				if depth == 0 {
+					return i, true
+				}
+			}
+		case stateSingleQuote:
+			if ch == '\\' {
+				i++
+			} else if ch == '\'' {
+				state = stateCode
+			}
+		case stateDoubleQuote:
+			if ch == '\\' {
+				i++
+			} else if ch == '"' {
+				state = stateCode
+			}
+		case stateTemplate:
+			if ch == '\\' {
+				i++
+			} else if ch == '`' {
+				state = stateCode
+			} else if ch == '$' && i+1 < len(s) && s[i+1] == '{' {
+				tplExprDepths = append(tplExprDepths, depth)
+				depth++
+				state = stateCode
+				i++
+			}
+		case stateLineComment:
+			if ch == '\n' || ch == '\r' {
+				state = stateCode
+			}
+		case stateBlockComment:
+			if ch == '*' && i+1 < len(s) && s[i+1] == '/' {
+				state = stateCode
+				i++
+			}
+		}
+	}
+	return -1, false
 }
 
 func (p *Proxy) handleWebIndexInject(w http.ResponseWriter, r *http.Request) {
@@ -596,15 +796,30 @@ func (p *Proxy) handleWebIndexInject(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+func isEdgeCORSCompatible(reqOrigin, cachedAllowOrigin string) bool {
+	reqOrigin = strings.TrimSpace(reqOrigin)
+	cachedAllowOrigin = strings.TrimSpace(cachedAllowOrigin)
+	if reqOrigin == "" || cachedAllowOrigin == "" || cachedAllowOrigin == "*" {
+		return true
+	}
+	return strings.EqualFold(reqOrigin, cachedAllowOrigin)
+}
+
 func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 	key := NormalizedCacheKey(r.URL)
-	if body, ct, etag, ok := p.imageCache.Get(key); ok {
+	if body, ct, etag, allowOrigin, vary, ok := p.imageCache.GetWithCORS(key); ok && isEdgeCORSCompatible(r.Header.Get("Origin"), allowOrigin) {
 		p.metrics.imageCacheHits.Add(1)
 		if ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
 		if etag != "" {
 			w.Header().Set("ETag", etag)
+		}
+		if allowOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		}
+		if vary != "" {
+			w.Header().Set("Vary", vary)
 		}
 		w.Header().Set("X-Neo-Warp-Edge-Cache", "HIT")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
@@ -648,7 +863,14 @@ func (p *Proxy) handleCachedImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode == http.StatusOK && len(body) > 0 {
-		p.imageCache.Set(key, body, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"))
+		p.imageCache.SetWithCORS(
+			key,
+			body,
+			resp.Header.Get("Content-Type"),
+			resp.Header.Get("ETag"),
+			resp.Header.Get("Access-Control-Allow-Origin"),
+			resp.Header.Get("Vary"),
+		)
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("X-Neo-Warp-Edge-Cache", "MISS")
@@ -666,13 +888,19 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 		key += "|ass=1"
 	}
 
-	if body, ct, etag, ok := p.subtitleCache.Get(key); ok {
+	if body, ct, etag, allowOrigin, vary, ok := p.subtitleCache.GetWithCORS(key); ok && isEdgeCORSCompatible(r.Header.Get("Origin"), allowOrigin) {
 		p.metrics.subtitleCacheHits.Add(1)
 		if ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
 		if etag != "" {
 			w.Header().Set("ETag", etag)
+		}
+		if allowOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		}
+		if vary != "" {
+			w.Header().Set("Vary", vary)
 		}
 		w.Header().Set("X-Neo-Warp-Edge-Cache", "HIT")
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
@@ -723,7 +951,14 @@ func (p *Proxy) handleCachedSubtitle(w http.ResponseWriter, r *http.Request, for
 	}
 
 	if resp.StatusCode == http.StatusOK && len(outBody) > 0 {
-		p.subtitleCache.Set(key, outBody, ct, outETag)
+		p.subtitleCache.SetWithCORS(
+			key,
+			outBody,
+			ct,
+			outETag,
+			resp.Header.Get("Access-Control-Allow-Origin"),
+			resp.Header.Get("Vary"),
+		)
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")

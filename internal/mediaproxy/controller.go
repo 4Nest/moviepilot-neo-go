@@ -23,6 +23,7 @@ type ControllerDeps struct {
 	MediaReader   domain.MediaServerReader
 	CacheRegistry *cache.Registry
 	Logger        *slog.Logger
+	PlayHealHook  func(ctx context.Context, rec *domain.StrmRecord) (*domain.StrmRecord, error)
 }
 
 // Controller 管理独立监听端口的 Neo-Warp Emby/Jellyfin 302 反代生命周期，
@@ -71,6 +72,20 @@ func (c *Controller) Metrics() MetricsSnapshot {
 	return p.Metrics()
 }
 
+// InvalidateStrmCache 转发 STRM 缓存失效事件至当前运行中的 Neo-Warp 反代实例，
+// 清理对应 MediaSource 映射与直链缓存（供 L4 监听 EventStrmUpdated / EventStrmDeleted 调用）。
+func (c *Controller) InvalidateStrmCache(strmPath, cloudPath, pickCode string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	p := c.proxy
+	c.mu.Unlock()
+	if p != nil {
+		p.InvalidateStrmCache(strmPath, cloudPath, pickCode)
+	}
+}
+
 // Start 启动或原子热重载 Neo-Warp 反代：
 // 1. 先完整校验全部配置参数并构造新 Proxy（失败则旧实例毫发无损）；
 // 2. 若未运行或新监听地址与当前运行地址不同，先 net.Listen 绑定新端口，成功后才切换并关闭旧 listener；
@@ -99,6 +114,9 @@ func (c *Controller) Start(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = c.deps.Logger
+	}
+	if cfg.PlayHealHook == nil {
+		cfg.PlayHealHook = c.deps.PlayHealHook
 	}
 	cfg.Enabled = true
 

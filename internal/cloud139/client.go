@@ -219,6 +219,22 @@ func (c *Client) invalidatePathPrefix(cloudPath string) {
 	}
 }
 
+func (c *Client) invalidateMissingSubtree(cloudPath string) {
+	norm := normalizeCloudPath(cloudPath)
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	for k := range c.dirCache {
+		if k == norm || strings.HasPrefix(k, norm+"/") {
+			delete(c.dirCache, k)
+		}
+	}
+	for k := range c.pathIndex {
+		if k == norm || strings.HasPrefix(k, norm+"/") {
+			delete(c.pathIndex, k)
+		}
+	}
+}
+
 func (c *Client) waitThrottle(ctx context.Context) error {
 	if c.minRequestInterval <= 0 {
 		return nil
@@ -874,8 +890,26 @@ func (c *Client) cacheDirListing(dirPath string, items []FileItem) {
 		items:     copied,
 		expiresAt: time.Now().Add(45 * time.Second),
 	}
+	prefix := norm + "/"
+	if norm == "/" {
+		prefix = "/"
+	}
+	livePaths := make(map[string]struct{}, len(copied))
 	for _, it := range copied {
-		c.pathIndex[normalizeCloudPath(it.Path)] = it
+		p := normalizeCloudPath(it.Path)
+		livePaths[p] = struct{}{}
+		c.pathIndex[p] = it
+	}
+	// 同步清理该父目录下已不在最新远端列表中的直属旧 pathIndex 条目，防止删除后残留陈旧索引
+	for k := range c.pathIndex {
+		if k != norm && strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if !strings.Contains(rest, "/") {
+				if _, ok := livePaths[k]; !ok {
+					delete(c.pathIndex, k)
+				}
+			}
+		}
 	}
 	c.cacheMu.Unlock()
 }
@@ -966,7 +1000,8 @@ func (c *Client) ProbeIsDirByID(ctx context.Context, fileID string) (isDir bool,
 	return false, false
 }
 
-// GetItemStrict 按绝对云盘路径逐段精确定位文件或目录，不存在时返回 ErrNotFound。
+// GetItemStrict 按绝对云盘路径逐段实时回源精确定位文件或目录，不存在时返回 ErrNotFound。
+// 严格旁路 45s dirCache 避免 sync_delete / 存在性校验命中陈旧目录缓存，同时将实查结果刷新回 dirCache。
 func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem, error) {
 	cred, err := c.ensureReady(ctx)
 	if err != nil {
@@ -996,16 +1031,12 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 			nextPath = curPath + "/" + seg
 		}
 
-		// 优先尝试当前目录的短时缓存
-		items, hit := c.cachedDirItems(curPath)
-		if !hit {
-			var lerr error
-			items, lerr = c.listDirWithCred(ctx, cred, curID, curPath, 0)
-			if lerr != nil {
-				return nil, lerr
-			}
-			c.cacheDirListing(curPath, items)
+		// 强制旁路 45s 内存目录缓存，实时回源 /file/list 校验并顺手刷新 dirCache
+		items, lerr := c.listDirWithCred(ctx, cred, curID, curPath, 0)
+		if lerr != nil {
+			return nil, lerr
 		}
+		c.cacheDirListing(curPath, items)
 
 		var matched *FileItem
 		for i := range items {
@@ -1015,22 +1046,8 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 				break
 			}
 		}
-		if matched == nil && hit {
-			// 缓存未命中时回源刷新一次确认真实不存在
-			fresh, lerr := c.listDirWithCred(ctx, cred, curID, curPath, 0)
-			if lerr != nil {
-				return nil, lerr
-			}
-			c.cacheDirListing(curPath, fresh)
-			for i := range fresh {
-				if fresh[i].Name == seg {
-					cp := fresh[i]
-					matched = &cp
-					break
-				}
-			}
-		}
 		if matched == nil {
+			c.invalidateMissingSubtree(nextPath)
 			return nil, ErrNotFound
 		}
 		if idx < len(segs)-1 && !matched.IsDir {

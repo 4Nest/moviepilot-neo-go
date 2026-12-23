@@ -77,18 +77,20 @@ func normalizeAuditCloudPath(raw string) string {
 	return clean
 }
 
-// newCloudExistenceChecker 构造真实多云端存在性校验与 pick_code 自愈回调（支持 115 与移动云盘 u139）：
+// newCloudExistenceCheckerEx 构造支持同路径覆写更换 RemoteFileID 的增强云端存在性校验与自愈回调（支持 115 与移动云盘 u139）：
 // - cacheFirst=true（审计巡检场景）：优先查本地 cloud_file_cache 零 API 消耗，缓存缺失或发现同 ID 路径漂移时再低优核验对应云盘；
 // - cacheFirst=false（播放自愈场景）：直接请求对应云盘获取最新状态；
-// - Issue #182/#184 防线 3：不再仅凭 remote_file_id 存在即判 exists=true，必须校验云端当前真实路径与 rec.CloudPath 规范化一致。
-func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceChecker {
-	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
+// - 若旧 RemoteFileID 已迁往他处且原路径无文件 -> 返回 Exists=false, Reason="stale_moved"；
+// - 若云端原路径存在合法非目录文件（含同路径覆盖上传导致 FileID / PickCode 变更）-> 返回 Exists=true 及最新 NewRemoteFileID / NewPickCode，
+//   触发 PlayHealth / Auditor 原地原子自愈重建 .strm，严禁把同路径覆写误删为死链。
+func newCloudExistenceCheckerEx(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceCheckerEx {
+	return func(ctx context.Context, rec *domain.StrmRecord) (strm.CloudExistenceResult, error) {
 		if rec == nil {
-			return false, "", nil
+			return strm.CloudExistenceResult{Exists: false}, nil
 		}
 		// 分享直挂条目无自有网盘目录节点，保持存在避免误删
 		if rec.ShareCode != "" {
-			return true, rec.PickCode, nil
+			return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
 		}
 		slug := normalizeCloudStorageSlug(rec.StorageSlug)
 		if slug == "" {
@@ -102,17 +104,19 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 				if cached, err := database.GetCloudFileCacheByID(ctx, slug, rec.RemoteFileID); err == nil && cached != nil {
 					cachedPath := normalizeAuditCloudPath(cached.CloudPath)
 					if wantPath == "" || cachedPath == "" || cachedPath == wantPath {
-						return true, cached.PickCode, nil
+						return strm.CloudExistenceResult{Exists: true, NewPickCode: cached.PickCode}, nil
 					}
 					// 同 remote_file_id 在缓存中已迁至新路径，标记漂移，绝不当作健康放过
 					driftedInCache = true
 				}
 			}
 			if rec.CloudPath != "" {
-				if cached, err := database.GetCloudFileCacheByPath(ctx, slug, rec.CloudPath); err == nil && cached != nil {
-					if rec.RemoteFileID == "" || cached.RemoteFileID == "" || cached.RemoteFileID == rec.RemoteFileID {
-						return true, cached.PickCode, nil
-					}
+				if cached, err := database.GetCloudFileCacheByPath(ctx, slug, rec.CloudPath); err == nil && cached != nil && !cached.IsDir {
+					return strm.CloudExistenceResult{
+						Exists:          true,
+						NewRemoteFileID: strings.TrimSpace(cached.RemoteFileID),
+						NewPickCode:     cached.PickCode,
+					}, nil
 				}
 			}
 		}
@@ -121,48 +125,64 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 		if slug == "u139" {
 			if cloud139Client == nil || !cloud139Client.HasAuth() {
 				if driftedInCache {
-					return false, "", nil
+					return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 				}
-				return true, rec.PickCode, nil
+				return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
 			}
 			if rec.CloudPath != "" {
 				item, err := cloud139Client.GetItemStrict(ctx, rec.CloudPath)
 				if err != nil {
 					if err == cloud139.ErrNotFound {
-						return false, "", nil
+						reason := ""
+						if driftedInCache {
+							reason = "stale_moved"
+						}
+						return strm.CloudExistenceResult{Exists: false, Reason: reason}, nil
 					}
-					return true, rec.PickCode, err
+					return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, err
 				}
-				if item == nil {
-					return false, "", nil
+				if item == nil || item.IsDir {
+					return strm.CloudExistenceResult{Exists: false}, nil
 				}
-				if rec.RemoteFileID != "" && item.FileID != "" && item.FileID != rec.RemoteFileID {
-					return false, "", nil
+				newFID := strings.TrimSpace(item.FileID)
+				if database != nil && newFID != "" {
+					_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  "u139",
+						RemoteFileID: newFID,
+						ParentCID:    strings.TrimSpace(item.ParentID),
+						CloudPath:    rec.CloudPath,
+						IsDir:        false,
+						FileSize:     item.Size,
+						SHA1:         item.SHA256,
+					})
 				}
-				return true, "", nil
+				return strm.CloudExistenceResult{
+					Exists:          true,
+					NewRemoteFileID: newFID,
+				}, nil
 			}
-			return true, "", nil
+			return strm.CloudExistenceResult{Exists: true}, nil
 		}
 
 		if cloudClient == nil || (!cloudClient.HasOpenAPIChannel() && !cloudClient.HasCookieChannel()) {
 			if driftedInCache {
-				return false, "", nil
+				return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 			}
-			return true, rec.PickCode, nil
+			return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
 		}
 		if cloudClient.GuardState(ctx, slug).Tripped {
 			if driftedInCache {
-				return false, "", nil
+				return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 			}
-			return true, rec.PickCode, nil
+			return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
 		}
 		if rec.RemoteFileID != "" {
 			if item, err := cloudClient.GetInfoByID(ctx, domain.QoSP2Backfill, rec.RemoteFileID); err == nil && item != nil {
 				realPath := normalizeAuditCloudPath(item.FullCloudPath())
 				if wantPath == "" || realPath == "" || realPath == wantPath {
-					return true, item.PickCode, nil
+					return strm.CloudExistenceResult{Exists: true, NewPickCode: item.PickCode}, nil
 				}
-				// 云端实时元数据证实该 remote_file_id 已迁至新路径，继续按旧路径核验确认旧路径是否已失效
+				// 云端实时元数据证实该 remote_file_id 已迁至新路径，继续按旧路径核验确认旧路径是否已失效或已有覆写新文件
 				driftedInCache = true
 			}
 		}
@@ -170,30 +190,60 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, clo
 			item, err := cloudClient.GetItemStrict(ctx, rec.CloudPath)
 			if err != nil {
 				if err == cloud115.ErrNotFound {
-					return false, "", nil
+					reason := ""
+					if driftedInCache {
+						reason = "stale_moved"
+					}
+					return strm.CloudExistenceResult{Exists: false, Reason: reason}, nil
 				}
-				return true, rec.PickCode, err
+				return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, err
 			}
-			if item != nil {
-				if rec.RemoteFileID != "" && item.FileID != "" && item.FileID != rec.RemoteFileID {
-					return false, "", nil
+			if item != nil && !item.IsDir {
+				newFID := strings.TrimSpace(item.FileID)
+				if database != nil && newFID != "" {
+					_ = database.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+						StorageSlug:  slug,
+						RemoteFileID: newFID,
+						ParentCID:    strings.TrimSpace(item.ParentCID),
+						PickCode:     strings.TrimSpace(item.PickCode),
+						CloudPath:    rec.CloudPath,
+						IsDir:        false,
+						FileSize:     item.Size,
+						SHA1:         item.SHA1,
+					})
 				}
-				return true, item.PickCode, nil
+				return strm.CloudExistenceResult{
+					Exists:          true,
+					NewRemoteFileID: newFID,
+					NewPickCode:     item.PickCode,
+				}, nil
 			}
-			return false, "", nil
+			reason := ""
+			if driftedInCache {
+				reason = "stale_moved"
+			}
+			return strm.CloudExistenceResult{Exists: false, Reason: reason}, nil
 		}
 		if driftedInCache {
-			return false, "", nil
+			return strm.CloudExistenceResult{Exists: false, Reason: "stale_moved"}, nil
 		}
-		return true, rec.PickCode, nil
+		return strm.CloudExistenceResult{Exists: true, NewPickCode: rec.PickCode}, nil
+	}
+}
+
+func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client, cacheFirst bool) strm.CloudExistenceChecker {
+	ex := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, cacheFirst)
+	return func(ctx context.Context, rec *domain.StrmRecord) (bool, string, error) {
+		res, err := ex(ctx, rec)
+		return res.Exists, res.NewPickCode, err
 	}
 }
 
 // newBatchCloudExistenceChecker 为全盘 STRM 审计构建按批次查询 cloud_file_cache 的云端存在性校验器：
 // 仅按当前批次（<=500 条）涉及的存储与 remote_file_id / cloud_path 分批查库，巡检完该批即释放，避免全量加载十万级大 map；
-// 同时校验 cloud_path 规范化一致性，精准识别共享 remote_file_id 的过期旧路径死链（stale_moved）。
+// 同时校验 cloud_path 规范化一致性，精准识别共享 remote_file_id 的过期旧路径死链（stale_moved）以及同路径覆写更换 FileID 的原地自愈。
 func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cloud139Client *cloud139.Client) strm.CloudBatchExistenceChecker {
-	fallback := newCloudExistenceChecker(database, cloudClient, cloud139Client, true)
+	fallbackEx := newCloudExistenceCheckerEx(database, cloudClient, cloud139Client, true)
 	return func(ctx context.Context, entries []domain.StrmAuditEntry) ([]strm.CloudBatchCheckResult, error) {
 		results := make([]strm.CloudBatchCheckResult, len(entries))
 		if len(entries) == 0 {
@@ -201,7 +251,7 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 		}
 		if database == nil {
 			for i, entry := range entries {
-				exists, pc, err := fallback(ctx, &domain.StrmRecord{
+				res, err := fallbackEx(ctx, &domain.StrmRecord{
 					StrmPath:     entry.StrmPath,
 					StorageSlug:  entry.StorageSlug,
 					RemoteFileID: entry.RemoteFileID,
@@ -209,7 +259,13 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 					ShareCode:    entry.ShareCode,
 					CloudPath:    entry.CloudPath,
 				})
-				results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Err: err}
+				results[i] = strm.CloudBatchCheckResult{
+					Exists:          res.Exists,
+					NewRemoteFileID: res.NewRemoteFileID,
+					NewPickCode:     res.NewPickCode,
+					Reason:          res.Reason,
+					Err:             err,
+				}
 			}
 			return results, nil
 		}
@@ -276,16 +332,18 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 					driftedByID = true
 				}
 			}
-			if !driftedByID && entry.CloudPath != "" {
+			if entry.CloudPath != "" {
 				if node, ok := lk.byPath[entry.CloudPath]; ok {
-					if entry.RemoteFileID == "" || node.RemoteFileID == "" || node.RemoteFileID == entry.RemoteFileID {
-						results[i] = strm.CloudBatchCheckResult{Exists: true, NewPickCode: node.PickCode}
-						continue
+					results[i] = strm.CloudBatchCheckResult{
+						Exists:          true,
+						NewRemoteFileID: strings.TrimSpace(node.RemoteFileID),
+						NewPickCode:     node.PickCode,
 					}
+					continue
 				}
 			}
 			// 批次缓存未命中或检测到路径漂移时回退云端实时校验（仅占极少比例死链/漂移条目）
-			exists, pc, err := fallback(ctx, &domain.StrmRecord{
+			res, err := fallbackEx(ctx, &domain.StrmRecord{
 				StrmPath:     entry.StrmPath,
 				StorageSlug:  slug,
 				RemoteFileID: entry.RemoteFileID,
@@ -293,11 +351,17 @@ func newBatchCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client
 				ShareCode:    entry.ShareCode,
 				CloudPath:    entry.CloudPath,
 			})
-			reason := ""
-			if err == nil && !exists && driftedByID {
+			reason := res.Reason
+			if err == nil && !res.Exists && reason == "" && driftedByID {
 				reason = "stale_moved"
 			}
-			results[i] = strm.CloudBatchCheckResult{Exists: exists, NewPickCode: pc, Reason: reason, Err: err}
+			results[i] = strm.CloudBatchCheckResult{
+				Exists:          res.Exists,
+				NewRemoteFileID: res.NewRemoteFileID,
+				NewPickCode:     res.NewPickCode,
+				Reason:          reason,
+				Err:             err,
+			}
 		}
 		return results, nil
 	}
@@ -495,7 +559,19 @@ func applyStrmRuntimeConfig(
 			if cleanCloudDir == "/" {
 				cid = "0"
 			} else if database != nil {
-				if rec, gerr := database.GetCloudFileCacheByPath(ctx, "u115", cleanCloudDir); gerr == nil && rec != nil && rec.IsDir {
+				// R4-04 Part A：cloud_file_cache 目录行以尾斜杠落盘（"/Media/"），兼容无尾斜杠与带尾斜杠双口径查询
+				var rec *db.CloudFileCacheRecord
+				var gerr error
+				for _, cand := range []string{cleanCloudDir, cleanCloudDir + "/"} {
+					if r, err := database.GetCloudFileCacheByPath(ctx, "u115", cand); err == nil && r != nil && r.IsDir {
+						rec = r
+						gerr = nil
+						break
+					} else if err != nil {
+						gerr = err
+					}
+				}
+				if gerr == nil && rec != nil && rec.IsDir {
 					if fid := strings.TrimSpace(rec.RemoteFileID); fid != "" && fid != "0" {
 						cid = fid
 					}
@@ -867,7 +943,86 @@ func handleCloudDirLifeEvent(
 		}
 	}
 
+	listCachedSubtreeFiles := func(dirCID, dirPath string) []db.CloudFileCacheRecord {
+		startCID := strings.TrimSpace(dirCID)
+		if startCID == "" && dirPath != "" {
+			for _, cand := range []string{dirPath, dirPath + "/"} {
+				if r, err := database.GetCloudFileCacheByPath(ctx, slug, cand); err == nil && r != nil && r.IsDir {
+					startCID = strings.TrimSpace(r.RemoteFileID)
+					break
+				}
+			}
+		}
+		if startCID == "" {
+			return nil
+		}
+		queue := []string{startCID}
+		visited := map[string]bool{startCID: true}
+		var files []db.CloudFileCacheRecord
+		const maxScanNodes = 4000
+		for len(queue) > 0 && len(files) < maxScanNodes {
+			cur := queue[0]
+			queue = queue[1:]
+			children, err := database.ListCloudFileCacheChildren(ctx, slug, cur)
+			if err != nil {
+				continue
+			}
+			for _, ch := range children {
+				if ch.IsDir {
+					if cid := strings.TrimSpace(ch.RemoteFileID); cid != "" && !visited[cid] {
+						visited[cid] = true
+						queue = append(queue, cid)
+					}
+					continue
+				}
+				files = append(files, ch)
+			}
+		}
+		return files
+	}
+
 	switch ce.Kind {
+	case cloud115.TreeChangeAdd:
+		// STRM-04：目录级新增事件（如分享转存/复制文件夹）若缓存子树已存在视频节点但未逐一触发文件事件，补建缺失 STRM
+		newDir := cleanLifeEventCloudDirPath(ce.CloudPath)
+		if newDir == "" || isInsideBDMV(newDir) || strm.IsStagingCloudPath(newDir, rtCfg.StagingPrefixes) {
+			return
+		}
+		if subNodes := listCachedSubtreeFiles(ce.RemoteFileID, newDir); len(subNodes) > 0 {
+			created := 0
+			for _, node := range subNodes {
+				if node.IsDir {
+					continue
+				}
+				cp := cleanLifeEventCloudDirPath(node.CloudPath)
+				if cp == "" || isInsideBDMV(cp) || !strm.IsSupportedStrmVideoExt(path.Base(cp)) || strm.IsStagingCloudPath(cp, rtCfg.StagingPrefixes) {
+					continue
+				}
+				if targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(cp, slugMappings, proj); ok && mapping != nil && mapping.AutoSync {
+					if existing, _ := database.GetStrmByPath(ctx, targetStrm); existing != nil && existing.PickCode == node.PickCode && existing.RemoteFileID == node.RemoteFileID {
+						continue
+					}
+					if _, werr := strmWriter.WriteAtomic(ctx, strm.WriteInput{
+						MediaRelPath:   mediaRel,
+						TargetStrmPath: targetStrm,
+						StorageSlug:    firstNonEmptyStrLocal(mapping.StorageSlug, slug),
+						RemoteFileID:   node.RemoteFileID,
+						PickCode:       node.PickCode,
+						CloudPath:      cp,
+						FileSize:       node.FileSize,
+						SHA1:           node.SHA1,
+						Source:         "life_event",
+						CloudUploaded:  true,
+					}); werr == nil {
+						created++
+					}
+				}
+			}
+			if logger != nil && created > 0 {
+				logger.InfoContext(ctx, "LifeEvent 目录新增已联动补建 STRM", "cloud_dir", newDir, "created", created)
+			}
+		}
+
 	case cloud115.TreeChangeDelete:
 		delDir := cleanLifeEventCloudDirPath(firstNonEmptyStrLocal(ce.OldCloudPath, ce.CloudPath))
 		if delDir == "" {
@@ -944,6 +1099,44 @@ func handleCloudDirLifeEvent(
 			return
 		}
 		if len(records) == 0 {
+			// STRM-04：目录从非监控区域（如 /云下载）移入监控目录时，旧路径无 strm_record，检查新目录缓存子树补建缺失 STRM
+			if newDir != "" && !isInsideBDMV(newDir) && !strm.IsStagingCloudPath(newDir, rtCfg.StagingPrefixes) {
+				if subNodes := listCachedSubtreeFiles(ce.RemoteFileID, newDir); len(subNodes) > 0 {
+					created := 0
+					for _, node := range subNodes {
+						if node.IsDir {
+							continue
+						}
+						cp := cleanLifeEventCloudDirPath(node.CloudPath)
+						if cp == "" || isInsideBDMV(cp) || !strm.IsSupportedStrmVideoExt(path.Base(cp)) || strm.IsStagingCloudPath(cp, rtCfg.StagingPrefixes) {
+							continue
+						}
+						if targetStrm, mediaRel, mapping, ok := strm.MatchMappingForCloudPath(cp, slugMappings, proj); ok && mapping != nil && mapping.AutoSync {
+							if existing, _ := database.GetStrmByPath(ctx, targetStrm); existing != nil && existing.PickCode == node.PickCode && existing.RemoteFileID == node.RemoteFileID {
+								continue
+							}
+							if _, werr := strmWriter.WriteAtomic(ctx, strm.WriteInput{
+								MediaRelPath:   mediaRel,
+								TargetStrmPath: targetStrm,
+								StorageSlug:    firstNonEmptyStrLocal(mapping.StorageSlug, slug),
+								RemoteFileID:   node.RemoteFileID,
+								PickCode:       node.PickCode,
+								CloudPath:      cp,
+								FileSize:       node.FileSize,
+								SHA1:           node.SHA1,
+								Source:         "life_event",
+								CloudUploaded:  true,
+							}); werr == nil {
+								created++
+							}
+						}
+					}
+					if logger != nil && created > 0 {
+						logger.InfoContext(ctx, "LifeEvent 目录迁入监控范围已补建 STRM",
+							"old_dir", oldDir, "new_dir", newDir, "created", created)
+					}
+				}
+			}
 			return
 		}
 

@@ -61,7 +61,8 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	reqQuery := r.URL.Query()
 	outBody := bodyBytes
 	browserProfile := !isGet && isWebBrowserPlayback(r, bodyBytes)
-	if p.cfg.BlockFFprobeOnHit && p.shouldBlockFFprobeOnRequest(r.Context(), itemID, reqQuery) {
+	ffprobeBlocked := false
+	if p.cfg.BlockFFprobeOnHit && p.shouldBlockFFprobeOnRequest(r.Context(), itemID, reqQuery, bodyBytes) {
 		forceDirectOnly := p.cfg.DisableTranscodeForStrm && !browserProfile
 		reqQuery.Set("AutoOpenLiveStream", "false")
 		if forceDirectOnly {
@@ -73,14 +74,31 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 			outBody = patchPlaybackRequestJSON(bodyBytes, forceDirectOnly)
 		}
 		p.metrics.ffprobeBlocked.Add(1)
+		ffprobeBlocked = true
 	}
+
+	// WARP-08：按场景控制上游 PlaybackInfo 超时（阻断 ffprobe 为 30s，放行现场探测为 90s），
+	// 并使用不设 30s 硬 Timeout 的 playbackHTTPClient，防止慢 ffprobe 回源被强切 502。
+	pbTimeout := p.playbackProbeTimeout
+	if ffprobeBlocked {
+		pbTimeout = p.playbackBlockedTimeout
+	}
+	if pbTimeout <= 0 {
+		if ffprobeBlocked {
+			pbTimeout = defaultPlaybackBlockedTimeout
+		} else {
+			pbTimeout = defaultPlaybackProbeTimeout
+		}
+	}
+	pbCtx, pbCancel := context.WithTimeout(r.Context(), pbTimeout)
+	defer pbCancel()
 
 	upURL := p.buildUpstreamURL(r.URL.Path, reqQuery.Encode())
 	var upBody io.Reader
 	if !isGet {
 		upBody = bytes.NewReader(outBody)
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upURL, upBody)
+	upReq, err := http.NewRequestWithContext(pbCtx, r.Method, upURL, upBody)
 	if err != nil {
 		http.Error(w, "upstream request build error", http.StatusBadGateway)
 		return
@@ -91,7 +109,11 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	upReq.Header.Del("If-Modified-Since")
 
 	startAt := time.Now()
-	resp, err := p.httpClient.Do(upReq)
+	pbClient := p.playbackHTTPClient
+	if pbClient == nil {
+		pbClient = p.httpClient
+	}
+	resp, err := pbClient.Do(upReq)
 	if err != nil {
 		if p.cfg.Logger != nil {
 			p.cfg.Logger.WarnContext(r.Context(), "Neo-Warp 请求上游 PlaybackInfo 失败",
@@ -130,15 +152,68 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	_, _ = w.Write(rewritten)
 }
 
-func (p *Proxy) shouldBlockFFprobeOnRequest(ctx context.Context, itemID string, q url.Values) bool {
-	if strings.EqualFold(queryGetFold(q, "IsPlayback"), "false") {
+// extractPlaybackBodyParams 从 POST PlaybackInfo JSON 请求体中大小写不敏感提取
+// MediaSourceId / IsPlayback / LiveStreamId，作为 URL Query 缺失时的回退值。
+func extractPlaybackBodyParams(body []byte) (mediaSourceID string, isPlayback *bool, liveStreamID string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", nil, ""
+	}
+	var payload map[string]any
+	if json.Unmarshal(trimmed, &payload) != nil || len(payload) == 0 {
+		return "", nil, ""
+	}
+	for k, v := range payload {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "mediasourceid":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				mediaSourceID = strings.TrimSpace(s)
+			}
+		case "livestreamid":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				liveStreamID = strings.TrimSpace(s)
+			}
+		case "isplayback":
+			switch b := v.(type) {
+			case bool:
+				val := b
+				isPlayback = &val
+			case string:
+				if strings.EqualFold(strings.TrimSpace(b), "false") {
+					val := false
+					isPlayback = &val
+				} else if strings.EqualFold(strings.TrimSpace(b), "true") {
+					val := true
+					isPlayback = &val
+				}
+			}
+		}
+	}
+	return mediaSourceID, isPlayback, liveStreamID
+}
+
+func (p *Proxy) shouldBlockFFprobeOnRequest(ctx context.Context, itemID string, q url.Values, body []byte) bool {
+	bodyMSID, bodyIsPlayback, bodyLiveStreamID := extractPlaybackBodyParams(body)
+
+	// WARP-04：URL Query 优先，缺失时回退 POST JSON 请求体中的 IsPlayback / LiveStreamId / MediaSourceId
+	qIsPlayback := strings.TrimSpace(queryGetFold(q, "IsPlayback"))
+	if strings.EqualFold(qIsPlayback, "false") || (qIsPlayback == "" && bodyIsPlayback != nil && !*bodyIsPlayback) {
 		return false
 	}
-	if queryGetFold(q, "LiveStreamId") != "" {
+	liveStreamID := strings.TrimSpace(queryGetFold(q, "LiveStreamId"))
+	if liveStreamID == "" {
+		liveStreamID = bodyLiveStreamID
+	}
+	if liveStreamID != "" {
 		return false
 	}
-	// 1. 先查进程内映射（详情页访问过或历史播放过直接 O(1) 命中）
-	msID := NormalizeMediaSourceID(queryGetFold(q, "MediaSourceId"))
+
+	// 1. 先查进程内映射（详情页访问过或历史播放过直接 O(1) 命中；多版本按 MediaSourceId 精准隔离）
+	rawMSID := strings.TrimSpace(queryGetFold(q, "MediaSourceId"))
+	if rawMSID == "" {
+		rawMSID = bodyMSID
+	}
+	msID := NormalizeMediaSourceID(rawMSID)
 	if m, ok := p.lookupSourceMapping(itemID, msID); ok {
 		if m.IsLiveTV {
 			return false
@@ -146,16 +221,43 @@ func (p *Proxy) shouldBlockFFprobeOnRequest(ctx context.Context, itemID string, 
 		if p.hasReadyMediaInfo(ctx, m.StorageSlug, m.PickCode, m.ShareCode, m.RemoteFileID, m.MediaRelPath) {
 			return true
 		}
+		// 显式指定了 MediaSourceId 且已精确命中该版本映射但尚未探测完成，直接放行现场探测，严禁串查主版本误阻断
+		if msID != "" {
+			return false
+		}
 	}
 	// 2. 尝试通过 MediaServerReader 获取条目路径并检查 strm_mediainfo_cache
 	if p.cfg.MediaReader != nil && p.cfg.StrmStore != nil {
-		meta, err := p.cfg.MediaReader.GetItemMeta(ctx, p.cfg.ServerName, itemID)
-		if err == nil && meta != nil && !meta.IsLiveTV && isStrmPath(meta.Path) {
+		candidates := make([]string, 0, 2)
+		if msID != "" && msID != itemID {
+			candidates = append(candidates, msID)
+		}
+		candidates = append(candidates, itemID)
+		for _, cid := range candidates {
+			meta, err := p.cfg.MediaReader.GetItemMeta(ctx, p.cfg.ServerName, cid)
+			if err != nil || meta == nil {
+				continue
+			}
+			if meta.IsLiveTV {
+				return false
+			}
+			metaMSID := NormalizeMediaSourceID(meta.MediaSourceID)
+			// 多版本场景下，若明确指定了 MediaSourceId 且上游返回的条目属于其他版本，严禁串版本误阻断
+			if msID != "" && metaMSID != "" && metaMSID != msID {
+				continue
+			}
+			if !isStrmPath(meta.Path) {
+				continue
+			}
 			rec, mi := p.resolveStrmAndMediaInfo(ctx, meta.Path)
 			if rec != nil && !domain.IsShellMediaInfo(mi) {
+				saveMSID := metaMSID
+				if saveMSID == "" {
+					saveMSID = msID
+				}
 				p.saveSourceMapping(itemSourceMapping{
 					ItemID:           itemID,
-					MediaSourceID:    NormalizeMediaSourceID(meta.MediaSourceID),
+					MediaSourceID:    saveMSID,
 					StorageSlug:      rec.StorageSlug,
 					PickCode:         rec.PickCode,
 					ShareCode:        rec.ShareCode,
@@ -289,12 +391,16 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			ms["RunTimeTicks"] = runtimeTicks
 		}
 
-		// 仅在强制禁转码（非浏览器或禁用转码场景）或上游支持直连时签发 neo_sig 302 直通；
-		// 若浏览器明确需要转封装/转码兼容（SupportsTranscoding=true 且 !SupportsDirectStream），保留 TranscodingUrl 兜底
-		needsBrowserTranscode := (browserProfile || !p.cfg.DisableTranscodeForStrm) &&
+		// 仅在浏览器明确需要转封装/转码兼容（SupportsTranscoding=true 且 !SupportsDirectStream）时保留 TranscodingUrl 兜底；
+		// WARP-03：非浏览器客户端命中 STRM 且上游返回非直连路径（如 master.m3u8）或 TranscodeReasons 时，
+		// 即使 DisableTranscodeForStrm==false，也属于阻断 ffprobe/未探测导致的假转码响应，必须签发 neo_sig 并重建标准直连流 URL。
+		existingDirectURL := strVal(ms["DirectStreamUrl"])
+		transcodingURL := strVal(ms["TranscodingUrl"])
+		fakeTranscodeForNonBrowser := !browserProfile && (isNonDirectOrTranscodeURL(existingDirectURL) || isNonDirectOrTranscodeURL(transcodingURL))
+		needsBrowserTranscode := (browserProfile || (!p.cfg.DisableTranscodeForStrm && !fakeTranscodeForNonBrowser)) &&
 			boolVal(ms["SupportsTranscoding"]) &&
 			!boolVal(ms["SupportsDirectStream"]) &&
-			strVal(ms["TranscodingUrl"]) != ""
+			transcodingURL != ""
 		if !needsBrowserTranscode {
 			ms["SupportsDirectPlay"] = true
 			ms["SupportsDirectStream"] = true
@@ -322,7 +428,7 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			}
 			neoSig, err := SignNeoSig(p.cfg.SigningSecret, sigPayload)
 			if err == nil {
-				directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, deviceID, strVal(ms["DirectStreamUrl"]))
+				directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, deviceID, existingDirectURL)
 				ms["DirectStreamUrl"] = directURL
 			}
 		}
@@ -374,6 +480,22 @@ func isDirectStreamRoutePath(rawPath string) bool {
 	return reVideoStreamPath.MatchString(p)
 }
 
+// isNonDirectOrTranscodeURL 判断上游返回的流 URL 是否为非直连路径（如 master.m3u8）或携带 TranscodeReasons。
+func isNonDirectOrTranscodeURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return false
+	}
+	if strings.TrimSpace(queryGetFold(u.Query(), "TranscodeReasons")) != "" {
+		return true
+	}
+	return u.Path != "" && !isDirectStreamRoutePath(u.Path)
+}
+
 func buildDirectStreamURL(prefix, itemID, mediaSourceID, container, neoSig, apiKey, deviceID, existingURL string) string {
 	var preservedPlaySessionID string
 	var preservedDeviceID string
@@ -382,15 +504,35 @@ func buildDirectStreamURL(prefix, itemID, mediaSourceID, container, neoSig, apiK
 			q := u.Query()
 			preservedPlaySessionID = strings.TrimSpace(queryGetFold(q, "PlaySessionId"))
 			preservedDeviceID = strings.TrimSpace(queryGetFold(q, "DeviceId"))
-			// 仅当上游路径本身已是 /Videos/{id}/stream* 或 /original* 等直连流且不含转码原因时才沿用；
-			// 若上游在 Emby 未探测流信息时下发了 /videos/{id}/master.m3u8?...&TranscodeReasons=...，必须重建标准直连流 URL。
-			if isDirectStreamRoutePath(u.Path) && strings.TrimSpace(queryGetFold(q, "TranscodeReasons")) == "" {
+			// WARP-03：仅当上游路径本身已是 /Videos/{id}/stream* 或 /original* 等直连流、
+			// 不含 TranscodeReasons、Static 不为 false、且不含 VideoCodec/AudioCodec 转码参数时才沿用；
+			// 否则重建标准直连流 URL。
+			canReuse := isDirectStreamRoutePath(u.Path) &&
+				strings.TrimSpace(queryGetFold(q, "TranscodeReasons")) == "" &&
+				!strings.EqualFold(strings.TrimSpace(queryGetFold(q, "Static")), "false") &&
+				strings.TrimSpace(queryGetFold(q, "VideoCodec")) == "" &&
+				strings.TrimSpace(queryGetFold(q, "AudioCodec")) == ""
+			if canReuse {
+				// 剥离上游 Scheme/Host/UserInfo，防止将内网地址（如 http://192.168.x.x:8096）透给外网客户端
+				u.Scheme = ""
+				u.Opaque = ""
+				u.User = nil
+				u.Host = ""
+				if !strings.HasPrefix(u.Path, "/") {
+					u.Path = "/" + u.Path
+				}
 				q.Set("neo_sig", neoSig)
-				if mediaSourceID != "" && q.Get("MediaSourceId") == "" {
+				// 大小写不敏感检查 MediaSourceId，避免与小写 mediaSourceId 重复拼接
+				if mediaSourceID != "" && strings.TrimSpace(queryGetFold(q, "MediaSourceId")) == "" {
 					q.Set("MediaSourceId", mediaSourceID)
 				}
 				if preservedDeviceID == "" && deviceID != "" {
 					q.Set("DeviceId", deviceID)
+				}
+				if apiKey != "" &&
+					strings.TrimSpace(queryGetFold(q, "api_key")) == "" &&
+					strings.TrimSpace(queryGetFold(q, "apikey")) == "" {
+					q.Set("api_key", apiKey)
 				}
 				u.RawQuery = q.Encode()
 				return u.String()
@@ -1265,11 +1407,10 @@ func extractEmbyAuthToken(r *http.Request) string {
 		}
 	}
 	q := r.URL.Query()
-	if v := strings.TrimSpace(q.Get("api_key")); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(q.Get("ApiKey")); v != "" {
-		return v
+	for _, k := range []string{"api_key", "apikey", "x-emby-token"} {
+		if v := strings.TrimSpace(queryGetFold(q, k)); v != "" {
+			return v
+		}
 	}
 	return ""
 }

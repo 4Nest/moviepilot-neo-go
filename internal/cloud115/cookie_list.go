@@ -103,8 +103,12 @@ func (c *Client) fetchCookieDirPage(ctx context.Context, priority domain.QoSPrio
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		c.qos.CoolChannel("cookie:"+ck.ID, c.cfg.GuardCooldown)
+		c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
 		return nil, ErrCloudGuardTripped
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+		return nil, ErrCookieAuthExpired
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("cloud115 cookie files HTTP %d", resp.StatusCode)
@@ -176,7 +180,7 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 		}
 		parsed, err := c.fetchCookieDirPage(ctx, priority, ck, endpoint, buildQuery(useNatsort))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+			return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
 		}
 		if !bool(parsed.State) {
 			code := parsed.errCode()
@@ -185,7 +189,7 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 				useNatsort = true
 				parsed, err = c.fetchCookieDirPage(ctx, priority, ck, natsortURL, buildQuery(true))
 				if err != nil {
-					return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+					return nil, fmt.Errorf("%w: %w", ErrStorageQuery, err)
 				}
 			}
 			if !bool(parsed.State) {
@@ -195,6 +199,10 @@ func (c *Client) listDirCookieUncached(ctx context.Context, priority domain.QoSP
 				if isCookieAuthExpiredCode(codeStr, finalMsg) {
 					c.RecordCookieAuthExpired(ctx, codeStr, finalMsg)
 					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCookieAuthExpired, finalCode, finalMsg)
+				}
+				if isCookieRateLimitCode(codeStr, finalMsg) {
+					c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+					return nil, fmt.Errorf("%w: %w (code=%d msg=%s)", ErrStorageQuery, ErrCloudGuardTripped, finalCode, finalMsg)
 				}
 				return nil, fmt.Errorf("%w: cloud115 cookie files 业务错误 code=%d msg=%s", ErrStorageQuery, finalCode, finalMsg)
 			}
@@ -397,4 +405,152 @@ func (c *Client) getItemStrictCookie(ctx context.Context, norm string) (*FileIte
 		curPath = matched.Path
 	}
 	return nil, nil
+}
+
+// createFolderViaCookie 通过 115 WebAPI Cookie 通道（/files/add）在父目录 CID 下创建单个子目录，
+// 支持纯 Cookie 模式或 OpenAPI 冷却期下的建目录与 MultiPlayback 分身复制。
+func (c *Client) createFolderViaCookie(ctx context.Context, parentCID, parentPath, name string) (*FileItem, error) {
+	ck, ok := c.pickCookieHealthy()
+	if !ok {
+		return nil, c.cookieChannelUnavailableErr()
+	}
+	if err := c.qos.Acquire(ctx, domain.QoSP1Transfer, BucketAPI); err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(c.cfg.WebAPIBaseURL), "/")
+	if base == "" {
+		base = DefaultWebAPIBaseURL
+	}
+	ua := strings.TrimSpace(ck.UserAgent)
+	if ua == "" {
+		ua = DefaultOpenAPIUA
+	}
+	newPath := normalizeCloudPath(path.Join(normalizeCloudPath(parentPath, true), name), true)
+
+	form := url.Values{}
+	form.Set("pid", parentCID)
+	form.Set("cname", name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/files/add", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Cookie", ck.Cookie)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+		return nil, ErrCloudGuardTripped
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.RecordCookieAuthExpired(ctx, "401", "HTTP 401")
+		return nil, ErrCookieAuthExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cloud115 cookie 创建目录 HTTP %d: %s", resp.StatusCode, newPath)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		State   flexBool        `json:"state"`
+		CID     flexString      `json:"cid"`
+		FileID  flexString      `json:"file_id"`
+		ErrNo   flexInt64       `json:"errNo"`
+		Errno   flexInt64       `json:"errno"`
+		Code    flexInt64       `json:"code"`
+		Error   string          `json:"error"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("cloud115 cookie 创建目录响应非 JSON: %w", err)
+	}
+	if !bool(parsed.State) {
+		code := int64(parsed.ErrNo)
+		if code == 0 {
+			code = int64(parsed.Errno)
+		}
+		if code == 0 {
+			code = int64(parsed.Code)
+		}
+		msg := firstNonEmptyTip(parsed.Error, parsed.Message, "115 Cookie 创建目录失败")
+		codeStr := ""
+		if code != 0 {
+			codeStr = strconv.FormatInt(code, 10)
+		}
+		if code == 20004 {
+			existing, gerr := c.getItemStrictCookie(ctx, newPath)
+			if gerr != nil {
+				return nil, gerr
+			}
+			if existing != nil && !existing.IsDir {
+				return nil, fmt.Errorf("cloud115 目标路径已存在同名文件: %s", newPath)
+			}
+			if existing != nil {
+				if existing.ParentCID == "" {
+					existing.ParentCID = parentCID
+				}
+				c.putCachedFolder(existing)
+				return existing, nil
+			}
+		}
+		if isCookieAuthExpiredCode(codeStr, msg) {
+			c.RecordCookieAuthExpired(ctx, codeStr, msg)
+			return nil, fmt.Errorf("%w (code=%d msg=%s)", ErrCookieAuthExpired, code, msg)
+		}
+		if isCookieRateLimitCode(codeStr, msg) {
+			c.qos.CoolChannel("cookie:"+ck.ID, c.maxGuardCooldown())
+			return nil, fmt.Errorf("%w (code=%d msg=%s)", ErrCloudGuardTripped, code, msg)
+		}
+		return nil, fmt.Errorf("cloud115 cookie 创建目录失败 (%d): %s %s", code, newPath, msg)
+	}
+
+	c.RecordCookieAuthSuccess()
+	cid := strings.TrimSpace(parsed.CID.String())
+	if cid == "" {
+		cid = strings.TrimSpace(parsed.FileID.String())
+	}
+	if cid == "" && len(parsed.Data) > 0 {
+		var data struct {
+			CID    flexString `json:"cid"`
+			FileID flexString `json:"file_id"`
+		}
+		if unmarshalObjectOrEmpty(parsed.Data, &data) == nil {
+			cid = strings.TrimSpace(data.CID.String())
+			if cid == "" {
+				cid = strings.TrimSpace(data.FileID.String())
+			}
+		}
+	}
+	if cid == "" || cid == "0" {
+		// 极少数 WebAPI 变体返回 state=true 但省略 cid，通过 /files/getid 查回权威 CID
+		if existing, gerr := c.getItemStrictCookie(ctx, newPath); gerr == nil && existing != nil && existing.IsDir && existing.FileID != "" {
+			if existing.ParentCID == "" {
+				existing.ParentCID = parentCID
+			}
+			c.putCachedFolder(existing)
+			return existing, nil
+		}
+		return nil, fmt.Errorf("cloud115 cookie 创建目录未返回有效 CID: %s", newPath)
+	}
+	item := &FileItem{
+		Storage:    c.cfg.StorageSlug,
+		FileID:     cid,
+		ParentCID:  parentCID,
+		Name:       name,
+		Path:       newPath,
+		IsDir:      true,
+		ModifyTime: time.Now().Unix(),
+	}
+	c.putCachedFolder(item)
+	return item, nil
 }

@@ -77,6 +77,7 @@ type Client struct {
 
 	credMu      sync.RWMutex
 	openAPI     OpenAPICredential
+	openAPIGen  uint64
 	cookies     []CookieCredential
 	cookieRR    atomic.Uint64
 	oauthState  string
@@ -273,19 +274,18 @@ func (c *Client) invalidateFolderCacheByIDs(clearIfMissing bool, fileIDs ...stri
 		return
 	}
 	var affectedPrefixes []string
-	matchedIDs := make(map[string]struct{}, len(idSet))
+	exactMatchedIDs := make(map[string]struct{}, len(idSet))
 	for k, v := range c.folderCache {
 		if _, hit := idSet[v.item.FileID]; hit {
 			affectedPrefixes = append(affectedPrefixes, k)
-			matchedIDs[v.item.FileID] = struct{}{}
+			exactMatchedIDs[v.item.FileID] = struct{}{}
 			continue
 		}
 		if _, pHit := idSet[v.item.ParentCID]; pHit {
 			affectedPrefixes = append(affectedPrefixes, k)
-			matchedIDs[v.item.ParentCID] = struct{}{}
 		}
 	}
-	if clearIfMissing && len(matchedIDs) < len(idSet) {
+	if clearIfMissing && len(exactMatchedIDs) < len(idSet) {
 		clear(c.folderCache)
 		return
 	}
@@ -487,6 +487,17 @@ func (c *Client) HasHealthyCookieChannel() bool {
 	return c.hasAnyHealthyCookie()
 }
 
+// cookieChannelUnavailableErr 返回仅允许 Cookie 通道但当前无健康 Cookie 时的明确错误，严禁穿透调用 OpenAPI。
+func (c *Client) cookieChannelUnavailableErr() error {
+	if c.IsCookieAuthExpired() {
+		return ErrCookieAuthExpired
+	}
+	if c.HasCookieChannel() {
+		return ErrCloudGuardTripped
+	}
+	return ErrChannelUnavailable
+}
+
 // UpdateCookies 热更新多端 Cookie 池（免重启切换），重置确定性认证失效状态并失效旧凭据依赖缓存。
 func (c *Client) UpdateCookies(cookies []CookieCredential) {
 	cp := make([]CookieCredential, len(cookies))
@@ -546,6 +557,7 @@ func (c *Client) UpdateOpenAPI(cred OpenAPICredential) {
 		cred.AppID = DefaultOpenAPIAppID
 	}
 	c.openAPI = cred
+	c.openAPIGen++
 	c.resetRefreshStateLocked(cred.RefreshToken)
 	c.credMu.Unlock()
 	c.invalidateCredentialDependentCaches()
@@ -587,6 +599,9 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 		}
 		openAPIMutated = !openAPICredentialEqual(c.openAPI, next)
 		c.openAPI = next
+		if openAPIMutated {
+			c.openAPIGen++
+		}
 		c.resetRefreshStateLocked(next.RefreshToken)
 	}
 	c.credMu.Unlock()
@@ -790,6 +805,7 @@ func (c *Client) PollOAuthStatus(ctx context.Context, state string) (*QRPollResu
 			c.openAPI.ExpiresIn = 7200
 		}
 		c.openAPI.RefreshTime = time.Now().Unix()
+		c.openAPIGen++
 		if c.oauthState == state {
 			c.oauthState = ""
 		}
@@ -1113,6 +1129,7 @@ func (c *Client) exchangePKCEToken(ctx context.Context, sess *PKCEAuthSession) e
 		c.openAPI.ExpiresIn = 7200
 	}
 	c.openAPI.RefreshTime = time.Now().Unix()
+	c.openAPIGen++
 	c.resetRefreshStateLocked(c.openAPI.RefreshToken)
 	delete(c.pkceQRs, sess.UID)
 	if c.pkceSession != nil && c.pkceSession.UID == sess.UID {
@@ -1128,16 +1145,44 @@ func (c *Client) exchangePKCEToken(ctx context.Context, sess *PKCEAuthSession) e
 	return nil
 }
 
+type openAPITokenSnapshot struct {
+	token string
+	gen   uint64
+}
+
+func isOpenAPITokenExpiring(cred OpenAPICredential, nowUnix int64) bool {
+	return cred.ExpiresIn > 0 && cred.RefreshTime+cred.ExpiresIn <= nowUnix+30
+}
+
 func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (string, error) {
+	tok, _, err := c.ensureOpenAPITokenWithFailed(ctx, forceRefresh, "", 0)
+	return tok, err
+}
+
+// ensureOpenAPITokenWithFailed 获取可用 OpenAPI access_token；当 forceRefresh=true 时校验引发失败的
+// failedAccessToken / failedGen，若并发协程或外部热重载已完成令牌轮换，直接复用最新令牌跳过级联重刷。
+func (c *Client) ensureOpenAPITokenWithFailed(ctx context.Context, forceRefresh bool, failedAccessToken string, failedGen uint64) (string, uint64, error) {
+	failedAT := strings.TrimSpace(failedAccessToken)
+
 	c.credMu.Lock()
 	cred := c.openAPI
+	curGen := c.openAPIGen
+	curAT := strings.TrimSpace(cred.AccessToken)
 	now := time.Now()
 	nowUnix := now.Unix()
-	needRefresh := forceRefresh || (cred.ExpiresIn > 0 && cred.RefreshTime+cred.ExpiresIn <= nowUnix+30)
-	if !needRefresh && cred.AccessToken != "" {
-		tok := cred.AccessToken
+	expiring := isOpenAPITokenExpiring(cred, nowUnix)
+
+	// 并发 forceRefresh 防级联重刷：若当前 access_token 已由并发协程刷新轮换（与失败令牌或版本号不同）且未临期，直接复用。
+	if forceRefresh && curAT != "" && !expiring &&
+		((failedAT != "" && curAT != failedAT) || (failedGen > 0 && curGen != failedGen)) {
 		c.credMu.Unlock()
-		return tok, nil
+		return curAT, curGen, nil
+	}
+
+	needRefresh := forceRefresh || expiring
+	if !needRefresh && curAT != "" {
+		c.credMu.Unlock()
+		return curAT, curGen, nil
 	}
 	refreshToken := strings.TrimSpace(cred.RefreshToken)
 	if refreshToken != "" && c.refreshDeadToken == refreshToken {
@@ -1146,54 +1191,67 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 		if msg == "" {
 			msg = "refresh_token 已失效，请停止重试并重新授权"
 		}
-		return "", errors.New(msg)
+		return "", 0, errors.New(msg)
 	}
 	if !c.refreshCooldownTo.IsZero() && now.Before(c.refreshCooldownTo) {
 		c.credMu.Unlock()
-		return "", fmt.Errorf("115 OpenAPI 刷新退避冷却中（剩余 %ds），暂不重复请求", int(time.Until(c.refreshCooldownTo).Seconds())+1)
+		return "", 0, fmt.Errorf("115 OpenAPI 刷新退避冷却中（剩余 %ds），暂不重复请求", int(time.Until(c.refreshCooldownTo).Seconds())+1)
 	}
 	c.credMu.Unlock()
 
 	if refreshToken == "" {
-		if cred.AccessToken != "" && !forceRefresh {
-			return cred.AccessToken, nil
+		if curAT != "" && !forceRefresh {
+			return curAT, curGen, nil
 		}
-		return "", ErrNotAuthenticated
+		return "", 0, ErrNotAuthenticated
 	}
 
 	// 使用 singleflight 折叠高并发刷新请求（上下文与首请求解耦，防首请求取消毒化并发等待者）
 	val, err := doSingleflightDetached(ctx, &c.refreshSF, "refresh:"+refreshToken, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		c.credMu.Lock()
 		curCred := c.openAPI
-		curNow := time.Now()
-		if !forceRefresh && curCred.AccessToken != "" && !(curCred.ExpiresIn > 0 && curCred.RefreshTime+curCred.ExpiresIn <= curNow.Unix()+30) {
-			tok := curCred.AccessToken
-			c.credMu.Unlock()
-			return tok, nil
-		}
+		latestGen := c.openAPIGen
+		latestAT := strings.TrimSpace(curCred.AccessToken)
 		curRT := strings.TrimSpace(curCred.RefreshToken)
+		curNow := time.Now()
+		curExpiring := isOpenAPITokenExpiring(curCred, curNow.Unix())
+
+		// 二次持锁校验：若在进入 singleflight 前后凭据已被并发协程刷新（refresh_token 或 access_token/gen 已轮换），直接复用新令牌，严禁重放旧 refresh_token。
+		if latestAT != "" && !curExpiring {
+			if !forceRefresh {
+				c.credMu.Unlock()
+				return openAPITokenSnapshot{token: latestAT, gen: latestGen}, nil
+			}
+			if (curRT != "" && curRT != refreshToken) ||
+				(failedAT != "" && latestAT != failedAT) ||
+				(failedGen > 0 && latestGen != failedGen) {
+				c.credMu.Unlock()
+				return openAPITokenSnapshot{token: latestAT, gen: latestGen}, nil
+			}
+		}
 		if curRT != "" && c.refreshDeadToken == curRT {
 			msg := c.refreshDeadErr
 			c.credMu.Unlock()
 			if msg == "" {
 				msg = "refresh_token 已失效，请停止重试并重新授权"
 			}
-			return "", errors.New(msg)
+			return nil, errors.New(msg)
 		}
+		reqGen := latestGen
 		c.credMu.Unlock()
 
 		form := url.Values{}
 		form.Set("refresh_token", refreshToken)
 		req, err := http.NewRequestWithContext(sfCtx, http.MethodPost, strings.TrimRight(c.cfg.PassportBaseURL, "/")+"/open/refreshToken", strings.NewReader(form.Encode()))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("User-Agent", DefaultOpenAPIUA)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		defer resp.Body.Close()
 
@@ -1203,7 +1261,7 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 			Data    json.RawMessage `json:"data"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
-			return "", err
+			return nil, err
 		}
 		var tok struct {
 			AccessToken  string    `json:"access_token"`
@@ -1211,7 +1269,7 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 			ExpiresIn    flexInt64 `json:"expires_in"`
 		}
 		if err := unmarshalObjectOrEmpty(parsed.Data, &tok); err != nil {
-			return "", fmt.Errorf("115 刷新令牌数据解析失败: %w", err)
+			return nil, fmt.Errorf("115 刷新令牌数据解析失败: %w", err)
 		}
 		if parsed.Code != 0 || strings.TrimSpace(tok.AccessToken) == "" {
 			errMsg := fmt.Sprintf("115 刷新令牌失败: code=%d msg=%s", parsed.Code, parsed.Message)
@@ -1225,10 +1283,17 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 				c.refreshCooldownTo = time.Now().Add(30 * time.Second)
 			}
 			c.credMu.Unlock()
-			return "", errors.New(errMsg)
+			return nil, errors.New(errMsg)
 		}
 
 		c.credMu.Lock()
+		// 若刷新请求在途期间外部已热更新了新凭据，则不以旧刷新结果覆盖新凭据
+		if c.openAPIGen != reqGen && strings.TrimSpace(c.openAPI.AccessToken) != "" &&
+			strings.TrimSpace(c.openAPI.AccessToken) != failedAT {
+			snap := openAPITokenSnapshot{token: strings.TrimSpace(c.openAPI.AccessToken), gen: c.openAPIGen}
+			c.credMu.Unlock()
+			return snap, nil
+		}
 		c.openAPI.AccessToken = strings.TrimSpace(tok.AccessToken)
 		if strings.TrimSpace(tok.RefreshToken) != "" {
 			c.openAPI.RefreshToken = strings.TrimSpace(tok.RefreshToken)
@@ -1237,19 +1302,22 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 			c.openAPI.ExpiresIn = int64(tok.ExpiresIn)
 		}
 		c.openAPI.RefreshTime = time.Now().Unix()
+		c.openAPIGen++
 		c.resetRefreshStateLocked(c.openAPI.RefreshToken)
 		updated := c.openAPI
+		newGen := c.openAPIGen
 		onUpdate := c.cfg.OnOpenAPITokenUpdate
 		c.credMu.Unlock()
 		if onUpdate != nil {
 			onUpdate(updated)
 		}
-		return updated.AccessToken, nil
+		return openAPITokenSnapshot{token: updated.AccessToken, gen: newGen}, nil
 	})
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return val.(string), nil
+	snap := val.(openAPITokenSnapshot)
+	return snap.token, snap.gen, nil
 }
 
 // ============================
@@ -2746,7 +2814,7 @@ func (c *Client) doOpenAPIRequestInternal(
 		}
 	}
 
-	token, err := c.ensureOpenAPIToken(ctx, false)
+	token, tokenGen, err := c.ensureOpenAPITokenWithFailed(ctx, false, "", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -2799,10 +2867,10 @@ func (c *Client) doOpenAPIRequestInternal(
 	}
 	defer resp.Body.Close()
 
-	// 401 强制刷新一次 token 立即重试一次
+	// 401 强制刷新一次 token 立即重试一次（携带引发 401 的旧 token 与版本号，防并发级联重刷）
 	if resp.StatusCode == http.StatusUnauthorized {
 		if !tokenRefreshed {
-			if _, rerr := c.ensureOpenAPIToken(ctx, true); rerr == nil {
+			if _, _, rerr := c.ensureOpenAPITokenWithFailed(ctx, true, token, tokenGen); rerr == nil {
 				return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft, rateLimitWaited)
 			}
 		}
@@ -2855,7 +2923,7 @@ func (c *Client) doOpenAPIRequestInternal(
 		// 必须与 HTTP 401 一致触发一次强制刷新令牌重试，避免直接将可恢复的失效 token 抛给前端。
 		if isOpenAPITokenInvalidCode(headCode, msg) {
 			if !tokenRefreshed {
-				if _, rerr := c.ensureOpenAPIToken(ctx, true); rerr == nil {
+				if _, _, rerr := c.ensureOpenAPITokenWithFailed(ctx, true, token, tokenGen); rerr == nil {
 					return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft, rateLimitWaited)
 				} else {
 					return nil, fmt.Errorf("%w: cloud115 %s code=%d (%s); 刷新令牌失败: %v", ErrNotAuthenticated, endpoint, headCode, msg, rerr)

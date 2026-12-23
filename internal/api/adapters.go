@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -332,9 +333,37 @@ func (s *dbCloudTreeStore) GetByFileID(ctx context.Context, storageSlug, remoteF
 }
 
 func (s *dbCloudTreeStore) GetByPath(ctx context.Context, storageSlug, cloudPath string) (*cloud115.CloudTreeNode, error) {
-	r, err := s.db.GetCloudFileCacheByPath(ctx, storageSlug, cloudPath)
-	if err != nil || r == nil {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(cloudPath, `\`, "/"))
+	if trimmed == "" {
+		return nil, nil
+	}
+	hadTrailingSlash := len(trimmed) > 1 && strings.HasSuffix(trimmed, "/")
+	clean := path.Clean("/" + strings.TrimLeft(trimmed, "/"))
+
+	primary := clean
+	fallback := ""
+	if clean != "/" {
+		if hadTrailingSlash {
+			primary = clean + "/"
+			fallback = clean
+		} else {
+			primary = clean
+			fallback = clean + "/"
+		}
+	}
+
+	r, err := s.db.GetCloudFileCacheByPath(ctx, storageSlug, primary)
+	if err != nil {
 		return nil, err
+	}
+	if r == nil && fallback != "" {
+		r, err = s.db.GetCloudFileCacheByPath(ctx, storageSlug, fallback)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r == nil {
+		return nil, nil
 	}
 	return &cloud115.CloudTreeNode{
 		StorageSlug: r.StorageSlug, RemoteFileID: r.RemoteFileID, ParentCID: r.ParentCID,

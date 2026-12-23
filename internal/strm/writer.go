@@ -721,6 +721,12 @@ func escapeReadablePathSegments(relPath string) string {
 	return strings.Join(parts, "/")
 }
 
+// escapeQueryPercent20 按 RFC 3986 编码查询参数值：将空格编码为 %20 而非 '+'（'+' 编码为 %2B、'&' 编码为 %26），
+// 防止 full_compat 等模板在 Query 中将空格转为 '+' 后与 PathUnescape 候选签名错位。
+func escapeQueryPercent20(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
 func appendQueryParam(rawURL, key, escapedVal string) string {
 	if strings.Contains(rawURL, "?") {
 		if strings.HasSuffix(rawURL, "?") || strings.HasSuffix(rawURL, "&") {
@@ -783,7 +789,7 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 				"{{redirect_base}}":    base,
 				"{{filename}}":         escapeCleanStrmFilename(fileName),
 				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
-				"{{raw_filename}}":     stripControlChars(fileName),
+				"{{raw_filename}}":     escapeCleanStrmFilename(fileName),
 				"{{storage}}":          url.PathEscape(slug),
 				"{{pick_code}}":        url.PathEscape(in.PickCode),
 				"{{pickcode}}":         url.PathEscape(in.PickCode),
@@ -796,17 +802,17 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 			}
 			queryRepls := map[string]string{
 				"{{redirect_base}}":    base,
-				"{{filename}}":         url.QueryEscape(fileName),
+				"{{filename}}":         escapeQueryPercent20(fileName),
 				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
-				"{{raw_filename}}":     stripControlChars(fileName),
-				"{{storage}}":          url.QueryEscape(slug),
-				"{{pick_code}}":        url.QueryEscape(in.PickCode),
-				"{{pickcode}}":         url.QueryEscape(in.PickCode),
-				"{{share_code}}":       url.QueryEscape(in.ShareCode),
-				"{{receive_code}}":     url.QueryEscape(in.ShareReceiveCode),
-				"{{file_id}}":          url.QueryEscape(in.RemoteFileID),
-				"{{path}}":             url.QueryEscape(relStr),
-				"{{cloud_path}}":       url.QueryEscape(cloudStr),
+				"{{raw_filename}}":     escapeQueryPercent20(fileName),
+				"{{storage}}":          escapeQueryPercent20(slug),
+				"{{pick_code}}":        escapeQueryPercent20(in.PickCode),
+				"{{pickcode}}":         escapeQueryPercent20(in.PickCode),
+				"{{share_code}}":       escapeQueryPercent20(in.ShareCode),
+				"{{receive_code}}":     escapeQueryPercent20(in.ShareReceiveCode),
+				"{{file_id}}":          escapeQueryPercent20(in.RemoteFileID),
+				"{{path}}":             escapeQueryPercent20(relStr),
+				"{{cloud_path}}":       escapeQueryPercent20(cloudStr),
 				"{{sig}}":              sigSentinel,
 			}
 			outPath := pathTpl
@@ -838,15 +844,38 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 				}
 			}
 
-			// BUG-086 & BUG-180：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名，保证 Writer 与 RedirectHandler 契约 100% 一致
+			// BUG-086 & BUG-180 & STRM-05：复用 RedirectHandler 同一套 URL 参数提取逻辑计算签名；
+			// 对 query 中的 path/cloud_path 使用规范 QueryUnescape 还原后的真实路径作为签名基准，
+			// 与 /redirect 解析双候选严格对称（同时兼容客户端将空格编为 %20 或 '+'）。
 			sig := ""
 			if secret != "" {
 				parsed := parseRedirectFieldsFromRawURL(out, "u115")
+				var rawQueryStr string
+				if parsedOut, perr := url.Parse(strings.TrimSpace(out)); perr == nil {
+					rawQueryStr = parsedOut.RawQuery
+				} else if qIdx := strings.IndexByte(out, '?'); qIdx >= 0 {
+					rawQueryStr = out[qIdx+1:]
+				}
+				rawQueryParams, _ := ParseRawQueryPreservingPlusAndAmp(rawQueryStr)
 				sigRelPath := ""
-				if len(parsed.pathCands) > 0 {
+				if rawP, ok := rawQueryParams["path"]; ok && rawP != "" {
+					if qUnesc, uerr := url.QueryUnescape(rawP); uerr == nil {
+						sigRelPath = qUnesc
+					} else if len(parsed.pathCands) > 0 {
+						sigRelPath = parsed.pathCands[0]
+					}
+				} else if len(parsed.pathCands) > 0 {
 					sigRelPath = parsed.pathCands[0]
-				} else if len(parsed.cloudPathCands) > 0 && parsed.pickCode == "" && parsed.shareCode == "" && parsed.fileID == "" {
-					sigRelPath = parsed.cloudPathCands[0]
+				} else if parsed.pickCode == "" && parsed.shareCode == "" && parsed.fileID == "" {
+					if rawCP, ok := rawQueryParams["cloud_path"]; ok && rawCP != "" {
+						if qUnesc, uerr := url.QueryUnescape(rawCP); uerr == nil {
+							sigRelPath = qUnesc
+						} else if len(parsed.cloudPathCands) > 0 {
+							sigRelPath = parsed.cloudPathCands[0]
+						}
+					} else if len(parsed.cloudPathCands) > 0 {
+						sigRelPath = parsed.cloudPathCands[0]
+					}
 				}
 				sig = SignRedirectParams(secret, parsed.storage, parsed.pickCode, parsed.shareCode, parsed.fileID, sigRelPath)
 			}
@@ -1233,6 +1262,12 @@ func (w *Writer) MoveOrRenameStrm(ctx context.Context, oldStrmPath string, newIn
 	return res, nil
 }
 
+var companionOwnerMediaExts = map[string]bool{
+	".strm": true,
+	".mkv":  true, ".mp4": true, ".avi": true, ".ts": true, ".m2ts": true,
+	".mov": true, ".wmv": true, ".flv": true, ".webm": true, ".iso": true,
+}
+
 func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) error {
 	oldDir := filepath.Dir(oldStrmPath)
 	newDir := filepath.Dir(newStrmPath)
@@ -1247,6 +1282,22 @@ func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) error {
 			return nil
 		}
 		return fmt.Errorf("读取旧伴生文件目录失败(%s): %w", oldDir, err)
+	}
+	// STRM-03：先收集同目录下所有更长主干的 .strm 与常见视频文件 stem，防止短主干迁移时抢夺长主干伴生文件
+	var longerStems []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		ext := strings.ToLower(filepath.Ext(name))
+		if !companionOwnerMediaExts[ext] {
+			continue
+		}
+		otherStem := strings.TrimSuffix(name, filepath.Ext(name))
+		if len(otherStem) > len(oldStem) {
+			longerStems = append(longerStems, otherStem)
+		}
 	}
 	type movePair struct {
 		src string
@@ -1266,6 +1317,19 @@ func moveMatchingLocalCompanions(oldStrmPath, newStrmPath string) error {
 		}
 		rest := name[len(oldStem):]
 		if !strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "-") {
+			continue
+		}
+		ownedByLonger := false
+		for _, otherStem := range longerStems {
+			if len(name) > len(otherStem) && strings.EqualFold(name[:len(otherStem)], otherStem) {
+				otherRest := name[len(otherStem):]
+				if strings.HasPrefix(otherRest, ".") || strings.HasPrefix(otherRest, "-") {
+					ownedByLonger = true
+					break
+				}
+			}
+		}
+		if ownedByLonger {
 			continue
 		}
 		src := filepath.Join(oldDir, name)
