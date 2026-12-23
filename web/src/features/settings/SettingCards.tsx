@@ -599,6 +599,16 @@ export function MediaServerCard({
   const host = server.config?.host?.trim()
   const hasSecret = Boolean(server.config?.apikey || server.config?.token || server.config?.password)
   const mappingCount = resolveMediaServerPathMappings(server).length
+  const rawSyncLibs = Array.isArray(server.sync_libraries) && server.sync_libraries.length > 0
+    ? server.sync_libraries
+    : Array.isArray(server.config?.sync_libraries)
+      ? server.config.sync_libraries
+      : []
+  const cleanedSyncLibs = rawSyncLibs.map(s => String(s || '').trim()).filter(Boolean)
+  const scopedLibCount =
+    cleanedSyncLibs.length > 0 && !cleanedSyncLibs.some(s => s.toLowerCase() === 'all' || s === '*')
+      ? cleanedSyncLibs.length
+      : 0
 
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
@@ -649,6 +659,12 @@ export function MediaServerCard({
             <span className="shrink-0">{meta.label}</span>
             <span aria-hidden="true">·</span>
             <span>{!enabled ? '未启用' : host ? '已启用' : '待配置'}</span>
+            {scopedLibCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{scopedLibCount} 个媒体库</span>
+              </>
+            )}
             {mappingCount > 0 && (
               <>
                 <span aria-hidden="true">·</span>

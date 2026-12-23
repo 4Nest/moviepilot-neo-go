@@ -539,9 +539,9 @@ func normalizeMappingPath(p string) string {
 	return cleaned
 }
 
-// isSyncAllLibraries 判断 SyncLibraries 配置是否等价于「不限制分库（同步全部）」：
+// IsSyncAllLibraries 判断 SyncLibraries 配置是否等价于「不限制分库（同步全部）」：
 // 空列表或包含通配符 "all" / "*"（大小写不敏感）时返回 true。
-func isSyncAllLibraries(syncLibraries []string) bool {
+func IsSyncAllLibraries(syncLibraries []string) bool {
 	if len(syncLibraries) == 0 {
 		return true
 	}
@@ -557,6 +557,67 @@ func isSyncAllLibraries(syncLibraries []string) bool {
 		hasValid = true
 	}
 	return !hasValid
+}
+
+func isSyncAllLibraries(syncLibraries []string) bool {
+	return IsSyncAllLibraries(syncLibraries)
+}
+
+// isVirtualLibraryCollectionType 判断 Emby/Jellyfin /Users/{userId}/Views 条目的 CollectionType
+// 是否属于非物理媒体库的虚拟视图（播放列表、直播电视、文件夹视图等）。
+func isVirtualLibraryCollectionType(collectionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(collectionType)) {
+	case "playlists", "livetv", "folders":
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeFolderID 统一规范化媒体库 ID / Emby Guid（去空白、小写、去连字符）以兼容带/不带连字符 UUID。
+func normalizeFolderID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	return strings.ReplaceAll(s, "-", "")
+}
+
+// MatchesSyncLibraries 判断单个媒体库是否命中指定的 sync_libraries 过滤配置（兼容按库 ID 或库名大小写无关匹配）。
+func MatchesSyncLibraries(lib Library, syncLibraries []string) bool {
+	if IsSyncAllLibraries(syncLibraries) {
+		return true
+	}
+	libID := strings.TrimSpace(lib.ID)
+	normLibID := normalizeFolderID(libID)
+	libName := strings.TrimSpace(lib.Name)
+	for _, raw := range syncLibraries {
+		want := strings.TrimSpace(raw)
+		if want == "" {
+			continue
+		}
+		if libID != "" && (strings.EqualFold(libID, want) || (normLibID != "" && normLibID == normalizeFolderID(want))) {
+			return true
+		}
+		if libName != "" && strings.EqualFold(libName, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterLibrariesBySyncConfig 按 sync_libraries 过滤媒体库列表；未配置或包含 "all"/"*" 时原样返回全部。
+func FilterLibrariesBySyncConfig(libs []Library, syncLibraries []string) []Library {
+	if len(libs) == 0 || IsSyncAllLibraries(syncLibraries) {
+		return libs
+	}
+	out := make([]Library, 0, len(libs))
+	for _, lib := range libs {
+		if MatchesSyncLibraries(lib, syncLibraries) {
+			out = append(out, lib)
+		}
+	}
+	return out
 }
 
 // lookupProviderID 大小写不敏感地从 ProviderIds 映射中提取外部 ID（如 Tmdb/Imdb/Tvdb）。

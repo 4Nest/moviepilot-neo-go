@@ -751,18 +751,6 @@ func (c *PlexClient) GetLatestItems(ctx context.Context, limit int) ([]MediaItem
 	}
 
 	restrictLibs := !isSyncAllLibraries(c.cfg.SyncLibraries)
-	var allowedLibs map[string]struct{}
-	if restrictLibs {
-		allowedLibs = make(map[string]struct{}, len(c.cfg.SyncLibraries))
-		for _, id := range c.cfg.SyncLibraries {
-			if t := strings.TrimSpace(id); t != "" {
-				allowedLibs[t] = struct{}{}
-			}
-		}
-		if len(allowedLibs) == 0 {
-			restrictLibs = false
-		}
-	}
 
 	out := make([]MediaItem, 0, min(limit, len(resp.MediaContainer.Metadata)))
 	seenIDs := make(map[string]struct{}, limit)
@@ -774,12 +762,8 @@ func (c *PlexClient) GetLatestItems(ctx context.Context, limit int) ([]MediaItem
 		}
 		libTitle := strings.TrimSpace(md.LibrarySectionTitle)
 		libID := parsePlexSectionID(md.LibrarySectionID)
-		if restrictLibs {
-			_, okTitle := allowedLibs[libTitle]
-			_, okID := allowedLibs[libID]
-			if !okTitle && !okID {
-				continue
-			}
+		if restrictLibs && !MatchesSyncLibraries(Library{ID: libID, Name: libTitle}, c.cfg.SyncLibraries) {
+			continue
 		}
 
 		itemID := strings.TrimSpace(md.RatingKey)
@@ -1112,22 +1096,9 @@ func (c *PlexClient) allowedSyncSections(secs []PlexSection) []PlexSection {
 	if isSyncAllLibraries(c.cfg.SyncLibraries) {
 		return secs
 	}
-	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))
-	for _, id := range c.cfg.SyncLibraries {
-		if t := strings.TrimSpace(id); t != "" {
-			allowed[t] = struct{}{}
-		}
-	}
-	if len(allowed) == 0 {
-		return secs
-	}
 	out := make([]PlexSection, 0, len(secs))
 	for _, sec := range secs {
-		if _, okKey := allowed[sec.Key]; okKey {
-			out = append(out, sec)
-			continue
-		}
-		if _, okTitle := allowed[sec.Title]; okTitle {
+		if MatchesSyncLibraries(Library{ID: sec.Key, Name: sec.Title}, c.cfg.SyncLibraries) {
 			out = append(out, sec)
 		}
 	}

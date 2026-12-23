@@ -410,6 +410,7 @@ func (c *EmbyJellyfinClient) CollectAnnualStats(ctx context.Context, q pluginsdk
 		resp.LibrarySummary.EpisodeTotal = st.EpisodeCount
 	}
 	if libs, lerr := c.GetLibraries(qCtx); lerr == nil {
+		libs = FilterLibrariesBySyncConfig(libs, c.cfg.SyncLibraries)
 		resp.LibrarySummary.LibraryCount = len(libs)
 		libItems := make([]pluginsdk.AnnualNamedCount, 0, len(libs))
 		for _, l := range libs {

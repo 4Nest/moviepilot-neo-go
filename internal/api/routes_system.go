@@ -4218,13 +4218,22 @@ func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "连接媒体服务器失败: " + err.Error()})
 			return
 		}
+		libraryList := make([]map[string]any, 0, len(libs))
+		for _, lib := range libs {
+			libraryList = append(libraryList, map[string]any{
+				"id":   lib.ID,
+				"name": lib.Name,
+				"type": lib.Type,
+			})
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: true,
 			Message: fmt.Sprintf("媒体服务器连接正常（共 %d 个媒体库）", len(libs)),
 			Data: map[string]any{
-				"ok":         true,
-				"libraries":  len(libs),
-				"latency_ms": time.Since(start).Milliseconds(),
+				"ok":           true,
+				"libraries":    len(libs),
+				"library_list": libraryList,
+				"latency_ms":   time.Since(start).Milliseconds(),
 			},
 		})
 

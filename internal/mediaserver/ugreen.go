@@ -687,6 +687,9 @@ func (c *UgreenClient) getMediaServiceLibraries(ctx context.Context) ([]Library,
 	pathsMap := make(map[string]string, len(resp.Items))
 	rootLink := c.BuildRootURL()
 	for _, it := range resp.Items {
+		if isVirtualLibraryCollectionType(it.CollectionType) {
+			continue
+		}
 		id := strings.TrimSpace(it.ID)
 		if id == "" {
 			continue
@@ -1538,23 +1541,8 @@ func (c *UgreenClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]Medi
 	if err != nil {
 		return nil, err
 	}
-	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))
-	if !isSyncAllLibraries(c.cfg.SyncLibraries) {
-		for _, id := range c.cfg.SyncLibraries {
-			if trimmed := strings.TrimSpace(id); trimmed != "" {
-				allowed[trimmed] = struct{}{}
-			}
-		}
-	}
 	isLibAllowed := func(lib Library) bool {
-		if len(allowed) == 0 {
-			return true
-		}
-		if _, ok := allowed[lib.ID]; ok {
-			return true
-		}
-		_, ok := allowed[lib.Name]
-		return ok
+		return MatchesSyncLibraries(lib, c.cfg.SyncLibraries)
 	}
 
 	if c.ActiveMode() == UgreenModeMediaService {

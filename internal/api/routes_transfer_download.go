@@ -8182,25 +8182,73 @@ func (s *Server) handleMediaServerPlaying(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, out)
 }
 
+func extractStringSliceAny(v any) []string {
+	switch arr := v.(type) {
+	case []string:
+		out := make([]string, 0, len(arr))
+		for _, s := range arr {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, it := range arr {
+			if s, ok := it.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request) {
 	if s.deps.MediaServer == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
+	isAdmin := isSuperuserRequest(r)
+	rawIncludeAll := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_all")))
+	// 仅管理员可通过 ?include_all=true 拉取未经 sync_libraries 裁剪的完整可用媒体库（供设置弹窗勾选/恢复已取消的库）
+	includeAll := isAdmin && (rawIncludeAll == "true" || rawIncludeAll == "1")
+
 	server := strings.TrimSpace(r.URL.Query().Get("server"))
 	names := []string{}
-	if server != "" {
-		names = append(names, server)
-	} else if raw, ok, _ := s.deps.DB.GetConfig(r.Context(), "MediaServers"); ok {
-		if arr, ok := raw.([]any); ok {
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok {
-					if n, ok := m["name"].(string); ok && n != "" {
-						names = append(names, n)
+	dbSyncLibsByServer := make(map[string][]string)
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(r.Context(), "MediaServers"); ok {
+			if arr, ok := raw.([]any); ok {
+				for _, it := range arr {
+					if m, ok := it.(map[string]any); ok {
+						n, _ := m["name"].(string)
+						if n == "" {
+							continue
+						}
+						if server == "" {
+							names = append(names, n)
+						}
+						var sl []string
+						if cfgMap, ok := m["config"].(map[string]any); ok && cfgMap != nil {
+							sl = extractStringSliceAny(cfgMap["sync_libraries"])
+						}
+						if len(sl) == 0 {
+							sl = extractStringSliceAny(m["sync_libraries"])
+						}
+						if len(sl) > 0 {
+							dbSyncLibsByServer[strings.ToLower(strings.TrimSpace(n))] = sl
+						}
 					}
 				}
 			}
 		}
+	}
+	if server != "" {
+		names = append(names, server)
 	}
 	// 从已同步的 mediaserveritem 聚合各媒体库条目数量，用于仪表盘媒体库右上角角标
 	countsByServerLib := make(map[string]int)
@@ -8218,7 +8266,6 @@ func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	isAdmin := isSuperuserRequest(r)
 	out := make([]map[string]any, 0)
 	for _, n := range names {
 		cli, err := s.deps.MediaServer.GetClient(n)
@@ -8228,6 +8275,13 @@ func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request
 		libs, err := cli.GetLibraries(r.Context())
 		if err != nil {
 			continue
+		}
+		if !includeAll {
+			syncLibs := cli.Config().SyncLibraries
+			if len(syncLibs) == 0 {
+				syncLibs = dbSyncLibsByServer[strings.ToLower(strings.TrimSpace(n))]
+			}
+			libs = mediaserver.FilterLibrariesBySyncConfig(libs, syncLibs)
 		}
 		for _, lib := range libs {
 			item := map[string]any{

@@ -26,6 +26,7 @@ type EmbyJellyfinClient struct {
 
 	mu          sync.RWMutex
 	userID      string
+	userPolicy  map[string]any
 	libCache    []Library
 	libCachedAt time.Time
 }
@@ -238,11 +239,15 @@ func (c *EmbyJellyfinClient) ensureUserID(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var chosen string
+	var (
+		chosen       string
+		chosenPolicy map[string]any
+	)
 	if c.cfg.Username != "" {
 		for _, u := range users {
 			if strings.EqualFold(u.Name, c.cfg.Username) {
 				chosen = u.UserID
+				chosenPolicy = u.Policy
 				break
 			}
 		}
@@ -251,20 +256,95 @@ func (c *EmbyJellyfinClient) ensureUserID(ctx context.Context) (string, error) {
 		for _, u := range users {
 			if u.IsAdmin {
 				chosen = u.UserID
+				chosenPolicy = u.Policy
 				break
 			}
 		}
 	}
 	if chosen == "" && len(users) > 0 {
 		chosen = users[0].UserID
+		chosenPolicy = users[0].Policy
 	}
 	if chosen == "" {
 		return "", fmt.Errorf("%s 未找到可用用户", c.cfg.Name)
 	}
 	c.mu.Lock()
 	c.userID = chosen
+	if chosenPolicy != nil {
+		c.userPolicy = chosenPolicy
+	}
 	c.mu.Unlock()
 	return chosen, nil
+}
+
+// getUserPolicy 优先通过 GET /Users/{uid} 读取目标用户最新 Policy，
+// 在 API Key 权限受限或接口不支持（403/404）时优雅降级为 ListUsers 阶段缓存的 Policy。
+func (c *EmbyJellyfinClient) getUserPolicy(ctx context.Context, uid string) map[string]any {
+	if safeUID, err := SanitizeItemID(uid); err == nil {
+		var raw struct {
+			Policy map[string]any `json:"Policy"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, "/Users/"+safeUID, nil, nil, &raw); err == nil && raw.Policy != nil {
+			c.mu.Lock()
+			c.userPolicy = raw.Policy
+			c.mu.Unlock()
+			return raw.Policy
+		}
+	}
+	c.mu.RLock()
+	policy := c.userPolicy
+	c.mu.RUnlock()
+	return policy
+}
+
+// extractEnabledFolderSet 从 Emby/Jellyfin 用户 Policy 提取受限可见媒体库白名单：
+// 仅当 EnableAllFolders 显式为 false 且 EnabledFolders 非空时返回 (白名单集合, true)；
+// 若未返回 Policy、EnableAllFolders 非 false 或 EnabledFolders 为空，则返回 (nil, false) 优雅降级不误杀真实媒体库。
+func extractEnabledFolderSet(policy map[string]any) (map[string]struct{}, bool) {
+	if len(policy) == 0 {
+		return nil, false
+	}
+	var (
+		hasEnableAll bool
+		enableAll    bool
+		rawFolders   any
+	)
+	for k, v := range policy {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "enableallfolders":
+			if b, ok := v.(bool); ok {
+				hasEnableAll = true
+				enableAll = b
+			}
+		case "enabledfolders":
+			rawFolders = v
+		}
+	}
+	if !hasEnableAll || enableAll || rawFolders == nil {
+		return nil, false
+	}
+	allowed := make(map[string]struct{})
+	addID := func(raw string) {
+		if norm := normalizeFolderID(raw); norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	switch vals := rawFolders.(type) {
+	case []string:
+		for _, v := range vals {
+			addID(v)
+		}
+	case []any:
+		for _, v := range vals {
+			if s, ok := v.(string); ok {
+				addID(s)
+			}
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, false
+	}
+	return allowed, true
 }
 
 func (c *EmbyJellyfinClient) TestConnection(ctx context.Context) error {
@@ -364,6 +444,7 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 	var views struct {
 		Items []struct {
 			ID             string `json:"Id"`
+			GUID           string `json:"Guid"`
 			ServerID       string `json:"ServerId"`
 			Name           string `json:"Name"`
 			Type           string `json:"Type"`
@@ -379,6 +460,7 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 	// - Emby 先查 /Library/VirtualFolders/Query，遇 404/405 或空/解码失败时自动降级查询 /Library/VirtualFolders。
 	type virtualFolderEntry struct {
 		ItemID         string   `json:"ItemId"`
+		GUID           string   `json:"Guid"`
 		Name           string   `json:"Name"`
 		Locations      []string `json:"Locations"`
 		LibraryOptions struct {
@@ -404,6 +486,8 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 
 	pathsByID := make(map[string][]string)
 	pathsByName := make(map[string][]string)
+	guidByID := make(map[string]string)
+	guidByName := make(map[string]string)
 	appendUniquePath := func(dst []string, cand string) []string {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
@@ -417,6 +501,14 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 		return append(dst, cand)
 	}
 	for _, vf := range vfEntries {
+		if g := strings.TrimSpace(vf.GUID); g != "" {
+			if vf.ItemID != "" {
+				guidByID[vf.ItemID] = g
+			}
+			if vf.Name != "" {
+				guidByName[vf.Name] = g
+			}
+		}
 		var paths []string
 		for _, loc := range vf.Locations {
 			paths = appendUniquePath(paths, loc)
@@ -440,8 +532,29 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 		}
 	}
 
+	enabledFolders, restrictByPolicy := extractEnabledFolderSet(c.getUserPolicy(ctx, uid))
+
 	out := make([]Library, 0, len(views.Items))
 	for _, it := range views.Items {
+		// 过滤 Emby / Jellyfin 非物理媒体库虚拟视图（播放列表、直播电视、文件夹等）
+		if isVirtualLibraryCollectionType(it.CollectionType) {
+			continue
+		}
+		// 若普通用户关闭了 EnableAllFolders 且配置了 EnabledFolders，仅放行授权库（兼容 Emby Id / Guid）
+		if restrictByPolicy {
+			matched := false
+			for _, cand := range []string{it.ID, it.GUID, guidByID[it.ID], guidByName[it.Name]} {
+				if norm := normalizeFolderID(cand); norm != "" {
+					if _, ok := enabledFolders[norm]; ok {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
 		mType := string(domain.MediaTypeUnknown)
 		switch strings.ToLower(it.CollectionType) {
 		case "movies":
