@@ -873,6 +873,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Downloader:     dlMgr,
 		MediaServer:    msMgr,
 		Metadata:       metaAgg,
+		Recognizer:     recognizer,
+		MediaChain:     mediaChain,
 		SubscribeRepo:  subRepo,
 		SubscribeChain: subChain,
 		SiteChain:      siteChain,
