@@ -489,13 +489,21 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         expect.objectContaining({ filename: '[ANi] Frieren - 01 [1080P][DV].mkv' }),
       )
     })
-    expect((await screen.findAllByText(/P8\.1/)).length).toBeGreaterThan(0)
+    expect(await screen.findAllByText(/^P8\.1$/)).toHaveLength(1)
     expect(screen.getByText('模型: NeoLex + TSLM v2')).toBeInTheDocument()
     expect(screen.getByText('动漫组格式')).toBeInTheDocument()
     expect(screen.getByText('Frieren => 葬送的芙莉莲')).toBeInTheDocument()
     expect(
       await screen.findByText('动漫/葬送的芙莉莲 (2023)/Season 1/葬送的芙莉莲 - S01E01.mkv'),
     ).toBeInTheDocument()
+    // 移动端单列防重叠回归守卫：表单必须带 shrink-0，外层不可在移动端加 flex-1 min-h-0 挤压表单
+    const formEl = titleInput.closest('form')
+    expect(formEl?.className).toContain('shrink-0')
+    expect(formEl?.parentElement?.className).not.toMatch(/(?:^|\s)flex-1(?:\s|$)/)
+    expect(formEl?.parentElement?.className).toContain('lg:flex-1')
+    // Hero 卡片为单一语义按钮且内部不嵌套 button
+    const heroBtn = screen.getByRole('button', { name: /葬送的芙莉莲/ })
+    expect(heroBtn.querySelector('button')).toBeNull()
     r3.unmount()
 
     // 4) 系统健康双 Tab（Tab 1 Go 运行时 + 115 CloudGuard；Tab 2 模块自检）

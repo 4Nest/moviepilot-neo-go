@@ -169,7 +169,11 @@ func (s *HTMLSpider) BuildSearchURL(keyword string, mtype domain.MediaType, cat 
 	}
 	q := u.Query()
 	if _, hasNexusSearch := def.Search.Params["search"]; hasNexusSearch {
-		q.Set("search_mode", "0")
+		searchMode := "0"
+		if audiencesNeedsExactSearchMode(def, s.site.Runtime.Domain, keyword, isIMDB) {
+			searchMode = "2"
+		}
+		q.Set("search_mode", searchMode)
 		q.Set("search_area", "0")
 		q.Set("notnewword", "1")
 	}
@@ -221,6 +225,23 @@ func (s *HTMLSpider) BuildSearchURL(keyword string, mtype domain.MediaType, cat 
 
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+// audiencesNeedsExactSearchMode 绕开 audiences.me 默认 search_mode=0/1 全文索引对新发种子中文副标题漏录的问题：
+// 仅在观众站搜索无空白符的连续中文片名（如「火旺」「仙逆」）时切为 search_mode=2（精确子串匹配），
+// 保留多词组合（如「火旺 1080p」）、英文主标题与 IMDb ID 的默认分词/字段检索语义。
+func audiencesNeedsExactSearchMode(def SiteDefinition, runtimeDomain, keyword string, isIMDB bool) bool {
+	if isIMDB || keyword == "" {
+		return false
+	}
+	dom := NormalizeDomain(firstNonEmpty(def.Domain, runtimeDomain))
+	if dom != "audiences.me" && !strings.EqualFold(strings.TrimSpace(def.Schema), "NexusAudiences") {
+		return false
+	}
+	if !containsHan(keyword) {
+		return false
+	}
+	return !strings.ContainsAny(keyword, " \t\r\n\u3000")
 }
 
 // Search 执行 HTTP 请求（遇 Cloudflare 质询时自动回退可选外置 FlareSolverr）并解析种子列表。
