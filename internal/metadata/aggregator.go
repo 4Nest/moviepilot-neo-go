@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,14 +46,17 @@ type Aggregator struct {
 	anilist       *AniListClient
 	streaming     *StreamingDiscoverClient
 	priority      []string
-	recogCache    *recognizeCache
-	detailCache   *ttlLRUCache[*ScrapeResult]
-	discoverCache *ttlLRUCache[[]DiscoverItem]
-	backdropCache *ttlLRUCache[heroBackdropCacheEntry]
-	discoverGen   atomic.Uint64
-	scrapeSF      *singleflightGroup[*ScrapeResult]
-	discoverSF    *singleflightGroup[[]DiscoverItem]
-	backdropSF    *singleflightGroup[heroBackdropCacheEntry]
+	recogCache         *recognizeCache
+	detailCache        *ttlLRUCache[*ScrapeResult]
+	discoverCache      *ttlLRUCache[[]DiscoverItem]
+	discoverStaleCache *ttlLRUCache[[]DiscoverItem]
+	backdropCache      *ttlLRUCache[heroBackdropCacheEntry]
+	discoverGen        atomic.Uint64
+	bangumiFreshTTL    time.Duration // 仅用于单测覆盖 Bangumi fresh TTL，零值走 discoverBangumiCacheTTL
+	bangumiStaleTTL    time.Duration // 仅用于单测覆盖 Bangumi stale TTL，零值走 discoverBangumiStaleTTL
+	scrapeSF           *singleflightGroup[*ScrapeResult]
+	discoverSF         *singleflightGroup[[]DiscoverItem]
+	backdropSF         *singleflightGroup[heroBackdropCacheEntry]
 	logger        *slog.Logger
 	infoLogMu     sync.Mutex
 	infoLogRecent map[string]time.Time
@@ -73,10 +77,11 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		anilist:       cfg.AniList,
 		streaming:     NewStreamingDiscoverClient(nil),
 		priority:      prio,
-		recogCache:    newRecognizeCache(),
-		detailCache:   newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
-		discoverCache: newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
-		backdropCache: newTTLLRUCache[heroBackdropCacheEntry](heroBackdropCacheMax),
+		recogCache:         newRecognizeCache(),
+		detailCache:        newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
+		discoverCache:      newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
+		discoverStaleCache: newTTLLRUCache[[]DiscoverItem](discoverCacheMax),
+		backdropCache:      newTTLLRUCache[heroBackdropCacheEntry](heroBackdropCacheMax),
 		scrapeSF:      newSingleflightGroup[*ScrapeResult](),
 		discoverSF:    newSingleflightGroup[[]DiscoverItem](),
 		backdropSF:    newSingleflightGroup[heroBackdropCacheEntry](),
@@ -1178,9 +1183,44 @@ func (a *Aggregator) Recommend(ctx context.Context, req DiscoverRequest) ([]Disc
 }
 
 const (
-	discoverCacheMax = 256
-	discoverCacheTTL = 5 * time.Minute
+	discoverCacheMax        = 256
+	discoverCacheTTL        = 5 * time.Minute
+	discoverBangumiCacheTTL = 15 * time.Minute
+	discoverBangumiStaleTTL = 2 * time.Hour
 )
+
+func isBangumiDiscoverRequest(req DiscoverRequest) bool {
+	return len(req.Sources) == 1 && strings.EqualFold(strings.TrimSpace(req.Sources[0]), SourceBangumi)
+}
+
+func (a *Aggregator) effectiveBangumiFreshTTL() time.Duration {
+	if a != nil && a.bangumiFreshTTL > 0 {
+		return a.bangumiFreshTTL
+	}
+	return discoverBangumiCacheTTL
+}
+
+func (a *Aggregator) effectiveBangumiStaleTTL() time.Duration {
+	if a != nil && a.bangumiStaleTTL > 0 {
+		return a.bangumiStaleTTL
+	}
+	return discoverBangumiStaleTTL
+}
+
+func isBangumiStaleFallbackErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch classifyMetadataError(err) {
+	case "timeout", "rate_limited", "proxy_error", "network_error":
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "http 500") ||
+		strings.Contains(low, "http 502") ||
+		strings.Contains(low, "http 503") ||
+		strings.Contains(low, "http 504")
+}
 
 func buildDiscoverCacheKey(req DiscoverRequest, isRecommend bool, tmdbLang string) string {
 	normSrcs := make([]string, 0, len(req.Sources))
@@ -1234,9 +1274,37 @@ func (a *Aggregator) ClearDiscoverCache() {
 	if a.discoverCache != nil {
 		a.discoverCache.clear()
 	}
+	if a.discoverStaleCache != nil {
+		a.discoverStaleCache.clear()
+	}
 	if a.backdropCache != nil {
 		a.backdropCache.clear()
 	}
+}
+
+func (a *Aggregator) tryBangumiStaleFallback(ctx context.Context, normReq DiscoverRequest, cacheKey string, startGen uint64, err error) ([]DiscoverItem, bool) {
+	if !isBangumiDiscoverRequest(normReq) || a.discoverStaleCache == nil || a.discoverGen.Load() != startGen {
+		return nil, false
+	}
+	if !isBangumiStaleFallbackErr(err) {
+		return nil, false
+	}
+	stale, ok := a.discoverStaleCache.get(cacheKey)
+	if !ok || len(stale) == 0 {
+		return nil, false
+	}
+	if a.logger != nil {
+		a.logger.WarnContext(ctx, "Bangumi 探索榜单刷新失败，已回退至缓存旧快照",
+			"site", SourceBangumi,
+			"category", normReq.Category,
+			"reason", classifyMetadataError(err),
+			"items", len(stale),
+			"error", err.Error(),
+		)
+	}
+	out := cloneDiscoverItems(stale)
+	sanitizeDiscoverItemsInPlace(out)
+	return out, true
 }
 
 func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, isRecommend bool) ([]DiscoverItem, error) {
@@ -1272,6 +1340,7 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	}
 	cacheKey := buildDiscoverCacheKey(normReq, isRecommend, tmdbLang)
 	startGen := a.discoverGen.Load()
+	isBangumiOnly := isBangumiDiscoverRequest(normReq)
 	if a.discoverCache != nil {
 		if cached, ok := a.discoverCache.get(cacheKey); ok && len(cached) > 0 {
 			out := cloneDiscoverItems(cached)
@@ -1281,18 +1350,44 @@ func (a *Aggregator) aggregateLists(ctx context.Context, req DiscoverRequest, is
 	}
 
 	fetchFn := func(callCtx context.Context) ([]DiscoverItem, error) {
-		res, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
-		sanitizeDiscoverItemsInPlace(res)
-		// 仅在全部源无报错、结果非空且期间未发生缓存失效/配置重载时入缓存，避免降级或过期结果滞留 5 分钟
-		if err == nil && !hadPartialErr && len(res) > 0 && a.discoverCache != nil && a.discoverGen.Load() == startGen {
-			a.discoverCache.set(cacheKey, cloneDiscoverItems(res), discoverCacheTTL)
+		if a.discoverCache != nil && a.discoverGen.Load() == startGen {
+			if cached, ok := a.discoverCache.get(cacheKey); ok && len(cached) > 0 {
+				out := cloneDiscoverItems(cached)
+				sanitizeDiscoverItemsInPlace(out)
+				return out, nil
+			}
 		}
-		return res, err
+		res, hadPartialErr, err := a.aggregateListsUncached(callCtx, normReq, isRecommend)
+		if err != nil {
+			if stale, ok := a.tryBangumiStaleFallback(callCtx, normReq, cacheKey, startGen, err); ok {
+				return stale, nil
+			}
+			return nil, err
+		}
+		sanitizeDiscoverItemsInPlace(res)
+		// 仅在全部源无报错、结果非空且期间未发生缓存失效/配置重载时入缓存，避免降级或过期结果滞留
+		if !hadPartialErr && len(res) > 0 && a.discoverCache != nil && a.discoverGen.Load() == startGen {
+			freshTTL := discoverCacheTTL
+			if isBangumiOnly {
+				freshTTL = a.effectiveBangumiFreshTTL()
+			}
+			snapshot := cloneDiscoverItems(res)
+			a.discoverCache.set(cacheKey, snapshot, freshTTL)
+			if isBangumiOnly && a.discoverStaleCache != nil {
+				a.discoverStaleCache.set(cacheKey, cloneDiscoverItems(snapshot), a.effectiveBangumiStaleTTL())
+			}
+		}
+		return res, nil
 	}
 	if a.discoverSF != nil {
 		sfKey := fmt.Sprintf("%d\x00%s", startGen, cacheKey)
 		res, err := a.discoverSF.Do(ctx, sfKey, fetchFn)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && !errors.Is(ctx.Err(), context.Canceled) {
+				if stale, ok := a.tryBangumiStaleFallback(ctx, normReq, cacheKey, startGen, err); ok {
+					return stale, nil
+				}
+			}
 			return nil, err
 		}
 		out := cloneDiscoverItems(res)
@@ -1763,18 +1858,46 @@ func mergeDiscoverItem(dst *DiscoverItem, src DiscoverItem) {
 	}
 }
 
+// ClassifyError 对外暴露统一的元数据上游错误分类（timeout / rate_limited / auth_or_blocked / proxy_error / network_error / canceled / source_error）。
+func ClassifyError(err error) string {
+	return classifyMetadataError(err)
+}
+
 func classifyMetadataError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
 	}
 	low := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(low, "429") || strings.Contains(low, "rate") || strings.Contains(low, "too many"):
 		return "rate_limited"
-	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline") || strings.Contains(low, "timed out"):
 		return "timeout"
 	case strings.Contains(low, "401") || strings.Contains(low, "403"):
 		return "auth_or_blocked"
+	case strings.Contains(low, "proxyconnect") || strings.Contains(low, "proxy"):
+		return "proxy_error"
+	case strings.Contains(low, "no such host") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "tls:") ||
+		strings.Contains(low, "x509:") ||
+		strings.Contains(low, "dial tcp") ||
+		low == "eof" ||
+		strings.HasSuffix(low, ": eof"):
+		return "network_error"
 	default:
 		return "source_error"
 	}
@@ -1786,16 +1909,33 @@ func classifyMetadataErrors(errs map[string]string) string {
 	}
 	hasTimeout := false
 	hasAuth := false
+	hasProxy := false
+	hasNetwork := false
 	for _, msg := range errs {
 		low := strings.ToLower(msg)
 		if strings.Contains(low, "429") || strings.Contains(low, "rate") || strings.Contains(low, "too many") {
 			return "rate_limited"
 		}
-		if strings.Contains(low, "timeout") || strings.Contains(low, "deadline") {
+		if strings.Contains(low, "timeout") || strings.Contains(low, "deadline") || strings.Contains(low, "timed out") {
 			hasTimeout = true
 		}
 		if strings.Contains(low, "401") || strings.Contains(low, "403") {
 			hasAuth = true
+		}
+		if strings.Contains(low, "proxyconnect") || strings.Contains(low, "proxy") {
+			hasProxy = true
+		}
+		if strings.Contains(low, "no such host") ||
+			strings.Contains(low, "connection refused") ||
+			strings.Contains(low, "connection reset") ||
+			strings.Contains(low, "broken pipe") ||
+			strings.Contains(low, "unexpected eof") ||
+			strings.Contains(low, "tls:") ||
+			strings.Contains(low, "x509:") ||
+			strings.Contains(low, "dial tcp") ||
+			low == "eof" ||
+			strings.HasSuffix(low, ": eof") {
+			hasNetwork = true
 		}
 	}
 	if hasTimeout {
@@ -1803,6 +1943,12 @@ func classifyMetadataErrors(errs map[string]string) string {
 	}
 	if hasAuth {
 		return "auth_or_blocked"
+	}
+	if hasProxy {
+		return "proxy_error"
+	}
+	if hasNetwork {
+		return "network_error"
 	}
 	return "degraded_or_failed"
 }
