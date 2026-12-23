@@ -231,6 +231,7 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 		prefix = "/emby"
 	}
 	tokenVal := extractEmbyAuthToken(r)
+	deviceID := ExtractEmbyDeviceID(r)
 	modified := false
 
 	for idx, srcItem := range sourcesAny {
@@ -321,7 +322,7 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			}
 			neoSig, err := SignNeoSig(p.cfg.SigningSecret, sigPayload)
 			if err == nil {
-				directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, strVal(ms["DirectStreamUrl"]))
+				directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, deviceID, strVal(ms["DirectStreamUrl"]))
 				ms["DirectStreamUrl"] = directURL
 			}
 		}
@@ -360,22 +361,52 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 	return out, true
 }
 
-func buildDirectStreamURL(prefix, itemID, mediaSourceID, container, neoSig, apiKey, existingURL string) string {
+// isDirectStreamRoutePath 判断上游返回的 DirectStreamUrl 路径是否会被 Neo-Warp 302 直连入口拦截，
+// 拒绝 HLS 转码清单（master.m3u8 / main.m3u8 / live.m3u8）等非直连路径，防止把 neo_sig 错挂到转码 URL 上穿透回 Emby。
+func isDirectStreamRoutePath(rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return reVideoStreamPath.MatchString(p)
+}
+
+func buildDirectStreamURL(prefix, itemID, mediaSourceID, container, neoSig, apiKey, deviceID, existingURL string) string {
+	var preservedPlaySessionID string
+	var preservedDeviceID string
 	if existingURL != "" {
 		if u, err := url.Parse(existingURL); err == nil {
 			q := u.Query()
-			q.Set("neo_sig", neoSig)
-			if mediaSourceID != "" && q.Get("MediaSourceId") == "" {
-				q.Set("MediaSourceId", mediaSourceID)
+			preservedPlaySessionID = strings.TrimSpace(queryGetFold(q, "PlaySessionId"))
+			preservedDeviceID = strings.TrimSpace(queryGetFold(q, "DeviceId"))
+			// 仅当上游路径本身已是 /Videos/{id}/stream* 或 /original* 等直连流且不含转码原因时才沿用；
+			// 若上游在 Emby 未探测流信息时下发了 /videos/{id}/master.m3u8?...&TranscodeReasons=...，必须重建标准直连流 URL。
+			if isDirectStreamRoutePath(u.Path) && strings.TrimSpace(queryGetFold(q, "TranscodeReasons")) == "" {
+				q.Set("neo_sig", neoSig)
+				if mediaSourceID != "" && q.Get("MediaSourceId") == "" {
+					q.Set("MediaSourceId", mediaSourceID)
+				}
+				if preservedDeviceID == "" && deviceID != "" {
+					q.Set("DeviceId", deviceID)
+				}
+				u.RawQuery = q.Encode()
+				return u.String()
 			}
-			u.RawQuery = q.Encode()
-			return u.String()
 		}
 	}
 	q := url.Values{}
 	q.Set("Static", "true")
 	if mediaSourceID != "" {
 		q.Set("MediaSourceId", mediaSourceID)
+	}
+	if effDev := firstNonEmptyMP(preservedDeviceID, deviceID); effDev != "" {
+		q.Set("DeviceId", effDev)
+	}
+	if preservedPlaySessionID != "" {
+		q.Set("PlaySessionId", preservedPlaySessionID)
 	}
 	q.Set("neo_sig", neoSig)
 	if apiKey != "" {
@@ -386,6 +417,15 @@ func buildDirectStreamURL(prefix, itemID, mediaSourceID, container, neoSig, apiK
 		ext = "mkv"
 	}
 	return fmt.Sprintf("%s/Videos/%s/stream.%s?%s", prefix, itemID, ext, q.Encode())
+}
+
+func firstNonEmptyMP(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // handleItemDetail 处理 GET (/emby)?/Users/{uid}/Items/{id}：
