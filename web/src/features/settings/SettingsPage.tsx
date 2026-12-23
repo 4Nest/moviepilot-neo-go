@@ -1165,7 +1165,7 @@ export default function SettingsPage() {
         tv: tvOrder,
       }
     },
-    enabled: activeTab === 'subscribe' || activeTab === 'rule' || filterModal.open,
+    enabled: activeTab === 'subscribe' || activeTab === 'rule' || activeTab === 'directory' || filterModal.open,
     staleTime: 60_000,
   })
 
@@ -3615,6 +3615,7 @@ export default function SettingsPage() {
                       directory={dir}
                       index={idx}
                       storages={storages}
+                      categoryOptionsByType={categoryOptionsByType}
                       defaultExpanded={newlyAddedDirIdx === idx}
                       saving={savingSection === `dir-${idx}`}
                       resetVersion={dirResetVersion}

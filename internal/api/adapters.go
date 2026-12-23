@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -4206,29 +4207,89 @@ func decodeWorkflowFromRow(row *db.WorkflowRow) (*workflow.Workflow, error) {
 
 // ==================== 9. Phase 2 配置加载辅助（NeoLex v2 / TSLM / StructuredFilterProfiles） ====================
 
-// DefaultCategoryYAML 提供二级分类 category.yaml 的标准内置兜底模板。
-const DefaultCategoryYAML = `movie:
-  动画电影:
-    genre_ids: '16'
-  华语电影:
-    original_language: 'zh,cn,bo,za'
-  外语电影:
+// CategoryConfigKey 为数据库 systemconfig 存储结构化有序二级分类配置的单一真源键名。
+const CategoryConfigKey = "CategoryConfig"
 
-tv:
-  国漫:
-    genre_ids: '16'
-    origin_country: 'CN,TW,HK'
-  日番:
-    genre_ids: '16'
-    origin_country: 'JP'
-  国产剧:
-    origin_country: 'CN,TW,HK'
-  欧美剧:
-    origin_country: 'US,FR,GB,DE,ES,IT,NL,PT,RU,UK'
-  日韩剧:
-    origin_country: 'JP,KP,KR,TH,IN,SG'
-  未分类:
-`
+// CategoryYAMLConfigKey 为历史兼容的 YAML 原文配置键名（仅作启动升级兼容读取）。
+const CategoryYAMLConfigKey = "CategoryYAML"
+
+// DefaultCategoryYAML 提供二级分类的标准内置默认 YAML（统一由 metainfo 单一权威预设源生成）。
+var DefaultCategoryYAML = metainfo.DefaultCategoryYAML()
+
+// LoadCategoryMatcherOnStartup 按「DB CategoryConfig -> 历史 DB CategoryYAML -> 存量磁盘 category.yaml 一次性自动迁移 -> 内置标准预设」顺序初始化二级分类器。
+// 全新安装不再自动向磁盘写入 category.yaml；存量迁移后保留原磁盘文件不删以便回退。
+func LoadCategoryMatcherOnStartup(ctx context.Context, database *db.DB, configDir string, logger *slog.Logger) (*metainfo.CategoryMatcher, error) {
+	// 1. 优先读取 DB 结构化真源 CategoryConfig
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, CategoryConfigKey); err == nil && ok && raw != nil {
+			if cfg, found, perr := metainfo.ParseCategoryConfigFromAny(raw); perr == nil && found {
+				return metainfo.NewCategoryMatcherFromConfig(cfg, metainfo.CategorySourceDB)
+			} else if perr != nil && logger != nil {
+				logger.WarnContext(ctx, "解析数据库二级分类 CategoryConfig 失败，尝试回退加载", "error", perr.Error())
+			}
+		}
+
+		// 2. 兼容读取历史 DB CategoryYAML，并归一化升级写入 CategoryConfig
+		if rawYAML, ok, err := database.GetConfig(ctx, CategoryYAMLConfigKey); err == nil && ok && rawYAML != nil {
+			if str, isStr := rawYAML.(string); isStr && strings.TrimSpace(str) != "" {
+				if cfg, perr := metainfo.ParseCategoryYAML(str); perr == nil {
+					if clean, verr := metainfo.ValidateAndNormalizeCategoryConfig(cfg); verr == nil {
+						_ = database.SetConfig(ctx, CategoryConfigKey, metainfo.CategoryConfigPayload{
+							Version: 1,
+							Movie:   clean.Movie,
+							TV:      clean.TV,
+						})
+						m, merr := metainfo.NewCategoryMatcherFromYAML(str)
+						if merr == nil {
+							m.SetSource(metainfo.CategorySourceDB)
+							return m, nil
+						}
+					}
+				} else if logger != nil {
+					logger.WarnContext(ctx, "解析历史数据库 CategoryYAML 失败，尝试回退加载", "error", perr.Error())
+				}
+			}
+		}
+	}
+
+	// 3. 若 DB 无记录且存在存量磁盘 <CONFIG_DIR>/category.yaml，执行一次性自动迁移入库（保留原文件）
+	if strings.TrimSpace(configDir) != "" {
+		legacyPath := filepath.Join(configDir, "category.yaml")
+		if data, err := os.ReadFile(legacyPath); err == nil {
+			rawStr := string(data)
+			if cfg, perr := metainfo.ParseCategoryYAML(rawStr); perr == nil {
+				if clean, verr := metainfo.ValidateAndNormalizeCategoryConfig(cfg); verr == nil {
+					if database != nil {
+						if serr := database.SetConfig(ctx, CategoryConfigKey, metainfo.CategoryConfigPayload{
+							Version: 1,
+							Movie:   clean.Movie,
+							TV:      clean.TV,
+						}); serr != nil && logger != nil {
+							logger.WarnContext(ctx, "自动迁移存量 category.yaml 写入数据库失败，本次仅加载到内存", "error", serr.Error())
+						}
+					}
+					if logger != nil {
+						logger.InfoContext(ctx, "已从存量 category.yaml 自动迁移二级分类策略至数据库（原文件保留）",
+							"movie_rules", len(clean.Movie),
+							"tv_rules", len(clean.TV),
+						)
+					}
+					m, merr := metainfo.NewCategoryMatcherFromYAML(rawStr)
+					if merr == nil {
+						m.SetSource(metainfo.CategorySourceMigratedYAML)
+						return m, nil
+					}
+					return metainfo.NewCategoryMatcherFromConfig(clean, metainfo.CategorySourceMigratedYAML)
+				}
+			} else if logger != nil {
+				logger.WarnContext(ctx, "存量 category.yaml 校验失败，已安全回退内置标准二级分类预设", "error", perr.Error())
+			}
+		}
+	}
+
+	// 4. 全新安装或无有效外部配置：直接加载内置 standard 预设入内存，不向磁盘写盘
+	return metainfo.NewCategoryMatcherFromConfig(metainfo.DefaultCategoryConfig(), metainfo.CategorySourceBuiltin)
+}
 
 // LoadNeoLexOptions 从数据库 systemconfig 读取 NeoLex v2 词表与变体/集数规则配置。
 func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptions {

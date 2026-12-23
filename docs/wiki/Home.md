@@ -13,7 +13,7 @@
 | [快速部署与数据库配置](01-Quick-Start.md) | Docker Compose、Docker CLI、SQLite 与 PostgreSQL 17 选型、初始密码与版本升级 |
 | [多云存储指南（115 &amp; 移动云盘）](02-Cloud-Storage-115-and-139.md) | 115 OpenAPI/Cookie 双通道、CloudGuard 防风控、`/TempStream` 多端并发播放、移动云盘 `u139` 新旧版配置与 15 天自动续期 |
 | [STRM 与 Neo-Warp 302 播放](03-STRM-and-Neo-Warp-302.md) | 清爽 `/redirect` URL 与 HMAC 签名、防误删 `sync_clean`、5ms MediaInfo、Neo-Warp Emby/Jellyfin 302 反代与媒体服联动 |
-| [订阅、分类与自动整理](04-Subscribe-and-Transfer.md) | `category.yaml` 二级分类、多版本订阅、洗版替旧、添加订阅后自动弹编辑开关、BDMV 原盘与伴生字幕 |
+| [订阅、分类与自动整理](04-Subscribe-and-Transfer.md) | 内置可视化二级分类（含 V2 `category.yaml` 自动迁移与导入导出）、多版本订阅、洗版替旧、添加订阅后自动弹编辑开关、BDMV 原盘与伴生字幕 |
 | [插件生态与 MCP 接入](05-Plugins-and-MCP.md) | `RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward`、`SmartRename` 六款官方插件说明、UDS 隔离安全模型与 `/api/v1/mcp` 接入 |
 | [安全护栏与运维排障](06-Security-and-Operations.md) | Webhook Fail-Closed、SSRF/CORS/本地目录保护、日志作用域、PostgreSQL 维护与常见问题排查 |
 

@@ -21,7 +21,7 @@
 ## 核心能力
 
 - **一体化单二进制工作台**：Go 1.27（`CGO_ENABLED=0`）内嵌 React 19 + Tailwind v4 前端，提供 `linux/amd64` / `linux/arm64` 镜像；原生支持 SQLite（WAL）与 PostgreSQL 17，配备可自由拖拽/显隐的 12 列 Bento 仪表板与移动端 PWA。
-- **可解释的识别、订阅与洗版**：自研 NeoLex 词法解析与四源元数据聚合（TMDB / 豆瓣 / Bangumi / AniList）；支持 `category.yaml` 二级分类、多版本订阅隔离、媒体库查重防重、洗版自动替旧，以及每轮可追溯的**决策记录**。
+- **可解释的识别、订阅与洗版**：自研 NeoLex 词法解析与四源元数据聚合（TMDB / 豆瓣 / Bangumi / AniList）；内置数据库存储与纯 WebUI 可视化二级分类编排（支持多级 `/` 目录、预设切换与 V2 `category.yaml` 自动迁移/导入导出）、多版本订阅隔离、媒体库查重防重、洗版自动替旧，以及每轮可追溯的**决策记录**。
 - **多云原生存取（115 & 移动云盘）**：原生打通 **115 网盘**（OpenAPI + Cookie 双通道、CloudGuard 阶梯冷却、`/TempStream` 多端并发播放、LifeEvent 增量同步）与 **中国移动云盘（`u139`）**（新旧个人云、SHA256 秒传、15 天令牌自动续期、回收站安全删）。
 - **清爽 STRM 与 Neo-Warp 302 秒播**：生成零冗余参数的清爽 `.strm` 尾段路径（HMAC-SHA256 验签），本地伴生字幕无损跟随，入库 5ms MediaInfo 预探测，内置 Emby / Jellyfin 302 反代与两级预热，联动 Emby / Jellyfin / Plex 局部刷新与同步删片。
 - **工作流、插件隔离与 MCP**：内置拖拽式可视化工作流、独立子进程 + Unix Socket 权限隔离插件生态（官方插件商店提供 `RankSubscribe`、`SeedCleaner`、`EmbyUserManager`、`DoubanRankPlus`、`WeChatForward`、`SmartRename` 六款签名认证 Go 插件按需安装与升级），提供个人密钥细粒度授权的 `/api/v1/mcp` 接入，以及 Passkey / TOTP、多作用域实时日志与全站一键隐私模糊。
@@ -56,7 +56,7 @@ docker compose up -d
 1. **先只读盘点，确认后再动手**：先收集现有容器配置（兼容 Docker Compose、Unraid/群晖模板或 `docker run`）、网络模式、挂载路径、数据库类型、环境变量、`/config/app.env` 键清单和端口，输出「迁移方案与字段变更对照表」，待我回复确认后再停止或重建容器。
 2. **按数据库类型执行一致性备份**：
    - 先备份原 `docker-compose.yml`（或 `docker inspect <旧容器名>`）；
-   - **SQLite**：必须**先停旧容器（`docker stop`）再完整备份 `/config`**（包含 `user.db`、`user.db-wal`、`user.db-shm`、`app.env`、`category.yaml`），杜绝在写入期间热拷贝导致 WAL 备份损坏；
+   - **SQLite**：必须**先停旧容器（`docker stop`）再完整备份 `/config`**（包含 `user.db`、`user.db-wal`、`user.db-shm`、`app.env` 及存量 `category.yaml`——新版本启动会自动一次性迁移存量 `category.yaml` 至数据库并保留原文件），杜绝在写入期间热拷贝导致 WAL 备份损坏；
    - **PostgreSQL**：先执行 `pg_dump -Fc` 全量逻辑导出，再停旧容器。
 3. **零破坏与零泄密**：严禁改动下载目录与媒体库文件；输出中对所有密码、Cookie、`SECRET_KEY`、`RESOURCE_SECRET_KEY`、`API_TOKEN` 与云盘凭据脱敏。
 4. **保留一键回滚**：旧容器仅 `stop` 并建议重命名为 `-legacy-backup`，不直接删除；同时给出精确回滚命令（停新容器 → 还原备份的 `/config` 或 `pg_restore` → 重启旧容器）。

@@ -1,9 +1,12 @@
 package metainfo
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,7 +16,16 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
-const maxCategoryRangeSpan = 1000
+const (
+	maxCategoryRangeSpan = 1000
+
+	// CategorySourceDB 表示当前生效配置来源于数据库 systemconfig("CategoryConfig")。
+	CategorySourceDB = "db"
+	// CategorySourceMigratedYAML 表示本次启动从存量磁盘 category.yaml 自动一次性迁移入库。
+	CategorySourceMigratedYAML = "migrated_yaml"
+	// CategorySourceBuiltin 表示当前生效配置直接来源于内置标准预设（无 DB 与磁盘覆写）。
+	CategorySourceBuiltin = "builtin"
+)
 
 // CategoryRule 描述单个二级分类及其多维度匹配条件（保序存储）。
 type CategoryRule struct {
@@ -21,18 +33,42 @@ type CategoryRule struct {
 	Conditions map[string]string `json:"conditions,omitempty"`
 }
 
-// CategoryConfig 描述 category.yaml 的有序电影/剧集二级分类策略。
+// CategoryConfig 描述有序电影/剧集二级分类策略。
 type CategoryConfig struct {
 	Movie []CategoryRule `json:"movie"`
 	TV    []CategoryRule `json:"tv"`
 }
 
-// CategoryMatcher 负责加载、校验、原子保存并执行 category.yaml 多维度二级分类。
+// CategoryConfigPayload 描述落库到 systemconfig("CategoryConfig") 的结构化 JSON 载荷。
+type CategoryConfigPayload struct {
+	Version int            `json:"version"`
+	Movie   []CategoryRule `json:"movie"`
+	TV      []CategoryRule `json:"tv"`
+}
+
+// CategoryMatcher 负责加载、校验、原子保存并执行多维度二级分类。
 type CategoryMatcher struct {
 	mu       sync.RWMutex
 	filePath string
 	rawYAML  string
+	source   string
 	config   CategoryConfig
+}
+
+// NewCategoryMatcherFromConfig 从结构化有序配置构造纯内存二级分类器。
+func NewCategoryMatcherFromConfig(cfg CategoryConfig, source string) (*CategoryMatcher, error) {
+	clean, err := ValidateAndNormalizeCategoryConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(source) == "" {
+		source = CategorySourceBuiltin
+	}
+	return &CategoryMatcher{
+		rawYAML: RenderCategoryYAML(clean),
+		source:  source,
+		config:  clean,
+	}, nil
 }
 
 // NewCategoryMatcherFromYAML 从 YAML 原文构造二级分类器。
@@ -43,13 +79,14 @@ func NewCategoryMatcherFromYAML(rawYAML string) (*CategoryMatcher, error) {
 	}
 	return &CategoryMatcher{
 		rawYAML: rawYAML,
+		source:  CategorySourceDB,
 		config:  cfg,
 	}, nil
 }
 
-// NewCategoryMatcherFromFile 从文件路径加载二级分类策略（若不存在且提供默认模板原文，则自动初始化落盘）。
+// NewCategoryMatcherFromFile 从文件路径加载二级分类策略（保留用于文件级单测与显式磁盘模式兼容）。
 func NewCategoryMatcherFromFile(filePath string, defaultYAML string) (*CategoryMatcher, error) {
-	m := &CategoryMatcher{filePath: filePath}
+	m := &CategoryMatcher{filePath: filePath, source: CategorySourceMigratedYAML}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) && defaultYAML != "" {
@@ -57,6 +94,7 @@ func NewCategoryMatcherFromFile(filePath string, defaultYAML string) (*CategoryM
 				return nil, werr
 			}
 			data = []byte(defaultYAML)
+			m.source = CategorySourceBuiltin
 		} else {
 			return nil, err
 		}
@@ -68,6 +106,205 @@ func NewCategoryMatcherFromFile(filePath string, defaultYAML string) (*CategoryM
 	m.rawYAML = string(data)
 	m.config = cfg
 	return m, nil
+}
+
+// ValidateAndNormalizeCategoryConfig 对结构化二级分类配置执行路径安全、条件键与同分区重名校验，并返回干净的深拷贝。
+func ValidateAndNormalizeCategoryConfig(cfg CategoryConfig) (CategoryConfig, error) {
+	if len(cfg.Movie)+len(cfg.TV) == 0 {
+		return CategoryConfig{}, fmt.Errorf("二级分类策略至少需要定义 1 个分类")
+	}
+	validateSection := func(section string, in []CategoryRule) ([]CategoryRule, error) {
+		out := make([]CategoryRule, 0, len(in))
+		seen := make(map[string]struct{}, len(in))
+		for _, r := range in {
+			name, _, err := domain.ValidateCategoryPath(r.Name)
+			if err != nil {
+				return nil, fmt.Errorf("%s 下的%w", section, err)
+			}
+			if _, dup := seen[name]; dup {
+				return nil, fmt.Errorf("%s 下存在重复的二级分类名称 %q", section, name)
+			}
+			seen[name] = struct{}{}
+			var cleanConds map[string]string
+			if len(r.Conditions) > 0 {
+				for rawK, rawV := range r.Conditions {
+					ck := strings.TrimSpace(rawK)
+					if !isValidCategoryConditionKey(ck) {
+						return nil, fmt.Errorf("二级分类 %q 包含非法的条件键 %q", name, ck)
+					}
+					cv := strings.TrimSpace(rawV)
+					if cv == "" {
+						continue
+					}
+					if cleanConds == nil {
+						cleanConds = make(map[string]string, len(r.Conditions))
+					}
+					cleanConds[ck] = cv
+				}
+			}
+			out = append(out, CategoryRule{
+				Name:       name,
+				Conditions: cleanConds,
+			})
+		}
+		return out, nil
+	}
+	movie, err := validateSection("movie", cfg.Movie)
+	if err != nil {
+		return CategoryConfig{}, err
+	}
+	tv, err := validateSection("tv", cfg.TV)
+	if err != nil {
+		return CategoryConfig{}, err
+	}
+	return CategoryConfig{Movie: movie, TV: tv}, nil
+}
+
+// ParseCategoryConfigFromAny 将数据库 systemconfig 读取到的任意 JSON 对象解析并校验为有序 CategoryConfig。
+func ParseCategoryConfigFromAny(raw any) (CategoryConfig, bool, error) {
+	if raw == nil {
+		return CategoryConfig{}, false, nil
+	}
+	var payload struct {
+		Version    int            `json:"version"`
+		Movie      []CategoryRule `json:"movie"`
+		TV         []CategoryRule `json:"tv"`
+		MovieRules []CategoryRule `json:"movie_rules"`
+		TVRules    []CategoryRule `json:"tv_rules"`
+	}
+	switch v := raw.(type) {
+	case CategoryConfig:
+		clean, err := ValidateAndNormalizeCategoryConfig(v)
+		return clean, err == nil, err
+	case CategoryConfigPayload:
+		clean, err := ValidateAndNormalizeCategoryConfig(CategoryConfig{Movie: v.Movie, TV: v.TV})
+		return clean, err == nil, err
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return CategoryConfig{}, false, nil
+		}
+		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+			return CategoryConfig{}, false, err
+		}
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return CategoryConfig{}, false, err
+		}
+		if err := json.Unmarshal(b, &payload); err != nil {
+			return CategoryConfig{}, false, err
+		}
+	}
+	movie := payload.Movie
+	if len(movie) == 0 && len(payload.MovieRules) > 0 {
+		movie = payload.MovieRules
+	}
+	tv := payload.TV
+	if len(tv) == 0 && len(payload.TVRules) > 0 {
+		tv = payload.TVRules
+	}
+	if len(movie)+len(tv) == 0 {
+		return CategoryConfig{}, false, nil
+	}
+	clean, err := ValidateAndNormalizeCategoryConfig(CategoryConfig{Movie: movie, TV: tv})
+	if err != nil {
+		return CategoryConfig{}, false, err
+	}
+	return clean, true, nil
+}
+
+// RenderCategoryYAML 将有序 CategoryConfig 渲染为严格保序、兼容 V2 的规范 YAML 文本。
+func RenderCategoryYAML(cfg CategoryConfig) string {
+	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	appendSection := func(sectionName string, rules []CategoryRule) {
+		secNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		for _, rule := range rules {
+			nameNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: rule.Name}
+			if len(rule.Conditions) == 0 {
+				secNode.Content = append(secNode.Content, nameNode, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"})
+				continue
+			}
+			condMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			keys := orderedCategoryConditionKeys(rule.Conditions)
+			for _, k := range keys {
+				v := strings.TrimSpace(rule.Conditions[k])
+				if v == "" {
+					continue
+				}
+				valNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v}
+				if shouldSingleQuoteCategoryValue(v) {
+					valNode.Style = yaml.SingleQuotedStyle
+				}
+				condMap.Content = append(condMap.Content,
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+					valNode,
+				)
+			}
+			if len(condMap.Content) == 0 {
+				secNode.Content = append(secNode.Content, nameNode, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"})
+			} else {
+				secNode.Content = append(secNode.Content, nameNode, condMap)
+			}
+		}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: sectionName},
+			secNode,
+		)
+	}
+	if len(cfg.Movie) > 0 || len(cfg.TV) == 0 {
+		appendSection("movie", cfg.Movie)
+	}
+	if len(cfg.TV) > 0 || len(cfg.Movie) == 0 {
+		appendSection("tv", cfg.TV)
+	}
+	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	_ = enc.Encode(doc)
+	_ = enc.Close()
+	return buf.String()
+}
+
+func orderedCategoryConditionKeys(conds map[string]string) []string {
+	priority := map[string]int{
+		"genre_ids":            1,
+		"origin_country":       2,
+		"production_countries": 3,
+		"original_language":    4,
+		"release_year":         5,
+	}
+	keys := make([]string, 0, len(conds))
+	for k := range conds {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		pi, oki := priority[keys[i]]
+		pj, okj := priority[keys[j]]
+		if oki && okj {
+			return pi < pj
+		}
+		if oki != okj {
+			return oki
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
+}
+
+func shouldSingleQuoteCategoryValue(v string) bool {
+	if v == "" {
+		return false
+	}
+	if isAllASCIIDigits(v) {
+		return true
+	}
+	if strings.ContainsAny(v, ",!:#{}[]&*?|-<>=%@`") {
+		return true
+	}
+	low := strings.ToLower(v)
+	return low == "true" || low == "false" || low == "null" || low == "yes" || low == "no"
 }
 
 // ParseCategoryYAML 使用 yaml.Node 严格保序解析并深度校验 movie / tv 二级分类定义。
@@ -215,23 +452,84 @@ func formatYAMLValue(node *yaml.Node) string {
 	}
 }
 
-// Config 返回当前只读分类配置快照。
+// Config 返回当前只读分类配置深拷贝快照。
 func (m *CategoryMatcher) Config() CategoryConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.config
+	return CloneCategoryConfig(m.config)
 }
 
-// RawYAML 返回当前 YAML 原文（保留注释）。
-func (m *CategoryMatcher) RawYAML() string {
+// Source 返回当前生效配置的来源标识（db | migrated_yaml | builtin）。
+func (m *CategoryMatcher) Source() string {
+	if m == nil {
+		return CategorySourceBuiltin
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.rawYAML
+	if strings.TrimSpace(m.source) == "" {
+		return CategorySourceBuiltin
+	}
+	return m.source
 }
 
-// SaveRawYAML 校验、原子保存并热重载 category.yaml（写入前备份 .bak）。
+// SetSource 更新当前配置来源标识（例如迁移或持久化后刷新）。
+func (m *CategoryMatcher) SetSource(source string) {
+	if m == nil || strings.TrimSpace(source) == "" {
+		return
+	}
+	m.mu.Lock()
+	m.source = strings.TrimSpace(source)
+	m.mu.Unlock()
+}
+
+// RenderYAML 基于当前内存有序配置实时渲染规范保序 YAML。
+func (m *CategoryMatcher) RenderYAML() string {
+	if m == nil {
+		return DefaultCategoryYAML()
+	}
+	m.mu.RLock()
+	cfg := CloneCategoryConfig(m.config)
+	m.mu.RUnlock()
+	return RenderCategoryYAML(cfg)
+}
+
+// RawYAML 返回当前 YAML 文本（若通过原始 YAML 写入则保留注释，否则实时渲染规范 YAML）。
+func (m *CategoryMatcher) RawYAML() string {
+	if m == nil {
+		return DefaultCategoryYAML()
+	}
+	m.mu.RLock()
+	raw := m.rawYAML
+	cfg := m.config
+	m.mu.RUnlock()
+	if strings.TrimSpace(raw) != "" {
+		return raw
+	}
+	return RenderCategoryYAML(cfg)
+}
+
+// SaveConfig 校验、归一化并原子热重载结构化二级分类配置（不写入磁盘文件）。
+func (m *CategoryMatcher) SaveConfig(cfg CategoryConfig) error {
+	clean, err := ValidateAndNormalizeCategoryConfig(cfg)
+	if err != nil {
+		return err
+	}
+	rendered := RenderCategoryYAML(clean)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.config = clean
+	m.rawYAML = rendered
+	m.source = CategorySourceDB
+	return nil
+}
+
+// SaveRawYAML 校验、原子保存并热重载 YAML 格式二级分类（若显式绑定了磁盘文件则保留 .bak 原子写盘兼容）。
 func (m *CategoryMatcher) SaveRawYAML(raw string) error {
 	cfg, err := ParseCategoryYAML(raw)
+	if err != nil {
+		return err
+	}
+	clean, err := ValidateAndNormalizeCategoryConfig(cfg)
 	if err != nil {
 		return err
 	}
@@ -243,7 +541,8 @@ func (m *CategoryMatcher) SaveRawYAML(raw string) error {
 		}
 	}
 	m.rawYAML = raw
-	m.config = cfg
+	m.config = clean
+	m.source = CategorySourceDB
 	return nil
 }
 

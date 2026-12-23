@@ -197,9 +197,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if opts.Filter != nil {
 		torrentFilter = opts.Filter
 	}
-	catMatcher, catErr := metainfo.NewCategoryMatcherFromFile(filepath.Join(boot.ConfigDir, "category.yaml"), api.DefaultCategoryYAML)
+	catMatcher, catErr := api.LoadCategoryMatcherOnStartup(ctx, database, boot.ConfigDir, sysLog)
 	if catErr != nil {
-		sysLog.WarnContext(ctx, "初始化二级分类 category.yaml 警告", "error", catErr.Error())
+		sysLog.WarnContext(ctx, "初始化二级分类策略警告", "error", catErr.Error())
 	}
 	localProber := metainfo.NewLocalProber(metainfo.ProbeOptions{})
 
@@ -4328,13 +4328,13 @@ func bindConfigHotReload(
 				}
 			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
-			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "CategoryYAML":
+			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "CategoryYAML", api.CategoryConfigKey:
 				if database != nil {
 					var activeCatMatcher *metainfo.CategoryMatcher
 					if apiServer != nil {
 						activeCatMatcher = apiServer.Deps().CategoryMatcher
 					}
-					if key != "CategoryYAML" {
+					if key != "CategoryYAML" && key != api.CategoryConfigKey {
 						localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 						applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
 					}
@@ -6645,14 +6645,28 @@ func collectStrmCategoryProtectedBoundaryDirs(
 			addCat(r.Name)
 		}
 	} else if database != nil {
-		if raw, ok, err := database.GetConfig(ctx, "CategoryYAML"); err == nil && ok {
-			if str, isStr := raw.(string); isStr && strings.TrimSpace(str) != "" {
-				if parsed, perr := metainfo.ParseCategoryYAML(str); perr == nil {
-					for _, r := range parsed.Movie {
-						addCat(r.Name)
-					}
-					for _, r := range parsed.TV {
-						addCat(r.Name)
+		loadedFromDB := false
+		if raw, ok, err := database.GetConfig(ctx, api.CategoryConfigKey); err == nil && ok && raw != nil {
+			if parsed, found, perr := metainfo.ParseCategoryConfigFromAny(raw); perr == nil && found {
+				for _, r := range parsed.Movie {
+					addCat(r.Name)
+				}
+				for _, r := range parsed.TV {
+					addCat(r.Name)
+				}
+				loadedFromDB = true
+			}
+		}
+		if !loadedFromDB {
+			if raw, ok, err := database.GetConfig(ctx, "CategoryYAML"); err == nil && ok {
+				if str, isStr := raw.(string); isStr && strings.TrimSpace(str) != "" {
+					if parsed, perr := metainfo.ParseCategoryYAML(str); perr == nil {
+						for _, r := range parsed.Movie {
+							addCat(r.Name)
+						}
+						for _, r := range parsed.TV {
+							addCat(r.Name)
+						}
 					}
 				}
 			}

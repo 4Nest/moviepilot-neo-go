@@ -1,30 +1,14 @@
 # 订阅、分类与自动整理
 
-## 1. 二级分类策略（`category.yaml`）
+## 1. 二级分类策略（内置可视化编排）
 
-系统启动时自动加载 `/config/category.yaml`（可在 **设置 → 词表与分类** 在线编辑并热重载），按声明顺序自上而下匹配：
+二级分类策略已**内置于数据库**并支持实时热生效，无需再手动维护 `/config/category.yaml`。全新安装开箱自带「标准默认」与「动漫精细」两套预设；若从 V2 升级且存在存量 `/config/category.yaml`，首次启动将自动一次性迁移入库并保留原文件以便回退。
 
-```yaml
-movie:
-  动画电影:
-    genre_ids: '16'
-  华语电影:
-    original_language: zh,cn
-  外语电影: {}
+在 **设置 → 存储与目录 → 目录整理流水线 → 二级分类** 可纯可视化编排：
 
-tv:
-  国漫:
-    genre_ids: '16'
-    origin_country: CN,TW,HK
-  日番:
-    genre_ids: '16'
-    origin_country: JP,KR
-  国产剧:
-    origin_country: CN,TW,HK
-  日韩剧:
-    origin_country: JP,KR,TH,IN,SG
-  欧美剧: {}
-```
+- **保序优先匹配与兜底保护**：支持上移/下移调整匹配优先级、内联重命名（支持 `/` 多级路径如 `剧集/华语剧集`），未配置条件的规则自动标记为兜底分类，新增分类自动插入兜底项之前；
+- **条件可视化勾选**：按电影/剧集提供 TMDB 类型、出品国家/地区、原始语言中文多选 Chip 与「包含 / 排除（`!`）」切换、发行年份区间，以及高级条件折叠区（无损保留任意其他 TMDB 一级字段）；
+- **预设与 V2 兼容**：支持一键切换内置预设，并随时导入或导出标准 `category.yaml`（兼容 MoviePilot V2 规则文件）。
 
 - 详情页、新建订阅与通知推送均基于完整 TMDB 元数据（`origin_country`、`original_language`、`genre_ids`、`release_year`）计算二级分类；缺乏元数据时绝不盲落末尾兜底项，回退为一级类型（`电影` / `电视剧`）。
 

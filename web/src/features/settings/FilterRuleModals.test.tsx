@@ -360,9 +360,18 @@ describe('FilterRuleGroupModal dynamic nested slash categories (Issue #270 AC-3.
       defaultOptions: { queries: { retry: false } },
     })
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
-    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { content: 'tv:\n  剧集/华语剧集:\n    origin_country: CN\n' },
-    } as never)
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'media/category/config') {
+        return {
+          data: {
+            source: 'db',
+            movie_rules: [{ name: '电影/华语电影', conditions: { original_language: 'zh' } }],
+            tv_rules: [{ name: '剧集/华语剧集', conditions: { origin_country: 'CN' } }],
+          },
+        } as never
+      }
+      return { data: {} } as never
+    })
     const putSpy = vi.spyOn(api, 'put').mockResolvedValue({
       success: true,
       message: 'ok',
@@ -382,7 +391,13 @@ describe('FilterRuleGroupModal dynamic nested slash categories (Issue #270 AC-3.
       fireEvent.click(screen.getByRole('button', { name: /保存分类/ }))
 
       await waitFor(() => {
-        expect(putSpy).toHaveBeenCalledWith('media/category/config/raw', expect.any(Object))
+        expect(putSpy).toHaveBeenCalledWith(
+          'media/category/config',
+          expect.objectContaining({
+            movie_rules: [{ name: '电影/华语电影', conditions: { original_language: 'zh' } }],
+            tv_rules: [{ name: '剧集/华语剧集', conditions: { origin_country: 'CN' } }],
+          }),
+        )
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['media', 'category', 'config'] })
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['media', 'category', 'raw'] })
       })
