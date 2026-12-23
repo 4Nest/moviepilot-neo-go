@@ -317,4 +317,117 @@ describe('StrmManagementTab 搜索防抖、IME 组合态与 AbortSignal 回归�
       await screen.findByText('仅补充未在整理目录中的存量云盘路径（115 / 移动云盘）'),
     ).toBeTruthy()
   })
+
+  it('Issue 283: 失败记录完整展示诊断错误、概览支持显式重试失败且 heal 异常使用警告提示', async () => {
+    const diagError =
+      '远端文件首段全为零字节（疑似未下载完整、稀疏预分配或源文件头部损坏） [HTTP 206, content_range=bytes 0-4095/104857600, bytes_read=4096, head_hex=00000000000000000000000000000000]'
+
+    vi.spyOn(api, 'get').mockImplementation(((endpoint: string) => {
+      if (endpoint === 'cloud/strm/overview') {
+        return Promise.resolve({
+          data: {
+            config: { strm_output_dir: '/media/strm' },
+            mappings: [],
+            custom_mappings: [],
+            total_strm: 2,
+            mediainfo_ready: 1,
+            mediainfo_pending: 0,
+            mediainfo_failed: 1,
+            generate_status: {
+              running: false,
+              mode: 'incremental',
+              mappings_total: 0,
+              mappings_done: 0,
+              scanned_dirs: 0,
+              scanned_files: 0,
+              created: 0,
+              updated: 0,
+              unchanged: 0,
+              skipped_bdmv: 0,
+              skipped_staging: 0,
+              cleaned_orphans: 0,
+              errors: 0,
+            },
+          },
+        })
+      }
+      if (endpoint === 'cloud/strm/audit') {
+        return Promise.resolve({ libraries: [] })
+      }
+      if (endpoint === 'cloud/strm/records') {
+        return Promise.resolve({
+          items: [
+            {
+              id: 301,
+              media_rel_path: 'Movies/Sample/BrokenHeader.mkv',
+              cloud_path: '/media/Movies/Sample/BrokenHeader.mkv',
+              source: 'u115',
+              pick_code: 'pc_broken_301',
+              file_size: 104857600,
+              mediainfo_status: 'failed',
+              mediainfo_error: diagError,
+            },
+          ],
+        })
+      }
+      return Promise.resolve({})
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(((endpoint: string, body?: unknown) => {
+      if (endpoint === 'cloud/strm/mediainfo/backfill') {
+        return Promise.resolve({
+          success: true,
+          message: 'P2 MediaInfo 补全（含重试失败）完成：成功 1 条，失败 0 条',
+          data: body,
+        })
+      }
+      if (endpoint === 'cloud/strm/records/action') {
+        return Promise.resolve({
+          success: true,
+          message: '云端文件入口存在，但 MediaInfo 内容头部校验失败（远端文件首段全为零字节），请核查源文件是否损坏或重新探测',
+          data: {
+            action: 'healthy',
+            mediainfo_status: 'failed',
+            mediainfo_error: diagError,
+          },
+        })
+      }
+      return Promise.resolve({ success: true })
+    }) as any)
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+
+    renderStrmTab()
+
+    // 1. 失败记录完整展示诊断错误文本且不使用 truncate 截断核心原因
+    const errText = await screen.findByText(diagError)
+    expect(errText).toBeTruthy()
+    expect(errText.className).not.toContain('truncate')
+
+    // 2. 点击概览区“探测异常 1 · 重试失败”显式发送 include_failed: true
+    const retryFailedBtn = await screen.findByRole('button', { name: /探测异常 1.*重试失败/ })
+    fireEvent.click(retryFailedBtn)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(postSpy).toHaveBeenCalledWith('cloud/strm/mediainfo/backfill', {
+      limit: 20,
+      include_failed: true,
+    })
+    expect(successSpy).toHaveBeenCalledWith('P2 MediaInfo 补全（含重试失败）完成：成功 1 条，失败 0 条')
+
+    // 3. 点击单条 heal 当后端返回 mediainfo_status=failed 时弹 warning 提示而非误导性绿色成功提示
+    const healBtn = screen.getByRole('button', { name: '重建本地 STRM' })
+    fireEvent.click(healBtn)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(postSpy).toHaveBeenCalledWith('cloud/strm/records/action', {
+      id: 301,
+      action: 'heal',
+    })
+    expect(warnSpy).toHaveBeenCalledWith(
+      '云端文件入口存在，但 MediaInfo 内容头部校验失败（远端文件首段全为零字节），请核查源文件是否损坏或重新探测',
+    )
+  })
 })

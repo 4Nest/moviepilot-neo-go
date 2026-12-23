@@ -1180,6 +1180,8 @@ type PlayHealResult struct {
 	Action          string `json:"action"` // healthy | refreshed_pickcode | dead_link | skipped
 	NewPickCode     string `json:"new_pick_code,omitempty"`
 	NewRemoteFileID string `json:"new_remote_file_id,omitempty"`
+	MediaInfoStatus string `json:"mediainfo_status,omitempty"`
+	MediaInfoError  string `json:"mediainfo_error,omitempty"`
 }
 
 type batchPlayOutcomeStore interface {

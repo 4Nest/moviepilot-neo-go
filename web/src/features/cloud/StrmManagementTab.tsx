@@ -379,7 +379,11 @@ export function StrmManagementTab({
   })
 
   const backfillMIMut = useMutation({
-    mutationFn: () => api.post<ApiWriteResult>('cloud/strm/mediainfo/backfill', { limit: 20 }),
+    mutationFn: (opts?: { includeFailed?: boolean }) =>
+      api.post<ApiWriteResult>('cloud/strm/mediainfo/backfill', {
+        limit: 20,
+        include_failed: Boolean(opts?.includeFailed),
+      }),
     onSuccess: res => {
       const errMsg = getFailureMsg(res, 'MediaInfo 补全失败')
       if (errMsg) {
@@ -425,7 +429,14 @@ export function StrmManagementTab({
         toast.error(errMsg)
         return
       }
-      toast.success(res?.message || '操作已完成')
+      if (
+        vars.action === 'heal' &&
+        (res?.data as { mediainfo_status?: string } | undefined)?.mediainfo_status === 'failed'
+      ) {
+        toast.warning(res?.message || '云端文件入口存在，但 MediaInfo 校验失败')
+      } else {
+        toast.success(res?.message || '操作已完成')
+      }
       if (vars.action === 'delete') {
         setDeleteTarget(null)
       }
@@ -583,11 +594,20 @@ export function StrmManagementTab({
               <DropdownMenuContent align="end">
                 <DropdownMenuItem
                   disabled={backfillMIMut.isPending}
-                  onSelect={() => backfillMIMut.mutate()}
+                  onSelect={() => backfillMIMut.mutate({ includeFailed: false })}
                 >
                   <Sparkles />
                   <span>补全 MediaInfo{miPending > 0 ? ` (${miPending})` : ''}</span>
                 </DropdownMenuItem>
+                {miFailed > 0 && (
+                  <DropdownMenuItem
+                    disabled={backfillMIMut.isPending}
+                    onSelect={() => backfillMIMut.mutate({ includeFailed: true })}
+                  >
+                    <RefreshCw />
+                    <span>重试失败 MediaInfo ({miFailed})</span>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem disabled={auditPending} onSelect={onTriggerAudit}>
                   <Activity />
                   <span>巡检死链与孤立文件</span>
@@ -648,13 +668,22 @@ export function StrmManagementTab({
                   <button
                     type="button"
                     disabled={backfillMIMut.isPending}
-                    onClick={() => backfillMIMut.mutate()}
+                    onClick={() => backfillMIMut.mutate({ includeFailed: false })}
                     className="mp-touch-target mp-text-ui font-medium text-[var(--status-warn)] hover:underline cursor-pointer disabled:opacity-50"
                   >
                     待补全 {miPending} · 立即补全
                   </button>
                 ) : miFailed > 0 ? (
-                  <span className="mp-text-ui font-medium text-[var(--status-err)]">探测异常 {miFailed}</span>
+                  <button
+                    type="button"
+                    disabled={backfillMIMut.isPending}
+                    onClick={() => backfillMIMut.mutate({ includeFailed: true })}
+                    className="mp-touch-target mp-text-ui font-medium text-[var(--status-err)] hover:underline cursor-pointer disabled:opacity-50 inline-flex items-center gap-1"
+                  >
+                    <span>探测异常 {miFailed}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>重试失败</span>
+                  </button>
                 ) : miMissing > 0 ? (
                   <span className="mp-text-ui font-medium text-[var(--status-warn)]">未就绪 {miMissing}</span>
                 ) : (
@@ -983,9 +1012,12 @@ export function StrmManagementTab({
                           <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
                         </div>
                         {miStatus === 'failed' && rec.mediainfo_error && (
-                          <div className="flex items-center gap-1 mp-text-ui text-[var(--status-err)] min-w-0" title={privacyMode ? undefined : rec.mediainfo_error}>
+                          <div
+                            className="flex items-start gap-1 mp-text-ui text-[var(--status-err)] min-w-0 leading-relaxed"
+                            title={privacyMode ? undefined : rec.mediainfo_error}
+                          >
                             <span className="shrink-0">失败原因：</span>
-                            <span className="truncate mp-privacy">{rec.mediainfo_error}</span>
+                            <span className="break-words whitespace-normal min-w-0 mp-privacy">{rec.mediainfo_error}</span>
                           </div>
                         )}
                       </div>

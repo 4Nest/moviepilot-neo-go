@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -586,34 +587,218 @@ func isPlainASCIIPayload(hdr []byte) bool {
 	return true
 }
 
-// probeLightweightHeader 纯 Go 毫秒级容器魔数检测（MKV / MP4 / MPEG-TS / AVI / FLV），
-// 仅在匹配真实视频容器魔数头时返回探测结果，绝不对非视频或损坏伪装文件硬编码兜底。
-func probeLightweightHeader(filePath string, fileSize int64) (*domain.StrmMediaInfo, error) {
+var asfHeaderMagic = []byte{
+	0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+	0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+}
+
+// detectVideoContainerMagic 识别常见视频容器魔数头（MKV / WebM / MP4 / MPEG-TS / AVI / FLV / ASF）。
+func detectVideoContainerMagic(hdr []byte) string {
+	switch {
+	case len(hdr) >= 4 && hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3:
+		if bytes.Contains(hdr, []byte("webm")) {
+			return "webm"
+		}
+		return "mkv"
+	case len(hdr) >= 8 && string(hdr[4:8]) == "ftyp":
+		return "mp4"
+	case len(hdr) >= 1 && hdr[0] == 0x47 && (len(hdr) < 189 || hdr[188] == 0x47) && !isPlainASCIIPayload(hdr):
+		return "ts"
+	case len(hdr) >= 12 && string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "AVI ":
+		return "avi"
+	case len(hdr) >= 4 && string(hdr[0:3]) == "FLV":
+		return "flv"
+	case len(hdr) >= len(asfHeaderMagic) && bytes.Equal(hdr[:len(asfHeaderMagic)], asfHeaderMagic):
+		return "asf"
+	default:
+		return ""
+	}
+}
+
+// cloudProbeDiag 保存云端 Range 探测的脱敏诊断摘要（严禁记录直链 URL 或签名参数）。
+type cloudProbeDiag struct {
+	HTTPStatus   int
+	ContentType  string
+	ContentRange string
+	BytesRead    int64
+	HeadHex      string
+}
+
+func sanitizeDiagHeaderValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7F {
+			return ' '
+		}
+		return r
+	}, v)
+	v = strings.TrimSpace(v)
+	// 防御性拦截可能夹带 URL 或查询参数的异常头值
+	lower := strings.ToLower(v)
+	if idx := strings.Index(lower, "http://"); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	} else if idx := strings.Index(lower, "https://"); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	if idx := strings.IndexByte(v, '?'); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	const maxLen = 80
+	if len(v) > maxLen {
+		v = v[:maxLen]
+	}
+	return v
+}
+
+func buildCloudProbeDiag(status int, contentType, contentRange string, bytesRead int64, sample []byte) cloudProbeDiag {
+	headLen := len(sample)
+	if headLen > 16 {
+		headLen = 16
+	}
+	headHex := ""
+	if headLen > 0 {
+		headHex = hex.EncodeToString(sample[:headLen])
+	}
+	return cloudProbeDiag{
+		HTTPStatus:   status,
+		ContentType:  sanitizeDiagHeaderValue(contentType),
+		ContentRange: sanitizeDiagHeaderValue(contentRange),
+		BytesRead:    bytesRead,
+		HeadHex:      headHex,
+	}
+}
+
+func (d cloudProbeDiag) summary() string {
+	parts := make([]string, 0, 5)
+	if d.HTTPStatus > 0 {
+		parts = append(parts, fmt.Sprintf("HTTP %d", d.HTTPStatus))
+	}
+	if d.ContentType != "" {
+		parts = append(parts, "content_type="+d.ContentType)
+	}
+	if d.ContentRange != "" {
+		parts = append(parts, "content_range="+d.ContentRange)
+	}
+	parts = append(parts, fmt.Sprintf("bytes_read=%d", d.BytesRead))
+	if d.HeadHex != "" {
+		parts = append(parts, "head_hex="+d.HeadHex)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (d cloudProbeDiag) logAttrs() []any {
+	attrs := []any{
+		"http_status", d.HTTPStatus,
+		"bytes_read", d.BytesRead,
+	}
+	if d.ContentType != "" {
+		attrs = append(attrs, "content_type", d.ContentType)
+	}
+	if d.ContentRange != "" {
+		attrs = append(attrs, "content_range", d.ContentRange)
+	}
+	if d.HeadHex != "" {
+		attrs = append(attrs, "head_hex", d.HeadHex)
+	}
+	return attrs
+}
+
+// isZeroFilledHeader 判断采样首段是否为全零填充：
+// 读取到非空数据且检查范围（首 64 字节，不足 64 字节则全部字节）全为 0x00 即判定为首段全零。
+func isZeroFilledHeader(sample []byte) bool {
+	if len(sample) == 0 {
+		return false
+	}
+	checkLen := len(sample)
+	if checkLen > 64 {
+		checkLen = 64
+	}
+	for i := 0; i < checkLen; i++ {
+		if sample[i] != 0x00 {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonVideoContentType(ct string) bool {
+	mimeType := strings.ToLower(strings.TrimSpace(ct))
+	if semi := strings.IndexByte(mimeType, ';'); semi >= 0 {
+		mimeType = strings.TrimSpace(mimeType[:semi])
+	}
+	switch mimeType {
+	case "text/html", "application/json", "text/plain", "application/xml", "text/xml", "application/xhtml+xml", "application/problem+json":
+		return true
+	}
+	return strings.HasSuffix(mimeType, "+json") || strings.HasSuffix(mimeType, "+xml")
+}
+
+func looksLikeNonVideoPayload(sample []byte) bool {
+	trimmed := bytes.TrimPrefix(sample, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimLeft(trimmed, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false
+	}
+	prefixLen := len(trimmed)
+	if prefixLen > 64 {
+		prefixLen = 64
+	}
+	lowerPrefix := strings.ToLower(string(trimmed[:prefixLen]))
+	for _, sig := range []string{"<!doctype", "<html", "<?xml", "<error", "<head", "<body", `{"`, `[{`} {
+		if strings.HasPrefix(lowerPrefix, sig) {
+			return true
+		}
+	}
+	inspectLen := len(trimmed)
+	if inspectLen > 256 {
+		inspectLen = 256
+	}
+	if trimmed[0] == '{' && bytes.Contains(trimmed[:inspectLen], []byte(`":`)) {
+		return true
+	}
+	return false
+}
+
+// sanitizeProbeHTTPError 剥离 net/http 返回的 *url.Error 中包含的直链 URL 与签名查询参数，
+// 同时使用 %w 保留底层错误链（如 net.Error / context.DeadlineExceeded / io.EOF）以便瞬时错误分类。
+func sanitizeProbeHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return fmt.Errorf("云端探测请求失败(%s): %w", urlErr.Op, urlErr.Err)
+	}
+	return err
+}
+
+func readFilePrefix(filePath string, maxBytes int) ([]byte, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, 256)
+	buf := make([]byte, maxBytes)
 	n, readErr := io.ReadFull(f, buf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 		return nil, readErr
 	}
-	hdr := buf[:n]
+	return buf[:n], nil
+}
 
-	container := ""
-	switch {
-	case len(hdr) >= 4 && hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3:
-		container = "mkv"
-	case len(hdr) >= 8 && string(hdr[4:8]) == "ftyp":
-		container = "mp4"
-	case len(hdr) >= 1 && hdr[0] == 0x47 && (len(hdr) < 189 || hdr[188] == 0x47) && !isPlainASCIIPayload(hdr):
-		container = "ts"
-	case len(hdr) >= 12 && string(hdr[0:4]) == "RIFF" && string(hdr[8:12]) == "AVI ":
-		container = "avi"
-	case len(hdr) >= 4 && string(hdr[0:3]) == "FLV":
-		container = "flv"
-	default:
+// probeLightweightHeader 纯 Go 毫秒级容器魔数检测（MKV / WebM / MP4 / MPEG-TS / AVI / FLV / ASF），
+// 仅在匹配真实视频容器魔数头时返回探测结果，绝不对非视频或损坏伪装文件硬编码兜底。
+func probeLightweightHeader(filePath string, fileSize int64) (*domain.StrmMediaInfo, error) {
+	hdr, err := readFilePrefix(filePath, 256)
+	if err != nil {
+		return nil, err
+	}
+
+	container := detectVideoContainerMagic(hdr)
+	if container == "" {
 		return nil, errors.New("未识别到有效的视频容器魔数头")
 	}
 
@@ -709,19 +894,26 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	if p.IsInProbeBackoff(rec) {
 		return nil, ErrMediaInfoProbeBackoff
 	}
-	fail := func(stage string, err error) (*domain.StrmMediaInfo, error) {
+	failWithDiag := func(stage string, err error, diag *cloudProbeDiag) (*domain.StrmMediaInfo, error) {
 		p.recordProbeFailure(ctx, rec, err)
 		if logFailWarn && p.Logger != nil {
-			p.Logger.WarnContext(ctx, fmt.Sprintf("MediaInfo 云端探测失败（%s）：%s", stage, filepath.Base(rec.MediaRelPath)),
+			attrs := []any{
 				"storage", rec.StorageSlug,
 				"media_rel_path", rec.MediaRelPath,
 				"pick_code", rec.PickCode,
 				"stage", stage,
 				"span_ms", time.Since(startAt).Milliseconds(),
 				"error", err.Error(),
-			)
+			}
+			if diag != nil {
+				attrs = append(attrs, diag.logAttrs()...)
+			}
+			p.Logger.WarnContext(ctx, fmt.Sprintf("MediaInfo 云端探测失败（%s）：%s", stage, filepath.Base(rec.MediaRelPath)), attrs...)
 		}
 		return nil, err
+	}
+	fail := func(stage string, err error) (*domain.StrmMediaInfo, error) {
+		return failWithDiag(stage, err, nil)
 	}
 	link, err := p.CloudResolver.ResolveDirectLink(ctx, domain.CloudLinkRequest{
 		StorageSlug:      rec.StorageSlug,
@@ -733,7 +925,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		Priority:         domain.QoSP2Backfill,
 	})
 	if err != nil {
-		return fail("resolve_link", err)
+		return fail("resolve_link", sanitizeProbeHTTPError(err))
 	}
 
 	headBytes := p.CloudHeadBytes
@@ -742,7 +934,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
 	if err != nil {
-		return fail("build_request", err)
+		return fail("build_request", errors.New("构造云端探测请求失败"))
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headBytes-1))
 	for k, v := range link.Headers {
@@ -750,9 +942,11 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	resp, err := p.HTTPClient.Do(req)
 	if err != nil {
-		return fail("download_head", err)
+		return fail("download_head", sanitizeProbeHTTPError(err))
 	}
 	defer resp.Body.Close()
+	respContentType := resp.Header.Get("Content-Type")
+	respContentRange := resp.Header.Get("Content-Range")
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 		// 416 常见于云端文件本身已为 0 字节（损坏或被网盘屏蔽置空），补发一次 HEAD 精准判因；
 		// 必须校验 HEAD 状态码为 200，避免 403/404/405/502 等带 Content-Length: 0 的错误响应被误判为空文件。
@@ -782,7 +976,8 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 		return fail("http_status", errors.New("云端探测 HTTP 416（文件大小异常或不支持 Range 读取）"))
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return fail("http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode))
+		httpDiag := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, 0, nil)
+		return failWithDiag("http_status", fmt.Errorf("云端探测 HTTP %d", resp.StatusCode), &httpDiag)
 	}
 
 	tmp, err := os.CreateTemp("", "mp-cloud-probe-*"+filepath.Ext(rec.MediaRelPath))
@@ -792,15 +987,33 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
-	if _, err := io.Copy(tmp, io.LimitReader(resp.Body, headBytes)); err != nil {
+	written, err := io.Copy(tmp, io.LimitReader(resp.Body, headBytes))
+	if err != nil {
 		_ = tmp.Close()
-		return fail("read_head", err)
+		return fail("read_head", sanitizeProbeHTTPError(err))
 	}
 	_ = tmp.Close()
 
+	sample, sampleErr := readFilePrefix(tmpPath, 4096)
+	if sampleErr != nil {
+		return fail("read_head", sampleErr)
+	}
+	diag := buildCloudProbeDiag(resp.StatusCode, respContentType, respContentRange, written, sample)
+	if written == 0 {
+		return failWithDiag("empty_cloud_file", fmt.Errorf("云端返回空响应体（0 字节，可能已损坏或被网盘屏蔽） [%s]", diag.summary()), &diag)
+	}
+	// 快速判定首段全零填充文件，避免对损坏文件追加多段 Range 请求消耗网盘 QPS
+	if isZeroFilledHeader(sample) {
+		return failWithDiag("zero_filled_header", fmt.Errorf("远端文件首段全为零字节（疑似未下载完整、稀疏预分配或源文件头部损坏） [%s]", diag.summary()), &diag)
+	}
+	// 快速判定非视频响应体（HTML/JSON/XML/纯文本等直链失效、风控拦截或 CDN 错误页）
+	if (isNonVideoContentType(diag.ContentType) && detectVideoContainerMagic(sample) == "") || looksLikeNonVideoPayload(sample) {
+		return failWithDiag("non_video_response", fmt.Errorf("远端返回非视频响应体（疑似直链失效、风控拦截或 CDN 错误页） [%s]", diag.summary()), &diag)
+	}
+
 	info, err := p.ProbeFile(ctx, tmpPath)
 	if err != nil {
-		return fail("probe_file", err)
+		return failWithDiag("probe_file", fmt.Errorf("%w [%s]", err, diag.summary()), &diag)
 	}
 	info.StorageSlug = rec.StorageSlug
 	info.MediaKey = MediaKeyForRecord(rec)
@@ -813,6 +1026,7 @@ func (p *MediaInfoProber) backfillCloudMediaInfo(ctx context.Context, rec *domai
 	}
 	info.ProbedSource = "cloud_head"
 	info.ProbeStatus = "ready"
+	info.LastError = ""
 	info.UpdatedAt = time.Now()
 
 	if p.Store != nil {
@@ -903,6 +1117,11 @@ func (p *MediaInfoProber) recordProbeBackoff(rec *domain.StrmRecord) {
 	p.probeBackoff[key] = ent
 }
 
+// ClearProbeBackoff 清除指定 STRM 记录的内存退避窗口，供人工显式触发单条重探时无阻执行。
+func (p *MediaInfoProber) ClearProbeBackoff(rec *domain.StrmRecord) {
+	p.clearProbeBackoff(rec)
+}
+
 func (p *MediaInfoProber) clearProbeBackoff(rec *domain.StrmRecord) {
 	if p == nil || rec == nil {
 		return
@@ -939,6 +1158,8 @@ func isTransientMediaInfoProbeError(err error) bool {
 		"no such file",
 		"不存在",
 		"not found",
+		"首段全为零字节",
+		"非视频响应体",
 		"未识别到有效的视频容器魔数头",
 		"不支持的容器",
 		"unsupported format",

@@ -1017,13 +1017,24 @@ func (d *DB) GetStrmByID(ctx context.Context, id int64) (*domain.StrmRecord, err
 
 // ListPendingMediaInfoStrms 查询尚未探测或未就绪 MediaInfo 缓存的 STRM 记录（直接命中 strm_record 部分索引 ix_strm_record_pending_mi，消除 7 万行全表 Hash Join）。
 func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain.StrmRecord, error) {
-	return d.queryPendingMediaInfoStrms(ctx, "", nil, limit)
+	return d.queryMediaInfoBackfillStrms(ctx, "", nil, false, limit)
+}
+
+// ListMediaInfoBackfillStrms 查询待补全 MediaInfo 的 STRM 记录；includeFailed 为 true 时显式纳入 mediainfo_status='failed' 的记录重探。
+func (d *DB) ListMediaInfoBackfillStrms(ctx context.Context, includeFailed bool, limit int) ([]domain.StrmRecord, error) {
+	return d.queryMediaInfoBackfillStrms(ctx, "", nil, includeFailed, limit)
 }
 
 // ListPendingMediaInfoStrmsForStorages 按可用 storage_slug 列表筛选待探测 MediaInfo 的 STRM 记录，
 // 先按可用网盘过滤再执行 ORDER BY updated_at DESC LIMIT，避免不可用或熔断网盘占满批次导致健康网盘饥饿；
 // allowedSlugs 经空白与小写归一化去重后若为空，直接返回空切片且不查询数据库。
 func (d *DB) ListPendingMediaInfoStrmsForStorages(ctx context.Context, allowedSlugs []string, limit int) ([]domain.StrmRecord, error) {
+	return d.ListMediaInfoBackfillStrmsForStorages(ctx, allowedSlugs, false, limit)
+}
+
+// ListMediaInfoBackfillStrmsForStorages 按可用 storage_slug 列表筛选待补全 MediaInfo 的 STRM 记录，
+// includeFailed 为 true 时显式纳入 mediainfo_status='failed' 的记录，默认仅处理 pending 防止后台定时补全浪费云盘 QPS。
+func (d *DB) ListMediaInfoBackfillStrmsForStorages(ctx context.Context, allowedSlugs []string, includeFailed bool, limit int) ([]domain.StrmRecord, error) {
 	seen := make(map[string]struct{}, len(allowedSlugs))
 	placeholders := make([]string, 0, len(allowedSlugs))
 	args := make([]any, 0, len(allowedSlugs)+1)
@@ -1043,12 +1054,16 @@ func (d *DB) ListPendingMediaInfoStrmsForStorages(ctx context.Context, allowedSl
 		return []domain.StrmRecord{}, nil
 	}
 	extraWhere := `AND storage_slug IN (` + strings.Join(placeholders, ",") + `)`
-	return d.queryPendingMediaInfoStrms(ctx, extraWhere, args, limit)
+	return d.queryMediaInfoBackfillStrms(ctx, extraWhere, args, includeFailed, limit)
 }
 
-func (d *DB) queryPendingMediaInfoStrms(ctx context.Context, extraWhere string, args []any, limit int) ([]domain.StrmRecord, error) {
+func (d *DB) queryMediaInfoBackfillStrms(ctx context.Context, extraWhere string, args []any, includeFailed bool, limit int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
+	}
+	statusWhere := `mediainfo_status = 'pending'`
+	if includeFailed {
+		statusWhere = `mediainfo_status IN ('pending', 'failed')`
 	}
 	queryArgs := make([]any, 0, len(args)+1)
 	queryArgs = append(queryArgs, args...)
@@ -1058,7 +1073,7 @@ func (d *DB) queryPendingMediaInfoStrms(ctx context.Context, extraWhere string, 
 		       share_code, share_receive_code, cloud_path, file_size, sha1, source,
 		       transfer_id, cloud_uploaded, play_ok_count, play_fail_count, last_play_at, updated_at
 		FROM strm_record
-		WHERE mediainfo_status = 'pending'
+		WHERE ` + statusWhere + `
 		  AND media_rel_path != ''
 		  AND (pick_code != '' OR remote_file_id != '')
 		  ` + extraWhere + `
