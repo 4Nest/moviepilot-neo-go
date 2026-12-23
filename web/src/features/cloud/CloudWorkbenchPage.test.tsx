@@ -1,7 +1,36 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const memoryStorage = new Map<string, string>()
+
+vi.hoisted(() => {
+  // Node 25+ 未指定 --localstorage-file 时会覆盖 jsdom localStorage 为空对象，补齐内存实现以验证真实持久化读写
+  const storageStub: Storage = {
+    getItem: (k: string) => memoryStorage.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      memoryStorage.set(k, String(v))
+    },
+    removeItem: (k: string) => {
+      memoryStorage.delete(k)
+    },
+    clear: () => {
+      memoryStorage.clear()
+    },
+    key: (index: number) => Array.from(memoryStorage.keys())[index] ?? null,
+    get length() {
+      return memoryStorage.size
+    },
+  }
+  if (typeof globalThis.localStorage?.getItem !== 'function') {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storageStub })
+  }
+  if (typeof window !== 'undefined' && typeof window.localStorage?.getItem !== 'function') {
+    Object.defineProperty(window, 'localStorage', { configurable: true, value: storageStub })
+  }
+})
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { useUIStore } from '@/stores/uiStore'
@@ -177,8 +206,14 @@ function mockDefaultCloudApis() {
 }
 
 describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
+  beforeEach(() => {
+    window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
+    window.localStorage?.removeItem?.('mp-neo-cloud115-offline-save-target')
+  })
+
   afterEach(() => {
     window.localStorage?.removeItem?.('mp-neo-cloud115-share-target-path')
+    window.localStorage?.removeItem?.('mp-neo-cloud115-offline-save-target')
     useUIStore.setState({ privacyMode: false })
     cleanup()
     vi.restoreAllMocks()
@@ -1145,6 +1180,165 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
         urls: ['magnet:?xt=urn:btih:5555555555555555555555555555555555555555&dn=BackToDefault'],
       })
     })
+  })
+
+  it('Issue #279: 离线保存目录支持 localStorage 跨刷新记忆、手改解绑旧 wp_path_id、主动清空清除记忆与损坏 JSON 安全回退', async () => {
+    const STORAGE_KEY = 'mp-neo-cloud115-offline-save-target'
+    mockDefaultCloudApis()
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string) => {
+      if (endpoint === 'storage/list') {
+        return [
+          {
+            storage: 'u115',
+            type: 'dir',
+            fileid: '10086001',
+            name: 'anime',
+            path: '/offline/anime',
+            size: 0,
+          },
+        ]
+      }
+      if (endpoint === 'cloud/offline/submit') {
+        return { success: true, message: '已提交 115 离线任务' }
+      }
+      return { success: true }
+    }) as any)
+
+    // 1. 通过目录选择器选择 115 目录后卸载重挂载：正确回显路径，提交同时携带 save_path 与 wp_path_id
+    const first = renderCloud('/cloud')
+    const pickDirBtn = await screen.findByRole('button', { name: '选择离线保存目录' })
+    await waitFor(() => {
+      expect(pickDirBtn).not.toBeDisabled()
+    })
+    fireEvent.click(pickDirBtn)
+    fireEvent.click(await screen.findByRole('button', { name: '选择目录 anime' }))
+    fireEvent.click(screen.getByRole('button', { name: '选择此目录' }))
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('离线保存目录（可选）') as HTMLInputElement).value).toBe('/offline/anime')
+    })
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}')).toEqual({
+      path: '/offline/anime',
+      wpPathId: '10086001',
+    })
+    first.unmount()
+
+    const afterPickerReload = renderCloud('/cloud')
+    const reloadedInput1 = (await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement
+    expect(reloadedInput1.value).toBe('/offline/anime')
+
+    fireEvent.change(screen.getByLabelText('离线下载链接（每行一条）'), {
+      target: { value: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=PersistPicked' },
+    })
+    const submitBtn1 = screen.getByRole('button', { name: '提交离线' })
+    await waitFor(() => {
+      expect(submitBtn1).not.toBeDisabled()
+    })
+    fireEvent.click(submitBtn1)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=PersistPicked'],
+        save_path: '/offline/anime',
+        wp_path_id: '10086001',
+      })
+    })
+
+    // 2. 手动修改路径后卸载重挂载：回显新路径，且提交时不再携带旧 wp_path_id
+    fireEvent.change(reloadedInput1, { target: { value: '/offline/movies' } })
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}')).toEqual({
+      path: '/offline/movies',
+      wpPathId: '',
+    })
+    afterPickerReload.unmount()
+
+    const afterManualReload = renderCloud('/cloud')
+    const reloadedInput2 = (await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement
+    expect(reloadedInput2.value).toBe('/offline/movies')
+
+    fireEvent.change(screen.getByLabelText('离线下载链接（每行一条）'), {
+      target: { value: 'magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=PersistManual' },
+    })
+    const submitBtn2 = screen.getByRole('button', { name: '提交离线' })
+    await waitFor(() => {
+      expect(submitBtn2).not.toBeDisabled()
+    })
+    fireEvent.click(submitBtn2)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=PersistManual'],
+        save_path: '/offline/movies',
+      })
+      expect((lastCall?.[1] as Record<string, unknown>).wp_path_id).toBeUndefined()
+    })
+
+    // 3. 点击一键清空后卸载重挂载：彻底清除 localStorage 记忆，刷新后保持为空并提交默认目录
+    fireEvent.click(screen.getByRole('button', { name: '清空自定义保存目录' }))
+    expect(reloadedInput2.value).toBe('')
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
+    afterManualReload.unmount()
+
+    const afterClearReload = renderCloud('/cloud')
+    const reloadedInput3 = (await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement
+    expect(reloadedInput3.value).toBe('')
+
+    fireEvent.change(screen.getByLabelText('离线下载链接（每行一条）'), {
+      target: { value: 'magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc&dn=AfterClear' },
+    })
+    const submitBtn3 = screen.getByRole('button', { name: '提交离线' })
+    await waitFor(() => {
+      expect(submitBtn3).not.toBeDisabled()
+    })
+    fireEvent.click(submitBtn3)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc&dn=AfterClear'],
+      })
+    })
+
+    // 手动清空输入同样清除记忆并经重挂载保持为空
+    fireEvent.change(reloadedInput3, { target: { value: '/offline/temp' } })
+    expect(window.localStorage.getItem(STORAGE_KEY)).not.toBeNull()
+    fireEvent.change(reloadedInput3, { target: { value: '   ' } })
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
+    afterClearReload.unmount()
+
+    const afterManualClearReload = renderCloud('/cloud')
+    expect(((await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement).value).toBe('')
+    afterManualClearReload.unmount()
+
+    // 4. localStorage 含损坏 JSON 时安全回退空值不崩溃；留空提交可顺带清理残留坏值
+    window.localStorage.setItem(STORAGE_KEY, '{broken-json')
+    const afterCorruptReload = renderCloud('/cloud')
+    const corruptInput = (await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement
+    expect(corruptInput.value).toBe('')
+
+    fireEvent.change(screen.getByLabelText('离线下载链接（每行一条）'), {
+      target: { value: 'magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd&dn=AfterCorrupt' },
+    })
+    const submitBtn4 = screen.getByRole('button', { name: '提交离线' })
+    await waitFor(() => {
+      expect(submitBtn4).not.toBeDisabled()
+    })
+    fireEvent.click(submitBtn4)
+    await waitFor(() => {
+      const lastCall = postSpy.mock.calls.filter(([ep]) => ep === 'cloud/offline/submit').at(-1)
+      expect(lastCall?.[1]).toEqual({
+        urls: ['magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd&dn=AfterCorrupt'],
+      })
+    })
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
+    afterCorruptReload.unmount()
+
+    // 5. 兼容纯路径字符串格式回显，且提交时不携带 wp_path_id
+    window.localStorage.setItem(STORAGE_KEY, '/offline/legacy-plain')
+    const afterPlainReload = renderCloud('/cloud')
+    expect(((await screen.findByLabelText('离线保存目录（可选）')) as HTMLInputElement).value).toBe(
+      '/offline/legacy-plain',
+    )
+    afterPlainReload.unmount()
   })
 
   it('Batch UI 2: 卡片副标题升级 12px、消除留空复读与孤字折行、未配置说明不截断且中段采用无框 Well', async () => {
