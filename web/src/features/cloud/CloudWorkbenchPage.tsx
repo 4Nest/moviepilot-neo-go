@@ -87,6 +87,69 @@ import { SyncDeleteTab } from './SyncDeleteTab'
 import { StoragePathPickerDialog, type PathPickerPreset } from '@/features/files/StoragePathPickerDialog'
 
 const SHARE_TARGET_PATH_STORAGE_KEY = 'mp-neo-cloud115-share-target-path'
+const OFFLINE_SAVE_TARGET_STORAGE_KEY = 'mp-neo-cloud115-offline-save-target'
+
+interface StoredOfflineSaveTarget {
+  path: string
+  wpPathId: string
+}
+
+const EMPTY_OFFLINE_SAVE_TARGET: StoredOfflineSaveTarget = { path: '', wpPathId: '' }
+
+function loadStoredOfflineSaveTarget(): StoredOfflineSaveTarget {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') {
+      return EMPTY_OFFLINE_SAVE_TARGET
+    }
+    const raw = (window.localStorage.getItem(OFFLINE_SAVE_TARGET_STORAGE_KEY) || '').trim()
+    if (!raw || raw === '/') return EMPTY_OFFLINE_SAVE_TARGET
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed === 'string') {
+        const clean = parsed.trim()
+        return clean && clean !== '/' ? { path: clean, wpPathId: '' } : EMPTY_OFFLINE_SAVE_TARGET
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>
+        const path = typeof record.path === 'string' ? record.path.trim() : ''
+        const wpPathId = typeof record.wpPathId === 'string' ? record.wpPathId.trim() : ''
+        if (!path || path === '/') return EMPTY_OFFLINE_SAVE_TARGET
+        return { path, wpPathId }
+      }
+      return EMPTY_OFFLINE_SAVE_TARGET
+    } catch {
+      // 兼容历史上直接写入纯路径字符串的格式；损坏 JSON 安全回退空值
+      if (raw.startsWith('/') && raw !== '/' && !/[\r\n]/.test(raw)) {
+        return { path: raw, wpPathId: '' }
+      }
+      return EMPTY_OFFLINE_SAVE_TARGET
+    }
+  } catch {
+    return EMPTY_OFFLINE_SAVE_TARGET
+  }
+}
+
+function saveStoredOfflineSaveTarget(path: string, wpPathId = ''): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    const cleanPath = path.trim()
+    const cleanWpPathId = wpPathId.trim()
+    if (!cleanPath || cleanPath === '/') {
+      if (typeof window.localStorage.removeItem === 'function') {
+        window.localStorage.removeItem(OFFLINE_SAVE_TARGET_STORAGE_KEY)
+      }
+      return
+    }
+    if (typeof window.localStorage.setItem === 'function') {
+      window.localStorage.setItem(
+        OFFLINE_SAVE_TARGET_STORAGE_KEY,
+        JSON.stringify({ path: cleanPath, wpPathId: cleanWpPathId }),
+      )
+    }
+  } catch {
+    // 忽略存储不可用错误
+  }
+}
 
 function loadStoredShareTargetPath(): string {
   try {
@@ -444,8 +507,8 @@ export default function CloudWorkbenchPage() {
 
   // 离线与分享表单状态
   const [offlineLinks, setOfflineLinks] = useState('')
-  const [offlineSavePath, setOfflineSavePath] = useState('')
-  const [offlineWpPathId, setOfflineWpPathId] = useState('')
+  const [offlineSavePath, setOfflineSavePath] = useState<string>(() => loadStoredOfflineSaveTarget().path)
+  const [offlineWpPathId, setOfflineWpPathId] = useState<string>(() => loadStoredOfflineSaveTarget().wpPathId)
   const [offlineTargetPickerOpen, setOfflineTargetPickerOpen] = useState(false)
   const [shareUrl, setShareUrl] = useState('')
   const [shareCode, setShareCode] = useState('')
@@ -1478,7 +1541,7 @@ export default function CloudWorkbenchPage() {
   })
 
   const submitOfflineMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const payload: Record<string, unknown> = {
         urls: offlineLinks
           .split('\n')
@@ -1493,14 +1556,20 @@ export default function CloudWorkbenchPage() {
           payload.wp_path_id = trimmedWpPathId
         }
       }
-      return api.post<ApiWriteResult>('cloud/offline/submit', payload)
+      const res = await api.post<ApiWriteResult>('cloud/offline/submit', payload)
+      return {
+        res,
+        savePath: trimmedSavePath,
+        wpPathId: trimmedSavePath ? trimmedWpPathId : '',
+      }
     },
-    onSuccess: res => {
+    onSuccess: ({ res, savePath, wpPathId }) => {
       const errMsg = getApiFailureMessage(res, '提交离线任务失败')
       if (errMsg) {
         toast.error(errMsg)
         return
       }
+      saveStoredOfflineSaveTarget(savePath, wpPathId)
       toast.success(res?.message || '已提交离线任务')
       setOfflineLinks('')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'offline'] })
@@ -2812,8 +2881,10 @@ export default function CloudWorkbenchPage() {
                           id={`${formId}-offline-save-path`}
                           value={offlineSavePath}
                           onChange={e => {
-                            setOfflineSavePath(e.target.value)
+                            const nextVal = e.target.value
+                            setOfflineSavePath(nextVal)
                             setOfflineWpPathId('')
+                            saveStoredOfflineSaveTarget(nextVal, '')
                           }}
                           aria-label="离线保存目录（可选）"
                           placeholder="默认离线目录（如 /离线下载/剧集）"
@@ -2831,6 +2902,7 @@ export default function CloudWorkbenchPage() {
                             onClick={() => {
                               setOfflineSavePath('')
                               setOfflineWpPathId('')
+                              saveStoredOfflineSaveTarget('', '')
                             }}
                             className="absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                           >
@@ -4539,6 +4611,7 @@ export default function CloudWorkbenchPage() {
           if (!clean) {
             setOfflineSavePath('')
             setOfflineWpPathId('')
+            saveStoredOfflineSaveTarget('', '')
             setOfflineTargetPickerOpen(false)
             return
           }
@@ -4546,8 +4619,10 @@ export default function CloudWorkbenchPage() {
             toast.error('不支持直接离线到 115 根目录，请选择子目录或留空沿用默认目录')
             return false
           }
+          const cleanWpPathId = (fileid || '').trim()
           setOfflineSavePath(clean)
-          setOfflineWpPathId((fileid || '').trim())
+          setOfflineWpPathId(cleanWpPathId)
+          saveStoredOfflineSaveTarget(clean, cleanWpPathId)
           setOfflineTargetPickerOpen(false)
         }}
       />
