@@ -52,6 +52,153 @@ func (s *Server) validateSafeStrmOutputDir(rawDir string) (string, int, string) 
 	return clean, 0, ""
 }
 
+func (s *Server) handleCloudStrmGetConfig(w http.ResponseWriter, r *http.Request) {
+	rtCfg := s.currentStrmRuntimeConfig(r)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data:    rtCfg,
+	})
+}
+
+func (s *Server) handleCloudStrmSaveConfig(w http.ResponseWriter, r *http.Request) {
+	if s.deps.DB == nil {
+		writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
+		return
+	}
+	var rawBody json.RawMessage
+	if err := decodeJSONBody(r, &rawBody); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "STRM 配置参数无效")
+		return
+	}
+	trimmedRaw := bytes.TrimSpace(rawBody)
+	if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) || trimmedRaw[0] != '{' {
+		writeDetailError(w, http.StatusBadRequest, "STRM 配置参数必须为非空 JSON 对象")
+		return
+	}
+	var req struct {
+		StrmOutputDir        *string `json:"strm_output_dir"`
+		StrmURLTemplate      *string `json:"strm_url_template"`
+		PublicURL            *string `json:"public_url"`
+		StrmFollowSubtitles  *bool   `json:"strm_follow_subtitles"`
+		LifeEventIntervalSec *int    `json:"lifeevent_interval_sec"`
+		Audit12LibsCron      *string `json:"audit_12libs_cron"`
+	}
+	if err := json.Unmarshal(trimmedRaw, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, fmt.Sprintf("STRM 配置参数无效: %v", err))
+		return
+	}
+
+	var cleanOutDir string
+	if req.StrmOutputDir != nil {
+		dirVal := strings.TrimSpace(*req.StrmOutputDir)
+		if dirVal != "" {
+			cleanDir, status, msg := s.validateSafeStrmOutputDir(dirVal)
+			if status != 0 {
+				writeDetailError(w, status, fmt.Sprintf("非法的本地 STRM 输出目录(%s): %s", dirVal, msg))
+				return
+			}
+			cleanOutDir = cleanDir
+		}
+	}
+	if req.StrmURLTemplate != nil {
+		requireSig := s.deps.StrmWriter != nil && s.deps.StrmWriter.HasSigningSecret()
+		if err := strm.ValidateURLTemplate(*req.StrmURLTemplate, requireSig); err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	var cleanPublicURL string
+	if req.PublicURL != nil {
+		var err error
+		cleanPublicURL, err = ValidateOptionalPublicBaseURL(*req.PublicURL)
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	ctx := r.Context()
+	strmCfgDirty := req.StrmOutputDir != nil || req.StrmURLTemplate != nil ||
+		req.StrmFollowSubtitles != nil || req.LifeEventIntervalSec != nil || req.Audit12LibsCron != nil
+	if strmCfgDirty {
+		merged := make(map[string]any)
+		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
+			if m, isM := raw.(map[string]any); isM {
+				for k, v := range m {
+					merged[k] = v
+				}
+			} else if b, merr := json.Marshal(raw); merr == nil {
+				_ = json.Unmarshal(b, &merged)
+			}
+		}
+		if req.StrmOutputDir != nil && cleanOutDir != "" {
+			merged["strm_output_dir"] = cleanOutDir
+		}
+		if req.StrmURLTemplate != nil {
+			merged["strm_url_template"] = strings.TrimSpace(*req.StrmURLTemplate)
+		}
+		if req.StrmFollowSubtitles != nil {
+			merged["strm_follow_subtitles"] = *req.StrmFollowSubtitles
+		}
+		if req.LifeEventIntervalSec != nil {
+			interval := *req.LifeEventIntervalSec
+			if interval < 30 {
+				interval = 30
+			}
+			merged["lifeevent_interval_sec"] = interval
+		}
+		if req.Audit12LibsCron != nil {
+			if cron := strings.TrimSpace(*req.Audit12LibsCron); cron != "" {
+				merged["audit_12libs_cron"] = cron
+			}
+		}
+		delete(merged, "public_url")
+		if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "保存 STRM 配置失败")
+			return
+		}
+	}
+
+	if req.PublicURL != nil {
+		if _, err := SaveConfiguredPublicURL(ctx, s.deps.DB, cleanPublicURL); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "保存对外访问地址失败")
+			return
+		}
+	}
+
+	updated := s.currentStrmRuntimeConfig(r)
+	if s.deps.StrmWriter != nil {
+		proj := s.deps.StrmWriter.Projector()
+		if strings.TrimSpace(updated.StrmOutputDir) != "" {
+			proj.StrmRoot = updated.StrmOutputDir
+		}
+		s.deps.StrmWriter.UpdateConfig(proj, updated.EffectiveRedirectURL, updated.StrmURLTemplate)
+	}
+	if s.deps.Bus != nil {
+		var updatedKeys []string
+		if strmCfgDirty {
+			updatedKeys = append(updatedKeys, U115StrmConfigKey)
+		}
+		if req.PublicURL != nil {
+			updatedKeys = append(updatedKeys, MPPublicURLConfigKey)
+		}
+		if len(updatedKeys) == 1 {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": updatedKeys[0]})
+		} else if len(updatedKeys) > 1 {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+				"key":  U115StrmConfigKey,
+				"keys": updatedKeys,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "STRM 配置已保存并热生效",
+		Data:    updated,
+	})
+}
+
 func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rtCfg := s.currentStrmRuntimeConfig(r)
@@ -65,6 +212,37 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 	var genStatus strm.GenerateStatus
 	if s.deps.StrmGenerator != nil {
 		genStatus = s.deps.StrmGenerator.Status()
+	}
+
+	previewTpl := rtCfg.StrmURLTemplate
+	hasTplParam := false
+	if qTpl, hasParam := r.URL.Query()["template"]; hasParam {
+		hasTplParam = true
+		rawTpl := qTpl[0]
+		requireSig := s.deps.StrmWriter != nil && s.deps.StrmWriter.HasSigningSecret()
+		if err := strm.ValidateURLTemplate(rawTpl, requireSig); err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		previewTpl = strings.TrimSpace(rawTpl)
+	}
+	var publicURLOverride *string
+	if qPub, hasParam := r.URL.Query()["public_url"]; hasParam {
+		cleanPub, err := ValidateOptionalPublicBaseURL(qPub[0])
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		publicURLOverride = &cleanPub
+	}
+
+	previewResolved := RedirectBaseResolution{
+		BaseURL:    rtCfg.EffectiveRedirectBase,
+		Source:     rtCfg.RedirectBaseSource,
+		IsFallback: rtCfg.RedirectBaseSource == RedirectBaseSourceFallback,
+	}
+	if hasTplParam || publicURLOverride != nil {
+		previewResolved = ResolveEffectiveRedirectBaseURLWithOverride(ctx, s.deps.DB, previewTpl, publicURLOverride, s.deps.DefaultRedirectBaseURL)
 	}
 
 	sampleURL := ""
@@ -84,32 +262,24 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 		} else {
 			sampleInput.PickCode = "ea1b2c3d4e5f"
 		}
-		if qTpl, hasParam := r.URL.Query()["template"]; hasParam {
-			rawTpl := qTpl[0]
-			if err := strm.ValidateURLTemplate(rawTpl, s.deps.StrmWriter.HasSigningSecret()); err != nil {
-				writeDetailError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			tpl := strings.TrimSpace(rawTpl)
-			effBase := ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, tpl, s.deps.DefaultRedirectBaseURL)
-			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, sampleInput)
-		} else {
-			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate, sampleInput)
-		}
+		sampleURL = s.deps.StrmWriter.PreviewRedirectURL(previewResolved.BaseURL, previewTpl, sampleInput)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"config":            rtCfg,
-			"mappings":          rtCfg.EffectiveMappings,
-			"custom_mappings":   rtCfg.CustomMappings,
-			"total_strm":        totalStrm,
-			"mediainfo_ready":   miReady,
-			"mediainfo_pending": miPending,
-			"mediainfo_failed":  miFailed,
-			"sample_strm_url":   sampleURL,
-			"generate_status":   genStatus,
+			"config":                  rtCfg,
+			"public_url":              rtCfg.PublicURL,
+			"effective_redirect_base": previewResolved.BaseURL,
+			"redirect_base_source":    previewResolved.Source,
+			"mappings":                rtCfg.EffectiveMappings,
+			"custom_mappings":         rtCfg.CustomMappings,
+			"total_strm":              totalStrm,
+			"mediainfo_ready":         miReady,
+			"mediainfo_pending":       miPending,
+			"mediainfo_failed":        miFailed,
+			"sample_strm_url":         sampleURL,
+			"generate_status":         genStatus,
 		},
 	})
 }
@@ -429,6 +599,7 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 	}
 	var req struct {
 		StrmURLTemplate *string `json:"strm_url_template"`
+		PublicURL       *string `json:"public_url"`
 		SaveTemplate    bool    `json:"save_template"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
@@ -441,38 +612,71 @@ func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	ctx := r.Context()
-
-	if req.SaveTemplate && req.StrmURLTemplate != nil && s.deps.DB != nil {
-		merged := make(map[string]any)
-		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
-			if m, isM := raw.(map[string]any); isM {
-				for k, v := range m {
-					merged[k] = v
-				}
-			} else if b, merr := json.Marshal(raw); merr == nil {
-				_ = json.Unmarshal(b, &merged)
-			}
-		}
-		merged["strm_url_template"] = strings.TrimSpace(*req.StrmURLTemplate)
-		if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
-			writeDetailError(w, http.StatusInternalServerError, "保存 STRM 格式配置失败")
+	var cleanPublicURL string
+	if req.PublicURL != nil {
+		var err error
+		cleanPublicURL, err = ValidateOptionalPublicBaseURL(*req.PublicURL)
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if s.deps.Bus != nil {
-			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": U115StrmConfigKey})
+	}
+	ctx := r.Context()
+
+	if req.SaveTemplate && s.deps.DB != nil {
+		var savedKeys []string
+		if req.StrmURLTemplate != nil {
+			merged := make(map[string]any)
+			if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
+				if m, isM := raw.(map[string]any); isM {
+					for k, v := range m {
+						merged[k] = v
+					}
+				} else if b, merr := json.Marshal(raw); merr == nil {
+					_ = json.Unmarshal(b, &merged)
+				}
+			}
+			merged["strm_url_template"] = strings.TrimSpace(*req.StrmURLTemplate)
+			if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "保存 STRM 格式配置失败")
+				return
+			}
+			savedKeys = append(savedKeys, U115StrmConfigKey)
+		}
+		if req.PublicURL != nil {
+			if _, err := SaveConfiguredPublicURL(ctx, s.deps.DB, cleanPublicURL); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "保存对外访问地址失败")
+				return
+			}
+			savedKeys = append(savedKeys, MPPublicURLConfigKey)
+		}
+		if s.deps.Bus != nil && len(savedKeys) > 0 {
+			if len(savedKeys) == 1 {
+				s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": savedKeys[0]})
+			} else {
+				s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+					"key":  U115StrmConfigKey,
+					"keys": savedKeys,
+				})
+			}
 		}
 	}
 
 	rtCfg := s.currentStrmRuntimeConfig(r)
 	effectiveTpl := rtCfg.StrmURLTemplate
 	effectiveBase := rtCfg.EffectiveRedirectURL
-	if req.SaveTemplate && req.StrmURLTemplate != nil {
+	if req.SaveTemplate && (req.StrmURLTemplate != nil || req.PublicURL != nil) {
 		s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), effectiveBase, effectiveTpl)
-	} else if !req.SaveTemplate && req.StrmURLTemplate != nil {
+	} else if !req.SaveTemplate && (req.StrmURLTemplate != nil || req.PublicURL != nil) {
 		// B-09：save_template=false 仅在本次请求局部副本生效，严禁调用 UpdateConfig 污染全局共享模板
-		effectiveTpl = strings.TrimSpace(*req.StrmURLTemplate)
-		effectiveBase = ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, effectiveTpl, s.deps.DefaultRedirectBaseURL)
+		if req.StrmURLTemplate != nil {
+			effectiveTpl = strings.TrimSpace(*req.StrmURLTemplate)
+		}
+		var pubOverride *string
+		if req.PublicURL != nil {
+			pubOverride = &cleanPublicURL
+		}
+		effectiveBase = ResolveEffectiveRedirectBaseURLWithOverride(ctx, s.deps.DB, effectiveTpl, pubOverride, s.deps.DefaultRedirectBaseURL).BaseURL
 	}
 
 	stats, err := s.deps.StrmWriter.RewriteExistingKeepMtimeWithTemplate(ctx, effectiveBase, effectiveTpl)

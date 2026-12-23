@@ -102,6 +102,9 @@ func ValidateURLTemplate(rawTpl string, requireSig bool) error {
 		if err != nil || u.Host == "" {
 			return fmt.Errorf("%w: 基址 URL 格式无效", ErrInvalidURLTemplate)
 		}
+		if u.User != nil {
+			return fmt.Errorf("%w: 基址 URL 禁止包含用户名或密码凭据", ErrInvalidURLTemplate)
+		}
 		if u.Fragment != "" {
 			return fmt.Errorf("%w: 基址 URL 禁止包含 fragment", ErrInvalidURLTemplate)
 		}

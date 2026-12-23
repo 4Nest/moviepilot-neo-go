@@ -54,6 +54,8 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("POST /api/v1/cloud/share/tree", s.RequireAdmin(s.handleCloudShareTree))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/transfer", s.RequireAdmin(s.handleCloudShareTransfer))
 	s.mux.HandleFunc("POST /api/v1/cloud/share/mount", s.RequireAdmin(s.handleCloudShareMount))
+	s.mux.HandleFunc("GET /api/v1/cloud/strm/config", s.RequireAdmin(s.handleCloudStrmGetConfig))
+	s.mux.HandleFunc("PUT /api/v1/cloud/strm/config", s.RequireInteractiveAdmin(s.handleCloudStrmSaveConfig))
 	s.mux.HandleFunc("GET /api/v1/cloud/strm/overview", s.RequireAdmin(s.handleCloudStrmOverview))
 	s.mux.HandleFunc("GET /api/v1/cloud/strm/records", s.RequireAdmin(s.handleCloudStrmRecords))
 	s.mux.HandleFunc("POST /api/v1/cloud/strm/records/action", s.RequireAdmin(s.handleCloudStrmRecordAction))

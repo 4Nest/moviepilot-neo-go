@@ -173,10 +173,72 @@ interface NeoWarpConfigForm {
 
 interface StrmPolicyForm {
   strm_output_dir: string
+  public_url: string
   strm_url_template: string
   lifeevent_interval_sec: number
   audit_12libs_cron: string
   strm_follow_subtitles: boolean
+}
+
+function hasControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function validatePublicBaseUrl(raw: string): string | null {
+  if (hasControlChar(raw)) {
+    return '对外访问地址禁止包含换行或控制字符'
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/\s/.test(trimmed)) {
+    return '对外访问地址不能包含空白字符'
+  }
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return '对外访问地址必须以 http:// 或 https:// 开头'
+  }
+  if (/[?#]/.test(trimmed)) {
+    return '对外访问地址请填写根地址，不要包含查询参数或 # 锚点'
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '对外访问地址仅支持 http:// 或 https:// 协议'
+    }
+    if (parsed.username || parsed.password) {
+      return '对外访问地址禁止包含用户名或密码凭据'
+    }
+    if (!parsed.hostname) {
+      return '对外访问地址缺少有效的主机名或域名'
+    }
+    return null
+  } catch {
+    return '对外访问地址格式无效，请输入如 https://mp.example.com'
+  }
+}
+
+function normalizePublicBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '')
+}
+
+function formatRedirectBaseSource(source?: string): { label: string; tone: 'ok' | 'warn' | 'neutral' } | null {
+  switch (String(source || '').trim().toLowerCase()) {
+    case 'mp_public_url':
+      return { label: '来源：MP_PUBLIC_URL', tone: 'ok' }
+    case 'public_url':
+      return { label: '来源：PUBLIC_URL', tone: 'ok' }
+    case 'app_domain':
+      return { label: '来源：APP_DOMAIN', tone: 'ok' }
+    case 'template':
+      return { label: '来源：自定义模板', tone: 'neutral' }
+    case 'fallback':
+      return { label: '来源：自动探测回退', tone: 'warn' }
+    default:
+      return null
+  }
 }
 
 interface MediaServerBrief {
@@ -238,6 +300,7 @@ const STRM_TEMPLATE_TOKENS = [
 
 const DEFAULT_STRM_POLICY: StrmPolicyForm = {
   strm_output_dir: '/media/strm',
+  public_url: '',
   strm_url_template: '',
   lifeevent_interval_sec: 120,
   audit_12libs_cron: '0 4 * * *',
@@ -670,15 +733,55 @@ export default function CloudWorkbenchPage() {
         api.get('system/setting/Cloud115Config').catch(() => null),
         api
           .get<{
-            data?: { config?: { strm_output_dir?: string }; sample_strm_url?: string; total_strm?: number }
-            config?: { strm_output_dir?: string }
+            data?: {
+              config?: {
+                strm_output_dir?: string
+                public_url?: string
+                effective_redirect_base?: string
+                effective_redirect_url?: string
+                redirect_base_source?: string
+              }
+              public_url?: string
+              effective_redirect_base?: string
+              redirect_base_source?: string
+              sample_strm_url?: string
+              total_strm?: number
+            }
+            config?: {
+              strm_output_dir?: string
+              public_url?: string
+              effective_redirect_base?: string
+              effective_redirect_url?: string
+              redirect_base_source?: string
+            }
+            public_url?: string
+            effective_redirect_base?: string
+            redirect_base_source?: string
             sample_strm_url?: string
             total_strm?: number
           }>('cloud/strm/overview')
           .catch(() => null),
       ])
-      const effectiveStrmRoot = String(
-        strmOverviewRes?.data?.config?.strm_output_dir || strmOverviewRes?.config?.strm_output_dir || '',
+      const overviewCfg = strmOverviewRes?.data?.config || strmOverviewRes?.config
+      const effectiveStrmRoot = String(overviewCfg?.strm_output_dir || '').trim()
+      const overviewPublicUrl = String(
+        strmOverviewRes?.data?.public_url ??
+          overviewCfg?.public_url ??
+          strmOverviewRes?.public_url ??
+          '',
+      ).trim()
+      const overviewEffectiveRedirectBase = String(
+        strmOverviewRes?.data?.effective_redirect_base ||
+          overviewCfg?.effective_redirect_base ||
+          overviewCfg?.effective_redirect_url ||
+          strmOverviewRes?.effective_redirect_base ||
+          '',
+      ).trim()
+      const overviewRedirectBaseSource = String(
+        strmOverviewRes?.data?.redirect_base_source ||
+          overviewCfg?.redirect_base_source ||
+          strmOverviewRes?.redirect_base_source ||
+          '',
       ).trim()
       const overviewSampleUrl = String(
         strmOverviewRes?.data?.sample_strm_url || strmOverviewRes?.sample_strm_url || '',
@@ -700,6 +803,7 @@ export default function CloudWorkbenchPage() {
         ...u115StrmObj,
       }
       const envLookup = (k: string) => env[k] ?? env[k.toUpperCase()] ?? env[k.toLowerCase()]
+      const resolvedPublicUrl = overviewPublicUrl || String(envLookup('MP_PUBLIC_URL') || '').trim()
       const rawPriority =
         mergedObj.channel_priority ||
         mergedObj.u115_channel_priority ||
@@ -718,6 +822,8 @@ export default function CloudWorkbenchPage() {
       return {
         rawU115StrmConfig: u115StrmObj as Record<string, any>,
         overviewSampleUrl,
+        overviewEffectiveRedirectBase,
+        overviewRedirectBaseSource,
         overviewTotalStrm,
         form: {
           channel_priority: normalizePriority(rawPriority),
@@ -739,6 +845,7 @@ export default function CloudWorkbenchPage() {
               effectiveStrmRoot ||
               DEFAULT_STRM_POLICY.strm_output_dir,
           ),
+          public_url: resolvedPublicUrl,
           strm_url_template: String(u115StrmObj.strm_url_template || u115StrmObj.dir_strm_template || ''),
           lifeevent_interval_sec:
             Number.isFinite(Number(u115StrmObj.lifeevent_interval_sec)) && Number(u115StrmObj.lifeevent_interval_sec) >= 30
@@ -1141,19 +1248,39 @@ export default function CloudWorkbenchPage() {
     failed: number
     duration_ms: number
   } | null>(null)
-  // 仅在设置 Tab 且用户编辑了与服务端生效值不同的模板草稿时才增量请求预览，
+  // 仅在设置 Tab 且用户编辑了与服务端生效值不同的模板或对外地址草稿时才增量请求预览，
   // 避免在「STRM 管理」Tab 与 StrmManagementTab 双发或在「设置」Tab 与 rateConfigQ 双发 cloud/strm/overview
+  const publicUrlError = useMemo(() => validatePublicBaseUrl(strmPolicy.public_url), [strmPolicy.public_url])
   const savedStrmTemplate = rateConfigQ.data?.strmPolicy.strm_url_template ?? ''
+  const savedPublicUrl = rateConfigQ.data?.strmPolicy.public_url ?? ''
   const needsLiveTemplatePreview =
     activeTab === 'settings' &&
     rateConfigQ.isFetched &&
-    strmPolicy.strm_url_template !== savedStrmTemplate
+    !publicUrlError &&
+    (strmPolicy.strm_url_template !== savedStrmTemplate || strmPolicy.public_url !== savedPublicUrl)
   const strmPreviewQ = useQuery({
-    queryKey: ['cloud', 'strm', 'preview', strmPolicy.strm_url_template],
+    queryKey: ['cloud', 'strm', 'preview', strmPolicy.strm_url_template, strmPolicy.public_url],
     queryFn: async () => {
-      const res: any = await api.get('cloud/strm/overview', { template: strmPolicy.strm_url_template })
+      const params: Record<string, string> = { template: strmPolicy.strm_url_template }
+      if (strmPolicy.public_url !== savedPublicUrl) {
+        params.public_url = normalizePublicBaseUrl(strmPolicy.public_url)
+      }
+      const res: any = await api.get('cloud/strm/overview', params)
       return {
         sampleUrl: String(res?.data?.sample_strm_url || res?.sample_strm_url || ''),
+        effectiveRedirectBase: String(
+          res?.data?.effective_redirect_base ||
+            res?.data?.config?.effective_redirect_base ||
+            res?.data?.config?.effective_redirect_url ||
+            res?.effective_redirect_base ||
+            '',
+        ).trim(),
+        redirectBaseSource: String(
+          res?.data?.redirect_base_source ||
+            res?.data?.config?.redirect_base_source ||
+            res?.redirect_base_source ||
+            '',
+        ).trim(),
         totalStrm: Number(res?.data?.total_strm ?? res?.total_strm ?? 0) || 0,
       }
     },
@@ -1171,6 +1298,16 @@ export default function CloudWorkbenchPage() {
     }
   }, [needsLiveTemplatePreview, strmPreviewQ.data, rateConfigQ.data?.overviewSampleUrl])
 
+  const effectiveRedirectBase =
+    (needsLiveTemplatePreview ? strmPreviewQ.data?.effectiveRedirectBase : undefined) ||
+    rateConfigQ.data?.overviewEffectiveRedirectBase ||
+    ''
+  const effectiveRedirectSource =
+    (needsLiveTemplatePreview ? strmPreviewQ.data?.redirectBaseSource : undefined) ||
+    rateConfigQ.data?.overviewRedirectBaseSource ||
+    ''
+  const redirectBaseSourceMeta = formatRedirectBaseSource(effectiveRedirectSource)
+
   const strmOverviewTotal =
     (needsLiveTemplatePreview ? strmPreviewQ.data?.totalStrm : undefined) ??
     rateConfigQ.data?.overviewTotalStrm ??
@@ -1178,10 +1315,20 @@ export default function CloudWorkbenchPage() {
 
   const rewriteStrmMut = useMutation({
     mutationFn: async () => {
+      const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
+      if (pubErr) throw new Error(pubErr)
       const submittedTemplate = strmPolicy.strm_url_template
+      const submittedPublicUrl = normalizePublicBaseUrl(strmPolicy.public_url)
       rewriteAbortRef.current?.abort()
       const controller = new AbortController()
       rewriteAbortRef.current = controller
+      const payload: Record<string, unknown> = {
+        save_template: true,
+        strm_url_template: submittedTemplate,
+      }
+      if (strmPolicy.public_url !== strmBaseline.public_url) {
+        payload.public_url = submittedPublicUrl
+      }
       const res = await api.post<{
         success?: boolean
         message?: string
@@ -1196,17 +1343,10 @@ export default function CloudWorkbenchPage() {
           }
           sample_strm_url?: string
         }
-      }>(
-        'cloud/strm/rewrite',
-        {
-          save_template: true,
-          strm_url_template: submittedTemplate,
-        },
-        { signal: controller.signal },
-      )
-      return { res, submittedTemplate }
+      }>('cloud/strm/rewrite', payload, { signal: controller.signal })
+      return { res, submittedTemplate, submittedPublicUrl, updatedPublicUrl: strmPolicy.public_url !== strmBaseline.public_url }
     },
-    onSuccess: ({ res, submittedTemplate }) => {
+    onSuccess: ({ res, submittedTemplate, submittedPublicUrl, updatedPublicUrl }) => {
       const errMsg = getApiFailureMessage(res, '批量转换存量 STRM 失败')
       if (errMsg) {
         toast.error(errMsg)
@@ -1215,13 +1355,25 @@ export default function CloudWorkbenchPage() {
       if (res?.data?.stats) setStrmRewriteResult(res.data.stats)
       if (res?.data?.sample_strm_url) setStrmDraftPreview(res.data.sample_strm_url)
       // 仅按提交瞬间捕获的模板快照回写基线，避免转换期间的后续编辑被静默吞掉
-      setStrmBaseline(prev => ({ ...prev, strm_url_template: submittedTemplate }))
+      setStrmBaseline(prev => ({
+        ...prev,
+        strm_url_template: submittedTemplate,
+        ...(updatedPublicUrl ? { public_url: submittedPublicUrl } : {}),
+      }))
+      if (updatedPublicUrl) {
+        setStrmPolicy(prev => (prev.public_url.trim().replace(/\/+$/, '') === submittedPublicUrl ? { ...prev, public_url: submittedPublicUrl } : prev))
+      }
       if (latestStrmServerRef.current) {
-        latestStrmServerRef.current = { ...latestStrmServerRef.current, strm_url_template: submittedTemplate }
+        latestStrmServerRef.current = {
+          ...latestStrmServerRef.current,
+          strm_url_template: submittedTemplate,
+          ...(updatedPublicUrl ? { public_url: submittedPublicUrl } : {}),
+        }
       }
       toast.success(res?.message || '存量 STRM 格式转换已完成（已保持修改时间不变）')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => {
@@ -1270,11 +1422,15 @@ export default function CloudWorkbenchPage() {
 
   const saveStrmPolicyMut = useMutation({
     mutationFn: async () => {
-      const snapshot: StrmPolicyForm = { ...strmPolicy }
+      const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
+      if (pubErr) throw new Error(pubErr)
+      const normalizedPublicUrl = normalizePublicBaseUrl(strmPolicy.public_url)
+      const snapshot: StrmPolicyForm = { ...strmPolicy, public_url: normalizedPublicUrl }
       const interval = Math.max(30, Number(snapshot.lifeevent_interval_sec) || DEFAULT_STRM_POLICY.lifeevent_interval_sec)
       const res = await api.post<ApiWriteResult>('system/setting/U115StrmConfig', {
         ...(rateConfigQ.data?.rawU115StrmConfig || {}),
         strm_output_dir: snapshot.strm_output_dir.trim() || DEFAULT_STRM_POLICY.strm_output_dir,
+        public_url: normalizedPublicUrl,
         strm_url_template: snapshot.strm_url_template.trim(),
         strm_follow_subtitles: Boolean(snapshot.strm_follow_subtitles),
         lifeevent_interval_sec: interval,
@@ -1285,11 +1441,13 @@ export default function CloudWorkbenchPage() {
       return snapshot
     },
     onSuccess: savedSnapshot => {
+      setStrmPolicy(savedSnapshot)
       setStrmBaseline(savedSnapshot)
       latestStrmServerRef.current = savedSnapshot
       toast.success('STRM 与云端变更同步策略已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存 STRM 与云端变更同步策略失败'),
@@ -1748,6 +1906,7 @@ export default function CloudWorkbenchPage() {
     const interval = Math.max(30, Number(policy.lifeevent_interval_sec) || DEFAULT_STRM_POLICY.lifeevent_interval_sec)
     return {
       strm_output_dir: policy.strm_output_dir.trim() || DEFAULT_STRM_POLICY.strm_output_dir,
+      public_url: normalizePublicBaseUrl(policy.public_url),
       strm_url_template: policy.strm_url_template.trim(),
       strm_follow_subtitles: Boolean(policy.strm_follow_subtitles),
       lifeevent_interval_sec: interval,
@@ -1761,10 +1920,20 @@ export default function CloudWorkbenchPage() {
     const needStrm = strmDirtyCount > 0
     const needUpload = uploadDirtyCount > 0
     if (!needRate && !needStrm && !needUpload) return
+    if (needStrm) {
+      const pubErr = validatePublicBaseUrl(strmPolicy.public_url)
+      if (pubErr) {
+        toast.error(pubErr)
+        return
+      }
+    }
     // 当速率与 STRM 两区均修改时，合并为单次 POST system/setting/U115StrmConfig，彻底消除并发全量覆写丢配置竞态
     if (needRate && needStrm) {
       const rateSnapshot: Cloud115RateForm = { ...rateForm }
-      const strmSnapshot: StrmPolicyForm = { ...strmPolicy }
+      const strmSnapshot: StrmPolicyForm = {
+        ...strmPolicy,
+        public_url: normalizePublicBaseUrl(strmPolicy.public_url),
+      }
       setSavingCombinedSettings(true)
       try {
         const ratePart = buildRateStrmFields(rateSnapshot)
@@ -1788,6 +1957,7 @@ export default function CloudWorkbenchPage() {
         if (err2) throw new Error(err2)
         setRateBaseline(rateSnapshot)
         latestRateServerRef.current = rateSnapshot
+        setStrmPolicy(strmSnapshot)
         setStrmBaseline(strmSnapshot)
         latestStrmServerRef.current = strmSnapshot
         toast.success('云盘速率与 STRM 策略已合并保存')
@@ -3714,6 +3884,9 @@ export default function CloudWorkbenchPage() {
                       <Badge tone="neutral" className="tabular-nums">
                         {activeStrmPresetLabel} · 监听 {strmPolicy.lifeevent_interval_sec}s · {strmPolicy.strm_follow_subtitles ? '同步外挂字幕' : '仅视频'}
                       </Badge>
+                      {effectiveRedirectSource === 'fallback' && (
+                        <Badge tone="warn">未配置对外地址</Badge>
+                      )}
                       {strmDirtyCount > 0 && (
                         <Badge tone="warn" className="tabular-nums">
                           未保存 {strmDirtyCount} 项
@@ -3844,12 +4017,69 @@ export default function CloudWorkbenchPage() {
                         size="sm"
                         variant="secondary"
                         className="mp-touch-target"
-                        onClick={() => setRewriteConfirmOpen(true)}
+                        onClick={() => {
+                          if (publicUrlError) {
+                            toast.error(publicUrlError)
+                            return
+                          }
+                          setRewriteConfirmOpen(true)
+                        }}
                         title="保存当前格式并原地原子重写存量 .strm（保留原有修改时间不触发 Emby 全库重扫）"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         转换存量 STRM
                       </Button>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <Label htmlFor={`${formId}-strm-public-url`} className="mb-0">
+                        对外访问地址（MP_PUBLIC_URL）
+                      </Label>
+                      {redirectBaseSourceMeta && (
+                        <Badge tone={redirectBaseSourceMeta.tone}>{redirectBaseSourceMeta.label}</Badge>
+                      )}
+                    </div>
+                    <Input
+                      id={`${formId}-strm-public-url`}
+                      value={strmPolicy.public_url}
+                      onChange={e => setStrmPolicy(prev => ({ ...prev, public_url: e.target.value }))}
+                      placeholder="https://mp.example.com"
+                      aria-invalid={Boolean(publicUrlError)}
+                      className="font-mono text-xs mp-privacy"
+                    />
+                    {publicUrlError ? (
+                      <p role="alert" className="text-xs text-[var(--status-err)] leading-4">
+                        {publicUrlError}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[var(--fg-muted)] leading-4">
+                        {effectiveRedirectBase ? (
+                          <>
+                            当前生效 <code className="font-mono">{'{{redirect_base}}'}</code>：
+                            <code className="font-mono text-[var(--fg-secondary)] break-all mp-privacy">
+                              {effectiveRedirectBase}
+                            </code>
+                            （留空时依次回退至 <code className="font-mono">APP_DOMAIN</code> 或本机探测地址）
+                          </>
+                        ) : (
+                          <>
+                            填写稳定的反代域名或宿主机 HTTP(S) 基址，用于生成 <code className="font-mono">{'{{redirect_base}}'}</code>（留空时依次回退至 <code className="font-mono">APP_DOMAIN</code> 或本机探测地址）
+                          </>
+                        )}
+                      </p>
+                    )}
+                    {!publicUrlError && effectiveRedirectSource === 'fallback' && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-lg border border-[color-mix(in_srgb,var(--status-warn)_24%,transparent)] bg-[var(--status-warn-soft)] px-3 py-2 text-xs leading-5 text-[var(--status-warn)]"
+                      >
+                        <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          当前使用自动探测的内网地址，Docker 容器重建后 IP 变动将导致存量 .strm 失效。建议填写稳定的反代域名或宿主机地址，保存后按需点击右侧「转换存量 STRM」同步刷新。
+                        </span>
+                      </div>
                     )}
                   </div>
 

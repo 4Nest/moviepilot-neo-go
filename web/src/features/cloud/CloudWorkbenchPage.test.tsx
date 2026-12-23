@@ -9,6 +9,7 @@ import CloudWorkbenchPage from './CloudWorkbenchPage'
 import { StrmManagementTab } from './StrmManagementTab'
 import { SyncDeleteTab } from './SyncDeleteTab'
 import SettingsPage from '@/features/settings/SettingsPage'
+import { searchSettingJumpEntries, searchSettingsModules } from '@/features/settings/settingsCatalog'
 
 // jsdom 不实现 scrollIntoView，Radix Select 展开时需要该原型方法
 if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
@@ -2000,5 +2001,123 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
       expect(qc.getQueryState(['system', 'settings-hydration'])?.isInvalidated).toBe(true)
       expect(qc.getQueryState(['system', 'env'])?.isInvalidated).toBe(true)
     })
+  })
+
+  it('Issue #275: 暴露对外访问地址（MP_PUBLIC_URL）输入框、fallback 内网告警与消除、URL 校验与保存提交，且设置目录搜索可直达', async () => {
+    let persistedPublicUrl = ''
+    vi.spyOn(api, 'get').mockImplementation((async (endpoint: string, params?: Record<string, string>) => {
+      if (endpoint === 'cloud/guard') {
+        return { data: { state: 'healthy', active_channel: 'cookie', has_openapi: true, has_cookie: true } }
+      }
+      if (endpoint === 'cloud/139/status') {
+        return { configured: false, healthy: false }
+      }
+      if (endpoint === 'cloud115/upload-policy') {
+        return { data: { non_rapid_strategy: 'direct', max_upload_tasks: 2 } }
+      }
+      if (endpoint === 'system/setting/U115StrmConfig') {
+        return {
+          data: {
+            value: {
+              channel_priority: 'cookie_first',
+              api_qps: 2.5,
+              downurl_qps: 1,
+              cloudguard_cooldown_min: 30,
+              strm_output_dir: '/media/strm',
+              strm_url_template: '',
+              lifeevent_interval_sec: 120,
+              audit_12libs_cron: '0 4 * * *',
+              strm_follow_subtitles: true,
+            },
+          },
+        }
+      }
+      if (endpoint === 'system/env') {
+        return { data: { MP_PUBLIC_URL: persistedPublicUrl } }
+      }
+      if (endpoint === 'cloud/strm/overview') {
+        const previewPub =
+          params && Object.prototype.hasOwnProperty.call(params, 'public_url')
+            ? String(params.public_url || '').replace(/\/+$/, '')
+            : persistedPublicUrl
+        const isFallback = !previewPub
+        const effectiveBase = isFallback ? 'http://172.17.0.2:3000/redirect' : `${previewPub}/redirect`
+        const source = isFallback ? 'fallback' : 'mp_public_url'
+        return {
+          data: {
+            config: {
+              strm_output_dir: '/media/strm',
+              public_url: persistedPublicUrl,
+              effective_redirect_base: effectiveBase,
+              effective_redirect_url: effectiveBase,
+              redirect_base_source: source,
+            },
+            public_url: persistedPublicUrl,
+            effective_redirect_base: effectiveBase,
+            redirect_base_source: source,
+            sample_strm_url: `${effectiveBase}/p/ea1b2c3d4e5f/deadbeef/Sample.mkv`,
+            total_strm: 12,
+          },
+        }
+      }
+      return { data: {} }
+    }) as any)
+
+    const postSpy = vi.spyOn(api, 'post').mockImplementation((async (endpoint: string, body?: any) => {
+      if (endpoint === 'system/setting/U115StrmConfig' && body && typeof body === 'object') {
+        persistedPublicUrl = String(body.public_url || '')
+      }
+      return { success: true }
+    }) as any)
+
+    renderCloud('/cloud?tab=settings')
+
+    // 1. 初始 fallback 态：折叠头显示未配置徽标，展开后显示对外访问地址输入框、生效基址预览与内网风险警示
+    expect(await screen.findByText('未配置对外地址')).toBeTruthy()
+    const strmAccordion = screen.getByRole('button', { name: /STRM 生成与路径模板/ })
+    fireEvent.click(strmAccordion)
+
+    const pubInput = (await screen.findByLabelText(/对外访问地址（MP_PUBLIC_URL）/)) as HTMLInputElement
+    expect(pubInput.placeholder).toBe('https://mp.example.com')
+    expect(pubInput.value).toBe('')
+    expect(await screen.findByText('http://172.17.0.2:3000/redirect')).toBeTruthy()
+    expect(screen.getByText(/Docker 容器重建后 IP 变动将导致存量 \.strm 失效/)).toBeTruthy()
+
+    // 2. 输入非法 URL（含 userinfo / 非 http(s) / fragment）触发行内校验错误并阻止提交
+    fireEvent.change(pubInput, { target: { value: 'https://user:pass@mp.example.com' } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('禁止包含用户名或密码凭据')
+    const saveBar = await screen.findByRole('region', { name: '未保存更改' })
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/U115StrmConfig', expect.anything())
+
+    fireEvent.change(pubInput, { target: { value: 'ftp://mp.example.com' } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('必须以 http:// 或 https:// 开头')
+
+    // 3. 输入合法对外访问地址（带尾随 /）：实时预览更新、fallback 警告消失，点击保存正确提交规范化 public_url
+    fireEvent.change(pubInput, { target: { value: 'https://mp.example.com/' } })
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByText('https://mp.example.com/redirect')).toBeTruthy()
+      expect(screen.queryByText(/Docker 容器重建后 IP 变动将导致存量 \.strm 失效/)).toBeNull()
+      expect(screen.queryByText('未配置对外地址')).toBeNull()
+    })
+
+    fireEvent.click(within(saveBar).getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/U115StrmConfig',
+        expect.objectContaining({
+          public_url: 'https://mp.example.com',
+        }),
+      )
+    })
+
+    // 4. 设置目录搜索关键字「对外访问地址」「MP_PUBLIC_URL」「STRM 基址」均可直达 /cloud?tab=settings
+    for (const kw of ['对外访问地址', 'MP_PUBLIC_URL', 'STRM 基址']) {
+      const jumpHits = searchSettingJumpEntries(kw)
+      expect(jumpHits.some(e => e.id === 'sec-cloud-strm' && e.externalPath === '/cloud?tab=settings')).toBe(true)
+      const modHits = searchSettingsModules(kw)
+      expect(modHits.some(m => m.id === 'strm-lifeevent')).toBe(true)
+    }
   })
 })

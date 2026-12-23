@@ -619,7 +619,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	dlAdapter.SetOnDownloadCanceled(func(hash string) {
 		transferChain.CancelByDownloadHashSilently(hash, "订阅洗版替换或取消旧下载")
 	})
-	applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
+	appliedStrmCfg := applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
+	warnFallbackRedirectBaseIfNeeded(ctx, appliedStrmCfg, sysLog)
 
 	// 13. 初始化 Go 插件宿主（扫描 <CONFIG_DIR>/plugins，注入阶段 A/B 全量能力桥与 EventBus，挂载 auth.SetPluginHooks，超管自动豁免）
 	var pluginMgr *pluginhost.Manager
@@ -4330,7 +4331,7 @@ func bindConfigHotReload(
 				}
 			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
-			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "CategoryYAML", api.CategoryConfigKey:
+			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "APP_DOMAIN", "Env:APP_DOMAIN", "CategoryYAML", api.CategoryConfigKey:
 				if database != nil {
 					var activeCatMatcher *metainfo.CategoryMatcher
 					if apiServer != nil {
