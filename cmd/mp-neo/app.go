@@ -3343,6 +3343,7 @@ func applyMetadataHTTPAndDomainConfig(
 ) {
 	cli20 := buildMetadataHTTPClient(ctx, cfgMgr, database, 20*time.Second)
 	cli15 := buildMetadataHTTPClient(ctx, cfgMgr, database, 15*time.Second)
+	cliBangumi := buildMetadataHTTPClient(ctx, cfgMgr, database, metadata.DefaultBangumiHTTPTimeout)
 
 	if tmdbCli != nil {
 		tmdbCli.SetHTTPClient(cli20)
@@ -3381,7 +3382,7 @@ func applyMetadataHTTPAndDomainConfig(
 		doubanCli.SetHTTPClient(cli15)
 	}
 	if bangumiCli != nil {
-		bangumiCli.SetHTTPClient(cli15)
+		bangumiCli.SetHTTPClient(cliBangumi)
 	}
 	if anilistCli != nil {
 		anilistCli.SetHTTPClient(cli15)

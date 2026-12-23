@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -797,7 +798,7 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	}
 	if err != nil {
 		if !isRecommend {
-			writeDetailError(w, http.StatusBadGateway, "上游数据源暂时不可用: "+err.Error())
+			writeDetailError(w, http.StatusBadGateway, formatDiscoverUpstreamError("上游数据源暂时不可用", err))
 			return
 		}
 		writeJSON(w, http.StatusOK, []any{})
@@ -825,6 +826,30 @@ func isTruthyBackdropQuery(r *http.Request) bool {
 	}
 }
 
+func formatDiscoverUpstreamError(baseMsg string, err error) string {
+	if err == nil {
+		return baseMsg
+	}
+	safeMsg := metadata.SanitizeErrorText(err.Error())
+	var reasonLabel string
+	switch metadata.ClassifyError(err) {
+	case "timeout":
+		reasonLabel = "请求超时"
+	case "rate_limited":
+		reasonLabel = "触发限流"
+	case "proxy_error":
+		reasonLabel = "代理异常"
+	case "auth_or_blocked":
+		reasonLabel = "鉴权或访问受限"
+	case "network_error":
+		reasonLabel = "网络异常"
+	}
+	if reasonLabel != "" {
+		return fmt.Sprintf("%s（%s）: %s", baseMsg, reasonLabel, safeMsg)
+	}
+	return baseMsg + ": " + safeMsg
+}
+
 func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Metadata == nil {
 		writeJSON(w, http.StatusOK, []any{})
@@ -835,7 +860,7 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 		Category: "calendar",
 	})
 	if err != nil {
-		writeDetailError(w, http.StatusBadGateway, "Bangumi 每日放送数据源暂时不可用: "+err.Error())
+		writeDetailError(w, http.StatusBadGateway, formatDiscoverUpstreamError("Bangumi 每日放送数据源暂时不可用", err))
 		return
 	}
 	if items == nil {
@@ -914,7 +939,7 @@ func (s *Server) writeAniListSeasonChart(w http.ResponseWriter, r *http.Request,
 		Limit:       limit,
 	})
 	if err != nil {
-		writeDetailError(w, http.StatusBadGateway, "AniList 榜单数据源暂时不可用: "+err.Error())
+		writeDetailError(w, http.StatusBadGateway, formatDiscoverUpstreamError("AniList 榜单数据源暂时不可用", err))
 		return
 	}
 	if items == nil {

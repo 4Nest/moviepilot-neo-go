@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -20,6 +23,22 @@ import (
 const (
 	defaultBangumiBaseURL = "https://api.bgm.tv"
 	defaultBangumiUA      = "MoviePilot-Neo-Go/2.0 (https://github.com/4Nest/moviepilot-neo-go)"
+
+	// DefaultBangumiHTTPTimeout 为 Bangumi API 客户端默认超时（/v0/subjects 索引接口上游常耗时 15s~25s）。
+	DefaultBangumiHTTPTimeout = 30 * time.Second
+
+	defaultBangumiRetryBackoff  = 350 * time.Millisecond
+	defaultBangumiMaxRetryAfter = 3 * time.Second
+	bangumiMaxTransientRetries  = 1
+	bangumiMinRetryBudget       = 50 * time.Millisecond
+)
+
+var (
+	reErrURLWithScheme  = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|socks4a?)://[^\s"'<>]+`)
+	reErrBareUserinfo   = regexp.MustCompile(`//[^/\s"'<>@]+:[^/\s"'<>@]*@`)
+	reErrSensitiveQuery = regexp.MustCompile(`(?i)([?&](?:access_token|api_?key|token|secret|password|passwd|pwd|auth|cookie|credential|sign|signature|session|bearer)=)[^&\s"'<>]+`)
+	reErrLocalUnixPath  = regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s"'<>:,;)]*)*`)
+	reErrLocalWinPath   = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'<>:,;)]+`)
 )
 
 // BangumiConfig 配置 Bangumi API v0 客户端。
@@ -41,18 +60,20 @@ type BangumiCalendarDay struct {
 
 // BangumiClient 实现 Bangumi API v0 搜索、条目详情、分集 airdate 日历与每日放送查询。
 type BangumiClient struct {
-	baseURL string
-	token   string
-	ua      string
-	mu      sync.RWMutex
-	client  *http.Client
+	baseURL       string
+	token         string
+	ua            string
+	mu            sync.RWMutex
+	client        *http.Client
+	retryBackoff  time.Duration // 仅用于单测覆盖默认退避时长，零值走 defaultBangumiRetryBackoff
+	maxRetryAfter time.Duration // 仅用于单测覆盖 Retry-After 上限，零值走 defaultBangumiMaxRetryAfter
 }
 
 // NewBangumiClient 构造 Bangumi API v0 客户端。
 func NewBangumiClient(cfg BangumiConfig) *BangumiClient {
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+		hc = &http.Client{Timeout: DefaultBangumiHTTPTimeout}
 	}
 	return &BangumiClient{
 		baseURL: strings.TrimRight(firstNonEmpty(cfg.BaseURL, defaultBangumiBaseURL), "/"),
@@ -68,11 +89,19 @@ func (c *BangumiClient) SetHTTPClient(hc *http.Client) {
 		return
 	}
 	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+		hc = &http.Client{Timeout: DefaultBangumiHTTPTimeout}
 	}
 	c.mu.Lock()
 	c.client = hc
 	c.mu.Unlock()
+}
+
+// HTTPTimeout 返回当前生效的 Bangumi HTTP 客户端超时时间。
+func (c *BangumiClient) HTTPTimeout() time.Duration {
+	if c == nil {
+		return DefaultBangumiHTTPTimeout
+	}
+	return c.httpClientSnapshot().Timeout
 }
 
 func (c *BangumiClient) httpClientSnapshot() *http.Client {
@@ -80,9 +109,237 @@ func (c *BangumiClient) httpClientSnapshot() *http.Client {
 	hc := c.client
 	c.mu.RUnlock()
 	if hc == nil {
-		return &http.Client{Timeout: 15 * time.Second}
+		return &http.Client{Timeout: DefaultBangumiHTTPTimeout}
 	}
 	return hc
+}
+
+func (c *BangumiClient) effectiveRetryBackoff() time.Duration {
+	if c != nil && c.retryBackoff > 0 {
+		return c.retryBackoff
+	}
+	return defaultBangumiRetryBackoff
+}
+
+func (c *BangumiClient) effectiveMaxRetryAfter() time.Duration {
+	if c != nil && c.maxRetryAfter > 0 {
+		return c.maxRetryAfter
+	}
+	return defaultBangumiMaxRetryAfter
+}
+
+type bangumiSanitizedErr struct {
+	msg   string
+	cause error
+}
+
+func (e *bangumiSanitizedErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+func (e *bangumiSanitizedErr) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func (e *bangumiSanitizedErr) Timeout() bool {
+	if e == nil || e.cause == nil {
+		return false
+	}
+	var te interface{ Timeout() bool }
+	if errors.As(e.cause, &te) && te.Timeout() {
+		return true
+	}
+	return errors.Is(e.cause, context.DeadlineExceeded)
+}
+
+func (e *bangumiSanitizedErr) Temporary() bool {
+	if e == nil || e.cause == nil {
+		return false
+	}
+	var te interface{ Temporary() bool }
+	return errors.As(e.cause, &te) && te.Temporary()
+}
+
+func isSensitiveQueryKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	for _, needle := range []string{
+		"token", "key", "secret", "pass", "pwd", "auth", "cookie", "credential", "sign", "session", "bearer",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeErrorURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// 剥离尾部可能跟随的标点（如 ": " 或 `"` 或 `)`）以便准确解析
+	suffix := ""
+	for len(trimmed) > 0 {
+		last := trimmed[len(trimmed)-1]
+		if last == ':' || last == ',' || last == ';' || last == ')' || last == ']' {
+			suffix = string(last) + suffix
+			trimmed = trimmed[:len(trimmed)-1]
+			continue
+		}
+		break
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Scheme == "" {
+		return reErrSensitiveQuery.ReplaceAllString(reErrBareUserinfo.ReplaceAllString(trimmed, "//"), "${1}[REDACTED]") + suffix
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k := range q {
+			if isSensitiveQueryKey(k) {
+				q.Del(k)
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String() + suffix
+}
+
+// SanitizeErrorText 对错误文本进行安全脱敏：剥离 URL 中的 userinfo/代理凭据、敏感 query 参数及本机用户目录路径。
+func SanitizeErrorText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reErrURLWithScheme.ReplaceAllStringFunc(s, sanitizeErrorURL)
+	s = reErrBareUserinfo.ReplaceAllString(s, "//")
+	s = reErrSensitiveQuery.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reErrLocalUnixPath.ReplaceAllString(s, "[path]")
+	s = reErrLocalWinPath.ReplaceAllString(s, "[path]")
+	return s
+}
+
+func sanitizeBangumiTransportErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		inner := ue.Err
+		for {
+			var nested *url.Error
+			if errors.As(inner, &nested) && nested != nil && nested.Err != nil {
+				inner = nested.Err
+				continue
+			}
+			break
+		}
+		safeURL := sanitizeErrorURL(ue.URL)
+		var msg string
+		if inner != nil {
+			msg = SanitizeErrorText(inner.Error())
+		}
+		if msg == "" {
+			msg = SanitizeErrorText(strings.TrimSpace(ue.Op + " " + safeURL))
+		}
+		if msg == "" {
+			msg = "network transport error"
+		}
+		safeInner := &bangumiSanitizedErr{msg: msg, cause: inner}
+		safeUE := &url.Error{
+			Op:  ue.Op,
+			URL: safeURL,
+			Err: safeInner,
+		}
+		return &bangumiSanitizedErr{msg: msg, cause: safeUE}
+	}
+	msg := SanitizeErrorText(err.Error())
+	if msg == "" {
+		msg = "network transport error"
+	}
+	return &bangumiSanitizedErr{msg: msg, cause: err}
+}
+
+func isBangumiRetryableNetErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "use of closed network connection") ||
+		low == "eof" ||
+		strings.HasSuffix(low, ": eof")
+}
+
+func parseBangumiRetryAfter(headerVal string, now time.Time, fallback, maxWait time.Duration) time.Duration {
+	return parseTMDBRetryAfter(headerVal, now, fallback, maxWait)
+}
+
+func waitBangumiRetry(ctx context.Context, wait time.Duration) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+		if time.Until(deadline) <= wait+bangumiMinRetryBudget {
+			return false, nil
+		}
+	}
+	if wait <= 0 {
+		return true, nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func normalizeBangumiImageURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err == nil && u != nil && strings.EqualFold(u.Scheme, "http") && strings.EqualFold(u.Hostname(), "lain.bgm.tv") {
+		u.Scheme = "https"
+		if port := u.Port(); port != "" {
+			u.Host = "lain.bgm.tv:" + port
+		} else {
+			u.Host = "lain.bgm.tv"
+		}
+		return u.String()
+	}
+	return s
 }
 
 func (c *BangumiClient) doJSON(ctx context.Context, method, reqPath string, query url.Values, bodyObj any, dest any) error {
@@ -90,43 +347,109 @@ func (c *BangumiClient) doJSON(ctx context.Context, method, reqPath string, quer
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
 	}
-	var bodyReader io.Reader
+	var rawBody []byte
 	if bodyObj != nil {
 		raw, err := json.Marshal(bodyObj)
 		if err != nil {
 			return errors.New("Bangumi 请求序列化失败")
 		}
-		bodyReader = bytes.NewReader(raw)
+		rawBody = raw
 	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-	if err != nil {
-		return errors.New("Bangumi 请求构造失败")
-	}
-	req.Header.Set("User-Agent", c.ua)
-	req.Header.Set("Accept", "application/json")
-	if bodyObj != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	resp, err := c.httpClientSnapshot().Do(req)
-	if err != nil {
-		return fmt.Errorf("Bangumi 请求失败: %s", reqPath)
-	}
-	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return fmt.Errorf("Bangumi 读取响应失败: %s", reqPath)
+	canRetry := strings.EqualFold(strings.TrimSpace(method), http.MethodGet)
+	backoff := c.effectiveRetryBackoff()
+	maxRetryAfter := c.effectiveMaxRetryAfter()
+
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return fmt.Errorf("Bangumi 请求已取消 (%s): %w", reqPath, context.Canceled)
+			}
+			return fmt.Errorf("Bangumi 请求失败 (%s): %w", reqPath, sanitizeBangumiTransportErr(err))
+		}
+
+		var bodyReader io.Reader
+		if rawBody != nil {
+			bodyReader = bytes.NewReader(rawBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return fmt.Errorf("Bangumi 请求构造失败 (%s): %w", reqPath, sanitizeBangumiTransportErr(err))
+		}
+		req.Header.Set("User-Agent", c.ua)
+		req.Header.Set("Accept", "application/json")
+		if rawBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+
+		resp, err := c.httpClientSnapshot().Do(req)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+				return fmt.Errorf("Bangumi 请求已取消 (%s): %w", reqPath, context.Canceled)
+			}
+			wrapped := fmt.Errorf("Bangumi 请求失败 (%s): %w", reqPath, sanitizeBangumiTransportErr(err))
+			if canRetry && attempt < bangumiMaxTransientRetries && ctx.Err() == nil && isBangumiRetryableNetErr(err) {
+				if ok, waitErr := waitBangumiRetry(ctx, backoff); ok {
+					continue
+				} else if errors.Is(waitErr, context.Canceled) {
+					return fmt.Errorf("Bangumi 请求已取消 (%s): %w", reqPath, context.Canceled)
+				}
+			}
+			return wrapped
+		}
+
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(readErr, context.Canceled) {
+				return fmt.Errorf("Bangumi 读取响应已取消 (%s): %w", reqPath, context.Canceled)
+			}
+			wrapped := fmt.Errorf("Bangumi 读取响应失败 (%s): %w", reqPath, sanitizeBangumiTransportErr(readErr))
+			if canRetry && attempt < bangumiMaxTransientRetries && ctx.Err() == nil && isBangumiRetryableNetErr(readErr) {
+				if ok, waitErr := waitBangumiRetry(ctx, backoff); ok {
+					continue
+				} else if errors.Is(waitErr, context.Canceled) {
+					return fmt.Errorf("Bangumi 读取响应已取消 (%s): %w", reqPath, context.Canceled)
+				}
+			}
+			return wrapped
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			httpErr := fmt.Errorf("Bangumi HTTP %d (%s)", resp.StatusCode, reqPath)
+			if canRetry && attempt < bangumiMaxTransientRetries && ctx.Err() == nil {
+				wait := parseBangumiRetryAfter(resp.Header.Get("Retry-After"), time.Now(), backoff, maxRetryAfter)
+				if ok, waitErr := waitBangumiRetry(ctx, wait); ok {
+					continue
+				} else if errors.Is(waitErr, context.Canceled) {
+					return fmt.Errorf("Bangumi 请求已取消 (%s): %w", reqPath, context.Canceled)
+				}
+			}
+			return httpErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			httpErr := fmt.Errorf("Bangumi HTTP %d (%s)", resp.StatusCode, reqPath)
+			isTransientStatus := resp.StatusCode == http.StatusBadGateway ||
+				resp.StatusCode == http.StatusServiceUnavailable ||
+				resp.StatusCode == http.StatusGatewayTimeout
+			if canRetry && isTransientStatus && attempt < bangumiMaxTransientRetries && ctx.Err() == nil {
+				if ok, waitErr := waitBangumiRetry(ctx, backoff); ok {
+					continue
+				} else if errors.Is(waitErr, context.Canceled) {
+					return fmt.Errorf("Bangumi 请求已取消 (%s): %w", reqPath, context.Canceled)
+				}
+			}
+			return httpErr
+		}
+
+		if err := json.Unmarshal(rawResp, dest); err != nil {
+			return fmt.Errorf("Bangumi JSON 解析失败 (%s): %w", reqPath, sanitizeBangumiTransportErr(err))
+		}
+		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Bangumi HTTP %d (%s)", resp.StatusCode, reqPath)
-	}
-	if err := json.Unmarshal(rawResp, dest); err != nil {
-		return fmt.Errorf("Bangumi JSON 解析失败 (%s)", reqPath)
-	}
-	return nil
 }
 
 type bgmImages struct {
@@ -136,7 +459,7 @@ type bgmImages struct {
 }
 
 func (b bgmImages) best() string {
-	return firstNonEmpty(b.Large, b.Common, b.Medium)
+	return normalizeBangumiImageURL(firstNonEmpty(b.Large, b.Common, b.Medium))
 }
 
 type bgmSubject struct {
