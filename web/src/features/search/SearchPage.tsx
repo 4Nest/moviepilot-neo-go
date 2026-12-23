@@ -11,7 +11,6 @@ import {
   KeyRound,
   LayoutGrid,
   List,
-  Loader2,
   MoreHorizontal,
   RefreshCw,
   Search,
@@ -34,6 +33,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  LeadSourcing,
+  Pagination,
   ProgressBar,
   ProgressiveGrid,
   QueryErrorState,
@@ -42,6 +43,7 @@ import {
   StatusDot,
   Surface,
   Switch,
+  ThinkingLoader,
   cn,
   toast,
 } from '@/design-system'
@@ -597,17 +599,26 @@ export default function SearchPage() {
     [viewType, filteredSorted],
   )
 
-  // 主结果区分批渐进加载（初始 48 条，切换筛选/排序/搜索条件自动重置，防大结果集卡顿）
-  const RESULT_BATCH_SIZE = 48
-  const [visibleCount, setVisibleCount] = useState(RESULT_BATCH_SIZE)
+  // 主结果区分页切片（默认每页 48 条，切换筛选/排序/搜索条件自动回到第 1 页）
+  const [pageSize, setPageSize] = useState(48)
+  const [currentPage, setCurrentPage] = useState(1)
   useEffect(() => {
-    setVisibleCount(RESULT_BATCH_SIZE)
-  }, [activeParams, filterForm, sortField, sortOrder, activeRuleGroups, viewType])
+    setCurrentPage(1)
+  }, [activeParams, filterForm, sortField, sortOrder, activeRuleGroups, viewType, pageSize])
 
-  const visibleCards = useMemo(() => groupedCards.slice(0, visibleCount), [groupedCards, visibleCount])
-  const remainingCards = Math.max(0, groupedCards.length - visibleCards.length)
-  const visibleRows = useMemo(() => filteredSorted.slice(0, visibleCount), [filteredSorted, visibleCount])
-  const remainingRows = Math.max(0, filteredSorted.length - visibleRows.length)
+  const cardTotalPages = Math.max(1, Math.ceil(groupedCards.length / pageSize))
+  const rowTotalPages = Math.max(1, Math.ceil(filteredSorted.length / pageSize))
+  const safeCardPage = Math.min(currentPage, cardTotalPages)
+  const safeRowPage = Math.min(currentPage, rowTotalPages)
+
+  const visibleCards = useMemo(
+    () => groupedCards.slice((safeCardPage - 1) * pageSize, safeCardPage * pageSize),
+    [groupedCards, safeCardPage, pageSize],
+  )
+  const visibleRows = useMemo(
+    () => filteredSorted.slice((safeRowPage - 1) * pageSize, safeRowPage * pageSize),
+    [filteredSorted, safeRowPage, pageSize],
+  )
 
   // 诊断聚合统计（站点分布 + L1 过滤原因计数；弹窗关闭态惰性跳过，避免 SSE progress 每帧全量空扫）
   const diagnosticsSummary = useMemo(() => {
@@ -983,10 +994,15 @@ export default function SearchPage() {
         <div className="mp-well px-3.5 py-2.5 space-y-2">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
-              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)] shrink-0" />
-              <span className="text-xs font-medium text-[var(--fg-primary)] truncate">
-                {progress.text || '正在检索站点...'}
-              </span>
+              <ThinkingLoader
+                variant="plain"
+                size="sm"
+                phases={[
+                  progress.text || '正在检索站点...',
+                  '正在聚合多站种子并执行规则评估...',
+                ]}
+                className="min-w-0"
+              />
               {progress.sites.length > 0 && (
                 <button
                   type="button"
@@ -1094,8 +1110,14 @@ export default function SearchPage() {
         </Surface>
       ) : filteredSorted.length === 0 ? (
         <Surface>
-          <EmptyState
-            icon={<Search className="h-8 w-8" />}
+          <div className="flex flex-col items-center">
+            {passedResults.length === 0 && results.length === 0 && !siteAuth.unauthenticated && !hasNoActiveSites && (
+              <div className="pt-5">
+                <LeadSourcing label="多站资源聚合搜索" className="w-[152px] h-[152px]" />
+              </div>
+            )}
+            <EmptyState
+              icon={<Search className="h-8 w-8" />}
             title={
               passedResults.length > 0
                 ? '没有符合当前筛选条件的资源'
@@ -1185,12 +1207,13 @@ export default function SearchPage() {
               )
             }
           />
+          </div>
         </Surface>
       ) : viewType === 'card' ? (
         <div className="space-y-3">
           <ProgressiveGrid minItemWidth={300} gap={16} className="items-stretch">
             {visibleCards.map((group, idx) => {
-              const key = getTorrentUniqueKey(group.primary, idx)
+              const key = getTorrentUniqueKey(group.primary, (safeCardPage - 1) * pageSize + idx)
               const isDownloaded = Boolean(
                 group.primary.torrent_info.enclosure && downloadedEnclosures.has(group.primary.torrent_info.enclosure),
               )
@@ -1213,22 +1236,31 @@ export default function SearchPage() {
               )
             })}
           </ProgressiveGrid>
-          {remainingCards > 0 && (
-            <div className="flex justify-center pt-1">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setVisibleCount(c => c + RESULT_BATCH_SIZE)}
-              >
-                加载更多结果（剩余 {remainingCards} 条）
-              </Button>
+          {groupedCards.length > pageSize && (
+            <div className="flex justify-center pt-2">
+              <Pagination
+                page={safeCardPage}
+                total={groupedCards.length}
+                pageSize={pageSize}
+                pageSizes={[24, 48, 96]}
+                onPageChange={next => {
+                  setCurrentPage(next)
+                  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+                    window.scrollTo({ top: 0, behavior: 'smooth' })
+                  }
+                }}
+                onPageSizeChange={nextSize => {
+                  setPageSize(nextSize)
+                  setCurrentPage(1)
+                }}
+              />
             </div>
           )}
         </div>
       ) : (
         <div className="space-y-3">
           {visibleRows.map((ctx, idx) => {
-            const key = getTorrentUniqueKey(ctx, idx)
+            const key = getTorrentUniqueKey(ctx, (safeRowPage - 1) * pageSize + idx)
             const isDownloaded = Boolean(
               ctx.torrent_info.enclosure && downloadedEnclosures.has(ctx.torrent_info.enclosure),
             )
@@ -1248,15 +1280,24 @@ export default function SearchPage() {
               />
             )
           })}
-          {remainingRows > 0 && (
-            <div className="flex justify-center pt-1">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setVisibleCount(c => c + RESULT_BATCH_SIZE)}
-              >
-                加载更多结果（剩余 {remainingRows} 条）
-              </Button>
+          {filteredSorted.length > pageSize && (
+            <div className="flex justify-center pt-2">
+              <Pagination
+                page={safeRowPage}
+                total={filteredSorted.length}
+                pageSize={pageSize}
+                pageSizes={[24, 48, 96]}
+                onPageChange={next => {
+                  setCurrentPage(next)
+                  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+                    window.scrollTo({ top: 0, behavior: 'smooth' })
+                  }
+                }}
+                onPageSizeChange={nextSize => {
+                  setPageSize(nextSize)
+                  setCurrentPage(1)
+                }}
+              />
             </div>
           )}
         </div>

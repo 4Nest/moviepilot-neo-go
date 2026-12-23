@@ -27,7 +27,6 @@ import {
   ListVideo,
   HardDrive,
   ImageOff,
-  Loader2,
   MemoryStick,
   Network,
   Play,
@@ -48,14 +47,18 @@ import {
 } from 'lucide-react'
 import type { ActiveShortcutModal } from '@/app/ShortcutModals'
 import {
+  AuiBadge,
   Badge,
   Button,
+  ChangeSummary,
+  NumberTicker,
   Popover,
   PopoverContent,
   PopoverTrigger,
   ProgressiveGrid,
   SegmentedControl,
   Skeleton,
+  Spinner,
   StatusDot,
   Well,
   cn,
@@ -1207,6 +1210,20 @@ export function MediaStatisticWidget({
     },
   ]
 
+  const monthChanges = useMemo(() => {
+    const list: Array<{ label: string; change: string; tone: 'good'; direction: 'up' }> = []
+    if (typeof stat?.movie_count_month === 'number' && stat.movie_count_month > 0) {
+      list.push({ label: '电影', change: `+${stat.movie_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
+    }
+    if (typeof stat?.tv_count_month === 'number' && stat.tv_count_month > 0) {
+      list.push({ label: '剧集', change: `+${stat.tv_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
+    }
+    if (typeof stat?.episode_count_month === 'number' && stat.episode_count_month > 0) {
+      list.push({ label: '集数', change: `+${stat.episode_count_month.toLocaleString()}`, tone: 'good', direction: 'up' })
+    }
+    return list
+  }, [stat?.movie_count_month, stat?.tv_count_month, stat?.episode_count_month])
+
   return (
     <DashboardCard
       title="媒体统计"
@@ -1222,7 +1239,7 @@ export function MediaStatisticWidget({
           ))}
         </div>
       ) : (
-        <div className="@container my-auto">
+        <div className="@container my-auto space-y-3">
           <div className="grid grid-cols-2 @[540px]:grid-cols-4 gap-2 @[540px]:gap-0 @[540px]:divide-x @[540px]:divide-[var(--mp-hairline)]">
             {cells.map((cell, idx) => {
               const Icon = cell.icon
@@ -1277,6 +1294,14 @@ export function MediaStatisticWidget({
               )
             })}
           </div>
+          {monthChanges.length > 0 && (
+            <ChangeSummary
+              title="本月新增入库"
+              period="本月"
+              changes={monthChanges}
+              className="mp-privacy"
+            />
+          )}
         </div>
       )}
     </DashboardCard>
@@ -1618,7 +1643,7 @@ export function MediaRecommendHeroWidget({
                 className="mp-touch-target h-[28px] max-w-[190px] sm:max-w-[230px] px-2.5 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
               >
                 {fetching ? (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-text)]" />
+                  <Spinner size={12} className="shrink-0 text-[var(--accent-text)]" />
                 ) : isMultiSelected ? (
                   <Layers className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
                 ) : primarySource.platform === 'library' ? (
@@ -1767,7 +1792,7 @@ export function MediaRecommendHeroWidget({
               onClick={onRetry}
               className="mt-0.5 h-7 px-3 rounded-full mp-touch-target bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-60 disabled:cursor-not-allowed text-[var(--fg-primary)] inline-flex items-center gap-1.5 text-xs cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2"
             >
-              <RefreshCw className={cn('h-3 w-3', fetching && 'animate-spin')} /> 重新加载
+              {fetching ? <Spinner size={12} /> : <RefreshCw className="h-3 w-3" />} 重新加载
             </button>
           )}
         </div>
@@ -2574,7 +2599,7 @@ export function SchedulerWidget({
                         : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
                     )}
                   >
-                    {isRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />}
+                    {isRunning ? <Spinner size={16} /> : <Clock className="h-4 w-4" />}
                   </span>
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{job.name}</div>
@@ -2586,10 +2611,9 @@ export function SchedulerWidget({
 
                 <div className="flex items-center gap-2 shrink-0">
                   {isRunning ? (
-                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[12px] font-medium">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>运行中</span>
-                    </span>
+                    <AuiBadge tone="info" size="sm" live>
+                      运行中
+                    </AuiBadge>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[12px]">
                       <span className="h-1.5 w-1.5 rounded-full bg-[var(--fg-muted)]" />
@@ -2607,7 +2631,7 @@ export function SchedulerWidget({
                     aria-label={`立即执行 ${job.name}`}
                     className="mp-touch-target h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-[var(--tile-bg)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                   >
-                    {isRunning ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+                    {isRunning ? <Spinner size={12} /> : <Play className="h-3 w-3" />}
                   </button>
                 </div>
               </div>
@@ -2729,6 +2753,7 @@ export function NeoWarpWidget({
             {
               label: 'MediaInfo 缓存',
               value: (warp?.mediainfo_cached ?? 0).toLocaleString(),
+              numericValue: warp?.mediainfo_cached ?? 0,
               sub: `待补全 ${warp?.mediainfo_pending ?? 0}`,
               hint: '已缓存完整音视频编码/字幕流信息的 STRM 条目数，播放时无需重复探测',
               subHint: '待补全：尚未获取完整 MediaInfo 的 STRM 条目数，将由后台队列低频自动补全',
@@ -2738,6 +2763,7 @@ export function NeoWarpWidget({
             },
           ].map((cell, idx) => {
             const Icon = cell.icon
+            const numericVal = 'numericValue' in cell ? cell.numericValue : undefined
             return (
               <div
                 key={cell.label}
@@ -2753,7 +2779,7 @@ export function NeoWarpWidget({
                 <div className="min-w-0">
                   <div className="text-[12px] text-[var(--fg-muted)] cursor-help">{cell.label}</div>
                   <div className={cn('mt-0.5 text-[20px] font-semibold tabular-nums leading-6 mp-privacy', cell.tone)}>
-                    {cell.value}
+                    {typeof numericVal === 'number' ? <NumberTicker value={numericVal} /> : cell.value}
                   </div>
                   <div
                     title={cell.subHint}
@@ -3337,7 +3363,9 @@ export function WeeklyOverviewWidget({
       retrying={retrying}
       append={
         <div className="flex items-center gap-2">
-          <span className="text-[20px] font-semibold tabular-nums text-[var(--fg-primary)]">{total}</span>
+          <span className="text-[20px] font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
+            <NumberTicker value={total} />
+          </span>
           <Link to="/history" className="mp-touch-target inline-flex items-center text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
             详情
           </Link>

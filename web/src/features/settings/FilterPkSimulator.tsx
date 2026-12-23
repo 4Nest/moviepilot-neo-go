@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { FlaskConical, Swords } from 'lucide-react'
-import { Badge, Button, Input, Label, NumberInput, StatusDot, toast } from '@/design-system'
+import { Badge, Button, Input, Label, LayerStack, NumberInput, StatusDot, toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import {
   normalizeFilterTrace,
@@ -78,6 +78,13 @@ export function buildPkCandidateReasons(
   }
   return ['未命中可用档位（L2）']
 }
+
+const FILTER_LAYER_ITEMS = [
+  { title: 'L1 硬门槛淘汰', hint: '必含 / 排除 / 体积红线', icon: 'bolt' as const },
+  { title: 'L2 品质分档洗版', hint: 'Tier 1 > Tier 2 > Tier 3', icon: 'database' as const },
+  { title: 'L3 特征加权择优', hint: '制作组 / 杜比 / 音轨加减分', icon: 'spark' as const },
+  { title: '洗版分差仲裁', hint: 'Δ ≥ 最小洗版分差触发替旧', icon: 'pulse' as const },
+]
 
 export function FilterPkSimulator({ ruleGroups }: { ruleGroups?: string[] } = {}) {
   const [ruleGroup, setRuleGroup] = useState(ruleGroups?.[0] || DEFAULT_FALLBACK_RULE_GROUP)
@@ -202,6 +209,10 @@ export function FilterPkSimulator({ ruleGroups }: { ruleGroups?: string[] } = {}
           <Label htmlFor="filter-pk-cand-b" className="mp-text-ui">候选 B</Label>
           <Input id="filter-pk-cand-b" value={candB} onChange={e => setCandB(e.target.value)} className="h-8 text-xs font-mono" />
         </div>
+      </div>
+
+      <div className="rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))] p-3">
+        <LayerStack items={FILTER_LAYER_ITEMS} defaultIndex={pkResult ? 3 : 0} />
       </div>
 
       {pkResult && (

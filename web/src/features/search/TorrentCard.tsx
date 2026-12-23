@@ -1,10 +1,11 @@
-import { memo, useEffect, useState } from 'react'
+import { type ComponentProps, memo, useEffect, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
   Check,
   ChevronDown,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   HardDrive,
@@ -15,15 +16,20 @@ import {
 import {
   Badge,
   Button,
+  ContextMenu,
   Dialog,
   DialogBody,
   DialogContent,
   DialogHeader,
   DialogTitle,
+  HoverCard,
   cn,
   formatBytes,
   formatRelativeTime,
+  toast,
 } from '@/design-system'
+
+type ContextMenuItem = Extract<ComponentProps<typeof ContextMenu>['items'], readonly unknown[]>[number]
 import type { FilterTrace, SearchResultContext } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import {
@@ -459,17 +465,88 @@ function TorrentCardInner({
     onDownload(ctx)
   }
 
+  const contextMenuItems: ContextMenuItem[] = [
+    {
+      label: batchMode ? (selected ? '取消选中' : '加入批量选择') : '推送下载',
+      icon: <Download className="h-3.5 w-3.5" />,
+      onSelect: handlePrimaryAction,
+    },
+    ...(t.page_url
+      ? [
+          {
+            label: '打开站点详情页',
+            icon: <ExternalLink className="h-3.5 w-3.5" />,
+            onSelect: () => {
+              if (t.page_url) window.open(t.page_url, '_blank', 'noopener,noreferrer')
+            },
+          },
+        ]
+      : []),
+    {
+      label: '复制种子标题',
+      icon: <Copy className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        const text = t.title || mediaTitle
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard
+            .writeText(text)
+            .then(() => toast.success('种子标题已复制'))
+            .catch(() => toast.info('当前环境不支持自动复制'))
+        } else {
+          toast.info('当前环境不支持自动复制')
+        }
+      },
+    },
+    ...(ft
+      ? [
+          {
+            label: traceExpanded ? '收起评分账单' : '展开评分账单',
+            icon: <Scale className="h-3.5 w-3.5" />,
+            divider: true,
+            onSelect: () => onToggleTrace(itemKey),
+          },
+        ]
+      : []),
+  ]
+
+  const siteHoverContent = (
+    <div className="space-y-1.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+          {t.site_name || '未知站点'}
+        </span>
+        {promo && (
+          <span className={cn('px-1.5 py-0.5 rounded-[5px] mp-text-ui font-semibold', getPromotionPillClass(promo))}>
+            {promo.label}
+          </span>
+        )}
+      </div>
+      <div className="flex items-center gap-3 mp-text-ui text-[var(--fg-secondary)] tabular-nums">
+        <span>体积 {formatTorrentSize(t.size)}</span>
+        <span>做种 {t.seeders ?? 0}</span>
+        <span>下载 {t.peers ?? 0}</span>
+      </div>
+      {ft && (
+        <div className="pt-1 border-t border-[var(--mp-hairline)] mp-text-ui text-[var(--fg-muted)]">
+          {ft.l1_passed ? `L1 通过 · L3 ${ft.l3_score >= 0 ? `+${ft.l3_score}` : ft.l3_score}` : 'L1 规则已拦截'}
+          {ft.l2_tier ? ` · ${ft.l2_tier}` : ''}
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <div className="mp-hover-area h-full">
-      <article
-        aria-label={privacyMode ? '种子资源卡片' : mediaTitle}
-        className={cn(
-          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors',
-          rejectedStyle && 'opacity-82',
-          isDownloaded && !selected && 'border-[var(--status-ok)]/40',
-          batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
-        )}
-      >
+      <ContextMenu items={contextMenuItems} title="资源快捷操作">
+        <article
+          aria-label={privacyMode ? '种子资源卡片' : mediaTitle}
+          className={cn(
+            'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors',
+            rejectedStyle && 'opacity-82',
+            isDownloaded && !selected && 'border-[var(--status-ok)]/40',
+            batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
+          )}
+        >
         {/* 批量选择独立 checkbox 控件（彻底消除外层 role="button" 嵌套子按钮） */}
         {batchMode && (
           <button
@@ -588,13 +665,17 @@ function TorrentCardInner({
           {/* 第 1 行（信息行）：左站点/时间/+N 源 · 右做种/下载/文件大小 */}
           <div className="h-[22px] flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
-              <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
-              <span
-                title={privacyMode ? undefined : t.site_name || '未知站点'}
-                className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate mp-privacy"
-              >
-                {t.site_name || '未知站点'}
-              </span>
+              <HoverCard content={siteHoverContent} side="top" width={236}>
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
+                  <span
+                    title={privacyMode ? undefined : t.site_name || '未知站点'}
+                    className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate mp-privacy"
+                  >
+                    {t.site_name || '未知站点'}
+                  </span>
+                </span>
+              </HoverCard>
               {pubDateText && (
                 <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums shrink-0 truncate max-w-[68px]">
                   {pubDateText}
@@ -794,6 +875,7 @@ function TorrentCardInner({
           </div>
         )}
       </article>
+      </ContextMenu>
     </div>
   )
 }

@@ -116,6 +116,23 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('/src/components/ui/')) {
+            if (
+              /\/(?:button|badge|card|checkbox|switch|select|skeleton|spinner|shimmer-loader|empty-state|kbd|tooltip|popover|dropdown-menu|dialog|text-field|text-area|separator|scroll-area|avatar|icon-button)-clean\.tsx$|\/shimmer-loader\.tsx$/.test(
+                id,
+              )
+            ) {
+              return 'affectui-core'
+            }
+            if (
+              /\/(?:agent-team|cover-flow|empty-calendar|enrichment-orbit|frost-cloud|ghosted-chat|glow-cloud|integration-beam|integration-grid|layer-stack|lead-sourcing|logo-cluster|model-orbit|model-wheel|region-dach|side-folder|tab-overload|team-invite|logo-marquee-clean|testimonial-wall-clean)\.tsx$/.test(
+                id,
+              )
+            ) {
+              return 'affectui-illustrations'
+            }
+            return 'affectui-widgets'
+          }
           if (!id.includes('node_modules')) return
           if (
             id.includes('/node_modules/react/') ||

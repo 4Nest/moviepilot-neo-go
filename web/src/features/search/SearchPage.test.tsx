@@ -1088,19 +1088,12 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
 
     expect((await screen.findAllByText('葬送的芙莉莲')).length).toBeGreaterThan(0)
 
-    // 每页条数下拉包含 500 与 1000 选项（jsdom 为 Radix Select 补 scrollIntoView）
-    const origScrollIntoView = Element.prototype.scrollIntoView
-    Element.prototype.scrollIntoView = vi.fn()
-    try {
-      const pageSizeTrigger = screen.getAllByRole('combobox').find(el => el.tagName === 'BUTTON')
-      expect(pageSizeTrigger).toBeTruthy()
-      fireEvent.click(pageSizeTrigger!)
-      expect(await screen.findByRole('option', { name: '500 条/页' })).toBeInTheDocument()
-      expect(screen.getByRole('option', { name: '1000 条/页' })).toBeInTheDocument()
-      fireEvent.keyDown(document.activeElement || document.body, { key: 'Escape' })
-    } finally {
-      Element.prototype.scrollIntoView = origScrollIntoView
-    }
+    // affectUI Pagination 原生每页条数下拉包含 500 与 1000 选项
+    const pageSizeSelect = screen.getByRole('combobox', { name: 'Rows per page' })
+    expect(pageSizeSelect).toBeInTheDocument()
+    const optionValues = Array.from(pageSizeSelect.querySelectorAll('option')).map(o => o.value)
+    expect(optionValues).toContain('500')
+    expect(optionValues).toContain('1000')
 
     // 勾选单条记录后点击顶部批量「删除」弹出新版分层删除确认面板：默认「仅删除记录」，开启「同时删除媒体库文件」后按钮联动为「删除记录与媒体库文件」并传 deletesrc=false & deletedest=true
     const checkboxes = screen.getAllByRole('checkbox')
@@ -1180,7 +1173,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     expect(screen.getAllByText(/606\.87 MB/).length).toBeGreaterThan(0)
     // 明确文字的「分组视图」切换与数字分页条（total=120, pageSize=50 -> 3 页）
     expect(screen.getByRole('button', { name: '切换分组视图' })).toHaveTextContent('分组视图')
-    const page2Btn = screen.getByRole('button', { name: '2' })
+    const page2Btn = screen.getByRole('button', { name: /^(Page )?2$/ })
     fireEvent.click(page2Btn)
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith('history/transfer', expect.objectContaining({ page: 2, count: 50 }))

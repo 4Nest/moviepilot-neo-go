@@ -15,7 +15,6 @@ import {
   Cloud,
   Code2,
   Compass,
-  CornerDownLeft,
   Download,
   Eye,
   EyeOff,
@@ -29,7 +28,6 @@ import {
   Info,
   KeyRound,
   Layers,
-  Loader2,
   LogOut,
   Menu,
   Monitor,
@@ -40,6 +38,7 @@ import {
   RefreshCw,
   ScrollText,
   Search,
+  Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -55,8 +54,10 @@ import {
   X,
 } from 'lucide-react'
 import {
+  Avatar,
   Badge,
   Button,
+  CommandMenu,
   DangerConfirmDialog,
   Dialog,
   DialogBody,
@@ -73,12 +74,17 @@ import {
   DropdownMenuTrigger,
   HEADER_TAB_SLOT_ID,
   InlineNote,
+  Kbd,
+  LogoCluster,
+  LogoMarquee,
   NeoLogoMark,
   Popover,
   PopoverContent,
   PopoverTrigger,
+  ProfileMenu,
   SegmentedControl,
   Skeleton,
+  Spinner,
   StatusDot,
   Textarea,
   Tooltip,
@@ -91,6 +97,7 @@ import {
   formatRelativeTime,
   parseTimestampMs,
   toast,
+  type CommandItem,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess, getApiFailureReason } from '@/lib/api/assertSuccess'
@@ -1088,9 +1095,11 @@ function NavbarInlineSearch({
             <X className="h-3.5 w-3.5" />
           </button>
         ) : (
-          <kbd className="pointer-events-none hidden md:inline-flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 h-[20px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]">
-            ⌘K
-          </kbd>
+          <Kbd
+            keys={['mod', 'K']}
+            size="sm"
+            className="pointer-events-none hidden md:inline-flex absolute right-2 top-1/2 -translate-y-1/2 mp-text-ui text-[var(--fg-muted)]"
+          />
         )}
       </form>
 
@@ -1166,12 +1175,12 @@ function NavbarInlineSearch({
                                 {action.title}
                               </span>
                               {action.isDefault && (
-                                <kbd
+                                <Kbd
+                                  keys="enter"
+                                  size="sm"
                                   title="按回车默认搜索"
-                                  className="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[4px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui font-medium"
-                                >
-                                  <CornerDownLeft className="h-2.5 w-2.5" />
-                                </kbd>
+                                  className="bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                                />
                               )}
                             </span>
                             <span className="block mp-text-ui text-[var(--fg-muted)] truncate">
@@ -2101,7 +2110,19 @@ function NotificationPopover({
   )
 }
 
-/** 关于弹窗：读取系统运行信息与版本构建信息 */
+const ABOUT_ECOSYSTEM_LOGOS = [
+  { name: 'TMDB', svg: <Film className="h-4 w-4" />, color: '#01B4E4' },
+  { name: '豆瓣', svg: <Star className="h-4 w-4" />, color: '#00B51D' },
+  { name: 'Bangumi', svg: <Tv className="h-4 w-4" />, color: '#F09199' },
+  { name: 'qBittorrent', svg: <Download className="h-4 w-4" />, color: '#2F67BA' },
+  { name: 'Emby', svg: <Server className="h-4 w-4" />, color: '#52B54B' },
+  { name: 'Jellyfin', svg: <Server className="h-4 w-4" />, color: '#00A4DC' },
+  { name: 'Plex', svg: <Server className="h-4 w-4" />, color: '#E5A00D' },
+  { name: '115 云盘', svg: <Cloud className="h-4 w-4" />, color: '#2777F8' },
+  { name: '移动云盘', svg: <Cloud className="h-4 w-4" />, color: '#0EA5E9' },
+]
+
+/** 关于弹窗：读取系统运行信息、版本构建信息与生态矩阵 */
 function AboutModal({
   open,
   onOpenChange,
@@ -2130,14 +2151,38 @@ function AboutModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="sm">
+      <DialogContent size="md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Info className="h-4 w-4 text-[var(--accent-text)]" />
             关于 MoviePilot NEO
           </DialogTitle>
+          <DialogDescription>Go 单体驱动的高性能私有影音自动化工作台</DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-3">
+        <DialogBody className="space-y-4">
+          <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-4 flex flex-col sm:flex-row items-center gap-4">
+            <div className="w-[128px] shrink-0">
+              <LogoCluster label="MoviePilot Neo 支持生态图示" className="max-w-[128px] mx-auto" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-2 text-center sm:text-left">
+              <div className="inline-flex items-center gap-2">
+                <NeoLogoMark className="h-5 w-5" />
+                <span className="text-sm font-semibold text-[var(--fg-primary)]">MoviePilot Neo</span>
+                <Badge tone="accent">{sys?.version || 'Neo-Go'}</Badge>
+              </div>
+              <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">
+                统一编排元数据刮削、PT 跨站检索、下载整理、多云盘 STRM 与 302 播放加速。
+              </p>
+              <LogoMarquee
+                logos={ABOUT_ECOSYSTEM_LOGOS}
+                labels="beside"
+                speed={28}
+                gap={28}
+                label="MoviePilot Neo 兼容生态"
+              />
+            </div>
+          </div>
+
           {sysQ.isLoading ? (
             <Skeleton className="h-32 w-full" />
           ) : (
@@ -2568,6 +2613,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
   const [overlayNavOpen, setOverlayNavOpen] = useState(false)
   const [activeShortcutModal, setActiveShortcutModal] = useState<ActiveShortcutModal>(null)
   const [aboutOpen, setAboutOpen] = useState(false)
+  const [commandMenuOpen, setCommandMenuOpen] = useState(false)
   const [customCssOpen, setCustomCssOpen] = useState(false)
   const [sidebarEditorOpen, setSidebarEditorOpen] = useState(false)
   const [siteAuthOpen, setSiteAuthOpen] = useState(false)
@@ -2757,14 +2803,24 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
     }
   }, [uiMode])
 
-  // 监听跨页面触发快捷弹窗事件（供 Dashboard 快捷工具卡复用顶栏弹窗）
+  // 监听跨页面触发快捷弹窗事件（供 Dashboard 快捷工具卡复用顶栏弹窗）与 ⌘⇧K 命令面板快捷键
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<ActiveShortcutModal>).detail
       if (detail) setActiveShortcutModal(detail)
     }
+    const onCommandKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCommandMenuOpen(prev => !prev)
+      }
+    }
     window.addEventListener('mp:open-shortcut', handler)
-    return () => window.removeEventListener('mp:open-shortcut', handler)
+    window.addEventListener('keydown', onCommandKey)
+    return () => {
+      window.removeEventListener('mp:open-shortcut', handler)
+      window.removeEventListener('keydown', onCommandKey)
+    }
   }, [])
 
   // 首次挂载时注入本地自定义 CSS；仅已认证状态才后台同步远端配置
@@ -3061,6 +3117,79 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
 
   const currentPageLabel = useMemo(() => resolveCurrentPageLabel(location.pathname), [location.pathname])
   const showDesktopCollapsedAnchor = !isHorizontalDesktop && !isForcedMobile && isCollapsed
+
+  const commandMenuItems = useMemo<CommandItem[]>(() => {
+    const pageItems: CommandItem[] = visibleNavGroups.flatMap(group =>
+      group.items.map(item => {
+        const Icon = item.icon
+        return {
+          id: `nav:${item.key ?? item.to}`,
+          label: item.label,
+          description: item.to,
+          group: group.label ? `页面 · ${group.label}` : '页面导航',
+          icon: <Icon className="h-4 w-4" />,
+          keywords: NAV_ITEM_KEYWORDS[item.to] || [item.label, item.to],
+          onSelect: () => navigate(item.to),
+        }
+      }),
+    )
+
+    const toolItems: CommandItem[] = isSuperuser
+      ? SHORTCUT_TOOLS.map(tool => {
+          const Icon = tool.icon
+          return {
+            id: `tool:${tool.id}`,
+            label: tool.label,
+            description: tool.desc,
+            group: '快捷工具',
+            icon: <Icon className="h-4 w-4" />,
+            keywords: tool.keywords,
+            onSelect: () => runShortcutTool(tool),
+          }
+        })
+      : []
+
+    const actionItems: CommandItem[] = [
+      {
+        id: 'action:theme',
+        label: '外观与布局设置',
+        description: '切换暗色/浅色主题、自定义强调色与侧栏布局',
+        group: '界面与系统',
+        icon: <Palette className="h-4 w-4" />,
+        keywords: ['theme', 'color', 'accent', '外观', '主题', '强调色'],
+        onSelect: () => setCustomizerOpen(true),
+      },
+      {
+        id: 'action:privacy',
+        label: privacyMode ? '关闭隐私模糊模式' : '开启隐私模糊模式',
+        description: '一键隐藏或恢复界面中的敏感地址与账号信息',
+        group: '界面与系统',
+        icon: privacyMode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />,
+        keywords: ['privacy', '隐私', '模糊', '截图'],
+        onSelect: () => togglePrivacyMode(),
+      },
+      {
+        id: 'action:sidebar-editor',
+        label: '侧边栏编辑',
+        description: '编排侧边栏菜单顺序与插件入口开关',
+        group: '界面与系统',
+        icon: <PanelLeft className="h-4 w-4" />,
+        keywords: ['sidebar', '侧边栏', '插件导航'],
+        onSelect: () => setSidebarEditorOpen(true),
+      },
+      {
+        id: 'action:about',
+        label: '关于 MoviePilot Neo',
+        description: '查看版本信息、运行时状态与支持生态',
+        group: '界面与系统',
+        icon: <Info className="h-4 w-4" />,
+        keywords: ['about', 'version', '关于', '版本'],
+        onSelect: () => setAboutOpen(true),
+      },
+    ]
+
+    return [...pageItems, ...toolItems, ...actionItems]
+  }, [visibleNavGroups, isSuperuser, navigate, privacyMode, setCustomizerOpen, togglePrivacyMode])
 
   // 未登录首屏零 401 门卫：在渲染受保护子路由与运行期轮询查询前直接重定向至 /login
   if (requireAuth && !isAuthenticated) {
@@ -3365,7 +3494,11 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
               {isSuperuser && (
                 <>
                   {/* 1. 「工具」下拉菜单（移动端收纳于「更多」抽屉） */}
-                  <ShortcutToolsMenu onRunTool={runShortcutTool} className="hidden sm:inline-flex" />
+                  <ShortcutToolsMenu
+                    onRunTool={runShortcutTool}
+                    onOpenCommandMenu={() => setCommandMenuOpen(true)}
+                    className="hidden sm:inline-flex"
+                  />
 
                   {/* 快捷工具与系统状态图标组之间的 1px 竖向发丝分隔线 */}
                   <span
@@ -3452,40 +3585,28 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
                       aria-label="用户菜单"
                       className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-shadow cursor-pointer"
                     >
-                      {user?.avatar && !avatarFailed ? (
-                        <span className="h-[32px] w-[32px] rounded-full overflow-hidden border border-[var(--mp-hairline)] inline-flex items-center justify-center shrink-0">
-                          <img
-                            src={user.avatar}
-                            alt={user.nickname || user.name || 'admin'}
-                            onError={() => setAvatarFailed(true)}
-                            className="h-full w-full object-cover mp-privacy-media"
-                          />
-                        </span>
-                      ) : (
-                        <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
-                          {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
-                        </span>
-                      )}
+                      <span className="inline-flex rounded-full text-[var(--accent-text)] mp-privacy-media">
+                        <Avatar
+                          name={user?.nickname || user?.name || 'admin'}
+                          src={user?.avatar && !avatarFailed ? user.avatar : undefined}
+                          size={32}
+                          status="online"
+                          className="mp-privacy"
+                        />
+                      </span>
                     </button>
                   </DropdownMenuTrigger>
                 </IconTooltip>
                 <DropdownMenuContent align="end" className="w-[244px] p-1.5">
                   {/* 顶部 40px 头像与角色 */}
                   <div className="px-2 py-2 flex items-center gap-2">
-                    {user?.avatar && !avatarFailed ? (
-                      <span className="h-[40px] w-[40px] rounded-full overflow-hidden border border-[var(--mp-hairline)] inline-flex items-center justify-center shrink-0">
-                        <img
-                          src={user.avatar}
-                          alt={user.nickname || user.name || 'admin'}
-                          onError={() => setAvatarFailed(true)}
-                          className="h-full w-full object-cover mp-privacy-media"
-                        />
-                      </span>
-                    ) : (
-                      <span className="h-[40px] w-[40px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-sm font-semibold flex items-center justify-center shrink-0 mp-privacy">
-                        {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
-                      </span>
-                    )}
+                    <Avatar
+                      name={user?.nickname || user?.name || 'admin'}
+                      src={user?.avatar && !avatarFailed ? user.avatar : undefined}
+                      size={40}
+                      status="online"
+                      className="shrink-0 mp-privacy-media"
+                    />
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-[var(--fg-primary)] truncate mp-privacy">
                         {user?.nickname || user?.name || 'admin'}
@@ -3941,8 +4062,75 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
             </div>
           </div>
           )}
+
+          {/* 5. 账号与系统卡片（affectUI ProfileMenu） */}
+          <div>
+            <ProfileMenu
+              name={user?.nickname || user?.name || 'admin'}
+              email={user?.is_superuser ? '超级管理员' : '普通成员'}
+              avatar={
+                <Avatar
+                  name={user?.nickname || user?.name || 'admin'}
+                  src={user?.avatar && !avatarFailed ? user.avatar : undefined}
+                  size={32}
+                  status="online"
+                  className="mp-privacy-media"
+                />
+              }
+              className="max-w-none"
+              items={[
+                {
+                  id: 'mobile-sidebar-editor',
+                  label: '侧边栏编辑',
+                  icon: <PanelLeft className="h-4 w-4" />,
+                  onSelect: () => {
+                    setMobileMoreOpen(false)
+                    setSidebarEditorOpen(true)
+                  },
+                },
+                {
+                  id: 'mobile-about',
+                  label: '关于 MoviePilot Neo',
+                  icon: <Info className="h-4 w-4" />,
+                  onSelect: () => {
+                    setMobileMoreOpen(false)
+                    setAboutOpen(true)
+                  },
+                },
+                {
+                  id: 'mobile-logout',
+                  label: '退出登录',
+                  icon: <LogOut className="h-4 w-4" />,
+                  onSelect: () => {
+                    setMobileMoreOpen(false)
+                    void handleLogout()
+                  },
+                },
+              ]}
+              setup={
+                isSuperuser && showSetupWizardEntry
+                  ? {
+                      done: 1,
+                      total: 5,
+                      next: '继续完成初始化向导',
+                      onContinue: () => {
+                        setMobileMoreOpen(false)
+                        navigate('/setup')
+                      },
+                    }
+                  : undefined
+              }
+            />
+          </div>
         </div>
       </Drawer>
+
+      {/* 全局快捷命令与页面跳转面板（⌘⇧K 或工具菜单进入，不干扰 ⌘K 行内媒体搜索） */}
+      <CommandMenu
+        open={commandMenuOpen}
+        onOpenChange={setCommandMenuOpen}
+        items={commandMenuItems}
+      />
 
       {/* 右侧外观与布局抽屉（首次打开后按需懒加载并常驻外壳，确保开合双向滑入/滑出动画完整顺滑） */}
       {customizerMounted && (
@@ -3998,7 +4186,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
           className="fixed inset-0 z-[var(--z-system)] bg-[var(--overlay-scrim)] flex items-center justify-center p-4 mp-anim-fade-in"
         >
           <div className="w-full max-w-xs rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] p-6 text-center space-y-3 mp-anim-dialog-in">
-            <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-text)] mx-auto" />
+            <Spinner size={28} label="系统重启中" className="text-[var(--accent-text)] mx-auto" />
             <div className="text-[14px] font-semibold text-[var(--fg-primary)]">系统重启中</div>
             <p className="text-xs text-[var(--fg-muted)]">正在轮询服务健康探针，恢复后自动重新加载...</p>
             <Button size="xs" variant="ghost" onClick={() => window.location.reload()}>

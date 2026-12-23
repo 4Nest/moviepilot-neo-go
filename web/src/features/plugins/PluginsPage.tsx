@@ -27,9 +27,11 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
+  IntegrationGrid,
   QueryErrorState,
   SearchInput,
   Skeleton,
+  Spinner,
   cn,
   toast,
   useSearchShortcut,
@@ -360,7 +362,7 @@ export default function PluginsPage() {
               title="刷新插件列表"
               aria-label="刷新插件列表"
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+              {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
             </Button>
           </div>
         }
@@ -381,9 +383,14 @@ export default function PluginsPage() {
           retrying={listQ.isFetching}
         />
       ) : filteredPlugins.length === 0 ? (
-        <div className="mp-card">
+        <div className="mp-card overflow-hidden">
+          {plugins.length === 0 && (
+            <div className="pt-5 px-6 flex justify-center">
+              <IntegrationGrid columns={7} className="max-w-[420px]" label="MoviePilot 插件生态矩阵" />
+            </div>
+          )}
           <EmptyState
-            icon={<Puzzle className="h-8 w-8" />}
+            icon={plugins.length === 0 ? undefined : <Puzzle className="h-8 w-8" />}
             title={plugins.length === 0 ? '暂无已安装插件' : '没有匹配的插件'}
             description={
               plugins.length === 0
@@ -487,7 +494,7 @@ export default function PluginsPage() {
                               reloadMut.mutate(plugin.id)
                             }}
                           >
-                            <RefreshCw className={cn('h-3.5 w-3.5', reloadingId === plugin.id && 'animate-spin')} />
+                            {reloadingId === plugin.id ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                             {reloadingId === plugin.id ? '重载中...' : '热重载'}
                           </DropdownMenuItem>
                           <DropdownMenuItem

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '@/lib/api/client'
 import type { SearchResultContext, SiteItem, SiteStatisticItem } from '@/lib/api/types'
 import { normalizeSearchContext } from '@/features/search/normalizeSearch'
-import { cn } from '@/design-system'
+import { Avatar, cn } from '@/design-system'
 
 export interface ApiWriteResult {
   success?: boolean
@@ -412,6 +412,21 @@ export async function fetchSiteIconDataUri(siteId: number): Promise<string> {
   return task
 }
 
+export function formatBytesParts(bytes?: number): { value: number; unit: string; decimals: number } {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return { value: 0, unit: 'B', decimals: 0 }
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let v = bytes
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx += 1
+  }
+  const decimals = idx === 0 ? 0 : v >= 100 ? 1 : 2
+  return { value: Number(v.toFixed(decimals)), unit: units[idx], decimals }
+}
+
 export function SiteFavicon({
   site,
   size = 'md',
@@ -480,7 +495,8 @@ export function SiteFavicon({
 
   const initial = (site.name || site.domain || 'S').trim().slice(0, 1).toUpperCase()
   const isPrivateSite = !site.public
-  const boxCls = size === 'sm' ? 'h-7 w-7 rounded-lg p-1 text-xs' : 'h-9 w-9 rounded-[9px] p-1 text-sm'
+  const boxCls = size === 'sm' ? 'h-7 w-7 rounded-[var(--aui-radius,8px)]' : 'h-9 w-9 rounded-[var(--aui-radius-lg,10px)]'
+  const avatarSize = size === 'sm' ? 24 : 32
   const showFallback = !iconSrc || failed || !loaded
 
   return (
@@ -488,14 +504,18 @@ export function SiteFavicon({
       aria-hidden="true"
       className={cn(
         boxCls,
-        'relative bg-[var(--tile-bg)] border border-[var(--mp-hairline)] flex items-center justify-center shrink-0 overflow-hidden',
+        'relative bg-[var(--aui-subtle,var(--tile-bg))] border border-[var(--aui-border,var(--mp-hairline))] flex items-center justify-center shrink-0 overflow-hidden',
         className,
       )}
     >
       {showFallback && (
-        <span className={cn('font-semibold text-[var(--fg-secondary)] select-none', isPrivateSite && 'mp-privacy')}>
-          {initial}
-        </span>
+        <Avatar
+          name={initial}
+          seed={site.domain || site.name}
+          size={avatarSize}
+          shape="square"
+          className={cn('!w-full !h-full', isPrivateSite && 'mp-privacy')}
+        />
       )}
       {iconSrc && !failed && (
         <img

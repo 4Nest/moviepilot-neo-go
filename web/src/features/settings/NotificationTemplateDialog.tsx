@@ -22,7 +22,6 @@ import {
   Info,
   Italic,
   Link2,
-  Loader2,
   MessageSquareText,
   Minus,
   PanelBottom,
@@ -46,7 +45,10 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  EmailDraft,
   SegmentedControl,
+  Spinner,
+  ThinkingLoader,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -1455,8 +1457,7 @@ export function NotificationTemplateDialog({
             <div className="template-source-pane" onMouseDown={handleSourcePaneActivate}>
               {loadingTemplate ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
-                  <span>正在加载模板配置…</span>
+                  <ThinkingLoader variant="plain" size="sm" phases={['正在加载模板配置…', '同步预览样例…']} />
                 </div>
               ) : (
                 <CodeEditorWithGutter
@@ -1503,7 +1504,7 @@ export function NotificationTemplateDialog({
                       onClick={() => void validateTemplates({ randomizeImage: true })}
                     >
                       {shufflingImage ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" />
+                        <Spinner size={14} className="text-[var(--accent-text)]" />
                       ) : (
                         <ImageIcon className="h-4 w-4" />
                       )}
@@ -1569,6 +1570,40 @@ export function NotificationTemplateDialog({
                 )}
               </div>
 
+              {hasPreviewContent && (
+                <div className="px-3.5 pb-3 shrink-0">
+                  <EmailDraft
+                    className="max-w-none"
+                    reference={templateType}
+                    account={activePreviewSample.sample_label || '通知测试样例'}
+                    amount={previewMediaKind === 'movie' ? '电影演练' : '剧集演练'}
+                    status={activeTab === 'rich' ? 'Rich Message' : '普通消息'}
+                    agent="MoviePilot 通知引擎"
+                    attachment={null}
+                    contacts={[
+                      { name: '已启用通知渠道', email: `${previewMediaKind}@notify.local` },
+                      { name: '仅管理员通道', email: 'admin@notify.local' },
+                    ]}
+                    tones={[
+                      {
+                        id: 'preview',
+                        label: '当前模板',
+                        body: () =>
+                          [activePreviewSample.plain_title, activePreviewSample.plain_text]
+                            .filter(Boolean)
+                            .join('\n') || '预览草稿就绪，点击发送触发实时测试推送。',
+                      },
+                    ]}
+                    link={{ label: '测试推送', href: '#template-test' }}
+                    onSend={() => {
+                      if (!isTestBlocked && !isBusy) {
+                        void sendTemplateTest(previewMediaKind)
+                      }
+                    }}
+                  />
+                </div>
+              )}
+
               {activeTab === 'rich' && previewSelectionText && (
                 <div className="template-preview-selection-hint">
                   <TextCursorInput className="h-3.5 w-3.5 shrink-0" />
@@ -1584,7 +1619,7 @@ export function NotificationTemplateDialog({
           <div className="template-diagnostic-strip" role="status" aria-live="polite">
             {validationState === 'validating' ? (
               <div className="template-diagnostic-row">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)] template-diagnostic-spinner" />
+                <Spinner size={14} className="text-[var(--accent-text)] template-diagnostic-spinner" />
                 <span className="template-diagnostic-text">语法检测中…</span>
               </div>
             ) : primaryError ? (

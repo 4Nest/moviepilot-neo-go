@@ -11,6 +11,7 @@ import {
   Columns2,
   Eye,
   FlaskConical,
+  Lightbulb,
   ListTree,
   Play,
   Plus,
@@ -22,9 +23,14 @@ import {
   Badge,
   Button,
   Input,
+  Kbd,
   Popover,
   PopoverContent,
   PopoverTrigger,
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+  TipsPanel,
   cn,
   toast,
 } from '@/design-system'
@@ -187,6 +193,7 @@ export function CustomWordsEditor({
   const [previewExpanded, setPreviewExpanded] = useState(false)
   const [outlineOpen, setOutlineOpen] = useState(false)
   const [insertOpen, setInsertOpen] = useState(false)
+  const [tipsOpen, setTipsOpen] = useState(false)
   const [sandboxOpen, setSandboxOpen] = useState(false)
   const [sandboxTitle, setSandboxTitle] = useState('')
   const [sandboxResult, setSandboxResult] = useState<SandboxRecognizeResult | null>(null)
@@ -671,6 +678,19 @@ export function CustomWordsEditor({
           {isIdentifierSection && (
             <Button
               size="xs"
+              variant={tipsOpen ? 'primary' : 'secondary'}
+              type="button"
+              onClick={() => setTipsOpen(v => !v)}
+              aria-expanded={tipsOpen}
+            >
+              <Lightbulb className="h-3.5 w-3.5" />
+              <span>技巧</span>
+            </Button>
+          )}
+
+          {isIdentifierSection && (
+            <Button
+              size="xs"
               variant={sandboxOpen ? 'primary' : 'secondary'}
               type="button"
               onClick={() => setSandboxOpen(v => !v)}
@@ -718,10 +738,60 @@ export function CustomWordsEditor({
         </div>
       </div>
 
-      {/* 2. 主工作区：高亮源码编辑器 + 结构化预览面板 */}
-      <div className={cn('words-main-pane', viewMode === 'split' && 'words-main-pane--split')}>
-        {(viewMode === 'code' || viewMode === 'split') && (
-          <div className="words-code-shell">
+      {/* 1.5 可折叠快捷编辑技巧面板（affectUI TipsPanel） */}
+      {isIdentifierSection && tipsOpen && (
+        <div className="p-3 border-b border-[var(--aui-border,var(--border-subtle))] bg-[var(--aui-subtle,var(--surface-recessed))] shrink-0">
+          <TipsPanel
+            title="词表高效编辑技巧"
+            className="max-w-none"
+            closeLabel="收起"
+            onClose={() => setTipsOpen(false)}
+            tips={[
+              {
+                id: 'insert-replace',
+                title: '快速插入替换与锚点',
+                description: (
+                  <>
+                    使用标准语法 <code className="font-mono">正则 =&gt; 替换词</code>，或按 <Kbd keys={['mod', '/']} size="sm" /> 批量注释当前行。
+                  </>
+                ),
+                action: '插入替换模板',
+                doneLabel: '已插入模板',
+                primary: true,
+                onAction: () => {
+                  const first = IDENTIFIER_INSERT_SNIPPETS[0]
+                  if (first) insertSnippet(first)
+                },
+              },
+              {
+                id: 'open-split',
+                title: '开启可拖拽双栏预览',
+                description: '左栏编辑源码，右栏实时结构化拆解替换词、集数偏移与锚点诊断，拖动中线自由调宽。',
+                action: '切换双栏视图',
+                doneLabel: '已切至双栏',
+                onAction: () => setViewMode('split'),
+              },
+              {
+                id: 'open-sandbox',
+                title: '免保存即时试跑',
+                description: (
+                  <>
+                    无需保存即可直接携带当前草稿命中测试，修改完按 <Kbd keys={['mod', 'S']} size="sm" /> 立即热加载。
+                  </>
+                ),
+                action: '打开实时试跑',
+                doneLabel: '试跑条已展开',
+                onAction: () => setSandboxOpen(true),
+              },
+            ]}
+          />
+        </div>
+      )}
+
+      {/* 2. 主工作区：高亮源码编辑器 + 结构化预览面板（双栏模式启用 ResizablePanelGroup 可拖拽分屏） */}
+      {(() => {
+        const codePane = (
+          <div className="words-code-shell h-full">
             {/* 同步行号槽 */}
             <div className="words-gutter" aria-hidden="true">
               <div
@@ -825,10 +895,10 @@ export function CustomWordsEditor({
               />
             </div>
           </div>
-        )}
+        )
 
-        {(viewMode === 'preview' || viewMode === 'split') && (
-          <div className="words-preview-pane">
+        const previewPane = (
+          <div className="words-preview-pane h-full">
             <div className="words-preview-header">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {(
@@ -1022,8 +1092,30 @@ export function CustomWordsEditor({
               )}
             </div>
           </div>
-        )}
-      </div>
+        )
+
+        if (viewMode === 'split') {
+          return (
+            <div className="words-main-pane">
+              <ResizablePanelGroup direction="horizontal" className="h-full w-full">
+                <ResizablePanel defaultSize={58} minSize={30} className="flex flex-col overflow-hidden">
+                  {codePane}
+                </ResizablePanel>
+                <ResizableHandle withHandle aria-label="调节源码与预览分栏宽度" />
+                <ResizablePanel defaultSize={42} minSize={24} className="flex flex-col overflow-hidden">
+                  {previewPane}
+                </ResizablePanel>
+              </ResizablePanelGroup>
+            </div>
+          )
+        }
+
+        return (
+          <div className="words-main-pane">
+            {viewMode === 'code' ? codePane : previewPane}
+          </div>
+        )
+      })()}
 
       {/* 3. 实时试跑验证条（使用当前未保存草稿词表实时试跑，点击命中规则直跳对应行） */}
       {isIdentifierSection && sandboxOpen && (
@@ -1128,7 +1220,12 @@ export function CustomWordsEditor({
           )}
         </div>
         <div className="flex items-center gap-3 shrink-0 tabular-nums">
-          <span className="hidden md:inline opacity-80">⌘/ 注释 · ⌘D 复制行 · ⌥↑↓ 移行 · ⌘S 保存</span>
+          <span className="hidden md:inline-flex items-center gap-2 opacity-85">
+            <span className="inline-flex items-center gap-1"><Kbd keys={['mod', '/']} size="sm" />注释</span>
+            <span className="inline-flex items-center gap-1"><Kbd keys={['mod', 'D']} size="sm" />复制行</span>
+            <span className="inline-flex items-center gap-1"><Kbd keys={['alt', 'up']} size="sm" />移行</span>
+            <span className="inline-flex items-center gap-1"><Kbd keys={['mod', 'S']} size="sm" />保存</span>
+          </span>
           <span className="font-mono text-[var(--fg-secondary)]">
             行 {cursorInfo.line}, 列 {cursorInfo.col}
           </span>

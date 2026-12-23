@@ -5,11 +5,12 @@ import {
   Download,
   RotateCcw,
   ShieldAlert,
-  Upload,
 } from 'lucide-react'
 import {
+  Avatar,
   Badge,
   Button,
+  ChangeSummary,
   Collapsible,
   ConfirmDialog,
   Dialog,
@@ -18,10 +19,12 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Dropzone,
   EmptyState,
   Input,
   Label,
   NumberInput,
+  NumberTicker,
   SegmentedControl,
   Select,
   Switch,
@@ -34,6 +37,7 @@ import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/types'
 import {
+  formatBytesParts,
   formatRatio,
   formatSiteLatency,
   getApiFailureMessage,
@@ -733,6 +737,11 @@ export function SiteStatsDialog({
   totals: { upload: number; download: number; seeding: number; seedingSize: number }
   onOpenChange: (open: boolean) => void
 }) {
+  const uploadParts = formatBytesParts(totals.upload)
+  const downloadParts = formatBytesParts(totals.download)
+  const seedingSizeParts = formatBytesParts(totals.seedingSize)
+  const overallRatio = totals.download > 0 ? totals.upload / totals.download : totals.upload > 0 ? 99 : 0
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
@@ -744,49 +753,83 @@ export function SiteStatsDialog({
             <div className="mp-well p-3">
               <div className="mp-text-ui text-[var(--fg-muted)]">总上传</div>
               <div className="mt-1 text-base font-semibold text-[var(--status-ok)] tabular-nums">
-                {formatBytes(totals.upload)}
+                <NumberTicker
+                  value={uploadParts.value}
+                  format={{ maximumFractionDigits: uploadParts.decimals }}
+                />{' '}
+                <span>{uploadParts.unit}</span>
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="mp-text-ui text-[var(--fg-muted)]">总下载</div>
               <div className="mt-1 text-base font-semibold text-[var(--status-info)] tabular-nums">
-                {formatBytes(totals.download)}
+                <NumberTicker
+                  value={downloadParts.value}
+                  format={{ maximumFractionDigits: downloadParts.decimals }}
+                />{' '}
+                <span>{downloadParts.unit}</span>
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="mp-text-ui text-[var(--fg-muted)]">总做种数</div>
               <div className="mt-1 text-base font-semibold text-[var(--fg-primary)] tabular-nums">
-                {totals.seeding}
+                <NumberTicker value={totals.seeding} />
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="mp-text-ui text-[var(--fg-muted)]">保种体积</div>
               <div className="mt-1 text-base font-semibold text-[var(--fg-primary)] tabular-nums">
-                {formatBytes(totals.seedingSize)}
+                <NumberTicker
+                  value={seedingSizeParts.value}
+                  format={{ maximumFractionDigits: seedingSizeParts.decimals }}
+                />{' '}
+                <span>{seedingSizeParts.unit}</span>
               </div>
             </div>
           </div>
 
+          <ChangeSummary
+            title="全站流量与分享率摘要"
+            period={`${userDataList.length} 站快照`}
+            className="max-w-none mp-privacy"
+            changes={[
+              {
+                label: '综合分享率',
+                change: overallRatio > 0 ? `${formatRatio(overallRatio)}（累计上传 ${formatBytes(totals.upload)}）` : '暂无下载基数',
+                tone: overallRatio >= 2 ? 'good' : overallRatio > 0 && overallRatio < 1 ? 'bad' : 'neutral',
+              },
+              {
+                label: '保种规模',
+                change: `${totals.seeding} 个活跃做种 · 共 ${formatBytes(totals.seedingSize)}`,
+                tone: totals.seeding > 0 ? 'good' : 'neutral',
+              },
+            ]}
+          />
+
           {userDataList.length === 0 ? (
             <EmptyState title="暂无站点流量快照" />
           ) : (
-            <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)] mp-privacy">
-              {userDataList.map(u => (
-                <div key={u.domain} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex items-center gap-2">
-                    <span className="font-medium text-[var(--fg-primary)] truncate">
-                      {(u as { name?: string }).name || u.domain}
-                    </span>
-                    {u.user_level && <Badge tone="neutral">{u.user_level}</Badge>}
+            <div className="mp-well overflow-hidden divide-y divide-[var(--aui-border,var(--mp-hairline))] mp-privacy">
+              {userDataList.map(u => {
+                const displayName = (u as { name?: string }).name || u.domain
+                return (
+                  <div key={u.domain} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <Avatar name={displayName} seed={u.domain} size={24} shape="square" />
+                      <span className="font-medium text-[var(--fg-primary)] truncate">
+                        {displayName}
+                      </span>
+                      {u.user_level && <Badge tone="neutral">{u.user_level}</Badge>}
+                    </div>
+                    <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
+                      <span className="text-[var(--status-ok)]">↑ {formatBytes(u.upload || 0)}</span>
+                      <span className="text-[var(--status-info)]">↓ {formatBytes(u.download || 0)}</span>
+                      <span className="text-[var(--fg-primary)]">R {formatRatio(u.ratio)}</span>
+                      <span className="text-[var(--fg-muted)]">{u.seeding} 种</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
-                    <span className="text-[var(--status-ok)]">↑ {formatBytes(u.upload || 0)}</span>
-                    <span className="text-[var(--status-info)]">↓ {formatBytes(u.download || 0)}</span>
-                    <span className="text-[var(--fg-primary)]">R {formatRatio(u.ratio)}</span>
-                    <span className="text-[var(--fg-muted)]">{u.seeding} 种</span>
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </DialogBody>
@@ -919,14 +962,15 @@ export function SiteImportDialog({
 }) {
   const importId = useId()
   const [importText, setImportText] = useState('')
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
   const [skipExisting, setSkipExisting] = useState(true)
   const [importing, setImporting] = useState(false)
-  const fileRef = useRef<HTMLInputElement | null>(null)
 
   // 弹窗关闭时清空残留敏感 JSON 文本
   useEffect(() => {
     if (!open) {
       setImportText('')
+      setSelectedFileName(null)
     }
   }, [open])
 
@@ -936,6 +980,7 @@ export function SiteImportDialog({
     }
     if (!nextOpen) {
       setImportText('')
+      setSelectedFileName(null)
     }
     onOpenChange(nextOpen)
   }
@@ -1032,41 +1077,39 @@ export function SiteImportDialog({
           <DialogTitle>导入站点配置</DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div>
-              <input
-                ref={fileRef}
-                type="file"
-                accept="application/json,.json"
-                className="hidden"
-                onChange={e => {
-                  const file = e.target.files?.[0]
-                  if (!file) return
-                  const reader = new FileReader()
-                  reader.onload = () => setImportText(String(reader.result || ''))
-                  reader.readAsText(file, 'utf-8')
-                  e.target.value = ''
-                }}
-              />
-              <Button size="sm" variant="secondary" onClick={() => fileRef.current?.click()}>
-                <Upload className="h-3.5 w-3.5" />
-                选择 JSON 文件
-              </Button>
-            </div>
+          <Dropzone
+            compact
+            accept="application/json,.json"
+            title="拖拽或点击选择站点 JSON 文件"
+            description="支持 JSON 数组或 { sites: [...] } 格式"
+            selectedFileName={selectedFileName}
+            onClear={() => {
+              setSelectedFileName(null)
+              setImportText('')
+            }}
+            onFilesSelected={files => {
+              const file = files[0]
+              if (!file) return
+              setSelectedFileName(file.name)
+              const reader = new FileReader()
+              reader.onload = () => setImportText(String(reader.result || ''))
+              reader.readAsText(file, 'utf-8')
+            }}
+          />
+
+          <div className="flex items-center justify-end gap-2">
             {/* 开关 9：跳过已存在站点 */}
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor={`${importId}-skip-existing`}
-                className="text-xs text-[var(--fg-secondary)] cursor-pointer select-none"
-              >
-                跳过已存在站点
-              </label>
-              <Switch
-                id={`${importId}-skip-existing`}
-                checked={skipExisting}
-                onCheckedChange={setSkipExisting}
-              />
-            </div>
+            <label
+              htmlFor={`${importId}-skip-existing`}
+              className="text-xs text-[var(--fg-secondary)] cursor-pointer select-none"
+            >
+              跳过已存在站点
+            </label>
+            <Switch
+              id={`${importId}-skip-existing`}
+              checked={skipExisting}
+              onCheckedChange={setSkipExisting}
+            />
           </div>
 
           <Textarea

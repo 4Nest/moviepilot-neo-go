@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Check, Copy, Download, FolderInput, Pencil, ScanSearch, Sparkles, Trash2, Wand2 } from 'lucide-react'
-import { Button, Drawer, formatBytes, toast } from '@/design-system'
+import { Button, Drawer, ScrollArea, formatBytes, toast } from '@/design-system'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { FileItem } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
@@ -85,8 +85,9 @@ export function FileInfoDrawer({
       description={privacyMode ? undefined : item?.name}
     >
       {item && (
-        <div className="space-y-5">
-          <dl className="mp-well px-3.5 py-1">
+        <ScrollArea maxHeight="calc(100vh - 140px)" className="pr-1">
+          <div className="space-y-5">
+            <dl className="rounded-[var(--aui-radius-lg,10px)] bg-[var(--aui-surface,var(--surface-recessed))] border border-[var(--aui-border,var(--border-hairline))] px-3.5 py-1">
             <InfoRow label="名称">
               <span className="break-all mp-privacy">{item.name}</span>
             </InfoRow>
@@ -178,7 +179,8 @@ export function FileInfoDrawer({
               </Button>
             </div>
           </div>
-        </div>
+          </div>
+        </ScrollArea>
       )}
     </Drawer>
   )

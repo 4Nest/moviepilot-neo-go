@@ -34,12 +34,14 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
+  NumberTicker,
   ProgressBar,
   ProgressiveGrid,
   QueryErrorState,
   SearchInput,
   SegmentedControl,
   Skeleton,
+  TabOverload,
   cn,
   formatBytes,
   toast,
@@ -68,6 +70,7 @@ import { SiteAuthRequiredNotice } from './SiteAuthRequiredNotice'
 import { useSiteAuthStatus } from './useSiteAuthStatus'
 import {
   SITE_STATUS_FILTER_OPTIONS,
+  formatBytesParts,
   getApiFailureMessage,
   getConnectionStatus,
   getSiteResourceItemKey,
@@ -960,20 +963,35 @@ export default function SitesPage() {
                 aria-label="查看站点流量统计明细"
                 className="mp-touch-target px-2 py-1 rounded-md hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer flex items-center gap-3 flex-wrap text-xs tabular-nums mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
               >
-                <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <ArrowUp className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
-                  <strong className="text-[var(--fg-primary)]">{formatBytes(totals.upload)}</strong>
-                </span>
-                <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <ArrowDown className="h-3 w-3 text-[var(--status-info)]" aria-hidden="true" />
-                  <span>{formatBytes(totals.download)}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <Sprout className="h-3 w-3 text-[var(--fg-muted)]" aria-hidden="true" />
-                  <span>
-                    {totals.seeding} 种 · {formatBytes(totals.seedingSize)}
-                  </span>
-                </span>
+                {(() => {
+                  const up = formatBytesParts(totals.upload)
+                  const down = formatBytesParts(totals.download)
+                  return (
+                    <>
+                      <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
+                        <ArrowUp className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
+                        <strong className="text-[var(--fg-primary)] inline-flex items-baseline gap-0.5">
+                          <NumberTicker value={up.value} format={{ maximumFractionDigits: up.decimals }} />
+                          <span>{up.unit}</span>
+                        </strong>
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
+                        <ArrowDown className="h-3 w-3 text-[var(--status-info)]" aria-hidden="true" />
+                        <span className="inline-flex items-baseline gap-0.5">
+                          <NumberTicker value={down.value} format={{ maximumFractionDigits: down.decimals }} />
+                          <span>{down.unit}</span>
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
+                        <Sprout className="h-3 w-3 text-[var(--fg-muted)]" aria-hidden="true" />
+                        <span className="inline-flex items-baseline gap-0.5">
+                          <NumberTicker value={totals.seeding} />
+                          <span>种 · {formatBytes(totals.seedingSize)}</span>
+                        </span>
+                      </span>
+                    </>
+                  )
+                })()}
               </button>
             </div>
           )}
@@ -1093,8 +1111,13 @@ export default function SitesPage() {
             />
           ) : filteredSites.length === 0 ? (
             <div className="mp-card">
+              {sites.length === 0 && (
+                <div className="pt-6 px-6 flex justify-center">
+                  <TabOverload className="max-w-[240px]" label="暂无站点空态引导" />
+                </div>
+              )}
               <EmptyState
-                icon={<Globe className="h-8 w-8" />}
+                icon={sites.length === 0 ? undefined : <Globe className="h-8 w-8" />}
                 title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
                 description={
                   sites.length === 0

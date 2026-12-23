@@ -174,11 +174,11 @@ export function SiteTableView({
   }
 
   return (
-    <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] overflow-hidden">
+    <div className="rounded-[var(--aui-radius-lg,12px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))] [box-shadow:var(--aui-shadow-card,var(--card-shadow))] overflow-hidden">
       <div className="overflow-x-auto">
-        <table className="w-full text-left border-collapse">
+        <table className="w-full text-left border-collapse text-[var(--aui-ink,var(--fg-primary))]">
           <thead>
-            <tr className="border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/55">
+            <tr className="border-b border-[var(--aui-border,var(--mp-hairline))] bg-[var(--aui-subtle,var(--surface-recessed))] text-[var(--aui-muted,var(--fg-muted))]">
               <th className="w-9 pl-3.5 pr-1 py-2.5">
                 <Checkbox
                   checked={allSelected}
@@ -214,7 +214,7 @@ export function SiteTableView({
               </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[var(--mp-hairline)] text-xs">
+          <tbody className="divide-y divide-[var(--aui-border,var(--mp-hairline))] text-xs">
             {sortedSites.map((site, idx) => {
               const stat = statMap.get(site.domain)
               const ud = userDataMap.get(site.domain)
@@ -255,7 +255,7 @@ export function SiteTableView({
                   onDrop={e => onDrop?.(site.id, e)}
                   onDragEnd={() => onDragEnd?.()}
                   className={cn(
-                    'group transition-colors hover:bg-[var(--tile-hover-bg)]/60',
+                    'group transition-colors hover:bg-[var(--aui-subtle,var(--tile-hover-bg))]',
                     canDrag && 'cursor-grab active:cursor-grabbing',
                     site.is_active === false && 'opacity-55',
                     selected && 'bg-[var(--accent-soft)]/35',

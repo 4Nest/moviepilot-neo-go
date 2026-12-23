@@ -1,15 +1,19 @@
-import { useEffect, useState } from 'react'
+import { type ComponentProps, useEffect, useState } from 'react'
 import { CheckCircle2, Clock3 } from 'lucide-react'
 import {
   Badge,
   Button,
+  DecisionInbox,
   Dialog,
   DialogBody,
   DialogContent,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  toast,
 } from '@/design-system'
+
+type ApprovalDecision = ComponentProps<typeof DecisionInbox>['decisions'][number]
 
 export interface SubscribeApprovalNotice {
   title: string
@@ -110,6 +114,36 @@ export function SubscribeApprovalModal() {
       ? notice.seasons.map(s => `第 ${s} 季`).join('、')
       : null
 
+  const approvalDecisions: ApprovalDecision[] = [
+    {
+      id: notice.requestId || `approval-${notice.title}`,
+      title: `待审订阅：${notice.title}${notice.year ? ` (${notice.year})` : ''}${seasonLabel ? ` · ${seasonLabel}` : ''}`,
+      detail: [
+        notice.reason || '已提交订阅审批，等待管理员审核',
+        notice.requestId ? `审批单号：${notice.requestId}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      primary: '确认并关闭',
+      secondary: notice.requestId ? '复制审批单号' : '稍后查看',
+    },
+  ]
+
+  const handleApprovalDecision = (_decision: ApprovalDecision, answer: 'primary' | 'secondary') => {
+    if (answer === 'secondary' && notice.requestId) {
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(notice.requestId)
+          .then(() => toast.success('审批单号已复制'))
+          .catch(() => toast.info(`审批单号：${notice.requestId}`))
+      } else {
+        toast.info(`审批单号：${notice.requestId}`)
+      }
+      return
+    }
+    clearSubscribeApprovalNotice()
+  }
+
   return (
     <Dialog
       open
@@ -117,7 +151,7 @@ export function SubscribeApprovalModal() {
         if (!open) clearSubscribeApprovalNotice()
       }}
     >
-      <DialogContent className="max-w-[440px]">
+      <DialogContent className="max-w-[460px]">
         <DialogHeader>
           <DialogTitle>已提交订阅申请</DialogTitle>
         </DialogHeader>
@@ -152,6 +186,12 @@ export function SubscribeApprovalModal() {
                 </div>
               )}
             </div>
+
+            <DecisionInbox
+              decisions={approvalDecisions}
+              onDecide={handleApprovalDecision}
+              className="w-full"
+            />
           </div>
         </DialogBody>
         <DialogFooter>

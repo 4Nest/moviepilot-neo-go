@@ -7,7 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Loader2,
+  Filter,
   RefreshCw,
   Save,
   Server,
@@ -23,9 +23,16 @@ import {
   Checkbox,
   ConfirmDialog,
   DangerConfirmDialog,
+  FilterMenu,
   Input,
   Label,
+  Pagination,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   QueryErrorState,
+  ScrollArea,
+  ShimmerText,
   Skeleton,
   Switch,
   UnsavedChangesBar,
@@ -458,6 +465,24 @@ export function SyncDeleteTab({
     }
   }
 
+  const [recordFilter, setRecordFilter] = useState<Record<string, string[]>>({})
+  const [recordPage, setRecordPage] = useState(1)
+  const RECORD_PAGE_SIZE = 20
+
+  const filteredRecords = useMemo(() => {
+    const pickedStatuses = recordFilter.status || []
+    if (pickedStatuses.length === 0) return records
+    return records.filter(r => pickedStatuses.includes(r.status))
+  }, [records, recordFilter])
+
+  const activeRecordFilterCount = (recordFilter.status || []).length
+  const totalRecordPages = Math.max(1, Math.ceil(filteredRecords.length / RECORD_PAGE_SIZE))
+  const safeRecordPage = Math.min(recordPage, totalRecordPages)
+  const pagedRecords = useMemo(() => {
+    const start = (safeRecordPage - 1) * RECORD_PAGE_SIZE
+    return filteredRecords.slice(start, start + RECORD_PAGE_SIZE)
+  }, [filteredRecords, safeRecordPage])
+
   const activeModeOpt = MODE_OPTIONS.find(o => o.value === mode) || MODE_OPTIONS[0]
 
   const recordsSection = (
@@ -468,23 +493,61 @@ export function SyncDeleteTab({
           <h2 className="text-sm font-semibold text-[var(--fg-primary)]">同步删除记录</h2>
           {pendingCount > 0 && <Badge tone="warn">{pendingCount} 条待确认</Badge>}
           {executingCount > 0 && (
-            <Badge tone="info">
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-              执行中 {executingCount} 条
+            <Badge tone="info" live>
+              <ShimmerText>执行中 {executingCount} 条</ShimmerText>
             </Badge>
           )}
           {!hasActiveRecords && <Badge tone="ok">全部已处理</Badge>}
         </div>
-        <Button
-          size="xs"
-          variant="ghost"
-          className="mp-touch-target"
-          loading={recordsFetching}
-          onClick={onRefreshRecords}
-        >
-          <RefreshCw className="h-3 w-3" />
-          刷新
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {records.length > 0 && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="xs"
+                  variant={activeRecordFilterCount > 0 ? 'tonal' : 'ghost'}
+                  className="mp-touch-target"
+                >
+                  <Filter className="h-3 w-3" />
+                  筛选{activeRecordFilterCount > 0 ? ` (${activeRecordFilterCount})` : ''}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="p-0 border-0 bg-transparent shadow-none w-[280px]">
+                <FilterMenu
+                  title="筛选删片记录"
+                  hints={false}
+                  value={recordFilter}
+                  onChange={next => {
+                    setRecordFilter(next)
+                    setRecordPage(1)
+                  }}
+                  groups={[
+                    {
+                      id: 'status',
+                      label: '处理状态',
+                      options: [
+                        { id: 'pending', label: '待确认', color: 'var(--status-warn)' },
+                        { id: 'executing', label: '执行中', color: 'var(--status-info)' },
+                        { id: 'executed', label: '已删除', color: 'var(--status-ok)' },
+                        { id: 'rejected', label: '已保留', color: 'var(--fg-muted)' },
+                      ],
+                    },
+                  ]}
+                />
+              </PopoverContent>
+            </Popover>
+          )}
+          <Button
+            size="xs"
+            variant="ghost"
+            className="mp-touch-target"
+            loading={recordsFetching}
+            onClick={onRefreshRecords}
+          >
+            <RefreshCw className="h-3 w-3" />
+            刷新
+          </Button>
+        </div>
       </div>
 
       {/* 待确认多选批量审批工具条 */}
@@ -559,11 +622,15 @@ export function SyncDeleteTab({
           onRetry={onRefreshRecords}
           className="py-6"
         />
-      ) : records.length === 0 ? (
-        <div className="px-4 py-6 text-center text-xs text-[var(--fg-muted)]">暂无同步删除记录</div>
+      ) : filteredRecords.length === 0 ? (
+        <div className="px-4 py-6 text-center text-xs text-[var(--fg-muted)]">
+          {records.length === 0 ? '暂无同步删除记录' : '当前筛选条件下无匹配记录'}
+        </div>
       ) : (
-        <div className="divide-y divide-[var(--mp-hairline)] max-h-[420px] overflow-y-auto">
-          {records.map(item => {
+        <>
+        <ScrollArea maxHeight={420}>
+          <div className="divide-y divide-[var(--mp-hairline)]">
+          {pagedRecords.map(item => {
             const statusMeta = resolveDeleteRecordStatus(item.status)
             const isPending = statusMeta.isPending
             const isExecuting = statusMeta.isExecuting
@@ -591,8 +658,7 @@ export function SyncDeleteTab({
                   )}
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <Badge tone={statusMeta.tone}>
-                        {isExecuting && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                      <Badge tone={statusMeta.tone} live={isExecuting}>
                         {statusMeta.label}
                       </Badge>
                       <span className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy">
@@ -648,7 +714,7 @@ export function SyncDeleteTab({
                   </div>
                 ) : isExecuting ? (
                   <div className="flex items-center gap-2 shrink-0 mp-text-ui text-[var(--status-info)] tabular-nums">
-                    <span>后台清理中</span>
+                    <ShimmerText>后台清理中</ShimmerText>
                     <span className="text-[var(--fg-muted)]">{formatRelativeTime(item.created_at)}</span>
                   </div>
                 ) : (
@@ -659,7 +725,21 @@ export function SyncDeleteTab({
               </div>
             )
           })}
-        </div>
+          </div>
+        </ScrollArea>
+        {filteredRecords.length > RECORD_PAGE_SIZE && (
+          <div className="px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)]">
+            <Pagination
+              page={safeRecordPage}
+              pageSize={RECORD_PAGE_SIZE}
+              total={filteredRecords.length}
+              onPageChange={setRecordPage}
+              compact
+              aria-label="同步删除记录分页"
+            />
+          </div>
+        )}
+        </>
       )}
     </div>
   )

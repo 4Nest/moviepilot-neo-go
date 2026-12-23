@@ -1,6 +1,14 @@
 import React from 'react'
 import { Slot } from '@radix-ui/react-slot'
-import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2, Search, X } from 'lucide-react'
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, Search, X } from 'lucide-react'
+import { Badge as AuiBadge, type BadgeTone as AuiBadgeTone } from '@/components/ui/badge-clean'
+import { Button as AuiButton, type ButtonProps as AuiButtonProps } from '@/components/ui/button-clean'
+import { CodeBlock as AuiCodeBlock } from '@/components/ui/code-block-clean'
+import { EmptyState as AuiEmptyState } from '@/components/ui/empty-state-clean'
+import { Kbd } from '@/components/ui/kbd-clean'
+import { Skeleton as ShimmerSkeleton } from '@/components/ui/shimmer-loader'
+import { Spinner } from '@/components/ui/spinner-clean'
+import { TextArea as AuiTextArea } from '@/components/ui/text-area-clean'
 import { cn } from '../cn'
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -82,7 +90,7 @@ function replaceFirstIconWithSpinner(
       if (origClass && /\banimate-spin\b/.test(origClass)) {
         return child
       }
-      return <Loader2 className={cn('h-3.5 w-3.5', origClass, 'animate-spin shrink-0')} />
+      return <Spinner size={14} className={cn('h-3.5 w-3.5', origClass, 'animate-spin shrink-0')} />
     }
 
     const elemType = child.type
@@ -153,25 +161,64 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     }
     const isIconOnly =
       size === 'icon' || size === 'icon-sm' || size === 'icon-xs' || !hasMeaningfulText(children)
+    const auiVariant: AuiButtonProps['variant'] =
+      variant === 'primary'
+        ? 'primary'
+        : variant === 'ghost'
+          ? 'ghost'
+          : variant === 'danger'
+            ? 'destructive'
+            : 'secondary'
+    const auiSize: AuiButtonProps['size'] = size === 'lg' ? 'lg' : size === 'xs' || size === 'sm' ? 'sm' : 'md'
+
     let showLeadingSpinner = false
     let content: React.ReactNode = children
     if (loading) {
       if (isIconOnly) {
-        // 纯图标按钮在 loading 时仅渲染单个居中 Loader2，杜绝固定小方块内双图标挤压变形
+        // 纯图标按钮在 loading 时仅渲染单个居中 Spinner，杜绝固定小方块内双图标挤压变形
         showLeadingSpinner = true
         content = null
       } else {
-        // 带文案按钮优先原地替换首个图标（含 Fragment 与行内 span 包裹），无图标时再前置 Loader2
+        // 带文案按钮优先原地替换首个图标（含 Fragment 与行内 span 包裹），无图标时再前置 Spinner
         const replaceState = { replaced: false }
         content = replaceFirstIconWithSpinner(children, replaceState)
         showLeadingSpinner = !replaceState.replaced
       }
     }
+    // 含 justify-between 的双段对齐弹层按钮保留直接子节点布局，避免被单层 label 包装器压缩为单节点
+    if (className && /\bjustify-between\b/.test(className)) {
+      return (
+        <button
+          ref={ref}
+          type={type}
+          disabled={disabled || loading}
+          aria-busy={loading || undefined}
+          className={cn('ui-buttonc', classes)}
+          data-variant={auiVariant}
+          data-size={auiSize}
+          {...props}
+        >
+          {showLeadingSpinner && <Spinner size={14} className="h-3.5 w-3.5 animate-spin shrink-0" />}
+          {content}
+        </button>
+      )
+    }
+    // 纯文本/通用按钮经 affectUI Clean Button 驱动宽度 Morph 与按压手感；保留所有既有尺寸、色阶与测试单图标加载契约
     return (
-      <button ref={ref} type={type} disabled={disabled || loading} className={classes} {...props}>
-        {showLeadingSpinner && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
+      <AuiButton
+        ref={ref}
+        type={type}
+        variant={auiVariant}
+        size={auiSize}
+        loading={false}
+        disabled={disabled || loading}
+        aria-busy={loading || undefined}
+        className={classes}
+        {...props}
+      >
+        {showLeadingSpinner && <Spinner size={14} className="h-3.5 w-3.5 animate-spin shrink-0" />}
         {content}
-      </button>
+      </AuiButton>
     )
   },
 )
@@ -242,12 +289,13 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             <X className="h-3 w-3" />
           </button>
         ) : showShortcutHint ? (
-          <kbd
+          <Kbd
             aria-hidden="true"
-            className="pointer-events-none hidden sm:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 h-[18px] min-w-[18px] px-1 rounded-[4px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]"
+            size="sm"
+            className="pointer-events-none hidden sm:inline-flex absolute right-2 top-1/2 -translate-y-1/2"
           >
             {shortcutHint}
-          </kbd>
+          </Kbd>
         ) : null}
       </div>
     )
@@ -256,16 +304,32 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
 SearchInput.displayName = 'SearchInput'
 
 export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
-  ({ className, ...props }, ref) => (
-    <textarea
-      ref={ref}
-      className={cn(
-        'w-full resize-y rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-2 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    />
-  ),
+  ({ className, rows, 'aria-invalid': ariaInvalid, ...props }, ref) => {
+    const innerRef = React.useRef<HTMLTextAreaElement | null>(null)
+    React.useLayoutEffect(() => {
+      const el = innerRef.current
+      if (!el || ariaInvalid === undefined) return
+      el.setAttribute('aria-invalid', String(ariaInvalid))
+    }, [ariaInvalid])
+    return (
+      <AuiTextArea
+        ref={el => {
+          innerRef.current = el
+          if (typeof ref === 'function') ref(el)
+          else if (ref) ref.current = el
+        }}
+        minRows={rows ?? 3}
+        maxRows={Math.max(rows ?? 3, 12)}
+        aria-invalid={ariaInvalid}
+        className="w-full"
+        inputClassName={cn(
+          'w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-2 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50',
+          className,
+        )}
+        {...props}
+      />
+    )
+  },
 )
 Textarea.displayName = 'Textarea'
 
@@ -275,26 +339,55 @@ export function Label({ className, ...props }: React.LabelHTMLAttributes<HTMLLab
 
 export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
   tone?: 'neutral' | 'accent' | 'info' | 'violet' | 'ok' | 'warn' | 'err'
+  dot?: boolean
+  live?: boolean
 }
 
-export function Badge({ className, tone = 'neutral', ...props }: BadgeProps) {
+const BADGE_TONE_MAP: Record<NonNullable<BadgeProps['tone']>, AuiBadgeTone> = {
+  neutral: 'neutral',
+  accent: 'purple',
+  violet: 'purple',
+  info: 'info',
+  ok: 'success',
+  warn: 'warning',
+  err: 'danger',
+}
+
+const BADGE_SEMANTIC_CLASS: Record<NonNullable<BadgeProps['tone']>, string> = {
+  neutral: 'text-[var(--fg-secondary)]',
+  accent: 'text-[var(--accent-text)]',
+  violet: 'text-[var(--tone-violet)]',
+  info: 'text-[var(--status-info)]',
+  ok: 'text-[var(--status-ok)]',
+  warn: 'text-[var(--status-warn)]',
+  err: 'text-[var(--status-err)]',
+}
+
+export function Badge({ className, tone = 'neutral', dot, live, title, children, ...props }: BadgeProps) {
+  const wrappedChildren =
+    typeof children === 'string' || typeof children === 'number' ? (
+      <span title={title} className={BADGE_SEMANTIC_CLASS[tone]}>
+        {children}
+      </span>
+    ) : (
+      children
+    )
   return (
-    <span
+    <AuiBadge
+      tone={BADGE_TONE_MAP[tone]}
+      size="sm"
+      dot={dot}
+      live={live}
+      title={title}
       className={cn(
-        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 mp-text-ui font-medium tabular-nums',
-        {
-          'bg-[var(--tile-bg)] text-[var(--fg-secondary)]': tone === 'neutral',
-          'bg-[var(--accent-soft)] text-[var(--accent-text)]': tone === 'accent',
-          'bg-[var(--status-info-soft)] text-[var(--status-info)]': tone === 'info',
-          'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]': tone === 'violet',
-          'bg-[var(--status-ok-soft)] text-[var(--status-ok)]': tone === 'ok',
-          'bg-[var(--status-warn-soft)] text-[var(--status-warn)]': tone === 'warn',
-          'bg-[var(--status-err-soft)] text-[var(--status-err)]': tone === 'err',
-        },
+        'rounded-md mp-text-ui font-medium tabular-nums',
+        tone === 'accent' && 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
         className,
       )}
       {...props}
-    />
+    >
+      {wrappedChildren}
+    </AuiBadge>
   )
 }
 
@@ -465,33 +558,68 @@ export function EmptyState({
   title,
   description,
   action,
+  framed = false,
   className,
 }: {
   icon?: React.ReactNode
   title: string
   description?: string
   action?: React.ReactNode
+  framed?: boolean
   className?: string
 }) {
   return (
-    <div className={cn('flex flex-col items-center justify-center text-center py-10 px-4', className)}>
-      {icon && <div className="mb-2.5 text-[var(--fg-muted)] opacity-80">{icon}</div>}
-      <p className="text-[13px] font-medium text-[var(--fg-primary)]">{title}</p>
-      {description && <p className="mt-1 text-xs text-[var(--fg-muted)] max-w-md leading-5">{description}</p>}
-      {action && <div className="mt-4">{action}</div>}
-    </div>
+    <AuiEmptyState
+      bare={!framed}
+      icon={icon === undefined ? null : icon}
+      title={title}
+      text={description}
+      action={action}
+      className={cn('py-10 px-4', className)}
+    />
   )
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn('animate-pulse rounded-lg bg-[var(--tile-bg)]', className)} />
+  return <ShimmerSkeleton className={cn('rounded-lg', className)} />
 }
 
-export function CodeBlock({ children, className }: { children: React.ReactNode; className?: string }) {
+export function CodeBlock({
+  children,
+  code,
+  language,
+  filename,
+  showLineNumbers,
+  maxHeight,
+  copyable = true,
+  className,
+}: {
+  children?: React.ReactNode
+  code?: string
+  language?: string
+  filename?: string
+  showLineNumbers?: boolean
+  maxHeight?: number | string
+  copyable?: boolean
+  className?: string
+}) {
+  if (typeof code === 'string') {
+    return (
+      <AuiCodeBlock
+        code={code}
+        language={language}
+        filename={filename}
+        showLineNumbers={showLineNumbers}
+        maxHeight={maxHeight}
+        copyable={copyable}
+        className={className}
+      />
+    )
+  }
   return (
     <pre
       className={cn(
-        'font-mono text-xs leading-5 bg-[var(--field-bg)] text-[var(--fg-secondary)] rounded-[10px] p-3 overflow-x-auto',
+        'font-mono text-xs leading-5 bg-[var(--aui-surface)] border border-[var(--aui-border)] text-[var(--aui-muted)] rounded-[var(--aui-radius,8px)] p-3 overflow-x-auto',
         className,
       )}
     >

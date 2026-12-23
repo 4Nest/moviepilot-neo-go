@@ -35,13 +35,18 @@ import {
   Collapsible,
   DangerConfirmDialog,
   EmptyState,
+  FrostCloud,
+  GlowCloud,
   HeaderTab,
   Input,
   Label,
   NumberInput,
+  NumberTicker,
   ProgressBar,
   QueryErrorState,
   Select,
+  ShimmerSkeleton,
+  ShimmerText,
   Skeleton,
   StatusDot,
   Switch,
@@ -2333,16 +2338,24 @@ export default function CloudWorkbenchPage() {
                 </div>
               ) : (
                 <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className={cn(
-                      'h-11 w-11 rounded-full flex items-center justify-center shrink-0',
-                      cookieExpired
-                        ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
-                        : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
-                    )}
-                  >
-                    {cookieExpired ? <ShieldAlert className="h-5 w-5" /> : <HardDrive className="h-5 w-5" />}
-                  </div>
+                  {isUnconfigured ? (
+                    <FrostCloud
+                      className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
+                      color="orange"
+                      label="未配置 115 云盘"
+                    />
+                  ) : (
+                    <div
+                      className={cn(
+                        'h-11 w-11 rounded-full flex items-center justify-center shrink-0',
+                        cookieExpired
+                          ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                          : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                      )}
+                    >
+                      {cookieExpired ? <ShieldAlert className="h-5 w-5" /> : <HardDrive className="h-5 w-5" />}
+                    </div>
+                  )}
                   <div className="flex-1 min-w-0 space-y-0.5">
                     <div
                       className={cn(
@@ -2620,7 +2633,11 @@ export default function CloudWorkbenchPage() {
                 ) : !c139Configured ? (
                   <div className="px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
-                      <Cloud className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
+                      <FrostCloud
+                        className="h-9 w-9 rounded-lg overflow-hidden shrink-0"
+                        color="blue"
+                        label="中国移动云盘未配置"
+                      />
                       <span className="font-medium text-[var(--fg-primary)]">中国移动云盘</span>
                       <span className="text-[var(--fg-muted)]">未配置 · 绑定后支持多云 302 直链与 STRM</span>
                     </div>
@@ -3284,14 +3301,26 @@ export default function CloudWorkbenchPage() {
           {/* 1. 顶部主控与实时指标总览（无框数据带，零嵌套指标盒） */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)]">
-              <div className="flex items-start gap-2 min-w-0">
-                <Zap className="h-4 w-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+              <div className="flex items-center gap-3 min-w-0">
+                {warp?.enabled ? (
+                  <GlowCloud
+                    className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
+                    color="blue"
+                    label="Neo-Warp 302 反代已激活"
+                  />
+                ) : (
+                  <FrostCloud
+                    className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
+                    color="blue"
+                    label="Neo-Warp 302 反代未启动"
+                  />
+                )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                       Neo-Warp 极速直链引擎
                     </h2>
-                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
+                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} live={Boolean(warp?.enabled)} className="tabular-nums">
                       {warp?.enabled ? (
                         warp.listen_port ? <span className="mp-privacy">:{warp.listen_port}</span> : '运行中'
                       ) : '已停止'}
@@ -3338,7 +3367,7 @@ export default function CloudWorkbenchPage() {
               <div className="px-4 py-3">
                 <div className="mp-text-ui text-[var(--fg-muted)]">今日 302</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                  {warp?.requests_today ?? 0}
+                  <NumberTicker value={warp?.requests_today ?? 0} duration={500} />
                 </div>
               </div>
               <div className="px-4 py-3">
@@ -3362,7 +3391,7 @@ export default function CloudWorkbenchPage() {
               <div className="px-4 py-3">
                 <div className="mp-text-ui text-[var(--fg-muted)]">MediaInfo 缓存</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                  {warp?.mediainfo_cached ?? 0}
+                  <NumberTicker value={warp?.mediainfo_cached ?? 0} duration={500} />
                   {warp && warp.mediainfo_pending > 0 ? (
                     <span className="text-xs text-[var(--fg-muted)] ml-1">/{warp.mediainfo_pending}</span>
                   ) : null}
@@ -3371,7 +3400,7 @@ export default function CloudWorkbenchPage() {
               <div className="px-4 py-3">
                 <div className="mp-text-ui text-[var(--fg-muted)]">阻断探测</div>
                 <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--fg-primary)] mp-privacy">
-                  {warp?.ffprobe_blocked_today ?? 0}
+                  <NumberTicker value={warp?.ffprobe_blocked_today ?? 0} duration={500} />
                 </div>
               </div>
             </div>
@@ -4272,7 +4301,7 @@ export default function CloudWorkbenchPage() {
                           <div className="flex items-center justify-between gap-2 mp-text-ui text-[var(--accent-text)]">
                             <span className="inline-flex items-center gap-1.5 font-medium">
                               <StatusDot status="accent" pulse />
-                              正在原地重写存量 .strm（保留原修改时间）…
+                              <ShimmerText>正在原地重写存量 .strm（保留原修改时间）…</ShimmerText>
                             </span>
                             <span className="tabular-nums text-[var(--fg-muted)]">
                               {strmOverviewTotal > 0 ? `共约 ${strmOverviewTotal} 项` : '处理中'}
@@ -4283,7 +4312,7 @@ export default function CloudWorkbenchPage() {
                             aria-label="正在转换存量 STRM"
                             className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
                           >
-                            <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
+                            <ShimmerSkeleton width="100%" height="100%" radius={999} />
                           </div>
                         </div>
                       ) : strmRewriteResult ? (

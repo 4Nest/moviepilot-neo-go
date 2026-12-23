@@ -410,6 +410,27 @@ function ShadowDomPluginContainer({
     baseStyle.textContent = buildShadowBaseStyleText(initialTheme)
     shadowRoot.appendChild(baseStyle)
 
+    // 镜像宿主 <head> 中由 React 19 提升的 affectUI <style data-precedence> 样式块，防止 Shadow DOM 隔离导致组件裸奔
+    const mirroredAuiStyle = document.createElement('style')
+    mirroredAuiStyle.dataset.mpAuiMirror = 'true'
+    const syncHostAuiStyles = () => {
+      const chunks: string[] = []
+      document.head.querySelectorAll('style[data-precedence]').forEach(node => {
+        if (node.textContent) chunks.push(node.textContent)
+      })
+      const nextCss = chunks.join('\n')
+      if (mirroredAuiStyle.textContent !== nextCss) {
+        mirroredAuiStyle.textContent = nextCss
+      }
+    }
+    syncHostAuiStyles()
+    shadowRoot.appendChild(mirroredAuiStyle)
+    const headStyleObserver =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => syncHostAuiStyles())
+        : null
+    headStyleObserver?.observe(document.head, { childList: true, subtree: true, characterData: true })
+
     for (const href of cssUrls) {
       const link = document.createElement('link')
       link.rel = 'stylesheet'
@@ -475,6 +496,7 @@ function ShadowDomPluginContainer({
       } catch {
         // 卸载清理报错不影响宿主页面继续使用
       }
+      headStyleObserver?.disconnect()
       unsubHostTheme()
       managed.dispose()
       shadowRoot.replaceChildren()

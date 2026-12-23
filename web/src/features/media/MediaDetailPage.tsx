@@ -15,7 +15,6 @@ import {
   Film,
   Heart,
   Layers,
-  Loader2,
   Play,
   RefreshCw,
   Search,
@@ -24,6 +23,8 @@ import {
   User,
 } from 'lucide-react'
 import {
+  Avatar,
+  AvatarGroup,
   Badge,
   Button,
   DropdownMenu,
@@ -31,8 +32,14 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   EmptyState,
+  EnrichmentOrbit,
+  HoverCard,
   QueryErrorState,
+  Rating,
+  ReactionBar,
   Skeleton,
+  TextReveal,
+  ThinkingLoader,
   Well,
   cn,
   toast,
@@ -1282,9 +1289,7 @@ export default function MediaDetailPage() {
 
             {/* 片名 + 年份 */}
             <div className="flex flex-wrap items-baseline justify-center xl:justify-start gap-x-2.5 gap-y-1">
-              <h1 className="mp-type-hero">
-                {media.title}
-              </h1>
+              <TextReveal as="h1" by="char" text={media.title || ''} className="mp-type-hero" />
               {media.year && (
                 <span className={cn('text-base font-medium tabular-nums', hasBackdrop ? 'text-white/65' : 'text-[var(--fg-muted)]')}>
                   ({media.year})
@@ -1297,17 +1302,19 @@ export default function MediaDetailPage() {
               {score && (
                 <span
                   className={cn(
-                    'inline-flex items-center gap-1 h-6 px-2.5 rounded-full border text-xs font-bold tabular-nums',
+                    'inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full border text-xs font-bold tabular-nums',
                     hasBackdrop
                       ? 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]'
                       : 'bg-[var(--tone-amber-soft)] border-[color-mix(in_srgb,var(--tone-amber)_26%,transparent)] text-[var(--tone-amber)]',
                   )}
                 >
-                  <Star
-                    className={cn(
-                      'h-3.5 w-3.5 fill-current',
-                      hasBackdrop && 'text-[color-mix(in_srgb,var(--tone-amber)_68%,white)]',
-                    )}
+                  <Rating
+                    variant="stars"
+                    value={score / 2}
+                    max={5}
+                    readOnly
+                    size="sm"
+                    className="pointer-events-none"
                   />
                   <span>{score.toFixed(1)}</span>
                 </span>
@@ -1459,7 +1466,31 @@ export default function MediaDetailPage() {
           {/* 剧情简介 + 主创网格 + 外链胶囊 */}
           <Well padding="none" className="p-[18px_20px] space-y-4">
             <div>
-              <h2 className="text-sm font-semibold text-[var(--fg-primary)] mb-2">剧情简介</h2>
+              <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                <h2 className="text-sm font-semibold text-[var(--fg-primary)]">剧情简介</h2>
+                <ReactionBar
+                  actions={['like', 'share']}
+                  reactions={{
+                    like: { count: matchedSubscribes.length, active: isSubscribed },
+                    share: { count: externalLinks.length, active: false },
+                  }}
+                  onReact={key => {
+                    if (key === 'like') {
+                      openSubscribe()
+                    } else if (key === 'share') {
+                      const shareUrl = typeof window !== 'undefined' ? window.location.href : ''
+                      if (shareUrl && navigator.clipboard?.writeText) {
+                        void navigator.clipboard
+                          .writeText(shareUrl)
+                          .then(() => toast.success('详情链接已复制到剪贴板'))
+                          .catch(() => toast.info('当前环境不支持自动复制链接'))
+                      } else {
+                        toast.info('当前环境不支持自动复制链接')
+                      }
+                    }
+                  }}
+                />
+              </div>
               <p
                 className={cn(
                   'text-sm leading-[1.72] text-[var(--fg-secondary)]',
@@ -1704,9 +1735,12 @@ export default function MediaDetailPage() {
                                 ) : null
                               })()}
                               {epLoading ? (
-                                <div className="flex items-center gap-2 py-4 text-xs text-[var(--fg-muted)]">
-                                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
-                                  <span>正在加载单集详情...</span>
+                                <div className="py-3">
+                                  <ThinkingLoader
+                                    variant="plain"
+                                    size="sm"
+                                    phases={['正在加载单集详情...', '核对媒体库入库状态...']}
+                                  />
                                 </div>
                               ) : seasonEpisodesError[season.season_number] ? (
                                 <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-3 py-2.5 flex items-center justify-between gap-3 text-xs">
@@ -1815,8 +1849,8 @@ export default function MediaDetailPage() {
           )}
         </div>
 
-        {/* 右栏：19rem 事实信息表 (.mp-well) */}
-        <aside className="w-full lg:w-[19rem] shrink-0">
+        {/* 右栏：19rem 事实信息表 (.mp-well) + 多源刮削元数据聚合卡 */}
+        <aside className="w-full lg:w-[19rem] shrink-0 space-y-4">
           <Well padding="none" className="overflow-hidden">
             <div className="px-3.5 py-2.5 border-b border-[var(--mp-hairline)] text-[13px] font-semibold text-[var(--fg-primary)]">
               详细信息
@@ -1840,14 +1874,52 @@ export default function MediaDetailPage() {
               ))}
             </dl>
           </Well>
+
+          <Well padding="sm" className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-[var(--fg-primary)]">元数据聚合来源</span>
+              <Badge tone="neutral">{externalLinks.length || 1} 源</Badge>
+            </div>
+            <EnrichmentOrbit label="多源元数据刮削与聚合" className="w-[152px] h-[152px] mx-auto" />
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {externalLinks.length > 0 ? (
+                externalLinks.map(link => (
+                  <a
+                    key={link.label}
+                    href={link.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] mp-text-ui text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors"
+                  >
+                    <span>{link.label}</span>
+                    <ExternalLink className="h-2.5 w-2.5 opacity-70" />
+                  </a>
+                ))
+              ) : (
+                <span className="mp-text-ui text-[var(--fg-muted)]">由内置多源元数据引擎实时聚合</span>
+              )}
+            </div>
+          </Well>
         </aside>
       </div>
 
-      {/* 3. 演职员横滑轨道（2:3 肖像卡 + 姓名/角色 + 桌面端悬停翻页箭 + 头像破图兜底） */}
+      {/* 3. 演职员横滑轨道（2:3 肖像卡 + AvatarGroup + HoverCard + 桌面端悬停翻页箭） */}
       {castList.length > 0 && (
         <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">演职员</h2>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">演职员</h2>
+              <AvatarGroup max={5} size={24} total={castList.length}>
+                {castList.slice(0, 6).map((person, idx) => (
+                  <Avatar
+                    key={`cast-av-${person.id ?? person.name}-${idx}`}
+                    name={person.name || '演职员'}
+                    src={person.profile_path}
+                    size={24}
+                  />
+                ))}
+              </AvatarGroup>
+            </div>
             <span className="text-xs text-[var(--fg-muted)] tabular-nums">{castList.length} 人</span>
           </div>
           <div className="group/cast relative -mx-3">
@@ -1908,26 +1980,38 @@ export default function MediaDetailPage() {
                     </div>
                   </>
                 )
+                const hoverPreview = (
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Avatar name={person.name || '演职员'} src={showAvatar ? person.profile_path : undefined} size={40} />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-sm font-semibold text-[var(--fg-primary)] truncate">{person.name}</div>
+                      {subText && <div className="text-xs text-[var(--fg-secondary)] truncate">{subText}</div>}
+                      {hasValidPersonId && (
+                        <div className="mp-text-ui text-[var(--fg-muted)]">点击查看演职员详情与参演作品</div>
+                      )}
+                    </div>
+                  </div>
+                )
                 if (!hasValidPersonId) {
                   return (
-                    <div
-                      key={avatarKey}
-                      className="w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
-                    >
-                      {cardContent}
-                    </div>
+                    <HoverCard key={avatarKey} content={hoverPreview} side="top" width={240}>
+                      <div className="w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col">
+                        {cardContent}
+                      </div>
+                    </HoverCard>
                   )
                 }
                 return (
-                  <Link
-                    key={avatarKey}
-                    to={`/person/${encodeURIComponent(String(person.id))}?source=${encodeURIComponent(
-                      person.source || media.source || 'tmdb',
-                    )}`}
-                    className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
-                  >
-                    {cardContent}
-                  </Link>
+                  <HoverCard key={avatarKey} content={hoverPreview} side="top" width={240}>
+                    <Link
+                      to={`/person/${encodeURIComponent(String(person.id))}?source=${encodeURIComponent(
+                        person.source || media.source || 'tmdb',
+                      )}`}
+                      className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
+                    >
+                      {cardContent}
+                    </Link>
+                  </HoverCard>
                 )
               })}
             </div>

@@ -1,6 +1,6 @@
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, KeyRound, ShieldAlert } from 'lucide-react'
-import { Button, cn } from '@/design-system'
+import { Button, SmartRecommendation, cn } from '@/design-system'
 import { useAuthStore } from '@/stores/authStore'
 import { useSiteAuthStatus } from './useSiteAuthStatus'
 
@@ -101,41 +101,66 @@ export function SiteAuthRequiredNotice({
       aria-label={title}
       data-testid="site-auth-required-notice"
       className={cn(
-        'rounded-[12px] bg-[var(--status-warn-soft)] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3',
+        'rounded-[var(--aui-radius-lg,12px)] bg-[var(--status-warn-soft)] px-4 py-3.5 space-y-3',
         className,
       )}
     >
-      <div className="flex items-start gap-3 min-w-0">
-        <span
-          aria-hidden="true"
-          className="h-8 w-8 rounded-[9px] bg-[var(--bg-surface)]/80 text-[var(--status-warn)] inline-flex items-center justify-center shrink-0 mt-0.5"
-        >
-          <ShieldAlert className="h-4 w-4" />
-        </span>
-        <div className="min-w-0 space-y-0.5">
-          <div className="text-[13px] font-semibold text-[var(--fg-primary)] leading-5">
-            {title}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <span
+            aria-hidden="true"
+            className="h-8 w-8 rounded-[9px] bg-[var(--bg-surface)]/80 text-[var(--status-warn)] inline-flex items-center justify-center shrink-0 mt-0.5"
+          >
+            <ShieldAlert className="h-4 w-4" />
+          </span>
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-[13px] font-semibold text-[var(--fg-primary)] leading-5">
+              {title}
+            </div>
+            <p className="text-xs text-[var(--fg-secondary)] leading-5">
+              {description}
+              {!isAdmin && '（请联系管理员前往「站点 → 站点配置」完成认证）'}
+            </p>
           </div>
-          <p className="text-xs text-[var(--fg-secondary)] leading-5">
-            {description}
-            {!isAdmin && '（请联系管理员前往「站点 → 站点配置」完成认证）'}
-          </p>
         </div>
+
+        {isAdmin && (
+          <div className="flex items-center gap-2 shrink-0 sm:pl-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              onClick={handleNavigate}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{actionLabel}</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        )}
       </div>
 
       {isAdmin && (
-        <div className="flex items-center gap-2 shrink-0 sm:pl-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            onClick={handleNavigate}
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            <span>{actionLabel}</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+        <SmartRecommendation
+          title="站点认证修复建议"
+          defaultOpen={false}
+          className="max-w-none"
+          options={[
+            {
+              id: 'site-auth',
+              label: '站点凭据认证',
+              reason: '前往站点配置选择任一已支持认证的 PT 站点并填入凭据，验证通过即可解锁私有站点测活与自动订阅。',
+              signal: 3,
+            },
+            {
+              id: 'cookiecloud',
+              label: '同步 CookieCloud',
+              reason: '完成站点认证后可开启内置或外部 CookieCloud，自动同步站点登录态与 User-Agent。',
+              signal: 2,
+            },
+          ]}
+          onAccept={() => handleNavigate()}
+        />
       )}
     </section>
   )

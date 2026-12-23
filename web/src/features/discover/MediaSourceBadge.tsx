@@ -1,4 +1,4 @@
-import { cn } from '@/design-system'
+import { AuiBadge, cn } from '@/design-system'
 import bangumiLogo from '@/assets/logos/bangumi.png'
 import doubanLogo from '@/assets/logos/douban.png'
 import tmdbLogo from '@/assets/logos/tmdb.png'
@@ -68,15 +68,17 @@ export function MediaSourceBadge({
   const meta = SOURCE_META[norm]
 
   return (
-    <span
+    <AuiBadge
+      tone="neutral"
+      size="sm"
       title={meta.label}
       aria-label={meta.label}
       data-source={norm}
       className={cn(
-        'pointer-events-none inline-flex items-center justify-center h-[20px] w-[20px] rounded-[6px] border',
+        'pointer-events-none !inline-flex !items-center !justify-center !p-0 h-[20px] w-[20px] !rounded-[6px] border',
         lightSurface
-          ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)]'
-          : 'bg-[var(--media-pill-hover-bg)] border-white/14',
+          ? '!bg-[var(--bg-elevated)]/95 !border-[var(--border-hairline)]'
+          : '!bg-[var(--media-pill-hover-bg)] !border-white/14',
         className,
       )}
     >
@@ -119,6 +121,6 @@ export function MediaSourceBadge({
           <path d="M15.4 5.4h3.2v11.5h3.2v2.9h-6.4V5.4z" fill="#02a9ff" />
         </svg>
       )}
-    </span>
+    </AuiBadge>
   )
 }

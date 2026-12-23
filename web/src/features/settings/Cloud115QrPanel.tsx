@@ -8,7 +8,6 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
-  Loader2,
   QrCode,
   RefreshCw,
   Save,
@@ -31,6 +30,8 @@ import {
   Input,
   SegmentedControl,
   Select,
+  ShimmerText,
+  Spinner,
   Textarea,
   cn,
   toast,
@@ -1247,8 +1248,8 @@ export function Cloud115QrPanel({
               'rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col items-center justify-center gap-2 shrink-0 text-[var(--fg-muted)]',
             )}
           >
-            <Loader2 className="h-6 w-6 animate-spin text-[var(--accent-text)]" />
-            <span className="text-xs">{mode === 'oauth' ? '正在准备授权...' : '正在生成二维码...'}</span>
+            <Spinner size={24} className="text-[var(--accent-text)]" />
+            <ShimmerText className="text-xs">{mode === 'oauth' ? '正在准备授权...' : '正在生成二维码...'}</ShimmerText>
           </div>
         ) : session?.dataUrl ? (
           <div

@@ -8,11 +8,8 @@ import {
   CheckCircle2,
   CheckSquare,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
-  ChevronsLeft,
-  ChevronsRight,
   ChevronsUpDown,
   Clock,
   Cloud,
@@ -28,7 +25,6 @@ import {
   Layers,
   List,
   ListOrdered,
-  Loader2,
   MinusCircle,
   MoreHorizontal,
   MoreVertical,
@@ -49,6 +45,7 @@ import {
   Checkbox,
   ConfirmDialog,
   DangerConfirmDialog,
+  DatePicker,
   Dialog,
   DialogBody,
   DialogContent,
@@ -64,10 +61,12 @@ import {
   EmptyState,
   Input,
   PageTitle,
+  Pagination,
   QueryErrorState,
   SegmentedControl,
-  Select,
+  ShimmerSkeleton,
   Skeleton,
+  Spinner,
   Switch,
   cn,
   formatBytes,
@@ -402,18 +401,9 @@ function copyText(text: string, label = '路径') {
   })
 }
 
-/** 生成老版风格的完整数字分页序列（如 1 2 3 4 5 6 ... 183） */
-function buildPaginationItems(current: number, total: number): Array<number | 'ellipsis-left' | 'ellipsis-right'> {
-  if (total <= 7) {
-    return Array.from({ length: total }, (_, i) => i + 1)
-  }
-  if (current <= 5) {
-    return [1, 2, 3, 4, 5, 6, 'ellipsis-right', total]
-  }
-  if (current >= total - 4) {
-    return [1, 'ellipsis-left', total - 5, total - 4, total - 3, total - 2, total - 1, total]
-  }
-  return [1, 'ellipsis-left', current - 1, current, current + 1, 'ellipsis-right', total]
+function formatLocalIsoDate(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
 type HistoryStatusFilter = 'all' | 'success' | 'failed'
@@ -450,6 +440,7 @@ export default function HistoryPage() {
   const [searchInput, setSearchInput] = useState(urlSearch)
   const [debouncedSearch, setDebouncedSearch] = useState(urlSearch)
   const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>(initialStatusFilter)
+  const [filterDate, setFilterDate] = useState<Date | null>(null)
   const [searchSuggestOpen, setSearchSuggestOpen] = useState(false)
   const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1)
   const searchBoxRef = useRef<HTMLDivElement>(null)
@@ -615,7 +606,7 @@ export default function HistoryPage() {
     return { title: debouncedSearch || undefined, status: undefined as string | undefined }
   }, [debouncedSearch, statusFilter])
 
-  const hasActiveFilters = Boolean(searchInput.trim() || statusFilter !== 'all')
+  const hasActiveFilters = Boolean(searchInput.trim() || statusFilter !== 'all' || filterDate)
 
   const historyQ = useQuery({
     queryKey: ['history', 'transfer', page, pageSize, effectiveQuery.title ?? '', effectiveQuery.status ?? ''],
@@ -830,7 +821,16 @@ export default function HistoryPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '清空整理记录失败'),
   })
 
-  const rows = useMemo(() => historyQ.data?.list || [], [historyQ.data?.list])
+  const rawRows = useMemo(() => historyQ.data?.list || [], [historyQ.data?.list])
+  const rows = useMemo(() => {
+    if (!filterDate) return rawRows
+    const targetDay = formatLocalIsoDate(filterDate)
+    return rawRows.filter(item => {
+      const ts = parseTimestampMs(item.date_ts, item.date)
+      if (ts) return formatLocalIsoDate(new Date(ts)) === targetDay
+      return typeof item.date === 'string' && item.date.startsWith(targetDay)
+    })
+  }, [rawRows, filterDate])
 
   // 点重试时将同源进行中任务原地吸附到原历史条目位置，绝不分裂为「顶部新进度条 + 底部旧失败卡」两条；
   // 仅当队列任务与当前页任何记录的 src 均不重合时，才作为全新任务置顶展示。
@@ -868,9 +868,6 @@ export default function HistoryPage() {
   const total = historyQ.data?.total || 0
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
   const effectivePage = Math.min(page, totalPages)
-  const beginIndex = total === 0 ? 0 : (effectivePage - 1) * pageSize + 1
-  const endIndex = Math.min(total, effectivePage * pageSize)
-  const paginationItems = useMemo(() => buildPaginationItems(effectivePage, totalPages), [effectivePage, totalPages])
 
   // 当总页数收缩（如删除末页末条、外部删除或切换每页条数）导致当前页越界时，钳制回 [1, totalPages]
   useEffect(() => {
@@ -901,6 +898,7 @@ export default function HistoryPage() {
     setSearchInput('')
     setDebouncedSearch('')
     setStatusFilter('all')
+    setFilterDate(null)
     setPage(1)
     setSearchSuggestOpen(false)
     setActiveSuggestIdx(-1)
@@ -1723,7 +1721,7 @@ export default function HistoryPage() {
                 className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
               >
                 {isIndeterminate ? (
-                  <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
+                  <ShimmerSkeleton width="100%" height="100%" radius={999} />
                 ) : isWaiting ? (
                   <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
                 ) : (
@@ -1777,7 +1775,7 @@ export default function HistoryPage() {
                 ) : isWaiting ? (
                   <Clock className="h-3 w-3 shrink-0" />
                 ) : isChecking ? (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
+                  <Spinner size={12} className="shrink-0" />
                 ) : null}
                 {badge.label}
               </span>
@@ -1973,6 +1971,32 @@ export default function HistoryPage() {
               }}
               options={STATUS_FILTER_OPTIONS}
             />
+
+            <div className="inline-flex items-center gap-1">
+              <DatePicker
+                size="sm"
+                locale="zh-CN"
+                value={filterDate}
+                onChange={date => {
+                  setFilterDate(date)
+                  setPage(1)
+                }}
+                placeholder="按日期筛选"
+                aria-label="按整理日期筛选"
+                className="w-[144px]"
+              />
+              {filterDate && (
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  title="清除日期筛选"
+                  aria-label="清除日期筛选"
+                  onClick={() => setFilterDate(null)}
+                >
+                  <X className="h-3 w-3" />
+                </Button>
+              )}
+            </div>
           </div>
 
           {/* 右：顶栏恒定 ≤3 个决策点（整理队列 / 分组视图 / 更多），多选态操作统一迁至底部浮动栏 */}
@@ -2005,7 +2029,7 @@ export default function HistoryPage() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={() => void historyQ.refetch()}>
-                  <RefreshCw className={cn('h-3.5 w-3.5', historyQ.isFetching && 'animate-spin motion-reduce:animate-none')} />
+                  {historyQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                   刷新列表
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => transferNowMut.mutate()}>
@@ -2067,7 +2091,7 @@ export default function HistoryPage() {
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] table-fixed border-collapse text-left">
               <thead>
-                <tr className="h-[38px] bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)] text-[12px] font-medium text-[var(--fg-muted)]">
+                <tr className="h-[38px] bg-[var(--aui-subtle,var(--surface-recessed))] border-b border-[var(--aui-border,var(--border-hairline))] text-[12px] font-medium text-[var(--aui-muted,var(--fg-muted))]">
                   <th className="w-[44px] pl-4 pr-2">
                     <Checkbox checked={allRowsSelected} onCheckedChange={toggleAllSelect} aria-label="全选本页记录" />
                   </th>
@@ -2143,102 +2167,22 @@ export default function HistoryPage() {
           </div>
         )}
 
-        {/* 底部分页栏（空数据时隐藏；1:1 复刻老版完整数字分页条） */}
+        {/* 底部分页栏（接入 affectUI Pagination） */}
         {total > 0 && (
-          <div className="px-4 py-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fg-secondary)]">
-            <div className="flex items-center gap-3">
-              <div className="w-[96px]">
-                <Select
-                  value={String(pageSize)}
-                  onValueChange={v => {
-                    setPageSize(Number(v) || 50)
-                    setPage(1)
-                  }}
-                  options={[
-                    { value: '25', label: '25 条/页' },
-                    { value: '50', label: '50 条/页' },
-                    { value: '100', label: '100 条/页' },
-                    { value: '500', label: '500 条/页' },
-                    { value: '1000', label: '1000 条/页' },
-                  ]}
-                  aria-label="每页显示条数"
-                  className="h-[30px] text-xs"
-                />
-              </div>
-              <span className="tabular-nums text-[var(--fg-muted)]">
-                {beginIndex} - {endIndex} / {total}
-              </span>
-            </div>
-
-            <nav aria-label="分页导航" className="flex items-center gap-0.5">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage(1)}
-                title="首页"
-                aria-label="首页"
-                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-              >
-                <ChevronsLeft className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage(p => Math.max(1, p - 1))}
-                title="上一页"
-                aria-label="上一页"
-                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-
-              {paginationItems.map(p =>
-                typeof p === 'number' ? (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setPage(p)}
-                    aria-current={p === page ? 'page' : undefined}
-                    className={cn(
-                      'min-w-7 h-7 mp-touch-target px-1.5 rounded-[6px] text-xs tabular-nums inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer',
-                      p === page
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                        : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                    )}
-                  >
-                    {p}
-                  </button>
-                ) : (
-                  <span
-                    key={p}
-                    className="w-6 h-7 inline-flex items-center justify-center text-xs text-[var(--fg-muted)] select-none"
-                  >
-                    …
-                  </span>
-                ),
-              )}
-
-              <button
-                type="button"
-                disabled={page >= totalPages}
-                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                title="下一页"
-                aria-label="下一页"
-                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={page >= totalPages}
-                onClick={() => setPage(totalPages)}
-                title="尾页"
-                aria-label="尾页"
-                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
-              >
-                <ChevronsRight className="h-3.5 w-3.5" />
-              </button>
-            </nav>
+          <div className="px-4 py-2.5 border-t border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))]">
+            <Pagination
+              page={effectivePage}
+              pageSize={pageSize}
+              total={total}
+              pageSizes={[25, 50, 100, 500, 1000]}
+              disabled={historyQ.isFetching}
+              onPageChange={setPage}
+              onPageSizeChange={next => {
+                setPageSize(next)
+                setPage(1)
+              }}
+              aria-label="分页导航"
+            />
           </div>
         )}
       </div>
@@ -2277,7 +2221,7 @@ export default function HistoryPage() {
               title="刷新列表"
               aria-label="刷新列表"
             >
-              <RefreshCw className={cn('h-4 w-4', historyQ.isFetching && 'animate-spin motion-reduce:animate-none')} />
+              {historyQ.isFetching ? <Spinner size={16} /> : <RefreshCw className="h-4 w-4" />}
             </Button>
             <Button
               size="icon"
@@ -2467,7 +2411,7 @@ export default function HistoryPage() {
                       className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
                     >
                       {isIndeterminate ? (
-                        <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
+                        <ShimmerSkeleton width="100%" height="100%" radius={999} />
                       ) : isWaiting ? (
                         <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
                       ) : (

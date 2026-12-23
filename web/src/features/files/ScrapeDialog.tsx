@@ -10,11 +10,15 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  EnrichmentOrbit,
   Input,
   Label,
   NumberInput,
   ProgressBar,
+  ProgressTracker,
+  ScrollArea,
   Select,
+  ShimmerText,
   cn,
   toast,
 } from '@/design-system'
@@ -329,23 +333,42 @@ export function ScrapeDialog({
 
         <DialogBody className="space-y-4">
           {isRunning && progress ? (
-            <div className="mp-well p-4 space-y-3" role="status" aria-live="polite">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-[var(--fg-primary)] tabular-nums">
-                  {progress.stopping ? '正在停止剩余任务…' : `已完成 ${progress.done} / ${progress.total}`}
-                </span>
-                <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">{progressPercent}%</span>
+            <div className="space-y-3" role="status" aria-live="polite">
+              <div className="mp-well p-4 space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-[78px] shrink-0 rounded-lg bg-[var(--aui-surface,var(--bg-surface))] border border-[var(--aui-border,var(--border-hairline))] overflow-hidden">
+                    <EnrichmentOrbit label="元数据多源聚合刮削中" />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[var(--fg-primary)] tabular-nums">
+                        {progress.stopping ? '正在停止剩余任务…' : `已完成 ${progress.done} / ${progress.total}`}
+                      </span>
+                      <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">{progressPercent}%</span>
+                    </div>
+                    <ProgressBar value={progressPercent} tone={progress.stopping ? 'warn' : 'accent'} />
+                    <div className="flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] min-w-0">
+                      <ShimmerText className="shrink-0 text-xs">当前项：</ShimmerText>
+                      <span
+                        className="font-mono truncate mp-privacy"
+                        title={privacyMode ? undefined : progress.currentName}
+                      >
+                        {progress.currentName || '—'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <ProgressBar value={progressPercent} tone={progress.stopping ? 'warn' : 'accent'} />
-              <div className="flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] min-w-0">
-                <span className="shrink-0 text-[var(--fg-muted)]">当前项：</span>
-                <span
-                  className="font-mono truncate mp-privacy"
-                  title={privacyMode ? undefined : progress.currentName}
-                >
-                  {progress.currentName || '—'}
-                </span>
-              </div>
+              <ProgressTracker
+                key={`scrape-tracker-${progress.done}-${progress.total}-${progress.stopping ? 'stop' : 'run'}`}
+                title="批量原地刮削步骤"
+                className="max-w-none"
+                steps={items.slice(0, 5).map((it, idx) => ({
+                  id: `${it.path}-${idx}`,
+                  label: privacyMode ? `待刮削项目 #${idx + 1}` : it.name || it.path,
+                  done: idx < progress.done,
+                }))}
+              />
             </div>
           ) : outcomes ? (
             <div className="space-y-3">
@@ -367,7 +390,8 @@ export function ScrapeDialog({
                   {outcomes.length} 项
                 </Badge>
               </div>
-              <div className="mp-well p-1.5 max-h-64 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
+              <ScrollArea maxHeight={256} className="mp-well p-1.5">
+                <div className="divide-y divide-[var(--mp-hairline)]">
                 {outcomes.map((entry, idx) => (
                   <div key={`${entry.item.path}-${idx}`} className="px-2 py-2 flex items-start gap-2 text-xs">
                     {entry.status === 'ok' ? (
@@ -403,16 +427,22 @@ export function ScrapeDialog({
                     </div>
                   </div>
                 ))}
-              </div>
+                </div>
+              </ScrollArea>
             </div>
           ) : (
             <>
-              <div className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                <span className="text-[var(--fg-secondary)]">
-                  原地生成 <code className="font-mono text-[var(--fg-primary)]">.nfo</code> 与{' '}
-                  <code className="font-mono text-[var(--fg-primary)]">poster.jpg</code>，不会移动或重命名媒体文件
-                </span>
-                <Badge tone="accent">{items.length} 项</Badge>
+              <div className="mp-well px-3.5 py-2.5 flex items-center gap-3 text-xs">
+                <div className="w-[72px] shrink-0 rounded-lg bg-[var(--aui-surface,var(--bg-surface))] border border-[var(--aui-border,var(--border-hairline))] overflow-hidden">
+                  <EnrichmentOrbit label="原地刮削元数据引擎" />
+                </div>
+                <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
+                  <span className="text-[var(--fg-secondary)]">
+                    原地生成 <code className="font-mono text-[var(--fg-primary)]">.nfo</code> 与{' '}
+                    <code className="font-mono text-[var(--fg-primary)]">poster.jpg</code>，不会移动或重命名媒体文件
+                  </span>
+                  <Badge tone="accent">{items.length} 项</Badge>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
   EmptyState,
+  Separator,
   Switch,
   cn,
   toast,
@@ -201,6 +202,8 @@ export function SidebarEditorModal({
               )}
             </section>
           )}
+
+          {isSuperuser && <Separator />}
 
           <section aria-label="侧边栏分组与菜单编排" className="space-y-3">
             <div className="flex items-center justify-between gap-2">

@@ -24,6 +24,7 @@ import {
   EmptyState,
   SegmentedControl,
   Skeleton,
+  Spinner,
   StatusDot,
   cn,
   toast,
@@ -233,7 +234,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
               onClick={() => void filesQuery.refetch()}
               className="shrink-0"
             >
-              <RefreshCw className={cn('h-3 w-3', filesQuery.isFetching && 'animate-spin')} />
+              {filesQuery.isFetching ? <Spinner size={12} /> : <RefreshCw className="h-3 w-3" />}
               刷新
             </Button>
           </div>

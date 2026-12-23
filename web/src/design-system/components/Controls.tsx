@@ -1,57 +1,155 @@
 import React from 'react'
-import * as SwitchPrimitive from '@radix-ui/react-switch'
-import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
-import * as SelectPrimitive from '@radix-ui/react-select'
 import * as TabsPrimitive from '@radix-ui/react-tabs'
-import { Check, ChevronDown, Minus, Plus } from 'lucide-react'
+import { Minus, Plus } from 'lucide-react'
+import { Checkbox as AuiCheckbox } from '@/components/ui/checkbox-clean'
+import { Select as AuiSelect } from '@/components/ui/select-clean'
+import { Switch as AuiSwitch } from '@/components/ui/switch-clean'
 import { cn } from '../cn'
 
+export interface SwitchProps {
+  checked?: boolean
+  defaultChecked?: boolean
+  onCheckedChange?: (checked: boolean) => void
+  disabled?: boolean
+  id?: string
+  name?: string
+  value?: string
+  required?: boolean
+  className?: string
+  title?: string
+  'aria-label'?: string
+  'aria-labelledby'?: string
+  'aria-describedby'?: string
+}
+
+/**
+ * 基于 affectUI switch-clean 驱动的开关控件（保留向后兼容的 checked / onCheckedChange 接口，
+ * 具备按压拇指弹性拉伸动效与原生 role="switch" 无障碍语义）。
+ */
 export function Switch({
+  checked,
+  defaultChecked,
+  onCheckedChange,
+  disabled,
+  id,
+  name,
+  value,
+  required,
   className,
-  ...props
-}: React.ComponentPropsWithoutRef<typeof SwitchPrimitive.Root>) {
+  title,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
+  'aria-describedby': ariaDescribedBy,
+}: SwitchProps) {
+  const [innerChecked, setInnerChecked] = React.useState(Boolean(defaultChecked))
+  const isControlled = checked !== undefined
+  const currentChecked = isControlled ? Boolean(checked) : innerChecked
+
   return (
-    <SwitchPrimitive.Root
-      className={cn(
-        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-[background-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)] active:scale-95 bg-[var(--mp-switch-off-bg)] data-[state=checked]:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    >
-      <SwitchPrimitive.Thumb
-        className={cn(
-          'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] translate-x-[3px] data-[state=checked]:translate-x-[19px]',
-        )}
-      />
-    </SwitchPrimitive.Root>
+    <AuiSwitch
+      id={id}
+      name={name}
+      value={value}
+      required={required}
+      checked={isControlled ? currentChecked : undefined}
+      defaultChecked={isControlled ? undefined : defaultChecked}
+      disabled={disabled}
+      size="md"
+      title={title}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      aria-describedby={ariaDescribedBy}
+      aria-checked={currentChecked}
+      data-state={currentChecked ? 'checked' : 'unchecked'}
+      className={cn('shrink-0', className)}
+      onChange={e => {
+        if (!isControlled) setInnerChecked(e.target.checked)
+        onCheckedChange?.(e.target.checked)
+      }}
+    />
   )
 }
 
+export interface CheckboxProps {
+  checked?: boolean | 'indeterminate'
+  defaultChecked?: boolean
+  onCheckedChange?: (checked: boolean | 'indeterminate') => void
+  disabled?: boolean
+  id?: string
+  name?: string
+  value?: string
+  required?: boolean
+  className?: string
+  title?: string
+  'aria-label'?: string
+  'aria-labelledby'?: string
+  'aria-describedby'?: string
+  onClick?: React.MouseEventHandler<HTMLElement>
+}
+
+/**
+ * 基于 affectUI checkbox-clean 驱动的复选框（SVG 路径手绘打勾动效 + indeterminate 半选态）。
+ */
 export function Checkbox({
+  checked,
+  defaultChecked,
+  onCheckedChange,
+  disabled,
+  id,
+  name,
+  value,
+  required,
   className,
-  ...props
-}: React.ComponentPropsWithoutRef<typeof CheckboxPrimitive.Root>) {
+  title,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
+  'aria-describedby': ariaDescribedBy,
+  onClick,
+}: CheckboxProps) {
+  const [innerChecked, setInnerChecked] = React.useState(Boolean(defaultChecked))
+  const isControlled = checked !== undefined
+  const isIndeterminate = checked === 'indeterminate'
+  const currentChecked = isControlled ? checked === true : innerChecked
+  const dataState = isIndeterminate ? 'indeterminate' : currentChecked ? 'checked' : 'unchecked'
+  const ariaChecked: boolean | 'mixed' = isIndeterminate ? 'mixed' : currentChecked
+
   return (
-    <CheckboxPrimitive.Root
-      className={cn(
-        'peer h-4 w-4 shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--field-bg)] cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-90 data-[state=checked]:bg-[var(--accent-primary)] data-[state=checked]:border-[var(--accent-primary)] data-[state=checked]:text-white flex items-center justify-center disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    >
-      <CheckboxPrimitive.Indicator className="flex items-center justify-center text-current mp-anim-check-in">
-        <Check className="h-3 w-3 stroke-[2.5]" />
-      </CheckboxPrimitive.Indicator>
-    </CheckboxPrimitive.Root>
+    <AuiCheckbox
+      id={id}
+      name={name}
+      value={value}
+      required={required}
+      checked={isControlled ? currentChecked : undefined}
+      defaultChecked={isControlled ? undefined : defaultChecked}
+      indeterminate={isIndeterminate}
+      disabled={disabled}
+      title={title}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      aria-describedby={ariaDescribedBy}
+      aria-checked={ariaChecked}
+      data-state={dataState}
+      className={cn('shrink-0', className)}
+      onClick={onClick}
+      onChange={e => {
+        if (!isControlled) setInnerChecked(e.target.checked)
+        onCheckedChange?.(e.target.checked)
+      }}
+    />
   )
 }
 
 export interface SelectOption {
   value: string
   label: string
+  description?: string
+  icon?: React.ReactNode
   disabled?: boolean
 }
 
+/**
+ * 基于 affectUI select-clean 驱动的下拉选择器（滑动高亮轨迹、图标/双行副标题支持、原生 Popover Top-Layer 防裁切）。
+ */
 export function Select({
   value,
   onValueChange,
@@ -59,7 +157,6 @@ export function Select({
   placeholder = '请选择',
   size = 'md',
   className,
-  valueClassName,
   disabled,
   id,
   'aria-label': ariaLabel,
@@ -75,63 +172,33 @@ export function Select({
   id?: string
   'aria-label'?: string
 }) {
-  // Radix Select 不允许空字符串作为 SelectItem.value：仅当 options 显式包含空值项时启用哨兵值，
-  // 否则将 "" 归一化为 undefined，避免屏蔽 placeholder 或造成触发器渲染空白。
   const EMPTY_SENTINEL = '__MP_EMPTY__'
   const hasEmptyOption = options.some(opt => opt.value === '')
-  const safeValue = value === '' ? (hasEmptyOption ? EMPTY_SENTINEL : undefined) : value
+  const mappedOptions = React.useMemo(
+    () =>
+      options.map(opt => ({
+        value: opt.value === '' ? EMPTY_SENTINEL : opt.value,
+        label: opt.label,
+        description: opt.description,
+        icon: opt.icon,
+        disabled: opt.disabled,
+      })),
+    [options],
+  )
+  const safeValue = value === '' ? (hasEmptyOption ? EMPTY_SENTINEL : null) : value ?? null
+
   return (
-    <SelectPrimitive.Root
+    <AuiSelect
+      id={id}
+      aria-label={ariaLabel}
+      options={mappedOptions}
       value={safeValue}
-      onValueChange={v => onValueChange(v === EMPTY_SENTINEL ? '' : v)}
+      onChange={v => onValueChange(v === EMPTY_SENTINEL ? '' : v)}
+      placeholder={placeholder}
+      size={size === 'sm' ? 'sm' : 'md'}
       disabled={disabled}
-    >
-      <SelectPrimitive.Trigger
-        id={id}
-        aria-label={ariaLabel}
-        className={cn(
-          'group flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50 cursor-pointer',
-          size === 'sm' ? 'h-8 text-xs' : 'h-8.5 text-[13px]',
-          className,
-        )}
-      >
-        <span className={cn('truncate text-left', valueClassName)}>
-          <SelectPrimitive.Value placeholder={placeholder} />
-        </span>
-        <SelectPrimitive.Icon asChild>
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0 transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]:rotate-180" />
-        </SelectPrimitive.Icon>
-      </SelectPrimitive.Trigger>
-      <SelectPrimitive.Portal>
-        <SelectPrimitive.Content
-          position="popper"
-          sideOffset={6}
-          collisionPadding={8}
-          className="z-[var(--z-popover)] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] text-[var(--fg-primary)] mp-anim-popover-in"
-        >
-          <SelectPrimitive.Viewport className="p-1">
-            {options.map(opt => {
-              const itemVal = opt.value === '' ? EMPTY_SENTINEL : opt.value
-              return (
-                <SelectPrimitive.Item
-                  key={itemVal}
-                  value={itemVal}
-                  disabled={opt.disabled}
-                  className="relative flex w-full cursor-pointer select-none items-center rounded-md py-1.5 pl-7 pr-2.5 text-[13px] outline-none transition-colors hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--tile-hover-bg)] data-[disabled]:opacity-40"
-                >
-                  <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
-                    <SelectPrimitive.ItemIndicator>
-                      <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                    </SelectPrimitive.ItemIndicator>
-                  </span>
-                  <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
-                </SelectPrimitive.Item>
-              )
-            })}
-          </SelectPrimitive.Viewport>
-        </SelectPrimitive.Content>
-      </SelectPrimitive.Portal>
-    </SelectPrimitive.Root>
+      className={cn('w-full', className)}
+    />
   )
 }
 

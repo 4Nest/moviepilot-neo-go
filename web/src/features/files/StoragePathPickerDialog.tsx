@@ -10,13 +10,13 @@ import {
   FolderPlus,
   HardDrive,
   Home,
-  Loader2,
   RefreshCw,
   Search,
   Sparkles,
   X,
 } from 'lucide-react'
 import {
+  Breadcrumb,
   Button,
   Dialog,
   DialogBody,
@@ -27,8 +27,12 @@ import {
   DialogTitle,
   EmptyState,
   Input,
+  ScrollArea,
   Select,
+  ShimmerSkeleton,
+  SideFolder,
   Skeleton,
+  Spinner,
   cn,
   toast,
 } from '@/design-system'
@@ -285,7 +289,7 @@ export function StoragePathPickerDialog({
             {/* 顶部 2px 柔和加载指示（仅加载中显示，不闪骨架屏） */}
             {listQ.isFetching && (
               <div className="absolute top-0 inset-x-0 h-[2px] bg-[var(--accent-soft)] overflow-hidden z-10">
-                <div className="h-full w-1/3 bg-[var(--accent-primary)] animate-pulse" />
+                <ShimmerSkeleton width="100%" height={2} radius={0} />
               </div>
             )}
 
@@ -305,38 +309,25 @@ export function StoragePathPickerDialog({
               {/* 面包屑路径条 */}
               <div
                 ref={breadcrumbScrollRef}
-                className="flex-1 min-w-[180px] h-8 px-2 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] flex items-center gap-1 text-xs overflow-x-auto mp-no-scrollbar"
+                className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] flex items-center text-xs overflow-x-auto mp-no-scrollbar"
               >
-                <button
-                  type="button"
-                  onClick={() => navigateInto('/')}
-                  className={cn(
-                    'mp-touch-target inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0 transition-colors',
-                    currentPath === '/' ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-secondary)]',
-                  )}
-                >
-                  <Home className="h-3 w-3 text-[var(--accent-text)]" />
-                  <span>{activeStorageLabel}</span>
-                </button>
-                {breadcrumbs.map((crumb, idx) => {
-                  const isLast = idx === breadcrumbs.length - 1
-                  return (
-                    <div key={crumb.path} className="inline-flex items-center gap-1 shrink-0">
-                      <ChevronRight className="h-3 w-3 text-[var(--fg-muted)]" />
-                      <button
-                        type="button"
-                        onClick={() => navigateInto(crumb.path)}
-                        className={cn(
-                          'mp-touch-target px-1.5 py-0.5 rounded-md hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors max-w-[160px] truncate mp-privacy',
-                          isLast ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-secondary)]',
-                        )}
-                        title={privacyMode ? undefined : crumb.path}
-                      >
-                        {crumb.label}
-                      </button>
-                    </div>
-                  )
-                })}
+                <Breadcrumb
+                  aria-label="目录路径导航"
+                  separator="chevron"
+                  maxItems={4}
+                  className={cn('text-xs', breadcrumbs.length > 0 && 'mp-privacy')}
+                  items={[
+                    {
+                      label: activeStorageLabel,
+                      icon: <Home className="h-3 w-3 text-[var(--accent-text)]" />,
+                      onClick: () => navigateInto('/'),
+                    },
+                    ...breadcrumbs.map(crumb => ({
+                      label: crumb.label,
+                      onClick: () => navigateInto(crumb.path),
+                    })),
+                  ]}
+                />
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
@@ -372,7 +363,7 @@ export function StoragePathPickerDialog({
                   aria-label="刷新目录"
                   onClick={() => void listQ.refetch()}
                 >
-                  <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+                  {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                 </Button>
               </div>
             </div>
@@ -458,7 +449,7 @@ export function StoragePathPickerDialog({
             )}
 
             {/* 目录列表主体（keepPreviousData 保证点击进出目录 0 闪烁） */}
-            <div className="min-h-[250px] max-h-[310px] overflow-y-auto p-1.5">
+            <ScrollArea maxHeight={310} className="min-h-[250px] p-1.5">
               {listQ.isLoading && !listQ.data ? (
                 <div className="p-2 space-y-1.5">
                   {Array.from({ length: 6 }).map((_, idx) => (
@@ -477,8 +468,8 @@ export function StoragePathPickerDialog({
                   }
                 />
               ) : dirs.length === 0 ? (
-                <div className="h-[235px] flex flex-col items-center justify-center text-center px-4 gap-1.5">
-                  <Folder className="h-7 w-7 text-[var(--fg-muted)] opacity-60" />
+                <div className="h-[235px] flex flex-col items-center justify-center text-center px-4 gap-2">
+                  <SideFolder className="w-[116px] shrink-0" label="空文件夹" />
                   <div className="text-xs font-medium text-[var(--fg-secondary)]">
                     {search.trim() ? '无匹配子文件夹' : '当前目录下无子文件夹'}
                   </div>
@@ -540,7 +531,7 @@ export function StoragePathPickerDialog({
                   })}
                 </div>
               )}
-            </div>
+            </ScrollArea>
 
             {/* 壳底一体化已选路径栏 */}
             <div className="px-3 py-2 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)]/45 flex items-center justify-between gap-2 text-xs">
@@ -559,7 +550,7 @@ export function StoragePathPickerDialog({
                 </span>
               </div>
               {listQ.isFetching && !listQ.isLoading && (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--fg-muted)] shrink-0" />
+                <Spinner size={14} className="text-[var(--fg-muted)] shrink-0" />
               )}
             </div>
           </div>

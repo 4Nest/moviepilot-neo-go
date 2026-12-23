@@ -11,6 +11,8 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   Skeleton,
+  TextReveal,
+  ToggleGroup,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
@@ -275,13 +277,38 @@ export default function MediaBrowsePage() {
               <span>返回推荐</span>
             </Button>
           )}
-          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
-            {headingTitle}
-          </h1>
+          <TextReveal
+            as="h1"
+            by="char"
+            text={headingTitle}
+            className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate"
+          />
           {!listQuery.isLoading && accumulated.length > 0 && (
             <Badge tone="neutral">{accumulated.length} 项</Badge>
           )}
         </div>
+        {isMediaSearchRoute && title && (
+          <ToggleGroup<MediaBrowseType>
+            type="single"
+            size="sm"
+            variant="tray"
+            aria-label="搜索结果类别"
+            value={searchType}
+            onChange={next => {
+              if (!next) return
+              setSearchParams(prev => {
+                const updated = new URLSearchParams(prev)
+                updated.set('type', next)
+                return updated
+              })
+            }}
+            items={[
+              { value: 'media', label: '影视' },
+              { value: 'collection', label: '合集' },
+              { value: 'person', label: '人物' },
+            ]}
+          />
+        )}
       </div>
 
       {/* 主体网格区域 */}

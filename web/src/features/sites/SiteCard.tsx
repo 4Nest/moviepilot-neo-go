@@ -23,6 +23,7 @@ import {
 import {
   Badge,
   Button,
+  ContextMenu,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -152,6 +153,62 @@ export function SiteCard({
   }
   if (site.filter) featureTags.push({ key: 'filter', label: '过滤', icon: <Filter className="h-2.5 w-2.5" aria-hidden="true" /> })
 
+  const contextMenuItems = [
+    {
+      label: '浏览站点资源',
+      icon: <Globe className="h-3.5 w-3.5" />,
+      onSelect: onOpenResource,
+    },
+    {
+      label: '测活连通性',
+      icon: <Activity className="h-3.5 w-3.5" />,
+      disabled: testing,
+      onSelect: onTest,
+    },
+    ...(!isPublic
+      ? [
+          {
+            label: '同步流量数据',
+            icon: <RefreshCw className="h-3.5 w-3.5" />,
+            disabled: syncing,
+            onSelect: onSync,
+          },
+        ]
+      : []),
+    ...(stat?.circuit_open && onResetCircuit
+      ? [
+          {
+            label: '解除熔断',
+            icon: <RotateCcw className="h-3.5 w-3.5" />,
+            disabled: resettingCircuit,
+            onSelect: onResetCircuit,
+          },
+        ]
+      : []),
+    {
+      label: '编辑站点',
+      icon: <Edit3 className="h-3.5 w-3.5" />,
+      divider: true,
+      onSelect: onEdit,
+    },
+    ...(onEnterSortMode
+      ? [
+          {
+            label: '调整优先级',
+            icon: <ArrowUpDown className="h-3.5 w-3.5" />,
+            onSelect: onEnterSortMode,
+          },
+        ]
+      : []),
+    {
+      label: '删除站点',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      divider: true,
+      onSelect: onDelete,
+    },
+  ]
+
   return (
     <div
       draggable={canDrag}
@@ -162,16 +219,17 @@ export function SiteCard({
       onDragEnd={onDragEnd}
       className="mp-hover-area h-full"
     >
-      <article
-        className={cn(
-          'mp-hover-lift group relative h-full min-h-[168px] rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] flex flex-col justify-between overflow-hidden transition-[border-color,box-shadow,transform]',
-          'hover:border-[var(--border-strong)]',
-          canDrag ? 'cursor-grab active:cursor-grabbing' : sortMode ? 'cursor-default' : 'cursor-pointer',
-          site.is_active === false && 'opacity-55',
-          isDragging && 'opacity-40 scale-[0.98]',
-          isDragOver && 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35',
-        )}
-      >
+      <ContextMenu items={contextMenuItems} title={site.name} disabled={sortMode}>
+        <article
+          className={cn(
+            'mp-hover-lift group relative h-full min-h-[168px] rounded-[var(--aui-radius-lg,12px)] bg-[var(--aui-surface,var(--bg-surface))] border border-[var(--aui-border,var(--border-hairline))] [box-shadow:var(--aui-shadow-card,var(--card-shadow))] flex flex-col justify-between overflow-hidden transition-[border-color,box-shadow,transform]',
+            'hover:border-[var(--aui-border-strong,var(--border-strong))]',
+            canDrag ? 'cursor-grab active:cursor-grabbing' : sortMode ? 'cursor-default' : 'cursor-pointer',
+            site.is_active === false && 'opacity-55',
+            isDragging && 'opacity-40 scale-[0.98]',
+            isDragOver && 'border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35',
+          )}
+        >
         {/* 1. 顶部身份区：站点图标 + 站名(Stretched-Link 主按钮)/域名 + 右上状态与延迟胶囊 */}
         <div className="px-4 pt-3.5 pb-3 space-y-3">
           <div className="flex items-start justify-between gap-2 min-w-0">
@@ -498,6 +556,7 @@ export function SiteCard({
           )}
         </div>
       </article>
+      </ContextMenu>
     </div>
   )
 }

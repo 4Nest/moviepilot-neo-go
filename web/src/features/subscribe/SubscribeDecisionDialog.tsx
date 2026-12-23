@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   ChevronDown,
@@ -20,6 +20,7 @@ import {
 import {
   Badge,
   Button,
+  CommentThread,
   Dialog,
   DialogBody,
   DialogContent,
@@ -30,10 +31,14 @@ import {
   InlineNote,
   QueryErrorState,
   Skeleton,
+  ToolCallCard,
+  ToolCallGroup,
   cn,
   formatBytes,
   formatRelativeTime,
 } from '@/design-system'
+
+type DecisionThreadMessage = ComponentProps<typeof CommentThread>['messages'][number]
 import type { SubscribeItem } from '@/lib/api/types'
 import {
   type NormalizedDecisionCandidate,
@@ -338,6 +343,17 @@ export function SubscribeDecisionDialog({
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
   const roundsTrackRef = useRef<HTMLDivElement | null>(null)
+  const bindThreadHostRef = useCallback((host: HTMLDivElement | null) => {
+    if (!host) return
+    if (typeof host.scrollTo !== 'function') {
+      host.scrollTo = () => {}
+    }
+    host.querySelectorAll<HTMLElement>('*').forEach(node => {
+      if (typeof node.scrollTo !== 'function') {
+        node.scrollTo = () => {}
+      }
+    })
+  }, [])
 
   const syncRoundsScrollState = useCallback(() => {
     const el = roundsTrackRef.current
@@ -422,6 +438,27 @@ export function SubscribeDecisionDialog({
     () => buildPlainRoundVerdict(currentRound, history, inFlightLabel),
     [currentRound, history, inFlightLabel],
   )
+
+  const traceThreadMessages = useMemo<DecisionThreadMessage[]>(() => {
+    if (!currentRound) return []
+    const roundTime = currentRound.timestamp ? Date.parse(currentRound.timestamp) || Date.now() : Date.now()
+    const details: string[] = []
+    if (inFlightLabel) details.push(`防重复队列保护：${inFlightLabel} 正在下载中`)
+    if (currentRound.season_pack_used) details.push('已触发全季打包优先策略，自动折叠重复单集')
+    if (history.holdMode) details.push('当前处于完结转洗版待机模式，仅接受显著高分版本')
+    if (stats.rejectedCount > 0) details.push(`四层防误下拦截 ${stats.rejectedCount} 条不合规或黑名单资源`)
+    if (stats.skippedCount > 0) details.push(`洗版与重复检测跳过 ${stats.skippedCount} 条已覆盖或分差不足资源`)
+    return [
+      {
+        id: `round-${currentRound.round_id}`,
+        author: { name: '订阅裁决引擎', assistant: true },
+        createdAt: roundTime,
+        text: verdict.detail || `本轮共评估 ${stats.totalFound} 个候选资源`,
+        status: `${getTriggerLabel(currentRound.trigger)} · 共评估 ${stats.totalFound} 条`,
+        details: details.length > 0 ? details : undefined,
+      },
+    ]
+  }, [currentRound, history.holdMode, inFlightLabel, stats, verdict])
 
   const traceId = currentRound?.trace_id || subscribe?.last_error_trace_id || ''
 
@@ -734,6 +771,49 @@ export function SubscribeDecisionDialog({
                     <Badge tone="info" className="tabular-nums shrink-0">
                       {inFlightLabel}
                     </Badge>
+                  </div>
+                )}
+
+                {/* 四层防误下与洗版淘汰溯源对话记录 + 规则链路追踪 */}
+                {currentRound && traceThreadMessages.length > 0 && (
+                  <div ref={bindThreadHostRef} className="space-y-2">
+                    <CommentThread
+                      title="四层防误下与洗版溯源"
+                      messages={traceThreadMessages}
+                      currentUser={{ name: '管理员' }}
+                      assistant={{ name: '订阅裁决引擎', assistant: true }}
+                    />
+                    {sortedCandidates.length > 0 && (
+                      <ToolCallGroup
+                        label={`L1-L3 规则评估链路（${sortedCandidates.length} 条候选）`}
+                        defaultOpen={false}
+                      >
+                        {sortedCandidates.slice(0, 8).map((cand, idx) => {
+                          const meta = getFriendlyOutcomeMeta(cand.outcome)
+                          const bucket = classifyOutcomeBucket(cand.outcome)
+                          return (
+                            <ToolCallCard
+                              key={`tc-${currentRound.round_id}-${cand.candidate_id}-${idx}`}
+                              name={cand.site_name ? `${cand.site_name} · ${meta.label}` : meta.label}
+                              summary={`${formatEpisodesLabel(cand.episodes) || '单条候选'} · ${cand.l3_score !== undefined ? `${cand.l3_score} 分` : meta.label} · ${cand.seeders} 做种`}
+                              status={bucket === 'rejected' ? 'error' : 'success'}
+                              args={{
+                                episodes: formatEpisodesLabel(cand.episodes) || '—',
+                                tier: cand.tier_name || '—',
+                                score: cand.l3_score ?? 0,
+                                seeders: cand.seeders,
+                              }}
+                              result={
+                                cand.traces.length > 0
+                                  ? cand.traces.map(t => `${t.stage}:${t.rule}${t.delta ? ` (${t.delta > 0 ? `+${t.delta}` : t.delta})` : ''}`).join(' | ')
+                                  : cand.reason || meta.defaultExplanation
+                              }
+                              error={bucket === 'rejected' ? cand.reason || meta.defaultExplanation : undefined}
+                            />
+                          )
+                        })}
+                      </ToolCallGroup>
+                    )}
                   </div>
                 )}
 

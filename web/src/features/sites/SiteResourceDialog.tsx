@@ -13,7 +13,6 @@ import {
   Filter,
   HardDrive,
   KeyRound,
-  Loader2,
   MoreHorizontal,
   RefreshCw,
   Search,
@@ -35,7 +34,9 @@ import {
   QueryErrorState,
   SearchInput,
   Select,
+  ShimmerText,
   Skeleton,
+  Spinner,
   cn,
   formatBytes,
   formatRelativeTime,
@@ -684,12 +685,12 @@ export function SiteResourceDialog({
               <div
                 role="status"
                 aria-live="polite"
-                className="px-4 sm:px-5 py-1.5 border-b border-[var(--mp-hairline)] bg-[var(--accent-soft)]/50 mp-text-ui text-[var(--accent-text)] flex items-center gap-2 shrink-0"
+                className="px-4 sm:px-5 py-1.5 border-b border-[var(--aui-border,var(--mp-hairline))] bg-[var(--accent-soft)]/50 mp-text-ui text-[var(--accent-text)] flex items-center gap-2 shrink-0"
               >
-                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-                <span>
+                <Spinner size={14} className="shrink-0" />
+                <ShimmerText>
                   {appliedKeyword ? `正在检索「${appliedKeyword}」...` : '正在刷新站点资源...'}
-                </span>
+                </ShimmerText>
               </div>
             )}
 
@@ -760,9 +761,9 @@ export function SiteResourceDialog({
                   }
                 />
               ) : (
-                <table className="w-full table-fixed text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[var(--bg-surface)] border-b border-[var(--mp-hairline)]">
-                    <tr className="text-xs font-medium text-[var(--fg-muted)]">
+                <table className="w-full table-fixed text-left border-collapse text-[var(--aui-ink,var(--fg-primary))]">
+                  <thead className="sticky top-0 z-10 bg-[var(--aui-surface,var(--bg-surface))] border-b border-[var(--aui-border,var(--mp-hairline))]">
+                    <tr className="text-xs font-medium text-[var(--aui-muted,var(--fg-muted))]">
                       <th className="w-[38px] sm:w-[44px] pl-3 sm:pl-5 pr-1 py-2.5">
                         <Checkbox
                           checked={allSelected}
@@ -777,7 +778,7 @@ export function SiteResourceDialog({
                       <th className="pl-2 pr-3 sm:pr-5 py-2.5 w-[102px] sm:w-[132px] text-right">操作</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--mp-hairline)]">
+                  <tbody className="divide-y divide-[var(--aui-border,var(--mp-hairline))]">
                     {visibleItems.map(ctx => {
                       const t = ctx.torrent_info
                       const key = getSiteResourceItemKey(ctx)
@@ -803,7 +804,7 @@ export function SiteResourceDialog({
                         <tr
                           key={key}
                           className={cn(
-                            'group transition-colors hover:bg-[var(--tile-hover-bg)]/50',
+                            'group transition-colors hover:bg-[var(--aui-subtle,var(--tile-hover-bg))]',
                             selected && 'bg-[var(--accent-soft)]/28',
                           )}
                         >

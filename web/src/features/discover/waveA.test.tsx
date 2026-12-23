@@ -882,7 +882,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         </QueryClientProvider>,
       )
       const rememberBox = screen.getByRole('checkbox')
-      expect(rememberBox.tagName).toBe('BUTTON')
+      expect(rememberBox.closest('.ui-chkc')).toBeTruthy()
       expect(await screen.findByRole('button', { name: /使用通行密钥登录/ })).toBeInTheDocument()
       expect(screen.queryByText('OR')).not.toBeInTheDocument()
 

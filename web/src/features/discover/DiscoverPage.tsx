@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
@@ -26,15 +26,24 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  FilterMenu,
   HeaderTab,
   InfiniteScrollSentinel,
   NumberInput,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   ProgressiveGrid,
   QueryErrorState,
+  RegionDach,
   Skeleton,
   Slider,
+  ToggleGroup,
   cn,
+  type FilterGroup,
 } from '@/design-system'
+
+type RegionCode = NonNullable<ComponentProps<typeof RegionDach>['region']>
 import { api } from '@/lib/api/client'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
@@ -2171,11 +2180,146 @@ export default function DiscoverPage() {
   const collapsedCount = collapsedPills.length
   const filterPanelId = `discover-filters-${source}`
 
+  // 地区筛选与 RegionDach 地图卡双向联动
+  const activeRegionCode = useMemo<RegionCode | null>(() => {
+    if (source === 'douban') {
+      if (doubanZone === '华语' || doubanZone === '中国大陆' || doubanZone === '中国香港' || doubanZone === '中国台湾') return 'cn'
+      if (doubanZone === '欧美' || doubanZone === '美国') return 'us'
+      if (doubanZone === '日本') return 'jp'
+      if (doubanZone === '德国' || doubanZone === '法国' || doubanZone === '欧洲') return 'dach'
+      if (doubanZone === '印度') return 'in'
+      return 'cn'
+    }
+    if (source === 'anilist') {
+      if (anilistCountry === 'CN') return 'cn'
+      if (anilistCountry === 'JP') return 'jp'
+      return 'jp'
+    }
+    if (source === 'tmdb') {
+      if (language === 'zh') return 'cn'
+      if (language === 'en') return 'us'
+      if (language === 'ja') return 'jp'
+      if (language === 'de' || language === 'fr') return 'dach'
+      if (language === 'hi') return 'in'
+      if (language === 'pt') return 'br'
+      return 'cn'
+    }
+    if (source === 'bilibili' || source === 'tencentvideo' || source === 'mangguo') {
+      const areaVal = source === 'bilibili' ? biliArea : source === 'tencentvideo' ? txArea : mgArea
+      if (areaVal.includes('日本') || areaVal === '2') return 'jp'
+      if (areaVal.includes('欧美') || areaVal.includes('美国') || areaVal === '3') return 'us'
+      return 'cn'
+    }
+    return null
+  }, [source, doubanZone, anilistCountry, language, biliArea, txArea, mgArea])
+
+  const handleRegionMapChange = useCallback(
+    (next: RegionCode) => {
+      if (source === 'douban') {
+        if (next === 'cn') setDoubanZone('华语')
+        else if (next === 'us') setDoubanZone('欧美')
+        else if (next === 'jp') setDoubanZone('日本')
+        else if (next === 'in') setDoubanZone('印度')
+        else if (next === 'dach') setDoubanZone('欧美')
+      } else if (source === 'anilist') {
+        if (next === 'cn') setAnilistCountry('CN')
+        else if (next === 'jp') setAnilistCountry('JP')
+      } else if (source === 'tmdb') {
+        if (next === 'cn') setLanguage('zh')
+        else if (next === 'us') setLanguage('en')
+        else if (next === 'jp') setLanguage('ja')
+        else if (next === 'dach') setLanguage('de')
+        else if (next === 'in') setLanguage('hi')
+        else if (next === 'br') setLanguage('pt')
+      }
+    },
+    [source],
+  )
+
+  const quickFilterMenuGroups = useMemo<FilterGroup[]>(() => {
+    if (source === 'tmdb') {
+      return [
+        {
+          id: 'genre',
+          label: '风格',
+          chipPrefix: '风格',
+          options: genreOptions.filter(o => o.value).slice(0, 10).map(o => ({ id: o.value, label: o.label })),
+        },
+        {
+          id: 'language',
+          label: '语言',
+          chipPrefix: '语言',
+          options: TMDB_LANGUAGE_OPTIONS.filter(o => o.value).slice(0, 8).map(o => ({ id: o.value, label: o.label })),
+        },
+      ]
+    }
+    if (source === 'douban') {
+      return [
+        {
+          id: 'genre',
+          label: '风格',
+          chipPrefix: '风格',
+          options: DOUBAN_GENRE_OPTIONS.filter(o => o.value).slice(0, 10).map(o => ({ id: o.value, label: o.label })),
+        },
+        {
+          id: 'zone',
+          label: '地区',
+          chipPrefix: '地区',
+          options: DOUBAN_ZONE_OPTIONS.filter(o => o.value).slice(0, 8).map(o => ({ id: o.value, label: o.label })),
+        },
+      ]
+    }
+    return []
+  }, [source, genreOptions])
+
+  const quickFilterMenuValue = useMemo<Record<string, string[]>>(() => {
+    const out: Record<string, string[]> = {}
+    if (source === 'tmdb') {
+      out.genre = genre ? [genre] : []
+      out.language = language ? [language] : []
+    } else if (source === 'douban') {
+      out.genre = doubanGenre ? [doubanGenre] : []
+      out.zone = doubanZone ? [doubanZone] : []
+    }
+    return out
+  }, [source, genre, language, doubanGenre, doubanZone])
+
+  const handleQuickFilterMenuChange = useCallback(
+    (next: Record<string, string[]>) => {
+      if (source === 'tmdb') {
+        setGenre(next.genre?.[next.genre.length - 1] ?? '')
+        setLanguage(next.language?.[next.language.length - 1] ?? '')
+      } else if (source === 'douban') {
+        setDoubanGenre(next.genre?.[next.genre.length - 1] ?? '')
+        setDoubanZone(next.zone?.[next.zone.length - 1] ?? '')
+      }
+    },
+    [source],
+  )
+
   /** 折叠区尾部：展开时为完整筛选行；收起时为已激活摘要，两者同步高度过渡 */
   const renderCollapsible = (rows: React.ReactNode) => (
     <>
       <FilterCollapse open={filtersExpanded} id={filterPanelId}>
-        <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-1.5">{rows}</div>
+        <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
+          <div className="space-y-1.5">{rows}</div>
+          {activeRegionCode && (
+            <div className="pt-2 border-t border-[var(--mp-hairline)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs font-medium text-[var(--fg-secondary)]">按地区速览</div>
+                <p className="mp-text-ui text-[var(--fg-muted)]">
+                  点选地图区域可联动切换当前数据源的地区或语言维度
+                </p>
+              </div>
+              <RegionDach
+                region={activeRegionCode}
+                onRegionChange={handleRegionMapChange}
+                showSwitcher
+                className="w-full sm:w-[220px] shrink-0"
+              />
+            </div>
+          )}
+        </div>
       </FilterCollapse>
       <FilterCollapse open={!filtersExpanded && collapsedCount > 0}>
         <ActiveFilterSummary pills={collapsedPills} />
@@ -2217,6 +2361,29 @@ export default function DiscoverPage() {
           </span>
         </button>
       )}
+      {quickFilterMenuGroups.length > 0 && (
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              aria-label="快捷组合筛选"
+              className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer whitespace-nowrap"
+            >
+              <span>速筛</span>
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-[min(320px,calc(100vw-24px))] p-2">
+            <FilterMenu
+              title="组合速筛"
+              groups={quickFilterMenuGroups}
+              value={quickFilterMenuValue}
+              onChange={handleQuickFilterMenuChange}
+              defaultOpen={[quickFilterMenuGroups[0].id]}
+              hints={false}
+            />
+          </PopoverContent>
+        </Popover>
+      )}
       {canCollapse && (
         <button
           type="button"
@@ -2254,34 +2421,20 @@ export default function DiscoverPage() {
         <div key="discover-tmdb" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-                <button
-                  type="button"
-                  aria-pressed={tmdbType === 'movie'}
-                  onClick={() => handleTmdbTypeChange('movie')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
-                    tmdbType === 'movie'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  电影
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={tmdbType === 'tv'}
-                  onClick={() => handleTmdbTypeChange('tv')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
-                    tmdbType === 'tv'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  电视剧
-                </button>
-              </div>
+              <ToggleGroup<'movie' | 'tv'>
+                type="single"
+                size="sm"
+                variant="tray"
+                aria-label="TMDB 媒体类型"
+                value={tmdbType}
+                onChange={next => {
+                  if (next) handleTmdbTypeChange(next)
+                }}
+                items={[
+                  { value: 'movie', label: '电影' },
+                  { value: 'tv', label: '电视剧' },
+                ]}
+              />
 
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -2454,34 +2607,20 @@ export default function DiscoverPage() {
         <div key="discover-douban" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-                <button
-                  type="button"
-                  aria-pressed={doubanType === 'movies'}
-                  onClick={() => setDoubanType('movies')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
-                    doubanType === 'movies'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  电影
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={doubanType === 'tvs'}
-                  onClick={() => setDoubanType('tvs')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
-                    doubanType === 'tvs'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  剧集
-                </button>
-              </div>
+              <ToggleGroup<'movies' | 'tvs'>
+                type="single"
+                size="sm"
+                variant="tray"
+                aria-label="豆瓣媒体类型"
+                value={doubanType}
+                onChange={next => {
+                  if (next) setDoubanType(next)
+                }}
+                items={[
+                  { value: 'movies', label: '电影' },
+                  { value: 'tvs', label: '剧集' },
+                ]}
+              />
 
               <CompactMenuSelect
                 ariaLabel="豆瓣排序方式"
@@ -2539,35 +2678,20 @@ export default function DiscoverPage() {
         <div key="discover-bangumi" className={cn('mp-well px-3 py-2', FILTER_PANEL_CLASS)}>
           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-                <button
-                  type="button"
-                  aria-pressed={bangumiMode === 'index'}
-                  onClick={() => setBangumiMode('index')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs cursor-pointer transition-[background-color,border-color,color]',
-                    bangumiMode === 'index'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  索引筛选
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={bangumiMode === 'calendar'}
-                  onClick={() => setBangumiMode('calendar')}
-                  className={cn(
-                    'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-xs inline-flex items-center gap-1 cursor-pointer transition-[background-color,border-color,color]',
-                    bangumiMode === 'calendar'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  <Calendar className="h-3 w-3" />
-                  <span>每日放送</span>
-                </button>
-              </div>
+              <ToggleGroup<BangumiMode>
+                type="single"
+                size="sm"
+                variant="tray"
+                aria-label="Bangumi 浏览模式"
+                value={bangumiMode}
+                onChange={next => {
+                  if (next) setBangumiMode(next)
+                }}
+                items={[
+                  { value: 'index', label: '索引筛选' },
+                  { value: 'calendar', label: '每日放送', icon: <Calendar className="h-3 w-3" /> },
+                ]}
+              />
 
               {bangumiMode === 'index' && (
                 <CompactMenuSelect

@@ -12,7 +12,6 @@ import {
   FolderOpen,
   GripVertical,
   Layers,
-  Loader2,
   MoreHorizontal,
   MoreVertical,
   Pause,
@@ -27,12 +26,14 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  AuiBadge,
   Drawer,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  Spinner,
   StatusDot,
   cn,
   formatRelativeTime,
@@ -268,7 +269,7 @@ export function SubscribeCard({
         {/* 分组 1：搜索 */}
         <DropdownMenuPrimitive.Label className={menuGroupLabelClass}>搜索</DropdownMenuPrimitive.Label>
         <DropdownMenuItem disabled={isSearching} onSelect={() => onForceSearch(sub)}>
-          {isSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+          {isSearching ? <Spinner size={14} /> : <Search className="h-3.5 w-3.5" />}
           {isSearching ? `${searchBadgeLabel}…` : '仅搜索缺集'}
         </DropdownMenuItem>
         {onForceReSearch && (
@@ -393,7 +394,7 @@ export function SubscribeCard({
             className={cn(mobileSheetBtnClass, isSearching && 'opacity-50 cursor-not-allowed')}
           >
             {isSearching ? (
-              <Loader2 aria-hidden="true" className="h-4 w-4 text-[var(--accent-text)] animate-spin shrink-0" />
+              <Spinner size={16} className="text-[var(--accent-text)] shrink-0" />
             ) : (
               <Search className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
             )}
@@ -783,13 +784,15 @@ export function SubscribeCard({
                 <div className="flex items-center justify-between gap-1 min-w-0">
                   <div className="flex items-center gap-1 min-w-0 overflow-hidden">
                     {isSearching ? (
-                      <span
+                      <AuiBadge
+                        tone="info"
+                        size="sm"
+                        live
                         title={`后台${searchBadgeLabel}`}
-                        className="pointer-events-auto inline-flex items-center gap-1 h-[18px] px-1.5 rounded-[4px] bg-[var(--status-info-soft)] mp-text-ui font-medium text-[var(--status-info)] leading-none tabular-nums min-w-0 max-w-full"
+                        className="pointer-events-auto min-w-0 max-w-full"
                       >
-                        <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin shrink-0" />
                         <span className="truncate">{searchBadgeLabel}</span>
-                      </span>
+                      </AuiBadge>
                     ) : inFlightRange.short ? (
                       <span
                         title={`在途 ${inFlightRange.full}`}
@@ -1041,13 +1044,15 @@ export function SubscribeCard({
                   </span>
                 )}
                 {isSearching && (
-                  <span
+                  <AuiBadge
+                    tone="info"
+                    size="sm"
+                    live
                     title={`后台${searchBadgeLabel}`}
-                    className="pointer-events-auto inline-flex items-center gap-1 h-[18px] px-1.5 rounded-[4px] bg-[var(--sub-card-info-bg)] border border-[var(--sub-card-info-border)] mp-text-ui font-medium text-[var(--sub-card-info-fg)] leading-none min-w-0 max-w-full"
+                    className="pointer-events-auto min-w-0 max-w-full"
                   >
-                    <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin shrink-0" />
                     <span className="truncate">{searchBadgeLabel}</span>
-                  </span>
+                  </AuiBadge>
                 )}
               </div>
 

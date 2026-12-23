@@ -15,7 +15,6 @@ import {
   GripVertical,
   HardDrive,
   HelpCircle,
-  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -36,6 +35,7 @@ import {
   PopoverContent,
   PopoverTrigger,
   Select,
+  Spinner,
   Switch,
   cn,
 } from '@/design-system'
@@ -422,7 +422,7 @@ function CardIconAction({
           : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)]',
       )}
     >
-      {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : children}
+      {loading ? <Spinner size={14} /> : children}
     </button>
   )
 }

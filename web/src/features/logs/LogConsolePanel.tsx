@@ -42,6 +42,7 @@ import {
   Badge,
   Button,
   CodeBlock,
+  CommentThread,
   DangerConfirmDialog,
   DropdownMenu,
   DropdownMenuContent,
@@ -49,7 +50,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  FilterMenu,
   InlineNote,
+  MessageActions,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -57,6 +60,8 @@ import {
   SearchInput,
   Select,
   Skeleton,
+  Spinner,
+  ToggleGroup,
   cn,
   formatBytes,
   formatTimeMs,
@@ -438,6 +443,7 @@ export function LogConsolePanel({
   const [loadingMoreHistory, setLoadingMoreHistory] = useState<boolean>(false)
   const [pendingBuffer, setPendingBuffer] = useState<NeoLogRecord[]>([])
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({})
+  const [diagThreadRows, setDiagThreadRows] = useState<Record<string, boolean>>({})
   const [selectedGroupSeqs, setSelectedGroupSeqs] = useState<Record<string, number>>({})
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({})
   const [debugBusy, setDebugBusy] = useState(false)
@@ -1177,7 +1183,7 @@ export function LogConsolePanel({
                 aria-label="刷新板块统计"
                 className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
               >
-                <RefreshCw className={cn('h-3 w-3', scopesQuery.isFetching && 'animate-spin')} />
+                {scopesQuery.isFetching ? <Spinner size={12} /> : <RefreshCw className="h-3 w-3" />}
               </button>
             </div>
           </div>
@@ -1368,33 +1374,22 @@ export function LogConsolePanel({
             className="flex-1 min-w-[140px]"
           />
 
-          {/* 4. 桌面端视图切换（日志流 / 链路） */}
-          <div className="hidden md:inline-flex mp-tab-groove items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setViewMode('stream')}
-              className={cn(
-                'mp-touch-target h-6 px-2 rounded-[5px] mp-text-ui cursor-pointer border whitespace-nowrap',
-                viewMode === 'stream'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
-                  : 'border-transparent text-[var(--fg-muted)]',
-              )}
-            >
-              日志流
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('trace')}
-              className={cn(
-                'mp-touch-target h-6 px-2 rounded-[5px] mp-text-ui inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
-                viewMode === 'trace'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
-                  : 'border-transparent text-[var(--fg-muted)]',
-              )}
-            >
-              <GitBranch className="h-3 w-3" />
-              链路
-            </button>
+          {/* 4. 桌面端视图切换（ToggleGroup：日志流 / 链路） */}
+          <div className="hidden md:inline-flex items-center shrink-0">
+            <ToggleGroup
+              type="single"
+              size="sm"
+              variant="tray"
+              aria-label="切换日志视图模式"
+              value={viewMode}
+              onChange={val => {
+                if (val === 'stream' || val === 'trace') setViewMode(val)
+              }}
+              items={[
+                { value: 'stream', label: '日志流' },
+                { value: 'trace', label: '链路', icon: <GitBranch className="h-3 w-3" /> },
+              ]}
+            />
           </div>
 
           {/* 5/6/7. 视图选项 Popover（换行/字段/折叠/排序统一收拢）+ 桌面调试采集 + 更多操作 */}
@@ -1500,6 +1495,39 @@ export function LogConsolePanel({
                       {reverseOrder ? '最新在前' : '最早在前'}
                     </span>
                   </Button>
+                </div>
+
+                <div className="pt-2 border-t border-[var(--mp-hairline)]">
+                  <FilterMenu
+                    title="快速组合筛选"
+                    hints={false}
+                    defaultOpen={[]}
+                    className="max-w-none"
+                    groups={[
+                      {
+                        id: 'display',
+                        label: '阅读开关',
+                        options: [
+                          { id: 'pills', label: '显示行内字段' },
+                          { id: 'collapse', label: '折叠重复日志' },
+                          { id: 'wrap', label: '摘要自动换行' },
+                        ],
+                      },
+                    ]}
+                    value={{
+                      display: [
+                        ...(showFieldPills ? ['pills'] : []),
+                        ...(collapseRepeats ? ['collapse'] : []),
+                        ...(wrapLines ? ['wrap'] : []),
+                      ],
+                    }}
+                    onChange={next => {
+                      const sel = next.display || []
+                      setShowFieldPills(sel.includes('pills'))
+                      setCollapseRepeats(sel.includes('collapse'))
+                      setWrapLines(sel.includes('wrap'))
+                    }}
+                  />
                 </div>
 
                 {/* 移动端服务端采集深度开关 */}
@@ -2060,32 +2088,67 @@ export function LogConsolePanel({
                       </div>
 
                       {isExpanded && (
-                        <div className="px-4 pb-3 pt-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] space-y-3">
+                        <div className="px-4 pb-3 pt-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] space-y-3" data-ui-message="">
                           {actionHint && (
-                            <InlineNote tone="warn" data-testid="log-action-hint" className="font-sans">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="text-[12px] text-[var(--fg-primary)]">{actionHint.title}</span>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  {(activeErrCount > 0 || activeWarnCount > 0) && (
+                            <div className="space-y-2">
+                              <InlineNote tone="warn" data-testid="log-action-hint" className="font-sans">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[12px] text-[var(--fg-primary)]">{actionHint.title}</span>
+                                  <div className="flex items-center gap-2 shrink-0">
                                     <Button
                                       size="xs"
-                                      variant="secondary"
+                                      variant="ghost"
                                       className="mp-touch-target"
-                                      loading={ackBusy}
-                                      disabled={ackBusy}
-                                      onClick={() => void handleAckLogs(activeRec.scope || scope)}
+                                      onClick={() =>
+                                        setDiagThreadRows(prev => ({ ...prev, [row.key]: !prev[row.key] }))
+                                      }
                                     >
-                                      标为已读
+                                      {diagThreadRows[row.key] ? '收起排查笔记' : '排查笔记'}
                                     </Button>
-                                  )}
-                                  <RouterActionButton
-                                    to={actionHint.to}
-                                    label={actionHint.actionLabel}
-                                    className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
-                                  />
+                                    {(activeErrCount > 0 || activeWarnCount > 0) && (
+                                      <Button
+                                        size="xs"
+                                        variant="secondary"
+                                        className="mp-touch-target"
+                                        loading={ackBusy}
+                                        disabled={ackBusy}
+                                        onClick={() => void handleAckLogs(activeRec.scope || scope)}
+                                      >
+                                        标为已读
+                                      </Button>
+                                    )}
+                                    <RouterActionButton
+                                      to={actionHint.to}
+                                      label={actionHint.actionLabel}
+                                      className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
+                                    />
+                                  </div>
                                 </div>
-                              </div>
-                            </InlineNote>
+                              </InlineNote>
+                              {diagThreadRows[row.key] && (
+                                <CommentThread
+                                  title="日志排障诊断笔记"
+                                  className="max-w-none font-sans"
+                                  currentUser={{ name: '管理员' }}
+                                  assistant={{ name: '日志诊断助手', assistant: true }}
+                                  onClose={() => setDiagThreadRows(prev => ({ ...prev, [row.key]: false }))}
+                                  messages={[
+                                    {
+                                      id: `diag-${activeRec.seq}`,
+                                      author: { name: '日志诊断助手', assistant: true },
+                                      createdAt: activeRec.ts_ms || Date.now(),
+                                      text: actionHint.title,
+                                      status: `板块 ${resolveScopeLabel(activeRec.scope)} · #${activeRec.seq}`,
+                                      details: [
+                                        `建议操作：${actionHint.actionLabel}`,
+                                        ...(activeRec.trace_id ? [`追踪链路：${activeRec.trace_id}`] : []),
+                                        ...(activeRec.source ? [`触发来源：${activeRec.source}`] : []),
+                                      ],
+                                    },
+                                  ]}
+                                />
+                              )}
+                            </div>
                           )}
 
                           <div className="text-[12px] leading-5 text-[var(--fg-primary)] whitespace-pre-wrap break-words [overflow-wrap:anywhere] mp-privacy">
@@ -2138,6 +2201,13 @@ export function LogConsolePanel({
                                 <Copy className="h-3 w-3" />
                                 复制日志
                               </Button>
+                              <MessageActions
+                                quiet={false}
+                                actions={['copy']}
+                                text={buildCopyableLogText(activeRec, resolveScopeLabel(activeRec.scope))}
+                                onCopy={() => toast.success('已复制日志内容')}
+                                label="快捷复制日志"
+                              />
                             </div>
                           </div>
 

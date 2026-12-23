@@ -12,7 +12,7 @@ import {
   Sun,
   User,
 } from 'lucide-react'
-import { Button, Checkbox, InlineNote, NeoLogoMark, PageTitle, cn, toast } from '@/design-system'
+import { Button, Checkbox, GridBackground, InlineNote, NeoLogoMark, PageTitle, TextReveal, cn, toast } from '@/design-system'
 import { ApiError, api } from '@/lib/api/client'
 import {
   checkWebAuthnSupport,
@@ -413,6 +413,15 @@ export default function LoginPage() {
       data-login-phase={transitionPhase}
       className="relative min-h-dvh flex flex-col items-center bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-x-clip pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+56px)] sm:pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
     >
+      {/* 丝绒暗房底层极细动态网格（随主题自适应，退场时同步柔和淡出） */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 transition-opacity duration-300"
+        style={{ opacity: isExiting ? 0 : 1 }}
+      >
+        <GridBackground size={48} speed={8} direction="diagonal" fade={74} className="h-full w-full" />
+      </div>
+
       {/* 丝绒暗房顶部克制冷鸢尾穹顶柔光（随主题与强调色自动联动，零霓虹外溢） */}
       <div
         aria-hidden="true"
@@ -455,16 +464,21 @@ export default function LoginPage() {
               <span className="sr-only">登录 · </span>
               {mfaStep ? '两步验证' : 'MoviePilot Neo'}
             </PageTitle>
-            <p className="mt-1.5 text-xs leading-[1.5] text-[var(--fg-muted)]">
-              {mfaStep ? (
-                <>
-                  正在验证账号{' '}
-                  <span className="font-mono font-medium text-[var(--fg-secondary)]">{mfaUsername.trim()}</span>
-                </>
-              ) : (
-                '登录私有影音自动化工作台'
-              )}
-            </p>
+            {mfaStep ? (
+              <p className="mt-1.5 text-xs leading-[1.5] text-[var(--fg-muted)]">
+                正在验证账号{' '}
+                <span className="font-mono font-medium text-[var(--fg-secondary)]">{mfaUsername.trim()}</span>
+              </p>
+            ) : (
+              <TextReveal
+                text="登录私有影音自动化工作台"
+                by="char"
+                stagger={24}
+                duration={520}
+                as="p"
+                className="mt-1.5 text-xs leading-[1.5] text-[var(--fg-muted)]"
+              />
+            )}
           </div>
 
           {mfaStep ? (

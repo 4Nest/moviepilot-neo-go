@@ -43,6 +43,14 @@
 | 分区标题（H2） | `14px` / `20px` | `600` / `-0.01em` | `SectionHeader` / `text-sm` | 卡片内部分组头、插件区块头、卡片主标题 |
 | 正文与控件 | `13px` / `20px` | `400`（激活/按钮 `500`） | `text-[13px]` / `.mp-text-body` | 列表主文本、输入值、按钮文案 |
 | 表单标签与说明 | `12px` / `18px` | `Label` `500`，说明 `400` | `Label`、`text-xs` | 字段标签、副标题、空态描述、错误提示 |
+
+---
+
+## 3.1 affectUI（Clean 风格）全站统一组件与动效契约
+
+- **唯一组件底座**：主站与插件统一采用 `web/src/components/ui/` 中原样安装的 **75 项 affectUI Clean 开源物料**（51 个 UI 组件 + 4 项动效 + 18 项动态插画 + 2 项区块），通过 `@/design-system`（`affectui.ts` + 桥接原语 + 8 项无 Pro 同源扩展容器 `DataTable` / `Dropzone` / `Combobox` / `CommandMenu` / `Drawer` / `ToastViewport` / `Slider` / `Collapsible`）统一消费。**严禁直接修改 `src/components/ui/` 上游文件**。
+- **双主题 `--aui-*` 令牌真源**：`web/src/design-system/tokens.css` 在 `:root, html.dark` 与 `html.light` 中完整映射全部 36 项 `--aui-*` 变量（随 `ThemeCustomizer` 强调色与双主题自动切换），并经 `designTokens.ts` 与 `EsmPluginMount.tsx`（`style[data-precedence]` 镜像）透传至全部 Light DOM / Shadow DOM 官方插件。
+- **零野生动效铁律**：严禁手写 `animate-spin` / `animate-pulse` / 裸 `<input type="file|color|time">`；加载态统一使用 `Spinner` / `ThinkingLoader` / `Skeleton` / `ShimmerText`，KPI 数值统一使用 `NumberTicker`，每块局部区域同时最多激活 1 个视觉焦点动效，并完整支持 `prefers-reduced-motion: reduce`。
 | 功能微标与表头 | `11px` / `16px` | `500` | `.mp-text-ui`、`Badge`、`DataTable` 表头 | 胶囊标签、状态微标、表头、时间戳 |
 | 指标数值 | `20px` / `28px` | `600` + `tabular-nums` | `MetricTile` | KPI 概览大数（必须 `tabular-nums`） |
 | 等宽代码/日志 | `12px` / `20px` | `400` + `font-mono` | `CodeBlock`、`font-mono text-xs` | Cron、正则、Webhook URL、路径、ID |

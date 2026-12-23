@@ -4,8 +4,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   FileCode2,
   FolderOpen,
   FolderPlus,
@@ -38,11 +36,15 @@ import {
   EmptyState,
   Input,
   Label,
+  Pagination,
   ProgressBar,
   QueryErrorState,
+  ScrollArea,
   SearchInput,
   SegmentedControl,
   Select,
+  ShimmerSkeleton,
+  ShimmerText,
   Skeleton,
   StatusDot,
   formatBytes,
@@ -708,10 +710,9 @@ export function StrmManagementTab({
           <div className="mp-well px-3.5 py-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 min-w-0">
-                <StatusDot status={gen.running ? 'ok' : gen.errors > 0 ? 'warn' : 'ok'} pulse={gen.running} />
-                <span className="font-medium text-[var(--fg-primary)]">
-                  {gen.running ? '正在扫描生成' : '上次扫描完成'}
-                </span>
+                <Badge tone={gen.running ? 'ok' : gen.errors > 0 ? 'warn' : 'ok'} live={gen.running} dot={!gen.running}>
+                  {gen.running ? <ShimmerText>正在扫描生成</ShimmerText> : '上次扫描完成'}
+                </Badge>
                 {gen.current_dir && (
                   <span
                     className="font-mono mp-text-ui text-[var(--fg-muted)] truncate max-w-[320px] mp-privacy"
@@ -752,7 +753,7 @@ export function StrmManagementTab({
                   aria-valuetext={`已扫描 ${gen.scanned_dirs} 个目录，${gen.scanned_files} 个文件`}
                   className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
                 >
-                  <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
+                  <ShimmerSkeleton width="100%" height="100%" radius={999} />
                 </div>
               ))}
             {gen.last_error && <div className="mp-text-ui text-[var(--status-err)] font-mono mp-privacy">{gen.last_error}</div>}
@@ -810,7 +811,8 @@ export function StrmManagementTab({
           ) : mappings.length === 0 ? (
             <EmptyState title="暂无云盘同步目录" className="py-6" />
           ) : (
-            <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto">
+            <ScrollArea maxHeight={540}>
+              <div className="divide-y divide-[var(--mp-hairline)]">
               {mappings.map(m => (
                 <div
                   key={m.id}
@@ -863,7 +865,8 @@ export function StrmManagementTab({
                   </div>
                 </div>
               ))}
-            </div>
+              </div>
+            </ScrollArea>
           )}
         </div>
 
@@ -942,7 +945,8 @@ export function StrmManagementTab({
             <EmptyState title="暂无 STRM 记录" className="py-10" />
           ) : (
             <>
-              <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto pb-1">
+              <ScrollArea maxHeight={540}>
+                <div className="divide-y divide-[var(--mp-hairline)] pb-1">
                 {strmItems.map(rec => {
                   const miStatus = rec.mediainfo_status || 'pending'
                   const miTone: 'ok' | 'err' | 'warn' =
@@ -1074,36 +1078,25 @@ export function StrmManagementTab({
                     </div>
                   )
                 })}
-              </div>
-              <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 text-xs">
+                </div>
+              </ScrollArea>
+              <div className="relative z-[1] px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条
                   {totalStrm > 0 && !debouncedSearch && statusFilter === 'all' ? (
                     <> / 共 <span className="mp-privacy">{totalStrm}</span> 条</>
                   ) : null}
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    disabled={strmPage === 0 || strmRecordsQ.isFetching}
-                    onClick={() => setStrmPage(p => Math.max(0, p - 1))}
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                    上一页
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className="mp-touch-target"
-                    disabled={!strmHasMore || strmRecordsQ.isFetching}
-                    onClick={() => setStrmPage(p => p + 1)}
-                  >
-                    下一页
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+                <Pagination
+                  page={strmPage + 1}
+                  pageSize={STRM_PAGE_SIZE}
+                  total={!debouncedSearch && statusFilter === 'all' && totalStrm > 0 ? totalStrm : undefined}
+                  pageCount={strmHasMore ? strmPage + 2 : strmPage + 1}
+                  compact={Boolean(debouncedSearch || statusFilter !== 'all' || totalStrm <= 0)}
+                  disabled={strmRecordsQ.isFetching}
+                  onPageChange={next => setStrmPage(Math.max(0, next - 1))}
+                  aria-label="STRM 索引分页"
+                />
               </div>
             </>
           )}

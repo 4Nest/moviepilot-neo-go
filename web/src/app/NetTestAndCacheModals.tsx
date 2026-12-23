@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertCircle,
-  CheckCircle2,
   Database,
   Globe,
-  Loader2,
   MinusCircle,
   Network,
   Play,
@@ -27,6 +24,9 @@ import {
   DialogTitle,
   InlineNote,
   Skeleton,
+  Spinner,
+  ToolCallCard,
+  ToolCallGroup,
   Well,
   cn,
   toast,
@@ -51,6 +51,7 @@ interface NetTestTargetRow {
   category: string
   proxy: boolean
   status: 'idle' | 'testing' | 'ok' | 'fail'
+  startedAt?: number
   latencyMs?: number
   statusCode?: number
   message: string
@@ -105,8 +106,13 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
   const testSingleTarget = useCallback(async (target: NetTestTargetRow, generation: number) => {
     const ac = new AbortController()
     abortSetRef.current.add(ac)
+    const startedAt = Date.now()
     setRows(prev =>
-      prev.map(r => (r.id === target.id ? { ...r, status: 'testing', latencyMs: undefined, message: '测活中...' } : r)),
+      prev.map(r =>
+        r.id === target.id
+          ? { ...r, status: 'testing', startedAt, latencyMs: undefined, message: '测活中...' }
+          : r,
+      ),
     )
     try {
       const res = await api.get<RawNetTestResult>(
@@ -213,6 +219,8 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
   const okCount = rows.filter(r => r.status === 'ok').length
   const failCount = rows.filter(r => r.status === 'fail').length
   const anyTesting = batchRunning || rows.some(r => r.status === 'testing')
+  const executedRows = rows.filter(r => r.status !== 'idle')
+  const pendingRows = rows.filter(r => r.status === 'idle')
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -259,73 +267,109 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
           ) : rows.length === 0 ? (
             <div className="py-10 text-center text-xs text-[var(--fg-muted)]">暂无可测试的网络目标</div>
           ) : (
-            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
-              {rows.map(row => (
-                <div key={row.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span
-                      className={cn(
-                        'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
-                        row.status === 'ok'
-                          ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                          : row.status === 'fail'
-                            ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
-                            : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
-                      )}
-                    >
-                      {row.status === 'testing' ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
-                      ) : row.category === 'mediaserver' ? (
+            <div className="space-y-3">
+              {executedRows.length > 0 && (
+                <ToolCallGroup
+                  defaultOpen
+                  runningLabel={`正在探测连通性（${okCount + failCount}/${rows.length}）…`}
+                  label={`已完成 ${executedRows.length} 项连通性探测 · 正常 ${okCount}${failCount > 0 ? ` · 异常 ${failCount}` : ''}`}
+                >
+                  {executedRows.map(row => {
+                    const icon =
+                      row.category === 'mediaserver' ? (
                         <Server className="h-4 w-4" />
                       ) : row.category === 'downloader' ? (
                         <Network className="h-4 w-4" />
                       ) : (
                         <Globe className="h-4 w-4" />
-                      )}
-                    </span>
+                      )
+                    const categoryLabel = NET_CATEGORY_LABEL[row.category] || row.category
+                    return (
+                      <ToolCallCard
+                        key={row.id}
+                        name={row.name}
+                        summary={
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">
+                              {categoryLabel}
+                              {row.proxy ? ' · 代理' : ''} · {row.message}
+                            </span>
+                            {typeof row.latencyMs === 'number' && (
+                              <span
+                                className={cn(
+                                  'shrink-0 font-mono mp-text-ui font-semibold tabular-nums',
+                                  getLatencyColorClass(row.latencyMs),
+                                )}
+                              >
+                                {row.latencyMs} ms
+                              </span>
+                            )}
+                          </span>
+                        }
+                        icon={icon}
+                        status={row.status === 'testing' ? 'running' : row.status === 'fail' ? 'error' : 'success'}
+                        startedAt={row.startedAt}
+                        duration={row.latencyMs}
+                        args={{
+                          url: row.url,
+                          category: categoryLabel,
+                          proxy: row.proxy,
+                        }}
+                        result={
+                          row.status === 'testing'
+                            ? undefined
+                            : {
+                                ok: row.status === 'ok',
+                                status_code: row.statusCode ?? null,
+                                latency_ms: row.latencyMs ?? null,
+                                message: row.message,
+                              }
+                        }
+                        error={row.status === 'fail' ? row.message : undefined}
+                        onRetry={anyTesting ? undefined : () => void testSingleTarget(row, runGenRef.current)}
+                      />
+                    )
+                  })}
+                </ToolCallGroup>
+              )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{row.name}</span>
-                        <Badge tone="neutral">{NET_CATEGORY_LABEL[row.category] || row.category}</Badge>
-                        {row.proxy && <Badge tone="accent">代理</Badge>}
+              {pendingRows.length > 0 && (
+                <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
+                  {pendingRows.map(row => (
+                    <div key={row.id} className="px-3 py-2 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <span className="h-7 w-7 rounded-[8px] bg-[var(--tile-bg)] text-[var(--fg-muted)] flex items-center justify-center shrink-0">
+                          {row.category === 'mediaserver' ? (
+                            <Server className="h-3.5 w-3.5" />
+                          ) : row.category === 'downloader' ? (
+                            <Network className="h-3.5 w-3.5" />
+                          ) : (
+                            <Globe className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">{row.name}</span>
+                            <Badge tone="neutral">{NET_CATEGORY_LABEL[row.category] || row.category}</Badge>
+                            {row.proxy && <Badge tone="accent">代理</Badge>}
+                          </div>
+                          <div className="text-xs text-[var(--fg-muted)] truncate">等待探测</div>
+                        </div>
                       </div>
-                      <div
-                        className={cn(
-                          'mt-0.5 text-xs truncate',
-                          row.status === 'fail' ? 'text-[var(--status-err)]' : 'text-[var(--fg-muted)]',
-                        )}
-                        title={row.message}
+                      <button
+                        type="button"
+                        disabled={anyTesting}
+                        onClick={() => void testSingleTarget(row, runGenRef.current)}
+                        aria-label={`测试 ${row.name}`}
+                        title={`立即测试 ${row.name}`}
+                        className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center transition-colors disabled:opacity-45 cursor-pointer shrink-0"
                       >
-                        {row.message}
-                      </div>
+                        <Play className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    {typeof row.latencyMs === 'number' && (
-                      <span
-                        className={cn(
-                          'h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] mp-text-ui font-semibold tabular-nums inline-flex items-center',
-                          getLatencyColorClass(row.latencyMs),
-                        )}
-                      >
-                        {row.latencyMs} ms
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      disabled={anyTesting}
-                      onClick={() => void testSingleTarget(row, runGenRef.current)}
-                      aria-label={`测试 ${row.name}`}
-                      title={`重新测试 ${row.name}`}
-                      className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center transition-colors disabled:opacity-45 cursor-pointer"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
           )}
         </DialogBody>
@@ -671,6 +715,69 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
             </div>
           )}
 
+          {/* 缓存引擎诊断追踪（ToolCallGroup + ToolCallCard 实时快照） */}
+          <ToolCallGroup
+            runningLabel="正在拉取缓存引擎诊断快照…"
+            label={
+              statsQ.isError
+                ? '缓存诊断采集异常'
+                : `缓存引擎诊断 · ${stats?.engine || '内存缓存'} · 命中率 ${summary.hitRatePct}`
+            }
+          >
+            <ToolCallCard
+              name="system/cache/stats"
+              summary={
+                statsQ.isFetching
+                  ? '正在读取全部分桶命中率与内存占用'
+                  : statsQ.isError
+                    ? '获取缓存统计失败'
+                    : `${buckets.length || 1} 个缓存桶 · 命中 ${summary.hits} / 未命中 ${summary.misses}`
+              }
+              icon={<Database className="h-4 w-4" />}
+              status={statsQ.isFetching ? 'running' : statsQ.isError ? 'error' : 'success'}
+              args={{ endpoint: 'GET /api/v1/system/cache/stats' }}
+              result={
+                statsQ.isError || !stats
+                  ? undefined
+                  : {
+                      engine: stats.engine || 'memory',
+                      entries: summary.size,
+                      capacity: summary.capacity,
+                      hit_rate: summary.hitRatePct,
+                      hits: summary.hits,
+                      misses: summary.misses,
+                      evictions: summary.evictions,
+                      buckets: buckets.map(b => ({
+                        name: b.name,
+                        backend: b.backend,
+                        size: b.size ?? 0,
+                        hits: b.hits ?? 0,
+                        misses: b.misses ?? 0,
+                      })),
+                    }
+              }
+              error={statsQ.isError ? '无法拉取缓存统计，请重试' : undefined}
+              onRetry={() => void statsQ.refetch()}
+            />
+            {(clearMut.isPending || clearMut.isSuccess || clearMut.isError) && (
+              <ToolCallCard
+                name="system/cache/clear"
+                summary={
+                  clearMut.isPending
+                    ? `正在清理 ${clearMut.variables || 'all'} 分区缓存`
+                    : clearMut.isError
+                      ? '清理缓存执行失败'
+                      : `已清理 ${clearMut.variables || 'all'} 分区缓存`
+                }
+                icon={<Trash2 className="h-4 w-4" />}
+                status={clearMut.isPending ? 'running' : clearMut.isError ? 'error' : 'success'}
+                args={{ prefix: clearMut.variables || 'all' }}
+                result={clearMut.data ?? undefined}
+                error={clearMut.isError ? (clearMut.error instanceof Error ? clearMut.error.message : '清理失败') : undefined}
+              />
+            )}
+          </ToolCallGroup>
+
           {/* 分区清理列表 */}
           <div className="space-y-1.5">
             <div className="px-0.5 text-[12px] font-semibold text-[var(--fg-secondary)]">按分区清理</div>
@@ -760,6 +867,7 @@ interface ModuleCheckRow {
   name: string
   description?: string
   status: 'pending' | 'checking' | 'ok' | 'error'
+  startedAt?: number
   latencyMs?: number
   message: string
 }
@@ -809,8 +917,9 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
       for (let i = 0; i < initial.length; i++) {
         if (gen !== genRef.current) return
         const target = initial[i]
+        const startedAt = Date.now()
         setModules(prev =>
-          prev.map(m => (m.id === target.id ? { ...m, status: 'checking', message: '检测中...' } : m)),
+          prev.map(m => (m.id === target.id ? { ...m, status: 'checking', startedAt, message: '检测中...' } : m)),
         )
         try {
           const testRes = await api.get<{
@@ -866,6 +975,8 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
 
   const okCount = modules.filter(m => m.status === 'ok').length
   const errCount = modules.filter(m => m.status === 'error').length
+  const executedModules = modules.filter(m => m.status !== 'pending')
+  const pendingModules = modules.filter(m => m.status === 'pending')
 
   return (
     <div className="space-y-3">
@@ -880,7 +991,7 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
                   : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
               )}
             >
-              {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+              {checking ? <Spinner size={15} /> : <ShieldCheck className="h-4 w-4" />}
             </span>
             <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
               {checking ? '正在逐项自检核心模块...' : completed ? '模块自检完成' : '准备自检'}
@@ -924,66 +1035,54 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
           ))}
         </div>
       ) : (
-        <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
-          {modules.map(mod => (
-            <div
-              key={mod.id}
-              className={cn(
-                'px-3.5 py-2.5 flex items-center justify-between gap-3',
-                mod.status === 'error' && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
-              )}
+        <div className="space-y-3">
+          {executedModules.length > 0 && (
+            <ToolCallGroup
+              defaultOpen
+              runningLabel={`正在自检核心模块（${okCount + errCount}/${modules.length}）…`}
+              label={`核心模块自检 · 正常 ${okCount}/${modules.length}${errCount > 0 ? ` · 异常 ${errCount}` : ''}`}
             >
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                <span className="shrink-0">
-                  {mod.status === 'checking' ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
-                  ) : mod.status === 'ok' ? (
-                    <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
-                  ) : mod.status === 'error' ? (
-                    <AlertCircle className="h-4 w-4 text-[var(--status-err)]" />
-                  ) : (
-                    <MinusCircle className="h-4 w-4 text-[var(--fg-muted)]" />
-                  )}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{mod.name}</div>
-                  <div
-                    className={cn(
-                      'text-xs truncate',
-                      mod.status === 'error' ? 'text-[var(--status-err)]' : 'text-[var(--fg-muted)]',
-                    )}
-                    title={mod.message}
-                  >
-                    {mod.message}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {typeof mod.latencyMs === 'number' && (
-                  <span className="mp-text-ui tabular-nums text-[var(--fg-muted)]">{mod.latencyMs}ms</span>
-                )}
-                <Badge
-                  tone={
-                    mod.status === 'ok'
-                      ? 'ok'
-                      : mod.status === 'error'
-                        ? 'err'
-                        : mod.status === 'checking'
-                          ? 'accent'
-                          : 'neutral'
+              {executedModules.map(mod => (
+                <ToolCallCard
+                  key={mod.id}
+                  name={mod.name}
+                  summary={mod.message}
+                  icon={<ShieldCheck className="h-4 w-4" />}
+                  status={mod.status === 'checking' ? 'running' : mod.status === 'error' ? 'error' : 'success'}
+                  startedAt={mod.startedAt}
+                  duration={mod.latencyMs}
+                  args={{ module_id: mod.id, description: mod.description || undefined }}
+                  result={
+                    mod.status === 'checking'
+                      ? undefined
+                      : {
+                          ok: mod.status === 'ok',
+                          latency_ms: mod.latencyMs ?? null,
+                          message: mod.message,
+                        }
                   }
-                >
-                  {mod.status === 'ok'
-                    ? '正常'
-                    : mod.status === 'error'
-                      ? '异常'
-                      : mod.status === 'checking'
-                        ? '检测中'
-                        : '待测'}
-                </Badge>
-              </div>
+                  error={mod.status === 'error' ? mod.message : undefined}
+                />
+              ))}
+            </ToolCallGroup>
+          )}
+
+          {pendingModules.length > 0 && (
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] divide-y divide-[var(--mp-hairline)] overflow-hidden">
+              {pendingModules.map(mod => (
+                <div key={mod.id} className="px-3 py-2 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <MinusCircle className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate">{mod.name}</div>
+                      <div className="text-xs text-[var(--fg-muted)] truncate">{mod.message}</div>
+                    </div>
+                  </div>
+                  <Badge tone="neutral">待测</Badge>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>

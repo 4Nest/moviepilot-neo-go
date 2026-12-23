@@ -46,10 +46,12 @@ import {
   EmptyState,
   HeaderTab,
   InlineNote,
+  NumberTicker,
   ProgressiveGrid,
   QueryErrorState,
   SearchInput,
   Skeleton,
+  Spinner,
   cn,
   formatBytes,
   formatRelativeTime,
@@ -214,6 +216,21 @@ function inferMediaTypeLabel(task: ExtendedDownloadingTask): { label: string; is
   return { label: task.category || '媒体', isTv: Boolean(task.season_episode) }
 }
 
+function splitSpeedParts(bps: number): { value: number; unit: string; fractionDigits: number } {
+  if (!Number.isFinite(bps) || bps <= 0) {
+    return { value: 0, unit: 'B/s', fractionDigits: 0 }
+  }
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s']
+  let v = bps
+  let idx = 0
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024
+    idx += 1
+  }
+  const fractionDigits = idx === 0 ? 0 : v >= 100 ? 0 : v >= 10 ? 1 : 2
+  return { value: Number(v.toFixed(fractionDigits)), unit: units[idx], fractionDigits }
+}
+
 interface DownloadingCardProps {
   task: ExtendedDownloadingTask
   pendingAction?: TaskActionType
@@ -310,28 +327,14 @@ function DownloadingCard({
               </div>
             </div>
 
-            <span
-              className={cn(
-                'rounded-full px-2 py-[3px] mp-text-ui font-medium inline-flex items-center gap-1.5 shrink-0 leading-none',
-                paused
-                  ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                  : pct >= 100
-                    ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
-                    : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
-              )}
+            <Badge
+              tone={paused ? 'warn' : pct >= 100 ? 'info' : 'ok'}
+              dot={paused || pct >= 100}
+              live={!paused && pct < 100}
+              className="rounded-full shrink-0"
             >
-              <span
-                className={cn(
-                  'h-[6px] w-[6px] rounded-full shrink-0',
-                  paused
-                    ? 'bg-[var(--status-warn)]'
-                    : pct >= 100
-                      ? 'bg-[var(--status-info)]'
-                      : 'bg-[var(--status-ok)] mp-dot-pulse',
-                )}
-              />
               {paused ? '已暂停' : pct >= 100 ? '待整理' : '下载中'}
-            </span>
+            </Badge>
           </div>
 
           {/* 原始种子名（与标题不同才展示，防止无媒体名时重复两行） */}
@@ -999,7 +1002,7 @@ export default function DownloadsPage() {
                 title="刷新下载列表"
                 aria-label="刷新下载列表"
               >
-                <RefreshCw className={cn('h-3.5 w-3.5', tasksQ.isFetching && 'animate-spin')} />
+                {tasksQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
               </Button>
               <Button
                 size="sm"
@@ -1067,7 +1070,10 @@ export default function DownloadsPage() {
       )}
 
       {/* 活跃任务聚合速率 + 排序选择 + 全部暂停/恢复快捷条 */}
-      {rawTasks.length > 0 && (
+      {rawTasks.length > 0 && (() => {
+        const dlSpeed = splitSpeedParts(counts.totalDlSpeed)
+        const ulSpeed = splitSpeedParts(counts.totalUlSpeed)
+        return (
         <div
           data-testid="downloads-summary-bar"
           className="mp-well px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -1076,15 +1082,33 @@ export default function DownloadsPage() {
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-info)]">
               <ArrowDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总下载速率 </span>
-              <span className="mp-privacy tabular-nums">{formatSpeed(counts.totalDlSpeed)}</span>
+              <span className="mp-privacy tabular-nums inline-flex items-baseline gap-0.5">
+                <NumberTicker
+                  value={dlSpeed.value}
+                  format={{ maximumFractionDigits: dlSpeed.fractionDigits }}
+                  duration={450}
+                />
+                <span>{dlSpeed.unit}</span>
+              </span>
             </span>
             <span className="inline-flex items-center gap-1 font-semibold text-[var(--status-ok)]">
               <ArrowUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="sr-only">总上传速率 </span>
-              <span className="mp-privacy tabular-nums">{formatSpeed(counts.totalUlSpeed)}</span>
+              <span className="mp-privacy tabular-nums inline-flex items-baseline gap-0.5">
+                <NumberTicker
+                  value={ulSpeed.value}
+                  format={{ maximumFractionDigits: ulSpeed.fractionDigits }}
+                  duration={450}
+                />
+                <span>{ulSpeed.unit}</span>
+              </span>
             </span>
-            <span className="text-[var(--fg-muted)]">
-              共 <strong className="font-semibold text-[var(--fg-secondary)]">{rawTasks.length}</strong> 项活跃任务
+            <span className="text-[var(--fg-muted)] inline-flex items-baseline gap-1">
+              <span>共</span>
+              <strong className="font-semibold text-[var(--fg-secondary)]">
+                <NumberTicker value={rawTasks.length} duration={450} />
+              </strong>
+              <span>项活跃任务</span>
             </span>
           </div>
 
@@ -1175,7 +1199,8 @@ export default function DownloadsPage() {
             )}
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* 下载任务自适应卡片网格 */}
       {tasksQ.isLoading && !tasksQ.data ? (
@@ -1491,7 +1516,7 @@ export default function DownloadsPage() {
                 disabled={historyLoading}
                 onClick={() => void loadHistoryPage(1, true)}
               >
-                <RefreshCw className={cn('h-3 w-3', historyLoading && 'animate-spin')} />
+                {historyLoading ? <Spinner size={12} /> : <RefreshCw className="h-3 w-3" />}
                 刷新
               </Button>
             </div>

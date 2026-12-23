@@ -337,7 +337,7 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     expect(cardTitleBtn.className).toContain('mp-touch-target')
     expect(cardTitleBtn.className).toContain('min-h-[28px]')
     const toggleSwitch = screen.getByRole('switch', { name: /新番追更/ })
-    expect(toggleSwitch.className).toContain('mp-touch-target')
+    expect(toggleSwitch.closest('.mp-touch-target')).toBeTruthy()
 
     // 2. 删除工作流弹出 DangerConfirmDialog 并列明停用触发器与不可恢复影响
     const moreBtn = screen.getByRole('button', { name: '更多操作：新番追更' })

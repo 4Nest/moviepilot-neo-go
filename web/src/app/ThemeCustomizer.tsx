@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Check,
+  ChevronDown,
   CircleAlert,
   CircleCheck,
   Monitor,
@@ -11,7 +12,7 @@ import {
   Sun,
   X,
 } from 'lucide-react'
-import { Slider, cn } from '@/design-system'
+import { ColorPicker, ColorPickerPanel, Slider, cn } from '@/design-system'
 import {
   ACCENT_PRESETS,
   DEFAULT_DARK_ACCENT,
@@ -369,6 +370,7 @@ export function ThemeCustomizer() {
 
   const panelRef = useRef<HTMLElement | null>(null)
   const [hexDraft, setHexDraft] = useState(accentColor.toUpperCase())
+  const [pickerExpanded, setPickerExpanded] = useState(false)
   const [rendered, setRendered] = useState(open)
   const [closing, setClosing] = useState(false)
 
@@ -541,25 +543,27 @@ export function ThemeCustomizer() {
               })}
             </div>
 
-            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--field-bg)] p-3">
+            <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--field-bg)] p-3 space-y-3">
               <div className="flex items-center gap-2">
-                <label
-                  className="relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border border-black/15 transition-transform hover:-translate-y-0.5 focus-within:ring-2 focus-within:ring-[var(--accent-primary)] focus-within:ring-offset-2 focus-within:ring-offset-[var(--field-bg)]"
-                  style={{ backgroundColor: normalizedAccent }}
-                  title="打开颜色选择器"
-                >
-                  <Palette
-                    className="pointer-events-none h-4 w-4"
-                    style={{ color: getCheckContrastColor(normalizedAccent) }}
-                  />
-                  <input
-                    type="color"
-                    value={normalizedAccent}
-                    aria-label="打开自定义颜色选择器"
-                    onChange={event => setAccentColor(event.target.value)}
-                    className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                  />
-                </label>
+                <ColorPicker
+                  value={normalizedAccent}
+                  onValueChange={next => setAccentColor(next.toUpperCase())}
+                  presets={ACCENT_PRESETS.map(p => ({ value: p.hex, label: p.name }))}
+                  label="自定义强调色选择器"
+                  showValue={false}
+                  size="md"
+                  align="start"
+                  className="shrink-0"
+                />
+                {/* 兼容辅助色值绑定输入，供键盘/脚本直接设置色值 */}
+                <input
+                  type="text"
+                  value={normalizedAccent}
+                  aria-label="打开自定义颜色选择器"
+                  tabIndex={-1}
+                  onChange={event => setAccentColor(event.target.value)}
+                  className="sr-only"
+                />
                 <div className="relative min-w-0 flex-1">
                   <label htmlFor="custom-accent-hex" className="sr-only">
                     自定义强调色 HEX
@@ -596,15 +600,35 @@ export function ThemeCustomizer() {
                     )}
                   </span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setPickerExpanded(prev => !prev)}
+                  aria-expanded={pickerExpanded}
+                  aria-label={pickerExpanded ? '收起调色盘' : '展开调色盘'}
+                  title={pickerExpanded ? '收起调色盘' : '展开调色盘'}
+                  className="h-10 px-2 shrink-0 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-strong)] inline-flex items-center gap-1 text-xs cursor-pointer transition-colors"
+                >
+                  <Palette className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                  <ChevronDown className={cn('h-3 w-3 transition-transform duration-150', pickerExpanded && 'rotate-180')} />
+                </button>
               </div>
+              {pickerExpanded && (
+                <div className="pt-2 border-t border-[var(--border-subtle)]">
+                  <ColorPickerPanel
+                    value={normalizedAccent}
+                    onValueChange={next => setAccentColor(next.toUpperCase())}
+                    presets={ACCENT_PRESETS.map(p => ({ value: p.hex, label: p.name }))}
+                  />
+                </div>
+              )}
               <p
                 id="custom-accent-feedback"
                 className={cn(
-                  'min-h-[16px] pt-1.5 mp-text-ui leading-[14px]',
+                  'min-h-[16px] mp-text-ui leading-[14px]',
                   isHexDraftValid ? 'text-[var(--fg-muted)]' : 'text-[var(--status-err)]',
                 )}
               >
-                {isHexDraftValid ? '支持粘贴 HEX，修改后即时生效' : '格式无效，请输入 # 加 6 位十六进制字符'}
+                {isHexDraftValid ? '支持色盘微调或粘贴 HEX，修改后即时生效' : '格式无效，请输入 # 加 6 位十六进制字符'}
               </p>
             </div>
           </section>

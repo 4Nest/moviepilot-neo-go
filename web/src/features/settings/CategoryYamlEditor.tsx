@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import yaml from 'js-yaml'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -8,6 +8,10 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Folder,
+  FolderOpen,
+  FolderTree,
+  HelpCircle,
   Pencil,
   Plus,
   Save,
@@ -28,14 +32,19 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Dropzone,
   Input,
   Label,
   Popover,
   PopoverContent,
   PopoverTrigger,
   SegmentedControl,
+  TagInput,
   Textarea,
+  TipsPanel,
+  TreeView,
   toast,
+  type TreeNode,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
@@ -555,7 +564,6 @@ function ConditionChipSelector({
   const { values } = parsed
   const [preferredMode, setPreferredMode] = useState<'include' | 'exclude'>(parsed.mode)
   const mode: 'include' | 'exclude' = values.length > 0 ? parsed.mode : preferredMode
-  const [customVal, setCustomVal] = useState('')
   const selectedUpper = useMemo(() => new Set(values.map(v => v.toUpperCase())), [values])
   const knownUpper = useMemo(() => new Set(options.map(o => o.value.toUpperCase())), [options])
   const customSelected = useMemo(() => values.filter(v => !knownUpper.has(v.toUpperCase())), [values, knownUpper])
@@ -579,14 +587,10 @@ function ConditionChipSelector({
     onChange(formatCategoryConditionExpr(mode, nextVals))
   }
 
-  const addCustomValues = () => {
-    const tokens = customVal
-      .split(/[,，\s]+/)
-      .map(t => t.replace(/^!+/, '').trim())
-      .filter(Boolean)
-    if (tokens.length === 0) return
-    onChange(formatCategoryConditionExpr(mode, [...values, ...tokens]))
-    setCustomVal('')
+  const handleCustomTagsChange = (nextCustomTags: string[]) => {
+    const knownVals = values.filter(v => knownUpper.has(v.toUpperCase()))
+    const cleaned = nextCustomTags.map(t => t.replace(/^!+/, '').trim()).filter(Boolean)
+    onChange(formatCategoryConditionExpr(mode, [...knownVals, ...cleaned]))
   }
 
   return (
@@ -642,23 +646,15 @@ function ConditionChipSelector({
         ))}
       </div>
 
-      <div className="flex items-center gap-2">
-        <Input
+      <div className="max-w-md">
+        <TagInput
           aria-label={`自定义 ${label}`}
-          value={customVal}
-          onChange={e => setCustomVal(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              addCustomValues()
-            }
-          }}
+          value={customSelected}
+          onChange={handleCustomTagsChange}
           placeholder={customPlaceholder}
-          className="h-7 max-w-xs text-xs font-mono"
+          normalize={t => t.replace(/^!+/, '').trim()}
+          splitOnSpace
         />
-        <Button size="xs" variant="ghost" onClick={addCustomValues} disabled={!customVal.trim()}>
-          <Plus className="h-3 w-3" /> 添加自定义
-        </Button>
       </div>
     </div>
   )
@@ -746,7 +742,9 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
   const [presetMenuOpen, setPresetMenuOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [importFileName, setImportFileName] = useState<string | null>(null)
+  const [treePreviewOpen, setTreePreviewOpen] = useState(false)
+  const [tipsOpen, setTipsOpen] = useState(false)
 
   const configQ = useQuery({
     queryKey: ['media', 'category', 'config', 'editor'],
@@ -946,16 +944,53 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
     setRenamingId(null)
     setImportOpen(false)
     setImportText('')
+    setImportFileName(null)
     toast.success(
       `已导入 ${importPreview.draft.movie.length} 条电影与 ${importPreview.draft.tv.length} 条剧集分类，点击保存分类生效`,
     )
   }
 
-  const handleFileSelected = async (file?: File | null) => {
-    if (!file) return
-    const text = await file.text()
-    setImportText(text)
-  }
+  const categoryTreeNodes = useMemo<TreeNode[]>(() => {
+    interface BuildNode {
+      id: string
+      label: string
+      ruleId?: string
+      isFallback?: boolean
+      children: Map<string, BuildNode>
+    }
+    const rootMap = new Map<string, BuildNode>()
+    for (const rule of activeRules) {
+      const segments = rule.name.split('/').filter(Boolean)
+      let currentMap = rootMap
+      let pathPrefix = ''
+      segments.forEach((seg, idx) => {
+        pathPrefix = pathPrefix ? `${pathPrefix}/${seg}` : seg
+        let node = currentMap.get(seg)
+        if (!node) {
+          node = { id: `tree:${pathPrefix}`, label: seg, children: new Map() }
+          currentMap.set(seg, node)
+        }
+        if (idx === segments.length - 1) {
+          node.ruleId = rule.id
+          node.isFallback = isFallbackCategoryRule(rule)
+        }
+        currentMap = node.children
+      })
+    }
+    const toTreeNodes = (map: Map<string, BuildNode>): TreeNode[] =>
+      Array.from(map.values()).map(n => {
+        const kids = toTreeNodes(n.children)
+        return {
+          id: n.ruleId || n.id,
+          label: n.label,
+          icon: <Folder className="h-3.5 w-3.5" />,
+          openIcon: <FolderOpen className="h-3.5 w-3.5" />,
+          meta: n.isFallback ? '兜底' : kids.length > 0 ? `${kids.length} 项` : undefined,
+          children: kids.length > 0 ? kids : undefined,
+        }
+      })
+    return toTreeNodes(rootMap)
+  }, [activeRules])
 
   const saveMut = useMutation({
     mutationFn: async () => {
@@ -1028,6 +1063,20 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
             </PopoverContent>
           </Popover>
 
+          <Button
+            size="xs"
+            variant={treePreviewOpen ? 'tonal' : 'secondary'}
+            onClick={() => setTreePreviewOpen(v => !v)}
+          >
+            <FolderTree className="h-3 w-3" /> 分类树
+          </Button>
+          <Button
+            size="xs"
+            variant={tipsOpen ? 'tonal' : 'secondary'}
+            onClick={() => setTipsOpen(v => !v)}
+          >
+            <HelpCircle className="h-3 w-3" /> 语法提示
+          </Button>
           <Button size="xs" variant="secondary" onClick={() => setImportOpen(true)}>
             <Upload className="h-3 w-3" /> 导入 YAML
           </Button>
@@ -1079,6 +1128,67 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
           {newCatError && <span className="mp-text-ui text-[var(--status-err)]">{newCatError}</span>}
         </div>
       </div>
+
+      {/* 按需展开：嵌套目录树预览与语法提示面板 */}
+      {treePreviewOpen && (
+        <div className="rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-subtle))] bg-[var(--aui-surface,var(--bg-surface))] p-3 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-[var(--fg-primary)]">
+              {section === 'tv' ? '剧集 / 动漫' : '电影'}目录层级预览（点击节点展开条件）
+            </span>
+            <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">{activeRules.length} 条规则</span>
+          </div>
+          <TreeView
+            items={categoryTreeNodes}
+            selected={expandedRuleId}
+            aria-label="二级分类目录树"
+            onSelect={id => {
+              if (activeRules.some(r => r.id === id)) {
+                setExpandedRuleId(id)
+              }
+            }}
+          />
+        </div>
+      )}
+
+      {tipsOpen && (
+        <TipsPanel
+          title="二级分类策略与语法提示"
+          className="max-w-none"
+          onClose={() => setTipsOpen(false)}
+          closeLabel="收起提示"
+          tips={[
+            {
+              id: 'order',
+              title: '从上到下优先匹配',
+              description: '越精细的分类（如日番、动画电影）应排在越前面；无条件规则自动作为兜底分类。',
+              action: '套用标准默认',
+              doneLabel: '已套用',
+              primary: true,
+              onAction: () => {
+                const std = catalog.presets[0]
+                if (std) handleApplyPreset(std)
+              },
+            },
+            {
+              id: 'nested',
+              title: '多级目录路径语法',
+              description: '在分类名称中使用斜杠 /（如 动漫/日韩动漫）即可生成嵌套目录层级，最多 4 级。',
+              action: '打开目录树',
+              doneLabel: '已打开',
+              onAction: () => setTreePreviewOpen(true),
+            },
+            {
+              id: 'import',
+              title: '兼容 V2 category.yaml',
+              description: '支持直接拖拽旧版 category.yaml 文件导入并保留所有自定义 TMDB 一级字段。',
+              action: '导入 YAML',
+              doneLabel: '已打开',
+              onAction: () => setImportOpen(true),
+            },
+          ]}
+        />
+      )}
 
       {/* 规则编排列表 */}
       <div className="space-y-2 max-h-[54vh] overflow-y-auto pr-1">
@@ -1354,35 +1464,37 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="import-category-yaml" className="mb-0 text-xs text-[var(--fg-secondary)]">
-                粘贴 YAML 内容或选择本地文件
-              </Label>
-              <div>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".yaml,.yml,text/yaml,text/plain"
-                  className="hidden"
-                  onChange={e => {
-                    void handleFileSelected(e.target.files?.[0])
-                    e.target.value = ''
-                  }}
-                />
-                <Button size="xs" variant="secondary" onClick={() => fileInputRef.current?.click()}>
-                  <Upload className="h-3 w-3" /> 选择 .yaml 文件
-                </Button>
-              </div>
-            </div>
-            <Textarea
-              id="import-category-yaml"
-              aria-label="导入的 YAML 内容"
-              rows={10}
-              value={importText}
-              onChange={e => setImportText(e.target.value)}
-              placeholder={'movie:\n  电影/华语电影:\n    original_language: zh,cn\ntv:\n  动漫/日番:\n    genre_ids: \'16\'\n    origin_country: JP'}
-              className="font-mono text-xs leading-5"
+            <Dropzone
+              compact
+              accept=".yaml,.yml,text/yaml,text/plain"
+              title="拖拽或点击选择 category.yaml 文件"
+              description="兼容 MoviePilot V2 多级路径与自定义 TMDB 条件"
+              selectedFileName={importFileName}
+              onClear={() => {
+                setImportFileName(null)
+                setImportText('')
+              }}
+              onFilesSelected={files => {
+                const file = files[0]
+                if (!file) return
+                setImportFileName(file.name)
+                void file.text().then(text => setImportText(text))
+              }}
             />
+            <div>
+              <Label htmlFor="import-category-yaml" className="text-xs text-[var(--fg-secondary)]">
+                粘贴 YAML 内容
+              </Label>
+              <Textarea
+                id="import-category-yaml"
+                aria-label="导入的 YAML 内容"
+                rows={10}
+                value={importText}
+                onChange={e => setImportText(e.target.value)}
+                placeholder={'movie:\n  电影/华语电影:\n    original_language: zh,cn\ntv:\n  动漫/日番:\n    genre_ids: \'16\'\n    origin_country: JP'}
+                className="font-mono text-xs leading-5"
+              />
+            </div>
             {importPreview && (
               <div className="text-xs">
                 {importPreview.ok ? (

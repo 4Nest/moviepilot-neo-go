@@ -8,6 +8,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table'
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react'
+import { Loading } from '@/components/ui/skeleton-clean'
 import { cn } from '../cn'
 import { EmptyState, Skeleton } from './Primitives'
 
@@ -47,13 +48,15 @@ export function DataTable<TData>({
     return (
       <div
         className={cn(
-          'rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] p-4 space-y-3',
+          'rounded-xl border border-[var(--aui-border)] bg-[var(--aui-surface)] [box-shadow:var(--aui-shadow-card)] p-4',
           className,
         )}
       >
-        {Array.from({ length: 5 }).map((_, idx) => (
-          <Skeleton key={idx} className="h-9 w-full" />
-        ))}
+        <Loading label="加载表格数据" className="space-y-3">
+          {Array.from({ length: 5 }).map((_, idx) => (
+            <Skeleton key={idx} className="h-9 w-full" />
+          ))}
+        </Loading>
       </div>
     )
   }

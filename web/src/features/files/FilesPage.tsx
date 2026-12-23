@@ -30,7 +30,6 @@ import {
   HardDrive,
   Home,
   Info,
-  Loader2,
   MinusCircle,
   MoreHorizontal,
   MoreVertical,
@@ -48,8 +47,10 @@ import {
 } from 'lucide-react'
 import {
   Badge,
+  Breadcrumb,
   Button,
   Checkbox,
+  ContextMenu,
   Dialog,
   DialogBody,
   DialogContent,
@@ -63,11 +64,22 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  FrostCloud,
   Input,
   Label,
   PageTitle,
   ProgressBar,
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+  ScrollArea,
+  ShimmerSkeleton,
+  ShimmerText,
+  SideFolder,
   Skeleton,
+  Spinner,
+  TreeView,
+  type TreeNode,
   cn,
   formatBytes,
   toast,
@@ -512,12 +524,16 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
       return true
     }
   })
-  const [treeWidth, setTreeWidth] = useState<number>(() => {
+  const [treePanelSize, setTreePanelSize] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(TREE_WIDTH_KEY))
-      return Number.isFinite(saved) && saved >= 200 && saved <= 480 ? saved : 260
+      if (Number.isFinite(saved)) {
+        if (saved >= 15 && saved <= 42) return saved
+        if (saved >= 200 && saved <= 480) return Math.min(42, Math.max(15, Math.round((saved / 1200) * 100)))
+      }
+      return 22
     } catch {
-      return 260
+      return 22
     }
   })
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({ '/': true })
@@ -525,7 +541,6 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
   const inFlightDirRequestsRef = useRef<Map<string, Promise<FileItem[]>>>(new Map())
   const inFlightTreeNodesRef = useRef<Set<string>>(new Set())
   const treeContainerRef = useRef<HTMLDivElement | null>(null)
-  const draggingTreeRef = useRef<{ startX: number; startW: number; pointerId: number } | null>(null)
   const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
 
   // 延迟加载条状态（避免快速切换闪烁）
@@ -906,32 +921,11 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(TREE_WIDTH_KEY, String(treeWidth))
+      localStorage.setItem(TREE_WIDTH_KEY, String(Math.round(treePanelSize)))
     } catch {
       // ignore
     }
-  }, [treeWidth])
-
-  // 清理目录树分隔条拖拽光标与选择态（blur / visibilitychange / 卸载兜底，避免永久锁死 col-resize）
-  const stopTreeDrag = useCallback(() => {
-    if (!draggingTreeRef.current && !document.body.style.cursor && !document.body.style.userSelect) return
-    draggingTreeRef.current = null
-    document.body.style.cursor = ''
-    document.body.style.userSelect = ''
-  }, [])
-
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.hidden) stopTreeDrag()
-    }
-    window.addEventListener('blur', stopTreeDrag)
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    return () => {
-      window.removeEventListener('blur', stopTreeDrag)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-      stopTreeDrag()
-    }
-  }, [stopTreeDrag])
+  }, [treePanelSize])
 
   // 全局 `/` 快捷键聚焦目录过滤输入框
   const filterInputRef = useRef<HTMLInputElement | null>(null)
@@ -1646,6 +1640,32 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
     return entries
   }, [directoriesQ.data, storage, savedDefaultPath])
 
+  const quickDirTreeNodes = useMemo<TreeNode[]>(() => {
+    const filtered = dynamicQuickDirs.filter(d => d.path !== '/')
+    if (filtered.length === 0) return []
+    return [
+      {
+        id: '__quick_root__',
+        label: '常用快捷目录',
+        icon: <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-text)]" />,
+        children: filtered.map(d => ({
+          id: d.path,
+          label: d.label,
+          icon: <Folder className="h-3.5 w-3.5 text-[var(--status-warn)]" />,
+          meta: privacyMode ? undefined : d.path,
+        })),
+      },
+    ]
+  }, [dynamicQuickDirs, privacyMode])
+
+  const visibleItemByPath = useMemo(() => {
+    const map = new Map<string, FileItem>()
+    for (const it of visibleItems) {
+      map.set(it.path, it)
+    }
+    return map
+  }, [visibleItems])
+
   const toggleTreeDirExpanded = (dirPath: string, fileid?: string) => {
     const expanded = Boolean(expandedDirs[dirPath])
     const next = !expanded
@@ -1796,7 +1816,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
         {/* 顶缘悬浮 2px 加载条（防止切路径下推抖动） */}
         {showTopBarLoader && (
           <div className="absolute top-0 left-0 right-0 h-[2px] bg-[var(--accent-soft)] overflow-hidden z-[2]">
-            <div className="h-full w-1/3 bg-[var(--accent-primary)] animate-pulse" />
+            <ShimmerSkeleton width="100%" height={2} radius={0} />
           </div>
         )}
 
@@ -1891,29 +1911,23 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
 
                 <div
                   ref={breadcrumbScrollRef}
-                  className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto mp-no-scrollbar text-xs"
+                  className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto mp-no-scrollbar text-xs"
                 >
-                  {breadcrumbs.map((bc, idx) => {
-                    const isLast = idx === breadcrumbs.length - 1
-                    return (
-                      <React.Fragment key={bc.path}>
-                        <span className="text-[var(--fg-muted)] px-0.5 select-none">/</span>
-                        <button
-                          type="button"
-                          onClick={() => navigateTo(bc.path)}
-                          title={privacyMode ? undefined : bc.path}
-                          className={cn(
-                            'mp-touch-target px-1.5 py-0.5 rounded-md whitespace-nowrap transition-colors cursor-pointer mp-privacy',
-                            isLast
-                              ? 'bg-[var(--bg-surface)] text-[var(--fg-primary)] font-medium'
-                              : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                          )}
-                        >
-                          {bc.label}
-                        </button>
-                      </React.Fragment>
-                    )
-                  })}
+                  {breadcrumbs.length > 0 && (
+                    <>
+                      <span className="text-[var(--fg-muted)] px-0.5 select-none" aria-hidden="true">/</span>
+                      <Breadcrumb
+                        aria-label="当前路径面包屑"
+                        separator="slash"
+                        maxItems={5}
+                        className="text-xs mp-privacy"
+                        items={breadcrumbs.map(bc => ({
+                          label: bc.label,
+                          onClick: () => navigateTo(bc.path),
+                        }))}
+                      />
+                    </>
+                  )}
                 </div>
 
                 {currentPath !== '/' && (
@@ -2084,7 +2098,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                         if (isCloudStorage) void u115UsageQ.refetch()
                       }}
                     >
-                      <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+                      {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                       刷新目录
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setShortcutOpen(true)}>
@@ -2128,14 +2142,25 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
           </div>
         </div>
 
-        {/* 主体左右分栏（桌面端锁定视口双栏独立滚动，移动端走文档流单层滚动杜绝双层嵌套滚动） */}
-        <div className="flex min-w-0 md:min-h-[540px] md:h-[calc(100dvh-180px-var(--safe-top)-var(--safe-bottom))]">
+        {/* 主体左右分栏（桌面端接入 affectUI ResizablePanelGroup 可拖拽分栏，移动端单栏流） */}
+        <ResizablePanelGroup
+          direction="horizontal"
+          onLayout={sizes => {
+            if (treeOpen && sizes.length >= 2 && Number.isFinite(sizes[0])) {
+              setTreePanelSize(sizes[0])
+            }
+          }}
+          className="min-w-0 md:min-h-[540px] md:h-[calc(100dvh-180px-var(--safe-top)-var(--safe-bottom))]"
+        >
           {/* 桌面左侧可折叠可拖拽目录树 */}
           {treeOpen && (
             <>
-              <aside
-                style={{ width: `${treeWidth}px` }}
-                className="hidden md:flex flex-col shrink-0 bg-[var(--surface-recessed)] border-r border-[var(--mp-hairline)] overflow-hidden"
+              <ResizablePanel
+                defaultSize={treePanelSize}
+                minSize={15}
+                maxSize={42}
+                collapsible
+                className="hidden md:flex flex-col shrink-0 bg-[var(--aui-subtle,var(--surface-recessed))] overflow-hidden"
               >
                 <div className="px-3 h-9 border-b border-[var(--mp-hairline)] flex items-center justify-between text-xs font-medium text-[var(--fg-muted)] shrink-0">
                   <span>目录结构</span>
@@ -2149,92 +2174,61 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                     <RefreshCw className="h-3 w-3" />
                   </button>
                 </div>
-                <div
-                  ref={treeContainerRef}
-                  role="tree"
-                  aria-label="目录结构"
-                  onKeyDown={handleTreeKeyDown}
-                  className="flex-1 overflow-y-auto p-1.5 space-y-0.5"
-                >
-                  <div role="treeitem" aria-selected={currentPath === '/'} aria-level={1}>
-                    <button
-                      type="button"
-                      data-tree-focusable="true"
-                      data-tree-path="/"
-                      aria-current={currentPath === '/' ? 'location' : undefined}
-                      onClick={() => navigateTo('/')}
-                      className={cn(
-                        'w-full h-[30px] px-2 rounded-[6px] flex items-center gap-1.5 text-xs text-left cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
-                        currentPath === '/'
-                          ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
-                          : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
-                      )}
-                    >
-                      <Home className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
-                      <span className="truncate">{currentStorageMeta.name} (/)</span>
-                    </button>
+                <ScrollArea className="flex-1 min-h-0">
+                  <div
+                    ref={treeContainerRef}
+                    role="tree"
+                    aria-label="目录结构"
+                    onKeyDown={handleTreeKeyDown}
+                    className="p-1.5 space-y-0.5"
+                  >
+                    <div role="treeitem" aria-selected={currentPath === '/'} aria-level={1}>
+                      <button
+                        type="button"
+                        data-tree-focusable="true"
+                        data-tree-path="/"
+                        aria-current={currentPath === '/' ? 'location' : undefined}
+                        onClick={() => navigateTo('/')}
+                        className={cn(
+                          'w-full h-[30px] px-2 rounded-[6px] flex items-center gap-1.5 text-xs text-left cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
+                          currentPath === '/'
+                            ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
+                            : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <Home className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
+                        <span className="truncate">{currentStorageMeta.name} (/)</span>
+                      </button>
+                    </div>
+                    <div role="group">{renderTreeNodes('/', 1)}</div>
                   </div>
-                  <div role="group">{renderTreeNodes('/', 1)}</div>
-                </div>
-              </aside>
+                  {quickDirTreeNodes.length > 0 && (
+                    <div className="px-1.5 pt-2 pb-2 border-t border-[var(--mp-hairline)]">
+                      <TreeView
+                        aria-label="常用快捷目录导航"
+                        items={quickDirTreeNodes}
+                        defaultExpanded={['__quick_root__']}
+                        selected={currentPath}
+                        onSelect={id => {
+                          if (id !== '__quick_root__') navigateTo(id)
+                        }}
+                        className="text-xs mp-privacy"
+                      />
+                    </div>
+                  )}
+                </ScrollArea>
+              </ResizablePanel>
 
-              {/* 5px 拖拽调宽分隔条（Pointer Events + 键盘左右键调宽，200~480px） */}
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调节目录树宽度"
-                aria-valuemin={200}
-                aria-valuemax={480}
-                aria-valuenow={treeWidth}
-                tabIndex={0}
-                onPointerDown={e => {
-                  e.preventDefault()
-                  draggingTreeRef.current = { startX: e.clientX, startW: treeWidth, pointerId: e.pointerId }
-                  e.currentTarget.setPointerCapture?.(e.pointerId)
-                  document.body.style.cursor = 'col-resize'
-                  document.body.style.userSelect = 'none'
-                }}
-                onPointerMove={e => {
-                  if (!draggingTreeRef.current || draggingTreeRef.current.pointerId !== e.pointerId) return
-                  const delta = e.clientX - draggingTreeRef.current.startX
-                  const next = Math.max(200, Math.min(480, draggingTreeRef.current.startW + delta))
-                  setTreeWidth(next)
-                }}
-                onPointerUp={e => {
-                  if (draggingTreeRef.current?.pointerId === e.pointerId) {
-                    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-                      e.currentTarget.releasePointerCapture?.(e.pointerId)
-                    }
-                    stopTreeDrag()
-                  }
-                }}
-                onPointerCancel={stopTreeDrag}
-                onLostPointerCapture={stopTreeDrag}
-                onKeyDown={e => {
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault()
-                    setTreeWidth(w => Math.max(200, w - 16))
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault()
-                    setTreeWidth(w => Math.min(480, w + 16))
-                  } else if (e.key === 'Home') {
-                    e.preventDefault()
-                    setTreeWidth(200)
-                  } else if (e.key === 'End') {
-                    e.preventDefault()
-                    setTreeWidth(480)
-                  }
-                }}
-                title="拖动或使用左右方向键调节目录树宽度"
-                className="hidden md:flex w-[5px] -ml-[2px] cursor-col-resize touch-none items-center justify-center group z-10 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
-              >
-                <div className="h-full w-[2px] bg-transparent group-hover:bg-[var(--accent-primary)] group-focus-visible:bg-[var(--accent-primary)] transition-colors" />
-              </div>
+              <ResizableHandle withHandle className="hidden md:block" aria-label="调节目录树宽度" />
             </>
           )}
 
           {/* 右侧文件舞台 */}
-          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <ResizablePanel
+            defaultSize={treeOpen ? Math.max(58, 100 - treePanelSize) : 100}
+            minSize={55}
+            className="flex-1 min-w-0 flex flex-col overflow-hidden"
+          >
             {/* 极简状态条（仅展示目录统计与云盘余量，消除冗余二级工具栏按钮堆叠） */}
             {(statsText || (isCloudStorage && u115UsageQ.data?.configured)) && (
               <div className="min-h-[30px] px-4 py-1 border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50 flex flex-wrap items-center justify-between gap-2 mp-text-ui text-[var(--fg-muted)] shrink-0">
@@ -2309,7 +2303,13 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
               ) : filteredItems.length === 0 ? (
                 isCloudStorage && u115UsageQ.data && !u115UsageQ.data.configured ? (
                   <EmptyState
-                    icon={<Cloud className="h-8 w-8" />}
+                    icon={
+                      <FrostCloud
+                        className="w-[96px] rounded-xl overflow-hidden"
+                        color={storage === 'u139' ? 'blue' : 'orange'}
+                        label={storage === 'u139' ? '未配置中国移动云盘' : '未完成 115 网盘授权'}
+                      />
+                    }
                     title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
                     description={
                       storage === 'u139'
@@ -2326,7 +2326,12 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   />
                 ) : (
                   <EmptyState
-                    icon={isCloudStorage ? <Cloud className="h-8 w-8" /> : <Folder className="h-8 w-8" />}
+                    icon={
+                      <SideFolder
+                        className="w-[132px]"
+                        label={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
+                      />
+                    }
                     title={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
                     action={
                       <span
@@ -2339,11 +2344,92 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                   />
                 )
               ) : (
-                <div
-                  role="list"
-                  aria-label="文件列表"
-                  className={cn('transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}
+                <ContextMenu
+                  aria-label="文件快捷菜单"
+                  items={target => {
+                    const rowEl = target.closest<HTMLElement>('[data-file-path]')
+                    const filePath = rowEl?.dataset.filePath
+                    const ctxItem = filePath ? visibleItemByPath.get(filePath) : undefined
+                    if (!ctxItem) return []
+                    const ctxIsLocal =
+                      ctxItem.type === 'file' && (ctxItem.storage || storage || 'local').toLowerCase() === 'local'
+                    const ctxIsImg = isImageFileItem(ctxItem)
+                    return [
+                      ctxItem.type === 'dir'
+                        ? {
+                            label: '打开文件夹',
+                            icon: <FolderOpen className="h-3.5 w-3.5" />,
+                            onSelect: () => navigateTo(ctxItem.path, ctxItem.fileid),
+                          }
+                        : {
+                            label: '文件信息',
+                            icon: <Info className="h-3.5 w-3.5" />,
+                            onSelect: () => setInfoTarget(ctxItem),
+                          },
+                      ...(ctxIsImg && ctxIsLocal
+                        ? [
+                            {
+                              label: '预览图片',
+                              icon: <Eye className="h-3.5 w-3.5" />,
+                              onSelect: () => setImagePreviewTarget(ctxItem),
+                            },
+                          ]
+                        : []),
+                      {
+                        label: '手动整理',
+                        icon: <Wand2 className="h-3.5 w-3.5" />,
+                        divider: true,
+                        onSelect: () => openTransferDialog([ctxItem]),
+                      },
+                      {
+                        label: '识别媒体',
+                        icon: <ScanSearch className="h-3.5 w-3.5" />,
+                        onSelect: () => void handleRecognize(ctxItem),
+                      },
+                      {
+                        label: '原地刮削',
+                        icon: <Sparkles className="h-3.5 w-3.5" />,
+                        onSelect: () => openScrapeDialog([ctxItem]),
+                      },
+                      {
+                        label: '重命名',
+                        icon: <Pencil className="h-3.5 w-3.5" />,
+                        divider: true,
+                        onSelect: () => {
+                          setRenameTarget(ctxItem)
+                          setRenameDraft(ctxItem.name)
+                        },
+                      },
+                      {
+                        label: '移动到…',
+                        icon: <FolderInput className="h-3.5 w-3.5" />,
+                        onSelect: () => openMoveDialog([ctxItem]),
+                      },
+                      ...(ctxIsLocal
+                        ? [
+                            {
+                              label: downloadingPath === ctxItem.path ? '正在下载…' : '下载文件',
+                              icon: <Download className="h-3.5 w-3.5" />,
+                              disabled: downloadingPath === ctxItem.path,
+                              onSelect: () => void handleDownloadFile(ctxItem),
+                            },
+                          ]
+                        : []),
+                      {
+                        label: '删除',
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        divider: true,
+                        onSelect: () => openDeleteDialog([ctxItem]),
+                      },
+                    ]
+                  }}
                 >
+                  <div
+                    role="list"
+                    aria-label="文件列表"
+                    className={cn('transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}
+                  >
                   {visibleItems.map((item, idx) => {
                     const checked = Boolean(selectedPaths[item.path])
                     const vis = getFileVisual(item)
@@ -2373,7 +2459,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                             {
                               key: 'download',
                               label: downloading ? '正在下载…' : '下载文件',
-                              icon: downloading ? <Loader2 className="animate-spin" /> : <Download />,
+                              icon: downloading ? <Spinner size={14} /> : <Download />,
                               disabled: downloading,
                               onSelect: () => void handleDownloadFile(item),
                             },
@@ -2405,6 +2491,7 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                       <div
                         key={item.path}
                         role="listitem"
+                        data-file-path={item.path}
                         onClick={e => {
                           // 仅当点击行内非交互空白区时响应，确保 Checkbox 与文件名按钮各自独立承担无障碍焦点
                           const target = e.target as HTMLElement | null
@@ -2603,7 +2690,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                       </Button>
                     </div>
                   )}
-                </div>
+                  </div>
+                </ContextMenu>
               )}
             </div>
 
@@ -2617,8 +2705,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 {currentPath}
               </span>
             </div>
-          </div>
-        </div>
+          </ResizablePanel>
+        </ResizablePanelGroup>
       </div>
 
       {/* 移动端底部吸底拇指多选动作栏（常规操作与危险删除明确分隔，防误触） */}
@@ -3244,8 +3332,8 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
           <DialogBody className="flex items-center justify-center min-h-[260px] bg-[var(--surface-recessed)]/50">
             {imagePreviewLoading ? (
               <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)]">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在加载图片预览...
+                <Spinner size={16} />
+                <ShimmerText>正在加载图片预览...</ShimmerText>
               </div>
             ) : imagePreviewError ? (
               <EmptyState icon={<FileImage className="h-8 w-8" />} title="无法预览图片" description={imagePreviewError} />

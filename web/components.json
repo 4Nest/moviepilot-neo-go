@@ -1,0 +1,23 @@
+{
+  "$schema": "https://ui.shadcn.com/schema.json",
+  "style": "new-york",
+  "rsc": false,
+  "tsx": true,
+  "tailwind": {
+    "config": "",
+    "css": "src/design-system/tokens.css",
+    "baseColor": "neutral",
+    "cssVariables": true,
+    "prefix": ""
+  },
+  "aliases": {
+    "components": "@/components",
+    "ui": "@/components/ui",
+    "utils": "@/design-system/cn",
+    "lib": "@/lib",
+    "hooks": "@/design-system/hooks"
+  },
+  "registries": {
+    "@affectui": "https://www.affectui.com/r/{name}.json"
+  }
+}

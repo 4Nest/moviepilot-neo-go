@@ -18,10 +18,12 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  EmptyCalendar,
   EmptyState,
   InlineNote,
   PageTitle,
   QueryErrorState,
+  ShimmerSkeleton,
   Skeleton,
   StatusDot,
   Surface,
@@ -245,14 +247,17 @@ function CalendarPoster({
       {(!showImg || !loaded) && (
         <div
           aria-hidden="true"
-          className={cn(
-            'absolute inset-0 flex flex-col items-center justify-center gap-0.5 text-[var(--fg-muted)]/75',
-            showImg && !loaded && 'animate-pulse',
-          )}
+          className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 text-[var(--fg-muted)]/75"
         >
-          <Tv className="h-4 w-4 opacity-60" />
-          {!showImg && initialChar && (
-            <span className="mp-text-ui font-semibold tracking-wider opacity-70">{initialChar}</span>
+          {showImg && !loaded ? (
+            <ShimmerSkeleton className="absolute inset-0 w-full h-full rounded-none" />
+          ) : (
+            <>
+              <Tv className="h-4 w-4 opacity-60" />
+              {initialChar && (
+                <span className="mp-text-ui font-semibold tracking-wider opacity-70">{initialChar}</span>
+              )}
+            </>
           )}
         </div>
       )}
@@ -844,19 +849,22 @@ export function BroadcastCalendarPage() {
           >
             {totalScheduledSlots === 0 && !selectedDayKey ? (
               <Surface>
-                <EmptyState
-                  icon={<CalendarDays className="h-9 w-9" />}
-                  title="未来 7 天暂无更新排期"
-                  description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
-                  action={
-                    <Button asChild variant="secondary" size="sm">
-                      <Link to="/discover">
-                        <Compass className="h-3.5 w-3.5" />
-                        前往探索
-                      </Link>
-                    </Button>
-                  }
-                />
+                <div className="flex flex-col items-center justify-center pt-4">
+                  <EmptyCalendar label="未来 7 天暂无更新排期" className="w-[150px] h-[150px]" />
+                  <EmptyState
+                    icon={<CalendarDays className="h-9 w-9" />}
+                    title="未来 7 天暂无更新排期"
+                    description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
+                    action={
+                      <Button asChild variant="secondary" size="sm">
+                        <Link to="/discover">
+                          <Compass className="h-3.5 w-3.5" />
+                          前往探索
+                        </Link>
+                      </Button>
+                    }
+                  />
+                </div>
               </Surface>
             ) : (
               <div key={`cal-days-${selectedDayKey || 'all'}`} className="space-y-6 mp-anim-tab-in">
@@ -886,7 +894,11 @@ export function BroadcastCalendarPage() {
 
                   {day.items.length === 0 ? (
                     <Surface padding="sm">
-                      <div className="py-6 flex flex-col items-center justify-center gap-2 text-center">
+                      <div className="py-5 flex flex-col items-center justify-center gap-2 text-center">
+                        <EmptyCalendar
+                          label={day.isToday ? '今日暂无更新排期' : '当天暂无更新排期'}
+                          className="w-[120px] h-[120px]"
+                        />
                         <p className="text-xs text-[var(--fg-muted)]">
                           {day.isToday ? '今日暂无更新排期' : '当天暂无更新排期'}
                         </p>

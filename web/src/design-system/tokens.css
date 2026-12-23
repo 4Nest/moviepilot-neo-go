@@ -144,16 +144,54 @@ html.dark {
   --login-dome-glow: linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0.008) 38%, transparent 72%);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
-  /* 4 档全站 Motion Token（与既有 --mp-motion-ease-* 保持向后兼容） */
+  /* 4 档全站 Motion Token（与 affectUI 物理缓动对齐，并保持既有 --mp-motion-ease-* 向后兼容） */
   --mp-dur-instant: 120ms;
   --mp-dur-fast: 160ms;
   --mp-dur-normal: 200ms;
   --mp-dur-overlay: 240ms;
-  --mp-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --mp-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --mp-ease-in: cubic-bezier(0.4, 0, 1, 1);
   --mp-ease-std: cubic-bezier(0.2, 0, 0, 1);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --mp-motion-ease-out: var(--mp-ease-out);
+
+  /* affectUI design tokens（暗色默认：全量 36 项共享设计令牌，实时联动双主题与 ThemeCustomizer 强调色） */
+  --aui-font: var(--font-sans);
+  --aui-font-mono: var(--font-mono);
+  --aui-radius-sm: 6px;
+  --aui-radius: 8px;
+  --aui-radius-lg: 12px;
+  --aui-ink: var(--fg-primary);
+  --aui-muted: var(--fg-secondary);
+  --aui-placeholder: var(--fg-muted);
+  --aui-surface: var(--bg-surface);
+  --aui-subtle: var(--tile-bg);
+  --aui-overlay: var(--bg-elevated);
+  --aui-border: var(--border-hairline);
+  --aui-border-strong: var(--border-strong);
+  --aui-primary: var(--accent-primary);
+  --aui-on-primary: var(--accent-fg);
+  --aui-focus: color-mix(in srgb, var(--accent-primary) 78%, white);
+  --aui-danger: var(--status-err);
+  --aui-danger-soft: var(--status-err-soft);
+  --aui-warning: var(--status-warn);
+  --aui-warning-soft: var(--status-warn-soft);
+  --aui-success: var(--status-ok);
+  --aui-success-soft: var(--status-ok-soft);
+  --aui-info: var(--status-info);
+  --aui-info-soft: var(--status-info-soft);
+  --aui-blue: #60AEFF;
+  --aui-green: #34D399;
+  --aui-amber: #F5B74F;
+  --aui-orange: #FB923C;
+  --aui-red: #F87171;
+  --aui-pink: #FB7185;
+  --aui-purple: #A78BFA;
+  --aui-teal: #2DD4BF;
+  --aui-cyan: #22D3EE;
+  --aui-shadow-card: var(--card-shadow);
+  --aui-shadow-popover: var(--menu-shadow);
+  --aui-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* 订阅剧照宽卡：暗色影院深炭黑体系 */
   --sub-card-bg: #17181c;
@@ -302,7 +340,39 @@ html.light {
   --scrollbar-thumb: rgba(15, 23, 42, 0.16);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --mp-motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --mp-motion-ease-out: var(--mp-ease-out);
+
+  /* affectUI design tokens（亮色素纸模式：完整覆盖全部色彩令牌确保对比度 >= 4.5:1 / focus >= 3:1） */
+  --aui-ink: var(--fg-primary);
+  --aui-muted: var(--fg-secondary);
+  --aui-placeholder: var(--fg-muted);
+  --aui-surface: var(--bg-surface);
+  --aui-subtle: var(--tile-bg);
+  --aui-overlay: var(--bg-elevated);
+  --aui-border: var(--border-hairline);
+  --aui-border-strong: var(--border-strong);
+  --aui-primary: var(--accent-primary);
+  --aui-on-primary: var(--accent-fg);
+  --aui-focus: color-mix(in srgb, var(--accent-primary) 72%, transparent);
+  --aui-danger: var(--status-err);
+  --aui-danger-soft: var(--status-err-soft);
+  --aui-warning: var(--status-warn);
+  --aui-warning-soft: var(--status-warn-soft);
+  --aui-success: var(--status-ok);
+  --aui-success-soft: var(--status-ok-soft);
+  --aui-info: var(--status-info);
+  --aui-info-soft: var(--status-info-soft);
+  --aui-blue: #1D4ED8;
+  --aui-green: #147437;
+  --aui-amber: #A14A08;
+  --aui-orange: #C2410C;
+  --aui-red: #C81E1E;
+  --aui-pink: #BE123C;
+  --aui-purple: #5B47C2;
+  --aui-teal: #0F766E;
+  --aui-cyan: #0E7490;
+  --aui-shadow-card: var(--card-shadow);
+  --aui-shadow-popover: var(--menu-shadow);
 
   /* 订阅剧照宽卡：亮色柔雾磨砂玻璃体系（留出彩图氛围同时高对比清透融入素纸白界面） */
   --sub-card-bg: #ffffff;
@@ -1097,22 +1167,27 @@ html[data-privacy="true"] .mp-privacy:not(input):not(textarea):is(.line-clamp-1,
   }
 }
 
-/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的高斯模糊；
+/* 输入框与文本域保留自身凹槽底色与焦点环，仅对输入密文施加无外框裁切的高斯模糊（同步穿透 affectUI TextField / TextArea / NumberInput）；
    有值单行输入框增加 6px 内缩进，让首字符左侧高斯羽化落于 content-box 内彻底消除左切刀口。 */
 html[data-privacy="true"] input.mp-privacy,
-html[data-privacy="true"] textarea.mp-privacy {
+html[data-privacy="true"] textarea.mp-privacy,
+html[data-privacy="true"] .mp-privacy input,
+html[data-privacy="true"] .mp-privacy textarea {
   color: transparent;
   -webkit-text-fill-color: transparent;
   text-shadow: var(--mp-privacy-shadow);
   user-select: none;
 }
 
-html[data-privacy="true"] input.mp-privacy:not(:placeholder-shown) {
+html[data-privacy="true"] input.mp-privacy:not(:placeholder-shown),
+html[data-privacy="true"] .mp-privacy input:not(:placeholder-shown) {
   text-indent: 6px;
 }
 
 html[data-privacy="true"] input.mp-privacy::placeholder,
-html[data-privacy="true"] textarea.mp-privacy::placeholder {
+html[data-privacy="true"] textarea.mp-privacy::placeholder,
+html[data-privacy="true"] .mp-privacy input::placeholder,
+html[data-privacy="true"] .mp-privacy textarea::placeholder {
   color: var(--fg-muted);
   -webkit-text-fill-color: var(--fg-muted);
   text-shadow: none;
@@ -1135,6 +1210,8 @@ html[data-privacy="true"] .mp-privacy-media {
 @media (hover: hover) {
   html[data-privacy="true"] input.mp-privacy:hover,
   html[data-privacy="true"] textarea.mp-privacy:hover,
+  html[data-privacy="true"] .mp-privacy input:hover,
+  html[data-privacy="true"] .mp-privacy textarea:hover,
   html[data-privacy="true"] .mp-privacy-block:hover {
     color: var(--fg-primary);
     -webkit-text-fill-color: var(--fg-primary);
@@ -1152,6 +1229,8 @@ html[data-privacy="true"] .mp-privacy-media {
 /* 输入框类敏感字段聚焦编辑时自动解除模糊 */
 html[data-privacy="true"] input.mp-privacy:focus,
 html[data-privacy="true"] textarea.mp-privacy:focus,
+html[data-privacy="true"] .mp-privacy input:focus,
+html[data-privacy="true"] .mp-privacy textarea:focus,
 html[data-privacy="true"] .mp-privacy-block:focus-within {
   color: var(--fg-primary);
   -webkit-text-fill-color: var(--fg-primary);

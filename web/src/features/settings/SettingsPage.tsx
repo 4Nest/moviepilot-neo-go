@@ -22,7 +22,6 @@ import {
   GripVertical,
   HardDrive,
   KeyRound,
-  Loader2,
   MessageSquareText,
   MinusCircle,
   Play,
@@ -51,15 +50,22 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  GhostedChat,
   HeaderTab,
   Input,
+  IntegrationBeam,
   Label,
+  ModelOrbit,
+  ModelWheel,
   NumberInput,
   ProgressiveGrid,
   SegmentedControl,
   Select,
+  Skeleton,
+  Spinner,
   StatusDot,
   Switch,
+  TimePicker,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -3320,8 +3326,47 @@ export default function SettingsPage() {
                     </span>
                   </div>
                 )}
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-[var(--aui-border,var(--mp-hairline))] items-center">
+                  <div className="md:col-span-7 rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-subtle,var(--surface-recessed))] p-2 overflow-hidden">
+                    <ModelOrbit labels={false} label="AI 辅助识别模型协同轨道" />
+                  </div>
+                  <div className="md:col-span-5 rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-subtle,var(--surface-recessed))] p-2 overflow-hidden">
+                    <ModelWheel hold={2200} label="外置识别引擎与模型转盘" />
+                  </div>
+                </div>
               </div>
             </SettingSectionCard>
+          </div>
+
+          {/* 服务连接拓扑（下载器 → MoviePilot → 媒体服务器） */}
+          <div className="mp-setting-card p-3 overflow-hidden">
+            {typeof SVGPathElement !== 'undefined' && typeof SVGPathElement.prototype.getTotalLength === 'function' ? (
+              <IntegrationBeam
+                center={{ name: 'MoviePilot', logo: <Server className="h-5 w-5 text-white" /> }}
+                left={
+                  downloaders.length > 0
+                    ? downloaders.slice(0, 3).map(dl => ({
+                        name: dl.name || dl.type || '下载器',
+                        logo: <Download className="h-4 w-4 text-[var(--status-info)]" />,
+                      }))
+                    : [{ name: '下载器（待添加）', logo: <Download className="h-4 w-4 text-[var(--fg-muted)]" /> }]
+                }
+                right={
+                  mediaServers.length > 0
+                    ? mediaServers.slice(0, 3).map(ms => ({
+                        name: ms.name || ms.type || '媒体服务器',
+                        logo: <Tv className="h-4 w-4 text-[var(--status-ok)]" />,
+                      }))
+                    : [{ name: '媒体服务器（待添加）', logo: <Tv className="h-4 w-4 text-[var(--fg-muted)]" /> }]
+                }
+                label="下载器与媒体服务器连接拓扑"
+              />
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-xs text-[var(--fg-secondary)]">
+                <span>服务连接拓扑：{downloaders.length} 个下载器 → MoviePilot → {mediaServers.length} 个媒体服务器</span>
+              </div>
+            )}
           </div>
 
           {/* 行 2：下载器 | 媒体服务器 */}
@@ -3689,7 +3734,7 @@ export default function SettingsPage() {
               </div>
 
               <div className="pt-2 border-t border-[var(--mp-hairline)]">
-                <Suspense fallback={<div className="h-44 rounded-lg bg-[var(--tile-bg)] animate-pulse" />}>
+                <Suspense fallback={<Skeleton className="h-44 rounded-lg" />}>
                   <LazyRenameFormatEditor
                     mediaType={activeRenameTab}
                     onMediaTypeChange={tab => setField('rename_media_tab', tab)}
@@ -4491,17 +4536,28 @@ export default function SettingsPage() {
                   />
                 ))}
                 {notifications.length === 0 && (
-                  <AddInstanceCard
-                    label="添加通知渠道"
-                    hint="Telegram / 企业微信 / Webhook"
-                    onClick={() =>
-                      setNotifModal({
-                        open: true,
-                        index: -1,
-                        item: createDefaultNotification('telegram', notifications.length),
-                      })
-                    }
-                  />
+                  <div className="md:col-span-2 xl:col-span-3 space-y-3">
+                    <div className="rounded-[var(--aui-radius-lg,12px)] border border-[var(--aui-border,var(--border-subtle))] bg-[var(--aui-subtle,var(--surface-recessed))] p-4 flex flex-col sm:flex-row items-center gap-4">
+                      <GhostedChat className="max-w-[200px] shrink-0" label="尚未配置通知渠道示意" />
+                      <div className="flex-1 min-w-0 space-y-2 text-center sm:text-left">
+                        <div className="text-sm font-semibold text-[var(--fg-primary)]">尚未配置通知渠道</div>
+                        <p className="text-xs text-[var(--fg-muted)] leading-5">
+                          绑定 Telegram、企业微信或 Webhook，第一时间接收订阅入库、下载完成与站点健康预警。
+                        </p>
+                      </div>
+                    </div>
+                    <AddInstanceCard
+                      label="添加通知渠道"
+                      hint="Telegram / 企业微信 / Webhook"
+                      onClick={() =>
+                        setNotifModal({
+                          open: true,
+                          index: -1,
+                          item: createDefaultNotification('telegram', notifications.length),
+                        })
+                      }
+                    />
+                  </div>
                 )}
               </div>
             </SettingSectionCard>
@@ -4608,22 +4664,26 @@ export default function SettingsPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <Label htmlFor="setting-notify-start">允许推送开始时间</Label>
-                  <Input
+                  <TimePicker
                     id="setting-notify-start"
-                    type="time"
-                    value={cfg.notify_start_time}
-                    onChange={e => setField('notify_start_time', e.target.value)}
-                    className="tabular-nums"
+                    hourCycle={24}
+                    size="md"
+                    value={cfg.notify_start_time || null}
+                    onChange={val => setField('notify_start_time', val || '')}
+                    placeholder="08:00"
+                    aria-label="允许推送开始时间"
                   />
                 </div>
                 <div>
                   <Label htmlFor="setting-notify-end">允许推送结束时间</Label>
-                  <Input
+                  <TimePicker
                     id="setting-notify-end"
-                    type="time"
-                    value={cfg.notify_end_time}
-                    onChange={e => setField('notify_end_time', e.target.value)}
-                    className="tabular-nums"
+                    hourCycle={24}
+                    size="md"
+                    value={cfg.notify_end_time || null}
+                    onChange={val => setField('notify_end_time', val || '')}
+                    placeholder="23:00"
+                    aria-label="允许推送结束时间"
                   />
                 </div>
               </div>
@@ -4809,7 +4869,7 @@ export default function SettingsPage() {
                       <div className="flex items-center gap-2 min-w-0 flex-1">
                         <span className="shrink-0">
                           {status === 'checking' ? (
-                            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
+                            <Spinner size={16} className="text-[var(--accent-text)]" />
                           ) : status === 'ok' ? (
                             <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
                           ) : status === 'error' ? (

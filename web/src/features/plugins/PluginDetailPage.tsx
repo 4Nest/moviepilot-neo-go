@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  Breadcrumb,
   Button,
   ConfirmDialog,
   DangerConfirmDialog,
@@ -30,12 +31,14 @@ import {
   InlineNote,
   QueryErrorState,
   Skeleton,
+  Spinner,
   StatusDot,
+  ToolCallCard,
+  ToolCallGroup,
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
-  cn,
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -227,6 +230,19 @@ export default function PluginDetailPage() {
 
   return (
     <div className="space-y-4">
+      <Breadcrumb
+        separator="chevron"
+        aria-label="插件页面导航"
+        items={[
+          {
+            label: '插件中心',
+            onClick: () => navigate('/plugins'),
+          },
+          {
+            label: title,
+          },
+        ]}
+      />
       {/* 极简轻盈单行页头：取消外层进程开关套娃与重复提示横幅，由插件内部总开关统一控制 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
@@ -323,7 +339,7 @@ export default function PluginDetailPage() {
                 disabled={reloadMut.isPending}
                 onSelect={() => reloadMut.mutate()}
               >
-                <RotateCw className={cn('h-3.5 w-3.5', reloadMut.isPending && 'animate-spin')} />
+                {reloadMut.isPending ? <Spinner size={14} /> : <RotateCw className="h-3.5 w-3.5" />}
                 热重载插件
               </DropdownMenuItem>
               {plugin && (
@@ -342,7 +358,11 @@ export default function PluginDetailPage() {
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onSelect={refreshPanel}>
-                <RefreshCw className={cn('h-3.5 w-3.5', (metaQ.isFetching || pageSchemaQ.isFetching) && 'animate-spin')} />
+                {metaQ.isFetching || pageSchemaQ.isFetching ? (
+                  <Spinner size={14} />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
                 刷新界面
               </DropdownMenuItem>
               <DropdownMenuSeparator />
@@ -562,6 +582,28 @@ export default function PluginDetailPage() {
           </div>
         )}
       </div>
+
+      {plugin && plugin.permissions.length > 0 && (
+        <ToolCallGroup
+          label={`权限与运行时能力（已授 ${plugin.granted_permissions.length}/${plugin.permissions.length}）`}
+          defaultOpen={false}
+          className="max-w-none"
+        >
+          {plugin.permissions.map(perm => {
+            const granted = plugin.granted_permissions.includes(perm)
+            return (
+              <ToolCallCard
+                key={perm}
+                name={perm}
+                summary={granted ? '已授权调用' : '待审批或已撤销'}
+                status={granted ? 'success' : 'error'}
+                error={granted ? undefined : '未获授权的能力调用将被宿主拦截（403）'}
+                className="max-w-none"
+              />
+            )
+          })}
+        </ToolCallGroup>
+      )}
 
       <PluginPermissionDialog
         open={grantDialogOpen}

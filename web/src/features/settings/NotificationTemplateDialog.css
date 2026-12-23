@@ -14,7 +14,8 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 12px;
-  border-block-end: 1px solid var(--border-subtle);
+  background: var(--aui-surface, var(--bg-surface));
+  border-block-end: 1px solid var(--aui-border, var(--border-subtle));
   padding-block: 12px;
   padding-inline: 22px 48px;
 }
@@ -42,8 +43,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  background: var(--surface-recessed);
-  border-block-end: 1px solid var(--border-subtle);
+  background: var(--aui-subtle, var(--surface-recessed));
+  border-block-end: 1px solid var(--aui-border, var(--border-subtle));
   gap: 8px 12px;
   padding-block: 8px;
   padding-inline: 20px;
@@ -88,8 +89,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  background: var(--bg-surface);
-  border-block-end: 1px solid var(--border-subtle);
+  background: var(--aui-surface, var(--bg-surface));
+  border-block-end: 1px solid var(--aui-border, var(--border-subtle));
   gap: 6px 12px;
   padding-block: 6px;
   padding-inline: 20px;
@@ -254,13 +255,13 @@
   display: flex;
   overflow: hidden;
   flex-direction: column;
-  background: var(--bg-surface);
+  background: var(--aui-surface, var(--bg-surface));
   min-block-size: 0;
   min-inline-size: 0;
 }
 
 .template-editor-body--split .template-source-pane {
-  border-inline-end: 1px solid var(--border-subtle);
+  border-inline-end: 1px solid var(--aui-border, var(--border-subtle));
 }
 
 /* 带同步滚动行号槽的等宽源码编辑器 */
@@ -270,7 +271,7 @@
   min-block-size: 0;
   min-inline-size: 0;
   overflow: hidden;
-  background: var(--bg-surface);
+  background: var(--aui-surface, var(--bg-surface));
 }
 
 .template-code-gutter {
@@ -278,8 +279,8 @@
   inline-size: 48px;
   overflow: hidden;
   user-select: none;
-  background: var(--surface-recessed);
-  border-inline-end: 1px solid var(--mp-hairline);
+  background: var(--aui-subtle, var(--surface-recessed));
+  border-inline-end: 1px solid var(--aui-border, var(--mp-hairline));
   padding-block: 12px;
 }
 
@@ -402,7 +403,7 @@
   display: flex;
   overflow: hidden;
   flex-direction: column;
-  background: var(--surface-recessed);
+  background: var(--aui-subtle, var(--surface-recessed));
   min-block-size: 0;
   min-inline-size: 0;
 }
@@ -412,8 +413,8 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
-  background: color-mix(in srgb, var(--fg-primary) 2%, transparent);
-  border-block-end: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--aui-ink, var(--fg-primary)) 2%, transparent);
+  border-block-end: 1px solid var(--aui-border, var(--border-subtle));
   gap: 8px;
   padding-block: 6px;
   padding-inline: 14px;
@@ -460,10 +461,10 @@
 
 .tg-preview-bubble {
   overflow: hidden;
-  border: 1px solid var(--border-hairline);
-  border-radius: 14px;
-  background: var(--bg-surface);
-  box-shadow: var(--card-shadow);
+  border: 1px solid var(--aui-border, var(--border-hairline));
+  border-radius: var(--aui-radius-lg, 14px);
+  background: var(--aui-surface, var(--bg-surface));
+  box-shadow: var(--aui-shadow-card, var(--card-shadow));
   inline-size: 100%;
   max-inline-size: 500px;
 }
@@ -644,7 +645,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  border-block-start: 1px solid var(--border-subtle);
+  background: var(--aui-surface, var(--bg-surface));
+  border-block-start: 1px solid var(--aui-border, var(--border-subtle));
   gap: 8px;
   padding-block: 10px;
   padding-inline: 20px;

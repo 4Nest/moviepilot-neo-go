@@ -21,7 +21,6 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import {
-  Activity,
   AlertCircle,
   AlertTriangle,
   ArrowRight,
@@ -61,6 +60,7 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  AgentTeam,
   Badge,
   Button,
   DangerConfirmDialog,
@@ -71,12 +71,14 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Dropzone,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  GridBackground,
   HeaderTab,
   InlineNote,
   Input,
@@ -87,9 +89,14 @@ import {
   SearchInput,
   SegmentedControl,
   Select,
+  ShimmerText,
   Skeleton,
+  Spinner,
   Switch,
   Textarea,
+  TimePicker,
+  ToolCallCard,
+  ToolCallGroup,
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -1002,6 +1009,13 @@ function WorkflowCanvasWorkspace({
           onDragOver={handleDragOver}
           onDrop={handleDrop}
         >
+          <GridBackground
+            size={36}
+            speed={0}
+            reveal={false}
+            fade={82}
+            className="!absolute inset-0 pointer-events-none opacity-65"
+          />
           <ReactFlow
             nodes={nodes}
             edges={renderedEdges}
@@ -1799,10 +1813,10 @@ export default function WorkflowsPage() {
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false)
   const [transferDialogMode, setTransferDialogMode] = useState<'import' | 'export' | null>(null)
   const [importJsonText, setImportJsonText] = useState('')
+  const [importFileName, setImportFileName] = useState<string | null>(null)
   const [exportJsonText, setExportJsonText] = useState('')
   const [importingJson, setImportingJson] = useState(false)
   const [busyWorkflowId, setBusyWorkflowId] = useState<string | null>(null)
-  const importFileRef = useRef<HTMLInputElement | null>(null)
 
   const openMetaDialog = useCallback((wf: Partial<WorkflowItem>) => {
     setCustomEventMode(Boolean(wf.event_type && !WORKFLOW_TRIGGER_EVENT_MAP.has(wf.event_type)))
@@ -2534,13 +2548,14 @@ export default function WorkflowsPage() {
                   从模板创建
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => void listQ.refetch()}>
-                  <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+                  {listQ.isFetching ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                   刷新工作流
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onSelect={() => {
                     setImportJsonText('')
+                    setImportFileName(null)
                     setTransferDialogMode('import')
                   }}
                 >
@@ -2591,8 +2606,34 @@ export default function WorkflowsPage() {
         />
       ) : filteredWorkflows.length === 0 ? (
         <div className="mp-card">
+          {workflows.length === 0 && (
+            <div className="pt-6 px-6 flex justify-center">
+              <AgentTeam
+                className="max-w-[320px]"
+                prompt="自动拉取新番 RSS，过滤洗版并推送下载"
+                label="工作流自动化编排团队示意"
+                members={[
+                  {
+                    role: 'RSS 采集',
+                    avatar:
+                      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%236C5AE0"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">R</text></svg>',
+                  },
+                  {
+                    role: '规则过滤',
+                    avatar:
+                      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%23147437"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">F</text></svg>',
+                  },
+                  {
+                    role: '下载通知',
+                    avatar:
+                      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%232563EB"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">D</text></svg>',
+                  },
+                ]}
+              />
+            </div>
+          )}
           <EmptyState
-            icon={<WorkflowIcon className="h-8 w-8" />}
+            icon={workflows.length === 0 ? undefined : <WorkflowIcon className="h-8 w-8" />}
             title={workflows.length === 0 ? '暂无工作流' : '无匹配工作流'}
             description={
               workflows.length === 0
@@ -2746,7 +2787,7 @@ export default function WorkflowsPage() {
                             step.status === 'done'
                               ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                               : step.status === 'running'
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-primary)]/40 animate-pulse'
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-primary)]/40'
                                 : step.status === 'failed'
                                   ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
                                   : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]'
@@ -2760,7 +2801,11 @@ export default function WorkflowsPage() {
                                 )}
                                 title={step.name}
                               >
-                                <WorkflowActionIcon actionType={step.actionType} className="h-3 w-3 shrink-0" />
+                                {step.status === 'running' ? (
+                                  <Spinner size={12} className="shrink-0" />
+                                ) : (
+                                  <WorkflowActionIcon actionType={step.actionType} className="h-3 w-3 shrink-0" />
+                                )}
                                 <span className="truncate">{step.name}</span>
                               </span>
                               {(idx < visibleSteps.length - 1 || overflowSteps > 0) &&
@@ -2784,9 +2829,11 @@ export default function WorkflowsPage() {
                   {/* 运行统计独立行：避免窄卡下执行次数与右侧开关/操作按钮重叠 */}
                   <div className="px-4 pt-2 pb-2 text-xs min-w-0 overflow-hidden">
                     {isRunning ? (
-                      <span className="flex items-center gap-1 text-[var(--accent-text)] font-medium min-w-0">
-                        <Activity className="h-3 w-3 animate-pulse shrink-0" />
-                        <span className="truncate">{wf.current_action || '正在执行节点...'}</span>
+                      <span className="flex items-center gap-1.5 text-[var(--accent-text)] font-medium min-w-0">
+                        <Badge tone="accent" live className="shrink-0 px-1.5 py-0">
+                          执行中
+                        </Badge>
+                        <ShimmerText className="truncate">{wf.current_action || '正在执行节点...'}</ShimmerText>
                       </span>
                     ) : st.code === 'F' && wf.result ? (
                       <span title={wf.result} className="text-[var(--status-err)] truncate block mp-privacy">
@@ -3158,7 +3205,7 @@ export default function WorkflowsPage() {
                   )}
 
                   {simResult && (
-                    <div className="mp-well p-4 space-y-2">
+                    <div className="mp-well p-4 space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-[var(--fg-primary)]">
                           最近 Dry-Run 推演轨迹（{formatSimScenarioLabel(simResult.scenario)}）
@@ -3167,35 +3214,60 @@ export default function WorkflowsPage() {
                           {simResult.success ? '推演通过' : '推演异常'}
                         </Badge>
                       </div>
-                      <div className="divide-y divide-[var(--mp-hairline)]">
+                      <ToolCallGroup
+                        defaultOpen
+                        label={`共 ${simResult.execution_order.length} 个执行步骤`}
+                        className="max-w-none"
+                      >
                         {simResult.execution_order.map((nodeId, idx) => {
                           const nodeRes = simResult.nodes[nodeId]
                           if (!nodeRes) return null
                           const existsInCanvas = nodes.some(n => n.id === nodeId)
+                          const cardStatus =
+                            nodeRes.state === 'failed'
+                              ? 'error'
+                              : 'success'
                           return (
-                            <div key={nodeId} className="py-2 flex items-center justify-between gap-2 text-xs">
-                              <div className="flex items-center gap-2 min-w-0 flex-1">
-                                <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">#{idx + 1}</span>
-                                {existsInCanvas ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => focusNodeInCanvas(nodeId)}
-                                    className="font-medium text-[var(--fg-primary)] hover:text-[var(--accent-text)] hover:underline truncate cursor-pointer"
-                                  >
-                                    {nodeRes.name}
-                                  </button>
-                                ) : (
-                                  <span className="font-medium text-[var(--fg-primary)] truncate">{nodeRes.name}</span>
-                                )}
-                                <span className="text-[var(--fg-muted)] truncate">{nodeRes.message}</span>
-                              </div>
-                              <Badge tone={getWorkflowSimNodeStateTone(nodeRes.state)}>
-                                {formatWorkflowSimNodeStateLabel(nodeRes.state)}
-                              </Badge>
-                            </div>
+                            <ToolCallCard
+                              key={nodeId}
+                              name={`#${idx + 1} ${nodeRes.name}`}
+                              icon={<WorkflowActionIcon actionType={nodeRes.type} className="h-3.5 w-3.5" />}
+                              status={cardStatus}
+                              error={nodeRes.state === 'failed' ? nodeRes.message : undefined}
+                              result={nodeRes.outputs_summary}
+                              className="max-w-none"
+                              summary={
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <Badge tone={getWorkflowSimNodeStateTone(nodeRes.state)}>
+                                    {formatWorkflowSimNodeStateLabel(nodeRes.state)}
+                                  </Badge>
+                                  <span className="truncate">{nodeRes.message}</span>
+                                  {existsInCanvas && (
+                                    <span
+                                      role="button"
+                                      tabIndex={0}
+                                      onClick={e => {
+                                        e.stopPropagation()
+                                        focusNodeInCanvas(nodeId)
+                                      }}
+                                      onKeyDown={e => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault()
+                                          e.stopPropagation()
+                                          focusNodeInCanvas(nodeId)
+                                        }
+                                      }}
+                                      className="text-[var(--accent-text)] hover:underline shrink-0 cursor-pointer"
+                                    >
+                                      定位节点
+                                    </span>
+                                  )}
+                                </span>
+                              }
+                            />
                           )
                         })}
-                      </div>
+                      </ToolCallGroup>
                     </div>
                   )}
                 </DialogBody>
@@ -3244,37 +3316,59 @@ export default function WorkflowsPage() {
                   ]}
                 />
               </div>
-              {metaDialogWf.trigger_type === 'timer' && (
-                <div className="space-y-1.5">
-                  <Label htmlFor="workflow-cron-input">Cron 表达式</Label>
-                  <Input
-                    id="workflow-cron-input"
-                    value={metaDialogWf.timer || ''}
-                    onChange={e => setMetaDialogWf({ ...metaDialogWf, timer: e.target.value })}
-                    placeholder="0 * * * *"
-                    aria-invalid={cronPreview ? !cronPreview.valid : undefined}
-                    className={cn(
-                      'font-mono text-xs',
-                      cronPreview && !cronPreview.valid && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
-                    )}
-                  />
-                  {cronPreview &&
-                    (cronPreview.valid ? (
-                      <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 text-xs space-y-0.5">
-                        <div className="text-[var(--fg-primary)] font-medium">{cronPreview.description}</div>
-                        {cronPreview.nextRunText && (
-                          <div className="text-[var(--fg-muted)] mp-text-ui tabular-nums">
-                            下次触发：{cronPreview.nextRunText}
-                          </div>
+              {metaDialogWf.trigger_type === 'timer' && (() => {
+                const dailyMatch = (metaDialogWf.timer || '').trim().match(/^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/)
+                const dailyTimeValue = dailyMatch
+                  ? `${dailyMatch[2].padStart(2, '0')}:${dailyMatch[1].padStart(2, '0')}`
+                  : null
+                return (
+                  <div className="space-y-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="workflow-cron-input">Cron 表达式</Label>
+                      <Input
+                        id="workflow-cron-input"
+                        value={metaDialogWf.timer || ''}
+                        onChange={e => setMetaDialogWf({ ...metaDialogWf, timer: e.target.value })}
+                        placeholder="0 * * * *"
+                        aria-invalid={cronPreview ? !cronPreview.valid : undefined}
+                        className={cn(
+                          'font-mono text-xs',
+                          cronPreview && !cronPreview.valid && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
                         )}
-                      </div>
-                    ) : (
-                      <p role="alert" className="text-xs text-[var(--status-err)]">
-                        {cronPreview.error}
-                      </p>
-                    ))}
-                </div>
-              )}
+                      />
+                    </div>
+                    <TimePicker
+                      size="sm"
+                      hourCycle={24}
+                      label="每日快捷触发时刻（可选）"
+                      placeholder="选择时刻自动生成每日 Cron"
+                      value={dailyTimeValue}
+                      onChange={val => {
+                        if (!val) return
+                        const [hh, mm] = val.split(':').map(Number)
+                        if (Number.isFinite(hh) && Number.isFinite(mm)) {
+                          setMetaDialogWf({ ...metaDialogWf, timer: `${mm} ${hh} * * *` })
+                        }
+                      }}
+                    />
+                    {cronPreview &&
+                      (cronPreview.valid ? (
+                        <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 text-xs space-y-0.5">
+                          <div className="text-[var(--fg-primary)] font-medium">{cronPreview.description}</div>
+                          {cronPreview.nextRunText && (
+                            <div className="text-[var(--fg-muted)] mp-text-ui tabular-nums">
+                              下次触发：{cronPreview.nextRunText}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <p role="alert" className="text-xs text-[var(--status-err)]">
+                          {cronPreview.error}
+                        </p>
+                      ))}
+                  </div>
+                )
+              })()}
               {metaDialogWf.trigger_type === 'event' && (() => {
                 const currentEv = metaDialogWf.event_type || ''
                 const isKnown = currentEv !== '' && WORKFLOW_TRIGGER_EVENT_MAP.has(currentEv)
@@ -3384,43 +3478,40 @@ export default function WorkflowsPage() {
           <DialogBody className="space-y-3">
             {transferDialogMode === 'import' ? (
               <>
-                <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor={`${formId}-import-json`} className="mb-0">
-                    工作流定义 JSON
-                  </Label>
-                  <div>
-                    <input
-                      ref={importFileRef}
-                      type="file"
-                      accept="application/json,.json"
-                      className="hidden"
-                      onChange={e => {
-                        const file = e.target.files?.[0]
-                        e.target.value = ''
-                        if (!file) return
-                        const reader = new FileReader()
-                        reader.onload = () => {
-                          if (typeof reader.result === 'string') {
-                            setImportJsonText(reader.result)
-                          }
-                        }
-                        reader.readAsText(file)
-                      }}
-                    />
-                    <Button size="xs" variant="secondary" onClick={() => importFileRef.current?.click()}>
-                      <Upload className="h-3 w-3" />
-                      选择文件
-                    </Button>
-                  </div>
-                </div>
-                <Textarea
-                  id={`${formId}-import-json`}
-                  rows={10}
-                  value={importJsonText}
-                  onChange={e => setImportJsonText(e.target.value)}
-                  placeholder='{"name": "我的工作流", "trigger_type": "timer", "timer": "0 * * * *", "actions": [], "flows": []}'
-                  className="font-mono text-xs mp-privacy"
+                <Dropzone
+                  compact
+                  accept="application/json,.json"
+                  title="拖拽或点击导入工作流 JSON 文件"
+                  description="支持单个工作流对象或工作流数组"
+                  selectedFileName={importFileName}
+                  onClear={() => {
+                    setImportFileName(null)
+                    setImportJsonText('')
+                  }}
+                  onFilesSelected={files => {
+                    const file = files[0]
+                    if (!file) return
+                    setImportFileName(file.name)
+                    const reader = new FileReader()
+                    reader.onload = () => {
+                      if (typeof reader.result === 'string') {
+                        setImportJsonText(reader.result)
+                      }
+                    }
+                    reader.readAsText(file)
+                  }}
                 />
+                <div>
+                  <Label htmlFor={`${formId}-import-json`}>工作流定义 JSON</Label>
+                  <Textarea
+                    id={`${formId}-import-json`}
+                    rows={10}
+                    value={importJsonText}
+                    onChange={e => setImportJsonText(e.target.value)}
+                    placeholder='{"name": "我的工作流", "trigger_type": "timer", "timer": "0 * * * *", "actions": [], "flows": []}'
+                    className="font-mono text-xs mp-privacy"
+                  />
+                </div>
               </>
             ) : (
               <>

@@ -7,18 +7,23 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  Cloud,
   Copy,
   Download,
+  Film,
   FolderTree,
+  Globe,
   HardDrive,
   KeyRound,
   Moon,
   RefreshCw,
+  Rss,
   Server,
   ShieldCheck,
   SkipForward,
   Sparkles,
   Sun,
+  Tv,
   Zap,
 } from 'lucide-react'
 import {
@@ -26,15 +31,23 @@ import {
   Button,
   Collapsible,
   ConfirmDialog,
+  GridBackground,
   InlineNote,
   Input,
+  IntegrationBeam,
   Label,
+  LogoCluster,
+  LogoMarquee,
   NeoLogoMark,
   PageTitle,
+  ProgressTracker,
   Select,
   Skeleton,
   Surface,
   Switch,
+  TestimonialWall,
+  TextReveal,
+  TipsPanel,
   Well,
   cn,
   toast,
@@ -186,6 +199,55 @@ const FILTER_PRESET_OPTIONS = [
   { value: 'anime', label: '动漫番剧（BD 原盘自动升级 + 1080p 新番字幕组）' },
   { value: 'slim_1080p', label: '省流 1080P（屏蔽 4K · 限制单集体积）' },
   { value: 'skip', label: '暂不创建默认规则组' },
+]
+
+const WIZARD_ECOSYSTEM_LOGOS = [
+  { name: 'TMDB', svg: <Film className="h-4 w-4" />, color: '#01B4E4' },
+  { name: '豆瓣', svg: <Sparkles className="h-4 w-4" />, color: '#00B51D' },
+  { name: 'Bangumi', svg: <Tv className="h-4 w-4" />, color: '#F09199' },
+  { name: 'qBittorrent', svg: <Download className="h-4 w-4" />, color: '#2F67BA' },
+  { name: 'Transmission', svg: <Download className="h-4 w-4" />, color: '#D70008' },
+  { name: 'Emby', svg: <Server className="h-4 w-4" />, color: '#52B54B' },
+  { name: 'Jellyfin', svg: <Server className="h-4 w-4" />, color: '#00A4DC' },
+  { name: 'Plex', svg: <Server className="h-4 w-4" />, color: '#E5A00D' },
+  { name: '绿联影视', svg: <HardDrive className="h-4 w-4" />, color: '#22C55E' },
+  { name: '115 网盘', svg: <Cloud className="h-4 w-4" />, color: '#2777F8' },
+  { name: '中国移动云盘', svg: <Cloud className="h-4 w-4" />, color: '#0EA5E9' },
+]
+
+const WIZARD_RECIPES = [
+  {
+    quote: '4K REMUX 自动追更与洗版：先拉 1080p 中字抢鲜看，蓝光原盘发布后自动替换旧档并刷新 Emby。',
+    name: '4K 影音收藏配方',
+    role: 'L1-L3 结构化过滤',
+    company: '自动洗版闭环',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '115 / 移动云盘 STRM + Neo-Warp 302 直链反代：云端秒播不占本地硬盘与 NAS 上传带宽。',
+    name: '多云盘 302 秒播配方',
+    role: '云端媒体库',
+    company: 'Neo-Warp 加速',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '日番/国漫季度自动识别：NeoLex v2 词表自动纠正字幕组多季偏置，零误删精准归档。',
+    name: '新番零延迟追更',
+    role: 'NeoLex v2 识别',
+    company: '剧集组分季对齐',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '家庭成员点片审批流：普通成员在推荐页一键订阅，管理员在通知中心审核通过后自动入队下载。',
+    name: '家庭共享订阅流',
+    role: '多用户权限隔离',
+    company: 'Telegram 富卡片通知',
+    rating: 5,
+    verified: true,
+  },
 ]
 
 function readDraft(): SetupWizardDraft | null {
@@ -1239,9 +1301,47 @@ export default function SetupWizardPage() {
     },
   ]
 
+  const progressSteps = useMemo(
+    () => [
+      { id: '1', label: '基础网络与元数据代理', done: !loading && stepStatuses[1] === 'ok', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+      { id: '2', label: 'PT 站点身份认证解锁', done: !loading && stepStatuses[2] === 'ok', icon: <KeyRound className="h-3.5 w-3.5" /> },
+      { id: '3', label: '下载器与整理目录映射', done: !loading && stepStatuses[3] === 'ok', icon: <Download className="h-3.5 w-3.5" /> },
+      { id: '4', label: '媒体服务器与 302 加速', done: !loading && stepStatuses[4] === 'ok', icon: <Zap className="h-3.5 w-3.5" /> },
+      { id: '5', label: '过滤规则方案确认生效', done: !loading && stepStatuses[5] === 'ok', icon: <Sparkles className="h-3.5 w-3.5" /> },
+    ],
+    [loading, stepStatuses],
+  )
+  const progressSyncKey = progressSteps.map(s => (s.done ? '1' : '0')).join('')
+
+  const activeDownloaderLabel =
+    dlMode === 'edit' && dlHost.trim()
+      ? dlName.trim() || dlType
+      : meta.existingDownloaders[0]?.name || 'qBittorrent / TR'
+  const activeMediaServerLabel =
+    msMode === 'edit' && msHost.trim()
+      ? msName.trim() || msType
+      : meta.existingMediaServers[0]?.name || 'Emby / Jellyfin'
+  const activeCloudLabel = neoWarpEnabled ? `Neo-Warp :${neoWarpPort.trim() || '8097'}` : '115 / 移动云盘'
+  const supportsSvgPathGeometry =
+    typeof SVGPathElement !== 'undefined' && typeof SVGPathElement.prototype.getTotalLength === 'function'
+  const beamLeftNodes = [
+    { name: meta.tmdbConfigured || tmdbApiKey.trim() ? 'TMDB（已配密钥）' : 'TMDB 元数据', logo: <Film className="h-5 w-5 text-[#01B4E4]" /> },
+    { name: siteAuthStatus?.authenticated ? `站点认证 (${siteAuthStatus.primary_site || '已解锁'})` : 'PT 站点索引', logo: <Globe className="h-5 w-5 text-[var(--accent-text)]" /> },
+    { name: proxyHost.trim() ? '代理加速通道' : 'RSS / 订阅追更', logo: <Rss className="h-5 w-5 text-[var(--tone-amber)]" /> },
+  ]
+  const beamRightNodes = [
+    { name: activeDownloaderLabel, logo: <Download className="h-5 w-5 text-[var(--tone-sky)]" /> },
+    { name: activeMediaServerLabel, logo: <Server className="h-5 w-5 text-[var(--tone-emerald)]" /> },
+    { name: activeCloudLabel, logo: <Cloud className="h-5 w-5 text-[var(--tone-cyan)]" /> },
+  ]
+
   return (
-    <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--fg-primary)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+2rem)] pb-[calc(var(--safe-bottom)+2rem)] pl-[calc(var(--safe-left)+1rem)] pr-[calc(var(--safe-right)+1rem)] sm:py-10">
-      <main className="max-w-2xl mx-auto space-y-5">
+    <div className="relative min-h-dvh bg-[var(--bg-canvas)] text-[var(--fg-primary)] overflow-x-clip pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+2rem)] pb-[calc(var(--safe-bottom)+2rem)] pl-[calc(var(--safe-left)+1rem)] pr-[calc(var(--safe-right)+1rem)] sm:py-10">
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0">
+        <GridBackground size={48} speed={10} direction="diagonal" fade={74} className="h-full w-full" />
+      </div>
+
+      <main className="relative z-10 max-w-2xl mx-auto space-y-5">
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2">
@@ -1250,7 +1350,9 @@ export default function SetupWizardPage() {
             </span>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <PageTitle visible>初始化设置</PageTitle>
+                <PageTitle visible>
+                  <TextReveal as="span" text="初始化设置" by="char" stagger={28} duration={500} />
+                </PageTitle>
                 {(meta.completed || meta.autoDetected) && (
                   <Badge tone="ok">
                     {meta.autoDetected ? '已识别存量配置' : '已完成初始化'}
@@ -1594,6 +1696,7 @@ export default function SetupWizardPage() {
                       <div className="flex items-center gap-1.5">
                         {meta.existingDownloaders.length > 0 && (
                           <Button
+                            type="button"
                             variant={dlMode === 'keep' ? 'tonal' : 'ghost'}
                             size="xs"
                             onClick={() => {
@@ -1605,6 +1708,7 @@ export default function SetupWizardPage() {
                           </Button>
                         )}
                         <Button
+                          type="button"
                           variant={dlMode === 'edit' ? 'tonal' : 'ghost'}
                           size="xs"
                           onClick={() => {
@@ -1614,6 +1718,7 @@ export default function SetupWizardPage() {
                           {meta.existingDownloaders.length > 0 ? '新增实例' : '配置下载器'}
                         </Button>
                         <Button
+                          type="button"
                           variant={dlMode === 'skip' ? 'tonal' : 'ghost'}
                           size="xs"
                           onClick={() => {
@@ -1649,6 +1754,7 @@ export default function SetupWizardPage() {
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <Button
+                                    type="button"
                                     variant="outline"
                                     size="xs"
                                     loading={Boolean(probe?.busy)}
@@ -1656,7 +1762,7 @@ export default function SetupWizardPage() {
                                   >
                                     <Activity className="h-3 w-3" /> 测试连通性
                                   </Button>
-                                  <Button variant="ghost" size="xs" onClick={() => applyDownloaderToForm(item)}>
+                                  <Button type="button" variant="ghost" size="xs" onClick={() => applyDownloaderToForm(item)}>
                                     编辑
                                   </Button>
                                 </div>
@@ -1789,6 +1895,7 @@ export default function SetupWizardPage() {
 
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <Button
+                            type="button"
                             variant="outline"
                             size="sm"
                             loading={Boolean(formDlProbe?.busy)}
@@ -1818,6 +1925,7 @@ export default function SetupWizardPage() {
                       <div className="flex items-center gap-1.5">
                         {meta.existingDirectories.length > 0 && (
                           <Button
+                            type="button"
                             variant={dirMode === 'keep' ? 'tonal' : 'ghost'}
                             size="xs"
                             onClick={() => {
@@ -1829,10 +1937,11 @@ export default function SetupWizardPage() {
                             保留现有
                           </Button>
                         )}
-                        <Button variant={dirMode === 'edit' ? 'tonal' : 'ghost'} size="xs" onClick={() => setDirMode('edit')}>
+                        <Button type="button" variant={dirMode === 'edit' ? 'tonal' : 'ghost'} size="xs" onClick={() => setDirMode('edit')}>
                           {meta.existingDirectories.length > 0 ? '新增目录' : '快速配置'}
                         </Button>
                         <Button
+                          type="button"
                           variant={dirMode === 'skip' ? 'tonal' : 'ghost'}
                           size="xs"
                           onClick={() => {
@@ -1980,6 +2089,7 @@ export default function SetupWizardPage() {
                       <div className="flex items-center gap-1.5">
                         {meta.existingMediaServers.length > 0 && (
                           <Button
+                            type="button"
                             variant={msMode === 'keep' ? 'tonal' : 'ghost'}
                             size="xs"
                             onClick={() => {
@@ -1991,6 +2101,7 @@ export default function SetupWizardPage() {
                           </Button>
                         )}
                         <Button
+                          type="button"
                           variant={msMode === 'edit' ? 'tonal' : 'ghost'}
                           size="xs"
                           onClick={() => {
@@ -2000,6 +2111,7 @@ export default function SetupWizardPage() {
                           {meta.existingMediaServers.length > 0 ? '新增实例' : '配置媒体服'}
                         </Button>
                         <Button
+                          type="button"
                           variant={msMode === 'skip' ? 'tonal' : 'ghost'}
                           size="xs"
                           onClick={() => {
@@ -2034,6 +2146,7 @@ export default function SetupWizardPage() {
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <Button
+                                    type="button"
                                     variant="outline"
                                     size="xs"
                                     loading={Boolean(probe?.busy)}
@@ -2041,7 +2154,7 @@ export default function SetupWizardPage() {
                                   >
                                     <Activity className="h-3 w-3" /> 测试连通性
                                   </Button>
-                                  <Button variant="ghost" size="xs" onClick={() => applyMediaServerToForm(item)}>
+                                  <Button type="button" variant="ghost" size="xs" onClick={() => applyMediaServerToForm(item)}>
                                     编辑
                                   </Button>
                                 </div>
@@ -2201,6 +2314,7 @@ export default function SetupWizardPage() {
 
                         <div>
                           <Button
+                            type="button"
                             variant="outline"
                             size="sm"
                             loading={Boolean(formMsProbe?.busy)}
@@ -2336,6 +2450,7 @@ export default function SetupWizardPage() {
                 <div className="flex items-center gap-2">
                   {step > 1 ? (
                     <Button
+                      type="button"
                       variant="ghost"
                       size="sm"
                       disabled={saving || skipping}
@@ -2363,6 +2478,148 @@ export default function SetupWizardPage() {
             </form>
           )}
         </Surface>
+
+        {/* 向导实时进度、服务拓扑与快速配置指南（随真实表单状态动态联动） */}
+        {!loading && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+              <div className="md:col-span-5">
+                <ProgressTracker
+                  key={progressSyncKey}
+                  title="装机就绪清单"
+                  steps={progressSteps}
+                  onChange={nextSteps => {
+                    const toggled = nextSteps.find((s, i) => s.done !== progressSteps[i]?.done)
+                    if (toggled) {
+                      handleGoStep(Number(toggled.id))
+                    }
+                  }}
+                  className="max-w-none"
+                />
+              </div>
+
+              <Surface padding="sm" className="md:col-span-7 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[13px] font-semibold text-[var(--fg-primary)]">服务连接拓扑</h2>
+                  <span className="mp-text-ui text-[var(--fg-muted)]">点击节点可预览暂停状态</span>
+                </div>
+                {supportsSvgPathGeometry ? (
+                  <IntegrationBeam
+                    label="MoviePilot Neo 影音自动化连接拓扑"
+                    center={{ name: 'MoviePilot Neo', logo: <NeoLogoMark className="h-9 w-9" /> }}
+                    left={beamLeftNodes}
+                    right={beamRightNodes}
+                  />
+                ) : (
+                  <div
+                    role="group"
+                    aria-label="MoviePilot Neo 影音自动化连接拓扑"
+                    className="grid grid-cols-3 items-center gap-2 py-2 text-xs"
+                  >
+                    <div className="space-y-1.5">
+                      {beamLeftNodes.map(node => (
+                        <div key={node.name} className="rounded-lg bg-[var(--surface-recessed)] px-2 py-1.5 flex items-center gap-1.5">
+                          <span className="shrink-0">{node.logo}</span>
+                          <span className="truncate text-[var(--fg-secondary)]">{node.name}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex flex-col items-center justify-center gap-1.5">
+                      <span className="h-12 w-12 rounded-2xl bg-[var(--accent-soft)] flex items-center justify-center">
+                        <NeoLogoMark className="h-7 w-7" />
+                      </span>
+                      <span className="mp-text-ui font-medium text-[var(--fg-primary)]">MoviePilot Neo</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {beamRightNodes.map(node => (
+                        <div key={node.name} className="rounded-lg bg-[var(--surface-recessed)] px-2 py-1.5 flex items-center gap-1.5">
+                          <span className="shrink-0">{node.logo}</span>
+                          <span className="truncate text-[var(--fg-secondary)]">{node.name}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Surface>
+            </div>
+
+            {(step === 1 || step === 5) && (
+              <>
+                <TipsPanel
+                  title="快速装机建议"
+                  className="max-w-none"
+                  tips={[
+                    {
+                      id: 'tip-site-auth',
+                      title: '解锁站点与跨站搜索',
+                      description: siteAuthStatus?.authenticated
+                        ? '已完成站点身份认证，后续可随时在「站点」页新增索引站。'
+                        : '在第 2 步完成任意支持站点的认证即可启用跨站搜索与自动订阅。',
+                      action: siteAuthStatus?.authenticated ? '查看第 2 步状态' : '跳至第 2 步配置',
+                      doneLabel: '已跳转',
+                      primary: !siteAuthStatus?.authenticated,
+                      onAction: () => handleGoStep(2),
+                    },
+                    {
+                      id: 'tip-downloader',
+                      title: '联调下载器与硬链接',
+                      description: '下载目录与媒体库位于同一存储卷时，选择「硬链接」即可零额外空间保种入库。',
+                      action: '配置下载与目录',
+                      doneLabel: '已跳转',
+                      onAction: () => handleGoStep(3),
+                    },
+                    {
+                      id: 'tip-neowarp',
+                      title: '开启 302 直链播放加速',
+                      description: '使用 115 或移动云盘 STRM 时推荐启用 Neo-Warp，播放器直连云端起播更流畅。',
+                      action: neoWarpEnabled ? '查看反代端口' : '立即开启加速',
+                      doneLabel: '已开启',
+                      onAction: () => {
+                        setNeoWarpEnabled(true)
+                        handleGoStep(4)
+                      },
+                    },
+                  ]}
+                />
+
+                <Surface padding="md" className="space-y-4">
+                  <div className="flex flex-col sm:flex-row items-center gap-4">
+                    <div className="w-[148px] shrink-0">
+                      <LogoCluster label="MoviePilot Neo 影音生态聚合图示" className="max-w-[148px] mx-auto" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-2 text-center sm:text-left">
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)]">全链路影音生态开箱即用</h2>
+                      <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">
+                        原生贯通 TMDB / 豆瓣 / Bangumi 元数据、主流 PT 下载器、Emby / Jellyfin / Plex / 绿联影视与多云盘 STRM 直链体系。
+                      </p>
+                      <LogoMarquee
+                        logos={WIZARD_ECOSYSTEM_LOGOS}
+                        labels="beside"
+                        speed={30}
+                        gap={32}
+                        label="支持的影音生态与存储平台"
+                      />
+                    </div>
+                  </div>
+                </Surface>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between px-1">
+                    <h2 className="text-[13px] font-semibold text-[var(--fg-primary)]">经典自动化配方</h2>
+                    <span className="mp-text-ui text-[var(--fg-muted)]">完成初始化后即可按需启用</span>
+                  </div>
+                  <TestimonialWall
+                    items={WIZARD_RECIPES}
+                    columns={2}
+                    speed={18}
+                    label="MoviePilot Neo 经典自动化配方"
+                    className="[--ui-twc-height:240px]"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </main>
 
       {/* 跳过引导二次确认弹窗 */}

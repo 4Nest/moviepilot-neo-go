@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Sparkles } from 'lucide-react'
-import { Badge, Button, Input, Label, toast } from '@/design-system'
+import { Badge, Button, Input, Label, LayerStack, MessageActions, toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import {
   resolveRecognizeDialectBadge,
@@ -9,6 +9,13 @@ import {
   resolveRecognizeTypeBadge,
 } from '@/lib/recognizeMetaDisplay'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
+
+const RECOGNIZE_LAYER_ITEMS = [
+  { title: 'L1 精确词法分词', hint: 'NeoLex v2', icon: 'bolt' as const },
+  { title: 'L2 否定与内容变体', hint: '不含国语 / 剧场版', icon: 'database' as const },
+  { title: 'L3 外置 TSLM 语义补全', hint: '低置信兜底', icon: 'spark' as const },
+  { title: 'L4 媒体库与 TMDB 锚定', hint: '精准入库', icon: 'pulse' as const },
+]
 
 export function NeoLexSandbox() {
   const [title, setTitle] = useState('[ANi] 葬送的芙莉莲 / Sousou no Frieren - 28v2 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4')
@@ -66,8 +73,12 @@ export function NeoLexSandbox() {
         </div>
       </div>
 
+      <div className="rounded-[var(--aui-radius-lg,10px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))] p-3">
+        <LayerStack items={RECOGNIZE_LAYER_ITEMS} defaultIndex={result?.meta ? 3 : 0} />
+      </div>
+
       {result?.meta && (
-        <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2 text-xs">
+        <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2 text-xs" data-ui-message="">
           <div className="flex flex-wrap items-center gap-1.5">
             {(() => {
               const tb = resolveRecognizeTypeBadge(result.meta.type, result.media?.type)
@@ -127,6 +138,19 @@ export function NeoLexSandbox() {
               <span className="text-[var(--status-warn)]">{(result.meta.negated_features || []).join(',') || '无'}</span>
             </div>
           </div>
+          <MessageActions
+            quiet={false}
+            actions={['copy', 'regenerate', 'feedback']}
+            text={JSON.stringify({ meta: result.meta, media: result.media }, null, 2)}
+            regenerating={testMut.isPending}
+            onRegenerate={() => testMut.mutate()}
+            onCopy={() => toast.info('已复制识别结果 JSON')}
+            onFeedback={kind => {
+              if (kind === 'up') toast.success('已记录识别准确反馈')
+              else if (kind === 'down') toast.info('可结合「自定义识别词」补充纠偏规则')
+            }}
+            label="识别结果操作"
+          />
         </div>
       )}
     </div>

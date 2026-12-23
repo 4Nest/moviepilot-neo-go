@@ -21,6 +21,7 @@ import {
   DialogTitle,
   Input,
   Label,
+  TestimonialWall,
   cn,
 } from '@/design-system'
 import type { BackendAction, BackendFlow } from './workflowAdapter'
@@ -316,6 +317,41 @@ export interface WorkflowTemplateDialogProps {
   }) => void
 }
 
+const WORKFLOW_SHOWCASE_STORIES = [
+  {
+    quote: '每 30 分钟增量拉取新番 RSS，配合 L1-L3 过滤规则与 only_lack 仅追缺失集数，追剧洗版全程零人工介入。',
+    name: 'RSS 追剧洗版',
+    role: '定时流 · */30 * * * *',
+    company: '4 节点联动',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '按官组关键字每 2 小时定向巡检站点新种，开启单次下载上限防爆仓，高码率 4K 剧集第一时间落盘。',
+    name: '官组定向追新',
+    role: '定时流 · 0 */2 * * *',
+    company: '3 节点联动',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '每日中午抓取 TMDB 与豆瓣热门高分榜，自动过滤 7.5+ 评分佳片并写入订阅池，推送日报汇总。',
+    name: '热门榜自动入库',
+    role: '定时流 · 0 12 * * *',
+    company: '4 节点联动',
+    rating: 5,
+    verified: true,
+  },
+  {
+    quote: '监听 transfer.complete 入库完成事件，瞬间触发外挂插件二次刮削或网盘同步并回传执行结果。',
+    name: '入库事件钩子',
+    role: '事件流 · transfer.complete',
+    company: '实时触发',
+    rating: 5,
+    verified: true,
+  },
+]
+
 export function WorkflowTemplateDialog({
   open,
   onOpenChange,
@@ -438,6 +474,17 @@ export function WorkflowTemplateDialog({
                 预置步骤：<span className="text-[var(--fg-primary)] tabular-nums">{selected.actions.length} 个动作节点</span>
               </div>
             </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">经典自动化玩法场景</div>
+            <TestimonialWall
+              columns={2}
+              speed={16}
+              label="工作流经典玩法展示"
+              className="[--ui-twc-height:184px]"
+              items={WORKFLOW_SHOWCASE_STORIES}
+            />
           </div>
         </DialogBody>
 

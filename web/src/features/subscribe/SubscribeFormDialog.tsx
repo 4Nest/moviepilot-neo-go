@@ -11,7 +11,6 @@ import {
   Film,
   Folder,
   Layers,
-  Loader2,
   Lock,
   LockOpen,
   Plus,
@@ -25,12 +24,14 @@ import {
   Button,
   ConfirmDialog,
   DangerConfirmDialog,
+  DatePicker,
   Dialog,
   DialogBody,
   DialogContent,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  FormField,
   Input,
   Label,
   NumberInput,
@@ -41,7 +42,9 @@ import {
   Select,
   StatusDot,
   Switch,
+  TagInput,
   Textarea,
+  ThinkingLoader,
   cn,
   toast,
 } from '@/design-system'
@@ -2342,9 +2345,12 @@ export function SubscribeFormDialog({
                     {searchResultsOpen && debouncedSearch.length > 0 && (
                       <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] max-h-56 overflow-y-auto divide-y divide-[var(--border-hairline)] [box-shadow:var(--menu-shadow)]">
                         {mediaSearchQuery.isFetching && searchResults.length === 0 ? (
-                          <div className="px-3 py-4 flex items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            正在检索 TMDB / 多源影视...
+                          <div className="px-3 py-4 flex items-center justify-center">
+                            <ThinkingLoader
+                              variant="plain"
+                              size="sm"
+                              phases={['正在检索 TMDB / 多源影视...', '正在匹配片名与剧集组...']}
+                            />
                           </div>
                         ) : searchResults.length === 0 ? (
                           <div className="px-3 py-3 text-xs text-[var(--fg-muted)] text-center">
@@ -3300,8 +3306,7 @@ export function SubscribeFormDialog({
 
               {/* 安全备注（走 user_note，绝不覆写后端 note 对象） */}
               {!defaultConfigMode && (
-                <div>
-                  <Label htmlFor={`${formId}-note`}>备注</Label>
+                <FormField label="备注" optional htmlFor={`${formId}-note`} hint="仅用于记录追更偏好，不影响系统内部状态">
                   <Input
                     id={`${formId}-note`}
                     value={note}
@@ -3309,7 +3314,7 @@ export function SubscribeFormDialog({
                     placeholder="可选，记录追更偏好"
                     className="mp-privacy"
                   />
-                </div>
+                </FormField>
               )}
             </div>
           ) : activeTab === 'advanced' ? (
@@ -3425,17 +3430,48 @@ export function SubscribeFormDialog({
                 </div>
               )}
 
-              {/* 自定义识别词 */}
-              <div>
-                <Label htmlFor={`${formId}-custom-words`}>自定义识别词</Label>
-                <Textarea
-                  id={`${formId}-custom-words`}
-                  rows={2}
-                  value={customWords}
-                  onChange={e => setCustomWords(e.target.value)}
-                  placeholder="每行一条，例如：被替换词 => 替换词"
+              {/* 自定义识别词（支持多行文本框与 TagInput 快捷标签双向联动） */}
+              <div className="space-y-2">
+                <FormField label="自定义识别词" optional htmlFor={`${formId}-custom-words`}>
+                  <Textarea
+                    id={`${formId}-custom-words`}
+                    rows={2}
+                    value={customWords}
+                    onChange={e => setCustomWords(e.target.value)}
+                    placeholder="每行一条，例如：被替换词 => 替换词"
+                  />
+                </FormField>
+                <TagInput
+                  aria-label="快捷添加识别词标签"
+                  placeholder="回车快捷添加单条识别词..."
+                  value={customWords
+                    .split(/\r?\n/)
+                    .map(s => s.trim())
+                    .filter(Boolean)}
+                  onChange={tags => setCustomWords(tags.join('\n'))}
                 />
               </div>
+
+              {/* 参考首播 / 上映日期快速选择器（联动年份字段） */}
+              {!defaultConfigMode && !isEdit && (
+                <DatePicker
+                  label="参考首播 / 上映日期"
+                  optional
+                  size="sm"
+                  placeholder="可选，选取日期自动填充年份"
+                  value={
+                    /^\d{4}$/.test(manualYear.trim())
+                      ? new Date(Number(manualYear.trim()), 0, 1)
+                      : null
+                  }
+                  onChange={date => {
+                    const y = date.getFullYear()
+                    if (Number.isFinite(y) && y > 1900) {
+                      setManualYear(String(y))
+                    }
+                  }}
+                />
+              )}
 
               {/* 综艺专属：衍生内容变体白名单（仅综艺节目展示） */}
               {showVariantSection && (

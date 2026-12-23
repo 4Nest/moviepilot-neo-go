@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -20,7 +21,9 @@ import {
 import {
   Badge,
   Button,
+  DecisionInbox,
   EmptyState,
+  NotificationStack,
   PageHeader,
   Popover,
   PopoverContent,
@@ -28,7 +31,10 @@ import {
   Surface,
   cn,
   toast,
+  type Notice,
 } from '@/design-system'
+
+type DashboardDecision = React.ComponentProps<typeof DecisionInbox>['decisions'][number]
 import type { ActiveShortcutModal } from '@/app/ShortcutModals'
 import { api } from '@/lib/api/client'
 import {
@@ -1431,6 +1437,86 @@ export default function DashboardPage() {
     return issues.length > 0 ? issues.join(' · ') : null
   }, [cloudGuardQ.data, cloudGuardQ.isError, cloud139UsageQ.data])
 
+  const navigate = useNavigate()
+  const [dismissedDecisions, setDismissedDecisions] = useState<string[]>([])
+  const [dismissedNotices, setDismissedNotices] = useState<string[]>([])
+  const dashboardNotices = useMemo<Notice[]>(() => {
+    const out: Notice[] = []
+    const g = cloudGuardQ.data
+    if (g?.cookie_expired && !dismissedNotices.includes('notice-cloud-cookie')) {
+      out.push({
+        id: 'notice-cloud-cookie',
+        badge: '云盘提醒',
+        title: '115 Cookie 凭据已失效',
+        text: '请前往云盘与 STRM 工作台重新扫码刷新，恢复双通道直链与目录树增量同步。',
+        action: { label: '前往刷新', onClick: () => navigate('/cloud') },
+        pattern: 'orbit',
+      })
+    }
+    const stor = storageQ.data
+    if (stor && stor.total_storage > 0) {
+      const usedPct = (stor.used_storage / stor.total_storage) * 100
+      if (usedPct >= 92 && !dismissedNotices.includes('notice-storage-low')) {
+        out.push({
+          id: 'notice-storage-low',
+          badge: '容量预警',
+          title: `本地媒体库存储占用已达 ${usedPct.toFixed(1)}%`,
+          text: '建议及时清理已完成保种的源文件或切换云盘直传策略，避免入库与 STRM 写入受阻。',
+          action: { label: '管理文件', onClick: () => navigate('/files') },
+          pattern: 'grid',
+        })
+      }
+    }
+    return out
+  }, [cloudGuardQ.data, storageQ.data, dismissedNotices, navigate])
+  const failedRecentImportsCount = useMemo(
+    () => (recentImportsQ.data || []).filter(item => item.status === false).length,
+    [recentImportsQ.data],
+  )
+  const dashboardDecisions = useMemo<DashboardDecision[]>(() => {
+    const items: DashboardDecision[] = []
+    if (failedSiteCount > 0) {
+      items.push({
+        id: 'dashboard-failed-sites',
+        title: `${failedSiteCount} 个站点触发熔断或连续失败`,
+        detail: '站点异常可能影响聚合搜索与自动订阅追踪，建议前往站点页核查 Cookie 或连通性。',
+        primary: '排查站点',
+        secondary: '稍后处理',
+      })
+    }
+    if (cloud115IssueLabel) {
+      items.push({
+        id: 'dashboard-cloud-issue',
+        title: `云盘通道告警：${cloud115IssueLabel}`,
+        detail: '云盘冷却或凭证过期会导致 STRM 同步与 302 直链降级，建议尽快刷新认证状态。',
+        primary: '查看云盘',
+        secondary: '暂不处理',
+      })
+    }
+    if (failedRecentImportsCount > 0) {
+      items.push({
+        id: 'dashboard-failed-imports',
+        title: `近期有 ${failedRecentImportsCount} 条整理入库失败记录`,
+        detail: '可前往整理历史检查识别结果或手动重新整理。',
+        primary: '查看历史',
+        secondary: '已知晓',
+      })
+    }
+    return items.filter(item => !dismissedDecisions.includes(item.id))
+  }, [failedSiteCount, cloud115IssueLabel, failedRecentImportsCount, dismissedDecisions])
+
+  const handleDashboardDecision = useCallback(
+    (decision: DashboardDecision, answer: 'primary' | 'secondary') => {
+      setDismissedDecisions(prev => (prev.includes(decision.id) ? prev : [...prev, decision.id]))
+      if (answer === 'primary') {
+        if (decision.id === 'dashboard-failed-sites') navigate('/sites')
+        else if (decision.id === 'dashboard-cloud-issue') navigate('/cloud')
+        else if (decision.id === 'dashboard-failed-imports') navigate('/history')
+      }
+    },
+    [navigate],
+  )
+
   useEffect(() => {
     if (typeof cpuQ.data === 'number' && Number.isFinite(cpuQ.data)) {
       setCpuHistory(prev => [...prev.slice(-29), cpuQ.data!])
@@ -1821,11 +1907,12 @@ export default function DashboardPage() {
             <Button
               variant="ghost"
               size="sm"
+              loading={isManualRefreshing}
               onClick={() => void refreshAll()}
               aria-label="刷新仪表板"
               aria-busy={isManualRefreshing}
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', isManualRefreshing && 'animate-spin')} />
+              <RefreshCw className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">刷新</span>
             </Button>
             <Button
@@ -1850,6 +1937,22 @@ export default function DashboardPage() {
           variant="compact"
           description="站点管理、资源搜索与自动订阅等功能需完成站点认证后方可使用。"
           actionLabel="前往认证"
+        />
+      )}
+
+      {!editLayout && dashboardNotices.length > 0 && (
+        <NotificationStack
+          notices={dashboardNotices}
+          onDismiss={notice => setDismissedNotices(prev => (prev.includes(notice.id) ? prev : [...prev, notice.id]))}
+          className="w-full"
+        />
+      )}
+
+      {!editLayout && dashboardDecisions.length > 0 && (
+        <DecisionInbox
+          decisions={dashboardDecisions}
+          onDecide={handleDashboardDecision}
+          className="w-full"
         />
       )}
 

@@ -6,12 +6,11 @@ import {
   CloudUpload,
   FileVideo,
   HardDrive,
-  Loader2,
   Play,
   Square,
   Zap,
 } from 'lucide-react'
-import { Button, ConfirmDialog, cn, formatBytes, toast } from '@/design-system'
+import { Badge, Button, ConfirmDialog, ShimmerSkeleton, ShimmerText, Spinner, cn, formatBytes, toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { useUIStore } from '@/stores/uiStore'
 
@@ -265,7 +264,7 @@ export function TransferQueueList({
                     ) : isWaiting ? (
                       <Clock className="h-3.5 w-3.5" />
                     ) : isChecking ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                      <Spinner size={14} />
                     ) : (
                       <FileVideo className="h-3.5 w-3.5" />
                     )}
@@ -278,14 +277,24 @@ export function TransferQueueList({
                       >
                         {item.title || item.dest || item.src}
                       </span>
-                      <span
-                        className={cn(
-                          'px-1.5 py-[1px] rounded-md mp-text-ui font-medium shrink-0 whitespace-nowrap',
-                          badge.className,
-                        )}
+                      <Badge
+                        tone={
+                          item.state === 'completing'
+                            ? 'ok'
+                            : isWaiting
+                              ? 'warn'
+                              : item.state === 'rapid_checking' || item.state === 'copying'
+                                ? 'info'
+                                : isTransferring
+                                  ? 'accent'
+                                  : 'neutral'
+                        }
+                        live={isTransferring || isChecking}
+                        dot={isWaiting}
+                        className="shrink-0"
                       >
-                        {badge.label}
-                      </span>
+                        {isChecking ? <ShimmerText>{badge.label}</ShimmerText> : badge.label}
+                      </Badge>
                       {item.local_strm_ready && (
                         <span
                           title="等待上传期间已生成本地临时 STRM，媒体服可直接播放"
@@ -346,7 +355,7 @@ export function TransferQueueList({
                 className="h-1.5 w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
               >
                 {isIndeterminate ? (
-                  <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/75 animate-pulse motion-reduce:animate-none" />
+                  <ShimmerSkeleton width="100%" height="100%" radius={999} />
                 ) : isWaiting ? (
                   <div className="h-full w-full rounded-full bg-[var(--status-warn)]/30" />
                 ) : (

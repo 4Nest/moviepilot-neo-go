@@ -30,10 +30,13 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  FilterMenu,
   Popover,
   PopoverContent,
   PopoverTrigger,
+  ToggleGroup,
   cn,
+  type FilterGroup,
 } from '@/design-system'
 import {
   TORRENT_FILTER_DIMENSIONS,
@@ -328,6 +331,43 @@ export function TorrentFilterBar({
     return out
   }, [filterForm])
 
+  const filterMenuGroups = useMemo<FilterGroup[]>(
+    () =>
+      visibleDimensions.map(dim => ({
+        id: dim,
+        label: TORRENT_FILTER_TITLES[dim],
+        chipPrefix: TORRENT_FILTER_TITLES[dim],
+        options: (filterOptions[dim] || []).map(opt => ({ id: opt, label: opt })),
+      })),
+    [visibleDimensions, filterOptions],
+  )
+
+  const filterMenuValue = useMemo<Record<string, string[]>>(() => {
+    const out: Record<string, string[]> = {}
+    for (const dim of visibleDimensions) {
+      out[dim] = filterForm[dim] || []
+    }
+    return out
+  }, [visibleDimensions, filterForm])
+
+  const handleFilterMenuChange = useCallback(
+    (next: Record<string, string[]>) => {
+      for (const dim of visibleDimensions) {
+        const prevArr = filterForm[dim] || []
+        const nextArr = next[dim] || []
+        const prevSet = new Set(prevArr)
+        const nextSet = new Set(nextArr)
+        for (const v of prevArr) {
+          if (!nextSet.has(v)) onToggleFilterValue(dim, v)
+        }
+        for (const v of nextArr) {
+          if (!prevSet.has(v)) onToggleFilterValue(dim, v)
+        }
+      }
+    },
+    [visibleDimensions, filterForm, onToggleFilterValue],
+  )
+
   const toggleQuickFree = () => {
     if (freeOptions.length === 0) return
     if (freeQuickActive) {
@@ -458,29 +498,22 @@ export function TorrentFilterBar({
                   )
                 })}
                 <DropdownMenuSeparator />
-                <div className="px-2 py-1 grid grid-cols-2 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onSortOrderChange('desc')}
-                    className={cn(
-                      'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
-                      sortOrder === 'desc' && 'is-selected text-[var(--accent-text)] font-medium',
-                    )}
-                  >
-                    <ArrowDown className="h-3 w-3" />
-                    降序
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSortOrderChange('asc')}
-                    className={cn(
-                      'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
-                      sortOrder === 'asc' && 'is-selected text-[var(--accent-text)] font-medium',
-                    )}
-                  >
-                    <ArrowUp className="h-3 w-3" />
-                    升序
-                  </button>
+                <div className="px-2 py-1">
+                  <ToggleGroup<TorrentSortOrder>
+                    type="single"
+                    size="sm"
+                    variant="tray"
+                    aria-label="排序方向"
+                    value={sortOrder}
+                    onChange={next => {
+                      if (next) onSortOrderChange(next)
+                    }}
+                    items={[
+                      { value: 'desc', label: '降序', icon: <ArrowDown className="h-3 w-3" /> },
+                      { value: 'asc', label: '升序', icon: <ArrowUp className="h-3 w-3" /> },
+                    ]}
+                    className="w-full"
+                  />
                 </div>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -639,65 +672,23 @@ export function TorrentFilterBar({
         </div>
       )}
 
-      {/* 统一「全部筛选」弹窗 */}
+      {/* 统一「全部筛选」弹窗（集成 affectUI FilterMenu 多维筛选） */}
       <Dialog open={allFiltersOpen} onOpenChange={setAllFiltersOpen}>
         <DialogContent size="md">
           <DialogHeader>
             <DialogTitle>全部筛选条件</DialogTitle>
           </DialogHeader>
           <DialogBody className="space-y-4">
-            {visibleDimensions.map(dim => {
-              const Icon = DIMENSION_ICONS[dim]
-              const options = filterOptions[dim] || []
-              const selected = filterForm[dim] || []
-              return (
-                <div key={dim} className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
-                      <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                      {TORRENT_FILTER_TITLES[dim]}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <Button size="xs" variant="ghost" onClick={() => onSelectAllDimension(dim)}>
-                        全选
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={selected.length === 0}
-                        onClick={() => onClearDimension(dim)}
-                      >
-                        清除
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {options.map(opt => {
-                      const active = selected.includes(opt)
-                      return (
-                        <button
-                          key={opt}
-                          type="button"
-                          onClick={() => onToggleFilterValue(dim, opt)}
-                          className={cn(
-                            'mp-tile mp-touch-target h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
-                            active && 'is-selected text-[var(--accent-text)] font-medium',
-                          )}
-                        >
-                          <Check
-                            className={cn(
-                              'h-3 w-3 shrink-0 transition-opacity',
-                              active ? 'opacity-100' : 'opacity-25',
-                            )}
-                          />
-                          <span className={cn(dim === 'site' && 'mp-privacy')}>{opt}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )
-            })}
+            {filterMenuGroups.length > 0 && (
+              <FilterMenu
+                title="多维组合筛选"
+                groups={filterMenuGroups}
+                value={filterMenuValue}
+                onChange={handleFilterMenuChange}
+                defaultOpen={visibleDimensions.slice(0, 2)}
+                hints={false}
+              />
+            )}
           </DialogBody>
           <DialogFooter className="justify-between">
             <Button

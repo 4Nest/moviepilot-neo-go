@@ -48,10 +48,12 @@ import {
   DialogTitle,
   Input,
   Label,
+  MessageActions,
   QueryErrorState,
   SegmentedControl,
   Select,
   Skeleton,
+  SmartRecommendation,
   StatusDot,
   Switch,
   Tabs,
@@ -59,6 +61,7 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
+  ThinkingLoader,
   Well,
   cn,
   formatBytes,
@@ -371,6 +374,106 @@ function RecognizeModal({
     return out
   }, [meta])
 
+  const recognizeSummaryText = useMemo(() => {
+    if (!meta) return ''
+    const lines = [
+      `原始输入：${title.trim()}`,
+      `提取片名：${meta.title || meta.cn_name || meta.en_name || '未提取'}${meta.year ? ` (${meta.year})` : ''}`,
+      seasonEpisodeText ? `季集范围：${seasonEpisodeText}` : '',
+      media?.tmdb_id ? `匹配媒体：${media.title} (TMDB #${media.tmdb_id})` : '匹配媒体：未命中',
+      meta.org_string ? `清洗结果：${meta.org_string}` : '',
+      appliedWords.length > 0 ? `命中词表：${appliedWords.join(' | ')}` : '',
+      previewPath ? `整理路径：${previewPath}` : '',
+    ].filter(Boolean)
+    return lines.join('\n')
+  }, [meta, title, seasonEpisodeText, media, appliedWords, previewPath])
+
+  const recognizeRecommendations = useMemo(() => {
+    if (!meta) return []
+    const items: Array<{ id: string; label: string; reason: string; signal: 0 | 1 | 2 | 3 }> = []
+
+    if (!media) {
+      items.push({
+        id: 'add-replace-rule',
+        label: '填入纠偏替换词',
+        reason: `未匹配到 TMDB 媒体，可将「${meta.title || title.trim()}」写入临时自定义识别词进行替换或指定 {[tmdbid=...]} 锚点后重跑。`,
+        signal: 3,
+      })
+      if (!isFile) {
+        items.push({
+          id: 'toggle-file-mode',
+          label: '切换文件路径模式',
+          reason: '若输入包含多级目录结构或文件名后缀，开启「按文件路径模式识别」可保留目录上下文辅助定位季号。',
+          signal: 2,
+        })
+      }
+    } else if (typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && meta.overall_confidence < 0.85) {
+      items.push({
+        id: 'anchor-tmdb',
+        label: '生成 TMDB 锚点词',
+        reason: `当前识别置信度 ${(meta.overall_confidence * 100).toFixed(0)}% 偏低，可将「${media.title}」锁定为 TMDB #${media.tmdb_id} 锚点规则，避免后续误匹配。`,
+        signal: 2,
+      })
+    } else if (media.tmdb_id && appliedWords.length === 0) {
+      items.push({
+        id: 'anchor-tmdb',
+        label: '生成 TMDB 锚点词',
+        reason: `已成功匹配「${media.title}」(TMDB #${media.tmdb_id})，如该番剧或系列存在多季混淆，可一键生成精准锚点识别词沉淀至词表。`,
+        signal: 3,
+      })
+    }
+
+    if (!mergeGlobalWords && appliedWords.length === 0) {
+      items.push({
+        id: 'enable-global-words',
+        label: '开启叠加全局词表',
+        reason: '当前已关闭全局词表叠加，开启后可自动复用站内维护的识别词与屏蔽规则。',
+        signal: 2,
+      })
+    }
+
+    if (onOpenWords && items.length > 0) {
+      items.push({
+        id: 'open-words-modal',
+        label: '前往全局词表维护',
+        reason: '打开 NeoLex v2 语法高亮词表编辑器，查看并批量管理长期生效的自定义识别词。',
+        signal: 1,
+      })
+    }
+    return items
+  }, [meta, media, title, isFile, appliedWords.length, mergeGlobalWords, onOpenWords])
+
+  const handleAcceptRecognizeRecommendation = (optionId: string) => {
+    if (optionId === 'add-replace-rule') {
+      const base = (meta?.title || title.trim()).replace(/\s+/g, ' ').slice(0, 60)
+      const draftLine = `${base} => 正确片名 {[tmdbid=0;type=tv]}`
+      setCustomWords(prev => (prev.trim() ? `${prev.trim()}\n${draftLine}` : draftLine))
+      toast.info('已填入临时替换词模板，修改后点击「开始识别」验证')
+      return
+    }
+    if (optionId === 'anchor-tmdb' && media?.tmdb_id) {
+      const base = (meta?.title || media.title || title.trim()).replace(/\s+/g, ' ').slice(0, 60)
+      const typeToken = media.type === '电视剧' ? 'tv' : 'movie'
+      const anchorLine = `${base} => ${media.title || base} {[tmdbid=${media.tmdb_id};type=${typeToken}]}`
+      setCustomWords(prev => (prev.trim() ? `${prev.trim()}\n${anchorLine}` : anchorLine))
+      toast.success('已生成 TMDB 精准锚点词至临时词表')
+      return
+    }
+    if (optionId === 'toggle-file-mode') {
+      setIsFile(true)
+      toast.info('已切换为文件路径模式，请重新点击「开始识别」')
+      return
+    }
+    if (optionId === 'enable-global-words') {
+      setMergeGlobalWords(true)
+      toast.info('已开启叠加全局词表')
+      return
+    }
+    if (optionId === 'open-words-modal' && onOpenWords) {
+      onOpenWords()
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[65rem]">
@@ -498,6 +601,11 @@ function RecognizeModal({
             >
               {recognizeMut.isPending && !meta ? (
                 <div className="space-y-4" aria-busy="true" aria-label="正在识别名称">
+                  <ThinkingLoader
+                    phases={['正在分词与清洗文件名', '执行 NeoLex v2 词法与模型解析', '匹配 TMDB 媒体与生成整理路径']}
+                    interval={900}
+                    size="sm"
+                  />
                   <Well padding="sm" className="flex items-center gap-3">
                     <Skeleton className="w-[56px] h-[84px] rounded-lg shrink-0" />
                     <div className="flex-1 min-w-0 space-y-2">
@@ -530,6 +638,13 @@ function RecognizeModal({
                 </div>
               ) : (
                 <div className={cn('space-y-4 transition-opacity duration-150', recognizeMut.isPending && 'opacity-65')}>
+                  {recognizeMut.isPending && (
+                    <ThinkingLoader
+                      phases={['重新执行 NeoLex v2 解析', '刷新 TMDB 匹配与整理路径']}
+                      interval={900}
+                      size="sm"
+                    />
+                  )}
                   {/* 1. 媒体匹配 Hero 卡片（整卡语义化按钮，无嵌套 button，移动端零挤压） */}
                   {media && (
                     <button
@@ -696,6 +811,31 @@ function RecognizeModal({
                       <div className="text-xs text-[var(--fg-muted)]">暂无可用的重命名路径预览</div>
                     )}
                   </Well>
+
+                  {/* 5. 纠偏与锚点智能建议（SmartRecommendation） */}
+                  {recognizeRecommendations.length > 0 && (
+                    <SmartRecommendation
+                      title="识别纠偏与词表建议"
+                      options={recognizeRecommendations}
+                      onAccept={opt => handleAcceptRecognizeRecommendation(opt.id)}
+                      className="max-w-none"
+                    />
+                  )}
+
+                  {/* 6. 识别结果快捷操作栏：复制完整诊断摘要 / 重跑识别 */}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="mp-text-ui text-[var(--fg-muted)]">快捷操作：复制诊断摘要或重新识别</span>
+                    <MessageActions
+                      quiet={false}
+                      actions={['copy', 'regenerate']}
+                      text={recognizeSummaryText}
+                      regenerating={recognizeMut.isPending}
+                      onCopy={() => toast.success('识别诊断摘要已复制')}
+                      onRegenerate={() => submitRecognize()}
+                      label="识别结果操作"
+                      className="w-auto"
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -1480,6 +1620,44 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
     result?.decision?.reject_reasons?.join('；') ||
     result?.filter_trace?.reject_reason
 
+  const ruleTestSummaryText = useMemo(() => {
+    if (!result) return ''
+    const lines = [
+      `测试标题：${title.trim()}`,
+      subtitle.trim() ? `副标题：${subtitle.trim()}` : '',
+      `规则组：${profile || '默认规则组'}`,
+      `结果：${result.matched ? '通过过滤' : '已被拦截'}`,
+      decision?.tier_name ? `L2 档位：${decision.tier_name}` : '',
+      typeof decision?.l3_score === 'number' ? `L3 得分：${decision.l3_score}` : '',
+      typeof result.priority === 'number' ? `编码优先级：#${result.priority}` : '',
+      rejectReason ? `拦截原因：${rejectReason}` : '',
+      ...traces.map(tr => `[${tr.layer || 'L3'}] ${tr.label || tr.rule_id || '规则项'}: ${tr.passed === false ? '未通过' : '命中'}${tr.reason ? ` (${tr.reason})` : ''}`),
+    ].filter(Boolean)
+    return lines.join('\n')
+  }, [result, title, subtitle, profile, decision, rejectReason, traces])
+
+  const ruleTestRecommendations = useMemo(() => {
+    if (!result || result.matched) return []
+    const opts: Array<{ id: string; label: string; reason: string; signal: 0 | 1 | 2 | 3 }> = []
+    if (profile) {
+      opts.push({
+        id: 'try-default-profile',
+        label: '切换默认规则组对比',
+        reason: `当前规则组「${profile}」已拦截该资源${rejectReason ? `（${rejectReason}）` : ''}，可切回默认规则组排查是否为自定义门槛过严。`,
+        signal: 3,
+      })
+    }
+    if (subtitle.trim()) {
+      opts.push({
+        id: 'clear-subtitle',
+        label: '清空副标题隔离验证',
+        reason: '副标题可能触发了屏蔽词或字幕语言排斥，清空副标题后可定位拦截是否来源于副标题。',
+        signal: 2,
+      })
+    }
+    return opts
+  }, [result, profile, rejectReason, subtitle])
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
@@ -1515,7 +1693,16 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                 />
               </div>
             </div>
-            <div className="flex justify-end">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                {testMut.isPending && (
+                  <ThinkingLoader
+                    phases={['解析种子标题与副标题', '评估 L1 硬门槛与 L2 档位', '计算 L3 优先级透明账单']}
+                    interval={800}
+                    size="sm"
+                  />
+                )}
+              </div>
               <Button
                 variant="primary"
                 size="sm"
@@ -1584,6 +1771,39 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                   </div>
                 </div>
               )}
+
+              {ruleTestRecommendations.length > 0 && (
+                <SmartRecommendation
+                  title="拦截排查建议"
+                  options={ruleTestRecommendations}
+                  className="max-w-none"
+                  onAccept={opt => {
+                    if (opt.id === 'try-default-profile') {
+                      setProfile('')
+                      toast.info('已切换为默认规则组，可重新执行测试对比')
+                    } else if (opt.id === 'clear-subtitle') {
+                      setSubtitle('')
+                      toast.info('已清空副标题，可重新执行测试对比')
+                    }
+                  }}
+                />
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="mp-text-ui text-[var(--fg-muted)]">复制裁决账单或重新执行测试</span>
+                <MessageActions
+                  quiet={false}
+                  actions={['copy', 'regenerate']}
+                  text={ruleTestSummaryText}
+                  regenerating={testMut.isPending}
+                  onCopy={() => toast.success('规则测试账单已复制')}
+                  onRegenerate={() => {
+                    if (title.trim() && !testMut.isPending) testMut.mutate()
+                  }}
+                  label="规则测试结果操作"
+                  className="w-auto"
+                />
+              </div>
             </div>
           )}
         </DialogBody>

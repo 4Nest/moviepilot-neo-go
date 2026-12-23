@@ -88,6 +88,13 @@ spacing:
   sm: "8px"
   md: "12px"
   lg: "16px"
+affectui:
+  style: "clean"
+  registry: "web/components.json (@affectui -> https://www.affectui.com/r/{name}.json)"
+  vendorDir: "web/src/components/ui"
+  itemCount: 75
+  tokens: "36 --aui-* tokens bound to dark (:root, html.dark) & light (html.light) in web/src/design-system/tokens.css"
+  easing: "cubic-bezier(0.22, 1, 0.36, 1)"
   xl: "20px"
   2xl: "24px"
 components:

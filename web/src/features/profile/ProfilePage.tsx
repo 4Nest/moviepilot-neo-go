@@ -11,7 +11,6 @@ import {
   EyeOff,
   Fingerprint,
   KeyRound,
-  Loader2,
   Lock,
   LogOut,
   MessageSquare,
@@ -28,6 +27,8 @@ import {
   User as UserIcon,
 } from 'lucide-react'
 import {
+  AuiBadge,
+  Avatar,
   Badge,
   Button,
   CodeBlock,
@@ -41,15 +42,19 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Dropzone,
   EmptyState,
   InlineNote,
   Input,
   Label,
   NumberInput,
+  OtpInput,
   PageTitle,
   QueryErrorState,
   Skeleton,
+  Spinner,
   Surface,
+  TeamInvite,
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -192,7 +197,7 @@ export default function ProfilePage() {
   const setUser = useAuthStore(s => s.setUser)
   const logout = useAuthStore(s => s.logout)
   const setCustomizerOpen = useUIStore(s => s.setCustomizerOpen)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const avatarDropzoneRef = useRef<HTMLDivElement | null>(null)
 
   const initialBase = readProfileBaseline(user)
   const [nickname, setNickname] = useState(initialBase.nickname)
@@ -653,11 +658,6 @@ export default function ProfilePage() {
     (typeof activeUser?.settings?.nickname === 'string' ? activeUser.settings.nickname : '') ||
     activeUser?.name ||
     'admin'
-  const avatarInitial = displayName.trim().slice(0, 1).toUpperCase() || 'A'
-  const [avatarFailed, setAvatarFailed] = useState(false)
-  useEffect(() => {
-    setAvatarFailed(false)
-  }, [activeUser?.avatar])
 
   const mcpKeys = mcpKeysQ.data || []
   const passkeys = passkeysQ.data || []
@@ -699,15 +699,19 @@ export default function ProfilePage() {
     closeCreatedKeyDialog()
   }
 
-  const handleAvatarFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    e.target.value = ''
+  const handleAvatarFilesSelected = (files: File[]) => {
+    const file = files[0]
     if (!file) return
     if (file.size > 2 * 1024 * 1024) {
       toast.warning('头像图片不能超过 2MB')
       return
     }
     uploadAvatarMut.mutate(file)
+  }
+
+  const triggerAvatarPicker = () => {
+    const input = avatarDropzoneRef.current?.querySelector<HTMLInputElement>('input[type="file"]')
+    input?.click()
   }
 
   // 若首次加载用户信息报错且本地无缓存用户，展示整页错误与重试态
@@ -756,37 +760,33 @@ export default function ProfilePage() {
           ) : (
             <>
               <div className="p-5 flex flex-col items-center text-center">
-                {/* 96px 圆形头像 */}
+                {/* 96px 圆形头像（对齐 affectUI Avatar 并保留 .mp-privacy-media） */}
                 <div className="relative group">
-                  <div className="h-[96px] w-[96px] rounded-full overflow-hidden border-2 border-[var(--border-strong)] bg-[var(--accent-soft)] flex items-center justify-center">
-                    {activeUser?.avatar && !avatarFailed ? (
-                      <img
-                        src={activeUser.avatar}
-                        alt={displayName}
-                        loading="lazy"
-                        decoding="async"
-                        onError={() => setAvatarFailed(true)}
-                        className="h-full w-full object-cover mp-privacy-media"
-                      />
-                    ) : (
-                      <span className="mp-type-hero font-semibold text-[var(--accent-text)] select-none mp-privacy">
-                        {avatarInitial}
-                      </span>
+                  <Avatar
+                    name={displayName}
+                    seed={activeUser?.name || displayName}
+                    src={activeUser?.avatar || undefined}
+                    size={40}
+                    shape="circle"
+                    status="online"
+                    className={cn(
+                      '!w-[96px] !h-[96px] [--s:96px] [--fs:32px] [--dot:16px]',
+                      activeUser?.avatar ? 'mp-privacy-media' : 'mp-privacy',
                     )}
-                  </div>
+                  />
                   <TooltipProvider delayDuration={200}>
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <button
                           type="button"
                           disabled={uploadAvatarMut.isPending}
-                          onClick={() => fileInputRef.current?.click()}
+                          onClick={triggerAvatarPicker}
                           title="更换头像"
                           aria-label="更换头像"
                           className="mp-touch-target absolute right-0 bottom-0 h-7 w-7 rounded-full bg-[var(--accent-primary)] text-white border-2 border-[var(--bg-surface)] inline-flex items-center justify-center hover:brightness-110 transition-[filter,background-color] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           {uploadAvatarMut.isPending ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <Spinner size={14} />
                           ) : (
                             <Camera className="h-3.5 w-3.5" />
                           )}
@@ -795,13 +795,16 @@ export default function ProfilePage() {
                       <TooltipContent side="bottom">更换头像</TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    aria-label="选择头像图片"
+                </div>
+
+                <div ref={avatarDropzoneRef} className="mt-3 w-full">
+                  <Dropzone
+                    compact
                     accept="image/png,image/jpeg,image/webp,image/gif"
-                    onChange={handleAvatarFileChange}
-                    className="hidden"
+                    title="拖拽或点击更换头像"
+                    ariaLabel="选择头像图片"
+                    loading={uploadAvatarMut.isPending}
+                    onFilesSelected={handleAvatarFilesSelected}
                   />
                 </div>
 
@@ -1207,14 +1210,15 @@ export default function ProfilePage() {
                           {item.is_expired ? <Badge tone="err">已过期</Badge> : <Badge tone="ok">有效</Badge>}
                           {Array.isArray(item.scopes) &&
                             item.scopes.map(sc => (
-                              <Badge
+                              <AuiBadge
                                 key={sc}
-                                tone={sc === 'admin' ? 'accent' : 'neutral'}
+                                tone={sc === 'admin' ? 'purple' : 'neutral'}
+                                size="sm"
                                 title={MCP_SCOPE_LABELS[sc] ? `${MCP_SCOPE_LABELS[sc]} (${sc})` : sc}
-                                className="font-mono"
+                                className="rounded-md mp-text-ui font-medium font-mono"
                               >
                                 {sc}
-                              </Badge>
+                              </AuiBadge>
                             ))}
                         </div>
                         <div className="mt-0.5 text-xs text-[var(--fg-muted)] tabular-nums">
@@ -1309,8 +1313,31 @@ export default function ProfilePage() {
                   className="py-5"
                 />
               ) : passkeys.length === 0 ? (
-                <Well padding="sm" className="text-xs text-[var(--fg-muted)]">
-                  暂未绑定 Passkey 设备
+                <Well padding="sm" className="flex flex-col sm:flex-row items-center gap-4">
+                  <TeamInvite
+                    className="max-w-[180px] shrink-0"
+                    label="多设备与家庭成员通行密钥协同示意"
+                    avatars={[
+                      {
+                        name: displayName,
+                        src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%236C5AE0"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">A</text></svg>',
+                      },
+                      {
+                        name: 'Touch ID',
+                        src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%23147437"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">M</text></svg>',
+                      },
+                      {
+                        name: '新设备',
+                        src: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%232563EB"/><text x="32" y="40" font-size="24" text-anchor="middle" fill="white" font-family="sans-serif">P</text></svg>',
+                      },
+                    ]}
+                  />
+                  <div className="space-y-1 text-center sm:text-left">
+                    <div className="text-xs font-medium text-[var(--fg-primary)]">暂未绑定 Passkey 设备</div>
+                    <p className="text-xs text-[var(--fg-muted)] leading-5">
+                      点击上方「注册 Passkey」即可绑定 MacBook Touch ID、iPhone 面容 ID 或硬件安全密钥。
+                    </p>
+                  </div>
                 </Well>
               ) : (
                 <Well padding="none" className="divide-y divide-[var(--mp-hairline)] overflow-hidden">
@@ -1666,17 +1693,17 @@ export default function ProfilePage() {
                   </div>
                 </Well>
               )}
-              <div>
+              <div className="space-y-2">
                 <Label htmlFor={`${uid}-otp-code`}>6 位验证码</Label>
-                <Input
-                  id={`${uid}-otp-code`}
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
+                <OtpInput
+                  length={6}
+                  numeric
+                  separator
                   value={otpCode}
-                  onChange={e => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="输入验证器显示的 6 位数字"
-                  className="font-mono tracking-[0.2em]"
+                  onChange={code => setOtpCode(code.replace(/\D/g, '').slice(0, 6))}
+                  status={verifyOtpMut.isPending ? 'verifying' : 'idle'}
+                  label="6 位验证码"
+                  align="center"
                 />
               </div>
             </DialogBody>

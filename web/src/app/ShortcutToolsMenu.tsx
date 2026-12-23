@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { ChevronDown, Pin, Wrench } from 'lucide-react'
+import { ChevronDown, Command, Pin, Wrench } from 'lucide-react'
 import {
+  Kbd,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -20,9 +21,11 @@ import { SHORTCUT_TOOLS, type ShortcutTool } from './shortcutTools'
  */
 export function ShortcutToolsMenu({
   onRunTool,
+  onOpenCommandMenu,
   className,
 }: {
   onRunTool: (tool: ShortcutTool) => void
+  onOpenCommandMenu?: () => void
   className?: string
 }) {
   const [open, setOpen] = useState(false)
@@ -88,15 +91,31 @@ export function ShortcutToolsMenu({
         <PopoverContent align="end" className="w-[min(340px,calc(100vw-24px))] p-1.5">
           <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 pb-2 border-b border-[var(--border-subtle)]">
             <span className="mp-text-ui font-medium text-[var(--fg-muted)]">快捷工具</span>
-            {!isDefaultPinned && (
-              <button
-                type="button"
-                onClick={resetPinnedShortcutTools}
-                className="mp-text-ui font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
-              >
-                恢复默认
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {onOpenCommandMenu && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false)
+                    onOpenCommandMenu()
+                  }}
+                  className="inline-flex items-center gap-1 mp-text-ui font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+                >
+                  <Command className="h-3 w-3" />
+                  <span>命令面板</span>
+                  <Kbd keys={['mod', 'shift', 'K']} size="sm" />
+                </button>
+              )}
+              {!isDefaultPinned && (
+                <button
+                  type="button"
+                  onClick={resetPinnedShortcutTools}
+                  className="mp-text-ui font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                >
+                  恢复默认
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="py-1 space-y-0.5">

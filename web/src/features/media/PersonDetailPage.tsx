@@ -9,6 +9,7 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   Skeleton,
+  TextReveal,
   Well,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -269,9 +270,12 @@ export default function PersonDetailPage() {
 
         <div className="min-w-0 flex-1 space-y-2 text-center md:text-left">
           <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
-            <h1 className="mp-type-hero text-[var(--fg-primary)]">
-              {person.name || decodeURIComponent(id)}
-            </h1>
+            <TextReveal
+              as="h1"
+              by="char"
+              text={person.name || decodeURIComponent(id)}
+              className="mp-type-hero text-[var(--fg-primary)]"
+            />
             {person.known_for_department && (
               <Badge tone="accent" className="text-xs">
                 {formatDepartmentLabel(person.known_for_department)}

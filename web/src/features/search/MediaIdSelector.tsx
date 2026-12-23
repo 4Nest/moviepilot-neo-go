@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Film, Loader2, Search, X } from 'lucide-react'
+import { Film, Search, X } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -12,6 +12,7 @@ import {
   EmptyState,
   Input,
   QueryErrorState,
+  ThinkingLoader,
   cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -203,9 +204,12 @@ export function MediaIdSelectorDialog({
 
         <DialogBody className="p-0 min-h-[240px]">
           {loading ? (
-            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              正在从 {sourceLabel} 检索媒体...
+            <div className="py-12 flex items-center justify-center">
+              <ThinkingLoader
+                variant="plain"
+                size="sm"
+                phases={[`正在从 ${sourceLabel} 检索媒体...`, '正在匹配影视元数据...']}
+              />
             </div>
           ) : searchError ? (
             <QueryErrorState

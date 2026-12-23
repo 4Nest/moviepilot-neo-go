@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -11,7 +11,6 @@ import {
   HardDrive,
   Link2,
   Trash2,
-  Upload,
 } from 'lucide-react'
 import {
   Badge,
@@ -25,6 +24,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Dropzone,
   Input,
   Label,
   Popover,
@@ -232,8 +232,6 @@ export function AddDownloadDialog({
   const [manualCategory, setManualCategory] = useState('')
   const [manualLabels, setManualLabels] = useState('')
   const [torrentFiles, setTorrentFiles] = useState<ManualTorrentFile[]>([])
-  const [draggingOver, setDraggingOver] = useState(false)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   // 高级媒体绑定
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -306,7 +304,6 @@ export function AddDownloadDialog({
     setManualCategory('')
     setManualLabels('')
     setTorrentFiles([])
-    setDraggingOver(false)
     setAdvancedOpen(false)
     setMediaSource('themoviedb')
     setMediaId('')
@@ -450,15 +447,6 @@ export function AddDownloadDialog({
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '读取种子文件失败')
-    }
-  }
-
-  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setDraggingOver(false)
-    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-      void handleFilesSelected(e.dataTransfer.files)
     }
   }
 
@@ -794,54 +782,16 @@ export function AddDownloadDialog({
                     </div>
                   ) : (
                     <div key="manual-file" className="space-y-3 mp-anim-tab-in">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
+                      <Dropzone
                         accept=".torrent,application/x-bittorrent"
                         multiple
-                        className="hidden"
-                        aria-label="选择 .torrent 种子文件"
-                        onChange={e => {
-                          if (e.target.files && e.target.files.length > 0) {
-                            void handleFilesSelected(e.target.files)
-                          }
-                          e.target.value = ''
+                        ariaLabel="选择 .torrent 种子文件"
+                        title="点击选择或拖拽 .torrent 文件到此处"
+                        description="支持单选或多选批量上传，读取后安全推送至下载器"
+                        onFilesSelected={files => {
+                          void handleFilesSelected(files)
                         }}
                       />
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => fileInputRef.current?.click()}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            fileInputRef.current?.click()
-                          }
-                        }}
-                        onDragOver={e => {
-                          e.preventDefault()
-                          setDraggingOver(true)
-                        }}
-                        onDragLeave={e => {
-                          e.preventDefault()
-                          setDraggingOver(false)
-                        }}
-                        onDrop={handleDropFiles}
-                        className={cn(
-                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-[background-color,border-color,color] duration-150 cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-2',
-                          draggingOver
-                            ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] scale-[1.005]'
-                            : 'border-[var(--border-strong)] bg-[var(--surface-recessed)] hover:border-[var(--accent-primary)]/60 hover:bg-[var(--tile-hover-bg)]',
-                        )}
-                      >
-                        <Upload className="h-6 w-6 mx-auto mb-2 text-[var(--accent-text)]" />
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)]">
-                          点击选择或拖拽 .torrent 文件到此处
-                        </div>
-                        <div className="mt-1 text-xs text-[var(--fg-muted)]">
-                          支持单选或多选批量上传，读取后安全推送至下载器
-                        </div>
-                      </div>
 
                       {torrentFiles.length > 0 && (
                         <div className="mp-well overflow-hidden mp-anim-fade-in">

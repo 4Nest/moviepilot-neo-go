@@ -7,6 +7,7 @@ import {
   InlineNote,
   Input,
   Label,
+  NumberTicker,
   QueryErrorState,
   Select,
   Skeleton,
@@ -17,6 +18,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  TagInput,
   Textarea,
   UnsavedChangesBar,
   cn,
@@ -742,6 +744,23 @@ export function DeclarativeRenderer({
                           </div>
                         )}
                       </div>
+                    ) : field.type === 'tags' ? (
+                      <TagInput
+                        id={fieldId}
+                        value={
+                          Array.isArray(val)
+                            ? val.map(String).filter(Boolean)
+                            : typeof val === 'string' && val.trim()
+                              ? val
+                                  .split(/[,，\n]+/)
+                                  .map(s => s.trim())
+                                  .filter(Boolean)
+                              : []
+                        }
+                        onChange={nextTags => updateFieldValue(sec.id, field.key, nextTags)}
+                        placeholder={field.placeholder || '输入后按回车或逗号添加标签'}
+                        error={fieldError}
+                      />
                     ) : (
                       <Input
                         id={fieldId}
@@ -762,9 +781,7 @@ export function DeclarativeRenderer({
                               ? e.target.value === ''
                                 ? ''
                                 : Number(e.target.value)
-                              : field.type === 'tags'
-                                ? e.target.value.split(',').map(s => s.trim()).filter(Boolean)
-                                : e.target.value,
+                              : e.target.value,
                           )
                         }
                       />
@@ -837,38 +854,42 @@ export function DeclarativeRenderer({
         const rows = sec.kind === 'dry_run_table' && dryRunRows ? dryRunRows : dynamicRows[sec.id] || sec.rows || []
         const cols = sec.columns || []
         return (
-          <Surface key={sec.id} padding="none" className="overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+          <Surface
+            key={sec.id}
+            padding="none"
+            className="overflow-x-auto rounded-[var(--aui-radius-lg,12px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))] [box-shadow:var(--aui-shadow-card,var(--card-shadow))]"
+          >
+            <div className="px-4 py-3 border-b border-[var(--aui-border,var(--border-hairline))] flex items-center justify-between gap-2">
               <div>
-                {sec.title && <h3 className="text-sm font-semibold text-[var(--fg-primary)]">{sec.title}</h3>}
-                {sec.description && <p className="text-xs text-[var(--fg-muted)]">{sec.description}</p>}
+                {sec.title && <h3 className="text-sm font-semibold text-[var(--aui-ink,var(--fg-primary))]">{sec.title}</h3>}
+                {sec.description && <p className="text-xs text-[var(--aui-muted,var(--fg-muted))]">{sec.description}</p>}
               </div>
               {sec.kind === 'dry_run_table' && <Badge tone="warn">Dry-Run 模拟预演</Badge>}
             </div>
-            <table className="w-full text-left border-collapse">
+            <table className="w-full text-left border-collapse text-[var(--aui-ink,var(--fg-primary))]">
               <thead>
-                <tr className="bg-[var(--bg-sidebar)] border-b border-[var(--border-hairline)]">
+                <tr className="bg-[var(--aui-subtle,var(--bg-sidebar))] border-b border-[var(--aui-border,var(--border-hairline))]">
                   {cols.map(col => (
-                    <th key={col.key} className="px-3.5 py-2 mp-text-ui font-medium text-[var(--fg-muted)] whitespace-nowrap">
+                    <th key={col.key} className="px-3.5 py-2 mp-text-ui font-medium text-[var(--aui-muted,var(--fg-muted))] whitespace-nowrap">
                       {col.label}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody className="divide-y divide-[var(--aui-border,var(--border-hairline))]">
                 {rows.length === 0 ? (
                   <tr>
-                    <td colSpan={Math.max(1, cols.length)} className="px-4 py-8 text-center text-xs text-[var(--fg-muted)]">
+                    <td colSpan={Math.max(1, cols.length)} className="px-4 py-8 text-center text-xs text-[var(--aui-muted,var(--fg-muted))]">
                       {sec.empty_text || '暂无记录'}
                     </td>
                   </tr>
                 ) : (
                   rows.map((row, idx) => (
-                    <tr key={idx} className="hover:bg-[var(--bg-elevated)]/60">
+                    <tr key={idx} className="hover:bg-[var(--aui-subtle,var(--bg-elevated))] transition-colors">
                       {cols.map(col => (
                         <td
                           key={col.key}
-                          className={`px-3.5 py-2 text-[13px] text-[var(--fg-primary)] ${col.mono ? 'font-mono text-xs tabular-nums' : ''}`}
+                          className={`px-3.5 py-2 text-[13px] text-[var(--aui-ink,var(--fg-primary))] ${col.mono ? 'font-mono text-xs tabular-nums' : ''}`}
                         >
                           {renderCell(col, row[col.key])}
                         </td>
@@ -926,19 +947,33 @@ export function DeclarativeRenderer({
 
       {schema.kpis && schema.kpis.length > 0 && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {schema.kpis.map(kpi => (
-            <Surface key={kpi.id} padding="md">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-[var(--fg-muted)]">{kpi.label}</span>
-                <StatusDot status={mapTone(kpi.tone)} />
-              </div>
-              <div className="mt-1.5 text-xl font-semibold tabular-nums text-[var(--fg-primary)]">
-                {kpi.value}
-                {kpi.unit && <span className="ml-1 text-xs font-normal text-[var(--fg-muted)]">{kpi.unit}</span>}
-              </div>
-              {kpi.hint && <div className="mt-1 text-xs text-[var(--fg-secondary)]">{kpi.hint}</div>}
-            </Surface>
-          ))}
+          {schema.kpis.map(kpi => {
+            const rawVal = String(kpi.value ?? '').trim()
+            const isNumeric = /^-?\d+(\.\d+)?$/.test(rawVal)
+            const numericVal = isNumeric ? Number(rawVal) : NaN
+            const decimals = isNumeric && rawVal.includes('.') ? rawVal.split('.')[1].length : 0
+            return (
+              <Surface
+                key={kpi.id}
+                padding="md"
+                className="rounded-[var(--aui-radius-lg,12px)] border border-[var(--aui-border,var(--border-hairline))] bg-[var(--aui-surface,var(--bg-surface))]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-[var(--aui-muted,var(--fg-muted))]">{kpi.label}</span>
+                  <StatusDot status={mapTone(kpi.tone)} />
+                </div>
+                <div className="mt-1.5 text-xl font-semibold tabular-nums text-[var(--aui-ink,var(--fg-primary))]">
+                  {isNumeric && Number.isFinite(numericVal) ? (
+                    <NumberTicker value={numericVal} format={{ maximumFractionDigits: decimals }} />
+                  ) : (
+                    kpi.value
+                  )}
+                  {kpi.unit && <span className="ml-1 text-xs font-normal text-[var(--aui-muted,var(--fg-muted))]">{kpi.unit}</span>}
+                </div>
+                {kpi.hint && <div className="mt-1 text-xs text-[var(--fg-secondary)]">{kpi.hint}</div>}
+              </Surface>
+            )
+          })}
         </div>
       )}
 

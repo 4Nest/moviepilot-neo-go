@@ -19,7 +19,6 @@ import {
   History,
   Layers,
   LayoutGrid,
-  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -37,6 +36,7 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  AuiBadge,
   Badge,
   Button,
   Checkbox,
@@ -62,6 +62,7 @@ import {
   SearchInput,
   SegmentedControl,
   Skeleton,
+  Spinner,
   StatusDot,
   Surface,
   cn,
@@ -1201,10 +1202,9 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               <StatusDot status={stateMeta.dot} pulse={stateMeta.pulse} />
               <span className="text-xs font-medium text-[var(--fg-primary)]">{stateMeta.label}</span>
               {rowSearchStatus && (
-                <Badge tone="info" className="inline-flex items-center gap-1">
-                  <Loader2 aria-hidden="true" className="h-2.5 w-2.5 animate-spin" />
+                <AuiBadge tone="info" size="sm" live>
                   {rowSearchStatus === 'running' ? '搜索中' : '排队中'}
-                </Badge>
+                </AuiBadge>
               )}
             </div>
           )
@@ -1364,7 +1364,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 aria-label={`立即搜索 ${sub.name}`}
                 onClick={() => searchNowMut.mutate(sub.id)}
               >
-                {rowSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin text-[var(--status-info)]" /> : <Search className="h-3.5 w-3.5" />}
+                {rowSearching ? <Spinner size={14} className="text-[var(--status-info)]" /> : <Search className="h-3.5 w-3.5" />}
               </Button>
               <Button
                 variant="ghost"
@@ -1401,7 +1401,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                     搜索
                   </DropdownMenuPrimitive.Label>
                   <DropdownMenuItem disabled={rowSearching} onSelect={() => searchNowMut.mutate(sub.id)}>
-                    {rowSearching ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                    {rowSearching ? <Spinner size={14} /> : <Search className="h-3.5 w-3.5" />}
                     {rowSearchStatus === 'running' ? '搜索中…' : rowSearchStatus === 'queued' ? '排队中…' : '仅搜索缺集'}
                   </DropdownMenuItem>
                   <DropdownMenuItem disabled={rowSearchStatus === 'running'} onSelect={() => forceReSearchMut.mutate(sub.id)}>
@@ -1619,7 +1619,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             <DropdownMenuContent align="end">
               {isAdmin && (
                 <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
-                  <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
+                  {refreshMut.isPending ? <Spinner size={14} /> : <RefreshCw className="h-3.5 w-3.5" />}
                   刷新订阅
                 </DropdownMenuItem>
               )}
@@ -1800,7 +1800,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 )}
               >
                 {pSearchStatus ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Spinner size={12} />
                 ) : (
                   <Activity className="h-3 w-3" />
                 )}

@@ -1,7 +1,7 @@
 import React from 'react'
 import { isRouteErrorResponse, useRouteError } from 'react-router-dom'
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Home, RefreshCw } from 'lucide-react'
-import { Button, toast } from '@/design-system'
+import { Button, GridBackground, toast } from '@/design-system'
 import { copyTextToClipboard } from '@/lib/clipboard'
 
 interface ParsedErrorInfo {
@@ -94,58 +94,69 @@ function ErrorFallbackCard({
   }
 
   return (
-    <div
+    <GridBackground
+      size={44}
+      speed={10}
+      fade={76}
       className={
         fullScreen
-          ? 'min-h-screen bg-[var(--bg-canvas)] text-[var(--fg-primary)] flex items-center justify-center p-4'
-          : 'py-12 px-4 flex items-center justify-center'
+          ? 'min-h-screen bg-[var(--bg-canvas)] text-[var(--fg-primary)]'
+          : 'rounded-[16px]'
       }
     >
-      <div className="w-full max-w-[560px] mp-card p-6 space-y-4">
-        <div className="flex items-start gap-3">
-          <span className="h-10 w-10 rounded-[10px] bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center justify-center shrink-0">
-            <AlertTriangle className="h-5 w-5" />
-          </span>
-          <div className="min-w-0 flex-1 space-y-1">
-            <h1 className="text-[16px] font-semibold text-[var(--fg-primary)] leading-snug">{info.title}</h1>
-            <p className="text-[13px] text-[var(--fg-secondary)] leading-relaxed break-words">{info.description}</p>
+      <div
+        className={
+          fullScreen
+            ? 'min-h-screen flex items-center justify-center p-4'
+            : 'py-12 px-4 flex items-center justify-center'
+        }
+      >
+        <div className="w-full max-w-[560px] mp-card p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <span className="h-10 w-10 rounded-[10px] bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center justify-center shrink-0">
+              <AlertTriangle className="h-5 w-5" />
+            </span>
+            <div className="min-w-0 flex-1 space-y-1">
+              <h1 className="text-[16px] font-semibold text-[var(--fg-primary)] leading-snug">{info.title}</h1>
+              <p className="text-[13px] text-[var(--fg-secondary)] leading-relaxed break-words">{info.description}</p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button variant="primary" size="sm" onClick={handleReload}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            {info.isChunkError ? '刷新加载新版' : onReset ? '重试当前视图' : '刷新页面'}
-          </Button>
-          <Button variant="secondary" size="sm" onClick={handleGoHome}>
-            <Home className="h-3.5 w-3.5" />
-            返回仪表板
-          </Button>
-          <Button variant="ghost" size="sm" onClick={() => void handleCopy()}>
-            {copied ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? '已复制报错信息' : '复制报错信息'}
-          </Button>
-        </div>
-
-        {info.detail && (
-          <div className="pt-2 border-t border-[var(--mp-hairline)]">
-            <button
-              type="button"
-              onClick={() => setShowDetail(prev => !prev)}
-              className="inline-flex items-center gap-1 text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
-            >
-              {showDetail ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              <span>{showDetail ? '收起技术详情' : '查看技术详情'}</span>
-            </button>
-            {showDetail && (
-              <pre className="mt-2 p-3 rounded-[8px] bg-[var(--surface-recessed)] border border-[var(--border-subtle)] mp-text-ui font-mono text-[var(--fg-secondary)] overflow-x-auto max-h-[220px] whitespace-pre-wrap break-all">
-                {info.detail}
-              </pre>
-            )}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button variant="primary" size="sm" onClick={handleReload}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {info.isChunkError ? '刷新加载新版' : onReset ? '重试当前视图' : '刷新页面'}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={handleGoHome}>
+              <Home className="h-3.5 w-3.5" />
+              返回仪表板
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void handleCopy()}>
+              {copied ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? '已复制报错信息' : '复制报错信息'}
+            </Button>
           </div>
-        )}
+
+          {info.detail && (
+            <div className="pt-2 border-t border-[var(--mp-hairline)]">
+              <button
+                type="button"
+                onClick={() => setShowDetail(prev => !prev)}
+                className="inline-flex items-center gap-1 text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+              >
+                {showDetail ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                <span>{showDetail ? '收起技术详情' : '查看技术详情'}</span>
+              </button>
+              {showDetail && (
+                <pre className="mt-2 p-3 rounded-[8px] bg-[var(--surface-recessed)] border border-[var(--border-subtle)] mp-text-ui font-mono text-[var(--fg-secondary)] overflow-x-auto max-h-[220px] whitespace-pre-wrap break-all">
+                  {info.detail}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </GridBackground>
   )
 }
 

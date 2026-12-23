@@ -145,7 +145,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
   return (
     <div
       className={cn(
-        'group relative w-[256px] rounded-xl bg-[var(--bg-surface)] border text-left transition-[border-color,box-shadow,background-color] duration-150 select-none',
+        'group relative w-[256px] rounded-[var(--aui-radius-lg,12px)] bg-[var(--aui-surface,var(--bg-surface))] border text-left transition-[border-color,box-shadow,background-color] duration-150 select-none',
         isNote && 'bg-[var(--bg-elevated)]',
         borderClass,
       )}

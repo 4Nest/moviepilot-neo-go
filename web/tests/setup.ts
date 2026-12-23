@@ -1,4 +1,7 @@
 import '@testing-library/jest-dom/vitest'
+import { installAffectUIDomPolyfills } from '@/test/affectuiDomPolyfills'
+
+installAffectUIDomPolyfills()
 
 if (typeof window !== 'undefined') {
   if (!window.matchMedia) {

@@ -15,7 +15,6 @@ import {
   FolderOpen,
   HardDrive,
   ListOrdered,
-  Loader2,
   Search,
   Sparkles,
   Tag,
@@ -40,7 +39,10 @@ import {
   NumberInput,
   SegmentedControl,
   Select,
+  ShimmerText,
+  Spinner,
   Switch,
+  ThinkingLoader,
   cn,
   toast,
 } from '@/design-system'
@@ -1424,7 +1426,7 @@ export function ReorganizeDialog({
                       {rightTab === 'preview' && (
                         <div className="inline-flex items-center gap-1 shrink-0">
                           {livePreview.loading && (
-                            <Loader2 className="h-3 w-3 animate-spin text-[var(--fg-muted)] mr-0.5" />
+                            <Spinner size={12} className="text-[var(--fg-muted)] mr-0.5" />
                           )}
                           <div className="inline-flex items-center rounded-md bg-[var(--bg-surface)] h-7 px-0.5 gap-0.5 mp-text-ui text-[var(--fg-secondary)] tabular-nums">
                             <button
@@ -1474,8 +1476,8 @@ export function ReorganizeDialog({
                         <span>实时重命名预览</span>
                         {livePreview.loading ? (
                           <span className="inline-flex items-center gap-1 mp-text-ui font-normal text-[var(--fg-muted)]">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            解析中
+                            <Spinner size={12} />
+                            <ShimmerText>解析中</ShimmerText>
                           </span>
                         ) : fullLiveTargetPreview ? (
                           <span
@@ -1857,9 +1859,16 @@ export function ReorganizeDialog({
                           </div>
                         ) : (
                           <div className="mp-well px-3 py-2.5 text-xs text-[var(--fg-muted)]">
-                            {livePreview.loading
-                              ? '正在通过 NeoLex 引擎解析重命名路径...'
-                              : '调整左侧参数可实时预览整理后的路径与文件名'}
+                            {livePreview.loading ? (
+                              <ThinkingLoader
+                                variant="plain"
+                                size="sm"
+                                phases={['正在通过 NeoLex 引擎解析重命名路径...', '正在匹配媒体库目标目录...']}
+                                interval={1800}
+                              />
+                            ) : (
+                              '调整左侧参数可实时预览整理后的路径与文件名'
+                            )}
                           </div>
                         )}
                       </div>
