@@ -2080,6 +2080,9 @@ func (s *Server) saveCategoryRawYAML(ctx context.Context, rawContent string) err
 			return err
 		}
 	}
+	if s.deps.StrmWriter != nil {
+		s.deps.StrmWriter.SetProtectedBoundaryDirs(s.collectProtectedLibraryAndStrmRoots(ctx, true))
+	}
 	return nil
 }
 

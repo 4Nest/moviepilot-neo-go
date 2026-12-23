@@ -4475,7 +4475,9 @@ func applyFolderPrefixes(rendered string, mType domain.MediaType, category strin
 		}
 	}
 	if useCategoryFolder && strings.TrimSpace(category) != "" {
-		prefixes = append(prefixes, strings.TrimSpace(category))
+		if segs, ok := domain.SplitCategoryPath(category); ok {
+			prefixes = append(prefixes, segs...)
+		}
 	}
 	if len(prefixes) == 0 {
 		return rendered
@@ -5360,16 +5362,18 @@ func (s *Server) collectProtectedLibraryAndStrmRoots(ctx context.Context, includ
 	catSeen := make(map[string]struct{}, 16)
 	var catDirs []string
 	addCat := func(name string) {
-		n := strings.TrimSpace(name)
-		if n == "" || strings.ContainsAny(n, `/\`) || n == "." || n == ".." {
+		prefixes, ok := domain.CategoryPathPrefixes(name)
+		if !ok {
 			return
 		}
-		key := strings.ToLower(n)
-		if _, dup := catSeen[key]; dup {
-			return
+		for _, p := range prefixes {
+			key := strings.ToLower(p)
+			if _, dup := catSeen[key]; dup {
+				continue
+			}
+			catSeen[key] = struct{}{}
+			catDirs = append(catDirs, p)
 		}
-		catSeen[key] = struct{}{}
-		catDirs = append(catDirs, n)
 	}
 	if s.deps.CategoryMatcher != nil {
 		cfg := s.deps.CategoryMatcher.Config()
@@ -5439,17 +5443,17 @@ func (s *Server) collectProtectedLibraryAndStrmRoots(ctx context.Context, includ
 		}
 	}
 
-	// 为所有媒体库/STRM 基础根追加一级类型目录与二级分类目录边界
+	// 为所有媒体库/STRM 基础根追加一级类型目录与二级分类目录边界（含多级分类的各级中间目录与末级目录）
 	for _, root := range baseRoots {
 		for _, td := range typeDirs {
 			typePath := filepath.Join(root, td)
 			add(typePath)
 			for _, cd := range catDirs {
-				add(filepath.Join(typePath, cd))
+				add(filepath.Join(typePath, filepath.FromSlash(cd)))
 			}
 		}
 		for _, cd := range catDirs {
-			add(filepath.Join(root, cd))
+			add(filepath.Join(root, filepath.FromSlash(cd)))
 		}
 	}
 
