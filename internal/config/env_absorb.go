@@ -956,7 +956,7 @@ func SettingsDomainsMeta() []SettingDomainMeta {
 			Modules: []SettingModuleMeta{
 				{ID: "neolex_words", Title: "Go 词法 (NeoLex v2) 与词表", Description: "四类 CustomIdentifiers、集偏移、内容变体词、自定义制作组与远程词表同步", ConfigKeys: []string{"CustomIdentifiers", "CustomReleaseGroups", "WordsSyncSources"}},
 				{ID: "extmodel_tslm", Title: "外置 TSLM 模型网关", Description: "extmodel Endpoint、5 档协同模式、置信度阈值、熔断与探活", ConfigKeys: []string{"ExtModelConfig"}},
-				{ID: "metadata_category", Title: "元数据源与二级分类", Description: "TMDB / 豆瓣 / Bangumi / TVDB 优先级、刮削开关与内置可视化 category.yaml 编辑", ConfigKeys: []string{"RECOGNIZE_SOURCE", "TMDB_API_KEY", "TMDB_IMAGE_DOMAIN", "ScrapingSwitchs", "CategoryYAML"}},
+				{ID: "metadata_category", Title: "元数据源与二级分类", Description: "TMDB / 豆瓣 / Bangumi / TVDB 优先级、刮削开关与内置可视化二级分类编排", ConfigKeys: []string{"RECOGNIZE_SOURCE", "TMDB_API_KEY", "TMDB_IMAGE_DOMAIN", "ScrapingSwitchs", "CategoryConfig", "CategoryYAML"}},
 			},
 		},
 		{

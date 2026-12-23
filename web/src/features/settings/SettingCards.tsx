@@ -1083,6 +1083,7 @@ export function DirectoryCard({
   directory,
   index,
   storages,
+  categoryOptionsByType,
   defaultExpanded = false,
   saving = false,
   resetVersion = 0,
@@ -1094,6 +1095,7 @@ export function DirectoryCard({
   directory: TransferDirectoryConf
   index: number
   storages: StorageConf[]
+  categoryOptionsByType?: Record<'电影' | '电视剧', string[]>
   defaultExpanded?: boolean
   saving?: boolean
   resetVersion?: number
@@ -1108,6 +1110,7 @@ export function DirectoryCard({
   const [draft, setDraft] = useState<TransferDirectoryConf>(() => structuredClone(directory))
   const [submitting, setSubmitting] = useState(false)
   const [pathPickerField, setPathPickerField] = useState<'download_path' | 'library_path' | 'strm_output_dir' | null>(null)
+  const [categoryPickerOpen, setCategoryPickerOpen] = useState(false)
   const onDirtyChangeRef = useRef(onDirtyChange)
   onDirtyChangeRef.current = onDirtyChange
   const prevDirectoryJsonRef = useRef(JSON.stringify(directory))
@@ -1401,12 +1404,90 @@ export function DirectoryCard({
             </div>
             <div>
               <Label htmlFor={`dir-${index}-category`}>限定二级分类</Label>
-              <Input
-                id={`dir-${index}-category`}
-                value={draft.media_category || ''}
-                onChange={e => updateDraft('media_category', e.target.value)}
-                placeholder="留空不限，如 日番 / 华语电影"
-              />
+              {(() => {
+                const candidateCategories = (() => {
+                  const seen = new Set<string>()
+                  const list: string[] = []
+                  const pushList = (items?: string[]) => {
+                    for (const item of items || []) {
+                      const s = item.trim()
+                      if (!s || seen.has(s)) continue
+                      seen.add(s)
+                      list.push(s)
+                    }
+                  }
+                  if (draft.media_type === '电影') {
+                    pushList(categoryOptionsByType?.电影)
+                  } else if (draft.media_type === '电视剧') {
+                    pushList(categoryOptionsByType?.电视剧)
+                  } else {
+                    pushList(categoryOptionsByType?.电影)
+                    pushList(categoryOptionsByType?.电视剧)
+                  }
+                  return list
+                })()
+                return (
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id={`dir-${index}-category`}
+                      value={draft.media_category || ''}
+                      onChange={e => updateDraft('media_category', e.target.value)}
+                      placeholder="留空不限，如 日番 或 剧集/华语剧集"
+                      className="flex-1"
+                    />
+                    {candidateCategories.length > 0 && (
+                      <Popover open={categoryPickerOpen} onOpenChange={setCategoryPickerOpen}>
+                        <PopoverTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="secondary"
+                            aria-label="选择二级分类"
+                            title="从已配置的二级分类中选择"
+                          >
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          </Button>
+                        </PopoverTrigger>
+                        <PopoverContent align="end" className="w-56 p-2 space-y-1 max-h-60 overflow-y-auto">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateDraft('media_category', '')
+                              setCategoryPickerOpen(false)
+                            }}
+                            className={cn(
+                              'w-full text-left px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors',
+                              !draft.media_category
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                            )}
+                          >
+                            全部（不限分类）
+                          </button>
+                          {candidateCategories.map(cat => (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => {
+                                updateDraft('media_category', cat)
+                                setCategoryPickerOpen(false)
+                              }}
+                              className={cn(
+                                'w-full text-left px-2 py-1.5 rounded-md text-xs truncate cursor-pointer transition-colors',
+                                draft.media_category === cat
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                  : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                              )}
+                            >
+                              {cat}
+                            </button>
+                          ))}
+                        </PopoverContent>
+                      </Popover>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
           </div>
 

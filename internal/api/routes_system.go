@@ -2025,74 +2025,85 @@ func (s *Server) handleTSLMStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// readCategoryRawYAML 统一二级分类配置读取：优先读取实时内存/文件权威源 CategoryMatcher.RawYAML()，为空时回退 DB 与磁盘。
-func (s *Server) readCategoryRawYAML(ctx context.Context) (string, metainfo.CategoryConfig) {
+// readCategoryState 统一读取当前生效的二级分类状态（优先实时内存 CategoryMatcher，回退 DB CategoryConfig -> 历史 CategoryYAML -> 内置默认）。
+func (s *Server) readCategoryState(ctx context.Context) (string, metainfo.CategoryConfig, string) {
 	if s.deps.CategoryMatcher != nil {
-		raw := s.deps.CategoryMatcher.RawYAML()
-		if strings.TrimSpace(raw) != "" {
-			return raw, s.deps.CategoryMatcher.Config()
+		cfg := s.deps.CategoryMatcher.Config()
+		if len(cfg.Movie)+len(cfg.TV) > 0 {
+			return s.deps.CategoryMatcher.RawYAML(), cfg, s.deps.CategoryMatcher.Source()
 		}
 	}
-	var rawContent string
 	if s.deps.DB != nil {
-		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "CategoryYAML"); ok {
+		if raw, ok, _ := s.deps.DB.GetConfig(ctx, CategoryConfigKey); ok && raw != nil {
+			if cfg, found, err := metainfo.ParseCategoryConfigFromAny(raw); err == nil && found {
+				return metainfo.RenderCategoryYAML(cfg), cfg, metainfo.CategorySourceDB
+			}
+		}
+		if raw, ok, _ := s.deps.DB.GetConfig(ctx, CategoryYAMLConfigKey); ok && raw != nil {
 			if str, ok := raw.(string); ok && strings.TrimSpace(str) != "" {
-				rawContent = str
+				if parsed, err := metainfo.ParseCategoryYAML(str); err == nil {
+					return str, parsed, metainfo.CategorySourceDB
+				}
 			}
 		}
 	}
-	if rawContent == "" {
-		if b, err := os.ReadFile(s.categoryYAMLPath()); err == nil {
-			rawContent = string(b)
-		}
-	}
-	var cfg metainfo.CategoryConfig
-	if strings.TrimSpace(rawContent) != "" {
-		if parsed, err := metainfo.ParseCategoryYAML(rawContent); err == nil {
-			cfg = parsed
-		}
-	}
-	return rawContent, cfg
+	defCfg := metainfo.DefaultCategoryConfig()
+	return metainfo.RenderCategoryYAML(defCfg), defCfg, metainfo.CategorySourceBuiltin
 }
 
-// saveCategoryRawYAML 统一二级分类配置校验与原子保存：保证 CategoryMatcher 内存/文件与 DB systemconfig("CategoryYAML") 100% 同步。
-func (s *Server) saveCategoryRawYAML(ctx context.Context, rawContent string) error {
-	if _, err := metainfo.ParseCategoryYAML(rawContent); err != nil {
+// saveCategoryConfig 统一二级分类配置校验、数据库单一真源写入、内存热重载、STRM 保护边界刷新与配置事件广播。
+func (s *Server) saveCategoryConfig(ctx context.Context, cfg metainfo.CategoryConfig, rawOverride string) error {
+	clean, err := metainfo.ValidateAndNormalizeCategoryConfig(cfg)
+	if err != nil {
 		return err
 	}
-	var prevYAML string
-	if s.deps.CategoryMatcher != nil {
-		prevYAML = s.deps.CategoryMatcher.RawYAML()
-		if err := s.deps.CategoryMatcher.SaveRawYAML(rawContent); err != nil {
-			return err
-		}
-	}
 	if s.deps.DB != nil {
-		if err := s.deps.DB.SetConfig(ctx, "CategoryYAML", rawContent); err != nil {
-			if s.deps.CategoryMatcher != nil && strings.TrimSpace(prevYAML) != "" {
-				_ = s.deps.CategoryMatcher.SaveRawYAML(prevYAML)
-			}
-			return fmt.Errorf("同步写入数据库失败: %w", err)
+		payload := metainfo.CategoryConfigPayload{
+			Version: 1,
+			Movie:   clean.Movie,
+			TV:      clean.TV,
+		}
+		if err := s.deps.DB.SetConfig(ctx, CategoryConfigKey, payload); err != nil {
+			return fmt.Errorf("写入数据库二级分类配置失败: %w", err)
 		}
 	}
-	if s.deps.CategoryMatcher == nil {
-		if err := os.WriteFile(s.categoryYAMLPath(), []byte(rawContent), 0o644); err != nil {
-			return err
+	if s.deps.CategoryMatcher != nil {
+		if strings.TrimSpace(rawOverride) != "" {
+			if err := s.deps.CategoryMatcher.SaveRawYAML(rawOverride); err != nil {
+				return err
+			}
+		} else {
+			if err := s.deps.CategoryMatcher.SaveConfig(clean); err != nil {
+				return err
+			}
 		}
 	}
 	if s.deps.StrmWriter != nil {
 		s.deps.StrmWriter.SetProtectedBoundaryDirs(s.collectProtectedLibraryAndStrmRoots(ctx, true))
 	}
+	if s.deps.Bus != nil {
+		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": CategoryConfigKey})
+	}
 	return nil
 }
 
+// saveCategoryRawYAML 兼容旧版 YAML 字符串写入入口：校验解析后统一走 saveCategoryConfig 数据库真源与热重载链路。
+func (s *Server) saveCategoryRawYAML(ctx context.Context, rawContent string) error {
+	cfg, err := metainfo.ParseCategoryYAML(rawContent)
+	if err != nil {
+		return err
+	}
+	return s.saveCategoryConfig(ctx, cfg, rawContent)
+}
+
 func (s *Server) handleGetCategoryYAML(w http.ResponseWriter, r *http.Request) {
-	rawYAML, cfg := s.readCategoryRawYAML(r.Context())
+	rawYAML, cfg, source := s.readCategoryState(r.Context())
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data: map[string]any{
 			"yaml":   rawYAML,
 			"config": cfg,
+			"source": source,
 		},
 	})
 }

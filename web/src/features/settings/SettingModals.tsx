@@ -2247,9 +2247,10 @@ export function CategoryYamlModal({ open, onOpenChange }: { open: boolean; onOpe
   return (
     <>
     <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
-      <DialogContent size="lg">
+      <DialogContent size="xl">
         <DialogHeader>
-          <DialogTitle>二级分类策略 (category.yaml)</DialogTitle>
+          <DialogTitle>二级分类策略</DialogTitle>
+          <DialogDescription>内置于数据库并实时热生效，支持多级 `/` 目录路径、可视化条件编排及 V2 YAML 导入导出</DialogDescription>
         </DialogHeader>
         <DialogBody>
           <CategoryYamlEditor onDirtyChange={setYamlDirty} />

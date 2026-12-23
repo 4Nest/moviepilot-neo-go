@@ -23,6 +23,8 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/media/person/credits/{id}", s.RequireUser(s.handlePersonCreditsForProvider(metadata.SourceTMDB)))
 	s.mux.HandleFunc("GET /api/v1/media/category", s.RequireUser(s.handleMediaCategoryRaw))
 	s.mux.HandleFunc("GET /api/v1/media/category/config", s.RequireUser(s.handleMediaCategoryConfig))
+	s.mux.HandleFunc("PUT /api/v1/media/category/config", s.RequireInteractiveAdmin(s.handleMediaCategorySaveConfig))
+	s.mux.HandleFunc("GET /api/v1/media/category/presets", s.RequireUser(s.handleMediaCategoryPresets))
 	s.mux.HandleFunc("GET /api/v1/media/category/config/raw", s.RequireAdmin(s.handleMediaCategoryRaw))
 	s.mux.HandleFunc("PUT /api/v1/media/category/config/raw", s.RequireInteractiveAdmin(s.handleMediaCategorySaveRaw))
 	s.mux.HandleFunc("GET /api/v1/media/{mediaid}", s.RequireUser(s.handleMediaDetail))
@@ -488,32 +490,29 @@ func (s *Server) handleMediaEpisodeGroups(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, []any{})
 }
 
-func (s *Server) categoryYAMLPath() string {
-	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil && s.deps.Config.Bootstrap.ConfigDir != "" {
-		return filepath.Join(s.deps.Config.Bootstrap.ConfigDir, "category.yaml")
-	}
-	return "category.yaml"
-}
-
 func (s *Server) handleMediaCategoryConfig(w http.ResponseWriter, r *http.Request) {
-	_, cfg := s.readCategoryRawYAML(r.Context())
+	_, cfg, source := s.readCategoryState(r.Context())
 	movieMap := make(map[string]any, len(cfg.Movie))
 	movieOrder := make([]string, 0, len(cfg.Movie))
+	movieRules := make([]metainfo.CategoryRule, 0, len(cfg.Movie))
 	for _, item := range cfg.Movie {
 		if item.Name == "" {
 			continue
 		}
 		movieMap[item.Name] = item.Conditions
 		movieOrder = append(movieOrder, item.Name)
+		movieRules = append(movieRules, item)
 	}
 	tvMap := make(map[string]any, len(cfg.TV))
 	tvOrder := make([]string, 0, len(cfg.TV))
+	tvRules := make([]metainfo.CategoryRule, 0, len(cfg.TV))
 	for _, item := range cfg.TV {
 		if item.Name == "" {
 			continue
 		}
 		tvMap[item.Name] = item.Conditions
 		tvOrder = append(tvOrder, item.Name)
+		tvRules = append(tvRules, item)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
@@ -522,12 +521,71 @@ func (s *Server) handleMediaCategoryConfig(w http.ResponseWriter, r *http.Reques
 			"tv":          tvMap,
 			"movie_order": movieOrder,
 			"tv_order":    tvOrder,
+			"movie_rules": movieRules,
+			"tv_rules":    tvRules,
+			"source":      source,
 		},
 	})
 }
 
+func (s *Server) handleMediaCategorySaveConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MovieRules []metainfo.CategoryRule `json:"movie_rules"`
+		TVRules    []metainfo.CategoryRule `json:"tv_rules"`
+		Movie      []metainfo.CategoryRule `json:"movie"`
+		TV         []metainfo.CategoryRule `json:"tv"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "二级分类配置请求体无效")
+		return
+	}
+	movie := req.MovieRules
+	if len(movie) == 0 && len(req.Movie) > 0 {
+		movie = req.Movie
+	}
+	tv := req.TVRules
+	if len(tv) == 0 && len(req.TV) > 0 {
+		tv = req.TV
+	}
+	cfg := metainfo.CategoryConfig{Movie: movie, TV: tv}
+	if err := s.saveCategoryConfig(r.Context(), cfg, ""); err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(r.Context(), "保存结构化二级分类策略失败",
+				"actor", actorFromContext(r.Context()),
+				"error", err.Error(),
+			)
+		}
+		writeDetailError(w, http.StatusBadRequest, "二级分类配置校验失败: "+err.Error())
+		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeSystem).InfoContext(r.Context(), "已保存二级分类策略并实时热生效",
+			"movie_rules", len(movie),
+			"tv_rules", len(tv),
+			"actor", actorFromContext(r.Context()),
+		)
+	}
+	_, savedCfg, source := s.readCategoryState(r.Context())
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "二级分类策略已保存并实时热生效",
+		Data: map[string]any{
+			"movie_rules": savedCfg.Movie,
+			"tv_rules":    savedCfg.TV,
+			"source":      source,
+		},
+	})
+}
+
+func (s *Server) handleMediaCategoryPresets(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data:    metainfo.BuiltinCategoryMetadata(),
+	})
+}
+
 func (s *Server) handleMediaCategoryRaw(w http.ResponseWriter, r *http.Request) {
-	content, _ := s.readCategoryRawYAML(r.Context())
+	content, _, _ := s.readCategoryState(r.Context())
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Data:    map[string]any{"content": content},
@@ -546,7 +604,7 @@ func (s *Server) handleMediaCategorySaveRaw(w http.ResponseWriter, r *http.Reque
 		writeDetailError(w, http.StatusBadRequest, "二级分类 YAML 校验失败: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "category.yaml 已保存并实时热生效"})
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "二级分类策略已保存并实时热生效"})
 }
 
 func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
