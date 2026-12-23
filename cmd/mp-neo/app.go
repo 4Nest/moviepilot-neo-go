@@ -4909,9 +4909,10 @@ func (g *workflowSearchGateway) SearchByTitle(ctx context.Context, title string,
 	}
 	targetSites := g.resolveSites(ctx, sites)
 	items, err := g.searchChain.SearchStream(ctx, chain.SearchChainParams{
-		Keywords:      []string{strings.TrimSpace(title)},
-		SiteIDs:       targetSites,
-		DisableFilter: true,
+		Keywords:        []string{strings.TrimSpace(title)},
+		SiteIDs:         targetSites,
+		MaxPagesPerSite: 1, // 定时工作流按周期增量巡检，仅抓最新第 1 页避免循环翻多页打爆站点触发 429
+		DisableFilter:   true,
 	}, nil)
 	if err != nil {
 		return nil, err
@@ -4926,11 +4927,12 @@ func (g *workflowSearchGateway) SearchByMedia(ctx context.Context, media domain.
 	targetSites := g.resolveSites(ctx, sites)
 	m := media
 	items, err := g.searchChain.SearchStream(ctx, chain.SearchChainParams{
-		Media:         &m,
-		MediaType:     m.Type,
-		Season:        m.Season,
-		SiteIDs:       targetSites,
-		DisableFilter: true,
+		Media:           &m,
+		MediaType:       m.Type,
+		Season:          m.Season,
+		SiteIDs:         targetSites,
+		MaxPagesPerSite: 1, // 工作流媒体检索仅查第 1 页防高频多页翻刷
+		DisableFilter:   true,
 	}, nil)
 	if err != nil {
 		return nil, err
