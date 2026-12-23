@@ -286,6 +286,19 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 		}
 		normalizedEnv["GITHUB_PROXY"] = cleanGHProxy
 	}
+	if rawMPPub, exists := normalizedEnv[MPPublicURLConfigKey]; exists && rawMPPub != nil {
+		mpPubStr, ok := rawMPPub.(string)
+		if !ok {
+			writeDetailError(w, http.StatusBadRequest, "MP_PUBLIC_URL 必须为字符串类型")
+			return
+		}
+		cleanPub, verr := ValidateOptionalPublicBaseURL(mpPubStr)
+		if verr != nil {
+			writeDetailError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+		normalizedEnv[MPPublicURLConfigKey] = cleanPub
+	}
 	succeeded, blocked, ignoredDeprecated, err := s.deps.Config.UpdateEnv(ctx, normalizedEnv)
 	if len(blocked) > 0 {
 		if s.deps.Logs != nil {
@@ -309,10 +322,31 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(succeeded) > 0 {
 		updatedKeys := make([]string, 0, len(succeeded))
+		refreshStrmWriter := false
 		for k := range succeeded {
 			updatedKeys = append(updatedKeys, k)
+			if k == MPPublicURLConfigKey && s.deps.DB != nil {
+				if rawVal, exists := normalizedEnv[MPPublicURLConfigKey]; exists {
+					if rawVal == nil {
+						_ = s.deps.DB.SetConfig(ctx, MPPublicURLConfigKey, "")
+					} else if strVal, ok := rawVal.(string); ok {
+						_ = s.deps.DB.SetConfig(ctx, MPPublicURLConfigKey, strVal)
+					}
+				}
+			}
+			if k == MPPublicURLConfigKey || k == "PUBLIC_URL" || k == "APP_DOMAIN" {
+				refreshStrmWriter = true
+			}
 			s.reloadPhase2OnConfigChange(ctx, k)
 			s.invokeOnConfigSaved(ctx, k)
+		}
+		if refreshStrmWriter && s.deps.StrmWriter != nil && s.deps.DB != nil {
+			rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+			proj := s.deps.StrmWriter.Projector()
+			if strings.TrimSpace(rtCfg.StrmOutputDir) != "" {
+				proj.StrmRoot = rtCfg.StrmOutputDir
+			}
+			s.deps.StrmWriter.UpdateConfig(proj, rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate)
 		}
 		sort.Strings(updatedKeys)
 		if s.deps.Logs != nil {
@@ -642,6 +676,31 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	if val != nil && config.IsStructuredArraySettingKey(key) {
 		val, _ = config.EnsureStructuredItemIDs(key, val)
 	}
+	// U115StrmConfig 若显式携带 public_url，同步写入唯一真相源 MP_PUBLIC_URL 并从 U115StrmConfig 剥离防双处分叉；
+	// 未携带 public_url 字段时保持原 MP_PUBLIC_URL 不被误清空。
+	var syncPublicURL bool
+	var cleanPublicURL string
+	if key == U115StrmConfigKey {
+		if cfgMap, ok := val.(map[string]any); ok {
+			if rawPub, hasPub := cfgMap["public_url"]; hasPub {
+				syncPublicURL = true
+				if rawPub != nil {
+					if pubStr, isStr := rawPub.(string); isStr {
+						cleanPublicURL, _ = ValidateOptionalPublicBaseURL(pubStr)
+					}
+				}
+				delete(cfgMap, "public_url")
+			}
+		}
+	} else if normKey == MPPublicURLConfigKey {
+		if val == nil {
+			val = ""
+		} else if pubStr, isStr := val.(string); isStr {
+			if clean, verr := ValidateOptionalPublicBaseURL(pubStr); verr == nil {
+				val = clean
+			}
+		}
+	}
 	if err := s.deps.DB.SetConfig(ctx, key, val); err != nil {
 		if s.deps.Logs != nil {
 			s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "保存系统配置失败",
@@ -653,12 +712,27 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "写入系统配置失败")
 		return
 	}
+	if syncPublicURL {
+		if _, err := SaveConfiguredPublicURL(ctx, s.deps.DB, cleanPublicURL); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "写入对外访问地址失败")
+			return
+		}
+	}
 	// 若同时存在 Env:<UPPER> 键（由旧 app.env 吸收或 /system/env 写入），同步刷新避免双键阴影
 	if key == upper {
 		envKey := config.EnvConfigKeyPrefix + upper
-		if _, envExists, _ := s.deps.DB.GetConfig(ctx, envKey); envExists {
+		if _, envExists, _ := s.deps.DB.GetConfig(ctx, envKey); envExists || upper == MPPublicURLConfigKey {
 			_ = s.deps.DB.SetConfig(ctx, envKey, val)
 		}
+	}
+	// 立即刷新运行期 StrmWriter，避免在异步 EventBus 消费前产生短暂旧基址窗口
+	if (key == U115StrmConfigKey || normKey == MPPublicURLConfigKey || normKey == "PUBLIC_URL" || normKey == "APP_DOMAIN") && s.deps.StrmWriter != nil {
+		rtCfg := LoadStrmRuntimeConfig(ctx, s.deps.DB, s.deps.DefaultStrmRoot, s.deps.DefaultRedirectBaseURL)
+		proj := s.deps.StrmWriter.Projector()
+		if strings.TrimSpace(rtCfg.StrmOutputDir) != "" {
+			proj.StrmRoot = rtCfg.StrmOutputDir
+		}
+		s.deps.StrmWriter.UpdateConfig(proj, rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate)
 	}
 	// 配置写回后按需热更新 Phase 2 NeoLex v2 词表与三层过滤规则组，并同步刷新通知渠道等运行态驱动
 	if strings.EqualFold(key, "Directories") {
@@ -678,7 +752,14 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": key})
+		if syncPublicURL {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+				"key":  key,
+				"keys": []string{key, MPPublicURLConfigKey},
+			})
+		} else {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": key})
+		}
 	}
 	if s.deps.Logs != nil {
 		attrs := []any{
@@ -853,6 +934,26 @@ func (s *Server) validateSystemSettingValue(ctx context.Context, key string, raw
 		}
 		if errMsg := validateRenameFormatTemplate(tplStr, upperKey == "TV_RENAME_FORMAT"); errMsg != "" {
 			return http.StatusBadRequest, errMsg
+		}
+	case "MP_PUBLIC_URL":
+		pubStr, ok := val.(string)
+		if !ok {
+			return http.StatusBadRequest, "MP_PUBLIC_URL 必须是字符串类型"
+		}
+		if _, err := ValidateOptionalPublicBaseURL(pubStr); err != nil {
+			return http.StatusBadRequest, err.Error()
+		}
+	case "U115STRMCONFIG":
+		if cfgMap, ok := val.(map[string]any); ok {
+			if rawPub, hasPub := cfgMap["public_url"]; hasPub && rawPub != nil {
+				pubStr, isStr := rawPub.(string)
+				if !isStr {
+					return http.StatusBadRequest, "public_url 必须是字符串类型"
+				}
+				if _, err := ValidateOptionalPublicBaseURL(pubStr); err != nil {
+					return http.StatusBadRequest, err.Error()
+				}
+			}
 		}
 	}
 	return 0, ""

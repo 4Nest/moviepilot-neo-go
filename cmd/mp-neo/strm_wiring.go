@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -37,11 +39,66 @@ func buildDefaultRedirectBaseURL(host string, port int) string {
 	return fmt.Sprintf("http://%s:%d/redirect", h, port)
 }
 
+type lanIfaceCandidate struct {
+	Name  string
+	Flags net.Flags
+	IPs   []net.IP
+}
+
+// isVirtualOrContainerIfaceName 判断网卡名称是否属于明显虚拟/容器桥接或隧道接口。
+func isVirtualOrContainerIfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return true
+	}
+	if low == "docker0" || low == "podman0" || low == "virbr0" || low == "cni0" || low == "lxcbr0" {
+		return true
+	}
+	for _, prefix := range []string{
+		"docker", "br-", "veth", "cni", "flannel", "calico", "kube-", "virbr",
+		"podman", "cilium", "weave", "lxcbr", "tun", "tap", "utun", "tailscale", "wg",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectPreferredLANIPv4 从网卡候选列表中选择优先的非虚拟/非容器桥接 IPv4 地址；
+// 若机器或容器内不存在非虚拟网卡（例如仅存在虚拟/桥接网卡），回退至首个可用非回环、非链路本地 IPv4，确保同网段直连不被破坏。
+func selectPreferredLANIPv4(candidates []lanIfaceCandidate) string {
+	var fallbackIP string
+	for _, cand := range candidates {
+		if cand.Flags&net.FlagUp == 0 || cand.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		virtual := isVirtualOrContainerIfaceName(cand.Name)
+		for _, ip := range cand.IPs {
+			if ip == nil {
+				continue
+			}
+			v4 := ip.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			if !virtual {
+				return v4.String()
+			}
+			if fallbackIP == "" {
+				fallbackIP = v4.String()
+			}
+		}
+	}
+	return fallbackIP
+}
+
 func detectPreferredLANIPv4() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
+	candidates := make([]lanIfaceCandidate, 0, len(ifaces))
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -50,19 +107,95 @@ func detectPreferredLANIPv4() string {
 		if aerr != nil {
 			continue
 		}
+		var ips []net.IP
 		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil {
-				continue
+			if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP != nil {
+				ips = append(ips, ipNet.IP)
 			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			return v4.String()
+		}
+		if len(ips) > 0 {
+			candidates = append(candidates, lanIfaceCandidate{
+				Name:  iface.Name,
+				Flags: iface.Flags,
+				IPs:   ips,
+			})
 		}
 	}
-	return ""
+	return selectPreferredLANIPv4(candidates)
+}
+
+func isRunningInContainer() bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	if raw, err := os.ReadFile("/proc/1/cgroup"); err == nil {
+		low := strings.ToLower(string(raw))
+		if strings.Contains(low, "docker") || strings.Contains(low, "containerd") || strings.Contains(low, "kubepods") || strings.Contains(low, "podman") {
+			return true
+		}
+	}
+	return false
+}
+
+// isPrivateOrLoopbackRedirectBase 判断回退基址的主机部分是否属于回环/私网地址，并标记是否命中常见 Docker bridge 网段（172.16.0.0/12）。
+func isPrivateOrLoopbackRedirectBase(baseURL string) (host string, isPrivateOrLoopback bool, isDockerBridgeSubnet bool) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return "", false, false
+	}
+	host = strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return "", false, false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return host, true, false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host, false, false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// 172.16.0.0/12 常见 Docker 默认 bridge 网段
+		isDockerBridgeSubnet = v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31
+		// 含 CGNAT 100.64.0.0/10
+		isCGNAT := v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+		isPrivateOrLoopback = v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || isCGNAT
+		return host, isPrivateOrLoopback, isDockerBridgeSubnet
+	}
+	isPrivateOrLoopback = ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	return host, isPrivateOrLoopback, false
+}
+
+// warnFallbackRedirectBaseIfNeeded 当 STRM 重定向基址落回自动探测的私网/回环地址时输出清晰 WARN 日志，
+// 提示用户配置稳定的 MP_PUBLIC_URL / APP_DOMAIN，防止容器重建 IP 变更后存量 .strm 失效。
+func warnFallbackRedirectBaseIfNeeded(ctx context.Context, rtCfg api.StrmRuntimeConfig, logger *slog.Logger) {
+	warnFallbackRedirectBaseWithEnv(ctx, rtCfg, isRunningInContainer(), logger)
+}
+
+func warnFallbackRedirectBaseWithEnv(ctx context.Context, rtCfg api.StrmRuntimeConfig, inContainer bool, logger *slog.Logger) {
+	if logger == nil || rtCfg.RedirectBaseSource != api.RedirectBaseSourceFallback {
+		return
+	}
+	effectiveBase := strings.TrimSpace(rtCfg.EffectiveRedirectBase)
+	if effectiveBase == "" {
+		effectiveBase = strings.TrimSpace(rtCfg.EffectiveRedirectURL)
+	}
+	host, isPrivOrLoop, isDockerBridge := isPrivateOrLoopbackRedirectBase(effectiveBase)
+	if !isPrivOrLoop {
+		return
+	}
+	logger.WarnContext(
+		ctx,
+		"STRM 重定向基址未显式配置，当前落回自动探测的内网/回环地址；Docker 容器重建导致 IP 变更后存量 .strm 将失效，请前往「STRM → 设置」配置对外访问地址（MP_PUBLIC_URL）或在环境变量中配置 MP_PUBLIC_URL / APP_DOMAIN",
+		"effective_redirect_base", effectiveBase,
+		"redirect_base_source", rtCfg.RedirectBaseSource,
+		"detected_host", host,
+		"in_container", inContainer,
+		"docker_bridge_subnet", isDockerBridge,
+	)
 }
 
 func normalizeAuditCloudPath(raw string) string {

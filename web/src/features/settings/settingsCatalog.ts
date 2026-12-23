@@ -145,10 +145,10 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'strm-lifeevent',
     domain: 'transfer',
     title: '直链文件与云端变更同步（STRM / LifeEvent）',
-    description: 'STRM URL 模板预设、伴生字幕跟随策略、115 生活事件游标轮询与 12 个媒体分区巡检（12 子库）',
-    pinyin: 'strmcl y lifeevent tb',
-    envKeys: ['STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
-    keywords: ['STRM', 'LifeEvent', '生活事件', '伴生字幕', 'ass', 'srt', 'nfo', '12 子库'],
+    description: '对外访问地址（MP_PUBLIC_URL）、STRM URL 模板预设、伴生字幕跟随策略、115 生活事件游标轮询与 12 个媒体分区巡检（12 子库）',
+    pinyin: 'strmcl y lifeevent tb dwfwdz mp_public_url strmjz',
+    envKeys: ['MP_PUBLIC_URL', 'APP_DOMAIN', 'STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
+    keywords: ['STRM', '对外访问地址', 'MP_PUBLIC_URL', 'STRM 基址', 'redirect_base', '对外地址', 'LifeEvent', '生活事件', '伴生字幕', 'ass', 'srt', 'nfo', '12 子库'],
   },
 
   // 域 5：规则、通知与系统 (⑭-⑮)
@@ -542,9 +542,9 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     tab: 'directory',
     sectionId: 'sec-cloud-strm',
     title: '直链与云端变更同步（STRM / LifeEvent）',
-    subtitle: '前往「STRM → 设置」管理 STRM 目录、URL 模板、伴生字幕与生活事件',
-    envKeys: ['STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
-    keywords: ['strm', 'lifeevent', '生活事件', '伴生字幕', '巡检', '增量同步'],
+    subtitle: '前往「STRM → 设置」管理对外访问地址（MP_PUBLIC_URL）、STRM 目录、URL 模板、伴生字幕与生活事件',
+    envKeys: ['MP_PUBLIC_URL', 'APP_DOMAIN', 'STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
+    keywords: ['strm', '对外访问地址', 'MP_PUBLIC_URL', 'STRM 基址', 'redirect_base', '对外地址', 'lifeevent', '生活事件', '伴生字幕', '巡检', '增量同步'],
     externalPath: '/cloud?tab=settings',
   },
 

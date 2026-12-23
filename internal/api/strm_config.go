@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -16,7 +20,22 @@ import (
 const (
 	U115StrmConfigKey    = "U115StrmConfig"
 	CloudSuiteEnabledKey = "CloudSuiteEnabled"
+
+	MPPublicURLConfigKey = "MP_PUBLIC_URL"
+
+	RedirectBaseSourceTemplate    = "template"
+	RedirectBaseSourceMPPublicURL = "mp_public_url"
+	RedirectBaseSourcePublicURL   = "public_url"
+	RedirectBaseSourceAppDomain   = "app_domain"
+	RedirectBaseSourceFallback    = "fallback"
 )
+
+// RedirectBaseResolution 描述当前生效的 STRM {{redirect_base}} 及其来源。
+type RedirectBaseResolution struct {
+	BaseURL    string `json:"effective_redirect_base"`
+	Source     string `json:"redirect_base_source"`
+	IsFallback bool   `json:"is_fallback"`
+}
 
 // IsCloudSuiteEnabled 读取「云盘与 STRM」整套链路总开关。
 // 未显式配置时默认返回 true，确保已有云盘/STRM 用户无感升级；显式设为 false 时关闭后台巡检、离线同步、LifeEvent、302 反代与同步删除联动。
@@ -36,12 +55,15 @@ func IsCloudSuiteEnabled(ctx context.Context, database *db.DB) bool {
 
 // StrmRuntimeConfig 聚合全局 U115StrmConfig 与自动继承自 Directories 的 115 目录同步映射。
 type StrmRuntimeConfig struct {
-	StrmOutputDir        string             `json:"strm_output_dir"`
-	StrmURLTemplate      string             `json:"strm_url_template"`
-	EffectiveRedirectURL string             `json:"effective_redirect_url"`
-	StrmFollowSubtitles  bool               `json:"strm_follow_subtitles"`
-	LifeEventIntervalSec int                `json:"lifeevent_interval_sec"`
-	Audit12LibsCron      string             `json:"audit_12libs_cron"`
+	StrmOutputDir            string             `json:"strm_output_dir"`
+	StrmURLTemplate          string             `json:"strm_url_template"`
+	PublicURL                string             `json:"public_url"`
+	EffectiveRedirectURL     string             `json:"effective_redirect_url"`
+	EffectiveRedirectBase    string             `json:"effective_redirect_base"`
+	RedirectBaseSource       string             `json:"redirect_base_source"`
+	StrmFollowSubtitles      bool               `json:"strm_follow_subtitles"`
+	LifeEventIntervalSec     int                `json:"lifeevent_interval_sec"`
+	Audit12LibsCron          string             `json:"audit_12libs_cron"`
 	StagingPrefixes          []string           `json:"staging_prefixes"`
 	MultiPlayback            bool               `json:"multi_playback"`
 	MultiPlaybackTempDir     string             `json:"multi_playback_temp_dir"`
@@ -163,8 +185,12 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		}
 	}
 
-	// 计算完整可达 HTTP RedirectBaseURL（优先用户填写的完整 URL 前缀 / MP_PUBLIC_URL / 运行时监听地址）
-	cfg.EffectiveRedirectURL = ResolveEffectiveRedirectBaseURL(ctx, database, cfg.StrmURLTemplate, fallbackRedirectBaseURL)
+	// 计算完整可达 HTTP RedirectBaseURL（优先显式 URL 模板前缀 / MP_PUBLIC_URL / PUBLIC_URL / APP_DOMAIN / 运行时兜底）
+	cfg.PublicURL = LoadConfiguredPublicURL(ctx, database)
+	resolved := ResolveEffectiveRedirectBaseURLWithSource(ctx, database, cfg.StrmURLTemplate, fallbackRedirectBaseURL)
+	cfg.EffectiveRedirectURL = resolved.BaseURL
+	cfg.EffectiveRedirectBase = resolved.BaseURL
+	cfg.RedirectBaseSource = resolved.Source
 
 	// 自动同步「目录设置 Directories」中目标存储为云盘（115 / 移动云盘）的目录规则
 	dirMappings := extractCloudMappingsFromDirectories(ctx, database, cfg.StrmOutputDir)
@@ -217,39 +243,187 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 	return cfg
 }
 
-// ResolveEffectiveRedirectBaseURL 推导完整可达 HTTP 重定向基址，确保写入 .strm 的地址可被 Emby/Infuse/Kodi 直接播放。
-func ResolveEffectiveRedirectBaseURL(ctx context.Context, database *db.DB, urlTemplate, fallbackBase string) string {
-	tpl := strings.TrimSpace(urlTemplate)
-	if tpl != "" && !strings.Contains(tpl, "{{") {
-		low := strings.ToLower(tpl)
-		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
-			return strings.TrimRight(tpl, "/")
+// ValidatePublicBaseURL 校验对外访问基址 URL（仅允许合法 http:// 或 https://，拒绝控制字符、空白、userinfo 凭据与 query/fragment），返回去除尾随斜杠的规范基址。
+func ValidatePublicBaseURL(raw string) (string, error) {
+	if strm.HasControlChars(raw) {
+		return "", fmt.Errorf("对外访问地址禁止包含换行或控制字符")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("对外访问地址不能为空")
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("对外访问地址不能包含空白字符")
 		}
 	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("对外访问地址 URL 格式无效")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("对外访问地址仅支持 http:// 或 https:// 协议")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("对外访问地址禁止包含用户名或密码凭据")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("对外访问地址缺少有效的主机名或域名")
+	}
+	if p := u.Port(); p != "" {
+		n, perr := strconv.Atoi(p)
+		if perr != nil || n <= 0 || n > 65535 {
+			return "", fmt.Errorf("对外访问地址端口无效")
+		}
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("对外访问地址请填写根地址，不要包含查询参数或 # 锚点")
+	}
+	return strings.TrimRight(trimmed, "/"), nil
+}
+
+func appendRedirectPath(base string) string {
+	clean := strings.TrimRight(strings.TrimSpace(base), "/")
+	if clean == "" {
+		return "http://127.0.0.1:3801/redirect"
+	}
+	if strings.HasSuffix(strings.ToLower(clean), "/redirect") {
+		return clean
+	}
+	return clean + "/redirect"
+}
+
+func resolveValidConfigBaseURL(ctx context.Context, database *db.DB, keys []string, osEnvName string) (string, bool) {
+	dbKeySeen := false
 	if database != nil {
-		for _, k := range []string{"Env:MP_PUBLIC_URL", "MP_PUBLIC_URL", "Env:PUBLIC_URL", "PUBLIC_URL"} {
-			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+		for _, k := range keys {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok {
+				dbKeySeen = true
 				if s, isStr := raw.(string); isStr {
-					s = strings.TrimRight(strings.TrimSpace(s), "/")
-					low := strings.ToLower(s)
-					if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
-						if strings.HasSuffix(low, "/redirect") {
-							return s
-						}
-						return s + "/redirect"
+					if clean, verr := ValidatePublicBaseURL(s); verr == nil {
+						return clean, true
 					}
 				}
 			}
 		}
 	}
+	if !dbKeySeen && osEnvName != "" {
+		if clean, verr := ValidatePublicBaseURL(os.Getenv(osEnvName)); verr == nil {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
+// LoadConfiguredPublicURL 读取当前已配置的 MP_PUBLIC_URL 原值（去尾随 /，未配置或已清空返回空串）。
+func LoadConfiguredPublicURL(ctx context.Context, database *db.DB) string {
+	if clean, ok := resolveValidConfigBaseURL(ctx, database, []string{"Env:MP_PUBLIC_URL", MPPublicURLConfigKey}, MPPublicURLConfigKey); ok {
+		return clean
+	}
+	return ""
+}
+
+// ValidateOptionalPublicBaseURL 校验可选对外访问基址（允许空串清空回退，但严禁包含任何控制字符）。
+func ValidateOptionalPublicBaseURL(raw string) (string, error) {
+	if strm.HasControlChars(raw) {
+		return "", fmt.Errorf("对外访问地址禁止包含换行或控制字符")
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	return ValidatePublicBaseURL(raw)
+}
+
+// SaveConfiguredPublicURL 校验并持久化 MP_PUBLIC_URL（空串表示清空回退），同步更新 Env:MP_PUBLIC_URL 消除双键阴影。
+func SaveConfiguredPublicURL(ctx context.Context, database *db.DB, raw string) (string, error) {
+	if database == nil {
+		return "", fmt.Errorf("数据库未初始化")
+	}
+	clean, err := ValidateOptionalPublicBaseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if err := database.SetConfig(ctx, MPPublicURLConfigKey, clean); err != nil {
+		return "", err
+	}
+	if err := database.SetConfig(ctx, "Env:"+MPPublicURLConfigKey, clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+// ResolveEffectiveRedirectBaseURLWithSource 推导完整可达 HTTP 重定向基址及生效来源：
+// 1. 显式 strm_url_template 为纯 http(s)://... 前缀（source="template"）；
+// 2. MP_PUBLIC_URL（含 Env:MP_PUBLIC_URL 与进程环境变量兜底，source="mp_public_url"）；
+// 3. PUBLIC_URL（含 Env:PUBLIC_URL 与进程环境变量兜底，source="public_url"）；
+// 4. APP_DOMAIN（含 Env:APP_DOMAIN 与进程环境变量兜底，source="app_domain"）；
+// 5. 运行时兜底 fallbackBase（source="fallback"）。
+func ResolveEffectiveRedirectBaseURLWithSource(ctx context.Context, database *db.DB, urlTemplate, fallbackBase string) RedirectBaseResolution {
+	return ResolveEffectiveRedirectBaseURLWithOverride(ctx, database, urlTemplate, nil, fallbackBase)
+}
+
+// ResolveEffectiveRedirectBaseURLWithOverride 支持按请求临时覆写 public_url 草稿（用于实时预览，不写库）。
+func ResolveEffectiveRedirectBaseURLWithOverride(ctx context.Context, database *db.DB, urlTemplate string, publicURLOverride *string, fallbackBase string) RedirectBaseResolution {
+	if !strm.HasControlChars(urlTemplate) {
+		tpl := strings.TrimSpace(urlTemplate)
+		if tpl != "" && !strings.Contains(tpl, "{{") {
+			if cleanTpl, err := ValidatePublicBaseURL(urlTemplate); err == nil {
+				return RedirectBaseResolution{
+					BaseURL:    cleanTpl,
+					Source:     RedirectBaseSourceTemplate,
+					IsFallback: false,
+				}
+			}
+		}
+	}
+	if publicURLOverride != nil {
+		if clean, err := ValidatePublicBaseURL(*publicURLOverride); err == nil {
+			return RedirectBaseResolution{
+				BaseURL:    appendRedirectPath(clean),
+				Source:     RedirectBaseSourceMPPublicURL,
+				IsFallback: false,
+			}
+		}
+	} else if clean, ok := resolveValidConfigBaseURL(ctx, database, []string{"Env:MP_PUBLIC_URL", MPPublicURLConfigKey}, MPPublicURLConfigKey); ok {
+		return RedirectBaseResolution{
+			BaseURL:    appendRedirectPath(clean),
+			Source:     RedirectBaseSourceMPPublicURL,
+			IsFallback: false,
+		}
+	}
+	if clean, ok := resolveValidConfigBaseURL(ctx, database, []string{"Env:PUBLIC_URL", "PUBLIC_URL"}, "PUBLIC_URL"); ok {
+		return RedirectBaseResolution{
+			BaseURL:    appendRedirectPath(clean),
+			Source:     RedirectBaseSourcePublicURL,
+			IsFallback: false,
+		}
+	}
+	if clean, ok := resolveValidConfigBaseURL(ctx, database, []string{"Env:APP_DOMAIN", "APP_DOMAIN"}, "APP_DOMAIN"); ok {
+		return RedirectBaseResolution{
+			BaseURL:    appendRedirectPath(clean),
+			Source:     RedirectBaseSourceAppDomain,
+			IsFallback: false,
+		}
+	}
 	fb := strings.TrimRight(strings.TrimSpace(fallbackBase), "/")
 	if fb != "" {
-		if strings.HasSuffix(strings.ToLower(fb), "/redirect") {
-			return fb
+		return RedirectBaseResolution{
+			BaseURL:    appendRedirectPath(fb),
+			Source:     RedirectBaseSourceFallback,
+			IsFallback: true,
 		}
-		return fb + "/redirect"
 	}
-	return "http://127.0.0.1:3801/redirect"
+	return RedirectBaseResolution{
+		BaseURL:    "http://127.0.0.1:3801/redirect",
+		Source:     RedirectBaseSourceFallback,
+		IsFallback: true,
+	}
+}
+
+// ResolveEffectiveRedirectBaseURL 推导完整可达 HTTP 重定向基址，确保写入 .strm 的地址可被 Emby/Infuse/Kodi 直接播放。
+func ResolveEffectiveRedirectBaseURL(ctx context.Context, database *db.DB, urlTemplate, fallbackBase string) string {
+	return ResolveEffectiveRedirectBaseURLWithSource(ctx, database, urlTemplate, fallbackBase).BaseURL
 }
 
 // DeriveMirrorStrmDir 根据全局 STRM 根目录和云盘目录自动推导镜像本地 STRM 目录。
