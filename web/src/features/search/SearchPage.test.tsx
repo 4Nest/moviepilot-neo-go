@@ -641,7 +641,7 @@ describe('顶栏搜索栏双通道交互、MediaBrowsePage 与 MediaCard/MediaDe
     const cardImg = await screen.findByAltText('你的名字。')
     const cardRoot = cardImg.closest('[data-media-card]') || container
     fireEvent.mouseEnter(cardRoot)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 你的名字。' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 你的名字。' }))
     fireEvent.click(await screen.findByRole('button', { name: '开始搜索' }))
 
     await waitFor(() => {
@@ -704,8 +704,8 @@ describe('顶栏搜索栏双通道交互、MediaBrowsePage 与 MediaCard/MediaDe
       )
     })
 
-    // 点击右侧「直搜站点资源」按钮跳 /resource?keyword=你的名字&area=title
-    fireEvent.click(screen.getByRole('button', { name: /直搜站点资源/ }))
+    // 点击右侧「直搜站点资源」链接跳 /resource?keyword=你的名字&area=title
+    fireEvent.click(screen.getByRole('link', { name: /直搜站点资源/ }))
     await waitFor(() => {
       expect(screen.getByTestId('location-probe').textContent).toBe(
         '/resource?keyword=%E4%BD%A0%E7%9A%84%E5%90%8D%E5%AD%97&area=title',
@@ -777,7 +777,7 @@ describe('顶栏搜索栏双通道交互、MediaBrowsePage 与 MediaCard/MediaDe
     )
 
     fireEvent.mouseEnter(container.firstElementChild!)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 星际穿越' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 星际穿越' }))
     fireEvent.click(await screen.findByRole('button', { name: '开始搜索' }))
     await waitFor(() => {
       expect(screen.getByTestId('location-probe').textContent).toBe(
@@ -1767,7 +1767,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     )
 
     fireEvent.mouseEnter(container.firstElementChild!)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 以他人之名' }))
 
     expect(await screen.findByText('已启用 3 个站点，当前选中 2 个')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '观众' })).toHaveAttribute('aria-pressed', 'true')
@@ -1815,7 +1815,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       </QueryClientProvider>,
     )
     fireEvent.mouseEnter(rEmpty.container.firstElementChild!)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 以他人之名' }))
     expect(await screen.findByText('已启用 3 个站点，当前选中 3 个')).toBeInTheDocument()
     rEmpty.unmount()
 
@@ -1840,7 +1840,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       </QueryClientProvider>,
     )
     fireEvent.mouseEnter(rFirst.container.firstElementChild!)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 以他人之名' }))
     expect(await screen.findByText('已启用 3 个站点，当前选中 2 个')).toBeInTheDocument()
     rFirst.unmount()
 
@@ -1865,7 +1865,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       </QueryClientProvider>,
     )
     fireEvent.mouseEnter(rSecond.container.firstElementChild!)
-    fireEvent.click(screen.getByRole('button', { name: '搜索 以他人之名' }))
+    fireEvent.click(screen.getByRole('link', { name: '搜索 以他人之名' }))
     expect(await screen.findByText('已启用 3 个站点，当前选中 1 个')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '猫站' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: '观众' })).toHaveAttribute('aria-pressed', 'false')
@@ -1928,5 +1928,241 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
       expect(loc).toContain('/resource?')
       expect(loc).not.toContain('rule_groups=none')
     })
+  })
+})
+
+describe('Issue #274：MediaCard 与 MediaBrowsePage 支持中键 / Ctrl / Cmd 新标签页按默认站点直搜', () => {
+  it('buildMediaResourceSearchHref 与 buildKeywordResourceSearchHref 按契约构造默认直搜 URL', async () => {
+    const { buildKeywordResourceSearchHref, buildMediaResourceSearchHref } = await import(
+      '@/features/discover/mediaHref'
+    )
+
+    const tmdbHref = buildMediaResourceSearchHref({
+      source: 'tmdb',
+      type: '电视剧',
+      title: '测试剧集',
+      year: '2025',
+      tmdb_id: 42001,
+      season: 2,
+    })
+    const tmdbQs = new URLSearchParams(tmdbHref.split('?')[1])
+    expect(tmdbHref.startsWith('/resource?')).toBe(true)
+    expect(tmdbQs.get('mediaid')).toBe('tmdb:42001')
+    expect(tmdbQs.get('type')).toBe('电视剧')
+    expect(tmdbQs.get('title')).toBe('测试剧集')
+    expect(tmdbQs.get('year')).toBe('2025')
+    expect(tmdbQs.get('season')).toBe('2')
+    expect(tmdbQs.has('sites')).toBe(false)
+    expect(tmdbQs.has('rule_groups')).toBe(false)
+
+    const doubanHref = buildMediaResourceSearchHref({
+      source: 'douban',
+      type: '电影',
+      title: '豆瓣样例',
+      douban_id: '3500001',
+    })
+    const doubanQs = new URLSearchParams(doubanHref.split('?')[1])
+    expect(doubanQs.get('mediaid')).toBe('douban:3500001')
+    expect(doubanQs.get('type')).toBe('电影')
+
+    const bangumiHref = buildMediaResourceSearchHref({
+      source: 'bangumi',
+      type: '动漫',
+      title: '番剧样例',
+      bangumi_id: 500123,
+    })
+    const bangumiQs = new URLSearchParams(bangumiHref.split('?')[1])
+    expect(bangumiQs.get('mediaid')).toBe('bangumi:500123')
+    expect(bangumiQs.get('type')).toBe('电视剧')
+
+    expect(buildKeywordResourceSearchHref('示例关键词')).toBe(
+      '/resource?keyword=%E7%A4%BA%E4%BE%8B%E5%85%B3%E9%94%AE%E8%AF%8D&area=title',
+    )
+    expect(buildKeywordResourceSearchHref('   ')).toBe('/resource')
+  })
+
+  it('MediaCard 搜索入口为非嵌套原生链接：普通左键弹选站弹窗，Ctrl / Cmd / Shift / 中键不阻断浏览器原生新标签页打开', () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    const qc = makeQueryClient()
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/discover']}>
+          <Routes>
+            <Route
+              path="/discover"
+              element={
+                <>
+                  <MediaCard
+                    item={{
+                      source: 'tmdb',
+                      type: '电影',
+                      title: '星际样例',
+                      year: '2024',
+                      tmdb_id: 157336,
+                    }}
+                  />
+                  <LocationProbe />
+                </>
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    const detailLink = screen.getByRole('link', { name: '星际样例' })
+    fireEvent.mouseEnter(container.firstElementChild!)
+
+    const searchLink = screen.getByRole('link', { name: '搜索 星际样例' })
+    expect(searchLink.tagName).toBe('A')
+    expect(detailLink.contains(searchLink)).toBe(false)
+    expect(searchLink.closest('a')).toBe(searchLink)
+    expect(searchLink.getAttribute('href')).toBe(
+      '/resource?mediaid=tmdb%3A157336&type=%E7%94%B5%E5%BD%B1&title=%E6%98%9F%E9%99%85%E6%A0%B7%E4%BE%8B&year=2024',
+    )
+
+    // Ctrl + 左键：不 preventDefault，不打开选站弹窗，不跳转当前标签页
+    const ctrlEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true })
+    fireEvent(searchLink, ctrlEvt)
+    expect(ctrlEvt.defaultPrevented).toBe(false)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTestId('location-probe').textContent).toBe('/discover')
+
+    // Cmd + 左键：不 preventDefault，不打开选站弹窗
+    const metaEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, metaKey: true })
+    fireEvent(searchLink, metaEvt)
+    expect(metaEvt.defaultPrevented).toBe(false)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    // Shift + 左键：不 preventDefault，不打开选站弹窗
+    const shiftEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, shiftKey: true })
+    fireEvent(searchLink, shiftEvt)
+    expect(shiftEvt.defaultPrevented).toBe(false)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    // 中键（auxclick + click button=1）：不 preventDefault，不打开选站弹窗
+    const auxEvt = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
+    fireEvent(searchLink, auxEvt)
+    expect(auxEvt.defaultPrevented).toBe(false)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    const middleClickEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 1 })
+    fireEvent(searchLink, middleClickEvt)
+    expect(middleClickEvt.defaultPrevented).toBe(false)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    // 普通左键：preventDefault 并打开原有选站搜索弹窗
+    const leftEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })
+    fireEvent(searchLink, leftEvt)
+    expect(leftEvt.defaultPrevented).toBe(true)
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByTestId('location-probe').textContent).toBe('/discover')
+  })
+
+  it('MediaBrowsePage 顶栏与空态「直搜站点资源」均渲染原生链接，支持修饰键新标签页与普通左键 SPA 跳转', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'media/search') return []
+      return []
+    })
+
+    const qc = makeQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/browse/media/search?title=%E7%A4%BA%E4%BE%8B%E5%BD%B1%E7%89%87&type=media&source=themoviedb']}>
+          <Routes>
+            <Route
+              path="/browse/*"
+              element={
+                <>
+                  <MediaBrowsePage />
+                  <LocationProbe />
+                </>
+              }
+            />
+            <Route path="/resource" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 等待查询落入无结果空态后，顶栏与空态同时存在两处「直搜站点资源」原生链接
+    expect(await screen.findByText('未找到匹配的影视条目')).toBeInTheDocument()
+    const directLinks = screen.getAllByRole('link', { name: /直搜站点资源/ })
+    expect(directLinks).toHaveLength(2)
+    for (const link of directLinks) {
+      expect(link.tagName).toBe('A')
+      expect(link.getAttribute('href')).toBe(
+        '/resource?keyword=%E7%A4%BA%E4%BE%8B%E5%BD%B1%E7%89%87&area=title',
+      )
+    }
+
+    // Ctrl+左键与 Cmd+左键均不阻断默认链接行为，不触发当前页跳转
+    const ctrlEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true })
+    fireEvent(directLinks[0], ctrlEvt)
+    expect(ctrlEvt.defaultPrevented).toBe(false)
+    expect(screen.getByTestId('location-probe').textContent).toContain('/browse/media/search')
+
+    const metaEvt = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, metaKey: true })
+    fireEvent(directLinks[1], metaEvt)
+    expect(metaEvt.defaultPrevented).toBe(false)
+    expect(screen.getByTestId('location-probe').textContent).toContain('/browse/media/search')
+
+    // 普通左键走 React Router SPA 导航至 /resource
+    fireEvent.click(directLinks[1])
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toBe(
+        '/resource?keyword=%E7%A4%BA%E4%BE%8B%E5%BD%B1%E7%89%87&area=title',
+      )
+    })
+  })
+
+  it('SearchPage 打开不带 sites / rule_groups 的直搜链接时，自动触发默认站点与默认规则流式搜索', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    const sseSpy = vi.spyOn(sseModule, 'createFetchSSE').mockImplementation((_path, opts) => {
+      queueMicrotask(() => {
+        opts.onEvent({ event: 'done', data: JSON.stringify({ total: 0 }) })
+      })
+      return { close: vi.fn(), getLastEventId: () => undefined }
+    })
+
+    renderSearchPage(
+      '/resource?mediaid=tmdb%3A42001&type=%E7%94%B5%E8%A7%86%E5%89%A7&title=%E6%B5%8B%E8%AF%95%E5%89%A7%E9%9B%86&year=2025&season=2',
+    )
+
+    await waitFor(() => {
+      expect(sseSpy).toHaveBeenCalledWith(
+        'search/media/tmdb%3A42001/stream',
+        expect.objectContaining({
+          params: {
+            title: '测试剧集',
+            year: '2025',
+            mtype: '电视剧',
+            season: '2',
+          },
+        }),
+      )
+    })
+    const mediaCallParams = sseSpy.mock.calls[0]?.[1]?.params as Record<string, unknown>
+    expect(mediaCallParams).not.toHaveProperty('sites')
+    expect(mediaCallParams).not.toHaveProperty('rule_groups')
+
+    cleanup()
+    sseSpy.mockClear()
+
+    renderSearchPage('/resource?keyword=%E7%A4%BA%E4%BE%8B%E5%BD%B1%E7%89%87&area=title')
+    await waitFor(() => {
+      expect(sseSpy).toHaveBeenCalledWith(
+        'search/title/stream',
+        expect.objectContaining({
+          params: {
+            keyword: '示例影片',
+          },
+        }),
+      )
+    })
+    const titleCallParams = sseSpy.mock.calls[0]?.[1]?.params as Record<string, unknown>
+    expect(titleCallParams).not.toHaveProperty('sites')
+    expect(titleCallParams).not.toHaveProperty('rule_groups')
   })
 })
