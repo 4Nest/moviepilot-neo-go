@@ -2309,6 +2309,7 @@ export default function SettingsPage() {
       setMediaServers(nextList)
       setMsModal(prev => (prev.open && prev.index < 0 ? { ...prev, index: savedIndex } : prev))
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      void queryClient.invalidateQueries({ queryKey: ['mediaserver'] })
       if (extra?.syncDelete) {
         const sdRes: any = await api.post('cloud/sync-delete/config', {
           enabled: extra.syncDelete.enabled,

@@ -2,6 +2,7 @@ import React, { useEffect, useId, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
+  Check,
   CheckCircle2,
   Cloud,
   Copy,
@@ -11,6 +12,7 @@ import {
   FileText,
   FlaskConical,
   Globe,
+  RefreshCw,
   Save,
   Send,
   Share2,
@@ -331,6 +333,94 @@ function normalizeSyncDeleteMode(raw?: string): MediaServerSyncDeleteMode {
   return 'confirm'
 }
 
+interface MediaServerLibraryOption {
+  id: string
+  name: string
+  type?: string
+}
+
+function normalizeFolderToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/-/g, '')
+}
+
+function isSyncAllLibraryList(list: string[]): boolean {
+  if (!Array.isArray(list) || list.length === 0) return true
+  const cleaned = list.map(s => String(s || '').trim()).filter(Boolean)
+  if (cleaned.length === 0) return true
+  return cleaned.some(s => s.toLowerCase() === 'all' || s === '*')
+}
+
+function resolveInitialSyncLibraries(ms: MediaServerConf | null | undefined): string[] {
+  const topRaw = Array.isArray(ms?.sync_libraries) ? ms.sync_libraries : []
+  const cfgRaw = Array.isArray(ms?.config?.sync_libraries) ? ms.config.sync_libraries : []
+  const source = topRaw.length > 0 ? topRaw : cfgRaw
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of source) {
+    const t = String(raw || '').trim()
+    if (!t) continue
+    const key = t.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(t)
+  }
+  return isSyncAllLibraryList(out) ? ['all'] : out
+}
+
+function matchesLibraryOption(lib: MediaServerLibraryOption, token: string): boolean {
+  const t = token.trim()
+  if (!t) return false
+  if (lib.name && lib.name.trim().toLowerCase() === t.toLowerCase()) return true
+  if (lib.id && (lib.id.trim().toLowerCase() === t.toLowerCase() || normalizeFolderToken(lib.id) === normalizeFolderToken(t))) {
+    return true
+  }
+  return false
+}
+
+function pickLibrarySaveToken(lib: MediaServerLibraryOption, allLibs: MediaServerLibraryOption[]): string {
+  const name = lib.name.trim()
+  if (name) {
+    const dupCount = allLibs.filter(it => it.name.trim().toLowerCase() === name.toLowerCase()).length
+    if (dupCount <= 1) return name
+  }
+  return lib.id.trim() || name
+}
+
+function normalizeFetchedLibraryOptions(raw: unknown): MediaServerLibraryOption[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: MediaServerLibraryOption[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const id = String(rec.id || '').trim()
+    const name = String(rec.name || id || '').trim()
+    if (!id && !name) continue
+    const key = `${id.toLowerCase()}::${name.toLowerCase()}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const libType = String(rec.type || '').trim()
+    out.push({ id: id || name, name: name || id, type: libType || undefined })
+  }
+  return out
+}
+
+function buildConnectionSignature(ms: MediaServerConf | null | undefined): string {
+  if (!ms) return ''
+  const cfg = ms.config || {}
+  return JSON.stringify({
+    type: String(ms.type || '').trim().toLowerCase(),
+    host: String(cfg.host || '').trim(),
+    username: String(cfg.username || '').trim(),
+    apikey: String(cfg.apikey || '').trim(),
+    token: String(cfg.token || '').trim(),
+    password: String(cfg.password || '').trim(),
+    mode: String(cfg.mode || '').trim(),
+    scan_mode: String(cfg.scan_mode || '').trim(),
+    verify_ssl: cfg.verify_ssl !== false,
+  })
+}
+
 export function MediaServerModal({
   open,
   initial,
@@ -355,6 +445,12 @@ export function MediaServerModal({
   const idPrefix = useId()
   const [draft, setDraft] = useState<MediaServerConf | null>(null)
   const [mappingText, setMappingText] = useState('')
+  const [syncLibMode, setSyncLibMode] = useState<'all' | 'custom'>('all')
+  const [selectedLibs, setSelectedLibs] = useState<string[]>([])
+  const [availableLibs, setAvailableLibs] = useState<MediaServerLibraryOption[]>([])
+  const [loadingLibs, setLoadingLibs] = useState(false)
+  const [libsFetched, setLibsFetched] = useState(false)
+  const [libLoadError, setLibLoadError] = useState<string | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [syncDeleteEnabled, setSyncDeleteEnabled] = useState(true)
   const [syncDeleteMode, setSyncDeleteMode] = useState<MediaServerSyncDeleteMode>('confirm')
@@ -384,6 +480,77 @@ export function MediaServerModal({
     staleTime: 10_000,
   })
 
+  const loadAvailableLibraries = async (targetDraft: MediaServerConf, preferLiveProbe = false) => {
+    const cfg = targetDraft.config || {}
+    const host = String(cfg.host || '').trim()
+    const targetType = String(targetDraft.type || 'emby').trim().toLowerCase()
+    const savedName = !isNew ? String(initial?.name || '').trim() : ''
+    const connChanged = buildConnectionSignature(targetDraft) !== buildConnectionSignature(initial)
+    const canUseSavedEndpoint = Boolean(savedName && !connChanged && !preferLiveProbe)
+
+    if (!canUseSavedEndpoint && !host) {
+      setLibLoadError('请先填写服务器内网地址后再拉取媒体库')
+      return
+    }
+
+    setLoadingLibs(true)
+    setLibLoadError(null)
+    try {
+      if (canUseSavedEndpoint) {
+        try {
+          const raw = await api.get<unknown>('mediaserver/library', {
+            server: savedName,
+            include_all: 'true',
+          })
+          const parsed = normalizeFetchedLibraryOptions(raw)
+          if (parsed.length > 0) {
+            setAvailableLibs(parsed)
+            setLibsFetched(true)
+            return
+          }
+        } catch {
+          // 已有实例离线或接口未就绪时，若有 host 自动回退实时探测
+        }
+      }
+      if (!host) {
+        setAvailableLibs([])
+        setLibsFetched(true)
+        setLibLoadError('未拉取到媒体库，请确认服务器地址与凭据已正确配置')
+        return
+      }
+      const probeRes = await api.post<{
+        success?: boolean
+        message?: string
+        data?: { library_list?: unknown[] }
+      }>('system/setup-wizard/test', {
+        kind: 'mediaserver',
+        name: String(targetDraft.name || savedName || '').trim(),
+        type: targetType,
+        host,
+        username: String(cfg.username || '').trim(),
+        password: String(cfg.password || ''),
+        apikey: targetType === 'plex' ? String(cfg.token || cfg.apikey || '') : String(cfg.apikey || ''),
+        mode: String(cfg.mode || '').trim(),
+        scan_mode: String(cfg.scan_mode || '').trim(),
+        verify_ssl: targetType === 'ugreen' ? cfg.verify_ssl !== false : undefined,
+      })
+      if (probeRes && probeRes.success === false) {
+        setLibLoadError(probeRes.message || '拉取媒体库失败，请检查服务器连接信息')
+        return
+      }
+      const parsed = normalizeFetchedLibraryOptions(probeRes?.data?.library_list)
+      setAvailableLibs(parsed)
+      setLibsFetched(true)
+      if (parsed.length === 0) {
+        setLibLoadError('当前媒体服务器未返回可用媒体库')
+      }
+    } catch (err) {
+      setLibLoadError(err instanceof Error ? err.message : '拉取媒体库失败')
+    } finally {
+      setLoadingLibs(false)
+    }
+  }
+
   useEffect(() => {
     if (open && initial) {
       const cloned = structuredClone(initial)
@@ -391,9 +558,25 @@ export function MediaServerModal({
       const initMapping = resolveMediaServerPathMappings(cloned)
         .map(([local, remote]) => `${local}:${remote}`)
         .join('\n')
+      const initSyncLibs = resolveInitialSyncLibraries(cloned)
+      const initMode: 'all' | 'custom' = isSyncAllLibraryList(initSyncLibs) ? 'all' : 'custom'
+      const initSelected = initMode === 'custom' ? initSyncLibs : []
       setDraft(cloned)
       setMappingText(initMapping)
-      setBaselineJson(JSON.stringify({ draft: cloned, mappingText: initMapping }))
+      setSyncLibMode(initMode)
+      setSelectedLibs(initSelected)
+      setAvailableLibs([])
+      setLibsFetched(false)
+      setLibLoadError(null)
+      setLoadingLibs(false)
+      setBaselineJson(
+        JSON.stringify({
+          draft: cloned,
+          mappingText: initMapping,
+          syncLibMode: initMode,
+          selectedLibs: initSelected,
+        }),
+      )
       setSyncDeleteHydrated(false)
       setSyncDeleteDirty(false)
       setAutoBothConfirmed(false)
@@ -425,7 +608,10 @@ export function MediaServerModal({
   const isDirty = Boolean(
     open &&
       draft &&
-      ((baselineJson && JSON.stringify({ draft, mappingText }) !== baselineJson) || syncDeleteDirty || plexRefreshDirty),
+      ((baselineJson &&
+        JSON.stringify({ draft, mappingText, syncLibMode, selectedLibs }) !== baselineJson) ||
+        syncDeleteDirty ||
+        plexRefreshDirty),
   )
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
@@ -433,6 +619,27 @@ export function MediaServerModal({
 
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
+
+  const toggleLibraryOption = (lib: MediaServerLibraryOption) => {
+    setSelectedLibs(prev => {
+      const exists = prev.some(tok => matchesLibraryOption(lib, tok))
+      if (exists) {
+        return prev.filter(tok => !matchesLibraryOption(lib, tok))
+      }
+      const nextToken = pickLibrarySaveToken(lib, availableLibs)
+      return [...prev, nextToken]
+    })
+  }
+
+  const removeCustomLibraryToken = (token: string) => {
+    setSelectedLibs(prev => prev.filter(tok => tok.trim().toLowerCase() !== token.trim().toLowerCase()))
+  }
+
+  const unmatchedSavedLibs = selectedLibs.filter(tok => !availableLibs.some(lib => matchesLibraryOption(lib, tok)))
+  const allFetchedSelected =
+    availableLibs.length > 0 &&
+    unmatchedSavedLibs.length === 0 &&
+    availableLibs.every(lib => selectedLibs.some(tok => matchesLibraryOption(lib, tok)))
 
   const syncDeleteReady = !syncDeleteQ.isError && (syncDeleteHydrated || Boolean(syncDeleteQ.data))
   const needsAutoBothConfirm =
@@ -462,11 +669,15 @@ export function MediaServerModal({
       play_host: (draft.config?.play_host || '').trim(),
     }
     delete nextConfig.path_mapping
+    delete nextConfig.sync_libraries
     if (parsedMappings.length > 0) {
       nextConfig.path_mappings = parsedMappings
     } else {
       delete nextConfig.path_mappings
     }
+    const cleanedSelected = selectedLibs.map(s => s.trim()).filter(Boolean)
+    const nextSyncLibraries =
+      syncLibMode === 'all' || cleanedSelected.length === 0 || allFetchedSelected ? ['all'] : cleanedSelected
     const extra: MediaServerSaveExtra = {}
     if (typeKey === 'emby' && syncDeleteDirty && syncDeleteReady) {
       extra.syncDelete = {
@@ -483,6 +694,7 @@ export function MediaServerModal({
     const nextRoot: MediaServerConf = {
       ...draft,
       name: draft.name.trim(),
+      sync_libraries: nextSyncLibraries,
       config: nextConfig,
     }
     delete nextRoot.path_mappings
@@ -629,6 +841,123 @@ export function MediaServerModal({
             checked={draft.enabled !== false}
             onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))}
           />
+
+          <div className="mp-well p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold text-[var(--fg-primary)]">同步与展示的媒体库</div>
+                <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">
+                  控制仪表盘媒体库卡片展示与定时同步范围（自动过滤播放列表等虚拟视图）。
+                </p>
+              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="媒体库同步范围"
+                value={syncLibMode}
+                onValueChange={nextMode => {
+                  setSyncLibMode(nextMode)
+                  if (nextMode === 'custom' && !libsFetched && !loadingLibs && draft) {
+                    const hasSource = Boolean((!isNew && initial?.name) || draft.config?.host?.trim())
+                    if (hasSource) {
+                      void loadAvailableLibraries(draft)
+                    }
+                  }
+                }}
+                options={[
+                  { value: 'all' as const, label: '全部媒体库' },
+                  { value: 'custom' as const, label: '指定媒体库' },
+                ]}
+              />
+            </div>
+
+            {syncLibMode === 'custom' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs text-[var(--fg-secondary)]">
+                    {selectedLibs.length === 0
+                      ? '未勾选任何媒体库（保存将自动回退为全部媒体库）'
+                      : allFetchedSelected
+                        ? `已勾选全部 ${availableLibs.length} 个媒体库（保存将规范化为全部）`
+                        : `已选 ${selectedLibs.length} 个媒体库`}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {selectedLibs.length > 0 && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => setSelectedLibs([])}
+                      >
+                        清空
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      loading={loadingLibs}
+                      onClick={() => void loadAvailableLibraries(draft, libsFetched)}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      {libsFetched ? '刷新列表' : '拉取媒体库'}
+                    </Button>
+                  </div>
+                </div>
+
+                {libLoadError && (
+                  <InlineNote tone="warn">{libLoadError}</InlineNote>
+                )}
+
+                {(availableLibs.length > 0 || unmatchedSavedLibs.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="可选媒体库列表">
+                    {availableLibs.map(lib => {
+                      const active = selectedLibs.some(tok => matchesLibraryOption(lib, tok))
+                      return (
+                        <button
+                          key={`${lib.id}-${lib.name}`}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => toggleLibraryOption(lib)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer border',
+                            active
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
+                              : 'bg-[var(--bg-surface)]/70 text-[var(--fg-secondary)] border-[var(--border-subtle)] hover:bg-[var(--tile-hover-bg)]',
+                          )}
+                        >
+                          <Check className={cn('h-3 w-3 shrink-0 transition-opacity', active ? 'opacity-100' : 'opacity-25')} />
+                          <span className="truncate max-w-[180px]">{lib.name}</span>
+                          {lib.type && lib.type !== '未知' && (
+                            <span className="mp-text-ui opacity-70">{lib.type}</span>
+                          )}
+                        </button>
+                      )
+                    })}
+                    {unmatchedSavedLibs.map(token => (
+                      <button
+                        key={`saved-${token}`}
+                        type="button"
+                        aria-pressed={true}
+                        onClick={() => removeCustomLibraryToken(token)}
+                        title="点击取消该已保存媒体库"
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer border bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]"
+                      >
+                        <Check className="h-3 w-3 shrink-0" />
+                        <span className="truncate max-w-[180px]">{token}</span>
+                        <X className="h-3 w-3 shrink-0 opacity-70" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {!loadingLibs && availableLibs.length === 0 && unmatchedSavedLibs.length === 0 && !libLoadError && (
+                  <div className="text-xs text-[var(--fg-muted)]">
+                    点击「拉取媒体库」获取该服务器实时可用媒体库列表并按需勾选。
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {typeKey === 'emby' && (
             <div className="mp-well p-4 space-y-3">

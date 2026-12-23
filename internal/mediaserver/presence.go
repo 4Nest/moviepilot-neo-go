@@ -437,27 +437,13 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsIncremental(
 	if err != nil {
 		return nil, err
 	}
-	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))
-	if !isSyncAllLibraries(c.cfg.SyncLibraries) {
-		for _, id := range c.cfg.SyncLibraries {
-			if trimmed := strings.TrimSpace(id); trimmed != "" {
-				allowed[trimmed] = struct{}{}
-			}
-		}
-	}
+	libs = FilterLibrariesBySyncConfig(libs, c.cfg.SyncLibraries)
 
 	var all []MediaItem
 	var needFetchIndices []int
 	seriesLibIDs := make(map[int]string)
 	seen := make(map[string]struct{})
 	for _, lib := range libs {
-		if len(allowed) > 0 {
-			if _, ok := allowed[lib.ID]; !ok {
-				if _, okName := allowed[lib.Name]; !okName {
-					continue
-				}
-			}
-		}
 		const pageSize = 200
 		for start := 0; ; start += pageSize {
 			if ctx.Err() != nil {
