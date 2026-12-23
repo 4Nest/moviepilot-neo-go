@@ -1113,11 +1113,17 @@ export default function SearchPage() {
           <div className="flex flex-col items-center">
             {passedResults.length === 0 && results.length === 0 && !siteAuth.unauthenticated && !hasNoActiveSites && (
               <div className="pt-5">
-                <LeadSourcing label="多站资源聚合搜索" className="w-[152px] h-[152px]" />
+                <div className="mp-illus-box h-[144px] w-[144px]">
+                  <LeadSourcing label="多站资源聚合搜索" />
+                </div>
               </div>
             )}
             <EmptyState
-              icon={<Search className="h-8 w-8" />}
+              icon={
+                passedResults.length === 0 && results.length === 0 && !siteAuth.unauthenticated && !hasNoActiveSites
+                  ? null
+                  : <Search className="h-8 w-8" />
+              }
             title={
               passedResults.length > 0
                 ? '没有符合当前筛选条件的资源'

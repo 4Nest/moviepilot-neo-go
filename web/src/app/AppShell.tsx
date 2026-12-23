@@ -3792,7 +3792,7 @@ export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}
             )
           })}
           {(() => {
-            const onPrimaryTab = MOBILE_PRIMARY_TABS.some(t => isNavItemActive(t, location.pathname))
+            const onPrimaryTab = mobilePrimaryTabs.some(t => isNavItemActive(t, location.pathname))
             const moreActive = mobileMoreOpen || !onPrimaryTab
             return (
               <button

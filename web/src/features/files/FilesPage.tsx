@@ -2302,46 +2302,49 @@ function FilesPageInner({ querySearch }: { querySearch: string }) {
                 />
               ) : filteredItems.length === 0 ? (
                 isCloudStorage && u115UsageQ.data && !u115UsageQ.data.configured ? (
-                  <EmptyState
-                    icon={
+                  <div className="flex flex-col items-center pt-6">
+                    <div className="mp-illus-box h-24 w-24 rounded-2xl">
                       <FrostCloud
-                        className="w-[96px] rounded-xl overflow-hidden"
                         color={storage === 'u139' ? 'blue' : 'orange'}
                         label={storage === 'u139' ? '未配置中国移动云盘' : '未完成 115 网盘授权'}
                       />
-                    }
-                    title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
-                    description={
-                      storage === 'u139'
-                        ? '请前往「设定 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
-                        : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
-                    }
-                    action={
-                      storage === 'u139' ? (
-                        <GoCloudAuthButton to="/settings?tab=directory" label="前往配置移动云盘" />
-                      ) : (
-                        <GoCloudAuthButton />
-                      )
-                    }
-                  />
+                    </div>
+                    <EmptyState
+                      icon={null}
+                      title={storage === 'u139' ? '尚未配置中国移动云盘凭据' : '尚未完成 115 网盘授权'}
+                      description={
+                        storage === 'u139'
+                          ? '请前往「设定 → 存储 & 目录」填写移动云盘 Authorization 凭据后再浏览目录'
+                          : '请前往「云盘与 STRM」完成 115 Open 授权后再浏览云盘目录'
+                      }
+                      action={
+                        storage === 'u139' ? (
+                          <GoCloudAuthButton to="/settings?tab=directory" label="前往配置移动云盘" />
+                        ) : (
+                          <GoCloudAuthButton />
+                        )
+                      }
+                    />
+                  </div>
                 ) : (
-                  <EmptyState
-                    icon={
-                      <SideFolder
-                        className="w-[132px]"
-                        label={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
-                      />
-                    }
-                    title={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
-                    action={
-                      <span
-                        className="font-mono text-xs text-[var(--fg-muted)] mp-privacy"
-                        title={privacyMode ? undefined : currentPath}
-                      >
-                        {currentPath}
-                      </span>
-                    }
-                  />
+                  <div className="flex flex-col items-center pt-5">
+                    <div className="mp-illus-box h-28 w-28">
+                      <SideFolder label={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'} />
+                    </div>
+                    <EmptyState
+                      icon={null}
+                      className="pt-2 pb-8"
+                      title={rawItems.length === 0 ? '当前目录为空' : '无匹配文件'}
+                      action={
+                        <span
+                          className="font-mono text-xs text-[var(--fg-muted)] mp-privacy"
+                          title={privacyMode ? undefined : currentPath}
+                        >
+                          {currentPath}
+                        </span>
+                      }
+                    />
+                  </div>
                 )
               ) : (
                 <ContextMenu

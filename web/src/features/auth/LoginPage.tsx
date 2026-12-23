@@ -542,10 +542,11 @@ export default function LoginPage() {
               <Button
                 type="submit"
                 variant="primary"
+                size="lg"
                 loading={submitting && !isConfirmed}
                 disabled={isConfirmed}
                 className={cn(
-                  'h-[42px] w-full rounded-[10px] text-sm font-semibold tracking-[0.01em] transition-[background-color,box-shadow,transform] duration-200',
+                  'w-full font-semibold tracking-[0.01em] transition-[background-color,box-shadow,transform] duration-200',
                   isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
                 )}
               >
@@ -708,14 +709,15 @@ export default function LoginPage() {
                 </InlineNote>
               )}
 
-              {/* 全宽 42px 主色实心登录按钮（验证通过原地平滑演变为确认态） */}
+              {/* 全宽 42/44px 主色实心登录按钮（验证通过原地平滑演变为确认态） */}
               <Button
                 type="submit"
                 variant="primary"
+                size="lg"
                 loading={submitting && !isConfirmed}
                 disabled={isConfirmed}
                 className={cn(
-                  'h-[42px] w-full rounded-[10px] text-sm font-semibold tracking-[0.02em] transition-[background-color,box-shadow,transform] duration-200',
+                  'w-full font-semibold tracking-[0.02em] transition-[background-color,box-shadow,transform] duration-200',
                   isConfirmed && '!bg-[var(--status-ok)] !text-white !opacity-100',
                 )}
               >

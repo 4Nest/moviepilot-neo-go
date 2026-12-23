@@ -2569,7 +2569,7 @@ export default function DiscoverPage() {
                       {minScore > 0 ? `≥ ${minScore.toFixed(1)}` : '不限'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-3 w-full min-w-0 sm:w-auto sm:min-w-[260px] flex-1 sm:max-w-[380px]">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 w-full min-w-0 sm:w-auto sm:min-w-[260px] flex-1 sm:max-w-[380px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分数</span>
                     <Slider
                       min={0}
@@ -2579,21 +2579,23 @@ export default function DiscoverPage() {
                       onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
                       aria-label="最低评分数滑块"
                       formatTooltip={v => (v > 0 ? `${v} 人起` : '不限')}
-                      className="flex-1 min-h-[36px] sm:min-h-0"
+                      className="flex-1 min-w-[96px] min-h-[36px] sm:min-h-0"
                     />
-                    <NumberInput
-                      size="sm"
-                      min={0}
-                      step={10}
-                      value={minVoteCount}
-                      onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
-                      aria-label="最低评分数"
-                      className="w-[136px] sm:w-[104px] min-h-[36px] sm:min-h-0 shrink-0"
-                      inputClassName="min-w-[44px] min-h-[36px] sm:min-h-0"
-                    />
-                    <span className="text-[12px] text-[var(--fg-muted)] w-8 shrink-0">
-                      {minVoteCount === 0 ? '不限' : '人起'}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0 ml-auto sm:ml-0">
+                      <NumberInput
+                        size="sm"
+                        min={0}
+                        step={10}
+                        value={minVoteCount}
+                        onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
+                        aria-label="最低评分数"
+                        className="w-[136px] sm:w-[104px] min-h-[36px] sm:min-h-0 shrink-0"
+                        inputClassName="min-w-[44px] min-h-[36px] sm:min-h-0"
+                      />
+                      <span className="text-[12px] text-[var(--fg-muted)] w-8 shrink-0">
+                        {minVoteCount === 0 ? '不限' : '人起'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </FilterRow>

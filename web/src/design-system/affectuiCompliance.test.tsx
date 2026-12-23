@@ -204,7 +204,13 @@ describe('affectUI 全站统一合规与 checklist 门禁', () => {
     )
     expect(container.querySelector('.ui-crdc')).toBeTruthy()
     expect(container.querySelector('.ui-buttonc')).toBeTruthy()
+    expect(container.querySelector('.mp-btn[data-mp-variant="primary"][data-mp-size="md"]')).toBeTruthy()
     expect(container.querySelector('.ui-swc')).toBeTruthy()
     expect(container.querySelector('.ui-chkc')).toBeTruthy()
+
+    const tokensCss = fs.readFileSync(path.join(srcRoot, 'design-system/tokens.css'), 'utf8')
+    expect(tokensCss).toContain('.mp-btn.ui-buttonc .ui-buttonc__label')
+    expect(tokensCss).toContain('.mp-btn.ui-buttonc[data-mp-icon-only="true"]')
+    expect(tokensCss).toContain('@media (pointer: coarse), (max-width: 767px)')
   })
 })

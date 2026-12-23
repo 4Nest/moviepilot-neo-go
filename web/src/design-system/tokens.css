@@ -1266,6 +1266,282 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   position: relative;
 }
 
+/* ==================== affectUI Clean × Quiet Workbench 桥接护栏（不改上游 src/components/ui/ 源码） ====================
+   1. 修复 Tailwind Preflight `svg { display: block }` 导致 `.ui-buttonc__label` / `.ui-bdgc__label` 内图标与文字上下折行；
+   2. 恢复 6 档变体、7 档尺寸、纯图标正方形与非加载态 `overflow: visible`（释放 44×44px 触控热区伪元素）；
+   3. 关闭首次挂载 `.ui-buttonc[data-ready]` 模糊淡入闪烁，保留按压微缩与宽度 Morph 手感；
+   4. 移动端与触控屏（pointer: coarse 或 max-width: 767px）自动提升按钮、选择器与分页触控高度并配 44px 热区。 */
+.mp-btn.ui-buttonc {
+  --h: 34px;
+  --px: 12px;
+  --gap: 6px;
+  --fs: 13px;
+  --lh: 20px;
+  --radius: 8px;
+  overflow: visible;
+  min-width: 0;
+}
+
+.mp-btn.ui-buttonc[data-loading] {
+  overflow: clip;
+}
+
+.mp-btn.ui-buttonc .ui-buttonc__label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gap);
+  min-width: 0;
+  max-width: 100%;
+  line-height: var(--lh);
+}
+
+.mp-btn.ui-buttonc .ui-buttonc__label > svg,
+.mp-btn.ui-buttonc .ui-buttonc__label > img {
+  flex-shrink: 0;
+}
+
+.mp-btn.ui-buttonc[data-ready] .ui-buttonc__label,
+.mp-btn.ui-buttonc[data-ready] .ui-buttonc__icon {
+  animation: none;
+}
+
+/* 桌面端精确 7 档尺寸（与原设计系统 Primitives 1:1 对齐） */
+.mp-btn.ui-buttonc[data-mp-size="xs"] {
+  --h: 26px;
+  --px: 8px;
+  --gap: 4px;
+  --fs: 12px;
+  --lh: 16px;
+  --radius: 6px;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="sm"] {
+  --h: 32px;
+  --px: 10px;
+  --gap: 6px;
+  --fs: 12px;
+  --lh: 18px;
+  --radius: 8px;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="md"] {
+  --h: 34px;
+  --px: 12px;
+  --gap: 6px;
+  --fs: 13px;
+  --lh: 20px;
+  --radius: 8px;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="lg"] {
+  --h: 42px;
+  --px: 16px;
+  --gap: 8px;
+  --fs: 14px;
+  --lh: 20px;
+  --radius: 10px;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="icon"] {
+  --h: 32px;
+  --px: 0px;
+  --radius: 8px;
+  width: var(--h);
+  flex-shrink: 0;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="icon-sm"] {
+  --h: 28px;
+  --px: 0px;
+  --radius: 6px;
+  width: var(--h);
+  flex-shrink: 0;
+}
+
+.mp-btn.ui-buttonc[data-mp-size="icon-xs"] {
+  --h: 24px;
+  --px: 0px;
+  --radius: 6px;
+  width: var(--h);
+  flex-shrink: 0;
+}
+
+/* 未显式传 size="icon*" 但内容仅为纯图标的按钮（如刷新/更多）同样保持正方形且零水平 padding 挤压 */
+.mp-btn.ui-buttonc[data-mp-icon-only="true"] {
+  --px: 0px;
+  width: var(--h);
+  padding: 0;
+  flex-shrink: 0;
+}
+
+/* 6 种语义变体还原（严格锚定双主题与 --aui-* 令牌） */
+.mp-btn.ui-buttonc[data-mp-variant="primary"] {
+  background: var(--aui-primary);
+  color: var(--aui-on-primary);
+  box-shadow: var(--primary-btn-shadow);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="primary"]:hover:not(:disabled) {
+  background: var(--accent-hover);
+  box-shadow: var(--primary-btn-hover-shadow);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="tonal"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: none;
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="tonal"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 22%, transparent);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="secondary"] {
+  background: var(--tile-bg);
+  color: var(--fg-primary);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="secondary"]:hover:not(:disabled) {
+  background: var(--tile-hover-bg);
+  box-shadow: inset 0 0 0 1px var(--border-hairline);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="outline"] {
+  background: transparent;
+  color: var(--fg-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="outline"]:hover:not(:disabled) {
+  background: var(--tile-bg);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="ghost"] {
+  background: transparent;
+  color: var(--fg-secondary);
+  box-shadow: none;
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="ghost"]:hover:not(:disabled) {
+  background: var(--tile-bg);
+  color: var(--fg-primary);
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="danger"] {
+  background: var(--status-err-soft);
+  color: var(--status-err);
+  box-shadow: none;
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="danger"]:hover:not(:disabled) {
+  background: var(--status-err-solid);
+  color: #ffffff;
+}
+
+.mp-btn.ui-buttonc:disabled {
+  background: var(--bg-disabled);
+  color: var(--fg-disabled);
+  box-shadow: none;
+  opacity: 0.72;
+}
+
+.mp-btn.ui-buttonc[data-mp-variant="ghost"]:disabled {
+  background: transparent;
+  opacity: 0.45;
+}
+
+/* Badge 同样兼容子图标，防止 svg { display: block } 导致折行 */
+.ui-bdgc .ui-bdgc__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ui-bdgc .ui-bdgc__label > svg {
+  flex-shrink: 0;
+}
+
+/* 固定尺寸插画包装盒：防止 affectUI 插画内联 unlayered width: 100% 覆盖 Tailwind w-9/w-11 */
+.mp-illus-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mp-illus-box > * {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* 移动端 / 触控设备：全面升级按钮与核心交互控件的可点击高度与触控热区 */
+@media (pointer: coarse), (max-width: 767px) {
+  .mp-btn.ui-buttonc[data-mp-size="xs"] {
+    --h: 32px;
+    --px: 10px;
+    --gap: 5px;
+    --fs: 12px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="sm"] {
+    --h: 36px;
+    --px: 12px;
+    --gap: 6px;
+    --fs: 13px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="md"] {
+    --h: 40px;
+    --px: 14px;
+    --gap: 6px;
+    --fs: 13.5px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="lg"] {
+    --h: 44px;
+    --px: 16px;
+    --gap: 8px;
+    --fs: 14px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="icon"] {
+    --h: 38px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="icon-sm"] {
+    --h: 36px;
+  }
+
+  .mp-btn.ui-buttonc[data-mp-size="icon-xs"] {
+    --h: 32px;
+  }
+
+  /* 移动端带响应式隐藏文案的纯图标态按钮（如 sm:inline 隐藏后只剩单个图标）确保至少为正方形触控块 */
+  .mp-btn.ui-buttonc[data-mp-size="sm"],
+  .mp-btn.ui-buttonc[data-mp-size="md"] {
+    min-width: var(--h);
+  }
+
+  /* 下拉选择器、ToggleGroup、分页按钮移动端同步升级舒适触控高度 */
+  .ui-selectc__trigger {
+    min-height: 38px;
+  }
+
+  .ui-tglc__item {
+    min-height: 34px;
+    padding-inline: 10px;
+  }
+
+  .ui-pgnc__btn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
 @media (pointer: coarse) {
   .mp-touch-target::after {
     content: "";

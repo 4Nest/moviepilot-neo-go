@@ -2339,11 +2339,9 @@ export default function CloudWorkbenchPage() {
               ) : (
                 <div className="flex items-center gap-3 min-w-0">
                   {isUnconfigured ? (
-                    <FrostCloud
-                      className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
-                      color="orange"
-                      label="未配置 115 云盘"
-                    />
+                    <div className="mp-illus-box h-11 w-11 rounded-xl">
+                      <FrostCloud color="orange" label="未配置 115 云盘" />
+                    </div>
                   ) : (
                     <div
                       className={cn(
@@ -2631,20 +2629,22 @@ export default function CloudWorkbenchPage() {
                     </Button>
                   </div>
                 ) : !c139Configured ? (
-                  <div className="px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <FrostCloud
-                        className="h-9 w-9 rounded-lg overflow-hidden shrink-0"
-                        color="blue"
-                        label="中国移动云盘未配置"
-                      />
-                      <span className="font-medium text-[var(--fg-primary)]">中国移动云盘</span>
-                      <span className="text-[var(--fg-muted)]">未配置 · 绑定后支持多云 302 直链与 STRM</span>
+                  <div className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="mp-illus-box h-10 w-10 rounded-lg">
+                        <FrostCloud color="blue" label="中国移动云盘未配置" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-[var(--fg-primary)]">中国移动云盘</div>
+                        <div className="text-[var(--fg-muted)] mt-0.5 leading-4">
+                          未配置 · 绑定后支持多云 302 直链与 STRM
+                        </div>
+                      </div>
                     </div>
                     <Button
-                      size="xs"
+                      size="sm"
                       variant="secondary"
-                      className="mp-touch-target shrink-0"
+                      className="shrink-0"
                       onClick={openConfigureU139}
                     >
                       去配置
@@ -3303,17 +3303,13 @@ export default function CloudWorkbenchPage() {
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
                 {warp?.enabled ? (
-                  <GlowCloud
-                    className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
-                    color="blue"
-                    label="Neo-Warp 302 反代已激活"
-                  />
+                  <div className="mp-illus-box h-11 w-11 rounded-xl">
+                    <GlowCloud color="blue" label="Neo-Warp 302 反代已激活" />
+                  </div>
                 ) : (
-                  <FrostCloud
-                    className="h-11 w-11 rounded-xl overflow-hidden shrink-0"
-                    color="blue"
-                    label="Neo-Warp 302 反代未启动"
-                  />
+                  <div className="mp-illus-box h-11 w-11 rounded-xl">
+                    <FrostCloud color="blue" label="Neo-Warp 302 反代未启动" />
+                  </div>
                 )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">

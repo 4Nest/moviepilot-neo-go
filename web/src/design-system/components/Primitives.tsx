@@ -126,7 +126,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     ref,
   ) => {
     const classes = cn(
-      'inline-flex items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform] duration-150 active:scale-[0.98] select-none cursor-pointer disabled:pointer-events-none disabled:bg-[var(--bg-disabled)] disabled:text-[var(--fg-disabled)] disabled:border-transparent disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
+      'mp-btn inline-flex items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform] duration-150 active:scale-[0.98] select-none cursor-pointer disabled:pointer-events-none disabled:bg-[var(--bg-disabled)] disabled:text-[var(--fg-disabled)] disabled:border-transparent disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
       {
         'bg-[var(--accent-primary)] text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] border border-transparent [box-shadow:var(--primary-btn-shadow)] hover:[box-shadow:var(--primary-btn-hover-shadow)]':
           variant === 'primary',
@@ -142,8 +142,8 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           variant === 'danger',
       },
       {
-        'h-6.5 px-2 text-xs rounded-md': size === 'xs',
-        'h-8 px-2.5 text-xs': size === 'sm',
+        'mp-touch-target h-6.5 px-2 text-xs rounded-md': size === 'xs',
+        'mp-touch-target h-8 px-2.5 text-xs': size === 'sm',
         'h-8.5 px-3 text-[13px]': size === 'md',
         'h-10 px-4 text-sm': size === 'lg',
         'mp-touch-target h-8 w-8 p-0': size === 'icon',
@@ -196,6 +196,9 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           className={cn('ui-buttonc', classes)}
           data-variant={auiVariant}
           data-size={auiSize}
+          data-mp-variant={variant}
+          data-mp-size={size}
+          data-mp-icon-only={isIconOnly ? 'true' : undefined}
           {...props}
         >
           {showLeadingSpinner && <Spinner size={14} className="h-3.5 w-3.5 animate-spin shrink-0" />}
@@ -213,6 +216,9 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         loading={false}
         disabled={disabled || loading}
         aria-busy={loading || undefined}
+        data-mp-variant={variant}
+        data-mp-size={size}
+        data-mp-icon-only={isIconOnly ? 'true' : undefined}
         className={classes}
         {...props}
       >
@@ -518,7 +524,7 @@ export interface PageHeaderProps {
 
 export function PageHeader({ title, description, actions, meta, className }: PageHeaderProps) {
   return (
-    <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between', className)}>
+    <div className={cn('flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5', className)}>
       <div className="min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
           <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7">{title}</h1>
@@ -769,7 +775,7 @@ export const ChoiceChip = React.forwardRef<HTMLButtonElement, ChoiceChipProps>(
       aria-pressed={selected}
       className={cn(
         'mp-touch-target inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
-        size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
+        size === 'sm' ? 'h-8 sm:h-7 px-3 sm:px-2.5' : 'h-9 sm:h-8 px-3.5 sm:px-3',
         selected
           ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
           : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',

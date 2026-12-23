@@ -179,7 +179,7 @@ export function HeaderTab({
             type="button"
             onClick={() => scrollByDelta(-180)}
             aria-label="向左滚动标签"
-            className="mp-touch-target mr-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
+            className="mp-touch-target mr-1.5 h-9 w-9 sm:h-7 sm:w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
@@ -261,7 +261,7 @@ export function HeaderTab({
                 disabled={item.disabled}
                 onClick={() => onChange(item.value)}
                 className={cn(
-                  'mp-touch-target relative z-[1] h-[30px] px-2 sm:px-[11px] rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 text-xs sm:text-[13px] whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer border',
+                  'mp-touch-target relative z-[1] h-9 sm:h-[30px] px-2.5 sm:px-[11px] rounded-[6px] inline-flex items-center gap-1.5 text-xs sm:text-[13px] whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer border',
                   active
                     ? indicator
                       ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'
@@ -302,7 +302,7 @@ export function HeaderTab({
             type="button"
             onClick={() => scrollByDelta(180)}
             aria-label="向右滚动标签"
-            className="mp-touch-target ml-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
+            className="mp-touch-target ml-1.5 h-9 w-9 sm:h-7 sm:w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </button>

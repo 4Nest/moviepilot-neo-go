@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  CalendarDays,
   Compass,
   ExternalLink,
   MoreHorizontal,
@@ -849,10 +848,13 @@ export function BroadcastCalendarPage() {
           >
             {totalScheduledSlots === 0 && !selectedDayKey ? (
               <Surface>
-                <div className="flex flex-col items-center justify-center pt-4">
-                  <EmptyCalendar label="未来 7 天暂无更新排期" className="w-[150px] h-[150px]" />
+                <div className="flex flex-col items-center justify-center pt-5">
+                  <div className="mp-illus-box h-[132px] w-[150px]">
+                    <EmptyCalendar label="未来 7 天暂无更新排期" />
+                  </div>
                   <EmptyState
-                    icon={<CalendarDays className="h-9 w-9" />}
+                    icon={null}
+                    className="pt-2 pb-8"
                     title="未来 7 天暂无更新排期"
                     description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
                     action={

@@ -349,10 +349,10 @@ export function SegmentedControl<T extends string = string>({
             className={cn(
               'relative z-[1] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-[6px] border transition-colors duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
               size === 'xs'
-                ? 'h-5 px-2 gap-1 mp-text-ui'
+                ? 'h-7 sm:h-5 px-2.5 sm:px-2 gap-1 mp-text-ui'
                 : size === 'sm'
-                  ? 'h-[26px] px-2.5 text-xs'
-                  : 'h-[30px] px-3 text-[13px]',
+                  ? 'h-9 sm:h-[26px] px-3 sm:px-2.5 text-xs'
+                  : 'h-10 sm:h-[30px] px-3.5 sm:px-3 text-[13px]',
               active
                 ? hasFloatingIndicator
                   ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'
@@ -420,8 +420,8 @@ export function TabsTrigger({
       className={cn(
         'inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-[13px] font-medium transition-[background-color,border-color,color,box-shadow] duration-150 cursor-pointer select-none',
         variant === 'underline'
-          ? 'px-3 py-2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border-b-2 border-transparent -mb-px data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--accent-primary)]'
-          : 'px-2.5 py-1.5 rounded-[7px] text-xs border border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] data-[state=active]:bg-[var(--mp-tab-active-bg)] data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--mp-tab-active-border)] data-[state=active]:[box-shadow:var(--mp-tab-active-shadow)]',
+          ? 'min-h-10 sm:min-h-0 px-3 py-2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border-b-2 border-transparent -mb-px data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--accent-primary)]'
+          : 'min-h-9 sm:min-h-0 px-3 sm:px-2.5 py-1.5 rounded-[7px] text-xs border border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] data-[state=active]:bg-[var(--mp-tab-active-bg)] data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--mp-tab-active-border)] data-[state=active]:[box-shadow:var(--mp-tab-active-shadow)]',
         className,
       )}
       {...props}
