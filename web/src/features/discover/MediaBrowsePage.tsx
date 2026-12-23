@@ -29,6 +29,7 @@ import {
   resolveMediaRouteId,
 } from './MediaCard'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
+import { buildKeywordResourceSearchHref } from './mediaHref'
 
 export type MediaBrowseSource = 'themoviedb' | 'douban' | 'bangumi' | 'anilist'
 export type MediaBrowseType = 'media' | 'collection' | 'person'
@@ -225,13 +226,7 @@ export default function MediaBrowsePage() {
     })
   }
 
-  const goDirectSiteSearch = () => {
-    if (!title) {
-      navigate('/resource')
-      return
-    }
-    navigate(`/resource?keyword=${encodeURIComponent(title)}&area=title`)
-  }
+  const directSiteSearchHref = useMemo(() => buildKeywordResourceSearchHref(title), [title])
 
   const headingSuffix =
     searchType === 'person' ? '人物搜索' : searchType === 'collection' ? '合集搜索' : '搜索结果'
@@ -255,9 +250,11 @@ export default function MediaBrowsePage() {
           onChange={handleSourceChange}
           append={
             title ? (
-              <Button size="sm" variant="secondary" onClick={goDirectSiteSearch}>
-                <Search className="h-3.5 w-3.5" />
-                <span>直搜站点资源</span>
+              <Button asChild size="sm" variant="secondary">
+                <Link to={directSiteSearchHref}>
+                  <Search className="h-3.5 w-3.5" />
+                  <span>直搜站点资源</span>
+                </Link>
               </Button>
             ) : undefined
           }
@@ -325,9 +322,11 @@ export default function MediaBrowsePage() {
           }
           action={
             isMediaSearchRoute ? (
-              <Button variant="primary" size="sm" onClick={goDirectSiteSearch}>
-                <Search className="h-3.5 w-3.5" />
-                直搜站点资源
+              <Button asChild variant="primary" size="sm">
+                <Link to={directSiteSearchHref}>
+                  <Search className="h-3.5 w-3.5" />
+                  <span>直搜站点资源</span>
+                </Link>
               </Button>
             ) : (
               <Button variant="secondary" size="sm" onClick={() => navigate('/recommend')}>

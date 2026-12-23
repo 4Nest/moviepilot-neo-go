@@ -292,7 +292,12 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       expect(screen.getByText('葬送的芙莉莲')).toBeInTheDocument()
       expect(screen.getByText('动画 · 奇幻')).toBeInTheDocument()
 
-      fireEvent.click(screen.getByRole('button', { name: '搜索 葬送的芙莉莲' }))
+      const searchLink = screen.getByRole('link', { name: '搜索 葬送的芙莉莲' })
+      expect(searchLink.getAttribute('href')).toBe(
+        '/resource?mediaid=tmdb%3A209867&type=%E7%94%B5%E8%A7%86%E5%89%A7&title=%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2&year=2023',
+      )
+      expect(detailLink.contains(searchLink)).toBe(false)
+      fireEvent.click(searchLink)
       expect(onSearch).toHaveBeenCalledTimes(1)
 
       fireEvent.click(screen.getByRole('button', { name: '已订阅 葬送的芙莉莲' }))

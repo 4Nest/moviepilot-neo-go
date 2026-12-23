@@ -15,13 +15,21 @@ import { MediaSourceBadge, normalizeMediaSource } from './MediaSourceBadge'
 import { SubscribeSeasonDialog } from './SubscribeSeasonDialog'
 import {
   buildMediaDetailHref,
+  buildMediaResourceSearchHref,
   doesSubscribeMatchMedia,
   normalizeMediaTypeText,
   resolveMediaExternalIds,
   resolveMediaRouteId,
 } from './mediaHref'
 
-export { buildMediaDetailHref, doesSubscribeMatchMedia, normalizeMediaTypeText, resolveMediaExternalIds, resolveMediaRouteId }
+export {
+  buildMediaDetailHref,
+  buildMediaResourceSearchHref,
+  doesSubscribeMatchMedia,
+  normalizeMediaTypeText,
+  resolveMediaExternalIds,
+  resolveMediaRouteId,
+}
 
 export const TMDB_GENRE_ID_MAP: Record<number, string> = {
   12: '冒险',
@@ -382,7 +390,10 @@ export function MediaCard({
     () => buildMediaDetailHref(item, fallbackSource, fallbackType),
     [item, fallbackSource, fallbackType],
   )
-  const routeId = useMemo(() => resolveMediaRouteId(item, fallbackSource), [item, fallbackSource])
+  const directSearchHref = useMemo(
+    () => buildMediaResourceSearchHref(item, { fallbackSource, fallbackType }),
+    [item, fallbackSource, fallbackType],
+  )
 
   useEffect(() => {
     setImgFailed(false)
@@ -466,9 +477,13 @@ export function MediaCard({
     setTouchOpen(false)
   }
 
-  const handleSearchClick = (e: React.MouseEvent) => {
-    e.preventDefault()
+  const handleSearchClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    // 始终阻止冒泡避免触发外层卡片点击；中键或带修饰键交由浏览器原生在新标签页直搜
     e.stopPropagation()
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return
+    }
+    e.preventDefault()
     if (onSearch) {
       onSearch(item)
       return
@@ -477,14 +492,14 @@ export function MediaCard({
   }
 
   const navigateWithSiteSelection = (siteIds: number[], ruleGroups?: string) => {
-    const params = new URLSearchParams()
-    params.set('mediaid', routeId)
-    params.set('type', typeLabel === '其他' ? fallbackType || '电影' : typeLabel)
-    if (title) params.set('title', title)
-    if (item.year) params.set('year', String(item.year))
-    if (siteIds.length > 0) params.set('sites', siteIds.join(','))
-    if (ruleGroups) params.set('rule_groups', ruleGroups)
-    navigate(`/resource?${params.toString()}`)
+    navigate(
+      buildMediaResourceSearchHref(item, {
+        fallbackSource,
+        fallbackType,
+        siteIds,
+        ruleGroups,
+      }),
+    )
   }
 
   const handleSubscribeClick = (e: React.MouseEvent) => {
@@ -518,7 +533,7 @@ export function MediaCard({
     >
       <div
         className={cn(
-          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-[border-color,box-shadow] duration-200 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-[var(--accent-primary)]',
+          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-[border-color,box-shadow] duration-200 has-[a[data-card-detail-link]:focus-visible]:ring-2 has-[a[data-card-detail-link]:focus-visible]:ring-[var(--accent-primary)]',
           isOverlayVisible
             ? '-translate-y-0.5 border-[var(--border-strong)] [box-shadow:var(--card-hover-shadow)]'
             : 'border-[var(--border-hairline)] [box-shadow:var(--card-shadow)]',
@@ -643,6 +658,7 @@ export function MediaCard({
         {/* 全幅原生链接层：支持中键/右键新标签打开详情 */}
         <Link
           to={detailHref}
+          data-card-detail-link=""
           onClick={handleLinkClick}
           aria-label={title}
           draggable={false}
@@ -740,12 +756,14 @@ export function MediaCard({
             {/* 底部操作按钮：普通成员无站内搜索权限，仅展示订阅/已订阅按钮并占满底栏 */}
             <div className={cn('pointer-events-auto grid gap-1.5', isSuperuser ? 'grid-cols-2' : 'grid-cols-1')}>
               {isSuperuser && (
-                <button
-                  type="button"
+                <Link
+                  to={directSearchHref}
                   onClick={handleSearchClick}
+                  onAuxClick={e => e.stopPropagation()}
                   aria-label={`搜索 ${title}`}
+                  title="搜索资源（中键或 Ctrl/Cmd+点击在新标签页按默认站点直接搜索）"
                   className={cn(
-                    'mp-touch-target h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 mp-text-ui font-medium whitespace-nowrap border transition-colors cursor-pointer',
+                    'mp-touch-target h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 mp-text-ui font-medium whitespace-nowrap border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent-primary)]',
                     isLightFallback
                       ? 'bg-[var(--bg-elevated)]/90 hover:bg-[var(--bg-elevated)] border-[var(--border-hairline)] text-[var(--fg-primary)]'
                       : 'bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border-white/14 text-[var(--media-stage-fg)]',
@@ -753,7 +771,7 @@ export function MediaCard({
                 >
                   <Search className="h-3 w-3 shrink-0 opacity-90" />
                   <span>搜索</span>
-                </button>
+                </Link>
               )}
 
               <button

@@ -101,6 +101,7 @@ describe('普通成员订阅与搜索入口权限收敛（零 403 回归）', ()
     )
 
     await new Promise(resolve => setTimeout(resolve, 20))
+    expect(screen.queryByRole('link', { name: /搜索 复仇者联盟5/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /搜索 复仇者联盟5/ })).not.toBeInTheDocument()
     const forbiddenHits = requestedUrls.filter(u => ADMIN_ONLY_ENDPOINTS.has(u))
     expect(forbiddenHits).toEqual([])

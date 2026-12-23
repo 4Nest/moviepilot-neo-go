@@ -159,3 +159,57 @@ export function buildMediaDetailHref(item: MediaItem, fallbackSource = 'tmdb', f
   }
   return `/media/${encodeURIComponent(routeId)}?${params.toString()}`
 }
+
+export interface MediaResourceSearchHrefOptions {
+  fallbackSource?: string
+  fallbackType?: string
+  siteIds?: number[]
+  ruleGroups?: string
+  area?: 'title' | 'imdbid'
+  season?: number
+}
+
+/**
+ * 构造媒体条目直达 `/resource` 的资源搜索链接：
+ * 默认不附带 `sites` / `rule_groups`，由后端自动按系统默认搜索站点（IndexerSites）与默认过滤规则执行检索。
+ */
+export function buildMediaResourceSearchHref(
+  item: MediaItem,
+  options: MediaResourceSearchHrefOptions = {},
+): string {
+  const fallbackSource = options.fallbackSource ?? 'tmdb'
+  const routeId = resolveMediaRouteId(item, fallbackSource)
+  const typeText = normalizeMediaTypeText(item.type || options.fallbackType)
+  const typeParam = typeText === '其他' ? options.fallbackType || '电影' : typeText
+  const title = safeTrim(item.title) || safeTrim(item.original_title) || '未命名'
+  const season = options.season ?? item.season
+
+  const params = new URLSearchParams()
+  params.set('mediaid', routeId)
+  params.set('type', typeParam)
+  if (title) params.set('title', title)
+  if (item.year) params.set('year', String(item.year))
+  if (typeof season === 'number' && Number.isInteger(season) && season >= 0) {
+    params.set('season', String(season))
+  }
+  if (options.area) params.set('area', options.area)
+  if (options.siteIds && options.siteIds.length > 0) {
+    params.set('sites', options.siteIds.join(','))
+  }
+  if (options.ruleGroups) {
+    params.set('rule_groups', options.ruleGroups)
+  }
+  return `/resource?${params.toString()}`
+}
+
+/**
+ * 构造按关键词直搜站点资源的 `/resource` 链接（不指定站点与规则组，自动沿用系统默认配置）。
+ */
+export function buildKeywordResourceSearchHref(keyword?: string | null, area = 'title'): string {
+  const trimmed = safeTrim(keyword)
+  if (!trimmed) return '/resource'
+  const params = new URLSearchParams()
+  params.set('keyword', trimmed)
+  if (area) params.set('area', area)
+  return `/resource?${params.toString()}`
+}
