@@ -729,7 +729,8 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 		return
 	}
 	var req struct {
-		Limit int `json:"limit"`
+		Limit         int  `json:"limit"`
+		IncludeFailed bool `json:"include_failed"`
 	}
 	_ = decodeJSONBody(r, &req)
 	limit := req.Limit
@@ -743,9 +744,10 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 			Success: true,
 			Message: "当前无可用云盘存储（未登录或处于风控冷却），已跳过 MediaInfo 补全",
 			Data: map[string]any{
-				"total_checked": 0,
-				"probed":        0,
-				"failed":        0,
+				"total_checked":  0,
+				"probed":         0,
+				"failed":         0,
+				"include_failed": req.IncludeFailed,
 			},
 		})
 		return
@@ -755,9 +757,9 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 		err     error
 	)
 	if filtered {
-		pending, err = s.deps.DB.ListPendingMediaInfoStrmsForStorages(ctx, availableSlugs, limit)
+		pending, err = s.deps.DB.ListMediaInfoBackfillStrmsForStorages(ctx, availableSlugs, req.IncludeFailed, limit)
 	} else {
-		pending, err = s.deps.DB.ListPendingMediaInfoStrms(ctx, limit)
+		pending, err = s.deps.DB.ListMediaInfoBackfillStrms(ctx, req.IncludeFailed, limit)
 	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询待补全 STRM 列表失败")
@@ -794,14 +796,19 @@ func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http
 		}
 		probed++
 	}
+	msg := fmt.Sprintf("P2 MediaInfo 补全完成：成功 %d 条，失败 %d 条", probed, failed)
+	if req.IncludeFailed {
+		msg = fmt.Sprintf("P2 MediaInfo 补全（含重试失败）完成：成功 %d 条，失败 %d 条", probed, failed)
+	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
-		Message: fmt.Sprintf("P2 MediaInfo 补全完成：成功 %d 条，失败 %d 条", probed, failed),
+		Message: msg,
 		Data: map[string]any{
-			"total_checked": len(pending),
-			"probed":        probed,
-			"failed":        failed,
-			"skipped":       skipped,
+			"total_checked":  len(pending),
+			"probed":         probed,
+			"failed":         failed,
+			"skipped":        skipped,
+			"include_failed": req.IncludeFailed,
 		},
 	})
 }
@@ -874,6 +881,12 @@ func (s *Server) handleCloudStrmRecordAction(w http.ResponseWriter, r *http.Requ
 			msg = "已刷新 pick_code 并原子重建 STRM"
 		case "dead_link":
 			msg = "云端源文件已不存在（判定为死链）"
+		case "healthy":
+			if miStatus, miErr := s.lookupStrmMediaInfoStatus(ctx, rec); miStatus == "failed" {
+				res.MediaInfoStatus = miStatus
+				res.MediaInfoError = miErr
+				msg = fmt.Sprintf("云端文件入口存在，但 MediaInfo 内容头部校验失败（%s），请核查源文件是否损坏或重新探测", conciseMediaInfoError(miErr))
+			}
 		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: res})
 	case "probe":
@@ -881,6 +894,7 @@ func (s *Server) handleCloudStrmRecordAction(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "MediaInfo 探测器未初始化"})
 			return
 		}
+		s.deps.StrmProber.ClearProbeBackoff(rec)
 		mi, perr := s.deps.StrmProber.BackfillCloudMediaInfo(ctx, rec)
 		if perr != nil {
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: perr.Error()})
@@ -926,4 +940,50 @@ func listSiblingLocalCompanions(strmPath string) []string {
 		}
 	}
 	return out
+}
+
+func (s *Server) lookupStrmMediaInfoStatus(ctx context.Context, rec *domain.StrmRecord) (status, lastErr string) {
+	if s.deps.DB == nil || rec == nil {
+		return "", ""
+	}
+	if mk := strm.MediaKeyForRecord(rec); mk != "" {
+		if mi, err := s.deps.DB.GetStrmMediaInfo(ctx, rec.StorageSlug, mk); err == nil && mi != nil {
+			return strings.TrimSpace(mi.ProbeStatus), strings.TrimSpace(mi.LastError)
+		}
+	}
+	if rec.MediaRelPath != "" {
+		detailMap, err := s.deps.DB.ListStrmMediaInfoStatusDetailMap(ctx, []string{rec.MediaRelPath})
+		if err == nil && len(detailMap) > 0 {
+			pc := strings.TrimSpace(rec.PickCode)
+			if pc != "" {
+				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"+pc]; ok {
+					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
+				}
+				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath+"\x00"]; ok {
+					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
+				}
+			} else {
+				if d, ok := detailMap[rec.StorageSlug+"\x00"+rec.MediaRelPath]; ok {
+					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
+				}
+				if d, ok := detailMap[rec.MediaRelPath]; ok {
+					return strings.TrimSpace(d.Status), strings.TrimSpace(d.LastError)
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func conciseMediaInfoError(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "))
+	if s == "" {
+		return "内容头部探测失败"
+	}
+	runes := []rune(s)
+	const maxRunes = 200
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return s
 }
