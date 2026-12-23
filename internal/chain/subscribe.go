@@ -2422,6 +2422,15 @@ func (c *SubscribeChain) resolveSubscribeSearchMediaContext(
 	if detail.Extra != nil {
 		searchMedia.Extra = detail.Extra
 	}
+	if searchMedia.NumberOfSeasons <= 0 && detail.NumberOfSeasons > 0 {
+		searchMedia.NumberOfSeasons = detail.NumberOfSeasons
+	}
+	if searchMedia.NumberOfEpisodes <= 0 && detail.NumberOfEpisodes > 0 {
+		searchMedia.NumberOfEpisodes = detail.NumberOfEpisodes
+	}
+	if len(searchMedia.Seasons) == 0 && len(detail.Seasons) > 0 {
+		searchMedia.Seasons = detail.Seasons
+	}
 
 	var healedSub *SubscribeRecord
 	if sub.TMDBID <= 0 && detail.TMDBID > 0 {
@@ -10335,6 +10344,45 @@ func extractRawParsedEpisodes(parsed *domain.ParsedMedia) []int {
 	return nil
 }
 
+var (
+	reSubCumulativeEpisodeHint = regexp.MustCompile(`(?:总|總)第\s*\d+`)
+	reSubTitleExplicitSeason   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s\d{1,2}(?:e\d{1,4}|[^a-z0-9]|$)|season[\s._-]*\d{1,2}|第\s*[0-9一二三四五六七八九十百两]+\s*[季部])`)
+)
+
+// canMatchSingleSeasonLongRunCumulativeEpisode 判断 S01 单季长篇订阅（如 TMDB 合并为 1 季 260 集）
+// 是否应接纳发布方按「第N季 总第M集」或主标题无季号仅副标题标分季的绝对集号候选。
+// 严格禁止无集号季包与无绝对集号证据的 S02+ 重置集号闯入（如多季剧每季 50 集的 S02E45 仍被拦截）。
+func canMatchSingleSeasonLongRunCumulativeEpisode(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) bool {
+	if sub == nil || sub.Season != 1 || sub.TotalEpisode < 40 || parsed == nil {
+		return false
+	}
+	rawEps := extractRawParsedEpisodes(parsed)
+	if len(rawEps) == 0 {
+		return false
+	}
+	slack := sub.TotalEpisode / 10
+	if slack < 24 {
+		slack = 24
+	}
+	if slack > 60 {
+		slack = 60
+	}
+	upper := sub.TotalEpisode + slack
+	maxEp := 0
+	for _, ep := range rawEps {
+		if ep < 1 || ep > upper {
+			return false
+		}
+		if ep > maxEp {
+			maxEp = ep
+		}
+	}
+	if reSubCumulativeEpisodeHint.MatchString(tor.Title) || reSubCumulativeEpisodeHint.MatchString(tor.Description) {
+		return true
+	}
+	return maxEp > 30 && strings.TrimSpace(tor.Title) != "" && !reSubTitleExplicitSeason.MatchString(strings.TrimSpace(tor.Title))
+}
+
 func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) (bool, string) {
 	if sub == nil || sub.Type != domain.MediaTypeTV || parsed == nil {
 		return true, ""
@@ -10380,6 +10428,9 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 		}
 		if sub.Season < startS || sub.Season > endS {
 			if startS == 1 && endS == 1 && !textExplicitlyMentionsSeason(full, 1) && canMatchByAbsoluteEpisodeOffset() {
+				return true, ""
+			}
+			if sub.Season == 1 && startS > 1 && canMatchSingleSeasonLongRunCumulativeEpisode(sub, tor, parsed) {
 				return true, ""
 			}
 			return false, fmt.Sprintf("季号不匹配（订阅 S%02d，候选 S%02d）", sub.Season, startS)

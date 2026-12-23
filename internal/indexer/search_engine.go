@@ -1437,7 +1437,8 @@ kwLoop:
 					}
 					pageMediaMatched++
 				}
-				// 指定了剧集目标季时，直接过滤明确属于其他季的种子（如订 S02 时丢弃 S01 / S09）
+				// 指定了剧集目标季时，直接过滤明确属于其他季的种子（如订 S02 时丢弃 S01 / S09）；
+				// 若目标为 TMDB 单季长篇连载且限定 S01，放行携带绝对集号强信号的分季发布（如 第4季 总第255集）。
 				if req.RequireSeason != nil && *req.RequireSeason > 0 && item.Parsed != nil {
 					seasonAllowed := true
 					if len(item.Parsed.RemappedSeasonEpisodes) > 0 {
@@ -1449,7 +1450,9 @@ kwLoop:
 							endS = *item.Parsed.EndSeason
 						}
 						if *req.RequireSeason < startS || *req.RequireSeason > endS {
-							seasonAllowed = false
+							if !(*req.RequireSeason == 1 && isSingleSeasonLongRunAbsoluteEpisodeForS01(item.Torrent, item.Parsed, req.ExpectedMedia)) {
+								seasonAllowed = false
+							}
 						}
 					}
 					if !seasonAllowed {
@@ -1776,7 +1779,11 @@ func matchesExpectedMediaChecked(tor domain.TorrentInfo, parsed *domain.ParsedMe
 				diff = -diff
 			}
 			if diff >= 2 {
-				return false
+				maxSeason, maxKnownEps := mediaSeasonEpisodeStats(media)
+				// 单季超长连载跨多年更新且无显式续季号时，仅当发布年晚于首播年且具备绝对集号强信号才豁免首季 ±1 年拦截
+				if !(gotYear > wantYear && maxSeason == 1 && hasStrongAbsoluteEpisodeSignal(tor, parsed, maxKnownEps)) {
+					return false
+				}
 			}
 			if diff == 1 {
 				gotEN := normalizeMatchText(parsed.ENName)
@@ -1798,7 +1805,7 @@ func matchesExpectedMediaChecked(tor domain.TorrentInfo, parsed *domain.ParsedMe
 				return false
 			}
 		}
-		if isTorrentSeasonEpisodeTopologyMismatch(parsed, media) {
+		if isTorrentSeasonEpisodeTopologyMismatchWithTorrent(tor, parsed, media) {
 			return false
 		}
 	}
@@ -2097,13 +2104,21 @@ func stripTrailingSubtitleTags(s string) string {
 	return strings.Join(fields, " ")
 }
 
-// isTorrentSeasonEpisodeTopologyMismatch 校验剧集候选种子的季号与集号是否显著超出目标剧集已知拓扑上限，
-// 为连载新番/TMDB 延迟建季保留充足裕量（季号 +1、集号 max(全剧总集数+12, 全剧总集数*2)），绝不误伤绝对集号动漫。
-func isTorrentSeasonEpisodeTopologyMismatch(parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
-	if parsed == nil || media == nil {
-		return false
+const (
+	singleSeasonLongRunMinEps     = 40
+	singleSeasonLongRunPackMinEps = 50
+)
+
+var (
+	reTitleExplicitSeason   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s\d{1,2}(?:e\d{1,4}|[^a-z0-9]|$)|season[\s._-]*\d{1,2}|第\s*[0-9一二三四五六七八九十百两]+\s*[季部])`)
+	reCumulativeEpisodeHint = regexp.MustCompile(`(?:总|總)第\s*\d+`)
+)
+
+func mediaSeasonEpisodeStats(media *domain.MediaInfo) (maxSeason int, maxKnownEps int) {
+	if media == nil {
+		return 0, 0
 	}
-	maxSeason := media.NumberOfSeasons
+	maxSeason = media.NumberOfSeasons
 	totalEpsAcrossSeasons := 0
 	for s, eps := range media.Seasons {
 		if s > maxSeason {
@@ -2113,22 +2128,205 @@ func isTorrentSeasonEpisodeTopologyMismatch(parsed *domain.ParsedMedia, media *d
 			totalEpsAcrossSeasons += len(eps)
 		}
 	}
-	if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 && maxSeason > 0 {
-		if *parsed.BeginSeason > maxSeason+1 {
-			return true
-		}
-	}
-	maxKnownEps := media.NumberOfEpisodes
+	maxKnownEps = media.NumberOfEpisodes
 	if totalEpsAcrossSeasons > maxKnownEps {
 		maxKnownEps = totalEpsAcrossSeasons
 	}
-	if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 && maxKnownEps > 0 {
+	return maxSeason, maxKnownEps
+}
+
+func longRunEpisodeUpperBound(maxKnownEps int) int {
+	slack := maxKnownEps / 10
+	if slack < 24 {
+		slack = 24
+	}
+	if slack > 60 {
+		slack = 60
+	}
+	return maxKnownEps + slack
+}
+
+func maxPlausibleSplitSeason(maxKnownEps int) int {
+	limit := maxKnownEps/10 + 1
+	if limit < 2 {
+		limit = 2
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	return limit
+}
+
+func parsedEpisodeBounds(parsed *domain.ParsedMedia) (startEp int, endEp int, ok bool) {
+	if parsed == nil {
+		return 0, 0, false
+	}
+	if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+		startEp = *parsed.BeginEpisode
+		endEp = startEp
+		if parsed.EndEpisode != nil && *parsed.EndEpisode >= startEp {
+			endEp = *parsed.EndEpisode
+		}
+		return startEp, endEp, true
+	}
+	if len(parsed.EpisodeList) > 0 {
+		minE, maxE := 0, 0
+		for _, ep := range parsed.EpisodeList {
+			if ep <= 0 {
+				continue
+			}
+			if minE == 0 || ep < minE {
+				minE = ep
+			}
+			if ep > maxE {
+				maxE = ep
+			}
+		}
+		if minE > 0 {
+			return minE, maxE, true
+		}
+	}
+	return 0, 0, false
+}
+
+func titleHasExplicitSeason(title string) bool {
+	return reTitleExplicitSeason.MatchString(strings.TrimSpace(title))
+}
+
+func hasCumulativeEpisodeHint(tor domain.TorrentInfo) bool {
+	return reCumulativeEpisodeHint.MatchString(tor.Description) || reCumulativeEpisodeHint.MatchString(tor.Title)
+}
+
+// hasStrongAbsoluteEpisodeSignal 判断候选是否携带单季长篇连载的绝对集号强信号：
+// 集号落在 [1, longRunEpisodeUpperBound(maxKnownEps)] 内，且明显大于常规单季重置集号（>30）或显式标注「总第N集」。
+func hasStrongAbsoluteEpisodeSignal(tor domain.TorrentInfo, parsed *domain.ParsedMedia, maxKnownEps int) bool {
+	if parsed == nil || maxKnownEps < singleSeasonLongRunMinEps {
+		return false
+	}
+	startEp, endEp, hasEp := parsedEpisodeBounds(parsed)
+	if !hasEp || startEp < 1 || endEp > longRunEpisodeUpperBound(maxKnownEps) {
+		return false
+	}
+	return endEp > 30 || hasCumulativeEpisodeHint(tor)
+}
+
+func matchesPrimaryParsedTitle(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	if parsed == nil || media == nil {
+		return false
+	}
+	candidates := collectNormalizedMediaNames(media)
+	if len(candidates) == 0 {
+		return false
+	}
+	primaryNames := []string{
+		normalizeMatchText(parsed.Title),
+		normalizeMatchText(parsed.CNName),
+		normalizeMatchText(parsed.ENName),
+	}
+	for _, pn := range primaryNames {
+		if len([]rune(pn)) < 2 {
+			continue
+		}
+		for _, want := range candidates {
+			if IsMediaNameMatch(pn, want, media.Type) {
+				return true
+			}
+		}
+	}
+	return titleContainsTargetCNName(tor.Title, media)
+}
+
+// isAllowedSingleSeasonLongRunSplit 判断 TMDB 合并为单季超长连载的目标媒体，
+// 是否应放行发布方按年番/分季拆分的单集（绝对集号或分季集号）或同片名季包，同时守住普通短季防撞车红线。
+func isAllowedSingleSeasonLongRunSplit(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo, maxSeason int, maxKnownEps int) bool {
+	if parsed == nil || media == nil || parsed.BeginSeason == nil {
+		return false
+	}
+	if maxSeason != 1 || maxKnownEps < singleSeasonLongRunMinEps {
+		return false
+	}
+	if *parsed.BeginSeason > maxPlausibleSplitSeason(maxKnownEps) {
+		return false
+	}
+	// 第 3+ 季发布年份不可能早于目标剧集首播年（严防同名老剧多季撞车）
+	if wantYear, okW := parseYear4Int(media.Year); okW {
+		if gotYear, okG := parseYear4Int(parsed.Year); okG && gotYear < wantYear {
+			return false
+		}
+	}
+
+	startEp, endEp, hasEp := parsedEpisodeBounds(parsed)
+	if hasEp {
+		if startEp < 1 || endEp > longRunEpisodeUpperBound(maxKnownEps) {
+			return false
+		}
+		// 1. 绝对集号强信号（如 E255 或文本显式标注「总第N集」）：直接放行 40+ 集单季连载
+		if endEp > 30 || hasCumulativeEpisodeHint(tor) {
+			return true
+		}
+		// 2. 主标题未显式标季号、季号仅来源于副标题描述时（如主标题 E25 + 副标题 第4季），
+		//    对 40+ 集单季长篇连载且主标题强匹配目标片名放行
+		if tor.Title != "" && !titleHasExplicitSeason(tor.Title) {
+			return matchesPrimaryParsedTitle(tor, parsed, media)
+		}
+		// 3. 主标题显式分季且为季内重置小集号（如 S04E05）：
+		//    仅对 50+ 集超长单季连载且主标题强匹配目标片名时放行，避开 40 集常规国产单季剧与同名多季剧撞车
+		return maxKnownEps >= singleSeasonLongRunPackMinEps && matchesPrimaryParsedTitle(tor, parsed, media)
+	}
+
+	// 4. 无明确集号的整季包（如 Example Star S04 Complete / 第4季 全集）：
+	//    必须满足 50+ 集超长单季连载、包内总集数不越界且主标题直接强匹配目标片名
+	if maxKnownEps < singleSeasonLongRunPackMinEps {
+		return false
+	}
+	if parsed.TotalEpisode > 0 && parsed.TotalEpisode > longRunEpisodeUpperBound(maxKnownEps) {
+		return false
+	}
+	return matchesPrimaryParsedTitle(tor, parsed, media)
+}
+
+// isSingleSeasonLongRunAbsoluteEpisodeForS01 判断在限定目标季为 S01（如按 S01 搜索或订阅 S01）时，
+// 候选是否为 TMDB 单季长篇连载的绝对集号分季发布（如 第4季 总第255集），可安全归入 S01。
+func isSingleSeasonLongRunAbsoluteEpisodeForS01(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	if parsed == nil || media == nil || parsed.BeginSeason == nil || *parsed.BeginSeason <= 1 {
+		return false
+	}
+	maxSeason, maxKnownEps := mediaSeasonEpisodeStats(media)
+	if maxSeason != 1 || maxKnownEps < singleSeasonLongRunMinEps {
+		return false
+	}
+	if *parsed.BeginSeason > maxPlausibleSplitSeason(maxKnownEps) {
+		return false
+	}
+	return hasStrongAbsoluteEpisodeSignal(tor, parsed, maxKnownEps)
+}
+
+// isTorrentSeasonEpisodeTopologyMismatch 校验剧集候选种子的季号与集号是否显著超出目标剧集已知拓扑上限，
+// 为连载新番/TMDB 延迟建季保留充足裕量（季号 +1、集号 max(全剧总集数+12, 全剧总集数*2)），
+// 并兼容 TMDB 单季长篇连载被外部按分季/总集数发布的情况，绝不误伤绝对集号动漫。
+func isTorrentSeasonEpisodeTopologyMismatch(parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	return isTorrentSeasonEpisodeTopologyMismatchWithTorrent(domain.TorrentInfo{}, parsed, media)
+}
+
+func isTorrentSeasonEpisodeTopologyMismatchWithTorrent(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	if parsed == nil || media == nil {
+		return false
+	}
+	maxSeason, maxKnownEps := mediaSeasonEpisodeStats(media)
+	if startEp, endEp, hasEp := parsedEpisodeBounds(parsed); hasEp && maxKnownEps > 0 {
 		limit := maxKnownEps + 12
 		if doubled := maxKnownEps * 2; doubled > limit {
 			limit = doubled
 		}
-		if *parsed.BeginEpisode > limit {
+		if startEp > limit || endEp > limit {
 			return true
+		}
+	}
+	if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 && maxSeason > 0 {
+		if *parsed.BeginSeason > maxSeason+1 {
+			if !isAllowedSingleSeasonLongRunSplit(tor, parsed, media, maxSeason, maxKnownEps) {
+				return true
+			}
 		}
 	}
 	return false
@@ -2347,7 +2545,9 @@ func isQualifiedHit(item SearchResultItem, req SearchRequest) bool {
 					endS = *item.Parsed.EndSeason
 				}
 				if *req.RequireSeason < startS || *req.RequireSeason > endS {
-					return false
+					if !(*req.RequireSeason == 1 && isSingleSeasonLongRunAbsoluteEpisodeForS01(item.Torrent, item.Parsed, req.ExpectedMedia)) {
+						return false
+					}
 				}
 			}
 		}
