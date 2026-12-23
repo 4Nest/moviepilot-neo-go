@@ -551,15 +551,26 @@ function ConditionChipSelector({
   customPlaceholder: string
   onChange: (nextExpr: string) => void
 }) {
-  const { mode, values } = parseCategoryConditionExpr(expr)
+  const parsed = parseCategoryConditionExpr(expr)
+  const { values } = parsed
+  const [preferredMode, setPreferredMode] = useState<'include' | 'exclude'>(parsed.mode)
+  const mode: 'include' | 'exclude' = values.length > 0 ? parsed.mode : preferredMode
   const [customVal, setCustomVal] = useState('')
   const selectedUpper = useMemo(() => new Set(values.map(v => v.toUpperCase())), [values])
   const knownUpper = useMemo(() => new Set(options.map(o => o.value.toUpperCase())), [options])
   const customSelected = useMemo(() => values.filter(v => !knownUpper.has(v.toUpperCase())), [values, knownUpper])
 
+  useEffect(() => {
+    if (values.length > 0) {
+      setPreferredMode(parsed.mode)
+    }
+  }, [parsed.mode, values.length])
+
   const handleModeChange = (nextMode: 'include' | 'exclude') => {
-    if (values.length === 0) return
-    onChange(formatCategoryConditionExpr(nextMode, values))
+    setPreferredMode(nextMode)
+    if (values.length > 0) {
+      onChange(formatCategoryConditionExpr(nextMode, values))
+    }
   }
 
   const toggleValue = (val: string) => {
@@ -653,6 +664,69 @@ function ConditionChipSelector({
   )
 }
 
+function YearConditionInput({
+  inputId,
+  expr,
+  onChange,
+}: {
+  inputId: string
+  expr?: string
+  onChange: (nextExpr: string) => void
+}) {
+  const parsed = parseCategoryConditionExpr(expr)
+  const [preferredMode, setPreferredMode] = useState<'include' | 'exclude'>(parsed.mode)
+  const mode: 'include' | 'exclude' = parsed.values.length > 0 ? parsed.mode : preferredMode
+
+  useEffect(() => {
+    if (parsed.values.length > 0) {
+      setPreferredMode(parsed.mode)
+    }
+  }, [parsed.mode, parsed.values.length])
+
+  return (
+    <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Label htmlFor={inputId} className="mp-text-ui mb-0 font-semibold text-[var(--fg-primary)]">
+            发行年份
+          </Label>
+          <span className="mp-text-ui font-mono text-[var(--fg-muted)]">release_year</span>
+        </div>
+        <SegmentedControl
+          size="xs"
+          ariaLabel="发行年份匹配模式"
+          value={mode}
+          onValueChange={m => {
+            const nextMode = m as 'include' | 'exclude'
+            setPreferredMode(nextMode)
+            if (parsed.values.length > 0) {
+              onChange(formatCategoryConditionExpr(nextMode, parsed.values))
+            }
+          }}
+          options={[
+            { value: 'include', label: '包含' },
+            { value: 'exclude', label: '排除 (!)' },
+          ]}
+        />
+      </div>
+      <Input
+        id={inputId}
+        aria-label="发行年份条件"
+        value={parsed.values.join(',')}
+        onChange={e => {
+          const vals = e.target.value
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+          onChange(formatCategoryConditionExpr(mode, vals))
+        }}
+        placeholder="支持单年或区间，如 2020-2026 或 1990-1999,2024"
+        className="h-8 text-xs font-mono"
+      />
+    </div>
+  )
+}
+
 export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void } = {}) {
   const queryClient = useQueryClient()
   const [section, setSection] = useState<'tv' | 'movie'>('tv')
@@ -675,7 +749,7 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const configQ = useQuery({
-    queryKey: ['media', 'category', 'config'],
+    queryKey: ['media', 'category', 'config', 'editor'],
     queryFn: async () => {
       const res = await api.get<any>('media/category/config')
       return normalizeConfigApiResponse(res)
@@ -699,7 +773,9 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
   const catalog = presetsQ.data || FALLBACK_METADATA
 
   useEffect(() => {
-    if (!configQ.data) return
+    if (!configQ.data?.draft || !Array.isArray(configQ.data.draft.movie) || !Array.isArray(configQ.data.draft.tv)) {
+      return
+    }
     setDraft(configQ.data.draft)
     setSavedSnapshot(serializeComparable(configQ.data.draft))
     setSourceKind(configQ.data.source)
@@ -1019,7 +1095,6 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
             const summaryParts = formatRuleSummary(rule, section, catalog)
             const extraEntries = Object.entries(rule.conditions || {}).filter(([k]) => !stdKeys.has(k))
             const isAdvancedOpen = Boolean(advancedOpenMap[rule.id])
-            const yearParsed = parseCategoryConditionExpr(rule.conditions.release_year)
 
             return (
               <div
@@ -1179,51 +1254,11 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
                         />
                       </div>
 
-                      <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Label htmlFor={`cat-year-${rule.id}`} className="mp-text-ui mb-0 font-semibold text-[var(--fg-primary)]">
-                              发行年份
-                            </Label>
-                            <span className="mp-text-ui font-mono text-[var(--fg-muted)]">release_year</span>
-                          </div>
-                          <SegmentedControl
-                            size="xs"
-                            ariaLabel="发行年份匹配模式"
-                            value={yearParsed.mode}
-                            onValueChange={m => {
-                              if (yearParsed.values.length === 0) return
-                              updateRuleCondition(
-                                rule.id,
-                                'release_year',
-                                formatCategoryConditionExpr(m as 'include' | 'exclude', yearParsed.values),
-                              )
-                            }}
-                            options={[
-                              { value: 'include', label: '包含' },
-                              { value: 'exclude', label: '排除 (!)' },
-                            ]}
-                          />
-                        </div>
-                        <Input
-                          id={`cat-year-${rule.id}`}
-                          aria-label="发行年份条件"
-                          value={yearParsed.values.join(',')}
-                          onChange={e => {
-                            const vals = e.target.value
-                              .split(',')
-                              .map(s => s.trim())
-                              .filter(Boolean)
-                            updateRuleCondition(
-                              rule.id,
-                              'release_year',
-                              formatCategoryConditionExpr(yearParsed.mode, vals),
-                            )
-                          }}
-                          placeholder="支持单年或区间，如 2020-2026 或 1990-1999,2024"
-                          className="h-8 text-xs font-mono"
-                        />
-                      </div>
+                      <YearConditionInput
+                        inputId={`cat-year-${rule.id}`}
+                        expr={rule.conditions.release_year}
+                        onChange={v => updateRuleCondition(rule.id, 'release_year', v)}
+                      />
                     </div>
 
                     {/* 高级条件折叠区（保留任意其他 TMDB 一级字段） */}

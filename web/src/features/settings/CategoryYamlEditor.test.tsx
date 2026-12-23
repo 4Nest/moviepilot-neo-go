@@ -251,6 +251,86 @@ describe('CategoryYamlEditor visual interactions', () => {
       expect(screen.getByText('未保存')).toBeTruthy()
     })
   })
+
+  it('does not crash when sharing QueryClient with SettingsPage flat options cache and invalidates both subkeys on save', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    // 预写入 SettingsPage 的扁平缓存以及历史旧根键异构数据，验证完全隔离不崩溃
+    queryClient.setQueryData(['media', 'category', 'config', 'options'], {
+      loaded: true,
+      movie: ['动画电影', '外语电影'],
+      tv: ['日番', '国产剧', '欧美剧'],
+    })
+    queryClient.setQueryData(['media', 'category', 'config'], {
+      loaded: true,
+      movie: ['动画电影'],
+      tv: ['日番'],
+    })
+
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'media/category/config') return MOCK_CONFIG_RESPONSE as never
+      if (url === 'media/category/presets') return MOCK_PRESETS_RESPONSE as never
+      return { data: {} } as never
+    })
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true, message: 'ok' } as never)
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CategoryYamlEditor />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('日番')).toBeTruthy()
+      expect(screen.getByText('国产剧')).toBeTruthy()
+    })
+    expect(getSpy.mock.calls.filter(([u]) => u === 'media/category/config')).toHaveLength(1)
+
+    fireEvent.click(screen.getByRole('button', { name: /保存分类/ }))
+
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith('media/category/config', expect.any(Object))
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['media', 'category', 'config'] })
+      // 未挂载的 options 子键被前缀失效标记为 stale/invalidated
+      expect(queryClient.getQueryState(['media', 'category', 'config', 'options'])?.isInvalidated).toBe(true)
+      // 已挂载的 editor 子键被前缀失效并立即触发第 2 次 refetch
+      expect(getSpy.mock.calls.filter(([u]) => u === 'media/category/config').length).toBeGreaterThanOrEqual(2)
+    })
+    queryClient.clear()
+  })
+
+  it('allows switching to exclude mode before selecting chips or entering release years', async () => {
+    const { putSpy } = renderEditor()
+    await waitFor(() => expect(screen.getByText('欧美剧')).toBeTruthy())
+
+    // 展开空条件兜底规则，先切到排除模式再选 Chip 与输入年份
+    fireEvent.click(screen.getByRole('button', { name: '编辑条件 欧美剧' }))
+
+    const countryModeGroup = screen.getByRole('radiogroup', { name: '出品国家 / 地区匹配模式' })
+    fireEvent.click(countryModeGroup.querySelector('button:last-child')!)
+    fireEvent.click(screen.getByRole('button', { name: '日本' }))
+
+    const yearModeGroup = screen.getByRole('radiogroup', { name: '发行年份匹配模式' })
+    fireEvent.click(yearModeGroup.querySelector('button:last-child')!)
+    fireEvent.change(screen.getByLabelText('发行年份条件'), { target: { value: '2020-2026' } })
+
+    fireEvent.click(screen.getByRole('button', { name: /保存分类/ }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        'media/category/config',
+        expect.objectContaining({
+          tv_rules: expect.arrayContaining([
+            {
+              name: '欧美剧',
+              conditions: { origin_country: '!JP', release_year: '!2020-2026' },
+            },
+          ]),
+        }),
+      )
+    })
+  })
 })
 
 describe('DirectoryCard dynamic category selector', () => {
