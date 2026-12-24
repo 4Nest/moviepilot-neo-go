@@ -114,6 +114,10 @@ func ShouldBlockDirectURLFallback(c FallbackBlockCheck) bool {
 //   - 校验响应体为有效 .torrent（拒绝 HTML/XML/JSON/空内容，且可执行严格 Bencode 校验）；
 //   - 自动捕获 302 magnet: 跳转或明文 magnet: 响应体。
 func FetchTorrent(ctx context.Context, baseClient *http.Client, opts TorrentFetchOptions) (*TorrentFetchResult, error) {
+	return fetchTorrentWithGuard(ctx, baseClient, opts, fetchTorrentUncached)
+}
+
+func fetchTorrentUncached(ctx context.Context, baseClient *http.Client, opts TorrentFetchOptions) (*TorrentFetchResult, error) {
 	rawURI := strings.TrimSpace(opts.URL)
 	if rawURI == "" {
 		return nil, errors.New("种子下载链接为空")
@@ -229,7 +233,11 @@ func FetchTorrent(ctx context.Context, baseClient *http.Client, opts TorrentFetc
 		return &TorrentFetchResult{Magnet: capturedMagnet, Exchanged: exchanged}, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s 返回 HTTP %d，无法获取种子文件", label, resp.StatusCode)
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("%s 返回 HTTP %d，无法获取种子文件", label, resp.StatusCode),
+		}
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTorrentBodyBytes+1))
@@ -352,7 +360,11 @@ func ExchangeMTorrentDlToken(ctx context.Context, baseClient *http.Client, genUR
 		return "", fmt.Errorf("%w (%s, HTTP %d)", ErrMTorrentAuthFailed, label, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("%s 换取种子下载链接失败（HTTP %d）", label, resp.StatusCode)
+		return "", &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("%s 换取种子下载链接失败（HTTP %d）", label, resp.StatusCode),
+		}
 	}
 
 	trimmed := bytes.TrimSpace(raw)

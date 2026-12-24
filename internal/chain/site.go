@@ -2040,9 +2040,13 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 			}
 		}
 		if c.sentinel != nil {
+			// 快速预检：若已处于熔断或 429 冷却则跳过不建协程（不消耗半开令牌）
 			if open, _ := c.sentinel.IsCircuitOpen(effectiveSite.Def.Domain, false); open {
-				circuitSkipped = append(circuitSkipped, firstNonEmptyStr(effectiveSite.Runtime.Name, effectiveSite.Def.Name, effectiveSite.Def.Domain))
-				continue
+				// 若只是冷却刚到期等待半开试探，交由下方协程通过 consumeHalfOpen=true 统一申领唯一探针
+				if rlActive, _ := c.sentinel.RateLimitedUntil(effectiveSite.Def.Domain); rlActive {
+					circuitSkipped = append(circuitSkipped, firstNonEmptyStr(effectiveSite.Runtime.Name, effectiveSite.Def.Name, effectiveSite.Def.Domain))
+					continue
+				}
 			}
 		}
 		targets = append(targets, effectiveSite)
@@ -2103,6 +2107,30 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 			}
 			siteStart := time.Now()
 			siteLabel := firstNonEmptyStr(site.Runtime.Name, site.Def.Name, site.Def.Domain)
+			if c.sentinel != nil {
+				// 统一使用 consumeHalfOpen=true + WaitRateLimit，与 SearchEngine/Spider 共享熔断、429 冷却与流控窗口
+				if open, _ := c.sentinel.IsCircuitOpen(site.Def.Domain, true); open {
+					mu.Lock()
+					circuitSkipped = append(circuitSkipped, siteLabel)
+					mu.Unlock()
+					return
+				}
+				if limited, limReason := c.sentinel.WaitRateLimit(
+					ctx,
+					site.Def.Domain,
+					site.Runtime.LimitInterval,
+					site.Runtime.LimitCount,
+					site.Runtime.LimitSeconds,
+					5*time.Second,
+				); limited {
+					c.sentinel.ReleaseHalfOpen(site.Def.Domain)
+					if c.logger != nil {
+						c.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]触发流控跳过 RSS 抓取", siteLabel),
+							"site", siteLabel, "domain", site.Def.Domain, "reason", limReason)
+					}
+					return
+				}
+			}
 			items, ferr := indexer.FetchSiteRSS(ctx, c.selectSiteClientOrDefault(site, proxyCli), site)
 			if ferr != nil {
 				safeErr := redactErrorQueryParams(ferr.Error())
@@ -2111,8 +2139,12 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
 				if c.sentinel != nil && ctx.Err() == nil {
-					authFailed := indexer.IsAuthFailedError(ferr)
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
+					if isRL, retryAfter := indexer.IsRateLimitError(ferr); isRL {
+						c.sentinel.RecordRateLimit(ctx, site.Def.Domain, retryAfter, safeErr)
+					} else {
+						authFailed := indexer.IsAuthFailedError(ferr)
+						c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
+					}
 				}
 				if c.logger != nil {
 					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] RSS 抓取失败：%s", siteLabel, safeErr),
@@ -2293,6 +2325,19 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 				if fallbackRSS == "" {
 					return false
 				}
+				// 降级打 RSS 前同样必须遵守站点流控窗口，防止单窗口内连续穿透 2 次请求
+				if c.sentinel != nil {
+					if limited, _ := c.sentinel.WaitRateLimit(
+						ctx,
+						site.Def.Domain,
+						site.Runtime.LimitInterval,
+						site.Runtime.LimitCount,
+						site.Runtime.LimitSeconds,
+						2*time.Second,
+					); limited {
+						return false
+					}
+				}
 				rssSite := *site
 				rssSite.Runtime.RSS = fallbackRSS
 				rssItems, rerr := indexer.FetchSiteRSS(ctx, c.selectSiteClientOrDefault(&rssSite, proxyCli), &rssSite)
@@ -2348,8 +2393,10 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 					authFailed = true
 				}
 				safeErr := redactErrorQueryParams(serr.Error())
-				// 非鉴权失败且站点存在可用 RSS 源时，自动降级至 RSS 抓取保证订阅不中断
-				if !authFailed && tryFallbackRSS("抓取失败（"+safeErr+"）") {
+				isRateLimited, retryAfter := indexer.IsRateLimitError(serr)
+				// 非鉴权失败、非 HTTP 429 限流且站点存在可用 RSS 源时，自动降级至 RSS 抓取保证订阅不中断；
+				// 遇到 429 严禁同域立即降级打 RSS，防止火上浇油并吞掉 429 限流记账。
+				if !authFailed && !isRateLimited && tryFallbackRSS("抓取失败（"+safeErr+"）") {
 					return
 				}
 				mu.Lock()
@@ -2357,7 +2404,11 @@ func (c *SiteChain) FetchSpiderFeeds(ctx context.Context, siteIDs []int64, maxCo
 				failedNames = append(failedNames, siteLabel)
 				mu.Unlock()
 				if c.sentinel != nil {
-					c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
+					if isRateLimited {
+						c.sentinel.RecordRateLimit(ctx, site.Def.Domain, retryAfter, safeErr)
+					} else {
+						c.sentinel.RecordFailure(ctx, site.Def.Domain, safeErr, authFailed)
+					}
 				}
 				if c.logger != nil {
 					c.logger.WarnContext(ctx, fmt.Sprintf("站点[%s] Spider 抓取失败：%s", siteLabel, safeErr),

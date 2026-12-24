@@ -515,6 +515,7 @@ type SubscribeChainDeps struct {
 	DetailSubtitleFetcher  func(ctx context.Context, tor domain.TorrentInfo) (string, error)
 	DetailDownloadFetcher  func(ctx context.Context, tor domain.TorrentInfo) (string, error)
 	DefaultSiteIDs         func(ctx context.Context) []int64
+	MaxSearchPagesProvider func(ctx context.Context) int
 	CategoryRules          []SubscribeCategoryRule
 	CategoryRulesProvider  func(ctx context.Context) []SubscribeCategoryRule
 	BackfillFieldsProvider func(ctx context.Context) []string
@@ -3627,9 +3628,22 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 				initSnap = cloneSubscribeUserSnapshot(sub)
 				initSitesEmpty = len(sub.Sites) == 0
 				if alreadyComplete {
-					// 非洗版、未开启衍生变体且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
+					// 非洗版、未开启衍生变体且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载；
+					// 若仍停留在新订阅态 'N'（例如连载剧库已覆盖当前集数但 BlockCompletion=true 暂不归档），
+					// 必须同步推进状态为 'R'，防止每 5 分钟被 JobNewSubscribeSearch 死循环重搜并强刷 TMDB。
 					_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
 					if !sub.IncludeVariants && !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
+						if sub.State == SubscribeStateNew && c.deps.Repo != nil {
+							if u2, lerr := c.deps.SubLock.Acquire(ctx, sub.ID); lerr == nil {
+								if curSub, gerr := c.deps.Repo.GetSubscribe(ctx, sub.ID); gerr == nil && curSub != nil && curSub.State == SubscribeStateNew {
+									curSnap := cloneSubscribeUserSnapshot(curSub)
+									curSub.State = SubscribeStateRunning
+									_ = c.rebaseAndSaveStateOnlyLocked(ctx, curSub, curSnap)
+									sub = curSub
+								}
+								u2()
+							}
+						}
 						if c.deps.Logger != nil && isManualSubscribeTrigger(trigger) {
 							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("订阅[%s]跳过搜索：媒体库已覆盖全部订阅集数", sub.Name),
 								"sub_id", sub.ID,
@@ -3744,6 +3758,15 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 				}
 			}
 		}
+		maxPages := 0
+		if c.deps.MaxSearchPagesProvider != nil {
+			if p := c.deps.MaxSearchPagesProvider(ctx); p > 0 {
+				if p > 10 {
+					p = 10
+				}
+				maxPages = p
+			}
+		}
 		searchParams := SearchChainParams{
 			Keywords:           buildSubscribeKeywords(sub),
 			MediaType:          sub.Type,
@@ -3751,6 +3774,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 			Season:             seasonPtr,
 			RequireEpisodes:    requireEpisodes,
 			SiteIDs:            siteIDs,
+			MaxPagesPerSite:    maxPages,
 			FilterProfileName:  profileName,
 			FilterProfileNames: sub.FilterGroups,
 			FilterScene:        searchScene,
@@ -4031,6 +4055,7 @@ func (c *SubscribeChain) executeSubscribeSearchWithOpts(
 	}
 	// 本轮截断副标题按需详情页回查配额与去重缓存（最多回查 8 个已过基础过滤的模糊候选，防止批量触发站点限流）
 	detailSubRefetched := make(map[string]string)
+	detailSubRateLimitedSites := make(map[string]bool)
 	detailSubFetchCount := 0
 	// 本轮 (versionID, profileName, ep) 已入库真实 MediaInfo 基线缓存，消除 V×C×E 重复 SQLite 查询 + Zstd 解压 + L1-L3 重评
 	type baselineCacheKey struct {
@@ -4417,10 +4442,14 @@ versionLoop:
 				disambigChecked = true
 				pageKey := strings.TrimSpace(cand.Torrent.PageURL)
 				fullSub, cached := detailSubRefetched[pageKey]
-				if !cached && detailSubFetchCount < 8 {
+				siteDomKey := indexer.NormalizeDomain(cand.Torrent.SiteDomain)
+				if !cached && detailSubFetchCount < 8 && (siteDomKey == "" || !detailSubRateLimitedSites[siteDomKey]) {
 					detailSubFetchCount++
-					if fetched, ferr := c.deps.DetailSubtitleFetcher(ctx, cand.Torrent); ferr == nil {
+					fetched, ferr := c.deps.DetailSubtitleFetcher(ctx, cand.Torrent)
+					if ferr == nil {
 						fullSub = strings.TrimSpace(fetched)
+					} else if isRL, _ := indexer.IsRateLimitError(ferr); isRL && siteDomKey != "" {
+						detailSubRateLimitedSites[siteDomKey] = true
 					}
 					detailSubRefetched[pageKey] = fullSub
 				}
@@ -4708,6 +4737,20 @@ versionLoop:
 				}
 
 				// Case B：无法预检（无 inspector / magnet: / 预拉失败 / 超额 / 无有效集号）
+				// 若预检因 HTTP 429 限流失败，严禁回退给 DispatchDownload 在同一秒内二次换票/重拉种子
+				if inspectErr != nil {
+					if isRL, _ := indexer.IsRateLimitError(inspectErr); isRL {
+						recordCandOutcome(q.candIdx, "rejected_rate_limited")
+						rejRec := buildCandidateDecisionRecord(
+							q.candidateID, vp, q.item.Torrent, q.episodes, q.isSeasonPack,
+							"rejected_rate_limited", fmt.Sprintf("预检种子触发站点 429 限流，本轮暂缓推送以防重复换票（%v）", inspectErr), q.decision, q.existingEncoded,
+						)
+						rejRec.ContentVariant = q.variant
+						round.Candidates = append(round.Candidates, rejRec)
+						resolvedIdx[i] = true
+						continue
+					}
+				}
 				if inspectRes != nil && strings.TrimSpace(inspectRes.Magnet) != "" {
 					group[i].prefetchedMagnet = strings.TrimSpace(inspectRes.Magnet)
 				}
@@ -5846,10 +5889,8 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 	b.WriteByte('|')
 	b.WriteString(strconv.Itoa(sub.StartEpisode))
 	b.WriteByte('|')
-	b.WriteString(strconv.Itoa(sub.TotalEpisode))
-	b.WriteByte('|')
-	b.WriteString(strconv.Itoa(sub.LackEpisode))
-	b.WriteByte('|')
+	// 注意：严禁将纯进度字段（TotalEpisode / LackEpisode / CompletedEpisodes / MissingEpisodes）纳入匹配规则签名，
+	// 否则每入库一集推进进度都会误清 rssSeenMap 并使全局 rssGlobalMiss 负缓存 100% 失效。
 	if sub.EpisodeGroup != nil {
 		b.WriteString(strings.TrimSpace(*sub.EpisodeGroup))
 	}
@@ -5899,40 +5940,6 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 	writeBoolByte(&b, explicitS0)
 	b.WriteByte('|')
 	b.WriteString(strconv.Itoa(sub.UpgradeMinDelta))
-	b.WriteByte('|')
-	if len(sub.CompletedEpisodes) > 0 {
-		ceps := append([]int(nil), sub.CompletedEpisodes...)
-		sort.Ints(ceps)
-		for i, ep := range ceps {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Itoa(ep))
-		}
-	}
-	b.WriteByte('|')
-	if len(sub.MissingEpisodes) > 0 {
-		sKeys := make([]string, 0, len(sub.MissingEpisodes))
-		for sk := range sub.MissingEpisodes {
-			sKeys = append(sKeys, sk)
-		}
-		sort.Strings(sKeys)
-		for i, sk := range sKeys {
-			if i > 0 {
-				b.WriteByte(';')
-			}
-			b.WriteString(sk)
-			b.WriteByte('=')
-			meps := append([]int(nil), sub.MissingEpisodes[sk]...)
-			sort.Ints(meps)
-			for j, ep := range meps {
-				if j > 0 {
-					b.WriteByte(',')
-				}
-				b.WriteString(strconv.Itoa(ep))
-			}
-		}
-	}
 	b.WriteByte('|')
 	b.WriteString(strings.Join(sub.IncludeVariantTypes, ","))
 	b.WriteByte('|')
@@ -12911,26 +12918,60 @@ func (c *SubscribeChain) shouldRefreshBeforeCompletion(sub *SubscribeRecord) boo
 		!isManualTotalEpisode(sub)
 }
 
+type tvRefreshScopeKey struct{}
+
+type tvRefreshRoundCache struct {
+	mu    sync.Mutex
+	items map[int]*domain.MediaInfo
+}
+
+// WithTVRefreshRoundCache 为单轮周期元数据同步（如 JobSubscribeTMDB）注入作用域级 TMDB 强刷复用缓存：
+// 同轮 Step 2 / Step 2b 与多季订阅共享同一 TMDBID 刷新结果（零跨轮污染，独立搜索仍实时强刷）。
+func WithTVRefreshRoundCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tvRefreshScopeKey{}, &tvRefreshRoundCache{
+		items: make(map[int]*domain.MediaInfo),
+	})
+}
+
 func (c *SubscribeChain) fetchTVSeasonRefresh(ctx context.Context, sub *SubscribeRecord) tvSeasonRefreshResult {
 	if !c.shouldRefreshBeforeCompletion(sub) {
 		return tvSeasonRefreshResult{}
 	}
-	detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	detail, err := c.deps.MediaChain.RefreshDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
-	cancel()
-	if err != nil {
-		if c.deps.Logger != nil {
-			c.deps.Logger.WarnContext(ctx, "刷新 TMDB 季集数与连载状态失败，安全降级暂不归档",
-				"sub_id", sub.ID,
-				"name", sub.Name,
-				"tmdbid", sub.TMDBID,
-				"season", sub.Season,
-				"error", err.Error(),
-			)
+	roundCache, _ := ctx.Value(tvRefreshScopeKey{}).(*tvRefreshRoundCache)
+	var detail *domain.MediaInfo
+	if roundCache != nil {
+		roundCache.mu.Lock()
+		detail = roundCache.items[sub.TMDBID]
+		roundCache.mu.Unlock()
+	}
+
+	if detail == nil {
+		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		fetched, err := c.deps.MediaChain.RefreshDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), domain.MediaTypeTV)
+		cancel()
+		if err != nil {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(ctx, "刷新 TMDB 季集数与连载状态失败，安全降级暂不归档",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"tmdbid", sub.TMDBID,
+					"season", sub.Season,
+					"error", err.Error(),
+				)
+			}
+			return tvSeasonRefreshResult{
+				BlockCompletion: true,
+				FetchFailed:     true,
+			}
 		}
-		return tvSeasonRefreshResult{
-			BlockCompletion: true,
-			FetchFailed:     true,
+		detail = fetched
+		if detail != nil && roundCache != nil {
+			roundCache.mu.Lock()
+			roundCache.items[sub.TMDBID] = detail
+			roundCache.mu.Unlock()
 		}
 	}
 	if detail == nil {
@@ -13078,6 +13119,9 @@ func (c *SubscribeChain) applyTVSeasonRefreshLocked(ctx context.Context, sub *Su
 func (c *SubscribeChain) RefreshActiveTVSeasonTotals(ctx context.Context) int {
 	if c == nil || c.deps.Repo == nil || c.deps.MediaChain == nil {
 		return 0
+	}
+	if _, hasScope := ctx.Value(tvRefreshScopeKey{}).(*tvRefreshRoundCache); !hasScope {
+		ctx = WithTVRefreshRoundCache(ctx)
 	}
 	subs, err := c.listActiveSubscribesLite(ctx)
 	if err != nil {

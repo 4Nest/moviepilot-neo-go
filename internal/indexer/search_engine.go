@@ -125,23 +125,50 @@ type SearchEngine struct {
 	sentinel *SiteHealthSentinel
 	logger   *slog.Logger
 
-	siteSemMu   sync.Mutex
-	siteSems    map[string]chan struct{}
-	cacheMu     sync.RWMutex
-	searchCache map[string]siteSearchCacheEntry
-	flightMu    sync.Mutex
-	flights     map[string]*siteSearchFlight
+	siteSemMu      sync.Mutex
+	siteSems       map[string]chan struct{}
+	siteSemCap     int
+	cacheMu        sync.RWMutex
+	searchCache    map[string]siteSearchCacheEntry
+	flightMu       sync.Mutex
+	flights        map[string]*siteSearchFlight
 }
 
-// NewSearchEngine 创建聚合搜索引擎。
+// NewSearchEngine 创建聚合搜索引擎，并自动将站点健康哨兵同步注入 SpiderRegistry 供详情页回查共享防线。
 func NewSearchEngine(spiders *SpiderRegistry, sentinel *SiteHealthSentinel) *SearchEngine {
+	if spiders != nil && sentinel != nil {
+		spiders.SetSentinel(sentinel)
+	}
+	if sentinel != nil {
+		SetTorrentFetchSentinel(sentinel)
+	}
 	return &SearchEngine{
 		spiders:     spiders,
 		sentinel:    sentinel,
 		siteSems:    make(map[string]chan struct{}),
+		siteSemCap:  1,
 		searchCache: make(map[string]siteSearchCacheEntry),
 		flights:     make(map[string]*siteSearchFlight),
 	}
+}
+
+// SetSiteConcurrencyLimit 动态调整单站并发槽位上限（钳制 1..4，默认 1 防止多工作流/多订阅同时击穿单站风控）。
+func (e *SearchEngine) SetSiteConcurrencyLimit(limit int) {
+	if e == nil {
+		return
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 4 {
+		limit = 4
+	}
+	e.siteSemMu.Lock()
+	if e.siteSemCap != limit {
+		e.siteSemCap = limit
+		e.siteSems = make(map[string]chan struct{})
+	}
+	e.siteSemMu.Unlock()
 }
 
 func (e *SearchEngine) acquireSiteSlot(ctx context.Context, domainKey string) (func(), error) {
@@ -153,10 +180,13 @@ func (e *SearchEngine) acquireSiteSlot(ctx context.Context, domainKey string) (f
 	if e.siteSems == nil {
 		e.siteSems = make(map[string]chan struct{})
 	}
+	capN := e.siteSemCap
+	if capN <= 0 {
+		capN = 1
+	}
 	sem, ok := e.siteSems[key]
 	if !ok {
-		// 每个站点域名独立限并发 2，彻底防止并发订阅/多工作流瞬间击穿站点风控
-		sem = make(chan struct{}, 2)
+		sem = make(chan struct{}, capN)
 		e.siteSems[key] = sem
 	}
 	e.siteSemMu.Unlock()
@@ -174,8 +204,34 @@ func (e *SearchEngine) cachedSearchSite(ctx context.Context, site *ResolvedSite,
 	return e.cachedSearchSiteWithBypass(ctx, site, kw, mtype, category, page, false)
 }
 
+func normalizeSearchCacheCategory(category string) string {
+	raw := strings.TrimSpace(category)
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	uniq := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		uniq = append(uniq, s)
+	}
+	sort.Strings(uniq)
+	return strings.Join(uniq, ",")
+}
+
 func makeSiteSearchCacheKey(site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int) string {
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%d", site.Runtime.ID, strings.ToLower(site.Def.Domain), strings.ToLower(strings.TrimSpace(kw)), string(mtype), strings.TrimSpace(category), page)
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%d", site.Runtime.ID, strings.ToLower(site.Def.Domain), strings.ToLower(strings.TrimSpace(kw)), string(mtype), normalizeSearchCacheCategory(category), page)
 }
 
 func (e *SearchEngine) isSearchCachedOrInFlight(site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int, bypassCache bool) bool {
@@ -270,6 +326,17 @@ func (e *SearchEngine) cachedSearchSiteWithStatus(
 		if ctx != nil && ctx.Err() != nil {
 			return SpiderResult{}, false, false, ctx.Err()
 		}
+	}
+
+	// 流控等待期间可能已有其他并发协程完成了同 cacheKey 请求并写入缓存，先复查缓存再复查 flight 彻底杜绝 2 倍穿透
+	if !bypassCache {
+		now := time.Now()
+		e.cacheMu.RLock()
+		if ent, ok := e.searchCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+			e.cacheMu.RUnlock()
+			return ent.res, true, false, nil
+		}
+		e.cacheMu.RUnlock()
 	}
 
 	e.flightMu.Lock()
@@ -1238,20 +1305,27 @@ kwLoop:
 					}
 					break kwLoop
 				}
-				// 调用方父 ctx 主动取消（而非真实站点超时/网络/鉴权故障）：
-				// 绝不计入站点故障或触发熔断，按需释放半开试探令牌并标记 cancelled。
-				if !res.AuthFailed && errors.Is(err, context.Canceled) && errors.Is(parentCtx.Err(), context.Canceled) {
-					out.cancelled = true
-					if !anySuccess && len(collected) == 0 {
-						out.skippedReason = "cancelled"
+				// 调用方父 ctx 主动取消或父 ctx 超时截止（而非单站自身超时/故障）：
+				// 绝不连坐健康站点计入故障或触发熔断，按需释放半开试探令牌并标记 cancelled/timedOut。
+				if !res.AuthFailed && parentCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					if errors.Is(parentCtx.Err(), context.Canceled) {
+						out.cancelled = true
+						if !anySuccess && len(collected) == 0 {
+							out.skippedReason = "cancelled"
+						}
+					} else {
+						out.timedOut = true
+						if !anySuccess && len(collected) == 0 {
+							out.skippedReason = "parent_timeout"
+						}
 					}
 					if e.logger != nil {
-						e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]搜索已随调用方取消中止", siteName),
+						e.logger.DebugContext(ctx, fmt.Sprintf("站点[%s]搜索已随调用方上下文结束中止", siteName),
 							"site", siteName,
 							"domain", site.Def.Domain,
 							"keyword", kw,
 							"page", page,
-							"reason", "cancelled",
+							"reason", out.skippedReason,
 							"span_ms", time.Since(siteStart).Milliseconds(),
 						)
 					}
@@ -1262,12 +1336,20 @@ kwLoop:
 				out.errMsg = err.Error()
 				out.authFailed = res.AuthFailed
 				reason := classifySiteSearchError(err, res.AuthFailed)
+				isRL, retryAfter := IsRateLimitError(err)
+				if isRL {
+					reason = "rate_limited"
+				}
 				if reason == "timeout" || errors.Is(err, context.DeadlineExceeded) {
 					out.timedOut = true
 				}
 				// Singleflight 并发 follower（shared=true）仅复用结果，不重复计入站点健康哨兵
 				if e.sentinel != nil && !shared {
-					e.sentinel.RecordFailure(context.WithoutCancel(ctx), site.Def.Domain, err.Error(), res.AuthFailed)
+					if isRL {
+						e.sentinel.RecordRateLimit(context.WithoutCancel(ctx), site.Def.Domain, retryAfter, err.Error())
+					} else {
+						e.sentinel.RecordFailure(context.WithoutCancel(ctx), site.Def.Domain, err.Error(), res.AuthFailed)
+					}
 				}
 				if e.logger != nil {
 					e.logger.WarnContext(ctx, fmt.Sprintf("站点[%s]搜索异常：%s", siteName, reason),
@@ -1456,6 +1538,7 @@ kwLoop:
 			}
 
 			pageMediaMatched := 0
+			pageSeasonQualified := 0
 			for i := range pageItems {
 				item := pageItems[i]
 				if remappedSkip != nil && remappedSkip[i] {
@@ -1496,6 +1579,7 @@ kwLoop:
 						continue
 					}
 				}
+				pageSeasonQualified++
 				e.applyFilterToItem(siteCtx, &item, req)
 				if item.Decision != nil && !item.Decision.Passed {
 					out.l1Rejected++
@@ -1515,7 +1599,8 @@ kwLoop:
 
 			// 单站顺序翻页早停：
 			// 1) 当前页返回数低于页容量，说明已无下一页；
-			// 2) 按目标媒体精准搜索时，连续 2 页零条命中目标媒体身份再早停（兼容按发布时间倒序的 PT 站，避免老片在第 2 页被误裁）。
+			// 2) 按目标媒体精准搜索时，连续 2 页零条通过目标媒体身份且（若限定季）通过目标季筛选即早停，
+			//    避免满页同剧其他季种子击穿早停跑满 5 页。
 			pageSize := res.PageSize
 			if pageSize <= 0 {
 				pageSize = 100
@@ -1524,7 +1609,11 @@ kwLoop:
 				break
 			}
 			if req.ExpectedMedia != nil {
-				if pageMediaMatched == 0 {
+				effMatched := pageMediaMatched
+				if req.RequireSeason != nil && *req.RequireSeason > 0 {
+					effMatched = pageSeasonQualified
+				}
+				if effMatched == 0 {
 					consecutiveZeroMatchPages++
 					if consecutiveZeroMatchPages >= 2 {
 						break

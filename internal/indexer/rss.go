@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -157,6 +158,7 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 						}
 						return nil, &HTTPStatusError{
 							StatusCode: resp.StatusCode,
+							RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
 							Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
 						}
 					}
@@ -167,12 +169,14 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 			}
 			return nil, &HTTPStatusError{
 				StatusCode: resp.StatusCode,
+				RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
 				Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
 			}
 		}
 		_ = resp.Body.Close()
 		return nil, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
+			RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
 			Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
 		}
 	}

@@ -70,9 +70,18 @@ type downloaderPendingGroupChecker struct {
 
 	mu              sync.Mutex
 	snapshots       map[string]downloaderInstanceSnapshot
+	failCounts      map[string]int
+	failUntil       map[string]time.Time
 	inFlight        chan struct{}
 	inFlightTargets map[string]struct{}
 }
+
+const (
+	downloaderPendingFailBackoffThreshold = 4
+	downloaderPendingFailBackoffStep1     = 5 * time.Second
+	downloaderPendingFailBackoffStep2     = 15 * time.Second
+	downloaderPendingFailBackoffMax       = 30 * time.Second
+)
 
 func newDownloaderPendingGroupChecker(
 	dlMgr *downloader.MultiManager,
@@ -91,6 +100,8 @@ func newDownloaderPendingGroupChecker(
 		maxConcurrency: defaultDownloaderPendingMaxConcurrency,
 		nowFn:          time.Now,
 		snapshots:      make(map[string]downloaderInstanceSnapshot),
+		failCounts:     make(map[string]int),
+		failUntil:      make(map[string]time.Time),
 	}
 }
 
@@ -146,6 +157,10 @@ func (c *downloaderPendingGroupChecker) hasPending(
 					}
 					continue
 				}
+			}
+			// 连续失败达到退避阈值且仍在冷却期内：跳过故障实例，避免多条入库通知 1:1 轰炸不可达下载器
+			if until, ok := c.failUntil[name]; ok && now.Before(until) {
+				continue
 			}
 			staleNames = append(staleNames, name)
 		}
@@ -213,16 +228,43 @@ func (c *downloaderPendingGroupChecker) hasPending(
 				delete(c.snapshots, existing)
 			}
 		}
+		for existing := range c.failCounts {
+			if _, ok := latestSet[existing]; !ok {
+				delete(c.failCounts, existing)
+				delete(c.failUntil, existing)
+			}
+		}
+		if c.failCounts == nil {
+			c.failCounts = make(map[string]int)
+		}
+		if c.failUntil == nil {
+			c.failUntil = make(map[string]time.Time)
+		}
 		doneAt := c.now()
 		for _, res := range results {
 			if res.err != nil {
-				// 查询失败或超时不覆写该实例快照，也不刷新 fetchedAt，
-				// 确保健康实例有效快照不被污染，且慢实例恢复后能及时得到重新查询。
+				// 查询失败或超时不覆写该实例快照，也不刷新 fetchedAt；
+				// 偶发 1-2 次失败允许立即探测恢复，连续失败 >= 3 次进入 5s -> 15s -> 30s 阶梯退避防风暴。
+				if _, ok := latestSet[res.name]; ok {
+					c.failCounts[res.name]++
+					if cnt := c.failCounts[res.name]; cnt >= downloaderPendingFailBackoffThreshold {
+						backoff := downloaderPendingFailBackoffStep1
+						switch {
+						case cnt >= downloaderPendingFailBackoffThreshold+2:
+							backoff = downloaderPendingFailBackoffMax
+						case cnt == downloaderPendingFailBackoffThreshold+1:
+							backoff = downloaderPendingFailBackoffStep2
+						}
+						c.failUntil[res.name] = doneAt.Add(backoff)
+					}
+				}
 				continue
 			}
 			if _, ok := latestSet[res.name]; !ok {
 				continue
 			}
+			delete(c.failCounts, res.name)
+			delete(c.failUntil, res.name)
 			c.snapshots[res.name] = downloaderInstanceSnapshot{
 				entries:   res.entries,
 				fetchedAt: doneAt,

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +18,11 @@ import (
 )
 
 const (
-	DefaultCircuitThreshold       = 3
-	DefaultCircuitCooldown        = 30 * time.Minute
-	DefaultHalfOpenProbeTimeout   = 120 * time.Second
+	DefaultCircuitThreshold     = 3
+	DefaultCircuitCooldown      = 30 * time.Minute
+	DefaultHalfOpenProbeTimeout = 120 * time.Second
+	DefaultRateLimitCooldown    = 60 * time.Second
+	MaxRateLimitCooldown        = 30 * time.Minute
 )
 
 // SentinelStatus 对外展示的站点熔断实时状态快照。
@@ -28,6 +31,7 @@ type SentinelStatus struct {
 	ConsecutiveFails int        `json:"consecutive_fails"`
 	CircuitOpen      bool       `json:"circuit_open"`
 	CircuitUntil     *time.Time `json:"circuit_until,omitempty"`
+	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
 	LastError        string     `json:"last_error,omitempty"`
 	AuthFailed       bool       `json:"auth_failed,omitempty"`
 }
@@ -36,6 +40,9 @@ type siteHealthState struct {
 	consecutiveFails  int
 	lastFailAt        time.Time
 	circuitUntil      *time.Time
+	rateLimitedUntil  *time.Time
+	rateLimitHits     int
+	lastRateLimitAt   time.Time
 	lastError         string
 	authFailed        bool
 	alerted           bool
@@ -152,13 +159,15 @@ func (s *SiteHealthSentinel) ClearState(domainRaw string) {
 	}
 }
 
-// RecordSuccess 清除站点全部异常与熔断状态，并同步持久化成功状态。
-// 若该站点此前曾触发熔断告警，则广播 EventSiteHealthRecovered 恢复事件。
+// RecordSuccess 清除站点常规异常与熔断状态，并同步持久化成功状态。
+// 若该站点仍处于未过期的 HTTP 429 限流冷却（rateLimitedUntil），绝不抹除限流冷却窗口与限流计数，
+// 避免穿插的 RSS 200 响应吞掉刚吃到的 429 退避保护。
 func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	norm := NormalizeDomain(domainRaw)
 	if norm == "" {
 		return
 	}
+	now := s.nowFunc()
 	s.mu.Lock()
 	prev := s.states[norm]
 	hadTripped := prev != nil && (prev.circuitUntil != nil || prev.alerted)
@@ -173,7 +182,17 @@ func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	logger := s.logger
 	hook := s.persistHook
 	events := s.events
-	delete(s.states, norm)
+	if prev != nil && prev.rateLimitedUntil != nil && now.Before(*prev.rateLimitedUntil) {
+		// 保留未过期的 429 限流冷却与失败基线，仅清除鉴权/半开标记
+		prev.authFailed = false
+		prev.halfOpenInFlight = false
+		prev.halfOpenStartedAt = nil
+		prev.halfOpenPending = false
+		hadTripped = false
+		prevAlerted = false
+	} else {
+		delete(s.states, norm)
+	}
 	s.mu.Unlock()
 	if hadTripped && logger != nil {
 		logger.Info(fmt.Sprintf("站点[%s]恢复健康，已解除熔断", norm), "site", norm, "reason", "recovered")
@@ -190,6 +209,112 @@ func (s *SiteHealthSentinel) RecordSuccess(domainRaw string) {
 	if hook != nil {
 		hook(norm, true, "")
 	}
+}
+
+// RecordRateLimit 记录站点 HTTP 429 限流并立即开启跨链路冷却窗口（尊重服务端 Retry-After，且设最小下限与连续 429 阶梯退避）。
+func (s *SiteHealthSentinel) RecordRateLimit(ctx context.Context, domainRaw string, retryAfter time.Duration, reason string) time.Duration {
+	norm := NormalizeDomain(domainRaw)
+	if norm == "" {
+		return 0
+	}
+	now := s.nowFunc()
+	if reason == "" {
+		reason = "站点返回 HTTP 429 限流"
+	}
+
+	s.mu.Lock()
+	if !s.enabled {
+		s.mu.Unlock()
+		return 0
+	}
+	st := s.states[norm]
+	if st == nil {
+		st = &siteHealthState{}
+		s.states[norm] = st
+	}
+	// 15 分钟窗口内连续 429 按 60s -> 2m -> 5m -> 10m 阶梯升级，始终不低于服务端 Retry-After
+	if !st.lastRateLimitAt.IsZero() && now.Sub(st.lastRateLimitAt) > 15*time.Minute {
+		st.rateLimitHits = 0
+	}
+	st.rateLimitHits++
+	st.lastRateLimitAt = now
+	backoff := DefaultRateLimitCooldown
+	switch {
+	case st.rateLimitHits >= 4:
+		backoff = 10 * time.Minute
+	case st.rateLimitHits == 3:
+		backoff = 5 * time.Minute
+	case st.rateLimitHits == 2:
+		backoff = 2 * time.Minute
+	}
+	if retryAfter > backoff {
+		backoff = retryAfter
+	}
+	if backoff > MaxRateLimitCooldown {
+		backoff = MaxRateLimitCooldown
+	}
+	until := now.Add(backoff)
+	if st.rateLimitedUntil == nil || until.After(*st.rateLimitedUntil) {
+		st.rateLimitedUntil = &until
+	}
+	st.halfOpenInFlight = false
+	st.halfOpenStartedAt = nil
+	st.halfOpenPending = false
+	st.consecutiveFails++
+	st.lastFailAt = now
+	st.lastError = reason
+	if st.consecutiveFails >= s.threshold {
+		cUntil := now.Add(s.cooldown)
+		if st.circuitUntil == nil || cUntil.After(*st.circuitUntil) {
+			st.circuitUntil = &cUntil
+		}
+	}
+	logger := s.logger
+	hook := s.persistHook
+	hits := st.rateLimitHits
+	effUntil := *st.rateLimitedUntil
+	s.mu.Unlock()
+
+	if hook != nil {
+		hook(norm, false, reason)
+	}
+	if logger != nil {
+		logger.WarnContext(ctx, fmt.Sprintf("站点[%s]触发 HTTP 429 限流冷却（退避 %s，连续第 %d 次）", norm, backoff.Round(time.Second), hits),
+			"site", norm,
+			"reason", reason,
+			"retry_after_sec", int(retryAfter.Seconds()),
+			"backoff_sec", int(backoff.Seconds()),
+			"rate_limit_hits", hits,
+			"until", effUntil.Format(time.RFC3339),
+		)
+	}
+	return backoff
+}
+
+// RateLimitedUntil 返回站点当前是否处于 HTTP 429 限流冷却及截止时间。
+func (s *SiteHealthSentinel) RateLimitedUntil(domainRaw string) (bool, *time.Time) {
+	if s == nil {
+		return false, nil
+	}
+	norm := NormalizeDomain(domainRaw)
+	if norm == "" {
+		return false, nil
+	}
+	now := s.nowFunc()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.enabled {
+		return false, nil
+	}
+	st := s.states[norm]
+	if st == nil || st.rateLimitedUntil == nil {
+		return false, nil
+	}
+	if now.Before(*st.rateLimitedUntil) {
+		cp := *st.rateLimitedUntil
+		return true, &cp
+	}
+	return false, nil
 }
 
 // RecordFailure 记录站点失败；若 authFailed=true 则立即熔断止损（严防过期 Cookie 狂撞风控封号）。
@@ -305,13 +430,20 @@ func (s *SiteHealthSentinel) IsCircuitOpen(domainRaw string, consumeHalfOpen boo
 	if st == nil {
 		return false, nil
 	}
+	// 优先执行跨链路 HTTP 429 限流冷却：无论是否消耗半开名额，限流冷却期内一律拦截
+	if st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil) {
+		cp := *st.rateLimitedUntil
+		return true, &cp
+	}
 	if st.circuitUntil != nil {
 		if now.Before(*st.circuitUntil) {
 			cp := *st.circuitUntil
 			return true, &cp
 		}
+		// 冷却刚到期：仅 consumeHalfOpen=true 的唯一试探者可申领令牌，非消费检查一律保守拦住防并发穿孔
 		if !consumeHalfOpen {
-			return false, nil
+			until := now.Add(s.halfOpenTimeout)
+			return true, &until
 		}
 		st.circuitUntil = nil
 		if s.threshold > 1 {
@@ -331,7 +463,8 @@ func (s *SiteHealthSentinel) IsCircuitOpen(domainRaw string, consumeHalfOpen boo
 			return true, &until
 		}
 		if !consumeHalfOpen {
-			return false, nil
+			until := now.Add(s.halfOpenTimeout)
+			return true, &until
 		}
 		started := now
 		st.halfOpenStartedAt = &started
@@ -339,7 +472,8 @@ func (s *SiteHealthSentinel) IsCircuitOpen(domainRaw string, consumeHalfOpen boo
 	}
 	if st.halfOpenPending {
 		if !consumeHalfOpen {
-			return false, nil
+			until := now.Add(s.halfOpenTimeout)
+			return true, &until
 		}
 		st.halfOpenPending = false
 		st.halfOpenInFlight = true
@@ -361,7 +495,7 @@ func (s *SiteHealthSentinel) GetStatus(domainRaw string) SentinelStatus {
 	if st == nil || s.isFailCountDecayedLocked(st, now) {
 		return SentinelStatus{Domain: norm}
 	}
-	open := s.enabled && st.circuitUntil != nil && now.Before(*st.circuitUntil)
+	open := s.enabled && ((st.circuitUntil != nil && now.Before(*st.circuitUntil)) || (st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil)))
 	out := SentinelStatus{
 		Domain:           norm,
 		ConsecutiveFails: st.consecutiveFails,
@@ -369,9 +503,17 @@ func (s *SiteHealthSentinel) GetStatus(domainRaw string) SentinelStatus {
 		LastError:        st.lastError,
 		AuthFailed:       st.authFailed,
 	}
-	if open && st.circuitUntil != nil {
+	if st.circuitUntil != nil && now.Before(*st.circuitUntil) {
 		cp := *st.circuitUntil
 		out.CircuitUntil = &cp
+	}
+	if st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil) {
+		cp := *st.rateLimitedUntil
+		out.RateLimitedUntil = &cp
+		if out.CircuitUntil == nil || cp.After(*out.CircuitUntil) {
+			cp2 := cp
+			out.CircuitUntil = &cp2
+		}
 	}
 	return out
 }
@@ -389,7 +531,7 @@ func (s *SiteHealthSentinel) Snapshot() map[string]SentinelStatus {
 		if st == nil || s.isFailCountDecayedLocked(st, now) {
 			continue
 		}
-		open := s.enabled && st.circuitUntil != nil && now.Before(*st.circuitUntil)
+		open := s.enabled && ((st.circuitUntil != nil && now.Before(*st.circuitUntil)) || (st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil)))
 		item := SentinelStatus{
 			Domain:           norm,
 			ConsecutiveFails: st.consecutiveFails,
@@ -397,9 +539,17 @@ func (s *SiteHealthSentinel) Snapshot() map[string]SentinelStatus {
 			LastError:        st.lastError,
 			AuthFailed:       st.authFailed,
 		}
-		if open && st.circuitUntil != nil {
+		if st.circuitUntil != nil && now.Before(*st.circuitUntil) {
 			cp := *st.circuitUntil
 			item.CircuitUntil = &cp
+		}
+		if st.rateLimitedUntil != nil && now.Before(*st.rateLimitedUntil) {
+			cp := *st.rateLimitedUntil
+			item.RateLimitedUntil = &cp
+			if item.CircuitUntil == nil || cp.After(*item.CircuitUntil) {
+				cp2 := cp
+				item.CircuitUntil = &cp2
+			}
 		}
 		out[norm] = item
 	}
@@ -437,15 +587,39 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 ) (bool, string) {
 	hasWindow := limitInterval > 0 && limitCount > 0
 	hasInterval := limitSeconds > 0
-	if !hasWindow && !hasInterval {
-		return false, ""
-	}
 	norm := NormalizeDomain(domainRaw)
 	if norm == "" {
 		return false, ""
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// 先检查跨链路 HTTP 429 限流冷却，确保即使站点未配置 Limit* 参数也受 429 退避保护
+	if rlActive, rlUntil := s.RateLimitedUntil(norm); rlActive && rlUntil != nil {
+		rem := time.Until(*rlUntil)
+		if rem > 0 {
+			if maxWait <= 0 || rem > maxWait {
+				return true, "站点处于 HTTP 429 限流冷却中"
+			}
+			if dl, hasDL := ctx.Deadline(); hasDL && !time.Now().Add(rem).Before(dl) {
+				return true, "站点处于 HTTP 429 限流冷却中"
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return true, "context_cancelled"
+			}
+		}
+	}
+	if !hasWindow && !hasInterval {
+		return false, ""
 	}
 
 	var startWall time.Time
@@ -539,9 +713,10 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 	}
 }
 
-// HTTPStatusError 表示远端站点返回非预期 HTTP 状态码，供健康哨兵精确区分 401/403 鉴权失效与 5xx/404 故障。
+// HTTPStatusError 表示远端站点返回非预期 HTTP 状态码，供健康哨兵精确区分 401/403 鉴权失效、429 限流（含 Retry-After）与 5xx/404 故障。
 type HTTPStatusError struct {
 	StatusCode int
+	RetryAfter time.Duration
 	Message    string
 }
 
@@ -558,6 +733,58 @@ func (e *HTTPStatusError) AuthFailed() bool {
 		return false
 	}
 	return e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden
+}
+
+// ParseRetryAfterHeader 解析 HTTP Retry-After 响应头（支持整数秒与 HTTP-Date），并钳制在 [0, MaxRateLimitCooldown]。
+func ParseRetryAfterHeader(raw string, now time.Time) time.Duration {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if secs, err := strconv.Atoi(s); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > MaxRateLimitCooldown {
+			return MaxRateLimitCooldown
+		}
+		return d
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		d := ts.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > MaxRateLimitCooldown {
+			return MaxRateLimitCooldown
+		}
+		return d
+	}
+	return 0
+}
+
+// IsRateLimitError 判断错误是否属于 HTTP 429 站点限流，并返回提取出的 Retry-After 建议等待时长。
+func IsRateLimitError(err error) (bool, time.Duration) {
+	if err == nil {
+		return false, 0
+	}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests {
+		return true, httpErr.RetryAfter
+	}
+	low := strings.ToLower(stripURLsFromErrorText(err.Error()))
+	if strings.Contains(low, "http 429") ||
+		strings.Contains(low, "status 429") ||
+		strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "rate_limited") ||
+		strings.Contains(low, "429 限流") {
+		return true, 0
+	}
+	return false, 0
 }
 
 // IsAuthFailedError 精确判定错误是否属于明确的站点鉴权失效（HTTP 401/403、登录页跳转或明确未登录业务错误）。

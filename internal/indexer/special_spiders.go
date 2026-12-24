@@ -46,14 +46,34 @@ type SpiderRegistry struct {
 	csrfMu    sync.RWMutex
 	csrfCache map[string]string // 按 domain 隔离 TNode CSRF Token 防串站
 
-	detailSubMu    sync.RWMutex
-	detailSubCache map[string]detailSubCacheEntry // 按 PageURL 缓存详情页完整副标题（防重复抓站）
+	sentinelMu sync.RWMutex
+	sentinel   *SiteHealthSentinel
+
+	detailSubMu      sync.RWMutex
+	detailSubCache   map[string]detailSubCacheEntry // 按 PageURL 缓存详情页完整副标题与失败负缓存（防重复抓站）
+	detailSubSFMu    sync.Mutex
+	detailSubFlights map[string]*detailSubFlight // 同 URL 并发单飞合并
+	detailBudgetMu   sync.Mutex
+	detailBudgetLogs map[string][]time.Time // 进程级按站点每分钟详情页回查预算（<=10次/分）
 }
 
 type detailSubCacheEntry struct {
 	subtitle  string
+	err       error
 	expiresAt time.Time
 }
+
+type detailSubFlight struct {
+	done     chan struct{}
+	subtitle string
+	err      error
+}
+
+const (
+	detailSubPerSiteMinuteBudget = 10
+	detailSubNegCacheTTL         = 10 * time.Minute
+	detailSubRateLimitNegTTL     = 5 * time.Minute
+)
 
 // NewSpiderRegistry 注册全部 14 套专站 JSON/API 适配器 + Mikan/AniBT/Unit3D/Gazelle。
 func NewSpiderRegistry(cli *http.Client, fs *FlareSolverrClient) *SpiderRegistry {
@@ -64,9 +84,11 @@ func NewSpiderRegistry(cli *http.Client, fs *FlareSolverrClient) *SpiderRegistry
 	r := &SpiderRegistry{
 		httpClient:   cli,
 		flareSolverr: fs,
-		adapters:       make(map[string]SiteSpiderAdapter),
-		csrfCache:      make(map[string]string),
-		detailSubCache: make(map[string]detailSubCacheEntry),
+		adapters:         make(map[string]SiteSpiderAdapter),
+		csrfCache:        make(map[string]string),
+		detailSubCache:   make(map[string]detailSubCacheEntry),
+		detailSubFlights: make(map[string]*detailSubFlight),
+		detailBudgetLogs: make(map[string][]time.Time),
 	}
 	// 14 套专站适配器（严格对齐 moviepilot-neo SPIDER_PARSER_CLASSES）
 	r.register(&mtorrentAdapter{cli: cli, reg: r})
@@ -100,6 +122,51 @@ func (r *SpiderRegistry) SetClientSelector(fn HTTPClientSelector) {
 	r.clientMu.Lock()
 	r.clientSelector = fn
 	r.clientMu.Unlock()
+}
+
+// SetSentinel 注入站点健康哨兵，供详情页补抓等出站路径共享熔断、429 冷却与流控防线。
+func (r *SpiderRegistry) SetSentinel(s *SiteHealthSentinel) {
+	if r == nil {
+		return
+	}
+	r.sentinelMu.Lock()
+	r.sentinel = s
+	r.sentinelMu.Unlock()
+}
+
+func (r *SpiderRegistry) getSentinel() *SiteHealthSentinel {
+	if r == nil {
+		return nil
+	}
+	r.sentinelMu.RLock()
+	s := r.sentinel
+	r.sentinelMu.RUnlock()
+	return s
+}
+
+func (r *SpiderRegistry) allowDetailSubBudget(domainKey string, now time.Time) bool {
+	if domainKey == "" {
+		return true
+	}
+	r.detailBudgetMu.Lock()
+	defer r.detailBudgetMu.Unlock()
+	if r.detailBudgetLogs == nil {
+		r.detailBudgetLogs = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-time.Minute)
+	logs := r.detailBudgetLogs[domainKey]
+	kept := logs[:0]
+	for _, ts := range logs {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= detailSubPerSiteMinuteBudget {
+		r.detailBudgetLogs[domainKey] = kept
+		return false
+	}
+	r.detailBudgetLogs[domainKey] = append(kept, now)
+	return true
 }
 
 // HasClientSelector 返回是否已注入动态 HTTP 客户端选择器。
@@ -179,15 +246,99 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	r.detailSubMu.RLock()
 	if ent, ok := r.detailSubCache[pageURL]; ok && now.Before(ent.expiresAt) {
 		r.detailSubMu.RUnlock()
-		return ent.subtitle, nil
+		return ent.subtitle, ent.err
 	}
 	r.detailSubMu.RUnlock()
+
+	// 按规范化 PageURL 执行进程级 singleflight，防止多订阅/多 worker 并发回查同一详情页惊群
+	r.detailSubSFMu.Lock()
+	if r.detailSubFlights == nil {
+		r.detailSubFlights = make(map[string]*detailSubFlight)
+	}
+	if fl, inFlight := r.detailSubFlights[pageURL]; inFlight {
+		r.detailSubSFMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.subtitle, fl.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	fl := &detailSubFlight{done: make(chan struct{})}
+	r.detailSubFlights[pageURL] = fl
+	r.detailSubSFMu.Unlock()
+
+	var resultSub string
+	var resultErr error
+	defer func() {
+		fl.subtitle = resultSub
+		fl.err = resultErr
+		close(fl.done)
+		r.detailSubSFMu.Lock()
+		if r.detailSubFlights[pageURL] == fl {
+			delete(r.detailSubFlights, pageURL)
+		}
+		r.detailSubSFMu.Unlock()
+	}()
+
+	now = time.Now()
+	r.detailSubMu.RLock()
+	if ent, ok := r.detailSubCache[pageURL]; ok && now.Before(ent.expiresAt) {
+		r.detailSubMu.RUnlock()
+		resultSub, resultErr = ent.subtitle, ent.err
+		return resultSub, resultErr
+	}
+	r.detailSubMu.RUnlock()
+
+	dom := NormalizeDomain(tor.SiteDomain)
+	if dom == "" {
+		if pu, perr := url.Parse(pageURL); perr == nil && pu != nil {
+			dom = NormalizeDomain(pu.Hostname())
+		}
+	}
+	sent := r.getSentinel()
+	if sent != nil && dom != "" {
+		if open, _ := sent.IsCircuitOpen(dom, true); open {
+			resultErr = &HTTPStatusError{StatusCode: http.StatusTooManyRequests, Message: fmt.Sprintf("站点[%s]处于熔断或限流冷却中，跳过详情页回查", dom)}
+			return "", resultErr
+		}
+		if limited, limReason := sent.WaitRateLimit(ctx, dom, 0, 0, 1, 2*time.Second); limited {
+			sent.ReleaseHalfOpen(dom)
+			resultErr = &HTTPStatusError{StatusCode: http.StatusTooManyRequests, Message: fmt.Sprintf("站点[%s]详情页回查触发流控：%s", dom, limReason)}
+			return "", resultErr
+		}
+	}
+	if !r.allowDetailSubBudget(dom, time.Now()) {
+		if sent != nil && dom != "" {
+			sent.ReleaseHalfOpen(dom)
+		}
+		resultErr = &HTTPStatusError{StatusCode: http.StatusTooManyRequests, Message: fmt.Sprintf("站点[%s]详情页回查已达每分钟预算上限", dom)}
+		return "", resultErr
+	}
+
+	writeNegCache := func(err error, ttl time.Duration) {
+		n := time.Now()
+		r.detailSubMu.Lock()
+		if len(r.detailSubCache) > 2048 {
+			for k, v := range r.detailSubCache {
+				if n.After(v.expiresAt) {
+					delete(r.detailSubCache, k)
+				}
+			}
+		}
+		r.detailSubCache[pageURL] = detailSubCacheEntry{err: err, expiresAt: n.Add(ttl)}
+		r.detailSubMu.Unlock()
+	}
 
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, pageURL, nil)
 	if err != nil {
-		return "", err
+		if sent != nil && dom != "" {
+			sent.ReleaseHalfOpen(dom)
+		}
+		resultErr = err
+		return "", resultErr
 	}
 	rawUA := SanitizeHTTPHeaderValue(tor.SiteUA)
 	ua := BuildSearchUserAgent(rawUA)
@@ -200,7 +351,12 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	cli := r.clientForSite(qCtx, tor.SiteProxy)
 	resp, err := cli.Do(req)
 	if err != nil {
-		return "", err
+		if sent != nil && dom != "" {
+			sent.RecordFailure(context.WithoutCancel(ctx), dom, err.Error(), false)
+		}
+		writeNegCache(err, 2*time.Minute)
+		resultErr = err
+		return "", resultErr
 	}
 	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) && rawUA != "" && rawUA != ua {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -217,26 +373,73 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 				if retryResp, derr := cli.Do(retryReq); derr == nil {
 					resp = retryResp
 				} else {
-					return "", derr
+					if sent != nil && dom != "" {
+						sent.RecordFailure(context.WithoutCancel(ctx), dom, derr.Error(), false)
+					}
+					writeNegCache(derr, 2*time.Minute)
+					resultErr = derr
+					return "", resultErr
 				}
 			}
 		} else {
-			return "", fmt.Errorf("详情页 HTTP %d", resp.StatusCode)
+			statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("详情页 HTTP %d", resp.StatusCode)}
+			if sent != nil && dom != "" {
+				sent.RecordFailure(context.WithoutCancel(ctx), dom, statusErr.Error(), statusErr.AuthFailed())
+			}
+			writeNegCache(statusErr, detailSubNegCacheTTL)
+			resultErr = statusErr
+			return "", resultErr
 		}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		ra := ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		statusErr := &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: ra,
+			Message:    fmt.Sprintf("详情页 HTTP %d（rate_limited）", resp.StatusCode),
+		}
+		negTTL := detailSubRateLimitNegTTL
+		if sent != nil && dom != "" {
+			if backoff := sent.RecordRateLimit(context.WithoutCancel(ctx), dom, ra, statusErr.Error()); backoff > negTTL {
+				negTTL = backoff
+			}
+		} else if ra > negTTL {
+			negTTL = ra
+		}
+		writeNegCache(statusErr, negTTL)
+		resultErr = statusErr
+		return "", resultErr
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("详情页 HTTP %d", resp.StatusCode)
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("详情页 HTTP %d", resp.StatusCode)}
+		if sent != nil && dom != "" {
+			sent.RecordFailure(context.WithoutCancel(ctx), dom, statusErr.Error(), statusErr.AuthFailed())
+		}
+		writeNegCache(statusErr, detailSubNegCacheTTL)
+		resultErr = statusErr
+		return "", resultErr
 	}
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if rerr != nil {
-		return "", rerr
+		resultErr = rerr
+		return "", resultErr
 	}
 	body := string(raw)
 	if looksLikeLoginRedirect(body) {
-		return "", fmt.Errorf("详情页返回登录页")
+		loginErr := fmt.Errorf("详情页返回登录页")
+		if sent != nil && dom != "" {
+			sent.RecordFailure(context.WithoutCancel(ctx), dom, loginErr.Error(), true)
+		}
+		writeNegCache(loginErr, detailSubNegCacheTTL)
+		resultErr = loginErr
+		return "", resultErr
+	}
+	if sent != nil && dom != "" {
+		sent.RecordSuccess(dom)
 	}
 	sub := ExtractDetailPageSubtitle(body)
+	now = time.Now()
 	r.detailSubMu.Lock()
 	if len(r.detailSubCache) > 2048 {
 		for k, v := range r.detailSubCache {
@@ -254,7 +457,8 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 		expiresAt: now.Add(ttl),
 	}
 	r.detailSubMu.Unlock()
-	return sub, nil
+	resultSub = sub
+	return resultSub, nil
 }
 
 const (
@@ -355,7 +559,11 @@ func (r *SpiderRegistry) doPublicRSSFetch(ctx context.Context, site *ResolvedSit
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return SpiderResult{}, resp.StatusCode, fmt.Errorf("公开 RSS 站点返回 HTTP %d", resp.StatusCode)
+		return SpiderResult{}, resp.StatusCode, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("公开 RSS 站点返回 HTTP %d", resp.StatusCode),
+		}
 	}
 	items, err := ParseRSSStream(io.LimitReader(resp.Body, maxRSSBodyBytes), site)
 	return SpiderResult{Torrents: items, PageSize: 100}, resp.StatusCode, err
@@ -369,17 +577,22 @@ func cleanPublicRSSSearchKeyword(kw string) string {
 }
 
 func doJSONRequest(ctx context.Context, cli *http.Client, method, targetURL string, headers map[string]string, body any) (int, []byte, error) {
+	code, raw, _, err := doJSONRequestWithHeader(ctx, cli, method, targetURL, headers, body)
+	return code, raw, err
+}
+
+func doJSONRequestWithHeader(ctx context.Context, cli *http.Client, method, targetURL string, headers map[string]string, body any) (int, []byte, http.Header, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -392,11 +605,11 @@ func doJSONRequest(ctx context.Context, cli *http.Client, method, targetURL stri
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	return resp.StatusCode, raw, rerr
+	return resp.StatusCode, raw, resp.Header, rerr
 }
 
 func baseTorrentMeta(site *ResolvedSite) domain.TorrentInfo {
@@ -579,12 +792,22 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 		"x-api-key":  firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
-	code, raw, err := doJSONRequest(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
+	code, raw, respHdr, err := doJSONRequestWithHeader(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
 	if code == http.StatusUnauthorized || code == http.StatusForbidden {
-		return SpiderResult{AuthFailed: true, PageSize: a.PageSize()}, fmt.Errorf("M-Team 鉴权失效（HTTP %d）", code)
+		return SpiderResult{AuthFailed: true, PageSize: a.PageSize()}, &HTTPStatusError{
+			StatusCode: code,
+			Message:    fmt.Sprintf("M-Team 鉴权失效（HTTP %d）", code),
+		}
+	}
+	if code >= 400 {
+		return SpiderResult{PageSize: a.PageSize()}, &HTTPStatusError{
+			StatusCode: code,
+			RetryAfter: ParseRetryAfterHeader(respHdr.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("M-Team 返回异常状态码（HTTP %d）", code),
+		}
 	}
 	var resp struct {
 		Code string `json:"code"`

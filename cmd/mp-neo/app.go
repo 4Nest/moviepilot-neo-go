@@ -728,6 +728,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			}
 			return loadIndexerSiteIDsFromDB(c, database, siteChain)
 		},
+		MaxSearchPagesProvider: func(c context.Context) int {
+			return loadSearchResourcePages(c, cfgMgr, database)
+		},
 		CategoryRulesProvider: func(c context.Context) []chain.SubscribeCategoryRule {
 			return loadSubscribeCategoryRulesFromDB(c, database)
 		},
@@ -751,6 +754,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		PluginActions:  api.NewWorkflowPluginActionAdapter(pluginMgr),
 		EventPublisher: bus,
 		Notifier:       notifier,
+		BetweenSearch:  1500 * time.Millisecond,
 		Logger:         logMgr.Logger(domain.ScopeWorkflow),
 		Media: &workflowMediaGateway{
 			mediaChain:   mediaChain,
@@ -1737,6 +1741,17 @@ func registerBuiltinSchedulerJobs(
 				})
 				return nil
 			}
+			// 轮前轻量同步一次本地媒体服快照，整轮补搜挂 withLocalLibrarySnapshotOnly(ctx)，
+			// 将 O(订阅数 × 媒体服数) 的实时 Emby/JF HTTP 压降至 O(媒体服数)。
+			searchRunCtx := ctx
+			if msMgr != nil && len(msMgr.ListNames()) > 0 {
+				if synced := syncAllMediaServersToDB(ctx, msMgr, database, nil); synced > 0 {
+					if onMediaServerSynced != nil {
+						onMediaServerSynced()
+					}
+					searchRunCtx = withLocalLibrarySnapshotOnly(ctx)
+				}
+			}
 			// 遍历 Running('R') 与完结洗版待机 Hold('H')，轻量查询省略巨型 decision_summary
 			eligible, err := subRepo.ListSubscribesByStatesLite(ctx, chain.SubscribeStateRunning, chain.SubscribeStateHold)
 			if err != nil {
@@ -1756,7 +1771,7 @@ func registerBuiltinSchedulerJobs(
 						}
 					}
 					checked++
-					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil); rerr == nil && round != nil {
+					if round, rerr := subChain.ExecuteSubscribeSearch(searchRunCtx, sub.ID, "schedule", nil); rerr == nil && round != nil {
 						found += round.TotalFound
 						selected += round.SelectedCount
 					}
@@ -1765,8 +1780,8 @@ func registerBuiltinSchedulerJobs(
 					}
 				}
 			} else if len(eligible) > 0 {
-				// 生产默认：4 路有界并发 Worker 池 + Per-Site 信号量精准按站点限流（72 订阅补搜从 765s-2929s 压降至 ~15-35s）
-				workers := 4
+				// 消费 UI「订阅搜索并发」FilterSubscribeStrategy.subscribe_search_concurrency（默认 4，钳制 1..16）
+				workers := loadSubscribeSearchConcurrency(ctx, cfgMgr, database)
 				if len(eligible) < workers {
 					workers = len(eligible)
 				}
@@ -1789,7 +1804,7 @@ func registerBuiltinSchedulerJobs(
 							if ctx.Err() != nil {
 								return
 							}
-							round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil)
+							round, rerr := subChain.ExecuteSubscribeSearch(searchRunCtx, sub.ID, "schedule", nil)
 							resMu.Lock()
 							checked++
 							doneCnt++
@@ -1825,21 +1840,43 @@ func registerBuiltinSchedulerJobs(
 			if subChain == nil || subRepo == nil {
 				return nil
 			}
+			// 与 JobSubscribeSearch 对齐：后台定时触发且无可用下载器时直接跳过首搜，防止无下载器实例每 5 分钟无效扫站
+			if !scheduler.IsManualTrigger(ctx) && tfDeps.Downloader != nil && len(tfDeps.Downloader.ListNames()) == 0 {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置可用下载器，跳过定时新订阅首搜",
+				})
+				return nil
+			}
 			// 仅轻量查询 state='N'，避免每 5 分钟全量加载并反序列化所有活跃订阅的 decision_summary
 			subs, err := subRepo.ListSubscribesByStatesLite(ctx, chain.SubscribeStateNew)
 			if err != nil {
 				return err
 			}
 			now := subNowFunc()
-			var newCount, delayedCount, selected, found int
+			readySubs := make([]*chain.SubscribeRecord, 0, len(subs))
+			var delayedCount int
 			for _, sub := range subs {
 				// 新建订阅 1 分钟编辑冷静期：留出修改规则/站点/起播集时间，避免误下
 				if chain.ShouldDelayNewSubscribe(sub, now, newSubCooldown) {
 					delayedCount++
 					continue
 				}
+				readySubs = append(readySubs, sub)
+			}
+			newSubCtx := ctx
+			if len(readySubs) > 0 && msMgr != nil && len(msMgr.ListNames()) > 0 {
+				if synced := syncAllMediaServersToDB(ctx, msMgr, database, nil); synced > 0 {
+					if onMediaServerSynced != nil {
+						onMediaServerSynced()
+					}
+					newSubCtx = withLocalLibrarySnapshotOnly(ctx)
+				}
+			}
+			var newCount, selected, found int
+			for _, sub := range readySubs {
 				newCount++
-				if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "new_sub", nil); rerr == nil && round != nil {
+				if round, rerr := subChain.ExecuteSubscribeSearch(newSubCtx, sub.ID, "new_sub", nil); rerr == nil && round != nil {
 					found += round.TotalFound
 					selected += round.SelectedCount
 				}
@@ -1870,13 +1907,14 @@ func registerBuiltinSchedulerJobs(
 			libUpdated, libArchived := 0, 0
 			totalExpanded := 0
 			if subChain != nil {
-				syncCtx := ctx
+				tmdbRoundCtx := chain.WithTVRefreshRoundCache(ctx)
+				syncCtx := tmdbRoundCtx
 				if msSynced > 0 {
-					syncCtx = withLocalLibrarySnapshotOnly(ctx)
+					syncCtx = withLocalLibrarySnapshotOnly(tmdbRoundCtx)
 				}
 				libUpdated, libArchived = subChain.SyncActiveSubscribesWithLibrary(syncCtx)
-				// 2b. 对未锁定总集数的活跃剧集订阅强制刷新 TMDB 最新季总集数，解决建订阅时 TMDB 集数不全导致长期停留在旧集数的问题
-				totalExpanded = subChain.RefreshActiveTVSeasonTotals(ctx)
+				// 2b. 对未锁定总集数的活跃剧集订阅强制刷新 TMDB 最新季总集数（与 Step 2 共享同轮 TMDBID 强刷结果，避免重复打 /tv/{id}）
+				totalExpanded = subChain.RefreshActiveTVSeasonTotals(tmdbRoundCtx)
 			}
 			subs, err := subRepo.ListActiveSubscribesLite(ctx)
 			if err != nil {
@@ -3918,6 +3956,86 @@ func isSchedulerDisabledByEnv(ctx context.Context, cfgMgr *config.Manager) bool 
 	default:
 		return false
 	}
+}
+
+// loadSearchResourcePages 读取 UI/配置项「单站检索页数」SEARCH_RESOURCE_PAGES（优先 systemconfig，回退 env，钳制 1..10；未配置时返回 0 沿用引擎默认）。
+func loadSearchResourcePages(ctx context.Context, cfgMgr *config.Manager, database *db.DB) int {
+	parsePages := func(v any) int {
+		switch t := v.(type) {
+		case float64:
+			return int(t)
+		case int:
+			return t
+		case int64:
+			return int(t)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+				return n
+			}
+		}
+		return 0
+	}
+	if database != nil {
+		for _, k := range []string{config.EnvConfigKeyPrefix + "SEARCH_RESOURCE_PAGES", "SEARCH_RESOURCE_PAGES"} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if p := parsePages(raw); p > 0 {
+					if p > 10 {
+						return 10
+					}
+					return p
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if p := parsePages(cfgMgr.GetString(ctx, "SEARCH_RESOURCE_PAGES", "")); p > 0 {
+			if p > 10 {
+				return 10
+			}
+			return p
+		}
+	}
+	return 0
+}
+
+// loadSubscribeSearchConcurrency 读取 UI「订阅搜索并发」FilterSubscribeStrategy.subscribe_search_concurrency（默认 4，钳制 1..16）。
+func loadSubscribeSearchConcurrency(ctx context.Context, cfgMgr *config.Manager, database *db.DB) int {
+	parseConc := func(v any) int {
+		switch t := v.(type) {
+		case float64:
+			return int(t)
+		case int:
+			return t
+		case int64:
+			return int(t)
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+				return n
+			}
+		}
+		return 0
+	}
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok && raw != nil {
+			if m, ok := raw.(map[string]any); ok {
+				if c := parseConc(m["subscribe_search_concurrency"]); c > 0 {
+					if c > 16 {
+						return 16
+					}
+					return c
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if c := parseConc(cfgMgr.GetString(ctx, "SUBSCRIBE_SEARCH_CONCURRENCY", "")); c > 0 {
+			if c > 16 {
+				return 16
+			}
+			return c
+		}
+	}
+	return 4
 }
 
 // bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。

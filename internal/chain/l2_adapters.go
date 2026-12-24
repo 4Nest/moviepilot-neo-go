@@ -132,9 +132,17 @@ func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword str
 	var tmdbErr error
 	if a.tmdb != nil && a.tmdb.IsConfigured() {
 		items, err := a.tmdb.Search(ctx, keyword, mtype, "", page)
+		// 遇到 TMDB HTTP 429 限流时立即刹车返回，严禁继续扇出回退词或落入 agg.Scrape 二次轰炸
+		if err != nil && metadata.IsTMDBRateLimitError(err) {
+			return nil, err
+		}
 		if (err != nil || len(items) == 0) && page <= 1 {
 			for _, alt := range buildMediaSearchFallbacks(keyword) {
-				if altItems, altErr := a.tmdb.Search(ctx, alt, mtype, "", page); altErr == nil && len(altItems) > 0 {
+				altItems, altErr := a.tmdb.Search(ctx, alt, mtype, "", page)
+				if altErr != nil && metadata.IsTMDBRateLimitError(altErr) {
+					return nil, altErr
+				}
+				if altErr == nil && len(altItems) > 0 {
 					items, err = altItems, nil
 					break
 				}

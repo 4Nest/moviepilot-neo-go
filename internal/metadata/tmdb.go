@@ -355,6 +355,21 @@ const (
 	tmdbRetryRateLimit
 )
 
+// ErrTMDBRateLimited 表示 TMDB 上游返回 HTTP 429 限流，调用方遇此错误应立即停止回退词扇出与二次重试。
+var ErrTMDBRateLimited = errors.New("TMDB 触发 HTTP 429 限流")
+
+// IsTMDBRateLimitError 判断错误是否为 TMDB HTTP 429 限流错误。
+func IsTMDBRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrTMDBRateLimited) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "http 429") || strings.Contains(low, "too many requests") || strings.Contains(low, "限流")
+}
+
 func parseTMDBRetryAfter(headerVal string, now time.Time, fallback, maxWait time.Duration) time.Duration {
 	if maxWait <= 0 {
 		maxWait = tmdb429MaxRetryAfter
@@ -370,10 +385,14 @@ func parseTMDBRetryAfter(headerVal string, now time.Time, fallback, maxWait time
 		return fallback
 	}
 	if secs, err := strconv.ParseFloat(trimmed, 64); err == nil {
-		if secs < 0 {
+		// Retry-After <= 0（如 "0" 或负值）不得 0ms 连打，回退至最小指数退避 fallback
+		if secs <= 0 {
 			return fallback
 		}
 		d := time.Duration(secs * float64(time.Second))
+		if d < fallback {
+			d = fallback
+		}
 		if d > maxWait {
 			return maxWait
 		}
@@ -382,7 +401,10 @@ func parseTMDBRetryAfter(headerVal string, now time.Time, fallback, maxWait time
 	if t, err := http.ParseTime(trimmed); err == nil {
 		d := t.Sub(now)
 		if d <= 0 {
-			return 0
+			return fallback
+		}
+		if d < fallback {
+			d = fallback
 		}
 		if d > maxWait {
 			return maxWait
@@ -523,7 +545,7 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 		switch kind {
 		case tmdbRetryRateLimit:
 			if rateLimitRetries >= tmdb429MaxRetries {
-				return reqErr
+				return fmt.Errorf("%w: %v", ErrTMDBRateLimited, reqErr)
 			}
 			fallback := base429Backoff * time.Duration(1<<rateLimitRetries)
 			wait = parseTMDBRetryAfter(retryAfterHdr, time.Now(), fallback, maxWait)
@@ -844,8 +866,13 @@ func (c *TMDBClient) getDetailWithOptions(
 			fetched *TMDBDetailResult
 			err     error
 		)
-		if !forceRefresh && c.detailSF != nil {
-			fetched, err = c.detailSF.Do(ctx, baseKey, fetchBase)
+		// ForceRefresh 同样必须经过 detailSF 单飞合并（使用独立 refresh key），避免多季并发强刷打出 N 路重复 /tv/{id} 请求
+		if c.detailSF != nil {
+			sfKey := baseKey
+			if forceRefresh {
+				sfKey = "refresh:" + baseKey
+			}
+			fetched, err = c.detailSF.Do(ctx, sfKey, fetchBase)
 		} else {
 			fetched, err = fetchBase(ctx)
 		}
@@ -853,11 +880,27 @@ func (c *TMDBClient) getDetailWithOptions(
 			return nil, err
 		}
 		if forceRefresh && c.detailCache != nil {
-			// 强制刷新成功后同步失效另一形态（full/lite）缓存键，防止旧 fullKey 长期遮蔽刚刷新的 lite 结果
 			if lite {
-				c.detailCache.delete(fullKey)
+				// 若 fullKey 已有缓存，原地同步其总集数/季信息与状态字段，而非直接删除导致紧随其后的 GetEpisodeAirDates 再次穿透 /tv/{id}
+				if fullCached, ok := c.detailCache.get(fullKey); ok && fullCached != nil && fetched != nil {
+					updated := cloneTMDBDetailResult(fullCached)
+					updated.Media.NumberOfSeasons = fetched.Media.NumberOfSeasons
+					updated.Media.NumberOfEpisodes = fetched.Media.NumberOfEpisodes
+					if len(fetched.Media.Seasons) > 0 {
+						updated.Media.Seasons = fetched.Media.Seasons
+					}
+					if len(fetched.Media.Extra) > 0 {
+						if updated.Media.Extra == nil {
+							updated.Media.Extra = make(map[string]any, len(fetched.Media.Extra))
+						}
+						for ek, ev := range fetched.Media.Extra {
+							updated.Media.Extra[ek] = ev
+						}
+					}
+					c.detailCache.set(fullKey, updated, tmdbDetailCacheTTL)
+				}
 			} else {
-				c.detailCache.delete(fmt.Sprintf("%s:%d:%s:true", kind, tmdbID, lang))
+				c.detailCache.set(fmt.Sprintf("%s:%d:%s:true", kind, tmdbID, lang), cloneTMDBDetailResultLite(fetched), tmdbDetailCacheTTL)
 			}
 		}
 		res = cloneTMDBDetailResult(fetched)

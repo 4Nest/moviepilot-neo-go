@@ -306,9 +306,16 @@ func (s *HTMLSpider) Search(ctx context.Context, keyword string, mtype domain.Me
 			return nil, false, fmt.Errorf("站点触发 Cloudflare 质询（HTTP %d）", resp.StatusCode)
 		}
 	} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, true, fmt.Errorf("站点鉴权失败（HTTP %d）", resp.StatusCode)
+		return nil, true, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("站点鉴权失败（HTTP %d）", resp.StatusCode),
+		}
 	} else if resp.StatusCode >= 400 {
-		return nil, false, fmt.Errorf("站点返回异常状态码（HTTP %d）", resp.StatusCode)
+		return nil, false, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: ParseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			Message:    fmt.Sprintf("站点返回异常状态码（HTTP %d）", resp.StatusCode),
+		}
 	}
 
 	if ((resp.Request != nil && IsLoginRedirectURL(resp.Request.URL)) || looksLikeLoginRedirect(htmlBody)) && !s.site.Def.Public {

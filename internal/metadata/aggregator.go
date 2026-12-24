@@ -180,10 +180,14 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 		res *ScrapeResult
 		err error
 	)
-	if !q.ForceRefresh && a.scrapeSF != nil {
+	// ForceRefresh 仅绕过读缓存，仍须经由 scrapeSF 单飞合并并发强刷请求，杜绝多季/并发刷新同时穿透 TMDB
+	if a.scrapeSF != nil {
 		sfKey := "detail:" + detailKey
 		if isRecognizeCache {
 			sfKey = "recog:" + recogKey
+		}
+		if q.ForceRefresh {
+			sfKey = "refresh:" + sfKey
 		}
 		res, err = a.scrapeSF.Do(ctx, sfKey, execScrape)
 	} else {
