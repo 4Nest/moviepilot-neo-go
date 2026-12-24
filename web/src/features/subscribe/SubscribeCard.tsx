@@ -96,7 +96,7 @@ export interface SubscribeCardProps {
  * - 移动端（<600px）：16:9 剧照紧凑竖卡 + surface 底栏 + 3px 语义色进度条
  * - 完整承接 Go 后端 5 态决策追踪、在途集数锁、播出倒计时；点击主体 1:1 复刻老 Neo 直达编辑订阅弹窗，底部按钮/菜单进入决策追踪抽屉。
  */
-export function SubscribeCard({
+function SubscribeCardInner({
   subscribe: sub,
   calendarItem,
   batchMode = false,
@@ -133,6 +133,7 @@ export function SubscribeCard({
   const [bgError, setBgError] = useState(false)
   const [posterError, setPosterError] = useState(false)
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false)
+  const [mobileSheetMounted, setMobileSheetMounted] = useState(false)
 
   const bgSrc = !bgError ? sub.backdrop || sub.poster || '' : ''
   const posterSrc = !posterError ? sub.poster || '' : ''
@@ -768,7 +769,10 @@ export function SubscribeCard({
                     type="button"
                     aria-label="更多操作"
                     title="更多操作"
-                    onClick={() => setMobileSheetOpen(true)}
+                    onClick={() => {
+                      setMobileSheetMounted(true)
+                      setMobileSheetOpen(true)
+                    }}
                     className={cn(
                       'h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer',
                       focusRingClass,
@@ -848,7 +852,7 @@ export function SubscribeCard({
           </article>
         </div>
 
-        {renderMobileActionSheet()}
+        {mobileSheetMounted && renderMobileActionSheet()}
       </>
     )
   }
@@ -1210,3 +1214,6 @@ export function SubscribeCard({
     </div>
   )
 }
+
+export const SubscribeCard = React.memo(SubscribeCardInner)
+SubscribeCard.displayName = 'SubscribeCard'
