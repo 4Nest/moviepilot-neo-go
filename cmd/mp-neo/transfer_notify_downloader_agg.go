@@ -21,7 +21,8 @@ import (
 const (
 	defaultDownloaderPendingCacheTTL         = 3 * time.Second
 	defaultDownloaderPendingQueryTimeout     = 2500 * time.Millisecond
-	defaultDownloaderPendingStalledGraceSec  = int64(2 * 60)  // 新加种子 2 分钟内短暂 stalledDL 给予起跑宽限
+	defaultDownloaderPendingMaxConcurrency   = 8
+	defaultDownloaderPendingStalledGraceSec  = int64(2 * 60) // 新加种子 2 分钟内短暂 stalledDL 给予起跑宽限
 	defaultDownloaderPendingRecentAddMaxSec  = int64(6 * 3600)
 	defaultDownloaderPendingRecentDoneMaxSec = int64(20 * 60)
 
@@ -43,19 +44,34 @@ type downloaderPendingEntry struct {
 	IsCompleted bool
 }
 
-// downloaderPendingGroupChecker 通过短 TTL 快照感知下载器中是否仍有同作品同季的活跃下载或刚完成待整理种子，
+// downloaderInstanceSnapshot 保存单个下载器实例最近一次成功拉取的受管种子快照。
+// 仅在实例查询成功（含成功返回空列表）时更新 fetchedAt，失败或超时绝不覆写为已确认空快照。
+type downloaderInstanceSnapshot struct {
+	entries   []downloaderPendingEntry
+	fetchedAt time.Time
+}
+
+type downloaderInstanceFetchResult struct {
+	name    string
+	entries []downloaderPendingEntry
+	err     error
+}
+
+// downloaderPendingGroupChecker 通过短 TTL 按实例快照感知下载器中是否仍有同作品同季的活跃下载或刚完成待整理种子，
 // 防止订阅/搜索一口气推送多颗单集种子错峰下载完成时逐集刷屏发通知，同时严格过滤死种/暂停/错误/老种子防卡死。
 type downloaderPendingGroupChecker struct {
-	dlMgr      *downloader.MultiManager
-	db         *db.DB
-	recognizer domain.MediaRecognizer
-	cacheTTL   time.Duration
-	nowFn      func() time.Time
+	dlMgr          *downloader.MultiManager
+	db             *db.DB
+	recognizer     domain.MediaRecognizer
+	cacheTTL       time.Duration
+	queryTimeout   time.Duration
+	maxConcurrency int
+	nowFn          func() time.Time
 
-	mu        sync.Mutex
-	fetchedAt time.Time
-	entries   []downloaderPendingEntry
-	inFlight  chan struct{}
+	mu              sync.Mutex
+	snapshots       map[string]downloaderInstanceSnapshot
+	inFlight        chan struct{}
+	inFlightTargets map[string]struct{}
 }
 
 func newDownloaderPendingGroupChecker(
@@ -67,11 +83,14 @@ func newDownloaderPendingGroupChecker(
 		return nil
 	}
 	return &downloaderPendingGroupChecker{
-		dlMgr:      dlMgr,
-		db:         database,
-		recognizer: recognizer,
-		cacheTTL:   defaultDownloaderPendingCacheTTL,
-		nowFn:      time.Now,
+		dlMgr:          dlMgr,
+		db:             database,
+		recognizer:     recognizer,
+		cacheTTL:       defaultDownloaderPendingCacheTTL,
+		queryTimeout:   defaultDownloaderPendingQueryTimeout,
+		maxConcurrency: defaultDownloaderPendingMaxConcurrency,
+		nowFn:          time.Now,
+		snapshots:      make(map[string]downloaderInstanceSnapshot),
 	}
 }
 
@@ -93,66 +112,219 @@ func (c *downloaderPendingGroupChecker) HasPending(
 	if c == nil || c.dlMgr == nil {
 		return false
 	}
-	entries := c.snapshotEntries(context.Background())
-	if len(entries) == 0 {
-		return false
-	}
-	return matchDownloaderPendingGroup(entries, tmdbID, title, season, completedHashes)
+	return c.hasPending(context.Background(), tmdbID, title, season, completedHashes)
 }
 
-func (c *downloaderPendingGroupChecker) snapshotEntries(ctx context.Context) []downloaderPendingEntry {
+func (c *downloaderPendingGroupChecker) hasPending(
+	ctx context.Context,
+	tmdbID int,
+	title string,
+	season int,
+	completedHashes map[string]struct{},
+) bool {
 	ttl := c.cacheTTL
 	if ttl <= 0 {
 		ttl = defaultDownloaderPendingCacheTTL
 	}
+	tried := make(map[string]struct{})
+
 	for {
+		names := c.dlMgr.ListNames()
+		if len(names) == 0 {
+			return false
+		}
+
 		c.mu.Lock()
 		now := c.now()
-		if !c.fetchedAt.IsZero() && now.Sub(c.fetchedAt) < ttl {
-			snap := c.entries
-			c.mu.Unlock()
-			return snap
+		var freshEntries []downloaderPendingEntry
+		var staleNames []string
+		for _, name := range names {
+			if snap, ok := c.snapshots[name]; ok && !snap.fetchedAt.IsZero() {
+				if age := now.Sub(snap.fetchedAt); age >= 0 && age < ttl {
+					if len(snap.entries) > 0 {
+						freshEntries = append(freshEntries, snap.entries...)
+					}
+					continue
+				}
+			}
+			staleNames = append(staleNames, name)
 		}
+
+		// 若未过期的健康实例快照已命中同组活跃任务，直接短路返回，
+		// 避免因个别慢/失败实例触发重复同步等待或覆盖健康结果。
+		if len(freshEntries) > 0 && matchDownloaderPendingGroup(freshEntries, tmdbID, title, season, completedHashes) {
+			c.mu.Unlock()
+			return true
+		}
+
+		var targets []string
+		for _, name := range staleNames {
+			if _, done := tried[name]; !done {
+				targets = append(targets, name)
+			}
+		}
+		if len(targets) == 0 {
+			c.mu.Unlock()
+			return false
+		}
+
 		if c.inFlight != nil {
 			waitCh := c.inFlight
+			covered := make([]string, 0, len(c.inFlightTargets))
+			for name := range c.inFlightTargets {
+				covered = append(covered, name)
+			}
 			c.mu.Unlock()
 			select {
 			case <-waitCh:
+				for _, name := range covered {
+					tried[name] = struct{}{}
+				}
 				continue
 			case <-ctx.Done():
-				return nil
+				return false
 			}
 		}
+
 		doneCh := make(chan struct{})
+		targetSet := make(map[string]struct{}, len(targets))
+		for _, name := range targets {
+			targetSet[name] = struct{}{}
+			tried[name] = struct{}{}
+		}
 		c.inFlight = doneCh
+		c.inFlightTargets = targetSet
 		c.mu.Unlock()
 
-		entries := c.fetchFreshEntries(ctx)
+		results := c.fetchInstancesSafe(ctx, targets, doneCh)
+
+		latestNames := c.dlMgr.ListNames()
+		latestSet := make(map[string]struct{}, len(latestNames))
+		for _, name := range latestNames {
+			latestSet[name] = struct{}{}
+		}
 
 		c.mu.Lock()
-		c.entries = entries
-		c.fetchedAt = c.now()
-		c.inFlight = nil
-		close(doneCh)
+		if c.snapshots == nil {
+			c.snapshots = make(map[string]downloaderInstanceSnapshot, len(latestNames))
+		}
+		for existing := range c.snapshots {
+			if _, ok := latestSet[existing]; !ok {
+				delete(c.snapshots, existing)
+			}
+		}
+		doneAt := c.now()
+		for _, res := range results {
+			if res.err != nil {
+				// 查询失败或超时不覆写该实例快照，也不刷新 fetchedAt，
+				// 确保健康实例有效快照不被污染，且慢实例恢复后能及时得到重新查询。
+				continue
+			}
+			if _, ok := latestSet[res.name]; !ok {
+				continue
+			}
+			c.snapshots[res.name] = downloaderInstanceSnapshot{
+				entries:   res.entries,
+				fetchedAt: doneAt,
+			}
+		}
+
+		var validEntries []downloaderPendingEntry
+		for _, name := range latestNames {
+			if snap, ok := c.snapshots[name]; ok && !snap.fetchedAt.IsZero() {
+				if age := doneAt.Sub(snap.fetchedAt); age >= 0 && age < ttl && len(snap.entries) > 0 {
+					validEntries = append(validEntries, snap.entries...)
+				}
+			}
+		}
+		if c.inFlight == doneCh {
+			c.inFlight = nil
+			c.inFlightTargets = nil
+			close(doneCh)
+		}
 		c.mu.Unlock()
-		return entries
+
+		return matchDownloaderPendingGroup(validEntries, tmdbID, title, season, completedHashes)
 	}
 }
 
-func (c *downloaderPendingGroupChecker) fetchFreshEntries(ctx context.Context) []downloaderPendingEntry {
-	if c.dlMgr == nil {
+func (c *downloaderPendingGroupChecker) fetchInstancesSafe(
+	ctx context.Context,
+	names []string,
+	doneCh chan struct{},
+) []downloaderInstanceFetchResult {
+	defer func() {
+		if r := recover(); r != nil {
+			c.mu.Lock()
+			if c.inFlight == doneCh {
+				c.inFlight = nil
+				c.inFlightTargets = nil
+				close(doneCh)
+			}
+			c.mu.Unlock()
+			panic(r)
+		}
+	}()
+	return c.fetchInstances(ctx, names)
+}
+
+func (c *downloaderPendingGroupChecker) fetchInstances(ctx context.Context, names []string) []downloaderInstanceFetchResult {
+	if c.dlMgr == nil || len(names) == 0 {
 		return nil
 	}
-	names := c.dlMgr.ListNames()
-	if len(names) == 0 {
-		return nil
+
+	timeout := c.queryTimeout
+	if timeout <= 0 {
+		timeout = defaultDownloaderPendingQueryTimeout
 	}
-	qCtx, cancel := context.WithTimeout(ctx, defaultDownloaderPendingQueryTimeout)
-	defer cancel()
+	maxConc := c.maxConcurrency
+	if maxConc <= 0 {
+		maxConc = defaultDownloaderPendingMaxConcurrency
+	}
+	if maxConc > len(names) {
+		maxConc = len(names)
+	}
+
+	listCtx, listCancel := context.WithTimeout(ctx, timeout)
+	defer listCancel()
 
 	reqTags := c.dlMgr.RequiredTags()
+
+	type rawInstanceResult struct {
+		name  string
+		items []downloader.TorrentItem
+		err   error
+	}
+	rawResults := make([]rawInstanceResult, len(names))
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, instName string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-listCtx.Done():
+				rawResults[idx] = rawInstanceResult{name: instName, err: listCtx.Err()}
+				return
+			}
+			defer func() { <-sem }()
+
+			items, err := c.dlMgr.ListTorrents(listCtx, instName, downloader.ListFilter{
+				Tags:                reqTags,
+				ExcludeTransferTags: true,
+			})
+			rawResults[idx] = rawInstanceResult{
+				name:  instName,
+				items: items,
+				err:   err,
+			}
+		}(i, name)
+	}
+	wg.Wait()
+
 	nowUnix := c.now().Unix()
-	candidates := make([]downloader.TorrentItem, 0, 16)
+	candidatesByIdx := make([][]downloader.TorrentItem, len(rawResults))
 	hashes := make([]string, 0, 32)
 	hashSeen := make(map[string]struct{}, 32)
 	addHash := func(h string) {
@@ -167,80 +339,111 @@ func (c *downloaderPendingGroupChecker) fetchFreshEntries(ctx context.Context) [
 		hashes = append(hashes, lh)
 	}
 
-	for _, name := range names {
-		items, err := c.dlMgr.ListTorrents(qCtx, name, downloader.ListFilter{
-			Tags:                reqTags,
-			ExcludeTransferTags: true,
-		})
-		if err != nil {
-			// 下载器临时不可达时 fail-open，不阻断入库通知投递
+	totalCandidates := 0
+	for i, raw := range rawResults {
+		if raw.err != nil {
 			continue
 		}
-		for _, it := range items {
+		for _, it := range raw.items {
 			if !isCandidatePendingTorrent(it, nowUnix) {
 				continue
 			}
-			candidates = append(candidates, it)
+			candidatesByIdx[i] = append(candidatesByIdx[i], it)
+			totalCandidates++
 			addHash(it.Hash)
 			addHash(it.InfoHashV1)
 			addHash(it.InfoHashV2)
 		}
 	}
-	if len(candidates) == 0 {
-		return nil
-	}
 
 	var histMap map[string]db.DownloadHistoryRow
-	if c.db != nil && len(hashes) > 0 {
-		if m, err := c.db.GetDownloadHistoryByHashes(qCtx, hashes); err == nil {
-			histMap = m
+	var enrichCtx context.Context
+	if totalCandidates > 0 && ((c.db != nil && len(hashes) > 0) || c.recognizer != nil) {
+		// 使用独立于下载器网络查询的上下文做本地 DB/识别富集，
+		// 防止慢下载器耗尽 listCtx 后连带取消健康实例的元数据富集。
+		var enrichCancel context.CancelFunc
+		enrichCtx, enrichCancel = context.WithTimeout(ctx, timeout)
+		defer enrichCancel()
+		if c.db != nil && len(hashes) > 0 {
+			if m, err := c.db.GetDownloadHistoryByHashes(enrichCtx, hashes); err == nil {
+				histMap = m
+			}
 		}
 	}
 
-	out := make([]downloaderPendingEntry, 0, len(candidates))
-	for _, it := range candidates {
-		entry := downloaderPendingEntry{
-			Hash:        strings.ToLower(strings.TrimSpace(it.Hash)),
-			InfoHashV1:  strings.ToLower(strings.TrimSpace(it.InfoHashV1)),
-			InfoHashV2:  strings.ToLower(strings.TrimSpace(it.InfoHashV2)),
-			Name:        strings.TrimSpace(it.Name),
-			IsCompleted: it.IsCompleted || it.Progress >= 100,
-		}
-		var row *db.DownloadHistoryRow
-		if len(histMap) > 0 {
-			for _, h := range []string{entry.Hash, entry.InfoHashV1, entry.InfoHashV2} {
-				if h == "" {
-					continue
-				}
-				if r, ok := histMap[h]; ok {
-					rc := r
-					row = &rc
-					break
-				}
+	results := make([]downloaderInstanceFetchResult, len(rawResults))
+	for i, raw := range rawResults {
+		if raw.err != nil {
+			results[i] = downloaderInstanceFetchResult{
+				name: raw.name,
+				err:  raw.err,
 			}
+			continue
 		}
-		if row != nil {
-			entry.TMDBID = row.TMDBID
-			entry.Title = strings.TrimSpace(row.Title)
-			entry.Season = parseSeasonNumberText(row.Seasons)
-			rowType := strings.ToLower(strings.TrimSpace(row.Type))
-			entry.IsTV = entry.Season > 0 || strings.Contains(rowType, "电视") || strings.Contains(rowType, "剧") || rowType == "tv" || strings.TrimSpace(row.Episodes) != ""
-		} else if c.recognizer != nil && entry.Name != "" {
-			if parsed, err := c.recognizer.Parse(qCtx, entry.Name, "", nil, false); err == nil && parsed != nil {
-				entry.Title = strings.TrimSpace(firstNonEmptyPendingTitle(parsed.CNName, parsed.ENName, parsed.Title))
-				if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
-					entry.Season = *parsed.BeginSeason
-				}
-				entry.IsTV = parsed.Type == domain.MediaTypeTV || entry.Season > 0 || parsed.BeginEpisode != nil
+		cands := candidatesByIdx[i]
+		if len(cands) == 0 {
+			results[i] = downloaderInstanceFetchResult{
+				name: raw.name,
 			}
+			continue
 		}
-		if entry.Title == "" {
-			entry.Title = entry.Name
+		entries := make([]downloaderPendingEntry, 0, len(cands))
+		for _, it := range cands {
+			entries = append(entries, c.buildPendingEntry(enrichCtx, it, histMap))
 		}
-		entry.NormTitle = normalizeNotifyMatchTitle(entry.Title)
-		out = append(out, entry)
+		results[i] = downloaderInstanceFetchResult{
+			name:    raw.name,
+			entries: entries,
+		}
 	}
-	return out
+	return results
+}
+
+func (c *downloaderPendingGroupChecker) buildPendingEntry(
+	ctx context.Context,
+	it downloader.TorrentItem,
+	histMap map[string]db.DownloadHistoryRow,
+) downloaderPendingEntry {
+	entry := downloaderPendingEntry{
+		Hash:        strings.ToLower(strings.TrimSpace(it.Hash)),
+		InfoHashV1:  strings.ToLower(strings.TrimSpace(it.InfoHashV1)),
+		InfoHashV2:  strings.ToLower(strings.TrimSpace(it.InfoHashV2)),
+		Name:        strings.TrimSpace(it.Name),
+		IsCompleted: it.IsCompleted || it.Progress >= 100,
+	}
+	var row *db.DownloadHistoryRow
+	if len(histMap) > 0 {
+		for _, h := range []string{entry.Hash, entry.InfoHashV1, entry.InfoHashV2} {
+			if h == "" {
+				continue
+			}
+			if r, ok := histMap[h]; ok {
+				rc := r
+				row = &rc
+				break
+			}
+		}
+	}
+	if row != nil {
+		entry.TMDBID = row.TMDBID
+		entry.Title = strings.TrimSpace(row.Title)
+		entry.Season = parseSeasonNumberText(row.Seasons)
+		rowType := strings.ToLower(strings.TrimSpace(row.Type))
+		entry.IsTV = entry.Season > 0 || strings.Contains(rowType, "电视") || strings.Contains(rowType, "剧") || rowType == "tv" || strings.TrimSpace(row.Episodes) != ""
+	} else if c.recognizer != nil && entry.Name != "" {
+		if parsed, err := c.recognizer.Parse(ctx, entry.Name, "", nil, false); err == nil && parsed != nil {
+			entry.Title = strings.TrimSpace(firstNonEmptyPendingTitle(parsed.CNName, parsed.ENName, parsed.Title))
+			if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
+				entry.Season = *parsed.BeginSeason
+			}
+			entry.IsTV = parsed.Type == domain.MediaTypeTV || entry.Season > 0 || parsed.BeginEpisode != nil
+		}
+	}
+	if entry.Title == "" {
+		entry.Title = entry.Name
+	}
+	entry.NormTitle = normalizeNotifyMatchTitle(entry.Title)
+	return entry
 }
 
 // isCandidatePendingTorrent 判断种子是否属于「活跃下载中」或「近期刚完成待整理」，严格过滤死种/暂停/错误/已整理老种。

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -605,5 +607,374 @@ func TestDownloadAddedNotifyAggregator_MergesBatchAndKeepsSingleIntact(t *testin
 	}
 	if movieItem == nil || movieItem.count != 1 || movieItem.merged["seeders"] != 88 {
 		t.Fatalf("单条电影通知应原样保留全部字段: %+v", movieItem)
+	}
+}
+
+type stubPendingGroupRecognizer struct {
+	parseCalls atomic.Int64
+	ctxErrCnt  atomic.Int64
+}
+
+func (s *stubPendingGroupRecognizer) Parse(ctx context.Context, title, _ string, _ []string, _ bool) (*domain.ParsedMedia, error) {
+	s.parseCalls.Add(1)
+	if ctx != nil && ctx.Err() != nil {
+		s.ctxErrCnt.Add(1)
+		return nil, ctx.Err()
+	}
+	season := 1
+	return &domain.ParsedMedia{
+		Type:        domain.MediaTypeTV,
+		Title:       strings.TrimSuffix(strings.TrimSpace(title), ".S01E02.1080p"),
+		BeginSeason: &season,
+	}, nil
+}
+
+func (s *stubPendingGroupRecognizer) ParseBatch(ctx context.Context, items []domain.RecognizeInput) ([]*domain.ParsedMedia, error) {
+	out := make([]*domain.ParsedMedia, len(items))
+	for i, it := range items {
+		p, err := s.Parse(ctx, it.Title, it.Subtitle, it.DirChain, it.IsFile)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = p
+	}
+	return out, nil
+}
+
+func TestDownloaderPendingGroupChecker_MultiDownloaderOrderIndependent(t *testing.T) {
+	for _, slowFirst := range []bool{true, false} {
+		name := "fast_first"
+		if slowFirst {
+			name = "slow_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			var healthyHits atomic.Int64
+			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(600 * time.Millisecond):
+					_, _ = fmt.Fprint(w, "[]")
+				}
+			}))
+			defer slow.Close()
+
+			fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				healthyHits.Add(1)
+				_, _ = fmt.Fprint(w, `[{"hash":"1234567890123456789012345678901234567890","name":"ActiveShow.S01E02.1080p","state":"downloading","progress":0.2,"dlspeed":600}]`)
+			}))
+			defer fast.Close()
+
+			mgr := downloader.NewMultiManager(fast.Client())
+			reg := func(instName, url string) {
+				t.Helper()
+				if _, err := mgr.Register(downloader.InstanceConfig{
+					Name:    instName,
+					Type:    downloader.TypeQBittorrent,
+					BaseURL: url,
+					Enabled: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if slowFirst {
+				reg("a", slow.URL)
+				reg("b", fast.URL)
+			} else {
+				reg("b", slow.URL)
+				reg("a", fast.URL)
+			}
+
+			rec := &stubPendingGroupRecognizer{}
+			c := newDownloaderPendingGroupChecker(mgr, nil, rec)
+			if c.cacheTTL != defaultDownloaderPendingCacheTTL || c.queryTimeout != defaultDownloaderPendingQueryTimeout || c.maxConcurrency != defaultDownloaderPendingMaxConcurrency {
+				t.Fatalf("默认配置不符合预期: ttl=%v timeout=%v maxConc=%d", c.cacheTTL, c.queryTimeout, c.maxConcurrency)
+			}
+			c.queryTimeout = 120 * time.Millisecond
+
+			start := time.Now()
+			active := c.HasPending(0, "ActiveShow", 1, nil)
+			firstElapsed := time.Since(start)
+
+			recheckStart := time.Now()
+			again := c.HasPending(0, "ActiveShow", 1, nil)
+			recheckElapsed := time.Since(recheckStart)
+
+			if !active || !again {
+				t.Fatalf("期望两种实例顺序下冷查与复查均发现活跃任务: active=%v again=%v", active, again)
+			}
+			if healthyHits.Load() != 1 {
+				t.Fatalf("期望健康实例仅被查询 1 次（复查直接命中缓存短路），实际 %d 次", healthyHits.Load())
+			}
+			if firstElapsed >= 450*time.Millisecond {
+				t.Fatalf("冷查耗时过长（未受总预算封顶）: %v", firstElapsed)
+			}
+			if recheckElapsed >= 80*time.Millisecond {
+				t.Fatalf("健康快照命中后复查不应再次同步等待慢实例: %v", recheckElapsed)
+			}
+			if rec.parseCalls.Load() != 1 || rec.ctxErrCnt.Load() != 0 {
+				t.Fatalf("慢实例超时不应连带取消健康实例元数据解析: parseCalls=%d ctxErrCnt=%d", rec.parseCalls.Load(), rec.ctxErrCnt.Load())
+			}
+		})
+	}
+}
+
+func TestDownloaderPendingGroupChecker_PartialFailureDoesNotPolluteAndRecoversPromptly(t *testing.T) {
+	var (
+		fastHits atomic.Int64
+		slowHits atomic.Int64
+		// 0=超时, 1=HTTP 500 错误, 2=健康且有 SlowShow, 3=健康且确认空列表
+		slowMode atomic.Int32
+	)
+	slowMode.Store(0)
+
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastHits.Add(1)
+		_, _ = fmt.Fprint(w, `[{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"FastShow","state":"downloading","progress":0.3,"dlspeed":1024}]`)
+	}))
+	defer fast.Close()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		switch slowMode.Load() {
+		case 0:
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+				_, _ = fmt.Fprint(w, "[]")
+			}
+		case 1:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, "backend error")
+		case 2:
+			_, _ = fmt.Fprint(w, `[{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"SlowShow","state":"downloading","progress":0.4,"dlspeed":2048}]`)
+		default:
+			_, _ = fmt.Fprint(w, "[]")
+		}
+	}))
+	defer slow.Close()
+
+	mgr := downloader.NewMultiManager(fast.Client())
+	if _, err := mgr.Register(downloader.InstanceConfig{Name: "a_slow", Type: downloader.TypeQBittorrent, BaseURL: slow.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Register(downloader.InstanceConfig{Name: "b_fast", Type: downloader.TypeQBittorrent, BaseURL: fast.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	c := newDownloaderPendingGroupChecker(mgr, nil, nil)
+	c.cacheTTL = 3 * time.Second
+	c.queryTimeout = 100 * time.Millisecond
+	c.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	// 1. slow 超时，fast 健康返回 FastShow -> 必须保留 fast 结果
+	if !c.HasPending(0, "FastShow", 0, nil) {
+		t.Fatalf("慢端超时不应影响健康实例 FastShow 的活跃判定")
+	}
+	if fastHits.Load() != 1 {
+		t.Fatalf("期望 fastHits=1，实际 %d", fastHits.Load())
+	}
+
+	// 2. 查 SlowShow 时仅重查失败的 slow（不重查仍在 TTL 内的 fast），且失败不得覆盖 fast 有效快照
+	if c.HasPending(0, "SlowShow", 0, nil) {
+		t.Fatalf("slow 尚未恢复时 SlowShow 应返回 false")
+	}
+	if fastHits.Load() != 1 {
+		t.Fatalf("fast 仍在 TTL 内，重查失败实例不应重复请求 fast，实际 fastHits=%d", fastHits.Load())
+	}
+	if !c.HasPending(0, "FastShow", 0, nil) {
+		t.Fatalf("slow 超时后不得覆盖 fast 已有快照，FastShow 仍应返回 true")
+	}
+
+	// 3. slow 报 HTTP 500 同样不覆盖 fast 快照
+	slowMode.Store(1)
+	if c.HasPending(0, "SlowShow", 0, nil) {
+		t.Fatalf("slow 报 500 时 SlowShow 应返回 false")
+	}
+	if !c.HasPending(0, "FastShow", 0, nil) {
+		t.Fatalf("slow 报 500 后 fast 快照仍应有效")
+	}
+
+	// 4. slow 恢复健康（无需推进时钟跨过 3s cacheTTL），立即刷新发现 SlowShow 且保留 FastShow
+	slowMode.Store(2)
+	if !c.HasPending(0, "SlowShow", 0, nil) {
+		t.Fatalf("慢端恢复健康后应立即重新查询并发现 SlowShow")
+	}
+	if fastHits.Load() != 1 {
+		t.Fatalf("慢端恢复刷新时 fast 仍应命中缓存，实际 fastHits=%d", fastHits.Load())
+	}
+	if !c.HasPending(0, "FastShow", 0, nil) {
+		t.Fatalf("慢端恢复后健康端 FastShow 仍应命中缓存")
+	}
+
+	// 5. 推进时钟过 cacheTTL，slow 成功返回空列表 -> 确认空列表被正常缓存，后续复查不再重复请求 slow
+	slowMode.Store(3)
+	clockMu.Lock()
+	curTime = curTime.Add(4 * time.Second)
+	clockMu.Unlock()
+
+	if c.HasPending(0, "SlowShow", 0, nil) {
+		t.Fatalf("slow 成功返回空列表后 SlowShow 应更新为 false")
+	}
+	slowHitsAfterEmpty := slowHits.Load()
+	if c.HasPending(0, "SlowShow", 0, nil) {
+		t.Fatalf("空列表缓存期内复查 SlowShow 应保持 false")
+	}
+	if slowHits.Load() != slowHitsAfterEmpty {
+		t.Fatalf("成功返回空列表应在 TTL 内被缓存，不应重复请求 slow: before=%d after=%d", slowHitsAfterEmpty, slowHits.Load())
+	}
+}
+
+func TestDownloaderPendingGroupChecker_AllUnavailableBoundedByTotalBudget(t *testing.T) {
+	const (
+		instanceCount = 6
+		maxConc       = 3
+		queryTimeout  = 140 * time.Millisecond
+	)
+
+	var (
+		inFlight    atomic.Int32
+		maxObserved atomic.Int32
+		servers     []*httptest.Server
+	)
+
+	mgr := downloader.NewMultiManager(&http.Client{})
+	for i := 0; i < instanceCount; i++ {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxObserved.Load()
+				if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+				_, _ = fmt.Fprint(w, "[]")
+			}
+		}))
+		servers = append(servers, srv)
+		if _, err := mgr.Register(downloader.InstanceConfig{
+			Name:    fmt.Sprintf("dl_%02d", i),
+			Type:    downloader.TypeQBittorrent,
+			BaseURL: srv.URL,
+			Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() {
+		for _, srv := range servers {
+			srv.Close()
+		}
+	}()
+
+	c := newDownloaderPendingGroupChecker(mgr, nil, nil)
+	c.queryTimeout = queryTimeout
+	c.maxConcurrency = maxConc
+
+	start := time.Now()
+	got := c.HasPending(0, "AnyShow", 1, nil)
+	elapsed := time.Since(start)
+
+	if got {
+		t.Fatalf("全部下载器不可用时应 fail-open 返回 false")
+	}
+	// 若按实例数累加为 6*140ms=840ms；受统一总预算封顶应接近 140ms，留宽裕调度余量至 450ms
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("全部实例不可用时总耗时应受总预算封顶，实际 %v（timeout=%v, instances=%d）", elapsed, queryTimeout, instanceCount)
+	}
+	if peak := maxObserved.Load(); peak > maxConc {
+		t.Fatalf("并发查询未受有界并发上限约束: observed=%d limit=%d", peak, maxConc)
+	}
+}
+
+func TestDownloaderPendingGroupChecker_ConcurrentCallersAndCompletedHashExclusion(t *testing.T) {
+	var (
+		fastHits atomic.Int64
+		slowHits atomic.Int64
+	)
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(400 * time.Millisecond):
+			_, _ = fmt.Fprint(w, "[]")
+		}
+	}))
+	defer slow.Close()
+
+	// 健康实例含 1 个本批次刚完成整理的种子 + 1 个另一集活跃下载种子
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastHits.Add(1)
+		_, _ = fmt.Fprint(w, `[
+			{"hash":"1111111111111111111111111111111111111111","name":"DoneOnlyShow","state":"uploading","progress":1.0,"dlspeed":0},
+			{"hash":"2222222222222222222222222222222222222222","name":"MultiEpShow","state":"uploading","progress":1.0,"dlspeed":0},
+			{"hash":"3333333333333333333333333333333333333333","name":"MultiEpShow","state":"downloading","progress":0.5,"dlspeed":1024}
+		]`)
+	}))
+	defer fast.Close()
+
+	mgr := downloader.NewMultiManager(fast.Client())
+	if _, err := mgr.Register(downloader.InstanceConfig{Name: "a_slow", Type: downloader.TypeQBittorrent, BaseURL: slow.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Register(downloader.InstanceConfig{Name: "b_fast", Type: downloader.TypeQBittorrent, BaseURL: fast.URL, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newDownloaderPendingGroupChecker(mgr, nil, nil)
+	c.queryTimeout = 100 * time.Millisecond
+
+	// 并发多调用方同时冷查，验证单飞合并、无数据竞争且总耗时不倍增
+	const callers = 6
+	results := make([]bool, callers)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				// 排除自身已完成 hash 后，仅剩本批次已完成种子 -> 应返回 false
+				results[idx] = c.HasPending(0, "DoneOnlyShow", 0, map[string]struct{}{
+					"1111111111111111111111111111111111111111": {},
+				})
+			} else {
+				// 排除本批次已完成 hash 后，仍有同组另一颗活跃下载种子 -> 应返回 true
+				results[idx] = c.HasPending(0, "MultiEpShow", 0, map[string]struct{}{
+					"2222222222222222222222222222222222222222": {},
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	for i, got := range results {
+		want := i%2 == 1
+		if got != want {
+			t.Fatalf("caller[%d]: got=%v want=%v", i, got, want)
+		}
+	}
+	if fastHits.Load() != 1 {
+		t.Fatalf("并发冷查应单飞合并，期望 fastHits=1，实际 %d", fastHits.Load())
+	}
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("并发调用方不应串行累加等待慢实例超时: %v", elapsed)
 	}
 }
