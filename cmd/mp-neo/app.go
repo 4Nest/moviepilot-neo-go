@@ -1030,7 +1030,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	eventUnsubs = append(eventUnsubs, msSnapshotSyncer.Close)
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
-	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain))
+	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, mediaChain, catMatcher, transferChain, dlMgr, recognizer))
 	eventUnsubs = append(eventUnsubs, bindSiteNotificationEvents(bus, database, notifier))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	if bus != nil {
@@ -3866,8 +3866,17 @@ func resolveNotifyCategory(
 }
 
 // bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。
-// 对整理入库事件启用「活跃上传/批量循环感知 + 滑动防抖」聚合器，根治整季/批量入库刷屏。
-func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, mediaChain *chain.MediaChain, catMatcher *metainfo.CategoryMatcher, transferChain *chain.TransferChain) func() {
+// 对整理入库事件启用「整理队列 + 下载器同组活跃任务感知 + 滑动防抖」双层聚合器，并对连续推送的开始下载事件做短窗聚合，根治整季/批量刷屏。
+func bindNotificationEvents(
+	bus *eventbus.Bus,
+	database *db.DB,
+	notifier *notify.Dispatcher,
+	mediaChain *chain.MediaChain,
+	catMatcher *metainfo.CategoryMatcher,
+	transferChain *chain.TransferChain,
+	dlMgr *downloader.MultiManager,
+	recognizer domain.MediaRecognizer,
+) func() {
 	if bus == nil || notifier == nil {
 		return func() {}
 	}
@@ -4032,6 +4041,61 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			enqueue(msg)
 		},
 	)
+	if dlPending := newDownloaderPendingGroupChecker(dlMgr, database, recognizer); dlPending != nil {
+		transferAgg.SetDownloaderPendingChecker(
+			defaultTransferNotifyDownloaderRecheck,
+			defaultTransferNotifyDownloaderStallWait,
+			dlPending.HasPending,
+		)
+	}
+
+	downloadAddedAgg := newDownloadAddedNotifyAggregator(
+		defaultDownloadAddedNotifyDebounce,
+		defaultDownloadAddedNotifyMaxWait,
+		func(ctx context.Context, m map[string]any, count int) {
+			if len(m) == 0 {
+				return
+			}
+			titleYear := firstMapString(m, "title_year", "title", "torrent_title")
+			if titleYear == "" {
+				titleYear = "新下载任务"
+			}
+			fallbackTitle := titleYear + " 开始下载"
+			if count > 1 {
+				if se := firstMapString(m, "season_episode"); se != "" {
+					fallbackTitle = fmt.Sprintf("%s %s（共 %d 项）开始下载", titleYear, se, count)
+				} else {
+					fallbackTitle = fmt.Sprintf("%s（共 %d 项）开始下载", titleYear, count)
+				}
+			}
+			msg := domain.NotificationMessage{
+				MType:    "资源下载",
+				Title:    fallbackTitle,
+				Text:     firstMapString(m, "description", "torrent_title"),
+				Image:    firstMapString(m, "image", "backdrop", "poster"),
+				Link:     firstMapString(m, "page_url", "link"),
+				Username: firstMapString(m, "username"),
+			}
+			tplVars := make(map[string]any, len(m)+4)
+			for k, v := range m {
+				tplVars[k] = v
+			}
+			if rawU := firstMapString(m, "username"); rawU != "" {
+				dispU, uSrc := formatNotifyUsernameWithSource(ctx, database, rawU)
+				tplVars["username"] = dispU
+				tplVars["raw_username"] = rawU
+				tplVars["user_source"] = uSrc
+			}
+			if _, has := tplVars["title_year"]; !has {
+				tplVars["title_year"] = titleYear
+			}
+			if _, has := tplVars["current_time"]; !has {
+				tplVars["current_time"] = time.Now().Format("2006-01-02 15:04:05")
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeDownloadAdded, tplVars, &msg)
+			enqueue(msg)
+		},
+	)
 
 	unsubs := []func(){
 		bus.Subscribe(domain.EventSubscribeAdded, func(ctx context.Context, ev domain.Event) {
@@ -4132,41 +4196,12 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			}
 			transferAgg.Add(p)
 		}),
-		bus.Subscribe(domain.EventDownloadAdded, func(ctx context.Context, ev domain.Event) {
+		bus.Subscribe(domain.EventDownloadAdded, func(_ context.Context, ev domain.Event) {
 			m, ok := ev.Payload.(map[string]any)
 			if !ok || m == nil {
 				return
 			}
-			titleYear := firstMapString(m, "title_year", "title", "torrent_title")
-			if titleYear == "" {
-				titleYear = "新下载任务"
-			}
-			msg := domain.NotificationMessage{
-				MType:    "资源下载",
-				Title:    titleYear + " 开始下载",
-				Text:     firstMapString(m, "description", "torrent_title"),
-				Image:    firstMapString(m, "image", "backdrop", "poster"),
-				Link:     firstMapString(m, "page_url", "link"),
-				Username: firstMapString(m, "username"),
-			}
-			tplVars := make(map[string]any, len(m)+4)
-			for k, v := range m {
-				tplVars[k] = v
-			}
-			if rawU := firstMapString(m, "username"); rawU != "" {
-				dispU, uSrc := formatNotifyUsernameWithSource(ctx, database, rawU)
-				tplVars["username"] = dispU
-				tplVars["raw_username"] = rawU
-				tplVars["user_source"] = uSrc
-			}
-			if _, has := tplVars["title_year"]; !has {
-				tplVars["title_year"] = titleYear
-			}
-			if _, has := tplVars["current_time"]; !has {
-				tplVars["current_time"] = time.Now().Format("2006-01-02 15:04:05")
-			}
-			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeDownloadAdded, tplVars, &msg)
-			enqueue(msg)
+			downloadAddedAgg.Add(m)
 		}),
 		bus.Subscribe(domain.EventTransferFailed, func(_ context.Context, ev domain.Event) {
 			p, ok := extractTransferFailedPayload(ev.Payload)
@@ -4245,6 +4280,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 		}
 		transferAgg.CloseAndFlush()
 		transferFailAgg.CloseAndFlush()
+		downloadAddedAgg.CloseAndFlush()
 	}
 }
 

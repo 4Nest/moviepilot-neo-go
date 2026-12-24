@@ -15,15 +15,18 @@ import (
 )
 
 const (
-	defaultTransferNotifyDebounce = 1500 * time.Millisecond
-	defaultTransferNotifyRecheck  = 3 * time.Second
-	defaultTransferNotifyMaxWait  = 10 * time.Minute
+	defaultTransferNotifyDebounce            = 1500 * time.Millisecond
+	defaultTransferNotifyRecheck             = 3 * time.Second
+	defaultTransferNotifyDownloaderRecheck   = 5 * time.Second
+	defaultTransferNotifyDownloaderStallWait = 3 * time.Minute
+	defaultTransferNotifyMaxWait             = 15 * time.Minute
 )
 
 // aggregatedTransferBatch 表示同一作品（剧集按季分组、电影按作品分组）在短窗口或整季上传队列期间合并后的入库批次。
 type aggregatedTransferBatch struct {
 	Key            string
 	FirstAt        time.Time
+	LastAddAt      time.Time
 	TMDBID         int
 	IMDBID         string
 	DoubanID       string
@@ -81,17 +84,20 @@ func (b *aggregatedTransferBatch) anyDownloadHash() string {
 	return ""
 }
 
-// transferNotifyAggregator 将同一部剧同季（或同一部电影多文件）的密集入库与 115 排队上传入库事件
+// transferNotifyAggregator 将同一部剧同季（或同一部电影多文件）的密集入库、115 排队上传以及下载器同组陆续完成的单集种子
 // 智能聚合成单条汇总通知，彻底根治整季入库逐集刷屏，同时保证单集追更低延迟送达。
 type transferNotifyAggregator struct {
-	mu             sync.Mutex
-	batches        map[string]*aggregatedTransferBatch
-	closed         bool
-	idleDebounce   time.Duration
-	recheckWait    time.Duration
-	maxWait        time.Duration
-	pendingChecker func(tmdbID int, title string, season int, downloadHash string) bool
-	emitFn         func(ctx context.Context, batch *aggregatedTransferBatch)
+	mu                       sync.Mutex
+	batches                  map[string]*aggregatedTransferBatch
+	closed                   bool
+	idleDebounce             time.Duration
+	recheckWait              time.Duration
+	downloaderRecheckWait    time.Duration
+	downloaderStallWait      time.Duration
+	maxWait                  time.Duration
+	pendingChecker           func(tmdbID int, title string, season int, downloadHash string) bool
+	downloaderPendingChecker func(tmdbID int, title string, season int, completedHashes map[string]struct{}) bool
+	emitFn                   func(ctx context.Context, batch *aggregatedTransferBatch)
 }
 
 func newTransferNotifyAggregator(
@@ -109,13 +115,35 @@ func newTransferNotifyAggregator(
 		maxWait = defaultTransferNotifyMaxWait
 	}
 	return &transferNotifyAggregator{
-		batches:        make(map[string]*aggregatedTransferBatch),
-		idleDebounce:   idleDebounce,
-		recheckWait:    recheckWait,
-		maxWait:        maxWait,
-		pendingChecker: pendingChecker,
-		emitFn:         emitFn,
+		batches:               make(map[string]*aggregatedTransferBatch),
+		idleDebounce:          idleDebounce,
+		recheckWait:           recheckWait,
+		downloaderRecheckWait: defaultTransferNotifyDownloaderRecheck,
+		downloaderStallWait:   defaultTransferNotifyDownloaderStallWait,
+		maxWait:               maxWait,
+		pendingChecker:        pendingChecker,
+		emitFn:                emitFn,
 	}
+}
+
+// SetDownloaderPendingChecker 挂载下载器同组活跃任务感知器：当同作品同季的多个单集种子错峰下载完成时，
+// 在下载器仍有同组活跃下载或刚完成待整理种子、且未超过静默无进展上限（stallWait）前持续合并通知。
+func (a *transferNotifyAggregator) SetDownloaderPendingChecker(
+	recheckWait, stallWait time.Duration,
+	checker func(tmdbID int, title string, season int, completedHashes map[string]struct{}) bool,
+) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if recheckWait > 0 {
+		a.downloaderRecheckWait = recheckWait
+	}
+	if stallWait > 0 {
+		a.downloaderStallWait = stallWait
+	}
+	a.downloaderPendingChecker = checker
 }
 
 func buildTransferNotifyGroupKey(p chain.TransferCompleteEventPayload) string {
@@ -164,6 +192,7 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 		b = &aggregatedTransferBatch{
 			Key:            key,
 			FirstAt:        now,
+			LastAddAt:      now,
 			TMDBID:         p.TMDBID,
 			IMDBID:         strings.TrimSpace(p.IMDBID),
 			DoubanID:       strings.TrimSpace(p.DoubanID),
@@ -267,6 +296,7 @@ func (a *transferNotifyAggregator) Add(p chain.TransferCompleteEventPayload) {
 			b.EpisodeSet[ep] = struct{}{}
 		}
 	}
+	b.LastAddAt = now
 	b.FileCount++
 	if sizeBytes > 0 {
 		b.TotalSize += sizeBytes
@@ -311,8 +341,11 @@ func (a *transferNotifyAggregator) onTimer(key string, batchRef *aggregatedTrans
 		a.mu.Unlock()
 		return
 	}
-	// 若同剧同季或同种子仍有活跃整理/115 上传任务尚未完成，且未到 maxWait 上限，继续等待聚合
-	if a.pendingChecker != nil && time.Since(b.FirstAt) < a.maxWait {
+	now := time.Now()
+	withinMaxWait := now.Sub(b.FirstAt) < a.maxWait
+
+	// 1. 优先检查整理队列 / 115 上传 / 批处理作用域（纯内存检查，零 IO）
+	if a.pendingChecker != nil && withinMaxWait {
 		hasPending := false
 		if len(b.DownloadHashes) > 0 {
 			for h := range b.DownloadHashes {
@@ -334,6 +367,57 @@ func (a *transferNotifyAggregator) onTimer(key string, batchRef *aggregatedTrans
 			return
 		}
 	}
+
+	// 2. 若整理队列已空，进一步检查下载器中是否仍有同作品同季活跃下载或刚完成待整理种子
+	//    （锁外执行可能涉及网络/DB IO 的检查，并受 downloaderStallWait 静默无进展上限保护防卡死）
+	dlChecker := a.downloaderPendingChecker
+	withinStallWait := a.downloaderStallWait <= 0 || now.Sub(b.LastAddAt) < a.downloaderStallWait
+	if dlChecker != nil && withinMaxWait && withinStallWait {
+		tmdbID := b.TMDBID
+		title := b.Title
+		season := b.Season
+		completedHashes := make(map[string]struct{}, len(b.DownloadHashes))
+		for h := range b.DownloadHashes {
+			completedHashes[h] = struct{}{}
+		}
+		recheckWait := a.downloaderRecheckWait
+		if recheckWait <= 0 {
+			recheckWait = defaultTransferNotifyDownloaderRecheck
+		}
+		a.mu.Unlock()
+
+		dlPending := dlChecker(tmdbID, title, season, completedHashes)
+
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return
+		}
+		cur, stillExists := a.batches[key]
+		if !stillExists || cur != batchRef || cur.timerGen != gen {
+			// 锁外探测期间已有新集 Add 进来并重设了 timer，交由新 timer 接管
+			a.mu.Unlock()
+			return
+		}
+		nowAfter := time.Now()
+		if dlPending && nowAfter.Sub(cur.FirstAt) < a.maxWait && (a.downloaderStallWait <= 0 || nowAfter.Sub(cur.LastAddAt) < a.downloaderStallWait) {
+			cur.timerGen++
+			nextGen := cur.timerGen
+			cur.timer = time.AfterFunc(recheckWait, func() {
+				a.onTimer(key, cur, nextGen)
+			})
+			a.mu.Unlock()
+			return
+		}
+		delete(a.batches, key)
+		cur.timerGen++
+		cur.timer = nil
+		a.mu.Unlock()
+
+		a.emitFn(context.Background(), cur)
+		return
+	}
+
 	delete(a.batches, key)
 	b.timerGen++
 	b.timer = nil
