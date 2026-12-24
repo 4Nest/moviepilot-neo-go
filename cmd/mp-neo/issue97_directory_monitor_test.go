@@ -569,7 +569,7 @@ func TestIssue97_LegacySucceededTransferHistoryBackfillAndOverwriteRetrigger(t *
 	if err := os.WriteFile(legacySrc, []byte("legacy-v1-bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local)
 	if err := os.Chtimes(legacySrc, t0, t0); err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +582,7 @@ func TestIssue97_LegacySucceededTransferHistoryBackfillAndOverwriteRetrigger(t *
 		DestStorage: "local",
 		Mode:        "copy",
 		Status:      true,
-		Date:        "2026-12-18 10:00:00",
+		Date:        t0.Format("2006-01-02 15:04:05"),
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -61,6 +61,13 @@ type MediaProxyController interface {
 	Stop(ctx context.Context) error
 }
 
+// DirectoryMonitorStateForgetter 允许 API 层在删除或清空整理历史后联动清理目录监控的已处理指纹状态，
+// 保持 internal/api 与 cmd/mp-neo 之间的单向依赖边界。
+type DirectoryMonitorStateForgetter interface {
+	ForgetProcessedPaths(ctx context.Context, paths []string) error
+	ClearProcessedState(ctx context.Context) error
+}
+
 // Dependencies 汇总 L4 Server 所需的全部基础设施与 L2/L3/L4 引擎依赖。
 type Dependencies struct {
 	Config *config.Manager
@@ -128,8 +135,9 @@ type Dependencies struct {
 	SiteAuth      domain.SiteAuthProvider
 	MCPServer     *mcp.Server
 
-	DashboardProvider DashboardProvider
-	ExtraRegistrars   []RouteRegistrar
+	DashboardProvider     DashboardProvider
+	DirectoryMonitorState DirectoryMonitorStateForgetter
+	ExtraRegistrars       []RouteRegistrar
 	OnConfigSaved     func(ctx context.Context, key string)
 	OnRestart         func() error
 }
