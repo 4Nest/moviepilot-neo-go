@@ -22,10 +22,10 @@
 - **唯一真相源与开工必同步**：一律以 `origin/main` 为准；开始改代码、本地全测、热推 Unraid 或提交推送前，必须先 `git fetch origin --prune` 并对齐 `origin/main`（干净工作区用 `git pull --ff-only origin main`，有未提交改动用 `git pull --rebase --autostash origin main`）；推送若遇远端并发合入，自动 `rebase origin/main` 后重推，禁止脏 merge commit。
 - **Orca Bot / 自动化 PR 代理隔离铁律与精简协同分工（防重复劳动）**：
   - **单总控 + 确定性脚本替代门禁 Bot**：
-    - `neo-go-reviewer`：唯一 GitHub 事件总控（极简准入 → 派隔离 worktree 修复提 PR → 核验 PR 的 `pr_gate.sh` 摘要与 diff/安全/脱敏 → 按需分级派发实机验收 → 合并并清分支）；禁止向其他 Bot 发送碎问 `question`，所有派发走单次自包含 `handoff`；
-    - **本地路径门禁由脚本承担（`bash scripts/pr_gate.sh origin/main`）**：Fix Worker 在提 PR 前自己运行一次并将 `GATE PASS` 摘要贴入 PR 正文；不再调度独立 `neo-go-gatekeeper` Bot 重复冷读与重跑测试；全仓测试交给 GitHub Actions CI；
-    - `neo-go-qa-verifier`：按需 PVE `neo-test` 实机验收（绝不重复跑 `go vet`/`go test`/`tsc`/`vitest`/`pr_gate.sh`），按分级执行：`Tier 0`（文档/纯测试/轻样式/单测已充分证明的小修）免派 QA、`Tier 1`（常规功能/Bug）定向实机验证 PR AC、`Tier 2`（整理/下载/订阅/STRM/PG 迁移/安全/跨仓插件）执行全链路 + 有限发散 QA；非阻塞旁支瑕疵记建议不整单打回；
-    - `neo-go-bug-finder`：仅按需点名激活（疑难/模糊 Bug 根因定位）；明确 Bug 直接派修复，不前置重复调研；
+    - `neo-go-reviewer`：唯一 GitHub 事件总控（`--runs-in new --results-to chat` 每事件独立短会话 + `~/.orca/shared/neo-pr-seen.sh` 同 SHA 首轮短路防重审 → 极简准入 → 派隔离 worktree 修复提 PR → 核验 PR 的 `pr_gate.sh` 摘要与 diff/安全/脱敏 → 按需通过 `--chat new` 分级派发实机验收 → 合并前先删 `watch-pr` 并清分支）；禁止向其他 Bot 发送碎问 `question`，所有派发走单次自包含 `handoff`；
+    - **本地路径门禁由脚本单遍承担（`bash scripts/pr_gate.sh origin/main`）**：Fix Worker 开发期仅跑目标单测 `-run TestXxx`，提 PR 前**只运行唯一一次 `bash scripts/pr_gate.sh origin/main`** 并将 `GATE PASS` 摘要贴入 PR 正文；该脚本已完整覆盖 `TestArchitecture`、`go vet`、`go build`、受影响包 `-race` 及前端 `tsc`/定向 `vitest`/`vite build`，**严禁 Worker 在 `pr_gate.sh` 前后再重复拆跑上述任何命令**，亦不再调度已退役的 `neo-go-gatekeeper`；全仓测试交给 GitHub Actions CI；
+    - `neo-go-qa-verifier`：按需 PVE `neo-test` 实机验收（绝不重复跑 `go vet`/`go test`/`tsc`/`vitest`/`pr_gate.sh`；按改动面增量构建部署：纯 Go 免编前端、纯前端免编 Go 免重启容器；无 Schema 变更仅跑 `neo-sim-reset` 轻量复位），按分级执行：`Tier 0`（文档/纯测试/轻样式/单测已充分证明的小修）免派 QA、`Tier 1`（常规功能/Bug）定向实机验证 PR AC、`Tier 2`（整理/下载/订阅/STRM/PG 迁移/安全/跨仓插件）执行全链路 + 有限发散 QA；非阻塞旁支瑕疵记建议不整单打回；
+    - `neo-go-bug-finder`：仅按需点名激活（疑难/模糊 Bug 根因定位或大模块双模型互盲狩猎，依托 `known-bugs-ledger.md` 免考古去重、`verify_manifests.py` 同包批量 `-race` 校验及 Stage 3 高风险限幅门控）；明确 Bug 直接派修复，不前置重复调研；
     - **派发 Worker 自动跟随当前 Bot 模型（不写死、防偷跑默认模型）**：Orca `worker-start` 不继承调用方 Bot 的模型，省略 `--model` 会静默回落到 provider 默认模型（如 `gemini-4-neon-high`）。除非用户显式指定其他模型或复用 `--terminal`，所有 Bot 调用 `orca orchestration worker-start` 必须动态附带 `$("$HOME/.orca/shared/orca-self-model-flags.sh")`，使派发 Worker 与当前 Bot 会话模型和 effort 保持一致；
     - 除 `neo-go-reviewer` 外，其余 Bot **严禁独立订阅 GitHub PR/Issue 事件抢跑**。
   - **禁止在主工作目录直接切分支**：所有自动修 Issue / 提 PR / 复测任务必须在独立 `git worktree` 或独立克隆目录中基于最新 `origin/main` 或目标 `headRefOid` 执行，避免踩脏主目录未提交改动；

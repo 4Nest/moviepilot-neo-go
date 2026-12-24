@@ -67,9 +67,10 @@ ensure_web_dist_placeholder() {
 # 3. Go 增量门禁（五层 DAG + go vet + 仅受影响包 -race）
 if [ -n "$GO_FILES" ]; then
   ensure_web_dist_placeholder
-  echo "==> [pr_gate] Go arch + vet..."
+  echo "==> [pr_gate] Go arch + vet + link check..."
   CGO_ENABLED=0 go test -count=1 ./internal -run TestArchitecture
   CGO_ENABLED=0 go vet ./...
+  CGO_ENABLED=0 go build -o /dev/null ./cmd/mp-neo
 
   # 提取改动到的主模块 Go 包（排除独立子模块 pkg/pluginsdk，兼容 macOS/Linux）
   GO_PKGS="$(
@@ -138,9 +139,11 @@ if [ -n "$WEB_FILES" ]; then
             fi
           done | sort -u
     )"
-    if [ -f src/design-system/designSystem.test.tsx ]; then
-      WEB_TESTS="$(printf '%s\nsrc/design-system/designSystem.test.tsx\n' "$WEB_TESTS" | awk 'NF && !seen[$0]++')"
-    fi
+    for fixed_test in src/design-system/designSystem.test.tsx src/design-system/affectuiCompliance.test.tsx; do
+      if [ -f "$fixed_test" ]; then
+        WEB_TESTS="$(printf '%s\n%s\n' "$WEB_TESTS" "$fixed_test" | awk 'NF && !seen[$0]++')"
+      fi
+    done
     if [ -n "$WEB_TESTS" ]; then
       echo "==> [pr_gate] Vitest targets: $(echo "$WEB_TESTS" | tr '\n' ' ')"
       # shellcheck disable=SC2086
