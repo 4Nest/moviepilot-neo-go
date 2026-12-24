@@ -4349,6 +4349,7 @@ func (s *Server) handleTransferNow(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Scheduler != nil {
 		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobTransfer)
+		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobDirectoryMonitor)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即整理"})
 }
@@ -6346,6 +6347,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		torrentsDeleted int
 		warnings        []string
 		fileErrs        []string
+		deletedSrcPath  string
 	)
 	recordFileWarn := func(msg string, attrs ...any) {
 		if msg == "" {
@@ -6371,6 +6373,7 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 			writeDetailError(w, http.StatusInternalServerError, "查询整理记录文件路径失败: "+rowErr.Error())
 			return
 		} else if rowErr == nil && snap != nil {
+			deletedSrcPath = strings.TrimSpace(snap.Src)
 			src := snap.Src
 			srcFileItem := snap.SrcFileItem
 			dest := snap.Dest
@@ -6758,6 +6761,14 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// 仅删历史记录时（未触发 snap 查询），删除前轻量补查 src 以便删库成功后联动清理目录监控已处理指纹
+	if deletedSrcPath == "" && s.deps.DirectoryMonitorState != nil && s.deps.DB != nil {
+		var rawSrc string
+		if qErr := s.deps.DB.QueryRow(ctx, `SELECT COALESCE(src, '') FROM transferhistory WHERE id = ? LIMIT 1`, id).Scan(&rawSrc); qErr == nil {
+			deletedSrcPath = strings.TrimSpace(rawSrc)
+		}
+	}
+
 	deleted, err := s.deps.DB.DeleteTransferHistoryChecked(ctx, id)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "删除整理历史失败")
@@ -6766,6 +6777,15 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 	if !deleted {
 		writeDetailError(w, http.StatusNotFound, "整理历史记录不存在")
 		return
+	}
+	if deletedSrcPath != "" && s.deps.DirectoryMonitorState != nil {
+		if ferr := s.deps.DirectoryMonitorState.ForgetProcessedPaths(ctx, []string{deletedSrcPath}); ferr != nil && transferLog != nil {
+			transferLog.WarnContext(ctx, "清理目录监控已处理指纹失败",
+				"transfer_id", id,
+				"file", filepath.Base(deletedSrcPath),
+				"error", ferr.Error(),
+			)
+		}
 	}
 	if transferLog != nil {
 		transferLog.InfoContext(ctx, fmt.Sprintf("已删除整理历史记录 #%d", id),
@@ -6797,7 +6817,13 @@ func (s *Server) handleHistoryTransferEmpty(w http.ResponseWriter, r *http.Reque
 		writeDetailError(w, http.StatusInternalServerError, "清空整理历史失败")
 		return
 	}
-	if transferLog := s.transferLogger(); transferLog != nil {
+	transferLog := s.transferLogger()
+	if s.deps.DirectoryMonitorState != nil {
+		if ferr := s.deps.DirectoryMonitorState.ClearProcessedState(r.Context()); ferr != nil && transferLog != nil {
+			transferLog.WarnContext(r.Context(), "清空目录监控已处理指纹失败", "error", ferr.Error())
+		}
+	}
+	if transferLog != nil {
 		transferLog.InfoContext(r.Context(), fmt.Sprintf("已清空全部整理历史记录（共 %d 条）", deleted), "deleted", deleted)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{

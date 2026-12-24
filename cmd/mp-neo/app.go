@@ -986,9 +986,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		MediaServer:       msMgr,
 		WebhookProc:       webhookProc,
 		PluginManager:     pluginMgr,
-		PluginHost:        pluginMgr,
-		SiteAuth:          siteAuthMgr,
-		DashboardProvider: api.NewDashboardProvider(dlMgr, sched),
+		PluginHost:            pluginMgr,
+		SiteAuth:              siteAuthMgr,
+		DashboardProvider:     api.NewDashboardProvider(dlMgr, sched),
+		DirectoryMonitorState: newDirectoryMonitorStateForgetter(database),
 	}
 
 	mcpAuth := mcp.NewAuthenticator(mcp.AuthConfig{
