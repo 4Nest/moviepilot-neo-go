@@ -34,6 +34,12 @@ var ErrTorrentOwnedByForeignInstance = downloader.ErrTorrentOwnedByForeignInstan
 // ErrTorrentEpisodesAlreadyCovered 表示预拉取的 .torrent 真实视频文件集号均已在媒体库中存在，拒绝盲目推入下载器。
 var ErrTorrentEpisodesAlreadyCovered = errors.New("种子内实际视频集号均已在媒体库覆盖，拦截误下")
 
+// ErrTorrentCrossWorkHashConflict 表示目标 info_hash 已归属另一 TMDB 作品，属于永久冲突错误。
+var ErrTorrentCrossWorkHashConflict = errors.New("种子 info_hash 已归属另一作品")
+
+// ErrPermanentDispatch 表示确定不可恢复的永久推送失败（如 401/403/404、坏链或无效种子），RSS 不应每轮无限重推。
+var ErrPermanentDispatch = errors.New("永久推送失败")
+
 // SubscribeDispatchMeta 经由 context 在 SubscribeChain 与 DownloaderDispatcher 间透传本次下单的集号与查重上下文
 // （保持 SubscribeDownloadDispatcher 方法签名 100% 向后兼容）。
 type SubscribeDispatchMeta struct {
@@ -523,6 +529,42 @@ func (d *DownloaderDispatcherAdapter) enrichTorrentWithSiteRow(ctx context.Conte
 	return tor, matchedSite
 }
 
+// ResolveCandidateDownloadURL 实现 candidateDownloadURLResolver，供强制放行缓存未命中时
+// 依据数据库站点凭据与安全 SSRF 防护实时重拉详情页，还原未脱敏下载链接（仅驻留内存，绝不落库）。
+func (d *DownloaderDispatcherAdapter) ResolveCandidateDownloadURL(ctx context.Context, tor domain.TorrentInfo) (string, error) {
+	if d == nil {
+		return "", errors.New("下载分发适配器未初始化")
+	}
+	tor, matchedSite := d.enrichTorrentWithSiteRow(ctx, tor)
+	if matchedSite == nil && strings.TrimSpace(tor.SiteCookie) == "" && strings.TrimSpace(tor.SiteAPIKey) == "" && strings.TrimSpace(tor.SiteDomain) == "" {
+		return "", errors.New("未匹配到可用站点配置，无法安全重拉详情页")
+	}
+	cli := d.httpClient
+	if d.httpClientFactory != nil {
+		if dynamic := d.httpClientFactory(ctx, tor.SiteProxy); dynamic != nil {
+			cli = dynamic
+		}
+	}
+	allowedDom := strings.TrimSpace(tor.SiteDomain)
+	allowedURL := ""
+	if matchedSite != nil {
+		if strings.TrimSpace(matchedSite.Domain) != "" {
+			allowedDom = strings.TrimSpace(matchedSite.Domain)
+		}
+		allowedURL = strings.TrimSpace(matchedSite.URL)
+	}
+	return indexer.FetchDetailDownloadURL(ctx, cli, indexer.DetailDownloadFetchOptions{
+		PageURL:           tor.PageURL,
+		Cookie:            tor.SiteCookie,
+		APIKey:            tor.SiteAPIKey,
+		UA:                tor.SiteUA,
+		SiteName:          tor.SiteName,
+		AllowedSiteDomain: allowedDom,
+		AllowedSiteURL:    allowedURL,
+		ExpectedInfoHash:  tor.InfoHash,
+	})
+}
+
 // InspectTVTorrent 实现 subscribeTorrentInspector，用于在全季包折叠前按需预拉 .torrent 并提取真实目标季集号，
 // 返回的 TorrentBytes/Magnet 可在后续 DispatchDownload 中直接复用（零重复拉种/零重复换票）。
 func (d *DownloaderDispatcherAdapter) InspectTVTorrent(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) (*torrentPackInspectResult, error) {
@@ -679,7 +721,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 						"title", tor.Title,
 					)
 				}
-				return "", fmt.Errorf("info_hash %s 已归属另一作品 (tmdb-%d)，拒绝跨作品复下", candHash, conflictTMDB)
+				return "", fmt.Errorf("%w: info_hash %s 已归属另一作品 (tmdb-%d)，拒绝跨作品复下", ErrTorrentCrossWorkHashConflict, candHash, conflictTMDB)
 			}
 		}
 	}
@@ -1120,11 +1162,18 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		}
 	}
 	// 非部分选集路径（如洗版整包、H&R 整包、或关闭跳过已存在集数开关）若已从 .torrent 解析出真实集号，
-	// 亦将真实覆盖的目标集号回写至 *dispatchMeta.DispatchedEpisodes，防止外层按估算区间锁死 48h 孤儿租约。
-	if dispatchMeta != nil && dispatchMeta.DispatchedEpisodes != nil && len(*dispatchMeta.DispatchedEpisodes) == 0 && len(torrentFileEpisodes) > 0 && !isDerivative {
-		targetEps := resolveDispatchedEpisodesFromTorrent(torrentFileEpisodes, dispatchMeta, startEp)
-		if len(targetEps) > 0 {
-			*dispatchMeta.DispatchedEpisodes = targetEps
+	// 或远端直推未预取种子字节但上下文携带目标集列表时，均将真实覆盖的目标集号回写至 *dispatchMeta.DispatchedEpisodes，
+	// 防止外层按估算区间锁死已入库旧集的 48h 孤儿租约。
+	if dispatchMeta != nil && dispatchMeta.DispatchedEpisodes != nil && len(*dispatchMeta.DispatchedEpisodes) == 0 && !isDerivative {
+		sourceEps := torrentFileEpisodes
+		if len(sourceEps) == 0 && len(dispatchMeta.Episodes) > 0 {
+			sourceEps = dispatchMeta.Episodes
+		}
+		if len(sourceEps) > 0 {
+			targetEps := resolveDispatchedEpisodesFromTorrent(sourceEps, dispatchMeta, startEp)
+			if len(targetEps) > 0 {
+				*dispatchMeta.DispatchedEpisodes = targetEps
+			}
 		}
 	}
 	if d.logger != nil {
