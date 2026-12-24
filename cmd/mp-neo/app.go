@@ -320,7 +320,11 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if tvdbKey == "" {
 		tvdbKey = defaultTVDBV4APIKey
 	}
-	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: tmdbKey})
+	tmdbLocale := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_LOCALE", "zh-CN"))
+	if tmdbLocale == "" {
+		tmdbLocale = "zh-CN"
+	}
+	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: tmdbKey, Language: tmdbLocale})
 	tvdbCli := metadata.NewTVDBClient(metadata.TVDBConfig{APIKey: tvdbKey})
 	doubanCli := metadata.NewDoubanClient(metadata.DoubanConfig{})
 	bangumiCli := metadata.NewBangumiClient(metadata.BangumiConfig{})
@@ -346,7 +350,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	})
 	unregMetaCaches := metaAgg.RegisterCaches(cacheReg)
 
-	msMgr := mediaserver.NewManager(mediaserver.DefaultRefreshDebounce, bus)
+	msMgr := mediaserver.NewManager(resolveMediaServerRefreshDebounce(ctx, cfgMgr, database), bus)
 	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
 	loadMediaServersFromDB(ctx, database, msMgr, sysLog)
 	authSvc.SetMediaServerAuth(msMgr)
@@ -615,7 +619,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		SourceDirGuard: func(gCtx context.Context) func(string) bool {
 			return chain.NewActiveTorrentDirGuard(gCtx, dlMgr)
 		},
-		Prober:             &localProberAdapter{prober: localProber},
+		Prober: &localProberAdapter{prober: localProber},
+		ShouldProbeLocal: func(pCtx context.Context) bool {
+			return resolveTransferMediaInfoProbeEnabled(pCtx, database)
+		},
 		StrmStore:          database,
 		HistoryStore:       transferStore,
 		Refresher:          msMgr,
@@ -1022,18 +1029,23 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				pluginMgr.RefreshProxyConfig()
 			}
 		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
-			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TMDB_LOCALE", "Env:TMDB_LOCALE",
+			"TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 			reloadMetadataLocked(c)
+		case "EMBY_REFRESH_DEBOUNCE_SEC", "Env:EMBY_REFRESH_DEBOUNCE_SEC":
+			if msMgr != nil {
+				msMgr.SetDebounce(resolveMediaServerRefreshDebounce(c, cfgMgr, database))
+			}
 		case "LOG_MAX_FILE_SIZE", "Env:LOG_MAX_FILE_SIZE":
 			applyLogRotateSizeFromConfig(c, cfgMgr, logMgr)
 		case "COOKIECLOUD_INTERVAL", "Env:COOKIECLOUD_INTERVAL":
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobCookieCloud, "COOKIECLOUD_INTERVAL", "", "", time.Minute)
 		case "SUBSCRIBE_RSS_INTERVAL", "Env:SUBSCRIBE_RSS_INTERVAL":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval", time.Minute)
 		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL", "SUBSCRIBE_SEARCH", "Env:SUBSCRIBE_SEARCH":
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "FilterSubscribeStrategy":
-			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval", time.Minute)
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval", time.Minute)
 			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval", time.Hour)
 		case "NeoWarpConfig":
 			syncNeoWarpFromConfig(c, database, neoWarpCtrl, sysLog)
@@ -2172,7 +2184,7 @@ func registerBuiltinSchedulerJobs(
 		},
 	}
 	overrides := make(map[string]scheduler.BuiltinOverride)
-	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval"); cfg {
+	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval"); cfg {
 		if disabled {
 			overrides[scheduler.JobSubscribeRefresh] = scheduler.BuiltinOverride{Disabled: true}
 		} else if mins > 0 {
@@ -3074,16 +3086,23 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 	if database == nil || mgr == nil {
 		return
 	}
-	// 读取 SyncDeleteConfig + StrmPolicyConfig 构造默认 STRM 本地 -> 媒体服路径映射兜底
+	// 读取 SyncDeleteConfig + U115StrmConfig（兼容回退 StrmPolicyConfig）构造默认 STRM 本地 -> 媒体服路径映射兜底
 	var fallbackMappings []mediaserver.PathMapping
 	if rawSD, ok, _ := database.GetConfig(ctx, api.SyncDeleteConfigKey); ok {
 		if sdMap, isMap := rawSD.(map[string]any); isMap {
 			embyPrefix := strings.TrimRight(strings.TrimSpace(firstMapString(sdMap, "emby_path_prefix")), "/")
 			if embyPrefix != "" {
 				localStrm := ""
-				if rawSP, spOK, _ := database.GetConfig(ctx, "StrmPolicyConfig"); spOK {
-					if spMap, isSP := rawSP.(map[string]any); isSP {
-						localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(spMap, "strm_output_dir", "local_strm_root")), "/")
+				if rawU115, uOK, _ := database.GetConfig(ctx, api.U115StrmConfigKey); uOK {
+					if uMap, isU := rawU115.(map[string]any); isU {
+						localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(uMap, "strm_output_dir", "dir_strm_output")), "/")
+					}
+				}
+				if localStrm == "" {
+					if rawSP, spOK, _ := database.GetConfig(ctx, "StrmPolicyConfig"); spOK {
+						if spMap, isSP := rawSP.(map[string]any); isSP {
+							localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(spMap, "strm_output_dir", "local_strm_root")), "/")
+						}
 					}
 				}
 				if localStrm != "" && localStrm != embyPrefix {
@@ -3440,6 +3459,7 @@ func applyMetadataHTTPAndDomainConfig(
 		tmdbCli.SetHTTPClient(cli20)
 		apiDomain := "api.themoviedb.org"
 		imgDomain := "image.tmdb.org"
+		locale := "zh-CN"
 		if cfgMgr != nil {
 			if k := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", "")); k != "" {
 				tmdbCli.SetAPIKey(k)
@@ -3452,7 +3472,11 @@ func applyMetadataHTTPAndDomainConfig(
 			if d := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_IMAGE_DOMAIN", "")); d != "" {
 				imgDomain = d
 			}
+			if loc := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_LOCALE", "zh-CN")); loc != "" {
+				locale = loc
+			}
 		}
+		tmdbCli.SetLanguage(locale)
 		tmdbCli.SetDomains(
 			normalizeTMDBDomainBaseURL(apiDomain, "/3"),
 			normalizeTMDBDomainBaseURL(imgDomain, "/t/p/w500"),
@@ -4596,8 +4620,12 @@ func bindConfigHotReload(
 				if extClient != nil && database != nil {
 					extClient.UpdateConfig(api.LoadExtModelConfig(ctx, database))
 				}
-			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TMDB_LOCALE", "Env:TMDB_LOCALE", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 				reloadMetadata = true
+			case "EMBY_REFRESH_DEBOUNCE_SEC", "Env:EMBY_REFRESH_DEBOUNCE_SEC":
+				if msMgr != nil {
+					msMgr.SetDebounce(resolveMediaServerRefreshDebounce(ctx, cfgMgr, database))
+				}
 			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL", "APP_DOMAIN", "Env:APP_DOMAIN", "CategoryYAML", api.CategoryConfigKey:
 				if database != nil {
 					var activeCatMatcher *metainfo.CategoryMatcher
@@ -5158,9 +5186,83 @@ func resolveBuiltinIntervalSetting(
 	return configured, false, interval
 }
 
+// resolveMediaServerRefreshDebounce 解析并限幅 EMBY_REFRESH_DEBOUNCE_SEC（合法范围 [1, 300] 秒，默认 3 秒）。
+func resolveMediaServerRefreshDebounce(ctx context.Context, cfgMgr *config.Manager, database *db.DB) time.Duration {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parseSec := func(raw any) (int, bool) {
+		switch v := raw.(type) {
+		case int:
+			return v, true
+		case int64:
+			return int(v), true
+		case float64:
+			return int(v), true
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n), true
+			}
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				return 0, false
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				return int(f), true
+			}
+		}
+		return 0, false
+	}
+	clamp := func(sec int) time.Duration {
+		if sec < mediaserver.MinRefreshDebounceSec {
+			sec = mediaserver.MinRefreshDebounceSec
+		}
+		if sec > mediaserver.MaxRefreshDebounceSec {
+			sec = mediaserver.MaxRefreshDebounceSec
+		}
+		return time.Duration(sec) * time.Second
+	}
+	if database != nil {
+		for _, k := range []string{config.EnvConfigKeyPrefix + "EMBY_REFRESH_DEBOUNCE_SEC", "EMBY_REFRESH_DEBOUNCE_SEC"} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if sec, valid := parseSec(raw); valid && sec > 0 {
+					return clamp(sec)
+				}
+			}
+		}
+	}
+	if cfgMgr != nil {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, "EMBY_REFRESH_DEBOUNCE_SEC"); ok && raw != nil {
+			if sec, valid := parseSec(raw); valid && sec > 0 {
+				return clamp(sec)
+			}
+		}
+	}
+	return mediaserver.DefaultRefreshDebounce
+}
+
+// resolveTransferMediaInfoProbeEnabled 读取 TransferMediaInfoProbe 开关（默认 true 保持本地探测兼容，显式 false 时跳过 ProbeLocal）。
+func resolveTransferMediaInfoProbeEnabled(ctx context.Context, database *db.DB) bool {
+	if database == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, ok, err := database.GetConfig(ctx, "TransferMediaInfoProbe")
+	if err != nil || !ok || raw == nil {
+		return true
+	}
+	if b, valid := parseFlexBool(raw); valid {
+		return b
+	}
+	return true
+}
+
 // isSubscribeRSSDisabled 判断定时 RSS 巡检是否已被用户显式关闭。
 func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
-	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
+	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "", "subscribe_rss_interval")
 	return disabled
 }
 

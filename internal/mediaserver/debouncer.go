@@ -93,6 +93,38 @@ func (d *RefreshDebouncer) serverFlushMutex(serverName string) *sync.Mutex {
 	return m
 }
 
+// SetWindow 并发安全地热更新防抖窗口时长（同步按 window*3 重算 maxWait 封顶），后续新入队路径立即生效。
+func (d *RefreshDebouncer) SetWindow(window time.Duration) {
+	if d == nil {
+		return
+	}
+	if window <= 0 {
+		window = DefaultRefreshDebounce
+	}
+	maxWait := window * 3
+	if maxWait < window {
+		maxWait = window
+	}
+	d.mu.Lock()
+	d.window = window
+	d.maxWait = maxWait
+	d.mu.Unlock()
+}
+
+// Window 并发安全地读取当前防抖窗口时长。
+func (d *RefreshDebouncer) Window() time.Duration {
+	if d == nil {
+		return DefaultRefreshDebounce
+	}
+	d.mu.Lock()
+	w := d.window
+	d.mu.Unlock()
+	if w <= 0 {
+		return DefaultRefreshDebounce
+	}
+	return w
+}
+
 // SetMaxWait 设置最大等待封顶时长（防止持续写入导致防抖计时器被无限重置饿死）。
 func (d *RefreshDebouncer) SetMaxWait(maxWait time.Duration) {
 	if d == nil {

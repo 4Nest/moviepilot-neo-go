@@ -62,7 +62,6 @@ import {
   Spinner,
   StatusDot,
   Switch,
-  TimePicker,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -93,10 +92,8 @@ import { hydrateSettingsForm, normalizeSubscribeSearchIntervalValue, unwrapSetti
 import {
   DEFAULT_NOTIFICATION_SCENARIOS,
   MEDIA_CATEGORY_PRESETS,
-  SEARCH_SOURCE_OPTIONS,
   SUBSCRIBE_BACKFILL_OPTIONS,
   SUBSCRIBE_SEARCH_INTERVAL_OPTIONS,
-  TORRENT_PRIORITY_OPTIONS,
   createDefaultDirectory,
   createDefaultDownloader,
   createDefaultFilterProfile,
@@ -253,21 +250,13 @@ interface SettingsManualSnapshot {
   tslm_confidence: number
   tslm_timeout_ms: number
   emby_refresh_debounce: number
-  scrap_source: string
-  mounted_delete_empty_dirs: boolean
   transfer_mediainfo_probe: boolean
   movie_rename_format: string
   tv_rename_format: string
-  customization_placeholder: string
-  search_source: string
-  search_timeout_sec: number
   search_resource_pages: number
   torrent_tag: string
   transfer_exclude_tags: string
-  search_early_stop: boolean
-  search_multiple_name: boolean
   search_filter_rule_groups: string[]
-  torrent_priority: string[]
   subscribe_mode: string
   subscribe_rss_interval: number
   subscribe_search_interval: string
@@ -278,32 +267,18 @@ interface SettingsManualSnapshot {
   subscribe_open_edit_after_add: boolean
   subscribe_filter_rule_groups: string[]
   best_version_filter_rule_groups: string[]
-  notify_start_time: string
-  notify_end_time: string
 }
 
 const SECTION_SNAPSHOT_KEYS = {
   basic: ['app_domain', 'api_token', 'github_token'],
   tslm: ['tslm_mode', 'tslm_endpoint', 'tslm_token', 'tslm_confidence', 'tslm_timeout_ms'],
   mediaservers: ['emby_refresh_debounce'],
-  organize: [
-    'scrap_source',
-    'mounted_delete_empty_dirs',
-    'transfer_mediainfo_probe',
-    'movie_rename_format',
-    'tv_rename_format',
-    'customization_placeholder',
-  ],
+  organize: ['transfer_mediainfo_probe', 'movie_rename_format', 'tv_rename_format'],
   search: [
-    'search_source',
-    'search_timeout_sec',
     'search_resource_pages',
     'torrent_tag',
     'transfer_exclude_tags',
-    'search_early_stop',
-    'search_multiple_name',
     'search_filter_rule_groups',
-    'torrent_priority',
   ],
   subscribe: [
     'subscribe_mode',
@@ -317,13 +292,11 @@ const SECTION_SNAPSHOT_KEYS = {
     'subscribe_filter_rule_groups',
     'best_version_filter_rule_groups',
   ],
-  notifSchedule: ['notify_start_time', 'notify_end_time'],
 } as const satisfies Record<string, ReadonlyArray<keyof SettingsManualSnapshot>>
 
 function buildManualSnapshot(
   cfg: Record<string, any>,
   searchFilterRuleGroups: string[],
-  torrentPriority: string[],
   subscribeFilterRuleGroups: string[],
   bestVersionFilterRuleGroups: string[],
 ): SettingsManualSnapshot {
@@ -336,22 +309,14 @@ function buildManualSnapshot(
     tslm_token: String(cfg.tslm_token ?? ''),
     tslm_confidence: Number(cfg.tslm_confidence ?? 0.85) || 0.85,
     tslm_timeout_ms: Number(cfg.tslm_timeout_ms ?? 1800) || 1800,
-    emby_refresh_debounce: Number(cfg.emby_refresh_debounce ?? 30),
-    scrap_source: String(cfg.scrap_source ?? 'themoviedb'),
-    mounted_delete_empty_dirs: Boolean(cfg.mounted_delete_empty_dirs),
-    transfer_mediainfo_probe: Boolean(cfg.transfer_mediainfo_probe),
+    emby_refresh_debounce: Number(cfg.emby_refresh_debounce ?? 3),
+    transfer_mediainfo_probe: cfg.transfer_mediainfo_probe !== false,
     movie_rename_format: String(cfg.movie_rename_format ?? ''),
     tv_rename_format: String(cfg.tv_rename_format ?? ''),
-    customization_placeholder: String(cfg.customization_placeholder ?? ''),
-    search_source: String(cfg.search_source ?? 'themoviedb'),
-    search_timeout_sec: Number(cfg.search_timeout_sec ?? 25),
     search_resource_pages: Number(cfg.search_resource_pages ?? 1),
     torrent_tag: String(cfg.torrent_tag ?? ''),
     transfer_exclude_tags: String(cfg.transfer_exclude_tags ?? ''),
-    search_early_stop: Boolean(cfg.search_early_stop),
-    search_multiple_name: Boolean(cfg.search_multiple_name),
     search_filter_rule_groups: [...searchFilterRuleGroups],
-    torrent_priority: [...torrentPriority],
     subscribe_mode: String(cfg.subscribe_mode ?? 'rss'),
     subscribe_rss_interval: Number(cfg.subscribe_rss_interval ?? 30),
     subscribe_search_interval: String(cfg.subscribe_search_interval ?? '24'),
@@ -362,8 +327,6 @@ function buildManualSnapshot(
     subscribe_open_edit_after_add: cfg.subscribe_open_edit_after_add !== false,
     subscribe_filter_rule_groups: [...subscribeFilterRuleGroups],
     best_version_filter_rule_groups: [...bestVersionFilterRuleGroups],
-    notify_start_time: String(cfg.notify_start_time ?? '00:00'),
-    notify_end_time: String(cfg.notify_end_time ?? '23:59'),
   }
 }
 
@@ -374,15 +337,41 @@ function isSnapshotFieldEqual(a: unknown, b: unknown): boolean {
   return a === b
 }
 
+function sanitizeDirectoryForSave(source: TransferDirectoryConf, priority: number): TransferDirectoryConf {
+  const cleaned: Record<string, any> = {
+    ...source,
+    priority,
+    library_type_folder: Boolean(source.library_type_folder !== false),
+    library_category_folder: Boolean(source.library_category_folder !== false),
+    renaming: Boolean(source.renaming !== false),
+    scraping: Boolean(source.scraping !== false),
+  }
+  delete cleaned.download_type_folder
+  delete cleaned.download_category_folder
+  delete cleaned.monitor_mode
+  delete cleaned.notify
+  return cleaned as TransferDirectoryConf
+}
+
+function sanitizeMediaServerForSave(source: MediaServerConf): MediaServerConf {
+  const cleanedConfig: Record<string, any> = { ...(source.config || {}) }
+  delete cleanedConfig.partial_refresh
+  const cleanedRoot: Record<string, any> = {
+    ...source,
+    config: cleanedConfig,
+  }
+  delete cleanedRoot.partial_refresh
+  return cleanedRoot as MediaServerConf
+}
+
 const INITIAL_SETTINGS_CFG: Record<string, any> = {
   // 系统基础
   app_domain: '',
   api_token: '',
   github_token: '',
   // 媒体服全局策略
-  emby_refresh_debounce: 30,
+  emby_refresh_debounce: 3,
   emby_delete_confirm: true,
-  plex_local_refresh: true,
   // 站点认证与网络代理
   auth_primary_site: 'audiences',
   auth_backup_site: 'mteam',
@@ -399,26 +388,19 @@ const INITIAL_SETTINGS_CFG: Record<string, any> = {
   tslm_confidence: 0.85,
   tslm_timeout_ms: 1800,
   // 整理与重命名
-  scrap_source: 'themoviedb',
-  mounted_delete_empty_dirs: true,
-  transfer_mediainfo_probe: false,
+  transfer_mediainfo_probe: true,
   transfer_exclude_words: 'sample,trailer,NCOP,NCED',
   rename_preset: 'standard',
   rename_media_tab: 'movie',
   movie_rename_format: DEFAULT_RENAME_FORMATS.movie,
   tv_rename_format: DEFAULT_RENAME_FORMATS.tv,
-  customization_placeholder: '',
   // NeoLex 词表
   custom_identifiers: '',
   custom_release_groups: 'FRDS,ADWeb,HHWEB,ANi,LoliHouse',
   words_sync_sources: '',
   // 搜索 & 下载
-  search_source: 'themoviedb',
-  search_early_stop: true,
-  search_timeout_sec: 25,
   torrent_tag: 'MoviePilot',
   search_resource_pages: 1,
-  search_multiple_name: false,
   transfer_exclude_tags: 'keep,保种,seed',
   // 订阅（默认 RSS 轮询）
   subscribe_mode: 'rss',
@@ -426,16 +408,10 @@ const INITIAL_SETTINGS_CFG: Record<string, any> = {
   subscribe_search_interval: '24',
   subscribe_search_concurrency: 4,
   subscribe_search_timeout: 45,
-  default_sub_rule_group: '默认 4K 洗版',
-  best_version_rule_group: '默认 4K 洗版',
   subscribe_search_schedule: true,
   subscribe_local_check: true,
   subscribe_skip_existing_episodes: true,
   subscribe_open_edit_after_add: true,
-  first_download_backfill: true,
-  // 通知时段
-  notify_start_time: '00:00',
-  notify_end_time: '23:59',
 }
 
 const TAB_LABELS: Record<SettingTabId, string> = Object.fromEntries(SETTING_TABS.map(t => [t.id, t.label])) as Record<
@@ -979,23 +955,18 @@ export default function SettingsPage() {
         'TransferExcludeWords',
         'StructuredFilterProfiles',
         'CustomFilterRules',
-        'TorrentsPriority',
         'IndexerSites',
         'RssSites',
         'NotificationSwitchs',
         'SubscribeCategoryRules',
         'SubscribeDownloadBackfill',
         'SiteNetwork',
-        'MountedLocalDiskDeleteEmptyDirs',
         'TransferMediaInfoProbe',
-        'SearchStrategy',
         'FilterSubscribeStrategy',
-        'SEARCH_SOURCE',
         'SearchFilterRuleGroups',
         'SubscribeFilterRuleGroups',
         'BestVersionFilterRuleGroups',
         'NotificationTemplates',
-        'PlexPartialRefresh',
         'CloudSuiteEnabled',
       ] as const
 
@@ -1078,23 +1049,18 @@ export default function SettingsPage() {
       const transferExcludeWords = resolvedValues.TransferExcludeWords
       const structuredFilterProfiles = resolvedValues.StructuredFilterProfiles
       const customFilterRules = resolvedValues.CustomFilterRules
-      const torrentsPriority = resolvedValues.TorrentsPriority
       const indexerSites = resolvedValues.IndexerSites
       const rssSites = resolvedValues.RssSites
       const notificationSwitchs = resolvedValues.NotificationSwitchs
       const subscribeCategoryRules = resolvedValues.SubscribeCategoryRules
       const subscribeBackfillFields = resolvedValues.SubscribeDownloadBackfill
       const siteNetwork = resolvedValues.SiteNetwork
-      const mountedLocalDiskDeleteEmptyDirs = resolvedValues.MountedLocalDiskDeleteEmptyDirs
       const transferMediaInfoProbe = resolvedValues.TransferMediaInfoProbe
-      const searchStrategy = resolvedValues.SearchStrategy
       const filterSubscribeStrategy = resolvedValues.FilterSubscribeStrategy
-      const searchSourceSetting = resolvedValues.SEARCH_SOURCE
       const searchFilterRuleGroups = resolvedValues.SearchFilterRuleGroups
       const subscribeFilterRuleGroups = resolvedValues.SubscribeFilterRuleGroups
       const bestVersionFilterRuleGroups = resolvedValues.BestVersionFilterRuleGroups
       const notificationTemplates = resolvedValues.NotificationTemplates
-      const plexPartialRefresh = resolvedValues.PlexPartialRefresh
       const cloudSuiteEnabledRaw = resolvedValues.CloudSuiteEnabled
       return {
         values: {
@@ -1113,23 +1079,18 @@ export default function SettingsPage() {
           transferExcludeWords,
           structuredFilterProfiles,
           customFilterRules,
-          torrentsPriority,
           indexerSites,
           rssSites,
           notificationSwitchs,
           subscribeCategoryRules,
           subscribeBackfillFields,
           siteNetwork,
-          mountedLocalDiskDeleteEmptyDirs,
           transferMediaInfoProbe,
-          searchStrategy,
           filterSubscribeStrategy,
-          searchSourceSetting,
           searchFilterRuleGroups,
           subscribeFilterRuleGroups,
           bestVersionFilterRuleGroups,
           notificationTemplates,
-          plexPartialRefresh,
           cloudSuiteEnabledRaw,
           mediaProxyConfig,
           subscribeOpenEditAfterAdd,
@@ -1288,7 +1249,6 @@ export default function SettingsPage() {
   const [notifications, setNotifications] = useState<NotificationConf[]>([])
   const [filterProfiles, setFilterProfiles] = useState<StructuredFilterProfile[]>([])
   const [customRules, setCustomRules] = useState<CustomFilterRule[]>([])
-  const [torrentPriority, setTorrentPriority] = useState<string[]>(['torrent', 'site', 'seeder'])
   const [selectedSearchSites, setSelectedSearchSites] = useState<number[]>([])
   const [selectedRssSites, setSelectedRssSites] = useState<number[]>([])
   const [notifSwitches, setNotifSwitches] = useState<NotificationSwitchItem[]>(DEFAULT_NOTIFICATION_SCENARIOS)
@@ -1331,7 +1291,7 @@ export default function SettingsPage() {
   // 常规表单状态（由 hydrateSettingsForm 水合）
   const [cfg, setCfg] = useState<Record<string, any>>(() => ({ ...INITIAL_SETTINGS_CFG }))
   const [baseline, setBaseline] = useState<SettingsManualSnapshot>(() =>
-    buildManualSnapshot(INITIAL_SETTINGS_CFG, [], ['torrent', 'site', 'seeder'], [], []),
+    buildManualSnapshot(INITIAL_SETTINGS_CFG, [], [], []),
   )
   const baselineRef = useRef(baseline)
   baselineRef.current = baseline
@@ -1409,10 +1369,6 @@ export default function SettingsPage() {
     if (env.APP_DOMAIN !== undefined && env.APP_DOMAIN !== null) extraPatch.app_domain = String(env.APP_DOMAIN)
     if (env.API_TOKEN !== undefined && env.API_TOKEN !== null) extraPatch.api_token = String(env.API_TOKEN)
     if (env.GITHUB_TOKEN !== undefined && env.GITHUB_TOKEN !== null) extraPatch.github_token = String(env.GITHUB_TOKEN)
-    if (!failedKeySet.has('SEARCH_SOURCE') && env.SEARCH_SOURCE !== undefined && env.SEARCH_SOURCE !== null) {
-      extraPatch.search_source = String(env.SEARCH_SOURCE)
-    }
-    if (env.SCRAP_SOURCE !== undefined && env.SCRAP_SOURCE !== null) extraPatch.scrap_source = String(env.SCRAP_SOURCE)
     if (env.SUBSCRIBE_MODE !== undefined && env.SUBSCRIBE_MODE !== null) {
       extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE).trim().toLowerCase() || 'rss'
     }
@@ -1423,19 +1379,6 @@ export default function SettingsPage() {
     if (!failedKeySet.has('FilterSubscribeStrategy') && envSearchInterval !== null) {
       extraPatch.subscribe_search_interval = envSearchInterval
       extraPatch.subscribe_search_schedule = envSearchInterval !== '0'
-    }
-    if (typeof env.MESSAGER_TIME_RANGE === 'string' && env.MESSAGER_TIME_RANGE.includes('-')) {
-      const [s, e] = env.MESSAGER_TIME_RANGE.split('-')
-      if (s?.trim()) extraPatch.notify_start_time = s.trim()
-      if (e?.trim()) extraPatch.notify_end_time = e.trim()
-    }
-
-    if (
-      !failedKeySet.has('PlexPartialRefresh') &&
-      typeof bundleValues?.plexPartialRefresh === 'boolean' &&
-      env.PLEX_LOCAL_REFRESH === undefined
-    ) {
-      extraPatch.plex_local_refresh = bundleValues.plexPartialRefresh
     }
     if (typeof bundleValues?.subscribeOpenEditAfterAdd === 'boolean') {
       extraPatch.subscribe_open_edit_after_add = bundleValues.subscribeOpenEditAfterAdd
@@ -1452,14 +1395,13 @@ export default function SettingsPage() {
       const nextBase = buildManualSnapshot(
         { ...baselineRef.current, ...snapPatch },
         baselineRef.current.search_filter_rule_groups,
-        baselineRef.current.torrent_priority,
         baselineRef.current.subscribe_filter_rule_groups,
         baselineRef.current.best_version_filter_rule_groups,
       )
 
       setCfg(prev => {
         const next = { ...prev }
-        const prevSnap = buildManualSnapshot(prev, [], [], [], [])
+        const prevSnap = buildManualSnapshot(prev, [], [], [])
         for (const [k, v] of Object.entries(mergedPatch)) {
           if (k in prevSnap) {
             const sk = k as keyof SettingsManualSnapshot
@@ -1477,7 +1419,7 @@ export default function SettingsPage() {
         ...Object.fromEntries(Object.keys(snapPatch).map(k => [k, nextBase[k as keyof SettingsManualSnapshot]])),
       }))
     }
-  }, [hydrated.patch, envQ.data, bundleValues?.plexPartialRefresh, bundleValues?.subscribeOpenEditAfterAdd, failedKeySet])
+  }, [hydrated.patch, envQ.data, bundleValues?.subscribeOpenEditAfterAdd, failedKeySet])
 
   useEffect(() => {
     const b = bundleValues
@@ -1493,13 +1435,6 @@ export default function SettingsPage() {
     if (!failedKeySet.has('StructuredFilterProfiles')) setFilterProfiles(asArray<StructuredFilterProfile>(b.structuredFilterProfiles))
     if (!failedKeySet.has('CustomFilterRules')) setCustomRules(asArray<CustomFilterRule>(b.customFilterRules))
     const arrayBasePatch: Partial<SettingsManualSnapshot> = {}
-    if (!failedKeySet.has('TorrentsPriority') && Array.isArray(b.torrentsPriority) && b.torrentsPriority.length > 0) {
-      const nextPrio = b.torrentsPriority.map(String)
-      arrayBasePatch.torrent_priority = nextPrio
-      setTorrentPriority(prev =>
-        isSnapshotFieldEqual(prev, baselineRef.current.torrent_priority) ? nextPrio : prev,
-      )
-    }
     if (!failedKeySet.has('IndexerSites') && Array.isArray(b.indexerSites)) {
       setSelectedSearchSites(b.indexerSites.map(Number).filter(Number.isFinite))
     }
@@ -1626,11 +1561,10 @@ export default function SettingsPage() {
       buildManualSnapshot(
         cfg,
         searchFilterRuleGroups,
-        torrentPriority,
         subscribeFilterRuleGroups,
         bestVersionFilterRuleGroups,
       ),
-    [cfg, searchFilterRuleGroups, torrentPriority, subscribeFilterRuleGroups, bestVersionFilterRuleGroups],
+    [cfg, searchFilterRuleGroups, subscribeFilterRuleGroups, bestVersionFilterRuleGroups],
   )
 
   const { dirtyFlags, sectionDirtyCounts, snapshotDirtyCount } = useMemo(() => {
@@ -1641,7 +1575,6 @@ export default function SettingsPage() {
       organize: false,
       search: false,
       subscribe: false,
-      notifSchedule: false,
     }
     const counts: Record<keyof typeof SECTION_SNAPSHOT_KEYS, number> = {
       basic: 0,
@@ -1650,7 +1583,6 @@ export default function SettingsPage() {
       organize: 0,
       search: 0,
       subscribe: 0,
-      notifSchedule: 0,
     }
     let total = 0
     ;(Object.keys(SECTION_SNAPSHOT_KEYS) as Array<keyof typeof SECTION_SNAPSHOT_KEYS>).forEach(sec => {
@@ -1672,7 +1604,7 @@ export default function SettingsPage() {
       rule: 0,
       search: sectionDirtyCounts.search,
       subscribe: sectionDirtyCounts.subscribe,
-      notification: sectionDirtyCounts.notifSchedule,
+      notification: 0,
       service: 0,
     }),
     [sectionDirtyCounts, dirtyDirectoryCount],
@@ -1805,7 +1737,9 @@ export default function SettingsPage() {
 
   const saveMediaServerDebounceSection = async (silentToast = false) => {
     const snap = currentSnapshot
-    const normalizedDebounce = Number(cfg.emby_refresh_debounce) || 30
+    const rawDebounce = Number(cfg.emby_refresh_debounce)
+    const normalizedDebounce =
+      Number.isFinite(rawDebounce) && rawDebounce > 0 ? Math.min(300, Math.max(1, Math.round(rawDebounce))) : 3
     const ok = await persistEnvPatch(
       { EMBY_REFRESH_DEBOUNCE_SEC: normalizedDebounce },
       silentToast ? '' : '媒体服务器刷新防抖窗口已保存',
@@ -1822,19 +1756,16 @@ export default function SettingsPage() {
   }
 
   const saveOrganizeSection = async (silentToast = false) => {
-    if (!guardSettingWrite(['MountedLocalDiskDeleteEmptyDirs', 'TransferMediaInfoProbe'], true)) return false
+    if (!guardSettingWrite(['TransferMediaInfoProbe'], true)) return false
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-dir-organize')
     try {
       const results = await Promise.all([
         api.post('system/env', {
-          SCRAP_SOURCE: cfg.scrap_source,
           MOVIE_RENAME_FORMAT: cfg.movie_rename_format,
           TV_RENAME_FORMAT: cfg.tv_rename_format,
-          CUSTOMIZATION_PLACEHOLDER: cfg.customization_placeholder,
         }),
-        api.post('system/setting/MountedLocalDiskDeleteEmptyDirs', Boolean(cfg.mounted_delete_empty_dirs)),
-        api.post('system/setting/TransferMediaInfoProbe', Boolean(cfg.transfer_mediainfo_probe)),
+        api.post('system/setting/TransferMediaInfoProbe', cfg.transfer_mediainfo_probe !== false),
       ])
       for (const res of results) {
         assertApiSuccess(res, '保存刮削与重命名模板失败')
@@ -1853,18 +1784,12 @@ export default function SettingsPage() {
   }
 
   const saveSearchSection = async (silentToast = false) => {
-    if (
-      !guardSettingWrite(
-        ['SEARCH_SOURCE', 'SearchFilterRuleGroups', 'TransferExcludeTags', 'TorrentsPriority', 'SearchStrategy'],
-        true,
-      )
-    ) {
+    if (!guardSettingWrite(['SearchFilterRuleGroups', 'TransferExcludeTags'], true)) {
       return false
     }
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-search-basic')
     try {
-      const sourceCsv = selectedSearchSources.join(',')
       const normalizedTorrentTag = String(cfg.torrent_tag || '').trim()
       const normalizedPages = Math.max(1, Number(cfg.search_resource_pages) || 1)
       const normalizedExcludeTagsArr = String(cfg.transfer_exclude_tags || '')
@@ -1872,41 +1797,28 @@ export default function SettingsPage() {
         .map(s => s.trim())
         .filter(Boolean)
       const normalizedExcludeTags = normalizedExcludeTagsArr.join(',')
-      const normalizedTimeoutSec = Number(cfg.search_timeout_sec) || 25
       const results = await Promise.all([
         api.post('system/env', {
-          SEARCH_SOURCE: sourceCsv,
           TORRENT_TAG: normalizedTorrentTag,
           SEARCH_RESOURCE_PAGES: normalizedPages,
-          SEARCH_MULTIPLE_NAME: Boolean(cfg.search_multiple_name),
         }),
-        api.post('system/setting/SEARCH_SOURCE', sourceCsv),
         api.post('system/setting/SearchFilterRuleGroups', searchFilterRuleGroups),
         api.post('system/setting/TransferExcludeTags', normalizedExcludeTagsArr),
-        api.post('system/setting/TorrentsPriority', torrentPriority),
-        api.post('system/setting/SearchStrategy', {
-          search_early_stop: Boolean(cfg.search_early_stop),
-          search_timeout_sec: normalizedTimeoutSec,
-        }),
       ])
       for (const res of results) {
         assertApiSuccess(res, '保存搜索与下载策略失败')
       }
       setCfg(prev => ({
         ...prev,
-        search_source: sourceCsv,
         torrent_tag: normalizedTorrentTag,
         search_resource_pages: normalizedPages,
         transfer_exclude_tags: normalizedExcludeTags,
-        search_timeout_sec: normalizedTimeoutSec,
       }))
       commitBaselineSection('search', {
         ...snap,
-        search_source: sourceCsv,
         torrent_tag: normalizedTorrentTag,
         search_resource_pages: normalizedPages,
         transfer_exclude_tags: normalizedExcludeTags,
-        search_timeout_sec: normalizedTimeoutSec,
       })
       if (!silentToast) toast.success('搜索与下载策略已保存')
       void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
@@ -1932,8 +1844,6 @@ export default function SettingsPage() {
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-subscribe-basic')
     try {
-      const primarySubGroup = subscribeFilterRuleGroups[0] || cfg.default_sub_rule_group || ''
-      const primaryBestGroup = bestVersionFilterRuleGroups[0] || cfg.best_version_rule_group || ''
       const normalizedRssInterval = Number(cfg.subscribe_rss_interval) || 30
       const normalizedIntervalStr = normalizeSubscribeSearchIntervalValue(cfg.subscribe_search_interval) ?? '24'
       const normalizedInterval = Number(normalizedIntervalStr)
@@ -1947,12 +1857,9 @@ export default function SettingsPage() {
         subscribe_search_interval: normalizedInterval,
         subscribe_search_concurrency: normalizedConcurrency,
         subscribe_search_timeout: normalizedTimeout,
-        default_sub_rule_group: primarySubGroup,
-        best_version_rule_group: primaryBestGroup,
         subscribe_search_schedule: searchEnabled,
         subscribe_local_check: Boolean(cfg.subscribe_local_check),
         subscribe_skip_existing_episodes: cfg.subscribe_skip_existing_episodes !== false,
-        first_download_backfill: Boolean(cfg.first_download_backfill),
       })
       assertApiSuccess(strategyRes, '保存订阅与洗版策略失败')
       const batchResults = await Promise.all([
@@ -1975,8 +1882,6 @@ export default function SettingsPage() {
         subscribe_search_schedule: searchEnabled,
         subscribe_search_concurrency: normalizedConcurrency,
         subscribe_search_timeout: normalizedTimeout,
-        default_sub_rule_group: primarySubGroup,
-        best_version_rule_group: primaryBestGroup,
       }))
       commitBaselineSection('subscribe', {
         ...snap,
@@ -1997,17 +1902,6 @@ export default function SettingsPage() {
     }
   }
 
-  const saveNotifScheduleSection = async (silentToast = false) => {
-    const snap = currentSnapshot
-    const ok = await persistEnvPatch(
-      { MESSAGER_TIME_RANGE: `${cfg.notify_start_time}-${cfg.notify_end_time}` },
-      silentToast ? '' : '通知发送时段已保存',
-      silentToast ? undefined : 'sec-notif-schedule',
-    )
-    if (ok) commitBaselineSection('notifSchedule', snap)
-    return ok
-  }
-
   const resetDirtyToBaseline = () => {
     const b = baselineRef.current
     setCfg(prev => ({
@@ -2021,19 +1915,12 @@ export default function SettingsPage() {
       tslm_confidence: b.tslm_confidence,
       tslm_timeout_ms: b.tslm_timeout_ms,
       emby_refresh_debounce: b.emby_refresh_debounce,
-      scrap_source: b.scrap_source,
-      mounted_delete_empty_dirs: b.mounted_delete_empty_dirs,
       transfer_mediainfo_probe: b.transfer_mediainfo_probe,
       movie_rename_format: b.movie_rename_format,
       tv_rename_format: b.tv_rename_format,
-      customization_placeholder: b.customization_placeholder,
-      search_source: b.search_source,
-      search_timeout_sec: b.search_timeout_sec,
       search_resource_pages: b.search_resource_pages,
       torrent_tag: b.torrent_tag,
       transfer_exclude_tags: b.transfer_exclude_tags,
-      search_early_stop: b.search_early_stop,
-      search_multiple_name: b.search_multiple_name,
       subscribe_mode: b.subscribe_mode,
       subscribe_rss_interval: b.subscribe_rss_interval,
       subscribe_search_interval: b.subscribe_search_interval,
@@ -2042,11 +1929,8 @@ export default function SettingsPage() {
       subscribe_local_check: b.subscribe_local_check,
       subscribe_skip_existing_episodes: b.subscribe_skip_existing_episodes,
       subscribe_open_edit_after_add: b.subscribe_open_edit_after_add,
-      notify_start_time: b.notify_start_time,
-      notify_end_time: b.notify_end_time,
     }))
     setSearchFilterRuleGroups([...b.search_filter_rule_groups])
-    setTorrentPriority([...b.torrent_priority])
     setSubscribeFilterRuleGroups([...b.subscribe_filter_rule_groups])
     setBestVersionFilterRuleGroups([...b.best_version_filter_rule_groups])
   }
@@ -2068,21 +1952,12 @@ export default function SettingsPage() {
     if (dirtyFlags.organize) tasks.push(saveOrganizeSection(true))
     if (dirtyFlags.search) tasks.push(saveSearchSection(true))
     if (dirtyFlags.subscribe) tasks.push(saveSubscribeSection(true))
-    if (dirtyFlags.notifSchedule) tasks.push(saveNotifScheduleSection(true))
     if (dirtyDirectoryCount > 0) {
       const mergedDirs = directories.map((d, i) => {
         const key = directoryStableKeys[i]
         const dirtyDraft = key ? dirtyDirDrafts[key] : undefined
         const source = dirtyDraft || d
-        return {
-          ...source,
-          priority: i,
-          library_type_folder: Boolean(source.library_type_folder !== false),
-          library_category_folder: Boolean(source.library_category_folder !== false),
-          renaming: Boolean(source.renaming !== false),
-          scraping: Boolean(source.scraping !== false),
-          notify: Boolean(source.notify !== false),
-        }
+        return sanitizeDirectoryForSave(source, i)
       })
       tasks.push(
         persistSettingKey('Directories', mergedDirs, '').then(ok => {
@@ -2195,31 +2070,6 @@ export default function SettingsPage() {
     }
   }
 
-  // 多选媒体搜索源解析（兼容旧版逗号串）
-  const selectedSearchSources = useMemo(() => {
-    const list = String(cfg.search_source || 'themoviedb')
-      .split(/[,，]/)
-      .map(s => s.trim().toLowerCase())
-      .filter(Boolean)
-    return list.length > 0 ? Array.from(new Set(list)) : ['themoviedb']
-  }, [cfg.search_source])
-
-  const toggleSearchSource = (sourceValue: string) => {
-    const exists = selectedSearchSources.includes(sourceValue)
-    if (exists) {
-      if (selectedSearchSources.length <= 1) {
-        toast.info('至少需要保留一个媒体检索数据源')
-        return
-      }
-      setField(
-        'search_source',
-        selectedSearchSources.filter(v => v !== sourceValue).join(','),
-      )
-    } else {
-      setField('search_source', [...selectedSearchSources, sourceValue].join(','))
-    }
-  }
-
   // 下载器 CRUD + 测活
   const handleSaveDownloader = async (next: DownloaderConf) => {
     let nextList = [...downloaders]
@@ -2277,30 +2127,26 @@ export default function SettingsPage() {
     }
   }
 
-  // 媒体服务器 CRUD + 刷新（同步写入 Emby 同步删除联动或 Plex 精准局部刷新）
+  // 媒体服务器 CRUD + 刷新（同步写入 Emby 同步删除联动）
   const handleSaveMediaServer = async (next: MediaServerConf, extra?: MediaServerSaveExtra) => {
-    if (
-      !guardSettingWrite(
-        extra?.plexLocalRefresh !== undefined ? ['MediaServers', 'PlexPartialRefresh'] : ['MediaServers'],
-        extra?.plexLocalRefresh !== undefined,
-      )
-    ) {
+    if (!guardSettingWrite(['MediaServers'])) {
       return
     }
-    const nextList = [...mediaServers]
+    const sanitizedNext = sanitizeMediaServerForSave(next)
+    const nextList = mediaServers.map(sanitizeMediaServerForSave)
     const savedIndex = msModal.index >= 0 ? msModal.index : nextList.length
     if (msModal.index >= 0) {
       const prevId = mediaServers[msModal.index]?.id
-      nextList[msModal.index] = prevId && !next.id ? { ...next, id: prevId } : next
+      nextList[msModal.index] = prevId && !sanitizedNext.id ? { ...sanitizedNext, id: prevId } : sanitizedNext
     } else {
-      nextList.push(next)
+      nextList.push(sanitizedNext)
     }
     setSavingSection('ms-modal')
     let mediaServersSaved = false
     try {
       const res: any = await api.post('system/setting/MediaServers', nextList)
       if (res && typeof res === 'object' && res.success === false) {
-        toast.error(res.message || `保存媒体服务器 ${next.name} 失败`)
+        toast.error(res.message || `保存媒体服务器 ${sanitizedNext.name} 失败`)
         return
       }
       // 主列表已持久化，立即同步本地状态与新增项索引，避免后续联动保存失败导致下次提交用旧快照覆写丢失实例
@@ -2315,31 +2161,16 @@ export default function SettingsPage() {
           mode: extra.syncDelete.mode,
         })
         if (sdRes && typeof sdRes === 'object' && sdRes.success === false) {
-          toast.error(`媒体服务器 ${next.name} 已保存，但${sdRes.message || '保存 Emby 同步删除策略失败'}`)
+          toast.error(`媒体服务器 ${sanitizedNext.name} 已保存，但${sdRes.message || '保存 Emby 同步删除策略失败'}`)
           return
         }
         void queryClient.invalidateQueries({ queryKey: ['cloud', 'sync-delete'] })
       }
-      if (extra?.plexLocalRefresh !== undefined) {
-        const plexResults = await Promise.all([
-          api.post('system/env', {
-            PLEX_LOCAL_REFRESH: extra.plexLocalRefresh,
-            plex_local_refresh: extra.plexLocalRefresh,
-          }),
-          api.post('system/setting/PlexPartialRefresh', extra.plexLocalRefresh),
-        ])
-        for (const r of plexResults) {
-          assertApiSuccess(r, '保存 Plex 局部刷新配置失败')
-        }
-        setField('plex_local_refresh', extra.plexLocalRefresh)
-        void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
-        void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-      }
       setMsModal({ open: false, index: -1, item: null })
-      toast.success(`已保存媒体服务器 ${next.name}`)
+      toast.success(`已保存媒体服务器 ${sanitizedNext.name}`)
     } catch (err) {
-      const msg = err instanceof Error ? err.message : `保存媒体服务器 ${next.name} 失败`
-      toast.error(mediaServersSaved ? `媒体服务器 ${next.name} 已保存，但${msg}` : msg)
+      const msg = err instanceof Error ? err.message : `保存媒体服务器 ${sanitizedNext.name} 失败`
+      toast.error(mediaServersSaved ? `媒体服务器 ${sanitizedNext.name} 已保存，但${msg}` : msg)
     } finally {
       setSavingSection(null)
     }
@@ -2434,16 +2265,7 @@ export default function SettingsPage() {
       toast.error('仅本地存储与 115 云盘支持目录监控，请改选「仅手动整理」或「不整理」')
       return false
     }
-    const nextList = [...directories]
-    nextList[idx] = {
-      ...nextDir,
-      priority: idx,
-      library_type_folder: Boolean(nextDir.library_type_folder !== false),
-      library_category_folder: Boolean(nextDir.library_category_folder !== false),
-      renaming: Boolean(nextDir.renaming !== false),
-      scraping: Boolean(nextDir.scraping !== false),
-      notify: Boolean(nextDir.notify !== false),
-    }
+    const nextList = directories.map((d, i) => sanitizeDirectoryForSave(i === idx ? nextDir : d, i))
     const ok = await persistSettingKey('Directories', nextList, `已保存目录 ${nextDir.name}`, `dir-${idx}`)
     if (ok) {
       setDirectories(nextList)
@@ -3456,20 +3278,21 @@ export default function SettingsPage() {
                       <FieldHelpTip
                         label="局部刷新防抖窗口"
                         summary="短时间内连续入库多集时合并等待，窗口结束后再统一刷新媒体库。"
-                        recommended="30 秒"
+                        recommended="3 秒（范围 1–300 秒，批量入库可适当调大）"
                       />
                     </div>
                     <NumberInput
                       id="setting-emby-debounce"
                       aria-label="局部刷新防抖窗口"
-                      min={0}
+                      min={1}
+                      max={300}
                       unit="秒"
                       value={cfg.emby_refresh_debounce}
                       onValueChange={v => setField('emby_refresh_debounce', v)}
                     />
                   </div>
                   <p className="text-xs text-[var(--fg-muted)] sm:pb-1.5">
-                    同步删除与局部刷新请在各服务器卡片内配置
+                    Emby 同步删除请在对应服务器卡片内配置
                   </p>
                 </div>
               </div>
@@ -3636,7 +3459,7 @@ export default function SettingsPage() {
                         setDirectories,
                         'Directories',
                         '整理目录',
-                        next => next.map((d, i) => ({ ...d, priority: i })),
+                        next => next.map((d, i) => sanitizeDirectoryForSave(d, i)),
                       )}
                       onDirtyChange={(dirty, draft) => handleDirectoryDirtyChange(dirKey, dirty, draft)}
                       onSave={next => handleSaveDirectoryAt(idx, next, dirKey)}
@@ -3667,33 +3490,14 @@ export default function SettingsPage() {
             }
           >
             <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
-                <div>
-                  <Label htmlFor={`${idPrefix}-scrap-source`}>刮削数据源</Label>
-                  <Select
-                    id={`${idPrefix}-scrap-source`}
-                    value={cfg.scrap_source}
-                    onValueChange={v => setField('scrap_source', v)}
-                    options={[
-                      { value: 'themoviedb', label: 'TheMovieDb' },
-                      { value: 'douban', label: '豆瓣' },
-                      { value: 'bangumi', label: 'Bangumi' },
-                      { value: 'anilist', label: 'AniList' },
-                    ]}
-                  />
-                </div>
-                <SettingSwitchTile
-                  label="挂载盘自动清理空目录"
-                  checked={Boolean(cfg.mounted_delete_empty_dirs)}
-                  onCheckedChange={v => setField('mounted_delete_empty_dirs', v)}
-                />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
                 <SettingSwitchTile
                   label="缺参按需 MediaInfo 探测"
                   help={{
-                    summary: '当文件名缺少分辨率或编码信息时，按需读取视频文件头补全属性。',
-                    recommended: '本地硬盘可开启；网盘挂载建议关闭以防触发风控',
+                    summary: '整理入库时读取本地视频文件头补全分辨率与编码元数据；关闭后将跳过本地探测。',
+                    recommended: '本地硬盘建议开启；网盘挂载建议关闭以防触发风控',
                   }}
-                  checked={Boolean(cfg.transfer_mediainfo_probe)}
+                  checked={cfg.transfer_mediainfo_probe !== false}
                   onCheckedChange={v => setField('transfer_mediainfo_probe', v)}
                 />
               </div>
@@ -3835,54 +3639,7 @@ export default function SettingsPage() {
             className="xl:col-span-7"
           >
             <div className="space-y-4">
-              {/* 多选媒体数据源芯片（含 AniList） */}
-              <div className="space-y-2">
-                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">媒体检索数据源</div>
-                <div className="flex flex-wrap gap-2">
-                  {SEARCH_SOURCE_OPTIONS.map(opt => {
-                    const idx = selectedSearchSources.indexOf(opt.value)
-                    const active = idx >= 0
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => toggleSearchSource(opt.value)}
-                        title={opt.desc}
-                        className={cn(
-                          'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
-                          active && 'is-selected text-[var(--accent-text)]',
-                        )}
-                      >
-                        <span
-                          aria-hidden={!active || undefined}
-                          className={cn(
-                            'h-4 w-4 rounded-md mp-text-ui tabular-nums inline-flex items-center justify-center shrink-0 transition-colors',
-                            active
-                              ? 'bg-[var(--accent-primary)] text-white'
-                              : 'border border-[var(--border-strong)] text-transparent',
-                          )}
-                        >
-                          {active ? idx + 1 : '0'}
-                        </span>
-                        <span>{opt.label}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <Label htmlFor="setting-search-timeout">单站搜索超时</Label>
-                  <NumberInput
-                    id="setting-search-timeout"
-                    aria-label="单站搜索超时"
-                    min={5}
-                    unit="秒"
-                    value={cfg.search_timeout_sec}
-                    onValueChange={v => setField('search_timeout_sec', v)}
-                  />
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <Label htmlFor="setting-search-pages">单站检索页数</Label>
                   <NumberInput
@@ -3915,23 +3672,6 @@ export default function SettingsPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <SettingSwitchTile
-                  label="命中高档即早停"
-                  help={{
-                    summary: '搜到符合所选规则组最高画质档位的种子后立即结束后续搜索，缩短等待时间。',
-                    recommended: '开启（追求最高可洗版画质时可关闭）',
-                  }}
-                  checked={Boolean(cfg.search_early_stop)}
-                  onCheckedChange={v => setField('search_early_stop', v)}
-                />
-                <SettingSwitchTile
-                  label="多片名扩展搜索"
-                  checked={Boolean(cfg.search_multiple_name)}
-                  onCheckedChange={v => setField('search_multiple_name', v)}
-                />
-              </div>
-
               {/* 搜索过滤规则组多选有序绑定 */}
               <OrderedRuleGroupPicker
                 label="默认搜索规则组"
@@ -3946,45 +3686,6 @@ export default function SettingsPage() {
                 value={searchFilterRuleGroups}
                 onChange={setSearchFilterRuleGroups}
               />
-
-              <div className="space-y-2">
-                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">种子下载优选排序</div>
-                <div className="flex flex-wrap gap-2">
-                  {TORRENT_PRIORITY_OPTIONS.map(opt => {
-                    const idx = torrentPriority.indexOf(opt.value)
-                    const active = idx >= 0
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          const next = active
-                            ? torrentPriority.filter(v => v !== opt.value)
-                            : [...torrentPriority, opt.value]
-                          setTorrentPriority(next)
-                        }}
-                        className={cn(
-                          'mp-tile px-3 py-2 text-xs font-medium flex items-center gap-2 cursor-pointer',
-                          active && 'is-selected text-[var(--accent-text)]',
-                        )}
-                      >
-                        <span
-                          aria-hidden={!active || undefined}
-                          className={cn(
-                            'h-4 w-4 rounded-md mp-text-ui tabular-nums inline-flex items-center justify-center shrink-0 transition-colors',
-                            active
-                              ? 'bg-[var(--accent-primary)] text-white'
-                              : 'border border-[var(--border-strong)] text-transparent',
-                          )}
-                        >
-                          {active ? idx + 1 : '0'}
-                        </span>
-                        <span>{opt.label}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
             </div>
           </SettingSectionCard>
 
@@ -4184,10 +3885,7 @@ export default function SettingsPage() {
                   options={ruleGroupNames}
                   optionMetas={ruleGroupOptionMetas}
                   value={subscribeFilterRuleGroups}
-                  onChange={next => {
-                    setSubscribeFilterRuleGroups(next)
-                    if (next[0]) setField('default_sub_rule_group', next[0])
-                  }}
+                  onChange={setSubscribeFilterRuleGroups}
                 />
                 <OrderedRuleGroupPicker
                   label="默认洗版规则组"
@@ -4198,10 +3896,7 @@ export default function SettingsPage() {
                   options={ruleGroupNames}
                   optionMetas={ruleGroupOptionMetas}
                   value={bestVersionFilterRuleGroups}
-                  onChange={next => {
-                    setBestVersionFilterRuleGroups(next)
-                    if (next[0]) setField('best_version_rule_group', next[0])
-                  }}
+                  onChange={setBestVersionFilterRuleGroups}
                 />
               </div>
             </div>
@@ -4569,7 +4264,7 @@ export default function SettingsPage() {
             </SettingSectionCard>
           </div>
 
-          {/* 右列：场景通知开关 + 通知发送时段 */}
+          {/* 右列：场景通知开关 */}
           <div className="xl:col-span-5 space-y-4">
             <SettingSectionCard
               id="sec-notif-matrix"
@@ -4614,43 +4309,6 @@ export default function SettingsPage() {
                     />
                   </div>
                 ))}
-              </div>
-            </SettingSectionCard>
-
-            <SettingSectionCard
-              id="sec-notif-schedule"
-              icon={<Clock />}
-              tone="neutral"
-              title="通知发送时段"
-              subtitle="时段外静默免打扰"
-              dirty={dirtyFlags.notifSchedule}
-              highlighted={pulseSectionId === 'sec-notif-schedule'}
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <Label htmlFor="setting-notify-start">允许推送开始时间</Label>
-                  <TimePicker
-                    id="setting-notify-start"
-                    hourCycle={24}
-                    size="md"
-                    value={cfg.notify_start_time || null}
-                    onChange={val => setField('notify_start_time', val || '')}
-                    placeholder="08:00"
-                    aria-label="允许推送开始时间"
-                  />
-                </div>
-                <div>
-                  <Label htmlFor="setting-notify-end">允许推送结束时间</Label>
-                  <TimePicker
-                    id="setting-notify-end"
-                    hourCycle={24}
-                    size="md"
-                    value={cfg.notify_end_time || null}
-                    onChange={val => setField('notify_end_time', val || '')}
-                    placeholder="23:00"
-                    aria-label="允许推送结束时间"
-                  />
-                </div>
               </div>
             </SettingSectionCard>
           </div>
@@ -4906,7 +4564,6 @@ export default function SettingsPage() {
             isNew={msModal.index < 0}
             existingNames={mediaServers.map(m => m.name)}
             saving={savingSection === 'ms-modal'}
-            plexLocalRefresh={Boolean(cfg.plex_local_refresh)}
             onOpenChange={open => setMsModal(prev => ({ ...prev, open }))}
             onSave={handleSaveMediaServer}
             onNavigateSyncDelete={() => {

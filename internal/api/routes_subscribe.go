@@ -1088,13 +1088,14 @@ func (s *Server) isKnownFilterProfileName(ctx context.Context, name string) bool
 		}
 	}
 	if s.deps.DB != nil {
-		for _, p := range LoadStructuredFilterProfiles(ctx, s.deps.DB) {
+		profiles := LoadStructuredFilterProfiles(ctx, s.deps.DB)
+		for _, p := range profiles {
 			if strings.EqualFold(strings.TrimSpace(p.Name), want) {
 				return true
 			}
 		}
-		for _, legacyKey := range []string{"FilterRuleGroups", "UserFilterRuleGroups"} {
-			for _, item := range s.loadConfigMapSlice(ctx, legacyKey) {
+		if len(profiles) == 0 {
+			for _, item := range s.loadConfigMapSlice(ctx, "UserFilterRuleGroups") {
 				if strings.EqualFold(stringVal(item, "name", ""), want) {
 					return true
 				}
