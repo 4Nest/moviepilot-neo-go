@@ -1254,6 +1254,10 @@ func scanTokensExt(s string) (uint64, uint64) {
 				ext |= ftExtCAMAmb
 			case equalsLowerASCII(tok, "web"):
 				bits |= ftWebWord
+			case equalsLowerASCII(tok, "without"):
+				if isEnglishNegNextTech(s, end) {
+					bits |= ftHasNegZH
+				}
 			}
 		case 'x':
 			switch {
@@ -1764,7 +1768,26 @@ func isEnglishNegNextTech(s string, end int) bool {
 		return true
 	}
 	rem := s[p:]
-	return hasPrefixLowerASCII(rem, "chs") || hasPrefixLowerASCII(rem, "cht") || hasPrefixLowerASCII(rem, "big5")
+	return hasPrefixLowerASCII(rem, "chs") || hasPrefixLowerASCII(rem, "cht") || hasPrefixLowerASCII(rem, "big5") || hasZHSubNegTargetPrefix(rem)
+}
+
+var zhSubNegTargetTags = [4]string{"cn", "tw", "hans", "hant"}
+
+// hasZHSubNegTargetPrefix 零分配识别英文否定词后继的 zh-cn / zh-tw / zh-hans / zh-hant（含 . / _ / 紧凑写法）中字标签。
+func hasZHSubNegTargetPrefix(rem string) bool {
+	if !hasPrefixLowerASCII(rem, "zh") || len(rem) < 4 {
+		return false
+	}
+	rest := rem[2:]
+	if rest[0] == '-' || rest[0] == '.' || rest[0] == '_' {
+		rest = rest[1:]
+	}
+	for _, tag := range zhSubNegTargetTags {
+		if hasPrefixLowerASCII(rest, tag) && (len(rest) == len(tag) || !isASCIIAlphaNumFilter(rest[len(tag)])) {
+			return true
+		}
+	}
+	return false
 }
 
 func isVideoTSPreceded(s string, start int) bool {

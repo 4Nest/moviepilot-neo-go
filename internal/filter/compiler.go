@@ -1958,7 +1958,7 @@ func evaluateCompiledProfileChainWithErr(
 					dec.RejectReason = groupPrefix + reason
 					return dec, fmt.Errorf("%s", reason)
 				}
-				matched, _ = matchCompiledCustomRule(rule, &ctx)
+				matched, _, matchErr = matchCompiledCustomRule(rule, &ctx)
 				if w.labelIsRulePrefix {
 					customLabel = rule.label
 				}
@@ -2150,7 +2150,7 @@ func evaluateCompiledChainWithErr(
 				dec.RejectReason = reason
 				return dec, fmt.Errorf("%s", reason)
 			}
-			matched, _ = matchCompiledCustomRule(rule, &ctx)
+			matched, _, matchErr = matchCompiledCustomRule(rule, &ctx)
 			if w.labelIsRulePrefix {
 				customLabel = rule.label
 			}
@@ -2332,7 +2332,11 @@ func evaluateCompiledL1(
 		if rule.configErr != nil {
 			return rejectCfg("l1_invalid_exclude_rule_"+rid, "排除自定义规则无效", "配置错误：L1 排除规则 ["+rule.label+"] 无效: "+rule.configErr.Error())
 		}
-		if matchesExcludeCompiledCustomRule(rule, ctx) {
+		excluded, evalErr := matchesExcludeCompiledCustomRule(rule, ctx)
+		if evalErr != nil {
+			return reject("l1_exclude_rule_timeout_"+rid, "排除自定义规则安全拦截", "L1 排除规则 ["+rule.label+"] 执行超时或异常: "+evalErr.Error())
+		}
+		if excluded {
 			return reject("l1_exclude_rule_"+rid, "自定义规则排除", "命中排除规则 ["+rule.label+"]")
 		}
 	}
@@ -2344,7 +2348,11 @@ func evaluateCompiledL1(
 		if rule.configErr != nil {
 			return rejectCfg("l1_invalid_include_rule_"+rid, "必含自定义规则无效", "配置错误：L1 必含规则 ["+rule.label+"] 无效: "+rule.configErr.Error())
 		}
-		if hit, why := matchCompiledCustomRule(rule, ctx); !hit {
+		hit, why, evalErr := matchCompiledCustomRule(rule, ctx)
+		if evalErr != nil {
+			return reject("l1_include_rule_timeout_"+rid, "必含自定义规则安全拦截", "L1 必含规则 ["+rule.label+"] 执行超时或异常: "+evalErr.Error())
+		}
+		if !hit {
 			reason := "未命中必含自定义规则 [" + rule.label + "]"
 			if why != "" {
 				reason += "（" + why + "）"
@@ -2413,7 +2421,7 @@ func matchCompiledL2Tier(tier *compiledL2Tier, ctx *filterEvalCtx, customRules m
 		if rule.configErr != nil {
 			return false, fmt.Errorf("配置错误：L2 档位 %q 自定义规则 [%s] 无效: %w", tier.tierName, rid, rule.configErr)
 		}
-		if hit, _ := matchCompiledCustomRule(rule, ctx); !hit {
+		if hit, _, evalErr := matchCompiledCustomRule(rule, ctx); evalErr != nil || !hit {
 			return false, nil
 		}
 	}
@@ -2859,42 +2867,48 @@ func matchCompiledL3Feature(w *compiledL3Weight, ctx *filterEvalCtx) bool {
 	}
 }
 
-func matchesExcludeCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) bool {
+func matchesExcludeCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool, error) {
 	if rule.excludeOnly && rule.excludeRe != nil {
 		if rule.excludeRe.err != nil {
-			return false
+			return false, rule.excludeRe.err
 		}
 		hit, err := rule.excludeRe.matcher.MatchString(ctx.getPatternText())
-		return err == nil && hit
+		if err != nil {
+			return false, err
+		}
+		return hit, nil
 	}
-	hit, _ := matchCompiledCustomRule(rule, ctx)
-	return hit
+	hit, _, evalErr := matchCompiledCustomRule(rule, ctx)
+	if evalErr != nil {
+		return false, evalErr
+	}
+	return hit, nil
 }
 
-func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool, string) {
+func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool, string, error) {
 	if rule.configErr != nil {
-		return false, "配置错误: " + rule.configErr.Error()
+		return false, "配置错误: " + rule.configErr.Error(), rule.configErr
 	}
 	if rule.includeRe != nil {
 		if rule.includeRe.err != nil {
-			return false, "包含正则无效"
+			return false, "包含正则无效", rule.includeRe.err
 		}
 		ok, err := rule.includeRe.matcher.MatchString(ctx.getPatternText())
 		if err != nil {
-			return false, "包含正则无效"
+			return false, "包含正则执行失败", err
 		}
 		if !ok {
-			return false, "未命中包含表达式"
+			return false, "未命中包含表达式", nil
 		}
 	}
 	if rule.excludeRe != nil {
 		if rule.excludeRe.err != nil {
-			return false, "排除正则无效"
+			return false, "排除正则无效", rule.excludeRe.err
 		}
 		if hit, err := rule.excludeRe.matcher.MatchString(ctx.getPatternText()); err != nil {
-			return false, "排除正则无效"
+			return false, "排除正则执行失败", err
 		} else if hit {
-			return false, "命中排除表达式"
+			return false, "命中排除表达式", nil
 		}
 	}
 	if rule.hasSizeRange && ctx.ti.Size > 0 {
@@ -2903,26 +2917,26 @@ func matchCompiledCustomRule(rule *compiledCustomRule, ctx *filterEvalCtx) (bool
 		if rule.minGB > 0 {
 			if rule.minExclusive {
 				if gb <= rule.minGB {
-					return false, fmt.Sprintf("单集体积 %.2f GB 不大于 %.2f GB", gb, rule.minGB)
+					return false, fmt.Sprintf("单集体积 %.2f GB 不大于 %.2f GB", gb, rule.minGB), nil
 				}
 			} else if gb < rule.minGB {
-				return false, fmt.Sprintf("单集体积 %.2f GB 低于 %.2f GB", gb, rule.minGB)
+				return false, fmt.Sprintf("单集体积 %.2f GB 低于 %.2f GB", gb, rule.minGB), nil
 			}
 		}
 		if rule.maxGB > 0 {
 			if rule.maxExclusive {
 				if gb >= rule.maxGB {
-					return false, fmt.Sprintf("单集体积 %.2f GB 不小于 %.2f GB", gb, rule.maxGB)
+					return false, fmt.Sprintf("单集体积 %.2f GB 不小于 %.2f GB", gb, rule.maxGB), nil
 				}
 			} else if gb > rule.maxGB {
-				return false, fmt.Sprintf("单集体积 %.2f GB 超出 %.2f GB", gb, rule.maxGB)
+				return false, fmt.Sprintf("单集体积 %.2f GB 超出 %.2f GB", gb, rule.maxGB), nil
 			}
 		}
 	}
 	if rule.minSeeders > 0 && ctx.ti.Seeders < rule.minSeeders {
-		return false, fmt.Sprintf("做种数 %d 低于 %d", ctx.ti.Seeders, rule.minSeeders)
+		return false, fmt.Sprintf("做种数 %d 低于 %d", ctx.ti.Seeders, rule.minSeeders), nil
 	}
-	return true, ""
+	return true, "", nil
 }
 
 // =========================================================================
