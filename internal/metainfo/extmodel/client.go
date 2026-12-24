@@ -1353,6 +1353,13 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 		label := strings.ToUpper(strings.TrimSpace(ent.Label))
 		switch label {
 		case "TITLE", "TITLE_EN", "EN_TITLE", "EN_NAME":
+			// Issue #262 残留回归护栏：模型常把行首括号年份前缀切成碎片实体（"(" / "2019)1917"），
+			// 合并前必须清洗，否则宿主正确的纯数字片名会被改写成 "(" 并落盘成 "( (2019)" 脏目录。
+			canonVal, okVal := sanitizeModelTitleValue(val)
+			if !okVal {
+				continue
+			}
+			val = canonVal
 			allowCorrectEN := isHighConfEnt(ent) && (origNumAmbiguous || (len(pm.ENName) >= 56 && len(val) < len(pm.ENName)))
 			if !hasTitleEN && (preferModel || pm.ENName == "" || origTitleLowConf || allowCorrectEN) {
 				pm.ENName = val
@@ -1364,10 +1371,17 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 			}
 		case "TITLE_ALT", "ALT_TITLE", "AKA":
 			if !hasTitleAlt && altFallbackEN == "" && src == "title" {
-				altFallbackEN = val
-				hasTitleAlt = true
+				if canonVal, okVal := sanitizeModelTitleValue(val); okVal {
+					altFallbackEN = canonVal
+					hasTitleAlt = true
+				}
 			}
 		case "TITLE_CN", "CN_TITLE", "CN_NAME":
+			canonCN, okCN := sanitizeModelTitleValue(val)
+			if !okCN {
+				continue
+			}
+			val = canonCN
 			allowCorrectCN := isHighConfEnt(ent) && len(pm.CNName) >= 48 && len(val) < len(pm.CNName)
 			if !hasTitleCN && (preferModel || pm.CNName == "" || origTitleLowConf || allowCorrectCN) {
 				pm.CNName = val
@@ -1385,6 +1399,16 @@ func mergePredictionIntoMedia(pm *domain.ParsedMedia, pred *Prediction, preferMo
 			setStr(&pm.JPName, &hasTitleJP, val, preferModel)
 		case "YEAR":
 			if !hasYear {
+				// 污染文本（"2019)1917"）必须整体拒绝，绝不截取子串当成年份
+				cleanYear, cleanOK := cleanModelYearValue(val)
+				if !cleanOK {
+					continue
+				}
+				// 纯数字片名与模型年份自相矛盾（"(2019)2012"：模型把片名 2012 误判为年份），
+				// 此时保留宿主从行首前缀解出的年份，不采信模型年份。
+				if origNumAmbiguous && (pm.Title == cleanYear || pm.ENName == cleanYear) {
+					continue
+				}
 				if yr, ok := extractValidYear(val); ok && (preferModel || pm.Year == "" || (isHighConfEnt(ent) && (origNumAmbiguous || origTitleLowConf))) {
 					pm.Year = yr
 					hasYear = true
