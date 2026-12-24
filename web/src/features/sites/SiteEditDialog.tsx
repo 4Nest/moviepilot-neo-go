@@ -464,7 +464,7 @@ export function SiteEditDialog({
                           id={`${formId}-ua`}
                           value={editing.ua || ''}
                           onChange={e => onChange({ ...editing, ua: e.target.value })}
-                          placeholder="留空跟随全局 User-Agent"
+                          placeholder="留空使用系统默认 User-Agent"
                           className="font-mono text-xs"
                         />
                       </div>

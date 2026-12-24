@@ -229,6 +229,33 @@ func (c *TMDBClient) languageSnapshot() string {
 	return lang
 }
 
+// Language 返回当前生效的 TMDB 刮削语言代码（默认 zh-CN）。
+func (c *TMDBClient) Language() string {
+	return c.languageSnapshot()
+}
+
+// SetLanguage 并发安全地热更新 TMDB 刮削语言代码（空串回退 zh-CN；语言变更时清空缓存以确保立即生效）。
+func (c *TMDBClient) SetLanguage(language string) {
+	if c == nil {
+		return
+	}
+	next := strings.TrimSpace(language)
+	if next == "" {
+		next = "zh-CN"
+	}
+	c.mu.Lock()
+	prev := strings.TrimSpace(c.language)
+	if prev == "" {
+		prev = "zh-CN"
+	}
+	c.language = next
+	changed := prev != next
+	c.mu.Unlock()
+	if changed {
+		c.ClearCache()
+	}
+}
+
 // IsConfigured 返回 TMDB 凭证是否已配置。
 func (c *TMDBClient) IsConfigured() bool {
 	if c == nil {

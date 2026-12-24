@@ -596,7 +596,11 @@ func (s *SiteHealthSentinel) WaitRateLimit(
 	}
 	// 先检查跨链路 HTTP 429 限流冷却，确保即使站点未配置 Limit* 参数也受 429 退避保护
 	if rlActive, rlUntil := s.RateLimitedUntil(norm); rlActive && rlUntil != nil {
-		rem := time.Until(*rlUntil)
+		now := time.Now()
+		if s.nowFunc != nil {
+			now = s.nowFunc()
+		}
+		rem := rlUntil.Sub(now)
 		if rem > 0 {
 			if maxWait <= 0 || rem > maxWait {
 				return true, "站点处于 HTTP 429 限流冷却中"

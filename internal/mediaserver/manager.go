@@ -429,6 +429,22 @@ func (m *Manager) scheduleRefreshWithType(ctx context.Context, serverName string
 	return nil
 }
 
+// SetDebounce 并发安全地热更新所有媒体服务器共享的局部刷新防抖窗口。
+func (m *Manager) SetDebounce(window time.Duration) {
+	if m == nil || m.debouncer == nil {
+		return
+	}
+	m.debouncer.SetWindow(window)
+}
+
+// DebounceWindow 返回当前生效的局部刷新防抖窗口时长。
+func (m *Manager) DebounceWindow() time.Duration {
+	if m == nil || m.debouncer == nil {
+		return DefaultRefreshDebounce
+	}
+	return m.debouncer.Window()
+}
+
 // FlushRefreshes 立即排空所有媒体服防抖待刷队列。
 func (m *Manager) FlushRefreshes(ctx context.Context) error {
 	return m.debouncer.FlushAll(ctx)

@@ -119,7 +119,7 @@ function mockSettingsApi() {
               name: 'Plex 影库',
               type: 'plex',
               enabled: true,
-              config: { host: 'http://10.0.0.6:32400', token: 'px******77', partial_refresh: true },
+              config: { host: 'http://10.0.0.6:32400', token: 'px******77' },
             },
           ],
         },
@@ -322,7 +322,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     fireEvent.click(dirTitle)
     expect(await screen.findByRole('button', { name: /保存目录/ })).toBeTruthy()
 
-    // 使用顶栏右侧全局配置搜索跳板搜索 SEARCH_SOURCE 并跳转至 搜索 & 下载 Tab
+    // 使用顶栏右侧全局配置搜索跳板搜索 NEOWARP_PORT 与 BACKUP_SCHEDULE 并跳转至对应分组
     const searchInput = screen.getByLabelText('全局配置搜索跳板')
     fireEvent.change(searchInput, { target: { value: 'NEOWARP_PORT' } })
     const hitBtn = await screen.findByText('Neo-Warp 302 反代与起播预热')
@@ -398,23 +398,21 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(screen.getByText('定时补搜间隔')).toBeTruthy()
     expect(screen.queryByText('启用定时补搜缺集')).toBeNull()
 
-    // 3. 搜索 Tab：多选 AniList 数据源 + 选择 SearchFilterRuleGroups 并通过底部统一吸底条保存
+    // 3. 搜索 Tab：选择 SearchFilterRuleGroups 并通过底部统一吸底条保存（不再渲染未消费的 SEARCH_SOURCE / TorrentsPriority / SearchStrategy）
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
-    const anilistBtn = await screen.findByRole('button', { name: /AniList/ })
-    fireEvent.click(anilistBtn)
+    expect(screen.queryByText('媒体检索数据源')).toBeNull()
+    expect(screen.queryByText('命中高档即早停')).toBeNull()
+    expect(screen.queryByText('种子下载优选排序')).toBeNull()
     const ruleGroupBtn = await screen.findByRole('button', { name: /默认 4K 洗版/ })
     fireEvent.click(ruleGroupBtn)
     fireEvent.click(screen.getByRole('button', { name: '全部保存' }))
 
     await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith(
-        'system/env',
-        expect.objectContaining({
-          SEARCH_SOURCE: expect.stringContaining('anilist'),
-        }),
-      )
       expect(postSpy).toHaveBeenCalledWith('system/setting/SearchFilterRuleGroups', ['默认 4K 洗版'])
     })
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/SEARCH_SOURCE', expect.anything())
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/TorrentsPriority', expect.anything())
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/SearchStrategy', expect.anything())
 
     // 4. 通知 Tab：打开双栏通知模板编辑器并通过 system/notification/template/${type} 落库
     fireEvent.click(screen.getByRole('tab', { name: '通知' }))
@@ -510,7 +508,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(decoded.customRules[0].id).toBe('R9')
   })
 
-  it('媒体服务器大卡片移除特定类型开关，Emby 同步删除联动与 Plex 精准局部刷新归入各自实例弹窗并同步落库', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
+  it('媒体服务器大卡片移除特定类型开关，Emby 同步删除联动归入 Emby 实例弹窗且 Plex 不再渲染无效 partial_refresh 开关', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
@@ -547,16 +545,13 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
       )
     })
 
-    // 3. 点击 Plex 实例弹窗：展示 Plex 精准局部刷新开关，不展示 Emby 同步删除联动
+    // 3. 点击 Plex 实例弹窗：不再展示已废弃的 Plex 精准局部刷新开关，保存时不写入 partial_refresh / PlexPartialRefresh
     postSpy.mockClear()
     fireEvent.click(plexCard)
     await screen.findByText(/编辑媒体服务器 · Plex 影库/)
-    expect(screen.getByText('Plex 精准局部刷新')).toBeTruthy()
+    expect(screen.queryByText('Plex 精准局部刷新')).toBeNull()
     expect(screen.queryByText('Emby 同步删除联动')).toBeNull()
 
-    // 切换 Plex 精准局部刷新开关（true -> false）并保存
-    const plexSwitch = screen.getByRole('switch', { name: /Plex 精准局部刷新/ })
-    fireEvent.click(plexSwitch)
     fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
 
     await waitFor(() => {
@@ -566,16 +561,14 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
           expect.objectContaining({
             name: 'Plex 影库',
             type: 'plex',
-            config: expect.objectContaining({ partial_refresh: false }),
           }),
         ]),
       )
-      expect(postSpy).toHaveBeenCalledWith(
-        'system/env',
-        expect.objectContaining({ PLEX_LOCAL_REFRESH: false, plex_local_refresh: false }),
-      )
-      expect(postSpy).toHaveBeenCalledWith('system/setting/PlexPartialRefresh', false)
     })
+    const msCall = postSpy.mock.calls.find(c => c[0] === 'system/setting/MediaServers')
+    const savedPlex = (msCall?.[1] as any[])?.find((x: any) => x.name === 'Plex 影库')
+    expect(savedPlex?.config?.partial_refresh).toBeUndefined()
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/PlexPartialRefresh', expect.anything())
   })
 
   it('设置页移除 115 & 302 反代 Tab 且存储区不再展示冗余跳转提示条，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
@@ -2381,7 +2374,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
           },
         }
       }
-      if (url === 'system/setting/PlexPartialRefresh') {
+      if (url === 'system/setting/NotificationTemplates') {
         throw new ApiError('Not Found', 404)
       }
       return { data: { value: null } }
@@ -2390,11 +2383,11 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     useToastStore.setState({ items: [] })
     renderSettings('/settings?tab=system')
 
-    // 1. 顶部故障横幅出现并列出 Downloaders（不把 404 的 PlexPartialRefresh 当成故障）
+    // 1. 顶部故障横幅出现并列出 Downloaders（不把 404 的可选键当成故障）
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('部分系统配置加载失败')
     expect(alert.textContent).toContain('Downloaders')
-    expect(alert.textContent).not.toContain('PlexPartialRefresh')
+    expect(alert.textContent).not.toContain('NotificationTemplates')
 
     // 2. 在加载失败状态下尝试添加并保存下载器，必须被守卫拦住，不发起 POST 覆盖生产列表
     fireEvent.click(screen.getAllByRole('button', { name: /添加下载器/ })[0])
@@ -2948,7 +2941,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(screen.queryByText(/实例增删与排序即时生效/)).toBeNull()
 
     // 2. 防抖底部说明精简消孤字
-    expect(screen.getByText('同步删除与局部刷新请在各服务器卡片内配置')).toBeTruthy()
+    expect(screen.getByText('Emby 同步删除请在对应服务器卡片内配置')).toBeTruthy()
 
     // 3. 下载器 / 媒体服务器双列容器使用 items-start 防左侧空洞拉伸
     const downloadersCard = document.getElementById('sec-system-downloaders')
@@ -3189,5 +3182,74 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     await waitFor(() => {
       expect(reopenedSwitch.getAttribute('aria-checked')).toBe('true')
     })
+  })
+
+  it('Issue #316: 移除 14 组无效前端 UI 开关，目录与订阅保存载荷不再携带废弃子键', { timeout: HEAVY_UI_TEST_TIMEOUT_MS }, async () => {
+    const { postSpy } = mockSettingsApi()
+    renderSettings('/settings?tab=system')
+
+    // 1. 高级设置弹窗：不再渲染 GLOBAL_IMAGE_CACHE / META_CACHE_EXPIRE / LOG_LEVEL
+    fireEvent.click(await screen.findByRole('button', { name: /高级设置/ }))
+    await screen.findByText('系统参数')
+    expect(screen.queryByText('全局图片本地缓存')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '媒体' }))
+    expect(await screen.findByText('刮削语言')).toBeTruthy()
+    expect(screen.queryByText('元数据缓存')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '日志' }))
+    expect(await screen.findByText('单文件滚动上限')).toBeTruthy()
+    expect(screen.queryByText('全局日志级别')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /取消/ }))
+
+    // 2. 存储 & 目录 Tab：移除刮削数据源、挂载盘自动清理空目录、目录监控模式与发送入库通知
+    fireEvent.click(screen.getByRole('tab', { name: '存储 & 目录' }))
+    const dirTitle = await screen.findByText('电影自动硬链')
+    expect(screen.queryByText('刮削数据源')).toBeNull()
+    expect(screen.queryByText('挂载盘自动清理空目录')).toBeNull()
+    expect(screen.getByRole('switch', { name: /缺参按需 MediaInfo 探测/ })).toBeTruthy()
+    fireEvent.click(dirTitle)
+    expect(await screen.findByRole('button', { name: /保存目录/ })).toBeTruthy()
+    expect(screen.queryByText('监控模式')).toBeNull()
+    expect(screen.queryByText('发送入库通知')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /保存目录/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/Directories', expect.any(Array))
+    })
+    const dirCall = postSpy.mock.calls.find(c => c[0] === 'system/setting/Directories')
+    const savedDir0 = (dirCall?.[1] as any[])?.[0]
+    expect(savedDir0?.monitor_mode).toBeUndefined()
+    expect(savedDir0?.notify).toBeUndefined()
+    expect(savedDir0?.download_type_folder).toBeUndefined()
+    expect(savedDir0?.download_category_folder).toBeUndefined()
+
+    // 3. 搜索 & 下载 Tab：不再渲染媒体检索数据源、单站搜索超时、命中高档即早停、多片名扩展搜索、种子下载优选排序
+    fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
+    await screen.findByLabelText('单站检索页数')
+    expect(screen.queryByText('媒体检索数据源')).toBeNull()
+    expect(screen.queryByText('单站搜索超时')).toBeNull()
+    expect(screen.queryByText('命中高档即早停')).toBeNull()
+    expect(screen.queryByText('多片名扩展搜索')).toBeNull()
+    expect(screen.queryByText('种子下载优选排序')).toBeNull()
+
+    // 4. 通知 Tab：移除通知发送时段（MESSAGER_TIME_RANGE）
+    fireEvent.click(screen.getByRole('tab', { name: '通知' }))
+    await screen.findByText('TG 主通道')
+    expect(screen.queryByText('通知发送时段')).toBeNull()
+    expect(screen.queryByText('允许推送开始时间')).toBeNull()
+
+    // 5. 订阅 Tab：保存 FilterSubscribeStrategy 不再携带 default_sub_rule_group / best_version_rule_group / first_download_backfill
+    postSpy.mockClear()
+    fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
+    const rssInput = await screen.findByDisplayValue('30')
+    fireEvent.change(rssInput, { target: { value: '45' } })
+    fireEvent.click(screen.getByRole('button', { name: '全部保存' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/FilterSubscribeStrategy', expect.any(Object))
+    })
+    const stratCall = postSpy.mock.calls.find(c => c[0] === 'system/setting/FilterSubscribeStrategy')
+    const savedStrat = stratCall?.[1] as Record<string, unknown>
+    expect(savedStrat.default_sub_rule_group).toBeUndefined()
+    expect(savedStrat.best_version_rule_group).toBeUndefined()
+    expect(savedStrat.first_download_backfill).toBeUndefined()
+    expect(savedStrat.subscribe_mode).toBe('rss')
   })
 })

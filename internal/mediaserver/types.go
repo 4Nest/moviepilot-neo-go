@@ -26,6 +26,8 @@ const (
 	ServerTypeUgreen   = "ugreen"
 
 	DefaultRefreshDebounce = 3 * time.Second
+	MinRefreshDebounceSec  = 1
+	MaxRefreshDebounceSec  = 300
 )
 
 var (
@@ -55,9 +57,8 @@ type ServerConfig struct {
 	VerifySSL       *bool         `json:"verify_ssl,omitempty"`
 	SyncLibraries   []string      `json:"sync_libraries,omitempty"`
 	PathMappings    []PathMapping `json:"path_mappings,omitempty"`
-	Enabled         bool          `json:"enabled"`
-	RefreshDebounce time.Duration `json:"refresh_debounce,omitempty"` // 局部刷新防抖窗口，默认 3s
-	RequestTimeout  time.Duration `json:"request_timeout,omitempty"`
+	Enabled        bool          `json:"enabled"`
+	RequestTimeout time.Duration `json:"-"` // 内部 HTTP 客户端超时（如连通探活 8s / 单测覆盖，不经 DB JSON 持久化）
 }
 
 // Library 描述媒体服务器的单个媒体库。

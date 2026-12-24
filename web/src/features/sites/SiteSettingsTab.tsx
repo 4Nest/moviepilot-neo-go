@@ -107,7 +107,6 @@ export function SiteSettingsTab({
   const [ccPassword, setCcPassword] = useState('')
   const [ccInterval, setCcInterval] = useState(1440)
   const [ccOnlyOnInvalid, setCcOnlyOnInvalid] = useState(true)
-  const [globalUa, setGlobalUa] = useState('')
 
   const parseEnvBool = (raw: unknown, fallback = false): boolean => {
     if (typeof raw === 'boolean') return raw
@@ -145,7 +144,6 @@ export function SiteSettingsTab({
       ccKey: String(env.COOKIECLOUD_KEY ?? ''),
       ccPassword: String(env.COOKIECLOUD_PASSWORD ?? ''),
       ccInterval: Number(env.COOKIECLOUD_INTERVAL) || 1440,
-      globalUa: String(env.USER_AGENT ?? ''),
       ccOnlyOnInvalid:
         typeof sn.cookiecloud_only_on_invalid === 'boolean'
           ? sn.cookiecloud_only_on_invalid
@@ -176,8 +174,7 @@ export function SiteSettingsTab({
     setCcKey(baseline.ccKey)
     setCcPassword(baseline.ccPassword)
     setCcInterval(baseline.ccInterval)
-    setGlobalUa(baseline.globalUa)
-  }, [envQ.data, baseline.ccEnableLocal, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval, baseline.globalUa])
+  }, [envQ.data, baseline.ccEnableLocal, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval])
 
   useEffect(() => {
     if (!siteNetQ.data) return
@@ -208,10 +205,9 @@ export function SiteSettingsTab({
     if (ccKey.trim() !== baseline.ccKey.trim()) n += 1
     if (ccPassword !== baseline.ccPassword) n += 1
     if ((ccInterval || 1440) !== baseline.ccInterval) n += 1
-    if (globalUa.trim() !== baseline.globalUa.trim()) n += 1
     if (ccOnlyOnInvalid !== baseline.ccOnlyOnInvalid) n += 1
     return n
-  }, [dataReady, ccEnableLocal, ccHost, ccKey, ccPassword, ccInterval, globalUa, ccOnlyOnInvalid, baseline])
+  }, [dataReady, ccEnableLocal, ccHost, ccKey, ccPassword, ccInterval, ccOnlyOnInvalid, baseline])
 
   const sentinelDirtyCount = useMemo(() => {
     if (!dataReady) return 0
@@ -251,7 +247,6 @@ export function SiteSettingsTab({
     setCcKey(baseline.ccKey)
     setCcPassword(baseline.ccPassword)
     setCcInterval(baseline.ccInterval)
-    setGlobalUa(baseline.globalUa)
     setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
     setFailThreshold(baseline.failThreshold)
     setHealthAlertEnabled(baseline.healthAlertEnabled)
@@ -271,7 +266,6 @@ export function SiteSettingsTab({
           COOKIECLOUD_PASSWORD: ccPassword,
           COOKIECLOUD_INTERVAL: Math.max(5, ccInterval || 1440),
           COOKIECLOUD_ONLY_ON_INVALID: ccOnlyOnInvalid,
-          USER_AGENT: globalUa.trim(),
         }),
         api.post<unknown>('system/setting/SiteNetwork', {
           ...serverNet,
@@ -345,7 +339,6 @@ export function SiteSettingsTab({
               COOKIECLOUD_PASSWORD: ccPassword,
               COOKIECLOUD_INTERVAL: Math.max(5, ccInterval || 1440),
               COOKIECLOUD_ONLY_ON_INVALID: ccOnlyOnInvalid,
-              USER_AGENT: globalUa.trim(),
             })
             .then(res => ({ res, fallback: '保存 CookieCloud 配置失败，请稍后重试' })),
         )
@@ -574,19 +567,9 @@ export function SiteSettingsTab({
                   )}
                 </div>
               </div>
-              <div>
+              <div className="sm:col-span-2">
                 <Label htmlFor={`${formId}-cc-interval`}>同步间隔</Label>
                 <NumberInput id={`${formId}-cc-interval`} min={5} unit="分钟" value={ccInterval} onValueChange={setCcInterval} />
-              </div>
-              <div>
-                <Label htmlFor={`${formId}-global-ua`}>全局 User-Agent</Label>
-                <Input
-                  id={`${formId}-global-ua`}
-                  value={globalUa}
-                  onChange={e => setGlobalUa(e.target.value)}
-                  placeholder="Mozilla/5.0 ..."
-                  className="font-mono text-xs"
-                />
               </div>
             </div>
 

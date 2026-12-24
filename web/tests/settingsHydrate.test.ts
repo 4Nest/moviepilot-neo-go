@@ -16,7 +16,7 @@ describe('设置中心存量 systemconfig 自动水合与无损回写', () => {
         COOKIECLOUD_KEY: 'ab******yz',
         COOKIECLOUD_PASSWORD: 'pw******99',
         TMDB_IMAGE_DOMAIN: 'image.tmdb.org',
-        PLEX_LOCAL_REFRESH: false,
+        EMBY_REFRESH_DEBOUNCE_SEC: 12,
       },
       downloaders: unwrapSettingValue({
         success: true,
@@ -82,22 +82,14 @@ describe('设置中心存量 systemconfig 自动水合与无损回写', () => {
         cookiecloud_only_on_invalid: false,
         sentinel_fail_threshold: 5,
       },
-      mountedLocalDiskDeleteEmptyDirs: false,
       transferMediaInfoProbe: true,
-      searchStrategy: {
-        search_early_stop: false,
-        search_timeout_sec: 40,
-      },
       filterSubscribeStrategy: {
         subscribe_mode: 'rss',
         subscribe_rss_interval: 15,
         subscribe_search_concurrency: 6,
         subscribe_search_timeout: 60,
-        default_sub_rule_group: '番剧优选',
-        best_version_rule_group: '4K 洗版',
         subscribe_search_schedule: false,
         subscribe_local_check: false,
-        first_download_backfill: false,
       },
       extModelConfig: unwrapSettingValue({
         success: true,
@@ -131,20 +123,18 @@ describe('设置中心存量 systemconfig 自动水合与无损回写', () => {
     expect(hydrated.patch.proxy_host).toBe('http://127.0.0.1:7890')
     expect(hydrated.patch.cookiecloud_key).toBe('ab******yz')
     expect(hydrated.patch.cookiecloud_password).toBe('pw******99')
-    expect(hydrated.patch.plex_local_refresh).toBe(false)
+    expect(hydrated.patch.emby_refresh_debounce).toBe(12)
+    expect(hydrated.patch.plex_local_refresh).toBeUndefined()
     expect(hydrated.patch.u115_channel_priority).toBe('openapi_first')
     expect(hydrated.patch.cloudguard_cooldown_min).toBe(30)
     expect(hydrated.patch.strm_follow_subtitles).toBe(false)
     expect(hydrated.patch.audit_12libs_cron).toBe('0 3 * * *')
     expect(hydrated.patch.auth_primary_site).toBe('mteam')
     expect(hydrated.patch.sentinel_fail_threshold).toBe(5)
-    expect(hydrated.patch.mounted_delete_empty_dirs).toBe(false)
     expect(hydrated.patch.transfer_mediainfo_probe).toBe(true)
-    expect(hydrated.patch.search_early_stop).toBe(false)
-    expect(hydrated.patch.search_timeout_sec).toBe(40)
     expect(hydrated.patch.subscribe_mode).toBe('rss')
     expect(hydrated.patch.subscribe_search_concurrency).toBe(6)
-    expect(hydrated.patch.default_sub_rule_group).toBe('番剧优选')
+    expect(hydrated.patch.default_sub_rule_group).toBeUndefined()
     expect(hydrated.patch.tslm_mode).toBe('shadow_compare')
     expect(hydrated.patch.tslm_endpoint).toBe('http://10.0.0.8:8765')
     expect(hydrated.patch.tslm_token).toBe('ts******lm')
