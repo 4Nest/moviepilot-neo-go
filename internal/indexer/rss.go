@@ -83,56 +83,101 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	if client == nil {
 		client = &http.Client{}
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rssURL, nil)
+	rawUA := SanitizeHTTPHeaderValue(site.Runtime.UA)
+	ua := BuildSearchUserAgent(rawUA)
+	buildRSSReq := func(reqUA string) (*http.Request, bool, rssConditionalEntry, error) {
+		r, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, rssURL, nil)
+		if rerr != nil {
+			return nil, false, rssConditionalEntry{}, rerr
+		}
+		r.Header.Set("User-Agent", reqUA)
+		r.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+		if cookie := strings.TrimSpace(site.Runtime.Cookie); cookie != "" {
+			r.Header.Set("Cookie", cookie)
+		}
+		if ref := strings.TrimSpace(site.Runtime.URL); ref != "" {
+			r.Header.Set("Referer", ref)
+		}
+		// 条件请求（ETag / Last-Modified）：缓存键严格绑定 SiteID/Name/Domain/URL/Cookie 摘要/UA，严禁跨站点复用条目与凭据
+		ck := rssConditionalCacheKey(site, rssURL, reqUA)
+		rssCondMu.RLock()
+		ce, hc := rssCondCache[ck]
+		rssCondMu.RUnlock()
+		if hc {
+			if ce.etag != "" {
+				r.Header.Set("If-None-Match", ce.etag)
+			}
+			if ce.lastModified != "" {
+				r.Header.Set("If-Modified-Since", ce.lastModified)
+			}
+		}
+		return r, hc, ce, nil
+	}
+
+	condKey := rssConditionalCacheKey(site, rssURL, ua)
+	req, hasCond, condEnt, err := buildRSSReq(ua)
 	if err != nil {
 		return nil, err
-	}
-	ua := strings.TrimSpace(site.Runtime.UA)
-	if ua == "" {
-		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	}
-	req.Header.Set("User-Agent", ua)
-	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
-	if cookie := strings.TrimSpace(site.Runtime.Cookie); cookie != "" {
-		req.Header.Set("Cookie", cookie)
-	}
-	if ref := strings.TrimSpace(site.Runtime.URL); ref != "" {
-		req.Header.Set("Referer", ref)
-	}
-	// 条件请求（ETag / Last-Modified）：缓存键严格绑定 SiteID/Name/Domain/URL/Cookie 摘要/UA，严禁跨站点复用条目与凭据
-	condKey := rssConditionalCacheKey(site, rssURL, ua)
-	rssCondMu.RLock()
-	condEnt, hasCond := rssCondCache[condKey]
-	rssCondMu.RUnlock()
-	if hasCond {
-		if condEnt.etag != "" {
-			req.Header.Set("If-None-Match", condEnt.etag)
-		}
-		if condEnt.lastModified != "" {
-			req.Header.Set("If-Modified-Since", condEnt.lastModified)
-		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && hasCond {
+		_ = resp.Body.Close()
 		return cloneTorrentItems(condEnt.items), nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// 403/503 可能是 Cloudflare 防护质询页而非真实 Cookie/Passkey 鉴权失效，需先识别再分类
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
 			errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			if IsCloudflareChallenge(resp.StatusCode, resp.Header, string(errSnippet)) {
+			isCF := IsCloudflareChallenge(resp.StatusCode, resp.Header, string(errSnippet))
+			_ = resp.Body.Close()
+			if isCF && rawUA != "" && rawUA != ua {
+				// 站点启用了严格 Cloudflare UA 绑定时，自动回退原始站点 UA 重试一次
+				if retryReq, retryHasCond, retryCondEnt, rerr := buildRSSReq(rawUA); rerr == nil {
+					if retryResp, derr := client.Do(retryReq); derr == nil {
+						resp = retryResp
+						ua = rawUA
+						condKey = rssConditionalCacheKey(site, rssURL, rawUA)
+						hasCond = retryHasCond
+						condEnt = retryCondEnt
+						if resp.StatusCode == http.StatusNotModified && hasCond {
+							_ = resp.Body.Close()
+							return cloneTorrentItems(condEnt.items), nil
+						}
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							goto readRSSBody
+						}
+						retrySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+						retryCF := IsCloudflareChallenge(resp.StatusCode, resp.Header, string(retrySnippet))
+						_ = resp.Body.Close()
+						if retryCF {
+							return nil, fmt.Errorf("站点 %s RSS 触发 Cloudflare 质询（HTTP %d）", site.Runtime.Name, resp.StatusCode)
+						}
+						return nil, &HTTPStatusError{
+							StatusCode: resp.StatusCode,
+							Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
+						}
+					}
+				}
+			}
+			if isCF {
 				return nil, fmt.Errorf("站点 %s RSS 触发 Cloudflare 质询（HTTP %d）", site.Runtime.Name, resp.StatusCode)
 			}
+			return nil, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
+			}
 		}
+		_ = resp.Body.Close()
 		return nil, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode),
 		}
 	}
+readRSSBody:
+	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSBodyBytes+1))
 	if err != nil {
 		return nil, err

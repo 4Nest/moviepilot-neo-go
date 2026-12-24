@@ -809,8 +809,8 @@ func TestFetchSiteRSSAndHTMLDefense(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("期望解析 2 条 RSS，实际 %d", len(items))
 	}
-	if gotCookie != "c_secure_uid=42" || gotUA != "NeoTestUA/1.0" || gotReferer != srv.URL {
-		t.Fatalf("RSS 请求头未正确透传: cookie=%q ua=%q referer=%q", gotCookie, gotUA, gotReferer)
+	if gotCookie != "c_secure_uid=42" || !strings.HasPrefix(gotUA, "NeoTestUA/1.0 ") || !strings.Contains(gotUA, "MoviePilot-Neo/") || gotReferer != srv.URL {
+		t.Fatalf("RSS 请求头未正确透传专属 UA: cookie=%q ua=%q referer=%q", gotCookie, gotUA, gotReferer)
 	}
 	if items[0].SiteID != 3 || items[0].SiteName != "MockPT" || items[0].SiteCookie != "c_secure_uid=42" {
 		t.Fatalf("RSS 条目未补齐站点元信息: %+v", items[0])

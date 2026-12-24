@@ -978,3 +978,20 @@ func TestDownloaderPendingGroupChecker_ConcurrentCallersAndCompletedHashExclusio
 		t.Fatalf("并发调用方不应串行累加等待慢实例超时: %v", elapsed)
 	}
 }
+
+func TestIsSchedulerDisabledByEnv(t *testing.T) {
+	t.Setenv("MP_DISABLE_SCHEDULER", "")
+	if isSchedulerDisabledByEnv(context.Background(), nil) {
+		t.Fatal("未设置 MP_DISABLE_SCHEDULER 时不应禁用调度器")
+	}
+	for _, v := range []string{"1", "true", "TRUE", "yes", "on"} {
+		t.Setenv("MP_DISABLE_SCHEDULER", v)
+		if !isSchedulerDisabledByEnv(context.Background(), nil) {
+			t.Fatalf("MP_DISABLE_SCHEDULER=%q 时应禁用后台调度器", v)
+		}
+	}
+	t.Setenv("MP_DISABLE_SCHEDULER", "false")
+	if isSchedulerDisabledByEnv(context.Background(), nil) {
+		t.Fatal("MP_DISABLE_SCHEDULER=false 时不应禁用调度器")
+	}
+}

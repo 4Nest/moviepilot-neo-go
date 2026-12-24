@@ -126,10 +126,8 @@ func FetchTorrent(ctx context.Context, baseClient *http.Client, opts TorrentFetc
 	if label == "" {
 		label = "站点"
 	}
-	ua := strings.TrimSpace(opts.UA)
-	if ua == "" {
-		ua = defaultTorrentFetchUA
-	}
+	rawUA := SanitizeHTTPHeaderValue(opts.UA)
+	ua := BuildSearchUserAgent(rawUA)
 	apiKey := strings.TrimSpace(opts.APIKey)
 	cookie := strings.TrimSpace(opts.Cookie)
 	referer := strings.TrimSpace(opts.Referer)
@@ -180,27 +178,47 @@ func FetchTorrent(ctx context.Context, baseClient *http.Client, opts TorrentFetc
 		return nil
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("种子地址无效: %s", redactSensitiveText(err.Error(), apiKey, cookie))
-	}
-	req.Header.Set("User-Agent", ua)
-	// 换票后的一次性下载链接自带签名参数，严禁向下载节点附带 x-api-key 或无关 Cookie
-	if !exchanged {
-		if cookie != "" {
-			req.Header.Set("Cookie", cookie)
+	doFetch := func(reqUA string) (*http.Response, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if rerr != nil {
+			return nil, fmt.Errorf("种子地址无效: %s", redactSensitiveText(rerr.Error(), apiKey, cookie))
 		}
-		if referer != "" {
-			req.Header.Set("Referer", referer)
+		req.Header.Set("User-Agent", reqUA)
+		// 换票后的一次性下载链接自带签名参数，严禁向下载节点附带 x-api-key 或无关 Cookie
+		if !exchanged {
+			if cookie != "" {
+				req.Header.Set("Cookie", cookie)
+			}
+			if referer != "" {
+				req.Header.Set("Referer", referer)
+			}
 		}
+		return httpCli.Do(req)
 	}
 
-	resp, err := httpCli.Do(req)
+	resp, err := doFetch(ua)
 	if err != nil {
 		if capturedMagnet != "" {
 			return &TorrentFetchResult{Magnet: capturedMagnet, Exchanged: exchanged}, nil
 		}
 		return nil, fmt.Errorf("下载种子文件失败: %s", redactSensitiveText(err.Error(), apiKey, cookie))
+	}
+	if !exchanged && rawUA != "" && rawUA != ua && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		isCF := IsCloudflareChallenge(resp.StatusCode, resp.Header, string(snippet))
+		_ = resp.Body.Close()
+		if isCF {
+			retryResp, rerr := doFetch(rawUA)
+			if rerr != nil {
+				if capturedMagnet != "" {
+					return &TorrentFetchResult{Magnet: capturedMagnet, Exchanged: exchanged}, nil
+				}
+				return nil, fmt.Errorf("下载种子文件失败: %s", redactSensitiveText(rerr.Error(), apiKey, cookie))
+			}
+			resp = retryResp
+		} else {
+			return nil, fmt.Errorf("%s 返回 HTTP %d，无法获取种子文件", label, resp.StatusCode)
+		}
 	}
 	defer resp.Body.Close()
 
@@ -633,10 +651,8 @@ func FetchDetailDownloadURL(ctx context.Context, baseClient *http.Client, opts D
 		}
 	}
 
-	ua := strings.TrimSpace(opts.UA)
-	if ua == "" {
-		ua = defaultTorrentFetchUA
-	}
+	rawUA := SanitizeHTTPHeaderValue(opts.UA)
+	ua := BuildSearchUserAgent(rawUA)
 	cookie := strings.TrimSpace(opts.Cookie)
 	apiKey := strings.TrimSpace(opts.APIKey)
 
@@ -666,23 +682,43 @@ func FetchDetailDownloadURL(ctx context.Context, baseClient *http.Client, opts D
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawPage, nil)
-	if err != nil {
-		return "", fmt.Errorf("构造详情页请求失败: %s", redactSensitiveText(err.Error(), apiKey, cookie))
-	}
-	req.Header.Set("User-Agent", ua)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-	if cookie != "" {
-		req.Header.Set("Cookie", cookie)
+	doDetailFetch := func(reqUA string) (*http.Response, error) {
+		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, rawPage, nil)
+		if rerr != nil {
+			return nil, fmt.Errorf("构造详情页请求失败: %s", redactSensitiveText(rerr.Error(), apiKey, cookie))
+		}
+		req.Header.Set("User-Agent", reqUA)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		return httpCli.Do(req)
 	}
 
-	resp, err := httpCli.Do(req)
+	resp, err := doDetailFetch(ua)
 	if err != nil {
 		if capturedMagnet != "" {
 			return capturedMagnet, nil
 		}
 		return "", fmt.Errorf("抓取%s详情页失败: %s", label, redactSensitiveText(err.Error(), apiKey, cookie))
+	}
+	if rawUA != "" && rawUA != ua && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		isCF := IsCloudflareChallenge(resp.StatusCode, resp.Header, string(snippet))
+		_ = resp.Body.Close()
+		if isCF {
+			retryResp, rerr := doDetailFetch(rawUA)
+			if rerr != nil {
+				if capturedMagnet != "" {
+					return capturedMagnet, nil
+				}
+				return "", fmt.Errorf("抓取%s详情页失败: %s", label, redactSensitiveText(rerr.Error(), apiKey, cookie))
+			}
+			resp = retryResp
+		} else {
+			return "", fmt.Errorf("%s 详情页返回 HTTP %d", label, resp.StatusCode)
+		}
 	}
 	defer resp.Body.Close()
 

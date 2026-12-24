@@ -838,8 +838,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}
 	}
 	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, cloud139Client, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, cacheReg, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay, onMediaServerSynced)
-	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
-	sched.Start()
+	var wfTriggerUnsub func()
+	if isSchedulerDisabledByEnv(ctx, cfgMgr) {
+		wfTriggerUnsub = func() {}
+		logMgr.Logger(domain.ScopeSystem).Warn("已启用 MP_DISABLE_SCHEDULER，跳过后台定时调度器与工作流定时触发器启动（仅允许手动触发）")
+	} else {
+		wfTriggerUnsub = api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
+		sched.Start()
+	}
 	if cloudClient != nil {
 		transferLog := logMgr.Logger(domain.ScopeTransfer)
 		cloudClient.SetOnTransferGuardRecovered(func(reason string) {
@@ -1616,6 +1622,14 @@ func registerBuiltinSchedulerJobs(
 			if subChain == nil {
 				return nil
 			}
+			// 后台定时触发且未配置任何可用下载器时直接跳过外网扫站，避免无下载器调试/副本实例死循环消耗 PT 站配额
+			if !scheduler.IsManualTrigger(ctx) && tfDeps.Downloader != nil && len(tfDeps.Downloader.ListNames()) == 0 {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置可用下载器，跳过定时订阅 RSS/Spider 抓取",
+				})
+				return nil
+			}
 			// 1. 巡检回收停滞 0 进度死种并拉黑换源
 			reaped, reapErr := subChain.ReapStalledDownloads(ctx)
 			// 2. 按活跃非暂停订阅实际用到的站点并集，根据 SUBSCRIBE_MODE 执行 RSS 或 Spider 站点页增量抓取
@@ -1688,6 +1702,14 @@ func registerBuiltinSchedulerJobs(
 		},
 		scheduler.JobSubscribeSearch: func(ctx context.Context, report scheduler.ProgressReporter) error {
 			if subChain == nil || subRepo == nil {
+				return nil
+			}
+			// 后台定时触发且未配置任何可用下载器时直接跳过全站补搜，避免推送必败导致的定时刷站与 429 限流
+			if !scheduler.IsManualTrigger(ctx) && tfDeps.Downloader != nil && len(tfDeps.Downloader.ListNames()) == 0 {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置可用下载器，跳过定时订阅补搜",
+				})
 				return nil
 			}
 			// 检查是否已关闭定时补搜（SUBSCRIBE_SEARCH_INTERVAL == 0 / "off" 或 FilterSubscribeStrategy.subscribe_search_schedule == false）
@@ -3863,6 +3885,20 @@ func resolveNotifyCategory(
 		return strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
 	}
 	return ""
+}
+
+// isSchedulerDisabledByEnv 判断是否通过环境变量或 app.env 显式禁用了后台定时调度器（本地调试防误扫外网护栏）。
+func isSchedulerDisabledByEnv(ctx context.Context, cfgMgr *config.Manager) bool {
+	raw := strings.TrimSpace(os.Getenv("MP_DISABLE_SCHEDULER"))
+	if raw == "" && cfgMgr != nil {
+		raw = strings.TrimSpace(cfgMgr.GetString(ctx, "MP_DISABLE_SCHEDULER", ""))
+	}
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。

@@ -189,10 +189,8 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	if err != nil {
 		return "", err
 	}
-	ua := strings.TrimSpace(tor.SiteUA)
-	if ua == "" {
-		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	}
+	rawUA := SanitizeHTTPHeaderValue(tor.SiteUA)
+	ua := BuildSearchUserAgent(rawUA)
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
@@ -203,6 +201,28 @@ func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.Tor
 	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
+	}
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) && rawUA != "" && rawUA != ua {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		isCF := IsCloudflareChallenge(resp.StatusCode, resp.Header, string(snippet))
+		_ = resp.Body.Close()
+		if isCF {
+			if retryReq, rerr := http.NewRequestWithContext(qCtx, http.MethodGet, pageURL, nil); rerr == nil {
+				retryReq.Header.Set("User-Agent", rawUA)
+				retryReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+				retryReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+				if ck := strings.TrimSpace(tor.SiteCookie); ck != "" {
+					retryReq.Header.Set("Cookie", ck)
+				}
+				if retryResp, derr := cli.Do(retryReq); derr == nil {
+					resp = retryResp
+				} else {
+					return "", derr
+				}
+			}
+		} else {
+			return "", fmt.Errorf("详情页 HTTP %d", resp.StatusCode)
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -328,7 +348,7 @@ func (r *SpiderRegistry) doPublicRSSFetch(ctx context.Context, site *ResolvedSit
 	if err != nil {
 		return SpiderResult{}, 0, err
 	}
-	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
+	req.Header.Set("User-Agent", BuildAPIUserAgent(site.Runtime.UA))
 	resp, err := r.clientForSite(ctx, site.Runtime.Proxy).Do(req)
 	if err != nil {
 		return SpiderResult{}, 0, err
@@ -557,7 +577,7 @@ func (a *mtorrentAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 	}
 	headers := map[string]string{
 		"x-api-key":  firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
 	code, raw, err := doJSONRequest(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
 	if err != nil {
@@ -674,7 +694,7 @@ func (a *hddolbyAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 		"Referer":    siteURL,
 		"x-api-key":  firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"Cookie":     site.Runtime.Cookie,
-		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
 	code, raw, err := doJSONRequest(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, searchURL, headers, payload)
 	if err != nil {
@@ -785,7 +805,7 @@ func (a *yemaAdapter) Search(ctx context.Context, site *ResolvedSite, keyword st
 	target := base + "/api/torrent/fetchOpenTorrentList"
 	headers := map[string]string{
 		"Cookie":     site.Runtime.Cookie,
-		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
 	payload := map[string]any{"keyword": keyword, "pageNum": page + 1, "pageSize": a.PageSize()}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, target, headers, payload, site, a.PageSize())
@@ -816,7 +836,7 @@ func (a *rousiProAdapter) Search(ctx context.Context, site *ResolvedSite, keywor
 	u.RawQuery = q.Encode()
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.Token, site.Runtime.APIKey),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -918,7 +938,7 @@ func (a *sunnyPTAdapter) Search(ctx context.Context, site *ResolvedSite, keyword
 	headers := map[string]string{
 		"Accept":     "application/json",
 		"X-API-Key":  strings.TrimSpace(site.Runtime.APIKey),
-		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -942,7 +962,7 @@ func (a *hdareaAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"X-API-Key":     firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -985,7 +1005,7 @@ func (a *piggoAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	u.RawQuery = q.Encode()
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1008,7 +1028,7 @@ func (a *fluxTorrentAdapter) Search(ctx context.Context, site *ResolvedSite, key
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.Token, site.Runtime.APIKey),
 		"Cookie":        site.Runtime.Cookie,
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1031,7 +1051,7 @@ func (a *colaPTAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.Token, site.Runtime.APIKey),
 		"Cookie":        site.Runtime.Cookie,
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1054,7 +1074,7 @@ func (a *milkieAdapter) Search(ctx context.Context, site *ResolvedSite, keyword 
 	u.RawQuery = q.Encode()
 	headers := map[string]string{
 		"x-milkie-auth": firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1075,7 +1095,7 @@ func (a *torrentLeechAdapter) Search(ctx context.Context, site *ResolvedSite, ke
 	}
 	headers := map[string]string{
 		"Cookie":     site.Runtime.Cookie,
-		"User-Agent": firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent": BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, target, headers, nil, site, a.PageSize())
 }
@@ -1097,7 +1117,7 @@ func (a *tnodeAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	headers := map[string]string{
 		"Cookie":       site.Runtime.Cookie,
 		"X-CSRF-TOKEN": csrf,
-		"User-Agent":   firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":   BuildAPIUserAgent(site.Runtime.UA),
 	}
 	payload := map[string]any{"keyword": keyword, "page": page + 1, "size": a.PageSize()}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodPost, base+"/api/torrent/advancedSearch", headers, payload, site, a.PageSize())
@@ -1125,7 +1145,7 @@ func (a *mikanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
-	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
+	req.Header.Set("User-Agent", BuildAPIUserAgent(site.Runtime.UA))
 	resp, err := a.reg.resolveAdapterClient(ctx, site, a.cli).Do(req)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
@@ -1169,7 +1189,7 @@ func (a *anibtAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 		return SpiderResult{PageSize: a.PageSize()}, err
 	}
 	req.Header.Set("Accept", "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8")
-	req.Header.Set("User-Agent", firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"))
+	req.Header.Set("User-Agent", BuildAPIUserAgent(site.Runtime.UA))
 	resp, err := a.reg.resolveAdapterClient(ctx, site, a.cli).Do(req)
 	if err != nil {
 		return SpiderResult{PageSize: a.PageSize()}, err
@@ -1211,7 +1231,7 @@ func (a *unit3dJSONAdapter) Search(ctx context.Context, site *ResolvedSite, keyw
 	u.RawQuery = q.Encode()
 	headers := map[string]string{
 		"Authorization": "Bearer " + firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, cli, http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }
@@ -1235,7 +1255,7 @@ func (a *gazelleJSONAdapter) Search(ctx context.Context, site *ResolvedSite, key
 	headers := map[string]string{
 		"Authorization": firstNonEmpty(site.Runtime.APIKey, site.Runtime.Token),
 		"Cookie":        site.Runtime.Cookie,
-		"User-Agent":    firstNonEmpty(site.Runtime.UA, "MoviePilot-Neo-Go/2.0"),
+		"User-Agent":    BuildAPIUserAgent(site.Runtime.UA),
 	}
 	return executeGenericJSONList(ctx, a.reg.resolveAdapterClient(ctx, site, a.cli), http.MethodGet, u.String(), headers, nil, site, a.PageSize())
 }

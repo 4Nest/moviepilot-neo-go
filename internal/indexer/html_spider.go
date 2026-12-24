@@ -252,34 +252,48 @@ func (s *HTMLSpider) Search(ctx context.Context, keyword string, mtype domain.Me
 	if err != nil {
 		return nil, false, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, false, err
+	rawUA := SanitizeHTTPHeaderValue(s.site.Runtime.UA)
+	searchUA := BuildSearchUserAgent(rawUA)
+	doSearchReq := func(ua string) (*http.Response, []byte, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		req.Header.Set("User-Agent", ua)
+		if s.site.Runtime.Cookie != "" && !s.site.Def.Public {
+			req.Header.Set("Cookie", s.site.Runtime.Cookie)
+		}
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		rp, derr := s.resolveClient(ctx).Do(req)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		b, ierr := io.ReadAll(io.LimitReader(rp.Body, 8<<20))
+		_ = rp.Body.Close()
+		if ierr != nil {
+			return nil, nil, ierr
+		}
+		return rp, b, nil
 	}
-	if s.site.Runtime.UA != "" {
-		req.Header.Set("User-Agent", s.site.Runtime.UA)
-	} else {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-	}
-	if s.site.Runtime.Cookie != "" && !s.site.Def.Public {
-		req.Header.Set("Cookie", s.site.Runtime.Cookie)
-	}
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	resp, err := s.resolveClient(ctx).Do(req)
+	resp, bodyBytes, err := doSearchReq(searchUA)
 	if err != nil {
 		return nil, false, err
-	}
-	bodyBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	_ = resp.Body.Close()
-	if rerr != nil {
-		return nil, false, rerr
 	}
 	siteEnc := ""
 	if s.site != nil {
 		siteEnc = s.site.Def.Encoding
 	}
 	htmlBody := string(decodeHTMLBytesToUTF8(bodyBytes, resp.Header.Get("Content-Type"), siteEnc))
+
+	// 若站点存在严格 Cloudflare cf_clearance+UA 绑定，追加专属标识触发 CF 质询时自动以原始站点 UA 重试一次
+	if rawUA != "" && rawUA != searchUA && IsCloudflareChallenge(resp.StatusCode, resp.Header, htmlBody) {
+		if retryResp, retryBytes, retryErr := doSearchReq(rawUA); retryErr == nil {
+			resp = retryResp
+			bodyBytes = retryBytes
+			htmlBody = string(decodeHTMLBytesToUTF8(bodyBytes, resp.Header.Get("Content-Type"), siteEnc))
+		}
+	}
 
 	if IsCloudflareChallenge(resp.StatusCode, resp.Header, htmlBody) {
 		if s.flareSolverr != nil && s.flareSolverr.Enabled() {
