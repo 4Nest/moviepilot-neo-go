@@ -461,11 +461,13 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		emitQueue      []SearchSSEEvent
 		emitCond       = sync.NewCond(&emitMu)
 		emitDone       bool
-		emitWG         sync.WaitGroup
-		dedupSeen      = make(map[string]struct{})
-		allItems       []SearchResultItem
-		pendingBuf     []SearchResultItem
-		lastFlushAt    = time.Now()
+		emitWG              sync.WaitGroup
+		dedupIndex          = make(map[string]int)
+		allItems            []SearchResultItem
+		pendingBuf          []SearchResultItem
+		flushedCount        int
+		flushedSlotReplaced bool
+		lastFlushAt         = time.Now()
 		doneSites      int
 		totalSites     = len(req.Sites)
 		rawTotal       int
@@ -526,6 +528,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		}
 		batch := make([]SearchResultItem, len(pendingBuf))
 		copy(batch, pendingBuf)
+		flushedCount += len(batch)
 		pendingBuf = pendingBuf[:0]
 		lastFlushAt = time.Now()
 		return &SearchSSEEvent{
@@ -641,23 +644,49 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		}
 		for _, it := range outcome.items {
 			k1, k2 := torrentDedupKeys(it.Torrent)
+			dupIdx := -1
 			if k1 != "" {
-				if _, dup := dedupSeen[k1]; dup {
-					dupSkipped++
-					continue
+				if idx, dup := dedupIndex[k1]; dup {
+					dupIdx = idx
 				}
 			}
-			if k2 != "" {
-				if _, dup := dedupSeen[k2]; dup {
-					dupSkipped++
-					continue
+			if dupIdx < 0 && k2 != "" {
+				if idx, dup := dedupIndex[k2]; dup {
+					dupIdx = idx
 				}
 			}
+			if dupIdx >= 0 {
+				dupSkipped++
+				existing := allItems[dupIdx]
+				if isBetterDedupCandidate(it, existing) {
+					oldRejected := existing.Decision != nil && !existing.Decision.Passed
+					newRejected := it.Decision != nil && !it.Decision.Passed
+					if oldRejected && !newRejected {
+						l1Rejected--
+					} else if !oldRejected && newRejected {
+						l1Rejected++
+					}
+					allItems[dupIdx] = it
+					if dupIdx >= flushedCount {
+						pendingBuf[dupIdx-flushedCount] = it
+					} else {
+						flushedSlotReplaced = true
+					}
+					if k1 != "" {
+						dedupIndex[k1] = dupIdx
+					}
+					if k2 != "" {
+						dedupIndex[k2] = dupIdx
+					}
+				}
+				continue
+			}
+			newIdx := len(allItems)
 			if k1 != "" {
-				dedupSeen[k1] = struct{}{}
+				dedupIndex[k1] = newIdx
 			}
 			if k2 != "" {
-				dedupSeen[k2] = struct{}{}
+				dedupIndex[k2] = newIdx
 			}
 			if it.Decision != nil && !it.Decision.Passed {
 				l1Rejected++
@@ -809,6 +838,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	finalSites := snapshotSites()
 	finalItems := make([]SearchResultItem, len(allItems))
 	copy(finalItems, allItems)
+	needFullReplace := flushedSlotReplaced
 	mu.Unlock()
 
 	// 单站无关键词浏览时保留站点首页原始最新顺序；常规搜索按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排
@@ -872,12 +902,17 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		}
 	}
 
-	enqueueEmit(SearchSSEEvent{
+	replaceEv := SearchSSEEvent{
 		Event:    SSEEventReplace,
 		Progress: replaceProgress,
-		Order:    order,
 		Total:    len(finalItems),
-	})
+	}
+	if needFullReplace {
+		replaceEv.Items = finalItems
+	} else {
+		replaceEv.Order = order
+	}
+	enqueueEmit(replaceEv)
 	enqueueEmit(SearchSSEEvent{
 		Event:      SSEEventDone,
 		Progress:   doneProgress,
@@ -2538,7 +2573,7 @@ func isQualifiedHit(item SearchResultItem, req SearchRequest) bool {
 				if _, ok := item.Parsed.RemappedSeasonEpisodes[*req.RequireSeason]; !ok {
 					return false
 				}
-			} else if item.Parsed.BeginSeason != nil {
+			} else if item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason >= 0 {
 				startS := *item.Parsed.BeginSeason
 				endS := startS
 				if item.Parsed.EndSeason != nil && *item.Parsed.EndSeason >= startS {
@@ -2549,6 +2584,11 @@ func isQualifiedHit(item SearchResultItem, req SearchRequest) bool {
 						return false
 					}
 				}
+			} else if *req.RequireSeason > 1 {
+				// 高季搜索（S02+）遇到无显式季号（默认视为 S01）且无跨季映射的候选时，不得计为合格命中，
+				// 避免过早触发多关键词早停而跳过后续别名中的真正目标季资源。
+				// 注：保留候选透传至下游，由 SubscribeChain.checkSeasonOnly 结合 EpisodeOffset 等订阅配置做最终裁决。
+				return false
 			}
 		}
 		if req.RequireEpisode != nil {
@@ -2579,6 +2619,19 @@ func parsedContainsEpisodeForSeason(p *domain.ParsedMedia, reqSeason *int, ep in
 			}
 		}
 		return false
+	}
+	if reqSeason != nil && *reqSeason > 1 {
+		if p.BeginSeason == nil || *p.BeginSeason < 0 {
+			return false
+		}
+		startS := *p.BeginSeason
+		endS := startS
+		if p.EndSeason != nil && *p.EndSeason >= startS {
+			endS = *p.EndSeason
+		}
+		if *reqSeason < startS || *reqSeason > endS {
+			return false
+		}
 	}
 	if len(p.EpisodeList) > 0 {
 		for _, e := range p.EpisodeList {
@@ -2615,6 +2668,19 @@ func collectCoveredEpisodes(p *domain.ParsedMedia, reqSeason *int, required map[
 			}
 		}
 		return
+	}
+	if reqSeason != nil && *reqSeason > 1 {
+		if p.BeginSeason == nil || *p.BeginSeason < 0 {
+			return
+		}
+		startS := *p.BeginSeason
+		endS := startS
+		if p.EndSeason != nil && *p.EndSeason >= startS {
+			endS = *p.EndSeason
+		}
+		if *reqSeason < startS || *reqSeason > endS {
+			return
+		}
 	}
 	if len(p.EpisodeList) > 0 {
 		for _, ep := range p.EpisodeList {
@@ -2753,6 +2819,47 @@ func torrentDedupKeys(t domain.TorrentInfo) (string, string) {
 		k2 = "site:" + strings.ToLower(t.SiteDomain) + "|" + loc
 	}
 	return k1, k2
+}
+
+// isBetterDedupCandidate 在跨站聚合去重命中同 InfoHash/备用键时比较新旧副本质量，
+// 防止先返回的被 L1 拒绝或非免费副本抢占槽位、吞掉后续他站合格/免费副本。
+// 比较优先级：
+//  1. L1 通过（或未启用过滤）严格优于 L1 拒绝；
+//  2. 过滤优先级 EncodedPriority 更高（同优先级时更低 TierIndex 更优）；
+//  3. 更低下载流量系数 DownloadVolumeFactor（免费 0.0x > 半免 0.5x > 非免费 1.0x）；
+//  4. 更高做种数 Seeders。
+// 完全平局时返回 false，保持先到达者稳定留存。
+func isBetterDedupCandidate(candidate, existing SearchResultItem) bool {
+	candPassed := candidate.Decision == nil || candidate.Decision.Passed
+	existPassed := existing.Decision == nil || existing.Decision.Passed
+	if candPassed != existPassed {
+		return candPassed
+	}
+	if candidate.Decision != nil && existing.Decision != nil {
+		if candidate.Decision.EncodedPriority != existing.Decision.EncodedPriority {
+			return candidate.Decision.EncodedPriority > existing.Decision.EncodedPriority
+		}
+		if candidate.Decision.TierCount > 0 && existing.Decision.TierCount > 0 &&
+			candidate.Decision.TierIndex >= 0 && existing.Decision.TierIndex >= 0 &&
+			candidate.Decision.TierIndex != existing.Decision.TierIndex {
+			return candidate.Decision.TierIndex < existing.Decision.TierIndex
+		}
+	}
+	candFactor := candidate.Torrent.DownloadVolumeFactor
+	if candFactor < 0 {
+		candFactor = 0
+	}
+	existFactor := existing.Torrent.DownloadVolumeFactor
+	if existFactor < 0 {
+		existFactor = 0
+	}
+	if candFactor != existFactor {
+		return candFactor < existFactor
+	}
+	if candidate.Torrent.Seeders != existing.Torrent.Seeders {
+		return candidate.Torrent.Seeders > existing.Torrent.Seeders
+	}
+	return false
 }
 
 func priorityOfItem(it SearchResultItem) int {
