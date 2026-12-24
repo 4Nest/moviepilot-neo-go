@@ -4,8 +4,8 @@ import { useId } from "react";
 
 /*
  * Enrichment Orbit – a small card illustration, in a single self-contained file.
- * A Grok tile inside two rings; colored comets run around the rings in opposite directions
- * and three small data nodes orbit the outer ring, staying upright as they travel.
+ * An Apple TV+ hub tile inside two rings; colored comets run around the rings in opposite directions
+ * and three streaming source nodes (Netflix, Bilibili, Jellyfin) orbit the outer ring, staying upright.
  * The artwork is drawn on a 320 × 240 viewBox inside a 3 : 2 frame.
  */
 
@@ -15,12 +15,31 @@ export type EnrichmentOrbitProps = {
   label?: string;
 };
 
-/** Start offsets of the three orbiting nodes (120° apart on a 22 s orbit) */
-const nodeDelays = ["0s", "-7.33s", "-14.66s"];
+/** 三个轨道流媒体节点（在 22s 轨道上按 120° 均匀分布） */
+const ORBIT_NODES = [
+  {
+    name: "Netflix",
+    delay: "0s",
+    color: "#E50914",
+    d: "M5.398 0v.006c3.028 8.556 5.37 15.175 8.348 23.596 2.344.058 4.85.398 4.854.398-2.8-7.924-5.923-16.747-8.487-24zm8.489 0v9.63L18.6 22.951c-.043-7.86-.004-15.913.002-22.95zM5.398 1.05V24c1.873-.225 2.81-.312 4.715-.398v-9.22z",
+  },
+  {
+    name: "Bilibili",
+    delay: "-7.33s",
+    color: "#FB7299",
+    d: "M17.813 4.653h.854c1.51.054 2.769.578 3.773 1.574 1.004.995 1.524 2.249 1.56 3.76v7.36c-.036 1.51-.556 2.769-1.56 3.773s-2.262 1.524-3.773 1.56H5.333c-1.51-.036-2.769-.556-3.773-1.56S.036 18.858 0 17.347v-7.36c.036-1.511.556-2.765 1.56-3.76 1.004-.996 2.262-1.52 3.773-1.574h.774l-1.174-1.12a1.234 1.234 0 0 1-.373-.906c0-.356.124-.658.373-.907l.027-.027c.267-.249.573-.373.92-.373.347 0 .653.124.92.373L9.653 4.44c.071.071.134.142.187.213h4.267a.836.836 0 0 1 .16-.213l2.853-2.747c.267-.249.573-.373.92-.373.347 0 .662.151.929.4.267.249.391.551.391.907 0 .355-.124.657-.373.906zM5.333 7.24c-.746.018-1.373.276-1.88.773-.506.498-.769 1.13-.786 1.894v7.52c.017.764.28 1.395.786 1.893.507.498 1.134.756 1.88.773h13.334c.746-.017 1.373-.275 1.88-.773.506-.498.769-1.129.786-1.893v-7.52c-.017-.765-.28-1.396-.786-1.894-.507-.497-1.134-.755-1.88-.773zM8 11.107c.373 0 .684.124.933.373.25.249.383.569.4.96v1.173c-.017.391-.15.711-.4.96-.249.25-.56.374-.933.374s-.684-.125-.933-.374c-.25-.249-.383-.569-.4-.96V12.44c0-.373.129-.689.386-.947.258-.257.574-.386.947-.386zm8 0c.373 0 .684.124.933.373.25.249.383.569.4.96v1.173c-.017.391-.15.711-.4.96-.249.25-.56.374-.933.374s-.684-.125-.933-.374c-.25-.249-.383-.569-.4-.96V12.44c.017-.391.15-.711.4-.96.249-.249.56-.373.933-.373Z",
+  },
+  {
+    name: "Jellyfin",
+    delay: "-14.66s",
+    color: "#00A4DC",
+    d: "M12 .002C8.826.002-1.398 18.537.16 21.666c1.56 3.129 22.14 3.094 23.682 0C25.384 18.573 15.177 0 12 0zm7.76 18.949c-1.008 2.028-14.493 2.05-15.514 0C3.224 16.9 9.92 4.755 12.003 4.755c2.081 0 8.77 12.166 7.759 14.196zM12 9.198c-1.054 0-4.446 6.15-3.93 7.189.518 1.04 7.348 1.027 7.86 0 .511-1.027-2.874-7.19-3.93-7.19z",
+  },
+] as const;
 
 export function EnrichmentOrbit({
   className,
-  label = "A Grok tile with data nodes orbiting around it",
+  label = "多源流媒体与元数据聚合轨道图示",
 }: EnrichmentOrbitProps) {
   const id = "ui-eo" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
 
@@ -99,18 +118,18 @@ export function EnrichmentOrbit({
           />
         </g>
 
-        {/* Central Grok tile */}
+        {/* Central Apple TV+ tile */}
         <rect className="ui-eo-tile" x="134" y="94" width="52" height="52" rx="12" fill="#FFFFFF" stroke="#E4E7EC" strokeWidth="0.5" filter={`url(#${id}-tile)`} />
-        <GrokLogo x={147} y={107} size={26} />
+        <AppleTVMark x={144} y={104} size={32} />
 
-        {/* Three nodes orbiting the outer ring, 120° apart; the inner group turns back so the icons stay upright */}
-        {nodeDelays.map((delay) => (
-          <g key={delay} className="ui-eo-orbit" style={{ animationDelay: delay }}>
-            <g className="ui-eo-upright" style={{ animationDelay: delay }}>
+        {/* Three streaming nodes orbiting the outer ring, 120° apart; the inner group turns back so the icons stay upright */}
+        {ORBIT_NODES.map((node) => (
+          <g key={node.name} className="ui-eo-orbit" style={{ animationDelay: node.delay }}>
+            <g className="ui-eo-upright" style={{ animationDelay: node.delay }}>
               <circle className="ui-eo-tile" cx="160" cy="40" r="17" fill="#FFFFFF" stroke="#E4E7EC" strokeWidth="0.5" filter={`url(#${id}-node)`} />
-              <g transform="translate(154 34) scale(0.0288)" className="ui-eo-icon" fill="#6B6F76" fillOpacity="0.55">
-                <path d="M278 88C278 115.614 300.386 138 328 138H366C393.614 138 416 160.386 416 188V228C416 255.614 393.614 278 366 278H328C300.386 278 278 300.386 278 328V366C278 393.614 255.614 416 228 416H188C160.386 416 138 393.614 138 366V328C138 300.386 115.614 278 88 278H50C22.3858 278 0 255.614 0 228V188C0 160.386 22.3858 138 50 138H88C115.614 138 138 115.614 138 88V50C138 22.3858 160.386 0 188 0H228C255.614 0 278 22.3858 278 50V88ZM140 226C140 253.614 162.386 276 190 276H226C253.614 276 276 253.614 276 226V190C276 162.386 253.614 140 226 140H190C162.386 140 140 162.386 140 190V226Z" />
-              </g>
+              <svg x={152} y={32} width={16} height={16} viewBox="0 0 24 24">
+                <path d={node.d} fill={node.color} />
+              </svg>
             </g>
           </g>
         ))}
@@ -174,10 +193,13 @@ const css = /* css */ `
 :where(.dark, [data-theme="dark"]) .ui-eo-mark { fill: #ededed; }
 `;
 
-/** Grok mark, monochrome */
-const GrokLogo = ({ x, y, size }: { x: number; y: number; size: number }) => (
-  <svg x={x} y={y} width={size} height={size} viewBox="0 0 33.4 32" overflow="visible">
-    <path className="ui-eo-mark" fill="#171717" d="M12.8734 20.5407L23.9549 12.3506C24.4982 11.9491 25.2747 12.1057 25.5336 12.7294C26.896 16.0185 26.2873 19.9712 23.5766 22.6851C20.866 25.3989 17.0944 25.9941 13.6471 24.6386L9.88123 26.3843C15.2826 30.0806 21.8416 29.1665 25.9403 25.0601C29.1914 21.8051 30.1983 17.3683 29.2568 13.3673L29.2653 13.3758C27.9 7.49809 29.601 5.14871 33.0853 0.344576C33.1677 0.230667 33.2502 0.116757 33.3327 0L28.7476 4.59055V4.57631L12.8706 20.5436" />
-    <path className="ui-eo-mark" fill="#171717" d="M10.5867 22.5312C6.70979 18.8234 7.37821 13.0852 10.6862 9.77618C13.1323 7.3271 17.14 6.32755 20.6385 7.79698L24.3959 6.05986C23.719 5.57005 22.8514 5.04322 21.8559 4.67301C17.3562 2.81914 11.969 3.7418 8.31115 7.40114C4.79271 10.9238 3.68626 16.3402 5.58628 20.9621C7.0056 24.4164 4.67893 26.8597 2.3352 29.3259C1.50465 30.2001 0.67126 31.0744 0 31.9999L10.5838 22.534" />
+/** Apple TV+ 单色标识（随明暗主题自动切换高对比前景色） */
+const AppleTVMark = ({ x, y, size }: { x: number; y: number; size: number }) => (
+  <svg x={x} y={y} width={size} height={size} viewBox="0 0 24 24" overflow="visible">
+    <path
+      className="ui-eo-mark"
+      fill="#171717"
+      d="M20.57 17.735h-1.815l-3.34-9.203h1.633l2.02 5.987c.075.231.273.9.586 2.012l.297-.997.33-1.006 2.094-6.004H24zm-5.344-.066a5.76 5.76 0 0 1-1.55.207c-1.23 0-1.84-.693-1.84-2.087V9.646h-1.063V8.532h1.121V7.081l1.476-.602v2.062h1.707v1.113H13.38v5.805c0 .446.074.75.214.932.14.182.396.264.75.264.207 0 .495-.041.883-.115zm-7.29-5.343c.017 1.764 1.55 2.358 1.567 2.366-.017.042-.248.842-.808 1.658-.487.71-.99 1.418-1.79 1.435-.783.016-1.03-.462-1.93-.462-.89 0-1.17.445-1.913.478-.758.025-1.344-.775-1.838-1.484-.998-1.451-1.765-4.098-.734-5.88.51-.89 1.426-1.451 2.416-1.46.75-.016 1.468.512 1.93.512.461 0 1.327-.627 2.234-.536.38.016 1.452.157 2.136 1.154-.058.033-1.278.743-1.27 2.219M6.468 7.988c.404-.495.685-1.18.61-1.864-.585.025-1.294.388-1.723.883-.38.437-.71 1.138-.619 1.806.652.05 1.328-.338 1.732-.825Z"
+    />
   </svg>
 );
